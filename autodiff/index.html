@@ -2133,7 +2133,7 @@ before middle-end optimization runs:</p>
 SSA IR (<code>parakeet/ssa/</code>) <strong>before</strong> unified <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling and late
 <code>bufferize</code>:</p>
 <ul>
-<li>A general rematerialization policy marks any oversized pure <a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a>
+<li>A general rematerialization policy marks any oversized pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>
   intermediate (whose element count exceeds its producers) rematerializable
   from compact summaries rather than relying on per-workload VJP matchers.</li>
 <li>One unified <code>IndexTile</code> scheduler tiles both forward and backward graphs.</li>

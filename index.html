@@ -1915,17 +1915,17 @@ verifiable stages (<a href="internals/">Compiler pipeline</a>):</p>
 <div class="pk-prim-head"><strong>Data-Parallel Surface &amp; Library Adapters</strong> <span class="pk-pill">Front-End</span></div>
 <p>Specializes NumPy broadcasting, comprehensions, loops, explicit operators
 (<a href="api/#parakeet.map"><code>par.map</code></a>, <a href="api/#parakeet.reduce"><code>par.reduce</code></a>, <a href="api/#parakeet.ireduce"><code>par.ireduce</code></a>, <a href="api/#parakeet.fold"><code>par.fold</code></a>, <a href="api/#parakeet.scan"><code>par.scan</code></a>, <a href="api/#parakeet.scatter_reduce"><code>par.scatter_reduce</code></a>,
-<a href="api/#parakeet.wavefront"><code>par.wavefront</code></a>), compile-time records (<code>@dataclass</code>, <code>par.nn.Module</code>), and
+<a href="api/#parakeet.wavefront"><code>par.wavefront</code></a>), compile-time records (<code>@dataclass</code>, <a href="api/#parakeet.nn.Module"><code>par.nn.Module</code></a>), and
 supported subsets of PyTorch, pandas, Arrow, SciPy, and xarray onto plain arrays
 and coordinate-indexed operators.</p>
 <p><a href="language/">Language &amp; types</a> · <a href="operators/">Data-parallel operators</a> · <a href="wrappers/">Library adapters</a></p>
 </div>
 <div class="pk-prim-card">
 <div class="pk-prim-head"><strong>Algebraic Inference &amp; Fusion</strong> <span class="pk-pill">Algebra</span></div>
-<p>Infers <a href="ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a>, <code>Semiring</code>, and <code>Homomorphism</code> laws per specialization
+<p>Infers <a href="ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a>, <a href="ir-reference/#parakeet.transforms.algebraic_properties.SemiringLaw"><code>Semiring</code></a>, and <a href="ir-reference/#parakeet.transforms.algebraic_properties.HomomorphismLaw"><code>Homomorphism</code></a> laws per specialization
 (<code>spec.algebra</code>), runs Generalized Variable Elimination (GVE), contraction
 reassociation (MLA absorption), producer-consumer/sibling fusion, and
-forward/reverse/higher-order autodiff (<code>grad</code>, <code>jvp</code>, <code>hvp</code>) with algebraic
+forward/reverse/higher-order autodiff (<a href="api/#parakeet.grad"><code>grad</code></a>, <a href="api/#parakeet.jvp"><code>jvp</code></a>, <a href="api/#parakeet.hvp"><code>hvp</code></a>) with algebraic
 rematerialization.</p>
 <p><a href="internals/">Compiler pipeline</a> · <a href="primitives/">Five-op IR &amp; tiling</a> · <a href="algebra/">Algebraic optimization</a></p>
 </div>

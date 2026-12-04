@@ -2196,27 +2196,27 @@ VRAM streaming (<code>memory_budget.py</code>), and algebraic rewrites (see the
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.MapExpr"><code>MapExpr</code></a></td>
-<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a></td>
 <td>Independent functor over rectangular (<code>Extent</code>) or ragged (<code>SegmentedAxis</code>) axes; tracks <code>linear_in</code> &amp; <code>separable_op</code></td>
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.ReduceExpr"><code>ReduceExpr</code></a></td>
-<td><a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SSAReduce"><code>SSAReduce</code></a></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a></td>
 <td>Contraction / marginal over eliminated axes; attaches inferred <a href="../ir-reference/#parakeet.transforms.algebraic_properties.CoupledGroupLaw"><code>CoupledGroupLaw</code></a> &amp; <a href="../ir-reference/#parakeet.transforms.algebraic_properties.SemiringLaw"><code>SemiringLaw</code></a></td>
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.RecurrenceExpr"><code>RecurrenceExpr</code></a></td>
-<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SSARecur"><code>SSARecur</code></a></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a></td>
 <td>Causal dependence over any acyclic offset cone (unifying 1D scans, order-k IIR, and N-D wavefronts)</td>
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.ExpandExpr"><code>ExpandExpr</code></a></td>
-<td><a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SSAExpand"><code>SSAExpand</code></a></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a></td>
 <td><code>1-to-K</code> ragged domain expansion (<code>is_filter=True</code> is the <code>0/1</code> boolean compaction case)</td>
 </tr>
 <tr>
 <td><a href="../ir-reference/#parakeet.transforms.algebraic_graph.ScatterExpr"><code>ScatterExpr</code></a></td>
-<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SSAScatter"><code>SSAScatter</code></a></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a></td>
 <td>Indexed / grouped accumulation into destination buckets with associative ops (or ordered <code>assign</code>)</td>
 </tr>
 <tr>
@@ -2487,7 +2487,7 @@ sufficient statistics (<code>(Q, K, V, O, lse)</code> for <code>flash_monoid_bwd
 <code>(H, W, targets, lse)</code> for <code>cce_bwd</code>) and recomputes score tiles on-chip during
 backprop (composing cleanly with forward-over-reverse <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>). In the
 in-progress Wave 6C SSA autodiff architecture (<code>#133</code> / <code>#253</code>), this
-generalizes to a single rematerialization policy over pure <a href="../ir-reference/#parakeet.ssa.ir.SSAMap"><code>SSAMap</code></a> producers
+generalizes to a single rematerialization policy over pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> producers
 paired with unified forward+backward <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling:</p>
 <figure>
   <img alt="Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip" src="../assets/diag-rematerialization.svg" />

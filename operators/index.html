@@ -2437,7 +2437,7 @@ run in parallel. Non-associative combiners execute sequentially left-to-right.</
 <p>Reduce <code>f(i, ...)</code> directly over coordinate grid <code>shape</code> without allocating an
 intermediate array (great for custom semirings like tropical min-plus). During
 staged elaboration, <a href="../api/#parakeet.ireduce"><code>par.ireduce</code></a>, <code>np.sum</code>, and lifted reduction loops all
-converge directly onto <code>Reduce(fold)</code> (<a href="../ir-reference/#parakeet.ssa.ir.SSAReduce"><code>SSAReduce</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>):</p>
+converge directly onto <code>Reduce(fold)</code> (<a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>):</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">par</span><span class="o">.</span><span class="n">ireduce</span><span class="p">(</span><span class="k">lambda</span> <span class="n">r</span><span class="p">:</span> <span class="n">a</span><span class="p">[</span><span class="n">i</span><span class="p">,</span> <span class="n">r</span><span class="p">]</span> <span class="o">+</span> <span class="n">b</span><span class="p">[</span><span class="n">r</span><span class="p">,</span> <span class="n">j</span><span class="p">],</span> <span class="n">k</span><span class="p">,</span> <span class="n">combine</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">minimum</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="fold"><code>par.fold(lift, merge, x, init=None, *, axis=None, indexed=False, emit=None)</code><a class="headerlink" href="#fold" title="Permanent link">&para;</a></h3>
@@ -2463,7 +2463,7 @@ converge directly onto <code>Reduce(fold)</code> (<a href="../ir-reference/#para
 <h3 id="scan"><code>par.scan(f, *args, init=None, axis=0, map=None, emit=None)</code><a class="headerlink" href="#scan" title="Permanent link">&para;</a></h3>
 <p>Running prefix fold along <code>axis</code> (generalizing <code>np.cumsum</code>/<code>np.cumprod</code>).
 Combiners proven associative by property inference (including custom functions
-and structured states) compile to a 3-stage parallel prefix scan (<a href="../ir-reference/#parakeet.ssa.ir.SSARecur"><code>SSARecur</code></a> →
+and structured states) compile to a 3-stage parallel prefix scan (<a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> →
 <a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a>), while affine/bilinear recurrences trigger
 <a href="../algebra/#chunkwise-state-space-duality">chunkwise state-space duality</a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">par</span><span class="o">.</span><span class="n">scan</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">add</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="nb">map</span><span class="o">=</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">a</span> <span class="o">-</span> <span class="n">b</span><span class="p">)</span>
