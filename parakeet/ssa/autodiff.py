@@ -976,8 +976,8 @@ def _subst_tensor_get_in_stmt(
         combined=f.combined,
         init=None if f.init is None else se(f.init),
         op=f.op,
-        empty=None if f.empty is None else se(f.empty),
-        carries=tuple(
+        empty=f.empty,
+        carries=[
           ir.Carry(
             result=c.result,
             value=se(c.value),
@@ -985,10 +985,9 @@ def _subst_tensor_get_in_stmt(
             b=c.b,
             combined=c.combined,
             init=None if c.init is None else se(c.init),
-            empty=None if c.empty is None else se(c.empty),
           )
           for c in f.carries
-        ),
+        ],
       )
       for f in st.folds
     )
@@ -1234,8 +1233,8 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
               combined=f.combined,
               init=None if f.init is None else _rewrite_tget_expr(f.init),
               op=f.op,
-              empty=None if f.empty is None else _rewrite_tget_expr(f.empty),
-              carries=tuple(
+              empty=f.empty,
+              carries=[
                 ir.Carry(
                   result=c.result,
                   value=_rewrite_tget_expr(c.value),
@@ -1243,10 +1242,9 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
                   b=c.b,
                   combined=c.combined,
                   init=None if c.init is None else _rewrite_tget_expr(c.init),
-                  empty=None if c.empty is None else _rewrite_tget_expr(c.empty),
                 )
                 for c in f.carries
-              ),
+              ],
             )
             for f in stmt.folds
           )
@@ -1570,8 +1568,8 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
           combined=f.combined,
           init=None if f.init is None else subst_ssa_expr(f.init, {}, rem_sm_r),
           op=f.op,
-          empty=None if f.empty is None else subst_ssa_expr(f.empty, {}, rem_sm_r),
-          carries=tuple(
+          empty=f.empty,
+          carries=[
             ir.Carry(
               result=c.result,
               value=subst_ssa_expr(c.value, {}, rem_sm_r),
@@ -1579,10 +1577,9 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
               b=c.b,
               combined=c.combined,
               init=None if c.init is None else subst_ssa_expr(c.init, {}, rem_sm_r),
-              empty=None if c.empty is None else subst_ssa_expr(c.empty, {}, rem_sm_r),
             )
             for c in f.carries
-          ),
+          ],
         )
         for f in st.folds
       )

@@ -564,3 +564,21 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   assert "flash_monoid" in r_attn.monoidal_plans and "flash_monoid_bwd" in r_attn.monoidal_plans, (
     f"Expected flash_monoid + flash_monoid_bwd, got {r_attn.monoidal_plans}"
   )
+
+
+def _argmax_carry_with_map_loss(w, x, t):
+  p = w * x + 0.5 * w
+  hits = np.sum(np.argmax(p, axis=1) == np.argmax(t, axis=1))
+  return np.sum(p * p) + 0.0 * hits
+
+
+def test_pre_ad_simplify_map_into_reduce_with_carry():
+  """Regression: substituting a Map into a Reduce with ir.Carry (np.argmax/argmin) must not access Carry.empty."""
+  rng = np.random.default_rng(107)
+  w = rng.normal(size=(4, 5))
+  x = rng.normal(size=(4, 5))
+  t = rng.normal(size=(4, 5))
+  g_ssa = _run_ssa_vs_legacy(lambda: par.grad(_argmax_carry_with_map_loss, 0)(w, x, t))
+  p = w * x + 0.5 * w
+  expected = 2.0 * p * (x + 0.5)
+  np.testing.assert_allclose(g_ssa, expected, rtol=1e-5, atol=1e-6)
