@@ -2243,13 +2243,7 @@ derives four reusable relations across statement and helper boundaries:</p>
   records expressions factoring across disjoint axis subsets via a binary
   combine op (outer products/sums).</li>
 </ul>
-<div class="admonition note">
-<p class="admonition-title">In-progress Wave 6 caching (<code>AnalysisContext</code>, <code>#253</code>)</p>
-<p>Shared incremental <code>AnalysisContext</code> caching of <code>(def_use, index_facts,
-buffer_alias, algebraic_laws, algebraic_graph)</code> across middle-end passes is
-part of the in-progress Wave 6 architecture (not yet wired into the default
-<code>pipeline.run</code> loop on <code>master</code>).</p>
-</div>
+<p>Shared incremental <code>AnalysisContext</code> caches <code>(def_use, index_facts, buffer_alias, algebraic_laws)</code> across middle-end passes inside <code>pipeline.run</code> and invalidates selectively on IR mutations.</p>
 <hr />
 <h2 id="2-per-specialization-algebraic-property-inference-specalgebra">2. Per-specialization algebraic property inference (<code>spec.algebra</code>)<a class="headerlink" href="#2-per-specialization-algebraic-property-inference-specalgebra" title="Permanent link">&para;</a></h2>
 <p>Algebraic properties in Python are <strong>never inferred on an untyped function in

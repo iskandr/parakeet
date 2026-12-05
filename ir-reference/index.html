@@ -5614,10 +5614,160 @@ Parakeet:</p>
 
 
 
-        <p>Run <code>body</code> once for every index of <code>shape</code>.</p>
-<p>Unless <code>ordered</code>, the iterations are independent: they may run in any
-order or at the same time, and the body writes nothing but array elements
-no other iteration touches.</p>
+        <p>Bufferized N-dimensional data-parallel loop over <code>shape</code>.</p>
+<p>Evaluates <code>body</code> once for every coordinate <code>index</code> in <code>shape</code>. Unless
+<code>ordered=True</code>, iterations are completely independent — each iteration only
+writes to disjoint output buffer locations — so the compiler can fuse, tile,
+vectorize, or dispatch across CPU threads and GPU grids.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each axis of the iteration grid.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.index">index</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Coordinate variables bound to <code>0 &lt;= index[d] &lt; shape[d]</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Bufferized statements (typically loading inputs, computing scalars or nested reductions, and writing output buffers via :class:<code>Store</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for temporaries allocated inside one iteration.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.ordered">ordered</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>When <code>True</code>, iterations must run sequentially in index order.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Schedule/semantic flag indicating parallel execution is allowed.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.warp_reduce">warp_reduce</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.WarpRowReducePlan
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.WarpRowReducePlan">WarpRowReducePlan</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional GPU warp-per-row reduction plan attached by tiling passes.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexMap.column_reduce">column_reduce</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.ColumnReducePlan
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.ColumnReducePlan">ColumnReducePlan</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional GPU cooperative column-reduction plan.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5660,7 +5810,7 @@ no other iteration touches.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L484" title="View source on GitHub: parakeet/syntax/ir.py#L484" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexReduce" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L523" title="View source on GitHub: parakeet/syntax/ir.py#L523" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexReduce" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5669,11 +5819,172 @@ no other iteration touches.</p>
 
 
 
-        <p>Fold the values <code>body</code> computes at every index of <code>shape</code> (in index
-order, unless every fold's <code>op</code> allows regrouping).</p>
-<p>With <code>where</code> it is the thesis's <em>FilterReduce</em>: <code>pre</code> runs at every
-index, and only where <code>where</code> then holds does <code>body</code> run and its value
-get folded.  Such a reduction always has an <code>init</code>.</p>
+        <p>Bufferized N-dimensional reduction folding one or more :class:<code>Fold</code> accumulators over <code>shape</code>.</p>
+<p>At every coordinate <code>index</code> in <code>shape</code>, runs <code>pre</code> first. When <code>where</code>
+is set and evaluates to <code>False</code>, that coordinate is skipped; otherwise
+<code>body</code> runs and each fold updates its accumulator. Sibling reductions over
+the same domain are fused into multiple entries of <code>folds</code> so inputs are
+read in a single pass.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each reduced axis.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.index">index</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Coordinate variables bound over <code>shape</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements run for each active coordinate to compute fold values.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.folds">folds</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Fold
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Fold">Fold</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>List of :class:<code>Fold</code> accumulators produced by this reduction.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for temporaries inside the reduction body.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.home">home</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Enclosing scope that owns any temporary buffers needed by lowering.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether parallel tree reduction is permitted.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.pre">pre</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements executed unconditionally before checking <code>where</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.where">where</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional boolean mask filtering which coordinates participate in the fold.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexReduce.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5716,19 +6027,153 @@ get folded.  Such a reduction always has an <code>init</code>.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L462" title="View source on GitHub: parakeet/syntax/ir.py#L462" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Fold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L488" title="View source on GitHub: parakeet/syntax/ir.py#L488" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Fold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
 
 
-        <p>One accumulator of an :class:<code>IndexReduce</code>: <code>result = fold(combine, value(idx))</code>.</p>
-<p><code>combine</code> is the block that computes <code>combined</code> from the accumulator
-<code>a</code> and the next value <code>b</code>; <code>op</code> names it when it is an associative
-operation (the fold may then be regrouped across chunks and, for <code>add</code>/<code>mul</code>,
-vectorised).  <code>carries</code> holds zero, one, or many extra monoid states updated
-alongside <code>a</code> by the same combiner.</p>
+        <p>One accumulator of an :class:<code>IndexReduce</code> or :class:<code>IndexScan</code>.</p>
+<p>Combines element contributions <code>value</code> across an index space into
+<code>result</code> using the binary combiner <code>(a, b) -&gt; combined</code> (computed by
+<code>combine</code>). When <code>op</code> names a known associative operation (such as
+<code>"add"</code>, <code>"mul"</code>, <code>"min"</code>, <code>"max"</code>), reductions may execute in
+parallel and vectorize.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.result">result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output scalar variable holding the final reduced value.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.value">value</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Per-element value expression computed inside the reduction body.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.a">a</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Left accumulator variable in <code>combine</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.b">b</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Right accumulator (or element) variable in <code>combine</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.combine">combine</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements executed to combine <code>a</code> and <code>b</code> into <code>combined</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.combined">combined</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar expression giving the merged accumulator value.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.init">init</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional identity or seed value (required for filtered reductions).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.op">op</span></code></td>
+            <td>
+                  <code><span title="str">str</span> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Canonical associative op name when proven associative, else <code>None</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.empty">empty</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.ErrorInfo
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.ErrorInfo">ErrorInfo</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Runtime error raised if the index space is empty and <code>init is None</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Fold.carries">carries</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Carry
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Carry">Carry</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extra coupled :class:<code>Carry</code> states updated alongside <code>a</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5771,16 +6216,98 @@ alongside <code>a</code> by the same combiner.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L448" title="View source on GitHub: parakeet/syntax/ir.py#L448" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Carry" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L462" title="View source on GitHub: parakeet/syntax/ir.py#L462" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Carry" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
 
 
-        <p>One extra monoid state carried alongside a :class:<code>Fold</code> accumulator
-(e.g. the winning index in <code>argmin</code>/<code>argmax</code>, running counts/sums in
-online variance / online softmax, or a running output tile in FlashAttention).</p>
+        <p>Auxiliary state carried alongside a :class:<code>Fold</code> accumulator.</p>
+<p>Used for multi-field monoids such as <code>(best_val, best_idx)</code> in
+<code>argmin</code>/<code>argmax</code>, <code>(count, mean, m2)</code> in Welford variance,
+<code>(max_val, sum_exp)</code> in online softmax, or the running output tile in
+FlashAttention.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.result">result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output scalar variable receiving the final carried value.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.value">value</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Per-element contribution computed inside the reduction body.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.a">a</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Left accumulator variable in the combiner block.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.b">b</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Right accumulator (or element) variable in the combiner block.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.combined">combined</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Expression producing the merged carry state from <code>a</code> and <code>b</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.Carry.init">init</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional identity / initial value for empty reductions.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5823,7 +6350,7 @@ online variance / online softmax, or a running output tile in FlashAttention).</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L548" title="View source on GitHub: parakeet/syntax/ir.py#L548" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L636" title="View source on GitHub: parakeet/syntax/ir.py#L636" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5832,10 +6359,150 @@ online variance / online softmax, or a running output tile in FlashAttention).</
 
 
 
-        <p>A running fold over <code>[0, n)</code>: at every index, in order, the value
-<code>body</code> computes is folded in, and <code>emit</code> runs with <code>fold.result</code>
-holding the running value (it usually stores it).  When <code>fold.op</code> is set
-(associative combiner), chunks may be folded independently first.</p>
+        <p>Bufferized 1-D running prefix fold over <code>0 &lt;= index &lt; n</code>.</p>
+<p>At each index in order, evaluates <code>body</code>, combines <code>fold.value</code> into the
+running accumulator <code>fold.result</code>, and runs <code>emit</code> (typically storing
+<code>fold.result</code> into an output buffer). When <code>fold.op</code> is associative (or
+affine/bilinear), <code>tile_scan.py</code> parallelizes this into a 3-stage prefix
+scan (per-chunk fold -&gt; scan chunk summaries -&gt; apply block carries).</p>
+<p>Why 1-D? Scanning along one axis of an N-D array (e.g. <code>np.cumsum(X, axis=1)</code>)
+wraps a 1-D <code>IndexScan</code> inside an outer :class:<code>IndexMap</code> over the remaining
+batch axes. Separable multi-axis scans compose one 1-D scan per axis, while
+coupled multi-axis recurrences (where <code>(i, j)</code> depends simultaneously on
+<code>(i-1, j)</code>, <code>(i, j-1)</code>, <code>(i-1, j-1)</code>) use :class:<code>IndexWavefront</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.n">n</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Length of the scanned axis.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.index">index</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Loop index variable <code>0 &lt;= index &lt; n</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements computing <code>fold.value</code> at <code>index</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.fold">fold</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Fold
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Fold">Fold</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>:class:<code>Fold</code> describing the running accumulator and combiner.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.emit">emit</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements run after each update with <code>fold.result</code> holding the prefix state.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for temporaries allocated inside one step.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether parallel chunked prefix scan lowering is permitted.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScan.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5878,7 +6545,7 @@ holding the running value (it usually stores it).  When <code>fold.op</code> is 
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L566" title="View source on GitHub: parakeet/syntax/ir.py#L566" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexWavefront" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L675" title="View source on GitHub: parakeet/syntax/ir.py#L675" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexWavefront" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5887,7 +6554,237 @@ holding the running value (it usually stores it).  When <code>fold.op</code> is 
 
 
 
-        <p>Causal recurrence over hyperplanes with statically known predecessor offsets.</p>
+        <p>Bufferized N-dimensional causal recurrence executed along parallel hyperplanes in rolling memory.</p>
+<p>At each grid coordinate <code>coords</code> in <code>shape</code>, reads previously computed
+neighbor values at <code>coords - offsets[k]</code> (substituting <code>boundaries</code> along
+the domain edges), evaluates <code>body</code>, and updates <code>next_vals</code>. Cells on the
+same hyperplane <code>dot(normal, coords) = d</code> have no dependencies on one
+another and run in parallel, keeping only a rolling window of active planes
+instead of materializing the full N-D grid.</p>
+<p>Examples: Smith-Waterman / Needleman-Wunsch sequence alignment, banded dynamic
+programming, <code>par.wavefront</code>, and multi-dimensional causal stencils.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each grid axis.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.coords">coords</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Coordinate variables bound to the current cell.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.offsets">offsets</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="tuple">tuple</span>[<span title="int">int</span>, ...], ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Positive backward lag vectors (e.g. <code>((1, 0), (0, 1), (1, 1))</code> means cell <code>(i, j)</code> reads <code>(i-1, j)</code>, <code>(i, j-1)</code>, <code>(i-1, j-1)</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.predecessors">predecessors</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...], ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar variables <code>predecessors[k][f]</code> bound to state field <code>f</code> from predecessor <code>k</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.boundaries">boundaries</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...], ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Edge initialization expressions used when a predecessor lies outside <code>[0, shape)</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.initial">initial</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Fallback scalar values returned when the grid is empty.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements computing <code>next_vals</code> at <code>coords</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.next_vals">next_vals</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Expressions for the updated state fields at <code>coords</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.results">results</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output scalar variables receiving the final corner state (one per field).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for per-cell temporaries.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.normal">normal</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="int">int</span>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hyperplane normal vector defining the parallel sweep front (default <code>(1, 1)</code> for 2-D anti-diagonals).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.legacy_edges">legacy_edges</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Compatibility flag preserving explicit 2-D top/left/corner edge indexing.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.band">band</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional diagonal half-width restricting 2-D computation to <code>|i - j| &lt;= band</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.track_max">track_max</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>When <code>True</code>, tracks the maximum cell score and its <code>(best_i, best_j)</code> position across the grid.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.max_val">max_val</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output variable for the global maximum value when <code>track_max=True</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.best_i">best_i</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Row coordinate of <code>max_val</code> when <code>track_max=True</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.best_j">best_j</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Column coordinate of <code>max_val</code> when <code>track_max=True</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexWavefront.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5930,7 +6827,7 @@ holding the running value (it usually stores it).  When <code>fold.op</code> is 
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L506" title="View source on GitHub: parakeet/syntax/ir.py#L506" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexFilter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L560" title="View source on GitHub: parakeet/syntax/ir.py#L560" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexFilter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5939,8 +6836,149 @@ holding the running value (it usually stores it).  When <code>fold.op</code> is 
 
 
 
-        <p>The indices in <code>[0, n)</code> at which <code>keep</code> holds, in order: allocates
-the int64 buffer <code>out</code> and sets <code>count</code> to how many there are.</p>
+        <p>Bufferized 0/1 boolean compaction collecting all indices in <code>[0, n)</code> where <code>keep</code> is true.</p>
+<p>Allocates a compact <code>int64</code> buffer <code>out</code> containing the matching indices
+in increasing order and stores their count in <code>count</code>. Triggered by
+boolean indexing (<code>x[mask]</code>), <code>par.filter</code>, and <code>np.nonzero</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.n">n</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Length of the input range <code>[0, n)</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.index">index</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Loop variable bound to <code>0 &lt;= index &lt; n</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements evaluated at <code>index</code> to compute <code>keep</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.keep">keep</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Boolean predicate selecting whether <code>index</code> is kept.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.out">out</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output <code>int64</code> buffer variable holding the surviving indices.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.count">count</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output <code>int64</code> scalar variable holding the number of surviving indices.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for temporaries inside <code>body</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether two-pass parallel compaction is enabled.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexFilter.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -5983,7 +7021,7 @@ the int64 buffer <code>out</code> and sets <code>count</code> to how many there 
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L523" title="View source on GitHub: parakeet/syntax/ir.py#L523" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexExpand" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L593" title="View source on GitHub: parakeet/syntax/ir.py#L593" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexExpand" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5992,12 +7030,200 @@ the int64 buffer <code>out</code> and sets <code>count</code> to how many there 
 
 
 
-        <p>Two-pass 1-to-K ragged compaction (flatmap):
-Pass 1 computes <code>count</code> for each <code>index</code> in <code>[0, n)</code>, exclusive-scans
-counts into <code>offsets</code> (length <code>n + 1</code>) with <code>total = offsets[n]</code>,
-allocates each output buffer in <code>values</code> to length <code>total</code>, and Pass 2
-runs <code>emit_body</code> for <code>emit_index</code> in <code>[0, count)</code> storing each value at
-<code>offsets[index] + emit_index</code>.</p>
+        <p>Bufferized two-pass variable-length expansion (1-to-K ragged <code>flatmap</code>).</p>
+<p>Pass 1 evaluates <code>count_body</code> for each <code>index</code> in <code>[0, n)</code> to get
+<code>count</code> and exclusive-scans those counts into CSR <code>offsets</code> (length
+<code>n + 1</code>, with <code>total = offsets[n]</code>). Pass 2 allocates each output buffer
+in <code>values</code> to length <code>total</code> and runs <code>emit_body</code> in parallel for
+<code>0 &lt;= emit_index &lt; count</code>, writing to <code>offsets[index] + emit_index</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.n">n</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Number of input items.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.index">index</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Outer coordinate variable <code>0 &lt;= index &lt; n</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.count_body">count_body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Pass-1 statements computing <code>count</code> for <code>index</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.count">count</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Integer expression giving how many outputs item <code>index</code> emits.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.emit_index">emit_index</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Pass-2 inner loop variable <code>0 &lt;= emit_index &lt; count</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.emit_body">emit_body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Pass-2 statements computing the emitted values.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.values">values</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, <a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>]]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>List of <code>(out_buf, value_expr)</code> pairs written at <code>offsets[index] + emit_index</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.offsets">offsets</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output CSR offset buffer of length <code>n + 1</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.total">total</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output scalar <code>int64</code> holding <code>offsets[n]</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.count_scope">count_scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for Pass-1 temporaries.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.emit_scope">emit_scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for Pass-2 temporaries.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether both passes may execute in parallel.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexExpand.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -6040,7 +7266,7 @@ runs <code>emit_body</code> for <code>emit_index</code> in <code>[0, count)</cod
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L772" title="View source on GitHub: parakeet/syntax/ir.py#L772" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L912" title="View source on GitHub: parakeet/syntax/ir.py#L912" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6049,14 +7275,168 @@ runs <code>emit_body</code> for <code>emit_index</code> in <code>[0, count)</cod
 
 
 
-        <p>Generalized scatter-reduce (<code>ReduceByIndex</code> / histogram / scatter-add):
-for every coordinate <code>index</code> in <code>shape</code>, evaluate <code>body</code> and fold
-<code>value</code> into <code>buf[target]</code> using associative <code>op</code> (<code>"add"</code>, <code>"mul"</code>,
-<code>"min"</code>, <code>"max"</code>, or <code>"assign"</code>), optionally guarded by <code>where</code>.</p>
-<p>Lowers to thread-privatized partial buffers combined into <code>buf</code> when
-<code>parallel</code> and <code>dest_size</code> fits the privatization budget (works cleanly
-on multi-core CPU, CUDA, and Metal without requiring float/int64 atomics),
-falling back to a sequential loop otherwise.</p>
+        <p>Bufferized indexed accumulation (histogram, <code>scatter_add</code>, <code>scatter_reduce</code>, <code>groupby</code>).</p>
+<p>For every coordinate <code>index</code> in <code>shape</code> (skipping entries where <code>where</code>
+is <code>False</code>), evaluates <code>body</code> and flat destination index <code>target</code> in
+<code>[0, dest_size)</code>, then folds each update's <code>value</code> into <code>buf[target]</code>
+using <code>op</code> (<code>"add"</code>, <code>"mul"</code>, <code>"min"</code>, <code>"max"</code>, or <code>"assign"</code>).
+Parallel associative scatters lower to thread-privatized partial buffers on
+CPU or atomics/privatization on GPU; <code>"assign"</code> executes sequentially.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of the source iteration grid.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.index">index</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Source coordinate variables bound over <code>shape</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Stmt" href="#parakeet.syntax.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Local statements evaluated at each source coordinate.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.dest_size">dest_size</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Flat element count of each destination buffer.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.target">target</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Flat <code>int64</code> destination index expression in <code>[0, dest_size)</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.updates">updates</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.ScatterUpdate
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.ScatterUpdate">ScatterUpdate</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>List of :class:<code>ScatterUpdate</code> channels sharing <code>target</code> and <code>where</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.scope">scope</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Scope
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Scope">Scope</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Ownership scope for temporaries inside <code>body</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether parallel scatter lowering is permitted.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.where">where</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional boolean mask gating whether an entry contributes an update.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.syntax.ir.IndexScatter.schedule">schedule</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.OpSchedule
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.OpSchedule">OpSchedule</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hardware execution schedule attached by <code>schedule.py</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -6099,7 +7479,7 @@ falling back to a sequential loop otherwise.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L763" title="View source on GitHub: parakeet/syntax/ir.py#L763" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L903" title="View source on GitHub: parakeet/syntax/ir.py#L903" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6149,7 +7529,7 @@ falling back to a sequential loop otherwise.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L732" title="View source on GitHub: parakeet/syntax/ir.py#L732" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexTile" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L872" title="View source on GitHub: parakeet/syntax/ir.py#L872" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexTile" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6313,7 +7693,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L855" title="View source on GitHub: parakeet/syntax/ir.py#L855" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1008" title="View source on GitHub: parakeet/syntax/ir.py#L1008" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6363,7 +7743,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L831" title="View source on GitHub: parakeet/syntax/ir.py#L831" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L984" title="View source on GitHub: parakeet/syntax/ir.py#L984" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6413,7 +7793,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L844" title="View source on GitHub: parakeet/syntax/ir.py#L844" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L997" title="View source on GitHub: parakeet/syntax/ir.py#L997" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7043,7 +8423,7 @@ they were handed to a longer-lived owner first.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L800" title="View source on GitHub: parakeet/syntax/ir.py#L800" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L953" title="View source on GitHub: parakeet/syntax/ir.py#L953" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7145,7 +8525,7 @@ they were handed to a longer-lived owner first.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L816" title="View source on GitHub: parakeet/syntax/ir.py#L816" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L969" title="View source on GitHub: parakeet/syntax/ir.py#L969" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7353,7 +8733,7 @@ they were handed to a longer-lived owner first.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L809" title="View source on GitHub: parakeet/syntax/ir.py#L809" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L962" title="View source on GitHub: parakeet/syntax/ir.py#L962" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7797,7 +9177,7 @@ unless <code>pure</code> (pure calls are plain functions available on every devi
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L661" title="View source on GitHub: parakeet/syntax/ir.py#L661" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.SharedTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L801" title="View source on GitHub: parakeet/syntax/ir.py#L801" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.SharedTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7853,7 +9233,7 @@ runs <code>ParLoop.body</code>.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L689" title="View source on GitHub: parakeet/syntax/ir.py#L689" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.MonoidalTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L829" title="View source on GitHub: parakeet/syntax/ir.py#L829" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.MonoidalTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7917,7 +9297,7 @@ runs <code>ParLoop.body</code>.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L590" title="View source on GitHub: parakeet/syntax/ir.py#L590" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileStage" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L730" title="View source on GitHub: parakeet/syntax/ir.py#L730" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileStage" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7972,7 +9352,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L608" title="View source on GitHub: parakeet/syntax/ir.py#L608" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileRowFold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L748" title="View source on GitHub: parakeet/syntax/ir.py#L748" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileRowFold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8022,7 +9402,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L619" title="View source on GitHub: parakeet/syntax/ir.py#L619" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ColumnReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L759" title="View source on GitHub: parakeet/syntax/ir.py#L759" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ColumnReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8072,7 +9452,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L641" title="View source on GitHub: parakeet/syntax/ir.py#L641" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L781" title="View source on GitHub: parakeet/syntax/ir.py#L781" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8125,7 +9505,7 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L631" title="View source on GitHub: parakeet/syntax/ir.py#L631" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowStage" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L771" title="View source on GitHub: parakeet/syntax/ir.py#L771" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowStage" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8177,7 +9557,7 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L615" title="View source on GitHub: parakeet/ssa/ir.py#L615" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L768" title="View source on GitHub: parakeet/ssa/ir.py#L768" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8351,7 +9731,7 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L441" title="View source on GitHub: parakeet/ssa/ir.py#L441" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Const" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L594" title="View source on GitHub: parakeet/ssa/ir.py#L594" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Const" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8403,7 +9783,7 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L430" title="View source on GitHub: parakeet/ssa/ir.py#L430" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LiteralTensor" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L583" title="View source on GitHub: parakeet/ssa/ir.py#L583" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LiteralTensor" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8558,7 +9938,137 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
 
 
 
-        <p>Op 1: 0-dependence N-D grid reading tensors purely via :class:<code>TensorGet</code>.</p>
+        <p>Evaluate an independent body at every coordinate of an N-dimensional box, producing one or more output tensors.</p>
+<p>Each coordinate <code>indices = (i_0, ..., i_{k-1})</code> in <code>0 &lt;= i_d &lt; shape[d]</code>
+runs <code>body</code> independently and yields one scalar per output tensor in
+<code>results</code>. Inputs are read purely through :class:<code>TensorGet</code> rather than raw
+buffer pointers.</p>
+<p>Examples of user code that lower to <code>Map</code>: element-wise ufuncs
+(<code>a + b * c</code>), broadcasts (<code>x[:, None] - y[None, :]</code>), transposes,
+slices, <code>par.map</code>, <code>par.imap</code>, and independent comprehensions.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each axis of the iteration grid (symbolic or constant <code>int64</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.indices">indices</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Loop coordinate variables bound to <code>0 &lt;= indices[d] &lt; shape[d]</code> inside <code>body</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Local SSA statements evaluated at each coordinate (may contain nested <code>Reduce</code> or scalar control flow).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.results">results</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output tensor :class:<code>Val</code> nodes defined by this <code>Map</code> (one per entry in <code>yields</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.yields">yields</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar expressions evaluated at the end of <code>body</code> that become <code>results[k][indices]</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.ordered">ordered</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>When <code>True</code>, iterations must execute sequentially in lexicographic index order.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Hint indicating whether the coordinate grid may execute in parallel.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.schedule_hint">schedule_hint</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.IndexTileHint
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.IndexTileHint">IndexTileHint</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional locality/tiling schedule hint attached before bufferization.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Map.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location for diagnostics and runtime error notes.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8601,7 +10111,7 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L205" title="View source on GitHub: parakeet/ssa/ir.py#L205" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Reduce" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L226" title="View source on GitHub: parakeet/ssa/ir.py#L226" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Reduce" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8610,7 +10120,155 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
 
 
 
-        <p>Op 2: N-D collapse parameterized by :class:<code>~parakeet.syntax.ir.Fold</code> + :class:<code>~parakeet.syntax.ir.Carry</code>.</p>
+        <p>Collapse an N-dimensional coordinate grid into one or more scalar summaries using associative or ordered folds.</p>
+<p>At each coordinate <code>indices</code> in <code>shape</code>, <code>pre</code> runs first. If <code>where</code>
+is present and evaluates to <code>False</code>, that coordinate is skipped (filtered
+reduction); otherwise <code>body</code> runs and each :class:<code>~parakeet.syntax.ir.Fold</code>
+combines its element value (plus any extra :class:<code>~parakeet.syntax.ir.Carry</code>
+states) into the running accumulator.</p>
+<p>Examples of user code that lower to <code>Reduce</code>: <code>np.sum</code>, <code>np.mean</code>,
+<code>np.max</code>, <code>np.argmin</code> (value + winning index carry), <code>np.var</code> (Welford
+monoid), online <code>softmax</code> / <code>logsumexp</code>, matrix multiplication inner dot
+products, and <code>par.reduce</code> / <code>par.fold</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each reduced axis.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.indices">indices</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Coordinate variables bound over <code>shape</code> inside <code>pre</code> and <code>body</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.folds">folds</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Fold
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Fold">Fold</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>One or more :class:<code>~parakeet.syntax.ir.Fold</code> accumulators (each may carry auxiliary state via <code>carries</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements evaluated for every active coordinate to compute fold inputs.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.results">results</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar SSA :class:<code>Val</code> outputs (each fold's primary result followed by its carry results).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.where">where</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional boolean mask expression evaluated after <code>pre</code>; elements with <code>where == False</code> are excluded.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.pre">pre</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements executed unconditionally at every coordinate before evaluating <code>where</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether the reduction may execute as a parallel tree reduction (requires associative folds).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.schedule_hint">schedule_hint</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.IndexTileHint
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.IndexTileHint">IndexTileHint</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional locality/tiling hint attached before bufferization.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Reduce.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8653,7 +10311,7 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L238" title="View source on GitHub: parakeet/ssa/ir.py#L238" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Recur" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L288" title="View source on GitHub: parakeet/ssa/ir.py#L288" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Recur" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8662,12 +10320,281 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
 
 
 
-        <p>Op 3: Causal N-D recurrence unifying <code>IndexScan</code> (1D) and <code>IndexWavefront</code> (N-D).</p>
-<p><code>offsets</code> are strictly causal negative displacement vectors (e.g. <code>((-1,),)</code>
-for 1D scan, <code>((-1, 0), (0, -1), (-1, -1))</code> for 2D wavefront DP).
-When <code>len(shape) == 1</code> and <code>offsets == ((-1,),)</code>, lowers to <code>IndexScan</code>
-(enabling 3-stage parallel chunk scans via <code>tile_scan.py</code>); otherwise lowers
-to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).</p>
+        <p>Compute a causal recurrence over a 1-D sequence or an N-dimensional grid where each cell depends on earlier cells.</p>
+<p>At each coordinate <code>coord</code> in <code>shape</code>, the recurrence reads previously
+computed state values at <code>coord + offsets[k]</code> (falling back to
+<code>init_regions</code> when a predecessor lies outside <code>[0, shape)</code>), executes
+<code>step_body</code>, and produces the new cell state <code>next_vals</code>.</p>
+<p>Because the dependency offsets are statically known and acyclic, the compiler
+chooses the fastest parallel lowering automatically:</p>
+<ul>
+<li><strong>1-D single-step prefix scan</strong> (<code>len(shape) == 1</code> and <code>offsets == ((-1,),)</code>,
+  e.g. <code>np.cumsum</code>, <code>par.scan</code>, 1st-order IIR <code>lfilter</code>, or linear
+  state-space recurrences): lowers to :class:<code>~parakeet.syntax.ir.IndexScan</code>,
+  which uses a 3-stage parallel prefix scan (chunk summary -&gt; scan summaries
+  -&gt; apply carry) whenever the combiner is associative or affine. Scanning
+  along one axis of an N-D array wraps this 1-D <code>Recur</code> inside an outer
+  :class:<code>Map</code> over the remaining batch axes.</li>
+<li><strong>N-D causal recurrence / dynamic programming</strong> (e.g. Smith-Waterman,
+  Needleman-Wunsch, <code>par.wavefront</code>, or 3-D Gauss-Seidel stencils with
+  offsets like <code>((-1, 0), (0, -1), (-1, -1))</code>): lowers to
+  :class:<code>~parakeet.syntax.ir.IndexWavefront</code>, sweeping parallel hyperplanes
+  (anti-diagonals in 2-D) in rolling memory without allocating the full grid.</li>
+</ul>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of each causal axis of the recurrence domain.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.indices">indices</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Coordinate variables bound to the current cell <code>(i_0, ..., i_{d-1})</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.offsets">offsets</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="tuple">tuple</span>[<span title="int">int</span>, ...], ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Strictly causal displacement vectors to predecessor cells (e.g. <code>((-1,),)</code> for 1-D scan or <code>((-1, 0), (0, -1), (-1, -1))</code> for 2-D DP).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.fields">fields</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="parakeet.ndtypes.ScalarType">ScalarType</span>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar dtype of each state field carried from cell to cell.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.init_regions">init_regions</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.RecurInitRegion
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.RecurInitRegion">RecurInitRegion</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Boundary values used when a predecessor coordinate falls outside the domain (or along a band edge).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.step_body">step_body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements executed at each cell to compute <code>next_vals</code> from <code>predecessors</code> and input tensors.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.results">results</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output SSA :class:<code>Val</code> nodes (either full-grid tensors or final corner scalars, one per state field).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.band">band</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional diagonal half-width restricting 2-D evaluation to <code>|i - j| &lt;= band</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.predecessors">predecessors</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...], ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Nested tuple <code>predecessors[k][f]</code> of scalar variables holding state field <code>f</code> loaded from <code>coord + offsets[k]</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.next_vals">next_vals</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar expressions producing the updated state for each field at <code>indices</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.initial">initial</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Default initial values returned when the recurrence domain is empty.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.normal">normal</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<span title="int">int</span>, ...] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional hyperplane normal vector <code>h</code> (requiring <code>h · offset &lt; 0</code> for every offset) defining the parallel wavefront sweep direction.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.scan_fold">scan_fold</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Fold
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Fold">Fold</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>For 1-D scans, the :class:<code>~parakeet.syntax.ir.Fold</code> describing the running accumulator combiner.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.scan_emit">scan_emit</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>For 1-D scans, statements emitted at each step to yield or store the running prefix output.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.legacy_edges">legacy_edges</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Internal compatibility flag preserving explicit 2-D top/left/corner boundary indexing.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.track_max">track_max</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>When <code>True</code> on 2-D DP (e.g. Smith-Waterman), tracks the global maximum cell value and its <code>(best_i, best_j)</code> coordinates.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.max_results">max_results</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, <a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, <a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>] | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional <code>(max_val, best_i, best_j)</code> SSA outputs when <code>track_max=True</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether the recurrence may execute in parallel (chunkwise scan for 1-D, wavefront hyperplanes for N-D).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.schedule_hint">schedule_hint</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.IndexTileHint
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.IndexTileHint">IndexTileHint</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional locality/tiling schedule hint attached before bufferization.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Recur.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8710,14 +10637,50 @@ to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L227" title="View source on GitHub: parakeet/ssa/ir.py#L227" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.RecurInitRegion" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L272" title="View source on GitHub: parakeet/ssa/ir.py#L272" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.RecurInitRegion" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
 
 
-        <p>Explicit boundary initialization region for one causal offset of :class:<code>Recur</code>.</p>
+        <p>Boundary initial values supplied to :class:<code>Recur</code> when a predecessor coordinate falls outside the grid.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.RecurInitRegion.values">values</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>One boundary scalar expression per recurrence state field.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.RecurInitRegion.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional setup statements evaluated when computing <code>values</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8760,7 +10723,7 @@ to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L288" title="View source on GitHub: parakeet/ssa/ir.py#L288" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Expand" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L375" title="View source on GitHub: parakeet/ssa/ir.py#L375" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Expand" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8769,7 +10732,211 @@ to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).
 
 
 
-        <p>Op 4: Two-pass lock-free 1-to-K ragged expansion (with 0/1 filter specialization).</p>
+        <p>Produce a variable number of output elements (0, 1, or <code>K</code>) per input coordinate without locks or dynamic resizing.</p>
+<p><code>Expand</code> executes in two parallel passes over <code>shape</code>:</p>
+<ol>
+<li><strong>Count pass:</strong> runs <code>count_body</code> at every input coordinate to determine
+   how many outputs that coordinate will emit (<code>count_expr</code>; or <code>0</code>/<code>1</code>
+   from <code>keep_expr</code> when <code>is_filter=True</code>), then runs a prefix sum to
+   compute CSR row boundaries <code>offsets_result</code> and total output length
+   <code>total_result</code>.</li>
+<li><strong>Emit pass:</strong> allocates exact-sized output tensors of length
+   <code>total_result</code> and runs <code>emit_body</code> in parallel for
+   <code>0 &lt;= emit_index &lt; count</code>, writing each emitted item directly to its
+   disjoint slot <code>offsets[i] + emit_index</code>.</li>
+</ol>
+<p>Examples of user code that lower to <code>Expand</code>: boolean masking
+(<code>x[x &gt; 0]</code> -&gt; <code>is_filter=True</code>), <code>par.filter</code>, <code>par.flatmap</code>,
+<code>par.filter_pairs</code>, filtered comprehensions, and <code>np.nonzero</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of the input iteration domain.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.indices">indices</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Input coordinate variables bound over <code>shape</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.count_body">count_body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements run in Pass 1 to compute <code>count_expr</code> (or <code>keep_expr</code> for filters).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.emit_body">emit_body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Statements run in Pass 2 for each <code>emit_index</code> to compute <code>emit_exprs</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.flat_result">flat_result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a> | <span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output 1-D SSA tensor(s) of length <code>total_result</code> holding the compacted/expanded elements (or kept indices for filters).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.offsets_result">offsets_result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional CSR offsets tensor of length <code>shape[0] + 1</code> mapping each input index to its output slice.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.total_result">total_result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar <code>int64</code> SSA value holding the total number of emitted elements.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.count_expr">count_expr</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Integer expression giving the number of outputs emitted by the current input coordinate (general expansion).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.emit_index">emit_index</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Inner loop variable <code>0 &lt;= emit_index &lt; count_expr</code> used in Pass 2.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.emit_exprs">emit_exprs</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Tuple of scalar expressions emitted into each tensor of <code>flat_result</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.is_filter">is_filter</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p><code>True</code> for the 0/1 boolean compaction specialization (lowers to :class:<code>~parakeet.syntax.ir.IndexFilter</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.keep_expr">keep_expr</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Boolean predicate evaluated in Pass 1 when <code>is_filter=True</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether both passes may execute in parallel.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.schedule_hint">schedule_hint</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.IndexTileHint
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.IndexTileHint">IndexTileHint</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional schedule hint attached before bufferization.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Expand.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8812,7 +10979,7 @@ to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L332" title="View source on GitHub: parakeet/ssa/ir.py#L332" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Scatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L459" title="View source on GitHub: parakeet/ssa/ir.py#L459" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Scatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8821,11 +10988,192 @@ to <code>IndexWavefront</code> (enabling hyperplane-blocked rolling wavefronts).
 
 
 
-        <p>Op 5: Indexed accumulation producing a new SSA tensor version.</p>
-<p>Associative/commutative ops (<code>add</code>/<code>min</code>/<code>max</code>/<code>mul</code>/<code>bit*</code>/custom
-<code>Fold</code>) may parallelize. Explicit <code>op="assign"</code> MUST set <code>ordered=True</code>
-and is never reordered as a commutative fold when duplicate destinations are
-possible.</p>
+        <p>Accumulate values computed over a source grid into computed destination coordinates of one or more tensors.</p>
+<p>Starting from <code>init_tensor</code>, visits every coordinate <code>indices</code> in
+<code>shape</code> (skipping coordinates where <code>where</code> is <code>False</code>), evaluates
+<code>body</code> and destination coordinates <code>dests</code>, and combines each channel's
+<code>updates[c].value</code> into <code>result[c][dests]</code> using <code>updates[c].op</code>.
+Because SSA tensors are immutable values, <code>result</code> is a new tensor version
+(lowered to in-place updates when <code>init_tensor</code> has no later live uses).</p>
+<p>Examples of user code that lower to <code>Scatter</code>: <code>par.scatter_add</code>,
+<code>par.scatter_reduce</code>, <code>np.bincount</code>, <code>np.add.at</code>, <code>df.groupby(...).agg(...)</code>,
+and the reverse-mode adjoint of array indexing/gather (<code>x[idx]</code>).</p>
+<p>Associative/commutative ops (<code>add</code>, <code>mul</code>, <code>min</code>, <code>max</code>, bitwise ops)
+execute in parallel via thread-privatized histograms or GPU atomics. Plain
+overwrites (<code>op="assign"</code>) require <code>ordered=True</code> so duplicate destination
+indices preserve deterministic last-write-wins semantics.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.shape">shape</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Extent of the source iteration grid.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.indices">indices</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Var" href="#parakeet.syntax.ir.Var">Var</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Source coordinate variables bound over <code>shape</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.updates">updates</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.ScatterUpdate
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.ScatterUpdate">ScatterUpdate</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>One :class:<code>ScatterUpdate</code> per destination tensor channel.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.dests">dests</span></code></td>
+            <td>
+                  <code><span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Destination coordinate expressions (one per axis of the destination tensor).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.init_tensor">init_tensor</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a> | <span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Starting SSA tensor(s) before accumulation.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.result">result</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a> | <span title="tuple">tuple</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Val" href="#parakeet.ssa.ir.Val">Val</a>, ...]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Output SSA tensor(s) produced after all updates are applied.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.where">where</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional boolean guard expression; coordinates where <code>where</code> is false do not update destinations.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.ordered">ordered</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>When <code>True</code>, updates execute sequentially in source-index order (mandatory for <code>op="assign"</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.body">body</span></code></td>
+            <td>
+                  <code><span title="list">list</span>[<a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a>]</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Local statements evaluated at each source coordinate before computing <code>dests</code> and <code>updates</code>.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.dest_size">dest_size</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional flat destination element count used for privatization sizing.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.parallel">parallel</span></code></td>
+            <td>
+                  <code><span title="bool">bool</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Whether the scatter may execute in parallel.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.schedule_hint">schedule_hint</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.IndexTileHint
+
+
+  
+      dataclass
+  " href="#parakeet.ssa.ir.IndexTileHint">IndexTileHint</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional schedule hint attached before bufferization.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.Scatter.loc">loc</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="SourceLocation
+
+
+  
+      dataclass
+   (parakeet.errors.SourceLocation)" href="../api/#parakeet.errors.SourceLocation">SourceLocation</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional Python source location.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8868,14 +11216,66 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L323" title="View source on GitHub: parakeet/ssa/ir.py#L323" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L444" title="View source on GitHub: parakeet/ssa/ir.py#L444" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
 
 
-        <p>One destination update inside :class:<code>Scatter</code>.</p>
+        <p>One value channel accumulated into a destination tensor by :class:<code>Scatter</code>.</p>
+
+
+<p><span class="doc-section-title">Attributes:</span></p>
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Type</th>
+          <th>Description</th>
+        </tr>
+      </thead>
+      <tbody>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.ScatterUpdate.value">value</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Expr" href="#parakeet.syntax.ir.Expr">Expr</a></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Scalar expression contributed by the current source coordinate.</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.ScatterUpdate.op">op</span></code></td>
+            <td>
+                  <code><span title="str">str</span></code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Combining operation (<code>"add"</code>, <code>"mul"</code>, <code>"min"</code>, <code>"max"</code>, bitwise op, <code>"fold"</code>, or <code>"assign"</code>).</p>
+              </div>
+            </td>
+          </tr>
+          <tr class="doc-section-item">
+            <td><code><span title="parakeet.ssa.ir.ScatterUpdate.fold">fold</span></code></td>
+            <td>
+                  <code><a class="autorefs autorefs-internal" title="parakeet.syntax.ir.Fold
+
+
+  
+      dataclass
+  " href="#parakeet.syntax.ir.Fold">Fold</a> | None</code>
+            </td>
+            <td>
+              <div class="doc-md-description">
+                <p>Optional custom :class:<code>~parakeet.syntax.ir.Fold</code> when <code>op == "fold"</code>.</p>
+              </div>
+            </td>
+          </tr>
+      </tbody>
+    </table>
 
 
 
@@ -8918,7 +11318,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L381" title="View source on GitHub: parakeet/ssa/ir.py#L381" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SliceView" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L534" title="View source on GitHub: parakeet/ssa/ir.py#L534" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SliceView" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8970,7 +11370,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L400" title="View source on GitHub: parakeet/ssa/ir.py#L400" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SetItem" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L553" title="View source on GitHub: parakeet/ssa/ir.py#L553" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SetItem" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9022,7 +11422,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L413" title="View source on GitHub: parakeet/ssa/ir.py#L413" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SetSlice" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L566" title="View source on GitHub: parakeet/ssa/ir.py#L566" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.SetSlice" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9074,7 +11474,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L484" title="View source on GitHub: parakeet/ssa/ir.py#L484" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.If" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L637" title="View source on GitHub: parakeet/ssa/ir.py#L637" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.If" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9126,7 +11526,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L475" title="View source on GitHub: parakeet/ssa/ir.py#L475" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Phi" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L628" title="View source on GitHub: parakeet/ssa/ir.py#L628" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Phi" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9176,7 +11576,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L497" title="View source on GitHub: parakeet/ssa/ir.py#L497" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LoopCarry" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L650" title="View source on GitHub: parakeet/ssa/ir.py#L650" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LoopCarry" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9226,7 +11626,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L507" title="View source on GitHub: parakeet/ssa/ir.py#L507" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.ForRange" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L660" title="View source on GitHub: parakeet/ssa/ir.py#L660" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.ForRange" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9278,7 +11678,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L525" title="View source on GitHub: parakeet/ssa/ir.py#L525" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.While" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L678" title="View source on GitHub: parakeet/ssa/ir.py#L678" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.While" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9330,7 +11730,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L539" title="View source on GitHub: parakeet/ssa/ir.py#L539" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.StopGrad" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L692" title="View source on GitHub: parakeet/ssa/ir.py#L692" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.StopGrad" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9382,7 +11782,7 @@ possible.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L547" title="View source on GitHub: parakeet/ssa/ir.py#L547" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Checkpoint" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L700" title="View source on GitHub: parakeet/ssa/ir.py#L700" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Checkpoint" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9435,7 +11835,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L561" title="View source on GitHub: parakeet/ssa/ir.py#L561" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.CustomAD" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L714" title="View source on GitHub: parakeet/ssa/ir.py#L714" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.CustomAD" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9487,7 +11887,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L592" title="View source on GitHub: parakeet/ssa/ir.py#L592" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L745" title="View source on GitHub: parakeet/ssa/ir.py#L745" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9539,7 +11939,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L583" title="View source on GitHub: parakeet/ssa/ir.py#L583" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L736" title="View source on GitHub: parakeet/ssa/ir.py#L736" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9591,7 +11991,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L603" title="View source on GitHub: parakeet/ssa/ir.py#L603" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LegacyStmt" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L756" title="View source on GitHub: parakeet/ssa/ir.py#L756" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.LegacyStmt" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9693,7 +12093,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L450" title="View source on GitHub: parakeet/ssa/ir.py#L450" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.BridgeFromBuf" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L603" title="View source on GitHub: parakeet/ssa/ir.py#L603" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.BridgeFromBuf" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9745,7 +12145,7 @@ reverse pass drops intermediates inside <code>body</code> and recomputes <code>b
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L461" title="View source on GitHub: parakeet/ssa/ir.py#L461" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.BridgeToBuf" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/ssa/ir.py#L614" title="View source on GitHub: parakeet/ssa/ir.py#L614" target="_blank" rel="noopener">source</a> <a href="#parakeet.ssa.ir.BridgeToBuf" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">

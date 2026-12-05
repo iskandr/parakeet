@@ -5498,6 +5498,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.LoweringLevel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LoweringLevel
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.verify_level" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_level
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.check_target_hull" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -9815,6 +9837,28 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.LoweringLevel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LoweringLevel
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.verify_level" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        verify_level
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.check_target_hull" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -12929,7 +12973,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     </div>
 
-</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L266" title="View source on GitHub: parakeet/__init__.py#L266" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
+</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L273" title="View source on GitHub: parakeet/__init__.py#L273" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
 <p>Lazy module-level boolean attribute (<code>bool</code>) that probes the local C toolchain on first access and returns <code>True</code> when the <code>"openmp"</code> backend is available (<code>parakeet.available_backends().get("openmp") == "ok"</code>), or <code>False</code> otherwise.</p>
 
 
@@ -13433,7 +13477,7 @@ reproducible for a given seed and sequence of calls.</p>
 <h3 id="parakeet.clear_cache" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">clear_cache</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L280" title="View source on GitHub: parakeet/__init__.py#L280" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L287" title="View source on GitHub: parakeet/__init__.py#L287" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18558,7 +18602,7 @@ and nullable values require an explicit choice of representation.</p>
 <h3 id="parakeet.verify" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">phase</span><span class="o">=</span><span class="s1">''</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">verify_subs</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L111" title="View source on GitHub: parakeet/transforms/verify.py#L111" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L112" title="View source on GitHub: parakeet/transforms/verify.py#L112" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18572,13 +18616,89 @@ violation.</p>
 
 </div>
 
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.LoweringLevel" class="doc doc-heading">
+            <code>parakeet.LoweringLevel</code>
+
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L833" title="View source on GitHub: parakeet/transforms/verify.py#L833" target="_blank" rel="noopener">source</a> <a href="#parakeet.LoweringLevel" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><span title="enum.IntEnum">IntEnum</span></code></p>
+
+
+
+        <p>Five progressive lowering levels enforced by :func:<code>verify_level</code>.</p>
+<ul>
+<li><code>VALUE_SSA</code> (0): 5-op value-level SSA (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>).</li>
+<li><code>ALGEBRAIC_SSA</code> (1): Post-AD / algebraically simplified 5-op SSA (no AD boundary barriers).</li>
+<li><code>BUFFERIZED_OPS</code> (2): Bufferized <code>Index*</code> operator IR (explicit buffers &amp; scopes, no <code>ParLoop</code>).</li>
+<li><code>SCHEDULED_OPS</code> (3): Bufferized <code>Index*</code> IR with attached hardware :class:<code>~parakeet.syntax.ir.OpSchedule</code>.</li>
+<li><code>LOWERED_LOOPS</code> (4): Fully lowered loop IR (zero high-level <code>Index*</code> operators) + target semantic hull.</li>
+</ul>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="parakeet.verify_level" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify_level</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="n">phase</span><span class="o">=</span><span class="s1">''</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">target</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">allow_legacy</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">verify_subs</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L850" title="View source on GitHub: parakeet/transforms/verify.py#L850" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_level" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Verify that <code>fn</code> satisfies every structural invariant of progressive-lowering <code>level</code>.</p>
+<p>Raises :class:<code>~parakeet.errors.InternalError</code> on any IR invariant violation (or
+:class:<code>~parakeet.errors.BackendUnavailable</code> at <code>LOWERED_LOOPS</code> if <code>target</code>'s
+semantic hull is exceeded under <code>device_fallback="error"</code>).</p>
+
+
+    </div>
+
+</div>
+
 <div class="doc doc-object doc-function">
 
 
 <h3 id="parakeet.check_target_hull" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">check_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L788" title="View source on GitHub: parakeet/transforms/verify.py#L788" target="_blank" rel="noopener">source</a> <a href="#parakeet.check_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L790" title="View source on GitHub: parakeet/transforms/verify.py#L790" target="_blank" rel="noopener">source</a> <a href="#parakeet.check_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18600,7 +18720,7 @@ deterministically at compile time.</p>
 <h3 id="parakeet.verify_target_hull" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">fallback</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L812" title="View source on GitHub: parakeet/transforms/verify.py#L812" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L814" title="View source on GitHub: parakeet/transforms/verify.py#L814" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18629,7 +18749,7 @@ planner.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L629" title="View source on GitHub: parakeet/transforms/verify.py#L629" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetHullViolation" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L631" title="View source on GitHub: parakeet/transforms/verify.py#L631" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetHullViolation" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
