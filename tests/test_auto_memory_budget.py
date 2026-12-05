@@ -658,3 +658,67 @@ def test_query_cuda_mem_info_fast_scopes_cache_to_active_cuda_context(monkeypatc
   assert state["calls"] == 3
   assert cuda_mod.query_cuda_mem_info_fast(1024) == (8 * gib, 16 * gib)
   assert state["calls"] == 4
+
+
+def test_auto_footprint_cache_key_ignores_non_alloc_scalar_step_counter(monkeypatch):
+  """Adam-like step counters that do not affect any allocation, branch-guarded allocation,
+  loop bound, or vendor workspace dimension must NOT cause per-step auto-footprint cache misses,
+  while shape-affecting and alloc-branch-guard scalars must still key on their exact value."""
+  from parakeet.transforms import memory_budget as mb
+
+  @par.jit
+  def adam_like_update(x, step):
+    bc = np.float32(1.0) - np.float32(0.9) ** np.float32(step)
+    return x / bc
+
+  @par.jit
+  def alloc_sized_by_n(x, n):
+    tmp = np.zeros(n, dtype=np.float32)
+    return np.sum(x) + np.sum(tmp)
+
+  @par.jit
+  def alloc_guarded_by_flag(x, flag):
+    if flag:
+      big = np.cumsum(x)
+      return np.sum(big)
+    return np.float32(0.0)
+
+  x = np.ones(64, dtype=np.float32)
+
+  # 1. Step counter only feeds float math -> identical cache key across step = 1, 2, 3, 100
+  spec_step, leaves1, _ = adam_like_update._prepare((x, 1), {}, "c")
+  _, leaves2, _ = adam_like_update._prepare((x, 2), {}, "c")
+  _, leaves100, _ = adam_like_update._prepare((x, 100), {}, "c")
+  k1 = mb.auto_footprint_cache_key(tuple(leaves1), spec=spec_step)
+  k2 = mb.auto_footprint_cache_key(tuple(leaves2), spec=spec_step)
+  k100 = mb.auto_footprint_cache_key(tuple(leaves100), spec=spec_step)
+  assert k1 is not None and k1 == k2 == k100
+
+  # Verify auto_mode hits _auto_peak_cache on steps 2..5 with only 1 estimate_peak_footprint call!
+  est_calls = [0]
+  orig_est = mb.estimate_peak_footprint
+
+  def _counting_est(*a, **kw):
+    est_calls[0] += 1
+    return orig_est(*a, **kw)
+
+  monkeypatch.setattr(mb, "estimate_peak_footprint", _counting_est)
+  gib = 1024**3
+  for step in range(1, 6):
+    out = mb.run_with_vram_budget(adam_like_update, (x, step), "c", auto_mode=True, mem_info=(16 * gib, 16 * gib))
+    np.testing.assert_allclose(out, x / np.float32(1.0 - 0.9**step), rtol=1e-5)
+  assert est_calls[0] == 1
+
+  # 2. Allocation-size scalar n -> distinct cache keys for n=16 vs n=32
+  spec_n, ln16, _ = alloc_sized_by_n._prepare((x, 16), {}, "c")
+  _, ln32, _ = alloc_sized_by_n._prepare((x, 32), {}, "c")
+  kn16 = mb.auto_footprint_cache_key(tuple(ln16), spec=spec_n)
+  kn32 = mb.auto_footprint_cache_key(tuple(ln32), spec=spec_n)
+  assert kn16 is not None and kn32 is not None and kn16 != kn32
+
+  # 3. Branch-guard bool gating an allocation -> distinct cache keys for True vs False
+  spec_f, lf_t, _ = alloc_guarded_by_flag._prepare((x, True), {}, "c")
+  _, lf_f, _ = alloc_guarded_by_flag._prepare((x, False), {}, "c")
+  kf_t = mb.auto_footprint_cache_key(tuple(lf_t), spec=spec_f)
+  kf_f = mb.auto_footprint_cache_key(tuple(lf_f), spec=spec_f)
+  assert kf_t is not None and kf_f is not None and kf_t != kf_f

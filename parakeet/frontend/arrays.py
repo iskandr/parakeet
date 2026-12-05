@@ -666,6 +666,8 @@ class ArrayMixin:
       raise self.error(StaticValueError, f"axes {tuple(perm)} don't match array of rank {arr.rank}")
     if tuple(perm) == tuple(range(arr.rank)):
       return arr
+    if getattr(self, "_ssa_ad_ctx", None) is not None and arr.buf is None and arr.cost > 2 and arr.rank >= 3:
+      arr = self.as_concrete(arr)
     mapping: list = [None] * arr.rank
     for j, k in enumerate(perm):
       mapping[k] = (j, ZERO, ONE)
@@ -1098,7 +1100,11 @@ class ArrayMixin:
         if gathered is not None:
           return gathered
       shape, src_index, base = self._fancy_plan(arr, items)
-      cost = base.cost + 2
+      # Indirect gathers incur random memory accesses + bounds checks; under AD, reusing a
+      # lazy gather duplicates its Scatter backward passes, so mark its cost above CHEAP_COST
+      # (single-use gathers like CCE `logits[i, tgt[i]]` stay lazy; multi-use gathers like
+      # `wte[tokens]` materialize once on reuse!).
+      cost = base.cost + (CHEAP_COST + 1 if getattr(self, "_ssa_ad_ctx", None) is not None else 2)
       index_roots = [self.get_roots(it) for it in items if isinstance(it, ArrayVal)]
       return self.delayed(
                 arr.elt, shape, lambda idx: self.elem(base, src_index(idx)),

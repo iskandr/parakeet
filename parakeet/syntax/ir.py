@@ -186,6 +186,14 @@ def same(a: Expr, b: Expr) -> bool:
     return a.value == b.value  # type: ignore[attr-defined]
   if isinstance(a, Var):
     return False
+  if hasattr(a, "uid") and hasattr(b, "uid"):
+    return a.uid == b.uid  # type: ignore[attr-defined]
+  if hasattr(a, "tensor") and hasattr(a, "coords"):
+    return (
+      same(a.tensor, b.tensor)  # type: ignore[attr-defined]
+      and len(a.coords) == len(b.coords)  # type: ignore[attr-defined]
+      and all(same(x, y) for x, y in zip(a.coords, b.coords))  # type: ignore[attr-defined]
+    )
   if isinstance(a, (Prim, RtCall)):
     if (a.op if isinstance(a, Prim) else a.name) != (
       b.op if isinstance(b, Prim) else b.name  # type: ignore[attr-defined]
@@ -823,10 +831,16 @@ class Function:
   order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)  # relied-upon (leaf_idx, axis, DimInfo) guards
   subfunctions: list[Function] = field(default_factory=list)
+  disjoint_var_params: set[int] = field(
+    default_factory=set
+  )  # BufType Var.uids proven disjoint across all CallSub sites
 
   @property
   def disjoint_params(self):
-    return {p.buf.uid for p in self.params if isinstance(p, ArrayParam) and p.disjoint}
+    res = {p.buf.uid for p in self.params if isinstance(p, ArrayParam) and p.disjoint}
+    if self.disjoint_var_params:
+      res |= self.disjoint_var_params
+    return res
 
 
 # --------------------------------------------------------------------------

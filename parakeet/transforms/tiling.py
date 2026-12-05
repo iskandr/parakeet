@@ -322,6 +322,7 @@ def interchanged(
   tile_width = Const(tile_width_val, I)
   n_tiles = lp.tmp(idiv(iadd(ncols, tile_width_val - 1), tile_width), "ntiles")
   total = lp.tmp(imul(n_rows, n_tiles), "total")
+  acc_stride = lp.tmp(imin(tile_width, ncols), "tstride")
   extent = tuple(lp.tmp(d, "k") for d in m.extent)
   total_k = lp.tmp(iprod(extent), "k_total")
 
@@ -429,13 +430,13 @@ def interchanged(
     acc_bufs = []
     for f in folds:
       buf = Var("tile_acc", BufType(f.a.type.strong))
-      work_lp.emit(Alloc(buf, imul(nchunks, tile_width)))
+      work_lp.emit(Alloc(buf, imul(nchunks, acc_stride)))
       owner.owned.append(buf)
       acc_bufs.append(buf)
     work_lp.parallel(
       total,
       lambda inner, chunk, start, stop: run_range(
-        inner, start, stop, inner.tmp(imul(chunk, tile_width), "base"), acc_bufs
+        inner, start, stop, inner.tmp(imul(chunk, acc_stride), "base"), acc_bufs
       ),
       kind="reduce",
       nchunks=nchunks,
@@ -448,7 +449,7 @@ def interchanged(
     acc_bufs = []
     for f in folds:
       buf = Var("tile_acc", BufType(f.a.type.strong))
-      work_lp.emit(Alloc(buf, tile_width))
+      work_lp.emit(Alloc(buf, acc_stride))
       owner.owned.append(buf)
       acc_bufs.append(buf)
     run_range(work_lp, ZERO, total, ZERO, acc_bufs)

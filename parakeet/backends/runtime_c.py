@@ -717,6 +717,9 @@ PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parak
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k) {
+  if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
+  if (PARAKEET_UNLIKELY(a->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(a);
+  if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
   int64_t item = dbl ? 8 : 4;
   int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
   void* fn = rt->gemm[dbl ? 1 : 0];

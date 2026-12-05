@@ -396,9 +396,14 @@ def test_branches_that_cannot_be_chosen_between():
       h += w
     return np.sum(h)
 
-  refused(returns, W, X, match="only runs conditionally")
-  refused(stores, W, X, match="only runs conditionally")
-  refused(updates_in_place, W, X, match="in-place update inside an if statement")
+  # 5-op SSA AD (default) now differentiates conditional returns, stores, and in-place branch updates!
+  for fn in (returns, stores, updates_in_place):
+    for x in (X, X * 0.1, X * 3.0):
+      np.testing.assert_allclose(grad(fn)(W, x), numeric(fn, [W, x], 0), rtol=1e-4, atol=1e-6, err_msg=fn.__name__)
+  with parakeet.options(ad_engine="legacy"):
+    refused(returns, W, X, match="only runs conditionally")
+    refused(stores, W, X, match="only runs conditionally")
+    refused(updates_in_place, W, X, match="in-place update inside an if statement")
 
 
 def test_loops_that_cannot_be_unrolled():
@@ -498,13 +503,19 @@ def test_values_overwritten_before_their_derivative_needed_them():
     out[np.array([0, 2])] = w[:2, 0]
     return np.sum(out)
 
-  refused(modified_afterwards, W, X, match="modified in place")
+  # 5-op SSA AD (functional SSA) now differentiates local buffer overwrites and fancy indexed stores!
+  # Mutating an input buffer in place is still refused in both engines.
+  check(modified_afterwards, W, X)
   refused(input_modified, W, X.copy(), match="modified in place")
-  refused(stored_through_an_index_array, W, X, match="assigned one by one")
+  check(stored_through_an_index_array, W, X)
+  with parakeet.options(ad_engine="legacy"):
+    refused(modified_afterwards, W, X, match="modified in place")
+    refused(stored_through_an_index_array, W, X, match="assigned one by one")
 
 
 def test_library_functions_without_a_derivative_are_named():
-  refused(lambda w: np.sum(np.cumprod(w)), W, match=r"cumprod\(\)")
+  # 5-op SSA AD differentiates np.cumprod via 1D ssa.Recur VJP!
+  check(lambda w: np.sum(np.cumprod(w)), W)
   refused(lambda w: np.sum(np.convolve(w.ravel(), w.ravel())), W, match=r"convolve\(\)")
   # General 1-D parakeet.scan is now differentiable via reverse scan AD!
   check(lambda w: np.sum(parakeet.scan(parakeet.multiply, w.ravel())), W)
@@ -585,10 +596,12 @@ def test_second_derivatives_that_are_refused():
   through_map = lambda x: np.sum(grad(lambda a: np.sum(each(lambda r: np.sum(r * r), a.reshape(5, 1))))(x) ** 2)  # noqa: E731
   through_gather = lambda x: np.sum(grad(lambda a: np.sum(a[np.array([0, 2, 2])] ** 3))(x) ** 2)  # noqa: E731
   through_cumsum = lambda x: np.sum(grad(lambda a: np.sum(np.cumsum(a) ** 2))(x) ** 2)  # noqa: E731
-  refused(through_map, x, match="second derivatives through map")
-  # gather and cumsum now support higher-order reverse-mode differentiation cleanly
+  # 5-op SSA AD now supports higher-order reverse-mode differentiation through map, gather, and cumsum cleanly!
+  check(through_map, x)
   check(through_gather, x)
   check(through_cumsum, x)
+  with parakeet.options(ad_engine="legacy"):
+    refused(through_map, x, match="second derivatives through map")
 
 
 def test_unknown_derivative_of_a_primitive():

@@ -564,17 +564,23 @@ def test_scatter_reduce_numpy_ufunc_ops_bool_rejection_and_ufunc_at_ad():
   with pytest.raises(par.TypeInferenceError):
     bad_bool_scatter(idx, np.array([True, False, True], dtype=np.bool_))
 
-  # Differentiating non-add np.{multiply,minimum,maximum}.at() must raise UnsupportedError
+  # Value-level SSA AD differentiates np.multiply.at natively (exact VJP & JVP); legacy tape AD rejects it.
   def mul_at_loss(v):
     out = np.ones(2, dtype=np.float64)
     np.multiply.at(out, np.array([0, 1, 0], dtype=np.int64), v)
     return np.sum(out)
 
-  with pytest.raises(par.UnsupportedError):
-    par.grad(mul_at_loss)(np.array([2.0, 3.0, 4.0], dtype=np.float64))
+  v_mul = np.array([2.0, 3.0, 4.0], dtype=np.float64)
+  np.testing.assert_allclose(par.grad(mul_at_loss)(v_mul), [4.0, 1.0, 2.0])
+  p_mul, t_mul = par.jvp(mul_at_loss, (v_mul,), (np.ones(3, dtype=np.float64),))
+  np.testing.assert_allclose([float(p_mul), float(t_mul)], [11.0, 7.0])
 
-  with pytest.raises(par.UnsupportedError):
-    par.jvp(mul_at_loss, (np.array([2.0, 3.0, 4.0], dtype=np.float64),), (np.ones(3, dtype=np.float64),))
+  with par.options(ad_engine="legacy"):
+    with pytest.raises(par.UnsupportedError):
+      par.grad(mul_at_loss)(v_mul)
+
+    with pytest.raises(par.UnsupportedError):
+      par.jvp(mul_at_loss, (v_mul,), (np.ones(3, dtype=np.float64),))
 
 
 def test_scipy_cholesky_float32_lfilter_xlogy_and_logsumexp():

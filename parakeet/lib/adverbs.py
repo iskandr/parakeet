@@ -1588,16 +1588,16 @@ def _bool():
 
 @libfunction("gradient")
 def _gradient(el, f, *args, argnum=0, **kwargs):
-  from ..transforms import autodiff
+  from ..ssa import frontend_ad
 
-  return autodiff.differentiate(el, f, argnum, list(args), kwargs, False, "grad")
+  return frontend_ad.differentiate(el, f, argnum, list(args), kwargs, False, "grad")
 
 
 @libfunction("value_and_gradient")
 def _value_and_gradient(el, f, *args, argnum=0, **kwargs):
-  from ..transforms import autodiff
+  from ..ssa import frontend_ad
 
-  return autodiff.differentiate(el, f, argnum, list(args), kwargs, True, "value_and_grad")
+  return frontend_ad.differentiate(el, f, argnum, list(args), kwargs, True, "value_and_grad")
 
 
 class Gradient:
@@ -2109,9 +2109,9 @@ def _checkpoint_inline(el, fn):
 
 @libfunction("jvp_apply")
 def _jvp_staged(el, fn, primals, tangents):
-  from ..transforms.jvp import jvp_call
+  from ..ssa import frontend_ad
 
-  return jvp_call(el, fn, primals, tangents, "jvp")
+  return frontend_ad.jvp_call(el, fn, primals, tangents, "jvp")
 
 
 def jvp(fn, primals, tangents):
@@ -2130,9 +2130,9 @@ def jvp(fn, primals, tangents):
 
 @core.register(jvp)
 def _jvp_inline(el, fn, primals, tangents):
-  from ..transforms.jvp import jvp_call
+  from ..ssa import frontend_ad
 
-  return jvp_call(el, fn, primals, tangents, "jvp")
+  return frontend_ad.jvp_call(el, fn, primals, tangents, "jvp")
 
 
 @libfunction("custom_jvp_call")
@@ -2241,9 +2241,9 @@ def custom_jvp(fn):
 
 @libfunction("vjp_apply")
 def _vjp_apply_staged(el, fn, primals, cotangent):
-  from ..transforms.jvp import vjp_apply
+  from ..ssa import frontend_ad
 
-  return vjp_apply(el, fn, primals, cotangent, "vjp")
+  return frontend_ad.vjp_apply(el, fn, primals, cotangent, "vjp")
 
 
 def vjp(fn, *primals):
@@ -2298,9 +2298,9 @@ def linear_transpose(linear_fn, *example_inputs):
 
 @libfunction("hvp_apply")
 def _hvp_staged(el, fn, primals, tangents, argnum=None):
-  from ..transforms.jvp import hvp_call
+  from ..ssa import frontend_ad
 
-  return hvp_call(el, fn, primals, tangents, argnum=argnum, what="hvp")
+  return frontend_ad.hvp_call(el, fn, primals, tangents, argnum=argnum, what="hvp")
 
 
 def hvp(fn, primals, tangents, argnum=None):
@@ -2317,9 +2317,9 @@ def hvp(fn, primals, tangents, argnum=None):
 
 @core.register(hvp)
 def _hvp_inline(el, fn, primals, tangents, argnum=None):
-  from ..transforms.jvp import hvp_call
+  from ..ssa import frontend_ad
 
-  return hvp_call(el, fn, primals, tangents, argnum=argnum, what="hvp")
+  return frontend_ad.hvp_call(el, fn, primals, tangents, argnum=argnum, what="hvp")
 
 
 @libfunction("jacfwd_apply")

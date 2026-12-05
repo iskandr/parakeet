@@ -587,6 +587,29 @@ def _cut_penalty(
           penalty += 100
         else:
           penalty += 10
+      elif b in post_red_reads and is_red:
+        # Even when saved for backward, avoid cutting between Q/K/V projections and Attention!
+        penalty += 40
+  # Penalize severing sibling contractions that share an input buffer (e.g. Q vs K/V reading ln1)
+  # across ``cut``, which breaks horizontal shared-factor GEMM fusion!
+  pre_red_inputs: set[int] = set()
+  for i in range(win_lo, cut):
+    if _is_heavy(stmts[i]):
+      _, has_red = _stmt_written_bufs(stmts[i])
+      if has_red:
+        rs_i, _ = _stmt_read_bufs(stmts[i])
+        pre_red_inputs.update(rs_i)
+  if pre_red_inputs:
+    post_red_inputs: set[int] = set()
+    for j in range(cut, min(n, win_hi)):
+      if _is_heavy(stmts[j]):
+        _, has_red = _stmt_written_bufs(stmts[j])
+        if has_red:
+          rs_j, _ = _stmt_read_bufs(stmts[j])
+          post_red_inputs.update(rs_j)
+    shared_sib = pre_red_inputs & post_red_inputs
+    if shared_sib:
+      penalty += 150 * len(shared_sib)
   return penalty
 
 
@@ -844,7 +867,8 @@ def _find_candidate_span_groups(
       if sig in seen_groups:
         continue
       seen_groups.add(sig)
-      score = span_len * (len(spans) - 1)
+      cut_pen = _cut_penalty(stmts, s0, e0, last_use) if last_use is not None else 0
+      score = span_len * (len(spans) - 1) - min(cut_pen // 2, span_len)
       scored.append((score, spans))
 
   scored.sort(key=lambda item: -item[0])
@@ -1087,12 +1111,15 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
 
       new_dim_samples: dict[int, int] = {}
       new_dim_facts: dict[int, tuple] = {}
+      new_disjoint: set[int] = set()
       for orig_i, p in zip(keep_indices, new_params, strict=True):
         old_uid = sub_fn.params[orig_i].uid  # type: ignore[union-attr]
         if old_uid in sub_fn.dim_samples:
           new_dim_samples[p.uid] = sub_fn.dim_samples[old_uid]
         if old_uid in sub_fn.dim_facts:
           new_dim_facts[p.uid] = sub_fn.dim_facts[old_uid]
+        if old_uid in sub_fn.disjoint_var_params:
+          new_disjoint.add(p.uid)
 
       sub_fn.params = new_params
       sub_fn.body = new_body
@@ -1100,6 +1127,7 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
       sub_fn.scope = new_scope
       sub_fn.dim_samples = new_dim_samples
       sub_fn.dim_facts = new_dim_facts
+      sub_fn.disjoint_var_params = new_disjoint
       for site_idx in sites:
         c = fn.body[site_idx]
         assert isinstance(c, ir.CallSub)
@@ -1279,7 +1307,11 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
     sub_results = [cloner.var(v) for v in esc0]
     sub_scope.owned = [cloner.var(v) for v in own0]
 
-    # Propagate consistent dim_samples and dim_facts to sub_fn params for optimal tiling/scheduling
+    # Propagate consistent dim_samples and dim_facts (including derived integer params
+    # like `dim = B * T` or `head_dim = C // H`) to sub_fn params for optimal tiling/scheduling
+    from .analysis import BufferInfo, IndexFacts
+
+    fn_facts = IndexFacts.from_function(fn) if fn.dim_facts else None
     sub_dim_samples: dict[int, int] = {}
     sub_dim_facts: dict[int, tuple] = {}
     for p_idx, p in enumerate(sub_params):
@@ -1288,11 +1320,60 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
         val = next(iter(samples))
         if val is not None:
           sub_dim_samples[p.uid] = val
-      facts_entries = {fn.dim_facts.get(occ[2][p_idx].uid) for occ in best_group}
-      if len(facts_entries) == 1:
-        entry = next(iter(facts_entries))
-        if entry is not None:
-          sub_dim_facts[p.uid] = entry
+      raw_entries = [fn.dim_facts.get(occ[2][p_idx].uid) for occ in best_group]
+      if all(e is not None for e in raw_entries):
+        uniq_entries = set(raw_entries)
+        if len(uniq_entries) == 1:
+          sub_dim_facts[p.uid] = raw_entries[0]  # type: ignore[assignment]
+        else:
+          all_guards: set[tuple] = set()
+          infos: set = set()
+          for e in raw_entries:
+            assert e is not None
+            if len(e) == 2:
+              infos.add(e[0])
+              all_guards.update(e[1])
+            else:
+              infos.add(e[2])
+              all_guards.add(e)
+          if len(infos) == 1 and all_guards:
+            sub_dim_facts[p.uid] = (next(iter(infos)), tuple(sorted(all_guards, key=lambda g: (g[0], g[1]))))
+      elif fn_facts is not None and not isinstance(p.type, BufType) and p.type.kind in "iu":
+        derived_infos: set = set()
+        derived_guards: set[tuple] = set()
+        all_known = True
+        for occ in best_group:
+          d_info, d_deps = fn_facts.dim_info(occ[2][p_idx])
+          if d_info.is_top:
+            all_known = False
+            break
+          derived_infos.add(d_info)
+          derived_guards.update(d_deps)
+        if all_known and len(derived_infos) == 1:
+          sub_dim_facts[p.uid] = (next(iter(derived_infos)), tuple(sorted(derived_guards, key=lambda g: (g[0], g[1]))))
+
+    # Propagate proven buffer disjointness for BufType subfunction params when every
+    # CallSub site passes a buffer provably non-aliasing every other BufType arg at that site.
+    fn_binfo = BufferInfo.analyze(fn)
+    sub_disjoint_var_params: set[int] = set()
+    buf_param_indices = [
+      idx for idx, p in enumerate(sub_params) if isinstance(p, ir.Var) and isinstance(p.type, BufType)
+    ]
+    for p_idx in buf_param_indices:
+      all_disjoint = True
+      for occ in best_group:
+        caller_v = occ[2][p_idx]
+        for o_idx in buf_param_indices:
+          if o_idx == p_idx:
+            continue
+          other_v = occ[2][o_idx]
+          if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
+            all_disjoint = False
+            break
+        if not all_disjoint:
+          break
+      if all_disjoint:
+        sub_disjoint_var_params.add(sub_params[p_idx].uid)
 
     sub_fn = ir.Function(
       name=f"{fn.name}_block_{sub_idx}",
@@ -1304,6 +1385,7 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
       dim_facts=sub_dim_facts,
       dim_samples=sub_dim_samples,
       dim_guards=fn.dim_guards,
+      disjoint_var_params=sub_disjoint_var_params,
     )
     sub_fn._is_subfunction = True  # type: ignore[attr-defined]
     fn.subfunctions.append(sub_fn)

@@ -230,8 +230,13 @@ def test_expand_comprehension_rejects_ad_and_impure_inner_iter():
     vals = [x[i] * x[j] for i in range(n) for j in range(i + 1, n)]
     return np.sum(vals)
 
-  with pytest.raises(UnsupportedError, match="differentiating"):
-    pk.grad(ragged_sum, wrt=0)(np.array([1.0, 2.0, 3.0, 4.0]), np.array([0, 2, 4]))
+  # Value-level SSA AD differentiates ragged comprehensions natively; legacy tape AD rejects them.
+  g_rag = pk.grad(ragged_sum, wrt=0)(np.array([1.0, 2.0, 3.0, 4.0]), np.array([0, 2, 4]))
+  np.testing.assert_allclose(g_rag, [0.0, 1.0, 0.0, 1.0])
+
+  with pk.options(ad_engine="legacy"):
+    with pytest.raises(UnsupportedError, match="differentiating"):
+      pk.grad(ragged_sum, wrt=0)(np.array([1.0, 2.0, 3.0, 4.0]), np.array([0, 2, 4]))
 
   with pytest.raises(UnsupportedError, match="differentiating"):
     pk.grad(filtered_2d_sum)(np.array([1.0, 2.0, 3.0]))

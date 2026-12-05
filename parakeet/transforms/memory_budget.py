@@ -5737,14 +5737,158 @@ def _run_reduce_two_stream(
   return True, _unflatten_runtime_result(template_box[0], acc_leaves)
 
 
-def auto_footprint_cache_key(args: tuple) -> tuple | None:
-  """Build a sound cache key capturing all array shapes/dtypes, residency, and scalar extents.
+def _alloc_relevant_scalar_indices(spec: Any) -> frozenset[int] | None:
+  """Return parameter indices of scalar ``int``/``bool`` args that can affect memory footprint.
+
+  Computed once and cached on ``spec._alloc_relevant_scalar_indices``. Returns ``None`` if
+  the specialization has no IR function to inspect (callers conservatively key on all
+  ``int``/``bool`` args).
+  """
+  cached = getattr(spec, "_alloc_relevant_scalar_indices", None)
+  if cached is not None:
+    return cached
+  fn = getattr(spec, "function", None)
+  if fn is None or not isinstance(fn, ir.Function):
+    return None
+
+  all_fns = [fn, *fn.subfunctions]
+  # Map scalar var uid -> set of scalar var uids it depends on (through Assign / CallSub).
+  deps: dict[int, set[int]] = {}
+  # Seed set of scalar var uids whose runtime values can influence peak footprint or vendor workspace.
+  relevant: set[int] = set()
+
+  def _expr_scalar_uids(expr: ir.Expr) -> set[int]:
+    uids: set[int] = set()
+    for x in ir.walk_expr(expr):
+      if isinstance(x, ir.Var) and not isinstance(x.type, BufType):
+        uids.add(x.uid)
+    return uids
+
+  def _block_has_footprint_effect(stmts: list[ir.Stmt]) -> bool:
+    for st in ir.walk_stmts(stmts):
+      if isinstance(st, (ir.Alloc, ir.Release, ir.CallSub, ir.ParLoop)):
+        return True
+      if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+        return True
+    return False
+
+  # Collect control-flow guards and CallSub connections so backward closure reaches all relevant params.
+  if_guards: list[tuple[set[int], set[int]]] = []  # (cond_uids, scalar_vars_written_in_branches)
+  call_edges: list[tuple[ir.CallSub, ir.Function]] = []
+
+  for f in all_fns:
+    for st in ir.walk_stmts(f.body):
+      if isinstance(st, ir.Alloc):
+        relevant.update(_expr_scalar_uids(st.count))
+      elif isinstance(st, ir.Assign):
+        rhs_uids = _expr_scalar_uids(st.value)
+        if isinstance(st.var.type, BufType):
+          # Scalar condition inside Select choosing between buffers affects buffer aliasing/lifetime.
+          relevant.update(rhs_uids)
+        elif rhs_uids:
+          deps.setdefault(st.var.uid, set()).update(rhs_uids)
+      elif isinstance(st, ir.If):
+        cond_uids = _expr_scalar_uids(st.cond)
+        if cond_uids:
+          if _block_has_footprint_effect(st.then) or _block_has_footprint_effect(st.orelse):
+            relevant.update(cond_uids)
+          else:
+            written: set[int] = set()
+            for sub_st in ir.walk_stmts(st.then):
+              if isinstance(sub_st, ir.Assign) and not isinstance(sub_st.var.type, BufType):
+                written.add(sub_st.var.uid)
+            for sub_st in ir.walk_stmts(st.orelse):
+              if isinstance(sub_st, ir.Assign) and not isinstance(sub_st.var.type, BufType):
+                written.add(sub_st.var.uid)
+            if written:
+              if_guards.append((cond_uids, written))
+      elif isinstance(st, ir.ParLoop):
+        relevant.update(_expr_scalar_uids(st.total))
+      elif isinstance(st, ir.ForRange):
+        bound_uids = _expr_scalar_uids(st.start) | _expr_scalar_uids(st.stop) | _expr_scalar_uids(st.step)
+        if bound_uids:
+          if _block_has_footprint_effect(st.body):
+            relevant.update(bound_uids)
+          else:
+            written = {
+              sub_st.var.uid
+              for sub_st in ir.walk_stmts(st.body)
+              if isinstance(sub_st, ir.Assign) and not isinstance(sub_st.var.type, BufType)
+            }
+            if written:
+              if_guards.append((bound_uids, written))
+      elif isinstance(st, ir.IndexTile):
+        for d in st.plan.shape:
+          relevant.update(_expr_scalar_uids(d))
+        if hasattr(st.plan, "reduce") and st.plan.reduce is not None:
+          for d in st.plan.reduce.shape:
+            relevant.update(_expr_scalar_uids(d))
+      elif isinstance(
+        st,
+        (ir.IndexMap, ir.IndexReduce, ir.IndexScan, ir.IndexFilter, ir.IndexExpand, ir.IndexScatter, ir.IndexWavefront),
+      ):
+        for d in st.shape:
+          relevant.update(_expr_scalar_uids(d))
+      elif isinstance(st, ir.CallSub) and 0 <= st.sub_idx < len(fn.subfunctions):
+        sub = fn.subfunctions[st.sub_idx]
+        call_edges.append((st, sub))
+        for out_v, sub_r in zip(st.outs, sub.results):
+          if not isinstance(out_v.type, BufType) and isinstance(sub_r, ir.Expr):
+            r_uids = _expr_scalar_uids(sub_r)
+            if r_uids:
+              deps.setdefault(out_v.uid, set()).update(r_uids)
+
+  # Backward fixed-point closure through scalar Assigns, control guards, and CallSub params.
+  changed = True
+  while changed:
+    changed = False
+    for uid in tuple(relevant):
+      for dep in deps.get(uid, ()):
+        if dep not in relevant:
+          relevant.add(dep)
+          changed = True
+    for cond_uids, written in if_guards:
+      if written & relevant:
+        before = len(relevant)
+        relevant.update(cond_uids)
+        if len(relevant) > before:
+          changed = True
+    for call_st, sub in call_edges:
+      for a_expr, sp in zip(call_st.args, sub.params):
+        if isinstance(sp, ir.Var) and not isinstance(sp.type, BufType) and sp.uid in relevant:
+          before = len(relevant)
+          relevant.update(_expr_scalar_uids(a_expr))
+          if len(relevant) > before:
+            changed = True
+
+  rel_indices = frozenset(
+    idx
+    for idx, p in enumerate(fn.params)
+    if isinstance(p, ir.Var) and not isinstance(p.type, BufType) and p.uid in relevant
+  )
+  spec._alloc_relevant_scalar_indices = rel_indices
+  return rel_indices
+
+
+def auto_footprint_cache_key(args: tuple, spec: Any = None) -> tuple | None:
+  """Build a sound cache key capturing all array shapes/dtypes, residency, and alloc-relevant scalars.
+
+  Scalar ``int``/``bool`` arguments proven by :func:`_alloc_relevant_scalar_indices` not to
+  influence any allocation size, branch-guarded allocation, loop bound affecting allocations,
+  or vendor workspace dimension (e.g., an Adam step counter) are keyed only by type so warm
+  training loops do not suffer per-step footprint cache misses.
 
   Returns ``None`` if any argument is an unguarded container (list, dict, dataclass, etc.)
   whose inner dimensions could vary across calls.
   """
+  rel_indices: frozenset[int] | None = None
+  if spec is not None:
+    fn = getattr(spec, "function", None)
+    if fn is not None and len(args) == len(fn.params):
+      rel_indices = _alloc_relevant_scalar_indices(spec)
+
   parts: list[Any] = []
-  for a in args:
+  for idx, a in enumerate(args):
     if isinstance(a, np.ndarray):
       parts.append(("arr", a.shape, a.dtype))
     elif _is_resident_cuda_leaf(a):
@@ -5752,9 +5896,15 @@ def auto_footprint_cache_key(args: tuple) -> tuple | None:
     elif getattr(a, "__parakeet_device_array__", False):
       parts.append(("dev_staged", getattr(a, "device", None), getattr(a, "shape", ()), getattr(a, "dtype", None)))
     elif isinstance(a, (bool, np.bool_)):
-      parts.append(("bool", bool(a)))
+      if rel_indices is None or idx in rel_indices:
+        parts.append(("bool", bool(a)))
+      else:
+        parts.append(("bool_ign",))
     elif isinstance(a, (int, np.integer)):
-      parts.append(("int", int(a)))
+      if rel_indices is None or idx in rel_indices:
+        parts.append(("int", int(a)))
+      else:
+        parts.append(("int_ign",))
     elif isinstance(a, (float, np.floating, complex, np.complexfloating)):
       parts.append(("float", type(a)))
     elif a is None:
@@ -5765,7 +5915,7 @@ def auto_footprint_cache_key(args: tuple) -> tuple | None:
 
 
 def _record_auto_peak(spec, args: tuple, peak_bytes: int, plan: Any = None) -> None:
-  cache_key = auto_footprint_cache_key(args)
+  cache_key = auto_footprint_cache_key(args, spec=spec)
   if cache_key is None:
     return
   cache = getattr(spec, "_auto_peak_cache", None)
@@ -5900,7 +6050,7 @@ def run_with_vram_budget(
   total_vram = 0
   if auto_mode:
     spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
-    leaf_key = auto_footprint_cache_key(tuple(leaves))
+    leaf_key = auto_footprint_cache_key(tuple(leaves), spec=spec)
     peak_cache = getattr(spec, "_auto_peak_cache", None)
     cached_peak = None if (peak_cache is None or leaf_key is None) else peak_cache.get(leaf_key)
     info = mem_info

@@ -1667,7 +1667,14 @@ class CudaDevice(DeviceBase):
 
   @classmethod
   def get(cls) -> CudaDevice:
+    simulate = os.environ.get("PARAKEET_CUDA_SIMULATE", "").strip().lower() not in ("", "0", "false", "no")
     with cls._lock:
+      if (
+        cls._instance is not None
+        and getattr(cls._instance, "_from_env_sim", False)
+        and cls._instance.simulated != simulate
+      ):
+        cls._instance = None
       if cls._instance is None:
         cls._instance = cls()
       return cls._instance
@@ -1678,6 +1685,7 @@ class CudaDevice(DeviceBase):
     self.device_name = self.driver.device_name
     self.profile = self.driver.profile
     self.simulated = simulate
+    self._from_env_sim = True
     self._err_cap = 256
     self._cuda_graphs_enabled = os.environ.get("PARAKEET_CUDA_GRAPHS", "1").strip().lower() not in (
       "",

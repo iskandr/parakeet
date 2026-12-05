@@ -651,8 +651,13 @@ def fuse_vertical_pair(
           consumer.folds[:] = new_folds
           return consumer, buf.uid
 
-    if isinstance(consumer, IndexScatter) and facts.same_shape(producer.shape, consumer.shape):
+    if (
+      isinstance(consumer, IndexScatter)
+      and facts.same_shape(producer.shape, consumer.shape)
+      and not any(isinstance(t, (IndexReduce, IndexMap, ir.ForRange, ir.While)) for t in ir.walk_stmts(prefix))
+    ):
       # Map -> Scatter: fuse producer elementwise map directly into IndexScatter
+      # (never fuse contractions/reductions into a Scatter, which destroys BLAS GEMM & GPU shared tiling!)
       elem = Var("v", buf.type.elt)
       inliner = Cloner({u.uid: v for u, v in zip(producer.index, consumer.index)})
       inlined_prefix = inliner.block(prefix)

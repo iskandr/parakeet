@@ -225,13 +225,20 @@ class IndexFacts:
     values: dict[int, Expr] = {}
     vmap: dict[int, Var] = {}
     dfacts: dict[int, tuple[DimInfo, frozenset[tuple]]] = {}
+
+    def _unpack_dim_fact(entry: tuple) -> tuple[DimInfo, frozenset[tuple]]:
+      if len(entry) == 2:
+        info, guards = entry
+        return info, frozenset(guards)
+      leaf_idx, axis, info = entry
+      return info, frozenset({(leaf_idx, axis, info)})
+
     for p in fn.params:
       if isinstance(p, Var):
         vmap[p.uid] = p
         entry = fn.dim_facts.get(p.uid)
         if entry is not None:
-          leaf_idx, axis, info = entry
-          dfacts[p.uid] = (info, frozenset({(leaf_idx, axis, info)}))
+          dfacts[p.uid] = _unpack_dim_fact(entry)
       else:
         vmap[p.offset.uid] = p.offset
         if p.strides is None:
@@ -241,8 +248,7 @@ class IndexFacts:
           vmap[d.uid] = d
           entry = fn.dim_facts.get(d.uid)
           if entry is not None:
-            leaf_idx, axis, info = entry
-            dfacts[d.uid] = (info, frozenset({(leaf_idx, axis, info)}))
+            dfacts[d.uid] = _unpack_dim_fact(entry)
         if p.strides:
           for st in p.strides:
             vmap[st.uid] = st

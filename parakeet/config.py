@@ -178,6 +178,8 @@ class Config:
   verify: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY", True))
   #: Run incremental-vs-fresh AnalysisContext verification after every rewriting pass.
   verify_analysis: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY_ANALYSIS", False))
+  #: Autodiff engine: "ssa" (default 5-op value-level SSA AD) or "legacy" (tape oracle).
+  ad_engine: str = field(default_factory=lambda: os.environ.get("PARAKEET_AD_ENGINE", "ssa"))
 
   def __getattr__(self, name: str):
     # only reached for names that are not settings: the option names of Parakeet 0.x
@@ -195,6 +197,8 @@ class Config:
       raise ValueError("device_fallback must be 'warn', 'silent' or 'error'")
     if name == "cuda_compiler" and value not in ("ptx", "nvrtc", "nvcc"):
       raise ValueError("cuda_compiler must be 'ptx', 'nvrtc' or 'nvcc'")
+    if name == "ad_engine" and value not in ("ssa", "legacy"):
+      raise ValueError("ad_engine must be 'ssa' or 'legacy'")
     if name == "num_threads":
       value = max(1, int(value))
     if name == "skip_transforms":
