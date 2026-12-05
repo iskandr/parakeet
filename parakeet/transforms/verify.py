@@ -18,6 +18,7 @@ invariants the middle end and backends depend on:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import IntEnum
 
 from ..config import config
 from ..errors import BackendUnavailable, InternalError, SourceLocation
@@ -191,59 +192,60 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
   def check_block(block: list[ir.Stmt], visible: _ScopedSet) -> None:
     """Walk statements in order, enforcing typing, scoping, and operator-isolation invariants."""
     for s in block:
-      if isinstance(s, Assign):
-        check_expr(s.value, visible, f"assignment to {s.var.name}")
-        visible.add(s.var.uid)
-      elif isinstance(s, Store):
-        if s.buf.uid not in visible:
-          _fail(fn, phase, f"Store target {s.buf.name} is not in scope")
-        if not isinstance(s.buf.type, BufType):
-          _fail(fn, phase, f"Store into non-buffer {s.buf.name}: {s.buf.type}")
-        if not _is_int(s.index.type):
-          _fail(fn, phase, f"Store index on {s.buf.name} has non-integer type {s.index.type}")
-        if not isinstance(s.value.type, ScalarType):
-          _fail(fn, phase, f"Store value into {s.buf.name} has non-scalar type {s.value.type}")
-        check_expr(s.index, visible, f"Store index on {s.buf.name}")
-        check_expr(s.value, visible, f"Store value on {s.buf.name}")
-      elif isinstance(s, Alloc):
-        if not isinstance(s.var.type, BufType):
-          _fail(fn, phase, f"Alloc target {s.var.name} has non-buffer type {s.var.type}")
-        if not _is_int(s.count.type):
-          _fail(fn, phase, f"Alloc count for {s.var.name} has non-integer type {s.count.type}")
-        check_expr(s.count, visible, f"Alloc {s.var.name}")
-        visible.add(s.var.uid)
-      elif isinstance(s, Incref):
-        if not isinstance(s.buf.type, BufType):
-          _fail(fn, phase, f"Incref on non-buffer expression of type {s.buf.type}")
-        check_expr(s.buf, visible, "Incref")
-      elif isinstance(s, Release):
+      st = type(s)
+      if st is Assign:
+        check_expr(s.value, visible, f"assignment to {s.var.name}")  # type: ignore[union-attr]
+        visible.add(s.var.uid)  # type: ignore[union-attr]
+      elif st is Store:
+        if s.buf.uid not in visible:  # type: ignore[union-attr]
+          _fail(fn, phase, f"Store target {s.buf.name} is not in scope")  # type: ignore[union-attr]
+        if not isinstance(s.buf.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Store into non-buffer {s.buf.name}: {s.buf.type}")  # type: ignore[union-attr]
+        if not _is_int(s.index.type):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Store index on {s.buf.name} has non-integer type {s.index.type}")  # type: ignore[union-attr]
+        if not isinstance(s.value.type, ScalarType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Store value into {s.buf.name} has non-scalar type {s.value.type}")  # type: ignore[union-attr]
+        check_expr(s.index, visible, f"Store index on {s.buf.name}")  # type: ignore[union-attr]
+        check_expr(s.value, visible, f"Store value on {s.buf.name}")  # type: ignore[union-attr]
+      elif st is Alloc:
+        if not isinstance(s.var.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Alloc target {s.var.name} has non-buffer type {s.var.type}")  # type: ignore[union-attr]
+        if not _is_int(s.count.type):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Alloc count for {s.var.name} has non-integer type {s.count.type}")  # type: ignore[union-attr]
+        check_expr(s.count, visible, f"Alloc {s.var.name}")  # type: ignore[union-attr]
+        visible.add(s.var.uid)  # type: ignore[union-attr]
+      elif st is Incref:
+        if not isinstance(s.buf.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Incref on non-buffer expression of type {s.buf.type}")  # type: ignore[union-attr]
+        check_expr(s.buf, visible, "Incref")  # type: ignore[union-attr]
+      elif st is Release:
         # Loop-carried buffer holders (``keep_N``) are NULL-initialised at function entry
         # and released at the top of a loop before their first assignment.
-        if s.var.uid not in visible and s.var.uid not in allocated_bufs:
-          _fail(fn, phase, f"Release of {s.var.name} not in scope")
-        if not isinstance(s.var.type, BufType):
-          _fail(fn, phase, f"Release of non-buffer {s.var.name}: {s.var.type}")
-      elif isinstance(s, ReleaseScope):
-        check_scope(s.scope)
-      elif isinstance(s, Check):
-        if not isinstance(s.cond.type, ScalarType):
-          _fail(fn, phase, f"Check condition has non-scalar type {s.cond.type}")
-        check_expr(s.cond, visible, "Check condition")
-        for arg in s.args:
+        if s.var.uid not in visible and s.var.uid not in allocated_bufs:  # type: ignore[union-attr]
+          _fail(fn, phase, f"Release of {s.var.name} not in scope")  # type: ignore[union-attr]
+        if not isinstance(s.var.type, BufType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Release of non-buffer {s.var.name}: {s.var.type}")  # type: ignore[union-attr]
+      elif st is ReleaseScope:
+        check_scope(s.scope)  # type: ignore[union-attr]
+      elif st is Check:
+        if not isinstance(s.cond.type, ScalarType):  # type: ignore[union-attr]
+          _fail(fn, phase, f"Check condition has non-scalar type {s.cond.type}")  # type: ignore[union-attr]
+        check_expr(s.cond, visible, "Check condition")  # type: ignore[union-attr]
+        for arg in s.args:  # type: ignore[union-attr]
           check_expr(arg, visible, "Check argument")
-      elif isinstance(s, ir.CallSub):
-        if not (0 <= s.sub_idx < len(fn.subfunctions)):
-          _fail(fn, phase, f"CallSub references invalid subfunction index {s.sub_idx}")
-        sub = fn.subfunctions[s.sub_idx]
-        if len(s.args) != len(sub.params):
-          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.params)} args, got {len(s.args)}")
-        if len(s.outs) != len(sub.results):
-          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.results)} outs, got {len(s.outs)}")
-        for arg in s.args:
-          check_expr(arg, visible, f"CallSub[{s.sub_idx}] argument")
-        for out in s.outs:
+      elif st is ir.CallSub:
+        if not (0 <= s.sub_idx < len(fn.subfunctions)):  # type: ignore[union-attr]
+          _fail(fn, phase, f"CallSub references invalid subfunction index {s.sub_idx}")  # type: ignore[union-attr]
+        sub = fn.subfunctions[s.sub_idx]  # type: ignore[union-attr]
+        if len(s.args) != len(sub.params):  # type: ignore[union-attr]
+          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.params)} args, got {len(s.args)}")  # type: ignore[union-attr]
+        if len(s.outs) != len(sub.results):  # type: ignore[union-attr]
+          _fail(fn, phase, f"CallSub[{s.sub_idx}] expects {len(sub.results)} outs, got {len(s.outs)}")  # type: ignore[union-attr]
+        for arg in s.args:  # type: ignore[union-attr]
+          check_expr(arg, visible, f"CallSub[{s.sub_idx}] argument")  # type: ignore[union-attr]
+        for out in s.outs:  # type: ignore[union-attr]
           visible.add(out.uid)
-      elif isinstance(s, If):
+      elif st is If:
         if not isinstance(s.cond.type, ScalarType):
           _fail(fn, phase, f"If condition has non-scalar type {s.cond.type}")
         check_expr(s.cond, visible, "If condition")
@@ -828,4 +830,84 @@ def verify_target_hull(
   return violations
 
 
-__all__ = ["TargetHullViolation", "check_target_hull", "verify", "verify_schedule", "verify_target_hull"]
+class LoweringLevel(IntEnum):
+  """Five progressive lowering levels enforced by :func:`verify_level`.
+
+  * ``VALUE_SSA`` (0): 5-op value-level SSA (``Map``, ``Reduce``, ``Recur``, ``Expand``, ``Scatter``).
+  * ``ALGEBRAIC_SSA`` (1): Post-AD / algebraically simplified 5-op SSA (no AD boundary barriers).
+  * ``BUFFERIZED_OPS`` (2): Bufferized ``Index*`` operator IR (explicit buffers & scopes, no ``ParLoop``).
+  * ``SCHEDULED_OPS`` (3): Bufferized ``Index*`` IR with attached hardware :class:`~parakeet.syntax.ir.OpSchedule`.
+  * ``LOWERED_LOOPS`` (4): Fully lowered loop IR (zero high-level ``Index*`` operators) + target semantic hull.
+  """
+
+  VALUE_SSA = 0
+  ALGEBRAIC_SSA = 1
+  BUFFERIZED_OPS = 2
+  SCHEDULED_OPS = 3
+  LOWERED_LOOPS = 4
+
+
+def verify_level(
+  fn,
+  level: LoweringLevel | int,
+  phase: str = "",
+  *,
+  target: TargetProfile | None = None,
+  allow_legacy: bool = True,
+  verify_subs: bool = True,
+) -> None:
+  """Verify that ``fn`` satisfies every structural invariant of progressive-lowering ``level``.
+
+  Raises :class:`~parakeet.errors.InternalError` on any IR invariant violation (or
+  :class:`~parakeet.errors.BackendUnavailable` at ``LOWERED_LOOPS`` if ``target``'s
+  semantic hull is exceeded under ``device_fallback="error"``).
+  """
+  lvl = LoweringLevel(level)
+  label = phase or f"level {int(lvl)} ({lvl.name})"
+
+  if lvl in (LoweringLevel.VALUE_SSA, LoweringLevel.ALGEBRAIC_SSA):
+    from ..ssa import ir as ssa
+    from ..ssa.verify import verify_ssa
+
+    if not isinstance(fn, ssa.Function):
+      raise InternalError(
+        f"IR verification failed ({label}): level {lvl.name} requires ssa.Function, got {type(fn).__name__}"
+      )
+    verify_ssa(fn, label, allow_legacy=allow_legacy)
+    if lvl is LoweringLevel.ALGEBRAIC_SSA:
+      for st in ssa.walk_ssa_stmts(fn.body):
+        if isinstance(st, (ssa.StopGrad, ssa.Checkpoint, ssa.CustomAD)):
+          raise InternalError(
+            f"IR verification failed ({label}): residual AD barrier {type(st).__name__} in {fn.name} at level ALGEBRAIC_SSA"
+          )
+    return
+
+  if not isinstance(fn, Function):
+    raise InternalError(
+      f"IR verification failed ({label}): level {lvl.name} requires ir.Function, got {type(fn).__name__}"
+    )
+  verify(fn, label, verify_subs=verify_subs)
+
+  if lvl is LoweringLevel.BUFFERIZED_OPS:
+    for st in ir.walk_stmts(fn.body):
+      if isinstance(st, ParLoop):
+        _fail(fn, label, "premature ParLoop present at level BUFFERIZED_OPS")
+  elif lvl is LoweringLevel.SCHEDULED_OPS:
+    verify_schedule(fn, label)
+  elif lvl is LoweringLevel.LOWERED_LOOPS:
+    for st in ir.walk_stmts(fn.body):
+      if isinstance(st, ir.OPERATORS):
+        _fail(fn, label, f"unlowered operator {type(st).__name__} present at level LOWERED_LOOPS")
+    if target is not None:
+      verify_target_hull(fn, target)
+
+
+__all__ = [
+  "LoweringLevel",
+  "TargetHullViolation",
+  "check_target_hull",
+  "verify",
+  "verify_level",
+  "verify_schedule",
+  "verify_target_hull",
+]

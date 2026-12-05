@@ -11,14 +11,14 @@ late vendor-library matching.
 | **1** | **Call-Time Specialization** | Classifies dtypes, ranks, `LayoutKey`, scalar/struct schemas, and power-of-2 alignment buckets (`DimInfo`) |
 | **2** | **Front-End Elaboration & Autodiff** | Staged interpreter lowers Python / NumPy / `par.*` syntax directly into coordinate-driven `Index*` operators (and `grad`/`jvp`/`hvp` adjoints); dissolves Python structs |
 | **3** | **Repeated-Block Outlining** | Fingerprints homogeneous layers and outlines each equivalence class into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) ($O(1)$ compile time in depth `L`) |
-| **4** | **Algebraic Normalization & Fusion** | Shared `AnalysisContext`, opt-in 5-op SSA bridge (`parakeet/ssa/`), [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion |
+| **4** | **Algebraic Normalization & Fusion** | Shared `AnalysisContext`, always-on 5-op SSA IR (`parakeet/ssa/`), [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) rewrites, GVE, contraction reassociation, and producer-consumer / sibling fusion |
 | **5** | **Tiling, Out-of-Core Chunking & Bufferization** | On-chip cache/SRAM tiling ([`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile), [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan), [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan), `WavefrontBlocking`), live-VRAM out-of-core chunking (`memory_budget="auto"` via `cuMemGetInfo`), and alias-safe bufferization / arena planning |
-| **6** | **Target Scheduling & Lowering** | Attaches [`OpSchedule`](ir-reference.md#parakeet.syntax.ir.OpSchedule) (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) / [`ForRange`](ir-reference.md#parakeet.syntax.ir.ForRange), verifies `verify_target_hull`, and plans CUDA Graph DAGs |
+| **6** | **Target Scheduling & Lowering** | Attaches [`OpSchedule`](ir-reference.md#parakeet.syntax.ir.OpSchedule) (CPU threads/SIMD, GPU grid/block/warp/Tensor-Core geometry), lowers to [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) / [`ForRange`](ir-reference.md#parakeet.syntax.ir.ForRange), enforces the 5-level progressive-lowering verifier ([`LoweringLevel`](api.md#parakeet.LoweringLevel) / [`verify_level`](api.md#parakeet.verify_level)) + [`verify_target_hull`](api.md#parakeet.verify_target_hull), and plans CUDA Graph DAGs |
 | **7** | **Code Generation & Late Vendor-Library Matching** | Emits C99, Apple Metal (MSL), CUDA C++ / Direct PTX (`mma.sync`, `cp.async`), and late-matches eligible dense contractions to `cblas_?gemm` / `cublasLt` when compiled fusion does not win |
 
 <figure markdown="span">
-  ![Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 SSA target order](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Figure 1.</strong> Parakeet's shipping compilation pipeline on <code>master</code>, including the explicit <strong>Tiling, Out-of-Core Chunking &amp; Bufferization</strong> stage, the always-on 5-op SSA bridge (skippable via <code>skip_transforms=("ssa ir",)</code>), and the Wave 6 SSA target pass order (<code>#253</code> / <code>#133</code>).</figcaption>
+  ![Parakeet compiler architecture: from Python, NumPy, PyTorch, and pandas code through type specialization and coordinate lowering, 5-op SSA IR and autodiff, algebraic fusion and tiling, to native CPU, Metal, CUDA, and optional vendor BLAS](assets/diag-compiler-overview.svg)
+  <figcaption><strong>Figure 1.</strong> Parakeet's compilation pipeline from Python array code through type specialization, 5-op value-level SSA IR &amp; autodiff, algebraic fusion &amp; tiling, and verified lowering to C/OpenMP, Metal, CUDA/PTX, and optional vendor BLAS.</figcaption>
 </figure>
 
 <figure markdown="span">
@@ -38,15 +38,15 @@ schedule queries alignment or bucket bounds, Parakeet guards only queried
 dimensions via a finite power-of-2 lattice (`DimInfo(lo, hi, align)`) so aligned
 sizes share one branchless binary.
 
-## 2. Direct staged elaboration & autodiff (no separate `indexify` pass) {#2-elaboration}
+## 2. Coordinate lowering & autodiff {#2-elaboration}
 
-The frontend (`parakeet/frontend/`) is a **staged interpreter** walking the
-Python AST with compile-time values directly into coordinate-driven `Index*` IR:
+The frontend (`parakeet/frontend/`) walks the Python AST with compile-time
+types and shapes and lowers expressions directly into coordinate-indexed array
+operators:
 
-* **Direct coordinate lowering:** There is **no** separate middle-end
-  "indexification" pass. Delayed array expressions (NumPy broadcasts, slices,
-  transposes, comprehensions, and `par.*` operators) elaborate directly into
-  coordinate-driven `Index*` statements ([`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap),
+* **Direct coordinate lowering:** Delayed array expressions (NumPy broadcasts,
+  slices, transposes, comprehensions, and `par.*` operators) compile directly
+  into coordinate-indexed statements ([`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap),
   [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce),
   [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan),
   [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter),
@@ -96,31 +96,23 @@ sub-function is optimized and lowered once, making compile time and IR size
 (`verify_ssa`), SSA algebraic simplifier (`ssa_algebraic_simplify`), and
 alias-safe bufferizer (`bufferize_ssa_to_ir`).
 
-* **Current shipping behavior (always-on):** `pipeline.run` unconditionally
-  lifts every elaborated `Index*` function via `lift_ir_to_ssa`, verifies and
-  simplifies the SSA graph, and **bufferizes back to `Index*` IR
-  (`bufferize_ssa_to_ir`) before** running the existing `Index*` middle-end
-  passes and `schedule_ops` (pass bisection via
-  `par.options(skip_transforms=("ssa ir",))` remains supported like every other
-  pipeline stage).
+* **Always-on 5-op SSA stage:** `pipeline.run` lifts elaborated functions into
+  5-op value-level SSA (`lift_ir_to_ssa`), runs [`verify_level`](api.md#parakeet.verify_level) and
+  `ssa_algebraic_simplify`, and bufferizes back to `Index*` IR
+  (`bufferize_ssa_to_ir`) before running the `Index*` optimization passes and
+  `schedule_ops` (pass bisection via `par.options(skip_transforms=("ssa ir",))`
+  remains supported like every other pipeline stage).
 
-!!! note "In-progress Wave 6 target architecture (`#253` / `#133` — not yet default on `master`)"
-    Ongoing Wave 6 work moves the compiler onto a single value-level SSA pass
-    order:
+### Progressive-lowering verification (Levels 0–4)
 
-    ```text
-    Direct 5-Op SSA Elaboration
-      → Incremental AnalysisContext + Algebraic Simplify on SSA AlgebraicGraph
-      → SSA Autodiff (JVP / VJP on 5-op SSA + general rematerialization policy)
-      → Algebraic Simplify on primal + adjoint SSA graph
-      → Unified IndexTile Scheduling (tiles BOTH forward & backward streaming monoids)
-      → Late Bufferize (in-place alias reuse, copy-on-write for live/mutated primals)
-      → Target Lowering (C / OpenMP / Metal / CUDA / Direct PTX + optional vendor BLAS)
-    ```
+When `config.verify` is enabled, [`verify_level`](api.md#parakeet.verify_level) enforces the structural
+invariants of each lowering level in [`LoweringLevel`](api.md#parakeet.LoweringLevel):
 
-    This target order removes duplicated forward/backward workload matchers by
-    differentiating on value-level SSA **before** unified [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling
-    and deferring bufferization until after tiling.
+1. **`VALUE_SSA` (0):** 5-op value-level SSA (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`).
+2. **`ALGEBRAIC_SSA` (1):** Post-AD / simplified 5-op SSA with no residual AD boundaries (`StopGrad`, `Checkpoint`, `CustomAD`).
+3. **`BUFFERIZED_OPS` (2):** Bufferized `Index*` operators with verified scopes and buffer types (no premature `ParLoop`).
+4. **`SCHEDULED_OPS` (3):** Every `Index*` operator carries a valid hardware [`OpSchedule`](ir-reference.md#parakeet.syntax.ir.OpSchedule).
+5. **`LOWERED_LOOPS` (4):** Zero unlowered `Index*` operators remain, plus [`verify_target_hull`](api.md#parakeet.verify_target_hull) checks.
 
 ## 5. Middle-end passes (`Index*` IR) {#3-middle-end-passes}
 

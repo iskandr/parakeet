@@ -244,6 +244,33 @@ class ArrayMixin:
           break
       arr.epoch = len(self.stores)
 
+  def _defer_multiuse_conflict(self, arr: ArrayVal, why: str) -> None:
+    """Batch multi-use conflicts across an entire elaboration pass when safe.
+
+    For bounded-cost delayed arrays, defers the restart directly. For expensive
+    (``cost > 64`` / ``INF_COST``) delayed arrays outside speculative rollbacks,
+    marks the origin eager/strict, sets ``_deferred_restart``, and replaces
+    ``arr`` in-place with a zero-cost concrete discovery placeholder so the
+    throwaway discovery pass finishes in O(1) passes instead of O(layers) restarts.
+    """
+    if self.journal is None and getattr(self, "_deferred_count", 0) < 512:
+      if arr.cost <= 64 and arr.uses <= 8:
+        self.conflict(arr, why, defer=True)
+        return
+      if arr.origin is not None:
+        self.conflict(arr, why, defer=True)
+        dummy_buf = Var("_disc", BufType(arr.elt))
+        arr.buf = dummy_buf
+        arr.offset = ZERO
+        arr.strides = self.c_strides(arr.shape)
+        arr.fn = None
+        arr.flat_fn = None
+        arr.cost = 0
+        arr.roots = frozenset({Root(self.scope, "_disc")})
+        arr.contig = True
+        return
+    self.conflict(arr, why, defer=False)
+
   def consume(self, arr: ArrayVal) -> None:
     """Note that the whole of ``arr`` is about to be evaluated once."""
     if arr.buf is not None:
@@ -259,11 +286,7 @@ class ArrayMixin:
       or (arr.reads is not None and len(arr.reads) > 3)
       or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
     ):
-      # Batch pure multi-use discoveries across the whole function in one pass
-      # when safe (not inside a speculative journal rollback and bounded cost),
-      # avoiding O(K^2) restarts on deep multi-layer models.
-      can_defer = self.journal is None and arr.cost <= 64 and arr.uses <= 8
-      self.conflict(arr, "evaluated more than once", defer=can_defer)
+      self._defer_multiuse_conflict(arr, "evaluated more than once")
 
   def as_concrete(self, arr: ArrayVal) -> ArrayVal:
     if arr.buf is not None:
@@ -598,7 +621,9 @@ class ArrayMixin:
         or (arr.reads is not None and len(arr.reads) > 3)
         or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
       ):
-        self.conflict(arr, "used more than once")
+        self._defer_multiuse_conflict(arr, "used more than once")
+        if arr.buf is not None:
+          return self.remap(arr, shape, mapping, consumed=True)
     src = arr.fn
     mapping = [(j, self.tmp(start), self.tmp(step)) for j, start, step in mapping]
 

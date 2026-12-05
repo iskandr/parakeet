@@ -80,11 +80,48 @@ def record_check_equality(s: ir.Stmt, defs: dict[int, Expr] | IndexFacts) -> Non
 
 
 def uses(stmts: list, uids: set[int]) -> bool:
+  if not uids:
+    return False
+  var_t = Var
+  const_t = Const
+  prim_t = ir.Prim
+  rtcall_t = ir.RtCall
+  load_t = ir.Load
+  cast_t = ir.Cast
+  store_t = ir.Store
+  null_t = ir.Null
   for s in ir.walk_stmts(stmts):
     for e in ir.stmt_exprs(s):
-      if any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(e)):
-        return True
-    if isinstance(s, ir.Store) and s.buf.uid in uids:
+      t = type(e)
+      if t is var_t:
+        if e.uid in uids:  # type: ignore[union-attr]
+          return True
+        continue
+      if t is const_t or t is null_t:
+        continue
+      stack = [e]
+      pop = stack.pop
+      extend = stack.extend
+      append = stack.append
+      while stack:
+        cur = pop()
+        ct = type(cur)
+        if ct is var_t:
+          if cur.uid in uids:  # type: ignore[union-attr]
+            return True
+        elif ct is prim_t or ct is rtcall_t:
+          extend(cur.args)  # type: ignore[union-attr]
+        elif ct is load_t:
+          if cur.buf.uid in uids:  # type: ignore[union-attr]
+            return True
+          append(cur.index)  # type: ignore[union-attr]
+        elif ct is cast_t:
+          append(cur.arg)  # type: ignore[union-attr]
+        elif ct is not const_t and ct is not null_t:
+          ch = ir.children(cur)
+          if ch:
+            extend(ch)
+    if type(s) is store_t and s.buf.uid in uids:  # type: ignore[union-attr]
       return True
   return False
 

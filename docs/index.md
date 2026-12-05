@@ -197,8 +197,8 @@ Concurrent CUDA Graph DAGs). Late-matches remaining dense contractions to
 ## Pipeline overview
 
 <figure markdown="span">
-  ![Parakeet compiler visual abstract: shipping pipeline from Python array syntax through direct staged elaboration, opt-in 5-op SSA bridge, algebraic normalization and fusion, explicit tiling/out-of-core chunking/bufferization, to C/OpenMP, Metal, CUDA/PTX, and late vendor BLAS, plus the Wave 6 target architecture](assets/diag-compiler-overview.svg)
-  <figcaption><strong>Compiler visual abstract.</strong> See [Compiler pipeline](internals.md) for the stage-by-stage walkthrough and [IR &amp; algebraic graph reference](ir-reference.md) for node definitions.</figcaption>
+  ![Parakeet compiler architecture: from Python, NumPy, PyTorch, and pandas code through type specialization and coordinate lowering, 5-op SSA IR and autodiff, algebraic fusion and tiling, to native CPU, Metal, CUDA, and optional vendor BLAS](assets/diag-compiler-overview.svg)
+  <figcaption><strong>Compiler overview.</strong> See [Compiler pipeline](internals.md) for the stage-by-stage walkthrough and [IR &amp; algebraic graph reference](ir-reference.md) for node definitions.</figcaption>
 </figure>
 
 ## Where to start

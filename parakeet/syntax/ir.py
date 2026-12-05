@@ -427,11 +427,25 @@ class OpSchedule:
 
 @dataclass(eq=False, slots=True)
 class IndexMap(Stmt):
-  """Run ``body`` once for every index of ``shape``.
+  """Bufferized N-dimensional data-parallel loop over ``shape``.
 
-  Unless ``ordered``, the iterations are independent: they may run in any
-  order or at the same time, and the body writes nothing but array elements
-  no other iteration touches."""
+  Evaluates ``body`` once for every coordinate ``index`` in ``shape``. Unless
+  ``ordered=True``, iterations are completely independent — each iteration only
+  writes to disjoint output buffer locations — so the compiler can fuse, tile,
+  vectorize, or dispatch across CPU threads and GPU grids.
+
+  Attributes:
+    shape: Extent of each axis of the iteration grid.
+    index: Coordinate variables bound to ``0 <= index[d] < shape[d]``.
+    body: Bufferized statements (typically loading inputs, computing scalars or nested reductions, and writing output buffers via :class:`Store`).
+    scope: Ownership scope for temporaries allocated inside one iteration.
+    ordered: When ``True``, iterations must run sequentially in index order.
+    parallel: Schedule/semantic flag indicating parallel execution is allowed.
+    loc: Optional Python source location.
+    warp_reduce: Optional GPU warp-per-row reduction plan attached by tiling passes.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+    column_reduce: Optional GPU cooperative column-reduction plan.
+  """
 
   shape: tuple[Expr, ...]
   index: tuple[Var, ...]
@@ -447,9 +461,21 @@ class IndexMap(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Carry:
-  """One extra monoid state carried alongside a :class:`Fold` accumulator
-  (e.g. the winning index in ``argmin``/``argmax``, running counts/sums in
-  online variance / online softmax, or a running output tile in FlashAttention)."""
+  """Auxiliary state carried alongside a :class:`Fold` accumulator.
+
+  Used for multi-field monoids such as ``(best_val, best_idx)`` in
+  ``argmin``/``argmax``, ``(count, mean, m2)`` in Welford variance,
+  ``(max_val, sum_exp)`` in online softmax, or the running output tile in
+  FlashAttention.
+
+  Attributes:
+    result: Output scalar variable receiving the final carried value.
+    value: Per-element contribution computed inside the reduction body.
+    a: Left accumulator variable in the combiner block.
+    b: Right accumulator (or element) variable in the combiner block.
+    combined: Expression producing the merged carry state from ``a`` and ``b``.
+    init: Optional identity / initial value for empty reductions.
+  """
 
   result: Var
   value: Expr
@@ -461,13 +487,26 @@ class Carry:
 
 @dataclass(eq=False, slots=True)
 class Fold:
-  """One accumulator of an :class:`IndexReduce`: ``result = fold(combine, value(idx))``.
+  """One accumulator of an :class:`IndexReduce` or :class:`IndexScan`.
 
-  ``combine`` is the block that computes ``combined`` from the accumulator
-  ``a`` and the next value ``b``; ``op`` names it when it is an associative
-  operation (the fold may then be regrouped across chunks and, for ``add``/``mul``,
-  vectorised).  ``carries`` holds zero, one, or many extra monoid states updated
-  alongside ``a`` by the same combiner."""
+  Combines element contributions ``value`` across an index space into
+  ``result`` using the binary combiner ``(a, b) -> combined`` (computed by
+  ``combine``). When ``op`` names a known associative operation (such as
+  ``"add"``, ``"mul"``, ``"min"``, ``"max"``), reductions may execute in
+  parallel and vectorize.
+
+  Attributes:
+    result: Output scalar variable holding the final reduced value.
+    value: Per-element value expression computed inside the reduction body.
+    a: Left accumulator variable in ``combine``.
+    b: Right accumulator (or element) variable in ``combine``.
+    combine: Statements executed to combine ``a`` and ``b`` into ``combined``.
+    combined: Scalar expression giving the merged accumulator value.
+    init: Optional identity or seed value (required for filtered reductions).
+    op: Canonical associative op name when proven associative, else ``None``.
+    empty: Runtime error raised if the index space is empty and ``init is None``.
+    carries: Extra coupled :class:`Carry` states updated alongside ``a``.
+  """
 
   result: Var
   value: Expr
@@ -483,12 +522,27 @@ class Fold:
 
 @dataclass(eq=False, slots=True)
 class IndexReduce(Stmt):
-  """Fold the values ``body`` computes at every index of ``shape`` (in index
-  order, unless every fold's ``op`` allows regrouping).
+  """Bufferized N-dimensional reduction folding one or more :class:`Fold` accumulators over ``shape``.
 
-  With ``where`` it is the thesis's *FilterReduce*: ``pre`` runs at every
-  index, and only where ``where`` then holds does ``body`` run and its value
-  get folded.  Such a reduction always has an ``init``."""
+  At every coordinate ``index`` in ``shape``, runs ``pre`` first. When ``where``
+  is set and evaluates to ``False``, that coordinate is skipped; otherwise
+  ``body`` runs and each fold updates its accumulator. Sibling reductions over
+  the same domain are fused into multiple entries of ``folds`` so inputs are
+  read in a single pass.
+
+  Attributes:
+    shape: Extent of each reduced axis.
+    index: Coordinate variables bound over ``shape``.
+    body: Statements run for each active coordinate to compute fold values.
+    folds: List of :class:`Fold` accumulators produced by this reduction.
+    scope: Ownership scope for temporaries inside the reduction body.
+    home: Enclosing scope that owns any temporary buffers needed by lowering.
+    parallel: Whether parallel tree reduction is permitted.
+    loc: Optional Python source location.
+    pre: Statements executed unconditionally before checking ``where``.
+    where: Optional boolean mask filtering which coordinates participate in the fold.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+  """
 
   shape: tuple[Expr, ...]
   index: tuple[Var, ...]
@@ -505,8 +559,24 @@ class IndexReduce(Stmt):
 
 @dataclass(eq=False, slots=True)
 class IndexFilter(Stmt):
-  """The indices in ``[0, n)`` at which ``keep`` holds, in order: allocates
-  the int64 buffer ``out`` and sets ``count`` to how many there are."""
+  """Bufferized 0/1 boolean compaction collecting all indices in ``[0, n)`` where ``keep`` is true.
+
+  Allocates a compact ``int64`` buffer ``out`` containing the matching indices
+  in increasing order and stores their count in ``count``. Triggered by
+  boolean indexing (``x[mask]``), ``par.filter``, and ``np.nonzero``.
+
+  Attributes:
+    n: Length of the input range ``[0, n)``.
+    index: Loop variable bound to ``0 <= index < n``.
+    body: Statements evaluated at ``index`` to compute ``keep``.
+    keep: Boolean predicate selecting whether ``index`` is kept.
+    out: Output ``int64`` buffer variable holding the surviving indices.
+    count: Output ``int64`` scalar variable holding the number of surviving indices.
+    scope: Ownership scope for temporaries inside ``body``.
+    parallel: Whether two-pass parallel compaction is enabled.
+    loc: Optional Python source location.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+  """
 
   n: Expr
   index: Var
@@ -522,12 +592,30 @@ class IndexFilter(Stmt):
 
 @dataclass(eq=False, slots=True)
 class IndexExpand(Stmt):
-  """Two-pass 1-to-K ragged compaction (flatmap):
-  Pass 1 computes ``count`` for each ``index`` in ``[0, n)``, exclusive-scans
-  counts into ``offsets`` (length ``n + 1``) with ``total = offsets[n]``,
-  allocates each output buffer in ``values`` to length ``total``, and Pass 2
-  runs ``emit_body`` for ``emit_index`` in ``[0, count)`` storing each value at
-  ``offsets[index] + emit_index``."""
+  """Bufferized two-pass variable-length expansion (1-to-K ragged ``flatmap``).
+
+  Pass 1 evaluates ``count_body`` for each ``index`` in ``[0, n)`` to get
+  ``count`` and exclusive-scans those counts into CSR ``offsets`` (length
+  ``n + 1``, with ``total = offsets[n]``). Pass 2 allocates each output buffer
+  in ``values`` to length ``total`` and runs ``emit_body`` in parallel for
+  ``0 <= emit_index < count``, writing to ``offsets[index] + emit_index``.
+
+  Attributes:
+    n: Number of input items.
+    index: Outer coordinate variable ``0 <= index < n``.
+    count_body: Pass-1 statements computing ``count`` for ``index``.
+    count: Integer expression giving how many outputs item ``index`` emits.
+    emit_index: Pass-2 inner loop variable ``0 <= emit_index < count``.
+    emit_body: Pass-2 statements computing the emitted values.
+    values: List of ``(out_buf, value_expr)`` pairs written at ``offsets[index] + emit_index``.
+    offsets: Output CSR offset buffer of length ``n + 1``.
+    total: Output scalar ``int64`` holding ``offsets[n]``.
+    count_scope: Ownership scope for Pass-1 temporaries.
+    emit_scope: Ownership scope for Pass-2 temporaries.
+    parallel: Whether both passes may execute in parallel.
+    loc: Optional Python source location.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+  """
 
   n: Expr
   index: Var
@@ -547,10 +635,31 @@ class IndexExpand(Stmt):
 
 @dataclass(eq=False, slots=True)
 class IndexScan(Stmt):
-  """A running fold over ``[0, n)``: at every index, in order, the value
-  ``body`` computes is folded in, and ``emit`` runs with ``fold.result``
-  holding the running value (it usually stores it).  When ``fold.op`` is set
-  (associative combiner), chunks may be folded independently first."""
+  """Bufferized 1-D running prefix fold over ``0 <= index < n``.
+
+  At each index in order, evaluates ``body``, combines ``fold.value`` into the
+  running accumulator ``fold.result``, and runs ``emit`` (typically storing
+  ``fold.result`` into an output buffer). When ``fold.op`` is associative (or
+  affine/bilinear), ``tile_scan.py`` parallelizes this into a 3-stage prefix
+  scan (per-chunk fold -> scan chunk summaries -> apply block carries).
+
+  Why 1-D? Scanning along one axis of an N-D array (e.g. ``np.cumsum(X, axis=1)``)
+  wraps a 1-D ``IndexScan`` inside an outer :class:`IndexMap` over the remaining
+  batch axes. Separable multi-axis scans compose one 1-D scan per axis, while
+  coupled multi-axis recurrences (where ``(i, j)`` depends simultaneously on
+  ``(i-1, j)``, ``(i, j-1)``, ``(i-1, j-1)``) use :class:`IndexWavefront`.
+
+  Attributes:
+    n: Length of the scanned axis.
+    index: Loop index variable ``0 <= index < n``.
+    body: Statements computing ``fold.value`` at ``index``.
+    fold: :class:`Fold` describing the running accumulator and combiner.
+    emit: Statements run after each update with ``fold.result`` holding the prefix state.
+    scope: Ownership scope for temporaries allocated inside one step.
+    parallel: Whether parallel chunked prefix scan lowering is permitted.
+    loc: Optional Python source location.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+  """
 
   n: Expr
   index: Var
@@ -565,7 +674,38 @@ class IndexScan(Stmt):
 
 @dataclass(eq=False, slots=True)
 class IndexWavefront(Stmt):
-  """Causal recurrence over hyperplanes with statically known predecessor offsets."""
+  """Bufferized N-dimensional causal recurrence executed along parallel hyperplanes in rolling memory.
+
+  At each grid coordinate ``coords`` in ``shape``, reads previously computed
+  neighbor values at ``coords - offsets[k]`` (substituting ``boundaries`` along
+  the domain edges), evaluates ``body``, and updates ``next_vals``. Cells on the
+  same hyperplane ``dot(normal, coords) = d`` have no dependencies on one
+  another and run in parallel, keeping only a rolling window of active planes
+  instead of materializing the full N-D grid.
+
+  Examples: Smith-Waterman / Needleman-Wunsch sequence alignment, banded dynamic
+  programming, ``par.wavefront``, and multi-dimensional causal stencils.
+
+  Attributes:
+    shape: Extent of each grid axis.
+    coords: Coordinate variables bound to the current cell.
+    offsets: Positive backward lag vectors (e.g. ``((1, 0), (0, 1), (1, 1))`` means cell ``(i, j)`` reads ``(i-1, j)``, ``(i, j-1)``, ``(i-1, j-1)``).
+    predecessors: Scalar variables ``predecessors[k][f]`` bound to state field ``f`` from predecessor ``k``.
+    boundaries: Edge initialization expressions used when a predecessor lies outside ``[0, shape)``.
+    initial: Fallback scalar values returned when the grid is empty.
+    body: Statements computing ``next_vals`` at ``coords``.
+    next_vals: Expressions for the updated state fields at ``coords``.
+    results: Output scalar variables receiving the final corner state (one per field).
+    scope: Ownership scope for per-cell temporaries.
+    normal: Hyperplane normal vector defining the parallel sweep front (default ``(1, 1)`` for 2-D anti-diagonals).
+    legacy_edges: Compatibility flag preserving explicit 2-D top/left/corner edge indexing.
+    band: Optional diagonal half-width restricting 2-D computation to ``|i - j| <= band``.
+    track_max: When ``True``, tracks the maximum cell score and its ``(best_i, best_j)`` position across the grid.
+    max_val: Output variable for the global maximum value when ``track_max=True``.
+    best_i: Row coordinate of ``max_val`` when ``track_max=True``.
+    best_j: Column coordinate of ``max_val`` when ``track_max=True``.
+    loc: Optional Python source location.
+  """
 
   shape: tuple[Expr, ...]
   coords: tuple[Var, ...]
@@ -771,15 +911,28 @@ class ScatterUpdate:
 
 @dataclass(eq=False, slots=True)
 class IndexScatter(Stmt):
-  """Generalized scatter-reduce (``ReduceByIndex`` / histogram / scatter-add):
-  for every coordinate ``index`` in ``shape``, evaluate ``body`` and fold
-  ``value`` into ``buf[target]`` using associative ``op`` (``"add"``, ``"mul"``,
-  ``"min"``, ``"max"``, or ``"assign"``), optionally guarded by ``where``.
+  """Bufferized indexed accumulation (histogram, ``scatter_add``, ``scatter_reduce``, ``groupby``).
 
-  Lowers to thread-privatized partial buffers combined into ``buf`` when
-  ``parallel`` and ``dest_size`` fits the privatization budget (works cleanly
-  on multi-core CPU, CUDA, and Metal without requiring float/int64 atomics),
-  falling back to a sequential loop otherwise."""
+  For every coordinate ``index`` in ``shape`` (skipping entries where ``where``
+  is ``False``), evaluates ``body`` and flat destination index ``target`` in
+  ``[0, dest_size)``, then folds each update's ``value`` into ``buf[target]``
+  using ``op`` (``"add"``, ``"mul"``, ``"min"``, ``"max"``, or ``"assign"``).
+  Parallel associative scatters lower to thread-privatized partial buffers on
+  CPU or atomics/privatization on GPU; ``"assign"`` executes sequentially.
+
+  Attributes:
+    shape: Extent of the source iteration grid.
+    index: Source coordinate variables bound over ``shape``.
+    body: Local statements evaluated at each source coordinate.
+    dest_size: Flat element count of each destination buffer.
+    target: Flat ``int64`` destination index expression in ``[0, dest_size)``.
+    updates: List of :class:`ScatterUpdate` channels sharing ``target`` and ``where``.
+    scope: Ownership scope for temporaries inside ``body``.
+    parallel: Whether parallel scatter lowering is permitted.
+    loc: Optional Python source location.
+    where: Optional boolean mask gating whether an entry contributes an update.
+    schedule: Hardware execution schedule attached by ``schedule.py``.
+  """
 
   shape: tuple[Expr, ...]
   index: tuple[Var, ...]

@@ -890,60 +890,127 @@ def _key_mentions_uid(k: object, uid: int) -> bool:
 
 
 def is_pure_expr(e: Expr) -> bool:
-  return not any(isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(e))
+  t = type(e)
+  if t is Const or t is Var or t is ir.Null:
+    return True
+  rt_t = ir.RtCall
+  if t is rt_t:
+    return bool(e.pure)  # type: ignore[union-attr]
+  for x in ir.walk_expr(e):
+    if type(x) is rt_t and not x.pure:  # type: ignore[union-attr]
+      return False
+  return True
 
 
 def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
   """Return ``(reads, writes)`` buffer uids touched anywhere in ``stmts``."""
   reads: set[int] = set()
   writes: set[int] = set()
+  load_t = Load
+  var_t = Var
+  buf_t = ir.BufType
+  store_t = ir.Store
+  scatter_t = ir.IndexScatter
+  expand_t = ir.IndexExpand
+  callsub_t = ir.CallSub
+  const_t = Const
+  prim_t = ir.Prim
+  rt_t = ir.RtCall
+  cast_t = ir.Cast
+  null_t = ir.Null
+  add_r = reads.add
+  add_w = writes.add
+
+  def _scan_expr_loads(e: Expr) -> None:
+    et = type(e)
+    if et is const_t or et is var_t or et is null_t:
+      return
+    stack = [e]
+    pop = stack.pop
+    extend = stack.extend
+    append = stack.append
+    while stack:
+      cur = pop()
+      ct = type(cur)
+      if ct is load_t:
+        add_r(cur.buf.uid)  # type: ignore[union-attr]
+        append(cur.index)  # type: ignore[union-attr]
+      elif ct is prim_t or ct is rt_t:
+        extend(cur.args)  # type: ignore[union-attr]
+      elif ct is cast_t:
+        append(cur.arg)  # type: ignore[union-attr]
+      elif ct is not const_t and ct is not var_t and ct is not null_t:
+        ch = ir.children(cur)
+        if ch:
+          extend(ch)
+
+  def _scan_expr_all(e: Expr) -> None:
+    et = type(e)
+    if et is const_t or et is null_t:
+      return
+    if et is var_t:
+      if type(e.type) is buf_t:
+        add_r(e.uid)  # type: ignore[union-attr]
+      return
+    stack = [e]
+    pop = stack.pop
+    extend = stack.extend
+    append = stack.append
+    while stack:
+      cur = pop()
+      ct = type(cur)
+      if ct is load_t:
+        add_r(cur.buf.uid)  # type: ignore[union-attr]
+        append(cur.index)  # type: ignore[union-attr]
+      elif ct is var_t:
+        if type(cur.type) is buf_t:
+          add_r(cur.uid)  # type: ignore[union-attr]
+      elif ct is prim_t or ct is rt_t:
+        extend(cur.args)  # type: ignore[union-attr]
+      elif ct is cast_t:
+        append(cur.arg)  # type: ignore[union-attr]
+      elif ct is not const_t and ct is not null_t:
+        ch = ir.children(cur)
+        if ch:
+          extend(ch)
+
   for s in ir.walk_stmts(stmts):
-    if isinstance(s, ir.Store):
-      writes.add(s.buf.uid)
-      for e in (s.index, s.value):
-        for x in ir.walk_expr(e):
-          if isinstance(x, Load):
-            reads.add(x.buf.uid)
-    elif isinstance(s, ir.IndexScatter):
-      writes.update(u.buf.uid for u in s.updates)
-      reads.update(u.buf.uid for u in s.updates if u.op != "assign")
-      for e in (
-        *s.shape,
-        s.dest_size,
-        s.target,
-        *(u.value for u in s.updates),
-        *(() if s.where is None else (s.where,)),
-      ):
-        for x in ir.walk_expr(e):
-          if isinstance(x, Load):
-            reads.add(x.buf.uid)
-          elif isinstance(x, Var) and isinstance(x.type, ir.BufType):
-            reads.add(x.uid)
-    elif isinstance(s, ir.IndexExpand):
-      writes.add(s.offsets.uid)
-      writes.update(buf.uid for buf, _ in s.values)
-      for e in (s.n, s.count, *(val for _, val in s.values)):
-        for x in ir.walk_expr(e):
-          if isinstance(x, Load):
-            reads.add(x.buf.uid)
-          elif isinstance(x, Var) and isinstance(x.type, ir.BufType):
-            reads.add(x.uid)
-    elif isinstance(s, ir.CallSub):
-      for v in s.outs:
-        if isinstance(v.type, ir.BufType):
-          writes.add(v.uid)
-      for a in s.args:
+    st = type(s)
+    if st is store_t:
+      add_w(s.buf.uid)  # type: ignore[union-attr]
+      _scan_expr_loads(s.index)  # type: ignore[union-attr]
+      _scan_expr_loads(s.value)  # type: ignore[union-attr]
+    elif st is scatter_t:
+      for u in s.updates:  # type: ignore[union-attr]
+        add_w(u.buf.uid)
+        if u.op != "assign":
+          add_r(u.buf.uid)
+        _scan_expr_all(u.value)
+      for d in s.shape:  # type: ignore[union-attr]
+        _scan_expr_all(d)
+      _scan_expr_all(s.dest_size)  # type: ignore[union-attr]
+      _scan_expr_all(s.target)  # type: ignore[union-attr]
+      if s.where is not None:  # type: ignore[union-attr]
+        _scan_expr_all(s.where)  # type: ignore[union-attr]
+    elif st is expand_t:
+      add_w(s.offsets.uid)  # type: ignore[union-attr]
+      _scan_expr_all(s.n)  # type: ignore[union-attr]
+      _scan_expr_all(s.count)  # type: ignore[union-attr]
+      for buf, val in s.values:  # type: ignore[union-attr]
+        add_w(buf.uid)
+        _scan_expr_all(val)
+    elif st is callsub_t:
+      for v in s.outs:  # type: ignore[union-attr]
+        if type(v.type) is buf_t:
+          add_w(v.uid)
+      for a in s.args:  # type: ignore[union-attr]
         for x in ir.walk_expr(a):
-          if isinstance(x, Var) and isinstance(x.type, ir.BufType):
-            reads.add(x.uid)
-            writes.add(x.uid)
+          if type(x) is var_t and type(x.type) is buf_t:
+            add_r(x.uid)  # type: ignore[union-attr]
+            add_w(x.uid)  # type: ignore[union-attr]
     else:
       for e in ir.stmt_exprs(s):
-        for x in ir.walk_expr(e):
-          if isinstance(x, Load):
-            reads.add(x.buf.uid)
-          elif isinstance(x, Var) and isinstance(x.type, ir.BufType):
-            reads.add(x.uid)
+        _scan_expr_all(e)
   return reads, writes
 
 

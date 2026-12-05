@@ -184,7 +184,14 @@ from .transforms.algebraic_properties import (
   inspect_algebraic_properties,
 )
 from .transforms.memory_budget import FootprintReport, estimate_memory_footprint
-from .transforms.verify import TargetHullViolation, check_target_hull, verify, verify_target_hull
+from .transforms.verify import (
+  LoweringLevel,
+  TargetHullViolation,
+  check_target_hull,
+  verify,
+  verify_level,
+  verify_target_hull,
+)
 from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
 
@@ -310,7 +317,7 @@ __all__ = [
     "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
     "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
-    "varlen_flash_attention", "verify", "verify_target_hull", "vjp", "vjp_for", "wavefront",
+    "varlen_flash_attention", "LoweringLevel", "verify", "verify_level", "verify_target_hull", "vjp", "vjp_for", "wavefront",
     "ndtypes", "openmp_available", "prims", "run_python_fn", "specialize", "target_profile",
     "to_device", "to_host", "typed_repr",
     "find_broken_transform", "frontend", "macro", "ssa", "syntax", "transforms", "grad", "value_and_grad",
