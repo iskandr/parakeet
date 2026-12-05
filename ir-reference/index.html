@@ -2775,6 +2775,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.LoopCarry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LoopCarry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.ssa.ir.ForRange" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2790,6 +2801,39 @@
     <span class="md-ellipsis">
       
         While
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.StopGrad" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StopGrad
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.Checkpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checkpoint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.CustomAD" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CustomAD
       
     </span>
   </a>
@@ -4135,6 +4179,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.LoopCarry" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        LoopCarry
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.ssa.ir.ForRange" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4150,6 +4205,39 @@
     <span class="md-ellipsis">
       
         While
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.StopGrad" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        StopGrad
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.Checkpoint" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checkpoint
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.ssa.ir.CustomAD" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        CustomAD
       
     </span>
   </a>
@@ -9020,6 +9108,56 @@ possible.</p>
 
 
 
+<h3 id="parakeet.ssa.ir.LoopCarry" class="doc doc-heading">
+            <code>parakeet.ssa.ir.LoopCarry</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.ssa.ir.LoopCarry" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>One SSA loop-carried state variable across a :class:<code>ForRange</code> or :class:<code>While</code> loop.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
 <h3 id="parakeet.ssa.ir.ForRange" class="doc doc-heading">
             <code>parakeet.ssa.ir.ForRange</code>
 
@@ -9086,6 +9224,163 @@ possible.</p>
               Bases: <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a></code></p>
 
 
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.ssa.ir.StopGrad" class="doc doc-heading">
+            <code>parakeet.ssa.ir.StopGrad</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.ssa.ir.StopGrad" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a></code></p>
+
+
+
+        <p>Zero-copy gradient barrier: identity in forward pass, zero derivative in JVP/VJP.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.ssa.ir.Checkpoint" class="doc doc-heading">
+            <code>parakeet.ssa.ir.Checkpoint</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.ssa.ir.Checkpoint" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a></code></p>
+
+
+
+        <p>Rematerialization boundary: forward runs <code>body</code> and binds <code>results = yields</code>;
+reverse pass drops intermediates inside <code>body</code> and recomputes <code>body</code> on demand.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
+<h3 id="parakeet.ssa.ir.CustomAD" class="doc doc-heading">
+            <code>parakeet.ssa.ir.CustomAD</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+<a href="#parakeet.ssa.ir.CustomAD" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+            <p class="doc doc-class-bases">
+              Bases: <code><a class="autorefs autorefs-internal" title="parakeet.ssa.ir.Stmt" href="#parakeet.ssa.ir.Stmt">Stmt</a></code></p>
+
+
+
+        <p>Explicit custom-derivative boundary (<code>@custom_vjp</code>, <code>@custom_jvp</code>, <code>@vjp_for</code>, <code>@jvp_for</code>).</p>
 
 
 
