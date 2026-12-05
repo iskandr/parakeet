@@ -2045,12 +2045,12 @@ Python AST with compile-time values directly into coordinate-driven <code>Index*
 <li><strong>Automatic restarts</strong> handle loop type widening, eager materialization of
   multi-use or aliased delayed arrays (batched to minimize restart count), and
   on-demand value specialization (<code>axis=</code>, <code>keepdims=</code>, size-1 axes).</li>
-<li><strong>Elaboration-time autodiff (<code>autodiff.py</code>, <code>jvp.py</code>, <code>algebraic_vjp.py</code>, <code>wavefront_ad.py</code>):</strong>
-  On <code>master</code>, forward-mode (<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>), reverse-mode (<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>),
-  and higher-order (<a href="../api/#parakeet.hvp"><code>par.hvp</code></a>, including specialized zero-$O(T^2)$ attention
-  HVP) differentiate during elaboration and emit adjoints as ordinary <code>Index*</code>
-  operators — applying <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a>
-  before middle-end passes run.</li>
+<li><strong>5-op SSA autodiff (<code>parakeet/ssa/autodiff.py</code>, <code>parakeet/ssa/frontend_ad.py</code>):</strong>
+  Forward-mode (<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>), reverse-mode (<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>),
+  and higher-order (<a href="../api/#parakeet.hvp"><code>par.hvp</code></a>, including zero-$O(T^2)$ attention
+  JVP and HVP) differentiate directly on the 5-op value-level SSA IR with general
+  rematerialization, then bufferize back into ordinary <code>Index*</code> operators for
+  <a href="../algebra/#algebraic-rematerialization">algebraic rematerialization</a> and middle-end tiling.</li>
 </ul>
 <h2 id="3-block-outlining">3. Repeated-block outlining (<code>CallSub</code>)<a class="headerlink" href="#3-block-outlining" title="Permanent link">&para;</a></h2>
 <p>Deep models (<code>L</code>-layer Transformers, ResNets, stacked MLPs) elaborate to <code>L</code>

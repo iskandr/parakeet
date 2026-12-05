@@ -2329,8 +2329,8 @@
 
 <h1 id="data-parallel-operators">Data-parallel operators<a class="headerlink" href="#data-parallel-operators" title="Permanent link">&para;</a></h1>
 <p>The top-level <code>parakeet</code> module provides explicit data-parallel operators that
-elaborate onto the same coordinate-indexed operators (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>,
-<code>Expand</code>, <code>Scatter</code> and their bufferized <code>Index*</code> form) as NumPy expressions
+elaborate onto the same coordinate-indexed operators (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> and their bufferized <code>Index*</code> form) as NumPy expressions
 and comprehensions. Each operator works inside <code>@par.jit</code> and directly from
 ordinary Python (compiling callable arguments on demand).</p>
 <h2 id="complete-operator-set-ir-mapping">Complete operator set &amp; IR mapping<a class="headerlink" href="#complete-operator-set-ir-mapping" title="Permanent link">&para;</a></h2>
@@ -2383,7 +2383,7 @@ ordinary Python (compiling callable arguments on demand).</p>
 <tr>
 <td>1-to-K ragged expansion &amp; segmented ops</td>
 <td><a href="#flatmap"><code>par.flatmap</code></a>, <a href="#filter_pairs"><code>par.filter_pairs</code></a>, <a href="#segmented-and-ragged-operators">segmented ops</a></td>
-<td><a href="../primitives/#expand"><code>Expand</code></a> (+ <code>Map</code>/<code>Reduce</code>)</td>
+<td><a href="../primitives/#expand"><code>Expand</code></a> (+ <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>/<a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>)</td>
 <td><a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a> (+ <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>/<a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>)</td>
 </tr>
 <tr>
@@ -2509,7 +2509,7 @@ canonical <code>out[idx[i]] += v</code> loops.</p>
 <p>Associative scatter-reduce supporting <code>op</code> in <code>"add"</code>/<code>"sum"</code>, <code>"mul"</code>/<code>"prod"</code>,
 <code>"min"</code>, or <code>"max"</code> (or the matching NumPy ufunc) with optional <code>where</code> mask.
 Multiple calls sharing <code>(idx, where)</code> fuse into a single multi-channel
-<code>Scatter</code> / <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>.</p>
+<a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
 </code></pre></div>
 <hr />

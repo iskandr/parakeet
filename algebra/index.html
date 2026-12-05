@@ -2481,14 +2481,13 @@ readout:</p>
 <h2 id="7-structure-preserving-shortcuts">7. Structure-preserving shortcuts<a class="headerlink" href="#7-structure-preserving-shortcuts" title="Permanent link">&para;</a></h2>
 <h3 id="algebraic-rematerialization">Algebraic rematerialization in reverse-mode AD<a class="headerlink" href="#algebraic-rematerialization" title="Permanent link">&para;</a></h3>
 <p><a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a></p>
-<p>Rather than saving <code>O(T²)</code> attention scores or <code>O(M · V)</code> logits on the
-backward tape, <code>algebraic_vjp.py</code> saves compact <code>O(T · D)</code> / <code>O(M · D)</code>
-sufficient statistics (<code>(Q, K, V, O, lse)</code> for <code>flash_monoid_bwd</code>,
-<code>(H, W, targets, lse)</code> for <code>cce_bwd</code>) and recomputes score tiles on-chip during
-backprop (composing cleanly with forward-over-reverse <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>). In the
-in-progress Wave 6C SSA autodiff architecture (<code>#133</code> / <code>#253</code>), this
-generalizes to a single rematerialization policy over pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> producers
-paired with unified forward+backward <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling:</p>
+<p>Rather than saving <code>O(T²)</code> attention scores or <code>O(M · V)</code> logits across the
+forward–backward boundary, 5-op SSA autodiff (<code>parakeet/ssa/autodiff.py</code>) applies
+size-based rematerialization over pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>
+producers, saving compact <code>O(T · D)</code> / <code>O(M · D)</code> sufficient statistics
+(<code>(Q, K, V, O, m, l)</code> for <code>flash_monoid_bwd</code>, <code>(H, W, targets, lse)</code> for <code>cce_bwd</code>)
+so post-AD tiling (<code>monoid_bwd.py</code> &amp; <code>monoid_tile.py</code>) recomputes score tiles on-chip
+during backprop and composes cleanly with forward-over-reverse <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>:</p>
 <figure>
   <img alt="Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip" src="../assets/diag-rematerialization.svg" />
 <br />

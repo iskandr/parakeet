@@ -608,13 +608,41 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#supported-vs-unsupported-python-subset" class="md-nav__link">
+  <a href="#supported-unsupported-python-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported vs. unsupported Python subset
+        Supported &amp; unsupported Python subset
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Supported &amp; unsupported Python subset">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-compiled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported (compiled)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#not-supported-unsupportederror-typeerror" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not supported (UnsupportedError / TypeError)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1793,13 +1821,41 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#supported-vs-unsupported-python-subset" class="md-nav__link">
+  <a href="#supported-unsupported-python-subset" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Supported vs. unsupported Python subset
+        Supported &amp; unsupported Python subset
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Supported &amp; unsupported Python subset">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#supported-compiled" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Supported (compiled)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#not-supported-unsupportederror-typeerror" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Not supported (UnsupportedError / TypeError)
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1959,44 +2015,70 @@ coordinate-indexed array operators during call-time specialization.</p>
 slices, and closures have no runtime object model: they dissolve at compile
 time into arrays and scalars.</p>
 <hr />
-<h2 id="supported-vs-unsupported-python-subset">Supported vs. unsupported Python subset<a class="headerlink" href="#supported-vs-unsupported-python-subset" title="Permanent link">&para;</a></h2>
+<h2 id="supported-unsupported-python-subset">Supported &amp; unsupported Python subset<a class="headerlink" href="#supported-unsupported-python-subset" title="Permanent link">&para;</a></h2>
 <p>Parakeet compiles the numerical array subset of Python and fails loudly with a
 source-located <code>CompileError</code> / <code>UnsupportedError</code> / <code>TypeError</code> whenever you
 step outside it (see <a href="../supported/">Supported functions</a> for the complete
 function inventory and <a href="../philosophy/#current-boundaries">Design &amp; boundaries</a>
-for backend and autodiff boundaries):</p>
+for backend and autodiff boundaries).</p>
+<h3 id="supported-compiled">Supported (compiled)<a class="headerlink" href="#supported-compiled" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
 <tr>
 <th>Area</th>
-<th>Supported (compiled)</th>
-<th>Not supported (<code>UnsupportedError</code> / <code>TypeError</code>)</th>
+<th>Supported features</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td><strong>Arrays &amp; math</strong></td>
-<td><code>np.ndarray</code>, views/slices/broadcasts, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>, <code>np.random</code>, <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a>, <a href="../api/#parakeet.EncodedArray"><code>EncodedArray</code></a>, <a href="../api/#parakeet.BitPackedArray"><code>BitPackedArray</code></a>, <code>par.*</code> operators</td>
-<td><code>np.ndarray(dtype=object)</code>, dynamic-<code>ndim</code> ops (e.g. <code>np.squeeze(x)</code> without <code>axis=</code>), <code>np.fft</code></td>
+<td><code>np.ndarray</code>, views/slices/broadcasts, ufuncs, <code>np.einsum</code>, <code>np.linalg</code>, <code>np.random</code>, <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a>, <a href="../api/#parakeet.EncodedArray"><code>EncodedArray</code></a>, <a href="../api/#parakeet.BitPackedArray"><code>BitPackedArray</code></a>, <a href="../operators/"><code>par.*</code> operators</a></td>
 </tr>
 <tr>
 <td><strong>Control flow</strong></td>
 <td><code>if</code> / <code>elif</code> / <code>else</code>, scalar <code>match</code> / <code>case</code>, chained comparisons, <code>for</code>, <code>while</code>, loop <code>else</code>, <code>break</code>, <code>continue</code>, early <code>return</code>, <code>:=</code></td>
-<td><code>try</code> / <code>except</code> / <code>finally</code>, <code>with</code> context managers, <code>yield</code> / <code>yield from</code>, <code>async def</code></td>
 </tr>
 <tr>
 <td><strong>Functions &amp; scope</strong></td>
 <td>Nested <code>def</code>, <code>lambda</code>, closures, live globals, <code>*args</code> / <code>**kwargs</code>, <code>functools.partial</code>, <code>operator.*</code></td>
-<td>Direct or mutual recursion (helpers inline statically), <code>global</code> / <code>nonlocal</code> mutation, <code>import</code> / <code>class</code> inside <code>@jit</code></td>
 </tr>
 <tr>
 <td><strong>Comprehensions &amp; builtins</strong></td>
 <td>Array/ragged/dict/set comprehensions, <code>range</code>, <code>zip</code>, <code>enumerate</code>, <code>itertools</code>, <code>sorted(..., reverse=...)</code>, <code>assert</code>, <code>raise</code> (literal message), compile-time <code>str</code> / f-strings</td>
-<td><code>print()</code>, file/network I/O, runtime string formatting, <code>eval</code> / <code>exec</code></td>
 </tr>
 <tr>
 <td><strong>Compile-time structs &amp; containers</strong></td>
 <td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, local <code>[]</code> / <code>set()</code> / <code>defaultdict</code> (homogeneous keys), <a href="../api/#parakeet.FrozenHashTable"><code>FrozenHashTable</code></a>, <a href="../api/#parakeet.SortedIndex"><code>SortedIndex</code></a></td>
+</tr>
+</tbody>
+</table>
+<h3 id="not-supported-unsupportederror-typeerror">Not supported (<code>UnsupportedError</code> / <code>TypeError</code>)<a class="headerlink" href="#not-supported-unsupportederror-typeerror" title="Permanent link">&para;</a></h3>
+<table>
+<thead>
+<tr>
+<th>Area</th>
+<th>Not supported</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Arrays &amp; math</strong></td>
+<td><code>np.ndarray(dtype=object)</code>, dynamic-<code>ndim</code> ops (e.g. <code>np.squeeze(x)</code> without <code>axis=</code>), <code>np.fft</code></td>
+</tr>
+<tr>
+<td><strong>Control flow</strong></td>
+<td><code>try</code> / <code>except</code> / <code>finally</code>, <code>with</code> context managers, <code>yield</code> / <code>yield from</code>, <code>async def</code></td>
+</tr>
+<tr>
+<td><strong>Functions &amp; scope</strong></td>
+<td>Direct or mutual recursion (helpers inline statically), <code>global</code> / <code>nonlocal</code> mutation, <code>import</code> / <code>class</code> inside <code>@jit</code></td>
+</tr>
+<tr>
+<td><strong>Comprehensions &amp; builtins</strong></td>
+<td><code>print()</code>, file/network I/O, runtime string formatting, <code>eval</code> / <code>exec</code></td>
+</tr>
+<tr>
+<td><strong>Compile-time structs &amp; containers</strong></td>
 <td>Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic <code>setattr</code> / reflection</td>
 </tr>
 </tbody>
@@ -2209,7 +2291,7 @@ type annotations, or <code>__slots__</code>:</p>
 </code></pre></div>
 <ul>
 <li>Attribute updates (<code>self.x = v</code>) functionally rebind the local compile-time
-  struct inside <code>@par.jit</code> (and differentiate cleanly under <code>par.grad</code> /
+  struct inside <code>@par.jit</code> (and differentiate cleanly under <a href="../api/#parakeet.grad"><code>par.grad</code></a> /
   <a href="../api/#parakeet.jvp"><code>par.jvp</code></a>), leaving the caller's Python object unchanged. Always return
   updated structs.</li>
 <li>Walk arbitrary nested tuples, dicts, dataclasses, and <code>par.nn.Module</code> trees

@@ -423,3 +423,26 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Clickable GitHub source link pill on API & IR reference headings */
+.md-typeset .doc-source-link {
+  display: inline-block;
+  margin-left: 0.45rem;
+  padding: 0.08rem 0.45rem;
+  font-family: var(--md-code-font-family);
+  font-size: 0.66rem;
+  font-weight: 600;
+  line-height: 1.45;
+  vertical-align: middle;
+  border-radius: 999px;
+  background: var(--pk-panel);
+  color: var(--pk-badge-ink);
+  border: 1px solid var(--pk-edge);
+  text-decoration: none;
+}
+
+.md-typeset .doc-source-link:hover {
+  background: var(--pk-badge-bg);
+  border-color: var(--pk-edge-strong);
+  text-decoration: none;
+}

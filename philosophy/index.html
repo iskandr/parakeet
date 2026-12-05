@@ -1881,13 +1881,11 @@ with the codebase:</p>
   Parakeet's core array operators — see <a href="../pytorch/">PyTorch &amp; autograd</a>,
   <a href="../wrappers/">Library adapters</a>, and the auto-generated
   <a href="../supported/">Supported functions</a> reference.</li>
-<li><strong>Automatic differentiation:</strong> reverse (<code>grad</code>, <code>vjp</code>, <code>jacrev</code>), forward
-  (<code>jvp</code>, <code>linearize</code>, <code>jacfwd</code>, wavefront JVP), higher-order (<code>hvp</code>,
-  <code>hessian</code>), checkpointed loops, and algebraic rematerialization (see
+<li><strong>Automatic differentiation:</strong> reverse (<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>, <a href="../api/#parakeet.jacrev"><code>par.jacrev</code></a>), forward
+  (<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>, <a href="../api/#parakeet.linearize"><code>par.linearize</code></a>, <a href="../api/#parakeet.jacfwd"><code>par.jacfwd</code></a>, wavefront JVP), higher-order (<a href="../api/#parakeet.hvp"><code>par.hvp</code></a>,
+  <a href="../api/#parakeet.hessian"><code>par.hessian</code></a>), checkpointed loops, and algebraic rematerialization (see
   <a href="../autodiff/">Automatic differentiation</a>). Refused loudly: <code>break</code>/<code>continue</code>
-  over differentiated state, runtime <code>if</code> branches with array stores or exits,
-  <code>cumprod</code>, <code>convolve</code>, arbitrary indexed overwrites (<code>out[idx] = v</code>), and
-  reverse-over-reverse through non-scalar <a href="../api/#parakeet.map"><code>par.map</code></a> bodies.</li>
+  over differentiated state, <code>convolve</code>, and non-differentiable custom/opaque primitives.</li>
 <li><strong>GPUs &amp; scheduling:</strong> Apple Metal lacks hardware <code>float64</code> (fails fast at
   compile time under <code>device_fallback="error"</code> or warns with CPU fallback);
   parallel bodies that dynamically allocate heap arrays per thread stay on CPU;

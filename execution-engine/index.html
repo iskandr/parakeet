@@ -2008,7 +2008,7 @@
 <h1 id="execution-engine">Execution Engine<a class="headerlink" href="#execution-engine" title="Permanent link">&para;</a></h1>
 <p>Parakeet separates compilation from runtime execution. The <strong>Compiler</strong> lowers a
 specialized Python function into algebraic operator IR over the 5 core
-operators (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), tiles it for on-chip
+operators (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>), tiles it for on-chip
 cache and shared SRAM, and emits target kernels. The <strong><a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a></strong> owns
 everything that depends on live device state at call time: VRAM budgeting,
 <a href="../api/#parakeet.runtime.ExecutionPlan"><code>ExecutionPlan</code></a> selection, host-device streaming overlap, vendor-library
@@ -2065,15 +2065,15 @@ workspace accounting, and the boundary to external streaming I/O.</p>
 <p><code>chunked_1stream</code> and <code>chunked_2stream</code> operate over the full 5-operator basis
 using algebraic properties proven by the compiler (<code>spec.algebra</code>):</p>
 <ul>
-<li><strong><code>Map</code>:</strong> independent slices concatenate directly along the streamed axis.</li>
-<li><strong><code>Reduce</code>:</strong> partial chunk accumulators merge via the inferred associative
+<li><strong><a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>:</strong> independent slices concatenate directly along the streamed axis.</li>
+<li><strong><a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>:</strong> partial chunk accumulators merge via the inferred associative
   <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> combiner (<code>+</code>, <code>*</code>, <code>min</code>, <code>max</code>, <code>logaddexp</code>, bitwise, or structured
-  multi-field <code>Fold</code> payloads such as <code>mean</code>, <code>var</code>, <code>softmax</code>, and Top-K).</li>
-<li><strong><code>Recur</code>:</strong> 1D <code>Scan</code> carries the terminal chunk state forward into chunk
+  multi-field <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> payloads such as <code>mean</code>, <code>var</code>, <code>softmax</code>, and Top-K).</li>
+<li><strong><a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>:</strong> 1D <code>Scan</code> carries the terminal chunk state forward into chunk
   <code>i + 1</code>; N-D <code>Wavefront</code> streams causal hyperplane strips in rolling storage.</li>
-<li><strong><code>Expand</code>:</strong> including the <code>K ∈ {0, 1}</code> <code>Filter</code> specialization, compacts
+<li><strong><a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>:</strong> including the <code>K ∈ {0, 1}</code> <code>Filter</code> specialization, compacts
   per-chunk counts and offsets and merges chunk segments in exact source order.</li>
-<li><strong><code>Scatter</code>:</strong> associative <code>Fold</code> updates accumulate into a shared destination
+<li><strong><a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>:</strong> associative <a href="../ir-reference/#parakeet.syntax.ir.Fold"><code>Fold</code></a> updates accumulate into a shared destination
   buffer across chunks; <code>op="assign"</code> (<code>ordered=True</code>) preserves strict source
   order across chunk boundaries.</li>
 </ul>
@@ -2193,8 +2193,8 @@ NumPy:</p>
 <h3 id="what-runs-today">What runs today<a class="headerlink" href="#what-runs-today" title="Permanent link">&para;</a></h3>
 <ol>
 <li><strong>In-memory multi-core CPU Top-K (<code>screen_compounds</code>):</strong> compiles the boolean
-   filter (<code>Expand</code> with <code>K ∈ {0, 1}</code>), bitwise <code>&amp;</code> + <code>np.bitwise_count</code>
-   popcount (<code>Map</code> + <code>Reduce</code>), Tanimoto ratio, and <code>np.argsort(..., kind="stable")</code>
+   filter (<a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a> with <code>K ∈ {0, 1}</code>), bitwise <code>&amp;</code> + <code>np.bitwise_count</code>
+   popcount (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> + <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>), Tanimoto ratio, and <code>np.argsort(..., kind="stable")</code>
    on CPU with exact bit-for-bit NumPy parity. Because <code>np.argsort</code> materializes
    the <code>Q × N</code> similarity matrix and allocates per-row sort scratch, it runs
    in-memory on CPU today and is not yet lowered to CUDA or chunk-streamed via a
@@ -2202,7 +2202,7 @@ NumPy:</p>
 <li><strong>Zero-<code>O(Q × N)</code> tiled 1-NN on CPU and CUDA (<code>tanimoto_nearest_hit_numpy</code>):</strong>
    for nearest-neighbor (<code>k = 1</code>) screening over unpacked bit arrays in the same
    gallery, the broadcasted pairwise Tanimoto score fuses directly into an
-   ordered tiled <code>Reduce</code> fold on both CPU and CUDA with zero <code>Q × N</code> matrix
+   ordered tiled <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> fold on both CPU and CUDA with zero <code>Q × N</code> matrix
    allocation. (The packed <code>uint64</code> variant <code>tanimoto_nearest_hit</code> uses
    <a href="../api/#parakeet.popcount"><code>par.popcount</code></a> + ordered <a href="../api/#parakeet.fold"><code>par.fold</code></a> and currently materializes intermediate
    <code>Q × N</code> intersection/denominator buffers.) <a href="../api/#parakeet.backends.vendor_libs.VendorLibRegistry"><code>VendorLibRegistry</code></a> leaves bitwise
@@ -2212,7 +2212,7 @@ NumPy:</p>
    columns (<code>columns=["mw", "logp", "mol_id", "fps"]</code>) and passes concrete
    in-memory batches into <code>@par.jit</code> (overlapping GIL-free decompression with
    compiled execution). For workloads expressed directly in the 5 core operators
-   (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> already
+   (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>), <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> already
    chunks oversized arrays automatically across <code>chunked_1stream</code> and
    <code>chunked_2stream</code> under <code>memory_budget</code>.</li>
 </ol>
@@ -2253,16 +2253,16 @@ Execution Engine boundary</strong>, never inside the 5-op compiler IR:</p>
 <li>During specialization, <code>LazyTable</code> / <code>BackedAnnData</code> exposes only its
      schema and dtypes (dissolving into the same compile-time <code>Table</code> /
      <code>CompressedMatrix</code> records used for in-memory inputs), compiling one
-     in-memory chunk across the 5 core operators (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>,
-     <code>Expand</code>, <code>Scatter</code>).</li>
+     in-memory chunk across the 5 core operators (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
+     <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>).</li>
 <li>Dead-parameter analysis (<code>#284</code>) on <code>spec.function.params</code> identifies the
      exact subset of columns or <code>AnnData</code> fields actually touched by the kernel
      before any disk I/O starts, enabling automatic column pruning and
      conservative row-group predicate pushdown (<code>#283</code>).</li>
 <li><strong>Execution Engine (<code>parakeet/runtime/engine.py</code> +
    <code>parakeet/transforms/memory_budget.py</code>) — Lazy pull loop &amp; safety rail:</strong></li>
-<li>For algebraically streamable workloads (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>,
-     <code>Expand</code>, <code>Scatter</code>, plus planned GPU Top-K <code>Reduce</code> merges in <code>#291</code>),
+<li>For algebraically streamable workloads (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
+     <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>, plus planned GPU Top-K <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> merges in <code>#291</code>),
      <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> sizes chunks against both host RAM and GPU VRAM budgets
      and replaces in-memory array slicing with
      <code>source.read_chunk(live_columns, start, stop)</code>, dropping each input chunk

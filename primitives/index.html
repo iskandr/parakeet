@@ -2176,8 +2176,8 @@ bufferized</em> IR for both scalars and arrays:</p>
   autodiff (<code>ssa_jvp</code> / <code>ssa_vjp</code> / <code>ssa_hvp</code>), algebraic fusion, and
   rematerialization sound by construction.</li>
 </ul>
-<p><em>(Namespace note: <code>parakeet.ssa.ir</code> defines <code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>,
-<code>Scatter</code>, and value-level control-flow nodes <code>If</code>, <code>Phi</code>, <code>ForRange</code>, <code>While</code>,
+<p><em>(Namespace note: <code>parakeet.ssa.ir</code> defines <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>,
+<a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>, and value-level control-flow nodes <code>If</code>, <code>Phi</code>, <code>ForRange</code>, <code>While</code>,
 <code>Function</code>, <code>Check</code>, <code>CallSub</code>. Inside compiler passes that handle both IRs,
 they are module-qualified as <code>ssa.Map</code>, <code>ssa.If</code>, <code>ssa.Function</code> alongside
 <code>ir.IndexMap</code>, <code>ir.If</code>, <code>ir.Function</code> from <code>parakeet.syntax.ir</code>.)</em></p>
@@ -2307,7 +2307,7 @@ normalizers (<code>mean</code>, <code>var</code>, <code>softmax</code>) lower as
 rather than separate operators. Associative combiners
 (built-in or proven by
 <a href="../algebra/#algebraic-property-inference">algebraic property inference</a>) run as
-parallel trees; ordered <a href="../ir-reference/#parakeet.syntax.ir.Carry"><code>Carry</code></a> folds (<code>argmin</code>, <code>par.fold</code>, <code>topk_fold</code>) merge
+parallel trees; ordered <a href="../ir-reference/#parakeet.syntax.ir.Carry"><code>Carry</code></a> folds (<code>argmin</code>, <a href="../operators/#fold"><code>par.fold</code></a>, <code>topk_fold</code>) merge
 strictly left-to-right to preserve exact tie and NaN rules.</p>
 <figure>
   <img alt="IndexReduce traversal contour: parallel binary reduction tree vs ordered left-to-right carry" src="../assets/op-index-reduce.svg" />
@@ -2326,7 +2326,7 @@ recurrences rewrite via
 <figcaption><strong>Figure 5.</strong> <code>IndexScan</code> / 1D <code>Recur</code>: logical prefix dependence lowered to a 3-stage parallel chunk scan or chunked GEMMs.</figcaption>
 </figure>
 <h3 id="filter-and-expand"><a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a> (<code>is_filter=True</code>)<a class="headerlink" href="#filter-and-expand" title="Permanent link">&para;</a></h3>
-<p><code>Filter</code> (<a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a>) is the <code>K ∈ {0, 1}</code> specialization of <code>Expand</code>,
+<p><code>Filter</code> (<a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a>) is the <code>K ∈ {0, 1}</code> specialization of <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>,
 enabling direct algebraic simplification rules <code>Filter ∘ Filter → p ∧ q</code> and
 <code>Filter ∘ Reduce → IndexReduce(where=p)</code> with zero intermediate allocation.</p>
 <figure>

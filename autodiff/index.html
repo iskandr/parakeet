@@ -2108,10 +2108,10 @@ optimizer updates into one native binary:</p>
 </table>
 <hr />
 <h2 id="algebraic-rematerialization-parcheckpoint">Algebraic rematerialization &amp; <code>@par.checkpoint</code><a class="headerlink" href="#algebraic-rematerialization-parcheckpoint" title="Permanent link">&para;</a></h2>
-<p>Rather than saving quadratic forward tapes, Parakeet's elaboration-time
-algebraic VJP rules (<code>algebraic_vjp.py</code>, plus specialized zero-$O(T^2)$
-attention HVP) save compact sufficient statistics and emit tiled recomputation
-before middle-end optimization runs:</p>
+<p>Rather than saving quadratic forward tapes, Parakeet's 5-op SSA autodiff
+(<code>parakeet/ssa/autodiff.py</code>) rematerializes dominating pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> producers and
+pairs with post-AD monoidal tile fusion (<code>monoid_bwd.py</code> and <code>monoid_tile.py</code>,
+including zero-$O(T^2)$ attention JVP and HVP) to emit tiled recomputation:</p>
 <ul>
 <li><strong>Attention (<code>flash_monoid_bwd</code> &amp; attention HVP):</strong> saves <code>(Q, K, V, O, lse)</code>
   (<code>O(T · D)</code>), recomputing <code>P = exp(S − lse)</code> tile-by-tile across softmax,
@@ -2128,17 +2128,12 @@ before middle-end optimization runs:</p>
   intermediates during reverse AD instead of storing them.</li>
 </ul>
 <div class="admonition note">
-<p class="admonition-title">In-progress Wave 6C target design (<code>#133</code> / <code>#253</code> — not yet default on <code>master</code>)</p>
-<p>Wave 6C moves autodiff from staged elaboration onto the 5-op value-level
-SSA IR (<code>parakeet/ssa/</code>) <strong>before</strong> unified <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling and late
-<code>bufferize</code>:</p>
+<p class="admonition-title">5-op value-level SSA AD architecture</p>
+<p>All public AD APIs (<a href="../api/#parakeet.grad"><code>par.grad</code></a>, <a href="../api/#parakeet.value_and_grad"><code>par.value_and_grad</code></a>, <a href="../api/#parakeet.vjp"><code>par.vjp</code></a>, <a href="../api/#parakeet.jvp"><code>par.jvp</code></a>, <a href="../api/#parakeet.hvp"><code>par.hvp</code></a>, <a href="../api/#parakeet.jacfwd"><code>par.jacfwd</code></a>, <a href="../api/#parakeet.jacrev"><code>par.jacrev</code></a>, <a href="../api/#parakeet.hessian"><code>par.hessian</code></a>, and PyTorch <code>vjp_split</code>) run natively on the 5-op value-level SSA IR (<code>parakeet/ssa/</code>):</p>
 <ul>
-<li>A general rematerialization policy marks any oversized pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>
-  intermediate (whose element count exceeds its producers) rematerializable
-  from compact summaries rather than relying on per-workload VJP matchers.</li>
-<li>One unified <code>IndexTile</code> scheduler tiles both forward and backward graphs.</li>
-<li>Late <code>bufferize</code> preserves copy-on-write safety whenever a saved AD primal
-  remains live past an in-place mutation (<a href="../ir-reference/#parakeet.ssa.ir.SetItem"><code>SetItem</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SetSlice"><code>SetSlice</code></a>).</li>
+<li>Dominating pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> intermediates whose element count exceeds their producers are rematerialized from compact summaries before <a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> scheduling.</li>
+<li>Post-AD monoidal tile fusion tiles both forward and backward passes (including zero-$O(T^2)$ attention VJP, JVP, and HVP).</li>
+<li>Late <code>bufferize</code> preserves copy-on-write safety whenever a saved AD primal remains live past an in-place mutation (<a href="../ir-reference/#parakeet.ssa.ir.SetItem"><code>SetItem</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.SetSlice"><code>SetSlice</code></a>).</li>
 </ul>
 </div>
 <p>See <a href="../algebra/#algebraic-rematerialization">Algebraic rematerialization</a> and
