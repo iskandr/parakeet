@@ -9,11 +9,11 @@
 #include <string.h>
 
 #define PARAKEET_EXPORT __attribute__((visibility("default")))
-#define PARAKEET_LT_SLOTS 48
+#define PARAKEET_LT_SLOTS 256
 #define PARAKEET_LT_CANDIDATES 8
 
 typedef struct {
-  int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch, has_bias, _pad;
+  int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch, has_bias, has_res;
   int64_t sa, sb, sc;
 } parakeet_lt_shape;
 
@@ -86,9 +86,10 @@ static void choose_algorithm(parakeet_lt_pool *pool, parakeet_lt_plan *p, int co
   }
   void *trial = NULL;
   cudaEvent_t start = NULL, stop = NULL;
-  const float alpha = 1.f, beta = 0.f;
+  const float alpha = 1.f, beta = p->shape.has_res ? 1.f : 0.f;
   if (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess ||
       cudaMallocAsync((void **)&trial, elements * itemsize, stream) != cudaSuccess) goto done;
+  if (p->shape.has_res && cudaMemsetAsync(trial, 0, elements * itemsize, stream) != cudaSuccess) goto done;
   float fastest = FLT_MAX;
   for (int i = 0; i < count; ++i) {
     if (candidates[i].state != CUBLAS_STATUS_SUCCESS || candidates[i].workspaceSize > bytes) continue;
@@ -164,7 +165,7 @@ static parakeet_lt_plan *lookup(parakeet_lt_pool *pool, parakeet_lt_shape shape,
 PARAKEET_EXPORT int parakeet_lt_gemm(void *state, void *stream, void *workspace, size_t bytes,
                          int m, int n, int k, int ta, int tb, const void *a, int lda,
                          const void *b, int ldb, void *c, int ldc, int storage, int batch,
-                         int64_t sa, int64_t sb, int64_t sc, const void *bias) {
+                         int64_t sa, int64_t sb, int64_t sc, const void *bias, const void *res) {
   parakeet_lt_pool *pool = state;
   parakeet_lt_shape shape;
   memset(&shape, 0, sizeof(shape));
@@ -179,6 +180,7 @@ PARAKEET_EXPORT int parakeet_lt_gemm(void *state, void *stream, void *workspace,
   shape.storage = storage;
   shape.batch = batch;
   shape.has_bias = bias != NULL;
+  shape.has_res = res != NULL;
   shape.sa = sa;
   shape.sb = sb;
   shape.sc = sc;
@@ -187,8 +189,9 @@ PARAKEET_EXPORT int parakeet_lt_gemm(void *state, void *stream, void *workspace,
   if (bias != NULL &&
       cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)))
     return 0;
-  const float alpha = 1.f, beta = 0.f;
+  const float alpha = 1.f, beta = res != NULL ? 1.f : 0.f;
+  const void *c_in = res != NULL ? res : c;
   cublasStatus_t rc = cublasLtMatmul(pool->handle, p->operation, &alpha, a, p->a, b, p->b, &beta,
-                                    c, p->c, c, p->c, &p->algorithm, workspace, bytes, (cudaStream_t)stream);
+                                    c_in, p->c, c, p->c, &p->algorithm, workspace, bytes, (cudaStream_t)stream);
   return rc == CUBLAS_STATUS_SUCCESS;
 }

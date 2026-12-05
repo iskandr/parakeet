@@ -2606,25 +2606,63 @@ def _generate_shared_tile_kernel(
   lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
   lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
 
-  # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0)
+  # Enable lock-free Split-K for pure float32 additive SIMT contractions on CUDA
+  simt_pure_ep = None
+  simt_split_k_out_buf = -1
+  if (
+    is_cuda
+    and row_fold is None
+    and len(plan.mixed_folds) == 1
+    and plan.mixed_folds[0].op == "add"
+    and not plan.mixed_folds[0].carries
+    and plan.mixed_folds[0].a.type == Float32
+    and isinstance(plan.mixed_folds[0].init, ir.Const)
+    and float(plan.mixed_folds[0].init.value) == 0.0
+  ):
+    cand_ep = _match_pure_store_epilogue(plan, plan.mixed_folds[0])
+    if cand_ep is not None and cand_ep[1].buf.type.elt == Float32:
+      simt_pure_ep = cand_ep
+      out_uid = cand_ep[1].buf.uid
+      for b_i, bv in enumerate(bufs):
+        if bv.uid == out_uid:
+          simt_split_k_out_buf = b_i
+          break
+  simt_split_k = simt_split_k_out_buf >= 0
+
+  # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.shape[-1])});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
   lines.append(f"  const {idx_t} parakeet_nb_n = (parakeet_N + {bn - 1}) / {bn};")
   lines.append(f"  const {idx_t} parakeet_nb_m = (parakeet_M + {bm - 1}) / {bm};")
-  lines.append(f"  const {idx_t} parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_rem0 = parakeet_blk / parakeet_nb_n;")
+  if simt_split_k:
+    lines.append(
+      f"  const {idx_t} parakeet_split_k = parakeet_csize < -1 ? -parakeet_csize : (parakeet_csize > 1 ? parakeet_csize : 1);"
+    )
+    lines.append("  const int parakeet_sk_ws_mode = (parakeet_csize < -1);")
+    lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
+    lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
+    blk_expr = "parakeet_tile_blk"
+  else:
+    blk_expr = "parakeet_blk"
+  lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
   lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
   if len(plan.shape) > 2:
     lines.append(f"  {idx_t} parakeet_bflat = parakeet_rem0 / parakeet_nb_m;")
     batch_dims = plan.shape[:-2]
     batch_vars = plan.index[:-2]
+    if simt_split_k:
+      bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
+      lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
     for b_idx in range(len(batch_dims) - 1, 0, -1):
       d_expr = em.expr(batch_dims[b_idx])
       bv = batch_vars[b_idx]
       lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
       lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
     lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
+  elif simt_split_k:
+    lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
   lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
   lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
 
@@ -2812,13 +2850,23 @@ def _generate_shared_tile_kernel(
     lines.append(f"{pad_k}}}")
 
   # Main K-tile loop (3-stage / 2-stage cp.async pipelined on CUDA, or synchronous 1-stage)
+  if simt_split_k:
+    lines.append(f"  const {idx_t} parakeet_ktiles = (parakeet_K + {bk - 1}) / {bk};")
+    lines.append(f"  const {idx_t} parakeet_kt_per = (parakeet_ktiles + parakeet_split_k - 1) / parakeet_split_k;")
+    lines.append(f"  const {idx_t} parakeet_k_start = (parakeet_sk * parakeet_kt_per) * {bk};")
+    lines.append(f"  const {idx_t} parakeet_k_end = min(parakeet_K, ((parakeet_sk + 1) * parakeet_kt_per) * {bk});")
+    lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
+    k_start_expr, k_end_expr = "parakeet_k_start", "parakeet_k_end"
+  else:
+    k_start_expr, k_end_expr = "0LL", "parakeet_K"
+
   if n_pipe == 3:
-    lines.append("  if (parakeet_K > 0) {")
+    lines.append(f"  if ({k_start_expr} < {k_end_expr}) {{")
     lines.append("    {")
-    _emit_all_stages("0", "0LL", "      ")
+    _emit_all_stages("0", k_start_expr, "      ")
     lines.append("      parakeet_cp_async_commit();")
-    lines.append(f"      const {idx_t} parakeet_k1 = {bk};")
-    lines.append("      if (parakeet_k1 < parakeet_K) {")
+    lines.append(f"      const {idx_t} parakeet_k1 = {k_start_expr} + {bk};")
+    lines.append(f"      if (parakeet_k1 < {k_end_expr}) {{")
     _emit_all_stages("1", "parakeet_k1", "        ")
     lines.append("      }")
     lines.append("      parakeet_cp_async_commit();")
@@ -2826,15 +2874,15 @@ def _generate_shared_tile_kernel(
     lines.append(f"      {barrier}")
     lines.append("    }")
     lines.append("    int parakeet_stage = 0;")
-    lines.append(f"    for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    lines.append(f"    for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
     lines.append(f"      const {idx_t} parakeet_k_pref = parakeet_k0 + {2 * bk};")
     lines.append("      const int parakeet_pref_stage = (parakeet_stage == 0) ? 2 : (parakeet_stage - 1);")
-    lines.append("      if (parakeet_k_pref < parakeet_K) {")
+    lines.append(f"      if (parakeet_k_pref < {k_end_expr}) {{")
     _emit_all_stages("parakeet_pref_stage", "parakeet_k_pref", "        ")
     lines.append("      }")
     lines.append("      parakeet_cp_async_commit();")
     _emit_compute_k_tile("parakeet_stage", "      ")
-    lines.append(f"      if (parakeet_k0 + {bk} < parakeet_K) {{")
+    lines.append(f"      if (parakeet_k0 + {bk} < {k_end_expr}) {{")
     lines.append("        parakeet_cp_async_wait_1();")
     lines.append(f"        {barrier}")
     lines.append("      }")
@@ -2842,23 +2890,23 @@ def _generate_shared_tile_kernel(
     lines.append("    }")
     lines.append("  }")
   elif n_pipe == 2:
-    lines.append("  if (parakeet_K > 0) {")
+    lines.append(f"  if ({k_start_expr} < {k_end_expr}) {{")
     lines.append("    {")
-    _emit_all_stages("0", "0LL", "      ")
+    _emit_all_stages("0", k_start_expr, "      ")
     lines.append("      parakeet_cp_async_commit();")
     lines.append("      parakeet_cp_async_wait();")
     lines.append(f"      {barrier}")
     lines.append("    }")
     lines.append("    int parakeet_stage = 0;")
-    lines.append(f"    for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    lines.append(f"    for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
     lines.append(f"      const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
     lines.append("      const int parakeet_next = parakeet_stage ^ 1;")
-    lines.append("      if (parakeet_k_next < parakeet_K) {")
+    lines.append(f"      if (parakeet_k_next < {k_end_expr}) {{")
     _emit_all_stages("parakeet_next", "parakeet_k_next", "        ")
     lines.append("        parakeet_cp_async_commit();")
     lines.append("      }")
     _emit_compute_k_tile("parakeet_stage", "      ")
-    lines.append("      if (parakeet_k_next < parakeet_K) {")
+    lines.append(f"      if (parakeet_k_next < {k_end_expr}) {{")
     lines.append("        parakeet_cp_async_wait();")
     lines.append(f"        {barrier}")
     lines.append("      }")
@@ -2866,7 +2914,7 @@ def _generate_shared_tile_kernel(
     lines.append("    }")
     lines.append("  }")
   else:
-    lines.append(f"  for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
+    lines.append(f"  for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
     _emit_all_stages(None, "parakeet_k0", "    ")
     if is_cuda and has_async_stage:
       lines.append("    parakeet_cp_async_commit();")
@@ -2898,8 +2946,22 @@ def _generate_shared_tile_kernel(
           lines.append(
             f"{ep_pad}const {em.ctype(c.result.type)} {c.result.name} = parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj};"
           )
-      _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
-      em.block(epilogue_stmts, lines, ep_ind)
+      if simt_split_k and simt_pure_ep is not None:
+        prefix_ep, store_ep = simt_pure_ep
+        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+        em.block(epilogue_before + prefix_ep, lines, ep_ind)
+        st_idx = em.expr(store_ep.index)
+        st_val = em.expr(store_ep.value)
+        lines.append(f"{ep_pad}if (parakeet_sk_ws_mode) {{")
+        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[parakeet_sk * parakeet_batch_mn + ({st_idx})] = {st_val};")
+        lines.append(f"{ep_pad}}} else if (parakeet_split_k > 1) {{")
+        lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
+        lines.append(f"{ep_pad}}} else {{")
+        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
+        lines.append(f"{ep_pad}}}")
+      else:
+        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+        em.block(epilogue_stmts, lines, ep_ind)
       if not simt_ep_full:
         lines.append("    }")
       lines.append("  }")
@@ -2934,6 +2996,12 @@ def _generate_shared_tile_kernel(
   }
   if is_cuda and n_pipe >= 2:
     tiled_meta["cp_async_stages"] = n_pipe
+  if simt_split_k:
+    kd = plan.reduce.shape[0]
+    tiled_meta["simt_split_k"] = {
+      "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
+      "out_buf_idx": simt_split_k_out_buf,
+    }
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),

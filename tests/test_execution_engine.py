@@ -193,11 +193,17 @@ def test_vendor_workspace_accounting_cublaslt_vs_elementwise_and_flags():
     b = np.ones((512, 512), dtype=np.float32)
     bias = np.ones((512,), dtype=np.float32)
 
-    # Pure SIMT float32 matmul (tensor_cores=False, no bias) does NOT attach dense_gemm -> 0 workspace on compiled spec,
-    # whereas uncompiled IR fallback still evaluates VendorLibRegistry on the SharedTilePlan shape.
-    spec_simt, leaves_simt, _ = _mm._prepare((a, b), {}, "cuda")
-    env_simt = build_shape_env(spec_simt.function, leaves_simt)
-    assert engine.estimate_vendor_workspace(spec_simt, "cuda", env_simt).workspace_bytes == 0
+    # Pure float32 matmul now attaches float32_exact dense_gemm when blas=True -> 32 MiB workspace;
+    # disabling blas skips dense_gemm -> 0 workspace on the compiled spec.
+    spec_f32_blas, leaves_f32_blas, _ = _mm._prepare((a, b), {}, "cuda")
+    env_f32_blas = build_shape_env(spec_f32_blas.function, leaves_f32_blas)
+    assert (
+      engine.estimate_vendor_workspace(spec_f32_blas, "cuda", env_f32_blas).workspace_bytes == CUBLASLT_WORKSPACE_BYTES
+    )
+    with par.options(blas=False):
+      spec_simt, leaves_simt, _ = _mm._prepare((a, b), {}, "cuda")
+      env_simt = build_shape_env(spec_simt.function, leaves_simt)
+      assert engine.estimate_vendor_workspace(spec_simt, "cuda", env_simt).workspace_bytes == 0
     assert (
       engine.estimate_vendor_workspace(spec_simt.function, "cuda", env_simt).workspace_bytes == CUBLASLT_WORKSPACE_BYTES
     )
@@ -1232,9 +1238,9 @@ def test_compiled_cuda_float32_matmul_without_dense_gemm_reserves_zero_workspace
     b = (rng.standard_normal((512, 512)) * 0.1).astype(np.float32)
     ref = a @ b
 
-    # Default blas=True + vendor_libs=True on CUDA simulator (no dense_gemm attached for
-    # SIMT float32 kernel): must chunk into ~261-row chunks with 0 vendor ws under 3 MiB!
-    with par.options(blas=True, vendor_libs=True, device_threshold=1):
+    # blas=False on CUDA simulator (no dense_gemm attached for compiled SIMT float32 kernel):
+    # must chunk into ~261-row chunks with 0 vendor ws under 3 MiB!
+    with par.options(blas=False, vendor_libs=True, device_threshold=1):
       got = mb.run_with_vram_budget(_mm_f32_3mib, (a, b), "cuda", budget_override=3 * 1024 * 1024)
 
     np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)

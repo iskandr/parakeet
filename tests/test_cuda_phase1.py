@@ -1972,7 +1972,7 @@ LT_GEMM = ctypes.CFUNCTYPE(
   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
   ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
   ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
-  ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p,
+  ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
 )
 
 next_ptr = [0x80000000]
@@ -1988,8 +1988,8 @@ def _launch(fn, gx, gy, gz, bx, by, bz, sm, stream, params, extra):
   launches.append(fn)
   return 0
 
-def _lt_gemm(state, stream, ws, ws_bytes, m, n, k, ta, tb, a, lda, b, ldb, c, ldc, storage, batch, sa, sb, sc, bias):
-  lt_calls.append((m, n, k, ta, tb, storage, batch, bias))
+def _lt_gemm(state, stream, ws, ws_bytes, m, n, k, ta, tb, a, lda, b, ldb, c, ldc, storage, batch, sa, sb, sc, bias, res):
+  lt_calls.append((m, n, k, ta, tb, storage, batch, bias, res))
   return 1
 
 cb_alloc = MEM_ALLOC(_alloc)
@@ -2087,7 +2087,7 @@ def run_once(boff, bstride):
 # 1. Valid 16-byte aligned bias (boff=8 elements * 2 bytes = +16 bytes) -> hits parakeet_lt_gemm_cb with exact bias ptr!
 run_once(8, 1)
 assert len(lt_calls) == 1 and len(launches) == 0
-assert lt_calls[0] == (N, M, K, 1, 0, 3, 1, 0x30000000 + 16)
+assert lt_calls[0] == (N, M, K, 1, 0, 3, 1, 0x30000000 + 16, None)
 
 # 2. Unaligned bias (boff=1 element * 2 bytes = +2 bytes) -> falls back to kernel launch!
 run_once(1, 1)
@@ -2128,7 +2128,17 @@ def run_once_f32_exact(boff, bstride):
 # boff=4 elements * 4 bytes = +16 bytes (16-byte aligned!) -> hits parakeet_lt_gemm_cb with storage=4!
 run_once_f32_exact(4, 1)
 assert len(lt_calls) == 1 and len(launches) == 0
-assert lt_calls[0] == (N, M, K, 1, 0, 4, 1, 0x30000000 + 16)
+assert lt_calls[0] == (N, M, K, 1, 0, 4, 1, 0x30000000 + 16, None)
+
+# 5. Residual add (gemm_has_res=1): passes res_ptr into parakeet_lt_gemm_cb alongside bias!
+kd.gemm_has_res = 1
+kd.gemm_res_buf = 3  # alias C=D or separate residual buffer
+kd.gemm_res_dynamic = 0
+kd.gemm_res_off = 0
+run_once_f32_exact(4, 1)
+assert len(lt_calls) == 1 and len(launches) == 0
+assert lt_calls[0] == (N, M, K, 1, 0, 4, 1, 0x30000000 + 16, 0x40000000)
+kd.gemm_has_res = 0
 
 # boff=1 element * 4 bytes = +4 bytes (unaligned!) -> falls back to exact CUDA kernel launch!
 run_once_f32_exact(1, 1)
@@ -2932,3 +2942,86 @@ def test_cuda_graph_dag_transitive_reduction():
     assert dag_nodes[t][1] == (dag_nodes[t - 1][0],), f"tail node {t} had redundant deps {dag_nodes[t][1]}"
   assert sum(len(deps) for _, deps in dag_nodes) == 8 + 5
   assert len(graph_launches) == 1 and len(eager_launches) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="CUDA simulation and NativeCudaRuntime require POSIX")
+def test_phase1_dense_and_multi_gemm_coverage_and_simt_split_k(monkeypatch):
+  """Verify Phase 1 cuBLASLt coverage (pure FP32 exact, 3D divmod residual+bias, SSA AD backward,
+  split-N QKV, split-K summed dX) AND lock-free Split-K on compiled FP32 SIMT kernels."""
+  import parakeet as par
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  rng = np.random.default_rng(7)
+  x = rng.normal(0, 0.1, (4, 16, 32)).astype(np.float32)
+  w = rng.normal(0, 0.1, (32, 32)).astype(np.float32)
+  wq = rng.normal(0, 0.1, (32, 32)).astype(np.float32)
+  wk = rng.normal(0, 0.1, (32, 32)).astype(np.float32)
+  wv = rng.normal(0, 0.1, (32, 32)).astype(np.float32)
+  b = rng.normal(0, 0.1, (32,)).astype(np.float32)
+  a2 = rng.normal(0, 0.1, (64, 32)).astype(np.float32)
+
+  @par.jit(backend="cuda")
+  def pure_mm(a, m):
+    return a @ m
+
+  @par.jit(backend="cuda")
+  def res_bias_3d(h, m, bias):
+    return h + (h @ m + bias)
+
+  @par.jit(backend="cuda")
+  def qkv_proj(a, m1, m2, m3):
+    return a @ m1, a @ m2, a @ m3
+
+  @par.jit(backend="cuda")
+  def bwd_loss(a, m1, m2, g):
+    return np.sum(((a @ m1) @ m2) * g)
+
+  vg = par.value_and_grad(bwd_loss, argnum=(0, 1, 2))
+
+  @par.jit(backend="cuda")
+  def run_vg(a, m1, m2, g):
+    return vg(a, m1, m2, g)
+
+  with par.options(backend="cuda", device_threshold=1, verify=False, tensor_cores=False):
+    # 1. Pure FP32 attaches dense_gemm (float32_exact) AND SIMT Split-K!
+    spec_p = pure_mm.specialize(a2, w)
+    metas_p = [k.device.extra.get("tiled", {}) for k in spec_p.module.kernels if k.device]
+    assert any(
+      m.get("dense_gemm") is not None and m.get("gemm_storage") == "float32_exact" and m.get("simt_split_k") is not None
+      for m in metas_p
+    ), metas_p
+
+    # 2. 3D residual + bias attaches dense_gemm + gemm_res + gemm_bias!
+    spec_rb = res_bias_3d.specialize(x, w, b)
+    metas_rb = [k.device.extra.get("tiled", {}) for k in spec_rb.module.kernels if k.device]
+    assert any(
+      m.get("dense_gemm") is not None and m.get("gemm_res") is not None and m.get("gemm_bias") is not None
+      for m in metas_rb
+    ), metas_rb
+
+    # 3. Split-N QKV attaches multi_gemm ('split_n', 3 branches)!
+    spec_qkv = qkv_proj.specialize(a2, wq, wk, wv)
+    metas_qkv = [k.device.extra.get("tiled", {}) for k in spec_qkv.module.kernels if k.device]
+    assert any(
+      m.get("multi_gemm") is not None and m["multi_gemm"][0] == "split_n" and len(m["multi_gemm"][1]) == 3
+      for m in metas_qkv
+    ), metas_qkv
+
+    # 4. SSA AD backward dX and dW attach dense_gemm in FP32 exact!
+    spec_vg = run_vg.specialize(a2, w, wq, a2)
+    metas_vg = [k.device.extra.get("tiled", {}) for k in spec_vg.module.kernels if k.device]
+    dg_cnt = sum(1 for m in metas_vg if m.get("dense_gemm") is not None and m.get("gemm_storage") == "float32_exact")
+    assert dg_cnt >= 2, f"expected fwd + bwd dense_gemm, got {dg_cnt}: {metas_vg}"
+    val_o, (ga, gm1, gm2) = run_vg(a2, w, wq, a2)
+    np.testing.assert_allclose(val_o, np.sum(((a2 @ w) @ wq) * a2), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gm2, (a2 @ w).T @ a2, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(gm1, a2.T @ (a2 @ wq.T), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(ga, (a2 @ wq.T) @ w.T, rtol=1e-4, atol=1e-4)
+
+    # Verify numerical parity on simulated CUDA (runs compiled SIMT Split-K fallback path!)
+    np.testing.assert_allclose(pure_mm(a2, w), a2 @ w, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(res_bias_3d(x, w, b), x + (x @ w + b), rtol=1e-4, atol=1e-4)
+    q_o, k_o, v_o = qkv_proj(a2, wq, wk, wv)
+    np.testing.assert_allclose(q_o, a2 @ wq, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(k_o, a2 @ wk, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(v_o, a2 @ wv, rtol=1e-4, atol=1e-4)
