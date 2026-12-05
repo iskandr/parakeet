@@ -66,12 +66,12 @@ Python AST with compile-time values directly into coordinate-driven `Index*` IR:
 * **Automatic restarts** handle loop type widening, eager materialization of
   multi-use or aliased delayed arrays (batched to minimize restart count), and
   on-demand value specialization (`axis=`, `keepdims=`, size-1 axes).
-* **Elaboration-time autodiff (`autodiff.py`, `jvp.py`, `algebraic_vjp.py`, `wavefront_ad.py`):**
-  On `master`, forward-mode ([`par.jvp`](api.md#parakeet.jvp)), reverse-mode ([`par.grad`](api.md#parakeet.grad), [`par.vjp`](api.md#parakeet.vjp)),
-  and higher-order ([`par.hvp`](api.md#parakeet.hvp), including specialized zero-$O(T^2)$ attention
-  HVP) differentiate during elaboration and emit adjoints as ordinary `Index*`
-  operators — applying [algebraic rematerialization](algebra.md#algebraic-rematerialization)
-  before middle-end passes run.
+* **5-op SSA autodiff (`parakeet/ssa/autodiff.py`, `parakeet/ssa/frontend_ad.py`):**
+  Forward-mode ([`par.jvp`](api.md#parakeet.jvp)), reverse-mode ([`par.grad`](api.md#parakeet.grad), [`par.vjp`](api.md#parakeet.vjp)),
+  and higher-order ([`par.hvp`](api.md#parakeet.hvp), including zero-$O(T^2)$ attention
+  JVP and HVP) differentiate directly on the 5-op value-level SSA IR with general
+  rematerialization, then bufferize back into ordinary `Index*` operators for
+  [algebraic rematerialization](algebra.md#algebraic-rematerialization) and middle-end tiling.
 
 ## 3. Repeated-block outlining (`CallSub`) {#3-block-outlining}
 

@@ -60,7 +60,6 @@ from ..syntax.ir import (
   If,
   Incref,
   IndexScatter,
-  IndexWavefront,
   Load,
   Null,
   Release,
@@ -107,7 +106,6 @@ from ..syntax.values import (
   describe,
 )
 from ..target import TargetProfile
-from ..transforms import autodiff as _autodiff
 from . import byte_keys, local_groups, local_sets
 from .arrays import ArrayMixin, LiveRoots, Restart
 from .signature import CODE_FUNCTIONS, STAGED, Key, Ref, Unsupported, classify, type_value, with_static_leaves
@@ -133,7 +131,6 @@ class Options:
   shape_specialization: bool = True  # demand-driven shape-bucket & divisibility guards
   fast_math: bool = False  # allow FP_RESCALED algebraic rewrites such as prod(exp(x)) -> exp(sum(x))
   verify: bool = False  # verify incremental AnalysisContext against fresh rebuild after every pass
-  ad_engine: str = "ssa"  # "ssa" (5-op SSA AD) or "legacy" (tape oracle)
 
   def key(self) -> tuple:
     return (
@@ -147,7 +144,6 @@ class Options:
       self.target,
       self.shape_specialization,
       self.fast_math,
-      self.ad_engine,
     )
 
 
@@ -490,18 +486,7 @@ class Elaborator(ArrayMixin):
     self.results: list = []
     self.pure_defs: dict[int, Expr] = {}
     self.jam = None  # set while a tiled map collects its elements' reductions
-    # reverse-mode & forward-mode differentiation (autodiff / jvp)
-    self.tape = None  # records array operators applied to differentiated values
-    self.ad_live = 0  # > 0 between the start of a grad() and the end of its backward pass
-    self.jvp = None  # active forward-mode JVPContext (parakeet.transforms.jvp)
-    self.jvp_live = 0  # > 0 between the start of a jvp() and its completion
-    self.ad_vars: set[int] = set()  # float variables that depend on a differentiated value
-    self.ad_bufs: set[int] = set()  # buffers holding such values
-    self.tainted_vars: dict[int, tuple] = {}  # ... that the tape cannot see through
-    self.tainted_bufs: dict[int, tuple] = {}
-    self.defs: dict[int, Expr] = {}  # pure definitions of float variables
     self.if_stack: list = []  # (frame, node) of the if statements with a run-time condition being elaborated
-    self.both_depth = 0  # > 0 inside an if statement whose branches are both being run
     self.reach: dict[int, set | None] = {}  # buffer of a merged array -> the allocations it may be
     self.lib_calls: list[tuple[str, int]] = []  # library functions being elaborated (name, frame depth)
     self._force_list_node: ast.AST | None = None  # ast.List bound to a mutated local list name
@@ -513,41 +498,11 @@ class Elaborator(ArrayMixin):
     return self.frames[-1]
 
   def emit(self, stmt) -> None:
-    jvp = self.jvp
-    tangent_stmt = None
-    if jvp is not None and not jvp.muted:
-      if isinstance(stmt, IndexWavefront):
-        from ..transforms.wavefront_ad import linearize
-
-        level = jvp
-        while level is not None:
-          if not level.muted:
-            stmt = linearize(self, stmt, level)
-          level = level.outer
-      elif isinstance(stmt, Store) and stmt.buf.uid in jvp.buf_t:
-        dv = jvp.tangent_expr(self, stmt.value)
-        dbuf = jvp.buf_t[stmt.buf.uid]
-        with jvp.computing(self):
-          idx = self.tmp(stmt.index, "idx")
-          dval = self.tmp(cast(dv, dbuf.type.elt) if dv is not None else Const(0.0, dbuf.type.elt), "dv")
-        if idx is not stmt.index:
-          stmt = Store(stmt.buf, idx, stmt.value, stmt.atomic)
-        tangent_stmt = Store(dbuf, idx, dval, stmt.atomic)
-      elif isinstance(stmt, Assign) and stmt.var.uid in jvp.targets:
-        dtgt = jvp.targets[stmt.var.uid]
-        if isinstance(dtgt, Var):
-          dv = jvp.tangent_expr(self, stmt.value)
-          with jvp.computing(self):
-            dval = self.tmp(cast(dv, dtgt.type) if dv is not None else Const(0.0, dtgt.type), "dv")
-            if isinstance(dval, Var) and dval.uid == stmt.var.uid:
-              dval = self.copy_scalar(dval, "dv")
-          tangent_stmt = Assign(dtgt, dval)
     self.block.append(stmt)
-    if self.tape is not None:
-      _autodiff.observe(self, stmt)
-    if tangent_stmt is not None and jvp is not None:
-      with jvp.computing(self):
-        self.emit(tangent_stmt)
+    if (sctx := getattr(self, "_ssa_ad_ctx", None)) is not None:
+      bname = sctx.blame_override or (self.blame() if self.lib_calls else None)
+      if bname is not None:
+        sctx.stmt_blame[id(stmt)] = bname
 
   def tmp(self, e, name: str = "t") -> Expr:
     """Bind a non-trivial scalar expression to a fresh variable."""
@@ -561,11 +516,6 @@ class Elaborator(ArrayMixin):
       if self.is_nonneg(e):
         self.nonneg.add(v.uid)
       self.pure_defs[v.uid] = e
-    elif self.ad_live or self.jvp_live:
-      if self.ad_live:
-        _autodiff.note_def(self, v, e)
-      elif e.type.kind == "f":
-        self.defs[v.uid] = e
     return v
 
   def copy_scalar(self, e: Expr, name: str = "t") -> Expr:
@@ -573,14 +523,6 @@ class Elaborator(ArrayMixin):
       return e
     v = Var(name, e.type)
     self.emit(Assign(v, e))
-    jvp = self.jvp
-    if jvp is not None and not jvp.muted and e.type.kind == "f":
-      dt = jvp.tangent_expr(self, e)
-      if dt is not None:
-        dv = Var(f"d_{name}", v.type)
-        with jvp.computing(self):
-          self.emit(Assign(dv, cast(dt, v.type)))
-        jvp.scalar_t[v.uid] = dv
     return v
 
   def _push_fact_scope(self) -> int:
@@ -863,7 +805,6 @@ class Elaborator(ArrayMixin):
     return like  # static values merge only with themselves
 
   def assign_target(self, target, v) -> None:
-    jvp = self.jvp
     if isinstance(target, Var):
       sv = self.as_scalar(v, "value")
       self.emit(Assign(target, cast(sv, target.type)))
@@ -902,8 +843,6 @@ class Elaborator(ArrayMixin):
         self.emit(Incref(c.buf))
         self.emit(Release(info.slot))
         self.emit(Assign(info.slot, c.buf))
-      if jvp is not None and not jvp.muted:
-        jvp.assign_tangent_target(self, target, c)
       return
     elif record := record_type(target):
       self.assign_target(record.values(target), record.values(v))
@@ -1390,10 +1329,8 @@ class Elaborator(ArrayMixin):
       if id(raw_fn) not in guard:
         ssa_ctx = getattr(self, "_ssa_ad_ctx", None)
         jvp_entry = CUSTOM_JVP_RULES.get(raw_fn)
-        if jvp_entry is not None and (
-          (self.jvp is not None and not self.jvp.muted) or (ssa_ctx is not None and ssa_ctx.mode == "jvp")
-        ):
-          from ..transforms.jvp import custom_jvp_call
+        if jvp_entry is not None and ssa_ctx is not None and ssa_ctx.mode == "jvp":
+          from ..ssa.frontend_ad import custom_jvp_call
 
           rule_fn, flat_args = jvp_entry
           guard.add(id(raw_fn))
@@ -1402,10 +1339,8 @@ class Elaborator(ArrayMixin):
           finally:
             guard.discard(id(raw_fn))
         vjp_entry = CUSTOM_VJP_RULES.get(raw_fn)
-        if vjp_entry is not None and (
-          (self.tape is not None and not self.tape.muted) or (ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"))
-        ):
-          from ..transforms.ad_loops import custom_vjp_call
+        if vjp_entry is not None and ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"):
+          from ..ssa.frontend_ad import custom_vjp_call
 
           fwd_fn, bwd_fn = vjp_entry
           guard.add(id(raw_fn))
@@ -2183,12 +2118,6 @@ class Elaborator(ArrayMixin):
         if not isinstance(new, ArrayVal) or new.rank != cur.rank:
           self.bind(target.id, new)
           return False
-        if self.both_depth:
-          raise self.no_derivative(
-            "cannot differentiate an in-place update inside an if statement",
-            node,
-            hint=f"write `{target.id} = {target.id} {_SYMBOL.get(op, '@')} ...` so the branch makes a new array",
-          )
         if not np.can_cast(new.elt.dtype, cur.elt.dtype, "same_kind"):
           raise self.error(
             TypeInferenceError,
@@ -2793,8 +2722,6 @@ class Elaborator(ArrayMixin):
       return self.exec_block(node.body if cond.value else node.orelse)
     cond = self.tmp(cond, "cond")
     fr = self.frame
-    if self.hint_get((fr.path, id(node), "both")):
-      return self._if_both(node, cond)
     base_env = fr.env
     outer = self.block
     fact_mark = self._push_fact_scope()
@@ -2857,57 +2784,6 @@ class Elaborator(ArrayMixin):
     self.block = outer
     return False
 
-  def request_both(self, fr: Frame, node: ast.If) -> None:
-    """A branch computes differentiated values: start over and run both
-    branches, choosing between their results (the derivative of a choice is
-    the choice of the derivatives).  Returns if this ``if`` cannot be treated so."""
-    key = (fr.path, id(node), "both")
-    if not self.hint_get(key) and _selectable(node):
-      self.state.hints[key] = True
-      self.state.keep.append(node)
-      self.restart("differentiated if statement")
-
-  def _if_both(self, node: ast.If, cond: Expr) -> bool:
-    fr = self.frame
-    base = fr.env
-    self.both_depth += 1
-    try:
-      fr.env = dict(base)
-      self.exec_block(node.body)
-      env_a = fr.env
-      fr.env = dict(base)
-      self.exec_block(node.orelse)
-      env_b = fr.env
-    finally:
-      self.both_depth -= 1
-    merged: dict[str, Any] = {}
-    for name in env_a.keys() | env_b.keys():
-      va, vb = env_a.get(name, _MISSING), env_b.get(name, _MISSING)
-      if va is vb or (va is not _MISSING and vb is not _MISSING and self.static_equal(va, vb)):
-        merged[name] = va
-      elif va is _MISSING or vb is _MISSING or isinstance(va, Undefined) or isinstance(vb, Undefined):
-        merged[name] = Undefined(name)
-      else:
-        merged[name] = self._choose(cond, va, vb, name)
-    fr.env = merged
-    return False
-
-  def _choose(self, cond: Expr, a, b, name: str):
-    if record := record_type(a):
-      if record != record_type(b):
-        return Undefined(name, "record types differ between branches")
-      return record.build(self._choose(cond, record.values(a), record.values(b), name))
-    if isinstance(a, tuple) and type(a) is type(b) and len(a) == len(b):
-      return tuple(self._choose(cond, x, y, name) for x, y in zip(a, b))
-    if isinstance(a, Expr) and isinstance(b, Expr):
-      t = join(a.type, b.type)
-      return self.tmp(ops.select(cond, cast(a, t), cast(b, t)), _sanitize(name))
-    if isinstance(a, (Expr, ArrayVal)) and isinstance(b, (Expr, ArrayVal)):
-      from ..lib.numpy_lib import where
-
-      return where(self, cond, a, b)
-    return Undefined(name, "holds different kinds of values on the two branches of a differentiated if statement")
-
   def merge_envs(self, env_a: dict, blk_a: list, env_b: dict, blk_b: list, outer: list) -> dict:
     merged: dict[str, Any] = {}
     for name in env_a.keys() | env_b.keys():
@@ -2935,9 +2811,6 @@ class Elaborator(ArrayMixin):
     if not self._mergeable(vt, va, vb):
       return Undefined(name, "holds different functions or objects on different paths")
     target = self.make_target(vt, va, name, self.scope)
-    jvp = self.jvp
-    if jvp is not None and not jvp.muted and (jvp.has_tangent(self, va) or jvp.has_tangent(self, vb)):
-      jvp.make_tangent_target(self, target, name, self.scope)
     saved = self.block
     for blk, v in ((blk_a, va), (blk_b, vb)):
       self.block = blk
@@ -2987,13 +2860,7 @@ class Elaborator(ArrayMixin):
       if vt is None or vt[0] not in ("s", "a", "t", "sl", "rec"):
         ctx.static[name] = v  # functions, None, ...: must not change in the loop
         continue
-      if self.carries_derivative(v):
-        self.request_unroll(fr, node)
       target = self.make_target(vt, v, name, self.scope, hint_key)
-      jvp = self.jvp
-      if jvp is not None and not jvp.muted:
-        if jvp.has_tangent(self, v) or self.hint_get((fr.path, id(node), name, "jvp")):
-          jvp.make_tangent_target(self, target, name, self.scope)
       self.assign_target(target, v)
       ctx.carried[name] = (target, vt)
       fr.env[name] = target
@@ -3021,25 +2888,6 @@ class Elaborator(ArrayMixin):
       if new != vt:
         self.state.hints[(fr.path, id(ctx.node), name)] = new
         self.restart("loop variable type")
-      if self.carries_derivative(v):
-        self.request_unroll(fr, ctx.node)
-      jvp = self.jvp
-      if jvp is not None and not jvp.muted and jvp.has_tangent(self, v):
-        # If a carried variable acquired a tangent during the loop body, restart with a paired tangent target.
-        def _needs_jvp_target(tgt) -> bool:
-          if isinstance(tgt, Var):
-            return tgt.type.kind == "f" and tgt.uid not in jvp.targets
-          if isinstance(tgt, ArrayVal):
-            return tgt.elt.kind == "f" and id(tgt) not in jvp.targets
-          if rec := record_type(tgt):
-            return _needs_jvp_target(rec.values(tgt))
-          if isinstance(tgt, tuple):
-            return any(_needs_jvp_target(x) for x in tgt)
-          return False
-
-        if _needs_jvp_target(target):
-          self.state.hints[(fr.path, id(ctx.node), name, "jvp")] = True
-          self.restart("jvp loop variable")
       pending.append((target, v))
     for name, before in ctx.static.items():
       v = fr.env.get(name, _MISSING)
@@ -3126,117 +2974,7 @@ class Elaborator(ArrayMixin):
       return self.error(UnsupportedError, f"cannot differentiate through {name}(): its derivative is not implemented")
     return self.error(UnsupportedError, message, node, hint)
 
-  def request_unroll(self, fr: Frame, node: ast.AST) -> None:
-    """A loop turned out to update differentiated values: start over and
-    unroll it, so that every iteration gets its own place on the tape."""
-    key = (fr.path, id(node), "unroll")
-    if not self.hint_get(key):
-      self.state.hints[key] = True
-      self.state.keep.append(node)
-      self.restart("unroll differentiated loop")
-    raise self.no_derivative(
-      "cannot differentiate through this loop",
-      node,
-      hint="a loop that updates differentiated values has to be unrolled, which needs a 'for' loop over a "
-      "range or tuple whose length is a compile-time constant; otherwise use parakeet.reduce, np.sum or "
-      "another array operation",
-    )
-
-  def carries_derivative(self, v) -> bool:
-    return self.tape is not None and not self.tape.muted and self.tape.is_active(self, v)
-
-  def _unroll(self, node: ast.For, it) -> bool:
-    from ..transforms import ad_loops
-
-    what = "the bounds of a loop that updates differentiated values"
-    # Small compile-time constant loops keep fast straight-line unrolling;
-    # runtime-bound or large (> UNROLL_THRESHOLD) loops use IR checkpointed reverse loops.
-    can_checkpoint = (
-      self.tape is not None
-      and not self.tape.muted
-      and self.tape.outer is None
-      and not _loop_transfers(node.body)
-      and not node.orelse
-    )
-    if can_checkpoint:
-      if (
-        isinstance(it, RangeVal)
-        and isinstance(it.start, Const)
-        and isinstance(it.stop, Const)
-        and isinstance(it.step, Const)
-        and not isinstance(it.start.value, bool)
-        and isinstance(it.start.value, int)
-        and not isinstance(it.stop.value, bool)
-        and isinstance(it.stop.value, int)
-        and not isinstance(it.step.value, bool)
-        and isinstance(it.step.value, int)
-        and it.step.value != 0
-      ):
-        r = range(it.start.value, it.stop.value, it.step.value)
-        if len(r) <= ad_loops.UNROLL_THRESHOLD:
-          items: tuple = tuple(Const(i, WeakInt) for i in r)
-          return self._unrolled_for(node, items)
-      elif isinstance(it, RaggedArray) and isinstance(it.offsets.shape[0], Const):
-        n_seg = it.offsets.shape[0].value - 1
-        items = tuple(self._ragged_getitem(it, Const(k, I), node) for k in range(max(0, n_seg)))
-        return self._unrolled_for(node, items)
-      elif isinstance(it, ArrayVal) and it.rank >= 1 and isinstance(it.shape[0], Const):
-        if it.shape[0].value <= ad_loops.UNROLL_THRESHOLD:
-          items = tuple(self.getitem(it, Const(k, I)) for k in range(it.shape[0].value))
-          return self._unrolled_for(node, items)
-    else:
-      try:
-        if isinstance(it, RangeVal):
-          r = range(*(self.static_int(x, what) for x in (it.start, it.stop, it.step)))
-          if len(r) > _autodiff.MAX_UNROLL:
-            raise self.no_derivative(
-              f"cannot differentiate through a loop of {len(r)} iterations: it would have to be unrolled",
-              node,
-              hint="use an array operation, parakeet.map or parakeet.reduce instead",
-            )
-          items = tuple(Const(i, WeakInt) for i in r)
-          return self._unrolled_for(node, items)
-        if isinstance(it, RaggedArray) and isinstance(it.offsets.shape[0], Const):
-          n_seg = it.offsets.shape[0].value - 1
-          items = tuple(self._ragged_getitem(it, Const(k, I), node) for k in range(max(0, n_seg)))
-          return self._unrolled_for(node, items)
-        if isinstance(it, ArrayVal) and it.rank >= 1 and isinstance(it.shape[0], Const):
-          items = tuple(self.getitem(it, Const(k, I)) for k in range(it.shape[0].value))
-          return self._unrolled_for(node, items)
-        raise self.error(StaticValueError, "not a range")
-      except StaticValueError:
-        raise self.no_derivative(
-          "cannot differentiate through a loop whose length is only known at run time",
-          node,
-          hint="a loop that updates differentiated values has to be unrolled: loop over a range of a literal or "
-          "of a scalar argument of the compiled function, or use parakeet.reduce, np.sum or another array operation",
-        ) from None
-
-    # IR-level O(sqrt(T)) checkpointed reverse for-loop
-    end_checks: list = []
-    if isinstance(it, RangeVal):
-      start, stop, step = (self.tmp(x, n) for x, n in zip((it.start, it.stop, it.step), ("start", "stop", "step")))
-      getter = None
-    else:
-      length, getter = self.iter_source(it, node.iter, end_checks)
-      start, stop, step = ZERO, self.tmp(length, "n"), ONE
-    names = assigned_names(node.body, node) | _target_names(node)
-    return ad_loops.differentiate_for_loop(self, node, start, stop, step, getter, names, end_checks)
-
   def exec_While(self, node: ast.While) -> bool:
-    if self.hint_get((self.frame.path, id(node), "unroll")):
-      if (
-        self.tape is not None
-        and not self.tape.muted
-        and self.tape.outer is None
-        and not _loop_transfers(node.body)
-        and not node.orelse
-      ):
-        from ..transforms import ad_loops
-
-        names = assigned_names(node.body, node) | assigned_names(node.test)
-        return ad_loops.differentiate_while_loop(self, node, names)
-      self.request_unroll(self.frame, node)
     names = assigned_names(node.body, node) | assigned_names(node.test)
     ctx = self.begin_loop(node, names)
     self._track_exhaustion(ctx, node.orelse)
@@ -3250,242 +2988,6 @@ class Elaborator(ArrayMixin):
         self.emit(ReleaseScope(ctx.scope))
     self.emit(While(blk, ctx.scope))
     return self._finish_loop(ctx, node, [])
-
-  def _name_used_after_loop(self, loop_node: ast.For, names: set[str]) -> bool:
-    """Return True if any name in ``names`` may be read after ``loop_node`` without first
-    being reassigned (conservative over parent blocks)."""
-
-    def _walk_parent(parent: ast.AST) -> bool | None:
-      for attr in ("body", "orelse", "finalbody"):
-        stmts = getattr(parent, attr, None)
-        if isinstance(stmts, list):
-          for idx, st in enumerate(stmts):
-            if st is loop_node:
-              # Found loop_node in this statement list; check remaining statements in this block.
-              # Conservatively refuse if any enclosing loop could re-read a name without reassigning.
-              remaining = stmts[idx + 1 :]
-              live = set(names)
-              for rem in remaining:
-                # If a subsequent `for x in ...` immediately rebinds `x` before reading it in its iter:
-                if isinstance(rem, ast.For) and isinstance(rem.target, ast.Name) and rem.target.id in live:
-                  iter_loads = {
-                    n.id for n in ast.walk(rem.iter) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
-                  }
-                  if iter_loads & live:
-                    return True
-                  live.discard(rem.target.id)
-                  if not live:
-                    return False
-                  # Still check body for other names in `live`
-                for sub in ast.walk(rem):
-                  if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id in live:
-                    return True
-              return False
-            res = _walk_parent(st)
-            if res is not None:
-              # If loop_node was nested inside another loop, fall back to loads_outside
-              if isinstance(parent, (ast.For, ast.While)):
-                return bool(names & self.frame.src.loads_outside(loop_node))
-              return res
-      return None
-
-    res = _walk_parent(self.frame.src.node)
-    if res is None:
-      return bool(names & self.frame.src.loads_outside(loop_node))
-    return res
-
-  def _try_lift_scatter_loop(self, node: ast.For, it) -> bool:
-    """Recognize ``for i in range(n): [b = expr; ...] out[idx_expr] += val_expr ...`` and lift
-    directly to ``IndexScatter`` (privatized CPU / GPU atomic scatter-add, differentiable under
-    grad/jvp, and automatically fused across sibling histograms sharing the same indices)."""
-    if (
-      node.orelse
-      or not node.body
-      or not isinstance(node.target, ast.Name)
-      or not isinstance(it, RangeVal)
-      or not (isinstance(it.start, Const) and it.start.value == 0)
-      or not (isinstance(it.step, Const) and it.step.value == 1)
-    ):
-      return False
-    loop_var = node.target.id
-    bindings: list[tuple[str, ast.AST]] = []
-    updates: list[tuple[str, ast.AST, ast.AST, list[tuple[str, ast.AST]]]] = []
-    local_names: set[str] = {loop_var}
-    out_names: list[str] = []
-    out_name_set: set[str] = set()
-    for stmt in node.body:
-      if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-        bname = stmt.targets[0].id
-        if bname in local_names or bname in out_name_set:
-          return False
-        bindings.append((bname, stmt.value))
-        local_names.add(bname)
-      elif (
-        isinstance(stmt, ast.AugAssign)
-        and isinstance(stmt.op, ast.Add)
-        and isinstance(stmt.target, ast.Subscript)
-        and isinstance(stmt.target.value, ast.Name)
-      ):
-        out_name = stmt.target.value.id
-        if out_name in local_names or out_name in out_name_set:
-          return False
-        out_names.append(out_name)
-        out_name_set.add(out_name)
-        updates.append((out_name, stmt.target.slice, stmt.value, list(bindings)))
-      else:
-        return False
-    if not updates:
-      return False
-    if self._name_used_after_loop(node, local_names):
-      return False
-    # Ensure no output buffer name is read anywhere in bindings, indices, or values (no recurrence)
-    exprs_to_check = [e for _, e in bindings]
-    for _, idx_node, val_node, _ in updates:
-      exprs_to_check.extend((idx_node, val_node))
-    for expr_node in exprs_to_check:
-      for sub in ast.walk(expr_node):
-        if isinstance(sub, ast.Name) and sub.id in out_name_set:
-          return False
-    out_vals: dict[str, ArrayVal] = {}
-    out_buf_uids: set[int] = set()
-    for out_name in out_names:
-      ov = self.frame.env.get(out_name, _MISSING)
-      if not isinstance(ov, ArrayVal) or ov.rank != 1:
-        return False
-      if ov.buf is None:
-        return False
-      if ov.buf.uid in out_buf_uids or self.get_roots(ov) is None:
-        return False
-      out_buf_uids.add(ov.buf.uid)
-      out_vals[out_name] = ov
-
-    # Trial-probe bindings + index & value expressions to confirm scalar int index, scalar value, and no aliasing
-    n = self.tmp(ops.imax(it.stop, ZERO), "n")
-    probe_i = Var("i", I)
-    self.nonneg.add(probe_i.uid)
-    self.upper[probe_i.uid] = n
-    saved_env = dict(self.frame.env)
-    self.loop_depth += 1
-    try:
-      with self.trial() as tblk:
-        self.frame.env[loop_var] = probe_i
-        for bname, bexpr in bindings:
-          bval = self.eval(bexpr)
-          if not isinstance(bval, Expr):
-            return False
-          self.frame.env[bname] = bval
-        probe_exprs: list[Expr] = []
-        for _, idx_node, val_node, _ in updates:
-          idx_p = self.eval(idx_node)
-          val_p = self.eval(val_node)
-          if not isinstance(idx_p, Expr) or idx_p.type.kind not in "iu":
-            return False
-          if not isinstance(val_p, Expr):
-            return False
-          probe_exprs.extend((idx_p, val_p))
-        for st_ir in walk_stmts(tblk):
-          if isinstance(st_ir, (Store, IndexScatter)):
-            return False
-        for expr_p in probe_exprs:
-          for sub_e in walk_expr(expr_p):
-            if isinstance(sub_e, Load) and sub_e.buf.uid in out_buf_uids:
-              return False
-    except Exception:  # noqa: BLE001
-      return False
-    finally:
-      self.frame.env = saved_env
-      self.loop_depth -= 1
-
-    # Lower cleanly to IndexScatter (via ufunc_at, which handles grad + jvp and sibling scatter fusion!)
-    ctx = self.capture()
-    from ..lib.numpy_lib import ufunc_at
-
-    def _same_dim(a: Expr, b: Expr) -> bool:
-      return (isinstance(a, Var) and isinstance(b, Var) and a.uid == b.uid) or (
-        isinstance(a, Const) and isinstance(b, Const) and a.value == b.value
-      )
-
-    def _direct_1d_slice(expr_n: ast.AST, bnds: list[tuple[str, ast.AST]]) -> ArrayVal | None:
-      # Unwrap trivial local binding aliases (e.g. `b = bin_ids[i]` -> `bin_ids[i]`)
-      bnd_map = dict(bnds)
-      cur = expr_n
-      seen_b: set[str] = set()
-      while isinstance(cur, ast.Name) and cur.id in bnd_map and cur.id not in seen_b:
-        seen_b.add(cur.id)
-        cur = bnd_map[cur.id]
-      if (
-        isinstance(cur, ast.Subscript)
-        and isinstance(cur.value, ast.Name)
-        and isinstance(cur.slice, ast.Name)
-        and cur.slice.id == loop_var
-      ):
-        arr = self.frame.env.get(cur.value.id, _MISSING)
-        if isinstance(arr, ArrayVal) and arr.rank == 1:
-          if _same_dim(arr.shape[0], it.stop) or _same_dim(arr.shape[0], n):
-            return arr
-          self.check(
-            ops.cmp("le", n, arr.shape[0]),
-            "IndexError",
-            "index {0} is out of bounds for axis 0 with size {1}",
-            n,
-            arr.shape[0],
-          )
-          return self._slice_leading(arr, ZERO, n)
-      return None
-
-    # Pre-resolve all direct 1-D slices (and hoist their bounds checks) before emitting
-    # any IndexScatter so sibling scatters stay adjacent for scatter fusion.
-    prepared: list[tuple[str, ast.AST, ast.AST, list[tuple[str, ast.AST]], ArrayVal | None, ArrayVal | None]] = []
-    for out_name, idx_node, val_node, up_bindings in updates:
-      prepared.append(
-        (
-          out_name,
-          idx_node,
-          val_node,
-          up_bindings,
-          _direct_1d_slice(idx_node, up_bindings),
-          _direct_1d_slice(val_node, up_bindings),
-        )
-      )
-
-    for out_name, idx_node, val_node, up_bindings, direct_idx, direct_val in prepared:
-      out_val = out_vals[out_name]
-
-      def _make_evals(idx_n, val_n, bnds, elt):
-        idx_refs = {sub.id for sub in ast.walk(idx_n) if isinstance(sub, ast.Name)}
-        val_refs = {sub.id for sub in ast.walk(val_n) if isinstance(sub, ast.Name)}
-
-        def _needed(refs):
-          need = set(refs)
-          for bn, be in reversed(bnds):
-            if bn in need:
-              need.update(sub.id for sub in ast.walk(be) if isinstance(sub, ast.Name))
-          return [(bn, be) for bn, be in bnds if bn in need]
-
-        idx_bnds = _needed(idx_refs)
-        val_bnds = _needed(val_refs)
-
-        def _eval_idx(coord):
-          with self.restored(ctx):
-            self.frame.env[loop_var] = coord[0]
-            for bn, be in idx_bnds:
-              self.frame.env[bn] = self.eval(be)
-            return cast(self.eval(idx_n), I)
-
-        def _eval_val(coord):
-          with self.restored(ctx):
-            self.frame.env[loop_var] = coord[0]
-            for bn, be in val_bnds:
-              self.frame.env[bn] = self.eval(be)
-            return cast(self.eval(val_n), elt)
-
-        return _eval_idx, _eval_val
-
-      eval_idx, eval_val = _make_evals(idx_node, val_node, up_bindings, out_val.elt)
-      idx_arr = direct_idx if direct_idx is not None else self.delayed(I, (n,), eval_idx, cost=2)
-      val_arr = direct_val if direct_val is not None else self.delayed(out_val.elt, (n,), eval_val, cost=2)
-      ufunc_at(self, "add", out_val, idx_arr, val_arr)
-    return True
 
   def exec_For(self, node: ast.For) -> bool:
     it = self.eval(node.iter)
@@ -3619,10 +3121,6 @@ class Elaborator(ArrayMixin):
     tuple_domain = isinstance(it, tuple)
     if tuple_domain and (not it or not _loop_transfers(node.body)):
       return self._unrolled_for(node, it)
-    if (self.tape is not None or self.jvp is not None) and self._try_lift_scatter_loop(node, it):
-      return False
-    if self.hint_get((self.frame.path, id(node), "unroll")):
-      return self._unroll(node, it)
     end_checks = []
     if tuple_domain:
       length, getter = self._tuple_loop_domain(it, node)
@@ -5934,11 +5432,6 @@ class Elaborator(ArrayMixin):
     from ..lib.expand_lib import _check_pure
     from ..syntax.ir import IndexExpand
 
-    if (self.tape is not None and not self.tape.muted) or (self.jvp is not None and not self.jvp.muted):
-      raise self.error(
-        UnsupportedError, "differentiating through variable-length ragged comprehensions is not yet supported", node
-      )
-
     n = self.tmp(length, "n")
     idx = Var("i", I)
     self.nonneg.add(idx.uid)
@@ -6016,7 +5509,7 @@ class Elaborator(ArrayMixin):
     from ..lib.expand_lib import _check_pure, _flatten_scalars
     from ..lib.numpy_lib import cumsum as _np_cumsum
 
-    if (self.tape is not None and not self.tape.muted) or (self.jvp is not None and not self.jvp.muted):
+    if getattr(self, "_ssa_ad_ctx", None) is not None:
       raise self.error(
         UnsupportedError,
         "differentiating through filtered or dependent multi-clause comprehensions is not yet supported",
@@ -6513,23 +6006,6 @@ def _local_names(fnode) -> frozenset[str]:
   result = frozenset(names - params)
   _locals_cache[id(fnode)] = (fnode, result)
   return result
-
-
-def _selectable(node: ast.If) -> bool:
-  """Can both branches be run and their results chosen between?  Only if
-  running the branch not taken has no effect: plain assignments to variables."""
-  for stmt in node.body + node.orelse:
-    for n in ast.walk(stmt):
-      if isinstance(n, (ast.Return, ast.Break, ast.Continue, ast.Raise, ast.Assert, ast.While, ast.Delete)):
-        return False
-      if isinstance(n, ast.Expr) and not isinstance(n.value, ast.Constant):
-        return False
-      if isinstance(n, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-        targets = n.targets if isinstance(n, ast.Assign) else [n.target]
-        for t in targets:
-          if any(isinstance(m, (ast.Subscript, ast.Attribute)) for m in ast.walk(t)):
-            return False
-  return True
 
 
 def _only_raises(stmts: list[ast.stmt]) -> bool:

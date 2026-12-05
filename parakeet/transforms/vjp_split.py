@@ -2,10 +2,10 @@
 
 PyTorch's ``torch.autograd.Function`` invokes ``forward`` and ``backward`` as two
 separate calls. Rather than recomputing the entire forward pass inside
-``backward``, this module elaborates the tape once (running Law 2
-:mod:`~parakeet.transforms.algebraic_vjp` first so O(N^2) intermediates like
-attention scores/probabilities and O(BT*V) logits are dropped), then partitions
-the IR into:
+``backward``, this module differentiates via 5-op SSA AD
+(:func:`~parakeet.ssa.autodiff.ssa_vjp` with ``rematerialize=True`` so ``O(N^2)``
+intermediates like attention scores/probabilities and ``O(BT*V)`` logits are
+rematerialized instead of saved), then partitions the bufferized IR into:
 
 * ``fwd_spec``: executes forward once (with Law 1 FlashAttention / CCE fusion)
   and returns ``(outputs, *saved_bufs, *saved_scalars)``;
@@ -23,11 +23,15 @@ import inspect
 from dataclasses import dataclass
 
 from .. import api as _api
+from ..errors import ParakeetError
 from ..frontend import signature as _sig
 from ..frontend.arrays import Restart
 from ..frontend.elab import Elaborated, Elaborator, ElabState, Options, _sanitize
 from ..frontend.source import get_source
 from ..ndtypes import BufType, ScalarType
+from ..ssa import frontend_ad as _fad
+from ..ssa.autodiff import ssa_vjp
+from ..ssa.bufferize import bufferize_ssa_to_ir
 from ..syntax import ir
 from ..syntax.ir import (
   Alloc,
@@ -57,9 +61,8 @@ from ..syntax.ir import (
 )
 from ..syntax.ops import ONE, ZERO, I, cmp
 from ..syntax.values import ArrayVal, PyFunc, Undefined
-from . import autodiff as _ad
 from . import pipeline as _pipeline
-from .jvp import flatten_tree, unflatten_tree, zero_like_leaf
+from .ad_builders import zero_like_leaf, zero_like_tree
 
 
 @dataclass
@@ -295,95 +298,160 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   el._deferred_count = 0
   el._deferred_keys = set()
 
-  tape = _ad.Tape(el, outer=None)
-  el.ad_live += 1
+  sub_primal_params: list[Var | ArrayParam] = []
+  param_origs: list = []
+  wrt_indices: list[int] = []
+  slots: list = []
+  bound_args: list = []
+  for a in arg_values:
+    ba, sl = _fad._bind_wrt_tree(
+      el, a, sub_primal_params, param_origs, wrt_indices, "vjp", in_record=True, allow_static=True
+    )
+    bound_args.append(ba)
+    slots.append(sl)
+  if not wrt_indices:
+    return None
+
+  param_buf_uids = {p.buf.uid for p in sub_primal_params if isinstance(p, ArrayParam)}
+
+  def _run_primal():
+    raw = el.call_user(root, [], {}, None, env=dict(zip(arg_keys[0], bound_args)))
+    return raw, _fad._prepare_primal_outputs(el, raw, param_buf_uids)
+
   try:
-    holders = []
-    bound_args = []
-    for a in arg_values:
-      ba, h = _ad._wrt_leaf(el, tape, a, "vjp", in_record=True)
-      bound_args.append(ba)
-      holders.append(h)
-    el.tape = tape
-    try:
-      out = el.call_user(root, [], {}, None, env=dict(zip(arg_keys[0], bound_args)))
-      out_leaves, out_spec = flatten_tree(out)
-      for leaf in out_leaves:
-        if isinstance(leaf, ArrayVal) and leaf.buf is None:
-          tape.is_active(el, leaf)
-    finally:
-      el.tape = None
+    (out, (out_leaves, out_spec, ir_results, out_map)), sub_block, sub_scope, subfunctions, hooks = (
+      _fad._sub_elaborate_primal(
+        el,
+        "vjp",
+        _run_primal,
+        primal_params=sub_primal_params,
+        param_origs=param_origs,
+        all_in_vals=arg_values,
+      )
+    )
+  except ParakeetError:
+    return None
 
-    if el._deferred_restart is not None:
-      raise Restart(el._deferred_restart)
-    if el.writes_unknown or any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
+  if el._deferred_restart is not None:
+    raise Restart(el._deferred_restart)
+  if el.writes_unknown or any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
+    return None
+  if any(isinstance(p, ArrayParam) and p.writes for p in primal_params):
+    return None
+
+  # Validate flat single-tensor or tuple-of-tensors output (same contract as torch_op).
+  multiple = isinstance(out, tuple)
+  out_items = list(out) if multiple else [out]
+  if not all(isinstance(item, ArrayVal) for item in out_items):
+    return None
+  if len(out_leaves) != len(out_items) or len(ir_results) != len(out_items):
+    return None
+
+  # Create contiguous cotangent parameters for each floating-point output leaf.
+  ct_params: list[ArrayParam] = []
+  ct_out_indices: list[int] = []
+  ct_dtypes: list[ScalarType] = []
+  cot_actuals: list = []
+  ct_shape_checks: list[tuple[tuple[Expr, ...], tuple[Var, ...]]] = []
+  ct_idx = 0
+  for idx, ol in enumerate(out_leaves):
+    if isinstance(ol, ArrayVal) and ol.elt.kind == "f":
+      c_buf = Var(f"ct{ct_idx}", BufType(ol.elt))
+      c_off = Var(f"ct{ct_idx}_off", I)
+      c_shape = tuple(Var(f"ct{ct_idx}_n{k}", I) for k in range(ol.rank))
+      el.nonneg.update(v.uid for v in c_shape)
+      el.nonneg.add(c_off.uid)
+      c_strides = _fad._row_major_strides(c_shape)
+      ct_p = ArrayParam(c_buf, c_off, c_shape, None)
+      ct_params.append(ct_p)
+      ct_out_indices.append(idx)
+      ct_dtypes.append(ol.elt)
+      ct_shape_checks.append((ol.shape, c_shape))
+      c_arr = ArrayVal(ol.elt, c_shape, buf=c_buf, offset=c_off, strides=c_strides, contig=True)
+      cot_actuals.append(c_arr)
+      ct_idx += 1
+    elif isinstance(ol, ArrayVal):
+      cot_actuals.append(zero_like_leaf(el, ol))
+    else:
       return None
-    if any(isinstance(p, ArrayParam) and p.writes for p in primal_params):
-      return None
+  if not ct_params:
+    return None
 
-    # Validate flat single-tensor or tuple-of-tensors output (same contract as torch_op).
-    multiple = isinstance(out, tuple)
-    out_items = list(out) if multiple else [out]
-    if not all(isinstance(item, ArrayVal) for item in out_items):
-      return None
-    concrete_outs: list[ArrayVal] = [el.as_concrete(item) for item in out_items]
+  try:
+    free_s, free_b = _fad._collect_free_vars(sub_block, ir_results, subfunctions, sub_primal_params)
+    _fad._append_captured_params(
+      sub_primal_params,
+      param_origs,
+      free_s,
+      free_b,
+      known_arrays=_fad._collect_known_arrays(arg_values),
+    )
+    primal_fn = Function(
+      _sanitize(primal.__name__) + "_vjp_primal",
+      sub_primal_params,
+      sub_block,
+      ir_results,
+      sub_scope,
+      loc=src.location(),
+      dim_facts=dict(el.dim_facts),
+      dim_samples=_fad._primal_dim_samples(el, sub_primal_params, param_origs),
+      subfunctions=subfunctions,
+    )
+    primal_fn._ssa_ad_hooks = hooks
 
-    split_idx = len(el.body_block)
+    ssa_fn = _fad._lift_and_check_ssa(primal_fn)
+    ad_ssa_fn = ssa_vjp(
+      ssa_fn,
+      wrt=wrt_indices,
+      rematerialize=True,
+      return_primals=True,
+      name=f"{primal_fn.name}_vjp",
+    )
+    ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn)
+    split_holder: list[int] = []
+    inlined = _fad._inline_ad_fn(el, ad_ir_fn, [*param_origs, *cot_actuals], split_idx_out=split_holder)
+  except (_fad._SSAAdFallback, ParakeetError):
+    return None
 
-    # Create contiguous cotangent parameters for each floating-point output leaf.
-    ct_params: list[ArrayParam] = []
-    ct_out_indices: list[int] = []
-    ct_dtypes: list[ScalarType] = []
-    seed_leaves: list = []
-    ct_idx = 0
-    for idx, ol in enumerate(out_leaves):
-      if isinstance(ol, ArrayVal) and ol.elt.kind == "f":
-        c_buf = Var(f"ct{ct_idx}", BufType(ol.elt))
-        c_off = Var(f"ct{ct_idx}_off", I)
-        c_shape = tuple(Var(f"ct{ct_idx}_n{k}", I) for k in range(ol.rank))
-        el.nonneg.update(v.uid for v in c_shape)
-        el.nonneg.add(c_off.uid)
-        c_strides = el.c_strides(c_shape)
-        ct_p = ArrayParam(c_buf, c_off, c_shape, None)
-        ct_params.append(ct_p)
-        ct_out_indices.append(idx)
-        ct_dtypes.append(ol.elt)
-        for d1, d2 in zip(ol.shape, c_shape):
-          el.check(cmp("eq", d1, d2), "ValueError", "vjp: cotangent shape does not match output shape")
-        c_arr = ArrayVal(ol.elt, c_shape, buf=c_buf, offset=c_off, strides=c_strides, contig=True)
-        seed_leaves.append(c_arr)
-        ct_idx += 1
-      elif isinstance(ol, ArrayVal):
-        seed_leaves.append(zero_like_leaf(el, ol))
-      else:
-        return None
-    if not ct_params:
-      return None
+  if not split_holder:
+    return None
+  split_idx = split_holder[0]
 
-    seed_tree = unflatten_tree(seed_leaves, out_spec)
-    tape.backward(el, out, seed_tree)
-    grads = tuple(_ad._adjoint(el, h, a) for h, a in zip(holders, bound_args))
-    if primal.__code__.co_flags & inspect.CO_VARARGS:
-      grads = (*grads[:-1], *grads[-1])
-    if el._deferred_restart is not None:
-      raise Restart(el._deferred_restart)
-    if any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
-      return None
+  n_primals = len(ir_results)
+  primal_ir_vals = inlined[:n_primals]
+  grad_ir_vals = inlined[n_primals:]
+  if not all(isinstance(v, ArrayVal) for v in primal_ir_vals):
+    return None
+  concrete_outs: list[ArrayVal] = list(primal_ir_vals)
 
-    # Export grad results into bwd_results (emits any materializations/Increfs into el.body_block[split_idx:]).
-    el.results = []
-    grad_spec = el.export(grads)
-    bwd_results = list(el.results)
-  finally:
-    el.ad_live -= 1
-    el.tape = None
-    if not el.ad_live:
-      el.ad_vars.clear()
-      el.ad_bufs.clear()
-      el.tainted_vars.clear()
-      el.tainted_bufs.clear()
-      if not el.jvp_live:
-        el.defs.clear()
+  # Emit cotangent shape checks at the start of bwd_body (after split_idx)
+  bwd_checks: list[Stmt] = []
+  with el.in_block(bwd_checks):
+    for o_idx, c_shape in zip(ct_out_indices, [cs for _, cs in ct_shape_checks]):
+      for d1, d2 in zip(concrete_outs[o_idx].shape, c_shape):
+        el.check(cmp("eq", d1, d2), "ValueError", "vjp: cotangent shape does not match output shape")
+  if bwd_checks:
+    el.body_block[split_idx:split_idx] = bwd_checks
+
+  grad_by_idx = {idx: g for idx, g in zip(wrt_indices, grad_ir_vals)}
+  grads_list = []
+  for sl, orig_a in zip(slots, arg_values):
+    if isinstance(sl, _fad._StaticSlot):
+      grads_list.append(zero_like_tree(el, orig_a))
+    else:
+      grads_list.append(_fad._fill_slot_tree(sl, grad_by_idx))
+  grads = tuple(grads_list)
+  if primal.__code__.co_flags & inspect.CO_VARARGS:
+    grads = (*grads[:-1], *grads[-1])
+  if el._deferred_restart is not None:
+    raise Restart(el._deferred_restart)
+  if any(_sig.count_leaves(im.type_key) > 0 for im in el.implicits):
+    return None
+
+  # Export grad results into bwd_results (emits any materializations/Increfs into el.body_block[split_idx:]).
+  el.results = []
+  grad_spec = el.export(grads)
+  bwd_results = list(el.results)
 
   fwd_raw = el.body_block[:split_idx]
   bwd_body = el.body_block[split_idx:]

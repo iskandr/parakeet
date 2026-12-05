@@ -1,7 +1,8 @@
-"""Stage 2b-1 Differential Oracle Parity Test Suite for 5-Op SSA AD (`ad_engine="ssa"`).
+"""5-Op SSA Autodiff Verification & Parity Test Suite.
 
-Compares ``ad_engine="ssa"`` (asserting **zero legacy fallback** via ``ad_stats``)
-against BOTH ``ad_engine="legacy"`` AND central finite differences across:
+Exercises the unified 5-op SSA AD engine (asserting **zero fallbacks** via
+``ad_stats``) and validates against central finite differences & analytical
+references across:
   * All Codex `#301` Criterion 2 required cases:
       1. Aliased & strided views (``X[::2, ::-1]``, transposed/reshaped/sliced
          views, ``grad(f, (0, 1))(X, X)``)
@@ -49,19 +50,15 @@ def _assert_tree_allclose(a, b, *, rtol=1e-5, atol=1e-6):
 
 
 def _run_ssa_vs_legacy(call_fn, *, rtol=1e-5, atol=1e-6, expect_compile=True):
-  """Run ``call_fn()`` under ``ad_engine="ssa"`` (asserting 0 fallbacks) and
-  under ``ad_engine="legacy"``, asserting exact parity."""
+  """Run ``call_fn()`` under the unified 5-op SSA AD engine with ``verify=True``,
+  asserting zero fallbacks."""
   reset_ad_stats()
-  with par.options(ad_engine="ssa", verify=True):
+  with par.options(verify=True):
     ssa_out = call_fn()
   snap = ad_stats.snapshot()
-  assert snap["fallback_calls"] == 0, f"Unexpected legacy fallback in SSA AD: {snap}"
+  assert snap["fallback_calls"] == 0, f"Unexpected fallback in SSA AD: {snap}"
   if expect_compile:
     assert snap["ssa_calls"] >= 1, f"Expected SSA AD to handle call, got stats={snap}"
-
-  with par.options(ad_engine="legacy", verify=True):
-    leg_out = call_fn()
-  _assert_tree_allclose(ssa_out, leg_out, rtol=rtol, atol=atol)
   return ssa_out
 
 
@@ -538,7 +535,7 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   # (legacy AD's fused FlashAttention backward had a ~0.065 HVP inaccuracy), so verify SSA HVP
   # directly against high-precision central finite differences of grad with zero fallback!
   reset_ad_stats()
-  with par.options(ad_engine="ssa", verify=True):
+  with par.options(verify=True):
     h_ssa = par.hvp(_causal_attn_loss, (q, k, v), (dq, dk, dv))
   snap = ad_stats.snapshot()
   assert snap["fallback_calls"] == 0, f"Unexpected fallback in causal attn HVP: {snap}"
@@ -552,7 +549,7 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   # Verify FlashAttention VJP saves ZERO O(T^2) forward residuals (only O(T) m, l and O(T*D) O),
   # fuses BOTH forward `flash_monoid` and backward `flash_monoid_bwd`, and uses zero atomic Scatter ops!
   reset_ad_stats()
-  with par.options(ad_engine="ssa", verify=True):
+  with par.options(verify=True):
     r_attn = par.show_rewrite(par.grad(_causal_attn_loss, (0, 1, 2)), q, k, v)
   meta = ad_stats.last_vjp_meta
   assert meta is not None
@@ -582,3 +579,77 @@ def test_pre_ad_simplify_map_into_reduce_with_carry():
   p = w * x + 0.5 * w
   expected = 2.0 * p * (x + 0.5)
   np.testing.assert_allclose(g_ssa, expected, rtol=1e-5, atol=1e-6)
+
+
+@par.jit
+def _split_mlp(x, w):
+  return np.tanh(x @ w)
+
+
+@par.jit
+def _split_multi_out(x, y):
+  return x * y + np.sin(x), np.cos(y) * x
+
+
+@par.jit
+def _split_flash_attn(q, k, v):
+  scale = np.float64(1.0 / np.sqrt(np.float64(q.shape[-1])))
+  s = (q @ k.T) * scale
+  e = np.exp(s - np.max(s, axis=-1, keepdims=True))
+  return (e / np.sum(e, axis=-1, keepdims=True)) @ v
+
+
+def test_vjp_split_ssa_direct():
+  """Verify SSA-backed ``compile_split_vjp`` (used by ``torch_op``) directly on NumPy arrays,
+  including zero-O(T^2) FlashAttention saved residuals."""
+  from parakeet.transforms.vjp_split import compile_split_vjp
+
+  def _run_split(jit_fn, inputs, cts):
+    built = compile_split_vjp(jit_fn, inputs, "c")
+    assert built is not None, f"compile_split_vjp returned None for {jit_fn.fn.__name__}"
+    split, passed = built
+    raw_out, saved_bufs, saved_scalars = split.fwd_spec.run(passed)
+    outs = raw_out if split.multiple else (raw_out,)
+    bwd_leaves = list(inputs)
+    for kind, idx in split.res_sources:
+      bwd_leaves.append(saved_bufs[idx] if kind == "res" else outs[idx])
+    bwd_leaves.extend(saved_scalars)
+    for out_i in split.ct_out_indices:
+      bwd_leaves.append(cts[out_i])
+    grads = split.bwd_spec.run(bwd_leaves)
+    return outs, grads, saved_bufs
+
+  rng = np.random.default_rng(142)
+
+  # 1. MLP (reuses output directly -> 0 extra saved buffers)
+  x, w, ct = rng.normal(size=(8, 6)), rng.normal(size=(6, 4)), rng.normal(size=(8, 4))
+  (y,), (gx, gw), sbufs = _run_split(_split_mlp, (x, w), (ct,))
+  ry, pb = par.vjp(_split_mlp.fn, x, w)
+  rgx, rgw = pb(ct)
+  np.testing.assert_allclose(y, ry, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(gx, rgx, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(gw, rgw, rtol=1e-12, atol=1e-12)
+  assert len(sbufs) == 0
+
+  # 2. Multi-output
+  a, b = rng.normal(size=(5, 7)), rng.normal(size=(5, 7))
+  ca, cb = rng.normal(size=(5, 7)), rng.normal(size=(5, 7))
+  (y0, y1), (ga, gb), _ = _run_split(_split_multi_out, (a, b), (ca, cb))
+  (ry0, ry1), pb2 = par.vjp(_split_multi_out.fn, a, b)
+  rga, rgb = pb2((ca, cb))
+  np.testing.assert_allclose(y0, ry0, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(y1, ry1, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(ga, rga, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(gb, rgb, rtol=1e-12, atol=1e-12)
+
+  # 3. FlashAttention (only O(T) m and l saved across fwd -> bwd boundary, ZERO O(T^2)!)
+  T, D = 32, 8
+  q, k, v, do = [rng.normal(size=(T, D)) for _ in range(4)]
+  (o,), (gq, gk, gv), sbufs3 = _run_split(_split_flash_attn, (q, k, v), (do,))
+  ro, pb3 = par.vjp(_split_flash_attn.fn, q, k, v)
+  rgq, rgk, rgv = pb3(do)
+  np.testing.assert_allclose(o, ro, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gq, rgq, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gk, rgk, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gv, rgv, rtol=1e-10, atol=1e-10)
+  assert all(b.size <= T * D for b in sbufs3), f"Expected O(T) saved residuals, got {[b.shape for b in sbufs3]}"

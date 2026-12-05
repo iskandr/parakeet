@@ -178,6 +178,8 @@ def message_sum(graph, features, weight):
 
 @dataclass(eq=False)
 class Neighbors:
+  """CSR periodic neighbor list (``offsets``, ``source``, ``target``, ``shifts``) produced by :func:`periodic_neighbors`."""
+
   __parakeet_record__ = True
   offsets: Any
   source: Any

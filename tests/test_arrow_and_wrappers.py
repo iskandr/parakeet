@@ -575,13 +575,6 @@ def test_scatter_reduce_numpy_ufunc_ops_bool_rejection_and_ufunc_at_ad():
   p_mul, t_mul = par.jvp(mul_at_loss, (v_mul,), (np.ones(3, dtype=np.float64),))
   np.testing.assert_allclose([float(p_mul), float(t_mul)], [11.0, 7.0])
 
-  with par.options(ad_engine="legacy"):
-    with pytest.raises(par.UnsupportedError):
-      par.grad(mul_at_loss)(v_mul)
-
-    with pytest.raises(par.UnsupportedError):
-      par.jvp(mul_at_loss, (v_mul,), (np.ones(3, dtype=np.float64),))
-
 
 def test_scipy_cholesky_float32_lfilter_xlogy_and_logsumexp():
   # scipy.linalg.cholesky defaults to upper triangular (lower=False)

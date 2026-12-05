@@ -24,7 +24,7 @@ from parakeet.ndtypes import Bool
 from parakeet.syntax import ir, ops
 from parakeet.syntax.ir import Const, Var
 from parakeet.syntax.ops import I, cmp, iadd, isub
-from parakeet.transforms import algebraic_vjp, pipeline
+from parakeet.transforms import pipeline
 from parakeet.transforms.analysis import IndexFacts, TileInterval, tile_predicate_guards
 
 # ---------------------------------------------------------------------------
@@ -323,30 +323,16 @@ def test_law2_flash_attention_and_cce_and_norm_vjps_cpu():
   np.testing.assert_allclose(dh, dz @ w64.T, rtol=1e-4, atol=1e-4)
   np.testing.assert_allclose(dw, h64.T @ dz, rtol=1e-4, atol=1e-4)
 
-  # Standalone Softmax VJP
+  # Standalone Softmax, LayerNorm, and RMSNorm VJP
   sx = rng.standard_normal((12, 20)).astype(np.float32)
   sw = rng.standard_normal((12, 20)).astype(np.float32)
-  fired: list[str] = []
-  orig_opt = algebraic_vjp.optimize_tape
-
-  def spy_opt(tape, el, out):
-    orig_opt(tape, el, out)
-    fired.extend(nd.info[0].__name__ for nd in tape.nodes if nd.kind == "algebraic_vjp")
-
-  algebraic_vjp.optimize_tape = spy_opt
-  try:
-    with parakeet.options(verify=True):
-      _, dx_sm = value_and_grad(_softmax_loss, argnum=0)(sx, sw)
-      x3 = rng.standard_normal((2, 8, 16)).astype(np.float32)
-      g1 = rng.standard_normal(16).astype(np.float32)
-      b1 = rng.standard_normal(16).astype(np.float32)
-      _, (dx_ln, _, _) = value_and_grad(_layernorm_loss, argnum=(0, 1, 2))(x3, g1, b1)
-      _, (dx_rms, _) = value_and_grad(_rmsnorm_loss, argnum=(0, 1))(x3, g1)
-  finally:
-    algebraic_vjp.optimize_tape = orig_opt
-
-  if parakeet.config.ad_engine == "legacy":
-    assert "_bwd_softmax" in fired and "_bwd_norm" in fired, fired
+  with parakeet.options(verify=True):
+    _, dx_sm = value_and_grad(_softmax_loss, argnum=0)(sx, sw)
+    x3 = rng.standard_normal((2, 8, 16)).astype(np.float32)
+    g1 = rng.standard_normal(16).astype(np.float32)
+    b1 = rng.standard_normal(16).astype(np.float32)
+    _, (dx_ln, _, _) = value_and_grad(_layernorm_loss, argnum=(0, 1, 2))(x3, g1, b1)
+    _, (dx_rms, _) = value_and_grad(_rmsnorm_loss, argnum=(0, 1))(x3, g1)
   sx64, sw64 = sx.astype(np.float64), sw.astype(np.float64)
   esx = np.exp(sx64 - sx64.max(axis=1, keepdims=True))
   psx = esx / esx.sum(axis=1, keepdims=True)

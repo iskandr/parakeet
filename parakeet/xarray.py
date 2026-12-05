@@ -34,6 +34,7 @@ def _attrs(attrs):
 
 
 def from_xarray(obj):
+  """Adapt an eager ``xarray.DataArray`` or ``xarray.Dataset`` into a Parakeet labeled container for ``@par.jit``."""
   import xarray as xr
 
   if xr.get_options()["keep_attrs"] is False or xr.get_options()["arithmetic_join"] not in ("inner", "exact"):
@@ -79,6 +80,8 @@ def _native_buffer(value):
 
 @dataclass(eq=False)
 class Dataset:
+  """Compile-time labeled dataset mapping variable names to :class:`DataArray` entries plus scalar metadata."""
+
   __parakeet_record__ = True
   __parakeet_ad_fields__ = ("variables",)
   variables: dict
@@ -107,6 +110,8 @@ class Dataset:
 
 @dataclass(eq=False)
 class DataArray:
+  """Compile-time labeled array pairing a dense data buffer with static dimension names and runtime coordinate buffers."""
+
   __parakeet_record__ = True
   __parakeet_ad_fields__ = ("data",)
   data: Any

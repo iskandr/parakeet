@@ -67,7 +67,7 @@ fired on any function with `par.show_rewrite(fn, *args).summary()`.
 | `A @ B` | `ȳ @ B.T`, `A.T @ ȳ` |
 | Gather `X[idx]` ↔ `par.scatter_add(n, idx, v)` | Exact linear transpose ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) ↔ [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) gather) |
 | Attention / Cut Cross-Entropy / LayerNorm | Algebraic rematerialization (`flash_monoid_bwd`, `cce_bwd`) saving only `O(T · D)` statistics |
-| [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) | Forward-mode JVP linearized onto the same parallel hyperplanes (`wavefront_ad.py`) |
+| [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) | Differentiated structurally via SSA [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) VJP & JVP on parallel hyperplanes (`ssa/autodiff.py`) |
 
 ---
 

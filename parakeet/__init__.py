@@ -189,12 +189,19 @@ from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
 
 pmap1 = jit(_pmap1)
+"""Compiled parallel 1-argument map helper (legacy alias around :func:`map`)."""
 pmap2 = jit(_pmap2)
+"""Compiled parallel 2-argument map helper over equal-length arrays."""
 pmap2_trim = jit(_pmap2_trim)
+"""Compiled parallel 2-argument map helper truncating to the shorter input length."""
 scatter = scatter_add
+"""Alias for :func:`scatter_add`: accumulate values into an output array by index."""
 iscan = scan
+"""Alias for :func:`scan`: running associative prefix fold along an axis."""
 iscatter = scatter_add
+"""Alias for :func:`scatter_add`: accumulate values into an output array by index."""
 ifilter_reduce = filter_reduce
+"""Alias for :func:`filter_reduce`: fused guarded reduction over elements matching a predicate."""
 
 # Element-wise primitives usable as first-class functions, e.g. reduce(add, x)
 from .prims import (  # noqa: E402

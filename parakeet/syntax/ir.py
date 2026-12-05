@@ -24,11 +24,15 @@ from ..ndtypes import Bool, BufType, Int64, ScalarType
 
 
 class Expr:
+  """Base class for all immutable scalar and buffer-reference expressions in the bufferized IR."""
+
   __slots__ = ("type",)
   type: ScalarType | BufType
 
 
 class Const(Expr):
+  """Typed scalar literal constant."""
+
   __slots__ = ("value",)
 
   def __init__(self, value, type: ScalarType):
@@ -46,6 +50,8 @@ class Const(Expr):
 
 
 class Var(Expr):
+  """Uniquely-identified typed scalar or buffer variable."""
+
   __slots__ = ("name", "uid")
   _counter = 0
 
@@ -74,6 +80,8 @@ class Prim(Expr):
 
 
 class Cast(Expr):
+  """Explicit scalar type conversion ``type(arg)``."""
+
   __slots__ = ("arg",)
 
   def __init__(self, arg: Expr, type: ScalarType):
@@ -85,6 +93,8 @@ class Cast(Expr):
 
 
 class Load(Expr):
+  """Flat element read ``buf[index]`` from a concrete typed buffer."""
+
   __slots__ = ("buf", "index")
 
   def __init__(self, buf: Var, index: Expr):
@@ -243,17 +253,23 @@ class Scope:
 
 
 class Stmt:
+  """Base class for all statements in the bufferized ``Index*`` IR."""
+
   __slots__ = ()
 
 
 @dataclass(eq=False, slots=True)
 class Assign(Stmt):
+  """Bind or update scalar/buffer variable ``var = value``."""
+
   var: Var
   value: Expr
 
 
 @dataclass(eq=False, slots=True)
 class Store(Stmt):
+  """Write ``value`` to ``buf[index]`` (optionally with an atomic ``op``)."""
+
   buf: Var
   index: Expr
   value: Expr
@@ -262,6 +278,8 @@ class Store(Stmt):
 
 @dataclass(eq=False, slots=True)
 class If(Stmt):
+  """Structured conditional statement executing ``then`` if ``cond`` holds, else ``orelse``."""
+
   cond: Expr
   then: list[Stmt]
   orelse: list[Stmt]
@@ -269,6 +287,8 @@ class If(Stmt):
 
 @dataclass(eq=False, slots=True)
 class ForRange(Stmt):
+  """Counted scalar loop ``for var in range(start, stop, step)`` with optional SIMD/reduction hints."""
+
   var: Var
   start: Expr
   stop: Expr
@@ -289,16 +309,22 @@ class While(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Break(Stmt):
+  """Exit the innermost enclosing :class:`ForRange` or :class:`While` loop."""
+
   pass
 
 
 @dataclass(eq=False, slots=True)
 class Continue(Stmt):
+  """Skip to the next iteration of the innermost enclosing :class:`ForRange` or :class:`While` loop."""
+
   pass
 
 
 @dataclass(eq=False, slots=True)
 class Alloc(Stmt):
+  """Allocate a flat buffer ``var`` of ``count`` elements (heap-allocated or stack-allocated, optionally zeroed)."""
+
   var: Var
   count: Expr
   zero: bool = False
@@ -307,6 +333,8 @@ class Alloc(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Incref(Stmt):
+  """Increment the runtime reference count on buffer ``buf`` before returning or aliasing it."""
+
   buf: Expr
 
 
@@ -734,6 +762,8 @@ class IndexTile(Stmt):
 
 @dataclass(eq=False, slots=True)
 class ScatterUpdate:
+  """One destination channel ``(buf, value, op)`` updated by an :class:`IndexScatter`."""
+
   buf: Var
   value: Expr
   op: str
@@ -778,6 +808,8 @@ class Check(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Comment(Stmt):
+  """Non-executable diagnostic comment preserved in IR dumps and generated C/CUDA/Metal source."""
+
   text: str
 
 
@@ -811,6 +843,8 @@ class ArrayParam:
 
 @dataclass(eq=False)
 class ArrayResult:
+  """Descriptor of an array returned across the native/Python boundary (buffer, offset, shape, strides, dtype)."""
+
   buf: Expr
   offset: Expr
   shape: tuple[Expr, ...]
@@ -820,6 +854,8 @@ class ArrayResult:
 
 @dataclass(eq=False)
 class Function:
+  """Top-level bufferized IR function passed through optimization passes and lowered to C/CUDA/Metal."""
+
   name: str
   params: list[Var | ArrayParam]
   body: list[Stmt]

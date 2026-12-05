@@ -154,12 +154,12 @@ records built directly on Parakeet's core `Index*` primitives.
 
 |  |  |  |  |
 |---|---|---|---|
-| `parakeet.allpairs` | `parakeet.batched_wavefront` | `parakeet.each` | `parakeet.filter` |
-| `parakeet.filter_pairs` | `parakeet.filter_reduce` | `parakeet.fixed_list` | `parakeet.flatmap` |
-| `parakeet.fold` | `parakeet.imap` | `parakeet.ireduce` | `parakeet.map` |
-| `parakeet.outer_map` | `parakeet.parfor` | `parakeet.pmap1` | `parakeet.pmap2` |
-| `parakeet.pmap2_trim` | `parakeet.reduce` | `parakeet.scan` | `parakeet.scatter_add` |
-| `parakeet.scatter_reduce` | `parakeet.soft_align` | `parakeet.topk` | `parakeet.wavefront` |
+| [`parakeet.allpairs`](api.md#parakeet.allpairs) | [`parakeet.batched_wavefront`](api.md#parakeet.batched_wavefront) | [`parakeet.each`](api.md#parakeet.each) | [`parakeet.filter`](api.md#parakeet.filter) |
+| [`parakeet.filter_pairs`](api.md#parakeet.filter_pairs) | [`parakeet.filter_reduce`](api.md#parakeet.filter_reduce) | [`parakeet.fixed_list`](api.md#parakeet.fixed_list) | [`parakeet.flatmap`](api.md#parakeet.flatmap) |
+| [`parakeet.fold`](api.md#parakeet.fold) | [`parakeet.imap`](api.md#parakeet.imap) | [`parakeet.ireduce`](api.md#parakeet.ireduce) | [`parakeet.map`](api.md#parakeet.map) |
+| [`parakeet.outer_map`](api.md#parakeet.outer_map) | [`parakeet.parfor`](api.md#parakeet.parfor) | [`parakeet.pmap1`](api.md#parakeet.pmap1) | [`parakeet.pmap2`](api.md#parakeet.pmap2) |
+| [`parakeet.pmap2_trim`](api.md#parakeet.pmap2_trim) | [`parakeet.reduce`](api.md#parakeet.reduce) | [`parakeet.scan`](api.md#parakeet.scan) | [`parakeet.scatter_add`](api.md#parakeet.scatter_add) |
+| [`parakeet.scatter_reduce`](api.md#parakeet.scatter_reduce) | [`parakeet.soft_align`](api.md#parakeet.soft_align) | [`parakeet.topk`](api.md#parakeet.topk) | [`parakeet.wavefront`](api.md#parakeet.wavefront) |
 
 ## Explicitly not supported
 

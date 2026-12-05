@@ -20,6 +20,7 @@ from .tree import tree_floating_leaves
 
 
 def relu(x):
+  """Rectified linear unit: ``np.maximum(x, 0)``."""
   return np.maximum(x, 0)
 
 
@@ -39,17 +40,20 @@ def silu(x):
 
 
 def softmax(x, axis: int = -1):
+  """Numerically stable softmax along ``axis`` (compiles to fused 1-pass online rescaled reduction)."""
   shifted = x - np.max(x, axis=axis, keepdims=True)
   exps = np.exp(shifted)
   return exps / np.sum(exps, axis=axis, keepdims=True)
 
 
 def log_softmax(x, axis: int = -1):
+  """Numerically stable log-softmax along ``axis``."""
   shifted = x - np.max(x, axis=axis, keepdims=True)
   return shifted - np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
 
 
 def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
+  """Layer normalization along ``axis`` with affine ``gain`` and ``bias``."""
   mu = np.mean(x, axis=axis, keepdims=True)
   diff = x - mu
   var = np.mean(diff * diff, axis=axis, keepdims=True)
@@ -58,6 +62,7 @@ def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
 
 
 def rms_norm(x, gain, eps=1e-5, axis: int = -1):
+  """Root-mean-square normalization along ``axis`` with scale ``gain``."""
   ms = np.mean(x * x, axis=axis, keepdims=True)
   eps_v = np.float32(eps) if x.dtype == np.float32 else eps
   return x / np.sqrt(ms + eps_v) * gain
@@ -124,6 +129,8 @@ class Module:
 
 
 class Linear(Module):
+  """Affine linear projection ``x @ weight (+ bias)``."""
+
   def __init__(
     self,
     in_features: int,
@@ -147,6 +154,8 @@ class Linear(Module):
 
 
 class LayerNorm(Module):
+  """Learnable last-axis layer normalization module (``gain``, ``bias``, ``eps``)."""
+
   def __init__(self, width: int, *, eps: float = 1e-5, dtype=np.float32):
     self.gain = np.ones(width, dtype=dtype)
     self.bias = np.zeros(width, dtype=dtype)
@@ -157,6 +166,8 @@ class LayerNorm(Module):
 
 
 class Embedding(Module):
+  """Lookup table mapping integer token indices to dense vectors of size ``width``."""
+
   def __init__(self, num_embeddings: int, width: int, *, rng=None, dtype=np.float32, std: float = 0.02):
     g = _default_rng(rng)
     self.weight = g.normal(0.0, std, (num_embeddings, width)).astype(dtype)
@@ -169,6 +180,8 @@ class Embedding(Module):
 
 
 class MLP(Module):
+  """Two-layer feed-forward network ``fc2(act(fc1(x)))`` with ``tanh``/``gelu``/``silu``/``relu`` activation."""
+
   def __init__(
     self,
     width: int,
@@ -201,6 +214,8 @@ class MLP(Module):
 
 
 class CausalSelfAttention(Module):
+  """Multi-head causal self-attention compiling automatically to fused FlashAttention."""
+
   def __init__(self, width: int, heads: int, *, rng=None, dtype=np.float32, std: float = 0.02):
     if width % heads != 0:
       raise ValueError(f"width ({width}) must be divisible by heads ({heads})")
@@ -230,6 +245,8 @@ class CausalSelfAttention(Module):
 
 
 class TransformerBlock(Module):
+  """Pre-norm Transformer block combining :class:`LayerNorm`, :class:`CausalSelfAttention`, and :class:`MLP`."""
+
   def __init__(
     self,
     width: int,

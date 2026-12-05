@@ -566,10 +566,18 @@ bitwise_or = UFUNCS["bitor"]
 bitwise_xor = UFUNCS["bitxor"]
 bitwise_not = UFUNCS["invert"]
 popcount = UFUNCS["popcount"]
+"""Count set 1-bits (Hamming weight) in each integer element."""
 clz = UFUNCS["clz"]
+"""Count leading zero bits in each unsigned integer element."""
 ctz = UFUNCS["ctz"]
+"""Count trailing zero bits in each unsigned integer element."""
 rotl = UFUNCS["rotl"]
+"""Bitwise rotate-left ``rotl(x, k)`` on unsigned integer elements."""
 rotr = UFUNCS["rotr"]
+"""Bitwise rotate-right ``rotr(x, k)`` on unsigned integer elements."""
 bswap = UFUNCS["bswap"]
+"""Reverse byte order (endian swap) of each integer element."""
 bf16_to_f32 = UFUNCS["bf16_to_f32"]
+"""Widen raw ``uint16`` bfloat16 bit patterns to IEEE ``float32``."""
 f32_to_bf16 = UFUNCS["f32_to_bf16"]
+"""Round ``float32`` values to raw ``uint16`` bfloat16 bit patterns (round-to-nearest-even)."""

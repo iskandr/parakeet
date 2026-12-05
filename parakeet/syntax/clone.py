@@ -61,7 +61,8 @@ class Cloner:
   def scope(self, sc: ir.Scope) -> ir.Scope:
     hit = self.scopes.get(id(sc))
     if hit is None:
-      hit = self.scopes[id(sc)] = ir.Scope(sc.kind, sc.parent)
+      parent = self.scopes.get(id(sc.parent), sc.parent) if sc.parent is not None else None
+      hit = self.scopes[id(sc)] = ir.Scope(sc.kind, parent)
       hit.owned = [self.var(v) for v in sc.owned]
     return hit
 
@@ -145,9 +146,11 @@ class Cloner:
       if red is not None:
         accs = red[1] if isinstance(red[1], (list, tuple)) else [red[1]]
         red = (red[0], [x(a) for a in accs])
-      return ir.ForRange(self.var(s.var), x(s.start), x(s.stop), x(s.step), b(s.body), self.scope(s.scope), s.simd, red)
+      sc = self.scope(s.scope)
+      return ir.ForRange(self.var(s.var), x(s.start), x(s.stop), x(s.step), b(s.body), sc, s.simd, red)
     if isinstance(s, ir.While):
-      return ir.While(b(s.body), self.scope(s.scope))
+      sc = self.scope(s.scope)
+      return ir.While(b(s.body), sc)
     if isinstance(s, (ir.Break, ir.Continue, ir.Comment)):
       return s
     if isinstance(s, ir.Alloc):
@@ -163,17 +166,20 @@ class Cloner:
     if isinstance(s, ir.CallSub):
       return ir.CallSub(s.sub_idx, tuple(x(a) for a in s.args), tuple(self.var(v) for v in s.outs), s.slot_base)
     if isinstance(s, ir.ParLoop):
+      sc = self.scope(s.scope)
       return ir.ParLoop(
         x(s.total), x(s.nchunks), self.var(s.chunk), self.var(s.start), self.var(s.stop), b(s.body),
-        self.scope(s.scope), s.kind, s.loc, s.heavy, None if s.work is None else x(s.work),
+        sc, s.kind, s.loc, s.heavy, None if s.work is None else x(s.work),
         single_thread_blas=s.single_thread_blas,
       )  # fmt: skip
     if isinstance(s, ir.IndexMap):
+      sc = self.scope(s.scope)
       return ir.IndexMap(
-        tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), self.scope(s.scope),
+        tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), sc,
         s.ordered, s.parallel, s.loc,
       )  # fmt: skip
     if isinstance(s, ir.IndexTile):
+      sc = self.scope(s.scope)
       return ir.IndexTile(
         tuple(x(d) for d in s.shape),
         tuple(None if d is None else x(d) for d in s.tile_shape),
@@ -181,22 +187,24 @@ class Cloner:
         tuple(self.var(v) for v in s.extent),
         [self.tile_stage(st) for st in s.stages],
         b(s.body),
-        self.scope(s.scope),
+        sc,
         s.level,
         s.parallel,
         s.loc,
         monoidal_tile=None if s.monoidal_tile is None else self.monoidal_tile_plan(s.monoidal_tile),
       )
     if isinstance(s, ir.IndexReduce):
+      sc = self.scope(s.scope)
+      home = self.scopes.get(id(s.home)) or self.home or s.home
       return ir.IndexReduce(
         tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), [self.fold(f) for f in s.folds],
-        self.scope(s.scope), self.home or s.home, s.parallel, s.loc, b(s.pre), None if s.where is None else x(s.where),
+        sc, home, s.parallel, s.loc, b(s.pre), None if s.where is None else x(s.where),
       )  # fmt: skip
     if isinstance(s, ir.IndexScan):
-      return ir.IndexScan(
-        x(s.n), self.var(s.index), b(s.body), self.fold(s.fold), b(s.emit), self.scope(s.scope), s.parallel, s.loc
-      )
+      sc = self.scope(s.scope)
+      return ir.IndexScan(x(s.n), self.var(s.index), b(s.body), self.fold(s.fold), b(s.emit), sc, s.parallel, s.loc)
     if isinstance(s, ir.IndexWavefront):
+      sc = self.scope(s.scope)
       return ir.IndexWavefront(
         tuple(x(e) for e in s.shape),
         tuple(self.var(v) for v in s.coords),
@@ -207,7 +215,7 @@ class Cloner:
         b(s.body),
         tuple(x(e) for e in s.next_vals),
         tuple(self.var(v) for v in s.results),
-        self.scope(s.scope),
+        sc,
         s.normal,
         s.legacy_edges,
         None if s.band is None else x(s.band),
@@ -218,11 +226,14 @@ class Cloner:
         s.loc,
       )
     if isinstance(s, ir.IndexFilter):
+      sc = self.scope(s.scope)
       return ir.IndexFilter(
-        x(s.n), self.var(s.index), b(s.body), x(s.keep), self.var(s.out), self.var(s.count), self.scope(s.scope),
+        x(s.n), self.var(s.index), b(s.body), x(s.keep), self.var(s.out), self.var(s.count), sc,
         s.parallel, s.loc,
       )  # fmt: skip
     if isinstance(s, ir.IndexExpand):
+      csc = self.scope(s.count_scope)
+      esc = self.scope(s.emit_scope)
       return ir.IndexExpand(
         x(s.n),
         self.var(s.index),
@@ -233,12 +244,13 @@ class Cloner:
         [(self.var(buf), x(val)) for buf, val in s.values],
         self.var(s.offsets),
         self.var(s.total),
-        self.scope(s.count_scope),
-        self.scope(s.emit_scope),
+        csc,
+        esc,
         s.parallel,
         s.loc,
       )
     if isinstance(s, ir.IndexScatter):
+      sc = self.scope(s.scope)
       return ir.IndexScatter(
         tuple(x(d) for d in s.shape),
         tuple(self.var(v) for v in s.index),
@@ -246,7 +258,7 @@ class Cloner:
         x(s.dest_size),
         x(s.target),
         [ir.ScatterUpdate(x(u.buf), x(u.value), u.op) for u in s.updates],
-        self.scope(s.scope),
+        sc,
         s.parallel,
         s.loc,
         None if s.where is None else x(s.where),

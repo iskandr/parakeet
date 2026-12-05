@@ -7,7 +7,7 @@ import math
 import numpy as np
 
 from .. import prims
-from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
+from ..errors import StaticValueError, TypeInferenceError
 from ..ndtypes import Float32, Float64, Int64
 from ..ragged import RaggedArray
 from ..syntax import ops
@@ -69,14 +69,6 @@ def check_ragged_offsets(el, offsets: ArrayVal, total_len: Expr | None = None) -
 
     el.index_map((n_seg,), _check_mono, ordered=False)
   return offsets
-
-
-def _record_ad_node(tape, el, kind: str, inputs: list, out: ArrayVal, info) -> None:
-  from ..transforms.autodiff import Node
-
-  node = Node(kind, tuple(inputs), info)
-  tape.record(el, node)
-  tape.register(el, node, out)
 
 
 def _require_ragged(el, r, what: str) -> RaggedArray:
@@ -333,16 +325,19 @@ def segmented_reduce(el, op, ragged, init=None):
   else:
     init_e = None
 
-  tape = el.tape
-  if tape is not None and not tape.muted and init_e is not None and tape.is_active(el, init_e):
-    raise el.error(UnsupportedError, "differentiating segmented_reduce() with respect to init is not supported")
-  record_ad = (
-    tape is not None
-    and not tape.muted
-    and op_name in ("add", "mean", "max", "min")
-    and out_elt.kind == "f"
-    and tape.is_active(el, vals)
-  )
+  if getattr(el, "_ssa_ad_ctx", None) is not None and op_name in ("add", "mean", "max", "min") and out_elt.kind == "f":
+    from ..ssa import frontend_ad as _fad
+
+    def _sr_primal(b_vals, b_off):
+      b_rag = RaggedArray(b_vals, b_off)
+      fwd_o = segmented_reduce.impl(el, op, b_rag, init=init_e)
+      return fwd_o, (b_vals, b_off, fwd_o)
+
+    def _sr_vjp(el_, res, g):
+      r_vals, r_off, r_out = res
+      return (_segmented_reduce_bwd(el_, r_vals, op_name, r_off, r_out, g), None)
+
+    return _fad.trace_builtin_custom_ad(el, f"segmented_reduce_{op_name}", [vals, offsets], _sr_primal, vjp_fn=_sr_vjp)
 
   out_shape = (n_seg, *trailing)
   out = el.alloc_array(out_elt, out_shape, label="seg_red")
@@ -384,23 +379,13 @@ def segmented_reduce(el, op, ragged, init=None):
     out_pos = el.index_expr(out, idx)
     el.emit(Store(out.buf, out_pos, res))
 
-  saved_tape = el.tape
-  if record_ad:
-    el.tape = None
-  try:
-    el.index_map(out_shape, run_seg, ordered=False)
-  finally:
-    el.tape = saved_tape
-
-  if record_ad:
-    _record_ad_node(tape, el, "segmented_reduce", [vals], out, (op_name, offsets, out, init_e))
+  el.index_map(out_shape, run_seg, ordered=False)
   return out
 
 
-def _segmented_reduce_vjp(tape, el, node, g: ArrayVal) -> None:
-  (vals,) = node.inputs
-  op_name, offsets, fwd_out, _init_e = node.info
-  tape.stale(el, node, vals)
+def _segmented_reduce_bwd(
+  el, vals: ArrayVal, op_name: str, offsets: ArrayVal, fwd_out: ArrayVal, g: ArrayVal
+) -> ArrayVal:
   g = el.as_concrete(g)
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   trailing = vals.shape[1:]
@@ -455,7 +440,7 @@ def _segmented_reduce_vjp(tape, el, node, g: ArrayVal) -> None:
       el.emit(ForRange(k2, s, e, ONE, b2, sc2))
 
   el.index_map((n_seg, *trailing), bwd_seg, ordered=False)
-  tape.add(el, vals, dvals)
+  return dvals
 
 
 # ---------------------------------------------------------------------------
@@ -558,18 +543,53 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
     raise el.error(TypeInferenceError, "segmented normalization expects array values of rank >= 1")
   if vals.elt.kind != "f" or vals.elt.low_precision:
     vals = el.cast_array(vals, Float32)
+  if getattr(el, "_ssa_ad_ctx", None) is not None:
+    from ..ssa import frontend_ad as _fad
+
+    vals_c = el.as_concrete(vals)
+    inps = [vals_c, offsets] if inner is None else [vals_c, offsets, inner]
+
+    def _ns_primal(*b_inps):
+      b_vals, b_off = b_inps[0], b_inps[1]
+      b_inn = b_inps[2] if len(b_inps) > 2 else None
+      d_o, w_o, lp_o = _normalize_segments(el, b_vals, b_off, mode, with_weights=True, inner=b_inn)
+      if mode == "lse" and with_weights:
+        return (d_o, w_o), (b_vals, b_off, b_inn, w_o)
+      if mode == "lse":
+        return d_o, (b_vals, b_off, b_inn, w_o)
+      if mode == "log_softmax":
+        return lp_o, (b_vals, b_off, b_inn, w_o)
+      return w_o, (b_vals, b_off, b_inn, w_o)
+
+    def _ns_vjp(el_, res, g):
+      r_vals, r_off, r_inn, r_w = res
+      if mode == "lse" and with_weights:
+        g_d, g_w = g
+        dx1 = _segmented_log_bwd(el_, r_vals, r_off, r_inn, r_w, "lse", g_d)
+        dx2 = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g_w)
+        from .numpy_lib import UF
+
+        dx = el_.as_concrete(el_.apply_ufunc(UF["add"], [dx1, dx2]))
+      elif mode in ("lse", "log_softmax"):
+        dx = _segmented_log_bwd(el_, r_vals, r_off, r_inn, r_w, mode, g)
+      else:
+        dx = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g)
+      return (dx, None) if inner is None else (dx, None, None)
+
+    out_val = _fad.trace_builtin_custom_ad(el, f"segmented_{mode}", inps, _ns_primal, vjp_fn=_ns_vjp)
+    if mode == "lse" and with_weights:
+      return out_val[0], out_val[1], None
+    if mode == "lse":
+      return out_val, None, None
+    if mode == "log_softmax":
+      return None, None, out_val
+    return None, out_val, None
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt
   trailing = vals.shape[1:]
-  tape = el.tape
-  active = tape is not None and not tape.muted and tape.is_active(el, vals)
-  if active:
-    vals = el.as_concrete(vals)
   dense = el.alloc_array(elt, (n_seg, *trailing), label="seg_lse") if mode == "lse" else None
   logp = el.alloc_array(elt, vals.shape, zero=True, label="seg_logp") if mode == "log_softmax" else None
-  weights = (
-    el.alloc_array(elt, vals.shape, zero=True, label="seg_p") if with_weights or active or mode == "softmax" else None
-  )
+  weights = el.alloc_array(elt, vals.shape, zero=True, label="seg_p") if with_weights or mode == "softmax" else None
   zero, one = Const(0.0, elt), Const(1.0, elt)
   neg_inf = Const(-math.inf, elt)
 
@@ -614,19 +634,7 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
 
       el.for_range(start, stop, normalize)
 
-  try:
-    if active:
-      el.tape = None
-    el.index_map((n_seg, *trailing), run, ordered=False)
-  finally:
-    el.tape = tape
-  if active:
-    if dense is not None:
-      _record_ad_node(tape, el, "segmented_logsumexp", [vals], dense, (offsets, inner, weights, "lse"))
-    if logp is not None:
-      _record_ad_node(tape, el, "segmented_log_softmax", [vals], logp, (offsets, inner, weights, "log_softmax"))
-    if mode == "softmax" or with_weights:
-      _record_ad_node(tape, el, "segmented_softmax", [vals], weights, (offsets, weights))
+  el.index_map((n_seg, *trailing), run, ordered=False)
   return dense, weights, logp
 
 
@@ -671,10 +679,7 @@ def nested_segmented_logsumexp(el, values, inner_offsets, outer_offsets):
   return _normalize_segments(el, vals, outer, "lse", inner=inner)[0]
 
 
-def _segmented_log_vjp(tape, el, node, g):
-  (vals,) = node.inputs
-  offsets, inner, p, mode = node.info
-  tape.stale(el, node, vals)
+def _segmented_log_bwd(el, vals: ArrayVal, offsets: ArrayVal, inner, p: ArrayVal, mode: str, g: ArrayVal) -> ArrayVal:
   g = el.as_concrete(g)
   elt = vals.elt
   out = el.alloc_array(elt, vals.shape, zero=True, label="d_seg_log")
@@ -688,8 +693,6 @@ def _segmented_log_vjp(tape, el, node, g):
 
       def add(k):
         at = (k, *idx[1:])
-        # A negative-infinity score is an explicit mask. Its log probability
-        # is constant, even when every score in the segment is masked.
         masked = cmp("eq", el.elem(vals, at), Const(-math.inf, elt))
         v = ops.select(masked, Const(0.0, elt), cast(el.elem(g, at), elt))
         el.emit(Assign(total, ops.prim("add", (total, v), elt)))
@@ -709,13 +712,10 @@ def _segmented_log_vjp(tape, el, node, g):
     el.for_range(start, stop, scatter)
 
   el.index_map((isub(offsets.shape[0], ONE), *vals.shape[1:]), backward, ordered=False)
-  tape.add(el, vals, out)
+  return out
 
 
-def _segmented_softmax_vjp(tape, el, node, g: ArrayVal) -> None:
-  (vals,) = node.inputs
-  offsets, p_arr = node.info
-  tape.stale(el, node, vals)
+def _segmented_softmax_bwd(el, vals: ArrayVal, offsets: ArrayVal, p_arr: ArrayVal, g: ArrayVal) -> ArrayVal:
   g = el.as_concrete(g)
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt
@@ -751,7 +751,7 @@ def _segmented_softmax_vjp(tape, el, node, g: ArrayVal) -> None:
     el.emit(ForRange(k2, s, e, ONE, b2, sc2))
 
   el.index_map((n_seg, *trailing), bwd_seg, ordered=False)
-  tape.add(el, vals, dvals)
+  return dvals
 
 
 # ---------------------------------------------------------------------------
@@ -853,148 +853,176 @@ def varlen_flash_attention(el, q, k, v, cu_seqlens=None, *, cu_seqlens_kv=None, 
   else:
     sc = el.tmp(cast(el.as_scalar(scale, "scale"), elt), "scale")
 
-  tape = el.tape
-  if tape is not None and not tape.muted and tape.is_active(el, sc):
-    raise el.error(UnsupportedError, "differentiating varlen_flash_attention() with respect to scale is not supported")
-  record_ad = (
-    tape is not None and not tape.muted and (tape.is_active(el, q3) or tape.is_active(el, k3) or tape.is_active(el, v3))
-  )
+  if getattr(el, "_ssa_ad_ctx", None) is not None:
+    from ..ssa import frontend_ad as _fad
 
-  saved_tape = el.tape
-  if record_ad:
-    el.tape = None
-  try:
-    q_seg = segment_ids.impl(el, off_q, total_q)
-    out = el.alloc_array(elt, (total_q, H, D_dim), zero=True, label="vfa_out")
-    lse = el.alloc_array(elt, (total_q, H), zero=True, label="vfa_lse") if record_ad else None
-    neg_inf_c = Const(-math.inf, elt)
-    zero_c = Const(0.0, elt)
+    same_off = off_kv is off_q
+    inps = [q3, k3, v3, off_q, sc] if same_off else [q3, k3, v3, off_q, off_kv, sc]
+    if win is not None:
+      inps.append(win)
 
-    def fwd_token(idx):
-      qi, h = idx
-      b = el.tmp(cast(el.elem(q_seg, (qi,)), I), "b")
-      valid_blk: list = []
-      with el.in_block(valid_blk):
-        qs = el.tmp(cast(el.elem(off_q, (b,)), I), "qs")
-        ks = el.tmp(cast(el.elem(off_kv, (b,)), I), "ks")
-        ke = el.tmp(cast(el.elem(off_kv, (iadd(b, ONE),)), I), "ke")
-        qloc = el.tmp(isub(qi, qs), "qloc")
-        lo = ks
-        hi = ke
-        if is_causal:
-          hi = el.tmp(imin(hi, iadd(iadd(ks, qloc), ONE)), "hi")
-        if win is not None:
-          lo = el.tmp(imax(lo, isub(iadd(ks, qloc), win)), "lo")
-          if not is_causal:
-            hi = el.tmp(imin(hi, iadd(iadd(iadd(ks, qloc), win), ONE)), "hi")
+    def _vfa_primal(*b_inps):
+      b_q3, b_k3, b_v3, b_oq = b_inps[0], b_inps[1], b_inps[2], b_inps[3]
+      pos = 4
+      if same_off:
+        b_okv = b_oq
+      else:
+        b_okv = b_inps[pos]
+        pos += 1
+      b_sc = b_inps[pos]
+      pos += 1
+      b_win = b_inps[pos] if win is not None else None
+      fwd_o, fwd_lse, b_qseg = _varlen_flash_attention_fwd(
+        el, b_q3, b_k3, b_v3, b_oq, b_okv, b_sc, is_causal, b_win, save_lse=True
+      )
+      res_items = (b_q3, b_k3, b_v3, b_oq, b_okv, b_qseg, fwd_o, fwd_lse, b_sc) + (() if b_win is None else (b_win,))
+      return fwd_o, res_items
 
-        m = Var("m", elt)
-        l_acc = Var("l", elt)
-        el.mutables.update((m.uid, l_acc.uid))
-        el.emit(Assign(m, neg_inf_c))
-        el.emit(Assign(l_acc, zero_c))
+    def _vfa_vjp(el_, res, g):
+      r_q3, r_k3, r_v3, r_oq, r_okv, r_qseg, r_out, r_lse, r_sc = res[:9]
+      r_win = res[9] if len(res) > 9 else None
+      dq, dk, dv = _varlen_flash_attention_bwd(
+        el_, r_q3, r_k3, r_v3, r_oq, r_okv, r_qseg, r_out, r_lse, r_sc, is_causal, r_win, g, same_off=same_off
+      )
+      pad = (None,) * (len(inps) - 3)
+      return (dq, dk, dv, *pad)
 
-        # Online 1-pass (m, l, O) monoid over kj in [lo, hi) (guarded against -inf - (-inf))
-        kj = Var("kj", I)
-        el.nonneg.add(kj.uid)
-        kscope = el.new_scope("loop")
-        kbody: list = []
-        with el.in_block(kbody, kscope, loop=True):
-          dot = Var("dot", elt)
-          el.mutables.add(dot.uid)
-          el.emit(Assign(dot, zero_c))
-          c = Var("c", I)
-          el.nonneg.add(c.uid)
-          cscope = el.new_scope("loop")
-          cbody: list = []
-          with el.in_block(cbody, cscope, loop=True):
-            qv = el.elem(q3, (qi, h, c))
-            kv = el.elem(k3, (kj, h, c))
-            el.emit(Assign(dot, ops.prim("add", (dot, ops.prim("mul", (qv, kv), elt)), elt)))
-          el.emit(ForRange(c, ZERO, K_dim, ONE, cbody, cscope))
-          score = el.tmp(ops.prim("mul", (dot, sc), elt), "score")
-          m_new = el.tmp(ops.prim("max", (m, score), elt), "mn")
-          alpha = el.tmp(
-            ops.select(cmp("gt", m, neg_inf_c), ops.prim("exp", (ops.prim("sub", (m, m_new), elt),), elt), zero_c),
-            "alpha",
-          )
-          beta = el.tmp(
-            ops.select(
-              cmp("gt", score, neg_inf_c), ops.prim("exp", (ops.prim("sub", (score, m_new), elt),), elt), zero_c
-            ),
-            "beta",
-          )
-          el.emit(Assign(l_acc, ops.prim("add", (ops.prim("mul", (l_acc, alpha), elt), beta), elt)))
-          el.emit(Assign(m, m_new))
-          # Rescale running O[qi, h, d] and accumulate beta * V[kj, h, d]
-          d = Var("d", I)
-          el.nonneg.add(d.uid)
-          dscope = el.new_scope("loop")
-          dbody: list = []
-          with el.in_block(dbody, dscope, loop=True):
-            opos = el.index_expr(out, (qi, h, d))
-            cur = Load(out.buf, opos)
-            vv = el.elem(v3, (kj, h, d))
-            upd = ops.prim("add", (ops.prim("mul", (cur, alpha), elt), ops.prim("mul", (beta, vv), elt)), elt)
-            el.emit(Store(out.buf, opos, upd))
-          el.emit(ForRange(d, ZERO, D_dim, ONE, dbody, dscope))
-        el.emit(ForRange(kj, lo, hi, ONE, kbody, kscope))
+    out = _fad.trace_builtin_custom_ad(el, "varlen_flash_attention", inps, _vfa_primal, vjp_fn=_vfa_vjp)
+    res_arr = el.reshape(out, (total_q, D_dim), checked=False) if was_2d else out
+    return RaggedArray(res_arr, off_q) if return_ragged else res_arr
 
-        # Normalize O[qi, h, :] /= l_acc (safe for empty [lo, hi))
-        has_any = cmp("gt", l_acc, zero_c)
-        inv_l = el.tmp(ops.select(has_any, ops.prim("div", (Const(1.0, elt), l_acc), elt), zero_c), "inv_l")
-        d2 = Var("d2", I)
-        el.nonneg.add(d2.uid)
-        d2scope = el.new_scope("loop")
-        d2body: list = []
-        with el.in_block(d2body, d2scope, loop=True):
-          opos = el.index_expr(out, (qi, h, d2))
-          el.emit(Store(out.buf, opos, ops.prim("mul", (Load(out.buf, opos), inv_l), elt)))
-        el.emit(ForRange(d2, ZERO, D_dim, ONE, d2body, d2scope))
-        if lse is not None:
-          lse_val = ops.select(has_any, ops.prim("add", (m, ops.prim("log", (l_acc,), elt)), elt), neg_inf_c)
-          el.emit(Store(lse.buf, el.index_expr(lse, (qi, h)), lse_val))
-      el.emit(If(cmp("ge", b, ZERO), valid_blk, []))
-
-    el.index_map((total_q, H), fwd_token, ordered=False)
-  finally:
-    el.tape = saved_tape
-
-  if record_ad:
-    _record_ad_node(
-      tape,
-      el,
-      "varlen_flash_attention",
-      [q3, k3, v3],
-      out,
-      (off_q, off_kv, q_seg, out, lse, sc, is_causal, win),
-    )
-
+  out, _lse, _q_seg = _varlen_flash_attention_fwd(el, q3, k3, v3, off_q, off_kv, sc, is_causal, win, save_lse=False)
   res_arr = el.reshape(out, (total_q, D_dim), checked=False) if was_2d else out
   return RaggedArray(res_arr, off_q) if return_ragged else res_arr
 
 
-def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
+def _varlen_flash_attention_fwd(el, q3, k3, v3, off_q, off_kv, sc, is_causal: bool, win, *, save_lse: bool):
+  elt = q3.elt
+  total_q, H, K_dim = q3.shape
+  _, _, D_dim = v3.shape
+  q_seg = segment_ids.impl(el, off_q, total_q)
+  out = el.alloc_array(elt, (total_q, H, D_dim), zero=True, label="vfa_out")
+  lse = el.alloc_array(elt, (total_q, H), zero=True, label="vfa_lse") if save_lse else None
+  neg_inf_c = Const(-math.inf, elt)
+  zero_c = Const(0.0, elt)
+
+  def fwd_token(idx):
+    qi, h = idx
+    b = el.tmp(cast(el.elem(q_seg, (qi,)), I), "b")
+    valid_blk: list = []
+    with el.in_block(valid_blk):
+      qs = el.tmp(cast(el.elem(off_q, (b,)), I), "qs")
+      ks = el.tmp(cast(el.elem(off_kv, (b,)), I), "ks")
+      ke = el.tmp(cast(el.elem(off_kv, (iadd(b, ONE),)), I), "ke")
+      qloc = el.tmp(isub(qi, qs), "qloc")
+      lo = ks
+      hi = ke
+      if is_causal:
+        hi = el.tmp(imin(hi, iadd(iadd(ks, qloc), ONE)), "hi")
+      if win is not None:
+        lo = el.tmp(imax(lo, isub(iadd(ks, qloc), win)), "lo")
+        if not is_causal:
+          hi = el.tmp(imin(hi, iadd(iadd(iadd(ks, qloc), win), ONE)), "hi")
+
+      m = Var("m", elt)
+      l_acc = Var("l", elt)
+      el.mutables.update((m.uid, l_acc.uid))
+      el.emit(Assign(m, neg_inf_c))
+      el.emit(Assign(l_acc, zero_c))
+
+      kj = Var("kj", I)
+      el.nonneg.add(kj.uid)
+      kscope = el.new_scope("loop")
+      kbody: list = []
+      with el.in_block(kbody, kscope, loop=True):
+        dot = Var("dot", elt)
+        el.mutables.add(dot.uid)
+        el.emit(Assign(dot, zero_c))
+        c = Var("c", I)
+        el.nonneg.add(c.uid)
+        cscope = el.new_scope("loop")
+        cbody: list = []
+        with el.in_block(cbody, cscope, loop=True):
+          qv = el.elem(q3, (qi, h, c))
+          kv = el.elem(k3, (kj, h, c))
+          el.emit(Assign(dot, ops.prim("add", (dot, ops.prim("mul", (qv, kv), elt)), elt)))
+        el.emit(ForRange(c, ZERO, K_dim, ONE, cbody, cscope))
+        score = el.tmp(ops.prim("mul", (dot, sc), elt), "score")
+        m_new = el.tmp(ops.prim("max", (m, score), elt), "mn")
+        alpha = el.tmp(
+          ops.select(cmp("gt", m, neg_inf_c), ops.prim("exp", (ops.prim("sub", (m, m_new), elt),), elt), zero_c),
+          "alpha",
+        )
+        beta = el.tmp(
+          ops.select(
+            cmp("gt", score, neg_inf_c), ops.prim("exp", (ops.prim("sub", (score, m_new), elt),), elt), zero_c
+          ),
+          "beta",
+        )
+        el.emit(Assign(l_acc, ops.prim("add", (ops.prim("mul", (l_acc, alpha), elt), beta), elt)))
+        el.emit(Assign(m, m_new))
+        d = Var("d", I)
+        el.nonneg.add(d.uid)
+        dscope = el.new_scope("loop")
+        dbody: list = []
+        with el.in_block(dbody, dscope, loop=True):
+          opos = el.index_expr(out, (qi, h, d))
+          cur = Load(out.buf, opos)
+          vv = el.elem(v3, (kj, h, d))
+          upd = ops.prim("add", (ops.prim("mul", (cur, alpha), elt), ops.prim("mul", (beta, vv), elt)), elt)
+          el.emit(Store(out.buf, opos, upd))
+        el.emit(ForRange(d, ZERO, D_dim, ONE, dbody, dscope))
+      el.emit(ForRange(kj, lo, hi, ONE, kbody, kscope))
+
+      has_any = cmp("gt", l_acc, zero_c)
+      inv_l = el.tmp(ops.select(has_any, ops.prim("div", (Const(1.0, elt), l_acc), elt), zero_c), "inv_l")
+      d2 = Var("d2", I)
+      el.nonneg.add(d2.uid)
+      d2scope = el.new_scope("loop")
+      d2body: list = []
+      with el.in_block(d2body, d2scope, loop=True):
+        opos = el.index_expr(out, (qi, h, d2))
+        el.emit(Store(out.buf, opos, ops.prim("mul", (Load(out.buf, opos), inv_l), elt)))
+      el.emit(ForRange(d2, ZERO, D_dim, ONE, d2body, d2scope))
+      if lse is not None:
+        lse_val = ops.select(has_any, ops.prim("add", (m, ops.prim("log", (l_acc,), elt)), elt), neg_inf_c)
+        el.emit(Store(lse.buf, el.index_expr(lse, (qi, h)), lse_val))
+    el.emit(If(cmp("ge", b, ZERO), valid_blk, []))
+
+  el.index_map((total_q, H), fwd_token, ordered=False)
+  return out, lse, q_seg
+
+
+def _varlen_flash_attention_bwd(
+  el,
+  q3,
+  k3,
+  v3,
+  off_q,
+  off_kv,
+  q_seg,
+  fwd_out,
+  lse,
+  sc,
+  is_causal: bool,
+  win,
+  g: ArrayVal,
+  *,
+  need_q: bool = True,
+  need_k: bool = True,
+  need_v: bool = True,
+  same_off: bool = False,
+):
   """Law 2 ``D_i``-recomputed varlen FlashAttention backward: zero ``T^2`` memory, zero atomics."""
   from ..transforms.ad_builders import emit_flash_dkv_pair, emit_flash_dq_pair, emit_row_dot
 
-  q3, k3, v3 = node.inputs
-  off_q, off_kv, q_seg, fwd_out, lse, sc, is_causal, win = node.info
-  for arr in (q3, k3, v3):
-    tape.stale(el, node, arr)
   g = el.as_concrete(el.cast_array(g, q3.elt))
   elt = q3.elt
   total_q, H, K_dim = q3.shape
   total_kv, _, D_dim = v3.shape
 
-  need_q = tape.is_active(el, q3)
-  need_k = tape.is_active(el, k3)
-  need_v = tape.is_active(el, v3)
-
-  # Step 1: D[qi, h] = sum_d dO[qi, h, d] * O[qi, h, d]
   d_vec = emit_row_dot(el, g, fwd_out)
-
-  # Step 2: Atomic-free dQ parallel over (total_q, H)
+  dq = None
   if need_q:
     dq = el.alloc_array(elt, q3.shape, zero=True, label="vfa_dQ")
 
@@ -1027,11 +1055,11 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
       el.emit(If(cmp("ge", b, ZERO), vb_q, []))
 
     el.index_map((total_q, H), compute_dq, ordered=False)
-    tape.add(el, q3, dq)
 
-  # Step 3: Atomic-free dK & dV parallel over (total_kv, H)
+  dk = None
+  dv = None
   if need_k or need_v:
-    kv_seg = q_seg if off_kv is off_q else segment_ids.impl(el, off_kv, total_kv)
+    kv_seg = q_seg if (same_off or off_kv is off_q) else segment_ids.impl(el, off_kv, total_kv)
     dk = el.alloc_array(elt, k3.shape, zero=True, label="vfa_dK") if need_k else None
     dv = el.alloc_array(elt, v3.shape, zero=True, label="vfa_dV") if need_v else None
 
@@ -1062,10 +1090,7 @@ def _varlen_flash_attention_vjp(tape, el, node, g: ArrayVal) -> None:
       el.emit(If(cmp("ge", b, ZERO), vb_kv, []))
 
     el.index_map((total_kv, H), compute_dkv, ordered=False)
-    if dk is not None:
-      tape.add(el, k3, dk)
-    if dv is not None:
-      tape.add(el, v3, dv)
+  return dq, dk, dv
 
 
 # ---------------------------------------------------------------------------

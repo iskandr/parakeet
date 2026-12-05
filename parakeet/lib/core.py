@@ -23,10 +23,22 @@ from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..frontend import signature as _signature
 from ..ndtypes import Bool, Float64, Int64, ScalarType, join
 from ..syntax import ops
-from ..syntax.ir import Assign, Const, Expr, Store, Var, walk_expr, walk_stmts
+from ..syntax.ir import (
+  Alloc,
+  Assign,
+  CallSub,
+  Const,
+  Expr,
+  ForRange,
+  IndexMap,
+  Store,
+  Var,
+  walk_expr,
+  walk_stmts,
+)
 from ..syntax.ir import Check as _Check
 from ..syntax.ir import Comment as _Comment
-from ..syntax.ops import ZERO, I, cast, cmp
+from ..syntax.ops import ONE, ZERO, I, cast, cmp
 from ..syntax.values import CHEAP_COST, INF_COST, ArrayVal, PyFunc, RangeVal, TypeVal, describe
 
 FUNCTIONS: dict[Any, Callable] = _signature.STAGED
@@ -368,9 +380,6 @@ def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | 
   axis = norm_axis(el, axis, rank)
   shape = inner[:axis] + (Const(len(arrays), I),) + inner[axis:]
   out = el.alloc_array(elt, shape, label="stack")
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted and elt.kind == "f" and any(jvp.has_tangent(el, a) for a in arrays):
-    jvp.ensure_zero_buf_tangent(el, out, label="d_stack")
   with packing(el, out) as parts:
     for k, a in enumerate(arrays):
       if rank == 1:
@@ -388,17 +397,9 @@ def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | 
 
 @contextlib.contextmanager
 def packing(el, out: ArrayVal):
-  """Assemble the new array ``out`` from parts.  The body appends
-  ``(view of out, value stored there)`` pairs; under differentiation that is
-  all the tape needs to route the adjoint of ``out`` back to the parts."""
+  """Context helper for assembling ``out`` from parts."""
   parts: list = []
-  tape = el.tape
-  if tape is None or tape.muted:
-    yield parts
-    return
-  with tape.computing(el):
-    yield parts
-  tape.pack(el, parts, out)
+  yield parts
 
 
 def element_view(arr: ArrayVal, k: int) -> ArrayVal:
@@ -450,11 +451,6 @@ def build_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
   ``fn`` is elaborated once in a scratch block to learn the result type; if
   it yields scalars the result stays delayed so it fuses with its consumer.
   """
-  tape = el.tape
-  if tape is not None and not tape.muted:
-    out = tape.map(el, plain_map, shape, fn, what)
-    if out is not None:
-      return out
   return plain_map(el, shape, fn, what)
 
 
@@ -474,7 +470,6 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
       return user_fn(idx)
 
   el.loop_depth += 1
-  r_has_jvp = False
   try:
     with el.trial() as blk:
       from ..syntax.records import record_type as _record_type
@@ -516,8 +511,6 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
           inner_shape = [outer_expr(el, d, inner_vars) for d in r.shape]
           r_cost, r_elt, r_rank = r.cost, r.elt, r.rank
           r_concrete = r.buf is not None
-          if el.jvp is not None and not el.jvp.muted and r_elt.kind == "f":
-            r_has_jvp = el.jvp.has_tangent_array(el, r)
         else:
           r_type = r.type.strong
   finally:
@@ -530,9 +523,44 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     return _tuple_map(el, shape, fn, tuple_specs, what)
 
   if isinstance(r, Expr):
+    ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None
+    blk_has_nested_ops = ssa_ad_on and any(isinstance(st, (Alloc, IndexMap, CallSub)) for st in walk_stmts(blk))
+    if blk_has_nested_ops:
+      # Materialize into an array via a structured ForRange nest so SSA AD lifts
+      # nested allocations / convolutions / reductions inside the mapped body cleanly.
+      out = el.alloc_array(r_type, shape, label="map_out")
+
+      def _emit_scalar_for_nest(ax_i: int, cur_idx: tuple):
+        if ax_i == len(shape):
+          val = cast(el.as_scalar(fn(cur_idx), f"result of {what}"), r_type)
+          el.emit(Store(out.buf, el.index_expr(out, cur_idx), val))
+          return
+        v = Var("mi", I)
+        el.nonneg.add(v.uid)
+        el.upper[v.uid] = shape[ax_i]
+        sc = el.new_scope("loop")
+        fb: list = []
+        with el.in_block(fb, sc, loop=True):
+          _emit_scalar_for_nest(ax_i + 1, cur_idx + (v,))
+        el.emit(ForRange(v, ZERO, shape[ax_i], ONE, fb, sc))
+
+      _emit_scalar_for_nest(0, ())
+      el.record_store(out)
+      return out
+
+    _origin_blame = el.blame() if ssa_ad_on else None
 
     def at(idx):
-      v = fn(tuple(idx))
+      sctx = getattr(el, "_ssa_ad_ctx", None) if _origin_blame is not None else None
+      if sctx is not None:
+        prev_b = sctx.blame_override
+        sctx.blame_override = _origin_blame
+        try:
+          v = fn(tuple(idx))
+        finally:
+          sctx.blame_override = prev_b
+      else:
+        v = fn(tuple(idx))
       return cast(el.as_scalar(v, f"result of {what}"), r_type)
 
     return el.delayed(r_type, shape, at, roots=None, cost=min(weight + 1, INF_COST))
@@ -541,16 +569,16 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
   if all(d is not None for d in inner_shape):
     inner_shape = tuple(el.tmp(d, "n") for d in inner_shape)
     full = shape + inner_shape
-    if weight + r_cost <= CHEAP_COST:
-      # pure and cheap: stay fully delayed
+    ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None
+    blk_has_callsub = ssa_ad_on and any(isinstance(st, CallSub) for st in walk_stmts(blk))
+    if weight + r_cost <= CHEAP_COST or (ssa_ad_on and not r_concrete and not blk_has_callsub):
+      # pure and cheap (or pure delayed under SSA AD): stay fully delayed -> flat single IndexMap
       def at(idx):
         sub = fn(tuple(idx[:lead]))
         return el.elem(sub, idx[lead:])
 
       return el.delayed(r_elt, full, at, roots=None, cost=weight + r_cost + (1 if r_concrete else 0))
     out = el.alloc_array(r_elt, full, label="out")
-    if r_has_jvp and el.jvp is not None and not el.jvp.muted:
-      el.jvp.ensure_zero_buf_tangent(el, out, label="d_out")
 
     def body(idx):
       sub = el.as_array(fn(tuple(idx)))
@@ -563,7 +591,24 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
                     )  # fmt: skip
       el.store_array(sub_view(el, out, idx), sub)
 
-    el.loop_nest(shape, body)
+    if blk_has_callsub:
+      # Emit structured ForRange nest so SSA AD differentiates nested CustomAD/Checkpoint via SetSlice!
+      def _emit_for_nest(ax_i: int, cur_idx: tuple):
+        if ax_i == len(shape):
+          body(cur_idx)
+          return
+        v = Var("mi", I)
+        el.nonneg.add(v.uid)
+        el.upper[v.uid] = shape[ax_i]
+        sc = el.new_scope("loop")
+        fb: list = []
+        with el.in_block(fb, sc, loop=True):
+          _emit_for_nest(ax_i + 1, cur_idx + (v,))
+        el.emit(ForRange(v, ZERO, shape[ax_i], ONE, fb, sc))
+
+      _emit_for_nest(0, ())
+    else:
+      el.loop_nest(shape, body)
     return out
 
   # the shape of each result depends on the element: evaluate the first one to learn it
@@ -898,87 +943,6 @@ def reduce_values(
     result, value, a, b, combine_block, combined, None if init is None else cast(init, acc_type),
     assoc_op if associative else None, empty,
   )  # fmt: skip
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted and acc_type.kind == "f":
-    # Probe whether elem(probe) or init carries a tangent
-    el.loop_depth += 1
-    try:
-      with el.trial():
-        xp = el.as_scalar(elem(_get_probe()), "element")
-        elem_active = jvp.has_tangent_expr(el, xp)
-        init_active = init is not None and jvp.has_tangent_expr(el, init)
-        # Also check if combine closes over a tangent variable
-        if not (elem_active or init_active):
-          r_probe = combine(Var("pa", acc_type), Var("px", x_type))
-          combine_active = isinstance(r_probe, Expr) and jvp.has_tangent_expr(el, r_probe)
-        else:
-          combine_active = False
-    finally:
-      el.loop_depth -= 1
-    if elem_active or init_active or combine_active:
-      if associative and assoc_op == "add":
-        # Linear add reduction: emit primal IndexReduce untouched (preserves monoid tiling!)
-        # and a parallel tangent add reduction over d(elem(idx)).
-        el.emit(IndexReduce(shape, index, body, [fold], scope, el.scope, threads, el.loc()))
-        d_init = jvp.tangent_expr(el, init) if init is not None else Const(0.0, acc_type)
-        d_init = Const(0.0, acc_type) if d_init is None else cast(d_init, acc_type)
-
-        def d_elem(idx):
-          xv = el.tmp(el.as_scalar(elem(idx), "element"), "x")
-          dx = jvp.tangent_expr(el, xv)
-          return Const(0.0, acc_type) if dx is None else cast(dx, acc_type)
-
-        with jvp.computing(el):
-          d_res = reduce_values(
-            el,
-            shape,
-            d_elem,
-            lambda u, v: ops.prim("add", (cast(u, acc_type), cast(v, acc_type)), acc_type),
-            d_init,
-            what,
-            assume_associative=True,
-            known_op="add",
-            elem_type=acc_type,
-          )
-        jvp.scalar_t[result.uid] = cast(d_res, acc_type)
-        return result
-      if not (associative and assoc_op in ("min", "max", "mul")):
-        # General arbitrary fold: single-pass O(1)-memory forward loop carrying (acc, d_acc).
-        total = el.tmp(ops.iprod(shape), "total")
-        if init is None:
-          el.check(cmp("gt", total, 0), "ValueError", f"zero-size array to {what}, which has no identity")
-        acc_v = Var("red", acc_type)
-        dacc_v = Var("d_red", acc_type)
-        el.mutables.add(acc_v.uid)
-        el.mutables.add(dacc_v.uid)
-        jvp.targets[acc_v.uid] = dacc_v
-        if init is None:
-          first_idx = el.unravel(ZERO, shape)
-          x0v = el.tmp(el.as_scalar(elem(first_idx), "element"), "x0")
-          dx0v = jvp.tangent_expr(el, x0v)
-          el.emit(Assign(acc_v, cast(x0v, acc_type)))
-          with jvp.computing(el):
-            el.emit(Assign(dacc_v, cast(dx0v, acc_type) if dx0v is not None else Const(0.0, acc_type)))
-          start_i = ops.ONE
-        else:
-          d_init = jvp.tangent_expr(el, init)
-          el.emit(Assign(acc_v, cast(init, acc_type)))
-          with jvp.computing(el):
-            el.emit(Assign(dacc_v, cast(d_init, acc_type) if d_init is not None else Const(0.0, acc_type)))
-          start_i = ZERO
-
-        def fold_step(flat_i: Expr) -> None:
-          idx = el.unravel(flat_i, shape)
-          xv = el.tmp(el.as_scalar(elem(idx), "element"), "x")
-          rv = el.tmp(cast(el.as_scalar(combine(acc_v, xv), "reduction result"), acc_type), "r")
-          drv = jvp.tangent_expr(el, rv)
-          el.emit(Assign(acc_v, rv))
-          with jvp.computing(el):
-            el.emit(Assign(dacc_v, cast(drv, acc_type) if drv is not None else Const(0.0, acc_type)))
-
-        el.for_range(start_i, total, fold_step, name="fi")
-        jvp.scalar_t[acc_v.uid] = dacc_v
-        return acc_v
   el.emit(IndexReduce(shape, index, body, [fold], scope, el.scope, threads, el.loc()))
   return result
 
@@ -1013,9 +977,6 @@ def reduce_arrays(el, n: Expr, elem: Callable[[Expr], Any], combine, init=None, 
   finally:
     el.loop_depth -= 1
   target = el.make_target(vt, first, "acc", el.scope, unknown_roots=True)
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted:
-    jvp.make_tangent_target(el, target, "acc", el.scope)
   el.assign_target(target, first)
 
   def body(i):
@@ -1053,70 +1014,6 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> Ar
   finally:
     el.loop_depth -= 1
   out = el.alloc_array(acc_type.strong, (n,), label="scan")
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted and acc_type.kind == "f":
-    el.loop_depth += 1
-    try:
-      with el.trial():
-        xp = el.as_scalar(elem(probe), "element")
-        elem_active = jvp.has_tangent_expr(el, xp)
-        init_active = init is not None and jvp.has_tangent_expr(el, init)
-        if not (elem_active or init_active):
-          r_probe = combine(Var("pa", acc_type), Var("px", x_type))
-          combine_active = isinstance(r_probe, Expr) and jvp.has_tangent_expr(el, r_probe)
-        else:
-          combine_active = False
-    finally:
-      el.loop_depth -= 1
-    if elem_active or init_active or combine_active:
-      d_out = jvp.ensure_zero_buf_tangent(el, out, label="d_scan")
-      acc_v = Var("run", acc_type)
-      dacc_v = Var("d_run", acc_type)
-      el.mutables.add(acc_v.uid)
-      el.mutables.add(dacc_v.uid)
-      jvp.targets[acc_v.uid] = dacc_v
-      if init is not None:
-        d_init = jvp.tangent_expr(el, init)
-        el.emit(Assign(acc_v, cast(init, acc_type)))
-        with jvp.computing(el):
-          el.emit(Assign(dacc_v, cast(d_init, acc_type) if d_init is not None else Const(0.0, acc_type)))
-      else:
-        el.emit(Assign(acc_v, Const(0.0, acc_type)))
-        with jvp.computing(el):
-          el.emit(Assign(dacc_v, Const(0.0, acc_type)))
-
-      def scan_step(i: Expr) -> None:
-        xv = el.tmp(el.as_scalar(elem(i), "element"), "x")
-        if init is None:
-          first_blk: list = []
-          rest_blk: list = []
-          with el.in_block(first_blk, loop=True):
-            dx0 = jvp.tangent_expr(el, xv)
-            el.emit(Assign(acc_v, cast(xv, acc_type)))
-            with jvp.computing(el):
-              el.emit(Assign(dacc_v, cast(dx0, acc_type) if dx0 is not None else Const(0.0, acc_type)))
-          with el.in_block(rest_blk, loop=True):
-            rv = el.tmp(cast(el.as_scalar(combine(acc_v, xv), "scan result"), acc_type), "r")
-            drv = jvp.tangent_expr(el, rv)
-            el.emit(Assign(acc_v, rv))
-            with jvp.computing(el):
-              el.emit(Assign(dacc_v, cast(drv, acc_type) if drv is not None else Const(0.0, acc_type)))
-          from ..syntax.ir import If
-
-          el.emit(If(cmp("eq", i, ZERO), first_blk, rest_blk))
-        else:
-          rv = el.tmp(cast(el.as_scalar(combine(acc_v, xv), "scan result"), acc_type), "r")
-          drv = jvp.tangent_expr(el, rv)
-          el.emit(Assign(acc_v, rv))
-          with jvp.computing(el):
-            el.emit(Assign(dacc_v, cast(drv, acc_type) if drv is not None else Const(0.0, acc_type)))
-        el.emit(Store(out.buf, i, cast(acc_v, acc_type.strong)))
-        with jvp.computing(el):
-          el.emit(Store(d_out.buf, i, cast(dacc_v, acc_type.strong)))
-
-      el.for_range(ZERO, n, scan_step, name="si")
-      el.record_store(out)
-      return out
   # the scan itself is an operator statement; what loops it becomes is up to the passes
   from ..syntax.ir import Fold, IndexScan
 

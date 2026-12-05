@@ -43,6 +43,8 @@ class BufferFootprint:
 
 @dataclass(frozen=True)
 class FootprintReport:
+  """Peak device/host memory footprint report computed from a specialization's IR and argument shapes."""
+
   peak_bytes: int
   input_bytes: int
   peak_temp_bytes: int

@@ -89,6 +89,9 @@ markdown_extensions:
   - pymdownx.snippets: { base_path: ["."], check_paths: true }
   - pymdownx.tabbed: { alternate_style: true }
 
+hooks:
+  - tools/mkdocs_source_links.py
+
 plugins:
   - search
   - mkdocstrings:

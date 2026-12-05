@@ -463,7 +463,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.body, vis_ssa, vis_vars)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for y, r in zip(s.yields, s.results):
           check_expr(y, vis_ssa, vis_vars, f"ssa.Map yield for {r!r}")
           if not isinstance(y.type, ScalarType):
@@ -506,12 +506,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.pre, vis_ssa, vis_vars)
+        check_block(s.pre, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"ssa.Reduce where guard has non-scalar type {s.where.type}")
           check_expr(s.where, vis_ssa, vis_vars, "ssa.Reduce where")
-        check_block(s.body, vis_ssa, vis_vars)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for f in s.folds:
           check_expr(f.value, vis_ssa, vis_vars, f"ssa.Reduce fold value for {f.result.name}")
           for c in f.carries:
@@ -627,7 +627,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for pg in s.predecessors:
           for v in pg:
             vis_vars.add(v.uid)
-        check_block(s.step_body, vis_ssa, vis_vars)
+        check_block(s.step_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for nv in s.next_vals:
           check_expr(nv, vis_ssa, vis_vars, "ssa.Recur next_val")
         if s.scan_fold is not None:
@@ -687,7 +687,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.count_body, vis_ssa, vis_vars)
+        check_block(s.count_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         if s.is_filter:
           if s.keep_expr is None:
             _fail(fn, phase, "ssa.Expand(is_filter=True) requires keep_expr")
@@ -712,7 +712,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
             if not _is_int(s.emit_index.type):
               _fail(fn, phase, f"ssa.Expand emit_index {s.emit_index.name} has non-integer type {s.emit_index.type}")
             vis_vars.add(s.emit_index.uid)
-          check_block(s.emit_body, vis_ssa, vis_vars)
+          check_block(s.emit_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
           if len(s.emit_exprs) != len(s.flat_results):
             _fail(
               fn,
@@ -776,7 +776,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.body, vis_ssa, vis_vars)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
         for dst_e in s.dests:
           if not _is_int(dst_e.type):
             _fail(fn, phase, f"ssa.Scatter dest has non-integer type {dst_e.type}")

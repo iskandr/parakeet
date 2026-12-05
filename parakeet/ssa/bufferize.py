@@ -659,6 +659,7 @@ class _Bufferizer:
     # Prepare ir.Function parameters
     self.ir_params: list[ir.Var | ir.ArrayParam] = []
     self._init_params()
+    self._param_buf_uids: set[int] = {p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam)}
 
   def _init_params(self) -> None:
     if self.ssa_fn.ir_params:
@@ -964,8 +965,9 @@ class _Bufferizer:
         s.column_reduce,
       )
     if isinstance(s, ir.IndexTile):
-      new_stages = [
-        ir.TileStage(
+
+      def _lower_stage(st: ir.TileStage) -> ir.TileStage:
+        return ir.TileStage(
           st.buf,
           tuple(lx(d) for d in st.shape),
           st.index,
@@ -973,8 +975,34 @@ class _Bufferizer:
           lx(st.value),
           st.scope,
         )
-        for st in s.stages
-      ]
+
+      new_stages = [_lower_stage(st) for st in s.stages]
+      mt = s.monoidal_tile
+      if mt is not None:
+        mt = ir.MonoidalTilePlan(
+          kind=mt.kind,
+          elt=mt.elt,
+          batch_shape=tuple(lx(d) for d in mt.batch_shape),
+          batch_index=mt.batch_index,
+          m_dim=lx(mt.m_dim),
+          n_dim=lx(mt.n_dim),
+          k_dim=lx(mt.k_dim),
+          d_dim=None if mt.d_dim is None else lx(mt.d_dim),
+          stages={k: _lower_stage(st) for k, st in mt.stages.items()},
+          score_op=mt.score_op,
+          score_scale=None if mt.score_scale is None else lx(mt.score_scale),
+          mask_cond=None if mt.mask_cond is None else lx(mt.mask_cond),
+          mask_index_vars=mt.mask_index_vars,
+          mask_buf=mt.mask_buf if mt.mask_buf is None or not isinstance(lx(mt.mask_buf), ir.Var) else lx(mt.mask_buf),  # type: ignore[arg-type]
+          mask_index=None if mt.mask_index is None else lx(mt.mask_index),
+          mask_fill=None if mt.mask_fill is None else lx(mt.mask_fill),
+          tile_false_guard=None if mt.tile_false_guard is None else lx(mt.tile_false_guard),
+          tile_true_guard=None if mt.tile_true_guard is None else lx(mt.tile_true_guard),
+          tile_origin_vars=mt.tile_origin_vars,
+          out_bufs={k: (lx(v) if isinstance(lx(v), ir.Var) else v) for k, v in mt.out_bufs.items()},  # type: ignore[misc]
+          aux_exprs={k: lx(v) for k, v in mt.aux_exprs.items()},
+          split_k=mt.split_k,
+        )
       return ir.IndexTile(
         tuple(lx(d) for d in s.shape),
         tuple(None if d is None else lx(d) for d in s.tile_shape),
@@ -987,7 +1015,7 @@ class _Bufferizer:
         s.parallel,
         s.loc,
         s.shared_tile,
-        s.monoidal_tile,
+        mt,
         s.schedule,
       )
     return s
@@ -1108,11 +1136,12 @@ class _Bufferizer:
     *,
     top_level: bool = False,
     block_last_use: dict[int, int] | None = None,
+    idx_offset: int = 0,
   ) -> list[ir.Stmt]:
     out: list[ir.Stmt] = []
     cur_last_use = self.last_use if top_level else block_last_use
     for idx, s in enumerate(block):
-      stmt_idx = idx if cur_last_use is not None else None
+      stmt_idx = (idx + idx_offset) if cur_last_use is not None else None
 
       if isinstance(s, ssa.BridgeFromBuf):
         assert isinstance(s.result.ty, TensorType)
@@ -1131,14 +1160,44 @@ class _Bufferizer:
         src = self.tensor_bindings[s.tensor.uid]
         if src.buf_var.uid != s.buf.uid:
           dst_off = ops.ZERO if s.offset is None else self._lower_expr(s.offset)
-          dst_strides = (
-            _row_major_strides(src.shape) if s.strides is None else tuple(self._lower_expr(st) for st in s.strides)
-          )
-          if s.define_buf and s.buf.uid not in self.allocated_buf_uids:
+          src_rm = _row_major_strides(src.shape)
+          src_contig = len(src.strides) == len(src_rm) and all(_expr_eq(a, b) for a, b in zip(src.strides, src_rm))
+          off_ok = _is_const(src.offset, 0) or _expr_eq(src.offset, dst_off) or src.buf_var.uid in self._param_buf_uids
+          # Check whether `s.buf` is ever mutated later in this block (if read-only, we can zero-copy alias!)
+          buf_mutated = False
+          if s.define_buf and src_contig and off_ok:
+            for later in block[idx + 1 :]:
+              for sub_l in walk_ssa_stmts([later]):
+                if isinstance(sub_l, ssa.LegacyStmt):
+                  for ls in ir.walk_stmts([sub_l.stmt]):
+                    if isinstance(ls, ir.Store) and ls.buf.uid == s.buf.uid:
+                      buf_mutated = True
+                      break
+                    if isinstance(ls, ir.IndexScatter) and any(u.buf.uid == s.buf.uid for u in ls.updates):
+                      buf_mutated = True
+                      break
+                    if isinstance(ls, ir.IndexTile) and ls.monoidal_tile is not None:
+                      if any(v.uid == s.buf.uid for v in ls.monoidal_tile.out_bufs.values()):
+                        buf_mutated = True
+                        break
+                  if buf_mutated:
+                    break
+              if buf_mutated:
+                break
+          if s.define_buf and s.buf.uid not in self.allocated_buf_uids and not buf_mutated and src_contig and off_ok:
             self.allocated_buf_uids.add(s.buf.uid)
-            out.append(ir.Alloc(s.buf, _flat_size(src.shape), zero=False))
-            self._own_buf(scope, s.buf)
-          self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
+            out.append(ir.Assign(s.buf, src.buf_var))
+          else:
+            if s.strides is not None and len(s.strides) == len(src.shape):
+              dst_strides = tuple(self._lower_expr(st) for st in s.strides)
+            else:
+              dst_strides = src_rm
+            if s.define_buf and s.buf.uid not in self.allocated_buf_uids:
+              self.allocated_buf_uids.add(s.buf.uid)
+              alloc_sz = _flat_size(src.shape) if _is_const(dst_off, 0) else ops.iadd(dst_off, _flat_size(src.shape))
+              out.append(ir.Alloc(s.buf, alloc_sz, zero=False))
+              self._own_buf(scope, s.buf)
+            self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
 
       elif isinstance(s, ssa.LiteralTensor):
         assert isinstance(s.result.ty, TensorType)
@@ -2228,7 +2287,15 @@ class _Bufferizer:
     )
 
   def run(self) -> ir.Function:
-    body = self._lower_block(self.ssa_fn.body, self.fn_scope, top_level=True)
+    split_at = (getattr(self.ssa_fn, "_ssa_ad_meta", None) or {}).get("n_fwd_stmts")
+    if isinstance(split_at, int) and 0 <= split_at <= len(self.ssa_fn.body):
+      fwd_body = self._lower_block(self.ssa_fn.body[:split_at], self.fn_scope, top_level=True, idx_offset=0)
+      vjp_split_idx: int | None = len(fwd_body)
+      bwd_body = self._lower_block(self.ssa_fn.body[split_at:], self.fn_scope, top_level=True, idx_offset=split_at)
+      body = fwd_body + bwd_body
+    else:
+      vjp_split_idx = None
+      body = self._lower_block(self.ssa_fn.body, self.fn_scope, top_level=True)
 
     # Lower results & emit return-time Increfs for ArrayResults
     results: list[ir.Expr | ir.ArrayResult] = []
@@ -2281,6 +2348,7 @@ class _Bufferizer:
       "cow_allocs": self.cow_alloc_count,
       "inplace_reuses": self.inplace_reuse_count,
     }
+    fn._vjp_split_idx = vjp_split_idx
     return fn
 
 

@@ -792,7 +792,17 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
           None if f.init is None else se(f.init),
           f.op,
           f.empty,
-          f.carries,
+          [
+            ir.Carry(
+              c.result,
+              se(c.value),
+              c.a,
+              c.b,
+              se(c.combined),
+              None if c.init is None else se(c.init),
+            )
+            for c in f.carries
+          ],
         )
         for f in s.folds
       ],
@@ -803,6 +813,133 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
       [_subst_legacy_ir_stmt(st, vm, sm) for st in s.pre],
       None if s.where is None else se(s.where),
       s.schedule,
+    )
+  if isinstance(s, ir.IndexScan):
+    f = s.fold
+    nf = ir.Fold(
+      f.result,
+      se(f.value),
+      f.a,
+      f.b,
+      [_subst_legacy_ir_stmt(cs, vm, sm) for cs in f.combine],
+      se(f.combined),
+      None if f.init is None else se(f.init),
+      f.op,
+      f.empty,
+      [
+        ir.Carry(c.result, se(c.value), c.a, c.b, se(c.combined), None if c.init is None else se(c.init))
+        for c in f.carries
+      ],
+    )
+    return ir.IndexScan(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      nf,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.emit],
+      s.scope,
+      s.parallel,
+      s.loc,
+    )
+  if isinstance(s, ir.IndexTile):
+
+    def _subst_stage(st: ir.TileStage) -> ir.TileStage:
+      return ir.TileStage(
+        st.buf,
+        tuple(se(d) for d in st.shape),
+        st.index,
+        [_subst_legacy_ir_stmt(sub, vm, sm) for sub in st.body],
+        se(st.value),
+        st.scope,
+      )
+
+    new_stages = [_subst_stage(st) for st in s.stages]
+    mt = s.monoidal_tile
+    if mt is not None:
+      mt = ir.MonoidalTilePlan(
+        kind=mt.kind,
+        elt=mt.elt,
+        batch_shape=tuple(se(d) for d in mt.batch_shape),
+        batch_index=mt.batch_index,
+        m_dim=se(mt.m_dim),
+        n_dim=se(mt.n_dim),
+        k_dim=se(mt.k_dim),
+        d_dim=None if mt.d_dim is None else se(mt.d_dim),
+        stages={k: _subst_stage(st) for k, st in mt.stages.items()},
+        score_op=mt.score_op,
+        score_scale=None if mt.score_scale is None else se(mt.score_scale),
+        mask_cond=None if mt.mask_cond is None else se(mt.mask_cond),
+        mask_index_vars=mt.mask_index_vars,
+        mask_buf=mt.mask_buf if mt.mask_buf is None or not isinstance(se(mt.mask_buf), ir.Var) else se(mt.mask_buf),  # type: ignore[arg-type]
+        mask_index=None if mt.mask_index is None else se(mt.mask_index),
+        mask_fill=None if mt.mask_fill is None else se(mt.mask_fill),
+        tile_false_guard=None if mt.tile_false_guard is None else se(mt.tile_false_guard),
+        tile_true_guard=None if mt.tile_true_guard is None else se(mt.tile_true_guard),
+        tile_origin_vars=mt.tile_origin_vars,
+        out_bufs={k: (se(v) if isinstance(se(v), ir.Var) else v) for k, v in mt.out_bufs.items()},  # type: ignore[misc]
+        aux_exprs={k: se(v) for k, v in mt.aux_exprs.items()},
+        split_k=mt.split_k,
+      )
+    return ir.IndexTile(
+      tuple(se(d) for d in s.shape),
+      tuple(se(d) for d in s.tile_shape),
+      s.origin,
+      s.extent,
+      new_stages,
+      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.body],
+      s.scope,
+      s.level,
+      s.parallel,
+      s.loc,
+      s.shared_tile,
+      mt,
+      s.schedule,
+    )
+  if isinstance(s, ir.IndexScatter):
+    new_ups = []
+    for u in s.updates:
+      ub = se(u.buf)
+      new_ups.append(ir.ScatterUpdate(ub if isinstance(ub, ir.Var) else u.buf, se(u.value), u.op, u.fold))
+    return ir.IndexScatter(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.body],
+      se(s.target),
+      se(s.dest_size),
+      new_ups,
+      s.scope,
+      None if s.where is None else se(s.where),
+      s.parallel,
+      s.loc,
+      s.schedule,
+    )
+  if isinstance(s, ir.IndexFilter):
+    return ir.IndexFilter(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.body],
+      se(s.keep),
+      s.out,
+      s.count,
+      s.scope,
+      s.parallel,
+      s.loc,
+    )
+  if isinstance(s, ir.IndexExpand):
+    return ir.IndexExpand(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.count_body],
+      se(s.count),
+      s.emit_index,
+      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.emit_body],
+      [(b, se(v)) for b, v in s.values],
+      s.offsets,
+      s.total,
+      s.count_scope,
+      s.emit_scope,
+      s.parallel,
+      s.loc,
     )
   return s
 
@@ -2644,6 +2781,9 @@ class _JVPBuilder:
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
 
   def _jvp_custom_ad(self, s: ssa.CustomAD, out: list[ssa.Stmt]) -> None:
+    if not any(_is_float_val(o) for o in s.outputs):
+      out.append(s)
+      return
     if s.jvp_rule is not None:
       has_active = False
       for inp in s.inputs:
@@ -4407,6 +4547,10 @@ class _VJPBuilder:
             pb.tensor_contribs.append((tgt, coords, mv))
       elif isinstance(st, ssa.Check):
         continue
+      elif isinstance(st, (ssa.While, ssa.ForRange)) and not any(
+        _is_float_val(v) for sub in walk_ssa_stmts([st]) for v in ssa_stmt_defs(sub)
+      ):
+        continue
       else:
         raise UnsupportedError(f"unsupported local statement in SSA VJP: {type(st).__name__}")
 
@@ -4842,6 +4986,171 @@ class _VJPBuilder:
     out_block.append(ssa.ForRange(rloc, ops.ZERO, cur_len, ops.ONE, rev_body, carries=tuple(rev_carries_spec)))
     return gc_results, go_results
 
+  def _try_vjp_write_only_for_range(
+    self,
+    s: ssa.ForRange,
+    float_carry_idx: list[int],
+    outer_reads: list[ssa.Val],
+    remat_sm: dict[int, ir.Expr],
+    trip_v: ssa.Val,
+  ) -> bool:
+    """1-pass exact reverse-mode AD for ``ForRange`` loops whose carries are purely
+    write-only ``SetItem`` / ``SetSlice`` updates (e.g. ``par.map`` loops).
+
+    Because ``d(SetItem(A, idx, v))/dv = g[idx]`` and ``d(SetItem(A, idx, v))/dA = SetItem(g, idx, 0)``
+    are completely independent of the previous buffer contents ``A``, no forward checkpointing
+    or segment replay is needed — a single reverse pass over ``k = T-1 .. 0`` is exact even
+    for overlapping writes and avoids ``3^depth`` code blowup on nested loops.
+    """
+    if not s.carries or not all(c.iter_arg.is_tensor for c in s.carries):
+      return False
+    iter_uids = {c.iter_arg.uid for c in s.carries}
+    next_uids = {c.next_val.uid for c in s.carries if isinstance(c.next_val, ssa.Val)}
+    if len(next_uids) != len(s.carries):
+      return False
+
+    # Match each carry to a single top-level SetItem / SetSlice updating c.iter_arg -> c.next_val
+    write_stmt_idx: dict[int, int] = {}
+    write_stmts: dict[int, ssa.SetItem | ssa.SetSlice] = {}
+    for k_c, c in enumerate(s.carries):
+      assert isinstance(c.next_val, ssa.Val)
+      found_idx = -1
+      for bi, st in enumerate(s.body):
+        if (
+          isinstance(st, (ssa.SetItem, ssa.SetSlice))
+          and st.result.uid == c.next_val.uid
+          and st.base.uid == c.iter_arg.uid
+        ):
+          found_idx = bi
+          break
+      if found_idx < 0:
+        return False
+      write_stmt_idx[k_c] = found_idx
+      write_stmts[k_c] = s.body[found_idx]  # type: ignore[assignment]
+
+    write_idx_set = set(write_stmt_idx.values())
+    # Verify neither iter_arg nor next_val is read anywhere else in s.body (or in write RHS/coords)
+    forbidden = iter_uids | next_uids
+    for bi, st in enumerate(s.body):
+      if bi in write_idx_set:
+        if isinstance(st, ssa.SetItem):
+          exprs_to_check: list[ir.Expr] = [*st.coords, st.value]
+        else:
+          assert isinstance(st, ssa.SetSlice)
+          exprs_to_check = [*st.starts, *st.stops, *st.steps, st.value]
+        for ex in exprs_to_check:
+          if any(isinstance(n, ssa.Val) and n.uid in forbidden for n in walk_ssa_expr(ex)):
+            return False
+      else:
+        for sub in walk_ssa_stmts([st]):
+          for ex in ssa_stmt_reads(sub):
+            if any(isinstance(n, ssa.Val) and n.uid in forbidden for n in walk_ssa_expr(ex)):
+              return False
+
+    prefix_body = [st for bi, st in enumerate(s.body) if bi not in write_idx_set]
+
+    # Initial carry & outer adjoints
+    g_carry0: list[ssa.Val] = []
+    for k_c in float_carry_idx:
+      c = s.carries[k_c]
+      gc = self.adj.get(c.result.uid)
+      if gc is None:
+        assert isinstance(c.iter_arg.ty, TensorType)
+        gc = _emit_zero_tensor(self.bwd_body, c.iter_arg.ty, f"gz_{c.result.name}")
+      elif not isinstance(gc, ssa.Val):
+        gc = _emit_const(self.bwd_body, _cast_scalar(gc, c.iter_arg.dtype), f"gc_{c.result.name}")
+      g_carry0.append(gc)
+    g_outer0: list[ssa.Val] = []
+    for ov in outer_reads:
+      if ov.is_tensor:
+        g_outer0.append(self._ensure_tensor_adj(ov))
+      else:
+        go = self.adj.get(ov.uid)
+        if go is None:
+          go = _emit_const(self.bwd_body, _zero_const(ov.dtype), f"gzo_{ov.name}")
+        elif not isinstance(go, ssa.Val):
+          go = _emit_const(self.bwd_body, _cast_scalar(go, ov.dtype), f"go_{ov.name}")
+        g_outer0.append(go)
+
+    # Single reverse loop over rk in 0..trip_v (k = trip_v - 1 - rk)
+    rk = ir.Var("for_wo_rk", Int64)
+    rev_body: list[ssa.Stmt] = []
+    k_idx = _emit_const(rev_body, ops.isub(ops.isub(trip_v, ops.ONE), rk), "wo_k")
+    iv_r = ops.iadd(s.start, k_idx if _is_const_val(s.step, 1) else ops.imul(k_idx, s.step))
+    b_vm: dict[int, ir.Expr] = {s.var.uid: iv_r}
+    b_sm: dict[int, ir.Expr] = dict(remat_sm)
+    b_cloned = _clone_ssa_block(prefix_body, b_vm, b_sm, suffix="_wob")
+    for sub in walk_ssa_stmts(b_cloned):
+      for v in ssa_stmt_defs(sub):
+        self.val_by_uid[v.uid] = v
+    rev_body.extend(b_cloned)
+
+    gc_iters = [ssa.Val(f"wogc_i{p}", g.ty) for p, g in enumerate(g_carry0)]
+    go_iters = [ssa.Val(f"wogo_i{p}", g.ty) for p, g in enumerate(g_outer0)]
+
+    saved_bwd = self.bwd_body
+    saved_adj = self.adj
+    try:
+      self.bwd_body = rev_body
+      step_adj: dict[int, ir.Expr] = {}
+      for ov, goi in zip(outer_reads, go_iters):
+        step_adj[ov.uid] = goi
+      self.adj = step_adj
+      gc_nexts: list[ssa.Val] = []
+      for pos_f, f_idx in enumerate(float_carry_idx):
+        ws = write_stmts[f_idx]
+        gci = gc_iters[pos_f]
+        if isinstance(ws, ssa.SetItem):
+          coords_c = tuple(subst_ssa_expr(cx, b_vm, b_sm) for cx in ws.coords)
+          val_c = subst_ssa_expr(ws.value, b_vm, b_sm)
+          g_val = _emit_const(rev_body, TensorGet(gci, coords_c), f"g_{ws.result.name}_el")
+          self._backprop_top_level(val_c, g_val)
+          g_prev = ssa.Val(f"g_{ws.base.name}", gci.ty)
+          rev_body.append(ssa.SetItem(g_prev, gci, coords_c, _zero_const(gci.dtype)))
+          gc_nexts.append(g_prev)
+        else:
+          assert isinstance(ws, ssa.SetSlice)
+          starts_c = tuple(subst_ssa_expr(e, b_vm, b_sm) for e in ws.starts)
+          stops_c = tuple(subst_ssa_expr(e, b_vm, b_sm) for e in ws.stops)
+          steps_c = tuple(subst_ssa_expr(e, b_vm, b_sm) for e in ws.steps)
+          val_c = subst_ssa_expr(ws.value, b_vm, b_sm)
+          assert isinstance(val_c, ssa.Val) and isinstance(val_c.ty, TensorType)
+          g_sl = ssa.Val(f"g_{ws.result.name}_sl", val_c.ty)
+          rev_body.append(ssa.SliceView(g_sl, gci, starts_c, stops_c, steps_c))
+          self._add_tensor_adj(val_c, g_sl)
+          z_sl = _emit_zero_tensor(rev_body, val_c.ty, f"z_{ws.result.name}_sl")
+          g_prev = ssa.Val(f"g_{ws.base.name}", gci.ty)
+          rev_body.append(ssa.SetSlice(g_prev, gci, starts_c, stops_c, steps_c, z_sl))
+          gc_nexts.append(g_prev)
+      for st in reversed(b_cloned):
+        self._vjp_stmt(st)
+      go_nexts = [self.adj.get(ov.uid, goi) for ov, goi in zip(outer_reads, go_iters)]
+    finally:
+      self.bwd_body = saved_bwd
+      self.adj = saved_adj
+
+    rev_carries: list[ssa.LoopCarry] = []
+    gc_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_carry0, gc_iters, gc_nexts)):
+      gf = ssa.Val(f"wogc_f{p}", g0.ty)
+      rev_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      gc_final.append(gf)
+    go_final: list[ssa.Val] = []
+    for p, (g0, gi, gnx) in enumerate(zip(g_outer0, go_iters, go_nexts)):
+      gf = ssa.Val(f"wogo_f{p}", g0.ty)
+      rev_carries.append(ssa.LoopCarry(g0, gi, gnx, gf))
+      go_final.append(gf)
+
+    self.bwd_body.append(ssa.ForRange(rk, ops.ZERO, trip_v, ops.ONE, rev_body, carries=tuple(rev_carries)))
+    for ov, gf in zip(outer_reads, go_final):
+      self.adj[ov.uid] = gf
+    for f_idx, gf in zip(float_carry_idx, gc_final):
+      c = s.carries[f_idx]
+      init_e = self._resolve_expr_remat(c.init)
+      assert isinstance(init_e, ssa.Val)
+      self._add_tensor_adj(init_e, gf)
+    return True
+
   def _vjp_for_range(self, s: ssa.ForRange) -> None:
     """2-level ``O(sqrt(T))`` checkpointed reverse-mode AD for ``ssa.ForRange``."""
     float_carry_idx = [k for k, c in enumerate(s.carries) if _is_float_val(c.iter_arg)]
@@ -4860,6 +5169,9 @@ class _VJPBuilder:
     neg_s = ops.isub(ops.ZERO, s.step)
     t_neg = ops.idiv(ops.iadd(ops.isub(s.start, s.stop), ops.isub(neg_s, ops.ONE)), neg_s)
     trip_v = _emit_const(self.bwd_body, ops.imax(ops.ZERO, ops.select(pos_step, t_pos, t_neg)), "for_T")
+
+    if self._try_vjp_write_only_for_range(s, float_carry_idx, outer_reads, remat_sm, trip_v):
+      return
 
     # Segment length seg_len = max(1, isqrt(T)), n_segs = (T + seg_len - 1) // seg_len
     sqrt_t = ir.Cast(ir.Prim("sqrt", (ir.Cast(trip_v, Float64),), Float64), Int64)
@@ -5320,6 +5632,10 @@ class _VJPBuilder:
     remat_sm = self._resolve_stmt_remat(s)
     for st_in in s.body:
       if isinstance(st_in, (ssa.Map, ssa.Recur, ssa.Expand, ssa.Scatter, ssa.ForRange, ssa.While)):
+        if isinstance(st_in, (ssa.ForRange, ssa.While)) and not any(
+          _is_float_val(v) for sub in walk_ssa_stmts([st_in]) for v in ssa_stmt_defs(sub)
+        ):
+          continue
         raise UnsupportedError(f"SSA VJP does not support nested {type(st_in).__name__} inside ssa.Map")
     has_nested_reduce = any(isinstance(st, ssa.Reduce) for st in s.body)
 
@@ -7826,6 +8142,7 @@ class _VJPBuilder:
 
     vjp_fn._ssa_ad_meta = {
       "mode": "vjp",
+      "n_fwd_stmts": len(fwd_emitted),
       "wrt_indices": list(self.wrt_indices),
       "n_primals": len(cloned_results) if self.return_primals else 0,
       "rematerialized_uids": set(self.remat_set),

@@ -1,16 +1,15 @@
-"""Frontend IR-to-IR Autodiff driver routing public AD APIs through 5-op SSA AD.
+"""Frontend IR-to-IR Autodiff driver routing all public AD APIs through 5-op SSA AD.
 
 Invoked from :mod:`parakeet.lib.adverbs` for ``par.grad``, ``par.value_and_grad``,
-``par.vjp``, ``par.jvp``, and ``par.hvp`` when ``config.ad_engine == "ssa"``.
+``par.vjp``, ``par.jvp``, ``par.hvp``, ``par.jacfwd``, ``par.jacrev``, and
+``par.hessian``.
 
 Pipeline:
   1. Resolve ``argnum`` / ``wrt`` / ``kwargs`` and flatten pytrees
      (``RaggedArray``, ``Record`` / ``__parakeet_ad_fields__``, ``tuple``).
   2. Sub-elaborate the primal cleanly inside ``el.in_block(sub_block, sub_scope)``
-     with ``el.tape = None; el.jvp = None; el.ad_live = 0; el.jvp_live = 0``
-     (zero legacy tape recording!), while ``el._ssa_ad_ctx`` captures
-     ``stop_gradient``, ``checkpoint``, and ``@custom_vjp`` / ``@custom_jvp`` /
-     ``@vjp_for`` / ``@jvp_for`` boundaries.
+     while ``el._ssa_ad_ctx`` captures ``stop_gradient``, ``checkpoint``, and
+     ``@custom_vjp`` / ``@custom_jvp`` / ``@vjp_for`` / ``@jvp_for`` boundaries.
   3. Lift outer captured closures/free variables as read-only parameters.
   4. Run ``loop_lift.lift_loops`` + ``lift_ir_to_ssa(primal_fn)``.
   5. Run ``ssa_vjp`` / ``ssa_jvp`` / ``ssa_hvp`` (with ``verify_ssa`` when
@@ -27,15 +26,15 @@ from typing import Any
 
 from .. import config as _cfg
 from ..errors import TypeInferenceError, UnsupportedError
-from ..ndtypes import BufType, Int64
+from ..ndtypes import BufType, Int64, ScalarType
 from ..ragged import RaggedArray
-from ..syntax import ir
+from ..syntax import ir, ops
 from ..syntax.clone import Cloner
-from ..syntax.ir import ArrayParam, ArrayResult, Const, Expr, Function, Incref, Scope, Stmt, Var
-from ..syntax.ops import ZERO, cast, cmp
+from ..syntax.ir import ArrayParam, ArrayResult, Assign, Const, Expr, Function, Incref, RtCall, Scope, Stmt, Store, Var
+from ..syntax.ops import ZERO, I, cast, cmp, iadd
 from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, Closure, describe
-from ..transforms.ad_builders import flatten_tree, unflatten_tree, zero_like_leaf
+from ..transforms.ad_builders import flatten_tree, unflatten_tree, zero_like_leaf, zero_like_tree
 from ..transforms.derivatives import is_float
 from ..transforms.verify import verify as verify_ir
 from . import ir as ssa
@@ -127,6 +126,8 @@ class _SSAADTraceCtx:
   mode: str  # "vjp" | "jvp" | "hvp"
   subfunctions: list[ir.Function] = field(default_factory=list)
   hooks: dict[int, tuple] = field(default_factory=dict)
+  stmt_blame: dict[int, str] = field(default_factory=dict)
+  blame_override: str | None = None
 
 
 @dataclass
@@ -360,22 +361,55 @@ def _collect_free_vars(
   return free_scalars, free_bufs
 
 
+def _collect_known_arrays(vals: list[Any]) -> dict[int, ArrayVal]:
+  """Map uniquely-viewed outer buffer uids to their ArrayVal (shape/offset/strides)."""
+  known: dict[int, ArrayVal | None] = {}
+  for v in vals:
+    for lf in flatten_tree(v)[0]:
+      if isinstance(lf, ArrayVal) and lf.buf is not None and lf.rank > 0:
+        uid = lf.buf.uid
+        if uid not in known:
+          known[uid] = lf
+        elif known[uid] is not lf:
+          known[uid] = None
+  return {uid: arr for uid, arr in known.items() if arr is not None}
+
+
 def _append_captured_params(
   params: list[Var | ArrayParam],
   param_origs: list[Any],
   free_scalars: list[Var],
   free_bufs: list[Var],
+  known_arrays: dict[int, ArrayVal] | None = None,
 ) -> None:
   """Append captured outer scalar & buffer vars as read-only params of ``primal_fn``."""
+  seen_s = {p.uid for p in params if isinstance(p, Var)}
   for v in free_scalars:
+    if v.uid not in seen_s:
+      seen_s.add(v.uid)
+      params.append(v)
+      param_origs.append(v)
+  extra_scalars: list[Var] = []
+  for bv in free_bufs:
+    orig = known_arrays.get(bv.uid) if known_arrays else None
+    if orig is not None:
+      for e in (orig.offset, *orig.shape, *orig.strides):
+        for n in ir.walk_expr(e):
+          if isinstance(n, Var) and n.uid not in seen_s:
+            seen_s.add(n.uid)
+            extra_scalars.append(n)
+      ap = ArrayParam(bv, orig.offset, orig.shape, orig.strides, writes=False, disjoint=False)
+      params.append(ap)
+      param_origs.append(orig)
+    else:
+      off0 = Const(0, Int64)
+      len_v = Var(f"{bv.name}_caplen", Int64)
+      ap = ArrayParam(bv, off0, (len_v,), None, writes=False, disjoint=False)
+      params.append(ap)
+      param_origs.append(("cap_buf", bv, len_v))
+  for v in extra_scalars:
     params.append(v)
     param_origs.append(v)
-  for bv in free_bufs:
-    off0 = Const(0, Int64)
-    len_v = Var(f"{bv.name}_caplen", Int64)
-    ap = ArrayParam(bv, off0, (len_v,), None, writes=False, disjoint=False)
-    params.append(ap)
-    param_origs.append(("cap_buf", bv, len_v))
 
 
 # ---------------------------------------------------------------------------
@@ -462,7 +496,9 @@ def _bind_param_subst(subst: dict[int, Expr], ad_param: Var | ArrayParam, actual
         subst[sv.uid] = st_e
 
 
-def _inline_ad_fn(el, ad_ir_fn: Function, param_actuals: list[Any]) -> list[Any]:
+def _inline_ad_fn(
+  el, ad_ir_fn: Function, param_actuals: list[Any], *, split_idx_out: list[int] | None = None
+) -> list[Any]:
   """Inline ``ad_ir_fn`` into ``el.block`` using ``Cloner``, preserving buffer ownership."""
   if len(ad_ir_fn.params) != len(param_actuals):
     raise _SSAAdFallback(f"AD param count mismatch: {len(ad_ir_fn.params)} vs {len(param_actuals)}")
@@ -480,9 +516,13 @@ def _inline_ad_fn(el, ad_ir_fn: Function, param_actuals: list[Any]) -> list[Any]
     stripped += 1
 
   cloner = Cloner(subst, home=el.scope)
+  cloner.scopes[id(ad_ir_fn.scope)] = el.scope
+  base_len = len(el.block)
   cloned_body = cloner.block(body_to_inline)
 
   el.block.extend(cloned_body)
+  if split_idx_out is not None and (ad_split := getattr(ad_ir_fn, "_vjp_split_idx", None)) is not None:
+    split_idx_out.append(base_len + ad_split)
   # Transfer owned heap buffers cleanly to el.scope.owned
   owned_uids = {v.uid for v in el.scope.owned}
   for ov in ad_ir_fn.scope.owned:
@@ -521,19 +561,37 @@ def _lift_and_check_ssa(primal_fn: Function) -> ssa.Function:
       pass
   ssa_fn = lift_ir_to_ssa(primal_fn, allow_euclidean=True, lift_control_flow=True)
 
-  def _check_no_legacy(block: list[ssa.Stmt]) -> None:
+  stmt_blame: dict[int, str] = getattr(primal_fn.scope, "_ssa_stmt_blame", {})
+  legacy_stmts: list[ir.Stmt] = []
+  has_callsub = False
+
+  def _collect_legacy(block: list[ssa.Stmt]) -> None:
+    nonlocal has_callsub
     for st in block:
       if isinstance(st, ssa.CustomAD):
         # CustomAD.primal_body is opaque to AD (differentiated via s.vjp_rule / s.jvp_rule)
         continue
       if isinstance(st, ssa.LegacyStmt):
-        raise _SSAAdFallback(f"unlifted {type(st.stmt).__name__}")
+        legacy_stmts.append(st.stmt)
       if isinstance(st, ssa.CallSub):
-        raise _SSAAdFallback("unlifted CallSub")
+        has_callsub = True
       for sub in ssa.ssa_sub_blocks(st):
-        _check_no_legacy(sub)
+        _collect_legacy(sub)
 
-  _check_no_legacy(ssa_fn.body)
+  _collect_legacy(ssa_fn.body)
+  if legacy_stmts:
+    for lst in legacy_stmts:
+      for sub in ir.walk_stmts([lst]):
+        if isinstance(sub, (ir.Break, ir.Continue)):
+          raise UnsupportedError("cannot differentiate a loop with break/continue")
+    if stmt_blame:
+      for lst in legacy_stmts:
+        for sub in ir.walk_stmts([lst]):
+          if (bname := stmt_blame.get(id(sub))) is not None:
+            raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
+    raise _SSAAdFallback(f"unlifted {type(legacy_stmts[0]).__name__}")
+  if has_callsub:
+    raise _SSAAdFallback("unlifted CallSub")
   if _cfg.config.verify:
     verify_ssa(ssa_fn, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
   ssa_fn = pre_ad_simplify_ssa(ssa_fn)
@@ -885,13 +943,7 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
     b_scope = Scope("custom_vjp_bwd")
     b_subfuncs: list[ir.Function] = []
     b_hooks: dict[int, tuple] = {}
-    saved_tape, saved_jvp = el.tape, el.jvp
-    saved_adl, saved_jvpl = el.ad_live, el.jvp_live
     saved_ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
-    el.tape = None
-    el.jvp = None
-    el.ad_live = 0
-    el.jvp_live = 0
     el._ssa_ad_ctx = None
     try:
       with el.restored(saved_el_ctx):
@@ -934,10 +986,6 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
                   b_ir_results.append(ds)
                 inp_ssa_cursor += 1
     finally:
-      el.tape = saved_tape
-      el.jvp = saved_jvp
-      el.ad_live = saved_adl
-      el.jvp_live = saved_jvpl
       el._ssa_ad_ctx = saved_ssa_ctx
 
     # Capture any free vars referenced inside bwd (e.g. closure captures)
@@ -1157,13 +1205,7 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
     j_scope = Scope("custom_jvp_rule")
     j_subfuncs: list[ir.Function] = []
     j_hooks: dict[int, tuple] = {}
-    saved_tape, saved_jvp = el.tape, el.jvp
-    saved_adl, saved_jvpl = el.ad_live, el.jvp_live
     saved_ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
-    el.tape = None
-    el.jvp = None
-    el.ad_live = 0
-    el.jvp_live = 0
     el._ssa_ad_ctx = None
     try:
       with el.restored(saved_el_ctx):
@@ -1209,10 +1251,6 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
               out_pairs_idx.append((stmt_out_pos, p_idx, t_idx))
               stmt_out_pos += 1
     finally:
-      el.tape = saved_tape
-      el.jvp = saved_jvp
-      el.ad_live = saved_adl
-      el.jvp_live = saved_jvpl
       el._ssa_ad_ctx = saved_ssa_ctx
 
     free_s, free_b = _collect_free_vars(j_block, j_ir_results, j_subfuncs, j_params)
@@ -1226,34 +1264,101 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
       f"cjvp_r_{stmt.name}", j_params, j_block, j_ir_results, j_scope, loc=el.loc(), subfunctions=j_subfuncs
     )
     j_ir_fn._ssa_ad_hooks = j_hooks
-    j_ssa_fn = _normalize_ssa_for_ad(_lift_and_check_ssa(j_ir_fn))
+    j_raw_ssa = lift_ir_to_ssa(j_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    j_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(j_raw_ssa.body))
 
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    for jp, act in zip(j_ssa_fn.params, j_ssa_actuals):
-      if isinstance(jp, ssa.Val):
-        if isinstance(act, ssa.Val):
-          sm[jp.uid] = act
+    if j_has_legacy:
+      pre_bridges: list[ssa.Stmt] = []
+      entry_buf_uids: set[int] = set()
+      for ir_p, act in zip(j_ir_fn.params, j_ssa_actuals):
+        if isinstance(ir_p, ArrayParam):
+          entry_buf_uids.add(ir_p.buf.uid)
+          pt = j_raw_ssa.param_tensors.get(ir_p.buf.uid)
+          if pt is not None and isinstance(act, ssa.Val):
+            sm[pt.uid] = act
+          if isinstance(act, ssa.Val):
+            pre_bridges.append(ssa.BridgeToBuf(act, ir_p.buf, define_buf=True))
+        elif isinstance(ir_p, Var):
+          vm[ir_p.uid] = act  # type: ignore[assignment]
+      raw_body_filtered = [
+        st for st in j_raw_ssa.body if not (isinstance(st, ssa.BridgeFromBuf) and st.buf.uid in entry_buf_uids)
+      ]
+      spliced = _clone_ssa_block(raw_body_filtered, vm, sm, suffix="_cjr")
+      buf_latest: dict[int, ssa.Val] = {}
+      for st in spliced:
+        if isinstance(st, ssa.BridgeToBuf):
+          buf_latest[st.buf.uid] = st.tensor
+        elif isinstance(st, ssa.BridgeFromBuf):
+          buf_latest[st.buf.uid] = st.result
+      for orig_uid, mapped in sm.items():
+        if isinstance(mapped, ssa.Val):
+          ir_v = j_raw_ssa.val_to_ir_var.get(orig_uid)
+          if ir_v is not None and isinstance(ir_v.type, BufType):
+            buf_latest.setdefault(ir_v.uid, mapped)
+      spliced_results: list[ir.Expr] = []
+      for r in j_raw_ssa.results:
+        if isinstance(r, ArrayResult):
+          if isinstance(r.buf, ssa.Val):
+            spliced_results.append(subst_ssa_expr(r.buf, vm, sm))
+          elif isinstance(r.buf, Var) and r.buf.uid in buf_latest:
+            spliced_results.append(buf_latest[r.buf.uid])
+          else:
+            assert isinstance(r.buf, Var)
+            r_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r.shape)
+            rv = ssa.Val(f"{r.buf.name}_out", TensorType(r.elt, r_shp))
+            spliced.append(ssa.BridgeFromBuf(rv, r.buf, offset=subst_ssa_expr(r.offset, vm, sm), writable=False))
+            spliced_results.append(rv)
         else:
-          sm[jp.uid] = _emit_const(out_block, act, f"cj_{jp.name}")
-      elif isinstance(jp, ir.Var):
-        vm[jp.uid] = act  # type: ignore[assignment]
-    spliced = _clone_ssa_block(j_ssa_fn.body, vm, sm, suffix="_cjr")
-    spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in j_ssa_fn.results]
+          spliced_results.append(subst_ssa_expr(r, vm, sm))
+      wrap_outs_list: list[ssa.Val] = [None] * len(spliced_results)  # type: ignore[list-item]
+      for out_pos, p_idx, t_idx in out_pairs_idx:
+        orig_o = stmt.outputs[out_pos]
+        wrap_outs_list[p_idx] = orig_o
+        if t_idx is not None:
+          do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
+          wrap_outs_list[t_idx] = do
+          jvp_builder.tang_ssa[orig_o.uid] = do
+      out_block.append(
+        ssa.CustomAD(
+          name=f"{stmt.name}_jvp",
+          inputs=tuple(a for a in j_ssa_actuals if isinstance(a, ir.Expr)),
+          outputs=tuple(wrap_outs_list),
+          primal_body=[*pre_bridges, *spliced],
+          primal_yields=tuple(spliced_results),
+          residuals=(),
+          residual_yields=(),
+          vjp_rule=None,
+          jvp_rule=None,
+        )
+      )
+    else:
+      j_ssa_fn = pre_ad_simplify_ssa(_normalize_ssa_for_ad(j_raw_ssa))
+      for jp, act in zip(j_ssa_fn.params, j_ssa_actuals):
+        if isinstance(jp, ssa.Val):
+          if isinstance(act, ssa.Val):
+            sm[jp.uid] = act
+          else:
+            sm[jp.uid] = _emit_const(out_block, act, f"cj_{jp.name}")
+        elif isinstance(jp, ir.Var):
+          vm[jp.uid] = act  # type: ignore[assignment]
+      spliced = _clone_ssa_block(j_ssa_fn.body, vm, sm, suffix="_cjr")
+      spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in j_ssa_fn.results]
 
-    # Bind stmt.outputs to spliced primals via Checkpoint (so original ssa.Val uids remain defined!)
-    ck_results: list[ssa.Val] = []
-    ck_yields: list[ssa.Val | ir.Expr] = []
-    for out_pos, p_idx, t_idx in out_pairs_idx:
-      orig_o = stmt.outputs[out_pos]
-      ck_results.append(orig_o)
-      ck_yields.append(spliced_results[p_idx])
-      if t_idx is not None:
-        do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
-        ck_results.append(do)
-        ck_yields.append(spliced_results[t_idx])
-        jvp_builder.tang_ssa[orig_o.uid] = do
-    out_block.append(ssa.Checkpoint(spliced, tuple(ck_results), tuple(ck_yields)))
+      # Bind stmt.outputs to spliced primals via Checkpoint (so original ssa.Val uids remain defined!)
+      ck_results: list[ssa.Val] = []
+      ck_yields: list[ssa.Val | ir.Expr] = []
+      for out_pos, p_idx, t_idx in out_pairs_idx:
+        orig_o = stmt.outputs[out_pos]
+        ck_results.append(orig_o)
+        ck_yields.append(spliced_results[p_idx])
+        if t_idx is not None:
+          do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
+          ck_results.append(do)
+          ck_yields.append(spliced_results[t_idx])
+          jvp_builder.tang_ssa[orig_o.uid] = do
+      out_block.append(ssa.Checkpoint(spliced, tuple(ck_results), tuple(ck_yields)))
 
   sub_idx = len(ctx.subfunctions)
   ctx.subfunctions.append(sub_fn)
@@ -1267,6 +1372,489 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
   )
   el.emit(ir.CallSub(sub_idx, tuple(call_args), tuple(out_call_vars)))
   return outer_out
+
+
+def trace_builtin_custom_ad(
+  el,
+  name: str,
+  inputs: list[Any],
+  primal_fn,
+  vjp_fn=None,
+  jvp_fn=None,
+):
+  """Elaborate a builtin kernel op as an SSA ``CustomAD`` hook (zero legacy Tape/JVP needed).
+
+  - When ``vjp_fn is None`` and ``jvp_fn is None`` (discrete/non-differentiable ops such as
+    ``argsort``, ``topk_indices``, ``filter_pairs``), ``primal_fn(*bound_inputs)`` returns
+    ``raw_out`` directly and SSA AD treats its non-float outputs as zero-derivative constants.
+  - When ``vjp_fn is not None``, ``primal_fn(*bound_inputs)`` returns ``(raw_out, residuals)``
+    and ``vjp_fn(el, residuals, g_out)`` returns a tuple of input cotangents (one per item in
+    ``inputs``, or ``None`` for non-differentiable / unused inputs).
+  - When ``jvp_fn is not None``, ``jvp_fn(el, bound_inputs, tangents)`` returns ``(primal_out, tangent_out)``.
+  """
+  ctx: _SSAADTraceCtx = el._ssa_ad_ctx
+  sub_params: list[Var | ArrayParam] = []
+  call_args: list[Expr] = []
+  bound_inputs = [_pack_callsub_args(el, a, sub_params, call_args) for a in inputs]
+  arg_leaves_per_arg = [flatten_tree(a) for a in inputs]
+  sub_block: list[Stmt] = []
+  sub_scope = Scope(f"builtin_{name}")
+  param_buf_uids = {p.buf.uid for p in sub_params if isinstance(p, ArrayParam)}
+  saved_el_ctx = el.capture()
+
+  el._ssa_ad_ctx = None
+  try:
+    with el.in_block(sub_block, sub_scope):
+      res_pair = primal_fn(*bound_inputs)
+  finally:
+    el._ssa_ad_ctx = ctx
+
+  with el.in_block(sub_block, sub_scope):
+    if vjp_fn is not None:
+      raw_out, raw_res = res_pair
+    else:
+      raw_out, raw_res = res_pair, None
+    sub_def_uids = {v.uid for st in ir.walk_stmts(sub_block) for v in ir.stmt_defs(st)}
+    exported_dims: dict[int, Var] = {}
+    dim_results: list[Expr | ArrayResult] = []
+    dim_call_vars: list[Var] = []
+    out_results, out_call_vars, outer_out = _pack_callsub_outputs(
+      el, raw_out, param_buf_uids, sub_def_uids, exported_dims, dim_results, dim_call_vars
+    )
+    out_leaves, out_spec = flatten_tree(outer_out)
+    n_outputs = len(out_call_vars)
+    if raw_res is not None:
+      res_results, res_call_vars, outer_res = _pack_callsub_outputs(
+        el, raw_res, param_buf_uids, sub_def_uids, exported_dims, dim_results, dim_call_vars
+      )
+      res_leaves, res_spec = flatten_tree(outer_res)
+      n_residuals = len(res_call_vars)
+    else:
+      res_results, res_call_vars, res_leaves, res_spec, n_residuals = [], [], [], None, 0
+
+  all_sub_results = [*out_results, *res_results, *dim_results]
+  all_call_outs = [*out_call_vars, *res_call_vars, *dim_call_vars]
+  n_residuals_total = n_residuals + len(dim_call_vars)
+  _capture_sub_free_vars(sub_block, all_sub_results, sub_params, call_args)
+  sub_fn = Function(f"bad_{name}", sub_params, sub_block, all_sub_results, sub_scope, loc=el.loc())
+
+  def _ssa_vjp_rule(vjp_builder, stmt: ssa.CustomAD) -> None:
+    assert vjp_fn is not None
+    bwd_params: list[Var | ArrayParam] = []
+    bwd_ssa_actuals: list[ssa.Val | ir.Expr] = []
+
+    g_leaves: list[Any] = []
+    out_val_pos = 0
+    for ol in out_leaves:
+      if isinstance(ol, (ArrayVal, Expr)):
+        o_ssa = stmt.outputs[out_val_pos]
+        out_val_pos += 1
+        adj_o = vjp_builder.adj.get(o_ssa.uid)
+        if o_ssa.is_tensor:
+          assert isinstance(o_ssa.ty, TensorType)
+          if adj_o is None:
+            adj_o = _emit_zero_tensor(vjp_builder.bwd_body, o_ssa.ty, f"gz_{o_ssa.name}")
+          av, ap = _make_ssa_array_val_from_val(o_ssa, f"g_{o_ssa.name}")
+          bwd_params.append(ap)
+          bwd_ssa_actuals.append(adj_o)
+          g_leaves.append(av)
+        else:
+          gv = Var(f"g_{o_ssa.name}", o_ssa.dtype)
+          bwd_params.append(gv)
+          bwd_ssa_actuals.append(adj_o if adj_o is not None else _zero_const(o_ssa.dtype))
+          g_leaves.append(gv)
+      else:
+        g_leaves.append(ol)
+    g_tree = unflatten_tree(g_leaves, out_spec)
+
+    res_tree: Any = None
+    if res_spec is not None:
+      r_leaves: list[Any] = []
+      res_val_pos = 0
+      for rl in res_leaves:
+        if isinstance(rl, (ArrayVal, Expr)):
+          r_ssa = stmt.residuals[res_val_pos]
+          res_val_pos += 1
+          if r_ssa.is_tensor:
+            av, ap = _make_ssa_array_val_from_val(r_ssa, f"res_{r_ssa.name}")
+            bwd_params.append(ap)
+            bwd_ssa_actuals.append(r_ssa)
+            r_leaves.append(av)
+          else:
+            rv = Var(f"res_{r_ssa.name}", r_ssa.dtype)
+            bwd_params.append(rv)
+            bwd_ssa_actuals.append(r_ssa)
+            r_leaves.append(rv)
+        else:
+          r_leaves.append(rl)
+      res_tree = unflatten_tree(r_leaves, res_spec)
+
+    b_block: list[Stmt] = []
+    b_scope = Scope(f"bad_bwd_{name}")
+    b_param_bufs = {p.buf.uid for p in bwd_params if isinstance(p, ArrayParam)}
+    b_ir_results: list[Expr | ArrayResult] = []
+    b_out_to_inp: list[tuple[int, int]] = []
+    b_subfuncs: list[Function] = []
+    b_hooks: dict[int, tuple] = {}
+    saved_ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+    el._ssa_ad_ctx = None
+    try:
+      with el.restored(saved_el_ctx):
+        with el.in_block(b_block, b_scope):
+          ct_tuple = vjp_fn(el, res_tree, g_tree)
+          if not isinstance(ct_tuple, tuple):
+            ct_tuple = (ct_tuple,)
+          inp_cursor = 0
+          for arg_i, (a_leaves, _a_spec) in enumerate(arg_leaves_per_arg):
+            ct_arg = ct_tuple[arg_i] if arg_i < len(ct_tuple) else None
+            ct_leaves = flatten_tree(ct_arg)[0] if ct_arg is not None else [None] * len(a_leaves)
+            for al, cl in zip(a_leaves, ct_leaves):
+              if not _is_packed_callsub_leaf(al):
+                continue
+              cur_inp_idx = inp_cursor
+              inp_cursor += 1
+              if cl is None:
+                continue
+              if isinstance(al, ArrayVal) and al.elt.kind == "f":
+                ca = el.cast_array(el.as_array(cl), al.elt)
+                if ca.buf is None or not ca.contig or ca.buf.uid in b_param_bufs:
+                  ca = el.materialize(ca, "bad_ct")
+                b_out_to_inp.append((len(b_ir_results), cur_inp_idx))
+                b_ir_results.append(ArrayResult(ca.buf, ca.offset, ca.shape, ca.strides, ca.elt))
+              elif isinstance(al, Expr) and is_float(al):
+                ce = cast(el.as_scalar(cl, f"{name} cotangent"), al.type.strong)
+                b_out_to_inp.append((len(b_ir_results), cur_inp_idx))
+                b_ir_results.append(ce)
+    finally:
+      el._ssa_ad_ctx = saved_ssa_ctx
+
+    free_s, free_b = _collect_free_vars(b_block, b_ir_results, b_subfuncs, bwd_params)
+    if free_b:
+      raise _SSAAdFallback(f"builtin_custom_ad '{name}' backward captured an outer buffer directly")
+    for fv in free_s:
+      bwd_params.append(fv)
+      bwd_ssa_actuals.append(fv)
+
+    bwd_ir_fn = Function(
+      f"bad_bwd_{name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
+    )
+    bwd_ir_fn._ssa_ad_hooks = b_hooks
+    bwd_raw_ssa = lift_ir_to_ssa(bwd_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
+
+    vm: dict[int, ir.Expr] = {}
+    sm: dict[int, ir.Expr] = {}
+    if bwd_has_legacy:
+      pre_bridges: list[ssa.Stmt] = []
+      entry_buf_uids: set[int] = set()
+      for ir_p, act in zip(bwd_ir_fn.params, bwd_ssa_actuals):
+        if isinstance(ir_p, ArrayParam):
+          entry_buf_uids.add(ir_p.buf.uid)
+          pt = bwd_raw_ssa.param_tensors.get(ir_p.buf.uid)
+          if pt is not None and isinstance(act, ssa.Val):
+            sm[pt.uid] = act
+          if isinstance(act, ssa.Val):
+            pre_bridges.append(ssa.BridgeToBuf(act, ir_p.buf, define_buf=True))
+        elif isinstance(ir_p, Var):
+          vm[ir_p.uid] = act  # type: ignore[assignment]
+      raw_body_filtered = [
+        st for st in bwd_raw_ssa.body if not (isinstance(st, ssa.BridgeFromBuf) and st.buf.uid in entry_buf_uids)
+      ]
+      spliced = _clone_ssa_block(raw_body_filtered, vm, sm, suffix="_bbw")
+      buf_latest: dict[int, ssa.Val] = {}
+      for st in spliced:
+        if isinstance(st, ssa.BridgeToBuf):
+          buf_latest[st.buf.uid] = st.tensor
+        elif isinstance(st, ssa.BridgeFromBuf):
+          buf_latest[st.buf.uid] = st.result
+      for orig_uid, mapped in sm.items():
+        if isinstance(mapped, ssa.Val):
+          ir_v = bwd_raw_ssa.val_to_ir_var.get(orig_uid)
+          if ir_v is not None and isinstance(ir_v.type, BufType):
+            buf_latest.setdefault(ir_v.uid, mapped)
+      spliced_results: list[ir.Expr] = []
+      for r in bwd_raw_ssa.results:
+        if isinstance(r, ArrayResult):
+          if isinstance(r.buf, ssa.Val):
+            spliced_results.append(subst_ssa_expr(r.buf, vm, sm))
+          elif isinstance(r.buf, Var) and r.buf.uid in buf_latest:
+            spliced_results.append(buf_latest[r.buf.uid])
+          else:
+            assert isinstance(r.buf, Var)
+            r_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r.shape)
+            rv = ssa.Val(f"{r.buf.name}_out", TensorType(r.elt, r_shp))
+            spliced.append(ssa.BridgeFromBuf(rv, r.buf, offset=subst_ssa_expr(r.offset, vm, sm), writable=False))
+            spliced_results.append(rv)
+        else:
+          spliced_results.append(subst_ssa_expr(r, vm, sm))
+      wrap_outs_list: list[ssa.Val] = []
+      for k, (r_spliced, r_ir) in enumerate(zip(spliced_results, b_ir_results)):
+        if isinstance(r_ir, ArrayResult):
+          true_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r_ir.shape)
+          wrap_outs_list.append(ssa.Val(f"bbw_{k}", TensorType(r_ir.elt, true_shp)))
+        else:
+          ty_k = r_spliced.ty if isinstance(r_spliced, ssa.Val) else r_spliced.type.strong
+          wrap_outs_list.append(ssa.Val(f"bbw_{k}", ty_k))
+      wrap_outs = tuple(wrap_outs_list)
+      vjp_builder.bwd_body.append(
+        ssa.CustomAD(
+          name=f"{name}_bwd",
+          inputs=tuple(a for a in bwd_ssa_actuals if isinstance(a, ir.Expr)),
+          outputs=wrap_outs,
+          primal_body=[*pre_bridges, *spliced],
+          primal_yields=tuple(spliced_results),
+          residuals=(),
+          residual_yields=(),
+          vjp_rule=None,
+          jvp_rule=None,
+        )
+      )
+      for v in wrap_outs:
+        vjp_builder.val_by_uid[v.uid] = v
+      spliced_results = list(wrap_outs)
+    else:
+      bwd_ssa_fn = pre_ad_simplify_ssa(_normalize_ssa_for_ad(bwd_raw_ssa))
+      for bp, act in zip(bwd_ssa_fn.params, bwd_ssa_actuals):
+        if isinstance(bp, ssa.Val):
+          if isinstance(act, ssa.Val):
+            sm[bp.uid] = act
+          else:
+            sm[bp.uid] = _emit_const(vjp_builder.bwd_body, act, f"bb_{bp.name}")
+        elif isinstance(bp, ir.Var):
+          vm[bp.uid] = act  # type: ignore[assignment]
+      spliced = _clone_ssa_block(bwd_ssa_fn.body, vm, sm, suffix="_bbw")
+      vjp_builder.bwd_body.extend(spliced)
+      for st in walk_ssa_stmts(spliced):
+        for v in ssa.ssa_stmt_defs(st):
+          vjp_builder.val_by_uid[v.uid] = v
+      spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in bwd_ssa_fn.results]
+
+    for b_res_idx, inp_idx in b_out_to_inp:
+      ct_val = spliced_results[b_res_idx]
+      inp_expr = stmt.inputs[inp_idx]
+      if isinstance(inp_expr, ssa.Val) and inp_expr.is_tensor:
+        assert isinstance(ct_val, ssa.Val) and ct_val.is_tensor
+        vjp_builder._add_tensor_adj(inp_expr, ct_val)
+      elif isinstance(inp_expr, ssa.Val):
+        vjp_builder._add_scalar_adj(inp_expr, ct_val)
+      elif isinstance(inp_expr, ir.Expr):
+        vjp_builder._backprop_top_level(inp_expr, ct_val)
+
+  def _ssa_jvp_rule(jvp_builder, stmt: ssa.CustomAD, out_block: list[ssa.Stmt]) -> None:
+    assert jvp_fn is not None
+    j_params: list[Var | ArrayParam] = []
+    j_ssa_actuals: list[ssa.Val | ir.Expr] = []
+    prim_trees: list[Any] = []
+    tang_trees: list[Any] = []
+    inp_cursor = 0
+    for a_leaves, a_spec in arg_leaves_per_arg:
+      p_ls: list[Any] = []
+      t_ls: list[Any] = []
+      for al in a_leaves:
+        if _is_packed_callsub_leaf(al):
+          inp_e = stmt.inputs[inp_cursor]
+          inp_cursor += 1
+          if isinstance(al, ArrayVal):
+            assert isinstance(inp_e, ssa.Val) and inp_e.is_tensor
+            av, ap = _make_ssa_array_val_from_val(inp_e, f"jp_{inp_e.name}")
+            j_params.append(ap)
+            j_ssa_actuals.append(inp_e)
+            p_ls.append(av)
+            if al.elt.kind == "f":
+              dt = jvp_builder.tang_ssa.get(inp_e.uid)
+              if dt is None:
+                assert isinstance(inp_e.ty, TensorType)
+                dt = _emit_zero_tensor(out_block, inp_e.ty, f"jtz_{inp_e.name}")
+              tav, tap = _make_ssa_array_val_from_val(dt, f"jt_{inp_e.name}")
+              j_params.append(tap)
+              j_ssa_actuals.append(dt)
+              t_ls.append(tav)
+            else:
+              t_ls.append(av)
+          elif isinstance(al, Expr):
+            pv = Var(f"jp_{al.name}" if isinstance(al, Var) else "jp_s", al.type.strong)
+            j_params.append(pv)
+            j_ssa_actuals.append(inp_e)
+            p_ls.append(pv)
+            if is_float(al):
+              dt = jvp_builder._push_expr(inp_e, out_block)
+              tv = Var(f"jt_{pv.name}", al.type.strong)
+              j_params.append(tv)
+              j_ssa_actuals.append(dt if dt is not None else _zero_const(al.type.strong))
+              t_ls.append(tv)
+            else:
+              t_ls.append(pv)
+        else:
+          p_ls.append(al)
+          t_ls.append(al)
+      prim_trees.append(unflatten_tree(p_ls, a_spec))
+      tang_trees.append(unflatten_tree(t_ls, a_spec))
+
+    j_block: list[Stmt] = []
+    j_scope = Scope(f"bad_jvp_{name}")
+    j_param_bufs = {p.buf.uid for p in j_params if isinstance(p, ArrayParam)}
+    j_ir_results: list[Expr | ArrayResult] = []
+    out_pairs_idx: list[tuple[int, int, int | None]] = []
+    j_subfuncs: list[Function] = []
+    saved_ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+    el._ssa_ad_ctx = None
+    try:
+      with el.restored(saved_el_ctx):
+        with el.in_block(j_block, j_scope):
+          p_out, t_out = jvp_fn(el, prim_trees, tang_trees)
+          p_out_leaves = flatten_tree(p_out)[0]
+          t_out_leaves = flatten_tree(t_out)[0]
+          stmt_out_pos = 0
+          for ol, pl, tl in zip(out_leaves, p_out_leaves, t_out_leaves):
+            if isinstance(ol, ArrayVal):
+              pa = el.cast_array(el.as_array(pl), ol.elt)
+              if pa.buf is None or not pa.contig or pa.buf.uid in j_param_bufs:
+                pa = el.materialize(pa, "bjvp_p")
+              p_idx = len(j_ir_results)
+              j_ir_results.append(ArrayResult(pa.buf, pa.offset, pa.shape, pa.strides, pa.elt))
+              t_idx: int | None = None
+              if ol.elt.kind == "f":
+                ta = el.cast_array(el.as_array(tl), ol.elt)
+                if ta.buf is None or not ta.contig or ta.buf.uid in j_param_bufs:
+                  ta = el.materialize(ta, "bjvp_t")
+                t_idx = len(j_ir_results)
+                j_ir_results.append(ArrayResult(ta.buf, ta.offset, ta.shape, ta.strides, ta.elt))
+              out_pairs_idx.append((stmt_out_pos, p_idx, t_idx))
+              stmt_out_pos += 1
+            elif isinstance(ol, Expr):
+              pe = cast(el.as_scalar(pl, f"{name} jvp primal"), ol.type.strong)
+              p_idx = len(j_ir_results)
+              j_ir_results.append(pe)
+              t_idx = None
+              if is_float(ol):
+                te = cast(el.as_scalar(tl, f"{name} jvp tangent"), ol.type.strong)
+                t_idx = len(j_ir_results)
+                j_ir_results.append(te)
+              out_pairs_idx.append((stmt_out_pos, p_idx, t_idx))
+              stmt_out_pos += 1
+    finally:
+      el._ssa_ad_ctx = saved_ssa_ctx
+
+    free_s, free_b = _collect_free_vars(j_block, j_ir_results, j_subfuncs, j_params)
+    if free_b:
+      raise _SSAAdFallback(f"builtin_custom_ad '{name}' jvp captured an outer buffer directly")
+    for fv in free_s:
+      j_params.append(fv)
+      j_ssa_actuals.append(fv)
+
+    j_ir_fn = Function(
+      f"bad_jvp_{name}", j_params, j_block, j_ir_results, j_scope, loc=el.loc(), subfunctions=j_subfuncs
+    )
+    j_raw_ssa = lift_ir_to_ssa(j_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    j_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(j_raw_ssa.body))
+    vm: dict[int, ir.Expr] = {}
+    sm: dict[int, ir.Expr] = {}
+    if j_has_legacy:
+      pre_bridges_j: list[ssa.Stmt] = []
+      entry_buf_uids_j: set[int] = set()
+      for ir_p, act in zip(j_ir_fn.params, j_ssa_actuals):
+        if isinstance(ir_p, ArrayParam):
+          entry_buf_uids_j.add(ir_p.buf.uid)
+          pt = j_raw_ssa.param_tensors.get(ir_p.buf.uid)
+          if pt is not None and isinstance(act, ssa.Val):
+            sm[pt.uid] = act
+          if isinstance(act, ssa.Val):
+            pre_bridges_j.append(ssa.BridgeToBuf(act, ir_p.buf, define_buf=True))
+        elif isinstance(ir_p, Var):
+          vm[ir_p.uid] = act  # type: ignore[assignment]
+      raw_body_j = [
+        st for st in j_raw_ssa.body if not (isinstance(st, ssa.BridgeFromBuf) and st.buf.uid in entry_buf_uids_j)
+      ]
+      spliced = _clone_ssa_block(raw_body_j, vm, sm, suffix="_bjr")
+      buf_latest_j: dict[int, ssa.Val] = {}
+      for st in spliced:
+        if isinstance(st, ssa.BridgeToBuf):
+          buf_latest_j[st.buf.uid] = st.tensor
+        elif isinstance(st, ssa.BridgeFromBuf):
+          buf_latest_j[st.buf.uid] = st.result
+      for orig_uid, mapped in sm.items():
+        if isinstance(mapped, ssa.Val):
+          ir_v = j_raw_ssa.val_to_ir_var.get(orig_uid)
+          if ir_v is not None and isinstance(ir_v.type, BufType):
+            buf_latest_j.setdefault(ir_v.uid, mapped)
+      spliced_results = []
+      for r in j_raw_ssa.results:
+        if isinstance(r, ArrayResult):
+          if isinstance(r.buf, ssa.Val):
+            spliced_results.append(subst_ssa_expr(r.buf, vm, sm))
+          elif isinstance(r.buf, Var) and r.buf.uid in buf_latest_j:
+            spliced_results.append(buf_latest_j[r.buf.uid])
+          else:
+            assert isinstance(r.buf, Var)
+            r_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r.shape)
+            rv = ssa.Val(f"{r.buf.name}_out", TensorType(r.elt, r_shp))
+            spliced.append(ssa.BridgeFromBuf(rv, r.buf, offset=subst_ssa_expr(r.offset, vm, sm), writable=False))
+            spliced_results.append(rv)
+        else:
+          spliced_results.append(subst_ssa_expr(r, vm, sm))
+      wrap_outs_j: list[ssa.Val] = [None] * len(spliced_results)  # type: ignore[list-item]
+      for out_pos, p_idx, t_idx in out_pairs_idx:
+        orig_o = stmt.outputs[out_pos]
+        wrap_outs_j[p_idx] = orig_o
+        if t_idx is not None:
+          do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
+          wrap_outs_j[t_idx] = do
+          jvp_builder.tang_ssa[orig_o.uid] = do
+      out_block.append(
+        ssa.CustomAD(
+          name=f"{name}_jvp",
+          inputs=tuple(a for a in j_ssa_actuals if isinstance(a, ir.Expr)),
+          outputs=tuple(wrap_outs_j),
+          primal_body=[*pre_bridges_j, *spliced],
+          primal_yields=tuple(spliced_results),
+          residuals=(),
+          residual_yields=(),
+          vjp_rule=None,
+          jvp_rule=None,
+        )
+      )
+    else:
+      j_ssa_fn = pre_ad_simplify_ssa(_normalize_ssa_for_ad(j_raw_ssa))
+      for jp, act in zip(j_ssa_fn.params, j_ssa_actuals):
+        if isinstance(jp, ssa.Val):
+          if isinstance(act, ssa.Val):
+            sm[jp.uid] = act
+          else:
+            sm[jp.uid] = _emit_const(out_block, act, f"bj_{jp.name}")
+        elif isinstance(jp, ir.Var):
+          vm[jp.uid] = act  # type: ignore[assignment]
+      spliced = _clone_ssa_block(j_ssa_fn.body, vm, sm, suffix="_bjr")
+      spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in j_ssa_fn.results]
+      ck_results: list[ssa.Val] = []
+      ck_yields: list[ssa.Val | ir.Expr] = []
+      for out_pos, p_idx, t_idx in out_pairs_idx:
+        orig_o = stmt.outputs[out_pos]
+        ck_results.append(orig_o)
+        ck_yields.append(spliced_results[p_idx])
+        if t_idx is not None:
+          do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
+          ck_results.append(do)
+          ck_yields.append(spliced_results[t_idx])
+          jvp_builder.tang_ssa[orig_o.uid] = do
+      out_block.append(ssa.Checkpoint(spliced, tuple(ck_results), tuple(ck_yields)))
+
+  sub_idx = len(ctx.subfunctions)
+  ctx.subfunctions.append(sub_fn)
+  ctx.hooks[sub_idx] = (
+    "custom_ad",
+    name,
+    n_outputs,
+    n_residuals_total,
+    _ssa_vjp_rule if vjp_fn is not None else None,
+    _ssa_jvp_rule if jvp_fn is not None else None,
+  )
+  el.emit(ir.CallSub(sub_idx, tuple(call_args), tuple(all_call_outs)))
+  return outer_out
+
+
+def trace_non_diff_call(el, name: str, inputs: list[Any], fn):
+  """Elaborate a discrete/non-differentiable builtin op (zero VJP/JVP) as an opaque ``CustomAD``."""
+  return trace_builtin_custom_ad(el, name, inputs, fn)
 
 
 # ---------------------------------------------------------------------------
@@ -1304,27 +1892,15 @@ def _sub_elaborate_primal(
   hooks: dict[int, tuple] = {}
   ctx = _SSAADTraceCtx(mode=mode, subfunctions=subfunctions, hooks=hooks)
 
-  saved_tape = el.tape
-  saved_jvp = el.jvp
-  saved_ad_live = el.ad_live
-  saved_jvp_live = el.jvp_live
   saved_ctx = getattr(el, "_ssa_ad_ctx", None)
-
-  el.tape = None
-  el.jvp = None
-  el.ad_live = 0
-  el.jvp_live = 0
   el._ssa_ad_ctx = ctx
   try:
     with el.in_block(sub_block, sub_scope):
       raw_out = call_cb()
   finally:
-    el.tape = saved_tape
-    el.jvp = saved_jvp
-    el.ad_live = saved_ad_live
-    el.jvp_live = saved_jvp_live
     el._ssa_ad_ctx = saved_ctx
   _check_no_input_buffer_mutation(el, sub_block, primal_params or [], param_origs or [], all_in_vals or [])
+  sub_scope._ssa_stmt_blame = ctx.stmt_blame
   return raw_out, sub_block, sub_scope, subfunctions, hooks
 
 
@@ -1499,23 +2075,8 @@ def _check_no_input_buffer_mutation(
 # ---------------------------------------------------------------------------
 
 
-def _use_ssa_engine(el) -> bool:
-  return getattr(el.options, "ad_engine", _cfg.config.ad_engine) == "ssa"
-
-
 def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, what: str):
   """SSA-AD driver for ``par.grad`` and ``par.value_and_grad``."""
-  from ..transforms import autodiff as legacy_ad
-
-  if not _use_ssa_engine(el):
-    ad_stats.record_legacy()
-    return legacy_ad.differentiate(el, f, argnum, args, kwargs, with_value, what)
-
-  # If an outer legacy tape or legacy JVP is live, delegate to legacy so they stay coherent
-  if el.tape is not None or el.jvp is not None:
-    ad_stats.record_fallback("nested_inside_legacy_ad")
-    return legacy_ad.differentiate(el, f, argnum, args, kwargs, with_value, what)
-
   targets, single = _resolve_targets(el, f, argnum, args, kwargs, what)
   bound_in_args = [el.bindable(a, "arg") for a in args]
   bound_in_kwargs = {k: el.bindable(v, k) for k, v in kwargs.items()}
@@ -1557,7 +2118,13 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
   try:
     ir_results: list[Expr | ArrayResult] = [raw_out]
     free_s, free_b = _collect_free_vars(sub_block, ir_results, subfunctions, primal_params)
-    _append_captured_params(primal_params, param_origs, free_s, free_b)
+    _append_captured_params(
+      primal_params,
+      param_origs,
+      free_s,
+      free_b,
+      known_arrays=_collect_known_arrays([*bound_in_args, *bound_in_kwargs.values()]),
+    )
 
     primal_fn = Function(
       getattr(f, "name", getattr(f, "__name__", "grad_primal")),
@@ -1589,9 +2156,8 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
 
     cot_seed = Const(1.0, raw_out.type.strong)
     inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed])
-  except (_SSAAdFallback, UnsupportedError) as exc:
-    ad_stats.record_fallback(str(exc))
-    return legacy_ad.differentiate(el, f, argnum, args, kwargs, with_value, what)
+  except _SSAAdFallback as exc:
+    raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
   ad_stats.record_ssa()
   if with_value:
@@ -1609,16 +2175,6 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
 
 def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
   """SSA-AD driver for ``par.vjp``."""
-  from ..transforms import jvp as legacy_jvp
-
-  if not _use_ssa_engine(el):
-    ad_stats.record_legacy()
-    return legacy_jvp.vjp_apply(el, fn, primals, cotangent, what)
-
-  if el.tape is not None or el.jvp is not None:
-    ad_stats.record_fallback("nested_inside_legacy_ad")
-    return legacy_jvp.vjp_apply(el, fn, primals, cotangent, what)
-
   p_tuple = primals if isinstance(primals, tuple) else (primals,)
   args = [el.bindable(a, "arg") for a in p_tuple]
   ct = el.bindable(cotangent, "cotangent")
@@ -1673,7 +2229,13 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
 
   try:
     free_s, free_b = _collect_free_vars(sub_block, ir_results, subfunctions, primal_params)
-    _append_captured_params(primal_params, param_origs, free_s, free_b)
+    _append_captured_params(
+      primal_params,
+      param_origs,
+      free_s,
+      free_b,
+      known_arrays=_collect_known_arrays(args),
+    )
 
     primal_fn = Function(
       getattr(fn, "name", getattr(fn, "__name__", "vjp_primal")),
@@ -1697,9 +2259,8 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *cot_actuals])
-  except (_SSAAdFallback, UnsupportedError) as exc:
-    ad_stats.record_fallback(str(exc))
-    return legacy_jvp.vjp_apply(el, fn, primals, cotangent, what)
+  except _SSAAdFallback as exc:
+    raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
   ad_stats.record_ssa()
   n_ir_outs = len(ir_results)
@@ -1756,16 +2317,6 @@ def _extract_tangent_actuals(
 
 def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
   """SSA-AD driver for ``par.jvp``."""
-  from ..transforms import jvp as legacy_jvp
-
-  if not _use_ssa_engine(el):
-    ad_stats.record_legacy()
-    return legacy_jvp.jvp_call(el, fn, primals, tangents, what)
-
-  if el.tape is not None or el.jvp is not None:
-    ad_stats.record_fallback("nested_inside_legacy_ad")
-    return legacy_jvp.jvp_call(el, fn, primals, tangents, what)
-
   p_tuple = primals if isinstance(primals, tuple) else (primals,)
   t_tuple = tangents if isinstance(tangents, tuple) else (tangents,)
   if len(p_tuple) != len(t_tuple):
@@ -1802,7 +2353,13 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
 
   try:
     free_s, free_b = _collect_free_vars(sub_block, ir_results, subfunctions, primal_params)
-    _append_captured_params(primal_params, param_origs, free_s, free_b)
+    _append_captured_params(
+      primal_params,
+      param_origs,
+      free_s,
+      free_b,
+      known_arrays=_collect_known_arrays(p_bound_in),
+    )
 
     primal_fn = Function(
       getattr(fn, "name", getattr(fn, "__name__", "jvp_primal")),
@@ -1827,9 +2384,8 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
 
     tang_actuals = [tang_by_idx[idx] for idx in wrt_indices]
     inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *tang_actuals])
-  except (_SSAAdFallback, UnsupportedError) as exc:
-    ad_stats.record_fallback(str(exc))
-    return legacy_jvp.jvp_call(el, fn, primals, tangents, what)
+  except _SSAAdFallback as exc:
+    raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
   ad_stats.record_ssa()
   n_ir_outs = len(ir_results)
@@ -1852,16 +2408,6 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
 
 def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
   """SSA-AD driver for ``par.hvp`` (forward-over-reverse ``ssa_hvp``)."""
-  from ..transforms import jvp as legacy_jvp
-
-  if not _use_ssa_engine(el):
-    ad_stats.record_legacy()
-    return legacy_jvp.hvp_call(el, fn, primals, tangents, argnum=argnum, what=what)
-
-  if el.tape is not None or el.jvp is not None:
-    ad_stats.record_fallback("nested_inside_legacy_ad")
-    return legacy_jvp.hvp_call(el, fn, primals, tangents, argnum=argnum, what=what)
-
   single_input = not isinstance(primals, tuple)
   p_tuple = (primals,) if single_input else primals
   t_tuple = (tangents,) if single_input else tangents
@@ -1920,7 +2466,13 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
   try:
     ir_results: list[Expr | ArrayResult] = [raw_out]
     free_s, free_b = _collect_free_vars(sub_block, ir_results, subfunctions, primal_params)
-    _append_captured_params(primal_params, param_origs, free_s, free_b)
+    _append_captured_params(
+      primal_params,
+      param_origs,
+      free_s,
+      free_b,
+      known_arrays=_collect_known_arrays(p_bound_in),
+    )
 
     primal_fn = Function(
       getattr(fn, "name", getattr(fn, "__name__", "hvp_primal")),
@@ -1953,9 +2505,8 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
     cot_seed = Const(1.0, raw_out.type.strong)
     tang_actuals = [tang_by_idx[idx] for idx in all_jvp_indices]
     inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed, *tang_actuals])
-  except (_SSAAdFallback, UnsupportedError) as exc:
-    ad_stats.record_fallback(str(exc))
-    return legacy_jvp.hvp_call(el, fn, primals, tangents, argnum=argnum, what=what)
+  except _SSAAdFallback as exc:
+    raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
   ad_stats.record_ssa()
   n_wrt = len(vjp_wrt_indices)
@@ -1965,14 +2516,220 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
   return ordered_hvps[0] if single_wrt else tuple(ordered_hvps)
 
 
+# ---------------------------------------------------------------------------
+# Public AD primitives: stop_gradient, custom_vjp, custom_jvp, checkpoint,
+# jacfwd, jacrev, hessian
+# ---------------------------------------------------------------------------
+
+
+def stop_gradient_val(el, v):
+  """Zero-copy gradient barrier: detach ``v`` from active SSA AD."""
+  if getattr(el, "_ssa_ad_ctx", None) is None:
+    return v
+  if isinstance(v, RaggedArray):
+    return RaggedArray(stop_gradient_val(el, v.values), v.offsets)
+  if record := record_type(v):
+    return record.build(stop_gradient_val(el, record.values(v)))
+  if isinstance(v, tuple):
+    return tuple(stop_gradient_val(el, x) for x in v)
+  if isinstance(v, Expr):
+    if not is_float(v):
+      return v
+    sg = Var("sg", v.type.strong)
+    el.block.append(Assign(sg, RtCall("__pk_stop_grad", (cast(v, sg.type),), sg.type, pure=True)))
+    return sg
+  if isinstance(v, ArrayVal):
+    if v.elt.kind != "f":
+      return v
+    c = el.as_concrete(v)
+    sg_buf = Var("sg", c.buf.type)
+    el.block.append(Assign(sg_buf, RtCall("__pk_stop_grad_buf", (c.buf,), c.buf.type, pure=True)))
+    return ArrayVal(c.elt, c.shape, buf=sg_buf, offset=c.offset, strides=c.strides, contig=c.contig)
+  return v
+
+
+def custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
+  """Elaborate a custom VJP call (either ``(fwd, bwd)`` pair or closure-style pullback)."""
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+  if ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"):
+    return trace_custom_vjp_call(el, fn, fwd, bwd, args, kwargs)
+  return el.call(fn, args, kwargs)
+
+
+def custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_args: bool = False):
+  """Staged dispatch for custom forward-mode JVP rules."""
+  ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+  if ssa_ctx is not None and ssa_ctx.mode == "jvp" and jvp_rule is not None:
+    return trace_custom_jvp_call(el, fn, jvp_rule, args, kwargs, flat_args=flat_args)
+  return el.call(fn, args, kwargs)
+
+
+def checkpoint_call(el, fn, args: list, kwargs: dict):
+  """Rematerialize ``fn(*args, **kwargs)`` during reverse-mode AD."""
+  if getattr(el, "_ssa_ad_ctx", None) is not None:
+    return trace_checkpoint_call(el, fn, args, kwargs)
+  return el.call(fn, args, kwargs)
+
+
+def _basis_vector(el, shape: tuple[Expr, ...], elt: ScalarType, flat_idx: Expr) -> ArrayVal:
+  """Delayed 1-hot basis array of ``shape`` with ``1.0`` at flat index ``flat_idx``."""
+  if not shape:
+    return el.delayed(elt, (), lambda _: Const(1.0, elt), cost=1)
+  strides: list[Expr] = [Const(1, I)] * len(shape)
+  for k in range(len(shape) - 2, -1, -1):
+    strides[k] = el.tmp(ops.imul(strides[k + 1], shape[k + 1]), "bs")
+
+  def at(idx):
+    flat: Expr = ZERO
+    for iv, st in zip(idx, strides):
+      flat = iadd(flat, ops.imul(iv, st))
+    return ops.select(cmp("eq", flat, flat_idx), Const(1.0, elt), Const(0.0, elt))
+
+  return el.delayed(elt, shape, at, cost=2)
+
+
+def _jacobian_leaf_info(el, x, what: str):
+  if isinstance(x, Expr) and is_float(x):
+    return (), x.type.strong, Const(1, I), True
+  if isinstance(x, ArrayVal) and x.elt.kind == "f":
+    return x.shape, x.elt, el.tmp(ops.iprod(x.shape), "n_in"), False
+  raise el.error(TypeInferenceError, f"{what} expects a floating-point scalar or array argument, got {describe(x)}")
+
+
+def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
+  """Forward-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  if kwargs:
+    raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
+  k = el.static_int(argnum, f"argnum for {what}")
+  if not 0 <= k < len(args):
+    raise el.error(TypeInferenceError, f"{what}: invalid argnum {k} for {len(args)} arguments")
+  args = [el.bindable(a, "arg") for a in args]
+  x = args[k]
+  in_shape, in_elt, n_in, x_is_scalar = _jacobian_leaf_info(el, x, what)
+
+  zero_tangs = tuple(zero_like_tree(el, a) for a in args)
+  if x_is_scalar:
+    tangs = list(zero_tangs)
+    tangs[k] = Const(1.0, in_elt)
+    _, dout = jvp_call(el, fn, tuple(args), tuple(tangs), what)
+    return dout
+
+  with el.trial():
+    tangs0 = list(zero_tangs)
+    tangs0[k] = el.materialize(_basis_vector(el, in_shape, in_elt, ZERO), "e0")
+    _, sample = jvp_call(el, fn, tuple(args), tuple(tangs0), what)
+
+  if isinstance(sample, Expr) and is_float(sample):
+    out_shape, out_elt, out_is_scalar = (), sample.type.strong, True
+  elif isinstance(sample, ArrayVal) and sample.elt.kind == "f":
+    out_shape, out_elt, out_is_scalar = sample.shape, sample.elt, False
+  else:
+    raise el.error(TypeInferenceError, f"{what} expects a float scalar or array output, got {describe(sample)}")
+
+  jac_flat = el.alloc_array(out_elt, (*out_shape, n_in), zero=False, label="jacfwd")
+
+  def col_body(j: Expr) -> None:
+    tangs = list(zero_tangs)
+    tangs[k] = el.materialize(_basis_vector(el, in_shape, in_elt, j), "ej")
+    _, col = jvp_call(el, fn, tuple(args), tuple(tangs), what)
+    if out_is_scalar:
+      el.emit(Store(jac_flat.buf, j, cast(col, out_elt)))
+    else:
+      dest_slice = el.getitem(jac_flat, (*(slice(None),) * len(out_shape), j))
+      el.store_array(dest_slice, el.cast_array(col, out_elt))
+
+  el.for_range(ZERO, n_in, col_body, name="j")
+  el.record_store(jac_flat)
+  return el.reshape(jac_flat, (*out_shape, *in_shape), checked=False)
+
+
+def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
+  """Reverse-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  if kwargs:
+    raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
+  k = el.static_int(argnum, f"argnum for {what}")
+  if not 0 <= k < len(args):
+    raise el.error(TypeInferenceError, f"{what}: invalid argnum {k} for {len(args)} arguments")
+  args = [el.bindable(a, "arg") for a in args]
+  x = args[k]
+  in_shape, in_elt, _, x_is_scalar = _jacobian_leaf_info(el, x, what)
+
+  with el.trial():
+    sample = el.call(fn, list(args), {})
+  if isinstance(sample, Expr) and is_float(sample):
+    out_shape, out_elt, n_out, out_is_scalar = (), sample.type.strong, Const(1, I), True
+  elif isinstance(sample, ArrayVal) and sample.elt.kind == "f":
+    out_shape, out_elt, n_out, out_is_scalar = sample.shape, sample.elt, el.tmp(ops.iprod(sample.shape), "n_out"), False
+  else:
+    raise el.error(TypeInferenceError, f"{what} expects a float scalar or array output, got {describe(sample)}")
+
+  if out_is_scalar:
+    _, grads = vjp_apply(el, fn, tuple(args), Const(1.0, out_elt), what)
+    return grads[k]
+
+  jac_flat = el.alloc_array(in_elt, (n_out, *in_shape), zero=False, label="jacrev")
+
+  def row_body(i: Expr) -> None:
+    ct = el.materialize(_basis_vector(el, out_shape, out_elt, i), "ei")
+    _, grads = vjp_apply(el, fn, tuple(args), ct, what)
+    gk = grads[k]
+    if x_is_scalar:
+      el.emit(Store(jac_flat.buf, i, cast(gk, in_elt)))
+    else:
+      dest_slice = el.getitem(jac_flat, (i, *(slice(None),) * len(in_shape)))
+      el.store_array(dest_slice, el.cast_array(gk, in_elt))
+
+  el.for_range(ZERO, n_out, row_body, name="i")
+  el.record_store(jac_flat)
+  return el.reshape(jac_flat, (*out_shape, *in_shape), checked=False)
+
+
+def hessian_call(el, fn, argnum, args: list, kwargs: dict, what: str = "hessian"):
+  """Exact Hessian matrix/tensor via forward-over-reverse ``jacfwd(grad(fn))``."""
+  if kwargs:
+    raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
+  k = el.static_int(argnum, f"argnum for {what}")
+  if not 0 <= k < len(args):
+    raise el.error(TypeInferenceError, f"{what}: invalid argnum {k} for {len(args)} arguments")
+  args = [el.bindable(a, "arg") for a in args]
+  x = args[k]
+  in_shape, in_elt, n_in, x_is_scalar = _jacobian_leaf_info(el, x, what)
+  zero_tangs = tuple(zero_like_tree(el, a) for a in args)
+
+  if x_is_scalar:
+    tangs = list(zero_tangs)
+    tangs[k] = Const(1.0, in_elt)
+    return hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
+
+  hess_flat = el.alloc_array(in_elt, (*in_shape, n_in), zero=False, label="hess")
+
+  def col_body(j: Expr) -> None:
+    tangs = list(zero_tangs)
+    tangs[k] = el.materialize(_basis_vector(el, in_shape, in_elt, j), "ej")
+    hv = hvp_call(el, fn, tuple(args), tuple(tangs), argnum=k, what=what)
+    dest_slice = el.getitem(hess_flat, (*(slice(None),) * len(in_shape), j))
+    el.store_array(dest_slice, el.cast_array(hv, in_elt))
+
+  el.for_range(ZERO, n_in, col_body, name="j")
+  el.record_store(hess_flat)
+  return el.reshape(hess_flat, (*in_shape, *in_shape), checked=False)
+
+
 __all__ = [
   "ADStats",
   "ad_stats",
+  "checkpoint_call",
+  "custom_jvp_call",
+  "custom_vjp_call",
   "differentiate",
   "get_ad_stats",
+  "hessian_call",
   "hvp_call",
+  "jacfwd_call",
+  "jacrev_call",
   "jvp_call",
   "reset_ad_stats",
+  "stop_gradient_val",
   "trace_checkpoint_call",
   "trace_custom_jvp_call",
   "trace_custom_vjp_call",
