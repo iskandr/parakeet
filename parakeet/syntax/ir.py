@@ -831,10 +831,16 @@ class Function:
   order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)  # relied-upon (leaf_idx, axis, DimInfo) guards
   subfunctions: list[Function] = field(default_factory=list)
+  disjoint_var_params: set[int] = field(
+    default_factory=set
+  )  # BufType Var.uids proven disjoint across all CallSub sites
 
   @property
   def disjoint_params(self):
-    return {p.buf.uid for p in self.params if isinstance(p, ArrayParam) and p.disjoint}
+    res = {p.buf.uid for p in self.params if isinstance(p, ArrayParam) and p.disjoint}
+    if self.disjoint_var_params:
+      res |= self.disjoint_var_params
+    return res
 
 
 # --------------------------------------------------------------------------

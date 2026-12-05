@@ -992,8 +992,9 @@ class Elaborator(ArrayMixin):
       shape_vars = tuple(Var(f"{name}_n{k}", I) for k in range(rank))
       self.nonneg.update(v.uid for v in shape_vars)
       self.nonneg.add(off.uid)
-      raw_shape = self.leaf_shapes.get(leaf) if (source == "arg" and self.options.shape_specialization) else None
-      if raw_shape is not None:
+      raw_shape = self.leaf_shapes.get(leaf) if source == "arg" else None
+      spec_shape = raw_shape if self.options.shape_specialization else None
+      if spec_shape is not None:
         from ..shape_lattice import classify_dim
       shape: list[Expr] = []
       for k, (v, one) in enumerate(zip(shape_vars, ones)):
@@ -1006,7 +1007,8 @@ class Elaborator(ArrayMixin):
           self.param_origin[v.uid] = (source, (leaf, k))
           if raw_shape is not None and k < len(raw_shape):
             self.dim_samples[v.uid] = int(raw_shape[k])
-            self.dim_facts[v.uid] = (leaf, k, classify_dim(int(raw_shape[k])))
+            if spec_shape is not None:
+              self.dim_facts[v.uid] = (leaf, k, classify_dim(int(raw_shape[k])))
           shape.append(v)
       lkind = layout if isinstance(layout, str) else layout[0]
       is_c = lkind == "C" or (lkind == "P" and layout[1] == tuple(range(rank)))

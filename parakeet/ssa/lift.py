@@ -111,6 +111,9 @@ def _stmt_reads_or_writes_bufs(s: ir.Stmt) -> tuple[set[int], set[int]]:
       writes.add(sub.var.uid)
     elif isinstance(sub, ir.Assign) and isinstance(sub.var.type, BufType):
       writes.add(sub.var.uid)
+      for n in ir.walk_expr(sub.value):
+        if isinstance(n, ir.Var) and isinstance(n.type, BufType):
+          reads.add(n.uid)
     elif isinstance(sub, ir.CallSub):
       for a in sub.args:
         for n in ir.walk_expr(a):
@@ -186,9 +189,15 @@ class _BufState:
 
 
 class _Lifter:
-  def __init__(self, fn: ir.Function) -> None:
+  def __init__(self, fn: ir.Function, *, allow_euclidean: bool = False, lift_control_flow: bool = False) -> None:
     self.fn = fn
+    self.allow_euclidean = allow_euclidean
+    self.lift_control_flow = lift_control_flow
     self.def_counts, self.single_assigns, self.top_only_assigns = _count_var_defs(fn)
+    # Seed derived parameter definitions propagated by block outlining (e.g. `dim = B * T`)
+    # so size/shape comparisons inside outlined subfunctions match un-outlined IR!
+    for p_uid, p_expr in (getattr(fn, "_param_defs", None) or {}).items():
+      self.single_assigns.setdefault(p_uid, p_expr)
     self.buf_states: dict[int, _BufState] = {}
     self._dirty_bufs: set[int] = set()
     self.var_to_ssa: dict[int, ssa.Val] = {}
@@ -200,6 +209,7 @@ class _Lifter:
     self.claimed_ir_vars: set[int] = set()
     self.ad_hooks: dict[int, tuple] = dict(getattr(fn, "_ssa_ad_hooks", {}) or {})
     self._ssa_counter = 0
+    self._inner_ssa_defs: set[int] = set()
 
     for p in fn.params:
       if isinstance(p, ir.ArrayParam):
@@ -300,7 +310,7 @@ class _Lifter:
 
   def _emit_scalar_const(self, var: ir.Var, val: ir.Expr, out: list[ssa.Stmt]) -> ssa.Val:
     """Bind scalar ``ir.Var`` to a fresh ``ssa.Val`` via ``ssa.Const``."""
-    sv = self._fresh_ssa(var.name, var.type.strong)
+    sv = self._fresh_ssa(var.name, var.type)
     self.var_to_ssa[var.uid] = sv
     self.var_by_uid[var.uid] = var
     ir_hint = None
@@ -572,7 +582,7 @@ class _Lifter:
     st: _BufState,
     loop_vars: set[int] | None = None,
     *,
-    allow_euclidean: bool = True,
+    allow_euclidean: bool | None = None,
   ) -> tuple[ir.Expr, ...] | None:
     """Decompose flat buffer index ``idx_expr`` into N-D coordinates for ``st``, or ``None``."""
     rank = len(st.shape)
@@ -646,7 +656,8 @@ class _Lifter:
       return tuple(coords)  # type: ignore[arg-type]
 
     # General fallback for contiguous row-major N-D buffers (reshapes, negative strides, slices, flat views)
-    if allow_euclidean and self._has_row_major_strides(st):
+    use_euc = self.allow_euclidean if allow_euclidean is None else allow_euclidean
+    if use_euc and self._has_row_major_strides(st):
       euc: list[ir.Expr] = []
       cur: ir.Expr = self._sum_terms(rem)
       for ax in range(rank - 1):
@@ -751,6 +762,11 @@ class _Lifter:
               start_e = a0
             elif type(a0) is ir.Var and a0.uid == idx_v.uid and not _expr_uses_var(a1, {idx_v.uid}):  # type: ignore[union-attr]
               start_e = a1
+            if start_e is not None and (
+              _expr_uses_var(start_e, loop_vars or set())
+              or any(isinstance(n, ssa.Val) and n.uid in self._inner_ssa_defs for n in walk_ssa_expr(start_e))
+            ):
+              start_e = None
             if start_e is not None:
               cache_key = (st.current_val.uid, ir.fmt_expr(start_e))
               if slice_cache is not None and cache_key in slice_cache:
@@ -832,6 +848,7 @@ class _Lifter:
     if st is None:
       return
     if st.alias_of is not None and not st.has_backing_alloc and not st.dirty_ssa:
+      self._sync_buf(st.alias_of.uid, out)
       out.append(ssa.LegacyStmt(ir.Assign(st.buf_var, st.alias_of)))
       st.has_backing_alloc = True
       return
@@ -1594,9 +1611,10 @@ class _Lifter:
             loop_indices=loop_indices,
             slice_cache=slice_cache,
           )
-          sv = self._fresh_ssa(s.var.name, s.var.type.strong)
+          sv = self._fresh_ssa(s.var.name, s.var.type)
           self.var_to_ssa[s.var.uid] = sv
           self.var_by_uid[s.var.uid] = s.var
+          self._inner_ssa_defs.add(sv.uid)
           out.append(ssa.StopGrad(sv, arg))
           idx += 1
           continue
@@ -1613,7 +1631,8 @@ class _Lifter:
           and s.var.uid not in loop_mutated_vars
           and not _expr_has_impure_rtcall(s.value)
         ):
-          self._emit_scalar_const(s.var, val, out)
+          sv = self._emit_scalar_const(s.var, val, out)
+          self._inner_ssa_defs.add(sv.uid)
         else:
           out.append(ssa.LegacyStmt(ir.Assign(s.var, val)))
       elif isinstance(s, ir.If):
@@ -1626,8 +1645,19 @@ class _Lifter:
           slice_cache=slice_cache,
         )
         if lifted_if is not None:
+          for p in lifted_if.phis:
+            self._inner_ssa_defs.add(p.result.uid)
           out.append(lifted_if)
         else:
+          # Bridge any scalar var written inside the legacy If from SSA back to raw ir.Var BEFORE
+          # lifting the If so both the If itself and subsequent reads see a properly defined ir.Var.
+          seen_bridge: set[int] = set()
+          for sub_if in ir.walk_stmts([*s.then, *s.orelse]):
+            if isinstance(sub_if, ir.Assign) and not isinstance(sub_if.var.type, BufType):
+              uid = sub_if.var.uid
+              if uid not in seen_bridge and uid in self.var_to_ssa:
+                seen_bridge.add(uid)
+                out.append(ssa.LegacyStmt(ir.Assign(sub_if.var, self.var_to_ssa.pop(uid))))
           out.append(ssa.LegacyStmt(self._lift_legacy_stmt_exprs(s, loop_vars=loop_vars)))
       elif isinstance(s, ir.Check):
         cond = self._lift_expr(
@@ -1717,8 +1747,13 @@ class _Lifter:
       if tv is orig and ev is orig:
         continue
       if tv is None or ev is None:
-        # Variable defined only in one branch; safe if unused outside, otherwise fallback
-        continue
+        if self.def_counts.get(uid, 0) <= 1:
+          # Pure branch-local temporary (never defined outside this single branch): no Phi needed.
+          continue
+        # Variable defined in a prior LegacyStmt and updated only in one branch:
+        # cannot form a sound SSA Phi without tracking the legacy def, so bail out safely.
+        self._restore_state(snap)
+        return None
       if tv.dtype is not ev.dtype:
         self._restore_state(snap)
         return None
@@ -1955,7 +1990,9 @@ class _Lifter:
         self._sync_aliasing_params(dest_uid, out)
       return True
 
-    # Case B: Affine slice update into `st` -> `ssa.Map` + `ssa.SetSlice`
+    # Case B: Affine slice update into `st` -> `ssa.Map` + `ssa.SetSlice` (positive steps, AD control-flow lifting)
+    if not self.lift_control_flow:
+      return False
     raw_coords = self._decompose_coords(last_st.index, st, loop_vars=lvars, allow_euclidean=False)
     if raw_coords is None or len(raw_coords) != len(st.shape):
       return False
@@ -1994,6 +2031,9 @@ class _Lifter:
         rhs_shape.append(ops.ONE)
         rhs_indices.append(ir.Var("sl_d", Int64))
       else:
+        if not (isinstance(l_step, ir.Const) and int(l_step.value) > 0):
+          self._restore_state(snap)
+          return False
         dim_e = lifted_shape[pos]
         starts.append(l_start)
         stops.append(ops.iadd(l_start, dim_e if _is_const(l_step, 1) else ops.imul(dim_e, l_step)))
@@ -2984,23 +3024,22 @@ class _Lifter:
         i += 1
         continue
 
-      # 11b. Structured ir.If -> ssa.If with scalar & tensor Phis
-      if isinstance(s, ir.If):
-        if self._try_lift_if(s, out):
-          i += 1
-          continue
+      # 11b-11d. Structured control-flow lifting (If / ForRange / While) — enabled for SSA AD
+      if self.lift_control_flow:
+        if isinstance(s, ir.If):
+          if self._try_lift_if(s, out):
+            i += 1
+            continue
 
-      # 11c. Structured ir.ForRange -> ssa.ForRange with LoopCarries
-      if isinstance(s, ir.ForRange):
-        if self._try_lift_for_range(s, out):
-          i += 1
-          continue
+        if isinstance(s, ir.ForRange):
+          if self._try_lift_for_range(s, out):
+            i += 1
+            continue
 
-      # 11d. Structured ir.While -> ssa.While with cond & LoopCarries
-      if isinstance(s, ir.While):
-        if self._try_lift_while(s, out):
-          i += 1
-          continue
+        if isinstance(s, ir.While):
+          if self._try_lift_while(s, out):
+            i += 1
+            continue
 
       # 12. StopGrad markers, buffer-alias Assign, and pure scalar Assign -> ssa.StopGrad / ssa.Const
       if isinstance(s, ir.Assign):
@@ -3044,7 +3083,12 @@ class _Lifter:
         if isinstance(s.value, ir.Var) and s.value.uid == s.var.uid:
           i += 1
           continue
-        if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in self.buf_states:
+        if (
+          self.lift_control_flow
+          and isinstance(s.var.type, BufType)
+          and isinstance(s.value, ir.Var)
+          and s.value.uid in self.buf_states
+        ):
           src_st = self.buf_states[s.value.uid]
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
@@ -3093,7 +3137,11 @@ class _Lifter:
           self.single_assigns[s.var.uid] = val
           i += 1
           continue
-        if not isinstance(s.var.type, BufType) and not _expr_has_impure_rtcall(s.value):
+        if (
+          not isinstance(s.var.type, BufType)
+          and (self.lift_control_flow or self.def_counts.get(s.var.uid, 0) == 1 or s.var.uid in self.top_only_assigns)
+          and not _expr_has_impure_rtcall(s.value)
+        ):
           val = self._lift_expr(s.value)
           self._sync_for_expr(val, out)
           self._emit_scalar_const(s.var, val, out)
@@ -3283,9 +3331,9 @@ class _Lifter:
     return ssa_fn
 
 
-def lift_ir_to_ssa(fn: ir.Function) -> ssa.Function:
+def lift_ir_to_ssa(fn: ir.Function, *, allow_euclidean: bool = False, lift_control_flow: bool = False) -> ssa.Function:
   """Lift an ``ir.Function`` into a verified 5-op :class:`~parakeet.ssa.ir.Function`."""
-  return _Lifter(fn).run()
+  return _Lifter(fn, allow_euclidean=allow_euclidean, lift_control_flow=lift_control_flow).run()
 
 
 __all__ = ["lift_ir_to_ssa"]

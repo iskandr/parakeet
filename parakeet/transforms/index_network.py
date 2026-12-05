@@ -248,7 +248,10 @@ def _plan(fn, factors, dimensions, outputs, original, *, ordered=False, widths=(
       observed.append(int(extent.value))
       sources.append(int(extent.value))
     elif isinstance(extent, ir.Var) and extent.uid in fn.dim_samples and extent.uid in fn.dim_facts:
-      leaf, axis, _ = fn.dim_facts[extent.uid]
+      entry = fn.dim_facts[extent.uid]
+      if len(entry) != 3:
+        return None
+      leaf, axis, _ = entry
       sources.append((leaf, axis))
       observed.append(fn.dim_samples[extent.uid])
     else:

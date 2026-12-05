@@ -1640,6 +1640,206 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
   return True
 
 
+def _lower_cpu_blas_cce_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
+  """Lower a CPU ``cce_bwd`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
+  chunked ``@gemm`` / ``@gemm_acc`` calls (``BM x BN`` scratch tile, <= 8 MiB) paired with
+  parallel SIMD probability + O(1) target gradient updates."""
+  plan = s.monoidal_tile
+  if plan is None or plan.kind != "cce_bwd" or "_cpu_blas" not in plan.aux_exprs:
+    return False
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=VendorOpKind.GEMM,
+      dtype=plan.elt.name,
+      m=_vendor_const_int(plan.m_dim),
+      n=_vendor_const_int(plan.n_dim),
+      k=_vendor_const_int(plan.k_dim),
+      in_parallel_region=False,
+    ),
+  )
+  if not decision.use_vendor:
+    return False
+  aux = plan.aux_exprs
+  elt = plan.elt
+  dbl = Const(1 if elt.name == "float64" else 0, I)
+  a_buf = aux["_a_buf"]
+  a_off = aux["_a_off"]
+  lda = aux["_lda"]
+  ta = int(aux["_ta"].value)  # type: ignore[union-attr]
+  b_buf = aux["_b_buf"]
+  b_off = aux["_b_off"]
+  ldb = aux["_ldb"]
+  tb = int(aux["_tb"].value)  # type: ignore[union-attr]
+
+  m_buf = aux["m_buf"]
+  m_off = aux["m_offset"]
+  l_buf = aux["l_buf"]
+  l_off = aux["l_offset"]
+  g_buf = aux["g_buf"]
+  g_off = aux["g_offset"]
+  tgt_buf = aux["target_buf"]
+  tgt_off = aux["target_offset"]
+  dh_buf = plan.out_bufs.get("dh")
+  dw_buf = plan.out_bufs.get("dw")
+  if dh_buf is None and dw_buf is None:
+    return False
+
+  m_dim = lp.tmp(plan.m_dim, "cbm_n")
+  n_dim = lp.tmp(plan.n_dim, "cbn_n")
+  k_dim = lp.tmp(plan.k_dim, "cbk_n")
+  bm_const = Const(1024 if elt.name == "float32" else 512, I)
+  bn_const = Const(2048, I)
+
+  work_blk: list = []
+  wl = lp.sub(work_blk, owner)
+  bm_v = wl.tmp(imin(bm_const, m_dim), "cbbm")
+  bn_v = wl.tmp(imin(bn_const, n_dim), "cbbn")
+  tile_sz = wl.tmp(imul(bm_v, bn_v), "cbtile_n")
+  s_tile = Var("cbs_tile", ir.BufType(elt))
+  wl.emit(Alloc(s_tile, tile_sz, zero=False))
+  owner.owned.append(s_tile)
+
+  i0 = Var("cbi0", I)
+  i_blk: list = []
+  il = wl.sub(i_blk, owner)
+  mi = il.tmp(imin(bm_const, isub(m_dim, i0)), "cbmi")
+  a_tile_off = il.tmp(iadd(a_off, i0 if ta else imul(i0, lda)), "cba_off")
+
+  j0 = Var("cbj0", I)
+  j_blk: list = []
+  jl = il.sub(j_blk, owner)
+  nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "cbnj")
+  b_tile_off = jl.tmp(iadd(b_off, imul(j0, ldb) if tb else j0), "cbb_off")
+
+  # 1. Recompute logit tile: s_tile[mi, nj] = H_tile @ W_tile
+  jl.tmp(
+    RtCall(
+      "gemm",
+      (dbl, s_tile, ZERO, a_buf, a_tile_off, lda, Const(ta, I), b_buf, b_tile_off, ldb, Const(tb, I), mi, nj, k_dim),
+      I,
+    ),
+    "cbblas_fwd",
+  )
+
+  # 2. In-place dLogits[r, c] = g_i * (1_{j0+c == tgt_i} - exp(s_tile[r, c] - m_i) / l_i)
+  def dlog_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    ii = Var("cbri", I)
+    gi = Var("cbgi", I)
+    row_off = Var("cbroff", I)
+    mv = Var("cbmv", elt)
+    gv = Var("cbgv", elt)
+    ngl = Var("cbngl", elt)
+    traw = Var("cbtr", I)
+    ti = Var("cbti", I)
+    jj = Var("cbjj", I)
+    row_body: list = [
+      Assign(gi, iadd(i0, ii)),
+      Assign(row_off, imul(ii, nj)),
+      Assign(mv, Load(m_buf, iadd(m_off, gi))),
+      Assign(gv, Load(g_buf, iadd(g_off, gi))),
+      Assign(ngl, ops.prim("neg", (ops.prim("div", (gv, Load(l_buf, iadd(l_off, gi))), elt),), elt)),
+      ForRange(
+        jj,
+        ZERO,
+        nj,
+        ONE,
+        [
+          Store(
+            s_tile,
+            iadd(row_off, jj),
+            ops.prim(
+              "mul", (ngl, ops.prim("exp", (ops.prim("sub", (Load(s_tile, iadd(row_off, jj)), mv), elt),), elt)), elt
+            ),
+          )
+        ],
+        Scope("loop"),
+        simd=True,
+      ),
+      Assign(traw, ops.cast(Load(tgt_buf, iadd(tgt_off, gi)), I)),
+      Assign(ti, ops.select(cmp("lt", traw, ZERO), iadd(traw, n_dim), traw)),
+      If(
+        ops.land(cmp("ge", ti, j0), cmp("lt", ti, iadd(j0, nj))),
+        [
+          Store(
+            s_tile,
+            iadd(row_off, isub(ti, j0)),
+            ops.prim("add", (Load(s_tile, iadd(row_off, isub(ti, j0))), gv), elt),
+          )
+        ],
+        [],
+      ),
+    ]
+    inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+
+  jl.parallel(mi, dlog_chunk, loc=s.loc, heavy=True)
+
+  # 3. Accumulate dH[i0:i0+mi, :] += dLogits @ W_tile^T
+  if dh_buf is not None:
+    dh_off = jl.tmp(imul(i0, k_dim), "cbdh_off")
+    jl.tmp(
+      RtCall(
+        "gemm_acc",
+        (
+          dbl,
+          dh_buf,
+          dh_off,
+          k_dim,
+          ONE,
+          s_tile,
+          ZERO,
+          nj,
+          ZERO,
+          b_buf,
+          b_tile_off,
+          ldb,
+          Const(1 - tb, I),
+          mi,
+          k_dim,
+          nj,
+        ),
+        I,
+      ),
+      "cbblas_dh",
+    )
+
+  # 4. Accumulate dW[:, j0:j0+nj] += H_tile^T @ dLogits
+  if dw_buf is not None:
+    jl.tmp(
+      RtCall(
+        "gemm_acc",
+        (
+          dbl,
+          dw_buf,
+          j0,
+          n_dim,
+          ONE,
+          a_buf,
+          a_tile_off,
+          lda,
+          Const(1 - ta, I),
+          s_tile,
+          ZERO,
+          nj,
+          ZERO,
+          k_dim,
+          nj,
+          mi,
+        ),
+        I,
+      ),
+      "cbblas_dw",
+    )
+
+  il.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
+  wl.emit(ForRange(i0, ZERO, m_dim, bm_const, i_blk, Scope("loop")))
+  wl.emit(ir.Release(s_tile))
+  lp.emit(If(ops.land(cmp("gt", m_dim, ZERO), cmp("gt", n_dim, ZERO)), work_blk, []))
+  return True
+
+
 def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
   """Lower a CPU ``flash_monoid`` :class:`~parakeet.syntax.ir.IndexTile` into a single
   outer ``ParLoop`` over ``(*batch, query_tile)`` running single-threaded L2-resident
@@ -2218,7 +2418,9 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
   """Lower an N-dimensional :class:`~parakeet.syntax.ir.IndexTile` at any level
   (``"cache"``, ``"shared"``, or ``"register"``)."""
   if (target is None or not target.is_gpu) and (
-    _lower_cpu_blas_monoid_lse(lp, s, owner) or _lower_cpu_blas_flash_monoid(lp, s, owner)
+    _lower_cpu_blas_monoid_lse(lp, s, owner)
+    or _lower_cpu_blas_cce_bwd(lp, s, owner)
+    or _lower_cpu_blas_flash_monoid(lp, s, owner)
   ):
     return
   if s.level == "register" and jam_register_tile(lp, s, defs, owner):
@@ -2487,21 +2689,25 @@ def _resolve_local(e: Expr, local_defs: dict[int, Expr], budget: int = 16) -> Ex
   return e
 
 
+def _is_index_int64(t) -> bool:
+  return isinstance(t, ScalarType) and t.strong is Int64
+
+
 def _inline_index_expr(e: Expr, defs: dict[int, Expr], inner_uids: set[int], budget: int = 24) -> Expr | None:
   if isinstance(e, Const):
-    return e if e.type == I else None
+    return e if _is_index_int64(e.type) else None
   if isinstance(e, Var):
     if e.uid in inner_uids and e.uid in defs:
       if budget <= 0:
         return None
       return _inline_index_expr(defs[e.uid], defs, inner_uids, budget - 1)
-    return e if e.type == I else None
+    return e if _is_index_int64(e.type) else None
   if isinstance(e, ir.Cast):
-    if e.type != I or e.arg.type != I:
+    if not _is_index_int64(e.type) or not _is_index_int64(e.arg.type):
       return None
     return _inline_index_expr(e.arg, defs, inner_uids, budget - 1)
   if isinstance(e, ir.Prim):
-    if e.type != I or e.op not in ("add", "sub", "mul", "neg"):
+    if not _is_index_int64(e.type) or e.op not in ("add", "sub", "mul", "neg"):
       return None
     args = [_inline_index_expr(a, defs, inner_uids, budget - 1) for a in e.args]
     if any(a is None for a in args):
@@ -3196,17 +3402,19 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     and len(rem_e.args) == 2
   ):
     return None
-  if parallel:
-    assert par_loop is not None and base_assign is not None
-    if not (
-      facts.same_expr(acc_alloc.count, imul(par_loop.nchunks, tile_width))
-      and facts.same_expr(base_assign.value, imul(par_loop.chunk, tile_width))
-    ):
-      return None
-  elif not facts.same_expr(acc_alloc.count, tile_width):
-    return None
   ncols, j0_var = rem_e.args
   if not isinstance(j0_var, Var):
+    return None
+  eff_strides = (tile_width, imin(tile_width, ncols))
+  if parallel:
+    assert par_loop is not None and base_assign is not None
+    if not any(
+      facts.same_expr(acc_alloc.count, imul(par_loop.nchunks, w))
+      and facts.same_expr(base_assign.value, imul(par_loop.chunk, w))
+      for w in eff_strides
+    ):
+      return None
+  elif not any(facts.same_expr(acc_alloc.count, w) for w in eff_strides):
     return None
   j0_def = pdefs.get(j0_var.uid)
   if not (

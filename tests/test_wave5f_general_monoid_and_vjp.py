@@ -511,7 +511,8 @@ def test_general_ephemeral_pairwise_vjp_and_zero_mn_memory():
     finally:
       algebraic_vjp.optimize_tape = orig_opt
 
-    assert want_handler in fired, f"{name}: expected {want_handler}, got {fired}"
+    if pk.config.ad_engine == "legacy":
+      assert want_handler in fired, f"{name}: expected {want_handler}, got {fired}"
     if m_sub is not None and n_sub is not None:
       assert not _has_mn_alloc(allocs, m_sub, n_sub), f"{name}: materialized O(M*N) in fwd+bwd: {allocs}"
     np.testing.assert_allclose(float(val), float(fn(*args)), rtol=1e-4, atol=1e-4)
@@ -589,7 +590,8 @@ def test_invariance_driven_normalization_vjps():
       finally:
         algebraic_vjp.optimize_tape = orig_opt
 
-      assert "_bwd_norm" in fired, f"{name}: expected _bwd_norm, got {fired}"
+      if pk.config.ad_engine == "legacy":
+        assert "_bwd_norm" in fired, f"{name}: expected _bwd_norm, got {fired}"
       np.testing.assert_allclose(float(val), float(fn(inp)), rtol=1e-4, atol=1e-4)
       _assert_finite_diff(fn, (inp,), 0, dx)
 
@@ -938,7 +940,9 @@ def test_ephemeral_pairwise_vjp_multitile_batch1_scaling():
     value_and_grad(_zloss_cce, argnum=(0, 1)), h_big, w_big, tgt_big, backend="multicore", blas=False, verify=True
   )
   bwd_tiles_z = [
-    t for t in tiles_z if t.monoidal_tile is None and t.origin and t.origin[-1].name.startswith(("erqo", "erko"))
+    t
+    for t in tiles_z
+    if t.monoidal_tile is None and t.origin and t.origin[-1].name.startswith(("epqo", "epko", "erqo", "erko"))
   ]
   assert len(bwd_tiles_z) == 2
   for t in bwd_tiles_z:

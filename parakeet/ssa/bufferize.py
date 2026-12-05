@@ -100,8 +100,362 @@ def _flat_size(shape: tuple[ir.Expr, ...]) -> ir.Expr:
   return acc
 
 
-def _flat_index(offset: ir.Expr, coords: tuple[ir.Expr, ...], strides: tuple[ir.Expr, ...]) -> ir.Expr:
-  acc: ir.Expr | None = None if _is_const(offset, 0) else offset
+def _expr_eq_comm(a: ir.Expr, b: ir.Expr) -> bool:
+  if _expr_eq(a, b):
+    return True
+  if isinstance(a, ir.Prim) and isinstance(b, ir.Prim) and a.op == b.op and a.op in ("mul", "add"):
+    if len(a.args) == 2 and len(b.args) == 2:
+      return (_expr_eq_comm(a.args[0], b.args[0]) and _expr_eq_comm(a.args[1], b.args[1])) or (
+        _expr_eq_comm(a.args[0], b.args[1]) and _expr_eq_comm(a.args[1], b.args[0])
+      )
+  return False
+
+
+def _dim_canon(e: ir.Expr, eq_map: dict[int, int] | None) -> ir.Expr:
+  if eq_map and isinstance(e, ir.Var) and e.uid in eq_map:
+    uid = e.uid
+    while eq_map.get(uid, uid) != uid:
+      uid = eq_map[uid]
+    return ir.Var(e.name, e.type, uid=uid) if uid != e.uid else e
+  return e
+
+
+def _expr_eq_comm_eq(a: ir.Expr, b: ir.Expr, eq_map: dict[int, int] | None = None) -> bool:
+  if eq_map:
+    if isinstance(a, ir.Var) and isinstance(b, ir.Var):
+      ua, ub = a.uid, b.uid
+      while eq_map.get(ua, ua) != ua:
+        ua = eq_map[ua]
+      while eq_map.get(ub, ub) != ub:
+        ub = eq_map[ub]
+      if ua == ub:
+        return True
+  return _expr_eq_comm(a, b)
+
+
+def _mul_factors(e: ir.Expr, defs: dict[int, ir.Expr] | None = None, depth: int = 4) -> list[ir.Expr]:
+  if defs and depth > 0 and isinstance(e, ir.Var) and e.uid in defs:
+    return _mul_factors(defs[e.uid], defs, depth - 1)
+  if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+    return _mul_factors(e.args[0], defs, depth) + _mul_factors(e.args[1], defs, depth)
+  if _is_const(e, 1):
+    return []
+  return [e]
+
+
+def _mul_expr_eq(
+  a: ir.Expr,
+  b: ir.Expr,
+  defs: dict[int, ir.Expr] | None = None,
+  eq_map: dict[int, int] | None = None,
+) -> bool:
+  if _expr_eq_comm_eq(a, b, eq_map):
+    return True
+  fa = _mul_factors(a, defs)
+  fb = _mul_factors(b, defs)
+  if len(fa) != len(fb):
+    return False
+  used = [False] * len(fb)
+  for xa in fa:
+    found = False
+    for j, xb in enumerate(fb):
+      if not used[j] and _expr_eq_comm_eq(xa, xb, eq_map):
+        used[j] = True
+        found = True
+        break
+    if not found:
+      return False
+  return True
+
+
+def _matches_pos_stride(
+  div_e: ir.Expr,
+  stride_e: ir.Expr,
+  defs: dict[int, ir.Expr] | None = None,
+  eq_map: dict[int, int] | None = None,
+) -> bool:
+  if _mul_expr_eq(div_e, stride_e, defs, eq_map):
+    return True
+  if isinstance(div_e, ir.Prim) and div_e.op == "max" and len(div_e.args) == 2:
+    if _is_const(div_e.args[1], 1) and _mul_expr_eq(div_e.args[0], stride_e, defs, eq_map):
+      return True
+    if _is_const(div_e.args[0], 1) and _mul_expr_eq(div_e.args[1], stride_e, defs, eq_map):
+      return True
+  return False
+
+
+def _flatten_distributed_add(e: ir.Expr) -> list[ir.Expr]:
+  """Flatten additive terms of ``e``, distributing ``mul`` over ``add`` so Horner forms
+  like ``((i * T + j) * C + k)`` expand cleanly to ``[i * T * C, j * C, k]``."""
+  if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+    return _flatten_distributed_add(e.args[0]) + _flatten_distributed_add(e.args[1])
+  if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+    lhs_terms = _flatten_distributed_add(e.args[0])
+    rhs_terms = _flatten_distributed_add(e.args[1])
+    if len(lhs_terms) > 1 or len(rhs_terms) > 1:
+      if len(lhs_terms) * len(rhs_terms) <= 16:
+        out: list[ir.Expr] = []
+        for lt in lhs_terms:
+          for rt in rhs_terms:
+            if not _is_const(lt, 0) and not _is_const(rt, 0):
+              out.append(rt if _is_const(lt, 1) else (lt if _is_const(rt, 1) else ops.imul(lt, rt)))
+        return out
+  if _is_const(e, 0):
+    return []
+  return [e]
+
+
+def _simplify_euclidean_scatter_target(
+  target: ir.Expr,
+  body: list[ir.Stmt],
+  indices: tuple[ir.Var, ...],
+  shape: tuple[ir.Expr, ...],
+  defs: dict[int, ir.Expr] | None = None,
+  eq_map: dict[int, int] | None = None,
+) -> ir.Expr:
+  """Simplify Euclidean reshape/unravel round-trips in a scatter ``target`` expression
+  (e.g. ``(si0 * M + si1) // M -> si0`` when ``0 <= si1 < M``, and ``(q * T + (x - q * T)) -> x``)
+  so bijective affine targets are recognized cleanly as ``IndexMap`` / ``IndexReduce``."""
+  idx_bounds = {iv.uid: dim for iv, dim in zip(indices, shape)}
+  local_simp: dict[int, ir.Expr] = {}
+
+  def _flatten_signed(e: ir.Expr, sign: int = 1, depth: int = 0) -> list[tuple[int, ir.Expr]]:
+    if depth > 16:
+      return [(sign, e)]
+    if isinstance(e, ir.Prim) and len(e.args) == 2:
+      if e.op == "add":
+        return _flatten_signed(e.args[0], sign, depth + 1) + _flatten_signed(e.args[1], sign, depth + 1)
+      if e.op == "sub":
+        return _flatten_signed(e.args[0], sign, depth + 1) + _flatten_signed(e.args[1], -sign, depth + 1)
+    if _is_const(e, 0):
+      return []
+    return [(sign, e)]
+
+  def _cancel_signed(terms: list[tuple[int, ir.Expr]]) -> ir.Expr:
+    pos: list[ir.Expr] = []
+    neg: list[ir.Expr] = []
+    for sgn, t in terms:
+      if _is_const(t, 0):
+        continue
+      if sgn > 0:
+        # Cancel against matching negative term if present
+        hit = next((k for k, nt in enumerate(neg) if _mul_expr_eq(t, nt, defs, eq_map)), -1)
+        if hit >= 0:
+          neg.pop(hit)
+        else:
+          pos.append(t)
+      else:
+        hit = next((k for k, pt in enumerate(pos) if _mul_expr_eq(t, pt, defs, eq_map)), -1)
+        if hit >= 0:
+          pos.pop(hit)
+        else:
+          neg.append(t)
+    acc: ir.Expr | None = None
+    for p in pos:
+      acc = p if acc is None else ops.iadd(acc, p)
+    for n in neg:
+      acc = ops.isub(ops.ZERO, n) if acc is None else ops.isub(acc, n)
+    return ops.ZERO if acc is None else acc
+
+  def _div_exact_factor(term: ir.Expr, d: ir.Expr) -> ir.Expr | None:
+    if _mul_expr_eq(term, d, defs, eq_map):
+      return ops.ONE
+    factors = _mul_factors(term, None)
+    for fi, f in enumerate(factors):
+      if _mul_expr_eq(f, d, defs, eq_map):
+        rem = [x for k, x in enumerate(factors) if k != fi]
+        if not rem:
+          return ops.ONE
+        res = rem[0]
+        for x in rem[1:]:
+          res = ops.imul(res, x)
+        return res
+    return None
+
+  def _simp(e: ir.Expr, depth: int = 0) -> ir.Expr:
+    if depth > 24:
+      return e
+    if isinstance(e, ir.Var) and e.uid in local_simp:
+      return local_simp[e.uid]
+    if not isinstance(e, ir.Prim):
+      return e
+    args = tuple(_simp(a, depth + 1) for a in e.args)
+    if len(args) == 2 and e.op in ("add", "sub"):
+      raw = ir.Prim(e.op, args, e.type)
+      return _cancel_signed(_flatten_signed(raw))
+    if len(args) == 2 and e.op == "mul":
+      a, b = args
+      if _is_const(a, 0) or _is_const(b, 0):
+        return ops.ZERO
+      if _is_const(a, 1):
+        return b
+      if _is_const(b, 1):
+        return a
+      return ops.imul(a, b)
+    if len(args) == 2 and e.op == "floordiv":
+      num, d = args
+      signed = _flatten_signed(num)
+      if signed and all(sgn > 0 for sgn, _ in signed):
+        q_terms: list[ir.Expr] = []
+        r_terms: list[ir.Expr] = []
+        for _, t in signed:
+          qt = _div_exact_factor(t, d)
+          if qt is not None:
+            q_terms.append(qt)
+          else:
+            r_terms.append(t)
+        if not r_terms or (
+          len(r_terms) == 1
+          and isinstance(r_terms[0], ir.Var)
+          and r_terms[0].uid in idx_bounds
+          and _mul_expr_eq(idx_bounds[r_terms[0].uid], d, defs, eq_map)
+        ):
+          if not q_terms:
+            return ops.ZERO
+          acc = q_terms[0]
+          for qt in q_terms[1:]:
+            acc = ops.iadd(acc, qt)
+          return acc
+      return ir.Prim("floordiv", (num, d), e.type)
+    return ir.Prim(e.op, args, e.type)
+
+  for st in body:
+    if isinstance(st, ir.Assign) and not isinstance(st.var.type, ir.BufType) and st.var.type.kind in ("i", "u"):
+      local_simp[st.var.uid] = _simp(st.value)
+  return _simp(target)
+
+
+def _decompose_bijective_scatter_target(
+  target: ir.Expr,
+  indices: tuple[ir.Var, ...],
+  shape: tuple[ir.Expr, ...],
+  dest_size: ir.Expr,
+  defs: dict[int, ir.Expr] | None = None,
+  eq_map: dict[int, int] | None = None,
+) -> tuple[tuple[ir.Var, ...], tuple[ir.Expr, ...], tuple[ir.Var, ...], tuple[ir.Expr, ...]] | None:
+  """If ``target`` is a bijective row-major affine index over a subset of ``indices``
+  covering ``[0, dest_size)`` exactly, return ``(out_vars, out_shape, red_vars, red_shape)``.
+  """
+  idx_to_pos = {iv.uid: pos for pos, iv in enumerate(indices)}
+  idx_uids = set(idx_to_pos)
+
+  def _uses_any_idx(e: ir.Expr) -> bool:
+    return any(isinstance(n, ir.Var) and n.uid in idx_uids for n in ir.walk_expr(e))
+
+  terms = _flatten_distributed_add(target)
+  if not terms:
+    return None
+
+  # Each additive term must be `idx_var * stride` (or `idx_var` with stride 1)
+  matched: list[tuple[ir.Var, ir.Expr, ir.Expr]] = []  # (var, dim, stride)
+  seen_uids: set[int] = set()
+  for t in terms:
+    if isinstance(t, ir.Var) and t.uid in idx_to_pos:
+      iv = t
+      st_expr: ir.Expr = ops.ONE
+    else:
+      factors = _mul_factors(t, None)
+      iv_found: ir.Var | None = None
+      other_factors: list[ir.Expr] = []
+      for f in factors:
+        if isinstance(f, ir.Var) and f.uid in idx_to_pos and iv_found is None:
+          iv_found = f
+        elif _uses_any_idx(f):
+          return None
+        else:
+          other_factors.append(f)
+      if iv_found is None:
+        return None
+      iv = iv_found
+      if not other_factors:
+        st_expr = ops.ONE
+      else:
+        st_expr = other_factors[0]
+        for of in other_factors[1:]:
+          st_expr = ops.imul(st_expr, of)
+    if iv.uid in seen_uids:
+      return None
+    seen_uids.add(iv.uid)
+    matched.append((iv, shape[idx_to_pos[iv.uid]], st_expr))
+
+  # Peel row-major dimensions right-to-left starting from stride 1
+  remaining = list(matched)
+  out_vars_rev: list[ir.Var] = []
+  out_shape_rev: list[ir.Expr] = []
+  expected: ir.Expr = ops.ONE
+  while remaining:
+    pick_i = -1
+    for i, (_, dim_e, st_e) in enumerate(remaining):
+      if _mul_expr_eq(st_e, expected, defs, eq_map):
+        pick_i = i
+        if _is_const(dim_e, 1):
+          break
+    if pick_i < 0:
+      return None
+    iv, dim_e, _ = remaining.pop(pick_i)
+    out_vars_rev.append(iv)
+    out_shape_rev.append(dim_e)
+    expected = dim_e if _is_const(expected, 1) else (expected if _is_const(dim_e, 1) else ops.imul(expected, dim_e))
+
+  if not _mul_expr_eq(expected, dest_size, defs, eq_map):
+    return None
+
+  out_vars = tuple(reversed(out_vars_rev))
+  out_shape = tuple(reversed(out_shape_rev))
+  out_uid_set = {v.uid for v in out_vars}
+  red_vars = tuple(v for v in indices if v.uid not in out_uid_set)
+  red_shape = tuple(shape[pos] for pos, v in enumerate(indices) if v.uid not in out_uid_set)
+  return out_vars, out_shape, red_vars, red_shape
+
+
+def _flat_index(
+  offset: ir.Expr,
+  coords: tuple[ir.Expr, ...],
+  strides: tuple[ir.Expr, ...],
+  *,
+  shape: tuple[ir.Expr, ...] | None = None,
+  defs: dict[int, ir.Expr] | None = None,
+) -> ir.Expr:
+  # Collapse Euclidean unravel-then-re-ravel on row-major buffers at any adjacent pair:
+  # (X // max(d, 1)) * (d * s) + (X % max(d, 1)) * s == X * s whenever strides are row-major
+  # (all non-negative products of buffer dimensions; if any dim is 0 the access is unreachable).
+  if shape is not None and len(coords) >= 2 and len(coords) == len(strides) == len(shape) and _is_const(strides[-1], 1):
+    rm = _row_major_strides(shape)
+    if all(_mul_expr_eq(st, r, defs) for st, r in zip(strides, rm)):
+      items: list[tuple[ir.Expr, ir.Expr, ir.Expr]] = list(zip(coords, strides, shape))
+      collapsed = False
+      merged = True
+      while merged and len(items) >= 2:
+        merged = False
+        for p in range(len(items) - 2, -1, -1):
+          ck, _st_k, ext_k = items[p]
+          cn, st_n, ext_n = items[p + 1]
+          if (
+            isinstance(ck, ir.Prim)
+            and ck.op == "floordiv"
+            and len(ck.args) == 2
+            and isinstance(cn, ir.Prim)
+            and cn.op == "mod"
+            and len(cn.args) == 2
+            and _expr_eq(ck.args[0], cn.args[0])
+            and _expr_eq(ck.args[1], cn.args[1])
+            and _matches_pos_stride(ck.args[1], ext_n, defs)
+          ):
+            new_ext = ext_n if _is_const(ext_k, 1) else (ext_k if _is_const(ext_n, 1) else ops.imul(ext_k, ext_n))
+            items[p : p + 2] = [(ck.args[0], st_n, new_ext)]
+            collapsed = True
+            merged = True
+            break
+      if collapsed:
+        acc: ir.Expr | None = None if _is_const(offset, 0) else offset
+        for c, st, _ in items:
+          if _is_const(c, 0):
+            continue
+          term = c if _is_const(st, 1) else ops.imul(c, st)
+          acc = term if acc is None else ops.iadd(acc, term)
+        return ops.ZERO if acc is None else acc
+
+  acc = None if _is_const(offset, 0) else offset
   for c, st in zip(coords, strides):
     if _is_const(c, 0):
       continue
@@ -295,6 +649,9 @@ class _Bufferizer:
     # SliceView result uid -> (root_ssa_uid, starts, stops, steps) for static disjointness checks
     self.slice_specs: dict[int, tuple[int, tuple[ir.Expr, ...], tuple[ir.Expr, ...], tuple[ir.Expr, ...]]] = {}
     self.scalar_vars: dict[int, ir.Var] = {}
+    self.const_defs: dict[int, ir.Expr] = {}
+    self.dim_eq: dict[int, int] = {}
+    self.zero_tensors: set[int] = set()
     self.allocated_buf_uids: set[int] = set()
     self.cow_alloc_count: int = 0
     self.inplace_reuse_count: int = 0
@@ -417,7 +774,7 @@ class _Bufferizer:
     if t is TensorGet:
       b = self.tensor_bindings[e.tensor.uid]  # type: ignore[union-attr]
       coords = tuple(self._lower_expr(c) for c in e.coords)  # type: ignore[union-attr]
-      idx = _flat_index(b.offset, coords, b.strides)
+      idx = _flat_index(b.offset, coords, b.strides, shape=b.shape, defs=self.const_defs)
       return ir.Load(b.buf_var, idx)
     if t is ssa.Val:
       uid = e.uid  # type: ignore[union-attr]
@@ -810,10 +1167,14 @@ class _Bufferizer:
             )
           )
         self.tensor_bindings[s.result.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
+        if s.zero or (s.fill_value is not None and isinstance(s.fill_value, ir.Const) and s.fill_value.value == 0):
+          self.zero_tensors.add(s.result.uid)
 
       elif isinstance(s, ssa.Const):
         v = self._scalar_var(s.result, preferred=s.ir_var)
-        out.append(ir.Assign(v, self._lower_expr(s.value)))
+        val_e = self._lower_expr(s.value)
+        self.const_defs[v.uid] = val_e
+        out.append(ir.Assign(v, val_e))
 
       elif isinstance(s, SliceView):
         assert isinstance(s.result.ty, TensorType)
@@ -1020,7 +1381,18 @@ class _Bufferizer:
         self._lower_scatter(s, stmt_idx, scope, out, last_use_map=cur_last_use)
 
       elif isinstance(s, ssa.Check):
-        out.append(ir.Check(self._lower_expr(s.cond), s.err, tuple(self._lower_expr(a) for a in s.args)))
+        cond_e = self._lower_expr(s.cond)
+        if top_level and isinstance(cond_e, ir.Prim) and cond_e.op == "eq" and len(cond_e.args) == 2:
+          a_e, b_e = cond_e.args
+          if isinstance(a_e, ir.Var) and isinstance(b_e, ir.Var):
+            ua, ub = a_e.uid, b_e.uid
+            while self.dim_eq.get(ua, ua) != ua:
+              ua = self.dim_eq[ua]
+            while self.dim_eq.get(ub, ub) != ub:
+              ub = self.dim_eq[ub]
+            if ua != ub:
+              self.dim_eq[ub] = ua
+        out.append(ir.Check(cond_e, s.err, tuple(self._lower_expr(a) for a in s.args)))
 
       elif isinstance(s, ssa.If):
         then_b = self._lower_block(s.then, scope, top_level=False)
@@ -1667,7 +2039,9 @@ class _Bufferizer:
     target = (
       dests[0]
       if len(dests) == 1 and _is_const(dst_bindings[0].offset, 0) and _is_const(dst_bindings[0].strides[0], 1)
-      else _flat_index(dst_bindings[0].offset, dests, dst_bindings[0].strides)
+      else _flat_index(
+        dst_bindings[0].offset, dests, dst_bindings[0].strides, shape=dst_bindings[0].shape, defs=self.const_defs
+      )
     )
     dest_size = self._lower_expr(s.dest_size) if s.dest_size is not None else _flat_size(dst_bindings[0].shape)
     where = None if s.where is None else self._lower_expr(s.where)
@@ -1686,6 +2060,158 @@ class _Bufferizer:
 
     # Critical invariant: ordered=True or op="assign" MUST NEVER parallelize!
     is_parallel = bool(s.parallel) and (not s.ordered) and (not has_assign)
+
+    # Fast path: when a parallel additive Scatter has a bijective row-major affine target
+    # over a subset of its indices covering [0, dest_size) (e.g., backward matmul dX = dY @ W^T
+    # into a reshaped 3D activation buffer), lower directly to IndexMap + IndexReduce so
+    # shared-memory tiling, BLAS SGEMM, cuBLAS/WMMA, and monoid backward fusion match it!
+    if (
+      len(ir_updates) == 1
+      and ir_updates[0].op == "add"
+      and where is None
+      and not s.ordered
+      and not sc_scope.owned
+      and _is_const(dst_bindings[0].offset, 0)
+      and len(s.indices) >= 1
+      and dst_bindings[0].buf_var.type.elt.kind in ("f", "i", "u")
+      and not any(
+        isinstance(
+          st,
+          (
+            ir.Store,
+            ir.Alloc,
+            ir.Release,
+            ir.CallSub,
+            ir.IndexScatter,
+            ir.IndexTile,
+            ir.IndexScan,
+            ir.IndexFilter,
+            ir.IndexExpand,
+          ),
+        )
+        for st in ir.walk_stmts(body)
+      )
+    ):
+      simp_target = _simplify_euclidean_scatter_target(target, body, s.indices, shape, self.const_defs, self.dim_eq)
+      decomp = _decompose_bijective_scatter_target(
+        simp_target, s.indices, shape, dest_size, self.const_defs, self.dim_eq
+      )
+      if decomp is not None:
+        out_vars, out_shape, red_vars, red_shape = decomp
+        db = dst_bindings[0]
+        elt = db.buf_var.type.elt
+        upd_val = ir_updates[0].value
+        init_is_zero = s.init_tensors[0].uid in self.zero_tensors
+        # When `init_is_zero` and we overwrite every element of `db.buf_var` via a bijective
+        # IndexMap, clear `zero=True` on its freshly emitted Alloc (if unused since allocation)
+        # so downstream lift/bufferize sees a clean uninitialized map target without a redundant copy.
+        if init_is_zero:
+          for k_out in range(len(out) - 1, -1, -1):
+            prev_st = out[k_out]
+            if isinstance(prev_st, ir.Alloc) and prev_st.var.uid == db.buf_var.uid:
+              if prev_st.zero:
+                out[k_out] = ir.Alloc(prev_st.var, prev_st.count, zero=False, stack=prev_st.stack)
+              break
+            if any(
+              isinstance(n, ir.Var) and n.uid == db.buf_var.uid
+              for sub_st in ir.walk_stmts([prev_st])
+              for ex in ir.stmt_exprs(sub_st)
+              for n in ir.walk_expr(ex)
+            ):
+              break
+        map_scope = ir.Scope("map", parent=scope)
+        if not red_vars:
+          store_val = upd_val if init_is_zero else ir.Prim("add", (ir.Load(db.buf_var, simp_target), upd_val), elt)
+          out.append(
+            ir.IndexMap(
+              out_shape,
+              out_vars,
+              [*body, ir.Store(db.buf_var, simp_target, store_val)],
+              map_scope,
+              ordered=False,
+              parallel=is_parallel,
+              loc=s.loc,
+            )
+          )
+          return
+        zero_c = ir.Const(0 if elt.kind in ("i", "u") else 0.0, elt)
+        fold_res = ir.Var(f"{db.buf_var.name}_acc", elt)
+        fa = ir.Var("sc_fa", elt)
+        fb = ir.Var("sc_fb", elt)
+        fold = ir.Fold(
+          result=fold_res,
+          value=upd_val,
+          a=fa,
+          b=fb,
+          combine=[],
+          combined=ir.Prim("add", (fa, fb), elt),
+          init=zero_c,
+          op="add",
+          empty=None,
+        )
+        red_scope = ir.Scope("reduce", parent=map_scope)
+        red_stmt = ir.IndexReduce(
+          red_shape,
+          red_vars,
+          body,
+          [fold],
+          red_scope,
+          home=map_scope,
+          parallel=False,
+          loc=s.loc,
+        )
+        if init_is_zero:
+          out.append(
+            ir.IndexMap(
+              out_shape,
+              out_vars,
+              [red_stmt, ir.Store(db.buf_var, simp_target, fold_res)],
+              map_scope,
+              ordered=False,
+              parallel=is_parallel,
+              loc=s.loc,
+            )
+          )
+          return
+        # Accumulating into an existing non-zero buffer (e.g. dX_q + dX_k + dX_v):
+        # emit a pure beta=0 GEMM into a temporary buffer, then accumulate elementwise!
+        tmp_buf = ir.Var(f"{db.buf_var.name}_gemm", db.buf_var.type)
+        self.allocated_buf_uids.add(tmp_buf.uid)
+        out.append(ir.Alloc(tmp_buf, dest_size, zero=False))
+        self._own_buf(scope, tmp_buf)
+        out.append(
+          ir.IndexMap(
+            out_shape,
+            out_vars,
+            [red_stmt, ir.Store(tmp_buf, simp_target, fold_res)],
+            map_scope,
+            ordered=False,
+            parallel=is_parallel,
+            loc=s.loc,
+          )
+        )
+        add_idx = tuple(ir.Var(f"sa_i{k}", Int64) for k in range(len(out_shape)))
+        add_target = _flat_index(ops.ZERO, add_idx, _row_major_strides(out_shape))
+        add_scope = ir.Scope("map", parent=scope)
+        out.append(
+          ir.IndexMap(
+            out_shape,
+            add_idx,
+            [
+              ir.Store(
+                db.buf_var,
+                add_target,
+                ir.Prim("add", (ir.Load(db.buf_var, add_target), ir.Load(tmp_buf, add_target)), elt),
+              )
+            ],
+            add_scope,
+            ordered=False,
+            parallel=is_parallel,
+            loc=s.loc,
+          )
+        )
+        return
+
     out.append(
       ir.IndexScatter(
         shape=shape,

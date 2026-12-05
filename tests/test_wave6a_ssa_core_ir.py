@@ -1114,7 +1114,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
     return total
 
   pre_w = _capture_pre_pipeline_ir(has_while, x)
-  ssa_w = lift_ir_to_ssa(pre_w)
+  ssa_w = lift_ir_to_ssa(pre_w, lift_control_flow=True)
   verify_ssa(ssa_w, "strict while", allow_legacy=False)
   w_stats = getattr(ssa_w, "_ssa_lift_stats", None)
   assert isinstance(w_stats, dict) and w_stats["legacy_stmts"] == {}

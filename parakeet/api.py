@@ -532,6 +532,12 @@ class Backend:
   def device(self):
     if self.device_kind is None:
       return None
+    if self.device_kind == "cuda" and self._device is not None:
+      import os
+
+      sim = os.environ.get("PARAKEET_CUDA_SIMULATE", "").strip().lower() not in ("", "0", "false", "no")
+      if getattr(self._device, "_from_env_sim", False) and getattr(self._device, "simulated", False) != sim:
+        self._device = None
     if self._device is None:
       try:
         if self.device_kind == "metal":
@@ -604,6 +610,8 @@ def get_backend(name: str | None = None) -> Backend:
   name = normalize_backend(name or config.backend)
   b = _backends.get(name)
   if b is not None:
+    if name == "cuda":
+      b.device()
     return b
   with _backend_lock:
     if name == "c":
@@ -1109,7 +1117,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             cache_key = None
             cached_peak = None
             if peak_cache is not None:
-              cache_key = auto_footprint_cache_key(tuple(hit[1]))
+              cache_key = auto_footprint_cache_key(tuple(hit[1]), spec=hit[0])
               if cache_key is not None:
                 cached_peak = peak_cache.get(cache_key)
             mem_info = query_cuda_mem_info_fast(cached_peak)
@@ -1347,15 +1355,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     return passed
 
   def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state):
-    leaf_shapes = (
-      {
-        i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-        for i, lv in enumerate(leaves)
-        if isinstance(lv, (np.ndarray, DeviceArray))
-      }
-      if options.shape_specialization
-      else None
-    )
+    leaf_shapes = {
+      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+      for i, lv in enumerate(leaves)
+      if isinstance(lv, (np.ndarray, DeviceArray))
+    }
     while True:
       static = frozenset(state.static_leaves)
       keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
@@ -1407,15 +1411,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     state = ElabState(static_leaves=set(static))
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     t_elab = time.perf_counter()
-    leaf_shapes = (
-      {
-        i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-        for i, lv in enumerate(leaves)
-        if isinstance(lv, (np.ndarray, DeviceArray))
-      }
-      if options.shape_specialization
-      else None
-    )
+    leaf_shapes = {
+      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+      for i, lv in enumerate(leaves)
+      if isinstance(lv, (np.ndarray, DeviceArray))
+    }
     from .transforms import pipeline
 
     if config.print_operators or config.print_ir:

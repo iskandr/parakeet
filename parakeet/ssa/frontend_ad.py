@@ -252,11 +252,12 @@ def _bind_wrt_tree(
     pbuf = Var(f"x{idx}", c.buf.type)
     # Preserve exact offset, shape, and strides (handles strided/negative-stride views & static Const dims!)
     p_strides = None if c.contig else c.strides
+    bound_strides = _row_major_strides(c.shape) if c.contig else c.strides
     ap = ArrayParam(pbuf, c.offset, c.shape, p_strides, writes=False, disjoint=True)
     params.append(ap)
     param_origs.append(c)
     wrt_indices.append(idx)
-    bound_arr = ArrayVal(c.elt, c.shape, buf=pbuf, offset=c.offset, strides=c.strides, contig=c.contig)
+    bound_arr = ArrayVal(c.elt, c.shape, buf=pbuf, offset=c.offset, strides=bound_strides, contig=c.contig)
     return bound_arr, _WrtSlot(idx, c, True)
   if in_record or allow_static:
     return v, _StaticSlot(v)
@@ -518,7 +519,7 @@ def _lift_and_check_ssa(primal_fn: Function) -> ssa.Function:
       loop_lift.lift_loops(primal_fn)
     except Exception:
       pass
-  ssa_fn = lift_ir_to_ssa(primal_fn)
+  ssa_fn = lift_ir_to_ssa(primal_fn, allow_euclidean=True, lift_control_flow=True)
 
   def _check_no_legacy(block: list[ssa.Stmt]) -> None:
     for st in block:
@@ -595,7 +596,7 @@ def _pack_callsub_args(
       c.shape,  # keep static Const shapes visible inside subfunction!
       buf=pbuf,
       offset=c.offset,
-      strides=c.strides,
+      strides=_row_major_strides(c.shape) if c.contig else c.strides,
       contig=c.contig,
     )
   if isinstance(arg_tree, Expr):
@@ -951,7 +952,7 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
       f"cbwd_{stmt.name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
     )
     bwd_ir_fn._ssa_ad_hooks = b_hooks
-    bwd_raw_ssa = lift_ir_to_ssa(bwd_ir_fn)
+    bwd_raw_ssa = lift_ir_to_ssa(bwd_ir_fn, allow_euclidean=True, lift_control_flow=True)
     bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
 
     vm: dict[int, ir.Expr] = {}
@@ -1273,6 +1274,20 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
 # ---------------------------------------------------------------------------
 
 
+def _primal_dim_samples(el, primal_params: list[Var | ArrayParam], param_origs: list[Any]) -> dict[int, int]:
+  """Propagate concrete sample dimensions from the outer elaborator to ``primal_fn`` parameters."""
+  ds: dict[int, int] = dict(getattr(el, "dim_samples", {}))
+  for p, orig in zip(primal_params, param_origs):
+    if isinstance(p, ArrayParam) and isinstance(orig, ArrayVal):
+      for pv, od in zip(p.shape, orig.shape):
+        if isinstance(pv, Var):
+          if isinstance(od, Var) and od.uid in ds:
+            ds[pv.uid] = ds[od.uid]
+          elif isinstance(od, Const) and isinstance(od.value, int):
+            ds[pv.uid] = int(od.value)
+  return ds
+
+
 def _sub_elaborate_primal(
   el,
   mode: str,
@@ -1551,6 +1566,8 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       ir_results,
       sub_scope,
       loc=el.loc(),
+      dim_facts=dict(getattr(el, "dim_facts", {})),
+      dim_samples=_primal_dim_samples(el, primal_params, param_origs),
       subfunctions=subfunctions,
     )
     primal_fn._ssa_ad_hooks = hooks
@@ -1665,6 +1682,8 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       ir_results,
       sub_scope,
       loc=el.loc(),
+      dim_facts=dict(getattr(el, "dim_facts", {})),
+      dim_samples=_primal_dim_samples(el, primal_params, param_origs),
       subfunctions=subfunctions,
     )
     primal_fn._ssa_ad_hooks = hooks
@@ -1792,6 +1811,8 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
       ir_results,
       sub_scope,
       loc=el.loc(),
+      dim_facts=dict(getattr(el, "dim_facts", {})),
+      dim_samples=_primal_dim_samples(el, primal_params, param_origs),
       subfunctions=subfunctions,
     )
     primal_fn._ssa_ad_hooks = hooks
@@ -1908,6 +1929,8 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
       ir_results,
       sub_scope,
       loc=el.loc(),
+      dim_facts=dict(getattr(el, "dim_facts", {})),
+      dim_samples=_primal_dim_samples(el, primal_params, param_origs),
       subfunctions=subfunctions,
     )
     primal_fn._ssa_ad_hooks = hooks

@@ -549,13 +549,18 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   h_fd = tuple((a - b) / (2.0 * eps) for a, b in zip(gp, gm))
   _assert_tree_allclose(h_ssa, h_fd, rtol=1e-5, atol=1e-6)
 
-  # Verify FlashAttention VJP saves ZERO O(T^2) forward residuals (strictly O(T) m, l summaries)
-  # and uses zero atomic Scatter ops for dQ, dK, dV (all Rule 1 Map+Reduce contractions)!
+  # Verify FlashAttention VJP saves ZERO O(T^2) forward residuals (only O(T) m, l and O(T*D) O),
+  # fuses BOTH forward `flash_monoid` and backward `flash_monoid_bwd`, and uses zero atomic Scatter ops!
   reset_ad_stats()
   with par.options(ad_engine="ssa", verify=True):
     r_attn = par.show_rewrite(par.grad(_causal_attn_loss, (0, 1, 2)), q, k, v)
   meta = ad_stats.last_vjp_meta
   assert meta is not None
   for name, shp in meta["saved_intermediate_shapes"].items():
-    assert len(shp) <= 1, f"Unexpected O(T^2) saved residual {name} with shape {shp} in FlashAttention VJP"
+    assert not (len(shp) >= 2 and shp[-1] == shp[-2]), (
+      f"Unexpected O(T^2) saved residual {name} with shape {shp} in FlashAttention VJP"
+    )
   assert r_attn.after_scatters == 0, f"Expected 0 scatters (all Rule 1 Map+Reduce), got {r_attn.after_scatters}"
+  assert "flash_monoid" in r_attn.monoidal_plans and "flash_monoid_bwd" in r_attn.monoidal_plans, (
+    f"Expected flash_monoid + flash_monoid_bwd, got {r_attn.monoidal_plans}"
+  )
