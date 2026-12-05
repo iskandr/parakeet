@@ -1,4 +1,4 @@
-"""5-Op Value-Level SSA IR for Parakeet (Wave 6A, `#253`).
+"""5-Op Value-Level SSA IR for Parakeet.
 
 Separates **data-dependence topology** (5 value-level SSA primitives) from
 **algebraic combiners** (:class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`)
@@ -183,7 +183,28 @@ class Stmt:
 
 @dataclass(eq=False, slots=True)
 class Map(Stmt):
-  """Op 1: 0-dependence N-D grid reading tensors purely via :class:`TensorGet`."""
+  """Evaluate an independent body at every coordinate of an N-dimensional box, producing one or more output tensors.
+
+  Each coordinate ``indices = (i_0, ..., i_{k-1})`` in ``0 <= i_d < shape[d]``
+  runs ``body`` independently and yields one scalar per output tensor in
+  ``results``. Inputs are read purely through :class:`TensorGet` rather than raw
+  buffer pointers.
+
+  Examples of user code that lower to ``Map``: element-wise ufuncs
+  (``a + b * c``), broadcasts (``x[:, None] - y[None, :]``), transposes,
+  slices, ``par.map``, ``par.imap``, and independent comprehensions.
+
+  Attributes:
+    shape: Extent of each axis of the iteration grid (symbolic or constant ``int64``).
+    indices: Loop coordinate variables bound to ``0 <= indices[d] < shape[d]`` inside ``body``.
+    body: Local SSA statements evaluated at each coordinate (may contain nested ``Reduce`` or scalar control flow).
+    results: Output tensor :class:`Val` nodes defined by this ``Map`` (one per entry in ``yields``).
+    yields: Scalar expressions evaluated at the end of ``body`` that become ``results[k][indices]``.
+    ordered: When ``True``, iterations must execute sequentially in lexicographic index order.
+    parallel: Hint indicating whether the coordinate grid may execute in parallel.
+    schedule_hint: Optional locality/tiling schedule hint attached before bufferization.
+    loc: Optional Python source location for diagnostics and runtime error notes.
+  """
 
   shape: tuple[ir.Expr, ...]
   indices: tuple[ir.Var, ...]
@@ -204,7 +225,31 @@ class Map(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Reduce(Stmt):
-  """Op 2: N-D collapse parameterized by :class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`."""
+  """Collapse an N-dimensional coordinate grid into one or more scalar summaries using associative or ordered folds.
+
+  At each coordinate ``indices`` in ``shape``, ``pre`` runs first. If ``where``
+  is present and evaluates to ``False``, that coordinate is skipped (filtered
+  reduction); otherwise ``body`` runs and each :class:`~parakeet.syntax.ir.Fold`
+  combines its element value (plus any extra :class:`~parakeet.syntax.ir.Carry`
+  states) into the running accumulator.
+
+  Examples of user code that lower to ``Reduce``: ``np.sum``, ``np.mean``,
+  ``np.max``, ``np.argmin`` (value + winning index carry), ``np.var`` (Welford
+  monoid), online ``softmax`` / ``logsumexp``, matrix multiplication inner dot
+  products, and ``par.reduce`` / ``par.fold``.
+
+  Attributes:
+    shape: Extent of each reduced axis.
+    indices: Coordinate variables bound over ``shape`` inside ``pre`` and ``body``.
+    folds: One or more :class:`~parakeet.syntax.ir.Fold` accumulators (each may carry auxiliary state via ``carries``).
+    body: Statements evaluated for every active coordinate to compute fold inputs.
+    results: Scalar SSA :class:`Val` outputs (each fold's primary result followed by its carry results).
+    where: Optional boolean mask expression evaluated after ``pre``; elements with ``where == False`` are excluded.
+    pre: Statements executed unconditionally at every coordinate before evaluating ``where``.
+    parallel: Whether the reduction may execute as a parallel tree reduction (requires associative folds).
+    schedule_hint: Optional locality/tiling hint attached before bufferization.
+    loc: Optional Python source location.
+  """
 
   shape: tuple[ir.Expr, ...]
   indices: tuple[ir.Var, ...]
@@ -226,7 +271,12 @@ class Reduce(Stmt):
 
 @dataclass(eq=False, slots=True)
 class RecurInitRegion:
-  """Explicit boundary initialization region for one causal offset of :class:`Recur`."""
+  """Boundary initial values supplied to :class:`Recur` when a predecessor coordinate falls outside the grid.
+
+  Attributes:
+    values: One boundary scalar expression per recurrence state field.
+    body: Optional setup statements evaluated when computing ``values``.
+  """
 
   values: tuple[ir.Expr, ...]
   body: list[Stmt] = field(default_factory=list)
@@ -237,13 +287,50 @@ class RecurInitRegion:
 
 @dataclass(eq=False, slots=True)
 class Recur(Stmt):
-  """Op 3: Causal N-D recurrence unifying ``IndexScan`` (1D) and ``IndexWavefront`` (N-D).
+  """Compute a causal recurrence over a 1-D sequence or an N-dimensional grid where each cell depends on earlier cells.
 
-  ``offsets`` are strictly causal negative displacement vectors (e.g. ``((-1,),)``
-  for 1D scan, ``((-1, 0), (0, -1), (-1, -1))`` for 2D wavefront DP).
-  When ``len(shape) == 1`` and ``offsets == ((-1,),)``, lowers to ``IndexScan``
-  (enabling 3-stage parallel chunk scans via ``tile_scan.py``); otherwise lowers
-  to ``IndexWavefront`` (enabling hyperplane-blocked rolling wavefronts).
+  At each coordinate ``coord`` in ``shape``, the recurrence reads previously
+  computed state values at ``coord + offsets[k]`` (falling back to
+  ``init_regions`` when a predecessor lies outside ``[0, shape)``), executes
+  ``step_body``, and produces the new cell state ``next_vals``.
+
+  Because the dependency offsets are statically known and acyclic, the compiler
+  chooses the fastest parallel lowering automatically:
+
+  * **1-D single-step prefix scan** (``len(shape) == 1`` and ``offsets == ((-1,),)``,
+    e.g. ``np.cumsum``, ``par.scan``, 1st-order IIR ``lfilter``, or linear
+    state-space recurrences): lowers to :class:`~parakeet.syntax.ir.IndexScan`,
+    which uses a 3-stage parallel prefix scan (chunk summary -> scan summaries
+    -> apply carry) whenever the combiner is associative or affine. Scanning
+    along one axis of an N-D array wraps this 1-D ``Recur`` inside an outer
+    :class:`Map` over the remaining batch axes.
+  * **N-D causal recurrence / dynamic programming** (e.g. Smith-Waterman,
+    Needleman-Wunsch, ``par.wavefront``, or 3-D Gauss-Seidel stencils with
+    offsets like ``((-1, 0), (0, -1), (-1, -1))``): lowers to
+    :class:`~parakeet.syntax.ir.IndexWavefront`, sweeping parallel hyperplanes
+    (anti-diagonals in 2-D) in rolling memory without allocating the full grid.
+
+  Attributes:
+    shape: Extent of each causal axis of the recurrence domain.
+    indices: Coordinate variables bound to the current cell ``(i_0, ..., i_{d-1})``.
+    offsets: Strictly causal displacement vectors to predecessor cells (e.g. ``((-1,),)`` for 1-D scan or ``((-1, 0), (0, -1), (-1, -1))`` for 2-D DP).
+    fields: Scalar dtype of each state field carried from cell to cell.
+    init_regions: Boundary values used when a predecessor coordinate falls outside the domain (or along a band edge).
+    step_body: Statements executed at each cell to compute ``next_vals`` from ``predecessors`` and input tensors.
+    results: Output SSA :class:`Val` nodes (either full-grid tensors or final corner scalars, one per state field).
+    band: Optional diagonal half-width restricting 2-D evaluation to ``|i - j| <= band``.
+    predecessors: Nested tuple ``predecessors[k][f]`` of scalar variables holding state field ``f`` loaded from ``coord + offsets[k]``.
+    next_vals: Scalar expressions producing the updated state for each field at ``indices``.
+    initial: Default initial values returned when the recurrence domain is empty.
+    normal: Optional hyperplane normal vector ``h`` (requiring ``h · offset < 0`` for every offset) defining the parallel wavefront sweep direction.
+    scan_fold: For 1-D scans, the :class:`~parakeet.syntax.ir.Fold` describing the running accumulator combiner.
+    scan_emit: For 1-D scans, statements emitted at each step to yield or store the running prefix output.
+    legacy_edges: Internal compatibility flag preserving explicit 2-D top/left/corner boundary indexing.
+    track_max: When ``True`` on 2-D DP (e.g. Smith-Waterman), tracks the global maximum cell value and its ``(best_i, best_j)`` coordinates.
+    max_results: Optional ``(max_val, best_i, best_j)`` SSA outputs when ``track_max=True``.
+    parallel: Whether the recurrence may execute in parallel (chunkwise scan for 1-D, wavefront hyperplanes for N-D).
+    schedule_hint: Optional locality/tiling schedule hint attached before bufferization.
+    loc: Optional Python source location.
   """
 
   shape: tuple[ir.Expr, ...]
@@ -287,7 +374,41 @@ class Recur(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Expand(Stmt):
-  """Op 4: Two-pass lock-free 1-to-K ragged expansion (with 0/1 filter specialization)."""
+  """Produce a variable number of output elements (0, 1, or ``K``) per input coordinate without locks or dynamic resizing.
+
+  ``Expand`` executes in two parallel passes over ``shape``:
+
+  1. **Count pass:** runs ``count_body`` at every input coordinate to determine
+     how many outputs that coordinate will emit (``count_expr``; or ``0``/``1``
+     from ``keep_expr`` when ``is_filter=True``), then runs a prefix sum to
+     compute CSR row boundaries ``offsets_result`` and total output length
+     ``total_result``.
+  2. **Emit pass:** allocates exact-sized output tensors of length
+     ``total_result`` and runs ``emit_body`` in parallel for
+     ``0 <= emit_index < count``, writing each emitted item directly to its
+     disjoint slot ``offsets[i] + emit_index``.
+
+  Examples of user code that lower to ``Expand``: boolean masking
+  (``x[x > 0]`` -> ``is_filter=True``), ``par.filter``, ``par.flatmap``,
+  ``par.filter_pairs``, filtered comprehensions, and ``np.nonzero``.
+
+  Attributes:
+    shape: Extent of the input iteration domain.
+    indices: Input coordinate variables bound over ``shape``.
+    count_body: Statements run in Pass 1 to compute ``count_expr`` (or ``keep_expr`` for filters).
+    emit_body: Statements run in Pass 2 for each ``emit_index`` to compute ``emit_exprs``.
+    flat_result: Output 1-D SSA tensor(s) of length ``total_result`` holding the compacted/expanded elements (or kept indices for filters).
+    offsets_result: Optional CSR offsets tensor of length ``shape[0] + 1`` mapping each input index to its output slice.
+    total_result: Scalar ``int64`` SSA value holding the total number of emitted elements.
+    count_expr: Integer expression giving the number of outputs emitted by the current input coordinate (general expansion).
+    emit_index: Inner loop variable ``0 <= emit_index < count_expr`` used in Pass 2.
+    emit_exprs: Tuple of scalar expressions emitted into each tensor of ``flat_result``.
+    is_filter: ``True`` for the 0/1 boolean compaction specialization (lowers to :class:`~parakeet.syntax.ir.IndexFilter`).
+    keep_expr: Boolean predicate evaluated in Pass 1 when ``is_filter=True``.
+    parallel: Whether both passes may execute in parallel.
+    schedule_hint: Optional schedule hint attached before bufferization.
+    loc: Optional Python source location.
+  """
 
   shape: tuple[ir.Expr, ...]
   indices: tuple[ir.Var, ...]
@@ -322,7 +443,13 @@ VALID_SCATTER_OPS = frozenset({"add", "mul", "min", "max", "bitand", "bitor", "b
 
 @dataclass(eq=False, slots=True)
 class ScatterUpdate:
-  """One destination update inside :class:`Scatter`."""
+  """One value channel accumulated into a destination tensor by :class:`Scatter`.
+
+  Attributes:
+    value: Scalar expression contributed by the current source coordinate.
+    op: Combining operation (``"add"``, ``"mul"``, ``"min"``, ``"max"``, bitwise op, ``"fold"``, or ``"assign"``).
+    fold: Optional custom :class:`~parakeet.syntax.ir.Fold` when ``op == "fold"``.
+  """
 
   value: ir.Expr
   op: str
@@ -331,12 +458,38 @@ class ScatterUpdate:
 
 @dataclass(eq=False, slots=True)
 class Scatter(Stmt):
-  """Op 5: Indexed accumulation producing a new SSA tensor version.
+  """Accumulate values computed over a source grid into computed destination coordinates of one or more tensors.
 
-  Associative/commutative ops (``add``/``min``/``max``/``mul``/``bit*``/custom
-  ``Fold``) may parallelize. Explicit ``op="assign"`` MUST set ``ordered=True``
-  and is never reordered as a commutative fold when duplicate destinations are
-  possible.
+  Starting from ``init_tensor``, visits every coordinate ``indices`` in
+  ``shape`` (skipping coordinates where ``where`` is ``False``), evaluates
+  ``body`` and destination coordinates ``dests``, and combines each channel's
+  ``updates[c].value`` into ``result[c][dests]`` using ``updates[c].op``.
+  Because SSA tensors are immutable values, ``result`` is a new tensor version
+  (lowered to in-place updates when ``init_tensor`` has no later live uses).
+
+  Examples of user code that lower to ``Scatter``: ``par.scatter_add``,
+  ``par.scatter_reduce``, ``np.bincount``, ``np.add.at``, ``df.groupby(...).agg(...)``,
+  and the reverse-mode adjoint of array indexing/gather (``x[idx]``).
+
+  Associative/commutative ops (``add``, ``mul``, ``min``, ``max``, bitwise ops)
+  execute in parallel via thread-privatized histograms or GPU atomics. Plain
+  overwrites (``op="assign"``) require ``ordered=True`` so duplicate destination
+  indices preserve deterministic last-write-wins semantics.
+
+  Attributes:
+    shape: Extent of the source iteration grid.
+    indices: Source coordinate variables bound over ``shape``.
+    updates: One :class:`ScatterUpdate` per destination tensor channel.
+    dests: Destination coordinate expressions (one per axis of the destination tensor).
+    init_tensor: Starting SSA tensor(s) before accumulation.
+    result: Output SSA tensor(s) produced after all updates are applied.
+    where: Optional boolean guard expression; coordinates where ``where`` is false do not update destinations.
+    ordered: When ``True``, updates execute sequentially in source-index order (mandatory for ``op="assign"``).
+    body: Local statements evaluated at each source coordinate before computing ``dests`` and ``updates``.
+    dest_size: Optional flat destination element count used for privatization sizing.
+    parallel: Whether the scatter may execute in parallel.
+    schedule_hint: Optional schedule hint attached before bufferization.
+    loc: Optional Python source location.
   """
 
   shape: tuple[ir.Expr, ...]

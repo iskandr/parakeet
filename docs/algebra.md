@@ -49,11 +49,7 @@ derives four reusable relations across statement and helper boundaries:
   records expressions factoring across disjoint axis subsets via a binary
   combine op (outer products/sums).
 
-!!! note "In-progress Wave 6 caching (`AnalysisContext`, `#253`)"
-    Shared incremental `AnalysisContext` caching of `(def_use, index_facts,
-    buffer_alias, algebraic_laws, algebraic_graph)` across middle-end passes is
-    part of the in-progress Wave 6 architecture (not yet wired into the default
-    `pipeline.run` loop on `master`).
+Shared incremental `AnalysisContext` caches `(def_use, index_facts, buffer_alias, algebraic_laws)` across middle-end passes inside `pipeline.run` and invalidates selectively on IR mutations.
 
 ---
 

@@ -434,6 +434,10 @@ full adapter tables and version compatibility details.
 
 ::: parakeet.verify
 
+::: parakeet.LoweringLevel
+
+::: parakeet.verify_level
+
 ::: parakeet.check_target_hull
 
 ::: parakeet.verify_target_hull

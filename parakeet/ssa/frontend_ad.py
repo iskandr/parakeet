@@ -36,6 +36,7 @@ from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, Closure, describe
 from ..transforms.ad_builders import flatten_tree, unflatten_tree, zero_like_leaf, zero_like_tree
 from ..transforms.derivatives import is_float
+from ..transforms.verify import LoweringLevel, verify_level
 from ..transforms.verify import verify as verify_ir
 from . import ir as ssa
 from .autodiff import (
@@ -593,10 +594,10 @@ def _lift_and_check_ssa(primal_fn: Function) -> ssa.Function:
   if has_callsub:
     raise _SSAAdFallback("unlifted CallSub")
   if _cfg.config.verify:
-    verify_ssa(ssa_fn, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
+    verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
   ssa_fn = pre_ad_simplify_ssa(ssa_fn)
   if _cfg.config.verify:
-    verify_ssa(ssa_fn, f"frontend_ad simplify ({primal_fn.name})", allow_legacy=False)
+    verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad simplify ({primal_fn.name})", allow_legacy=False)
   return ssa_fn
 
 
@@ -1899,6 +1900,10 @@ def _sub_elaborate_primal(
       raw_out = call_cb()
   finally:
     el._ssa_ad_ctx = saved_ctx
+  if getattr(el, "_deferred_restart", None) is not None:
+    from ..frontend.elab import Restart
+
+    raise Restart(el._deferred_restart)
   _check_no_input_buffer_mutation(el, sub_block, primal_params or [], param_origs or [], all_in_vals or [])
   sub_scope._ssa_stmt_blame = ctx.stmt_blame
   return raw_out, sub_block, sub_scope, subfunctions, hooks

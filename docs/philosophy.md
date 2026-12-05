@@ -16,11 +16,10 @@ operators plus [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_
    layouts, and container schemas. Static parameters (`axis=`, tuple length,
    size-1 broadcast axes) specialize automatically; finite power-of-2 shape
    buckets (`DimInfo`) let aligned dimensions share one branchless tiled binary.
-2. **Direct elaboration into coordinate-indexed operators.** NumPy expressions,
+2. **Direct lowering into coordinate-indexed operators.** NumPy expressions,
    comprehensions, PyTorch modules, pandas DataFrames, and `par.*` calls
-   elaborate directly into coordinate-indexed operators, folding broadcasts,
-   transposes, and slices into index arithmetic with no separate middle-end
-   indexification pass.
+   lower directly into coordinate-indexed operators, folding broadcasts,
+   transposes, and slices into index arithmetic up front.
 3. **Algebraic optimization before lowering.** Property inference, Generalized
    Variable Elimination (GVE), contraction-marginal and contraction-scan
    pushdown, fusion, rescaled monoidal tiling (FlashAttention, Cut

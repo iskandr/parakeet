@@ -38,7 +38,7 @@ from . import (
   tiling,
 )
 from .analysis_context import AnalysisContext, current_analysis_context
-from .verify import verify, verify_schedule, verify_target_hull
+from .verify import LoweringLevel, verify, verify_level, verify_target_hull
 
 
 @dataclass(slots=True)
@@ -269,7 +269,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       if verify_analysis:
         ctx.verify_against_fresh(fn, after_pass="ssa ir")
       if check:
-        verify(fn, "after ssa bufferize", verify_subs=False)
+        verify_level(fn, LoweringLevel.BUFFERIZED_OPS, "after ssa bufferize", verify_subs=False)
       if trace is not None:
         trace("ssa ir", fn)
     for name, apply in post_ssa_passes:
@@ -280,7 +280,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
           trace(name, fn)
   schedule.schedule_ops(fn, options)
   if check:
-    verify_schedule(fn, "after schedule")
+    verify_level(fn, LoweringLevel.SCHEDULED_OPS, "after schedule", verify_subs=False)
   if trace is not None:
     trace("schedule", fn)
   t_low0 = time.perf_counter()
@@ -288,8 +288,9 @@ def run(fn: ir.Function, options, trace=None) -> None:
   target = getattr(options, "target", None)
   lowering.lower(fn, target=target, tiling=bool(getattr(options, "tiling", True)))
   if check:
-    verify(fn, "after lowering")
-  verify_target_hull(fn, target)
+    verify_level(fn, LoweringLevel.LOWERED_LOOPS, "after lowering", target=target)
+  else:
+    verify_target_hull(fn, target)
   fn._analysis_stats = dict(ctx.stats)
   fn._compile_timings = {
     "middle_end_ms": middle_end_ms,

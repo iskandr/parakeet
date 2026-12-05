@@ -61,19 +61,18 @@ they are module-qualified as `ssa.Map`, `ssa.If`, `ssa.Function` alongside
 
 ---
 
-## Direct staged elaboration (no separate `indexify` pass) {#what-the-index-prefix-means}
+## Coordinate-indexed lowering {#what-the-index-prefix-means}
 
 At the Python surface, operations are *array-driven* (`X[:, None] - Y[None, :]`,
 `X.T`, `X[::2]`, `np.sum(x, axis=1)`). Optimizing array-driven nodes directly
 causes a combinatorial explosion of rules (`Map ∘ Transpose`,
 `Reduce ∘ Broadcast`, …).
 
-Parakeet avoids a separate middle-end "indexification" pass altogether:
-**staged frontend elaboration** turns delayed array expressions directly into
-coordinate-driven operators parameterized only by an integer coordinate box
+Instead, Parakeet's frontend turns delayed array expressions directly into
+coordinate-indexed operators parameterized only by an integer coordinate box
 `shape = (N₀, N₁, …)` and a body indexed by integer coordinates `(i, j, …)`.
 Views, broadcasts, transposes, slices, and ragged CSR accesses disappear into
-plain coordinate indexing during elaboration itself:
+plain coordinate indexing during frontend lowering:
 
 * `x[:, None] - y[None, :]`, `x.T * 2.0`, `par.allpairs(...)`, and independent
   comprehensions all elaborate directly to [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
@@ -84,8 +83,8 @@ plain coordinate indexing during elaboration itself:
   (lifted to [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)).
 
 <figure markdown="span">
-  ![Staged elaboration collapses diverse array-driven Python and NumPy operations directly into coordinate-driven IndexMap and IndexReduce primitives](assets/diag-indexification.svg)
-  <figcaption><strong>Figure 1.</strong> Staged frontend elaboration lowers broadcasts, transposes, slices, comprehensions, and explicit <code>par.*</code> calls directly into coordinate-driven <code>IndexMap</code> and <code>IndexReduce</code> operators with no separate middle-end indexification pass.</figcaption>
+  ![Frontend coordinate lowering turns diverse Python and NumPy operations directly into coordinate-indexed IndexMap and IndexReduce primitives](assets/diag-indexification.svg)
+  <figcaption><strong>Figure 1.</strong> Frontend lowering turns broadcasts, transposes, slices, comprehensions, and explicit <code>par.*</code> calls directly into coordinate-indexed <code>IndexMap</code> and <code>IndexReduce</code> operators.</figcaption>
 </figure>
 
 ---
@@ -123,13 +122,11 @@ combiners** ([`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) +
   and mutations as versioned SSA tensors; `bufferize_ssa_to_ir` reuses storage
   in-place when no earlier SSA consumer remains live past the mutation point and
   inserts minimal copy-on-write copies otherwise.
-* **Shipping status vs. Wave 6 target:** `pipeline.run` always lifts `Index*`
-  IR to 5-op SSA, runs `verify_ssa` + `ssa_algebraic_simplify`, and bufferizes
-  back to `Index*` IR **before** running middle-end optimization and
-  [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling
-  (skippable for pass bisection via `skip_transforms=("ssa ir",)`). Moving
-  autodiff and unified [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling directly onto the SSA IR ahead of
-  late bufferization is in-progress Wave 6 work (`#253` / `#133`).
+* **Pipeline integration:** `pipeline.run` lifts elaborated functions to 5-op
+  SSA, runs [`verify_level`](api.md#parakeet.verify_level) + `ssa_algebraic_simplify`, and bufferizes to
+  `Index*` IR ahead of fusion, [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling, and target lowering
+  (skippable for pass bisection via `skip_transforms=("ssa ir",)`). All public
+  autodiff APIs differentiate directly on this 5-op SSA IR.
 
 <figure markdown="span">
   ![Parakeet index-space operator basis: irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule](assets/diag-operator-basis.svg)
@@ -172,11 +169,22 @@ strictly left-to-right to preserve exact tie and NaN rules.
 
 ### [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) / 1D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) {#scan}
 
-1-D causal prefix `y[i] = x₀ ⊕ … ⊕ xᵢ` with a fused `emit` block (represented
-in `parakeet/ssa/` as rank-1 [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) with `offsets = ((-1,),)`). Associative
-combiners execute via a 3-stage parallel chunk scan; affine and bilinear
-recurrences rewrite via
+A running prefix fold `y[i] = x₀ ⊕ … ⊕ xᵢ` along a single axis (represented
+in `parakeet/ssa/` as a 1-D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) with `offsets = ((-1,),)`). When the
+combiner is associative, it lowers to a 3-stage parallel prefix scan (fold
+chunks in parallel → scan chunk summaries → apply block carries); affine and
+bilinear recurrences trigger
 [chunkwise state-space duality](algebra.md#chunkwise-state-space-duality).
+
+* **Why is `IndexScan` 1-D? What about N-D scans?**
+  * Scanning along one axis of an N-D array (e.g. `np.cumsum(X, axis=1)`) wraps
+    a 1-D [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) inside an outer [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap) over the remaining batch axes.
+  * Multi-axis separable scans (such as a 2-D summed-area table
+    `cumsum(cumsum(X, axis=0), axis=1)`) compose as sequential 1-D parallel
+    prefix scans, one per axis.
+  * Coupled multi-axis recurrences where cell `(i, j)` depends simultaneously on
+    `(i - 1, j)`, `(i, j - 1)`, and `(i - 1, j - 1)` have no 1-D associative
+    prefix tree and lower to hyperplane-parallel [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) instead.
 
 <figure markdown="span">
   ![IndexScan traversal contour: causal prefix chain and 3-stage parallel chunk scan](assets/op-index-scan.svg)
@@ -196,8 +204,11 @@ enabling direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` a
 
 ### [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) / [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) {#expand}
 
-Lock-free two-pass `1-to-K` ragged expansion (`count_body` → exclusive prefix
-sum → parallel `emit_body`) producing `(flat_vals, offsets, total)`. Powers
+Produces a variable number of output elements (`0, 1, ..., K`) for each input
+coordinate without locks or dynamic resizing. Pass 1 counts how many outputs
+each input item produces and computes their starting offsets via a prefix sum;
+Pass 2 allocates exact-sized flat output buffers and fills every item's slice
+in parallel, returning `(flat_vals, offsets, total)`. Powers
 [`par.flatmap`](api.md#parakeet.flatmap), [`par.filter_pairs`](api.md#parakeet.filter_pairs), ragged comprehensions, and [`RaggedArray`](api.md#parakeet.RaggedArray)
 gathers.
 
