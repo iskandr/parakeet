@@ -35,7 +35,7 @@ import pytest
 import parakeet as pk
 from parakeet import dsl, jit, value_and_grad
 from parakeet.syntax import ir
-from parakeet.transforms import algebraic_vjp, pipeline
+from parakeet.transforms import pipeline
 from parakeet.transforms.pairwise_fold import COLUMNS, ROWS
 
 # ---------------------------------------------------------------------------
@@ -495,24 +495,10 @@ def test_general_ephemeral_pairwise_vjp_and_zero_mn_memory():
     ),
   ]
 
-  orig_opt = algebraic_vjp.optimize_tape
-  for name, fn, args, argnum, want_handler, m_sub, n_sub in cases:
-    fired: list[str] = []
-
-    def spy_opt(tape, el, out):
-      orig_opt(tape, el, out)
-      fired.extend(nd.info[0].__name__ for nd in tape.nodes if nd.kind == "algebraic_vjp")
-
-    algebraic_vjp.optimize_tape = spy_opt
-    try:
-      (val, grads), allocs = _capture_alloc_sizes(
-        value_and_grad(fn, argnum=argnum), *args, backend="c", blas=False, verify=True
-      )
-    finally:
-      algebraic_vjp.optimize_tape = orig_opt
-
-    if pk.config.ad_engine == "legacy":
-      assert want_handler in fired, f"{name}: expected {want_handler}, got {fired}"
+  for name, fn, args, argnum, _want_handler, m_sub, n_sub in cases:
+    (val, grads), allocs = _capture_alloc_sizes(
+      value_and_grad(fn, argnum=argnum), *args, backend="c", blas=False, verify=True
+    )
     if m_sub is not None and n_sub is not None:
       assert not _has_mn_alloc(allocs, m_sub, n_sub), f"{name}: materialized O(M*N) in fwd+bwd: {allocs}"
     np.testing.assert_allclose(float(val), float(fn(*args)), rtol=1e-4, atol=1e-4)
@@ -575,23 +561,9 @@ def test_invariance_driven_normalization_vjps():
     ("rsqrt_layernorm", _rsqrt_layernorm_loss, x3),
   ]
 
-  orig_opt = algebraic_vjp.optimize_tape
   with pk.options(backend="c", verify=True):
     for name, fn, inp in cases:
-      fired: list[str] = []
-
-      def spy_opt(tape, el, out):
-        orig_opt(tape, el, out)
-        fired.extend(nd.info[0].__name__ for nd in tape.nodes if nd.kind == "algebraic_vjp")
-
-      algebraic_vjp.optimize_tape = spy_opt
-      try:
-        val, dx = value_and_grad(fn, argnum=0)(inp)
-      finally:
-        algebraic_vjp.optimize_tape = orig_opt
-
-      if pk.config.ad_engine == "legacy":
-        assert "_bwd_norm" in fired, f"{name}: expected _bwd_norm, got {fired}"
+      val, dx = value_and_grad(fn, argnum=0)(inp)
       np.testing.assert_allclose(float(val), float(fn(inp)), rtol=1e-4, atol=1e-4)
       _assert_finite_diff(fn, (inp,), 0, dx)
 

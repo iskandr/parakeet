@@ -85,6 +85,7 @@ class TensorType:
 
 
 ValueType = ScalarType | TensorType | BufType
+"""Union of types carried by an SSA :class:`Val` (scalar, value-level tensor, or low-level buffer)."""
 
 
 class Val(ir.Expr):
@@ -172,6 +173,8 @@ class IndexTileHint:
 
 
 class Stmt:
+  """Base class for all statements in the 5-op value-level SSA IR."""
+
   __slots__ = ()
 
 
@@ -480,6 +483,8 @@ class Phi:
 
 @dataclass(eq=False, slots=True)
 class If(Stmt):
+  """Structured SSA conditional merging branch outputs through explicit :class:`Phi` nodes."""
+
   cond: ir.Expr
   then: list[Stmt]
   orelse: list[Stmt]
@@ -501,6 +506,8 @@ class LoopCarry:
 
 @dataclass(eq=False, slots=True)
 class ForRange(Stmt):
+  """Structured SSA counted loop ``for var in range(start, stop, step)`` with explicit :class:`LoopCarry` state."""
+
   var: ir.Var
   start: ir.Expr
   stop: ir.Expr
@@ -517,6 +524,8 @@ class ForRange(Stmt):
 
 @dataclass(eq=False, slots=True)
 class While(Stmt):
+  """Structured SSA ``while`` loop with explicit condition block and :class:`LoopCarry` state."""
+
   body: list[Stmt]
   scope: ir.Scope | None = None
   cond: ir.Expr | None = None
@@ -573,6 +582,8 @@ class CustomAD(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Check(Stmt):
+  """Runtime assertion that raises ``err`` with formatted ``args`` if ``cond`` is false."""
+
   cond: ir.Expr
   err: ir.ErrorInfo
   args: tuple[ir.Expr, ...] = ()
@@ -580,6 +591,8 @@ class Check(Stmt):
 
 @dataclass(eq=False, slots=True)
 class CallSub(Stmt):
+  """Invoke an outlined sub-function ``subfunctions[sub_idx]`` with ``args``, defining SSA ``outs``."""
+
   sub_idx: int
   args: tuple[ir.Expr, ...]
   outs: tuple[Val, ...]

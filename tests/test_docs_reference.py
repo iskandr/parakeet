@@ -131,3 +131,35 @@ def test_all_api_and_ir_crosslinks_resolve():
       if frag not in table[target_file]:
         broken.append((str(md.relative_to(DOCS)), target_file, frag))
   assert not broken, f"Broken reference cross-links: {broken}"
+
+
+def test_reference_entries_resolve_source_links_and_no_split_support_tables():
+  """Every documented symbol in api.md / ir-reference.md resolves to a source link,
+  and docs contain no two-column Supported vs Not-supported tables."""
+  import importlib.util
+
+  hook_path = DOCS.parent / "tools" / "mkdocs_source_links.py"
+  spec = importlib.util.spec_from_file_location("mkdocs_source_links", hook_path)
+  assert spec is not None and spec.loader is not None
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+
+  missing_src: list[str] = []
+  for ref_file in ("api.md", "ir-reference.md"):
+    for sym in sorted(_DIRECTIVE_RE.findall((DOCS / ref_file).read_text(encoding="utf-8"))):
+      loc = mod._resolve_symbol_location(sym)
+      if loc is None or not loc[0]:
+        missing_src.append(sym)
+  assert not missing_src, f"Reference symbols missing source links: {missing_src}"
+
+  bad_tables: list[str] = []
+  for md in sorted(DOCS.rglob("*.md")):
+    lines = md.read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+      if line.startswith("|") and i + 1 < len(lines) and lines[i + 1].startswith("|---"):
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        has_sup = any(re.search(r"(?<!not )\bsupported\b", c, re.I) for c in cols)
+        has_unsup = any(re.search(r"\b(?:not supported|unsupported)\b", c, re.I) for c in cols)
+        if has_sup and has_unsup:
+          bad_tables.append(f"{md.relative_to(DOCS)}:{i + 1}: {line}")
+  assert not bad_tables, f"Found combined Supported/Unsupported table(s): {bad_tables}"

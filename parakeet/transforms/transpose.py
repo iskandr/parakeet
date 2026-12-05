@@ -15,10 +15,10 @@ Provides:
 from __future__ import annotations
 
 from ..errors import TypeInferenceError
+from ..ssa.frontend_ad import jvp_call, vjp_apply
 from ..syntax.ir import Const, Expr
 from ..syntax.values import ArrayVal
-from .ad_loops import zero_like_tree
-from .jvp import jvp_call, vjp_apply
+from .ad_builders import zero_like_tree
 
 
 def linear_transpose_apply(el, linear_fn, example_inputs, cotangent, what: str = "linear_transpose"):

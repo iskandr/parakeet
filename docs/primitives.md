@@ -53,8 +53,8 @@ In contrast, `parakeet.ssa.ir` is **value-level tensor SSA**:
   autodiff (`ssa_jvp` / `ssa_vjp` / `ssa_hvp`), algebraic fusion, and
   rematerialization sound by construction.
 
-*(Namespace note: `parakeet.ssa.ir` defines `Map`, `Reduce`, `Recur`, `Expand`,
-`Scatter`, and value-level control-flow nodes `If`, `Phi`, `ForRange`, `While`,
+*(Namespace note: `parakeet.ssa.ir` defines [`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand),
+[`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter), and value-level control-flow nodes `If`, `Phi`, `ForRange`, `While`,
 `Function`, `Check`, `CallSub`. Inside compiler passes that handle both IRs,
 they are module-qualified as `ssa.Map`, `ssa.If`, `ssa.Function` alongside
 `ir.IndexMap`, `ir.If`, `ir.Function` from `parakeet.syntax.ir`.)*
@@ -162,7 +162,7 @@ normalizers (`mean`, `var`, `softmax`) lower as structured [`Fold`](ir-reference
 rather than separate operators. Associative combiners
 (built-in or proven by
 [algebraic property inference](algebra.md#algebraic-property-inference)) run as
-parallel trees; ordered [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) folds (`argmin`, `par.fold`, `topk_fold`) merge
+parallel trees; ordered [`Carry`](ir-reference.md#parakeet.syntax.ir.Carry) folds (`argmin`, [`par.fold`](operators.md#fold), `topk_fold`) merge
 strictly left-to-right to preserve exact tie and NaN rules.
 
 <figure markdown="span">
@@ -185,7 +185,7 @@ recurrences rewrite via
 
 ### [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) (`is_filter=True`) {#filter-and-expand}
 
-`Filter` ([`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter)) is the `K ∈ {0, 1}` specialization of `Expand`,
+`Filter` ([`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter)) is the `K ∈ {0, 1}` specialization of [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand),
 enabling direct algebraic simplification rules `Filter ∘ Filter → p ∧ q` and
 `Filter ∘ Reduce → IndexReduce(where=p)` with zero intermediate allocation.
 

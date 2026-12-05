@@ -12,21 +12,33 @@ time into arrays and scalars.
 
 ---
 
-## Supported vs. unsupported Python subset
+## Supported & unsupported Python subset
 
 Parakeet compiles the numerical array subset of Python and fails loudly with a
 source-located `CompileError` / `UnsupportedError` / `TypeError` whenever you
 step outside it (see [Supported functions](supported.md) for the complete
 function inventory and [Design & boundaries](philosophy.md#current-boundaries)
-for backend and autodiff boundaries):
+for backend and autodiff boundaries).
 
-| Area | Supported (compiled) | Not supported (`UnsupportedError` / `TypeError`) |
-|---|---|---|
-| **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), `par.*` operators | `np.ndarray(dtype=object)`, dynamic-`ndim` ops (e.g. `np.squeeze(x)` without `axis=`), `np.fft` |
-| **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` | `try` / `except` / `finally`, `with` context managers, `yield` / `yield from`, `async def` |
-| **Functions & scope** | Nested `def`, `lambda`, closures, live globals, `*args` / `**kwargs`, `functools.partial`, `operator.*` | Direct or mutual recursion (helpers inline statically), `global` / `nonlocal` mutation, `import` / `class` inside `@jit` |
-| **Comprehensions & builtins** | Array/ragged/dict/set comprehensions, `range`, `zip`, `enumerate`, `itertools`, `sorted(..., reverse=...)`, `assert`, `raise` (literal message), compile-time `str` / f-strings | `print()`, file/network I/O, runtime string formatting, `eval` / `exec` |
-| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, local `[]` / `set()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) | Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic `setattr` / reflection |
+### Supported (compiled)
+
+| Area | Supported features |
+|---|---|
+| **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), [`par.*` operators](operators.md) |
+| **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` |
+| **Functions & scope** | Nested `def`, `lambda`, closures, live globals, `*args` / `**kwargs`, `functools.partial`, `operator.*` |
+| **Comprehensions & builtins** | Array/ragged/dict/set comprehensions, `range`, `zip`, `enumerate`, `itertools`, `sorted(..., reverse=...)`, `assert`, `raise` (literal message), compile-time `str` / f-strings |
+| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, local `[]` / `set()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) |
+
+### Not supported (`UnsupportedError` / `TypeError`)
+
+| Area | Not supported |
+|---|---|
+| **Arrays & math** | `np.ndarray(dtype=object)`, dynamic-`ndim` ops (e.g. `np.squeeze(x)` without `axis=`), `np.fft` |
+| **Control flow** | `try` / `except` / `finally`, `with` context managers, `yield` / `yield from`, `async def` |
+| **Functions & scope** | Direct or mutual recursion (helpers inline statically), `global` / `nonlocal` mutation, `import` / `class` inside `@jit` |
+| **Comprehensions & builtins** | `print()`, file/network I/O, runtime string formatting, `eval` / `exec` |
+| **Compile-time structs & containers** | Cyclic object graphs, opaque Python handles, heterogeneous runtime dicts/lists, dynamic `setattr` / reflection |
 
 ---
 
@@ -152,7 +164,7 @@ class Portfolio:
 ```
 
 * Attribute updates (`self.x = v`) functionally rebind the local compile-time
-  struct inside `@par.jit` (and differentiate cleanly under `par.grad` /
+  struct inside `@par.jit` (and differentiate cleanly under [`par.grad`](api.md#parakeet.grad) /
   [`par.jvp`](api.md#parakeet.jvp)), leaving the caller's Python object unchanged. Always return
   updated structs.
 * Walk arbitrary nested tuples, dicts, dataclasses, and `par.nn.Module` trees

@@ -878,7 +878,6 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       shape_specialization=config.shape_specialization,
       fast_math=config.fast_math,
       verify=config.verify_analysis,
-      ad_engine=config.ad_engine,
     )
 
   def _build_options(self, backend: Backend) -> Options:
@@ -1557,6 +1556,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
   @property
   def specializations(self) -> list[Specialization]:
+    """Return all cached :class:`Specialization` entries compiled for this function so far."""
     table = _tables.get(self.fn.__code__)
     if table is None:
       return []

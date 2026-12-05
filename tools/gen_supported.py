@@ -59,12 +59,20 @@ def names_in(module, prefix: str, *, exclude: frozenset[str] = frozenset()) -> l
   return sorted(out)
 
 
-def table(names: list[str], cols: int = 4) -> str:
+def table(names: list[str], cols: int = 4, *, link_fn=None) -> str:
   rows = [names[i : i + cols] for i in range(0, len(names), cols)]
   lines = ["| " + " | ".join([""] * cols) + " |", "|" + "---|" * cols]
   for r in rows:
     r = r + [""] * (cols - len(r))
-    lines.append("| " + " | ".join(f"`{n}`" if n else "" for n in r) + " |")
+    cells = []
+    for n in r:
+      if not n:
+        cells.append("")
+      elif link_fn is not None:
+        cells.append(f"[`{n}`]({link_fn(n)})")
+      else:
+        cells.append(f"`{n}`")
+    lines.append("| " + " | ".join(cells) + " |")
   return "\n".join(lines)
 
 
@@ -145,7 +153,7 @@ def main() -> None:
     "",
     "## Parakeet operators",
     "",
-    table(sorted(f"parakeet.{n}" for n in _PARAKEET_OPERATORS)),
+    table(sorted(f"parakeet.{n}" for n in _PARAKEET_OPERATORS), link_fn=lambda n: f"api.md#{n}"),
     "",
     "## Explicitly not supported",
     "",

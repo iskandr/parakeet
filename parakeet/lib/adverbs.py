@@ -202,6 +202,7 @@ def map(el, f, *args, axis=0):  # noqa: A001
 
 
 each = map
+"""Alias for :func:`map`: apply a function in parallel along an axis (or element-wise)."""
 _MAP = map  # the adverbs below take a keyword argument called ``map``
 
 
@@ -428,19 +429,6 @@ def _reduce(el, f, x, init, axis, what: str):
       )
 
     return build_map(el, out_shape, at_out, what)
-  tape = el.tape
-  if tape is not None and not tape.muted and isinstance(f, prims.UFunc) and f.name in ("add", "mul", "min", "max"):
-    if (init is None or isinstance(init, Expr)) and (
-      tape.is_active(el, x) or (init is not None and tape.is_active(el, init))
-    ):
-      # the reductions that have a derivative rule
-      from .numpy_lib import _reduce_prim
-
-      return _reduce_prim(el, f.name, x, ax, init, what)
-  if tape is not None and not tape.muted and (init is None or isinstance(init, Expr)):
-    if (ax is None or x.rank == 1) and x.rank > 0 and (tape.is_active(el, x) or tape.is_active(el, init)):
-      # any other function: keep the running values and replay the fold backwards
-      return tape.fold(el, combine, x, init, what)
   if ax is None and not isinstance(init, ArrayVal):
     if x.rank == 0:
       v = el.as_scalar(x)
@@ -717,8 +705,6 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
   """Internal implementation of :func:`fold` accepting host IR-builder callbacks."""
   from ..syntax import ir
 
-  if el.tape is not None and not el.tape.muted:
-    raise el.no_derivative("differentiation through a custom fold is not implemented")
   x = el.as_array(_arrayish(el, x))
   if x.rank == 0:
     raise el.error(TypeInferenceError, "fold needs an array with at least one dimension")
@@ -1009,8 +995,6 @@ def _scan_structured(el, f, x, init, emit=None):
   if parsed is None:
     return None
   in_tree, in_arrays, n = parsed
-  if el.tape is not None and not el.tape.muted:
-    raise el.no_derivative("differentiation through a structured scan is not implemented")
 
   init_flat: list[Expr] | None = None
   if init is not None:
@@ -1103,17 +1087,12 @@ def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A0
 
 
 scan = LibFunction("scan", _scan_entry)
+"""Running prefix fold ``scan(f, *args, init=None, axis=0, map=None, emit=None)`` compiling associative combiners to parallel 3-stage prefix scans."""
 
 
 def _scan(el, f, x, init, axis):
   x = el.as_array(_arrayish(el, x))
   ax = _axis_arg(el, axis)
-  tape = el.tape
-  if tape is not None and not tape.muted and isinstance(f, prims.UFunc) and f.name == "add" and init is None:
-    if tape.is_active(el, x):
-      from .numpy_lib import _cumulative
-
-      return _cumulative(el, x, None if ax is None else Const(ax, I), "add", None)
   if isinstance(init, ArrayVal) and init.rank == 0:
     init = el.as_scalar(init)
   if init is not None and not isinstance(init, Expr):
@@ -1126,12 +1105,6 @@ def _scan(el, f, x, init, axis):
     if x.rank != 1:
       x = el.flat_view(x)
     x = _prepare(el, x)
-    if (
-      tape is not None and not tape.muted and (tape.is_active(el, x) or (init is not None and tape.is_active(el, init)))
-    ):
-      from ..transforms.ad_loops import differentiate_scan
-
-      return differentiate_scan(tape, el, combine, x, init, "scan")
     return scan_values(el, x.shape[0], lambda i: el.tmp(el.elem(x, (i,)), "x"), combine, init)
   return scan_axis(el, x, norm_axis(el, ax, x.rank), combine, init)
 
@@ -1380,18 +1353,6 @@ def _scatter_add_impl(
       )
 
   elt = out_elt if out_elt is not None else (val_arr.elt.strong if val_arr is not None else Int64)
-  tape = el.tape
-  if tape is not None and not tape.muted and val_arr is not None and tape.is_active(el, val_arr):
-    from ..transforms.autodiff import Node
-
-    with tape.computing(el):
-      out = _emit_scatter_add(
-        el, size, idx_arr, val_arr, elt, check_bounds=not ignore_oob, where=where_arr, ignore_oob=ignore_oob
-      )
-    node = Node("scatter_add", (val_arr,), (idx_arr, where_arr, ignore_oob))
-    tape.record(el, node)
-    tape.register(el, node, out)
-    return out
   return _emit_scatter_add(
     el, size, idx_arr, val_arr, elt, check_bounds=not ignore_oob, where=where_arr, ignore_oob=ignore_oob
   )
@@ -1430,6 +1391,7 @@ def _scatter_add_entry(el, n, idx, values, where=None):
 
 
 scatter_add = _ScatterAddFunction("scatter_add", _scatter_add_entry)
+"""Accumulate ``values[i]`` into bin ``idx[i]`` of a zero-initialized array of length ``n`` (optionally guarded by ``where``)."""
 
 
 _SCATTER_OP_ALIASES = {
@@ -1500,6 +1462,7 @@ class _ScatterReduceFunction(LibFunction):
 
 
 scatter_reduce = _ScatterReduceFunction("scatter_reduce", _scatter_reduce_entry)
+"""Associative scatter-reduce ``out[idx[i]] = op(out[idx[i]], values[i])`` supporting ``add``, ``mul``, ``min``, and ``max``."""
 
 
 class FixedList:
@@ -1573,6 +1536,7 @@ def _fixed_list_entry(el, capacity, dtype=np.float32):
 
 
 fixed_list = _FixedListFunction("fixed_list", _fixed_list_entry)
+"""Create a fixed-capacity stack-allocated scratch list (zero ``malloc``) usable inside CPU, CUDA, and Metal parallel loops."""
 
 
 def _bool():
@@ -1767,45 +1731,30 @@ def topk_fold(el, k, scores, *, axis=-1, largest=True):
   ax = norm_axis(el, axis, arr.rank)
   elt = arr.elt.strong
 
-  tape = el.tape
-  jvp = el.jvp
-  need_tape = tape is not None and not tape.muted and elt.kind == "f" and tape.is_active(el, arr)
-  need_jvp = jvp is not None and not jvp.muted and elt.kind == "f" and jvp.has_tangent(el, arr)
-  if need_tape or need_jvp:
-    if need_tape:
-      tape.muted += 1
-    if need_jvp:
-      jvp.muted += 1
-    try:
-      vals, idxs = topk_fold.impl(el, k_int, arr, axis=ax, largest=largest_b)
-    finally:
-      if need_tape:
-        tape.muted -= 1
-      if need_jvp:
-        jvp.muted -= 1
-    if need_jvp:
-      d_arr = jvp.tangent_array(el, arr)
-      if d_arr is not None:
-        with jvp.computing(el):
-          d_arr_c = el.as_concrete(d_arr)
-          idxs_c = el.as_concrete(idxs)
+  if getattr(el, "_ssa_ad_ctx", None) is not None and elt.kind == "f" and k_int > 0:
+    from ..ssa import frontend_ad as _fad
 
-          def _d_at(coord):
-            raw_k = cast(el.tmp(el.elem(idxs_c, coord), "tk"), I)
-            valid = cmp("ge", raw_k, ZERO)
-            safe_k = ops.select(valid, raw_k, ZERO)
-            src_c = tuple(coord[:ax]) + (safe_k,) + tuple(coord[ax + 1 :])
-            return ops.select(valid, el.elem(d_arr_c, src_c), Const(0.0, elt))
+    arr_c = el.as_concrete(arr) if arr.buf is None and arr.cost > CHEAP_COST else arr
+    idxs = _fad.trace_non_diff_call(
+      el,
+      "topk_indices",
+      [arr_c],
+      lambda ba: el.as_concrete(topk_fold.impl(el, k_int, ba, axis=ax, largest=largest_b)[1]),
+    )
+    sent_v = _topk_sentinel(elt, largest_b)
+    el.consume(arr_c)
+    el.consume(idxs)
 
-          d_vals = el.materialize(el.delayed(elt, vals.shape, _d_at, cost=2), "d_topk")
-        jvp.bind_array(el, vals, d_vals)
-    if need_tape:
-      from ..transforms.autodiff import Node
+    def _gather_at(coord):
+      raw_k = cast(el.tmp(el.elem(idxs, coord), "tk"), I)
+      valid = cmp("ge", raw_k, ZERO)
+      safe_k = ops.select(valid, raw_k, ZERO)
+      src_c = tuple(coord[:ax]) + (safe_k,) + tuple(coord[ax + 1 :])
+      return ops.select(valid, el.elem(arr_c, src_c), sent_v)
 
-      node = Node("topk", (arr,), (el.as_concrete(idxs), ax))
-      tape.record(el, node)
-      tape.register(el, node, vals)
+    vals = el.materialize(el.delayed(elt, idxs.shape, _gather_at, cost=2), "topk_v")
     return (vals, idxs)
+
   if k_int == 0:
     out_shape = arr.shape[:ax] + (ZERO,) + arr.shape[ax + 1 :]
     return el.alloc_array(elt, out_shape, label="topk_v"), el.alloc_array(I, out_shape, label="topk_i")
@@ -2008,14 +1957,14 @@ def ipa_attention(el, q, k, v, coords_q, coords_k, gamma, *, scale=None, bias=No
 @libfunction("stop_gradient")
 def stop_gradient(el, x):
   """Zero-copy gradient barrier: returns ``x`` with zero derivative under ``grad``."""
-  from ..transforms.ad_loops import stop_gradient_val
+  from ..ssa.frontend_ad import stop_gradient_val
 
   return stop_gradient_val(el, x)
 
 
 @libfunction("custom_vjp_call")
 def _custom_vjp_staged(el, fn, fwd, bwd, *args, **kwargs):
-  from ..transforms.ad_loops import custom_vjp_call
+  from ..ssa.frontend_ad import custom_vjp_call
 
   return custom_vjp_call(el, fn, fwd, bwd, list(args), kwargs)
 
@@ -2063,7 +2012,7 @@ def custom_vjp(fn):
 
 @libfunction("checkpoint_call")
 def _checkpoint_staged(el, fn, *args, **kwargs):
-  from ..transforms.ad_loops import checkpoint_call
+  from ..ssa.frontend_ad import checkpoint_call
 
   return checkpoint_call(el, fn, list(args), kwargs)
 
@@ -2137,7 +2086,7 @@ def _jvp_inline(el, fn, primals, tangents):
 
 @libfunction("custom_jvp_call")
 def _custom_jvp_staged(el, fn, jvp_rule, *args, **kwargs):
-  from ..transforms.jvp import custom_jvp_call
+  from ..ssa.frontend_ad import custom_jvp_call
 
   return custom_jvp_call(el, fn, jvp_rule, list(args), kwargs)
 
@@ -2324,21 +2273,21 @@ def _hvp_inline(el, fn, primals, tangents, argnum=None):
 
 @libfunction("jacfwd_apply")
 def _jacfwd_staged(el, fn, *args, argnum=0, **kwargs):
-  from ..transforms.jvp import jacfwd_call
+  from ..ssa.frontend_ad import jacfwd_call
 
   return jacfwd_call(el, fn, argnum, list(args), kwargs, "jacfwd")
 
 
 @libfunction("jacrev_apply")
 def _jacrev_staged(el, fn, *args, argnum=0, **kwargs):
-  from ..transforms.jvp import jacrev_call
+  from ..ssa.frontend_ad import jacrev_call
 
   return jacrev_call(el, fn, argnum, list(args), kwargs, "jacrev")
 
 
 @libfunction("hessian_apply")
 def _hessian_staged(el, fn, *args, argnum=0, **kwargs):
-  from ..transforms.jvp import hessian_call
+  from ..ssa.frontend_ad import hessian_call
 
   return hessian_call(el, fn, argnum, list(args), kwargs, "hessian")
 

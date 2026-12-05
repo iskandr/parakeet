@@ -1,9 +1,4 @@
-"""Shared AD building blocks: pytree flattening, dry-run tape probes, and
-reusable attention-backward IR helpers.
-
-Centralizes helpers previously duplicated across ``autodiff.py``,
-``ad_loops.py``, ``algebraic_vjp.py``, ``ragged_lib.py``, and ``spatial_lib.py``.
-"""
+"""Shared AD building blocks: pytree flattening and reusable attention-backward IR helpers."""
 
 from __future__ import annotations
 
@@ -96,40 +91,14 @@ def zero_like_tree(el, v):
 
 
 # ---------------------------------------------------------------------------
-# 2. Shared dry-run tape probe (marks outer adjoints needing mutable cells)
-# ---------------------------------------------------------------------------
-
-
-def dry_probe_tape(tape, el, key, probe_fn, *, in_loop: bool = True) -> Any:
-  """Run ``probe_fn(child_tape)`` inside ``el.trial()`` with a dry child ``Tape``.
-
-  Returns the dry child tape (with ``child.touched`` populated) while guaranteeing
-  ``el.tape`` and ``el.loop_depth`` are always restored.
-  """
-  from .autodiff import Tape
-
-  if in_loop:
-    el.loop_depth += 1
-  try:
-    with el.trial():
-      child = Tape(el, tape, dry=True, key=key)
-      probe_fn(child)
-      return child
-  finally:
-    el.tape = tape
-    if in_loop:
-      el.loop_depth -= 1
-
-
-# ---------------------------------------------------------------------------
-# 3. Shared FlashAttention / Attention backward IR building blocks
+# 2. Shared FlashAttention / Attention backward IR building blocks
 # ---------------------------------------------------------------------------
 
 
 def emit_row_dot(el, a: ArrayVal, b: ArrayVal) -> ArrayVal:
   """Compute ``D = sum(a * b, axis=-1)`` as a concrete array via ``IndexReduce``."""
+  from ..lib.numpy_lib import UF
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
-  from .autodiff import UF
 
   return el.as_concrete(
     reduce_plain(el, "add", el.apply_ufunc(UF["mul"], [a, b]), Const(a.rank - 1, I), Const(0, a.elt), "sum", False)
@@ -309,3 +278,87 @@ def emit_stage_axpy_pair(
       Store(dq_arr.buf, dq_pos, ops.prim("add", (Load(dq_arr.buf, dq_pos), ops.prim("mul", (coeff, kv), elt)), elt))
     )
   blk.append(ForRange(k, ZERO, dim, ONE, k_blk, Scope("loop"), simd=True))
+
+
+def inline_stage(st, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
+  """Clone a ``TileStage`` body at ``coords`` into ``out_stmts`` and return its scalar value."""
+  from ..syntax.clone import Cloner, defined
+
+  cl = Cloner({v.uid: c for v, c in zip(st.index, coords)})
+  for v in defined(st.body).values():
+    cl.var(v)
+  out_stmts.extend(cl.stmt(t) for t in st.body)
+  return cl.expr(st.value)
+
+
+def stage_from_array(el, arr: ArrayVal, batch_vars: tuple[Var, ...], prefix: str, transposed_last2: bool = False):
+  """Build a 2D ``TileStage`` reading ``arr`` at ``(*batch_vars, r, c)`` (or transposed)."""
+  from ..ndtypes import BufType
+  from ..syntax.ir import TileStage
+
+  r_var = Var(f"{prefix}_r", I)
+  c_var = Var(f"{prefix}_c", I)
+  coords = (*batch_vars, c_var, r_var) if transposed_last2 else (*batch_vars, r_var, c_var)
+  shape = (arr.shape[-1], arr.shape[-2]) if transposed_last2 else (arr.shape[-2], arr.shape[-1])
+  st_body: list[Stmt] = []
+  st_scope = Scope("stage")
+  with el.in_block(st_body, st_scope, loop=True):
+    val = el.elem(arr, coords)
+  return TileStage(Var(f"st_{prefix}", BufType(arr.elt)), shape, (r_var, c_var), st_body, val, st_scope)
+
+
+def stage_from_broadcast_array(
+  el, arr: ArrayVal, batch_vars: tuple[Var, ...], batch_shape: tuple[Expr, ...], prefix: str
+):
+  """Build a 2D ``TileStage`` indexed by ``(r, c)`` over ``arr`` supporting static and runtime size-1 broadcast dims."""
+  from ..ndtypes import BufType
+  from ..syntax.ir import TileStage
+  from ..syntax.ops import cmp
+
+  r_var = Var(f"{prefix}_r", I)
+  c_var = Var(f"{prefix}_c", I)
+  lead_n = arr.rank - 2
+  b_use = batch_vars[-lead_n:] if lead_n > 0 else ()
+  b_coords: list[Expr] = []
+  for ax_idx, bv in enumerate(b_use):
+    dim = arr.shape[ax_idx]
+    if isinstance(dim, Const) and int(dim.value) == 1:
+      b_coords.append(ZERO)
+    elif isinstance(dim, Const) and int(dim.value) > 1:
+      b_coords.append(bv)
+    else:
+      b_coords.append(ops.select(cmp("eq", dim, ONE), ZERO, bv))
+  r_dim = arr.shape[-2]
+  c_dim = arr.shape[-1]
+  if isinstance(r_dim, Const) and int(r_dim.value) == 1:
+    r_coord: Expr = ZERO
+  elif isinstance(r_dim, Const) and int(r_dim.value) > 1:
+    r_coord = r_var
+  else:
+    r_coord = ops.select(cmp("eq", r_dim, ONE), ZERO, r_var)
+  if isinstance(c_dim, Const) and int(c_dim.value) == 1:
+    c_coord: Expr = ZERO
+  elif isinstance(c_dim, Const) and int(c_dim.value) > 1:
+    c_coord = c_var
+  else:
+    c_coord = ops.select(cmp("eq", c_dim, ONE), ZERO, c_var)
+  st_body: list[Stmt] = []
+  st_scope = Scope("stage")
+  with el.in_block(st_body, st_scope, loop=True):
+    val = el.elem(arr, (*b_coords, r_coord, c_coord))
+  return TileStage(
+    Var(f"st_{prefix}", BufType(arr.elt)), (arr.shape[-2], arr.shape[-1]), (r_var, c_var), st_body, val, st_scope
+  )
+
+
+def reduce_broadcast_grad(el, full_grad: ArrayVal, target: ArrayVal) -> ArrayVal:
+  """Reduce ``full_grad`` over any leading or size-1 broadcast axes to match ``target.shape``."""
+  from ..lib.numpy_lib import _reduce_prim as reduce_plain
+
+  g = full_grad
+  while g.rank > target.rank:
+    g = el.as_concrete(reduce_plain(el, "add", g, ZERO, Const(0, g.elt), "sum", False))
+  for ax, (gd, td) in enumerate(zip(g.shape, target.shape)):
+    if isinstance(td, Const) and int(td.value) == 1 and not (isinstance(gd, Const) and int(gd.value) == 1):
+      g = el.as_concrete(reduce_plain(el, "add", g, Const(ax, I), Const(0, g.elt), "sum", True))
+  return g

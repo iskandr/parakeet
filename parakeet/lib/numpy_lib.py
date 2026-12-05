@@ -836,114 +836,7 @@ def _reduce_prim(el, op: str, a, axis=None, init: Expr | None = None, what: str 
   a = _arr(el, a)
   if elt is not None:
     a = el.cast_array(a, elt)
-  axes = _axes(el, axis, a.rank)
-  tape = el.tape
-  if (
-    tape is not None
-    and not tape.muted
-    and a.rank > 0
-    and (axes is None or len(axes) > 0)
-    and op in ("add", "mul", "min", "max")
-  ):
-    if tape.is_active(el, a) or (init is not None and tape.is_active(el, init)):
-      return tape.reduce(el, reduce_plain, op, a, axis, init, what, keepdims)
   return reduce_plain(el, op, a, axis, init, what, keepdims)
-
-
-def _jvp_reduce_special(el, jvp, op: str, a: ArrayVal, res, axis, init, what: str, keepdims):
-  """Exact JVP for ``min``, ``max``, and ``mul`` reductions (matches reverse-mode tie & zero semantics)."""
-  elt = a.elt
-  da = jvp.tangent_array(el, a)
-  d_init = jvp.tangent_expr(el, init) if init is not None else None
-  if da is None and d_init is None:
-    return res
-  axes = _axes(el, axis, a.rank)
-  kd_b = keepdims if isinstance(keepdims, bool) else el.static_bool(keepdims, "keepdims")
-  with jvp.computing(el):
-    a_c = el.as_concrete(a) if a.buf is None else a
-    da_c = (
-      el.as_concrete(el.cast_array(da, elt))
-      if da is not None
-      else el.alloc_array(elt, a_c.shape, zero=True, label="dz")
-    )
-    res_kd = res if kd_b else _keepdims(el, res, a_c, axes, True)
-    if op in ("min", "max"):
-      hit = el.apply_ufunc(UF["eq"], [a_c, res_kd])
-      zero = Const(0.0, elt)
-      one = Const(1.0, elt)
-      hit_f = el.elementwise([hit], lambda c: ops.select(cast(c, Bool), one, zero), elt, cost=1)
-      num_arr = el.elementwise([hit, da_c], lambda c, x: ops.select(cast(c, Bool), cast(x, elt), zero), elt, cost=1)
-      num = reduce_plain(el, "add", num_arr, axis, Const(0.0, elt), what, keepdims)
-      cnt = reduce_plain(el, "add", hit_f, axis, Const(0.0, elt), what, keepdims)
-      if init is not None:
-        init_hit = el.apply_ufunc(UF["eq"], [cast(init, elt), res])
-        di_val = Const(0.0, elt) if d_init is None else cast(d_init, elt)
-        if isinstance(res, ArrayVal):
-          num = el.elementwise(
-            [num, init_hit, di_val],
-            lambda n_, c, di: ops.prim("add", (n_, ops.select(cast(c, Bool), di, zero)), elt),
-            elt,
-            cost=1,
-          )
-          cnt = el.elementwise(
-            [cnt, init_hit],
-            lambda k_, c: ops.prim("add", (k_, ops.select(cast(c, Bool), one, zero)), elt),
-            elt,
-            cost=1,
-          )
-        else:
-          num = ops.prim("add", (num, ops.select(cast(init_hit, Bool), di_val, zero)), elt)
-          cnt = ops.prim("add", (cnt, ops.select(cast(init_hit, Bool), one, zero)), elt)
-      if isinstance(res, ArrayVal):
-        d_res = el.elementwise(
-          [num, cnt],
-          lambda n_, k_: ops.select(cmp("gt", k_, zero), ops.prim("div", (n_, k_), elt), zero),
-          elt,
-          cost=1,
-        )
-      else:
-        d_res = ops.select(cmp("gt", cnt, zero), ops.prim("div", (num, cnt), elt), zero)
-    else:
-      # op == "mul": zero-safe exact product rule
-      zero = Const(0.0, elt)
-      one = Const(1.0, elt)
-      is_z = el.elementwise([a_c], lambda x: ops.prim("eq", (x, zero), Bool), Bool, cost=1)
-      is_z_f = el.elementwise([is_z], lambda c: ops.select(c, one, zero), elt, cost=1)
-      z_cnt = reduce_plain(el, "add", is_z_f, axis, Const(0.0, elt), what, keepdims)
-      # Non-zero path: res * sum(da / a)
-      safe_ratio = el.elementwise(
-        [is_z, da_c, a_c],
-        lambda c, dx, x: ops.select(c, zero, ops.prim("div", (dx, x), elt)),
-        elt,
-        cost=2,
-      )
-      sum_ratio = reduce_plain(el, "add", safe_ratio, axis, Const(0.0, elt), what, keepdims)
-      nz_val = el.apply_ufunc(UF["mul"], [res, sum_ratio])
-      # Single-zero path: sum(where(is_z, da, 0)) * prod(where(is_z, 1, a))
-      z_da = el.elementwise([is_z, da_c], lambda c, dx: ops.select(c, dx, zero), elt, cost=1)
-      nz_a = el.elementwise([is_z, a_c], lambda c, x: ops.select(c, one, x), elt, cost=1)
-      sum_z_da = reduce_plain(el, "add", z_da, axis, Const(0.0, elt), what, keepdims)
-      prod_nz = reduce_plain(el, "mul", nz_a, axis, init if init is not None else one, what, keepdims)
-      one_z_val = el.apply_ufunc(UF["mul"], [sum_z_da, prod_nz])
-      if isinstance(res, ArrayVal):
-        d_res = el.elementwise(
-          [z_cnt, nz_val, one_z_val],
-          lambda zc, nv, oz: ops.select(cmp("eq", zc, zero), nv, ops.select(cmp("eq", zc, one), oz, zero)),
-          elt,
-          cost=2,
-        )
-      else:
-        d_res = ops.select(cmp("eq", z_cnt, zero), nz_val, ops.select(cmp("eq", z_cnt, one), one_z_val, zero))
-      if init is not None and d_init is not None:
-        # Add d_init * prod(a)
-        prod_a = reduce_plain(el, "mul", a_c, axis, one, what, keepdims)
-        extra = el.apply_ufunc(UF["mul"], [cast(d_init, elt), prod_a])
-        d_res = el.apply_ufunc(UF["add"], [d_res, extra])
-  if isinstance(res, ArrayVal):
-    jvp.bind_array(el, res, d_res)
-  elif isinstance(res, Var):
-    jvp.scalar_t[res.uid] = cast(d_res, res.type)
-  return res
 
 
 def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
@@ -965,17 +858,6 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
     else:
       res = el.delayed(a.elt, a.shape, lambda idx: el.elem(a, idx), roots=el.get_roots(a), cost=a.cost)
     return _keepdims(el, res, a, axes, keepdims)
-
-  jvp = el.jvp
-  if jvp is not None and not jvp.muted and a.rank > 0 and a.elt.kind == "f" and op in ("min", "max", "mul"):
-    if jvp.has_tangent(el, a) or (init is not None and jvp.has_tangent(el, init)):
-      with jvp.computing(el):
-        res = reduce_plain(el, op, a, axis, init, what, keepdims)
-      if isinstance(res, Expr) and not isinstance(res, Var):
-        rv = Var("red", res.type)
-        el.block.append(Assign(rv, res))
-        res = rv
-      return _jvp_reduce_special(el, jvp, op, a, res, axis, init, what, keepdims)
 
   def over(arr):
     arr = _use(el, arr)
@@ -1203,11 +1085,28 @@ def _cumulative(el, a, axis, op: str, dtype):
   a = _arr(el, a)
   elt = el.as_dtype(dtype) if dtype is not None else _sum_type(a.elt)
   a = el.cast_array(a, elt)
-  tape = el.tape
-  if tape is not None and not tape.muted and op == "add" and elt.kind == "f" and tape.is_active(el, a):
-    if a.buf is None and a.cost > CHEAP_COST:
-      a = el.as_concrete(a)
-    return tape.op(el, "cumsum", (a,), axis, lambda: _cumulative(el, a, axis, op, None))
+  if (
+    getattr(el, "_ssa_ad_ctx", None) is not None and op == "add" and elt.kind == "f" and a.rank > 1 and axis is not None
+  ):
+    from ..ssa import frontend_ad as _fad
+
+    k = norm_axis(el, axis, a.rank)
+
+    def _primal(ba):
+      return cumulative_plain(el, ba, k, "add"), None
+
+    def _vjp(el_, _res, g):
+      g_arr = el_.as_array(g)
+      rev = flip(el_, g_arr, k)
+      rev_cs = cumulative_plain(el_, rev, k, "add")
+      return (flip(el_, rev_cs, k),)
+
+    def _jvp(el_, prims, tangs):
+      ba = prims[0]
+      da = tangs[0]
+      return cumulative_plain(el_, ba, k, "add"), cumulative_plain(el_, da, k, "add")
+
+    return _fad.trace_builtin_custom_ad(el, "cumsum_axis", [a], _primal, vjp_fn=_vjp, jvp_fn=_jvp)
   return cumulative_plain(el, a, axis, op)
 
 
@@ -1288,18 +1187,17 @@ def sort(el, a, axis=-1, kind=None, order=None, stable=None):
     raise el.error(UnsupportedError, "sort() 'order' argument is not supported")
   from . import index_lib
 
-  tape = el.tape
-  jvp = el.jvp
-  if (tape is not None and not tape.muted and tape.is_active(el, _arr(el, a))) or (
-    jvp is not None and not jvp.muted and jvp.has_tangent(el, _arr(el, a))
-  ):
-    # differentiable: the sorted array is the input indexed by its sorting permutation
+  if getattr(el, "_ssa_ad_ctx", None) is not None:
+    from ..ssa import frontend_ad as _fad
+
     a = _arr(el, a)
     if a.buf is None and a.cost > CHEAP_COST:
       a = el.as_concrete(a)
     if axis is None and a.rank > 1:
       a = el.flat_view(a)
-    ord_arr = el.as_concrete(argsort(el, a, axis, kind))
+    ord_arr = _fad.trace_non_diff_call(
+      el, "argsort", [a], lambda ba: el.as_concrete(_sorted(el, ba, axis, index_lib._argsort_1d, "argsort"))
+    )
     return take_along(el, a, ord_arr, -1 if axis is None else axis)
   return _sorted(el, a, axis, index_lib._sort_1d, "sort")
 
@@ -1324,6 +1222,13 @@ def argsort(el, a, axis=-1, kind=None, order=None, stable=None):
     raise el.error(UnsupportedError, "argsort() 'order' argument is not supported")
   from . import index_lib
 
+  if getattr(el, "_ssa_ad_ctx", None) is not None:
+    from ..ssa import frontend_ad as _fad
+
+    a = _arr(el, a)
+    return _fad.trace_non_diff_call(
+      el, "argsort", [a], lambda ba: el.as_concrete(_sorted(el, ba, axis, index_lib._argsort_1d, "argsort"))
+    )
   return _sorted(el, a, axis, index_lib._argsort_1d, "argsort")
 
 
@@ -1393,16 +1298,6 @@ def _scatter_reduce(
       TypeInferenceError,
       f"scatter_reduce({op!r}) does not support boolean values; cast to an integer dtype first",
     )
-  tape = el.tape
-  if (
-    op != "add"
-    and tape is not None
-    and not tape.muted
-    and out_elt.kind == "f"
-    and values is not None
-    and tape.is_active(el, values)
-  ):
-    raise el.no_derivative(f"differentiation through scatter_reduce(op={op!r}) is only implemented for op='add'")
   idx = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
   if values is not None and values.buf is None and values.cost > CHEAP_COST:
     values = el.as_concrete(values)
@@ -1419,14 +1314,6 @@ def _scatter_reduce(
     if ident is None:
       raise el.error(TypeInferenceError, f"scatter_reduce({op!r}) has no identity for dtype {out_elt}")
     el.store_array(out, ident)
-  jvp = el.jvp
-  d_out = None
-  if jvp is not None and not jvp.muted and out_elt.kind == "f" and values is not None and jvp.has_tangent(el, values):
-    if op != "add":
-      raise el.no_derivative(
-        f"forward-mode differentiation through scatter_reduce(op={op!r}) is only implemented for op='add'"
-      )
-    d_out = jvp.ensure_zero_buf_tangent(el, out, label="d_scatter")
   iv = Var("i", I)
   sc = Scope("scatter")
   body: list = []
@@ -1473,11 +1360,6 @@ def _scatter_reduce(
       where_expr = cond
     val = cast(el.tmp(el.elem(values, (iv,)), "val"), out_elt) if values is not None else Const(1, out_elt)
     updates.append(ScatterUpdate(out.buf, val, op))
-    if d_out is not None:
-      dval = jvp.tangent_expr(el, val)
-      if dval is not None:
-        with jvp.computing(el):
-          updates.append(ScatterUpdate(d_out.buf, cast(el.tmp(dval, "dval"), out_elt), "add"))
   el.emit(
     IndexScatter((idx.shape[0],), (iv,), body, n, pos, updates, sc, el.par_depth == 0, el.loc(), where=where_expr)
   )
@@ -1557,36 +1439,11 @@ def ufunc_at(el, op: str, a, indices, b=None):
     val_s = el.as_scalar(b, "b")
     val_arr = el.delayed(val_s.type.strong, idx.shape, lambda _: val_s, cost=0)
 
-  tape = el.tape
-  if (
-    tape is not None
-    and not tape.muted
-    and out.elt.kind == "f"
-    and (tape.is_active(el, out) or tape.is_active(el, val_arr))
-  ):
-    if scatter_op != "add":
-      raise el.no_derivative(f"differentiation through np.{op}.at() is only implemented for np.add.at()")
-    from .adverbs import scatter_add as _scatter_add_fn
-
-    delta = _scatter_add_fn.impl(el, out.shape[0], idx, el.cast_array(val_arr, out.elt))
-    el.store_array(out, el.apply_ufunc(UF["add"], [out, delta]))
-    return None
-
   idx_c = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
   val_c = el.as_concrete(val_arr) if val_arr.buf is None and val_arr.cost > CHEAP_COST else val_arr
   el.consume(idx_c)
   el.consume(val_c)
   n = out.shape[0]
-  jvp = el.jvp
-  d_out_buf = None
-  if jvp is not None and not jvp.muted and out.elt.kind == "f":
-    if out.buf.uid in jvp.buf_t or jvp.has_tangent(el, val_c):
-      if scatter_op != "add":
-        raise el.no_derivative(f"forward-mode differentiation through np.{op}.at() is only implemented for np.add.at()")
-      if out.buf.uid in jvp.buf_t:
-        d_out_buf = jvp.buf_t[out.buf.uid]
-      else:
-        d_out_buf = jvp.ensure_zero_buf_tangent(el, out, label="d_scatter").buf
   iv = Var("i", I)
   sc = Scope("scatter")
   body: list = []
@@ -1605,11 +1462,6 @@ def ufunc_at(el, op: str, a, indices, b=None):
     dest_pos = el.tmp(el.index_expr(out, (pos,)), "dpos")
     val = cast(el.tmp(el.elem(val_c, (iv,)), "val"), out.elt)
     updates.append(ScatterUpdate(out.buf, val, scatter_op))
-    if scatter_op == "add" and d_out_buf is not None:
-      dval = jvp.tangent_expr(el, val)
-      if dval is not None:
-        with jvp.computing(el):
-          updates.append(ScatterUpdate(d_out_buf, cast(el.tmp(dval, "dval"), out.elt), "add"))
   el.emit(IndexScatter((idx_c.shape[0],), (iv,), body, n, dest_pos, updates, sc, el.par_depth == 0, el.loc()))
   el.record_store(out)
   return None
@@ -1649,17 +1501,6 @@ def bincount(el, x, weights=None, minlength=0):
     need = iadd(cast(x_max, I), ONE)
     el.emit(Assign(out_len, ops.imax(ml, need)))
   el.emit(If(cmp("gt", n, ZERO), nonempty, []))
-
-  tape = el.tape
-  if w is not None and tape is not None and not tape.muted and tape.is_active(el, w):
-    from ..transforms.autodiff import Node
-
-    with tape.computing(el):
-      out = _emit_scatter_add(el, out_len, x, w, out_elt, check_bounds=False)
-    node = Node("scatter_add", (w,), (x,))
-    tape.record(el, node)
-    tape.register(el, node, out)
-    return out
   return _emit_scatter_add(el, out_len, x, w, out_elt, check_bounds=False)
 
 
@@ -1856,10 +1697,6 @@ def matmul(el, a, b, what: str = "matmul"):
       cmp("eq", inner_a, inner_b), "ValueError", what + ": shapes are not aligned ({0} vs {1})", inner_a, inner_b
     )
     el.assume_equal(inner_a, inner_b)
-  tape = el.tape
-  if tape is not None and not tape.muted and (tape.is_active(el, a) or tape.is_active(el, b)):
-    b = el.as_concrete(b) if b.buf is None and b.cost > 2 else b
-    return tape.matmul(el, matmul_plain, a, b, what)
   return matmul_plain(el, a, b, what)
 
 

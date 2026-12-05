@@ -2,7 +2,7 @@
 
 Parakeet separates compilation from runtime execution. The **Compiler** lowers a
 specialized Python function into algebraic operator IR over the 5 core
-operators (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), tiles it for on-chip
+operators ([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)), tiles it for on-chip
 cache and shared SRAM, and emits target kernels. The **[`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine)** owns
 everything that depends on live device state at call time: VRAM budgeting,
 [`ExecutionPlan`](api.md#parakeet.runtime.ExecutionPlan) selection, host-device streaming overlap, vendor-library
@@ -44,15 +44,15 @@ From those inputs, `ExecutionEngine` dispatches one of three execution modes:
 `chunked_1stream` and `chunked_2stream` operate over the full 5-operator basis
 using algebraic properties proven by the compiler (`spec.algebra`):
 
-- **`Map`:** independent slices concatenate directly along the streamed axis.
-- **`Reduce`:** partial chunk accumulators merge via the inferred associative
+- **[`Map`](ir-reference.md#parakeet.ssa.ir.Map):** independent slices concatenate directly along the streamed axis.
+- **[`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce):** partial chunk accumulators merge via the inferred associative
   [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) combiner (`+`, `*`, `min`, `max`, `logaddexp`, bitwise, or structured
-  multi-field `Fold` payloads such as `mean`, `var`, `softmax`, and Top-K).
-- **`Recur`:** 1D `Scan` carries the terminal chunk state forward into chunk
+  multi-field [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads such as `mean`, `var`, `softmax`, and Top-K).
+- **[`Recur`](ir-reference.md#parakeet.ssa.ir.Recur):** 1D `Scan` carries the terminal chunk state forward into chunk
   `i + 1`; N-D `Wavefront` streams causal hyperplane strips in rolling storage.
-- **`Expand`:** including the `K ∈ {0, 1}` `Filter` specialization, compacts
+- **[`Expand`](ir-reference.md#parakeet.ssa.ir.Expand):** including the `K ∈ {0, 1}` `Filter` specialization, compacts
   per-chunk counts and offsets and merges chunk segments in exact source order.
-- **`Scatter`:** associative `Fold` updates accumulate into a shared destination
+- **[`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter):** associative [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) updates accumulate into a shared destination
   buffer across chunks; `op="assign"` (`ordered=True`) preserves strict source
   order across chunk boundaries.
 
@@ -189,8 +189,8 @@ def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0,
 ### What runs today
 
 1. **In-memory multi-core CPU Top-K (`screen_compounds`):** compiles the boolean
-   filter (`Expand` with `K ∈ {0, 1}`), bitwise `&` + `np.bitwise_count`
-   popcount (`Map` + `Reduce`), Tanimoto ratio, and `np.argsort(..., kind="stable")`
+   filter ([`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) with `K ∈ {0, 1}`), bitwise `&` + `np.bitwise_count`
+   popcount ([`Map`](ir-reference.md#parakeet.ssa.ir.Map) + [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)), Tanimoto ratio, and `np.argsort(..., kind="stable")`
    on CPU with exact bit-for-bit NumPy parity. Because `np.argsort` materializes
    the `Q × N` similarity matrix and allocates per-row sort scratch, it runs
    in-memory on CPU today and is not yet lowered to CUDA or chunk-streamed via a
@@ -198,7 +198,7 @@ def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0,
 2. **Zero-`O(Q × N)` tiled 1-NN on CPU and CUDA (`tanimoto_nearest_hit_numpy`):**
    for nearest-neighbor (`k = 1`) screening over unpacked bit arrays in the same
    gallery, the broadcasted pairwise Tanimoto score fuses directly into an
-   ordered tiled `Reduce` fold on both CPU and CUDA with zero `Q × N` matrix
+   ordered tiled [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) fold on both CPU and CUDA with zero `Q × N` matrix
    allocation. (The packed `uint64` variant `tanimoto_nearest_hit` uses
    [`par.popcount`](api.md#parakeet.popcount) + ordered [`par.fold`](api.md#parakeet.fold) and currently materializes intermediate
    `Q × N` intersection/denominator buffers.) [`VendorLibRegistry`](api.md#parakeet.backends.vendor_libs.VendorLibRegistry) leaves bitwise
@@ -208,7 +208,7 @@ def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0,
    columns (`columns=["mw", "logp", "mol_id", "fps"]`) and passes concrete
    in-memory batches into `@par.jit` (overlapping GIL-free decompression with
    compiled execution). For workloads expressed directly in the 5 core operators
-   (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), [`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine) already
+   ([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)), [`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine) already
    chunks oversized arrays automatically across `chunked_1stream` and
    `chunked_2stream` under `memory_budget`.
 
@@ -254,16 +254,16 @@ Execution Engine boundary**, never inside the 5-op compiler IR:
    - During specialization, `LazyTable` / `BackedAnnData` exposes only its
      schema and dtypes (dissolving into the same compile-time `Table` /
      `CompressedMatrix` records used for in-memory inputs), compiling one
-     in-memory chunk across the 5 core operators (`Map`, `Reduce`, `Recur`,
-     `Expand`, `Scatter`).
+     in-memory chunk across the 5 core operators ([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur),
+     [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)).
    - Dead-parameter analysis (`#284`) on `spec.function.params` identifies the
      exact subset of columns or `AnnData` fields actually touched by the kernel
      before any disk I/O starts, enabling automatic column pruning and
      conservative row-group predicate pushdown (`#283`).
 3. **Execution Engine (`parakeet/runtime/engine.py` +
    `parakeet/transforms/memory_budget.py`) — Lazy pull loop & safety rail:**
-   - For algebraically streamable workloads (`Map`, `Reduce`, `Recur`,
-     `Expand`, `Scatter`, plus planned GPU Top-K `Reduce` merges in `#291`),
+   - For algebraically streamable workloads ([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur),
+     [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter), plus planned GPU Top-K [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) merges in `#291`),
      [`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine) sizes chunks against both host RAM and GPU VRAM budgets
      and replaces in-memory array slicing with
      `source.read_chunk(live_columns, start, stop)`, dropping each input chunk

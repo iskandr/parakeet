@@ -1,8 +1,8 @@
 # Data-parallel operators
 
 The top-level `parakeet` module provides explicit data-parallel operators that
-elaborate onto the same coordinate-indexed operators (`Map`, `Reduce`, `Recur`,
-`Expand`, `Scatter` and their bufferized `Index*` form) as NumPy expressions
+elaborate onto the same coordinate-indexed operators ([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur),
+[`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) and their bufferized `Index*` form) as NumPy expressions
 and comprehensions. Each operator works inside `@par.jit` and directly from
 ordinary Python (compiling callable arguments on demand).
 
@@ -16,7 +16,7 @@ ordinary Python (compiling callable arguments on demand).
 | Prefix scans & 1D recurrences (1D `Scan` specialization) | [`par.scan`](#scan) | [`Recur(offsets=((-1,),))`](primitives.md#scan) | [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan) |
 | General N-D causal stencils & DP (N-D `Wavefront` specialization) | [`par.wavefront`](#wavefront), [`par.batched_wavefront`](#batched_wavefront), [`par.soft_align`](#soft_align) | [`Recur(offsets, step)`](primitives.md#wavefront) | [`IndexWavefront`](ir-reference.md#parakeet.syntax.ir.IndexWavefront) |
 | Boolean compaction & guarded reduction (`Filter`: `K ∈ {0, 1}`) | [`par.filter`](#filter), [`par.filter_reduce`](#filter_reduce) | [`Expand(is_filter=True)`](primitives.md#filter-and-expand) | [`IndexFilter`](ir-reference.md#parakeet.syntax.ir.IndexFilter) / `IndexReduce(where=)` |
-| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ `Map`/`Reduce`) | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) (+ [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)/[`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)) |
+| 1-to-K ragged expansion & segmented ops | [`par.flatmap`](#flatmap), [`par.filter_pairs`](#filter_pairs), [segmented ops](#segmented-and-ragged-operators) | [`Expand`](primitives.md#expand) (+ [`Map`](ir-reference.md#parakeet.ssa.ir.Map)/[`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)) | [`IndexExpand`](ir-reference.md#parakeet.syntax.ir.IndexExpand) (+ [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)/[`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)) |
 | Histograms & indexed accumulation (`assign` as `ordered=True` payload) | [`par.scatter_add`](#scatter_add), [`par.scatter_reduce`](#scatter_reduce), [`par.segmented_histogram2d`](api.md#parakeet.segmented_histogram2d) | [`Scatter(fold)`](primitives.md#scatter) | [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter) |
 
 ---
@@ -180,7 +180,7 @@ canonical `out[idx[i]] += v` loops.
 Associative scatter-reduce supporting `op` in `"add"`/`"sum"`, `"mul"`/`"prod"`,
 `"min"`, or `"max"` (or the matching NumPy ufunc) with optional `where` mask.
 Multiple calls sharing `(idx, where)` fuse into a single multi-channel
-`Scatter` / [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter).
+[`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) / [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter).
 
 ```python
 group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)

@@ -17,6 +17,8 @@ _CIGAR = "MIDNSHP=X"
 
 @dataclass(frozen=True, eq=False)
 class AlignmentBatch:
+  """Columnar read-alignment batch (coordinates, MAPQ, flags, CIGAR, 4-bit packed bases, qualities) crossing ``@par.jit`` zero-copy."""
+
   __parakeet_record__ = True
   chrom_id: Any
   pos: Any

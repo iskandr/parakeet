@@ -64,6 +64,8 @@ Axis = Extent | SegmentedAxis
 
 @dataclass(frozen=True)
 class InputNode:
+  """External scalar or tensor parameter leaf in an :class:`AlgebraicGraph`."""
+
   node_id: str
   path: str
   axes: tuple[Axis, ...]
@@ -80,6 +82,8 @@ class CoordNode:
 
 @dataclass(frozen=True)
 class MapExpr:
+  """Independent coordinate-indexed map over rectangular or segmented axes."""
+
   node_id: str
   axes: tuple[Axis, ...]
   sources: tuple[str, ...]
@@ -92,6 +96,8 @@ class MapExpr:
 
 @dataclass(frozen=True)
 class ReduceExpr:
+  """Associative contraction or marginal reduction over eliminated axes."""
+
   node_id: str
   elim_axes: tuple[Axis, ...]
   kept_axes: tuple[Axis, ...]
@@ -109,6 +115,8 @@ class ReduceExpr:
 
 @dataclass(frozen=True)
 class ScatterExpr:
+  """Indexed or grouped accumulation folding source values into destination buckets."""
+
   node_id: str
   src_axes: tuple[Axis, ...]
   dst_size: str
@@ -146,6 +154,8 @@ class RecurrenceExpr:
 
 @dataclass(frozen=True)
 class CondExpr:
+  """Structured conditional branch (``If``) merging ``then_nodes`` and ``else_nodes``."""
+
   node_id: str
   cond_sources: tuple[str, ...]
   then_nodes: tuple[str, ...]
@@ -154,6 +164,8 @@ class CondExpr:
 
 @dataclass(frozen=True)
 class LoopExpr:
+  """Structured iterative loop (``for`` or ``while``) carrying explicit state dependencies."""
+
   node_id: str
   kind: str  # "for" | "while"
   state_sources: tuple[str, ...]
@@ -162,6 +174,8 @@ class LoopExpr:
 
 @dataclass(frozen=True)
 class OpaqueOp:
+  """Explicit semantic boundary for an operation whose internal algebra is opaque."""
+
   node_id: str
   name: str
   sources: tuple[str, ...]
@@ -180,6 +194,7 @@ AlgExpr = (
   | LoopExpr
   | OpaqueOp
 )
+"""Union of all node types that can appear in an :class:`AlgebraicGraph`."""
 
 
 # ---------------------------------------------------------------------------
@@ -226,6 +241,7 @@ class Separable:
 
 
 AlgebraicRelation = SharedInputs | EqualReduction | Normalized | Separable
+"""Union of cross-statement and cross-output algebraic relations inferred across an :class:`AlgebraicGraph`."""
 
 
 @dataclass(frozen=True)

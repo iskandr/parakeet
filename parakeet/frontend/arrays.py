@@ -113,10 +113,6 @@ class ArrayMixin:
           if self._write_journal is not None:
             self._write_journal.append(r.param)
           r.param.writes = True
-    t = self.tape
-    while t is not None:
-      t.note_store(self, arr)
-      t = t.outer
 
   # --------------------------------------------------------------- creation
 
@@ -150,10 +146,6 @@ class ArrayMixin:
       self.emit(Alloc(buf, self.tmp(iprod(shape), "count"), zero))
     self.scope.owned.append(buf)
     root = Root(self.scope, label)
-    t = self.tape
-    while t is not None:
-      t.note_alloc(root)
-      t = t.outer
     arr = ArrayVal(
             elt, shape, buf=buf, offset=ZERO, strides=self.c_strides(shape),
             roots=frozenset({root}), contig=True,
@@ -282,24 +274,11 @@ class ArrayMixin:
     """Evaluate ``arr`` into a freshly allocated C-contiguous array."""
     self.consume(arr)
     out = self.alloc_array(arr.elt, arr.shape, label=label)
-    jvp = self.jvp
-    if jvp is not None and not jvp.muted and arr.elt.kind == "f" and jvp.has_tangent_array(self, arr):
-      with jvp.computing(self):
-        dout = self.alloc_array(arr.elt, arr.shape, label=f"d_{label}")
-      jvp.buf_t[out.buf.uid] = dout.buf
-      jvp.buf_roots[out.buf.uid] = dout.roots
     self.fill(out, arr)
-    tape = self.tape
-    if tape is not None and not tape.muted:
-      tape.materialized(self, arr, out)
     return out
 
   def fill(self, dest: ArrayVal, src, parallel: bool = True) -> None:
-    """``dest[...] = src`` where shapes already agree (or ``src`` is a scalar).
-
-    When ``jvp`` is active and ``dest.buf`` has a paired tangent buffer, ``self.emit(Store(...))``
-    automatically mirrors the tangent store into the same ``IndexMap`` loop.
-    """
+    """``dest[...] = src`` where shapes already agree (or ``src`` is a scalar)."""
     elt = dest.elt
     if isinstance(src, ArrayVal):
 
@@ -320,11 +299,7 @@ class ArrayMixin:
       return
     if self.block is not arr.block:
       self.conflict(arr, "mutated after a branch")
-    source = arr
-    tape = self.tape
-    if tape is not None and not tape.muted:
-      source = tape.detach(self, arr)  # the tape knows this array as a delayed value: keep that apart
-    out = self.materialize(source)
+    out = self.materialize(arr)
     arr.flat_fn = None
     arr.buf, arr.offset, arr.strides = out.buf, out.offset, out.strides
     arr.shape, arr.roots, arr.contig, arr.fn, arr.reads = out.shape, out.roots, True, None, None
@@ -514,8 +489,8 @@ class ArrayMixin:
     if isinstance(e, Var):
       if e.uid in self.not_one:
         return True
-      if _depth < 6 and e.uid in self.defs:
-        return self.is_not_one(self.defs[e.uid], _depth + 1)
+      if _depth < 6 and e.uid in self.pure_defs:
+        return self.is_not_one(self.pure_defs[e.uid], _depth + 1)
       return False
     if _depth < 6 and isinstance(e, ops.Prim):
       if e.op == "min" and len(e.args) == 2:
@@ -636,13 +611,6 @@ class ArrayMixin:
     return out
 
   def settle(self, arr: ArrayVal) -> ArrayVal:
-    """Under differentiation, evaluate a delayed array that carries a
-    derivative before taking a view of it: views of a concrete array need no
-    rule of their own (they are the same views of its adjoint)."""
-    tape = self.tape
-    if tape is not None and not tape.muted and arr.buf is None and self.block is tape.block:
-      if tape.find_delayed(arr) is not None:
-        return self.as_concrete(arr)
     return arr
 
   def axis_view(self, arr: ArrayVal, axis: int, i: Expr, consumed: bool = False):
@@ -763,9 +731,6 @@ class ArrayMixin:
       return arr
     if arr.buf is not None:
       strides = self.c_strides(shape_t) if arr.contig else self.reshape_view_strides(arr, shape_t)
-      if strides is None and self.tape is not None and not self.tape.muted and self.tape.is_active(self, arr):
-        arr = self.materialize(arr)
-        strides = self.c_strides(shape_t)
       if strides is not None:
         out = ArrayVal(
           arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots, contig=arr.contig
@@ -885,11 +850,6 @@ class ArrayMixin:
 
     ``args`` mixes arrays and scalar expressions; scalars are passed through.
     """
-    tape = self.tape
-    if tape is not None and not tape.muted and elt.kind == "f":
-      active = [tape.is_active(self, a) for a in args]
-      if any(active):
-        return tape.elementwise(self, list(args), active, fn, elt, cost)
     return self.elementwise_plain(args, fn, elt, cost)
 
   def elementwise_plain(self, args: Sequence[Any], fn: Callable[..., Expr], elt: ScalarType, cost: int = 1) -> ArrayVal:
@@ -1087,18 +1047,6 @@ class ArrayMixin:
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
     if any(isinstance(it, ArrayVal) for it in items):
-      tape = self.tape
-      if (
-        tape is not None
-        and not tape.muted
-        and not tape.dry
-        and tape.parent is None
-        and arr.elt.kind == "f"
-        and tape.is_active(self, arr)
-      ):
-        gathered = tape.gather(self, arr, items)
-        if gathered is not None:
-          return gathered
       shape, src_index, base = self._fancy_plan(arr, items)
       # Indirect gathers incur random memory accesses + bounds checks; under AD, reusing a
       # lazy gather duplicates its Scatter backward passes, so mark its cost above CHEAP_COST
@@ -1160,9 +1108,6 @@ class ArrayMixin:
         value = self.elem(value, ())
       v = ops.cast(self.as_scalar(value, "assigned value"), arr.elt)
       pos = self.tmp(self.index_expr(arr, idx), "pos")
-      tape = self.tape
-      if tape is not None and not tape.muted and arr.elt.kind == "f" and tape.store_element(self, arr, pos, v):
-        return
       self.emit(Store(arr.buf, pos, v))
       self.record_store(arr)
       return
@@ -1192,9 +1137,6 @@ class ArrayMixin:
 
   def store_array(self, dest: ArrayVal, value) -> None:
     """``dest[...] = value`` with NumPy broadcasting and overlap semantics."""
-    tape = self.tape
-    if tape is not None and not tape.muted and dest.elt.kind == "f" and tape.store(self, dest, value):
-      return
     self.store_array_plain(dest, value)
 
   def store_array_plain(self, dest: ArrayVal, value) -> None:

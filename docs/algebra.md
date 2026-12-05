@@ -268,14 +268,13 @@ readout:
 
 <a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a>
 
-Rather than saving `O(T²)` attention scores or `O(M · V)` logits on the
-backward tape, `algebraic_vjp.py` saves compact `O(T · D)` / `O(M · D)`
-sufficient statistics (`(Q, K, V, O, lse)` for `flash_monoid_bwd`,
-`(H, W, targets, lse)` for `cce_bwd`) and recomputes score tiles on-chip during
-backprop (composing cleanly with forward-over-reverse [`par.hvp`](api.md#parakeet.hvp)). In the
-in-progress Wave 6C SSA autodiff architecture (`#133` / `#253`), this
-generalizes to a single rematerialization policy over pure [`Map`](ir-reference.md#parakeet.ssa.ir.Map) producers
-paired with unified forward+backward [`IndexTile`](ir-reference.md#parakeet.syntax.ir.IndexTile) scheduling:
+Rather than saving `O(T²)` attention scores or `O(M · V)` logits across the
+forward–backward boundary, 5-op SSA autodiff (`parakeet/ssa/autodiff.py`) applies
+size-based rematerialization over pure [`Map`](ir-reference.md#parakeet.ssa.ir.Map)
+producers, saving compact `O(T · D)` / `O(M · D)` sufficient statistics
+(`(Q, K, V, O, m, l)` for `flash_monoid_bwd`, `(H, W, targets, lse)` for `cce_bwd`)
+so post-AD tiling (`monoid_bwd.py` & `monoid_tile.py`) recomputes score tiles on-chip
+during backprop and composes cleanly with forward-over-reverse [`par.hvp`](api.md#parakeet.hvp):
 
 <figure markdown="span">
   ![Algebraic rematerialization saves only (Q, K, V, O, lse) and recomputes score tiles on-chip](assets/diag-rematerialization.svg)

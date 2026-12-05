@@ -72,13 +72,11 @@ with the codebase:
   Parakeet's core array operators — see [PyTorch & autograd](pytorch.md),
   [Library adapters](wrappers.md), and the auto-generated
   [Supported functions](supported.md) reference.
-* **Automatic differentiation:** reverse (`grad`, `vjp`, `jacrev`), forward
-  (`jvp`, `linearize`, `jacfwd`, wavefront JVP), higher-order (`hvp`,
-  `hessian`), checkpointed loops, and algebraic rematerialization (see
+* **Automatic differentiation:** reverse ([`par.grad`](api.md#parakeet.grad), [`par.vjp`](api.md#parakeet.vjp), [`par.jacrev`](api.md#parakeet.jacrev)), forward
+  ([`par.jvp`](api.md#parakeet.jvp), [`par.linearize`](api.md#parakeet.linearize), [`par.jacfwd`](api.md#parakeet.jacfwd), wavefront JVP), higher-order ([`par.hvp`](api.md#parakeet.hvp),
+  [`par.hessian`](api.md#parakeet.hessian)), checkpointed loops, and algebraic rematerialization (see
   [Automatic differentiation](autodiff.md)). Refused loudly: `break`/`continue`
-  over differentiated state, runtime `if` branches with array stores or exits,
-  `cumprod`, `convolve`, arbitrary indexed overwrites (`out[idx] = v`), and
-  reverse-over-reverse through non-scalar [`par.map`](api.md#parakeet.map) bodies.
+  over differentiated state, `convolve`, and non-differentiable custom/opaque primitives.
 * **GPUs & scheduling:** Apple Metal lacks hardware `float64` (fails fast at
   compile time under `device_fallback="error"` or warns with CPU fallback);
   parallel bodies that dynamically allocate heap arrays per thread stay on CPU;

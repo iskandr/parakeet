@@ -132,6 +132,7 @@ class SequenceAlignment:
 
 
 def from_sequence_alignment(alignment):
+  """Adapt a Biotite multiple sequence alignment into a compiled :class:`SequenceAlignment` record."""
   return SequenceAlignment(
     alignment.trace, tuple(from_biotite_sequence(s) for s in alignment.sequences), alignment.score
   )

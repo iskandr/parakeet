@@ -6108,7 +6108,11 @@ def _try_fuse_flash_jvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: Buf
       len(st.shape) == len(batch_shape) + 2 and walk_f.same_shape(st.shape, (*batch_shape, m_dim, n_dim))
     ) or (len(st.shape) == len(batch_shape) + 1 and has_nested_n)
     is_row_map = len(st.shape) == len(batch_shape) + 1 and not has_nested_n
-    if is_row_map and (has_exp or l_buf_out is None and len(st_stores) == 2):
+    if is_row_map and len(st_stores) == 4 and m_buf_out is None and l_buf_out is None:
+      # SSA AD fused online LSE + JVP row map stores (m, l, dm, dl)
+      m_buf_out = st_stores[0].buf
+      l_buf_out = st_stores[1].buf
+    elif is_row_map and (has_exp or l_buf_out is None and len(st_stores) == 2):
       l_buf_out = st_stores[0].buf
     elif is_mn_map and len(st_stores) >= 2 and (has_exp or l_buf_out is not None):
       p_cand, dp_cand = None, None
@@ -6264,6 +6268,720 @@ def _try_fuse_flash_jvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: Buf
   fused_map = IndexMap((*batch_shape, m_dim), (*b_vars, i_var), map_body, map_scope, False, True, block[k].loc)
   clean_hoisted = [h for h in hoisted if not (isinstance(h, (ir.Alloc, ir.Release)) and h.var.uid in dead_uids)]
   return clean_hoisted, fused_map, dead_uids, end_pos, walk_f
+
+
+def _match_dual_p_remat(
+  s: Stmt, s_buf: Var, ds_buf: Var, batch_shape, m_dim, n_dim, elt: ScalarType, facts: IndexFacts
+):
+  """Match dual rematerialized softmax ``(P, dP)`` from ``(S_remat, dS_remat, m, l, dm, dl)``."""
+  if not isinstance(s, IndexMap) or len(s.shape) != len(batch_shape) + 2 or s.ordered or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
+    return None
+  body = [t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if len(stores) != 2:
+    return None
+  st_p, st_dp = stores[0], stores[1]
+  p_buf, dp_buf = st_p.buf, st_dp.buf
+  if p_buf.uid == dp_buf.uid or p_buf.type.elt is not elt or dp_buf.type.elt is not elt:
+    return None
+  b_idx, i_var, j_var = s.index[:-2], s.index[-2], s.index[-1]
+  exp_pos = row_major_index((*b_idx, i_var, j_var), (*batch_shape, m_dim, n_dim))
+  exp_row = row_major_index((*b_idx, i_var), (*batch_shape, m_dim))
+  f_body = facts.fork()
+  locals_map: dict[int, Expr] = {}
+  for t in body:
+    if isinstance(t, Assign):
+      locals_map[t.var.uid] = t.value
+      f_body.record_stmt(t)
+    elif not isinstance(t, Store):
+      return None
+  if not (f_body.same_expr(st_p.index, exp_pos) and f_body.same_expr(st_dp.index, exp_pos)):
+    return None
+  pv = _resolve_local(st_p.value, locals_map)
+  if not (isinstance(pv, Prim) and pv.op == "div" and len(pv.args) == 2):
+    return None
+  num = _resolve_local(pv.args[0], locals_map)
+  den = _resolve_local(pv.args[1], locals_map)
+  if not (isinstance(den, Load) and f_body.same_expr(den.index, exp_row)):
+    return None
+  if not (isinstance(num, Prim) and num.op == "exp" and len(num.args) == 1):
+    return None
+  diff = _resolve_local(num.args[0], locals_map)
+  if not (isinstance(diff, Prim) and diff.op == "sub" and len(diff.args) == 2):
+    return None
+  s_ld = _resolve_local(diff.args[0], locals_map)
+  m_ld = _resolve_local(diff.args[1], locals_map)
+  if not (isinstance(s_ld, Load) and s_ld.buf.uid == s_buf.uid and f_body.same_expr(s_ld.index, exp_pos)):
+    return None
+  if not (isinstance(m_ld, Load) and f_body.same_expr(m_ld.index, exp_row)):
+    return None
+  dpv = _resolve_local(st_dp.value, locals_map)
+  if not any(isinstance(x, Load) and x.buf.uid == ds_buf.uid for x in ir.walk_expr(dpv)):
+    return None
+  return {"p_buf": p_buf, "dp_buf": dp_buf, "m_buf": m_ld.buf, "l_buf": den.buf}
+
+
+def _match_dual_bwd_contraction(
+  s: Stmt,
+  a_buf: Var,
+  da_buf: Var,
+  red_dim: Expr,
+  expected_batch,
+  elt: ScalarType,
+  facts: IndexFacts,
+):
+  """Match a dual primal+tangent contraction ``IndexMap`` reading ``(a_buf, da_buf)``.
+
+  Handles ``(dV, ddV)``, ``(dP_cot, ddP_cot)``, ``(dK, ddK)``, and ``(dQ, ddQ)`` with
+  optional constant scalar scale multiplying ``(a_buf, da_buf)``.
+  """
+  if not isinstance(s, IndexMap) or len(s.shape) != len(expected_batch) + 2 or s.ordered or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape[:-2], expected_batch):
+    return None
+  body = [t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if len(stores) != 2:
+    return None
+  st_o, st_do = stores[0], stores[1]
+  out_buf, dout_buf = st_o.buf, st_do.buf
+  if out_buf.uid == dout_buf.uid or out_buf.type.elt is not elt or dout_buf.type.elt is not elt:
+    return None
+  b_idx, r_var, c_var = s.index[:-2], s.index[-2], s.index[-1]
+  exp_pos = row_major_index((*b_idx, r_var, c_var), s.shape)
+  f_body = facts.fork()
+  locals_map: dict[int, Expr] = {}
+  reds: list[IndexReduce] = []
+  for t in body:
+    if isinstance(t, Assign):
+      locals_map[t.var.uid] = t.value
+      f_body.record_stmt(t)
+    elif isinstance(t, IndexReduce):
+      reds.append(t)
+    elif not isinstance(t, Store):
+      return None
+  if not (f_body.same_expr(st_o.index, exp_pos) and f_body.same_expr(st_do.index, exp_pos)):
+    return None
+  folds_info: list[tuple[IndexReduce, ir.Fold]] = []
+  for red in reds:
+    if len(red.shape) != 1 or not f_body.same_expr(red.shape[0], red_dim) or red.where is not None or red.scope.owned:
+      return None
+    for f in red.folds:
+      if f.op != "add" or f.combine or f.carries:
+        return None
+      folds_info.append((red, f))
+  if len(folds_info) != 2:
+    return None
+  (red1, f1), (red2, f2) = folds_info
+  ov = _resolve_local(st_o.value, locals_map)
+  dov = _resolve_local(st_do.value, locals_map)
+  if not (isinstance(ov, Var) and ov.uid == f1.result.uid and isinstance(dov, Var) and dov.uid == f2.result.uid):
+    return None
+
+  loc1 = dict(locals_map)
+  for t in red1.body:
+    if isinstance(t, Assign):
+      loc1[t.var.uid] = t.value
+  f1_expr = _resolve_local(f1.value, loc1)
+  if not (isinstance(f1_expr, Prim) and f1_expr.op == "mul" and len(f1_expr.args) == 2):
+    return None
+  loop_uids1 = {v.uid for v in (*s.index, *red1.index)}
+
+  def _unwrap_buf_or_scaled(
+    e: Expr, buf_uid: int, lmap: dict[int, Expr], luids: set[int]
+  ) -> tuple[Load | None, Expr | None]:
+    r = _resolve_local(e, lmap)
+    if isinstance(r, Load) and r.buf.uid == buf_uid:
+      return r, None
+    if isinstance(r, Prim) and r.op == "mul" and len(r.args) == 2:
+      u0, u1 = _resolve_local(r.args[0], lmap), _resolve_local(r.args[1], lmap)
+      if isinstance(u0, Load) and u0.buf.uid == buf_uid and not _expr_uses_uids(u1, luids):
+        return u0, u1
+      if isinstance(u1, Load) and u1.buf.uid == buf_uid and not _expr_uses_uids(u0, luids):
+        return u1, u0
+    return None, None
+
+  a_ld, scale_e = _unwrap_buf_or_scaled(f1_expr.args[0], a_buf.uid, loc1, loop_uids1)
+  if a_ld is not None:
+    other_raw = _resolve_local(f1_expr.args[1], loc1)
+  else:
+    a_ld, scale_e = _unwrap_buf_or_scaled(f1_expr.args[1], a_buf.uid, loc1, loop_uids1)
+    if a_ld is None:
+      return None
+    other_raw = _resolve_local(f1_expr.args[0], loc1)
+
+  loc2 = dict(locals_map)
+  for t in red2.body:
+    if isinstance(t, Assign):
+      loc2[t.var.uid] = t.value
+  f2_expr = _resolve_local(f2.value, loc2)
+  if not any(isinstance(x, Load) and x.buf.uid == da_buf.uid for x in ir.walk_expr(f2_expr)):
+    return None
+  loop_uids2 = {v.uid for v in (*s.index, *red2.index)}
+  d_other_raw: Expr | None = None
+  terms = [f2_expr]
+  if isinstance(f2_expr, Prim) and f2_expr.op == "add":
+    terms = [_resolve_local(f2_expr.args[0], loc2), _resolve_local(f2_expr.args[1], loc2)]
+  for tm in terms:
+    if isinstance(tm, Prim) and tm.op == "mul" and len(tm.args) == 2:
+      ld0, _ = _unwrap_buf_or_scaled(tm.args[0], a_buf.uid, loc2, loop_uids2)
+      ld1, _ = _unwrap_buf_or_scaled(tm.args[1], a_buf.uid, loc2, loop_uids2)
+      if ld0 is not None:
+        d_other_raw = _resolve_local(tm.args[1], loc2)
+      elif ld1 is not None:
+        d_other_raw = _resolve_local(tm.args[0], loc2)
+
+  k_v = Var("fhk", I)
+  cl1 = Cloner({red1.index[0].uid: k_v})
+  other_expr = cl1.expr(other_raw)
+  a_idx_expr = cl1.expr(a_ld.index)
+  cl2 = Cloner({red2.index[0].uid: k_v})
+  d_other_expr = cl2.expr(d_other_raw) if d_other_raw is not None else None
+  return {
+    "out_buf": out_buf,
+    "dout_buf": dout_buf,
+    "shape": s.shape,
+    "b_idx": b_idx,
+    "r_var": r_var,
+    "c_var": c_var,
+    "red_var": k_v,
+    "other_expr": other_expr,
+    "d_other_expr": d_other_expr,
+    "scale_expr": scale_e,
+    "a_idx": a_idx_expr,
+  }
+
+
+def _match_dual_ds_cot(
+  s: Stmt,
+  p_buf: Var,
+  dp_buf: Var,
+  dp_cot_buf: Var,
+  ddp_cot_buf: Var,
+  batch_shape,
+  m_dim,
+  n_dim,
+  elt: ScalarType,
+  facts: IndexFacts,
+):
+  """Match dual softmax backward ``dS_cot = P*(dP_cot - D)``, ``ddS_cot = dP*(dP_cot - D) + P*(ddP_cot - dD)``."""
+  if not isinstance(s, IndexMap) or len(s.shape) != len(batch_shape) + 2 or s.ordered or s.scope.owned:
+    return None
+  if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
+    return None
+  body = [t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope)]
+  stores = [t for t in body if isinstance(t, Store)]
+  if len(stores) != 2:
+    return None
+  st_ds, st_dds = stores[0], stores[1]
+  ds_buf, dds_buf = st_ds.buf, st_dds.buf
+  if ds_buf.uid == dds_buf.uid or ds_buf.type.elt is not elt or dds_buf.type.elt is not elt:
+    return None
+  b_idx, i_var, j_var = s.index[:-2], s.index[-2], s.index[-1]
+  exp_pos = row_major_index((*b_idx, i_var, j_var), (*batch_shape, m_dim, n_dim))
+  exp_row = row_major_index((*b_idx, i_var), (*batch_shape, m_dim))
+  f_body = facts.fork()
+  locals_map: dict[int, Expr] = {}
+  for t in body:
+    if isinstance(t, Assign):
+      locals_map[t.var.uid] = t.value
+      f_body.record_stmt(t)
+    elif not isinstance(t, Store):
+      return None
+  if not (f_body.same_expr(st_ds.index, exp_pos) and f_body.same_expr(st_dds.index, exp_pos)):
+    return None
+  dsv = _resolve_local(st_ds.value, locals_map)
+  if not (isinstance(dsv, Prim) and dsv.op == "mul" and len(dsv.args) == 2):
+    return None
+  a0, a1 = _resolve_local(dsv.args[0], locals_map), _resolve_local(dsv.args[1], locals_map)
+  if isinstance(a0, Load) and a0.buf.uid == p_buf.uid and f_body.same_expr(a0.index, exp_pos):
+    diff_e = a1
+  elif isinstance(a1, Load) and a1.buf.uid == p_buf.uid and f_body.same_expr(a1.index, exp_pos):
+    diff_e = a0
+  else:
+    return None
+  if not (isinstance(diff_e, Prim) and diff_e.op == "sub" and len(diff_e.args) == 2):
+    return None
+  dp_ld = _resolve_local(diff_e.args[0], locals_map)
+  d_ld = _resolve_local(diff_e.args[1], locals_map)
+  if not (isinstance(dp_ld, Load) and dp_ld.buf.uid == dp_cot_buf.uid and f_body.same_expr(dp_ld.index, exp_pos)):
+    return None
+  if not (isinstance(d_ld, Load) and f_body.same_expr(d_ld.index, exp_row)):
+    return None
+  ddsv = _resolve_local(st_dds.value, locals_map)
+  loads_dds = [x for x in ir.walk_expr(ddsv) if isinstance(x, Load)]
+  if not (any(x.buf.uid == dp_buf.uid for x in loads_dds) and any(x.buf.uid == ddp_cot_buf.uid for x in loads_dds)):
+    return None
+  dd_buf: Var | None = None
+  known_uids = {p_buf.uid, dp_buf.uid, dp_cot_buf.uid, ddp_cot_buf.uid, d_ld.buf.uid}
+  for x in loads_dds:
+    if x.buf.uid not in known_uids and f_body.same_expr(x.index, exp_row):
+      dd_buf = x.buf
+      break
+  return {"ds_cot_buf": ds_buf, "dds_cot_buf": dds_buf, "d_buf": d_ld.buf, "dd_buf": dd_buf}
+
+
+def _try_fuse_flash_hvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: BufferInfo, fn_scope: Scope):
+  """Fuse dual FlashAttention HVP backward chain into zero-``O(T^2)`` streaming passes."""
+  sc = _match_dual_score_map(block[k], facts)
+  if sc is None:
+    return None
+  s_buf, ds_buf = sc["s_buf"], sc["ds_buf"]
+  if s_buf.uid not in binfo.local_allocs or ds_buf.uid not in binfo.local_allocs:
+    return None
+  if s_buf.uid in binfo.escapes or ds_buf.uid in binfo.escapes:
+    return None
+  batch_shape, m_dim, n_dim, k_dim, elt = sc["batch_shape"], sc["m_dim"], sc["n_dim"], sc["k_dim"], sc["elt"]
+  n = len(block)
+  walk_f = facts.fork()
+  hoisted: list[Stmt] = []
+  chain_stmts: list[Stmt] = [block[k]]
+  mid_bufs: set[int] = {s_buf.uid, ds_buf.uid}
+
+  # 1. Match (P_remat, dP_remat) immediately after (S_remat, dS_remat)
+  idx = k + 1
+  p_info = None
+  while idx < n and idx - k <= 16:
+    st = block[idx]
+    if isinstance(st, (ir.Alloc, ir.Release, Assign, Check, ir.Comment)):
+      walk_f.record_stmt(st)
+      hoisted.append(st)
+      idx += 1
+      continue
+    if isinstance(st, IndexMap):
+      p_info = _match_dual_p_remat(st, s_buf, ds_buf, batch_shape, m_dim, n_dim, elt, walk_f)
+      if p_info is not None:
+        chain_stmts.append(st)
+        idx += 1
+        break
+    return None
+  if p_info is None:
+    return None
+
+  p_buf, dp_buf = p_info["p_buf"], p_info["dp_buf"]
+  m_buf, l_buf = p_info["m_buf"], p_info["l_buf"]
+  mid_bufs.update((p_buf.uid, dp_buf.uid))
+
+  # 2. Scan forward over (dV, ddV), (dP_cot, ddP_cot), (dS_cot, ddS_cot), (dK, ddK), (dQ, ddQ)
+  dv_info = None
+  dp_cot_info = None
+  ds_cot_info = None
+  dk_info = None
+  dq_info = None
+  do_buf: Var | None = None
+  ddo_buf: Var | None = None
+  d_dim: Expr | None = None
+  last_matched_idx = idx - 1
+  trailing_hoist: list[Stmt] = []
+  dead_extra_bufs: set[int] = set()
+
+  while idx < n and idx - k <= 96:
+    st = block[idx]
+    if isinstance(st, (ir.Alloc, ir.Release, Assign, Check, ir.Comment)):
+      walk_f.record_stmt(st)
+      trailing_hoist.append(st)
+      idx += 1
+      continue
+    if not isinstance(st, IndexMap):
+      break
+
+    matched = False
+    # Try (dV, ddV): reads (p_buf, dp_buf), reduces over m_dim, shape (*batch, n_dim, D)
+    if dv_info is None and len(st.shape) == len(batch_shape) + 2 and walk_f.same_expr(st.shape[-2], n_dim):
+      cand = _match_dual_bwd_contraction(st, p_buf, dp_buf, m_dim, batch_shape, elt, walk_f)
+      if cand is not None:
+        exp_p_idx = row_major_index((*cand["b_idx"], cand["red_var"], cand["r_var"]), (*batch_shape, m_dim, n_dim))
+        if walk_f.same_expr(cand["a_idx"], exp_p_idx) and isinstance(cand["other_expr"], Load):
+          dv_info = cand
+          do_buf = cand["other_expr"].buf
+          ddo_buf = cand["d_other_expr"].buf if isinstance(cand["d_other_expr"], Load) else None
+          d_dim = st.shape[-1]
+          matched = True
+
+    # Try (dP_cot, ddP_cot): reads (do_buf, ddo_buf), reduces over d_dim, shape (*batch, m_dim, n_dim)
+    if (
+      not matched
+      and dp_cot_info is None
+      and len(st.shape) == len(batch_shape) + 2
+      and walk_f.same_shape(st.shape, (*batch_shape, m_dim, n_dim))
+    ):
+      cand = None
+      if do_buf is not None and ddo_buf is not None and d_dim is not None:
+        cand = _match_dual_bwd_contraction(st, do_buf, ddo_buf, d_dim, batch_shape, elt, walk_f)
+      if cand is not None:
+        dp_cot_info = cand
+        mid_bufs.update((cand["out_buf"].uid, cand["dout_buf"].uid))
+        matched = True
+
+    # Try (dS_cot, ddS_cot): reads (p_buf, dp_buf, dp_cot_buf, ddp_cot_buf)
+    if not matched and dp_cot_info is not None and ds_cot_info is None:
+      cand_ds = _match_dual_ds_cot(
+        st, p_buf, dp_buf, dp_cot_info["out_buf"], dp_cot_info["dout_buf"], batch_shape, m_dim, n_dim, elt, walk_f
+      )
+      if cand_ds is not None:
+        ds_cot_info = cand_ds
+        mid_bufs.update((cand_ds["ds_cot_buf"].uid, cand_ds["dds_cot_buf"].uid))
+        matched = True
+
+    # Try (dK, ddK) or (dQ, ddQ): reads (ds_cot_buf, dds_cot_buf)
+    if not matched and ds_cot_info is not None and len(st.shape) == len(batch_shape) + 2:
+      if dk_info is None and walk_f.same_shape(st.shape[-2:], (n_dim, k_dim)):
+        cand_k = _match_dual_bwd_contraction(
+          st, ds_cot_info["ds_cot_buf"], ds_cot_info["dds_cot_buf"], m_dim, batch_shape, elt, walk_f
+        )
+        if cand_k is not None:
+          exp_k_idx = row_major_index(
+            (*cand_k["b_idx"], cand_k["red_var"], cand_k["r_var"]), (*batch_shape, m_dim, n_dim)
+          )
+          if walk_f.same_expr(cand_k["a_idx"], exp_k_idx):
+            dk_info = cand_k
+            matched = True
+      if not matched and dq_info is None and walk_f.same_shape(st.shape[-2:], (m_dim, k_dim)):
+        cand_q = _match_dual_bwd_contraction(
+          st, ds_cot_info["ds_cot_buf"], ds_cot_info["dds_cot_buf"], n_dim, batch_shape, elt, walk_f
+        )
+        if cand_q is not None:
+          exp_q_idx = row_major_index(
+            (*cand_q["b_idx"], cand_q["r_var"], cand_q["red_var"]), (*batch_shape, m_dim, n_dim)
+          )
+          if walk_f.same_expr(cand_q["a_idx"], exp_q_idx):
+            dq_info = cand_q
+            matched = True
+
+    if matched:
+      hoisted.extend(trailing_hoist)
+      trailing_hoist.clear()
+      chain_stmts.append(st)
+      last_matched_idx = idx
+      idx += 1
+      if dv_info is not None and dk_info is not None and dq_info is not None:
+        break
+      continue
+
+    # Check if this map reads any mid_bufs; if not, hoist it (or drop if dead unused mat_red)
+    reads_mid = any(
+      isinstance(e, Load) and e.buf.uid in mid_bufs
+      for s_ in ir.walk_stmts([st])
+      for root_e in ir.stmt_exprs(s_)
+      for e in ir.walk_expr(root_e)
+    )
+    if reads_mid:
+      break
+    st_stores = [t for t in ir.walk_stmts([st]) if isinstance(t, Store)]
+    if st_stores and all(
+      binfo.readers.get(ss.buf.uid, 0) == 0 and ss.buf.uid not in binfo.escapes and ss.buf.uid in binfo.local_allocs
+      for ss in st_stores
+    ):
+      for ss in st_stores:
+        dead_extra_bufs.add(ss.buf.uid)
+      idx += 1
+      continue
+    trailing_hoist.append(st)
+    idx += 1
+
+  if (
+    ds_cot_info is None
+    or dp_cot_info is None
+    or dv_info is None
+    or d_dim is None
+    or (dk_info is None and dq_info is None)
+  ):
+    return None
+
+  # Verify EVERY intermediate quadratic buffer in mid_bufs has ZERO external readers and does not escape
+  in_chain = _buf_read_counts(chain_stmts, mid_bufs)
+  for u in mid_bufs:
+    if binfo.readers.get(u, 0) - in_chain.get(u, 0) != 0 or u in binfo.escapes:
+      return None
+
+  dead_uids = set(mid_bufs) | dead_extra_bufs
+  zero_c = Const(0.0, elt)
+  scale_bwd = (dq_info or dk_info)["scale_expr"]
+  d_buf, dd_buf = ds_cot_info["d_buf"], ds_cot_info["dd_buf"]
+
+  def _emit_score_pair_at(b_vs, i_e: Expr, j_e: Expr, dst_blk: list[Stmt]) -> tuple[Var, Var]:
+    sub = {sc["i_var"].uid: i_e, sc["j_var"].uid: j_e}
+    for bv_old, bv_new in zip(sc["batch_idx"], b_vs):
+      sub[bv_old.uid] = bv_new
+    cl_pre = Cloner(sub)
+    for t in sc["pre_assigns"]:
+      cl_pre.var(t.var)
+      dst_blk.append(cl_pre.stmt(t))
+    s_acc = Var("fhs", elt)
+    ds_acc = Var("fhds", elt)
+    dst_blk.append(Assign(s_acc, zero_c))
+    dst_blk.append(Assign(ds_acc, zero_c))
+    k_lp = Var("fhk", I)
+    cl_k = Cloner({**cl_pre.m, sc["k_var"].uid: k_lp})
+    for v in defined(sc["k_stmts"]).values():
+      cl_k.var(v)
+    k_blk: list[Stmt] = [cl_k.stmt(t) for t in sc["k_stmts"]]
+    k_blk.append(Assign(s_acc, ops.prim("add", (s_acc, cl_k.expr(sc["s_term"])), elt)))
+    k_blk.append(Assign(ds_acc, ops.prim("add", (ds_acc, cl_k.expr(sc["ds_term"])), elt)))
+    dst_blk.append(ForRange(k_lp, ZERO, sc["k_dim"], ONE, k_blk, Scope("loop"), simd=True))
+    s_v = Var("fhs_v", elt)
+    ds_v = Var("fhds_v", elt)
+    if sc["scale"] is not None:
+      sc_e = cl_pre.expr(sc["scale"])
+      dst_blk.append(Assign(s_v, ops.prim("mul", (s_acc, sc_e), elt)))
+      dst_blk.append(Assign(ds_v, ops.prim("mul", (ds_acc, sc_e), elt)))
+    else:
+      dst_blk.append(Assign(s_v, s_acc))
+      dst_blk.append(Assign(ds_v, ds_acc))
+    return s_v, ds_v
+
+  def _emit_dp_ddp_at(b_vs, i_e: Expr, j_e: Expr, dst_blk: list[Stmt]) -> tuple[Var, Var]:
+    dp_acc = Var("fhdp", elt)
+    ddp_acc = Var("fhddp", elt)
+    dst_blk.append(Assign(dp_acc, zero_c))
+    dst_blk.append(Assign(ddp_acc, zero_c))
+    d_lp = Var("fhd", I)
+    sub_do = {dv_info["red_var"].uid: i_e, dv_info["c_var"].uid: d_lp}
+    for bo, bn in zip(dv_info["b_idx"], b_vs):
+      sub_do[bo.uid] = bn
+    cl_do = Cloner(sub_do)
+    sub_v = {dp_cot_info["r_var"].uid: i_e, dp_cot_info["c_var"].uid: j_e, dp_cot_info["red_var"].uid: d_lp}
+    for bo, bn in zip(dp_cot_info["b_idx"], b_vs):
+      sub_v[bo.uid] = bn
+    cl_v = Cloner(sub_v)
+    d_blk: list[Stmt] = []
+    do_v = Var("fhdo", elt)
+    v_v = Var("fhv", elt)
+    d_blk.append(Assign(do_v, cl_do.expr(dv_info["other_expr"])))
+    d_blk.append(Assign(v_v, cl_v.expr(dp_cot_info["other_expr"])))
+    d_blk.append(Assign(dp_acc, ops.prim("add", (dp_acc, ops.prim("mul", (do_v, v_v), elt)), elt)))
+    t_inc: Expr | None = None
+    if dv_info["d_other_expr"] is not None:
+      ddo_v = Var("fhddo", elt)
+      d_blk.append(Assign(ddo_v, cl_do.expr(dv_info["d_other_expr"])))
+      t_inc = ops.prim("mul", (ddo_v, v_v), elt)
+    if dp_cot_info["d_other_expr"] is not None:
+      dv_v = Var("fhdv", elt)
+      d_blk.append(Assign(dv_v, cl_v.expr(dp_cot_info["d_other_expr"])))
+      term = ops.prim("mul", (do_v, dv_v), elt)
+      t_inc = term if t_inc is None else ops.prim("add", (t_inc, term), elt)
+    if t_inc is not None:
+      d_blk.append(Assign(ddp_acc, ops.prim("add", (ddp_acc, t_inc), elt)))
+    dst_blk.append(ForRange(d_lp, ZERO, d_dim, ONE, d_blk, Scope("loop"), simd=True))
+    return dp_acc, ddp_acc
+
+  def _emit_ds_dds(
+    b_vs, i_e: Expr, j_e: Expr, p_ij: Var, dp_t: Var, d_i: Expr, dd_i: Expr, dst_blk: list[Stmt]
+  ) -> tuple[Var, Var]:
+    dp_ij, ddp_ij = _emit_dp_ddp_at(b_vs, i_e, j_e, dst_blk)
+    diff = Var("fhdiff", elt)
+    ddiff = Var("fhddiff", elt)
+    dst_blk.append(Assign(diff, ops.prim("sub", (dp_ij, d_i), elt)))
+    dst_blk.append(Assign(ddiff, ops.prim("sub", (ddp_ij, dd_i), elt)))
+    ds_u = Var("fhdsu", elt)
+    dds_u = Var("fhddsu", elt)
+    dst_blk.append(Assign(ds_u, ops.prim("mul", (p_ij, diff), elt)))
+    dst_blk.append(
+      Assign(dds_u, ops.prim("add", (ops.prim("mul", (dp_t, diff), elt), ops.prim("mul", (p_ij, ddiff), elt)), elt))
+    )
+    if scale_bwd is not None:
+      ds_sc = Var("fhdss", elt)
+      dds_sc = Var("fhddss", elt)
+      dst_blk.append(Assign(ds_sc, ops.prim("mul", (ds_u, scale_bwd), elt)))
+      dst_blk.append(Assign(dds_sc, ops.prim("mul", (dds_u, scale_bwd), elt)))
+      return ds_sc, dds_sc
+    return ds_u, dds_u
+
+  emitted: list[Stmt] = []
+  # 1. Allocate O(T) fhvp_dlse buffer and compute dlse[b, i] = sum_j P_{ij} * dS_{ij}
+  dlse_count: Expr = m_dim
+  for bd in batch_shape:
+    dlse_count = imul(bd, dlse_count)
+  dlse_buf = Var("fhvp_dlse", BufType(elt))
+  fn_scope.owned.append(dlse_buf)
+  emitted.append(ir.Alloc(dlse_buf, dlse_count, False, block[k].loc))
+
+  i1 = Var("fhi1", I)
+  b1 = tuple(Var(f"fhb1_{bi}", I) for bi in range(len(batch_shape)))
+  row_i1 = row_major_index((*b1, i1), (*batch_shape, m_dim))
+  m_i1 = Var("fhmi1", elt)
+  l_i1 = Var("fhli1", elt)
+  dlse_acc = Var("fhdlse", elt)
+  dlse_body: list[Stmt] = [
+    Assign(m_i1, Load(m_buf, row_i1)),
+    Assign(l_i1, Load(l_buf, row_i1)),
+    Assign(dlse_acc, zero_c),
+  ]
+  j1 = Var("fhj1", I)
+  j1_blk: list[Stmt] = []
+  s1, ds1 = _emit_score_pair_at(b1, i1, j1, j1_blk)
+  p1 = Var("fhp1", elt)
+  j1_blk.append(Assign(p1, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (s1, m_i1), elt),), elt), l_i1), elt)))
+  j1_blk.append(Assign(dlse_acc, ops.prim("add", (dlse_acc, ops.prim("mul", (p1, ds1), elt)), elt)))
+  dlse_body.append(ForRange(j1, ZERO, n_dim, ONE, j1_blk, Scope("loop")))
+  dlse_body.append(Store(dlse_buf, row_i1, dlse_acc))
+  dlse_scope = Scope("loop")
+  dlse_body.append(ReleaseScope(dlse_scope))
+  emitted.append(IndexMap((*batch_shape, m_dim), (*b1, i1), dlse_body, dlse_scope, False, True, block[k].loc))
+
+  # 2. Race-free parallel (dQ, ddQ) over (*batch, M)
+  if dq_info is not None:
+    iq = Var("fhiq", I)
+    bq = tuple(Var(f"fhbq_{bi}", I) for bi in range(len(batch_shape)))
+    row_iq = row_major_index((*bq, iq), (*batch_shape, m_dim))
+    q_base = imul(row_iq, k_dim)
+    dq_buf, ddq_buf = dq_info["out_buf"], dq_info["dout_buf"]
+    mq_i = Var("fhmq", elt)
+    lq_i = Var("fhlq", elt)
+    dlseq_i = Var("fhdlseq", elt)
+    dq_d_i = Var("fhdq", elt)
+    dq_dd_i = Var("fhddq_d", elt)
+    dq_body: list[Stmt] = [
+      Assign(mq_i, Load(m_buf, row_iq)),
+      Assign(lq_i, Load(l_buf, row_iq)),
+      Assign(dlseq_i, Load(dlse_buf, row_iq)),
+      Assign(dq_d_i, Load(d_buf, row_iq)),
+      Assign(dq_dd_i, Load(dd_buf, row_iq) if dd_buf is not None else zero_c),
+    ]
+    k0 = Var("fhkq0", I)
+    dq_body.append(
+      ForRange(
+        k0,
+        ZERO,
+        k_dim,
+        ONE,
+        [Store(dq_buf, iadd(q_base, k0), zero_c), Store(ddq_buf, iadd(q_base, k0), zero_c)],
+        Scope("loop"),
+        simd=True,
+      )
+    )
+    jq = Var("fhjq", I)
+    jq_blk: list[Stmt] = []
+    sq, dsq = _emit_score_pair_at(bq, iq, jq, jq_blk)
+    pq = Var("fhpq", elt)
+    dpq = Var("fhdpq", elt)
+    jq_blk.append(Assign(pq, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (sq, mq_i), elt),), elt), lq_i), elt)))
+    jq_blk.append(Assign(dpq, ops.prim("mul", (pq, ops.prim("sub", (dsq, dlseq_i), elt)), elt)))
+    ds_q, dds_q = _emit_ds_dds(bq, iq, jq, pq, dpq, dq_d_i, dq_dd_i, jq_blk)
+    kq = Var("fhkq", I)
+    sub_kq = {dq_info["r_var"].uid: iq, dq_info["c_var"].uid: kq, dq_info["red_var"].uid: jq}
+    for bo, bn in zip(dq_info["b_idx"], bq):
+      sub_kq[bo.uid] = bn
+    cl_kq = Cloner(sub_kq)
+    kq_blk: list[Stmt] = []
+    kv_e = Var("fhkv", elt)
+    kq_blk.append(Assign(kv_e, cl_kq.expr(dq_info["other_expr"])))
+    qpos = iadd(q_base, kq)
+    kq_blk.append(Store(dq_buf, qpos, ops.prim("add", (Load(dq_buf, qpos), ops.prim("mul", (ds_q, kv_e), elt)), elt)))
+    ddq_inc: Expr = ops.prim("mul", (dds_q, kv_e), elt)
+    if dq_info["d_other_expr"] is not None:
+      dkv_e = Var("fhdkv", elt)
+      kq_blk.append(Assign(dkv_e, cl_kq.expr(dq_info["d_other_expr"])))
+      ddq_inc = ops.prim("add", (ddq_inc, ops.prim("mul", (ds_q, dkv_e), elt)), elt)
+    kq_blk.append(Store(ddq_buf, qpos, ops.prim("add", (Load(ddq_buf, qpos), ddq_inc), elt)))
+    jq_blk.append(ForRange(kq, ZERO, k_dim, ONE, kq_blk, Scope("loop"), simd=True))
+    dq_body.append(ForRange(jq, ZERO, n_dim, ONE, jq_blk, Scope("loop")))
+    dq_scope = Scope("loop")
+    dq_body.append(ReleaseScope(dq_scope))
+    emitted.append(IndexMap((*batch_shape, m_dim), (*bq, iq), dq_body, dq_scope, False, True, block[k].loc))
+
+  # 3. Race-free parallel (dK, ddK) and (dV, ddV) over (*batch, N)
+  jk = Var("fhjk", I)
+  bk = tuple(Var(f"fhbk_{bi}", I) for bi in range(len(batch_shape)))
+  row_jk = row_major_index((*bk, jk), (*batch_shape, n_dim))
+  v_base = imul(row_jk, d_dim)
+  k_base = imul(row_jk, k_dim)
+  dv_buf, ddv_buf = dv_info["out_buf"], dv_info["dout_buf"]
+  dkv_body: list[Stmt] = []
+  d0 = Var("fhd0", I)
+  dkv_body.append(
+    ForRange(
+      d0,
+      ZERO,
+      d_dim,
+      ONE,
+      [Store(dv_buf, iadd(v_base, d0), zero_c), Store(ddv_buf, iadd(v_base, d0), zero_c)],
+      Scope("loop"),
+      simd=True,
+    )
+  )
+  if dk_info is not None:
+    dk_buf, ddk_buf = dk_info["out_buf"], dk_info["dout_buf"]
+    kk0 = Var("fhkk0", I)
+    dkv_body.append(
+      ForRange(
+        kk0,
+        ZERO,
+        k_dim,
+        ONE,
+        [Store(dk_buf, iadd(k_base, kk0), zero_c), Store(ddk_buf, iadd(k_base, kk0), zero_c)],
+        Scope("loop"),
+        simd=True,
+      )
+    )
+  ik = Var("fhik", I)
+  row_ik = row_major_index((*bk, ik), (*batch_shape, m_dim))
+  ik_blk: list[Stmt] = []
+  mk_i = Var("fhmk", elt)
+  lk_i = Var("fhlk", elt)
+  dlsek_i = Var("fhdlsek", elt)
+  ik_blk.append(Assign(mk_i, Load(m_buf, row_ik)))
+  ik_blk.append(Assign(lk_i, Load(l_buf, row_ik)))
+  ik_blk.append(Assign(dlsek_i, Load(dlse_buf, row_ik)))
+  sk, dsk = _emit_score_pair_at(bk, ik, jk, ik_blk)
+  pk = Var("fhpk", elt)
+  dpk = Var("fhdpk", elt)
+  ik_blk.append(Assign(pk, ops.prim("div", (ops.prim("exp", (ops.prim("sub", (sk, mk_i), elt),), elt), lk_i), elt)))
+  ik_blk.append(Assign(dpk, ops.prim("mul", (pk, ops.prim("sub", (dsk, dlsek_i), elt)), elt)))
+
+  # Accumulate dV, ddV
+  dv_d = Var("fhdvd", I)
+  sub_dv = {dv_info["red_var"].uid: ik, dv_info["r_var"].uid: jk, dv_info["c_var"].uid: dv_d}
+  for bo, bn in zip(dv_info["b_idx"], bk):
+    sub_dv[bo.uid] = bn
+  cl_dv = Cloner(sub_dv)
+  dv_blk: list[Stmt] = []
+  dov_e = Var("fhdove", elt)
+  dv_blk.append(Assign(dov_e, cl_dv.expr(dv_info["other_expr"])))
+  vpos = iadd(v_base, dv_d)
+  dv_blk.append(Store(dv_buf, vpos, ops.prim("add", (Load(dv_buf, vpos), ops.prim("mul", (pk, dov_e), elt)), elt)))
+  ddv_inc: Expr = ops.prim("mul", (dpk, dov_e), elt)
+  if dv_info["d_other_expr"] is not None:
+    ddov_e = Var("fhddove", elt)
+    dv_blk.append(Assign(ddov_e, cl_dv.expr(dv_info["d_other_expr"])))
+    ddv_inc = ops.prim("add", (ddv_inc, ops.prim("mul", (pk, ddov_e), elt)), elt)
+  dv_blk.append(Store(ddv_buf, vpos, ops.prim("add", (Load(ddv_buf, vpos), ddv_inc), elt)))
+  ik_blk.append(ForRange(dv_d, ZERO, d_dim, ONE, dv_blk, Scope("loop"), simd=True))
+
+  # Accumulate dK, ddK
+  if dk_info is not None:
+    dk_d_i = Var("fhdk_d", elt)
+    dk_dd_i = Var("fhddk_d", elt)
+    ik_blk.append(Assign(dk_d_i, Load(d_buf, row_ik)))
+    ik_blk.append(Assign(dk_dd_i, Load(dd_buf, row_ik) if dd_buf is not None else zero_c))
+    ds_k, dds_k = _emit_ds_dds(bk, ik, jk, pk, dpk, dk_d_i, dk_dd_i, ik_blk)
+    kk = Var("fhkk", I)
+    sub_kk = {dk_info["red_var"].uid: ik, dk_info["r_var"].uid: jk, dk_info["c_var"].uid: kk}
+    for bo, bn in zip(dk_info["b_idx"], bk):
+      sub_kk[bo.uid] = bn
+    cl_kk = Cloner(sub_kk)
+    kk_blk: list[Stmt] = []
+    qv_e = Var("fhqv", elt)
+    kk_blk.append(Assign(qv_e, cl_kk.expr(dk_info["other_expr"])))
+    kpos = iadd(k_base, kk)
+    kk_blk.append(Store(dk_buf, kpos, ops.prim("add", (Load(dk_buf, kpos), ops.prim("mul", (ds_k, qv_e), elt)), elt)))
+    ddk_inc: Expr = ops.prim("mul", (dds_k, qv_e), elt)
+    if dk_info["d_other_expr"] is not None:
+      dqv_e = Var("fhdqv", elt)
+      kk_blk.append(Assign(dqv_e, cl_kk.expr(dk_info["d_other_expr"])))
+      ddk_inc = ops.prim("add", (ddk_inc, ops.prim("mul", (ds_k, dqv_e), elt)), elt)
+    kk_blk.append(Store(ddk_buf, kpos, ops.prim("add", (Load(ddk_buf, kpos), ddk_inc), elt)))
+    ik_blk.append(ForRange(kk, ZERO, k_dim, ONE, kk_blk, Scope("loop"), simd=True))
+
+  dkv_body.append(ForRange(ik, ZERO, m_dim, ONE, ik_blk, Scope("loop")))
+  dkv_scope = Scope("loop")
+  dkv_body.append(ReleaseScope(dkv_scope))
+  emitted.append(IndexMap((*batch_shape, n_dim), (*bk, jk), dkv_body, dkv_scope, False, True, block[k].loc))
+
+  clean_hoisted = [h for h in hoisted if not (isinstance(h, (ir.Alloc, ir.Release)) and h.var.uid in dead_uids)]
+  return clean_hoisted, emitted, dead_uids, last_matched_idx, walk_f
 
 
 class _InPlaceExprRewriter(Cloner):
@@ -6834,7 +7552,35 @@ def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
       drop_buffers(fn, gone_bwd, drop_allocs=True)
     if (bwd_changed or gone_bwd) and ctx is not None:
       ctx.notify_block_changed()
-  # Second sweep: fuse dual FlashAttention JVP/HVP chains into zero-O(T^2) streaming passes
+  # Second sweep (a): fuse dual FlashAttention HVP backward chains FIRST so dm/dl become dead
+  gone_hvp: set[int] = set()
+  binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  out_hvp: list[Stmt] = []
+  k = 0
+  n = len(fn.body)
+  hvp_changed = False
+  while k < n:
+    res_h = _try_fuse_flash_hvp(fn.body, k, facts, binfo, fn.scope)
+    if res_h is not None:
+      hoisted_st, emitted_h, dead_uids, end_pos, walk_f = res_h
+      out_hvp.extend(hoisted_st)
+      out_hvp.extend(emitted_h)
+      gone_hvp.update(dead_uids)
+      facts = walk_f
+      k = end_pos + 1
+      hvp_changed = True
+      continue
+    facts.record_stmt(fn.body[k])
+    out_hvp.append(fn.body[k])
+    k += 1
+  if hvp_changed:
+    fn.body[:] = out_hvp
+    if gone_hvp:
+      drop_buffers(fn, gone_hvp, drop_allocs=True)
+    if ctx is not None:
+      ctx.notify_block_changed()
+  # Second sweep (b): fuse dual FlashAttention JVP/HVP forward chains into zero-O(T^2) streaming passes
   gone_jvp: set[int] = set()
   binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)

@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 
 from ..errors import TypeInferenceError, UnsupportedError
-from ..ndtypes import Float64, Int64
+from ..ndtypes import Int64
 from ..syntax import ir, ops
-from ..syntax.ir import Assign, Const, Expr, ForRange, If, IndexWavefront, Load, Scope, Store, Var
+from ..syntax.ir import Assign, Const, Expr, ForRange, If, IndexWavefront, Load, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, isub
 from ..syntax.records import record_type
 from ..syntax.values import ArrayVal, describe
@@ -43,13 +43,6 @@ def _flatten_state(el, v, what: str) -> tuple[list[Expr], object]:
 
 
 def _emit_wavefront(el, wf: IndexWavefront) -> None:
-  tape = el.tape
-  if tape is not None and not tape.muted:
-    from ..transforms.wavefront_ad import is_wavefront_active, record_wavefront
-
-    if is_wavefront_active(el, wf):
-      record_wavefront(tape, el, wf)
-      return
   el.emit(wf)
 
 
@@ -111,18 +104,12 @@ def wavefront(
 
   wf_scope = el.new_scope("wavefront")
   body: list = []
-  saved_tape = el.tape
-  if saved_tape is not None and not saved_tape.muted:
-    el.tape = None
-  try:
-    with el.in_block(body, wf_scope, loop=True):
-      nxt = el.call(step_fn, [rebuild(top_vars), rebuild(left_vars), rebuild(diag_vars), i_var, j_var])
-      nxt_leaves, _ = _flatten_state(el, nxt, "wavefront step_fn")
-      if len(nxt_leaves) != k_fields:
-        raise el.error(TypeInferenceError, f"wavefront step_fn returned {len(nxt_leaves)} fields, expected {k_fields}")
-      nxt_cast = tuple(cast(v, field_types[f]) for f, v in enumerate(nxt_leaves))
-  finally:
-    el.tape = saved_tape
+  with el.in_block(body, wf_scope, loop=True):
+    nxt = el.call(step_fn, [rebuild(top_vars), rebuild(left_vars), rebuild(diag_vars), i_var, j_var])
+    nxt_leaves, _ = _flatten_state(el, nxt, "wavefront step_fn")
+    if len(nxt_leaves) != k_fields:
+      raise el.error(TypeInferenceError, f"wavefront step_fn returned {len(nxt_leaves)} fields, expected {k_fields}")
+    nxt_cast = tuple(cast(v, field_types[f]) for f, v in enumerate(nxt_leaves))
 
   res_vars = tuple(Var(f"wf_res{f}", field_types[f]) for f in range(k_fields))
   for rv in res_vars:
@@ -206,17 +193,11 @@ def _stencil(el, step, shape, boundary, offsets, normal):
   predecessors = tuple(tuple(Var("wf_prev", e.type.strong) for e in fields) for _ in deltas)
   scope = el.new_scope("wavefront")
   body = []
-  saved_tape = el.tape
-  if saved_tape is not None and not saved_tape.muted:
-    el.tape = None
-  try:
-    with el.in_block(body, scope, loop=True):
-      value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
-      nxt, _ = _flatten_state(el, value, "wavefront step")
-      if len(nxt) != len(fields):
-        raise el.error(TypeInferenceError, "wavefront step must return one value for every boundary state field")
-  finally:
-    el.tape = saved_tape
+  with el.in_block(body, scope, loop=True):
+    value = el.call(step, [tuple(rebuild(pred) for pred in predecessors), coords])
+    nxt, _ = _flatten_state(el, value, "wavefront step")
+    if len(nxt) != len(fields):
+      raise el.error(TypeInferenceError, "wavefront step must return one value for every boundary state field")
 
   expressions = [e for stmt in ir.walk_stmts(body) for e in ir.stmt_exprs(stmt)]
   if any(not isinstance(stmt, (Assign, If, ir.Check, ir.Comment)) for stmt in ir.walk_stmts(body)) or any(
@@ -523,318 +504,68 @@ def soft_align(el, scores, gap_penalty, *, temperature=1.0, band=None, local=Tru
   band_e = None if band is None else el.tmp(el.as_index(band, "band"), "band")
   M, N = sc.shape
 
-  tape = el.tape
-  record_ad = tape is not None and not tape.muted and (tape.is_active(el, sc) or tape.is_active(el, gap_in))
-  saved_tape = el.tape
-  if record_ad:
-    el.tape = None
-  try:
-    # Chunk height B = max(1, int(sqrt(M))) for O(sqrt(M) * N) Law 2 checkpoints
-    blk_b = el.tmp(imax(ONE, cast(ops.prim("sqrt", (cast(imax(M, ONE), Float64),), Float64), I)), "ckpt_B")
-    num_ckpts = el.tmp(idiv(iadd(M, isub(blk_b, ONE)), blk_b), "nckpts")
-    ckpts = (
-      el.alloc_array(elt, (imax(num_ckpts, ONE), imax(N, ONE)), zero=True, label="sa_ckpts") if record_ad else None
-    )
-
-    row0 = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_r0")
-    row1 = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_r1")
-    out_var = Var("sa_out", elt)
-    el.mutables.add(out_var.uid)
-    el.emit(Assign(out_var, Const(-math.inf if is_local else 0.0, elt)))
-
-    non_empty: list = []
-    with el.in_block(non_empty):
-      i = Var("i", I)
-      el.nonneg.add(i.uid)
-      isc = el.new_scope("loop")
-      ibody: list = []
-      with el.in_block(ibody, isc, loop=True):
-        use_even = cmp("eq", ops.imod(i, Const(2, I)), ZERO)
-        # Save checkpoint before every B-th row (row i - 1 lives in prev buffer)
-        if ckpts is not None:
-          is_ckpt = ops.land(cmp("gt", i, ZERO), cmp("eq", ops.imod(i, blk_b), ZERO))
-          cblk: list = []
-          with el.in_block(cblk):
-            cidx = el.tmp(idiv(i, blk_b), "cidx")
-            coff = el.tmp(imul(cidx, N), "coff")
-            cj = Var("cj", I)
-            el.nonneg.add(cj.uid)
-            cjsc = el.new_scope("loop")
-            cjb = [
-              Store(
-                ckpts.buf,
-                iadd(coff, cj),
-                ops.select(use_even, Load(row1.buf, cj), Load(row0.buf, cj)),
-              )
-            ]
-            el.emit(ForRange(cj, ZERO, N, ONE, cjb, cjsc))
-          el.emit(If(is_ckpt, cblk, []))
-
-        even_blk: list = []
-        with el.in_block(even_blk):
-          _emit_soft_row_step(
-            el,
-            sc,
-            gap,
-            inv_tau,
-            tau,
-            elt,
-            is_local,
-            band_e,
-            i,
-            N,
-            row1.buf,
-            ZERO,
-            row0.buf,
-            ZERO,
-            out_var if is_local else None,
-          )
-        odd_blk: list = []
-        with el.in_block(odd_blk):
-          _emit_soft_row_step(
-            el,
-            sc,
-            gap,
-            inv_tau,
-            tau,
-            elt,
-            is_local,
-            band_e,
-            i,
-            N,
-            row0.buf,
-            ZERO,
-            row1.buf,
-            ZERO,
-            out_var if is_local else None,
-          )
-        el.emit(If(use_even, even_blk, odd_blk))
-      el.emit(ForRange(i, ZERO, M, ONE, ibody, isc))
-      if not is_local:
-        last_even = cmp("eq", ops.imod(isub(M, ONE), Const(2, I)), ZERO)
-        last_j = isub(N, ONE)
-        last_val = ops.select(last_even, Load(row0.buf, last_j), Load(row1.buf, last_j))
-        if band_e is not None:
-          in_band = cmp("le", imax(isub(M, N), isub(N, M)), band_e)
-          last_val = ops.select(in_band, last_val, Const(-math.inf, elt))
-        el.emit(Assign(out_var, last_val))
-
-    el.emit(If(ops.land(cmp("gt", M, ZERO), cmp("gt", N, ZERO)), non_empty, []))
-  finally:
-    el.tape = saved_tape
-
-  if tape is not None and not tape.muted and tape.is_active(el, tau):
-    raise el.error(UnsupportedError, "differentiating soft_align() with respect to temperature is not supported")
-  if record_ad:
-    from ..transforms.autodiff import Node
-
-    node = Node(
-      "soft_align",
-      (sc, gap_in),
-      (gap, tau, inv_tau, is_local, band_e, blk_b, num_ckpts, ckpts, out_var),
-    )
-    tape.record(el, node)
-    tape.register(el, node, out_var)
-  return out_var
-
-
-def _soft_align_vjp(tape, el, node, g_out: Expr) -> None:
-  """Law 2 checkpointed reverse-wavefront VJP for ``soft_align`` (O(sqrt(M) * N) memory)."""
-  sc, gap_in = node.inputs
-  gap, tau, inv_tau, is_local, band_e, blk_b, num_ckpts, ckpts, fwd_out = node.info
-  tape.stale(el, node, sc)
-  elt = sc.elt
-  M, N = sc.shape
-  g_s = el.tmp(cast(g_out, elt), "g_sa")
-  zero_f = Const(0.0, elt)
-  neginf = Const(-math.inf, elt)
-
-  need_sc = tape.is_active(el, sc)
-  need_gap = tape.is_active(el, gap_in)
-  d_sc = el.alloc_array(elt, (M, N), zero=True, label="d_sa_sc") if need_sc else None
-  d_gap = Var("d_sa_gap", elt)
-  el.mutables.add(d_gap.uid)
-  el.emit(Assign(d_gap, zero_f))
-
-  # Local chunk buffer blk_H[(B + 1) * N] holds prev_row + B rematerialized rows
-  blk_h = el.alloc_array(elt, (imul(iadd(blk_b, ONE), imax(N, ONE)),), zero=True, label="sa_blkh")
-  dh_cur = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_dhc")
-  dh_prev = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_dhp")
+  row0 = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_r0")
+  row1 = el.alloc_array(elt, (imax(N, ONE),), zero=True, label="sa_r1")
+  out_var = Var("sa_out", elt)
+  el.mutables.add(out_var.uid)
+  el.emit(Assign(out_var, Const(-math.inf if is_local else 0.0, elt)))
 
   non_empty: list = []
   with el.in_block(non_empty):
-    c = Var("ck", I)
-    csc = el.new_scope("loop")
-    cbody: list = []
-    with el.in_block(cbody, csc, loop=True):
-      r0 = el.tmp(imul(c, blk_b), "r0")
-      r1 = el.tmp(imin(iadd(r0, blk_b), M), "r1")
-      rlen = el.tmp(isub(r1, r0), "rlen")
-      # Load checkpoint row c into slot 0 of blk_h (only needed for c > 0)
-      load_c: list = []
-      with el.in_block(load_c):
-        coff = el.tmp(imul(c, N), "coff")
-        lj = Var("lj", I)
-        el.nonneg.add(lj.uid)
-        el.emit(ForRange(lj, ZERO, N, ONE, [Store(blk_h.buf, lj, Load(ckpts.buf, iadd(coff, lj)))], Scope("loop")))
-      el.emit(If(cmp("gt", c, ZERO), load_c, []))
-
-      # Rematerialize rows r0 .. r1-1 into blk_h slots 1 .. rlen
-      rr = Var("rr", I)
-      el.nonneg.add(rr.uid)
-      rrsc = el.new_scope("loop")
-      rrbody: list = []
-      with el.in_block(rrbody, rrsc, loop=True):
-        ri = el.tmp(iadd(r0, rr), "ri")
-        poff = el.tmp(imul(rr, N), "poff")
-        coff2 = el.tmp(imul(iadd(rr, ONE), N), "coff2")
+    i = Var("i", I)
+    el.nonneg.add(i.uid)
+    isc = el.new_scope("loop")
+    ibody: list = []
+    with el.in_block(ibody, isc, loop=True):
+      use_even = cmp("eq", ops.imod(i, Const(2, I)), ZERO)
+      even_blk: list = []
+      with el.in_block(even_blk):
         _emit_soft_row_step(
-          el, sc, gap, inv_tau, tau, elt, is_local, band_e, ri, N, blk_h.buf, poff, blk_h.buf, coff2, None
+          el,
+          sc,
+          gap,
+          inv_tau,
+          tau,
+          elt,
+          is_local,
+          band_e,
+          i,
+          N,
+          row1.buf,
+          ZERO,
+          row0.buf,
+          ZERO,
+          out_var if is_local else None,
         )
-      el.emit(ForRange(rr, ZERO, rlen, ONE, rrbody, rrsc))
-
-      # Reverse sweep rr = rlen - 1 down to 0
-      br = Var("br", I)
-      brsc = el.new_scope("loop")
-      brbody: list = []
-      with el.in_block(brbody, brsc, loop=True):
-        i = el.tmp(iadd(r0, br), "bi")
-        poff = el.tmp(imul(br, N), "bpoff")
-        coff2 = el.tmp(imul(iadd(br, ONE), N), "bcoff")
-        # Clear dh_prev
-        zj = Var("zj", I)
-        el.emit(ForRange(zj, ZERO, N, ONE, [Store(dh_prev.buf, zj, zero_f)], Scope("loop")))
-
-        jlo = ZERO if band_e is None else el.tmp(imax(ZERO, isub(i, band_e)), "bjlo")
-        jhi = isub(N, ONE) if band_e is None else el.tmp(imin(isub(N, ONE), iadd(i, band_e)), "bjhi")
-        j = Var("bj", I)
-        jsc = el.new_scope("loop")
-        jbody: list = []
-        with el.in_block(jbody, jsc, loop=True):
-          h_ij = el.tmp(Load(blk_h.buf, iadd(coff2, j)), "bhij")
-          g_cur = el.tmp(Load(dh_cur.buf, j), "bgc")
-          if is_local:
-            w_out = ops.prim("exp", (ops.prim("mul", (ops.prim("sub", (h_ij, fwd_out), elt), inv_tau), elt),), elt)
-            g_tot = el.tmp(ops.prim("add", (g_cur, ops.prim("mul", (g_s, w_out), elt)), elt), "bgt")
-          else:
-            is_end = ops.land(cmp("eq", i, isub(M, ONE)), cmp("eq", j, isub(N, ONE)))
-            g_tot = el.tmp(ops.prim("add", (g_cur, ops.select(is_end, g_s, zero_f)), elt), "bgt")
-
-          jm1 = el.tmp(imax(isub(j, ONE), ZERO), "bjm1")
-          top_in_band = ops.TRUE if band_e is None else cmp("le", isub(j, isub(i, ONE)), band_e)
-          left_in_band = ops.TRUE if band_e is None else cmp("le", isub(i, isub(j, ONE)), band_e)
-          top_bnd = zero_f if is_local else ops.prim("mul", (cast(iadd(j, ONE), elt), gap), elt)
-          left_bnd = zero_f if is_local else ops.prim("mul", (cast(iadd(i, ONE), elt), gap), elt)
-          diag_bnd = (
-            zero_f
-            if is_local
-            else ops.select(
-              cmp("gt", j, ZERO),
-              ops.prim("mul", (cast(j, elt), gap), elt),
-              ops.select(cmp("gt", i, ZERO), ops.prim("mul", (cast(i, elt), gap), elt), zero_f),
-            )
-          )
-          oob_val = zero_f if is_local else neginf
-
-          top_v = el.tmp(
-            ops.select(cmp("gt", i, ZERO), ops.select(top_in_band, Load(blk_h.buf, iadd(poff, j)), oob_val), top_bnd),
-            "btv",
-          )
-          left_v = el.tmp(
-            ops.select(
-              cmp("gt", j, ZERO), ops.select(left_in_band, Load(blk_h.buf, iadd(coff2, jm1)), oob_val), left_bnd
-            ),
-            "blv",
-          )
-          diag_v = el.tmp(
-            ops.select(ops.land(cmp("gt", i, ZERO), cmp("gt", j, ZERO)), Load(blk_h.buf, iadd(poff, jm1)), diag_bnd),
-            "bdv",
-          )
-
-          c_diag = ops.prim("add", (diag_v, el.elem(sc, (i, j))), elt)
-          c_top = ops.prim("add", (top_v, gap), elt)
-          c_left = ops.prim("add", (left_v, gap), elt)
-
-          w_diag = el.tmp(
-            ops.prim("exp", (ops.prim("mul", (ops.prim("sub", (c_diag, h_ij), elt), inv_tau), elt),), elt), "wd"
-          )
-          w_top = el.tmp(
-            ops.prim("exp", (ops.prim("mul", (ops.prim("sub", (c_top, h_ij), elt), inv_tau), elt),), elt), "wt"
-          )
-          w_left = el.tmp(
-            ops.prim("exp", (ops.prim("mul", (ops.prim("sub", (c_left, h_ij), elt), inv_tau), elt),), elt), "wl"
-          )
-
-          gd = el.tmp(ops.prim("mul", (g_tot, w_diag), elt), "gd")
-          gt = el.tmp(ops.prim("mul", (g_tot, w_top), elt), "gt")
-          gl = el.tmp(ops.prim("mul", (g_tot, w_left), elt), "gl")
-
-          if d_sc is not None:
-            el.emit(Store(d_sc.buf, el.index_expr(d_sc, (i, j)), gd))
-          if need_gap:
-            dg_step = ops.prim("add", (gt, gl), elt)
-            if not is_local:
-              # Include boundary gap contributions at i == 0 and j == 0
-              dg_step = ops.prim(
-                "add",
-                (
-                  dg_step,
-                  ops.select(cmp("eq", i, ZERO), ops.prim("mul", (gt, cast(iadd(j, ONE), elt)), elt), zero_f),
-                ),
-                elt,
-              )
-              dg_step = ops.prim(
-                "add",
-                (
-                  dg_step,
-                  ops.select(cmp("eq", j, ZERO), ops.prim("mul", (gl, cast(iadd(i, ONE), elt)), elt), zero_f),
-                ),
-                elt,
-              )
-              dg_diag_bnd = ops.select(
-                ops.land(cmp("eq", i, ZERO), cmp("gt", j, ZERO)),
-                ops.prim("mul", (gd, cast(j, elt)), elt),
-                ops.select(
-                  ops.land(cmp("eq", j, ZERO), cmp("gt", i, ZERO)),
-                  ops.prim("mul", (gd, cast(i, elt)), elt),
-                  zero_f,
-                ),
-              )
-              dg_step = ops.prim("add", (dg_step, dg_diag_bnd), elt)
-            el.emit(Assign(d_gap, ops.prim("add", (d_gap, dg_step), elt)))
-
-          # Propagate adjoints to (i - 1, j), (i - 1, j - 1), and (i, j - 1)
-          el.emit(
-            If(
-              ops.land(cmp("gt", i, ZERO), top_in_band),
-              [Store(dh_prev.buf, j, ops.prim("add", (Load(dh_prev.buf, j), gt), elt))],
-              [],
-            )
-          )
-          el.emit(
-            If(
-              ops.land(cmp("gt", i, ZERO), cmp("gt", j, ZERO)),
-              [Store(dh_prev.buf, jm1, ops.prim("add", (Load(dh_prev.buf, jm1), gd), elt))],
-              [],
-            )
-          )
-          el.emit(
-            If(
-              ops.land(cmp("gt", j, ZERO), left_in_band),
-              [Store(dh_cur.buf, jm1, ops.prim("add", (Load(dh_cur.buf, jm1), gl), elt))],
-              [],
-            )
-          )
-        el.emit(ForRange(j, jhi, isub(jlo, ONE), Const(-1, I), jbody, jsc))
-
-        # Copy dh_prev -> dh_cur for row i - 1
-        cpj = Var("cpj", I)
-        el.emit(ForRange(cpj, ZERO, N, ONE, [Store(dh_cur.buf, cpj, Load(dh_prev.buf, cpj))], Scope("loop")))
-      el.emit(ForRange(br, isub(rlen, ONE), Const(-1, I), Const(-1, I), brbody, brsc))
-    el.emit(ForRange(c, isub(num_ckpts, ONE), Const(-1, I), Const(-1, I), cbody, csc))
+      odd_blk: list = []
+      with el.in_block(odd_blk):
+        _emit_soft_row_step(
+          el,
+          sc,
+          gap,
+          inv_tau,
+          tau,
+          elt,
+          is_local,
+          band_e,
+          i,
+          N,
+          row0.buf,
+          ZERO,
+          row1.buf,
+          ZERO,
+          out_var if is_local else None,
+        )
+      el.emit(If(use_even, even_blk, odd_blk))
+    el.emit(ForRange(i, ZERO, M, ONE, ibody, isc))
+    if not is_local:
+      last_even = cmp("eq", ops.imod(isub(M, ONE), Const(2, I)), ZERO)
+      last_j = isub(N, ONE)
+      last_val = ops.select(last_even, Load(row0.buf, last_j), Load(row1.buf, last_j))
+      if band_e is not None:
+        in_band = cmp("le", imax(isub(M, N), isub(N, M)), band_e)
+        last_val = ops.select(in_band, last_val, Const(-math.inf, elt))
+      el.emit(Assign(out_var, last_val))
 
   el.emit(If(ops.land(cmp("gt", M, ZERO), cmp("gt", N, ZERO)), non_empty, []))
-  if d_sc is not None:
-    tape.add(el, sc, d_sc)
-  if need_gap:
-    tape.add(el, gap_in, cast(d_gap, gap_in.type))
+  return out_var

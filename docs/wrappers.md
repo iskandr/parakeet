@@ -8,8 +8,8 @@ adapters separate cleanly into two layers:
    [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), [`CompressedMatrix`](api.md#parakeet.CompressedMatrix)), which dissolve into
    dense leaf buffers and scalars during specialization.
 2. **Operation adapters** lower external library APIs (NumPy, pandas, SciPy,
-   PyTorch) directly onto Parakeet's 5 core data-parallel operators (`Map`,
-   `Reduce`, `Recur`, `Expand`, `Scatter`; see [Core IR & tiling](primitives.md)).
+   PyTorch) directly onto Parakeet's 5 core data-parallel operators ([`Map`](ir-reference.md#parakeet.ssa.ir.Map),
+   [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter); see [Core IR & tiling](primitives.md)).
 
 Each adapter activates lazily on import, adding no startup cost when the
 underlying library is unused, and publishes `API_BASELINE`,
@@ -117,7 +117,7 @@ molecular structures:
 ## 2. Operation adapters {#operation-adapters}
 
 Operation adapters map standard library calls onto Parakeet's 5 core operators
-(`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`) so user functions written in
+([`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand), [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter)) so user functions written in
 plain Python run identically with `@par.jit` removed.
 
 ### NumPy array API & ufuncs (`parakeet.numpy`)
@@ -125,9 +125,9 @@ plain Python run identically with `@par.jit` removed.
 Standard NumPy expressions — ufuncs, `np.bitwise_count`, broadcasting, slicing,
 `np.where`, reductions (`sum`, `mean`, `var`, `argmin`, `argmax`), `np.cumsum`,
 boolean masking (`x[mask]`), `np.bincount`, `np.add.at`, `np.einsum`, and `@` —
-elaborate directly into coordinate-driven `Map`, `Reduce` (with `mean`/`var`/
-`softmax` lowered as [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads), `Recur` (1D `Scan`), `Expand` (`K ∈ {0, 1}`
-`Filter`), and `Scatter`. See [Supported functions](supported.md) for the
+elaborate directly into coordinate-driven [`Map`](ir-reference.md#parakeet.ssa.ir.Map), [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) (with `mean`/`var`/
+`softmax` lowered as [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads), [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) (1D `Scan`), [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) (`K ∈ {0, 1}`
+`Filter`), and [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter). See [Supported functions](supported.md) for the
 complete NumPy function table.
 
 ### pandas (`parakeet.pandas`) {#4-pandas-parakeetpandas}
@@ -158,14 +158,14 @@ def sales_pipeline(orders, rates, min_qty=2):
   variables, boolean `&`/`|`/`and`/`or`/`not`, chained comparisons, membership
   (`in` / `not in` against tuples, lists, or sets on numeric, string,
   `Categorical`, and nullable columns), and math calls (`abs`, `sqrt`, `exp`,
-  `log`, `minimum`, `maximum`, `where`), lowered to `Expand` (`Filter`) and
-  `Map`.
+  `log`, `minimum`, `maximum`, `where`), lowered to [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) (`Filter`) and
+  [`Map`](ir-reference.md#parakeet.ssa.ir.Map).
 * **Fused `groupby`, joins, and windows:** single- and multi-key `groupby`
   (numeric or string) fuses multi-metric `.agg([...])` into a single
-  multi-channel `Scatter` ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)). Also supports `.transform()`,
+  multi-channel [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) ([`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter)). Also supports `.transform()`,
   `.apply()`, `pivot_table` (static columns or `PivotTable.to_pandas()`),
   `pd.merge`, `pd.merge_asof`, `df.join_lookup(..., FrozenHashTable)`,
-  `rolling()`, `expanding()`, `ewm()` (parallel chunkwise 1D `Recur` /
+  `rolling()`, `expanding()`, `ewm()` (parallel chunkwise 1D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) /
   [`IndexScan`](ir-reference.md#parakeet.syntax.ir.IndexScan)), `.str.{len,startswith,endswith,contains,lower,upper}`, and naive
   `.dt.*` calendar fields.
 
@@ -192,13 +192,13 @@ def search_and_smooth(q, r, x):
 ```
 
 * **`special`:** `erf`, `erfc`, `gamma`, `gammaln`, `expit`, `logit`,
-  `logsumexp`, `softmax`, `ndtr`, `xlogy` (`Map` / `Reduce` [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads).
+  `logsumexp`, `softmax`, `ndtr`, `xlogy` ([`Map`](ir-reference.md#parakeet.ssa.ir.Map) / [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) [`Fold`](ir-reference.md#parakeet.syntax.ir.Fold) payloads).
 * **`linalg`:** `cholesky(a, lower=False)`, `det`, `eigh`, `eigvalsh`, `inv`,
   `lstsq`, `norm`, `pinv`, `qr`, `solve`, `svd`.
 * **`spatial.distance`:** `cdist`, `pdist` (`euclidean`, `sqeuclidean`,
-  `cityblock`, `cosine`), fusing into tiled pairwise `Reduce` folds.
+  `cityblock`, `cosine`), fusing into tiled pairwise [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) folds.
 * **`signal`:** `lfilter` (general IIR/FIR; 1st-order compiles to parallel
-  chunkwise 1D `Recur` / `Scan`).
+  chunkwise 1D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) / `Scan`).
 
 ### PyTorch (`nn`, FX, and `torch.compile`)
 
