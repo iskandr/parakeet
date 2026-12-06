@@ -2408,9 +2408,16 @@ def _generate_flash_monoid_matrix_unit(
     lines.append("  const int parakeet_mma_col = (int)((parakeet_lane & 3) * 2);")
     lines.append("  float parakeet_o_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
   lines.append(f"  float parakeet_o_reg[{o_reg_cnt}];")
-  lines.append(
-    f"  for (int parakeet_u = 0; parakeet_u < {o_reg_cnt}; ++parakeet_u) parakeet_o_reg[parakeet_u] = {zero_lit};"
-  )
+  if is_cuda:
+    lines.append("  if (!parakeet_d_mma_reg) {")
+    lines.append(
+      f"    for (int parakeet_u = 0; parakeet_u < {o_reg_cnt}; ++parakeet_u) parakeet_o_reg[parakeet_u] = {zero_lit};"
+    )
+    lines.append("  }")
+  else:
+    lines.append(
+      f"  for (int parakeet_u = 0; parakeet_u < {o_reg_cnt}; ++parakeet_u) parakeet_o_reg[parakeet_u] = {zero_lit};"
+    )
   lines.append(f"  if (parakeet_gi < parakeet_M && parakeet_D > {MAX_REG_D}) {{")
   lines.append(
     f"    for ({idx_t} parakeet_d = parakeet_lt + {MAX_REG_D}; parakeet_d < parakeet_D; parakeet_d += {lanes_per_row}) {{"
@@ -2480,48 +2487,103 @@ def _generate_flash_monoid_matrix_unit(
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
-    lines.append("    if (parakeet_tid == 0) parakeet_any_mask = 0;")
-    lines.append(f"    {barrier}")
-    lines.append(f"    if (parakeet_tid < {bm}) {{")
-    lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_tid;")
-    lines.append(f"      {mask_t} parakeet_bits = {mask_zero};")
-    lines.append(f"      if ({mi_v.name} < parakeet_M) {{")
-    lines.append(f"        for (int parakeet_b = 0; parakeet_b < {bn}; ++parakeet_b) {{")
-    lines.append(f"          const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_b;")
-    lines.append(
-      f"          if ({mj_v.name} < parakeet_j_end && {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}]) {{"
-    )
-    lines.append(f"            parakeet_bits |= ({mask_one} << parakeet_b);")
-    lines.append("          }")
-    lines.append("        }")
-    lines.append(
-      f"        if (parakeet_bits != {mask_zero}) {{ parakeet_any_mask = 1; parakeet_row_valid[parakeet_tid] = 1; }}"
-    )
-    lines.append("      }")
-    lines.append("      parakeet_sh_mask[parakeet_tid] = parakeet_bits;")
-    lines.append("    }")
-    lines.append(f"    {barrier}")
-    if is_neg_inf_fill:
-      lines.append("    if (parakeet_any_mask == 0 && parakeet_all_valid) continue;")
-    else:
-      lines.append("    if (parakeet_any_mask == 0 && parakeet_all_valid) {")
-      lines.append("      int parakeet_can_skip = 1;")
-      lines.append(f"      for ({idx_t} parakeet_ri = 0; parakeet_ri < {bm}; ++parakeet_ri) {{")
+    if is_cuda:
+      # Coalesced warp-ballot mask load: all 4 warps cooperatively read 16 rows each,
+      # 32 consecutive columns per warp (100% coalesced) and pack 64-bit row bitmasks
+      # via hardware __ballot_sync without shared-memory races.
+      lines.append("    int parakeet_local_any = 0;")
+      lines.append("    for (int parakeet_mr = 0; parakeet_mr < 16; ++parakeet_mr) {")
+      lines.append("      const int parakeet_row_m = (int)(parakeet_sgid * 16 + parakeet_mr);")
+      lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_row_m;")
+      lines.append("      int parakeet_mv0 = 0;")
+      lines.append(f"      if ({mi_v.name} < parakeet_M) {{")
+      lines.append(f"        const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_lane;")
       lines.append(
-        f"        if (parakeet_i0 + parakeet_ri < parakeet_M && !(parakeet_sh_l[parakeet_ri] > {zero_lit} && parakeet_sh_m[parakeet_ri] > parakeet_mfill + {skip_eps})) {{ parakeet_can_skip = 0; break; }}"
+        f"        if ({mj_v.name} < parakeet_j_end && {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}]) parakeet_mv0 = 1;"
       )
       lines.append("      }")
-      lines.append("      if (parakeet_can_skip) continue;")
+      lines.append("      unsigned int parakeet_lo_m = parakeet_ballot_sync(parakeet_mv0);")
+      if bn == 64:
+        lines.append("      int parakeet_mv1 = 0;")
+        lines.append(f"      if ({mi_v.name} < parakeet_M) {{")
+        lines.append(f"        const {idx_t} {mj_v.name} = parakeet_j0 + 32 + parakeet_lane;")
+        lines.append(
+          f"        if ({mj_v.name} < parakeet_j_end && {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}]) parakeet_mv1 = 1;"
+        )
+        lines.append("      }")
+        lines.append("      unsigned int parakeet_hi_m = parakeet_ballot_sync(parakeet_mv1);")
+        lines.append(
+          "      unsigned long long parakeet_bits = ((unsigned long long)parakeet_hi_m << 32) | (unsigned long long)parakeet_lo_m;"
+        )
+      else:
+        lines.append("      unsigned long long parakeet_bits = (unsigned long long)parakeet_lo_m;")
+      lines.append("      if (parakeet_lane == 0) {")
+      lines.append("        parakeet_sh_mask[parakeet_row_m] = parakeet_bits;")
+      lines.append(
+        "        if (parakeet_bits != 0ULL) { parakeet_local_any = 1; parakeet_row_valid[parakeet_row_m] = 1; }"
+      )
+      lines.append("      }")
       lines.append("    }")
-    lines.append("    if (parakeet_tid == 0 && !parakeet_all_valid) {")
-    lines.append("      int parakeet_av = 1;")
-    lines.append(f"      for ({idx_t} parakeet_ri = 0; parakeet_ri < {bm}; ++parakeet_ri) {{")
-    lines.append(
-      "        if (parakeet_i0 + parakeet_ri < parakeet_M && !parakeet_row_valid[parakeet_ri]) { parakeet_av = 0; break; }"
-    )
-    lines.append("      }")
-    lines.append("      parakeet_all_valid = parakeet_av;")
-    lines.append("    }")
+      lines.append("    const int parakeet_has_any = parakeet_syncthreads_or(parakeet_local_any);")
+      if is_neg_inf_fill:
+        lines.append("    if (parakeet_has_any == 0 && parakeet_all_valid) continue;")
+      else:
+        lines.append("    if (parakeet_has_any == 0 && parakeet_all_valid) {")
+        lines.append(
+          f"      const int parakeet_row_ok = (parakeet_tid >= {bm} || parakeet_i0 + parakeet_tid >= parakeet_M) ? 1 : (parakeet_sh_l[parakeet_tid] > {zero_lit} && parakeet_sh_m[parakeet_tid] > parakeet_mfill + {skip_eps});"
+        )
+        lines.append("      if (parakeet_syncthreads_and(parakeet_row_ok)) continue;")
+        lines.append("    }")
+      lines.append("    if (!parakeet_all_valid) {")
+      lines.append(
+        f"      const int parakeet_rv_ok = (parakeet_tid >= {bm} || parakeet_i0 + parakeet_tid >= parakeet_M) ? 1 : parakeet_row_valid[parakeet_tid];"
+      )
+      lines.append("      const int parakeet_av_now = parakeet_syncthreads_and(parakeet_rv_ok);")
+      lines.append("      if (parakeet_tid == 0) parakeet_all_valid = parakeet_av_now;")
+      lines.append("    }")
+    else:
+      lines.append("    if (parakeet_tid == 0) parakeet_any_mask = 0;")
+      lines.append(f"    {barrier}")
+      lines.append(f"    if (parakeet_tid < {bm}) {{")
+      lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_tid;")
+      lines.append(f"      {mask_t} parakeet_bits = {mask_zero};")
+      lines.append(f"      if ({mi_v.name} < parakeet_M) {{")
+      lines.append(f"        for (int parakeet_b = 0; parakeet_b < {bn}; ++parakeet_b) {{")
+      lines.append(f"          const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_b;")
+      lines.append(
+        f"          if ({mj_v.name} < parakeet_j_end && {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}]) {{"
+      )
+      lines.append(f"            parakeet_bits |= ({mask_one} << parakeet_b);")
+      lines.append("          }")
+      lines.append("        }")
+      lines.append(
+        f"        if (parakeet_bits != {mask_zero}) {{ parakeet_any_mask = 1; parakeet_row_valid[parakeet_tid] = 1; }}"
+      )
+      lines.append("      }")
+      lines.append("      parakeet_sh_mask[parakeet_tid] = parakeet_bits;")
+      lines.append("    }")
+      lines.append(f"    {barrier}")
+      if is_neg_inf_fill:
+        lines.append("    if (parakeet_any_mask == 0 && parakeet_all_valid) continue;")
+      else:
+        lines.append("    if (parakeet_any_mask == 0 && parakeet_all_valid) {")
+        lines.append("      int parakeet_can_skip = 1;")
+        lines.append(f"      for ({idx_t} parakeet_ri = 0; parakeet_ri < {bm}; ++parakeet_ri) {{")
+        lines.append(
+          f"        if (parakeet_i0 + parakeet_ri < parakeet_M && !(parakeet_sh_l[parakeet_ri] > {zero_lit} && parakeet_sh_m[parakeet_ri] > parakeet_mfill + {skip_eps})) {{ parakeet_can_skip = 0; break; }}"
+        )
+        lines.append("      }")
+        lines.append("      if (parakeet_can_skip) continue;")
+        lines.append("    }")
+      lines.append("    if (parakeet_tid == 0 && !parakeet_all_valid) {")
+      lines.append("      int parakeet_av = 1;")
+      lines.append(f"      for ({idx_t} parakeet_ri = 0; parakeet_ri < {bm}; ++parakeet_ri) {{")
+      lines.append(
+        "        if (parakeet_i0 + parakeet_ri < parakeet_M && !parakeet_row_valid[parakeet_ri]) { parakeet_av = 0; break; }"
+      )
+      lines.append("      }")
+      lines.append("      parakeet_all_valid = parakeet_av;")
+      lines.append("    }")
 
   if is_cuda:
     init_zeros = ", ".join("{0.0f}" for _ in range(n_k_tiles))
@@ -4114,33 +4176,31 @@ def _generate_flash_monoid_bwd_matrix_unit(
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
-    lines.append("    if (parakeet_tid == 0) parakeet_any_mask = 0;")
-    lines.append(f"    {barrier}")
+    # Coalesced mask load: adjacent lanes read adjacent columns mj = ml & 31, storing
+    # into sh_mask[mj * 32 + mi] for O(1) lookup, and reduce with parakeet_syncthreads_or.
+    lines.append("    int parakeet_local_any = 0;")
     lines.append(f"    for ({idx_t} parakeet_ml = parakeet_tid; parakeet_ml < {bn * bm}; parakeet_ml += {threads}) {{")
-    lines.append(f"      const {idx_t} parakeet_mj = parakeet_ml >> 5;")
-    lines.append(f"      const {idx_t} parakeet_mi = parakeet_ml & 31;")
+    lines.append("      const long long parakeet_mi = parakeet_ml >> 5;")
+    lines.append("      const long long parakeet_mj = parakeet_ml & 31;")
     lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_mi;")
     lines.append(f"      const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_mj;")
     lines.append("      unsigned char parakeet_mv = 0;")
     lines.append(f"      if ({mi_v.name} < parakeet_M && {mj_v.name} < parakeet_N) {{")
     lines.append(f"        parakeet_mv = {em.data(plan.mask_buf)}[{em.expr(plan.mask_index)}] ? 1 : 0;")
-    lines.append("        if (parakeet_mv) parakeet_any_mask = 1;")
+    lines.append("        if (parakeet_mv) parakeet_local_any = 1;")
     lines.append("      }")
-    lines.append("      parakeet_sh_mask[parakeet_ml] = parakeet_mv;")
+    lines.append("      parakeet_sh_mask[parakeet_mj * 32 + parakeet_mi] = parakeet_mv;")
     lines.append("    }")
-    lines.append(f"    {barrier}")
-    lines.append("    if (parakeet_any_mask == 0) {")
+    lines.append("    const int parakeet_has_any = parakeet_syncthreads_or(parakeet_local_any);")
+    lines.append("    if (parakeet_has_any == 0) {")
     if is_neg_inf_fill:
       lines.append(f"      {barrier}")
       lines.append("      continue;")
     else:
-      lines.append("      int parakeet_can_skip = 1;")
-      lines.append(f"      for ({idx_t} parakeet_qi = 0; parakeet_qi < {bm}; ++parakeet_qi) {{")
       lines.append(
-        f"        if (parakeet_i0 + parakeet_qi < parakeet_M && !({row_bound_arr}[parakeet_qi] > parakeet_mfill + {skip_eps})) {{ parakeet_can_skip = 0; break; }}"
+        f"      const int parakeet_qi_ok = (parakeet_tid >= {bm} || parakeet_i0 + parakeet_tid >= parakeet_M) ? 1 : ({row_bound_arr}[parakeet_tid] > parakeet_mfill + {skip_eps});"
       )
-      lines.append("      }")
-      lines.append(f"      if (parakeet_can_skip) {{ {barrier} continue; }}")
+      lines.append(f"      if (parakeet_syncthreads_and(parakeet_qi_ok)) {{ {barrier} continue; }}")
     lines.append("    }")
   else:
     lines.append(f"    {barrier}")

@@ -157,6 +157,15 @@ template <typename T>
 __device__ __forceinline__ T parakeet_shfl_bcast(T v, int src_lane) {
   return __shfl_sync(0xffffffffu, v, src_lane);
 }
+__device__ __forceinline__ unsigned int parakeet_ballot_sync(int pred) {
+  return __ballot_sync(0xffffffffu, pred);
+}
+__device__ __forceinline__ int parakeet_syncthreads_or(int pred) {
+  return __syncthreads_or(pred);
+}
+__device__ __forceinline__ int parakeet_syncthreads_and(int pred) {
+  return __syncthreads_and(pred);
+}
 __device__ __forceinline__ float parakeet_exp2_approx_f32(float x) {
   float r;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
@@ -403,6 +412,37 @@ static inline void __syncthreads() { parakeet_sim_barrier.wait(); }
 static inline void __syncwarp(unsigned int mask = 0xffffffffu) {
   (void)mask;
   parakeet_sim_warp_barriers[(threadIdx.x >> 5) & 7].wait();
+}
+static inline unsigned int parakeet_ballot_sync(int pred) {
+  static unsigned int parakeet_ballot_buf[8][32];
+  int w = (int)((threadIdx.x >> 5) & 7u);
+  int l = (int)(threadIdx.x & 31u);
+  parakeet_ballot_buf[w][l] = pred ? (1u << l) : 0u;
+  __syncwarp();
+  unsigned int mask = 0u;
+  for (int i = 0; i < 32; ++i) mask |= parakeet_ballot_buf[w][i];
+  __syncwarp();
+  return mask;
+}
+static inline int parakeet_syncthreads_or(int pred) {
+  static int parakeet_or_val;
+  if (threadIdx.x == 0) parakeet_or_val = 0;
+  __syncthreads();
+  if (pred) atomicOr(&parakeet_or_val, 1);
+  __syncthreads();
+  int out = parakeet_or_val;
+  __syncthreads();
+  return out;
+}
+static inline int parakeet_syncthreads_and(int pred) {
+  static int parakeet_and_val;
+  if (threadIdx.x == 0) parakeet_and_val = 1;
+  __syncthreads();
+  if (!pred) atomicAnd(&parakeet_and_val, 0);
+  __syncthreads();
+  int out = parakeet_and_val;
+  __syncthreads();
+  return out;
 }
 template <typename T>
 static inline T parakeet_shfl_down(T v, int delta) {
@@ -1523,6 +1563,7 @@ def _build_fast_meta(plan: KernelPlan):
         0 if k_kind == "c" else 1,
         k_val if k_kind == "c" else getattr(cls, k_val).offset,
         sk_meta["out_buf_idx"],
+        int(sk_meta.get("out_buf_mask", 0)),
       )
     tiled_spec = (tiled_meta["bm"], tiled_meta["bn"], tuple(dims), sk_spec)
   return (ctx_size, tuple(scalars), buf_offsets, written_mask, tiled_spec, plan.loop.kind == "map")
@@ -1601,6 +1642,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
           d.split_k_dim_is_var = 1
           d.split_k_dim_val = int(getattr(cls, k_val).offset)
         d.split_k_out_buf = int(sk_meta["out_buf_idx"])
+        d.split_k_out_mask = int(sk_meta.get("out_buf_mask", 0))
       dense = tiled_meta.get("dense_gemm")
       if dense is not None:
         operands, layouts = dense
@@ -2139,6 +2181,7 @@ class CudaDevice(DeviceBase):
         break
 
     split_k_out_idx = -1
+    split_k_out_mask = 0
     split_k_val = 1
     split_k_lockfree = False
     split_k_numel = 0
@@ -2156,19 +2199,32 @@ class CudaDevice(DeviceBase):
       m_dim, n_dim = dims[-2], dims[-1]
       k_dim = 0
       ob_idx = -1
+      ob_mask = 0
       ob_nbytes = 0
       ob_flags = 0
       if sk_spec is not None:
-        k_kind, k_val, ob_idx = sk_spec
+        k_kind, k_val, ob_idx, ob_mask = sk_spec
         k_dim = k_val if k_kind == 0 else struct.unpack_from("<q", raw_ctx, k_val)[0]
         if 0 <= ob_idx < n_bufs:
           _, ob_nbytes, ob_flags = infos[ob_idx]
+        elif ob_idx == -2 and ob_mask:
+          all_fresh = True
+          for b_i in range(min(n_bufs, 64)):
+            if ob_mask & (1 << b_i):
+              _, bn_i, bf_i = infos[b_i]
+              ob_nbytes += bn_i
+              if not (bf_i & 6):
+                all_fresh = False
+          ob_flags = 2 if all_fresh else 0
       exact_bytes = batch * m_dim * n_dim * 4
       sm_count = int(self.profile.num_compute_units)
       tiled_meta = plan.extra.get("tiled") or {}
       variants = tiled_meta.get("variants") or ()
       sk_buf_ok = (
-        disjoint and sk_spec is not None and 0 <= ob_idx < n_bufs and ((ob_flags & 6) or ob_nbytes == exact_bytes)
+        disjoint
+        and sk_spec is not None
+        and ((0 <= ob_idx < n_bufs) or (ob_idx == -2 and ob_mask != 0))
+        and ((ob_flags & 6) or ob_nbytes == exact_bytes)
       )
       lf_buf_ok = (
         disjoint
@@ -2248,6 +2304,7 @@ class CudaDevice(DeviceBase):
       if best_sk > 1:
         split_k_val = best_sk
         split_k_out_idx = ob_idx
+        split_k_out_mask = ob_mask
         split_k_lockfree = best_lf
         split_k_numel = batch * m_dim * n_dim
         split_k_exact_bytes = exact_bytes
@@ -2331,6 +2388,13 @@ class CudaDevice(DeviceBase):
           if not (ob_flags & 4):
             out_dev.fill(0)
           args[1] = np.int64(split_k_val)
+    elif disjoint and split_k_val > 1 and split_k_out_idx == -2 and split_k_out_mask:
+      for b_i in range(min(n_bufs, 64)):
+        if split_k_out_mask & (1 << b_i):
+          _, _, bf_i = infos[b_i]
+          if not (bf_i & 4):
+            args[len(args) - n_bufs + b_i].fill(0)
+      args[1] = np.int64(split_k_val)
 
     drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
     if lf_orig_out is not None and lf_ws is not None:

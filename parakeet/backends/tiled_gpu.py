@@ -234,6 +234,83 @@ def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[
   return stmts[:-1], st
 
 
+def _match_piecewise_pure_store_epilogue(
+  plan: ir.SharedTilePlan, fold: ir.Fold
+) -> tuple[list[ir.Stmt], ir.If, list[int]] | None:
+  """Match a pure ``If`` decision tree of float32 stores of ``fold.result`` into
+  distinct output buffers (e.g. horizontally-fused ``dW_q, dW_k, dW_v``), eligible
+  for multi-output atomic Split-K."""
+  epilogue_before = _collect_epilogue_before(plan.before, plan.after)
+  stmts = [s for s in epilogue_before + plan.after if not isinstance(s, ir.Comment)]
+  if not stmts or not isinstance(stmts[-1], ir.If):
+    return None
+  if any(not isinstance(s, ir.Assign) for s in stmts[:-1]):
+    return None
+  defs = {s.var.uid: s.value for s in stmts[:-1] if isinstance(s, ir.Assign)}
+  out_uids: list[int] = []
+
+  def _check_branch(block: list[ir.Stmt]) -> bool:
+    clean = [s for s in block if not isinstance(s, ir.Comment)]
+    if len(clean) != 1:
+      return False
+    s = clean[0]
+    if isinstance(s, ir.Store):
+      if s.atomic is not None or s.buf.type.elt != Float32:
+        return False
+      v: ir.Expr = s.value
+      for _ in range(8):
+        if isinstance(v, ir.Cast) and v.type == Float32:
+          v = v.arg
+        elif isinstance(v, ir.Var) and v.uid in defs:
+          v = defs[v.uid]
+        else:
+          break
+      if not (isinstance(v, ir.Var) and v.uid == fold.result.uid):
+        return False
+      if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(s.index)):
+        return False
+      if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(s.index)):
+        return False
+      if s.buf.uid not in out_uids:
+        out_uids.append(s.buf.uid)
+      return True
+    if isinstance(s, ir.If):
+      if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(s.cond)):
+        return False
+      if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(s.cond)):
+        return False
+      return _check_branch(s.then) and _check_branch(s.orelse)
+    return False
+
+  root_if = stmts[-1]
+  if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(root_if.cond)):
+    return None
+  if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(root_if.cond)):
+    return None
+  if not (_check_branch(root_if.then) and _check_branch(root_if.orelse)):
+    return None
+  if len(out_uids) < 2:
+    return None
+  return stmts[:-1], root_if, out_uids
+
+
+def _emit_piecewise_atomic_if(em: CFamilyEmitter, stmt: ir.If, lines: list[str], pad: str) -> None:
+  """Emit a piecewise ``If`` tree replacing each leaf ``Store`` with ``atomicAdd``."""
+  lines.append(f"{pad}if ({em.expr(stmt.cond)}) {{")
+  for s in stmt.then:
+    if isinstance(s, ir.Store):
+      lines.append(f"{pad}  atomicAdd(&{em.data(s.buf)}[{em.expr(s.index)}], {em.expr(s.value)});")
+    elif isinstance(s, ir.If):
+      _emit_piecewise_atomic_if(em, s, lines, pad + "  ")
+  lines.append(f"{pad}}} else {{")
+  for s in stmt.orelse:
+    if isinstance(s, ir.Store):
+      lines.append(f"{pad}  atomicAdd(&{em.data(s.buf)}[{em.expr(s.index)}], {em.expr(s.value)});")
+    elif isinstance(s, ir.If):
+      _emit_piecewise_atomic_if(em, s, lines, pad + "  ")
+  lines.append(f"{pad}}}")
+
+
 def _choose_cuda_wmma_config(
   plan: ir.SharedTilePlan, *, mma_dtype: str = "float32"
 ) -> tuple[int, int, int, int, int, int, int, int]:
@@ -360,6 +437,10 @@ def _extract_unit_stride_load(
       return False, 0
     if isinstance(e, ir.Const):
       return True, 0
+    if isinstance(e, ir.Cast):
+      if e.type.kind in ("i", "u") and e.arg.type.kind in ("i", "u") and e.type.bits >= e.arg.type.bits:
+        return coeff_of_fast(e.arg, depth - 1)
+      return False, 0
     if isinstance(e, ir.Var):
       if e.uid == fast_uid:
         return True, 1
@@ -706,6 +787,10 @@ def _expr_has_unit_stride_in(expr: ir.Expr, var: ir.Var) -> bool:
       return False, 0
     if isinstance(e, ir.Const):
       return True, 0
+    if isinstance(e, ir.Cast):
+      if e.type.kind in ("i", "u") and e.arg.type.kind in ("i", "u") and e.type.bits >= e.arg.type.bits:
+        return _coeff(e.arg, depth - 1)
+      return False, 0
     if isinstance(e, ir.Var):
       return (True, 1) if e.uid == uid else (True, 0)
     if isinstance(e, ir.Prim):
@@ -1051,14 +1136,35 @@ def _generate_matrix_unit_kernel(
   lines.append(f"  const {idx_t} parakeet_sg_n = parakeet_sgid & 1;")
 
   pure_ep = _match_pure_store_epilogue(plan, fold) if (is_cuda and init_val == 0.0) else None
+  piecewise_ep = (
+    _match_piecewise_pure_store_epilogue(plan, fold) if (is_cuda and init_val == 0.0 and pure_ep is None) else None
+  )
   split_k_out_buf = -1
+  split_k_out_mask = 0
   if pure_ep is not None:
     out_uid = pure_ep[1].buf.uid
     for b_i, bv in enumerate(bufs):
       if bv.uid == out_uid:
         split_k_out_buf = b_i
         break
-  split_k_enabled = split_k_out_buf >= 0
+  elif piecewise_ep is not None:
+    mask = 0
+    all_found = True
+    for out_uid in piecewise_ep[2]:
+      found_bi = -1
+      for b_i, bv in enumerate(bufs):
+        if bv.uid == out_uid:
+          found_bi = b_i
+          break
+      if 0 <= found_bi < 64:
+        mask |= 1 << found_bi
+      else:
+        all_found = False
+        break
+    if all_found and mask:
+      split_k_out_buf = -2
+      split_k_out_mask = mask
+  split_k_enabled = split_k_out_buf >= 0 or split_k_out_buf == -2
 
   # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
@@ -1595,6 +1701,15 @@ def _generate_matrix_unit_kernel(
         lines.append(f"{ep_pad}}} else {{")
         lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
         lines.append(f"{ep_pad}}}")
+      elif split_k_enabled and piecewise_ep is not None:
+        prefix_ep, root_if, _ = piecewise_ep
+        _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
+        em.block(prefix_ep, lines, ep_ind)
+        lines.append(f"{ep_pad}if (parakeet_split_k > 1) {{")
+        _emit_piecewise_atomic_if(em, root_if, lines, ep_pad + "  ")
+        lines.append(f"{ep_pad}}} else {{")
+        em.block([root_if], lines, ep_ind + 1)
+        lines.append(f"{ep_pad}}}")
       else:
         _emit_decl_locals(em, epilogue_stmts, skip_ep, lines, ep_pad)
         em.block(epilogue_stmts, lines, ep_ind)
@@ -1641,10 +1756,13 @@ def _generate_matrix_unit_kernel(
   }
   if split_k_enabled:
     kd = plan.reduce.shape[0]
-    tiled_info["split_k"] = {
+    sk_dict: dict = {
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
       "out_buf_idx": split_k_out_buf,
     }
+    if split_k_out_mask:
+      sk_dict["out_buf_mask"] = split_k_out_mask
+    tiled_info["split_k"] = sk_dict
   if (
     allow_blas
     and is_cuda

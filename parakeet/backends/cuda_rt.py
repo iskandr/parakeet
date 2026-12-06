@@ -205,6 +205,7 @@ typedef struct {
   int32_t split_k_dim_is_var;
   int64_t split_k_dim_val;
   int32_t split_k_out_buf;
+  uint64_t split_k_out_mask;
   int32_t n_scalars;
   int32_t scalar_offsets[PARAKEET_MAX_SCALARS];
   uint8_t scalar_sizes[PARAKEET_MAX_SCALARS];
@@ -2714,7 +2715,7 @@ static void parakeet_select_tiled_variant(
   int64_t best_sk = 1;
   int best_lf = 0;
   int64_t exact_bytes = batch * M * N * 4;
-  int sk_buf_ok = (kd->split_k_enabled && kd->split_k_out_buf >= 0 &&
+  int sk_buf_ok = (kd->split_k_enabled && (kd->split_k_out_buf >= 0 || kd->split_k_out_buf == -2) &&
                    ((out_flags & 6) || out_nbytes == exact_bytes));
   int lf_buf_ok = (kd->split_k_enabled && kd->split_k_out_buf >= 0 &&
                    has_lockfree_reduce && out_nbytes == exact_bytes);
@@ -3393,8 +3394,21 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       return 0;
     }
     int ob = kd->split_k_out_buf;
-    int64_t ob_nbytes = (ob >= 0 && ob < n_bufs) ? sizes[ob] : 0;
-    int64_t ob_flags = (ob >= 0 && ob < n_bufs) ? orig_flags[ob] : 0;
+    int64_t ob_nbytes = 0;
+    int64_t ob_flags = 0;
+    if (ob >= 0 && ob < n_bufs) {
+      ob_nbytes = sizes[ob];
+      ob_flags = orig_flags[ob];
+    } else if (ob == -2 && kd->split_k_out_mask) {
+      int all_fresh = 1;
+      for (int b = 0; b < n_bufs && b < 64; ++b) {
+        if (kd->split_k_out_mask & (1ULL << b)) {
+          ob_nbytes += sizes[b];
+          if (!(orig_flags[b] & 6)) all_fresh = 0;
+        }
+      }
+      ob_flags = all_fresh ? 2 : 0;
+    }
 
     int64_t sk = 1;
     int lf = 0;
@@ -3426,6 +3440,16 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         }
         k_csize = atom_sk;
       }
+    } else if (sk > 1 && ob == -2 && kd->split_k_out_mask) {
+      int64_t atom_sk = sk > 16 ? 16 : sk;
+      int64_t base_blocks = grid / sk;
+      grid = base_blocks * atom_sk;
+      for (int b = 0; b < n_bufs && b < 64; ++b) {
+        if ((kd->split_k_out_mask & (1ULL << b)) && !(orig_flags[b] & 4)) {
+          parakeet_cu_emit_memset(rt, dptrs[b], (size_t)sizes[b]);
+        }
+      }
+      k_csize = atom_sk;
     }
   } else {
     int64_t n = kd->is_map ? (total < (1LL << 24) ? total : (1LL << 24)) : nchunks;
@@ -3740,6 +3764,7 @@ class ParakeetCuKDesc(ctypes.Structure):
     ("split_k_dim_is_var", ctypes.c_int32),
     ("split_k_dim_val", ctypes.c_int64),
     ("split_k_out_buf", ctypes.c_int32),
+    ("split_k_out_mask", ctypes.c_uint64),
     ("n_scalars", ctypes.c_int32),
     ("scalar_offsets", ctypes.c_int32 * MAX_SCALARS),
     ("scalar_sizes", ctypes.c_uint8 * MAX_SCALARS),
