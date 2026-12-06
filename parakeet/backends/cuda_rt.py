@@ -3452,7 +3452,15 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       k_csize = atom_sk;
     }
   } else {
-    int64_t n = kd->is_map ? (total < (1LL << 24) ? total : (1LL << 24)) : nchunks;
+    int64_t n;
+    if (kd->is_map == 2) {
+      int64_t t4 = total >= 131072 ? ((total + 3) / 4) : total;
+      n = t4 < (1LL << 24) ? t4 : (1LL << 24);
+    } else if (kd->is_map) {
+      n = total < (1LL << 24) ? total : (1LL << 24);
+    } else {
+      n = nchunks;
+    }
     if (n <= 0) return 0;
     k_csize = (total + n - 1) / n;
     n = (total + k_csize - 1) / k_csize;

@@ -136,6 +136,15 @@ PARAKEET_INLINE int64_t parakeet_cuda_mod(int64_t a, int64_t b) {
   }
   return parakeet_mod_int64(a, b);
 }
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+PARAKEET_INLINE float parakeet_tanhf(float x) {
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+#else
+PARAKEET_INLINE float parakeet_tanhf(float x) { return tanhf(x); }
+#endif
 
 __device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
   if (atomicCAS(flag, 0, id + 1) == 0) {
@@ -269,7 +278,7 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 struct parakeet_dim3 { unsigned int x, y, z; };
 /* not thread_local: a process may load thousands of kernels, and there are only a few
    hundred thread-local slots.  The simulator runs one launch at a time instead. */
-static parakeet_dim3 blockIdx, blockDim, threadIdx;
+static parakeet_dim3 gridDim, blockIdx, blockDim, threadIdx;
 template <typename T>
 static inline T atomicCAS(T* p, T compare, T value) {
   T old = *p;
@@ -337,7 +346,7 @@ struct float4 { float x, y, z, w; };
 static inline float2 make_float2(float x, float y) { return {x, y}; }
 static inline float parakeet_exp2_approx_f32(float x) { return std::exp2(x); }
 struct parakeet_dim3 { unsigned int x, y, z; };
-static parakeet_dim3 blockIdx, blockDim;
+static parakeet_dim3 gridDim, blockIdx, blockDim;
 static thread_local parakeet_dim3 threadIdx;
 static std::mutex parakeet_atomic_mtx;
 template <typename T>
@@ -585,6 +594,11 @@ class CudaEmitter(CFamilyEmitter):
   def ctype(self, t: ScalarType) -> str:
     return _CUDA_TYPES[t.name]
 
+  def float_prim(self, op: str, a: list[str], t: ScalarType) -> str:
+    if op == "tanh" and t.name == "float32":
+      return f"parakeet_tanhf({a[0]})"
+    return super().float_prim(op, a, t)
+
   def int_prim(self, op, a, t, ct):
     if op in ("floordiv", "mod") and t.name == "int64":
       return f"parakeet_cuda_{op}({a[0]}, {a[1]})"
@@ -637,6 +651,83 @@ class CudaEmitter(CFamilyEmitter):
     raise Unsupported("it keeps references to temporary arrays inside the loop")
 
 
+def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None, ir.Expr | None, list] | None:
+  """Recognize pure map ``ParLoop`` bodies safe to emit as coalesced grid-stride loops.
+
+  Returns:
+  - ``("flat", flat_var, None, None, inner_body)`` for ``for flat_i in [start, stop): body``
+  - ``("chunk", j_var, row_var, inner_w, inner_body)`` for the ``Loops.chunk`` ``While``+``ForRange`` pattern
+  """
+  if loop.kind != "map":
+    return None
+  stmts = [s for s in loop.body if not isinstance(s, ir.ReleaseScope)]
+  forbidden = {loop.chunk.uid, loop.start.uid, loop.stop.uid}
+
+  def _uses_any(blk: list, uids: set[int]) -> bool:
+    for s in ir.walk_stmts(blk):
+      for e in ir.stmt_exprs(s):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid in uids:
+            return True
+    return False
+
+  if len(stmts) == 1 and isinstance(stmts[0], ir.ForRange):
+    fr = stmts[0]
+    if (
+      fr.start is loop.start
+      and fr.stop is loop.stop
+      and isinstance(fr.step, ir.Const)
+      and fr.step.value == 1
+      and not _uses_any(fr.body, forbidden)
+    ):
+      return ("flat", fr.var, None, None, fr.body)
+    return None
+
+  if len(stmts) == 2 and isinstance(stmts[0], ir.Assign) and isinstance(stmts[1], ir.While):
+    s0, s1 = stmts
+    flat_v = s0.var
+    if s0.value is not loop.start:
+      return None
+    wbody = s1.body
+    if len(wbody) != 6:
+      return None
+    st_brk, st_row, st_j0, st_j1, st_for, st_adv = wbody
+    if not (
+      isinstance(st_brk, ir.If)
+      and not st_brk.orelse
+      and len(st_brk.then) == 1
+      and isinstance(st_brk.then[0], ir.Break)
+      and isinstance(st_brk.cond, ir.Prim)
+      and st_brk.cond.op == "ge"
+      and st_brk.cond.args[0] is flat_v
+      and st_brk.cond.args[1] is loop.stop
+    ):
+      return None
+    if not (
+      isinstance(st_row, ir.Assign)
+      and isinstance(st_row.value, ir.Prim)
+      and st_row.value.op == "floordiv"
+      and st_row.value.args[0] is flat_v
+    ):
+      return None
+    if not (isinstance(st_j0, ir.Assign) and isinstance(st_j1, ir.Assign) and isinstance(st_for, ir.ForRange)):
+      return None
+    if not (
+      st_for.start is st_j0.var
+      and st_for.stop is st_j1.var
+      and isinstance(st_for.step, ir.Const)
+      and st_for.step.value == 1
+    ):
+      return None
+    if not (isinstance(st_adv, ir.Assign) and st_adv.var is flat_v):
+      return None
+    extra_forb = forbidden | {flat_v.uid, st_j0.var.uid, st_j1.var.uid}
+    if _uses_any(st_for.body, extra_forb):
+      return None
+    return ("chunk", st_for.var, st_row.var, st_row.value.args[1], st_for.body)
+  return None
+
+
 class CudaPlanner(DevicePlanner):
   name = "CUDA"
 
@@ -671,39 +762,98 @@ class CudaPlanner(DevicePlanner):
     defined = defined_vars(loop.body, into_parloops=True)
     scalars = [v for v in free if not isinstance(v.type, BufType)]
     bufs = [v for v in free if isinstance(v.type, BufType)]
+    written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
+    written_set = {v.uid for v in bufs if v.uid in written}
+    disjoint_ro = bool(written_set) and written_set.issubset(self.fresh_bufs)
+    gs = match_grid_stride_map(loop)
     body: list[str] = []
-    em.block(loop.body, body, 1)
+    if gs is not None:
+      gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
+      em.block(gs_inner, body, 2)
+    else:
+      em.block(loop.body, body, 1)
     params = ["long long parakeet_total", "long long parakeet_csize"]
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
     params += ["int* parakeet_flag", "long long* parakeet_info"]
-    params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+    if disjoint_ro:
+      params += [
+        f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+        if v.uid in written_set
+        else f"const {em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+        for v in bufs
+      ]
+    else:
+      params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
     lines = [PRELUDE, 'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {"]
-    lines.append(f"  const long long {loop.chunk.name} = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-    lines.append(f"  const long long {loop.start.name} = {loop.chunk.name} * parakeet_csize;")
-    lines.append(f"  if ({loop.start.name} >= parakeet_total) return;")
-    lines.append(f"  const long long {loop.stop.name} = min({loop.start.name} + parakeet_csize, parakeet_total);")
     stack_bufs = {
       s.var.uid: int(s.count.value)
       for s in ir.walk_stmts(loop.body)
       if isinstance(s, ir.Alloc) and s.stack and isinstance(s.count, ir.Const) and 1 <= int(s.count.value) <= 4096
     }
-    for _uid, v in sorted(defined.items()):
-      if v is loop.chunk or v is loop.start or v is loop.stop:
-        continue
-      if isinstance(v.type, BufType):
-        if v.uid in stack_bufs:
-          lines.append(f"  {em.ctype(v.type.elt)} {v.name}_d[{stack_bufs[v.uid]}];")
+    if gs is not None:
+      gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
+      gs_defined = defined_vars(gs_inner, into_parloops=True)
+      skip_uids = {loop.chunk.uid, loop.start.uid, loop.stop.uid, gs_iv.uid}
+      if gs_row is not None:
+        skip_uids.add(gs_row.uid)
+      for _uid, v in sorted(gs_defined.items()):
+        if v.uid in skip_uids:
           continue
-        raise Unsupported("it creates arrays inside the loop")
-      init = "false" if v.type.kind == "b" else "0"
-      lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
-    lines += body
-    lines.append("}")
-    written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
+        if isinstance(v.type, BufType):
+          if v.uid in stack_bufs:
+            lines.append(f"  {em.ctype(v.type.elt)} {v.name}_d[{stack_bufs[v.uid]}];")
+            continue
+          raise Unsupported("it creates arrays inside the loop")
+        init = "false" if v.type.kind == "b" else "0"
+        lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
+      lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
+      lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
+      if gs_kind == "flat":
+        lines.append(
+          f"  for (long long {gs_iv.name} = parakeet_tid0; {gs_iv.name} < parakeet_total; {gs_iv.name} += parakeet_gstride) {{"
+        )
+      else:
+        assert gs_row is not None and gs_w is not None
+        w_c = em.expr(gs_w)
+        lines.append(
+          "  for (long long parakeet_flat = parakeet_tid0; parakeet_flat < parakeet_total; parakeet_flat += parakeet_gstride) {"
+        )
+        lines.append(f"    const long long {gs_row.name} = parakeet_cuda_floordiv(parakeet_flat, {w_c});")
+        lines.append(f"    const long long {gs_iv.name} = parakeet_flat - {gs_row.name} * ({w_c});")
+      lines += body
+      lines.append("  }")
+      lines.append("}")
+    else:
+      lines.append(f"  const long long {loop.chunk.name} = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
+      lines.append(f"  const long long {loop.start.name} = {loop.chunk.name} * parakeet_csize;")
+      lines.append(f"  if ({loop.start.name} >= parakeet_total) return;")
+      lines.append(f"  const long long {loop.stop.name} = min({loop.start.name} + parakeet_csize, parakeet_total);")
+      for _uid, v in sorted(defined.items()):
+        if v is loop.chunk or v is loop.start or v is loop.stop:
+          continue
+        if isinstance(v.type, BufType):
+          if v.uid in stack_bufs:
+            lines.append(f"  {em.ctype(v.type.elt)} {v.name}_d[{stack_bufs[v.uid]}];")
+            continue
+          raise Unsupported("it creates arrays inside the loop")
+        init = "false" if v.type.kind == "b" else "0"
+        lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
+      lines += body
+      lines.append("}")
+    extra: dict = {}
+    if disjoint_ro:
+      extra["disjoint_ro"] = True
+    if gs is not None:
+      extra["grid_stride"] = True
     return KernelPlan(
-            loop=loop, source="\n".join(lines), scalars=scalars, bufs=bufs, errors=em.errors,
-            written={v.uid for v in bufs if v.uid in written},
-        )  # fmt: skip
+      loop=loop,
+      source="\n".join(lines),
+      scalars=scalars,
+      bufs=bufs,
+      errors=em.errors,
+      written=written_set,
+      extra=extra,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1383,6 +1533,7 @@ class SimulatorDriver:
         '\nextern "C" __attribute__((visibility("default"))) '
         "void parakeet_sim_launch(long long grid, long long block, void** a) {\n"
         "  if (grid <= 0 || block <= 0) return;\n"
+        "  gridDim.x = (unsigned int)grid;\n"
         "  blockDim.x = (unsigned int)block;\n"
         "  parakeet_sim_barrier.init(block);\n"
         "  for (int w = 0; w < 8; ++w) parakeet_sim_warp_barriers[w].init(block >= 32 ? 32 : block);\n"
@@ -1410,7 +1561,7 @@ class SimulatorDriver:
         "void parakeet_sim_launch(long long grid, long long block, void** a) {\n"
         "  for (long long b = 0; b < grid; b++) {\n"
         "    for (long long t = 0; t < block; t++) {\n"
-        "      blockIdx.x = (unsigned int)b; blockDim.x = (unsigned int)block; threadIdx.x = (unsigned int)t;\n"
+        "      gridDim.x = (unsigned int)grid; blockIdx.x = (unsigned int)b; blockDim.x = (unsigned int)block; threadIdx.x = (unsigned int)t;\n"
         f"      parakeet_kernel({', '.join(casts)});\n"
         "    }\n  }\n}\n"
       )
@@ -1603,7 +1754,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       continue
     cls = p.host_struct
     d.cu_fn = int(fn_ptr)
-    d.is_map = 1 if p.loop.kind == "map" else 0
+    d.is_map = 2 if p.extra.get("grid_stride") else (1 if p.loop.kind == "map" else 0)
     d.has_errors = 1 if p.errors else 0
     tiled_meta = p.extra.get("tiled")
     if tiled_meta is not None:
@@ -2309,7 +2460,9 @@ class CudaDevice(DeviceBase):
         split_k_numel = batch * m_dim * n_dim
         split_k_exact_bytes = exact_bytes
     else:
-      if is_map:
+      if plan.extra.get("grid_stride"):
+        n = min((total + 3) // 4 if total >= 131072 else total, 1 << 24)
+      elif is_map:
         n = min(total, 1 << 24)  # one GPU thread per element when possible
       else:
         n = nchunks

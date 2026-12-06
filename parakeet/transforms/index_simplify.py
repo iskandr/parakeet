@@ -229,18 +229,25 @@ def _rebuild_sum(pos: list[Expr], neg: list[Expr], typ) -> Expr:
   return acc
 
 
-def _mul_factors(e: Expr, out: list[Expr], depth: int = 8) -> None:
+def _mul_factors(e: Expr, out: list[Expr], env: _IndexEnv | None = None, depth: int = 8) -> None:
   e = _strip_i64_cast(e)
-  if depth > 0 and isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2 and _is_int64(e):
-    _mul_factors(e.args[0], out, depth - 1)
-    _mul_factors(e.args[1], out, depth - 1)
-    return
+  if depth > 0:
+    if isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2 and _is_int64(e):
+      _mul_factors(e.args[0], out, env, depth - 1)
+      _mul_factors(e.args[1], out, env, depth - 1)
+      return
+    if isinstance(e, Var) and env is not None and e.uid in env.defs:
+      dval = _strip_i64_cast(env.defs[e.uid])
+      if isinstance(dval, Prim) and dval.op == "mul" and len(dval.args) == 2 and _is_int64(dval):
+        _mul_factors(dval.args[0], out, env, depth - 1)
+        _mul_factors(dval.args[1], out, env, depth - 1)
+        return
   out.append(e)
 
 
-def _mul_key(e: Expr) -> tuple:
+def _mul_key(e: Expr, env: _IndexEnv | None = None) -> tuple:
   fs: list[Expr] = []
-  _mul_factors(e, fs)
+  _mul_factors(e, fs, env)
   return tuple(sorted(_ekey(f) for f in fs))
 
 
@@ -257,8 +264,8 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
   # Expand a remainder var r = x - q * d (or r * F = x * F - q * d * F) if +q*d(*F) or -x(*F) is present.
   for _ in range(8):
     # First cancel direct matches (canonicalized across associative/commutative mul trees)
-    p_keys = [_mul_key(t) for t in pos]
-    n_keys = [_mul_key(t) for t in neg]
+    p_keys = [_mul_key(t, env) for t in pos]
+    n_keys = [_mul_key(t, env) for t in neg]
     used_p = [False] * len(pos)
     used_n = [False] * len(neg)
     did_cancel = False
@@ -275,14 +282,14 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
       neg = [t for ni, t in enumerate(neg) if not used_n[ni]]
 
     # Check if expanding a rem_def (bare or multiplied by common factors) triggers cancellation
-    p_set = {_mul_key(t) for t in pos}
-    n_set = {_mul_key(t) for t in neg}
+    p_set = {_mul_key(t, env) for t in pos}
+    n_set = {_mul_key(t, env) for t in neg}
     expanded = False
     for pi, t in enumerate(pos):
       if isinstance(t, Var) and t.uid in env.rem_defs:
         rx, rd, rq_uid = env.rem_defs[t.uid]
-        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd)]))
-        if qd_key in p_set or _mul_key(rx) in n_set:
+        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd, env)]))
+        if qd_key in p_set or _mul_key(rx, env) in n_set:
           pos.pop(pi)
           _flatten_sum(env.defs[t.uid], 1, pos, neg)
           expanded = True
@@ -290,14 +297,14 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
           break
       elif isinstance(t, Prim) and t.op == "mul" and len(t.args) == 2 and _is_int64(t):
         fs: list[Expr] = []
-        _mul_factors(t, fs)
+        _mul_factors(t, fs, env)
         for fi, f in enumerate(fs):
           if isinstance(f, Var) and f.uid in env.rem_defs:
             rx, rd, rq_uid = env.rem_defs[f.uid]
             rest = [x for idx_f, x in enumerate(fs) if idx_f != fi]
-            rest_keys = [k for x in rest for k in _mul_key(x)]
-            qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd), *rest_keys]))
-            rx_key = tuple(sorted([*_mul_key(rx), *rest_keys]))
+            rest_keys = [k for x in rest for k in _mul_key(x, env)]
+            qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd, env), *rest_keys]))
+            rx_key = tuple(sorted([*_mul_key(rx, env), *rest_keys]))
             if qd_key in p_set or rx_key in n_set:
               # Replace +(r * rest) with +(rx * rest) - (q * rd * rest)
               # Look up actual q Var from env.defs[f.uid] = sub(rx, mul(q, rd))
@@ -326,7 +333,7 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
           tp: list[Expr] = []
           tn: list[Expr] = []
           _flatten_sum(dval, 1, tp, tn)
-          if any(_mul_key(x) in n_set for x in tp) or any(_mul_key(x) in p_set for x in tn):
+          if any(_mul_key(x, env) in n_set for x in tp) or any(_mul_key(x, env) in p_set for x in tn):
             pos.pop(pi)
             pos.extend(tp)
             neg.extend(tn)
@@ -338,8 +345,8 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
     for ni, t in enumerate(neg):
       if isinstance(t, Var) and t.uid in env.rem_defs:
         rx, rd, rq_uid = env.rem_defs[t.uid]
-        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd)]))
-        if qd_key in n_set or _mul_key(rx) in p_set:
+        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd, env)]))
+        if qd_key in n_set or _mul_key(rx, env) in p_set:
           neg.pop(ni)
           _flatten_sum(env.defs[t.uid], -1, pos, neg)
           expanded = True

@@ -150,6 +150,11 @@ def _arch_supports_bf16_cvt(arch: str) -> bool:
   return m is not None and int(m.group(1)) >= 80
 
 
+def _arch_supports_tanh_approx(arch: str) -> bool:
+  m = re.match(r"^sm_(\d+)", arch.strip().lower())
+  return m is not None and int(m.group(1)) >= 75
+
+
 def _round_bf16_as_f32(val: float) -> float:
   u = struct.unpack(">I", struct.pack(">f", float(val)))[0]
   if (u & 0x7FFFFFFF) > 0x7F800000:
@@ -219,9 +224,11 @@ class PtxEntry:
 class PtxEmitter:
   """Lowers Parakeet loop IR into virtual-register PTX 7.8 instructions."""
 
-  def __init__(self, *, arch: str = "sm_80") -> None:
+  def __init__(self, *, arch: str = "sm_80", ro_bufs: frozenset[int] = frozenset()) -> None:
     self.arch = arch
     self._has_bf16_cvt = _arch_supports_bf16_cvt(arch)
+    self._has_tanh_approx = _arch_supports_tanh_approx(arch)
+    self.ro_bufs = ro_bufs
     self._counters: dict[str, int] = {"%p": 0, "%h": 0, "%r": 0, "%rd": 0, "%f": 0, "%fd": 0}
     self._label_id = 0
     self.reg_types: dict[str, str] = {}
@@ -232,6 +239,7 @@ class PtxEmitter:
     self._error_ids: dict[ir.ErrorInfo, int] = {}
     self._loop_stack: list[tuple[str, str]] = []  # (continue_label, break_label)
     self._packed_low: dict[str, tuple[str, str]] = {}  # f32_reg -> (low_type_name, b16_reg)
+    self._cse: dict[tuple, str] = {}
     self.flag_reg: str = ""
     self.info_reg: str = ""
 
@@ -282,10 +290,20 @@ class PtxEmitter:
     uses: tuple[str, ...] = (),
     side_effect: bool = False,
   ) -> None:
+    if side_effect and "bra " in text:
+      self._cse.clear()
     self.insts.append(PtxInst(text=text, defs=defs, uses=uses, side_effect=side_effect))
 
   def emit_label(self, label: str) -> None:
+    self._cse.clear()
     self.insts.append(PtxInst(text=f"{label}:", side_effect=True, is_label=True))
+
+  def _invalidate_cse_reg(self, reg: str) -> None:
+    if not self._cse:
+      return
+    dead = [k for k, v in self._cse.items() if v == reg or reg in k]
+    for k in dead:
+      self._cse.pop(k, None)
 
   def error_id(self, err: ir.ErrorInfo) -> int:
     eid = self._error_ids.get(err)
@@ -471,27 +489,68 @@ class PtxEmitter:
     raise PtxUnsupported(f"unsupported expression {type(e).__name__}")
 
   def _emit_load(self, e: ir.Load) -> str:
-    addr = self._elem_addr(e.buf, e.index)
     elt = e.buf.type.elt
+    is_ro = e.buf.uid in self.ro_bufs
+    if is_ro:
+      idx_r = self._to_i64(self.expr(e.index), e.index.type)
+      ckey = ("ro_load", e.buf.uid, idx_r)
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
+      base = self.buf_regs.get(e.buf.uid)
+      if base is None:
+        raise PtxUnsupported(f"unmapped buffer {e.buf.name}")
+      info = _SCALAR_REG_CLASS.get(elt.name)
+      if info is None:
+        raise PtxUnsupported(f"unsupported element type {elt.name}")
+      itemsize = info[2]
+      if itemsize == 1:
+        off = idx_r
+      else:
+        shift = itemsize.bit_length() - 1
+        off = self.new_b64()
+        self.emit(f"shl.b64 {off}, {idx_r}, {shift};", defs=(off,), uses=(idx_r,))
+      addr = self.new_b64()
+      self.emit(f"add.u64 {addr}, {base}, {off};", defs=(addr,), uses=(base, off))
+      ld_pfx = "ld.global.nc"
+    else:
+      addr = self._elem_addr(e.buf, e.index)
+      ld_pfx = "ld.global"
     if elt.name == "bool":
       tmp = self.new_b16()
       dst = self.new_pred()
-      self.emit(f"ld.global.u8 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
+      self.emit(f"{ld_pfx}.u8 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
       self.emit(f"setp.ne.u16 {dst}, {tmp}, 0;", defs=(dst,), uses=(tmp,))
+      if is_ro:
+        self._cse[ckey] = dst
       return dst
     if elt.low_precision:
       tmp = self.new_b16()
-      self.emit(f"ld.global.u16 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
-      return self._unpack_low_precision(tmp, elt)
+      self.emit(f"{ld_pfx}.u16 {tmp}, [{addr}];", defs=(tmp,), uses=(addr,))
+      dst = self._unpack_low_precision(tmp, elt)
+      if is_ro:
+        self._cse[ckey] = dst
+      return dst
     ptx_ty = _PTX_ARITH_TYPE.get(elt.name)
     if ptx_ty is None:
       raise PtxUnsupported(f"unsupported load type {elt.name}")
     dst = self.new_reg(elt)
-    self.emit(f"ld.global.{ptx_ty} {dst}, [{addr}];", defs=(dst,), uses=(addr,))
+    self.emit(f"{ld_pfx}.{ptx_ty} {dst}, [{addr}];", defs=(dst,), uses=(addr,))
+    if is_ro:
+      self._cse[ckey] = dst
     return dst
 
   def _emit_cast(self, e: ir.Cast) -> str:
-    return self._emit_cast_reg(self.expr(e.arg), e.arg.type, e.type)
+    x = self.expr(e.arg)
+    if e.arg.type.name == e.type.name:
+      return x
+    ckey = ("cast", x, e.arg.type.name, e.type.name)
+    cached = self._cse.get(ckey)
+    if cached is not None:
+      return cached
+    dst = self._emit_cast_reg(x, e.arg.type, e.type)
+    self._cse[ckey] = dst
+    return dst
 
   def _emit_cast_reg(self, x: str, src_t: ScalarType, dst_t: ScalarType) -> str:
     if src_t.name == dst_t.name:
@@ -832,7 +891,11 @@ class PtxEmitter:
     return self._emit_log_specials_f32(x, res)
 
   def _emit_tanh_f32(self, x: str) -> str:
-    """Inline float32 ``tanh(x)`` with odd small-|x| minimax poly and saturation."""
+    """Inline float32 ``tanh(x)`` using hardware ``tanh.approx.f32`` on sm_75+."""
+    if self._has_tanh_approx:
+      dst = self.new_f32()
+      self.emit(f"tanh.approx.f32 {dst}, {x};", defs=(dst,), uses=(x,))
+      return dst
     a = self.new_f32()
     self.emit(f"abs.f32 {a}, {x};", defs=(a,), uses=(x,))
 
@@ -887,12 +950,28 @@ class PtxEmitter:
     needs_low_round = t.low_precision and op not in ("neg", "abs", "min", "max")
     if op in ("add", "sub", "mul"):
       a, b = self.expr(args[0]), self.expr(args[1])
+      ckey = ("fprim", op, t.name, (a, b) if op == "sub" else (min(a, b), max(a, b)))
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_reg(t)
       self.emit(f"{op}.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      if needs_low_round:
+        dst = self._round_low_precision(dst, t)
+      self._cse[ckey] = dst
+      return dst
     elif op == "div":
       a, b = self.expr(args[0]), self.expr(args[1])
+      ckey = ("fprim", op, t.name, a, b)
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_reg(t)
       self.emit(f"div.rn.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      if needs_low_round:
+        dst = self._round_low_precision(dst, t)
+      self._cse[ckey] = dst
+      return dst
     elif op == "neg":
       a = self.expr(args[0])
       dst = self.new_reg(t)
@@ -944,13 +1023,23 @@ class PtxEmitter:
 
     if op in ("add", "sub", "min", "max"):
       a, b = self.expr(args[0]), self.expr(args[1])
+      ckey = ("iprim", op, t.name, (a, b) if op == "sub" else (min(a, b), max(a, b)))
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_reg(t)
       self.emit(f"{op}.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      self._cse[ckey] = dst
       return dst
     if op == "mul":
       a, b = self.expr(args[0]), self.expr(args[1])
+      ckey = ("iprim", op, t.name, min(a, b), max(a, b))
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_reg(t)
       self.emit(f"mul.lo.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      self._cse[ckey] = dst
       return dst
     if op == "neg":
       a = self.expr(args[0])
@@ -1044,6 +1133,86 @@ class PtxEmitter:
     bty = _BIT_TYPE[t.name]
     signed = t.kind == "i"
 
+    if signed and t.name == "int64" and op in ("floordiv", "mod"):
+      # Fast warp-uniform path for non-negative 32-bit index arithmetic (power-of-2 shift/mask or u32 div/rem),
+      # preserving exact 64-bit signed Python floor-division / modulo semantics on the slow path.
+      dst = self.new_reg(t)
+      p_pos, p_u32, p_fast, p_pow2 = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
+      ab_or = self.new_b64()
+      a32, b32, bm1, p2_chk, res32 = (
+        self.new_b32(),
+        self.new_b32(),
+        self.new_b32(),
+        self.new_b32(),
+        self.new_b32(),
+      )
+      l_u32 = self.new_label("L_div_u32")
+      l_slow = self.new_label("L_div_slow")
+      l_done = self.new_label("L_div_done")
+      self.emit(f"setp.gt.s64 {p_pos}, {b}, 0;", defs=(p_pos,), uses=(b,))
+      self.emit(f"or.b64 {ab_or}, {a}, {b};", defs=(ab_or,), uses=(a, b))
+      self.emit(f"setp.le.u64 {p_u32}, {ab_or}, 4294967295U;", defs=(p_u32,), uses=(ab_or,))
+      self.emit(f"and.pred {p_fast}, {p_pos}, {p_u32};", defs=(p_fast,), uses=(p_pos, p_u32))
+      self.emit(f"@!{p_fast} bra {l_slow};", uses=(p_fast,), side_effect=True)
+      self.emit(f"cvt.u32.u64 {a32}, {a};", defs=(a32,), uses=(a,))
+      self.emit(f"cvt.u32.u64 {b32}, {b};", defs=(b32,), uses=(b,))
+      self.emit(f"sub.u32 {bm1}, {b32}, 1;", defs=(bm1,), uses=(b32,))
+      self.emit(f"and.b32 {p2_chk}, {b32}, {bm1};", defs=(p2_chk,), uses=(b32, bm1))
+      self.emit(f"setp.eq.u32 {p_pow2}, {p2_chk}, 0;", defs=(p_pow2,), uses=(p2_chk,))
+      self.emit(f"@!{p_pow2} bra {l_u32};", uses=(p_pow2,), side_effect=True)
+      if op == "floordiv":
+        sh = self.new_b32()
+        self.emit(f"bfind.u32 {sh}, {b32};", defs=(sh,), uses=(b32,))
+        self.emit(f"shr.u32 {res32}, {a32}, {sh};", defs=(res32,), uses=(a32, sh))
+      else:
+        self.emit(f"and.b32 {res32}, {a32}, {bm1};", defs=(res32,), uses=(a32, bm1))
+      self.emit(f"cvt.u64.u32 {dst}, {res32};", defs=(dst,), uses=(res32,))
+      self.emit(f"bra {l_done};", side_effect=True)
+      self.emit_label(l_u32)
+      ptx_op = "div" if op == "floordiv" else "rem"
+      self.emit(f"{ptx_op}.u32 {res32}, {a32}, {b32};", defs=(res32,), uses=(a32, b32))
+      self.emit(f"cvt.u64.u32 {dst}, {res32};", defs=(dst,), uses=(res32,))
+      self.emit(f"bra {l_done};", side_effect=True)
+      self.emit_label(l_slow)
+      p_zero = self.new_pred()
+      p_neg1 = self.new_pred()
+      p_special = self.new_pred()
+      self.emit(f"setp.eq.s64 {p_zero}, {b}, 0;", defs=(p_zero,), uses=(b,))
+      self.emit(f"setp.eq.s64 {p_neg1}, {b}, -1;", defs=(p_neg1,), uses=(b,))
+      self.emit(f"or.pred {p_special}, {p_zero}, {p_neg1};", defs=(p_special,), uses=(p_zero, p_neg1))
+      safe_b = self.new_reg(t)
+      self.emit(f"selp.s64 {safe_b}, 1, {b}, {p_special};", defs=(safe_b,), uses=(b, p_special))
+      r = self.new_reg(t)
+      self.emit(f"rem.s64 {r}, {a}, {safe_b};", defs=(r,), uses=(a, safe_b))
+      p_rnz = self.new_pred()
+      self.emit(f"setp.ne.s64 {p_rnz}, {r}, 0;", defs=(p_rnz,), uses=(r,))
+      if op == "floordiv":
+        q = self.new_reg(t)
+        self.emit(f"div.s64 {q}, {a}, {safe_b};", defs=(q,), uses=(a, safe_b))
+        xab = self.new_reg(t)
+        p_diff, p_adj = self.new_pred(), self.new_pred()
+        q_m1, q_adj, neg_a, q_n1 = self.new_reg(t), self.new_reg(t), self.new_reg(t), self.new_reg(t)
+        self.emit(f"xor.b64 {xab}, {a}, {b};", defs=(xab,), uses=(a, b))
+        self.emit(f"setp.lt.s64 {p_diff}, {xab}, 0;", defs=(p_diff,), uses=(xab,))
+        self.emit(f"and.pred {p_adj}, {p_rnz}, {p_diff};", defs=(p_adj,), uses=(p_rnz, p_diff))
+        self.emit(f"sub.s64 {q_m1}, {q}, 1;", defs=(q_m1,), uses=(q,))
+        self.emit(f"selp.s64 {q_adj}, {q_m1}, {q}, {p_adj};", defs=(q_adj,), uses=(q_m1, q, p_adj))
+        self.emit(f"neg.s64 {neg_a}, {a};", defs=(neg_a,), uses=(a,))
+        self.emit(f"selp.s64 {q_n1}, {neg_a}, {q_adj}, {p_neg1};", defs=(q_n1,), uses=(neg_a, q_adj, p_neg1))
+        self.emit(f"selp.s64 {dst}, 0, {q_n1}, {p_zero};", defs=(dst,), uses=(q_n1, p_zero))
+      else:
+        xrb = self.new_reg(t)
+        p_diff, p_adj = self.new_pred(), self.new_pred()
+        r_pb, r_adj = self.new_reg(t), self.new_reg(t)
+        self.emit(f"xor.b64 {xrb}, {r}, {b};", defs=(xrb,), uses=(r, b))
+        self.emit(f"setp.lt.s64 {p_diff}, {xrb}, 0;", defs=(p_diff,), uses=(xrb,))
+        self.emit(f"and.pred {p_adj}, {p_rnz}, {p_diff};", defs=(p_adj,), uses=(p_rnz, p_diff))
+        self.emit(f"add.s64 {r_pb}, {r}, {b};", defs=(r_pb,), uses=(r, b))
+        self.emit(f"selp.s64 {r_adj}, {r_pb}, {r}, {p_adj};", defs=(r_adj,), uses=(r_pb, r, p_adj))
+        self.emit(f"selp.s64 {dst}, 0, {r_adj}, {p_special};", defs=(dst,), uses=(r_adj, p_special))
+      self.emit_label(l_done)
+      return dst
+
     p_zero = self.new_pred()
     self.emit(f"setp.eq.{ty} {p_zero}, {b}, 0;", defs=(p_zero,), uses=(b,))
 
@@ -1118,6 +1287,7 @@ class PtxEmitter:
       val_r = self.expr(s.value)
       dst_r = self.ensure_var_reg(s.var)
       self.emit_mov(dst_r, val_r, s.var.type)
+      self._invalidate_cse_reg(dst_r)
     elif isinstance(s, ir.Store):
       self._emit_store(s)
     elif isinstance(s, ir.If):
@@ -1774,8 +1944,80 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   if loop.shared_tile is not None or loop.monoidal_tile is not None or loop.warp_reduce is not None:
     raise PtxUnsupported("specialized tiled/monoidal/warp loop")
 
-  em = PtxEmitter(arch=arch)
+  from .cuda import match_grid_stride_map
+
+  ro_bufs = (
+    frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
+  )
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
   params, total_r, csize_r = em.load_params(plan.scalars, plan.bufs)
+
+  gs = match_grid_stride_map(loop) if plan.extra.get("grid_stride") else None
+  if gs is not None:
+    gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
+    r_cta, r_ntid, r_tid, r_ncta = em.new_b32(), em.new_b32(), em.new_b32(), em.new_b32()
+    rd_prod, rd_tid, flat_r, gstride_r = em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64()
+    em.emit(f"mov.u32 {r_cta}, %ctaid.x;", defs=(r_cta,))
+    em.emit(f"mov.u32 {r_ntid}, %ntid.x;", defs=(r_ntid,))
+    em.emit(f"mov.u32 {r_tid}, %tid.x;", defs=(r_tid,))
+    em.emit(f"mov.u32 {r_ncta}, %nctaid.x;", defs=(r_ncta,))
+    em.emit(f"mul.wide.u32 {rd_prod}, {r_cta}, {r_ntid};", defs=(rd_prod,), uses=(r_cta, r_ntid))
+    em.emit(f"cvt.u64.u32 {rd_tid}, {r_tid};", defs=(rd_tid,), uses=(r_tid,))
+    em.emit(f"add.s64 {flat_r}, {rd_prod}, {rd_tid};", defs=(flat_r,), uses=(rd_prod, rd_tid))
+    em.emit(f"mul.wide.u32 {gstride_r}, {r_ncta}, {r_ntid};", defs=(gstride_r,), uses=(r_ncta, r_ntid))
+
+    gs_defined = defined_vars(gs_inner, into_parloops=True)
+    skip_uids = {loop.chunk.uid, loop.start.uid, loop.stop.uid, gs_iv.uid}
+    if gs_row is not None:
+      skip_uids.add(gs_row.uid)
+    for _uid, v in sorted(gs_defined.items()):
+      if v.uid in skip_uids:
+        continue
+      if isinstance(v.type, BufType):
+        raise PtxUnsupported("local buffer inside plain kernel")
+      r = em.ensure_var_reg(v)
+      em.emit_zero_reg(r, v.type)
+
+    if gs_kind == "flat":
+      iv_r = em.ensure_var_reg(gs_iv)
+      em.emit(f"mov.b64 {iv_r}, {flat_r};", defs=(iv_r,), uses=(flat_r,))
+      l_head = em.new_label("L_gs_head")
+      l_end = em.new_label("L_gs_end")
+      em.emit_label(l_head)
+      p_done = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_done}, {iv_r}, {total_r};", defs=(p_done,), uses=(iv_r, total_r))
+      em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      em.block(gs_inner)
+      em.emit(f"add.s64 {iv_r}, {iv_r}, {gstride_r};", defs=(iv_r,), uses=(iv_r, gstride_r))
+      em.emit(f"bra {l_head};", side_effect=True)
+      em.emit_label(l_end)
+    else:
+      assert gs_row is not None and gs_w is not None
+      row_r = em.ensure_var_reg(gs_row)
+      iv_r = em.ensure_var_reg(gs_iv)
+      l_head = em.new_label("L_gs_head")
+      l_end = em.new_label("L_gs_end")
+      em.emit_label(l_head)
+      p_done = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {total_r};", defs=(p_done,), uses=(flat_r, total_r))
+      em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      w_r = em.expr(gs_w)
+      # Compute row = flat // W, j = flat - row * W via fast int64 divmod
+      flat_var = ir.Var("_gs_flat", gs_iv.type)
+      em.var_regs[flat_var.uid] = flat_r
+      q_r = em._emit_int_divmod("floordiv", (flat_var, gs_w), gs_row.type)
+      em.emit(f"mov.b64 {row_r}, {q_r};", defs=(row_r,), uses=(q_r,))
+      rw_r = em.new_b64()
+      em.emit(f"mul.lo.s64 {rw_r}, {row_r}, {w_r};", defs=(rw_r,), uses=(row_r, w_r))
+      em.emit(f"sub.s64 {iv_r}, {flat_r}, {rw_r};", defs=(iv_r,), uses=(flat_r, rw_r))
+      em.block(gs_inner)
+      em.emit(f"add.s64 {flat_r}, {flat_r}, {gstride_r};", defs=(flat_r,), uses=(flat_r, gstride_r))
+      em.emit(f"bra {l_head};", side_effect=True)
+      em.emit_label(l_end)
+    em.emit("ret;", side_effect=True)
+    if em.errors != plan.errors:
+      raise PtxUnsupported("error ID mismatch with CUDA plan")
+    return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
 
   # chunk = (long long)blockIdx.x * blockDim.x + threadIdx.x
   r_cta, r_ntid, r_tid = em.new_b32(), em.new_b32(), em.new_b32()
@@ -3470,6 +3712,9 @@ _SPECIAL_REGS = frozenset(
     "%ctaid.x",
     "%ctaid.y",
     "%ctaid.z",
+    "%nctaid.x",
+    "%nctaid.y",
+    "%nctaid.z",
     "%ntid.x",
     "%ntid.y",
     "%ntid.z",

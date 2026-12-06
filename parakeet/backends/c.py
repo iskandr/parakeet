@@ -121,6 +121,22 @@ class HostEmitter(CFamilyEmitter):
     super().__init__()
     self.fn = fn
     self.device = device
+    if device is not None:
+      alloc_uids = {
+        t.var.uid
+        for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
+        for t in ir.walk_stmts(blk)
+        if isinstance(t, ir.Alloc)
+      }
+      aliased_bufs: set[int] = set()
+      for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
+        for t in ir.walk_stmts(blk):
+          if isinstance(t, ir.Assign) and isinstance(t.var.type, BufType):
+            aliased_bufs.add(t.var.uid)
+            for ex in ir.walk_expr(t.value):
+              if isinstance(ex, ir.Var) and isinstance(ex.type, BufType):
+                aliased_bufs.add(ex.uid)
+      device.fresh_bufs = frozenset(alloc_uids - aliased_bufs)
     self.functions: list[str] = []
     self.kernels: list[KernelInfo] = []
     self.bodies: dict[tuple, int] = {}  # structural IR key of an outlined loop body -> the kernel that owns it
