@@ -624,9 +624,12 @@ class Specialization:
         ns[vn] = spec[1]
         return vn
       if tag == "t":
-        items = [emit(sub) for sub in spec[1:]]
-        if any(x is None for x in items):
-          return None
+        items: list[str] = []
+        for sub in spec[1:]:
+          item = emit(sub)
+          if item is None:
+            return None
+          items.append(item)
         v = fresh("t")
         if len(items) == 1:
           lines.append(f"  {v} = ({items[0]},)")
@@ -640,9 +643,12 @@ class Specialization:
         sub = spec[2]
         if sub[0] != "t" or len(sub) - 1 != len(rec.names):
           return None
-        vals = [emit(s) for s in sub[1:]]
-        if any(x is None for x in vals):
-          return None
+        vals: list[str] = []
+        for s in sub[1:]:
+          val = emit(s)
+          if val is None:
+            return None
+          vals.append(val)
         v = fresh("r")
         cls = rec.cls
         unwrap = getattr(cls, "__parakeet_result__", None)
