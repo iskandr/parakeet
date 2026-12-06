@@ -3025,3 +3025,414 @@ def test_phase1_dense_and_multi_gemm_coverage_and_simt_split_k(monkeypatch):
     np.testing.assert_allclose(q_o, a2 @ wq, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(k_o, a2 @ wk, rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(v_o, a2 @ wv, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
+  """Verify Phase 2 monolithic CUDA Graph capture of cuBLASLt calls via
+  cuStreamBeginCapture -> cuGraphAddChildGraphNode:
+  1. Two cuBLASLt GEMMs + 1 disjoint custom kernel capture into ONE monolithic
+     graph (graph_launches == 1, zero segment splits).
+  2. Shared lt_workspace automatically orders the two cuBLASLt child nodes
+     (WAW) while the disjoint custom kernel executes concurrently (0 deps).
+  3. Ping-pong rotating pointers (P_A <-> P_B, e.g. Adam training) promote to
+     a 2-slot graph cache achieving ZERO child re-captures and ZERO param
+     updates on steady-state alternating steps."""
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+
+  next_h = [5000]
+  next_dptr = [0xC0000000]
+  node_log: list[tuple[str, int, tuple[int, ...]]] = []
+  capture_begins = [0]
+  capture_ends = [0]
+  child_set_params = [0]
+  graph_launches: list[int] = []
+  lt_gemm_streams: list[int] = []
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_uint8, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_M_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+  S_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  S_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  S_BEGIN_CAP_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32)
+  S_END_CAP_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+  G_ADD_CHILD_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+  )
+  G_SET_CHILD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+
+  LT_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_size_t)
+  LT_DESTROY_T = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+  LT_GEMM_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int32,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  @LAUNCH_T
+  def mock_launch(*_a):
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, sz):
+    out_p[0] = next_dptr[0]
+    next_dptr[0] += max(int(sz), 4096) + 4096
+    return 0
+
+  @FREE_T
+  def mock_free(_p):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _f):
+    next_h[0] += 1
+    out_g[0] = next_h[0]
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, _g, deps_p, n_deps, _kp):
+    next_h[0] += 1
+    h = next_h[0]
+    out_n[0] = h
+    deps = tuple(int(deps_p[i]) for i in range(int(n_deps))) if n_deps else ()
+    node_log.append(("kernel", h, deps))
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, _g, deps_p, n_deps, _mp, _ctx):
+    next_h[0] += 1
+    h = next_h[0]
+    out_n[0] = h
+    deps = tuple(int(deps_p[i]) for i in range(int(n_deps))) if n_deps else ()
+    node_log.append(("memset", h, deps))
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, _g, _f):
+    next_h[0] += 1
+    out_e[0] = next_h[0]
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(e, _s):
+    graph_launches.append(int(e))
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @S_CREATE_T
+  def mock_s_create(out_s, _flags):
+    next_h[0] += 1
+    out_s[0] = next_h[0]
+    return 0
+
+  @S_DESTROY_T
+  def mock_s_destroy(_s):
+    return 0
+
+  @S_BEGIN_CAP_T
+  def mock_s_begin_cap(_s, _mode):
+    capture_begins[0] += 1
+    return 0
+
+  @S_END_CAP_T
+  def mock_s_end_cap(_s, out_g):
+    capture_ends[0] += 1
+    next_h[0] += 1
+    out_g[0] = next_h[0]
+    return 0
+
+  @G_ADD_CHILD_T
+  def mock_g_add_child(out_n, _g, deps_p, n_deps, _cg):
+    next_h[0] += 1
+    h = next_h[0]
+    out_n[0] = h
+    deps = tuple(int(deps_p[i]) for i in range(int(n_deps))) if n_deps else ()
+    node_log.append(("child", h, deps))
+    return 0
+
+  @G_SET_CHILD_T
+  def mock_g_set_child(_e, _n, _cg):
+    child_set_params[0] += 1
+    return 0
+
+  @LT_CREATE_T
+  def mock_lt_create(_ws):
+    return 0x7777
+
+  @LT_DESTROY_T
+  def mock_lt_destroy(_h):
+    return None
+
+  @LT_GEMM_T
+  def mock_lt_gemm(_h, stream, *_rest):
+    lt_gemm_streams.append(int(stream or 0))
+    return 1
+
+  @FB_T
+  def mock_fb(*_a):
+    return 0
+
+  lib.parakeet_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.parakeet_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+  lib.parakeet_cu_init_child_graph_custom(
+    ctypes.cast(mock_s_create, ctypes.c_void_p),
+    ctypes.cast(mock_s_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_s_begin_cap, ctypes.c_void_p),
+    ctypes.cast(mock_s_end_cap, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_child, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_child, ctypes.c_void_p),
+  )
+  lib.parakeet_cu_set_lt_custom(
+    ctypes.cast(mock_lt_create, ctypes.c_void_p),
+    ctypes.cast(mock_lt_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_lt_gemm, ctypes.c_void_p),
+  )
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class GemmCtx(ctypes.Structure):
+    _fields_ = [("a", ctypes.POINTER(Buf)), ("b", ctypes.POINTER(Buf)), ("c", ctypes.POINTER(Buf))]
+
+  class MapCtx(ctypes.Structure):
+    _fields_ = [("x", ctypes.POINTER(Buf)), ("y", ctypes.POINTER(Buf))]
+
+  # Kernel 0: dense FP32 GEMM (16x16x16), Kernel 1: disjoint elementwise map
+  descs = (ParakeetCuKDesc * 2)()
+  d0 = descs[0]
+  d0.cu_fn = 0xCAFE01
+  d0.is_tiled = 1
+  d0.block_threads = 128
+  d0.bm = 16
+  d0.bn = 16
+  d0.n_dims = 2
+  d0.dim_val[0] = 16
+  d0.dim_val[1] = 16
+  d0.split_k_dim_val = 16
+  d0.n_bufs = 3
+  d0.buf_offsets[0] = GemmCtx.a.offset
+  d0.buf_offsets[1] = GemmCtx.b.offset
+  d0.buf_offsets[2] = GemmCtx.c.offset
+  d0.buf_written[0] = 0
+  d0.buf_written[1] = 0
+  d0.buf_written[2] = 1
+  d0.dense_gemm = 4  # float32_exact
+  d0.gemm_bufs[0] = 0
+  d0.gemm_bufs[1] = 1
+  d0.gemm_bufs[2] = 2
+  # Layout slots (rank=2 -> 3 slots per operand: offset, row_stride, col_stride)
+  # Note slot index in C is (PARAKEET_MAX_DIMS + 1) * i + j where PARAKEET_MAX_DIMS = 8 -> stride 9
+  for op_i in range(3):
+    base = 9 * op_i
+    d0.gemm_layout[base + 0] = 0
+    d0.gemm_layout[base + 1] = 16
+    d0.gemm_layout[base + 2] = 1
+
+  d1 = descs[1]
+  d1.cu_fn = 0xCAFE02
+  d1.is_map = 1
+  d1.block_threads = 128
+  d1.n_bufs = 2
+  d1.buf_offsets[0] = MapCtx.x.offset
+  d1.buf_offsets[1] = MapCtx.y.offset
+  d1.buf_written[0] = 0
+  d1.buf_written[1] = 1
+
+  # 5 pinned buffers (16*16*4 = 1024 bytes each, 16-byte aligned dptrs)
+  hosts = [(ctypes.c_uint8 * 1024)() for _ in range(5)]
+
+  def run_step(base_dptr: int):
+    node_log.clear()
+    graph_launches.clear()
+    lt_gemm_streams.clear()
+    capture_begins[0] = 0
+    capture_ends[0] = 0
+    child_set_params[0] = 0
+    lib.parakeet_cu_begin_call(
+      0xB200, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 2, 0x100, 0x200, 0x300, 0x400, 16
+    )
+    lib.parakeet_cu_begin_call_ex(0xB200000000000001, 1, 0)
+    for i in range(5):
+      lib.parakeet_cu_add_pinned(ctypes.addressof(hosts[i]), base_dptr + i * 0x10000, 1024, i, 0)
+    bufs = [Buf(ctypes.addressof(hosts[i]), 1024, 1, 0) for i in range(5)]
+    # Op 0: GEMM1 (buf0 @ buf1 -> buf2)
+    c_g1 = GemmCtx(ctypes.pointer(bufs[0]), ctypes.pointer(bufs[1]), ctypes.pointer(bufs[2]))
+    assert lib.parakeet_cu_dispatch(0, ctypes.byref(c_g1), 16 * 16, 1) == 0
+    # Op 1: Disjoint Map (buf3 -> buf4) -- independent of GEMM1 & lt_workspace!
+    c_m = MapCtx(ctypes.pointer(bufs[3]), ctypes.pointer(bufs[4]))
+    assert lib.parakeet_cu_dispatch(1, ctypes.byref(c_m), 256, 1) == 0
+    # Op 2: GEMM2 (buf0 @ buf1 -> buf2) -- shares lt_workspace & buf2 with GEMM1
+    c_g2 = GemmCtx(ctypes.pointer(bufs[0]), ctypes.pointer(bufs[1]), ctypes.pointer(bufs[2]))
+    assert lib.parakeet_cu_dispatch(0, ctypes.byref(c_g2), 16 * 16, 1) == 0
+
+    out_dirty = (ctypes.c_int32 * 5)()
+    out_inval = (ctypes.c_int32 * 5)()
+    out_stats = (ctypes.c_int64 * 6)()
+    out_err_n = ctypes.c_int32(0)
+    out_err_k = (ctypes.c_int32 * 16)()
+    p1 = (ctypes.c_int64 * 4)()
+    lib.parakeet_cu_end_call(out_dirty, out_inval, 5, out_stats, ctypes.byref(out_err_n), out_err_k)
+    lib.parakeet_cu_get_phase1_stats(p1)
+    return int(p1[1]), int(p1[2])  # (graph_launches, graph_param_updates)
+
+  try:
+    # Step 1: Arena recording (eager)
+    gl1, pu1 = run_step(0x40000000)
+    assert gl1 == 0 and len(lt_gemm_streams) == 2
+
+    # Step 2 (P_A): Record monolithic CUDA graph (2 cuBLASLt child nodes + 1 concurrent kernel node -> 1 launch!)
+    gl2, pu2 = run_step(0x40000000)
+    assert gl2 == 1 and len(graph_launches) == 1
+    assert capture_begins[0] == 2 and capture_ends[0] == 2
+    assert [n[0] for n in node_log] == ["child", "kernel", "child"]
+    h_g1, h_map, h_g2 = node_log[0][1], node_log[1][1], node_log[2][1]
+    assert node_log[0][2] == ()
+    assert node_log[1][2] == ()  # Disjoint kernel runs concurrently with GEMM1!
+    assert node_log[2][2] == (h_g1,)  # GEMM2 depends on GEMM1 (WAW on buf2 & lt_workspace), NOT h_map!
+
+    # Step 3 (P_B): First miss on P_B -> replays Graph A with in-place child param updates
+    gl3, pu3 = run_step(0x50000000)
+    assert gl3 == 1 and child_set_params[0] == 2 and pu3 == 3
+
+    # Step 4 (P_A): Restores Graph A back to P_A via SetParams
+    gl4, pu4 = run_step(0x40000000)
+    assert gl4 == 1 and child_set_params[0] == 2 and pu4 == 3
+
+    # Step 5 (P_B): Second sight of P_B -> promotes ping-pong Graph B!
+    gl5, pu5 = run_step(0x50000000)
+    assert gl5 == 1 and capture_begins[0] == 2 and child_set_params[0] == 0
+
+    # Step 6 (P_A) & Step 7 (P_B): Steady-state ping-pong -> ZERO captures, ZERO updates, 1 launch!
+    gl6, pu6 = run_step(0x40000000)
+    assert gl6 == 1 and capture_begins[0] == 0 and child_set_params[0] == 0 and pu6 == 0
+    gl7, pu7 = run_step(0x50000000)
+    assert gl7 == 1 and capture_begins[0] == 0 and child_set_params[0] == 0 and pu7 == 0
+  finally:
+    lib.parakeet_cu_set_lt_custom(None, None, None)
+    lib.parakeet_cu_init_child_graph_custom(None, None, None, None, None, None)
