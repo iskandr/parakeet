@@ -31,6 +31,8 @@ from .algebraic_properties import (
   CoupledGroupLaw,
   SemiringLaw,
   analyze_combiner_ir,
+  fold_canonical_key,
+  folds_equivalent_ir,
   infer_reduction_semiring_ir,
 )
 
@@ -335,6 +337,24 @@ def _analyze_fold_law(fold: ir.Fold) -> CoupledGroupLaw | None:
   return laws[0] if len(laws) == 1 else None
 
 
+def _is_comm_assoc_fold(fold: ir.Fold, law: CoupledGroupLaw | None) -> bool:
+  return fold.op is not None and law is not None and law.associative and law.commutative
+
+
+def _folds_match_for_marginal(fold_1: ir.Fold, fold_2: ir.Fold) -> bool:
+  if fold_1.result.type is not fold_2.result.type:
+    return False
+  if fold_1.carries or fold_2.carries:
+    if len(fold_1.carries) != len(fold_2.carries):
+      return False
+    return fold_canonical_key(fold_1) == fold_canonical_key(fold_2)
+  equiv, _ = folds_equivalent_ir(fold_1, fold_2, fold_1.result.type)
+  return equiv
+
+
+_MarginalSig = tuple[str, str, tuple[int, ...], ir.Fold]
+
+
 def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> dict[int, set[int]]:
   """Map each axis ``0..rank-1`` of a row-major ``Load`` index to the coordinate uids addressing it.
 
@@ -442,7 +462,7 @@ class _StmtLiftRecord:
   uid_to_node: dict[int, str]
   uid_to_inputs: dict[int, set[str]]
   node_rank: dict[str, int]
-  marginal_of: dict[str, tuple[str, str, tuple[int, ...]]]
+  marginal_of: dict[str, _MarginalSig]
   local_relations: list[AlgebraicRelation]
   buf_div_norm: list[tuple[str, str, str]]
   buf_exp_sub_lse: list[tuple[str, str, str]]
@@ -480,7 +500,7 @@ def _lift_top_stmt(
   uid_to_node: dict[int, str],
   uid_to_inputs: dict[int, set[str]],
   node_rank: dict[str, int],
-  marginal_of: dict[str, tuple[str, str, tuple[int, ...]]],
+  marginal_of: dict[str, _MarginalSig],
   output_paths_by_uid: dict[int, str],
   counter: list[int],
 ) -> _StmtLiftRecord:
@@ -490,7 +510,7 @@ def _lift_top_stmt(
   rec_uid_to_node: dict[int, str] = {}
   rec_uid_to_inputs: dict[int, set[str]] = {}
   rec_node_rank: dict[str, int] = {}
-  rec_marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+  rec_marginal_of: dict[str, _MarginalSig] = {}
   rec_relations: list[AlgebraicRelation] = []
   rec_div_norm: list[tuple[str, str, str]] = []
   rec_exp_sub_lse: list[tuple[str, str, str]] = []
@@ -511,9 +531,31 @@ def _lift_top_stmt(
     node_rank[nid] = r
     rec_node_rank[nid] = r
 
-  def set_marginal(nid: str, sig: tuple[str, str, tuple[int, ...]]) -> None:
+  def set_marginal(nid: str, sig: _MarginalSig) -> None:
     marginal_of[nid] = sig
     rec_marginal_of[nid] = sig
+
+  def record_marginal(
+    nid: str,
+    f: ir.Fold,
+    law: CoupledGroupLaw | None,
+    elim_src: tuple[tuple[str, tuple[int, ...]], ...],
+    has_where: bool,
+  ) -> None:
+    if has_where or len(elim_src) != 1 or not _is_comm_assoc_fold(f, law):
+      return
+    assert law is not None and f.op is not None
+    op_label = law.canonical_op or f.op
+    src_id, src_axes = elim_src[0]
+    if src_id in marginal_of:
+      root_id, root_op, root_elim, root_fold = marginal_of[src_id]
+      if _folds_match_for_marginal(root_fold, f):
+        root_r = node_rank.get(root_id, 0)
+        kept_orig = [ax for ax in range(root_r) if ax not in root_elim]
+        added = tuple(kept_orig[a] for a in src_axes if a < len(kept_orig))
+        set_marginal(nid, (root_id, root_op, tuple(sorted(set(root_elim) | set(added))), root_fold))
+        return
+    set_marginal(nid, (src_id, op_label, src_axes, f))
 
   def fresh_id(prefix: str, uid: int | None = None) -> str:
     if uid is not None and uid in output_paths_by_uid:
@@ -620,18 +662,7 @@ def _lift_top_stmt(
           set_uid_node(cy.result.uid, nid)
           set_uid_inputs(cy.result.uid, trans)
         # Track chained marginal provenance: e.g. a.sum() where a = X.sum(axis=0) -> X.sum(axis=(0, 1))!
-        if len(elim_src) == 1 and f.op is not None:
-          src_id, src_axes = elim_src[0]
-          if src_id in marginal_of:
-            root_id, root_op, root_elim = marginal_of[src_id]
-            if root_op == f.op:
-              # Remaining axes of root after root_elim
-              root_r = node_rank.get(root_id, 0)
-              kept_orig = [ax for ax in range(root_r) if ax not in root_elim]
-              added = tuple(kept_orig[a] for a in src_axes if a < len(kept_orig))
-              set_marginal(nid, (root_id, f.op, tuple(sorted(set(root_elim) | set(added)))))
-          else:
-            set_marginal(nid, (src_id, f.op, src_axes))
+        record_marginal(nid, f, law, elim_src, s.where is not None)
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexMap):
@@ -684,8 +715,7 @@ def _lift_top_stmt(
             set_uid_node(f.result.uid, red_nid)
             set_uid_inputs(f.result.uid, r_trans)
             set_rank(red_nid, len(s.shape))
-            if len(elim_src) == 1 and f.op is not None:
-              set_marginal(red_nid, (elim_src[0][0], f.op, elim_src[0][1]))
+            record_marginal(red_nid, f, law, elim_src, red.where is not None)
             emitted_ids.append(red_nid)
 
             nid = fresh_id("map", st.buf.uid)
@@ -755,8 +785,7 @@ def _lift_top_stmt(
           set_uid_node(st.buf.uid, nid)
           set_uid_inputs(st.buf.uid, trans)
           set_rank(nid, len(s.shape))
-          if len(elim_src) == 1 and f.op is not None:
-            set_marginal(nid, (elim_src[0][0], f.op, elim_src[0][1]))
+          record_marginal(nid, f, law, elim_src, red.where is not None)
           emitted_ids.append(nid)
 
         elif len(scans) == 1 and len(stores) == 0:
@@ -1037,7 +1066,7 @@ class AlgebraicGraphState:
     self.node_to_top_stmt: dict[str, int] = {}
     self._uid_to_node: dict[int, str] = {}
     self._nodes: dict[str, AlgExpr] = {}
-    self._marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+    self._marginal_of: dict[str, _MarginalSig] = {}
 
   @classmethod
   def build(
@@ -1051,7 +1080,7 @@ class AlgebraicGraphState:
     uid_to_node = dict(state.input_uid_to_node)
     uid_to_inputs = {k: set(v) for k, v in state.input_uid_to_inputs.items()}
     node_rank = dict(state.input_node_rank)
-    marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+    marginal_of: dict[str, _MarginalSig] = {}
     counter = [0]
     for s in fn.body:
       rec = _lift_top_stmt(
@@ -1111,7 +1140,7 @@ class AlgebraicGraphState:
     uid_to_node = dict(self.input_uid_to_node)
     uid_to_inputs = {k: set(v) for k, v in self.input_uid_to_inputs.items()}
     node_rank = dict(self.input_node_rank)
-    marginal_of: dict[str, tuple[str, str, tuple[int, ...]]] = {}
+    marginal_of: dict[str, _MarginalSig] = {}
     new_records: list[_StmtLiftRecord] = []
     relifted = 0
 
@@ -1194,22 +1223,36 @@ class AlgebraicGraphState:
             relations.append(SharedInputs((ni, nj), tuple(shared)))
 
     # 2. EqualReduction (e.g. a = X.sum(0), b = X.sum(1), a.sum() == b.sum() == X.sum((0, 1)))
-    by_canonical_red: dict[tuple[str, str, tuple[int, ...]], list[str]] = defaultdict(list)
-    for nid, sig in marginal_of.items():
-      by_canonical_red[sig].append(nid)
-    for (root_id, op, elim), nids in by_canonical_red.items():
-      if len(nids) >= 2:
-        relations.append(EqualReduction(tuple(nids), root_id, op, elim))
+    # Partition by (root_id, elim_axes) and equate only proven-equivalent commutative monoids.
+    by_root_elim: dict[tuple[str, tuple[int, ...]], list[tuple[str, str, ir.Fold]]] = defaultdict(list)
+    for nid, (root_id, op, elim, fold) in marginal_of.items():
+      by_root_elim[(root_id, elim)].append((nid, op, fold))
+    for (root_id, elim), entries in by_root_elim.items():
+      if len(entries) < 2:
+        continue
+      classes: list[tuple[str, ir.Fold, list[str]]] = []
+      for nid, op, fold in entries:
+        matched = False
+        for _rep_op, rep_fold, group in classes:
+          if _folds_match_for_marginal(rep_fold, fold):
+            group.append(nid)
+            matched = True
+            break
+        if not matched:
+          classes.append((op, fold, [nid]))
+      for rep_op, _, nids in classes:
+        if len(nids) >= 2:
+          relations.append(EqualReduction(tuple(nids), root_id, rep_op, elim))
 
     # 3. Normalized invariants: P = X / b[:, None] (where b = X.sum(axis)) or exp(S - lse[:, None])
     for out_n, numer_n, denom_n in buf_div_norm:
       if denom_n in marginal_of:
-        root_id, op, elim = marginal_of[denom_n]
+        root_id, op, elim, _fold = marginal_of[denom_n]
         if root_id == numer_n and op == "add" and len(elim) == 1:
           relations.append(Normalized(out_n, numer_n, "add", elim[0], 1.0))
     for out_n, scores_n, lse_n in buf_exp_sub_lse:
       if lse_n in marginal_of:
-        root_id, op, elim = marginal_of[lse_n]
+        root_id, op, elim, _fold = marginal_of[lse_n]
         lse_node = nodes.get(lse_n)
         is_lse = (
           isinstance(lse_node, ReduceExpr) and lse_node.law is not None and lse_node.law.canonical_op == "logaddexp"
