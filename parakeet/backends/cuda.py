@@ -200,6 +200,11 @@ __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) {
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
   return r;
 }
+__device__ __forceinline__ unsigned int parakeet_u32_to_tf32(unsigned int u) {
+  unsigned int r;
+  asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "r"(u));
+  return r;
+}
 __device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
@@ -250,6 +255,7 @@ __device__ __forceinline__ void parakeet_cp_async_commit() {}
 __device__ __forceinline__ void parakeet_cp_async_wait() {}
 __device__ __forceinline__ void parakeet_cp_async_wait_1() {}
 __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) { return __float_as_uint(v); }
+__device__ __forceinline__ unsigned int parakeet_u32_to_tf32(unsigned int u) { return u; }
 __device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int, unsigned int, unsigned int, unsigned int,
@@ -498,6 +504,7 @@ static inline unsigned int parakeet_f32_to_tf32(float v) {
   std::memcpy(&u, &v, 4);
   return u;
 }
+static inline unsigned int parakeet_u32_to_tf32(unsigned int u) { return u; }
 static inline void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
@@ -689,9 +696,11 @@ def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None,
     if s0.value is not loop.start:
       return None
     wbody = s1.body
-    if len(wbody) != 6:
+    if len(wbody) < 6:
       return None
-    st_brk, st_row, st_j0, st_j1, st_for, st_adv = wbody
+    st_brk, st_row, st_j0, st_j1 = wbody[0], wbody[1], wbody[2], wbody[3]
+    row_prep = wbody[4:-2]
+    st_for, st_adv = wbody[-2], wbody[-1]
     if not (
       isinstance(st_brk, ir.If)
       and not st_brk.orelse
@@ -712,6 +721,8 @@ def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None,
       return None
     if not (isinstance(st_j0, ir.Assign) and isinstance(st_j1, ir.Assign) and isinstance(st_for, ir.ForRange)):
       return None
+    if not all(isinstance(s, (ir.Assign, ir.Comment)) for s in row_prep):
+      return None
     if not (
       st_for.start is st_j0.var
       and st_for.stop is st_j1.var
@@ -722,9 +733,9 @@ def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None,
     if not (isinstance(st_adv, ir.Assign) and st_adv.var is flat_v):
       return None
     extra_forb = forbidden | {flat_v.uid, st_j0.var.uid, st_j1.var.uid}
-    if _uses_any(st_for.body, extra_forb):
+    if _uses_any(row_prep, extra_forb | {st_for.var.uid}) or _uses_any(st_for.body, extra_forb):
       return None
-    return ("chunk", st_for.var, st_row.var, st_row.value.args[1], st_for.body)
+    return ("chunk", st_for.var, st_row.var, st_row.value.args[1], [*row_prep, *st_for.body])
   return None
 
 
@@ -734,7 +745,13 @@ def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> Kernel
     return plan
   em = CudaEmitter()
   repls = [
-    (f"{em.ctype(v.type.elt)}* {v.name}_d", f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d") for v in plan.bufs
+    (
+      f"{em.ctype(v.type.elt)}* {v.name}_d",
+      f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+      if v.uid in plan.written
+      else f"const {em.ctype(v.type.elt)}* __restrict__ {v.name}_d",
+    )
+    for v in plan.bufs
   ]
 
   def _patch_src(src: str) -> str:
