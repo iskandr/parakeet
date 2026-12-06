@@ -1013,15 +1013,15 @@ class CuPyDriver:
       prefer_interchange=False,
     )
 
-  def compile(self, plan: KernelPlan, *, allow_ptx: bool = True):
+  def compile(self, plan: KernelPlan, *, allow_ptx: bool = True, source: str | None = None):
     mode = self._effective_compiler()
-    canon = _canonicalize_cuda_kernel(plan.source)
+    canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
     cache_key = f"{mode}:{canon}"
     with self._cache_lock:
       cached = self._compiled_cache.get(cache_key)
     if cached is not None:
       return cached
-    if mode == "ptx" and allow_ptx:
+    if mode == "ptx" and allow_ptx and source is None:
       ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=self._ptx_arch)
       if ptx_body is not None:
         loaded = self._load_ptx_entries([ptx_body], ["parakeet_kernel"])

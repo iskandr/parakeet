@@ -229,14 +229,36 @@ def _rebuild_sum(pos: list[Expr], neg: list[Expr], typ) -> Expr:
   return acc
 
 
+def _mul_factors(e: Expr, out: list[Expr], depth: int = 8) -> None:
+  e = _strip_i64_cast(e)
+  if depth > 0 and isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2 and _is_int64(e):
+    _mul_factors(e.args[0], out, depth - 1)
+    _mul_factors(e.args[1], out, depth - 1)
+    return
+  out.append(e)
+
+
+def _mul_key(e: Expr) -> tuple:
+  fs: list[Expr] = []
+  _mul_factors(e, fs)
+  return tuple(sorted(_ekey(f) for f in fs))
+
+
+def _build_mul(factors: list[Expr]) -> Expr:
+  acc = factors[0]
+  for f in factors[1:]:
+    acc = Prim("mul", (acc, f), Int64)
+  return acc
+
+
 def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[Expr], list[Expr], bool]:
   """Cancel matching positive/negative terms and expand ``rem_defs`` when it triggers cancellation."""
   changed = False
-  # Expand a remainder var r = x - q * d if +q*d (for +r) or -q*d (for -r) is present.
-  for _ in range(4):
-    # First cancel direct matches
-    p_keys = [_ekey(t) for t in pos]
-    n_keys = [_ekey(t) for t in neg]
+  # Expand a remainder var r = x - q * d (or r * F = x * F - q * d * F) if +q*d(*F) or -x(*F) is present.
+  for _ in range(8):
+    # First cancel direct matches (canonicalized across associative/commutative mul trees)
+    p_keys = [_mul_key(t) for t in pos]
+    n_keys = [_mul_key(t) for t in neg]
     used_p = [False] * len(pos)
     used_n = [False] * len(neg)
     did_cancel = False
@@ -252,20 +274,51 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
       pos = [t for pi, t in enumerate(pos) if not used_p[pi]]
       neg = [t for ni, t in enumerate(neg) if not used_n[ni]]
 
-    # Check if expanding a rem_def triggers cancellation
-    p_set = {_ekey(t) for t in pos}
-    n_set = {_ekey(t) for t in neg}
+    # Check if expanding a rem_def (bare or multiplied by common factors) triggers cancellation
+    p_set = {_mul_key(t) for t in pos}
+    n_set = {_mul_key(t) for t in neg}
     expanded = False
     for pi, t in enumerate(pos):
       if isinstance(t, Var) and t.uid in env.rem_defs:
         rx, rd, rq_uid = env.rem_defs[t.uid]
-        qd_key = ("p", "mul", *sorted([("v", rq_uid), _ekey(rd)]))
-        if qd_key in p_set or _ekey(rx) in n_set:
-          # Replace +r with +rx - q*d
+        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd)]))
+        if qd_key in p_set or _mul_key(rx) in n_set:
           pos.pop(pi)
           _flatten_sum(env.defs[t.uid], 1, pos, neg)
           expanded = True
           changed = True
+          break
+      elif isinstance(t, Prim) and t.op == "mul" and len(t.args) == 2 and _is_int64(t):
+        fs: list[Expr] = []
+        _mul_factors(t, fs)
+        for fi, f in enumerate(fs):
+          if isinstance(f, Var) and f.uid in env.rem_defs:
+            rx, rd, rq_uid = env.rem_defs[f.uid]
+            rest = [x for idx_f, x in enumerate(fs) if idx_f != fi]
+            rest_keys = [k for x in rest for k in _mul_key(x)]
+            qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd), *rest_keys]))
+            rx_key = tuple(sorted([*_mul_key(rx), *rest_keys]))
+            if qd_key in p_set or rx_key in n_set:
+              # Replace +(r * rest) with +(rx * rest) - (q * rd * rest)
+              # Look up actual q Var from env.defs[f.uid] = sub(rx, mul(q, rd))
+              dval = env.defs[f.uid]
+              q_expr: Expr | None = None
+              if isinstance(dval, Prim) and dval.op == "sub":
+                rhs = _strip_i64_cast(dval.args[1])
+                if isinstance(rhs, Prim) and rhs.op == "mul":
+                  for cand in rhs.args:
+                    c_clean = _strip_i64_cast(cand)
+                    if isinstance(c_clean, Var) and c_clean.uid == rq_uid:
+                      q_expr = c_clean
+                      break
+              if q_expr is not None:
+                pos.pop(pi)
+                pos.append(_build_mul([rx, *rest]))
+                neg.append(_build_mul([q_expr, rd, *rest]))
+                expanded = True
+                changed = True
+                break
+        if expanded:
           break
       elif isinstance(t, Var) and t.uid in env.defs:
         dval = env.defs[t.uid]
@@ -273,7 +326,7 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
           tp: list[Expr] = []
           tn: list[Expr] = []
           _flatten_sum(dval, 1, tp, tn)
-          if any(_ekey(x) in n_set for x in tp) or any(_ekey(x) in p_set for x in tn):
+          if any(_mul_key(x) in n_set for x in tp) or any(_mul_key(x) in p_set for x in tn):
             pos.pop(pi)
             pos.extend(tp)
             neg.extend(tn)
@@ -285,8 +338,8 @@ def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[
     for ni, t in enumerate(neg):
       if isinstance(t, Var) and t.uid in env.rem_defs:
         rx, rd, rq_uid = env.rem_defs[t.uid]
-        qd_key = ("p", "mul", *sorted([("v", rq_uid), _ekey(rd)]))
-        if qd_key in n_set or _ekey(rx) in p_set:
+        qd_key = tuple(sorted([("v", rq_uid), *_mul_key(rd)]))
+        if qd_key in n_set or _mul_key(rx) in p_set:
           neg.pop(ni)
           _flatten_sum(env.defs[t.uid], -1, pos, neg)
           expanded = True
@@ -465,13 +518,24 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         _dce_parloop_body(s)
         _collapse_chunk_while(s)
         _dce_parloop_body(s)
+      elif s.shared_tile is not None:
+        st = s.shared_tile
+        ep_env = env.copy()
+        ep_env.invalidate(_mutated_in_stmts(st.after) | _mutated_in_stmts(st.before))
+        for idx_v, dim_e in zip(st.index, st.shape):
+          ep_env.nonneg.add(idx_v.uid)
+          ep_env.bounded_in.setdefault(idx_v.uid, set()).add(_ekey(_strip_i64_cast(dim_e)))
+        if st.before:
+          _simplify_block(st.before, ep_env.copy())
+        if st.after:
+          _simplify_block(st.after, ep_env)
+          _dce_stmt_list(st.after)
 
 
-def _dce_parloop_body(pl: ParLoop) -> None:
-  """Drop dead pure local scalar assigns inside ``pl.body``."""
-  # Collect all variables defined inside pl.body (cannot escape a ParLoop!)
+def _dce_stmt_list(stmts: list) -> None:
+  """Drop dead pure local scalar assigns inside a closed statement list."""
   local_assigned: set[int] = set()
-  for s in ir.walk_stmts(pl.body):
+  for s in ir.walk_stmts(stmts):
     if isinstance(s, Assign):
       local_assigned.add(s.var.uid)
   if not local_assigned:
@@ -479,7 +543,7 @@ def _dce_parloop_body(pl: ParLoop) -> None:
 
   for _ in range(4):
     used: set[int] = set()
-    for s in ir.walk_stmts(pl.body):
+    for s in ir.walk_stmts(stmts):
       if isinstance(s, Assign):
         used.update(_expr_vars(s.value))
       else:
@@ -504,8 +568,13 @@ def _dce_parloop_body(pl: ParLoop) -> None:
       blk[:] = out
       return ch
 
-    if not _prune(pl.body):
+    if not _prune(stmts):
       break
+
+
+def _dce_parloop_body(pl: ParLoop) -> None:
+  """Drop dead pure local scalar assigns inside ``pl.body``."""
+  _dce_stmt_list(pl.body)
 
 
 def _replace_flat_pair(e: Expr, row_uid: int, inner_key: tuple, j_uid: int, flat_var: Var) -> Expr:
