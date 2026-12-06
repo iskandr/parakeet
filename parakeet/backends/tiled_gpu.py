@@ -731,7 +731,6 @@ def _emit_cuda_wmma_stage_load(
 
 
 _CUDA_WMMA_VARIANTS: tuple[tuple[int, int, int, int, int, int, int, int], ...] = (
-  (128, 256, 32, 2, 4, 4, 4, 256),  # 144 KiB dyn SMEM (3-stage BK=32, 64x64/warp): very wide/large GEMMs (A100/H100)
   (128, 128, 32, 4, 2, 2, 4, 256),  # 96 KiB dyn SMEM (3-stage BK=32): large GEMMs
   (128, 64, 32, 2, 2, 4, 2, 128),  # 72 KiB dyn SMEM (3-stage BK=32, 2 blk/SM): tall-skinny M >> N
   (64, 128, 32, 2, 2, 2, 4, 128),  # 72 KiB dyn SMEM (3-stage BK=32, 2 blk/SM): short-wide N >> M
