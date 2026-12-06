@@ -828,7 +828,10 @@ def _generate_flash_monoid_bwd(
   s_pad = MONOID_BM + 1
   k_pad = MONOID_BK + 1
   kv_fast_pad = 65
+  use_separate_sh_q = is_cuda and elt.itemsize <= 4
   lines.append(f"  {sh_qual} {ct} parakeet_sh_a[{MONOID_BM * kv_fast_pad}];")
+  if use_separate_sh_q:
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_q[{MONOID_BM * kv_fast_pad}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_b[{MONOID_BN * kv_fast_pad}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_v[{MONOID_BN * kv_fast_pad}];")
   use_lse = isinstance(lse_buf, Var) and lse_off is not None
@@ -990,10 +993,11 @@ def _generate_flash_monoid_bwd(
     f"    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {{ parakeet_s_acc[parakeet_c] = {zero_lit}; parakeet_dp_acc[parakeet_c] = {zero_lit}; }}"
   )
   lines.append("    if (parakeet_kv_hoisted) {")
+  q_sh_name = "parakeet_sh_q" if use_separate_sh_q else "parakeet_sh_a"
   _emit_stage_load_2d(
     em,
     plan.stages["q"],
-    "parakeet_sh_a",
+    q_sh_name,
     MONOID_BM,
     64,
     kv_fast_pad,
@@ -1007,47 +1011,62 @@ def _generate_flash_monoid_bwd(
     "      ",
     zero_lit,
   )
+  if use_separate_sh_q:
+    _emit_stage_load_2d(
+      em,
+      plan.stages["do"],
+      "parakeet_sh_a",
+      MONOID_BM,
+      64,
+      kv_fast_pad,
+      "parakeet_i0",
+      "0",
+      "parakeet_M",
+      "parakeet_D",
+      ct,
+      idx_t,
+      lines,
+      "      ",
+      zero_lit,
+    )
   lines.append(f"      {barrier}")
-  lines.append("      #pragma unroll")
-  lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("        const " + idx_t + " parakeet_ic = parakeet_c * 4 + parakeet_t;")
-  lines.append(f"        {ct} parakeet_dot = {zero_lit};")
-  lines.append("        for (" + idx_t + " parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {")
+  lines.append(f"      for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
+  lines.append(f"        const {ct} parakeet_kv = parakeet_sh_b[parakeet_r * {kv_fast_pad} + parakeet_kk];")
+  lines.append("        #pragma unroll")
+  lines.append("        for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
   lines.append(
-    f"          parakeet_dot += parakeet_sh_a[parakeet_ic * {kv_fast_pad} + parakeet_kk] * parakeet_sh_b[parakeet_r * {kv_fast_pad} + parakeet_kk];"
+    f"          parakeet_s_acc[parakeet_c] += {q_sh_name}[(parakeet_c * 4 + parakeet_t) * {kv_fast_pad} + parakeet_kk] * parakeet_kv;"
   )
   lines.append("        }")
-  lines.append("        parakeet_s_acc[parakeet_c] = parakeet_dot;")
   lines.append("      }")
-  lines.append(f"      {barrier}")
-  _emit_stage_load_2d(
-    em,
-    plan.stages["do"],
-    "parakeet_sh_a",
-    MONOID_BM,
-    64,
-    kv_fast_pad,
-    "parakeet_i0",
-    "0",
-    "parakeet_M",
-    "parakeet_D",
-    ct,
-    idx_t,
-    lines,
-    "      ",
-    zero_lit,
-  )
-  lines.append(f"      {barrier}")
-  lines.append("      #pragma unroll")
-  lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("        const " + idx_t + " parakeet_ic = parakeet_c * 4 + parakeet_t;")
-  lines.append(f"        {ct} parakeet_dot = {zero_lit};")
-  lines.append("        for (" + idx_t + " parakeet_dd = 0; parakeet_dd < parakeet_D; ++parakeet_dd) {")
+  if not use_separate_sh_q:
+    lines.append(f"      {barrier}")
+    _emit_stage_load_2d(
+      em,
+      plan.stages["do"],
+      "parakeet_sh_a",
+      MONOID_BM,
+      64,
+      kv_fast_pad,
+      "parakeet_i0",
+      "0",
+      "parakeet_M",
+      "parakeet_D",
+      ct,
+      idx_t,
+      lines,
+      "      ",
+      zero_lit,
+    )
+    lines.append(f"      {barrier}")
+  lines.append(f"      for ({idx_t} parakeet_dd = 0; parakeet_dd < parakeet_D; ++parakeet_dd) {{")
+  lines.append(f"        const {ct} parakeet_vv = parakeet_sh_v[parakeet_r * {kv_fast_pad} + parakeet_dd];")
+  lines.append("        #pragma unroll")
+  lines.append("        for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
   lines.append(
-    f"          parakeet_dot += parakeet_sh_a[parakeet_ic * {kv_fast_pad} + parakeet_dd] * parakeet_sh_v[parakeet_r * {kv_fast_pad} + parakeet_dd];"
+    f"          parakeet_dp_acc[parakeet_c] += parakeet_sh_a[(parakeet_c * 4 + parakeet_t) * {kv_fast_pad} + parakeet_dd] * parakeet_vv;"
   )
   lines.append("        }")
-  lines.append("        parakeet_dp_acc[parakeet_c] = parakeet_dot;")
   lines.append("      }")
   lines.append("    } else {")
   lines.append(f"      for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {MONOID_BK}) {{")
@@ -1259,16 +1278,13 @@ def _generate_flash_monoid_bwd(
   if act_v:
     lines.append("    if (parakeet_kv_hoisted) {")
     lines.append("      if (parakeet_gj < parakeet_N) {")
-    lines.append("        for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
-    lines.append("          const " + idx_t + " parakeet_gd = parakeet_u * 4 + parakeet_t;")
-    lines.append("          if (parakeet_gd < parakeet_D) {")
-    lines.append(f"            {ct} parakeet_acc = {zero_lit};")
-    lines.append(f"            for ({idx_t} parakeet_ii = 0; parakeet_ii < parakeet_ilen; ++parakeet_ii) {{")
+    lines.append(f"        for ({idx_t} parakeet_ii = 0; parakeet_ii < parakeet_ilen; ++parakeet_ii) {{")
+    lines.append(f"          const {ct} parakeet_pv_i = parakeet_sh_p[parakeet_r * {s_pad} + parakeet_ii];")
+    lines.append("          #pragma unroll")
+    lines.append("          for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
     lines.append(
-      f"              parakeet_acc += parakeet_sh_p[parakeet_r * {s_pad} + parakeet_ii] * parakeet_sh_a[parakeet_ii * {kv_fast_pad} + parakeet_gd];"
+      f"            parakeet_dv_reg[parakeet_u] += parakeet_pv_i * parakeet_sh_a[parakeet_ii * {kv_fast_pad} + parakeet_u * 4 + parakeet_t];"
     )
-    lines.append("            }")
-    lines.append("            parakeet_dv_reg[parakeet_u] += parakeet_acc;")
     lines.append("          }")
     lines.append("        }")
     lines.append("      }")
@@ -1325,35 +1341,33 @@ def _generate_flash_monoid_bwd(
     lines.append(f"    {barrier}")
     lines.append("    if (parakeet_kv_hoisted) {")
     if act_k:
-      _emit_stage_load_2d(
-        em,
-        plan.stages["q"],
-        "parakeet_sh_a",
-        MONOID_BM,
-        64,
-        kv_fast_pad,
-        "parakeet_i0",
-        "0",
-        "parakeet_M",
-        "parakeet_K",
-        ct,
-        idx_t,
-        lines,
-        "      ",
-        zero_lit,
-      )
-      lines.append(f"      {barrier}")
+      if not use_separate_sh_q:
+        _emit_stage_load_2d(
+          em,
+          plan.stages["q"],
+          "parakeet_sh_a",
+          MONOID_BM,
+          64,
+          kv_fast_pad,
+          "parakeet_i0",
+          "0",
+          "parakeet_M",
+          "parakeet_K",
+          ct,
+          idx_t,
+          lines,
+          "      ",
+          zero_lit,
+        )
+        lines.append(f"      {barrier}")
       lines.append("      if (parakeet_gj < parakeet_N) {")
-      lines.append("        for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
-      lines.append("          const " + idx_t + " parakeet_gk = parakeet_u * 4 + parakeet_t;")
-      lines.append("          if (parakeet_gk < parakeet_K) {")
-      lines.append(f"            {ct} parakeet_acc = {zero_lit};")
-      lines.append(f"            for ({idx_t} parakeet_ii = 0; parakeet_ii < parakeet_ilen; ++parakeet_ii) {{")
+      lines.append(f"        for ({idx_t} parakeet_ii = 0; parakeet_ii < parakeet_ilen; ++parakeet_ii) {{")
+      lines.append(f"          const {ct} parakeet_dsv_i = parakeet_sh_p[parakeet_r * {s_pad} + parakeet_ii];")
+      lines.append("          #pragma unroll")
+      lines.append("          for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
       lines.append(
-        f"              parakeet_acc += parakeet_sh_p[parakeet_r * {s_pad} + parakeet_ii] * parakeet_sh_a[parakeet_ii * {kv_fast_pad} + parakeet_gk];"
+        f"            parakeet_dk_reg[parakeet_u] += parakeet_dsv_i * {q_sh_name}[parakeet_ii * {kv_fast_pad} + parakeet_u * 4 + parakeet_t];"
       )
-      lines.append("            }")
-      lines.append("            parakeet_dk_reg[parakeet_u] += parakeet_acc;")
       lines.append("          }")
       lines.append("        }")
       lines.append("      }")
@@ -1362,19 +1376,28 @@ def _generate_flash_monoid_bwd(
       lines.append("        const " + idx_t + " parakeet_qi = parakeet_i0 + parakeet_r;")
       lines.append("        if (parakeet_qi < parakeet_M) {")
       lines.append("          const " + idx_t + " parakeet_qrow_flat = parakeet_batch_id * parakeet_M + parakeet_qi;")
+      lines.append(f"          {ct} parakeet_dq_reg[16];")
+      lines.append("          #pragma unroll")
+      lines.append(
+        f"          for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) parakeet_dq_reg[parakeet_u] = {zero_lit};"
+      )
+      lines.append(f"          for ({idx_t} parakeet_jj = 0; parakeet_jj < parakeet_jlen; ++parakeet_jj) {{")
+      lines.append(f"            const {ct} parakeet_dsv_j = parakeet_sh_p[parakeet_jj * {s_pad} + parakeet_r];")
+      lines.append("            #pragma unroll")
+      lines.append("            for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
+      lines.append(
+        f"              parakeet_dq_reg[parakeet_u] += parakeet_dsv_j * parakeet_sh_b[parakeet_jj * {kv_fast_pad} + parakeet_u * 4 + parakeet_t];"
+      )
+      lines.append("            }")
+      lines.append("          }")
+      lines.append("          #pragma unroll")
       lines.append("          for (int parakeet_u = 0; parakeet_u < 16; ++parakeet_u) {")
       lines.append("            const " + idx_t + " parakeet_gk = parakeet_u * 4 + parakeet_t;")
       lines.append("            if (parakeet_gk < parakeet_K) {")
-      lines.append(f"              {ct} parakeet_dqv = {zero_lit};")
-      lines.append(f"              for ({idx_t} parakeet_jj = 0; parakeet_jj < parakeet_jlen; ++parakeet_jj) {{")
-      lines.append(
-        f"                parakeet_dqv += parakeet_sh_p[parakeet_jj * {s_pad} + parakeet_r] * parakeet_sh_b[parakeet_jj * {kv_fast_pad} + parakeet_gk];"
-      )
-      lines.append("              }")
       _emit_atomic_add(
         is_cuda,
         f"&{em.data(dq_buf)}[parakeet_qrow_flat * parakeet_K + parakeet_gk]",
-        "parakeet_dqv",
+        "parakeet_dq_reg[parakeet_u]",
         elt,
         lines,
         "              ",
@@ -4055,16 +4078,23 @@ def _generate_flash_monoid_bwd_matrix_unit(
   prelude: str,
   max_buffers: int | None,
 ) -> KernelPlan:
-  """Generate CUDA TF32 ``mma.sync`` FlashAttention backward kernel (32x32, 4 warps).
+  """Generate CUDA TF32 ``mma.sync`` FlashAttention backward kernel (bn=64, bm=32, 4 warps).
 
   Computes all five tile GEMMs (``S = K Q^T``, ``dP = V dO^T``, ``dV += P dO``,
-  ``dK += dS Q``, ``dQ += dS^T K``) on Tensor Cores. Keeps ``K, V`` hoisted in
-  shared memory and ``dK, dV`` in Tensor Core register fragments for ``K, D <= 64``,
-  with a tiled MMA fallback for larger head dimensions.
+  ``dK += dS Q``, ``dQ += dS^T K``) on Tensor Cores. Each of the 4 warps owns
+  a 16x32 stripe of ``P`` and ``dS`` in 16 registers (avoiding spills) and feeds
+  ``dV`` and ``dK`` directly via warp shuffles (zero ``sh_p`` SMEM), aliasing
+  ``sh_ds`` onto dead ``sh_do`` for ``dQ += dS^T K`` (52.2 KiB dynamic SMEM ->
+  3 blocks/SM on A100 while still cutting Q/dO loads and dQ atomics by 2x).
   """
-  bm, bn, threads = 32, 32, 128
+  bm, bn, threads = 32, 64, 128
   kd_stride = 68  # 16-byte aligned for float4 coalesced loads
-  s_stride = 33
+  s_stride = 33  # bank-conflict-free stride for transposed dS^T loads
+  k_elems = bn * kd_stride
+  v_elems = bn * kd_stride
+  q_elems = bm * kd_stride
+  do_elems = max(bm * kd_stride, bn * s_stride)
+  dynamic_smem_bytes = (k_elems + v_elems + q_elems + do_elems) * 4
   zero_lit = "0.0f"
 
   scalars = [v for v in free if not isinstance(v.type, BufType)]
@@ -4084,10 +4114,14 @@ def _generate_flash_monoid_bwd_matrix_unit(
   lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_r * {bn};")
   lines.append("  const int parakeet_sgid = (int)(parakeet_tid >> 5);")
   lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31);")
-  lines.append("  const int parakeet_wm = parakeet_sgid >> 1;")
-  lines.append("  const int parakeet_wn = parakeet_sgid & 1;")
+  lines.append("  const int parakeet_wm = parakeet_sgid;")
+  lines.append("  const int parakeet_dq_wm = parakeet_sgid >> 1;")
+  lines.append("  const int parakeet_dq_wn = parakeet_sgid & 1;")
   lines.append("  const int parakeet_grp = parakeet_lane >> 2;")
   lines.append("  const int parakeet_t4 = parakeet_lane & 3;")
+  lines.append("  const int parakeet_src_lo = (parakeet_grp << 2) | (parakeet_t4 >> 1);")
+  lines.append("  const int parakeet_src_hi = (parakeet_grp << 2) | 2 | (parakeet_t4 >> 1);")
+  lines.append("  const int parakeet_podd = parakeet_t4 & 1;")
   if plan.score_scale is not None:
     lines.append(f"  const float parakeet_scale = (float)({em.expr(plan.score_scale)});")
   if plan.mask_fill is not None:
@@ -4109,13 +4143,13 @@ def _generate_flash_monoid_bwd_matrix_unit(
   act_k = int(plan.aux_exprs["active_k"].value) if isinstance(plan.aux_exprs.get("active_k"), ir.Const) else 1
   act_v = int(plan.aux_exprs["active_v"].value) if isinstance(plan.aux_exprs.get("active_v"), ir.Const) else 1
 
-  lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_k[{bn * kd_stride}];")
-  lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_v[{bn * kd_stride}];")
-  lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_q[{bm * kd_stride}];")
-  lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_do[{bm * kd_stride}];")
+  lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+  lines.append("  float* parakeet_sh_k = parakeet_dyn_smem;")
+  lines.append(f"  float* parakeet_sh_v = parakeet_dyn_smem + {k_elems};")
+  lines.append(f"  float* parakeet_sh_q = parakeet_dyn_smem + {k_elems + v_elems};")
+  lines.append(f"  float* parakeet_sh_do = parakeet_dyn_smem + {k_elems + v_elems + q_elems};")
+  lines.append("  float* parakeet_sh_ds = parakeet_sh_do;")
   use_lse = isinstance(lse_buf, Var) and lse_off is not None
-  lines.append(f"  {sh_qual} float parakeet_sh_p[{bn * s_stride}];")
-  lines.append(f"  {sh_qual} float parakeet_sh_ds[{bn * s_stride}];")
   if use_lse:
     lines.append(f"  {sh_qual} float parakeet_sh_lse[{bm}];")
   else:
@@ -4126,11 +4160,10 @@ def _generate_flash_monoid_bwd_matrix_unit(
   has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
   if has_mask_buf:
     lines.append(f"  {sh_qual} unsigned char parakeet_sh_mask[{bn * bm}];")
-    lines.append(f"  {sh_qual} int parakeet_any_mask;")
 
   lines.append("  const bool parakeet_kv_hoisted = (parakeet_K <= 64 && parakeet_D <= 64);")
-  lines.append("  float parakeet_dk_frag[2][8] = {{0.0f}, {0.0f}};")
-  lines.append("  float parakeet_dv_frag[2][8] = {{0.0f}, {0.0f}};")
+  lines.append("  float parakeet_dk_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
+  lines.append("  float parakeet_dv_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
   lines.append("  if (parakeet_kv_hoisted) {")
   _emit_mm_stage_load_2d(
     em,
@@ -4181,13 +4214,189 @@ def _generate_flash_monoid_bwd_matrix_unit(
     (6, 8, 8),
     (7, 8, 9),
   )
+  tile_false_g, tile_true_g, origin_vars = _derive_mm_law5_guards(plan, bm, bn)
+
+  def _emit_dot_64(sh_a: str, sh_b: str, acc: str, lim_expr: str, ind: str) -> None:
+    lines.append(f"{ind}for (long long parakeet_tk = 0; parakeet_tk < {lim_expr}; parakeet_tk += 8) {{")
+    lines.append(f"{ind}  const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a0 = parakeet_f32_to_tf32({sh_a}[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a1 = parakeet_f32_to_tf32({sh_a}[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a2 = parakeet_f32_to_tf32({sh_a}[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a3 = parakeet_f32_to_tf32({sh_a}[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
+    )
+    lines.append(f"{ind}  #pragma unroll")
+    lines.append(f"{ind}  for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {{")
+    lines.append(f"{ind}    const int parakeet_bc = parakeet_rn * 16 + parakeet_grp;")
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b00 = parakeet_f32_to_tf32({sh_b}[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b01 = parakeet_f32_to_tf32({sh_b}[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b10 = parakeet_f32_to_tf32({sh_b}[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b11 = parakeet_f32_to_tf32({sh_b}[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
+    )
+    lines.append(
+      f"{ind}    parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3], "
+      f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
+      f"{acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3]);"
+    )
+    lines.append(
+      f"{ind}    parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7], "
+      f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
+      f"{acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7]);"
+    )
+    lines.append(f"{ind}  }}")
+    lines.append(f"{ind}}}")
+
+  def _emit_reg_mma_64(frag_a: str, sh_b: str, acc: str, ind: str) -> None:
+    lines.append(f"{ind}#pragma unroll")
+    lines.append(f"{ind}for (int parakeet_rk = 0; parakeet_rk < 2; ++parakeet_rk) {{")
+    for base_reg, k_off in ((0, 0), (4, 8)):
+      lines.append(f"{ind}  {{")
+      lines.append(f"{ind}    const int parakeet_ti = parakeet_rk * 16 + {k_off};")
+      lines.append(
+        f"{ind}    const float parakeet_lo0 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 0}], parakeet_src_lo);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_lo1 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 1}], parakeet_src_lo);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_lo2 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 2}], parakeet_src_lo);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_lo3 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 3}], parakeet_src_lo);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_hi0 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 0}], parakeet_src_hi);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_hi1 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 1}], parakeet_src_hi);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_hi2 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 2}], parakeet_src_hi);"
+      )
+      lines.append(
+        f"{ind}    const float parakeet_hi3 = parakeet_shfl_bcast({frag_a}[parakeet_rk][{base_reg + 3}], parakeet_src_hi);"
+      )
+      lines.append(
+        f"{ind}    const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_podd ? parakeet_lo1 : parakeet_lo0);"
+      )
+      lines.append(
+        f"{ind}    const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_podd ? parakeet_lo3 : parakeet_lo2);"
+      )
+      lines.append(
+        f"{ind}    const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_podd ? parakeet_hi1 : parakeet_hi0);"
+      )
+      lines.append(
+        f"{ind}    const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_podd ? parakeet_hi3 : parakeet_hi2);"
+      )
+      lines.append(f"{ind}    #pragma unroll")
+      lines.append(f"{ind}    for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {{")
+      lines.append(f"{ind}      const int parakeet_bc = parakeet_rn * 16 + parakeet_grp;")
+      lines.append(
+        f"{ind}      const unsigned int parakeet_b00 = parakeet_f32_to_tf32({sh_b}[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_bc]);"
+      )
+      lines.append(
+        f"{ind}      const unsigned int parakeet_b01 = parakeet_f32_to_tf32({sh_b}[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_bc]);"
+      )
+      lines.append(
+        f"{ind}      const unsigned int parakeet_b10 = parakeet_f32_to_tf32({sh_b}[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_bc + 8]);"
+      )
+      lines.append(
+        f"{ind}      const unsigned int parakeet_b11 = parakeet_f32_to_tf32({sh_b}[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_bc + 8]);"
+      )
+      lines.append(
+        f"{ind}      parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3], "
+        f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
+        f"{acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3]);"
+      )
+      lines.append(
+        f"{ind}      parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7], "
+        f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
+        f"{acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7]);"
+      )
+      lines.append(f"{ind}    }}")
+      lines.append(f"{ind}  }}")
+    lines.append(f"{ind}}}")
+
+  def _emit_store_ds_to_smem(ind: str) -> None:
+    lines.append(f"{ind}#pragma unroll")
+    lines.append(f"{ind}for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {{")
+    for reg_i, r_off, c_off in frag_coords:
+      lines.append(
+        f"{ind}  parakeet_sh_ds[(parakeet_wm * 16 + parakeet_grp + {r_off}) * {s_stride} + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off}] = parakeet_dp_frag[parakeet_rn][{reg_i}];"
+      )
+    lines.append(f"{ind}}}")
+
+  def _emit_dq_mma_64(acc: str, ind: str) -> None:
+    lines.append(f"{ind}#pragma unroll")
+    lines.append(f"{ind}for (int parakeet_tj = 0; parakeet_tj < 64; parakeet_tj += 8) {{")
+    lines.append(f"{ind}  const int parakeet_ai = parakeet_dq_wm * 16 + parakeet_grp;")
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai + 8]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai]);"
+    )
+    lines.append(
+      f"{ind}  const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai + 8]);"
+    )
+    lines.append(f"{ind}  #pragma unroll")
+    lines.append(f"{ind}  for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {{")
+    lines.append(f"{ind}    const int parakeet_kc = parakeet_dq_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc + 8]);"
+    )
+    lines.append(
+      f"{ind}    const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc + 8]);"
+    )
+    lines.append(
+      f"{ind}    parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3], "
+      f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
+      f"{acc}[parakeet_rn][0], {acc}[parakeet_rn][1], {acc}[parakeet_rn][2], {acc}[parakeet_rn][3]);"
+    )
+    lines.append(
+      f"{ind}    parakeet_mma_m16n8k8_tf32({acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7], "
+      f"parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
+      f"{acc}[parakeet_rn][4], {acc}[parakeet_rn][5], {acc}[parakeet_rn][6], {acc}[parakeet_rn][7]);"
+    )
+    lines.append(f"{ind}  }}")
+    lines.append(f"{ind}}}")
 
   lines.append(f"  for ({idx_t} parakeet_i0 = 0; parakeet_i0 < parakeet_M; parakeet_i0 += {bm}) {{")
-  if plan.tile_false_guard is not None and plan.tile_origin_vars is not None and is_neg_inf_fill:
-    i0_v, j0_v = plan.tile_origin_vars
+  if tile_false_g is not None and origin_vars is not None and is_neg_inf_fill:
+    i0_v, j0_v = origin_vars
     lines.append(f"    const {idx_t} {i0_v.name} = parakeet_i0;")
     lines.append(f"    const {idx_t} {j0_v.name} = parakeet_j0;")
-    lines.append(f"    if ({em.expr(plan.tile_false_guard)}) continue;")
+    lines.append(f"    if ({em.expr(tile_false_g)}) continue;")
+  if tile_true_g is not None and origin_vars is not None:
+    i0_v, j0_v = origin_vars
+    if tile_false_g is None or not is_neg_inf_fill:
+      lines.append(f"    const {idx_t} {i0_v.name} = parakeet_i0;")
+      lines.append(f"    const {idx_t} {j0_v.name} = parakeet_j0;")
+    lines.append(f"    const bool parakeet_tile_all_true = ({em.expr(tile_true_g)});")
+  else:
+    lines.append("    const bool parakeet_tile_all_true = false;")
 
   lines.append(f"    if (parakeet_tid < {bm}) {{")
   lines.append(f"      const {idx_t} parakeet_qi = parakeet_i0 + parakeet_tid;")
@@ -4221,12 +4430,10 @@ def _generate_flash_monoid_bwd_matrix_unit(
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
-    # Coalesced mask load: adjacent lanes read adjacent columns mj = ml & 31, storing
-    # into sh_mask[mj * 32 + mi] for O(1) lookup, and reduce with parakeet_syncthreads_or.
     lines.append("    int parakeet_local_any = 0;")
     lines.append(f"    for ({idx_t} parakeet_ml = parakeet_tid; parakeet_ml < {bn * bm}; parakeet_ml += {threads}) {{")
-    lines.append("      const long long parakeet_mi = parakeet_ml >> 5;")
-    lines.append("      const long long parakeet_mj = parakeet_ml & 31;")
+    lines.append("      const long long parakeet_mi = parakeet_ml >> 6;")
+    lines.append("      const long long parakeet_mj = parakeet_ml & 63;")
     lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_mi;")
     lines.append(f"      const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_mj;")
     lines.append("      unsigned char parakeet_mv = 0;")
@@ -4249,11 +4456,12 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines.append("    }")
   else:
     lines.append(f"    {barrier}")
-    if plan.tile_false_guard is not None and plan.tile_origin_vars is not None and not is_neg_inf_fill:
-      i0_v, j0_v = plan.tile_origin_vars
-      lines.append(f"    const {idx_t} {i0_v.name} = parakeet_i0;")
-      lines.append(f"    const {idx_t} {j0_v.name} = parakeet_j0;")
-      lines.append(f"    if ({em.expr(plan.tile_false_guard)}) {{")
+    if tile_false_g is not None and origin_vars is not None and not is_neg_inf_fill:
+      i0_v, j0_v = origin_vars
+      if tile_true_g is None:
+        lines.append(f"    const {idx_t} {i0_v.name} = parakeet_i0;")
+        lines.append(f"    const {idx_t} {j0_v.name} = parakeet_j0;")
+      lines.append(f"    if ({em.expr(tile_false_g)}) {{")
       lines.append("      int parakeet_can_skip = 1;")
       lines.append(f"      for ({idx_t} parakeet_qi = 0; parakeet_qi < {bm}; ++parakeet_qi) {{")
       lines.append(
@@ -4264,8 +4472,8 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append("    }")
 
   # 1. Recompute S[j, i] = K[j] . Q[i] and dP[j, i] = V[j] . dO[i] on TF32 Tensor Cores
-  lines.append("    float parakeet_s_frag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};")
-  lines.append("    float parakeet_dp_frag[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};")
+  lines.append("    float parakeet_s_frag[2][8] = {{0.0f}, {0.0f}};")
+  lines.append("    float parakeet_dp_frag[2][8] = {{0.0f}, {0.0f}};")
   lines.append("    if (parakeet_kv_hoisted) {")
   _emit_mm_stage_load_2d(
     em,
@@ -4302,78 +4510,8 @@ def _generate_flash_monoid_bwd_matrix_unit(
     is_cuda=True,
   )
   lines.append(f"      {barrier}")
-  lines.append("      for (long long parakeet_tk = 0; parakeet_tk < parakeet_K; parakeet_tk += 8) {")
-  lines.append("        const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-  lines.append("        const int parakeet_bc = parakeet_wn * 16 + parakeet_grp;")
-  lines.append(
-    f"        const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_k[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_k[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_q[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_q[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    "        parakeet_mma_m16n8k8_tf32(parakeet_s_frag[0], parakeet_s_frag[1], parakeet_s_frag[2], parakeet_s_frag[3], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_s_frag[0], parakeet_s_frag[1], parakeet_s_frag[2], parakeet_s_frag[3]);"
-  )
-  lines.append(
-    "        parakeet_mma_m16n8k8_tf32(parakeet_s_frag[4], parakeet_s_frag[5], parakeet_s_frag[6], parakeet_s_frag[7], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_s_frag[4], parakeet_s_frag[5], parakeet_s_frag[6], parakeet_s_frag[7]);"
-  )
-  lines.append("      }")
-  lines.append("      for (long long parakeet_td = 0; parakeet_td < parakeet_D; parakeet_td += 8) {")
-  lines.append("        const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-  lines.append("        const int parakeet_bc = parakeet_wn * 16 + parakeet_grp;")
-  lines.append(
-    f"        const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_v[parakeet_ar * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_v[(parakeet_ar + 8) * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_v[parakeet_ar * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_v[(parakeet_ar + 8) * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_do[parakeet_bc * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_do[parakeet_bc * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_bc + 8) * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"        const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_bc + 8) * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    "        parakeet_mma_m16n8k8_tf32(parakeet_dp_frag[0], parakeet_dp_frag[1], parakeet_dp_frag[2], parakeet_dp_frag[3], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_dp_frag[0], parakeet_dp_frag[1], parakeet_dp_frag[2], parakeet_dp_frag[3]);"
-  )
-  lines.append(
-    "        parakeet_mma_m16n8k8_tf32(parakeet_dp_frag[4], parakeet_dp_frag[5], parakeet_dp_frag[6], parakeet_dp_frag[7], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_dp_frag[4], parakeet_dp_frag[5], parakeet_dp_frag[6], parakeet_dp_frag[7]);"
-  )
-  lines.append("      }")
+  _emit_dot_64("parakeet_sh_k", "parakeet_sh_q", "parakeet_s_frag", "parakeet_K", "      ")
+  _emit_dot_64("parakeet_sh_v", "parakeet_sh_do", "parakeet_dp_frag", "parakeet_D", "      ")
   lines.append("    } else {")
   lines.append("      for (long long parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += 64) {")
   _emit_mm_stage_load_2d(
@@ -4412,42 +4550,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
   )
   lines.append(f"        {barrier}")
   lines.append("        const long long parakeet_klen = parakeet_K - parakeet_k0 < 64 ? parakeet_K - parakeet_k0 : 64;")
-  lines.append("        for (long long parakeet_tk = 0; parakeet_tk < parakeet_klen; parakeet_tk += 8) {")
-  lines.append("          const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-  lines.append("          const int parakeet_bc = parakeet_wn * 16 + parakeet_grp;")
-  lines.append(
-    f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_k[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_k[parakeet_ar * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_ar + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_q[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_q[parakeet_bc * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_bc + 8) * {kd_stride} + parakeet_tk + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    "          parakeet_mma_m16n8k8_tf32(parakeet_s_frag[0], parakeet_s_frag[1], parakeet_s_frag[2], parakeet_s_frag[3], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_s_frag[0], parakeet_s_frag[1], parakeet_s_frag[2], parakeet_s_frag[3]);"
-  )
-  lines.append(
-    "          parakeet_mma_m16n8k8_tf32(parakeet_s_frag[4], parakeet_s_frag[5], parakeet_s_frag[6], parakeet_s_frag[7], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_s_frag[4], parakeet_s_frag[5], parakeet_s_frag[6], parakeet_s_frag[7]);"
-  )
-  lines.append("        }")
+  _emit_dot_64("parakeet_sh_k", "parakeet_sh_q", "parakeet_s_frag", "parakeet_klen", "        ")
   lines.append(f"        {barrier}")
   lines.append("      }")
   lines.append("      for (long long parakeet_d0 = 0; parakeet_d0 < parakeet_D; parakeet_d0 += 64) {")
@@ -4487,228 +4590,79 @@ def _generate_flash_monoid_bwd_matrix_unit(
   )
   lines.append(f"        {barrier}")
   lines.append("        const long long parakeet_dlen = parakeet_D - parakeet_d0 < 64 ? parakeet_D - parakeet_d0 : 64;")
-  lines.append("        for (long long parakeet_td = 0; parakeet_td < parakeet_dlen; parakeet_td += 8) {")
-  lines.append("          const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-  lines.append("          const int parakeet_bc = parakeet_wn * 16 + parakeet_grp;")
-  lines.append(
-    f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_v[parakeet_ar * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_v[(parakeet_ar + 8) * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_v[parakeet_ar * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_v[(parakeet_ar + 8) * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_do[parakeet_bc * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_do[parakeet_bc * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_bc + 8) * {kd_stride} + parakeet_td + parakeet_t4]);"
-  )
-  lines.append(
-    f"          const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_bc + 8) * {kd_stride} + parakeet_td + parakeet_t4 + 4]);"
-  )
-  lines.append(
-    "          parakeet_mma_m16n8k8_tf32(parakeet_dp_frag[0], parakeet_dp_frag[1], parakeet_dp_frag[2], parakeet_dp_frag[3], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_dp_frag[0], parakeet_dp_frag[1], parakeet_dp_frag[2], parakeet_dp_frag[3]);"
-  )
-  lines.append(
-    "          parakeet_mma_m16n8k8_tf32(parakeet_dp_frag[4], parakeet_dp_frag[5], parakeet_dp_frag[6], parakeet_dp_frag[7], "
-    "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_dp_frag[4], parakeet_dp_frag[5], parakeet_dp_frag[6], parakeet_dp_frag[7]);"
-  )
-  lines.append("        }")
+  _emit_dot_64("parakeet_sh_v", "parakeet_sh_do", "parakeet_dp_frag", "parakeet_dlen", "        ")
   lines.append(f"        {barrier}")
   lines.append("      }")
   lines.append("    }")
 
-  # 2. Compute P[j, i] and dS[j, i] directly from matching register fragments -> parakeet_sh_p, parakeet_sh_ds
+  # 2. Convert S -> P and dP -> dS in-place in registers (zero SMEM roundtrip for P, zero barrier!)
+  lines.append("    #pragma unroll")
+  lines.append("    for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
   for reg_i, r_off, c_off in frag_coords:
-    lines.append("    {")
-    lines.append(f"      const int parakeet_lj = parakeet_wm * 16 + parakeet_grp + {r_off};")
-    lines.append(f"      const int parakeet_li = parakeet_wn * 16 + parakeet_t4 * 2 + {c_off};")
-    lines.append(f"      const {idx_t} parakeet_gj = parakeet_j0 + parakeet_lj;")
-    lines.append(f"      const {idx_t} parakeet_gi = parakeet_i0 + parakeet_li;")
-    lines.append("      float parakeet_pv = 0.0f;")
-    lines.append("      float parakeet_dsv = 0.0f;")
-    lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_N) {")
-    lines.append(f"        float parakeet_sv = parakeet_s_frag[{reg_i}];")
+    lines.append("      {")
+    lines.append(f"        const int parakeet_lj = parakeet_wm * 16 + parakeet_grp + {r_off};")
+    lines.append(f"        const int parakeet_li = parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};")
+    lines.append(f"        const {idx_t} parakeet_gj = parakeet_j0 + parakeet_lj;")
+    lines.append(f"        const {idx_t} parakeet_gi = parakeet_i0 + parakeet_li;")
+    lines.append("        float parakeet_pv = 0.0f;")
+    lines.append("        float parakeet_dsv = 0.0f;")
+    lines.append("        if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_N) {")
+    lines.append(f"          float parakeet_sv = parakeet_s_frag[parakeet_rn][{reg_i}];")
     if plan.score_scale is not None:
-      lines.append("        parakeet_sv *= parakeet_scale;")
-    lines.append("        bool parakeet_keep = true;")
+      lines.append("          parakeet_sv *= parakeet_scale;")
+    lines.append("          bool parakeet_keep = true;")
     if has_mask_buf:
-      lines.append("        parakeet_keep = (parakeet_sh_mask[parakeet_lj * 32 + parakeet_li] != 0);")
-      lines.append("        if (!parakeet_keep) parakeet_sv = parakeet_mfill;")
+      lines.append("          parakeet_keep = (parakeet_sh_mask[parakeet_lj * 32 + parakeet_li] != 0);")
+      lines.append("          if (!parakeet_keep) parakeet_sv = parakeet_mfill;")
     elif has_mask_cond:
       assert plan.mask_index_vars is not None and plan.mask_cond is not None
       mi_v, mj_v = plan.mask_index_vars
-      lines.append(f"        const {idx_t} {mi_v.name} = parakeet_gi;")
-      lines.append(f"        const {idx_t} {mj_v.name} = parakeet_gj;")
-      lines.append(f"        parakeet_keep = ({em.expr(plan.mask_cond)});")
-      lines.append("        if (!parakeet_keep) parakeet_sv = parakeet_mfill;")
+      lines.append("          if (!parakeet_tile_all_true) {")
+      lines.append(f"            const {idx_t} {mi_v.name} = parakeet_gi;")
+      lines.append(f"            const {idx_t} {mj_v.name} = parakeet_gj;")
+      lines.append(f"            parakeet_keep = ({em.expr(plan.mask_cond)});")
+      lines.append("            if (!parakeet_keep) parakeet_sv = parakeet_mfill;")
+      lines.append("          }")
     if use_lse:
       p_expr_s = "parakeet_exp2_approx_f32((parakeet_sv - parakeet_sh_lse[parakeet_li]) * 1.4426950408889634f)"
     else:
       p_expr_s = "(parakeet_exp2_approx_f32((parakeet_sv - parakeet_sh_m[parakeet_li]) * 1.4426950408889634f) / parakeet_sh_l[parakeet_li])"
     if is_neg_inf_fill:
-      lines.append(f"        parakeet_pv = parakeet_keep ? {p_expr_s} : 0.0f;")
+      lines.append(f"          parakeet_pv = parakeet_keep ? {p_expr_s} : 0.0f;")
     else:
-      lines.append(f"        parakeet_pv = {p_expr_s};")
-    lines.append("        if (parakeet_keep) {")
-    lines.append(f"          parakeet_dsv = parakeet_pv * (parakeet_dp_frag[{reg_i}] - parakeet_sh_d[parakeet_li]);")
+      lines.append(f"          parakeet_pv = {p_expr_s};")
+    lines.append("          if (parakeet_keep) {")
+    lines.append(
+      f"            parakeet_dsv = parakeet_pv * (parakeet_dp_frag[parakeet_rn][{reg_i}] - parakeet_sh_d[parakeet_li]);"
+    )
     if plan.score_scale is not None:
-      lines.append("          parakeet_dsv *= parakeet_scale;")
+      lines.append("            parakeet_dsv *= parakeet_scale;")
+    lines.append("          }")
     lines.append("        }")
+    lines.append(f"        parakeet_s_frag[parakeet_rn][{reg_i}] = parakeet_pv;")
+    lines.append(f"        parakeet_dp_frag[parakeet_rn][{reg_i}] = parakeet_dsv;")
     lines.append("      }")
-    lines.append(f"      parakeet_sh_p[parakeet_lj * {s_stride} + parakeet_li] = parakeet_pv;")
-    lines.append(f"      parakeet_sh_ds[parakeet_lj * {s_stride} + parakeet_li] = parakeet_dsv;")
-    lines.append("    }")
-  lines.append(f"    {barrier}")
+  lines.append("    }")
 
-  # 3. Accumulate dV, dK, and dQ on TF32 Tensor Cores!
+  # 3. Accumulate dV, dK (register-direct via warp shuffles!) and dQ (via aliased sh_ds) on TF32 Tensor Cores
   lines.append("    if (parakeet_kv_hoisted) {")
   if act_v:
-    lines.append("      #pragma unroll")
-    lines.append("      for (int parakeet_ti = 0; parakeet_ti < 32; parakeet_ti += 8) {")
-    lines.append("        const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-    lines.append(
-      f"        const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_p[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_p[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_p[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_p[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append("        #pragma unroll")
-    lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-    lines.append("          const int parakeet_dc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-    lines.append(
-      f"          const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_dc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_dc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_dc + 8]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_dc + 8]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dv_frag[parakeet_rn][0], parakeet_dv_frag[parakeet_rn][1], parakeet_dv_frag[parakeet_rn][2], parakeet_dv_frag[parakeet_rn][3], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
-      "parakeet_dv_frag[parakeet_rn][0], parakeet_dv_frag[parakeet_rn][1], parakeet_dv_frag[parakeet_rn][2], parakeet_dv_frag[parakeet_rn][3]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dv_frag[parakeet_rn][4], parakeet_dv_frag[parakeet_rn][5], parakeet_dv_frag[parakeet_rn][6], parakeet_dv_frag[parakeet_rn][7], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
-      "parakeet_dv_frag[parakeet_rn][4], parakeet_dv_frag[parakeet_rn][5], parakeet_dv_frag[parakeet_rn][6], parakeet_dv_frag[parakeet_rn][7]);"
-    )
-    lines.append("        }")
-    lines.append("      }")
+    _emit_reg_mma_64("parakeet_s_frag", "parakeet_sh_do", "parakeet_dv_frag", "      ")
   if act_k:
-    lines.append("      #pragma unroll")
-    lines.append("      for (int parakeet_ti = 0; parakeet_ti < 32; parakeet_ti += 8) {")
-    lines.append("        const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-    lines.append(
-      f"        const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_ds[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_ds[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append("        #pragma unroll")
-    lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-    lines.append("          const int parakeet_kc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-    lines.append(
-      f"          const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_kc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_kc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_kc + 8]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_kc + 8]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dk_frag[parakeet_rn][0], parakeet_dk_frag[parakeet_rn][1], parakeet_dk_frag[parakeet_rn][2], parakeet_dk_frag[parakeet_rn][3], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
-      "parakeet_dk_frag[parakeet_rn][0], parakeet_dk_frag[parakeet_rn][1], parakeet_dk_frag[parakeet_rn][2], parakeet_dk_frag[parakeet_rn][3]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dk_frag[parakeet_rn][4], parakeet_dk_frag[parakeet_rn][5], parakeet_dk_frag[parakeet_rn][6], parakeet_dk_frag[parakeet_rn][7], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
-      "parakeet_dk_frag[parakeet_rn][4], parakeet_dk_frag[parakeet_rn][5], parakeet_dk_frag[parakeet_rn][6], parakeet_dk_frag[parakeet_rn][7]);"
-    )
-    lines.append("        }")
-    lines.append("      }")
+    _emit_reg_mma_64("parakeet_dp_frag", "parakeet_sh_q", "parakeet_dk_frag", "      ")
   if act_q:
+    lines.append(f"      {barrier}")
+    _emit_store_ds_to_smem("      ")
+    lines.append(f"      {barrier}")
     lines.append("      float parakeet_dq_frag[2][8] = {{0.0f}, {0.0f}};")
-    lines.append("      #pragma unroll")
-    lines.append("      for (int parakeet_tj = 0; parakeet_tj < 32; parakeet_tj += 8) {")
-    lines.append("        const int parakeet_ai = parakeet_wm * 16 + parakeet_grp;")
-    lines.append(
-      f"        const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai + 8]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai]);"
-    )
-    lines.append(
-      f"        const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai + 8]);"
-    )
-    lines.append("        #pragma unroll")
-    lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-    lines.append("          const int parakeet_kc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-    lines.append(
-      f"          const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc + 8]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc + 8]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dq_frag[parakeet_rn][0], parakeet_dq_frag[parakeet_rn][1], parakeet_dq_frag[parakeet_rn][2], parakeet_dq_frag[parakeet_rn][3], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
-      "parakeet_dq_frag[parakeet_rn][0], parakeet_dq_frag[parakeet_rn][1], parakeet_dq_frag[parakeet_rn][2], parakeet_dq_frag[parakeet_rn][3]);"
-    )
-    lines.append(
-      "          parakeet_mma_m16n8k8_tf32(parakeet_dq_frag[parakeet_rn][4], parakeet_dq_frag[parakeet_rn][5], parakeet_dq_frag[parakeet_rn][6], parakeet_dq_frag[parakeet_rn][7], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
-      "parakeet_dq_frag[parakeet_rn][4], parakeet_dq_frag[parakeet_rn][5], parakeet_dq_frag[parakeet_rn][6], parakeet_dq_frag[parakeet_rn][7]);"
-    )
-    lines.append("        }")
-    lines.append("      }")
+    _emit_dq_mma_64("parakeet_dq_frag", "      ")
     lines.append("      #pragma unroll")
     lines.append("      for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
     for reg_i, r_off, c_off in frag_coords:
       lines.append("        {")
-      lines.append(f"          const {idx_t} parakeet_qi = parakeet_i0 + parakeet_wm * 16 + parakeet_grp + {r_off};")
+      lines.append(f"          const {idx_t} parakeet_qi = parakeet_i0 + parakeet_dq_wm * 16 + parakeet_grp + {r_off};")
       lines.append(
-        f"          const {idx_t} parakeet_gk = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
+        f"          const {idx_t} parakeet_gk = parakeet_dq_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
       )
       lines.append("          if (parakeet_qi < parakeet_M && parakeet_gk < parakeet_K) {")
       lines.append(
@@ -4719,7 +4673,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines.append("      }")
   lines.append(f"      {barrier}")
   lines.append("    } else {")
-  # Tiled MMA fallback for K > 64 or D > 64
+  # Tiled MMA fallback for K > 64 or D > 64 (still register-direct for dV & dK!)
   if act_v:
     lines.append("      for (long long parakeet_d0 = 0; parakeet_d0 < parakeet_D; parakeet_d0 += 64) {")
     _emit_mm_stage_load_2d(
@@ -4740,54 +4694,15 @@ def _generate_flash_monoid_bwd_matrix_unit(
       is_cuda=True,
     )
     lines.append(f"        {barrier}")
-    lines.append("        float parakeet_dvt[2][8] = {{0.0f}, {0.0f}};")
+    lines.append("        float parakeet_dvt[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
+    _emit_reg_mma_64("parakeet_s_frag", "parakeet_sh_do", "parakeet_dvt", "        ")
     lines.append("        #pragma unroll")
-    lines.append("        for (int parakeet_ti = 0; parakeet_ti < 32; parakeet_ti += 8) {")
-    lines.append("          const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-    lines.append(
-      f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_p[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_p[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_p[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_p[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-    )
-    lines.append("          #pragma unroll")
-    lines.append("          for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-    lines.append("            const int parakeet_dc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-    lines.append(
-      f"            const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_dc]);"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_dc]);"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_dc + 8]);"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_do[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_dc + 8]);"
-    )
-    lines.append(
-      "            parakeet_mma_m16n8k8_tf32(parakeet_dvt[parakeet_rn][0], parakeet_dvt[parakeet_rn][1], parakeet_dvt[parakeet_rn][2], parakeet_dvt[parakeet_rn][3], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_dvt[parakeet_rn][0], parakeet_dvt[parakeet_rn][1], parakeet_dvt[parakeet_rn][2], parakeet_dvt[parakeet_rn][3]);"
-    )
-    lines.append(
-      "            parakeet_mma_m16n8k8_tf32(parakeet_dvt[parakeet_rn][4], parakeet_dvt[parakeet_rn][5], parakeet_dvt[parakeet_rn][6], parakeet_dvt[parakeet_rn][7], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_dvt[parakeet_rn][4], parakeet_dvt[parakeet_rn][5], parakeet_dvt[parakeet_rn][6], parakeet_dvt[parakeet_rn][7]);"
-    )
-    lines.append("          }")
-    lines.append("        }")
-    lines.append("        #pragma unroll")
-    lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
+    lines.append("        for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
     for reg_i, r_off, c_off in frag_coords:
       lines.append("          {")
       lines.append(f"            const {idx_t} parakeet_gj = parakeet_j0 + parakeet_wm * 16 + parakeet_grp + {r_off};")
       lines.append(
-        f"            const {idx_t} parakeet_gd = parakeet_d0 + parakeet_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
+        f"            const {idx_t} parakeet_gd = parakeet_d0 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
       )
       lines.append("            if (parakeet_gj < parakeet_N && parakeet_gd < parakeet_D) {")
       lines.append(
@@ -4798,6 +4713,9 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines.append("        }")
     lines.append(f"        {barrier}")
     lines.append("      }")
+  if act_q:
+    _emit_store_ds_to_smem("      ")
+    lines.append(f"      {barrier}")
   if act_k or act_q:
     lines.append("      for (long long parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += 64) {")
     if act_k:
@@ -4838,56 +4756,17 @@ def _generate_flash_monoid_bwd_matrix_unit(
       )
     lines.append(f"        {barrier}")
     if act_k:
-      lines.append("        float parakeet_dkt[2][8] = {{0.0f}, {0.0f}};")
+      lines.append("        float parakeet_dkt[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
+      _emit_reg_mma_64("parakeet_dp_frag", "parakeet_sh_q", "parakeet_dkt", "        ")
       lines.append("        #pragma unroll")
-      lines.append("        for (int parakeet_ti = 0; parakeet_ti < 32; parakeet_ti += 8) {")
-      lines.append("          const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-      lines.append(
-        f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_ds[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_ds[parakeet_ar * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_ar + 8) * {s_stride} + parakeet_ti + parakeet_t4 + 4]);"
-      )
-      lines.append("          #pragma unroll")
-      lines.append("          for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-      lines.append("            const int parakeet_kc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-      lines.append(
-        f"            const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_kc]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_kc]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4) * {kd_stride} + parakeet_kc + 8]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_q[(parakeet_ti + parakeet_t4 + 4) * {kd_stride} + parakeet_kc + 8]);"
-      )
-      lines.append(
-        "            parakeet_mma_m16n8k8_tf32(parakeet_dkt[parakeet_rn][0], parakeet_dkt[parakeet_rn][1], parakeet_dkt[parakeet_rn][2], parakeet_dkt[parakeet_rn][3], "
-        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_dkt[parakeet_rn][0], parakeet_dkt[parakeet_rn][1], parakeet_dkt[parakeet_rn][2], parakeet_dkt[parakeet_rn][3]);"
-      )
-      lines.append(
-        "            parakeet_mma_m16n8k8_tf32(parakeet_dkt[parakeet_rn][4], parakeet_dkt[parakeet_rn][5], parakeet_dkt[parakeet_rn][6], parakeet_dkt[parakeet_rn][7], "
-        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_dkt[parakeet_rn][4], parakeet_dkt[parakeet_rn][5], parakeet_dkt[parakeet_rn][6], parakeet_dkt[parakeet_rn][7]);"
-      )
-      lines.append("          }")
-      lines.append("        }")
-      lines.append("        #pragma unroll")
-      lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
+      lines.append("        for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
       for reg_i, r_off, c_off in frag_coords:
         lines.append("          {")
         lines.append(
           f"            const {idx_t} parakeet_gj = parakeet_j0 + parakeet_wm * 16 + parakeet_grp + {r_off};"
         )
         lines.append(
-          f"            const {idx_t} parakeet_gk = parakeet_k0 + parakeet_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
+          f"            const {idx_t} parakeet_gk = parakeet_k0 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
         )
         lines.append("            if (parakeet_gj < parakeet_N && parakeet_gk < parakeet_K) {")
         lines.append(
@@ -4898,55 +4777,16 @@ def _generate_flash_monoid_bwd_matrix_unit(
       lines.append("        }")
     if act_q:
       lines.append("        float parakeet_dqt[2][8] = {{0.0f}, {0.0f}};")
-      lines.append("        #pragma unroll")
-      lines.append("        for (int parakeet_tj = 0; parakeet_tj < 32; parakeet_tj += 8) {")
-      lines.append("          const int parakeet_ai = parakeet_wm * 16 + parakeet_grp;")
-      lines.append(
-        f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4) * {s_stride} + parakeet_ai + 8]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai]);"
-      )
-      lines.append(
-        f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32(parakeet_sh_ds[(parakeet_tj + parakeet_t4 + 4) * {s_stride} + parakeet_ai + 8]);"
-      )
-      lines.append("          #pragma unroll")
-      lines.append("          for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
-      lines.append("            const int parakeet_kc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_grp;")
-      lines.append(
-        f"            const unsigned int parakeet_b00 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b01 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b10 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4) * {kd_stride} + parakeet_kc + 8]);"
-      )
-      lines.append(
-        f"            const unsigned int parakeet_b11 = parakeet_f32_to_tf32(parakeet_sh_k[(parakeet_tj + parakeet_t4 + 4) * {kd_stride} + parakeet_kc + 8]);"
-      )
-      lines.append(
-        "            parakeet_mma_m16n8k8_tf32(parakeet_dqt[parakeet_rn][0], parakeet_dqt[parakeet_rn][1], parakeet_dqt[parakeet_rn][2], parakeet_dqt[parakeet_rn][3], "
-        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, parakeet_dqt[parakeet_rn][0], parakeet_dqt[parakeet_rn][1], parakeet_dqt[parakeet_rn][2], parakeet_dqt[parakeet_rn][3]);"
-      )
-      lines.append(
-        "            parakeet_mma_m16n8k8_tf32(parakeet_dqt[parakeet_rn][4], parakeet_dqt[parakeet_rn][5], parakeet_dqt[parakeet_rn][6], parakeet_dqt[parakeet_rn][7], "
-        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, parakeet_dqt[parakeet_rn][4], parakeet_dqt[parakeet_rn][5], parakeet_dqt[parakeet_rn][6], parakeet_dqt[parakeet_rn][7]);"
-      )
-      lines.append("          }")
-      lines.append("        }")
+      _emit_dq_mma_64("parakeet_dqt", "        ")
       lines.append("        #pragma unroll")
       lines.append("        for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
       for reg_i, r_off, c_off in frag_coords:
         lines.append("          {")
         lines.append(
-          f"            const {idx_t} parakeet_qi = parakeet_i0 + parakeet_wm * 16 + parakeet_grp + {r_off};"
+          f"            const {idx_t} parakeet_qi = parakeet_i0 + parakeet_dq_wm * 16 + parakeet_grp + {r_off};"
         )
         lines.append(
-          f"            const {idx_t} parakeet_gk = parakeet_k0 + parakeet_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
+          f"            const {idx_t} parakeet_gk = parakeet_k0 + parakeet_dq_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
         )
         lines.append("            if (parakeet_qi < parakeet_M && parakeet_gk < parakeet_K) {")
         lines.append(
@@ -4963,13 +4803,11 @@ def _generate_flash_monoid_bwd_matrix_unit(
   # Store hoisted register-accumulated dK and dV once to HBM (zero atomics!)
   lines.append("  if (parakeet_kv_hoisted) {")
   lines.append("    #pragma unroll")
-  lines.append("    for (int parakeet_rn = 0; parakeet_rn < 2; ++parakeet_rn) {")
+  lines.append("    for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
   for reg_i, r_off, c_off in frag_coords:
     lines.append("      {")
     lines.append(f"        const {idx_t} parakeet_gj = parakeet_j0 + parakeet_wm * 16 + parakeet_grp + {r_off};")
-    lines.append(
-      f"        const {idx_t} parakeet_gc = parakeet_wn * 32 + parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};"
-    )
+    lines.append(f"        const {idx_t} parakeet_gc = parakeet_rn * 16 + parakeet_t4 * 2 + {c_off};")
     if act_k:
       lines.append("        if (parakeet_gj < parakeet_N && parakeet_gc < parakeet_K) {")
       lines.append(
@@ -5005,6 +4843,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
         "tm": 1,
         "tn": 1,
         "threads": threads,
+        "dynamic_smem_bytes": dynamic_smem_bytes,
         "matrix_unit": "wmma",
         "shape": shape_meta,
       }

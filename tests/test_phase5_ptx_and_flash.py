@@ -115,8 +115,12 @@ def test_ptx_hardware_tanh_grid_stride_and_ro_cse():
         ptx = emit_ptx_kernel(p, arch="sm_80")
         assert ptx is not None
         verify_ptx(ptx)
-        # 4 input arrays (w, m, v, g) must each be loaded at most once via ld.global.nc after basic-block CSE
-        assert ptx.count("ld.global.nc.f32") == 4, f"expected 4 cached RO loads, got {ptx.count('ld.global.nc.f32')}"
+        # 4 input arrays (w, m, v, g) must each be loaded once via ld.global.nc.v4.f32 in the vectorized path
+        # (and at most once per scalar tail / unaligned fallback), with zero uncached ld.global.f32.
+        assert ptx.count("ld.global.nc.v4.f32") == 4, (
+          f"expected 4 cached v4 RO loads, got {ptx.count('ld.global.nc.v4.f32')}"
+        )
+        assert ptx.count("st.global.v4.f32") == 3
         assert ptx.count("ld.global.f32") == 0
       w_out, m_out, v_out = _adam_like_multi_out(w, m, v, g, np.float32(1e-3), np.float32(0.9), np.float32(0.99))
       m_ref = np.float32(0.9) * m + np.float32(0.1) * g
