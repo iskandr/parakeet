@@ -380,6 +380,7 @@ class Specialization:
       "_U64": _U64,
       "_ValueError": ValueError,
       "_type": type,
+      "_isinstance": isinstance,
       "_int": int,
       "_float": float,
     }
@@ -421,7 +422,7 @@ class Specialization:
         arr_names.append(an)
         da_names.append(dn)
         writes_lit = "True" if param.writes else "False"
-        lines.append(f"  if _type({lv}) is _DeviceArray:")
+        lines.append(f"  if _type({lv}) is _DeviceArray or _isinstance({lv}, _DeviceArray):")
         lines.append(f"    if _dev is not None and {lv}._device is _dev:")
         lines.append(f"      {dn} = {lv}")
         lines.append("      keep_on_device = True")

@@ -598,11 +598,15 @@ def _canonicalize_cuda_kernel(source: str) -> str:
 
 
 class CudaEmitter(CFamilyEmitter):
+  def __init__(self, *, approx_math: bool = False):
+    super().__init__()
+    self.approx_math = approx_math
+
   def ctype(self, t: ScalarType) -> str:
     return _CUDA_TYPES[t.name]
 
   def float_prim(self, op: str, a: list[str], t: ScalarType) -> str:
-    if op == "tanh" and t.name == "float32":
+    if op == "tanh" and t.name == "float32" and self.approx_math:
       return f"parakeet_tanhf({a[0]})"
     return super().float_prim(op, a, t)
 
@@ -780,17 +784,24 @@ class CudaPlanner(DevicePlanner):
   name = "CUDA"
 
   def generate(self, loop: ir.ParLoop, free: list[ir.Var]) -> KernelPlan:
-    em = CudaEmitter()
+    approx_math = bool(self.profile and self.profile.tensor_cores)
+    em = CudaEmitter(approx_math=approx_math)
+
+    def _finish(plan: KernelPlan) -> KernelPlan:
+      if approx_math:
+        plan.extra["approx_math"] = True
+      return _apply_cuda_restrict(plan, self.fresh_bufs)
+
     if loop.monoidal_tile is not None:
       mon_plan = generate_monoidal_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
       if mon_plan is not None:
-        return _apply_cuda_restrict(mon_plan, self.fresh_bufs)
+        return _finish(mon_plan)
     if loop.column_reduce is not None:
-      return _apply_cuda_restrict(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE), self.fresh_bufs)
+      return _finish(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE))
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:
-        return _apply_cuda_restrict(wr_plan, self.fresh_bufs)
+        return _finish(wr_plan)
     if loop.shared_tile is not None:
       allow_blas = bool(config.blas and config.vendor_libs)
       tiled_plan = generate_tiled_gpu_kernel(
@@ -802,11 +813,11 @@ class CudaPlanner(DevicePlanner):
 
           attach_low_precision_gemm(
             tiled_plan,
-            tensor_cores=bool(self.profile and self.profile.tensor_cores),
+            tensor_cores=approx_math,
             blas=allow_blas,
             profile=self.profile,
           )
-        return _apply_cuda_restrict(tiled_plan, self.fresh_bufs)
+        return _finish(tiled_plan)
     defined = defined_vars(loop.body, into_parloops=True)
     scalars = [v for v in free if not isinstance(v.type, BufType)]
     bufs = [v for v in free if isinstance(v.type, BufType)]
@@ -889,6 +900,8 @@ class CudaPlanner(DevicePlanner):
       lines += body
       lines.append("}")
     extra: dict = {}
+    if approx_math:
+      extra["approx_math"] = True
     if disjoint_ro:
       extra["disjoint_ro"] = True
     if gs is not None:
@@ -1271,7 +1284,8 @@ class CuPyDriver:
     for p in plans:
       if p.compiled is None:
         canon = _canonicalize_cuda_kernel(p.source)
-        ckey = f"{mode}:{canon}"
+        am = 1 if p.extra.get("approx_math") else 0
+        ckey = f"{mode}:{am}:{canon}"
         plan_keys.append((p, ckey))
         cached = self._compiled_cache.get(ckey)
         if cached is not None:

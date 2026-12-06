@@ -3405,6 +3405,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
                     ? (kd->split_k_dim_is_var ? *(int64_t*)(raw + kd->split_k_dim_val) : kd->split_k_dim_val)
                     : 0;
     if (parakeet_dense_gemm(rt, kd, raw, dptrs, sizes, dims, batch, M, N, K)) {
+      rt->launches++;
       if (rt->s1_dag && rt->s1_dag->enabled && !rt->s1_dag->overflow) {
         if (g_drv.has_child_graphs && rt->pool && rt->pool->lt_workspace && n_bufs < PARAKEET_MAX_BUFS) {
           s1_refs[n_bufs].key = (uint64_t)rt->pool->lt_workspace;
