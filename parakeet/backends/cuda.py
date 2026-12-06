@@ -728,6 +728,37 @@ def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None,
   return None
 
 
+def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> KernelPlan:
+  """Add ``__restrict__`` to buffer pointer params when all written buffers are provably fresh allocations."""
+  if not plan.written or not plan.written.issubset(fresh_bufs):
+    return plan
+  em = CudaEmitter()
+  repls = [
+    (f"{em.ctype(v.type.elt)}* {v.name}_d", f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d") for v in plan.bufs
+  ]
+
+  def _patch_src(src: str) -> str:
+    pos = src.find(_KERNEL_MARKER)
+    if pos < 0:
+      return src
+    end = src.find(") {", pos)
+    if end < 0:
+      return src
+    hdr = src[pos:end]
+    for old, new in repls:
+      hdr = hdr.replace(old, new)
+    return src[:pos] + hdr + src[end:]
+
+  plan.source = _patch_src(plan.source)
+  tiled_meta = plan.extra.get("tiled")
+  if isinstance(tiled_meta, dict):
+    for v in tiled_meta.get("variants") or ():
+      if isinstance(v, dict) and isinstance(v.get("source"), str):
+        v["source"] = _patch_src(v["source"])
+  plan.extra["disjoint_ro"] = True
+  return plan
+
+
 class CudaPlanner(DevicePlanner):
   name = "CUDA"
 
@@ -736,13 +767,13 @@ class CudaPlanner(DevicePlanner):
     if loop.monoidal_tile is not None:
       mon_plan = generate_monoidal_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
       if mon_plan is not None:
-        return mon_plan
+        return _apply_cuda_restrict(mon_plan, self.fresh_bufs)
     if loop.column_reduce is not None:
-      return generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE)
+      return _apply_cuda_restrict(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE), self.fresh_bufs)
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:
-        return wr_plan
+        return _apply_cuda_restrict(wr_plan, self.fresh_bufs)
     if loop.shared_tile is not None:
       allow_blas = bool(config.blas and config.vendor_libs)
       tiled_plan = generate_tiled_gpu_kernel(
@@ -758,7 +789,7 @@ class CudaPlanner(DevicePlanner):
             blas=allow_blas,
             profile=self.profile,
           )
-        return tiled_plan
+        return _apply_cuda_restrict(tiled_plan, self.fresh_bufs)
     defined = defined_vars(loop.body, into_parloops=True)
     scalars = [v for v in free if not isinstance(v.type, BufType)]
     bufs = [v for v in free if isinstance(v.type, BufType)]
