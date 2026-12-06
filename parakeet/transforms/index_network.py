@@ -36,7 +36,15 @@ from math import prod
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, subst_expr
-from .algebraic_properties import analyze_combiner_ir, folds_equivalent_ir, infer_semiring_ir
+from .algebraic_properties import (
+  BinaryOpSpec,
+  SemiringLaw,
+  analyze_combiner_ir,
+  binary_ops_equivalent_ir,
+  extract_binary_combine_candidates_ir,
+  folds_equivalent_ir,
+  infer_semiring_ir,
+)
 from .analysis import IndexFacts, is_pure_expr
 from .lowering import row_major_index
 
@@ -355,10 +363,98 @@ def _expr_key(expr: ir.Expr) -> object:
   return ("o", id(expr))
 
 
+CombineOp = str | BinaryOpSpec
+
+
+def _apply_combine(
+  combine: CombineOp,
+  a: ir.Expr,
+  b: ir.Expr,
+  elt: ScalarType,
+  out_stmts: list[ir.Stmt] | None = None,
+) -> ir.Expr:
+  if isinstance(combine, str):
+    return ops.prim(combine, (a, b), elt)
+  return combine.apply(a, b, elt, out_stmts)
+
+
+def _combine_ops_equivalent(c1: CombineOp, c2: CombineOp, elt: ScalarType) -> bool:
+  if isinstance(c1, str) and isinstance(c2, str):
+    return c1 == c2
+  s1 = BinaryOpSpec.from_prim(c1, elt) if isinstance(c1, str) else c1
+  s2 = BinaryOpSpec.from_prim(c2, elt) if isinstance(c2, str) else c2
+  return binary_ops_equivalent_ir(s1, s2, elt)
+
+
+def _combine_sig_tag(combine: CombineOp) -> str:
+  if isinstance(combine, str):
+    return combine
+  return combine.prim_op or "custom"
+
+
+def _flatten_custom_terms(
+  expr: ir.Expr,
+  spec: BinaryOpSpec,
+  axes_by_var: dict[int, int],
+  elt: ScalarType,
+  depth: int = 0,
+) -> list[ir.Expr]:
+  if depth > 16:
+    return [expr]
+  for a_e, b_e, cand_spec in extract_binary_combine_candidates_ir(expr, elt, axes_by_var=axes_by_var):
+    if binary_ops_equivalent_ir(spec, cand_spec, elt):
+      return [
+        *_flatten_custom_terms(a_e, spec, axes_by_var, elt, depth + 1),
+        *_flatten_custom_terms(b_e, spec, axes_by_var, elt, depth + 1),
+      ]
+  return [expr]
+
+
+def _extract_equation_combine(
+  fold: ir.Fold,
+  value: ir.Expr,
+  axes_by_var: dict[int, int],
+  elt: ScalarType,
+) -> tuple[SemiringLaw, BinaryOpSpec, list[ir.Expr]] | None:
+  """Extract proved distributive associative/commutative ``(semiring, mul_spec, terms)`` from ``value``."""
+  if not is_pure_expr(value) or value.type is not elt:
+    return None
+  # Fast path for standard primitive associative combine root
+  if isinstance(value, ir.Prim) and len(value.args) == 2 and value.op in ops.ASSOCIATIVE:
+    prim_spec = BinaryOpSpec.from_prim(value.op, elt)
+    sr = infer_semiring_ir(
+      fold,
+      elt=elt,
+      combine_expr=prim_spec.expr,
+      lhs_var=prim_spec.lhs_var,
+      rhs_var=prim_spec.rhs_var,
+    )
+    if sr is not None and sr.left_distributive and sr.right_distributive and sr.mul_associative and sr.mul_commutative:
+      return sr, prim_spec, list(_terms(value, value.op))
+
+  # General complete-expression path (custom polynomial / mixed-operator mul payloads)
+  for a_e, b_e, cand_spec in extract_binary_combine_candidates_ir(value, elt, axes_by_var=axes_by_var):
+    sr = infer_semiring_ir(
+      fold,
+      elt=elt,
+      combine_expr=cand_spec.expr,
+      lhs_var=cand_spec.lhs_var,
+      rhs_var=cand_spec.rhs_var,
+      body_stmts=cand_spec.body_stmts,
+    )
+    if sr is not None and sr.left_distributive and sr.right_distributive and sr.mul_associative and sr.mul_commutative:
+      terms = [
+        *_flatten_custom_terms(a_e, cand_spec, axes_by_var, elt),
+        *_flatten_custom_terms(b_e, cand_spec, axes_by_var, elt),
+      ]
+      return sr, cand_spec, terms
+  return None
+
+
 def _collapse_invariant_factors(
   factors: list[ir.Expr],
   axes: list[Axes],
-  combine: str,
+  combine: CombineOp,
   elt: ScalarType,
 ) -> tuple[list[ir.Expr], list[Axes]]:
   """Attach 0-axis constant/loop-invariant terms (e.g. ``+ 0.5`` or ``* c``) onto an existing
@@ -378,7 +474,7 @@ def _collapse_invariant_factors(
   best_idx = min(range(len(active_a)), key=lambda i: (len(active_a[i]), i))
   acc = active_f[best_idx]
   for inv in inv_exprs:
-    acc = ops.prim(combine, (acc, inv), elt)
+    acc = _apply_combine(combine, acc, inv, elt)
   active_f[best_idx] = acc
   return active_f, active_a
 
@@ -386,7 +482,7 @@ def _collapse_invariant_factors(
 def _group_same_scope_factors(
   factors: list[ir.Expr],
   axes: list[Axes],
-  combine: str,
+  combine: CombineOp,
   elt: ScalarType,
 ) -> tuple[list[ir.Expr], list[Axes]]:
   """Merge scalar factors that share the exact same axis support into one hyperedge.
@@ -411,7 +507,7 @@ def _group_same_scope_factors(
     exprs = grouped[ax]
     acc = exprs[0]
     for nxt in exprs[1:]:
-      acc = ops.prim(combine, (acc, nxt), elt)
+      acc = _apply_combine(combine, acc, nxt, elt)
     out_factors.append(acc)
     out_axes.append(ax)
   return out_factors, out_axes
@@ -463,13 +559,15 @@ def _equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]):
   if defs is None:
     return None
   value = _inline_pure_defs(fold.value, defs)
-  if not isinstance(value, ir.Prim) or value.type is not fold.result.type:
+  if value.type is not fold.result.type:
     return None
-  combine = value.op
-  sr = infer_semiring_ir(fold, combine, value.type)
-  if sr is None or not _init_matches_neutral(fold.init, sr.add_identity):
+  axes_by_var = {v.uid: i for i, v in enumerate(m.index + red.index)}
+  extracted = _extract_equation_combine(fold, value, axes_by_var, value.type)
+  if extracted is None:
     return None
-  terms = list(_terms(value, combine))
+  sr, combine, terms = extracted
+  if not _init_matches_neutral(fold.init, sr.add_identity):
+    return None
   if any(
     term.type is not value.type
     or not is_pure_expr(term)
@@ -479,7 +577,6 @@ def _equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, int]):
     return None
   # Collapse 0-axis invariant terms (e.g. `+ 0.5` in shifted_add or `* c` in scaled_mul)
   # onto an active factor so cross-statement hypergraph lifting sees clean factor arities.
-  axes_by_var = {v.uid: i for i, v in enumerate(m.index + red.index)}
   raw_axes = [_expr_axes(t, axes_by_var) for t in terms]
   terms, _ = _collapse_invariant_factors(terms, raw_axes, combine, value.type)
   return m, red, store, combine, terms
@@ -497,7 +594,7 @@ class _SemimoduleEq:
   red: ir.IndexReduce
   stores: list[ir.Store]
   folds: list[ir.Fold]
-  combine: str
+  combine: CombineOp
   shared_factors: list[ir.Expr]
   payload_fields: list[ir.Expr]  # one per fold/store
 
@@ -538,21 +635,26 @@ def _semimodule_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int,
   elt = base_fold.result.type
   if any(f.result.type is not elt or not folds_equivalent_ir(f, base_fold, elt)[0] for f in red.folds[1:]):
     return None
+  axes_by_var = {v.uid: i for i, v in enumerate(m.index + red.index)}
   val0 = _inline_pure_defs(base_fold.value, defs)
-  if not isinstance(val0, ir.Prim) or val0.type is not elt:
+  extracted0 = _extract_equation_combine(base_fold, val0, axes_by_var, elt)
+  if extracted0 is None:
     return None
-  combine = val0.op
-  sr = infer_semiring_ir(base_fold, combine, elt)
-  if sr is None or any(not _init_matches_neutral(f.init, sr.add_identity) for f in red.folds):
+  sr, combine, terms0 = extracted0
+  if any(not _init_matches_neutral(f.init, sr.add_identity) for f in red.folds):
     return None
 
   out_bufs = {st.buf.uid for st in ordered_stores}
   term_lists: list[list[ir.Expr]] = []
-  for f in red.folds:
-    v = _inline_pure_defs(f.value, defs)
-    if not isinstance(v, ir.Prim) or v.op != combine or v.type is not elt:
-      return None
-    ts = list(_terms(v, combine))
+  for idx_f, f in enumerate(red.folds):
+    if idx_f == 0:
+      ts = terms0
+    else:
+      v = _inline_pure_defs(f.value, defs)
+      ext = _extract_equation_combine(f, v, axes_by_var, elt)
+      if ext is None or not _combine_ops_equivalent(ext[1], combine, elt):
+        return None
+      ts = ext[2]
     if len(ts) < 3:
       return None
     if any(
@@ -592,7 +694,7 @@ def _semimodule_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int,
       return None
     acc = private[0]
     for nxt in private[1:]:
-      acc = ops.prim(combine, (acc, nxt), elt)
+      acc = _apply_combine(combine, acc, nxt, elt)
     payload_fields.append(acc)
 
   return _SemimoduleEq(m, red, ordered_stores, list(red.folds), combine, shared_factors, payload_fields)
@@ -610,7 +712,7 @@ class _CarriedEq:
   stores: list[ir.Store]
   fold: ir.Fold
   score_fold: ir.Fold
-  combine: str
+  combine: CombineOp
   terms: list[ir.Expr]
   witness_axes: Axes  # reduction axes referenced by carries (must stay in the final carried reduction)
 
@@ -645,9 +747,8 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   if defs is None:
     return None
   value = _inline_pure_defs(fold.value, defs)
-  if not isinstance(value, ir.Prim) or value.type is not fold.result.type:
+  if value.type is not fold.result.type:
     return None
-  combine = value.op
 
   # Prove the coupled carried combiner is associative and idempotent, and that the primary
   # score field is an independent control field (never depends on carried witness values).
@@ -664,11 +765,15 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   score_fold = _score_only_fold(fold)
   if score_fold is None:
     return None
-  sr = infer_semiring_ir(score_fold, combine, value.type)
-  if sr is None or not _init_matches_neutral(fold.init, sr.add_identity):
+  indexes = list(m.index + red.index)
+  axes_by_var = {v.uid: i for i, v in enumerate(indexes)}
+  extracted = _extract_equation_combine(score_fold, value, axes_by_var, value.type)
+  if extracted is None:
+    return None
+  sr, combine, terms = extracted
+  if not _init_matches_neutral(fold.init, sr.add_identity):
     return None
   out_bufs = {st.buf.uid for st in stores}
-  terms = list(_terms(value, combine))
   if len(terms) < 3:
     return None
   if any(
@@ -679,8 +784,6 @@ def _carried_equation(m: ir.IndexMap, facts: IndexFacts, allocated: dict[int, in
   ):
     return None
 
-  indexes = list(m.index + red.index)
-  axes_by_var = {v.uid: i for i, v in enumerate(indexes)}
   witness_axes: set[int] = set()
   for carry in fold.carries:
     cval = _inline_pure_defs(carry.value, defs)
@@ -747,7 +850,7 @@ def plan_and_emit_unified(
   red_shape: tuple[ir.Expr, ...],
   red_index: tuple[ir.Var, ...],
   fold: ir.Fold,
-  combine: str,
+  combine: CombineOp,
   factors: list[ir.Expr],
   original: Tree | None,
   out_target: ir.Var,
@@ -997,17 +1100,20 @@ def plan_and_emit_unified(
       keep = tuple(sorted(network.boundary(mask)))
       contracted = tuple(sorted((ax | bx).difference(keep)))
       if not contracted and not root:
-        combined_expr = ops.prim(combine, (a, b), elt)
+        combined_expr = _apply_combine(combine, a, b, elt)
         return mask, combined_expr, frozenset(keep), (a_buf, b_buf)
       if root:
-        _emit_root_combine(ops.prim(combine, (a, b), elt), contracted, keep, (a_buf, b_buf))
+        _emit_root_combine(_apply_combine(combine, a, b, elt), contracted, keep, (a_buf, b_buf))
         return mask, None, frozenset(keep), None
 
       scope = ir.Scope("loop", fn.scope)
       active = (*keep, *contracted)
       new = {i: ir.Var("coord", ops.I) for i in active}
       subst = {indexes[i].uid: v for i, v in new.items()}
-      product = ops.prim(combine, (subst_expr(a, subst), subst_expr(b, subst)), elt)
+      red_body: list[ir.Stmt] = []
+      product = _apply_combine(
+        combine, subst_expr(a, subst), subst_expr(b, subst), elt, red_body if contracted else None
+      )
       body: list[ir.Stmt] = []
       if contracted:
         result = ir.Var("fold", elt)
@@ -1016,7 +1122,7 @@ def plan_and_emit_unified(
           ir.IndexReduce(
             tuple(dims[i] for i in contracted),
             tuple(new[i] for i in contracted),
-            [],
+            red_body,
             [step],
             ir.Scope("loop", scope),
             scope,
@@ -1028,14 +1134,14 @@ def plan_and_emit_unified(
         # Scalar intermediate (contracted everything, 0 kept axes)
         s_var = ir.Var("factor_s", elt)
         if contracted:
-          step_s = _clone_fold_spec(
-            fold, s_var, subst_expr(ops.prim(combine, (a, b), elt), subst), fold.init, fold.empty
-          )
+          s_body: list[ir.Stmt] = []
+          s_val = _apply_combine(combine, subst_expr(a, subst), subst_expr(b, subst), elt, s_body)
+          step_s = _clone_fold_spec(fold, s_var, s_val, fold.init, fold.empty)
           core_stmts.append(
             ir.IndexReduce(
               tuple(dims[i] for i in contracted),
               tuple(new[i] for i in contracted),
-              [],
+              s_body,
               [step_s],
               ir.Scope("loop", fn.scope),
               fn.scope,
@@ -1064,7 +1170,7 @@ def plan_and_emit_unified(
     # Emit direct final contraction over remaining reduction axes
     combined_all = rem_factors[0]
     for nxt in rem_factors[1:]:
-      combined_all = ops.prim(combine, (combined_all, nxt), elt)
+      combined_all = _apply_combine(combine, combined_all, nxt, elt)
     rem_red = tuple(sorted(frozenset().union(*rem_axes) - output_set))
     _emit_root_combine(combined_all, rem_red, output, None)
   else:
@@ -1161,10 +1267,10 @@ def _emit_semimodule_plan(fn, eq: _SemimoduleEq):
 
     def combine_pair(af, bf):
       if a_vec and not b_vec:
-        return tuple(ops.prim(combine, (x, bf[0]), elt) for x in af)
+        return tuple(_apply_combine(combine, x, bf[0], elt) for x in af)
       if b_vec and not a_vec:
-        return tuple(ops.prim(combine, (af[0], y), elt) for y in bf)
-      return tuple(ops.prim(combine, (x, y), elt) for x, y in zip(af, bf, strict=True))
+        return tuple(_apply_combine(combine, af[0], y, elt) for y in bf)
+      return tuple(_apply_combine(combine, x, y, elt) for x, y in zip(af, bf, strict=True))
 
     if not contracted and not root:
       return mask, combine_pair(a_fields, b_fields), frozenset(keep), is_vec, (a_buf, b_buf)
@@ -1290,7 +1396,7 @@ def _emit_carried_plan(fn, eq: _CarriedEq):
   sub_exprs = [subst_expr(t, sub_subst) for t, _ in sub_factors]
   sub_prod = sub_exprs[0]
   for nxt in sub_exprs[1:]:
-    sub_prod = ops.prim(combine, (sub_prod, nxt), elt)
+    sub_prod = _apply_combine(combine, sub_prod, nxt, elt)
   result = ir.Var("fold", elt)
   sub_fold = _clone_fold_spec(eq.score_fold, result, sub_prod, fold.init, fold.empty)
   sub_red = ir.IndexReduce(
@@ -1339,7 +1445,7 @@ def _emit_carried_plan(fn, eq: _CarriedEq):
   sub_load = ir.Load(sub_buf, row_major_index(tuple(fin_new[i] for i in sub_keep), sub_shape))
   fin_prod = sub_load
   for t in outer_factors:
-    fin_prod = ops.prim(combine, (subst_expr(t, fin_subst), fin_prod), elt)
+    fin_prod = _apply_combine(combine, subst_expr(t, fin_subst), fin_prod, elt)
   defs = _collect_local_defs(m, red, stores) or {}
   new_carries = []
   carry_map = {}
@@ -1579,14 +1685,14 @@ def _group_sibling_semimodules(
   unifying them into one multi-field semimodule plan so the shared scalar
   network is planned and contracted once rather than ``p`` times.
   """
-  # Bucket by (combine, elt_name, map_rank, red_rank); exact combiner equivalence checked pairwise.
+  # Bucket by (combine_tag, elt_name, map_rank, red_rank); exact combiner & combine-op equivalence checked pairwise.
   buckets: dict[tuple, list[tuple[int, tuple]]] = {}
   for pos, eq in equations.values():
     m, red, store, combine, terms = eq
     if len(terms) < 3:
       continue
     fold = red.folds[0]
-    sig = (combine, fold.result.type.name, len(m.shape), len(red.shape))
+    sig = (_combine_sig_tag(combine), fold.result.type.name, len(m.shape), len(red.shape))
     buckets.setdefault(sig, []).append((pos, eq))
 
   groups: list[tuple[list[int], _SemimoduleEq]] = []
@@ -1607,9 +1713,10 @@ def _group_sibling_semimodules(
       for pos1, eq1 in items[i + 1 :]:
         if pos1 in used:
           continue
-        m1, red1, st1, _, terms1 = eq1
+        m1, red1, st1, combine1, terms1 = eq1
         if (
-          folds_equivalent_ir(red0.folds[0], red1.folds[0], red0.folds[0].result.type)[0]
+          _combine_ops_equivalent(combine0, combine1, red0.folds[0].result.type)
+          and folds_equivalent_ir(red0.folds[0], red1.folds[0], red0.folds[0].result.type)[0]
           and all(facts.same_expr(a, b) for a, b in zip(m0.shape, m1.shape, strict=True))
           and all(facts.same_expr(a, b) for a, b in zip(red0.shape, red1.shape, strict=True))
         ):
@@ -1647,7 +1754,7 @@ def _group_sibling_semimodules(
           break
         acc = priv[0]
         for nxt in priv[1:]:
-          acc = ops.prim(combine0, (acc, nxt), elt)
+          acc = _apply_combine(combine0, acc, nxt, elt)
         payload_fields.append(acc)
       if not ok:
         continue
@@ -1708,7 +1815,7 @@ def _index_regions(fn: ir.Function, facts: IndexFacts, uses: Counter[int]) -> No
           ppos, (pm, pr, ps, pc, pt) = source
           if (
             ppos < pos
-            and pc == combine
+            and _combine_ops_equivalent(pc, combine, fold.result.type)
             and len(pt) == 2
             and ps.value.type is fold.result.type
             and folds_equivalent_ir(pr.folds[0], fold, fold.result.type)[0]
