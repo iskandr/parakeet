@@ -127,15 +127,62 @@ def test_a2_rejects_signed_and_zero_guarded_non_associative_combiners():
 
 
 def test_a2_preserves_welford_and_guarded_online_lse():
+  # Standalone guarded Welford and guarded FlashAttention combiners are NOT associative
+  # on unconstrained signed counts/normalizers (negative n / l trigger the zero branch and
+  # break associativity), so unconstrained inspection must soundly report is_associative=False.
   for wf in (_welford_gt0, _welford_eq0):
     sw = par.inspect_algebraic_properties(wf, _WelfordState(1.0, 2.0, 0.5), _WelfordState(2.0, 3.0, 1.0))
-    assert sw.is_associative and sw.is_commutative
-    assert sw.combiner_laws[0].identity == (0.0, 0.0, 0.0)
-    assert sw.combiner_laws[0].stability.division_guarded
+    assert not sw.is_associative
+    assert sw.combiner_laws[0].counterexample is not None
 
   sf = par.inspect_algebraic_properties(_guarded_flash, (1.0, 2.0, 0.5), (1.5, 3.0, -0.25))
-  assert sf.is_associative and sf.is_commutative
-  assert sf.combiner_laws[0].kind == "rescaled_monoid"
+  assert not sf.is_associative
+  assert sf.combiner_laws[0].counterexample is not None
+
+  # When the producer / map body proves positive counts (n=1.0) or nonnegative normalizers
+  # (l=exp(...) >= 0), both guarded Welford and guarded online-LSE prove associative and
+  # compile to parallel ParLoop reductions / scans!
+  from parakeet.transforms.algebraic_properties import _elaborate_no_jit
+
+  for wf in (_welford_gt0, _welford_eq0):
+    el_w, _, _ = _elaborate_no_jit(wf, (_WelfordState(1.0, 2.0, 0.5), _WelfordState(2.0, 3.0, 1.0)), {})
+    fn_w = el_w.function
+    body_w = [st for st in fn_w.body if not isinstance(st, (ir.ReleaseScope, ir.Comment, ir.Incref, ir.Release))]
+    laws_w = analyze_combiner_ir(
+      body_w, list(fn_w.params[:3]), list(fn_w.params[3:]), list(fn_w.results), positive_fields={0}
+    )
+    assert len(laws_w) == 1
+    assert laws_w[0].associative and laws_w[0].commutative
+    assert laws_w[0].identity == (0.0, 0.0, 0.0)
+    assert laws_w[0].stability.division_guarded
+
+  el_f, _, _ = _elaborate_no_jit(_guarded_flash, ((1.0, 2.0, 0.5), (1.5, 3.0, -0.25)), {})
+  fn_f = el_f.function
+  body_f = [st for st in fn_f.body if not isinstance(st, (ir.ReleaseScope, ir.Comment, ir.Incref, ir.Release))]
+  laws_f = analyze_combiner_ir(
+    body_f, list(fn_f.params[:3]), list(fn_f.params[3:]), list(fn_f.results), nonneg_fields={1}
+  )
+  assert len(laws_f) == 1
+  assert laws_f[0].associative and laws_f[0].commutative
+  assert laws_f[0].kind == "rescaled_monoid"
+
+  @par.jit
+  def fold_welford_gt0(x):
+    return par.fold(lambda v: _WelfordState(1.0, v, 0.0), _welford_gt0, x)
+
+  @par.jit
+  def fold_guarded_flash(x):
+    return par.fold(lambda v: (v, np.exp(v * 0.1), v * 2.0), _guarded_flash, x)
+
+  arr = np.linspace(-1.0, 2.0, 256, dtype=np.float64)
+  with par.options(backend="multicore"):
+    spec_w = fold_welford_gt0.specialize(arr)
+    spec_f = fold_guarded_flash.specialize(arr)
+    assert "parallel reduce" in spec_w.operators and "parallel[" in spec_w.ir
+    assert "parallel reduce" in spec_f.operators and "parallel[" in spec_f.ir
+    w_res = fold_welford_gt0(arr)
+  np.testing.assert_allclose(w_res.mean, np.mean(arr), rtol=1e-11)
+  np.testing.assert_allclose(w_res.m2 / w_res.n, np.var(arr), rtol=1e-10)
 
 
 # ---------------------------------------------------------------------------

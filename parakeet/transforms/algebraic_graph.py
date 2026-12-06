@@ -33,6 +33,7 @@ from .algebraic_properties import (
   analyze_combiner_ir,
   fold_canonical_key,
   folds_equivalent_ir,
+  infer_fold_sign_fields,
   infer_reduction_semiring_ir,
 )
 
@@ -329,11 +330,14 @@ def _extent_str(e: ir.Expr) -> str:
   return "expr"
 
 
-def _analyze_fold_law(fold: ir.Fold) -> CoupledGroupLaw | None:
+def _analyze_fold_law(fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()) -> CoupledGroupLaw | None:
   left_vars = [fold.a, *(c.a for c in fold.carries)]
   right_vars = [fold.b, *(c.b for c in fold.carries)]
   outs = [fold.combined, *(c.combined for c in fold.carries)]
-  laws = analyze_combiner_ir(fold.combine, left_vars, right_vars, outs)
+  vals = [fold.value, *(c.value for c in fold.carries)]
+  inits = [fold.init, *(c.init for c in fold.carries)]
+  pos_f, nn_f = infer_fold_sign_fields(vals, body, inits)
+  laws = analyze_combiner_ir(fold.combine, left_vars, right_vars, outs, positive_fields=pos_f, nonneg_fields=nn_f)
   return laws[0] if len(laws) == 1 else None
 
 
@@ -631,7 +635,7 @@ def _lift_top_stmt(
         coord_uids = {v.uid for v in s.index}
         body_assigns = [st.value for st in ir.walk_stmts(s.body) if isinstance(st, ir.Assign)]
         uses_coords = _uses_coord_arith([*body_assigns, f.value], coord_uids)
-        law = _analyze_fold_law(f)
+        law = _analyze_fold_law(f, s.body)
         # Check semiring inside reduction using complete pairwise expression
         local_defs = {st.var.uid: st.value for st in s.body if isinstance(st, ir.Assign)}
         sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=s.index)
@@ -685,7 +689,7 @@ def _lift_top_stmt(
             st_val = local_defs[st_val.uid]
           # Detect fused epilogue over an inner IndexReduce (e.g. `(Q @ K.T) + bias` or `M / M.sum(axis=1)[:, None]`)
           if not (isinstance(st_val, ir.Var) and st_val.uid == f.result.uid):
-            law = _analyze_fold_law(f)
+            law = _analyze_fold_law(f, red.body)
             r_coord_uids = coord_uids | {v.uid for v in red.index}
             body_assigns = [t.value for t in ir.walk_stmts(red.body) if isinstance(t, ir.Assign)]
             red_uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
@@ -757,7 +761,7 @@ def _lift_top_stmt(
                 rec_relations.append(Normalized(nid, elim_src[0][0], "add", elim_src[0][1][0], 1.0))
             emitted_ids.append(nid)
             continue
-          law = _analyze_fold_law(f)
+          law = _analyze_fold_law(f, red.body)
           r_coord_uids = coord_uids | {v.uid for v in red.index}
           body_assigns = [t.value for t in ir.walk_stmts(red.body) if isinstance(t, ir.Assign)]
           uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
@@ -792,7 +796,7 @@ def _lift_top_stmt(
           # IndexMap wrapping an IndexScan (e.g. axis-scan like cumsum(X, axis=0))
           sc = scans[0]
           sc_stores = [t for t in sc.emit if isinstance(t, ir.Store) and isinstance(t.buf, ir.Var)]
-          law = _analyze_fold_law(sc.fold)
+          law = _analyze_fold_law(sc.fold, sc.body)
           out_uid = sc_stores[0].buf.uid if sc_stores else sc.fold.result.uid
           nid = fresh_id("recurrence", out_uid)
           set_node(
@@ -849,7 +853,7 @@ def _lift_top_stmt(
       elif isinstance(s, ir.IndexScan):
         trans, _ = _block_sources([*s.body, *s.emit])
         sc_stores = [t for t in s.emit if isinstance(t, ir.Store) and isinstance(t.buf, ir.Var)]
-        law = _analyze_fold_law(s.fold)
+        law = _analyze_fold_law(s.fold, s.body)
         out_uid = sc_stores[0].buf.uid if sc_stores else s.fold.result.uid
         nid = fresh_id("recurrence", out_uid)
         set_node(

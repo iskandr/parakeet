@@ -226,48 +226,246 @@ def make_online_lse_fold(
   )
 
 
-def _strip_neginf_lse_guards(e: ir.Expr, false_uids: set[int]) -> ir.Expr:
-  """Simplify ``-inf`` NaN-guard selects in finite-domain symbolic equivalence proofs.
+def _is_neginf_const(e: ir.Expr) -> bool:
+  return isinstance(e, ir.Const) and isinstance(e.value, float) and math.isinf(e.value) and e.value < 0
 
-  Only simplifies ``select(eq(x, -inf), -inf, alt) -> alt`` (and local boolean variables
-  bound to ``eq(x, -inf)``) so finite symbolic evaluation does not overflow on ``-inf``
-  literals while never masking non-guard branches.
+
+def _is_finite_const(e: ir.Expr) -> bool:
+  if not isinstance(e, ir.Const):
+    return False
+  if isinstance(e.value, bool):
+    return False
+  if isinstance(e.value, int):
+    return True
+  return isinstance(e.value, float) and math.isfinite(e.value)
+
+
+def _fold_mentions_inf(fold: ir.Fold, carry: ir.Carry) -> bool:
+  exprs = [e for st in ir.walk_stmts(fold.combine) for e in ir.stmt_exprs(st)] + [fold.combined, carry.combined]
+  for ex in exprs:
+    for node in ir.walk_expr(ex):
+      if isinstance(node, ir.Const) and isinstance(node.value, float) and math.isinf(node.value):
+        return True
+      if isinstance(node, ir.Prim) and node.op in ("isinf", "isfinite"):
+        return True
+  return False
+
+
+def _specialize_lse_world(
+  stmts: list[ir.Stmt],
+  out_p: ir.Expr,
+  out_c: ir.Expr,
+  ma_var: ir.Var,
+  mb_var: ir.Var,
+  la_var: ir.Var,
+  lb_var: ir.Var,
+  *,
+  ma_neginf: bool,
+  mb_neginf: bool,
+) -> tuple[list[ir.Stmt], ir.Expr, ir.Expr]:
+  """Specialize an LSE combiner IR for a fixed finiteness world of ``(ma, mb)``.
+
+  Never drops or fabricates branches: evaluates ``-inf`` comparisons, ``max``, ``sub``,
+  ``add``, ``exp``, ``select``, and ``ir.If`` using exact IEEE-754 ``-inf`` rules so any
+  live user sentinel branch (e.g. ``np.where(a[0] == -np.inf, 2.0 * b[1], v)``) is
+  preserved verbatim in the ``ma == -inf`` world and rejected if it deviates from LSE!
   """
-  if isinstance(e, ir.Var) and e.uid in false_uids:
-    return ir.Const(False, Bool)
-  if isinstance(e, ir.Prim):
-    if e.op == "eq" and len(e.args) == 2:
-      a, b = e.args
-      if any(
-        isinstance(x, ir.Const) and isinstance(x.value, float) and math.isinf(x.value) and x.value < 0 for x in (a, b)
-      ):
-        return ir.Const(False, Bool)
-    if e.op == "select" and len(e.args) == 3:
-      c = _strip_neginf_lse_guards(e.args[0], false_uids)
-      then_e = e.args[1]
-      if (
-        isinstance(c, ir.Const)
-        and c.value is False
-        and isinstance(then_e, ir.Const)
-        and isinstance(then_e.value, float)
-        and (math.isinf(then_e.value) and then_e.value < 0 or then_e.value == 0.0)
-      ):
-        return _strip_neginf_lse_guards(e.args[2], false_uids)
-      return ir.Prim(
-        "select",
-        (c, _strip_neginf_lse_guards(then_e, false_uids), _strip_neginf_lse_guards(e.args[2], false_uids)),
-        e.type,
-      )
-    return ir.Prim(e.op, tuple(_strip_neginf_lse_guards(a, false_uids) for a in e.args), e.type)
-  if isinstance(e, ir.Cast):
-    return ir.Cast(_strip_neginf_lse_guards(e.arg, false_uids), e.type)
-  return e
+  t = ma_var.type.strong
+  val_map: dict[int, ir.Expr] = {}
+  neginf_uids: set[int] = set()
+  finite_uids: set[int] = {la_var.uid, lb_var.uid}
+  if ma_neginf:
+    neginf_uids.add(ma_var.uid)
+    val_map[ma_var.uid] = ir.Const(float("-inf"), t)
+  else:
+    finite_uids.add(ma_var.uid)
+  if mb_neginf:
+    neginf_uids.add(mb_var.uid)
+    val_map[mb_var.uid] = ir.Const(float("-inf"), t)
+  else:
+    finite_uids.add(mb_var.uid)
+
+  def _is_ni(e: ir.Expr, ni: set[int]) -> bool:
+    return _is_neginf_const(e) or (isinstance(e, ir.Var) and e.uid in ni)
+
+  def _is_fin(e: ir.Expr, fin: set[int]) -> bool:
+    if _is_finite_const(e):
+      return True
+    if isinstance(e, ir.Var):
+      return e.uid in fin
+    if isinstance(e, ir.Cast):
+      return _is_fin(e.arg, fin)
+    if isinstance(e, ir.Prim):
+      if e.op in ("max", "min", "add", "sub", "mul", "neg", "pos", "abs", "exp", "exp2"):
+        return all(_is_fin(a, fin) for a in e.args)
+      if e.op == "select" and len(e.args) == 3:
+        return _is_fin(e.args[1], fin) and _is_fin(e.args[2], fin)
+    return False
+
+  def _spec_expr(e: ir.Expr, vm: dict[int, ir.Expr], ni: set[int], fin: set[int]) -> ir.Expr:
+    if isinstance(e, ir.Var):
+      return vm.get(e.uid, e)
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Cast):
+      a = _spec_expr(e.arg, vm, ni, fin)
+      if _is_neginf_const(a) and e.type.kind == "f":
+        return ir.Const(float("-inf"), e.type)
+      return ir.Cast(a, e.type)
+    if isinstance(e, ir.Prim):
+      op = e.op
+      if op == "select" and len(e.args) == 3:
+        sc = _spec_expr(e.args[0], vm, ni, fin)
+        if isinstance(sc, ir.Const) and sc.value is True:
+          return _spec_expr(e.args[1], vm, ni, fin)
+        if isinstance(sc, ir.Const) and sc.value is False:
+          return _spec_expr(e.args[2], vm, ni, fin)
+        return ir.Prim(
+          "select",
+          (sc, _spec_expr(e.args[1], vm, ni, fin), _spec_expr(e.args[2], vm, ni, fin)),
+          e.type,
+        )
+      if op == "and" and len(e.args) == 2:
+        sa = _spec_expr(e.args[0], vm, ni, fin)
+        if isinstance(sa, ir.Const) and sa.value is False:
+          return ir.Const(False, Bool)
+        sb = _spec_expr(e.args[1], vm, ni, fin)
+        if isinstance(sb, ir.Const) and sb.value is False:
+          return ir.Const(False, Bool)
+        if isinstance(sa, ir.Const) and sa.value is True:
+          return sb
+        if isinstance(sb, ir.Const) and sb.value is True:
+          return sa
+        return ir.Prim("and", (sa, sb), e.type)
+      if op == "or" and len(e.args) == 2:
+        sa = _spec_expr(e.args[0], vm, ni, fin)
+        if isinstance(sa, ir.Const) and sa.value is True:
+          return ir.Const(True, Bool)
+        sb = _spec_expr(e.args[1], vm, ni, fin)
+        if isinstance(sb, ir.Const) and sb.value is True:
+          return ir.Const(True, Bool)
+        if isinstance(sa, ir.Const) and sa.value is False:
+          return sb
+        if isinstance(sb, ir.Const) and sb.value is False:
+          return sa
+        return ir.Prim("or", (sa, sb), e.type)
+      if op == "not" and len(e.args) == 1:
+        sa = _spec_expr(e.args[0], vm, ni, fin)
+        if isinstance(sa, ir.Const) and isinstance(sa.value, bool):
+          return ir.Const(not sa.value, Bool)
+        return ir.Prim("not", (sa,), e.type)
+
+      sargs = tuple(_spec_expr(a, vm, ni, fin) for a in e.args)
+      if op == "isinf" and len(sargs) == 1:
+        if _is_ni(sargs[0], ni):
+          return ir.Const(True, Bool)
+        if _is_fin(sargs[0], fin):
+          return ir.Const(False, Bool)
+      elif op == "isfinite" and len(sargs) == 1:
+        if _is_ni(sargs[0], ni):
+          return ir.Const(False, Bool)
+        if _is_fin(sargs[0], fin):
+          return ir.Const(True, Bool)
+      elif op == "isnan" and len(sargs) == 1:
+        if _is_ni(sargs[0], ni) or _is_fin(sargs[0], fin):
+          return ir.Const(False, Bool)
+      elif op in ("eq", "ne", "lt", "le", "gt", "ge") and len(sargs) == 2:
+        x, y = sargs
+        x_ni, y_ni = _is_ni(x, ni), _is_ni(y, ni)
+        x_fin, y_fin = _is_fin(x, fin), _is_fin(y, fin)
+        if x_ni and y_ni:
+          return ir.Const(op in ("eq", "le", "ge"), Bool)
+        if x_ni and y_fin:
+          return ir.Const(op in ("ne", "lt", "le"), Bool)
+        if x_fin and y_ni:
+          return ir.Const(op in ("ne", "gt", "ge"), Bool)
+      elif op == "max" and len(sargs) == 2:
+        x, y = sargs
+        if _is_ni(x, ni):
+          return y
+        if _is_ni(y, ni):
+          return x
+      elif op == "min" and len(sargs) == 2:
+        x, y = sargs
+        if _is_ni(x, ni):
+          return x
+        if _is_ni(y, ni):
+          return y
+      elif op == "sub" and len(sargs) == 2:
+        x, y = sargs
+        if _is_ni(x, ni) and _is_fin(y, fin):
+          return ir.Const(float("-inf"), e.type)
+      elif op == "add" and len(sargs) == 2:
+        x, y = sargs
+        if (_is_ni(x, ni) and (_is_fin(y, fin) or _is_ni(y, ni))) or (_is_fin(x, fin) and _is_ni(y, ni)):
+          return ir.Const(float("-inf"), e.type)
+      elif op in ("exp", "exp2") and len(sargs) == 1:
+        if _is_ni(sargs[0], ni):
+          return ir.Const(0.0, e.type)
+      return ir.Prim(op, sargs, e.type)
+    return e
+
+  def _spec_block(blk: list[ir.Stmt], vm: dict[int, ir.Expr], ni: set[int], fin: set[int]) -> list[ir.Stmt]:
+    out: list[ir.Stmt] = []
+    for st in blk:
+      if isinstance(st, ir.Assign):
+        v = _spec_expr(st.value, vm, ni, fin)
+        if _is_ni(v, ni):
+          ni.add(st.var.uid)
+          fin.discard(st.var.uid)
+          vm[st.var.uid] = ir.Const(float("-inf"), st.var.type.strong)
+        elif isinstance(v, ir.Const):
+          vm[st.var.uid] = v
+          ni.discard(st.var.uid)
+          if _is_finite_const(v):
+            fin.add(st.var.uid)
+          else:
+            fin.discard(st.var.uid)
+        else:
+          vm.pop(st.var.uid, None)
+          ni.discard(st.var.uid)
+          if _is_fin(v, fin):
+            fin.add(st.var.uid)
+          else:
+            fin.discard(st.var.uid)
+          out.append(ir.Assign(st.var, v))
+      elif isinstance(st, ir.If):
+        sc = _spec_expr(st.cond, vm, ni, fin)
+        if isinstance(sc, ir.Const) and sc.value is True:
+          out.extend(_spec_block(st.then, vm, ni, fin))
+        elif isinstance(sc, ir.Const) and sc.value is False:
+          out.extend(_spec_block(st.orelse, vm, ni, fin))
+        else:
+          t_vm, t_ni, t_fin = dict(vm), set(ni), set(fin)
+          e_vm, e_ni, e_fin = dict(vm), set(ni), set(fin)
+          tb = _spec_block(st.then, t_vm, t_ni, t_fin)
+          eb = _spec_block(st.orelse, e_vm, e_ni, e_fin)
+          for sub in ir.walk_stmts([*st.then, *st.orelse]):
+            for d in ir.stmt_defs(sub):
+              vm.pop(d.uid, None)
+              ni.discard(d.uid)
+              if d.uid in t_fin and d.uid in e_fin:
+                fin.add(d.uid)
+              else:
+                fin.discard(d.uid)
+          out.append(ir.If(sc, tb, eb))
+      else:
+        out.append(st)
+    return out
+
+  out_blk = _spec_block(stmts, val_map, neginf_uids, finite_uids)
+  return (
+    out_blk,
+    _spec_expr(out_p, val_map, neginf_uids, finite_uids),
+    _spec_expr(out_c, val_map, neginf_uids, finite_uids),
+  )
 
 
 def _is_online_lse_fold(fold: ir.Fold) -> bool:
   """Prove symbolically that ``fold`` is the exact unit-temperature ``online_lse`` monoid:
   ``(max(a0, b0), a1 * exp(a0 - max(a0, b0)) + b1 * exp(b0 - max(a0, b0)))``
-  with unseeded or exact identity ``(-inf, 0.0)`` initialization.
+  with unseeded or exact identity ``(-inf, 0.0)`` initialization, including all ``-inf``
+  sentinel boundary worlds so live user sentinel branches are never dropped.
   """
   if len(fold.carries) != 1:
     return False
@@ -289,19 +487,6 @@ def _is_online_lse_fold(fold: ir.Fold) -> bool:
     if not (isinstance(c.init, ir.Const) and isinstance(c.init.value, (int, float)) and float(c.init.value) == 0.0):
       return False
 
-  false_uids: set[int] = set()
-  clean_comb: list[ir.Stmt] = []
-  for st in fold.combine:
-    if isinstance(st, ir.Assign):
-      v = _strip_neginf_lse_guards(st.value, false_uids)
-      if isinstance(v, ir.Const) and v.value is False:
-        false_uids.add(st.var.uid)
-      clean_comb.append(ir.Assign(st.var, v))
-    else:
-      clean_comb.append(st)
-  clean_p = _strip_neginf_lse_guards(fold.combined, false_uids)
-  clean_c = _strip_neginf_lse_guards(c.combined, false_uids)
-
   from ..transforms.algebraic_properties import (
     _eval_ir_block_sym,
     _sym_equiv_all_worlds,
@@ -312,6 +497,7 @@ def _is_online_lse_fold(fold: ir.Fold) -> bool:
   try:
     a0, a1 = _sym_var_for_type("lse_a0", t), _sym_var_for_type("lse_a1", ct)
     b0, b1 = _sym_var_for_type("lse_b0", t), _sym_var_for_type("lse_b1", ct)
+    z_sym = _eval_ir_block_sym([], {}, [ir.Const(0.0, ct)])[0]
     ra0, rb0 = ir.Var("lse_ra0", t), ir.Var("lse_rb0", t)
     ra1, rb1 = ir.Var("lse_ra1", ct), ir.Var("lse_rb1", ct)
     rmn = ir.Var("lse_rmn", t)
@@ -322,7 +508,12 @@ def _is_online_lse_fold(fold: ir.Fold) -> bool:
       _fop("mul", ct, ra1, _cast_scalar(_fop("exp", t, _fop("sub", t, ra0, rmn)), ct)),
       _fop("mul", ct, rb1, _cast_scalar(_fop("exp", t, _fop("sub", t, rb0, rmn)), ct)),
     )
-    out = _eval_ir_block_sym(clean_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: a1, c.b.uid: b1}, [clean_p, clean_c])
+
+    # World 1: both ma and mb finite -> exact standard online_lse formula
+    w1_comb, w1_p, w1_c = _specialize_lse_world(
+      fold.combine, fold.combined, c.combined, fold.a, fold.b, c.a, c.b, ma_neginf=False, mb_neginf=False
+    )
+    out = _eval_ir_block_sym(w1_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: a1, c.b.uid: b1}, [w1_p, w1_c])
     ref_out = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: a1, rb1.uid: b1}, [rmn, ref_l])
     eq, used_nz = _sym_equiv_all_worlds(out, ref_out)
     if not eq:
@@ -330,15 +521,60 @@ def _is_online_lse_fold(fold: ir.Fold) -> bool:
     # If equivalence relied on nonzero_mode (e.g. `select(la == 0.0, 0.0, la * exp(...))`),
     # also prove exact symbolic equivalence on the boundary cases la == 0 and lb == 0.
     if used_nz:
-      z_sym = _eval_ir_block_sym([], {}, [ir.Const(0.0, ct)])[0]
       for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
         out_z = _eval_ir_block_sym(
-          clean_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: la_v, c.b.uid: lb_v}, [clean_p, clean_c]
+          w1_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: la_v, c.b.uid: lb_v}, [w1_p, w1_c]
         )
         ref_z = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: la_v, rb1.uid: lb_v}, [rmn, ref_l])
         eq_z, _ = _sym_equiv_all_worlds(out_z, ref_z)
         if not eq_z:
           return False
+
+    # World 2: ma == -inf, mb finite -> MUST equal (mb, lb) for all (la, mb, lb)
+    w2_comb, w2_p, w2_c = _specialize_lse_world(
+      fold.combine, fold.combined, c.combined, fold.a, fold.b, c.a, c.b, ma_neginf=True, mb_neginf=False
+    )
+    out_w2 = _eval_ir_block_sym(w2_comb, {fold.b.uid: b0, c.a.uid: a1, c.b.uid: b1}, [w2_p, w2_c])
+    eq_w2, nz_w2 = _sym_equiv_all_worlds(out_w2, [b0, b1])
+    if not eq_w2:
+      return False
+    if nz_w2:
+      for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
+        out_w2z = _eval_ir_block_sym(w2_comb, {fold.b.uid: b0, c.a.uid: la_v, c.b.uid: lb_v}, [w2_p, w2_c])
+        if not _sym_equiv_all_worlds(out_w2z, [b0, lb_v])[0]:
+          return False
+
+    # World 3: ma finite, mb == -inf -> MUST equal (ma, la) for all (ma, la, lb)
+    w3_comb, w3_p, w3_c = _specialize_lse_world(
+      fold.combine, fold.combined, c.combined, fold.a, fold.b, c.a, c.b, ma_neginf=False, mb_neginf=True
+    )
+    out_w3 = _eval_ir_block_sym(w3_comb, {fold.a.uid: a0, c.a.uid: a1, c.b.uid: b1}, [w3_p, w3_c])
+    eq_w3, nz_w3 = _sym_equiv_all_worlds(out_w3, [a0, a1])
+    if not eq_w3:
+      return False
+    if nz_w3:
+      for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
+        out_w3z = _eval_ir_block_sym(w3_comb, {fold.a.uid: a0, c.a.uid: la_v, c.b.uid: lb_v}, [w3_p, w3_c])
+        if not _sym_equiv_all_worlds(out_w3z, [a0, la_v])[0]:
+          return False
+
+    # World 4: when the combiner explicitly branches on -inf / isinf, also verify both == -inf -> (-inf, 0.0)
+    if _fold_mentions_inf(fold, c):
+      w4_comb, w4_p, w4_c = _specialize_lse_world(
+        fold.combine, fold.combined, c.combined, fold.a, fold.b, c.a, c.b, ma_neginf=True, mb_neginf=True
+      )
+      if not _is_neginf_const(w4_p):
+        return False
+      out_w4 = _eval_ir_block_sym(w4_comb, {c.a.uid: a1, c.b.uid: b1}, [w4_c])
+      eq_w4, nz_w4 = _sym_equiv_all_worlds(out_w4, [z_sym])
+      if not eq_w4:
+        return False
+      if nz_w4:
+        for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
+          out_w4z = _eval_ir_block_sym(w4_comb, {c.a.uid: la_v, c.b.uid: lb_v}, [w4_c])
+          if not _sym_equiv_all_worlds(out_w4z, [z_sym])[0]:
+            return False
+
     return True
   except _SymOverflow:
     return False
@@ -4311,6 +4547,7 @@ class _VJPBuilder:
     local_stmts: list[ssa.Stmt],
     pb: _DomainPullback,
     where: ir.Expr | None = None,
+    pre_stmts: list[ssa.Stmt] | None = None,
   ) -> None:
     """Emit standard 5-op SSA backward ops for all tensor & scalar contributions
     collected over ``(domain_shape, domain_indices)``.
@@ -4401,14 +4638,31 @@ class _VJPBuilder:
         if not free_axes:
           # Bijective identity or axis transpose -> pure ssa.Map!
           pruned_local = self._prune_local_stmts(local_stmts, (summed_dval, where))
-          cloned_local = _clone_ssa_block(pruned_local, vm, sm, suffix="_bm")
-          val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
-          if where is not None:
-            w_e = subst_ssa_expr(where, vm, sm)
-            val_e = ops.select(w_e, val_e, _zero_const(t))
-          res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
-          self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, cloned_local, (res_v,), (val_e,)))
-          self._add_tensor_adj(tgt, res_v)
+          pre_ids = {id(st) for st in pre_stmts} if pre_stmts is not None else set()
+          pruned_body_if = (
+            [st for st in pruned_local if id(st) not in pre_ids] if where is not None and pre_stmts is not None else []
+          )
+          if where is not None and pre_stmts is not None and pruned_body_if:
+            pruned_pre_if = [st for st in pruned_local if id(st) in pre_ids]
+            cloned_local = _clone_ssa_block(pruned_pre_if, vm, sm, suffix="_bm")
+            w_v = _emit_const(cloned_local, subst_ssa_expr(where, vm, sm), "bm_w")
+            then_b = _clone_ssa_block(pruned_body_if, vm, sm, suffix="_bm")
+            val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
+            tv = _emit_const(then_b, val_e, "bm_t")
+            phi_v = ssa.Val(f"bm_p_{tgt.name}", t)
+            cloned_local.append(ssa.If(w_v, then_b, [], (ssa.Phi(phi_v, tv, _zero_const(t)),)))
+            res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
+            self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, cloned_local, (res_v,), (phi_v,)))
+            self._add_tensor_adj(tgt, res_v)
+          else:
+            cloned_local = _clone_ssa_block(pruned_local, vm, sm, suffix="_bm")
+            val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
+            if where is not None:
+              w_e = subst_ssa_expr(where, vm, sm)
+              val_e = ops.select(w_e, val_e, _zero_const(t))
+            res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
+            self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, cloned_local, (res_v,), (val_e,)))
+            self._add_tensor_adj(tgt, res_v)
         else:
           # Contraction / unbroadcast -> ssa.Map(tgt.shape) containing ssa.Reduce(free_shape, add)!
           free_shape = tuple(domain_shape[k] for k in free_axes)
@@ -4416,12 +4670,21 @@ class _VJPBuilder:
           for ax_pos, nv in zip(free_axes, free_idx):
             vm[domain_indices[ax_pos].uid] = nv
           pruned_local = self._prune_local_stmts(local_stmts, (summed_dval, where))
-          cloned_local = _clone_ssa_block(pruned_local, vm, sm, suffix="_br")
+          if where is not None and pre_stmts is not None:
+            pre_ids = {id(st) for st in pre_stmts}
+            cloned_pre = _clone_ssa_block([st for st in pruned_local if id(st) in pre_ids], vm, sm, suffix="_br")
+            w_e = subst_ssa_expr(where, vm, sm)
+            cloned_local = _clone_ssa_block([st for st in pruned_local if id(st) not in pre_ids], vm, sm, suffix="_br")
+          else:
+            cloned_pre = []
+            cloned_local = _clone_ssa_block(pruned_local, vm, sm, suffix="_br")
+            w_e = None if where is None else subst_ssa_expr(where, vm, sm)
           val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm, sm), t)
-          w_e = None if where is None else subst_ssa_expr(where, vm, sm)
           fold = _make_simple_fold("add", val_e, t, _zero_const(t), "badd")
           red_out = ssa.Val(f"gr_{tgt.name}", t)
-          red_stmt = ssa.Reduce(free_shape, free_idx, (fold,), cloned_local, (red_out,), where=w_e, parallel=False)
+          red_stmt = ssa.Reduce(
+            free_shape, free_idx, (fold,), cloned_local, (red_out,), where=w_e, pre=cloned_pre, parallel=False
+          )
           res_v = ssa.Val(f"g_{tgt.name}", tgt.ty)
           self.bwd_body.append(ssa.Map(tgt.ty.shape, out_idx, [red_stmt], (res_v,), (red_out,)))
           self._add_tensor_adj(tgt, res_v)
@@ -6249,7 +6512,10 @@ class _VJPBuilder:
     self._backprop_local_stmts(cloned_body, local_adj, local_out, pb, internal_uids)
     self._backprop_local_stmts(cloned_pre, local_adj, local_out, pb, internal_uids)
     self._backprop_local_stmts(outer_pre, local_adj, local_out, pb, internal_uids)
-    self._emit_domain_pullback(comb_shape, comb_indices, local_out, pb, where=where_c)
+    pre_local = [*outer_pre, *cloned_pre]
+    self._emit_domain_pullback(
+      comb_shape, comb_indices, local_out, pb, where=where_c, pre_stmts=pre_local if where_c is not None else None
+    )
 
   def _vjp_reduce_init(
     self,
@@ -6700,7 +6966,6 @@ class _VJPBuilder:
     zero_inits = tuple(ir.Const(False, Bool) if ft is Bool else _zero_const(ft) for ft in fields)
 
     step_body.extend(_clone_ssa_block(s.pre, vm, sm, suffix="_gr"))
-    step_body.extend(_clone_ssa_block(s.body, vm, sm, suffix="_gr"))
 
     is_first_idx = ops.cmp("eq", i_var, ops.ZERO)
     # Seeded folds: inject f.init / c.init at i == 0 inside step_body so outer-dependent seeds
@@ -6717,40 +6982,68 @@ class _VJPBuilder:
       init_exprs = ()
       eff_preds = preds[:n_state]
 
-    # Map fold.a / carries.a -> eff_preds, fold.b / carries.b -> step values
-    cvm = dict(vm)
-    cvm[f.a.uid] = eff_preds[0]
-    cvm[f.b.uid] = subst_ssa_expr(f.value, vm, sm)
-    for k, c in enumerate(f.carries):
-      cvm[c.a.uid] = eff_preds[k + 1]
-      cvm[c.b.uid] = subst_ssa_expr(c.value, vm, sm)
-    _lower_combine_ir_to_ssa(f.combine, cvm, sm, step_body)
-    raw_next: tuple[ir.Expr, ...] = (
-      _cast_scalar(subst_ssa_expr(f.combined, cvm, sm), state_fields[0]),
-      *(_cast_scalar(subst_ssa_expr(c.combined, cvm, sm), state_fields[k + 1]) for k, c in enumerate(f.carries)),
-    )
-    if f.init is None:
-      first_vals = (
-        _cast_scalar(cvm[f.b.uid], state_fields[0]),
-        *(_cast_scalar(cvm[c.b.uid], state_fields[k + 1]) for k, c in enumerate(f.carries)),
+    if s.where is not None:
+      # Guard s.body and f.combine inside ssa.If(where_cond, ...) so skipped lanes never execute
+      # checks, loads, or combiner ops from s.body in either the forward grid or reverse sweep!
+      w_val = _emit_const(step_body, subst_ssa_expr(s.where, vm, sm), "gr_where")
+      then_vm = dict(vm)
+      then_sm = dict(sm)
+      then_body = _clone_ssa_block(s.body, then_vm, then_sm, suffix="_gr")
+      cvm = dict(then_vm)
+      cvm[f.a.uid] = eff_preds[0]
+      cvm[f.b.uid] = subst_ssa_expr(f.value, then_vm, then_sm)
+      for k, c in enumerate(f.carries):
+        cvm[c.a.uid] = eff_preds[k + 1]
+        cvm[c.b.uid] = subst_ssa_expr(c.value, then_vm, then_sm)
+      _lower_combine_ir_to_ssa(f.combine, cvm, then_sm, then_body)
+      raw_next: tuple[ir.Expr, ...] = (
+        _cast_scalar(subst_ssa_expr(f.combined, cvm, then_sm), state_fields[0]),
+        *(_cast_scalar(subst_ssa_expr(c.combined, cvm, then_sm), state_fields[k + 1]) for k, c in enumerate(f.carries)),
       )
-      if track_has_val:
-        pred_has_val = preds[n_state]
-        w_e = subst_ssa_expr(s.where, vm, sm)
-        first_active = ops.land(w_e, ops.lnot(pred_has_val))
-        raw_next = tuple(ops.select(first_active, fv, nv) for fv, nv in zip(first_vals, raw_next))
-        next_vals: tuple[ir.Expr, ...] = (
-          *(ops.select(w_e, nv, pv) for nv, pv in zip(raw_next, preds[:n_state])),
-          ops.lor(pred_has_val, w_e),
+      if f.init is None:
+        first_vals = (
+          _cast_scalar(cvm[f.b.uid], state_fields[0]),
+          *(_cast_scalar(cvm[c.b.uid], state_fields[k + 1]) for k, c in enumerate(f.carries)),
         )
+        pred_has_val = preds[n_state]
+        first_active = ops.lnot(pred_has_val)
+        then_state = tuple(ops.select(first_active, fv, nv) for fv, nv in zip(first_vals, raw_next))
+        then_vals: tuple[ir.Expr, ...] = (*then_state, ir.Const(True, Bool))
+        else_vals: tuple[ir.Expr, ...] = (*preds[:n_state], pred_has_val)
       else:
-        raw_next = tuple(ops.select(is_first_idx, fv, nv) for fv, nv in zip(first_vals, raw_next))
-        next_vals = raw_next
-    elif s.where is not None:
-      w_e = subst_ssa_expr(s.where, vm, sm)
-      next_vals = tuple(ops.select(w_e, nv, ep) for nv, ep in zip(raw_next, eff_preds))
+        then_vals = raw_next
+        else_vals = eff_preds
+      phi_vals: list[ssa.Val] = []
+      phis: list[ssa.Phi] = []
+      for k, (ft, tv, ev) in enumerate(zip(fields, then_vals, else_vals)):
+        pv = ssa.Val(f"gr_nxt{k}", ft)
+        tv_s = _emit_const(then_body, _cast_scalar(tv, ft), f"gr_nt{k}")
+        phis.append(ssa.Phi(pv, tv_s, _cast_scalar(ev, ft)))
+        phi_vals.append(pv)
+      step_body.append(ssa.If(w_val, then_body, [], tuple(phis)))
+      next_vals: tuple[ir.Expr, ...] = tuple(phi_vals)
     else:
-      next_vals = raw_next
+      step_body.extend(_clone_ssa_block(s.body, vm, sm, suffix="_gr"))
+      # Map fold.a / carries.a -> eff_preds, fold.b / carries.b -> step values
+      cvm = dict(vm)
+      cvm[f.a.uid] = eff_preds[0]
+      cvm[f.b.uid] = subst_ssa_expr(f.value, vm, sm)
+      for k, c in enumerate(f.carries):
+        cvm[c.a.uid] = eff_preds[k + 1]
+        cvm[c.b.uid] = subst_ssa_expr(c.value, vm, sm)
+      _lower_combine_ir_to_ssa(f.combine, cvm, sm, step_body)
+      raw_next = (
+        _cast_scalar(subst_ssa_expr(f.combined, cvm, sm), state_fields[0]),
+        *(_cast_scalar(subst_ssa_expr(c.combined, cvm, sm), state_fields[k + 1]) for k, c in enumerate(f.carries)),
+      )
+      if f.init is None:
+        first_vals = (
+          _cast_scalar(cvm[f.b.uid], state_fields[0]),
+          *(_cast_scalar(cvm[c.b.uid], state_fields[k + 1]) for k, c in enumerate(f.carries)),
+        )
+        next_vals = tuple(ops.select(is_first_idx, fv, nv) for fv, nv in zip(first_vals, raw_next))
+      else:
+        next_vals = raw_next
 
     # Run forward grid ssa.Recur and differentiate it using our exact ssa.Recur VJP!
     grid_res = tuple(ssa.Val(f"gr_h{k}", TensorType(ft, rec_shape)) for k, ft in enumerate(fields))

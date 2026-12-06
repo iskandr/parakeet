@@ -1153,14 +1153,17 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
   return ()
 
 
-def classify_fold_laws(fold: ir.Fold):
+def classify_fold_laws(fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()):
   """Classify algebraic properties of a ``Fold`` combiner using ``analyze_combiner_ir``."""
-  from ..transforms.algebraic_properties import analyze_combiner_ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
 
   left = [fold.a, *(c.a for c in fold.carries)]
   right = [fold.b, *(c.b for c in fold.carries)]
   outs = [fold.combined, *(c.combined for c in fold.carries)]
-  return analyze_combiner_ir(fold.combine, left, right, outs)
+  vals = [fold.value, *(c.value for c in fold.carries)]
+  inits = [fold.init, *(c.init for c in fold.carries)]
+  pos_f, nn_f = infer_fold_sign_fields(vals, body, inits)
+  return analyze_combiner_ir(fold.combine, left, right, outs, positive_fields=pos_f, nonneg_fields=nn_f)
 
 
 # ---------------------------------------------------------------------------
