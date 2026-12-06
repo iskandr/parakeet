@@ -28,6 +28,9 @@ from ..syntax.ir import (
   If,
   IndexFilter,
   IndexMap,
+  IndexReduce,
+  IndexScan,
+  IndexScatter,
   Load,
   ParLoop,
   ReleaseScope,
@@ -308,6 +311,25 @@ class ArrayMixin:
       def body(idx):
         self.emit(Store(dest.buf, self.index_expr(dest, idx), ops.cast(self.elem(src, idx), elt)))
 
+      if not dest.shape and parallel and src.buf is None and self.can_parallel((ONE,)):
+        # If evaluating a lazy 0-d array emits deferred reductions/loops (e.g. a reshaped
+        # (1,) reduction), wrap them in a 1-element IndexMap so GPU backends execute both
+        # forward and split-VJP backward completely on device with zero host round-trips.
+        # Plain scalar stores (e.g. np.asarray(scalar_expr)) splice directly so
+        # scalar_finalization fuses them with upstream IndexReduces on device.
+        tmp_blk: list = []
+        tmp_scope = self.new_scope("loop")
+        with self.in_block(tmp_blk, tmp_scope, loop=True, par=True):
+          body(())
+          self.emit(ReleaseScope(tmp_scope))
+        if any(isinstance(st, (IndexMap, IndexReduce, IndexScan, IndexScatter, ForRange)) for st in tmp_blk):
+          self.emit(IndexMap((ONE,), (Var("i", I),), tmp_blk, tmp_scope, False, True, self.loc()))
+          return
+        self.scope.owned.extend(tmp_scope.owned)
+        for st in tmp_blk:
+          if not isinstance(st, ReleaseScope):
+            self.emit(st)
+        return
     else:
       value = self.tmp(ops.cast(src, elt))
 

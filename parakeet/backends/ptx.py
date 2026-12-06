@@ -224,10 +224,10 @@ class PtxEntry:
 class PtxEmitter:
   """Lowers Parakeet loop IR into virtual-register PTX 7.8 instructions."""
 
-  def __init__(self, *, arch: str = "sm_80", ro_bufs: frozenset[int] = frozenset()) -> None:
+  def __init__(self, *, arch: str = "sm_80", ro_bufs: frozenset[int] = frozenset(), approx_math: bool = False) -> None:
     self.arch = arch
     self._has_bf16_cvt = _arch_supports_bf16_cvt(arch)
-    self._has_tanh_approx = _arch_supports_tanh_approx(arch)
+    self._has_tanh_approx = approx_math and _arch_supports_tanh_approx(arch)
     self.ro_bufs = ro_bufs
     self._counters: dict[str, int] = {"%p": 0, "%h": 0, "%r": 0, "%rd": 0, "%f": 0, "%fd": 0}
     self._label_id = 0
@@ -2209,7 +2209,7 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   ro_bufs = (
     frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
   )
-  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs, approx_math=bool(plan.extra.get("approx_math", False)))
   params, total_r, csize_r = em.load_params(plan.scalars, plan.bufs)
 
   gs = match_grid_stride_map(loop) if plan.extra.get("grid_stride") else None
@@ -2614,7 +2614,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   ro_bufs = (
     frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
   )
-  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs, approx_math=bool(plan.extra.get("approx_math", False)))
   params, _, _ = em.load_params(plan.scalars, plan.bufs)
 
   def coordinate(name: str) -> ir.Var:
@@ -2929,7 +2929,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   ro_bufs = (
     frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
   )
-  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs, approx_math=bool(plan.extra.get("approx_math", False)))
   params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
 
   r_cta, r_tid = em.new_b32(), em.new_b32()
@@ -3539,7 +3539,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   bn_shift = bn.bit_length() - 1
   bk_shift = bk.bit_length() - 1
 
-  em = PtxEmitter(arch=arch)
+  em = PtxEmitter(arch=arch, approx_math=bool(plan.extra.get("approx_math", False)))
   params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
 
   # Block / thread coordinates: 16 x 16 = 256 threads per CTA

@@ -81,7 +81,19 @@ def test_ptx_hardware_tanh_grid_stride_and_ro_cse():
   prev_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
   os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
   try:
-    with par.options(backend="cuda", device_threshold=1, verify=False):
+    with par.options(backend="cuda", device_threshold=1, verify=False, tensor_cores=False):
+      spec_fp32, _, _ = _tanh_bias_3d._prepare((x, b), {}, "cuda")
+      for k in spec_fp32.module.kernels:
+        p = k.device
+        if p is None:
+          continue
+        ptx_fp32 = emit_ptx_kernel(p, arch="sm_80")
+        assert ptx_fp32 is not None
+        verify_ptx(ptx_fp32)
+        # Strict FP32 mode must use accurate polynomial tanh, never approximate MUFU.TANH.
+        assert "tanh.approx.f32" not in ptx_fp32
+
+    with par.options(backend="cuda", device_threshold=1, verify=False, tensor_cores=True):
       spec_t, _, _ = _tanh_bias_3d._prepare((x, b), {}, "cuda")
       saw_hw_tanh = False
       saw_sw_tanh = False

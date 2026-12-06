@@ -188,3 +188,49 @@ def test_flash_bwd_bn64_bm32_tf32_and_fp32_register_blocked():
       os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
     else:
       os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+
+
+def _scalar_ce_loss(x, labels):
+  keep = labels != -100
+  shifted = x - np.max(x, axis=1, keepdims=True)
+  log_denom = np.log(np.sum(np.exp(shifted), axis=1))
+  picked = shifted[np.arange(x.shape[0]), labels]
+  losses = np.where(keep, -(picked - log_denom), 0)
+  total = np.sum(losses.reshape((1, -1)), axis=1)
+  count = np.sum(keep.reshape((1, -1)), axis=1).astype(x.dtype)
+  return (total / count).reshape(())
+
+
+def test_split_vjp_preserves_0d_reshaped_output():
+  from parakeet.transforms.vjp_split import compile_split_vjp
+
+  rng = np.random.default_rng(64)
+  x = rng.standard_normal((16, 32)).astype(np.float32)
+  labels = rng.integers(0, 32, size=(16,), dtype=np.int64)
+  built = compile_split_vjp(par.jit(_scalar_ce_loss), (x, labels), "multicore")
+  assert built is not None
+  split, passed = built
+  raw_out, saved_bufs, saved_scalars = split.fwd_spec.run(passed)
+  assert np.asarray(raw_out).shape == ()
+  ct = np.array(1.0, dtype=np.float32)
+  grads = split.bwd_spec.run([*passed, *saved_bufs, *saved_scalars, ct])
+  ref_val, ref_grad = par.value_and_grad(_scalar_ce_loss)(x, labels)
+  np.testing.assert_allclose(raw_out, ref_val, rtol=1e-5, atol=1e-5)
+  np.testing.assert_allclose(grads[0], ref_grad, rtol=1e-5, atol=1e-5)
+
+
+def test_fast_args_accepts_device_array_subclass():
+  from parakeet.api import DeviceArray
+
+  class _SubDeviceArray(DeviceArray):
+    pass
+
+  @par.jit
+  def _add_one(x):
+    return x + np.float32(1.0)
+
+  x = np.arange(8, dtype=np.float32)
+  spec, _, _ = _add_one._prepare((x,), {}, "c")
+  sub = _SubDeviceArray(x, None, 0)
+  out = spec.run([sub])
+  np.testing.assert_allclose(out, x + 1.0)

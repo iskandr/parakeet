@@ -437,6 +437,12 @@ def main():
     rendered,
     flags=re.S,
   )
+  release = bundles[0]["release"]
+  rendered = re.sub(
+    r"v\d+\.\d+\.\d+(?= was measured| candidate commit|/|\"|\))",
+    release,
+    rendered,
+  )
   page.write_text(rendered)
   render_guide(bundles)
 

@@ -422,7 +422,37 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   grad_ir_vals = inlined[n_primals:]
   if not all(isinstance(v, ArrayVal) for v in primal_ir_vals):
     return None
-  concrete_outs: list[ArrayVal] = list(primal_ir_vals)
+  concrete_outs: list[ArrayVal] = []
+  for c_out, ol, ir_res in zip(primal_ir_vals, out_leaves, ir_results):
+    if c_out.rank != ol.rank:
+      # Restore contiguous reshaped views (e.g. 0-d scalar loss reshaped from a (1,) buffer)
+      # whose backing SSA tensor kept the producer loop's physical shape.
+      if (
+        c_out.contig
+        and (ol.contig or isinstance(ir_res, ArrayResult))
+        and all(isinstance(d, Const) for d in ol.shape)
+        and all(isinstance(d, Const) for d in c_out.shape)
+      ):
+        ol_prod = 1
+        for d in ol.shape:
+          ol_prod *= int(d.value)
+        co_prod = 1
+        for d in c_out.shape:
+          co_prod *= int(d.value)
+        if ol_prod == co_prod:
+          c_out = ArrayVal(
+            c_out.elt,
+            ol.shape,
+            buf=c_out.buf,
+            offset=c_out.offset,
+            strides=_fad._row_major_strides(ol.shape),
+            contig=True,
+          )
+        else:
+          return None
+      else:
+        return None
+    concrete_outs.append(c_out)
 
   # Emit cotangent shape checks at the start of bwd_body (after split_idx)
   bwd_checks: list[Stmt] = []
