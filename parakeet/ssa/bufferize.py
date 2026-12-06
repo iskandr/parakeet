@@ -2125,6 +2125,7 @@ class _Bufferizer:
         and lowered_fold is not None
         and lowered_fold.op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
         and not lowered_fold.combine
+        and not lowered_fold.carries
       ):
         op_name = lowered_fold.op
         lowered_fold = None

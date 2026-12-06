@@ -439,7 +439,7 @@ class Expand(Stmt):
 
 
 VALID_SCATTER_OPS = frozenset(
-  {"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "fold", "assign"}
+  {"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "fold", "fold_carry", "assign"}
 )
 
 
@@ -449,7 +449,7 @@ class ScatterUpdate:
 
   Attributes:
     value: Scalar expression contributed by the current source coordinate.
-    op: Combining operation (``"add"``, ``"mul"``, ``"min"``, ``"max"``, bitwise op, ``"fold"``, or ``"assign"``).
+    op: Combining operation (``"add"``, ``"mul"``, ``"min"``, ``"max"``, bitwise op, ``"fold"``, coupled ``"fold_carry"``, or ``"assign"``).
     fold: Optional custom :class:`~parakeet.syntax.ir.Fold` when ``op == "fold"``.
     associative: Whether the combiner is proven associative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
     commutative: Whether the combiner is proven commutative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
@@ -1049,6 +1049,8 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
       out.append(s.where)
     for f in s.folds:
       out.append(f.value)
+      for sub in ir.walk_stmts(f.combine):
+        out.extend(ir.stmt_exprs(sub))
       out.append(f.combined)
       if f.init is not None:
         out.append(f.init)
@@ -1068,6 +1070,8 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
     out.extend(s.next_vals)
     if s.scan_fold is not None:
       f = s.scan_fold
+      for sub in ir.walk_stmts(f.combine):
+        out.extend(ir.stmt_exprs(sub))
       out.extend((f.value, f.combined))
       if f.init is not None:
         out.append(f.init)
@@ -1092,9 +1096,15 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
     for u in s.updates:
       out.append(u.value)
       if u.fold is not None:
+        for sub in ir.walk_stmts(u.fold.combine):
+          out.extend(ir.stmt_exprs(sub))
         out.append(u.fold.combined)
         if u.fold.init is not None:
           out.append(u.fold.init)
+        for c in u.fold.carries:
+          out.append(c.combined)
+          if c.init is not None:
+            out.append(c.init)
     return tuple(out)
   if isinstance(s, SliceView):
     return (s.base, *s.starts, *s.stops, *s.steps)

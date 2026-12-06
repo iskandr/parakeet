@@ -4963,9 +4963,9 @@ class Elaborator(ArrayMixin):
       and isinstance(node.args[1], (ast.GeneratorExp, ast.ListComp))
       and not isinstance(node.args[0], ast.Starred)
     ):
-      from ..lib.adverbs import _scatter_add_entry
+      from ..lib.adverbs import _scatter_add_entry, _scatter_reduce_entry
 
-      if getattr(fn, "impl", None) is _scatter_add_entry:
+      if getattr(fn, "impl", None) in (_scatter_add_entry, _scatter_reduce_entry):
         return self._scatter_from_genexp(node.args[0], node.args[1], node)
     args: list = []
     for a in node.args:

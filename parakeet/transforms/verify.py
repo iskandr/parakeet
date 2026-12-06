@@ -494,6 +494,7 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
           _fail(fn, phase, f"IndexScatter rank mismatch: {len(s.shape)} dims vs {len(s.index)} indices")
         if not s.updates:
           _fail(fn, phase, "empty scatter")
+        expect_carries = 0
         for u in s.updates:
           if u.op not in (
             "add",
@@ -507,17 +508,32 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
             "or",
             "xor",
             "fold",
+            "fold_carry",
             "assign",
           ):
             _fail(fn, phase, f"IndexScatter has unknown op {u.op!r}")
-          if u.op == "fold" and u.fold is None:
-            _fail(fn, phase, "IndexScatter update with op='fold' requires a Fold combiner")
-          if u.fold is not None and u.fold.init is not None:
-            check_expr(u.fold.init, visible, "IndexScatter fold init")
+          if expect_carries > 0:
+            if u.op != "fold_carry":
+              _fail(fn, phase, f"IndexScatter expected coupled op='fold_carry', got {u.op!r}")
+            expect_carries -= 1
+          elif u.op == "fold_carry":
+            _fail(fn, phase, "IndexScatter op='fold_carry' must immediately follow an owning op='fold' update")
+          elif u.op == "fold":
+            if u.fold is None:
+              _fail(fn, phase, "IndexScatter update with op='fold' requires a Fold combiner")
+            expect_carries = len(u.fold.carries)
+          if u.fold is not None:
+            if u.fold.init is not None:
+              check_expr(u.fold.init, visible, "IndexScatter fold init")
+            for c in u.fold.carries:
+              if c.init is not None:
+                check_expr(c.init, visible, "IndexScatter fold carry init")
           if not isinstance(u.buf.type, BufType):
             _fail(fn, phase, f"IndexScatter destination {u.buf.name} has non-buffer type {u.buf.type}")
           if u.buf.uid not in visible:
             _fail(fn, phase, f"IndexScatter destination {u.buf.name} is not in scope")
+        if expect_carries != 0:
+          _fail(fn, phase, f"IndexScatter missing {expect_carries} coupled 'fold_carry' update(s)")
         if not _is_int(s.dest_size.type):
           _fail(fn, phase, f"IndexScatter dest_size has non-integer type {s.dest_size.type}")
         check_expr(s.dest_size, visible, "IndexScatter dest_size")
@@ -542,8 +558,13 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
             mc = visible.mark()
             visible.add(u.fold.a.uid)
             visible.add(u.fold.b.uid)
+            for c in u.fold.carries:
+              visible.add(c.a.uid)
+              visible.add(c.b.uid)
             check_block(u.fold.combine, visible)
             check_expr(u.fold.combined, visible, "IndexScatter fold combiner")
+            for c in u.fold.carries:
+              check_expr(c.combined, visible, "IndexScatter fold carry combiner")
             visible.pop_to(mc)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):

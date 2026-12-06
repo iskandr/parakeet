@@ -683,8 +683,13 @@ def _schedule_stmt(
       if u.op == "fold":
         if u.fold is None:
           return False
+        if u.fold.carries:
+          # Coupled multi-field scatters parallelize via CPU privatization when all fields have proven identities.
+          return False if is_gpu else (u.fold.init is not None and all(c.init is not None for c in u.fold.carries))
         # GPU lock-free CAS atomics do not require an identity; CPU privatization requires u.fold.init
         return True if is_gpu else (u.fold.init is not None)
+      if u.op == "fold_carry":
+        return not is_gpu
       return fold_identity(u.op, u.buf.type.elt) is not None
 
     assoc = bool(s.updates) and all(_scatter_update_parallelizable(u) for u in s.updates)

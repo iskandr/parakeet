@@ -1879,11 +1879,237 @@ def _const_from_inferred_identity(raw, elt) -> Const | None:
   return None
 
 
+def _is_structured_scatter_values(v) -> bool:
+  """True when ``values`` is a tuple or named record of 1-d arrays (not a tuple of scalar literals)."""
+  from ..syntax.records import record_type
+
+  if record_type(v) is not None:
+    return True
+  if isinstance(v, tuple) and len(v) > 0:
+    return all(isinstance(x, (ArrayVal, np.ndarray, list)) or _is_structured_scatter_values(x) for x in v)
+  return False
+
+
+def _flatten_scatter_values(el, v):
+  """Flatten a tuple or named record of 1-d arrays into ``(tree, flat_arrays)``."""
+  from ..syntax.records import record_type
+  from .numpy_lib import _arr
+
+  arrs: list[ArrayVal] = []
+
+  def walk(node):
+    rec = record_type(node)
+    if rec is not None:
+      return ("tuple", rec, tuple(walk(item) for item in rec.values(node)))
+    if isinstance(node, tuple):
+      if not node:
+        raise el.error(TypeInferenceError, "scatter_reduce() structured values cannot contain an empty tuple")
+      return ("tuple", None, tuple(walk(item) for item in node))
+    arr = _arr(el, node)
+    if arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d arrays in structured values")
+    idx_k = len(arrs)
+    arrs.append(arr)
+    return ("leaf", idx_k)
+
+  tree = walk(v)
+  return tree, arrs
+
+
+def _flatten_scatter_scalars(el, v, what: str):
+  """Flatten a tuple or named record of scalars into ``(tree, flat_exprs)``."""
+  from ..syntax.records import record_type
+
+  vals: list[Expr] = []
+
+  def walk(node):
+    rec = record_type(node)
+    if rec is not None:
+      return ("tuple", rec, tuple(walk(item) for item in rec.values(node)))
+    if isinstance(node, tuple):
+      if not node:
+        raise el.error(TypeInferenceError, f"{what} cannot contain an empty tuple")
+      return ("tuple", None, tuple(walk(item) for item in node))
+    s = el.as_scalar(node, what)
+    idx_k = len(vals)
+    vals.append(s)
+    return ("leaf", idx_k)
+
+  tree = walk(v)
+  return tree, vals
+
+
+def _same_scatter_tree_shape(a, b) -> bool:
+  if a[0] != b[0]:
+    return False
+  if a[0] == "leaf":
+    return True
+  return len(a[2]) == len(b[2]) and all(_same_scatter_tree_shape(x, y) for x, y in zip(a[2], b[2]))
+
+
+def _unflatten_scatter_tree(tree, items: list):
+  if tree[0] == "leaf":
+    return items[tree[1]]
+  _, rec, children = tree
+  built = [_unflatten_scatter_tree(ch, items) for ch in children]
+  return rec.build(built) if rec is not None else tuple(built)
+
+
+def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
+  """Multi-field coupled scatter-reduce for tuple / NamedTuple / dataclass / @par.record ``values``."""
+  from ..ndtypes import join
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
+  from .numpy_lib import _scatter_reduce_multi
+
+  val_tree, val_arrays = _flatten_scatter_values(el, values)
+  for va in val_arrays:
+    el.check(cmp("eq", idx_arr.shape[0], va.shape[0]), "ValueError", "scatter_reduce() idx and values lengths differ")
+
+  init_exprs: list[Expr | None]
+  if init is None:
+    init_exprs = [None] * len(val_arrays)
+  else:
+    init_tree, flat_inits = _flatten_scatter_scalars(el, init, "scatter_reduce() init")
+    if not _same_scatter_tree_shape(val_tree, init_tree):
+      raise el.error(
+        TypeInferenceError,
+        "scatter_reduce() init structure must match structured values",
+      )
+    init_exprs = list(flat_inits)
+
+  # Allow string ops / native ufuncs to apply field-wise across structured values
+  f = _as_combiner_ufunc(op)
+  if isinstance(op, str) or (isinstance(f, prims.UFunc) and f.name in _SCATTER_NATIVE_OPS):
+    outs = [
+      _scatter_reduce_entry(el, size, idx_arr, va, op=op, where=where_arr, init=ie)
+      for va, ie in zip(val_arrays, init_exprs, strict=True)
+    ]
+    return _unflatten_scatter_tree(val_tree, outs)
+
+  acc_types = [
+    va.elt.strong if ie is None else join(va.elt, ie.type).strong for va, ie in zip(val_arrays, init_exprs, strict=True)
+  ]
+
+  # Stabilize per-field accumulator types via fixed-point trial evaluation
+  el.loop_depth += 1
+  try:
+    for _ in range(6):
+      ta_flat = [Var(f"acc_{k}", t) for k, t in enumerate(acc_types)]
+      tb_flat = [Var(f"val_{k}", va.elt.strong) for k, va in enumerate(val_arrays)]
+      ta = _unflatten_scatter_tree(val_tree, ta_flat)
+      tb = _unflatten_scatter_tree(val_tree, tb_flat)
+      with el.trial():
+        tr = el.call(f, [ta, tb])
+        ret_tree, ret_flat = _flatten_scatter_scalars(el, tr, "scatter_reduce() combiner result")
+        if not _same_scatter_tree_shape(val_tree, ret_tree):
+          raise el.error(
+            TypeInferenceError,
+            "scatter_reduce() combiner return structure must match structured values",
+          )
+        r_types = [r.type.strong for r in ret_flat]
+      new_types = [join(at, rt).strong for at, rt in zip(acc_types, r_types, strict=True)]
+      if all(nt is ot for nt, ot in zip(new_types, acc_types, strict=True)):
+        break
+      acc_types = new_types
+    else:
+      raise el.error(TypeInferenceError, "scatter_reduce() combiner result types do not stabilise")
+  finally:
+    el.loop_depth -= 1
+
+  a_vars = [Var(f"acc_{k}", t) for k, t in enumerate(acc_types)]
+  b_vars = [Var(f"val_{k}", t) for k, t in enumerate(acc_types)]
+  combine_block: list = []
+  with el.in_block(combine_block, loop=True):
+    res = el.call(f, [_unflatten_scatter_tree(val_tree, a_vars), _unflatten_scatter_tree(val_tree, b_vars)])
+    out_tree, out_flat = _flatten_scatter_scalars(el, res, "scatter_reduce() combiner result")
+    if not _same_scatter_tree_shape(val_tree, out_tree):
+      raise el.error(
+        TypeInferenceError,
+        "scatter_reduce() combiner return structure must match structured values",
+      )
+    combined_exprs = [cast(e, t) for e, t in zip(out_flat, acc_types, strict=True)]
+
+  laws = analyze_combiner_ir(combine_block, a_vars, b_vars, combined_exprs)
+  assoc = bool(laws) and all(law.associative for law in laws)
+  comm = bool(laws) and all(law.commutative for law in laws)
+
+  path_to_id: dict[str, object] = {}
+  for law in laws:
+    if law.associative and law.identity is not None:
+      for idx_p, lp in enumerate(law.leaf_paths):
+        if idx_p < len(law.identity):
+          path_to_id[lp] = law.identity[idx_p]
+
+  proven_ids = [
+    _const_from_inferred_identity(path_to_id.get(av.name), t) if (assoc and comm) else None
+    for av, t in zip(a_vars, acc_types, strict=True)
+  ]
+  any_proven_ids = [
+    _const_from_inferred_identity(path_to_id.get(av.name), t) for av, t in zip(a_vars, acc_types, strict=True)
+  ]
+
+  buf_inits: list[Expr] = []
+  for ie, pid, t in zip(init_exprs, any_proven_ids, acc_types, strict=True):
+    if ie is not None:
+      buf_inits.append(cast(ie, t))
+    elif pid is not None:
+      buf_inits.append(pid)
+    else:
+      raise el.error(
+        StaticValueError,
+        "scatter_reduce() could not infer an identity for this combiner; please pass an explicit init= value",
+      )
+
+  carries = [
+    ir.Carry(
+      result=Var(f"sc_c{k}", acc_types[k]),
+      value=Const(0, acc_types[k]),
+      a=a_vars[k],
+      b=b_vars[k],
+      combined=combined_exprs[k],
+      init=proven_ids[k],
+    )
+    for k in range(1, len(acc_types))
+  ]
+  fold = ir.Fold(
+    result=Var("sc_res", acc_types[0]),
+    value=Const(0, acc_types[0]),
+    a=a_vars[0],
+    b=b_vars[0],
+    combine=combine_block,
+    combined=combined_exprs[0],
+    init=proven_ids[0],
+    op="structured" if assoc else None,
+    carries=carries,
+  )
+
+  outs = _scatter_reduce_multi(
+    el,
+    size,
+    idx_arr,
+    val_arrays,
+    acc_types,
+    buf_inits,
+    fold,
+    where=where_arr,
+    associative=assoc,
+    commutative=comm,
+  )
+  # Preserve the user's record/tuple wrapper (preferring val_tree when combiner returned a plain tuple for a record)
+  return_tree = out_tree if (out_tree[0] == "tuple" and out_tree[1] is not None) else val_tree
+  return _unflatten_scatter_tree(return_tree, outs)
+
+
 def _scatter_reduce_entry(el, n, idx, values, op="add", where=None, init=None):
-  """Generalized ``ReduceByIndex`` scatter-reduce: return a 1-d array of length
-  ``n`` initialized to ``init`` (or the combiner's inferred identity) where
-  ``out[idx[i]] = op(out[idx[i]], values[i])`` for every ``i`` (optionally
-  guarded by ``where``).
+  """Generalized ``ReduceByIndex`` scatter-reduce: return a 1-d array (or matching
+  tuple/record of 1-d arrays) of length ``n`` initialized to ``init`` (or the
+  combiner's inferred identity) where ``out[idx[i]] = op(out[idx[i]], values[i])``
+  for every ``i`` (optionally guarded by ``where``).
+
+  ``values`` may be a single 1-d array or a tuple / named record
+  (``NamedTuple`` / ``@dataclass`` / ``@par.record``) of same-length 1-d arrays
+  whose fields are updated atomically together per bin.
 
   ``op`` accepts either a shorthand name (``"add"``/``"sum"``, ``"mul"``/``"prod"``,
   ``"min"``, ``"max"``, ``"bitand"``, ``"bitor"``, ``"bitxor"``, ``"assign"``)
@@ -1898,6 +2124,23 @@ def _scatter_reduce_entry(el, n, idx, values, op="add", where=None, init=None):
   from ..transforms.algebraic_properties import analyze_combiner_ir
   from .numpy_lib import _arr
   from .numpy_lib import _scatter_reduce as _emit_scatter_reduce
+
+  if _is_structured_scatter_values(values):
+    size = cast(el.as_scalar(n, "n"), I)
+    el.check(cmp("ge", size, ZERO), "ValueError", "scatter_reduce() length must not be negative")
+    idx_arr = _arr(el, idx)
+    if idx_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx array")
+    if idx_arr.elt.kind not in "iu":
+      raise el.error(TypeInferenceError, f"scatter_reduce() idx must be integer, got {idx_arr.elt}")
+    where_arr = _arr(el, where) if where is not None else None
+    if where_arr is not None:
+      if where_arr.rank != 1:
+        raise el.error(TypeInferenceError, "scatter_reduce() where mask must be 1-d")
+      el.check(
+        cmp("eq", idx_arr.shape[0], where_arr.shape[0]), "ValueError", "scatter_reduce() idx and where lengths differ"
+      )
+    return _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init)
 
   if isinstance(op, str):
     key = _SCATTER_OP_ALIASES.get(op)
@@ -2087,8 +2330,20 @@ def _scatter_reduce_entry(el, n, idx, values, op="add", where=None, init=None):
 
 
 class _ScatterReduceFunction(LibFunction):
-  def __call__(self, n, idx, values, op="add", where=None, init=None):
-    return super().__call__(n, idx, values, op=op, where=where, init=init)
+  def __call__(self, *args, **kwargs):
+    # Support 2-arg Python generator/iterable form outside @par.jit (for scatter / iscatter aliases):
+    # par.scatter(n, ((idx[i], vals[i]) for i in range(N) if ...))
+    if len(args) == 2 and "values" not in kwargs and not isinstance(args[1], np.ndarray):
+      n = int(args[0])
+      if n < 0:
+        raise ValueError("scatter_reduce() length must not be negative")
+      pairs = list(args[1])
+      if not pairs:
+        return np.zeros(n, dtype=np.float64)
+      ks = np.asarray([p[0] for p in pairs], dtype=np.int64)
+      vs = np.asarray([p[1] for p in pairs])
+      return super().__call__(n, ks, vs, **kwargs)
+    return super().__call__(*args, **kwargs)
 
 
 scatter_reduce = _ScatterReduceFunction("scatter_reduce", _scatter_reduce_entry)
