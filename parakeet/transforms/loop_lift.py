@@ -445,7 +445,16 @@ def _match_rmw_expr(
     ):
       return resolved.op, x, rmw_y
   # Also handle select(rhs > Load(buf, idx), rhs, Load(buf, idx)) -> max (and < -> min)
-  if isinstance(resolved, Prim) and resolved.op == "select" and len(resolved.args) == 3:
+  # Only for non-float buffers: on floats, select(rhs > old, rhs, old) ignores rhs=NaN,
+  # whereas ScatterUpdate(op="max"/"min") uses NaN-propagating Prim("max"/"min").
+  buf_elt = buf.type.elt if isinstance(buf.type, BufType) else buf.type
+  if (
+    buf_elt.kind != "f"
+    and isinstance(resolved, Prim)
+    and resolved.op == "select"
+    and resolved.type.kind != "f"
+    and len(resolved.args) == 3
+  ):
     orig_args = val.args if isinstance(val, Prim) and val.op == "select" and len(val.args) == 3 else resolved.args
     cond, t_v, f_v = orig_args
     cond_r = _resolve_expr(cond, defs, set(), depth=4)
