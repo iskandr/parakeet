@@ -467,7 +467,10 @@ def _canonical_slice(
             s.parallel,
             None if s.where is None else ekey(s.where),
             bkey(s.body),
-            tuple((vkey(u.buf), u.op, ekey(u.value)) for u in s.updates),
+            tuple(
+              (vkey(u.buf), u.op, ekey(u.value), None if u.fold is None else fkey(u.fold), u.associative, u.commutative)
+              for u in s.updates
+            ),
           )
         )
       elif isinstance(s, ir.IndexWavefront):

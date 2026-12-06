@@ -1,4 +1,4 @@
-# Algebraic optimization
+# Data-parallel optimization
 
 Parakeet infers algebraic properties per specialization (alongside types, ranks,
 shapes, and layouts), builds an
@@ -10,13 +10,13 @@ layer-name special cases.
 
 ---
 
-## 1. Core [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph) ([`AlgExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgExpr) + [`AlgebraicRelation`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicRelation)) {#algebraic-property-inference}
+## 1. Core data-parallel analysis graph ([`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph)) {#algebraic-property-inference}
 
 Defined in `parakeet/transforms/algebraic_graph.py`,
 [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph)
 provides a single finite, non-recursive DAG used by `Specialization.algebra`,
 VRAM streaming (`memory_budget.py`), and algebraic rewrites (see the
-[IR & algebraic graph reference](ir-reference.md) for every node's fields):
+[IR & data-parallel graph reference](ir-reference.md) for every node's fields):
 
 ### Operator nodes ([`AlgExpr`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgExpr))
 
@@ -53,7 +53,7 @@ Shared incremental `AnalysisContext` caches `(def_use, index_facts, buffer_alias
 
 ---
 
-## 2. Per-specialization algebraic property inference (`spec.algebra`)
+## 2. Per-specialization property inference (`spec.algebra`) {#per-specialization-algebraic-property-inference}
 
 Algebraic properties in Python are **never inferred on an untyped function in
 the abstract** — `a + b` means exact integer addition on `int64`, floating-point
@@ -156,7 +156,7 @@ tile so all `G` query heads share one SRAM load of `K` and `V`.
 
 ---
 
-## 4. Cross-statement algebraic graph rewrites
+## 4. Cross-statement data-parallel graph rewrites {#cross-statement-algebraic-graph-rewrites}
 
 Powered by [`AlgebraicGraph`](ir-reference.md#parakeet.transforms.algebraic_graph.AlgebraicGraph), `algebraic_rewrites.py` applies algebraic
 identities across top-level statements and helper boundaries before fusion and
@@ -260,7 +260,7 @@ readout:
 
 ## 7. Structure-preserving shortcuts
 
-### Algebraic rematerialization in reverse-mode AD {#algebraic-rematerialization}
+### Data-parallel rematerialization in reverse-mode AD {#algebraic-rematerialization}
 
 <a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a>
 

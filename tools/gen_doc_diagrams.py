@@ -400,7 +400,7 @@ def gen_fusion() -> str:
   out = [_svg_open(w, h, "Vertical, filter-reduce, and sibling fusion eliminate intermediate arrays")]
   out.append(
     _title(
-      "Algebraic Fusion: Collapsing Memory Passes",
+      "Data-Parallel Fusion: Collapsing Memory Passes",
       "Producer-consumer chains, boolean filters, and sibling passes merge before loop lowering.",
     )
   )
@@ -1738,7 +1738,7 @@ def gen_compiler_overview() -> str:
     _text(
       55,
       376,
-      "Algebraic Fusion, Monoidal Tiling & Scheduling",
+      "Data-Parallel Fusion, Monoidal Tiling & Scheduling",
       size=11.8,
       weight="700",
       fill=GREEN_DARK,

@@ -872,7 +872,17 @@ class _Bufferizer:
         [self._lower_legacy_stmt(t) for t in s.body],
         lx(s.dest_size),
         lx(s.target),
-        [ir.ScatterUpdate(u.buf, lx(u.value), u.op) for u in s.updates],
+        [
+          ir.ScatterUpdate(
+            u.buf,
+            lx(u.value),
+            u.op,
+            None if u.fold is None else self._lower_fold(u.fold),
+            u.associative,
+            u.commutative,
+          )
+          for u in s.updates
+        ],
         s.scope,
         s.parallel,
         s.loc,
@@ -2109,16 +2119,35 @@ class _Bufferizer:
     has_assign = False
     for u, db in zip(s.updates, dst_bindings):
       op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
+      lowered_fold = None if u.fold is None else self._lower_fold(u.fold)
+      if (
+        op_name == "fold"
+        and lowered_fold is not None
+        and lowered_fold.op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
+        and not lowered_fold.combine
+      ):
+        op_name = lowered_fold.op
+        lowered_fold = None
       if op_name == "assign":
         has_assign = True
       ir_updates.append(
-        ir.ScatterUpdate(db.buf_var, _cast_if_needed(self._lower_expr(u.value), db.buf_var.type.elt), op_name)
+        ir.ScatterUpdate(
+          db.buf_var,
+          _cast_if_needed(self._lower_expr(u.value), db.buf_var.type.elt),
+          op_name,
+          lowered_fold,
+          u.associative,
+          u.commutative,
+        )
       )
 
-    # Critical invariant: ordered=True or op="assign" MUST NEVER parallelize!
-    is_parallel = bool(s.parallel) and (not s.ordered) and (not has_assign)
+    # Critical invariant: ordered=True, op="assign", or non-commutative/non-associative combiners MUST NEVER parallelize!
+    is_parallel = (
+      bool(s.parallel)
+      and (not s.ordered)
+      and (not has_assign)
+      and all(u.associative and u.commutative for u in ir_updates)
+    )
 
     # Fast path: when a parallel additive Scatter has a bijective row-major affine target
     # over a subset of its indices covering [0, dest_size) (e.g., backward matmul dX = dY @ W^T

@@ -175,15 +175,24 @@ parallel atomics on CUDA, sibling fusion for shared `idx`, and an exact gather
 adjoint under [`par.grad`](api.md#parakeet.grad). Also triggered by `np.bincount`, `np.add.at`, and
 canonical `out[idx[i]] += v` loops.
 
-### `par.scatter_reduce(n, idx, vals, op="add", where=None)` {#scatter_reduce}
+### `par.scatter_reduce(n, idx, vals, op="add", where=None, init=None)` {#scatter_reduce}
 
-Associative scatter-reduce supporting `op` in `"add"`/`"sum"`, `"mul"`/`"prod"`,
-`"min"`, or `"max"` (or the matching NumPy ufunc) with optional `where` mask.
-Multiple calls sharing `(idx, where)` fuse into a single multi-channel
-[`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) / [`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter).
+Generalized scatter-reduce supporting shorthand names (`"add"`/`"sum"`,
+`"mul"`/`"prod"`, `"min"`, `"max"`, `"bitand"`, `"bitor"`, `"bitxor"`,
+`"assign"`) or **any user-defined binary callable** `(acc, val) -> new_acc`
+(NumPy ufuncs such as `np.logaddexp`, Python lambdas, or `@par.jit` functions),
+with optional `where` mask and explicit `init`. Associativity, commutativity,
+canonical primitive ops, and identities are inferred from the combiner IR via
+`analyze_combiner_ir` to dispatch native hardware atomics, lock-free CUDA
+`atomicCAS` loops, thread-privatized multicore merges, or deterministic
+sequential execution. Multiple calls sharing `(idx, where)` fuse into a single
+multi-channel [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) /
+[`IndexScatter`](ir-reference.md#parakeet.syntax.ir.IndexScatter).
 
 ```python
 group_max = par.scatter_reduce(n_groups, keys, vals, op="max", where=valid)
+group_lse = par.scatter_reduce(n_groups, keys, vals, op=np.logaddexp)
+group_or  = par.scatter_reduce(n_groups, keys, probs, op=lambda a, b: a + b - a * b, init=0.0)
 ```
 
 ---

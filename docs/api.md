@@ -249,7 +249,7 @@ Lazy module-level boolean attribute (`bool`) that probes the local C toolchain o
 
 ---
 
-## Algebraic inspection & rewrites
+## Data-parallel inspection & rewrites {#algebraic-inspection-rewrites}
 
 Algebraic properties and peak memory footprints are inferred per specialization
 on [`Specialization.algebra`](#parakeet.Specialization.algebra) and

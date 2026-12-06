@@ -368,6 +368,9 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       for d in s.shape:
         check_expr(d, vis_ssa, vis_vars, "legacy IndexScatter shape")
       check_expr(s.dest_size, vis_ssa, vis_vars, "legacy IndexScatter dest_size")
+      for u in s.updates:
+        if u.fold is not None and u.fold.init is not None:
+          check_expr(u.fold.init, vis_ssa, vis_vars, "legacy IndexScatter fold init")
       mv = vis_vars.mark()
       for v in s.index:
         vis_vars.add(v.uid)
@@ -376,6 +379,14 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       check_expr(s.target, vis_ssa, vis_vars, "legacy IndexScatter target")
       for u in s.updates:
         check_expr(u.value, vis_ssa, vis_vars, "legacy IndexScatter value")
+        if u.fold is not None:
+          mfc = vis_vars.mark()
+          vis_vars.add(u.fold.a.uid)
+          vis_vars.add(u.fold.b.uid)
+          for sub in u.fold.combine:
+            check_legacy_stmt(sub, vis_ssa, vis_vars)
+          check_expr(u.fold.combined, vis_ssa, vis_vars, "legacy IndexScatter fold combiner")
+          vis_vars.pop_to(mfc)
       if s.where is not None:
         check_expr(s.where, vis_ssa, vis_vars, "legacy IndexScatter where")
       vis_vars.pop_to(mv)
@@ -783,6 +794,16 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           check_expr(dst_e, vis_ssa, vis_vars, "ssa.Scatter dest")
         for u in s.updates:
           check_expr(u.value, vis_ssa, vis_vars, "ssa.Scatter update value")
+          if u.fold is not None:
+            if u.fold.init is not None:
+              check_expr(u.fold.init, vis_ssa, vis_vars, "ssa.Scatter fold init")
+            mfc = vis_vars.mark()
+            vis_vars.add(u.fold.a.uid)
+            vis_vars.add(u.fold.b.uid)
+            for sub in u.fold.combine:
+              check_legacy_stmt(sub, vis_ssa, vis_vars)
+            check_expr(u.fold.combined, vis_ssa, vis_vars, "ssa.Scatter fold combiner")
+            vis_vars.pop_to(mfc)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"ssa.Scatter where guard has non-scalar type {s.where.type}")
