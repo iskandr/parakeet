@@ -4832,13 +4832,97 @@ class _VJPBuilder:
     """
     idx_pos = {v.uid: k for k, v in enumerate(domain_indices)}
 
+    # Build a lightweight div-mod coordinate simplifier over ``local_stmts`` so that
+    # reshape round-trips like ``flat = i * W + j; q = flat // W; r = flat - q * W``
+    # resolve ``q -> i`` and ``r -> j`` and match Rule 1 (pure Map / Reduce) instead
+    # of falling through to atomic Rule 2 Scatter.
+    local_defs: dict[int, ir.Expr] = {}
+    for st in local_stmts:
+      if isinstance(st, ssa.Const):
+        local_defs[st.result.uid] = st.value
+      elif isinstance(st, ir.Assign):
+        local_defs[st.var.uid] = st.value
+
+    def _strip_i64(e: ir.Expr) -> ir.Expr:
+      while (
+        isinstance(e, ir.Cast)
+        and e.type.kind == "i"
+        and e.type.bits == 64
+        and e.arg.type.kind == "i"
+        and e.arg.type.bits == 64
+      ):
+        e = e.arg
+      return e
+
+    def _resolve_coord(e: ir.Expr, depth: int = 8) -> ir.Expr:
+      if depth <= 0:
+        return e
+      cur = _strip_i64(e)
+      if isinstance(cur, ir.Var) and cur.uid in idx_pos:
+        return cur
+      if isinstance(cur, (ir.Var, ssa.Val)) and cur.uid in local_defs:
+        rhs = _strip_i64(local_defs[cur.uid])
+        if isinstance(rhs, ir.Var) and rhs.uid in idx_pos:
+          return rhs
+        # q = floordiv(a * W + b, W) -> a when b is domain var with extent W
+        if isinstance(rhs, ir.Prim) and rhs.op == "floordiv" and len(rhs.args) == 2:
+          num = _strip_i64(rhs.args[0])
+          den = _strip_i64(rhs.args[1])
+          if isinstance(num, (ir.Var, ssa.Val)) and num.uid in local_defs:
+            num = _strip_i64(local_defs[num.uid])
+          if isinstance(num, ir.Prim) and num.op == "add" and len(num.args) == 2:
+            a0, a1 = _strip_i64(num.args[0]), _strip_i64(num.args[1])
+            for mul_t, rem_t in ((a0, a1), (a1, a0)):
+              rem_r = _resolve_coord(rem_t, depth - 1)
+              if (
+                isinstance(rem_r, ir.Var)
+                and rem_r.uid in idx_pos
+                and self._dims_equal(domain_shape[idx_pos[rem_r.uid]], den)
+                and isinstance(mul_t, ir.Prim)
+                and mul_t.op == "mul"
+                and len(mul_t.args) == 2
+              ):
+                m0, m1 = _strip_i64(mul_t.args[0]), _strip_i64(mul_t.args[1])
+                if self._dims_equal(m1, den):
+                  return _resolve_coord(m0, depth - 1)
+                if self._dims_equal(m0, den):
+                  return _resolve_coord(m1, depth - 1)
+        # r = sub(flat, mul(q, W)) -> b when flat = a * W + b and q resolves to a
+        if isinstance(rhs, ir.Prim) and rhs.op == "sub" and len(rhs.args) == 2:
+          lhs = _strip_i64(rhs.args[0])
+          sub_r = _strip_i64(rhs.args[1])
+          if isinstance(lhs, (ir.Var, ssa.Val)) and lhs.uid in local_defs:
+            lhs = _strip_i64(local_defs[lhs.uid])
+          if (
+            isinstance(lhs, ir.Prim)
+            and lhs.op == "add"
+            and len(lhs.args) == 2
+            and isinstance(sub_r, ir.Prim)
+            and sub_r.op == "mul"
+            and len(sub_r.args) == 2
+          ):
+            q_e, d_e = _strip_i64(sub_r.args[0]), _strip_i64(sub_r.args[1])
+            q_r = _resolve_coord(q_e, depth - 1)
+            a0, a1 = _strip_i64(lhs.args[0]), _strip_i64(lhs.args[1])
+            for mul_t, rem_t in ((a0, a1), (a1, a0)):
+              if isinstance(mul_t, ir.Prim) and mul_t.op == "mul" and len(mul_t.args) == 2:
+                m0, m1 = _strip_i64(mul_t.args[0]), _strip_i64(mul_t.args[1])
+                m0_r = _resolve_coord(m0, depth - 1)
+                m1_r = _resolve_coord(m1, depth - 1)
+                if (_dim_key(m0_r) == _dim_key(q_r) and self._dims_equal(m1, d_e)) or (
+                  _dim_key(m1_r) == _dim_key(q_r) and self._dims_equal(m0, d_e)
+                ):
+                  return _resolve_coord(rem_t, depth - 1)
+      return e
+
     # Group tensor contributions by (orig_target.uid, exact coords structural key)
     grouped_tensors: list[tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = []
     group_map: dict[tuple, int] = {}
-    for raw_tgt, coords, dval in pb.tensor_contribs:
+    for raw_tgt, raw_coords, dval in pb.tensor_contribs:
       tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
       if tgt.uid in self.non_wrt_param_uids or not _is_float_val(tgt):
         continue
+      coords = tuple(_resolve_coord(c) for c in raw_coords)
       key = (tgt.uid, tuple(_dim_key(c) for c in coords))
       pos = group_map.get(key)
       if pos is None:
@@ -4847,12 +4931,85 @@ class _VJPBuilder:
       else:
         grouped_tensors[pos][2].append(dval)
 
+    # Hoist expensive shared adjoint expressions (e.g. ``d_h * (1 - tanh(pre)^2)`` shared
+    # between ``d(x @ w1)`` and ``d(b1)``) into a single ``ssa.Map`` so downstream consumers
+    # (including broadcast reductions -> column_reduce) never recompute transcendental ops!
+    _EXPENSIVE_OPS = frozenset(
+      {
+        "tanh",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log2",
+        "log10",
+        "log1p",
+        "sin",
+        "cos",
+        "tan",
+        "asin",
+        "acos",
+        "atan",
+        "sinh",
+        "cosh",
+        "asinh",
+        "acosh",
+        "atanh",
+        "sqrt",
+        "rsqrt",
+        "cbrt",
+        "erf",
+        "erfc",
+        "pow",
+        "lgamma",
+      }
+    )
+    shared_dval_tensors: dict[int, ssa.Val] = {}
+    if len(grouped_tensors) >= 2 and domain_shape:
+      dval_counts: dict[int, int] = {}
+      dval_exprs: dict[int, tuple[ir.Expr, ScalarType]] = {}
+      for tgt, _, dvals in grouped_tensors:
+        if len(dvals) == 1 and isinstance(dvals[0], (ir.Var, ssa.Val)):
+          uid = dvals[0].uid
+          dval_counts[uid] = dval_counts.get(uid, 0) + 1
+          dval_exprs.setdefault(uid, (dvals[0], tgt.dtype))
+      for uid, cnt in dval_counts.items():
+        if cnt < 2:
+          continue
+        dv_expr, dv_t = dval_exprs[uid]
+        pruned = self._prune_local_stmts(local_stmts, (dv_expr, where))
+        has_expensive = any(
+          isinstance(n, ir.Prim) and n.op in _EXPENSIVE_OPS
+          for st in pruned
+          for e in ssa_stmt_reads(st)
+          for n in walk_ssa_expr(e)
+        )
+        if not has_expensive:
+          continue
+        vm_sh: dict[int, ir.Expr] = {}
+        sm_sh: dict[int, ir.Expr] = {}
+        sh_idx = tuple(ir.Var(f"si{k}", Int64) for k in range(len(domain_indices)))
+        for ov, nv in zip(domain_indices, sh_idx):
+          vm_sh[ov.uid] = nv
+        cloned_sh = _clone_ssa_block(pruned, vm_sh, sm_sh, suffix="_sh")
+        val_sh = _cast_scalar(subst_ssa_expr(dv_expr, vm_sh, sm_sh), dv_t)
+        if where is not None:
+          w_sh = subst_ssa_expr(where, vm_sh, sm_sh)
+          val_sh = ops.select(w_sh, val_sh, _zero_const(dv_t))
+        sh_ty = TensorType(dv_t, domain_shape)
+        sh_val = ssa.Val("g_shared", sh_ty)
+        self.bwd_body.append(ssa.Map(domain_shape, sh_idx, cloned_sh, (sh_val,), (val_sh,)))
+        shared_dval_tensors[uid] = sh_val
+
     for tgt, coords, dvals in grouped_tensors:
       assert isinstance(tgt.ty, TensorType)
       t = tgt.dtype
-      summed_dval = dvals[0]
-      for dv in dvals[1:]:
-        summed_dval = _fop("add", t, summed_dval, dv)
+      if len(dvals) == 1 and isinstance(dvals[0], (ir.Var, ssa.Val)) and dvals[0].uid in shared_dval_tensors:
+        summed_dval = TensorGet(shared_dval_tensors[dvals[0].uid], domain_indices)
+      else:
+        summed_dval = dvals[0]
+        for dv in dvals[1:]:
+          summed_dval = _fop("add", t, summed_dval, dv)
 
       # Check Rule 1: are all coords distinct ir.Vars in domain_indices with matching shape?
       # On unit-extent axes (`tgt.ty.shape[ax] == 1`), any pure coordinate expression (e.g. `0`
