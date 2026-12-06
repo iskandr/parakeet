@@ -1395,6 +1395,115 @@ def _scatter_reduce(
   return out
 
 
+def _scatter_reduce_multi(
+  el,
+  n: Expr,
+  idx: ArrayVal,
+  values: list[ArrayVal],
+  out_elts: list,
+  inits: list[Expr],
+  fold,
+  *,
+  check_bounds: bool = True,
+  where: ArrayVal | None = None,
+  ignore_oob: bool = False,
+  associative: bool = False,
+  commutative: bool = False,
+) -> list[ArrayVal]:
+  """Allocate coupled 1-d output arrays seeded with ``inits`` and emit a single
+  coupled :class:`IndexScatter` applying ``fold`` atomically across all fields
+  at each destination bin."""
+  if not values or len(values) != len(out_elts) or len(values) != len(inits):
+    raise el.error(StaticValueError, "scatter_reduce() multi-field arity mismatch")
+  if fold is None or len(fold.carries) != len(values) - 1:
+    raise el.error(StaticValueError, "scatter_reduce() multi-field Fold carries must match field count")
+
+  idx = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
+  conc_vals: list[ArrayVal] = []
+  for v in values:
+    conc_vals.append(el.as_concrete(v) if v.buf is None and v.cost > CHEAP_COST else v)
+  if where is not None and where.buf is None and where.cost > CHEAP_COST:
+    where = el.as_concrete(where)
+  el.consume(idx)
+  for v in conc_vals:
+    el.consume(v)
+  if where is not None:
+    el.consume(where)
+
+  outs: list[ArrayVal] = []
+  for elt, init_raw in zip(out_elts, inits, strict=True):
+    init_e = cast(init_raw, elt)
+    is_zero_init = isinstance(init_e, Const) and init_e.value == 0 and not isinstance(init_e.value, bool)
+    out = el.alloc_array(elt, (n,), zero=is_zero_init, label="scatter")
+    if not is_zero_init:
+      el.store_array(out, init_e)
+    outs.append(out)
+
+  iv = Var("i", I)
+  sc = Scope("scatter")
+  body: list = []
+  updates: list[ScatterUpdate] = []
+  where_expr: Expr | None = None
+  el.nonneg.add(iv.uid)
+  el.upper[iv.uid] = idx.shape[0]
+  can_par = el.par_depth == 0 and associative and commutative
+  with el.in_block(body, sc, loop=True, par=can_par):
+    raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
+    cond: Expr | None = None
+    if where is not None:
+      cond = cast(el.tmp(el.elem(where, (iv,)), "cond"), Bool)
+    if ignore_oob:
+      in_bounds = el.tmp(ops.prim("and", (cmp("ge", raw, ZERO), cmp("lt", raw, n)), Bool), "inb")
+      cond = in_bounds if cond is None else el.tmp(ops.prim("and", (cond, in_bounds), Bool), "keep")
+      pos = el.tmp(ops.select(in_bounds, raw, ZERO), "pos")
+      where_expr = cond
+    elif check_bounds:
+      pos_w = el.tmp(ops.select(cmp("lt", raw, ZERO), iadd(raw, n), raw), "pos")
+      in_bounds = ops.prim("and", (cmp("ge", pos_w, ZERO), cmp("lt", pos_w, n)), Bool)
+      if cond is None:
+        if el.options.bounds_check:
+          el.check(
+            in_bounds,
+            "IndexError",
+            "index {0} is out of bounds for axis 0 with size {1}",
+            raw,
+            n,
+          )
+        pos = pos_w
+      else:
+        if el.options.bounds_check:
+          el.check(
+            ops.prim("or", (ops.lnot(cond), in_bounds), Bool),
+            "IndexError",
+            "index {0} is out of bounds for axis 0 with size {1}",
+            raw,
+            n,
+          )
+        pos = el.tmp(ops.select(cond, pos_w, ZERO), "pos")
+        where_expr = cond
+    else:
+      pos = raw
+      where_expr = cond
+
+    for k, (out_k, val_arr, elt) in enumerate(zip(outs, conc_vals, out_elts, strict=True)):
+      val_e = cast(el.tmp(el.elem(val_arr, (iv,)), f"val_{k}"), elt)
+      updates.append(
+        ScatterUpdate(
+          out_k.buf,
+          val_e,
+          "fold" if k == 0 else "fold_carry",
+          fold=fold if k == 0 else None,
+          associative=associative,
+          commutative=commutative,
+        )
+      )
+
+  el.emit(IndexScatter((idx.shape[0],), (iv,), body, n, pos, updates, sc, can_par, el.loc(), where=where_expr))
+  for out in outs:
+    el.record_store(out)
+  return outs
+
+
 def _emit_scatter_add(
   el,
   n: Expr,

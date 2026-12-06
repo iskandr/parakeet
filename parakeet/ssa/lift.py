@@ -1039,16 +1039,42 @@ class _Lifter:
         slice_cache=slice_cache,
       )
 
-    # Note: fold.combine is pure scalar statements (usually empty or Assign/If over a, b)
-    # Keep fold.combine as ir.Stmt (substituting lifted scalar vars if any)
-    new_combine = [self._lift_legacy_stmt_exprs(st, loop_vars=loop_vars) for st in f.combine]
+    # Lift fold.combine statements so captured array reads (e.g. `scale[0]`) become
+    # value-level ssa.TensorGet nodes rather than raw buffer ir.Load expressions.
+    comb_vars = set(loop_vars) | {f.a.uid, f.b.uid, *(c.a.uid for c in f.carries), *(c.b.uid for c in f.carries)}
+
+    def _lift_comb_expr(expr: ir.Expr, bvars: set[int]) -> ir.Expr:
+      return self._lift_expr(expr, loop_vars=bvars)
+
+    def _lift_comb_block(stmts: list[ir.Stmt], bvars: set[int]) -> tuple[list[ir.Stmt], set[int]]:
+      out_s: list[ir.Stmt] = []
+      cur_v = set(bvars)
+      for st in stmts:
+        if isinstance(st, ir.Assign):
+          out_s.append(ir.Assign(st.var, _lift_comb_expr(st.value, cur_v)))
+          cur_v.add(st.var.uid)
+        elif isinstance(st, ir.If):
+          cond = _lift_comb_expr(st.cond, cur_v)
+          tb, t_v = _lift_comb_block(st.then, cur_v)
+          eb, e_v = _lift_comb_block(st.orelse, cur_v)
+          out_s.append(ir.If(cond, tb, eb))
+          cur_v |= t_v | e_v
+        elif isinstance(st, ir.Check):
+          out_s.append(
+            ir.Check(_lift_comb_expr(st.cond, cur_v), st.err, tuple(_lift_comb_expr(a, cur_v) for a in st.args))
+          )
+        else:
+          out_s.append(self._lift_legacy_stmt_exprs(st, loop_vars=cur_v))
+      return out_s, cur_v
+
+    new_combine, after_comb_vars = _lift_comb_block(f.combine, comb_vars)
     new_carries = [
       ir.Carry(
         result=c.result,
         value=lx(c.value),
         a=c.a,
         b=c.b,
-        combined=lx(c.combined),
+        combined=_lift_comb_expr(c.combined, after_comb_vars),
         init=None if c.init is None else self._lift_expr(c.init),
       )
       for c in f.carries
@@ -1059,7 +1085,7 @@ class _Lifter:
       a=f.a,
       b=f.b,
       combine=new_combine,
-      combined=lx(f.combined),
+      combined=_lift_comb_expr(f.combined, after_comb_vars),
       init=None if f.init is None else self._lift_expr(f.init),
       op=f.op,
       empty=f.empty,
@@ -3334,11 +3360,26 @@ class _Lifter:
       # 8. IndexScatter -> ssa.Scatter (supports 1D & N-D destination coord decomposition!)
       if isinstance(s, ir.IndexScatter) and all(u.buf.uid in self.buf_states for u in s.updates):
         scatter_buf_uids = {u.buf.uid for u in s.updates}
+        fold_extra_exprs = [
+          ex
+          for u in s.updates
+          if u.fold is not None
+          for ex in (
+            u.fold.combined,
+            *(c.combined for c in u.fold.carries),
+            *(e for sub in ir.walk_stmts(u.fold.combine) for e in ir.stmt_exprs(sub)),
+          )
+        ]
         reads_own_dest = any(
           _expr_uses_var(ex, scatter_buf_uids) for sub in ir.walk_stmts(s.body) for ex in ir.stmt_exprs(sub)
         ) or any(
           _expr_uses_var(ex, scatter_buf_uids)
-          for ex in (s.target, *(() if s.where is None else (s.where,)), *(u.value for u in s.updates))
+          for ex in (
+            s.target,
+            *(() if s.where is None else (s.where,)),
+            *(u.value for u in s.updates),
+            *fold_extra_exprs,
+          )
         )
         if not reads_own_dest:
           lvars = {v.uid for v in s.index}
@@ -3367,7 +3408,9 @@ class _Lifter:
                 if u.fold is None
                 else self._lift_fold(
                   u.fold,
-                  loop_vars=lvars | {u.fold.a.uid, u.fold.b.uid},
+                  loop_vars=lvars
+                  | {u.fold.a.uid, u.fold.b.uid}
+                  | {uid for c in u.fold.carries for uid in (c.a.uid, c.b.uid)},
                   hoist_block=None,
                   loop_shape=None,
                   loop_indices=None,

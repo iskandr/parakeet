@@ -60,6 +60,7 @@ from .lib.adverbs import (
   reduce,
   scan,
   scatter_add,
+  scatter_reduce,
   stop_gradient,
   tanimoto_topk,
   topk,
@@ -90,9 +91,9 @@ from .syntax import ir
 
 # Explicit kernel decorator & operator aliases
 kernel = api.jit
-scatter = scatter_add
+scatter = scatter_reduce
 iscan = scan
-iscatter = scatter_add
+iscatter = scatter_reduce
 ifilter_reduce = filter_reduce
 popcount = prims.popcount
 clz = prims.clz
@@ -452,6 +453,7 @@ __all__ = [
   "scan",
   "scatter",
   "scatter_add",
+  "scatter_reduce",
   "segment_ids",
   "segmented_map",
   "segmented_reduce",

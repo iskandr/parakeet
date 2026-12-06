@@ -515,18 +515,22 @@ def _is_online_lse_fold(fold: ir.Fold) -> bool:
     )
     out = _eval_ir_block_sym(w1_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: a1, c.b.uid: b1}, [w1_p, w1_c])
     ref_out = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: a1, rb1.uid: b1}, [rmn, ref_l])
-    eq, used_nz = _sym_equiv_all_worlds(out, ref_out)
+    eq, used_nz = _sym_equiv_all_worlds(out, ref_out, positive_vars=frozenset({"lse_a1", "lse_b1"}))
     if not eq:
       return False
-    # If equivalence relied on nonzero_mode (e.g. `select(la == 0.0, 0.0, la * exp(...))`),
-    # also prove exact symbolic equivalence on the boundary cases la == 0 and lb == 0.
+    # If equivalence relied on nonzero guards (e.g. `select(la == 0.0, 0.0, la * exp(...))`),
+    # also prove exact symbolic equivalence on every boundary case (0, b1), (a1, 0), and (0, 0).
     if used_nz:
-      for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
+      for la_v, lb_v, pv in (
+        (z_sym, b1, frozenset({"lse_b1"})),
+        (a1, z_sym, frozenset({"lse_a1"})),
+        (z_sym, z_sym, frozenset()),
+      ):
         out_z = _eval_ir_block_sym(
           w1_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: la_v, c.b.uid: lb_v}, [w1_p, w1_c]
         )
         ref_z = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: la_v, rb1.uid: lb_v}, [rmn, ref_l])
-        eq_z, _ = _sym_equiv_all_worlds(out_z, ref_z)
+        eq_z, _ = _sym_equiv_all_worlds(out_z, ref_z, positive_vars=pv)
         if not eq_z:
           return False
 
@@ -596,6 +600,112 @@ def _flat_index_expr(coords: tuple[ir.Expr, ...], shape: tuple[ir.Expr, ...]) ->
   return acc
 
 
+def _flat_total_expr(shape: tuple[ir.Expr, ...]) -> ir.Expr:
+  if not shape:
+    return ops.ONE
+  acc: ir.Expr = shape[0]
+  for d in shape[1:]:
+    acc = ops.imul(acc, d)
+  return acc
+
+
+def _unravel_flat_index(
+  flat_t: ir.Expr, shape: tuple[ir.Expr, ...], block: list[ssa.Stmt], prefix: str = "unr"
+) -> tuple[ir.Expr, ...]:
+  if len(shape) == 0:
+    return ()
+  if len(shape) == 1:
+    return (flat_t,)
+  coords: list[ir.Expr] = [ops.ZERO] * len(shape)
+  rem: ir.Expr = flat_t
+  for k in range(len(shape) - 1, 0, -1):
+    dk = shape[k]
+    ck = _emit_const(block, ops.imod(rem, dk), f"{prefix}_c{k}")
+    coords[k] = ck
+    rem = _emit_const(block, ops.idiv(rem, dk), f"{prefix}_r{k}")
+  coords[0] = rem
+  return tuple(coords)
+
+
+def _group_scatter_updates(
+  s: ssa.Scatter,
+) -> list[tuple[str, list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]]]]:
+  """Group ``ssa.Scatter`` channels into primitive scalar updates and coupled ``fold`` groups."""
+  groups: list[tuple[str, list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]]]] = []
+  inits = s.init_tensors
+  results = s.result_tensors
+  idx = 0
+  while idx < len(s.updates):
+    u = s.updates[idx]
+    if u.op == "fold" and u.fold is not None:
+      n_carries = len(u.fold.carries)
+      if u.fold.op in ("add", "assign", "min", "max", "mul") and not u.fold.combine and n_carries == 0:
+        groups.append((u.fold.op, [(idx, inits[idx], u, results[idx])]))
+        idx += 1
+      else:
+        grp = [(k, inits[k], s.updates[k], results[k]) for k in range(idx, idx + 1 + n_carries)]
+        groups.append(("fold", grp))
+        idx += 1 + n_carries
+    else:
+      groups.append((u.op, [(idx, inits[idx], u, results[idx])]))
+      idx += 1
+  return groups
+
+
+def _lower_combine_to_ssa(
+  combine: list[ir.Stmt],
+  vm: dict[int, ir.Expr],
+  sm: dict[int, ir.Expr],
+  out: list[ssa.Stmt],
+  var_meta: dict[int, ir.Var] | None = None,
+) -> None:
+  """Lower a pure scalar ``ir.Fold.combine`` block (``Assign`` / ``If``) to pure SSA statements."""
+  if var_meta is None:
+    var_meta = {}
+  for st in combine:
+    if isinstance(st, ir.Comment):
+      continue
+    if isinstance(st, ir.Check):
+      out.append(ssa.Check(subst_ssa_expr(st.cond, vm, sm), st.err, tuple(subst_ssa_expr(a, vm, sm) for a in st.args)))
+      continue
+    if isinstance(st, ir.Assign):
+      var_meta[st.var.uid] = st.var
+      rhs = subst_ssa_expr(st.value, vm, sm)
+      ty = st.var.type.strong
+      nv = ssa.Val(st.var.name, ty)
+      out.append(ssa.Const(nv, _cast_scalar(rhs, ty)))
+      vm[st.var.uid] = nv
+    elif isinstance(st, ir.If):
+      cond = subst_ssa_expr(st.cond, vm, sm)
+      t_vm, t_sm = dict(vm), dict(sm)
+      e_vm, e_sm = dict(vm), dict(sm)
+      t_out: list[ssa.Stmt] = []
+      e_out: list[ssa.Stmt] = []
+      _lower_combine_to_ssa(st.then, t_vm, t_sm, t_out, var_meta)
+      _lower_combine_to_ssa(st.orelse, e_vm, e_sm, e_out, var_meta)
+      changed_uids: list[int] = []
+      seen_u: set[int] = set()
+      for uid in (*t_vm.keys(), *e_vm.keys()):
+        if uid in seen_u:
+          continue
+        seen_u.add(uid)
+        if uid in t_vm and uid in e_vm and (t_vm[uid] is not vm.get(uid) or e_vm[uid] is not vm.get(uid)):
+          changed_uids.append(uid)
+      phis: list[ssa.Phi] = []
+      for uid in changed_uids:
+        meta_v = var_meta.get(uid)
+        tv = t_vm[uid]
+        ev = e_vm[uid]
+        ty = meta_v.type.strong if meta_v is not None else tv.type.strong
+        name = meta_v.name if meta_v is not None else "cmb_phi"
+        pv = ssa.Val(name, ty)
+        phis.append(ssa.Phi(pv, _cast_scalar(tv, ty), _cast_scalar(ev, ty)))
+        vm[uid] = pv
+      out.append(ssa.If(cond, t_out, e_out, tuple(phis)))
+    else:
+      raise UnsupportedError(f"unsupported statement in scatter Fold combiner AD: {type(st).__name__}")
+
+
 def _same_dim(a: ir.Expr, b: ir.Expr) -> bool:
   if a is b:
     return True
@@ -638,6 +748,8 @@ def _clone_legacy_stmt(
     tb = [_clone_legacy_stmt(st, t_vm, sm, shared=sub_shared) for st in s.then]
     eb = [_clone_legacy_stmt(st, e_vm, sm, shared=sub_shared) for st in s.orelse]
     return ir.If(cond, tb, eb)
+  if isinstance(s, ir.Check):
+    return ir.Check(subst_ssa_expr(s.cond, vm, sm), s.err, tuple(subst_ssa_expr(a, vm, sm) for a in s.args))
   return s
 
 
@@ -3878,12 +3990,13 @@ class _JVPBuilder:
     d_results: list[ssa.Val] = []
     res_pairs: list[tuple[ssa.Val, ssa.Val]] = []
 
-    for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
+    for op_name, grp in _group_scatter_updates(s):
+      if op_name == "fold":
+        self._jvp_scatter_fold_group(s, grp, saved_ssa, out)
+        continue
+      _, init_t, u, res_t = grp[0]
       if not _is_float_val(res_t):
         continue
-      op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
       if op_name not in ("add", "assign", "min", "max", "mul"):
         raise UnsupportedError(f"ssa_jvp does not support ssa.Scatter op {op_name!r}")
       d_init = saved_ssa.get(init_t.uid)
@@ -4072,6 +4185,160 @@ class _JVPBuilder:
         loc=s.loc,
       )
     )
+
+  def _jvp_scatter_fold_group(
+    self,
+    s: ssa.Scatter,
+    grp: list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]],
+    saved_ssa: dict[int, ssa.Val],
+    out: list[ssa.Stmt],
+  ) -> None:
+    """Exact O(N) forward-mode JVP for arbitrary scalar or coupled multi-field ``Fold`` scatters."""
+    u0 = grp[0][2]
+    assert u0.fold is not None
+    fold = u0.fold
+    float_pos = [k for k, (_, _, _, rt) in enumerate(grp) if _is_float_val(rt)]
+    if not float_pos:
+      return
+
+    # Quick tangent activity check (init tangents, body/value tangents, or outer closure tangents in combine)
+    fold_exprs: list[ir.Expr] = [fold.combined, *(c.combined for c in fold.carries)]
+    for sub in ir.walk_stmts(fold.combine):
+      fold_exprs.extend(ir.stmt_exprs(sub))
+    has_outer_tang = any(isinstance(n, ssa.Val) and n.uid in saved_ssa for ex in fold_exprs for n in walk_ssa_expr(ex))
+    has_init_tang = any(grp[k][1].uid in saved_ssa for k in float_pos)
+    has_val_tang = False
+    if not has_init_tang and not has_outer_tang:
+      # Check if any u_k.value or s.body touches an active tangent in saved_ssa
+      probe_exprs: list[ir.Expr] = [*(u.value for _, _, u, _ in grp)]
+      for sub in walk_ssa_stmts(s.body):
+        probe_exprs.extend(ssa_stmt_reads(sub))
+      has_val_tang = any(isinstance(n, ssa.Val) and n.uid in saved_ssa for ex in probe_exprs for n in walk_ssa_expr(ex))
+    if not (has_init_tang or has_val_tang or has_outer_tang):
+      return
+
+    res0_ty = grp[0][3].ty
+    assert isinstance(res0_ty, TensorType)
+    total = _emit_const(out, _flat_total_expr(s.shape), "jscf_tot")
+    dest_total = _emit_const(out, _flat_total_expr(res0_ty.shape), "jscf_dtot")
+    loop_stop = _emit_const(out, ops.select(ops.cmp("gt", dest_total, ops.ZERO), total, ops.ZERO), "jscf_stop")
+
+    # Prepare initial bin state tensors (primal for all fields, tangent for float fields)
+    p_iter_args: list[ssa.Val] = []
+    p_results: list[ssa.Val] = []
+    d_inits_map: dict[int, ssa.Val] = {}
+    d_iter_args: dict[int, ssa.Val] = {}
+    d_results: dict[int, ssa.Val] = {}
+    for k, (_, init_t, _, res_t) in enumerate(grp):
+      assert isinstance(init_t.ty, TensorType) and isinstance(res_t.ty, TensorType)
+      p_iter_args.append(ssa.Val(f"jscf_p{k}_cur", res_t.ty))
+      p_results.append(ssa.Val(f"jscf_p{k}_fin", res_t.ty))
+      if k in float_pos:
+        di = saved_ssa.get(init_t.uid)
+        if di is None:
+          di = _emit_zero_tensor(out, init_t.ty, f"dz_{init_t.name}")
+        d_inits_map[k] = di
+        d_iter_args[k] = ssa.Val(f"jscf_d{k}_cur", res_t.ty)
+        d_results[k] = ssa.Val(f"d_{res_t.name}", res_t.ty)
+
+    t_var = ir.Var("jscf_t", Int64)
+    loop_body: list[ssa.Stmt] = []
+    src_coords = _unravel_flat_index(t_var, s.shape, loop_body, "jscf")
+    bvm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, src_coords)}
+    bsm: dict[int, ir.Expr] = {}
+
+    outer_tang_snapshot = dict(self.tang_ssa)
+    self.tang_ssa = dict(saved_ssa)
+    cloned_body = _clone_ssa_block(s.body, bvm, bsm, suffix="_jsf")
+    self._jvp_block(cloned_body, loop_body)
+
+    dests_c = tuple(subst_ssa_expr(d, bvm, bsm) for d in s.dests)
+    where_c = None if s.where is None else subst_ssa_expr(s.where, bvm, bsm)
+    in_b: ir.Expr = ir.Const(True, Bool)
+    for dc, dim_e in zip(dests_c, res0_ty.shape):
+      in_b = ops.land(in_b, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+    eff_where = in_b if where_c is None else ops.land(where_c, in_b)
+    eff_where_v = _emit_const(loop_body, eff_where, "jscf_ew")
+    safe_dests = tuple(ops.select(eff_where_v, dc, ops.ZERO) for dc in dests_c)
+
+    cur_a_vals: list[ssa.Val] = []
+    cur_b_vals: list[ssa.Val] = []
+    cur_da_vals: dict[int, ssa.Val] = {}
+    cur_db_vals: dict[int, ssa.Val] = {}
+    for k, (_, _, uk, res_t) in enumerate(grp):
+      tk = res_t.dtype
+      ca = _emit_const(loop_body, TensorGet(p_iter_args[k], safe_dests), f"jscf_a{k}")
+      uv_raw = subst_ssa_expr(uk.value, bvm, bsm)
+      cb = _emit_const(loop_body, _cast_scalar(uv_raw, tk), f"jscf_b{k}")
+      cur_a_vals.append(ca)
+      cur_b_vals.append(cb)
+      if k in float_pos:
+        cda = _emit_const(loop_body, TensorGet(d_iter_args[k], safe_dests), f"jscf_da{k}")
+        du_raw = self._push_expr(uv_raw, loop_body)
+        cdb = _emit_const(loop_body, _cast_scalar(du_raw, tk) if du_raw is not None else _zero_const(tk), f"jscf_db{k}")
+        cur_da_vals[k] = cda
+        cur_db_vals[k] = cdb
+
+    # Lower combiner to SSA inside eff_where guard and differentiate via _jvp_block
+    fold_a_vars = [fold.a, *(c.a for c in fold.carries)]
+    fold_b_vars = [fold.b, *(c.b for c in fold.carries)]
+    fold_comb_exprs = [fold.combined, *(c.combined for c in fold.carries)]
+
+    cvm: dict[int, ir.Expr] = dict(bvm)
+    for av, bv, ca, cb in zip(fold_a_vars, fold_b_vars, cur_a_vals, cur_b_vals):
+      cvm[av.uid] = ca
+      cvm[bv.uid] = cb
+    comb_ssa_primal: list[ssa.Stmt] = []
+    _lower_combine_to_ssa(fold.combine, cvm, bsm, comb_ssa_primal)
+    then_a_vals: list[ssa.Val] = []
+    for k, (ce, (_, _, _, res_t)) in enumerate(zip(fold_comb_exprs, grp)):
+      tv = ssa.Val(f"jscf_ta{k}", res_t.dtype)
+      comb_ssa_primal.append(ssa.Const(tv, _cast_scalar(subst_ssa_expr(ce, cvm, bsm), res_t.dtype)))
+      then_a_vals.append(tv)
+
+    # Bind tangents for cur_a_k and cur_b_k, then JVP comb_ssa_primal
+    for k in float_pos:
+      self.tang_ssa[cur_a_vals[k].uid] = cur_da_vals[k]
+      self.tang_ssa[cur_b_vals[k].uid] = cur_db_vals[k]
+    then_blk: list[ssa.Stmt] = []
+    self._jvp_block(comb_ssa_primal, then_blk)
+
+    phis: list[ssa.Phi] = []
+    next_a_vals: list[ssa.Val] = []
+    next_da_vals: dict[int, ssa.Val] = {}
+    for k, (_, _, _, res_t) in enumerate(grp):
+      na = ssa.Val(f"jscf_na{k}", res_t.dtype)
+      phis.append(ssa.Phi(na, then_a_vals[k], cur_a_vals[k]))
+      next_a_vals.append(na)
+      if k in float_pos:
+        dt_val = self.tang_ssa.get(then_a_vals[k].uid)
+        nda = ssa.Val(f"jscf_nda{k}", res_t.dtype)
+        phis.append(
+          ssa.Phi(
+            nda,
+            _cast_scalar(dt_val, res_t.dtype) if dt_val is not None else _zero_const(res_t.dtype),
+            cur_da_vals[k],
+          )
+        )
+        next_da_vals[k] = nda
+
+    loop_body.append(ssa.If(eff_where_v, then_blk, [], tuple(phis)))
+    self.tang_ssa = outer_tang_snapshot
+
+    # Top-level unconditional SetItems so bufferize mutates loop carries 100% in-place (O(1) per step)
+    carries: list[ssa.LoopCarry] = []
+    for k, (_, init_t, _, res_t) in enumerate(grp):
+      p_nxt = ssa.Val(f"jscf_p{k}_nxt", res_t.ty)
+      loop_body.append(ssa.SetItem(p_nxt, p_iter_args[k], safe_dests, next_a_vals[k]))
+      carries.append(ssa.LoopCarry(init_t, p_iter_args[k], p_nxt, p_results[k]))
+      if k in float_pos:
+        d_nxt = ssa.Val(f"jscf_d{k}_nxt", res_t.ty)
+        loop_body.append(ssa.SetItem(d_nxt, d_iter_args[k], safe_dests, next_da_vals[k]))
+        carries.append(ssa.LoopCarry(d_inits_map[k], d_iter_args[k], d_nxt, d_results[k]))
+
+    out.append(ssa.ForRange(t_var, ops.ZERO, loop_stop, ops.ONE, loop_body, carries=tuple(carries)))
+    for k in float_pos:
+      saved_ssa[grp[k][3].uid] = d_results[k]
 
   def build(self) -> ssa.Function:
     # Clone the primal function body so original ssa.Function is never mutated
@@ -7647,15 +7914,20 @@ class _VJPBuilder:
       return
 
     remat_sm = self._resolve_stmt_remat(s)
+    groups = _group_scatter_updates(s)
 
-    # Check if any active update is an ordered assign or min/max/mul
+    # Check if any active update is an ordered assign, min/max/mul, or general Fold
     has_assign = False
-    for u, rt in zip(s.updates, s.result_tensors):
+    fold_gu_by_idx: dict[int, ssa.Val] = {}
+    for op_name, grp in groups:
+      if op_name == "fold":
+        if any(rt.uid in self.adj and _is_float_val(rt) for _, _, _, rt in grp):
+          grp_gu = self._vjp_scatter_fold_group(s, grp, remat_sm)
+          fold_gu_by_idx.update(grp_gu)
+        continue
+      _, _, u, rt = grp[0]
       if rt.uid not in self.adj or not _is_float_val(rt):
         continue
-      op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
       if op_name == "assign":
         has_assign = True
       elif op_name not in ("add", "min", "max", "mul"):
@@ -7696,12 +7968,12 @@ class _VJPBuilder:
     # Precompute tie-count tensors for min/max and (zero_count, nonzero_prod) for mul scatters
     minmax_counts: dict[int, ssa.Val] = {}
     mul_stats: dict[int, tuple[ssa.Val, ssa.Val]] = {}
-    for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
+    for op_name, grp in groups:
+      if op_name not in ("min", "max", "mul"):
+        continue
+      _, init_t, u, res_t = grp[0]
       if res_t.uid not in self.adj or not _is_float_val(res_t):
         continue
-      op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
       if op_name in ("min", "max"):
         assert isinstance(res_t.ty, TensorType)
         t = res_t.dtype
@@ -7805,14 +8077,15 @@ class _VJPBuilder:
         mul_stats[res_t.uid] = (z1, nz1)
 
     # 1. Propagate dOut -> init_tensor
-    for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
+    for op_name, grp in groups:
+      if op_name == "fold":
+        # init_tensor cotangents for general Fold groups are already added by _vjp_scatter_fold_group
+        continue
+      _, init_t, u, res_t = grp[0]
       d_res = self.adj.get(res_t.uid)
       if d_res is None or not _is_float_val(res_t):
         continue
       assert isinstance(d_res, ssa.Val) and d_res.is_tensor and isinstance(init_t.ty, TensorType)
-      op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
       if op_name == "add":
         self._add_tensor_adj(init_t, d_res)
       elif op_name == "assign":
@@ -7910,15 +8183,26 @@ class _VJPBuilder:
       if _is_float_val(g.tensor):
         pb.tensor_contribs.append((g.tensor, g.coords, a))
 
-    for u, res_t in zip(s.updates, s.result_tensors):
+    for op_name, grp in groups:
+      if op_name == "fold":
+        for ch_idx, _, u, res_t in grp:
+          gu_buf = fold_gu_by_idx.get(ch_idx)
+          if gu_buf is None:
+            continue
+          t = res_t.dtype
+          u_val_c = subst_ssa_expr(u.value, vm, sm)
+          g_val = ssa.Val(f"g_sc_{res_t.name}", t)
+          local_out.append(
+            ssa.If(eff_where_v, [], [], (ssa.Phi(g_val, TensorGet(gu_buf, (flat_t_c,)), _zero_const(t)),))
+          )
+          backprop_ssa(_cast_scalar(u_val_c, t), g_val, local_out, _on_ssa, lambda v, a: None, _on_get)
+        continue
+      _, _, u, res_t = grp[0]
       d_res = self.adj.get(res_t.uid)
       if d_res is None or not _is_float_val(res_t):
         continue
       assert isinstance(d_res, ssa.Val) and d_res.is_tensor
       t = res_t.dtype
-      op_name = u.op
-      if op_name == "fold" and u.fold is not None and u.fold.op is not None:
-        op_name = u.fold.op
       u_val_c = subst_ssa_expr(u.value, vm, sm)
       g_val = ssa.Val(f"g_sc_{res_t.name}", t)
       if op_name == "assign":
@@ -7959,6 +8243,366 @@ class _VJPBuilder:
     # Note: g_val is already zero-masked by `ssa.If(eff_where_v, t_expr, 0.0)` inside local_out,
     # so masked/OOB lanes contribute exact 0 without referencing local_out defs in Reduce.where!
     self._emit_domain_pullback(s.shape, idx, local_out, pb, where=None)
+
+  def _vjp_scatter_fold_group(
+    self,
+    s: ssa.Scatter,
+    grp: list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]],
+    remat_sm: dict[int, ir.Expr],
+  ) -> dict[int, ssa.Val]:
+    """Exact O(N) forward-replay + reverse-sweep VJP for arbitrary scalar or coupled multi-field ``Fold`` scatters.
+
+    Returns a mapping ``channel_idx -> g_u_buf`` (1D tensor of shape ``(total,)``) for every float
+    channel in ``grp``, and adds the final bin cotangent to ``init_tensor`` for every float channel.
+    """
+    u0 = grp[0][2]
+    assert u0.fold is not None
+    fold = u0.fold
+    float_pos = [k for k, (_, _, _, rt) in enumerate(grp) if _is_float_val(rt)]
+    if not float_pos:
+      return {}
+
+    res0_ty = grp[0][3].ty
+    assert isinstance(res0_ty, TensorType)
+    total = _emit_const(self.bwd_body, _flat_total_expr(s.shape), "vscf_tot")
+    dest_total = _emit_const(self.bwd_body, _flat_total_expr(res0_ty.shape), "vscf_dtot")
+    loop_stop = _emit_const(
+      self.bwd_body, ops.select(ops.cmp("gt", dest_total, ops.ZERO), total, ops.ZERO), "vscf_stop"
+    )
+
+    fold_a_vars = [fold.a, *(c.a for c in fold.carries)]
+    fold_b_vars = [fold.b, *(c.b for c in fold.carries)]
+    fold_comb_exprs = [fold.combined, *(c.combined for c in fold.carries)]
+
+    # Step 1: Forward replay recording prev_state[t], u_val[t], safe_dests[t], eff_where[t]
+    p_iter_args: list[ssa.Val] = []
+    p_fin: list[ssa.Val] = []
+    prev_inits: list[ssa.Val] = []
+    prev_iters: list[ssa.Val] = []
+    prev_fins: list[ssa.Val] = []
+    uval_inits: list[ssa.Val] = []
+    uval_iters: list[ssa.Val] = []
+    uval_fins: list[ssa.Val] = []
+
+    for k, (_, init_t, _, res_t) in enumerate(grp):
+      assert isinstance(init_t.ty, TensorType) and isinstance(res_t.ty, TensorType)
+      hist_ty = TensorType(res_t.dtype, (total,))
+      p_iter_args.append(ssa.Val(f"vscf_p{k}_cur", res_t.ty))
+      p_fin.append(ssa.Val(f"vscf_p{k}_fin", res_t.ty))
+      pi0 = ssa.Val(f"vscf_prev{k}_0", hist_ty)
+      self.bwd_body.append(ssa.LiteralTensor(pi0, zero=True))
+      prev_inits.append(pi0)
+      prev_iters.append(ssa.Val(f"vscf_prev{k}_cur", hist_ty))
+      prev_fins.append(ssa.Val(f"vscf_prev{k}_fin", hist_ty))
+      ui0 = ssa.Val(f"vscf_uval{k}_0", hist_ty)
+      self.bwd_body.append(ssa.LiteralTensor(ui0, zero=True))
+      uval_inits.append(ui0)
+      uval_iters.append(ssa.Val(f"vscf_uval{k}_cur", hist_ty))
+      uval_fins.append(ssa.Val(f"vscf_uval{k}_fin", hist_ty))
+
+    dest_hist_ty = TensorType(Int64, (total,))
+    dest_inits: list[ssa.Val] = []
+    dest_iters: list[ssa.Val] = []
+    dest_fins: list[ssa.Val] = []
+    for d in range(res0_ty.ndim):
+      di0 = ssa.Val(f"vscf_dst{d}_0", dest_hist_ty)
+      self.bwd_body.append(ssa.LiteralTensor(di0, zero=True))
+      dest_inits.append(di0)
+      dest_iters.append(ssa.Val(f"vscf_dst{d}_cur", dest_hist_ty))
+      dest_fins.append(ssa.Val(f"vscf_dst{d}_fin", dest_hist_ty))
+
+    ew_hist_ty = TensorType(Bool, (total,))
+    ew_init = ssa.Val("vscf_ew_0", ew_hist_ty)
+    self.bwd_body.append(ssa.LiteralTensor(ew_init, zero=True))
+    ew_iter = ssa.Val("vscf_ew_cur", ew_hist_ty)
+    ew_fin = ssa.Val("vscf_ew_fin", ew_hist_ty)
+
+    fwd_t = ir.Var("vscf_ft", Int64)
+    fwd_body: list[ssa.Stmt] = []
+    src_coords = _unravel_flat_index(fwd_t, s.shape, fwd_body, "vscf_f")
+    fvm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(s.indices, src_coords)}
+    fsm: dict[int, ir.Expr] = dict(remat_sm)
+    fwd_body.extend(_clone_ssa_block(s.body, fvm, fsm, suffix="_vsf"))
+    f_dests = tuple(subst_ssa_expr(d, fvm, fsm) for d in s.dests)
+    f_where = None if s.where is None else subst_ssa_expr(s.where, fvm, fsm)
+    f_inb: ir.Expr = ir.Const(True, Bool)
+    for dc, dim_e in zip(f_dests, res0_ty.shape):
+      f_inb = ops.land(f_inb, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+    f_eff = f_inb if f_where is None else ops.land(f_where, f_inb)
+    f_ew_v = _emit_const(fwd_body, f_eff, "vscf_few")
+    f_safe_dests = tuple(ops.select(f_ew_v, dc, ops.ZERO) for dc in f_dests)
+
+    f_cur_a: list[ssa.Val] = []
+    f_cur_b: list[ssa.Val] = []
+    for k, (_, _, uk, res_t) in enumerate(grp):
+      tk = res_t.dtype
+      f_cur_a.append(_emit_const(fwd_body, TensorGet(p_iter_args[k], f_safe_dests), f"vscf_fa{k}"))
+      f_cur_b.append(_emit_const(fwd_body, _cast_scalar(subst_ssa_expr(uk.value, fvm, fsm), tk), f"vscf_fb{k}"))
+
+    fcvm: dict[int, ir.Expr] = dict(fvm)
+    for av, bv, ca, cb in zip(fold_a_vars, fold_b_vars, f_cur_a, f_cur_b):
+      fcvm[av.uid] = ca
+      fcvm[bv.uid] = cb
+    f_then: list[ssa.Stmt] = []
+    _lower_combine_to_ssa(fold.combine, fcvm, fsm, f_then)
+    f_phis: list[ssa.Phi] = []
+    f_next_a: list[ssa.Val] = []
+    for k, (ce, (_, _, _, res_t)) in enumerate(zip(fold_comb_exprs, grp)):
+      ta = _emit_const(f_then, _cast_scalar(subst_ssa_expr(ce, fcvm, fsm), res_t.dtype), f"vscf_fta{k}")
+      na = ssa.Val(f"vscf_fna{k}", res_t.dtype)
+      f_phis.append(ssa.Phi(na, ta, f_cur_a[k]))
+      f_next_a.append(na)
+    fwd_body.append(ssa.If(f_ew_v, f_then, [], tuple(f_phis)))
+
+    fwd_carries: list[ssa.LoopCarry] = []
+    for k, (_, init_t, _, res_t) in enumerate(grp):
+      hist_ty = TensorType(res_t.dtype, (total,))
+      p_nxt = ssa.Val(f"vscf_p{k}_nxt", res_t.ty)
+      fwd_body.append(ssa.SetItem(p_nxt, p_iter_args[k], f_safe_dests, f_next_a[k]))
+      fwd_carries.append(ssa.LoopCarry(init_t, p_iter_args[k], p_nxt, p_fin[k]))
+      pr_nxt = ssa.Val(f"vscf_prev{k}_nxt", hist_ty)
+      fwd_body.append(ssa.SetItem(pr_nxt, prev_iters[k], (fwd_t,), f_cur_a[k]))
+      fwd_carries.append(ssa.LoopCarry(prev_inits[k], prev_iters[k], pr_nxt, prev_fins[k]))
+      uv_nxt = ssa.Val(f"vscf_uval{k}_nxt", hist_ty)
+      fwd_body.append(ssa.SetItem(uv_nxt, uval_iters[k], (fwd_t,), f_cur_b[k]))
+      fwd_carries.append(ssa.LoopCarry(uval_inits[k], uval_iters[k], uv_nxt, uval_fins[k]))
+    for d in range(res0_ty.ndim):
+      dn = ssa.Val(f"vscf_dst{d}_nxt", dest_hist_ty)
+      fwd_body.append(ssa.SetItem(dn, dest_iters[d], (fwd_t,), f_safe_dests[d]))
+      fwd_carries.append(ssa.LoopCarry(dest_inits[d], dest_iters[d], dn, dest_fins[d]))
+    ew_nxt = ssa.Val("vscf_ew_nxt", ew_hist_ty)
+    fwd_body.append(ssa.SetItem(ew_nxt, ew_iter, (fwd_t,), f_ew_v))
+    fwd_carries.append(ssa.LoopCarry(ew_init, ew_iter, ew_nxt, ew_fin))
+
+    self.bwd_body.append(ssa.ForRange(fwd_t, ops.ZERO, loop_stop, ops.ONE, fwd_body, carries=tuple(fwd_carries)))
+
+    # Identify any outer captured float scalars or float tensors referenced inside fold.combine / combined
+    fold_all_exprs: list[ir.Expr] = list(fold_comb_exprs)
+    for sub in ir.walk_stmts(fold.combine):
+      fold_all_exprs.extend(ir.stmt_exprs(sub))
+    outer_scalars: list[ssa.Val] = []
+    seen_os: set[int] = set()
+    outer_tensors: list[ssa.Val] = []
+    seen_ot: set[int] = set()
+    for ex in fold_all_exprs:
+      for node in walk_ssa_expr(ex):
+        if isinstance(node, ssa.Val) and not node.is_tensor and _is_float_val(node):
+          resolved = remat_sm.get(node.uid, node)
+          if isinstance(resolved, ssa.Val) and not resolved.is_tensor and resolved.uid not in seen_os:
+            seen_os.add(resolved.uid)
+            outer_scalars.append(resolved)
+        elif isinstance(node, TensorGet) and _is_float_val(node.tensor):
+          resolved_t = remat_sm.get(node.tensor.uid, node.tensor)
+          if (
+            isinstance(resolved_t, ssa.Val)
+            and resolved_t.is_tensor
+            and isinstance(resolved_t.ty, TensorType)
+            and resolved_t.uid not in seen_ot
+          ):
+            seen_ot.add(resolved_t.uid)
+            outer_tensors.append(resolved_t)
+
+    # Step 2: Reverse sweep rev_t = 0 .. loop_stop - 1 (t = loop_stop - 1 - rev_t)
+    dbin_inits: dict[int, ssa.Val] = {}
+    dbin_iters: dict[int, ssa.Val] = {}
+    dbin_fins: dict[int, ssa.Val] = {}
+    gu_inits: dict[int, ssa.Val] = {}
+    gu_iters: dict[int, ssa.Val] = {}
+    gu_fins: dict[int, ssa.Val] = {}
+    for k in float_pos:
+      _, _, _, res_t = grp[k]
+      assert isinstance(res_t.ty, TensorType)
+      d_res = self.adj.get(res_t.uid)
+      if d_res is None:
+        d_res = _emit_zero_tensor(self.bwd_body, res_t.ty, f"dz_sc_{res_t.name}")
+      assert isinstance(d_res, ssa.Val) and d_res.is_tensor
+      dbin_inits[k] = d_res
+      dbin_iters[k] = ssa.Val(f"vscf_db{k}_cur", res_t.ty)
+      dbin_fins[k] = ssa.Val(f"vscf_db{k}_fin", res_t.ty)
+      gu_ty = TensorType(res_t.dtype, (total,))
+      gu0 = ssa.Val(f"vscf_gu{k}_0", gu_ty)
+      self.bwd_body.append(ssa.LiteralTensor(gu0, zero=True))
+      gu_inits[k] = gu0
+      gu_iters[k] = ssa.Val(f"vscf_gu{k}_cur", gu_ty)
+      gu_fins[k] = ssa.Val(f"vscf_gu{k}_fin", gu_ty)
+
+    os_iters: dict[int, ssa.Val] = {}
+    os_fins: dict[int, ssa.Val] = {}
+    for sv in outer_scalars:
+      os_iters[sv.uid] = ssa.Val(f"vscf_os_{sv.name}_cur", sv.dtype)
+      os_fins[sv.uid] = ssa.Val(f"vscf_os_{sv.name}_fin", sv.dtype)
+
+    # Flat 1D gradient buffer carries of size max(1, flat_total(ot)) for captured float tensors
+    ot_totals: dict[int, ssa.Val] = {}
+    ot_inits: dict[int, ssa.Val] = {}
+    ot_iters: dict[int, ssa.Val] = {}
+    ot_fins: dict[int, ssa.Val] = {}
+    ot_flat_tys: dict[int, TensorType] = {}
+    for ot in outer_tensors:
+      assert isinstance(ot.ty, TensorType)
+      ot_tot = _emit_const(self.bwd_body, _flat_total_expr(ot.ty.shape), f"vscf_otot_{ot.name}")
+      ot_alloc_n = _emit_const(self.bwd_body, ops.imax(ot_tot, ops.ONE), f"vscf_oan_{ot.name}")
+      ot_fty = TensorType(ot.dtype, (ot_alloc_n,))
+      ot0 = ssa.Val(f"vscf_ot_{ot.name}_0", ot_fty)
+      self.bwd_body.append(ssa.LiteralTensor(ot0, zero=True))
+      ot_totals[ot.uid] = ot_tot
+      ot_inits[ot.uid] = ot0
+      ot_iters[ot.uid] = ssa.Val(f"vscf_ot_{ot.name}_cur", ot_fty)
+      ot_fins[ot.uid] = ssa.Val(f"vscf_ot_{ot.name}_fin", ot_fty)
+      ot_flat_tys[ot.uid] = ot_fty
+
+    rev_t = ir.Var("vscf_rt", Int64)
+    rev_body: list[ssa.Stmt] = []
+    t_idx = _emit_const(rev_body, ops.isub(ops.isub(loop_stop, ops.ONE), rev_t), "vscf_t")
+    r_ew = _emit_const(rev_body, TensorGet(ew_fin, (t_idx,)), "vscf_rew")
+    r_dests = tuple(
+      _emit_const(rev_body, TensorGet(dest_fins[d], (t_idx,)), f"vscf_rd{d}") for d in range(res0_ty.ndim)
+    )
+    r_prev_a = [_emit_const(rev_body, TensorGet(prev_fins[k], (t_idx,)), f"vscf_rpa{k}") for k in range(len(grp))]
+    r_u_b = [_emit_const(rev_body, TensorGet(uval_fins[k], (t_idx,)), f"vscf_rub{k}") for k in range(len(grp))]
+    r_g_next = {k: _emit_const(rev_body, TensorGet(dbin_iters[k], r_dests), f"vscf_gn{k}") for k in float_pos}
+
+    # Inside r_ew: re-evaluate combine(r_prev_a, r_u_b) and pull back r_g_next
+    rcvm: dict[int, ir.Expr] = {}
+    for av, bv, pa, ub in zip(fold_a_vars, fold_b_vars, r_prev_a, r_u_b):
+      rcvm[av.uid] = pa
+      rcvm[bv.uid] = ub
+    r_then: list[ssa.Stmt] = []
+    comb_stmts: list[ssa.Stmt] = []
+    _lower_combine_to_ssa(fold.combine, rcvm, remat_sm, comb_stmts)
+    r_then.extend(comb_stmts)
+
+    comb_internal = {v.uid for sub in walk_ssa_stmts(comb_stmts) for v in ssa_stmt_defs(sub)}
+    for k in float_pos:
+      comb_internal.add(r_prev_a[k].uid)
+      comb_internal.add(r_u_b[k].uid)
+    comb_adj: dict[int, ir.Expr] = {}
+    comb_pb = _DomainPullback()
+
+    def _c_on_ssa(v: ssa.Val, a: ir.Expr) -> None:
+      if v.uid in comb_internal:
+        prev = comb_adj.get(v.uid)
+        if prev is None:
+          comb_adj[v.uid] = _emit_const(r_then, a, f"ca_{v.name}")
+        else:
+          comb_adj[v.uid] = _emit_const(r_then, _fop("add", v.dtype, prev, a), f"ca_{v.name}")
+      elif _is_float_val(v):
+        entry = comb_pb.scalar_contribs.get(v.uid)
+        if entry is None:
+          comb_pb.scalar_contribs[v.uid] = (v, [a])
+        else:
+          entry[1].append(a)
+
+    def _c_on_get(g: TensorGet, a: ir.Expr) -> None:
+      if _is_float_val(g.tensor):
+        comb_pb.tensor_contribs.append((g.tensor, g.coords, a))
+
+    for k in float_pos:
+      tk = grp[k][3].dtype
+      ce_sub = _cast_scalar(subst_ssa_expr(fold_comb_exprs[k], rcvm, remat_sm), tk)
+      backprop_ssa(ce_sub, r_g_next[k], r_then, _c_on_ssa, lambda v, a: None, _c_on_get)
+
+    self._backprop_local_stmts(comb_stmts, comb_adj, r_then, comb_pb, comb_internal)
+
+    rev_phis: list[ssa.Phi] = []
+    new_dbin_vals: dict[int, ssa.Val] = {}
+    new_gu_vals: dict[int, ssa.Val] = {}
+    for k in float_pos:
+      tk = grp[k][3].dtype
+      gp_e = comb_adj.get(r_prev_a[k].uid)
+      gu_e = comb_adj.get(r_u_b[k].uid)
+      ndb = ssa.Val(f"vscf_ndb{k}", tk)
+      ngu = ssa.Val(f"vscf_ngu{k}", tk)
+      rev_phis.append(ssa.Phi(ndb, _cast_scalar(gp_e, tk) if gp_e is not None else _zero_const(tk), r_g_next[k]))
+      rev_phis.append(ssa.Phi(ngu, _cast_scalar(gu_e, tk) if gu_e is not None else _zero_const(tk), _zero_const(tk)))
+      new_dbin_vals[k] = ndb
+      new_gu_vals[k] = ngu
+
+    new_os_vals: dict[int, ssa.Val] = {}
+    for sv in outer_scalars:
+      entry = comb_pb.scalar_contribs.get(sv.uid)
+      nos = ssa.Val(f"vscf_nos_{sv.name}", sv.dtype)
+      if entry is not None:
+        acc_c: ir.Expr = _cast_scalar(entry[1][0], sv.dtype)
+        for ex in entry[1][1:]:
+          acc_c = _fop("add", sv.dtype, acc_c, _cast_scalar(ex, sv.dtype))
+        added_v = _emit_const(r_then, _fop("add", sv.dtype, os_iters[sv.uid], acc_c), f"vscf_osa_{sv.name}")
+        rev_phis.append(ssa.Phi(nos, added_v, os_iters[sv.uid]))
+      else:
+        rev_phis.append(ssa.Phi(nos, os_iters[sv.uid], os_iters[sv.uid]))
+      new_os_vals[sv.uid] = nos
+
+    # Pass captured-tensor cotangent contributions (safe_flat_idx, masked_adj) out via scalar Phis
+    ot_updates_by_uid: dict[int, list[tuple[ssa.Val, ssa.Val]]] = {ot.uid: [] for ot in outer_tensors}
+    for c_i, (ot_raw, coords, adj_e) in enumerate(comb_pb.tensor_contribs):
+      ot_res = remat_sm.get(ot_raw.uid, ot_raw)
+      if not isinstance(ot_res, ssa.Val) or ot_res.uid not in ot_updates_by_uid:
+        continue
+      assert isinstance(ot_res.ty, TensorType)
+      ot_inb: ir.Expr = ops.cmp("gt", ot_totals[ot_res.uid], ops.ZERO)
+      for cc, dim_e in zip(coords, ot_res.ty.shape):
+        ot_inb = ops.land(ot_inb, ops.land(ops.cmp("ge", cc, ops.ZERO), ops.cmp("lt", cc, dim_e)))
+      safe_cs = tuple(ops.select(ot_inb, cc, ops.ZERO) for cc in coords)
+      flat_c = _emit_const(r_then, _flat_index_expr(safe_cs, ot_res.ty.shape), f"vscf_otc_{c_i}")
+      safe_flat_c = _emit_const(r_then, ops.select(ot_inb, flat_c, ops.ZERO), f"vscf_otsc_{c_i}")
+      eff_adj = _emit_const(
+        r_then, ops.select(ot_inb, _cast_scalar(adj_e, ot_res.dtype), _zero_const(ot_res.dtype)), f"vscf_ota_{c_i}"
+      )
+      c_phi = ssa.Val(f"vscf_otcp_{c_i}", Int64)
+      a_phi = ssa.Val(f"vscf_otap_{c_i}", ot_res.dtype)
+      rev_phis.append(ssa.Phi(c_phi, safe_flat_c, ops.ZERO))
+      rev_phis.append(ssa.Phi(a_phi, eff_adj, _zero_const(ot_res.dtype)))
+      ot_updates_by_uid[ot_res.uid].append((c_phi, a_phi))
+
+    rev_body.append(ssa.If(r_ew, r_then, [], tuple(rev_phis)))
+
+    rev_carries: list[ssa.LoopCarry] = []
+    for k in float_pos:
+      _, _, _, res_t = grp[k]
+      assert isinstance(res_t.ty, TensorType)
+      gu_ty = TensorType(res_t.dtype, (total,))
+      db_nxt = ssa.Val(f"vscf_db{k}_nxt", res_t.ty)
+      rev_body.append(ssa.SetItem(db_nxt, dbin_iters[k], r_dests, new_dbin_vals[k]))
+      rev_carries.append(ssa.LoopCarry(dbin_inits[k], dbin_iters[k], db_nxt, dbin_fins[k]))
+      gu_nxt = ssa.Val(f"vscf_gu{k}_nxt", gu_ty)
+      rev_body.append(ssa.SetItem(gu_nxt, gu_iters[k], (t_idx,), new_gu_vals[k]))
+      rev_carries.append(ssa.LoopCarry(gu_inits[k], gu_iters[k], gu_nxt, gu_fins[k]))
+    for sv in outer_scalars:
+      rev_carries.append(ssa.LoopCarry(_zero_const(sv.dtype), os_iters[sv.uid], new_os_vals[sv.uid], os_fins[sv.uid]))
+    for ot in outer_tensors:
+      cur_ot = ot_iters[ot.uid]
+      ot_fty = ot_flat_tys[ot.uid]
+      for m_i, (c_phi, a_phi) in enumerate(ot_updates_by_uid[ot.uid]):
+        prev_v = _emit_const(rev_body, TensorGet(cur_ot, (c_phi,)), f"vscf_otp_{ot.name}_{m_i}")
+        sum_v = _emit_const(rev_body, _fop("add", ot.dtype, prev_v, a_phi), f"vscf_ots_{ot.name}_{m_i}")
+        nxt_ot = ssa.Val(f"vscf_ot_{ot.name}_n{m_i}", ot_fty)
+        rev_body.append(ssa.SetItem(nxt_ot, cur_ot, (c_phi,), sum_v))
+        cur_ot = nxt_ot
+      rev_carries.append(ssa.LoopCarry(ot_inits[ot.uid], ot_iters[ot.uid], cur_ot, ot_fins[ot.uid]))
+
+    self.bwd_body.append(ssa.ForRange(rev_t, ops.ZERO, loop_stop, ops.ONE, rev_body, carries=tuple(rev_carries)))
+
+    for k in float_pos:
+      _, init_t, _, _ = grp[k]
+      self._add_tensor_adj(init_t, dbin_fins[k])
+    for sv in outer_scalars:
+      self._add_scalar_adj(sv, os_fins[sv.uid])
+    for ot in outer_tensors:
+      assert isinstance(ot.ty, TensorType)
+      mi = tuple(ir.Var(f"vscf_omi_{ot.name}_{d}", Int64) for d in range(ot.ty.ndim))
+      d_ot_shaped = ssa.Val(f"g_sc_{ot.name}", ot.ty)
+      self.bwd_body.append(
+        ssa.Map(
+          ot.ty.shape,
+          mi,
+          [],
+          (d_ot_shaped,),
+          (TensorGet(ot_fins[ot.uid], (_flat_index_expr(mi, ot.ty.shape),)),),
+        )
+      )
+      self._add_tensor_adj(ot, d_ot_shaped)
+
+    return {grp[k][0]: gu_fins[k] for k in float_pos}
 
   # ---- Shift-invariant Softmax / Attention & LSE / CCE algebraic VJP --------
 
