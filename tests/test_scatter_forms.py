@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -310,6 +312,7 @@ def test_scatter_reduce_general_user_defined_callables_cpu_and_multicore():
   assert "scatter[fold]" in ema_ir and "parallel scatter[fold]" not in ema_ir
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX")
 def test_scatter_reduce_custom_callable_cuda_atomic_cas_and_ptx(monkeypatch):
   """Associative+commutative custom callables (e.g. logaddexp, probabilistic OR)
   lower to CUDA lock-free atomicCAS monoid loops and valid Direct PTX, while
