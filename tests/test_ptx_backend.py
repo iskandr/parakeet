@@ -332,7 +332,7 @@ def test_ptx_float16_elementwise_cast_and_reduction(monkeypatch):
       ptx = emit_ptx_kernel(p)
       assert ptx is not None
       verify_ptx(ptx)
-      assert "ld.global.u16" in ptx
+      assert "ld.global.u16" in ptx or "ld.global.nc.u16" in ptx
       assert "st.global.u16" in ptx
       assert "cvt.f32.f16" in ptx
       assert "cvt.rn.f16.f32" in ptx
@@ -342,14 +342,20 @@ def test_ptx_float16_elementwise_cast_and_reduction(monkeypatch):
     ptx_w = emit_ptx_kernel(p_widen[0])
     assert ptx_w is not None
     verify_ptx(ptx_w)
-    assert "ld.global.u16" in ptx_w and "cvt.f32.f16" in ptx_w and "st.global.f32" in ptx_w
+    assert (
+      ("ld.global.u16" in ptx_w or "ld.global.nc.u16" in ptx_w) and "cvt.f32.f16" in ptx_w and "st.global.f32" in ptx_w
+    )
 
     p_narrow = _cuda_plans(cast_f32_to_f16, a32)
     assert p_narrow
     ptx_n = emit_ptx_kernel(p_narrow[0])
     assert ptx_n is not None
     verify_ptx(ptx_n)
-    assert "ld.global.f32" in ptx_n and "cvt.rn.f16.f32" in ptx_n and "st.global.u16" in ptx_n
+    assert (
+      ("ld.global.f32" in ptx_n or "ld.global.nc.f32" in ptx_n)
+      and "cvt.rn.f16.f32" in ptx_n
+      and "st.global.u16" in ptx_n
+    )
 
     # float64 -> float16 stays on NVRTC single-rounding helper to avoid double rounding
     p_f64 = _cuda_plans(cast_f64_to_f16, a64)
@@ -367,7 +373,7 @@ def test_ptx_float16_elementwise_cast_and_reduction(monkeypatch):
       assert all(t is not None for t in emitted), f"NVRTC fallback on {fn.fn.__name__}"
       for t in emitted:
         verify_ptx(t)
-      assert any("ld.global.u16" in t and "cvt.f32.f16" in t for t in emitted)
+      assert any(("ld.global.u16" in t or "ld.global.nc.u16" in t) and "cvt.f32.f16" in t for t in emitted)
   finally:
     CudaDevice._instance = None
 
@@ -1179,7 +1185,9 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
   for cta in range(grid):
     smem = bytearray(total_smem)
     pcs = [0] * block
-    states: list[dict[str, object]] = [{"%ctaid.x": cta, "%ntid.x": block, "%tid.x": tid} for tid in range(block)]
+    states: list[dict[str, object]] = [
+      {"%ctaid.x": cta, "%nctaid.x": grid, "%ntid.x": block, "%tid.x": tid} for tid in range(block)
+    ]
 
     while True:
       stopped_at_bar = 0
@@ -1232,7 +1240,7 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
             else:
               regs[dst] = val(src)
           elif op.startswith("ld.global."):
-            ty = op.split(".")[2]
+            ty = op.split(".")[-1]
             addr = parse_mem(args[1], regs)
             regs[args[0]] = load_typed(g_read(addr, ty_size[ty]), ty)
           elif op.startswith("st.global."):
@@ -1300,6 +1308,21 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
           elif op == "rem.s64":
             _, r = _ptx_trunc_divmod(_ptx_s64(int(val(args[1]))), _ptx_s64(int(val(args[2]))))
             regs[args[0]] = _ptx_s64(r)
+          elif op == "div.u32":
+            regs[args[0]] = ((int(val(args[1])) & 0xFFFFFFFF) // (int(val(args[2])) & 0xFFFFFFFF)) & 0xFFFFFFFF
+          elif op == "rem.u32":
+            regs[args[0]] = ((int(val(args[1])) & 0xFFFFFFFF) % (int(val(args[2])) & 0xFFFFFFFF)) & 0xFFFFFFFF
+          elif op == "bfind.u32":
+            v32 = int(val(args[1])) & 0xFFFFFFFF
+            regs[args[0]] = (v32.bit_length() - 1) if v32 else 0xFFFFFFFF
+          elif op == "or.b64":
+            regs[args[0]] = (int(val(args[1])) | int(val(args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "sub.u32":
+            regs[args[0]] = (int(val(args[1])) - int(val(args[2]))) & 0xFFFFFFFF
+          elif op == "tanh.approx.f32":
+            regs[args[0]] = float(np.tanh(np.float32(val(args[1]))))
+          elif op == "cvt.u32.u64":
+            regs[args[0]] = int(val(args[1])) & 0xFFFFFFFF
           elif op == "div.rn.f32":
             with np.errstate(all="ignore"):
               regs[args[0]] = float(np.float32(np.float32(val(args[1])) / np.float32(val(args[2]))))

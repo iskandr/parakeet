@@ -139,6 +139,7 @@ class DevicePlanner:
     self.profile = profile if profile is not None else getattr(device, "profile", None)
     self.plans: dict[int, KernelPlan | None] = {}
     self.fallbacks: list[tuple[SourceLocation | None, str]] = []
+    self.fresh_bufs: frozenset[int] = frozenset()
 
   def generate(self, loop: ir.ParLoop, free: list[ir.Var]) -> KernelPlan:  # pragma: no cover
     raise NotImplementedError
