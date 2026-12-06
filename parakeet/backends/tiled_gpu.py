@@ -1623,6 +1623,26 @@ def _generate_matrix_unit_kernel(
       and pure_ep[1].value.uid == fold.result.uid
       and _expr_has_unit_stride_in(pure_ep[1].index, j_var)
     )
+    fused_vec2_ep: tuple[list[ir.Stmt], ir.Store] | None = None
+    if ep_full and not can_vec2_ep and not split_k_enabled:
+      non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
+      if (
+        non_cmt
+        and isinstance(non_cmt[-1], ir.Store)
+        and non_cmt[-1].atomic is None
+        and non_cmt[-1].buf.type.elt == Float32
+        and _expr_has_unit_stride_in(non_cmt[-1].index, j_var)
+        and all(isinstance(s, ir.Assign) for s in non_cmt[:-1])
+      ):
+        st_last = non_cmt[-1]
+        reads_dst = any(
+          isinstance(e, ir.Load) and e.buf.uid == st_last.buf.uid
+          for s in non_cmt
+          for ex in ir.stmt_exprs(s)
+          for e in ir.walk_expr(ex)
+        )
+        if not reads_dst:
+          fused_vec2_ep = (non_cmt[:-1], st_last)
     if can_vec2_ep:
       assert pure_ep is not None
       _, store_ep = pure_ep
@@ -1669,6 +1689,51 @@ def _generate_matrix_unit_kernel(
         lines.append("        } else {")
         lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
         lines.append("        }")
+      lines.append("      }")
+      lines.append("    }")
+      lines.append("  }")
+    elif fused_vec2_ep is not None:
+      prefix_ep, store_ep = fused_vec2_ep
+      st_buf = em.data(store_ep.buf)
+      st_idx = em.expr(store_ep.index)
+      st_val = em.expr(store_ep.value)
+      lines.append("  #pragma unroll")
+      lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
+      lines.append("    #pragma unroll")
+      lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
+      lines.append(
+        f"      const {idx_t} parakeet_jb = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1);"
+      )
+      lines.append("      #pragma unroll")
+      lines.append("      for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {")
+      lines.append(
+        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + (parakeet_er << 3);"
+      )
+      lines.append("        float parakeet_v0, parakeet_v1;")
+      lines.append(f"        {idx_t} parakeet_ep_off;")
+      lines.append("        {")
+      lines.append(f"          const {idx_t} {j_var.name} = parakeet_jb;")
+      lines.append(f"          const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2];")
+      _emit_decl_locals(em, prefix_ep, skip_ep, lines, "          ")
+      em.block(prefix_ep, lines, 5)
+      lines.append(f"          parakeet_ep_off = ({st_idx});")
+      lines.append(f"          parakeet_v0 = (float)({st_val});")
+      lines.append("        }")
+      lines.append("        {")
+      lines.append(f"          const {idx_t} {j_var.name} = parakeet_jb + 1;")
+      lines.append(
+        f"          const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2 + 1];"
+      )
+      _emit_decl_locals(em, prefix_ep, skip_ep, lines, "          ")
+      em.block(prefix_ep, lines, 5)
+      lines.append(f"          parakeet_v1 = (float)({st_val});")
+      lines.append("        }")
+      lines.append(f"        float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+      lines.append("        if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+      lines.append("          *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
+      lines.append("        } else {")
+      lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
+      lines.append("        }")
       lines.append("      }")
       lines.append("    }")
       lines.append("  }")

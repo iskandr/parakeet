@@ -2070,23 +2070,130 @@ def _ptx_is_trivial_init(f: ir.Fold, info: FoldMonoidInfo) -> bool:
   return id_c is not None and f.init.value == id_c.value
 
 
-def _emit_ptx_unravel(em: PtxEmitter, flat_r: str, indices: tuple[ir.Var, ...], shape: tuple[ir.Expr, ...]) -> None:
-  """Unravel 64-bit ``flat_r`` into row-major coordinates ``indices`` over ``shape``."""
+def _prepare_ptx_divmod_dim(em: PtxEmitter, dim_expr: ir.Expr | None, dim_reg: str | None = None) -> tuple:
+  """Precompute loop-invariant fast-divmod metadata for a positive dimension."""
+  if dim_expr is not None and isinstance(dim_expr, ir.Const):
+    dv = int(dim_expr.value)
+    if dv <= 1:
+      return ("const_one",)
+    if dv & (dv - 1) == 0:
+      return ("const_pow2", dv - 1, dv.bit_length() - 1)
+    if dv <= 0xFFFFFFFF:
+      return ("const_u32", dv)
+    return ("const_u64", dv)
+  d_r = dim_reg if dim_reg is not None else em._to_i64(em.expr(dim_expr), dim_expr.type)  # type: ignore[arg-type]
+  p_pos = em.new_pred()
+  safe_d = em.new_b64()
+  em.emit(f"setp.gt.s64 {p_pos}, {d_r}, 0;", defs=(p_pos,), uses=(d_r,))
+  em.emit(f"selp.s64 {safe_d}, {d_r}, 1, {p_pos};", defs=(safe_d,), uses=(d_r, p_pos))
+  p_du32 = em.new_pred()
+  d32 = em.new_b32()
+  dm1 = em.new_b32()
+  p2_chk = em.new_b32()
+  p_p2raw = em.new_pred()
+  p_pow2 = em.new_pred()
+  sh = em.new_b32()
+  em.emit(f"setp.le.u64 {p_du32}, {safe_d}, 4294967295U;", defs=(p_du32,), uses=(safe_d,))
+  em.emit(f"cvt.u32.u64 {d32}, {safe_d};", defs=(d32,), uses=(safe_d,))
+  em.emit(f"sub.u32 {dm1}, {d32}, 1;", defs=(dm1,), uses=(d32,))
+  em.emit(f"and.b32 {p2_chk}, {d32}, {dm1};", defs=(p2_chk,), uses=(d32, dm1))
+  em.emit(f"setp.eq.u32 {p_p2raw}, {p2_chk}, 0;", defs=(p_p2raw,), uses=(p2_chk,))
+  em.emit(f"and.pred {p_pow2}, {p_p2raw}, {p_du32};", defs=(p_pow2,), uses=(p_p2raw, p_du32))
+  em.emit(f"bfind.u32 {sh}, {d32};", defs=(sh,), uses=(d32,))
+  return ("dyn", safe_d, p_du32, d32, dm1, p_pow2, sh)
+
+
+def _emit_ptx_divmod_u64(em: PtxEmitter, coord_r: str, desc: tuple, q_dst: str, rem_dst: str) -> None:
+  """Emit exact unsigned ``q_dst = coord_r // d`` and ``rem_dst = coord_r % d`` for ``coord_r >= 0``."""
+  kind = desc[0]
+  if kind == "const_one":
+    em.emit(f"mov.b64 {q_dst}, {coord_r};", defs=(q_dst,), uses=(coord_r,))
+    em.emit(f"mov.s64 {rem_dst}, 0;", defs=(rem_dst,))
+    return
+  if kind == "const_pow2":
+    _, mask, shift = desc
+    em.emit(f"and.b64 {rem_dst}, {coord_r}, {mask};", defs=(rem_dst,), uses=(coord_r,))
+    em.emit(f"shr.u64 {q_dst}, {coord_r}, {shift};", defs=(q_dst,), uses=(coord_r,))
+    return
+  if kind == "const_u64":
+    _, dv = desc
+    em.emit(f"div.u64 {q_dst}, {coord_r}, {dv};", defs=(q_dst,), uses=(coord_r,))
+    em.emit(f"rem.u64 {rem_dst}, {coord_r}, {dv};", defs=(rem_dst,), uses=(coord_r,))
+    return
+  if kind == "const_u32":
+    _, dv = desc
+    p_c32 = em.new_pred()
+    c32, q32, qd32, r32 = em.new_b32(), em.new_b32(), em.new_b32(), em.new_b32()
+    l_slow = em.new_label("L_udm_slow")
+    l_done = em.new_label("L_udm_done")
+    em.emit(f"setp.le.u64 {p_c32}, {coord_r}, 4294967295U;", defs=(p_c32,), uses=(coord_r,))
+    em.emit(f"@!{p_c32} bra {l_slow};", uses=(p_c32,), side_effect=True)
+    em.emit(f"cvt.u32.u64 {c32}, {coord_r};", defs=(c32,), uses=(coord_r,))
+    em.emit(f"div.u32 {q32}, {c32}, {dv};", defs=(q32,), uses=(c32,))
+    em.emit(f"mul.lo.u32 {qd32}, {q32}, {dv};", defs=(qd32,), uses=(q32,))
+    em.emit(f"sub.u32 {r32}, {c32}, {qd32};", defs=(r32,), uses=(c32, qd32))
+    em.emit(f"cvt.u64.u32 {q_dst}, {q32};", defs=(q_dst,), uses=(q32,))
+    em.emit(f"cvt.u64.u32 {rem_dst}, {r32};", defs=(rem_dst,), uses=(r32,))
+    em.emit(f"bra {l_done};", side_effect=True)
+    em.emit_label(l_slow)
+    em.emit(f"div.u64 {q_dst}, {coord_r}, {dv};", defs=(q_dst,), uses=(coord_r,))
+    em.emit(f"rem.u64 {rem_dst}, {coord_r}, {dv};", defs=(rem_dst,), uses=(coord_r,))
+    em.emit_label(l_done)
+    return
+  # kind == "dyn"
+  _, safe_d, p_du32, d32, dm1, p_pow2, sh = desc
+  p_c32, p_fast = em.new_pred(), em.new_pred()
+  c32, q32, qd32, r32 = em.new_b32(), em.new_b32(), em.new_b32(), em.new_b32()
+  l_u32 = em.new_label("L_udm_u32")
+  l_slow = em.new_label("L_udm_slow")
+  l_done = em.new_label("L_udm_done")
+  em.emit(f"setp.le.u64 {p_c32}, {coord_r}, 4294967295U;", defs=(p_c32,), uses=(coord_r,))
+  em.emit(f"and.pred {p_fast}, {p_c32}, {p_du32};", defs=(p_fast,), uses=(p_c32, p_du32))
+  em.emit(f"@!{p_fast} bra {l_slow};", uses=(p_fast,), side_effect=True)
+  em.emit(f"cvt.u32.u64 {c32}, {coord_r};", defs=(c32,), uses=(coord_r,))
+  em.emit(f"@!{p_pow2} bra {l_u32};", uses=(p_pow2,), side_effect=True)
+  em.emit(f"and.b32 {r32}, {c32}, {dm1};", defs=(r32,), uses=(c32, dm1))
+  em.emit(f"shr.u32 {q32}, {c32}, {sh};", defs=(q32,), uses=(c32, sh))
+  em.emit(f"cvt.u64.u32 {q_dst}, {q32};", defs=(q_dst,), uses=(q32,))
+  em.emit(f"cvt.u64.u32 {rem_dst}, {r32};", defs=(rem_dst,), uses=(r32,))
+  em.emit(f"bra {l_done};", side_effect=True)
+  em.emit_label(l_u32)
+  em.emit(f"div.u32 {q32}, {c32}, {d32};", defs=(q32,), uses=(c32, d32))
+  em.emit(f"mul.lo.u32 {qd32}, {q32}, {d32};", defs=(qd32,), uses=(q32, d32))
+  em.emit(f"sub.u32 {r32}, {c32}, {qd32};", defs=(r32,), uses=(c32, qd32))
+  em.emit(f"cvt.u64.u32 {q_dst}, {q32};", defs=(q_dst,), uses=(q32,))
+  em.emit(f"cvt.u64.u32 {rem_dst}, {r32};", defs=(rem_dst,), uses=(r32,))
+  em.emit(f"bra {l_done};", side_effect=True)
+  em.emit_label(l_slow)
+  em.emit(f"div.u64 {q_dst}, {coord_r}, {safe_d};", defs=(q_dst,), uses=(coord_r, safe_d))
+  em.emit(f"rem.u64 {rem_dst}, {coord_r}, {safe_d};", defs=(rem_dst,), uses=(coord_r, safe_d))
+  em.emit_label(l_done)
+
+
+def _prepare_ptx_unravel_dims(em: PtxEmitter, shape: tuple[ir.Expr, ...]) -> list[tuple[int, tuple]]:
+  """Hoist fast-divmod descriptors for ``shape[1:]`` before an unravel loop."""
+  return [(ax, _prepare_ptx_divmod_dim(em, shape[ax])) for ax in reversed(range(1, len(shape)))]
+
+
+def _emit_ptx_unravel(
+  em: PtxEmitter,
+  flat_r: str,
+  indices: tuple[ir.Var, ...],
+  shape: tuple[ir.Expr, ...],
+  *,
+  prepared: list[tuple[int, tuple]] | None = None,
+) -> None:
+  """Unravel non-negative 64-bit ``flat_r`` into row-major coordinates ``indices`` over ``shape``."""
   if len(indices) == 1:
     idx0_r = em.ensure_var_reg(indices[0])
     em.emit(f"mov.b64 {idx0_r}, {flat_r};", defs=(idx0_r,), uses=(flat_r,))
     return
+  dims = prepared if prepared is not None else _prepare_ptx_unravel_dims(em, shape)
   coord_r = flat_r
-  for ax in reversed(range(1, len(indices))):
-    d_r = em._to_i64(em.expr(shape[ax]), shape[ax].type)
-    p_pos = em.new_pred()
-    safe_d = em.new_b64()
-    em.emit(f"setp.gt.s64 {p_pos}, {d_r}, 0;", defs=(p_pos,), uses=(d_r,))
-    em.emit(f"selp.s64 {safe_d}, {d_r}, 1, {p_pos};", defs=(safe_d,), uses=(d_r, p_pos))
+  for ax, desc in dims:
     iv_r = em.ensure_var_reg(indices[ax])
     next_coord = em.new_b64()
-    em.emit(f"rem.s64 {iv_r}, {coord_r}, {safe_d};", defs=(iv_r,), uses=(coord_r, safe_d))
-    em.emit(f"div.s64 {next_coord}, {coord_r}, {safe_d};", defs=(next_coord,), uses=(coord_r, safe_d))
+    _emit_ptx_divmod_u64(em, coord_r, desc, next_coord, iv_r)
     coord_r = next_coord
   idx0_r = em.ensure_var_reg(indices[0])
   em.emit(f"mov.b64 {idx0_r}, {coord_r};", defs=(idx0_r,), uses=(coord_r,))
@@ -2105,7 +2212,10 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 
   columns, threads = column_reduce_geometry(cp)
   lanes = threads // columns
-  em = PtxEmitter(arch=arch)
+  ro_bufs = (
+    frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
+  )
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
   params, _, _ = em.load_params(plan.scalars, plan.bufs)
 
   def coordinate(name: str) -> ir.Var:
@@ -2225,6 +2335,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     for dimension in red.shape:
       size_e = ops.imul(size_e, dimension)
     size_r = em._to_i64(em.expr(size_e), size_e.type)
+    unravel_dims = _prepare_ptx_unravel_dims(em, red.shape) if len(red.index) > 1 else None
     flat_r = em.new_b64()
     em.emit(f"mov.b64 {flat_r}, {start_r};", defs=(flat_r,), uses=(start_r,))
     l_h = em.new_label("L_col_fh")
@@ -2233,7 +2344,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     p_done = em.new_pred()
     em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {size_r};", defs=(p_done,), uses=(flat_r, size_r))
     em.emit(f"@{p_done} bra {l_e};", uses=(p_done,), side_effect=True)
-    _emit_ptx_unravel(em, flat_r, red.index, red.shape)
+    _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
     _emit_step_body()
     em.emit(f"add.s64 {flat_r}, {flat_r}, {lanes * cp.partitions};", defs=(flat_r,), uses=(flat_r,))
     em.emit(f"bra {l_h};", side_effect=True)
@@ -2416,7 +2527,10 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   if wplan is None or not wplan.stages:
     raise PtxUnsupported("missing warp_reduce plan")
 
-  em = PtxEmitter(arch=arch)
+  ro_bufs = (
+    frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
+  )
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs)
   params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
 
   r_cta, r_tid = em.new_b32(), em.new_b32()
@@ -2441,17 +2555,18 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     nh, kh = wplan.dim_hints
     n_div_8 = nh.divisible_by(8)
     k_nonempty = kh.lo >= 1
-    if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
+    if kh.exact is not None and 32 <= kh.exact <= 512 and kh.exact % 32 == 0:
       k_unroll_iters = kh.exact // 32
 
   n_r = em._to_i64(em.expr(wplan.shape[-1]), wplan.shape[-1].type)
 
   # parakeet_nb_n = (parakeet_N + 7) / 8; parakeet_blk_n = parakeet_blk % parakeet_nb_n; idx[-1] = parakeet_blk_n * 8 + parakeet_wid
   n_p7, nb_n = em.new_b64(), em.new_b64()
-  blk_n, blk_n8 = em.new_b64(), em.new_b64()
+  blk_n, blk_n8, rem_r = em.new_b64(), em.new_b64(), em.new_b64()
   em.emit(f"add.s64 {n_p7}, {n_r}, 7;", defs=(n_p7,), uses=(n_r,))
   em.emit(f"shr.s64 {nb_n}, {n_p7}, 3;", defs=(nb_n,), uses=(n_p7,))
-  em.emit(f"rem.s64 {blk_n}, {blk_r}, {nb_n};", defs=(blk_n,), uses=(blk_r, nb_n))
+  nb_desc = _prepare_ptx_divmod_dim(em, None, dim_reg=nb_n)
+  _emit_ptx_divmod_u64(em, blk_r, nb_desc, rem_r, blk_n)
   em.emit(f"shl.b64 {blk_n8}, {blk_n}, 3;", defs=(blk_n8,), uses=(blk_n,))
   last_idx_r = em.ensure_var_reg(wplan.index[-1])
   em.emit(f"add.s64 {last_idx_r}, {blk_n8}, {wid_r};", defs=(last_idx_r,), uses=(blk_n8, wid_r))
@@ -2465,14 +2580,11 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em.emit_label(l_in)
 
   if len(wplan.shape) >= 2:
-    rem_r = em.new_b64()
-    em.emit(f"div.s64 {rem_r}, {blk_r}, {nb_n};", defs=(rem_r,), uses=(blk_r, nb_n))
     for ax in range(len(wplan.shape) - 2, 0, -1):
-      d_r = em._to_i64(em.expr(wplan.shape[ax]), wplan.shape[ax].type)
+      ax_desc = _prepare_ptx_divmod_dim(em, wplan.shape[ax])
       iv_r = em.ensure_var_reg(wplan.index[ax])
       next_rem = em.new_b64()
-      em.emit(f"rem.s64 {iv_r}, {rem_r}, {d_r};", defs=(iv_r,), uses=(rem_r, d_r))
-      em.emit(f"div.s64 {next_rem}, {rem_r}, {d_r};", defs=(next_rem,), uses=(rem_r, d_r))
+      _emit_ptx_divmod_u64(em, rem_r, ax_desc, next_rem, iv_r)
       rem_r = next_rem
     idx0_r = em.ensure_var_reg(wplan.index[0])
     em.emit(f"mov.b64 {idx0_r}, {rem_r};", defs=(idx0_r,), uses=(rem_r,))
@@ -2585,6 +2697,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       if has_unseeded:
         em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
 
+    unravel_dims = _prepare_ptx_unravel_dims(em, red.shape) if multi_axis else None
     if is_ordered:
       kp31, ch_r, ks_r, ks_end, ke_r = em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64()
       em.emit(f"add.s64 {kp31}, {k_r}, 31;", defs=(kp31,), uses=(k_r,))
@@ -2601,7 +2714,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"setp.ge.s64 {p_kd}, {flat_r}, {ke_r};", defs=(p_kd,), uses=(flat_r, ke_r))
       em.emit(f"@{p_kd} bra {l_ke};", uses=(p_kd,), side_effect=True)
       if multi_axis:
-        _emit_ptx_unravel(em, flat_r, red.index, red.shape)
+        _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
       _emit_fold_iter()
       em.emit(f"add.s64 {flat_r}, {flat_r}, 1;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_kh};", side_effect=True)
@@ -2624,7 +2737,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"setp.ge.s64 {p_kd}, {flat_r}, {k_r};", defs=(p_kd,), uses=(flat_r, k_r))
       em.emit(f"@{p_kd} bra {l_ke};", uses=(p_kd,), side_effect=True)
       if multi_axis:
-        _emit_ptx_unravel(em, flat_r, red.index, red.shape)
+        _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
       _emit_fold_iter()
       em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_kh};", side_effect=True)
