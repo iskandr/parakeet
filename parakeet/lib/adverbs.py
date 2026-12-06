@@ -886,7 +886,7 @@ def _flatten_emit_leaves(el, v):
 def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False, emit_cb=None, _proven_op=None):
   """Internal implementation of :func:`fold` accepting host IR-builder callbacks."""
   from ..syntax import ir
-  from ..transforms.algebraic_properties import analyze_combiner_ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
 
   x = el.as_array(_arrayish(el, x))
   if x.rank == 0:
@@ -1076,7 +1076,8 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       fold_op: str | None = _proven_op
     else:
       try:
-        laws = analyze_combiner_ir(combine, left_flat, right_flat, merged)
+        pos_f, nn_f = infer_fold_sign_fields(values, body, outer_stmts=el.block)
+        laws = analyze_combiner_ir(combine, left_flat, right_flat, merged, positive_fields=pos_f, nonneg_fields=nn_f)
         is_assoc = bool(laws) and all(law.associative for law in laws)
       except Exception:  # noqa: BLE001
         is_assoc = False
@@ -1324,7 +1325,7 @@ def _scan_structured(el, f, x, init, emit=None):
   :class:`~parakeet.syntax.ir.IndexScan` with ``carries``.
   """
   from ..syntax import ir
-  from ..transforms.algebraic_properties import analyze_combiner_ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
 
   parsed = _flatten_structured_scan_input(el, x)
   if parsed is None:
@@ -1363,7 +1364,10 @@ def _scan_structured(el, f, x, init, emit=None):
       raise el.error(TypeInferenceError, "scan() combiner must preserve the state structure")
     merged_cast = [cast(v, t) for v, t in zip(merged_flat, acc_types, strict=True)]
 
-  laws = analyze_combiner_ir(combine_block, left_vars, right_vars, merged_cast)
+  pos_f, nn_f = infer_fold_sign_fields(elem_vals, body, init_flat or (), outer_stmts=el.block)
+  laws = analyze_combiner_ir(
+    combine_block, left_vars, right_vars, merged_cast, positive_fields=pos_f, nonneg_fields=nn_f
+  )
   assoc = bool(laws) and all(law.associative for law in laws)
   assoc_op = "structured" if assoc else None
   threads = bool(assoc and el.can_parallel((n,)))

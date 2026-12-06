@@ -51,6 +51,7 @@ from .algebraic_properties import (
   analyze_combiner_ir,
   combiner_canonical_key,
   fold_canonical_key,
+  infer_fold_sign_fields,
 )
 from .analysis import BufferInfo, IndexFacts
 
@@ -838,6 +839,8 @@ class AnalysisContext:
     leaf_paths: tuple[str, ...] | None = None,
     pointwise_axes: tuple[int, ...] = (),
     core_axes: tuple[int, ...] = (),
+    positive_fields: frozenset[int] = frozenset(),
+    nonneg_fields: frozenset[int] = frozenset(),
   ) -> tuple[CoupledGroupLaw, ...]:
     """Analyze a binary combiner IR using this context's structural law cache."""
     with self.activate():
@@ -849,14 +852,21 @@ class AnalysisContext:
         leaf_paths=leaf_paths,
         pointwise_axes=pointwise_axes,
         core_axes=core_axes,
+        positive_fields=positive_fields,
+        nonneg_fields=nonneg_fields,
       )
 
-  def analyze_fold(self, fold: ir.Fold) -> tuple[CoupledGroupLaw, ...]:
+  def analyze_fold(self, fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()) -> tuple[CoupledGroupLaw, ...]:
     """Analyze an :class:`~parakeet.syntax.ir.Fold` (plus carries) with structural caching."""
     left_vars = [fold.a, *(c.a for c in fold.carries)]
     right_vars = [fold.b, *(c.b for c in fold.carries)]
     out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
-    return self.analyze_combiner(fold.combine, left_vars, right_vars, out_exprs)
+    vals = [fold.value, *(c.value for c in fold.carries)]
+    inits = [fold.init, *(c.init for c in fold.carries)]
+    pos_f, nn_f = infer_fold_sign_fields(vals, body, inits)
+    return self.analyze_combiner(
+      fold.combine, left_vars, right_vars, out_exprs, positive_fields=pos_f, nonneg_fields=nn_f
+    )
 
   # ------------------------------------------------------------------
   # Explicit Invalidation API (Wave 6 Spec Section 4)

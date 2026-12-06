@@ -128,15 +128,41 @@ def test_inspect_builtin_and_user_logaddexp():
 
 
 def test_inspect_welford_kadane_witness_affine_quaternion():
-  # Welford dataclass
+  # Guarded Welford dataclass: unconstrained signed counts `n` are NOT associative
+  # (e.g. a=(-2,1,0), b=(1,4,0), c=(2,3,0)), so standalone inspection soundly rejects it;
+  # with proven strictly-positive count `n > 0` (as in par.fold / par.scan with n=1.0),
+  # analyze_combiner_ir proves associativity, commutativity, identity (0, 0, 0), and division_guarded.
   s_w = par.inspect_algebraic_properties(_welford_combine, WelfordState(1.0, 2.0, 0.5), WelfordState(2.0, 3.0, 1.0))
   assert isinstance(s_w.output, RecordSummary)
   assert s_w.output.record_type is WelfordState
-  assert s_w.is_associative and s_w.is_commutative
-  assert s_w.combiner_laws[0].identity == (0.0, 0.0, 0.0)
-  assert s_w.combiner_laws[0].control_paths == ("out.n",)
-  assert s_w.combiner_laws[0].payload_paths == ("out.mean", "out.m2")
-  assert s_w.combiner_laws[0].stability.division_guarded
+  assert not s_w.is_associative
+  assert s_w.combiner_laws[0].counterexample is not None
+
+  from parakeet.transforms.algebraic_properties import _elaborate_no_jit, analyze_combiner_ir
+
+  el_w, _, _ = _elaborate_no_jit(_welford_combine, (WelfordState(1.0, 2.0, 0.5), WelfordState(2.0, 3.0, 1.0)), {})
+  fn_w = el_w.function
+  body_w = [
+    st
+    for st in fn_w.body
+    if not isinstance(
+      st, (par.syntax.ir.ReleaseScope, par.syntax.ir.Comment, par.syntax.ir.Incref, par.syntax.ir.Release)
+    )
+  ]
+  laws_w_pos = analyze_combiner_ir(
+    body_w,
+    list(fn_w.params[:3]),
+    list(fn_w.params[3:]),
+    list(fn_w.results),
+    leaf_paths=("out.n", "out.mean", "out.m2"),
+    positive_fields={0},
+  )
+  assert len(laws_w_pos) == 1
+  assert laws_w_pos[0].associative and laws_w_pos[0].commutative
+  assert laws_w_pos[0].identity == (0.0, 0.0, 0.0)
+  assert laws_w_pos[0].control_paths == ("out.n",)
+  assert laws_w_pos[0].payload_paths == ("out.mean", "out.m2")
+  assert laws_w_pos[0].stability.division_guarded
 
   # Kadane tuple
   def kadane(a, b):

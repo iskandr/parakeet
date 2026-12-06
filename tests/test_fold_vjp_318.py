@@ -226,11 +226,16 @@ def test_a7_unseeded_filtered_custom_fold_vjp():
     ],
   )
   r0, r1 = ssa.Val("res0", Float64), ssa.Val("res1", Float64)
+  # Issue #337: inactive lanes (i < 1) must NEVER execute body checks, loads, or combiner ops
+  # in either primal or VJP (forward grid, reverse sweep, or parallel pullback).
   red = ssa.Reduce(
     shape=(n_v,),
     indices=(i_v,),
     folds=(fold,),
-    body=[ssa.Const(xv, ssa.TensorGet(x_t, (i_v,)))],
+    body=[
+      ssa.Check(ops.cmp("ge", i_v, ops.ONE), ir.ErrorInfo("ValueError", "inactive lane executed")),
+      ssa.Const(xv, ssa.TensorGet(x_t, (i_v,))),
+    ],
     results=(r0, r1),
     where=ops.cmp("ge", i_v, ops.ONE),
   )

@@ -38,6 +38,7 @@ import math
 import threading
 import types as pytypes
 from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
@@ -918,6 +919,23 @@ def _as_bool_expr(c: Any) -> _BoolExpr:
   raise _SymOverflow
 
 
+def _poly_eval_var_zero(poly: _Poly, var: _SymVar) -> _Poly | None:
+  """Evaluate ``poly`` at ``var = 0`` when ``var`` appears only as a direct polynomial variable."""
+  terms: dict[tuple[tuple[Any, int], ...], Fraction] = {}
+  vset = {var.name}
+  for mono, coeff in poly.terms.items():
+    has_var = False
+    for atom, _ in mono:
+      if atom == var:
+        has_var = True
+        break
+      if isinstance(atom, (_ExpAtom, _Piecewise, _MaxSet, _MinSet, _OpaqueAtom)) and _sym_mentions_vars(atom, vset):
+        return None
+    if not has_var:
+      terms[mono] = coeff
+  return _Poly(terms)
+
+
 def _make_piecewise(cond: Any, t: Any, f: Any) -> Any:
   c = _as_bool_expr(cond)
   if c == _BOOL_TRUE:
@@ -926,6 +944,25 @@ def _make_piecewise(cond: Any, t: Any, f: Any) -> Any:
     return f
   if _sym_equal(t, f):
     return t
+  # Exact continuity collapse: select(eq(v, 0), z_br, nz_br) == nz_br for all real v whenever
+  # nz_br(0) is well-defined (denominator != 0 at v=0) and identically equals z_br.
+  if c.op in ("eq", "ne") and len(c.args) == 2:
+    lhs, rhs = c.args
+    zero_var: _SymVar | None = None
+    for side, other in ((lhs, rhs), (rhs, lhs)):
+      if isinstance(other, _Rat) and other.is_zero() and isinstance(side, _Rat) and side.is_poly():
+        if len(side.num.terms) == 1:
+          ((mono, coeff),) = side.num.terms.items()
+          if len(mono) == 1 and isinstance(mono[0][0], _SymVar) and mono[0][1] == 1 and coeff != 0:
+            zero_var = mono[0][0]
+            break
+    if zero_var is not None:
+      z_br, nz_br = (t, f) if c.op == "eq" else (f, t)
+      if isinstance(z_br, _Rat) and isinstance(nz_br, _Rat):
+        den0 = _poly_eval_var_zero(nz_br.den, zero_var)
+        num0 = _poly_eval_var_zero(nz_br.num, zero_var)
+        if den0 is not None and not den0.is_zero() and num0 is not None and _rat_equal(_Rat(num0, den0), z_br):
+          return nz_br
   return _Piecewise(c, t, f)
 
 
@@ -1224,92 +1261,274 @@ def _is_strictly_positive_poly(poly: _Poly, positive_vars: frozenset[str]) -> bo
   return True
 
 
-def _extract_zero_guard_poly(cond: _BoolExpr) -> tuple[_Rat, bool] | None:
-  """If ``cond`` compares a polynomial ``g`` to ``0``, return ``(g, active_is_then)``
-  where ``active_is_then`` is True iff ``then_val`` is selected when ``g > 0``."""
-  if cond.op not in ("gt", "ne", "eq", "le", "lt", "ge") or len(cond.args) != 2:
-    return None
-  lhs, rhs = cond.args
-  if isinstance(rhs, _Rat) and rhs.is_zero() and isinstance(lhs, _Rat) and lhs.is_poly():
-    if cond.op in ("gt", "ne", "ge"):
-      return lhs, True
-    if cond.op in ("eq", "le", "lt"):
-      return lhs, False
-  if isinstance(lhs, _Rat) and lhs.is_zero() and isinstance(rhs, _Rat) and rhs.is_poly():
-    if cond.op in ("lt", "ne", "le"):
-      return rhs, True
-    if cond.op in ("eq", "ge", "gt"):
-      return rhs, False
+def _join_sign(s0: str | None, s1: str | None) -> str | None:
+  if s0 == "pos" and s1 == "pos":
+    return "pos"
+  if s0 in ("pos", "nonneg") and s1 in ("pos", "nonneg"):
+    return "nonneg"
   return None
 
 
-def _branch_divides_by_positive_poly(expr: Any, pvars: frozenset[str]) -> bool:
-  """Return True if ``expr`` contains a non-trivial division whose denominator is strictly positive on ``pvars``."""
-  if isinstance(expr, _Rat):
-    if not expr.is_poly() and _is_strictly_positive_poly(expr.den, pvars):
-      return True
-    for mono in (*expr.num.terms.keys(), *expr.den.terms.keys()):
-      for atom, _ in mono:
-        if isinstance(atom, (_Piecewise, _MaxSet, _MinSet)) and _branch_divides_by_positive_poly(atom, pvars):
-          return True
-    return False
-  if isinstance(expr, _Piecewise):
-    return _branch_divides_by_positive_poly(expr.then_val, pvars) or _branch_divides_by_positive_poly(
-      expr.else_val, pvars
-    )
-  if isinstance(expr, (_MaxSet, _MinSet)):
-    return any(_branch_divides_by_positive_poly(t, pvars) for t in expr.terms)
-  if isinstance(expr, _LogRat):
-    return _branch_divides_by_positive_poly(expr.arg, pvars)
-  return False
+def infer_expr_sign(
+  e: ir.Expr,
+  var_signs: dict[int, str],
+  buf_signs: dict[int, str] | None = None,
+) -> str | None:
+  """Soundly infer whether pure scalar IR expression ``e`` is strictly positive (``"pos"``)
+  or nonnegative (``"nonneg"``), or ``None`` if unconstrained / possibly negative."""
+  if isinstance(e, ir.Const):
+    if e.type is Bool or isinstance(e.value, bool):
+      return None
+    if e.type.kind == "f":
+      fv = float(e.value)
+      if not math.isfinite(fv):
+        return None
+      if fv > 0.0:
+        return "pos"
+      if fv == 0.0:
+        return "nonneg"
+      return None
+    iv = int(e.value)
+    if iv > 0:
+      return "pos"
+    if iv == 0:
+      return "nonneg"
+    return None
+  if isinstance(e, ir.Var):
+    s = var_signs.get(e.uid)
+    if s is not None:
+      return s
+    return "nonneg" if e.type.kind == "u" else None
+  if isinstance(e, ir.Load):
+    if isinstance(e.buf, ir.Var) and buf_signs is not None and e.buf.uid in buf_signs:
+      return buf_signs[e.buf.uid]
+    return "nonneg" if e.type.kind == "u" else None
+  if isinstance(e, ir.Cast):
+    s = infer_expr_sign(e.arg, var_signs, buf_signs)
+    dst = e.type.strong
+    if dst is Bool or dst.kind == "b":
+      return None
+    if dst.kind == "u":
+      if s == "pos" and _is_lossless_sym_cast(e.arg.type, dst):
+        return "pos"
+      return "nonneg"
+    if s == "pos":
+      if _is_lossless_sym_cast(e.arg.type, dst):
+        return "pos"
+      if dst.kind == "f" and isinstance(e.arg, ir.Const) and not isinstance(e.arg.value, bool):
+        try:
+          cv = _cast_concrete(e.arg.value, dst)
+          if isinstance(cv, float) and math.isfinite(cv) and cv > 0.0:
+            return "pos"
+        except (ValueError, OverflowError):
+          pass
+      if dst.kind == "f" and e.arg.type.kind in ("f", "i", "u"):
+        return "nonneg"
+    if s == "nonneg" and (dst.kind == "f" or _is_lossless_sym_cast(e.arg.type, dst)):
+      return "nonneg"
+    return None
+  if isinstance(e, ir.Prim):
+    op = e.op
+    tp = e.type.strong
+    if op in ("exp", "exp2", "abs", "fabs", "sqrt"):
+      return "nonneg"
+    if op == "add" and len(e.args) == 2 and tp.kind == "f":
+      s0 = infer_expr_sign(e.args[0], var_signs, buf_signs)
+      s1 = infer_expr_sign(e.args[1], var_signs, buf_signs)
+      if (s0 == "pos" and s1 in ("pos", "nonneg")) or (s1 == "pos" and s0 in ("pos", "nonneg")):
+        return "pos"
+      if s0 == "nonneg" and s1 == "nonneg":
+        return "nonneg"
+      return None
+    if op == "mul" and len(e.args) == 2 and tp.kind == "f":
+      if _expr_struct_key(e.args[0]) == _expr_struct_key(e.args[1]):
+        return "nonneg"
+      s0 = infer_expr_sign(e.args[0], var_signs, buf_signs)
+      s1 = infer_expr_sign(e.args[1], var_signs, buf_signs)
+      if s0 in ("pos", "nonneg") and s1 in ("pos", "nonneg"):
+        return "nonneg"
+      return None
+    if op == "div" and len(e.args) == 2 and tp.kind == "f":
+      s0 = infer_expr_sign(e.args[0], var_signs, buf_signs)
+      s1 = infer_expr_sign(e.args[1], var_signs, buf_signs)
+      if s0 in ("pos", "nonneg") and s1 == "pos":
+        return "nonneg"
+      return None
+    if op == "max" and len(e.args) == 2:
+      s0 = infer_expr_sign(e.args[0], var_signs, buf_signs)
+      s1 = infer_expr_sign(e.args[1], var_signs, buf_signs)
+      if s0 == "pos" or s1 == "pos":
+        return "pos"
+      if s0 == "nonneg" or s1 == "nonneg":
+        return "nonneg"
+      return None
+    if op == "select" and len(e.args) == 3:
+      return _join_sign(
+        infer_expr_sign(e.args[1], var_signs, buf_signs),
+        infer_expr_sign(e.args[2], var_signs, buf_signs),
+      )
+  return None
 
 
-def _has_guarded_denom(expr: Any, pvars: frozenset[str]) -> bool:
-  """Return True if ``expr`` has a zero-guard on a positive polynomial over ``pvars`` protecting a division by it."""
-  if isinstance(expr, _Piecewise):
-    zg = _extract_zero_guard_poly(expr.cond)
-    if zg is not None:
-      g, active_is_then = zg
-      if _is_strictly_positive_poly(g.num, pvars):
-        active = expr.then_val if active_is_then else expr.else_val
-        if _branch_divides_by_positive_poly(active, pvars):
-          return True
-    return _has_guarded_denom(expr.then_val, pvars) or _has_guarded_denom(expr.else_val, pvars)
-  if isinstance(expr, _Rat):
-    for mono in (*expr.num.terms.keys(), *expr.den.terms.keys()):
-      for atom, _ in mono:
-        if isinstance(atom, (_Piecewise, _MaxSet, _MinSet)) and _has_guarded_denom(atom, pvars):
-          return True
-    return False
-  if isinstance(expr, (_MaxSet, _MinSet)):
-    return any(_has_guarded_denom(t, pvars) for t in expr.terms)
-  if isinstance(expr, _LogRat):
-    return _has_guarded_denom(expr.arg, pvars)
-  return False
+def _collect_block_signs(
+  stmts: Sequence[ir.Stmt],
+  var_signs: dict[int, str],
+  buf_signs: dict[int, str],
+) -> None:
+  """Sound forward abstract interpretation of ``"pos"`` / ``"nonneg"`` facts over IR statements."""
+  for st in stmts:
+    if isinstance(st, ir.Assign):
+      if isinstance(st.var.type, ir.BufType):
+        if isinstance(st.value, ir.Var) and st.value.uid in buf_signs:
+          buf_signs[st.var.uid] = buf_signs[st.value.uid]
+        else:
+          buf_signs.pop(st.var.uid, None)
+      else:
+        s = infer_expr_sign(st.value, var_signs, buf_signs)
+        if s is not None:
+          var_signs[st.var.uid] = s
+        else:
+          var_signs.pop(st.var.uid, None)
+    elif isinstance(st, ir.If):
+      t_vs, t_bs = dict(var_signs), dict(buf_signs)
+      e_vs, e_bs = dict(var_signs), dict(buf_signs)
+      _collect_block_signs(st.then, t_vs, t_bs)
+      _collect_block_signs(st.orelse, e_vs, e_bs)
+      for uid in set(var_signs) | set(t_vs) | set(e_vs):
+        j = _join_sign(t_vs.get(uid), e_vs.get(uid))
+        if j is not None:
+          var_signs[uid] = j
+        else:
+          var_signs.pop(uid, None)
+      for uid in set(buf_signs) | set(t_bs) | set(e_bs):
+        j = _join_sign(t_bs.get(uid), e_bs.get(uid))
+        if j is not None:
+          buf_signs[uid] = j
+        else:
+          buf_signs.pop(uid, None)
+    elif isinstance(st, (ir.Comment, ir.Check, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
+      continue
+    else:
+      # Conservatively clear signs for any variables modified inside loops or nested ops
+      for sub in ir.walk_stmts([st]):
+        for d in ir.stmt_defs(sub):
+          var_signs.pop(d.uid, None)
+          buf_signs.pop(d.uid, None)
 
 
-def _detect_positive_denom_fields(ab: list[Any], n_fields: int) -> frozenset[int]:
-  """Identify coupled count/normalizer fields (e.g. Welford ``n``, guarded LSE ``l``)
-  that combine strictly positively and explicitly guard a division denominator in another field."""
-  if n_fields < 2:
-    return frozenset()
+def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int, str], dict[int, str]]:
+  """Infer proven scalar & freshly-allocated buffer sign facts from enclosing IR statements.
+
+  Only assigns a sign to a buffer ``buf`` that is freshly allocated in ``outer_stmts``,
+  written solely by ``ir.Store`` statements inside pure ``ir.IndexMap`` producer(s), and
+  never mutated elsewhere (e.g. ``map=lambda v: WelfordState(1.0, v, 0.0)`` feeding ``par.scan``).
+  """
+  if not outer_stmts:
+    return {}, {}
+  alloc_uids: set[int] = set()
+  writer_counts: dict[int, int] = defaultdict(int)
+  tainted_bufs: set[int] = set()
+  for st in outer_stmts:
+    if isinstance(st, ir.Alloc):
+      alloc_uids.add(st.var.uid)
+    elif isinstance(st, ir.IndexMap):
+      written_here: set[int] = set()
+      for sub in ir.walk_stmts(st.body):
+        if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+          written_here.add(sub.buf.uid)
+        elif isinstance(sub, ir.IndexScatter):
+          for u in sub.updates:
+            if isinstance(u.buf, ir.Var):
+              tainted_bufs.add(u.buf.uid)
+      for uid in written_here:
+        writer_counts[uid] += 1
+    else:
+      for sub in ir.walk_stmts([st]):
+        if isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+          tainted_bufs.add(sub.buf.uid)
+        elif isinstance(sub, ir.IndexScatter):
+          for u in sub.updates:
+            if isinstance(u.buf, ir.Var):
+              tainted_bufs.add(u.buf.uid)
+
+  var_signs: dict[int, str] = {}
+  buf_signs: dict[int, str] = {}
+  for st in outer_stmts:
+    if isinstance(st, ir.Assign):
+      if isinstance(st.var.type, ir.BufType):
+        if isinstance(st.value, ir.Var) and st.value.uid in buf_signs:
+          buf_signs[st.var.uid] = buf_signs[st.value.uid]
+      else:
+        s = infer_expr_sign(st.value, var_signs, buf_signs)
+        if s is not None:
+          var_signs[st.var.uid] = s
+        else:
+          var_signs.pop(st.var.uid, None)
+    elif isinstance(st, ir.IndexMap):
+      m_vs = dict(var_signs)
+      for idx_v in st.index:
+        m_vs[idx_v.uid] = "nonneg"
+      store_signs: dict[int, list[str | None]] = defaultdict(list)
+
+      def _walk_map_body(blk: Sequence[ir.Stmt], vs: dict[int, str]) -> None:
+        for sub in blk:
+          if isinstance(sub, ir.Assign) and not isinstance(sub.var.type, ir.BufType):
+            s = infer_expr_sign(sub.value, vs, buf_signs)
+            if s is not None:
+              vs[sub.var.uid] = s
+            else:
+              vs.pop(sub.var.uid, None)
+          elif isinstance(sub, ir.Store) and isinstance(sub.buf, ir.Var):
+            uid = sub.buf.uid
+            if uid in alloc_uids and uid not in tainted_bufs and writer_counts.get(uid) == 1:
+              store_signs[uid].append(infer_expr_sign(sub.value, vs, buf_signs))
+          elif isinstance(sub, ir.If):
+            _walk_map_body(sub.then, dict(vs))
+            _walk_map_body(sub.orelse, dict(vs))
+
+      _walk_map_body(st.body, m_vs)
+      for uid, signs in store_signs.items():
+        if signs:
+          acc = signs[0]
+          for s in signs[1:]:
+            acc = _join_sign(acc, s)
+          if acc is not None:
+            buf_signs[uid] = acc
+  return var_signs, buf_signs
+
+
+def infer_fold_sign_fields(
+  value_exprs: Sequence[ir.Expr],
+  body_stmts: Sequence[ir.Stmt] = (),
+  init_exprs: Sequence[ir.Expr | None] = (),
+  outer_stmts: Sequence[ir.Stmt] = (),
+) -> tuple[frozenset[int], frozenset[int]]:
+  """Soundly infer ``(positive_fields, nonneg_fields)`` for a fold/scan from its producer IR.
+
+  A field ``i`` is placed in ``positive_fields`` only when every element produced by
+  ``body_stmts`` (and any non-None ``init_exprs[i]``) is proven strictly ``> 0``; it is
+  placed in ``nonneg_fields`` when proven ``>= 0``. Unconstrained inputs (such as arbitrary
+  function array parameters) yield empty sets.
+  """
+  outer_vs, buf_signs = _collect_outer_buf_signs(outer_stmts)
+  body_vs = dict(outer_vs)
+  body_bs = dict(buf_signs)
+  _collect_block_signs(body_stmts, body_vs, body_bs)
+
   pos: set[int] = set()
-  for i in range(n_fields):
-    pvars = frozenset({f"a_{i}", f"b_{i}"})
-    ab_i = ab[i]
-    if isinstance(ab_i, _Piecewise):
-      zg = _extract_zero_guard_poly(ab_i.cond)
-      if zg is not None:
-        g, active_is_then = zg
-        if _is_strictly_positive_poly(g.num, pvars):
-          ab_i = ab_i.then_val if active_is_then else ab_i.else_val
-    if not (isinstance(ab_i, _Rat) and ab_i.is_poly() and _is_strictly_positive_poly(ab_i.num, pvars)):
+  nonneg: set[int] = set()
+  for i, ve in enumerate(value_exprs):
+    s = infer_expr_sign(ve, body_vs, body_bs)
+    if s is None:
       continue
-    if not (_sym_mentions_vars(ab_i, {f"a_{i}"}) and _sym_mentions_vars(ab_i, {f"b_{i}"})):
-      continue
-    if any(j != i and _has_guarded_denom(ab[j], pvars) for j in range(n_fields)):
+    if i < len(init_exprs) and init_exprs[i] is not None:
+      init_s = infer_expr_sign(init_exprs[i], outer_vs, buf_signs)  # type: ignore[arg-type]
+      s = _join_sign(s, init_s)
+    if s == "pos":
       pos.add(i)
-  return frozenset(pos)
+    elif s == "nonneg":
+      nonneg.add(i)
+  return frozenset(pos), frozenset(nonneg)
 
 
 def _eval_bool_in_world(
@@ -1552,6 +1771,12 @@ def _cast_concrete(v: Any, tp: ScalarType) -> Any:
       return float(np.float32(fv))
     if tp.bits == 16 and tp.name == "float16":
       return float(np.float16(fv))
+    if tp.bits == 16 and tp.name == "bfloat16":
+      if math.isnan(fv) or math.isinf(fv) or fv == 0.0:
+        return float(np.float32(fv))
+      u = int(np.frombuffer(np.float32(fv).tobytes(), dtype=np.uint32)[0])
+      u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
+      return float(np.frombuffer(np.uint32(u).tobytes(), dtype=np.float32)[0])
     return fv
   if isinstance(v, float) and not math.isfinite(v):
     raise ValueError("non-finite float to int cast")
@@ -1567,7 +1792,7 @@ def _cast_concrete(v: Any, tp: ScalarType) -> Any:
   return iv
 
 
-def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
+def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bool = False) -> Any:
   if isinstance(e, ir.Var):
     if e.uid not in env:
       raise _SymOverflow
@@ -1575,9 +1800,14 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
   if isinstance(e, ir.Const):
     if e.type is Bool or isinstance(e.value, bool):
       return _BOOL_TRUE if bool(e.value) else _BOOL_FALSE
+    if exact_float_consts and e.type.kind == "f":
+      cv = _cast_concrete(e.value, e.type)
+      if not math.isfinite(cv):
+        raise _SymOverflow
+      return _Rat(_Poly.const(Fraction(cv)))
     return _Rat(_Poly.const(e.value))
   if isinstance(e, ir.Cast):
-    v = _eval_ir_expr_sym(e.arg, env)
+    v = _eval_ir_expr_sym(e.arg, env, exact_float_consts=exact_float_consts)
     if e.type is Bool:
       if isinstance(v, _BoolExpr):
         return v
@@ -1591,39 +1821,47 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
         cv = _cast_concrete(v.num.const_val(), e.type)
       except (ValueError, OverflowError):
         raise _SymOverflow from None
+      if exact_float_consts and e.type.kind == "f":
+        if not math.isfinite(cv):
+          raise _SymOverflow
+        return _Rat(_Poly.const(Fraction(cv)))
       return _Rat(_Poly.const(cv))
     raise _SymOverflow
   if isinstance(e, ir.Prim):
     op = e.op
     # Short-circuit constant boolean select/and/or before evaluating dead branches
     if op == "select":
-      cond = _as_bool_expr(_eval_ir_expr_sym(e.args[0], env))
+      cond = _as_bool_expr(_eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts))
       if cond == _BOOL_TRUE:
-        return _eval_ir_expr_sym(e.args[1], env)
+        return _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
       if cond == _BOOL_FALSE:
-        return _eval_ir_expr_sym(e.args[2], env)
-      return _make_piecewise(cond, _eval_ir_expr_sym(e.args[1], env), _eval_ir_expr_sym(e.args[2], env))
+        return _eval_ir_expr_sym(e.args[2], env, exact_float_consts=exact_float_consts)
+      return _make_piecewise(
+        cond,
+        _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts),
+        _eval_ir_expr_sym(e.args[2], env, exact_float_consts=exact_float_consts),
+      )
     if op == "and":
-      a0 = _eval_ir_expr_sym(e.args[0], env)
+      a0 = _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_FALSE:
         return _BOOL_FALSE
-      a1 = _eval_ir_expr_sym(e.args[1], env)
+      a1 = _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
         return _bool_and(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1))))
     if op == "or":
-      a0 = _eval_ir_expr_sym(e.args[0], env)
+      a0 = _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_TRUE:
         return _BOOL_TRUE
-      a1 = _eval_ir_expr_sym(e.args[1], env)
+      a1 = _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
         return _bool_or(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1))))
-    args = [_eval_ir_expr_sym(a, env) for a in e.args]
+    args = [_eval_ir_expr_sym(a, env, exact_float_consts=exact_float_consts) for a in e.args]
     if op == "add":
       return _sym_add(args[0], args[1])
     if op == "sub":
@@ -1704,16 +1942,22 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
   raise _SymOverflow
 
 
-def _eval_ir_block_sym(block: list[ir.Stmt], env: dict[int, Any], out_exprs: list[ir.Expr]) -> list[Any]:
+def _eval_ir_block_sym(
+  block: list[ir.Stmt],
+  env: dict[int, Any],
+  out_exprs: list[ir.Expr],
+  *,
+  exact_float_consts: bool = False,
+) -> list[Any]:
   """Symbolically evaluate a pure scalar IR block (Assign + pure If) to canonical expressions."""
   cur = dict(env)
 
   def run(stmts: list[ir.Stmt], state: dict[int, Any]) -> dict[int, Any]:
     for s in stmts:
       if isinstance(s, ir.Assign):
-        state[s.var.uid] = _eval_ir_expr_sym(s.value, state)
+        state[s.var.uid] = _eval_ir_expr_sym(s.value, state, exact_float_consts=exact_float_consts)
       elif isinstance(s, ir.If):
-        cond = _as_bool_expr(_eval_ir_expr_sym(s.cond, state))
+        cond = _as_bool_expr(_eval_ir_expr_sym(s.cond, state, exact_float_consts=exact_float_consts))
         if cond == _BOOL_TRUE:
           state = run(s.then, state)
         elif cond == _BOOL_FALSE:
@@ -1738,7 +1982,7 @@ def _eval_ir_block_sym(block: list[ir.Stmt], env: dict[int, Any], out_exprs: lis
     return state
 
   final = run(block, cur)
-  return [_eval_ir_expr_sym(e, final) for e in out_exprs]
+  return [_eval_ir_expr_sym(e, final, exact_float_consts=exact_float_consts) for e in out_exprs]
 
 
 # ---------------------------------------------------------------------------
@@ -1746,111 +1990,119 @@ def _eval_ir_block_sym(block: list[ir.Stmt], env: dict[int, Any], out_exprs: lis
 # ---------------------------------------------------------------------------
 
 
-def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any]) -> Any:
+def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool = False) -> Any:
   if isinstance(e, ir.Var):
-    return env[e.uid]
+    val = env[e.uid]
+    return _cast_concrete(val, e.type) if exact_dtype else val
   if isinstance(e, ir.Const):
+    if exact_dtype:
+      return _cast_concrete(e.value, e.type)
     if e.type is Bool:
       return bool(e.value)
     return float(e.value) if e.type.kind == "f" else int(e.value)
   if isinstance(e, ir.Cast):
-    v = _eval_ir_expr_concrete(e.arg, env)
+    v = _eval_ir_expr_concrete(e.arg, env, exact_dtype=exact_dtype)
     return _cast_concrete(v, e.type)
   if isinstance(e, ir.Prim):
     op = e.op
-    a = [_eval_ir_expr_concrete(x, env) for x in e.args]
+    a = [_eval_ir_expr_concrete(x, env, exact_dtype=exact_dtype) for x in e.args]
+    res: Any
     if op == "add":
-      return a[0] + a[1]
-    if op == "sub":
-      return a[0] - a[1]
-    if op == "mul":
-      return a[0] * a[1]
-    if op == "div":
-      if a[1] == 0:
-        return math.nan
-      return a[0] / a[1]
-    if op == "floordiv":
-      if a[1] == 0:
-        return 0
-      return a[0] // a[1]
-    if op == "mod":
-      if a[1] == 0:
-        return 0
-      return a[0] % a[1]
-    if op == "pow":
-      return a[0] ** a[1]
-    if op == "neg":
-      return -a[0]
-    if op == "pos":
-      return +a[0]
-    if op == "abs":
-      return abs(a[0])
-    if op == "exp":
-      return math.exp(min(max(float(a[0]), -500.0), 500.0))
-    if op == "exp2":
-      return 2.0 ** min(max(float(a[0]), -500.0), 500.0)
-    if op == "log":
-      return math.log(float(a[0])) if a[0] > 0 else math.nan
-    if op == "log2":
-      return math.log2(float(a[0])) if a[0] > 0 else math.nan
-    if op == "log1p":
-      return math.log1p(float(a[0])) if a[0] > -1 else math.nan
-    if op == "sqrt":
-      return math.sqrt(float(a[0])) if a[0] >= 0 else math.nan
-    if op == "sin":
-      return math.sin(float(a[0]))
-    if op == "cos":
-      return math.cos(float(a[0]))
-    if op == "tanh":
-      return math.tanh(float(a[0]))
-    if op == "max":
-      return a[0] if a[0] >= a[1] else a[1]
-    if op == "min":
-      return a[0] if a[0] <= a[1] else a[1]
-    if op == "lt":
+      res = a[0] + a[1]
+    elif op == "sub":
+      res = a[0] - a[1]
+    elif op == "mul":
+      res = a[0] * a[1]
+    elif op == "div":
+      res = math.nan if a[1] == 0 else (a[0] / a[1])
+    elif op == "floordiv":
+      res = 0 if a[1] == 0 else (a[0] // a[1])
+    elif op == "mod":
+      res = 0 if a[1] == 0 else (a[0] % a[1])
+    elif op == "pow":
+      res = a[0] ** a[1]
+    elif op == "neg":
+      res = -a[0]
+    elif op == "pos":
+      res = +a[0]
+    elif op == "abs":
+      res = abs(a[0])
+    elif op == "exp":
+      res = math.exp(min(max(float(a[0]), -500.0), 500.0))
+    elif op == "exp2":
+      res = 2.0 ** min(max(float(a[0]), -500.0), 500.0)
+    elif op == "log":
+      res = math.log(float(a[0])) if a[0] > 0 else math.nan
+    elif op == "log2":
+      res = math.log2(float(a[0])) if a[0] > 0 else math.nan
+    elif op == "log1p":
+      res = math.log1p(float(a[0])) if a[0] > -1 else math.nan
+    elif op == "sqrt":
+      res = math.sqrt(float(a[0])) if a[0] >= 0 else math.nan
+    elif op == "sin":
+      res = math.sin(float(a[0]))
+    elif op == "cos":
+      res = math.cos(float(a[0]))
+    elif op == "tanh":
+      res = math.tanh(float(a[0]))
+    elif op == "max":
+      res = a[0] if a[0] >= a[1] else a[1]
+    elif op == "min":
+      res = a[0] if a[0] <= a[1] else a[1]
+    elif op == "lt":
       return a[0] < a[1]
-    if op == "le":
+    elif op == "le":
       return a[0] <= a[1]
-    if op == "gt":
+    elif op == "gt":
       return a[0] > a[1]
-    if op == "ge":
+    elif op == "ge":
       return a[0] >= a[1]
-    if op == "eq":
+    elif op == "eq":
       return a[0] == a[1]
-    if op == "ne":
+    elif op == "ne":
       return a[0] != a[1]
-    if op == "and":
+    elif op == "and":
       return bool(a[0]) and bool(a[1])
-    if op == "or":
+    elif op == "or":
       return bool(a[0]) or bool(a[1])
-    if op == "not":
+    elif op == "not":
       return not bool(a[0])
-    if op == "bitand":
-      return int(a[0]) & int(a[1])
-    if op == "bitor":
-      return int(a[0]) | int(a[1])
-    if op == "bitxor":
-      return int(a[0]) ^ int(a[1])
-    if op == "select":
-      return a[1] if a[0] else a[2]
-    if op == "isinf":
+    elif op == "bitand":
+      res = int(a[0]) & int(a[1])
+    elif op == "bitor":
+      res = int(a[0]) | int(a[1])
+    elif op == "bitxor":
+      res = int(a[0]) ^ int(a[1])
+    elif op == "select":
+      res = a[1] if a[0] else a[2]
+    elif op == "isinf":
       return math.isinf(float(a[0]))
-    if op == "isnan":
+    elif op == "isnan":
       return math.isnan(float(a[0]))
-    if op == "isfinite":
+    elif op == "isfinite":
       return math.isfinite(float(a[0]))
+    else:
+      raise ValueError(f"unsupported concrete op {e}")
+    return _cast_concrete(res, e.type) if exact_dtype else res
   raise ValueError(f"unsupported concrete op {e}")
 
 
-def _eval_ir_block_concrete(block: list[ir.Stmt], env: dict[int, Any], out_exprs: list[ir.Expr]) -> list[Any]:
+def _eval_ir_block_concrete(
+  block: list[ir.Stmt],
+  env: dict[int, Any],
+  out_exprs: list[ir.Expr],
+  *,
+  exact_dtype: bool = False,
+) -> list[Any]:
   cur = dict(env)
 
   def run(stmts: list[ir.Stmt], state: dict[int, Any]) -> dict[int, Any]:
     for s in stmts:
       if isinstance(s, ir.Assign):
-        state[s.var.uid] = _eval_ir_expr_concrete(s.value, state)
+        v = _eval_ir_expr_concrete(s.value, state, exact_dtype=exact_dtype)
+        state[s.var.uid] = _cast_concrete(v, s.var.type) if exact_dtype else v
       elif isinstance(s, ir.If):
-        c = _eval_ir_expr_concrete(s.cond, state)
+        c = _eval_ir_expr_concrete(s.cond, state, exact_dtype=exact_dtype)
         state = run(s.then if c else s.orelse, state)
       elif isinstance(s, (ir.Comment, ir.Check)):
         continue
@@ -1859,7 +2111,7 @@ def _eval_ir_block_concrete(block: list[ir.Stmt], env: dict[int, Any], out_exprs
     return state
 
   final = run(block, cur)
-  return [_eval_ir_expr_concrete(e, final) for e in out_exprs]
+  return [_eval_ir_expr_concrete(e, final, exact_dtype=exact_dtype) for e in out_exprs]
 
 
 def _concrete_close(a: Any, b: Any, tol: float = 1e-6) -> bool:
@@ -1883,6 +2135,7 @@ def _sample_state_triples(
   *,
   include_signed: bool = True,
   positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
 ) -> list[tuple[list[Any], list[Any], list[Any]]]:
   """Deterministic positive, tie, boolean, signed/zero, fractional, and overflow test triples."""
   f_pos = [
@@ -1932,18 +2185,35 @@ def _sample_state_triples(
 
   f_signed = [
     (1.0, -2.0, 3.0),
+    (-2.0, 1.0, 2.0),
     (-1.5, 1.5, 2.0),
     (0.0, 2.0, -2.0),
     (0.6, 0.4, 0.4),  # catches fractional float->int truncation
   ]
+  f_nonneg = [
+    (0.0, 0.0, 2.0),
+    (0.0, 1.5, 2.0),
+    (1.0, 0.0, 2.5),
+    (0.5, 2.0, 0.0),
+    (0.0, 0.0, 0.0),
+  ]
+  i_nonneg = [
+    (0, 0, 2),
+    (0, 1, 2),
+    (1, 0, 3),
+    (2, 3, 0),
+    (0, 0, 0),
+  ]
   i_signed_wide = [
     (1, -2, 3),
+    (-2, 1, 2),
     (-3, 3, 2),
     (0, 2, -2),
     (200, 100, 100),  # catches int64->int8 narrowing/wrapping
   ]
   i_signed_8 = [
     (1, -2, 3),
+    (-2, 1, 2),
     (-3, 3, 2),
     (0, 2, -2),
     (50, 60, -40),
@@ -1952,18 +2222,21 @@ def _sample_state_triples(
     (0, 1, 2),
     (0, 0, 3),
     (2, 0, 1),
+    (1, 0, 2),
     (200, 100, 100),
   ]
   u_signed_8 = [
     (0, 1, 2),
     (0, 0, 3),
     (2, 0, 1),
+    (1, 0, 2),
     (100, 100, 50),
   ]
   b_signed = [
     (False, False, False),
     (False, True, False),
     (True, False, False),
+    (True, True, False),
     (True, True, True),
   ]
   for t_idx in range(len(f_signed)):
@@ -1972,18 +2245,25 @@ def _sample_state_triples(
     z = []
     for f_idx, tp in enumerate(types):
       if tp is Bool:
-        a, b, c = b_signed[t_idx]
+        a, b, c = b_signed[(t_idx + f_idx) % len(b_signed)]
       elif f_idx in positive_fields:
         if tp.kind == "f":
           a, b, c = f_pos[(t_idx + f_idx) % len(f_pos)]
         else:
           a, b, c = i_pos[(t_idx + f_idx) % len(i_pos)]
+      elif f_idx in nonneg_fields:
+        if tp.kind == "f":
+          a, b, c = f_nonneg[t_idx]
+        else:
+          a, b, c = i_nonneg[t_idx]
       elif tp.kind == "f":
-        a, b, c = f_signed[t_idx]
+        a, b, c = f_signed[(t_idx + f_idx) % len(f_signed)]
       elif tp.kind == "u":
-        a, b, c = (u_signed_wide if tp.bits >= 16 else u_signed_8)[t_idx]
+        tbl_u = u_signed_wide if tp.bits >= 16 else u_signed_8
+        a, b, c = tbl_u[(t_idx + f_idx) % len(tbl_u)]
       else:
-        a, b, c = (i_signed_wide if tp.bits >= 16 else i_signed_8)[t_idx]
+        tbl_i = i_signed_wide if tp.bits >= 16 else i_signed_8
+        a, b, c = tbl_i[(t_idx + f_idx) % len(tbl_i)]
       x.append(a)
       y.append(b)
       z.append(c)
@@ -2003,13 +2283,16 @@ def _preprobe_combiner(
   *,
   include_signed: bool = True,
   positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[dict[str, Any] | None, bool, bool]:
   """Run fast concrete checks on a combiner.
 
   Returns ``(counterexample_or_None, maybe_commutative, maybe_idempotent)``.
   """
   types = [v.type for v in left_vars]
-  triples = _sample_state_triples(types, include_signed=include_signed, positive_fields=positive_fields)
+  triples = _sample_state_triples(
+    types, include_signed=include_signed, positive_fields=positive_fields, nonneg_fields=nonneg_fields
+  )
   maybe_comm = True
   maybe_idem = True
   try:
@@ -2211,22 +2494,25 @@ def _prim_identity(op: str, tp: ScalarType) -> Any:
 
 
 def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
-  """Convert an exact ``Fraction`` to a valid Python scalar in ``tp``, or ``None`` if unrepresentable."""
+  """Convert an exact ``Fraction`` to a valid Python scalar in ``tp``, or ``None`` if unrepresentable.
+
+  For fixed-width integer dtypes (``i`` / ``u``), solves modulo ``2**bits`` whenever the reduced
+  denominator ``q`` is odd (coprime to ``2**bits``) and maps to the exact unsigned ``[0, 2**bits)``
+  or signed ``[-2**(bits-1), 2**(bits-1))`` range. For floating-point dtypes, rounds to the exact
+  target float format (``float16`` / ``bfloat16`` / ``float32`` / ``float64``).
+  """
   if tp is Bool or tp.kind == "b":
     return None
-  if tp.kind == "i":
-    if val.denominator != 1:
+  if tp.kind in ("i", "u"):
+    p, q = val.numerator, val.denominator
+    if (q & 1) == 0:
       return None
-    iv = int(val)
-    lo = -(1 << (tp.bits - 1))
-    hi = (1 << (tp.bits - 1)) - 1
-    return iv if lo <= iv <= hi else None
-  if tp.kind == "u":
-    if val.denominator != 1:
-      return None
-    iv = int(val)
-    hi = (1 << tp.bits) - 1
-    return iv if 0 <= iv <= hi else None
+    mod = 1 << tp.bits
+    r = (p * pow(q, -1, mod)) % mod
+    if tp.kind == "u":
+      return r
+    half = 1 << (tp.bits - 1)
+    return r - mod if r >= half else r
   if tp.kind == "f":
     try:
       fv = float(val)
@@ -2234,16 +2520,104 @@ def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
       return None
     if not math.isfinite(fv):
       return None
-    if tp.name == "float16" and abs(fv) > 65504.0:
+    cv = _cast_concrete(fv, tp)
+    if not math.isfinite(cv):
       return None
-    if tp.name in ("float32", "bfloat16") and abs(fv) > 3.4028234663852886e38:
+    if val != 0 and cv == 0.0:
       return None
-    if val != 0 and fv == 0.0:
-      return None
-    if fv == 0.0:
-      fv = 0.0
-    return fv
+    if cv == 0.0:
+      cv = 0.0
+    return cv
   return None
+
+
+def _block_is_modular_int_ring(block: list[ir.Stmt], out_exprs: list[ir.Expr], target_bits: int) -> bool:
+  """Return True iff ``block`` + ``out_exprs`` uses solely modular-safe integer ring operations
+  (``add``, ``sub``, ``mul``, ``neg``, ``pos``, and non-narrowing integer casts) so the ring
+  homomorphism ``Z_(2) -> Z / 2**target_bits Z`` preserves exact polynomial identities."""
+  ring_ops = frozenset({"add", "sub", "mul", "neg", "pos"})
+
+  def _expr_ok(e: ir.Expr) -> bool:
+    if isinstance(e, ir.Var):
+      return e.type.kind in ("i", "u") and e.type.bits >= target_bits
+    if isinstance(e, ir.Const):
+      return e.type.kind in ("i", "u") and not isinstance(e.value, bool)
+    if isinstance(e, ir.Cast):
+      return e.type.kind in ("i", "u") and e.type.bits >= target_bits and _expr_ok(e.arg)
+    if isinstance(e, ir.Prim):
+      return (
+        e.op in ring_ops
+        and e.type.kind in ("i", "u")
+        and e.type.bits >= target_bits
+        and all(_expr_ok(a) for a in e.args)
+      )
+    return False
+
+  for st in block:
+    if isinstance(st, ir.Comment):
+      continue
+    if isinstance(st, ir.Assign):
+      if not (st.var.type.kind in ("i", "u") and st.var.type.bits >= target_bits and _expr_ok(st.value)):
+        return False
+    else:
+      return False
+  return all(_expr_ok(e) for e in out_exprs)
+
+
+def _exact_concrete_equal(a: Any, b: Any) -> bool:
+  if isinstance(a, bool) or isinstance(b, bool):
+    return bool(a) is bool(b)
+  if isinstance(a, int) and isinstance(b, int):
+    return a == b
+  fa, fb = float(a), float(b)
+  if math.isnan(fa) or math.isnan(fb):
+    return False
+  return fa == fb
+
+
+def _identity_probe_states(
+  types: list[ScalarType],
+  positive_fields: frozenset[int],
+  nonneg_fields: frozenset[int],
+) -> list[list[Any]]:
+  """Build deterministic target-dtype probe states for exact identity verification."""
+  f_signed = [1.0, -1.0, 0.5, 3.0, 7.0, 0.25, -2.5, 1.25]
+  f_pos = [1.0, 2.0, 0.5, 3.0, 7.0, 0.25, 2.5, 1.25]
+  f_nonneg = [0.0, 1.0, 0.5, 3.0, 7.0, 0.0, 2.5, 1.25]
+  b_vals = [False, True, True, False, True, False, True, False]
+  n_probes = len(f_signed)
+  probes: list[list[Any]] = []
+  for p_idx in range(n_probes):
+    state: list[Any] = []
+    for f_idx, tp in enumerate(types):
+      idx = (p_idx + f_idx) % n_probes
+      if tp is Bool or tp.kind == "b":
+        v: Any = b_vals[idx]
+      elif tp.kind == "f":
+        if f_idx in positive_fields:
+          v = _cast_concrete(f_pos[idx], tp)
+        elif f_idx in nonneg_fields:
+          v = _cast_concrete(f_nonneg[idx], tp)
+        else:
+          v = _cast_concrete(f_signed[idx], tp)
+      elif tp.kind == "u":
+        hi = (1 << tp.bits) - 1
+        mid = 1 << (tp.bits - 1)
+        tbl_u = [1, 2, 3, 7, 15, mid, hi - 1, hi] if f_idx in positive_fields else [0, 1, 2, 3, 7, mid, hi - 1, hi]
+        v = _cast_concrete(tbl_u[idx], tp)
+      else:
+        hi = (1 << (tp.bits - 1)) - 1
+        lo = -(1 << (tp.bits - 1))
+        if f_idx in positive_fields:
+          tbl_i = [1, 2, 3, 7, 15, 42, hi - 1, hi]
+        elif f_idx in nonneg_fields:
+          tbl_i = [0, 1, 2, 3, 7, 42, hi - 1, hi]
+        else:
+          tbl_i = [0, 1, -1, 2, -3, 7, hi, lo]
+        v = _cast_concrete(tbl_i[idx], tp)
+      state.append(v)
+    probes.append(state)
+  return probes
 
 
 def _default_scalar_for_type(tp: ScalarType) -> Any:
@@ -2518,53 +2892,104 @@ def _verify_identity_candidate(
   test_xs: list[tuple[list[Any], list[Any], list[Any]]],
   exact_fracs: dict[int, Fraction] | None = None,
   positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[Any, ...] | None:
-  """Verify ``F(e, x) == x == F(x, e)`` both concretely in the target dtypes and symbolically."""
+  """Verify ``F(e, x) == x == F(x, e)`` both concretely in the exact target dtypes and symbolically."""
+  types = [v.type for v in left_vars]
   try:
-    for x, _, _ in test_xs:
-      env_l = {v.uid: c for v, c in zip(left_vars, cand, strict=True)}
+    cast_cand = tuple(_cast_concrete(c, tp) for c, tp in zip(cand, types, strict=True))
+  except (ValueError, OverflowError):
+    return None
+
+  # 1. Exact concrete verification in the payload dtype (zero tolerance!)
+  id_probes = _identity_probe_states(types, positive_fields, nonneg_fields)
+  try:
+    for x in id_probes:
+      env_l = {v.uid: c for v, c in zip(left_vars, cast_cand, strict=True)}
       env_l.update({v.uid: xv for v, xv in zip(right_vars, x, strict=True)})
-      res_l = _eval_ir_block_concrete(block, env_l, out_exprs)
+      res_l = _eval_ir_block_concrete(block, env_l, out_exprs, exact_dtype=True)
 
       env_r = {v.uid: xv for v, xv in zip(left_vars, x, strict=True)}
-      env_r.update({v.uid: c for v, c in zip(right_vars, cand, strict=True)})
-      res_r = _eval_ir_block_concrete(block, env_r, out_exprs)
+      env_r.update({v.uid: c for v, c in zip(right_vars, cast_cand, strict=True)})
+      res_r = _eval_ir_block_concrete(block, env_r, out_exprs, exact_dtype=True)
 
       if not (
-        all(_concrete_close(a, b) for a, b in zip(res_l, x, strict=True))
-        and all(_concrete_close(a, b) for a, b in zip(res_r, x, strict=True))
+        all(_exact_concrete_equal(a, b) for a, b in zip(res_l, x, strict=True))
+        and all(_exact_concrete_equal(a, b) for a, b in zip(res_r, x, strict=True))
       ):
+        return None
+    # When domain constraints exist (e.g. Welford n > 0 with identity n = 0), also verify F(e, e) == e
+    if positive_fields or nonneg_fields:
+      env_ee = {v.uid: c for v, c in zip(left_vars, cast_cand, strict=True)}
+      env_ee.update({v.uid: c for v, c in zip(right_vars, cast_cand, strict=True)})
+      res_ee = _eval_ir_block_concrete(block, env_ee, out_exprs, exact_dtype=True)
+      if not all(_exact_concrete_equal(a, b) for a, b in zip(res_ee, cast_cand, strict=True)):
         return None
   except Exception:  # noqa: BLE001
     return None
 
+  # 2. Exact symbolic proof in the payload dtype semantics
   try:
-    sym_x = [
-      _BoolExpr("var", (f"x_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}")))
-      for i, v in enumerate(left_vars)
+    has_float = any(tp.kind == "f" for tp in types)
+    sym_x_base = [
+      _BoolExpr("var", (f"x_{i}",)) if tp is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}"))) for i, tp in enumerate(types)
     ]
     sym_e: list[Any] = []
-    for i, c in enumerate(cand):
-      if isinstance(c, bool):
-        sym_e.append(_BOOL_TRUE if c else _BOOL_FALSE)
-      elif exact_fracs is not None and i in exact_fracs:
-        sym_e.append(_Rat(_Poly.const(exact_fracs[i])))
+    for i, (c, tp) in enumerate(zip(cast_cand, types, strict=True)):
+      if isinstance(c, bool) or tp is Bool:
+        sym_e.append(_BOOL_TRUE if bool(c) else _BOOL_FALSE)
+      elif tp.kind == "f":
+        # Always verify using the EXACT target-dtype float value (rejects non-dyadic e.g. 1/41 in Float32!)
+        if not math.isfinite(float(c)):
+          return None
+        sym_e.append(_Rat(_Poly.const(Fraction(float(c)))))
       else:
-        sym_e.append(_Rat(_Poly.const(c)))
+        # Fixed-width integer: allow modular wraparound proof via exact_fracs ONLY for pure ring ops
+        ef = exact_fracs.get(i) if exact_fracs is not None else None
+        if ef is not None and Fraction(int(c)) != ef:
+          if (
+            (ef.denominator & 1) == 1
+            and (ef.denominator * int(c) - ef.numerator) % (1 << tp.bits) == 0
+            and _block_is_modular_int_ring(block, out_exprs, tp.bits)
+          ):
+            sym_e.append(_Rat(_Poly.const(ef)))
+          else:
+            sym_e.append(_Rat(_Poly.const(int(c))))
+        else:
+          sym_e.append(_Rat(_Poly.const(int(c))))
 
-    env_l = {v.uid: val for v, val in zip(left_vars, sym_e, strict=True)}
-    env_l.update({v.uid: val for v, val in zip(right_vars, sym_x, strict=True)})
-    res_l = _eval_ir_block_sym(block, env_l, out_exprs)
+    def _check_x_world(sx: list[Any], pos_vars: frozenset[str]) -> bool:
+      env_l = {v.uid: val for v, val in zip(left_vars, sym_e, strict=True)}
+      env_l.update({v.uid: val for v, val in zip(right_vars, sx, strict=True)})
+      res_l = _eval_ir_block_sym(block, env_l, out_exprs, exact_float_consts=has_float)
 
-    env_r = {v.uid: val for v, val in zip(left_vars, sym_x, strict=True)}
-    env_r.update({v.uid: val for v, val in zip(right_vars, sym_e, strict=True)})
-    res_r = _eval_ir_block_sym(block, env_r, out_exprs)
+      env_r = {v.uid: val for v, val in zip(left_vars, sx, strict=True)}
+      env_r.update({v.uid: val for v, val in zip(right_vars, sym_e, strict=True)})
+      res_r = _eval_ir_block_sym(block, env_r, out_exprs, exact_float_consts=has_float)
 
-    pos_vars_x = frozenset(f"x_{i}" for i in positive_fields)
-    ok_l, _ = _sym_equiv_all_worlds(res_l, sym_x, positive_vars=pos_vars_x)
-    ok_r, _ = _sym_equiv_all_worlds(res_r, sym_x, positive_vars=pos_vars_x)
-    if ok_l and ok_r:
-      return tuple(cand)
+      ok_l, _ = _sym_equiv_all_worlds(res_l, sx, positive_vars=pos_vars)
+      if not ok_l:
+        return False
+      ok_r, _ = _sym_equiv_all_worlds(res_r, sx, positive_vars=pos_vars)
+      return ok_r
+
+    base_pos_x = frozenset(f"x_{i}" for i in positive_fields)
+    if not nonneg_fields:
+      if _check_x_world(sym_x_base, base_pos_x):
+        return cast_cand
+    elif len(nonneg_fields) <= 3:
+      nn_sorted = sorted(nonneg_fields)
+      for bits in itertools.product((False, True), repeat=len(nn_sorted)):
+        sx = list(sym_x_base)
+        pos_w = set(base_pos_x)
+        for fi, is_pos in zip(nn_sorted, bits, strict=True):
+          if is_pos:
+            pos_w.add(f"x_{fi}")
+          else:
+            sx[fi] = _RAT_ZERO
+        if not _check_x_world(sx, frozenset(pos_w)):
+          return None
+      return cast_cand
   except _SymOverflow:
     return None
   return None
@@ -2584,6 +3009,8 @@ def _extract_ir_const_candidates(block: list[ir.Stmt], out_exprs: list[ir.Expr],
 
   if tp.kind == "i":
     _add(-1)
+  elif tp.kind == "u":
+    _add((1 << tp.bits) - 1)
 
   all_exprs = [e for st in ir.walk_stmts(block) for e in ir.stmt_exprs(st)] + list(out_exprs)
   for ex in all_exprs:
@@ -2612,6 +3039,7 @@ def _synthesize_identity(
   out_exprs: list[ir.Expr],
   canonical_op: str | None,
   positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[Any, ...] | None:
   """Attempt to synthesize a two-sided identity element ``e`` with ``F(e, x) == x == F(x, e)``.
 
@@ -2712,6 +3140,7 @@ def _synthesize_identity(
         test_xs,
         exact_fracs=merged_fracs,
         positive_fields=positive_fields,
+        nonneg_fields=nonneg_fields,
       )
       if verified is not None:
         return verified
@@ -2734,6 +3163,7 @@ def _synthesize_identity(
             test_xs,
             exact_fracs=merged_fracs,
             positive_fields=positive_fields,
+            nonneg_fields=nonneg_fields,
           )
           if verified is not None:
             return verified
@@ -2808,7 +3238,14 @@ def _synthesize_identity(
 
   for cand in itertools.product(*cand_per_field):
     verified = _verify_identity_candidate(
-      block, left_vars, right_vars, out_exprs, cand, test_xs, positive_fields=positive_fields
+      block,
+      left_vars,
+      right_vars,
+      out_exprs,
+      cand,
+      test_xs,
+      positive_fields=positive_fields,
+      nonneg_fields=nonneg_fields,
     )
     if verified is not None:
       return verified
@@ -3034,6 +3471,8 @@ def analyze_combiner_ir(
   leaf_paths: tuple[str, ...] | None = None,
   pointwise_axes: tuple[int, ...] = (),
   core_axes: tuple[int, ...] = (),
+  positive_fields: Iterable[int] = (),
+  nonneg_fields: Iterable[int] = (),
   law_cache: dict[object, tuple[CoupledGroupLaw, ...]] | None = None,
   use_cache: bool = True,
 ) -> tuple[CoupledGroupLaw, ...]:
@@ -3043,10 +3482,29 @@ def analyze_combiner_ir(
   associativity, commutativity, idempotency, identity, and exactness per group.
   Uses structural canonical-IR caching so repeated identical combiners across
   passes and layers are resolved in O(1).
+
+  Callers with a sound proof from the producer / map body that specific state fields
+  are strictly positive (``> 0``) or nonnegative (``>= 0``) may pass ``positive_fields``
+  and/or ``nonneg_fields``. Without proven input-domain facts, all fields are analyzed
+  over their full unconstrained signed/zero domain.
   """
   k = len(left_vars)
   assert len(right_vars) == k and len(out_exprs) == k
   paths = leaf_paths if leaf_paths is not None else tuple(v.name for v in left_vars)
+  pos_f = frozenset(i for i in positive_fields if 0 <= i < k)
+  nn_f = frozenset(i for i in nonneg_fields if 0 <= i < k) - pos_f
+  if pos_f or nn_f:
+    # Domain sign assumptions only affect combiners with comparisons, branches, or domain-restricted math;
+    # drop unused sign qualifiers so unguarded combiners (e.g. plain online_lse) share cache entries.
+    _sign_sensitive_ops = frozenset({"lt", "le", "gt", "ge", "eq", "ne", "select", "log", "log2", "log1p", "sqrt"})
+    has_sign_sensitive = any(isinstance(st, ir.If) for st in ir.walk_stmts(block)) or any(
+      isinstance(node, ir.Prim) and node.op in _sign_sensitive_ops
+      for ex in ([e for st in ir.walk_stmts(block) for e in ir.stmt_exprs(st)] + list(out_exprs))
+      for node in ir.walk_expr(ex)
+    )
+    if not has_sign_sensitive:
+      pos_f = frozenset()
+      nn_f = frozenset()
 
   if not use_cache:
     return _analyze_combiner_ir_uncached(
@@ -3057,9 +3515,13 @@ def analyze_combiner_ir(
       paths=paths,
       pointwise_axes=pointwise_axes,
       core_axes=core_axes,
+      positive_fields=pos_f,
+      nonneg_fields=nn_f,
     )
 
-  ck = combiner_canonical_key(block, left_vars, right_vars, out_exprs)
+  ck: object = combiner_canonical_key(block, left_vars, right_vars, out_exprs)
+  if pos_f or nn_f:
+    ck = (ck, tuple(sorted(pos_f)), tuple(sorted(nn_f)))
   active = _ACTIVE_LAW_CACHE.get() if law_cache is None else (law_cache, None)
   if active is not None:
     cache_dict, stats = active
@@ -3079,6 +3541,8 @@ def analyze_combiner_ir(
       paths=canon_paths,
       pointwise_axes=(),
       core_axes=(),
+      positive_fields=pos_f,
+      nonneg_fields=nn_f,
     )
     cache_dict[ck] = canon_laws
     return _project_cached_laws(canon_laws, paths, pointwise_axes, core_axes)
@@ -3097,6 +3561,8 @@ def analyze_combiner_ir(
     paths=canon_paths,
     pointwise_axes=(),
     core_axes=(),
+    positive_fields=pos_f,
+    nonneg_fields=nn_f,
   )
   with _GLOBAL_COMBINER_LAW_CACHE_LOCK:
     if len(_GLOBAL_COMBINER_LAW_CACHE) >= _GLOBAL_COMBINER_LAW_CACHE_LIMIT:
@@ -3114,6 +3580,8 @@ def _analyze_combiner_ir_uncached(
   paths: tuple[str, ...],
   pointwise_axes: tuple[int, ...] = (),
   core_axes: tuple[int, ...] = (),
+  positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[CoupledGroupLaw, ...]:
 
   pure, impure_reason = _block_is_pure_scalar(block)
@@ -3156,6 +3624,8 @@ def _analyze_combiner_ir_uncached(
     g_block.reverse()
     idx_map = {old_i: new_i for new_i, old_i in enumerate(grp)}
     g_deps = [{idx_map[j] for j in deps[old_i] if j in idx_map} for old_i in grp]
+    g_pos = frozenset(idx_map[i] for i in grp if i in positive_fields)
+    g_nn = frozenset(idx_map[i] for i in grp if i in nonneg_fields)
 
     # Fast path: single built-in associative primitive
     if len(grp) == 1:
@@ -3182,17 +3652,9 @@ def _analyze_combiner_ir_uncached(
         )
         continue
 
-    # 1. Fast concrete counterexample pre-probe.
-    # For single-field combiners or combiners without division, run both positive and signed/zero probes
-    # immediately. For multi-field combiners with division (e.g. Welford), defer signed/zero probes
-    # until positive denominator-guard fields are identified from `ab`.
-    has_potential_pos_denom = len(g_left) >= 2 and any(
-      isinstance(node, ir.Prim) and node.op == "div"
-      for ex in ([e for st in ir.walk_stmts(g_block) for e in ir.stmt_exprs(st)] + list(g_outs))
-      for node in ir.walk_expr(ex)
-    )
+    # 1. Fast concrete counterexample pre-probe (respecting ONLY explicitly proven domain bounds!)
     ce, maybe_comm, maybe_idem = _preprobe_combiner(
-      g_block, g_left, g_right, g_outs, include_signed=not has_potential_pos_denom
+      g_block, g_left, g_right, g_outs, include_signed=True, positive_fields=g_pos, nonneg_fields=g_nn
     )
     if ce is not None:
       laws.append(
@@ -3233,37 +3695,47 @@ def _analyze_combiner_ir_uncached(
         return _eval_ir_block_sym(g_block, env, g_outs)
 
       ab = _eval_sym(sym_a, sym_b)
-      pos_fields = _detect_positive_denom_fields(ab, len(g_left)) if has_potential_pos_denom else frozenset()
-      if has_potential_pos_denom:
-        ce2, maybe_comm2, maybe_idem2 = _preprobe_combiner(
-          g_block, g_left, g_right, g_outs, include_signed=True, positive_fields=pos_fields
-        )
-        if ce2 is not None:
-          laws.append(
-            CoupledGroupLaw(
-              leaf_paths=g_paths,
-              kind="opaque",
-              associative=False,
-              commutative=False,
-              idempotent=False,
-              exactness=Exactness.APPROX,
-              pointwise_axes=pointwise_axes,
-              core_axes=core_axes,
-              proof_method="concrete_refutation",
-              reason="failed associativity on concrete witness",
-              counterexample=ce2,
-            )
-          )
-          continue
-        maybe_comm = maybe_comm and maybe_comm2
-        maybe_idem = maybe_idem and maybe_idem2
-
       bc = _eval_sym(sym_b, sym_c)
       lhs = _eval_sym(ab, sym_c)
       rhs = _eval_sym(sym_a, bc)
 
-      pos_vars_abc = frozenset(f"{p}_{i}" for i in pos_fields for p in ("a", "b", "c"))
+      # Only use caller-proven positive/nonneg field domain facts — never infer positivity from guards!
+      pos_vars_abc = frozenset(f"{p}_{i}" for i in g_pos for p in ("a", "b", "c"))
       assoc, used_nz = _sym_equiv_all_worlds(lhs, rhs, positive_vars=pos_vars_abc)
+      if not assoc and g_nn and len(g_nn) <= 2:
+        # For proven nonnegative (>= 0) fields, verify EVERY zero-vs-positive boundary world!
+        nn_list = sorted(g_nn)
+        nn_slots = [(p, i) for i in nn_list for p in ("a", "b", "c")]
+        all_ok = True
+        any_nz = False
+        for bits in itertools.product((False, True), repeat=len(nn_slots)):
+          sa = list(sym_a)
+          sb = list(sym_b)
+          sc = list(sym_c)
+          pos_w = set(pos_vars_abc)
+          for (p_name, fi), is_pos in zip(nn_slots, bits, strict=True):
+            if is_pos:
+              pos_w.add(f"{p_name}_{fi}")
+            else:
+              if p_name == "a":
+                sa[fi] = _RAT_ZERO
+              elif p_name == "b":
+                sb[fi] = _RAT_ZERO
+              else:
+                sc[fi] = _RAT_ZERO
+          ab_w = _eval_sym(sa, sb)
+          bc_w = _eval_sym(sb, sc)
+          lhs_w = _eval_sym(ab_w, sc)
+          rhs_w = _eval_sym(sa, bc_w)
+          ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=frozenset(pos_w))
+          if not ok_w:
+            all_ok = False
+            break
+          any_nz = any_nz or nz_w
+        if all_ok:
+          assoc = True
+          used_nz = any_nz
+
       if not assoc:
         laws.append(
           CoupledGroupLaw(
@@ -3284,14 +3756,50 @@ def _analyze_combiner_ir_uncached(
       comm = False
       if maybe_comm:
         ba = _eval_sym(sym_b, sym_a)
-        pos_vars_ab = frozenset(f"{p}_{i}" for i in pos_fields for p in ("a", "b"))
+        pos_vars_ab = frozenset(f"{p}_{i}" for i in g_pos for p in ("a", "b"))
         comm, _ = _sym_equiv_all_worlds(ab, ba, positive_vars=pos_vars_ab)
+        if not comm and g_nn and len(g_nn) <= 2:
+          nn_list = sorted(g_nn)
+          nn_slots_ab = [(p, i) for i in nn_list for p in ("a", "b")]
+          all_ok_c = True
+          for bits in itertools.product((False, True), repeat=len(nn_slots_ab)):
+            sa = list(sym_a)
+            sb = list(sym_b)
+            pos_w = set(pos_vars_ab)
+            for (p_name, fi), is_pos in zip(nn_slots_ab, bits, strict=True):
+              if is_pos:
+                pos_w.add(f"{p_name}_{fi}")
+              elif p_name == "a":
+                sa[fi] = _RAT_ZERO
+              else:
+                sb[fi] = _RAT_ZERO
+            ok_w, _ = _sym_equiv_all_worlds(_eval_sym(sa, sb), _eval_sym(sb, sa), positive_vars=frozenset(pos_w))
+            if not ok_w:
+              all_ok_c = False
+              break
+          comm = all_ok_c
 
       idem = False
       if maybe_idem:
         aa = _eval_sym(sym_a, sym_a)
-        pos_vars_a = frozenset(f"a_{i}" for i in pos_fields)
+        pos_vars_a = frozenset(f"a_{i}" for i in g_pos)
         idem, _ = _sym_equiv_all_worlds(aa, sym_a, positive_vars=pos_vars_a)
+        if not idem and g_nn and len(g_nn) <= 2:
+          nn_list = sorted(g_nn)
+          all_ok_i = True
+          for bits in itertools.product((False, True), repeat=len(nn_list)):
+            sa = list(sym_a)
+            pos_w = set(pos_vars_a)
+            for fi, is_pos in zip(nn_list, bits, strict=True):
+              if is_pos:
+                pos_w.add(f"a_{fi}")
+              else:
+                sa[fi] = _RAT_ZERO
+            ok_w, _ = _sym_equiv_all_worlds(_eval_sym(sa, sa), sa, positive_vars=frozenset(pos_w))
+            if not ok_w:
+              all_ok_i = False
+              break
+          idem = all_ok_i
 
       kind, ctrl, pay, can_op, ex, stab = _classify_group_kind(g_paths, g_left, g_deps, ab, comm, g_block, g_outs)
       if used_nz and not stab.division_guarded:
@@ -3300,7 +3808,7 @@ def _analyze_combiner_ir_uncached(
           needs_wide_accumulator=stab.needs_wide_accumulator,
           division_guarded=True,
         )
-      ident = _synthesize_identity(g_block, g_left, g_right, g_outs, can_op, positive_fields=pos_fields)
+      ident = _synthesize_identity(g_block, g_left, g_right, g_outs, can_op, positive_fields=g_pos, nonneg_fields=g_nn)
       proof_method = (
         "logexp_canon"
         if any(isinstance(x, _LogRat) for x in ab) or kind == "rescaled_monoid"

@@ -12,7 +12,7 @@ from ..syntax.clone import Cloner, defined
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imod, imul, iprod
 from ..target import choose_tile_config
 from . import lowering, normalize, tiling
-from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
+from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir, infer_fold_sign_fields
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .tiling import UNROLL_I, UNROLL_J
 
@@ -24,16 +24,21 @@ _KNOWN_ASSOC_OPS = frozenset(
 )
 
 
-def _fold_associative_laws(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
+def _fold_associative_laws(
+  fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()
+) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
   """Verify associativity of ``fold`` via :func:`analyze_combiner_ir` and proven built-in monoids."""
   fields = (fold, *fold.carries)
   laws: tuple[CoupledGroupLaw, ...] = ()
   try:
+    pos_f, nn_f = infer_fold_sign_fields([f.value for f in fields], body, [f.init for f in fields])
     laws = analyze_combiner_ir(
       fold.combine,
       [f.a for f in fields],
       [f.b for f in fields],
       [f.combined for f in fields],
+      positive_fields=pos_f,
+      nonneg_fields=nn_f,
     )
   except Exception:  # noqa: BLE001
     laws = ()
@@ -144,7 +149,7 @@ def _match(rows, info, *, only_uncarried: bool = False):
   scalar_merge = all(isinstance(s, ir.If) or _scalar_code([s]) for s in ir.walk_stmts(fold.combine))
   if not scalar_merge:
     return None
-  is_assoc, _laws = _fold_associative_laws(fold)
+  is_assoc, _laws = _fold_associative_laws(fold, refs.body)
   if not is_assoc:
     return None
   fields = (fold, *fold.carries)

@@ -52,7 +52,7 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
-from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
+from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir, infer_fold_sign_fields
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .contraction_layout import match_matrix_unit_plan
 from .lowering import Loops, identity, outer_expr, pure_defs, row_major_index
@@ -274,7 +274,10 @@ def analyze_fold_monoid(
   left_vars = [f.a, *(cy.a for cy in f.carries)]
   right_vars = [f.b, *(cy.b for cy in f.carries)]
   out_exprs = [f.combined, *(cy.combined for cy in f.carries)]
-  laws = analyze_combiner_ir(f.combine, left_vars, right_vars, out_exprs)
+  val_exprs = [f.value, *(cy.value for cy in f.carries)]
+  init_exprs = [f.init, *(cy.init for cy in f.carries)]
+  pos_f, nn_f = infer_fold_sign_fields(val_exprs, red_body or (), init_exprs)
+  laws = analyze_combiner_ir(f.combine, left_vars, right_vars, out_exprs, positive_fields=pos_f, nonneg_fields=nn_f)
   assoc = bool(laws) and all(law.associative for law in laws)
   comm = assoc and all(law.commutative for law in laws)
   prim_op: str | None = None

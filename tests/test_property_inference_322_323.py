@@ -102,12 +102,12 @@ def test_issue_323_scaled_multiplication_and_conjugate_polynomial_identities():
   assert s_mob.is_associative and s_mob.is_commutative
   assert s_mob.combiner_laws[0].identity == (0.0,)
 
-  # Unsigned Int64: a + b - 5 -> e = 5 (valid UInt64), while a + b + 1 -> None (-1 out of UInt64 range)
+  # Unsigned Int64 wraparound: a + b - 5 -> e = 5, and a + b + 1 -> e = 2**64 - 1 (exact mod 2**64!)
   au, bu = ir.Var("au", UInt64), ir.Var("bu", UInt64)
   sub5 = ops.prim("sub", (ops.prim("add", (au, bu), UInt64), ir.Const(5, UInt64)), UInt64)
   add1 = ops.prim("add", (ops.prim("add", (au, bu), UInt64), ir.Const(1, UInt64)), UInt64)
   assert analyze_combiner_ir([], [au], [bu], [sub5])[0].identity == (5,)
-  assert analyze_combiner_ir([], [au], [bu], [add1])[0].identity is None
+  assert analyze_combiner_ir([], [au], [bu], [add1])[0].identity == ((1 << 64) - 1,)
 
 
 def test_issue_323_shifted_semiring_identities():
@@ -170,14 +170,30 @@ def test_issue_323_more_than_four_coupled_leaves():
     cxy = cxy_a + cxy_b + dx * dy * w if n > 0.0 else 0.0
     return (n, mx, m2x, my, m2y, cxy)
 
-  sw6 = par.inspect_algebraic_properties(
+  # Unconstrained guarded Welford is rejected on signed counts; with proven positive count (field 0 > 0),
+  # exact symbolic identity synthesis finds (0.0,)*6 across all 6 coupled leaves!
+  sw6_unconstrained = par.inspect_algebraic_properties(
     welford_cov_6,
     (2.0, 1.0, 0.5, 3.0, 1.5, 0.25),
     (3.0, 2.0, 1.0, 1.0, 0.5, -0.5),
   )
-  assert sw6.is_associative and sw6.is_commutative
-  assert len(sw6.combiner_laws) == 1
-  assert sw6.combiner_laws[0].identity == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+  assert not sw6_unconstrained.is_associative
+
+  from parakeet.transforms.algebraic_properties import _elaborate_no_jit
+
+  el_w6, _, _ = _elaborate_no_jit(
+    welford_cov_6,
+    ((2.0, 1.0, 0.5, 3.0, 1.5, 0.25), (3.0, 2.0, 1.0, 1.0, 0.5, -0.5)),
+    {},
+  )
+  fn_w6 = el_w6.function
+  body_w6 = [st for st in fn_w6.body if not isinstance(st, (ir.ReleaseScope, ir.Comment, ir.Incref, ir.Release))]
+  laws_w6 = analyze_combiner_ir(
+    body_w6, list(fn_w6.params[:6]), list(fn_w6.params[6:]), list(fn_w6.results), positive_fields={0}
+  )
+  assert len(laws_w6) == 1
+  assert laws_w6[0].associative and laws_w6[0].commutative
+  assert laws_w6[0].identity == (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
   # 9-leaf coupled 3x3 matrix multiplication -> exact 3x3 identity matrix!
   def matmul_3x3(a, b):
