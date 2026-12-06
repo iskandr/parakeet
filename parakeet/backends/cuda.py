@@ -1850,13 +1850,19 @@ class CudaDevice(DeviceBase):
   def _last_call_key(self) -> int:
     return getattr(self._state, "last_call_key", 0)
 
-  @staticmethod
-  def _is_budget_mode() -> bool:
-    from ..transforms.memory_budget import is_streaming_active
+  _streaming_active_fn = None
 
+  @classmethod
+  def _is_budget_mode(cls) -> bool:
     mb = config.memory_budget
-    has_explicit_budget = config.vram_budget_bytes > 0 or (isinstance(mb, int) and mb > 0)
-    return has_explicit_budget or is_streaming_active()
+    if config.vram_budget_bytes > 0 or (isinstance(mb, int) and mb > 0):
+      return True
+    fn = cls._streaming_active_fn
+    if fn is None:
+      from ..transforms.memory_budget import is_streaming_active
+
+      fn = cls._streaming_active_fn = is_streaming_active
+    return fn()
 
   def begin_call(self, spec, arrays, pinned=None, ctrl_scalars=()):
     budget_mode = self._is_budget_mode()
@@ -1918,20 +1924,45 @@ class CudaDevice(DeviceBase):
           pin_das = pinned.arrays
           lib.parakeet_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
         elif pinned:
-          for pin_idx, (da, _writes) in enumerate(pinned):
-            buf = da._dev_buf
-            ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
-            lib.parakeet_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
-            pin_das.append(da)
+          n_p = len(pinned)
+          if n_p >= 4:
+            st = self._state
+            pbuf = getattr(st, "pin_batch_buf", None)
+            if pbuf is None or pbuf[0] < n_p:
+              cap = max(n_p, 64)
+              pbuf = (cap, (ctypes.c_uint64 * (cap * 3))())
+              st.pin_batch_buf = pbuf
+            fields = pbuf[1]
+            dirty_b = bytearray(n_p)
+            off = 0
+            for pin_idx, (da, _writes) in enumerate(pinned):
+              buf = da._dev_buf
+              ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
+              fields[off] = da._addr
+              fields[off + 1] = ptr
+              fields[off + 2] = da._nbytes
+              off += 3
+              if da._dirty:
+                dirty_b[pin_idx] = 1
+              pin_das.append(da)
+            lib.parakeet_cu_add_pinned_batch(fields, bytes(dirty_b), n_p)
+          else:
+            for pin_idx, (da, _writes) in enumerate(pinned):
+              buf = da._dev_buf
+              ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
+              lib.parakeet_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
+              pin_das.append(da)
         self._state.native_token = token
         self._state.native_pinned = pin_das
         self._state.native_descs = descs_arr
     return token
 
   def promote(self, arr: np.ndarray) -> DeviceArray:
+    return self._promote_fast(arr, arr.ctypes.data)
+
+  def _promote_fast(self, arr: np.ndarray, addr: int) -> DeviceArray:
     if self._native is not None and getattr(self._state, "native_token", None) is not None:
       if arr.flags.c_contiguous:
-        addr = arr.ctypes.data
         nbytes = arr.nbytes
         output = getattr(self._state, "output_descriptor", None)
         if output is None:
@@ -1941,8 +1972,8 @@ class CudaDevice(DeviceBase):
         if self._native.lib.parakeet_cu_take_output(addr, nbytes, *args):
           dptr, cap, dirty, ctx, generation = fields
           owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
-          return DeviceArray(arr, self, owner, dirty=bool(dirty.value))
-    return super().promote(arr)
+          return DeviceArray(arr, self, owner, dirty=bool(dirty.value), _addr=addr, _nbytes=nbytes, _c_contig=True)
+    return super()._promote_fast(arr, addr)
 
   def _end_call_bufs(self, n_pin: int):
     """Per-host-thread reusable ctypes output buffers for native ``end_call``."""

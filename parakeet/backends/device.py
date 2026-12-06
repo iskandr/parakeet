@@ -288,12 +288,24 @@ class DeviceArray:
   __parakeet_device_array__ = True
   __slots__ = ("_addr", "_dev_buf", "_device", "_dirty", "_host", "_nbytes")
 
-  def __init__(self, host: np.ndarray, device: DeviceBase, dev_buf: Any = None, *, dirty: bool = False) -> None:
-    if not host.flags.c_contiguous:
+  def __init__(
+    self,
+    host: np.ndarray,
+    device: DeviceBase,
+    dev_buf: Any = None,
+    *,
+    dirty: bool = False,
+    _addr: int | None = None,
+    _nbytes: int | None = None,
+    _c_contig: bool = False,
+  ) -> None:
+    if not _c_contig and not host.flags.c_contiguous:
       host = np.ascontiguousarray(host)
+      _addr = None
+      _nbytes = None
     self._host = host
-    self._addr = host.ctypes.data
-    self._nbytes = host.nbytes
+    self._addr = host.ctypes.data if _addr is None else _addr
+    self._nbytes = host.nbytes if _nbytes is None else _nbytes
     self._device = device
     self._dev_buf = dev_buf
     self._dirty = dirty
@@ -580,7 +592,9 @@ class DeviceBase:
   def promote(self, arr: np.ndarray) -> DeviceArray:
     """Promote a freshly computed output ``arr`` into a persistent :class:`DeviceArray`
     without downloading it if its buffer is already resident in the call cache."""
-    addr = arr.ctypes.data
+    return self._promote_fast(arr, arr.ctypes.data)
+
+  def _promote_fast(self, arr: np.ndarray, addr: int) -> DeviceArray:
     nbytes = arr.nbytes
     entry = self._state.cache.get(addr)
     if entry is not None and entry.nbytes >= nbytes and arr.flags.c_contiguous:
@@ -588,8 +602,8 @@ class DeviceBase:
       dev_buf = entry.dev
       if entry.nbytes > nbytes and hasattr(dev_buf, "ndim"):
         dev_buf = dev_buf[:nbytes]
-      return DeviceArray(arr, self, dev_buf, dirty=entry.dirty)
-    return DeviceArray(arr, self, None, dirty=False)
+      return DeviceArray(arr, self, dev_buf, dirty=entry.dirty, _addr=addr, _nbytes=nbytes, _c_contig=True)
+    return DeviceArray(arr, self, None, dirty=False, _addr=addr, _nbytes=nbytes)
 
   def _retire(self, entry: _Resident, download: bool) -> None:
     self._state.cache.pop(entry.addr, None)
