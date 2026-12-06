@@ -2503,16 +2503,27 @@ PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   """Lower an :class:`~parakeet.syntax.ir.IndexScatter` (``ReduceByIndex``).
 
-  On CUDA targets, associative scatters with supported GPU atomic ops
-  (``add``, ``min``, ``max``, ``mul`` on 32/64-bit floats/integers, and
-  bitwise ``and``/``or``/``xor``/``bitand``/``bitor``/``bitxor`` on 32/64-bit
-  integers) lower directly to a single parallel loop using hardware atomics /
-  ``atomicCAS`` loops with zero scratch memory. Order-dependent ``assign``
-  updates or unsupported ops/dtypes fall back cleanly to privatized or
-  sequential loops."""
+  Supports both primitive hardware-accelerated ops (``add``, ``min``, ``max``,
+  ``mul``, bitwise ops) and arbitrary user-defined :class:`~parakeet.syntax.ir.Fold`
+  combiners (``op="fold"``). Associativity and commutativity come from general IR
+  analysis (:func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`).
+
+  On CUDA targets, associative & commutative scatters lower directly to a single
+  parallel loop using hardware atomics or lock-free ``atomicCAS`` loops (including
+  custom scalar ``Fold`` combiners) with zero scratch memory. On CPU targets,
+  associative & commutative scatters with a proven identity lower to
+  thread-privatized parallel merge. Non-associative, non-commutative, or
+  order-dependent ``assign`` updates execute deterministically in index order."""
   shape = tuple(lp.tmp(d, "sn") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
   dests = [u.buf for u in s.updates]
+
+  def _scatter_priv_identity(u: ir.ScatterUpdate) -> Expr | None:
+    if u.op == "assign":
+      return None
+    if u.op == "fold":
+      return u.fold.init if u.fold is not None else None
+    return identity(u.op, u.buf.type.elt)
 
   def iteration(cl, dests, base=ZERO, atomic=False):
     body = cl.block(s.body)
@@ -2522,19 +2533,45 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     for u, dst in zip(s.updates, dests, strict=True):
       elt = dst.type.elt
       val = cast(cl.expr(u.value), elt)
-      if not atomic and u.op != "assign":
+      if atomic:
+        if u.op == "fold":
+          assert u.fold is not None
+          stores.append(Store(dst, pos, val, atomic="fold", atomic_fold=cl.fold(u.fold)))
+        else:
+          stores.append(Store(dst, pos, val, atomic=u.op))
+      elif u.op == "assign":
+        stores.append(Store(dst, pos, val))
+      elif u.op == "fold":
+        assert u.fold is not None
+        cur_v = Var("sc_cur", elt)
+        rhs_v = Var("sc_rhs", elt)
+        stores.append(Assign(cur_v, Load(dst, pos)))
+        stores.append(Assign(rhs_v, val))
+        ccl = Cloner({u.fold.a.uid: cur_v, u.fold.b.uid: rhs_v})
+        stores.extend(ccl.block(u.fold.combine))
+        stores.append(Store(dst, pos, cast(ccl.expr(u.fold.combined), elt)))
+      else:
         val = ops.prim(u.op, (Load(dst, pos), val), elt)
-      stores.append(Store(dst, pos, val, atomic=u.op if atomic else None))
+        stores.append(Store(dst, pos, val))
     body.extend(stores if s.where is None else [If(cl.expr(s.where), stores, [])])
     body.append(ir.ReleaseScope(cl.scope(s.scope)))
     return body
 
   def _cuda_atomic_supported(u: ir.ScatterUpdate) -> bool:
+    if not (u.associative and u.commutative) or u.op == "assign":
+      return False
     ename = u.buf.type.elt.name
     if u.op in ("add", "min", "max", "mul"):
       return ename in CUDA_ATOMIC_ADD_TYPES
     if u.op in ("and", "or", "xor", "bitand", "bitor", "bitxor"):
       return ename in ("int32", "uint32", "int64", "uint64")
+    if u.op == "fold" and u.fold is not None and not u.fold.carries:
+      if ename not in ("float32", "float64", "int32", "uint32", "int64", "uint64"):
+        return False
+      from .tiling import analyze_fold_monoid
+
+      info = analyze_fold_monoid(u.fold)
+      return info.associative and info.commutative
     return False
 
   if (
@@ -2562,7 +2599,9 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   cl = Cloner()
   indices = tuple(cl.var(v) for v in s.index)
   lp.sub(seq).nest(shape, indices, iteration(cl, dests), cl.scope(s.scope), simd=False)
-  if not _is_parallel(s) or any(identity(u.op, u.buf.type.elt) is None for u in s.updates):
+  if not _is_parallel(s) or any(
+    (not (u.associative and u.commutative)) or _scatter_priv_identity(u) is None for u in s.updates
+  ):
     lp.block.extend(seq)
     return
 
@@ -2577,11 +2616,16 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   size = sub.tmp(imul(nchunks, dsize), "priv_n")
   private = [Var("priv", dst.type) for dst in dests]
   for u, buf in zip(s.updates, private, strict=True):
-    sub.emit(Alloc(buf, size, zero=u.op == "add"))
+    priv_id = _scatter_priv_identity(u)
+    assert priv_id is not None
+    is_zero_id = u.op == "add" or (
+      isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
+    )
+    sub.emit(Alloc(buf, size, zero=is_zero_id))
     lp.owner.owned.append(buf)
-    if u.op != "add":
+    if not is_zero_id:
       j = Var("j", I)
-      init = Store(buf, j, identity(u.op, buf.type.elt))
+      init = Store(buf, j, cast(priv_id, buf.type.elt))
       sub.parallel(
         size, lambda inner, ch, a, b: inner.emit(ForRange(j, a, b, ONE, [init], Scope("loop"), simd=True)), loc=s.loc
       )
@@ -2600,7 +2644,15 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     for u, buf in zip(s.updates, private, strict=True):
       acc = Var("acc", buf.type.elt)
       init.append(Assign(acc, Load(u.buf, j)))
-      steps.append(Assign(acc, ops.prim(u.op, (acc, Load(buf, iadd(imul(c, dsize), j))), acc.type)))
+      if u.op == "fold":
+        assert u.fold is not None
+        rhs_v = Var("sc_priv", acc.type)
+        steps.append(Assign(rhs_v, Load(buf, iadd(imul(c, dsize), j))))
+        ccl = Cloner({u.fold.a.uid: acc, u.fold.b.uid: rhs_v})
+        steps.extend(ccl.block(u.fold.combine))
+        steps.append(Assign(acc, cast(ccl.expr(u.fold.combined), acc.type)))
+      else:
+        steps.append(Assign(acc, ops.prim(u.op, (acc, Load(buf, iadd(imul(c, dsize), j))), acc.type)))
       stores.append(Store(u.buf, j, acc))
     body = [*init, ForRange(c, ZERO, nchunks, ONE, steps, Scope("loop")), *stores]
     inner.emit(ForRange(j, start, stop, ONE, body, Scope("loop"), simd=True))

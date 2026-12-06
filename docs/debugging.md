@@ -58,7 +58,7 @@ expected = my_fn(x, y, _backend="python")
 actual = my_fn(x, y)
 ```
 
-### 2. Inspect a specialization: algebra, footprint, IR & code
+### 2. Inspect a specialization: properties, footprint, IR & code
 
 Because types, layouts, memory footprints, and algebraic laws are all inferred
 per specialization, inspect them directly on `spec = my_fn.specialize(x, y)`:

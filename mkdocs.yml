@@ -1,5 +1,5 @@
 site_name: Parakeet
-site_description: Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.
+site_description: Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.
 site_url: https://rubinsteyn.com/parakeet/
 repo_url: https://github.com/iskandr/parakeet
 repo_name: iskandr/parakeet
@@ -48,7 +48,7 @@ nav:
   - Compiler:
       - Pipeline: internals.md
       - Core IR & tiling: primitives.md
-      - Algebraic optimization: algebra.md
+      - Data-parallel optimization: algebra.md
       - Rewrite rules: rewrites.md
       - Design & history: philosophy.md
   - Execution Engine:

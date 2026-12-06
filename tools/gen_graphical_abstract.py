@@ -301,7 +301,7 @@ def build_svg() -> str:
   )
   o.append(
     f'<text x="{pill_x + pill_w / 2:.1f}" y="{mid_y + 4:.1f}" text-anchor="middle" font-family="{FONT}" font-size="11.2" font-weight="700" fill="{TEAL_DARK}">'
-    "Operator-Space Algebraic Optimization + Target Scheduling</text>"
+    "Data-Parallel Operator Optimization + Target Scheduling</text>"
   )
 
   # Stage 4: Algebraic Rewrites & OpSchedule

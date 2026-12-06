@@ -60,7 +60,9 @@ def emit_cuda_atomic_store(
   out: list[str],
   pad: str,
 ) -> bool:
-  """Emit a CUDA atomic store for ``s.atomic``; returns True if emitted, False to fall back."""
+  """Emit a CUDA atomic store for ``s.atomic`` (primitive or arbitrary ``Fold``); returns True if emitted."""
+  if s.atomic == "fold" and s.atomic_fold is not None:
+    return emit_cuda_atomic_cas_monoid(em, s.buf, s.index, s.value, s.atomic_fold, out, pad)
   op = canonical_atomic_op(s.atomic)
   elt = s.buf.type.elt
   ename = elt.name
@@ -126,12 +128,46 @@ def emit_host_atomic_store(
   pad: str,
 ) -> bool:
   """Emit a portable CPU host-fallback atomic store for ``s.atomic`` (for CModule host fallback)."""
-  op = canonical_atomic_op(s.atomic)
   elt = s.buf.type.elt
   ename = elt.name
+  ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
+  if s.atomic == "fold" and s.atomic_fold is not None:
+    info = analyze_fold_monoid(s.atomic_fold)
+    if not info.associative or s.atomic_fold.carries or ename not in CUDA_ATOMIC_CAS_TYPES:
+      return False
+    is_32 = elt.itemsize == 4
+    bits_ty = "uint32_t" if is_32 else "uint64_t"
+    nbytes = 4 if is_32 else 8
+    v_old = ir.Var("parakeet_hmold", elt)
+    v_rhs = ir.Var("parakeet_hmrhs", elt)
+    out.append(f"{pad}{{")
+    out.append(f"{pad}  {bits_ty}* parakeet_ap = ({bits_ty}*)({ptr});")
+    out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
+    out.append(f"{pad}  {bits_ty} parakeet_old_b, parakeet_new_b;")
+    out.append(f"{pad}  do {{")
+    out.append(f"{pad}    parakeet_old_b = *(volatile {bits_ty}*)parakeet_ap;")
+    out.append(f"{pad}    {ct} {v_old.name};")
+    out.append(f"{pad}    memcpy(&{v_old.name}, &parakeet_old_b, {nbytes});")
+    _emit_c_fold_combine(em, s.atomic_fold, info, [v_old], [v_rhs], out, pad + "    ")
+    out.append(f"{pad}    memcpy(&parakeet_new_b, &{v_old.name}, {nbytes});")
+    out.append(f"{pad}    if (parakeet_new_b == parakeet_old_b) break;")
+    out.append("#if defined(_MSC_VER) && !defined(__clang__)")
+    if is_32:
+      out.append(
+        f"{pad}  }} while (_InterlockedCompareExchange((volatile long*)parakeet_ap, (long)parakeet_new_b, (long)parakeet_old_b) != (long)parakeet_old_b);"
+      )
+    else:
+      out.append(
+        f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)parakeet_ap, (__int64)parakeet_new_b, (__int64)parakeet_old_b) != (__int64)parakeet_old_b);"
+      )
+    out.append("#else")
+    out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(parakeet_ap, parakeet_old_b, parakeet_new_b));")
+    out.append("#endif")
+    out.append(f"{pad}}}")
+    return True
+  op = canonical_atomic_op(s.atomic)
   if op is None:
     return False
-  ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
   if op == "add" and ename in CUDA_ATOMIC_ADD_TYPES:
     out.append(f"{pad}parakeet_atomic_add_{ename}({ptr}, {value});")
     return True

@@ -18,7 +18,7 @@ fired on any function with `par.show_rewrite(fn, *args).summary()`.
 
 ---
 
-## Algebraic graph & contraction planning
+## Data-parallel graph & contraction planning
 
 | Pass | Triggering pattern | Transformation | Soundness guards |
 |---|---|---|---|
@@ -43,7 +43,7 @@ fired on any function with `par.show_rewrite(fn, *args).summary()`.
 
 ---
 
-## Algebraic tiling, scans & locality
+## Data-parallel tiling, scans & locality
 
 | Pass | Triggering pattern | Transformation | Soundness guards |
 |---|---|---|---|

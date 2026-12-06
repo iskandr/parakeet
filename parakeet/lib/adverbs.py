@@ -1401,37 +1401,137 @@ _SCATTER_OP_ALIASES = {
   "prod": "mul",
   "min": "min",
   "max": "max",
+  "and": "bitand",
+  "bitand": "bitand",
+  "or": "bitor",
+  "bitor": "bitor",
+  "xor": "bitxor",
+  "bitxor": "bitxor",
+  "assign": "assign",
 }
 
-
-def _norm_scatter_op(el, op) -> str:
-  if isinstance(op, str):
-    key = _SCATTER_OP_ALIASES.get(op)
-    if key is not None:
-      return key
-  uf = op if isinstance(op, prims.UFunc) else prims.BY_NUMPY.get(op)
-  if uf is not None and uf.name in ("add", "mul", "min", "max"):
-    return uf.name
-  raise el.error(
-    StaticValueError,
-    f"scatter_reduce() op must be one of 'add', 'mul', 'min', 'max' (or np.add/multiply/minimum/maximum), got {op!r}",
-  )
+_SCATTER_NATIVE_OPS = frozenset(("add", "mul", "min", "max", "bitand", "bitor", "bitxor"))
 
 
-def _scatter_reduce_entry(el, n, idx, values, op="add", where=None):
+def _const_from_inferred_identity(raw, elt) -> Const | None:
+  """Convert an identity value returned by ``analyze_combiner_ir`` into a typed ``Const``."""
+  if raw is None:
+    return None
+  if isinstance(raw, Const):
+    return cast(raw, elt) if isinstance(cast(raw, elt), Const) else Const(raw.value, elt)
+  if isinstance(raw, bool):
+    return Const(raw if elt.kind == "b" else int(raw), elt)
+  if isinstance(raw, (int, float)):
+    if elt.kind == "b":
+      return Const(bool(raw), elt)
+    if elt.kind in "iu":
+      if isinstance(raw, float) and (raw != int(raw) or not np.isfinite(raw)):
+        return None
+      return Const(int(raw), elt)
+    return Const(float(raw), elt)
+  try:
+    fval = float(raw)
+    if elt.kind == "f":
+      return Const(fval, elt)
+    if elt.kind in "iu" and np.isfinite(fval) and fval == int(fval):
+      return Const(int(fval), elt)
+  except (TypeError, ValueError):
+    return None
+  return None
+
+
+def _scatter_reduce_entry(el, n, idx, values, op="add", where=None, init=None):
   """Generalized ``ReduceByIndex`` scatter-reduce: return a 1-d array of length
-  ``n`` initialized to ``identity(op)`` where ``out[idx[i]] = op(out[idx[i]], values[i])``
-  for every ``i`` (optionally guarded by ``where``).
+  ``n`` initialized to ``init`` (or the combiner's inferred identity) where
+  ``out[idx[i]] = op(out[idx[i]], values[i])`` for every ``i`` (optionally
+  guarded by ``where``).
 
-  Supports ``op`` in ``"add"``/``"sum"``, ``"mul"``/``"prod"``, ``"min"``, ``"max"``
-  (or the matching NumPy ufuncs). Lowers to :class:`~parakeet.syntax.ir.IndexScatter`
-  and fuses sibling scatters sharing the same ``idx`` and ``where`` into one pass."""
+  ``op`` accepts either a shorthand name (``"add"``/``"sum"``, ``"mul"``/``"prod"``,
+  ``"min"``, ``"max"``, ``"bitand"``, ``"bitor"``, ``"bitxor"``, ``"assign"``)
+  or **any user-defined binary callable** ``(acc, val) -> new_acc`` (NumPy ufuncs,
+  lambdas, Python functions, or ``@par.jit`` functions). Associativity,
+  commutativity, canonical primitive ops, and identities are inferred from the
+  combiner IR via :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`
+  to select native hardware atomics, lock-free ``atomicCAS`` loops,
+  thread-privatized multicore merge, or deterministic sequential execution."""
+  from ..ndtypes import join
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
   from .numpy_lib import _arr
   from .numpy_lib import _scatter_reduce as _emit_scatter_reduce
 
-  op_name = _norm_scatter_op(el, op)
-  if op_name == "add":
-    return _scatter_add_impl(el, n, idx, values, where=where)
+  if isinstance(op, str):
+    key = _SCATTER_OP_ALIASES.get(op)
+    if key is None:
+      raise el.error(
+        StaticValueError,
+        f"scatter_reduce() unknown string op {op!r}; pass a known op name or any binary callable (acc, val) -> new_acc",
+      )
+    if key == "add" and init is None:
+      return _scatter_add_impl(el, n, idx, values, where=where)
+    size = cast(el.as_scalar(n, "n"), I)
+    el.check(cmp("ge", size, ZERO), "ValueError", "scatter_reduce() length must not be negative")
+    idx_arr = _arr(el, idx)
+    if idx_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx array")
+    if idx_arr.elt.kind not in "iu":
+      raise el.error(TypeInferenceError, f"scatter_reduce() idx must be integer, got {idx_arr.elt}")
+    val_arr = _arr(el, values)
+    if val_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx and values arrays")
+    el.check(
+      cmp("eq", idx_arr.shape[0], val_arr.shape[0]), "ValueError", "scatter_reduce() idx and values lengths differ"
+    )
+    where_arr = _arr(el, where) if where is not None else None
+    if where_arr is not None:
+      if where_arr.rank != 1:
+        raise el.error(TypeInferenceError, "scatter_reduce() where mask must be 1-d")
+      el.check(
+        cmp("eq", idx_arr.shape[0], where_arr.shape[0]), "ValueError", "scatter_reduce() idx and where lengths differ"
+      )
+    init_expr = None if init is None else el.as_scalar(init, "init")
+    out_elt = val_arr.elt.strong if init_expr is None else join(val_arr.elt, init_expr.type).strong
+    return _emit_scatter_reduce(
+      el,
+      size,
+      idx_arr,
+      val_arr,
+      out_elt,
+      op=key,
+      where=where_arr,
+      init=init_expr,
+      associative=(key != "assign"),
+      commutative=(key != "assign"),
+    )
+
+  # General callable path (NumPy ufuncs, Parakeet primitives, Python lambdas/functions, @par.jit fns)
+  f = _as_combiner_ufunc(op)
+  if isinstance(f, prims.UFunc) and f.name in _SCATTER_NATIVE_OPS:
+    if f.name == "add" and init is None:
+      return _scatter_add_impl(el, n, idx, values, where=where)
+    size = cast(el.as_scalar(n, "n"), I)
+    el.check(cmp("ge", size, ZERO), "ValueError", "scatter_reduce() length must not be negative")
+    idx_arr = _arr(el, idx)
+    if idx_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx array")
+    if idx_arr.elt.kind not in "iu":
+      raise el.error(TypeInferenceError, f"scatter_reduce() idx must be integer, got {idx_arr.elt}")
+    val_arr = _arr(el, values)
+    if val_arr.rank != 1:
+      raise el.error(TypeInferenceError, "scatter_reduce() expects 1-d idx and values arrays")
+    el.check(
+      cmp("eq", idx_arr.shape[0], val_arr.shape[0]), "ValueError", "scatter_reduce() idx and values lengths differ"
+    )
+    where_arr = _arr(el, where) if where is not None else None
+    if where_arr is not None:
+      if where_arr.rank != 1:
+        raise el.error(TypeInferenceError, "scatter_reduce() where mask must be 1-d")
+      el.check(
+        cmp("eq", idx_arr.shape[0], where_arr.shape[0]), "ValueError", "scatter_reduce() idx and where lengths differ"
+      )
+    init_expr = None if init is None else el.as_scalar(init, "init")
+    out_elt = val_arr.elt.strong if init_expr is None else join(val_arr.elt, init_expr.type).strong
+    return _emit_scatter_reduce(el, size, idx_arr, val_arr, out_elt, op=f.name, where=where_arr, init=init_expr)
 
   size = cast(el.as_scalar(n, "n"), I)
   el.check(cmp("ge", size, ZERO), "ValueError", "scatter_reduce() length must not be negative")
@@ -1453,16 +1553,107 @@ def _scatter_reduce_entry(el, n, idx, values, op="add", where=None):
     el.check(
       cmp("eq", idx_arr.shape[0], where_arr.shape[0]), "ValueError", "scatter_reduce() idx and where lengths differ"
     )
-  return _emit_scatter_reduce(el, size, idx_arr, val_arr, val_arr.elt.strong, op=op_name, where=where_arr)
+
+  init_expr = None if init is None else el.as_scalar(init, "init")
+  acc_type = val_arr.elt.strong if init_expr is None else join(val_arr.elt, init_expr.type).strong
+
+  # Stabilize accumulator type via fixed-point trial evaluation
+  el.loop_depth += 1
+  try:
+    for _ in range(6):
+      ta, tb = Var("acc", acc_type), Var("val", val_arr.elt.strong)
+      with el.trial():
+        tr = el.call(f, [ta, tb])
+        if not isinstance(tr, Expr):
+          raise el.error(
+            TypeInferenceError,
+            f"scatter_reduce() combiner must return a scalar when given scalars, got {describe(tr)}",
+          )
+        r_type = tr.type.strong
+      new_t = join(acc_type, r_type).strong
+      if new_t is acc_type:
+        break
+      acc_type = new_t
+    else:
+      raise el.error(TypeInferenceError, "scatter_reduce() combiner result type does not stabilise")
+  finally:
+    el.loop_depth -= 1
+
+  a, b = Var("acc", acc_type), Var("val", acc_type)
+  combine_block: list = []
+  with el.in_block(combine_block, loop=True):
+    combined = cast(el.as_scalar(el.call(f, [a, b]), "scatter combiner result"), acc_type)
+
+  laws = analyze_combiner_ir(combine_block, [a], [b], [combined])
+  law = laws[0] if len(laws) == 1 else None
+  assoc = bool(law is not None and law.associative)
+  comm = bool(law is not None and law.commutative)
+  canon_op = law.canonical_op if (law is not None and assoc and comm) else None
+  pure_combine = all(isinstance(st, (ir.Assign, ir.If, ir.Comment)) for st in ir.walk_stmts(combine_block))
+
+  # Hardware-dispatch optimization: when the user's callable is algebraically identical to a native op
+  if canon_op in _SCATTER_NATIVE_OPS and pure_combine:
+    if canon_op not in ("add", "mul", "min", "max") or acc_type.kind != "b":
+      return _emit_scatter_reduce(
+        el,
+        size,
+        idx_arr,
+        val_arr,
+        acc_type,
+        op=canon_op,
+        where=where_arr,
+        init=init_expr,
+        associative=True,
+        commutative=True,
+      )
+
+  proven_id_raw = (
+    law.identity[0] if (law is not None and assoc and comm and law.identity and len(law.identity) == 1) else None
+  )
+  proven_id = _const_from_inferred_identity(proven_id_raw, acc_type)
+
+  if init_expr is not None:
+    buf_init = cast(init_expr, acc_type)
+  elif proven_id is not None:
+    buf_init = proven_id
+  else:
+    raise el.error(
+      StaticValueError,
+      "scatter_reduce() could not infer an identity for this combiner; please pass an explicit init= value",
+    )
+
+  fold = ir.Fold(
+    result=Var("sc_res", acc_type),
+    value=Const(0, acc_type),
+    a=a,
+    b=b,
+    combine=combine_block,
+    combined=combined,
+    init=proven_id,
+    op="structured" if assoc else None,
+  )
+  return _emit_scatter_reduce(
+    el,
+    size,
+    idx_arr,
+    val_arr,
+    acc_type,
+    op="fold",
+    where=where_arr,
+    init=buf_init,
+    fold=fold,
+    associative=assoc,
+    commutative=comm,
+  )
 
 
 class _ScatterReduceFunction(LibFunction):
-  def __call__(self, n, idx, values, op="add", where=None):
-    return super().__call__(n, idx, values, op=op, where=where)
+  def __call__(self, n, idx, values, op="add", where=None, init=None):
+    return super().__call__(n, idx, values, op=op, where=where, init=init)
 
 
 scatter_reduce = _ScatterReduceFunction("scatter_reduce", _scatter_reduce_entry)
-"""Associative scatter-reduce ``out[idx[i]] = op(out[idx[i]], values[i])`` supporting ``add``, ``mul``, ``min``, and ``max``."""
+"""Generalized scatter-reduce ``out[idx[i]] = op(out[idx[i]], values[i])`` supporting shorthand ops and arbitrary user-defined callables."""
 
 
 class FixedList:

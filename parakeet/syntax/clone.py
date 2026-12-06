@@ -138,7 +138,8 @@ class Cloner:
     if isinstance(s, ir.Assign):
       return ir.Assign(self.var(s.var), x(s.value))
     if isinstance(s, ir.Store):
-      return ir.Store(x(s.buf), x(s.index), x(s.value), s.atomic)  # type: ignore[arg-type]
+      af = None if s.atomic_fold is None else self.fold(s.atomic_fold)
+      return ir.Store(x(s.buf), x(s.index), x(s.value), s.atomic, af)  # type: ignore[arg-type]
     if isinstance(s, ir.If):
       return ir.If(x(s.cond), b(s.then), b(s.orelse))
     if isinstance(s, ir.ForRange):
@@ -257,7 +258,17 @@ class Cloner:
         b(s.body),
         x(s.dest_size),
         x(s.target),
-        [ir.ScatterUpdate(x(u.buf), x(u.value), u.op) for u in s.updates],
+        [
+          ir.ScatterUpdate(
+            x(u.buf),
+            x(u.value),
+            u.op,
+            None if u.fold is None else self.fold(u.fold),
+            u.associative,
+            u.commutative,
+          )
+          for u in s.updates
+        ],
         sc,
         s.parallel,
         s.loc,

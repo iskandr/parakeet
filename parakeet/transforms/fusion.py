@@ -709,7 +709,10 @@ def fuse_vertical_pair(
       rewriter = InlineBufferLoad({v.uid: v for v in defined([consumer]).values()}, buf, expected_key, elem, c_facts)
       new_body = [rewriter.stmt(t) for t in consumer.body]
       new_target = rewriter.expr(consumer.target)
-      new_updates = [ir.ScatterUpdate(u.buf, rewriter.expr(u.value), u.op) for u in consumer.updates]
+      new_updates = [
+        ir.ScatterUpdate(u.buf, rewriter.expr(u.value), u.op, u.fold, u.associative, u.commutative)
+        for u in consumer.updates
+      ]
       new_where = None if consumer.where is None else rewriter.expr(consumer.where)
       if rewriter.ok and rewriter.replaced == consumer_reads:
         consumer.body[:] = inlined_prefix + [Assign(elem, inlined_value)] + new_body
@@ -2623,7 +2626,17 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
   ):
     return False
   a.body.extend(cl.block(b.body[common:]))
-  a.updates.extend(ir.ScatterUpdate(u.buf, cl.expr(u.value), u.op) for u in b.updates)
+  a.updates.extend(
+    ir.ScatterUpdate(
+      u.buf,
+      cl.expr(u.value),
+      u.op,
+      None if u.fold is None else cl.fold(u.fold),
+      u.associative,
+      u.commutative,
+    )
+    for u in b.updates
+  )
   return True
 
 

@@ -108,7 +108,7 @@ def train_steps(w, b, x, y, lr, steps):
 
 ---
 
-## Algebraic rematerialization & `@par.checkpoint`
+## Data-parallel rematerialization & `@par.checkpoint` {#algebraic-rematerialization-parcheckpoint}
 
 Rather than saving quadratic forward tapes, Parakeet's 5-op SSA autodiff
 (`parakeet/ssa/autodiff.py`) rematerializes dominating pure [`Map`](ir-reference.md#parakeet.ssa.ir.Map) producers and
