@@ -3027,6 +3027,9 @@ def test_phase1_dense_and_multi_gemm_coverage_and_simt_split_k(monkeypatch):
     np.testing.assert_allclose(v_o, a2 @ wv, rtol=1e-4, atol=1e-4)
 
 
+_PHASE2_MOCK_REFS: list = []
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
   """Verify Phase 2 monolithic CUDA Graph capture of cuBLASLt calls via
@@ -3295,6 +3298,36 @@ def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
     ctypes.cast(mock_g_set_k, ctypes.c_void_p),
     ctypes.cast(mock_g_set_m, ctypes.c_void_p),
   )
+  _PHASE2_MOCK_REFS.extend(
+    [
+      mock_launch,
+      mock_alloc,
+      mock_free,
+      mock_memset,
+      mock_htod,
+      mock_dtoh,
+      mock_sync,
+      mock_g_create,
+      mock_g_destroy,
+      mock_g_add_k,
+      mock_g_add_m,
+      mock_g_inst,
+      mock_g_exec_destroy,
+      mock_g_launch,
+      mock_g_set_k,
+      mock_g_set_m,
+      mock_s_create,
+      mock_s_destroy,
+      mock_s_begin_cap,
+      mock_s_end_cap,
+      mock_g_add_child,
+      mock_g_set_child,
+      mock_lt_create,
+      mock_lt_destroy,
+      mock_lt_gemm,
+      mock_fb,
+    ]
+  )
   lib.parakeet_cu_init_child_graph_custom(
     ctypes.cast(mock_s_create, ctypes.c_void_p),
     ctypes.cast(mock_s_destroy, ctypes.c_void_p),
@@ -3393,7 +3426,7 @@ def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
 
     out_dirty = (ctypes.c_int32 * 5)()
     out_inval = (ctypes.c_int32 * 5)()
-    out_stats = (ctypes.c_int64 * 6)()
+    out_stats = (ctypes.c_int64 * 7)()
     out_err_n = ctypes.c_int32(0)
     out_err_k = (ctypes.c_int32 * 16)()
     p1 = (ctypes.c_int64 * 4)()
@@ -3433,6 +3466,63 @@ def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
     assert gl6 == 1 and capture_begins[0] == 0 and child_set_params[0] == 0 and pu6 == 0
     gl7, pu7 = run_step(0x50000000)
     assert gl7 == 1 and capture_begins[0] == 0 and child_set_params[0] == 0 and pu7 == 0
+
+    # Verify allocation-site-tagged FIFO bucket reuse locks escaped equal-sized outputs
+    # into exact period-2 ping-pong even when freed in a riffle-shuffled order!
+    def run_escaped_outputs_step(in_dptrs: list[int], call_k: int) -> tuple[list[int], list[tuple[int, int, int, int]]]:
+      n_out = 4
+      in_bufs = [Buf(0x200000 + i * 0x1000, 1024, 1, 0) for i in range(n_out)]
+      out_bufs = [Buf(0x300000 + i * 0x1000, 1024, 1, 2) for i in range(n_out)]
+      lib.parakeet_cu_begin_call(
+        0x1111, 80, ctypes.cast(mock_fb, ctypes.c_void_p), descs, 2, 0x9001, 0x9002, 0x9003, 0x9004, 16
+      )
+      lib.parakeet_cu_begin_call_ex(call_k, 1, None)
+      for i in range(n_out):
+        lib.parakeet_cu_add_pinned(in_bufs[i].data, in_dptrs[i], 1024, i, 0)
+      for i in range(n_out):
+        mc = MapCtx(ctypes.pointer(in_bufs[i]), ctypes.pointer(out_bufs[i]))
+        assert lib.parakeet_cu_dispatch(1, ctypes.byref(mc), 256, 1) == 0
+      taken: list[int] = []
+      free_recs: list[tuple[int, int, int, int]] = []
+      for i in range(n_out):
+        od = ctypes.c_uint64(0)
+        oc = ctypes.c_int64(0)
+        ody = ctypes.c_int32(0)
+        octx = ctypes.c_void_p(0)
+        ogen = ctypes.c_uint64(0)
+        ok = lib.parakeet_cu_take_output(
+          out_bufs[i].data,
+          1024,
+          ctypes.byref(od),
+          ctypes.byref(oc),
+          ctypes.byref(ody),
+          ctypes.byref(octx),
+          ctypes.byref(ogen),
+        )
+        assert ok == 1 and od.value != 0
+        taken.append(int(od.value))
+        free_recs.append((int(od.value), int(oc.value), int(octx.value or 0), int(ogen.value)))
+      odirty = (ctypes.c_int32 * n_out)()
+      oinval = (ctypes.c_int32 * n_out)()
+      ostats = (ctypes.c_int64 * 7)()
+      oerr_n = ctypes.c_int32(0)
+      oerr_k = (ctypes.c_int32 * 16)()
+      lib.parakeet_cu_end_call(odirty, oinval, n_out, ostats, ctypes.byref(oerr_n), oerr_k)
+      return taken, free_recs
+
+    seed_in = [0x60000000 + i * 0x10000 for i in range(4)]
+    out1, rec1 = run_escaped_outputs_step(seed_in, 0xCAFE5678)
+    out2, rec2 = run_escaped_outputs_step(out1, 0xCAFE5678)
+    # Riffle-shuffle free order of step 1's outputs (2, 0, 3, 1)
+    for idx in (2, 0, 3, 1):
+      lib.parakeet_cu_pool_free_block(rec1[idx][0], rec1[idx][1], ctypes.c_void_p(rec1[idx][2]), rec1[idx][3])
+    out3, _rec3 = run_escaped_outputs_step(out2, 0xCAFE5678)
+    assert out3 == out1  # Exact slot-wise period-2 match despite riffle-shuffled frees!
+    # Riffle-shuffle free order of step 2's outputs (3, 1, 2, 0)
+    for idx in (3, 1, 2, 0):
+      lib.parakeet_cu_pool_free_block(rec2[idx][0], rec2[idx][1], ctypes.c_void_p(rec2[idx][2]), rec2[idx][3])
+    out4, _rec4 = run_escaped_outputs_step(out3, 0xCAFE5678)
+    assert out4 == out2  # Exact period-2 ping-pong locked in!
   finally:
     lib.parakeet_cu_set_lt_custom(None, None, None)
     lib.parakeet_cu_init_child_graph_custom(None, None, None, None, None, None)

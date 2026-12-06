@@ -253,8 +253,13 @@ typedef struct {
 
 typedef struct {
   CUdeviceptr ptrs[PARAKEET_BUCKET_CAP];
+  uint64_t tags[PARAKEET_BUCKET_CAP];
+  int32_t head;
   int32_t count;
 } parakeet_bucket;
+
+#define PARAKEET_ORIGIN_CAP 4096
+#define PARAKEET_ORIGIN_MASK (PARAKEET_ORIGIN_CAP - 1)
 
 typedef struct {
   uint64_t key;
@@ -415,6 +420,8 @@ typedef struct {
   CUstream capture_stream;
   uint64_t generation;
   parakeet_bucket buckets[PARAKEET_NUM_BUCKETS];
+  CUdeviceptr origin_dptr[PARAKEET_ORIGIN_CAP];
+  uint64_t origin_tag[PARAKEET_ORIGIN_CAP];
   void* blas_handle;
   void* lt_handle;
   CUdeviceptr lt_workspace;
@@ -684,7 +691,8 @@ static void parakeet_pool_destroy(void* ptr) {
     if (pool->sk_ws_dptr) g_drv.mem_free(pool->sk_ws_dptr);
     for (int b = 0; b < PARAKEET_NUM_BUCKETS; ++b) {
       for (int i = 0; i < pool->buckets[b].count; ++i) {
-        g_drv.mem_free(pool->buckets[b].ptrs[i]);
+        int idx = (pool->buckets[b].head + i) & (PARAKEET_BUCKET_CAP - 1);
+        g_drv.mem_free(pool->buckets[b].ptrs[idx]);
       }
     }
     if (pool->ctx && g_drv.ctx_pop) {
@@ -770,9 +778,11 @@ static int64_t parakeet_pool_drain_buckets(parakeet_pool* pool) {
   for (int b = 0; b < PARAKEET_NUM_BUCKETS; ++b) {
     int64_t bcap = parakeet_bucket_cap(b);
     for (int i = 0; i < pool->buckets[b].count; ++i) {
-      g_drv.mem_free(pool->buckets[b].ptrs[i]);
+      int idx = (pool->buckets[b].head + i) & (PARAKEET_BUCKET_CAP - 1);
+      g_drv.mem_free(pool->buckets[b].ptrs[idx]);
       freed += bcap;
     }
+    pool->buckets[b].head = 0;
     pool->buckets[b].count = 0;
   }
   return freed;
@@ -813,7 +823,33 @@ static int64_t parakeet_pool_release_arena_and_ws(parakeet_pool* pool, int inclu
   return freed;
 }
 
-static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64_t* out_cap) {
+static inline void parakeet_pool_record_origin(parakeet_pool* pool, CUdeviceptr dptr, uint64_t tag) {
+  if (!pool || !dptr || !tag) return;
+  uint32_t h = (uint32_t)(((uint64_t)dptr >> 8) ^ ((uint64_t)dptr >> 20)) & PARAKEET_ORIGIN_MASK;
+  for (int probe = 0; probe < 8; ++probe) {
+    uint32_t idx = (h + (uint32_t)probe) & PARAKEET_ORIGIN_MASK;
+    if (pool->origin_dptr[idx] == dptr || pool->origin_dptr[idx] == 0) {
+      pool->origin_dptr[idx] = dptr;
+      pool->origin_tag[idx] = tag;
+      return;
+    }
+  }
+  pool->origin_dptr[h] = dptr;
+  pool->origin_tag[h] = tag;
+}
+
+static inline uint64_t parakeet_pool_lookup_origin(const parakeet_pool* pool, CUdeviceptr dptr) {
+  if (!pool || !dptr) return 0;
+  uint32_t h = (uint32_t)(((uint64_t)dptr >> 8) ^ ((uint64_t)dptr >> 20)) & PARAKEET_ORIGIN_MASK;
+  for (int probe = 0; probe < 8; ++probe) {
+    uint32_t idx = (h + (uint32_t)probe) & PARAKEET_ORIGIN_MASK;
+    if (pool->origin_dptr[idx] == dptr) return pool->origin_tag[idx];
+    if (pool->origin_dptr[idx] == 0) return 0;
+  }
+  return 0;
+}
+
+static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64_t* out_cap, uint64_t want_tag) {
   if (rt->exact_alloc) {
     int64_t req = nbytes > 0 ? nbytes : 16;
     CUdeviceptr dptr = 0;
@@ -841,7 +877,29 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
   int b = parakeet_bucket_idx(nbytes, &cap);
   if (rt->pool && b >= 0 && rt->pool->buckets[b].count > 0) {
     *out_cap = cap;
-    return rt->pool->buckets[b].ptrs[--rt->pool->buckets[b].count];
+    parakeet_bucket* bk = &rt->pool->buckets[b];
+    if (want_tag) {
+      for (int i = 0; i < bk->count; ++i) {
+        int idx = (bk->head + i) & (PARAKEET_BUCKET_CAP - 1);
+        if (bk->tags[idx] == want_tag) {
+          CUdeviceptr dptr = bk->ptrs[idx];
+          if (i == 0) {
+            bk->head = (bk->head + 1) & (PARAKEET_BUCKET_CAP - 1);
+          } else {
+            int last = (bk->head + bk->count - 1) & (PARAKEET_BUCKET_CAP - 1);
+            bk->ptrs[idx] = bk->ptrs[last];
+            bk->tags[idx] = bk->tags[last];
+          }
+          bk->count--;
+          return dptr;
+        }
+      }
+    }
+    CUdeviceptr dptr = bk->ptrs[bk->head];
+    bk->head = (bk->head + 1) & (PARAKEET_BUCKET_CAP - 1);
+    bk->count--;
+    if (want_tag) parakeet_pool_record_origin(rt->pool, dptr, want_tag);
+    return dptr;
   }
   if (b < 0) cap = nbytes;
   CUdeviceptr dptr = 0;
@@ -856,6 +914,7 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
         rt->pool->eviction_count++;
         if (g_drv.mem_alloc(&dptr, (size_t)cap) == 0) {
           *out_cap = cap;
+          if (want_tag) parakeet_pool_record_origin(rt->pool, dptr, want_tag);
           return dptr;
         }
       }
@@ -863,6 +922,7 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
     return 0;
   }
   *out_cap = cap;
+  if (want_tag && rt->pool) parakeet_pool_record_origin(rt->pool, dptr, want_tag);
   return dptr;
 }
 
@@ -879,7 +939,11 @@ static void parakeet_pool_free(parakeet_pool* pool, CUdeviceptr dptr, int64_t ca
   int64_t want = cap;
   int b = parakeet_bucket_idx(cap, &want);
   if (pool && b >= 0 && want == cap && pool->buckets[b].count < PARAKEET_BUCKET_CAP) {
-    pool->buckets[b].ptrs[pool->buckets[b].count++] = dptr;
+    parakeet_bucket* bk = &pool->buckets[b];
+    int tail = (bk->head + bk->count) & (PARAKEET_BUCKET_CAP - 1);
+    bk->ptrs[tail] = dptr;
+    bk->tags[tail] = parakeet_pool_lookup_origin(pool, dptr);
+    bk->count++;
     return;
   }
   g_drv.mem_free(dptr);
@@ -2327,9 +2391,20 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_child_graph_custom(
   pthread_mutex_lock(&g_init_mu);
   if (pool_key_ok) {
     parakeet_pool* pool = pthread_getspecific(pool_key);
-    if (pool && pool->capture_stream) {
-      if (g_drv.stream_destroy) g_drv.stream_destroy(pool->capture_stream);
-      pool->capture_stream = NULL;
+    if (pool) {
+      if (pool->capture_stream) {
+        if (g_drv.stream_destroy) g_drv.stream_destroy(pool->capture_stream);
+        pool->capture_stream = NULL;
+      }
+      if (!s_create) {
+        parakeet_pool_invalidate_graphs(pool);
+        parakeet_pool_drain_buckets(pool);
+        if (pool->lt_workspace && g_drv.mem_free) {
+          g_drv.mem_free(pool->lt_workspace);
+          pool->lt_workspace = 0;
+        }
+        parakeet_pool_release_arena_and_ws(pool, 1);
+      }
     }
   }
   g_drv.stream_create = (parakeet_fn_cuStreamCreate)s_create;
@@ -3235,7 +3310,14 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
           rt->arena_plan->state = 0;
           if (rt->gmode != 0) parakeet_cu_abort_graph(rt);
         }
-        dptr = parakeet_pool_alloc(rt, sizes[i], &cap);
+        uint64_t want_tag = 0;
+        if (rt->call_key) {
+          uint64_t site_id = (dev_slot >= 0)
+            ? (uint64_t)(dev_slot + 1)
+            : ((UINT64_C(1) << 32) | ((uint64_t)rt->op_idx << 8) | (uint64_t)i);
+          want_tag = (rt->call_key ^ (site_id * UINT64_C(0x9e3779b97f4a7c15))) | UINT64_C(1);
+        }
+        dptr = parakeet_pool_alloc(rt, sizes[i], &cap, want_tag);
         if (!dptr) {
           return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 6, 0);
         }
