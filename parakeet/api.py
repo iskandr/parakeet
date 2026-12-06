@@ -6,6 +6,7 @@ import builtins
 import ctypes
 import functools
 import inspect
+import keyword
 import linecache
 import os
 import struct
@@ -14,7 +15,6 @@ import threading
 import time
 import types as pytypes
 import warnings
-import weakref
 from typing import Any
 
 import numpy as np
@@ -37,6 +37,7 @@ _I63 = 2**63
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 _UNBOUND = object()
 _TORCH_STREAM_FNS: tuple | None = None
+_CUDA_AUTO_FNS: tuple | None = None
 
 _IMMUTABLE_EXACT_TYPES = frozenset(
   (
@@ -72,6 +73,8 @@ def _is_immutable_implicit(obj, depth: int = 0) -> bool:
     return True
   if isinstance(obj, jit):
     return obj.__parakeet_fn__.__closure__ is None
+  if t.__name__ == "Gradient" and t.__module__ == "parakeet.lib.adverbs" and depth < 4:
+    return _is_immutable_implicit(obj.fn, depth + 1) and _is_immutable_implicit(obj.argnum, depth + 1)
   if t is tuple and depth < 4:
     return all(_is_immutable_implicit(x, depth + 1) for x in obj)
   return False
@@ -123,18 +126,21 @@ def _next_rng_key() -> int:
 class _Memory:
   """Exposes native memory to NumPy and keeps its owner alive."""
 
-  __slots__ = ("__array_interface__", "keep", "__weakref__")
+  __slots__ = ("__array_interface__", "keep", "_decref", "_ref", "__weakref__")
 
-  def __init__(self, interface: dict, keep: Any):
+  def __init__(self, interface: dict, keep: Any, decref: Any = None, ref: int = 0):
     self.__array_interface__ = interface
     self.keep = keep
+    self._decref = decref
+    self._ref = ref
 
-
-def _safe_decref(decref, ptr: int) -> None:
-  try:
-    decref(ptr)
-  except Exception:  # noqa: BLE001 - interpreter shutdown
-    pass
+  def __del__(self) -> None:
+    d = self._decref
+    if d is not None:
+      try:
+        d(self._ref)
+      except Exception:  # noqa: BLE001 - interpreter shutdown
+        pass
 
 
 _PY_EXC = {
@@ -202,6 +208,9 @@ class Specialization:
     self._io_type = ctypes.c_int64 * module.n_io
     self._fo_type = ctypes.c_double * module.n_fo
     self._eo_type = ctypes.c_int64 * 5
+    self._fast_args_fn = None
+    self._fast_decode_fn = None
+    self._fast_decode_compiled = False
     self.alias_sensitive = False
     self.torch_cuda = False
     self._algebra_source = None
@@ -358,8 +367,119 @@ class Specialization:
       keep_on_device,
     )
 
+  def _compile_fast_arguments(self):
+    """Compile a flat straight-line ``_arguments(leaves)`` marshaler for ``self.plan``."""
+    ia_off = len(self.backend.header())
+    fa_off = 0
+    ns: dict[str, Any] = {
+      "_DeviceArray": DeviceArray,
+      "_dev": self.backend._device,
+      "_header": self.backend.header,
+      "_byte_bounds": _byte_bounds,
+      "_I63": _I63,
+      "_U64": _U64,
+      "_ValueError": ValueError,
+      "_type": type,
+      "_int": int,
+      "_float": float,
+    }
+    lines: list[str] = [
+      "def _fast_args(leaves):",
+      "  hdr = _header()",
+      "  ia = _ia_type()",
+      "  fa = _fa_type()",
+    ]
+    for hi in range(ia_off):
+      lines.append(f"  ia[{hi}] = hdr[{hi}]")
+    lines.append("  pinned = []")
+    lines.append("  keep_on_device = False")
+    n_leaves = len(self.plan)
+    if n_leaves == 1:
+      lines.append("  (lv0,) = leaves")
+    elif n_leaves > 1:
+      lines.append(f"  ({', '.join(f'lv{k}' for k in range(n_leaves))},) = leaves")
+    arr_names: list[str] = []
+    da_names: list[str] = []
+    for k, entry in enumerate(self.plan):
+      lv = f"lv{k}"
+      if entry[0] == "s":
+        kind = entry[1].kind
+        if kind == "f":
+          lines.append(f"  fa[{fa_off}] = _float({lv})")
+          fa_off += 1
+        elif kind == "b":
+          lines.append(f"  ia[{ia_off}] = 1 if {lv} else 0")
+          ia_off += 1
+        else:
+          lines.append(f"  _iv = _int({lv})")
+          lines.append(f"  ia[{ia_off}] = _iv - _U64 if _iv >= _I63 else _iv")
+          ia_off += 1
+      else:
+        _, elt, rank, stride_axes, param = entry
+        an = f"a{k}"
+        dn = f"d{k}"
+        arr_names.append(an)
+        da_names.append(dn)
+        writes_lit = "True" if param.writes else "False"
+        lines.append(f"  if _type({lv}) is _DeviceArray:")
+        lines.append(f"    if _dev is not None and {lv}._device is _dev:")
+        lines.append(f"      {dn} = {lv}")
+        lines.append("      keep_on_device = True")
+        lines.append(f"      pinned.append(({lv}, {writes_lit}))")
+        lines.append(f"      {an} = {lv}._host")
+        lines.append(f"      _ptr = {lv}._addr")
+        lines.append(f"      _nb = {lv}._nbytes")
+        lines.append("    else:")
+        lines.append(f"      {dn} = None")
+        lines.append(f"      {an} = {lv}.sync_host()")
+        lines.append(f"      _ptr = {an}.ctypes.data")
+        lines.append(f"      _nb = {an}.nbytes")
+        lines.append("  else:")
+        lines.append(f"    {dn} = None")
+        lines.append(f"    {an} = {lv}")
+        lines.append(f"    _ptr = {an}.ctypes.data")
+        lines.append(f"    _nb = {an}.nbytes")
+        if param.writes:
+          lines.append(f"  if not {an}.flags.writeable:")
+          lines.append("    raise _ValueError('assignment destination is read-only')")
+        if stride_axes is None:
+          lines.append(f"  ia[{ia_off}] = _ptr")
+          lines.append(f"  ia[{ia_off + 1}] = _nb")
+          lines.append(f"  ia[{ia_off + 2}] = 0")
+          if rank > 0:
+            lines.append(f"  _sh = {an}.shape")
+            for ax in range(rank):
+              lines.append(f"  ia[{ia_off + 3 + ax}] = _sh[{ax}]")
+          ia_off += 3 + rank
+        else:
+          itemsize = elt.itemsize
+          lines.append(f"  if {dn} is not None and getattr({dn}, '__parakeet_cuda_buffer__', False):")
+          lines.append(f"    _lo = _ptr; _hi = _ptr + {dn}._nbytes")
+          lines.append("  else:")
+          lines.append(f"    _lo, _hi = _byte_bounds({an})")
+          lines.append(f"  ia[{ia_off}] = _lo")
+          lines.append(f"  ia[{ia_off + 1}] = _hi - _lo")
+          lines.append(f"  ia[{ia_off + 2}] = (_ptr - _lo) // {itemsize}")
+          if rank > 0:
+            lines.append(f"  _sh = {an}.shape")
+            for ax in range(rank):
+              lines.append(f"  ia[{ia_off + 3 + ax}] = _sh[{ax}]")
+          lines.append(f"  _st = {an}.strides")
+          for si, ax in enumerate(stride_axes):
+            lines.append(f"  ia[{ia_off + 3 + rank + si}] = _st[{ax}] // {itemsize}")
+          ia_off += 3 + rank + len(stride_axes)
+    lines.append(f"  return ia, fa, [{', '.join(arr_names)}], [{', '.join(da_names)}], pinned, keep_on_device")
+    ns["_ia_type"] = ctypes.c_int64 * ia_off
+    ns["_fa_type"] = ctypes.c_double * (fa_off or 1)
+    exec("\n".join(lines), ns)  # noqa: S102
+    return ns["_fast_args"]
+
   def _run(self, leaves):
-    return self._invoke(*self._arguments(leaves))
+    fn = self._fast_args_fn
+    if fn is None:
+      fn = self._compile_fast_arguments()
+      self._fast_args_fn = fn
+    return self._invoke(*fn(leaves))
 
   def _invoke(self, *prepared):
     if self.torch_cuda:
@@ -399,13 +519,21 @@ class Specialization:
       ctrl_scalars = ()
     token = backend.begin_call(self, arrays, pinned, ctrl_scalars)
     decoded = None
+    fast_dec = self._fast_decode_fn
+    if not self._fast_decode_compiled:
+      fast_dec = self._compile_fast_decode()
+      self._fast_decode_fn = fast_dec
+      self._fast_decode_compiled = True
     try:
       status = mod.entry(ia_c, fa_c, io, fo, eo)
       if status == 0 and keep_on_device and dev is not None and token is not None and token.pending is None:
         # Promote GPU-resident outputs to DeviceArray BEFORE end_call flushes the device cache
-        decoded = self._decode(
-          self.result_spec, iter(mod.results_plan), io, fo, arrays, promote_dev=dev, input_das=input_das
-        )
+        if fast_dec is not None:
+          decoded = fast_dec(io, fo, arrays, dev, input_das)
+        else:
+          decoded = self._decode(
+            self.result_spec, iter(mod.results_plan), io, fo, arrays, promote_dev=dev, input_das=input_das
+          )
     finally:
       pending = backend.end_call(token)
     if pending is not None:
@@ -414,6 +542,8 @@ class Specialization:
       raise self._error(eo)
     if decoded is not None:
       return decoded
+    if fast_dec is not None:
+      return fast_dec(io, fo, arrays, None, None)
     results = iter(mod.results_plan)
     return self._decode(self.result_spec, results, io, fo, arrays)
 
@@ -425,6 +555,131 @@ class Specialization:
     from .backends.device import make_runtime_error
 
     return make_runtime_error(self.module.errors[eid], [eo[i] for i in range(1, 5)])
+
+  def _compile_fast_decode(self):
+    """Compile a flat straight-line output decoder for ``self.result_spec``."""
+    import types as pytypes
+
+    from .syntax.records import Record
+
+    results_iter = iter(self.module.results_plan)
+    ns: dict[str, Any] = {
+      "_decode_arr": _decode_array_leaf,
+      "_scalar": _scalar,
+      "_decref": self.module.decref,
+      "_obj_new": object.__new__,
+      "_obj_setattr": object.__setattr__,
+      "_tup_new": tuple.__new__,
+      "_SN": pytypes.SimpleNamespace,
+    }
+    lines: list[str] = ["def _fast_decode(io, fo, arrays, promote_dev, input_das):"]
+    counter = [0]
+
+    def fresh(prefix: str) -> str:
+      counter[0] += 1
+      return f"{prefix}{counter[0]}"
+
+    def emit(spec) -> str | None:
+      tag = spec[0]
+      if tag == "s":
+        _, t, pos = next(results_iter)
+        v = fresh("s")
+        if t.weak:
+          if t.kind == "b":
+            lines.append(f"  {v} = bool(io[{pos}])")
+          elif t.kind == "f":
+            lines.append(f"  {v} = float(fo[{pos}])")
+          else:
+            lines.append(f"  {v} = int(io[{pos}])")
+        else:
+          tn = fresh("_t")
+          ns[tn] = t
+          arr_s = "fo" if t.kind == "f" else "io"
+          lines.append(f"  {v} = _scalar({tn}, {arr_s}[{pos}])")
+        return v
+      if tag == "a":
+        _, elt, rank, pos = next(results_iter)
+        v = fresh("a")
+        dtn = fresh("_dt")
+        ns[dtn] = elt.dtype
+        isz = elt.itemsize
+        tstr = elt.dtype.str
+        if rank == 0:
+          sh_s = "()"
+          st_s = "()"
+        elif rank == 1:
+          sh_s = f"(io[{pos + 4}],)"
+          st_s = f"(io[{pos + 5}] * {isz},)"
+        else:
+          sh_s = f"({', '.join(f'io[{pos + 4 + i}]' for i in range(rank))})"
+          st_s = f"({', '.join(f'io[{pos + 4 + rank + i}] * {isz}' for i in range(rank))})"
+        lines.append(
+          f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref)"
+        )
+        return v
+      if tag == "n":
+        return "None"
+      if tag == "static":
+        vn = fresh("_st")
+        ns[vn] = spec[1]
+        return vn
+      if tag == "t":
+        items = [emit(sub) for sub in spec[1:]]
+        if any(x is None for x in items):
+          return None
+        v = fresh("t")
+        if len(items) == 1:
+          lines.append(f"  {v} = ({items[0]},)")
+        else:
+          lines.append(f"  {v} = ({', '.join(items)})")
+        return v
+      if tag == "rec":
+        rec = spec[1]
+        if type(rec) is not Record:
+          return None
+        sub = spec[2]
+        if sub[0] != "t" or len(sub) - 1 != len(rec.names):
+          return None
+        vals = [emit(s) for s in sub[1:]]
+        if any(x is None for x in vals):
+          return None
+        v = fresh("r")
+        cls = rec.cls
+        unwrap = getattr(cls, "__parakeet_result__", None)
+        if cls is dict:
+          pairs = ", ".join(f"{name!r}: {val}" for name, val in zip(rec.names, vals, strict=True))
+          lines.append(f"  {v} = {{{pairs}}}")
+        elif cls is pytypes.SimpleNamespace:
+          if all(name.isidentifier() and not keyword.iskeyword(name) for name in rec.names):
+            pairs = ", ".join(f"{name}={val}" for name, val in zip(rec.names, vals, strict=True))
+            lines.append(f"  {v} = _SN({pairs})")
+          else:
+            pairs = ", ".join(f"{name!r}: {val}" for name, val in zip(rec.names, vals, strict=True))
+            lines.append(f"  {v} = _SN(**{{{pairs}}})")
+        elif issubclass(cls, tuple):
+          cn = fresh("_c")
+          ns[cn] = cls
+          tup_s = f"({vals[0]},)" if len(vals) == 1 else f"({', '.join(vals)})"
+          lines.append(f"  {v} = _tup_new({cn}, {tup_s})")
+        else:
+          cn = fresh("_c")
+          ns[cn] = cls
+          lines.append(f"  {v} = _obj_new({cn})")
+          for name, val in zip(rec.names, vals, strict=True):
+            lines.append(f"  _obj_setattr({v}, {name!r}, {val})")
+        if unwrap is not None:
+          un = fresh("_u")
+          ns[un] = unwrap
+          lines.append(f"  {v} = {un}({v})")
+        return v
+      return None
+
+    root = emit(self.result_spec)
+    if root is None:
+      return None
+    lines.append(f"  return {root}")
+    exec("\n".join(lines), ns)  # noqa: S102
+    return ns["_fast_decode"]
 
   def _decode(self, spec, results, io, fo, arrays, promote_dev=None, input_das=None):
     tag = spec[0]
@@ -453,16 +708,17 @@ class Specialization:
       mem = _Memory(
         {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": elt.dtype.str, "version": 3},
         keep,
+        self.module.decref if kind == 0 else None,
+        ref,
       )
-      if kind == 0:
-        weakref.finalize(mem, _safe_decref, self.module.decref, ref)
       arr = np.asarray(mem)
       if arr.dtype != elt.dtype:
         arr = arr.view(elt.dtype)
       if promote_dev is not None:
         if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
           return input_das[ref].view(arr)
-        return promote_dev.promote(arr)
+        pfast = getattr(promote_dev, "_promote_fast", None)
+        return pfast(arr, addr) if pfast is not None else promote_dev.promote(arr)
       return arr
     if tag == "byte_rows":
       ids, arena, offsets = (
@@ -487,6 +743,42 @@ class Specialization:
       parts = [io[next(results)[2]] for _ in range(3)]
       return range(*parts)
     raise InternalError(f"unknown result spec {spec!r}")
+
+
+def _decode_array_leaf(
+  dtype, typestr, itemsize, shape, strides, kind, ref, data, offset, arrays, promote_dev, input_das, decref
+):
+  addr = data + offset * itemsize
+  readonly = False
+  if kind == 1:
+    keep = arrays[ref]
+    if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
+      if promote_dev is not None and input_das is not None and input_das[ref] is not None:
+        return input_das[ref]
+      return keep
+    if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
+      return input_das[ref].view_meta(addr, shape, strides, dtype)
+    readonly = not keep.flags.writeable
+    mem = _Memory(
+      {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
+      keep,
+    )
+  else:
+    mem = _Memory(
+      {"data": (addr, False), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
+      None,
+      decref,
+      ref,
+    )
+  arr = np.asarray(mem)
+  if arr.dtype != dtype:
+    arr = arr.view(dtype)
+  if promote_dev is not None:
+    if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
+      return input_das[ref].view(arr)
+    pfast = getattr(promote_dev, "_promote_fast", None)
+    return pfast(arr, addr) if pfast is not None else promote_dev.promote(arr)
+  return arr
 
 
 def _scalar(t: ScalarType, raw):
@@ -851,8 +1143,16 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
   def _bind(self, args: tuple, kwargs: dict) -> tuple[tuple[str, ...], list]:
     names = self._names
-    if names is not None and not kwargs and len(args) == len(names):
-      return names, list(args)
+    if names is not None and not kwargs:
+      n_names = len(names)
+      n_args = len(args)
+      if n_args == n_names:
+        return names, list(args)
+      defs = self.fn.__defaults__
+      if defs is not None:
+        n_req = n_names - len(defs)
+        if n_req <= n_args < n_names:
+          return names, [*args, *defs[n_args - n_req :]]
     vnames = self._varargs_names
     if vnames is not None and not kwargs and len(args) >= self._varargs_n:
       n = self._varargs_n
@@ -895,111 +1195,14 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   # ---- calling -------------------------------------------------------------------
 
   def _check_mru(self, mru: tuple, args: tuple, backend_name: str | None) -> tuple | None:
-    (
-      cfg_gen,
-      eff_backend_name,
-      table,
-      spec,
-      arg_checks,
-      closure_checks,
-      implicit_checks,
-      arg_pass_mask,
-      tail_passed,
-      all_leaves_tail,
-      check_alias,
-      disjoint_req,
-      order_guards,
-    ) = mru
+    cfg_gen, eff_backend_name, table, check_fn, _auto_slot = mru
     if config.__dict__.get("_gen", 0) != cfg_gen:
       return None
     if (backend_name or self.backend or config.backend) != eff_backend_name:
       return None
     if _tables.get(self._code) is not table:
       return None
-    if len(args) != len(arg_checks):
-      return None
-    for arg, chk in zip(args, arg_checks):
-      (
-        is_array,
-        is_da,
-        exp_type,
-        exp_dtype,
-        layout_kind,
-        exp_ndim,
-        exp_unit_dims,
-        static_dims,
-        dguards,
-        static_val,
-      ) = chk
-      if type(arg) is not exp_type:
-        return None
-      if is_array:
-        arr = arg._host if is_da else arg
-        if arr.dtype != exp_dtype:
-          return None
-        flags = arr.flags
-        if not is_da and not flags.aligned:
-          return None
-        if layout_kind == 0:
-          if not flags.c_contiguous:
-            return None
-        else:
-          if flags.c_contiguous or not flags.f_contiguous:
-            return None
-          if not is_da:
-            itemsize = exp_dtype.itemsize
-            for s in arr.strides:
-              if s % itemsize:
-                return None
-        shape = arr.shape
-        if len(shape) != exp_ndim:
-          return None
-        if exp_unit_dims is None:
-          if 1 in shape:
-            return None
-        elif tuple(d == 1 for d in shape) != exp_unit_dims:
-          return None
-        if static_dims:
-          for ax, dim_val in static_dims:
-            if shape[ax] != dim_val:
-              return None
-        if dguards:
-          for ax, req in dguards:
-            if not req.matches(int(shape[ax])):
-              return None
-      else:
-        if exp_type is int and not (_INT64_MIN <= arg <= _INT64_MAX):
-          return None
-        if static_val is not _UNBOUND and arg != static_val:
-          return None
-    if closure_checks:
-      for cell, expected in closure_checks:
-        try:
-          val = cell.cell_contents
-        except ValueError:
-          val = _UNBOUND
-        if val is not expected:
-          return None
-    if implicit_checks:
-      try:
-        for getter, expected in implicit_checks:
-          if getter() is not expected:
-            return None
-      except Exception:  # noqa: BLE001
-        return None
-    if check_alias or order_guards:
-      all_leaves = [*args, *all_leaves_tail] if all_leaves_tail else list(args)
-      if check_alias and disjoint_req != _disjoint_arrays(all_leaves):
-        return None
-      if order_guards and any(not g.matches(all_leaves) for g in order_guards):
-        return None
-    if arg_pass_mask is None:
-      passed = [*args, *tail_passed] if tail_passed else list(args)
-    else:
-      passed = [a for a, keep in zip(args, arg_pass_mask) if keep]
-      if tail_passed:
-        passed.extend(tail_passed)
-    return spec, passed, ()
+    return check_fn(args)
 
   def _install_mru(
     self,
@@ -1012,7 +1215,24 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     passed: list,
     static: frozenset[int],
   ) -> None:
-    if not ((self._names is not None and len(args) == len(self._names)) or self._varargs_n == 0):
+    default_check_val = _UNBOUND
+    if self._names is not None:
+      n_names = len(self._names)
+      n_args = len(args)
+      if n_args == n_names:
+        pass
+      else:
+        defs = self.fn.__defaults__
+        if defs is None:
+          return
+        n_req = n_names - len(defs)
+        if not (n_req <= n_args < n_names):
+          return
+        used_defs = defs[n_args - n_req :]
+        if not all(_is_immutable_implicit(d) for d in used_defs):
+          return
+        default_check_val = defs
+    elif self._varargs_n != 0:
       return
     cells = self._closure_cells
     if cells is None:
@@ -1028,59 +1248,328 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       if fast is None:
         return
       implicit_checks_list.append((imp.getter, fast[0]))
-    if any(leaf_idx >= len(args) for leaf_idx, _, _ in spec.dim_guards):
-      return
-    arg_checks = []
-    pass_flags = []
-    has_dropped_scalar = False
-    for i, arg in enumerate(args):
-      t = type(arg)
+
+    from .frontend.signature import StaticInt
+    from .syntax.records import Record, _class_slot_names, record_type
+
+    rel_scalars: frozenset[int] | None = frozenset()
+    if eff_backend_name in ("cuda", "gpu"):
+      from .transforms.memory_budget import _alloc_relevant_scalar_indices
+
+      rel_scalars = _alloc_relevant_scalar_indices(spec)
+
+    # Compile a flat straight-line PyTree flattener + guard validator closure.
+    ns: dict[str, Any] = {
+      "_spec": spec,
+      "_type": type,
+      "_len": len,
+      "_list": list,
+      "_tuple": tuple,
+      "_int": int,
+      "_UNBOUND": _UNBOUND,
+      "_INT64_MIN": _INT64_MIN,
+      "_INT64_MAX": _INT64_MAX,
+      "_StaticInt": StaticInt,
+      "_disjoint_arrays": _disjoint_arrays,
+    }
+    body: list[str] = [
+      f"  if _len(args) != {len(args)}:",
+      "    return None",
+      "  _same = True",
+    ]
+    if default_check_val is not _UNBOUND:
+      ns["_fn_obj"] = self.fn
+      ns["_exp_defs"] = default_check_val
+      body.append("  if _fn_obj.__defaults__ is not _exp_defs: return None")
+    if len(args) == 1:
+      body.append("  (a0,) = args")
+    elif len(args) > 1:
+      body.append(f"  ({', '.join(f'a{i}' for i in range(len(args)))},) = args")
+
+    counter = [0]
+    leaf_idx = [0]
+    passed_idx = [0]
+    all_leaf_vars: list[str] = []
+    passed_leaf_vars: list[str] = []
+    needs_keyerror_guard = [False]
+    dim_guards_by_leaf: dict[int, list[tuple[int, Any]]] = {}
+    for li, ax, req in spec.dim_guards:
+      dim_guards_by_leaf.setdefault(li, []).append((ax, req))
+
+    def fresh(prefix: str) -> str:
+      counter[0] += 1
+      return f"{prefix}{counter[0]}"
+
+    def emit_node(expr: str, val) -> bool:
+      t = type(val)
       if t is np.ndarray or getattr(t, "__parakeet_device_array__", False):
+        li = leaf_idx[0]
+        leaf_idx[0] += 1
+        pi = passed_idx[0]
+        passed_idx[0] += 1
         is_da = t is not np.ndarray
-        arr = arg._host if is_da else arg
+        arr = val._host if is_da else val
         dt = arr.dtype
         if dt not in sig._DTYPE_TO_ELT:
-          return
+          return False
         flags = arr.flags
         if not is_da and not flags.aligned:
-          return
+          return False
         if flags.c_contiguous:
           layout_kind = 0
         elif flags.f_contiguous:
           layout_kind = 1
         else:
-          return
+          return False
         shape = arr.shape
         ndim = len(shape)
         unit_dims = None if (1 not in shape) else tuple(d == 1 for d in shape)
-        static_dims = tuple((ax, shape[ax]) for ax in range(ndim) if (i, ax) in static)
-        dguards = tuple((ax, req) for leaf_idx, ax, req in spec.dim_guards if leaf_idx == i)
-        arg_checks.append((True, is_da, t, dt, layout_kind, ndim, unit_dims, static_dims, dguards, _UNBOUND))
-        pass_flags.append(True)
-      elif t in (int, float, bool):
-        is_static = i in static
-        arg_checks.append((False, False, t, None, 0, 0, None, (), (), arg if is_static else _UNBOUND))
-        pass_flags.append(not is_static)
+        static_dims = tuple((ax, shape[ax]) for ax in range(ndim) if (li, ax) in static)
+        dguards = tuple(dim_guards_by_leaf.get(li, ()))
+
+        tn = fresh("_t")
+        dtn = fresh("_dt")
+        shn = fresh("_sh")
+        ns[tn] = t
+        ns[dtn] = dt
+        ns[shn] = shape
+        body.append(f"  if _type({expr}) is not {tn}: return None")
+        if is_da:
+          hvar = fresh("h")
+          body.append(f"  {hvar} = {expr}._host")
+          dev_n = fresh("_dv")
+          ns[dev_n] = val._device
+          exp_on_dev = bool(val.on_device)
+          if exp_on_dev:
+            body.append(f"  if {expr}._device is not {dev_n} or not {expr}.on_device: _same = False")
+          else:
+            body.append(f"  if {expr}._device is not {dev_n} or {expr}.on_device: _same = False")
+        else:
+          hvar = expr
+        body.append(f"  if {hvar}.dtype != {dtn}: return None")
+        if layout_kind == 0:
+          if is_da:
+            body.append(f"  if not {hvar}.flags.c_contiguous: return None")
+          else:
+            body.append(f"  _fl = {hvar}.flags")
+            body.append("  if not _fl.aligned or not _fl.c_contiguous: return None")
+        else:
+          body.append(f"  _fl = {hvar}.flags")
+          if is_da:
+            body.append("  if _fl.c_contiguous or not _fl.f_contiguous: return None")
+          else:
+            body.append("  if not _fl.aligned or _fl.c_contiguous or not _fl.f_contiguous: return None")
+            isz = dt.itemsize
+            body.append(f"  for _st in {hvar}.strides:")
+            body.append(f"    if _st % {isz}: return None")
+        # Fast exact-shape check: skips ndim, unit_dims, static_dims, and dim_guards on steady-state shape!
+        body.append(f"  _cur_sh = {hvar}.shape")
+        body.append(f"  if _cur_sh != {shn}:")
+        body.append("    _same = False")
+        body.append(f"    if _len(_cur_sh) != {ndim}: return None")
+        if unit_dims is None:
+          body.append("    if 1 in _cur_sh: return None")
+        else:
+          udn = fresh("_ud")
+          ns[udn] = unit_dims
+          body.append(f"    if _tuple(_d == 1 for _d in _cur_sh) != {udn}: return None")
+        for ax, dim_val in static_dims:
+          body.append(f"    if _cur_sh[{ax}] != {dim_val}: return None")
+        for ax, req in dguards:
+          rn = fresh("_dg")
+          ns[rn] = req
+          body.append(f"    if not {rn}.matches(_int(_cur_sh[{ax}])): return None")
+        all_leaf_vars.append(expr)
+        passed_leaf_vars.append(expr)
+        _ = pi
+        return True
+
+      if t in (int, float, bool) or isinstance(val, np.generic):
+        if isinstance(val, np.generic) and val.dtype not in sig._DTYPE_TO_ELT:
+          return False
+        li = leaf_idx[0]
+        leaf_idx[0] += 1
+        is_static = li in static
+        tn = fresh("_t")
+        ns[tn] = t
+        body.append(f"  if _type({expr}) is not {tn}: return None")
+        if t is int:
+          body.append(f"  if not (_INT64_MIN <= {expr} <= _INT64_MAX): return None")
         if is_static:
-          has_dropped_scalar = True
-      else:
+          svn = fresh("_sv")
+          ns[svn] = val
+          body.append(f"  if {expr} != {svn}: return None")
+        else:
+          pi = passed_idx[0]
+          passed_idx[0] += 1
+          is_int_or_bool = t in (int, bool) or isinstance(val, (np.integer, np.bool_))
+          if (rel_scalars is None and is_int_or_bool) or (rel_scalars is not None and pi in rel_scalars):
+            arn = fresh("_ar")
+            ns[arn] = val
+            body.append(f"  if {expr} != {arn}: _same = False")
+          passed_leaf_vars.append(expr)
+        all_leaf_vars.append(expr)
+        return True
+
+      if val is None:
+        body.append(f"  if {expr} is not None: return None")
+        return True
+
+      if t is str:
+        sn = fresh("_str")
+        ns[sn] = val
+        body.append(f"  if _type({expr}) is not str or {expr} != {sn}: return None")
+        return True
+
+      if t is StaticInt:
+        body.append(f"  if _type({expr}) is not _StaticInt or {expr} != {int(val)}: return None")
+        return True
+
+      if t is tuple:
+        k = len(val)
+        body.append(f"  if _type({expr}) is not tuple or _len({expr}) != {k}: return None")
+        if k > 0:
+          subs = [fresh("v") for _ in range(k)]
+          if k == 1:
+            body.append(f"  ({subs[0]},) = {expr}")
+          else:
+            body.append(f"  ({', '.join(subs)},) = {expr}")
+          for sv, item in zip(subs, val, strict=True):
+            if not emit_node(sv, item):
+              return False
+        return True
+
+      rec = record_type(val)
+      if rec is not None and type(rec) is Record:
+        cls = rec.cls
+        names = rec.names
+        k = len(names)
+        if cls is dict:
+          dkn = fresh("_dk")
+          ns[dkn] = list(names)
+          body.append(f"  if _type({expr}) is not dict or _len({expr}) != {k} or _list({expr}) != {dkn}: return None")
+          for name in names:
+            sv = fresh("v")
+            body.append(f"  {sv} = {expr}[{name!r}]")
+            if not emit_node(sv, val[name]):
+              return False
+          return True
+        cn = fresh("_cls")
+        ns[cn] = cls
+        body.append(f"  if _type({expr}) is not {cn}: return None")
+        if issubclass(cls, tuple):
+          if k > 0:
+            subs = [fresh("v") for _ in range(k)]
+            if k == 1:
+              body.append(f"  ({subs[0]},) = {expr}")
+            else:
+              body.append(f"  ({', '.join(subs)},) = {expr}")
+            for sv, item in zip(subs, val, strict=True):
+              if not emit_node(sv, item):
+                return False
+          return True
+        # Dataclass or plain record (including par.nn.Module and SimpleNamespace)
+        from dataclasses import is_dataclass
+
+        is_static_rec = is_dataclass(cls) and (
+          not cls.__module__.startswith("parakeet.")
+          or (cls.__module__ == "parakeet.ragged" and cls.__name__ == "RaggedArray")
+          or (cls.__module__ == "parakeet.index" and cls.__name__ in ("SortedIndex", "FrozenHashTable"))
+          or (cls.__module__ == "parakeet.spatial" and cls.__name__ == "BlockMask")
+          or getattr(cls, "__parakeet_record__", False)
+        )
+        if is_static_rec:
+          for name in names:
+            sv = fresh("v")
+            body.append(f"  {sv} = {expr}.{name}")
+            if not emit_node(sv, getattr(val, name)):
+              return False
+          return True
+        # Plain non-slotted record (e.g. par.nn.Module, SimpleNamespace, user class)
+        if _class_slot_names(cls):
+          return False
+        dv = fresh("_d")
+        body.append(f"  {dv} = {expr}.__dict__")
+        body.append(f"  if _len({dv}) != {k}: return None")
+        needs_keyerror_guard[0] = True
+        for name in names:
+          sv = fresh("v")
+          body.append(f"  {sv} = {dv}[{name!r}]")
+          if not emit_node(sv, val.__dict__[name]):
+            return False
+        return True
+
+      return False
+
+    for i, arg in enumerate(args):
+      if not emit_node(f"a{i}", arg):
         return
-    n_arg_passed = sum(pass_flags) if has_dropped_scalar else len(args)
-    self._mru = (
-      cfg_gen,
-      eff_backend_name,
-      table,
-      spec,
-      tuple(arg_checks),
-      closure_checks,
-      tuple(implicit_checks_list),
-      tuple(pass_flags) if has_dropped_scalar else None,
-      tuple(passed[n_arg_passed:]),
-      tuple(leaves[len(args) :]),
-      spec.alias_sensitive,
-      bool(spec.function.disjoint_params),
-      tuple(spec.function.order_guards),
-    )
+
+    n_arg_leaves = leaf_idx[0]
+    n_arg_passed = passed_idx[0]
+    if any(li >= n_arg_leaves for li, _, _ in spec.dim_guards):
+      return
+    if n_arg_leaves > len(leaves) or n_arg_passed > len(passed):
+      return
+
+    if closure_checks:
+      ns["_closure_checks"] = closure_checks
+      body.append("  for _cell, _exp in _closure_checks:")
+      body.append("    try:")
+      body.append("      _cv = _cell.cell_contents")
+      body.append("    except ValueError:")
+      body.append("      _cv = _UNBOUND")
+      body.append("    if _cv is not _exp: return None")
+
+    if implicit_checks_list:
+      ns["_implicit_checks"] = tuple(implicit_checks_list)
+      body.append("  try:")
+      body.append("    for _getter, _exp in _implicit_checks:")
+      body.append("      if _getter() is not _exp: return None")
+      body.append("  except Exception:")
+      body.append("    return None")
+
+    tail_passed = tuple(passed[n_arg_passed:])
+    all_leaves_tail = tuple(leaves[n_arg_leaves:])
+    check_alias = spec.alias_sensitive
+    order_guards = tuple(spec.function.order_guards)
+    if check_alias or order_guards:
+      ns["_all_tail"] = all_leaves_tail
+      all_expr = f"[{', '.join(all_leaf_vars)}]"
+      if all_leaves_tail:
+        body.append(f"  _all_lv = {all_expr} + _list(_all_tail)")
+      else:
+        body.append(f"  _all_lv = {all_expr}")
+      if check_alias:
+        disjoint_req = bool(spec.function.disjoint_params)
+        body.append(f"  if {disjoint_req!r} != _disjoint_arrays(_all_lv): return None")
+      if order_guards:
+        ns["_order_guards"] = order_guards
+        body.append("  for _og in _order_guards:")
+        body.append("    if not _og.matches(_all_lv): return None")
+
+    passed_expr = f"[{', '.join(passed_leaf_vars)}]"
+    if tail_passed:
+      ns["_tail_passed"] = tail_passed
+      body.append(f"  _out_passed = {passed_expr}")
+      body.append("  _out_passed.extend(_tail_passed)")
+      body.append("  return (_spec, _out_passed, _same)")
+    else:
+      body.append(f"  return (_spec, {passed_expr}, _same)")
+
+    if needs_keyerror_guard[0]:
+      fn_lines = [
+        "def _mru_check(args):",
+        "  try:",
+        *("  " + ln for ln in body),
+        "  except KeyError:",
+        "    return None",
+      ]
+    else:
+      fn_lines = ["def _mru_check(args):", *body]
+    exec("\n".join(fn_lines), ns)  # noqa: S102
+    # auto_slot: [cached_key, cached_peak] populated lazily on first steady-state auto_cuda hit
+    self._mru = (cfg_gen, eff_backend_name, table, ns["_mru_check"], [None, None])
 
   def __call__(self, *args, **kwargs):
     backend_kw = kwargs.pop("_backend", None) if kwargs else None
@@ -1103,22 +1592,44 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           if hit is not None:
             if not auto_cuda:
               return hit[0]._run(hit[1])
-            from .backends.cuda import query_cuda_mem_info_fast
-            from .transforms.memory_budget import (
-              _record_cached_direct_plan,
-              auto_footprint_cache_key,
-              is_streaming_active,
+            global _CUDA_AUTO_FNS
+            auto_fns = _CUDA_AUTO_FNS
+            if auto_fns is None:
+              from .backends.cuda import query_cuda_mem_info_fast
+              from .transforms.memory_budget import (
+                _record_cached_direct_plan,
+                auto_footprint_cache_key,
+                is_streaming_active,
+              )
+
+              auto_fns = _CUDA_AUTO_FNS = (
+                query_cuda_mem_info_fast,
+                _record_cached_direct_plan,
+                auto_footprint_cache_key,
+                is_streaming_active,
+              )
+            query_cuda_mem_info_fast, _record_cached_direct_plan, auto_footprint_cache_key, is_streaming_active = (
+              auto_fns
             )
 
             if is_streaming_active():
               return hit[0]._run(hit[1])
-            peak_cache = getattr(hit[0], "_auto_peak_cache", None)
+            same_shapes = hit[2]
+            auto_slot = mru[4]
             cache_key = None
             cached_peak = None
-            if peak_cache is not None:
-              cache_key = auto_footprint_cache_key(tuple(hit[1]), spec=hit[0])
-              if cache_key is not None:
-                cached_peak = peak_cache.get(cache_key)
+            if same_shapes and auto_slot[1] is not None:
+              cache_key = auto_slot[0]
+              cached_peak = auto_slot[1]
+            else:
+              peak_cache = getattr(hit[0], "_auto_peak_cache", None)
+              if peak_cache is not None:
+                cache_key = auto_footprint_cache_key(tuple(hit[1]), spec=hit[0])
+                if cache_key is not None:
+                  cached_peak = peak_cache.get(cache_key)
+                  if same_shapes and cached_peak is not None:
+                    auto_slot[0] = cache_key
+                    auto_slot[1] = cached_peak
             mem_info = query_cuda_mem_info_fast(cached_peak)
             if mem_info is None:
               return hit[0]._run(hit[1])
@@ -1180,7 +1691,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       if mru is not None:
         hit = self._check_mru(mru, args, backend_name)
         if hit is not None:
-          return hit
+          return hit[0], hit[1], ()
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []
