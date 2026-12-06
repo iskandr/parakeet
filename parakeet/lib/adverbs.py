@@ -883,9 +883,10 @@ def _flatten_emit_leaves(el, v):
   return tree, leaves
 
 
-def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False, emit_cb=None):
+def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False, emit_cb=None, _proven_op=None):
   """Internal implementation of :func:`fold` accepting host IR-builder callbacks."""
   from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
 
   x = el.as_array(_arrayish(el, x))
   if x.rank == 0:
@@ -1070,6 +1071,17 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
     res_flat = [ir.Var("field", v.type.strong) for v in schema_flat]
     carries = [ir.Carry(*parts) for parts in list(zip(res_flat, values, left_flat, right_flat, merged))[1:]]
     empty = ir.ErrorInfo("ValueError", "cannot fold an empty lane without an initial state", el.loc())
+    if _proven_op is not None:
+      is_assoc = True
+      fold_op: str | None = _proven_op
+    else:
+      try:
+        laws = analyze_combiner_ir(combine, left_flat, right_flat, merged)
+        is_assoc = bool(laws) and all(law.associative for law in laws)
+      except Exception:  # noqa: BLE001
+        is_assoc = False
+      fold_op = "structured" if is_assoc else None
+    can_par = bool(is_assoc and parallel)
     reduction = ir.Fold(
       res_flat[0],
       values[0],
@@ -1077,11 +1089,11 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       right_flat[0],
       combine,
       merged[0],
-      op="structured",
+      op=fold_op,
       empty=empty,
       carries=carries,
     )
-    el.emit(ir.IndexReduce((n,), (idx,), body, [reduction], scope, home, parallel, el.loc()))
+    el.emit(ir.IndexReduce((n,), (idx,), body, [reduction], scope, home, can_par, el.loc()))
     results = _unflatten_fold_state(el, schema_tree, res_flat)
     if init is None:
       return results
@@ -2431,7 +2443,7 @@ def topk_fold(el, k, scores, *, axis=-1, largest=True):
 
   # Build top-k directly via _fold_impl (host IR builders, works for 1D and ND, triggers pairwise_fold on 2D!)
   if arr.rank == 1:
-    res = _fold_impl(el, lift, merge, arr, init=init_state, axis=0, indexed=True)
+    res = _fold_impl(el, lift, merge, arr, init=init_state, axis=0, indexed=True, _proven_op="topk")
     # Materialize delayed 1D outputs cleanly
     out_v = el.alloc_array(elt, (Const(k_int, I),), label="topk_v")
     out_i = el.alloc_array(I, (Const(k_int, I),), label="topk_i")
@@ -2451,6 +2463,7 @@ def topk_fold(el, k, scores, *, axis=-1, largest=True):
     axis=ax,
     indexed=True,
     emit_cb=lambda st: st,
+    _proven_op="topk",
   )
   # Move the trailing k-axis back to `ax` if ax != arr.rank - 1
   if ax != arr.rank - 1:

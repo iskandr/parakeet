@@ -226,52 +226,122 @@ def make_online_lse_fold(
   )
 
 
+def _strip_neginf_lse_guards(e: ir.Expr, false_uids: set[int]) -> ir.Expr:
+  """Simplify ``-inf`` NaN-guard selects in finite-domain symbolic equivalence proofs.
+
+  Only simplifies ``select(eq(x, -inf), -inf, alt) -> alt`` (and local boolean variables
+  bound to ``eq(x, -inf)``) so finite symbolic evaluation does not overflow on ``-inf``
+  literals while never masking non-guard branches.
+  """
+  if isinstance(e, ir.Var) and e.uid in false_uids:
+    return ir.Const(False, Bool)
+  if isinstance(e, ir.Prim):
+    if e.op == "eq" and len(e.args) == 2:
+      a, b = e.args
+      if any(
+        isinstance(x, ir.Const) and isinstance(x.value, float) and math.isinf(x.value) and x.value < 0 for x in (a, b)
+      ):
+        return ir.Const(False, Bool)
+    if e.op == "select" and len(e.args) == 3:
+      c = _strip_neginf_lse_guards(e.args[0], false_uids)
+      then_e = e.args[1]
+      if (
+        isinstance(c, ir.Const)
+        and c.value is False
+        and isinstance(then_e, ir.Const)
+        and isinstance(then_e.value, float)
+        and (math.isinf(then_e.value) and then_e.value < 0 or then_e.value == 0.0)
+      ):
+        return _strip_neginf_lse_guards(e.args[2], false_uids)
+      return ir.Prim(
+        "select",
+        (c, _strip_neginf_lse_guards(then_e, false_uids), _strip_neginf_lse_guards(e.args[2], false_uids)),
+        e.type,
+      )
+    return ir.Prim(e.op, tuple(_strip_neginf_lse_guards(a, false_uids) for a in e.args), e.type)
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_strip_neginf_lse_guards(e.arg, false_uids), e.type)
+  return e
+
+
 def _is_online_lse_fold(fold: ir.Fold) -> bool:
-  """Detect an ``online_lse`` fold either by explicit tag or structurally."""
-  if fold.op == "online_lse" and len(fold.carries) == 1:
-    return True
+  """Prove symbolically that ``fold`` is the exact unit-temperature ``online_lse`` monoid:
+  ``(max(a0, b0), a1 * exp(a0 - max(a0, b0)) + b1 * exp(b0 - max(a0, b0)))``
+  with unseeded or exact identity ``(-inf, 0.0)`` initialization.
+  """
   if len(fold.carries) != 1:
     return False
   c = fold.carries[0]
-  # Check primary combiner is max(a, b) (possibly via Assign in fold.combine)
-  local_assigns = {st.var.uid: st.value for st in fold.combine if isinstance(st, ir.Assign)}
-
-  def _resolve(e: ir.Expr) -> ir.Expr:
-    seen: set[int] = set()
-    while isinstance(e, ir.Var) and e.uid in local_assigns and e.uid not in seen:
-      seen.add(e.uid)
-      e = local_assigns[e.uid]
-    return e
-
-  prim_comb = _resolve(fold.combined)
-  is_max = (
-    isinstance(prim_comb, ir.Prim)
-    and prim_comb.op == "max"
-    and len(prim_comb.args) == 2
-    and {getattr(prim_comb.args[0], "uid", -1), getattr(prim_comb.args[1], "uid", -1)} == {fold.a.uid, fold.b.uid}
-  )
-  if not is_max:
+  t = fold.a.type.strong
+  ct = c.a.type.strong
+  if t.kind != "f" or ct.kind != "f":
     return False
-  # Check carry combiner uses exp(...) and mentions c.a and c.b
-  has_exp = False
-  mentions_ca = False
-  mentions_cb = False
+  # Specialized online_lse AD and monoid tiling assume unseeded or exact (-inf, 0.0) identity.
+  if fold.init is not None:
+    if not (
+      isinstance(fold.init, ir.Const)
+      and isinstance(fold.init.value, (int, float))
+      and math.isinf(float(fold.init.value))
+      and float(fold.init.value) < 0
+    ):
+      return False
+  if c.init is not None:
+    if not (isinstance(c.init, ir.Const) and isinstance(c.init.value, (int, float)) and float(c.init.value) == 0.0):
+      return False
 
-  def _scan(e: ir.Expr) -> None:
-    nonlocal has_exp, mentions_ca, mentions_cb
-    for node in walk_ssa_expr(e):
-      if isinstance(node, ir.Prim) and node.op == "exp":
-        has_exp = True
-      elif isinstance(node, ir.Var):
-        if node.uid == c.a.uid:
-          mentions_ca = True
-        elif node.uid == c.b.uid:
-          mentions_cb = True
-        elif node.uid in local_assigns:
-          _scan(local_assigns[node.uid])
+  false_uids: set[int] = set()
+  clean_comb: list[ir.Stmt] = []
+  for st in fold.combine:
+    if isinstance(st, ir.Assign):
+      v = _strip_neginf_lse_guards(st.value, false_uids)
+      if isinstance(v, ir.Const) and v.value is False:
+        false_uids.add(st.var.uid)
+      clean_comb.append(ir.Assign(st.var, v))
+    else:
+      clean_comb.append(st)
+  clean_p = _strip_neginf_lse_guards(fold.combined, false_uids)
+  clean_c = _strip_neginf_lse_guards(c.combined, false_uids)
 
-  _scan(c.combined)
-  return has_exp and mentions_ca and mentions_cb
+  from ..transforms.algebraic_properties import (
+    _eval_ir_block_sym,
+    _sym_equiv_all_worlds,
+    _sym_var_for_type,
+    _SymOverflow,
+  )
+
+  try:
+    a0, a1 = _sym_var_for_type("lse_a0", t), _sym_var_for_type("lse_a1", ct)
+    b0, b1 = _sym_var_for_type("lse_b0", t), _sym_var_for_type("lse_b1", ct)
+    ra0, rb0 = ir.Var("lse_ra0", t), ir.Var("lse_rb0", t)
+    ra1, rb1 = ir.Var("lse_ra1", ct), ir.Var("lse_rb1", ct)
+    rmn = ir.Var("lse_rmn", t)
+    ref_comb: list[ir.Stmt] = [ir.Assign(rmn, _fop("max", t, ra0, rb0))]
+    ref_l = _fop(
+      "add",
+      ct,
+      _fop("mul", ct, ra1, _cast_scalar(_fop("exp", t, _fop("sub", t, ra0, rmn)), ct)),
+      _fop("mul", ct, rb1, _cast_scalar(_fop("exp", t, _fop("sub", t, rb0, rmn)), ct)),
+    )
+    out = _eval_ir_block_sym(clean_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: a1, c.b.uid: b1}, [clean_p, clean_c])
+    ref_out = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: a1, rb1.uid: b1}, [rmn, ref_l])
+    eq, used_nz = _sym_equiv_all_worlds(out, ref_out)
+    if not eq:
+      return False
+    # If equivalence relied on nonzero_mode (e.g. `select(la == 0.0, 0.0, la * exp(...))`),
+    # also prove exact symbolic equivalence on the boundary cases la == 0 and lb == 0.
+    if used_nz:
+      z_sym = _eval_ir_block_sym([], {}, [ir.Const(0.0, ct)])[0]
+      for la_v, lb_v in ((z_sym, b1), (a1, z_sym), (z_sym, z_sym)):
+        out_z = _eval_ir_block_sym(
+          clean_comb, {fold.a.uid: a0, fold.b.uid: b0, c.a.uid: la_v, c.b.uid: lb_v}, [clean_p, clean_c]
+        )
+        ref_z = _eval_ir_block_sym(ref_comb, {ra0.uid: a0, rb0.uid: b0, ra1.uid: la_v, rb1.uid: lb_v}, [rmn, ref_l])
+        eq_z, _ = _sym_equiv_all_worlds(out_z, ref_z)
+        if not eq_z:
+          return False
+    return True
+  except _SymOverflow:
+    return False
 
 
 def _slice_len(start: ir.Expr, stop: ir.Expr, step: ir.Expr) -> ir.Expr:
@@ -3659,7 +3729,12 @@ class _JVPBuilder:
         )
         saved_ssa[res_t.uid] = d_res
       else:
-        # op_name == "mul": d(prod) = prod * (d_init/init + sum d_val/val) (guarded for non-zero factors)
+        # op_name == "mul": zero-safe exact JVP of prod_d = init_d * prod_{i in S_d} val_i.
+        # Tracks z_cnt (count of zero factors), nz_prod (product of non-zero factors),
+        # logd (sum of d_x/x over non-zero factors), and ztang (sum of d_x over zero factors):
+        #   z_cnt == 0 -> res * logd
+        #   z_cnt == 1 -> nz_prod * ztang
+        #   z_cnt >= 2 -> 0
         in_b_e = ir.Const(True, Bool)
         for dc, dim_e in zip(dests_c, res_t.ty.shape):
           in_b_e = ops.land(in_b_e, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
@@ -3669,28 +3744,51 @@ class _JVPBuilder:
         ci = tuple(ir.Var(f"smul_i{k}", Int64) for k in range(res_t.ty.ndim))
         init_e = TensorGet(init_t, ci)
         d_init_e = TensorGet(d_init, ci) if d_init is not None else _zero_const(t)
+        init_is_z = ops.cmp("eq", init_e, _zero_const(t))
+        safe_init = ops.select(init_is_z, _one_const(t), init_e)
+        z_ty = TensorType(Int64, res_t.ty.shape)
+        z0 = ssa.Val(f"smulz0_{res_t.name}", z_ty)
+        nz0 = ssa.Val(f"smulnz0_{res_t.name}", res_t.ty)
         logd0 = ssa.Val(f"logd0_{res_t.name}", res_t.ty)
+        ztang0 = ssa.Val(f"ztang0_{res_t.name}", res_t.ty)
         out.append(
           ssa.Map(
             res_t.ty.shape,
             ci,
             [],
-            (logd0,),
-            (ops.select(ops.cmp("ne", init_e, _zero_const(t)), _fop("div", t, d_init_e, init_e), _zero_const(t)),),
+            (z0, nz0, logd0, ztang0),
+            (
+              ops.select(init_is_z, ops.ONE, ops.ZERO),
+              safe_init,
+              ops.select(init_is_z, _zero_const(t), _fop("div", t, d_init_e, safe_init)),
+              ops.select(init_is_z, d_init_e, _zero_const(t)),
+            ),
           )
         )
         u_c_cast = _cast_scalar(u_val_c, t)
         d_val_e = _cast_scalar(d_val, t) if d_val is not None else _zero_const(t)
-        ratio = ops.select(ops.cmp("ne", u_c_cast, _zero_const(t)), _fop("div", t, d_val_e, u_c_cast), _zero_const(t))
+        u_is_z = ops.cmp("eq", u_c_cast, _zero_const(t))
+        safe_u = ops.select(u_is_z, _one_const(t), u_c_cast)
+        z_inc = ops.select(u_is_z, ops.ONE, ops.ZERO)
+        ratio = ops.select(u_is_z, _zero_const(t), _fop("div", t, d_val_e, safe_u))
+        ztang_inc = ops.select(u_is_z, d_val_e, _zero_const(t))
+        z1 = ssa.Val(f"smulz1_{res_t.name}", z_ty)
+        nz1 = ssa.Val(f"smulnz1_{res_t.name}", res_t.ty)
         logd1 = ssa.Val(f"logd1_{res_t.name}", res_t.ty)
+        ztang1 = ssa.Val(f"ztang1_{res_t.name}", res_t.ty)
         out.append(
           ssa.Scatter(
             shape=s.shape,
             indices=idx,
-            updates=(ssa.ScatterUpdate(ratio, "add"),),
+            updates=(
+              ssa.ScatterUpdate(z_inc, "add"),
+              ssa.ScatterUpdate(safe_u, "mul"),
+              ssa.ScatterUpdate(ratio, "add"),
+              ssa.ScatterUpdate(ztang_inc, "add"),
+            ),
             dests=safe_dc,
-            init_tensor=logd0,
-            result=logd1,
+            init_tensor=(z0, nz0, logd0, ztang0),
+            result=(z1, nz1, logd1, ztang1),
             where=in_b_e,
             ordered=False,
             body=list(jbody),
@@ -3699,16 +3797,18 @@ class _JVPBuilder:
           )
         )
         di = tuple(ir.Var(f"smul_d{k}", Int64) for k in range(res_t.ty.ndim))
+        zc_d = TensorGet(z1, di)
         d_res = ssa.Val(f"d_{res_t.name}", res_t.ty)
-        out.append(
-          ssa.Map(
-            res_t.ty.shape,
-            di,
-            [],
-            (d_res,),
-            (_fop("mul", t, TensorGet(res_t, di), TensorGet(logd1, di)),),
-          )
+        d_expr = ops.select(
+          ops.cmp("eq", zc_d, ops.ZERO),
+          _fop("mul", t, TensorGet(res_t, di), TensorGet(logd1, di)),
+          ops.select(
+            ops.cmp("eq", zc_d, ops.ONE),
+            _fop("mul", t, TensorGet(nz1, di), TensorGet(ztang1, di)),
+            _zero_const(t),
+          ),
         )
+        out.append(ssa.Map(res_t.ty.shape, di, [], (d_res,), (d_expr,)))
         saved_ssa[res_t.uid] = d_res
 
     self.tang_ssa = saved_ssa
@@ -7300,8 +7400,9 @@ class _VJPBuilder:
         )
       )
 
-    # Precompute tie-count tensors for any min/max scatter updates
+    # Precompute tie-count tensors for min/max and (zero_count, nonzero_prod) for mul scatters
     minmax_counts: dict[int, ssa.Val] = {}
+    mul_stats: dict[int, tuple[ssa.Val, ssa.Val]] = {}
     for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
       if res_t.uid not in self.adj or not _is_float_val(res_t):
         continue
@@ -7353,6 +7454,62 @@ class _VJPBuilder:
           )
         )
         minmax_counts[res_t.uid] = cnt1
+      elif op_name == "mul":
+        assert isinstance(res_t.ty, TensorType)
+        t = res_t.dtype
+        mi = tuple(ir.Var(f"smz_i{k}", Int64) for k in range(res_t.ty.ndim))
+        iv0 = TensorGet(init_t, mi)
+        iv_is_z = ops.cmp("eq", iv0, _zero_const(t))
+        z_ty = TensorType(Int64, res_t.ty.shape)
+        z0 = ssa.Val(f"sm_z0_{res_t.name}", z_ty)
+        nz0 = ssa.Val(f"sm_nz0_{res_t.name}", res_t.ty)
+        self.bwd_body.append(
+          ssa.Map(
+            res_t.ty.shape,
+            mi,
+            [],
+            (z0, nz0),
+            (
+              ops.select(iv_is_z, ops.ONE, ops.ZERO),
+              ops.select(iv_is_z, _one_const(t), iv0),
+            ),
+          )
+        )
+        c_idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
+        cvm = {ov.uid: nv for ov, nv in zip(s.indices, c_idx)}
+        csm = dict(remat_sm)
+        c_body = _clone_ssa_block(s.body, cvm, csm, suffix="_smz")
+        c_dests = tuple(subst_ssa_expr(d, cvm, csm) for d in s.dests)
+        c_where = None if s.where is None else subst_ssa_expr(s.where, cvm, csm)
+        c_inb = ir.Const(True, Bool)
+        for dc, dim_e in zip(c_dests, res_t.ty.shape):
+          c_inb = ops.land(c_inb, ops.land(ops.cmp("ge", dc, ops.ZERO), ops.cmp("lt", dc, dim_e)))
+        if c_where is not None:
+          c_inb = ops.land(c_inb, c_where)
+        safe_cd = tuple(ops.select(c_inb, dc, ops.ZERO) for dc in c_dests)
+        u_vc = _cast_scalar(subst_ssa_expr(u.value, cvm, csm), t)
+        u_is_z = ops.cmp("eq", u_vc, _zero_const(t))
+        z1 = ssa.Val(f"sm_z_{res_t.name}", z_ty)
+        nz1 = ssa.Val(f"sm_nz_{res_t.name}", res_t.ty)
+        self.bwd_body.append(
+          ssa.Scatter(
+            shape=s.shape,
+            indices=c_idx,
+            updates=(
+              ssa.ScatterUpdate(ops.select(u_is_z, ops.ONE, ops.ZERO), "add"),
+              ssa.ScatterUpdate(ops.select(u_is_z, _one_const(t), u_vc), "mul"),
+            ),
+            dests=safe_cd,
+            init_tensor=(z0, nz0),
+            result=(z1, nz1),
+            where=c_inb,
+            ordered=False,
+            body=c_body,
+            dest_size=s.dest_size,
+            parallel=True,
+          )
+        )
+        mul_stats[res_t.uid] = (z1, nz1)
 
     # 1. Propagate dOut -> init_tensor
     for init_t, u, res_t in zip(s.init_tensors, s.updates, s.result_tensors):
@@ -7396,14 +7553,22 @@ class _VJPBuilder:
         self.bwd_body.append(ssa.Map(init_t.ty.shape, mi, [], (masked_init,), (w_d,)))
         self._add_tensor_adj(init_t, masked_init)
       else:
-        # op_name == "mul"
+        # op_name == "mul": zero-safe gradient w.r.t. init_tensor
+        z_t, nz_t = mul_stats[res_t.uid]
         mi = tuple(ir.Var(f"smul_m{k}", Int64) for k in range(init_t.ty.ndim))
         t = init_t.dtype
         iv_e = TensorGet(init_t, mi)
+        iv_is_z = ops.cmp("eq", iv_e, _zero_const(t))
+        safe_iv = ops.select(iv_is_z, _one_const(t), iv_e)
+        zc_e = TensorGet(z_t, mi)
         scale_e = ops.select(
-          ops.cmp("ne", iv_e, _zero_const(t)),
-          _fop("mul", t, TensorGet(d_res, mi), _fop("div", t, TensorGet(res_t, mi), iv_e)),
-          _zero_const(t),
+          ops.cmp("eq", zc_e, ops.ZERO),
+          _fop("mul", t, TensorGet(d_res, mi), _fop("div", t, TensorGet(res_t, mi), safe_iv)),
+          ops.select(
+            ops.land(ops.cmp("eq", zc_e, ops.ONE), iv_is_z),
+            _fop("mul", t, TensorGet(d_res, mi), TensorGet(nz_t, mi)),
+            _zero_const(t),
+          ),
         )
         masked_init = ssa.Val(f"g_{init_t.name}_mul", init_t.ty)
         self.bwd_body.append(ssa.Map(init_t.ty.shape, mi, [], (masked_init,), (scale_e,)))
@@ -7479,12 +7644,20 @@ class _VJPBuilder:
           _zero_const(t),
         )
       else:
-        # op_name == "mul"
+        # op_name == "mul": zero-safe gradient w.r.t. scattered factor
+        z_t, nz_t = mul_stats[res_t.uid]
         uv_cast = _cast_scalar(u_val_c, t)
+        uv_is_z = ops.cmp("eq", uv_cast, _zero_const(t))
+        safe_uv = ops.select(uv_is_z, _one_const(t), uv_cast)
+        zc_e = TensorGet(z_t, safe_dests)
         t_expr = ops.select(
-          ops.cmp("ne", uv_cast, _zero_const(t)),
-          _fop("mul", t, TensorGet(d_res, safe_dests), _fop("div", t, TensorGet(res_t, safe_dests), uv_cast)),
-          _zero_const(t),
+          ops.cmp("eq", zc_e, ops.ZERO),
+          _fop("mul", t, TensorGet(d_res, safe_dests), _fop("div", t, TensorGet(res_t, safe_dests), safe_uv)),
+          ops.select(
+            ops.land(ops.cmp("eq", zc_e, ops.ONE), uv_is_z),
+            _fop("mul", t, TensorGet(d_res, safe_dests), TensorGet(nz_t, safe_dests)),
+            _zero_const(t),
+          ),
         )
       local_out.append(ssa.If(eff_where_v, [], [], (ssa.Phi(g_val, t_expr, _zero_const(t)),)))
       backprop_ssa(u_val_c, g_val, local_out, _on_ssa, lambda v, a: None, _on_get)

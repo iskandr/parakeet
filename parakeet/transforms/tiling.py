@@ -77,10 +77,134 @@ class FoldMonoidInfo:
   associative: bool
   commutative: bool
   primitive_op: str | None = None
-  is_witnessed_arg: bool = False  # built-in argmin / argmax with 1 carry
+  is_witnessed_arg: bool = False  # canonical leftmost-wins, first-NaN-wins argmin/argmax with monotonic index carry
+  witnessed_arg_op: str | None = None  # "argmin" | "argmax" when is_witnessed_arg is True
   has_safe_identity: bool = False  # exact identity safe to initialize without has_val guard
   n_state_regs: int = 1
   laws: tuple[CoupledGroupLaw, ...] = ()
+
+
+def _match_canonical_witnessed_arg_combine(f: ir.Fold) -> str | None:
+  """Verify that ``f``'s combiner implements exact leftmost-wins, first-NaN-wins ``argmin``/``argmax``.
+
+  Rejects non-strict ``<=``/``>=`` (rightmost-wins), NaN-ignoring float comparators,
+  seeded folds, or custom tie-breaking logic so GPU backends never override user semantics.
+  """
+  if len(f.carries) != 1 or f.init is not None:
+    return None
+  c = f.carries[0]
+  if c.init is not None or c.a.type.kind not in "iu":
+    return None
+  local_defs: dict[int, Expr] = {}
+  for st in f.combine:
+    if isinstance(st, ir.Comment):
+      continue
+    if not isinstance(st, Assign) or st.var.uid in local_defs:
+      return None
+    local_defs[st.var.uid] = st.value
+
+  def _resolve(e: Expr, depth: int = 16) -> Expr:
+    cur = e
+    while depth > 0 and isinstance(cur, Var) and cur.uid in local_defs:
+      cur = local_defs[cur.uid]
+      depth -= 1
+    return cur
+
+  def _is_var(e: Expr, target: Var) -> bool:
+    r = _resolve(e)
+    return isinstance(r, Var) and r.uid == target.uid
+
+  pv = _resolve(f.combined)
+  pc = _resolve(c.combined)
+  if not (isinstance(pv, ir.Prim) and pv.op == "select" and len(pv.args) == 3):
+    return None
+  if not (isinstance(pc, ir.Prim) and pc.op == "select" and len(pc.args) == 3):
+    return None
+  if not (_is_var(pv.args[1], f.b) and _is_var(pv.args[2], f.a)):
+    return None
+  if not (_is_var(pc.args[1], c.b) and _is_var(pc.args[2], c.a)):
+    return None
+  cond_v = _resolve(pv.args[0])
+  cond_c = _resolve(pc.args[0])
+  if not ir.same(cond_v, cond_c):
+    return None
+
+  def _match_strict_cmp(e: Expr) -> str | None:
+    r = _resolve(e)
+    if not (isinstance(r, ir.Prim) and r.op in ("lt", "gt") and len(r.args) == 2):
+      return None
+    x, y = r.args
+    if _is_var(x, f.b) and _is_var(y, f.a):
+      return "argmin" if r.op == "lt" else "argmax"
+    if _is_var(x, f.a) and _is_var(y, f.b):
+      return "argmax" if r.op == "lt" else "argmin"
+    return None
+
+  def _is_isnan_of(e: Expr, target: Var) -> bool:
+    r = _resolve(e)
+    return isinstance(r, ir.Prim) and r.op == "isnan" and len(r.args) == 1 and _is_var(r.args[0], target)
+
+  def _is_not_isnan_of(e: Expr, target: Var) -> bool:
+    r = _resolve(e)
+    return isinstance(r, ir.Prim) and r.op == "not" and len(r.args) == 1 and _is_isnan_of(r.args[0], target)
+
+  if f.a.type.kind == "f":
+    # Exact NumPy first-NaN-wins: ((b < a) | isnan(b)) & !isnan(a)
+    if not (isinstance(cond_v, ir.Prim) and cond_v.op == "and" and len(cond_v.args) == 2):
+      return None
+    lhs, rhs = _resolve(cond_v.args[0]), _resolve(cond_v.args[1])
+    if _is_not_isnan_of(rhs, f.a):
+      or_e = lhs
+    elif _is_not_isnan_of(lhs, f.a):
+      or_e = rhs
+    else:
+      return None
+    if not (isinstance(or_e, ir.Prim) and or_e.op == "or" and len(or_e.args) == 2):
+      return None
+    o0, o1 = _resolve(or_e.args[0]), _resolve(or_e.args[1])
+    if _is_isnan_of(o1, f.b):
+      return _match_strict_cmp(o0)
+    if _is_isnan_of(o0, f.b):
+      return _match_strict_cmp(o1)
+    return None
+
+  return _match_strict_cmp(cond_v)
+
+
+def _is_monotonic_index_carry(
+  carry_val: Expr,
+  red_indices: tuple[Var, ...],
+  red_shape: tuple[Expr, ...] | None,
+  red_body: list[ir.Stmt] | None,
+) -> bool:
+  """True when ``carry_val`` is the strictly increasing source coordinate of the reduction."""
+  if not red_indices:
+    return False
+  defs: dict[int, Expr] = {}
+  if red_body:
+    counts: dict[int, int] = {}
+    for st in ir.walk_stmts(red_body):
+      if isinstance(st, Assign):
+        counts[st.var.uid] = counts.get(st.var.uid, 0) + 1
+        defs[st.var.uid] = st.value
+    defs = {uid: val for uid, val in defs.items() if counts.get(uid, 0) == 1}
+  cur = carry_val
+  for _ in range(16):
+    if isinstance(cur, ir.Cast) and cur.type.kind in "iu" and cur.arg.type.kind in "iu":
+      cur = cur.arg
+      continue
+    if isinstance(cur, Var) and cur.uid in defs:
+      cur = defs[cur.uid]
+      continue
+    break
+  if len(red_indices) == 1:
+    return isinstance(cur, Var) and cur.uid == red_indices[0].uid
+  if red_shape is not None and len(red_shape) == len(red_indices):
+    flat = red_indices[0]
+    for idx_v, dim_e in zip(red_indices[1:], red_shape[1:], strict=True):
+      flat = iadd(imul(flat, dim_e), idx_v)
+    return ir.same(cur, flat)
+  return False
 
 
 def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
@@ -101,7 +225,13 @@ def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
   return True
 
 
-def analyze_fold_monoid(f: ir.Fold) -> FoldMonoidInfo:
+def analyze_fold_monoid(
+  f: ir.Fold,
+  *,
+  red_indices: tuple[Var, ...] | None = None,
+  red_shape: tuple[Expr, ...] | None = None,
+  red_body: list[ir.Stmt] | None = None,
+) -> FoldMonoidInfo:
   """Infer associativity, commutativity, and register footprint of ``f`` (including ``Carry`` states)."""
   state_types = [f.a.type, *(cy.a.type for cy in f.carries)]
   if any(isinstance(t, BufType) for t in state_types):
@@ -122,13 +252,20 @@ def analyze_fold_monoid(f: ir.Fold) -> FoldMonoidInfo:
   if not _combine_is_pure_gpu_scalar(f):
     return FoldMonoidInfo(associative=False, commutative=False, n_state_regs=n_regs)
 
-  # Built-in witnessed extreme (argmin / argmax with optional NaN guard outside symbolic algebra)
-  if f.op in ("argmin", "argmax") and len(f.carries) == 1:
+  # Canonical witnessed extreme (exact leftmost-wins, first-NaN-wins argmin / argmax).
+  # Only sets is_witnessed_arg=True when BOTH the combiner semantics AND the carry witness
+  # (monotonic source index) are proven; otherwise falls back to exact user f.combine.
+  canon_arg_op = _match_canonical_witnessed_arg_combine(f)
+  if canon_arg_op is not None:
+    is_mono_witness = red_indices is not None and _is_monotonic_index_carry(
+      f.carries[0].value, red_indices, red_shape, red_body
+    )
     return FoldMonoidInfo(
       associative=True,
       commutative=False,
       primitive_op=None,
-      is_witnessed_arg=True,
+      is_witnessed_arg=is_mono_witness,
+      witnessed_arg_op=canon_arg_op if is_mono_witness else None,
       has_safe_identity=False,
       n_state_regs=2,
     )
@@ -504,7 +641,7 @@ def should_split_gpu_reduce(
     return False
   if not target.supports_float64 and any(t.name == "float64" for f in red.folds for t in _fold_state_types(f)):
     return False
-  infos = [analyze_fold_monoid(f) for f in red.folds]
+  infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in red.folds]
   if not all(info.associative for info in infos):
     return False
   if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:
@@ -655,7 +792,9 @@ def split_gpu_reduce(
   want = idiv(iadd(Const(min_threads, I), isub(out_total, ONE)), out_total)
   split = tlp.tmp(imin(Const(64, I), imin(idiv(red_total, Const(32, I)), imax(want, Const(2, I)))), "split")
 
-  infos = [analyze_fold_monoid(f) for f in folds]
+  infos = [
+    analyze_fold_monoid(f, red_indices=m.reduce.index, red_shape=m.reduce.shape, red_body=m.reduce.body) for f in folds
+  ]
   use_atomic = (
     target.kind == "cuda"
     and block_allocs is not None
@@ -1267,7 +1406,7 @@ def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
     return None
   if not all(isinstance(d, (Const, Var)) for d in red.shape):
     return None
-  infos = [analyze_fold_monoid(f) for f in red.folds]
+  infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in red.folds]
   if not all(info.associative and (info.commutative or info.is_witnessed_arg) for info in infos):
     return None
   if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:
@@ -1517,7 +1656,7 @@ def extract_warp_row_pipeline_plan(
     assert isinstance(red, IndexReduce)
     if red.scope.owned or len(red.shape) < 1 or red.pre or red.where is not None or not red.folds:
       return None
-    infos = [analyze_fold_monoid(f) for f in red.folds]
+    infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in red.folds]
     if not all(info.associative for info in infos):
       return None
     if sum(info.n_state_regs for info in infos) > MAX_MONOID_STATE_REGS:

@@ -1633,7 +1633,7 @@ class PtxEmitter:
       b_v, b_i = rhs_regs[0], rhs_regs[1]
       val_t = f.a.type
       idx_t = f.carries[0].a.type
-      cmp_op = "lt" if f.op == "argmin" else "gt"
+      cmp_op = "lt" if (info.witnessed_arg_op or f.op) == "argmin" else "gt"
       idx_ty = _PTX_ARITH_TYPE[idx_t.name]
       p_idx_lt = self.new_pred()
       self.emit(f"setp.lt.{idx_ty} {p_idx_lt}, {b_i}, {a_i};", defs=(p_idx_lt,), uses=(b_i, a_i))
@@ -1858,7 +1858,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   if any(isinstance(stmt, ir.Check) for stmt in ir.walk_stmts([*cp.before, *red.body])):
     raise PtxUnsupported("a failing lane cannot exit before a block barrier")
   folds = red.folds
-  infos = [analyze_fold_monoid(f) for f in folds]
+  infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
   has_unseeded = any(not info.has_safe_identity for info in infos)
 
   columns, threads = column_reduce_geometry(cp)
@@ -2273,7 +2273,7 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   for si, stage in enumerate(wplan.stages):
     red = stage.reduce
     folds = red.folds
-    infos = [analyze_fold_monoid(f) for f in folds]
+    infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
     is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
     has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
     multi_axis = len(red.index) > 1

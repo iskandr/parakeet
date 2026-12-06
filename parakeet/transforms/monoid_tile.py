@@ -2999,7 +2999,7 @@ def _buf_read_counts(stmts: list[Stmt], uids: set[int]) -> dict[int, int]:
 # ---------------------------------------------------------------------------
 
 _GENERAL_ASSOC_OPS = frozenset(
-  {"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax"}
+  {"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax", "topk"}
 )
 
 
@@ -3018,9 +3018,9 @@ def _is_general_associative_fold(fold: ir.Fold) -> tuple[bool, tuple[CoupledGrou
     laws = ()
   if laws and all(law.associative for law in laws):
     return True, laws
-  if fold.op in _GENERAL_ASSOC_OPS:
-    return True, laws
-  if fold.op == "structured" and fold.carries:
+  if any(not law.associative and law.counterexample is not None for law in laws):
+    return False, laws
+  if fold.op in _GENERAL_ASSOC_OPS and (not fold.combine or fold.op in ("argmin", "argmax", "topk")):
     return True, laws
   return False, laws
 
