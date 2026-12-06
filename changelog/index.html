@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1520" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.52.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1450" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3315,6 +3326,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1520" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.52.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1450" class="md-nav__link">
@@ -5000,6 +5022,19 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1520">1.52.0<a class="headerlink" href="#1520" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>nanoGPT &amp; GPU compiled-path speedups (Phases 1–6: #312, #331, #332, #339, #341, #342):</strong></li>
+<li><strong>Direct PTX &amp; map/reduction kernels:</strong> Added Direct PTX <code>v4.f32</code> (<code>ld.global.nc.v4.f32</code> / <code>st.global.v4.f32</code>) vectorization across flat and chunk grid-stride maps, hoisted loop-invariant 32-bit/power-of-2 fast divmod descriptors across maps and reduction unraveling, <code>ld.global.nc</code> + basic-block CSE on provably disjoint read-only buffers, <code>const __restrict__</code> on CUDA kernel pointers, and 34/34 coalesced grid-stride map lowering. Direct PTX now outperforms NVRTC on pure GPU time across <code>small</code> and <code>large</code> nanoGPT (<code>blas=True</code> and <code>blas=False</code>).</li>
+<li><strong>Compiled GEMM &amp; FlashAttention kernels:</strong> Added TF32 <code>ldmatrix.sync.aligned.m8n8.x4.shared.b16</code> + in-place <code>cvt.rna.tf32.f32</code>, piecewise <code>cp.async</code> 16-byte transfers, multi-output Split-K reductions, generalized <code>float2</code> vectorized fused GEMM epilogues, register-shuffle <code>P @ V</code> FlashAttention forward (<code>52 KiB</code> SMEM, 3 blocks/SM), register-blocked FP32 FlashAttention backward (nearly 2× faster on A100), and <code>bm=32, bn=64</code> 4-warp register-direct TF32 FlashAttention backward.</li>
+<li><strong>CUDA Graph &amp; runtime dispatch:</strong> Fixed period-2 graph pool slot aliasing, eliminated per-call Python argument marshaling overhead (<code>_fast_args</code>), routed dense GEMMs cleanly through cuBLASLt child graph nodes (with accurate <code>dev.launches</code> accounting), and kept lazy 0-d reshaped reductions device-resident across split-VJP forward/backward with zero host transfers.</li>
+<li><strong>Measured Modal A100-80GB nanoGPT training:</strong> <code>small</code> TF32 dropped from <code>75–80 ms</code> to <strong><code>1.847 ms</code></strong> (<code>blas=True</code>) / <strong><code>1.772 ms</code></strong> (min <strong><code>1.698 ms</code></strong>, pure compiled <code>blas=False</code>) — 1.68× faster than <code>torch.compile</code> and within 3.4% of <code>jax.jit</code>; <code>large</code> TF32 reaches <strong><code>19.05 ms</code></strong> (<code>24.34 ms</code> pure compiled <code>blas=False</code>) on A100-SXM4-80GB with 0 parity failures.</li>
+<li><strong>General user-defined data-parallel payloads &amp; compiler soundness (#324, #327, #328, #329, #330, #333, #334, #340):</strong></li>
+<li>Enforced the architectural invariant that every data-parallel operator (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>, <code>par.reduce</code>, <code>par.scan</code>, <code>par.scatter_reduce</code>, <code>par.map</code>) accepts arbitrary user-defined callables, expression trees, and multi-field state, deriving associativity, commutativity, idempotence, distributivity, and identities from general IR analysis (<code>analyze_combiner_ir</code>).</li>
+<li>Added general scalar and multi-field scatter combiners, forward/reverse autodiff through custom scatter combiners (including captured array reads), out-of-core streaming scatter chunking, arbitrary tuple-seed reductions/scans, nested tuple <code>par.map</code> outputs, and removed the 64-field fold state cap.</li>
+<li>Fixed soundness edge cases across pairwise tiling (non-associative subtraction folds), log-sum-exp scale AD, zero-factor product scatter gradients, GPU argmin tie-breaking, signed-weight parallel scan associativity, <code>-inf</code> sentinel fold AD, <code>float32</code>/<code>uint8</code> identity inference, filtered fold pullback assertions, strict FP32 <code>tanhf</code> precision (<code>tanh.approx.f32</code> gated on <code>tensor_cores=True</code>), <code>DeviceArray</code> subclass <code>_fast_args</code>, and 0-d reshaped split-VJP outputs.</li>
+<li><strong>Refreshed <code>v1.52.0</code> release benchmarks &amp; documentation:</strong> Regenerated matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles (<code>0</code> arm failures), all release charts/SVGs, <code>docs/release-benchmarks.md</code>, and <code>docs/performance.md</code>.</li>
+</ul>
 <h2 id="1450">1.45.0<a class="headerlink" href="#1450" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Unified <code>ExecutionEngine</code> runtime (<code>parakeet/runtime/engine.py</code>) (#297):</strong> Introduces inspectable <code>ExecutionMode</code> (<code>DIRECT</code>, <code>CHUNKED_1STREAM</code>, <code>CHUNKED_2STREAM</code>), <code>PressureStep</code>, <code>VendorWorkspaceEstimate</code>, <code>ExecutionPlan</code>, <code>ExecutionEngine</code>, and <code>get_execution_engine()</code>, coordinating live-VRAM budgeting, compiled-kernel + chunk-shape <code>VendorLibRegistry</code> decisions (with authoritative 32 MiB <code>cuBLASLt</code> workspace accounting and zero workspace when compiled CUDA kernels attach no <code>dense_gemm</code>), roofline-gated 2-stream CUDA H2D / Compute / D2H overlap (<code>TwoStreamChunkPipeline</code>), smooth live-VRAM pressure degradation (<code>EVICT_IDLE_ARENAS → DROP_TO_1STREAM → SHRINK_CHUNK → RAISE_MEMORY_ERROR</code>) with chunk remeasurement on 2-stream → 1-stream handoffs, live-updated 2D tiled plans, and O(1) <code>last_plan</code> refresh on warm direct cache hits.</li>
