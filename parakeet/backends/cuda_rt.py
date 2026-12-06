@@ -880,6 +880,7 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
     *out_cap = cap;
     parakeet_bucket* bk = &rt->pool->buckets[b];
     if (want_tag) {
+      int untagged_i = -1;
       for (int i = 0; i < bk->count; ++i) {
         int idx = (bk->head + i) & (PARAKEET_BUCKET_CAP - 1);
         if (bk->tags[idx] == want_tag) {
@@ -893,6 +894,31 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
           }
           bk->count--;
           return dptr;
+        }
+        if (untagged_i < 0 && bk->tags[idx] == 0) {
+          untagged_i = i;
+        }
+      }
+      if (untagged_i >= 0) {
+        int idx = (bk->head + untagged_i) & (PARAKEET_BUCKET_CAP - 1);
+        CUdeviceptr dptr = bk->ptrs[idx];
+        if (untagged_i == 0) {
+          bk->head = (bk->head + 1) & (PARAKEET_BUCKET_CAP - 1);
+        } else {
+          int last = (bk->head + bk->count - 1) & (PARAKEET_BUCKET_CAP - 1);
+          bk->ptrs[idx] = bk->ptrs[last];
+          bk->tags[idx] = bk->tags[last];
+        }
+        bk->count--;
+        parakeet_pool_record_origin(rt->pool, dptr, want_tag);
+        return dptr;
+      }
+      /* Avoid stealing another live allocation site's period-2 slot while bucket has room. */
+      if (bk->count < (PARAKEET_BUCKET_CAP / 2)) {
+        CUdeviceptr fresh_dptr = 0;
+        if (g_drv.mem_alloc(&fresh_dptr, (size_t)cap) == 0) {
+          parakeet_pool_record_origin(rt->pool, fresh_dptr, want_tag);
+          return fresh_dptr;
         }
       }
     }
