@@ -201,12 +201,12 @@ pmap2 = jit(_pmap2)
 """Compiled parallel 2-argument map helper over equal-length arrays."""
 pmap2_trim = jit(_pmap2_trim)
 """Compiled parallel 2-argument map helper truncating to the shorter input length."""
-scatter = scatter_add
-"""Alias for :func:`scatter_add`: accumulate values into an output array by index."""
+scatter = scatter_reduce
+"""Alias for :func:`scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
 iscan = scan
 """Alias for :func:`scan`: running associative prefix fold along an axis."""
-iscatter = scatter_add
-"""Alias for :func:`scatter_add`: accumulate values into an output array by index."""
+iscatter = scatter_reduce
+"""Alias for :func:`scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
 ifilter_reduce = filter_reduce
 """Alias for :func:`filter_reduce`: fused guarded reduction over elements matching a predicate."""
 

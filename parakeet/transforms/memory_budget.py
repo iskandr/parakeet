@@ -1348,12 +1348,16 @@ def _const_matches_identity(expr: ir.Expr | None, ident_val: Any, op_hint: str |
     return False
   v = expr.value
   if ident_val is not None:
-    if isinstance(v, (float, np.floating)) and isinstance(ident_val, (float, np.floating)):
-      if math.isnan(float(v)) or math.isnan(float(ident_val)):
-        return False
-      return float(v) == float(ident_val)
     if isinstance(v, (bool, np.bool_)) or isinstance(ident_val, (bool, np.bool_)):
-      return bool(v) is bool(ident_val) and type(v) is type(ident_val)
+      return bool(v) is bool(ident_val) and isinstance(v, (bool, np.bool_)) and isinstance(ident_val, (bool, np.bool_))
+    if isinstance(v, (float, np.floating)) or isinstance(ident_val, (float, np.floating)):
+      if isinstance(v, (int, float, np.integer, np.floating)) and isinstance(
+        ident_val, (int, float, np.integer, np.floating)
+      ):
+        if math.isnan(float(v)) or math.isnan(float(ident_val)):
+          return False
+        return float(v) == float(ident_val)
+      return False
     if isinstance(v, (int, np.integer)) and isinstance(ident_val, (int, np.integer)):
       if int(v) == int(ident_val):
         return True
@@ -3843,12 +3847,62 @@ def _scatter_identity_matches(init_expr: ir.Expr | None, op: str) -> bool:
   return False
 
 
+def _compile_scatter_fold_combiner(
+  fold: ir.Fold,
+  buf_init_exprs: list[ir.Expr | None],
+  buf_elts: list[Any],
+) -> tuple[Callable, int] | None:
+  """Analyze a custom ``IndexScatter`` ``ir.Fold`` combiner via ``analyze_combiner_ir``.
+
+  Returns ``(merge_fn, arity)`` iff the combiner is proven associative and commutative,
+  every fresh buffer's initialization matches its proven two-sided identity, and the
+  combiner compiles cleanly to a vectorized NumPy chunk-merge callable.
+  """
+  from .algebraic_properties import analyze_combiner_ir
+
+  left_vars = [fold.a, *(c.a for c in fold.carries)]
+  right_vars = [fold.b, *(c.b for c in fold.carries)]
+  out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
+  arity = len(left_vars)
+  if len(buf_init_exprs) != arity or len(buf_elts) != arity:
+    return None
+
+  laws = analyze_combiner_ir(fold.combine, left_vars, right_vars, out_exprs)
+  if not laws or not all(law.associative and law.commutative for law in laws):
+    return None
+
+  path_to_id: dict[str, tuple[Any, str | None]] = {}
+  for law in laws:
+    for idx_p, lp in enumerate(law.leaf_paths):
+      id_v = law.identity[idx_p] if (law.identity is not None and idx_p < len(law.identity)) else None
+      path_to_id[lp] = (id_v, law.canonical_op)
+
+  for lv, raw_init, elt in zip(left_vars, buf_init_exprs, buf_elts, strict=True):
+    id_v, op_h = path_to_id.get(lv.name, (None, fold.op))
+    if raw_init is None:
+      zero_v: Any = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
+      buf_init_const: ir.Expr = ir.Const(zero_v, elt)
+    else:
+      buf_init_const = raw_init
+    if not _const_matches_identity(buf_init_const, id_v, op_h):
+      return None
+
+  compiled = _compile_fold_combiner(fold)
+  if compiled is None:
+    return None
+  merge_fn, _, comp_arity = compiled
+  if comp_arity != arity:
+    return None
+  return merge_fn, arity
+
+
 @dataclass(frozen=True)
 class _ScatterTargetPlan:
   result_idx: int
   mode: str  # "fresh_merge" | "copy_chain" | "inplace"
   merge_fn: Callable | None
   target_arg_idx: int | None
+  result_indices: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3935,7 +3989,9 @@ def _analyze_streamable_scatter(
 
   fresh_init: dict[int, tuple[Any, ir.Expr | None, bool]] = {}  # uid -> (elt, const_expr_or_None, initialized)
   copy_init: dict[int, tuple[int, Any]] = {}  # uid -> (arg_idx, elt)
-  scattered_bufs: dict[int, tuple[str, str, int | None, Any]] = {}  # uid -> (mode, op, target_arg_idx, elt)
+  scattered_bufs: dict[int, tuple[str, Any, int | None, Any, int | None]] = {}
+  # uid -> (mode, op_or_merge_fn, target_arg_idx, elt, group_id)
+  fold_groups: dict[int, tuple[Callable, tuple[int, ...]]] = {}
   read_non_copy_params: set[int] = set()
   written_non_scatter_params: set[int] = set()
 
@@ -4089,36 +4145,88 @@ def _analyze_streamable_scatter(
                 return None
             elif x.buf.uid in param_info:
               read_non_copy_params.add(param_info[x.buf.uid][0])
-
       for u in s.updates:
+        if u.fold is not None:
+          fold_exprs = [u.fold.combined, *(c.combined for c in u.fold.carries)]
+          for sub in ir.walk_stmts(u.fold.combine):
+            fold_exprs.extend(ir.stmt_exprs(sub))
+          for e in fold_exprs:
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Load):
+                return None
+
+      u_idx = 0
+      while u_idx < len(s.updates):
+        u = s.updates[u_idx]
         if not isinstance(u.buf, ir.Var):
           return None
         buid = u.buf.uid
         op = u.op
+        if op == "fold":
+          if u.fold is None:
+            return None
+          n_carries = len(u.fold.carries)
+          if u_idx + 1 + n_carries > len(s.updates):
+            return None
+          grp_u = s.updates[u_idx : u_idx + 1 + n_carries]
+          if any(not isinstance(uk.buf, ir.Var) for uk in grp_u):
+            return None
+          grp_uids = tuple(uk.buf.uid for uk in grp_u)
+          if any(g_uid in scattered_bufs for g_uid in grp_uids):
+            return None
+          if all(g_uid in fresh_init and fresh_init[g_uid][2] for g_uid in grp_uids):
+            buf_inits = [fresh_init[g_uid][1] for g_uid in grp_uids]
+            buf_elts = [fresh_init[g_uid][0] for g_uid in grp_uids]
+            compiled = _compile_scatter_fold_combiner(u.fold, buf_inits, buf_elts)
+            if compiled is None:
+              return None
+            mfn, arity = compiled
+            gid = len(fold_groups) if arity > 1 else None
+            if gid is not None:
+              fold_groups[gid] = (mfn, grp_uids)
+            for g_uid, elt in zip(grp_uids, buf_elts, strict=True):
+              scattered_bufs[g_uid] = ("fresh_merge", mfn, None, elt, gid)
+              fresh_init.pop(g_uid, None)
+          elif all(g_uid in copy_init for g_uid in grp_uids):
+            for g_uid in grp_uids:
+              arg_idx, elt = copy_init[g_uid]
+              scattered_bufs[g_uid] = ("copy_chain", "fold", arg_idx, elt, None)
+              copy_init.pop(g_uid, None)
+          elif all(g_uid in param_info and param_info[g_uid][1].writes for g_uid in grp_uids):
+            for g_uid in grp_uids:
+              arg_idx, param = param_info[g_uid]
+              scattered_bufs[g_uid] = ("inplace", "fold", arg_idx, param.buf.type.elt, None)
+          else:
+            return None
+          u_idx += 1 + n_carries
+          continue
+
         if buid in scattered_bufs:
-          prev_mode, prev_op, _, _ = scattered_bufs[buid]
-          if prev_mode == "fresh_merge" and prev_op == op and op in _SCATTER_MERGE_OPS:
+          prev_mode, prev_op, _, _, prev_gid = scattered_bufs[buid]
+          if prev_mode == "fresh_merge" and prev_gid is None and prev_op == op and op in _SCATTER_MERGE_OPS:
+            u_idx += 1
             continue
           return None
         if buid in fresh_init:
           elt, const_expr, is_init = fresh_init[buid]
           if not is_init or op not in _SCATTER_MERGE_OPS or not _scatter_identity_matches(const_expr, op):
             return None
-          scattered_bufs[buid] = ("fresh_merge", op, None, elt)
+          scattered_bufs[buid] = ("fresh_merge", op, None, elt, None)
           fresh_init.pop(buid, None)
         elif buid in copy_init:
           arg_idx, elt = copy_init[buid]
           if op not in _SCATTER_MERGE_OPS and op != "assign":
             return None
-          scattered_bufs[buid] = ("copy_chain", op, arg_idx, elt)
+          scattered_bufs[buid] = ("copy_chain", op, arg_idx, elt, None)
           copy_init.pop(buid, None)
         elif buid in param_info and param_info[buid][1].writes:
           arg_idx, param = param_info[buid]
           if op not in _SCATTER_MERGE_OPS and op != "assign":
             return None
-          scattered_bufs[buid] = ("inplace", op, arg_idx, param.buf.type.elt)
+          scattered_bufs[buid] = ("inplace", op, arg_idx, param.buf.type.elt, None)
         else:
           return None
+        u_idx += 1
       continue
 
     return None
@@ -4129,7 +4237,7 @@ def _analyze_streamable_scatter(
   # Ensure copy_chain and inplace target params are never read/written elsewhere or aliased across outputs
   used_chain_args: set[int] = set()
   inplace_args: list[int] = []
-  for mode, _, t_arg, _ in scattered_bufs.values():
+  for mode, _, t_arg, _, _ in scattered_bufs.values():
     if mode == "copy_chain":
       assert t_arg is not None
       if t_arg in read_non_copy_params or t_arg in written_non_scatter_params or t_arg in used_chain_args:
@@ -4143,16 +4251,22 @@ def _analyze_streamable_scatter(
       inplace_args.append(t_arg)
 
   if not fn.results:
-    if all(mode == "inplace" for mode, _, _, _ in scattered_bufs.values()):
+    if all(mode == "inplace" for mode, _, _, _, _ in scattered_bufs.values()):
       return _ScatterStreamPlan(targets=(), n_results=0, inplace_arg_indices=tuple(sorted(set(inplace_args))))
     return None
 
   targets: list[_ScatterTargetPlan] = []
   seen_chain_bufs: set[int] = set()
+  res_uid_to_idx: dict[int, int] = {}
   for res_idx, r in enumerate(fn.results):
     if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in scattered_bufs):
       return None
-    mode, op, t_arg, elt = scattered_bufs[r.buf.uid]
+    res_uid_to_idx[r.buf.uid] = res_idx
+
+  emitted_groups: set[int] = set()
+  for res_idx, r in enumerate(fn.results):
+    assert isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
+    mode, op_or_fn, t_arg, elt, gid = scattered_bufs[r.buf.uid]
     if mode == "inplace":
       assert t_arg is not None
       target_param = fn.params[t_arg]
@@ -4174,7 +4288,28 @@ def _analyze_streamable_scatter(
     else:
       if not _is_full_c_contiguous_result(r, scalar_defs):
         return None
-    mfn = _make_binop_merge(op, elt) if mode == "fresh_merge" else None
+    if gid is not None:
+      if gid in emitted_groups:
+        continue
+      grp_mfn, grp_uids = fold_groups[gid]
+      if not all(g_uid in res_uid_to_idx for g_uid in grp_uids):
+        return None
+      grp_res_indices = tuple(res_uid_to_idx[g_uid] for g_uid in grp_uids)
+      emitted_groups.add(gid)
+      targets.append(
+        _ScatterTargetPlan(
+          result_idx=grp_res_indices[0],
+          mode="fresh_merge",
+          merge_fn=grp_mfn,
+          target_arg_idx=None,
+          result_indices=grp_res_indices,
+        )
+      )
+      continue
+    if mode == "fresh_merge":
+      mfn = op_or_fn if callable(op_or_fn) else _make_binop_merge(op_or_fn, elt)
+    else:
+      mfn = None
     targets.append(_ScatterTargetPlan(result_idx=res_idx, mode=mode, merge_fn=mfn, target_arg_idx=t_arg))
 
   return _ScatterStreamPlan(
@@ -6914,7 +7049,15 @@ def run_with_vram_budget(
               ri = tgt.result_idx
               if tgt.mode == "fresh_merge":
                 assert tgt.merge_fn is not None
-                acc_leaves_sc[ri] = tgt.merge_fn(acc_leaves_sc[ri], p_leaves[ri])
+                if len(tgt.result_indices) > 1:
+                  merged_tup = tgt.merge_fn(
+                    tuple(acc_leaves_sc[i] for i in tgt.result_indices),
+                    tuple(p_leaves[i] for i in tgt.result_indices),
+                  )
+                  for i, mv in zip(tgt.result_indices, merged_tup, strict=True):
+                    acc_leaves_sc[i] = mv
+                else:
+                  acc_leaves_sc[ri] = tgt.merge_fn(acc_leaves_sc[ri], p_leaves[ri])
               else:
                 # copy_chain or inplace: latest chunk already folded prior state
                 acc_leaves_sc[ri] = p_leaves[ri]

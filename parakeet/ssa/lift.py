@@ -3367,7 +3367,9 @@ class _Lifter:
                 if u.fold is None
                 else self._lift_fold(
                   u.fold,
-                  loop_vars=lvars | {u.fold.a.uid, u.fold.b.uid},
+                  loop_vars=lvars
+                  | {u.fold.a.uid, u.fold.b.uid}
+                  | {uid for c in u.fold.carries for uid in (c.a.uid, c.b.uid)},
                   hoist_block=None,
                   loop_shape=None,
                   loop_indices=None,

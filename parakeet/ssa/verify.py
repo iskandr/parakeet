@@ -369,8 +369,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         check_expr(d, vis_ssa, vis_vars, "legacy IndexScatter shape")
       check_expr(s.dest_size, vis_ssa, vis_vars, "legacy IndexScatter dest_size")
       for u in s.updates:
-        if u.fold is not None and u.fold.init is not None:
-          check_expr(u.fold.init, vis_ssa, vis_vars, "legacy IndexScatter fold init")
+        if u.fold is not None:
+          if u.fold.init is not None:
+            check_expr(u.fold.init, vis_ssa, vis_vars, "legacy IndexScatter fold init")
+          for c in u.fold.carries:
+            if c.init is not None:
+              check_expr(c.init, vis_ssa, vis_vars, "legacy IndexScatter fold carry init")
       mv = vis_vars.mark()
       for v in s.index:
         vis_vars.add(v.uid)
@@ -383,9 +387,14 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           mfc = vis_vars.mark()
           vis_vars.add(u.fold.a.uid)
           vis_vars.add(u.fold.b.uid)
+          for c in u.fold.carries:
+            vis_vars.add(c.a.uid)
+            vis_vars.add(c.b.uid)
           for sub in u.fold.combine:
             check_legacy_stmt(sub, vis_ssa, vis_vars)
           check_expr(u.fold.combined, vis_ssa, vis_vars, "legacy IndexScatter fold combiner")
+          for c in u.fold.carries:
+            check_expr(c.combined, vis_ssa, vis_vars, "legacy IndexScatter fold carry combiner")
           vis_vars.pop_to(mfc)
       if s.where is not None:
         check_expr(s.where, vis_ssa, vis_vars, "legacy IndexScatter where")
@@ -753,7 +762,15 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
             phase,
             f"ssa.Scatter arity mismatch: {len(inits)} init_tensors, {len(s.updates)} updates, {len(results)} results",
           )
+        expect_carries = 0
         for u in s.updates:
+          if expect_carries > 0:
+            if u.op != "fold_carry":
+              _fail(fn, phase, f"ssa.Scatter expected coupled op='fold_carry', got {u.op!r}")
+            expect_carries -= 1
+            continue
+          if u.op == "fold_carry":
+            _fail(fn, phase, "ssa.Scatter op='fold_carry' must immediately follow an owning op='fold' update")
           if u.op == "assign" and not s.ordered:
             _fail(
               fn,
@@ -763,8 +780,11 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           if u.op == "fold":
             if u.fold is None or not isinstance(u.fold, ir.Fold):
               _fail(fn, phase, "ssa.Scatter with op='fold' requires a valid ir.Fold")
+            expect_carries = len(u.fold.carries)
           elif u.op not in VALID_SCATTER_OPS:
             _fail(fn, phase, f"ssa.Scatter has invalid op {u.op!r}")
+        if expect_carries != 0:
+          _fail(fn, phase, f"ssa.Scatter missing {expect_carries} coupled 'fold_carry' update(s)")
         for it in inits:
           if it.uid not in vis_ssa:
             _fail(fn, phase, f"ssa.Scatter init_tensor {it!r} used before definition")
@@ -797,12 +817,20 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           if u.fold is not None:
             if u.fold.init is not None:
               check_expr(u.fold.init, vis_ssa, vis_vars, "ssa.Scatter fold init")
+            for c in u.fold.carries:
+              if c.init is not None:
+                check_expr(c.init, vis_ssa, vis_vars, "ssa.Scatter fold carry init")
             mfc = vis_vars.mark()
             vis_vars.add(u.fold.a.uid)
             vis_vars.add(u.fold.b.uid)
+            for c in u.fold.carries:
+              vis_vars.add(c.a.uid)
+              vis_vars.add(c.b.uid)
             for sub in u.fold.combine:
               check_legacy_stmt(sub, vis_ssa, vis_vars)
             check_expr(u.fold.combined, vis_ssa, vis_vars, "ssa.Scatter fold combiner")
+            for c in u.fold.carries:
+              check_expr(c.combined, vis_ssa, vis_vars, "ssa.Scatter fold carry combiner")
             vis_vars.pop_to(mfc)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):

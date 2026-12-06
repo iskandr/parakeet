@@ -907,7 +907,9 @@ class ScatterUpdate:
 
   ``op`` may be a primitive hardware-accelerated op (``"add"``, ``"mul"``,
   ``"min"``, ``"max"``, bitwise ops), ``"fold"`` with an arbitrary user-defined
-  :class:`Fold` combiner in ``fold``, or ``"assign"`` (ordered last-write-wins).
+  :class:`Fold` combiner in ``fold`` (optionally followed immediately by
+  ``len(fold.carries)`` coupled ``"fold_carry"`` updates for multi-field
+  combiners), or ``"assign"`` (ordered last-write-wins).
   ``associative`` and ``commutative`` are inferred from the combiner IR via
   :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir` and
   govern whether thread-privatized parallel merge or lock-free GPU atomics are
@@ -1178,6 +1180,10 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
         out.append(u.fold.combined)
         if u.fold.init is not None:
           out.append(u.fold.init)
+        for c in u.fold.carries:
+          out.append(c.combined)
+          if c.init is not None:
+            out.append(c.init)
     return tuple(out)
   if isinstance(s, IndexTile):
     out = list(s.shape) + [d for d in s.tile_shape if d is not None]
@@ -1256,6 +1262,8 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
     for u in s.updates:
       if u.fold is not None:
         defs.extend((u.fold.result, u.fold.a, u.fold.b))
+        for c in u.fold.carries:
+          defs.extend((c.result, c.a, c.b))
     return tuple(defs)
   if isinstance(s, IndexTile):
     defs: list[Var] = [*s.origin, *s.extent]
