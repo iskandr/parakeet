@@ -465,6 +465,34 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         red_s.scope,
         hint(red_s, accs),
       )
+    elif red_s.where is not None:
+      # Unseeded filtered reduction: element 0 may be masked out, so seed on the first
+      # active element (where red_s.where is True) using a has_val guard.
+      has_val = Var("has_val", Bool)
+      dst_lp.emit(Assign(has_val, Const(False, Bool)))
+      for acc, pas in zip(accs, p_accs):
+        dst_lp.emit(Assign(acc, Const(False if acc.type is Bool else 0, acc.type)))
+        for pa in pas:
+          dst_lp.emit(Assign(pa, Const(False if pa.type is Bool else 0, pa.type)))
+      blk = list(red_body)
+      then_step: list = []
+      sub_step = dst_lp.sub(then_step, red_s.scope)
+      for f, acc, pas, sc in zip(red_folds, accs, p_accs, red_scratch):
+        step(sub_step, f, acc, f.value, sc, pas, [cy.value for cy in f.carries])
+      else_seed: list = []
+      for f, acc, pas in zip(red_folds, accs, p_accs):
+        else_seed.append(Assign(acc, cast(f.value, acc.type)))
+        for cy, pa in zip(f.carries, pas):
+          else_seed.append(Assign(pa, cast(cy.value, pa.type)))
+      else_seed.append(Assign(has_val, Const(True, Bool)))
+      blk.append(If(has_val, then_step, else_seed))
+      wrapped = [*red_s.pre, If(red_s.where, blk, []), ir.ReleaseScope(red_s.scope)]
+      dst_lp.nest(shape, red_s.index, wrapped, red_s.scope)
+      if check_empty:
+        for f in red_folds:
+          if f.empty is not None:
+            dst_lp.emit(ir.Check(has_val, f.empty))
+            break
     else:
       if check_empty:
         check_not_empty(dst_lp)
@@ -553,7 +581,9 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
   if (
     _is_parallel(s)
     and all(f.op is not None for f in folds)
-    and (s.where is None or all(f.op != "structured" for f in folds))
+    and (
+      s.where is None or all(not f.carries and not f.combine and identity(f.op, f.a.type) is not None for f in folds)
+    )
   ):
     heavy_flag = depth(body) > 0
     is_cpu = target is None or not target.is_gpu

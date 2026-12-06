@@ -305,17 +305,32 @@ def _same_dim(a: ir.Expr, b: ir.Expr) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _clone_legacy_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
+def _clone_legacy_stmt(
+  s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr], *, shared: set[int] | None = None
+) -> ir.Stmt:
   if isinstance(s, ir.Assign):
-    nv = ir.Var(s.var.name, s.var.type)
     rhs = subst_ssa_expr(s.value, vm, sm)
-    vm[s.var.uid] = nv
+    if shared is not None and s.var.uid in shared and isinstance(vm.get(s.var.uid), ir.Var):
+      nv = vm[s.var.uid]
+      assert isinstance(nv, ir.Var)
+    else:
+      nv = ir.Var(s.var.name, s.var.type)
+      vm[s.var.uid] = nv
     return ir.Assign(nv, rhs)
   if isinstance(s, ir.If):
     cond = subst_ssa_expr(s.cond, vm, sm)
+    branch_written: dict[int, ir.Var] = {}
+    for sub in ir.walk_stmts([*s.then, *s.orelse]):
+      if isinstance(sub, ir.Assign) and sub.var.uid not in branch_written:
+        branch_written[sub.var.uid] = sub.var
+    sub_shared = set(shared) if shared is not None else set()
+    for uid, v in branch_written.items():
+      if uid not in vm or not isinstance(vm[uid], ir.Var):
+        vm[uid] = ir.Var(v.name, v.type)
+      sub_shared.add(uid)
     t_vm, e_vm = dict(vm), dict(vm)
-    tb = [_clone_legacy_stmt(st, t_vm, sm) for st in s.then]
-    eb = [_clone_legacy_stmt(st, e_vm, sm) for st in s.orelse]
+    tb = [_clone_legacy_stmt(st, t_vm, sm, shared=sub_shared) for st in s.then]
+    eb = [_clone_legacy_stmt(st, e_vm, sm, shared=sub_shared) for st in s.orelse]
     return ir.If(cond, tb, eb)
   return s
 
@@ -3275,27 +3290,73 @@ class _JVPBuilder:
 
     ssa_to_var: dict[int, ir.Expr] = {}
 
-    def _push_ir_expr(expr: ir.Expr) -> ir.Expr | None:
+    def _push_ir_expr(expr: ir.Expr, dst_blk: list[ir.Stmt]) -> ir.Expr | None:
       tmp_blk: list[ssa.Stmt] = []
       res = self._push_expr(expr, tmp_blk)
       for st in tmp_blk:
         assert isinstance(st, ssa.Const)
         nv = ir.Var(st.result.name, st.result.dtype)
         rhs = subst_ssa_expr(st.value, ssa_map=ssa_to_var)
-        comb_stmts.append(ir.Assign(nv, rhs))
+        dst_blk.append(ir.Assign(nv, rhs))
         ssa_to_var[st.result.uid] = nv
       if res is not None:
         res = subst_ssa_expr(res, ssa_map=ssa_to_var)
       return res
 
-    for st in f_clone.combine:
-      comb_stmts.append(st)
-      if isinstance(st, ir.Assign) and is_float(st.var):
-        dt = _push_ir_expr(st.value)
-        if dt is not None:
-          dv = ir.Var(f"d_{st.var.name}", st.var.type)
-          comb_stmts.append(ir.Assign(dv, _cast_scalar(dt, st.var.type)))
-          self.tang_var[st.var.uid] = dv
+    def _collect_float_assigned_vars(stmts: list[ir.Stmt]) -> list[ir.Var]:
+      seen_u: set[int] = set()
+      found: list[ir.Var] = []
+      for st in ir.walk_stmts(stmts):
+        if isinstance(st, ir.Assign) and is_float(st.var) and st.var.uid not in seen_u:
+          seen_u.add(st.var.uid)
+          found.append(st.var)
+      return found
+
+    def _jvp_combine_block(
+      stmts: list[ir.Stmt], dst_blk: list[ir.Stmt], shared_dvars: dict[int, ir.Var] | None = None
+    ) -> None:
+      for st in stmts:
+        if isinstance(st, ir.Assign):
+          dst_blk.append(st)
+          if is_float(st.var):
+            dt = _push_ir_expr(st.value, dst_blk)
+            if shared_dvars is not None and st.var.uid in shared_dvars:
+              dv = shared_dvars[st.var.uid]
+              dst_blk.append(
+                ir.Assign(dv, _cast_scalar(dt, st.var.type) if dt is not None else _zero_const(st.var.type))
+              )
+              self.tang_var[st.var.uid] = dv
+            elif dt is not None:
+              dv = ir.Var(f"d_{st.var.name}", st.var.type)
+              dst_blk.append(ir.Assign(dv, _cast_scalar(dt, st.var.type)))
+              self.tang_var[st.var.uid] = dv
+        elif isinstance(st, ir.If):
+          before_tang = dict(self.tang_var)
+          branch_vars = _collect_float_assigned_vars([*st.then, *st.orelse])
+          branch_dvs: dict[int, ir.Var] = {}
+          for bv in branch_vars:
+            if shared_dvars is not None and bv.uid in shared_dvars:
+              dv = shared_dvars[bv.uid]
+            else:
+              dv = ir.Var(f"d_{bv.name}", bv.type)
+              prev = before_tang.get(bv.uid)
+              dst_blk.append(ir.Assign(dv, _cast_scalar(prev, bv.type) if prev is not None else _zero_const(bv.type)))
+            branch_dvs[bv.uid] = dv
+          merged_shared = dict(shared_dvars) if shared_dvars is not None else {}
+          merged_shared.update(branch_dvs)
+          t_blk: list[ir.Stmt] = []
+          self.tang_var = dict(before_tang)
+          _jvp_combine_block(st.then, t_blk, merged_shared)
+          e_blk: list[ir.Stmt] = []
+          self.tang_var = dict(before_tang)
+          _jvp_combine_block(st.orelse, e_blk, merged_shared)
+          dst_blk.append(ir.If(st.cond, t_blk, e_blk))
+          self.tang_var = dict(before_tang)
+          self.tang_var.update(branch_dvs)
+        else:
+          dst_blk.append(st)
+
+    _jvp_combine_block(f_clone.combine, comb_stmts)
 
     extra_carries: list[ir.Carry] = []
     extra_results: list[ssa.Val] = []
@@ -3303,7 +3364,7 @@ class _JVPBuilder:
       rv, _, _, val_e, comb_e, init_e = all_fields[k]
       t = rv.dtype
       dval = self._push_expr(val_e, jbody)
-      dcomb = _push_ir_expr(comb_e)
+      dcomb = _push_ir_expr(comb_e, comb_stmts)
       dinit = self._push_expr(init_e, out) if init_e is not None else None
       dr_var = ir.Var(f"d_{rv.name}_r", t)
       extra_carries.append(
@@ -3747,6 +3808,49 @@ class _JVPBuilder:
     return jvp_fn
 
 
+def _lower_combine_ir_to_ssa(
+  stmts: list[ir.Stmt],
+  cvm: dict[int, ir.Expr],
+  sm: dict[int, ir.Expr],
+  out_blk: list[ssa.Stmt],
+) -> None:
+  """Lower pure scalar ``ir.Fold.combine`` statements (``Assign`` and ``If``) to SSA ``Const`` / ``If``+``Phi``."""
+  for st in stmts:
+    if isinstance(st, ir.Comment):
+      continue
+    if isinstance(st, ir.Assign):
+      nv = ssa.Val(st.var.name, st.var.type.strong)
+      out_blk.append(ssa.Const(nv, subst_ssa_expr(st.value, cvm, sm)))
+      cvm[st.var.uid] = nv
+    elif isinstance(st, ir.If):
+      cond = subst_ssa_expr(st.cond, cvm, sm)
+      t_cvm = dict(cvm)
+      e_cvm = dict(cvm)
+      t_blk: list[ssa.Stmt] = []
+      e_blk: list[ssa.Stmt] = []
+      _lower_combine_ir_to_ssa(st.then, t_cvm, sm, t_blk)
+      _lower_combine_ir_to_ssa(st.orelse, e_cvm, sm, e_blk)
+      written: list[ir.Var] = []
+      seen_u: set[int] = set()
+      for sub in ir.walk_stmts([*st.then, *st.orelse]):
+        if isinstance(sub, ir.Assign) and sub.var.uid not in seen_u:
+          seen_u.add(sub.var.uid)
+          written.append(sub.var)
+      phis: list[ssa.Phi] = []
+      for wv in written:
+        ft = wv.type.strong
+        t_val = t_cvm.get(wv.uid, _zero_const(ft))
+        e_val = e_cvm.get(wv.uid, _zero_const(ft))
+        t_s = t_val if isinstance(t_val, ssa.Val) else _emit_const(t_blk, _cast_scalar(t_val, ft), f"{wv.name}_t")
+        e_s = e_val if isinstance(e_val, ssa.Val) else _emit_const(e_blk, _cast_scalar(e_val, ft), f"{wv.name}_e")
+        phi_v = ssa.Val(wv.name, ft)
+        phis.append(ssa.Phi(phi_v, t_s, e_s))
+        cvm[wv.uid] = phi_v
+      out_blk.append(ssa.If(cond, t_blk, e_blk, tuple(phis)))
+    else:
+      raise UnsupportedError(f"unsupported statement in fold.combine: {type(st).__name__}")
+
+
 def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
   """Normalize a 1D ``ssa.Recur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
   assert s.scan_fold is not None
@@ -3762,13 +3866,7 @@ def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
   for c in f.carries:
     bvm[c.b.uid] = c.value
   step_body: list[ssa.Stmt] = list(s.step_body)
-  for st in f.combine:
-    if isinstance(st, ir.Assign):
-      nv = ssa.Val(st.var.name, st.var.type.strong)
-      step_body.append(ssa.Const(nv, subst_ssa_expr(st.value, bvm)))
-      bvm[st.var.uid] = nv
-    else:
-      raise UnsupportedError(f"unsupported statement in scan_fold.combine: {type(st).__name__}")
+  _lower_combine_ir_to_ssa(f.combine, bvm, {}, step_body)
   comb_main = subst_ssa_expr(f.combined, bvm)
   comb_carries = [subst_ssa_expr(c.combined, bvm) for c in f.carries]
   is_first = ops.cmp("eq", s.indices[0], ops.ZERO)
@@ -5991,9 +6089,7 @@ class _VJPBuilder:
           s, f, p_res, p_out, p_cs[0], d_p, d_cs[0], outer_shape, outer_indices, outer_pre, remat_sm
         )
       else:
-        if outer_shape:
-          raise UnsupportedError("general custom Fold+Carry VJP nested inside ssa.Map is not yet supported")
-        self._vjp_reduce_general_via_recur(s, f, d_p, d_cs, remat_sm)
+        self._vjp_reduce_general_via_recur(s, f, d_p, d_cs, outer_shape, outer_indices, outer_pre, remat_sm)
 
   def _vjp_reduce_body_with_dval(
     self,
@@ -6439,83 +6535,205 @@ class _VJPBuilder:
     f: ir.Fold,
     d_p: ir.Expr | None,
     d_cs: tuple[ir.Expr | None, ...],
+    outer_shape: tuple[ir.Expr, ...],
+    outer_indices: tuple[ir.Var, ...],
+    outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
-    """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (e.g. Welford) via 1D ``ssa.Recur``."""
-    if len(s.shape) != 1:
-      raise UnsupportedError("general custom Fold+Carry VJP currently supports 1D reductions")
-    n_expr = s.shape[0]
+    """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (1D, multi-axis, or nested in ``ssa.Map``)
+    via ``ssa.Recur`` over ``(*outer_shape, prod(s.shape))`` with causal offset ``(0, ..., 0, -1)``."""
+    # Flatten multi-axis reduction shape into a single linear reduction extent total_red
+    if len(s.shape) == 1:
+      total_red: ir.Expr = s.shape[0]
+    else:
+      total_red = s.shape[0]
+      for d in s.shape[1:]:
+        total_red = ops.imul(total_red, d)
+
+    outer_r_idx = tuple(ir.Var(f"gro_{k}", Int64) for k in range(len(outer_shape)))
     i_var = ir.Var("gr_i", Int64)
-    vm: dict[int, ir.Expr] = {s.indices[0].uid: i_var}
+    rec_shape = (*outer_shape, total_red)
+    rec_indices = (*outer_r_idx, i_var)
+    rec_offsets = ((*([0] * len(outer_shape)), -1),)
+    rec_normal = (*([0] * len(outer_shape)), 1)
+
+    vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(outer_indices, outer_r_idx)}
     sm: dict[int, ir.Expr] = dict(remat_sm)
-    fields: list[ScalarType] = [f.a.type.strong, *(c.a.type.strong for c in f.carries)]
+    step_body: list[ssa.Stmt] = _clone_ssa_block(outer_pre, vm, sm, suffix="_gro") if outer_pre else []
+
+    # Recover reduction coordinates from linear i_var in row-major order
+    if len(s.shape) == 1:
+      vm[s.indices[0].uid] = i_var
+    else:
+      strides: list[ir.Expr] = [ops.ONE] * len(s.shape)
+      for k in range(len(s.shape) - 2, -1, -1):
+        strides[k] = ops.imul(strides[k + 1], s.shape[k + 1])
+      rem: ir.Expr = i_var
+      for k, (idx_v, st_e) in enumerate(zip(s.indices, strides)):
+        if k == len(s.shape) - 1:
+          vm[idx_v.uid] = rem
+        else:
+          q_v = _emit_const(step_body, ops.idiv(rem, st_e), f"gr_c{k}")
+          r_v = _emit_const(step_body, ops.imod(rem, st_e), f"gr_r{k}")
+          vm[idx_v.uid] = q_v
+          rem = r_v
+
+    state_fields: list[ScalarType] = [f.a.type.strong, *(c.a.type.strong for c in f.carries)]
+    n_state = len(state_fields)
+    # When f.init is None and s.where is present, track a Bool `has_val` carry so the first
+    # active element seeds directly even when s.where is False at i == 0 (fixes uninitialized
+    # filtered fold mis-seeding).
+    track_has_val = f.init is None and s.where is not None
+    fields: list[ScalarType] = [*state_fields, Bool] if track_has_val else list(state_fields)
     preds = tuple(ir.Var(f"gr_p{k}", ft) for k, ft in enumerate(fields))
-    inits = tuple(
-      subst_ssa_expr(ie, ssa_map=remat_sm) if ie is not None else _zero_const(ft)
-      for ie, ft in zip((f.init, *(c.init for c in f.carries)), fields)
-    )
-    step_body = _clone_ssa_block(s.pre, vm, sm, suffix="_gr")
+    zero_inits = tuple(ir.Const(False, Bool) if ft is Bool else _zero_const(ft) for ft in fields)
+
+    step_body.extend(_clone_ssa_block(s.pre, vm, sm, suffix="_gr"))
     step_body.extend(_clone_ssa_block(s.body, vm, sm, suffix="_gr"))
-    # Map fold.a / carries.a -> preds, fold.b / carries.b -> step values
+
+    is_first_idx = ops.cmp("eq", i_var, ops.ZERO)
+    # Seeded folds: inject f.init / c.init at i == 0 inside step_body so outer-dependent seeds
+    # (referencing outer_indices / outer_pre) differentiate cleanly through _vjp_recur!
+    if f.init is not None:
+      init_exprs = tuple(
+        _cast_scalar(subst_ssa_expr(ie, vm, sm), ft) if ie is not None else _zero_const(ft)
+        for ie, ft in zip((f.init, *(c.init for c in f.carries)), state_fields)
+      )
+      eff_preds: tuple[ir.Expr, ...] = tuple(
+        ops.select(is_first_idx, ie, pv) for ie, pv in zip(init_exprs, preds[:n_state])
+      )
+    else:
+      init_exprs = ()
+      eff_preds = preds[:n_state]
+
+    # Map fold.a / carries.a -> eff_preds, fold.b / carries.b -> step values
     cvm = dict(vm)
-    cvm[f.a.uid] = preds[0]
+    cvm[f.a.uid] = eff_preds[0]
     cvm[f.b.uid] = subst_ssa_expr(f.value, vm, sm)
     for k, c in enumerate(f.carries):
-      cvm[c.a.uid] = preds[k + 1]
+      cvm[c.a.uid] = eff_preds[k + 1]
       cvm[c.b.uid] = subst_ssa_expr(c.value, vm, sm)
-    for st in f.combine:
-      if isinstance(st, ir.Assign):
-        nv = ssa.Val(st.var.name, st.var.type.strong)
-        step_body.append(ssa.Const(nv, subst_ssa_expr(st.value, cvm, sm)))
-        cvm[st.var.uid] = nv
-      else:
-        raise UnsupportedError(f"unsupported combine stmt in general Fold VJP: {type(st).__name__}")
-    raw_next = (
-      subst_ssa_expr(f.combined, cvm, sm),
-      *(subst_ssa_expr(c.combined, cvm, sm) for c in f.carries),
+    _lower_combine_ir_to_ssa(f.combine, cvm, sm, step_body)
+    raw_next: tuple[ir.Expr, ...] = (
+      _cast_scalar(subst_ssa_expr(f.combined, cvm, sm), state_fields[0]),
+      *(_cast_scalar(subst_ssa_expr(c.combined, cvm, sm), state_fields[k + 1]) for k, c in enumerate(f.carries)),
     )
     if f.init is None:
-      # Without an initial value, element i == 0 seeds the accumulator directly (without running combine)!
-      first_vals = (cvm[f.b.uid], *(cvm[c.b.uid] for c in f.carries))
-      is_first = ops.cmp("eq", i_var, ops.ZERO)
-      raw_next = tuple(ops.select(is_first, fv, nv) for fv, nv in zip(first_vals, raw_next))
-    if s.where is not None:
+      first_vals = (
+        _cast_scalar(cvm[f.b.uid], state_fields[0]),
+        *(_cast_scalar(cvm[c.b.uid], state_fields[k + 1]) for k, c in enumerate(f.carries)),
+      )
+      if track_has_val:
+        pred_has_val = preds[n_state]
+        w_e = subst_ssa_expr(s.where, vm, sm)
+        first_active = ops.land(w_e, ops.lnot(pred_has_val))
+        raw_next = tuple(ops.select(first_active, fv, nv) for fv, nv in zip(first_vals, raw_next))
+        next_vals: tuple[ir.Expr, ...] = (
+          *(ops.select(w_e, nv, pv) for nv, pv in zip(raw_next, preds[:n_state])),
+          ops.lor(pred_has_val, w_e),
+        )
+      else:
+        raw_next = tuple(ops.select(is_first_idx, fv, nv) for fv, nv in zip(first_vals, raw_next))
+        next_vals = raw_next
+    elif s.where is not None:
       w_e = subst_ssa_expr(s.where, vm, sm)
-      next_vals = tuple(ops.select(w_e, nv, pv) for nv, pv in zip(raw_next, preds))
+      next_vals = tuple(ops.select(w_e, nv, ep) for nv, ep in zip(raw_next, eff_preds))
     else:
       next_vals = raw_next
 
     # Run forward grid ssa.Recur and differentiate it using our exact ssa.Recur VJP!
-    grid_res = tuple(ssa.Val(f"gr_h{k}", TensorType(ft, (n_expr,))) for k, ft in enumerate(fields))
+    grid_res = tuple(ssa.Val(f"gr_h{k}", TensorType(ft, rec_shape)) for k, ft in enumerate(fields))
     synth_recur = ssa.Recur(
-      shape=(n_expr,),
-      indices=(i_var,),
-      offsets=((-1,),),
+      shape=rec_shape,
+      indices=rec_indices,
+      offsets=rec_offsets,
       fields=tuple(fields),
-      init_regions=(RecurInitRegion(inits),),
+      init_regions=(RecurInitRegion(zero_inits),),
       step_body=step_body,
       results=grid_res,
       predecessors=(preds,),
       next_vals=next_vals,
-      initial=inits,
+      initial=zero_inits,
+      normal=rec_normal,
     )
     self.bwd_body.append(synth_recur)
-    # Seed cotangents at final element (n_expr - 1)
+
+    # Seed cotangents at final element (total_red - 1) across all outer_shape coordinates
     all_d = (d_p, *d_cs)
-    for gr, dg, ft in zip(grid_res, all_d, fields):
-      if dg is not None and ft.kind == "f":
-        ti = ir.Var("gr_ti", Int64)
-        seed_t = ssa.Val(f"g_{gr.name}", TensorType(ft, (n_expr,)))
-        self.bwd_body.append(
-          ssa.Map(
-            (n_expr,),
-            (ti,),
-            [],
-            (seed_t,),
-            (ops.select(ops.cmp("eq", ti, ops.isub(n_expr, ops.ONE)), _cast_scalar(dg, ft), _zero_const(ft)),),
-          )
-        )
-        self.adj[gr.uid] = seed_t
+    live_seed_specs = [
+      (k, grid_res[k], dg, state_fields[k])
+      for k, dg in enumerate(all_d)
+      if dg is not None and state_fields[k].kind == "f"
+    ]
+    if live_seed_specs:
+      s_outer_idx = tuple(ir.Var(f"grs_o{k}", Int64) for k in range(len(outer_shape)))
+      ti = ir.Var("gr_ti", Int64)
+      s_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(outer_indices, s_outer_idx)}
+      s_sm: dict[int, ir.Expr] = dict(remat_sm)
+      s_body = _clone_ssa_block(outer_pre, s_vm, s_sm, suffix="_grs") if outer_pre else []
+      at_last = ops.cmp("eq", ti, ops.isub(total_red, ops.ONE))
+      seed_vals: list[ssa.Val] = []
+      seed_yields: list[ir.Expr] = []
+      for _, gr, dg, ft in live_seed_specs:
+        dg_c = subst_ssa_expr(dg, s_vm, s_sm)
+        st_val = ssa.Val(f"g_{gr.name}", TensorType(ft, rec_shape))
+        seed_vals.append(st_val)
+        seed_yields.append(ops.select(at_last, _cast_scalar(dg_c, ft), _zero_const(ft)))
+        self.adj[gr.uid] = st_val
+      self.bwd_body.append(ssa.Map(rec_shape, (*s_outer_idx, ti), s_body, tuple(seed_vals), tuple(seed_yields)))
+
+    # If seeded and total_red == 0 (empty reduction), propagate d_p / d_cs directly to f.init / c.init
+    if f.init is not None and live_seed_specs:
+      is_empty = ops.cmp("le", total_red, ops.ZERO)
+      e_outer_idx = tuple(ir.Var(f"gre_o{k}", Int64) for k in range(len(outer_shape)))
+      e_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(outer_indices, e_outer_idx)}
+      e_sm: dict[int, ir.Expr] = dict(remat_sm)
+      e_local: list[ssa.Stmt] = _clone_ssa_block(outer_pre, e_vm, e_sm, suffix="_gre") if outer_pre else []
+      e_inits = (f.init, *(c.init for c in f.carries))
+      if not outer_shape:
+        for k, _, dg, ft in live_seed_specs:
+          ie = e_inits[k]
+          if ie is not None:
+            d_empty = ops.select(is_empty, _cast_scalar(dg, ft), _zero_const(ft))
+            self._backprop_top_level(subst_ssa_expr(ie, e_vm, e_sm), d_empty)
+      else:
+        internal_e_uids = {v.uid for sub in walk_ssa_stmts(e_local) for v in ssa_stmt_defs(sub)}
+        e_adj: dict[int, ir.Expr] = {}
+        e_pb = _DomainPullback()
+
+        def _on_e_ssa(v: ssa.Val, a: ir.Expr) -> None:
+          if v.uid in internal_e_uids:
+            prev = e_adj.get(v.uid)
+            e_adj[v.uid] = (
+              _emit_const(e_local, a, f"lea_{v.name}")
+              if prev is None
+              else _emit_const(e_local, _fop("add", v.dtype, prev, a), f"lea_{v.name}")
+            )
+          elif _is_float_val(v):
+            entry = e_pb.scalar_contribs.get(v.uid)
+            if entry is None:
+              e_pb.scalar_contribs[v.uid] = (v, [a])
+            else:
+              entry[1].append(a)
+
+        def _on_e_get(g: TensorGet, a: ir.Expr) -> None:
+          if _is_float_val(g.tensor):
+            e_pb.tensor_contribs.append((g.tensor, g.coords, a))
+
+        any_init_diff = False
+        for k, _, dg, ft in live_seed_specs:
+          ie = e_inits[k]
+          if ie is not None:
+            ie_c = subst_ssa_expr(ie, e_vm, e_sm)
+            dg_c = subst_ssa_expr(dg, e_vm, e_sm)
+            d_empty = ops.select(is_empty, _cast_scalar(dg_c, ft), _zero_const(ft))
+            backprop_ssa(ie_c, d_empty, e_local, _on_e_ssa, lambda v, a: None, _on_e_get)
+            any_init_diff = True
+        if any_init_diff:
+          self._backprop_local_stmts(e_local, e_adj, e_local, e_pb, internal_e_uids)
+          if e_pb.scalar_contribs or e_pb.tensor_contribs:
+            self._emit_domain_pullback(outer_shape, e_outer_idx, e_local, e_pb)
+
     self._vjp_recur(synth_recur)
 
   # ---- VJP of ssa.Recur (Reversed Offset Cone + O(sqrt(span)) Policy) ------
