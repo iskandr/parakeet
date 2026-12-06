@@ -34,15 +34,17 @@ from .algebraic_properties import (
   analyze_combiner_ir,
   folds_equivalent_ir,
   infer_homomorphism_ir,
-  infer_semiring_ir,
 )
 from .analysis import IndexFacts, is_pure_expr
 from .index_network import (
+  _apply_combine,
   _collapse_invariant_factors,
+  _combine_ops_equivalent,
+  _combine_sig_tag,
   _coordinates,
   _expr_axes,
+  _extract_equation_combine,
   _init_matches_neutral,
-  _terms,
   plan_and_emit_unified,
 )
 from .lowering import row_major_index
@@ -914,16 +916,15 @@ def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
             p_val_sub = subst_expr(prod.val_expr, p_subst)
             target_fold = prod.fold if prod.epilogue_expr is not None else active_fold_box[0]
             target_elt = prod.fold.result.type if prod.epilogue_expr is not None else active_elt_box[0]
-            if isinstance(p_val_sub, ir.Prim) and p_val_sub.type is target_elt:
-              cand_comb = p_val_sub.op
+            cand_indexes = [*all_indexes, *pr_new]
+            cand_axes_map = {v.uid: i for i, v in enumerate(cand_indexes)}
+            p_extracted = _extract_equation_combine(target_fold, p_val_sub, cand_axes_map, target_elt)
+            if p_extracted is not None:
+              _, cand_comb, raw_p_terms = p_extracted
               if combine_box[0] is None:
-                if infer_semiring_ir(target_fold, cand_comb, target_elt) is not None:
-                  combine_box[0] = cand_comb
-              if combine_box[0] == cand_comb:
-                raw_p_terms = list(_terms(p_val_sub, cand_comb))
+                combine_box[0] = cand_comb
+              if _combine_ops_equivalent(combine_box[0], cand_comb, target_elt):
                 if all(t.type is target_elt and is_pure_expr(t) for t in raw_p_terms):
-                  cand_indexes = [*all_indexes, *pr_new]
-                  cand_axes_map = {v.uid: i for i, v in enumerate(cand_indexes)}
                   raw_p_axes = [_expr_axes(t, cand_axes_map) for t in raw_p_terms]
                   p_terms, _ = _collapse_invariant_factors(raw_p_terms, raw_p_axes, cand_comb, target_elt)
                   if len(p_terms) >= 2:
@@ -960,15 +961,15 @@ def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
     # Dispatch based on whether consumer body is a direct Load (marginal) or a distributive combine expression
     if isinstance(cons.val_expr, ir.Load):
       orig_tree = visit_term(cons.val_expr, c_idx, cons.val_expr)
-    elif isinstance(cons.val_expr, ir.Prim) and cons.val_expr.type is elt:
-      c_op = cons.val_expr.op
-      if infer_semiring_ir(cons.fold, c_op, elt) is None:
+    else:
+      c_axes_map = {v.uid: i for i, v in enumerate(all_indexes)}
+      c_extracted = _extract_equation_combine(cons.fold, cons.val_expr, c_axes_map, elt)
+      if c_extracted is None:
         continue
+      _, c_op, raw_c_terms = c_extracted
       combine_box[0] = c_op
-      raw_c_terms = list(_terms(cons.val_expr, c_op))
       if any(t.type is not elt or not is_pure_expr(t) for t in raw_c_terms):
         continue
-      c_axes_map = {v.uid: i for i, v in enumerate(all_indexes)}
       raw_c_axes = [_expr_axes(t, c_axes_map) for t in raw_c_terms]
       inv_c = [t for t, ax in zip(raw_c_terms, raw_c_axes, strict=True) if not ax]
       act_c = [t for t, ax in zip(raw_c_terms, raw_c_axes, strict=True) if ax]
@@ -982,11 +983,9 @@ def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
         ]
         target_i = non_prod[0] if non_prod else 0
         for ic in inv_c:
-          act_c[target_i] = ops.prim(c_op, (act_c[target_i], ic), elt)
+          act_c[target_i] = _apply_combine(c_op, act_c[target_i], ic, elt)
       c_subtrees = [visit_term(t, c_idx, cons.val_expr) for t in act_c]
       orig_tree = _build_left_tree(c_subtrees)
-    else:
-      continue
 
     combine = combine_box[0]
     if not consumed or combine is None:
@@ -998,7 +997,7 @@ def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
     if (
       active_fold_box[0].op == "add"
       and not active_fold_box[0].combine
-      and combine == "mul"
+      and _combine_sig_tag(combine) == "mul"
       and cross_epilogue_box[0] is None
       and len(factors) >= 3
       and len(cons.out_shape) >= 2

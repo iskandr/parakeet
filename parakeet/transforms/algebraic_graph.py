@@ -31,7 +31,7 @@ from .algebraic_properties import (
   CoupledGroupLaw,
   SemiringLaw,
   analyze_combiner_ir,
-  infer_semiring_ir,
+  infer_reduction_semiring_ir,
 )
 
 # ---------------------------------------------------------------------------
@@ -590,12 +590,9 @@ def _lift_top_stmt(
         body_assigns = [st.value for st in ir.walk_stmts(s.body) if isinstance(st, ir.Assign)]
         uses_coords = _uses_coord_arith([*body_assigns, f.value], coord_uids)
         law = _analyze_fold_law(f)
-        # Check semiring inside reduction
+        # Check semiring inside reduction using complete pairwise expression
         local_defs = {st.var.uid: st.value for st in s.body if isinstance(st, ir.Assign)}
-        fv = f.value
-        while isinstance(fv, ir.Var) and fv.uid in local_defs:
-          fv = local_defs[fv.uid]
-        sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
+        sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=s.index)
         elim_src = _detect_eliminated_source_axes(s.index, (), s.body, [f.value], uid_to_node, node_rank)
         nid = fresh_id("reduce", f.result.uid)
         set_node(
@@ -661,10 +658,7 @@ def _lift_top_stmt(
             r_coord_uids = coord_uids | {v.uid for v in red.index}
             body_assigns = [t.value for t in ir.walk_stmts(red.body) if isinstance(t, ir.Assign)]
             red_uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
-            fv = f.value
-            while isinstance(fv, ir.Var) and fv.uid in local_defs:
-              fv = local_defs[fv.uid]
-            sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
+            sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=(*s.index, *red.index))
             r_trans, r_direct = _block_sources([*red.body, ir.Assign(f.result, f.value)])
             r_direct = {d for d in r_direct if d not in {uid_to_node.get(u) for u in out_uids}}
             elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
@@ -737,10 +731,7 @@ def _lift_top_stmt(
           r_coord_uids = coord_uids | {v.uid for v in red.index}
           body_assigns = [t.value for t in ir.walk_stmts(red.body) if isinstance(t, ir.Assign)]
           uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
-          fv = f.value
-          while isinstance(fv, ir.Var) and fv.uid in local_defs:
-            fv = local_defs[fv.uid]
-          sr = infer_semiring_ir(f, fv.op, f.result.type) if isinstance(fv, ir.Prim) and len(fv.args) == 2 else None
+          sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=(*s.index, *red.index))
           elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
           nid = fresh_id("reduce", st.buf.uid)
           set_node(

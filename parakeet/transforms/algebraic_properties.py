@@ -47,6 +47,7 @@ import numpy as np
 
 from ..ndtypes import Bool, Float32, ScalarType
 from ..syntax import ir, ops
+from ..syntax.clone import Cloner
 from ..syntax.records import Record
 from .analysis import IndexFacts, is_pure_expr
 
@@ -158,6 +159,61 @@ class SemiringLaw:
   right_distributive: bool
   exactness: Exactness
   proof_method: str
+  mul_associative: bool = True
+  mul_commutative: bool = True
+
+
+@dataclass(frozen=True)
+class BinaryOpSpec:
+  """Self-contained pure binary IR payload ``expr(lhs_var, rhs_var)`` with optional local scalar stmts."""
+
+  expr: ir.Expr
+  lhs_var: ir.Var
+  rhs_var: ir.Var
+  body_stmts: tuple[ir.Stmt, ...] = ()
+  prim_op: str | None = None
+
+  @staticmethod
+  def from_prim(op: str, elt: ScalarType) -> BinaryOpSpec:
+    lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
+    return BinaryOpSpec(ops.prim(op, (lx, ry), elt), lx, ry, (), prim_op=op)
+
+  def apply(
+    self,
+    a: ir.Expr,
+    b: ir.Expr,
+    elt: ScalarType,
+    out_stmts: list[ir.Stmt] | None = None,
+  ) -> ir.Expr:
+    """Instantiate this binary payload on operands ``(a, b)``."""
+    if self.prim_op is not None and not self.body_stmts:
+      return ops.prim(self.prim_op, (a, b), elt)
+    lhs_sub: ir.Expr = a
+    rhs_sub: ir.Expr = b
+    if out_stmts is not None:
+      lhs_uses = sum(1 for v in ir.walk_expr(self.expr) if isinstance(v, ir.Var) and v.uid == self.lhs_var.uid)
+      rhs_uses = sum(1 for v in ir.walk_expr(self.expr) if isinstance(v, ir.Var) and v.uid == self.rhs_var.uid)
+      for st in self.body_stmts:
+        for ex in ir.stmt_exprs(st):
+          lhs_uses += sum(1 for v in ir.walk_expr(ex) if isinstance(v, ir.Var) and v.uid == self.lhs_var.uid)
+          rhs_uses += sum(1 for v in ir.walk_expr(ex) if isinstance(v, ir.Var) and v.uid == self.rhs_var.uid)
+      if lhs_uses > 1 and not isinstance(a, (ir.Var, ir.Const)):
+        lv = ir.Var("ml", elt)
+        out_stmts.append(ir.Assign(lv, a))
+        lhs_sub = lv
+      if rhs_uses > 1 and not isinstance(b, (ir.Var, ir.Const)):
+        rv = ir.Var("mr", elt)
+        out_stmts.append(ir.Assign(rv, b))
+        rhs_sub = rv
+    cl = Cloner({self.lhs_var.uid: lhs_sub, self.rhs_var.uid: rhs_sub})
+    if self.body_stmts:
+      cloned = cl.block(list(self.body_stmts))
+      if out_stmts is not None:
+        out_stmts.extend(cloned)
+        return cl.expr(self.expr)
+      defs = {s.var.uid: s.value for s in cloned if isinstance(s, ir.Assign)}
+      return _inline_pure_local_defs(cl.expr(self.expr), defs)
+    return cl.expr(self.expr)
 
 
 @dataclass(frozen=True)
@@ -1886,6 +1942,399 @@ def _prim_identity(op: str, tp: ScalarType) -> Any:
   return val
 
 
+def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
+  """Convert an exact ``Fraction`` to a valid Python scalar in ``tp``, or ``None`` if unrepresentable."""
+  if tp is Bool or tp.kind == "b":
+    return None
+  if tp.kind == "i":
+    if val.denominator != 1:
+      return None
+    iv = int(val)
+    lo = -(1 << (tp.bits - 1))
+    hi = (1 << (tp.bits - 1)) - 1
+    return iv if lo <= iv <= hi else None
+  if tp.kind == "u":
+    if val.denominator != 1:
+      return None
+    iv = int(val)
+    hi = (1 << tp.bits) - 1
+    return iv if 0 <= iv <= hi else None
+  if tp.kind == "f":
+    try:
+      fv = float(val)
+    except OverflowError:
+      return None
+    if not math.isfinite(fv):
+      return None
+    if tp.name == "float16" and abs(fv) > 65504.0:
+      return None
+    if tp.name in ("float32", "bfloat16") and abs(fv) > 3.4028234663852886e38:
+      return None
+    if val != 0 and fv == 0.0:
+      return None
+    if fv == 0.0:
+      fv = 0.0
+    return fv
+  return None
+
+
+def _default_scalar_for_type(tp: ScalarType) -> Any:
+  if tp is Bool or tp.kind == "b":
+    return False
+  if tp.kind == "f":
+    return 0.0
+  return 0
+
+
+def _sym_mentions_vars(obj: Any, var_names: set[str]) -> bool:
+  """Return True if symbolic object ``obj`` mentions any ``_SymVar`` in ``var_names``."""
+  if isinstance(obj, _SymVar):
+    return obj.name in var_names
+  if isinstance(obj, _ExpAtom):
+    return any(_sym_mentions_vars(a, var_names) for mono, _ in obj.exponent for a, _ in mono)
+  if isinstance(obj, _Poly):
+    return any(_sym_mentions_vars(a, var_names) for mono in obj.terms for a, _ in mono)
+  if isinstance(obj, _Rat):
+    return _sym_mentions_vars(obj.num, var_names) or _sym_mentions_vars(obj.den, var_names)
+  if isinstance(obj, _LogRat):
+    return _sym_mentions_vars(obj.arg, var_names)
+  if isinstance(obj, (_MaxSet, _MinSet)):
+    return any(_sym_mentions_vars(t, var_names) for t in obj.terms)
+  if isinstance(obj, _OpaqueAtom):
+    return any(_sym_mentions_vars(a, var_names) for a in obj.args)
+  if isinstance(obj, _BoolExpr):
+    if obj.op == "var":
+      return obj.args[0] in var_names
+    return any(_sym_mentions_vars(a, var_names) for a in obj.args)
+  if isinstance(obj, _Piecewise):
+    return (
+      _sym_mentions_vars(obj.cond, var_names)
+      or _sym_mentions_vars(obj.then_val, var_names)
+      or _sym_mentions_vars(obj.else_val, var_names)
+    )
+  return False
+
+
+# Polynomial equation over unknown indices: maps sorted ((var_idx, power), ...) -> Fraction
+_PolyEq = dict[tuple[tuple[int, int], ...], Fraction]
+
+
+def _extract_rat_poly_eqs_for_field(
+  res: Any,
+  x_name: str,
+  e_var_to_idx: dict[str, int],
+) -> list[_PolyEq] | None:
+  """Extract polynomial equations in unknowns ``e`` from ``res(e, x) == x_name``.
+
+  Returns ``None`` if ``res`` is not a pure ``_Rat`` or embeds unknowns inside
+  non-polynomial atoms (such as ``exp(e)`` or opaque ops).
+  """
+  if not isinstance(res, _Rat):
+    return None
+  e_names = set(e_var_to_idx)
+  try:
+    diff = res.num - _Poly.atom(_SymVar(x_name)) * res.den
+  except _SymOverflow:
+    return None
+  if diff.is_zero():
+    return []
+  by_x: dict[tuple[tuple[Any, int], ...], _PolyEq] = {}
+  for mono, coeff in diff.terms.items():
+    x_part: list[tuple[Any, int]] = []
+    e_part: list[tuple[int, int]] = []
+    for atom, power in mono:
+      if isinstance(atom, _SymVar) and atom.name in e_var_to_idx:
+        e_part.append((e_var_to_idx[atom.name], power))
+      else:
+        if _sym_mentions_vars(atom, e_names):
+          return None
+        x_part.append((atom, power))
+    e_part.sort()
+    xk = tuple(x_part)
+    ek = tuple(e_part)
+    bucket = by_x.setdefault(xk, {})
+    nc = bucket.get(ek, Fraction(0)) + coeff
+    if nc == 0:
+      bucket.pop(ek, None)
+    else:
+      bucket[ek] = nc
+  return [eq for eq in by_x.values() if eq]
+
+
+def _subst_poly_eq(eq: _PolyEq, solved: dict[int, Fraction]) -> _PolyEq:
+  out: _PolyEq = {}
+  for mono, coeff in eq.items():
+    c = coeff
+    rem: list[tuple[int, int]] = []
+    for idx, p in mono:
+      if idx in solved:
+        c *= solved[idx] ** p
+      else:
+        rem.append((idx, p))
+    if c == 0:
+      continue
+    k = tuple(rem)
+    nc = out.get(k, Fraction(0)) + c
+    if nc == 0:
+      out.pop(k, None)
+    else:
+      out[k] = nc
+  return out
+
+
+def _solve_linear_rref(linear_eqs: list[_PolyEq]) -> tuple[bool, dict[int, Fraction]]:
+  """Exact Gauss-Jordan RREF over ``Fraction`` for a system of linear equations ``sum a_j e_j + c = 0``.
+
+  Returns ``(consistent, uniquely_determined_vars)``.
+  """
+  var_set: set[int] = set()
+  for eq in linear_eqs:
+    for mono in eq:
+      if mono:
+        var_set.add(mono[0][0])
+  cols = sorted(var_set)
+  if not cols:
+    for eq in linear_eqs:
+      if eq.get((), Fraction(0)) != 0:
+        return False, {}
+    return True, {}
+  col_pos = {v: i for i, v in enumerate(cols)}
+  m = len(cols)
+  # Augmented matrix rows: [a_0, ..., a_{m-1}, rhs] representing sum a_j e_j = rhs
+  mat: list[list[Fraction]] = []
+  for eq in linear_eqs:
+    row = [Fraction(0)] * (m + 1)
+    for mono, c in eq.items():
+      if not mono:
+        row[m] = -c
+      else:
+        row[col_pos[mono[0][0]]] = c
+    mat.append(row)
+
+  pivots: list[int] = []
+  r = 0
+  n_rows = len(mat)
+  for c in range(m):
+    piv = None
+    for i in range(r, n_rows):
+      if mat[i][c] != 0:
+        piv = i
+        break
+    if piv is None:
+      continue
+    mat[r], mat[piv] = mat[piv], mat[r]
+    scale = mat[r][c]
+    mat[r] = [v / scale for v in mat[r]]
+    for i in range(n_rows):
+      if i != r and mat[i][c] != 0:
+        factor = mat[i][c]
+        mat[i] = [mat[i][j] - factor * mat[r][j] for j in range(m + 1)]
+    pivots.append(c)
+    r += 1
+    if r == n_rows:
+      break
+
+  for i in range(r, n_rows):
+    if mat[i][m] != 0:
+      return False, {}
+
+  solved: dict[int, Fraction] = {}
+  for row_i, piv_c in enumerate(pivots):
+    row = mat[row_i]
+    if all(row[j] == 0 for j in range(m) if j != piv_c):
+      solved[cols[piv_c]] = row[m]
+  return True, solved
+
+
+def _exact_frac_sqrt(val: Fraction) -> Fraction | None:
+  if val < 0:
+    return None
+  n, d = val.numerator, val.denominator
+  sn, sd = math.isqrt(n), math.isqrt(d)
+  if sn * sn == n and sd * sd == d:
+    return Fraction(sn, sd)
+  return None
+
+
+def _solve_poly_eq_system(
+  eqs: list[_PolyEq],
+  types: list[ScalarType],
+  *,
+  max_branches: int = 8,
+) -> list[dict[int, Fraction]]:
+  """Solve a polynomial system over ``Fraction`` via fixed-point linear RREF + univariate branching."""
+  solutions: list[dict[int, Fraction]] = []
+
+  def _search(cur_eqs: list[_PolyEq], solved: dict[int, Fraction], depth: int) -> None:
+    if len(solutions) >= max_branches:
+      return
+    cur = dict(solved)
+    rem = cur_eqs
+    while True:
+      nxt: list[_PolyEq] = []
+      lin: list[_PolyEq] = []
+      for eq in rem:
+        se = _subst_poly_eq(eq, cur)
+        if not se:
+          continue
+        if len(se) == 1 and () in se:
+          return  # Contradiction: non-zero constant == 0
+        nxt.append(se)
+        if all((not m) or (len(m) == 1 and m[0][1] == 1) for m in se):
+          lin.append(se)
+      rem = nxt
+      if not rem:
+        solutions.append(cur)
+        return
+      if lin:
+        consistent, new_vals = _solve_linear_rref(lin)
+        if not consistent:
+          return
+        if new_vals:
+          for k, v in new_vals.items():
+            if k in cur and cur[k] != v:
+              return
+            cur[k] = v
+          continue
+      break
+
+    if depth >= 4:
+      return
+    # Try branching on any univariate polynomial equation (quadratic or pure power)
+    for eq in rem:
+      vs = {idx for m in eq for idx, _ in m}
+      if len(vs) != 1:
+        continue
+      v_idx = next(iter(vs))
+      max_deg = max((m[0][1] for m in eq if m), default=0)
+      roots: list[Fraction] = []
+      if max_deg == 2:
+        a = eq.get(((v_idx, 2),), Fraction(0))
+        b = eq.get(((v_idx, 1),), Fraction(0))
+        c = eq.get((), Fraction(0))
+        disc = b * b - 4 * a * c
+        if disc < 0:
+          return
+        sq = _exact_frac_sqrt(disc)
+        if sq is not None:
+          roots = [(-b + sq) / (2 * a)] if sq == 0 else [(-b + sq) / (2 * a), (-b - sq) / (2 * a)]
+        elif types[v_idx].kind == "f":
+          s_f = math.sqrt(float(disc))
+          r1 = Fraction((-float(b) + s_f) / (2.0 * float(a))).limit_denominator(10**9)
+          r2 = Fraction((-float(b) - s_f) / (2.0 * float(a))).limit_denominator(10**9)
+          roots = [r1, r2]
+      elif max_deg > 2 and len(eq) <= 2 and ((v_idx, max_deg),) in eq:
+        a = eq[((v_idx, max_deg),)]
+        c = eq.get((), Fraction(0))
+        if c == 0:
+          roots = [Fraction(0)]
+        elif max_deg % 2 == 0 and (-c / a) < 0:
+          return
+      if roots:
+        for r_val in roots:
+          sub = dict(cur)
+          sub[v_idx] = r_val
+          _search(rem, sub, depth + 1)
+        return
+
+  _search(eqs, {}, 0)
+  return solutions
+
+
+def _verify_identity_candidate(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  cand: tuple[Any, ...],
+  test_xs: list[tuple[list[Any], list[Any], list[Any]]],
+  exact_fracs: dict[int, Fraction] | None = None,
+) -> tuple[Any, ...] | None:
+  """Verify ``F(e, x) == x == F(x, e)`` both concretely in the target dtypes and symbolically."""
+  try:
+    for x, _, _ in test_xs:
+      env_l = {v.uid: c for v, c in zip(left_vars, cand, strict=True)}
+      env_l.update({v.uid: xv for v, xv in zip(right_vars, x, strict=True)})
+      res_l = _eval_ir_block_concrete(block, env_l, out_exprs)
+
+      env_r = {v.uid: xv for v, xv in zip(left_vars, x, strict=True)}
+      env_r.update({v.uid: c for v, c in zip(right_vars, cand, strict=True)})
+      res_r = _eval_ir_block_concrete(block, env_r, out_exprs)
+
+      if not (
+        all(_concrete_close(a, b) for a, b in zip(res_l, x, strict=True))
+        and all(_concrete_close(a, b) for a, b in zip(res_r, x, strict=True))
+      ):
+        return None
+  except Exception:  # noqa: BLE001
+    return None
+
+  try:
+    sym_x = [
+      _BoolExpr("var", (f"x_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}")))
+      for i, v in enumerate(left_vars)
+    ]
+    sym_e: list[Any] = []
+    for i, c in enumerate(cand):
+      if isinstance(c, bool):
+        sym_e.append(_BOOL_TRUE if c else _BOOL_FALSE)
+      elif exact_fracs is not None and i in exact_fracs:
+        sym_e.append(_Rat(_Poly.const(exact_fracs[i])))
+      else:
+        sym_e.append(_Rat(_Poly.const(c)))
+
+    env_l = {v.uid: val for v, val in zip(left_vars, sym_e, strict=True)}
+    env_l.update({v.uid: val for v, val in zip(right_vars, sym_x, strict=True)})
+    res_l = _eval_ir_block_sym(block, env_l, out_exprs)
+
+    env_r = {v.uid: val for v, val in zip(left_vars, sym_x, strict=True)}
+    env_r.update({v.uid: val for v, val in zip(right_vars, sym_e, strict=True)})
+    res_r = _eval_ir_block_sym(block, env_r, out_exprs)
+
+    ok_l, _ = _sym_equiv_all_worlds(res_l, sym_x)
+    ok_r, _ = _sym_equiv_all_worlds(res_r, sym_x)
+    if ok_l and ok_r:
+      return tuple(cand)
+  except _SymOverflow:
+    return None
+  return None
+
+
+def _extract_ir_const_candidates(block: list[ir.Stmt], out_exprs: list[ir.Expr], tp: ScalarType) -> list[Any]:
+  """Collect dtype-appropriate fallback candidates from constants appearing in the combiner IR."""
+  if tp is Bool or tp.kind == "b":
+    return [False, True]
+  out: list[Any] = [0.0, 1.0] if tp.kind == "f" else [0, 1]
+  seen: set[Any] = set(out)
+
+  def _add(val: Any) -> None:
+    if val is not None and val not in seen:
+      seen.add(val)
+      out.append(val)
+
+  if tp.kind == "i":
+    _add(-1)
+
+  all_exprs = [e for st in ir.walk_stmts(block) for e in ir.stmt_exprs(st)] + list(out_exprs)
+  for ex in all_exprs:
+    for node in ir.walk_expr(ex):
+      if isinstance(node, ir.Const) and not isinstance(node.value, bool):
+        try:
+          f = (
+            Fraction(node.value)
+            if isinstance(node.value, int)
+            else Fraction(float(node.value)).limit_denominator(10**9)
+          )
+        except (ValueError, OverflowError):
+          continue
+        _add(_fraction_to_dtype(f, tp))
+        _add(_fraction_to_dtype(-f, tp))
+        if f != 0 and tp.kind == "f":
+          _add(_fraction_to_dtype(Fraction(1) / f, tp))
+          _add(_fraction_to_dtype(Fraction(-1) / f, tp))
+  return out
+
+
 def _synthesize_identity(
   block: list[ir.Stmt],
   left_vars: list[ir.Var],
@@ -1893,7 +2342,13 @@ def _synthesize_identity(
   out_exprs: list[ir.Expr],
   canonical_op: str | None,
 ) -> tuple[Any, ...] | None:
-  """Attempt to synthesize a two-sided identity element ``e`` with ``F(e, x) == x == F(x, e)``."""
+  """Attempt to synthesize a two-sided identity element ``e`` with ``F(e, x) == x == F(x, e)``.
+
+  Derives candidates algebraically by solving ``F(e, x) - x == 0`` and ``F(x, e) - x == 0``
+  symbolically over exact rationals (supporting arbitrary affine/polynomial/rational combiners
+  and arbitrarily many coupled leaves), with control-field-first substitution for guarded/masked
+  combiners and a bounded fallback search for non-polynomial/bitwise combiners.
+  """
   k = len(left_vars)
   if k == 1 and canonical_op in ops.ASSOCIATIVE:
     ident = _prim_identity(canonical_op, left_vars[0].type)
@@ -1901,51 +2356,33 @@ def _synthesize_identity(
   if k == 1 and canonical_op in ("logaddexp", "logaddexp2"):
     return (float("-inf"),)
 
-  # Candidate per-field units for symbolic + concrete identity verification
-  cand_per_field: list[list[Any]] = []
-  for v in left_vars:
-    if v.type is Bool:
-      cand_per_field.append([False, True])
-    elif v.type.kind == "f":
-      cand_per_field.append([0.0, 1.0])
-    else:
-      cand_per_field.append([0, 1])
+  types = [v.type for v in left_vars]
+  test_xs = _sample_state_triples(types)[:3]
 
-  if k > 4:
-    return None
+  def _try_solve_with_known(known: dict[int, Any], known_fracs: dict[int, Fraction]) -> tuple[Any, ...] | None:
+    """Given already-determined field values ``known``, solve remaining fields symbolically."""
+    sym_x = [
+      _BoolExpr("var", (f"x_{i}",)) if tp is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}"))) for i, tp in enumerate(types)
+    ]
+    sym_e: list[Any] = []
+    e_var_to_idx: dict[str, int] = {}
+    for i, tp in enumerate(types):
+      if i in known:
+        c = known[i]
+        if isinstance(c, bool):
+          sym_e.append(_BOOL_TRUE if c else _BOOL_FALSE)
+        elif i in known_fracs:
+          sym_e.append(_Rat(_Poly.const(known_fracs[i])))
+        else:
+          sym_e.append(_Rat(_Poly.const(c)))
+      elif tp is Bool:
+        sym_e.append(_BoolExpr("var", (f"e_{i}",)))
+      else:
+        name = f"e_{i}"
+        e_var_to_idx[name] = i
+        sym_e.append(_Rat(_Poly.atom(_SymVar(name))))
 
-  # First filter by concrete evaluation on 2 test points, then confirm symbolically!
-  test_xs = _sample_state_triples([v.type for v in left_vars])[:2]
-  for cand in itertools.product(*cand_per_field):
-    ok_concrete = True
     try:
-      for x, _, _ in test_xs:
-        env_l = {v.uid: c for v, c in zip(left_vars, cand, strict=True)}
-        env_l.update({v.uid: xv for v, xv in zip(right_vars, x, strict=True)})
-        res_l = _eval_ir_block_concrete(block, env_l, out_exprs)
-
-        env_r = {v.uid: xv for v, xv in zip(left_vars, x, strict=True)}
-        env_r.update({v.uid: c for v, c in zip(right_vars, cand, strict=True)})
-        res_r = _eval_ir_block_concrete(block, env_r, out_exprs)
-
-        if not (
-          all(_concrete_close(a, b) for a, b in zip(res_l, x, strict=True))
-          and all(_concrete_close(a, b) for a, b in zip(res_r, x, strict=True))
-        ):
-          ok_concrete = False
-          break
-    except Exception:  # noqa: BLE001
-      ok_concrete = False
-    if not ok_concrete:
-      continue
-
-    # Confirm symbolically
-    try:
-      sym_x = [
-        _BoolExpr("var", (f"x_{i}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}")))
-        for i, v in enumerate(left_vars)
-      ]
-      sym_e = [(_BOOL_TRUE if c else _BOOL_FALSE) if isinstance(c, bool) else _Rat(_Poly.const(c)) for c in cand]
       env_l = {v.uid: val for v, val in zip(left_vars, sym_e, strict=True)}
       env_l.update({v.uid: val for v, val in zip(right_vars, sym_x, strict=True)})
       res_l = _eval_ir_block_sym(block, env_l, out_exprs)
@@ -1953,13 +2390,141 @@ def _synthesize_identity(
       env_r = {v.uid: val for v, val in zip(left_vars, sym_x, strict=True)}
       env_r.update({v.uid: val for v, val in zip(right_vars, sym_e, strict=True)})
       res_r = _eval_ir_block_sym(block, env_r, out_exprs)
-
-      ok_l, _ = _sym_equiv_all_worlds(res_l, sym_x)
-      ok_r, _ = _sym_equiv_all_worlds(res_r, sym_x)
-      if ok_l and ok_r:
-        return tuple(cand)
     except _SymOverflow:
-      continue
+      return None
+
+    all_eqs: list[_PolyEq] = []
+    all_rat_ok = True
+    for i in range(k):
+      if types[i] is Bool:
+        if i not in known:
+          all_rat_ok = False
+        continue
+      eqs_l = _extract_rat_poly_eqs_for_field(res_l[i], f"x_{i}", e_var_to_idx)
+      eqs_r = _extract_rat_poly_eqs_for_field(res_r[i], f"x_{i}", e_var_to_idx)
+      if eqs_l is None or eqs_r is None:
+        all_rat_ok = False
+      else:
+        all_eqs.extend(eqs_l)
+        all_eqs.extend(eqs_r)
+
+    if not all_rat_ok:
+      return None
+
+    sol_dicts = _solve_poly_eq_system(all_eqs, types)
+    for sol in sol_dicts:
+      merged_fracs = dict(known_fracs)
+      merged_fracs.update(sol)
+      cand_list: list[Any] = []
+      unconstrained: list[int] = []
+      valid = True
+      for i, tp in enumerate(types):
+        if i in known:
+          cand_list.append(known[i])
+        elif i in sol:
+          cv = _fraction_to_dtype(sol[i], tp)
+          if cv is None:
+            valid = False
+            break
+          cand_list.append(cv)
+        else:
+          cand_list.append(_default_scalar_for_type(tp))
+          unconstrained.append(i)
+      if not valid:
+        continue
+      verified = _verify_identity_candidate(
+        block, left_vars, right_vars, out_exprs, tuple(cand_list), test_xs, exact_fracs=merged_fracs
+      )
+      if verified is not None:
+        return verified
+      # If default values for unconstrained fields failed (rare), try 1/True on small unconstrained subsets
+      if unconstrained and len(unconstrained) <= 4:
+        alt_choices = [
+          ([False, True] if types[i] is Bool else ([0.0, 1.0] if types[i].kind == "f" else [0, 1]))
+          for i in unconstrained
+        ]
+        for combo in itertools.product(*alt_choices):
+          trial = list(cand_list)
+          for idx_u, val_u in zip(unconstrained, combo, strict=True):
+            trial[idx_u] = val_u
+          verified = _verify_identity_candidate(
+            block, left_vars, right_vars, out_exprs, tuple(trial), test_xs, exact_fracs=merged_fracs
+          )
+          if verified is not None:
+            return verified
+    return None
+
+  # 1. Direct full-system symbolic polynomial/rational solve (handles any k, including k > 4!)
+  if all(tp is not Bool for tp in types):
+    direct = _try_solve_with_known({}, {})
+    if direct is not None:
+      return direct
+
+  # 2. Control-field-first symbolic solve for guarded / masked / hierarchical combiners (Welford, MaskedMonoid, etc.)
+  deps = _field_dependencies(block, left_vars, right_vars, out_exprs)
+  ctrl_idxs = [i for i, ds in enumerate(deps) if ds == {i}]
+  if ctrl_idxs:
+    ctrl_cands: list[list[tuple[Any, Fraction | None]]] = []
+    for ci in ctrl_idxs:
+      tp = types[ci]
+      c_opts: list[tuple[Any, Fraction | None]] = []
+      if tp is Bool:
+        sym_xi = _BoolExpr("var", (f"x_{ci}",))
+        for bval in (False, True):
+          be = _BOOL_TRUE if bval else _BOOL_FALSE
+          try:
+            # Slice only the control field's dependency block
+            c_blk = _live_slice_block(block, [out_exprs[ci]])
+            rl = _eval_ir_block_sym(c_blk, {left_vars[ci].uid: be, right_vars[ci].uid: sym_xi}, [out_exprs[ci]])
+            rr = _eval_ir_block_sym(c_blk, {left_vars[ci].uid: sym_xi, right_vars[ci].uid: be}, [out_exprs[ci]])
+            if _sym_equiv_all_worlds(rl, [sym_xi])[0] and _sym_equiv_all_worlds(rr, [sym_xi])[0]:
+              c_opts.append((bval, None))
+          except _SymOverflow:
+            pass
+      else:
+        c_blk = _live_slice_block(block, [out_exprs[ci]])
+        sym_xi = _Rat(_Poly.atom(_SymVar(f"x_{ci}")))
+        sym_ei = _Rat(_Poly.atom(_SymVar(f"e_{ci}")))
+        try:
+          rl = _eval_ir_block_sym(c_blk, {left_vars[ci].uid: sym_ei, right_vars[ci].uid: sym_xi}, [out_exprs[ci]])
+          rr = _eval_ir_block_sym(c_blk, {left_vars[ci].uid: sym_xi, right_vars[ci].uid: sym_ei}, [out_exprs[ci]])
+          eqs_l = _extract_rat_poly_eqs_for_field(rl[0], f"x_{ci}", {f"e_{ci}": ci})
+          eqs_r = _extract_rat_poly_eqs_for_field(rr[0], f"x_{ci}", {f"e_{ci}": ci})
+          if eqs_l is not None and eqs_r is not None:
+            for sol in _solve_poly_eq_system([*eqs_l, *eqs_r], types):
+              if ci in sol:
+                cv = _fraction_to_dtype(sol[ci], tp)
+                if cv is not None:
+                  c_opts.append((cv, sol[ci]))
+        except _SymOverflow:
+          pass
+      if c_opts:
+        ctrl_cands.append(c_opts)
+      else:
+        ctrl_cands = []
+        break
+
+    if ctrl_cands and math.prod(len(opts) for opts in ctrl_cands) <= 16:
+      for combo in itertools.product(*ctrl_cands):
+        known = {ci: val for ci, (val, _) in zip(ctrl_idxs, combo, strict=True)}
+        known_fracs = {ci: fr for ci, (_, fr) in zip(ctrl_idxs, combo, strict=True) if fr is not None}
+        solved = _try_solve_with_known(known, known_fracs)
+        if solved is not None:
+          return solved
+
+  # 3. Bounded fallback search over domain units + IR-derived constants (for bitwise / piecewise combiners)
+  cand_per_field = [_extract_ir_const_candidates(block, out_exprs, tp) for tp in types]
+  total_combos = math.prod(len(c) for c in cand_per_field)
+  if total_combos > 128:
+    # Shrink per-field lists to minimal units if product would exceed budget
+    cand_per_field = [[False, True] if tp is Bool else ([0.0, 1.0] if tp.kind == "f" else [0, 1]) for tp in types]
+    if math.prod(len(c) for c in cand_per_field) > 128:
+      return None
+
+  for cand in itertools.product(*cand_per_field):
+    verified = _verify_identity_candidate(block, left_vars, right_vars, out_exprs, cand, test_xs)
+    if verified is not None:
+      return verified
   return None
 
 
@@ -2897,6 +3462,400 @@ def infer_homomorphism_ir(
   )
 
 
+def _inline_pure_local_defs(
+  expr: ir.Expr,
+  defs: dict[int, ir.Expr],
+  seen: frozenset[int] = frozenset(),
+  *,
+  max_nodes: int = 256,
+) -> ir.Expr:
+  """Recursively inline pure local scalar SSA definitions with a node budget guard."""
+  budget = [max_nodes]
+
+  def _go(e: ir.Expr, active: frozenset[int]) -> ir.Expr:
+    budget[0] -= 1
+    if budget[0] <= 0:
+      return e
+    if isinstance(e, ir.Var):
+      if e.uid in defs and e.uid not in active:
+        return _go(defs[e.uid], active | {e.uid})
+      return e
+    if isinstance(e, ir.Load):
+      return ir.Load(e.buf, _go(e.index, active))
+    if isinstance(e, ir.Prim):
+      return ops.prim(e.op, tuple(_go(a, active) for a in e.args), e.type)
+    if isinstance(e, ir.Cast):
+      return ops.cast(_go(e.arg, active), e.type)
+    return e
+
+  return _go(expr, seen)
+
+
+def _replace_expr_by_key(e: ir.Expr, repl: dict[object, ir.Expr]) -> ir.Expr:
+  k = _expr_struct_key(e)
+  if k in repl:
+    return repl[k]
+  if isinstance(e, ir.Prim):
+    args = tuple(_replace_expr_by_key(a, repl) for a in e.args)
+    return e if all(x is y for x, y in zip(args, e.args)) else ops.prim(e.op, args, e.type)
+  if isinstance(e, ir.Cast):
+    arg = _replace_expr_by_key(e.arg, repl)
+    return e if arg is e.arg else ops.cast(arg, e.type)
+  if isinstance(e, ir.Load):
+    idx = _replace_expr_by_key(e.index, repl)
+    return e if idx is e.index else ir.Load(e.buf, idx)
+  return e
+
+
+def _eval_binary_op_sym(
+  op_spec: BinaryOpSpec,
+  a_sym: Any,
+  b_sym: Any,
+  free_env: dict[int, Any],
+) -> Any:
+  env = dict(free_env)
+  env[op_spec.lhs_var.uid] = a_sym
+  env[op_spec.rhs_var.uid] = b_sym
+  return _eval_ir_block_sym(list(op_spec.body_stmts), env, [op_spec.expr])[0]
+
+
+def _collect_binary_free_vars(
+  expr: ir.Expr,
+  lhs_var: ir.Var,
+  rhs_var: ir.Var,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...],
+) -> dict[int, ir.Var]:
+  defined: set[int] = {lhs_var.uid, rhs_var.uid}
+  for st in ir.walk_stmts(list(body_stmts)):
+    for v in ir.stmt_defs(st):
+      defined.add(v.uid)
+  free: dict[int, ir.Var] = {}
+  all_exprs = [e for st in ir.walk_stmts(list(body_stmts)) for e in ir.stmt_exprs(st)] + [expr]
+  for ex in all_exprs:
+    for v in ir.walk_expr(ex):
+      if isinstance(v, ir.Var) and v.uid not in defined and v.uid not in free:
+        free[v.uid] = v
+  return free
+
+
+def infer_binary_op_laws_ir(
+  combine_expr: ir.Expr,
+  lhs_var: ir.Var,
+  rhs_var: ir.Var,
+  elt: ScalarType,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+) -> tuple[bool, bool, Any | None]:
+  """Symbolically prove ``(associative, commutative, identity)`` for a binary IR payload."""
+  if (
+    not body_stmts
+    and isinstance(combine_expr, ir.Prim)
+    and len(combine_expr.args) == 2
+    and isinstance(combine_expr.args[0], ir.Var)
+    and isinstance(combine_expr.args[1], ir.Var)
+    and {combine_expr.args[0].uid, combine_expr.args[1].uid} == {lhs_var.uid, rhs_var.uid}
+    and combine_expr.op in ops.ASSOCIATIVE
+  ):
+    return True, True, _prim_identity(combine_expr.op, elt)
+
+  free_vars = _collect_binary_free_vars(combine_expr, lhs_var, rhs_var, body_stmts)
+  if not free_vars:
+    laws = analyze_combiner_ir(list(body_stmts), [lhs_var], [rhs_var], [combine_expr])
+    if len(laws) == 1:
+      law = laws[0]
+      ident = law.identity[0] if law.identity else None
+      return law.associative, law.commutative, ident
+    return False, False, None
+
+  # With free loop-invariant variables (e.g. `c * x * y` or `x + y + c`), prove assoc & comm symbolically.
+  spec = BinaryOpSpec(combine_expr, lhs_var, rhs_var, tuple(body_stmts))
+  try:
+    free_env = {uid: _sym_var_for_type(f"p_{uid}", v.type) for uid, v in free_vars.items()}
+    sa = _sym_var_for_type("a", elt)
+    sb = _sym_var_for_type("b", elt)
+    sc = _sym_var_for_type("c", elt)
+    ab = _eval_binary_op_sym(spec, sa, sb, free_env)
+    bc = _eval_binary_op_sym(spec, sb, sc, free_env)
+    lhs = _eval_binary_op_sym(spec, ab, sc, free_env)
+    rhs = _eval_binary_op_sym(spec, sa, bc, free_env)
+    assoc, _ = _sym_equiv_all_worlds([lhs], [rhs])
+    if not assoc:
+      return False, False, None
+    ba = _eval_binary_op_sym(spec, sb, sa, free_env)
+    comm, _ = _sym_equiv_all_worlds([ab], [ba])
+    return True, comm, None
+  except _SymOverflow:
+    return False, False, None
+
+
+def binary_ops_equivalent_ir(op1: BinaryOpSpec, op2: BinaryOpSpec, elt: ScalarType) -> bool:
+  """Symbolically prove whether two ``BinaryOpSpec`` payloads define the same binary operation."""
+  if op1.prim_op is not None and op2.prim_op is not None and not op1.body_stmts and not op2.body_stmts:
+    return op1.prim_op == op2.prim_op
+  try:
+    f1 = _collect_binary_free_vars(op1.expr, op1.lhs_var, op1.rhs_var, op1.body_stmts)
+    f2 = _collect_binary_free_vars(op2.expr, op2.lhs_var, op2.rhs_var, op2.body_stmts)
+    all_free = {**f1, **f2}
+    free_env = {uid: _sym_var_for_type(f"p_{uid}", v.type) for uid, v in all_free.items()}
+    sa = _sym_var_for_type("a", elt)
+    sb = _sym_var_for_type("b", elt)
+    e1 = _eval_binary_op_sym(op1, sa, sb, free_env)
+    e2 = _eval_binary_op_sym(op2, sa, sb, free_env)
+    ok, _ = _sym_equiv_all_worlds([e1], [e2])
+    return ok
+  except _SymOverflow:
+    return False
+
+
+def _peel_single_invariant_wrapper(e: ir.Expr, coord_uids: set[int]) -> ir.Expr | None:
+  """If ``e`` is a pure op applying an invariant-only wrapper around one coordinate-dependent child, return that child."""
+  if isinstance(e, ir.Cast):
+    return e.arg
+  if isinstance(e, ir.Prim):
+    if len(e.args) == 1:
+      return e.args[0]
+    if len(e.args) == 2:
+      u0 = {v.uid for v in ir.walk_expr(e.args[0]) if isinstance(v, ir.Var)} & coord_uids
+      u1 = {v.uid for v in ir.walk_expr(e.args[1]) if isinstance(v, ir.Var)} & coord_uids
+      if u0 and not u1:
+        return e.args[0]
+      if u1 and not u0:
+        return e.args[1]
+  return None
+
+
+def extract_binary_combine_candidates_ir(
+  value_expr: ir.Expr,
+  elt: ScalarType,
+  *,
+  lhs_coord: ir.Var | None = None,
+  rhs_coord: ir.Var | None = None,
+  forbid_in_combine: set[int] | None = None,
+  axes_by_var: dict[int, int] | None = None,
+) -> list[tuple[ir.Expr, ir.Expr, BinaryOpSpec]]:
+  """Extract candidate ``(a_expr, b_expr, BinaryOpSpec)`` binary factor decompositions of ``value_expr``.
+
+  Supports two modes:
+  1. **Coordinate-pair split** (``lhs_coord``, ``rhs_coord`` given, e.g. ``reassociate.py``):
+     finds the unique ``lhs_coord``-only and ``rhs_coord``-only factor leaves (first maximal,
+     then peeling invariant wrappers / falling back to base ``Load``s).
+  2. **Axis-frontier split** (``axes_by_var`` given, e.g. ``index_network.py`` / ``algebraic_graph.py``):
+     finds strict-subset-of-axes frontier leaves (and peels invariant wrappers or falls back to
+     distinct ``Load`` leaves).
+  """
+  if not is_pure_expr(value_expr) or value_expr.type is not elt:
+    return []
+
+  candidates: list[tuple[ir.Expr, ir.Expr, BinaryOpSpec]] = []
+  seen_cands: set[tuple[object, object]] = set()
+  forbid = set(forbid_in_combine or ())
+
+  def _add_candidate(a_e: ir.Expr, b_e: ir.Expr) -> None:
+    if a_e.type is not elt or b_e.type is not elt:
+      return
+    ka, kb = _expr_struct_key(a_e), _expr_struct_key(b_e)
+    if ka == kb or (ka, kb) in seen_cands:
+      return
+    lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
+    comb = _replace_expr_by_key(value_expr, {ka: lx, kb: ry})
+    if not is_pure_expr(comb) or comb.type is not elt:
+      return
+    comb_uids = {v.uid for v in ir.walk_expr(comb) if isinstance(v, ir.Var)}
+    if lx.uid not in comb_uids or ry.uid not in comb_uids:
+      return
+    if comb_uids & forbid:
+      return
+    # Ensure no Load nodes remain inside the combining expression itself (all loads belong to factor leaves)
+    if any(isinstance(n, ir.Load) for n in ir.walk_expr(comb)):
+      return
+    prim_op: str | None = None
+    if (
+      isinstance(comb, ir.Prim)
+      and len(comb.args) == 2
+      and isinstance(comb.args[0], ir.Var)
+      and isinstance(comb.args[1], ir.Var)
+      and {comb.args[0].uid, comb.args[1].uid} == {lx.uid, ry.uid}
+    ):
+      prim_op = comb.op
+    seen_cands.add((ka, kb))
+    candidates.append((a_e, b_e, BinaryOpSpec(comb, lx, ry, (), prim_op=prim_op)))
+
+  if lhs_coord is not None and rhs_coord is not None:
+    i_uid, j_uid = lhs_coord.uid, rhs_coord.uid
+    forbid.update((i_uid, j_uid))
+    coord_uids = {i_uid, j_uid}
+
+    def _ij_flags(e: ir.Expr) -> tuple[bool, bool]:
+      hi = hj = False
+      for v in ir.walk_expr(e):
+        if isinstance(v, ir.Var):
+          if v.uid == i_uid:
+            hi = True
+          elif v.uid == j_uid:
+            hj = True
+          if hi and hj:
+            break
+      return hi, hj
+
+    # Pass 1: maximal i-only and j-only frontier sub-expressions
+    i_leaves: dict[object, ir.Expr] = {}
+    j_leaves: dict[object, ir.Expr] = {}
+
+    def _walk_ij(e: ir.Expr) -> None:
+      hi, hj = _ij_flags(e)
+      if hi and not hj:
+        i_leaves.setdefault(_expr_struct_key(e), e)
+        return
+      if hj and not hi:
+        j_leaves.setdefault(_expr_struct_key(e), e)
+        return
+      if not hi and not hj:
+        return
+      if isinstance(e, ir.Prim):
+        for a in e.args:
+          _walk_ij(a)
+      elif isinstance(e, ir.Cast):
+        _walk_ij(e.arg)
+
+    _walk_ij(value_expr)
+    if len(i_leaves) == 1 and len(j_leaves) == 1:
+      a0 = next(iter(i_leaves.values()))
+      b0 = next(iter(j_leaves.values()))
+      _add_candidate(a0, b0)
+      # Pass 1b: peel invariant-only wrappers (e.g. `(A[i,k] - 3)*(B[k,j] - 3) + 3`)
+      pa, pb = a0, b0
+      for _ in range(3):
+        na = _peel_single_invariant_wrapper(pa, coord_uids)
+        nb = _peel_single_invariant_wrapper(pb, coord_uids)
+        if na is None and nb is None:
+          break
+        if na is not None:
+          pa = na
+        if nb is not None:
+          pb = nb
+        _add_candidate(pa, pb)
+
+    # Pass 2: base Load leaves (handles arbitrary wrappers around a single i-Load and j-Load)
+    i_loads: dict[object, ir.Expr] = {}
+    j_loads: dict[object, ir.Expr] = {}
+    mixed_load = False
+    for node in ir.walk_expr(value_expr):
+      if isinstance(node, ir.Load):
+        hi, hj = _ij_flags(node)
+        if hi and hj:
+          mixed_load = True
+          break
+        if hi:
+          i_loads.setdefault(_expr_struct_key(node), node)
+        elif hj:
+          j_loads.setdefault(_expr_struct_key(node), node)
+    if not mixed_load and len(i_loads) == 1 and len(j_loads) == 1:
+      _add_candidate(next(iter(i_loads.values())), next(iter(j_loads.values())))
+    return candidates
+
+  # Axis-frontier mode (used by index_network.py, algebraic_graph.py, algebraic_properties.py)
+  coord_map = axes_by_var or {}
+  coord_uids = set(coord_map)
+  forbid.update(coord_uids)
+
+  def _axes(e: ir.Expr) -> frozenset[int]:
+    return frozenset(coord_map[v.uid] for v in ir.walk_expr(e) if isinstance(v, ir.Var) and v.uid in coord_map)
+
+  full_axes = _axes(value_expr)
+  if len(full_axes) >= 2:
+    frontier: dict[object, ir.Expr] = {}
+
+    def _walk_ax(e: ir.Expr) -> None:
+      ax = _axes(e)
+      if not ax:
+        return
+      if ax < full_axes:
+        frontier.setdefault(_expr_struct_key(e), e)
+        return
+      if isinstance(e, ir.Prim):
+        for a in e.args:
+          _walk_ax(a)
+      elif isinstance(e, ir.Cast):
+        _walk_ax(e.arg)
+
+    _walk_ax(value_expr)
+    if len(frontier) == 2:
+      f0, f1 = list(frontier.values())
+      _add_candidate(f0, f1)
+      # Peel matching invariant-only wrappers (e.g. `(A - 3)*(B - 3) + 3`)
+      p0, p1 = f0, f1
+      for _ in range(3):
+        n0 = _peel_single_invariant_wrapper(p0, coord_uids)
+        n1 = _peel_single_invariant_wrapper(p1, coord_uids)
+        if n0 is None and n1 is None:
+          break
+        if n0 is not None:
+          p0 = n0
+        if n1 is not None:
+          p1 = n1
+        _add_candidate(p0, p1)
+
+  # Distinct-Load fallback (handles 1D dot products like `sum_k (A[k]*B[k] + A[k] + B[k])`
+  # and heavily-wrapped 2-Load expressions).
+  loads: dict[object, ir.Expr] = {}
+  for node in ir.walk_expr(value_expr):
+    if isinstance(node, ir.Load):
+      loads.setdefault(_expr_struct_key(node), node)
+  if len(loads) == 2:
+    l0, l1 = list(loads.values())
+    _add_candidate(l0, l1)
+
+  return candidates
+
+
+def infer_reduction_semiring_ir(
+  fold: ir.Fold,
+  value_expr: ir.Expr,
+  local_defs: dict[int, ir.Expr],
+  elt: ScalarType,
+  coord_vars: tuple[ir.Var, ...] | list[ir.Var] = (),
+) -> SemiringLaw | None:
+  """Infer the distributive semiring of a reduction body from its complete value expression.
+
+  Passes the full binary ``combine_expr`` (never just the root primitive op name) to
+  ``infer_semiring_ir``, supporting both standard primitive semirings and custom polynomial
+  or mixed-operator payloads like ``(a + b + 1, x * y + x + y)``.
+  """
+  if fold.carries:
+    return None
+  inlined = _inline_pure_local_defs(value_expr, local_defs)
+  if not is_pure_expr(inlined) or inlined.type is not elt:
+    return None
+
+  axes_by_var = {v.uid: i for i, v in enumerate(coord_vars)}
+  # 1. Try complete binary combine candidates extracted from the full expression
+  for _, _, spec in extract_binary_combine_candidates_ir(inlined, elt, axes_by_var=axes_by_var):
+    sr = infer_semiring_ir(
+      fold,
+      elt=elt,
+      combine_expr=spec.expr,
+      lhs_var=spec.lhs_var,
+      rhs_var=spec.rhs_var,
+      body_stmts=spec.body_stmts,
+    )
+    if sr is not None:
+      return sr
+
+  # 2. Multi-factor primitive associative root (e.g. `A + B + C + D` under `logaddexp`):
+  # verify that every top-level operand combines purely via `inlined.op`.
+  if isinstance(inlined, ir.Prim) and len(inlined.args) == 2 and inlined.op in ops.ASSOCIATIVE:
+    lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
+    sr = infer_semiring_ir(
+      fold,
+      elt=elt,
+      combine_expr=ops.prim(inlined.op, (lx, ry), elt),
+      lhs_var=lx,
+      rhs_var=ry,
+    )
+    if sr is not None:
+      return sr
+  return None
+
+
 def infer_general_distributivity_ir(
   fold: ir.Fold,
   combine_expr: ir.Expr,
@@ -2933,7 +3892,7 @@ def infer_general_distributivity_ir(
     mul_op = combine_expr.op
 
   add_id = add_law.identity[0] if add_law.identity else None
-  mul_id = _prim_identity(mul_op, elt) if mul_op != "custom" else None
+  mul_assoc, mul_comm, mul_id = infer_binary_op_laws_ir(combine_expr, lhs_var, rhs_var, elt, body_stmts=body_stmts)
   annihilator = add_id if (left_hom.preserves_identity and right_hom.preserves_identity) else None
   exactness = Exactness.join(add_law.exactness, left_hom.exactness, right_hom.exactness)
   return SemiringLaw(
@@ -2946,6 +3905,8 @@ def infer_general_distributivity_ir(
     right_distributive=True,
     exactness=exactness,
     proof_method=f"symbolic_distributive({add_law.proof_method})",
+    mul_associative=mul_assoc,
+    mul_commutative=mul_comm,
   )
 
 
@@ -2979,7 +3940,19 @@ def infer_semiring_ir(
   if combine_expr is not None:
     if lhs_var is None or rhs_var is None:
       return None
-    return infer_general_distributivity_ir(fold, combine_expr, lhs_var, rhs_var, elt, body_stmts=body_stmts)
+    if (
+      not body_stmts
+      and not fold.combine
+      and fold.op in ops.ASSOCIATIVE
+      and isinstance(combine_expr, ir.Prim)
+      and len(combine_expr.args) == 2
+      and isinstance(combine_expr.args[0], ir.Var)
+      and isinstance(combine_expr.args[1], ir.Var)
+      and {combine_expr.args[0].uid, combine_expr.args[1].uid} == {lhs_var.uid, rhs_var.uid}
+    ):
+      combine_op = combine_expr.op
+    else:
+      return infer_general_distributivity_ir(fold, combine_expr, lhs_var, rhs_var, elt, body_stmts=body_stmts)
 
   if combine_op is None:
     return None
@@ -3437,11 +4410,20 @@ def _analyze_function_dataflow(
         out.update(uid_ops[v.uid])
     return out
 
-  def walk_block(stmts: list[ir.Stmt], ambient_ops: set[str], ambient_deps: set[str]) -> None:
+  def walk_block(
+    stmts: list[ir.Stmt],
+    ambient_ops: set[str],
+    ambient_deps: set[str],
+    outer_coords: tuple[ir.Var, ...] = (),
+    outer_defs: dict[int, ir.Expr] | None = None,
+  ) -> None:
+    cur_defs = dict(outer_defs) if outer_defs else {}
     for s in stmts:
       if isinstance(s, ir.Assign):
         uid_to_in[s.var.uid] = uid_to_in.get(s.var.uid, set()) | ambient_deps | expr_in_deps(s.value)
         uid_ops[s.var.uid] = uid_ops.get(s.var.uid, set()) | ambient_ops | expr_ops(s.value)
+        if is_pure_expr(s.value):
+          cur_defs[s.var.uid] = s.value
       elif isinstance(s, ir.Alloc):
         uid_to_in[s.var.uid] = set(ambient_deps) | expr_in_deps(s.count)
         uid_ops[s.var.uid] = set(ambient_ops)
@@ -3451,7 +4433,7 @@ def _analyze_function_dataflow(
           uid_ops.setdefault(s.buf.uid, set()).update(ambient_ops | expr_ops(s.value) | expr_ops(s.index))
       elif isinstance(s, ir.IndexMap):
         all_op_kinds.add("IndexMap")
-        walk_block(s.body, ambient_ops | {"IndexMap"}, ambient_deps)
+        walk_block(s.body, ambient_ops | {"IndexMap"}, ambient_deps, (*outer_coords, *s.index), cur_defs)
         # Analyze axis roles for stores directly inside this IndexMap
         has_red = any(isinstance(sub, ir.IndexReduce) for sub in s.body)
         has_scan = any(isinstance(sub, ir.IndexScan) for sub in s.body)
@@ -3467,7 +4449,12 @@ def _analyze_function_dataflow(
               buf_axis_roles[buid] = (pw, ())
       elif isinstance(s, ir.IndexReduce):
         all_op_kinds.add("IndexReduce")
-        walk_block(s.body, ambient_ops | {"IndexReduce"}, ambient_deps)
+        red_coords = (*outer_coords, *s.index)
+        walk_block(s.body, ambient_ops | {"IndexReduce"}, ambient_deps, red_coords, cur_defs)
+        local_defs = dict(cur_defs)
+        for t in s.body:
+          if isinstance(t, ir.Assign) and is_pure_expr(t.value):
+            local_defs[t.var.uid] = t.value
         for f in s.folds:
           deps = ambient_deps | expr_in_deps(f.value)
           for cy in f.carries:
@@ -3480,15 +4467,10 @@ def _analyze_function_dataflow(
           for cy in f.carries:
             uid_to_in[cy.result.uid] = deps
             uid_ops[cy.result.uid] = ambient_ops | {"IndexReduce"}
-          # Check for distributive semiring inside this reduction
-          local_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
-          fv = f.value
-          while isinstance(fv, ir.Var) and fv.uid in local_defs:
-            fv = local_defs[fv.uid]
-          if isinstance(fv, ir.Prim) and len(fv.args) == 2:
-            sr = infer_semiring_ir(f, fv.op, f.result.type)
-            if sr is not None and sr not in semirings:
-              semirings.append(sr)
+          # Check for distributive semiring inside this reduction using complete pairwise expression
+          sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=red_coords)
+          if sr is not None and sr not in semirings:
+            semirings.append(sr)
       elif isinstance(s, ir.IndexScan):
         all_op_kinds.add("IndexScan")
         walk_block(s.body, ambient_ops | {"IndexScan"}, ambient_deps)

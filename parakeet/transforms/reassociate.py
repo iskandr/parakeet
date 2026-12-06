@@ -63,7 +63,17 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import I, cast, cmp, iadd, imul, iprod
-from .algebraic_properties import Exactness, SemiringLaw, folds_equivalent_ir, infer_semiring_ir
+from .algebraic_properties import (
+  BinaryOpSpec,
+  Exactness,
+  SemiringLaw,
+  _inline_pure_local_defs,
+  binary_ops_equivalent_ir,
+  combiner_canonical_key,
+  extract_binary_combine_candidates_ir,
+  folds_equivalent_ir,
+  infer_semiring_ir,
+)
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .fusion import uses
 from .lowering import row_major_index
@@ -93,9 +103,59 @@ _DOT_SEMIRING_F32 = SemiringLaw(
 )
 
 
-def _infer_semiring_cached(fold: Fold, mul_op: str, elt: ScalarType) -> SemiringLaw | None:
+def _infer_semiring_cached(
+  fold: Fold,
+  mul_op: str | None = None,
+  elt: ScalarType | None = None,
+  *,
+  mul_spec: BinaryOpSpec | None = None,
+) -> SemiringLaw | None:
+  if elt is None:
+    elt = fold.result.type
+  if mul_spec is not None:
+    if (
+      mul_spec.prim_op is not None
+      and not mul_spec.body_stmts
+      and not fold.combine
+      and not fold.carries
+      and fold.op in ops.ASSOCIATIVE
+    ):
+      key: object = ("prim", fold.op, mul_spec.prim_op, elt.strong.name)
+      if key in _SEMIRING_CACHE:
+        return _SEMIRING_CACHE[key]
+      res = infer_semiring_ir(
+        fold,
+        elt=elt,
+        combine_expr=mul_spec.expr,
+        lhs_var=mul_spec.lhs_var,
+        rhs_var=mul_spec.rhs_var,
+        body_stmts=mul_spec.body_stmts,
+      )
+      _SEMIRING_CACHE[key] = res
+      return res
+    key = (
+      "custom",
+      combiner_canonical_key(fold.combine, [fold.a], [fold.b], [fold.combined]),
+      combiner_canonical_key(list(mul_spec.body_stmts), [mul_spec.lhs_var], [mul_spec.rhs_var], [mul_spec.expr]),
+      elt.strong.name,
+    )
+    if key in _SEMIRING_CACHE:
+      return _SEMIRING_CACHE[key]
+    res = infer_semiring_ir(
+      fold,
+      elt=elt,
+      combine_expr=mul_spec.expr,
+      lhs_var=mul_spec.lhs_var,
+      rhs_var=mul_spec.rhs_var,
+      body_stmts=mul_spec.body_stmts,
+    )
+    _SEMIRING_CACHE[key] = res
+    return res
+
+  if mul_op is None:
+    return None
   if not fold.combine and not fold.carries and fold.op in ops.ASSOCIATIVE:
-    key: object = ("prim", fold.op, mul_op, elt.strong.name)
+    key = ("prim", fold.op, mul_op, elt.strong.name)
     if key in _SEMIRING_CACHE:
       return _SEMIRING_CACHE[key]
     res = infer_semiring_ir(fold, mul_op, elt)
@@ -125,19 +185,39 @@ class _BilinearContraction:
   pre_checks: list[Check]
   semiring: SemiringLaw | None = None
   fold_template: Fold | None = None
+  mul_spec: BinaryOpSpec | None = None
 
 
 def _is_standard_dot(sr: SemiringLaw | None) -> bool:
   return sr is None or (sr.add_op == "add" and sr.mul_op == "mul")
 
 
-def _semirings_compatible(prod: _BilinearContraction, cons_sr: SemiringLaw | None, cons_fold: Fold | None) -> bool:
+def _semirings_compatible(
+  prod: _BilinearContraction,
+  cons_sr: SemiringLaw | None,
+  cons_fold: Fold | None,
+  cons_mul_spec: BinaryOpSpec | None = None,
+) -> bool:
   if _is_standard_dot(prod.semiring) and _is_standard_dot(cons_sr):
     return True
   if prod.semiring is None or cons_sr is None:
     return False
+  if not (
+    prod.semiring.mul_associative
+    and prod.semiring.mul_commutative
+    and cons_sr.mul_associative
+    and cons_sr.mul_commutative
+  ):
+    return False
   if prod.semiring.mul_op != cons_sr.mul_op or prod.semiring.add_op != cons_sr.add_op:
     return False
+  if prod.mul_spec is not None or cons_mul_spec is not None:
+    p_spec = prod.mul_spec or (
+      BinaryOpSpec.from_prim(prod.semiring.mul_op, prod.elt) if prod.semiring.mul_op != "custom" else None
+    )
+    c_spec = cons_mul_spec or (BinaryOpSpec.from_prim(cons_sr.mul_op, prod.elt) if cons_sr.mul_op != "custom" else None)
+    if p_spec is None or c_spec is None or not binary_ops_equivalent_ir(p_spec, c_spec, prod.elt):
+      return False
   if prod.fold_template is not None and cons_fold is not None:
     if prod.fold_template.combine or cons_fold.combine:
       ok, _ = folds_equivalent_ir(prod.fold_template, cons_fold, prod.elt)
@@ -162,9 +242,9 @@ def _extract_reduce_semiring_stages(
   s: IndexMap,
   red: IndexReduce,
   before_assigns: list[Assign],
-) -> tuple[TileStage, TileStage, SemiringLaw, Fold, ScalarType] | None:
-  """Extract separable ``(a_stage, b_stage, semiring, fold, elt)`` from a 1D ``IndexReduce``
-  inside a rank >= 2 ``IndexMap`` using ``infer_semiring_ir``."""
+) -> tuple[TileStage, TileStage, SemiringLaw, Fold, ScalarType, BinaryOpSpec] | None:
+  """Extract separable ``(a_stage, b_stage, semiring, fold, elt, mul_spec)`` from a 1D ``IndexReduce``
+  inside a rank >= 2 ``IndexMap`` using ``infer_semiring_ir`` on the complete pairwise expression."""
   if red.where is not None or red.scope.owned or len(red.shape) != 1 or len(red.folds) != 1:
     return None
   fold = red.folds[0]
@@ -175,37 +255,33 @@ def _extract_reduce_semiring_stages(
   elt = fold.a.type
   red_assigns = [t for t in red.body if isinstance(t, Assign)]
   all_assigns = [*before_assigns, *red_assigns]
-  val_map = {t.var.uid: t.value for t in all_assigns}
-  fval = _resolve_local(fold.value, val_map)
-  if not (isinstance(fval, Prim) and len(fval.args) == 2 and fval.op in ops.ASSOCIATIVE):
-    return None
-  mul_op = fval.op
-  sr = _infer_semiring_cached(fold, mul_op, elt)
-  if sr is None or not (sr.left_distributive and sr.right_distributive):
-    return None
+  val_map = {t.var.uid: t.value for t in all_assigns if is_pure_expr(t.value)}
 
   i_var, j_var = s.index[-2], s.index[-1]
   k_var = red.index[0]
-  e0, e1 = fval.args
-  if not (is_pure_expr(e0) and is_pure_expr(e1)):
+
+  inlined = _inline_pure_local_defs(fold.value, val_map)
+  if not is_pure_expr(inlined) or inlined.type is not elt:
     return None
 
-  def _trans_uids(expr: Expr) -> set[int]:
-    uids = {v.uid for v in ir.walk_expr(expr) if isinstance(v, Var)}
-    # Close over before_assigns + red_assigns
-    for st in reversed(all_assigns):
-      if st.var.uid in uids:
-        uids.update(v.uid for v in ir.walk_expr(st.value) if isinstance(v, Var))
-    return uids
+  matched: tuple[Expr, Expr, SemiringLaw, BinaryOpSpec] | None = None
+  for a_expr, b_expr, cand_spec in extract_binary_combine_candidates_ir(
+    inlined,
+    elt,
+    lhs_coord=i_var,
+    rhs_coord=j_var,
+    forbid_in_combine={k_var.uid},
+  ):
+    if not (is_pure_expr(a_expr) and is_pure_expr(b_expr)):
+      continue
+    sr = _infer_semiring_cached(fold, elt=elt, mul_spec=cand_spec)
+    if sr is not None and sr.left_distributive and sr.right_distributive and sr.mul_associative and sr.mul_commutative:
+      matched = (a_expr, b_expr, sr, cand_spec)
+      break
 
-  u0 = _trans_uids(e0)
-  u1 = _trans_uids(e1)
-  if j_var.uid not in u0 and i_var.uid not in u1:
-    a_expr, b_expr = e0, e1
-  elif i_var.uid not in u0 and j_var.uid not in u1:
-    a_expr, b_expr = e1, e0
-  else:
+  if matched is None:
     return None
+  a_expr, b_expr, sr, mul_spec = matched
 
   def _make_stage(expr: Expr, p_var: Var, p_dim: Expr, prefix: str) -> TileStage:
     # Rebuild self-contained stage body using fresh (p_new, k_new) coordinates
@@ -225,7 +301,7 @@ def _extract_reduce_semiring_stages(
 
   a_stage = _make_stage(a_expr, i_var, s.shape[-2], "sra")
   b_stage = _make_stage(b_expr, j_var, s.shape[-1], "srb")
-  return a_stage, b_stage, sr, fold, elt
+  return a_stage, b_stage, sr, fold, elt, mul_spec
 
 
 def _extract_semiring_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _BilinearContraction | None:
@@ -263,7 +339,7 @@ def _extract_semiring_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _Bili
   extracted = _extract_reduce_semiring_stages(s, red, [t for t in before if isinstance(t, Assign)])
   if extracted is None:
     return None
-  a_stage, b_stage, sr, fold, elt = extracted
+  a_stage, b_stage, sr, fold, elt, mul_spec = extracted
   if store.buf.type.elt is not elt:
     return None
   return _BilinearContraction(
@@ -284,6 +360,7 @@ def _extract_semiring_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _Bili
     pre_checks=[t for t in before if isinstance(t, Check)],
     semiring=sr,
     fold_template=fold,
+    mul_spec=mul_spec,
   )
 
 
@@ -453,6 +530,7 @@ def _emit_contraction_map(
   bias_stage: TileStage | None = None,
   semiring: SemiringLaw | None = None,
   fold_template: Fold | None = None,
+  mul_spec: BinaryOpSpec | None = None,
   loc=None,
 ) -> IndexMap:
   """Build a clean ``IndexMap`` computing ``out[batch..., i, j] = [mod(](+)_k lhs(i,k) (*) rhs(j,k)[)]``."""
@@ -464,12 +542,16 @@ def _emit_contraction_map(
   lhs_st = _rebind_stage_batch(lhs_stage, batch_index, b_vars)
   rhs_st = _rebind_stage_batch(rhs_stage, batch_index, b_vars)
 
-  mul_op = semiring.mul_op if semiring is not None else "mul"
   r_body: list[Stmt] = []
   lv = _inline_stage(lhs_st, (i_var, k_var), r_body)
   rv = _inline_stage(rhs_st, (j_var, k_var), r_body)
+  if mul_spec is not None:
+    prod_val = mul_spec.apply(lv, rv, elt, r_body)
+  else:
+    mul_op = semiring.mul_op if semiring is not None else "mul"
+    prod_val = ops.prim(mul_op, (lv, rv), elt)
   prod = Var("rx", elt)
-  r_body.append(Assign(prod, ops.prim(mul_op, (lv, rv), elt)))
+  r_body.append(Assign(prod, prod_val))
   res, fold = _clone_fold_for_semiring(prod, elt, semiring, fold_template)
   scope = Scope("loop")
   red = IndexReduce(
@@ -558,6 +640,7 @@ def _analyze_chain(
   *,
   cons_semiring: SemiringLaw | None = None,
   cons_fold_template: Fold | None = None,
+  cons_mul_spec: BinaryOpSpec | None = None,
 ):
   """Analyze ``prod -> cons`` where ``cons`` reads ``prod.out_buf`` in one operand.
 
@@ -574,7 +657,7 @@ def _analyze_chain(
   t_buf = prod.out_buf
   if prod.elt is not cons_a_stage.buf.type.elt or prod.scale is not None:
     return None
-  if not _semirings_compatible(prod, cons_semiring, cons_fold_template):
+  if not _semirings_compatible(prod, cons_semiring, cons_fold_template, cons_mul_spec):
     return None
   # Check which operand of cons reads t_buf (and the other must NOT)
   a_match = _match_stage_direct_load(
@@ -643,6 +726,7 @@ def _analyze_chain(
     "elt": prod.elt,
     "semiring": prod.semiring,
     "fold_template": prod.fold_template if prod.fold_template is not None else cons_fold_template,
+    "mul_spec": prod.mul_spec if prod.mul_spec is not None else cons_mul_spec,
   }
 
 
@@ -678,6 +762,7 @@ def _build_reassoc_pair(
   p_dim, r_dim, u_dim, k_dim = info["p_dim"], info["r_dim"], info["u_dim"], info["k_dim"]
   semiring: SemiringLaw | None = info.get("semiring")
   fold_template: Fold | None = info.get("fold_template")
+  mul_spec: BinaryOpSpec | None = info.get("mul_spec")
 
   m_buf = Var("reassoc_m", BufType(elt))
   if owner is not None:
@@ -707,6 +792,7 @@ def _build_reassoc_pair(
     rhs_stage=v_t,
     semiring=semiring,
     fold_template=fold_template,
+    mul_spec=mul_spec,
     loc=loc,
   )
 
@@ -733,6 +819,7 @@ def _build_reassoc_pair(
       bias_stage=bias_stage,
       semiring=semiring,
       fold_template=fold_template,
+      mul_spec=mul_spec,
       loc=loc,
     )
   else:
@@ -756,6 +843,7 @@ def _build_reassoc_pair(
       bias_stage=bias_stage,
       semiring=semiring,
       fold_template=fold_template,
+      mul_spec=mul_spec,
       loc=loc,
     )
   return [m_alloc, m_map, y_map, Release(m_buf)]
@@ -1226,6 +1314,7 @@ def _build_epilogue_reassoc_stmts(
   p_dim, r_dim, k_dim = k_info["p_dim"], k_info["r_dim"], k_info["k_dim"]
   semiring: SemiringLaw | None = k_info.get("semiring")
   fold_template: Fold | None = k_info.get("fold_template")
+  mul_spec: BinaryOpSpec | None = k_info.get("mul_spec")
 
   m_buf = Var("reassoc_m", BufType(elt))
   if owner is not None:
@@ -1253,6 +1342,7 @@ def _build_epilogue_reassoc_stmts(
     rhs_stage=v_t,
     semiring=semiring,
     fold_template=fold_template,
+    mul_spec=mul_spec,
     loc=s_map.loc,
   )
 
@@ -1278,9 +1368,13 @@ def _build_epilogue_reassoc_stmts(
   else:
     lv = _inline_stage(m_st, (new_i_var, k_new), r_body)
     rv = _inline_stage(u_st, (new_j_var, k_new), r_body)
-  mul_op = semiring.mul_op if semiring is not None else "mul"
+  if mul_spec is not None:
+    prod_val = mul_spec.apply(lv, rv, elt, r_body)
+  else:
+    mul_op = semiring.mul_op if semiring is not None else "mul"
+    prod_val = ops.prim(mul_op, (lv, rv), elt)
   prod = Var("rx_abs", elt)
-  r_body.append(Assign(prod, ops.prim(mul_op, (lv, rv), elt)))
+  r_body.append(Assign(prod, prod_val))
   _, new_fold = _clone_fold_for_semiring(prod, elt, semiring, fold_template)
   # Preserve exact result Var so the rest of new_map.body (epilogue / sibling reduce) uses it directly!
   new_fold.result = old_red.folds[0].result
@@ -1346,7 +1440,7 @@ def _try_epilogue_mla_absorb_at(
     extracted = _extract_reduce_semiring_stages(s_map, red, before_assigns)
     if extracted is None:
       continue
-    a_st, b_st, sr, fold, elt = extracted
+    a_st, b_st, sr, fold, elt, mul_spec = extracted
     for p_uid, cand in contractions.items():
       if cand.stmt_idx >= s_idx:
         continue
@@ -1370,6 +1464,7 @@ def _try_epilogue_mla_absorb_at(
         facts,
         cons_semiring=sr,
         cons_fold_template=fold,
+        cons_mul_spec=mul_spec,
       )
       if info is not None:
         matched_red_pos = red_pos
@@ -1649,9 +1744,9 @@ def _try_3d_semiring_chain_at(
   extracted = _extract_reduce_semiring_stages(prod_map, p_red, p_before)
   if extracted is None:
     return None
-  u_stage, v_stage, sr, p_fold, elt = extracted
+  u_stage, v_stage, sr, p_fold, elt, mul_spec = extracted
   # Verify consumer fold uses the exact same semiring
-  c_sr = _infer_semiring_cached(c_fold, sr.mul_op, elt)
+  c_sr = _infer_semiring_cached(c_fold, elt=elt, mul_spec=mul_spec)
   if c_sr is None or c_sr.add_op != sr.add_op or c_sr.mul_op != sr.mul_op:
     return None
   if p_fold.combine or c_fold.combine:
@@ -1668,10 +1763,8 @@ def _try_3d_semiring_chain_at(
   in_stores = [t for t in in_body if isinstance(t, Store)]
   if len(in_stores) != 1 or in_stores[0].buf.uid != tmp_buf.uid or in_stores[0].atomic is not None:
     return None
-  in_defs = {t.var.uid: t.value for t in in_body if isinstance(t, Assign)}
-  in_val = _resolve_local(in_stores[0].value, in_defs)
-  if not (isinstance(in_val, Prim) and in_val.op == sr.mul_op and len(in_val.args) == 2):
-    return None
+  in_defs = {t.var.uid: t.value for t in in_body if isinstance(t, Assign) and is_pure_expr(t.value)}
+  in_val = _inline_pure_local_defs(in_stores[0].value, in_defs)
   pi, pr = prod_map.index
   pj = inner_n_map.index[0]
   p_facts = facts.fork()
@@ -1680,14 +1773,24 @@ def _try_3d_semiring_chain_at(
   if not p_facts.same_expr(in_stores[0].index, row_major_index((pi, pr, pj), (m_dim, r_dim, n_dim))):
     return None
 
-  e0, e1 = in_val.args
-  if isinstance(e0, Var) and e0.uid == p_fold.result.uid:
-    c_expr = e1
-  elif isinstance(e1, Var) and e1.uid == p_fold.result.uid:
-    c_expr = e0
-  else:
-    return None
-  if not is_pure_expr(c_expr) or any(isinstance(v, Var) and v.uid == pi.uid for v in ir.walk_expr(c_expr)):
+  c_expr: Expr | None = None
+  for a_cand, b_cand, in_spec in extract_binary_combine_candidates_ir(
+    in_val,
+    elt,
+    lhs_coord=p_fold.result,
+    rhs_coord=pj,
+    forbid_in_combine={pi.uid},
+  ):
+    if (
+      isinstance(a_cand, Var)
+      and a_cand.uid == p_fold.result.uid
+      and is_pure_expr(b_cand)
+      and not any(isinstance(v, Var) and v.uid == pi.uid for v in ir.walk_expr(b_cand))
+      and binary_ops_equivalent_ir(mul_spec, in_spec, elt)
+    ):
+      c_expr = b_cand
+      break
+  if c_expr is None:
     return None
 
   # Build W stage indexed by (j, r)
@@ -1718,6 +1821,7 @@ def _try_3d_semiring_chain_at(
     "elt": elt,
     "semiring": sr,
     "fold_template": p_fold,
+    "mul_spec": mul_spec,
   }
   orig_c, reassoc_c = _reassoc_cost_exprs(info)
   s_orig = _eval_static_cost(orig_c)
@@ -1783,6 +1887,7 @@ def _try_general_chain_at(
       facts,
       cons_semiring=cons.semiring,
       cons_fold_template=cons.fold_template,
+      cons_mul_spec=cons.mul_spec,
     )
     if info is None:
       continue
