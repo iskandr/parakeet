@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
+        <meta name="description" content="Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -851,7 +851,7 @@
   <a href="#scatter_reduce" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.scatter_reduce(n, idx, vals, op="add", where=None)
+        par.scatter_reduce(n, idx, vals, op="add", where=None, init=None)
       
     </span>
   </a>
@@ -1163,7 +1163,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Data-parallel optimization
   
 
     
@@ -2197,7 +2197,7 @@
   <a href="#scatter_reduce" class="md-nav__link">
     <span class="md-ellipsis">
       
-        par.scatter_reduce(n, idx, vals, op="add", where=None)
+        par.scatter_reduce(n, idx, vals, op="add", where=None, init=None)
       
     </span>
   </a>
@@ -2505,12 +2505,21 @@ generator <code>((k, v) for ...)</code>). Compiles to thread-privatized histogra
 parallel atomics on CUDA, sibling fusion for shared <code>idx</code>, and an exact gather
 adjoint under <a href="../api/#parakeet.grad"><code>par.grad</code></a>. Also triggered by <code>np.bincount</code>, <code>np.add.at</code>, and
 canonical <code>out[idx[i]] += v</code> loops.</p>
-<h3 id="scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op="add", where=None)</code><a class="headerlink" href="#scatter_reduce" title="Permanent link">&para;</a></h3>
-<p>Associative scatter-reduce supporting <code>op</code> in <code>"add"</code>/<code>"sum"</code>, <code>"mul"</code>/<code>"prod"</code>,
-<code>"min"</code>, or <code>"max"</code> (or the matching NumPy ufunc) with optional <code>where</code> mask.
-Multiple calls sharing <code>(idx, where)</code> fuse into a single multi-channel
-<a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>.</p>
+<h3 id="scatter_reduce"><code>par.scatter_reduce(n, idx, vals, op="add", where=None, init=None)</code><a class="headerlink" href="#scatter_reduce" title="Permanent link">&para;</a></h3>
+<p>Generalized scatter-reduce supporting shorthand names (<code>"add"</code>/<code>"sum"</code>,
+<code>"mul"</code>/<code>"prod"</code>, <code>"min"</code>, <code>"max"</code>, <code>"bitand"</code>, <code>"bitor"</code>, <code>"bitxor"</code>,
+<code>"assign"</code>) or <strong>any user-defined binary callable</strong> <code>(acc, val) -&gt; new_acc</code>
+(NumPy ufuncs such as <code>np.logaddexp</code>, Python lambdas, or <code>@par.jit</code> functions),
+with optional <code>where</code> mask and explicit <code>init</code>. Associativity, commutativity,
+canonical primitive ops, and identities are inferred from the combiner IR via
+<code>analyze_combiner_ir</code> to dispatch native hardware atomics, lock-free CUDA
+<code>atomicCAS</code> loops, thread-privatized multicore merges, or deterministic
+sequential execution. Multiple calls sharing <code>(idx, where)</code> fuse into a single
+multi-channel <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> /
+<a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a>.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">group_max</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s2">"max"</span><span class="p">,</span> <span class="n">where</span><span class="o">=</span><span class="n">valid</span><span class="p">)</span>
+<a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="n">group_lse</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">vals</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">logaddexp</span><span class="p">)</span>
+<a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="n">group_or</span>  <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">scatter_reduce</span><span class="p">(</span><span class="n">n_groups</span><span class="p">,</span> <span class="n">keys</span><span class="p">,</span> <span class="n">probs</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="k">lambda</span> <span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">:</span> <span class="n">a</span> <span class="o">+</span> <span class="n">b</span> <span class="o">-</span> <span class="n">a</span> <span class="o">*</span> <span class="n">b</span><span class="p">,</span> <span class="n">init</span><span class="o">=</span><span class="mf">0.0</span><span class="p">)</span>
 </code></pre></div>
 <hr />
 <h2 id="general-n-d-wavefront-stencils-dp">General N-D wavefront stencils &amp; DP<a class="headerlink" href="#general-n-d-wavefront-stencils-dp" title="Permanent link">&para;</a></h2>

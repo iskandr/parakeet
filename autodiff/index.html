@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
+        <meta name="description" content="Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -711,7 +711,7 @@
   <a href="#algebraic-rematerialization-parcheckpoint" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Algebraic rematerialization &amp; @par.checkpoint
+        Data-parallel rematerialization &amp; @par.checkpoint
       
     </span>
   </a>
@@ -962,7 +962,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Data-parallel optimization
   
 
     
@@ -1828,7 +1828,7 @@
   <a href="#algebraic-rematerialization-parcheckpoint" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Algebraic rematerialization &amp; @par.checkpoint
+        Data-parallel rematerialization &amp; @par.checkpoint
       
     </span>
   </a>
@@ -2107,7 +2107,7 @@ optimizer updates into one native binary:</p>
 </tbody>
 </table>
 <hr />
-<h2 id="algebraic-rematerialization-parcheckpoint">Algebraic rematerialization &amp; <code>@par.checkpoint</code><a class="headerlink" href="#algebraic-rematerialization-parcheckpoint" title="Permanent link">&para;</a></h2>
+<h2 id="algebraic-rematerialization-parcheckpoint">Data-parallel rematerialization &amp; <code>@par.checkpoint</code><a class="headerlink" href="#algebraic-rematerialization-parcheckpoint" title="Permanent link">&para;</a></h2>
 <p>Rather than saving quadratic forward tapes, Parakeet's 5-op SSA autodiff
 (<code>parakeet/ssa/autodiff.py</code>) rematerializes dominating pure <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> producers and
 pairs with post-AD monoidal tile fusion (<code>monoid_bwd.py</code> and <code>monoid_tile.py</code>,

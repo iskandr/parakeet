@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
+        <meta name="description" content="Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -27,7 +27,7 @@
     
     
       
-        <title>Algebraic optimization - Parakeet</title>
+        <title>Data-parallel optimization - Parakeet</title>
       
     
     
@@ -82,7 +82,7 @@
     <div data-md-component="skip">
       
         
-        <a href="#algebraic-optimization" class="md-skip">
+        <a href="#data-parallel-optimization" class="md-skip">
           Skip to content
         </a>
       
@@ -118,7 +118,7 @@
         <div class="md-header__topic" data-md-component="header-topic">
           <span class="md-ellipsis">
             
-              Algebraic optimization
+              Data-parallel optimization
             
           </span>
         </div>
@@ -847,7 +847,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Data-parallel optimization
   
 
     
@@ -865,7 +865,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Data-parallel optimization
   
 
     
@@ -894,12 +894,12 @@
   <a href="#algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Core AlgebraicGraph (AlgExpr + AlgebraicRelation)
+        1. Core data-parallel analysis graph (AlgebraicGraph)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. Core AlgebraicGraph (AlgExpr + AlgebraicRelation)">
+    <nav class="md-nav" aria-label="1. Core data-parallel analysis graph (AlgebraicGraph)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -930,10 +930,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-per-specialization-algebraic-property-inference-specalgebra" class="md-nav__link">
+  <a href="#per-specialization-algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Per-specialization algebraic property inference (spec.algebra)
+        2. Per-specialization property inference (spec.algebra)
       
     </span>
   </a>
@@ -952,10 +952,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-cross-statement-algebraic-graph-rewrites" class="md-nav__link">
+  <a href="#cross-statement-algebraic-graph-rewrites" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Cross-statement algebraic graph rewrites
+        4. Cross-statement data-parallel graph rewrites
       
     </span>
   </a>
@@ -1050,7 +1050,7 @@
   <a href="#algebraic-rematerialization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Algebraic rematerialization in reverse-mode AD
+        Data-parallel rematerialization in reverse-mode AD
       
     </span>
   </a>
@@ -1901,12 +1901,12 @@
   <a href="#algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        1. Core AlgebraicGraph (AlgExpr + AlgebraicRelation)
+        1. Core data-parallel analysis graph (AlgebraicGraph)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="1. Core AlgebraicGraph (AlgExpr + AlgebraicRelation)">
+    <nav class="md-nav" aria-label="1. Core data-parallel analysis graph (AlgebraicGraph)">
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
@@ -1937,10 +1937,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#2-per-specialization-algebraic-property-inference-specalgebra" class="md-nav__link">
+  <a href="#per-specialization-algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Per-specialization algebraic property inference (spec.algebra)
+        2. Per-specialization property inference (spec.algebra)
       
     </span>
   </a>
@@ -1959,10 +1959,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#4-cross-statement-algebraic-graph-rewrites" class="md-nav__link">
+  <a href="#cross-statement-algebraic-graph-rewrites" class="md-nav__link">
     <span class="md-ellipsis">
       
-        4. Cross-statement algebraic graph rewrites
+        4. Cross-statement data-parallel graph rewrites
       
     </span>
   </a>
@@ -2057,7 +2057,7 @@
   <a href="#algebraic-rematerialization" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Algebraic rematerialization in reverse-mode AD
+        Data-parallel rematerialization in reverse-mode AD
       
     </span>
   </a>
@@ -2159,7 +2159,7 @@
   
 
 
-<h1 id="algebraic-optimization">Algebraic optimization<a class="headerlink" href="#algebraic-optimization" title="Permanent link">&para;</a></h1>
+<h1 id="data-parallel-optimization">Data-parallel optimization<a class="headerlink" href="#data-parallel-optimization" title="Permanent link">&para;</a></h1>
 <p>Parakeet infers algebraic properties per specialization (alongside types, ranks,
 shapes, and layouts), builds an
 <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>
@@ -2168,12 +2168,12 @@ Attention, Cut Cross-Entropy, GBDT histograms, 1-NN, Gaussian RBF, IIR filters,
 and state-space models are optimized by the same general passes rather than
 layer-name special cases.</p>
 <hr />
-<h2 id="algebraic-property-inference">1. Core <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a> (<a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgExpr"><code>AlgExpr</code></a> + <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicRelation"><code>AlgebraicRelation</code></a>)<a class="headerlink" href="#algebraic-property-inference" title="Permanent link">&para;</a></h2>
+<h2 id="algebraic-property-inference">1. Core data-parallel analysis graph (<a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>)<a class="headerlink" href="#algebraic-property-inference" title="Permanent link">&para;</a></h2>
 <p>Defined in <code>parakeet/transforms/algebraic_graph.py</code>,
 <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>
 provides a single finite, non-recursive DAG used by <code>Specialization.algebra</code>,
 VRAM streaming (<code>memory_budget.py</code>), and algebraic rewrites (see the
-<a href="../ir-reference/">IR &amp; algebraic graph reference</a> for every node's fields):</p>
+<a href="../ir-reference/">IR &amp; data-parallel graph reference</a> for every node's fields):</p>
 <h3 id="operator-nodes-algexpr">Operator nodes (<a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgExpr"><code>AlgExpr</code></a>)<a class="headerlink" href="#operator-nodes-algexpr" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -2245,7 +2245,7 @@ derives four reusable relations across statement and helper boundaries:</p>
 </ul>
 <p>Shared incremental <code>AnalysisContext</code> caches <code>(def_use, index_facts, buffer_alias, algebraic_laws)</code> across middle-end passes inside <code>pipeline.run</code> and invalidates selectively on IR mutations.</p>
 <hr />
-<h2 id="2-per-specialization-algebraic-property-inference-specalgebra">2. Per-specialization algebraic property inference (<code>spec.algebra</code>)<a class="headerlink" href="#2-per-specialization-algebraic-property-inference-specalgebra" title="Permanent link">&para;</a></h2>
+<h2 id="per-specialization-algebraic-property-inference">2. Per-specialization property inference (<code>spec.algebra</code>)<a class="headerlink" href="#per-specialization-algebraic-property-inference" title="Permanent link">&para;</a></h2>
 <p>Algebraic properties in Python are <strong>never inferred on an untyped function in
 the abstract</strong> — <code>a + b</code> means exact integer addition on <code>int64</code>, floating-point
 reassociative addition on <code>float32</code>, or elementwise array addition on <code>2D</code>
@@ -2334,7 +2334,7 @@ For A: (M, K), B: (K, R), C: (R, P): &nbsp;&nbsp;(A · B) · C  =  A · (B · C)
 <p>For grouped-query attention (GQA), the head-group axis <code>G</code> folds into the query
 tile so all <code>G</code> query heads share one SRAM load of <code>K</code> and <code>V</code>.</p>
 <hr />
-<h2 id="4-cross-statement-algebraic-graph-rewrites">4. Cross-statement algebraic graph rewrites<a class="headerlink" href="#4-cross-statement-algebraic-graph-rewrites" title="Permanent link">&para;</a></h2>
+<h2 id="cross-statement-algebraic-graph-rewrites">4. Cross-statement data-parallel graph rewrites<a class="headerlink" href="#cross-statement-algebraic-graph-rewrites" title="Permanent link">&para;</a></h2>
 <p>Powered by <a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>, <code>algebraic_rewrites.py</code> applies algebraic
 identities across top-level statements and helper boundaries before fusion and
 tiling:</p>
@@ -2473,7 +2473,7 @@ readout:</p>
 </figure>
 <hr />
 <h2 id="7-structure-preserving-shortcuts">7. Structure-preserving shortcuts<a class="headerlink" href="#7-structure-preserving-shortcuts" title="Permanent link">&para;</a></h2>
-<h3 id="algebraic-rematerialization">Algebraic rematerialization in reverse-mode AD<a class="headerlink" href="#algebraic-rematerialization" title="Permanent link">&para;</a></h3>
+<h3 id="algebraic-rematerialization">Data-parallel rematerialization in reverse-mode AD<a class="headerlink" href="#algebraic-rematerialization" title="Permanent link">&para;</a></h3>
 <p><a id="law-2-algebraic-rematerialization-in-reverse-mode-ad"></a></p>
 <p>Rather than saving <code>O(T²)</code> attention scores or <code>O(M · V)</code> logits across the
 forward–backward boundary, 5-op SSA autodiff (<code>parakeet/ssa/autodiff.py</code>) applies

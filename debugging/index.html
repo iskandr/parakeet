@@ -6,7 +6,7 @@
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width,initial-scale=1">
       
-        <meta name="description" content="Runtime algebraic compiler for numerical Python, NumPy, PyTorch, and pandas — fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
+        <meta name="description" content="Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
       
       
       
@@ -765,10 +765,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#2-inspect-a-specialization-algebra-footprint-ir-code" class="md-nav__link">
+  <a href="#2-inspect-a-specialization-properties-footprint-ir-code" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Inspect a specialization: algebra, footprint, IR &amp; code
+        2. Inspect a specialization: properties, footprint, IR &amp; code
       
     </span>
   </a>
@@ -957,7 +957,7 @@
   <span class="md-ellipsis">
     
   
-    Algebraic optimization
+    Data-parallel optimization
   
 
     
@@ -1821,10 +1821,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#2-inspect-a-specialization-algebra-footprint-ir-code" class="md-nav__link">
+  <a href="#2-inspect-a-specialization-properties-footprint-ir-code" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Inspect a specialization: algebra, footprint, IR &amp; code
+        2. Inspect a specialization: properties, footprint, IR &amp; code
       
     </span>
   </a>
@@ -2001,7 +2001,7 @@ separate an algorithm bug from a compilation issue:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="n">expected</span> <span class="o">=</span> <span class="n">my_fn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">,</span> <span class="n">_backend</span><span class="o">=</span><span class="s2">"python"</span><span class="p">)</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="n">actual</span> <span class="o">=</span> <span class="n">my_fn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span>
 </code></pre></div>
-<h3 id="2-inspect-a-specialization-algebra-footprint-ir-code">2. Inspect a specialization: algebra, footprint, IR &amp; code<a class="headerlink" href="#2-inspect-a-specialization-algebra-footprint-ir-code" title="Permanent link">&para;</a></h3>
+<h3 id="2-inspect-a-specialization-properties-footprint-ir-code">2. Inspect a specialization: properties, footprint, IR &amp; code<a class="headerlink" href="#2-inspect-a-specialization-properties-footprint-ir-code" title="Permanent link">&para;</a></h3>
 <p>Because types, layouts, memory footprints, and algebraic laws are all inferred
 per specialization, inspect them directly on <code>spec = my_fn.specialize(x, y)</code>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
