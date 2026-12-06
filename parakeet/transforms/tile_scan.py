@@ -1275,11 +1275,17 @@ def _try_tile_index_scan(
         )
 
   # 3. Seeded multi-state (k = 2..4) linear/affine IndexScan (e.g. complex SSM / 2nd-order IIR via par.scan)
-  if f.carries and f.init is not None and 2 <= len(all_left) <= MAX_COUPLED_STATES:
+  if (
+    f.carries
+    and f.init is not None
+    and 2 <= len(all_left) <= MAX_COUPLED_STATES
+    and all(isinstance(st, (Assign, ir.Comment)) for st in (*s.body, *f.combine))
+  ):
     elt = all_left[0].type.strong
     if (elt.is_float or elt.is_int) and all(lv.type.strong is elt for lv in all_left):
       body_map = {st.var.uid: st.value for st in s.body if isinstance(st, Assign)}
       comb_map = {st.var.uid: st.value for st in f.combine if isinstance(st, Assign)}
+      local_def_uids = set(body_map) | set(comb_map)
       all_val = [f.value, *(cy.value for cy in f.carries)]
       full_map = {
         **body_map,
@@ -1299,6 +1305,9 @@ def _try_tile_index_scan(
         c_dict, b_e = lf
         row = [c_dict.get(lv.uid, _zero_const(elt)) for lv in all_left]
         if not (all(is_pure_expr(x) for x in row) and is_pure_expr(b_e)):
+          ok_lin = False
+          break
+        if any(isinstance(n, Var) and n.uid in local_def_uids for expr in (*row, b_e) for n in ir.walk_expr(expr)):
           ok_lin = False
           break
         mat_rows.append(row)
