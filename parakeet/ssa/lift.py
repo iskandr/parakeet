@@ -1264,7 +1264,17 @@ class _Lifter:
     if isinstance(s, ir.IndexScatter):
       body_b = bound | {v.uid for v in s.index}
       new_body, body_b = self._lift_legacy_block_exprs(s.body, body_b)
-      new_updates = [ir.ScatterUpdate(u.buf, self._subst_scalar_vars(u.value, body_b), u.op) for u in s.updates]
+      new_updates = [
+        ir.ScatterUpdate(
+          u.buf,
+          self._subst_scalar_vars(u.value, body_b),
+          u.op,
+          None if u.fold is None else self._lift_legacy_fold_exprs(u.fold, body_b),
+          u.associative,
+          u.commutative,
+        )
+        for u in s.updates
+      ]
       return (
         ir.IndexScatter(
           tuple(sx(d) for d in s.shape),
@@ -3347,11 +3357,24 @@ class _Lifter:
             init_ts: list[ssa.Val] = []
             res_ts: list[ssa.Val] = []
             has_assign = any(u.op == "assign" for u in s.updates)
-            ordered = has_assign or (not s.parallel and has_assign)
+            has_ordered_fold = any(not (u.associative and u.commutative) for u in s.updates)
+            ordered = has_assign or has_ordered_fold
             for u in s.updates:
               st = self.buf_states[u.buf.uid]
               uval = self._lift_expr(u.value, loop_vars=lvars)
-              updates.append(ssa.ScatterUpdate(uval, u.op))
+              ufold = (
+                None
+                if u.fold is None
+                else self._lift_fold(
+                  u.fold,
+                  loop_vars=lvars | {u.fold.a.uid, u.fold.b.uid},
+                  hoist_block=None,
+                  loop_shape=None,
+                  loop_indices=None,
+                  slice_cache=None,
+                )
+              )
+              updates.append(ssa.ScatterUpdate(uval, u.op, ufold, u.associative, u.commutative))
               init_ts.append(st.current_val)
               rt = self._fresh_ssa(f"{u.buf.name}_sc", st.current_val.ty)
               self.val_to_ir_var[rt.uid] = u.buf

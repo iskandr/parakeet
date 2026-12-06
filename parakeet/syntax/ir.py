@@ -268,12 +268,13 @@ class Assign(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Store(Stmt):
-  """Write ``value`` to ``buf[index]`` (optionally with an atomic ``op``)."""
+  """Write ``value`` to ``buf[index]`` (optionally with an atomic ``op`` or custom ``atomic_fold``)."""
 
   buf: Var
   index: Expr
   value: Expr
   atomic: str | None = None
+  atomic_fold: Fold | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -902,11 +903,23 @@ class IndexTile(Stmt):
 
 @dataclass(eq=False, slots=True)
 class ScatterUpdate:
-  """One destination channel ``(buf, value, op)`` updated by an :class:`IndexScatter`."""
+  """One destination channel ``(buf, value, op, fold)`` updated by an :class:`IndexScatter`.
+
+  ``op`` may be a primitive hardware-accelerated op (``"add"``, ``"mul"``,
+  ``"min"``, ``"max"``, bitwise ops), ``"fold"`` with an arbitrary user-defined
+  :class:`Fold` combiner in ``fold``, or ``"assign"`` (ordered last-write-wins).
+  ``associative`` and ``commutative`` are inferred from the combiner IR via
+  :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir` and
+  govern whether thread-privatized parallel merge or lock-free GPU atomics are
+  permitted.
+  """
 
   buf: Var
   value: Expr
   op: str
+  fold: Fold | None = None
+  associative: bool = True
+  commutative: bool = True
 
 
 @dataclass(eq=False, slots=True)
@@ -916,9 +929,11 @@ class IndexScatter(Stmt):
   For every coordinate ``index`` in ``shape`` (skipping entries where ``where``
   is ``False``), evaluates ``body`` and flat destination index ``target`` in
   ``[0, dest_size)``, then folds each update's ``value`` into ``buf[target]``
-  using ``op`` (``"add"``, ``"mul"``, ``"min"``, ``"max"``, or ``"assign"``).
-  Parallel associative scatters lower to thread-privatized partial buffers on
-  CPU or atomics/privatization on GPU; ``"assign"`` executes sequentially.
+  using either a primitive ``op`` or an arbitrary user-defined :class:`Fold`
+  combiner (``op="fold"``). Associative and commutative scatters lower to
+  thread-privatized partial buffers on CPU or hardware atomics / lock-free
+  ``atomicCAS`` loops on GPU; non-associative, non-commutative, or ``"assign"``
+  updates execute deterministically in index order.
 
   Attributes:
     shape: Extent of the source iteration grid.
@@ -1053,16 +1068,10 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     or t is Continue
   ):
     return ()
-  if (
-    t is IndexMap
-    or t is ForRange
-    or t is ParLoop
-    or t is While
-    or t is IndexFilter
-    or t is IndexScatter
-    or t is IndexWavefront
-  ):
+  if t is IndexMap or t is ForRange or t is ParLoop or t is While or t is IndexFilter or t is IndexWavefront:
     return (s.body,)  # type: ignore[union-attr]
+  if t is IndexScatter:
+    return (s.body, *(u.fold.combine for u in s.updates if u.fold is not None))  # type: ignore[union-attr]
   if t is If:
     return (s.then, s.orelse)  # type: ignore[union-attr]
   if t is IndexReduce:
@@ -1079,8 +1088,10 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     return (s.count_body, s.emit_body)  # type: ignore[union-attr]
   if isinstance(s, If):
     return (s.then, s.orelse)
-  if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexScatter, IndexWavefront)):
+  if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexWavefront)):
     return (s.body,)
+  if isinstance(s, IndexScatter):
+    return (s.body, *(u.fold.combine for u in s.updates if u.fold is not None))
   if isinstance(s, IndexTile):
     blks = [st.body for st in s.stages]
     if s.monoidal_tile is not None:
@@ -1155,13 +1166,19 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
   if isinstance(s, IndexMap):
     return s.shape
   if isinstance(s, IndexScatter):
-    return (
+    out = [
       *s.shape,
       s.dest_size,
       s.target,
       *(e for u in s.updates for e in (u.buf, u.value)),
       *(() if s.where is None else (s.where,)),
-    )
+    ]
+    for u in s.updates:
+      if u.fold is not None:
+        out.append(u.fold.combined)
+        if u.fold.init is not None:
+          out.append(u.fold.init)
+    return tuple(out)
   if isinstance(s, IndexTile):
     out = list(s.shape) + [d for d in s.tile_shape if d is not None]
     for st in s.stages:
@@ -1213,7 +1230,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     for f in s.folds:
       out += [f.value, f.combined] + ([f.init] if f.init is not None else [])
       for c in f.carries:
-        out += [c.value, c.combined]
+        out += [c.value, c.combined] + ([c.init] if c.init is not None else [])
     return tuple(out)
   return ()
 
@@ -1235,7 +1252,11 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
   if isinstance(s, IndexMap):
     return s.index
   if isinstance(s, IndexScatter):
-    return s.index
+    defs = list(s.index)
+    for u in s.updates:
+      if u.fold is not None:
+        defs.extend((u.fold.result, u.fold.a, u.fold.b))
+    return tuple(defs)
   if isinstance(s, IndexTile):
     defs: list[Var] = [*s.origin, *s.extent]
     seen_uids = {v.uid for v in defs}
@@ -1309,17 +1330,15 @@ def walk_stmts(block: list[Stmt]) -> Iterator[Stmt]:
       or t is Continue
     ):
       continue
-    if (
-      t is IndexMap
-      or t is ForRange
-      or t is ParLoop
-      or t is While
-      or t is IndexFilter
-      or t is IndexScatter
-      or t is IndexWavefront
-    ):
+    if t is IndexMap or t is ForRange or t is ParLoop or t is While or t is IndexFilter or t is IndexWavefront:
       if s.body:  # type: ignore[union-attr]
         yield from walk_stmts(s.body)  # type: ignore[union-attr]
+    elif t is IndexScatter:
+      if s.body:  # type: ignore[union-attr]
+        yield from walk_stmts(s.body)  # type: ignore[union-attr]
+      for u in s.updates:  # type: ignore[union-attr]
+        if u.fold is not None and u.fold.combine:
+          yield from walk_stmts(u.fold.combine)
     elif t is If:
       if s.then:  # type: ignore[union-attr]
         yield from walk_stmts(s.then)  # type: ignore[union-attr]

@@ -1,4 +1,4 @@
-# IR & algebraic graph reference
+# IR & data-parallel graph reference
 
 Complete auto-generated reference for every internal compiler representation in
 Parakeet:
@@ -14,11 +14,11 @@ Parakeet:
 
 For conceptual walkthroughs of how these IRs fit together, see
 [Compiler pipeline](internals.md), [Core IR & tiling](primitives.md), and
-[Algebraic optimization](algebra.md).
+[Data-parallel optimization](algebra.md).
 
 ---
 
-## `AlgebraicGraph` nodes & relations {#algebraic-graph-nodes-relations}
+## Data-parallel graph nodes & relations {#algebraic-graph-nodes-relations}
 
 ::: parakeet.transforms.algebraic_graph.AlgebraicGraph
 
@@ -54,7 +54,7 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.transforms.algebraic_graph.Separable
 
-### Inferred algebraic laws & summaries
+### Inferred combiner laws & summaries
 
 ::: parakeet.transforms.algebraic_properties.CoupledGroupLaw
 

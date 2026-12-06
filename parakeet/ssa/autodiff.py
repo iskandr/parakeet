@@ -656,6 +656,8 @@ def _clone_ssa_stmt(
         subst_ssa_expr(u.value, bvm, bsm),
         u.op,
         None if u.fold is None else _clone_fold(u.fold, bvm, bsm),
+        u.associative,
+        u.commutative,
       )
       for u in s.updates
     )
@@ -969,7 +971,16 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
     new_ups = []
     for u in s.updates:
       ub = se(u.buf)
-      new_ups.append(ir.ScatterUpdate(ub if isinstance(ub, ir.Var) else u.buf, se(u.value), u.op, u.fold))
+      new_ups.append(
+        ir.ScatterUpdate(
+          ub if isinstance(ub, ir.Var) else u.buf,
+          se(u.value),
+          u.op,
+          None if u.fold is None else _clone_fold(u.fold, vm, sm),
+          u.associative,
+          u.commutative,
+        )
+      )
     return ir.IndexScatter(
       tuple(se(d) for d in s.shape),
       s.index,

@@ -676,7 +676,18 @@ def _schedule_stmt(
     return
 
   if isinstance(s, ir.IndexScatter):
-    assoc = bool(s.updates) and all(fold_identity(u.op, u.buf.type.elt) is not None for u in s.updates)
+
+    def _scatter_update_parallelizable(u: ir.ScatterUpdate) -> bool:
+      if u.op == "assign" or not (u.associative and u.commutative):
+        return False
+      if u.op == "fold":
+        if u.fold is None:
+          return False
+        # GPU lock-free CAS atomics do not require an identity; CPU privatization requires u.fold.init
+        return True if is_gpu else (u.fold.init is not None)
+      return fold_identity(u.op, u.buf.type.elt) is not None
+
+    assoc = bool(s.updates) and all(_scatter_update_parallelizable(u) for u in s.updates)
     heavy = loop_depth(s.body) > 0
     sched = _decide_general(
       s.shape,

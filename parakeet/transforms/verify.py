@@ -359,6 +359,9 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
         for f in s.folds:
           if f.init is not None:
             check_expr(f.init, visible, f"IndexReduce init for {f.result.name}")
+          for c in f.carries:
+            if c.init is not None:
+              check_expr(c.init, visible, f"IndexReduce carry init for {c.result.name}")
         check_scope(s.scope)
         m = visible.mark()
         for v in s.index:
@@ -492,8 +495,25 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
         if not s.updates:
           _fail(fn, phase, "empty scatter")
         for u in s.updates:
-          if u.op not in ("add", "mul", "min", "max", "assign"):
+          if u.op not in (
+            "add",
+            "mul",
+            "min",
+            "max",
+            "bitand",
+            "bitor",
+            "bitxor",
+            "and",
+            "or",
+            "xor",
+            "fold",
+            "assign",
+          ):
             _fail(fn, phase, f"IndexScatter has unknown op {u.op!r}")
+          if u.op == "fold" and u.fold is None:
+            _fail(fn, phase, "IndexScatter update with op='fold' requires a Fold combiner")
+          if u.fold is not None and u.fold.init is not None:
+            check_expr(u.fold.init, visible, "IndexScatter fold init")
           if not isinstance(u.buf.type, BufType):
             _fail(fn, phase, f"IndexScatter destination {u.buf.name} has non-buffer type {u.buf.type}")
           if u.buf.uid not in visible:
@@ -518,6 +538,13 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
         check_expr(s.target, visible, "IndexScatter target")
         for u in s.updates:
           check_expr(u.value, visible, "IndexScatter value")
+          if u.fold is not None:
+            mc = visible.mark()
+            visible.add(u.fold.a.uid)
+            visible.add(u.fold.b.uid)
+            check_block(u.fold.combine, visible)
+            check_expr(u.fold.combined, visible, "IndexScatter fold combiner")
+            visible.pop_to(mc)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"IndexScatter where guard has non-scalar type {s.where.type}")
@@ -702,9 +729,18 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
             s.atomic in ("and", "or", "xor", "bitand", "bitor", "bitxor")
             and elt in ("int32", "uint32", "int64", "uint64")
           )
+          or (
+            s.atomic == "fold"
+            and s.atomic_fold is not None
+            and not s.atomic_fold.carries
+            and elt in ("float32", "float64", "int32", "uint32", "int64", "uint64")
+          )
         )
         if not cuda_ok:
           add(f"atomic:{s.atomic}", f"atomic {s.atomic} stores on {elt} are not supported in {label} kernels")
+        if s.atomic_fold is not None:
+          check_block(s.atomic_fold.combine)
+          check_expr(s.atomic_fold.combined)
       for v in ir.stmt_defs(s):
         check_type(v.type)
       for e in ir.stmt_exprs(s):

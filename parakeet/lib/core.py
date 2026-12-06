@@ -454,6 +454,84 @@ def build_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
   return plain_map(el, shape, fn, what)
 
 
+def _flatten_map_tree(el, node, inner_vars: set[int], what: str) -> tuple[tuple, list[tuple]]:
+  """Recursively flatten a nested tuple/record return value of ``map`` into ``(tree, leaf_specs)``."""
+  from ..syntax.records import record_type as _record_type
+
+  rec = _record_type(node)
+  if rec is not None:
+    children = []
+    specs: list[tuple] = []
+    for slot in rec.values(node):
+      ch_tree, ch_specs = _flatten_map_tree(el, slot, inner_vars, what)
+      children.append(ch_tree)
+      specs.extend(ch_specs)
+    return ("rec", rec, tuple(children)), specs
+  if isinstance(node, tuple):
+    children = []
+    specs = []
+    for slot in node:
+      ch_tree, ch_specs = _flatten_map_tree(el, slot, inner_vars, what)
+      children.append(ch_tree)
+      specs.extend(ch_specs)
+    return ("tuple", tuple(children)), specs
+  if isinstance(node, RangeVal):
+    node = el.range_array(node)
+  if isinstance(node, Expr):
+    return ("leaf",), [("s", node.type.strong)]
+  if isinstance(node, ArrayVal):
+    slot_inner = tuple(outer_expr(el, d, inner_vars) for d in node.shape)
+    return ("leaf",), [("a", node.elt, slot_inner)]
+  raise el.error(
+    TypeInferenceError,
+    f"tuple elements returned by {what} must be scalars or arrays, got {describe(node)}",
+  )
+
+
+def _extract_map_leaves(el, node, tree: tuple) -> tuple:
+  """Extract flat leaf values from a nested tuple/record matching ``tree``."""
+  out: list = []
+
+  def walk(val, spec: tuple) -> None:
+    kind = spec[0]
+    if kind == "leaf":
+      if isinstance(val, RangeVal):
+        val = el.range_array(val)
+      out.append(val)
+      return
+    if kind == "rec":
+      _, rec, children = spec
+      for item, ch in zip(rec.values(val), children, strict=True):
+        walk(item, ch)
+      return
+    _, children = spec
+    for item, ch in zip(val, children, strict=True):
+      walk(item, ch)
+
+  walk(node, tree)
+  return tuple(out)
+
+
+def _rebuild_map_tree(tree: tuple, flat_outs: tuple):
+  """Rebuild a nested tuple/record structure around flat output arrays."""
+  cursor = 0
+
+  def build(spec: tuple):
+    nonlocal cursor
+    kind = spec[0]
+    if kind == "leaf":
+      val = flat_outs[cursor]
+      cursor += 1
+      return val
+    if kind == "rec":
+      _, rec, children = spec
+      return rec.build([build(ch) for ch in children])
+    _, children = spec
+    return tuple(build(ch) for ch in children)
+
+  return build(tree)
+
+
 def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> ArrayVal:
   shape = tuple(el.tmp(d, "n") for d in shape)
   probe = tuple(Var("i", I) for _ in shape)
@@ -477,24 +555,10 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
       r = fn(probe)
       r_rec = _record_type(r)
       if isinstance(r, tuple) or r_rec is not None:
-        r_slots = r_rec.values(r) if r_rec is not None else r
-        if not r_slots:
-          raise el.error(UnsupportedError, f"the function passed to {what} returned an empty tuple")
         inner_vars = _defined_vars(blk) | {v.uid for v in probe}
-        tuple_specs: list[tuple] = []
-        for slot in r_slots:
-          if isinstance(slot, RangeVal):
-            slot = el.range_array(slot)
-          if isinstance(slot, Expr):
-            tuple_specs.append(("s", slot.type.strong))
-          elif isinstance(slot, ArrayVal):
-            slot_inner = [outer_expr(el, d, inner_vars) for d in slot.shape]
-            tuple_specs.append(("a", slot.elt, tuple(slot_inner)))
-          else:
-            raise el.error(
-              TypeInferenceError,
-              f"tuple elements returned by {what} must be scalars or arrays, got {describe(slot)}",
-            )
+        out_tree, tuple_specs = _flatten_map_tree(el, r, inner_vars, what)
+        if not tuple_specs:
+          raise el.error(UnsupportedError, f"the function passed to {what} returned an empty tuple")
         is_tuple = True
       else:
         is_tuple = False
@@ -517,10 +581,8 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     el.loop_depth -= 1
 
   if is_tuple:
-    if r_rec is not None:
-      mapped_vals = _tuple_map(el, shape, lambda idx: r_rec.values(fn(idx)), tuple_specs, what)
-      return r_rec.build(mapped_vals)
-    return _tuple_map(el, shape, fn, tuple_specs, what)
+    mapped_vals = _tuple_map(el, shape, lambda idx: _extract_map_leaves(el, fn(idx), out_tree), tuple_specs, what)
+    return _rebuild_map_tree(out_tree, mapped_vals)
 
   if isinstance(r, Expr):
     ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None
@@ -813,6 +875,224 @@ def _fast_associative_combiner(
   return None
 
 
+def _is_structured_container(v) -> bool:
+  from ..syntax.records import record_type as _record_type
+
+  return isinstance(v, tuple) or _record_type(v) is not None
+
+
+def _zero_const(t: ScalarType) -> Const:
+  if t.kind == "b":
+    return Const(False, t)
+  if t.kind == "f":
+    return Const(0.0, t)
+  return Const(0, t)
+
+
+def _same_tree_shape(a: tuple, b: tuple) -> bool:
+  if a[0] != b[0]:
+    return False
+  if a[0] == "leaf":
+    return True
+  if a[0] == "rec":
+    return (
+      a[1].cls is b[1].cls
+      and len(a[2]) == len(b[2])
+      and all(_same_tree_shape(x, y) for x, y in zip(a[2], b[2], strict=True))
+    )
+  return len(a[1]) == len(b[1]) and all(_same_tree_shape(x, y) for x, y in zip(a[1], b[1], strict=True))
+
+
+def _try_flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]] | None:
+  """Recursively flatten a nested tuple/record of scalar leaves into ``(tree, flat_exprs)``.
+
+  Returns ``None`` if any leaf is a non-0d array or non-scalar value.
+  """
+  from ..syntax.records import record_type as _record_type
+
+  rec = _record_type(node)
+  if rec is not None:
+    children = []
+    flat: list[Expr] = []
+    for slot in rec.values(node):
+      res = _try_flatten_scalar_tree(el, slot, what)
+      if res is None:
+        return None
+      ch_tree, ch_flat = res
+      children.append(ch_tree)
+      flat.extend(ch_flat)
+    return ("rec", rec, tuple(children)), flat
+  if isinstance(node, tuple):
+    children = []
+    flat = []
+    for slot in node:
+      res = _try_flatten_scalar_tree(el, slot, what)
+      if res is None:
+        return None
+      ch_tree, ch_flat = res
+      children.append(ch_tree)
+      flat.extend(ch_flat)
+    return ("tuple", tuple(children)), flat
+  if isinstance(node, ArrayVal) and node.rank == 0:
+    return ("leaf",), [el.as_scalar(node, what)]
+  if isinstance(node, Expr):
+    return ("leaf",), [node]
+  return None
+
+
+def _flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]]:
+  res = _try_flatten_scalar_tree(el, node, what)
+  if res is None:
+    raise el.error(
+      TypeInferenceError,
+      f"the function passed to {what} must return a tuple or record of scalars matching the accumulator, got {describe(node)}",
+    )
+  return res
+
+
+def _infer_structured_acc_types(
+  el,
+  init_tree: tuple,
+  init_flat: list[Expr],
+  x_type: ScalarType,
+  combine: Callable[[Any, Any], Any],
+  what: str,
+) -> tuple[list[ScalarType], bool, str | None]:
+  """Infer stabilized strong scalar accumulator types and optional single-field associativity."""
+  acc_types: list[ScalarType] = [v.type for v in init_flat]
+  associative = False
+  assoc_op: str | None = None
+  el.loop_depth += 1
+  try:
+    for _ in range(6):
+      acc_vars = [Var(f"acc{k}", t) for k, t in enumerate(acc_types)]
+      x_var = Var("x", x_type)
+      acc_obj = _rebuild_map_tree(init_tree, tuple(acc_vars))
+      with el.trial() as blk:
+        r = combine(acc_obj, x_var)
+        r_tree, r_flat = _flatten_scalar_tree(el, r, what)
+        if not _same_tree_shape(r_tree, init_tree):
+          raise el.error(
+            TypeInferenceError,
+            f"the function passed to {what} must preserve the accumulator structure",
+          )
+        r_types = [rv.type for rv in r_flat]
+        # Only a single-leaf accumulator with matching input dtype can have an
+        # associative (S, S) -> S combiner over scalar inputs.
+        if len(acc_types) == 1 and acc_types[0].strong is x_type.strong and r_types[0].strong is acc_types[0].strong:
+          a0, r0 = acc_vars[0], r_flat[0]
+          core_e = _strip(r0)
+          if (
+            not blk
+            and isinstance(core_e, ops.Prim)
+            and core_e.op in ops.ASSOCIATIVE
+            and len(core_e.args) == 2
+            and {id(_strip(core_e.args[0])), id(_strip(core_e.args[1]))} == {id(a0), id(x_var)}
+          ):
+            associative = True
+            assoc_op = core_e.op
+          else:
+            from ..transforms.algebraic_properties import analyze_combiner_ir
+
+            laws = analyze_combiner_ir(blk, [a0], [x_var], [r0])
+            if len(laws) == 1 and laws[0].associative:
+              associative = True
+              assoc_op = laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
+            else:
+              associative = False
+              assoc_op = None
+        else:
+          associative = False
+          assoc_op = None
+      new_types = [join(at, rt) for at, rt in zip(acc_types, r_types, strict=True)]
+      if all(nt is at for nt, at in zip(new_types, acc_types, strict=True)):
+        break
+      acc_types = new_types
+    else:
+      raise el.error(TypeInferenceError, f"the result type of the function passed to {what} does not stabilise")
+  finally:
+    el.loop_depth -= 1
+  return [t.strong for t in acc_types], associative, assoc_op
+
+
+def _reduce_structured_values(
+  el,
+  shape: tuple[Expr, ...],
+  elem: Callable[[tuple], Any],
+  combine: Callable[[Any, Any], Any],
+  init,
+  x_type: ScalarType,
+  what: str = "reduce",
+  assume_associative: bool | None = None,
+):
+  """Fold ``combine(state, scalar) -> state`` over scalars ``elem(idx)`` with a structured ``init``."""
+  parsed = _try_flatten_scalar_tree(el, init, what)
+  if parsed is None:
+    # Structured init contains non-0d arrays: run a sequential fold over unraveled indices.
+    total = el.tmp(ops.iprod(shape), "total")
+    return reduce_arrays(el, total, lambda flat: elem(el.unravel(flat, shape)), combine, init=init, what=what)
+
+  init_tree, init_flat = parsed
+  if not init_flat:
+    raise el.error(TypeInferenceError, f"{what}() init tuple or record must not be empty")
+
+  acc_types, associative, assoc_op = _infer_structured_acc_types(el, init_tree, init_flat, x_type, combine, what)
+  if assume_associative is False:
+    associative = False
+    assoc_op = None
+
+  from ..syntax.ir import Carry, Fold, IndexReduce
+
+  index = tuple(Var("i", I) for _ in shape)
+  for v, d in zip(index, shape):
+    el.nonneg.add(v.uid)
+    el.upper[v.uid] = d
+  threads = bool(associative and assoc_op is not None and el.can_parallel(shape))
+  body: list = []
+  scope = el.new_scope("loop")
+  with el.in_block(body, scope, loop=True, par=threads):
+    value = el.tmp(el.as_scalar(elem(index), "element"), "x")
+
+  a_vars = [Var(f"acc{k}", t) for k, t in enumerate(acc_types)]
+  b0 = Var("x", value.type)
+  b_dummies = [Var(f"x{k}", acc_types[k]) for k in range(1, len(acc_types))]
+  combine_block: list = []
+  with el.in_block(combine_block, loop=True):
+    acc_obj = _rebuild_map_tree(init_tree, tuple(a_vars))
+    res_raw = combine(acc_obj, b0)
+    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what)
+    if not _same_tree_shape(res_tree, init_tree):
+      raise el.error(TypeInferenceError, f"the function passed to {what} must preserve the accumulator structure")
+    combined_vals = [cast(rv, t) for rv, t in zip(res_flat, acc_types, strict=True)]
+
+  res_vars = [Var(f"red{k}", t) for k, t in enumerate(acc_types)]
+  carries = [
+    Carry(
+      res_vars[k],
+      _zero_const(acc_types[k]),
+      a_vars[k],
+      b_dummies[k - 1],
+      combined_vals[k],
+      cast(init_flat[k], acc_types[k]),
+    )
+    for k in range(1, len(acc_types))
+  ]
+  fold = Fold(
+    res_vars[0],
+    value,
+    a_vars[0],
+    b0,
+    combine_block,
+    combined_vals[0],
+    cast(init_flat[0], acc_types[0]),
+    assoc_op if associative else None,
+    None,
+    carries=carries,
+  )
+  el.emit(IndexReduce(shape, index, body, [fold], scope, el.scope, threads, el.loc()))
+  return _rebuild_map_tree(init_tree, tuple(res_vars))
+
+
 def reduce_values(
   el,
   shape,
@@ -862,6 +1142,12 @@ def reduce_values(
         x_type = x0.type
     finally:
       el.loop_depth -= 1
+
+  if init is not None and _is_structured_container(init):
+    return _reduce_structured_values(
+      el, shape, elem, combine, init, x_type, what=what, assume_associative=assume_associative
+    )
+
   acc_type = init.type if init is not None else x_type
   fast = None
   if known_op is not None and known_op in ops.ASSOCIATIVE and (init is None or acc_type is x_type):
@@ -987,7 +1273,72 @@ def reduce_arrays(el, n: Expr, elem: Callable[[Expr], Any], combine, init=None, 
   return target
 
 
-def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> ArrayVal:
+def _scan_structured_values(el, n: Expr, elem, combine, init, x_type: ScalarType, what: str = "scan"):
+  """Running fold over a 1-d sequence of scalars with a structured tuple/record ``init``."""
+  parsed = _try_flatten_scalar_tree(el, init, what)
+  if parsed is None:
+    raise el.error(UnsupportedError, f"{what}() with an array-valued 'init' is not supported")
+  init_tree, init_flat = parsed
+  if not init_flat:
+    raise el.error(TypeInferenceError, f"{what}() init tuple or record must not be empty")
+
+  acc_types, associative, assoc_op = _infer_structured_acc_types(el, init_tree, init_flat, x_type, combine, what)
+
+  from ..syntax.ir import Carry, Fold, IndexScan
+
+  threads = bool(associative and assoc_op is not None and el.can_parallel((n,)))
+  out_arrays = [el.alloc_array(t, (n,), label="scan") for t in acc_types]
+
+  index = Var("i", I)
+  el.nonneg.add(index.uid)
+  el.upper[index.uid] = n
+  body: list = []
+  scope = el.new_scope("loop")
+  with el.in_block(body, scope, loop=True, par=threads):
+    value = el.tmp(el.as_scalar(elem(index), "element"), "sx")
+
+  a_vars = [Var(f"sacc{k}", t) for k, t in enumerate(acc_types)]
+  b0 = Var("sx", value.type)
+  b_dummies = [Var(f"sx{k}", acc_types[k]) for k in range(1, len(acc_types))]
+  combine_block: list = []
+  with el.in_block(combine_block, loop=True):
+    res_raw = combine(_rebuild_map_tree(init_tree, tuple(a_vars)), b0)
+    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what)
+    if not _same_tree_shape(res_tree, init_tree):
+      raise el.error(TypeInferenceError, f"the function passed to {what} must preserve the accumulator structure")
+    combined_vals = [cast(rv, t) for rv, t in zip(res_flat, acc_types, strict=True)]
+
+  res_vars = [Var(f"srun{k}", t) for k, t in enumerate(acc_types)]
+  emit_block = [Store(arr.buf, index, rv) for arr, rv in zip(out_arrays, res_vars, strict=True)]
+  carries = [
+    Carry(
+      res_vars[k],
+      _zero_const(acc_types[k]),
+      a_vars[k],
+      b_dummies[k - 1],
+      combined_vals[k],
+      cast(init_flat[k], acc_types[k]),
+    )
+    for k in range(1, len(acc_types))
+  ]
+  fold = Fold(
+    res_vars[0],
+    value,
+    a_vars[0],
+    b0,
+    combine_block,
+    combined_vals[0],
+    cast(init_flat[0], acc_types[0]),
+    op=assoc_op if associative else None,
+    carries=carries,
+  )
+  el.emit(IndexScan(n, index, body, fold, emit_block, scope, threads, el.loc()))
+  for arr in out_arrays:
+    el.record_store(arr)
+  return _rebuild_map_tree(init_tree, tuple(out_arrays))
+
+
+def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan"):
   """Running fold over a 1-d sequence of scalars; returns all partial results."""
   n = el.tmp(n, "n")
   probe = Var("i", I)
@@ -1000,6 +1351,14 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan") -> Ar
       if not isinstance(x0, Expr):
         raise el.error(UnsupportedError, f"{what} over sub-arrays is not supported; scan a 1-d array")
       x_type = x0.type
+  finally:
+    el.loop_depth -= 1
+
+  if init is not None and _is_structured_container(init):
+    return _scan_structured_values(el, n, elem, combine, init, x_type, what=what)
+
+  el.loop_depth += 1
+  try:
     acc_type = init.type if init is not None else x_type
     for _ in range(6):
       with el.trial():

@@ -1284,16 +1284,23 @@ def _scatter_reduce(
   check_bounds: bool = True,
   where: ArrayVal | None = None,
   ignore_oob: bool = False,
+  init: Expr | None = None,
+  fold=None,
+  associative: bool = True,
+  commutative: bool = True,
 ) -> ArrayVal:
-  """Allocate a 1-d array of length ``n`` seeded with ``identity(op, out_elt)``
-  and emit an :class:`IndexScatter` folding ``values`` (or ``1``) into
-  ``out[idx[i]]`` via associative ``op`` (``"add"``, ``"mul"``, ``"min"``,
-  ``"max"``), optionally guarded by ``where``."""
+  """Allocate a 1-d array of length ``n`` seeded with ``init`` (or ``identity(op, out_elt)``)
+  and emit an :class:`IndexScatter` folding ``values`` (or ``1``) into ``out[idx[i]]``
+  via either a primitive ``op`` or a custom :class:`Fold` combiner (``op="fold"``),
+  optionally guarded by ``where``."""
   from ..transforms.lowering import identity as _scatter_identity
 
-  if op not in ("add", "mul", "min", "max"):
-    raise el.error(StaticValueError, f"scatter_reduce() op must be one of add/mul/min/max, got {op!r}")
-  if out_elt.kind == "b":
+  valid_ops = ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "fold", "assign")
+  if op not in valid_ops:
+    raise el.error(StaticValueError, f"scatter_reduce() unsupported op {op!r}")
+  if op == "fold" and fold is None:
+    raise el.error(StaticValueError, "scatter_reduce(op='fold') requires a Fold combiner")
+  if op in ("add", "mul", "min", "max") and out_elt.kind == "b":
     raise el.error(
       TypeInferenceError,
       f"scatter_reduce({op!r}) does not support boolean values; cast to an integer dtype first",
@@ -1308,12 +1315,25 @@ def _scatter_reduce(
     el.consume(values)
   if where is not None:
     el.consume(where)
-  out = el.alloc_array(out_elt, (n,), zero=(op == "add"), label="scatter")
-  if op != "add":
-    ident = _scatter_identity(op, out_elt)
-    if ident is None:
+
+  if init is not None:
+    init_e = cast(init, out_elt)
+  elif op in ("add", "assign"):
+    init_e = Const(False if out_elt.kind == "b" else 0, out_elt)
+  elif op == "fold":
+    init_e = fold.init
+    if init_e is None:
+      raise el.error(StaticValueError, "scatter_reduce() custom combiner requires init= when no identity is known")
+    init_e = cast(init_e, out_elt)
+  else:
+    init_e = _scatter_identity(op, out_elt)
+    if init_e is None:
       raise el.error(TypeInferenceError, f"scatter_reduce({op!r}) has no identity for dtype {out_elt}")
-    el.store_array(out, ident)
+
+  is_zero_init = isinstance(init_e, Const) and init_e.value == 0 and not isinstance(init_e.value, bool)
+  out = el.alloc_array(out_elt, (n,), zero=is_zero_init, label="scatter")
+  if not is_zero_init:
+    el.store_array(out, init_e)
   iv = Var("i", I)
   sc = Scope("scatter")
   body: list = []
@@ -1321,7 +1341,8 @@ def _scatter_reduce(
   where_expr: Expr | None = None
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
-  with el.in_block(body, sc, loop=True, par=el.par_depth == 0):
+  can_par = el.par_depth == 0 and associative and commutative and op != "assign"
+  with el.in_block(body, sc, loop=True, par=can_par):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1359,10 +1380,17 @@ def _scatter_reduce(
       pos = raw
       where_expr = cond
     val = cast(el.tmp(el.elem(values, (iv,)), "val"), out_elt) if values is not None else Const(1, out_elt)
-    updates.append(ScatterUpdate(out.buf, val, op))
-  el.emit(
-    IndexScatter((idx.shape[0],), (iv,), body, n, pos, updates, sc, el.par_depth == 0, el.loc(), where=where_expr)
-  )
+    updates.append(
+      ScatterUpdate(
+        out.buf,
+        val,
+        op,
+        fold=fold,
+        associative=associative and op != "assign",
+        commutative=commutative and op != "assign",
+      )
+    )
+  el.emit(IndexScatter((idx.shape[0],), (iv,), body, n, pos, updates, sc, can_par, el.loc(), where=where_expr))
   el.record_store(out)
   return out
 

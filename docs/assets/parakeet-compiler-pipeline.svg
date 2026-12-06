@@ -74,7 +74,7 @@
 <text x="884" y="331" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.3" fill="#475569">Monoidal reduction over N  (98 KB final output)</text>
 <path d="M 1070.0 363 L 1070.0 385.0 L 325.0 385.0 L 325.0 403" fill="none" stroke="#0d9488" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#arrow-teal)"/>
 <rect x="460" y="373.0" width="360" height="24" rx="12" fill="#f0fdfa" stroke="#0d9488"/>
-<text x="640.0" y="389.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#0f766e">Operator-Space Algebraic Optimization + Target Scheduling</text>
+<text x="640.0" y="389.0" text-anchor="middle" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.2" font-weight="700" fill="#0f766e">Data-Parallel Operator Optimization + Target Scheduling</text>
 <rect x="28" y="408" width="594" height="354" rx="12" fill="#ffffff" stroke="#99f6e4" stroke-width="1.5" filter="url(#shadow)"/>
 <rect x="28" y="408" width="594" height="34" rx="12" fill="#f0fdfa"/>
 <rect x="28" y="430" width="594" height="12" fill="#f0fdfa"/>

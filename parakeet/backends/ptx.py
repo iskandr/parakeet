@@ -1220,6 +1220,9 @@ class PtxEmitter:
       val = self.expr(s.value)
       if s.value.type.name != elt.name:
         val = self._emit_cast_reg(val, s.value.type, elt)
+      if s.atomic == "fold" and s.atomic_fold is not None:
+        self.emit_atomic_cas_monoid(addr, val, s.atomic_fold, elt)
+        return
       op = canonical_atomic_op(s.atomic)
       if op == "add" and elt.name in CUDA_ATOMIC_ADD_TYPES:
         ptx_ty = "u64" if elt.name in ("int64", "uint64") else _PTX_ARITH_TYPE[elt.name]

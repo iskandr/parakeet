@@ -438,7 +438,9 @@ class Expand(Stmt):
     return tuple(self.flat_result)
 
 
-VALID_SCATTER_OPS = frozenset({"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "assign"})
+VALID_SCATTER_OPS = frozenset(
+  {"add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "fold", "assign"}
+)
 
 
 @dataclass(eq=False, slots=True)
@@ -449,11 +451,15 @@ class ScatterUpdate:
     value: Scalar expression contributed by the current source coordinate.
     op: Combining operation (``"add"``, ``"mul"``, ``"min"``, ``"max"``, bitwise op, ``"fold"``, or ``"assign"``).
     fold: Optional custom :class:`~parakeet.syntax.ir.Fold` when ``op == "fold"``.
+    associative: Whether the combiner is proven associative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
+    commutative: Whether the combiner is proven commutative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
   """
 
   value: ir.Expr
   op: str
   fold: ir.Fold | None = None
+  associative: bool = True
+  commutative: bool = True
 
 
 @dataclass(eq=False, slots=True)
@@ -1085,6 +1091,10 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
       out.append(s.where)
     for u in s.updates:
       out.append(u.value)
+      if u.fold is not None:
+        out.append(u.fold.combined)
+        if u.fold.init is not None:
+          out.append(u.fold.init)
     return tuple(out)
   if isinstance(s, SliceView):
     return (s.base, *s.starts, *s.stops, *s.steps)

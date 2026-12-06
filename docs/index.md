@@ -1,6 +1,6 @@
 ---
 title: Parakeet
-description: Algebraic runtime compiler for data-parallel Python and NumPy — fused native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
+description: Data-parallel runtime compiler for numerical Python and NumPy — algebraic analysis and fused native code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 hide:
   - navigation
   - toc
@@ -11,7 +11,7 @@ hide:
 
 # ![Parakeet](assets/logo.png){ .pk-wordmark width="1746" height="520" }
 
-<p class="pk-lead">Algebraic runtime compiler for numerical Python.</p>
+<p class="pk-lead">Data-parallel runtime compiler for numerical Python.</p>
 
 <p class="pk-sub">
 Parakeet specializes Python functions at call time into typed, coordinate-indexed
