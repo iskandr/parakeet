@@ -41,6 +41,7 @@ MAX_BUFS = 128
 MAX_TILED_DIMS = 8
 MAX_ERR_SLOTS = 256
 MAX_VARIANTS = 6
+MAX_MULTI_GEMM = 4
 
 CU_STREAM_NON_BLOCKING = 0x1
 CU_EVENT_DISABLE_TIMING = 0x2
@@ -60,6 +61,7 @@ CUDA_RT_SOURCE = r"""
 #define PARAKEET_MAX_DIMS 8
 #define PARAKEET_MAX_ERR_SLOTS 256
 #define PARAKEET_MAX_VARIANTS 6
+#define PARAKEET_MAX_MULTI_GEMM 4
 #define PARAKEET_NUM_BUCKETS 64
 #define PARAKEET_BUCKET_CAP 256
 #define PARAKEET_TBL_CAP 4096
@@ -172,6 +174,15 @@ typedef struct parakeet_buf {
 } parakeet_buf;
 
 typedef struct {
+  int32_t bufs[3];
+  uint8_t dynamic[3*(PARAKEET_MAX_DIMS+1)];
+  int64_t layout[3*(PARAKEET_MAX_DIMS+1)];
+  int32_t factors[3*(PARAKEET_MAX_DIMS+1)][3];
+  int32_t dim_is_var; /* 0=const, 1=var, 2=remainder */
+  int64_t dim_val;
+} parakeet_multi_gemm_sub;
+
+typedef struct {
   void* cu_fn;
   int32_t cpu_only;
   int32_t is_map;
@@ -203,6 +214,13 @@ typedef struct {
   uint8_t gemm_bias_dynamic[2];
   int64_t gemm_bias_layout[2];
   int32_t gemm_bias_factors[2][3];
+  int32_t gemm_has_res, gemm_res_buf;
+  uint8_t gemm_res_dynamic;
+  int64_t gemm_res_off;
+  int32_t gemm_res_factors[3];
+  int32_t multi_gemm_mode; /* 0=off, 1=split_n, 2=split_k */
+  int32_t n_multi_gemm;
+  parakeet_multi_gemm_sub multi_gemm[PARAKEET_MAX_MULTI_GEMM];
   int32_t n_variants;
   void* var_fn[PARAKEET_MAX_VARIANTS];
   int32_t var_bm[PARAKEET_MAX_VARIANTS];
@@ -552,7 +570,7 @@ static void* parakeet_pool_blas(parakeet_pool* pool) {
 /* The optional toolkit shim is compiled against the installed NVIDIA headers. */
 static void* (*parakeet_lt_create_cb)(size_t);
 static void (*parakeet_lt_destroy_cb)(void*);
-static int (*parakeet_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const void*,int,const void*,int,void*,int,int,int,int64_t,int64_t,int64_t,const void*);
+static int (*parakeet_lt_gemm_cb)(void*,void*,void*,size_t,int,int,int,int,int,const void*,int,const void*,int,void*,int,int,int,int64_t,int64_t,int64_t,const void*,const void*);
 #define PARAKEET_LT_WORKSPACE (32u * 1024u * 1024u)
 
 PARAKEET_EXPORT void parakeet_cu_set_lt(void* create, void* destroy, void* gemm) {
@@ -2353,24 +2371,21 @@ PARAKEET_EXPORT void parakeet_cu_pool_stats(int64_t* out6) {
    via cuStreamBeginCapture/cuGraphAddChildGraphNode (avoiding concurrent
    workspace races across parallel branches). Custom CUDA kernels, including
    tiled_gpu GEMMs (e.g. blas=False), run directly inside the concurrent DAG. */
-static int parakeet_dense_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, char* raw,
-                         CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims, int64_t batch, int64_t m, int64_t n, int64_t k) {
-  if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
-      m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || batch < 1 || batch > INT32_MAX) return 0;
-  const int64_t rows[] = {m,k,m}, cols[] = {k,n,n};
-  void* ptr[3];
-  /* dense_gemm storage codes: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact. */
-  const int itemsize = (kd->dense_gemm == 1 || kd->dense_gemm == 4) ? 4 : 2;
-  int ld[3], trans[3];
-  int64_t batch_stride[3] = {0,0,0};
-  int rank = kd->n_dims;
+static int parakeet_eval_gemm_operands(
+    const int32_t* gemm_bufs, const uint8_t* gemm_dynamic, const int64_t* gemm_layout,
+    const int32_t (*gemm_factors)[3], int rank, int itemsize, char* raw,
+    CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims,
+    int64_t batch, int64_t m, int64_t n, int64_t k,
+    void* ptr[3], int ld[3], int trans[3], int64_t batch_stride[3]) {
+  const int64_t rows[] = {m, k, m}, cols[] = {k, n, n};
+  batch_stride[0] = batch_stride[1] = batch_stride[2] = 0;
   for (int i = 0; i < 3; ++i) {
     int64_t layout[PARAKEET_MAX_DIMS+1];
     for (int j = 0; j <= rank; ++j) {
       int slot = (PARAKEET_MAX_DIMS+1)*i + j;
-      int64_t v = kd->gemm_layout[slot];
-      for (int f = 0; f < kd->gemm_dynamic[slot]; ++f) {
-        int64_t factor = *(int64_t*)(raw + kd->gemm_factors[slot][f]);
+      int64_t v = gemm_layout[slot];
+      for (int f = 0; f < gemm_dynamic[slot]; ++f) {
+        int64_t factor = *(int64_t*)(raw + gemm_factors[slot][f]);
         if (factor < 0 || (factor && v > INT64_MAX/factor)) return 0;
         v *= factor;
       }
@@ -2385,7 +2400,7 @@ static int parakeet_dense_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, 
       else if (layout[d+1]/inner != batch_stride[i] || layout[d+1]%inner) return 0;
       inner *= dims[d];
     }
-    int b = kd->gemm_bufs[i];
+    int b = gemm_bufs[i];
     if (off < 0 || rs < 1 || cs < 1 || rs > INT32_MAX || cs > INT32_MAX || off >= sizes[b]/itemsize ||
         (rows[i]-1)*rs + (cols[i]-1)*cs >= sizes[b]/itemsize-off) return 0;
     int64_t matrix_end = (rows[i]-1)*rs + (cols[i]-1)*cs;
@@ -2397,6 +2412,76 @@ static int parakeet_dense_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, 
     ptr[i] = (void*)(uintptr_t)(buffers[b] + (uint64_t)off * itemsize);
     if ((uintptr_t)ptr[i] & 15) return 0;
   }
+  return 1;
+}
+
+static int parakeet_multi_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, char* raw,
+                         CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims, int64_t batch, int64_t m, int64_t n, int64_t k) {
+  int nsub = kd->n_multi_gemm;
+  if (nsub < 2 || nsub > PARAKEET_MAX_MULTI_GEMM) return 0;
+  void* lt = parakeet_pool_lt(rt->pool);
+  if (!lt) return 0;
+  const int itemsize = (kd->dense_gemm == 1 || kd->dense_gemm == 4) ? 4 : 2;
+  int rank = kd->n_dims;
+  void* ptrs[PARAKEET_MAX_MULTI_GEMM][3];
+  int lds[PARAKEET_MAX_MULTI_GEMM][3];
+  int trs[PARAKEET_MAX_MULTI_GEMM][3];
+  int64_t bss[PARAKEET_MAX_MULTI_GEMM][3];
+  int64_t sub_m[PARAKEET_MAX_MULTI_GEMM], sub_n[PARAKEET_MAX_MULTI_GEMM], sub_k[PARAKEET_MAX_MULTI_GEMM], sub_b[PARAKEET_MAX_MULTI_GEMM];
+  int64_t total_split = (kd->multi_gemm_mode == 1) ? n : k;
+  int64_t acc_split = 0;
+  for (int s = 0; s < nsub; ++s) {
+    const parakeet_multi_gemm_sub* sub = &kd->multi_gemm[s];
+    int64_t sd;
+    if (sub->dim_is_var == 2) sd = total_split - acc_split;
+    else if (sub->dim_is_var == 1) sd = *(int64_t*)(raw + sub->dim_val);
+    else sd = sub->dim_val;
+    if (sd < 1 || sd > INT32_MAX) return 0;
+    acc_split += sd;
+    int64_t sm = m, sn = (kd->multi_gemm_mode == 1) ? sd : n, sk = (kd->multi_gemm_mode == 2) ? sd : k, sb = batch;
+    if (!parakeet_eval_gemm_operands(sub->bufs, sub->dynamic, sub->layout, sub->factors,
+                                     rank, itemsize, raw, buffers, sizes, dims, sb, sm, sn, sk,
+                                     ptrs[s], lds[s], trs[s], bss[s]))
+      return 0;
+    if (sb > 1 && !trs[s][0] && !bss[s][1] && bss[s][0] == sm*lds[s][0] &&
+        bss[s][2] == sm*lds[s][2] && sm <= INT32_MAX/sb) {
+      sm *= sb;
+      sb = 1;
+    }
+    sub_m[s] = sm; sub_n[s] = sn; sub_k[s] = sk; sub_b[s] = sb;
+  }
+  if (acc_split != total_split) return 0;
+  CUstream active_stream = parakeet_active_stream(rt);
+  parakeet_cu_submit_pending_graph(rt);
+  for (int s = 0; s < nsub; ++s) {
+    const void* res_ptr = (kd->multi_gemm_mode == 2 && s > 0) ? ptrs[s][2] : NULL;
+    if (!parakeet_lt_gemm_cb(lt, active_stream, (void*)(uintptr_t)rt->pool->lt_workspace, PARAKEET_LT_WORKSPACE,
+                             (int)sub_n[s], (int)sub_m[s], (int)sub_k[s], trs[s][1], trs[s][0],
+                             ptrs[s][1], lds[s][1], ptrs[s][0], lds[s][0], ptrs[s][2], lds[s][2],
+                             kd->dense_gemm, (int)sub_b[s], bss[s][1], bss[s][0], bss[s][2], NULL, res_ptr))
+      return 0;
+    rt->lt_calls++;
+    rt->vendor_calls++;
+  }
+  return 1;
+}
+
+static int parakeet_dense_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, char* raw,
+                         CUdeviceptr* buffers, int64_t* sizes, const int64_t* dims, int64_t batch, int64_t m, int64_t n, int64_t k) {
+  if (!kd->dense_gemm || kd->has_errors || m < 1 || n < 1 || k < 1 ||
+      m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || batch < 1 || batch > INT32_MAX) return 0;
+  if (kd->multi_gemm_mode != 0) {
+    return parakeet_multi_gemm(rt, kd, raw, buffers, sizes, dims, batch, m, n, k);
+  }
+  void* ptr[3];
+  /* dense_gemm storage codes: 1=float32(TF32), 2=float16, 3=bfloat16, 4=float32_exact. */
+  const int itemsize = (kd->dense_gemm == 1 || kd->dense_gemm == 4) ? 4 : 2;
+  int ld[3], trans[3];
+  int64_t batch_stride[3] = {0,0,0};
+  if (!parakeet_eval_gemm_operands(kd->gemm_bufs, kd->gemm_dynamic, kd->gemm_layout, kd->gemm_factors,
+                                   kd->n_dims, itemsize, raw, buffers, sizes, dims, batch, m, n, k,
+                                   ptr, ld, trans, batch_stride))
+    return 0;
   const void* bias_ptr = NULL;
   if (kd->gemm_has_bias) {
     int64_t bl[2];
@@ -2416,30 +2501,46 @@ static int parakeet_dense_gemm(parakeet_cu_rt* rt, const parakeet_cu_kdesc* kd, 
     bias_ptr = (const void*)(uintptr_t)(buffers[bb] + (uint64_t)boff * itemsize);
     if ((uintptr_t)bias_ptr & 15) return 0;
   }
+  const void* res_ptr = NULL;
+  if (kd->gemm_has_res) {
+    int64_t roff = kd->gemm_res_off;
+    for (int f = 0; f < kd->gemm_res_dynamic; ++f) {
+      int64_t factor = *(int64_t*)(raw + kd->gemm_res_factors[f]);
+      if (factor < 0 || (factor && roff > INT64_MAX/factor)) return 0;
+      roff *= factor;
+    }
+    int rb = kd->gemm_res_buf;
+    int64_t out_matrix_end = (m - 1) * (int64_t)ld[2] + (n - 1);
+    if (rb < 0 || rb >= kd->n_bufs || roff < 0 || roff >= sizes[rb]/itemsize ||
+        out_matrix_end >= sizes[rb]/itemsize - roff) return 0;
+    if (batch > 1 && batch_stride[2] > (sizes[rb]/itemsize - 1 - roff - out_matrix_end)/(batch - 1)) return 0;
+    res_ptr = (const void*)(uintptr_t)(buffers[rb] + (uint64_t)roff * itemsize);
+    if ((uintptr_t)res_ptr & 15) return 0;
+  }
   if (batch > 1 && !trans[0] && !batch_stride[1] && batch_stride[0] == m*ld[0] &&
       batch_stride[2] == m*ld[2] && m <= INT32_MAX/batch) {
     /* The same right factor applies to every adjacent row across batch axes. */
     m *= batch;
     batch = 1;
   }
-  /* Route f16/bf16/f32_exact (dense_gemm != 1), single-batch, or bias epilogue
+  /* Route f16/bf16/f32_exact (dense_gemm != 1), single-batch, bias, or residual epilogue
      to cuBLASLt. parakeet_pool_blas enables CUBLAS_TF32_TENSOR_OP_MATH, so it is
-     strictly reserved for dense_gemm == 1 (TF32) without bias. */
+     strictly reserved for dense_gemm == 1 (TF32) without bias or residual. */
   CUstream active_stream = parakeet_active_stream(rt);
-  if (batch == 1 || kd->dense_gemm != 1 || bias_ptr != NULL) {
+  if (batch == 1 || kd->dense_gemm != 1 || bias_ptr != NULL || res_ptr != NULL) {
     void* lt = parakeet_pool_lt(rt->pool);
     if (lt) {
       parakeet_cu_submit_pending_graph(rt);
       if (parakeet_lt_gemm_cb(lt, active_stream, (void*)(uintptr_t)rt->pool->lt_workspace, PARAKEET_LT_WORKSPACE,
                         (int)n, (int)m, (int)k, trans[1], trans[0], ptr[1], ld[1], ptr[0], ld[0], ptr[2], ld[2], kd->dense_gemm, (int)batch,
-                        batch_stride[1], batch_stride[0], batch_stride[2], bias_ptr)) {
+                        batch_stride[1], batch_stride[0], batch_stride[2], bias_ptr, res_ptr)) {
         rt->lt_calls++;
         rt->vendor_calls++;
         return 1;
       }
     }
   }
-  if (bias_ptr != NULL || kd->dense_gemm != 1 || (batch > 1 && (!batch_stride[0] || !batch_stride[1]))) return 0;
+  if (bias_ptr != NULL || res_ptr != NULL || kd->dense_gemm != 1 || (batch > 1 && (!batch_stride[0] || !batch_stride[1]))) return 0;
   void* h = parakeet_pool_blas(rt->pool);
   if (!h || (batch > 1 && !parakeet_blas.strided)) return 0;
   parakeet_cu_submit_pending_graph(rt);
@@ -3105,6 +3206,17 @@ PARAKEET_EXPORT int32_t parakeet_cu_host_free(void* ptr) {
 """
 
 
+class ParakeetMultiGemmSub(ctypes.Structure):
+  _fields_ = [
+    ("bufs", ctypes.c_int32 * 3),
+    ("dynamic", ctypes.c_uint8 * (3 * (MAX_TILED_DIMS + 1))),
+    ("layout", ctypes.c_int64 * (3 * (MAX_TILED_DIMS + 1))),
+    ("factors", (ctypes.c_int32 * 3) * (3 * (MAX_TILED_DIMS + 1))),
+    ("dim_is_var", ctypes.c_int32),
+    ("dim_val", ctypes.c_int64),
+  ]
+
+
 class ParakeetCuKDesc(ctypes.Structure):
   _fields_ = [
     ("cu_fn", ctypes.c_void_p),
@@ -3139,6 +3251,14 @@ class ParakeetCuKDesc(ctypes.Structure):
     ("gemm_bias_dynamic", ctypes.c_uint8 * 2),
     ("gemm_bias_layout", ctypes.c_int64 * 2),
     ("gemm_bias_factors", (ctypes.c_int32 * 3) * 2),
+    ("gemm_has_res", ctypes.c_int32),
+    ("gemm_res_buf", ctypes.c_int32),
+    ("gemm_res_dynamic", ctypes.c_uint8),
+    ("gemm_res_off", ctypes.c_int64),
+    ("gemm_res_factors", ctypes.c_int32 * 3),
+    ("multi_gemm_mode", ctypes.c_int32),
+    ("n_multi_gemm", ctypes.c_int32),
+    ("multi_gemm", ParakeetMultiGemmSub * MAX_MULTI_GEMM),
     ("n_variants", ctypes.c_int32),
     ("var_fn", ctypes.c_void_p * MAX_VARIANTS),
     ("var_bm", ctypes.c_int32 * MAX_VARIANTS),

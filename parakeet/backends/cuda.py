@@ -987,6 +987,7 @@ class CuPyDriver:
         loaded = self._load_ptx_entries([ptx_body], ["parakeet_kernel"])
         if loaded is not None:
           kernel = loaded[0]
+          plan.extra["compiled_by_ptx"] = True
           with self._cache_lock:
             self._compiled_cache[cache_key] = kernel
             self.ptx_compiled_count += 1
@@ -1086,7 +1087,8 @@ class CuPyDriver:
       loaded = self._load_ptx_entries([b for _, _, _, _, b in ptx_todo], [n for _, _, _, n, _ in ptx_todo])
       if loaded is not None:
         with self._cache_lock:
-          for (_, _, ckey, _, _), fn in zip(ptx_todo, loaded):
+          for (p_ptx, _, ckey, _, _), fn in zip(ptx_todo, loaded):
+            p_ptx.extra["compiled_by_ptx"] = True
             self._compiled_cache[ckey] = fn
           self.ptx_compiled_count += len(ptx_todo)
       else:
@@ -1511,7 +1513,9 @@ def _build_fast_meta(plan: KernelPlan):
         dims.append((0, val))
       else:
         dims.append((1, getattr(cls, val).offset))
-    sk_meta = tiled_meta.get("split_k")
+    sk_meta = tiled_meta.get("split_k") or (
+      None if plan.extra.get("compiled_by_ptx") else tiled_meta.get("simt_split_k")
+    )
     sk_spec = None
     if sk_meta is not None:
       k_kind, k_val = sk_meta["k_dim"]
@@ -1584,7 +1588,9 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         else:
           d.dim_is_var[di] = 1
           d.dim_val[di] = int(getattr(cls, val).offset)
-      sk_meta = tiled_meta.get("split_k")
+      sk_meta = tiled_meta.get("split_k") or (
+        None if p.extra.get("compiled_by_ptx") else tiled_meta.get("simt_split_k")
+      )
       if sk_meta is not None:
         d.split_k_enabled = 1
         k_kind, k_val = sk_meta["k_dim"]
@@ -1625,6 +1631,48 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
             d.gemm_bias_dynamic[component] = len(factors)
             for j, name in enumerate(factors):
               d.gemm_bias_factors[component][j] = getattr(cls, name).offset
+        gemm_res = tiled_meta.get("gemm_res")
+        if gemm_res is not None:
+          res_buf_idx, (rkind, rval) = gemm_res
+          d.gemm_has_res = 1
+          d.gemm_res_buf = res_buf_idx
+          rscale, rfactors = (1, (rval,)) if rkind == "v" else rval if rkind == "product" else (rval, ())
+          d.gemm_res_off = rscale
+          d.gemm_res_dynamic = len(rfactors)
+          for j, name in enumerate(rfactors):
+            d.gemm_res_factors[j] = getattr(cls, name).offset
+      multi = tiled_meta.get("multi_gemm")
+      if multi is not None and dense is None:
+        m_mode, m_subs = multi
+        d.dense_gemm = {"float32": 1, "float16": 2, "bfloat16": 3, "float32_exact": 4}[
+          tiled_meta.get("gemm_storage", "float32")
+        ]
+        if "gemm_k" in tiled_meta:
+          kind, extent = tiled_meta["gemm_k"]
+          d.split_k_dim_is_var = int(kind == "v")
+          d.split_k_dim_val = int(getattr(cls, extent).offset if kind == "v" else extent)
+        d.multi_gemm_mode = 1 if m_mode == "split_n" else 2
+        d.n_multi_gemm = len(m_subs)
+        for s_idx, (s_bufs, s_layouts, (dkind, dval)) in enumerate(m_subs):
+          sub = d.multi_gemm[s_idx]
+          if dkind == "rem":
+            sub.dim_is_var = 2
+            sub.dim_val = 0
+          elif dkind == "v":
+            sub.dim_is_var = 1
+            sub.dim_val = int(getattr(cls, dval).offset)
+          else:
+            sub.dim_is_var = 0
+            sub.dim_val = int(dval)
+          for operand, (buf_idx, layout) in enumerate(zip(s_bufs, s_layouts, strict=True)):
+            sub.bufs[operand] = buf_idx
+            for component, (kind, value) in enumerate(layout):
+              slot = (MAX_TILED_DIMS + 1) * operand + component
+              scale, factors = (1, (value,)) if kind == "v" else value if kind == "product" else (value, ())
+              sub.layout[slot] = scale
+              sub.dynamic[slot] = len(factors)
+              for j, name in enumerate(factors):
+                sub.factors[slot][j] = getattr(cls, name).offset
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:

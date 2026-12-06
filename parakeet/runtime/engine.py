@@ -157,7 +157,7 @@ def _compiled_cuda_dense_gemm_decisions(spec_or_fn: Any) -> tuple[VendorDecision
     device_plan = getattr(kernel, "device", None)
     extra = getattr(device_plan, "extra", None)
     tiled = extra.get("tiled") if isinstance(extra, dict) else None
-    if isinstance(tiled, dict) and tiled.get("dense_gemm") is not None:
+    if isinstance(tiled, dict) and (tiled.get("dense_gemm") is not None or tiled.get("multi_gemm") is not None):
       existing = tiled.get("vendor_decision")
       if isinstance(existing, VendorDecision) and existing.use_vendor and existing.library == "cublasLt":
         decisions.append(existing)
