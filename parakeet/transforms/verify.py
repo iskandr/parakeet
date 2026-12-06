@@ -359,6 +359,9 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
         for f in s.folds:
           if f.init is not None:
             check_expr(f.init, visible, f"IndexReduce init for {f.result.name}")
+          for c in f.carries:
+            if c.init is not None:
+              check_expr(c.init, visible, f"IndexReduce carry init for {c.result.name}")
         check_scope(s.scope)
         m = visible.mark()
         for v in s.index:

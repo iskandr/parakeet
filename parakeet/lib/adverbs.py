@@ -370,6 +370,58 @@ def _is_scalar_elementwise_combiner(el, combine, x: ArrayVal, axis: int, init) -
     el.loop_depth -= 1
 
 
+def _is_scalar_structured_combiner(el, combine, x: ArrayVal, axis: int, init) -> bool:
+  """True when a structured scalar-seeded ``combine(state, elem)`` operates on scalar lane elements."""
+  from ..errors import CompileError
+  from ..ndtypes import BufType
+
+  parsed = core._try_flatten_scalar_tree(el, init, "reduce")
+  if parsed is None:
+    return False
+  init_tree, init_flat = parsed
+  if not init_flat:
+    return False
+  acc_vars = [Var(f"acc{i}", v.type) for i, v in enumerate(init_flat)]
+  probe_acc = core._rebuild_map_tree(init_tree, tuple(acc_vars))
+  el.loop_depth += 1
+  try:
+    with el.trial():
+      r = combine(probe_acc, Var("x", x.elt))
+      r_parsed = core._try_flatten_scalar_tree(el, r, "reduce")
+      if r_parsed is None or not core._same_tree_shape(r_parsed[0], init_tree):
+        return False
+  except CompileError:
+    return False
+  finally:
+    el.loop_depth -= 1
+
+  # If combining with a full slice also produces a scalar tree (e.g. reducing rows via sum(row)),
+  # keep slice-level reduce_arrays semantics instead of lane-wise scalar reduction.
+  slice_shape = x.shape[:axis] + x.shape[axis + 1 :]
+  strides: list[Expr] = [ops.ONE] * len(slice_shape)
+  for i in range(len(slice_shape) - 2, -1, -1):
+    strides[i] = ops.imul(strides[i + 1], slice_shape[i + 1])
+  probe_slice = ArrayVal(
+    x.elt.strong,
+    slice_shape,
+    buf=Var("probe_b", BufType(x.elt.strong)),
+    offset=ZERO,
+    strides=tuple(strides),
+  )
+  el.loop_depth += 1
+  try:
+    with el.trial():
+      ar = combine(probe_acc, probe_slice)
+      ar_parsed = core._try_flatten_scalar_tree(el, ar, "reduce")
+      if ar_parsed is not None and core._same_tree_shape(ar_parsed[0], init_tree):
+        return False
+  except CompileError:
+    return True
+  finally:
+    el.loop_depth -= 1
+  return True
+
+
 def _reduce(el, f, x, init, axis, what: str):
   f = _as_combiner_ufunc(f)
   x = _arrayish(el, x)
@@ -457,8 +509,11 @@ def _reduce(el, f, x, init, axis, what: str):
       known_ufunc=known_uf,
       elem_type=x.elt if x.buf is not None else None,
     )
-  if (init is None or isinstance(init, Expr)) and (
-    isinstance(f, prims.UFunc) or _is_scalar_elementwise_combiner(el, combine, x, k, init)
+  if (
+    (init is None or isinstance(init, Expr))
+    and (isinstance(f, prims.UFunc) or _is_scalar_elementwise_combiner(el, combine, x, k, init))
+  ) or (
+    init is not None and core._is_structured_container(init) and _is_scalar_structured_combiner(el, combine, x, k, init)
   ):
     # element-wise combiner: reduce each 1-d lane independently (and in parallel)
     return along_axis(
@@ -701,6 +756,133 @@ def _rebuild_emit_output(tree, arrays: list[ArrayVal]):
   return rec.build(items) if rec else tuple(items)
 
 
+def _inspect_fold_state(el, v, what: str = "fold", expected_tree=None):
+  """Inspect a tuple/record fold state without unpacking fixed-size array elements.
+
+  Returns ``(schema_tree, leaves, total_scalar_fields)`` where each leaf is an
+  ``Expr`` (for scalar / 0-d array fields) or an ``ArrayVal`` (for N-d fixed-size
+  array fields).
+  """
+  from ..syntax.records import record_type
+
+  leaves: list = []
+  total = 0
+
+  def walk(node, exp):
+    nonlocal total
+    if isinstance(node, Expr):
+      leaves.append(node)
+      total += 1
+      return ("scalar", node.type.strong)
+    if isinstance(node, ArrayVal):
+      if node.rank == 0:
+        s = el.as_scalar(node)
+        leaves.append(s)
+        total += 1
+        return ("scalar", s.type.strong)
+      if all(isinstance(d, Const) for d in node.shape):
+        cshape = tuple(int(d.value) for d in node.shape)
+      elif exp is not None and exp[0] == "array" and len(exp[2]) == node.rank:
+        cshape = exp[2]
+        for d, cd in zip(node.shape, cshape):
+          el.check(
+            cmp("eq", d, Const(cd, I)),
+            "ValueError",
+            f"{what} array state dimension mismatch (expected {cd}, got {{0}})",
+            d,
+          )
+      else:
+        raise el.error(TypeInferenceError, f"{what} array state fields must have compile-time constant shapes")
+      size = 1
+      for d in cshape:
+        size *= d
+      if size <= 0:
+        raise el.error(TypeInferenceError, f"{what} array state fields must be non-empty")
+      leaves.append(node)
+      total += size
+      return ("array", node.elt.strong, cshape)
+    if isinstance(node, tuple):
+      rec = record_type(node)
+      exp_children = (
+        exp[3] if (exp is not None and exp[0] == "tuple" and len(exp[3]) == len(node)) else (None,) * len(node)
+      )
+      children = tuple(walk(item, ec) for item, ec in zip(node, exp_children))
+      return ("tuple", rec, type(node), children)
+    if (rec := record_type(node)) is not None:
+      vals = rec.values(node)
+      exp_children = (
+        exp[3] if (exp is not None and exp[0] == "tuple" and len(exp[3]) == len(vals)) else (None,) * len(vals)
+      )
+      children = tuple(walk(item, ec) for item, ec in zip(vals, exp_children))
+      return ("tuple", rec, rec.cls, children)
+    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple or record of scalar or fixed-size array fields")
+
+  if not ((isinstance(v, tuple) and v) or record_type(v) is not None):
+    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple or record of scalar fields")
+  tree = walk(v, expected_tree)
+  if total == 0:
+    raise el.error(TypeInferenceError, f"{what} needs a nonempty tuple of scalar fields")
+  return tree, leaves, total
+
+
+def _rebuild_fold_leaves(tree, leaves: list):
+  """Reconstruct a fold state tuple/record from leaf values (scalars and array buffers)."""
+  cursor = 0
+
+  def build(node):
+    nonlocal cursor
+    kind = node[0]
+    if kind in ("scalar", "array"):
+      v = leaves[cursor]
+      cursor += 1
+      return v
+    _, rec, _cls, children = node
+    items = [build(ch) for ch in children]
+    return rec.build(items) if rec else tuple(items)
+
+  return build(tree)
+
+
+def _flatten_emit_leaves(el, v):
+  """Flatten an ``emit`` return value into ``(out_tree, leaves)`` without unrolling arrays.
+
+  Each leaf is ``(elt, cshape, value)`` where ``value`` is a scalar ``Expr`` when
+  ``cshape == ()`` or an ``ArrayVal`` otherwise.
+  """
+  from ..syntax.records import record_type
+
+  leaves: list[tuple] = []
+
+  def walk(node):
+    if isinstance(node, Expr):
+      idx = len(leaves)
+      leaves.append((node.type.strong, (), node))
+      return ("leaf", idx)
+    if isinstance(node, ArrayVal):
+      if node.rank == 0:
+        s = el.as_scalar(node)
+        idx = len(leaves)
+        leaves.append((s.type.strong, (), s))
+        return ("leaf", idx)
+      if not all(isinstance(d, Const) for d in node.shape):
+        raise el.error(TypeInferenceError, "fold projection arrays must have compile-time constant shapes")
+      cshape = tuple(int(d.value) for d in node.shape)
+      idx = len(leaves)
+      leaves.append((node.elt.strong, cshape, node))
+      return ("leaf", idx)
+    if isinstance(node, tuple) and node:
+      rec = record_type(node)
+      return ("tuple", rec, tuple(walk(item) for item in node))
+    if (rec := record_type(node)) is not None:
+      return ("tuple", rec, tuple(walk(item) for item in rec.values(node)))
+    raise el.error(
+      TypeInferenceError, f"fold projection must return scalars or fixed-size arrays, got {describe(node)}"
+    )
+
+  tree = walk(v)
+  return tree, leaves
+
+
 def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False, emit_cb=None):
   """Internal implementation of :func:`fold` accepting host IR-builder callbacks."""
   from ..syntax import ir
@@ -709,13 +891,139 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
   if x.rank == 0:
     raise el.error(TypeInferenceError, "fold needs an array with at least one dimension")
   indexed = indexed if isinstance(indexed, bool) else el.static_bool(indexed, "indexed")
+  k = None if axis is None else norm_axis(el, axis, x.rank)
+  if k is not None and x.rank > 1 and emit_cb is None:
+    raise el.error(TypeInferenceError, "fold along an axis needs emit= to project each state to an output")
 
   init_tree = None
   init_flat: list[Expr] | None = None
   if init is not None:
-    init_tree, init_flat = _flatten_fold_state(el, init, "fold")
+    init_tree, _init_leaves, init_fields = _inspect_fold_state(el, init, "fold")
+    wide_state = init_fields > MAX_FOLD_CARRIES
+    if not wide_state:
+      init_tree, init_flat = _flatten_fold_state(el, init, "fold")
+  else:
+    el.loop_depth += 1
+    try:
+      with el.trial():
+        if k is None or x.rank == 1:
+          probe_el = el.axis_view(x, 0, ZERO, consumed=True)
+        else:
+          lead_probe = tuple(ir.Var("p", I) for _ in (x.shape[:k] + x.shape[k + 1 :]))
+          lane_probe = el.remap(
+            x,
+            (x.shape[k],),
+            [(None, i, ZERO) for i in lead_probe[:k]]
+            + [(0, ZERO, ops.ONE)]
+            + [(None, i, ZERO) for i in lead_probe[k:]],
+            consumed=True,
+          )
+          probe_el = el.axis_view(lane_probe, 0, ZERO, consumed=True)
+        probe_raw = lift_cb(probe_el, ZERO) if indexed else lift_cb(probe_el)
+        _, _, probe_fields = _inspect_fold_state(el, probe_raw, "fold")
+        wide_state = probe_fields > MAX_FOLD_CARRIES
+    finally:
+      el.loop_depth -= 1
+
+  def build_wide_lane_state(arr):
+    """Addressable buffer-backed lane fold for states exceeding ``MAX_FOLD_CARRIES``."""
+
+    def _check_pure_region(start_idx: int) -> None:
+      emitted = el.block[start_idx:]
+      local_allocs = {s.var.uid for s in ir.walk_stmts(emitted) if isinstance(s, ir.Alloc)}
+      for s in ir.walk_stmts(emitted):
+        if isinstance(s, ir.IndexScatter) or (isinstance(s, ir.Store) and s.buf.uid not in local_allocs):
+          raise el.error(UnsupportedError, "fold lift and merge must be pure computations")
+        if any(isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(s) for e in ir.walk_expr(expr)):
+          raise el.error(UnsupportedError, "fold lift and merge must be pure computations")
+
+    n = arr.shape[0]
+    if init is None:
+      el.check(cmp("gt", n, ZERO), "ValueError", "cannot fold an empty lane without an initial state")
+    mark0 = len(el.block)
+    first_el = el.axis_view(arr, 0, ZERO, consumed=True)
+    first_raw = lift_cb(first_el, ZERO) if indexed else lift_cb(first_el)
+    _check_pure_region(mark0)
+    val_tree, first_leaves, _ = _inspect_fold_state(el, first_raw, "fold", expected_tree=init_tree)
+    schema_tree = init_tree if init_tree is not None else val_tree
+    if not _same_fold_schema(val_tree, schema_tree):
+      raise el.error(TypeInferenceError, "fold lift and merge must preserve the state structure and dtypes")
+
+    leaf_specs: list[tuple] = []
+
+    def _collect_specs(node):
+      kind = node[0]
+      if kind == "scalar":
+        leaf_specs.append(("scalar", node[1]))
+      elif kind == "array":
+        leaf_specs.append(("array", node[1], node[2]))
+      else:
+        for ch in node[3]:
+          _collect_specs(ch)
+
+    _collect_specs(schema_tree)
+
+    acc_slots: list = []
+    tmp_slots: list = []
+    for spec, fl in zip(leaf_specs, first_leaves, strict=True):
+      if spec[0] == "scalar":
+        elt = spec[1]
+        v = ir.Var("facc", elt)
+        el.mutables.add(v.uid)
+        el.emit(ir.Assign(v, cast(fl, elt)))
+        acc_slots.append(v)
+        tmp_slots.append(None)
+      else:
+        _, elt, cshape = spec
+        dshape = tuple(Const(d, I) for d in cshape)
+        acc_arr = el.alloc_array(elt, dshape, label="facc")
+        tmp_arr = el.alloc_array(elt, dshape, label="ftmp")
+        el.store_array(acc_arr, fl)
+        acc_slots.append(acc_arr)
+        tmp_slots.append(tmp_arr)
+
+    def step_body(i):
+      mark_lift = len(el.block)
+      elem = el.axis_view(arr, 0, i, consumed=True)
+      rhs_raw = lift_cb(elem, i) if indexed else lift_cb(elem)
+      _check_pure_region(mark_lift)
+      rhs_tree, _rhs_leaves, _ = _inspect_fold_state(el, rhs_raw, "fold", expected_tree=schema_tree)
+      if not _same_fold_schema(rhs_tree, schema_tree):
+        raise el.error(TypeInferenceError, "fold lift and merge must preserve the state structure and dtypes")
+      mark_merge = len(el.block)
+      lhs_obj = _rebuild_fold_leaves(schema_tree, acc_slots)
+      merged_raw = merge_cb(lhs_obj, rhs_raw)
+      _check_pure_region(mark_merge)
+      merged_tree, merged_leaves, _ = _inspect_fold_state(el, merged_raw, "fold", expected_tree=schema_tree)
+      if not _same_fold_schema(merged_tree, schema_tree):
+        raise el.error(TypeInferenceError, "fold lift and merge must preserve the state structure and dtypes")
+
+      next_scalars: list[tuple[ir.Var, Expr]] = []
+      next_arrays: list[tuple[ArrayVal, ArrayVal]] = []
+      for spec, acc_s, tmp_s, ml in zip(leaf_specs, acc_slots, tmp_slots, merged_leaves, strict=True):
+        if spec[0] == "scalar":
+          next_scalars.append((acc_s, el.tmp(cast(ml, spec[1]), "ftmp")))
+        else:
+          el.store_array(tmp_s, ml)
+          next_arrays.append((acc_s, tmp_s))
+      for acc_v, nv in next_scalars:
+        el.emit(ir.Assign(acc_v, nv))
+      for acc_arr, tmp_arr in next_arrays:
+        el.store_array(acc_arr, tmp_arr)
+
+    el.for_range(ops.ONE, n, step_body, name="fi")
+    results = _rebuild_fold_leaves(schema_tree, acc_slots)
+    if init is None:
+      return results
+    seeded_raw = merge_cb(init, results)
+    seeded_tree, seeded_leaves, _ = _inspect_fold_state(el, seeded_raw, "fold", expected_tree=schema_tree)
+    if not _same_fold_schema(seeded_tree, schema_tree):
+      raise el.error(TypeInferenceError, "fold lift and merge must preserve the state structure and dtypes")
+    return _rebuild_fold_leaves(schema_tree, seeded_leaves)
 
   def build_lane_state(arr):
+    if wide_state:
+      return build_wide_lane_state(arr)
     n = arr.shape[0]
     idx = ir.Var("i", I)
     el.nonneg.add(idx.uid)
@@ -743,10 +1051,19 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       merged_tree, merged = _flatten_fold_state(el, merged_raw, "fold", expected_tree=schema_tree)
     if not _same_fold_schema(merged_tree, schema_tree):
       raise el.error(TypeInferenceError, "fold lift and merge must preserve the state structure and dtypes")
-    if any(isinstance(s, ir.Alloc) for s in ir.walk_stmts(combine)) or any(
-      isinstance(s, (ir.Store, ir.IndexScatter))
-      or any(isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(s) for e in ir.walk_expr(expr))
-      for s in ir.walk_stmts([*body, *combine])
+    body_local_allocs = {s.var.uid for s in ir.walk_stmts(body) if isinstance(s, ir.Alloc)}
+    if (
+      any(isinstance(s, (ir.Alloc, ir.Store, ir.IndexScatter)) for s in ir.walk_stmts(combine))
+      or any(
+        isinstance(s, ir.IndexScatter) or (isinstance(s, ir.Store) and s.buf.uid not in body_local_allocs)
+        for s in ir.walk_stmts(body)
+      )
+      or any(
+        isinstance(e, ir.RtCall) and not e.pure
+        for s in ir.walk_stmts([*body, *combine])
+        for expr in ir.stmt_exprs(s)
+        for e in ir.walk_expr(expr)
+      )
     ):
       raise el.error(UnsupportedError, "fold lift and merge must be pure scalar computations")
 
@@ -778,10 +1095,6 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
     if emit_cb is None:
       return summary
     return emit_cb(summary)
-
-  k = None if axis is None else norm_axis(el, axis, x.rank)
-  if k is not None and x.rank > 1 and emit_cb is None:
-    raise el.error(TypeInferenceError, "fold along an axis needs emit= to project each state to an output")
 
   if k is None or x.rank == 1:
     # Single-lane fold
@@ -815,7 +1128,9 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
     probe_out = project_raw(probe_st)
     is_scalar_emit = isinstance(probe_out, Expr) or (isinstance(probe_out, ArrayVal) and probe_out.rank == 0)
     if not is_scalar_emit:
-      out_tree, probe_leaves = _flatten_emit_output(el, probe_out)
+      out_tree, probe_leaves = (
+        _flatten_emit_leaves(el, probe_out) if wide_state else _flatten_emit_output(el, probe_out)
+      )
 
   if is_scalar_emit:
 
@@ -842,6 +1157,14 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
     out_arrays.append(el.alloc_array(elt, full_shape, label="fold"))
 
   def emit_stores(idx, proj_val):
+    if wide_state:
+      _, leaves = _flatten_emit_leaves(el, proj_val)
+      for arr, (elt, cshape, val) in zip(out_arrays, leaves):
+        if not cshape:
+          el.emit(ir.Store(arr.buf, el.index_expr(arr, idx), cast(val, elt)))
+        else:
+          el.store_array(core.sub_view(el, arr, idx), val)
+      return
     _, leaves = _flatten_emit_output(el, proj_val)
     lead_flat: Expr = ZERO
     for coord, dim in zip(idx, lead):
@@ -1070,6 +1393,31 @@ def _scan_structured(el, f, x, init, emit=None):
   return result
 
 
+def _project_structured_scan_output(el, out, emit):
+  """Apply ``emit`` pointwise to each state in a structured-array scan output."""
+  from ..syntax.records import record_type
+
+  arrays: list[ArrayVal] = []
+
+  def walk(node):
+    rec = record_type(node)
+    if rec is not None:
+      return ("rec", rec, tuple(walk(item) for item in rec.values(node)))
+    if isinstance(node, tuple):
+      return ("tuple", tuple(walk(item) for item in node))
+    arrays.append(node)
+    return ("leaf",)
+
+  tree = walk(out)
+  shape = arrays[0].shape
+  return build_map(
+    el,
+    shape,
+    lambda idx: el.call(emit, [core._rebuild_map_tree(tree, tuple(el.elem(a, idx) for a in arrays))]),
+    "scan",
+  )
+
+
 def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
   """Running fold: ``result[i] = f(result[i - 1], x[i])``.
 
@@ -1083,7 +1431,11 @@ def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A0
     if structured is not None:
       return structured
   out = _scan(el, f, x, init, fold_axis)
-  return out if emit is None else _MAP.impl(el, emit, out, axis=None)
+  if emit is None:
+    return out
+  if core._is_structured_container(out):
+    return _project_structured_scan_output(el, out, emit)
+  return _MAP.impl(el, emit, out, axis=None)
 
 
 scan = LibFunction("scan", _scan_entry)
@@ -1095,7 +1447,7 @@ def _scan(el, f, x, init, axis):
   ax = _axis_arg(el, axis)
   if isinstance(init, ArrayVal) and init.rank == 0:
     init = el.as_scalar(init)
-  if init is not None and not isinstance(init, Expr):
+  if init is not None and not isinstance(init, Expr) and not core._is_structured_container(init):
     raise el.error(UnsupportedError, "scan() with an array-valued 'init' is not supported")
 
   def combine(a, b):
@@ -1109,13 +1461,84 @@ def _scan(el, f, x, init, axis):
   return scan_axis(el, x, norm_axis(el, ax, x.rank), combine, init)
 
 
-def scan_axis(el, x: ArrayVal, k: int, combine, init=None) -> ArrayVal:
+def _scan_axis_structured(el, x: ArrayVal, k: int, combine, init):
+  """Structured running fold along axis ``k`` of a multi-dimensional array."""
+  from ..syntax.ir import Carry, Fold, IndexScan, Store, Var
+
+  parsed = core._try_flatten_scalar_tree(el, init, "scan")
+  if parsed is None:
+    raise el.error(UnsupportedError, "scan() with an array-valued 'init' is not supported")
+  init_tree, init_flat = parsed
+  if not init_flat:
+    raise el.error(TypeInferenceError, "scan() init tuple or record must not be empty")
+
+  acc_types, associative, assoc_op = core._infer_structured_acc_types(el, init_tree, init_flat, x.elt, combine, "scan")
+  out_arrays = [el.alloc_array(t, x.shape, label="scan") for t in acc_types]
+  lead = x.shape[:k] + x.shape[k + 1 :]
+  n = x.shape[k]
+
+  def lane(idx):
+    full = lambda i: tuple(idx[:k]) + (i,) + tuple(idx[k:])  # noqa: E731
+    index = Var("i", I)
+    el.nonneg.add(index.uid)
+    el.upper[index.uid] = n
+    body: list = []
+    scope = el.new_scope("loop")
+    with el.in_block(body, scope, loop=True):
+      value = el.tmp(el.as_scalar(el.elem(x, full(index)), "element"), "sx")
+    a_vars = [Var(f"sacc{m}", t) for m, t in enumerate(acc_types)]
+    b0 = Var("sx", value.type)
+    b_dummies = [Var(f"sx{m}", acc_types[m]) for m in range(1, len(acc_types))]
+    combine_block: list = []
+    with el.in_block(combine_block, loop=True):
+      res_raw = combine(core._rebuild_map_tree(init_tree, tuple(a_vars)), b0)
+      res_tree, res_flat = core._flatten_scalar_tree(el, res_raw, "scan")
+      if not core._same_tree_shape(res_tree, init_tree):
+        raise el.error(TypeInferenceError, "the function passed to scan must preserve the accumulator structure")
+      combined_vals = [cast(rv, t) for rv, t in zip(res_flat, acc_types, strict=True)]
+    res_vars = [Var(f"srun{m}", t) for m, t in enumerate(acc_types)]
+    carries = [
+      Carry(
+        res_vars[m],
+        core._zero_const(acc_types[m]),
+        a_vars[m],
+        b_dummies[m - 1],
+        combined_vals[m],
+        cast(init_flat[m], acc_types[m]),
+      )
+      for m in range(1, len(acc_types))
+    ]
+    fold = Fold(
+      res_vars[0],
+      value,
+      a_vars[0],
+      b0,
+      combine_block,
+      combined_vals[0],
+      cast(init_flat[0], acc_types[0]),
+      op=assoc_op if associative else None,
+      carries=carries,
+    )
+    emit_stmts = [
+      Store(arr.buf, el.index_expr(arr, full(index)), rv) for arr, rv in zip(out_arrays, res_vars, strict=True)
+    ]
+    el.emit(IndexScan(n, index, body, fold, emit_stmts, scope, False, el.loc()))
+
+  el.loop_nest(lead, lane)
+  for arr in out_arrays:
+    el.record_store(arr)
+  return core._rebuild_map_tree(init_tree, tuple(out_arrays))
+
+
+def scan_axis(el, x: ArrayVal, k: int, combine, init=None):
   """Running fold along axis ``k`` of a multi-dimensional array: a map of
   :class:`~parakeet.syntax.ir.IndexScan` statements."""
   from ..ndtypes import join
   from ..syntax.ir import Fold, IndexScan, Store, Var
 
   x = _prepare(el, x)
+  if init is not None and core._is_structured_container(init):
+    return _scan_axis_structured(el, x, k, combine, init)
   # accumulator type
   acc_type = init.type if init is not None else x.elt
   el.loop_depth += 1

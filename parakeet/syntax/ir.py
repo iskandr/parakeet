@@ -1213,7 +1213,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     for f in s.folds:
       out += [f.value, f.combined] + ([f.init] if f.init is not None else [])
       for c in f.carries:
-        out += [c.value, c.combined]
+        out += [c.value, c.combined] + ([c.init] if c.init is not None else [])
     return tuple(out)
   return ()
 
