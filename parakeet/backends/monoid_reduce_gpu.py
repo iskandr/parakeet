@@ -271,7 +271,7 @@ def _emit_c_fold_combine(
   if index_tiebreak and info.is_witnessed_arg and len(acc_vars) == 2:
     av, ai = acc_vars[0], acc_vars[1]
     bv, bi = rhs_vars[0], rhs_vars[1]
-    cmp_sym = "<" if f.op == "argmin" else ">"
+    cmp_sym = "<" if (info.witnessed_arg_op or f.op) == "argmin" else ">"
     if f.a.type.kind == "f":
       cond = (
         f"((isnan({bv.name}) && (!isnan({av.name}) || {bi.name} < {ai.name})) || "
@@ -352,7 +352,7 @@ def generate_column_reduce_cuda_kernel_general(
   assert plan is not None
   red = plan.reduce
   folds = red.folds
-  infos = [analyze_fold_monoid(f) for f in folds]
+  infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
   has_unseeded = any(not info.has_safe_identity for info in infos)
 
   cols, threads = column_reduce_geometry(plan)
@@ -663,7 +663,7 @@ def generate_warp_reduce_cuda_kernel_general(
   for si, stage in enumerate(plan.stages):
     red = stage.reduce
     folds = red.folds
-    infos = [analyze_fold_monoid(f) for f in folds]
+    infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
     is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
     has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
     multi_axis = len(red.index) > 1
@@ -985,7 +985,7 @@ def generate_warp_reduce_metal_kernel(
   for si, stage in enumerate(plan.stages):
     red = stage.reduce
     folds = red.folds
-    infos = [analyze_fold_monoid(f) for f in folds]
+    infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
     is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
     has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
     multi_axis = len(red.index) > 1

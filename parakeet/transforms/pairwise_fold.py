@@ -19,11 +19,13 @@ from .tiling import UNROLL_I, UNROLL_J
 ROWS = 16
 COLUMNS = 128
 
-_KNOWN_ASSOC_OPS = frozenset({"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax"})
+_KNOWN_ASSOC_OPS = frozenset(
+  {"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax", "topk"}
+)
 
 
 def _fold_associative_laws(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
-  """Verify associativity of ``fold`` via :func:`analyze_combiner_ir` and known monoids."""
+  """Verify associativity of ``fold`` via :func:`analyze_combiner_ir` and proven built-in monoids."""
   fields = (fold, *fold.carries)
   laws: tuple[CoupledGroupLaw, ...] = ()
   try:
@@ -37,11 +39,9 @@ def _fold_associative_laws(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, 
     laws = ()
   if laws and all(law.associative for law in laws):
     return True, laws
+  if any(not law.associative and law.counterexample is not None for law in laws):
+    return False, laws
   if fold.op in _KNOWN_ASSOC_OPS:
-    return True, laws
-  # Preserve large trusted structured monoids (e.g. top-k with K>=8) whose combiner
-  # exceeds symbolic expansion caps; frontends only tag op="structured" on monoids.
-  if fold.op == "structured" and fold.carries:
     return True, laws
   return False, laws
 

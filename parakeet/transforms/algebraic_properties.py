@@ -839,14 +839,26 @@ def _lift_binary(fn, a: Any, b: Any, depth: int = 0) -> Any:
   return fn(a, b)
 
 
-def _as_bool_expr(c: Any) -> _BoolExpr:
-  """Fold a ``_Piecewise`` of booleans into a single ``_BoolExpr``."""
+def _try_as_bool_expr(c: Any) -> _BoolExpr | None:
+  """Fold ``c`` into a ``_BoolExpr`` when it is a boolean or piecewise-boolean expression."""
   if isinstance(c, _BoolExpr):
     return c
   if isinstance(c, _Piecewise):
-    t = _as_bool_expr(c.then_val)
-    f = _as_bool_expr(c.else_val)
+    t = _try_as_bool_expr(c.then_val)
+    if t is None:
+      return None
+    f = _try_as_bool_expr(c.else_val)
+    if f is None:
+      return None
     return _bool_or(_bool_and(c.cond, t), _bool_and(_bool_not(c.cond), f))
+  return None
+
+
+def _as_bool_expr(c: Any) -> _BoolExpr:
+  """Fold a ``_Piecewise`` of booleans into a single ``_BoolExpr``."""
+  b = _try_as_bool_expr(c)
+  if b is not None:
+    return b
   raise _SymOverflow
 
 
@@ -1372,19 +1384,23 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
       return _make_piecewise(cond, _eval_ir_expr_sym(e.args[1], env), _eval_ir_expr_sym(e.args[2], env))
     if op == "and":
       a0 = _eval_ir_expr_sym(e.args[0], env)
-      if a0 == _BOOL_FALSE:
+      b0 = _try_as_bool_expr(a0)
+      if b0 == _BOOL_FALSE:
         return _BOOL_FALSE
       a1 = _eval_ir_expr_sym(e.args[1], env)
-      if isinstance(a0, _BoolExpr) and isinstance(a1, _BoolExpr):
-        return _bool_and(a0, a1)
+      b1 = _try_as_bool_expr(a1)
+      if b0 is not None and b1 is not None:
+        return _bool_and(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1))))
     if op == "or":
       a0 = _eval_ir_expr_sym(e.args[0], env)
-      if a0 == _BOOL_TRUE:
+      b0 = _try_as_bool_expr(a0)
+      if b0 == _BOOL_TRUE:
         return _BOOL_TRUE
       a1 = _eval_ir_expr_sym(e.args[1], env)
-      if isinstance(a0, _BoolExpr) and isinstance(a1, _BoolExpr):
-        return _bool_or(a0, a1)
+      b1 = _try_as_bool_expr(a1)
+      if b0 is not None and b1 is not None:
+        return _bool_or(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1))))
     args = [_eval_ir_expr_sym(a, env) for a in e.args]
     if op == "add":
@@ -1433,20 +1449,24 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any]) -> Any:
     if op in ("lt", "le", "gt", "ge", "eq", "ne"):
       return _lift_binary(lambda x, y: _bool_cmp(op, x, y), args[0], args[1])
     if op in ("and", "bitand"):
-      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
-        return _bool_and(args[0], args[1])
+      b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
+      if b0 is not None and b1 is not None:
+        return _bool_and(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitand", tuple(args))))
     if op in ("or", "bitor"):
-      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
-        return _bool_or(args[0], args[1])
+      b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
+      if b0 is not None and b1 is not None:
+        return _bool_or(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitor", tuple(args))))
     if op in ("xor", "bitxor"):
-      if isinstance(args[0], _BoolExpr) and isinstance(args[1], _BoolExpr):
-        return _bool_xor(args[0], args[1])
+      b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
+      if b0 is not None and b1 is not None:
+        return _bool_xor(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitxor", tuple(args))))
     if op == "not":
-      if isinstance(args[0], _BoolExpr):
-        return _bool_not(args[0])
+      b0 = _try_as_bool_expr(args[0])
+      if b0 is not None:
+        return _bool_not(b0)
       raise _SymOverflow
     if op == "select":
       cond, t, f = args
