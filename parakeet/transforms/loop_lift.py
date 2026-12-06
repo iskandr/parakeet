@@ -980,7 +980,7 @@ def _try_collapse_seeded_argreduce(
     [Assign(take, better)],
     ops.select(take, cand_b, best_a),
     init=None,
-    op=spec.op,
+    op=spec.op if (elt.kind != "f" or spec.nan_prop) else "structured",
     empty=empty,
     carries=[Carry(arg_res, cast(iv, Int64), where_a, idx_b, ops.select(take, idx_b, where_a))],
   )
@@ -1339,20 +1339,34 @@ def _extract_component_combiner_ir(
 
 
 def _infer_witness_op_name(comb_stmts: list[Stmt], a_vars: list[Var], b_vars: list[Var]) -> str:
-  """Recognize canonical ``argmin`` / ``argmax`` op names for 2-var witnessed monoids."""
+  """Recognize canonical leftmost-wins ``argmin`` / ``argmax`` op names for 2-var witnessed monoids.
+
+  Non-strict ``le``/``ge`` (rightmost-wins) and NaN-ignoring float comparators remain
+  ``"structured"`` so backends never substitute hardcoded leftmost-wins or first-NaN-wins rules.
+  """
   if len(a_vars) != 2 or a_vars[1].type.kind not in "iu":
     return "structured"
+  has_isnan = False
+  strict_kind: str | None = None
   for s in ir.walk_stmts(comb_stmts):
     for e in ir.stmt_exprs(s):
       for sub in ir.walk_expr(e):
-        if isinstance(sub, Prim) and sub.op in ("lt", "le", "gt", "ge") and len(sub.args) == 2:
+        if isinstance(sub, Prim) and sub.op == "isnan":
+          has_isnan = True
+        elif isinstance(sub, Prim) and sub.op in ("lt", "le", "gt", "ge") and len(sub.args) == 2:
           x, y = sub.args
           if isinstance(x, Var) and isinstance(y, Var):
+            if sub.op in ("le", "ge"):
+              return "structured"
             if x.uid == b_vars[0].uid and y.uid == a_vars[0].uid:
-              return "argmin" if sub.op in ("lt", "le") else "argmax"
-            if x.uid == a_vars[0].uid and y.uid == b_vars[0].uid:
-              return "argmax" if sub.op in ("lt", "le") else "argmin"
-  return "structured"
+              strict_kind = "argmin" if sub.op == "lt" else "argmax"
+            elif x.uid == a_vars[0].uid and y.uid == b_vars[0].uid:
+              strict_kind = "argmax" if sub.op == "lt" else "argmin"
+  if strict_kind is None:
+    return "structured"
+  if a_vars[0].type.kind == "f" and not has_isnan:
+    return "structured"
+  return strict_kind
 
 
 def _try_lift_incremental_monoid(
@@ -1630,7 +1644,20 @@ def _analyze_component_reduce(
         elif law.kind == "witnessed_monoid":
           op_name = _infer_witness_op_name(step_stmts, o_a, o_b)
         elif law.kind == "rescaled_monoid" and k == 2:
-          op_name = "online_lse"
+          from ..ssa.autodiff import _is_online_lse_fold
+
+          probe_fold = Fold(
+            result=o_acc[0],
+            value=o_elem[0],
+            a=o_a[0],
+            b=o_b[0],
+            combine=list(step_stmts),
+            combined=o_out[0],
+            init=None,
+            op=None,
+            carries=[Carry(o_acc[1], o_elem[1], o_a[1], o_b[1], o_out[1])],
+          )
+          op_name = "online_lse" if _is_online_lse_fold(probe_fold) else "structured"
 
         # Ensure non-primitive single-var folds have non-empty combine so lowering uses step()
         comb_blk = list(step_stmts)
