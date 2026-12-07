@@ -1144,23 +1144,36 @@ def _sym_equal(a: Any, b: Any) -> bool:
 # ---- World-splitting equality for Piecewise / Boolean / Total-Order expressions ----
 
 
-def _collect_guards(e: Any, bool_vars: set[str], cmp_vars: set[str], zero_guards: set[Any]) -> None:
+_ZERO_RANK_KEY = "__ZERO__"
+
+
+def _collect_guards(
+  e: Any,
+  bool_vars: set[str],
+  cmp_vars: set[str],
+  zero_guards: set[Any],
+  cmp_edges: list[tuple[str, str]] | None = None,
+) -> None:
   if isinstance(e, _Piecewise):
-    _collect_bool_vars(e.cond, bool_vars, cmp_vars, zero_guards)
-    _collect_guards(e.then_val, bool_vars, cmp_vars, zero_guards)
-    _collect_guards(e.else_val, bool_vars, cmp_vars, zero_guards)
+    _collect_bool_vars(e.cond, bool_vars, cmp_vars, zero_guards, cmp_edges)
+    _collect_guards(e.then_val, bool_vars, cmp_vars, zero_guards, cmp_edges)
+    _collect_guards(e.else_val, bool_vars, cmp_vars, zero_guards, cmp_edges)
   elif isinstance(e, _BoolExpr):
-    _collect_bool_vars(e, bool_vars, cmp_vars, zero_guards)
+    _collect_bool_vars(e, bool_vars, cmp_vars, zero_guards, cmp_edges)
   elif isinstance(e, (_MaxSet, _MinSet)):
-    for name in _extract_order_var_names(e):
+    names = sorted(_extract_order_var_names(e))
+    for name in names:
       cmp_vars.add(name)
+    if cmp_edges is not None and len(names) >= 2:
+      for nxt in names[1:]:
+        cmp_edges.append((names[0], nxt))
     for t in e.terms:
-      _collect_guards(t, bool_vars, cmp_vars, zero_guards)
+      _collect_guards(t, bool_vars, cmp_vars, zero_guards, cmp_edges)
   elif isinstance(e, _Rat):
     for m in (*e.num.terms.keys(), *e.den.terms.keys()):
       for atom, _ in m:
         if isinstance(atom, (_MaxSet, _MinSet)):
-          _collect_guards(atom, bool_vars, cmp_vars, zero_guards)
+          _collect_guards(atom, bool_vars, cmp_vars, zero_guards, cmp_edges)
 
 
 def _single_var_name(x: Any) -> str | None:
@@ -1171,27 +1184,48 @@ def _single_var_name(x: Any) -> str | None:
   return None
 
 
-def _collect_bool_vars(b: _BoolExpr, bool_vars: set[str], cmp_vars: set[str], zero_guards: set[Any]) -> None:
+def _collect_bool_vars(
+  b: _BoolExpr,
+  bool_vars: set[str],
+  cmp_vars: set[str],
+  zero_guards: set[Any],
+  cmp_edges: list[tuple[str, str]] | None = None,
+) -> None:
   if b.op == "var":
     bool_vars.add(b.args[0])
   elif b.op in ("not", "and", "or", "xor"):
     for a in b.args:
-      _collect_bool_vars(a, bool_vars, cmp_vars, zero_guards)
+      _collect_bool_vars(a, bool_vars, cmp_vars, zero_guards, cmp_edges)
   elif b.op in ("lt", "le", "gt", "ge", "eq", "ne"):
     lhs, rhs = b.args
     ln, rn = _single_var_name(lhs), _single_var_name(rhs)
     if ln is not None and rn is not None:
       cmp_vars.add(ln)
       cmp_vars.add(rn)
-    elif b.op in ("eq", "ne", "gt", "le") and isinstance(rhs, _Rat) and rhs.is_zero():
-      zero_guards.add(lhs)
-    elif b.op in ("eq", "ne", "lt", "ge") and isinstance(lhs, _Rat) and lhs.is_zero():
-      zero_guards.add(rhs)
+      if cmp_edges is not None and ln != rn:
+        cmp_edges.append((ln, rn))
+    elif isinstance(rhs, _Rat) and rhs.is_zero():
+      if b.op in ("eq", "ne", "gt", "le"):
+        zero_guards.add(lhs)
+      if ln is not None and cmp_edges is not None and b.op in ("lt", "le", "gt", "ge"):
+        cmp_vars.add(ln)
+        cmp_vars.add(_ZERO_RANK_KEY)
+        cmp_edges.append((ln, _ZERO_RANK_KEY))
+    elif isinstance(lhs, _Rat) and lhs.is_zero():
+      if b.op in ("eq", "ne", "lt", "ge"):
+        zero_guards.add(rhs)
+      if rn is not None and cmp_edges is not None and b.op in ("lt", "le", "gt", "ge"):
+        cmp_vars.add(rn)
+        cmp_vars.add(_ZERO_RANK_KEY)
+        cmp_edges.append((rn, _ZERO_RANK_KEY))
     else:
       # Also collect single vars inside MaxSet/MinSet comparisons (e.g. max(v1, v2) <= v3)
-      for side in (lhs, rhs):
-        for name in _extract_order_var_names(side):
-          cmp_vars.add(name)
+      names = sorted(_extract_order_var_names(lhs) | _extract_order_var_names(rhs))
+      for name in names:
+        cmp_vars.add(name)
+      if cmp_edges is not None and len(names) >= 2:
+        for nxt in names[1:]:
+          cmp_edges.append((names[0], nxt))
 
 
 def _extract_order_var_names(x: Any) -> set[str]:
@@ -1208,7 +1242,7 @@ def _extract_order_var_names(x: Any) -> set[str]:
 
 
 def _weak_orderings(names: list[str]) -> list[dict[str, int]]:
-  """Generate all total weak orderings (rank maps) over ``names`` (<= 3 vars -> <= 13 worlds)."""
+  """Generate all total weak orderings (rank maps) over ``names`` (<= 4 items)."""
   n = len(names)
   if n == 0:
     return [{}]
@@ -1228,10 +1262,24 @@ def _weak_orderings(names: list[str]) -> list[dict[str, int]]:
           if used == set(range(len(used))):
             worlds.append({a: ra, b: rb, c: rc})
     return worlds
+  if n == 4:
+    a, b, c, d = names
+    worlds = []
+    # All surjections onto {0}..{0,1,2,3} -> 75 weak orderings
+    for ra in range(4):
+      for rb in range(4):
+        for rc in range(4):
+          for rd in range(4):
+            used = {ra, rb, rc, rd}
+            if used == set(range(len(used))):
+              worlds.append({a: ra, b: rb, c: rc, d: rd})
+    return worlds
   return []
 
 
 def _eval_order_rank(x: Any, ranks: dict[str, int]) -> int | None:
+  if isinstance(x, _Rat) and x.is_zero():
+    return ranks.get(_ZERO_RANK_KEY)
   if (n := _single_var_name(x)) is not None:
     return ranks.get(n)
   if isinstance(x, _MaxSet):
@@ -1622,6 +1670,8 @@ def _eval_bool_in_world(
 def _tie_rep_map(ranks: dict[str, int]) -> dict[str, str]:
   by_rank: dict[int, list[str]] = {}
   for name, r in ranks.items():
+    if name == _ZERO_RANK_KEY:
+      continue
     by_rank.setdefault(r, []).append(name)
   rep: dict[str, str] = {}
   for names in by_rank.values():
@@ -1724,6 +1774,9 @@ def _sym_equiv_all_worlds(
 ) -> tuple[bool, bool]:
   """Check exact equivalence of ``lhs_list`` and ``rhs_list`` across all guard worlds.
 
+  Partitions comparison variables into independent connected components so
+  lexicographic and sentinel-guarded multi-key comparators (e.g. ``(value, index)``
+  tie-breaking or top-k) are verified cleanly without cross-component blowup.
   Returns ``(proven, used_nonzero_guard)``.
   """
   if all(_sym_equal(a, b) for a, b in zip(lhs_list, rhs_list, strict=True)):
@@ -1731,16 +1784,56 @@ def _sym_equiv_all_worlds(
   bool_vars: set[str] = set()
   cmp_vars: set[str] = set()
   zero_guards: set[Any] = set()
+  cmp_edges: list[tuple[str, str]] = []
   for x in (*lhs_list, *rhs_list):
-    _collect_guards(x, bool_vars, cmp_vars, zero_guards)
-  if len(bool_vars) > 4 or len(cmp_vars) > 3:
+    _collect_guards(x, bool_vars, cmp_vars, zero_guards, cmp_edges)
+  if len(bool_vars) > 4:
     return False, False
   b_names = sorted(bool_vars)
-  c_names = sorted(cmp_vars)
   b_worlds = [dict(zip(b_names, bits, strict=True)) for bits in itertools.product((False, True), repeat=len(b_names))]
-  c_worlds = _weak_orderings(c_names)
-  if len(b_worlds) * len(c_worlds) > 128:
-    return False, False
+
+  # Partition cmp_vars into connected components (variables actually compared together)
+  parent = {v: v for v in cmp_vars}
+
+  def _find(v: str) -> str:
+    while parent[v] != v:
+      parent[v] = parent[parent[v]]
+      v = parent[v]
+    return v
+
+  for u, v in cmp_edges:
+    if u in parent and v in parent:
+      ru, rv = _find(u), _find(v)
+      if ru != rv:
+        parent[ru] = rv
+  comps_map: dict[str, list[str]] = {}
+  for v in sorted(cmp_vars):
+    comps_map.setdefault(_find(v), []).append(v)
+  comps = list(comps_map.values())
+
+  comp_worlds: list[list[dict[str, int]]] = []
+  total_worlds = len(b_worlds)
+  for ci, c_names in enumerate(comps):
+    if len(c_names) > 4:
+      return False, False
+    ws = _weak_orderings(c_names)
+    if not ws:
+      return False, False
+    total_worlds *= len(ws)
+    if total_worlds > 2048:
+      return False, False
+    offset = ci * 10
+    comp_worlds.append([{k: r + offset for k, r in w.items()} for w in ws])
+
+  c_worlds: list[dict[str, int]] = []
+  if comp_worlds:
+    for combo in itertools.product(*comp_worlds):
+      merged: dict[str, int] = {}
+      for w in combo:
+        merged.update(w)
+      c_worlds.append(merged)
+  else:
+    c_worlds = [{}]
 
   nz_modes: tuple[frozenset[str], ...] = (
     (frozenset(), positive_vars) if (zero_guards and positive_vars) else (frozenset(),)
@@ -1749,6 +1842,10 @@ def _sym_equiv_all_worlds(
     ok = True
     for bw in b_worlds:
       for cw in c_worlds:
+        if pos_vars and _ZERO_RANK_KEY in cw:
+          z_rank = cw[_ZERO_RANK_KEY]
+          if any(pv in cw and cw[pv] <= z_rank for pv in pos_vars):
+            continue
         for a, b in zip(lhs_list, rhs_list, strict=True):
           sa = _simplify_in_world(a, bw, cw, pos_vars)
           sb = _simplify_in_world(b, bw, cw, pos_vars)
@@ -3492,6 +3589,365 @@ def _project_cached_laws(
   )
 
 
+def _eval_select_table_at(
+  expr: ir.Expr,
+  ptr_uid: int,
+  val: int,
+  defs: dict[int, ir.Expr],
+  depth: int = 32,
+) -> ir.Expr | int | bool | None:
+  """Evaluate a pure select/comparison tree ``expr`` at integer ``ptr_uid = val``."""
+  if depth <= 0:
+    return None
+  if isinstance(expr, ir.Const):
+    return expr.value
+  if isinstance(expr, ir.Var):
+    if expr.uid == ptr_uid:
+      return val
+    if expr.uid in defs:
+      return _eval_select_table_at(defs[expr.uid], ptr_uid, val, defs, depth - 1)
+    return expr
+  if isinstance(expr, ir.Prim):
+    if expr.op == "select" and len(expr.args) == 3:
+      c = _eval_select_table_at(expr.args[0], ptr_uid, val, defs, depth - 1)
+      if not isinstance(c, bool):
+        return None
+      return _eval_select_table_at(expr.args[1] if c else expr.args[2], ptr_uid, val, defs, depth - 1)
+    if expr.op in ("lt", "le", "gt", "ge", "eq", "ne") and len(expr.args) == 2:
+      a = _eval_select_table_at(expr.args[0], ptr_uid, val, defs, depth - 1)
+      b = _eval_select_table_at(expr.args[1], ptr_uid, val, defs, depth - 1)
+      if (
+        not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or isinstance(a, bool) or isinstance(b, bool)
+      ):
+        return None
+      if expr.op == "lt":
+        return a < b
+      if expr.op == "le":
+        return a <= b
+      if expr.op == "gt":
+        return a > b
+      if expr.op == "ge":
+        return a >= b
+      if expr.op == "eq":
+        return a == b
+      return a != b
+    if expr.op in ("add", "sub") and len(expr.args) == 2:
+      a = _eval_select_table_at(expr.args[0], ptr_uid, val, defs, depth - 1)
+      b = _eval_select_table_at(expr.args[1], ptr_uid, val, defs, depth - 1)
+      if isinstance(a, int) and isinstance(b, int) and not isinstance(a, bool) and not isinstance(b, bool):
+        return a + b if expr.op == "add" else a - b
+  return None
+
+
+def _prove_sorted_merge_monoid(
+  g_block: list[ir.Stmt],
+  g_left: list[ir.Var],
+  g_right: list[ir.Var],
+  g_outs: list[ir.Expr],
+  g_paths: tuple[str, ...],
+  pointwise_axes: tuple[int, ...],
+  core_axes: tuple[int, ...],
+  g_pos: frozenset[int],
+) -> CoupledGroupLaw | None:
+  """Prove associativity of a K-slot 2-way sorted-merge monoid (e.g. top-k / bottom-k).
+
+  Verifies structurally from the IR that the combiner merges two K-element sorted
+  tuples across ``n_channels in (1, 2)`` channels (values, or values + witnesses)
+  by advancing pointers ``(pa, pb)`` with ``pa + pb == t`` using the exact same
+  pure total-order comparator ``P`` at every step ``0 .. K-1``, AND verifies via
+  :func:`_sym_equiv_all_worlds` that the 1-slot combiner ``select(P(a, b), a, b)``
+  is symbolically associative.
+  """
+  n_fields = len(g_left)
+  if n_fields < 2 or not g_block or any(not isinstance(st, ir.Assign) for st in g_block):
+    return None
+  defs: dict[int, ir.Expr] = {st.var.uid: st.value for st in g_block if isinstance(st, ir.Assign)}
+
+  def _unwrap_select(ex: ir.Expr) -> tuple[ir.Expr, ir.Expr, ir.Expr] | None:
+    cur = ex
+    for _ in range(8):
+      if isinstance(cur, ir.Var) and cur.uid in defs:
+        cur = defs[cur.uid]
+      else:
+        break
+    if isinstance(cur, ir.Prim) and cur.op == "select" and len(cur.args) == 3:
+      return cur.args[0], cur.args[1], cur.args[2]
+    return None
+
+  def _resolve_stop(ex: ir.Expr, stop_uids: set[int], depth: int = 32) -> ir.Expr:
+    if depth <= 0:
+      return ex
+    if isinstance(ex, ir.Var):
+      if ex.uid in stop_uids or ex.uid not in defs:
+        return ex
+      return _resolve_stop(defs[ex.uid], stop_uids, depth - 1)
+    if isinstance(ex, ir.Prim):
+      return ir.Prim(ex.op, tuple(_resolve_stop(a, stop_uids, depth - 1) for a in ex.args), ex.type)
+    if isinstance(ex, ir.Cast):
+      return ir.Cast(_resolve_stop(ex.arg, stop_uids, depth - 1), ex.type)
+    return ex
+
+  def _subst_vars(ex: ir.Expr, repl: dict[int, ir.Expr]) -> ir.Expr:
+    if isinstance(ex, ir.Var):
+      return repl.get(ex.uid, ex)
+    if isinstance(ex, ir.Prim):
+      return ir.Prim(ex.op, tuple(_subst_vars(a, repl) for a in ex.args), ex.type)
+    if isinstance(ex, ir.Cast):
+      return ir.Cast(_subst_vars(ex.arg, repl), ex.type)
+    return ex
+
+  def _is_int_const(ex: ir.Expr, target: int) -> bool:
+    cur = ex
+    for _ in range(4):
+      if isinstance(cur, ir.Var) and cur.uid in defs:
+        cur = defs[cur.uid]
+      else:
+        break
+    return isinstance(cur, ir.Const) and not isinstance(cur.value, bool) and cur.value == target
+
+  def _matches_pa_step(ptr_expr: ir.Expr, prev_pa_uid: int | None, prev_take: ir.Expr) -> int | None:
+    """Verify ``ptr_expr`` is a Var equal to ``select(prev_take, prev_pa + 1, prev_pa)`` (or 1/0 at t=1)."""
+    if not isinstance(ptr_expr, ir.Var) or ptr_expr.uid not in defs:
+      return None
+    rhs = defs[ptr_expr.uid]
+    if isinstance(rhs, ir.Prim) and rhs.op == "select" and len(rhs.args) == 3:
+      c, tv, fv = rhs.args
+      if not ir.same(c, prev_take):
+        return None
+      if prev_pa_uid is None:
+        if _is_int_const(tv, 1) and _is_int_const(fv, 0):
+          return ptr_expr.uid
+      else:
+        if (
+          isinstance(fv, ir.Var)
+          and fv.uid == prev_pa_uid
+          and isinstance(tv, ir.Prim)
+          and tv.op == "add"
+          and len(tv.args) == 2
+          and (
+            (isinstance(tv.args[0], ir.Var) and tv.args[0].uid == prev_pa_uid and _is_int_const(tv.args[1], 1))
+            or (isinstance(tv.args[1], ir.Var) and tv.args[1].uid == prev_pa_uid and _is_int_const(tv.args[0], 1))
+          )
+        ):
+          return ptr_expr.uid
+    return None
+
+  def _matches_pb_expr(ptr_expr: ir.Expr, pa_uid: int, step_t: int) -> int | None:
+    """Verify ``ptr_expr`` is a Var equal to ``step_t - pa``."""
+    if not isinstance(ptr_expr, ir.Var) or ptr_expr.uid not in defs:
+      return None
+    rhs = defs[ptr_expr.uid]
+    if (
+      isinstance(rhs, ir.Prim)
+      and rhs.op == "sub"
+      and len(rhs.args) == 2
+      and _is_int_const(rhs.args[0], step_t)
+      and isinstance(rhs.args[1], ir.Var)
+      and rhs.args[1].uid == pa_uid
+    ):
+      return ptr_expr.uid
+    return None
+
+  def _find_table_ptr(ex: ir.Expr, slots: list[ir.Var]) -> ir.Var | None:
+    """Find the unique local pointer Var ``p`` such that ``ex(p=idx) == slots[idx]`` for all ``0 <= idx < len(slots)``."""
+    slot_uids = {v.uid for v in slots}
+    cands: list[ir.Var] = []
+    seen_u: set[int] = set()
+    cur = defs[ex.uid] if isinstance(ex, ir.Var) and ex.uid in defs else ex
+    for node in ir.walk_expr(cur):
+      if isinstance(node, ir.Var) and node.uid not in slot_uids and node.uid not in seen_u:
+        seen_u.add(node.uid)
+        cands.append(node)
+    for cand in cands:
+      ok = True
+      for idx, slot_v in enumerate(slots):
+        ev = _eval_select_table_at(ex, cand.uid, idx, defs)
+        if not (isinstance(ev, ir.Var) and ev.uid == slot_v.uid):
+          ok = False
+          break
+      if ok:
+        return cand
+    return None
+
+  for n_channels in (2, 1):
+    if n_fields % n_channels != 0:
+      continue
+    k = n_fields // n_channels
+    if k < 2:
+      continue
+    ch_left = [g_left[c * k : (c + 1) * k] for c in range(n_channels)]
+    ch_right = [g_right[c * k : (c + 1) * k] for c in range(n_channels)]
+    ch_out = [g_outs[c * k : (c + 1) * k] for c in range(n_channels)]
+
+    # Verify every step t = 0 .. k-1
+    slot0_uids = {ch_left[c][0].uid for c in range(n_channels)} | {ch_right[c][0].uid for c in range(n_channels)}
+    take_0_resolved: ir.Expr | None = None
+    prev_take_expr: ir.Expr | None = None
+    prev_pa_uid: int | None = None
+    matched = True
+
+    for t in range(k):
+      step_take: ir.Expr | None = None
+      a_t: list[ir.Expr] = []
+      b_t: list[ir.Expr] = []
+      for c in range(n_channels):
+        sel = _unwrap_select(ch_out[c][t])
+        if sel is None:
+          matched = False
+          break
+        cond, tv, fv = sel
+        if step_take is None:
+          step_take = cond
+        elif not ir.same(step_take, cond):
+          matched = False
+          break
+        a_t.append(tv)
+        b_t.append(fv)
+      if not matched or step_take is None:
+        matched = False
+        break
+
+      if t == 0:
+        for c in range(n_channels):
+          if not (isinstance(a_t[c], ir.Var) and a_t[c].uid == ch_left[c][0].uid):
+            matched = False
+            break
+          if not (isinstance(b_t[c], ir.Var) and b_t[c].uid == ch_right[c][0].uid):
+            matched = False
+            break
+        if not matched:
+          break
+        take_0_resolved = _resolve_stop(step_take, slot0_uids)
+        prev_take_expr = step_take
+      else:
+        assert prev_take_expr is not None and take_0_resolved is not None
+        step_pa_uid: int | None = None
+        step_pb_uid: int | None = None
+        for c in range(n_channels):
+          pa_v = _find_table_ptr(a_t[c], ch_left[c][: t + 1])
+          pb_v = _find_table_ptr(b_t[c], ch_right[c][: t + 1])
+          if pa_v is None or pb_v is None:
+            matched = False
+            break
+          if step_pa_uid is None:
+            step_pa_uid = _matches_pa_step(pa_v, prev_pa_uid, prev_take_expr)
+            if step_pa_uid is None:
+              matched = False
+              break
+            step_pb_uid = _matches_pb_expr(pb_v, step_pa_uid, t)
+            if step_pb_uid is None:
+              matched = False
+              break
+          elif pa_v.uid != step_pa_uid or pb_v.uid != step_pb_uid:
+            matched = False
+            break
+        if not matched:
+          break
+        # Verify step_take is alpha-equivalent to take_0_resolved on (a_t, b_t)
+        if any(not isinstance(v, ir.Var) for v in a_t + b_t):
+          matched = False
+          break
+        step_stop = {v.uid for v in a_t + b_t if isinstance(v, ir.Var)}
+        step_cond_res = _resolve_stop(step_take, step_stop)
+        repl: dict[int, ir.Expr] = {}
+        for c in range(n_channels):
+          assert isinstance(a_t[c], ir.Var) and isinstance(b_t[c], ir.Var)
+          repl[a_t[c].uid] = ch_left[c][0]
+          repl[b_t[c].uid] = ch_right[c][0]
+        if not ir.same(_subst_vars(step_cond_res, repl), take_0_resolved):
+          matched = False
+          break
+        prev_pa_uid = step_pa_uid
+        prev_take_expr = step_take
+
+    if not matched or take_0_resolved is None:
+      continue
+
+    # Prove associativity (and check commutativity) of the 1-slot comparator symbolically!
+    left1 = [ch_left[c][0] for c in range(n_channels)]
+    right1 = [ch_right[c][0] for c in range(n_channels)]
+    outs1 = [ir.Prim("select", (take_0_resolved, left1[c], right1[c]), left1[c].type) for c in range(n_channels)]
+    try:
+      sym_a = [
+        _BoolExpr("var", (f"a_{c}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"a_{c}")))
+        for c, v in enumerate(left1)
+      ]
+      sym_b = [
+        _BoolExpr("var", (f"b_{c}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"b_{c}")))
+        for c, v in enumerate(left1)
+      ]
+      sym_c = [
+        _BoolExpr("var", (f"c_{c}",)) if v.type is Bool else _Rat(_Poly.atom(_SymVar(f"c_{c}")))
+        for c, v in enumerate(left1)
+      ]
+
+      def _eval1(xs: list[Any], ys: list[Any]) -> list[Any]:
+        env = {v.uid: val for v, val in zip(left1, xs, strict=True)}
+        env.update({v.uid: val for v, val in zip(right1, ys, strict=True)})
+        return _eval_ir_block_sym([], env, outs1)
+
+      ab1 = _eval1(sym_a, sym_b)
+      bc1 = _eval1(sym_b, sym_c)
+      lhs1 = _eval1(ab1, sym_c)
+      rhs1 = _eval1(sym_a, bc1)
+      pos1 = frozenset(f"{p}_{c}" for c in range(n_channels) if (c * k) in g_pos for p in ("a", "b", "c"))
+      assoc1, _ = _sym_equiv_all_worlds(lhs1, rhs1, positive_vars=pos1)
+      if not assoc1:
+        continue
+      ba1 = _eval1(sym_b, sym_a)
+      pos1_ab = frozenset(f"{p}_{c}" for c in range(n_channels) if (c * k) in g_pos for p in ("a", "b"))
+      comm1, _ = _sym_equiv_all_worlds(ab1, ba1, positive_vars=pos1_ab)
+      return CoupledGroupLaw(
+        leaf_paths=g_paths,
+        kind="witnessed_monoid" if n_channels > 1 else "monoid",
+        associative=True,
+        commutative=comm1,
+        idempotent=False,
+        exactness=Exactness.EXACT,
+        pointwise_axes=pointwise_axes,
+        core_axes=core_axes,
+        control_paths=tuple(g_paths[:k]) if n_channels > 1 else (),
+        payload_paths=tuple(g_paths[k:]) if n_channels > 1 else (),
+        proof_method="sorted_merge_monoid",
+      )
+    except Exception:  # noqa: BLE001
+      continue
+  return None
+
+
+def is_associative_fold(
+  fold: ir.Fold,
+  body: Sequence[ir.Stmt] = (),
+) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
+  """Prove associativity of ``fold`` strictly via :func:`analyze_combiner_ir`.
+
+  Routes 100% of folds (primitive scalar folds, carried multi-field folds,
+  sorted-merge top-k monoids, and arbitrary user-defined combiners) through
+  :func:`analyze_combiner_ir` with inferred producer sign domains — never
+  consulting a hardcoded operator-name allowlist.
+  """
+  fields = (fold, *fold.carries)
+  combine = list(fold.combine)
+  out_exprs = [f.combined for f in fields]
+  if not combine and not fold.carries and fold.op and out_exprs[0] is None:
+    out_exprs = [ops.prim(fold.op, (fold.a, fold.b), fold.a.type)]
+  try:
+    pos_f, nn_f = infer_fold_sign_fields([f.value for f in fields], body, [f.init for f in fields])
+    laws = analyze_combiner_ir(
+      combine,
+      [f.a for f in fields],
+      [f.b for f in fields],
+      out_exprs,
+      positive_fields=pos_f,
+      nonneg_fields=nn_f,
+    )
+  except Exception:  # noqa: BLE001
+    return False, ()
+  if laws and all(law.associative for law in laws):
+    return True, laws
+  return False, laws
+
+
 def analyze_combiner_ir(
   block: list[ir.Stmt],
   left_vars: list[ir.Var],
@@ -3680,6 +4136,13 @@ def _analyze_combiner_ir_uncached(
             ),
           )
         )
+        continue
+
+    # 0. Structural sorted K-merge monoid proof (e.g. top-k / bottom-k 2-way merge networks)
+    if len(grp) >= 2:
+      sm_law = _prove_sorted_merge_monoid(g_block, g_left, g_right, g_outs, g_paths, pointwise_axes, core_axes, g_pos)
+      if sm_law is not None:
+        laws.append(sm_law)
         continue
 
     # 1. Fast concrete counterexample pre-probe (respecting ONLY explicitly proven domain bounds!)

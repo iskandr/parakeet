@@ -855,7 +855,7 @@ class MonoidalTilePlan:
   k_dim: Expr
   d_dim: Expr | None = None
   stages: dict[str, TileStage] = field(default_factory=dict)
-  score_op: str = "dot"  # "dot" (sum_k a*b) | "sqdist" (sum_k (a-b)^2)
+  score_op: str = "dot"  # "dot" (sum_k a*b) | "sqdist" (sum_k (a-b)^2) | "general" (via stages)
   score_scale: Expr | None = None
   mask_cond: Expr | None = None
   mask_index_vars: tuple[Var, Var] | None = None

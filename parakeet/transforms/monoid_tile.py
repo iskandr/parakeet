@@ -54,11 +54,26 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imod, imul, iprod
-from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir
+from ..target import choose_tile_config
+from . import lowering, normalize, tiling
+from .ad_builders import (
+  build_stage as _build_stage,
+)
+from .ad_builders import (
+  inline_stage as _inline_stage,
+)
+from .ad_builders import (
+  rebind_stage_batch as _rebind_stage_batch,
+)
+from .algebraic_properties import is_associative_fold
 from .analysis import BufferInfo, IndexFacts, TileInterval, buffer_accesses, is_pure_expr, tile_predicate_guards
 from .fusion import _is_weight_overflow_safe
 from .lowering import row_major_index
 from .simplify import drop_buffers
+from .tiling import UNROLL_I, UNROLL_J
+
+ROWS = 16
+COLUMNS = 128
 
 
 @dataclass
@@ -110,35 +125,6 @@ def _resolve_local(e: Expr, locals_map: dict[int, Expr], budget: int = 16) -> Ex
   if isinstance(e, ir.RtCall):
     return ir.RtCall(e.name, tuple(_resolve_local(a, locals_map, budget - 1) for a in e.args), e.type, e.pure)
   return e
-
-
-def _build_stage(
-  e: Expr,
-  idx_vars: tuple[Var, ...],
-  shape: tuple[Expr, ...],
-  local_assigns: dict[int, Assign],
-  order_map: dict[int, int],
-  name_prefix: str,
-) -> TileStage:
-  """Package pure expression ``e`` (with any needed local assigns) into a :class:`TileStage`."""
-  dep_uids: set[int] = set()
-
-  def collect(ex: Expr) -> None:
-    for x in ir.walk_expr(ex):
-      if isinstance(x, Var) and x.uid in local_assigns and x.uid not in dep_uids:
-        dep_uids.add(x.uid)
-        collect(local_assigns[x.uid].value)
-
-  collect(e)
-  dep_stmts = [local_assigns[u] for u in sorted(dep_uids, key=lambda u: order_map[u])]
-  new_idx = tuple(Var(f"{name_prefix}_{k}", I) for k in range(len(idx_vars)))
-  cl = Cloner({v.uid: nv for v, nv in zip(idx_vars, new_idx)})
-  for st in dep_stmts:
-    cl.var(st.var)
-  body = [cl.stmt(st) for st in dep_stmts]
-  val = cl.expr(e)
-  sbuf = Var(f"st_{name_prefix}", BufType(e.type.strong))
-  return TileStage(sbuf, shape, new_idx, body, val, Scope("stage"))
 
 
 def _parse_scaled_var(e: Expr, target: Var, inner_uids: set[int], elt: ScalarType) -> tuple[bool, Expr | None]:
@@ -1567,26 +1553,6 @@ def _match_value_contraction(
   return st.buf, d_dim, v_stage, s.index[:-2]
 
 
-def _rebind_stage_batch(st: TileStage, old_batch: tuple[Var, ...], new_batch: tuple[Var, ...]) -> TileStage:
-  """Rebind batch index variables inside ``st`` to ``new_batch``."""
-  if not old_batch or all(a is b for a, b in zip(old_batch, new_batch)):
-    return st
-  cl = Cloner({a.uid: b for a, b in zip(old_batch, new_batch)})
-  for v in st.index:
-    cl.m[v.uid] = v
-  for v in defined(st.body).values():
-    cl.var(v)
-  return TileStage(st.buf, st.shape, st.index, [cl.stmt(t) for t in st.body], cl.expr(st.value), Scope("stage"))
-
-
-def _inline_stage(st: TileStage, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
-  cl = Cloner({v.uid: c for v, c in zip(st.index, coords)})
-  for v in defined(st.body).values():
-    cl.var(v)
-  out_stmts.extend(cl.stmt(t) for t in st.body)
-  return cl.expr(st.value)
-
-
 def _derive_law5_guards(
   mask_cond: Expr | None,
   i_var: Var,
@@ -2998,32 +2964,6 @@ def _buf_read_counts(stmts: list[Stmt], uids: set[int]) -> dict[int, int]:
 # Tier 2: Generalized Pairwise Score Producer + Streaming Associative Monoids
 # ---------------------------------------------------------------------------
 
-_GENERAL_ASSOC_OPS = frozenset(
-  {"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor", "argmin", "argmax", "topk"}
-)
-
-
-def _is_general_associative_fold(fold: ir.Fold) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
-  """Check associativity of ``fold`` via :func:`analyze_combiner_ir` and known monoids."""
-  fields = (fold, *fold.carries)
-  laws: tuple[CoupledGroupLaw, ...] = ()
-  try:
-    laws = analyze_combiner_ir(
-      fold.combine,
-      [f.a for f in fields],
-      [f.b for f in fields],
-      [f.combined for f in fields],
-    )
-  except Exception:  # noqa: BLE001
-    laws = ()
-  if laws and all(law.associative for law in laws):
-    return True, laws
-  if any(not law.associative and law.counterexample is not None for law in laws):
-    return False, laws
-  if fold.op in _GENERAL_ASSOC_OPS and (not fold.combine or fold.op in ("argmin", "argmax", "topk")):
-    return True, laws
-  return False, laws
-
 
 def _replace_buf_loads_expr(e: Expr, target_buf: Var, repl: Expr) -> Expr:
   if isinstance(e, Load):
@@ -3428,6 +3368,297 @@ def _match_general_score_producer(
   return gsc, pos, hoisted, step_facts
 
 
+_SCORE_RED_OP_CODES = {"add": 0, "max": 1, "min": 2, "mul": 3}
+
+
+def _lower_pure_reduce_stmts_to_for_range(stmts: list[Stmt]) -> list[Stmt] | None:
+  """Lower pure primitive ``IndexReduce`` statements into scalar ``ForRange`` loops
+  so an arbitrary score body can live inside a GPU ``TileStage``."""
+  out: list[Stmt] = []
+  for s in stmts:
+    if isinstance(s, (ir.Comment, ReleaseScope)):
+      continue
+    if isinstance(s, Assign):
+      if isinstance(s.var.type, BufType):
+        return None
+      out.append(s)
+    elif isinstance(s, If):
+      th = _lower_pure_reduce_stmts_to_for_range(s.then)
+      el = _lower_pure_reduce_stmts_to_for_range(s.orelse)
+      if th is None or el is None:
+        return None
+      out.append(If(s.cond, th, el))
+    elif isinstance(s, IndexReduce):
+      if s.pre or s.where is not None or s.scope.owned or len(s.folds) != 1:
+        return None
+      f = s.folds[0]
+      if f.combine or f.carries or f.op not in _SCORE_RED_OP_CODES:
+        return None
+      inner = _lower_pure_reduce_stmts_to_for_range(s.body)
+      if inner is None:
+        return None
+      elt = f.result.type.strong
+      if f.init is not None:
+        init_e = cast(f.init, elt)
+      elif f.op == "add":
+        init_e = Const(0.0 if elt.kind == "f" else 0, elt)
+      elif f.op == "mul":
+        init_e = Const(1.0 if elt.kind == "f" else 1, elt)
+      elif f.op == "max" and elt.kind == "f":
+        init_e = Const(float("-inf"), elt)
+      elif f.op == "min" and elt.kind == "f":
+        init_e = Const(float("inf"), elt)
+      else:
+        return None
+      out.append(Assign(f.result, init_e))
+      upd = Assign(f.result, ops.prim(f.op, (f.result, cast(f.value, elt)), elt))
+      loop_body: list[Stmt] = [*inner, upd]
+      for dim, idx_v in zip(reversed(s.shape), reversed(s.index)):
+        loop_body = [ForRange(idx_v, ZERO, dim, ONE, loop_body, Scope("loop"))]
+      out.extend(loop_body)
+    else:
+      return None
+  return out
+
+
+def _extract_general_gpu_score_stages(
+  gsc: _GeneralScoreProducer,
+  b_vars: tuple[Var, ...],
+  *,
+  q_key: str = "q",
+  k_key: str = "k",
+) -> tuple[str, Expr, dict[str, TileStage], dict[str, Expr]] | None:
+  """Extract GPU SRAM-tiled :class:`MonoidalTilePlan` score stages from ``gsc``.
+
+  1. When ``gsc`` factors into a 1D feature reduction over ``(Q[i, k], K[j, k])``
+     (e.g. dot, sqdist, L1 ``|q - k|``, weighted dot, cosine, Cauchy, softcap,
+     or any custom pairwise feature combiner + post-score transform), stages
+     ``q`` and ``k`` into cooperative shared memory and attaches optional
+     ``score_elem`` and ``score_post`` stages.
+  2. Otherwise, lowers the entire pure score body into a ``TileStage`` under
+     ``stages["score"]`` so GPU kernels still run cooperative SMEM tiling over
+     ``V`` and warp/block online-monoid reductions with zero ``O(M*N)`` HBM.
+  """
+  elt = gsc.elt
+  gi_v = Var("gsc_gi", I)
+  gj_v = Var("gsc_gj", I)
+  sub_b: dict[int, Expr] = {a.uid: b for a, b in zip(gsc.batch_index, b_vars)}
+  sub_b[gsc.i_var.uid] = gi_v
+  sub_b[gsc.j_var.uid] = gj_v
+  cl = Cloner(sub_b)
+  c_body = cl.block(gsc.body_stmts)
+  c_val = cl.expr(gsc.value_expr)
+
+  # Try factored (Q[i, k], K[j, k]) extraction when there is a unique 1D feature reduction
+  red_idxs = [idx for idx, st in enumerate(c_body) if isinstance(st, IndexReduce)]
+  if len(red_idxs) == 1:
+    r_pos = red_idxs[0]
+    pre_stmts = c_body[:r_pos]
+    red = c_body[r_pos]
+    post_stmts = c_body[r_pos + 1 :]
+    assert isinstance(red, IndexReduce)
+    if (
+      len(red.shape) == 1
+      and len(red.folds) == 1
+      and red.where is None
+      and not red.pre
+      and not red.scope.owned
+      and all(isinstance(t, (Assign, ir.Comment)) for t in pre_stmts)
+      and all(isinstance(t, (Assign, ir.Comment)) for t in red.body)
+      and all(isinstance(t, (Assign, If, ir.Comment)) for t in post_stmts)
+    ):
+      fold = red.folds[0]
+      k_var = red.index[0]
+      k_dim = red.shape[0]
+      if (
+        not fold.combine
+        and not fold.carries
+        and fold.op in _SCORE_RED_OP_CODES
+        and fold.a.type.strong == elt
+        and not _expr_uses_uids(k_dim, {gi_v.uid, gj_v.uid})
+      ):
+        all_assigns = [t for t in (*pre_stmts, *red.body) if isinstance(t, Assign)]
+        assign_map = {t.var.uid: t for t in all_assigns}
+        order_map = {t.var.uid: idx for idx, t in enumerate(all_assigns)}
+        val_map = {t.var.uid: t.value for t in all_assigns}
+        resolved_fv = _resolve_local(fold.value, val_map)
+
+        row_leaves: list[Expr] = []
+        col_leaves: list[Expr] = []
+
+        def _collect_leaves(ex: Expr) -> None:
+          has_ld = any(isinstance(x, Load) for x in ir.walk_expr(ex))
+          ui = _expr_uses_uids(ex, {gi_v.uid})
+          uj = _expr_uses_uids(ex, {gj_v.uid})
+          uk = _expr_uses_uids(ex, {k_var.uid})
+          if has_ld and uk and ui and not uj and is_pure_expr(ex):
+            if not any(ir.same(ex, prev) for prev in row_leaves):
+              row_leaves.append(ex)
+            return
+          if has_ld and uk and uj and not ui and is_pure_expr(ex):
+            if not any(ir.same(ex, prev) for prev in col_leaves):
+              col_leaves.append(ex)
+            return
+          if isinstance(ex, Prim):
+            for a in ex.args:
+              _collect_leaves(a)
+          elif isinstance(ex, ir.Cast):
+            _collect_leaves(ex.arg)
+          elif isinstance(ex, ir.RtCall):
+            for a in ex.args:
+              _collect_leaves(a)
+
+        _collect_leaves(resolved_fv)
+
+        if len(row_leaves) == 1 and len(col_leaves) == 1:
+          r_leaf, c_leaf = row_leaves[0], col_leaves[0]
+          if r_leaf.type.kind == "f" and c_leaf.type.kind == "f":
+            qa_v = Var("gse_a", elt)
+            kb_v = Var("gse_b", elt)
+            k_elem_v = Var("gse_k", I)
+
+            def _subst_leaves(ex: Expr) -> Expr:
+              if ir.same(ex, r_leaf):
+                return qa_v if r_leaf.type.strong == elt else cast(qa_v, r_leaf.type.strong)
+              if ir.same(ex, c_leaf):
+                return kb_v if c_leaf.type.strong == elt else cast(kb_v, c_leaf.type.strong)
+              if isinstance(ex, Var) and ex.uid == k_var.uid:
+                return k_elem_v
+              if isinstance(ex, Prim):
+                return Prim(ex.op, tuple(_subst_leaves(a) for a in ex.args), ex.type)
+              if isinstance(ex, ir.Cast):
+                return ir.Cast(_subst_leaves(ex.arg), ex.type)
+              if isinstance(ex, Load):
+                return Load(ex.buf, _subst_leaves(ex.index))
+              if isinstance(ex, ir.RtCall):
+                return ir.RtCall(ex.name, tuple(_subst_leaves(a) for a in ex.args), ex.type, ex.pure)
+              return ex
+
+            elem_expr = _subst_leaves(resolved_fv)
+            if not _expr_uses_uids(elem_expr, {gi_v.uid, gj_v.uid}) and is_pure_expr(elem_expr):
+              q_st = _build_stage(cast(r_leaf, elt), (gi_v, k_var), (gsc.m_dim, k_dim), assign_map, order_map, q_key)
+              k_st = _build_stage(cast(c_leaf, elt), (gj_v, k_var), (gsc.n_dim, k_dim), assign_map, order_map, k_key)
+              stages: dict[str, TileStage] = {q_key: q_st, k_key: k_st}
+              aux: dict[str, Expr] = {}
+
+              # Recognize plain dot / sqdist contractions to keep hardware fast paths intact
+              is_zero_init = isinstance(fold.init, Const) and float(fold.init.value) == 0.0
+              score_op = "general"
+              if fold.op == "add" and is_zero_init:
+                if (
+                  isinstance(elem_expr, Prim)
+                  and elem_expr.op == "mul"
+                  and len(elem_expr.args) == 2
+                  and (
+                    (elem_expr.args[0] is qa_v and elem_expr.args[1] is kb_v)
+                    or (elem_expr.args[0] is kb_v and elem_expr.args[1] is qa_v)
+                  )
+                ):
+                  score_op = "dot"
+                elif (
+                  isinstance(elem_expr, Prim)
+                  and elem_expr.op == "mul"
+                  and len(elem_expr.args) == 2
+                  and isinstance(elem_expr.args[0], Prim)
+                  and elem_expr.args[0].op == "sub"
+                  and ir.same(elem_expr.args[0], elem_expr.args[1])
+                  and (
+                    (elem_expr.args[0].args[0] is qa_v and elem_expr.args[0].args[1] is kb_v)
+                    or (elem_expr.args[0].args[0] is kb_v and elem_expr.args[0].args[1] is qa_v)
+                  )
+                ):
+                  score_op = "sqdist"
+                elif (
+                  isinstance(elem_expr, Prim)
+                  and elem_expr.op == "pow"
+                  and len(elem_expr.args) == 2
+                  and isinstance(elem_expr.args[1], Const)
+                  and float(elem_expr.args[1].value) == 2.0
+                  and isinstance(elem_expr.args[0], Prim)
+                  and elem_expr.args[0].op == "sub"
+                  and (
+                    (elem_expr.args[0].args[0] is qa_v and elem_expr.args[0].args[1] is kb_v)
+                    or (elem_expr.args[0].args[0] is kb_v and elem_expr.args[0].args[1] is qa_v)
+                  )
+                ):
+                  score_op = "sqdist"
+
+              if score_op == "general":
+                stages["score_elem"] = TileStage(
+                  Var("st_score_elem", BufType(elt)),
+                  (ONE, ONE, k_dim),
+                  (qa_v, kb_v, k_elem_v),
+                  [],
+                  cast(elem_expr, elt),
+                  Scope("stage"),
+                )
+                if fold.op != "add":
+                  aux["score_reduce_op"] = Const(_SCORE_RED_OP_CODES[fold.op], I)
+                if fold.init is not None:
+                  if not (fold.op == "add" and is_zero_init):
+                    aux["score_reduce_init"] = cast(fold.init, elt)
+                elif fold.op == "max":
+                  aux["score_reduce_init"] = Const(float("-inf"), elt)
+                elif fold.op == "min":
+                  aux["score_reduce_init"] = Const(float("inf"), elt)
+                elif fold.op == "mul":
+                  aux["score_reduce_init"] = Const(1.0, elt)
+
+              # Package any post-reduction score transform into stages["score_post"]
+              if post_stmts or c_val is not fold.result:
+                raw_v = Var("gsp_s", elt)
+                pi_v = Var("gsp_i", I)
+                pj_v = Var("gsp_j", I)
+                p_cl = Cloner({fold.result.uid: raw_v, gi_v.uid: pi_v, gj_v.uid: pj_v})
+                # Include any pre_stmts referenced by post_stmts or c_val
+                post_used: set[int] = set()
+                for st_p in post_stmts:
+                  for sub_p in ir.walk_stmts([st_p]):
+                    for ex_p in ir.stmt_exprs(sub_p):
+                      for nd_p in ir.walk_expr(ex_p):
+                        if isinstance(nd_p, Var):
+                          post_used.add(nd_p.uid)
+                for nd_p in ir.walk_expr(c_val):
+                  if isinstance(nd_p, Var):
+                    post_used.add(nd_p.uid)
+                needed_pre: list[Stmt] = []
+                for ps in reversed(pre_stmts):
+                  if isinstance(ps, Assign) and ps.var.uid in post_used:
+                    needed_pre.append(ps)
+                    for nd_p in ir.walk_expr(ps.value):
+                      if isinstance(nd_p, Var):
+                        post_used.add(nd_p.uid)
+                needed_pre.reverse()
+                all_post_in = [*needed_pre, *[t for t in post_stmts if not isinstance(t, ir.Comment)]]
+                for v_d in defined(all_post_in).values():
+                  p_cl.var(v_d)
+                p_body = [p_cl.stmt(t) for t in all_post_in]
+                p_val = cast(p_cl.expr(c_val), elt)
+                stages["score_post"] = TileStage(
+                  Var("st_score_post", BufType(elt)),
+                  (ONE, gsc.m_dim, gsc.n_dim),
+                  (raw_v, pi_v, pj_v),
+                  p_body,
+                  p_val,
+                  Scope("stage"),
+                )
+              return score_op, k_dim, stages, aux
+
+  # General unfactored fallback: lower pure score body into stages["score"]
+  lowered_body = _lower_pure_reduce_stmts_to_for_range(c_body)
+  if lowered_body is None:
+    return None
+  score_st = TileStage(
+    Var("st_score", BufType(elt)),
+    (gsc.m_dim, gsc.n_dim),
+    (gi_v, gj_v),
+    lowered_body,
+    cast(c_val, elt),
+    Scope("stage"),
+  )
+  return "general", ONE, {"score": score_st}, {}
+
+
 def _build_general_softmax_attn_tile(
   gsc: _GeneralScoreProducer,
   o_buf: Var,
@@ -3437,8 +3668,8 @@ def _build_general_softmax_attn_tile(
   m_buf: Var | None,
   l_buf: Var | None,
 ) -> IndexTile:
-  """Build a portable CPU/GPU streaming 1-pass online ``(m, l, O)`` ``IndexTile``
-  (``monoidal_tile=None``) for arbitrary pairwise score producers & post-score transforms."""
+  """Build a portable CPU streaming + GPU SRAM-tiled 1-pass online ``(m, l, O)``
+  ``IndexTile`` for arbitrary pairwise score producers & post-score transforms."""
   elt = gsc.elt
   shape = (*gsc.batch_shape, gsc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -3517,6 +3748,31 @@ def _build_general_softmax_attn_tile(
     body.append(Store(l_buf, row_flat, l_acc))
   body.append(ReleaseScope(scope))
 
+  gpu_plan: MonoidalTilePlan | None = None
+  extracted = _extract_general_gpu_score_stages(gsc, b_vars, q_key="q", k_key="k")
+  if extracted is not None:
+    sc_op, k_dim_g, sc_stages, sc_aux = extracted
+    sc_stages["v"] = v_st
+    out_bufs: dict[str, Var] = {"o": o_buf}
+    if m_buf is not None:
+      out_bufs["m"] = m_buf
+    if l_buf is not None:
+      out_bufs["l"] = l_buf
+    gpu_plan = MonoidalTilePlan(
+      kind="flash_monoid",
+      elt=elt,
+      batch_shape=gsc.batch_shape,
+      batch_index=b_vars,
+      m_dim=gsc.m_dim,
+      n_dim=gsc.n_dim,
+      k_dim=k_dim_g,
+      d_dim=d_dim,
+      stages=sc_stages,
+      score_op=sc_op,
+      out_bufs=out_bufs,
+      aux_exprs=sc_aux,
+    )
+
   return IndexTile(
     shape=shape,
     tile_shape=tile_shape,
@@ -3528,7 +3784,7 @@ def _build_general_softmax_attn_tile(
     level="shared",
     parallel=gsc.parallel,
     loc=gsc.loc,
-    monoidal_tile=None,
+    monoidal_tile=gpu_plan,
   )
 
 
@@ -3539,8 +3795,8 @@ def _build_general_direct_attn_tile(
   v_stage: TileStage,
   v_batch: tuple[Var, ...],
 ) -> IndexTile:
-  """Build a portable streaming ``O[b.., i, d] = sum_j W(i, j) * V[b.., j, d]`` ``IndexTile``
-  (e.g. sigmoid attention, unnormalized RBF / Cauchy kernel smoothing) with zero ``O(M*N)`` HBM."""
+  """Build a portable CPU streaming + GPU SRAM-tiled ``O[b.., i, d] = sum_j W(i, j) * V[b.., j, d]``
+  ``IndexTile`` (e.g. sigmoid attention, unnormalized RBF / Cauchy kernel smoothing) with zero ``O(M*N)`` HBM."""
   elt = gsc.elt
   shape = (*gsc.batch_shape, gsc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -3575,6 +3831,27 @@ def _build_general_direct_attn_tile(
   body.append(ForRange(j_lp, ZERO, gsc.n_dim, ONE, j_blk, Scope("loop")))
   body.append(ReleaseScope(scope))
 
+  gpu_plan: MonoidalTilePlan | None = None
+  extracted = _extract_general_gpu_score_stages(gsc, b_vars, q_key="q", k_key="k")
+  if extracted is not None:
+    sc_op, k_dim_g, sc_stages, sc_aux = extracted
+    sc_stages["v"] = v_st
+    sc_aux["direct_weight"] = Const(1, I)
+    gpu_plan = MonoidalTilePlan(
+      kind="flash_monoid",
+      elt=elt,
+      batch_shape=gsc.batch_shape,
+      batch_index=b_vars,
+      m_dim=gsc.m_dim,
+      n_dim=gsc.n_dim,
+      k_dim=k_dim_g,
+      d_dim=d_dim,
+      stages=sc_stages,
+      score_op=sc_op,
+      out_bufs={"o": o_buf},
+      aux_exprs=sc_aux,
+    )
+
   return IndexTile(
     shape=shape,
     tile_shape=tile_shape,
@@ -3586,7 +3863,7 @@ def _build_general_direct_attn_tile(
     level="shared",
     parallel=gsc.parallel,
     loc=gsc.loc,
-    monoidal_tile=None,
+    monoidal_tile=gpu_plan,
   )
 
 
@@ -3983,6 +4260,78 @@ def _build_general_lse_cluster_tile(
     body.append(Store(row_sum_buf, row_flat, sv))
   body.append(ReleaseScope(scope))
 
+  gpu_plan: MonoidalTilePlan | None = None
+  if need_lse:
+    # Attach GPU MonoidalTilePlan(kind="monoid_lse") when target gather is absent
+    # or is a pure check-free target buffer load.
+    can_gpu = True
+    lse_aux: dict[str, Expr] = {}
+    if picked_buf is not None:
+      can_gpu = False
+      if (
+        picked_idx_j is not None
+        and picked_out_index is not None
+        and not any(isinstance(t, Check) for t in ir.walk_stmts(picked_prefix))
+      ):
+        p_vals = {t.var.uid: t.value for t in picked_prefix if isinstance(t, Assign)}
+        raw_t = _resolve_local(picked_idx_j, p_vals)
+        if isinstance(raw_t, ir.Cast):
+          raw_t = raw_t.arg
+        if isinstance(raw_t, Load):
+          p_cl2 = Cloner({v.uid: o for v, o in zip(picked_out_index, origin)})
+          lse_aux["target_buf"] = raw_t.buf
+          lse_aux["target_index"] = p_cl2.expr(raw_t.index)
+          can_gpu = True
+    if can_gpu:
+      extracted = _extract_general_gpu_score_stages(gsc, b_vars, q_key="h", k_key="w")
+      if extracted is not None:
+        sc_op, k_dim_g, sc_stages, sc_aux = extracted
+        lse_aux.update(sc_aux)
+        if weight_expr is not None and weight_row_idx is not None and weight_j_var is not None:
+          wi_v = Var("glw_i", I)
+          wj_v = Var("glw_j", I)
+          w_sub2: dict[int, Expr] = {a.uid: b for a, b in zip(weight_row_idx[:-1], b_vars)}
+          w_sub2[weight_row_idx[-1].uid] = wi_v
+          w_sub2[weight_j_var.uid] = wj_v
+          w_cl2 = Cloner(w_sub2)
+          for v_w in defined(weight_prefix).values():
+            w_cl2.var(v_w)
+          w_st_body = [w_cl2.stmt(t) for t in weight_prefix]
+          sc_stages["weight"] = TileStage(
+            Var("st_weight", BufType(elt)),
+            (gsc.m_dim, gsc.n_dim),
+            (wi_v, wj_v),
+            w_st_body,
+            cast(w_cl2.expr(weight_expr), elt),
+            Scope("stage"),
+          )
+        out_bufs: dict[str, Var] = {}
+        if m_buf is not None:
+          out_bufs["m"] = m_buf
+        if s_buf is not None:
+          out_bufs["l"] = s_buf
+        if lse_buf is not None:
+          out_bufs["lse"] = lse_buf
+        if picked_buf is not None:
+          out_bufs["picked_sub_m" if picked_shifted else "picked"] = picked_buf
+        if row_sum_buf is not None:
+          out_bufs["row_sum"] = row_sum_buf
+          if row_sum_scale is not None:
+            lse_aux["row_sum_scale"] = cast(row_sum_scale, elt)
+        gpu_plan = MonoidalTilePlan(
+          kind="monoid_lse",
+          elt=elt,
+          batch_shape=gsc.batch_shape,
+          batch_index=b_vars,
+          m_dim=gsc.m_dim,
+          n_dim=gsc.n_dim,
+          k_dim=k_dim_g,
+          stages=sc_stages,
+          score_op=sc_op,
+          out_bufs=out_bufs,
+          aux_exprs=lse_aux,
+        )
+
   return IndexTile(
     shape=shape,
     tile_shape=tile_shape,
@@ -3994,7 +4343,7 @@ def _build_general_lse_cluster_tile(
     level="shared",
     parallel=gsc.parallel,
     loc=gsc.loc,
-    monoidal_tile=None,
+    monoidal_tile=gpu_plan,
   )
 
 
@@ -4068,7 +4417,7 @@ def _try_fuse_general_row_monoid(
   ):
     return None
   for fld in red.folds:
-    ok_assoc, _ = _is_general_associative_fold(fld)
+    ok_assoc, _ = is_associative_fold(fld, red.body)
     if not ok_assoc:
       return None
   # Verify gsc.out_buf is ONLY loaded inside red at row_major_index((*row_idx, red.index[0]), (*row_shape, n_dim))
@@ -4082,15 +4431,15 @@ def _try_fuse_general_row_monoid(
   if not _all_buf_loads_at([red], gsc.out_buf, exp_idx, f_check):
     return None
 
-  # Build portable streaming IndexTile(*batch, M) with gsc inlined inside red!
-  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(row_shape)
-  origin = tuple(Var("gmo", I) for _ in row_shape)
-  extent = tuple(Var("gme", I) for _ in row_shape)
-  b_vars = origin[:-1]
-  i_var = origin[-1]
+  # Build a clean fused IndexMap(*batch, M) with gsc inlined inside red so the
+  # unified rectangular (ROWS=16, COLUMNS=128) CPU/GPU pairwise fold tiler can
+  # register-jam / SRAM-tile it instead of being blocked by an untiled tile_shape=(1,).
+  fused_idx = tuple(Var("gmr", I) for _ in row_shape)
+  b_vars = fused_idx[:-1]
+  i_var = fused_idx[-1]
   scope = Scope("loop")
 
-  sub_c: dict[int, Expr] = {a.uid: b for a, b in zip(row_idx, origin)}
+  sub_c: dict[int, Expr] = {a.uid: b for a, b in zip(row_idx, fused_idx)}
   if len(consumer.index) == len(row_idx) + 1:
     sub_c[consumer.index[-1].uid] = ZERO
   cl = Cloner(sub_c, home=scope)
@@ -4114,15 +4463,36 @@ def _try_fuse_general_row_monoid(
         res.append(cl.stmt(t))
     return res
 
-  if unwrapped_if is not None:
-    tile_body: list[Stmt] = [If(cl.expr(unwrapped_if.cond), _rewrite_stmts(inner_body), []), ReleaseScope(scope)]
-  else:
-    tile_body = [*_rewrite_stmts(inner_body), ReleaseScope(scope)]
+  can_hoist_if = unwrapped_if is not None and not _expr_uses_uids(unwrapped_if.cond, {v.uid for v in consumer.index})
+  rewritten_inner = _rewrite_stmts(inner_body)
+  if unwrapped_if is None or can_hoist_if:
+    fused_map = IndexMap(
+      shape=row_shape,
+      index=fused_idx,
+      body=[*rewritten_inner, ReleaseScope(scope)],
+      scope=scope,
+      ordered=False,
+      parallel=consumer.parallel or gsc.parallel,
+      loc=consumer.loc or gsc.loc,
+    )
+    if _match_pairwise_fold(fused_map, binfo) is not None:
+      if can_hoist_if and unwrapped_if is not None:
+        return If(unwrapped_if.cond, [fused_map], [])
+      return fused_map
 
+  # Fallback when the fused reduction cannot use rectangular pairwise tiling
+  # (e.g. multiple sibling folds or row-dependent inner guard): emit a portable
+  # zero-O(M*N) streaming IndexTile.
+  tile_shape: tuple[Expr | None, ...] = (ONE,) * len(row_shape)
+  extent = tuple(Var("gme", I) for _ in row_shape)
+  if unwrapped_if is not None:
+    tile_body: list[Stmt] = [If(cl.expr(unwrapped_if.cond), rewritten_inner, []), ReleaseScope(scope)]
+  else:
+    tile_body = [*rewritten_inner, ReleaseScope(scope)]
   return IndexTile(
     shape=row_shape,
     tile_shape=tile_shape,
-    origin=origin,
+    origin=fused_idx,
     extent=extent,
     stages=[],
     body=tile_body,
@@ -7506,6 +7876,473 @@ def _split_mixed_lse_consumers(
   return out, True
 
 
+# ---------------------------------------------------------------------------
+# Unified Rectangular Pairwise-Fold Tiler (CPU register tiles & GPU SMEM tiles)
+# ---------------------------------------------------------------------------
+
+
+def _unravel_ref_exprs(
+  flat: Expr, shape: tuple[Expr, ...], targets: tuple[Var, ...]
+) -> tuple[dict[int, Expr], list[Stmt]]:
+  """Map ``targets`` to row-major coordinates of ``flat`` within ``shape``."""
+  if len(shape) == 1:
+    return {targets[0].uid: flat}, []
+  strides: list[Expr] = [ONE] * len(shape)
+  for k in range(len(shape) - 2, -1, -1):
+    strides[k] = imul(strides[k + 1], shape[k + 1])
+  mapping: dict[int, Expr] = {}
+  stmts: list[Stmt] = []
+  rem: Expr = flat
+  for k, (_dim, stride, tgt) in enumerate(zip(shape, strides, targets)):
+    coord = Var(f"ref_c{k}", I)
+    if k == len(shape) - 1:
+      stmts.append(Assign(coord, rem))
+    else:
+      stmts.append(Assign(coord, idiv(rem, stride)))
+      next_rem = Var(f"ref_rem{k}", I)
+      stmts.append(Assign(next_rem, imod(rem, stride)))
+      rem = next_rem
+    mapping[tgt.uid] = coord
+  return mapping, stmts
+
+
+def _exprs_depend(exprs, ids: set[int]) -> bool:
+  return any(isinstance(v, Var) and v.uid in ids for e in exprs for v in ir.walk_expr(e))
+
+
+def _split_unique_stmt(block, kind):
+  hits = [k for k, s in enumerate(block) if isinstance(s, kind)]
+  if len(hits) == 1:
+    k = hits[0]
+    return block[:k], block[k], block[k + 1 :]
+  return None
+
+
+def _is_scalar_code(block) -> bool:
+  return all(
+    isinstance(s, ir.Comment)
+    or (isinstance(s, Assign) and not isinstance(s.var.type, BufType) and is_pure_expr(s.value))
+    for s in block
+  )
+
+
+def _is_pure_output_code(block) -> bool:
+  """Allow pure scalar Assigns, pure scalar Ifs (e.g. seeded fold merge), and top-level Stores."""
+  for s in block:
+    if isinstance(s, (Store, ir.Comment)):
+      continue
+    if isinstance(s, If):
+      if any(isinstance(t, Store) for t in ir.walk_stmts(s.then + s.orelse)):
+        return False
+      if not is_pure_expr(s.cond) or not _is_pure_output_code(s.then) or not _is_pure_output_code(s.orelse):
+        return False
+    elif not _is_scalar_code([s]):
+      return False
+  return True
+
+
+@dataclass
+class _ScoreProgram:
+  """Pairwise score IR slice cached per ``(query, ref)`` tile, plus optional epilogue ``lift``."""
+
+  body: list
+  value: Expr
+  lift: list | None
+
+  def tile_fold(self, fold, cloner, tile_value):
+    """Read the cached score and reconstruct all dependent state fields."""
+    if self.lift is None:
+      partial = cloner.fold(fold)
+      partial.value = tile_value
+      return [], partial
+    cloner.m[self.value.uid] = tile_value
+    body = cloner.block(self.lift)
+    return body, cloner.fold(fold)
+
+
+def _match_pairwise_fold(rows: IndexMap, info: BufferInfo, *, only_uncarried: bool = False):
+  """Find a rectangular, single-use score and an associative row reduction."""
+  if len(rows.shape) < 1 or rows.ordered or rows.scope.owned:
+    return None
+  parts = _split_unique_stmt(
+    [
+      s
+      for s in rows.body
+      if not (isinstance(s, ReleaseScope) and s.scope is rows.scope) and not isinstance(s, ir.Comment)
+    ],
+    IndexReduce,
+  )
+  if parts is None:
+    return None
+  before, refs, outputs = parts
+  if len(refs.shape) < 1 or refs.pre or refs.where is not None or refs.scope.owned or len(refs.folds) != 1:
+    return None
+  fold = refs.folds[0]
+  if only_uncarried and fold.carries:
+    return None
+  scalar_merge = all(isinstance(s, If) or _is_scalar_code([s]) for s in ir.walk_stmts(fold.combine))
+  if not scalar_merge:
+    return None
+  is_assoc, _laws = is_associative_fold(fold, refs.body)
+  if not is_assoc:
+    return None
+  fields = (fold, *fold.carries)
+  seeded = fold.init is not None
+  if seeded:
+    if any(f.init is None for f in fields):
+      return None
+  else:
+    if fold.empty is None or any(f.init is not None for f in fields):
+      return None
+  score = _split_unique_stmt(refs.body, IndexReduce)
+  if score is None:
+    return None
+  pre, features, post = score
+  if (
+    features.pre
+    or features.where is not None
+    or features.scope.owned
+    or not _is_scalar_code([*pre, *features.body, *post])
+    or any(f.init is None or f.combine or f.carries or not f.op for f in features.folds)
+  ):
+    return None
+  # Hoist only uniform shape checks. Keep row-offset definitions in the point program.
+  row_defs = [s for s in before if isinstance(s, Assign)]
+  checks = [s for s in before if not isinstance(s, Assign)]
+  row_ids = {v.uid for v in rows.index} | set(defined(row_defs))
+  ref_ids = {v.uid for v in refs.index}
+  if (
+    not _is_scalar_code(row_defs)
+    or _exprs_depend(refs.shape, row_ids)
+    or any(
+      not isinstance(s, (If, Check))
+      or _exprs_depend(ir.stmt_exprs(s), row_ids)
+      or any(isinstance(v, (Load, ir.RtCall)) for e in ir.stmt_exprs(s) for v in ir.walk_expr(e))
+      for s in ir.walk_stmts(checks)
+    )
+  ):
+    return None
+  stores = [s for s in outputs if isinstance(s, Store)]
+  if not stores or any(s.atomic or s.buf.uid not in info.local_allocs for s in stores):
+    return None
+  if not _is_pure_output_code(outputs):
+    return None
+  writes = {s.buf.uid for s in stores}
+  reads, _ = buffer_accesses(rows.body)
+  if info.may_alias(reads, writes):
+    return None
+  points = set(defined(refs.body))
+  if _exprs_depend(features.shape, row_ids | ref_ids | set(defined(pre))):
+    return None
+  merge_exprs = [e for stmt in ir.walk_stmts(fold.combine) for e in ir.stmt_exprs(stmt)] + [f.combined for f in fields]
+  if _exprs_depend(merge_exprs, points | ref_ids):
+    return None
+  if seeded and _exprs_depend([f.init for f in fields], points | ref_ids):
+    return None
+  if not all(is_pure_expr(e) for s in ir.walk_stmts([refs, *outputs]) for e in ir.stmt_exprs(s)):
+    return None
+
+  if _exprs_depend([c.value for c in fold.carries], points):
+    if len(features.folds) != 1:
+      return None
+    program = _ScoreProgram([*pre, features], features.folds[0].result, [*pre, *post])
+  else:
+    program = _ScoreProgram(refs.body, fold.value, None)
+  return refs, fold, row_defs, checks, outputs, program
+
+
+def _tile_pairwise_cpu(
+  rows: IndexMap, refs: IndexReduce, fold: ir.Fold, row_defs, checks, outputs, program: _ScoreProgram
+):
+  """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
+  batch_shape = rows.shape[:-1]
+  batch_idx = rows.index[:-1]
+  row = rows.index[-1]
+  b_origins = tuple(Var(f"batch_base_{k}", I) for k in range(len(batch_shape)))
+  b_extents = tuple(Var(f"batch_count_{k}", I) for k in range(len(batch_shape)))
+  batch_map = {bv.uid: bo for bv, bo in zip(batch_idx, b_origins)}
+  base, height = Var("query_base", I), Var("query_count", I)
+  scope = Scope("loop")
+  fields = [fold, *fold.carries]
+  seeded = fold.init is not None
+  scores = Var("score_tile", BufType(program.value.type.strong))
+  states = [Var("row_summary", BufType(f.result.type.strong)) for f in fields]
+  scope.owned.extend([scores, *states])
+  body = list(checks)
+  if len(refs.shape) == 1:
+    total_refs: Expr = refs.shape[0]
+  else:
+    total_refs = Var("ref_total", I)
+    body.append(Assign(total_refs, iprod(refs.shape)))
+  if not seeded:
+    body.append(Check(cmp("gt", total_refs, ZERO), fold.empty))
+  body += [ir.Alloc(scores, Const(ROWS * COLUMNS, I)), *(ir.Alloc(s, Const(ROWS, I)) for s in states)]
+
+  if seeded:
+    r_init = Var("r_init", I)
+    init_cl = Cloner({**batch_map, row.uid: iadd(base, r_init)})
+    init_body = init_cl.block(row_defs)
+    for buf, f in zip(states, fields):
+      init_body.append(Store(buf, r_init, cast(init_cl.expr(f.init), f.result.type.strong)))
+    body.append(IndexMap((height,), (r_init,), init_body, Scope("loop"), parallel=False))
+
+  tile = Var("ref_tile", I)
+  offset, width = Var("ref_base", I), Var("ref_count", I)
+  ref_body = [
+    Assign(offset, imul(tile, COLUMNS)),
+    Assign(width, imin(COLUMNS, ops.isub(total_refs, offset))),
+  ]
+  axes = (height, width)
+  origin = tuple(Var("micro_base", I) for _ in axes)
+  extent = tuple(Var("micro_count", I) for _ in axes)
+  index = tuple(Var("point", I) for _ in axes)
+  r, j = (iadd(o, i) for o, i in zip(origin, index))
+  ref_map_pt, ref_stmts_pt = _unravel_ref_exprs(iadd(offset, j), refs.shape, refs.index)
+  cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_pt}, home=scope)
+  point = [*ref_stmts_pt, *cl.block([*row_defs, *program.body])]
+  point.append(Store(scores, iadd(imul(r, COLUMNS), j), cl.expr(program.value)))
+  point_map = IndexMap(extent, index, point, Scope("loop"), parallel=False)
+  ref_body.append(
+    IndexTile(
+      axes,
+      (Const(UNROLL_I, I), Const(UNROLL_J, I)),
+      origin,
+      extent,
+      [],
+      [point_map],
+      Scope("loop"),
+      level="register",
+      parallel=False,
+    )
+  )
+
+  r, j = Var("r", I), Var("j", I)
+  ref_map_row, ref_stmts_row = _unravel_ref_exprs(iadd(offset, j), refs.shape, refs.index)
+  row_cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_row})
+  update = row_cl.block(row_defs)
+  lift, partial = program.tile_fold(fold, row_cl, Load(scores, iadd(imul(r, COLUMNS), j)))
+  partial.init = None
+  partial.empty = None
+  for cy in partial.carries:
+    cy.init = None
+  if ref_stmts_row and (
+    program.lift is not None
+    or _exprs_depend(
+      [partial.value, *(c.value for c in partial.carries)],
+      {v.uid for v in ref_map_row.values() if isinstance(v, Var)},
+    )
+  ):
+    lift = [*ref_stmts_row, *lift]
+  update.append(IndexReduce((width,), (j,), lift, [partial], Scope("loop"), scope))
+  pieces = [p.result for p in (partial, *partial.carries)]
+  previous = [Var("previous", f.a.type) for f in fields]
+  merge = [Assign(v, Load(buf, r)) for v, buf in zip(previous, states)]
+  bindings = dict(row_cl.m)
+  for f, a, b in zip(fields, previous, pieces):
+    bindings.update({f.a.uid: a, f.b.uid: b})
+  combine = Cloner(bindings)
+  merge.extend(combine.block(fold.combine))
+  merge.extend(Store(buf, r, cast(combine.expr(f.combined), f.result.type.strong)) for buf, f in zip(states, fields))
+  if seeded:
+    update.extend(merge)
+  else:
+    first = [Store(buf, r, cast(v, f.result.type.strong)) for buf, f, v in zip(states, fields, pieces)]
+    update.append(If(cmp("eq", tile, ZERO), first, merge))
+  ref_body.append(IndexMap((height,), (r,), update, Scope("loop"), parallel=False))
+
+  blocks = iadd(idiv(total_refs, COLUMNS), cast(cmp("ne", imod(total_refs, COLUMNS), ZERO), I))
+  body.append(IndexMap((blocks,), (tile,), ref_body, Scope("loop"), ordered=True, parallel=False))
+  r = Var("r", I)
+  out = Cloner({**batch_map, row.uid: iadd(base, r), **{f.result.uid: Load(buf, r) for f, buf in zip(fields, states)}})
+  body.append(IndexMap((height,), (r,), out.block([*row_defs, *outputs]), Scope("loop"), parallel=False))
+  tile_shape = (*(ONE,) * len(batch_shape), Const(ROWS, I))
+  return IndexTile(
+    rows.shape,
+    tile_shape,
+    (*b_origins, base),
+    (*b_extents, height),
+    [],
+    body,
+    scope,
+    parallel=rows.parallel,
+    loc=rows.loc,
+  )
+
+
+def _tile_pairwise_gpu(
+  rows: IndexMap,
+  refs: IndexReduce,
+  fold: ir.Fold,
+  row_defs,
+  checks,
+  outputs,
+  program: _ScoreProgram,
+  owner: Scope,
+  target,
+):
+  """Produce one structured partial per rectangular score tile, then reduce its rows in reference order."""
+  if not rows.parallel or len(rows.shape) != 1 or len(refs.shape) != 1:
+    return None
+  seeded = fold.init is not None
+  if seeded and fold.carries:
+    return None
+  row, col = rows.index[0], refs.index[0]
+  prefix: list[Stmt] = []
+  lp = lowering.Loops(prefix, {}, owner)
+  shape = tuple(lp.tmp(d, "pair_extent") for d in (rows.shape[0], refs.shape[0]))
+  point = IndexMap(shape, (row, col), [*row_defs, *program.body], Scope("loop"))
+  match = tiling.match(point, {}, min_rank=1)
+  if match is None:
+    return None
+  bound = set(defined(point.body)) | {row.uid, col.uid}
+  if _exprs_depend([f.init for f in match.reduce.folds], bound):
+    return None
+  plan = tiling.extract_shared_tile_plan(point, match, shape, match.extent)
+  if plan is None:
+    return None
+  scores = Var("score_tile", BufType(program.value.type.strong))
+  cfg = choose_tile_config(plan, profile=target, score_bytes=scores.type.elt.itemsize)
+  if cfg is None:
+    return None
+  bm, bn = cfg[:2]
+  nq, nr = shape
+  blocks = lp.tmp(iadd(idiv(nr, bn), cast(cmp("ne", imod(nr, bn), ZERO), I)), "ref_tiles")
+  fields = (fold, *fold.carries)
+  dtype_groups: dict = {}
+  field_slots: list[tuple[Var, int, int]] = []
+  for f in fields:
+    t = f.result.type.strong
+    dtype_groups.setdefault(t, []).append(f)
+  states: list[Var] = []
+  state_counts: list[Expr] = []
+  buf_for_type: dict = {}
+  count = lp.tmp(imul(nq, blocks), "summary_count")
+  for t, grp in dtype_groups.items():
+    buf = Var("tile_summary", BufType(t))
+    states.append(buf)
+    state_counts.append(count if len(grp) == 1 else lp.tmp(imul(count, len(grp)), "summary_count"))
+    buf_for_type[t] = (buf, len(grp))
+  slot_cursor: dict = {}
+  for f in fields:
+    t = f.result.type.strong
+    buf, gsize = buf_for_type[t]
+    slot = slot_cursor.get(t, 0)
+    slot_cursor[t] = slot + 1
+    field_slots.append((buf, gsize, slot))
+  owner.owned.extend(states)
+  if not seeded:
+    prefix.append(If(cmp("gt", nq, ZERO), [*checks, Check(cmp("gt", nr, ZERO), fold.empty)], []))
+  elif checks:
+    prefix.append(If(cmp("gt", nq, ZERO), list(checks), []))
+  prefix.extend(ir.Alloc(buf, cnt) for buf, cnt in zip(states, state_counts))
+
+  q0, j0 = Var("query_base", I), Var("ref_base", I)
+  height, width = Var("query_count", I), Var("ref_count", I)
+  r, j = Var("r", I), Var("j", I)
+  q, ref = iadd(q0, r), iadd(j0, j)
+  tile_scope = Scope("loop")
+  tile_scope.owned.append(scores)
+  plan.after.append(Store(scores, iadd(imul(imod(row, bm), bn), imod(col, bn)), program.value))
+  score_copy = Cloner({row.uid: q, col.uid: ref}, home=tile_scope)
+  score_body = score_copy.block(point.body)
+  score_body.append(Store(scores, iadd(imul(r, bn), j), score_copy.expr(program.value)))
+  score_map = IndexMap((height, width), (r, j), score_body, Scope("loop"), parallel=False)
+
+  row_copy = Cloner({row.uid: q, col.uid: ref}, home=tile_scope)
+  row_body = row_copy.block(row_defs)
+  lift, local = program.tile_fold(fold, row_copy, Load(scores, iadd(imul(r, bn), j)))
+  local.init = None
+  local.empty = None
+  for cy in local.carries:
+    cy.init = None
+  row_body.append(IndexReduce((width,), (j,), lift, [local], Scope("loop"), tile_scope))
+  dest = iadd(imul(q, blocks), idiv(j0, bn))
+  for (buf, gsize, slot), f in zip(field_slots, (local, *local.carries)):
+    idx_e = dest if gsize == 1 else iadd(imul(dest, gsize), slot)
+    row_body.append(Store(buf, idx_e, f.result))
+  partial_rows = IndexMap((height,), (r,), row_body, Scope("loop"), parallel=False)
+  plan.row_fold = ir.TileRowFold(scores, (q0, j0), width, partial_rows, cfg)
+  tile = IndexTile(
+    shape,
+    (Const(bm, I), Const(bn, I)),
+    (q0, j0),
+    (height, width),
+    [],
+    [ir.Alloc(scores, Const(bm * bn, I)), score_map, partial_rows],
+    tile_scope,
+    level="shared",
+    loc=rows.loc,
+    shared_tile=plan,
+  )
+
+  tile_id = Var("ref_tile", I)
+  merge_copy = Cloner(home=rows.scope)
+  merge_body = merge_copy.block(row_defs)
+  final = merge_copy.fold(fold)
+  at = iadd(imul(row, blocks), tile_id)
+  for f, (buf, gsize, slot) in zip((final, *final.carries), field_slots):
+    idx_e = at if gsize == 1 else iadd(imul(at, gsize), slot)
+    f.value = Load(buf, idx_e)
+  final.empty = None
+  merge_body.append(IndexReduce((blocks,), (tile_id,), [], [final], Scope("loop"), rows.scope))
+  merge_body.extend(merge_copy.block(outputs))
+  merge = IndexMap((nq,), (row,), merge_body, rows.scope, loc=rows.loc)
+  return [*prefix, tile, merge, *(ir.Release(buf) for buf in states)]
+
+
+def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = False, ctx=None) -> None:
+  """Rewrite pairwise query-vs-reference associative folds into rectangular tiled CPU or GPU schedules."""
+  if not (options.tiling and options.fusion):
+    return
+  info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  changed = False
+
+  def visit(block, owner):
+    nonlocal changed
+    out = []
+    for s in block:
+      match = _match_pairwise_fold(s, info, only_uncarried=only_uncarried) if isinstance(s, IndexMap) else None
+      if match is not None:
+        if not options.target.is_gpu:
+          out.append(_tile_pairwise_cpu(s, *match))
+          changed = True
+          continue
+        tiles = _tile_pairwise_gpu(s, *match, owner, options.target)
+        if tiles is not None:
+          out.extend(tiles)
+          changed = True
+          continue
+      for child in ir.sub_blocks(s):
+        visit(child, getattr(s, "scope", owner))
+      out.append(s)
+    block[:] = out
+
+  visit(fn.body, fn.scope)
+  if changed and ctx is not None:
+    ctx.notify_block_changed()
+
+  if only_uncarried:
+    return
+
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  unrolled = False
+
+  def unroll_untiled(block, f):
+    nonlocal unrolled
+    local = f.fork()
+    for s in block:
+      local.record_stmt(s)
+      if isinstance(s, IndexReduce) and any(fld.carries for fld in s.folds):
+        if normalize.unroll_small_nested_reduce(s, local, allow_carried=True):
+          unrolled = True
+      for child in ir.sub_blocks(s):
+        unroll_untiled(child, local)
+
+  unroll_untiled(fn.body, facts)
+  if unrolled and ctx is not None:
+    ctx.notify_block_changed()
+
+
 def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
   """Fuse contraction + rescaled-monoid chains into 1-pass SRAM-tiled
   :class:`~parakeet.syntax.ir.IndexTile` operators (Laws 1 & 5)."""
@@ -7611,9 +8448,7 @@ def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
   # Third sweep: tile already-fused nested pairwise folds without carries
   # (e.g. pairwise logaddexp or scalar sum_j exp(-||x-y||^2)) that pipeline's
   # carry-only gate would otherwise skip.
-  from . import pairwise_fold
-
-  pairwise_fold.tile_pairwise_folds(fn, options, only_uncarried=True, ctx=ctx)
+  tile_pairwise_folds(fn, options, only_uncarried=True, ctx=ctx)
 
 
-__all__ = ["fuse_monoidal_tiles"]
+__all__ = ["COLUMNS", "ROWS", "fuse_monoidal_tiles", "tile_pairwise_folds"]

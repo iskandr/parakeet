@@ -142,6 +142,49 @@ def _emit_stage_load_2d(
   lines.append(f"{pad}}}")
 
 
+def _prepare_kernel_args(
+  free: list[Var],
+  target: str,
+  em: CFamilyEmitter,
+  max_buffers: int | None,
+) -> tuple[list[Var], list[Var]]:
+  """Split ``free`` into ``(scalars, bufs)``, validate backend buffer limits and types,
+  and sort Metal struct scalars by descending alignment."""
+  is_cuda = target == "cuda"
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  if max_buffers is not None and len(bufs) > max_buffers:
+    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
+  for v in free:
+    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  if not is_cuda:
+    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  return scalars, bufs
+
+
+def _emit_inline_stage_args(
+  em: CFamilyEmitter,
+  st: TileStage,
+  arg_exprs: tuple[str, ...],
+  target_var: str,
+  ct: str,
+  lines: list[str],
+  pad: str,
+  *,
+  declare_target: bool = True,
+) -> None:
+  """Evaluate an N-argument ``TileStage`` inline at ``arg_exprs`` into ``target_var``."""
+  if declare_target:
+    lines.append(f"{pad}{ct} {target_var};")
+  lines.append(f"{pad}{{")
+  for idx_v, arg_e in zip(st.index, arg_exprs, strict=True):
+    lines.append(f"{pad}  const {em.ctype(idx_v.type)} {idx_v.name} = ({em.ctype(idx_v.type)})({arg_e});")
+  _emit_decl_locals(em, st.body, {v.uid for v in st.index}, lines, pad + "  ")
+  em.block(st.body, lines, (len(pad) + 2) // 2)
+  lines.append(f"{pad}  {target_var} = ({ct})({em.expr(st.value)});")
+  lines.append(f"{pad}}}")
+
+
 def _emit_inline_stage_2d(
   em: CFamilyEmitter,
   st: TileStage,
@@ -154,14 +197,7 @@ def _emit_inline_stage_2d(
   pad: str,
 ) -> None:
   """Evaluate 2D ``TileStage`` ``st`` inline at ``(r_expr, c_expr)`` into ``target_var``."""
-  lines.append(f"{pad}{ct} {target_var};")
-  lines.append(f"{pad}{{")
-  lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r_expr};")
-  lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c_expr};")
-  _emit_decl_locals(em, st.body, {st.index[0].uid, st.index[1].uid}, lines, pad + "  ")
-  em.block(st.body, lines, (len(pad) + 2) // 2)
-  lines.append(f"{pad}  {target_var} = ({ct})({em.expr(st.value)});")
-  lines.append(f"{pad}}}")
+  _emit_inline_stage_args(em, st, (r_expr, c_expr), target_var, ct, lines, pad)
 
 
 def _emit_header(
@@ -257,6 +293,8 @@ def _emit_atomic_add(is_cuda: bool, ptr_expr: str, val_expr: str, elt: ScalarTyp
 def _lit(val: float, elt: ScalarType, is_cuda: bool) -> str:
   if val == float("-inf"):
     return "(-INFINITY)" if not is_cuda else ("(-1e38f)" if elt.name == "float32" else "(-1e300)")
+  if val == float("inf"):
+    return "(INFINITY)" if not is_cuda else ("(1e38f)" if elt.name == "float32" else "(1e300)")
   s = repr(float(val))
   return s + "f" if (elt.name == "float32" and is_cuda) else s
 
@@ -270,133 +308,65 @@ def _log_fn(elt: ScalarType, is_cuda: bool) -> str:
 
 
 def _max_fn(elt: ScalarType, is_cuda: bool) -> str:
-  return "fmaxf" if (elt.name == "float32" and is_cuda) else ("fmax" if is_cuda else "fmax")
+  return "fmaxf" if (elt.name == "float32" and is_cuda) else "fmax"
 
 
-def _generate_flash_monoid(
+def _min_fn(elt: ScalarType, is_cuda: bool) -> str:
+  return "fminf" if (elt.name == "float32" and is_cuda) else "fmin"
+
+
+def _make_monoidal_kernel_plan(
   loop: ParLoop,
-  plan: MonoidalTilePlan,
-  free: list[Var],
-  target: str,
+  lines: list[str],
+  scalars: list[Var],
+  bufs: list[Var],
   em: CFamilyEmitter,
-  prelude: str,
-  max_buffers: int | None,
+  out_bufs: dict[str, Var],
+  batch_shape: tuple[ir.Expr, ...],
+  row_dim: ir.Expr,
+  bm: int = MONOID_BM,
+  bk: int = MONOID_BK,
+  threads: int = MONOID_THREADS,
+  extra_tiled: dict | None = None,
 ) -> KernelPlan:
-  """Generate 1-pass SRAM-tiled FlashAttention / pairwise kernel smoothing GPU kernel."""
-  is_cuda = target == "cuda"
-  elt = plan.elt
-  ct = em.ctype(elt)
-  zero_lit = _lit(0.0, elt, is_cuda)
-  neg_inf = _lit(float("-inf"), elt, is_cuda)
-  expf = _exp_fn(elt, is_cuda)
-  logf = _log_fn(elt, is_cuda)
-  fmax = _max_fn(elt, is_cuda)
-
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
-
-  lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs)
-  lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
-  lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
-  lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
-  assert plan.d_dim is not None
-  lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
-  _emit_batch_unravel(em, plan, "parakeet_M", MONOID_BM, idx_t, lines)
-  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {MONOID_BM};")
-  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
-  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
-  if plan.score_scale is not None:
-    lines.append(f"  const {ct} parakeet_scale = ({ct})({em.expr(plan.score_scale)});")
-  has_ipa = (
-    "xq" in plan.stages and "xk" in plan.stages and "ipa_gamma" in plan.aux_exprs and "ipa_c_dim" in plan.aux_exprs
+  """Package generated GPU source and grid metadata into a :class:`KernelPlan`."""
+  written = {b.uid for b in out_bufs.values()}
+  grid_shape = [*batch_shape, row_dim, ir.Const(1, ops.I)]
+  shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
+  tiled_meta: dict = {
+    "bm": bm,
+    "bn": 1,
+    "bk": bk,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": shape_meta,
+  }
+  if extra_tiled:
+    tiled_meta.update(extra_tiled)
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": tiled_meta},
   )
-  if has_ipa:
-    lines.append(f"  const {ct} parakeet_ipa_gamma = ({ct})({em.expr(plan.aux_exprs['ipa_gamma'])});")
-    lines.append(f"  const {idx_t} parakeet_C = ({idx_t})({em.expr(plan.aux_exprs['ipa_c_dim'])});")
-  has_bias = "bias" in plan.stages
-  if plan.mask_fill is not None:
-    lines.append(f"  const {ct} parakeet_mfill = ({ct})({em.expr(plan.mask_fill)});")
 
-  # Shared memory tiles: sh_q[32x65] (hoisted once when K<=64!), sh_b[32x65], sh_s[32x33]
-  s_pad = MONOID_BN + 1
-  k_pad = MONOID_BK + 1
-  q_fast_pad = 65
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_a[{MONOID_BM * q_fast_pad}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_b[{MONOID_BN * q_fast_pad}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_s[{MONOID_BM * s_pad}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_m[{MONOID_BM}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_l[{MONOID_BM}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_alpha[{MONOID_BM}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_red[{MONOID_BM * 4}];")
-  has_mask_buf = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None
-  has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
-  if has_mask_buf:
-    lines.append(f"  {sh_qual} unsigned char parakeet_sh_mask[{MONOID_BM * MONOID_BN}];")
-    lines.append(f"  {sh_qual} int parakeet_any_mask;")
-    lines.append(f"  {sh_qual} int parakeet_row_valid[{MONOID_BM}];")
-    lines.append(f"  {sh_qual} int parakeet_all_valid;")
-    lines.append("  if (parakeet_tid < 32) parakeet_row_valid[parakeet_tid] = 0;")
-    lines.append("  if (parakeet_tid == 0) parakeet_all_valid = 0;")
 
-  # Initialize per-row monoid state (m = -inf, l = 0) and O output buffer to 0
-  o_buf = plan.out_bufs["o"]
-  lines.append("  if (parakeet_t == 0) {")
-  lines.append(f"    parakeet_sh_m[parakeet_r] = {neg_inf};")
-  lines.append(f"    parakeet_sh_l[parakeet_r] = {zero_lit};")
-  lines.append("  }")
-  lines.append(f"  {ct} parakeet_o_reg[{MAX_REG_D // 4}];")
-  lines.append(
-    f"  for (int parakeet_u = 0; parakeet_u < {MAX_REG_D // 4}; ++parakeet_u) parakeet_o_reg[parakeet_u] = {zero_lit};"
-  )
-  lines.append("  if (parakeet_gi < parakeet_M && parakeet_D > 128) {")
-  lines.append(f"    for ({idx_t} parakeet_d = parakeet_t + {MAX_REG_D}; parakeet_d < parakeet_D; parakeet_d += 4) {{")
-  lines.append(f"      {em.data(o_buf)}[parakeet_row_flat * parakeet_D + parakeet_d] = {zero_lit};")
-  lines.append("    }")
-  lines.append("  }")
-  # Hoist Q_tile[32 x K] ONCE into parakeet_sh_a when K <= 64 (eliminates re-reading Q on every KV tile!)
-  lines.append("  const bool parakeet_q_hoisted = (parakeet_K <= 64);")
-  lines.append("  if (parakeet_q_hoisted) {")
-  _emit_stage_load_2d(
-    em,
-    plan.stages["q"],
-    "parakeet_sh_a",
-    MONOID_BM,
-    64,
-    q_fast_pad,
-    "parakeet_i0",
-    "0",
-    "parakeet_M",
-    "parakeet_K",
-    ct,
-    idx_t,
-    lines,
-    "    ",
-    zero_lit,
-  )
-  lines.append("  }")
-  lines.append(f"  {barrier}")
-
-  # Main outer loop over KV tiles j0 in [parakeet_j_start, parakeet_j_end) (supports FlashDecoding Split-K!)
-  if "j_start" in plan.aux_exprs and "j_end" in plan.aux_exprs:
-    lines.append(f"  const {idx_t} parakeet_j_start = ({idx_t})({em.expr(plan.aux_exprs['j_start'])});")
-    lines.append(f"  const {idx_t} parakeet_j_end = ({idx_t})({em.expr(plan.aux_exprs['j_end'])});")
-  else:
-    lines.append(f"  const {idx_t} parakeet_j_start = 0;")
-    lines.append(f"  const {idx_t} parakeet_j_end = parakeet_N;")
-  is_neg_inf_fill = isinstance(plan.mask_fill, ir.Const) and float(plan.mask_fill.value) == float("-inf")
-  skip_eps = _lit(105.0 if elt.bits <= 32 else 750.0, elt, is_cuda)
-
-  lines.append(
-    f"  for ({idx_t} parakeet_j0 = parakeet_j_start; parakeet_j0 < parakeet_j_end; parakeet_j0 += {MONOID_BN}) {{"
-  )
-  # Law 5 symbolic tile skip: only skip when all-false tile contributes the exact reduction identity
-  # (mask_fill == -inf, or every active row already has l > 0 and m > mask_fill + skip_eps so exp(fill - m) == 0).
+def _emit_law5_tile_guards(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  idx_t: str,
+  zero_lit: str,
+  skip_eps: str,
+  is_neg_inf_fill: bool,
+  has_mask_buf: bool,
+  barrier: str,
+  lines: list[str],
+) -> None:
+  """Emit Law 5 symbolic tile-interval guards and boolean-mask ballot tile skips."""
   if plan.tile_false_guard is not None and plan.tile_origin_vars is not None:
     i0_v, j0_v = plan.tile_origin_vars
     lines.append(f"    const {idx_t} {i0_v.name} = parakeet_i0;")
@@ -422,7 +392,6 @@ def _generate_flash_monoid(
   else:
     lines.append("    const bool parakeet_tile_all_true = false;")
 
-  # Law 5 boolean-mask ballot skip (gated on the same reduction-identity condition!)
   if has_mask_buf:
     assert plan.mask_index_vars is not None and plan.mask_buf is not None and plan.mask_index is not None
     mi_v, mj_v = plan.mask_index_vars
@@ -431,8 +400,8 @@ def _generate_flash_monoid(
     lines.append(
       f"    for ({idx_t} parakeet_ml = parakeet_tid; parakeet_ml < {MONOID_BM * MONOID_BN}; parakeet_ml += {MONOID_THREADS}) {{"
     )
-    lines.append("      const " + idx_t + " parakeet_mr = parakeet_ml >> 5;")
-    lines.append("      const " + idx_t + " parakeet_mc = parakeet_ml & 31;")
+    lines.append(f"      const {idx_t} parakeet_mr = parakeet_ml >> 5;")
+    lines.append(f"      const {idx_t} parakeet_mc = parakeet_ml & 31;")
     lines.append(f"      const {idx_t} {mi_v.name} = parakeet_i0 + parakeet_mr;")
     lines.append(f"      const {idx_t} {mj_v.name} = parakeet_j0 + parakeet_mc;")
     lines.append("      unsigned char parakeet_mv = 0;")
@@ -465,51 +434,148 @@ def _generate_flash_monoid(
     lines.append("      parakeet_all_valid = parakeet_av;")
     lines.append("    }")
 
-  # Compute S_tile[32][32] = Q_tile @ K_tile^T (fast hoisted-Q path for K<=64, chunked BK=32 for arbitrary K)
-  lines.append(f"    {ct} parakeet_s_acc[8];")
-  lines.append(f"    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) parakeet_s_acc[parakeet_c] = {zero_lit};")
-  lines.append("    if (parakeet_q_hoisted) {")
-  _emit_stage_load_2d(
-    em,
-    plan.stages["k"],
-    "parakeet_sh_b",
-    MONOID_BN,
-    64,
-    q_fast_pad,
-    "parakeet_j0",
-    "0",
-    "parakeet_j_end",
-    "parakeet_K",
-    ct,
-    idx_t,
-    lines,
-    "      ",
-    zero_lit,
-  )
-  lines.append(f"      {barrier}")
-  lines.append("      #pragma unroll")
-  lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("        const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append(f"        {ct} parakeet_dot = {zero_lit};")
-  lines.append("        for (" + idx_t + " parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {")
+
+def _emit_score_inner_step(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  stride: int,
+  k_global_expr: str,
+  ct: str,
+  fmax: str,
+  fmin: str,
+  lines: list[str],
+  pad: str,
+) -> None:
+  """Emit one K-step accumulation into ``parakeet_dot`` from ``parakeet_sh_a`` and ``parakeet_sh_b``."""
   if plan.score_op == "sqdist":
     lines.append(
-      f"          {ct} parakeet_df = parakeet_sh_a[parakeet_r * {q_fast_pad} + parakeet_kk] - parakeet_sh_b[parakeet_jc * {q_fast_pad} + parakeet_kk];"
+      f"{pad}{ct} parakeet_df = parakeet_sh_a[parakeet_r * {stride} + parakeet_kk] - parakeet_sh_b[parakeet_jc * {stride} + parakeet_kk];"
     )
-    lines.append("          parakeet_dot += parakeet_df * parakeet_df;")
-  else:
+    lines.append(f"{pad}parakeet_dot += parakeet_df * parakeet_df;")
+  elif plan.score_op == "dot":
     lines.append(
-      f"          parakeet_dot += parakeet_sh_a[parakeet_r * {q_fast_pad} + parakeet_kk] * parakeet_sh_b[parakeet_jc * {q_fast_pad} + parakeet_kk];"
+      f"{pad}parakeet_dot += parakeet_sh_a[parakeet_r * {stride} + parakeet_kk] * parakeet_sh_b[parakeet_jc * {stride} + parakeet_kk];"
     )
-  lines.append("        }")
-  lines.append("        parakeet_s_acc[parakeet_c] = parakeet_dot;")
-  lines.append("      }")
-  lines.append(f"      {barrier}")
-  lines.append("    } else {")
-  lines.append(f"      for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {MONOID_BK}) {{")
+  else:
+    elem_st = plan.stages["score_elem"]
+    _emit_inline_stage_args(
+      em,
+      elem_st,
+      (
+        f"parakeet_sh_a[parakeet_r * {stride} + parakeet_kk]",
+        f"parakeet_sh_b[parakeet_jc * {stride} + parakeet_kk]",
+        k_global_expr,
+      ),
+      "parakeet_ev",
+      ct,
+      lines,
+      pad,
+    )
+    op_c = plan.aux_exprs.get("score_reduce_op")
+    op_code = int(op_c.value) if isinstance(op_c, ir.Const) else 0
+    if op_code == 1:
+      lines.append(f"{pad}parakeet_dot = {fmax}(parakeet_dot, parakeet_ev);")
+    elif op_code == 2:
+      lines.append(f"{pad}parakeet_dot = {fmin}(parakeet_dot, parakeet_ev);")
+    elif op_code == 3:
+      lines.append(f"{pad}parakeet_dot *= parakeet_ev;")
+    else:
+      lines.append(f"{pad}parakeet_dot += parakeet_ev;")
+
+
+def _emit_score_tile_eval(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  q_key: str,
+  k_key: str,
+  j_lim: str,
+  ct: str,
+  idx_t: str,
+  zero_lit: str,
+  fmax: str,
+  fmin: str,
+  barrier: str,
+  k_pad: int,
+  q_fast_pad: int,
+  has_hoisted_q: bool,
+  lines: list[str],
+) -> None:
+  """Compute the ``32 x 32`` tile scores into each thread's 8-element ``parakeet_s_acc`` array.
+
+  Supports:
+  * Factored SMEM-tiled contractions (``"dot"``, ``"sqdist"``, and general
+    ``"score_elem"`` with ``add``/``max``/``min``/``mul`` feature reductions).
+  * Arbitrary unfactored pairwise score stages (``stages["score"]``).
+  """
+  init_e = plan.aux_exprs.get("score_reduce_init")
+  acc_init = f"({ct})({em.expr(init_e)})" if init_e is not None else zero_lit
+  lines.append(f"    {ct} parakeet_s_acc[8];")
+  if "score" in plan.stages and q_key not in plan.stages:
+    # General unfactored pairwise score stage evaluated inline per (gi, gj)
+    score_st = plan.stages["score"]
+    lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
+    lines.append(f"      const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+    lines.append(f"      const {idx_t} parakeet_gj = parakeet_j0 + parakeet_jc;")
+    lines.append(f"      {ct} parakeet_sv_in = {zero_lit};")
+    lines.append(f"      if (parakeet_gi < parakeet_M && parakeet_gj < {j_lim}) {{")
+    _emit_inline_stage_args(
+      em, score_st, ("parakeet_gi", "parakeet_gj"), "parakeet_sv_in", ct, lines, "        ", declare_target=False
+    )
+    lines.append("      }")
+    lines.append("      parakeet_s_acc[parakeet_c] = parakeet_sv_in;")
+    lines.append("    }")
+    return
+
+  guard_general = plan.score_op == "general"
+  lines.append(f"    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) parakeet_s_acc[parakeet_c] = {acc_init};")
+  if has_hoisted_q:
+    lines.append("    if (parakeet_q_hoisted) {")
+    _emit_stage_load_2d(
+      em,
+      plan.stages[k_key],
+      "parakeet_sh_b",
+      MONOID_BN,
+      64,
+      q_fast_pad,
+      "parakeet_j0",
+      "0",
+      j_lim,
+      "parakeet_K",
+      ct,
+      idx_t,
+      lines,
+      "      ",
+      zero_lit,
+    )
+    lines.append(f"      {barrier}")
+    lines.append("      #pragma unroll")
+    lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
+    lines.append(f"        const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+    if guard_general:
+      lines.append(f"        if (parakeet_gi < parakeet_M && (parakeet_j0 + parakeet_jc) < {j_lim}) {{")
+      lines.append(f"          {ct} parakeet_dot = {acc_init};")
+      lines.append(f"          for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
+      _emit_score_inner_step(em, plan, q_fast_pad, "parakeet_kk", ct, fmax, fmin, lines, "            ")
+      lines.append("          }")
+      lines.append("          parakeet_s_acc[parakeet_c] = parakeet_dot;")
+      lines.append("        }")
+    else:
+      lines.append(f"        {ct} parakeet_dot = {acc_init};")
+      lines.append(f"        for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
+      _emit_score_inner_step(em, plan, q_fast_pad, "parakeet_kk", ct, fmax, fmin, lines, "          ")
+      lines.append("        }")
+      lines.append("        parakeet_s_acc[parakeet_c] = parakeet_dot;")
+    lines.append("      }")
+    lines.append(f"      {barrier}")
+    lines.append("    } else {")
+    pad_k = "      "
+  else:
+    pad_k = "    "
+
+  lines.append(f"{pad_k}for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {MONOID_BK}) {{")
   _emit_stage_load_2d(
     em,
-    plan.stages["q"],
+    plan.stages[q_key],
     "parakeet_sh_a",
     MONOID_BM,
     MONOID_BK,
@@ -521,133 +587,372 @@ def _generate_flash_monoid(
     ct,
     idx_t,
     lines,
-    "        ",
+    pad_k + "  ",
     zero_lit,
   )
   _emit_stage_load_2d(
     em,
-    plan.stages["k"],
+    plan.stages[k_key],
     "parakeet_sh_b",
     MONOID_BN,
     MONOID_BK,
     k_pad,
     "parakeet_j0",
     "parakeet_k0",
-    "parakeet_j_end",
+    j_lim,
     "parakeet_K",
     ct,
     idx_t,
     lines,
-    "        ",
+    pad_k + "  ",
     zero_lit,
   )
-  lines.append(f"        {barrier}")
+  lines.append(f"{pad_k}  {barrier}")
   lines.append(
-    f"        const {idx_t} parakeet_klen = parakeet_K - parakeet_k0 < {MONOID_BK} ? parakeet_K - parakeet_k0 : {MONOID_BK};"
+    f"{pad_k}  const {idx_t} parakeet_klen = parakeet_K - parakeet_k0 < {MONOID_BK} ? parakeet_K - parakeet_k0 : {MONOID_BK};"
   )
-  lines.append("        for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("          const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append(f"          {ct} parakeet_dot = parakeet_s_acc[parakeet_c];")
-  lines.append(f"          for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_klen; ++parakeet_kk) {{")
-  if plan.score_op == "sqdist":
-    lines.append(
-      f"            {ct} parakeet_df = parakeet_sh_a[parakeet_r * {k_pad} + parakeet_kk] - parakeet_sh_b[parakeet_jc * {k_pad} + parakeet_kk];"
-    )
-    lines.append("            parakeet_dot += parakeet_df * parakeet_df;")
+  lines.append(f"{pad_k}  for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {{")
+  lines.append(f"{pad_k}    const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+  if guard_general:
+    lines.append(f"{pad_k}    if (parakeet_gi < parakeet_M && (parakeet_j0 + parakeet_jc) < {j_lim}) {{")
+    lines.append(f"{pad_k}      {ct} parakeet_dot = parakeet_s_acc[parakeet_c];")
+    lines.append(f"{pad_k}      for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_klen; ++parakeet_kk) {{")
+    _emit_score_inner_step(em, plan, k_pad, "parakeet_k0 + parakeet_kk", ct, fmax, fmin, lines, pad_k + "        ")
+    lines.append(f"{pad_k}      }}")
+    lines.append(f"{pad_k}      parakeet_s_acc[parakeet_c] = parakeet_dot;")
+    lines.append(f"{pad_k}    }}")
   else:
-    lines.append(
-      f"            parakeet_dot += parakeet_sh_a[parakeet_r * {k_pad} + parakeet_kk] * parakeet_sh_b[parakeet_jc * {k_pad} + parakeet_kk];"
-    )
-  lines.append("          }")
-  lines.append("          parakeet_s_acc[parakeet_c] = parakeet_dot;")
-  lines.append("        }")
-  lines.append(f"        {barrier}")
-  lines.append("      }")
-  lines.append("    }")
+    lines.append(f"{pad_k}    {ct} parakeet_dot = parakeet_s_acc[parakeet_c];")
+    lines.append(f"{pad_k}    for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_klen; ++parakeet_kk) {{")
+    _emit_score_inner_step(em, plan, k_pad, "parakeet_k0 + parakeet_kk", ct, fmax, fmin, lines, pad_k + "      ")
+    lines.append(f"{pad_k}    }}")
+    lines.append(f"{pad_k}    parakeet_s_acc[parakeet_c] = parakeet_dot;")
+  lines.append(f"{pad_k}  }}")
+  lines.append(f"{pad_k}  {barrier}")
+  lines.append(f"{pad_k}}}")
+  if has_hoisted_q:
+    lines.append("    }")
 
-  # Apply scale + mask and compute local row max across this thread's 8 columns
-  lines.append(f"    {ct} parakeet_lmax = {neg_inf};")
-  lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("      const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append("      const " + idx_t + " parakeet_gj = parakeet_j0 + parakeet_jc;")
-  lines.append(f"      {ct} parakeet_sv = {neg_inf};")
-  lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_j_end) {")
-  lines.append("        parakeet_sv = parakeet_s_acc[parakeet_c];")
+
+def _emit_score_post_and_mask(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  ct: str,
+  idx_t: str,
+  zero_lit: str,
+  has_ipa: bool,
+  has_bias: bool,
+  has_mask_buf: bool,
+  has_mask_cond: bool,
+  lines: list[str],
+  pad: str,
+) -> None:
+  """Apply ``score_scale``, ``score_post``, IPA 3D distance bias, additive ``bias``, and masks to ``parakeet_sv``."""
   if plan.score_scale is not None:
-    lines.append("        parakeet_sv *= parakeet_scale;")
+    lines.append(f"{pad}parakeet_sv *= parakeet_scale;")
+  if "score_post" in plan.stages:
+    _emit_inline_stage_args(
+      em,
+      plan.stages["score_post"],
+      ("parakeet_sv", "parakeet_gi", "parakeet_gj"),
+      "parakeet_sv",
+      ct,
+      lines,
+      pad,
+      declare_target=False,
+    )
   if has_ipa:
-    lines.append(f"        {ct} parakeet_sq = {zero_lit};")
-    lines.append(f"        for ({idx_t} parakeet_cc = 0; parakeet_cc < parakeet_C; ++parakeet_cc) {{")
+    lines.append(f"{pad}{ct} parakeet_sq = {zero_lit};")
+    lines.append(f"{pad}for ({idx_t} parakeet_cc = 0; parakeet_cc < parakeet_C; ++parakeet_cc) {{")
     _emit_inline_stage_2d(
-      em, plan.stages["xq"], "parakeet_gi", "parakeet_cc", "parakeet_xqv", ct, idx_t, lines, "          "
+      em, plan.stages["xq"], "parakeet_gi", "parakeet_cc", "parakeet_xqv", ct, idx_t, lines, pad + "  "
     )
     _emit_inline_stage_2d(
-      em, plan.stages["xk"], "parakeet_gj", "parakeet_cc", "parakeet_xkv", ct, idx_t, lines, "          "
+      em, plan.stages["xk"], "parakeet_gj", "parakeet_cc", "parakeet_xkv", ct, idx_t, lines, pad + "  "
     )
-    lines.append(f"          const {ct} parakeet_df = parakeet_xqv - parakeet_xkv;")
-    lines.append("          parakeet_sq += parakeet_df * parakeet_df;")
-    lines.append("        }")
-    lines.append("        parakeet_sv -= parakeet_ipa_gamma * parakeet_sq;")
+    lines.append(f"{pad}  const {ct} parakeet_df = parakeet_xqv - parakeet_xkv;")
+    lines.append(f"{pad}  parakeet_sq += parakeet_df * parakeet_df;")
+    lines.append(f"{pad}}}")
+    lines.append(f"{pad}parakeet_sv -= parakeet_ipa_gamma * parakeet_sq;")
   if has_bias:
-    _emit_inline_stage_2d(
-      em, plan.stages["bias"], "parakeet_gi", "parakeet_gj", "parakeet_bv", ct, idx_t, lines, "        "
-    )
-    lines.append("        parakeet_sv += parakeet_bv;")
+    _emit_inline_stage_2d(em, plan.stages["bias"], "parakeet_gi", "parakeet_gj", "parakeet_bv", ct, idx_t, lines, pad)
+    lines.append(f"{pad}parakeet_sv += parakeet_bv;")
   if has_mask_buf:
-    lines.append("        if (!parakeet_sh_mask[parakeet_r * 32 + parakeet_jc]) parakeet_sv = parakeet_mfill;")
+    lines.append(f"{pad}if (!parakeet_sh_mask[parakeet_r * 32 + parakeet_jc]) parakeet_sv = parakeet_mfill;")
   elif has_mask_cond:
     assert plan.mask_index_vars is not None and plan.mask_cond is not None
     mi_v, mj_v = plan.mask_index_vars
-    lines.append("        if (!parakeet_tile_all_true) {")
-    lines.append(f"          const {idx_t} {mi_v.name} = parakeet_gi;")
-    lines.append(f"          const {idx_t} {mj_v.name} = parakeet_gj;")
-    lines.append(f"          if (!({em.expr(plan.mask_cond)})) parakeet_sv = parakeet_mfill;")
-    lines.append("        }")
-  lines.append(f"        parakeet_lmax = {fmax}(parakeet_lmax, parakeet_sv);")
-  lines.append("      }")
-  lines.append(f"      parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] = parakeet_sv;")
-  lines.append("    }")
+    lines.append(f"{pad}if (!parakeet_tile_all_true) {{")
+    lines.append(f"{pad}  const {idx_t} {mi_v.name} = parakeet_gi;")
+    lines.append(f"{pad}  const {idx_t} {mj_v.name} = parakeet_gj;")
+    lines.append(f"{pad}  if (!({em.expr(plan.mask_cond)})) parakeet_sv = parakeet_mfill;")
+    lines.append(f"{pad}}}")
+
+
+def _emit_online_row_monoid_update(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  ct: str,
+  idx_t: str,
+  zero_lit: str,
+  expf: str,
+  fmax: str,
+  s_pad: int,
+  j_start_expr: str,
+  j_lim: str,
+  barrier: str,
+  lines: list[str],
+  *,
+  store_p_to_sh_s: bool,
+  emit_alpha: bool,
+) -> None:
+  """Reduce the 4-lane/row local max into ``parakeet_sh_m``, update ``parakeet_sh_l``
+  (optionally weighted via ``stages["weight"]``), and optionally materialize ``P_tile``
+  and ``parakeet_sh_alpha`` for ``O = alpha * O + P_tile @ V_tile``."""
   lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lmax;")
   lines.append(f"    {barrier}")
-
-  # Reduce row max across 4 threads -> compute m_new and alpha
   lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
   lines.append(
     f"      {ct} parakeet_tm = {fmax}({fmax}(parakeet_sh_red[parakeet_r*4], parakeet_sh_red[parakeet_r*4+1]), {fmax}(parakeet_sh_red[parakeet_r*4+2], parakeet_sh_red[parakeet_r*4+3]));"
   )
-  lines.append("      if (parakeet_j0 == parakeet_j_start) {")
+  lines.append(f"      if (parakeet_j0 == {j_start_expr}) {{")
   lines.append("        parakeet_sh_m[parakeet_r] = parakeet_tm;")
-  lines.append(f"        parakeet_sh_alpha[parakeet_r] = {zero_lit};")
+  if emit_alpha:
+    lines.append(f"        parakeet_sh_alpha[parakeet_r] = {zero_lit};")
   lines.append("      } else {")
   lines.append(f"        {ct} parakeet_mold = parakeet_sh_m[parakeet_r];")
   lines.append(f"        {ct} parakeet_mnew = {fmax}(parakeet_mold, parakeet_tm);")
   lines.append("        parakeet_sh_m[parakeet_r] = parakeet_mnew;")
-  lines.append(f"        parakeet_sh_alpha[parakeet_r] = {expf}(parakeet_mold - parakeet_mnew);")
+  if emit_alpha:
+    lines.append(f"        parakeet_sh_alpha[parakeet_r] = {expf}(parakeet_mold - parakeet_mnew);")
+  else:
+    lines.append(f"        parakeet_sh_l[parakeet_r] *= {expf}(parakeet_mold - parakeet_mnew);")
   lines.append("      }")
   lines.append("    }")
   lines.append(f"    {barrier}")
 
-  # Compute P_tile = exp(S_tile - m_new) and row sum
   lines.append(f"    const {ct} parakeet_mcur = parakeet_sh_m[parakeet_r];")
-  lines.append(f"    const {ct} parakeet_al = parakeet_sh_alpha[parakeet_r];")
+  if emit_alpha:
+    lines.append(f"    const {ct} parakeet_al = parakeet_sh_alpha[parakeet_r];")
   lines.append(f"    {ct} parakeet_lsum = {zero_lit};")
+  has_weight = "weight" in plan.stages
   lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("      const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append("      const " + idx_t + " parakeet_gj = parakeet_j0 + parakeet_jc;")
-  lines.append(f"      {ct} parakeet_pv = {zero_lit};")
-  lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_j_end) {")
-  lines.append(f"        parakeet_pv = {expf}(parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] - parakeet_mcur);")
-  lines.append("        parakeet_lsum += parakeet_pv;")
+  lines.append(f"      const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+  lines.append(f"      const {idx_t} parakeet_gj = parakeet_j0 + parakeet_jc;")
+  if store_p_to_sh_s:
+    lines.append(f"      {ct} parakeet_pv = {zero_lit};")
+  lines.append(f"      if (parakeet_gi < parakeet_M && parakeet_gj < {j_lim}) {{")
+  exp_expr = f"{expf}(parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] - parakeet_mcur)"
+  if has_weight:
+    _emit_inline_stage_2d(
+      em, plan.stages["weight"], "parakeet_gi", "parakeet_gj", "parakeet_wv", ct, idx_t, lines, "        "
+    )
+    if store_p_to_sh_s:
+      lines.append(f"        parakeet_pv = parakeet_wv * {exp_expr};")
+      lines.append("        parakeet_lsum += parakeet_pv;")
+    else:
+      lines.append(f"        parakeet_lsum += parakeet_wv * {exp_expr};")
+  else:
+    if store_p_to_sh_s:
+      lines.append(f"        parakeet_pv = {exp_expr};")
+      lines.append("        parakeet_lsum += parakeet_pv;")
+    else:
+      lines.append(f"        parakeet_lsum += {exp_expr};")
   lines.append("      }")
-  lines.append(f"      parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] = parakeet_pv;")
+  if store_p_to_sh_s:
+    lines.append(f"      parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] = parakeet_pv;")
   lines.append("    }")
   lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lsum;")
   lines.append(f"    {barrier}")
   lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
-  lines.append(
-    "      parakeet_sh_l[parakeet_r] = parakeet_sh_l[parakeet_r] * parakeet_al + (parakeet_sh_red[parakeet_r*4] + parakeet_sh_red[parakeet_r*4+1] + parakeet_sh_red[parakeet_r*4+2] + parakeet_sh_red[parakeet_r*4+3]);"
-  )
+  sum4 = "(parakeet_sh_red[parakeet_r*4] + parakeet_sh_red[parakeet_r*4+1] + parakeet_sh_red[parakeet_r*4+2] + parakeet_sh_red[parakeet_r*4+3])"
+  if emit_alpha:
+    lines.append(f"      parakeet_sh_l[parakeet_r] = parakeet_sh_l[parakeet_r] * parakeet_al + {sum4};")
+  else:
+    lines.append(f"      parakeet_sh_l[parakeet_r] += {sum4};")
   lines.append("    }")
+
+
+def _generate_flash_monoid(
+  loop: ParLoop,
+  plan: MonoidalTilePlan,
+  free: list[Var],
+  target: str,
+  em: CFamilyEmitter,
+  prelude: str,
+  max_buffers: int | None,
+) -> KernelPlan:
+  """Generate 1-pass SRAM-tiled FlashAttention / pairwise kernel smoothing GPU kernel.
+
+  Supports plain ``"dot"`` and ``"sqdist"`` contractions as well as general
+  user-defined pairwise scores (``stages["score_elem"]``, ``stages["score_post"]``,
+  ``stages["score"]``) and direct weight contractions (``aux_exprs["direct_weight"]``).
+  """
+  is_cuda = target == "cuda"
+  elt = plan.elt
+  ct = em.ctype(elt)
+  zero_lit = _lit(0.0, elt, is_cuda)
+  one_lit = _lit(1.0, elt, is_cuda)
+  neg_inf = _lit(float("-inf"), elt, is_cuda)
+  expf = _exp_fn(elt, is_cuda)
+  logf = _log_fn(elt, is_cuda)
+  fmax = _max_fn(elt, is_cuda)
+  fmin = _min_fn(elt, is_cuda)
+
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
+  lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs)
+  lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
+  lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
+  lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
+  assert plan.d_dim is not None
+  lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
+  _emit_batch_unravel(em, plan, "parakeet_M", MONOID_BM, idx_t, lines)
+  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {MONOID_BM};")
+  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
+  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
+  if plan.score_scale is not None:
+    lines.append(f"  const {ct} parakeet_scale = ({ct})({em.expr(plan.score_scale)});")
+  has_ipa = (
+    "xq" in plan.stages and "xk" in plan.stages and "ipa_gamma" in plan.aux_exprs and "ipa_c_dim" in plan.aux_exprs
+  )
+  if has_ipa:
+    lines.append(f"  const {ct} parakeet_ipa_gamma = ({ct})({em.expr(plan.aux_exprs['ipa_gamma'])});")
+    lines.append(f"  const {idx_t} parakeet_C = ({idx_t})({em.expr(plan.aux_exprs['ipa_c_dim'])});")
+  has_bias = "bias" in plan.stages
+  if plan.mask_fill is not None:
+    lines.append(f"  const {ct} parakeet_mfill = ({ct})({em.expr(plan.mask_fill)});")
+
+  has_factored_qk = "q" in plan.stages and "k" in plan.stages
+  direct_weight = "direct_weight" in plan.aux_exprs
+  s_pad = MONOID_BN + 1
+  k_pad = MONOID_BK + 1
+  q_fast_pad = 65
+  if has_factored_qk:
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_a[{MONOID_BM * q_fast_pad}];")
+  lines.append(f"  {sh_qual} {ct} parakeet_sh_b[{MONOID_BN * (q_fast_pad if has_factored_qk else k_pad)}];")
+  lines.append(f"  {sh_qual} {ct} parakeet_sh_s[{MONOID_BM * s_pad}];")
+  if not direct_weight:
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_m[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_l[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_alpha[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_red[{MONOID_BM * 4}];")
+  has_mask_buf = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None
+  has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
+  if has_mask_buf:
+    lines.append(f"  {sh_qual} unsigned char parakeet_sh_mask[{MONOID_BM * MONOID_BN}];")
+    lines.append(f"  {sh_qual} int parakeet_any_mask;")
+    lines.append(f"  {sh_qual} int parakeet_row_valid[{MONOID_BM}];")
+    lines.append(f"  {sh_qual} int parakeet_all_valid;")
+    lines.append("  if (parakeet_tid < 32) parakeet_row_valid[parakeet_tid] = 0;")
+    lines.append("  if (parakeet_tid == 0) parakeet_all_valid = 0;")
+
+  o_buf = plan.out_bufs["o"]
+  if not direct_weight:
+    lines.append("  if (parakeet_t == 0) {")
+    lines.append(f"    parakeet_sh_m[parakeet_r] = {neg_inf};")
+    lines.append(f"    parakeet_sh_l[parakeet_r] = {zero_lit};")
+    lines.append("  }")
+  lines.append(f"  {ct} parakeet_o_reg[{MAX_REG_D // 4}];")
+  lines.append(
+    f"  for (int parakeet_u = 0; parakeet_u < {MAX_REG_D // 4}; ++parakeet_u) parakeet_o_reg[parakeet_u] = {zero_lit};"
+  )
+  lines.append(f"  if (parakeet_gi < parakeet_M && parakeet_D > {MAX_REG_D}) {{")
+  lines.append(f"    for ({idx_t} parakeet_d = parakeet_t + {MAX_REG_D}; parakeet_d < parakeet_D; parakeet_d += 4) {{")
+  lines.append(f"      {em.data(o_buf)}[parakeet_row_flat * parakeet_D + parakeet_d] = {zero_lit};")
+  lines.append("    }")
+  lines.append("  }")
+  if has_factored_qk:
+    lines.append("  const bool parakeet_q_hoisted = (parakeet_K <= 64);")
+    lines.append("  if (parakeet_q_hoisted) {")
+    _emit_stage_load_2d(
+      em,
+      plan.stages["q"],
+      "parakeet_sh_a",
+      MONOID_BM,
+      64,
+      q_fast_pad,
+      "parakeet_i0",
+      "0",
+      "parakeet_M",
+      "parakeet_K",
+      ct,
+      idx_t,
+      lines,
+      "    ",
+      zero_lit,
+    )
+    lines.append("  }")
+  lines.append(f"  {barrier}")
+
+  if "j_start" in plan.aux_exprs and "j_end" in plan.aux_exprs:
+    lines.append(f"  const {idx_t} parakeet_j_start = ({idx_t})({em.expr(plan.aux_exprs['j_start'])});")
+    lines.append(f"  const {idx_t} parakeet_j_end = ({idx_t})({em.expr(plan.aux_exprs['j_end'])});")
+  else:
+    lines.append(f"  const {idx_t} parakeet_j_start = 0;")
+    lines.append(f"  const {idx_t} parakeet_j_end = parakeet_N;")
+  is_neg_inf_fill = isinstance(plan.mask_fill, ir.Const) and float(plan.mask_fill.value) == float("-inf")
+  skip_eps = _lit(105.0 if elt.bits <= 32 else 750.0, elt, is_cuda)
+
+  lines.append(
+    f"  for ({idx_t} parakeet_j0 = parakeet_j_start; parakeet_j0 < parakeet_j_end; parakeet_j0 += {MONOID_BN}) {{"
+  )
+  _emit_law5_tile_guards(em, plan, idx_t, zero_lit, skip_eps, is_neg_inf_fill, has_mask_buf, barrier, lines)
+  _emit_score_tile_eval(
+    em,
+    plan,
+    "q",
+    "k",
+    "parakeet_j_end",
+    ct,
+    idx_t,
+    zero_lit,
+    fmax,
+    fmin,
+    barrier,
+    k_pad,
+    q_fast_pad,
+    has_factored_qk,
+    lines,
+  )
+
+  # Apply scale + post-score + mask (and compute local row max for online softmax)
+  if not direct_weight:
+    lines.append(f"    {ct} parakeet_lmax = {neg_inf};")
+  lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
+  lines.append(f"      const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+  lines.append(f"      const {idx_t} parakeet_gj = parakeet_j0 + parakeet_jc;")
+  lines.append(f"      {ct} parakeet_sv = {zero_lit if direct_weight else neg_inf};")
+  lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_j_end) {")
+  lines.append("        parakeet_sv = parakeet_s_acc[parakeet_c];")
+  _emit_score_post_and_mask(
+    em, plan, ct, idx_t, zero_lit, has_ipa, has_bias, has_mask_buf, has_mask_cond, lines, "        "
+  )
+  if not direct_weight:
+    lines.append(f"        parakeet_lmax = {fmax}(parakeet_lmax, parakeet_sv);")
+  lines.append("      }")
+  lines.append(f"      parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] = parakeet_sv;")
+  lines.append("    }")
+
+  if direct_weight:
+    lines.append(f"    const {ct} parakeet_al = {one_lit};")
+    lines.append(f"    {barrier}")
+  else:
+    _emit_online_row_monoid_update(
+      em,
+      plan,
+      ct,
+      idx_t,
+      zero_lit,
+      expf,
+      fmax,
+      s_pad,
+      "parakeet_j_start",
+      "parakeet_j_end",
+      barrier,
+      lines,
+      store_p_to_sh_s=True,
+      emit_alpha=True,
+    )
 
   # Accumulate O = alpha * O + P_tile @ V_tile (in chunks of BD=32; first 128 cols in registers!)
   lines.append(
@@ -673,8 +978,8 @@ def _generate_flash_monoid(
   )
   lines.append(f"      {barrier}")
   lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("        const " + idx_t + " parakeet_dc = parakeet_c * 4 + parakeet_t;")
-  lines.append("        const " + idx_t + " parakeet_gd = parakeet_d0 + parakeet_dc;")
+  lines.append(f"        const {idx_t} parakeet_dc = parakeet_c * 4 + parakeet_t;")
+  lines.append(f"        const {idx_t} parakeet_gd = parakeet_d0 + parakeet_dc;")
   lines.append("        if (parakeet_gi < parakeet_M && parakeet_gd < parakeet_D) {")
   lines.append(f"          {ct} parakeet_pv_sum = {zero_lit};")
   lines.append(f"          for ({idx_t} parakeet_jj = 0; parakeet_jj < parakeet_jlen; ++parakeet_jj) {{")
@@ -698,15 +1003,15 @@ def _generate_flash_monoid(
   lines.append("    }")
   lines.append("  }")  # end j0 loop
 
-  # Final normalize O /= l (or keep unnormalized for FlashDecoding Split-K partial pass)
-  unnorm = "unnormalized" in plan.aux_exprs
+  # Final normalize O /= l (or keep unnormalized for FlashDecoding Split-K / direct_weight pass)
+  unnorm = direct_weight or ("unnormalized" in plan.aux_exprs)
   lines.append("  if (parakeet_gi < parakeet_M) {")
   if unnorm:
-    lines.append(f"    const {ct} parakeet_inv_l = {_lit(1.0, elt, is_cuda)};")
+    lines.append(f"    const {ct} parakeet_inv_l = {one_lit};")
   else:
-    lines.append(f"    const {ct} parakeet_inv_l = {_lit(1.0, elt, is_cuda)} / parakeet_sh_l[parakeet_r];")
+    lines.append(f"    const {ct} parakeet_inv_l = {one_lit} / parakeet_sh_l[parakeet_r];")
   lines.append(f"    for (int parakeet_u = 0; parakeet_u < {MAX_REG_D // 4}; ++parakeet_u) {{")
-  lines.append("      const " + idx_t + " parakeet_gd = parakeet_u * 4 + parakeet_t;")
+  lines.append(f"      const {idx_t} parakeet_gd = parakeet_u * 4 + parakeet_t;")
   lines.append("      if (parakeet_gd < parakeet_D) {")
   lines.append(
     f"        {em.data(o_buf)}[parakeet_row_flat * parakeet_D + parakeet_gd] = parakeet_o_reg[parakeet_u] * parakeet_inv_l;"
@@ -716,41 +1021,20 @@ def _generate_flash_monoid(
   lines.append(f"    for ({idx_t} parakeet_d = parakeet_t + {MAX_REG_D}; parakeet_d < parakeet_D; parakeet_d += 4) {{")
   lines.append(f"      {em.data(o_buf)}[parakeet_row_flat * parakeet_D + parakeet_d] *= parakeet_inv_l;")
   lines.append("    }")
-  lines.append("    if (parakeet_t == 0) {")
-  if "m" in plan.out_bufs:
-    lines.append(f"      {em.data(plan.out_bufs['m'])}[parakeet_row_flat] = parakeet_sh_m[parakeet_r];")
-  if "l" in plan.out_bufs:
-    lines.append(f"      {em.data(plan.out_bufs['l'])}[parakeet_row_flat] = parakeet_sh_l[parakeet_r];")
-  if "lse" in plan.out_bufs:
-    lines.append(
-      f"      {em.data(plan.out_bufs['lse'])}[parakeet_row_flat] = parakeet_sh_m[parakeet_r] + {logf}(parakeet_sh_l[parakeet_r]);"
-    )
-  lines.append("    }")
+  if not direct_weight:
+    lines.append("    if (parakeet_t == 0) {")
+    if "m" in plan.out_bufs:
+      lines.append(f"      {em.data(plan.out_bufs['m'])}[parakeet_row_flat] = parakeet_sh_m[parakeet_r];")
+    if "l" in plan.out_bufs:
+      lines.append(f"      {em.data(plan.out_bufs['l'])}[parakeet_row_flat] = parakeet_sh_l[parakeet_r];")
+    if "lse" in plan.out_bufs:
+      lines.append(
+        f"      {em.data(plan.out_bufs['lse'])}[parakeet_row_flat] = parakeet_sh_m[parakeet_r] + {logf}(parakeet_sh_l[parakeet_r]);"
+      )
+    lines.append("    }")
   lines.append("  }")
   lines.append("}")
-
-  written = {b.uid for b in plan.out_bufs.values()}
-  grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
-  shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
-  return KernelPlan(
-    loop=loop,
-    source="\n".join(lines),
-    scalars=scalars,
-    bufs=bufs,
-    errors=em.errors,
-    written={v.uid for v in bufs if v.uid in written},
-    extra={
-      "tiled": {
-        "bm": MONOID_BM,
-        "bn": 1,
-        "bk": MONOID_BK,
-        "tm": 1,
-        "tn": 1,
-        "threads": MONOID_THREADS,
-        "shape": shape_meta,
-      }
-    },
-  )
+  return _make_monoidal_kernel_plan(loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim)
 
 
 def _generate_flash_monoid_bwd(
@@ -769,14 +1053,7 @@ def _generate_flash_monoid_bwd(
   zero_lit = _lit(0.0, elt, is_cuda)
   expf = _exp_fn(elt, is_cuda)
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
@@ -1553,7 +1830,13 @@ def _generate_monoid_lse(
   prelude: str,
   max_buffers: int | None,
 ) -> KernelPlan:
-  """Generate 1-pass Cut Cross-Entropy / pairwise LogSumExp forward GPU kernel."""
+  """Generate 1-pass Cut Cross-Entropy / pairwise LogSumExp forward GPU kernel.
+
+  Supports plain ``"dot"`` and ``"sqdist"`` contractions as well as general
+  user-defined pairwise scores (``stages["score_elem"]``, ``stages["score_post"]``,
+  ``stages["score"]``), weighted LSE (``stages["weight"]``), target gather,
+  and fused ``row_sum`` outputs.
+  """
   is_cuda = target == "cuda"
   elt = plan.elt
   ct = em.ctype(elt)
@@ -1562,16 +1845,9 @@ def _generate_monoid_lse(
   expf = _exp_fn(elt, is_cuda)
   logf = _log_fn(elt, is_cuda)
   fmax = _max_fn(elt, is_cuda)
+  fmin = _min_fn(elt, is_cuda)
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
-
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
@@ -1589,15 +1865,20 @@ def _generate_monoid_lse(
     lines.append(f"  const {ct} parakeet_ipa_gamma = ({ct})({em.expr(plan.aux_exprs['ipa_gamma'])});")
     lines.append(f"  const {idx_t} parakeet_C = ({idx_t})({em.expr(plan.aux_exprs['ipa_c_dim'])});")
   has_bias = "bias" in plan.stages
+  has_factored_hw = "h" in plan.stages and "w" in plan.stages
+  has_row_sum = "row_sum" in plan.out_bufs
 
   k_pad = MONOID_BK + 1
   s_pad = MONOID_BN + 1
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_a[{MONOID_BM * k_pad}];")
-  lines.append(f"  {sh_qual} {ct} parakeet_sh_b[{MONOID_BN * k_pad}];")
+  if has_factored_hw:
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_a[{MONOID_BM * k_pad}];")
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_b[{MONOID_BN * k_pad}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_s[{MONOID_BM * s_pad}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_m[{MONOID_BM}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_l[{MONOID_BM}];")
   lines.append(f"  {sh_qual} {ct} parakeet_sh_red[{MONOID_BM * 4}];")
+  if has_row_sum:
+    lines.append(f"  {sh_qual} {ct} parakeet_sh_rsum[{MONOID_BM}];")
 
   has_target = "target_buf" in plan.aux_exprs and "target_index" in plan.aux_exprs
   if has_target:
@@ -1609,8 +1890,10 @@ def _generate_monoid_lse(
     lines.append("  if (parakeet_t == 0) {")
     lines.append(f"    parakeet_sh_pick[parakeet_r] = {zero_lit};")
     lines.append("    if (parakeet_gi < parakeet_M) {")
-    # Bind origin var if tidx references it
-    t_orig = next((x for x in ir.walk_expr(tidx) if isinstance(x, Var) and x.name.startswith("lo_")), None)
+    t_orig = next(
+      (x for x in ir.walk_expr(tidx) if isinstance(x, Var) and x.name.startswith(("lo_", "glo_"))),
+      None,
+    )
     if t_orig is not None:
       lines.append(f"      const {idx_t} {t_orig.name} = parakeet_gi;")
     lines.append(f"      {idx_t} parakeet_tv = ({idx_t}){em.data(tbuf)}[{em.expr(tidx)}];")
@@ -1624,137 +1907,75 @@ def _generate_monoid_lse(
   lines.append("  if (parakeet_t == 0) {")
   lines.append(f"    parakeet_sh_m[parakeet_r] = {neg_inf};")
   lines.append(f"    parakeet_sh_l[parakeet_r] = {zero_lit};")
+  if has_row_sum:
+    lines.append(f"    parakeet_sh_rsum[parakeet_r] = {zero_lit};")
   lines.append("  }")
   lines.append(f"  {barrier}")
 
   lines.append(f"  for ({idx_t} parakeet_j0 = 0; parakeet_j0 < parakeet_N; parakeet_j0 += {MONOID_BN}) {{")
-  lines.append(f"    {ct} parakeet_s_acc[8];")
-  lines.append(f"    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) parakeet_s_acc[parakeet_c] = {zero_lit};")
-  lines.append(f"    for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {MONOID_BK}) {{")
-  _emit_stage_load_2d(
+  _emit_score_tile_eval(
     em,
-    plan.stages["h"],
-    "parakeet_sh_a",
-    MONOID_BM,
-    MONOID_BK,
-    k_pad,
-    "parakeet_i0",
-    "parakeet_k0",
-    "parakeet_M",
-    "parakeet_K",
-    ct,
-    idx_t,
-    lines,
-    "      ",
-    zero_lit,
-  )
-  _emit_stage_load_2d(
-    em,
-    plan.stages["w"],
-    "parakeet_sh_b",
-    MONOID_BN,
-    MONOID_BK,
-    k_pad,
-    "parakeet_j0",
-    "parakeet_k0",
+    plan,
+    "h",
+    "w",
     "parakeet_N",
-    "parakeet_K",
     ct,
     idx_t,
-    lines,
-    "      ",
     zero_lit,
+    fmax,
+    fmin,
+    barrier,
+    k_pad,
+    65,
+    False,
+    lines,
   )
-  lines.append(f"      {barrier}")
-  lines.append(
-    f"      const {idx_t} parakeet_klen = parakeet_K - parakeet_k0 < {MONOID_BK} ? parakeet_K - parakeet_k0 : {MONOID_BK};"
-  )
-  lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("        const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append(f"        {ct} parakeet_dot = parakeet_s_acc[parakeet_c];")
-  lines.append(f"        for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_klen; ++parakeet_kk) {{")
-  if plan.score_op == "sqdist":
-    lines.append(
-      f"          {ct} parakeet_df = parakeet_sh_a[parakeet_r * {k_pad} + parakeet_kk] - parakeet_sh_b[parakeet_jc * {k_pad} + parakeet_kk];"
-    )
-    lines.append("          parakeet_dot += parakeet_df * parakeet_df;")
-  else:
-    lines.append(
-      f"          parakeet_dot += parakeet_sh_a[parakeet_r * {k_pad} + parakeet_kk] * parakeet_sh_b[parakeet_jc * {k_pad} + parakeet_kk];"
-    )
-  lines.append("        }")
-  lines.append("        parakeet_s_acc[parakeet_c] = parakeet_dot;")
-  lines.append("      }")
-  lines.append(f"      {barrier}")
-  lines.append("    }")
 
   lines.append(f"    {ct} parakeet_lmax = {neg_inf};")
+  if has_row_sum:
+    lines.append(f"    {ct} parakeet_lrsum = {zero_lit};")
   lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("      const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append("      const " + idx_t + " parakeet_gj = parakeet_j0 + parakeet_jc;")
+  lines.append(f"      const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+  lines.append(f"      const {idx_t} parakeet_gj = parakeet_j0 + parakeet_jc;")
   lines.append(f"      {ct} parakeet_sv = {neg_inf};")
   lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_N) {")
   lines.append("        parakeet_sv = parakeet_s_acc[parakeet_c];")
-  if plan.score_scale is not None:
-    lines.append("        parakeet_sv *= parakeet_scale;")
-  if has_ipa:
-    lines.append(f"        {ct} parakeet_sq = {zero_lit};")
-    lines.append(f"        for ({idx_t} parakeet_cc = 0; parakeet_cc < parakeet_C; ++parakeet_cc) {{")
-    _emit_inline_stage_2d(
-      em, plan.stages["xq"], "parakeet_gi", "parakeet_cc", "parakeet_xqv", ct, idx_t, lines, "          "
-    )
-    _emit_inline_stage_2d(
-      em, plan.stages["xk"], "parakeet_gj", "parakeet_cc", "parakeet_xkv", ct, idx_t, lines, "          "
-    )
-    lines.append(f"          const {ct} parakeet_df = parakeet_xqv - parakeet_xkv;")
-    lines.append("          parakeet_sq += parakeet_df * parakeet_df;")
-    lines.append("        }")
-    lines.append("        parakeet_sv -= parakeet_ipa_gamma * parakeet_sq;")
-  if has_bias:
-    _emit_inline_stage_2d(
-      em, plan.stages["bias"], "parakeet_gi", "parakeet_gj", "parakeet_bv", ct, idx_t, lines, "        "
-    )
-    lines.append("        parakeet_sv += parakeet_bv;")
+  _emit_score_post_and_mask(em, plan, ct, idx_t, zero_lit, has_ipa, has_bias, False, False, lines, "        ")
   if has_target:
     lines.append("        if (parakeet_gj == parakeet_sh_tgt[parakeet_r]) parakeet_sh_pick[parakeet_r] = parakeet_sv;")
+  if has_row_sum:
+    lines.append("        parakeet_lrsum += parakeet_sv;")
   lines.append(f"        parakeet_lmax = {fmax}(parakeet_lmax, parakeet_sv);")
   lines.append("      }")
   lines.append(f"      parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] = parakeet_sv;")
   lines.append("    }")
-  lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lmax;")
-  lines.append(f"    {barrier}")
 
-  lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
-  lines.append(
-    f"      {ct} parakeet_tm = {fmax}({fmax}(parakeet_sh_red[parakeet_r*4], parakeet_sh_red[parakeet_r*4+1]), {fmax}(parakeet_sh_red[parakeet_r*4+2], parakeet_sh_red[parakeet_r*4+3]));"
+  _emit_online_row_monoid_update(
+    em,
+    plan,
+    ct,
+    idx_t,
+    zero_lit,
+    expf,
+    fmax,
+    s_pad,
+    "0",
+    "parakeet_N",
+    barrier,
+    lines,
+    store_p_to_sh_s=False,
+    emit_alpha=False,
   )
-  lines.append("      if (parakeet_j0 == 0) {")
-  lines.append("        parakeet_sh_m[parakeet_r] = parakeet_tm;")
-  lines.append("      } else {")
-  lines.append(f"        {ct} parakeet_mold = parakeet_sh_m[parakeet_r];")
-  lines.append(f"        {ct} parakeet_mnew = {fmax}(parakeet_mold, parakeet_tm);")
-  lines.append("        parakeet_sh_m[parakeet_r] = parakeet_mnew;")
-  lines.append(f"        parakeet_sh_l[parakeet_r] *= {expf}(parakeet_mold - parakeet_mnew);")
-  lines.append("      }")
-  lines.append("    }")
   lines.append(f"    {barrier}")
-  lines.append(f"    const {ct} parakeet_mcur = parakeet_sh_m[parakeet_r];")
-  lines.append(f"    {ct} parakeet_lsum = {zero_lit};")
-  lines.append("    for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-  lines.append("      const " + idx_t + " parakeet_jc = parakeet_c * 4 + parakeet_t;")
-  lines.append("      const " + idx_t + " parakeet_gj = parakeet_j0 + parakeet_jc;")
-  lines.append("      if (parakeet_gi < parakeet_M && parakeet_gj < parakeet_N) {")
-  lines.append(f"        parakeet_lsum += {expf}(parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jc] - parakeet_mcur);")
-  lines.append("      }")
-  lines.append("    }")
-  lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lsum;")
-  lines.append(f"    {barrier}")
-  lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
-  lines.append(
-    "      parakeet_sh_l[parakeet_r] += (parakeet_sh_red[parakeet_r*4] + parakeet_sh_red[parakeet_r*4+1] + parakeet_sh_red[parakeet_r*4+2] + parakeet_sh_red[parakeet_r*4+3]);"
-  )
-  lines.append("    }")
-  lines.append(f"    {barrier}")
+  if has_row_sum:
+    lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lrsum;")
+    lines.append(f"    {barrier}")
+    lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
+    lines.append(
+      "      parakeet_sh_rsum[parakeet_r] += (parakeet_sh_red[parakeet_r*4] + parakeet_sh_red[parakeet_r*4+1] + parakeet_sh_red[parakeet_r*4+2] + parakeet_sh_red[parakeet_r*4+3]);"
+    )
+    lines.append("    }")
+    lines.append(f"    {barrier}")
   lines.append("  }")
 
   lines.append("  if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
@@ -1775,33 +1996,21 @@ def _generate_monoid_lse(
     lines.append(
       f"    {em.data(plan.out_bufs['picked_sub_m'])}[parakeet_row_flat] = parakeet_sh_pick[parakeet_r] - parakeet_sh_m[parakeet_r];"
     )
+  if "picked" in plan.out_bufs and has_target:
+    lines.append(f"    {em.data(plan.out_bufs['picked'])}[parakeet_row_flat] = parakeet_sh_pick[parakeet_r];")
   if "lse" in plan.out_bufs:
     lines.append(f"    {em.data(plan.out_bufs['lse'])}[parakeet_row_flat] = parakeet_lse;")
+  if has_row_sum:
+    rscale = plan.aux_exprs.get("row_sum_scale")
+    if rscale is not None:
+      lines.append(
+        f"    {em.data(plan.out_bufs['row_sum'])}[parakeet_row_flat] = parakeet_sh_rsum[parakeet_r] * ({ct})({em.expr(rscale)});"
+      )
+    else:
+      lines.append(f"    {em.data(plan.out_bufs['row_sum'])}[parakeet_row_flat] = parakeet_sh_rsum[parakeet_r];")
   lines.append("  }")
   lines.append("}")
-
-  written = {b.uid for b in plan.out_bufs.values()}
-  grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
-  shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
-  return KernelPlan(
-    loop=loop,
-    source="\n".join(lines),
-    scalars=scalars,
-    bufs=bufs,
-    errors=em.errors,
-    written={v.uid for v in bufs if v.uid in written},
-    extra={
-      "tiled": {
-        "bm": MONOID_BM,
-        "bn": 1,
-        "bk": MONOID_BK,
-        "tm": 1,
-        "tn": 1,
-        "threads": MONOID_THREADS,
-        "shape": shape_meta,
-      }
-    },
-  )
+  return _make_monoidal_kernel_plan(loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim)
 
 
 def _generate_cce_bwd(
@@ -1821,14 +2030,7 @@ def _generate_cce_bwd(
   one_lit = _lit(1.0, elt, is_cuda)
   expf = _exp_fn(elt, is_cuda)
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   # 2D grid over (ceil(M / 128), ceil(N / 32)): saturates SMs even when V is small (e.g. V=65)!
   cce_m_chunk = 128
@@ -2136,6 +2338,10 @@ def _use_monoidal_matrix_unit(plan: MonoidalTilePlan, target: str, profile: Targ
     return False
   if plan.elt != Float32 or plan.score_op != "dot":
     return False
+  if any(k in plan.stages for k in ("score_elem", "score_post", "score", "weight")):
+    return False
+  if "direct_weight" in plan.aux_exprs or "row_sum" in plan.out_bufs or "picked" in plan.out_bufs:
+    return False
   if target == "metal":
     return profile.matrix_unit.kind == "simdgroup_matrix"
   if target == "cuda":
@@ -2361,14 +2567,7 @@ def _generate_flash_monoid_matrix_unit(
   logf = "logf" if is_cuda else "log"
   fmax = "fmaxf" if is_cuda else "fmax"
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   lines, idx_t, sh_qual, barrier, warp_barrier = _emit_mm_header(em, target, prelude, scalars, bufs)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
@@ -3462,12 +3661,7 @@ def _generate_monoid_lse_matrix_unit(
     )
     zero_lit = "0.0f"
     neg_inf = "((float)(-INFINITY))"
-    scalars = [v for v in free if not isinstance(v.type, BufType)]
-    bufs = [v for v in free if isinstance(v.type, BufType)]
-    if max_buffers is not None and len(bufs) > max_buffers:
-      raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-    for v in free:
-      em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+    scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
     lines, idx_t, sh_qual, barrier, _ = _emit_mm_header(em, target, prelude, scalars, bufs)
     lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
@@ -3818,14 +4012,7 @@ def _generate_monoid_lse_matrix_unit(
   logf = "logf" if is_cuda else "log"
   fmax = "fmaxf" if is_cuda else "fmax"
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  if not is_cuda:
-    scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   lines, idx_t, sh_qual, barrier, warp_barrier = _emit_mm_header(em, target, prelude, scalars, bufs)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
@@ -4097,12 +4284,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
   dynamic_smem_bytes = (k_elems + v_elems + q_elems + do_elems) * 4
   zero_lit = "0.0f"
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
@@ -4867,12 +5049,7 @@ def _generate_cce_bwd_matrix_unit(
   s_stride = bm + 1
   zero_lit = "0.0f"
 
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
