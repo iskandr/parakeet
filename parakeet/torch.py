@@ -1029,7 +1029,13 @@ def split(input, split_size_or_sections, dim=0):
 
 
 def einsum(equation, *operands):
+  if len(operands) == 1 and isinstance(operands[0], (list, tuple)):
+    operands = tuple(operands[0])
   return Tensor(np.einsum(equation, *(op.values for op in operands)))
+
+
+def tensordot(a, b, dims=2):
+  return Tensor(np.tensordot(a.values, b.values, axes=dims))
 
 
 def log_softmax(input, dim, _stacklevel=3, dtype=None):
@@ -1496,6 +1502,7 @@ def _register_optional_torch():
     ("chunk", chunk),
     ("split", split),
     ("einsum", einsum),
+    ("tensordot", tensordot),
     ("var", Tensor.var),
     ("std", Tensor.std),
     ("prod", Tensor.prod),

@@ -20,7 +20,23 @@ import math as _math
 
 import numpy as _np
 
-from . import arrow, dsl, errors, frontend, lib, ndtypes, nn, numpy, optim, pandas, prims, ssa, syntax, transforms
+from . import (
+  arrow,
+  dsl,
+  einops,
+  errors,
+  frontend,
+  lib,
+  ndtypes,
+  nn,
+  numpy,
+  optim,
+  pandas,
+  prims,
+  ssa,
+  syntax,
+  transforms,
+)
 from ._version import __version__
 from .alignment import AlignmentBatch, from_alignment_arrow, from_packed_columns, from_pysam
 from .api import (
@@ -308,7 +324,7 @@ __all__ = [
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
     "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
-    "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "ctz", "custom_jvp", "custom_vjp", "each", "errors",
+    "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
     "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "hessian", "hvp", "ifilter_reduce",
     "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
     "linear_transpose", "linearize", "map", "morton_order", "nn", "numpy", "optim",

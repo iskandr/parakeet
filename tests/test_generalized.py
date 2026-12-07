@@ -51,10 +51,10 @@ def test_einsum():
 
 
 def test_einsum_errors():
-  with pytest.raises(pk.UnsupportedError, match="ellipsis"):
-    jit(lambda a: np.einsum("...i->...", a))(M)
-  with pytest.raises(pk.UnsupportedError, match="diagonal"):
-    jit(lambda a: np.einsum("ii->i", a))(np.eye(3))
+  with pytest.raises(pk.StaticValueError, match="invalid subscripts"):
+    jit(lambda a: np.einsum("..i->i", a))(M)
+  with pytest.raises(pk.StaticValueError, match="repeated label"):
+    jit(lambda a: np.einsum("i->ii", a))(V)
   with pytest.raises(pk.TypeInferenceError, match="do not match an operand"):
     jit(lambda a: np.einsum("ijk->i", a))(M)
 

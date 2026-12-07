@@ -133,10 +133,12 @@ def source(*targets, name: str | None = None):
 _scipy_hooked = False
 _pandas_hooked = False
 _torch_hooked = False
+_einops_hooked = False
+_opt_einsum_hooked = False
 
 
 def lookup(obj) -> Callable | None:
-  global _scipy_hooked, _pandas_hooked, _torch_hooked
+  global _scipy_hooked, _pandas_hooked, _torch_hooked, _einops_hooked, _opt_einsum_hooked
   try:
     impl = FUNCTIONS.get(obj)
   except TypeError:  # unhashable
@@ -164,6 +166,22 @@ def lookup(obj) -> Callable | None:
 
     bridge._register_optional_torch()
     _torch_hooked = True
+    impl = FUNCTIONS.get(obj)
+    if impl is not None:
+      return impl
+  if not _einops_hooked and "einops" in sys.modules:
+    from . import einops_lib as _einops
+
+    _einops._register_optional_einops()
+    _einops_hooked = True
+    impl = FUNCTIONS.get(obj)
+    if impl is not None:
+      return impl
+  if not _opt_einsum_hooked and "opt_einsum" in sys.modules:
+    from . import einops_lib as _einops
+
+    _einops._register_optional_opt_einsum()
+    _opt_einsum_hooked = True
     impl = FUNCTIONS.get(obj)
     if impl is not None:
       return impl

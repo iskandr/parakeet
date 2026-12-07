@@ -309,18 +309,25 @@ def bench_parakeet(
     if backend == "cuda" and variant != "host_adam":
       model, m, v, tok, tgt, cas = (par.to_device(x, backend="cuda") for x in (model, m, v, tokens, targets, causal))
 
-    if variant == "batched":
+    step_fn_map = {
+      "batched": step_batched_compiled,
+      "nn_module": step_nn_module_compiled,
+      "mapped": step_mapped_compiled,
+    }
+    step_fn = step_fn_map.get(variant)
+    before_spec_ids = {id(s) for s in step_fn.specializations} if step_fn is not None else set()
+
+    def build_call_args(step_idx, cur_model, cur_m, cur_v):
+      if variant in ("batched", "mapped"):
+        return (cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+      if variant == "nn_module":
+        return (cur_model, cur_m, cur_v, step_idx, tok, tgt, cas)
+      return ()
+
+    if variant in step_fn_map:
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
-        return step_batched_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
-    elif variant == "nn_module":
-
-      def run_step(step_idx, cur_model, cur_m, cur_v):
-        return step_nn_module_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas)
-    elif variant == "mapped":
-
-      def run_step(step_idx, cur_model, cur_m, cur_v):
-        return step_mapped_compiled(cur_model, cur_m, cur_v, step_idx, tok, tgt, cas, cfg.heads)
+        return step_fn(*build_call_args(step_idx, cur_model, cur_m, cur_v))
     elif variant == "host_adam":
 
       def run_step(step_idx, cur_model, cur_m, cur_v):
@@ -360,14 +367,16 @@ def bench_parakeet(
       times_ms.append((time.perf_counter() - t0) * 1e3)
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
-    step_fn_map = {
-      "batched": step_batched_compiled,
-      "nn_module": step_nn_module_compiled,
-      "mapped": step_mapped_compiled,
-    }
-    step_fn = step_fn_map.get(variant)
-    if step_fn is not None and step_fn.specializations:
-      phases = getattr(step_fn.specializations[0], "compile_phases_ms", None)
+    if step_fn is not None:
+      matched_spec, _, _ = step_fn._prepare(build_call_args(4 + steps, model, m, v), {}, backend)
+      cache_reused = id(matched_spec) in before_spec_ids
+      out["compile_cache_reused"] = cache_reused
+      out["warm_reuse"] = cache_reused
+      out["cold_compile_s"] = None if cache_reused else round(compile_s, 3)
+      out["specialization_id"] = id(matched_spec)
+      out["specialization_key"] = repr(matched_spec.type_key)
+      out["specialization_backend"] = matched_spec.backend.name
+      phases = getattr(matched_spec, "compile_phases_ms", None)
       if phases:
         out["compile_phases_ms"] = dict(phases)
     if dev is not None and before is not None:

@@ -459,6 +459,12 @@ full adapter tables and version compatibility details.
         - FallbackWarning
         - SourceLocation
 
+## Tensor manipulation (`einops`)
+
+::: parakeet.einops
+    options:
+      members: [rearrange, repeat, reduce]
+
 ## Testing helpers
 
 ::: parakeet.testing
