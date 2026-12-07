@@ -85,6 +85,16 @@ def test_345_signed_int_abs_int_min_weighted_mean_scan():
   np.testing.assert_allclose(got_w, exp_w, rtol=1e-12, atol=1e-12)
   np.testing.assert_allclose(got_m, exp_m, rtol=1e-10, atol=1e-10)
 
+  # All observations == 1.0 with every prefix weight strictly positive:
+  # every prefix weighted mean must equal exactly 1.0.
+  ones = np.ones(n, dtype=np.float64)
+  pos_prefix_w = np.full(n, 2, dtype=np.int8)
+  pos_prefix_w[0] = np.int8(127)
+  pos_prefix_w[1] = np.int8(127)
+  pos_prefix_w[70] = np.int8(-128)
+  got_m_ones, _ = run_scan(ones, pos_prefix_w)
+  np.testing.assert_allclose(got_m_ones, np.ones(n, dtype=np.float64), rtol=1e-12, atol=1e-12)
+
 
 def test_345_widened_signed_abs_and_float_abs_still_proven_nonneg():
   """abs(float64) and abs(int32(int8)) cannot hit INT_MIN and remain proven nonneg."""
@@ -121,7 +131,7 @@ def test_346_scatter_reduce_dict_different_insertion_order():
   @par.jit
   def run(idx, va, vb):
     return par.scatter_reduce(
-      3,
+      4,
       idx,
       {"a": va, "b": vb},
       combine,
@@ -132,9 +142,10 @@ def test_346_scatter_reduce_dict_different_insertion_order():
   va = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
   vb = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
 
+  # Bin 3 is untouched and must receive its key-aligned seed (a=1.0, b=100.0)
   out = run(idx, va, vb)
-  np.testing.assert_allclose(out["a"], [1.0 + 10.0 + 30.0, 1.0 + 40.0, 1.0 + 20.0])
-  np.testing.assert_allclose(out["b"], [100.0 + 2.0 + 6.0, 100.0 + 8.0, 100.0 + 4.0])
+  np.testing.assert_allclose(out["a"], [1.0 + 10.0 + 30.0, 1.0 + 40.0, 1.0 + 20.0, 1.0])
+  np.testing.assert_allclose(out["b"], [100.0 + 2.0 + 6.0, 100.0 + 8.0, 100.0 + 4.0, 100.0])
 
 
 def test_346_scatter_reduce_dict_mismatched_keys_raises():
@@ -224,7 +235,39 @@ def test_347_alternating_warm_specializations_no_mru_thrash():
 # ---- #348: Jacobi ownership leak + Jacobi/Kabsch footprint unknown_allocs -----------------
 
 
-def test_348_jacobi_and_kabsch_footprint_and_ownership_cuda_sim():
+def test_348_jacobi_and_kabsch_footprint_unknown_allocs():
+  """Jacobi and Kabsch must have zero unknown_allocs and Jacobi must retain loop-released
+  ping-pong ownership slots in fn.scope.owned on all platforms (including Windows)."""
+  from benchmarks.scientific_suite import jacobi_numpy, jacobi_par
+  from examples.bio_algorithms import batched_kabsch_rmsd
+  from parakeet.syntax import ir
+  from parakeet.transforms.memory_budget import estimate_peak_footprint
+
+  grid = np.zeros((64, 64), dtype=np.float32)
+  grid[0, :] = 1.0
+  for fn in (jacobi_numpy, jacobi_par):
+    spec, leaves, _ = fn._prepare((grid, 5), {}, "c")
+    fp = estimate_peak_footprint(spec.function, leaves)
+    assert fp.unknown_allocs == (), f"{fn.__name__} unknown_allocs={fp.unknown_allocs}"
+    owned_uids = {v.uid for v in spec.function.scope.owned}
+    released_in_loop = [
+      st.var.uid
+      for st in ir.walk_stmts(spec.function.body)
+      if isinstance(st, ir.Release) and st.var.name.startswith("keep")
+    ]
+    assert released_in_loop, f"{fn.__name__} expected loop ping-pong keep_* releases"
+    assert set(released_in_loop) <= owned_uids, f"{fn.__name__} dropped keep_* ownership from fn.scope.owned"
+
+  rng = np.random.default_rng(0)
+  p_batch = rng.standard_normal((64, 16, 3)).astype(np.float64)
+  q_ref = rng.standard_normal((16, 3)).astype(np.float64)
+  spec_k, leaves_k, _ = batched_kabsch_rmsd._prepare((p_batch, q_ref), {}, "c")
+  fp_k = estimate_peak_footprint(spec_k.function, leaves_k)
+  assert fp_k.unknown_allocs == (), f"kabsch unknown_allocs={fp_k.unknown_allocs}"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX toolchain")
+def test_348_jacobi_and_kabsch_footprint_and_ownership_cuda_sim(tmp_path):
   """In CUDA simulation, Jacobi must not leak ping-pong buffers (0 DtoH downloads) and both
   Jacobi and Kabsch must have zero unknown_allocs so auto-CUDA peak cache hits every call."""
   script = """
@@ -265,7 +308,7 @@ print("OK")
 """
   env = dict(os.environ)
   env["PARAKEET_CUDA_SIMULATE"] = "1"
-  env["PARAKEET_CACHE_DIR"] = "/tmp/parakeet_test_348"
+  env["PARAKEET_CACHE_DIR"] = str(tmp_path / "cache")
   res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
   assert res.returncode == 0, f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
   assert "OK" in res.stdout
