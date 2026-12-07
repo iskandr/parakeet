@@ -1123,6 +1123,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     self._closure_cells = fn.__closure__
     self._closure_cache: tuple | None = None
     self._mru: tuple | None = None
+    self._mru_ring: list[tuple] = []
     code = fn.__code__
     self._code = code
     simple = not (code.co_flags & (inspect.CO_VARARGS | inspect.CO_VARKEYWORDS)) and not code.co_kwonlyargcount
@@ -1576,7 +1577,18 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       fn_lines = ["def _mru_check(args):", *body]
     exec("\n".join(fn_lines), ns)  # noqa: S102
     # auto_slot: [cached_key, cached_peak] populated lazily on first steady-state auto_cuda hit
-    self._mru = (cfg_gen, eff_backend_name, table, ns["_mru_check"], [None, None])
+    entry = (cfg_gen, eff_backend_name, table, ns["_mru_check"], [None, None])
+    prev = self._mru
+    if prev is not None:
+      if prev[0] == cfg_gen and prev[2] is table:
+        ring = [e for e in self._mru_ring if e[0] == cfg_gen and e[2] is table]
+        ring.insert(0, prev)
+        if len(ring) > 7:
+          del ring[7:]
+        self._mru_ring = ring
+      else:
+        self._mru_ring = []
+    self._mru = entry
 
   def __call__(self, *args, **kwargs):
     backend_kw = kwargs.pop("_backend", None) if kwargs else None
@@ -1594,58 +1606,67 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       mem_info = None
       if explicit_budget == 0:
         mru = self._mru
+        hit = None
         if mru is not None:
           hit = self._check_mru(mru, args, backend_name)
-          if hit is not None:
-            if not auto_cuda:
-              return hit[0]._run(hit[1])
-            global _CUDA_AUTO_FNS
-            auto_fns = _CUDA_AUTO_FNS
-            if auto_fns is None:
-              from .backends.cuda import query_cuda_mem_info_fast
-              from .transforms.memory_budget import (
-                _record_cached_direct_plan,
-                auto_footprint_cache_key,
-                is_streaming_active,
-              )
-
-              auto_fns = _CUDA_AUTO_FNS = (
-                query_cuda_mem_info_fast,
-                _record_cached_direct_plan,
-                auto_footprint_cache_key,
-                is_streaming_active,
-              )
-            query_cuda_mem_info_fast, _record_cached_direct_plan, auto_footprint_cache_key, is_streaming_active = (
-              auto_fns
+          if hit is None and self._mru_ring:
+            ring = self._mru_ring
+            for idx, entry in enumerate(ring):
+              hit = self._check_mru(entry, args, backend_name)
+              if hit is not None:
+                ring.pop(idx)
+                ring.insert(0, mru)
+                self._mru = entry
+                mru = entry
+                break
+        if hit is not None:
+          if not auto_cuda:
+            return hit[0]._run(hit[1])
+          global _CUDA_AUTO_FNS
+          auto_fns = _CUDA_AUTO_FNS
+          if auto_fns is None:
+            from .backends.cuda import query_cuda_mem_info_fast
+            from .transforms.memory_budget import (
+              _record_cached_direct_plan,
+              auto_footprint_cache_key,
+              is_streaming_active,
             )
 
-            if is_streaming_active():
-              return hit[0]._run(hit[1])
-            same_shapes = hit[2]
-            auto_slot = mru[4]
-            cache_key = None
-            cached_peak = None
-            if same_shapes and auto_slot[1] is not None:
-              cache_key = auto_slot[0]
-              cached_peak = auto_slot[1]
-            else:
-              peak_cache = getattr(hit[0], "_auto_peak_cache", None)
-              if peak_cache is not None:
-                cache_key = auto_footprint_cache_key(tuple(hit[1]), spec=hit[0])
-                if cache_key is not None:
-                  cached_peak = peak_cache.get(cache_key)
-                  if same_shapes and cached_peak is not None:
-                    auto_slot[0] = cache_key
-                    auto_slot[1] = cached_peak
-            mem_info = query_cuda_mem_info_fast(cached_peak)
-            if mem_info is None:
-              return hit[0]._run(hit[1])
-            budget = max(1, int(mem_info[0] * 0.80))
-            if cached_peak is not None and cached_peak <= budget:
-              _record_cached_direct_plan(
-                hit[0], cache_key, backend_name, cached_peak, budget, int(mem_info[0]), int(mem_info[1])
-              )
-              return hit[0]._run(hit[1])
+            auto_fns = _CUDA_AUTO_FNS = (
+              query_cuda_mem_info_fast,
+              _record_cached_direct_plan,
+              auto_footprint_cache_key,
+              is_streaming_active,
+            )
+          query_cuda_mem_info_fast, _record_cached_direct_plan, auto_footprint_cache_key, is_streaming_active = auto_fns
+
+          if is_streaming_active():
+            return hit[0]._run(hit[1])
+          same_shapes = hit[2]
+          auto_slot = mru[4]
+          cache_key = None
+          cached_peak = None
+          if same_shapes and auto_slot[1] is not None:
+            cache_key = auto_slot[0]
+            cached_peak = auto_slot[1]
+          else:
+            peak_cache = getattr(hit[0], "_auto_peak_cache", None)
+            if peak_cache is not None:
+              cache_key = auto_footprint_cache_key(tuple(hit[1]), spec=hit[0])
+              if cache_key is not None:
+                cached_peak = peak_cache.get(cache_key)
+                if same_shapes and cached_peak is not None:
+                  auto_slot[0] = cache_key
+                  auto_slot[1] = cached_peak
+          mem_info = query_cuda_mem_info_fast(cached_peak)
+          if mem_info is None:
+            return hit[0]._run(hit[1])
+          budget = max(1, int(mem_info[0] * 0.80))
+          if cached_peak is not None and cached_peak <= budget:
+            _record_cached_direct_plan(
+              hit[0], cache_key, backend_name, cached_peak, budget, int(mem_info[0]), int(mem_info[1])
+            )
+            return hit[0]._run(hit[1])
       if backend_name == "python" or normalize_backend(backend_name) == "python":
         return self.fn(*args)
       if explicit_budget > 0:
@@ -1699,6 +1720,15 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         hit = self._check_mru(mru, args, backend_name)
         if hit is not None:
           return hit[0], hit[1], ()
+        if self._mru_ring:
+          ring = self._mru_ring
+          for idx, entry in enumerate(ring):
+            hit = self._check_mru(entry, args, backend_name)
+            if hit is not None:
+              ring.pop(idx)
+              ring.insert(0, mru)
+              self._mru = entry
+              return hit[0], hit[1], ()
     names, values = self._bind(args, kwargs)
     leaves: list = []
     fixups: list = []

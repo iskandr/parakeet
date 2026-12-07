@@ -1269,6 +1269,29 @@ def _join_sign(s0: str | None, s1: str | None) -> str | None:
   return None
 
 
+def _excludes_signed_min(
+  arg: ir.Expr,
+  dst_tp: ScalarType,
+  var_signs: dict[int, str],
+  buf_signs: dict[int, str] | None,
+) -> bool:
+  """Return True only when signed integer ``arg`` is proven strictly greater than ``INT_MIN`` for ``dst_tp``."""
+  s = infer_expr_sign(arg, var_signs, buf_signs)
+  if s in ("pos", "nonneg"):
+    return True
+  if isinstance(arg, ir.Const) and not isinstance(arg.value, bool):
+    try:
+      min_val = -(1 << (dst_tp.bits - 1))
+      return int(arg.value) > min_val
+    except (TypeError, ValueError):
+      return False
+  if isinstance(arg, ir.Cast):
+    src = arg.arg.type.strong
+    if src.kind in ("i", "u", "b") and src.bits < dst_tp.bits:
+      return True
+  return False
+
+
 def infer_expr_sign(
   e: ir.Expr,
   var_signs: dict[int, str],
@@ -1330,8 +1353,15 @@ def infer_expr_sign(
   if isinstance(e, ir.Prim):
     op = e.op
     tp = e.type.strong
-    if op in ("exp", "exp2", "abs", "fabs", "sqrt"):
+    if op in ("exp", "exp2", "fabs", "sqrt"):
       return "nonneg"
+    if op == "abs" and len(e.args) == 1:
+      if tp.kind in ("f", "u", "b"):
+        return "nonneg"
+      if tp.kind == "i":
+        if _excludes_signed_min(e.args[0], tp, var_signs, buf_signs):
+          return "nonneg"
+      return None
     if op == "add" and len(e.args) == 2 and tp.kind == "f":
       s0 = infer_expr_sign(e.args[0], var_signs, buf_signs)
       s1 = infer_expr_sign(e.args[1], var_signs, buf_signs)

@@ -896,26 +896,44 @@ def _same_tree_shape(a: tuple, b: tuple) -> bool:
     return True
   if a[0] == "rec":
     return (
-      a[1].cls is b[1].cls
-      and len(a[2]) == len(b[2])
-      and all(_same_tree_shape(x, y) for x, y in zip(a[2], b[2], strict=True))
+      a[1] == b[1] and len(a[2]) == len(b[2]) and all(_same_tree_shape(x, y) for x, y in zip(a[2], b[2], strict=True))
     )
   return len(a[1]) == len(b[1]) and all(_same_tree_shape(x, y) for x, y in zip(a[1], b[1], strict=True))
 
 
-def _try_flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]] | None:
+def _try_flatten_scalar_tree(
+  el, node, what: str, expected_tree: tuple | None = None
+) -> tuple[tuple, list[Expr]] | None:
   """Recursively flatten a nested tuple/record of scalar leaves into ``(tree, flat_exprs)``.
 
+  When ``expected_tree`` is provided, ``dict`` records with matching key sets are
+  aligned by key name (regardless of insertion order) to match ``expected_tree``.
   Returns ``None`` if any leaf is a non-0d array or non-scalar value.
   """
   from ..syntax.records import record_type as _record_type
 
   rec = _record_type(node)
   if rec is not None:
+    if (
+      rec.cls is dict
+      and expected_tree is not None
+      and expected_tree[0] == "rec"
+      and expected_tree[1].cls is dict
+      and set(rec.names) == set(expected_tree[1].names)
+    ):
+      rec = expected_tree[1]
+      slots = tuple(node[name] for name in rec.names)
+    else:
+      slots = rec.values(node)
+    exp_children = (
+      expected_tree[2]
+      if (expected_tree is not None and expected_tree[0] == "rec" and expected_tree[1] == rec)
+      else (None,) * len(slots)
+    )
     children = []
     flat: list[Expr] = []
-    for slot in rec.values(node):
-      res = _try_flatten_scalar_tree(el, slot, what)
+    for slot, ec in zip(slots, exp_children, strict=True):
+      res = _try_flatten_scalar_tree(el, slot, what, ec)
       if res is None:
         return None
       ch_tree, ch_flat = res
@@ -923,10 +941,15 @@ def _try_flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]] | 
       flat.extend(ch_flat)
     return ("rec", rec, tuple(children)), flat
   if isinstance(node, tuple):
+    exp_children = (
+      expected_tree[1]
+      if (expected_tree is not None and expected_tree[0] == "tuple" and len(expected_tree[1]) == len(node))
+      else (None,) * len(node)
+    )
     children = []
     flat = []
-    for slot in node:
-      res = _try_flatten_scalar_tree(el, slot, what)
+    for slot, ec in zip(node, exp_children, strict=True):
+      res = _try_flatten_scalar_tree(el, slot, what, ec)
       if res is None:
         return None
       ch_tree, ch_flat = res
@@ -940,8 +963,8 @@ def _try_flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]] | 
   return None
 
 
-def _flatten_scalar_tree(el, node, what: str) -> tuple[tuple, list[Expr]]:
-  res = _try_flatten_scalar_tree(el, node, what)
+def _flatten_scalar_tree(el, node, what: str, expected_tree: tuple | None = None) -> tuple[tuple, list[Expr]]:
+  res = _try_flatten_scalar_tree(el, node, what, expected_tree)
   if res is None:
     raise el.error(
       TypeInferenceError,
@@ -970,7 +993,7 @@ def _infer_structured_acc_types(
       acc_obj = _rebuild_map_tree(init_tree, tuple(acc_vars))
       with el.trial() as blk:
         r = combine(acc_obj, x_var)
-        r_tree, r_flat = _flatten_scalar_tree(el, r, what)
+        r_tree, r_flat = _flatten_scalar_tree(el, r, what, init_tree)
         if not _same_tree_shape(r_tree, init_tree):
           raise el.error(
             TypeInferenceError,
@@ -1060,7 +1083,7 @@ def _reduce_structured_values(
   with el.in_block(combine_block, loop=True):
     acc_obj = _rebuild_map_tree(init_tree, tuple(a_vars))
     res_raw = combine(acc_obj, b0)
-    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what)
+    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what, init_tree)
     if not _same_tree_shape(res_tree, init_tree):
       raise el.error(TypeInferenceError, f"the function passed to {what} must preserve the accumulator structure")
     combined_vals = [cast(rv, t) for rv, t in zip(res_flat, acc_types, strict=True)]
@@ -1303,7 +1326,7 @@ def _scan_structured_values(el, n: Expr, elem, combine, init, x_type: ScalarType
   combine_block: list = []
   with el.in_block(combine_block, loop=True):
     res_raw = combine(_rebuild_map_tree(init_tree, tuple(a_vars)), b0)
-    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what)
+    res_tree, res_flat = _flatten_scalar_tree(el, res_raw, what, init_tree)
     if not _same_tree_shape(res_tree, init_tree):
       raise el.error(TypeInferenceError, f"the function passed to {what} must preserve the accumulator structure")
     combined_vals = [cast(rv, t) for rv, t in zip(res_flat, acc_types, strict=True)]

@@ -232,10 +232,8 @@ def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: 
   exact = _eval_int_expr(e, env)
   if exact is not None:
     return exact
-  if not chunk_upper:
-    return None
   if isinstance(e, ir.Var):
-    return chunk_upper.get(e.uid)
+    return chunk_upper.get(e.uid) if chunk_upper else None
   if isinstance(e, ir.Cast):
     v = _eval_alloc_count_upper_bound(e.arg, env, chunk_upper)
     if v is None or v < 0:
@@ -246,6 +244,11 @@ def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: 
     bits = int(getattr(strong, "itemsize", 0)) * 8
     max_val = ((1 << bits) - 1) if strong.kind == "u" else ((1 << (bits - 1)) - 1)
     return v if v <= max_val else None
+  if isinstance(e, ir.Prim) and len(e.args) == 2 and e.op == "min":
+    a = _eval_alloc_count_upper_bound(e.args[0], env, chunk_upper)
+    b = _eval_alloc_count_upper_bound(e.args[1], env, chunk_upper)
+    cands = [x for x in (a, b) if x is not None and x >= 0]
+    return min(cands) if cands else None
   if isinstance(e, ir.Prim) and len(e.args) == 2 and e.op in ("mul", "add", "max"):
     a = _eval_alloc_count_upper_bound(e.args[0], env, chunk_upper)
     b = _eval_alloc_count_upper_bound(e.args[1], env, chunk_upper)
@@ -258,6 +261,12 @@ def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: 
     bits = int(getattr(strong, "itemsize", 0)) * 8
     max_val = ((1 << bits) - 1) if strong.kind == "u" else ((1 << (bits - 1)) - 1)
     return res if res <= max_val else None
+  if isinstance(e, ir.Prim) and len(e.args) == 3 and e.op == "select":
+    a = _eval_alloc_count_upper_bound(e.args[1], env, chunk_upper)
+    b = _eval_alloc_count_upper_bound(e.args[2], env, chunk_upper)
+    if a is not None and b is not None and a >= 0 and b >= 0:
+      return max(a, b)
+    return None
   return None
 
 
@@ -916,13 +925,68 @@ def _analyze_body_footprint(
         for_derived_upper.update(_prove_prefix_sum_loop_upper(s, pre_loop_env, buf_sum_upper))
         loop_env.pop(s.var.uid, None)
         loop_cu.pop(s.var.uid, None)
+
+      # Detect loop-invariant scalar swaps (e.g. ping-pong array shape vars swapped at loop end
+      # whose values remain equal to pre_loop_env across every iteration).
+      top_level_assigns = [st for st in s.body if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType)]
+      top_assign_ids = {id(st) for st in top_level_assigns}
+      non_top_mutated: set[int] = set()
+      if isinstance(s, ir.ForRange):
+        non_top_mutated.add(s.var.uid)
       for sub_s in ir.walk_stmts(s.body):
         if isinstance(sub_s, ir.Assign) and not isinstance(sub_s.var.type, BufType):
-          loop_env.pop(sub_s.var.uid, None)
-          loop_cu.pop(sub_s.var.uid, None)
-          env.pop(sub_s.var.uid, None)
-          c_upper.pop(sub_s.var.uid, None)
-          _invalidate_nc_sum(sub_s.var.uid)
+          if id(sub_s) not in top_assign_ids:
+            non_top_mutated.add(sub_s.var.uid)
+        elif isinstance(sub_s, ir.CallSub):
+          for out_v in sub_s.outs:
+            if not isinstance(out_v.type, BufType):
+              non_top_mutated.add(out_v.uid)
+      # Only Break/Continue targeting *this* loop (not nested ForRange/While/ParLoop) affect loop-entry invariance.
+      has_early_flow = False
+      flow_work = list(s.body)
+      while flow_work:
+        fst = flow_work.pop()
+        if isinstance(fst, (ir.Break, ir.Continue)):
+          has_early_flow = True
+          break
+        if isinstance(fst, ir.If):
+          flow_work.extend(fst.then)
+          flow_work.extend(fst.orelse)
+
+      invariant_mutated: dict[int, int] = {}
+      top_mutated = {st.var.uid for st in top_level_assigns} - non_top_mutated
+      if top_mutated and not has_early_flow:
+        inv_env = {uid: val for uid, val in pre_loop_env.items() if uid not in non_top_mutated}
+        for _ in range(len(top_mutated) + 1):
+          sim = dict(inv_env)
+          for st in top_level_assigns:
+            val = _eval_int_expr(st.value, sim)
+            if val is not None:
+              sim[st.var.uid] = val
+            else:
+              sim.pop(st.var.uid, None)
+          dropped = False
+          for uid in list(top_mutated):
+            if uid in inv_env and sim.get(uid) != inv_env[uid]:
+              inv_env.pop(uid, None)
+              dropped = True
+          if not dropped:
+            break
+        for uid in top_mutated:
+          if uid in inv_env:
+            invariant_mutated[uid] = inv_env[uid]
+
+      for sub_s in ir.walk_stmts(s.body):
+        if isinstance(sub_s, ir.Assign) and not isinstance(sub_s.var.type, BufType):
+          if sub_s.var.uid in invariant_mutated:
+            loop_env[sub_s.var.uid] = invariant_mutated[sub_s.var.uid]
+            env[sub_s.var.uid] = invariant_mutated[sub_s.var.uid]
+          else:
+            loop_env.pop(sub_s.var.uid, None)
+            loop_cu.pop(sub_s.var.uid, None)
+            env.pop(sub_s.var.uid, None)
+            c_upper.pop(sub_s.var.uid, None)
+            _invalidate_nc_sum(sub_s.var.uid)
         elif isinstance(sub_s, ir.CallSub):
           buf_sum_upper.clear()
           for out_v in sub_s.outs:

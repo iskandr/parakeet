@@ -1678,29 +1678,31 @@ class _Bufferizer:
         ls = self._lower_legacy_stmt(s.stmt)
         if isinstance(ls, ir.Alloc) and not ls.stack:
           self._own_buf(scope, ls.var)
-        elif isinstance(ls, ir.If) and self.ssa_fn.orig_owned_bufs:
-          # ir.If has no Scope of its own; preserve ownership of any Alloc/Filter/Expand/CallSub
-          # buffers created directly inside its branches that belonged to the enclosing scope.
-          work: list[ir.Stmt] = [*ls.then, *ls.orelse]
-          while work:
-            st = work.pop()
-            if isinstance(st, ir.If):
-              work.extend(st.then)
-              work.extend(st.orelse)
-            elif isinstance(st, ir.Alloc) and not st.stack:
+        elif isinstance(ls, (ir.If, ir.ForRange, ir.While, ir.Release, ir.Assign)) and self.ssa_fn.orig_owned_bufs:
+          # Preserve top-level ownership of any buffers or refcount slots inside legacy
+          # statements that originally belonged to fn.scope.owned (e.g. Alloc/Filter/Expand/
+          # CallSub inside ir.If or ping-pong keep_* slots released inside ir.ForRange/While).
+          for st in ir.walk_stmts([ls]):
+            if isinstance(st, ir.Alloc) and not st.stack:
               if st.var.uid in self.ssa_fn.orig_owned_bufs:
-                self._own_buf(scope, st.var)
+                self._own_buf(self.fn_scope, st.var)
             elif isinstance(st, ir.IndexFilter):
               if st.out.uid in self.ssa_fn.orig_owned_bufs:
-                self._own_buf(scope, st.out)
+                self._own_buf(self.fn_scope, st.out)
             elif isinstance(st, ir.IndexExpand):
               for bv in (st.offsets, *(b for b, _ in st.values)):
                 if bv.uid in self.ssa_fn.orig_owned_bufs:
-                  self._own_buf(scope, bv)
+                  self._own_buf(self.fn_scope, bv)
             elif isinstance(st, ir.CallSub):
               for ov in st.outs:
                 if isinstance(ov.type, BufType) and ov.uid in self.ssa_fn.orig_owned_bufs:
-                  self._own_buf(scope, ov)
+                  self._own_buf(self.fn_scope, ov)
+            elif isinstance(st, ir.Release):
+              if st.var.uid in self.ssa_fn.orig_owned_bufs:
+                self._own_buf(self.fn_scope, st.var)
+            elif isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+              if st.var.uid in self.ssa_fn.orig_owned_bufs:
+                self._own_buf(self.fn_scope, st.var)
         out.append(ls)
 
     return out
