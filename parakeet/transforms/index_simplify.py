@@ -9,9 +9,13 @@ index survives).
 
 from __future__ import annotations
 
+from collections import Counter
+
 from ..ndtypes import BufType, Int64
 from ..syntax import ir
 from ..syntax.ir import (
+  Alloc,
+  ArrayParam,
   Assign,
   Break,
   Cast,
@@ -29,6 +33,9 @@ from ..syntax.ir import (
   While,
 )
 from ..syntax.ops import ONE, iadd, isub
+
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
 
 
 def _is_int64(e: Expr) -> bool:
@@ -70,13 +77,28 @@ def _expr_vars(e: Expr) -> set[int]:
 
 
 class _IndexEnv:
-  __slots__ = ("defs", "div_defs", "rem_defs", "bounded_in", "nonneg", "deps")
+  __slots__ = (
+    "defs",
+    "div_defs",
+    "rem_defs",
+    "bounded_in",
+    "le_bounds",
+    "const_bounds",
+    "safe_bags",
+    "pos_keys",
+    "nonneg",
+    "deps",
+  )
 
   def __init__(self) -> None:
     self.defs: dict[int, Expr] = {}
     self.div_defs: dict[int, tuple[Expr, Expr]] = {}  # q_uid -> (x, d)
     self.rem_defs: dict[int, tuple[Expr, Expr, int]] = {}  # r_uid -> (x, d, q_uid)
     self.bounded_in: dict[int, set[tuple]] = {}  # v_uid -> {ekey(d)} where 0 <= v < d
+    self.le_bounds: dict[int, set[tuple]] = {}  # v_uid -> {ekey(d)} where v <= d
+    self.const_bounds: dict[int, tuple[int, int]] = {}  # v_uid -> (lo, hi) inclusive
+    self.safe_bags: list[Counter[tuple]] = []  # factor bags whose product is proven <= INT64_MAX
+    self.pos_keys: set[tuple] = set()  # ekey(x) proven >= 1 at current program point
     self.nonneg: set[int] = set()
     self.deps: dict[int, set[int]] = {}
 
@@ -86,6 +108,10 @@ class _IndexEnv:
     out.div_defs = dict(self.div_defs)
     out.rem_defs = dict(self.rem_defs)
     out.bounded_in = {k: set(v) for k, v in self.bounded_in.items()}
+    out.le_bounds = {k: set(v) for k, v in self.le_bounds.items()}
+    out.const_bounds = dict(self.const_bounds)
+    out.safe_bags = [Counter(b) for b in self.safe_bags]
+    out.pos_keys = set(self.pos_keys)
     out.nonneg = set(self.nonneg)
     out.deps = {k: set(v) for k, v in self.deps.items()}
     return out
@@ -101,13 +127,19 @@ class _IndexEnv:
         if k not in gone and (dv & gone):
           gone.add(k)
           changed = True
+    gone_keys = {("v", g) for g in gone}
     for g in gone:
       self.defs.pop(g, None)
       self.div_defs.pop(g, None)
       self.rem_defs.pop(g, None)
       self.bounded_in.pop(g, None)
+      self.le_bounds.pop(g, None)
+      self.const_bounds.pop(g, None)
       self.nonneg.discard(g)
       self.deps.pop(g, None)
+    if gone_keys:
+      self.pos_keys.difference_update(gone_keys)
+      self.safe_bags = [b for b in self.safe_bags if not (gone_keys & b.keys())]
 
   def record_assign(self, var: Var, val: Expr) -> None:
     self.invalidate({var.uid})
@@ -126,15 +158,32 @@ class _IndexEnv:
         self.rem_defs[var.uid] = self.rem_defs[v_clean.uid]
       if v_clean.uid in self.bounded_in:
         self.bounded_in[var.uid] = set(self.bounded_in[v_clean.uid])
+      if v_clean.uid in self.le_bounds:
+        self.le_bounds[var.uid] = set(self.le_bounds[v_clean.uid])
+      if v_clean.uid in self.const_bounds:
+        self.const_bounds[var.uid] = self.const_bounds[v_clean.uid]
       if v_clean.uid in self.nonneg:
         self.nonneg.add(var.uid)
+      if ("v", v_clean.uid) in self.pos_keys:
+        self.pos_keys.add(("v", var.uid))
       return
-    if isinstance(v_clean, Const) and v_clean.value >= 0:
-      self.nonneg.add(var.uid)
+    if isinstance(v_clean, Const):
+      iv = int(v_clean.value)
+      self.const_bounds[var.uid] = (iv, iv)
+      if iv >= 0:
+        self.nonneg.add(var.uid)
+      if iv > 0:
+        self.pos_keys.add(("v", var.uid))
       return
     if isinstance(v_clean, Prim) and v_clean.op == "floordiv" and len(v_clean.args) == 2:
       x_e, d_e = _strip_i64_cast(v_clean.args[0]), _strip_i64_cast(v_clean.args[1])
       self.div_defs[var.uid] = (x_e, d_e)
+      if _is_nonneg_expr(x_e, self) and _is_pos_expr(d_e, self):
+        self.nonneg.add(var.uid)
+        xb = _expr_const_bounds(x_e, self)
+        if xb is not None and isinstance(d_e, Const) and int(d_e.value) > 0:
+          dv = int(d_e.value)
+          self.const_bounds[var.uid] = (xb[0] // dv, xb[1] // dv)
       return
     if isinstance(v_clean, Prim) and v_clean.op == "sub" and len(v_clean.args) == 2:
       # r = x - q * d  where q = floordiv(x, d)
@@ -149,11 +198,15 @@ class _IndexEnv:
               self.rem_defs[var.uid] = (x_e, d_cand, q_cand.uid)
               self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
               self.nonneg.add(var.uid)
+              if isinstance(d_cand, Const) and int(d_cand.value) > 0:
+                self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
               return
     if isinstance(v_clean, Prim) and v_clean.op == "mod" and len(v_clean.args) == 2:
       d_cand = _strip_i64_cast(v_clean.args[1])
       self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
       self.nonneg.add(var.uid)
+      if isinstance(d_cand, Const) and int(d_cand.value) > 0:
+        self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
 
 
 def _is_nonneg_expr(e: Expr, env: _IndexEnv) -> bool:
@@ -165,15 +218,150 @@ def _is_nonneg_expr(e: Expr, env: _IndexEnv) -> bool:
   return False
 
 
+def _is_pos_expr(e: Expr, env: _IndexEnv) -> bool:
+  e = _strip_i64_cast(e)
+  if isinstance(e, Const):
+    return isinstance(e.value, int) and e.value > 0
+  return _ekey(e) in env.pos_keys
+
+
+def _expr_const_bounds(e: Expr, env: _IndexEnv) -> tuple[int, int] | None:
+  e = _strip_i64_cast(e)
+  if isinstance(e, Const) and isinstance(e.value, int):
+    iv = int(e.value)
+    return (iv, iv)
+  if isinstance(e, Var):
+    if e.uid in env.const_bounds:
+      return env.const_bounds[e.uid]
+    if e.uid in env.nonneg:
+      best_hi: int | None = None
+      for bk in env.bounded_in.get(e.uid, ()):
+        if bk[0] == "c" and isinstance(bk[3], int) and bk[3] > 0:
+          hi = int(bk[3]) - 1
+          best_hi = hi if best_hi is None else min(best_hi, hi)
+      if best_hi is not None:
+        return (0, best_hi)
+  return None
+
+
+def _factor_bag(e: Expr, env: _IndexEnv) -> Counter[tuple]:
+  fs: list[Expr] = []
+  _mul_factors(e, fs, env)
+  bag: Counter[tuple] = Counter()
+  for f in fs:
+    k = _ekey(f)
+    if k[0] == "c" and k[3] == 1:
+      continue
+    bag[k] += 1
+  return bag
+
+
+def _key_factor_bag(key: tuple, env: _IndexEnv) -> Counter[tuple]:
+  if key[0] == "c" and key[3] == 1:
+    return Counter()
+  if key[0] == "v" and key[1] in env.defs:
+    return _factor_bag(env.defs[key[1]], env)
+  return Counter([key])
+
+
+def _bag_contains(sup: Counter[tuple], sub: Counter[tuple]) -> bool:
+  return all(sup[k] >= cnt for k, cnt in sub.items())
+
+
+def _is_pos_key(key: tuple, env: _IndexEnv) -> bool:
+  if key[0] == "c":
+    return isinstance(key[3], int) and key[3] > 0
+  return key in env.pos_keys
+
+
+def _record_safe_product(env: _IndexEnv, exprs, *, positive: bool = False) -> None:
+  bag: Counter[tuple] = Counter()
+  all_nonneg = True
+  for ex in exprs:
+    ex_c = _strip_i64_cast(ex)
+    fs: list[Expr] = []
+    _mul_factors(ex_c, fs, env)
+    for f in fs:
+      if not _is_nonneg_expr(f, env):
+        all_nonneg = False
+      k = _ekey(f)
+      if k[0] == "c" and k[3] == 1:
+        continue
+      bag[k] += 1
+  if not bag or not all_nonneg:
+    return
+  if bag not in env.safe_bags:
+    env.safe_bags.append(bag)
+  if positive:
+    for k in bag:
+      env.pos_keys.add(k)
+
+
+def _mul_no_overflow(q_part: Expr, den: Expr, env: _IndexEnv, *, with_rem: bool) -> bool:
+  """Return True only when ``q_part * den (+ rem)`` is proven free of signed int64 overflow."""
+  q_c = _strip_i64_cast(q_part)
+  d_c = _strip_i64_cast(den)
+  d_key = _ekey(d_c)
+
+  # 1. Exact constant interval proof when denominator is a positive constant.
+  if isinstance(d_c, Const) and isinstance(d_c.value, int) and d_c.value > 0:
+    qb = _expr_const_bounds(q_c, env)
+    if qb is not None:
+      dv = int(d_c.value)
+      rem_max = dv - 1 if with_rem else 0
+      if qb[0] * dv >= _INT64_MIN and qb[1] * dv + rem_max <= _INT64_MAX:
+        return True
+
+  # 2. Direct cancellation: (qx // d) * d <= qx <= INT64_MAX when qx >= 0, d > 0, no remainder.
+  if not with_rem and isinstance(q_c, Var) and q_c.uid in env.div_defs:
+    qx, qd = env.div_defs[q_c.uid]
+    if _ekey(qd) == d_key and _is_nonneg_expr(qx, env) and _is_pos_expr(d_c, env):
+      return True
+
+  # 3. Safe-product proof: 0 <= q_c < U and U * d_c divides a proven-safe product whose extra factors are >= 1.
+  # With rem in [0, d_c - 1], we have 0 <= q_c * d_c + rem <= U * d_c - 1 < INT64_MAX.
+  if isinstance(q_c, Var) and q_c.uid in env.nonneg and (with_rem or _is_pos_expr(d_c, env)):
+    d_bag = _factor_bag(d_c, env)
+    for u_key in env.bounded_in.get(q_c.uid, ()):
+      need = _key_factor_bag(u_key, env) + d_bag
+      if not need:
+        continue
+      for s_bag in env.safe_bags:
+        if _bag_contains(s_bag, need):
+          extra = s_bag - need
+          if all(_is_pos_key(k, env) for k in extra):
+            return True
+
+  # 4. Quotient of a bounded nonneg index: q_c = qx // d_c where 0 <= qx < B, d_c divides B,
+  #    and B divides a proven-safe product with positive extra factors.
+  if isinstance(q_c, Var) and q_c.uid in env.div_defs and (with_rem or _is_pos_expr(d_c, env)):
+    qx, qd = env.div_defs[q_c.uid]
+    if _ekey(qd) == d_key and isinstance(qx, Var) and qx.uid in env.nonneg:
+      d_bag = _factor_bag(d_c, env)
+      for u_key in env.bounded_in.get(qx.uid, ()):
+        u_bag = _key_factor_bag(u_key, env)
+        if not u_bag or not _bag_contains(u_bag, d_bag):
+          continue
+        for s_bag in env.safe_bags:
+          if _bag_contains(s_bag, u_bag):
+            extra = s_bag - u_bag
+            if all(_is_pos_key(k, env) for k in extra):
+              return True
+
+  return False
+
+
 def _upper_bounds(e: Expr, env: _IndexEnv, depth: int = 4) -> set[tuple]:
   """Return keys ``ekey(d)`` for expressions ``d`` proven ``e <= d``."""
   if depth <= 0:
     return set()
   e = _strip_i64_cast(e)
   out = {_ekey(e)}
-  if isinstance(e, Var) and e.uid in env.defs:
-    e_def = env.defs[e.uid]
-    out |= _upper_bounds(e_def, env, depth - 1)
+  if isinstance(e, Var):
+    out |= env.le_bounds.get(e.uid, set())
+    if e.uid in env.defs:
+      e_def = env.defs[e.uid]
+      out |= _upper_bounds(e_def, env, depth - 1)
   elif isinstance(e, Prim) and e.op == "select" and len(e.args) == 3:
     cond, t_val, f_val = e.args
     if isinstance(cond, Prim) and cond.op in ("lt", "le") and len(cond.args) == 2:
@@ -452,11 +640,16 @@ def _simplify_expr(e: Expr, env: _IndexEnv) -> Expr:
         t0, t1 = pos_n
         for mul_t, rem_t in ((t0, t1), (t1, t0)):
           q_part = _match_mul_by(mul_t, d_key)
-          if q_part is not None and isinstance(rem_t, Var) and d_key in env.bounded_in.get(rem_t.uid, ()):
+          if (
+            q_part is not None
+            and isinstance(rem_t, Var)
+            and d_key in env.bounded_in.get(rem_t.uid, ())
+            and _mul_no_overflow(q_part, den, env, with_rem=True)
+          ):
             return q_part
       elif not neg_n and len(pos_n) == 1:
         q_part = _match_mul_by(pos_n[0], d_key)
-        if q_part is not None and isinstance(den, Const) and den.value > 0:
+        if q_part is not None and _mul_no_overflow(q_part, den, env, with_rem=False):
           return q_part
       return e if all(x is y for x, y in zip(args, e.args)) else Prim(op, args, e.type)
 
@@ -478,6 +671,10 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
     if isinstance(s, Assign):
       s.value = _simplify_expr(s.value, env)
       env.record_assign(s.var, s.value)
+    elif isinstance(s, Alloc):
+      s.count = _simplify_expr(s.count, env)
+      if not s.stack:
+        _record_safe_product(env, [s.count], positive=False)
     elif isinstance(s, Store):
       s.index = _simplify_expr(s.index, env)
       s.value = _simplify_expr(s.value, env)
@@ -504,6 +701,16 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         ubs = _upper_bounds(s.stop, env)
         if ubs:
           inner.bounded_in[s.var.uid] = ubs
+        sb = _expr_const_bounds(s.start, env)
+        eb = _expr_const_bounds(s.stop, env)
+        if sb is not None and eb is not None and sb[0] < eb[1]:
+          inner.const_bounds[s.var.uid] = (sb[0], eb[1] - 1)
+        # Body only executes when stop > start >= 0, so stop >= 1 and every nonneg factor of stop is >= 1.
+        fs_stop: list[Expr] = []
+        _mul_factors(s.stop, fs_stop, env)
+        if fs_stop and all(_is_nonneg_expr(f, env) for f in fs_stop):
+          for f in fs_stop:
+            inner.pos_keys.add(_ekey(f))
       _simplify_block(s.body, inner)
       env.invalidate(mut)
     elif isinstance(s, While):
@@ -521,6 +728,8 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         inner.nonneg.add(s.chunk.uid)
         inner.nonneg.add(s.start.uid)
         inner.nonneg.add(s.stop.uid)
+        inner.le_bounds.setdefault(s.stop.uid, set()).add(_ekey(_strip_i64_cast(s.total)))
+        _record_safe_product(inner, [s.total], positive=True)
         _simplify_block(s.body, inner)
         _dce_parloop_body(s)
         _collapse_chunk_while(s)
@@ -530,8 +739,12 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         ep_env = env.copy()
         ep_env.invalidate(_mutated_in_stmts(st.after) | _mutated_in_stmts(st.before))
         for idx_v, dim_e in zip(st.index, st.shape):
+          dim_c = _strip_i64_cast(dim_e)
           ep_env.nonneg.add(idx_v.uid)
-          ep_env.bounded_in.setdefault(idx_v.uid, set()).add(_ekey(_strip_i64_cast(dim_e)))
+          ep_env.bounded_in.setdefault(idx_v.uid, set()).add(_ekey(dim_c))
+          if isinstance(dim_c, Var):
+            ep_env.nonneg.add(dim_c.uid)
+        _record_safe_product(ep_env, st.shape, positive=True)
         if st.before:
           _simplify_block(st.before, ep_env.copy())
         if st.after:
@@ -743,6 +956,12 @@ def _collapse_chunk_while(pl: ParLoop) -> None:
 def simplify_lowered_indices(fn: ir.Function) -> None:
   """Simplify redundant integer div-mod index arithmetic in lowered ``fn``."""
   env = _IndexEnv()
+  for p in fn.params:
+    if isinstance(p, ArrayParam):
+      for d in p.shape:
+        env.nonneg.add(d.uid)
+      if p.shape:
+        _record_safe_product(env, p.shape, positive=False)
   _simplify_block(fn.body, env)
   for sub in fn.subfunctions:
     simplify_lowered_indices(sub)

@@ -653,9 +653,22 @@ def _flatten_fold_state(el, v, what: str = "fold", expected_tree=None):
       children = tuple(walk(item, ec, out) for item, ec in zip(node, exp_children))
       return ("tuple", rec, type(node), children)
     if (rec := record_type(node)) is not None:
-      vals = rec.values(node)
+      if (
+        rec.cls is dict
+        and exp is not None
+        and exp[0] == "tuple"
+        and exp[1] is not None
+        and exp[1].cls is dict
+        and set(rec.names) == set(exp[1].names)
+      ):
+        rec = exp[1]
+        vals = tuple(node[name] for name in rec.names)
+      else:
+        vals = rec.values(node)
       exp_children = (
-        exp[3] if (exp is not None and exp[0] == "tuple" and len(exp[3]) == len(vals)) else (None,) * len(vals)
+        exp[3]
+        if (exp is not None and exp[0] == "tuple" and exp[1] == rec and len(exp[3]) == len(vals))
+        else (None,) * len(vals)
       )
       children = tuple(walk(item, ec, out) for item, ec in zip(vals, exp_children))
       return ("tuple", rec, rec.cls, children)
@@ -704,7 +717,12 @@ def _same_fold_schema(a, b) -> bool:
     return a[1] is b[1]
   if kind == "array":
     return a[1] is b[1] and a[2] == b[2]
-  return a[2] is b[2] and len(a[3]) == len(b[3]) and all(_same_fold_schema(x, y) for x, y in zip(a[3], b[3]))
+  return (
+    a[1] == b[1]
+    and a[2] is b[2]
+    and len(a[3]) == len(b[3])
+    and all(_same_fold_schema(x, y) for x, y in zip(a[3], b[3]))
+  )
 
 
 def _flatten_emit_output(el, v):
@@ -809,9 +827,22 @@ def _inspect_fold_state(el, v, what: str = "fold", expected_tree=None):
       children = tuple(walk(item, ec) for item, ec in zip(node, exp_children))
       return ("tuple", rec, type(node), children)
     if (rec := record_type(node)) is not None:
-      vals = rec.values(node)
+      if (
+        rec.cls is dict
+        and exp is not None
+        and exp[0] == "tuple"
+        and exp[1] is not None
+        and exp[1].cls is dict
+        and set(rec.names) == set(exp[1].names)
+      ):
+        rec = exp[1]
+        vals = tuple(node[name] for name in rec.names)
+      else:
+        vals = rec.values(node)
       exp_children = (
-        exp[3] if (exp is not None and exp[0] == "tuple" and len(exp[3]) == len(vals)) else (None,) * len(vals)
+        exp[3]
+        if (exp is not None and exp[0] == "tuple" and exp[1] == rec and len(exp[3]) == len(vals))
+        else (None,) * len(vals)
       )
       children = tuple(walk(item, ec) for item, ec in zip(vals, exp_children))
       return ("tuple", rec, rec.cls, children)
@@ -1334,8 +1365,14 @@ def _scan_structured(el, f, x, init, emit=None):
 
   init_flat: list[Expr] | None = None
   if init is not None:
-    _init_tree, init_flat = _flatten_fold_state(el, init, "scan")
-    if len(init_flat) != len(in_arrays):
+    init_tree, init_flat = _flatten_fold_state(el, init, "scan", expected_tree=in_tree)
+    if len(init_flat) != len(in_arrays) or (
+      init_tree[0] == "tuple"
+      and in_tree[0] == "tuple"
+      and in_tree[1] is not None
+      and in_tree[1].cls is dict
+      and init_tree[1] != in_tree[1]
+    ):
       raise el.error(TypeInferenceError, "scan() init structure must match the scanned state")
 
   # Infer element & combiner types
@@ -1359,8 +1396,14 @@ def _scan_structured(el, f, x, init, emit=None):
     left_obj = _rebuild_structured_scan_tree(in_tree, left_vars)
     right_obj = _rebuild_structured_scan_tree(in_tree, right_vars)
     merged_raw = el.call(f, [left_obj, right_obj])
-    _m_tree, merged_flat = _flatten_fold_state(el, merged_raw, "scan")
-    if len(merged_flat) != len(acc_types):
+    m_tree, merged_flat = _flatten_fold_state(el, merged_raw, "scan", expected_tree=in_tree)
+    if len(merged_flat) != len(acc_types) or (
+      m_tree[0] == "tuple"
+      and in_tree[0] == "tuple"
+      and in_tree[1] is not None
+      and in_tree[1].cls is dict
+      and m_tree[1] != in_tree[1]
+    ):
       raise el.error(TypeInferenceError, "scan() combiner must preserve the state structure")
     merged_cast = [cast(v, t) for v, t in zip(merged_flat, acc_types, strict=True)]
 
@@ -1916,35 +1959,61 @@ def _flatten_scatter_values(el, v):
   return tree, arrs
 
 
-def _flatten_scatter_scalars(el, v, what: str):
-  """Flatten a tuple or named record of scalars into ``(tree, flat_exprs)``."""
+def _align_scatter_scalars(el, template_tree, v, what: str) -> tuple[tuple, list[Expr]]:
+  """Validate ``v`` against ``template_tree`` and extract scalar ``Expr`` leaves in canonical order.
+
+  Returns ``(canonical_tree, flat_exprs)``. For ``dict`` records, fields are matched by
+  key name (regardless of insertion order) and ordered to match ``template_tree``;
+  mismatched key sets or mismatched record classes raise :class:`TypeInferenceError`.
+  Non-dict positional records (e.g. ``NamedTuple``, dataclass, ``@par.record``) also
+  accept a plain positional ``tuple`` of matching arity (e.g. ``init=(-inf, -1)``).
+  """
   from ..syntax.records import record_type
 
   vals: list[Expr] = []
 
-  def walk(node):
-    rec = record_type(node)
-    if rec is not None:
-      return ("tuple", rec, tuple(walk(item) for item in rec.values(node)))
-    if isinstance(node, tuple):
-      if not node:
-        raise el.error(TypeInferenceError, f"{what} cannot contain an empty tuple")
-      return ("tuple", None, tuple(walk(item) for item in node))
-    s = el.as_scalar(node, what)
-    idx_k = len(vals)
-    vals.append(s)
-    return ("leaf", idx_k)
+  def walk(tmpl, node):
+    if tmpl[0] == "leaf":
+      if record_type(node) is not None or isinstance(node, tuple):
+        raise el.error(TypeInferenceError, f"{what} structure must match structured values")
+      idx_k = len(vals)
+      vals.append(el.as_scalar(node, what))
+      return ("leaf", idx_k)
+    _, rec, children = tmpl
+    node_rec = record_type(node)
+    if rec is None:
+      if node_rec is not None:
+        if node_rec.cls is dict:
+          raise el.error(TypeInferenceError, f"{what} structure must match structured values")
+        node_vals = node_rec.values(node)
+        if len(node_vals) != len(children):
+          raise el.error(TypeInferenceError, f"{what} structure must match structured values")
+        return ("tuple", node_rec, tuple(walk(ch, item) for ch, item in zip(children, node_vals, strict=True)))
+      if not isinstance(node, tuple) or len(node) != len(children):
+        raise el.error(TypeInferenceError, f"{what} structure must match structured values")
+      return ("tuple", None, tuple(walk(ch, item) for ch, item in zip(children, node, strict=True)))
+    if rec.cls is dict:
+      if node_rec is None or node_rec.cls is not dict or set(node_rec.names) != set(rec.names):
+        got_desc = tuple(node_rec.names) if (node_rec is not None and node_rec.cls is dict) else type(node).__name__
+        raise el.error(
+          TypeInferenceError,
+          f"{what} dict keys {got_desc!r} do not match structured values keys {tuple(rec.names)!r}",
+        )
+      return ("tuple", rec, tuple(walk(ch, node[name]) for ch, name in zip(children, rec.names, strict=True)))
+    # Non-dict record (NamedTuple, dataclass, @par.record, etc.): accept same record or plain positional tuple
+    if node_rec is not None:
+      if node_rec != rec:
+        raise el.error(
+          TypeInferenceError,
+          f"{what} record structure ({node_rec.cls.__name__}) must match structured values ({rec.cls.__name__})",
+        )
+      return ("tuple", rec, tuple(walk(ch, item) for ch, item in zip(children, node_rec.values(node), strict=True)))
+    if isinstance(node, tuple) and len(node) == len(children):
+      return ("tuple", None, tuple(walk(ch, item) for ch, item in zip(children, node, strict=True)))
+    raise el.error(TypeInferenceError, f"{what} structure must match structured values")
 
-  tree = walk(v)
+  tree = walk(template_tree, v)
   return tree, vals
-
-
-def _same_scatter_tree_shape(a, b) -> bool:
-  if a[0] != b[0]:
-    return False
-  if a[0] == "leaf":
-    return True
-  return len(a[2]) == len(b[2]) and all(_same_scatter_tree_shape(x, y) for x, y in zip(a[2], b[2]))
 
 
 def _unflatten_scatter_tree(tree, items: list):
@@ -1970,12 +2039,7 @@ def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
   if init is None:
     init_exprs = [None] * len(val_arrays)
   else:
-    init_tree, flat_inits = _flatten_scatter_scalars(el, init, "scatter_reduce() init")
-    if not _same_scatter_tree_shape(val_tree, init_tree):
-      raise el.error(
-        TypeInferenceError,
-        "scatter_reduce() init structure must match structured values",
-      )
+    _, flat_inits = _align_scatter_scalars(el, val_tree, init, "scatter_reduce() init")
     init_exprs = list(flat_inits)
 
   # Allow string ops / native ufuncs to apply field-wise across structured values
@@ -2001,12 +2065,7 @@ def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
       tb = _unflatten_scatter_tree(val_tree, tb_flat)
       with el.trial():
         tr = el.call(f, [ta, tb])
-        ret_tree, ret_flat = _flatten_scatter_scalars(el, tr, "scatter_reduce() combiner result")
-        if not _same_scatter_tree_shape(val_tree, ret_tree):
-          raise el.error(
-            TypeInferenceError,
-            "scatter_reduce() combiner return structure must match structured values",
-          )
+        _, ret_flat = _align_scatter_scalars(el, val_tree, tr, "scatter_reduce() combiner result")
         r_types = [r.type.strong for r in ret_flat]
       new_types = [join(at, rt).strong for at, rt in zip(acc_types, r_types, strict=True)]
       if all(nt is ot for nt, ot in zip(new_types, acc_types, strict=True)):
@@ -2022,12 +2081,7 @@ def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
   combine_block: list = []
   with el.in_block(combine_block, loop=True):
     res = el.call(f, [_unflatten_scatter_tree(val_tree, a_vars), _unflatten_scatter_tree(val_tree, b_vars)])
-    out_tree, out_flat = _flatten_scatter_scalars(el, res, "scatter_reduce() combiner result")
-    if not _same_scatter_tree_shape(val_tree, out_tree):
-      raise el.error(
-        TypeInferenceError,
-        "scatter_reduce() combiner return structure must match structured values",
-      )
+    out_tree, out_flat = _align_scatter_scalars(el, val_tree, res, "scatter_reduce() combiner result")
     combined_exprs = [cast(e, t) for e, t in zip(out_flat, acc_types, strict=True)]
 
   laws = analyze_combiner_ir(combine_block, a_vars, b_vars, combined_exprs)
