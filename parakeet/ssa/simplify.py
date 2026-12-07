@@ -4,18 +4,33 @@ Includes:
 * **Filter-Reduce Fusion** (``Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)``):
   eliminates the temporary index compaction buffer and two-pass prefix sum when a
   0/1 boolean ``ssa.Expand(is_filter=True)`` feeds exclusively into an ``ssa.Reduce``.
-* **Dead Pure SSA Elimination**: removes unused pure ``SliceView`` / ``ssa.Const``
+* **Expanding-Map & Cheap Pointwise Rematerialization** (:func:`ssa_rematerialize_expanding_maps`):
+  rematerializes pure cheap pointwise maps and strictly expanding maps whose
+  consumers contract along axes without amplification, eliminating ``O(N^2)``
+  multi-use intermediate tensors across control flow and multi-axis reductions.
+* **Dead Pure SSA Elimination**: removes unused pure ``SliceView`` / ``ssa.Map``
   nodes left behind by rewrites.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from ..ndtypes import Bool, Int64, ScalarType
 from ..syntax import ir
 from . import ir as ssa
+from .analysis import (
+  CHEAP_FUSE_COST,
+  clone_ssa_block,
+  count_ssa_uses,
+  is_expanding_map,
+  ssa_map_cost,
+  ssa_map_is_pure,
+)
 from .ir import (
   SliceView,
   TensorGet,
+  TensorType,
   ssa_stmt_defs,
   ssa_stmt_reads,
   ssa_sub_blocks,
@@ -24,40 +39,13 @@ from .ir import (
   walk_ssa_stmts,
 )
 
+MAX_EXPANDING_REMAT_USES = 8
+MAX_CHEAP_REMAT_USES = 8
+
 
 def _count_ssa_uses(fn: ssa.Function) -> dict[int, int]:
-  """Count total occurrences of every ``ssa.Val`` uid across statements and function results."""
-  counts: dict[int, int] = {}
-
-  def _add_expr(e: ir.Expr) -> None:
-    for node in walk_ssa_expr(e):
-      if isinstance(node, ssa.Val):
-        counts[node.uid] = counts.get(node.uid, 0) + 1
-
-  for s in walk_ssa_stmts(fn.body):
-    for e in ssa_stmt_reads(s):
-      _add_expr(e)
-    if isinstance(s, ssa.Reduce):
-      for f in s.folds:
-        for st in f.combine:
-          for ex in ir.stmt_exprs(st):
-            _add_expr(ex)
-    elif isinstance(s, ssa.Recur) and s.scan_fold is not None:
-      for st in s.scan_fold.combine:
-        for ex in ir.stmt_exprs(st):
-          _add_expr(ex)
-
-  for r in fn.results:
-    if isinstance(r, ir.ArrayResult):
-      _add_expr(r.buf)
-      _add_expr(r.offset)
-      for d in r.shape:
-        _add_expr(d)
-      for st in r.strides:
-        _add_expr(st)
-    elif isinstance(r, ir.Expr):
-      _add_expr(r)
-  return counts
+  """Backward-internal alias delegating to :func:`parakeet.ssa.analysis.count_ssa_uses`."""
+  return count_ssa_uses(fn)
 
 
 def _replace_tensor_get_1d(e: ir.Expr, target_tensor: ssa.Val, index_var: ir.Var, replacement: ir.Expr) -> ir.Expr:
@@ -490,11 +478,544 @@ def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, in
   return changed
 
 
+def _const_int(e: ir.Expr) -> int | None:
+  if isinstance(e, ir.Const) and isinstance(e.value, int) and not isinstance(e.value, bool):
+    return int(e.value)
+  return None
+
+
+def _collect_fn_result_uids(fn: ssa.Function) -> set[int]:
+  uids: set[int] = set()
+
+  def _scan(e: ir.Expr) -> None:
+    for node in walk_ssa_expr(e):
+      if isinstance(node, ssa.Val):
+        uids.add(node.uid)
+
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      _scan(r.buf)
+      _scan(r.offset)
+      for d in r.shape:
+        _scan(d)
+      for st in r.strides:
+        _scan(st)
+    elif isinstance(r, ir.Expr):
+      _scan(r)
+  return uids
+
+
+@dataclass(slots=True)
+class _TensorUseSite:
+  in_reduce: bool
+  has_enclosing_reduce: bool
+  contracted_axes: tuple[int, ...]
+  missing_map_idx: bool
+  cross_cf: bool
+
+
+def _analyze_tensor_remat_uses(
+  fn: ssa.Function,
+  target: ssa.Val,
+  producer_cf_path: tuple[int, ...],
+) -> tuple[bool, list[_TensorUseSite]]:
+  """Inspect every occurrence of ``target`` across ``fn.body``.
+
+  Returns ``(all_valid, sites)`` where ``all_valid`` is True iff every
+  occurrence of ``target`` in ``fn.body`` is a spliceable
+  ``TensorGet(target, coords)`` inside ``ssa.Map`` / ``ssa.Reduce`` /
+  ``ssa.Expand`` / ``ssa.Scatter`` with ``len(coords) == rank(target)``.
+  """
+  assert isinstance(target.ty, TensorType)
+  target_rank = len(target.ty.shape)
+  target_uid = target.uid
+  sites: list[_TensorUseSite] = []
+  valid = True
+
+  def _expr_has_target(e: ir.Expr) -> bool:
+    return any(isinstance(n, ssa.Val) and n.uid == target_uid for n in walk_ssa_expr(e))
+
+  def _dep_vars(e: ir.Expr, local_deps: dict[int, set[int]]) -> set[int]:
+    out: set[int] = set()
+    for n in walk_ssa_expr(e):
+      if isinstance(n, ir.Var):
+        out.add(n.uid)
+      elif isinstance(n, ssa.Val) and n.uid in local_deps:
+        out.update(local_deps[n.uid])
+    return out
+
+  def _scan_spliceable_expr(
+    e: ir.Expr,
+    cf_path: tuple[int, ...],
+    in_consumer_op: bool,
+    non_unit_map_idxs: set[int],
+    reduce_idxs: set[int],
+    local_deps: dict[int, set[int]],
+  ) -> None:
+    nonlocal valid
+    if not valid:
+      return
+    if isinstance(e, TensorGet):
+      for c in e.coords:
+        _scan_spliceable_expr(c, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+        if not valid:
+          return
+      if e.tensor.uid == target_uid:
+        if not in_consumer_op or len(e.coords) != target_rank:
+          valid = False
+          return
+        # Reject self-nested target[... target[...] ...]
+        if any(_expr_has_target(c) for c in e.coords):
+          valid = False
+          return
+        all_coord_vars: set[int] = set()
+        contracted: list[int] = []
+        for ax, c in enumerate(e.coords):
+          cv = _dep_vars(c, local_deps)
+          all_coord_vars.update(cv)
+          if cv & reduce_idxs:
+            contracted.append(ax)
+        missing_map = any(u not in all_coord_vars for u in non_unit_map_idxs)
+        sites.append(
+          _TensorUseSite(
+            in_reduce=bool(contracted),
+            has_enclosing_reduce=bool(reduce_idxs),
+            contracted_axes=tuple(contracted),
+            missing_map_idx=missing_map,
+            cross_cf=(cf_path != producer_cf_path),
+          )
+        )
+      return
+    if isinstance(e, ssa.Val):
+      if e.uid == target_uid:
+        valid = False
+      return
+    if isinstance(e, (ir.Const, ir.Var, ir.Null)):
+      return
+    if isinstance(e, ir.Prim):
+      for a in e.args:
+        _scan_spliceable_expr(a, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+      return
+    if isinstance(e, ir.Cast):
+      _scan_spliceable_expr(e.arg, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+      return
+    if isinstance(e, ir.Load):
+      if _expr_has_target(e.buf):
+        valid = False
+        return
+      _scan_spliceable_expr(e.index, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+      return
+    if isinstance(e, ir.RtCall):
+      for a in e.args:
+        _scan_spliceable_expr(a, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+      return
+    if _expr_has_target(e):
+      valid = False
+
+  def _forbid_expr(e: ir.Expr) -> None:
+    nonlocal valid
+    if valid and _expr_has_target(e):
+      valid = False
+
+  def _scan_block(
+    block: list[ssa.Stmt],
+    cf_path: tuple[int, ...],
+    in_consumer_op: bool,
+    non_unit_map_idxs: set[int],
+    reduce_idxs: set[int],
+    local_deps: dict[int, set[int]],
+  ) -> None:
+    nonlocal valid
+    for s in block:
+      if not valid:
+        return
+      if isinstance(s, ssa.Const):
+        _scan_spliceable_expr(s.value, cf_path, in_consumer_op, non_unit_map_idxs, reduce_idxs, local_deps)
+        if in_consumer_op:
+          deps = _dep_vars(s.value, local_deps)
+          if deps:
+            local_deps[s.result.uid] = deps
+      elif isinstance(s, ssa.Map):
+        for d in s.shape:
+          _forbid_expr(d)
+        new_map_idxs = set(non_unit_map_idxs)
+        for iv, d in zip(s.indices, s.shape):
+          if _const_int(d) != 1:
+            new_map_idxs.add(iv.uid)
+        inner_deps = dict(local_deps)
+        _scan_block(s.body, cf_path, True, new_map_idxs, reduce_idxs, inner_deps)
+        for y in s.yields:
+          _scan_spliceable_expr(y, cf_path, True, new_map_idxs, reduce_idxs, inner_deps)
+      elif isinstance(s, ssa.Reduce):
+        for d in s.shape:
+          _forbid_expr(d)
+        new_red_idxs = reduce_idxs | {v.uid for v in s.indices}
+        inner_deps = dict(local_deps)
+        _scan_block(s.pre, cf_path, True, non_unit_map_idxs, new_red_idxs, inner_deps)
+        if s.where is not None:
+          _scan_spliceable_expr(s.where, cf_path, True, non_unit_map_idxs, new_red_idxs, inner_deps)
+        _scan_block(s.body, cf_path, True, non_unit_map_idxs, new_red_idxs, inner_deps)
+        for f in s.folds:
+          _scan_spliceable_expr(f.value, cf_path, True, non_unit_map_idxs, new_red_idxs, inner_deps)
+          if f.init is not None:
+            _forbid_expr(f.init)
+          for sub in ir.walk_stmts(f.combine):
+            for ex in ir.stmt_exprs(sub):
+              _forbid_expr(ex)
+          _forbid_expr(f.combined)
+          for c in f.carries:
+            _scan_spliceable_expr(c.value, cf_path, True, non_unit_map_idxs, new_red_idxs, inner_deps)
+            if c.init is not None:
+              _forbid_expr(c.init)
+            _forbid_expr(c.combined)
+      elif isinstance(s, ssa.Expand):
+        for d in s.shape:
+          _forbid_expr(d)
+        cnt_deps = dict(local_deps)
+        _scan_block(s.count_body, cf_path, True, non_unit_map_idxs, reduce_idxs, cnt_deps)
+        if s.count_expr is not None:
+          _scan_spliceable_expr(s.count_expr, cf_path, True, non_unit_map_idxs, reduce_idxs, cnt_deps)
+        if s.keep_expr is not None:
+          _scan_spliceable_expr(s.keep_expr, cf_path, True, non_unit_map_idxs, reduce_idxs, cnt_deps)
+        emit_deps = dict(cnt_deps)
+        _scan_block(s.emit_body, cf_path, True, non_unit_map_idxs, reduce_idxs, emit_deps)
+        for e in s.emit_exprs:
+          _scan_spliceable_expr(e, cf_path, True, non_unit_map_idxs, reduce_idxs, emit_deps)
+      elif isinstance(s, ssa.Scatter):
+        for d in s.shape:
+          _forbid_expr(d)
+        for it in s.init_tensors:
+          _forbid_expr(it)
+        if s.dest_size is not None:
+          _forbid_expr(s.dest_size)
+        inner_deps = dict(local_deps)
+        _scan_block(s.body, cf_path, True, non_unit_map_idxs, reduce_idxs, inner_deps)
+        if s.where is not None:
+          _scan_spliceable_expr(s.where, cf_path, True, non_unit_map_idxs, reduce_idxs, inner_deps)
+        for d in s.dests:
+          _scan_spliceable_expr(d, cf_path, True, non_unit_map_idxs, reduce_idxs, inner_deps)
+        for u in s.updates:
+          _scan_spliceable_expr(u.value, cf_path, True, non_unit_map_idxs, reduce_idxs, inner_deps)
+          if u.fold is not None:
+            if u.fold.init is not None:
+              _forbid_expr(u.fold.init)
+            for sub in ir.walk_stmts(u.fold.combine):
+              for ex in ir.stmt_exprs(sub):
+                _forbid_expr(ex)
+            _forbid_expr(u.fold.combined)
+            for c in u.fold.carries:
+              if c.init is not None:
+                _forbid_expr(c.init)
+              _forbid_expr(c.combined)
+      elif isinstance(s, ssa.If):
+        if in_consumer_op:
+          _scan_spliceable_expr(s.cond, cf_path, True, non_unit_map_idxs, reduce_idxs, local_deps)
+        else:
+          _forbid_expr(s.cond)
+        then_cf = cf_path if in_consumer_op else (*cf_path, id(s.then))
+        else_cf = cf_path if in_consumer_op else (*cf_path, id(s.orelse))
+        then_deps = dict(local_deps)
+        else_deps = dict(local_deps)
+        _scan_block(s.then, then_cf, in_consumer_op, non_unit_map_idxs, reduce_idxs, then_deps)
+        _scan_block(s.orelse, else_cf, in_consumer_op, non_unit_map_idxs, reduce_idxs, else_deps)
+        for p in s.phis:
+          if in_consumer_op and p.result.is_scalar:
+            _scan_spliceable_expr(p.then_val, then_cf, True, non_unit_map_idxs, reduce_idxs, then_deps)
+            _scan_spliceable_expr(p.else_val, else_cf, True, non_unit_map_idxs, reduce_idxs, else_deps)
+          else:
+            _forbid_expr(p.then_val)
+            _forbid_expr(p.else_val)
+      elif isinstance(s, ssa.ForRange):
+        _forbid_expr(s.start)
+        _forbid_expr(s.stop)
+        _forbid_expr(s.step)
+        for c in s.carries:
+          _forbid_expr(c.init)
+          _forbid_expr(c.next_val)
+        _scan_block(s.body, (*cf_path, id(s.body)), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps))
+      elif isinstance(s, ssa.While):
+        if s.cond is not None:
+          _forbid_expr(s.cond)
+        for c in s.carries:
+          _forbid_expr(c.init)
+          _forbid_expr(c.next_val)
+        for sub in walk_ssa_stmts(s.cond_body):
+          for ex in ssa_stmt_reads(sub):
+            _forbid_expr(ex)
+        _scan_block(s.body, (*cf_path, id(s.body)), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps))
+      else:
+        # Recur, SliceView, SetItem, SetSlice, LiteralTensor, Bridge*, Check, CallSub, LegacyStmt, Checkpoint, CustomAD, StopGrad
+        for sub in walk_ssa_stmts([s]):
+          for ex in ssa_stmt_reads(sub):
+            _forbid_expr(ex)
+
+  _scan_block(fn.body, (id(fn.body),), False, set(), set(), {})
+  return valid, sites
+
+
+def _rewrite_expr_remat(
+  e: ir.Expr,
+  target_uid: int,
+  producer: ssa.Map,
+  emitted: list[ssa.Stmt],
+  counter: list[int],
+) -> ir.Expr:
+  if isinstance(e, TensorGet):
+    new_coords = tuple(_rewrite_expr_remat(c, target_uid, producer, emitted, counter) for c in e.coords)
+    if e.tensor.uid == target_uid:
+      counter[0] += 1
+      vm: dict[int, ir.Expr] = {iv.uid: coord for iv, coord in zip(producer.indices, new_coords)}
+      sm: dict[int, ir.Expr] = {}
+      cloned_body = clone_ssa_block(producer.body, vm, sm, suffix=f"_rm{counter[0]}")
+      emitted.extend(cloned_body)
+      return subst_ssa_expr(producer.yields[0], vm, sm)
+    if all(x is y for x, y in zip(new_coords, e.coords)):
+      return e
+    return TensorGet(e.tensor, new_coords)
+  if isinstance(e, (ir.Const, ir.Var, ir.Null, ssa.Val)):
+    return e
+  if isinstance(e, ir.Prim):
+    args = tuple(_rewrite_expr_remat(a, target_uid, producer, emitted, counter) for a in e.args)
+    return e if all(x is y for x, y in zip(args, e.args)) else ir.Prim(e.op, args, e.type)
+  if isinstance(e, ir.Cast):
+    arg = _rewrite_expr_remat(e.arg, target_uid, producer, emitted, counter)
+    return e if arg is e.arg else ir.Cast(arg, e.type)
+  if isinstance(e, ir.Load):
+    idx = _rewrite_expr_remat(e.index, target_uid, producer, emitted, counter)
+    return e if idx is e.index else ir.Load(e.buf, idx)
+  if isinstance(e, ir.RtCall):
+    args = tuple(_rewrite_expr_remat(a, target_uid, producer, emitted, counter) for a in e.args)
+    return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
+  return e
+
+
+def _apply_remat_in_block(
+  block: list[ssa.Stmt],
+  target_uid: int,
+  producer: ssa.Map,
+  counter: list[int],
+) -> None:
+  out: list[ssa.Stmt] = []
+  for s in block:
+    if s is producer:
+      continue
+    if isinstance(s, ssa.Const):
+      pre: list[ssa.Stmt] = []
+      nv = _rewrite_expr_remat(s.value, target_uid, producer, pre, counter)
+      out.extend(pre)
+      s.value = nv
+      out.append(s)
+    elif isinstance(s, ssa.Map):
+      _apply_remat_in_block(s.body, target_uid, producer, counter)
+      new_yields: list[ir.Expr] = []
+      for y in s.yields:
+        pre = []
+        ny = _rewrite_expr_remat(y, target_uid, producer, pre, counter)
+        s.body.extend(pre)
+        new_yields.append(ny)
+      s.yields = tuple(new_yields)
+      out.append(s)
+    elif isinstance(s, ssa.Reduce):
+      _apply_remat_in_block(s.pre, target_uid, producer, counter)
+      if s.where is not None:
+        pre = []
+        s.where = _rewrite_expr_remat(s.where, target_uid, producer, pre, counter)
+        s.pre.extend(pre)
+      _apply_remat_in_block(s.body, target_uid, producer, counter)
+      new_folds: list[ir.Fold] = []
+      for f in s.folds:
+        pre = []
+        nfv = _rewrite_expr_remat(f.value, target_uid, producer, pre, counter)
+        s.body.extend(pre)
+        new_carries: list[ir.Carry] = []
+        for c in f.carries:
+          cpre: list[ssa.Stmt] = []
+          ncv = _rewrite_expr_remat(c.value, target_uid, producer, cpre, counter)
+          s.body.extend(cpre)
+          new_carries.append(ir.Carry(c.result, ncv, c.a, c.b, c.combined, c.init))
+        new_folds.append(ir.Fold(f.result, nfv, f.a, f.b, f.combine, f.combined, f.init, f.op, f.empty, new_carries))
+      s.folds = tuple(new_folds)
+      out.append(s)
+    elif isinstance(s, ssa.Expand):
+      _apply_remat_in_block(s.count_body, target_uid, producer, counter)
+      if s.count_expr is not None:
+        pre = []
+        s.count_expr = _rewrite_expr_remat(s.count_expr, target_uid, producer, pre, counter)
+        s.count_body.extend(pre)
+      if s.keep_expr is not None:
+        pre = []
+        s.keep_expr = _rewrite_expr_remat(s.keep_expr, target_uid, producer, pre, counter)
+        s.count_body.extend(pre)
+      _apply_remat_in_block(s.emit_body, target_uid, producer, counter)
+      new_emits: list[ir.Expr] = []
+      for e in s.emit_exprs:
+        pre = []
+        ne = _rewrite_expr_remat(e, target_uid, producer, pre, counter)
+        s.emit_body.extend(pre)
+        new_emits.append(ne)
+      s.emit_exprs = tuple(new_emits)
+      out.append(s)
+    elif isinstance(s, ssa.Scatter):
+      _apply_remat_in_block(s.body, target_uid, producer, counter)
+      if s.where is not None:
+        pre = []
+        s.where = _rewrite_expr_remat(s.where, target_uid, producer, pre, counter)
+        s.body.extend(pre)
+      new_dests: list[ir.Expr] = []
+      for d in s.dests:
+        pre = []
+        nd = _rewrite_expr_remat(d, target_uid, producer, pre, counter)
+        s.body.extend(pre)
+        new_dests.append(nd)
+      s.dests = tuple(new_dests)
+      new_updates: list[ssa.ScatterUpdate] = []
+      for u in s.updates:
+        pre = []
+        nuv = _rewrite_expr_remat(u.value, target_uid, producer, pre, counter)
+        s.body.extend(pre)
+        new_updates.append(ssa.ScatterUpdate(nuv, u.op, u.fold, u.associative, u.commutative))
+      s.updates = tuple(new_updates)
+      out.append(s)
+    elif isinstance(s, ssa.If):
+      pre = []
+      s.cond = _rewrite_expr_remat(s.cond, target_uid, producer, pre, counter)
+      out.extend(pre)
+      _apply_remat_in_block(s.then, target_uid, producer, counter)
+      _apply_remat_in_block(s.orelse, target_uid, producer, counter)
+      new_phis: list[ssa.Phi] = []
+      for p in s.phis:
+        tpre: list[ssa.Stmt] = []
+        ntv = _rewrite_expr_remat(p.then_val, target_uid, producer, tpre, counter)
+        s.then.extend(tpre)
+        epre: list[ssa.Stmt] = []
+        nev = _rewrite_expr_remat(p.else_val, target_uid, producer, epre, counter)
+        s.orelse.extend(epre)
+        new_phis.append(ssa.Phi(p.result, ntv, nev))
+      s.phis = tuple(new_phis)
+      out.append(s)
+    elif isinstance(s, ssa.ForRange):
+      _apply_remat_in_block(s.body, target_uid, producer, counter)
+      out.append(s)
+    elif isinstance(s, ssa.While):
+      _apply_remat_in_block(s.body, target_uid, producer, counter)
+      out.append(s)
+    else:
+      out.append(s)
+  block[:] = out
+
+
+def _collect_candidate_maps(
+  block: list[ssa.Stmt],
+  cf_path: tuple[int, ...],
+  out: list[tuple[ssa.Map, tuple[int, ...]]],
+) -> None:
+  """Collect pure single-result ``ssa.Map`` statements from top-level and structured CF blocks (innermost first)."""
+  for s in block:
+    if isinstance(s, ssa.ForRange):
+      _collect_candidate_maps(s.body, (*cf_path, id(s.body)), out)
+    elif isinstance(s, ssa.While):
+      _collect_candidate_maps(s.body, (*cf_path, id(s.body)), out)
+    elif isinstance(s, ssa.If):
+      _collect_candidate_maps(s.then, (*cf_path, id(s.then)), out)
+      _collect_candidate_maps(s.orelse, (*cf_path, id(s.orelse)), out)
+    elif isinstance(s, ssa.Map) and len(s.results) == 1 and len(s.yields) == 1:
+      out.append((s, cf_path))
+
+
+def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
+  """Rematerialize pure cheap pointwise maps and strictly expanding maps into their consumers.
+
+  For any pure, unordered, non-escaping single-result ``ssa.Map`` ``P`` defining
+  ``%t: TensorType(elt, S)`` whose uses are exclusively ``TensorGet(%t, coords)``
+  inside ``ssa.Map`` / ``ssa.Reduce`` / ``ssa.Expand`` / ``ssa.Scatter``
+  (including across ``ssa.ForRange`` / ``ssa.If`` / ``ssa.While`` bodies),
+  rematerializes ``P`` into every consumer site when:
+
+  (a) ``P`` is a cheap pointwise map (no nested operators/control flow,
+      ``ssa_map_cost(P) <= CHEAP_FUSE_COST``) with bounded fan-out and no
+      contraction-axis amplification; OR
+  (b) ``P`` is a strictly expanding map (:func:`is_expanding_map`) whose
+      consumers each reduce along at least one axis of ``S`` without outer-axis
+      amplification, with bounded fan-out (preserving single-axis same-block
+      contractions for downstream tiled BLAS / monoidal-tile lowering).
+  """
+  result_uids = _collect_fn_result_uids(fn)
+  any_changed = False
+  counter = [0]
+
+  while True:
+    use_counts = count_ssa_uses(fn)
+    candidates: list[tuple[ssa.Map, tuple[int, ...]]] = []
+    _collect_candidate_maps(fn.body, (id(fn.body),), candidates)
+    # Process cheap pointwise maps first (e.g. `s2 = c + u[:, None]`) so downstream
+    # uses of their upstream expanding producer (`c`) become directly visible.
+    candidates.sort(key=lambda pair: ssa_map_cost(pair[0]))
+
+    step_changed = False
+    for prod, prod_cf in candidates:
+      res = prod.results[0]
+      if not res.is_tensor or res.uid in result_uids:
+        continue
+      if use_counts.get(res.uid, 0) == 0:
+        continue
+      if not ssa_map_is_pure(prod):
+        continue
+
+      all_valid, sites = _analyze_tensor_remat_uses(fn, res, prod_cf)
+      if not all_valid or not sites:
+        continue
+
+      n_sites = len(sites)
+      cost = ssa_map_cost(prod)
+      has_inner_op = any(
+        isinstance(st, (ssa.Map, ssa.Reduce, ssa.Recur, ssa.Expand, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If))
+        for st in prod.body
+      )
+      has_inner_reduce = any(isinstance(st, ssa.Reduce) for st in walk_ssa_stmts(prod.body))
+
+      should_remat = False
+
+      # Rule (a): Cheap pointwise map (no inner ops, bounded fan-out, no contraction amplification)
+      if not has_inner_op and cost <= CHEAP_FUSE_COST and n_sites <= MAX_CHEAP_REMAT_USES:
+        no_amp = all((not st.has_enclosing_reduce) or (not st.missing_map_idx) for st in sites)
+        # Only rematerialize cheap maps that either feed reductions or cross control flow
+        # (single-use same-block Map->Map is already fused cleanly).
+        if no_amp and (any(st.in_reduce for st in sites) or any(st.cross_cf for st in sites)):
+          should_remat = True
+
+      # Rule (b): Strictly expanding map whose consumers all contract an axis without amplification
+      if not should_remat and n_sites <= MAX_EXPANDING_REMAT_USES:
+        if all(st.in_reduce and not st.missing_map_idx for st in sites) and is_expanding_map(prod, fn=fn):
+          if not has_inner_reduce:
+            should_remat = True
+          else:
+            # Preserve single-axis same-block contractions (e.g. CCE H @ W.T -> monoid_lse BLAS)
+            # while rematerializing cross-control-flow and multi-axis contractions.
+            cross_cf = any(st.cross_cf for st in sites)
+            distinct_axes = {st.contracted_axes for st in sites}
+            if cross_cf or len(distinct_axes) > 1:
+              should_remat = True
+
+      if should_remat:
+        _apply_remat_in_block(fn.body, res.uid, prod, counter)
+        step_changed = True
+        any_changed = True
+        break
+
+    if not step_changed:
+      break
+
+  return any_changed
+
+
 def _dce_pure_ssa(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
   changed = False
   out: list[ssa.Stmt] = []
   for s in block:
     if isinstance(s, SliceView) and use_counts.get(s.result.uid, 0) == 0:
+      changed = True
+      continue
+    if isinstance(s, ssa.Map) and ssa_map_is_pure(s) and all(use_counts.get(r.uid, 0) == 0 for r in s.results):
       changed = True
       continue
     for sub in ssa_sub_blocks(s):
@@ -506,20 +1027,26 @@ def _dce_pure_ssa(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
   return changed
 
 
-def ssa_algebraic_simplify(fn: ssa.Function, *, fuse_filters: bool = True) -> ssa.Function:
-  """Run algebraic simplifications on ``fn`` in place (including ``Reduce(Expand(0/1, p)) -> Reduce(where=p)``)."""
+def ssa_algebraic_simplify(
+  fn: ssa.Function,
+  *,
+  fuse_filters: bool = True,
+  rematerialize_maps: bool = True,
+) -> ssa.Function:
+  """Run algebraic simplifications on ``fn`` in place (filter-reduce fusion, expanding-map rematerialization, DCE)."""
   any_changed = False
   while True:
-    use_counts = _count_ssa_uses(fn)
+    use_counts = count_ssa_uses(fn)
     c1 = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
-    if c1:
-      use_counts = _count_ssa_uses(fn)
+    c_remat = ssa_rematerialize_expanding_maps(fn) if rematerialize_maps else False
+    if c1 or c_remat:
+      use_counts = count_ssa_uses(fn)
     c2 = _dce_pure_ssa(fn.body, use_counts)
-    if not (c1 or c2):
+    if not (c1 or c_remat or c2):
       break
     any_changed = True
   fn._simplify_changed = any_changed
   return fn
 
 
-__all__ = ["ssa_algebraic_simplify"]
+__all__ = ["ssa_algebraic_simplify", "ssa_rematerialize_expanding_maps"]

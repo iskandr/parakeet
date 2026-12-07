@@ -193,6 +193,60 @@ def _verify_analysis_enabled(options) -> bool:
   return env.strip().lower() not in ("", "0", "false", "no", "off")
 
 
+def _has_cf_with_outer_op_buf(fn: ir.Function) -> bool:
+  """Return True if ``fn`` has a structured ``ForRange`` or ``If`` containing a data-parallel
+  operator that reads a locally-allocated buffer defined outside that control-flow block."""
+  _OP_TYPES = (ir.IndexMap, ir.IndexReduce, ir.IndexFilter, ir.IndexExpand, ir.IndexScatter)
+
+  def _cf_reads_outer(block: list[ir.Stmt], outer_bufs: set[int]) -> bool:
+    for st in ir.walk_stmts(block):
+      if isinstance(st, (ir.Break, ir.Continue, ir.While)):
+        return False
+    for st in ir.walk_stmts(block):
+      if isinstance(st, _OP_TYPES):
+        for sub in ir.walk_stmts([st]):
+          for ex in ir.stmt_exprs(sub):
+            for node in ir.walk_expr(ex):
+              if isinstance(node, ir.Load) and node.buf.uid in outer_bufs:
+                return True
+    return False
+
+  def _scan(block: list[ir.Stmt], outer_bufs: set[int]) -> bool:
+    local_bufs = set(outer_bufs)
+    for s in block:
+      if isinstance(s, ir.Alloc):
+        local_bufs.add(s.var.uid)
+      elif isinstance(s, ir.ForRange):
+        if local_bufs and _cf_reads_outer(s.body, local_bufs):
+          return True
+        if _scan(s.body, local_bufs):
+          return True
+      elif isinstance(s, ir.If):
+        if local_bufs and (_cf_reads_outer(s.then, local_bufs) or _cf_reads_outer(s.orelse, local_bufs)):
+          return True
+        if _scan(s.then, local_bufs) or _scan(s.orelse, local_bufs):
+          return True
+    return False
+
+  return _scan(fn.body, set())
+
+
+def _results_preserve_scalar_types(orig_fn: ir.Function, ssa_fn) -> bool:
+  """Verify that lifting control flow preserved exact weak/strong scalar return types."""
+  if len(orig_fn.results) != len(ssa_fn.results):
+    return False
+  for orig_r, ssa_r in zip(orig_fn.results, ssa_fn.results):
+    if isinstance(orig_r, ir.ArrayResult):
+      if not isinstance(ssa_r, ir.ArrayResult):
+        return False
+    elif isinstance(orig_r, ir.Expr):
+      if isinstance(ssa_r, ir.ArrayResult) or not isinstance(ssa_r, ir.Expr):
+        return False
+      if orig_r.type != ssa_r.type:
+        return False
+  return True
+
+
 def run(fn: ir.Function, options, trace=None) -> None:
   """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
   t_mid0 = time.perf_counter()
@@ -251,12 +305,29 @@ def run(fn: ir.Function, options, trace=None) -> None:
     if "ssa ir" not in off:
       from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
 
-      ssa_fn = lift_ir_to_ssa(fn)
-      if check:
-        verify_ssa(ssa_fn, "after lift_ir_to_ssa")
-      ssa_algebraic_simplify(ssa_fn, fuse_filters="filter fusion" not in off)
-      if check and getattr(ssa_fn, "_simplify_changed", True):
-        verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+      do_remat = bool(options.fusion) and "vertical fusion" not in off
+      ssa_fn = None
+      if do_remat and _has_cf_with_outer_op_buf(fn):
+        cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
+        if _results_preserve_scalar_types(fn, cand_ssa):
+          if check:
+            verify_ssa(cand_ssa, "after lift_ir_to_ssa")
+          ssa_algebraic_simplify(cand_ssa, fuse_filters="filter fusion" not in off, rematerialize_maps=True)
+          if getattr(cand_ssa, "_simplify_changed", False):
+            ssa_fn = cand_ssa
+            if check:
+              verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+      if ssa_fn is None:
+        ssa_fn = lift_ir_to_ssa(fn)
+        if check:
+          verify_ssa(ssa_fn, "after lift_ir_to_ssa")
+        ssa_algebraic_simplify(
+          ssa_fn,
+          fuse_filters="filter fusion" not in off,
+          rematerialize_maps=do_remat,
+        )
+        if check and getattr(ssa_fn, "_simplify_changed", True):
+          verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
       buf_fn = bufferize_ssa_to_ir(ssa_fn)
       fn.params = buf_fn.params
       fn.body = buf_fn.body
