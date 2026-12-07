@@ -1348,6 +1348,23 @@ def _rebuild_structured_scan_tree(tree, items: list):
   return rec.build(built) if rec else tuple(built)
 
 
+def _same_structured_scan_tree(state_tree, in_tree) -> bool:
+  """Recursively validate a flattened fold-state tree against a structured scan input tree."""
+  if in_tree[0] == "leaf":
+    return state_tree[0] == "scalar"
+  if state_tree[0] != "tuple" or in_tree[0] != "tuple" or len(state_tree[3]) != len(in_tree[3]):
+    return False
+  s_rec, i_rec = state_tree[1], in_tree[1]
+  if i_rec is not None and i_rec.cls is dict:
+    if s_rec != i_rec:
+      return False
+  elif s_rec is not None and s_rec.cls is dict:
+    return False
+  elif s_rec is not None and i_rec is not None and s_rec != i_rec:
+    return False
+  return all(_same_structured_scan_tree(sc, ic) for sc, ic in zip(state_tree[3], in_tree[3], strict=True))
+
+
 def _scan_structured(el, f, x, init, emit=None):
   """Structured 1-d scan over a tuple or record of equal-length 1-d arrays.
 
@@ -1366,13 +1383,7 @@ def _scan_structured(el, f, x, init, emit=None):
   init_flat: list[Expr] | None = None
   if init is not None:
     init_tree, init_flat = _flatten_fold_state(el, init, "scan", expected_tree=in_tree)
-    if len(init_flat) != len(in_arrays) or (
-      init_tree[0] == "tuple"
-      and in_tree[0] == "tuple"
-      and in_tree[1] is not None
-      and in_tree[1].cls is dict
-      and init_tree[1] != in_tree[1]
-    ):
+    if len(init_flat) != len(in_arrays) or not _same_structured_scan_tree(init_tree, in_tree):
       raise el.error(TypeInferenceError, "scan() init structure must match the scanned state")
 
   # Infer element & combiner types
@@ -1397,13 +1408,7 @@ def _scan_structured(el, f, x, init, emit=None):
     right_obj = _rebuild_structured_scan_tree(in_tree, right_vars)
     merged_raw = el.call(f, [left_obj, right_obj])
     m_tree, merged_flat = _flatten_fold_state(el, merged_raw, "scan", expected_tree=in_tree)
-    if len(merged_flat) != len(acc_types) or (
-      m_tree[0] == "tuple"
-      and in_tree[0] == "tuple"
-      and in_tree[1] is not None
-      and in_tree[1].cls is dict
-      and m_tree[1] != in_tree[1]
-    ):
+    if len(merged_flat) != len(acc_types) or not _same_structured_scan_tree(m_tree, in_tree):
       raise el.error(TypeInferenceError, "scan() combiner must preserve the state structure")
     merged_cast = [cast(v, t) for v, t in zip(merged_flat, acc_types, strict=True)]
 

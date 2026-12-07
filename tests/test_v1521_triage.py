@@ -41,6 +41,27 @@ def test_344_int64_mul_floordiv_overflow_not_folded():
   # Ensure wrapping actually happened on 2**62 so the test is non-vacuous
   assert int(got_plain[1]) != int(x[1])
 
+  # Negative divisor modulo: r = x % d is negative when d < 0, so q = r // 3 is negative
+  # and q * 3 can wrap below INT64_MIN (Codex PR #350 review reproducer).
+  @par.jit
+  def mod_neg_div_scalar(a, divisor):
+    r = a % divisor
+    q = r // 3
+    return (q * 3) // 3
+
+  @par.jit
+  def mod_neg_div_map(a, divisor):
+    return par.map(lambda v: (((v % divisor) // 3) * 3) // 3, a)
+
+  sx = np.int64(-(2**63) + 1)
+  sd = np.int64(-(2**63))
+  with np.errstate(over="ignore"):
+    exp_neg = int(((((np.array([sx]) % sd) // np.int64(3)) * np.int64(3)) // np.int64(3))[0])
+  assert int(mod_neg_div_scalar(sx, sd)) == exp_neg
+  np.testing.assert_array_equal(
+    mod_neg_div_map(np.array([sx], dtype=np.int64), sd), np.array([exp_neg], dtype=np.int64)
+  )
+
 
 # ---- #345: signed integer abs(INT_MIN) stays negative -------------------------------------
 
@@ -195,6 +216,41 @@ def test_346_reduce_dict_different_insertion_order():
   out = run(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
   assert out["total"] == pytest.approx(20.0)
   assert out["count"] == pytest.approx(4.0)
+
+
+def test_346_scan_nested_dict_order_and_mismatch_validation():
+  """Nested dicts inside tuples in par.scan align valid reordered keys and reject mismatched keys."""
+
+  @par.jit
+  def ok_reordered(x):
+    def add(a, b):
+      return ({"y": a[0]["y"] + b[0]["y"], "x": a[0]["x"] + b[0]["x"]},)
+
+    return par.scan(add, ({"x": x, "y": 10.0 * x},), init=({"y": 100.0, "x": 1.0},))
+
+  @par.jit
+  def bad_nested_init(x):
+    def add(a, b):
+      return ({"x": a[0]["x"] + b[0]["x"], "y": a[0]["y"] + b[0]["y"]},)
+
+    return par.scan(add, ({"x": x, "y": 10.0 * x},), init=({"wrong": 100.0, "x": 1.0},))
+
+  @par.jit
+  def bad_nested_ret(x):
+    def add(a, b):
+      return ({"wrong": a[0]["y"] + b[0]["y"], "x": a[0]["x"] + b[0]["x"]},)
+
+    return par.scan(add, ({"x": x, "y": 10.0 * x},), init=({"x": 1.0, "y": 100.0},))
+
+  arr = np.array([2.0, 3.0], dtype=np.float64)
+  (res,) = ok_reordered(arr)
+  np.testing.assert_allclose(res["x"], [3.0, 6.0])
+  np.testing.assert_allclose(res["y"], [120.0, 150.0])
+
+  with pytest.raises(par.TypeInferenceError):
+    bad_nested_init(arr)
+  with pytest.raises(par.TypeInferenceError):
+    bad_nested_ret(arr)
 
 
 # ---- #347: polymorphic warm JIT dispatch without MRU exec() thrashing ---------------------

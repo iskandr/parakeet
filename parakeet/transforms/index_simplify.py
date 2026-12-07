@@ -196,17 +196,19 @@ class _IndexEnv:
             qx, qd = self.div_defs[q_cand.uid]
             if _ekey(qx) == _ekey(x_e) and _ekey(qd) == _ekey(d_cand):
               self.rem_defs[var.uid] = (x_e, d_cand, q_cand.uid)
-              self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
-              self.nonneg.add(var.uid)
-              if isinstance(d_cand, Const) and int(d_cand.value) > 0:
-                self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
+              if _is_pos_expr(d_cand, self):
+                self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
+                self.nonneg.add(var.uid)
+                if isinstance(d_cand, Const) and int(d_cand.value) > 0:
+                  self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
               return
     if isinstance(v_clean, Prim) and v_clean.op == "mod" and len(v_clean.args) == 2:
       d_cand = _strip_i64_cast(v_clean.args[1])
-      self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
-      self.nonneg.add(var.uid)
-      if isinstance(d_cand, Const) and int(d_cand.value) > 0:
-        self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
+      if _is_pos_expr(d_cand, self):
+        self.bounded_in.setdefault(var.uid, set()).add(_ekey(d_cand))
+        self.nonneg.add(var.uid)
+        if isinstance(d_cand, Const) and int(d_cand.value) > 0:
+          self.const_bounds[var.uid] = (0, int(d_cand.value) - 1)
 
 
 def _is_nonneg_expr(e: Expr, env: _IndexEnv) -> bool:
