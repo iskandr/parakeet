@@ -444,6 +444,9 @@ def main():
     rendered,
   )
   page.write_text(rendered)
+  readme = DOCS.parent / "README.md"
+  if readme.exists():
+    readme.write_text(re.sub(r"v\d+\.\d+\.\d+(?= release report)", release, readme.read_text()))
   render_guide(bundles)
 
 
