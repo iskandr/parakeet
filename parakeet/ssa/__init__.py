@@ -65,6 +65,12 @@ from .ir import (
   walk_ssa_stmts,
 )
 from .lift import lift_ir_to_ssa
+from .passes import (
+  ssa_algebraic_reassociate,
+  ssa_attach_schedules,
+  ssa_fuse_siblings,
+  ssa_fuse_vertical,
+)
 from .simplify import ssa_algebraic_simplify, ssa_rematerialize_expanding_maps
 from .verify import verify_ssa
 
@@ -121,10 +127,14 @@ __all__ = [
   "make_online_lse_fold",
   "reset_ad_stats",
   "select_rematerializable_maps",
+  "ssa_algebraic_reassociate",
   "ssa_algebraic_simplify",
+  "ssa_attach_schedules",
   "ssa_block_cost",
   "ssa_expr_children",
   "ssa_expr_cost",
+  "ssa_fuse_siblings",
+  "ssa_fuse_vertical",
   "ssa_hvp",
   "ssa_jvp",
   "ssa_map_cost",

@@ -458,6 +458,7 @@ class IndexMap(Stmt):
   warp_reduce: WarpRowReducePlan | None = None
   schedule: OpSchedule | None = None
   column_reduce: ColumnReducePlan | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -556,6 +557,7 @@ class IndexReduce(Stmt):
   pre: list[Stmt] = field(default_factory=list)
   where: Expr | None = None
   schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -589,6 +591,7 @@ class IndexFilter(Stmt):
   parallel: bool = False
   loc: SourceLocation | None = None
   schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -632,6 +635,7 @@ class IndexExpand(Stmt):
   parallel: bool = True
   loc: SourceLocation | None = None
   schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -671,6 +675,7 @@ class IndexScan(Stmt):
   parallel: bool = False
   loc: SourceLocation | None = None
   schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -726,6 +731,8 @@ class IndexWavefront(Stmt):
   best_i: Var | None = None
   best_j: Var | None = None
   loc: SourceLocation | None = None
+  schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -962,6 +969,7 @@ class IndexScatter(Stmt):
   loc: SourceLocation | None = None
   where: Expr | None = None
   schedule: OpSchedule | None = None
+  schedule_hint: object | None = None
 
 
 OPERATORS = (IndexMap, IndexReduce, IndexFilter, IndexExpand, IndexScan, IndexWavefront, IndexTile, IndexScatter)

@@ -214,6 +214,7 @@ class Map(Stmt):
   ordered: bool = False
   parallel: bool = True
   schedule_hint: IndexTileHint | None = None
+  op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
 
   def __post_init__(self) -> None:
@@ -260,6 +261,7 @@ class Reduce(Stmt):
   pre: list[Stmt] = field(default_factory=list)
   parallel: bool = False
   schedule_hint: IndexTileHint | None = None
+  op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
 
   def __post_init__(self) -> None:
@@ -352,6 +354,7 @@ class Recur(Stmt):
   max_results: tuple[Val, Val, Val] | None = None
   parallel: bool = False
   schedule_hint: IndexTileHint | None = None
+  op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
 
   def __post_init__(self) -> None:
@@ -424,6 +427,7 @@ class Expand(Stmt):
   keep_expr: ir.Expr | None = None
   parallel: bool = True
   schedule_hint: IndexTileHint | None = None
+  op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
 
   def __post_init__(self) -> None:
@@ -510,6 +514,7 @@ class Scatter(Stmt):
   dest_size: ir.Expr | None = None
   parallel: bool = True
   schedule_hint: IndexTileHint | None = None
+  op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
 
   def __post_init__(self) -> None:
@@ -1204,6 +1209,16 @@ def fmt_ssa_expr(e: ir.Expr) -> str:
   return repr(e)
 
 
+def _fmt_op_schedule_comment(hint: IndexTileHint | None, sched: ir.OpSchedule | None) -> str:
+  parts: list[str] = []
+  if hint is not None:
+    parts.append(f"tile={hint.tile_shape}")
+  if sched is not None:
+    axes_s = ",".join(a.value for a in sched.axes)
+    parts.append(f"sched={sched.dispatch.value}({axes_s})")
+  return f"  # {' '.join(parts)}" if parts else ""
+
+
 def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
   pad = "    " * indent
   out: list[str] = []
@@ -1212,7 +1227,7 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
       lhs = ", ".join(f"{r!r}: {r.ty}" for r in s.results)
       idx = ", ".join(v.name for v in s.indices)
       shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
-      hint = f"  # tile={s.schedule_hint.tile_shape}" if s.schedule_hint is not None else ""
+      hint = _fmt_op_schedule_comment(s.schedule_hint, s.op_schedule)
       out.append(f"{pad}{lhs} = ssa.map ({idx}) over ({shp}):{hint}")
       out.extend(fmt_ssa_block(s.body, indent + 1))
       y = ", ".join(fmt_ssa_expr(e) for e in s.yields)
@@ -1222,7 +1237,8 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
       idx = ", ".join(v.name for v in s.indices)
       shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
       w = "" if s.where is None else f" where {fmt_ssa_expr(s.where)}"
-      out.append(f"{pad}{lhs} = ssa.reduce ({idx}) over ({shp}){w}:")
+      hint = _fmt_op_schedule_comment(s.schedule_hint, s.op_schedule)
+      out.append(f"{pad}{lhs} = ssa.reduce ({idx}) over ({shp}){w}:{hint}")
       out.extend(fmt_ssa_block(s.pre, indent + 1))
       out.extend(fmt_ssa_block(s.body, indent + 1))
       for f in s.folds:
@@ -1233,7 +1249,8 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
       idx = ", ".join(v.name for v in s.indices)
       shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
       b = "" if s.band is None else f", band={fmt_ssa_expr(s.band)}"
-      out.append(f"{pad}{lhs} = ssa.recur ({idx}) over ({shp}{b}) offsets={s.offsets}:")
+      hint = _fmt_op_schedule_comment(s.schedule_hint, s.op_schedule)
+      out.append(f"{pad}{lhs} = ssa.recur ({idx}) over ({shp}{b}) offsets={s.offsets}:{hint}")
       out.extend(fmt_ssa_block(s.step_body, indent + 1))
       if s.next_vals:
         nv = ", ".join(fmt_ssa_expr(e) for e in s.next_vals)
@@ -1244,7 +1261,8 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
       tag = "ssa.expand[filter]" if s.is_filter else "ssa.expand"
       idx = ", ".join(v.name for v in s.indices)
       shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
-      out.append(f"{pad}({flats}), {off}, {s.total_result!r} = {tag} ({idx}) over ({shp}):")
+      hint = _fmt_op_schedule_comment(s.schedule_hint, s.op_schedule)
+      out.append(f"{pad}({flats}), {off}, {s.total_result!r} = {tag} ({idx}) over ({shp}):{hint}")
       out.extend(fmt_ssa_block(s.count_body, indent + 1))
       out.extend(fmt_ssa_block(s.emit_body, indent + 1))
     elif isinstance(s, Scatter):
@@ -1253,7 +1271,8 @@ def fmt_ssa_block(block: list[Stmt], indent: int = 1) -> list[str]:
       ord_s = " ordered" if s.ordered else ""
       idx = ", ".join(v.name for v in s.indices)
       shp = ", ".join(fmt_ssa_expr(d) for d in s.shape)
-      out.append(f"{pad}{lhs} = ssa.scatter[{ops_s}]{ord_s} ({idx}) over ({shp}):")
+      hint = _fmt_op_schedule_comment(s.schedule_hint, s.op_schedule)
+      out.append(f"{pad}{lhs} = ssa.scatter[{ops_s}]{ord_s} ({idx}) over ({shp}):{hint}")
       out.extend(fmt_ssa_block(s.body, indent + 1))
       dst = ", ".join(fmt_ssa_expr(d) for d in s.dests)
       vals = ", ".join(fmt_ssa_expr(u.value) for u in s.updates)

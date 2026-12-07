@@ -206,6 +206,17 @@ def _clone_fold(
   )
 
 
+def _clone_tile_hint(
+  hint: ssa.IndexTileHint | None,
+  vm: dict[int, ir.Expr],
+  sm: dict[int, ir.Expr],
+) -> ssa.IndexTileHint | None:
+  if hint is None:
+    return None
+  new_tile = tuple(subst_ssa_expr(t, vm, sm) if isinstance(t, ir.Expr) else t for t in hint.tile_shape)
+  return ssa.IndexTileHint(tile_shape=new_tile, stages=hint.stages, monoidal_tile=hint.monoidal_tile)
+
+
 def clone_ssa_stmt(
   s: ssa.Stmt,
   var_map: dict[int, ir.Expr] | None = None,
@@ -243,7 +254,8 @@ def clone_ssa_stmt(
       yields=new_yields,
       ordered=s.ordered,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -270,7 +282,8 @@ def clone_ssa_stmt(
       where=new_where,
       pre=new_pre,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -336,7 +349,8 @@ def clone_ssa_stmt(
       track_max=s.track_max,
       max_results=new_max_results,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -388,7 +402,8 @@ def clone_ssa_stmt(
       is_filter=s.is_filter,
       keep_expr=new_keep_expr,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -445,7 +460,8 @@ def clone_ssa_stmt(
       body=new_body,
       dest_size=new_dest_size,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 

@@ -457,8 +457,76 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       for e in ir.stmt_exprs(s):
         check_expr(e, vis_ssa, vis_vars, f"legacy {type(s).__name__}")
 
+  def check_schedule_annotations(
+    op_name: str,
+    s: ssa.Map | ssa.Reduce | ssa.Recur | ssa.Expand | ssa.Scatter,
+    vis_ssa: _ScopedSet,
+    vis_vars: _ScopedSet,
+    *,
+    in_parallel: bool,
+    forbid_parallel_reason: str | None = None,
+  ) -> bool:
+    """Validate ``schedule_hint`` and ``op_schedule`` on any of the 5 core SSA ops.
+
+    Returns whether child blocks execute inside a parallel region.
+    """
+    rank = len(s.shape)
+    hint = s.schedule_hint
+    if hint is not None:
+      if not isinstance(hint, ssa.IndexTileHint):
+        _fail(fn, phase, f"{op_name} schedule_hint must be IndexTileHint, got {type(hint).__name__}")
+      if len(hint.tile_shape) != rank:
+        _fail(
+          fn,
+          phase,
+          f"{op_name} IndexTileHint rank {len(hint.tile_shape)} != op rank {rank}",
+        )
+      for t in hint.tile_shape:
+        if t is None:
+          continue
+        if isinstance(t, int) and not isinstance(t, bool):
+          if t <= 0:
+            _fail(fn, phase, f"{op_name} IndexTileHint tile size must be > 0, got {t}")
+          continue
+        if isinstance(t, ir.Expr):
+          if not _is_int(t.type):
+            _fail(fn, phase, f"{op_name} IndexTileHint tile expr has non-integer type {t.type}")
+          check_expr(t, vis_ssa, vis_vars, f"{op_name} IndexTileHint tile")
+          if isinstance(t, ir.Const) and isinstance(t.value, int) and not isinstance(t.value, bool) and t.value <= 0:
+            _fail(fn, phase, f"{op_name} IndexTileHint tile size must be > 0, got {t.value}")
+          continue
+        _fail(fn, phase, f"{op_name} IndexTileHint tile entry has invalid type {type(t).__name__}")
+
+    sched = s.op_schedule
+    if sched is not None:
+      if not isinstance(sched, ir.OpSchedule):
+        _fail(fn, phase, f"{op_name} op_schedule must be OpSchedule, got {type(sched).__name__}")
+      if len(sched.axes) != rank:
+        _fail(
+          fn,
+          phase,
+          f"{op_name} has rank {rank} but OpSchedule has {len(sched.axes)} axis bindings",
+        )
+      if not isinstance(sched.dispatch, ir.AxisBinding):
+        _fail(fn, phase, f"{op_name} OpSchedule dispatch must be AxisBinding, got {type(sched.dispatch).__name__}")
+      for ax in sched.axes:
+        if not isinstance(ax, ir.AxisBinding):
+          _fail(fn, phase, f"{op_name} OpSchedule axis must be AxisBinding, got {type(ax).__name__}")
+      if sched.is_parallel:
+        if forbid_parallel_reason is not None:
+          _fail(fn, phase, f"{forbid_parallel_reason} must not be scheduled in parallel")
+        if in_parallel:
+          _fail(fn, phase, f"nested parallel {op_name} inside an already-parallel region")
+      return in_parallel or sched.is_parallel
+    return in_parallel
+
   def check_block(
-    block: list[ssa.Stmt], vis_ssa: _ScopedSet, vis_vars: _ScopedSet, *, allow_legacy_in: bool = allow_legacy
+    block: list[ssa.Stmt],
+    vis_ssa: _ScopedSet,
+    vis_vars: _ScopedSet,
+    *,
+    allow_legacy_in: bool = allow_legacy,
+    in_parallel: bool = False,
   ) -> None:
     for s in block:
       if isinstance(s, ssa.Map):
@@ -471,19 +539,21 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
             _fail(fn, phase, f"ssa.Map index {idx_v.name} has non-integer type {idx_v.type}")
-        if s.schedule_hint is not None and len(s.schedule_hint.tile_shape) != len(s.shape):
-          _fail(
-            fn,
-            phase,
-            f"ssa.Map IndexTileHint rank {len(s.schedule_hint.tile_shape)} != map rank {len(s.shape)}",
-          )
+        child_in_par = check_schedule_annotations(
+          "ssa.Map",
+          s,
+          vis_ssa,
+          vis_vars,
+          in_parallel=in_parallel,
+          forbid_parallel_reason="ordered ssa.Map" if s.ordered else None,
+        )
         if len(s.yields) != len(s.results):
           _fail(fn, phase, f"ssa.Map yields count ({len(s.yields)}) != results count ({len(s.results)})")
         ms = vis_ssa.mark()
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         for y, r in zip(s.yields, s.results):
           check_expr(y, vis_ssa, vis_vars, f"ssa.Map yield for {r!r}")
           if not isinstance(y.type, ScalarType):
@@ -516,6 +586,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
             _fail(fn, phase, f"ssa.Reduce index {idx_v.name} has non-integer type {idx_v.type}")
+        child_in_par = check_schedule_annotations("ssa.Reduce", s, vis_ssa, vis_vars, in_parallel=in_parallel)
         for f in s.folds:
           if f.init is not None:
             check_expr(f.init, vis_ssa, vis_vars, f"ssa.Reduce init for {f.result.name}")
@@ -526,12 +597,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.pre, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.pre, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         if s.where is not None:
           if not isinstance(s.where.type, ScalarType):
             _fail(fn, phase, f"ssa.Reduce where guard has non-scalar type {s.where.type}")
           check_expr(s.where, vis_ssa, vis_vars, "ssa.Reduce where")
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         for f in s.folds:
           check_expr(f.value, vis_ssa, vis_vars, f"ssa.Reduce fold value for {f.result.name}")
           for c in f.carries:
@@ -572,6 +643,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
             _fail(fn, phase, f"ssa.Recur index {idx_v.name} has non-integer type {idx_v.type}")
+        child_in_par = check_schedule_annotations("ssa.Recur", s, vis_ssa, vis_vars, in_parallel=in_parallel)
         if not s.offsets:
           _fail(fn, phase, "ssa.Recur must specify at least one causal offset")
         if s.normal is not None and len(s.normal) != rank:
@@ -647,7 +719,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for pg in s.predecessors:
           for v in pg:
             vis_vars.add(v.uid)
-        check_block(s.step_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.step_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         for nv in s.next_vals:
           check_expr(nv, vis_ssa, vis_vars, "ssa.Recur next_val")
         if s.scan_fold is not None:
@@ -672,7 +744,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           vis_vars.add(f.result.uid)
           for c in f.carries:
             vis_vars.add(c.result.uid)
-          check_block(s.scan_emit, vis_ssa, vis_vars)
+          check_block(s.scan_emit, vis_ssa, vis_vars, in_parallel=child_in_par)
           vis_ssa.pop_to(me_s)
           vis_vars.pop_to(me_v)
         vis_ssa.pop_to(ms)
@@ -693,6 +765,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
             _fail(fn, phase, f"ssa.Expand index {idx_v.name} has non-integer type {idx_v.type}")
+        child_in_par = check_schedule_annotations("ssa.Expand", s, vis_ssa, vis_vars, in_parallel=in_parallel)
         if not s.total_result.is_scalar or not _is_int(s.total_result.ty):
           _fail(fn, phase, f"ssa.Expand total_result must be integer scalar, got {s.total_result.ty}")
         if s.offsets_result is not None:
@@ -707,7 +780,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.count_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.count_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         if s.is_filter:
           if s.keep_expr is None:
             _fail(fn, phase, "ssa.Expand(is_filter=True) requires keep_expr")
@@ -732,7 +805,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
             if not _is_int(s.emit_index.type):
               _fail(fn, phase, f"ssa.Expand emit_index {s.emit_index.name} has non-integer type {s.emit_index.type}")
             vis_vars.add(s.emit_index.uid)
-          check_block(s.emit_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+          check_block(s.emit_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
           if len(s.emit_exprs) != len(s.flat_results):
             _fail(
               fn,
@@ -797,6 +870,23 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for idx_v in s.indices:
           if not _is_int(idx_v.type):
             _fail(fn, phase, f"ssa.Scatter index {idx_v.name} has non-integer type {idx_v.type}")
+        scatter_non_par = (
+          "ordered ssa.Scatter"
+          if s.ordered
+          else (
+            "non-commutative ssa.Scatter"
+            if any(u.op == "assign" or not (u.associative and u.commutative) for u in s.updates)
+            else None
+          )
+        )
+        child_in_par = check_schedule_annotations(
+          "ssa.Scatter",
+          s,
+          vis_ssa,
+          vis_vars,
+          in_parallel=in_parallel,
+          forbid_parallel_reason=scatter_non_par,
+        )
         if s.dest_size is not None:
           if not _is_int(s.dest_size.type):
             _fail(fn, phase, f"ssa.Scatter dest_size has non-integer type {s.dest_size.type}")
@@ -807,7 +897,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         mv = vis_vars.mark()
         for v in s.indices:
           vis_vars.add(v.uid)
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=child_in_par)
         for dst_e in s.dests:
           if not _is_int(dst_e.type):
             _fail(fn, phase, f"ssa.Scatter dest has non-integer type {dst_e.type}")
@@ -973,12 +1063,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         check_expr(s.cond, vis_ssa, vis_vars, "ssa.If cond")
         ms = vis_ssa.mark()
         mv = vis_vars.mark()
-        check_block(s.then, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.then, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         for p in s.phis:
           check_expr(p.then_val, vis_ssa, vis_vars, f"ssa.If phi then for {p.result!r}")
         vis_ssa.pop_to(ms)
         then_added_vars = vis_vars.pop_returning(mv)
-        check_block(s.orelse, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.orelse, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         for p in s.phis:
           check_expr(p.else_val, vis_ssa, vis_vars, f"ssa.If phi else for {p.result!r}")
         vis_ssa.pop_to(ms)
@@ -1000,7 +1090,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         vis_vars.add(s.var.uid)
         for c in s.carries:
           define_ssa(c.iter_arg, vis_ssa, "ssa.ForRange carry iter_arg")
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         for c in s.carries:
           check_expr(c.next_val, vis_ssa, vis_vars, f"ssa.ForRange carry next for {c.result!r}")
         vis_ssa.pop_to(ms)
@@ -1016,12 +1106,12 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
         for c in s.carries:
           define_ssa(c.iter_arg, vis_ssa, "ssa.While carry iter_arg")
         if s.cond_body:
-          check_block(s.cond_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+          check_block(s.cond_body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         if s.cond is not None:
           if not isinstance(s.cond.type, ScalarType):
             _fail(fn, phase, f"ssa.While cond has non-scalar type {s.cond.type}")
           check_expr(s.cond, vis_ssa, vis_vars, "ssa.While cond")
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         for c in s.carries:
           check_expr(c.next_val, vis_ssa, vis_vars, f"ssa.While carry next for {c.result!r}")
         vis_ssa.pop_to(ms)
@@ -1041,7 +1131,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           _fail(fn, phase, f"ssa.Checkpoint results ({len(s.results)}) != yields ({len(s.yields)})")
         ms = vis_ssa.mark()
         mv = vis_vars.mark()
-        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in)
+        check_block(s.body, vis_ssa, vis_vars, allow_legacy_in=allow_legacy_in, in_parallel=in_parallel)
         for r, y in zip(s.results, s.yields):
           check_expr(y, vis_ssa, vis_vars, f"ssa.Checkpoint yield for {r!r}")
         vis_ssa.pop_to(ms)
@@ -1062,7 +1152,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           check_expr(inp, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] input")
         ms = vis_ssa.mark()
         mv = vis_vars.mark()
-        check_block(s.primal_body, vis_ssa, vis_vars, allow_legacy_in=True)
+        check_block(s.primal_body, vis_ssa, vis_vars, allow_legacy_in=True, in_parallel=in_parallel)
         for res, ry in zip(s.residuals, s.residual_yields):
           if res.is_scalar:
             check_expr(ry, vis_ssa, vis_vars, f"ssa.CustomAD[{s.name}] residual yield for {res!r}")

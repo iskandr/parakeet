@@ -877,6 +877,7 @@ class _Bufferizer:
         warp_reduce=s.warp_reduce,
         schedule=s.schedule,
         column_reduce=s.column_reduce,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexReduce):
       return ir.IndexReduce(
@@ -891,6 +892,7 @@ class _Bufferizer:
         [self._lower_legacy_stmt(t) for t in s.pre],
         None if s.where is None else lx(s.where),
         schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexScatter):
       return ir.IndexScatter(
@@ -915,6 +917,7 @@ class _Bufferizer:
         s.loc,
         None if s.where is None else lx(s.where),
         schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexScan):
       return ir.IndexScan(
@@ -927,6 +930,7 @@ class _Bufferizer:
         s.parallel,
         s.loc,
         schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexFilter):
       return ir.IndexFilter(
@@ -940,6 +944,7 @@ class _Bufferizer:
         s.parallel,
         s.loc,
         schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexExpand):
       return ir.IndexExpand(
@@ -957,6 +962,7 @@ class _Bufferizer:
         s.parallel,
         s.loc,
         schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.IndexWavefront):
       return ir.IndexWavefront(
@@ -978,6 +984,8 @@ class _Bufferizer:
         s.best_i,
         s.best_j,
         s.loc,
+        schedule=s.schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     if isinstance(s, ir.CallSub):
       return ir.CallSub(s.sub_idx, tuple(lx(a) for a in s.args), s.outs, s.slot_base)
@@ -1056,6 +1064,12 @@ class _Bufferizer:
         s.schedule,
       )
     return s
+
+  def _lower_tile_hint(self, hint: object | None) -> ssa.IndexTileHint | None:
+    if not isinstance(hint, ssa.IndexTileHint):
+      return None
+    lowered_tile = tuple(self._lower_expr(t) if isinstance(t, ir.Expr) else t for t in hint.tile_shape)
+    return ssa.IndexTileHint(tile_shape=lowered_tile, stages=hint.stages, monoidal_tile=hint.monoidal_tile)
 
   def _lower_fold(self, f: ir.Fold) -> ir.Fold:
     lx = self._lower_expr
@@ -1441,7 +1455,20 @@ class _Bufferizer:
           body.append(ir.Store(buf, flat_idx, val))
         if m_scope.owned:
           body.append(ir.ReleaseScope(m_scope))
-        out.append(ir.IndexMap(shape, s.indices, body, m_scope, ordered=s.ordered, parallel=s.parallel, loc=s.loc))
+        map_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+        out.append(
+          ir.IndexMap(
+            shape,
+            s.indices,
+            body,
+            m_scope,
+            ordered=s.ordered,
+            parallel=map_par,
+            loc=s.loc,
+            schedule=s.op_schedule,
+            schedule_hint=self._lower_tile_hint(s.schedule_hint),
+          )
+        )
 
       elif isinstance(s, ssa.Reduce):
         shape = tuple(self._lower_expr(d) for d in s.shape)
@@ -1459,6 +1486,7 @@ class _Bufferizer:
           for c in f.carries:
             self.scalar_vars[s.results[res_pos].uid] = c.result
             res_pos += 1
+        red_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
         out.append(
           ir.IndexReduce(
             shape,
@@ -1467,10 +1495,12 @@ class _Bufferizer:
             folds,
             r_scope,
             home=scope,
-            parallel=s.parallel,
+            parallel=red_par,
             loc=s.loc,
             pre=pre,
             where=where,
+            schedule=s.op_schedule,
+            schedule_hint=self._lower_tile_hint(s.schedule_hint),
           )
         )
 
@@ -2004,7 +2034,21 @@ class _Bufferizer:
           emit = self._lower_block(s.scan_emit, sc_scope, top_level=False)
           for r, rv in zip(s.results, fold_res_vars):
             self.scalar_vars[r.uid] = rv
-        out.append(ir.IndexScan(n_expr, idx_v, body, fold, emit, sc_scope, parallel=s.parallel, loc=s.loc))
+        scan_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+        out.append(
+          ir.IndexScan(
+            n_expr,
+            idx_v,
+            body,
+            fold,
+            emit,
+            sc_scope,
+            parallel=scan_par,
+            loc=s.loc,
+            schedule=s.op_schedule,
+            schedule_hint=self._lower_tile_hint(s.schedule_hint),
+          )
+        )
         return
 
       # Direct 1D ssa.Recur without pre-built scan_fold: synthesize ir.Fold (+ ir.Carry for multi-field)!
@@ -2069,7 +2113,21 @@ class _Bufferizer:
           out.append(ir.Store(cell, ops.ZERO, _cast_if_needed(init_e, r.dtype)))
           emit.append(ir.Store(cell, ops.ZERO, _cast_if_needed(rv, r.dtype)))
           scalar_out_bufs.append((r, cell, init_e))
-      out.append(ir.IndexScan(n_expr, idx_v, [], fold, emit, sc_scope, parallel=s.parallel, loc=s.loc))
+      scan_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+      out.append(
+        ir.IndexScan(
+          n_expr,
+          idx_v,
+          [],
+          fold,
+          emit,
+          sc_scope,
+          parallel=scan_par,
+          loc=s.loc,
+          schedule=s.op_schedule,
+          schedule_hint=self._lower_tile_hint(s.schedule_hint),
+        )
+      )
       for r, cell, _ in scalar_out_bufs:
         sv = self._scalar_var(r)
         out.append(ir.Assign(sv, ir.Load(cell, ops.ZERO)))
@@ -2115,6 +2173,8 @@ class _Bufferizer:
         best_i=best_i,
         best_j=best_j,
         loc=s.loc,
+        schedule=s.op_schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     )
 
@@ -2134,7 +2194,22 @@ class _Bufferizer:
       self.tensor_bindings[s.flat_results[0].uid] = _BufferBinding(
         out_buf, ops.ZERO, (cnt_var,), (ops.ONE,), writable=True
       )
-      out.append(ir.IndexFilter(n_expr, idx_v, body, keep, out_buf, cnt_var, f_scope, parallel=s.parallel, loc=s.loc))
+      filt_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+      out.append(
+        ir.IndexFilter(
+          n_expr,
+          idx_v,
+          body,
+          keep,
+          out_buf,
+          cnt_var,
+          f_scope,
+          parallel=filt_par,
+          loc=s.loc,
+          schedule=s.op_schedule,
+          schedule_hint=self._lower_tile_hint(s.schedule_hint),
+        )
+      )
       return
 
     assert s.count_expr is not None
@@ -2177,8 +2252,10 @@ class _Bufferizer:
         total_var,
         c_scope,
         e_scope,
-        parallel=s.parallel,
+        parallel=s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel,
         loc=s.loc,
+        schedule=s.op_schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     )
 
@@ -2418,6 +2495,7 @@ class _Bufferizer:
         )
         return
 
+    sc_par = s.op_schedule.is_parallel if s.op_schedule is not None else is_parallel
     out.append(
       ir.IndexScatter(
         shape=shape,
@@ -2427,9 +2505,11 @@ class _Bufferizer:
         target=target,
         updates=ir_updates,
         scope=sc_scope,
-        parallel=is_parallel,
+        parallel=sc_par,
         loc=s.loc,
         where=where,
+        schedule=s.op_schedule,
+        schedule_hint=self._lower_tile_hint(s.schedule_hint),
       )
     )
 

@@ -308,14 +308,28 @@ def run(fn: ir.Function, options, trace=None) -> None:
     if "ssa ir" not in off:
       from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
 
-      do_remat = bool(options.fusion) and "vertical fusion" not in off
+      do_fusion = bool(options.fusion)
+      do_remat = do_fusion and "vertical fusion" not in off
+      do_vert = do_fusion and "vertical fusion" not in off
+      do_sib = do_fusion and "sibling fusion" not in off
+      do_reassoc = do_fusion and "algebraic graph rewrites" not in off
+      do_filt = do_fusion and "filter fusion" not in off
+      fast_math = bool(getattr(options, "fast_math", False))
       ssa_fn = None
       if do_remat and _has_cf_with_outer_op_buf(fn):
         try:
           cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
           if _results_preserve_scalar_types(fn, cand_ssa):
             verify_ssa(cand_ssa, "after lift_ir_to_ssa")
-            ssa_algebraic_simplify(cand_ssa, fuse_filters="filter fusion" not in off, rematerialize_maps=True)
+            ssa_algebraic_simplify(
+              cand_ssa,
+              fuse_filters=do_filt,
+              rematerialize_maps=True,
+              fuse_vertical=do_vert,
+              fuse_siblings=do_sib,
+              algebraic_reassociate=do_reassoc,
+              fast_math=fast_math,
+            )
             if getattr(cand_ssa, "_simplify_changed", False):
               if check:
                 verify_ssa(cand_ssa, "after ssa_algebraic_simplify")
@@ -328,8 +342,12 @@ def run(fn: ir.Function, options, trace=None) -> None:
           verify_ssa(ssa_fn, "after lift_ir_to_ssa")
         ssa_algebraic_simplify(
           ssa_fn,
-          fuse_filters="filter fusion" not in off,
+          fuse_filters=do_filt,
           rematerialize_maps=do_remat,
+          fuse_vertical=do_vert,
+          fuse_siblings=do_sib,
+          algebraic_reassociate=do_reassoc,
+          fast_math=fast_math,
         )
         if check and getattr(ssa_fn, "_simplify_changed", True):
           verify_ssa(ssa_fn, "after ssa_algebraic_simplify")

@@ -38,6 +38,7 @@ from .ir import (
   walk_ssa_expr,
   walk_ssa_stmts,
 )
+from .passes import ssa_algebraic_reassociate, ssa_fuse_siblings, ssa_fuse_vertical
 
 MAX_EXPANDING_REMAT_USES = 8
 MAX_CHEAP_REMAT_USES = 8
@@ -1032,17 +1033,24 @@ def ssa_algebraic_simplify(
   *,
   fuse_filters: bool = True,
   rematerialize_maps: bool = True,
+  fuse_vertical: bool = True,
+  fuse_siblings: bool = True,
+  algebraic_reassociate: bool = True,
+  fast_math: bool = False,
 ) -> ssa.Function:
-  """Run algebraic simplifications on ``fn`` in place (filter-reduce fusion, expanding-map rematerialization, DCE)."""
+  """Run Value-Level SSA fusion, algebraic reassociation, rematerialization, and DCE in place."""
   any_changed = False
   while True:
     use_counts = count_ssa_uses(fn)
-    c1 = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
+    c_filt = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
+    c_reassoc = ssa_algebraic_reassociate(fn, fast_math=fast_math) if algebraic_reassociate else False
+    c_vert = ssa_fuse_vertical(fn) if fuse_vertical else False
     c_remat = ssa_rematerialize_expanding_maps(fn) if rematerialize_maps else False
-    if c1 or c_remat:
+    c_sib = ssa_fuse_siblings(fn) if fuse_siblings else False
+    if c_filt or c_reassoc or c_vert or c_remat or c_sib:
       use_counts = count_ssa_uses(fn)
-    c2 = _dce_pure_ssa(fn.body, use_counts)
-    if not (c1 or c_remat or c2):
+    c_dce = _dce_pure_ssa(fn.body, use_counts)
+    if not (c_filt or c_reassoc or c_vert or c_remat or c_sib or c_dce):
       break
     any_changed = True
   fn._simplify_changed = any_changed

@@ -1653,6 +1653,8 @@ class _Lifter:
       yields=(yield_val,),
       ordered=False,
       parallel=mp.parallel,
+      schedule_hint=mp.schedule_hint if isinstance(mp.schedule_hint, ssa.IndexTileHint) else None,
+      op_schedule=mp.schedule,
       loc=mp.loc,
     )
     if outer_loop_vars is None:
@@ -2245,6 +2247,8 @@ class _Lifter:
       where=where,
       pre=pre,
       parallel=s.parallel,
+      schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+      op_schedule=s.schedule,
       loc=s.loc,
     )
     if outer_loop_vars is None:
@@ -2338,6 +2342,8 @@ class _Lifter:
         yields=(yield_val,),
         ordered=False,
         parallel=s.parallel,
+        schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+        op_schedule=s.schedule,
         loc=s.loc,
       )
       if any(isinstance(sub, ssa.LegacyStmt) for sub in walk_ssa_stmts(body)):
@@ -3148,6 +3154,8 @@ class _Lifter:
             band=None,
             scan_fold=lfold,
             parallel=sc.parallel,
+            schedule_hint=sc.schedule_hint if isinstance(sc.schedule_hint, ssa.IndexTileHint) else None,
+            op_schedule=sc.schedule,
             loc=sc.loc,
           )
           self._sync_for_stmts([scan_stmt], out)
@@ -3221,6 +3229,8 @@ class _Lifter:
           is_filter=True,
           keep_expr=keep_e,
           parallel=s.parallel,
+          schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+          op_schedule=s.schedule,
           loc=s.loc,
         )
         self._sync_for_stmts([filt_stmt], out)
@@ -3299,6 +3309,8 @@ class _Lifter:
           emit_exprs=e_exprs,
           is_filter=False,
           parallel=s.parallel,
+          schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+          op_schedule=s.schedule,
           loc=s.loc,
         )
         self._sync_for_stmts([exp_stmt], out)
@@ -3350,6 +3362,8 @@ class _Lifter:
           legacy_edges=s.legacy_edges,
           track_max=s.track_max,
           max_results=max_res,
+          schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+          op_schedule=s.schedule,
           loc=s.loc,
         )
         self._sync_for_stmts([wf_stmt], out)
@@ -3434,6 +3448,8 @@ class _Lifter:
               body=body,
               dest_size=lifted_dsize,
               parallel=s.parallel and not ordered,
+              schedule_hint=s.schedule_hint if isinstance(s.schedule_hint, ssa.IndexTileHint) else None,
+              op_schedule=s.schedule,
               loc=s.loc,
             )
             self._sync_for_stmts([sc_stmt], out)
