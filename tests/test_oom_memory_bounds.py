@@ -244,6 +244,22 @@ def _sinkhorn_2iter(x, y):
   return u, v
 
 
+def _wavefront_2d_seq(a, b, bias):
+  def step(p, coord):
+    i, j = coord
+    return np.tanh(0.3 * p[0] + 0.3 * p[1] + 0.2 * p[2] + a[i] * b[j])
+
+  return par.wavefront(step, (a.shape[0], b.shape[0]), bias, offsets=((1, 0), (0, 1), (1, 1)))
+
+
+def _wavefront_3d_seq(a, b, c, bias):
+  def step(p, coord):
+    i, j, k = coord
+    return np.tanh(0.25 * p[0] + 0.25 * p[1] + 0.25 * p[2] + a[i] + b[j] + c[k])
+
+  return par.wavefront(step, (a.shape[0], b.shape[0], c.shape[0]), bias, offsets=((1, 0, 0), (0, 1, 0), (0, 0, 1)))
+
+
 # ---------------------------------------------------------------------------
 # 1. Static peak-temp bounds on large-shape workloads (zero giant allocs!)
 # ---------------------------------------------------------------------------
@@ -551,3 +567,18 @@ def test_vram_budget_streaming_map_reduce_scan_and_2d_softmax():
   np.testing.assert_allclose(got_red, ref_red, rtol=1e-4, atol=1e-4)
   np.testing.assert_allclose(got_scan, ref_scan, rtol=1e-3, atol=1e-3)
   np.testing.assert_allclose(got_sm, ref_sm, rtol=1e-5, atol=1e-5)
+
+
+def test_peak_temps_checkpointed_nd_wavefront_vjp():
+  """Checkpointed O(sqrt(span)) hyperplane-band VJP for 2D (2048x2048) and 3D (64x64x64)
+  scalar-returning wavefronts (#116) stays strictly sub-quadratic / sub-cubic."""
+  a2d = np.empty(2048, dtype=np.float64)
+  b2d = np.empty(2048, dtype=np.float64)
+  # Naive 2048x2048 f64 full-grid VJP allocates > 160 MiB; checkpointed is ~3.3 MiB (< 8 MiB)
+  assert _vjp_peak_temps_mib(_wavefront_2d_seq, (0, 1, 2), a2d, b2d, 0.1) < 8.0
+
+  a3d = np.empty(64, dtype=np.float64)
+  b3d = np.empty(64, dtype=np.float64)
+  c3d = np.empty(64, dtype=np.float64)
+  # Naive 64^3 f64 full-grid VJP allocates > 10 MiB; checkpointed is ~1.3 MiB (< 3 MiB)
+  assert _vjp_peak_temps_mib(_wavefront_3d_seq, (0, 1, 2, 3), a3d, b3d, c3d, 0.1) < 3.0

@@ -602,14 +602,26 @@ def _compute_block_last_use(
   return last_use
 
 
-def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[int, int]:
-  """Compute ``last_use[uid]`` = highest top-level stmt index reading ``uid`` (or
-  ``len(fn.body)`` if live at function exit), propagated through ``ancestors``.
+def _live_after_pos(
+  block: list[ssa.Stmt],
+  pos: int,
+  exit_live: set[int],
+) -> set[int]:
+  """Exact set of ``ssa.Val`` uids defined at or before ``block[pos]`` that are read after ``pos``."""
+  live = set(exit_live)
+  for k in range(len(block) - 1, pos, -1):
+    st = block[k]
+    for sub in walk_ssa_stmts([st]):
+      for dv in ssa.ssa_stmt_defs(sub):
+        live.discard(dv.uid)
+      if isinstance(sub, (ssa.ForRange, ssa.While)):
+        for c in sub.carries:
+          live.discard(c.iter_arg.uid)
+    live.update(_collect_ssa_reads_stmt(st))
+  return live
 
-  In strict SSA form, a value ``u`` defined at or before top-level statement ``k``
-  is live after ``k`` iff ``last_use.get(u, -1) > k`` — exact backward liveness
-  in O(N) time and O(N) space without O(N^2) per-statement set copies.
-  """
+
+def _fn_exit_live(fn: ssa.Function) -> set[int]:
   val_t = ssa.Val
   exit_live: set[int] = set()
   for r in fn.results:
@@ -622,7 +634,18 @@ def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[
       for node in walk_ssa_expr(r):
         if type(node) is val_t:
           exit_live.add(node.uid)  # type: ignore[union-attr]
-  return _compute_block_last_use(fn.body, exit_live, ancestors)
+  return exit_live
+
+
+def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[int, int]:
+  """Compute ``last_use[uid]`` = highest top-level stmt index reading ``uid`` (or
+  ``len(fn.body)`` if live at function exit), propagated through ``ancestors``.
+
+  In strict SSA form, a value ``u`` defined at or before top-level statement ``k``
+  is live after ``k`` iff ``last_use.get(u, -1) > k`` — exact backward liveness
+  in O(N) time and O(N) space without O(N^2) per-statement set copies.
+  """
+  return _compute_block_last_use(fn.body, _fn_exit_live(fn), ancestors)
 
 
 # ---------------------------------------------------------------------------
@@ -634,12 +657,16 @@ class _Bufferizer:
   def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False) -> None:
     self.ssa_fn = ssa_fn
     self.preserve_stop_grad = preserve_stop_grad
-    has_top_mutations = any(type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While) for s in ssa_fn.body)
+    has_top_mutations = any(
+      type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If) for s in ssa_fn.body
+    )
     if has_top_mutations:
       self.ancestors = _build_view_ancestors(ssa_fn)
-      self.last_use: dict[int, int] = _compute_last_use(ssa_fn, self.ancestors)
+      self.exit_live: set[int] = _fn_exit_live(ssa_fn)
+      self.last_use: dict[int, int] = _compute_block_last_use(ssa_fn.body, self.exit_live, self.ancestors)
     else:
       self.ancestors = {}
+      self.exit_live = set()
       self.last_use = {}
     self.fn_scope = ir.Scope("function")
     self._fn_owned_uids: set[int] = set()
@@ -1146,10 +1173,12 @@ class _Bufferizer:
     *,
     top_level: bool = False,
     block_last_use: dict[int, int] | None = None,
+    block_exit_live: set[int] | None = None,
     idx_offset: int = 0,
   ) -> list[ir.Stmt]:
     out: list[ir.Stmt] = []
     cur_last_use = self.last_use if top_level else block_last_use
+    cur_exit_live = self.exit_live if top_level else block_exit_live
     for idx, s in enumerate(block):
       stmt_idx = (idx + idx_offset) if cur_last_use is not None else None
 
@@ -1328,8 +1357,13 @@ class _Bufferizer:
         # Compute slice extent along each axis
         sl_shape: list[ir.Expr] = []
         for a, b, st in zip(starts, stops, steps):
-          diff = ops.isub(b, a)
-          sl_len = ops.imax(ops.ZERO, diff if _is_const(st, 1) else ops.idiv(ops.iadd(diff, ops.isub(st, ops.ONE)), st))
+          if _is_const(st, 1) and _expr_eq(b, ops.iadd(a, ops.ONE)):
+            sl_len: ir.Expr = ops.ONE
+          else:
+            diff = ops.isub(b, a)
+            sl_len = ops.imax(
+              ops.ZERO, diff if _is_const(st, 1) else ops.idiv(ops.iadd(diff, ops.isub(st, ops.ONE)), st)
+            )
           sl_shape.append(sl_len)
         sl_shape_t = tuple(sl_shape)
         idxs = tuple(ir.Var(f"ss_i{k}", Int64) for k in range(len(sl_shape_t)))
@@ -1464,8 +1498,29 @@ class _Bufferizer:
         out.append(ir.Check(cond_e, s.err, tuple(self._lower_expr(a) for a in s.args)))
 
       elif isinstance(s, ssa.If):
-        then_b = self._lower_block(s.then, scope, top_level=False)
-        else_b = self._lower_block(s.orelse, scope, top_level=False)
+        if cur_exit_live is not None:
+          after_if = _live_after_pos(block, idx, cur_exit_live)
+          phi_uids = {p.result.uid for p in s.phis}
+          base_after = after_if - phi_uids
+          then_exit = set(base_after)
+          else_exit = set(base_after)
+          for p in s.phis:
+            if p.result.uid in after_if:
+              for n in walk_ssa_expr(p.then_val):
+                if isinstance(n, ssa.Val):
+                  then_exit.add(n.uid)
+              for n in walk_ssa_expr(p.else_val):
+                if isinstance(n, ssa.Val):
+                  else_exit.add(n.uid)
+          then_lu = _compute_block_last_use(s.then, then_exit, self.ancestors)
+          else_lu = _compute_block_last_use(s.orelse, else_exit, self.ancestors)
+        else:
+          then_exit = None
+          else_exit = None
+          then_lu = None
+          else_lu = None
+        then_b = self._lower_block(s.then, scope, top_level=False, block_last_use=then_lu, block_exit_live=then_exit)
+        else_b = self._lower_block(s.orelse, scope, top_level=False, block_last_use=else_lu, block_exit_live=else_exit)
         for phi in s.phis:
           if isinstance(phi.result.ty, TensorType):
             assert isinstance(phi.then_val, ssa.Val) and isinstance(phi.else_val, ssa.Val)
@@ -1482,17 +1537,26 @@ class _Bufferizer:
               and len(eb.strides) == len(strides)
               and all(_expr_eq(ts, st) and _expr_eq(es, st) for ts, es, st in zip(tb.strides, eb.strides, strides))
             )
-            phi_buf = self._alloc_buf_var(phi.result)
-            if same_contig:
-              then_b.append(ir.Assign(phi_buf, tb.buf_var))
-              else_b.append(ir.Assign(phi_buf, eb.buf_var))
-              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
+            if same_contig and tb.buf_var.uid == eb.buf_var.uid and _expr_eq(tb.offset, eb.offset):
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(
+                tb.buf_var,
+                tb.offset,
+                shape,
+                strides,
+                writable=tb.writable and eb.writable,
+              )
             else:
-              out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
-              self._own_buf(scope, phi_buf)
-              self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
-              self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
-              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
+              phi_buf = self._alloc_buf_var(phi.result)
+              if same_contig:
+                then_b.append(ir.Assign(phi_buf, tb.buf_var))
+                else_b.append(ir.Assign(phi_buf, eb.buf_var))
+                self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
+              else:
+                out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
+                self._own_buf(scope, phi_buf)
+                self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
+                self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
+                self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
           else:
             pv = self._scalar_var(phi.result)
             then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
@@ -1511,7 +1575,8 @@ class _Bufferizer:
             can_steal = (
               init_b.writable
               and cur_last_use is not None
-              and (cur_last_use.get(c.init.uid, -1) <= idx)
+              and stmt_idx is not None
+              and (cur_last_use.get(c.init.uid, -1) <= stmt_idx)
               and _is_const(init_b.offset, 0)
               and len(init_b.strides) == len(strides)
               and all(_expr_eq(a, b) for a, b in zip(init_b.strides, strides))
@@ -1531,13 +1596,36 @@ class _Bufferizer:
             out.append(ir.Assign(cv, _cast_if_needed(self._lower_expr(c.init), c.result.dtype)))
             self.scalar_vars[c.iter_arg.uid] = cv
             carry_slots.append((c, cv, None))
-        exit_live = {u for u, pos in cur_last_use.items() if pos > idx} if cur_last_use is not None else set()
+        if cur_exit_live is not None:
+          exit_live = _live_after_pos(block, idx, cur_exit_live)
+        elif cur_last_use is not None:
+          exit_live = {u for u, pos in cur_last_use.items() if pos > idx}
+        else:
+          exit_live = set()
+        # Any outer-defined SSA value read inside the loop body (other than carries) stays live across iterations
+        for_local_defs: set[int] = {c.iter_arg.uid for c in s.carries}
+        for sub_f in walk_ssa_stmts(s.body):
+          for dv in ssa.ssa_stmt_defs(sub_f):
+            for_local_defs.add(dv.uid)
+          if isinstance(sub_f, (ssa.ForRange, ssa.While)):
+            for ic in sub_f.carries:
+              for_local_defs.add(ic.iter_arg.uid)
+        for st_f in s.body:
+          for u_rd in _collect_ssa_reads_stmt(st_f):
+            if u_rd not in for_local_defs:
+              exit_live.add(u_rd)
         for c in s.carries:
           for n in walk_ssa_expr(c.next_val):
             if isinstance(n, ssa.Val):
               exit_live.add(n.uid)
         body_lu = _compute_block_last_use(s.body, exit_live, self.ancestors) if s.carries else None
-        body = self._lower_block(s.body, f_scope, top_level=False, block_last_use=body_lu)
+        body = self._lower_block(
+          s.body,
+          f_scope,
+          top_level=False,
+          block_last_use=body_lu,
+          block_exit_live=exit_live if s.carries else None,
+        )
         for c, slot_var, cb in carry_slots:
           if cb is not None:
             assert isinstance(c.next_val, ssa.Val)
@@ -1547,6 +1635,8 @@ class _Bufferizer:
             self.tensor_bindings[c.result.uid] = cb
           else:
             body.append(ir.Assign(slot_var, _cast_if_needed(self._lower_expr(c.next_val), c.result.dtype)))
+        if f_scope.owned and not any(isinstance(st, ir.ReleaseScope) and st.scope is f_scope for st in body):
+          body.append(ir.ReleaseScope(f_scope))
         out.append(
           ir.ForRange(
             s.var,
@@ -1572,7 +1662,8 @@ class _Bufferizer:
             can_steal = (
               init_b.writable
               and cur_last_use is not None
-              and (cur_last_use.get(c.init.uid, -1) <= idx)
+              and stmt_idx is not None
+              and (cur_last_use.get(c.init.uid, -1) <= stmt_idx)
               and _is_const(init_b.offset, 0)
               and len(init_b.strides) == len(strides)
               and all(_expr_eq(a, b) for a, b in zip(init_b.strides, strides))
@@ -1597,13 +1688,37 @@ class _Bufferizer:
           w_body.extend(self._lower_block(s.cond_body, w_scope, top_level=False))
         if s.cond is not None:
           w_body.append(ir.If(ops.lnot(self._lower_expr(s.cond)), [ir.Break()], []))
-        exit_live_w = {u for u, pos in cur_last_use.items() if pos > idx} if cur_last_use is not None else set()
+        if cur_exit_live is not None:
+          exit_live_w = _live_after_pos(block, idx, cur_exit_live)
+        elif cur_last_use is not None:
+          exit_live_w = {u for u, pos in cur_last_use.items() if pos > idx}
+        else:
+          exit_live_w = set()
+        w_local_defs: set[int] = {c.iter_arg.uid for c in s.carries}
+        for sub_w in walk_ssa_stmts(s.body):
+          for dv in ssa.ssa_stmt_defs(sub_w):
+            w_local_defs.add(dv.uid)
+          if isinstance(sub_w, (ssa.ForRange, ssa.While)):
+            for ic in sub_w.carries:
+              w_local_defs.add(ic.iter_arg.uid)
+        for st_w in s.body:
+          for u_rd in _collect_ssa_reads_stmt(st_w):
+            if u_rd not in w_local_defs:
+              exit_live_w.add(u_rd)
         for c in s.carries:
           for n in walk_ssa_expr(c.next_val):
             if isinstance(n, ssa.Val):
               exit_live_w.add(n.uid)
         body_lu_w = _compute_block_last_use(s.body, exit_live_w, self.ancestors) if s.carries else None
-        w_body.extend(self._lower_block(s.body, w_scope, top_level=False, block_last_use=body_lu_w))
+        w_body.extend(
+          self._lower_block(
+            s.body,
+            w_scope,
+            top_level=False,
+            block_last_use=body_lu_w,
+            block_exit_live=exit_live_w if s.carries else None,
+          )
+        )
         for c, slot_var, cb in carry_slots_w:
           if cb is not None:
             assert isinstance(c.next_val, ssa.Val)

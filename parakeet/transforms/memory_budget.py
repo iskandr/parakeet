@@ -111,6 +111,16 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
   if isinstance(e, ir.Var):
     return env.get(e.uid)
   if isinstance(e, ir.Cast):
+    if (
+      isinstance(e.arg, ir.Prim)
+      and e.arg.op == "sqrt"
+      and len(e.arg.args) == 1
+      and isinstance(e.arg.args[0], ir.Cast)
+      and getattr(getattr(e.type, "strong", e.type), "kind", "") in ("i", "u")
+    ):
+      v_sq = _eval_int_expr(e.arg.args[0].arg, env)
+      if v_sq is not None and v_sq >= 0:
+        return _wrap_int(math.isqrt(v_sq), e.type)
     v = _eval_int_expr(e.arg, env)
     if v is None:
       return None
