@@ -616,3 +616,56 @@ def test_direct_ssa_simultaneous_loop_carry_swaps():
 
   _, (fa, fb) = _assert_direct(scalar_swap_fib, 12)
   assert (int(fa), int(fb)) == (144, 233)
+
+
+def test_lifted_primitive_scalar_reduction_normalizes_for_simd_pragma():
+  """SSA loop lifting normalizes proven primitive binary combiners to combine=[] so
+  lowering.hint() attaches ForRange.reduction for SIMD reduction pragmas."""
+  from parakeet.syntax import ir
+
+  @par.jit
+  def multi_acc_dot(x, y):
+    n = len(x)
+    sx = np.float32(0.0)
+    sy = np.float32(0.0)
+    for i in range(n):
+      d = x[i] - y[i]
+      sx += d * d
+      sy += x[i] * y[i]
+    return sx, sy
+
+  rng = np.random.default_rng(7)
+  x = rng.standard_normal(128).astype(np.float32)
+  y = rng.standard_normal(128).astype(np.float32)
+  art = par.specialize(multi_acc_dot, (x, y), backend="c")
+  reds = [s.reduction for s in ir.walk_stmts(art.function.body) if isinstance(s, ir.ForRange) and s.reduction]
+  assert len(reds) == 1 and reds[0][0] == "add" and len(reds[0][1]) == 2
+  got_x, got_y = multi_acc_dot(x, y, _backend="c")
+  np.testing.assert_allclose(got_x, np.sum((x - y) ** 2), rtol=1e-5)
+  np.testing.assert_allclose(got_y, np.sum(x * y), rtol=1e-5)
+
+
+def test_direct_ssa_emitter_pins_recorded_nodes_and_rolls_back_trials():
+  """Regression test: DirectSSAEmitter pins id()-keyed IR nodes and rolls back
+  recorded metadata on Elaborator.trial() exit so discarded trial AD records
+  can never collide with reused Python object addresses (e.g. ir.Check in jacfwd)."""
+  from parakeet.frontend.ssa_emit import DirectSSAEmitter
+  from parakeet.ndtypes import Bool
+  from parakeet.syntax import ir
+
+  emitter = DirectSSAEmitter()
+  snap = emitter.snapshot()
+  dummy_stmt = ir.Check(ir.Const(True, Bool), ir.ErrorInfo(ValueError, "err"))
+  emitter.record_ad_inline(dummy_stmt, 1, None, [], [])  # type: ignore[arg-type]
+  assert id(dummy_stmt) in emitter.inline_ad
+  assert emitter.inline_ad[id(dummy_stmt)].start_stmt is dummy_stmt
+  emitter.restore(snap)
+  assert id(dummy_stmt) not in emitter.inline_ad
+
+  def f(x):
+    return np.stack([np.sin(x[0] * x[1]), np.exp(x[1] - x[2]), x[0] + x[2] * x[2]])
+
+  x = np.array([0.7, -0.4, 1.2])
+  jf = par.jacfwd(f)(x)
+  jr = par.jacrev(f)(x)
+  np.testing.assert_allclose(jf, jr, rtol=1e-10, atol=1e-10)

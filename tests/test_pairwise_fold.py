@@ -141,3 +141,64 @@ def test_cuda_simulated_ordered_pairwise_fold(tmp_path):
     PARAKEET_CUDA_SIMULATE="1",
   )
   assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_online_lse_neg_inf_guard_associative_and_tiles_sinkhorn_gpu(tmp_path):
+  """Regression test: -inf-guarded online_lse proves associative/commutative, and
+  sibling fusion refreshes IRFeatures so pairwise_fold tiles Sinkhorn on GPU."""
+  import sys
+
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+  from tests.test_backends import run_script
+
+  f32 = ap.Float32
+  b_t = ap.Bool
+  ma, mb = ir.Var("ma", f32), ir.Var("mb", f32)
+  sa, sb = ir.Var("sa", f32), ir.Var("sb", f32)
+  mnew, mext = ir.Var("mnew", f32), ir.Var("mext", b_t)
+  ninf = ir.Const(float("-inf"), f32)
+  combine = [
+    ir.Assign(mnew, ir.Prim("max", (ma, mb), f32)),
+    ir.Assign(mext, ir.Prim("eq", (mnew, ninf), b_t)),
+  ]
+  sa_comb = ir.Prim(
+    "add",
+    (
+      ir.Prim(
+        "mul",
+        (sa, ir.Prim("exp", (ir.Prim("select", (mext, ninf, ir.Prim("sub", (ma, mnew), f32)), f32),), f32)),
+        f32,
+      ),
+      ir.Prim(
+        "mul",
+        (sb, ir.Prim("exp", (ir.Prim("select", (mext, ninf, ir.Prim("sub", (mb, mnew), f32)), f32),), f32)),
+        f32,
+      ),
+    ),
+    f32,
+  )
+  carry = ir.Carry(ir.Var("s_res", f32), ir.Const(1.0, f32), sa, sb, sa_comb, None)
+  fold = ir.Fold(ir.Var("m_res", f32), ir.Var("x", f32), ma, mb, combine, mnew, None, "online_lse", None, [carry])
+  is_assoc, laws = ap.is_associative_fold(fold)
+  assert is_assoc and len(laws) == 1
+  assert laws[0].kind == "rescaled_monoid" and laws[0].associative and laws[0].commutative
+
+  if sys.platform == "win32":
+    pytest.skip("the CUDA simulator needs a POSIX C++ toolchain")
+  script = """
+import numpy as np, parakeet as par
+from examples.diverse_algorithms import sinkhorn_precomp_numpy
+rng = np.random.default_rng(7)
+x = rng.normal(size=(64, 16)).astype(np.float32)
+y = rng.normal(size=(64, 16)).astype(np.float32)
+ref_f, ref_g = sinkhorn_precomp_numpy(x, y, 0.5, 6, _backend="python")
+f, g = sinkhorn_precomp_numpy(x, y, 0.5, 6, _backend="cuda")
+np.testing.assert_allclose(np.asarray(par.to_host(f)), ref_f, rtol=1e-4, atol=1e-4)
+np.testing.assert_allclose(np.asarray(par.to_host(g)), ref_g, rtol=1e-4, atol=1e-4)
+sp = sinkhorn_precomp_numpy.specializations[-1]
+smem_kernels = [k for k in sp.kernels if "__shared__" in k[k.find('extern "C"'):]]
+assert len(smem_kernels) >= 2, f"expected >=2 shared-memory tiled kernels, got {len(smem_kernels)}"
+"""
+  proc = run_script(tmp_path, script, PARAKEET_CUDA_SIMULATE="1")
+  assert proc.returncode == 0, proc.stdout + proc.stderr
