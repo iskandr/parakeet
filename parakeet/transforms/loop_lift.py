@@ -540,8 +540,16 @@ def _match_rmw_expr(
       return e
 
     cand_expr = _subst_old(val)
+    # Floating-point select(cond, x, y) (e.g. select(v > old, v, old)) has
+    # asymmetric IEEE-754 NaN tie-breaking and is neither associative nor
+    # commutative when NaN is present; keep it sequential rather than lifting
+    # to unordered IndexScatter.
+    has_float_select = buf_elt.kind == "f" and any(
+      isinstance(n, Prim) and n.op == "select" for n in ir.walk_expr(cand_expr)
+    )
     if (
       valid_custom
+      and not has_float_select
       and rmw_uids_custom
       and len(ext_vars) == 1
       and ext_vars[0].type.strong is buf_elt.strong
