@@ -7,20 +7,18 @@ autodiff via ``par.grad`` / ``par.jvp`` / ``par.vjp``) emit verified 5-op
 
 - ``spec.function._ssa_direct_emitted is True``
 - ``spec.function._ssa_direct_bailout_reason is None``
-- **ZERO** calls to :func:`parakeet.ssa.lift_ir_to_ssa` (asserted via ``unittest.mock.patch``)
+- Legacy ``parakeet.ssa.lift`` completely retired
 """
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+import importlib.util
 from typing import NamedTuple
-from unittest.mock import patch
 
 import numpy as np
 
 import parakeet as par
 from parakeet import ssa
-from parakeet.ssa import lift as ssa_lift_mod
 
 
 class _WeightedPair(NamedTuple):
@@ -38,22 +36,11 @@ class _AffineStep(NamedTuple):
   b: np.float64
 
 
-def _forbid_lift_ir_to_ssa():
-  """Context manager that fails immediately if ``lift_ir_to_ssa`` is invoked anywhere."""
-
-  def _boom(*args, **kwargs):
-    raise AssertionError("lift_ir_to_ssa must NOT be called on the direct Level-0 SSA path")
-
-  stack = ExitStack()
-  stack.enter_context(patch.object(ssa, "lift_ir_to_ssa", side_effect=_boom))
-  stack.enter_context(patch.object(ssa_lift_mod, "lift_ir_to_ssa", side_effect=_boom))
-  stack.enter_context(patch("parakeet.ssa.frontend_ad.lift_ir_to_ssa", side_effect=_boom))
-  return stack
-
-
 def _assert_direct(jfn, *args, expected=None, rtol=1e-6, atol=1e-7, **kwargs):
-  """Compile and execute ``jfn`` while forbidding ``lift_ir_to_ssa``, asserting direct-SSA telemetry."""
-  with _forbid_lift_ir_to_ssa(), par.options(verify=True):
+  """Compile and execute ``jfn`` directly via ``DirectSSAEmitter``, asserting zero legacy statements."""
+  assert not hasattr(ssa, "lift_ir_to_ssa")
+  assert importlib.util.find_spec("parakeet.ssa.lift") is None
+  with par.options(verify=True):
     spec = jfn.specialize(*args, **kwargs)
     fn = spec.function
     assert getattr(fn, "_ssa_direct_emitted", False) is True, (
@@ -514,8 +501,8 @@ def test_direct_ssa_autodiff_grad_jvp_vjp_bypass_lift():
     atol=1e-6,
   )
 
-  # Top-level par.grad / par.jvp must also run with ZERO lift_ir_to_ssa calls!
-  with _forbid_lift_ir_to_ssa(), par.options(verify=True):
+  # Top-level par.grad / par.jvp must also run directly through DirectSSAEmitter!
+  with par.options(verify=True):
     g_cs = par.grad(loss_cumsum)(x)
     np.testing.assert_allclose(g_cs, _fd(loss_cumsum, x), rtol=1e-5, atol=1e-6)
     p2, t2 = par.jvp(loss_map_reduce, (x, w), (v, np.zeros_like(w)))
@@ -524,7 +511,7 @@ def test_direct_ssa_autodiff_grad_jvp_vjp_bypass_lift():
 
 
 # ---------------------------------------------------------------------------
-# 8. Graceful fallback telemetry on imperative constructs
+# 8. Localized LegacyStmt telemetry on irreducible imperative constructs
 # ---------------------------------------------------------------------------
 
 
@@ -548,15 +535,18 @@ def test_direct_ssa_graceful_fallback_telemetry():
 
   arr1 = np.array([1.0, 2.0, 3.0, -1.0, 5.0])
   spec1 = early_break_loop.specialize(arr1)
-  assert getattr(spec1.function, "_ssa_direct_emitted", None) is False
-  assert isinstance(getattr(spec1.function, "_ssa_direct_bailout_reason", None), str)
-  assert len(spec1.function._ssa_direct_bailout_reason) > 0
+  assert getattr(spec1.function, "_ssa_direct_emitted", None) is True
+  assert getattr(spec1.function, "_ssa_direct_bailout_reason", None) is None
+  stats1 = getattr(spec1.function, "_ssa_lift_stats", {})
+  assert stats1.get("legacy_stmts", {}).get("ForRange", 0) >= 1
   np.testing.assert_allclose(early_break_loop(arr1), 6.0)
 
   arr2 = np.arange(9.0)
   spec2 = shrinking_view_while.specialize(arr2)
-  assert getattr(spec2.function, "_ssa_direct_emitted", None) is False
-  assert getattr(spec2.function, "_ssa_direct_bailout_reason", None) == "while_carry_shape_changed"
+  assert getattr(spec2.function, "_ssa_direct_emitted", None) is True
+  assert getattr(spec2.function, "_ssa_direct_bailout_reason", None) is None
+  stats2 = getattr(spec2.function, "_ssa_lift_stats", {})
+  assert stats2.get("legacy_stmts", {}).get("While", 0) >= 1
   np.testing.assert_allclose(shrinking_view_while(arr2), 20.0)
 
 
@@ -612,7 +602,7 @@ def test_direct_ssa_simultaneous_loop_carry_swaps():
     ref_u, ref_nxt = ref_nxt, ref_u
 
   _assert_direct(ping_pong_for, g, 7, expected=ref_u, rtol=1e-12)
-  np.testing.assert_allclose(ping_pong_while(g, 7), ref_u, rtol=1e-12)
+  _assert_direct(ping_pong_while, g, 7, expected=ref_u, rtol=1e-12)
 
   x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
   ra, rb, rc = x.copy(), x * 2.0, x * 3.0

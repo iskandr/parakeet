@@ -32,7 +32,6 @@ from parakeet.ssa import (
   Val,
   bufferize_ssa_to_ir,
   fmt_ssa_function,
-  lift_ir_to_ssa,
   ssa_algebraic_reassociate,
   ssa_algebraic_simplify,
   ssa_attach_schedules,

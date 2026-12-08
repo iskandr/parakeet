@@ -11,7 +11,7 @@ Pipeline:
      while ``el._ssa_ad_ctx`` captures ``stop_gradient``, ``checkpoint``, and
      ``@custom_vjp`` / ``@custom_jvp`` / ``@vjp_for`` / ``@jvp_for`` boundaries.
   3. Lift outer captured closures/free variables as read-only parameters.
-  4. Run ``loop_lift.lift_loops`` + ``lift_ir_to_ssa(primal_fn)``.
+  4. Emit 5-op Value SSA directly via ``el.ssa_emitter`` and run ``lift_ssa_loops``.
   5. Run ``ssa_vjp`` / ``ssa_jvp`` / ``ssa_hvp`` (with ``verify_ssa`` when
      ``config.verify``), then ``bufferize_ssa_to_ir(ad_ssa_fn)``.
   6. Inline ``ad_ir_fn.body`` back into ``el.block`` via
@@ -49,9 +49,8 @@ from .autodiff import (
   ssa_jvp,
   ssa_vjp,
 )
-from .bufferize import bufferize_ssa_to_ir
+from .bufferize import _row_major_strides, bufferize_ssa_to_ir
 from .ir import TensorType, subst_ssa_expr, walk_ssa_stmts
-from .lift import _row_major_strides, lift_ir_to_ssa
 from .verify import verify_ssa
 
 # ---------------------------------------------------------------------------
@@ -363,7 +362,7 @@ def _collect_free_vars(
   return free_scalars, free_bufs
 
 
-def _collect_known_arrays(vals: list[Any]) -> dict[int, ArrayVal]:
+def _collect_known_arrays(vals: list[Any], el=None) -> dict[int, ArrayVal]:
   """Map uniquely-viewed outer buffer uids to their ArrayVal (shape/offset/strides)."""
   known: dict[int, ArrayVal | None] = {}
   for v in vals:
@@ -374,7 +373,12 @@ def _collect_known_arrays(vals: list[Any]) -> dict[int, ArrayVal]:
           known[uid] = lf
         elif known[uid] is not lf:
           known[uid] = None
-  return {uid: arr for uid, arr in known.items() if arr is not None}
+  out = {uid: arr for uid, arr in known.items() if arr is not None}
+  if el is not None and hasattr(el, "ssa_emitter"):
+    for uid, arr in el.ssa_emitter.array_meta.items():
+      if uid not in known and isinstance(arr, ArrayVal) and arr.buf is not None and arr.rank > 0:
+        out[uid] = arr
+  return out
 
 
 def _append_captured_params(
@@ -442,7 +446,7 @@ def _prepare_primal_outputs(
         out_map.append(("static", -1, leaf))
         continue
       # Materialize lazy arrays, non-contiguous views, or pass-through param aliases so
-      # lift_ir_to_ssa produces an exact contiguous ssa.Val matching leaf.shape!
+      # DirectSSAEmitter produces an exact contiguous ssa.Val matching leaf.shape!
       if leaf.buf is None or not leaf.contig or leaf.buf.uid in param_buf_uids:
         leaf = el.materialize(leaf, "out")
       ir_idx = len(ir_results)
@@ -568,28 +572,23 @@ def _inline_ad_fn(
 
 
 def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ssa.Function:
-  """Emit 5-op SSA directly via ``el.ssa_emitter`` when possible, falling back to ``lift_ir_to_ssa``."""
-  if el is not None and hasattr(el, "ssa_emitter"):
-    direct_fn, _ = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True)
-    if direct_fn is not None:
-      if run_loop_lift and not ir_fn.subfunctions:
-        from .loop_lift import lift_ssa_loops
-
-        if lift_ssa_loops(direct_fn) and _cfg.config.verify:
-          verify_ssa(direct_fn, f"frontend_ad loop_lift ({ir_fn.name})", allow_legacy=False)
-      return direct_fn
+  """Emit 5-op SSA directly via ``el.ssa_emitter`` (and run SSA loop lifting when requested)."""
+  if el is None or not hasattr(el, "ssa_emitter"):
+    raise _SSAAdFallback("direct_ssa_unavailable")
+  direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True)
+  if direct_fn is None:
+    raise _SSAAdFallback(bailout or "direct_ssa_failed")
   if run_loop_lift and not ir_fn.subfunctions:
-    from ..transforms import loop_lift
+    from .loop_lift import lift_ssa_loops
 
-    try:
-      loop_lift.lift_loops(ir_fn)
-    except Exception:
-      pass
-  return lift_ir_to_ssa(ir_fn, allow_euclidean=True, lift_control_flow=True)
+    has_legacy = bool((getattr(direct_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
+    if lift_ssa_loops(direct_fn) and _cfg.config.verify:
+      verify_ssa(direct_fn, f"frontend_ad loop_lift ({ir_fn.name})", allow_legacy=has_legacy)
+  return direct_fn
 
 
 def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
-  """Emit directly (or fallback to ``loop_lift`` + ``lift_ir_to_ssa``) and reject any unlifted ``LegacyStmt``."""
+  """Emit 5-op Value SSA directly and reject any unlifted ``LegacyStmt`` cleanly."""
   ssa_fn = _emit_or_lift_ssa(el, primal_fn, run_loop_lift=True)
 
   stmt_blame: dict[int, str] = getattr(primal_fn.scope, "_ssa_stmt_blame", {})
@@ -651,7 +650,8 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
     if _has_undiff_in_map(ssa_fn.body):
       for lst in ir.walk_stmts(primal_fn.body):
         if isinstance(lst, (ir.ForRange, ir.While)) and (bname := stmt_blame.get(id(lst))) is not None:
-          raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
+          if bname not in ("imap", "map", "vmap", "ragged_matmul"):
+            raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
   if _cfg.config.verify:
     verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
   ssa_fn = pre_ad_simplify_ssa(ssa_fn)
@@ -788,6 +788,11 @@ def _capture_sub_free_vars(
 ) -> None:
   free_s, free_b = _collect_free_vars(sub_block, sub_results, [], sub_params)
   existing_uids = {p.uid for p in sub_params if isinstance(p, Var)}
+  for p in sub_params:
+    if isinstance(p, ArrayParam):
+      for e in (p.offset, *p.shape, *(p.strides or ())):
+        if isinstance(e, Var):
+          existing_uids.add(e.uid)
   for v in free_s:
     if v.uid not in existing_uids:
       sub_params.append(v)
@@ -2187,7 +2192,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays([*bound_in_args, *bound_in_kwargs.values()]),
+      known_arrays=_collect_known_arrays([*bound_in_args, *bound_in_kwargs.values()], el=el),
     )
 
     primal_fn = Function(
@@ -2298,7 +2303,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(args),
+      known_arrays=_collect_known_arrays(args, el=el),
     )
 
     primal_fn = Function(
@@ -2422,7 +2427,7 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(p_bound_in),
+      known_arrays=_collect_known_arrays(p_bound_in, el=el),
     )
 
     primal_fn = Function(
@@ -2535,7 +2540,7 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(p_bound_in),
+      known_arrays=_collect_known_arrays(p_bound_in, el=el),
     )
 
     primal_fn = Function(

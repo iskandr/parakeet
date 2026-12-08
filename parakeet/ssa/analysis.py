@@ -510,12 +510,16 @@ def clone_ssa_stmt(
   if isinstance(s, ssa.LiteralTensor):
     nv = _fresh_val(s.result, vm, sm, suffix)
     sm[s.result.uid] = nv
+    nb = None
+    if s.backing_buf is not None:
+      nb = _fresh_var(s.backing_buf, suffix)
+      vm[s.backing_buf.uid] = nb
     return ssa.LiteralTensor(
       result=nv,
       fill_value=None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm),
       zero=s.zero,
       stack=s.stack,
-      backing_buf=None,
+      backing_buf=nb,
     )
 
   if isinstance(s, ssa.Check):
@@ -660,7 +664,11 @@ def clone_ssa_stmt(
 
   if isinstance(s, ssa.BridgeToBuf):
     nt = subst_ssa_expr(s.tensor, vm, sm)
-    nb = subst_ssa_expr(s.buf, vm, sm)
+    if s.define_buf:
+      nb: ir.Expr = _fresh_var(s.buf, suffix)
+      vm[s.buf.uid] = nb
+    else:
+      nb = subst_ssa_expr(s.buf, vm, sm)
     assert isinstance(nt, ssa.Val) and isinstance(nb, ir.Var)
     return ssa.BridgeToBuf(
       tensor=nt,
@@ -670,6 +678,171 @@ def clone_ssa_stmt(
       define_buf=s.define_buf,
     )
 
+  if isinstance(s, ssa.LegacyStmt):
+    return ssa.LegacyStmt(_subst_legacy_ir_stmt(s.stmt, vm, sm))
+
+  return s
+
+
+def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
+  """Substitute outer ``vm``/``sm`` into an opaque ``ssa.LegacyStmt`` (e.g. inside ``CustomAD.primal_body``)."""
+
+  def se(e: ir.Expr) -> ir.Expr:
+    return subst_ssa_expr(e, vm, sm)
+
+  def sv(v: ir.Var) -> ir.Var:
+    mapped = se(v)
+    return mapped if isinstance(mapped, ir.Var) else v
+
+  def sf(f: ir.Fold) -> ir.Fold:
+    return ir.Fold(
+      f.result,
+      se(f.value),
+      f.a,
+      f.b,
+      [_subst_legacy_ir_stmt(cs, vm, sm) for cs in f.combine],
+      se(f.combined),
+      None if f.init is None else se(f.init),
+      f.op,
+      f.empty,
+      [
+        ir.Carry(
+          c.result,
+          se(c.value),
+          c.a,
+          c.b,
+          se(c.combined),
+          None if c.init is None else se(c.init),
+        )
+        for c in f.carries
+      ],
+    )
+
+  if isinstance(s, ir.Assign):
+    return ir.Assign(sv(s.var), se(s.value))
+  if isinstance(s, ir.Alloc):
+    return ir.Alloc(sv(s.var), se(s.count), s.zero, s.stack)
+  if isinstance(s, ir.Store):
+    return ir.Store(sv(s.buf), se(s.index), se(s.value), s.atomic)
+  if isinstance(s, ir.Check):
+    return ir.Check(se(s.cond), s.err, tuple(se(a) for a in s.args))
+  if isinstance(s, ir.If):
+    return ir.If(
+      se(s.cond),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.then],
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.orelse],
+    )
+  if isinstance(s, ir.ForRange):
+    return ir.ForRange(
+      s.var,
+      se(s.start),
+      se(s.stop),
+      se(s.step),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.simd,
+      s.reduction,
+    )
+  if isinstance(s, ir.While):
+    return ir.While([_subst_legacy_ir_stmt(st, vm, sm) for st in s.body], s.scope)
+  if isinstance(s, ir.IndexMap):
+    return ir.IndexMap(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.ordered,
+      s.parallel,
+      s.loc,
+      s.warp_reduce,
+      s.schedule,
+      s.column_reduce,
+    )
+  if isinstance(s, ir.IndexReduce):
+    return ir.IndexReduce(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      [sf(f) for f in s.folds],
+      s.scope,
+      s.home,
+      s.parallel,
+      s.loc,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.pre],
+      None if s.where is None else se(s.where),
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexScan):
+    return ir.IndexScan(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      sf(s.fold),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.emit],
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexFilter):
+    return ir.IndexFilter(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      se(s.keep),
+      sv(s.out),
+      sv(s.count),
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexExpand):
+    return ir.IndexExpand(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.count_body],
+      se(s.count),
+      s.emit_index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.emit_body],
+      [(sv(b), se(val)) for b, val in s.values],
+      sv(s.offsets),
+      sv(s.total),
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexScatter):
+    return ir.IndexScatter(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      se(s.dest_size),
+      se(s.target),
+      [
+        ir.ScatterUpdate(
+          sv(u.buf),
+          se(u.value),
+          u.op,
+          None if u.fold is None else sf(u.fold),
+          u.associative,
+          u.commutative,
+        )
+        for u in s.updates
+      ],
+      s.scope,
+      s.parallel,
+      s.loc,
+      None if s.where is None else se(s.where),
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.Release):
+    return ir.Release(sv(s.var))
+  if isinstance(s, ir.Incref):
+    return ir.Incref(se(s.buf))
+  if isinstance(s, ir.CallSub):
+    return ir.CallSub(s.sub_idx, tuple(se(a) for a in s.args), tuple(sv(o) for o in s.outs), s.slot_base)
   return s
 
 

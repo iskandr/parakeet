@@ -1,4 +1,4 @@
-"""Parakeet 5-Op Value-Level SSA IR, Verifier, Lifter, Simplifier, Autodiff, and Late Bufferizer (Wave 6, `#253` + `#133`)."""
+"""Parakeet 5-Op Value-Level SSA IR, Verifier, Passes, Simplifier, Autodiff, and Late Bufferizer."""
 
 from __future__ import annotations
 
@@ -64,7 +64,6 @@ from .ir import (
   walk_ssa_expr,
   walk_ssa_stmts,
 )
-from .lift import lift_ir_to_ssa
 from .loop_lift import lift_ssa_loops
 from .passes import (
   ssa_algebraic_reassociate,
@@ -124,7 +123,6 @@ __all__ = [
   "fmt_ssa_function",
   "get_ad_stats",
   "is_expanding_map",
-  "lift_ir_to_ssa",
   "lift_ssa_loops",
   "make_online_lse_fold",
   "reset_ad_stats",

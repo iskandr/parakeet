@@ -1,17 +1,19 @@
 """Direct Level-0 5-Op Value SSA emission from the Parakeet frontend.
 
 Instead of emitting flat pointer arithmetic (``Load(buf, off + i*s0 + j*s1)``)
-and later reverse-engineering N-D coordinates back out in :mod:`parakeet.ssa.lift`,
-:class:`DirectSSAEmitter` captures exact frontend provenance on every concrete
+and later reverse-engineering N-D coordinates back out, :class:`DirectSSAEmitter`
+captures exact frontend provenance on every concrete
 :class:`~parakeet.syntax.values.ArrayVal`, view (``remap`` / ``reshape``),
 ``Load``, ``Store``, and data-parallel operator during elaboration, and emits a
-verified pure 5-op :class:`~parakeet.ssa.ir.Function` directly with zero
-``LegacyStmt`` nodes and zero stride reverse-engineering.
+verified 5-op :class:`~parakeet.ssa.ir.Function` directly with zero stride
+reverse-engineering.
 
-Functions containing unsupported imperative constructs (mutable ``defaultdict``
-or ``LocalSet`` tables, ``ParLoop``, unstructured ``break``/``continue``,
-aliasing writable array parameters, or opaque impure runtime calls) bail out
-cleanly with an explicit ``bailout_reason`` so the pipeline falls back safely.
+Pure data-parallel and structured functions emit zero ``LegacyStmt`` nodes
+(verified with ``allow_legacy=False``). Irreducible imperative statements
+(unstructured ``break``/``continue``, dynamic-shape buffer growth, opaque
+impure runtime calls such as ``@argsort``, or aliasing parameter loops) are
+isolated locally via ``BridgeToBuf`` + ``LegacyStmt`` + ``BridgeFromBuf``
+without losing direct 5-op SSA emission on surrounding data-parallel operators.
 """
 
 from __future__ import annotations
@@ -28,6 +30,9 @@ from ..ssa.ir import (
   SetSlice,
   TensorGet,
   TensorType,
+  ssa_stmt_defs,
+  ssa_stmt_reads,
+  ssa_sub_blocks,
   subst_ssa_expr,
   walk_ssa_expr,
   walk_ssa_stmts,
@@ -162,8 +167,29 @@ def _reshape_coords(
 ) -> tuple[ir.Expr, ...]:
   if len(dst_shape) == len(src_shape) and all(ir.same(a, b) for a, b in zip(dst_shape, src_shape)):
     return coords
-  flat = _ravel_coords(coords, dst_shape)
-  return _unravel_flat(flat, src_shape)
+  # Strip identical leading/trailing dimensions so they pass through without div/mod.
+  pref = 0
+  while pref < len(dst_shape) and pref < len(src_shape) and ir.same(dst_shape[pref], src_shape[pref]):
+    pref += 1
+  suff = 0
+  while (
+    pref + suff < len(dst_shape)
+    and pref + suff < len(src_shape)
+    and ir.same(dst_shape[len(dst_shape) - 1 - suff], src_shape[len(src_shape) - 1 - suff])
+  ):
+    suff += 1
+  dst_mid = dst_shape[pref : len(dst_shape) - suff]
+  src_mid = src_shape[pref : len(src_shape) - suff]
+  coords_mid = coords[pref : len(coords) - suff]
+  if not dst_mid and not src_mid:
+    return coords
+  if len(dst_mid) == 1 and len(src_mid) == 1:
+    # Total elements match and prefix/suffix dims match, so the single remaining dim is identical.
+    mid_out = (ops.ZERO,) if _is_const_int(src_mid[0], 1) else coords_mid
+  else:
+    flat = _ravel_coords(coords_mid, dst_mid)
+    mid_out = _unravel_flat(flat, src_mid)
+  return coords[:pref] + mid_out + (coords[len(coords) - suff :] if suff else ())
 
 
 def _resolve_array_coords(
@@ -174,8 +200,17 @@ def _resolve_array_coords(
 ) -> tuple[ArrayVal, tuple[ir.Expr, ...]]:
   """Walk ``arr.view_parent`` to the root concrete :class:`ArrayVal` and compute exact root N-D coordinates."""
   cur = arr
-  cur_coords = _unravel_flat(coords[0], cur.shape) if flat else coords
   seen: set[int] = set()
+  if flat:
+    flat_expr = coords[0]
+    while cur.view_parent is not None and cur.view_spec is not None and cur.view_spec[0] == "reshape":
+      if id(cur) in seen:
+        raise _DirectBailout("cyclic_view_lineage")
+      seen.add(id(cur))
+      cur = cur.view_parent
+    cur_coords = _unravel_flat(flat_expr, cur.shape)
+  else:
+    cur_coords = coords
   while cur.view_parent is not None and cur.view_spec is not None:
     if id(cur) in seen:
       raise _DirectBailout("cyclic_view_lineage")
@@ -189,8 +224,14 @@ def _resolve_array_coords(
       cur = cur.view_parent
     elif kind == "reshape":
       src_shape, dst_shape = cur.view_spec[1], cur.view_spec[2]
-      cur_coords = _reshape_coords(cur_coords, dst_shape, src_shape)
       cur = cur.view_parent
+      while cur.view_parent is not None and cur.view_spec is not None and cur.view_spec[0] == "reshape":
+        if id(cur) in seen:
+          raise _DirectBailout("cyclic_view_lineage")
+        seen.add(id(cur))
+        src_shape = cur.view_spec[1]
+        cur = cur.view_parent
+      cur_coords = _reshape_coords(cur_coords, dst_shape, src_shape)
     else:
       raise _DirectBailout(f"unknown_view_spec:{kind}")
   return cur, cur_coords
@@ -371,8 +412,9 @@ class DirectSSAEmitter:
     except _DirectBailout as exc:
       return None, exc.reason
     if verify:
+      has_legacy = bool((getattr(ssa_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
       try:
-        verify_ssa(ssa_fn, f"direct_ssa_emit({fn.name})", allow_legacy=False)
+        verify_ssa(ssa_fn, f"direct_ssa_emit({fn.name})", allow_legacy=has_legacy)
       except Exception as exc:  # noqa: BLE001
         return None, f"verify_failed:{exc}"
     return ssa_fn, None
@@ -488,10 +530,22 @@ class _DirectFunctionBuilder:
     self.claimed_ir_vars: set[int] = set()
     self.param_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = {}
     self.materialized_bufs: set[int] = set()
+    self._all_param_bufs = [p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam)]
     self._non_disjoint_params = [p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam) and not p.disjoint]
-    self._has_aliasing_writable_params = len(self._non_disjoint_params) > 1 and any(
-      isinstance(p, ir.ArrayParam) and p.writes and not p.disjoint for p in fn.params
+    self._has_aliasing_writable_params = (
+      len(self._all_param_bufs) > 1
+      and bool(self._non_disjoint_params)
+      and any(isinstance(p, ir.ArrayParam) and p.writes for p in fn.params)
     )
+    self.defined_ir_bufs: set[int] = set()
+    self.synced_buf_vals: dict[int, ssa.Val] = {}
+    self.defined_ir_scalars: set[int] = set()
+    self.synced_scalar_vals: dict[int, ssa.Val] = {}
+    self.skipped_gc_inits: dict[int, ir.Assign] = {}
+    self.legacy_bufs: set[int] = set()
+    self.legacy_stmt_counts: dict[str, int] = {}
+    self._param_true_strides: dict[int, tuple[ir.Expr, ...]] = {}
+    self._dim_eq_pairs: list[tuple[ir.Expr, ir.Expr]] = []
 
   def _fresh_ssa(self, name: str, ty: ssa.ValueType) -> ssa.Val:
     return ssa.Val(name, ty)
@@ -504,8 +558,12 @@ class _DirectFunctionBuilder:
     if self.def_counts.get(var.uid, 0) == 1 and var.uid not in self.claimed_ir_vars:
       self.claimed_ir_vars.add(var.uid)
       self.val_to_ir_var[sv.uid] = var
+      self.defined_ir_scalars.add(var.uid)
+      self.synced_scalar_vals[var.uid] = sv
       ir_hint = var
     out.append(ssa.Const(sv, val, ir_var=ir_hint))
+    if isinstance(val, (ir.Var, ssa.Val, ir.Const)):
+      self._dim_eq_pairs.append((sv, val))
     return sv
 
   def _snapshot(self):
@@ -525,13 +583,201 @@ class _DirectFunctionBuilder:
       )
       for uid, st in self.buf_states.items()
     }
-    return (dict(self.var_to_ssa), dict(self.var_subst), buf_snap)
+    return (
+      dict(self.var_to_ssa),
+      dict(self.var_subst),
+      buf_snap,
+      set(self.claimed_ir_vars),
+      dict(self.val_to_ir_var),
+      set(self.defined_ir_bufs),
+      dict(self.synced_buf_vals),
+      set(self.defined_ir_scalars),
+      dict(self.synced_scalar_vals),
+      dict(self.skipped_gc_inits),
+      set(self.legacy_bufs),
+      dict(self.legacy_stmt_counts),
+      set(self.materialized_bufs),
+    )
 
   def _restore(self, snap) -> None:
-    v2s, vsub, bsnap = snap
+    (
+      v2s,
+      vsub,
+      bsnap,
+      claimed,
+      v2ir,
+      def_bufs,
+      sync_bufs,
+      def_sc,
+      sync_sc,
+      skip_gc,
+      leg_bufs,
+      leg_cnts,
+      mat_bufs,
+    ) = snap
     self.var_to_ssa = v2s
     self.var_subst = vsub
     self.buf_states = bsnap
+    self.claimed_ir_vars = claimed
+    self.val_to_ir_var = v2ir
+    self.defined_ir_bufs = def_bufs
+    self.synced_buf_vals = sync_bufs
+    self.defined_ir_scalars = def_sc
+    self.synced_scalar_vals = sync_sc
+    self.skipped_gc_inits = skip_gc
+    self.legacy_bufs = leg_bufs
+    self.legacy_stmt_counts = leg_cnts
+    self.materialized_bufs = mat_bufs
+
+  def _sync_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
+    """Ensure concrete ``ir.Var`` buffer ``uid`` holds the latest SSA tensor value."""
+    bst = self.buf_states.get(uid)
+    if bst is None:
+      return
+    if uid in self.defined_ir_bufs and self.synced_buf_vals.get(uid) is bst.current_val:
+      return
+    need_def = uid not in self.defined_ir_bufs
+    if (
+      need_def
+      and bst.alias_of is not None
+      and bst.alias_of.uid in self.buf_states
+      and bst.current_val is self.buf_states[bst.alias_of.uid].current_val
+    ):
+      self._sync_buf(bst.alias_of.uid, out)
+      out.append(ssa.LegacyStmt(ir.Assign(bst.buf_var, bst.alias_of)))
+      self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
+      self.defined_ir_bufs.add(uid)
+      self.synced_buf_vals[uid] = bst.current_val
+      self.legacy_bufs.add(uid)
+      return
+    strides = self._param_true_strides.get(uid, bst.strides) if bst.is_param else bst.strides
+    out.append(
+      ssa.BridgeToBuf(
+        bst.current_val,
+        bst.buf_var,
+        offset=bst.offset,
+        strides=strides,
+        define_buf=need_def,
+      )
+    )
+    self.defined_ir_bufs.add(uid)
+    self.synced_buf_vals[uid] = bst.current_val
+    self.legacy_bufs.add(uid)
+
+  def _rebridge_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
+    """Import concrete ``ir.Var`` buffer ``uid`` into a fresh SSA tensor value after mutation."""
+    bst = self.buf_states.get(uid)
+    if bst is None:
+      return
+    strides = self._param_true_strides.get(uid, bst.strides) if bst.is_param else bst.strides
+    nv = self._fresh_ssa(bst.buf_var.name, bst.current_val.ty)
+    out.append(ssa.BridgeFromBuf(nv, bst.buf_var, offset=bst.offset, strides=strides, writable=bst.writable))
+    bst.current_val = nv
+    self.synced_buf_vals[uid] = nv
+
+  def _sync_aliasing_params(self, written_uid: int, out: list[ssa.Stmt]) -> None:
+    """When an ArrayParam that may alias another ArrayParam is mutated, flush it and re-bridge potential aliases."""
+    if not self._has_aliasing_writable_params or written_uid not in self._all_param_bufs:
+      return
+    written_nd = written_uid in self._non_disjoint_params
+    targets = [
+      uid
+      for uid in self._all_param_bufs
+      if uid != written_uid and uid in self.buf_states and (written_nd or uid in self._non_disjoint_params)
+    ]
+    if not targets:
+      return
+    self._sync_buf(written_uid, out)
+    for uid in targets:
+      self._rebridge_buf(uid, out)
+
+  def _record_check_dim_eqs(self, cond: ir.Expr) -> None:
+    if isinstance(cond, ir.Prim) and cond.op == "and" and len(cond.args) == 2:
+      self._record_check_dim_eqs(cond.args[0])
+      self._record_check_dim_eqs(cond.args[1])
+    elif isinstance(cond, ir.Prim) and cond.op == "eq" and len(cond.args) == 2:
+      self._dim_eq_pairs.append((cond.args[0], cond.args[1]))
+
+  def _carry_shapes_equiv(
+    self,
+    ty_a: TensorType,
+    ty_b: TensorType,
+    scalar_carries: list[tuple[int, ssa.LoopCarry]],
+    body_checks: list[tuple[ir.Expr, ir.Expr]],
+    body_stmts: list[ssa.Stmt] = (),  # type: ignore[assignment]
+  ) -> bool:
+    if ty_a.dtype is not ty_b.dtype or ty_a.ndim != ty_b.ndim:
+      return False
+    if all(ir.same(a, b) for a, b in zip(ty_a.shape, ty_b.shape)):
+      return True
+    parent: dict[tuple, tuple] = {}
+
+    def _key(e: ir.Expr) -> tuple | None:
+      if isinstance(e, ssa.Val):
+        return ("ssa", e.uid)
+      if isinstance(e, ir.Var):
+        return ("var", e.uid)
+      if isinstance(e, ir.Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
+        return ("int", int(e.value))
+      return None
+
+    def _find(k: tuple) -> tuple:
+      while parent.get(k, k) != k:
+        parent[k] = parent.get(parent[k], parent[k])
+        k = parent[k]
+      return k
+
+    def _union(e1: ir.Expr, e2: ir.Expr) -> None:
+      k1, k2 = _key(e1), _key(e2)
+      if k1 is not None and k2 is not None:
+        r1, r2 = _find(k1), _find(k2)
+        if r1 != r2:
+          parent[r1] = r2
+
+    for st in body_stmts:
+      if isinstance(st, ssa.Const):
+        _union(st.result, st.value)
+    for e1, e2 in (*self._dim_eq_pairs, *body_checks):
+      _union(e1, e2)
+    # Also recognize broadcast-output dims `select(eq(a, 1), b, a)` where `a` or `b` matches `iter_arg`
+    bcast_base: dict[tuple, list[ir.Expr]] = {}
+    for st in body_stmts:
+      if (
+        isinstance(st, ssa.Const)
+        and isinstance(st.value, ir.Prim)
+        and st.value.op == "select"
+        and len(st.value.args) == 3
+      ):
+        cond_s, then_s, else_s = st.value.args
+        if isinstance(cond_s, ir.Prim) and cond_s.op == "eq" and len(cond_s.args) == 2:
+          if _is_const_int(cond_s.args[1], 1) or _is_const_int(cond_s.args[0], 1):
+            kr = _key(st.result)
+            if kr is not None:
+              bcast_base.setdefault(_find(kr), []).extend((then_s, else_s))
+    for _, lc in scalar_carries:
+      if isinstance(lc.next_val, ir.Expr):
+        if ir.same(lc.next_val, lc.iter_arg):
+          _union(lc.iter_arg, lc.init)
+        elif (k1 := _key(lc.iter_arg)) is not None and (k2 := _key(lc.next_val)) is not None and _find(k1) == _find(k2):
+          _union(lc.iter_arg, lc.init)
+          _union(lc.next_val, lc.init)
+        elif (
+          (k1 := _key(lc.iter_arg)) is not None and (k2 := _key(lc.next_val)) is not None and _find(k2) in bcast_base
+        ):
+          if any((kb := _key(cand)) is not None and _find(kb) == _find(k1) for cand in bcast_base[_find(k2)]):
+            _union(lc.iter_arg, lc.init)
+            _union(lc.next_val, lc.init)
+    for d1, d2 in zip(ty_a.shape, ty_b.shape):
+      if ir.same(d1, d2):
+        continue
+      k1, k2 = _key(d1), _key(d2)
+      if k1 is not None and k2 is not None and _find(k1) == _find(k2):
+        continue
+      if k1 is not None and _find(k1) in bcast_base and k2 is not None:
+        if any((kb := _key(cand)) is not None and _find(kb) == _find(k2) for cand in bcast_base[_find(k1)]):
+          continue
+      return False
+    return True
 
   def _resolve_store(self, st: ir.Store) -> tuple[ArrayVal | None, _DirectBufState, tuple[ir.Expr, ...]]:
     """Return ``(dest_arr_or_None, root_buf_state, root_coords)`` for ``st`` with zero stride decomposition."""
@@ -786,22 +1032,29 @@ class _DirectFunctionBuilder:
       ordered_allocs.append(alloc_by_uid[st.buf.uid])
       ordered_stores.append(st)
 
-    # Emit setup scalar assigns first
-    for s_asgn in setup:
-      if s_asgn.var.uid in self.pure_int_aliases:
-        self.var_subst[s_asgn.var.uid] = self._lift_expr(s_asgn.value, bound=bound)
-      else:
-        self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
-
-    lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
-    inner_bound = bound | {iv.uid for iv in mp.index}
-    snap = self._snapshot()
-    ssa_body: list[ssa.Stmt] = []
+    # Emit setup scalar assigns first (speculatively; roll back cleanly on bailout)
+    outer_snap = self._snapshot()
+    out_mark = len(out)
     try:
-      self._emit_block(head, ssa_body, bound=inner_bound)
-      yields = tuple(self._lift_expr(st.value, bound=inner_bound) for st in ordered_stores)
-    finally:
-      self._restore(snap)
+      for s_asgn in setup:
+        if s_asgn.var.uid in self.pure_int_aliases:
+          self.var_subst[s_asgn.var.uid] = self._lift_expr(s_asgn.value, bound=bound)
+        else:
+          self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
+
+      lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
+      inner_bound = bound | {iv.uid for iv in mp.index}
+      snap = self._snapshot()
+      ssa_body: list[ssa.Stmt] = []
+      try:
+        self._emit_block(head, ssa_body, bound=inner_bound)
+        yields = tuple(self._lift_expr(st.value, bound=inner_bound) for st in ordered_stores)
+      finally:
+        self._restore(snap)
+    except _DirectBailout:
+      del out[out_mark:]
+      self._restore(outer_snap)
+      return None
 
     res_vals: list[ssa.Val] = []
     for a in ordered_allocs:
@@ -896,21 +1149,28 @@ class _DirectFunctionBuilder:
     if any(x is None for x in ordered_allocs):
       return None
 
-    for s_asgn in setup:
-      if s_asgn.var.uid in self.pure_int_aliases:
-        self.var_subst[s_asgn.var.uid] = self._lift_expr(s_asgn.value, bound=bound)
-      else:
-        self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
-
-    n_expr = self._lift_expr(sc.n, bound=bound)
-    inner_bound = bound | {sc.index.uid}
-    snap = self._snapshot()
-    step_body: list[ssa.Stmt] = []
+    outer_snap = self._snapshot()
+    out_mark = len(out)
     try:
-      self._emit_block(sc.body, step_body, bound=inner_bound)
-      lifted_fold = self._lift_fold(sc.fold, bound=inner_bound)
-    finally:
-      self._restore(snap)
+      for s_asgn in setup:
+        if s_asgn.var.uid in self.pure_int_aliases:
+          self.var_subst[s_asgn.var.uid] = self._lift_expr(s_asgn.value, bound=bound)
+        else:
+          self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
+
+      n_expr = self._lift_expr(sc.n, bound=bound)
+      inner_bound = bound | {sc.index.uid}
+      snap = self._snapshot()
+      step_body: list[ssa.Stmt] = []
+      try:
+        self._emit_block(sc.body, step_body, bound=inner_bound)
+        lifted_fold = self._lift_fold(sc.fold, bound=inner_bound)
+      finally:
+        self._restore(snap)
+    except _DirectBailout:
+      del out[out_mark:]
+      self._restore(outer_snap)
+      return None
 
     fields = tuple([sc.fold.result.type.strong, *(c.result.type.strong for c in sc.fold.carries)])
     inits = tuple(
@@ -971,6 +1231,31 @@ class _DirectFunctionBuilder:
       else:
         break
     if tail_count == 0:
+      if not any(
+        isinstance(st, (ir.Store, ir.IndexScatter, ir.Alloc, ir.IndexFilter, ir.IndexExpand))
+        for st in ir.walk_stmts(eff_body)
+      ):
+        lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
+        inner_bound = bound | {iv.uid for iv in mp.index}
+        snap = self._snapshot()
+        ssa_body: list[ssa.Stmt] = []
+        try:
+          self._emit_block(eff_body, ssa_body, bound=inner_bound)
+        finally:
+          self._restore(snap)
+        out.append(
+          ssa.Map(
+            shape=lifted_shape,
+            indices=mp.index,
+            body=ssa_body,
+            results=(),
+            yields=(),
+            ordered=mp.ordered,
+            parallel=mp.parallel,
+            loc=mp.loc,
+          )
+        )
+        return
       raise _DirectBailout("map_without_trailing_stores")
     head = eff_body[:-tail_count]
     stores = eff_body[-tail_count:]
@@ -1014,9 +1299,10 @@ class _DirectFunctionBuilder:
           rv = self._fresh_ssa(cur_bst.buf_var.name, TensorType(cur_bst.buf_var.type.elt, lifted_shape))
           res_vals.append(rv)
           cur_bst.current_val = rv
-          cur_bst.shape = lifted_shape
-          cur_bst.strides = _row_major_strides(lifted_shape)
-          cur_bst.is_unit_contig = True
+          if not cur_bst.is_param:
+            cur_bst.shape = lifted_shape
+            cur_bst.strides = _row_major_strides(lifted_shape)
+            cur_bst.is_unit_contig = True
         out.append(
           ssa.Map(
             shape=lifted_shape,
@@ -1029,6 +1315,8 @@ class _DirectFunctionBuilder:
             loc=mp.loc,
           )
         )
+        for bstate, _ in whole_targets:
+          self._sync_aliasing_params(bstate.buf_var.uid, out)
         return
 
     # Single-store cases: SetSlice or ordered Scatter(op="assign")
@@ -1092,6 +1380,7 @@ class _DirectFunctionBuilder:
           new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
           out.append(SetSlice(new_val, cur_bst.current_val, l_starts, l_stops, l_steps, rhs_val))
           cur_bst.current_val = new_val
+          self._sync_aliasing_params(cur_bst.buf_var.uid, out)
           return
 
       # Case 3: Ordered fancy-index / non-monotonic overwrite -> ssa.Scatter(ordered=True, op="assign")
@@ -1120,11 +1409,69 @@ class _DirectFunctionBuilder:
         )
       )
       cur_bst.current_val = new_val
+      self._sync_aliasing_params(cur_bst.buf_var.uid, out)
       return
 
     raise _DirectBailout("complex_standalone_map")
 
   def _emit_reduce(self, s: ir.IndexReduce, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
+    # If a 1-D custom fold has complex combine statements (e.g. nested IndexReduce / Load),
+    # emit as an ssa.ForRange with a LoopCarry so all inner ops emit as pure 5-op SSA.
+    if (
+      not bound
+      and len(s.shape) == 1
+      and len(s.folds) == 1
+      and not s.folds[0].carries
+      and s.folds[0].init is not None
+      and s.where is None
+      and any(
+        not isinstance(cs, (ir.Assign, ir.Check, ir.Comment, ir.ReleaseScope))
+        or (isinstance(cs, ir.Assign) and any(isinstance(n, ir.Load) for n in ir.walk_expr(cs.value)))
+        for cs in s.folds[0].combine
+      )
+    ):
+      f0 = s.folds[0]
+      lifted_n = self._lift_expr(s.shape[0], bound=bound)
+      lifted_init = self._lift_expr(f0.init, bound=bound)
+      snap = self._snapshot()
+      acc_iter = self._fresh_ssa(f"{f0.a.name}_iter", f0.a.type.strong)
+      self.var_to_ssa[f0.a.uid] = acc_iter
+      self.var_by_uid[f0.a.uid] = f0.a
+      inner_bound = bound | {s.index[0].uid}
+      loop_body: list[ssa.Stmt] = []
+      try:
+        self._emit_block(s.pre, loop_body, bound=inner_bound)
+        self._emit_block(s.body, loop_body, bound=inner_bound)
+        b_val = self._fresh_ssa(f0.b.name, f0.b.type.strong)
+        loop_body.append(ssa.Const(b_val, self._lift_expr(f0.value, bound=inner_bound)))
+        self.var_to_ssa[f0.b.uid] = b_val
+        self.var_by_uid[f0.b.uid] = f0.b
+        self._emit_block(f0.combine, loop_body, bound=inner_bound)
+        next_v = self._fresh_ssa(f"{f0.result.name}_next", f0.result.type.strong)
+        loop_body.append(ssa.Const(next_v, self._lift_expr(f0.combined, bound=inner_bound)))
+      finally:
+        self._restore(snap)
+      rv = self._fresh_ssa(f0.result.name, f0.result.type.strong)
+      self.var_to_ssa[f0.result.uid] = rv
+      self.var_by_uid[f0.result.uid] = f0.result
+      if self.def_counts.get(f0.result.uid, 0) == 1 and f0.result.uid not in self.claimed_ir_vars:
+        self.claimed_ir_vars.add(f0.result.uid)
+        self.val_to_ir_var[rv.uid] = f0.result
+      out.append(
+        ssa.ForRange(
+          var=s.index[0],
+          start=ops.ZERO,
+          stop=lifted_n,
+          step=ops.ONE,
+          body=loop_body,
+          simd=False,
+          reduction=None,
+          scope=None,
+          carries=(ssa.LoopCarry(lifted_init, acc_iter, next_v, rv),),
+        )
+      )
+      return
+
     lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in s.shape)
     inner_bound = bound | {iv.uid for iv in s.index}
     snap = self._snapshot()
@@ -1420,13 +1767,20 @@ class _DirectFunctionBuilder:
         loc=s.loc,
       )
     )
+    for bst in cur_states:
+      self._sync_aliasing_params(bst.buf_var.uid, out)
 
   def _emit_if(self, s: ir.If, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
     if _has_direct_loop_jump(s.then) or _has_direct_loop_jump(s.orelse):
       raise _DirectBailout("if_with_loop_jump")
+    if self._has_aliasing_writable_params:
+      _, mod_t = self._find_modified_state(s.then)
+      _, mod_e = self._find_modified_state(s.orelse)
+      if any(uid in self._non_disjoint_params for uid in (*mod_t, *mod_e)):
+        raise _DirectBailout("aliasing_writable_params_if")
     cond = self._lift_expr(s.cond, bound=bound)
     snap_before = self._snapshot()
-    pre_v2s, _, pre_bufs = snap_before
+    pre_v2s, _, pre_bufs = snap_before[0], snap_before[1], snap_before[2]
     pre_buf_vals = {uid: st.current_val for uid, st in pre_bufs.items()}
 
     then_ssa: list[ssa.Stmt] = []
@@ -1571,6 +1925,8 @@ class _DirectFunctionBuilder:
     step = self._lift_expr(s.step, bound=bound)
 
     mod_scalars, mod_bufs = self._find_modified_state(s.body)
+    if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs):
+      raise _DirectBailout("aliasing_writable_params_for")
     carries: list[ssa.LoopCarry] = []
     scalar_carries: list[tuple[int, ssa.LoopCarry]] = []
     buf_carries: list[tuple[int, ssa.LoopCarry]] = []
@@ -1596,16 +1952,45 @@ class _DirectFunctionBuilder:
 
     inner_bound = bound | {s.var.uid}
     body_ssa: list[ssa.Stmt] = []
+    eq_mark = len(self._dim_eq_pairs)
     try:
       self._emit_block(s.body, body_ssa, bound=inner_bound)
+      body_checks = self._dim_eq_pairs[eq_mark:]
       for uid, lc in scalar_carries:
         lc.next_val = self.var_to_ssa[uid]
       for buid, lc in buf_carries:
         nxt = self.buf_states[buid].current_val
-        if not isinstance(nxt.ty, TensorType) or not nxt.ty.same_type(lc.iter_arg.ty):
+        if not isinstance(nxt.ty, TensorType) or not isinstance(lc.iter_arg.ty, TensorType):
           raise _DirectBailout("for_carry_shape_changed")
+        if not self._carry_shapes_equiv(nxt.ty, lc.iter_arg.ty, scalar_carries, body_checks, body_ssa):
+          raise _DirectBailout("for_carry_shape_changed")
+        if not nxt.ty.same_type(lc.iter_arg.ty):
+          for d_it, d_nx in zip(lc.iter_arg.ty.shape, nxt.ty.shape):
+            if not ir.same(d_it, d_nx):
+              body_ssa.append(
+                ssa.Check(
+                  ops.cmp("eq", d_it, d_nx),
+                  ir.ErrorInfo("ValueError", "loop-carried array shape changed ({0} vs {1})"),
+                  (d_it, d_nx),
+                )
+              )
+          cast_idxs = tuple(ir.Var(f"lc_{k}", Int64) for k in range(lc.iter_arg.ty.rank))
+          fixed_next = self._fresh_ssa(f"{nxt.name}_shp", lc.iter_arg.ty)
+          body_ssa.append(
+            ssa.Map(
+              shape=lc.iter_arg.ty.shape,
+              indices=cast_idxs,
+              body=[],
+              results=(fixed_next,),
+              yields=(TensorGet(nxt, cast_idxs),),
+              ordered=False,
+              parallel=True,
+            )
+          )
+          nxt = fixed_next
         lc.next_val = nxt
     finally:
+      del self._dim_eq_pairs[eq_mark:]
       self._restore(snap)
 
     for uid, lc in scalar_carries:
@@ -1629,17 +2014,24 @@ class _DirectFunctionBuilder:
 
   def _emit_while(self, s: ir.While, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
     # Match canonical `While([cond_setup..., If(lnot(cond), [ReleaseScope?, Break], []), rest...])`
-    eff = _strip_empty_release_scope(s.body)
+    eff = [st for st in s.body if not isinstance(st, (ir.ReleaseScope, ir.Comment))]
     cond_ir_stmts: list[ir.Stmt] = []
     cond_expr_ir: ir.Expr | None = None
     body_ir_stmts: list[ir.Stmt] = []
     found_hdr = False
     for idx_w, st in enumerate(eff):
-      if isinstance(st, ir.If) and not st.orelse:
-        t_eff = _strip_empty_release_scope(st.then)
-        if len(t_eff) == 1 and isinstance(t_eff[0], ir.Break):
+      if isinstance(st, ir.If):
+        t_eff = [x for x in st.then if not isinstance(x, (ir.ReleaseScope, ir.Comment))]
+        e_eff = [x for x in st.orelse if not isinstance(x, (ir.ReleaseScope, ir.Comment))]
+        if not e_eff and len(t_eff) == 1 and isinstance(t_eff[0], ir.Break):
           cond_ir_stmts = eff[:idx_w]
           cond_expr_ir = ops.lnot(st.cond)
+          body_ir_stmts = eff[idx_w + 1 :]
+          found_hdr = True
+          break
+        if not t_eff and len(e_eff) == 1 and isinstance(e_eff[0], ir.Break):
+          cond_ir_stmts = eff[:idx_w]
+          cond_expr_ir = st.cond
           body_ir_stmts = eff[idx_w + 1 :]
           found_hdr = True
           break
@@ -1651,6 +2043,8 @@ class _DirectFunctionBuilder:
       raise _DirectBailout("while_inner_loop_jump")
 
     mod_scalars, mod_bufs = self._find_modified_state(s.body)
+    if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs):
+      raise _DirectBailout("aliasing_writable_params_for")
     carries: list[ssa.LoopCarry] = []
     scalar_carries: list[tuple[int, ssa.LoopCarry]] = []
     buf_carries: list[tuple[int, ssa.LoopCarry]] = []
@@ -1676,18 +2070,23 @@ class _DirectFunctionBuilder:
 
     cond_ssa: list[ssa.Stmt] = []
     body_ssa: list[ssa.Stmt] = []
+    eq_mark = len(self._dim_eq_pairs)
     try:
       self._emit_block(cond_ir_stmts, cond_ssa, bound=bound)
       l_cond = self._lift_expr(cond_expr_ir, bound=bound)
       self._emit_block(body_ir_stmts, body_ssa, bound=bound)
+      body_checks = self._dim_eq_pairs[eq_mark:]
       for uid, lc in scalar_carries:
         lc.next_val = self.var_to_ssa[uid]
       for buid, lc in buf_carries:
         nxt = self.buf_states[buid].current_val
-        if not isinstance(nxt.ty, TensorType) or not nxt.ty.same_type(lc.iter_arg.ty):
+        if not isinstance(nxt.ty, TensorType) or not isinstance(lc.iter_arg.ty, TensorType):
+          raise _DirectBailout("while_carry_shape_changed")
+        if not self._carry_shapes_equiv(nxt.ty, lc.iter_arg.ty, scalar_carries, body_checks, body_ssa):
           raise _DirectBailout("while_carry_shape_changed")
         lc.next_val = nxt
     finally:
+      del self._dim_eq_pairs[eq_mark:]
       self._restore(snap)
 
     for uid, lc in scalar_carries:
@@ -1792,7 +2191,7 @@ class _DirectFunctionBuilder:
         elif not (isinstance(a_lifted, ir.Var) and a_lifted.uid == p.uid):
           sub_builder.var_subst[p.uid] = a_lifted
 
-    sub_builder._emit_block(sub_fn.body, sub_body, bound=frozenset())
+    sub_builder._emit_block(sub_fn.body, sub_body, bound=frozenset(), allow_legacy=(kind != "checkpoint"))
 
     inner_def_uids = {v.uid for sub in walk_ssa_stmts(sub_body) for v in ssa.ssa_stmt_defs(sub)}
     inner_var_def_uids = {v.uid for st in ir.walk_stmts(sub_fn.body) for v in ir.stmt_defs(st)}
@@ -1819,9 +2218,17 @@ class _DirectFunctionBuilder:
       if isinstance(r, ir.ArrayResult):
         assert isinstance(r.buf, ir.Var)
         r_shape = tuple(_export_dim(sub_builder._lift_expr(d)) for d in r.shape)
-        if r.buf.uid not in sub_builder.buf_states:
+        if r.buf.uid in sub_builder.buf_states:
+          yields.append(sub_builder.buf_states[r.buf.uid].current_val)
+        elif r.buf.uid in sub_builder.defined_ir_bufs:
+          inner_shp = tuple(sub_builder._lift_expr(d) for d in r.shape)
+          inner_off = sub_builder._lift_expr(r.offset)
+          inner_str = tuple(sub_builder._lift_expr(st) for st in r.strides)
+          bv_val = sub_builder._fresh_ssa(r.buf.name, TensorType(r.elt, inner_shp))
+          sub_body.append(ssa.BridgeFromBuf(bv_val, r.buf, offset=inner_off, strides=inner_str, writable=False))
+          yields.append(bv_val)
+        else:
           raise _DirectBailout("ad_hook_untracked_result_buf")
-        yields.append(sub_builder.buf_states[r.buf.uid].current_val)
         out_shapes.append(r_shape)
       else:
         yields.append(sub_builder._lift_expr(r))
@@ -1877,8 +2284,56 @@ class _DirectFunctionBuilder:
       raise _DirectBailout("inline_ad_param_mismatch")
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    for bp, actual in zip(ad_fn.params, rec.param_actuals):
+
+    def _bind_layout_vars(
+      bp_uid: int | None,
+      ir_p: ir.Var | ir.ArrayParam | None,
+      off_e: ir.Expr,
+      shp_es: tuple[ir.Expr, ...],
+      str_es: tuple[ir.Expr, ...],
+    ) -> None:
+      if isinstance(ir_p, ir.ArrayParam):
+        if isinstance(ir_p.offset, ir.Var) and ir_p.offset.uid not in vm:
+          vm[ir_p.offset.uid] = off_e
+        for sd, ad in zip(ir_p.shape, shp_es):
+          if isinstance(sd, ir.Var) and sd.uid not in vm:
+            vm[sd.uid] = ad
+        if ir_p.strides is not None:
+          for sd, ad in zip(ir_p.strides, str_es):
+            if isinstance(sd, ir.Var) and sd.uid not in vm:
+              vm[sd.uid] = ad
+      if bp_uid is not None and bp_uid in ad_fn.param_layouts:
+        pl_off, pl_strs = ad_fn.param_layouts[bp_uid]
+        if isinstance(pl_off, ir.Var) and pl_off.uid not in vm:
+          vm[pl_off.uid] = off_e
+        for sd, ad in zip(pl_strs, str_es):
+          if isinstance(sd, ir.Var) and sd.uid not in vm:
+            vm[sd.uid] = ad
+
+    for p_idx, (bp, actual) in enumerate(zip(ad_fn.params, rec.param_actuals)):
+      ir_p = ad_fn.ir_params[p_idx] if p_idx < len(ad_fn.ir_params) else None
       if isinstance(bp, ssa.Val) and bp.is_tensor:
+        if isinstance(actual, tuple) and len(actual) == 3 and actual[0] == "cap_buf":
+          _, bv, _len_v = actual
+          bst = self.buf_states.get(bv.uid)
+          if bst is None:
+            raise _DirectBailout("inline_ad_untracked_cap_buf")
+          actual_val = bst.current_val
+          if isinstance(bp.ty, TensorType) and isinstance(actual_val.ty, TensorType):
+            if bp.ty.ndim != actual_val.ty.ndim:
+              raise _DirectBailout("inline_ad_rank_mismatch")
+            for bd, od in zip(bp.ty.shape, actual_val.ty.shape):
+              if isinstance(bd, ir.Var) and bd.uid not in vm:
+                vm[bd.uid] = od
+          sm[bp.uid] = actual_val
+          _bind_layout_vars(
+            bp.uid,
+            ir_p,
+            ops.ZERO,
+            actual_val.ty.shape if isinstance(actual_val.ty, TensorType) else (ops.ONE,),
+            bst.strides,
+          )
+          continue
         if not isinstance(actual, ArrayVal) or actual.buf is None:
           raise _DirectBailout("inline_ad_non_array_actual")
         if actual.view_parent is None:
@@ -1894,6 +2349,10 @@ class _DirectFunctionBuilder:
               if isinstance(bd, ir.Var) and bd.uid not in vm:
                 vm[bd.uid] = od
           sm[bp.uid] = actual_val
+          off_e = self._lift_expr(actual.offset, bound=bound)
+          shp_es = tuple(self._lift_expr(d, bound=bound) for d in actual.shape)
+          str_es = tuple(self._lift_expr(st, bound=bound) for st in actual.strides)
+          _bind_layout_vars(bp.uid, ir_p, off_e, shp_es, str_es)
         else:
           # Materialize view into exact contiguous tensor matching actual.shape
           l_shp = tuple(self._lift_expr(d, bound=bound) for d in actual.shape)
@@ -1922,6 +2381,7 @@ class _DirectFunctionBuilder:
               if isinstance(bd, ir.Var) and bd.uid not in vm:
                 vm[bd.uid] = od
           sm[bp.uid] = mv
+          _bind_layout_vars(bp.uid, ir_p, ops.ZERO, l_shp, _row_major_strides(l_shp))
       elif isinstance(bp, ssa.Val):
         if not isinstance(actual, ir.Expr):
           raise _DirectBailout("inline_ad_scalar_actual")
@@ -1973,284 +2433,765 @@ class _DirectFunctionBuilder:
       else:
         raise _DirectBailout("inline_ad_compound_scalar_result")
 
-  def _emit_block(self, block: list[ir.Stmt], out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
+  def _lift_legacy_expr(self, e: ir.Expr, *, no_subst: frozenset[int]) -> ir.Expr:
+    """Substitute read-only scalar SSA values into an expression inside a ``LegacyStmt``."""
+    t = type(e)
+    if t is ir.Const or t is ir.Null or t is ssa.Val:
+      return e
+    if t is ir.Var:
+      assert isinstance(e, ir.Var)
+      if e.uid in no_subst or isinstance(e.type, BufType):
+        return e
+      if e.uid in self.var_subst:
+        sub_e = self.var_subst[e.uid]
+        if sub_e is e or (isinstance(sub_e, ir.Var) and sub_e.uid == e.uid):
+          return e
+        return self._lift_legacy_expr(sub_e, no_subst=no_subst)
+      if e.uid in self.var_to_ssa:
+        return self.var_to_ssa[e.uid]
+      return e
+    if t is ir.Load:
+      assert isinstance(e, ir.Load)
+      idx = self._lift_legacy_expr(e.index, no_subst=no_subst)
+      return e if idx is e.index else ir.Load(e.buf, idx)
+    if t is ir.Prim:
+      assert isinstance(e, ir.Prim)
+      args = tuple(self._lift_legacy_expr(a, no_subst=no_subst) for a in e.args)
+      return e if all(x is y for x, y in zip(args, e.args)) else ir.Prim(e.op, args, e.type)
+    if t is ir.Cast:
+      assert isinstance(e, ir.Cast)
+      arg = self._lift_legacy_expr(e.arg, no_subst=no_subst)
+      return e if arg is e.arg else ir.Cast(arg, e.type)
+    if t is ir.RtCall:
+      assert isinstance(e, ir.RtCall)
+      args = tuple(self._lift_legacy_expr(a, no_subst=no_subst) for a in e.args)
+      return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
+    if t is TensorGet:
+      assert isinstance(e, TensorGet)
+      coords = tuple(self._lift_legacy_expr(c, no_subst=no_subst) for c in e.coords)
+      return TensorGet(e.tensor, coords)
+    return e
+
+  def _lift_legacy_fold(self, f: ir.Fold, no_subst: frozenset[int]) -> ir.Fold:
+    def lx(e: ir.Expr) -> ir.Expr:
+      return self._lift_legacy_expr(e, no_subst=no_subst)
+
+    cb = no_subst | {f.a.uid, f.b.uid} | {v.uid for c in f.carries for v in (c.a, c.b)}
+    new_comb, cb = self._lift_legacy_block(f.combine, cb)
+    new_carries = [
+      ir.Carry(
+        result=c.result,
+        value=lx(c.value),
+        a=c.a,
+        b=c.b,
+        combined=self._lift_legacy_expr(c.combined, no_subst=cb),
+        init=None if c.init is None else lx(c.init),
+      )
+      for c in f.carries
+    ]
+    return ir.Fold(
+      result=f.result,
+      value=lx(f.value),
+      a=f.a,
+      b=f.b,
+      combine=new_comb,
+      combined=self._lift_legacy_expr(f.combined, no_subst=cb),
+      init=None if f.init is None else lx(f.init),
+      op=f.op,
+      empty=f.empty,
+      carries=new_carries,
+    )
+
+  def _lift_legacy_block(self, stmts: list[ir.Stmt], no_subst: frozenset[int]) -> tuple[list[ir.Stmt], frozenset[int]]:
+    out: list[ir.Stmt] = []
+    cur = no_subst
+    for st in stmts:
+      new_st, cur = self._lift_legacy_stmt_tree(st, cur)
+      out.append(new_st)
+    return out, cur
+
+  def _lift_legacy_stmt_tree(self, s: ir.Stmt, no_subst: frozenset[int]) -> tuple[ir.Stmt, frozenset[int]]:
+    def lx(e: ir.Expr) -> ir.Expr:
+      return self._lift_legacy_expr(e, no_subst=no_subst)
+
+    if isinstance(s, ir.Assign):
+      return ir.Assign(s.var, lx(s.value)), no_subst | {s.var.uid}
+    if isinstance(s, ir.Alloc):
+      return ir.Alloc(s.var, lx(s.count), s.zero, s.stack), no_subst | {s.var.uid}
+    if isinstance(s, ir.Store):
+      af = None if s.atomic_fold is None else self._lift_legacy_fold(s.atomic_fold, no_subst)
+      return ir.Store(s.buf, lx(s.index), lx(s.value), s.atomic, atomic_fold=af), no_subst
+    if isinstance(s, ir.Check):
+      return ir.Check(lx(s.cond), s.err, tuple(lx(a) for a in s.args)), no_subst
+    if isinstance(s, ir.If):
+      tb, tb_ns = self._lift_legacy_block(s.then, no_subst)
+      eb, eb_ns = self._lift_legacy_block(s.orelse, no_subst)
+      return ir.If(lx(s.cond), tb, eb), tb_ns | eb_ns
+    if isinstance(s, ir.ForRange):
+      bb, bb_ns = self._lift_legacy_block(s.body, no_subst | {s.var.uid})
+      return ir.ForRange(s.var, lx(s.start), lx(s.stop), lx(s.step), bb, s.scope, s.simd, s.reduction), bb_ns
+    if isinstance(s, ir.While):
+      bb, bb_ns = self._lift_legacy_block(s.body, no_subst)
+      return ir.While(bb, s.scope), bb_ns
+    if isinstance(s, ir.ParLoop):
+      pb = no_subst | {s.chunk.uid, s.start.uid, s.stop.uid}
+      bb, _ = self._lift_legacy_block(s.body, pb)
+      return ir.ParLoop(lx(s.total), lx(s.nchunks), s.chunk, s.start, s.stop, bb, s.scope), no_subst
+    if isinstance(s, ir.IndexMap):
+      mb = no_subst | {v.uid for v in s.index}
+      bb, _ = self._lift_legacy_block(s.body, mb)
+      return (
+        ir.IndexMap(
+          tuple(lx(d) for d in s.shape),
+          s.index,
+          bb,
+          s.scope,
+          s.ordered,
+          s.parallel,
+          s.loc,
+          warp_reduce=s.warp_reduce,
+          schedule=s.schedule,
+          column_reduce=s.column_reduce,
+          schedule_hint=s.schedule_hint,
+        ),
+        no_subst,
+      )
+    if isinstance(s, ir.IndexReduce):
+      rb = no_subst | {v.uid for v in s.index}
+      new_pre, rb = self._lift_legacy_block(s.pre, rb)
+      new_where = None if s.where is None else self._lift_legacy_expr(s.where, no_subst=rb)
+      new_body, rb = self._lift_legacy_block(s.body, rb)
+      new_folds = [self._lift_legacy_fold(f, rb) for f in s.folds]
+      out_defs = {f.result.uid for f in s.folds} | {c.result.uid for f in s.folds for c in f.carries}
+      return (
+        ir.IndexReduce(
+          tuple(lx(d) for d in s.shape),
+          s.index,
+          new_body,
+          new_folds,
+          s.scope,
+          s.home,
+          s.parallel,
+          s.loc,
+          new_pre,
+          new_where,
+          schedule=s.schedule,
+          schedule_hint=s.schedule_hint,
+        ),
+        no_subst | out_defs,
+      )
+    if isinstance(s, ir.IndexScan):
+      sb = no_subst | {s.index.uid}
+      new_body, sb = self._lift_legacy_block(s.body, sb)
+      new_fold = self._lift_legacy_fold(s.fold, sb)
+      eb = sb | {s.fold.result.uid, *(c.result.uid for c in s.fold.carries)}
+      new_emit, _ = self._lift_legacy_block(s.emit, eb)
+      return (
+        ir.IndexScan(lx(s.n), s.index, new_body, new_fold, new_emit, s.scope, s.parallel, s.loc, schedule=s.schedule),
+        no_subst,
+      )
+    if isinstance(s, ir.IndexFilter):
+      fb = no_subst | {s.index.uid}
+      new_body, fb = self._lift_legacy_block(s.body, fb)
+      new_keep = self._lift_legacy_expr(s.keep, no_subst=fb)
+      return (
+        ir.IndexFilter(
+          lx(s.n), s.index, new_body, new_keep, s.out, s.count, s.scope, s.parallel, s.loc, schedule=s.schedule
+        ),
+        no_subst | {s.out.uid, s.count.uid},
+      )
+    if isinstance(s, ir.IndexExpand):
+      cb = no_subst | {s.index.uid}
+      new_cbody, cb = self._lift_legacy_block(s.count_body, cb)
+      new_count = self._lift_legacy_expr(s.count, no_subst=cb)
+      eb = no_subst | {s.index.uid, s.emit_index.uid}
+      new_ebody, eb = self._lift_legacy_block(s.emit_body, eb)
+      new_vals = [(b, self._lift_legacy_expr(val, no_subst=eb)) for b, val in s.values]
+      out_defs = {s.offsets.uid, s.total.uid, *(b.uid for b, _ in s.values)}
+      return (
+        ir.IndexExpand(
+          lx(s.n),
+          s.index,
+          new_cbody,
+          new_count,
+          s.emit_index,
+          new_ebody,
+          new_vals,
+          s.offsets,
+          s.total,
+          s.scope,
+          s.parallel,
+          s.loc,
+          schedule=s.schedule,
+        ),
+        no_subst | out_defs,
+      )
+    if isinstance(s, ir.IndexScatter):
+      scb = no_subst | {v.uid for v in s.index}
+      new_body, scb = self._lift_legacy_block(s.body, scb)
+      new_target = self._lift_legacy_expr(s.target, no_subst=scb)
+      new_where = None if s.where is None else self._lift_legacy_expr(s.where, no_subst=scb)
+      new_updates = [
+        ir.ScatterUpdate(
+          u.buf,
+          self._lift_legacy_expr(u.value, no_subst=scb),
+          u.op,
+          None if u.fold is None else self._lift_legacy_fold(u.fold, scb),
+          u.associative,
+          u.commutative,
+        )
+        for u in s.updates
+      ]
+      return (
+        ir.IndexScatter(
+          tuple(lx(d) for d in s.shape),
+          s.index,
+          new_body,
+          lx(s.dest_size),
+          new_target,
+          new_updates,
+          s.scope,
+          s.parallel,
+          s.loc,
+          new_where,
+          schedule=s.schedule,
+          schedule_hint=s.schedule_hint,
+        ),
+        no_subst,
+      )
+    if isinstance(s, ir.IndexWavefront):
+      wb = no_subst | {v.uid for v in s.coords} | {v.uid for pg in s.predecessors for v in pg}
+      new_body, wb = self._lift_legacy_block(s.body, wb)
+      new_next = tuple(self._lift_legacy_expr(nv, no_subst=wb) for nv in s.next_vals)
+      out_defs = {v.uid for v in s.results}
+      if s.track_max:
+        for mv in (s.max_val, s.best_i, s.best_j):
+          if mv is not None:
+            out_defs.add(mv.uid)
+      return (
+        ir.IndexWavefront(
+          tuple(lx(d) for d in s.shape),
+          s.coords,
+          s.offsets,
+          s.predecessors,
+          tuple(tuple(lx(e) for e in g) for g in s.boundaries),
+          tuple(lx(e) for e in s.initial),
+          new_body,
+          new_next,
+          s.results,
+          s.scope,
+          band=None if s.band is None else lx(s.band),
+          normal=s.normal,
+          legacy_edges=s.legacy_edges,
+          track_max=s.track_max,
+          max_val=s.max_val,
+          best_i=s.best_i,
+          best_j=s.best_j,
+          loc=s.loc,
+        ),
+        no_subst | out_defs,
+      )
+    if isinstance(s, ir.CallSub):
+      out_defs = {v.uid for v in s.outs}
+      return ir.CallSub(s.sub_idx, tuple(lx(a) for a in s.args), s.outs, s.slot_base), no_subst | out_defs
+    return s, no_subst
+
+  def _emit_legacy_stmt(
+    self,
+    s: ir.Stmt,
+    out: list[ssa.Stmt],
+    *,
+    bound: frozenset[int],
+    after_stmts: list[ir.Stmt],
+  ) -> None:
+    """Emit a single irreducible imperative statement as ``BridgeToBuf`` + ``ssa.LegacyStmt`` + ``BridgeFromBuf``."""
+    # 1. Collect inner-bound vars, referenced buffers, mutated buffers, and mutated scalars
+    inner_bound: set[int] = set(bound)
+    ref_bufs: list[ir.Var] = []
+    seen_rb: set[int] = set()
+    mut_bufs: list[ir.Var] = []
+    seen_mb: set[int] = set()
+    reassigned_bufs: set[int] = set()
+    mut_scalars: list[ir.Var] = []
+    seen_ms: set[int] = set()
+
+    def _add_rb(v: ir.Var) -> None:
+      if isinstance(v.type, BufType) and v.uid not in seen_rb:
+        seen_rb.add(v.uid)
+        ref_bufs.append(v)
+
+    def _add_mb(v: ir.Var, reassigned: bool = False) -> None:
+      if isinstance(v.type, BufType):
+        _add_rb(v)
+        if v.uid not in seen_mb:
+          seen_mb.add(v.uid)
+          mut_bufs.append(v)
+        if reassigned:
+          reassigned_bufs.add(v.uid)
+
+    def _add_ms(v: ir.Var) -> None:
+      if not isinstance(v.type, BufType) and v.uid not in inner_bound and v.uid not in seen_ms:
+        seen_ms.add(v.uid)
+        mut_scalars.append(v)
+
+    for sub in ir.walk_stmts([s]):
+      if isinstance(sub, ir.ForRange):
+        inner_bound.add(sub.var.uid)
+      elif isinstance(sub, ir.IndexMap):
+        inner_bound.update(v.uid for v in sub.index)
+      elif isinstance(sub, ir.IndexReduce):
+        inner_bound.update(v.uid for v in sub.index)
+        for f in sub.folds:
+          inner_bound.update((f.a.uid, f.b.uid))
+          for c in f.carries:
+            inner_bound.update((c.a.uid, c.b.uid))
+      elif isinstance(sub, ir.IndexScan):
+        inner_bound.add(sub.index.uid)
+        inner_bound.update((sub.fold.a.uid, sub.fold.b.uid))
+        for c in sub.fold.carries:
+          inner_bound.update((c.a.uid, c.b.uid))
+      elif isinstance(sub, ir.IndexFilter):
+        inner_bound.add(sub.index.uid)
+      elif isinstance(sub, ir.IndexExpand):
+        inner_bound.update((sub.index.uid, sub.emit_index.uid))
+      elif isinstance(sub, ir.IndexScatter):
+        inner_bound.update(v.uid for v in sub.index)
+        for u in sub.updates:
+          if u.fold is not None:
+            inner_bound.update((u.fold.a.uid, u.fold.b.uid))
+            for c in u.fold.carries:
+              inner_bound.update((c.a.uid, c.b.uid))
+      elif isinstance(sub, ir.IndexWavefront):
+        inner_bound.update(v.uid for v in sub.coords)
+        for pg in sub.predecessors:
+          inner_bound.update(v.uid for v in pg)
+      elif isinstance(sub, ir.ParLoop):
+        inner_bound.update((sub.chunk.uid, sub.start.uid, sub.stop.uid))
+      elif isinstance(sub, ir.IndexTile):
+        inner_bound.update(v.uid for v in (*sub.origin, *sub.extent))
+        for stg in sub.stages:
+          inner_bound.update(v.uid for v in stg.index)
+
+      for ex in ir.stmt_exprs(sub):
+        for n in ir.walk_expr(ex):
+          if isinstance(n, ir.Load):
+            _add_rb(n.buf)
+          elif isinstance(n, ir.Var) and isinstance(n.type, BufType):
+            _add_rb(n)
+          elif isinstance(n, ir.RtCall) and not n.pure:
+            for a in n.args:
+              if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                _add_mb(a, reassigned=False)
+
+      if isinstance(sub, ir.Store):
+        _add_mb(sub.buf, reassigned=False)
+      elif isinstance(sub, ir.IndexScatter):
+        for u in sub.updates:
+          _add_mb(u.buf, reassigned=False)
+      elif isinstance(sub, ir.Alloc):
+        _add_mb(sub.var, reassigned=True)
+      elif isinstance(sub, ir.Assign):
+        if isinstance(sub.var.type, BufType):
+          _add_mb(sub.var, reassigned=True)
+        else:
+          _add_ms(sub.var)
+      elif isinstance(sub, ir.Release):
+        _add_rb(sub.var)
+      elif isinstance(sub, ir.Incref) and isinstance(sub.buf, ir.Var):
+        _add_rb(sub.buf)
+      elif isinstance(sub, ir.IndexFilter):
+        _add_mb(sub.out, reassigned=True)
+        _add_ms(sub.count)
+      elif isinstance(sub, ir.IndexExpand):
+        _add_mb(sub.offsets, reassigned=True)
+        for bv, _ in sub.values:
+          _add_mb(bv, reassigned=True)
+        _add_ms(sub.total)
+      elif isinstance(sub, ir.IndexReduce):
+        for f in sub.folds:
+          _add_ms(f.result)
+          for c in f.carries:
+            _add_ms(c.result)
+      elif isinstance(sub, ir.IndexWavefront):
+        for rv in sub.results:
+          _add_ms(rv)
+        if sub.track_max:
+          for mv in (sub.max_val, sub.best_i, sub.best_j):
+            if mv is not None:
+              _add_ms(mv)
+      elif isinstance(sub, ir.CallSub):
+        for ov in sub.outs:
+          if isinstance(ov.type, BufType):
+            _add_mb(ov, reassigned=True)
+          else:
+            _add_ms(ov)
+
+    # 2. Compute scalars that are actually visible/live after `s`
+    def _top_visible_scalar_defs(st: ir.Stmt) -> list[ir.Var]:
+      if isinstance(st, ir.Assign):
+        return [] if isinstance(st.var.type, BufType) else [st.var]
+      if isinstance(st, ir.IndexReduce):
+        out_v = [f.result for f in st.folds]
+        out_v.extend(c.result for f in st.folds for c in f.carries)
+        return out_v
+      if isinstance(st, ir.IndexFilter):
+        return [st.count]
+      if isinstance(st, ir.IndexExpand):
+        return [st.total]
+      if isinstance(st, ir.IndexWavefront):
+        out_v = list(st.results)
+        if st.track_max:
+          for mv in (st.max_val, st.best_i, st.best_j):
+            if mv is not None:
+              out_v.append(mv)
+        return out_v
+      if isinstance(st, ir.CallSub):
+        return [v for v in st.outs if not isinstance(v.type, BufType)]
+      if isinstance(st, (ir.If, ir.ForRange, ir.While)):
+        res: list[ir.Var] = []
+        seen_t: set[int] = set()
+        blocks = [st.then, st.orelse] if isinstance(st, ir.If) else [st.body]
+        for blk in blocks:
+          for sub_s in blk:
+            for dv in _top_visible_scalar_defs(sub_s):
+              if dv.uid not in seen_t and dv.uid not in inner_bound:
+                seen_t.add(dv.uid)
+                res.append(dv)
+        return res
+      return []
+
+    after_var_uids: set[int] = set()
+    for ast in after_stmts:
+      for sub_a in ir.walk_stmts([ast]):
+        for ex in ir.stmt_exprs(sub_a):
+          for n in ir.walk_expr(ex):
+            if isinstance(n, ir.Var):
+              after_var_uids.add(n.uid)
+    for r in self.fn.results:
+      if isinstance(r, ir.ArrayResult):
+        for ex in (r.buf, r.offset, *r.shape, *r.strides):
+          for n in ir.walk_expr(ex):
+            if isinstance(n, ir.Var):
+              after_var_uids.add(n.uid)
+      elif isinstance(r, ir.Expr):
+        for n in ir.walk_expr(r):
+          if isinstance(n, ir.Var):
+            after_var_uids.add(n.uid)
+
+    pre_defined_scalars = set(self.var_to_ssa) | set(self.var_subst) | self.defined_ir_scalars
+
+    # 3. Pre-sync referenced buffers and mutated live-in scalars
+    sync_all_alias = self._has_aliasing_writable_params and any(bv.uid in self._non_disjoint_params for bv in ref_bufs)
+    if sync_all_alias:
+      for uid in self._non_disjoint_params:
+        self._sync_buf(uid, out)
+    for bv in ref_bufs:
+      if bv.uid in self.skipped_gc_inits and bv.uid not in self.defined_ir_bufs:
+        init_asgn = self.skipped_gc_inits.pop(bv.uid)
+        if isinstance(init_asgn.value, ir.Var) and init_asgn.value.uid in self.buf_states:
+          self._sync_buf(init_asgn.value.uid, out)
+        out.append(ssa.LegacyStmt(init_asgn))
+        self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
+        self.defined_ir_bufs.add(bv.uid)
+        self.legacy_bufs.add(bv.uid)
+      elif bv.uid in self.buf_states:
+        self._sync_buf(bv.uid, out)
+
+    mut_scalar_uids = frozenset(v.uid for v in mut_scalars)
+    for v in mut_scalars:
+      if v.uid in self.var_to_ssa or v.uid in self.var_subst:
+        cur_e = (
+          self.var_to_ssa[v.uid]
+          if v.uid in self.var_to_ssa
+          else self._lift_legacy_expr(self.var_subst[v.uid], no_subst=mut_scalar_uids | bound)
+        )
+        already_synced = (
+          v.uid in self.defined_ir_scalars
+          and isinstance(cur_e, ssa.Val)
+          and self.synced_scalar_vals.get(v.uid) is cur_e
+        )
+        if not already_synced:
+          out.append(ssa.LegacyStmt(ir.Assign(v, cur_e)))
+          self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
+          self.defined_ir_scalars.add(v.uid)
+          if isinstance(cur_e, ssa.Val):
+            self.synced_scalar_vals[v.uid] = cur_e
+
+    # 4. Rewrite read-only scalar SSA references inside `s` and emit LegacyStmt
+    rewritten, _ = self._lift_legacy_stmt_tree(s, mut_scalar_uids | bound)
+    out.append(ssa.LegacyStmt(rewritten))
+    sname = type(rewritten).__name__
+    self.legacy_stmt_counts[sname] = self.legacy_stmt_counts.get(sname, 0) + 1
+
+    # 5. Post-sync mutated/defined scalars and buffers
+    vis_post_scalars = _top_visible_scalar_defs(s)
+    for v in vis_post_scalars:
+      if v.uid in pre_defined_scalars or v.uid in after_var_uids:
+        self.defined_ir_scalars.add(v.uid)
+        self.var_by_uid[v.uid] = v
+        self.var_subst.pop(v.uid, None)
+        sv = self._fresh_ssa(v.name, v.type)
+        out.append(ssa.Const(sv, v))
+        self.var_to_ssa[v.uid] = sv
+        self.synced_scalar_vals[v.uid] = sv
+
+    mut_alias_param = False
+    for bv in mut_bufs:
+      self.defined_ir_bufs.add(bv.uid)
+      self.legacy_bufs.add(bv.uid)
+      if bv.uid in reassigned_bufs:
+        self.buf_states.pop(bv.uid, None)
+        self.synced_buf_vals.pop(bv.uid, None)
+      elif bv.uid in self.buf_states:
+        self._rebridge_buf(bv.uid, out)
+        if self._has_aliasing_writable_params and bv.uid in self._non_disjoint_params:
+          mut_alias_param = True
+    if mut_alias_param:
+      for uid in self._non_disjoint_params:
+        if uid not in seen_mb and uid in self.buf_states:
+          self._rebridge_buf(uid, out)
+
+  def _emit_block(
+    self,
+    block: list[ir.Stmt],
+    out: list[ssa.Stmt],
+    *,
+    bound: frozenset[int],
+    allow_legacy: bool = False,
+  ) -> None:
     i = 0
     n = len(block)
     while i < n:
       s = block[i]
-
-      # 0. Pre-built inlined AD SSA fragment from frontend_ad._inline_ad_fn
-      if (ad_rec := self.emitter.inline_ad.get(id(s))) is not None:
-        self._emit_inline_ad(ad_rec, out, bound=bound)
-        i += ad_rec.n_stmts
-        continue
-
-      # 1. No-op / GC bookkeeping statements
-      if isinstance(s, ir.Comment):
-        i += 1
-        continue
-      if isinstance(s, ir.ReleaseScope):
-        i += 1
-        continue
-      if isinstance(s, ir.Release):
-        if s.var.uid in self.gc_keep_bufs or s.var.uid in self.buf_states:
+      if allow_legacy:
+        snap_stmt = self._snapshot()
+        out_mark = len(out)
+        try:
+          i = self._emit_one_stmt(block, i, out, bound=bound)
+        except _DirectBailout:
+          del out[out_mark:]
+          self._restore(snap_stmt)
+          self._emit_legacy_stmt(s, out, bound=bound, after_stmts=block[i + 1 :])
           i += 1
-          continue
-        raise _DirectBailout("untracked_release")
-      if isinstance(s, ir.Incref):
-        if isinstance(s.buf, ir.Var) and (s.buf.uid in self.buf_states or s.buf.uid in self.gc_keep_bufs):
-          i += 1
-          continue
-        raise _DirectBailout("untracked_incref")
+      else:
+        i = self._emit_one_stmt(block, i, out, bound=bound)
 
-      # 2. Alloc + Map or Alloc + Scan fusion
-      if isinstance(s, ir.Alloc):
-        next_i = self._try_emit_alloc_map(block, i, out, bound=bound)
-        if next_i is not None:
-          i = next_i
-          continue
-        next_i = self._try_emit_alloc_scan(block, i, out, bound=bound)
-        if next_i is not None:
-          i = next_i
-          continue
-        # Standalone Alloc -> ssa.LiteralTensor
-        am = self.emitter.alloc_meta.get(s.var.uid)
-        if am is not None:
-          elt, raw_shape, is_zero = am
-          l_shape = tuple(self._lift_expr(d, bound=bound) for d in raw_shape)
-        else:
-          elt = s.var.type.elt
-          l_shape = (self._lift_expr(s.count, bound=bound),)
-          is_zero = s.zero
-        tv = self._fresh_ssa(s.var.name, TensorType(elt, l_shape))
-        self.val_to_ir_var[tv.uid] = s.var
-        if (arr_m := self.emitter.array_meta.get(s.var.uid)) is not None:
-          arr_m.ssa_val = tv
+  def _emit_one_stmt(self, block: list[ir.Stmt], i: int, out: list[ssa.Stmt], *, bound: frozenset[int]) -> int:
+    n = len(block)
+    s = block[i]
+
+    # 0. Pre-built inlined AD SSA fragment from frontend_ad._inline_ad_fn
+    if (ad_rec := self.emitter.inline_ad.get(id(s))) is not None:
+      self._emit_inline_ad(ad_rec, out, bound=bound)
+      return i + ad_rec.n_stmts
+
+    # 1. No-op / GC bookkeeping statements
+    if isinstance(s, ir.Comment):
+      return i + 1
+    if isinstance(s, ir.ReleaseScope):
+      return i + 1
+    if isinstance(s, ir.Release):
+      if s.var.uid in self.gc_keep_bufs or s.var.uid in self.buf_states or s.var.uid in self.defined_ir_bufs:
+        return i + 1
+      raise _DirectBailout("untracked_release")
+    if isinstance(s, ir.Incref):
+      if isinstance(s.buf, ir.Var) and (
+        s.buf.uid in self.buf_states or s.buf.uid in self.gc_keep_bufs or s.buf.uid in self.defined_ir_bufs
+      ):
+        return i + 1
+      raise _DirectBailout("untracked_incref")
+
+    # 2. Alloc + Map or Alloc + Scan fusion
+    if isinstance(s, ir.Alloc):
+      next_i = self._try_emit_alloc_map(block, i, out, bound=bound)
+      if next_i is not None:
+        return next_i
+      next_i = self._try_emit_alloc_scan(block, i, out, bound=bound)
+      if next_i is not None:
+        return next_i
+      # Standalone Alloc -> ssa.LiteralTensor
+      am = self.emitter.alloc_meta.get(s.var.uid)
+      if am is not None:
+        elt, raw_shape, is_zero = am
+        l_shape = tuple(self._lift_expr(d, bound=bound) for d in raw_shape)
+      else:
+        elt = s.var.type.elt
+        l_shape = (self._lift_expr(s.count, bound=bound),)
+        is_zero = s.zero
+      tv = self._fresh_ssa(s.var.name, TensorType(elt, l_shape))
+      self.val_to_ir_var[tv.uid] = s.var
+      if (arr_m := self.emitter.array_meta.get(s.var.uid)) is not None:
+        arr_m.ssa_val = tv
+      self.buf_states[s.var.uid] = _DirectBufState(
+        buf_var=s.var,
+        shape=l_shape,
+        offset=ops.ZERO,
+        strides=_row_major_strides(l_shape),
+        current_val=tv,
+        writable=True,
+        is_param=False,
+        disjoint=True,
+        is_unit_contig=True,
+      )
+      out.append(ssa.LiteralTensor(tv, zero=bool(s.zero or is_zero), stack=s.stack, backing_buf=s.var))
+      self.defined_ir_bufs.add(s.var.uid)
+      self.synced_buf_vals[s.var.uid] = tv
+      return i + 1
+
+    # 3. Standalone IndexMap (whole overwrite, SetSlice, or ordered assign Scatter)
+    if isinstance(s, ir.IndexMap):
+      self._emit_standalone_map(s, out, bound=bound)
+      return i + 1
+
+    # 4. IndexReduce -> ssa.Reduce
+    if isinstance(s, ir.IndexReduce):
+      self._emit_reduce(s, out, bound=bound)
+      return i + 1
+
+    # 5. IndexWavefront -> N-D ssa.Recur
+    if isinstance(s, ir.IndexWavefront):
+      self._emit_wavefront(s, out, bound=bound)
+      return i + 1
+
+    # 6. IndexFilter -> ssa.Expand(is_filter=True)
+    if isinstance(s, ir.IndexFilter):
+      self._emit_filter(s, out, bound=bound)
+      return i + 1
+
+    # 7. IndexExpand -> ssa.Expand(is_filter=False)
+    if isinstance(s, ir.IndexExpand):
+      self._emit_expand(s, out, bound=bound)
+      return i + 1
+
+    # 8. IndexScatter -> ssa.Scatter
+    if isinstance(s, ir.IndexScatter):
+      self._emit_scatter(s, out, bound=bound)
+      return i + 1
+
+    # 9. Pointwise Store -> ssa.SetItem
+    if isinstance(s, ir.Store):
+      _, bstate, root_coords = self._resolve_store(s)
+      l_coords = tuple(self._lift_expr(c, bound=bound) for c in root_coords)
+      l_val = self._lift_expr(s.value, bound=bound)
+      new_val = self._fresh_ssa(bstate.buf_var.name, bstate.current_val.ty)
+      out.append(SetItem(new_val, bstate.current_val, l_coords, l_val))
+      bstate.current_val = new_val
+      self._sync_aliasing_params(bstate.buf_var.uid, out)
+      return i + 1
+
+    # 10. Check -> ssa.Check
+    if isinstance(s, ir.Check):
+      cond = self._lift_expr(s.cond, bound=bound)
+      args = tuple(self._lift_expr(a, bound=bound) for a in s.args)
+      self._record_check_dim_eqs(cond)
+      out.append(ssa.Check(cond, s.err, args))
+      return i + 1
+
+    # 11. Structured Control Flow (If / ForRange / While)
+    if self.lift_control_flow:
+      if isinstance(s, ir.If):
+        self._emit_if(s, out, bound=bound)
+        return i + 1
+      if isinstance(s, ir.ForRange):
+        self._emit_for_range(s, out, bound=bound)
+        return i + 1
+      if isinstance(s, ir.While):
+        self._emit_while(s, out, bound=bound)
+        return i + 1
+
+    # 12. Assign: StopGrad hooks, GC keep slots, buffer alias targets, pure scalar Const
+    if isinstance(s, ir.Assign):
+      if isinstance(s.value, ir.RtCall) and s.value.name == "__pk_stop_grad" and len(s.value.args) == 1:
+        arg = self._lift_expr(s.value.args[0], bound=bound)
+        sv = self._fresh_ssa(s.var.name, s.var.type.strong)
+        self.var_to_ssa[s.var.uid] = sv
+        self.var_by_uid[s.var.uid] = s.var
+        out.append(ssa.StopGrad(sv, arg))
+        return i + 1
+      if (
+        isinstance(s.value, ir.RtCall)
+        and s.value.name == "__pk_stop_grad_buf"
+        and len(s.value.args) == 1
+        and isinstance(s.value.args[0], ir.Var)
+        and s.value.args[0].uid in self.buf_states
+      ):
+        src_st = self.buf_states[s.value.args[0].uid]
+        sg_val = self._fresh_ssa(s.var.name, src_st.current_val.ty)
+        out.append(ssa.StopGrad(sg_val, src_st.current_val))
         self.buf_states[s.var.uid] = _DirectBufState(
           buf_var=s.var,
-          shape=l_shape,
-          offset=ops.ZERO,
-          strides=_row_major_strides(l_shape),
-          current_val=tv,
-          writable=True,
+          shape=src_st.shape,
+          offset=src_st.offset,
+          strides=src_st.strides,
+          current_val=sg_val,
+          writable=False,
           is_param=False,
           disjoint=True,
-          is_unit_contig=True,
+          is_unit_contig=src_st.is_unit_contig,
         )
-        out.append(ssa.LiteralTensor(tv, zero=bool(s.zero or is_zero), stack=s.stack, backing_buf=s.var))
-        i += 1
-        continue
-
-      # 3. Standalone IndexMap (whole overwrite, SetSlice, or ordered assign Scatter)
-      if isinstance(s, ir.IndexMap):
-        self._emit_standalone_map(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 4. IndexReduce -> ssa.Reduce
-      if isinstance(s, ir.IndexReduce):
-        self._emit_reduce(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 5. IndexWavefront -> N-D ssa.Recur
-      if isinstance(s, ir.IndexWavefront):
-        self._emit_wavefront(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 6. IndexFilter -> ssa.Expand(is_filter=True)
-      if isinstance(s, ir.IndexFilter):
-        self._emit_filter(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 7. IndexExpand -> ssa.Expand(is_filter=False)
-      if isinstance(s, ir.IndexExpand):
-        self._emit_expand(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 8. IndexScatter -> ssa.Scatter
-      if isinstance(s, ir.IndexScatter):
-        self._emit_scatter(s, out, bound=bound)
-        i += 1
-        continue
-
-      # 9. Pointwise Store -> ssa.SetItem
-      if isinstance(s, ir.Store):
-        _, bstate, root_coords = self._resolve_store(s)
-        l_coords = tuple(self._lift_expr(c, bound=bound) for c in root_coords)
-        l_val = self._lift_expr(s.value, bound=bound)
-        new_val = self._fresh_ssa(bstate.buf_var.name, bstate.current_val.ty)
-        out.append(SetItem(new_val, bstate.current_val, l_coords, l_val))
-        bstate.current_val = new_val
-        i += 1
-        continue
-
-      # 10. Check -> ssa.Check
-      if isinstance(s, ir.Check):
-        cond = self._lift_expr(s.cond, bound=bound)
-        args = tuple(self._lift_expr(a, bound=bound) for a in s.args)
-        out.append(ssa.Check(cond, s.err, args))
-        i += 1
-        continue
-
-      # 11. Structured Control Flow (If / ForRange / While)
-      if self.lift_control_flow:
-        if isinstance(s, ir.If):
-          self._emit_if(s, out, bound=bound)
-          i += 1
-          continue
-        if isinstance(s, ir.ForRange):
-          self._emit_for_range(s, out, bound=bound)
-          i += 1
-          continue
-        if isinstance(s, ir.While):
-          self._emit_while(s, out, bound=bound)
-          i += 1
-          continue
-
-      # 12. Assign: StopGrad hooks, GC keep slots, buffer alias targets, pure scalar Const
-      if isinstance(s, ir.Assign):
-        if isinstance(s.value, ir.RtCall) and s.value.name == "__pk_stop_grad" and len(s.value.args) == 1:
-          arg = self._lift_expr(s.value.args[0], bound=bound)
-          sv = self._fresh_ssa(s.var.name, s.var.type.strong)
-          self.var_to_ssa[s.var.uid] = sv
-          self.var_by_uid[s.var.uid] = s.var
-          out.append(ssa.StopGrad(sv, arg))
-          i += 1
-          continue
-        if (
-          isinstance(s.value, ir.RtCall)
-          and s.value.name == "__pk_stop_grad_buf"
-          and len(s.value.args) == 1
-          and isinstance(s.value.args[0], ir.Var)
-          and s.value.args[0].uid in self.buf_states
-        ):
-          src_st = self.buf_states[s.value.args[0].uid]
-          sg_val = self._fresh_ssa(s.var.name, src_st.current_val.ty)
-          out.append(ssa.StopGrad(sg_val, src_st.current_val))
-          self.buf_states[s.var.uid] = _DirectBufState(
-            buf_var=s.var,
-            shape=src_st.shape,
-            offset=src_st.offset,
-            strides=src_st.strides,
-            current_val=sg_val,
-            writable=False,
-            is_param=False,
-            disjoint=True,
-            is_unit_contig=src_st.is_unit_contig,
-          )
-          i += 1
-          continue
-        if isinstance(s.var.type, BufType) and s.var.uid in self.gc_keep_bufs:
-          i += 1
-          continue
-        if (ta := self.emitter.target_assign_meta.get(id(s))) is not None:
-          target_arr, src_arr = ta
-          if src_arr.view_parent is not None:
-            if target_arr.rank == 0:
-              raise _DirectBailout("zero_rank_view_target_assign")
-            l_shape = tuple(self._lift_expr(d, bound=bound) for d in src_arr.shape)
-            m_idxs = tuple(ir.Var(f"mv_{k}", Int64) for k in range(len(l_shape)))
-            root_arr, root_coords = _resolve_array_coords(src_arr, m_idxs, flat=False)
-            if root_arr.buf is None or root_arr.buf.uid not in self.buf_states:
-              raise _DirectBailout("target_assign_untracked_view_root")
-            root_val = self.buf_states[root_arr.buf.uid].current_val
-            inner_bound = bound | {iv.uid for iv in m_idxs}
-            l_coords = tuple(self._lift_expr(c, bound=inner_bound) for c in root_coords)
-            mat_v = self._fresh_ssa(f"{s.var.name}_view", TensorType(target_arr.elt.strong, l_shape))
-            out.append(
-              ssa.Map(
-                shape=l_shape,
-                indices=m_idxs,
-                body=[],
-                results=(mat_v,),
-                yields=(TensorGet(root_val, l_coords),),
-                ordered=False,
-                parallel=True,
-              )
+        return i + 1
+      if isinstance(s.var.type, BufType) and s.var.uid in self.gc_keep_bufs:
+        self.skipped_gc_inits[s.var.uid] = s
+        return i + 1
+      if (ta := self.emitter.target_assign_meta.get(id(s))) is not None:
+        target_arr, src_arr = ta
+        if src_arr.view_parent is not None:
+          if target_arr.rank == 0:
+            raise _DirectBailout("zero_rank_view_target_assign")
+          l_shape = tuple(self._lift_expr(d, bound=bound) for d in src_arr.shape)
+          m_idxs = tuple(ir.Var(f"mv_{k}", Int64) for k in range(len(l_shape)))
+          root_arr, root_coords = _resolve_array_coords(src_arr, m_idxs, flat=False)
+          if root_arr.buf is None or root_arr.buf.uid not in self.buf_states:
+            raise _DirectBailout("target_assign_untracked_view_root")
+          root_val = self.buf_states[root_arr.buf.uid].current_val
+          inner_bound = bound | {iv.uid for iv in m_idxs}
+          l_coords = tuple(self._lift_expr(c, bound=inner_bound) for c in root_coords)
+          mat_v = self._fresh_ssa(f"{s.var.name}_view", TensorType(target_arr.elt.strong, l_shape))
+          out.append(
+            ssa.Map(
+              shape=l_shape,
+              indices=m_idxs,
+              body=[],
+              results=(mat_v,),
+              yields=(TensorGet(root_val, l_coords),),
+              ordered=False,
+              parallel=True,
             )
-            rm_strides = _row_major_strides(l_shape)
-            existing = self.buf_states.get(s.var.uid)
-            if existing is not None:
-              existing.current_val = mat_v
-            else:
-              self.buf_states[s.var.uid] = _DirectBufState(
-                buf_var=s.var,
-                shape=l_shape,
-                offset=ops.ZERO,
-                strides=rm_strides,
-                current_val=mat_v,
-                writable=True,
-                is_param=False,
-                disjoint=True,
-                is_unit_contig=True,
-              )
-            self.materialized_bufs.add(s.var.uid)
-            # Emit contiguous descriptor updates matching the materialized tensor
-            n_desc = 1 + 2 * target_arr.rank
-            desc_vars = (target_arr.offset, *target_arr.shape, *target_arr.strides)
-            desc_vals = (ops.ZERO, *l_shape, *rm_strides)
-            if i + n_desc < n and all(
-              isinstance(block[i + 1 + k], ir.Assign) and isinstance(dv, ir.Var) and block[i + 1 + k].var.uid == dv.uid
-              for k, dv in enumerate(desc_vars)
-            ):
-              for dv, dval in zip(desc_vars, desc_vals):
-                assert isinstance(dv, ir.Var)
-                if dv.uid in self.pure_int_aliases:
-                  self.var_subst[dv.uid] = dval
-                else:
-                  self._emit_const(dv, dval, out)
-              i += 1 + n_desc
-              continue
-            i += 1
-            continue
-          if isinstance(s.value, ir.Var) and s.value.uid in self.materialized_bufs and s.value.uid in self.buf_states:
-            src_st = self.buf_states[s.value.uid]
-            existing = self.buf_states.get(s.var.uid)
-            if existing is not None:
-              existing.current_val = src_st.current_val
-            else:
-              self.buf_states[s.var.uid] = _DirectBufState(
-                buf_var=s.var,
-                shape=src_st.shape,
-                offset=ops.ZERO,
-                strides=_row_major_strides(src_st.shape),
-                current_val=src_st.current_val,
-                writable=True,
-                is_param=False,
-                disjoint=True,
-                is_unit_contig=True,
-              )
-            self.materialized_bufs.add(s.var.uid)
-            n_desc = 1 + 2 * target_arr.rank
-            desc_vars = (target_arr.offset, *target_arr.shape, *target_arr.strides)
-            rm_strides = _row_major_strides(src_st.shape)
-            desc_vals = (ops.ZERO, *src_st.shape, *rm_strides)
-            if i + n_desc < n and all(
-              isinstance(block[i + 1 + k], ir.Assign) and isinstance(dv, ir.Var) and block[i + 1 + k].var.uid == dv.uid
-              for k, dv in enumerate(desc_vars)
-            ):
-              for dv, dval in zip(desc_vars, desc_vals):
-                assert isinstance(dv, ir.Var)
-                if dv.uid in self.pure_int_aliases:
-                  self.var_subst[dv.uid] = dval
-                else:
-                  self._emit_const(dv, dval, out)
-              i += 1 + n_desc
-              continue
-            i += 1
-            continue
-        if isinstance(s.value, ir.Var) and s.value.uid == s.var.uid:
-          i += 1
-          continue
-        if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Null):
-          # Initializer of make_target before branch/loop merge; skip descriptor zero-inits
-          i += 1
-          continue
-        if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in self.buf_states:
+          )
+          rm_strides = _row_major_strides(l_shape)
+          existing = self.buf_states.get(s.var.uid)
+          if existing is not None:
+            existing.current_val = mat_v
+          else:
+            self.buf_states[s.var.uid] = _DirectBufState(
+              buf_var=s.var,
+              shape=l_shape,
+              offset=ops.ZERO,
+              strides=rm_strides,
+              current_val=mat_v,
+              writable=True,
+              is_param=False,
+              disjoint=True,
+              is_unit_contig=True,
+            )
+          self.materialized_bufs.add(s.var.uid)
+          # Emit contiguous descriptor updates matching the materialized tensor
+          n_desc = 1 + 2 * target_arr.rank
+          desc_vars = (target_arr.offset, *target_arr.shape, *target_arr.strides)
+          desc_vals = (ops.ZERO, *l_shape, *rm_strides)
+          if i + n_desc < n and all(
+            isinstance(block[i + 1 + k], ir.Assign) and isinstance(dv, ir.Var) and block[i + 1 + k].var.uid == dv.uid
+            for k, dv in enumerate(desc_vars)
+          ):
+            for dv, dval in zip(desc_vars, desc_vals):
+              assert isinstance(dv, ir.Var)
+              if dv.uid in self.pure_int_aliases:
+                self.var_subst[dv.uid] = dval
+              else:
+                self._emit_const(dv, dval, out)
+            return i + 1 + n_desc
+          return i + 1
+        if isinstance(s.value, ir.Var) and s.value.uid in self.materialized_bufs and s.value.uid in self.buf_states:
           src_st = self.buf_states[s.value.uid]
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
@@ -2259,59 +3200,116 @@ class _DirectFunctionBuilder:
             self.buf_states[s.var.uid] = _DirectBufState(
               buf_var=s.var,
               shape=src_st.shape,
-              offset=src_st.offset,
-              strides=src_st.strides,
+              offset=ops.ZERO,
+              strides=_row_major_strides(src_st.shape),
               current_val=src_st.current_val,
-              writable=src_st.writable,
-              is_param=src_st.is_param,
-              disjoint=src_st.disjoint,
-              is_unit_contig=src_st.is_unit_contig,
-              alias_of=s.value,
+              writable=True,
+              is_param=False,
+              disjoint=True,
+              is_unit_contig=True,
             )
-          i += 1
-          continue
-        if isinstance(s.var.type, BufType):
-          raise _DirectBailout("untracked_buf_assign")
-        if s.var.uid in self.pure_int_aliases:
-          self.var_subst[s.var.uid] = self._lift_expr(s.value, bound=bound)
-          i += 1
-          continue
-        if _expr_has_impure_rtcall(s.value):
-          raise _DirectBailout(f"impure_assign:{getattr(s.value, 'name', type(s.value).__name__)}")
-        val = self._lift_expr(s.value, bound=bound)
-        self._emit_const(s.var, val, out)
-        i += 1
-        continue
+          self.materialized_bufs.add(s.var.uid)
+          n_desc = 1 + 2 * target_arr.rank
+          desc_vars = (target_arr.offset, *target_arr.shape, *target_arr.strides)
+          rm_strides = _row_major_strides(src_st.shape)
+          desc_vals = (ops.ZERO, *src_st.shape, *rm_strides)
+          if i + n_desc < n and all(
+            isinstance(block[i + 1 + k], ir.Assign) and isinstance(dv, ir.Var) and block[i + 1 + k].var.uid == dv.uid
+            for k, dv in enumerate(desc_vars)
+          ):
+            for dv, dval in zip(desc_vars, desc_vals):
+              assert isinstance(dv, ir.Var)
+              if dv.uid in self.pure_int_aliases:
+                self.var_subst[dv.uid] = dval
+              else:
+                self._emit_const(dv, dval, out)
+            return i + 1 + n_desc
+          return i + 1
+      if isinstance(s.value, ir.Var) and s.value.uid == s.var.uid:
+        return i + 1
+      if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Null):
+        self.skipped_gc_inits[s.var.uid] = s
+        return i + 1
+      if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in self.buf_states:
+        src_st = self.buf_states[s.value.uid]
+        existing = self.buf_states.get(s.var.uid)
+        if existing is not None:
+          existing.current_val = src_st.current_val
+        else:
+          self.buf_states[s.var.uid] = _DirectBufState(
+            buf_var=s.var,
+            shape=src_st.shape,
+            offset=src_st.offset,
+            strides=src_st.strides,
+            current_val=src_st.current_val,
+            writable=src_st.writable,
+            is_param=src_st.is_param,
+            disjoint=src_st.disjoint,
+            is_unit_contig=src_st.is_unit_contig,
+            alias_of=s.value,
+          )
+        return i + 1
+      if isinstance(s.var.type, BufType):
+        raise _DirectBailout("untracked_buf_assign")
+      if s.var.uid in self.pure_int_aliases:
+        self.var_subst[s.var.uid] = self._lift_expr(s.value, bound=bound)
+        return i + 1
+      if _expr_has_impure_rtcall(s.value):
+        raise _DirectBailout(f"impure_assign:{getattr(s.value, 'name', type(s.value).__name__)}")
+      val = self._lift_expr(s.value, bound=bound)
+      self._emit_const(s.var, val, out)
+      return i + 1
 
-      # 13. CallSub -> Checkpoint / CustomAD hooks
-      if isinstance(s, ir.CallSub):
-        self._emit_ad_hook_callsub(s, out, bound=bound)
-        i += 1
-        continue
+    # 13. CallSub -> Checkpoint / CustomAD hooks
+    if isinstance(s, ir.CallSub):
+      self._emit_ad_hook_callsub(s, out, bound=bound)
+      return i + 1
 
-      raise _DirectBailout(f"unsupported_stmt:{type(s).__name__}")
+    raise _DirectBailout(f"unsupported_stmt:{type(s).__name__}")
 
   def run(self) -> ssa.Function:
-    if self._has_aliasing_writable_params:
-      raise _DirectBailout("aliasing_writable_params")
-
     body: list[ssa.Stmt] = []
     params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
 
+    # Pre-scan top-level pure scalar assigns to resolve any entry-block stride vars (e.g. permuted "P" layouts)
+    entry_defs: dict[int, ir.Expr] = {}
+    for st in self.fn.body:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+        if st.var.uid not in entry_defs and self.def_counts.get(st.var.uid, 0) == 1:
+          entry_defs[st.var.uid] = st.value
+      elif not isinstance(st, (ir.Comment, ir.Check)):
+        break
+
+    def _resolve_param_stride(e: ir.Expr) -> ir.Expr:
+      if isinstance(e, ir.Var) and e.uid in entry_defs:
+        return _resolve_param_stride(entry_defs[e.uid])
+      if isinstance(e, ir.Prim):
+        return ir.Prim(e.op, tuple(_resolve_param_stride(a) for a in e.args), e.type)
+      if isinstance(e, ir.Cast):
+        return ir.Cast(_resolve_param_stride(e.arg), e.type)
+      return e
+
+    param_true_strides: dict[int, tuple[ir.Expr, ...]] = {}
     for p in self.fn.params:
       params.append(p)
       if isinstance(p, ir.ArrayParam):
-        strides = _param_strides(p)
+        arr_m = self.emitter.array_meta.get(p.buf.uid)
+        if p.strides is None and arr_m is not None and not arr_m.contig and len(arr_m.strides) == len(p.shape):
+          strides = tuple(_resolve_param_stride(se) for se in arr_m.strides)
+        else:
+          strides = _param_strides(p)
+        param_true_strides[p.buf.uid] = strides
+        self._param_true_strides[p.buf.uid] = strides
         ty = TensorType(p.buf.type.elt, p.shape)
         val = self._fresh_ssa(p.buf.name, ty)
         self.param_tensors[p.buf.uid] = val
         self.val_to_ir_var[val.uid] = p.buf
-        if p.strides is not None:
+        if p.strides is not None or (arr_m is not None and not arr_m.contig):
           self.param_layouts[val.uid] = (p.offset, strides)
-        if (arr_m := self.emitter.array_meta.get(p.buf.uid)) is not None:
+        if arr_m is not None:
           arr_m.ssa_val = val
         body.append(ssa.BridgeFromBuf(val, p.buf, offset=p.offset, strides=strides, writable=p.writes))
-        is_unit = p.strides is None and _is_const_int(p.offset, 0)
+        is_unit = (p.strides is None and (arr_m is None or arr_m.contig)) and _is_const_int(p.offset, 0)
         self.buf_states[p.buf.uid] = _DirectBufState(
           buf_var=p.buf,
           shape=p.shape,
@@ -2323,29 +3321,43 @@ class _DirectFunctionBuilder:
           disjoint=p.disjoint,
           is_unit_contig=is_unit,
         )
+        self.defined_ir_bufs.add(p.buf.uid)
+        self.synced_buf_vals[p.buf.uid] = val
+        for v_p in (p.offset, *p.shape, *(p.strides or ())):
+          if isinstance(v_p, ir.Var):
+            self.defined_ir_scalars.add(v_p.uid)
+      elif isinstance(p, ir.Var):
+        if isinstance(p.type, BufType):
+          self.defined_ir_bufs.add(p.uid)
+        else:
+          self.defined_ir_scalars.add(p.uid)
 
-    self._emit_block(self.fn.body, body, bound=frozenset())
+    self._emit_block(self.fn.body, body, bound=frozenset(), allow_legacy=True)
 
     # Flush mutated writable ArrayParams back to caller buffers
     for p in self.fn.params:
       if isinstance(p, ir.ArrayParam) and p.writes:
-        st = self.buf_states[p.buf.uid]
-        if st.current_val is not self.param_tensors[p.buf.uid]:
-          body.append(ssa.BridgeToBuf(st.current_val, p.buf, offset=st.offset, strides=st.strides))
+        st = self.buf_states.get(p.buf.uid)
+        if st is not None and st.current_val is not self.param_tensors[p.buf.uid]:
+          if self.synced_buf_vals.get(p.buf.uid) is not st.current_val:
+            body.append(ssa.BridgeToBuf(st.current_val, p.buf, offset=p.offset, strides=param_true_strides[p.buf.uid]))
 
     # Build SSA results
     results: list[ssa.Val | ir.Expr | ir.ArrayResult] = []
     for r in self.fn.results:
       if isinstance(r, ir.ArrayResult):
-        if not isinstance(r.buf, ir.Var) or r.buf.uid not in self.buf_states:
-          raise _DirectBailout("untracked_array_result")
-        st = self.buf_states[r.buf.uid]
         l_off = self._lift_expr(r.offset)
         l_shp = tuple(self._lift_expr(d) for d in r.shape)
         l_str = tuple(self._lift_expr(se) for se in r.strides)
+        if isinstance(r.buf, ir.Var) and r.buf.uid in self.buf_states:
+          buf_res: ir.Expr = self.buf_states[r.buf.uid].current_val
+        elif isinstance(r.buf, ir.Var) and r.buf.uid in self.defined_ir_bufs:
+          buf_res = r.buf
+        else:
+          raise _DirectBailout("untracked_array_result")
         results.append(
           ir.ArrayResult(
-            buf=st.current_val,
+            buf=buf_res,
             offset=l_off,
             shape=l_shp,
             strides=l_str,
@@ -2370,10 +3382,11 @@ class _DirectFunctionBuilder:
       dim_guards=set(self.fn.dim_guards),
       subfunctions=list(self.fn.subfunctions),
       val_to_ir_var=self.val_to_ir_var,
-      legacy_bufs=set(),
+      legacy_bufs=set(self.legacy_bufs),
       orig_owned_bufs=frozenset(v.uid for v in self.fn.scope.owned),
       param_layouts=self.param_layouts,
     )
+    _prune_dead_pure_consts(ssa_fn)
     op_counts = {"Map": 0, "Reduce": 0, "Recur": 0, "Expand": 0, "Scatter": 0}
     bridge_from = 0
     bridge_to = 0
@@ -2396,11 +3409,146 @@ class _DirectFunctionBuilder:
     ssa_fn._ssa_lift_stats = {
       "direct_emitted": True,
       "lifted_ops": op_counts,
-      "legacy_stmts": {},
+      "legacy_stmts": dict(self.legacy_stmt_counts),
       "bridge_from_buf": bridge_from,
       "bridge_to_buf": bridge_to,
     }
     return ssa_fn
+
+
+_PURE_NONTRAPPING_OPS = frozenset(
+  {
+    "add",
+    "sub",
+    "mul",
+    "neg",
+    "abs",
+    "eq",
+    "ne",
+    "lt",
+    "le",
+    "gt",
+    "ge",
+    "and",
+    "or",
+    "not",
+    "min",
+    "max",
+    "select",
+  }
+)
+
+
+def _is_nontrapping_pure_scalar_expr(e: ir.Expr) -> bool:
+  """Return True if ``e`` is a pure scalar expression that cannot trap or access memory."""
+  t = type(e)
+  if t is ir.Const or t is ir.Var or t is ssa.Val:
+    return True
+  if t is ir.Cast:
+    assert isinstance(e, ir.Cast)
+    return _is_nontrapping_pure_scalar_expr(e.arg)
+  if t is ir.Prim:
+    assert isinstance(e, ir.Prim)
+    return e.op in _PURE_NONTRAPPING_OPS and all(_is_nontrapping_pure_scalar_expr(a) for a in e.args)
+  return False
+
+
+def _prune_dead_pure_consts(ssa_fn: ssa.Function) -> None:
+  """Remove dead pure scalar ``ssa.Const`` statements (such as unused buffer strides/counts)."""
+
+  def _collect_used() -> tuple[set[int], set[int]]:
+    used_ssa: set[int] = set()
+    used_ir: set[int] = set()
+
+    def _add_expr(e: ir.Expr | None) -> None:
+      if e is None:
+        return
+      for node in walk_ssa_expr(e):
+        if isinstance(node, ssa.Val):
+          used_ssa.add(node.uid)
+        elif isinstance(node, ir.Var):
+          used_ir.add(node.uid)
+
+    for s in walk_ssa_stmts(ssa_fn.body):
+      for e in ssa_stmt_reads(s):
+        _add_expr(e)
+      for v in ssa_stmt_defs(s):
+        if isinstance(v.ty, TensorType):
+          for d in v.ty.shape:
+            _add_expr(d)
+      if isinstance(s, ssa.LegacyStmt):
+        for sub in ir.walk_stmts([s.stmt]):
+          for ex in ir.stmt_exprs(sub):
+            _add_expr(ex)
+          if isinstance(sub, ir.Store):
+            used_ir.add(sub.buf.uid)
+          elif isinstance(sub, ir.Incref):
+            _add_expr(sub.buf)
+          elif isinstance(sub, (ir.Alloc, ir.Assign, ir.Release)):
+            used_ir.add(sub.var.uid)
+      elif isinstance(s, ssa.BridgeFromBuf):
+        used_ir.add(s.buf.uid)
+        _add_expr(s.offset)
+        for st_e in s.strides or ():
+          _add_expr(st_e)
+      elif isinstance(s, ssa.BridgeToBuf):
+        used_ir.add(s.buf.uid)
+        _add_expr(s.offset)
+        for st_e in s.strides or ():
+          _add_expr(st_e)
+      elif isinstance(s, ssa.LiteralTensor) and s.backing_buf is not None:
+        used_ir.add(s.backing_buf.uid)
+      elif isinstance(s, ssa.CustomAD):
+        for e in (*s.inputs, *s.primal_yields, *s.residual_yields):
+          _add_expr(e)
+        for v in (*s.outputs, *s.residuals):
+          used_ssa.add(v.uid)
+
+    for r in (*ssa_fn.results, *ssa_fn.ir_results):
+      if isinstance(r, ir.ArrayResult):
+        _add_expr(r.buf)
+        _add_expr(r.offset)
+        for d in r.shape:
+          _add_expr(d)
+        for st_e in r.strides:
+          _add_expr(st_e)
+      elif isinstance(r, ir.Expr):
+        _add_expr(r)
+
+    for k_uid in ssa_fn.dim_facts:
+      used_ir.add(k_uid)
+    for k_uid in ssa_fn.dim_samples:
+      used_ir.add(k_uid)
+    for off_e, st_es in ssa_fn.param_layouts.values():
+      _add_expr(off_e)
+      for st_e in st_es:
+        _add_expr(st_e)
+    return used_ssa, used_ir
+
+  def _prune_block(block: list[ssa.Stmt], used_ssa: set[int], used_ir: set[int]) -> bool:
+    changed = False
+    out: list[ssa.Stmt] = []
+    for s in block:
+      if (
+        isinstance(s, ssa.Const)
+        and s.result.uid not in used_ssa
+        and (s.ir_var is None or s.ir_var.uid not in used_ir)
+        and _is_nontrapping_pure_scalar_expr(s.value)
+      ):
+        changed = True
+        continue
+      for sub in ssa_sub_blocks(s):
+        if _prune_block(sub, used_ssa, used_ir):
+          changed = True
+      out.append(s)
+    if changed:
+      block[:] = out
+    return changed
+
+  for _ in range(8):
+    used_ssa, used_ir = _collect_used()
+    if not _prune_block(ssa_fn.body, used_ssa, used_ir):
+      break
 
 
 __all__ = ["DirectSSAEmitter"]

@@ -687,6 +687,9 @@ class _Bufferizer:
     self.ir_params: list[ir.Var | ir.ArrayParam] = []
     self._init_params()
     self._param_buf_uids: set[int] = {p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam)}
+    self._non_disjoint_param_uids: set[int] = {
+      p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam) and not p.disjoint
+    }
 
   def _init_params(self) -> None:
     if self.ssa_fn.ir_params:
@@ -1429,7 +1432,14 @@ class _Bufferizer:
           buf = self._alloc_buf_var(s.result)
         out.append(ir.Alloc(buf, _flat_size(shape), zero=s.zero, stack=s.stack))
         if not s.stack:
-          self._own_buf(scope, buf)
+          if not (
+            s.backing_buf is not None
+            and buf is s.backing_buf
+            and buf.uid in self.ssa_fn.legacy_bufs
+            and self.ssa_fn.orig_owned_bufs
+            and buf.uid not in self.ssa_fn.orig_owned_bufs
+          ):
+            self._own_buf(scope, buf)
         if s.fill_value is not None:
           fval = _cast_if_needed(self._lower_expr(s.fill_value), s.result.ty.dtype)
           fill_idx = tuple(ir.Var(f"fill_i{k}", Int64) for k in range(len(shape)))
@@ -1515,6 +1525,14 @@ class _Bufferizer:
           src_b = self.tensor_bindings[s.value.uid]
           aliases_base = (
             src_b.buf_var.uid == base_b.buf_var.uid
+            or (
+              src_b.buf_var.uid in self._param_buf_uids
+              and base_b.buf_var.uid in self._param_buf_uids
+              and (
+                src_b.buf_var.uid in self._non_disjoint_param_uids
+                or base_b.buf_var.uid in self._non_disjoint_param_uids
+              )
+            )
             or s.value.uid == s.base.uid
             or s.base.uid in self.ancestors.get(s.value.uid, ())
           )
@@ -1604,7 +1622,17 @@ class _Bufferizer:
             for node in walk_ssa_expr(ex_m):
               if isinstance(node, TensorGet):
                 tb = self.tensor_bindings.get(node.tensor.uid)
-                if tb is not None and tb.buf_var.uid == base_b.buf_var.uid:
+                if tb is not None and (
+                  tb.buf_var.uid == base_b.buf_var.uid
+                  or (
+                    tb.buf_var.uid in self._param_buf_uids
+                    and base_b.buf_var.uid in self._param_buf_uids
+                    and (
+                      tb.buf_var.uid in self._non_disjoint_param_uids
+                      or base_b.buf_var.uid in self._non_disjoint_param_uids
+                    )
+                  )
+                ):
                   same_pt = (
                     tb is base_b
                     and len(node.coords) == len(dst_coords)
@@ -1670,10 +1698,26 @@ class _Bufferizer:
             for node in walk_ssa_expr(ex_m):
               if isinstance(node, TensorGet):
                 tb = self.tensor_bindings.get(node.tensor.uid)
-                if tb is not None and tb.buf_var.uid == btb.buf.uid:
+                if tb is not None and (
+                  tb.buf_var.uid == btb.buf.uid
+                  or (
+                    tb.buf_var.uid in self._param_buf_uids
+                    and btb.buf.uid in self._param_buf_uids
+                    and (
+                      tb.buf_var.uid in self._non_disjoint_param_uids or btb.buf.uid in self._non_disjoint_param_uids
+                    )
+                  )
+                ):
                   reads_dst = True
                   break
-              elif isinstance(node, ir.Load) and node.buf.uid == btb.buf.uid:
+              elif isinstance(node, ir.Load) and (
+                node.buf.uid == btb.buf.uid
+                or (
+                  node.buf.uid in self._param_buf_uids
+                  and btb.buf.uid in self._param_buf_uids
+                  and (node.buf.uid in self._non_disjoint_param_uids or btb.buf.uid in self._non_disjoint_param_uids)
+                )
+              ):
                 reads_dst = True
                 break
             if reads_dst:
