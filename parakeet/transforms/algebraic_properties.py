@@ -6835,30 +6835,21 @@ def _analyze_combiner_ir_uncached(
       inf_fields = _collect_inf_sentinel_fields(g_block, g_left, g_right, g_outs)
       if assoc and inf_fields:
         inf_slots: list[tuple[str, int, tuple[Any, ...]]] = [
-          (p, fi, (("zero", "pos", *sorted(signs)) if fi in g_nn else (None, *sorted(signs))))
-          for fi, signs in sorted(inf_fields.items())
-          for p in ("a", "b", "c")
+          (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b", "c")
         ]
         total_inf_worlds = math.prod(len(opts) for _, _, opts in inf_slots)
         if total_inf_worlds > 64:
           assoc = False
         else:
+          nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
           for combo in itertools.product(*(opts for _, _, opts in inf_slots)):
-            if all(opt in (None, "zero", "pos") for opt in combo):
+            if all(opt is None for opt in combo):
               continue
             sa, sb, sc = list(sym_a), list(sym_b), list(sym_c)
-            pos_w = set(pos_vars_abc)
+            sentinel_slots: set[tuple[str, int]] = set()
             for (p_name, fi, _), opt in zip(inf_slots, combo, strict=True):
-              if opt == "pos":
-                pos_w.add(f"{p_name}_{fi}")
-              elif opt == "zero":
-                if p_name == "a":
-                  sa[fi] = _RAT_ZERO
-                elif p_name == "b":
-                  sb[fi] = _RAT_ZERO
-                else:
-                  sc[fi] = _RAT_ZERO
-              elif opt is not None:
+              if opt is not None:
+                sentinel_slots.add((p_name, fi))
                 sv = _sym_sentinel(opt)
                 if p_name == "a":
                   sa[fi] = sv
@@ -6866,12 +6857,47 @@ def _analyze_combiner_ir_uncached(
                   sb[fi] = sv
                 else:
                   sc[fi] = sv
-            pos_wf = frozenset(pos_w)
-            ab_w, ab_w_fin = _eval_sym_fin(sa, sb, positive_vars=pos_wf)
-            bc_w, bc_w_fin = _eval_sym_fin(sb, sc, positive_vars=pos_wf)
-            lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin, positive_vars=pos_wf)
-            rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin, positive_vars=pos_wf)
-            ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=pos_wf)
+            ok_w = False
+            nz_w = False
+            try:
+              ab_w, ab_w_fin = _eval_sym_fin(sa, sb, positive_vars=pos_vars_abc)
+              bc_w, bc_w_fin = _eval_sym_fin(sb, sc, positive_vars=pos_vars_abc)
+              lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin, positive_vars=pos_vars_abc)
+              rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin, positive_vars=pos_vars_abc)
+              ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=pos_vars_abc)
+            except _SymOverflow:
+              ok_w = False
+            if not ok_w and nn_list_inf:
+              sub_nn = [(p, fi) for fi in nn_list_inf for p in ("a", "b", "c") if (p, fi) not in sentinel_slots]
+              if sub_nn:
+                all_sub_ok = True
+                for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                  sa2, sb2, sc2 = list(sa), list(sb), list(sc)
+                  pos_w = set(pos_vars_abc)
+                  for (p_name, fi), is_pos in zip(sub_nn, bits, strict=True):
+                    if is_pos:
+                      pos_w.add(f"{p_name}_{fi}")
+                    elif p_name == "a":
+                      sa2[fi] = _RAT_ZERO
+                    elif p_name == "b":
+                      sb2[fi] = _RAT_ZERO
+                    else:
+                      sc2[fi] = _RAT_ZERO
+                  pos_wf = frozenset(pos_w)
+                  try:
+                    ab_s, ab_s_fin = _eval_sym_fin(sa2, sb2, positive_vars=pos_wf)
+                    bc_s, bc_s_fin = _eval_sym_fin(sb2, sc2, positive_vars=pos_wf)
+                    lhs_s, _ = _eval_sym_fin(ab_s, sc2, fx=ab_s_fin, positive_vars=pos_wf)
+                    rhs_s, _ = _eval_sym_fin(sa2, bc_s, fy=bc_s_fin, positive_vars=pos_wf)
+                    sub_ok, sub_nz = _sym_equiv_all_worlds(lhs_s, rhs_s, positive_vars=pos_wf)
+                  except _SymOverflow:
+                    sub_ok = False
+                    sub_nz = False
+                  if not sub_ok:
+                    all_sub_ok = False
+                    break
+                  nz_w = nz_w or sub_nz
+                ok_w = all_sub_ok
             if not ok_w:
               assoc = False
               break
@@ -6923,38 +6949,60 @@ def _analyze_combiner_ir_uncached(
           comm = all_ok_c
         if comm and inf_fields:
           inf_slots_ab: list[tuple[str, int, tuple[Any, ...]]] = [
-            (p, fi, (("zero", "pos", *sorted(signs)) if fi in g_nn else (None, *sorted(signs))))
-            for fi, signs in sorted(inf_fields.items())
-            for p in ("a", "b")
+            (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b")
           ]
           if math.prod(len(opts) for _, _, opts in inf_slots_ab) > 32:
             comm = False
           else:
+            nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
             for combo in itertools.product(*(opts for _, _, opts in inf_slots_ab)):
-              if all(opt in (None, "zero", "pos") for opt in combo):
+              if all(opt is None for opt in combo):
                 continue
               sa, sb = list(sym_a), list(sym_b)
-              pos_w = set(pos_vars_ab)
+              sentinel_slots_ab: set[tuple[str, int]] = set()
               for (p_name, fi, _), opt in zip(inf_slots_ab, combo, strict=True):
-                if opt == "pos":
-                  pos_w.add(f"{p_name}_{fi}")
-                elif opt == "zero":
-                  if p_name == "a":
-                    sa[fi] = _RAT_ZERO
-                  else:
-                    sb[fi] = _RAT_ZERO
-                elif opt is not None:
+                if opt is not None:
+                  sentinel_slots_ab.add((p_name, fi))
                   sv = _sym_sentinel(opt)
                   if p_name == "a":
                     sa[fi] = sv
                   else:
                     sb[fi] = sv
-              pos_wf = frozenset(pos_w)
-              ok_w, _ = _sym_equiv_all_worlds(
-                _eval_sym_fin(sa, sb, positive_vars=pos_wf)[0],
-                _eval_sym_fin(sb, sa, positive_vars=pos_wf)[0],
-                positive_vars=pos_wf,
-              )
+              try:
+                ok_w, _ = _sym_equiv_all_worlds(
+                  _eval_sym_fin(sa, sb, positive_vars=pos_vars_ab)[0],
+                  _eval_sym_fin(sb, sa, positive_vars=pos_vars_ab)[0],
+                  positive_vars=pos_vars_ab,
+                )
+              except _SymOverflow:
+                ok_w = False
+              if not ok_w and nn_list_inf:
+                sub_nn = [(p, fi) for fi in nn_list_inf for p in ("a", "b") if (p, fi) not in sentinel_slots_ab]
+                if sub_nn:
+                  all_sub_ok = True
+                  for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                    sa2, sb2 = list(sa), list(sb)
+                    pos_w = set(pos_vars_ab)
+                    for (p_name, fi), is_pos in zip(sub_nn, bits, strict=True):
+                      if is_pos:
+                        pos_w.add(f"{p_name}_{fi}")
+                      elif p_name == "a":
+                        sa2[fi] = _RAT_ZERO
+                      else:
+                        sb2[fi] = _RAT_ZERO
+                    pos_wf = frozenset(pos_w)
+                    try:
+                      sub_ok, _ = _sym_equiv_all_worlds(
+                        _eval_sym_fin(sa2, sb2, positive_vars=pos_wf)[0],
+                        _eval_sym_fin(sb2, sa2, positive_vars=pos_wf)[0],
+                        positive_vars=pos_wf,
+                      )
+                    except _SymOverflow:
+                      sub_ok = False
+                    if not sub_ok:
+                      all_sub_ok = False
+                      break
+                  ok_w = all_sub_ok
               if not ok_w:
                 comm = False
                 break
@@ -6982,26 +7030,50 @@ def _analyze_combiner_ir_uncached(
           idem = all_ok_i
         if idem and inf_fields:
           inf_slots_a: list[tuple[int, tuple[Any, ...]]] = [
-            (fi, (("zero", "pos", *sorted(signs)) if fi in g_nn else (None, *sorted(signs))))
-            for fi, signs in sorted(inf_fields.items())
+            (fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items())
           ]
           if math.prod(len(opts) for _, opts in inf_slots_a) > 16:
             idem = False
           else:
+            nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
             for combo in itertools.product(*(opts for _, opts in inf_slots_a)):
-              if all(opt in (None, "zero", "pos") for opt in combo):
+              if all(opt is None for opt in combo):
                 continue
               sa = list(sym_a)
-              pos_w = set(pos_vars_a)
+              sentinel_slots_a: set[int] = set()
               for (fi, _), opt in zip(inf_slots_a, combo, strict=True):
-                if opt == "pos":
-                  pos_w.add(f"a_{fi}")
-                elif opt == "zero":
-                  sa[fi] = _RAT_ZERO
-                elif opt is not None:
+                if opt is not None:
+                  sentinel_slots_a.add(fi)
                   sa[fi] = _sym_sentinel(opt)
-              pos_wf = frozenset(pos_w)
-              ok_w, _ = _sym_equiv_all_worlds(_eval_sym_fin(sa, sa, positive_vars=pos_wf)[0], sa, positive_vars=pos_wf)
+              try:
+                ok_w, _ = _sym_equiv_all_worlds(
+                  _eval_sym_fin(sa, sa, positive_vars=pos_vars_a)[0], sa, positive_vars=pos_vars_a
+                )
+              except _SymOverflow:
+                ok_w = False
+              if not ok_w and nn_list_inf:
+                sub_nn = [fi for fi in nn_list_inf if fi not in sentinel_slots_a]
+                if sub_nn:
+                  all_sub_ok = True
+                  for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                    sa2 = list(sa)
+                    pos_w = set(pos_vars_a)
+                    for fi, is_pos in zip(sub_nn, bits, strict=True):
+                      if is_pos:
+                        pos_w.add(f"a_{fi}")
+                      else:
+                        sa2[fi] = _RAT_ZERO
+                    pos_wf = frozenset(pos_w)
+                    try:
+                      sub_ok, _ = _sym_equiv_all_worlds(
+                        _eval_sym_fin(sa2, sa2, positive_vars=pos_wf)[0], sa2, positive_vars=pos_wf
+                      )
+                    except _SymOverflow:
+                      sub_ok = False
+                    if not sub_ok:
+                      all_sub_ok = False
+                      break
+                  ok_w = all_sub_ok
               if not ok_w:
                 idem = False
                 break
