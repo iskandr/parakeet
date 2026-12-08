@@ -37,7 +37,7 @@ from . import (
   tile_scan,
   tiling,
 )
-from .algebraic_properties import collect_operator_folds
+from .algebraic_properties import collect_operator_folds, has_impure_rtcall
 from .analysis_context import AnalysisContext, current_analysis_context
 from .verify import LoweringLevel, verify, verify_level, verify_target_hull
 
@@ -206,6 +206,8 @@ def run(fn: ir.Function, options, trace=None) -> None:
     outlined = outline.outline_repeated_blocks(fn)
   if check:
     verify(fn, "after block outlining" if outlined else "before passes")
+  if not hasattr(fn, "_pre_lower_impure_rtcall"):
+    fn._pre_lower_impure_rtcall = has_impure_rtcall(fn)
   parent_ctx = current_analysis_context()
   ctx = AnalysisContext(fn, algebraic_laws=parent_ctx.algebraic_laws if parent_ctx is not None else None)
   with ctx.activate():

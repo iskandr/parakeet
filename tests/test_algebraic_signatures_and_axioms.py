@@ -12,7 +12,7 @@ import pytest
 import parakeet as par
 from parakeet.ndtypes import Bool, Float32, Float64, Int8, Int64, UInt8
 from parakeet.syntax import ir, ops
-from parakeet.transforms import loop_lift, tiling
+from parakeet.transforms import algebraic_properties, loop_lift, tiling
 from parakeet.transforms.algebraic_properties import (
   PRIMITIVE_AXIOMS,
   AlgebraicSignature,
@@ -21,6 +21,7 @@ from parakeet.transforms.algebraic_properties import (
   OperatorAlgebraicProfile,
   PropertyProof,
   analyze_fold_properties,
+  analyze_function_algebraic_signature,
   infer_expr_monotonicity,
   infer_fold_absorbing,
   infer_fold_identity,
@@ -499,6 +500,7 @@ def test_hardcoded_allowlists_eliminated():
   assert not hasattr(tiling, "COMMUTATIVE_OPS")
   assert not hasattr(tiling, "SAFE_IDENTITY_OPS")
   assert not hasattr(loop_lift, "_SCATTER_OPS")
+  assert not hasattr(algebraic_properties, "_IMPURE_RTCALLS")
 
 
 def test_custom_commutative_fold_tiling_and_interchange():
@@ -569,3 +571,228 @@ def test_scalar_combiner_compiled_specialization_signature():
   assert sig.identity is not None and sig.identity.value == 0
   assert sig.absorbing is not None and sig.absorbing.value == -1
   assert compiled_por(np.int64(3), np.int64(4)) == 19
+
+
+# ---------------------------------------------------------------------------
+# 5. Control-flow soundness & impure runtime-call effect tracking
+# ---------------------------------------------------------------------------
+
+
+def _absolute_branch(x):
+  if x < 0:
+    y = -x
+  else:
+    y = x
+  return y
+
+
+def _repeated_square_loop(x):
+  for i in range(4):
+    x = x * x
+  return x
+
+
+def _while_reassign_param(x):
+  i = 0
+  while i < 3:
+    x = -x
+    i = i + 1
+  return x
+
+
+def _straight_line_reassign_sq(x):
+  x = x * x
+  return x
+
+
+def _straight_line_reassign_neg(x):
+  x = x + 1.0
+  x = -x
+  return x
+
+
+def _general_scalar_loop_mut(x, n):
+  z = np.exp(x)
+  for i in range(n):
+    z = z - 10.0
+  return z
+
+
+def _add_one_unary(x):
+  return x + 1.0
+
+
+def _const_five_unary(x):
+  return 5.0
+
+
+def _draw_scalar(x):
+  return x + np.random.random()
+
+
+def _draw_array(x):
+  return x + np.random.random(x.shape)
+
+
+def test_algebraic_signature_control_flow_soundness():
+  # Branching absolute(x): must NOT falsely report constant / nondecreasing / nonincreasing
+  for sig in (
+    par.algebraic_signature(_absolute_branch, 1.0),
+    par.jit(_absolute_branch).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar" and sig.pure
+    assert sig.monotonicity is not None
+    assert not sig.monotonicity.holds
+    assert sig.monotonicity.detail == "unknown"
+
+  # Loop parameter reassignment repeated_square(x): must NOT report nondecreasing / constant
+  for sig in (
+    par.algebraic_signature(_repeated_square_loop, 1.0),
+    par.jit(_repeated_square_loop).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar" and sig.pure
+    assert sig.monotonicity is not None
+    assert not sig.monotonicity.holds
+    assert sig.monotonicity.detail == "unknown"
+
+  # While-loop parameter reassignment: must NOT report nondecreasing / constant
+  for sig in (
+    par.algebraic_signature(_while_reassign_param, 1.0),
+    par.jit(_while_reassign_param).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar" and sig.pure
+    assert sig.monotonicity is not None
+    assert not sig.monotonicity.holds
+    assert sig.monotonicity.detail == "unknown"
+
+  # Straight-line parameter reassignments track the updated value, not the entry param
+  for sig in (
+    par.algebraic_signature(_straight_line_reassign_sq, 1.0),
+    par.jit(_straight_line_reassign_sq).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar" and sig.pure
+    assert sig.sign == "nonneg"
+    assert sig.monotonicity is not None and not sig.monotonicity.holds and sig.monotonicity.detail == "unknown"
+
+  for sig in (
+    par.algebraic_signature(_straight_line_reassign_neg, 1.0),
+    par.jit(_straight_line_reassign_neg).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar" and sig.pure
+    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nonincreasing"
+
+  # Lambda x * x is never monotonic on all reals
+  s_sq_lam = par.algebraic_signature(lambda x: x * x, 1.0)
+  assert s_sq_lam.monotonicity is not None and not s_sq_lam.monotonicity.holds
+  assert s_sq_lam.monotonicity.detail == "unknown"
+
+  # Multi-param general scalar with loop mutation must NOT keep stale positive sign
+  for sig in (
+    par.algebraic_signature(_general_scalar_loop_mut, 1.0, np.int64(4)),
+    par.jit(_general_scalar_loop_mut).specialize(1.0, np.int64(4)).algebraic_signature,
+  ):
+    assert sig.kind == "scalar_function" and sig.pure
+    assert sig.sign is None
+    assert sig.sign_proof is not None and not sig.sign_proof.holds and sig.sign_proof.detail == "unknown"
+
+
+def test_infer_expr_monotonicity_unresolved_var_soundness():
+  x = ir.Var("x", Float64)
+  y = ir.Var("y", Float64)
+  c = ir.Var("c", Float64)
+
+  # Unresolved local Var (not in body_defs and not in const_var_uids) -> unknown, NEVER constant!
+  m_unres = infer_expr_monotonicity(y, x.uid)
+  assert not m_unres.holds and m_unres.detail == "unknown"
+
+  # Cyclic definition -> unknown, NEVER constant!
+  m_cyc = infer_expr_monotonicity(y, x.uid, body_defs={y.uid: y})
+  assert not m_cyc.holds and m_cyc.detail == "unknown"
+
+  # Distinct certified-invariant parameter IS constant w.r.t. x
+  m_inv = infer_expr_monotonicity(c, x.uid, const_var_uids={c.uid})
+  assert m_inv.holds and m_inv.detail == "constant"
+  m_add_inv = infer_expr_monotonicity(ops.prim("add", (x, c), Float64), x.uid, const_var_uids={c.uid})
+  assert m_add_inv.holds and m_add_inv.detail == "nondecreasing"
+
+
+def test_algebraic_signature_impure_rtcalls_and_rng():
+  # Scalar RNG draw: pure=False via both par.algebraic_signature and compiled Specialization
+  for sig in (
+    par.algebraic_signature(_draw_scalar, 1.0),
+    par.jit(_draw_scalar).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.kind == "unary_scalar"
+    assert sig.pure is False
+    assert "impure-runtime-call" in sig.caveats
+    assert sig.monotonicity is not None and not sig.monotonicity.holds and sig.monotonicity.detail == "unknown"
+    assert sig.homomorphisms == ()
+
+  # Array RNG draw: pure=False via both par.algebraic_signature and compiled Specialization
+  arr = np.ones(8, dtype=np.float64)
+  for sig in (
+    par.algebraic_signature(_draw_array, arr),
+    par.jit(_draw_array).specialize(arr).algebraic_signature,
+  ):
+    assert sig.kind == "array_kernel"
+    assert sig.pure is False
+    assert "impure-runtime-call" in sig.caveats
+
+  # Arbitrary impure RtCall (any name, pure=False) inside a nested subfunction called via CallSub
+  sub_in = ir.Var("sx", Float64)
+  sub_out = ir.Var("sy", Float64)
+  sub_fn = ir.Function(
+    name="impure_sub",
+    params=[sub_in],
+    body=[ir.Assign(sub_out, ir.RtCall("arbitrary_stateful_rtcall", (sub_in,), Float64, pure=False))],
+    results=[sub_out],
+    scope=ir.Scope("sub"),
+  )
+  top_in = ir.Var("x", Float64)
+  top_out = ir.Var("y", Float64)
+  top_fn = ir.Function(
+    name="calls_impure_sub",
+    params=[top_in],
+    body=[ir.CallSub(0, (top_in,), (top_out,))],
+    results=[top_out],
+    scope=ir.Scope("top"),
+    subfunctions=[sub_fn],
+  )
+  sig_sub = analyze_function_algebraic_signature(top_fn)
+  assert sig_sub.pure is False
+  assert "impure-runtime-call" in sig_sub.caveats
+  assert (
+    sig_sub.monotonicity is not None and not sig_sub.monotonicity.holds and sig_sub.monotonicity.detail == "unknown"
+  )
+
+
+def test_algebraic_signature_pure_straight_line_sanity():
+  # Positive sanity checks via both par.algebraic_signature and compiled Specialization
+  for sig in (
+    par.algebraic_signature(_exp_unary, 1.0),
+    par.jit(_exp_unary).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.pure is True
+    assert sig.sign == "positive"
+    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nondecreasing"
+
+  for sig in (
+    par.algebraic_signature(_add_one_unary, 1.0),
+    par.jit(_add_one_unary).specialize(1.0).algebraic_signature,
+  ):
+    assert sig.pure is True
+    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "nondecreasing"
+
+  for sig in (
+    par.algebraic_signature(_const_five_unary, 1.0),
+    par.jit(_const_five_unary).specialize(1.0).algebraic_signature,
+    par.algebraic_signature(lambda x: 5.0, 1.0),
+  ):
+    assert sig.pure is True
+    assert sig.sign == "positive"
+    assert sig.monotonicity is not None and sig.monotonicity.holds and sig.monotonicity.detail == "constant"
+
+  # Pure array reduction remains pure=True even after lowering synthesizes num_chunks
+  arr = np.ones(16, dtype=np.float64)
+  assert par.algebraic_signature(_sum_kernel, arr).pure is True
+  assert par.jit(_sum_kernel).specialize(arr).algebraic_signature.pure is True
