@@ -788,3 +788,259 @@ def test_optional_einops_and_opt_einsum_hooks():
       sys.modules["opt_einsum"] = prev_oe
     lib_core._einops_hooked = prev_einops_hooked
     lib_core._opt_einsum_hooked = prev_oe_hooked
+
+
+# ===========================================================================
+# Part C — Issue #356: Eager einops.reduce scalar binary combiners
+# ===========================================================================
+
+
+def test_issue_356_einops_reduce_eager_scalar_combiners():
+  """Eager ``einops.reduce`` must apply general Python binary combiners per
+  retained output element (scalar-by-scalar), matching ``@par.jit`` semantics
+  for branching, non-commutative, multi-axis, 0-D, empty/singleton, and
+  multi-dtype reductions while preserving ufunc and string fast paths."""
+
+  def max_branch(x, y):
+    return x if x > y else y
+
+  def custom_arith(x, y):
+    return x + y + x * y
+
+  def noncomm_sub(x, y):
+    return x - y
+
+  def row_max(a):
+    return par_einops.reduce(a, "b k -> b", lambda x, y: x if x > y else y)
+
+  def all_max(a):
+    return par_einops.reduce(a, "b k ->", lambda x, y: x if x > y else y)
+
+  def vec_max(a):
+    return par_einops.reduce(a, "k ->", max_branch)
+
+  def pool_max(a):
+    return par_einops.reduce(a, "b (h k1) (w k2) -> b h w", max_branch, k1=2, k2=2)
+
+  def spatial_max_4d(a):
+    return par_einops.reduce(a, "b h w c -> b c", max_branch)
+
+  def row_arith(a):
+    return par_einops.reduce(a, "b k -> b", custom_arith)
+
+  def row_noncomm(a):
+    return par_einops.reduce(a, "b k -> b", noncomm_sub)
+
+  def row_ufunc_add(a):
+    return par_einops.reduce(a, "b k -> b", np.add)
+
+  def row_ufunc_max(a):
+    return par_einops.reduce(a, "b k -> b", np.maximum)
+
+  jit_row_max = par.jit(row_max)
+  jit_all_max = par.jit(all_max)
+  jit_vec_max = par.jit(vec_max)
+  jit_pool_max = par.jit(pool_max)
+  jit_spatial_max_4d = par.jit(spatial_max_4d)
+  jit_row_arith = par.jit(row_arith)
+  jit_row_noncomm = par.jit(row_noncomm)
+  jit_row_ufunc_add = par.jit(row_ufunc_add)
+  jit_row_ufunc_max = par.jit(row_ufunc_max)
+
+  # Exact reproducer from issue #356
+  a_repro = np.arange(12.0).reshape(3, 4)
+  eager_repro = row_max(a_repro)
+  jit_repro = jit_row_max(a_repro)
+  assert eager_repro.dtype == jit_repro.dtype == np.float64
+  np.testing.assert_array_equal(eager_repro, jit_repro)
+  np.testing.assert_array_equal(eager_repro, np.array([3.0, 7.0, 11.0]))
+
+  # Parity across dtypes (float32, float64, int64, bool) and 1D/2D/3D/4D arrays
+  for dt in (np.float32, np.float64, np.int64, np.bool_):
+    v1 = np.array([0, 3, 1, 2], dtype=dt)
+    ev1, jv1 = vec_max(v1), jit_vec_max(v1)
+    assert np.asarray(ev1).dtype == np.asarray(jv1).dtype == np.dtype(dt)
+    assert np.ndim(ev1) == 0 and np.ndim(jv1) == 0
+    np.testing.assert_array_equal(ev1, jv1)
+
+    m2 = np.arange(12).reshape(3, 4).astype(dt)
+    em2, jm2 = row_max(m2), jit_row_max(m2)
+    assert em2.dtype == jm2.dtype == np.dtype(dt)
+    np.testing.assert_array_equal(em2, jm2)
+
+    es2, js2 = all_max(m2), jit_all_max(m2)
+    assert np.asarray(es2).dtype == np.asarray(js2).dtype == np.dtype(dt)
+    assert np.ndim(es2) == 0 and np.ndim(js2) == 0
+    np.testing.assert_array_equal(es2, js2)
+
+    t3 = np.arange(2 * 4 * 6).reshape(2, 4, 6).astype(dt)
+    et3, jt3 = pool_max(t3), jit_pool_max(t3)
+    assert et3.dtype == jt3.dtype == np.dtype(dt)
+    np.testing.assert_array_equal(et3, jt3)
+
+    t4 = np.arange(2 * 3 * 2 * 4).reshape(2, 3, 2, 4).astype(dt)
+    et4, jt4 = spatial_max_4d(t4), jit_spatial_max_4d(t4)
+    assert et4.dtype == jt4.dtype == np.dtype(dt)
+    np.testing.assert_array_equal(et4, jt4)
+
+    # Custom arithmetic combiner (avoid bool overflow differences; test numeric + bool)
+    ea2, ja2 = row_arith(m2), jit_row_arith(m2)
+    assert ea2.dtype == ja2.dtype == np.dtype(dt)
+    np.testing.assert_allclose(ea2, ja2, rtol=1e-6, atol=1e-6)
+
+  # Non-commutative combiner (left-to-right fold order parity)
+  for dt in (np.float32, np.float64, np.int64):
+    m = np.arange(12).reshape(3, 4).astype(dt)
+    enc, jnc = row_noncomm(m), jit_row_noncomm(m)
+    assert enc.dtype == jnc.dtype == np.dtype(dt)
+    np.testing.assert_array_equal(enc, jnc)
+
+  # Stateful callable in eager mode
+  calls = []
+
+  def tracking_max(x, y):
+    calls.append((float(x), float(y)))
+    return x if x > y else y
+
+  out_stateful = par_einops.reduce(a_repro, "b k -> b", tracking_max)
+  np.testing.assert_array_equal(out_stateful, np.array([3.0, 7.0, 11.0]))
+  assert len(calls) == 3 * 3  # 3 retained rows x (4 - 1) binary steps
+
+  # Empty retained axis, singleton retained axis, singleton reduced axis, empty reduced axis
+  empty_kept = np.zeros((0, 4), dtype=np.float32)
+  ek_e, ek_j = row_max(empty_kept), jit_row_max(empty_kept)
+  assert ek_e.shape == ek_j.shape == (0,)
+  assert ek_e.dtype == ek_j.dtype == np.float32
+
+  single_kept = np.array([[4.0, 2.0, 9.0, 1.0]], dtype=np.float32)
+  sk_e, sk_j = row_max(single_kept), jit_row_max(single_kept)
+  assert sk_e.shape == sk_j.shape == (1,)
+  assert sk_e.dtype == sk_j.dtype == np.float32
+  np.testing.assert_array_equal(sk_e, sk_j)
+
+  single_red = np.array([[1.0], [5.0], [3.0]], dtype=np.float32)
+  sr_e, sr_j = row_max(single_red), jit_row_max(single_red)
+  assert sr_e.shape == sr_j.shape == (3,)
+  assert sr_e.dtype == sr_j.dtype == np.float32
+  np.testing.assert_array_equal(sr_e, sr_j)
+
+  empty_red = np.zeros((3, 0), dtype=np.float32)
+  with pytest.raises(ValueError, match="zero-size"):
+    row_max(empty_red)
+  with pytest.raises(ValueError, match="zero-size"):
+    jit_row_max(empty_red)
+
+  # Ufunc fast paths (np.add, np.maximum)
+  f32 = np.arange(12, dtype=np.float32).reshape(3, 4)
+  np.testing.assert_allclose(row_ufunc_add(f32), jit_row_ufunc_add(f32), rtol=1e-6)
+  np.testing.assert_array_equal(row_ufunc_max(f32), jit_row_ufunc_max(f32))
+
+  # Built-in string reductions
+  b_arr = np.array([[True, False, True], [True, True, True], [False, False, False]])
+  for op in ("sum", "mean", "max", "min", "prod"):
+    fn_e = lambda x, _op=op: par_einops.reduce(x, "b k -> b", _op)  # noqa: E731
+    assert np.allclose(fn_e(a_repro), getattr(np, op)(a_repro, axis=1))
+  for op in ("any", "all"):
+    np.testing.assert_array_equal(par_einops.reduce(b_arr, "b k -> b", op), getattr(np, op)(b_arr, axis=1))
+
+
+# ===========================================================================
+# Part D — Issue #357: Compiled np.einsum casting policy enforcement
+# ===========================================================================
+
+
+def test_issue_357_einsum_casting_policy():
+  """Compiled ``np.einsum`` must validate ``casting`` and enforce NumPy's
+  casting rules (defaulting to ``'safe'``) rather than silently narrowing."""
+
+  @par.jit
+  def trace_int8_default(a):
+    return np.einsum("ii->", a, dtype=np.int8)
+
+  @par.jit
+  def trace_int8_safe(a):
+    return np.einsum("ii->", a, dtype=np.int8, casting="safe")
+
+  @par.jit
+  def trace_int8_same_kind(a):
+    return np.einsum("ii->", a, dtype=np.int8, casting="same_kind")
+
+  @par.jit
+  def trace_f32_same_kind(a):
+    return np.einsum("ii->", a, dtype=np.float32, casting="same_kind")
+
+  @par.jit
+  def trace_f64_no(a):
+    return np.einsum("ii->", a, dtype=np.float64, casting="no")
+
+  @par.jit
+  def trace_f32_no(a):
+    return np.einsum("ii->", a, dtype=np.float32, casting="no")
+
+  @par.jit
+  def trace_f64_equiv(a):
+    return np.einsum("ii->", a, dtype=np.float64, casting="equiv")
+
+  @par.jit
+  def trace_int8_unsafe(a):
+    return np.einsum("ii->", a, dtype=np.int8, casting="unsafe")
+
+  @par.jit
+  def matmul_no_dtype_casting_no(a, b):
+    return np.einsum("ij,jk->ik", a, b, casting="no")
+
+  @par.jit
+  def matmul_no_dtype_casting_safe(a, b):
+    return np.einsum("ij,jk->ik", a, b, casting="safe")
+
+  @par.jit
+  def trace_bad_casting(a):
+    return np.einsum("ii->", a, casting="bogus")
+
+  a_f64 = np.eye(3, dtype=np.float64) * 100.5
+  a_f32 = np.eye(3, dtype=np.float32) * 2.0
+
+  # Omitted casting defaults to 'safe': float64 -> int8 must raise TypeError
+  with pytest.raises(TypeError, match="Cannot cast array data.*float64.*int8.*safe"):
+    trace_int8_default(a_f64)
+
+  # Explicit casting='safe': float64 -> int8 must raise TypeError
+  with pytest.raises(TypeError, match="Cannot cast array data.*float64.*int8.*safe"):
+    trace_int8_safe(a_f64)
+
+  # casting='same_kind': rejects float64 -> int8, permits float64 -> float32
+  with pytest.raises(TypeError, match="Cannot cast array data.*float64.*int8.*same_kind"):
+    trace_int8_same_kind(a_f64)
+
+  res_f32 = trace_f32_same_kind(a_f64)
+  ref_f32 = np.einsum("ii->", a_f64, dtype=np.float32, casting="same_kind")
+  assert res_f32.dtype == ref_f32.dtype == np.float32
+  np.testing.assert_allclose(res_f32, ref_f32)
+
+  # casting='no' and 'equiv': reject float32 -> float64, permit float32 -> float32
+  with pytest.raises(TypeError, match="Cannot cast array data.*float32.*float64.*no"):
+    trace_f64_no(a_f32)
+  with pytest.raises(TypeError, match="Cannot cast array data.*float32.*float64.*equiv"):
+    trace_f64_equiv(a_f32)
+
+  res_f32_no = trace_f32_no(a_f32)
+  assert res_f32_no.dtype == np.float32
+  np.testing.assert_allclose(res_f32_no, np.einsum("ii->", a_f32, dtype=np.float32, casting="no"))
+
+  # dtype=None with mixed operand dtypes obeys casting='no' vs casting='safe'
+  with pytest.raises(TypeError, match="Cannot cast array data.*float32.*float64.*no"):
+    matmul_no_dtype_casting_no(a_f32, a_f64)
+  res_mixed = matmul_no_dtype_casting_safe(a_f32, a_f64)
+  ref_mixed = np.einsum("ij,jk->ik", a_f32, a_f64, casting="safe")
+  assert res_mixed.dtype == ref_mixed.dtype == np.float64
+  np.testing.assert_allclose(res_mixed, ref_mixed)
+
+  # Explicit casting='unsafe': permits float64 -> int8 and matches NumPy's exact value
+  res_unsafe = trace_int8_unsafe(a_f64)
+  ref_unsafe = np.einsum("ii->", a_f64, dtype=np.int8, casting="unsafe")
+  assert res_unsafe.dtype == ref_unsafe.dtype == np.int8
+  assert res_unsafe == ref_unsafe == np.int8(44)
+
+  # Invalid casting mode raises ValueError
+  with pytest.raises(ValueError, match="casting must be one of"):
+    trace_bad_casting(a_f64)

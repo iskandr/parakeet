@@ -2061,19 +2061,27 @@ def _parse_einsum_sublist(el, sublist) -> tuple[list[int], list[int] | None]:
   return prefix, suffix
 
 
+_EINSUM_CASTING_MODES = ("no", "equiv", "safe", "same_kind", "unsafe")
+
+
 @register(
   np.einsum,
   compat_defaults={
-    "casting": ("safe", "no", "equiv", "same_kind", "unsafe"),
     "order": ("K", "C", "A"),
     "subok": (True,),
     "out": (None,),
   },
 )
-def einsum(el, subscripts, *operands, optimize=False, dtype=None):
+def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"):
   """``np.einsum`` supporting explicit/implicit subscripts, ellipses (``'...'``),
   broadcasting, diagonals/traces (repeated subscripts), and interleaved sublists."""
   _ = optimize  # Parakeet's index_network GVE pass optimizes contraction order automatically.
+  casting_mode = el.require_static(casting, "the casting parameter of einsum")
+  if not isinstance(casting_mode, str) or casting_mode not in _EINSUM_CASTING_MODES:
+    raise el.error(
+      StaticValueError,
+      f"einsum: casting must be one of 'no', 'equiv', 'safe', 'same_kind', 'unsafe' (got {casting_mode!r})",
+    )
   is_str = isinstance(subscripts, str) or (isinstance(subscripts, Const) and isinstance(subscripts.value, str))
   if is_str:
     spec = el.require_static(subscripts, "the subscripts of einsum")
@@ -2167,8 +2175,22 @@ def einsum(el, subscripts, *operands, optimize=False, dtype=None):
       out_labels = r_pre + ell_labels + r_suf
 
   if dtype is not None:
-    elt = el.as_dtype(dtype)
-    arrs = [el.cast_array(a, elt) for a in arrs]
+    target_elt = el.as_dtype(dtype)
+    target_dtype = target_elt.dtype
+  else:
+    target_elt = None
+    target_dtype = np.result_type(*(a.elt.dtype for a in arrs))
+
+  for a in arrs:
+    op_dtype = a.elt.dtype
+    if not np.can_cast(op_dtype, target_dtype, casting=casting_mode):
+      raise el.error(
+        TypeInferenceError,
+        f"Cannot cast array data from dtype('{op_dtype}') to dtype('{target_dtype}') according to the rule '{casting_mode}'",
+      )
+
+  if target_elt is not None:
+    arrs = [el.cast_array(a, target_elt) for a in arrs]
 
   if len(arrs) == 2 and len(labels[0]) == 2 and len(labels[1]) == 2 and len(out_labels) == 2:
     (i, k), (k2, j) = labels
