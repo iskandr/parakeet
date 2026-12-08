@@ -1437,8 +1437,13 @@ class _DirectFunctionBuilder:
         if (
           (dest_arr is None or dest_arr.view_parent is None)
           and len(root_coords) == len(mp.index)
-          and len(bstate.shape) == len(lifted_shape)
-          and all(_same_dim_expr(db, dm) for db, dm in zip(bstate.shape, lifted_shape))
+          and (
+            bstate.is_param
+            or (
+              len(bstate.shape) == len(lifted_shape)
+              and all(_same_dim_expr(db, dm) for db, dm in zip(bstate.shape, lifted_shape))
+            )
+          )
           and all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(root_coords, mp.index))
         ):
           seen_bufs.add(bstate.buf_var.uid)
