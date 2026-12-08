@@ -817,7 +817,11 @@ def _clone_ssa_stmt(
 
   if isinstance(s, ssa.Const):
     val = subst_ssa_expr(s.value, vm, sm)
-    return ssa.Const(_fresh_val(s.result), val)
+    new_ir_var = None
+    if s.ir_var is not None:
+      new_ir_var = ir.Var(f"{s.ir_var.name}{suffix}", s.ir_var.type)
+      vm[s.ir_var.uid] = new_ir_var
+    return ssa.Const(_fresh_val(s.result), val, ir_var=new_ir_var)
 
   if isinstance(s, ssa.LiteralTensor):
     fv = None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm)

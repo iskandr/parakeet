@@ -582,7 +582,7 @@ def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ss
     from .loop_lift import lift_ssa_loops
 
     has_legacy = bool((getattr(direct_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
-    if lift_ssa_loops(direct_fn) and _cfg.config.verify:
+    if lift_ssa_loops(direct_fn, for_ad=True) and _cfg.config.verify:
       verify_ssa(direct_fn, f"frontend_ad loop_lift ({ir_fn.name})", allow_legacy=has_legacy)
   return direct_fn
 

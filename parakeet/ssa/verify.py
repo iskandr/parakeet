@@ -137,12 +137,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
     elif isinstance(p, ir.ArrayParam):
       visible_vars.add(p.buf.uid)
       for e_p in (p.offset, *p.shape, *(p.strides or ())):
-        if type(e_p) is var_t:
-          visible_vars.add(e_p.uid)  # type: ignore[union-attr]
-        else:
-          for n_p in walk_ssa_expr(e_p):
-            if type(n_p) is var_t:
-              visible_vars.add(n_p.uid)  # type: ignore[union-attr]
+        for n_p in walk_ssa_expr(e_p):
+          if type(n_p) is var_t:
+            visible_vars.add(n_p.uid)  # type: ignore[union-attr]
+          elif isinstance(n_p, val_t):
+            all_defined_ssa.add(n_p.uid)
+            visible_ssa.add(n_p.uid)
+            view_ancestors.setdefault(n_p.uid, {n_p.uid})
     elif isinstance(p, var_t):
       visible_vars.add(p.uid)
     else:
@@ -152,12 +153,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
     if isinstance(p, ir.ArrayParam):
       visible_vars.add(p.buf.uid)
       for e_p in (p.offset, *p.shape, *(p.strides or ())):
-        if type(e_p) is var_t:
-          visible_vars.add(e_p.uid)  # type: ignore[union-attr]
-        else:
-          for n_p in walk_ssa_expr(e_p):
-            if type(n_p) is var_t:
-              visible_vars.add(n_p.uid)  # type: ignore[union-attr]
+        for n_p in walk_ssa_expr(e_p):
+          if type(n_p) is var_t:
+            visible_vars.add(n_p.uid)  # type: ignore[union-attr]
+          elif isinstance(n_p, val_t):
+            all_defined_ssa.add(n_p.uid)
+            visible_ssa.add(n_p.uid)
+            view_ancestors.setdefault(n_p.uid, {n_p.uid})
     elif isinstance(p, var_t):
       visible_vars.add(p.uid)
 

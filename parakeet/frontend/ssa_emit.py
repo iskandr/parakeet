@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..ndtypes import BufType, Int64, ScalarType
+from ..ndtypes import Bool, BufType, Int64, ScalarType
 from ..ssa import ir as ssa
 from ..ssa.analysis import clone_ssa_block
 from ..ssa.ir import (
@@ -107,6 +107,35 @@ def _expr_uses_var(e: ir.Expr, uids: set[int]) -> bool:
 
 def _strip_empty_release_scope(stmts: list[ir.Stmt]) -> list[ir.Stmt]:
   return [s for s in stmts if not (isinstance(s, ir.ReleaseScope) and not s.scope.owned)]
+
+
+def _desugar_while_breaks(stmts: list[ir.Stmt], cont_var: ir.Var) -> list[ir.Stmt] | None:
+  """Rewrite top-level guarded ``Break`` statements inside a pure-scalar ``While`` into nested ``If``s."""
+  res: list[ir.Stmt] = []
+  for st in reversed(stmts):
+    if isinstance(st, ir.ReleaseScope) and not st.scope.owned:
+      continue
+    if isinstance(st, ir.If):
+      then_core = [x for x in st.then if not (isinstance(x, ir.ReleaseScope) and not x.scope.owned)]
+      else_core = [x for x in st.orelse if not (isinstance(x, ir.ReleaseScope) and not x.scope.owned)]
+      then_has_br = any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(then_core))
+      else_has_br = any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(else_core))
+      if then_core and isinstance(then_core[-1], ir.Break) and not else_core:
+        if any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(then_core[:-1])):
+          return None
+        res = [ir.If(st.cond, [*then_core[:-1], ir.Assign(cont_var, ir.Const(False, Bool))], res)]
+        continue
+      if else_core and isinstance(else_core[-1], ir.Break) and not then_core:
+        if any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(else_core[:-1])):
+          return None
+        res = [ir.If(st.cond, res, [*else_core[:-1], ir.Assign(cont_var, ir.Const(False, Bool))])]
+        continue
+      if then_has_br or else_has_br:
+        return None
+    elif any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts([st])):
+      return None
+    res = [st, *res]
+  return res
 
 
 def _has_direct_loop_jump(stmts: list[ir.Stmt]) -> bool:
@@ -541,11 +570,12 @@ class _DirectFunctionBuilder:
     self.synced_buf_vals: dict[int, ssa.Val] = {}
     self.defined_ir_scalars: set[int] = set()
     self.synced_scalar_vals: dict[int, ssa.Val] = {}
-    self.skipped_gc_inits: dict[int, ir.Assign] = {}
+    self.skipped_gc_inits: dict[int, tuple[ir.Assign, bool]] = {}
     self.legacy_bufs: set[int] = set()
     self.legacy_stmt_counts: dict[str, int] = {}
     self._param_true_strides: dict[int, tuple[ir.Expr, ...]] = {}
     self._dim_eq_pairs: list[tuple[ir.Expr, ir.Expr]] = []
+    self._const_exprs: dict[int, ir.Expr] = {}
 
   def _fresh_ssa(self, name: str, ty: ssa.ValueType) -> ssa.Val:
     return ssa.Val(name, ty)
@@ -564,6 +594,8 @@ class _DirectFunctionBuilder:
     out.append(ssa.Const(sv, val, ir_var=ir_hint))
     if isinstance(val, (ir.Var, ssa.Val, ir.Const)):
       self._dim_eq_pairs.append((sv, val))
+    elif isinstance(val, ir.Prim):
+      self._const_exprs[sv.uid] = val
     return sv
 
   def _snapshot(self):
@@ -753,6 +785,7 @@ class _DirectFunctionBuilder:
           if _is_const_int(cond_s.args[1], 1) or _is_const_int(cond_s.args[0], 1):
             kr = _key(st.result)
             if kr is not None:
+              bcast_base.setdefault(kr, []).extend((then_s, else_s))
               bcast_base.setdefault(_find(kr), []).extend((then_s, else_s))
     for _, lc in scalar_carries:
       if isinstance(lc.next_val, ir.Expr):
@@ -762,19 +795,51 @@ class _DirectFunctionBuilder:
           _union(lc.iter_arg, lc.init)
           _union(lc.next_val, lc.init)
         elif (
-          (k1 := _key(lc.iter_arg)) is not None and (k2 := _key(lc.next_val)) is not None and _find(k2) in bcast_base
+          (k1 := _key(lc.iter_arg)) is not None
+          and (k2 := _key(lc.next_val)) is not None
+          and (k2 in bcast_base or _find(k2) in bcast_base)
         ):
-          if any((kb := _key(cand)) is not None and _find(kb) == _find(k1) for cand in bcast_base[_find(k2)]):
+          cands = bcast_base.get(k2) or bcast_base.get(_find(k2), ())
+          if any((kb := _key(cand)) is not None and _find(kb) == _find(k1) for cand in cands):
             _union(lc.iter_arg, lc.init)
             _union(lc.next_val, lc.init)
+
+    def _canon_dim(e: ir.Expr, depth: int = 0) -> tuple:
+      if depth > 6:
+        ke = _key(e)
+        return _find(ke) if ke is not None else ("other", id(e))
+      ke = _key(e)
+      if ke is not None:
+        if ke[0] == "ssa" and ke[1] in self._const_exprs:
+          return _canon_dim(self._const_exprs[ke[1]], depth + 1)
+        rk = _find(ke)
+        if rk[0] == "ssa" and rk[1] in self._const_exprs:
+          return _canon_dim(self._const_exprs[rk[1]], depth + 1)
+        return rk
+      if isinstance(e, ir.Prim):
+        cargs = tuple(_canon_dim(a, depth + 1) for a in e.args)
+        if e.op in ("add", "mul", "min", "max") and len(cargs) == 2:
+          cargs = tuple(sorted(cargs, key=repr))
+        return ("prim", e.op, cargs)
+      if isinstance(e, ir.Cast):
+        return ("cast", e.type.name, _canon_dim(e.arg, depth + 1))
+      return ("other", id(e))
+
     for d1, d2 in zip(ty_a.shape, ty_b.shape):
       if ir.same(d1, d2):
         continue
       k1, k2 = _key(d1), _key(d2)
       if k1 is not None and k2 is not None and _find(k1) == _find(k2):
         continue
-      if k1 is not None and _find(k1) in bcast_base and k2 is not None:
-        if any((kb := _key(cand)) is not None and _find(kb) == _find(k2) for cand in bcast_base[_find(k1)]):
+      c2 = _canon_dim(d2)
+      if _canon_dim(d1) == c2:
+        continue
+      if k1 is not None and (k1 in bcast_base or _find(k1) in bcast_base):
+        cands = bcast_base.get(k1) or bcast_base.get(_find(k1), ())
+        if any(
+          ((kb := _key(cand)) is not None and k2 is not None and _find(kb) == _find(k2)) or _canon_dim(cand) == c2
+          for cand in cands
+        ):
           continue
       return False
     return True
@@ -985,9 +1050,13 @@ class _DirectFunctionBuilder:
         head.append(st)
     if len(tail_stores) != len(allocs):
       return None
-    # Make sure non-store body statements do not read or write any of the allocated buffers
+    # Make sure non-store body statements do not read/write any of the allocated buffers
+    # and never mutate any outer buffer (which self._restore(snap) would drop!).
+    head_local_allocs = {hs.var.uid for hs in ir.walk_stmts(head) if isinstance(hs, ir.Alloc)}
     for hs in ir.walk_stmts(head):
-      if isinstance(hs, ir.Store) and hs.buf.uid in alloc_uids:
+      if isinstance(hs, ir.Store) and (hs.buf.uid in alloc_uids or hs.buf.uid not in head_local_allocs):
+        return None
+      if isinstance(hs, ir.IndexScatter) and any(u.buf.uid not in head_local_allocs for u in hs.updates):
         return None
       for ex in ir.stmt_exprs(hs):
         if _expr_uses_var(ex, alloc_uids):
@@ -1260,6 +1329,19 @@ class _DirectFunctionBuilder:
     head = eff_body[:-tail_count]
     stores = eff_body[-tail_count:]
     assert all(isinstance(st, ir.Store) for st in stores)
+
+    # Never silently drop side-effecting writes to outer buffers inside head
+    # (self._restore(snap) would discard any updated buf_states!).
+    local_alloc_uids = {sub.var.uid for sub in ir.walk_stmts(head) if isinstance(sub, ir.Alloc)}
+    for sub in ir.walk_stmts(head):
+      if isinstance(sub, ir.Store) and sub.buf.uid not in local_alloc_uids:
+        raise _DirectBailout("map_body_mutates_outer_buf")
+      if isinstance(sub, ir.IndexScatter) and any(u.buf.uid not in local_alloc_uids for u in sub.updates):
+        raise _DirectBailout("map_body_scatters_outer_buf")
+      if isinstance(sub, ir.IndexMap) and any(
+        isinstance(ms, ir.Store) and ms.buf.uid not in local_alloc_uids for ms in ir.walk_stmts(sub.body)
+      ):
+        raise _DirectBailout("nested_map_mutates_outer_buf")
 
     lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
     inner_bound = bound | {iv.uid for iv in mp.index}
@@ -2037,12 +2119,23 @@ class _DirectFunctionBuilder:
           break
       if _has_direct_loop_jump([st]):
         break
-    if not found_hdr or cond_expr_ir is None:
-      raise _DirectBailout("while_noncanonical_break")
-    if _has_direct_loop_jump(cond_ir_stmts) or _has_direct_loop_jump(body_ir_stmts):
+    cont_var: ir.Var | None = None
+    desugared_body: list[ir.Stmt] | None = None
+    if not found_hdr or cond_expr_ir is None or _has_direct_loop_jump(body_ir_stmts):
+      if _has_direct_loop_jump(cond_ir_stmts):
+        raise _DirectBailout("while_inner_loop_jump")
+      cand_cont = ir.Var("_wcont", Bool)
+      desugared_body = _desugar_while_breaks(eff, cand_cont)
+      if desugared_body is None:
+        raise _DirectBailout("while_inner_loop_jump")
+      cont_var = cand_cont
+      cond_ir_stmts = []
+      cond_expr_ir = cont_var
+      body_ir_stmts = desugared_body
+    elif _has_direct_loop_jump(cond_ir_stmts):
       raise _DirectBailout("while_inner_loop_jump")
 
-    mod_scalars, mod_bufs = self._find_modified_state(s.body)
+    mod_scalars, mod_bufs = self._find_modified_state(body_ir_stmts if cont_var is not None else s.body)
     if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs):
       raise _DirectBailout("aliasing_writable_params_for")
     carries: list[ssa.LoopCarry] = []
@@ -2050,7 +2143,17 @@ class _DirectFunctionBuilder:
     buf_carries: list[tuple[int, ssa.LoopCarry]] = []
 
     snap = self._snapshot()
+    if cont_var is not None:
+      ia_c = self._fresh_ssa("_wcont_witer", Bool)
+      res_c = self._fresh_ssa("_wcont_wout", Bool)
+      lc_c = ssa.LoopCarry(init=ir.Const(True, Bool), iter_arg=ia_c, next_val=ia_c, result=res_c)
+      carries.append(lc_c)
+      scalar_carries.append((cont_var.uid, lc_c))
+      self.var_to_ssa[cont_var.uid] = ia_c
+      self.var_by_uid[cont_var.uid] = cont_var
     for v in mod_scalars:
+      if cont_var is not None and v.uid == cont_var.uid:
+        continue
       init_v = self.var_to_ssa[v.uid]
       ia = self._fresh_ssa(f"{v.name}_witer", v.type)
       res = self._fresh_ssa(f"{v.name}_wout", v.type)
@@ -2183,10 +2286,15 @@ class _DirectFunctionBuilder:
         arg_pos += 1
         inputs_ssa.append(a_lifted)
         if isinstance(a_lifted, ssa.Val):
-          sub_builder.var_to_ssa[p.uid] = a_lifted
+          if kind != "checkpoint" and isinstance(p.type, ScalarType):
+            c_val = sub_builder._fresh_ssa(p.name, p.type.strong)
+            sub_body.append(ssa.Const(c_val, a_lifted, ir_var=p))
+            sub_builder.var_to_ssa[p.uid] = c_val
+          else:
+            sub_builder.var_to_ssa[p.uid] = a_lifted
         elif isinstance(p.type, ScalarType) and p.type.kind == "f":
           c_val = sub_builder._fresh_ssa(p.name, p.type.strong)
-          sub_body.append(ssa.Const(c_val, a_lifted))
+          sub_body.append(ssa.Const(c_val, a_lifted, ir_var=p))
           sub_builder.var_to_ssa[p.uid] = c_val
         elif not (isinstance(a_lifted, ir.Var) and a_lifted.uid == p.uid):
           sub_builder.var_subst[p.uid] = a_lifted
@@ -2619,7 +2727,8 @@ class _DirectFunctionBuilder:
           new_vals,
           s.offsets,
           s.total,
-          s.scope,
+          s.count_scope,
+          s.emit_scope,
           s.parallel,
           s.loc,
           schedule=s.schedule,
@@ -2887,9 +2996,12 @@ class _DirectFunctionBuilder:
         self._sync_buf(uid, out)
     for bv in ref_bufs:
       if bv.uid in self.skipped_gc_inits and bv.uid not in self.defined_ir_bufs:
-        init_asgn = self.skipped_gc_inits.pop(bv.uid)
+        init_asgn, needs_incref = self.skipped_gc_inits.pop(bv.uid)
         if isinstance(init_asgn.value, ir.Var) and init_asgn.value.uid in self.buf_states:
           self._sync_buf(init_asgn.value.uid, out)
+        if needs_incref and isinstance(init_asgn.value, ir.Var):
+          out.append(ssa.LegacyStmt(ir.Incref(init_asgn.value)))
+          self.legacy_stmt_counts["Incref"] = self.legacy_stmt_counts.get("Incref", 0) + 1
         out.append(ssa.LegacyStmt(init_asgn))
         self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
         self.defined_ir_bufs.add(bv.uid)
@@ -3131,7 +3243,11 @@ class _DirectFunctionBuilder:
         )
         return i + 1
       if isinstance(s.var.type, BufType) and s.var.uid in self.gc_keep_bufs:
-        self.skipped_gc_inits[s.var.uid] = s
+        needs_incref = isinstance(s.value, ir.Var) and any(
+          isinstance(block[k], ir.Incref) and isinstance(block[k].buf, ir.Var) and block[k].buf.uid == s.value.uid
+          for k in range(max(0, i - 2), i)
+        )
+        self.skipped_gc_inits[s.var.uid] = (s, needs_incref)
         return i + 1
       if (ta := self.emitter.target_assign_meta.get(id(s))) is not None:
         target_arr, src_arr = ta
@@ -3228,7 +3344,7 @@ class _DirectFunctionBuilder:
       if isinstance(s.value, ir.Var) and s.value.uid == s.var.uid:
         return i + 1
       if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Null):
-        self.skipped_gc_inits[s.var.uid] = s
+        self.skipped_gc_inits[s.var.uid] = (s, False)
         return i + 1
       if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in self.buf_states:
         src_st = self.buf_states[s.value.uid]

@@ -190,6 +190,19 @@ def test_pairwise_fold_batched_1nn_and_welford(backend):
   for fn in (_batched_1nn, _batched_welford):
     lowered = fn.trace_passes(x3, y3, _backend="c")
     roots = {res.buf.uid for res in lowered.results if isinstance(res, ir.ArrayResult)}
+    # Chase branch-merge buffer pointer assignments (`out_phi = branch_out`) into roots.
+    changed_r = True
+    while changed_r:
+      changed_r = False
+      for st_r in ir.walk_stmts(lowered.body):
+        if (
+          isinstance(st_r, ir.Assign)
+          and isinstance(st_r.value, ir.Var)
+          and st_r.var.uid in roots
+          and st_r.value.uid not in roots
+        ):
+          roots.add(st_r.value.uid)
+          changed_r = True
     scratch = [s.count for s in ir.walk_stmts(lowered.body) if isinstance(s, ir.Alloc) and s.var.uid not in roots]
     assert scratch and all(isinstance(n, ir.Const) and 0 < n.value <= ROWS * COLUMNS for n in scratch)
     assert "Pairwise map and ordered tile-summary fold" in dsl.show_rewrite(fn, x3, y3, backend="c").laws_triggered

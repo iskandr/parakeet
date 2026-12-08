@@ -232,7 +232,11 @@ def clone_ssa_stmt(
     nv = _fresh_val(s.result, vm, sm, suffix)
     val = subst_ssa_expr(s.value, vm, sm)
     sm[s.result.uid] = nv
-    return ssa.Const(nv, val, ir_var=None)
+    new_ir_var = None
+    if s.ir_var is not None:
+      new_ir_var = ir.Var(f"{s.ir_var.name}{suffix}", s.ir_var.type)
+      vm[s.ir_var.uid] = new_ir_var
+    return ssa.Const(nv, val, ir_var=new_ir_var)
 
   if isinstance(s, ssa.Map):
     new_shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
@@ -613,9 +617,18 @@ def clone_ssa_stmt(
     inner_vm, inner_sm = dict(vm), dict(sm)
     new_body = clone_ssa_block(s.body, inner_vm, inner_sm, suffix=suffix)
     new_yields = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.yields)
-    new_results = tuple(_fresh_val(r, vm, sm, suffix) for r in s.results)
-    for old_r, new_r in zip(s.results, new_results):
-      sm[old_r.uid] = new_r
+    new_res_list: list[ssa.Val | None] = [None] * len(s.results)
+    for idx_r, r in enumerate(s.results):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.results):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list[idx_r] = nr
+        sm[r.uid] = nr
+    new_results = tuple(nr for nr in new_res_list if nr is not None)
     return ssa.Checkpoint(body=new_body, results=new_results, yields=new_yields)
 
   if isinstance(s, ssa.CustomAD):
@@ -624,12 +637,32 @@ def clone_ssa_stmt(
     new_body = clone_ssa_block(s.primal_body, inner_vm, inner_sm, suffix=suffix)
     new_py = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.primal_yields)
     new_ry = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.residual_yields)
-    new_outs = tuple(_fresh_val(r, vm, sm, suffix) for r in s.outputs)
-    new_res = tuple(_fresh_val(r, vm, sm, suffix) for r in s.residuals)
-    for old_r, new_r in zip(s.outputs, new_outs):
-      sm[old_r.uid] = new_r
-    for old_r, new_r in zip(s.residuals, new_res):
-      sm[old_r.uid] = new_r
+    # Clone scalar outputs/residuals first so tensor output shapes referencing exported dim scalars
+    # resolve to the freshly cloned SSA dim values.
+    new_outs_list: list[ssa.Val | None] = [None] * len(s.outputs)
+    new_res_list_c: list[ssa.Val | None] = [None] * len(s.residuals)
+    for idx_r, r in enumerate(s.outputs):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_outs_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.residuals):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list_c[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.outputs):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_outs_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.residuals):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list_c[idx_r] = nr
+        sm[r.uid] = nr
+    new_outs = tuple(nr for nr in new_outs_list if nr is not None)
+    new_res = tuple(nr for nr in new_res_list_c if nr is not None)
     return ssa.CustomAD(
       name=s.name,
       inputs=new_inputs,
@@ -836,6 +869,54 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
       s.loc,
       None if s.where is None else se(s.where),
       schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexTile):
+    from dataclasses import replace as _dc_replace
+
+    def _subst_stage(st: ir.TileStage) -> ir.TileStage:
+      return ir.TileStage(
+        sv(st.buf),
+        tuple(se(d) for d in st.shape),
+        st.index,
+        [_subst_legacy_ir_stmt(sub, vm, sm) for sub in st.body],
+        se(st.value),
+        st.scope,
+      )
+
+    new_stages = [_subst_stage(st) for st in s.stages]
+    mt = s.monoidal_tile
+    if mt is not None:
+      mt = ir.MonoidalTilePlan(
+        kind=mt.kind,
+        elt=mt.elt,
+        batch_shape=tuple(se(d) for d in mt.batch_shape),
+        batch_index=mt.batch_index,
+        m_dim=se(mt.m_dim),
+        n_dim=se(mt.n_dim),
+        k_dim=se(mt.k_dim),
+        d_dim=None if mt.d_dim is None else se(mt.d_dim),
+        stages={k: _subst_stage(st) for k, st in mt.stages.items()},
+        score_op=mt.score_op,
+        score_scale=None if mt.score_scale is None else se(mt.score_scale),
+        mask_cond=None if mt.mask_cond is None else se(mt.mask_cond),
+        mask_index_vars=mt.mask_index_vars,
+        mask_buf=None if mt.mask_buf is None else sv(mt.mask_buf),
+        mask_index=None if mt.mask_index is None else se(mt.mask_index),
+        mask_fill=None if mt.mask_fill is None else se(mt.mask_fill),
+        tile_false_guard=None if mt.tile_false_guard is None else se(mt.tile_false_guard),
+        tile_true_guard=None if mt.tile_true_guard is None else se(mt.tile_true_guard),
+        tile_origin_vars=mt.tile_origin_vars,
+        out_bufs={k: sv(v) for k, v in mt.out_bufs.items()},
+        aux_exprs={k: se(v) for k, v in mt.aux_exprs.items()},
+        split_k=mt.split_k,
+      )
+    return _dc_replace(
+      s,
+      shape=tuple(se(d) for d in s.shape),
+      tile_shape=tuple(None if ts is None else se(ts) for ts in s.tile_shape),
+      stages=new_stages,
+      body=[_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      monoidal_tile=mt,
     )
   if isinstance(s, ir.Release):
     return ir.Release(sv(s.var))
@@ -1202,13 +1283,14 @@ def is_expanding_map(
       return False
 
   # If concrete sample dimensions are known, verify output strictly exceeds total input elements
+  # (every input has non-negative numel, so even a partial known sum >= output proves non-expansion).
   if samples:
     t_snum = _sample_numel(t_shape)
     if t_snum is not None:
       p_snums = [_sample_numel(p.ty.shape) for p in inputs if isinstance(p.ty, TensorType)]
-      if p_snums and all(n is not None for n in p_snums):
-        if t_snum <= sum(n for n in p_snums if n is not None):
-          return False
+      known_p_snums = [n for n in p_snums if n is not None]
+      if known_p_snums and t_snum <= sum(known_p_snums):
+        return False
 
   return True
 

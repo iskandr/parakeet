@@ -1916,6 +1916,7 @@ def _try_hoist_homomorphism_from_reduce(
   *,
   fast_math: bool,
   legacy_var_uids: set[int],
+  in_map: bool = False,
 ) -> tuple[ssa.Reduce, ssa.Const] | None:
   """Hoist a proven distributive loop-invariant factor or scalar homomorphism out of ``red``.
 
@@ -1976,7 +1977,9 @@ def _try_hoist_homomorphism_from_reduce(
       x_var = ir.Var("hom_x", arg.type.strong)
       f_tmpl = ir.Prim(val_expr.op, (x_var,), elt)
       # Try same monoid first (e.g. -sum(x) == sum(-x)), then exact duals / fast_math homomorphisms
-      if arg.type.strong is elt.strong:
+      # Inside a Map body, avoid hoisting zero-cost unary `neg` out of `add` so fused
+      # pairwise/monoid VJP patterns remain intact.
+      if arg.type.strong is elt.strong and not (in_map and val_expr.op == "neg" and fold.op == "add"):
         candidates.append((f_tmpl, x_var, arg, fold, {}))
       if val_expr.op in ("exp", "exp2") and fast_math:
         candidates.append((f_tmpl, x_var, arg, _make_prim_fold("add", arg.type.strong), {}))
@@ -2073,15 +2076,17 @@ def _hoist_homomorphisms_in_block(
   *,
   fast_math: bool,
   legacy_var_uids: set[int],
+  in_map: bool = False,
 ) -> bool:
   changed = False
   out: list[ssa.Stmt] = []
   for s in block:
+    child_in_map = in_map or isinstance(s, ssa.Map)
     for sub in ssa_sub_blocks(s):
-      if _hoist_homomorphisms_in_block(sub, fast_math=fast_math, legacy_var_uids=legacy_var_uids):
+      if _hoist_homomorphisms_in_block(sub, fast_math=fast_math, legacy_var_uids=legacy_var_uids, in_map=child_in_map):
         changed = True
     if isinstance(s, ssa.Reduce):
-      res = _try_hoist_homomorphism_from_reduce(s, fast_math=fast_math, legacy_var_uids=legacy_var_uids)
+      res = _try_hoist_homomorphism_from_reduce(s, fast_math=fast_math, legacy_var_uids=legacy_var_uids, in_map=in_map)
       if res is not None:
         new_red, post_const = res
         out.append(new_red)

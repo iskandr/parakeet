@@ -1292,6 +1292,7 @@ class _Bufferizer:
                 _, slot_v, cb_v, nb_v = by_dest[uid]
                 if (
                   slot_v.uid not in self.allocated_buf_uids
+                  or slot_v.uid in self._param_buf_uids
                   or slot_v.uid in loop_owned_uids
                   or slot_v.type != nb_v.buf_var.type
                   or not _expr_eq(cb_v.offset, nb_v.offset)
@@ -1322,6 +1323,39 @@ class _Bufferizer:
     if not remaining:
       return
 
+    # O(1) zero-copy ownership transfer for host carries receiving a uniquely-used
+    # loop-allocated buffer (e.g. `for _ in range(n): a = a * 0.5 + 1.0`).
+    moved_dest_uids: set[int] = set()
+    if self._is_host_scope(loop_scope):
+      loop_owned_uids = {v.uid for v in loop_scope.owned}
+      src_counts: dict[int, int] = {}
+      dest_set = {u[1].uid for u in remaining}
+      for _, _, _, nb in remaining:
+        src_counts[nb.buf_var.uid] = src_counts.get(nb.buf_var.uid, 0) + 1
+      for _c, slot_var, cb, nb in remaining:
+        if (
+          slot_var.uid in self.allocated_buf_uids
+          and slot_var.uid not in self._param_buf_uids
+          and slot_var.uid not in loop_owned_uids
+          and nb.buf_var.uid in loop_owned_uids
+          and nb.buf_var.uid not in dest_set
+          and src_counts.get(nb.buf_var.uid, 0) == 1
+          and nb.buf_var.type == slot_var.type
+          and len(nb.strides) == len(cb.strides)
+          and all(_expr_eq(a, b) for a, b in zip(nb.strides, cb.strides))
+          and (_expr_eq(nb.offset, cb.offset) or isinstance(cb.offset, ir.Var))
+        ):
+          body.append(ir.Release(slot_var))
+          body.append(ir.Assign(slot_var, nb.buf_var))
+          body.append(ir.Assign(nb.buf_var, ir.Null(nb.buf_var.type)))
+          if isinstance(cb.offset, ir.Var) and not _expr_eq(cb.offset, nb.offset):
+            body.append(ir.Assign(cb.offset, nb.offset))
+          moved_dest_uids.add(slot_var.uid)
+
+    remaining = [u for u in remaining if u[1].uid not in moved_dest_uids]
+    if not remaining:
+      return
+
     # For remaining tensor updates, snapshot any source whose buffer is written by an earlier update
     dest_uids_written: set[int] = set()
     conflict_src_uids: set[int] = set()
@@ -1341,9 +1375,20 @@ class _Bufferizer:
           self._emit_copy_tensor(nb, snap_buf, ops.ZERO, snap_strides, loop_scope, body)
           snapshots[nb.buf_var.uid] = _BufferBinding(snap_buf, ops.ZERO, nb.shape, snap_strides, writable=False)
 
-    for _, slot_var, cb, nb in remaining:
+    for c, slot_var, cb, nb in remaining:
       src_b = snapshots.get(nb.buf_var.uid, nb)
-      self._emit_copy_tensor(src_b, slot_var, cb.offset, cb.strides, loop_scope, body)
+      if not cb.writable:
+        # Read-only refcounted carry: never mutate potentially aliased slot_var in place
+        fresh_strides = _row_major_strides(cb.shape)
+        fresh_buf = self._alloc_buf_var(c.result, suffix="_lcn")
+        body.append(ir.Alloc(fresh_buf, _flat_size(cb.shape), zero=False))
+        self._emit_copy_tensor(src_b, fresh_buf, ops.ZERO, fresh_strides, loop_scope, body)
+        body.append(ir.Release(slot_var))
+        body.append(ir.Assign(slot_var, fresh_buf))
+        if isinstance(cb.offset, ir.Var) and not _is_const(cb.offset, 0):
+          body.append(ir.Assign(cb.offset, ops.ZERO))
+      else:
+        self._emit_copy_tensor(src_b, slot_var, cb.offset, cb.strides, loop_scope, body)
 
   def _lower_block(
     self,
@@ -1755,6 +1800,50 @@ class _Bufferizer:
             skip_next = True
             continue
 
+        # Elide pure identity-copy `r = ssa.Map(shape, idxs, body=[], yields=(TensorGet(src, idxs),))`
+        # (e.g. shape-unification casts at the end of a ForRange carry body) by aliasing `src_b`
+        # directly for compiler-allocated intermediate buffers.
+        if (
+          len(s.results) == 1
+          and not s.ordered
+          and not s.body
+          and len(s.yields) == 1
+          and isinstance(s.yields[0], TensorGet)
+          and len(s.yields[0].coords) == len(s.indices)
+          and all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(s.yields[0].coords, s.indices))
+        ):
+          tg = s.yields[0]
+          src_b = self.tensor_bindings.get(tg.tensor.uid)
+          r0 = s.results[0]
+          if (
+            src_b is not None
+            and src_b.buf_var.uid not in self._param_buf_uids
+            and isinstance(r0.ty, TensorType)
+            and src_b.buf_var.type.elt.strong is r0.ty.dtype.strong
+            and len(src_b.shape) == len(s.shape)
+          ):
+            sole_transfer = (
+              cur_last_use is not None and stmt_idx is not None and cur_last_use.get(tg.tensor.uid, -1) <= stmt_idx
+            )
+            if not sole_transfer and src_b.writable:
+              self.tensor_bindings[tg.tensor.uid] = _BufferBinding(
+                src_b.buf_var, src_b.offset, src_b.shape, src_b.strides, writable=False
+              )
+            new_shape = tuple(self._lower_expr(d) for d in s.shape)
+            src_rm = _row_major_strides(src_b.shape)
+            src_contig = len(src_b.strides) == len(src_rm) and all(
+              _expr_eq(a, b) for a, b in zip(src_b.strides, src_rm)
+            )
+            new_strides = _row_major_strides(new_shape) if src_contig else src_b.strides
+            self.tensor_bindings[r0.uid] = _BufferBinding(
+              buf_var=src_b.buf_var,
+              offset=src_b.offset,
+              shape=new_shape,
+              strides=new_strides,
+              writable=src_b.writable if sole_transfer else False,
+            )
+            continue
+
         shape = tuple(self._lower_expr(d) for d in s.shape)
         strides = _row_major_strides(shape)
         out_bufs: list[ir.Var] = []
@@ -1948,6 +2037,17 @@ class _Bufferizer:
         f_scope = s.scope if s.scope is not None else ir.Scope("loop", parent=scope)
         carry_slots: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding | None]] = []
         stolen_buf_uids: set[int] = set()
+        host_for = self._is_host_scope(f_scope)
+        mutated_iter_uids: set[int] = set()
+        if host_for and any(c.iter_arg.is_tensor for c in s.carries):
+          for sub_m in walk_ssa_stmts(s.body):
+            if isinstance(sub_m, (SetItem, SetSlice)):
+              mutated_iter_uids.add(sub_m.base.uid)
+            elif isinstance(sub_m, ssa.Scatter):
+              if isinstance(sub_m.init_tensor, tuple):
+                mutated_iter_uids.update(t.uid for t in sub_m.init_tensor)
+              else:
+                mutated_iter_uids.add(sub_m.init_tensor.uid)
         for c in s.carries:
           if c.iter_arg.is_tensor:
             assert isinstance(c.iter_arg.ty, TensorType) and isinstance(c.init, ssa.Val)
@@ -1961,10 +2061,29 @@ class _Bufferizer:
               and stmt_idx is not None
               and (cur_last_use.get(c.init.uid, -1) <= stmt_idx)
             )
+            can_refcount_init = (
+              not can_steal
+              and host_for
+              and c.iter_arg.uid not in mutated_iter_uids
+              and len(init_b.strides) == len(strides)
+              and all(_expr_eq(a, b) for a, b in zip(init_b.strides, strides))
+            )
             if can_steal:
               stolen_buf_uids.add(init_b.buf_var.uid)
               cbuf = init_b.buf_var
               cb = _BufferBinding(cbuf, init_b.offset, shape, init_b.strides, writable=True)
+            elif can_refcount_init:
+              cbuf = self._alloc_buf_var(c.result, suffix="_lc")
+              out.append(ir.Assign(cbuf, init_b.buf_var))
+              out.append(ir.Incref(cbuf))
+              self._own_buf(scope, cbuf)
+              if _is_const(init_b.offset, 0):
+                cb_off: ir.Expr = ops.ZERO
+              else:
+                cb_off_v = ir.Var(f"{c.result.name}_lcoff", Int64)
+                out.append(ir.Assign(cb_off_v, init_b.offset))
+                cb_off = cb_off_v
+              cb = _BufferBinding(cbuf, cb_off, shape, strides, writable=False)
             else:
               cbuf = self._alloc_buf_var(c.result, suffix="_lc")
               out.append(ir.Alloc(cbuf, _flat_size(shape), zero=False))
@@ -2131,7 +2250,12 @@ class _Bufferizer:
 
       elif isinstance(s, ssa.CustomAD):
         out.extend(self._lower_block(s.primal_body, scope, top_level=False))
-        for r, y in zip((*s.outputs, *s.residuals), (*s.primal_yields, *s.residual_yields)):
+        pairs_cad = list(zip((*s.outputs, *s.residuals), (*s.primal_yields, *s.residual_yields)))
+        for r, y in pairs_cad:
+          if not r.is_tensor:
+            sv = self._scalar_var(r)
+            out.append(ir.Assign(sv, _cast_if_needed(self._lower_expr(y), r.dtype)))
+        for r, y in pairs_cad:
           if r.is_tensor:
             assert isinstance(y, ssa.Val) and isinstance(r.ty, TensorType)
             y_bb = self.tensor_bindings[y.uid]
@@ -2139,9 +2263,6 @@ class _Bufferizer:
             self.tensor_bindings[r.uid] = _BufferBinding(
               y_bb.buf_var, y_bb.offset, r_shape, _row_major_strides(r_shape), writable=False
             )
-          else:
-            sv = self._scalar_var(r)
-            out.append(ir.Assign(sv, _cast_if_needed(self._lower_expr(y), r.dtype)))
 
       elif isinstance(s, ssa.CallSub):
         args = tuple(self._lower_expr(a) for a in s.args)

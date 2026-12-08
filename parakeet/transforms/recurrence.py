@@ -56,18 +56,34 @@ def _interchange(loop, preceding, live_after):
   # strided input view is rebound to a newly allocated contiguous array.
   maps = [s for s in loop.body if isinstance(s, ir.IndexMap)]
   _require(maps and all(not m.ordered and len(m.shape) == 1 and not m.scope.owned for m in maps))
-  cut = next((i for i, s in enumerate(loop.body) if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType)), None)
-  _require(cut is not None)
+  prec_defs = {v.uid for stmt in preceding for v in ir.stmt_defs(stmt)}
+  last_map = max(i for i, s in enumerate(loop.body) if isinstance(s, ir.IndexMap))
+  cut = next(
+    (
+      i
+      for i in range(last_map + 1, len(loop.body))
+      if isinstance(loop.body[i], (ir.Release, ir.Incref, ir.ReleaseScope))
+      or (
+        isinstance(loop.body[i], ir.Assign)
+        and (isinstance(loop.body[i].var.type, BufType) or loop.body[i].var.uid in prec_defs)
+      )
+    ),
+    last_map + 1,
+  )
   setup, finish = loop.body[:cut], loop.body[cut:]
   fresh = {s.var.uid: s for s in setup if isinstance(s, ir.Alloc)}
   _require(all(isinstance(s, (ir.Assign, ir.Comment, ir.Incref, ir.Release, ir.ReleaseScope)) for s in finish))
   pointers = {}
   metadata = []
+  nulled_fresh: set[int] = set()
   for s in finish:
     if isinstance(s, ir.Assign):
       if isinstance(s.var.type, BufType):
-        _require(isinstance(s.value, ir.Var) and s.value.uid in fresh)
-        pointers[s.var.uid] = s.value
+        if isinstance(s.value, ir.Null) and s.var.uid in fresh:
+          nulled_fresh.add(s.var.uid)
+        else:
+          _require(isinstance(s.value, ir.Var) and s.value.uid in fresh)
+          pointers[s.var.uid] = s.value
       else:
         _require(s.var.type.kind in "iu")
         metadata.append(s)
@@ -78,7 +94,7 @@ def _interchange(loop, preceding, live_after):
     if isinstance(s, ir.Incref):
       _require(isinstance(s.buf, ir.Var) and s.buf.uid in fresh)
     if isinstance(s, ir.Release):
-      _require(s.var.uid in pointers)
+      _require(s.var.uid in pointers or s.var.uid in nulled_fresh)
     if isinstance(s, ir.ReleaseScope):
       _require(s.scope is loop.scope)
   meta_uids = {s.var.uid for s in metadata}
@@ -105,6 +121,8 @@ def _interchange(loop, preceding, live_after):
     clobbered.update(v.uid for node in ir.walk_stmts([stmt]) for v in ir.stmt_defs(node))
   _require(scalar_input.keys() == meta_uids)
   facts = IndexFacts()
+  for stmt in preceding:
+    facts.record_stmt(stmt)
 
   def evaluate(bindings, domain=None, singleton=None):
     state = _Scalars(bindings, facts, domain, singleton)
@@ -196,7 +214,7 @@ def _interchange(loop, preceding, live_after):
 
   result_bufs = {buf.uid: buf for buf in pointers.values()}
   _require(regs and result_bufs.keys() <= temps.keys())
-  _require(not any(isinstance(s, ir.Release) and s.var.uid in regs for s in finish))
+  _require(not any(isinstance(s, ir.Release) and s.var.uid in regs and s.var.uid not in pointers for s in finish))
   for uid, reg in regs.items():
     steps.append(ir.Assign(reg, temps[pointers[uid].uid]))
   # All stored outputs must retain their last value across the scalar loop.

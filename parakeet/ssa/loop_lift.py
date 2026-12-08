@@ -284,6 +284,8 @@ def _try_lift_doall(
     return None
   if _has_impure_or_control(loop.body):
     return None
+  if any(isinstance(st, ssa.LiteralTensor) for st in walk_ssa_stmts(loop.body)):
+    return None
 
   iv = loop.var
   iter_to_carry = {c.iter_arg.uid: c for c in loop.carries}
@@ -556,6 +558,8 @@ def _try_lift_reduction(
   if not all(c.iter_arg.is_scalar for c in loop.carries):
     return None
   if _has_impure_or_control(loop.body):
+    return None
+  if any(isinstance(st, ssa.LiteralTensor) for st in walk_ssa_stmts(loop.body)):
     return None
 
   iv = loop.var
@@ -1041,11 +1045,15 @@ def _try_lift_1d_recur(
   loop: ssa.ForRange,
   const_defs: dict[int, ir.Expr],
   use_counts: dict[int, int],
+  *,
+  for_ad: bool = False,
 ) -> list[ssa.Stmt] | None:
   """Lift a canonical 1-D prefix recurrence loop into ``ssa.Recur(offsets=((-1,),))``."""
   if not loop.carries or not _is_const_int(loop.step, 1):
     return None
   if _has_impure_or_control(loop.body):
+    return None
+  if any(isinstance(st, ssa.LiteralTensor) for st in walk_ssa_stmts(loop.body)):
     return None
   iv = loop.var
 
@@ -1088,6 +1096,67 @@ def _try_lift_1d_recur(
               sc.next_val,
               {tc.iter_arg.uid},  # type: ignore[arg-type]
             ):
+              # Outside AD, leave associative single-input scans (e.g. logaddexp/bitxor) and
+              # multi-input affine/tropical scans (e.g. max(a[i] + s, b[i])) as ForRange so
+              # tile_scan can parallelize them across chunks (`ts_chS` / `ts_chA`).
+              if not for_ad:
+                # Count distinct loop-varying TensorGets (e.g. a[i], b[i]) in the step
+                lv_tgets: list[TensorGet] = []
+                for sub_e in (sc.next_val, *(ex for st_s in step_stmts for ex in ssa_stmt_reads(st_s))):
+                  if isinstance(sub_e, ir.Expr):
+                    for nd in walk_ssa_expr(sub_e):
+                      if isinstance(nd, TensorGet) and any(
+                        isinstance(cv, ir.Var) and cv.uid == iv.uid for c_e in nd.coords for cv in walk_ssa_expr(c_e)
+                      ):
+                        if not any(
+                          tg.tensor.uid == nd.tensor.uid
+                          and len(tg.coords) == len(nd.coords)
+                          and all(_same_expr(a_c, b_c) for a_c, b_c in zip(tg.coords, nd.coords))
+                          for tg in lv_tgets
+                        ):
+                          lv_tgets.append(nd)
+                if len(lv_tgets) >= 2:
+                  return None
+                probe = ssa.ForRange(loop.var, loop.start, loop.stop, loop.step, (sc,), step_stmts)
+                if _try_lift_reduction(probe) is not None:
+                  return None
+                # Also check associativity when the single loop-varying TensorGet is referenced
+                # multiple times (e.g. logaddexp(s, x[i]) expands x[i] in multiple sub-exprs).
+                if len(lv_tgets) == 1:
+                  a_v = ir.Var("_sa", sc.iter_arg.dtype)
+                  b_v = ir.Var("_sb", lv_tgets[0].type.strong)
+                  elem_uids = {
+                    st_s.result.uid
+                    for st_s in step_stmts
+                    if isinstance(st_s, ssa.Const)
+                    and isinstance(st_s.value, TensorGet)
+                    and st_s.value.tensor.uid == lv_tgets[0].tensor.uid
+                    and len(st_s.value.coords) == len(lv_tgets[0].coords)
+                    and all(_same_expr(a_c, b_c) for a_c, b_c in zip(st_s.value.coords, lv_tgets[0].coords))
+                  }
+                  sm_chk: dict[int, ir.Expr] = {sc.iter_arg.uid: a_v, **{u: b_v for u in elem_uids}}
+                  c_ir: list[ir.Stmt] = []
+                  c_ok = True
+                  for st_s in step_stmts:
+                    if isinstance(st_s, ssa.Const):
+                      if st_s.result.uid in elem_uids:
+                        continue
+                      val_c = subst_ssa_expr(st_s.value, {}, sm_chk)
+                      if any(isinstance(n_c, (TensorGet, ssa.Val)) for n_c in walk_ssa_expr(val_c)):
+                        c_ok = False
+                        break
+                      lv_c = ir.Var(st_s.result.name, st_s.result.dtype)
+                      sm_chk[st_s.result.uid] = lv_c
+                      c_ir.append(ir.Assign(lv_c, val_c))
+                    else:
+                      c_ok = False
+                      break
+                  if c_ok and isinstance(sc.next_val, ir.Expr):
+                    comb_e = subst_ssa_expr(sc.next_val, {}, sm_chk)
+                    if not any(isinstance(n_c, (TensorGet, ssa.Val)) for n_c in walk_ssa_expr(comb_e)):
+                      laws_chk = analyze_combiner_ir(c_ir, [a_v], [b_v], [comb_e])
+                      if laws_chk and laws_chk[0].associative:
+                        return None
               ft = ty.dtype
               pred_var = ir.Var(f"{sc.iter_arg.name}_prev", ft)
               sm_prev: dict[int, ir.Expr] = {sc.iter_arg.uid: pred_var}
@@ -1261,6 +1330,8 @@ def _try_lift_nd_stencil(
   following_stmts: list[ssa.Stmt],
   fn_results: list,
   corner_replacements: dict[int, ssa.Val],
+  *,
+  for_ad: bool = False,
 ) -> list[ssa.Stmt] | None:
   """Lift a nested causal stencil ``ForRange`` nest (rank >= 2) into N-D ``ssa.Recur``."""
   if len(outer.carries) != 1 or not outer.carries[0].iter_arg.is_tensor:
@@ -1412,13 +1483,41 @@ def _try_lift_nd_stencil(
             expected_corner.append(c_stop.args[0])
           else:
             expected_corner.append(ops.isub(lp.stop, ops.ONE))
+        post_cdefs = dict(const_defs)
+        for fst in following_stmts:
+          if isinstance(fst, ssa.Const):
+            post_cdefs[fst.result.uid] = fst.value
+
+        def _unwrap_neg_norm(ce: ir.Expr, dim_e: ir.Expr) -> ir.Expr:
+          cur = post_cdefs.get(ce.uid, ce) if isinstance(ce, ssa.Val) else ce
+          if (
+            isinstance(cur, ir.Prim)
+            and cur.op == "select"
+            and len(cur.args) == 3
+            and isinstance(cur.args[0], ir.Prim)
+            and cur.args[0].op == "lt"
+            and len(cur.args[0].args) == 2
+            and _is_const_int(cur.args[0].args[1], 0)
+            and _same_dim(cur.args[0].args[0], cur.args[2], post_cdefs)
+            and isinstance(cur.args[1], ir.Prim)
+            and cur.args[1].op == "add"
+            and len(cur.args[1].args) == 2
+            and _same_dim(cur.args[1].args[0], cur.args[2], post_cdefs)
+            and _same_dim(cur.args[1].args[1], dim_e, post_cdefs)
+          ):
+            return cur.args[2]
+          return cur
+
         for fst in following_stmts:
           if (
             isinstance(fst, ssa.Const)
             and isinstance(fst.value, TensorGet)
             and fst.value.tensor.uid == res_uid
             and len(fst.value.coords) == rank
-            and all(_same_dim(ce, ec, const_defs) for ce, ec in zip(fst.value.coords, expected_corner))
+            and all(
+              _same_dim(_unwrap_neg_norm(ce, lp.stop), ec, post_cdefs)
+              for ce, ec, lp in zip(fst.value.coords, expected_corner, loops)
+            )
           ):
             corner_const_uid = fst.result.uid
             break
@@ -1441,6 +1540,9 @@ def _try_lift_nd_stencil(
             parallel=True,
           ),
         ]
+
+      if not for_ad:
+        return None
 
       recur_t = ssa.Val(f"{outer_c.result.name}_wf", TensorType(ty.dtype, shifted_shape))
       return [
@@ -1595,6 +1697,8 @@ def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
   ):
     return None
   if _has_impure_or_control(loop.body):
+    return None
+  if any(isinstance(st, ssa.LiteralTensor) for st in walk_ssa_stmts(loop.body)):
     return None
 
   iter_to_carry = {c.iter_arg.uid: c for c in loop.carries}
@@ -1751,6 +1855,10 @@ def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
       val_e = ir.Cast(val_e, ty.dtype.strong)
     if isinstance(comb_e.type, ScalarType) and comb_e.type.strong is not ty.dtype.strong:
       comb_e = ir.Cast(comb_e, ty.dtype.strong)
+    # Floating-point select(cond, x, y) has asymmetric IEEE-754 NaN tie-breaking
+    # and is neither associative nor commutative when NaN is present (A12).
+    if ty.dtype.kind == "f" and any(isinstance(n, ir.Prim) and n.op == "select" for n in walk_ssa_expr(comb_e)):
+      return None
     laws = analyze_combiner_ir([], [a_var], [b_var], [comb_e])
     if not laws:
       return None
@@ -1808,7 +1916,7 @@ def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
 # ---------------------------------------------------------------------------
 
 
-def lift_ssa_loops(fn: ssa.Function) -> bool:
+def lift_ssa_loops(fn: ssa.Function, *, for_ad: bool = False) -> bool:
   """Lift canonical ``ssa.ForRange`` loops inside ``fn`` into 5-op SSA ops in place.
 
   Returns ``True`` if any loop was lifted.
@@ -1838,7 +1946,7 @@ def lift_ssa_loops(fn: ssa.Function) -> bool:
       if isinstance(st, ssa.ForRange):
         # First check multi-level N-D causal stencil before altering inner loop!
         lifted = _try_lift_nd_stencil(
-          st, const_defs, lit_inits, use_counts, block[idx_b + 1 :], fn.results, corner_replacements
+          st, const_defs, lit_inits, use_counts, block[idx_b + 1 :], fn.results, corner_replacements, for_ad=for_ad
         )
         if lifted is not None:
           changed = True
@@ -1850,7 +1958,7 @@ def lift_ssa_loops(fn: ssa.Function) -> bool:
         lifted = (
           _try_lift_doall(st, const_defs)
           or _try_lift_reduction(st, out)
-          or _try_lift_1d_recur(st, const_defs, use_counts)
+          or _try_lift_1d_recur(st, const_defs, use_counts, for_ad=for_ad)
           or _try_lift_scatter(st)
         )
         if lifted is not None:
