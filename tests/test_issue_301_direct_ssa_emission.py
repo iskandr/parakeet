@@ -616,3 +616,30 @@ def test_direct_ssa_simultaneous_loop_carry_swaps():
 
   _, (fa, fb) = _assert_direct(scalar_swap_fib, 12)
   assert (int(fa), int(fb)) == (144, 233)
+
+
+def test_lifted_primitive_scalar_reduction_normalizes_for_simd_pragma():
+  """SSA loop lifting normalizes proven primitive binary combiners to combine=[] so
+  lowering.hint() attaches ForRange.reduction for SIMD reduction pragmas."""
+  from parakeet.syntax import ir
+
+  @par.jit
+  def multi_acc_dot(x, y):
+    n = len(x)
+    sx = np.float32(0.0)
+    sy = np.float32(0.0)
+    for i in range(n):
+      d = x[i] - y[i]
+      sx += d * d
+      sy += x[i] * y[i]
+    return sx, sy
+
+  rng = np.random.default_rng(7)
+  x = rng.standard_normal(128).astype(np.float32)
+  y = rng.standard_normal(128).astype(np.float32)
+  art = par.specialize(multi_acc_dot, (x, y), backend="c")
+  reds = [s.reduction for s in ir.walk_stmts(art.function.body) if isinstance(s, ir.ForRange) and s.reduction]
+  assert len(reds) == 1 and reds[0][0] == "add" and len(reds[0][1]) == 2
+  got_x, got_y = multi_acc_dot(x, y, _backend="c")
+  np.testing.assert_allclose(got_x, np.sum((x - y) ** 2), rtol=1e-5)
+  np.testing.assert_allclose(got_y, np.sum(x * y), rtol=1e-5)

@@ -667,6 +667,12 @@ def _try_lift_reduction(
     if not laws or not laws[0].associative:
       return None
     canon_op = laws[0].canonical_op if laws[0].canonical_op in ops.ASSOCIATIVE else "structured"
+    if laws[0].proof_method == "primitive" and canon_op in ops.ASSOCIATIVE:
+      # Normalize proven primitive binary combiners to empty combine=[] so
+      # lowering.hint() emits SIMD reduction pragmas and downstream passes
+      # match standard primitive folds without chasing SSA copy chains.
+      comb_ir = []
+      combined_ir = ir.Prim(canon_op, (a_var, b_var), ty)
     init_e = c.init
     if isinstance(init_e, ir.Expr) and isinstance(init_e.type, ScalarType) and init_e.type.strong is not ty.strong:
       init_e = ir.Cast(init_e, ty.strong)
