@@ -340,6 +340,7 @@ def _extract_setslice_spec(
 @dataclass(slots=True)
 class _InlineADRecord:
   start_stmt_id: int
+  start_stmt: ir.Stmt
   n_stmts: int
   ad_ssa_fn: ssa.Function
   param_actuals: list[Any]
@@ -372,9 +373,40 @@ class DirectSSAEmitter:
     self.scatter_meta: dict[int, tuple[tuple[ArrayVal, ...], tuple[ir.Expr, ...]]] = {}
     self.target_assign_meta: dict[int, tuple[ArrayVal, ArrayVal]] = {}
     self.inline_ad: dict[int, _InlineADRecord] = {}
+    self._pinned_nodes: list[object] = []
     self.bailout_hint: str | None = None
 
+  def snapshot(self) -> tuple[Any, ...]:
+    """Capture mutable metadata state so ``Elaborator.trial()`` can roll it back cleanly."""
+    return (
+      dict(self.alloc_meta),
+      dict(self.array_meta),
+      dict(self.load_meta),
+      dict(self.store_meta),
+      dict(self.scatter_meta),
+      dict(self.target_assign_meta),
+      dict(self.inline_ad),
+      len(self._pinned_nodes),
+      self.bailout_hint,
+    )
+
+  def restore(self, snap: tuple[Any, ...]) -> None:
+    """Restore metadata state captured by :meth:`snapshot`."""
+    (
+      self.alloc_meta,
+      self.array_meta,
+      self.load_meta,
+      self.store_meta,
+      self.scatter_meta,
+      self.target_assign_meta,
+      self.inline_ad,
+      pinned_len,
+      self.bailout_hint,
+    ) = snap
+    del self._pinned_nodes[pinned_len:]
+
   def record_target_assign(self, stmt: ir.Assign, target: ArrayVal, src: ArrayVal) -> None:
+    self._pinned_nodes.append(stmt)
     self.target_assign_meta[id(stmt)] = (target, src)
 
   def record_array(self, arr: ArrayVal) -> None:
@@ -392,9 +424,11 @@ class DirectSSAEmitter:
     *,
     flat: bool = False,
   ) -> None:
+    self._pinned_nodes.append(load)
     self.load_meta[id(load)] = (arr, tuple(coords), flat)
 
   def record_store(self, store: ir.Store, arr: ArrayVal, coords: tuple[ir.Expr, ...]) -> None:
+    self._pinned_nodes.append(store)
     self.store_meta[id(store)] = (arr, tuple(coords))
 
   def record_scatter(
@@ -403,6 +437,7 @@ class DirectSSAEmitter:
     dest_arrays: tuple[ArrayVal, ...],
     dest_coords: tuple[ir.Expr, ...],
   ) -> None:
+    self._pinned_nodes.append(stmt)
     self.scatter_meta[id(stmt)] = (tuple(dest_arrays), tuple(dest_coords))
 
   def record_ad_inline(
@@ -413,8 +448,10 @@ class DirectSSAEmitter:
     param_actuals: list[Any],
     out_vals: list[Any],
   ) -> None:
+    self._pinned_nodes.append(start_stmt)
     self.inline_ad[id(start_stmt)] = _InlineADRecord(
       start_stmt_id=id(start_stmt),
+      start_stmt=start_stmt,
       n_stmts=n_stmts,
       ad_ssa_fn=ad_ssa_fn,
       param_actuals=list(param_actuals),
@@ -3093,7 +3130,7 @@ class _DirectFunctionBuilder:
     s = block[i]
 
     # 0. Pre-built inlined AD SSA fragment from frontend_ad._inline_ad_fn
-    if (ad_rec := self.emitter.inline_ad.get(id(s))) is not None:
+    if (ad_rec := self.emitter.inline_ad.get(id(s))) is not None and ad_rec.start_stmt is s:
       self._emit_inline_ad(ad_rec, out, bound=bound)
       return i + ad_rec.n_stmts
 

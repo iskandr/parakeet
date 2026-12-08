@@ -618,6 +618,7 @@ class Elaborator(ArrayMixin):
     write_journal, self._write_journal = self._write_journal, []
     writes = self.writes_unknown
     n_frames = len(self.frames)
+    ssa_snap = self.ssa_emitter.snapshot()
     try:
       with self.in_block(blk):
         yield blk
@@ -632,6 +633,7 @@ class Elaborator(ArrayMixin):
       del self.stores[stores_len:]
       del self.frames[n_frames:]
       self.writes_unknown = writes
+      self.ssa_emitter.restore(ssa_snap)
 
   def capture(self):
     """Snapshot the lexical context so user code can be elaborated later
