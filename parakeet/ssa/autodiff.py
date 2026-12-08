@@ -7633,6 +7633,7 @@ class _VJPBuilder:
     lags = tuple(-sum(a * b for a, b in zip(normal, delta)) for delta in s.offsets)
     max_lag = max(lags)
     const_dims = [_const_int(d) for d in s.shape]
+    span_c: int | None = None
     stride_hint: int | None = None
     if all(c is not None for c in const_dims):
       span_c = sum(abs(w) * max(c - 1, 0) for w, c in zip(normal, const_dims) if c is not None) + 1
@@ -7650,6 +7651,12 @@ class _VJPBuilder:
       self.recur_checkpoints[r.uid] = ckpt_info
 
     remat_sm = self._resolve_stmt_remat(s)
+
+    # Use 2-level O(sqrt(span) * L * W) hyperplane-band checkpointing for scalar-returning
+    # N-D recurrences (rank >= 2) unless statically known to be tiny (span <= 2 * max_lag).
+    if not all(r.is_tensor for r in s.results) and rank >= 2 and (span_c is None or span_c > 2 * max_lag):
+      self._vjp_recur_checkpointed(s, normal, lags, max_lag, live_fields, remat_sm, span_c)
+      return
 
     # Step 1: Ensure primal state grids H[f] of shape s.shape are available!
     if all(r.is_tensor for r in s.results):
@@ -7974,6 +7981,779 @@ class _VJPBuilder:
         self._backprop_local_stmts(reg_cloned, p_local_adj, p_local, p_pb, p_internal)
 
     self._emit_domain_pullback(s.shape, p_idx, p_local, p_pb)
+
+  def _vjp_recur_checkpointed(
+    self,
+    s: ssa.Recur,
+    normal: tuple[int, ...],
+    lags: tuple[int, ...],
+    max_lag: int,
+    live_fields: set[int],
+    remat_sm: dict[int, ir.Expr],
+    span_c: int | None,
+  ) -> None:
+    """2-level ``O(sqrt(span) * max_lag * plane_width)`` hyperplane-band checkpointed VJP
+    for scalar-returning N-D ``ssa.Recur`` (rank >= 2).
+
+    Emits pure 5-op SSA IR without materializing full N-D primal or reverse state grids:
+      - Pass 1: Forward hyperplane sweep over ``p in 0..span`` updating rolling ``fwd_ring``
+        of shape ``(L + 1, *tail_shape)`` and saving the ``L`` boundary hyperplanes preceding
+        each segment into ``ckpt`` of shape ``(n_segs, L, *tail_shape)``.
+      - Pass 2: Reverse segment sweep over ``seg = n_segs - 1 .. 0``:
+        * Sub-pass 2a: Seed ``band[0..L-1]`` from ``ckpt[seg]`` and replay ``p in [p_start, p_end)``
+          into ``band[L + dp]`` of shape ``(seg_len + L, *tail_shape)``.
+        * Sub-pass 2b: Sweep ``p`` backwards from ``p_end - 1`` down to ``p_start``, computing
+          incoming cotangents from ``rev_ring`` of shape ``(L + 1, *tail_shape)``, updating
+          ``rev_ring[p % (L + 1)]``, and immediately accumulating outer tensor, scalar, and
+          boundary cotangents.
+    """
+    rank = len(s.shape)
+    k_fields = len(s.fields)
+    n_offs = len(s.offsets)
+    sorted_live = sorted(live_fields)
+    if not sorted_live:
+      return
+
+    lag_cap = max_lag
+    ring_slots = lag_cap + 1
+    shape_e = tuple(subst_ssa_expr(d, {}, remat_sm) for d in s.shape)
+    band_e = None if s.band is None else subst_ssa_expr(s.band, {}, remat_sm)
+
+    # Hyperplane geometry matching bufferize._lower_recur_hyperplane
+    pivot = min((i for i, h in enumerate(normal) if h), key=lambda i: abs(normal[i]))
+    others = tuple(i for i in range(rank) if i != pivot)
+    tail_shape = tuple(shape_e[i] for i in others)
+    tail_rank = len(others)
+    zeros_tail = (ops.ZERO,) * tail_rank
+    ones_1tail = (ops.ONE,) * (1 + tail_rank)
+    ones_2tail = (ops.ONE,) * (2 + tail_rank)
+
+    def _field_zero(ft: ScalarType) -> ir.Const:
+      return ir.Const(False, Bool) if ft.kind == "b" else _zero_const(ft)
+
+    def _bnd_val_expr(coords_v: tuple[ir.Expr, ...], p_idx_off: int, f_i: int, sm_map: dict[int, ir.Expr]) -> ir.Expr:
+      if s.legacy_edges and p_idx_off == 2 and len(s.init_regions) >= 3:
+        top_e = subst_ssa_expr(s.init_regions[0].values[f_i], {}, sm_map)
+        left_e = subst_ssa_expr(s.init_regions[1].values[f_i], {}, sm_map)
+        cor_e = subst_ssa_expr(s.initial[f_i] if f_i < len(s.initial) else s.init_regions[2].values[f_i], {}, sm_map)
+        ft_i = s.fields[f_i]
+        return ops.select(
+          ops.cmp("gt", coords_v[1], ops.ZERO),
+          _cast_scalar(top_e, ft_i),
+          ops.select(ops.cmp("gt", coords_v[0], ops.ZERO), _cast_scalar(left_e, ft_i), _cast_scalar(cor_e, ft_i)),
+        )
+      return subst_ssa_expr(s.init_regions[p_idx_off].values[f_i], {}, sm_map)
+
+    # Guard entire checkpointed sweep by domain non-emptiness (empty domain already backpropped s.initial)
+    nonempty_e: ir.Expr = ops.cmp("gt", shape_e[0], ops.ZERO)
+    for d in shape_e[1:]:
+      nonempty_e = ops.land(nonempty_e, ops.cmp("gt", d, ops.ZERO))
+
+    # Materialize incoming scalar output cotangents before entering the guarded sweep
+    dout_vals: dict[int, ssa.Val] = {}
+    for f_idx in sorted_live:
+      ft = s.fields[f_idx]
+      dr = self.adj.get(s.results[f_idx].uid)
+      if dr is None:
+        dout_vals[f_idx] = _emit_const(self.bwd_body, _zero_const(ft), f"rc_dout_{f_idx}")
+      elif isinstance(dr, ssa.Val):
+        dout_vals[f_idx] = dr
+      else:
+        dout_vals[f_idx] = _emit_const(self.bwd_body, _cast_scalar(dr, ft), f"rc_dout_{f_idx}")
+
+    live_body: list[ssa.Stmt] = []
+
+    # Compute first_plane, span, seg_len, n_segs inside live_body (all dims >= 1 here)
+    lo_e: ir.Expr = ops.ZERO
+    hi_e: ir.Expr = ops.ZERO
+    for weight, extent in zip(normal, shape_e):
+      contrib = ops.imul(ir.Const(weight, Int64), ops.isub(extent, ops.ONE))
+      if weight < 0:
+        lo_e = ops.iadd(lo_e, contrib)
+      else:
+        hi_e = ops.iadd(hi_e, contrib)
+    first_plane = _emit_const(live_body, lo_e, "rc_p0")
+    span_v = _emit_const(live_body, ops.iadd(ops.isub(hi_e, first_plane), ops.ONE), "rc_span")
+
+    if span_c is not None:
+      seg_len_v = _emit_const(live_body, ir.Const(max(lag_cap, max(1, math.isqrt(span_c))), Int64), "rc_seglen")
+    else:
+      sqrt_sp = ir.Cast(ir.Prim("sqrt", (ir.Cast(span_v, Float64),), Float64), Int64)
+      seg_len_v = _emit_const(live_body, ops.imax(ir.Const(lag_cap, Int64), sqrt_sp), "rc_seglen")
+    n_segs_v = _emit_const(
+      live_body,
+      ops.idiv(ops.iadd(span_v, ops.isub(seg_len_v, ops.ONE)), seg_len_v),
+      "rc_nsegs",
+    )
+
+    def _emit_cell_coords(
+      blk: list[ssa.Stmt],
+      p_expr: ir.Expr,
+      tail_vars: tuple[ir.Var, ...],
+      prefix: str,
+    ) -> tuple[tuple[ir.Expr, ...], ssa.Val, ssa.Val]:
+      num: ir.Expr = ops.iadd(p_expr, first_plane)
+      for k_t, i_ax in enumerate(others):
+        w = normal[i_ax]
+        if w != 0:
+          term = tail_vars[k_t] if w == 1 else ops.imul(ir.Const(w, Int64), tail_vars[k_t])
+          num = ops.isub(num, term)
+      coeff = normal[pivot]
+      if coeff == 1:
+        piv_e = num
+      elif coeff == -1:
+        piv_e = ops.isub(ops.ZERO, num)
+      else:
+        piv_e = ops.idiv(num, ir.Const(coeff, Int64))
+      piv_v = _emit_const(blk, piv_e, f"{prefix}_piv")
+      coords_list: list[ir.Expr] = [ops.ZERO] * rank
+      coords_list[pivot] = piv_v
+      for k_t, i_ax in enumerate(others):
+        coords_list[i_ax] = tail_vars[k_t]
+      coords = tuple(coords_list)
+
+      valid_e: ir.Expr = ops.land(ops.cmp("ge", piv_v, ops.ZERO), ops.cmp("lt", piv_v, shape_e[pivot]))
+      if abs(coeff) != 1:
+        valid_e = ops.land(valid_e, ops.cmp("eq", ops.imul(piv_v, ir.Const(coeff, Int64)), num))
+      if band_e is not None and rank == 2:
+        diff_c = ops.isub(coords[0], coords[1])
+        abs_c = ops.imax(diff_c, ops.isub(ops.ZERO, diff_c))
+        valid_e = ops.land(valid_e, ops.cmp("le", abs_c, band_e))
+      valid_v = _emit_const(blk, valid_e, f"{prefix}_val")
+      return coords, valid_v, piv_v
+
+    def _fwd_nbr_info(
+      coords: tuple[ir.Expr, ...],
+      tail_vars: tuple[ir.Var, ...],
+      k_off: int,
+    ) -> tuple[ir.Expr, tuple[ir.Expr, ...]]:
+      delta = s.offsets[k_off]
+      nbr_coords: list[ir.Expr] = []
+      in_b: ir.Expr = ir.Const(True, Bool)
+      for coord, dim, d_off in zip(coords, shape_e, delta):
+        nc = coord if d_off == 0 else ops.iadd(coord, ir.Const(d_off, Int64))
+        nbr_coords.append(nc)
+        if d_off < 0:
+          in_b = ops.land(in_b, ops.cmp("ge", nc, ops.ZERO))
+        elif d_off > 0:
+          in_b = ops.land(in_b, ops.cmp("lt", nc, dim))
+      if band_e is not None and rank == 2:
+        if s.legacy_edges:
+          if k_off == 0:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(coords[1], ops.isub(coords[0], ops.ONE)), band_e))
+          elif k_off == 1:
+            in_b = ops.land(in_b, ops.cmp("le", ops.isub(coords[0], ops.isub(coords[1], ops.ONE)), band_e))
+        else:
+          diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
+          abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
+          in_b = ops.land(in_b, ops.cmp("le", abs_n, band_e))
+      nbr_tail = tuple(
+        tail_vars[t_i] if delta[i_ax] == 0 else ops.iadd(tail_vars[t_i], ir.Const(delta[i_ax], Int64))
+        for t_i, i_ax in enumerate(others)
+      )
+      return in_b, nbr_tail
+
+    def _rev_nbr_info(
+      coords: tuple[ir.Expr, ...],
+      tail_vars: tuple[ir.Var, ...],
+      k_off: int,
+    ) -> tuple[ir.Expr, tuple[ir.Expr, ...]]:
+      delta = s.offsets[k_off]
+      nbr_coords: list[ir.Expr] = []
+      in_b: ir.Expr = ir.Const(True, Bool)
+      for coord, dim, d_off in zip(coords, shape_e, delta):
+        nc = coord if d_off == 0 else ops.isub(coord, ir.Const(d_off, Int64))
+        nbr_coords.append(nc)
+        if d_off > 0:
+          in_b = ops.land(in_b, ops.cmp("ge", nc, ops.ZERO))
+        elif d_off < 0:
+          in_b = ops.land(in_b, ops.cmp("lt", nc, dim))
+      if band_e is not None and rank == 2:
+        diff_n = ops.isub(nbr_coords[0], nbr_coords[1])
+        abs_n = ops.imax(diff_n, ops.isub(ops.ZERO, diff_n))
+        in_b = ops.land(in_b, ops.cmp("le", abs_n, band_e))
+      nbr_tail = tuple(
+        tail_vars[t_i] if delta[i_ax] == 0 else ops.isub(tail_vars[t_i], ir.Const(delta[i_ax], Int64))
+        for t_i, i_ax in enumerate(others)
+      )
+      return in_b, nbr_tail
+
+    def _emit_fwd_hyperplane_map(
+      out_blk: list[ssa.Stmt],
+      p_expr: ir.Expr,
+      src_tensors: list[ssa.Val],
+      slot_fn,
+      prefix: str,
+    ) -> list[ssa.Val]:
+      """Compute one forward hyperplane ``(1, *tail_shape)`` for all ``K`` fields."""
+      m_idx = (ir.Var(f"{prefix}_z", Int64), *(ir.Var(f"{prefix}_t{k}", Int64) for k in range(tail_rank)))
+      m_tail = m_idx[1:]
+      m_body: list[ssa.Stmt] = []
+      coords, valid_v, _ = _emit_cell_coords(m_body, p_expr, m_tail, prefix)
+
+      then_b: list[ssa.Stmt] = []
+      fwd_preds: list[list[ssa.Val]] = []
+      for k_off, reg in enumerate(s.init_regions):
+        in_b_e, nbr_tail = _fwd_nbr_info(coords, m_tail, k_off)
+        in_b_v = _emit_const(then_b, in_b_e, f"{prefix}_inb{k_off}")
+        src_slot = slot_fn(k_off)
+        load_b: list[ssa.Stmt] = []
+        bnd_sm: dict[int, ir.Expr] = dict(remat_sm)
+        bnd_b = _clone_ssa_block(reg.body, {}, bnd_sm, suffix=f"_{prefix}b{k_off}") if reg.body else []
+        p_phis: list[ssa.Phi] = []
+        p_vals: list[ssa.Val] = []
+        for f_idx in range(k_fields):
+          ft = s.fields[f_idx]
+          pv = ssa.Val(f"{prefix}_fp{k_off}_{f_idx}", ft)
+          tv = _emit_const(load_b, TensorGet(src_tensors[f_idx], (src_slot, *nbr_tail)), f"{prefix}_l{k_off}_{f_idx}")
+          bv = _bnd_val_expr(coords, k_off, f_idx, bnd_sm)
+          ev = _emit_const(bnd_b, _cast_scalar(bv, ft), f"{prefix}_e{k_off}_{f_idx}")
+          p_phis.append(ssa.Phi(pv, tv, ev))
+          p_vals.append(pv)
+        then_b.append(ssa.If(in_b_v, load_b, bnd_b, tuple(p_phis)))
+        fwd_preds.append(p_vals)
+
+      step_vm: dict[int, ir.Expr] = {ov.uid: cv for ov, cv in zip(s.indices, coords)}
+      for k_off in range(n_offs):
+        for f_idx in range(k_fields):
+          step_vm[s.predecessors[k_off][f_idx].uid] = fwd_preds[k_off][f_idx]
+      step_sm: dict[int, ir.Expr] = dict(remat_sm)
+      then_b.extend(_clone_ssa_block(s.step_body, step_vm, step_sm, suffix=f"_{prefix}s"))
+
+      val_phis: list[ssa.Phi] = []
+      yield_vals: list[ssa.Val] = []
+      for f_idx in range(k_fields):
+        ft = s.fields[f_idx]
+        nv_e = _cast_scalar(subst_ssa_expr(s.next_vals[f_idx], step_vm, step_sm), ft)
+        nv_v = _emit_const(then_b, nv_e, f"{prefix}_nv{f_idx}")
+        out_v = ssa.Val(f"{prefix}_out{f_idx}", ft)
+        val_phis.append(ssa.Phi(out_v, nv_v, _field_zero(ft)))
+        yield_vals.append(out_v)
+      m_body.append(ssa.If(valid_v, then_b, [], tuple(val_phis)))
+
+      m_shp = (ops.ONE, *tail_shape)
+      m_res = [ssa.Val(f"{prefix}_pl{f_idx}", TensorType(s.fields[f_idx], m_shp)) for f_idx in range(k_fields)]
+      out_blk.append(ssa.Map(m_shp, m_idx, m_body, tuple(m_res), tuple(yield_vals)))
+      return m_res
+
+    # ------------------------------------------------------------------
+    # Pass 1: Forward Checkpointing Sweep over p in 0..span
+    # ------------------------------------------------------------------
+    ckpt_shape = (n_segs_v, ir.Const(lag_cap, Int64), *tail_shape)
+    ring_shape = (ir.Const(ring_slots, Int64), *tail_shape)
+
+    ckpt_0: list[ssa.Val] = []
+    fwd_ring_0: list[ssa.Val] = []
+    for f_idx in range(k_fields):
+      ft = s.fields[f_idx]
+      ck = ssa.Val(f"ckpt_f{f_idx}", TensorType(ft, ckpt_shape))
+      live_body.append(ssa.LiteralTensor(ck, zero=False))
+      ckpt_0.append(ck)
+      fr = ssa.Val(f"fwd_ring_f{f_idx}", TensorType(ft, ring_shape))
+      live_body.append(ssa.LiteralTensor(fr, zero=False))
+      fwd_ring_0.append(fr)
+
+    p1_var = ir.Var("rc_p1", Int64)
+    p1_body: list[ssa.Stmt] = []
+    fwd_ring_it = [ssa.Val(f"p1_fri{f}", fwd_ring_0[f].ty) for f in range(k_fields)]
+    ckpt_it = [ssa.Val(f"p1_cki{f}", ckpt_0[f].ty) for f in range(k_fields)]
+
+    p1_cur_slot = _emit_const(p1_body, ops.imod(p1_var, ir.Const(ring_slots, Int64)), "p1_slot")
+    p1_planes = _emit_fwd_hyperplane_map(
+      p1_body,
+      p1_var,
+      fwd_ring_it,
+      lambda k_off: ops.imod(ops.iadd(p1_var, ir.Const(ring_slots - lags[k_off], Int64)), ir.Const(ring_slots, Int64)),
+      "p1",
+    )
+
+    fwd_ring_nxt: list[ssa.Val] = []
+    ring_starts = (p1_cur_slot, *zeros_tail)
+    ring_stops = (ops.iadd(p1_cur_slot, ops.ONE), *tail_shape)
+    for f_idx in range(k_fields):
+      nxt = ssa.Val(f"p1_frn{f_idx}", fwd_ring_it[f_idx].ty)
+      p1_body.append(SetSlice(nxt, fwd_ring_it[f_idx], ring_starts, ring_stops, ones_1tail, p1_planes[f_idx]))
+      fwd_ring_nxt.append(nxt)
+
+    # Save boundary hyperplanes p in [seg_len - L, seg_len - 1] (mod seg_len) for next_seg < n_segs
+    next_seg_v = _emit_const(p1_body, ops.iadd(ops.idiv(p1_var, seg_len_v), ops.ONE), "p1_nseg")
+    rem_v = _emit_const(p1_body, ops.imod(p1_var, seg_len_v), "p1_rem")
+    thresh_v = _emit_const(p1_body, ops.isub(seg_len_v, ir.Const(lag_cap, Int64)), "p1_thr")
+    do_ckpt_v = _emit_const(
+      p1_body,
+      ops.land(ops.cmp("ge", rem_v, thresh_v), ops.cmp("lt", next_seg_v, n_segs_v)),
+      "p1_dock",
+    )
+    ck_then: list[ssa.Stmt] = []
+    l_slot_v = _emit_const(ck_then, ops.isub(rem_v, thresh_v), "p1_lslot")
+    ck_starts = (next_seg_v, l_slot_v, *zeros_tail)
+    ck_stops = (ops.iadd(next_seg_v, ops.ONE), ops.iadd(l_slot_v, ops.ONE), *tail_shape)
+    ck_phis: list[ssa.Phi] = []
+    ckpt_nxt: list[ssa.Val] = []
+    ck_src_shp = (ops.ONE, ops.ONE, *tail_shape)
+    for f_idx in range(k_fields):
+      ft = s.fields[f_idx]
+      ck_idx = (
+        ir.Var(f"ckz0_{f_idx}", Int64),
+        ir.Var(f"ckz1_{f_idx}", Int64),
+        *(ir.Var(f"ckt{k}_{f_idx}", Int64) for k in range(tail_rank)),
+      )
+      ck_src = ssa.Val(f"p1_cks{f_idx}", TensorType(ft, ck_src_shp))
+      ck_then.append(
+        ssa.Map(ck_src_shp, ck_idx, [], (ck_src,), (TensorGet(p1_planes[f_idx], (ops.ZERO, *ck_idx[2:])),))
+      )
+      ck_upd = ssa.Val(f"p1_cku{f_idx}", ckpt_it[f_idx].ty)
+      ck_then.append(SetSlice(ck_upd, ckpt_it[f_idx], ck_starts, ck_stops, ones_2tail, ck_src))
+      ck_m = ssa.Val(f"p1_ckm{f_idx}", ckpt_it[f_idx].ty)
+      ck_phis.append(ssa.Phi(ck_m, ck_upd, ckpt_it[f_idx]))
+      ckpt_nxt.append(ck_m)
+    p1_body.append(ssa.If(do_ckpt_v, ck_then, [], tuple(ck_phis)))
+
+    p1_carries: list[ssa.LoopCarry] = []
+    for f_idx in range(k_fields):
+      p1_carries.append(
+        ssa.LoopCarry(
+          fwd_ring_0[f_idx], fwd_ring_it[f_idx], fwd_ring_nxt[f_idx], ssa.Val(f"p1_frr{f_idx}", fwd_ring_0[f_idx].ty)
+        )
+      )
+    ckpt_filled: list[ssa.Val] = []
+    for f_idx in range(k_fields):
+      ck_r = ssa.Val(f"ckpt_filled_f{f_idx}", ckpt_0[f_idx].ty)
+      p1_carries.append(ssa.LoopCarry(ckpt_0[f_idx], ckpt_it[f_idx], ckpt_nxt[f_idx], ck_r))
+      ckpt_filled.append(ck_r)
+    live_body.append(ssa.ForRange(p1_var, ops.ZERO, span_v, ops.ONE, p1_body, carries=tuple(p1_carries)))
+
+    # ------------------------------------------------------------------
+    # Pass 2: Reverse Segment Sweep over seg = n_segs - 1 .. 0
+    # ------------------------------------------------------------------
+    band_shape = (ops.iadd(seg_len_v, ir.Const(lag_cap, Int64)), *tail_shape)
+    band_0: list[ssa.Val] = []
+    for f_idx in range(k_fields):
+      bf = ssa.Val(f"band_f{f_idx}", TensorType(s.fields[f_idx], band_shape))
+      live_body.append(ssa.LiteralTensor(bf, zero=False))
+      band_0.append(bf)
+
+    # Reverse message rings: one (L + 1, *tail_shape) ring per (offset, live_field)
+    rev_msg_pairs: list[tuple[int, int]] = [(k_off, f_idx) for k_off in range(n_offs) for f_idx in sorted_live]
+    rev_msg_index = {pair: m for m, pair in enumerate(rev_msg_pairs)}
+    n_rev_msgs = len(rev_msg_pairs)
+    rev_ring_0: list[ssa.Val] = []
+    for _m, (k_off, f_idx) in enumerate(rev_msg_pairs):
+      rr = ssa.Val(f"rev_ring_{k_off}_{f_idx}", TensorType(s.fields[f_idx], ring_shape))
+      live_body.append(ssa.LiteralTensor(rr, zero=True))
+      rev_ring_0.append(rr)
+
+    rseg_var = ir.Var("rc_rseg", Int64)
+    seg_body: list[ssa.Stmt] = []
+    band_seg_it = [ssa.Val(f"p2_bsi{f}", band_0[f].ty) for f in range(k_fields)]
+    rev_seg_it = [ssa.Val(f"p2_rsi{m}", rev_ring_0[m].ty) for m in range(n_rev_msgs)]
+
+    seg_idx_v = _emit_const(seg_body, ops.isub(ops.isub(n_segs_v, ops.ONE), rseg_var), "p2_seg")
+    p_start_v = _emit_const(seg_body, ops.imul(seg_idx_v, seg_len_v), "p2_pstart")
+    cur_len_v = _emit_const(seg_body, ops.imin(seg_len_v, ops.isub(span_v, p_start_v)), "p2_clen")
+
+    # Sub-pass 2a: Seed band[0..L-1] from ckpt[seg] and replay p in [p_start, p_end) into band[L + dp]
+    seed_shp = (ir.Const(lag_cap, Int64), *tail_shape)
+    seed_starts = (ops.ZERO, *zeros_tail)
+    seed_stops = (ir.Const(lag_cap, Int64), *tail_shape)
+    band_seeded: list[ssa.Val] = []
+    for f_idx in range(k_fields):
+      ft = s.fields[f_idx]
+      sd_idx = (ir.Var(f"sdl_{f_idx}", Int64), *(ir.Var(f"sdt{k}_{f_idx}", Int64) for k in range(tail_rank)))
+      sd_val = ssa.Val(f"p2a_sd{f_idx}", TensorType(ft, seed_shp))
+      seg_body.append(ssa.Map(seed_shp, sd_idx, [], (sd_val,), (TensorGet(ckpt_filled[f_idx], (seg_idx_v, *sd_idx)),)))
+      bs = ssa.Val(f"p2a_bs{f_idx}", band_seg_it[f_idx].ty)
+      seg_body.append(SetSlice(bs, band_seg_it[f_idx], seed_starts, seed_stops, ones_1tail, sd_val))
+      band_seeded.append(bs)
+
+    dp_var = ir.Var("p2a_dp", Int64)
+    rep_body: list[ssa.Stmt] = []
+    band_rep_it = [ssa.Val(f"p2a_bri{f}", band_0[f].ty) for f in range(k_fields)]
+    p_rep_v = _emit_const(rep_body, ops.iadd(p_start_v, dp_var), "p2a_p")
+    rep_planes = _emit_fwd_hyperplane_map(
+      rep_body,
+      p_rep_v,
+      band_rep_it,
+      lambda k_off: ops.iadd(dp_var, ir.Const(lag_cap - lags[k_off], Int64)),
+      "p2a",
+    )
+    dst_slot_v = _emit_const(rep_body, ops.iadd(dp_var, ir.Const(lag_cap, Int64)), "p2a_dst")
+    dst_starts = (dst_slot_v, *zeros_tail)
+    dst_stops = (ops.iadd(dst_slot_v, ops.ONE), *tail_shape)
+    band_rep_nxt: list[ssa.Val] = []
+    for f_idx in range(k_fields):
+      bn = ssa.Val(f"p2a_brn{f_idx}", band_rep_it[f_idx].ty)
+      rep_body.append(SetSlice(bn, band_rep_it[f_idx], dst_starts, dst_stops, ones_1tail, rep_planes[f_idx]))
+      band_rep_nxt.append(bn)
+    band_filled: list[ssa.Val] = []
+    rep_carries: list[ssa.LoopCarry] = []
+    for f_idx in range(k_fields):
+      bf_r = ssa.Val(f"p2a_bf{f_idx}", band_0[f_idx].ty)
+      rep_carries.append(ssa.LoopCarry(band_seeded[f_idx], band_rep_it[f_idx], band_rep_nxt[f_idx], bf_r))
+      band_filled.append(bf_r)
+    seg_body.append(ssa.ForRange(dp_var, ops.ZERO, cur_len_v, ops.ONE, rep_body, carries=tuple(rep_carries)))
+
+    # Sub-pass 2b: Reverse hyperplane sweep over rdp in 0..cur_len (dp = cur_len - 1 - rdp, p = p_start + dp)
+    rdp_var = ir.Var("p2b_rdp", Int64)
+    rev_body: list[ssa.Stmt] = []
+    rev_ring_it = [ssa.Val(f"p2b_rri{m}", rev_ring_0[m].ty) for m in range(n_rev_msgs)]
+
+    dp_r_v = _emit_const(rev_body, ops.isub(ops.isub(cur_len_v, ops.ONE), rdp_var), "p2b_dp")
+    p_r_v = _emit_const(rev_body, ops.iadd(p_start_v, dp_r_v), "p2b_p")
+    p_r_slot_v = _emit_const(rev_body, ops.imod(p_r_v, ir.Const(ring_slots, Int64)), "p2b_slot")
+
+    # Step 1 of 2b: Build the single fused reverse hyperplane ssa.Map over (1, *tail_shape)
+    rm_idx = (ir.Var("p2b_z", Int64), *(ir.Var(f"p2b_t{k}", Int64) for k in range(tail_rank)))
+    rm_tail = rm_idx[1:]
+    rm_body: list[ssa.Stmt] = []
+    r_coords, r_valid_v, r_piv_v = _emit_cell_coords(rm_body, p_r_v, rm_tail, "p2b")
+
+    then_blk: list[ssa.Stmt] = []
+    # (a) Reconstruct forward predecessors from band_filled[L + dp - lag] or init_regions
+    r_fwd_preds: list[list[ssa.Val]] = []
+    r_fwd_inb: list[ssa.Val] = []
+    for k_off, reg in enumerate(s.init_regions):
+      in_b_e, nbr_tail = _fwd_nbr_info(r_coords, rm_tail, k_off)
+      in_b_v = _emit_const(then_blk, in_b_e, f"p2b_inb{k_off}")
+      r_fwd_inb.append(in_b_v)
+      band_slot = ops.iadd(dp_r_v, ir.Const(lag_cap - lags[k_off], Int64))
+      load_b = []
+      bnd_sm = dict(remat_sm)
+      bnd_b = _clone_ssa_block(reg.body, {}, bnd_sm, suffix=f"_p2bb{k_off}") if reg.body else []
+      p_phis = []
+      p_vals = []
+      for f_idx in range(k_fields):
+        ft = s.fields[f_idx]
+        pv = ssa.Val(f"p2b_fp{k_off}_{f_idx}", ft)
+        tv = _emit_const(load_b, TensorGet(band_filled[f_idx], (band_slot, *nbr_tail)), f"p2b_fl{k_off}_{f_idx}")
+        bv = _bnd_val_expr(r_coords, k_off, f_idx, bnd_sm)
+        ev = _emit_const(bnd_b, _cast_scalar(bv, ft), f"p2b_fe{k_off}_{f_idx}")
+        p_phis.append(ssa.Phi(pv, tv, ev))
+        p_vals.append(pv)
+      then_blk.append(ssa.If(in_b_v, load_b, bnd_b, tuple(p_phis)))
+      r_fwd_preds.append(p_vals)
+
+    # (b) Compute incoming reverse messages from rev_ring_it[(p + lag_k) % (L + 1), rev_nbr_tail]
+    in_msgs: dict[tuple[int, int], ssa.Val] = {}
+    for k_off in range(n_offs):
+      rinb_e, rnbr_tail = _rev_nbr_info(r_coords, rm_tail, k_off)
+      rinb_v = _emit_const(then_blk, rinb_e, f"p2b_rinb{k_off}")
+      rslot_e = ops.imod(ops.iadd(p_r_v, ir.Const(lags[k_off], Int64)), ir.Const(ring_slots, Int64))
+      rload_b: list[ssa.Stmt] = []
+      r_phis: list[ssa.Phi] = []
+      for f_idx in sorted_live:
+        ft = s.fields[f_idx]
+        m_idx_rev = rev_msg_index[(k_off, f_idx)]
+        mv = ssa.Val(f"p2b_im{k_off}_{f_idx}", ft)
+        tv = _emit_const(rload_b, TensorGet(rev_ring_it[m_idx_rev], (rslot_e, *rnbr_tail)), f"p2b_rl{k_off}_{f_idx}")
+        r_phis.append(ssa.Phi(mv, tv, _zero_const(ft)))
+        in_msgs[(k_off, f_idx)] = mv
+      then_blk.append(ssa.If(rinb_v, rload_b, [], tuple(r_phis)))
+
+    # (c) Compute total cell cotangent lam_f = select(corner, dOut_f, 0) + sum_k in_msgs[k, f]
+    corner_cond: ir.Expr = ir.Const(True, Bool)
+    for coord, dim in zip(r_coords, shape_e):
+      corner_cond = ops.land(corner_cond, ops.cmp("eq", coord, ops.isub(dim, ops.ONE)))
+    lam_vals: dict[int, ssa.Val] = {}
+    for f_idx in sorted_live:
+      ft = s.fields[f_idx]
+      acc_e: ir.Expr = ops.select(corner_cond, _cast_scalar(dout_vals[f_idx], ft), _zero_const(ft))
+      for k_off in range(n_offs):
+        acc_e = _fop("add", ft, acc_e, in_msgs[(k_off, f_idx)])
+      lam_vals[f_idx] = _emit_const(then_blk, acc_e, f"p2b_lam{f_idx}")
+
+    # (d) Clone forward step_body at r_coords with r_fwd_preds and backprop next_vals -> msg + outer pullback
+    step_vm_r: dict[int, ir.Expr] = {ov.uid: cv for ov, cv in zip(s.indices, r_coords)}
+    for k_off in range(n_offs):
+      for f_idx in range(k_fields):
+        step_vm_r[s.predecessors[k_off][f_idx].uid] = r_fwd_preds[k_off][f_idx]
+    step_sm_r: dict[int, ir.Expr] = dict(remat_sm)
+    cloned_step_r = _clone_ssa_block(s.step_body, step_vm_r, step_sm_r, suffix="_p2bs")
+    then_blk.extend(cloned_step_r)
+
+    step_def_uids = {v.uid for sub in walk_ssa_stmts(cloned_step_r) for v in ssa_stmt_defs(sub)}
+    pred_ssa_uids = {pv.uid for grp in r_fwd_preds for pv in grp}
+    then_track_uids = step_def_uids | pred_ssa_uids
+    then_local_adj: dict[int, ir.Expr] = {}
+    then_pb = _DomainPullback()
+
+    def _on_then_ssa(v: ssa.Val, a: ir.Expr) -> None:
+      if v.uid in then_track_uids:
+        prev = then_local_adj.get(v.uid)
+        if prev is None:
+          then_local_adj[v.uid] = _emit_const(then_blk, a, f"p2b_la_{v.name}")
+        else:
+          then_local_adj[v.uid] = _emit_const(then_blk, _fop("add", v.dtype, prev, a), f"p2b_la_{v.name}")
+      elif _is_float_val(v):
+        entry = then_pb.scalar_contribs.get(v.uid)
+        if entry is None:
+          then_pb.scalar_contribs[v.uid] = (v, [a])
+        else:
+          entry[1].append(a)
+
+    def _on_then_get(g: TensorGet, a: ir.Expr) -> None:
+      if _is_float_val(g.tensor):
+        then_pb.tensor_contribs.append((g.tensor, g.coords, a))
+
+    for f_idx in sorted_live:
+      nv_c = subst_ssa_expr(s.next_vals[f_idx], step_vm_r, step_sm_r)
+      backprop_ssa(nv_c, lam_vals[f_idx], then_blk, _on_then_ssa, lambda v, a: None, _on_then_get)
+
+    self._backprop_local_stmts(cloned_step_r, then_local_adj, then_blk, then_pb, then_track_uids)
+
+    # Extract outgoing reverse messages msg_{k, f}
+    out_msg_vals: list[ssa.Val] = []
+    for k_off, f_idx in rev_msg_pairs:
+      ft = s.fields[f_idx]
+      pv = r_fwd_preds[k_off][f_idx]
+      msg_e = _cast_scalar(then_local_adj.get(pv.uid, _zero_const(ft)), ft)
+      out_msg_vals.append(_emit_const(then_blk, msg_e, f"p2b_om{k_off}_{f_idx}"))
+
+    # (e) Propagate boundary cotangents from out_msg_vals where not r_fwd_inb[k_off]
+    for k_off, reg in enumerate(s.init_regions):
+      not_inb = ops.prim("not", (r_fwd_inb[k_off],), Bool)
+      reg_sm_r: dict[int, ir.Expr] = dict(remat_sm)
+      reg_cloned = _clone_ssa_block(reg.body, {}, reg_sm_r, suffix=f"_p2br{k_off}") if reg.body else []
+      if reg_cloned:
+        then_blk.extend(reg_cloned)
+        then_track_uids.update(v.uid for sub in walk_ssa_stmts(reg_cloned) for v in ssa_stmt_defs(sub))
+      for f_idx in sorted_live:
+        ft = s.fields[f_idx]
+        m_idx_rev = rev_msg_index[(k_off, f_idx)]
+        d_bnd = ops.select(not_inb, out_msg_vals[m_idx_rev], _zero_const(ft))
+        bv = _bnd_val_expr(r_coords, k_off, f_idx, reg_sm_r)
+        backprop_ssa(bv, d_bnd, then_blk, _on_then_ssa, lambda v, a: None, _on_then_get)
+      if reg_cloned:
+        self._backprop_local_stmts(reg_cloned, then_local_adj, then_blk, then_pb, then_track_uids)
+
+    # Group outer tensor and scalar contributions discovered in then_pb
+    grouped_tensors: list[tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = []
+    t_group_map: dict[tuple, int] = {}
+    for raw_tgt, g_coords, dval in then_pb.tensor_contribs:
+      tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
+      if tgt.uid in self.non_wrt_param_uids or not _is_float_val(tgt):
+        continue
+      key = (tgt.uid, tuple(_dim_key(c) for c in g_coords))
+      pos = t_group_map.get(key)
+      if pos is None:
+        t_group_map[key] = len(grouped_tensors)
+        grouped_tensors.append((tgt, g_coords, [dval]))
+      else:
+        grouped_tensors[pos][2].append(dval)
+
+    outer_tensors: list[ssa.Val] = []
+    seen_ot: set[int] = set()
+    for tgt, _, _ in grouped_tensors:
+      if tgt.uid not in seen_ot:
+        seen_ot.add(tgt.uid)
+        outer_tensors.append(tgt)
+    ot_index = {tgt.uid: idx for idx, tgt in enumerate(outer_tensors)}
+
+    outer_scalars: list[tuple[ssa.Val, list[ir.Expr]]] = []
+    seen_os: dict[int, int] = {}
+    for _, (raw_sv, dvals) in then_pb.scalar_contribs.items():
+      sv = self.remat_to_orig.get(raw_sv.uid, raw_sv)
+      if sv.uid in self.non_wrt_param_uids or not _is_float_val(sv):
+        continue
+      pos_s = seen_os.get(sv.uid)
+      if pos_s is None:
+        seen_os[sv.uid] = len(outer_scalars)
+        outer_scalars.append((sv, list(dvals)))
+      else:
+        outer_scalars[pos_s][1].extend(dvals)
+
+    if not outer_tensors and not outer_scalars:
+      return
+
+    # Finalize valid_phis for Step 1's reverse hyperplane ssa.Map:
+    #   [0 .. n_rev_msgs-1]         : outgoing reverse messages
+    #   [tensor dvals]              : summed dval per grouped tensor contrib
+    #   [optional indirect coords]  : Int64 coords depending on then_blk locals
+    #   [scalar dvals]              : summed dval per outer scalar contrib
+    then_all_defs = {v.uid for sub in walk_ssa_stmts(then_blk) for v in ssa_stmt_defs(sub)}
+    r_valid_phis: list[ssa.Phi] = []
+    rm_yields: list[ssa.Val] = []
+    rm_res: list[ssa.Val] = []
+    rm_shp = (ops.ONE, *tail_shape)
+
+    msg_plane_idx: list[int] = []
+    for m, (_k_off, f_idx) in enumerate(rev_msg_pairs):
+      ft = s.fields[f_idx]
+      phi_v = ssa.Val(f"p2b_pm{m}", ft)
+      r_valid_phis.append(ssa.Phi(phi_v, out_msg_vals[m], _zero_const(ft)))
+      msg_plane_idx.append(len(rm_yields))
+      rm_yields.append(phi_v)
+      rm_res.append(ssa.Val(f"p2b_mpl{m}", TensorType(ft, rm_shp)))
+
+    tdval_plane_idx: list[int] = []
+    tcoord_plane_map: dict[tuple[int, int], int] = {}
+    for g_i, (tgt, g_coords, dvals) in enumerate(grouped_tensors):
+      ft = tgt.dtype
+      sum_e = _cast_scalar(dvals[0], ft)
+      for dv in dvals[1:]:
+        sum_e = _fop("add", ft, sum_e, _cast_scalar(dv, ft))
+      sum_v = _emit_const(then_blk, sum_e, f"p2b_tdv{g_i}")
+      phi_v = ssa.Val(f"p2b_ptd{g_i}", ft)
+      r_valid_phis.append(ssa.Phi(phi_v, sum_v, _zero_const(ft)))
+      tdval_plane_idx.append(len(rm_yields))
+      rm_yields.append(phi_v)
+      rm_res.append(ssa.Val(f"p2b_tdpl{g_i}", TensorType(ft, rm_shp)))
+
+      for ax_i, c_e in enumerate(g_coords):
+        if any(isinstance(n, ssa.Val) and n.uid in then_all_defs for n in walk_ssa_expr(c_e)):
+          cv = _emit_const(then_blk, _cast_scalar(c_e, Int64), f"p2b_tc{g_i}_{ax_i}")
+          cphi = ssa.Val(f"p2b_ptc{g_i}_{ax_i}", Int64)
+          r_valid_phis.append(ssa.Phi(cphi, cv, ops.ZERO))
+          tcoord_plane_map[(g_i, ax_i)] = len(rm_yields)
+          rm_yields.append(cphi)
+          rm_res.append(ssa.Val(f"p2b_tcpl{g_i}_{ax_i}", TensorType(Int64, rm_shp)))
+
+    sdval_plane_idx: list[int] = []
+    for u_i, (sv, dvals) in enumerate(outer_scalars):
+      ft = sv.dtype
+      sum_e = _cast_scalar(dvals[0], ft)
+      for dv in dvals[1:]:
+        sum_e = _fop("add", ft, sum_e, _cast_scalar(dv, ft))
+      sum_v = _emit_const(then_blk, sum_e, f"p2b_sdv{u_i}")
+      phi_v = ssa.Val(f"p2b_psd{u_i}", ft)
+      r_valid_phis.append(ssa.Phi(phi_v, sum_v, _zero_const(ft)))
+      sdval_plane_idx.append(len(rm_yields))
+      rm_yields.append(phi_v)
+      rm_res.append(ssa.Val(f"p2b_sdpl{u_i}", TensorType(ft, rm_shp)))
+
+    rm_body.append(ssa.If(r_valid_v, then_blk, [], tuple(r_valid_phis)))
+    rev_body.append(ssa.Map(rm_shp, rm_idx, rm_body, tuple(rm_res), tuple(rm_yields)))
+
+    # Step 2 of 2b: In-place SetSlice writing new reverse messages into rev_ring_it[p_r_slot]
+    rev_starts = (p_r_slot_v, *zeros_tail)
+    rev_stops = (ops.iadd(p_r_slot_v, ops.ONE), *tail_shape)
+    rev_ring_nxt: list[ssa.Val] = []
+    for m in range(n_rev_msgs):
+      rn = ssa.Val(f"p2b_rrn{m}", rev_ring_it[m].ty)
+      rev_body.append(SetSlice(rn, rev_ring_it[m], rev_starts, rev_stops, ones_1tail, rm_res[msg_plane_idx[m]]))
+      rev_ring_nxt.append(rn)
+
+    # Allocate outer tensor & scalar adjoint initializers before ssa.If(nonempty)
+    g_tensor0 = [self._ensure_tensor_adj(tgt) for tgt in outer_tensors]
+    g_scalar0 = [
+      _emit_const(self.bwd_body, _zero_const(sv.dtype), f"rc_gs0_{u}") for u, (sv, _) in enumerate(outer_scalars)
+    ]
+
+    g_tensor_seg_it = [ssa.Val(f"p2_gtsi{t}", g.ty) for t, g in enumerate(g_tensor0)]
+    g_scalar_seg_it = [ssa.Val(f"p2_gssi{u}", g.ty) for u, g in enumerate(g_scalar0)]
+    g_tensor_2b_it = [ssa.Val(f"p2b_gti{t}", g.ty) for t, g in enumerate(g_tensor0)]
+    g_scalar_2b_it = [ssa.Val(f"p2b_gsi{u}", g.ty) for u, g in enumerate(g_scalar0)]
+
+    # Step 3 of 2b: Accumulate outer tensor cotangents in-place via ssa.Scatter(add) over tail_shape
+    g_tensor_cur = list(g_tensor_2b_it)
+    for g_i, (tgt, g_coords, _) in enumerate(grouped_tensors):
+      t_pos = ot_index[tgt.uid]
+      sc_idx = tuple(ir.Var(f"p2b_sc{g_i}_{k}", Int64) for k in range(tail_rank))
+      sc_body: list[ssa.Stmt] = []
+      sc_coords, sc_valid, _ = _emit_cell_coords(sc_body, p_r_v, sc_idx, f"sc{g_i}")
+      sc_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(rm_tail, sc_idx)}
+      sc_sm: dict[int, ir.Expr] = {r_piv_v.uid: sc_coords[pivot]}
+      dests_e: list[ir.Expr] = []
+      for ax_i, c_e in enumerate(g_coords):
+        if (g_i, ax_i) in tcoord_plane_map:
+          dests_e.append(TensorGet(rm_res[tcoord_plane_map[(g_i, ax_i)]], (ops.ZERO, *sc_idx)))
+        else:
+          dests_e.append(subst_ssa_expr(c_e, sc_vm, sc_sm))
+      val_e = TensorGet(rm_res[tdval_plane_idx[g_i]], (ops.ZERO, *sc_idx))
+      g_nxt = ssa.Val(f"p2b_gtn{t_pos}_{g_i}", g_tensor_cur[t_pos].ty)
+      rev_body.append(
+        ssa.Scatter(
+          shape=tail_shape,
+          indices=sc_idx,
+          updates=(ssa.ScatterUpdate(val_e, "add"),),
+          dests=tuple(dests_e),
+          init_tensor=g_tensor_cur[t_pos],
+          result=g_nxt,
+          where=sc_valid,
+          ordered=False,
+          body=sc_body,
+        )
+      )
+      g_tensor_cur[t_pos] = g_nxt
+
+    # Step 4 of 2b: Accumulate outer scalar cotangents via ssa.Reduce(add) over tail_shape
+    g_scalar_nxt: list[ssa.Val] = []
+    for u_i, (sv, _) in enumerate(outer_scalars):
+      ft = sv.dtype
+      red_idx = tuple(ir.Var(f"p2b_sr{u_i}_{k}", Int64) for k in range(tail_rank))
+      fold = _make_simple_fold(
+        "add",
+        TensorGet(rm_res[sdval_plane_idx[u_i]], (ops.ZERO, *red_idx)),
+        ft,
+        _zero_const(ft),
+        f"p2b_sa{u_i}",
+      )
+      red_v = ssa.Val(f"p2b_sred{u_i}", ft)
+      rev_body.append(ssa.Reduce(tail_shape, red_idx, (fold,), [], (red_v,), parallel=True))
+      g_scalar_nxt.append(_emit_const(rev_body, _fop("add", ft, g_scalar_2b_it[u_i], red_v), f"p2b_gsn{u_i}"))
+
+    # Wire inner Sub-pass 2b ForRange carries
+    rev_carries: list[ssa.LoopCarry] = []
+    rev_ring_2b_res: list[ssa.Val] = []
+    for m in range(n_rev_msgs):
+      rr_r = ssa.Val(f"p2b_rrr{m}", rev_ring_0[m].ty)
+      rev_carries.append(ssa.LoopCarry(rev_seg_it[m], rev_ring_it[m], rev_ring_nxt[m], rr_r))
+      rev_ring_2b_res.append(rr_r)
+    g_tensor_2b_res: list[ssa.Val] = []
+    for t_pos in range(len(outer_tensors)):
+      gt_r = ssa.Val(f"p2b_gtr{t_pos}", g_tensor0[t_pos].ty)
+      rev_carries.append(ssa.LoopCarry(g_tensor_seg_it[t_pos], g_tensor_2b_it[t_pos], g_tensor_cur[t_pos], gt_r))
+      g_tensor_2b_res.append(gt_r)
+    g_scalar_2b_res: list[ssa.Val] = []
+    for u_i in range(len(outer_scalars)):
+      gs_r = ssa.Val(f"p2b_gsr{u_i}", g_scalar0[u_i].ty)
+      rev_carries.append(ssa.LoopCarry(g_scalar_seg_it[u_i], g_scalar_2b_it[u_i], g_scalar_nxt[u_i], gs_r))
+      g_scalar_2b_res.append(gs_r)
+    seg_body.append(ssa.ForRange(rdp_var, ops.ZERO, cur_len_v, ops.ONE, rev_body, carries=tuple(rev_carries)))
+
+    # Wire outer Pass 2 ForRange carries
+    seg_carries: list[ssa.LoopCarry] = []
+    for f_idx in range(k_fields):
+      seg_carries.append(
+        ssa.LoopCarry(
+          band_0[f_idx], band_seg_it[f_idx], band_filled[f_idx], ssa.Val(f"p2_bsr{f_idx}", band_0[f_idx].ty)
+        )
+      )
+    for m in range(n_rev_msgs):
+      seg_carries.append(
+        ssa.LoopCarry(rev_ring_0[m], rev_seg_it[m], rev_ring_2b_res[m], ssa.Val(f"p2_rsr{m}", rev_ring_0[m].ty))
+      )
+    g_tensor_live: list[ssa.Val] = []
+    for t_pos in range(len(outer_tensors)):
+      gt_f = ssa.Val(f"p2_gtsr{t_pos}", g_tensor0[t_pos].ty)
+      seg_carries.append(ssa.LoopCarry(g_tensor0[t_pos], g_tensor_seg_it[t_pos], g_tensor_2b_res[t_pos], gt_f))
+      g_tensor_live.append(gt_f)
+    g_scalar_live: list[ssa.Val] = []
+    for u_i in range(len(outer_scalars)):
+      gs_f = ssa.Val(f"p2_gssr{u_i}", g_scalar0[u_i].ty)
+      seg_carries.append(ssa.LoopCarry(g_scalar0[u_i], g_scalar_seg_it[u_i], g_scalar_2b_res[u_i], gs_f))
+      g_scalar_live.append(gs_f)
+    live_body.append(ssa.ForRange(rseg_var, ops.ZERO, n_segs_v, ops.ONE, seg_body, carries=tuple(seg_carries)))
+
+    # Wrap in nonempty guard and write back updated outer adjoints
+    nonempty_v = _emit_const(self.bwd_body, nonempty_e, "rc_nonempty")
+    outer_phis: list[ssa.Phi] = []
+    g_tensor_final: list[ssa.Val] = []
+    for t_pos, (g0, gl) in enumerate(zip(g_tensor0, g_tensor_live)):
+      gf = ssa.Val(f"rc_gtf{t_pos}", g0.ty)
+      outer_phis.append(ssa.Phi(gf, gl, g0))
+      g_tensor_final.append(gf)
+    g_scalar_final: list[ssa.Val] = []
+    for u_i, (g0, gl) in enumerate(zip(g_scalar0, g_scalar_live)):
+      gf = ssa.Val(f"rc_gsf{u_i}", g0.ty)
+      outer_phis.append(ssa.Phi(gf, gl, g0))
+      g_scalar_final.append(gf)
+    self.bwd_body.append(ssa.If(nonempty_v, live_body, [], tuple(outer_phis)))
+
+    for tgt, gf in zip(outer_tensors, g_tensor_final):
+      self.adj[tgt.uid] = gf
+    for (sv, _), gf in zip(outer_scalars, g_scalar_final):
+      self._add_scalar_adj(sv, gf)
 
   # ---- VJP of ssa.Expand ---------------------------------------------------
 
