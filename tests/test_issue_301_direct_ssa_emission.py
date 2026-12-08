@@ -340,7 +340,7 @@ def test_direct_ssa_structured_if_and_loop_lifting():
     best_val = x[0]
     best_idx = 0
     for i in range(1, len(x)):
-      if x[i] < best_val:
+      if (np.isnan(x[i]) or x[i] < best_val) and not np.isnan(best_val):
         best_val = x[i]
         best_idx = i
     return best_val, best_idx

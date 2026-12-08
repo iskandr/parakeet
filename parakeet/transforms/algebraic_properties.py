@@ -3110,12 +3110,15 @@ def _collect_inf_sentinel_fields(
   left_vars: list[ir.Var],
   right_vars: list[ir.Var],
   out_exprs: list[ir.Expr],
+  *,
+  _stats: dict[str, int] | None = None,
 ) -> dict[int, set[int]]:
-  """Return ``{field_idx: set_of_inf_signs}`` for float input fields tested against ``+/-inf`` or ``isinf``/``isfinite``.
+  """Return ``{field_idx: set_of_sentinel_tags}`` for float input fields tested against
+  ``+/-inf``, ``isinf``/``isfinite``/``isnan``, or float comparisons (``lt``/``le``/``gt``/``ge``/``eq``/``ne``).
 
-  Propagates target infinity signs backward through pure operations (flipping sign through ``neg``,
-  preserving through ``max``/``min``/float casts, and widening to ``{-1, +1}`` through ``abs`` or
-  non-monotone ops) so e.g. ``-a == +inf`` tests ``a = -inf``."""
+  Sentinel tags are ``-1`` (``-inf``), ``+1`` (``+inf``), and ``0`` (``NaN``).
+  Uses a single memoized worklist so reconvergent assignment DAGs are traversed in
+  ``O((|defs| + |exprs|) * |tags|)`` total time rather than exponential time."""
   input_field: dict[int, int] = {}
   for idx, (lv, rv) in enumerate(zip(left_vars, right_vars, strict=True)):
     if lv.type.kind == "f":
@@ -3125,47 +3128,11 @@ def _collect_inf_sentinel_fields(
   var_defs: dict[int, list[ir.Expr]] = {}
   var_inf: dict[int, int] = {}
   sentinel_fields: dict[int, set[int]] = {}
+  work: list[tuple[ir.Expr, int]] = []
 
-  def _propagate(e: ir.Expr, signs: set[int], visited: frozenset[tuple[int, tuple[int, ...]]]) -> None:
-    if not signs:
-      return
-    if isinstance(e, ir.Var):
-      if e.uid in input_field:
-        sentinel_fields.setdefault(input_field[e.uid], set()).update(signs)
-        return
-      key = (e.uid, tuple(sorted(signs)))
-      if key in visited:
-        return
-      nxt = visited | {key}
-      for d in var_defs.get(e.uid, ()):
-        _propagate(d, signs, nxt)
-      return
-    if isinstance(e, ir.Cast):
-      if e.type.kind == "f" and e.arg.type.kind == "f":
-        _propagate(e.arg, signs, visited)
-      else:
-        _propagate(e.arg, {-1, 1}, visited)
-      return
-    if isinstance(e, ir.Prim):
-      op = e.op
-      if op == "neg" and len(e.args) == 1:
-        _propagate(e.args[0], {(-s if s != 0 else 0) for s in signs}, visited)
-      elif op == "pos" and len(e.args) == 1:
-        _propagate(e.args[0], signs, visited)
-      elif op in ("max", "min") and len(e.args) == 2:
-        _propagate(e.args[0], signs, visited)
-        _propagate(e.args[1], signs, visited)
-      elif op in ("abs", "fabs") and len(e.args) == 1:
-        abs_signs = ({-1, 1} if 1 in signs else set()) | ({0} if 0 in signs else set())
-        if abs_signs:
-          _propagate(e.args[0], abs_signs, visited)
-      elif op == "select" and len(e.args) == 3:
-        _propagate(e.args[1], signs, visited)
-        _propagate(e.args[2], signs, visited)
-      else:
-        wide = ({-1, 1} if (signs - {0}) else set()) | ({0} if 0 in signs else set())
-        for a in e.args:
-          _propagate(a, wide, visited)
+  def _enqueue(e: ir.Expr, signs: tuple[int, ...]) -> None:
+    for s in signs:
+      work.append((e, s))
 
   def _scan_expr(e: ir.Expr) -> None:
     if isinstance(e, ir.Prim):
@@ -3174,13 +3141,16 @@ def _collect_inf_sentinel_fields(
         s0 = _const_inf_sign_strict(e.args[0], var_inf)
         s1 = _const_inf_sign_strict(e.args[1], var_inf)
         if s0 is not None and s1 is None:
-          _propagate(e.args[1], {s0}, frozenset())
+          _enqueue(e.args[1], (s0, 0))
         elif s1 is not None and s0 is None:
-          _propagate(e.args[0], {s1}, frozenset())
+          _enqueue(e.args[0], (s1, 0))
+        elif e.args[0].type.kind == "f" or e.args[1].type.kind == "f":
+          _enqueue(e.args[0], (0,))
+          _enqueue(e.args[1], (0,))
       elif op in ("isinf", "isfinite") and len(e.args) == 1:
-        _propagate(e.args[0], {-1, 1}, frozenset())
+        _enqueue(e.args[0], (-1, 0, 1))
       elif op == "isnan" and len(e.args) == 1:
-        _propagate(e.args[0], {0}, frozenset())
+        _enqueue(e.args[0], (0,))
       for a in e.args:
         _scan_expr(a)
     elif isinstance(e, ir.Cast):
@@ -3194,14 +3164,80 @@ def _collect_inf_sentinel_fields(
         s = _const_inf_sign_strict(st.value, var_inf)
         if s is not None:
           var_inf[st.var.uid] = s
+        else:
+          var_inf.pop(st.var.uid, None)
       elif isinstance(st, ir.If):
         _scan_expr(st.cond)
+        saved_inf = dict(var_inf)
         _scan_block(st.then)
+        then_inf = dict(var_inf)
+        var_inf.clear()
+        var_inf.update(saved_inf)
         _scan_block(st.orelse)
+        for k, v in list(var_inf.items()):
+          if then_inf.get(k) != v:
+            var_inf.pop(k, None)
 
   _scan_block(block)
   for oe in out_exprs:
     _scan_expr(oe)
+
+  seen_vars: set[tuple[int, int]] = set()
+  seen_exprs: set[tuple[int, int]] = set()
+  work_pops = 0
+  while work:
+    e, sign = work.pop()
+    work_pops += 1
+    if isinstance(e, ir.Var):
+      if e.uid in input_field:
+        sentinel_fields.setdefault(input_field[e.uid], set()).add(sign)
+        continue
+      vkey = (e.uid, sign)
+      if vkey in seen_vars:
+        continue
+      seen_vars.add(vkey)
+      for d in var_defs.get(e.uid, ()):
+        work.append((d, sign))
+      continue
+    ekey = (id(e), sign)
+    if ekey in seen_exprs:
+      continue
+    seen_exprs.add(ekey)
+    if isinstance(e, ir.Cast):
+      if e.type.kind == "f" and e.arg.type.kind == "f":
+        work.append((e.arg, sign))
+      else:
+        for s in (-1, 0, 1):
+          work.append((e.arg, s))
+      continue
+    if isinstance(e, ir.Prim):
+      op = e.op
+      if op == "neg" and len(e.args) == 1:
+        work.append((e.args[0], -sign if sign != 0 else 0))
+      elif op == "pos" and len(e.args) == 1:
+        work.append((e.args[0], sign))
+      elif op in ("max", "min") and len(e.args) == 2:
+        work.append((e.args[0], sign))
+        work.append((e.args[1], sign))
+      elif op in ("abs", "fabs") and len(e.args) == 1:
+        if sign == 1:
+          work.append((e.args[0], -1))
+          work.append((e.args[0], 1))
+        elif sign == 0:
+          work.append((e.args[0], 0))
+      elif op == "select" and len(e.args) == 3:
+        work.append((e.args[1], sign))
+        work.append((e.args[2], sign))
+      else:
+        child_signs = (0,) if sign == 0 else (-1, 1)
+        for a in e.args:
+          for cs in child_signs:
+            work.append((a, cs))
+
+  if _stats is not None:
+    _stats["var_expansions"] = len(seen_vars)
+    _stats["expr_expansions"] = len(seen_exprs)
+    _stats["work_pops"] = work_pops
   return sentinel_fields
 
 
@@ -3211,6 +3247,7 @@ def _eval_ir_expr_sym_fin(
   env_fin: dict[int, int],
   *,
   exact_float_consts: bool = False,
+  positive_vars: frozenset[str] = frozenset(),
 ) -> tuple[Any, int]:
   if isinstance(e, ir.Var):
     if e.uid not in env:
@@ -3236,7 +3273,9 @@ def _eval_ir_expr_sym_fin(
       return _Rat(_Poly.const(e.value)), fin
     return _Rat(_Poly.const(e.value)), _const_fin_level(int(e.value))
   if isinstance(e, ir.Cast):
-    v, f = _eval_ir_expr_sym_fin(e.arg, env, env_fin, exact_float_consts=exact_float_consts)
+    v, f = _eval_ir_expr_sym_fin(
+      e.arg, env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+    )
     if isinstance(v, (_SymInf, _SymNaN)):
       if e.type is Bool or e.type.kind == "b":
         return _BOOL_TRUE, _FIN_UNIT
@@ -3277,38 +3316,61 @@ def _eval_ir_expr_sym_fin(
     op = e.op
     # Short-circuit constant boolean select/and/or before evaluating dead branches
     if op == "select":
-      c_val, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
+      c_val, _ = _eval_ir_expr_sym_fin(
+        e.args[0], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
       cond = _as_bool_expr(c_val)
       if cond == _BOOL_TRUE:
-        return _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
+        return _eval_ir_expr_sym_fin(
+          e.args[1], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+        )
       if cond == _BOOL_FALSE:
-        return _eval_ir_expr_sym_fin(e.args[2], env, env_fin, exact_float_consts=exact_float_consts)
-      vt, ft = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
-      vf, ff = _eval_ir_expr_sym_fin(e.args[2], env, env_fin, exact_float_consts=exact_float_consts)
+        return _eval_ir_expr_sym_fin(
+          e.args[2], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+        )
+      vt, ft = _eval_ir_expr_sym_fin(
+        e.args[1], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
+      vf, ff = _eval_ir_expr_sym_fin(
+        e.args[2], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
+      if _sym_equal(vt, vf):
+        return vt, _meet_fin(vt, ft, vf, ff)
       if isinstance(vt, (_SymInf, _SymNaN)) or isinstance(vf, (_SymInf, _SymNaN)):
         raise _SymOverflow
       return _make_piecewise(cond, vt, vf), _meet_fin(vt, ft, vf, ff)
     if op == "and":
-      a0, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
+      a0, _ = _eval_ir_expr_sym_fin(
+        e.args[0], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_FALSE:
         return _BOOL_FALSE, _FIN_UNIT
-      a1, _ = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
+      a1, _ = _eval_ir_expr_sym_fin(
+        e.args[1], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
         return _bool_and(b0, b1), _FIN_UNIT
       return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1)))), _FIN_FINITE
     if op == "or":
-      a0, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
+      a0, _ = _eval_ir_expr_sym_fin(
+        e.args[0], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_TRUE:
         return _BOOL_TRUE, _FIN_UNIT
-      a1, _ = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
+      a1, _ = _eval_ir_expr_sym_fin(
+        e.args[1], env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+      )
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
         return _bool_or(b0, b1), _FIN_UNIT
       return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1)))), _FIN_FINITE
-    evaled = [_eval_ir_expr_sym_fin(a, env, env_fin, exact_float_consts=exact_float_consts) for a in e.args]
+    evaled = [
+      _eval_ir_expr_sym_fin(a, env, env_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars)
+      for a in e.args
+    ]
     args = [v for v, _ in evaled]
     fins = [f for _, f in evaled]
     if op in ("lt", "le", "gt", "ge", "eq", "ne") and len(args) == 2:
@@ -3336,6 +3398,13 @@ def _eval_ir_expr_sym_fin(
           "ne": lhs_ord != rhs_ord,
         }[op]
         return (_BOOL_TRUE if cmp_res else _BOOL_FALSE), _FIN_UNIT
+      if positive_vars:
+        if isinstance(v1, _Rat) and v1.is_zero() and isinstance(v0, _Rat) and v0.is_poly():
+          if _is_strictly_positive_poly(v0.num, positive_vars):
+            return (_BOOL_TRUE if op in ("ne", "gt", "ge") else _BOOL_FALSE), _FIN_UNIT
+        if isinstance(v0, _Rat) and v0.is_zero() and isinstance(v1, _Rat) and v1.is_poly():
+          if _is_strictly_positive_poly(v1.num, positive_vars):
+            return (_BOOL_TRUE if op in ("ne", "lt", "le") else _BOOL_FALSE), _FIN_UNIT
       return _lift_binary(lambda x, y: _bool_cmp(op, x, y), v0, v1), _FIN_UNIT
     if op == "isinf":
       v0, f0 = args[0], fins[0]
@@ -3359,6 +3428,11 @@ def _eval_ir_expr_sym_fin(
         return _BOOL_FALSE, _FIN_UNIT
       raise _SymOverflow
     if any(isinstance(a, _SymNaN) for a in args):
+      if (
+        op in ("add", "sub", "mul", "div", "neg", "pos", "abs", "max", "min", "exp", "exp2", "log", "log2", "log1p")
+        and e.type.kind == "f"
+      ):
+        return _SYM_NAN, _FIN_UNKNOWN
       raise _SymOverflow
     if op == "neg":
       if isinstance(args[0], _SymInf):
@@ -3557,6 +3631,7 @@ def _eval_ir_block_sym_fin(
   *,
   env_fin: dict[int, int] | None = None,
   exact_float_consts: bool = False,
+  positive_vars: frozenset[str] = frozenset(),
 ) -> tuple[list[Any], list[int]]:
   """Symbolically evaluate a pure scalar IR block (Assign + pure If) to canonical expressions and finiteness levels."""
   cur = dict(env)
@@ -3569,11 +3644,15 @@ def _eval_ir_block_sym_fin(
   def run(stmts: list[ir.Stmt], state: dict[int, Any], fstate: dict[int, int]) -> tuple[dict[int, Any], dict[int, int]]:
     for s in stmts:
       if isinstance(s, ir.Assign):
-        v, f = _eval_ir_expr_sym_fin(s.value, state, fstate, exact_float_consts=exact_float_consts)
+        v, f = _eval_ir_expr_sym_fin(
+          s.value, state, fstate, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+        )
         state[s.var.uid] = v
         fstate[s.var.uid] = f
       elif isinstance(s, ir.If):
-        c_val, _ = _eval_ir_expr_sym_fin(s.cond, state, fstate, exact_float_consts=exact_float_consts)
+        c_val, _ = _eval_ir_expr_sym_fin(
+          s.cond, state, fstate, exact_float_consts=exact_float_consts, positive_vars=positive_vars
+        )
         cond = _as_bool_expr(c_val)
         if cond == _BOOL_TRUE:
           state, fstate = run(s.then, state, fstate)
@@ -3587,10 +3666,14 @@ def _eval_ir_block_sym_fin(
           fmerged: dict[int, int] = {}
           for k in all_keys:
             if k in s_then and k in s_else:
-              if isinstance(s_then[k], (_SymInf, _SymNaN)) or isinstance(s_else[k], (_SymInf, _SymNaN)):
+              if _sym_equal(s_then[k], s_else[k]):
+                merged[k] = s_then[k]
+                fmerged[k] = _meet_fin(s_then[k], f_then.get(k, _FIN_UNKNOWN), s_else[k], f_else.get(k, _FIN_UNKNOWN))
+              elif isinstance(s_then[k], (_SymInf, _SymNaN)) or isinstance(s_else[k], (_SymInf, _SymNaN)):
                 raise _SymOverflow
-              merged[k] = _make_piecewise(cond, s_then[k], s_else[k])
-              fmerged[k] = _meet_fin(s_then[k], f_then.get(k, _FIN_UNKNOWN), s_else[k], f_else.get(k, _FIN_UNKNOWN))
+              else:
+                merged[k] = _make_piecewise(cond, s_then[k], s_else[k])
+                fmerged[k] = _meet_fin(s_then[k], f_then.get(k, _FIN_UNKNOWN), s_else[k], f_else.get(k, _FIN_UNKNOWN))
             elif k in s_then:
               merged[k] = s_then[k]
               fmerged[k] = f_then.get(k, _FIN_UNKNOWN)
@@ -3605,7 +3688,10 @@ def _eval_ir_block_sym_fin(
     return state, fstate
 
   final, final_fin = run(block, cur, cur_fin)
-  outs = [_eval_ir_expr_sym_fin(e, final, final_fin, exact_float_consts=exact_float_consts) for e in out_exprs]
+  outs = [
+    _eval_ir_expr_sym_fin(e, final, final_fin, exact_float_consts=exact_float_consts, positive_vars=positive_vars)
+    for e in out_exprs
+  ]
   return [v for v, _ in outs], [f for _, f in outs]
 
 
@@ -6687,6 +6773,7 @@ def _analyze_combiner_ir_uncached(
         ys: list[Any],
         fx: list[int] | None = None,
         fy: list[int] | None = None,
+        positive_vars: frozenset[str] = frozenset(),
       ) -> tuple[list[Any], list[int]]:
         env = {v.uid: val for v, val in zip(g_left, xs, strict=True)}
         env.update({v.uid: val for v, val in zip(g_right, ys, strict=True)})
@@ -6699,7 +6786,7 @@ def _analyze_combiner_ir_uncached(
           efin[v.uid] = (
             fy[i] if fy is not None else (_FIN_UNKNOWN if isinstance(ys[i], (_SymInf, _SymNaN)) else _FIN_FINITE)
           )
-        return _eval_ir_block_sym_fin(g_block, env, g_outs, env_fin=efin)
+        return _eval_ir_block_sym_fin(g_block, env, g_outs, env_fin=efin, positive_vars=positive_vars)
 
       ab, ab_fin = _eval_sym_fin(sym_a, sym_b)
       bc, bc_fin = _eval_sym_fin(sym_b, sym_c)
@@ -6743,23 +6830,26 @@ def _analyze_combiner_ir_uncached(
           assoc = True
           used_nz = any_nz
 
-      # When the combiner explicitly tests a float field against +/-inf or isinf/isfinite,
-      # also verify associativity across all extended-real sentinel worlds (e.g. online_lse -inf).
+      # When the combiner explicitly tests a float field against +/-inf, isinf/isfinite/isnan,
+      # or float comparisons, verify associativity across all extended-IEEE sentinel worlds.
       inf_fields = _collect_inf_sentinel_fields(g_block, g_left, g_right, g_outs)
       if assoc and inf_fields:
-        inf_slots = [
+        inf_slots: list[tuple[str, int, tuple[Any, ...]]] = [
           (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b", "c")
         ]
         total_inf_worlds = math.prod(len(opts) for _, _, opts in inf_slots)
         if total_inf_worlds > 64:
           assoc = False
         else:
+          nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
           for combo in itertools.product(*(opts for _, _, opts in inf_slots)):
             if all(opt is None for opt in combo):
               continue
             sa, sb, sc = list(sym_a), list(sym_b), list(sym_c)
+            sentinel_slots: set[tuple[str, int]] = set()
             for (p_name, fi, _), opt in zip(inf_slots, combo, strict=True):
               if opt is not None:
+                sentinel_slots.add((p_name, fi))
                 sv = _sym_sentinel(opt)
                 if p_name == "a":
                   sa[fi] = sv
@@ -6767,11 +6857,47 @@ def _analyze_combiner_ir_uncached(
                   sb[fi] = sv
                 else:
                   sc[fi] = sv
-            ab_w, ab_w_fin = _eval_sym_fin(sa, sb)
-            bc_w, bc_w_fin = _eval_sym_fin(sb, sc)
-            lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin)
-            rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin)
-            ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=pos_vars_abc)
+            ok_w = False
+            nz_w = False
+            try:
+              ab_w, ab_w_fin = _eval_sym_fin(sa, sb, positive_vars=pos_vars_abc)
+              bc_w, bc_w_fin = _eval_sym_fin(sb, sc, positive_vars=pos_vars_abc)
+              lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin, positive_vars=pos_vars_abc)
+              rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin, positive_vars=pos_vars_abc)
+              ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=pos_vars_abc)
+            except _SymOverflow:
+              ok_w = False
+            if not ok_w and nn_list_inf:
+              sub_nn = [(p, fi) for fi in nn_list_inf for p in ("a", "b", "c") if (p, fi) not in sentinel_slots]
+              if sub_nn:
+                all_sub_ok = True
+                for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                  sa2, sb2, sc2 = list(sa), list(sb), list(sc)
+                  pos_w = set(pos_vars_abc)
+                  for (p_name, fi), is_pos in zip(sub_nn, bits, strict=True):
+                    if is_pos:
+                      pos_w.add(f"{p_name}_{fi}")
+                    elif p_name == "a":
+                      sa2[fi] = _RAT_ZERO
+                    elif p_name == "b":
+                      sb2[fi] = _RAT_ZERO
+                    else:
+                      sc2[fi] = _RAT_ZERO
+                  pos_wf = frozenset(pos_w)
+                  try:
+                    ab_s, ab_s_fin = _eval_sym_fin(sa2, sb2, positive_vars=pos_wf)
+                    bc_s, bc_s_fin = _eval_sym_fin(sb2, sc2, positive_vars=pos_wf)
+                    lhs_s, _ = _eval_sym_fin(ab_s, sc2, fx=ab_s_fin, positive_vars=pos_wf)
+                    rhs_s, _ = _eval_sym_fin(sa2, bc_s, fy=bc_s_fin, positive_vars=pos_wf)
+                    sub_ok, sub_nz = _sym_equiv_all_worlds(lhs_s, rhs_s, positive_vars=pos_wf)
+                  except _SymOverflow:
+                    sub_ok = False
+                    sub_nz = False
+                  if not sub_ok:
+                    all_sub_ok = False
+                    break
+                  nz_w = nz_w or sub_nz
+                ok_w = all_sub_ok
             if not ok_w:
               assoc = False
               break
@@ -6822,26 +6948,61 @@ def _analyze_combiner_ir_uncached(
               break
           comm = all_ok_c
         if comm and inf_fields:
-          inf_slots_ab = [
+          inf_slots_ab: list[tuple[str, int, tuple[Any, ...]]] = [
             (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b")
           ]
           if math.prod(len(opts) for _, _, opts in inf_slots_ab) > 32:
             comm = False
           else:
+            nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
             for combo in itertools.product(*(opts for _, _, opts in inf_slots_ab)):
               if all(opt is None for opt in combo):
                 continue
               sa, sb = list(sym_a), list(sym_b)
+              sentinel_slots_ab: set[tuple[str, int]] = set()
               for (p_name, fi, _), opt in zip(inf_slots_ab, combo, strict=True):
                 if opt is not None:
+                  sentinel_slots_ab.add((p_name, fi))
                   sv = _sym_sentinel(opt)
                   if p_name == "a":
                     sa[fi] = sv
                   else:
                     sb[fi] = sv
-              ok_w, _ = _sym_equiv_all_worlds(
-                _eval_sym_fin(sa, sb)[0], _eval_sym_fin(sb, sa)[0], positive_vars=pos_vars_ab
-              )
+              try:
+                ok_w, _ = _sym_equiv_all_worlds(
+                  _eval_sym_fin(sa, sb, positive_vars=pos_vars_ab)[0],
+                  _eval_sym_fin(sb, sa, positive_vars=pos_vars_ab)[0],
+                  positive_vars=pos_vars_ab,
+                )
+              except _SymOverflow:
+                ok_w = False
+              if not ok_w and nn_list_inf:
+                sub_nn = [(p, fi) for fi in nn_list_inf for p in ("a", "b") if (p, fi) not in sentinel_slots_ab]
+                if sub_nn:
+                  all_sub_ok = True
+                  for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                    sa2, sb2 = list(sa), list(sb)
+                    pos_w = set(pos_vars_ab)
+                    for (p_name, fi), is_pos in zip(sub_nn, bits, strict=True):
+                      if is_pos:
+                        pos_w.add(f"{p_name}_{fi}")
+                      elif p_name == "a":
+                        sa2[fi] = _RAT_ZERO
+                      else:
+                        sb2[fi] = _RAT_ZERO
+                    pos_wf = frozenset(pos_w)
+                    try:
+                      sub_ok, _ = _sym_equiv_all_worlds(
+                        _eval_sym_fin(sa2, sb2, positive_vars=pos_wf)[0],
+                        _eval_sym_fin(sb2, sa2, positive_vars=pos_wf)[0],
+                        positive_vars=pos_wf,
+                      )
+                    except _SymOverflow:
+                      sub_ok = False
+                    if not sub_ok:
+                      all_sub_ok = False
+                      break
+                  ok_w = all_sub_ok
               if not ok_w:
                 comm = False
                 break
@@ -6868,18 +7029,51 @@ def _analyze_combiner_ir_uncached(
               break
           idem = all_ok_i
         if idem and inf_fields:
-          inf_slots_a = [(fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items())]
+          inf_slots_a: list[tuple[int, tuple[Any, ...]]] = [
+            (fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items())
+          ]
           if math.prod(len(opts) for _, opts in inf_slots_a) > 16:
             idem = False
           else:
+            nn_list_inf = sorted(g_nn) if (g_nn and len(g_nn) <= 2) else []
             for combo in itertools.product(*(opts for _, opts in inf_slots_a)):
               if all(opt is None for opt in combo):
                 continue
               sa = list(sym_a)
+              sentinel_slots_a: set[int] = set()
               for (fi, _), opt in zip(inf_slots_a, combo, strict=True):
                 if opt is not None:
+                  sentinel_slots_a.add(fi)
                   sa[fi] = _sym_sentinel(opt)
-              ok_w, _ = _sym_equiv_all_worlds(_eval_sym_fin(sa, sa)[0], sa, positive_vars=pos_vars_a)
+              try:
+                ok_w, _ = _sym_equiv_all_worlds(
+                  _eval_sym_fin(sa, sa, positive_vars=pos_vars_a)[0], sa, positive_vars=pos_vars_a
+                )
+              except _SymOverflow:
+                ok_w = False
+              if not ok_w and nn_list_inf:
+                sub_nn = [fi for fi in nn_list_inf if fi not in sentinel_slots_a]
+                if sub_nn:
+                  all_sub_ok = True
+                  for bits in itertools.product((False, True), repeat=len(sub_nn)):
+                    sa2 = list(sa)
+                    pos_w = set(pos_vars_a)
+                    for fi, is_pos in zip(sub_nn, bits, strict=True):
+                      if is_pos:
+                        pos_w.add(f"a_{fi}")
+                      else:
+                        sa2[fi] = _RAT_ZERO
+                    pos_wf = frozenset(pos_w)
+                    try:
+                      sub_ok, _ = _sym_equiv_all_worlds(
+                        _eval_sym_fin(sa2, sa2, positive_vars=pos_wf)[0], sa2, positive_vars=pos_wf
+                      )
+                    except _SymOverflow:
+                      sub_ok = False
+                    if not sub_ok:
+                      all_sub_ok = False
+                      break
+                  ok_w = all_sub_ok
               if not ok_w:
                 idem = False
                 break

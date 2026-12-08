@@ -150,8 +150,7 @@ def test_scalar_and_multi_reduction_lifting():
     for i in range(x.shape[0]):
       v = x[i] * x[i] - 1.0
       s += v
-      if v > m:
-        m = v
+      m = np.maximum(m, v)
     return s, m
 
   @par.jit
