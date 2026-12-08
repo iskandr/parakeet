@@ -55,7 +55,7 @@ def _best_lift(val, idx):
 
 
 def _best_merge(a, b):
-  take_a = a.score <= b.score
+  take_a = np.isnan(a.score) | ((~np.isnan(b.score)) & (a.score <= b.score))
   return _CoupledBest(
     np.where(take_a, a.score, b.score),
     np.where(take_a, a.idx, b.idx),

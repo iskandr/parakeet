@@ -272,7 +272,10 @@ def test_carried_witness_tropical_pre_elimination():
 
   fa, fb, fres = ir.Var("fa", Float32), ir.Var("fb", Float32), ir.Var("fres", Float32)
   ca, cb, cres = ir.Var("ca", Int64), ir.Var("cb", Int64), ir.Var("cres", Int64)
-  cond = ops.prim("le", (fa, fb), Bool)
+  cond = ops.lor(
+    ops.prim("isnan", (fa,), Bool),
+    ops.land(ops.lnot(ops.prim("isnan", (fb,), Bool)), ops.prim("le", (fa, fb), Bool)),
+  )
   carry = ir.Carry(cres, vj, ca, cb, ops.prim("select", (cond, ca, cb), Int64))
   fold = ir.Fold(fres, score, fa, fb, [], ops.prim("min", (fa, fb), Float32), None, "min", None, carries=[carry])
   red = ir.IndexReduce((n_j, n_k), (vj, vk), [], [fold], r_scope, m_scope)

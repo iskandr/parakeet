@@ -218,21 +218,27 @@ def _replace_subexpr(e: Expr, target_key: object, repl: Expr) -> Expr:
 
 
 def _normalize_minmax_select(e: Expr) -> Expr:
-  """Normalize ``select(x >= y, x, y)`` -> ``max(x, y)`` and ``select(x <= y, x, y)`` -> ``min(x, y)``."""
-  if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3:
+  """Normalize non-float ``select(x >= y, x, y)`` -> ``max(x, y)`` and ``select(x <= y, x, y)`` -> ``min(x, y)``.
+
+  On floating-point types ``select(x >= y, x, y)`` is not equivalent to NaN-propagating
+  ``Prim("max", (x, y))`` (for example ``select(NaN >= y, NaN, y) == y``, whereas
+  ``max(NaN, y) == NaN``), so floating-point selects are never rewritten here.
+  """
+  if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3 and not e.type.is_float:
     cond, tv, fv = e.args
     if isinstance(cond, Prim) and len(cond.args) == 2:
       a, b = cond.args
-      if cond.op in ("gt", "ge"):
-        if ir.same(a, tv) and ir.same(b, fv):
-          return ops.prim("max", (tv, fv), e.type)
-        if ir.same(a, fv) and ir.same(b, tv):
-          return ops.prim("min", (tv, fv), e.type)
-      elif cond.op in ("lt", "le"):
-        if ir.same(a, tv) and ir.same(b, fv):
-          return ops.prim("min", (tv, fv), e.type)
-        if ir.same(a, fv) and ir.same(b, tv):
-          return ops.prim("max", (tv, fv), e.type)
+      if not a.type.is_float and not b.type.is_float:
+        if cond.op in ("gt", "ge"):
+          if ir.same(a, tv) and ir.same(b, fv):
+            return ops.prim("max", (tv, fv), e.type)
+          if ir.same(a, fv) and ir.same(b, tv):
+            return ops.prim("min", (tv, fv), e.type)
+        elif cond.op in ("lt", "le"):
+          if ir.same(a, tv) and ir.same(b, fv):
+            return ops.prim("min", (tv, fv), e.type)
+          if ir.same(a, fv) and ir.same(b, tv):
+            return ops.prim("max", (tv, fv), e.type)
   return e
 
 

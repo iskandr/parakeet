@@ -187,7 +187,27 @@ def test_inspect_welford_kadane_witness_affine_quaternion():
       return a
     return b
 
+  def argmin_left_nan_safe(a, b):
+    if np.isnan(a[0]) or (not np.isnan(b[0]) and a[0] <= b[0]):
+      return a
+    return b
+
+  def argmin_right_nan_safe(a, b):
+    if (np.isnan(b[0]) or b[0] <= a[0]) and not np.isnan(a[0]):
+      return b
+    return a
+
   for fn in (argmin_left, argmin_right):
+    s_arg_int = par.inspect_algebraic_properties(fn, (1, 0), (2, 1))
+    assert s_arg_int.is_associative
+    assert s_arg_int.combiner_laws[0].kind == "witnessed_monoid"
+    assert s_arg_int.combiner_laws[0].idempotent
+    assert s_arg_int.combiner_laws[0].exactness is Exactness.EXACT
+    # Unguarded float comparisons are non-associative under IEEE NaN.
+    s_arg_flt = par.inspect_algebraic_properties(fn, (1.0, 0), (2.0, 1))
+    assert not s_arg_flt.is_associative
+
+  for fn in (argmin_left_nan_safe, argmin_right_nan_safe):
     s_arg = par.inspect_algebraic_properties(fn, (1.0, 0), (2.0, 1))
     assert s_arg.is_associative
     assert s_arg.combiner_laws[0].kind == "witnessed_monoid"
@@ -641,3 +661,121 @@ def test_nan_guard_rejects_reassociation():
   x, y, z = float("nan"), 2, 3
   assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
   assert not law.associative
+
+
+def test_issue_372_float32_select_comparison_scan_and_reduce():
+  """Regression test for #372: unguarded float comparisons (`a if a >= b else b` and
+  self-comparison `a != a`) are non-associative under NaN; neither `analyze_combiner_ir`
+  nor `tile_scan` may regroup or rewrite them into NaN-propagating `max`/`min`."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+
+  # Witness 1: a if a >= b else b (fails associativity on (1.0, nan, 0.0))
+  out_prefer = ir.Prim("select", (ir.Prim("ge", (a, b), ap.Bool), a, b), f)
+  (law_prefer,) = ap.analyze_combiner_ir([], [a], [b], [out_prefer], use_cache=False)
+  assert not law_prefer.associative
+  f_pref = lambda x, y: ap._eval_ir_expr_ieee(out_prefer, {a.uid: x, b.uid: y})  # noqa: E731
+  assert (f_pref(f_pref(1.0, float("nan")), 0.0), f_pref(1.0, f_pref(float("nan"), 0.0))) == (0.0, 1.0)
+
+  # Witness 2: self-comparison NaN guard `a != a`
+  out_self_ne = ir.Prim(
+    "select", (ir.Prim("ne", (a, a), ap.Bool), ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f
+  )
+  (law_ne,) = ap.analyze_combiner_ir([], [a], [b], [out_self_ne], use_cache=False)
+  assert not law_ne.associative
+  f_ne = lambda x, y: ap._eval_ir_expr_ieee(out_self_ne, {a.uid: x, b.uid: y})  # noqa: E731
+  assert (f_ne(f_ne(float("nan"), 2.0), 3.0), f_ne(float("nan"), f_ne(2.0, 3.0))) == (4.0, 6.0)
+
+  # End-to-end scan and reduce differential check on both C and multicore backends
+  def prefer(x, y):
+    return x if x >= y else y
+
+  @par.jit
+  def scan_prefer(arr):
+    return par.scan(prefer, arr)
+
+  @par.jit
+  def reduce_prefer(arr):
+    return par.reduce(prefer, arr)
+
+  x = np.zeros(4096, dtype=np.float32)
+  x[0] = np.float32(1.0)
+  x[2048] = np.float32(np.nan)
+  ref_scan = np.empty_like(x)
+  acc = x[0]
+  ref_scan[0] = acc
+  for i in range(1, len(x)):
+    acc = acc if acc >= x[i] else x[i]
+    ref_scan[i] = acc
+
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      got_scan = scan_prefer(x)
+    np.testing.assert_equal(got_scan, ref_scan)
+
+  x_red = np.zeros(8192, dtype=np.float32)
+  x_red[0] = np.float32(1.0)
+  x_red[4096] = np.float32(np.nan)
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      got_red = reduce_prefer(x_red)
+    np.testing.assert_equal(got_red, np.float32(0.0))
+
+
+def test_issue_373_isfinite_and_isinf_nan_branch_rejects_reassociation():
+  """Regression test for #373: `isfinite`/`isinf` combiners that branch on NaN must
+  include the NaN sentinel world and reject false associativity proofs."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  not_fin = ir.Prim("not", (ir.Prim("isfinite", (a,), ap.Bool),), ap.Bool)
+  not_inf = ir.Prim("not", (ir.Prim("isinf", (a,), ap.Bool),), ap.Bool)
+  cond_nan_via_fin_inf = ir.Prim("and", (not_fin, not_inf), ap.Bool)
+  out = ir.Prim("select", (cond_nan_via_fin_inf, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+  (law,) = ap.analyze_combiner_ir([], [a], [b], [out], use_cache=False)
+
+  def combine(x, y):
+    return ap._eval_ir_expr_ieee(out, {a.uid: x, b.uid: y})
+
+  x, y, z = float("nan"), 2, 3
+  assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
+  assert not law.associative
+
+
+def test_issue_377_sentinel_analysis_linear_on_reconvergent_dag():
+  """Regression test for #377: `_collect_inf_sentinel_fields` must memoize `(var, sign)`
+  expansions so reconvergent assignment DAGs run in linear rather than `O(2^N)` time."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  depth = 20
+  block: list[ir.Stmt] = []
+  cur = a
+  for i in range(depth):
+    nxt = ir.Var(f"x{i}", f)
+    block.append(ir.Assign(nxt, ir.Prim("max", (cur, cur), f)))
+    cur = nxt
+  cond = ir.Prim("eq", (cur, ir.Const(float("-inf"), f)), ap.Bool)
+  out = ir.Prim("select", (cond, b, ir.Prim("max", (a, b), f)), f)
+
+  stats: dict[str, int] = {}
+  sentinels = ap._collect_inf_sentinel_fields(block, [a], [b], [out], _stats=stats)
+  assert sentinels == {0: {-1, 0}}
+  # Linear in depth * |sentinel tags| (at most 3 tags per var), never exponential 2^20.
+  assert stats["var_expansions"] <= 3 * (depth + 1)
+  assert stats["work_pops"] <= 20 * (depth + 1)
+
+  # Confirm full combiner analysis also completes cleanly and proves associativity for max
+  # when the `-inf` branch matches `max(-inf, b) == b` (or rejects when non-associative).
+  out_assoc = ir.Prim("select", (cond, ir.Prim("max", (a, b), f), ir.Prim("max", (a, b), f)), f)
+  (law_assoc,) = ap.analyze_combiner_ir(block, [a], [b], [out_assoc], use_cache=False)
+  assert law_assoc.associative

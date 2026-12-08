@@ -2053,7 +2053,7 @@ def _parse_einsum_sublist(el, sublist) -> tuple[list[int], list[int] | None]:
       if suffix is not None:
         raise el.error(StaticValueError, "einsum: multiple ellipses in one subscript list")
       suffix = []
-    elif isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+    elif isinstance(item, int) and not isinstance(item, bool) and 0 <= item < 52:
       if suffix is None:
         prefix.append(item)
       else:
@@ -2176,10 +2176,14 @@ def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"
     else:
       out_labels = r_pre + ell_labels + r_suf
 
-  # NumPy returns a direct writable view (ignoring dtype/casting) for unary non-contracting
-  # subscripts such as diagonal ("ii->i") or transpose ("ji->ij").
+  # NumPy returns an independent scalar for rank-zero unary einsum ("->") and a direct
+  # writable view (ignoring dtype/casting) for positive-rank unary non-contracting subscripts
+  # such as diagonal ("ii->i") or transpose ("ji->ij").
   if len(arrs) == 1 and set(labels[0]) == set(out_labels):
     a0 = arrs[0]
+    if not out_labels:
+      return el.tmp(el.elem(a0, ()), "x")
+    el.force_inplace(a0)
     in_lbls = labels[0]
     out_pos = {lbl: j for j, lbl in enumerate(out_labels)}
     out_shape: list[Expr] = [ZERO] * len(out_labels)

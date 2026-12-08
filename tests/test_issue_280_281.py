@@ -1076,3 +1076,127 @@ def test_issue_369_unary_einsum_diagonal_and_transpose_views(compiled_fn, ref_fn
   assert np.shares_memory(got, a)
   got.flat[0] = 123.0
   assert a[0, 0] == 123.0
+
+
+def test_issue_374_unary_einsum_view_of_computed_array():
+  """Regression test for #374: unary non-contracting einsum on a computed array must
+  materialize the base in place so mutations through the returned view update the base
+  (both in-function and after return), while explicit `.copy()` stays independent."""
+
+  @par.jit
+  def diag_mutate_computed(x):
+    b = x + 1.0
+    d = np.einsum("ii->i", b)
+    d[1] = 17.0
+    return b, d
+
+  @par.jit
+  def transpose_mutate_computed(x):
+    b = x + 1.0
+    t = np.einsum("ij->ji", b)
+    t[0, 1] = 17.0
+    return b, t
+
+  @par.jit
+  def diag_copy_stays_independent(x):
+    b = x + 1.0
+    d = np.einsum("ii->i", b)
+    c = d.copy()
+    c[1] = -99.0
+    return b, c
+
+  x = np.arange(9, dtype=np.float64).reshape(3, 3)
+
+  ref_b = x + 1.0
+  ref_d = np.einsum("ii->i", ref_b)
+  ref_d[1] = 17.0
+  with par.options(backend="c", verify=True):
+    got_b, got_d = diag_mutate_computed(x)
+  np.testing.assert_array_equal(got_b, ref_b)
+  np.testing.assert_array_equal(got_d, ref_d)
+  assert got_b[1, 1] == 17.0
+  assert got_d.strides == ref_d.strides
+  assert got_d.flags.writeable is True
+  assert np.shares_memory(got_b, got_d)
+  got_d[0] = 99.0
+  assert got_b[0, 0] == 99.0
+
+  ref_tb = x + 1.0
+  ref_t = np.einsum("ij->ji", ref_tb)
+  ref_t[0, 1] = 17.0
+  with par.options(backend="c", verify=True):
+    got_tb, got_t = transpose_mutate_computed(x)
+  np.testing.assert_array_equal(got_tb, ref_tb)
+  np.testing.assert_array_equal(got_t, ref_t)
+  assert got_tb[1, 0] == 17.0
+  assert got_t.strides == ref_t.strides
+  assert np.shares_memory(got_tb, got_t)
+  got_t[2, 0] = 88.0
+  assert got_tb[0, 2] == 88.0
+
+  with par.options(backend="c", verify=True):
+    cb, cc = diag_copy_stays_independent(x)
+  assert cb[1, 1] == 5.0
+  assert cc[1] == -99.0
+  assert not np.shares_memory(cb, cc)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int64])
+def test_issue_375_rank_zero_einsum_returns_independent_scalar(dtype):
+  """Regression test for #375: rank-zero unary einsum (`"->"` and interleaved `[], []`)
+  returns an independent NumPy scalar matching NumPy, never a writable 0-D alias."""
+
+  @par.jit
+  def einsum_str_0d(x):
+    return np.einsum("->", x)
+
+  @par.jit
+  def einsum_interleaved_0d(x):
+    return np.einsum(x, [], [])
+
+  @par.jit
+  def einsum_computed_0d(x):
+    return np.einsum("->", x + dtype(1))
+
+  x = np.array(3, dtype=dtype)
+  ref_s = np.einsum("->", x)
+  ref_i = np.einsum(x, [], [])
+  ref_c = np.einsum("->", x + dtype(1))
+  with par.options(backend="c", verify=True):
+    got_s = einsum_str_0d(x)
+    got_i = einsum_interleaved_0d(x)
+    got_c = einsum_computed_0d(x)
+
+  for got, ref in ((got_s, ref_s), (got_i, ref_i), (got_c, ref_c)):
+    assert type(got) is type(ref)
+    assert not isinstance(got, np.ndarray)
+    assert got.dtype == ref.dtype == np.dtype(dtype)
+    assert got == ref
+    assert not np.shares_memory(x, got)
+
+
+def test_issue_376_interleaved_einsum_integer_label_bounds():
+  """Regression test for #376: interleaved einsum integer labels must be in `[0, 52)`,
+  matching NumPy (51 and Ellipsis succeed; -1, 52, and larger labels raise)."""
+
+  @par.jit
+  def valid_label_51(a):
+    return np.einsum(a, [51, 1], [1, 51])
+
+  @par.jit
+  def valid_ellipsis_51(a):
+    return np.einsum(a, [Ellipsis, 51, 1], [Ellipsis, 1, 51])
+
+  a = np.arange(6, dtype=np.float64).reshape(2, 3)
+  with par.options(backend="c", verify=True):
+    np.testing.assert_array_equal(valid_label_51(a), np.einsum(a, [51, 1], [1, 51]))
+    np.testing.assert_array_equal(valid_ellipsis_51(a), np.einsum(a, [Ellipsis, 51, 1], [Ellipsis, 1, 51]))
+
+  for bad_label in (-1, 52, 100):
+
+    @par.jit
+    def bad_einsum(arr, lbl=bad_label):
+      return np.einsum(arr, [lbl, 1], [1, lbl])
+
+    with pytest.raises((ValueError, par.StaticValueError)):
+      bad_einsum(a)

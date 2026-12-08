@@ -143,8 +143,9 @@ class BestHit(NamedTuple):
 
 
 def better_hit(left, right):
-  # Highest Tanimoto similarity wins; ties preserve the first library compound.
-  return right if right.sim > left.sim else left
+  # Highest Tanimoto similarity wins; ties preserve the first library compound (and first NaN wins).
+  right_wins = (np.isnan(right.sim) or right.sim > left.sim) and not np.isnan(left.sim)
+  return right if right_wins else left
 
 
 @par.jit

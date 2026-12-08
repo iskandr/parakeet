@@ -269,7 +269,7 @@ def _logaddexp_op(a, b):
 
 
 def _argmax_pair(a, b):
-  if a[0] >= b[0]:
+  if np.isnan(a[0]) or (not np.isnan(b[0]) and a[0] >= b[0]):
     return a
   return b
 
@@ -366,12 +366,16 @@ def test_algebraic_signature_scalar_combiners():
   assert s_min.identity is not None and math.isinf(s_min.identity.value) and s_min.identity.value > 0
   assert s_min.absorbing is not None and math.isinf(s_min.absorbing.value) and s_min.absorbing.value < 0
 
-  # a if a >= b else b -> semilattice
-  s_maxif = par.algebraic_signature(_max_if, 1.0, 2.0)
-  assert s_maxif.monoid_kind == "semilattice"
-  assert s_maxif.associative is not None and s_maxif.associative.holds
-  assert s_maxif.commutative is not None and s_maxif.commutative.holds
-  assert s_maxif.idempotent is not None and s_maxif.idempotent.holds
+  # a if a >= b else b -> exact semilattice on integers, non-associative on floats (NaN breaks regrouping)
+  s_maxif_i = par.algebraic_signature(_max_if, np.int64(1), np.int64(2))
+  assert s_maxif_i.monoid_kind == "semilattice"
+  assert s_maxif_i.associative is not None and s_maxif_i.associative.holds
+  assert s_maxif_i.commutative is not None and s_maxif_i.commutative.holds
+  assert s_maxif_i.idempotent is not None and s_maxif_i.idempotent.holds
+
+  s_maxif_f = par.algebraic_signature(_max_if, 1.0, 2.0)
+  assert s_maxif_f.monoid_kind == "non_associative"
+  assert s_maxif_f.associative is not None and not s_maxif_f.associative.holds
 
   # logaddexp
   s_lae = par.algebraic_signature(_logaddexp_op, 1.0, 2.0)

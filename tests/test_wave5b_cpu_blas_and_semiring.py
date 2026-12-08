@@ -663,12 +663,16 @@ def test_carried_equation_generalized_custom_selective_combiners():
   hardcoded min/max primitives), including custom fold.combine blocks and boolean
   selective witnesses, while rejecting non-idempotent or carry-dependent combiners."""
 
-  # 1. Custom fold.combine block (`take_b = fb < fa`, `score = min(fa, fb)`, `fold.op = None`)
+  # 1. Custom fold.combine block (`take_b = (isnan(fb) or fb < fa) and not isnan(fa)`, `score = min(fa, fb)`, `fold.op = None`)
   def custom_combine_min(score, vj, init):
     fa, fb, fres = ir.Var("fa", Float32), ir.Var("fb", Float32), ir.Var("fres", Float32)
     ca, cb, cres = ir.Var("ca", Int64), ir.Var("cb", Int64), ir.Var("cres", Int64)
     take_b = ir.Var("take_b", Bool)
-    blk = [ir.Assign(take_b, ops.prim("lt", (fb, fa), Bool))]
+    better = ops.land(
+      ops.lor(ops.prim("lt", (fb, fa), Bool), ops.prim("isnan", (fb,), Bool)),
+      ops.lnot(ops.prim("isnan", (fa,), Bool)),
+    )
+    blk = [ir.Assign(take_b, better)]
     carry = ir.Carry(cres, vj, ca, cb, ops.prim("select", (take_b, cb, ca), Int64))
     fold = ir.Fold(fres, score, fa, fb, blk, ops.prim("min", (fa, fb), Float32), init, None, None, carries=[carry])
     return fold, fres, cres
