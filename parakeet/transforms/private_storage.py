@@ -476,6 +476,116 @@ class _ScratchCloner(Cloner):
       return ir.RtCall(e.name, tuple(self.expr(a) for a in e.args), e.type, e.pure)
     return super().expr(e)
 
+  def _lower_private_scatter(self, s):
+    if (
+      not s.shape
+      or len(s.shape) != len(s.index)
+      or not s.updates
+      or any(u.buf.uid not in self.bases for u in s.updates)
+    ):
+      raise _CannotLift
+    dims = [self.expr(d) for d in s.shape]
+    parent_sc = self.scopes.get(id(s.scope.parent), self.home)
+    loop_scopes = []
+    for _ in dims:
+      sc = ir.Scope("loop", parent_sc if not loop_scopes else loop_scopes[-1])
+      loop_scopes.append(sc)
+    inner_scope = loop_scopes[-1]
+    self.scopes[id(s.scope)] = inner_scope
+    ivs = [self.var(iv) for iv in s.index]
+
+    body = self.block(s.body)
+    trailing_release = None
+    if body and isinstance(body[-1], ir.ReleaseScope) and body[-1].scope is inner_scope:
+      trailing_release = body.pop()
+
+    stores = []
+    pos_v = ir.Var("sc_idx", ops.I)
+    stores.append(ir.Assign(pos_v, self.expr(s.target)))
+    idx = 0
+    while idx < len(s.updates):
+      u = s.updates[idx]
+      if u.op == "fold":
+        if u.fold is None:
+          raise _CannotLift
+        f = self.fold(u.fold)
+        n_carries = len(f.carries)
+        if n_carries == 0:
+          elt = u.buf.type.elt
+          dst = self.buffers[elt]
+          addr_v = ir.Var("sc_addr", ops.I)
+          cur_v = ir.Var("sc_cur", elt)
+          rhs_v = ir.Var("sc_rhs", elt)
+          stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
+          stores.append(ir.Assign(cur_v, ir.Load(dst, addr_v)))
+          stores.append(ir.Assign(rhs_v, ops.cast(self.expr(u.value), elt)))
+          ccl = Cloner({f.a.uid: cur_v, f.b.uid: rhs_v}, home=inner_scope)
+          stores.extend(ccl.block(f.combine))
+          stores.append(ir.Store(dst, addr_v, ops.cast(ccl.expr(f.combined), elt)))
+        else:
+          grp_u = s.updates[idx : idx + 1 + n_carries]
+          if len(grp_u) != 1 + n_carries:
+            raise _CannotLift
+          addr_vars = []
+          cur_vars = []
+          rhs_vars = []
+          for k, uk in enumerate(grp_u):
+            kelt = uk.buf.type.elt
+            kdst = self.buffers[kelt]
+            av = ir.Var(f"sc_addr_{k}", ops.I)
+            cv = ir.Var(f"sc_cur_{k}", kelt)
+            rv = ir.Var(f"sc_rhs_{k}", kelt)
+            stores.append(ir.Assign(av, self.address(uk.buf, pos_v)))
+            stores.append(ir.Assign(cv, ir.Load(kdst, av)))
+            stores.append(ir.Assign(rv, ops.cast(self.expr(uk.value), kelt)))
+            addr_vars.append(av)
+            cur_vars.append(cv)
+            rhs_vars.append(rv)
+          ccl_map = {f.a.uid: cur_vars[0], f.b.uid: rhs_vars[0]}
+          for k, ck in enumerate(f.carries):
+            ccl_map[ck.a.uid] = cur_vars[k + 1]
+            ccl_map[ck.b.uid] = rhs_vars[k + 1]
+          ccl = Cloner(ccl_map, home=inner_scope)
+          stores.extend(ccl.block(f.combine))
+          comb_exprs = [f.combined, *(ck.combined for ck in f.carries)]
+          nxt_vars = []
+          for k, (ce, uk) in enumerate(zip(comb_exprs, grp_u, strict=True)):
+            nv = ir.Var(f"sc_nxt_{k}", uk.buf.type.elt)
+            stores.append(ir.Assign(nv, ops.cast(ccl.expr(ce), uk.buf.type.elt)))
+            nxt_vars.append(nv)
+          for uk, av, nv in zip(grp_u, addr_vars, nxt_vars, strict=True):
+            stores.append(ir.Store(self.buffers[uk.buf.type.elt], av, nv))
+        idx += 1 + n_carries
+        continue
+      if u.op == "fold_carry":
+        raise _CannotLift
+      elt = u.buf.type.elt
+      dst = self.buffers[elt]
+      addr_v = ir.Var("sc_addr", ops.I)
+      val = ops.cast(self.expr(u.value), elt)
+      stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
+      if u.op == "assign":
+        stores.append(ir.Store(dst, addr_v, val))
+      elif u.op in ops.ALL_OPS:
+        stores.append(ir.Store(dst, addr_v, ops.prim(u.op, (ir.Load(dst, addr_v), val), elt)))
+      else:
+        raise _CannotLift
+      idx += 1
+
+    if s.where is not None:
+      body.append(ir.If(self.expr(s.where), stores, []))
+    else:
+      body.extend(stores)
+    if trailing_release is not None or inner_scope.owned:
+      body.append(trailing_release or ir.ReleaseScope(inner_scope))
+
+    cur_body = body
+    node = None
+    for iv, dim, sc in reversed(list(zip(ivs, dims, loop_scopes, strict=True))):
+      node = ir.ForRange(iv, ops.ZERO, dim, ops.ONE, cur_body, sc)
+      cur_body = [node]
+    return node
+
   def stmt(self, s):
     if isinstance(s, ir.Alloc):
       if not s.zero:
@@ -493,9 +603,9 @@ class _ScratchCloner(Cloner):
       return ir.Comment("workspace lifetime belongs to the outer tile")
     if isinstance(s, ir.Store) and s.buf.uid in self.bases:
       return ir.Store(self.buffers[s.buf.type.elt], self.address(s.buf, s.index), self.expr(s.value), s.atomic)
-    if isinstance(
-      s, (ir.IndexScatter, ir.IndexScan, ir.IndexTile, ir.IndexExpand, ir.IndexFilter, ir.IndexWavefront, ir.ParLoop)
-    ):
+    if isinstance(s, ir.IndexScatter):
+      return self._lower_private_scatter(s)
+    if isinstance(s, (ir.IndexScan, ir.IndexTile, ir.IndexExpand, ir.IndexFilter, ir.IndexWavefront, ir.ParLoop)):
       raise _CannotLift
     return super().stmt(s)
 

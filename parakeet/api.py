@@ -215,6 +215,8 @@ class Specialization:
     self.torch_cuda = False
     self._algebra_source = None
     self._algebra_cache = None
+    self._algebraic_signature = None
+    self._fast_math = bool(config.fast_math)
     self._footprint_cache = None
 
   # ---- introspection ---------------------------------------------------------
@@ -267,6 +269,29 @@ class Specialization:
         result_spec = self.result_spec
       self._algebra_cache = summarize_function_ir(op_fn, names, self.keys[0], result_spec)
     return self._algebra_cache
+
+  @property
+  def algebraic_signature(self):
+    """Post-specialization algebraic type signature for this compiled :class:`Specialization`.
+
+    Lazily inferred on first access (zero compile-time overhead during compilation) and cached.
+    Reports qualified exactness, caveats, monoid classification, identity/absorbing elements,
+    sign/monotonicity/homomorphisms for scalar functions, and per-operator algebraic profiles
+    for array kernels.
+    """
+    if self._algebraic_signature is None:
+      from .transforms.algebraic_properties import analyze_function_algebraic_signature
+
+      arg_types = tuple(sig.describe(k) for k in self.keys[0])
+      self._algebraic_signature = analyze_function_algebraic_signature(
+        self.function,
+        arg_types=arg_types,
+        result_spec=self.result_spec,
+        fast_math=self._fast_math,
+        op_folds=getattr(self.function, "_op_folds", None),
+        display_name=self.name,
+      )
+    return self._algebraic_signature
 
   @property
   def footprint(self):
@@ -2168,6 +2193,46 @@ def specialize(fn, args, kwargs=None, backend=None) -> Specialization:
 def typed_repr(fn, args, kwargs=None) -> str:
   """The typed code Parakeet generates for ``fn`` applied to ``args``, as text."""
   return specialize(fn, args, kwargs).ir
+
+
+def algebraic_signature(fn, *args, fast_math: bool | None = None, **kwargs):
+  """Infer the post-specialization :class:`~parakeet.AlgebraicSignature` for ``fn``.
+
+  Accepts either an already-compiled :class:`Specialization` (returning its cached
+  :attr:`Specialization.algebraic_signature`) or any Python callable, lambda,
+  ``@par.jit`` wrapper, or ufunc together with example arguments.
+  """
+  from .transforms.algebraic_properties import (
+    _elaborate_no_jit,
+    _unwrap_callable,
+    analyze_function_algebraic_signature,
+  )
+
+  if isinstance(fn, Specialization):
+    if fast_math is None or bool(fast_math) == fn._fast_math:
+      return fn.algebraic_signature
+    arg_types = tuple(sig.describe(k) for k in fn.keys[0])
+    return analyze_function_algebraic_signature(
+      fn.function,
+      arg_types=arg_types,
+      result_spec=fn.result_spec,
+      fast_math=bool(fast_math),
+      op_folds=getattr(fn.function, "_op_folds", None),
+      display_name=fn.name,
+    )
+
+  py_fn = _unwrap_callable(fn, len(args))
+  elaborated, _names, arg_keys = _elaborate_no_jit(py_fn, args, kwargs)
+  arg_types = tuple(sig.describe(k) for k in arg_keys)
+  display_name = getattr(fn, "__name__", elaborated.function.name)
+  fm = config.fast_math if fast_math is None else bool(fast_math)
+  return analyze_function_algebraic_signature(
+    elaborated.function,
+    arg_types=arg_types,
+    result_spec=elaborated.result_spec,
+    fast_math=fm,
+    display_name=display_name,
+  )
 
 
 def _openmp_available() -> bool:

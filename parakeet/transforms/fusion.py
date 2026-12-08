@@ -27,7 +27,13 @@ from ..ndtypes import Bool
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Assign, Const, Expr, IndexFilter, IndexMap, IndexReduce, IndexScan, IndexScatter, Var
-from .algebraic_properties import CoupledGroupLaw, _prim_identity, analyze_combiner_ir, infer_homomorphism_ir
+from .algebraic_properties import (
+  CoupledGroupLaw,
+  analyze_combiner_ir,
+  infer_fold_identity,
+  infer_homomorphism_ir,
+  is_associative_fold,
+)
 from .analysis import (
   _EXPENSIVE_PRIMS,
   CHEAP_FUSE_COST,
@@ -1692,28 +1698,25 @@ def _analyze_combiner_cached(
 
 def _fold_is_associative(f: ir.Fold) -> bool:
   """Certify whether ``f`` (primitive or coupled ``Fold`` + ``Carry``) is associative."""
-  if f.op in ops.ASSOCIATIVE and not f.combine and not f.carries:
-    return True
   left_vars = [f.a, *(c.a for c in f.carries)]
   right_vars = [f.b, *(c.b for c in f.carries)]
   outs = [f.combined, *(c.combined for c in f.carries)]
-  laws = _analyze_combiner_cached(f.combine, left_vars, right_vars, outs)
-  return bool(laws) and all(law.associative for law in laws)
+  ck = _combiner_struct_key(f.combine, left_vars, right_vars, outs)
+  hit = _FOLD_LAW_CACHE.get(ck)
+  if hit is not None:
+    return bool(hit) and all(law.associative for law in hit)
+  ok, _ = is_associative_fold(f)
+  return ok
 
 
 def _fold_init_is_exact_identity(f: ir.Fold) -> bool:
   """True if ``f`` has no carries and ``f.init`` equals its proven monoid identity."""
   if f.carries or not isinstance(f.init, Const):
     return False
-  ident_val: object = None
-  if f.op in ops.ASSOCIATIVE and not f.combine:
-    ident_val = _prim_identity(f.op, f.a.type)
-  else:
-    laws = _analyze_combiner_cached(f.combine, [f.a], [f.b], [f.combined])
-    if len(laws) == 1 and laws[0].associative and laws[0].identity is not None:
-      ident_val = laws[0].identity[0]
-  if ident_val is None:
+  id_proof = infer_fold_identity(f)
+  if id_proof is None:
     return False
+  ident_val = id_proof.value
   ev = f.init.value
   if isinstance(ev, float) and isinstance(ident_val, float):
     if math.isnan(ev) or math.isnan(ident_val):

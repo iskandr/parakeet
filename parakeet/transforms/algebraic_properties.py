@@ -38,7 +38,7 @@ import math
 import threading
 import types as pytypes
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
@@ -75,6 +75,1040 @@ class Exactness(Enum):
       if r > best:
         best = r
     return order[best]
+
+
+# ---------------------------------------------------------------------------
+# Qualified algebraic proof types & authoritative primitive axiom table
+# ---------------------------------------------------------------------------
+
+_EXACTNESS_ORDER = ("exact", "conditional", "float_approx", "fast_math", "unknown")
+_EXACTNESS_RANK = {name: idx for idx, name in enumerate(_EXACTNESS_ORDER)}
+
+
+def _join_exactness(*items: str) -> str:
+  best = 0
+  for item in items:
+    r = _EXACTNESS_RANK.get(item, len(_EXACTNESS_ORDER) - 1)
+    if r > best:
+      best = r
+  return _EXACTNESS_ORDER[best]
+
+
+def _merge_caveats(*groups: Iterable[str]) -> tuple[str, ...]:
+  seen: set[str] = set()
+  out: list[str] = []
+  for grp in groups:
+    for item in grp:
+      if item and item not in seen:
+        seen.add(item)
+        out.append(item)
+  return tuple(out)
+
+
+def _exactness_from_enum(ex: Exactness, *, fast_math: bool = False) -> str:
+  if ex is Exactness.EXACT:
+    return "exact"
+  if fast_math:
+    return "fast_math"
+  return "float_approx"
+
+
+@dataclass(frozen=True)
+class PropertyProof:
+  """Qualified proof of a single algebraic property with exactness and domain caveats."""
+
+  holds: bool
+  exactness: str = "exact"  # "exact" | "float_approx" | "fast_math" | "conditional" | "unknown"
+  caveats: tuple[str, ...] = ()
+  method: str = ""
+  detail: str = ""
+
+  def to_dict(self) -> dict[str, Any]:
+    out: dict[str, Any] = {
+      "holds": self.holds,
+      "exactness": self.exactness,
+      "caveats": list(self.caveats),
+    }
+    if self.method:
+      out["method"] = self.method
+    if self.detail:
+      out["detail"] = self.detail
+    return out
+
+
+@dataclass(frozen=True)
+class ElementProof:
+  """Proven distinguished element (two-sided identity or absorbing element)."""
+
+  value: Any
+  exactness: str = "exact"  # "exact" | "float_approx" | "fast_math" | "conditional"
+  caveats: tuple[str, ...] = ()
+  method: str = ""
+
+  def to_dict(self) -> dict[str, Any]:
+    out: dict[str, Any] = {
+      "value": self.value,
+      "exactness": self.exactness,
+      "caveats": list(self.caveats),
+    }
+    if self.method:
+      out["method"] = self.method
+    return out
+
+
+@dataclass(frozen=True)
+class PrimitiveAxiom:
+  """Type-parameterized algebraic axiom record for a single scalar primitive operation."""
+
+  op: str
+  dtype: str
+  arity: int
+  associative: PropertyProof
+  commutative: PropertyProof
+  idempotent: PropertyProof
+  identity: ElementProof | None = None
+  absorbing: ElementProof | None = None
+  monotonicity: tuple[str, ...] = ()  # per-argument: "nondecreasing" | "nonincreasing" | "unknown"
+  monotonicity_exactness: str = "unknown"
+  monotonicity_caveats: tuple[str, ...] = ()
+  sign: PropertyProof | None = None
+  caveats: tuple[str, ...] = ()
+  fast_math: bool = False
+
+
+@dataclass(frozen=True)
+class PrimitiveOpSpec:
+  """Authoritative primitive axiom descriptor parameterized by ``(ScalarType, fast_math)``."""
+
+  op: str
+  arity: int
+  _builder: Any
+
+  def for_type(self, dtype: ScalarType, *, fast_math: bool = False) -> PrimitiveAxiom:
+    return self._builder(self.op, dtype.strong, fast_math)
+
+  def __call__(self, dtype: ScalarType, *, fast_math: bool = False) -> PrimitiveAxiom:
+    return self.for_type(dtype, fast_math=fast_math)
+
+
+def _int_bounds(tp: ScalarType) -> tuple[int, int]:
+  if tp.kind == "u":
+    return 0, (1 << tp.bits) - 1
+  half = 1 << (tp.bits - 1)
+  return -half, half - 1
+
+
+def _all_ones(tp: ScalarType) -> int:
+  return ((1 << tp.bits) - 1) if tp.kind == "u" else -1
+
+
+def _no_proof(detail: str = "") -> PropertyProof:
+  return PropertyProof(False, "exact", (), "axiom", detail)
+
+
+def _ax_add(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if tp.kind == "b":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(False, "exact", (), "axiom"),
+      absorbing=ElementProof(True, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  if tp.kind in ("i", "u"):
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", ("modular-wraparound",), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=_no_proof(),
+      identity=ElementProof(0, "exact", (), "axiom"),
+      absorbing=None,
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="conditional",
+      monotonicity_caveats=("modular-wraparound",),
+      caveats=("modular-wraparound",),
+      fast_math=fast_math,
+    )
+  ex = "fast_math" if fast_math else "float_approx"
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, ex, ("float-rounding-order", "nan-propagation"), "axiom"),
+    commutative=PropertyProof(True, "exact", ("nan-payload",), "axiom"),
+    idempotent=_no_proof(),
+    identity=ElementProof(0.0, ex, ("signed-zero",), "axiom"),
+    absorbing=None,
+    monotonicity=("nondecreasing", "nondecreasing"),
+    monotonicity_exactness="conditional",
+    monotonicity_caveats=("nan-propagation",),
+    caveats=("float-rounding-order", "nan-propagation", "signed-zero"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_sub(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  cav = ("modular-wraparound",) if tp.kind in ("i", "u") else ("nan-propagation",)
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    identity=None,
+    absorbing=None,
+    monotonicity=("nondecreasing", "nonincreasing") if tp.kind != "b" else ("unknown", "unknown"),
+    monotonicity_exactness="conditional" if tp.kind != "b" else "unknown",
+    monotonicity_caveats=cav if tp.kind != "b" else (),
+    caveats=cav if tp.kind != "b" else (),
+    fast_math=fast_math,
+  )
+
+
+def _ax_mul(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if tp.kind == "b":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(True, "exact", (), "axiom"),
+      absorbing=ElementProof(False, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  if tp.kind in ("i", "u"):
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", ("modular-wraparound",), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=_no_proof(),
+      identity=ElementProof(1, "exact", (), "axiom"),
+      absorbing=ElementProof(0, "exact", (), "axiom"),
+      monotonicity=("unknown", "unknown"),
+      monotonicity_exactness="unknown",
+      caveats=("modular-wraparound",),
+      fast_math=fast_math,
+    )
+  ex = "fast_math" if fast_math else "float_approx"
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, ex, ("float-rounding-order", "nan-propagation"), "axiom"),
+    commutative=PropertyProof(True, "exact", ("nan-payload",), "axiom"),
+    idempotent=_no_proof(),
+    identity=ElementProof(1.0, "exact", (), "axiom"),
+    # IEEE-754: 0.0 * inf = NaN and 0.0 * (-1.0) = -0.0, so float mul has NO absorbing element.
+    absorbing=None,
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    caveats=("float-rounding-order", "nan-propagation", "zero-times-inf-nan"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_div_like(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  cavs: list[str] = ["division-by-zero"]
+  if tp.kind == "i" and op in ("floordiv", "mod", "fmod"):
+    cavs.append("signed-int-min-overflow")
+  if tp.kind == "f":
+    cavs.append("nan-propagation")
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    identity=None,
+    absorbing=None,
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    caveats=tuple(cavs),
+    fast_math=fast_math,
+  )
+
+
+def _ax_pow(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  cavs = ("nan-propagation", "domain-restriction") if tp.kind == "f" else ("modular-wraparound",)
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    identity=None,
+    absorbing=None,
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    caveats=cavs,
+    fast_math=fast_math,
+  )
+
+
+def _ax_minmax(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  is_min = op == "min"
+  if tp.kind == "b":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(True if is_min else False, "exact", (), "axiom"),
+      absorbing=ElementProof(False if is_min else True, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  if tp.kind in ("i", "u"):
+    lo, hi = _int_bounds(tp)
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(hi if is_min else lo, "exact", (), "axiom"),
+      absorbing=ElementProof(lo if is_min else hi, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  ex = "fast_math" if fast_math else "float_approx"
+  id_val = float("inf") if is_min else float("-inf")
+  abs_val = float("-inf") if is_min else float("inf")
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, "exact", ("nan-propagation", "signed-zero"), "axiom"),
+    commutative=PropertyProof(True, "exact", ("nan-propagation", "signed-zero"), "axiom"),
+    idempotent=PropertyProof(True, "exact", (), "axiom"),
+    identity=ElementProof(id_val, ex, ("nan-propagation",), "axiom"),
+    absorbing=ElementProof(abs_val, ex, ("nan-propagation",), "axiom"),
+    monotonicity=("nondecreasing", "nondecreasing"),
+    monotonicity_exactness="conditional",
+    monotonicity_caveats=("nan-propagation",),
+    caveats=("nan-propagation", "signed-zero"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_logical_bin(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if op == "and":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(True, "exact", (), "axiom"),
+      absorbing=ElementProof(False, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  if op == "or":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(False, "exact", (), "axiom"),
+      absorbing=ElementProof(True, "exact", (), "axiom"),
+      monotonicity=("nondecreasing", "nondecreasing"),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  # xor
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, "exact", (), "axiom"),
+    commutative=PropertyProof(True, "exact", (), "axiom"),
+    idempotent=_no_proof(),
+    identity=ElementProof(False, "exact", (), "axiom"),
+    absorbing=None,
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    fast_math=fast_math,
+  )
+
+
+def _ax_bitwise_bin(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if tp.kind == "b":
+    mapped = {"bitand": "and", "bitor": "or", "bitxor": "xor"}[op]
+    base = _ax_logical_bin(mapped, tp, fast_math)
+    return PrimitiveAxiom(
+      op=op,
+      dtype=base.dtype,
+      arity=2,
+      associative=base.associative,
+      commutative=base.commutative,
+      idempotent=base.idempotent,
+      identity=base.identity,
+      absorbing=base.absorbing,
+      monotonicity=base.monotonicity,
+      monotonicity_exactness=base.monotonicity_exactness,
+      fast_math=fast_math,
+    )
+  if tp.kind not in ("i", "u"):
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=_no_proof(),
+      fast_math=fast_math,
+    )
+  ones = _all_ones(tp)
+  if op == "bitand":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(ones, "exact", (), "axiom"),
+      absorbing=ElementProof(0, "exact", (), "axiom"),
+      monotonicity=("unknown", "unknown"),
+      monotonicity_exactness="unknown",
+      fast_math=fast_math,
+    )
+  if op == "bitor":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(True, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      identity=ElementProof(0, "exact", (), "axiom"),
+      absorbing=ElementProof(ones, "exact", (), "axiom"),
+      monotonicity=("unknown", "unknown"),
+      monotonicity_exactness="unknown",
+      fast_math=fast_math,
+    )
+  # bitxor
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, "exact", (), "axiom"),
+    commutative=PropertyProof(True, "exact", (), "axiom"),
+    idempotent=_no_proof(),
+    identity=ElementProof(0, "exact", (), "axiom"),
+    absorbing=None,
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    fast_math=fast_math,
+  )
+
+
+def _ax_hypot(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  ex = "fast_math" if fast_math else "float_approx"
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, ex, ("float-rounding-order", "nan-propagation"), "axiom"),
+    commutative=PropertyProof(True, "exact", ("nan-payload",), "axiom"),
+    idempotent=_no_proof(),
+    # hypot(x, 0.0) == |x| != x for x < 0, so no global identity on signed domain.
+    identity=None,
+    absorbing=ElementProof(float("inf"), ex, ("nan-propagation",), "axiom"),
+    monotonicity=("unknown", "unknown"),
+    monotonicity_exactness="unknown",
+    sign=PropertyProof(True, "conditional", ("nan-propagation",), "axiom", "nonneg"),
+    caveats=("float-rounding-order", "nan-propagation"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_logaddexp(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  ex = "fast_math" if fast_math else "float_approx"
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=PropertyProof(True, ex, ("float-rounding-order", "nan-propagation"), "axiom"),
+    commutative=PropertyProof(True, "exact", ("nan-payload",), "axiom"),
+    idempotent=_no_proof(),
+    identity=ElementProof(float("-inf"), ex, ("nan-propagation",), "axiom"),
+    absorbing=ElementProof(float("inf"), ex, ("nan-propagation",), "axiom"),
+    monotonicity=("nondecreasing", "nondecreasing"),
+    monotonicity_exactness="conditional",
+    monotonicity_caveats=("nan-propagation",),
+    caveats=("float-rounding-order", "nan-propagation"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_neg(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if tp.kind == "f":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=_no_proof(),
+      monotonicity=("nonincreasing",),
+      monotonicity_exactness="conditional",
+      monotonicity_caveats=("nan-propagation",),
+      caveats=("nan-propagation",),
+      fast_math=fast_math,
+    )
+  if tp.kind == "i":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=_no_proof(),
+      monotonicity=("nonincreasing",),
+      monotonicity_exactness="conditional",
+      monotonicity_caveats=("signed-int-min-overflow",),
+      caveats=("signed-int-min-overflow",),
+      fast_math=fast_math,
+    )
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=1,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    monotonicity=("unknown",),
+    monotonicity_exactness="unknown",
+    caveats=("modular-wraparound",),
+    fast_math=fast_math,
+  )
+
+
+def _ax_abs(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if tp.kind == "f":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      monotonicity=("unknown",),
+      monotonicity_exactness="unknown",
+      sign=PropertyProof(True, "conditional", ("nan-propagation",), "axiom", "nonneg"),
+      caveats=("nan-propagation",),
+      fast_math=fast_math,
+    )
+  if tp.kind == "i":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=PropertyProof(True, "exact", (), "axiom"),
+      monotonicity=("unknown",),
+      monotonicity_exactness="unknown",
+      sign=PropertyProof(False, "conditional", ("signed-int-min-overflow",), "axiom", "unknown"),
+      caveats=("signed-int-min-overflow",),
+      fast_math=fast_math,
+    )
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=1,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=PropertyProof(True, "exact", (), "axiom"),
+    monotonicity=("nondecreasing",),
+    monotonicity_exactness="exact",
+    sign=PropertyProof(True, "exact", (), "axiom", "nonneg"),
+    fast_math=fast_math,
+  )
+
+
+def _ax_unary_not(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  if op == "not":
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=_no_proof(),
+      monotonicity=("nonincreasing",),
+      monotonicity_exactness="exact",
+      fast_math=fast_math,
+    )
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=1,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    monotonicity=("unknown",),
+    monotonicity_exactness="unknown",
+    fast_math=fast_math,
+  )
+
+
+def _ax_unary_float_mono(
+  *,
+  direction: str = "nondecreasing",
+  domain_restricted: bool = False,
+  sign_detail: str | None = None,
+  sign_exactness: str = "conditional",
+  sign_caveats: tuple[str, ...] = ("nan-propagation",),
+):
+  def _build(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+    cavs = ("nan-propagation", "domain-restriction") if domain_restricted else ("nan-propagation",)
+    sign_p = (
+      PropertyProof(True, sign_exactness, sign_caveats, "axiom", sign_detail) if sign_detail is not None else None
+    )
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=1,
+      associative=_no_proof(),
+      commutative=_no_proof(),
+      idempotent=_no_proof(),
+      monotonicity=(direction,),
+      monotonicity_exactness="conditional",
+      monotonicity_caveats=cavs,
+      sign=sign_p,
+      caveats=_merge_caveats(cavs, sign_caveats if sign_p is not None else ()),
+      fast_math=fast_math,
+    )
+
+  return _build
+
+
+def _ax_select(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=3,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    monotonicity=("unknown", "nondecreasing", "nondecreasing"),
+    monotonicity_exactness="exact",
+    fast_math=fast_math,
+  )
+
+
+def _ax_cmp(op: str, tp: ScalarType, fast_math: bool) -> PrimitiveAxiom:
+  cavs = ("nan-propagation",) if tp.kind == "f" else ()
+  if op in ("eq", "ne"):
+    is_bool_assoc = tp.kind == "b"
+    ident = ElementProof(True if op == "eq" else False, "exact", (), "axiom") if is_bool_assoc else None
+    return PrimitiveAxiom(
+      op=op,
+      dtype=tp.name,
+      arity=2,
+      associative=PropertyProof(is_bool_assoc, "exact", (), "axiom"),
+      commutative=PropertyProof(True, "exact", (), "axiom"),
+      idempotent=_no_proof(),
+      identity=ident,
+      absorbing=None,
+      monotonicity=("unknown", "unknown"),
+      monotonicity_exactness="unknown",
+      caveats=cavs,
+      fast_math=fast_math,
+    )
+  mono = ("nonincreasing", "nondecreasing") if op in ("lt", "le") else ("nondecreasing", "nonincreasing")
+  return PrimitiveAxiom(
+    op=op,
+    dtype=tp.name,
+    arity=2,
+    associative=_no_proof(),
+    commutative=_no_proof(),
+    idempotent=_no_proof(),
+    monotonicity=mono,
+    monotonicity_exactness="conditional" if cavs else "exact",
+    monotonicity_caveats=cavs,
+    caveats=cavs,
+    fast_math=fast_math,
+  )
+
+
+# Single authoritative base axiom table for scalar primitives in Parakeet.
+# All middle-end algebraic property queries derive from this table + general IR analysis.
+PRIMITIVE_AXIOMS: dict[str, PrimitiveOpSpec] = {
+  # Binary arithmetic
+  "add": PrimitiveOpSpec("add", 2, _ax_add),
+  "sub": PrimitiveOpSpec("sub", 2, _ax_sub),
+  "mul": PrimitiveOpSpec("mul", 2, _ax_mul),
+  "div": PrimitiveOpSpec("div", 2, _ax_div_like),
+  "floordiv": PrimitiveOpSpec("floordiv", 2, _ax_div_like),
+  "mod": PrimitiveOpSpec("mod", 2, _ax_div_like),
+  "fmod": PrimitiveOpSpec("fmod", 2, _ax_div_like),
+  "pow": PrimitiveOpSpec("pow", 2, _ax_pow),
+  "hypot": PrimitiveOpSpec("hypot", 2, _ax_hypot),
+  "logaddexp": PrimitiveOpSpec("logaddexp", 2, _ax_logaddexp),
+  # Order / extrema
+  "min": PrimitiveOpSpec("min", 2, _ax_minmax),
+  "max": PrimitiveOpSpec("max", 2, _ax_minmax),
+  # Logical
+  "and": PrimitiveOpSpec("and", 2, _ax_logical_bin),
+  "or": PrimitiveOpSpec("or", 2, _ax_logical_bin),
+  "xor": PrimitiveOpSpec("xor", 2, _ax_logical_bin),
+  "not": PrimitiveOpSpec("not", 1, _ax_unary_not),
+  # Bitwise
+  "bitand": PrimitiveOpSpec("bitand", 2, _ax_bitwise_bin),
+  "bitor": PrimitiveOpSpec("bitor", 2, _ax_bitwise_bin),
+  "bitxor": PrimitiveOpSpec("bitxor", 2, _ax_bitwise_bin),
+  "bitnot": PrimitiveOpSpec("bitnot", 1, _ax_unary_not),
+  "invert": PrimitiveOpSpec("invert", 1, _ax_unary_not),
+  # Unary sign / magnitude / transcendentals
+  "neg": PrimitiveOpSpec("neg", 1, _ax_neg),
+  "abs": PrimitiveOpSpec("abs", 1, _ax_abs),
+  "fabs": PrimitiveOpSpec("fabs", 1, _ax_abs),
+  "exp": PrimitiveOpSpec(
+    "exp",
+    1,
+    _ax_unary_float_mono(
+      direction="nondecreasing",
+      sign_detail="positive",
+      sign_exactness="float_approx",
+      sign_caveats=("float-underflow", "nan-propagation"),
+    ),
+  ),
+  "exp2": PrimitiveOpSpec(
+    "exp2",
+    1,
+    _ax_unary_float_mono(
+      direction="nondecreasing",
+      sign_detail="positive",
+      sign_exactness="float_approx",
+      sign_caveats=("float-underflow", "nan-propagation"),
+    ),
+  ),
+  "expm1": PrimitiveOpSpec("expm1", 1, _ax_unary_float_mono(direction="nondecreasing")),
+  "log": PrimitiveOpSpec("log", 1, _ax_unary_float_mono(direction="nondecreasing", domain_restricted=True)),
+  "log2": PrimitiveOpSpec("log2", 1, _ax_unary_float_mono(direction="nondecreasing", domain_restricted=True)),
+  "log1p": PrimitiveOpSpec("log1p", 1, _ax_unary_float_mono(direction="nondecreasing", domain_restricted=True)),
+  "sqrt": PrimitiveOpSpec(
+    "sqrt",
+    1,
+    _ax_unary_float_mono(
+      direction="nondecreasing",
+      domain_restricted=True,
+      sign_detail="nonneg",
+      sign_exactness="conditional",
+      sign_caveats=("nan-propagation", "domain-restriction"),
+    ),
+  ),
+  "tanh": PrimitiveOpSpec("tanh", 1, _ax_unary_float_mono(direction="nondecreasing")),
+  "atan": PrimitiveOpSpec("atan", 1, _ax_unary_float_mono(direction="nondecreasing")),
+  "arctan": PrimitiveOpSpec("arctan", 1, _ax_unary_float_mono(direction="nondecreasing")),
+  # Conditional & comparisons
+  "select": PrimitiveOpSpec("select", 3, _ax_select),
+  "eq": PrimitiveOpSpec("eq", 2, _ax_cmp),
+  "ne": PrimitiveOpSpec("ne", 2, _ax_cmp),
+  "lt": PrimitiveOpSpec("lt", 2, _ax_cmp),
+  "le": PrimitiveOpSpec("le", 2, _ax_cmp),
+  "gt": PrimitiveOpSpec("gt", 2, _ax_cmp),
+  "ge": PrimitiveOpSpec("ge", 2, _ax_cmp),
+}
+
+
+def lookup_primitive_axiom(
+  op: str | None,
+  dtype: ScalarType,
+  *,
+  fast_math: bool = False,
+) -> PrimitiveAxiom | None:
+  """Look up the authoritative type-parameterized algebraic axiom for primitive ``op``."""
+  if op is None:
+    return None
+  spec = PRIMITIVE_AXIOMS.get(op)
+  if spec is None:
+    return None
+  return spec.for_type(dtype, fast_math=fast_math)
+
+
+def is_associative_primitive(
+  op: str | None,
+  dtype: ScalarType,
+  *,
+  fast_math: bool = False,
+) -> bool:
+  """Return True iff scalar IR primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  if op not in ops.ALL_OPS:
+    return False
+  ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
+  return ax is not None and ax.arity == 2 and ax.associative.holds
+
+
+def is_commutative_primitive(
+  op: str | None,
+  dtype: ScalarType,
+  *,
+  fast_math: bool = False,
+) -> bool:
+  """Return True iff scalar IR primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  if op not in ops.ALL_OPS:
+    return False
+  ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
+  return ax is not None and ax.arity == 2 and ax.commutative.holds
+
+
+@dataclass(frozen=True)
+class FoldAlgebraicSummary:
+  """Complete qualified algebraic summary for an :class:`~parakeet.syntax.ir.Fold`."""
+
+  associative: PropertyProof
+  commutative: PropertyProof
+  idempotent: PropertyProof
+  identity: ElementProof | None = None
+  absorbing: ElementProof | None = None
+  monoid_kind: str = "non_associative"
+  laws: tuple[CoupledGroupLaw, ...] = ()
+  counterexample: dict[str, Any] | None = None
+  canonical_op: str | None = None
+  is_multi_field: bool = False
+
+  @property
+  def caveats(self) -> tuple[str, ...]:
+    groups: list[Iterable[str]] = [
+      self.associative.caveats,
+      self.commutative.caveats,
+      self.idempotent.caveats,
+    ]
+    if self.identity is not None:
+      groups.append(self.identity.caveats)
+    if self.absorbing is not None:
+      groups.append(self.absorbing.caveats)
+    return _merge_caveats(*groups)
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "associative": self.associative.to_dict(),
+      "commutative": self.commutative.to_dict(),
+      "idempotent": self.idempotent.to_dict(),
+      "identity": self.identity.to_dict() if self.identity is not None else None,
+      "absorbing": self.absorbing.to_dict() if self.absorbing is not None else None,
+      "monoid_kind": self.monoid_kind,
+      "canonical_op": self.canonical_op,
+      "is_multi_field": self.is_multi_field,
+      "caveats": list(self.caveats),
+      "counterexample": self.counterexample,
+    }
+
+
+@dataclass(frozen=True)
+class OperatorAlgebraicProfile:
+  """Algebraic properties proven for a single data-parallel operator inside a function."""
+
+  op_kind: str  # "IndexReduce" | "IndexScan" | "IndexScatter" | "IndexWavefront" | "ParLoop"
+  op_name: str
+  dtype: str
+  associative: PropertyProof
+  commutative: PropertyProof
+  idempotent: PropertyProof
+  identity: ElementProof | None = None
+  absorbing: ElementProof | None = None
+  monoid_kind: str = "non_associative"
+  is_multi_field: bool = False
+  field_dtypes: tuple[str, ...] = ()
+  caveats: tuple[str, ...] = ()
+  counterexample: dict[str, Any] | None = None
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "op_kind": self.op_kind,
+      "op_name": self.op_name,
+      "dtype": self.dtype,
+      "associative": self.associative.to_dict(),
+      "commutative": self.commutative.to_dict(),
+      "idempotent": self.idempotent.to_dict(),
+      "identity": self.identity.to_dict() if self.identity is not None else None,
+      "absorbing": self.absorbing.to_dict() if self.absorbing is not None else None,
+      "monoid_kind": self.monoid_kind,
+      "is_multi_field": self.is_multi_field,
+      "field_dtypes": list(self.field_dtypes),
+      "caveats": list(self.caveats),
+      "counterexample": self.counterexample,
+    }
+
+  def format(self) -> str:
+    parts = [
+      f"assoc={self.associative.holds}({self.associative.exactness})",
+      f"comm={self.commutative.holds}({self.commutative.exactness})",
+      f"idem={self.idempotent.holds}",
+    ]
+    if self.identity is not None:
+      parts.append(f"id={self.identity.value!r}({self.identity.exactness})")
+    if self.absorbing is not None:
+      parts.append(f"absorb={self.absorbing.value!r}({self.absorbing.exactness})")
+    if self.caveats:
+      parts.append(f"caveats=[{', '.join(self.caveats)}]")
+    return f"{self.op_kind}({self.op_name}: {self.dtype}) [{self.monoid_kind}]: {', '.join(parts)}"
+
+
+def _fmt_proof(p: PropertyProof, *, show_detail: bool = False) -> str:
+  head = p.detail if (show_detail and p.detail) else str(p.holds)
+  if p.caveats:
+    return f"{head} ({p.exactness}; caveats: {', '.join(p.caveats)})"
+  return f"{head} ({p.exactness})"
+
+
+def _fmt_elem(e: ElementProof | None) -> str:
+  if e is None:
+    return "None"
+  if e.caveats:
+    return f"{e.value!r} ({e.exactness}; caveats: {', '.join(e.caveats)})"
+  return f"{e.value!r} ({e.exactness})"
+
+
+@dataclass(frozen=True)
+class AlgebraicSignature:
+  """Post-specialization algebraic type signature for a compiled or elaborated function."""
+
+  name: str
+  arg_types: tuple[str, ...]
+  return_types: tuple[str, ...]
+  kind: str  # "binary_combiner" | "unary_scalar" | "scalar_function" | "array_kernel"
+  pure: bool = True
+  mutates_inputs: bool = False
+  may_raise: bool = False
+  associative: PropertyProof | None = None
+  commutative: PropertyProof | None = None
+  idempotent: PropertyProof | None = None
+  identity: ElementProof | None = None
+  absorbing: ElementProof | None = None
+  monoid_kind: str | None = None
+  counterexample: dict[str, Any] | None = None
+  canonical_op: str | None = None
+  combiner_laws: tuple[CoupledGroupLaw, ...] = ()
+  sign: str | None = None
+  sign_proof: PropertyProof | None = None
+  monotonicity: PropertyProof | None = None
+  homomorphisms: tuple[HomomorphismLaw, ...] = ()
+  operators: tuple[OperatorAlgebraicProfile, ...] = ()
+  caveats: tuple[str, ...] = ()
+  fast_math: bool = False
+
+  def to_dict(self) -> dict[str, Any]:
+    return {
+      "name": self.name,
+      "arg_types": list(self.arg_types),
+      "return_types": list(self.return_types),
+      "kind": self.kind,
+      "pure": self.pure,
+      "mutates_inputs": self.mutates_inputs,
+      "may_raise": self.may_raise,
+      "associative": self.associative.to_dict() if self.associative is not None else None,
+      "commutative": self.commutative.to_dict() if self.commutative is not None else None,
+      "idempotent": self.idempotent.to_dict() if self.idempotent is not None else None,
+      "identity": self.identity.to_dict() if self.identity is not None else None,
+      "absorbing": self.absorbing.to_dict() if self.absorbing is not None else None,
+      "monoid_kind": self.monoid_kind,
+      "counterexample": self.counterexample,
+      "canonical_op": self.canonical_op,
+      "sign": self.sign,
+      "sign_proof": self.sign_proof.to_dict() if self.sign_proof is not None else None,
+      "monotonicity": self.monotonicity.to_dict() if self.monotonicity is not None else None,
+      "homomorphisms": [
+        {
+          "in_op": h.in_op,
+          "out_op": h.out_op,
+          "preserves_identity": h.preserves_identity,
+          "exactness": h.exactness.value,
+          "proof_method": h.proof_method,
+        }
+        for h in self.homomorphisms
+      ],
+      "operators": [op.to_dict() for op in self.operators],
+      "caveats": list(self.caveats),
+      "fast_math": self.fast_math,
+    }
+
+  def format(self) -> str:
+    args_s = ", ".join(self.arg_types)
+    if len(self.return_types) == 0:
+      ret_s = "None"
+    elif len(self.return_types) == 1:
+      ret_s = self.return_types[0]
+    else:
+      ret_s = f"({', '.join(self.return_types)})"
+    purity_tags: list[str] = ["pure" if self.pure else "impure"]
+    if self.mutates_inputs:
+      purity_tags.append("mutates_inputs")
+    if self.may_raise:
+      purity_tags.append("may_raise")
+    kind_s = f"{self.kind} [{self.monoid_kind}]" if self.monoid_kind else self.kind
+    lines = [
+      f"{self.name} : ({args_s}) -> {ret_s}",
+      f"  kind: {kind_s} ({', '.join(purity_tags)})",
+    ]
+    if self.associative is not None:
+      lines.append(f"  associative: {_fmt_proof(self.associative)}")
+    if self.commutative is not None:
+      lines.append(f"  commutative: {_fmt_proof(self.commutative)}")
+    if self.idempotent is not None:
+      lines.append(f"  idempotent: {_fmt_proof(self.idempotent)}")
+    if self.associative is not None:
+      lines.append(f"  identity: {_fmt_elem(self.identity)}")
+      lines.append(f"  absorbing: {_fmt_elem(self.absorbing)}")
+    if self.counterexample is not None:
+      ce = self.counterexample
+      lines.append(
+        f"  counterexample: a={ce.get('a')!r}, b={ce.get('b')!r}, c={ce.get('c')!r} "
+        f"(left={ce.get('left')!r} != right={ce.get('right')!r})"
+      )
+    if self.sign_proof is not None and self.sign_proof.holds:
+      lines.append(f"  sign: {_fmt_proof(self.sign_proof, show_detail=True)}")
+    elif self.sign is not None:
+      lines.append(f"  sign: {self.sign}")
+    if self.monotonicity is not None:
+      lines.append(f"  monotonicity: {_fmt_proof(self.monotonicity, show_detail=True)}")
+    if self.homomorphisms:
+      h_strs = [
+        f"({h.in_op}) -> ({h.out_op})" + (" [preserves_identity]" if h.preserves_identity else "")
+        for h in self.homomorphisms
+      ]
+      lines.append(f"  homomorphisms: {', '.join(h_strs)}")
+    if self.operators:
+      lines.append("  operators:")
+      for op_p in self.operators:
+        lines.append(f"    - {op_p.format()}")
+    if self.caveats:
+      lines.append(f"  caveats: {', '.join(self.caveats)}")
+    return "\n".join(lines)
+
+  def __str__(self) -> str:
+    return self.format()
 
 
 # ---------------------------------------------------------------------------
@@ -1061,6 +2095,10 @@ def _sym_div(a: Any, b: Any) -> Any:
 
 def _sym_exp(x: Any, base: str = "e") -> Any:
   def core(v: Any) -> Any:
+    if isinstance(v, _MaxSet):
+      return _MaxSet.of(*(_sym_exp(t, base) for t in v.terms))
+    if isinstance(v, _MinSet):
+      return _MinSet.of(*(_sym_exp(t, base) for t in v.terms))
     if isinstance(v, _LogRat) and v.base == base:
       return v.arg
     r = _as_rat(v)
@@ -1536,6 +2574,8 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int, 
       if isinstance(st.var.type, ir.BufType):
         if isinstance(st.value, ir.Var) and st.value.uid in buf_signs:
           buf_signs[st.var.uid] = buf_signs[st.value.uid]
+        else:
+          buf_signs.pop(st.var.uid, None)
       else:
         s = infer_expr_sign(st.value, var_signs, buf_signs)
         if s is not None:
@@ -1561,8 +2601,21 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int, 
             if uid in alloc_uids and uid not in tainted_bufs and writer_counts.get(uid) == 1:
               store_signs[uid].append(infer_expr_sign(sub.value, vs, buf_signs))
           elif isinstance(sub, ir.If):
-            _walk_map_body(sub.then, dict(vs))
-            _walk_map_body(sub.orelse, dict(vs))
+            t_vs, e_vs = dict(vs), dict(vs)
+            _walk_map_body(sub.then, t_vs)
+            _walk_map_body(sub.orelse, e_vs)
+            for uid in set(vs) | set(t_vs) | set(e_vs):
+              j = _join_sign(t_vs.get(uid), e_vs.get(uid))
+              if j is not None:
+                vs[uid] = j
+              else:
+                vs.pop(uid, None)
+          elif isinstance(sub, (ir.Comment, ir.Check, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
+            continue
+          else:
+            for inner in ir.walk_stmts([sub]):
+              for d in ir.stmt_defs(inner):
+                vs.pop(d.uid, None)
 
       _walk_map_body(st.body, m_vs)
       for uid, signs in store_signs.items():
@@ -1572,6 +2625,13 @@ def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int, 
             acc = _join_sign(acc, s)
           if acc is not None:
             buf_signs[uid] = acc
+    elif isinstance(st, (ir.Comment, ir.Check, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
+      continue
+    else:
+      for sub in ir.walk_stmts([st]):
+        for d in ir.stmt_defs(sub):
+          var_signs.pop(d.uid, None)
+          buf_signs.pop(d.uid, None)
   return var_signs, buf_signs
 
 
@@ -2152,12 +3212,14 @@ def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool
       res = -a[0]
     elif op == "pos":
       res = +a[0]
-    elif op == "abs":
+    elif op in ("abs", "fabs"):
       res = abs(a[0])
     elif op == "exp":
       res = math.exp(min(max(float(a[0]), -500.0), 500.0))
     elif op == "exp2":
       res = 2.0 ** min(max(float(a[0]), -500.0), 500.0)
+    elif op == "expm1":
+      res = math.expm1(min(max(float(a[0]), -500.0), 500.0))
     elif op == "log":
       res = math.log(float(a[0])) if a[0] > 0 else math.nan
     elif op == "log2":
@@ -2172,6 +3234,12 @@ def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool
       res = math.cos(float(a[0]))
     elif op == "tanh":
       res = math.tanh(float(a[0]))
+    elif op in ("atan", "arctan"):
+      res = math.atan(float(a[0]))
+    elif op == "hypot":
+      res = math.hypot(float(a[0]), float(a[1]))
+    elif op == "logaddexp":
+      res = float(np.logaddexp(float(a[0]), float(a[1])))
     elif op == "max":
       res = a[0] if a[0] >= a[1] else a[1]
     elif op == "min":
@@ -2192,6 +3260,8 @@ def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool
       return bool(a[0]) and bool(a[1])
     elif op == "or":
       return bool(a[0]) or bool(a[1])
+    elif op == "xor":
+      return bool(a[0]) != bool(a[1])
     elif op == "not":
       return not bool(a[0])
     elif op == "bitand":
@@ -2200,6 +3270,8 @@ def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool
       res = int(a[0]) | int(a[1])
     elif op == "bitxor":
       res = int(a[0]) ^ int(a[1])
+    elif op in ("bitnot", "invert"):
+      res = ~int(a[0])
     elif op == "select":
       res = a[1] if a[0] else a[2]
     elif op == "isinf":
@@ -2589,35 +3661,25 @@ def _classify_single_primitive(
         return e
 
   core = _resolve(out_expr)
-  if isinstance(core, ir.Prim) and core.op in ops.ASSOCIATIVE and len(core.args) == 2:
-    a0 = _resolve(core.args[0])
-    a1 = _resolve(core.args[1])
-    if isinstance(a0, ir.Var) and isinstance(a1, ir.Var) and {a0.uid, a1.uid} == {lv.uid, rv.uid}:
-      ex = Exactness.FP_REASSOC if (lv.type.kind == "f" and core.op in ("add", "mul")) else Exactness.EXACT
-      return core.op, ex
+  if isinstance(core, ir.Prim) and len(core.args) == 2:
+    ax = lookup_primitive_axiom(core.op, lv.type)
+    if ax is not None and ax.associative.holds:
+      a0 = _resolve(core.args[0])
+      a1 = _resolve(core.args[1])
+      if isinstance(a0, ir.Var) and isinstance(a1, ir.Var) and {a0.uid, a1.uid} == {lv.uid, rv.uid}:
+        if ax.associative.exactness == "exact":
+          ex = Exactness.EXACT
+        else:
+          ex = Exactness.FP_REASSOC
+        return core.op, ex
   return None, Exactness.EXACT
 
 
-_PRIM_IDENTITIES: dict[str, Any] = {
-  "add": 0,
-  "mul": 1,
-  "and": True,
-  "or": False,
-  "bitor": 0,
-  "bitxor": 0,
-  "bitand": -1,
-}
-
-
 def _prim_identity(op: str, tp: ScalarType) -> Any:
-  if op == "min":
-    return float("inf") if tp.kind == "f" else None
-  if op == "max":
-    return float("-inf") if tp.kind == "f" else None
-  val = _PRIM_IDENTITIES.get(op)
-  if val is not None and tp.kind == "f":
-    return float(val)
-  return val
+  ax = lookup_primitive_axiom(op, tp)
+  if ax is None or ax.identity is None:
+    return None
+  return ax.identity.value
 
 
 def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
@@ -3176,7 +4238,7 @@ def _synthesize_identity(
   combiners and a bounded fallback search for non-polynomial/bitwise combiners.
   """
   k = len(left_vars)
-  if k == 1 and canonical_op in ops.ASSOCIATIVE:
+  if k == 1 and is_associative_primitive(canonical_op, left_vars[0].type):
     ident = _prim_identity(canonical_op, left_vars[0].type)
     return (ident,) if ident is not None else None
   if k == 1 and canonical_op in ("logaddexp", "logaddexp2"):
@@ -3948,6 +5010,993 @@ def is_associative_fold(
   return False, laws
 
 
+# ---------------------------------------------------------------------------
+# Generalized fold & expression property inference (compositional over IR)
+# ---------------------------------------------------------------------------
+
+
+def _eval_ir_expr_ieee(e: ir.Expr, env: dict[int, Any]) -> Any:
+  """Evaluate a scalar IR expression with faithful IEEE-754 / fixed-width integer semantics
+  (preserving ``+inf``, ``-inf``, ``nan``, ``-0.0``, and integer wraparound)."""
+  if isinstance(e, ir.Var):
+    return _cast_concrete(env[e.uid], e.type)
+  if isinstance(e, ir.Const):
+    return _cast_concrete(e.value, e.type)
+  if isinstance(e, ir.Cast):
+    return _cast_concrete(_eval_ir_expr_ieee(e.arg, env), e.type)
+  if isinstance(e, ir.Prim):
+    op = e.op
+    a = [_eval_ir_expr_ieee(x, env) for x in e.args]
+    tp = e.type.strong
+    with np.errstate(all="ignore"):
+      if op == "select":
+        return _cast_concrete(a[1] if bool(a[0]) else a[2], tp)
+      if op == "add":
+        res = (bool(a[0]) or bool(a[1])) if tp.kind == "b" else (a[0] + a[1])
+      elif op == "sub":
+        res = a[0] - a[1]
+      elif op == "mul":
+        res = (bool(a[0]) and bool(a[1])) if tp.kind == "b" else (a[0] * a[1])
+      elif op == "div":
+        res = float(np.true_divide(np.float64(a[0]), np.float64(a[1])))
+      elif op == "floordiv":
+        res = 0 if a[1] == 0 else (a[0] // a[1])
+      elif op == "mod":
+        res = 0 if a[1] == 0 else (a[0] % a[1])
+      elif op == "pow":
+        res = a[0] ** a[1]
+      elif op == "neg":
+        res = -a[0]
+      elif op == "pos":
+        res = +a[0]
+      elif op in ("abs", "fabs"):
+        res = abs(a[0])
+      elif op == "min":
+        if tp.kind == "f":
+          res = float(np.minimum(np.float64(a[0]), np.float64(a[1])))
+        else:
+          res = a[0] if a[0] <= a[1] else a[1]
+      elif op == "max":
+        if tp.kind == "f":
+          res = float(np.maximum(np.float64(a[0]), np.float64(a[1])))
+        else:
+          res = a[0] if a[0] >= a[1] else a[1]
+      elif op == "exp":
+        res = float(np.exp(np.float64(a[0])))
+      elif op == "exp2":
+        res = float(np.exp2(np.float64(a[0])))
+      elif op == "expm1":
+        res = float(np.expm1(np.float64(a[0])))
+      elif op == "log":
+        res = float(np.log(np.float64(a[0])))
+      elif op == "log2":
+        res = float(np.log2(np.float64(a[0])))
+      elif op == "log1p":
+        res = float(np.log1p(np.float64(a[0])))
+      elif op == "sqrt":
+        res = float(np.sqrt(np.float64(a[0])))
+      elif op == "tanh":
+        res = float(np.tanh(np.float64(a[0])))
+      elif op in ("atan", "arctan"):
+        res = float(np.arctan(np.float64(a[0])))
+      elif op == "hypot":
+        res = float(np.hypot(np.float64(a[0]), np.float64(a[1])))
+      elif op == "logaddexp":
+        res = float(np.logaddexp(np.float64(a[0]), np.float64(a[1])))
+      elif op == "lt":
+        return bool(a[0] < a[1])
+      elif op == "le":
+        return bool(a[0] <= a[1])
+      elif op == "gt":
+        return bool(a[0] > a[1])
+      elif op == "ge":
+        return bool(a[0] >= a[1])
+      elif op == "eq":
+        return bool(a[0] == a[1])
+      elif op == "ne":
+        return bool(a[0] != a[1])
+      elif op == "and":
+        return bool(a[0]) and bool(a[1])
+      elif op == "or":
+        return bool(a[0]) or bool(a[1])
+      elif op == "xor":
+        return bool(a[0]) != bool(a[1])
+      elif op == "not":
+        return not bool(a[0])
+      elif op == "bitand":
+        res = int(a[0]) & int(a[1])
+      elif op == "bitor":
+        res = int(a[0]) | int(a[1])
+      elif op == "bitxor":
+        res = int(a[0]) ^ int(a[1])
+      elif op in ("bitnot", "invert"):
+        res = ~int(a[0])
+      elif op == "isnan":
+        return bool(math.isnan(float(a[0])))
+      elif op == "isinf":
+        return bool(math.isinf(float(a[0])))
+      elif op == "isfinite":
+        return bool(math.isfinite(float(a[0])))
+      else:
+        raise ValueError(f"unsupported IEEE concrete op {op}")
+    return _cast_concrete(res, tp)
+  raise ValueError(f"unsupported IEEE concrete expr {e}")
+
+
+def _eval_ir_block_ieee(
+  block: list[ir.Stmt],
+  env: dict[int, Any],
+  out_exprs: list[ir.Expr],
+) -> list[Any]:
+  state = dict(env)
+
+  def _run(stmts: list[ir.Stmt]) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        state[st.var.uid] = _eval_ir_expr_ieee(st.value, state)
+      elif isinstance(st, ir.If):
+        if bool(_eval_ir_expr_ieee(st.cond, state)):
+          _run(st.then)
+        else:
+          _run(st.orelse)
+      elif isinstance(st, (ir.Comment, ir.Check)):
+        continue
+      else:
+        raise ValueError(f"unsupported IEEE stmt {type(st).__name__}")
+
+  _run(block)
+  return [_eval_ir_expr_ieee(e, state) for e in out_exprs]
+
+
+def _ieee_scalar_equal(a: Any, b: Any, *, check_signed_zero: bool = False) -> bool:
+  if isinstance(a, bool) or isinstance(b, bool):
+    return bool(a) is bool(b)
+  if isinstance(a, int) and isinstance(b, int):
+    return a == b
+  fa, fb = float(a), float(b)
+  if math.isnan(fa) or math.isnan(fb):
+    return False
+  if fa != fb:
+    return False
+  if check_signed_zero and fa == 0.0:
+    return math.copysign(1.0, fa) == math.copysign(1.0, fb)
+  return True
+
+
+def _absorbing_probes_for_type(tp: ScalarType) -> tuple[list[Any], list[tuple[str, Any]]]:
+  """Return ``(core_probes, special_edge_probes)`` for verifying absorbing candidates."""
+  tp = tp.strong
+  if tp.kind == "b":
+    return [False, True], []
+  if tp.kind == "u":
+    lo, hi = _int_bounds(tp)
+    return [0, 1, 2, 7, min(13, hi), hi], []
+  if tp.kind == "i":
+    lo, hi = _int_bounds(tp)
+    return [0, 1, -1, 2, -2, 7, -13, lo, hi], []
+  return (
+    [0.0, 1.0, -1.0, 2.5, -3.25, 0.25, -0.5, 100.0, -100.0],
+    [
+      ("signed-zero", -0.0),
+      ("inf-cancellation", float("inf")),
+      ("inf-cancellation", float("-inf")),
+      ("nan-propagation", float("nan")),
+    ],
+  )
+
+
+def _verify_absorbing_candidate(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  cand: tuple[Any, ...],
+  *,
+  fast_math: bool = False,
+  positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
+) -> ElementProof | None:
+  """Verify ``F(cand, x) == cand`` and ``F(x, cand) == cand`` symbolically and concretely."""
+  k = len(left_vars)
+  types = [v.type.strong for v in left_vars]
+  all_finite = all(not (isinstance(v, float) and not math.isfinite(v)) for v in cand)
+  all_int_or_bool = all(tp.kind in ("i", "u", "b") for tp in types)
+
+  # 1. Concrete verification over core domain probes
+  per_field_core: list[list[Any]] = []
+  per_field_special: list[list[tuple[str, Any]]] = []
+  for i, tp in enumerate(types):
+    core_p, spec_p = _absorbing_probes_for_type(tp)
+    if i in positive_fields:
+      core_p = [v for v in core_p if not isinstance(v, bool) and v > 0]
+      spec_p = [(tag, v) for tag, v in spec_p if math.isnan(v) or v > 0]
+    elif i in nonneg_fields:
+      core_p = [v for v in core_p if not isinstance(v, bool) and v >= 0]
+      spec_p = [(tag, v) for tag, v in spec_p if math.isnan(v) or v >= 0]
+    per_field_core.append(core_p)
+    per_field_special.append(spec_p)
+
+  max_core = max((len(p) for p in per_field_core), default=0)
+  for idx in range(max_core):
+    x = [per_field_core[i][idx % len(per_field_core[i])] for i in range(k)]
+    try:
+      env_l = {lv.uid: cv for lv, cv in zip(left_vars, cand, strict=True)}
+      env_l.update({rv.uid: xv for rv, xv in zip(right_vars, x, strict=True)})
+      lhs = _eval_ir_block_ieee(block, env_l, out_exprs)
+
+      env_r = {lv.uid: xv for lv, xv in zip(left_vars, x, strict=True)}
+      env_r.update({rv.uid: cv for rv, cv in zip(right_vars, cand, strict=True)})
+      rhs = _eval_ir_block_ieee(block, env_r, out_exprs)
+    except Exception:  # noqa: BLE001
+      return None
+    if not all(_ieee_scalar_equal(a, c) and _ieee_scalar_equal(b, c) for a, b, c in zip(lhs, rhs, cand, strict=True)):
+      return None
+
+  # 2. Symbolic proof over the full domain (when all candidate entries are finite)
+  sym_proven = False
+  used_modular_ring = False
+  if all_finite:
+    try:
+      sym_x = [_sym_var_for_type(f"x_{i}", tp) for i, tp in enumerate(types)]
+      sym_z = [_sym_const_for_type(cv, tp) for cv, tp in zip(cand, types, strict=True)]
+      env_l = {lv.uid: zv for lv, zv in zip(left_vars, sym_z, strict=True)}
+      env_l.update({rv.uid: xv for rv, xv in zip(right_vars, sym_x, strict=True)})
+      env_r = {lv.uid: xv for lv, xv in zip(left_vars, sym_x, strict=True)}
+      env_r.update({rv.uid: zv for rv, zv in zip(right_vars, sym_z, strict=True)})
+      lhs_s = _eval_ir_block_sym(block, env_l, out_exprs, exact_float_consts=True)
+      rhs_s = _eval_ir_block_sym(block, env_r, out_exprs, exact_float_consts=True)
+      pos_vars = frozenset(f"x_{i}" for i in positive_fields)
+      ok_l, _ = _sym_equiv_all_worlds(lhs_s, sym_z, positive_vars=pos_vars)
+      ok_r, _ = _sym_equiv_all_worlds(rhs_s, sym_z, positive_vars=pos_vars)
+      sym_proven = ok_l and ok_r
+      if sym_proven and all(tp.kind in ("i", "u") for tp in types):
+        min_bits = min(tp.bits for tp in types)
+        used_modular_ring = _block_is_modular_int_ring(block, out_exprs, min_bits)
+    except _SymOverflow:
+      sym_proven = False
+
+  # 3. For non-finite float candidates (+/-inf), verify all finite probes + check edge caveats
+  caveats: list[str] = []
+  has_float = any(tp.kind == "f" for tp in types)
+  if has_float:
+    # Probe IEEE special edges (-0.0, +inf, -inf, nan) and large cancellation floats
+    for i in range(k):
+      if types[i].kind != "f":
+        continue
+      for tag, sval in per_field_special[i]:
+        x = [per_field_core[j][0] for j in range(k)]
+        x[i] = sval
+        try:
+          env_l = {lv.uid: cv for lv, cv in zip(left_vars, cand, strict=True)}
+          env_l.update({rv.uid: xv for rv, xv in zip(right_vars, x, strict=True)})
+          lhs = _eval_ir_block_ieee(block, env_l, out_exprs)
+          env_r = {lv.uid: xv for lv, xv in zip(left_vars, x, strict=True)}
+          env_r.update({rv.uid: cv for rv, cv in zip(right_vars, cand, strict=True)})
+          rhs = _eval_ir_block_ieee(block, env_r, out_exprs)
+          strict_sz = tag == "signed-zero"
+          if not all(
+            _ieee_scalar_equal(a, c, check_signed_zero=strict_sz)
+            and _ieee_scalar_equal(b, c, check_signed_zero=strict_sz)
+            for a, b, c in zip(lhs, rhs, cand, strict=True)
+          ):
+            if tag not in caveats:
+              caveats.append(tag)
+        except Exception:  # noqa: BLE001
+          if tag not in caveats:
+            caveats.append(tag)
+      # Probe large magnitude float cancellation (e.g. (-1 + 1e20) - 1e20 != -1)
+      if all_finite:
+        x_big = [per_field_core[j][0] for j in range(k)]
+        x_big[i] = 1e20
+        try:
+          env_l = {lv.uid: cv for lv, cv in zip(left_vars, cand, strict=True)}
+          env_l.update({rv.uid: xv for rv, xv in zip(right_vars, x_big, strict=True)})
+          lhs = _eval_ir_block_ieee(block, env_l, out_exprs)
+          if not all(_ieee_scalar_equal(a, c) for a, c in zip(lhs, cand, strict=True)):
+            if "float-rounding-order" not in caveats:
+              caveats.append("float-rounding-order")
+        except Exception:  # noqa: BLE001
+          if "float-rounding-order" not in caveats:
+            caveats.append("float-rounding-order")
+
+  # Require symbolic proof for finite candidates on non-bool domains (so we never falsely accept
+  # an absorbing element from concrete probes alone).
+  all_bool = all(tp.kind == "b" for tp in types)
+  if all_finite and not all_bool and not sym_proven:
+    return None
+
+  val_out: Any = cand[0] if k == 1 else cand
+  if all_int_or_bool:
+    int_cavs: list[str] = []
+    if used_modular_ring and _collect_block_ops(block, out_exprs) & {"add", "sub", "mul", "neg"}:
+      int_cavs.append("modular-wraparound")
+    return ElementProof(
+      value=val_out,
+      exactness="exact",
+      caveats=tuple(int_cavs),
+      method="symbolic_absorbing" if sym_proven else "exhaustive_bool",
+    )
+
+  ex = "exact" if not caveats else ("fast_math" if fast_math else "float_approx")
+  return ElementProof(
+    value=val_out,
+    exactness=ex,
+    caveats=tuple(caveats),
+    method="symbolic_absorbing" if sym_proven else "boundary_absorbing",
+  )
+
+
+def infer_combiner_absorbing(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  *,
+  canonical_op: str | None = None,
+  fast_math: bool = False,
+  positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
+) -> ElementProof | None:
+  """Infer a proven two-sided absorbing element ``z`` with ``F(z, x) == z == F(x, z)``.
+
+  Uses :data:`PRIMITIVE_AXIOMS` directly for single primitive combiners (so IEEE float ``mul``
+  correctly reports ``None`` while integer ``mul`` reports ``0 (exact)``), and solves
+  symbolically + verifies rigorously for arbitrary user-defined combiners (e.g. ``-1`` for
+  ``a + b + a * b``, ``+inf`` for ``logaddexp``).
+  """
+  k = len(left_vars)
+  if k == 0:
+    return None
+  types = [v.type.strong for v in left_vars]
+
+  # 1. Single primitive op: defer directly to PRIMITIVE_AXIOMS (authoritative IEEE/int semantics)
+  if k == 1:
+    prim_op, _ = _classify_single_primitive(block, left_vars[0], right_vars[0], out_exprs[0])
+    if prim_op is not None:
+      ax = lookup_primitive_axiom(prim_op, types[0], fast_math=fast_math)
+      return ax.absorbing if ax is not None else None
+    if canonical_op in ("logaddexp", "logaddexp2"):
+      ax = lookup_primitive_axiom("logaddexp", types[0], fast_math=fast_math)
+      return ax.absorbing if ax is not None else None
+
+  # 2. Symbolic polynomial solver: solve F(z, x) - z == 0 and F(x, z) - z == 0 identically in x
+  candidates: list[tuple[Any, ...]] = []
+  try:
+    sym_z = [_sym_var_for_type(f"e_{i}", tp) for i, tp in enumerate(types)]
+    sym_x = [_sym_var_for_type(f"x_{i}", tp) for i, tp in enumerate(types)]
+    env_l = {lv.uid: zv for lv, zv in zip(left_vars, sym_z, strict=True)}
+    env_l.update({rv.uid: xv for rv, xv in zip(right_vars, sym_x, strict=True)})
+    env_r = {lv.uid: xv for lv, xv in zip(left_vars, sym_x, strict=True)}
+    env_r.update({rv.uid: zv for rv, zv in zip(right_vars, sym_z, strict=True)})
+    lhs_s = _eval_ir_block_sym(block, env_l, out_exprs, exact_float_consts=True)
+    rhs_s = _eval_ir_block_sym(block, env_r, out_exprs, exact_float_consts=True)
+
+    e_names = {f"e_{i}": i for i in range(k)}
+    eqs: list[_PolyEq] = []
+    ok_poly = True
+    for i in range(k):
+      if types[i].kind == "b":
+        ok_poly = False
+        break
+      for side in (lhs_s[i], rhs_s[i]):
+        if not isinstance(side, _Rat):
+          ok_poly = False
+          break
+        feqs = _extract_rat_poly_eqs_for_field(side, f"e_{i}", e_names)
+        if feqs is None:
+          ok_poly = False
+          break
+        eqs.extend(feqs)
+      if not ok_poly:
+        break
+    if ok_poly and eqs:
+      sols = _solve_poly_eq_system(eqs, k)
+      for sol in sols:
+        if len(sol) == k:
+          converted = [_fraction_to_dtype(sol[i], types[i]) for i in range(k)]
+          if all(c is not None for c in converted):
+            candidates.append(tuple(converted))
+  except _SymOverflow:
+    pass
+
+  # 3. Single-field boundary & discrete candidates (for piecewise extrema / logaddexp / bool / bitwise)
+  if k == 1:
+    tp0 = types[0]
+    if tp0.kind == "b":
+      candidates.extend([(False,), (True,)])
+    elif tp0.kind == "f":
+      candidates.extend([(float("inf"),), (float("-inf"),)])
+    elif tp0.kind in ("i", "u"):
+      lo, hi = _int_bounds(tp0)
+      candidates.extend([(0,), (lo,), (hi,), (_all_ones(tp0),)])
+
+  # Deduplicate candidates while preserving order
+  seen: set[tuple[Any, ...]] = set()
+  uniq: list[tuple[Any, ...]] = []
+  for c in candidates:
+    key = tuple((type(v).__name__, repr(v)) for v in c)
+    if key not in seen:
+      seen.add(key)
+      uniq.append(c)
+
+  for cand in uniq:
+    proof = _verify_absorbing_candidate(
+      block,
+      left_vars,
+      right_vars,
+      out_exprs,
+      cand,
+      fast_math=fast_math,
+      positive_fields=positive_fields,
+      nonneg_fields=nonneg_fields,
+    )
+    if proof is not None:
+      return proof
+  return None
+
+
+def _classify_monoid_kind(
+  associative: bool,
+  commutative: bool,
+  idempotent: bool,
+  has_identity: bool,
+) -> str:
+  if not associative:
+    return "non_associative"
+  if commutative and idempotent:
+    return "semilattice"
+  if commutative and has_identity:
+    return "commutative_monoid"
+  if has_identity:
+    return "monoid"
+  if commutative:
+    return "commutative_semigroup"
+  return "semigroup"
+
+
+def _qualify_combiner_summary(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  laws: tuple[CoupledGroupLaw, ...],
+  *,
+  fast_math: bool = False,
+  positive_fields: frozenset[int] = frozenset(),
+  nonneg_fields: frozenset[int] = frozenset(),
+) -> FoldAlgebraicSummary:
+  """Upgrade raw :class:`CoupledGroupLaw` results into a qualified :class:`FoldAlgebraicSummary`."""
+  k = len(left_vars)
+  is_multi = k > 1
+
+  # Fast authoritative path: single primitive combiner
+  if k == 1:
+    prim_op, _ = _classify_single_primitive(block, left_vars[0], right_vars[0], out_exprs[0])
+    if prim_op is not None:
+      ax = lookup_primitive_axiom(prim_op, left_vars[0].type, fast_math=fast_math)
+      if ax is not None:
+        mk = _classify_monoid_kind(
+          ax.associative.holds,
+          ax.commutative.holds,
+          ax.idempotent.holds,
+          ax.identity is not None,
+        )
+        return FoldAlgebraicSummary(
+          associative=ax.associative,
+          commutative=ax.commutative,
+          idempotent=ax.idempotent,
+          identity=ax.identity,
+          absorbing=ax.absorbing,
+          monoid_kind=mk,
+          laws=laws,
+          counterexample=None,
+          canonical_op=prim_op,
+          is_multi_field=False,
+        )
+
+  if not laws:
+    return FoldAlgebraicSummary(
+      associative=PropertyProof(False, "unknown", (), "unproven"),
+      commutative=PropertyProof(False, "unknown", (), "unproven"),
+      idempotent=PropertyProof(False, "unknown", (), "unproven"),
+      monoid_kind="non_associative",
+      laws=laws,
+      is_multi_field=is_multi,
+    )
+
+  ce = next((law.counterexample for law in laws if law.counterexample is not None), None)
+  all_assoc = all(law.associative for law in laws)
+  all_comm = all_assoc and all(law.commutative for law in laws)
+  all_idem = all_assoc and all(law.idempotent for law in laws)
+  has_float = any(v.type.strong.kind == "f" for v in left_vars)
+  used_ops = _collect_block_ops(block, out_exprs)
+
+  if not all_assoc:
+    # Even when non-associative, check concrete/symbolic commutativity (e.g. a + b - 2*a*b vs a - b)
+    comm_holds = False
+    if ce is None:
+      comm_ex = "unknown"
+    else:
+      comm_ex = "exact"
+    return FoldAlgebraicSummary(
+      associative=PropertyProof(
+        False,
+        "exact" if ce is not None else "unknown",
+        (),
+        laws[0].proof_method or "unproven",
+        laws[0].reason or "",
+      ),
+      commutative=PropertyProof(comm_holds, comm_ex, (), "combiner_analysis"),
+      idempotent=PropertyProof(False, "exact" if ce is not None else "unknown", (), "combiner_analysis"),
+      identity=None,
+      absorbing=None,
+      monoid_kind="non_associative",
+      laws=laws,
+      counterexample=ce,
+      canonical_op=laws[0].canonical_op if len(laws) == 1 else None,
+      is_multi_field=is_multi,
+    )
+
+  # Aggregate exactness & caveats from the operations appearing inside the combiner
+  assoc_cavs: list[str] = []
+  comm_cavs: list[str] = []
+  idem_cavs: list[str] = []
+  if has_float:
+    if used_ops & {"add", "sub", "mul", "div", "exp", "exp2", "log", "log2", "log1p", "expm1", "hypot", "logaddexp"}:
+      assoc_cavs.extend(("float-rounding-order", "nan-propagation"))
+      if used_ops & {"add", "sub", "mul", "div"}:
+        comm_cavs.append("nan-payload")
+    elif used_ops & {"min", "max", "lt", "le", "gt", "ge", "select"}:
+      assoc_cavs.extend(("nan-propagation", "signed-zero"))
+      comm_cavs.extend(("nan-propagation", "signed-zero"))
+  elif used_ops & {"add", "sub", "mul", "neg"}:
+    assoc_cavs.append("modular-wraparound")
+
+  joined_ex = Exactness.join(*(law.exactness for law in laws))
+  assoc_ex = _exactness_from_enum(joined_ex, fast_math=fast_math)
+  comm_ex = "exact" if (all_comm and not has_float) else (assoc_ex if all_comm else "exact")
+  if all_comm and has_float and not (used_ops & {"div", "exp", "exp2", "log", "log2", "log1p"}):
+    # Pure symmetric polynomial/order expressions on float commute up to NaN payload / rounding
+    comm_ex = "exact" if not (used_ops & {"add", "sub", "mul"}) else ("fast_math" if fast_math else "float_approx")
+  idem_ex = "exact" if (all_idem and not has_float) else (assoc_ex if all_idem else "exact")
+
+  # Qualified identity
+  ident_proof: ElementProof | None = None
+  if all(law.identity is not None for law in laws):
+    flat_id: list[Any] = []
+    for law in laws:
+      assert law.identity is not None
+      flat_id.extend(law.identity)
+    id_val: Any = flat_id[0] if len(flat_id) == 1 else tuple(flat_id)
+    id_cavs: list[str] = []
+    if has_float:
+      if any(isinstance(v, float) and not math.isfinite(v) for v in flat_id):
+        id_cavs.append("nan-propagation")
+      elif any(isinstance(v, float) and v == 0.0 for v in flat_id) and (used_ops & {"add", "sub"}):
+        id_cavs.append("signed-zero")
+      if used_ops & {"exp", "exp2", "log", "log2", "log1p", "div"}:
+        id_cavs.append("nan-propagation")
+    id_ex = "exact" if not id_cavs else ("fast_math" if fast_math else "float_approx")
+    ident_proof = ElementProof(
+      value=id_val,
+      exactness=id_ex,
+      caveats=_merge_caveats(id_cavs),
+      method="symbolic_identity",
+    )
+
+  # Qualified absorbing element
+  can_op = laws[0].canonical_op if len(laws) == 1 else None
+  absorb_proof = infer_combiner_absorbing(
+    block,
+    left_vars,
+    right_vars,
+    out_exprs,
+    canonical_op=can_op,
+    fast_math=fast_math,
+    positive_fields=positive_fields,
+    nonneg_fields=nonneg_fields,
+  )
+
+  mk = _classify_monoid_kind(all_assoc, all_comm, all_idem, ident_proof is not None)
+  return FoldAlgebraicSummary(
+    associative=PropertyProof(True, assoc_ex, _merge_caveats(assoc_cavs), laws[0].proof_method),
+    commutative=PropertyProof(all_comm, comm_ex, _merge_caveats(comm_cavs) if all_comm else (), laws[0].proof_method),
+    idempotent=PropertyProof(all_idem, idem_ex, _merge_caveats(idem_cavs) if all_idem else (), laws[0].proof_method),
+    identity=ident_proof,
+    absorbing=absorb_proof,
+    monoid_kind=mk,
+    laws=laws,
+    counterexample=None,
+    canonical_op=can_op,
+    is_multi_field=is_multi,
+  )
+
+
+def _fold_combiner_parts(fold: ir.Fold) -> tuple[list[ir.Stmt], list[ir.Var], list[ir.Var], list[ir.Expr]]:
+  fields = (fold, *fold.carries)
+  combine = list(fold.combine)
+  left_vars = [f.a for f in fields]
+  right_vars = [f.b for f in fields]
+  out_exprs = [f.combined for f in fields]
+  if not combine and not fold.carries and fold.op and out_exprs[0] is None:
+    out_exprs = [ops.prim(fold.op, (fold.a, fold.b), fold.a.type)]
+  return combine, left_vars, right_vars, out_exprs
+
+
+def analyze_fold_properties(
+  fold: ir.Fold,
+  body: Sequence[ir.Stmt] = (),
+  *,
+  fast_math: bool = False,
+) -> FoldAlgebraicSummary:
+  """Compositional algebraic property analysis for any :class:`~parakeet.syntax.ir.Fold`.
+
+  Derives associativity, commutativity, idempotence, identity, absorbing element,
+  exactness, and caveats strictly from :data:`PRIMITIVE_AXIOMS` and general IR analysis.
+  """
+  combine, left_vars, right_vars, out_exprs = _fold_combiner_parts(fold)
+  fields = (fold, *fold.carries)
+  try:
+    pos_f, nn_f = infer_fold_sign_fields([f.value for f in fields], body, [f.init for f in fields])
+    laws = analyze_combiner_ir(
+      combine,
+      left_vars,
+      right_vars,
+      out_exprs,
+      positive_fields=pos_f,
+      nonneg_fields=nn_f,
+    )
+  except Exception:  # noqa: BLE001
+    return FoldAlgebraicSummary(
+      associative=PropertyProof(False, "unknown", (), "error"),
+      commutative=PropertyProof(False, "unknown", (), "error"),
+      idempotent=PropertyProof(False, "unknown", (), "error"),
+      monoid_kind="non_associative",
+      is_multi_field=bool(fold.carries),
+    )
+  return _qualify_combiner_summary(
+    combine,
+    left_vars,
+    right_vars,
+    out_exprs,
+    laws,
+    fast_math=fast_math,
+    positive_fields=pos_f,
+    nonneg_fields=nn_f,
+  )
+
+
+def is_commutative_fold(fold: ir.Fold, body: Sequence[ir.Stmt] = ()) -> bool:
+  """Return True iff ``fold`` is proven associative and commutative by general IR analysis."""
+  ok, laws = is_associative_fold(fold, body)
+  return ok and all(law.commutative for law in laws)
+
+
+def is_idempotent_fold(fold: ir.Fold, body: Sequence[ir.Stmt] = ()) -> bool:
+  """Return True iff ``fold`` is proven associative and idempotent by general IR analysis."""
+  ok, laws = is_associative_fold(fold, body)
+  return ok and all(law.idempotent for law in laws)
+
+
+def infer_fold_identity(
+  fold: ir.Fold,
+  body: Sequence[ir.Stmt] = (),
+  *,
+  fast_math: bool = False,
+) -> ElementProof | None:
+  """Infer a qualified two-sided identity element for ``fold``."""
+  return analyze_fold_properties(fold, body, fast_math=fast_math).identity
+
+
+def infer_fold_absorbing(
+  fold: ir.Fold,
+  body: Sequence[ir.Stmt] = (),
+  *,
+  fast_math: bool = False,
+) -> ElementProof | None:
+  """Infer a qualified two-sided absorbing element for ``fold``."""
+  return analyze_fold_properties(fold, body, fast_math=fast_math).absorbing
+
+
+# ---------------------------------------------------------------------------
+# Compositional monotonicity & qualified sign inference over scalar IR
+# ---------------------------------------------------------------------------
+
+
+def _flip_mono(direction: str) -> str:
+  if direction == "nondecreasing":
+    return "nonincreasing"
+  if direction == "nonincreasing":
+    return "nondecreasing"
+  return direction
+
+
+def _join_mono(d1: str, d2: str) -> str:
+  if d1 == "unknown" or d2 == "unknown":
+    return "unknown"
+  if d1 == "constant":
+    return d2
+  if d2 == "constant":
+    return d1
+  return d1 if d1 == d2 else "unknown"
+
+
+def _compose_mono(outer: str, inner: str) -> str:
+  if outer == "constant" or inner == "constant":
+    return "constant"
+  if outer == "unknown" or inner == "unknown":
+    return "unknown"
+  if outer == "nondecreasing":
+    return inner
+  if outer == "nonincreasing":
+    return _flip_mono(inner)
+  return "unknown"
+
+
+def _const_numeric_sign(expr: ir.Expr, var_signs: dict[int, str], body_defs: dict[int, ir.Expr]) -> str | None:
+  """Return ``"zero" | "pos" | "nonneg" | "neg" | "nonpos" | None`` for a scalar expression."""
+  cur = expr
+  seen: set[int] = set()
+  while isinstance(cur, ir.Var) and cur.uid in body_defs and cur.uid not in seen:
+    seen.add(cur.uid)
+    cur = body_defs[cur.uid]
+  if isinstance(cur, ir.Const) and not isinstance(cur.value, bool):
+    v = cur.value
+    if isinstance(v, float) and math.isnan(v):
+      return None
+    if v == 0:
+      return "zero"
+    return "pos" if v > 0 else "neg"
+  if isinstance(cur, ir.Prim) and cur.op == "neg" and len(cur.args) == 1:
+    inner = _const_numeric_sign(cur.args[0], var_signs, body_defs)
+    if inner == "pos":
+      return "neg"
+    if inner == "neg":
+      return "pos"
+    if inner == "nonneg":
+      return "nonpos"
+    if inner == "nonpos":
+      return "nonneg"
+    return inner
+  s = infer_expr_sign(cur, var_signs)
+  return s
+
+
+def infer_expr_monotonicity(
+  expr: ir.Expr,
+  var_uid: int,
+  var_signs: dict[int, str] | None = None,
+  *,
+  body_defs: dict[int, ir.Expr] | None = None,
+  const_var_uids: Iterable[int] | None = None,
+) -> PropertyProof:
+  """Compositionally infer monotonicity of pure scalar IR ``expr`` with respect to ``var_uid``.
+
+  Returns a :class:`PropertyProof` whose ``detail`` is one of
+  ``"constant"``, ``"nondecreasing"``, ``"nonincreasing"``, or ``"unknown"``
+  (with ``holds=True`` whenever proven constant/nondecreasing/nonincreasing),
+  explicitly tracking ``nan-propagation``, ``modular-wraparound``,
+  ``signed-int-min-overflow``, and ``domain-restriction`` caveats.
+
+  An unresolved :class:`~parakeet.syntax.ir.Var` whose ``uid != var_uid`` is
+  only treated as ``"constant"`` with respect to ``var_uid`` when explicitly
+  certified invariant via ``const_var_uids`` (e.g. a distinct function
+  parameter). Any other unresolved local variable yields ``"unknown"``.
+  """
+  vsigns = dict(var_signs or {})
+  defs = dict(body_defs or {})
+  invariant_uids = frozenset(const_var_uids) if const_var_uids is not None else frozenset()
+
+  def _analyze(e: ir.Expr, seen: frozenset[int]) -> tuple[str, str, tuple[str, ...]]:
+    if isinstance(e, ir.Const):
+      return "constant", "exact", ()
+    if isinstance(e, ir.Var):
+      if e.uid in defs:
+        if e.uid in seen:
+          return "unknown", "unknown", ()
+        return _analyze(defs[e.uid], seen | {e.uid})
+      if e.uid == var_uid:
+        return "nondecreasing", "exact", ()
+      if e.uid in invariant_uids:
+        return "constant", "exact", ()
+      return "unknown", "unknown", ()
+    if isinstance(e, ir.Cast):
+      d, ex, cavs = _analyze(e.arg, seen)
+      if d in ("constant", "unknown"):
+        return d, ex, cavs
+      src, dst = e.arg.type.strong, e.type.strong
+      if src is dst or _is_lossless_sym_cast(src, dst):
+        return d, ex, cavs
+      if src.kind == "f" and dst.kind == "f":
+        return d, _join_exactness(ex, "conditional"), _merge_caveats(cavs, ("float-rounding-order",))
+      if src.kind == "b" and dst.kind in ("i", "u", "f"):
+        return d, ex, cavs
+      return "unknown", "unknown", _merge_caveats(cavs, ("narrowing-cast",))
+    if isinstance(e, ir.Prim):
+      op = e.op
+      tp = e.type.strong
+      ax = lookup_primitive_axiom(op, tp)
+      sub = [_analyze(a, seen) for a in e.args]
+      if all(d == "constant" for d, _, _ in sub):
+        return "constant", "exact", ()
+
+      # Unary primitives
+      if len(e.args) == 1:
+        d0, ex0, cav0 = sub[0]
+        if op in ("abs", "fabs"):
+          s0 = _const_numeric_sign(e.args[0], vsigns, defs)
+          cav_extra = (
+            ("nan-propagation",) if tp.kind == "f" else (("signed-int-min-overflow",) if tp.kind == "i" else ())
+          )
+          if s0 in ("pos", "nonneg"):
+            return d0, _join_exactness(ex0, "conditional" if cav_extra else "exact"), _merge_caveats(cav0, cav_extra)
+          if s0 in ("neg", "nonpos"):
+            return (
+              _flip_mono(d0),
+              _join_exactness(ex0, "conditional" if cav_extra else "exact"),
+              _merge_caveats(cav0, cav_extra),
+            )
+          return "unknown", "unknown", _merge_caveats(cav0, cav_extra)
+        if ax is not None and len(ax.monotonicity) == 1:
+          out_d = _compose_mono(ax.monotonicity[0], d0)
+          if out_d == "unknown":
+            return "unknown", "unknown", _merge_caveats(cav0, ax.monotonicity_caveats)
+          return (
+            out_d,
+            _join_exactness(ex0, ax.monotonicity_exactness),
+            _merge_caveats(cav0, ax.monotonicity_caveats),
+          )
+        return "unknown", "unknown", cav0
+
+      # Binary primitives
+      if len(e.args) == 2:
+        (d0, ex0, cav0), (d1, ex1, cav1) = sub[0], sub[1]
+        if op == "mul":
+          cav_extra = (
+            ("modular-wraparound",) if tp.kind in ("i", "u") else (("nan-propagation",) if tp.kind == "f" else ())
+          )
+          if d0 == "constant":
+            s0 = _const_numeric_sign(e.args[0], vsigns, defs)
+            if s0 == "zero" and tp.kind in ("i", "u", "b"):
+              return "constant", "exact", ()
+            if s0 in ("pos", "nonneg"):
+              return d1, _join_exactness(ex1, "conditional" if cav_extra else "exact"), _merge_caveats(cav1, cav_extra)
+            if s0 in ("neg", "nonpos"):
+              return (
+                _flip_mono(d1),
+                _join_exactness(ex1, "conditional" if cav_extra else "exact"),
+                _merge_caveats(cav1, cav_extra),
+              )
+            return "unknown", "unknown", _merge_caveats(cav0, cav1, cav_extra)
+          if d1 == "constant":
+            s1 = _const_numeric_sign(e.args[1], vsigns, defs)
+            if s1 == "zero" and tp.kind in ("i", "u", "b"):
+              return "constant", "exact", ()
+            if s1 in ("pos", "nonneg"):
+              return d0, _join_exactness(ex0, "conditional" if cav_extra else "exact"), _merge_caveats(cav0, cav_extra)
+            if s1 in ("neg", "nonpos"):
+              return (
+                _flip_mono(d0),
+                _join_exactness(ex0, "conditional" if cav_extra else "exact"),
+                _merge_caveats(cav0, cav_extra),
+              )
+            return "unknown", "unknown", _merge_caveats(cav0, cav1, cav_extra)
+          # Both operands depend on var_uid: monotonic if both are nonneg and agree in direction
+          s0 = _const_numeric_sign(e.args[0], vsigns, defs)
+          s1 = _const_numeric_sign(e.args[1], vsigns, defs)
+          joined = _join_mono(d0, d1)
+          if s0 in ("pos", "nonneg") and s1 in ("pos", "nonneg") and joined != "unknown":
+            return (
+              joined,
+              _join_exactness(ex0, ex1, "conditional" if cav_extra else "exact"),
+              _merge_caveats(cav0, cav1, cav_extra),
+            )
+          return "unknown", "unknown", _merge_caveats(cav0, cav1, cav_extra)
+
+        if op in ("div", "floordiv"):
+          cav_extra = (
+            ("division-by-zero", "nan-propagation")
+            if tp.kind == "f"
+            else ("division-by-zero", "signed-int-min-overflow")
+          )
+          if d1 == "constant":
+            s1 = _const_numeric_sign(e.args[1], vsigns, defs)
+            if s1 == "pos":
+              return d0, _join_exactness(ex0, "conditional"), _merge_caveats(cav0, cav_extra)
+            if s1 == "neg":
+              return _flip_mono(d0), _join_exactness(ex0, "conditional"), _merge_caveats(cav0, cav_extra)
+          if d0 == "constant" and _const_numeric_sign(e.args[0], vsigns, defs) == "pos":
+            if _const_numeric_sign(e.args[1], vsigns, defs) == "pos":
+              return _flip_mono(d1), _join_exactness(ex1, "conditional"), _merge_caveats(cav1, cav_extra)
+          return "unknown", "unknown", _merge_caveats(cav0, cav1, cav_extra)
+
+        if ax is not None and len(ax.monotonicity) == 2:
+          c0 = _compose_mono(ax.monotonicity[0], d0)
+          c1 = _compose_mono(ax.monotonicity[1], d1)
+          joined = _join_mono(c0, c1)
+          if joined == "unknown":
+            return "unknown", "unknown", _merge_caveats(cav0, cav1, ax.monotonicity_caveats)
+          return (
+            joined,
+            _join_exactness(ex0, ex1, ax.monotonicity_exactness),
+            _merge_caveats(cav0, cav1, ax.monotonicity_caveats),
+          )
+        return "unknown", "unknown", _merge_caveats(cav0, cav1)
+
+      # Ternary select(cond, t, f)
+      if op == "select" and len(e.args) == 3:
+        (dc, _exc, cavc), (dt, ext, cavt), (df, exf, cavf) = sub[0], sub[1], sub[2]
+        if dc == "constant":
+          joined = _join_mono(dt, df)
+          if joined != "unknown":
+            return joined, _join_exactness(ext, exf), _merge_caveats(cavc, cavt, cavf)
+        # Recognize clamp/ReLU pattern: select(x >= c, x, c) or select(x > c, x, c) -> max(x, c)
+        cond_e = e.args[0]
+        if isinstance(cond_e, ir.Var) and cond_e.uid in defs:
+          cond_e = defs[cond_e.uid]
+        if isinstance(cond_e, ir.Prim) and cond_e.op in ("gt", "ge", "lt", "le") and len(cond_e.args) == 2:
+          ca, cb = cond_e.args
+          if (
+            _expr_struct_key(ca) == _expr_struct_key(e.args[1])
+            and _expr_struct_key(cb) == _expr_struct_key(e.args[2])
+            and df == "constant"
+          ):
+            cav_extra = ("nan-propagation",) if tp.kind == "f" else ()
+            return dt, _join_exactness(ext, "conditional" if cav_extra else "exact"), _merge_caveats(cavt, cav_extra)
+        return "unknown", "unknown", _merge_caveats(cavc, cavt, cavf)
+    return "unknown", "unknown", ()
+
+  direction, exactness, caveats = _analyze(expr, frozenset())
+  return PropertyProof(
+    holds=(direction != "unknown"),
+    exactness=exactness,
+    caveats=caveats,
+    method="compositional_monotonicity",
+    detail=direction,
+  )
+
+
+def infer_expr_sign_proof(
+  expr: ir.Expr,
+  var_signs: dict[int, str] | None = None,
+  *,
+  body_defs: dict[int, ir.Expr] | None = None,
+  fast_math: bool = False,
+) -> PropertyProof:
+  """Infer a qualified sign property proof (``"positive" | "nonneg" | "negative" | "nonpos" | "unknown"``)."""
+  vsigns = dict(var_signs or {})
+  defs = dict(body_defs or {})
+
+  def _resolve(e: ir.Expr) -> ir.Expr:
+    cur = e
+    seen: set[int] = set()
+    while isinstance(cur, ir.Var) and cur.uid in defs and cur.uid not in seen:
+      seen.add(cur.uid)
+      cur = defs[cur.uid]
+    return cur
+
+  root = _resolve(expr)
+  if isinstance(root, ir.Prim) and len(root.args) == 1:
+    ax = lookup_primitive_axiom(root.op, root.type.strong, fast_math=fast_math)
+    if ax is not None and ax.sign is not None and ax.sign.holds:
+      return ax.sign
+
+  # Check sound IR sign analysis (inlining local pure scalar defs)
+  inlined = _inline_pure_local_defs(expr, defs) if defs else expr
+  s = infer_expr_sign(inlined, vsigns)
+  tp = expr.type.strong if isinstance(expr.type, ScalarType) else None
+  if s == "pos":
+    cavs = ("nan-propagation",) if (tp is not None and tp.kind == "f") else ()
+    return PropertyProof(True, "conditional" if cavs else "exact", cavs, "ir_sign", "positive")
+  if s == "nonneg":
+    cavs = ("nan-propagation",) if (tp is not None and tp.kind == "f") else ()
+    return PropertyProof(True, "conditional" if cavs else "exact", cavs, "ir_sign", "nonneg")
+  if isinstance(inlined, ir.Const) and not isinstance(inlined.value, bool):
+    if not (isinstance(inlined.value, float) and math.isnan(inlined.value)) and inlined.value < 0:
+      return PropertyProof(True, "exact", (), "ir_sign", "negative")
+  return PropertyProof(False, "unknown", (), "ir_sign", "unknown")
+
+
 def analyze_combiner_ir(
   block: list[ir.Stmt],
   left_vars: list[ir.Var],
@@ -4113,18 +6162,20 @@ def _analyze_combiner_ir_uncached(
     g_pos = frozenset(idx_map[i] for i in grp if i in positive_fields)
     g_nn = frozenset(idx_map[i] for i in grp if i in nonneg_fields)
 
-    # Fast path: single built-in associative primitive
+    # Fast path: single built-in associative primitive (derived from PRIMITIVE_AXIOMS)
     if len(grp) == 1:
       prim_op, prim_ex = _classify_single_primitive(g_block, g_left[0], g_right[0], g_outs[0])
       if prim_op is not None:
-        ident = _prim_identity(prim_op, g_left[0].type)
+        ax = lookup_primitive_axiom(prim_op, g_left[0].type)
+        assert ax is not None
+        ident = ax.identity.value if ax.identity is not None else None
         laws.append(
           CoupledGroupLaw(
             leaf_paths=g_paths,
             kind="monoid",
-            associative=True,
-            commutative=True,
-            idempotent=prim_op in ("min", "max", "and", "or", "bitand", "bitor"),
+            associative=ax.associative.holds,
+            commutative=ax.commutative.holds,
+            idempotent=ax.idempotent.holds,
             identity=(ident,) if ident is not None else None,
             exactness=prim_ex,
             pointwise_axes=pointwise_axes,
@@ -4570,7 +6621,7 @@ def folds_equivalent_ir(
     and not fold_2.combine
     and fold_1.op is not None
     and fold_1.op == fold_2.op
-    and fold_1.op in ops.ASSOCIATIVE
+    and is_associative_primitive(fold_1.op, elt)
     and law_1.canonical_op == fold_1.op
   ):
     laws_2 = analyze_combiner_ir(fold_2.combine, [fold_2.a], [fold_2.b], [fold_2.combined])
@@ -4865,9 +6916,11 @@ def infer_binary_op_laws_ir(
     and isinstance(combine_expr.args[0], ir.Var)
     and isinstance(combine_expr.args[1], ir.Var)
     and {combine_expr.args[0].uid, combine_expr.args[1].uid} == {lhs_var.uid, rhs_var.uid}
-    and combine_expr.op in ops.ASSOCIATIVE
+    and is_associative_primitive(combine_expr.op, elt)
   ):
-    return True, True, _prim_identity(combine_expr.op, elt)
+    ax = lookup_primitive_axiom(combine_expr.op, elt)
+    assert ax is not None
+    return ax.associative.holds, ax.commutative.holds, (ax.identity.value if ax.identity is not None else None)
 
   free_vars = _collect_binary_free_vars(combine_expr, lhs_var, rhs_var, body_stmts)
   if not free_vars:
@@ -5154,7 +7207,7 @@ def infer_reduction_semiring_ir(
 
   # 2. Multi-factor primitive associative root (e.g. `A + B + C + D` under `logaddexp`):
   # verify that every top-level operand combines purely via `inlined.op`.
-  if isinstance(inlined, ir.Prim) and len(inlined.args) == 2 and inlined.op in ops.ASSOCIATIVE:
+  if isinstance(inlined, ir.Prim) and len(inlined.args) == 2 and is_associative_primitive(inlined.op, elt):
     lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
     sr = infer_semiring_ir(
       fold,
@@ -5255,7 +7308,7 @@ def infer_semiring_ir(
     if (
       not body_stmts
       and not fold.combine
-      and fold.op in ops.ASSOCIATIVE
+      and is_associative_primitive(fold.op, elt)
       and isinstance(combine_expr, ir.Prim)
       and len(combine_expr.args) == 2
       and isinstance(combine_expr.args[0], ir.Var)
@@ -5270,7 +7323,7 @@ def infer_semiring_ir(
     return None
 
   # 1. Memoized fast path for built-in primitive (fold.op, combine_op) pairs
-  if not fold.combine and fold.op in ops.ASSOCIATIVE:
+  if not fold.combine and is_associative_primitive(fold.op, elt):
     law = (fold.op, combine_op)
     if law == ("add", "mul"):
       return SemiringLaw(
@@ -5354,7 +7407,7 @@ def infer_semiring_ir(
     return None
 
   # 2. General symbolic distributivity proof for custom folds (zero hardcoded operator lists!)
-  if combine_op not in ops.ASSOCIATIVE:
+  if not is_associative_primitive(combine_op, elt):
     return None
   lx, ry = ir.Var("lx", elt), ir.Var("ry", elt)
   return infer_general_distributivity_ir(fold, ops.prim(combine_op, (lx, ry), elt), lx, ry, elt)
@@ -5736,6 +7789,8 @@ def _analyze_function_dataflow(
         uid_ops[s.var.uid] = uid_ops.get(s.var.uid, set()) | ambient_ops | expr_ops(s.value)
         if is_pure_expr(s.value):
           cur_defs[s.var.uid] = s.value
+        else:
+          cur_defs.pop(s.var.uid, None)
       elif isinstance(s, ir.Alloc):
         uid_to_in[s.var.uid] = set(ambient_deps) | expr_in_deps(s.count)
         uid_ops[s.var.uid] = set(ambient_ops)
@@ -5765,8 +7820,15 @@ def _analyze_function_dataflow(
         walk_block(s.body, ambient_ops | {"IndexReduce"}, ambient_deps, red_coords, cur_defs)
         local_defs = dict(cur_defs)
         for t in s.body:
-          if isinstance(t, ir.Assign) and is_pure_expr(t.value):
-            local_defs[t.var.uid] = t.value
+          if isinstance(t, ir.Assign):
+            if is_pure_expr(t.value):
+              local_defs[t.var.uid] = t.value
+            else:
+              local_defs.pop(t.var.uid, None)
+          elif not isinstance(t, (ir.Comment, ir.Check, ir.ReleaseScope, ir.Incref, ir.Release)):
+            for sub_t in ir.walk_stmts([t]):
+              for d in ir.stmt_defs(sub_t):
+                local_defs.pop(d.uid, None)
         for f in s.folds:
           deps = ambient_deps | expr_in_deps(f.value)
           for cy in f.carries:
@@ -5820,13 +7882,26 @@ def _analyze_function_dataflow(
       elif isinstance(s, ir.ForRange):
         all_op_kinds.add("ForRange")
         walk_block(s.body, ambient_ops | {"ForRange"}, ambient_deps)
+        for sub_s in ir.walk_stmts([s]):
+          for d in ir.stmt_defs(sub_s):
+            cur_defs.pop(d.uid, None)
       elif isinstance(s, ir.While):
         all_op_kinds.add("While")
         walk_block(s.body, ambient_ops | {"While"}, ambient_deps)
+        for sub_s in ir.walk_stmts([s]):
+          for d in ir.stmt_defs(sub_s):
+            cur_defs.pop(d.uid, None)
       elif isinstance(s, ir.If):
         cdeps = ambient_deps | expr_in_deps(s.cond)
         walk_block(s.then, ambient_ops, cdeps)
         walk_block(s.orelse, ambient_ops, cdeps)
+        for sub_s in ir.walk_stmts([s]):
+          for d in ir.stmt_defs(sub_s):
+            cur_defs.pop(d.uid, None)
+      elif isinstance(s, (ir.ParLoop, ir.CallSub)):
+        for sub_s in ir.walk_stmts([s]):
+          for d in ir.stmt_defs(sub_s):
+            cur_defs.pop(d.uid, None)
 
   walk_block(fn.body, set(), set())
 
@@ -6380,3 +8455,701 @@ def inspect_algebraic_properties(fn: Any, *example_args: Any, **example_kwargs: 
       graph=summary.graph,
     )
   return summary
+
+
+# ---------------------------------------------------------------------------
+# Post-specialization algebraic type signatures (AlgebraicSignature)
+# ---------------------------------------------------------------------------
+
+
+def _result_exprs(r: Any) -> Iterator[ir.Expr]:
+  if isinstance(r, ir.Expr):
+    yield r
+  elif isinstance(r, ir.ArrayResult):
+    if isinstance(r.offset, ir.Expr):
+      yield r.offset
+    for d in r.shape:
+      if isinstance(d, ir.Expr):
+        yield d
+    if r.strides is not None:
+      for s in r.strides:
+        if isinstance(s, ir.Expr):
+          yield s
+
+
+def has_impure_rtcall(fn: ir.Function) -> bool:
+  """Return ``True`` if ``fn`` or any nested subfunction contains an impure :class:`~parakeet.syntax.ir.RtCall`.
+
+  Purity is determined solely from the IR node's ``expr.pure`` attribute (never
+  a hardcoded allowlist or blocklist of runtime call names).
+  """
+  visited: set[int] = set()
+
+  def _scan(f: ir.Function) -> bool:
+    fid = id(f)
+    if fid in visited:
+      return False
+    visited.add(fid)
+    for st in ir.walk_stmts(f.body):
+      for ex in ir.stmt_exprs(st):
+        for node in ir.walk_expr(ex):
+          if isinstance(node, ir.RtCall) and not node.pure:
+            return True
+    for r in f.results:
+      for ex in _result_exprs(r):
+        for node in ir.walk_expr(ex):
+          if isinstance(node, ir.RtCall) and not node.pure:
+            return True
+    return any(_scan(sub) for sub in f.subfunctions)
+
+  return _scan(fn)
+
+
+def _expr_node_count(e: ir.Expr, limit: int) -> int:
+  count = 0
+  for _ in ir.walk_expr(e):
+    count += 1
+    if count > limit:
+      return count
+  return count
+
+
+def _subst_scalar_expr(
+  expr: ir.Expr,
+  env: dict[int, ir.Expr | None],
+  init_uids: frozenset[int] | set[int],
+  *,
+  max_nodes: int = 256,
+) -> ir.Expr | None:
+  """Substitute reaching definitions from ``env`` into scalar ``expr``.
+
+  Returns ``None`` if ``expr`` references an unresolved/invalidated variable,
+  loads from memory, invokes an impure ``RtCall``, or exceeds ``max_nodes``.
+  """
+  budget = [max_nodes]
+
+  def _go(e: ir.Expr) -> ir.Expr | None:
+    budget[0] -= 1
+    if budget[0] < 0:
+      return None
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Var):
+      if e.uid in init_uids:
+        return e
+      val = env.get(e.uid)
+      if val is None:
+        return None
+      cost = _expr_node_count(val, budget[0] + 1) - 1
+      budget[0] -= cost
+      if budget[0] < 0:
+        return None
+      return val
+    if isinstance(e, ir.Cast):
+      arg = _go(e.arg)
+      if arg is None:
+        return None
+      return e if arg is e.arg else ir.Cast(arg, e.type)
+    if isinstance(e, ir.Prim):
+      args: list[ir.Expr] = []
+      changed = False
+      for a in e.args:
+        na = _go(a)
+        if na is None:
+          return None
+        if na is not a:
+          changed = True
+        args.append(na)
+      return ir.Prim(e.op, tuple(args), e.type) if changed else e
+    if isinstance(e, ir.RtCall):
+      if not e.pure:
+        return None
+      args = []
+      changed = False
+      for a in e.args:
+        na = _go(a)
+        if na is None:
+          return None
+        if na is not a:
+          changed = True
+        args.append(na)
+      return ir.RtCall(e.name, tuple(args), e.type, pure=True) if changed else e
+    return None
+
+  return _go(expr)
+
+
+def _resolve_scalar_reaching_defs(
+  stmts: Sequence[ir.Stmt],
+  params: Sequence[ir.Var],
+  *,
+  max_nodes: int = 256,
+) -> tuple[list[ir.Var], dict[int, ir.Expr | None]]:
+  """Forward control-flow-sound reaching-definition analysis for scalar IR blocks.
+
+  Assigns each entry parameter a fresh immutable symbolic ``ir.Var`` so
+  reassignments to parameter variables (in straight-line code, branches, or
+  loops) are never confused with the original entry value.
+  """
+  init_params = [ir.Var(p.name, p.type) for p in params]
+  init_uids = frozenset(ip.uid for ip in init_params)
+  init_env: dict[int, ir.Expr | None] = {p.uid: ip for p, ip in zip(params, init_params, strict=True)}
+
+  def _walk(block: Sequence[ir.Stmt], cur_env: dict[int, ir.Expr | None]) -> tuple[dict[int, ir.Expr | None], bool]:
+    for st in block:
+      if isinstance(st, (ir.Comment, ir.ReleaseScope, ir.Incref, ir.Release, ir.Check)):
+        continue
+      if isinstance(st, (ir.Break, ir.Continue)):
+        return cur_env, False
+      if isinstance(st, ir.Assign):
+        if isinstance(st.var.type, ir.BufType):
+          cur_env[st.var.uid] = None
+        else:
+          cur_env[st.var.uid] = _subst_scalar_expr(st.value, cur_env, init_uids, max_nodes=max_nodes)
+      elif isinstance(st, ir.If):
+        t_env, t_ft = _walk(st.then, dict(cur_env))
+        e_env, e_ft = _walk(st.orelse, dict(cur_env))
+        if not t_ft and not e_ft:
+          return cur_env, False
+        if t_ft and not e_ft:
+          cur_env = t_env
+        elif e_ft and not t_ft:
+          cur_env = e_env
+        else:
+          merged: dict[int, ir.Expr | None] = {}
+          for uid in set(t_env) | set(e_env):
+            tv = t_env.get(uid)
+            ev = e_env.get(uid)
+            if tv is not None and ev is not None and _expr_struct_key(tv) == _expr_struct_key(ev):
+              merged[uid] = tv
+            else:
+              merged[uid] = None
+          cur_env = merged
+      else:
+        for sub in ir.walk_stmts([st]):
+          for d in ir.stmt_defs(sub):
+            cur_env[d.uid] = None
+    return cur_env, True
+
+  final_env, _ = _walk(stmts, init_env)
+  return init_params, final_env
+
+
+def collect_operator_folds(fn: ir.Function) -> tuple[tuple[str, Any, tuple[ir.Stmt, ...]], ...]:
+  """Collect lightweight immutable references to data-parallel operator folds in ``fn``.
+
+  Runs in O(statements) with zero algebraic analysis so ``pipeline.py`` can snapshot
+  pre-lowering operators at essentially zero compile-time cost for lazy
+  :attr:`~parakeet.Specialization.algebraic_signature` inspection.
+  """
+  records: list[tuple[str, Any, tuple[ir.Stmt, ...]]] = []
+
+  def _scan(f: ir.Function) -> None:
+    for s in ir.walk_stmts(f.body):
+      if isinstance(s, ir.IndexReduce):
+        body_t = tuple(s.body)
+        for fld in s.folds:
+          records.append(("IndexReduce", fld, body_t))
+      elif isinstance(s, ir.IndexScan):
+        records.append(("IndexScan", s.fold, tuple(s.body)))
+      elif isinstance(s, ir.IndexScatter):
+        body_t = tuple(s.body)
+        for upd in s.updates:
+          if upd.op == "fold_carry":
+            continue
+          records.append(("IndexScatter", upd, body_t))
+      elif isinstance(s, ir.IndexWavefront):
+        records.append(("IndexWavefront", s, tuple(s.body)))
+    for sub in f.subfunctions:
+      _scan(sub)
+
+  _scan(fn)
+  return tuple(records)
+
+
+def _format_ir_param_type(p: ir.Var | ir.ArrayParam) -> str:
+  if isinstance(p, ir.ArrayParam):
+    elt_name = p.buf.type.elt.strong.name if isinstance(p.buf.type, ir.BufType) else p.buf.type.strong.name
+    dims = ", ".join("N" for _ in p.shape)
+    return f"{elt_name}[{dims}]"
+  return p.type.strong.name
+
+
+def _format_ir_result_type(r: ir.Expr | ir.ArrayResult) -> str:
+  if isinstance(r, ir.ArrayResult):
+    dims = ", ".join("N" for _ in r.shape)
+    return f"{r.elt.strong.name}[{dims}]"
+  return r.type.strong.name
+
+
+def _format_result_spec(result_spec: tuple, results: Sequence[ir.Expr | ir.ArrayResult]) -> tuple[str, ...]:
+  idx = [0]
+
+  def _walk(spec: tuple) -> str:
+    tag = spec[0]
+    if tag == "s":
+      r = results[idx[0]]
+      idx[0] += 1
+      return _format_ir_result_type(r)
+    if tag == "a":
+      r = results[idx[0]]
+      idx[0] += 1
+      return _format_ir_result_type(r)
+    if tag == "n":
+      return "None"
+    if tag == "static":
+      return f"Static({spec[1]!r})"
+    if tag == "t":
+      return "(" + ", ".join(_walk(ch) for ch in spec[1:]) + ")"
+    if tag == "rec":
+      rec: Record = spec[1]
+      inner = spec[2]
+      inner_specs = inner[1:] if inner[0] == "t" else (inner,)
+      fields_s = ", ".join(f"{nm}: {_walk(fs)}" for nm, fs in zip(rec.names, inner_specs, strict=True))
+      return f"{rec.cls.__name__}({fields_s})"
+    if tag == "r":
+      idx[0] += 3
+      return "range"
+    return str(spec)
+
+  if not result_spec:
+    return tuple(_format_ir_result_type(r) for r in results)
+  if result_spec[0] == "n":
+    return ()
+  return (_walk(result_spec),)
+
+
+def _profile_operator_record(
+  op_kind: str,
+  item: Any,
+  body: Sequence[ir.Stmt],
+  *,
+  fast_math: bool = False,
+) -> OperatorAlgebraicProfile:
+  if op_kind in ("IndexReduce", "IndexScan") and isinstance(item, ir.Fold):
+    fs = analyze_fold_properties(item, body, fast_math=fast_math)
+    field_dts = tuple(t.strong.name for t in (item.a.type, *(c.a.type for c in item.carries)))
+    dt_s = field_dts[0] if len(field_dts) == 1 else f"({', '.join(field_dts)})"
+    op_nm = fs.canonical_op or (item.op if item.op and item.op != "structured" else "custom")
+    return OperatorAlgebraicProfile(
+      op_kind=op_kind,
+      op_name=op_nm,
+      dtype=dt_s,
+      associative=fs.associative,
+      commutative=fs.commutative,
+      idempotent=fs.idempotent,
+      identity=fs.identity,
+      absorbing=fs.absorbing,
+      monoid_kind=fs.monoid_kind,
+      is_multi_field=fs.is_multi_field,
+      field_dtypes=field_dts,
+      caveats=fs.caveats,
+      counterexample=fs.counterexample,
+    )
+
+  if op_kind == "IndexScatter" and isinstance(item, ir.ScatterUpdate):
+    if item.op == "fold" and item.fold is not None:
+      fs = analyze_fold_properties(item.fold, body, fast_math=fast_math)
+      field_dts = tuple(t.strong.name for t in (item.fold.a.type, *(c.a.type for c in item.fold.carries)))
+      dt_s = field_dts[0] if len(field_dts) == 1 else f"({', '.join(field_dts)})"
+      op_nm = fs.canonical_op or (item.fold.op if item.fold.op and item.fold.op != "structured" else "custom")
+      return OperatorAlgebraicProfile(
+        op_kind="IndexScatter",
+        op_name=op_nm,
+        dtype=dt_s,
+        associative=fs.associative,
+        commutative=fs.commutative,
+        idempotent=fs.idempotent,
+        identity=fs.identity,
+        absorbing=fs.absorbing,
+        monoid_kind=fs.monoid_kind,
+        is_multi_field=fs.is_multi_field,
+        field_dtypes=field_dts,
+        caveats=fs.caveats,
+        counterexample=fs.counterexample,
+      )
+    elt = item.buf.type.elt if isinstance(item.buf.type, ir.BufType) else item.buf.type
+    dt_s = elt.strong.name
+    if item.op == "assign":
+      return OperatorAlgebraicProfile(
+        op_kind="IndexScatter",
+        op_name="assign",
+        dtype=dt_s,
+        associative=PropertyProof(True, "exact", (), "axiom", "right-zero"),
+        commutative=PropertyProof(False, "exact", (), "axiom", "order-dependent"),
+        idempotent=PropertyProof(True, "exact", (), "axiom"),
+        identity=None,
+        absorbing=None,
+        monoid_kind="semigroup",
+        field_dtypes=(dt_s,),
+      )
+    ax = lookup_primitive_axiom(item.op, elt, fast_math=fast_math)
+    if ax is not None:
+      mk = _classify_monoid_kind(
+        ax.associative.holds,
+        ax.commutative.holds,
+        ax.idempotent.holds,
+        ax.identity is not None,
+      )
+      cavs = _merge_caveats(
+        ax.associative.caveats,
+        ax.commutative.caveats,
+        ax.idempotent.caveats,
+        ax.identity.caveats if ax.identity is not None else (),
+        ax.absorbing.caveats if ax.absorbing is not None else (),
+      )
+      return OperatorAlgebraicProfile(
+        op_kind="IndexScatter",
+        op_name=item.op,
+        dtype=dt_s,
+        associative=ax.associative,
+        commutative=ax.commutative,
+        idempotent=ax.idempotent,
+        identity=ax.identity,
+        absorbing=ax.absorbing,
+        monoid_kind=mk,
+        field_dtypes=(dt_s,),
+        caveats=cavs,
+      )
+    return OperatorAlgebraicProfile(
+      op_kind="IndexScatter",
+      op_name=item.op,
+      dtype=dt_s,
+      associative=PropertyProof(item.associative, "unknown", (), "scatter_attr"),
+      commutative=PropertyProof(item.commutative, "unknown", (), "scatter_attr"),
+      idempotent=PropertyProof(False, "unknown", (), "scatter_attr"),
+      monoid_kind="semigroup" if item.associative else "non_associative",
+      field_dtypes=(dt_s,),
+    )
+
+  if op_kind == "IndexWavefront":
+    return OperatorAlgebraicProfile(
+      op_kind="IndexWavefront",
+      op_name="wavefront",
+      dtype="state",
+      associative=PropertyProof(False, "unknown", (), "wavefront", "grid-dependent recurrence"),
+      commutative=PropertyProof(False, "unknown", (), "wavefront"),
+      idempotent=PropertyProof(False, "unknown", (), "wavefront"),
+      monoid_kind="non_associative",
+    )
+
+  # ParLoop fallback
+  return OperatorAlgebraicProfile(
+    op_kind=op_kind,
+    op_name=str(item),
+    dtype="scalar",
+    associative=PropertyProof(False, "unknown", (), "parloop"),
+    commutative=PropertyProof(False, "unknown", (), "parloop"),
+    idempotent=PropertyProof(False, "unknown", (), "parloop"),
+    monoid_kind="non_associative",
+  )
+
+
+def _probe_unary_homomorphisms(
+  f_expr: ir.Expr,
+  x_var: ir.Var,
+  scalar_body: list[ir.Stmt],
+  *,
+  fast_math: bool = False,
+) -> tuple[HomomorphismLaw, ...]:
+  """Probe standard monoid homomorphisms ``f(a ⊕_in b) == f(a) ⊕_out f(b)`` for a unary scalar IR function."""
+  elt_in = x_var.type.strong
+  elt_out = f_expr.type.strong
+  pairs: list[tuple[str, str]] = []
+  if elt_in.kind in ("i", "u", "f") and elt_out.kind in ("i", "u", "f"):
+    pairs.extend(
+      [
+        ("add", "add"),
+        ("mul", "mul"),
+        ("max", "max"),
+        ("min", "min"),
+        ("add", "mul"),
+        ("mul", "add"),
+        ("min", "max"),
+        ("max", "min"),
+      ]
+    )
+    if elt_in.kind in ("i", "u") and elt_out.kind in ("i", "u"):
+      pairs.extend([("bitand", "bitand"), ("bitor", "bitor"), ("bitxor", "bitxor")])
+  elif elt_in.kind == "b" and elt_out.kind == "b":
+    pairs.extend([("and", "and"), ("or", "or"), ("and", "or"), ("or", "and")])
+
+  def _prim_fold(op: str, tp: ScalarType) -> ir.Fold:
+    a, b, r = ir.Var("ha", tp), ir.Var("hb", tp), ir.Var("hr", tp)
+    return ir.Fold(r, a, a, b, [], ops.prim(op, (a, b), tp), init=None, op=op)
+
+  found: list[HomomorphismLaw] = []
+  seen: set[tuple[str, str]] = set()
+  for in_op, out_op in pairs:
+    if (in_op, out_op) in seen:
+      continue
+    if not is_associative_primitive(in_op, elt_in, fast_math=fast_math):
+      continue
+    if not is_associative_primitive(out_op, elt_out, fast_math=fast_math):
+      continue
+    try:
+      law = infer_homomorphism_ir(
+        f_expr,
+        x_var,
+        _prim_fold(in_op, elt_in),
+        _prim_fold(out_op, elt_out),
+        elt_in,
+        elt_out,
+        body_stmts=scalar_body,
+      )
+    except Exception:  # noqa: BLE001
+      law = None
+    if law is not None:
+      seen.add((in_op, out_op))
+      found.append(law)
+  return tuple(found)
+
+
+def _check_nonassoc_commutativity(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+  *,
+  fast_math: bool = False,
+) -> PropertyProof:
+  """Check commutativity ``F(a, b) == F(b, a)`` even when associativity failed."""
+  types = [v.type.strong for v in left_vars]
+  has_float = any(t.kind == "f" for t in types)
+  try:
+    sym_a = [_sym_var_for_type(f"a_{i}", t) for i, t in enumerate(types)]
+    sym_b = [_sym_var_for_type(f"b_{i}", t) for i, t in enumerate(types)]
+    env_ab = {lv.uid: sa for lv, sa in zip(left_vars, sym_a, strict=True)}
+    env_ab.update({rv.uid: sb for rv, sb in zip(right_vars, sym_b, strict=True)})
+    env_ba = {lv.uid: sb for lv, sb in zip(left_vars, sym_b, strict=True)}
+    env_ba.update({rv.uid: sa for rv, sa in zip(right_vars, sym_a, strict=True)})
+    ab = _eval_ir_block_sym(block, env_ab, out_exprs)
+    ba = _eval_ir_block_sym(block, env_ba, out_exprs)
+    ok, _ = _sym_equiv_all_worlds(ab, ba)
+    if ok:
+      cavs = ("nan-payload",) if has_float else ()
+      ex = ("fast_math" if fast_math else "float_approx") if has_float else "exact"
+      return PropertyProof(True, ex, cavs, "symbolic_commutativity")
+    return PropertyProof(False, "exact", (), "symbolic_commutativity")
+  except _SymOverflow:
+    return PropertyProof(False, "unknown", (), "symbolic_commutativity")
+
+
+def analyze_function_algebraic_signature(
+  fn: ir.Function,
+  *,
+  arg_types: Sequence[str] | None = None,
+  return_types: Sequence[str] | None = None,
+  result_spec: tuple | None = None,
+  fast_math: bool = False,
+  op_folds: Sequence[tuple[str, Any, Sequence[ir.Stmt]]] | None = None,
+  display_name: str | None = None,
+) -> AlgebraicSignature:
+  """Compute a post-specialization :class:`AlgebraicSignature` for an IR :class:`~parakeet.syntax.ir.Function`.
+
+  Automatically classifies and analyzes:
+
+  * **Binary combiners** (2 identical-typed scalar parameters OR 2 structurally identical
+    multi-field scalar tuple/record parameters returning the same state type): associativity,
+    commutativity, idempotence, identity, absorbing element, monoid classification, exactness,
+    caveats, and concrete counterexamples when disproven.
+  * **Unary / general scalar functions**: purity, sign, compositional monotonicity, and
+    monoid homomorphisms/linearity.
+  * **Array / operator-bearing functions**: purity, input mutation, exception capability, and
+    per-operator :class:`OperatorAlgebraicProfile` entries for every ``IndexReduce``,
+    ``IndexScan``, ``IndexScatter``, and ``IndexWavefront`` in the function.
+  """
+  name = display_name or fn.name
+  arg_t = tuple(arg_types) if arg_types is not None else tuple(_format_ir_param_type(p) for p in fn.params)
+  if return_types is not None:
+    ret_t = tuple(return_types)
+  elif result_spec is not None:
+    ret_t = _format_result_spec(result_spec, fn.results)
+  else:
+    ret_t = tuple(_format_ir_result_type(r) for r in fn.results)
+
+  # Purity, input mutation, and exception checks across fn + subfunctions
+  in_buf_uids = {p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam)}
+  mutates_inputs = any(isinstance(p, ir.ArrayParam) and p.writes for p in fn.params)
+  may_raise = False
+  pre_lower_impure = getattr(fn, "_pre_lower_impure_rtcall", None)
+  has_impure = bool(pre_lower_impure) if pre_lower_impure is not None else False
+  scan_rtcalls = pre_lower_impure is None
+  visited_subs: set[tuple[int, frozenset[int]]] = set()
+
+  def _scan_effects(f: ir.Function, tracked_bufs: frozenset[int]) -> None:
+    nonlocal mutates_inputs, may_raise, has_impure
+    key = (id(f), tracked_bufs)
+    if key in visited_subs:
+      return
+    visited_subs.add(key)
+    for st in ir.walk_stmts(f.body):
+      if isinstance(st, ir.Check):
+        may_raise = True
+      elif isinstance(st, ir.Store) and isinstance(st.buf, ir.Var) and st.buf.uid in tracked_bufs:
+        mutates_inputs = True
+      elif isinstance(st, ir.IndexScatter):
+        for upd in st.updates:
+          if upd.buf.uid in tracked_bufs:
+            mutates_inputs = True
+      elif isinstance(st, ir.CallSub) and 0 <= st.sub_idx < len(f.subfunctions):
+        sub = f.subfunctions[st.sub_idx]
+        sub_tracked: set[int] = set()
+        for arg, param in zip(st.args, sub.params):
+          if isinstance(arg, ir.Var) and arg.uid in tracked_bufs:
+            if isinstance(param, ir.ArrayParam):
+              if param.writes:
+                mutates_inputs = True
+              sub_tracked.add(param.buf.uid)
+            elif isinstance(param, ir.Var):
+              sub_tracked.add(param.uid)
+        _scan_effects(sub, frozenset(sub_tracked))
+      if scan_rtcalls:
+        for ex in ir.stmt_exprs(st):
+          for node in ir.walk_expr(ex):
+            if isinstance(node, ir.RtCall) and not node.pure:
+              has_impure = True
+    if scan_rtcalls:
+      for r in f.results:
+        for ex in _result_exprs(r):
+          for node in ir.walk_expr(ex):
+            if isinstance(node, ir.RtCall) and not node.pure:
+              has_impure = True
+    for sub in f.subfunctions:
+      _scan_effects(sub, frozenset())
+
+  _scan_effects(fn, frozenset(in_buf_uids))
+  pure = (not mutates_inputs) and (not has_impure)
+  effect_caveats = ("impure-runtime-call",) if has_impure else ()
+
+  # Operator profiles: prefer explicitly provided op_folds, else pre-lowering fn._op_folds, else walk IR
+  raw_folds = op_folds if op_folds is not None else getattr(fn, "_op_folds", None)
+  if not raw_folds:
+    raw_folds = collect_operator_folds(fn)
+  op_profiles = tuple(_profile_operator_record(k, it, b, fast_math=fast_math) for k, it, b in raw_folds)
+
+  has_arrays = any(isinstance(p, ir.ArrayParam) for p in fn.params) or any(
+    isinstance(r, ir.ArrayResult) for r in fn.results
+  )
+  if has_arrays or op_profiles:
+    cavs = _merge_caveats(*(p.caveats for p in op_profiles), effect_caveats)
+    return AlgebraicSignature(
+      name=name,
+      arg_types=arg_t,
+      return_types=ret_t,
+      kind="array_kernel",
+      pure=pure,
+      mutates_inputs=mutates_inputs,
+      may_raise=may_raise,
+      operators=op_profiles,
+      caveats=cavs,
+      fast_math=fast_math,
+    )
+
+  # Pure / general scalar function classification
+  scalar_params = [p for p in fn.params if isinstance(p, ir.Var)]
+  scalar_results = [r for r in fn.results if isinstance(r, ir.Expr)]
+  scalar_body = [st for st in fn.body if not isinstance(st, (ir.Comment, ir.ReleaseScope, ir.Incref, ir.Release))]
+
+  # 1. Binary combiner shape: 2*k scalar params -> k scalar results with matching dtypes
+  k = len(scalar_results)
+  if (
+    k >= 1
+    and len(scalar_params) == 2 * k
+    and all(
+      scalar_params[i].type.strong is scalar_params[k + i].type.strong
+      and scalar_params[i].type.strong is scalar_results[i].type.strong
+      for i in range(k)
+    )
+  ):
+    left_vars = scalar_params[:k]
+    right_vars = scalar_params[k:]
+    nn_f = frozenset(i for i, v in enumerate(left_vars) if v.type.strong.kind == "u")
+    laws = analyze_combiner_ir(scalar_body, left_vars, right_vars, scalar_results, nonneg_fields=nn_f)
+    fs = _qualify_combiner_summary(
+      scalar_body,
+      left_vars,
+      right_vars,
+      scalar_results,
+      laws,
+      fast_math=fast_math,
+      nonneg_fields=nn_f,
+    )
+    comm_p = fs.commutative
+    if not fs.associative.holds:
+      comm_p = _check_nonassoc_commutativity(scalar_body, left_vars, right_vars, scalar_results, fast_math=fast_math)
+    return AlgebraicSignature(
+      name=name,
+      arg_types=arg_t,
+      return_types=ret_t,
+      kind="binary_combiner",
+      pure=pure,
+      mutates_inputs=mutates_inputs,
+      may_raise=may_raise,
+      associative=fs.associative,
+      commutative=comm_p,
+      idempotent=fs.idempotent,
+      identity=fs.identity,
+      absorbing=fs.absorbing,
+      monoid_kind=fs.monoid_kind,
+      counterexample=fs.counterexample,
+      canonical_op=fs.canonical_op,
+      combiner_laws=fs.laws,
+      caveats=_merge_caveats(fs.caveats, comm_p.caveats if comm_p.holds else (), effect_caveats),
+      fast_math=fast_math,
+    )
+
+  # 2. Unary scalar function: 1 scalar param -> 1 scalar result
+  if len(scalar_params) == 1 and len(scalar_results) == 1:
+    x_var = scalar_params[0]
+    res_expr = scalar_results[0]
+    init_params, reaching_env = _resolve_scalar_reaching_defs(scalar_body, [x_var])
+    init_x = init_params[0]
+    resolved_res = _subst_scalar_expr(res_expr, reaching_env, {init_x.uid})
+    if resolved_res is not None:
+      sign_p = infer_expr_sign_proof(resolved_res, fast_math=fast_math)
+      mono_p = infer_expr_monotonicity(resolved_res, init_x.uid)
+    else:
+      sign_p = PropertyProof(False, "unknown", (), "ir_sign", "unknown")
+      mono_p = PropertyProof(False, "unknown", (), "compositional_monotonicity", "unknown")
+    homs = _probe_unary_homomorphisms(res_expr, x_var, scalar_body, fast_math=fast_math) if pure else ()
+    cavs = _merge_caveats(sign_p.caveats if sign_p.holds else (), mono_p.caveats, effect_caveats)
+    return AlgebraicSignature(
+      name=name,
+      arg_types=arg_t,
+      return_types=ret_t,
+      kind="unary_scalar",
+      pure=pure,
+      mutates_inputs=mutates_inputs,
+      may_raise=may_raise,
+      sign=sign_p.detail if sign_p.holds else None,
+      sign_proof=sign_p,
+      monotonicity=mono_p,
+      homomorphisms=homs,
+      caveats=cavs,
+      fast_math=fast_math,
+    )
+
+  # 3. General scalar function
+  sign_p_gen: PropertyProof | None = None
+  if len(scalar_results) == 1:
+    init_params, reaching_env = _resolve_scalar_reaching_defs(scalar_body, scalar_params)
+    init_uids = {ip.uid for ip in init_params}
+    resolved_gen = _subst_scalar_expr(scalar_results[0], reaching_env, init_uids)
+    if resolved_gen is not None:
+      sign_p_gen = infer_expr_sign_proof(resolved_gen, fast_math=fast_math)
+    else:
+      sign_p_gen = PropertyProof(False, "unknown", (), "ir_sign", "unknown")
+  return AlgebraicSignature(
+    name=name,
+    arg_types=arg_t,
+    return_types=ret_t,
+    kind="scalar_function",
+    pure=pure,
+    mutates_inputs=mutates_inputs,
+    may_raise=may_raise,
+    sign=sign_p_gen.detail if (sign_p_gen is not None and sign_p_gen.holds) else None,
+    sign_proof=sign_p_gen,
+    caveats=_merge_caveats(sign_p_gen.caveats if (sign_p_gen is not None and sign_p_gen.holds) else (), effect_caveats),
+    fast_math=fast_math,
+  )

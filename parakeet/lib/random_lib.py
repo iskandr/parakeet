@@ -24,7 +24,7 @@ TWO_PI = 2.0 * math.pi
 
 
 def _key(el) -> Expr:
-  return el.tmp(RtCall("rng_key", (), I), "key")
+  return el.tmp(RtCall("rng_key", (), I, pure=False), "key")
 
 
 def _flat(el, idx, strides) -> Expr:

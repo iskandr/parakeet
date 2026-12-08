@@ -73,6 +73,7 @@ from .algebraic_properties import (
   extract_binary_combine_candidates_ir,
   folds_equivalent_ir,
   infer_semiring_ir,
+  is_associative_primitive,
 )
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .fusion import uses
@@ -118,7 +119,7 @@ def _infer_semiring_cached(
       and not mul_spec.body_stmts
       and not fold.combine
       and not fold.carries
-      and fold.op in ops.ASSOCIATIVE
+      and is_associative_primitive(fold.op, elt)
     ):
       key: object = ("prim", fold.op, mul_spec.prim_op, elt.strong.name)
       if key in _SEMIRING_CACHE:
@@ -154,7 +155,7 @@ def _infer_semiring_cached(
 
   if mul_op is None:
     return None
-  if not fold.combine and not fold.carries and fold.op in ops.ASSOCIATIVE:
+  if not fold.combine and not fold.carries and is_associative_primitive(fold.op, elt):
     key = ("prim", fold.op, mul_op, elt.strong.name)
     if key in _SEMIRING_CACHE:
       return _SEMIRING_CACHE[key]

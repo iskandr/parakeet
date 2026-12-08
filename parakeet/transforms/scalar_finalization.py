@@ -6,7 +6,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 from ..ndtypes import BufType
-from ..syntax import ir, ops
+from ..syntax import ir
+from .algebraic_properties import infer_fold_identity, is_associative_fold
 from .tiling import analyze_fold_monoid
 
 
@@ -55,7 +56,9 @@ def _is_finalizable_reduce(s: ir.IndexReduce, definitions: Counter) -> bool:
     return False
   if not all(f.op is not None for f in s.folds):
     return False
-  if s.where is not None and not all(f.op in ops.ASSOCIATIVE and not f.carries and not f.combine for f in s.folds):
+  if s.where is not None and not all(
+    not f.carries and is_associative_fold(f, s.body)[0] and infer_fold_identity(f, s.body) is not None for f in s.folds
+  ):
     return False
   seeded = s.folds[0].init is not None
   if seeded:
