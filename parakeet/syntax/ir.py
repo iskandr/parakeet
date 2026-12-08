@@ -1148,6 +1148,8 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
       for c in f.carries:
         out.append(c.value)
         out.append(c.combined)
+        if c.init is not None:
+          out.append(c.init)
     return tuple(out)
   if t is CallSub:
     return s.args  # type: ignore[union-attr]

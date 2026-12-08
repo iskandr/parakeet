@@ -154,6 +154,9 @@ class ArrayMixin:
             roots=frozenset({root}), contig=True,
         )  # fmt: skip
     arr.inj = True
+    if alloc:
+      self.ssa_emitter.record_alloc(buf, elt, shape, zero)
+    self.ssa_emitter.record_array(arr)
     return arr
 
   def delayed(
@@ -190,13 +193,17 @@ class ArrayMixin:
   def elem(self, arr: ArrayVal, idx: Sequence[Expr]) -> Expr:
     """Element of ``arr`` at a full index (no bounds checks, no bookkeeping)."""
     if arr.buf is not None:
-      return Load(arr.buf, self.index_expr(arr, idx))
+      load = Load(arr.buf, self.index_expr(arr, idx))
+      self.ssa_emitter.record_load(load, arr, tuple(idx), flat=False)
+      return load
     return arr.fn(tuple(idx))
 
   def flat_elem(self, arr: ArrayVal, offset: Expr) -> Expr:
     """Read a C-order logical offset when the producer has a flat access path."""
     if arr.buf is not None and arr.contig:
-      return Load(arr.buf, iadd(arr.offset, offset))
+      load = Load(arr.buf, iadd(arr.offset, offset))
+      self.ssa_emitter.record_load(load, arr, (offset,), flat=True)
+      return load
     return arr.flat_fn(offset)
 
   # ------------------------------------------------------------- consumption
@@ -309,7 +316,9 @@ class ArrayMixin:
     if isinstance(src, ArrayVal):
 
       def body(idx):
-        self.emit(Store(dest.buf, self.index_expr(dest, idx), ops.cast(self.elem(src, idx), elt)))
+        st = Store(dest.buf, self.index_expr(dest, idx), ops.cast(self.elem(src, idx), elt))
+        self.ssa_emitter.record_store(st, dest, tuple(idx))
+        self.emit(st)
 
       if not dest.shape and parallel and src.buf is None and self.can_parallel((ONE,)):
         # If evaluating a lazy 0-d array emits deferred reductions/loops (e.g. a reshaped
@@ -334,7 +343,9 @@ class ArrayMixin:
       value = self.tmp(ops.cast(src, elt))
 
       def body(idx):
-        self.emit(Store(dest.buf, self.index_expr(dest, idx), value))
+        st = Store(dest.buf, self.index_expr(dest, idx), value)
+        self.ssa_emitter.record_store(st, dest, tuple(idx))
+        self.emit(st)
 
     self.loop_nest(dest.shape, body, parallel=parallel)
 
@@ -349,6 +360,9 @@ class ArrayMixin:
     arr.buf, arr.offset, arr.strides = out.buf, out.offset, out.strides
     arr.shape, arr.roots, arr.contig, arr.fn, arr.reads = out.shape, out.roots, True, None, None
     arr.inj = True
+    arr.ssa_val = out.ssa_val
+    arr.view_parent = None
+    arr.view_spec = None
 
   # ------------------------------------------------------------------- loops
 
@@ -630,6 +644,8 @@ class ArrayMixin:
         and all(k in used for k in non_unit)
         and all(isinstance(step, Const) and step.value != 0 for j, _, step in mapping if j is not None)
       )
+      out.view_parent = arr
+      out.view_spec = ("remap", tuple(mapping))
       return out
     if not consumed:
       self.check_fresh(arr)
@@ -783,6 +799,8 @@ class ArrayMixin:
           arr.elt, shape_t, buf=arr.buf, offset=arr.offset, strides=strides, roots=arr.roots, contig=arr.contig
         )
         out.inj = arr.inj
+        out.view_parent = arr
+        out.view_spec = ("reshape", tuple(arr.shape), shape_t)
         return out
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
@@ -1139,7 +1157,10 @@ class ArrayMixin:
 
       def body(idx):
         v = self.elem(value, idx) if isinstance(value, ArrayVal) else value
-        self.emit(Store(base.buf, self.index_expr(base, src_index(idx)), ops.cast(v, arr.elt)))
+        dst_idx = tuple(src_index(idx))
+        st = Store(base.buf, self.index_expr(base, dst_idx), ops.cast(v, arr.elt))
+        self.ssa_emitter.record_store(st, base, dst_idx)
+        self.emit(st)
 
       self.loop_nest(shape, body, parallel=False)
       return
@@ -1155,7 +1176,9 @@ class ArrayMixin:
         value = self.elem(value, ())
       v = ops.cast(self.as_scalar(value, "assigned value"), arr.elt)
       pos = self.tmp(self.index_expr(arr, idx), "pos")
-      self.emit(Store(arr.buf, pos, v))
+      st = Store(arr.buf, pos, v)
+      self.ssa_emitter.record_store(st, arr, tuple(idx))
+      self.emit(st)
       self.record_store(arr)
       return
     dest = self.remap(arr, shape, mapping)

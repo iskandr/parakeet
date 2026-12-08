@@ -1193,7 +1193,11 @@ class _Bufferizer:
     out: list[ir.Stmt] = []
     cur_last_use = self.last_use if top_level else block_last_use
     cur_exit_live = self.exit_live if top_level else block_exit_live
+    skip_next = False
     for idx, s in enumerate(block):
+      if skip_next:
+        skip_next = False
+        continue
       stmt_idx = (idx + idx_offset) if cur_last_use is not None else None
 
       if isinstance(s, ssa.BridgeFromBuf):
@@ -1404,6 +1408,147 @@ class _Bufferizer:
         )
 
       elif isinstance(s, ssa.Map):
+        # Fuse single-use `tmp = ssa.Map(...); SetSlice(res, base, starts, stops, steps, tmp)`
+        # directly into one IndexMap storing into the destination slice (zero temp buffer!).
+        if (
+          len(s.results) == 1
+          and not s.ordered
+          and idx + 1 < len(block)
+          and isinstance(block[idx + 1], SetSlice)
+          and block[idx + 1].value is s.results[0]  # type: ignore[union-attr]
+          and cur_last_use is not None
+          and stmt_idx is not None
+          and cur_last_use.get(s.results[0].uid, -1) <= stmt_idx + 1
+        ):
+          ss = block[idx + 1]
+          assert isinstance(ss, SetSlice)
+          starts = tuple(self._lower_expr(a) for a in ss.starts)
+          stops = tuple(self._lower_expr(b) for b in ss.stops)
+          steps = tuple(self._lower_expr(c) for c in ss.steps)
+          shape = tuple(self._lower_expr(d) for d in s.shape)
+          dst_coords = tuple(
+            a
+            if _is_const(dim_k, 1)
+            else (
+              idx_v
+              if _is_const(a, 0) and _is_const(st, 1)
+              else ops.iadd(a, idx_v if _is_const(st, 1) else ops.imul(idx_v, st))
+            )
+            for a, st, dim_k, idx_v in zip(starts, steps, shape, s.indices)
+          )
+          base_b = self.tensor_bindings[ss.base.uid]
+          overlap_hazard = False
+          for ex_m in (*s.yields, *(ex for sub in walk_ssa_stmts(s.body) for ex in ssa_stmt_reads(sub))):
+            for node in walk_ssa_expr(ex_m):
+              if isinstance(node, TensorGet):
+                tb = self.tensor_bindings.get(node.tensor.uid)
+                if tb is not None and tb.buf_var.uid == base_b.buf_var.uid:
+                  same_pt = (
+                    tb is base_b
+                    and len(node.coords) == len(dst_coords)
+                    and all(
+                      _expr_eq(self._lower_expr(nc), dc)
+                      or (
+                        _is_const(dim_k, 1)
+                        and _expr_eq(
+                          self._lower_expr(nc),
+                          ops.iadd(a, idx_v if _is_const(st, 1) else ops.imul(idx_v, st)),
+                        )
+                      )
+                      for nc, dc, a, st, dim_k, idx_v in zip(node.coords, dst_coords, starts, steps, shape, s.indices)
+                    )
+                  )
+                  if not same_pt:
+                    overlap_hazard = True
+                    break
+            if overlap_hazard:
+              break
+          dst_b = self._prepare_mutated_binding(
+            ss.base, ss.result, stmt_idx + 1, scope, out, force_cow=overlap_hazard, last_use_map=cur_last_use
+          )
+          m_scope = ir.Scope("map", parent=scope)
+          body = self._lower_block(s.body, m_scope, top_level=False)
+          dst_flat = _flat_index(dst_b.offset, dst_coords, dst_b.strides)
+          val = _cast_if_needed(self._lower_expr(s.yields[0]), dst_b.buf_var.type.elt)
+          body.append(ir.Store(dst_b.buf_var, dst_flat, val))
+          if m_scope.owned:
+            body.append(ir.ReleaseScope(m_scope))
+          map_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+          out.append(
+            ir.IndexMap(
+              shape,
+              s.indices,
+              body,
+              m_scope,
+              ordered=False,
+              parallel=map_par,
+              loc=s.loc,
+              schedule=s.op_schedule,
+              schedule_hint=self._lower_tile_hint(s.schedule_hint),
+            )
+          )
+          skip_next = True
+          continue
+
+        # Fuse `tmp = ssa.Map(...); BridgeToBuf(tmp, dst_buf, offset=..., strides=...)`
+        # directly into one IndexMap writing straight into `dst_buf` when `dst_buf` is not read by `s`
+        # and `tmp` has no uses past the BridgeToBuf (except returning `dst_buf`).
+        if (
+          len(s.results) == 1
+          and not s.ordered
+          and idx + 1 < len(block)
+          and isinstance(block[idx + 1], ssa.BridgeToBuf)
+          and block[idx + 1].tensor is s.results[0]  # type: ignore[union-attr]
+          and not block[idx + 1].define_buf  # type: ignore[union-attr]
+        ):
+          btb = block[idx + 1]
+          assert isinstance(btb, ssa.BridgeToBuf)
+          reads_dst = False
+          for ex_m in (*s.yields, *(ex for sub in walk_ssa_stmts(s.body) for ex in ssa_stmt_reads(sub))):
+            for node in walk_ssa_expr(ex_m):
+              if isinstance(node, TensorGet):
+                tb = self.tensor_bindings.get(node.tensor.uid)
+                if tb is not None and tb.buf_var.uid == btb.buf.uid:
+                  reads_dst = True
+                  break
+              elif isinstance(node, ir.Load) and node.buf.uid == btb.buf.uid:
+                reads_dst = True
+                break
+            if reads_dst:
+              break
+          if not reads_dst:
+            shape = tuple(self._lower_expr(d) for d in s.shape)
+            dst_off = ops.ZERO if btb.offset is None else self._lower_expr(btb.offset)
+            dst_strides = (
+              _row_major_strides(shape)
+              if btb.strides is None or len(btb.strides) != len(shape)
+              else tuple(self._lower_expr(st) for st in btb.strides)
+            )
+            self.tensor_bindings[s.results[0].uid] = _BufferBinding(btb.buf, dst_off, shape, dst_strides, writable=True)
+            m_scope = ir.Scope("map", parent=scope)
+            body = self._lower_block(s.body, m_scope, top_level=False)
+            dst_flat = _flat_index(dst_off, s.indices, dst_strides)
+            val = _cast_if_needed(self._lower_expr(s.yields[0]), btb.buf.type.elt)
+            body.append(ir.Store(btb.buf, dst_flat, val))
+            if m_scope.owned:
+              body.append(ir.ReleaseScope(m_scope))
+            map_par = s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel
+            out.append(
+              ir.IndexMap(
+                shape,
+                s.indices,
+                body,
+                m_scope,
+                ordered=False,
+                parallel=map_par,
+                loc=s.loc,
+                schedule=s.op_schedule,
+                schedule_hint=self._lower_tile_hint(s.schedule_hint),
+              )
+            )
+            skip_next = True
+            continue
+
         shape = tuple(self._lower_expr(d) for d in s.shape)
         strides = _row_major_strides(shape)
         out_bufs: list[ir.Var] = []
@@ -1613,12 +1758,13 @@ class _Bufferizer:
             )
             if can_steal:
               cbuf = init_b.buf_var
+              cb = _BufferBinding(cbuf, init_b.offset, shape, init_b.strides, writable=True)
             else:
               cbuf = self._alloc_buf_var(c.result, suffix="_lc")
               out.append(ir.Alloc(cbuf, _flat_size(shape), zero=False))
               self._own_buf(scope, cbuf)
               self._emit_copy_tensor(init_b, cbuf, ops.ZERO, strides, scope, out)
-            cb = _BufferBinding(cbuf, ops.ZERO, shape, strides, writable=True)
+              cb = _BufferBinding(cbuf, ops.ZERO, shape, strides, writable=True)
             self.tensor_bindings[c.iter_arg.uid] = cb
             carry_slots.append((c, cbuf, cb))
           else:

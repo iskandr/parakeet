@@ -1205,7 +1205,9 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       _, leaves = _flatten_emit_leaves(el, proj_val)
       for arr, (elt, cshape, val) in zip(out_arrays, leaves):
         if not cshape:
-          el.emit(ir.Store(arr.buf, el.index_expr(arr, idx), cast(val, elt)))
+          st = ir.Store(arr.buf, el.index_expr(arr, idx), cast(val, elt))
+          el.ssa_emitter.record_store(st, arr, tuple(idx))
+          el.emit(st)
         else:
           el.store_array(core.sub_view(el, arr, idx), val)
       return
@@ -1218,7 +1220,10 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       base = lead_flat if n_elem == 1 else el.tmp(ops.imul(lead_flat, Const(n_elem, I)), "fbase")
       for off, sv in enumerate(scalars):
         pos = base if off == 0 else ops.iadd(base, Const(off, I))
-        el.emit(ir.Store(arr.buf, pos, cast(sv, elt)))
+        st = ir.Store(arr.buf, pos, cast(sv, elt))
+        if n_elem == 1:
+          el.ssa_emitter.record_store(st, arr, tuple(idx))
+        el.emit(st)
 
   def run_nonempty():
     el.consume(x)

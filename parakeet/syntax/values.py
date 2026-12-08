@@ -45,6 +45,7 @@ class ArrayVal:
   __slots__ = (
         "elt", "shape", "buf", "offset", "strides", "fn", "roots", "cost", "contig",
         "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base", "flat_fn",
+        "ssa_val", "view_parent", "view_spec",
     )  # fmt: skip
 
   def __init__(
@@ -81,6 +82,9 @@ class ArrayVal:
     self.uses = 0
     self.inj = False  # concrete: every index addresses a different element
     self.base: ArrayVal | None = None  # the contiguous array this is a view of, when known
+    self.ssa_val: Any = None  # optional Level-0 5-op SSA Val for direct SSA emission
+    self.view_parent: ArrayVal | None = None  # concrete parent ArrayVal for remap/reshape views
+    self.view_spec: tuple | None = None  # ("remap", mapping) or ("reshape", src_shape, dst_shape)
 
   @property
   def rank(self) -> int:

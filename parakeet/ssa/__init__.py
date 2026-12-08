@@ -65,6 +65,7 @@ from .ir import (
   walk_ssa_stmts,
 )
 from .lift import lift_ir_to_ssa
+from .loop_lift import lift_ssa_loops
 from .passes import (
   ssa_algebraic_reassociate,
   ssa_attach_schedules,
@@ -124,6 +125,7 @@ __all__ = [
   "get_ad_stats",
   "is_expanding_map",
   "lift_ir_to_ssa",
+  "lift_ssa_loops",
   "make_online_lse_fold",
   "reset_ad_stats",
   "select_rematerializable_maps",

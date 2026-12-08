@@ -613,7 +613,9 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
       def _emit_scalar_for_nest(ax_i: int, cur_idx: tuple):
         if ax_i == len(shape):
           val = cast(el.as_scalar(fn(cur_idx), f"result of {what}"), r_type)
-          el.emit(Store(out.buf, el.index_expr(out, cur_idx), val))
+          st = Store(out.buf, el.index_expr(out, cur_idx), val)
+          el.ssa_emitter.record_store(st, out, tuple(cur_idx))
+          el.emit(st)
           return
         v = Var("mi", I)
         el.nonneg.add(v.uid)
@@ -746,7 +748,9 @@ def _tuple_map(el, shape, fn, specs, what):
     for out, spec, value in zip(outs, specs, values):
       if spec[0] == "s":
         pos = el.tmp(el.index_expr(out, idx), "pos")
-        el.emit(Store(out.buf, pos, cast(el.as_scalar(value, f"result of {what}"), spec[1])))
+        st = Store(out.buf, pos, cast(el.as_scalar(value, f"result of {what}"), spec[1]))
+        el.ssa_emitter.record_store(st, out, tuple(idx))
+        el.emit(st)
       else:
         sub = el.as_array(value)
         for actual, expected in zip(sub.shape, out.shape[len(shape) :]):

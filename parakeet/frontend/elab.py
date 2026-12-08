@@ -110,6 +110,7 @@ from . import byte_keys, local_groups, local_sets
 from .arrays import ArrayMixin, LiveRoots, Restart
 from .signature import CODE_FUNCTIONS, STAGED, Key, Ref, Unsupported, classify, type_value, with_static_leaves
 from .source import FunctionSource, assigned_names, get_source
+from .ssa_emit import DirectSSAEmitter
 
 MAX_INLINE_DEPTH = 100
 _MISSING = object()
@@ -230,6 +231,8 @@ class Elaborated:
   writes_unknown: bool
   operators: str | None = None  # the function before the middle-end passes, formatted lazily on demand
   _operators_thunk: Any = None
+  ssa_function: Any = None  # directly emitted Level-0 5-op ssa.Function when complete & verified
+  ssa_bailout_reason: str | None = None
 
 
 _MISSING_FACT = object()
@@ -490,6 +493,7 @@ class Elaborator(ArrayMixin):
     self.reach: dict[int, set | None] = {}  # buffer of a merged array -> the allocations it may be
     self.lib_calls: list[tuple[str, int]] = []  # library functions being elaborated (name, frame depth)
     self._force_list_node: ast.AST | None = None  # ast.List bound to a mutated local list name
+    self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
 
@@ -812,7 +816,9 @@ class Elaborator(ArrayMixin):
     elif isinstance(target, ArrayVal):
       info = self.targets[id(target)]
       c = self.as_concrete(self.cast_array(v, target.elt))
-      self.emit(Assign(target.buf, c.buf))
+      buf_assign = Assign(target.buf, c.buf)
+      self.emit(buf_assign)
+      self.ssa_emitter.record_target_assign(buf_assign, target, c)
       self.emit(Assign(target.offset, c.offset))
       for tv, sv in zip(target.shape + target.strides, c.shape + c.strides):
         self.emit(Assign(tv, sv))
@@ -875,12 +881,15 @@ class Elaborator(ArrayMixin):
       if not any(isinstance(c, Var) and c.uid in self.mutables for c in comps):
         return v
       buf = Var("snap", v.buf.type)
-      self.emit(Assign(buf, v.buf))
-      return ArrayVal(
+      snap_assign = Assign(buf, v.buf)
+      self.emit(snap_assign)
+      sn = ArrayVal(
                 v.elt, tuple(self.copy_scalar(s) for s in v.shape), buf=buf,
                 offset=self.copy_scalar(v.offset), strides=tuple(self.copy_scalar(s) for s in v.strides),
                 roots=self.get_roots(v), contig=v.contig,
             )  # fmt: skip
+      self.ssa_emitter.record_target_assign(snap_assign, sn, v)
+      return sn
     if record := record_type(v):
       return record.build(self.snapshot(x) for x in record.values(v))
     if isinstance(v, tuple):
@@ -989,6 +998,7 @@ class Elaborator(ArrayMixin):
                 roots=frozenset({root}), contig=is_c,
             )  # fmt: skip
       arr.inj = is_packed
+      self.ssa_emitter.record_array(arr)
       return arr
     if tag == "rec":
       return key[1].build(self.value_from_key(key[2], source, pos, name))
@@ -1249,7 +1259,17 @@ class Elaborator(ArrayMixin):
             self.results, self.fn_scope, src.location(),
             dim_facts=self.dim_facts, dim_samples=self.dim_samples,
         )  # fmt: skip
-    return Elaborated(function, spec, self.implicits, self.writes_unknown)
+    ssa_fn, ssa_bailout = self.ssa_emitter.emit_function(function, lift_control_flow=True, verify=True)
+    function._ssa_function = ssa_fn
+    function._ssa_direct_bailout_reason = ssa_bailout
+    return Elaborated(
+      function,
+      spec,
+      self.implicits,
+      self.writes_unknown,
+      ssa_function=ssa_fn,
+      ssa_bailout_reason=ssa_bailout,
+    )
 
   def export(self, v) -> tuple:
     """Turn the function's result into IR results plus a decoding spec."""

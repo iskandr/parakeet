@@ -297,16 +297,36 @@ def run(fn: ir.Function, options, trace=None) -> None:
 
     feats = IRFeatures.scan(fn)
     post_ssa_passes = PASSES
-    if PASSES and PASSES[0][0] == "loop lift":
-      name, apply = PASSES[0]
-      post_ssa_passes = PASSES[1:]
-      if name not in off:
-        if _pass_needed(name, feats, options):
-          _run_pass(name, apply)
-        if trace is not None:
-          trace(name, fn)
+    direct_ssa = None if outlined else getattr(fn, "_ssa_function", None)
+    use_direct_ssa = "ssa ir" not in off and direct_ssa is not None
+    if not use_direct_ssa:
+      fn._ssa_direct_emitted = False
+      if outlined:
+        fn._ssa_direct_bailout_reason = "outlined"
+      elif "ssa ir" in off:
+        fn._ssa_direct_bailout_reason = "ssa_ir_skipped"
+      elif getattr(fn, "_ssa_direct_bailout_reason", None) is None:
+        fn._ssa_direct_bailout_reason = "unavailable"
+      if PASSES and PASSES[0][0] == "loop lift":
+        name, apply = PASSES[0]
+        post_ssa_passes = PASSES[1:]
+        if name not in off:
+          if _pass_needed(name, feats, options):
+            _run_pass(name, apply)
+          if trace is not None:
+            trace(name, fn)
+    else:
+      if PASSES and PASSES[0][0] == "loop lift":
+        post_ssa_passes = PASSES[1:]
+
     if "ssa ir" not in off:
-      from ..ssa import bufferize_ssa_to_ir, lift_ir_to_ssa, ssa_algebraic_simplify, verify_ssa
+      from ..ssa import (
+        bufferize_ssa_to_ir,
+        lift_ssa_loops,
+        ssa_algebraic_simplify,
+        ssa_attach_schedules,
+        verify_ssa,
+      )
 
       do_fusion = bool(options.fusion)
       do_remat = do_fusion and "vertical fusion" not in off
@@ -315,31 +335,29 @@ def run(fn: ir.Function, options, trace=None) -> None:
       do_reassoc = do_fusion and "algebraic graph rewrites" not in off
       do_filt = do_fusion and "filter fusion" not in off
       fast_math = bool(getattr(options, "fast_math", False))
-      ssa_fn = None
-      if do_remat and _has_cf_with_outer_op_buf(fn):
-        try:
-          cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
-          if _results_preserve_scalar_types(fn, cand_ssa):
-            verify_ssa(cand_ssa, "after lift_ir_to_ssa")
-            ssa_algebraic_simplify(
-              cand_ssa,
-              fuse_filters=do_filt,
-              rematerialize_maps=True,
-              fuse_vertical=do_vert,
-              fuse_siblings=do_sib,
-              algebraic_reassociate=do_reassoc,
-              fast_math=fast_math,
-            )
-            if getattr(cand_ssa, "_simplify_changed", False):
-              if check:
-                verify_ssa(cand_ssa, "after ssa_algebraic_simplify")
-              ssa_fn = cand_ssa
-        except Exception:  # noqa: BLE001
-          ssa_fn = None
-      if ssa_fn is None:
-        ssa_fn = lift_ir_to_ssa(fn)
-        if check:
-          verify_ssa(ssa_fn, "after lift_ir_to_ssa")
+      if use_direct_ssa:
+        ssa_fn = direct_ssa
+        if "loop lift" not in off:
+          if lift_ssa_loops(ssa_fn):
+            if check:
+              verify_ssa(ssa_fn, "after lift_ssa_loops", allow_legacy=False)
+            stats = getattr(ssa_fn, "_ssa_lift_stats", None)
+            if isinstance(stats, dict):
+              from ..ssa import Expand, Map, Recur, Reduce, Scatter, walk_ssa_stmts
+
+              op_counts = {"Map": 0, "Reduce": 0, "Recur": 0, "Expand": 0, "Scatter": 0}
+              for st in walk_ssa_stmts(ssa_fn.body):
+                if isinstance(st, Map):
+                  op_counts["Map"] += 1
+                elif isinstance(st, Reduce):
+                  op_counts["Reduce"] += 1
+                elif isinstance(st, Recur):
+                  op_counts["Recur"] += 1
+                elif isinstance(st, Expand):
+                  op_counts["Expand"] += 1
+                elif isinstance(st, Scatter):
+                  op_counts["Scatter"] += 1
+              stats["lifted_ops"] = op_counts
         ssa_algebraic_simplify(
           ssa_fn,
           fuse_filters=do_filt,
@@ -350,7 +368,56 @@ def run(fn: ir.Function, options, trace=None) -> None:
           fast_math=fast_math,
         )
         if check and getattr(ssa_fn, "_simplify_changed", True):
-          verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+          verify_ssa(ssa_fn, "after ssa_algebraic_simplify", allow_legacy=False)
+        ssa_attach_schedules(
+          ssa_fn,
+          target=getattr(options, "target", None),
+          allow_parallel=bool(options.parallel),
+          attach_tile_hints=False,
+        )
+        if check:
+          verify_ssa(ssa_fn, "after ssa_attach_schedules", allow_legacy=False)
+        fn._ssa_direct_emitted = True
+        fn._ssa_direct_bailout_reason = None
+      else:
+        from ..ssa import lift_ir_to_ssa
+
+        ssa_fn = None
+        if do_remat and _has_cf_with_outer_op_buf(fn):
+          try:
+            cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
+            if _results_preserve_scalar_types(fn, cand_ssa):
+              verify_ssa(cand_ssa, "after lift_ir_to_ssa")
+              ssa_algebraic_simplify(
+                cand_ssa,
+                fuse_filters=do_filt,
+                rematerialize_maps=True,
+                fuse_vertical=do_vert,
+                fuse_siblings=do_sib,
+                algebraic_reassociate=do_reassoc,
+                fast_math=fast_math,
+              )
+              if getattr(cand_ssa, "_simplify_changed", False):
+                ssa_fn = cand_ssa
+                if check:
+                  verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+          except Exception:  # noqa: BLE001
+            ssa_fn = None
+        if ssa_fn is None:
+          ssa_fn = lift_ir_to_ssa(fn)
+          if check:
+            verify_ssa(ssa_fn, "after lift_ir_to_ssa")
+          ssa_algebraic_simplify(
+            ssa_fn,
+            fuse_filters=do_filt,
+            rematerialize_maps=do_remat,
+            fuse_vertical=do_vert,
+            fuse_siblings=do_sib,
+            algebraic_reassociate=do_reassoc,
+            fast_math=fast_math,
+          )
+          if check and getattr(ssa_fn, "_simplify_changed", True):
+            verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
       buf_fn = bufferize_ssa_to_ir(ssa_fn)
       fn.params = buf_fn.params
       fn.body = buf_fn.body
@@ -360,6 +427,10 @@ def run(fn: ir.Function, options, trace=None) -> None:
       fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
       ctx.invalidate_all()
       feats = IRFeatures.scan(fn)
+      if use_direct_ssa and feats.has_loops and "loop lift" not in off and PASSES and PASSES[0][0] == "loop lift":
+        _run_pass(PASSES[0][0], PASSES[0][1])
+      if use_direct_ssa and trace is not None and PASSES and PASSES[0][0] == "loop lift":
+        trace(PASSES[0][0], fn)
       if verify_analysis:
         ctx.verify_against_fresh(fn, after_pass="ssa ir")
       if check:

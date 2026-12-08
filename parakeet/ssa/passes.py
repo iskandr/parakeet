@@ -475,7 +475,7 @@ def ssa_attach_schedules(
           if s.scan_fold is not None:
             assoc, _, _ = _fold_is_associative(s.scan_fold)
           else:
-            assoc = bool(s.parallel)
+            assoc = False
           sem_par = assoc
           reason = "non_associative"
         else:
