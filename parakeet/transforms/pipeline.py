@@ -127,6 +127,7 @@ _REFRESH_AFTER = frozenset(
     "map distribution",
     "private workspace tiling",
     "index network planning",
+    "sibling fusion",
     "chunkwise scan",
   }
 )

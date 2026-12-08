@@ -2979,6 +2979,18 @@ def _cast_concrete(v: Any, tp: ScalarType) -> Any:
   return iv
 
 
+def _const_inf_sign(e: ir.Expr) -> int | None:
+  """Return +1 for +inf, -1 for -inf, or None for finite/non-constant expressions."""
+  if isinstance(e, ir.Const) and isinstance(e.value, float) and math.isinf(e.value):
+    return 1 if e.value > 0 else -1
+  if isinstance(e, ir.Cast):
+    return _const_inf_sign(e.arg)
+  if isinstance(e, ir.Prim) and e.op == "neg" and len(e.args) == 1:
+    s = _const_inf_sign(e.args[0])
+    return -s if s is not None else None
+  return None
+
+
 def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bool = False) -> Any:
   if isinstance(e, ir.Var):
     if e.uid not in env:
@@ -3048,6 +3060,29 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bo
       if b0 is not None and b1 is not None:
         return _bool_or(b0, b1)
       return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1))))
+    if op in ("lt", "le", "gt", "ge", "eq", "ne") and len(e.args) == 2:
+      s0 = _const_inf_sign(e.args[0])
+      s1 = _const_inf_sign(e.args[1])
+      if s0 is not None or s1 is not None:
+        # Finite real-arithmetic algebraic equivalence (consistent with isinf -> False, isfinite -> True):
+        # verify the finite operand evaluates in canonical algebra before simplifying comparisons vs +/-inf.
+        if s0 is None:
+          _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
+          lhs_ord, rhs_ord = 0, s1
+        elif s1 is None:
+          _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
+          lhs_ord, rhs_ord = s0, 0
+        else:
+          lhs_ord, rhs_ord = s0, s1
+        cmp_res = {
+          "lt": lhs_ord < rhs_ord,
+          "le": lhs_ord <= rhs_ord,
+          "gt": lhs_ord > rhs_ord,
+          "ge": lhs_ord >= rhs_ord,
+          "eq": lhs_ord == rhs_ord,
+          "ne": lhs_ord != rhs_ord,
+        }[op]
+        return _BOOL_TRUE if cmp_res else _BOOL_FALSE
     args = [_eval_ir_expr_sym(a, env, exact_float_consts=exact_float_consts) for a in e.args]
     if op == "add":
       return _sym_add(args[0], args[1])
