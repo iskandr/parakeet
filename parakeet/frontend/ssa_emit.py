@@ -84,6 +84,22 @@ def _param_strides(p: ir.ArrayParam) -> tuple[ir.Expr, ...]:
   return _row_major_strides(p.shape)
 
 
+def _same_dim_expr(a: ir.Expr, b: ir.Expr) -> bool:
+  if a is b:
+    return True
+  if type(a) is not type(b):
+    return False
+  if isinstance(a, ir.Const):
+    return a.value == b.value and a.type.strong is b.type.strong
+  if isinstance(a, (ir.Var, ssa.Val)):
+    return a.uid == b.uid
+  if isinstance(a, ir.Cast):
+    return a.type.strong is b.type.strong and _same_dim_expr(a.arg, b.arg)
+  if isinstance(a, ir.Prim):
+    return a.op == b.op and len(a.args) == len(b.args) and all(_same_dim_expr(x, y) for x, y in zip(a.args, b.args))
+  return False
+
+
 def _expr_has_impure_rtcall(e: ir.Expr) -> bool:
   t = type(e)
   if t is ir.Const or t is ir.Var or t is ir.Null:
@@ -1149,6 +1165,22 @@ class _DirectFunctionBuilder:
           self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
 
       lifted_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
+      # Every fused Alloc must match the map's exact shape (never shrink a larger Alloc such as concatenate's output!).
+      for a in ordered_allocs:
+        am = self.emitter.alloc_meta.get(a.var.uid)
+        if zero_rank_wrapped:
+          if am is None or len(am[1]) != 0:
+            raise _DirectBailout("alloc_map_zero_rank_mismatch")
+        elif am is not None:
+          alloc_shape = tuple(self._lift_expr(d, bound=bound) for d in am[1])
+          if len(alloc_shape) != len(lifted_shape) or not all(
+            _same_dim_expr(da, dm) for da, dm in zip(alloc_shape, lifted_shape)
+          ):
+            raise _DirectBailout("alloc_map_shape_mismatch")
+        else:
+          alloc_count = self._lift_expr(a.count, bound=bound)
+          if len(lifted_shape) != 1 or not _same_dim_expr(alloc_count, lifted_shape[0]):
+            raise _DirectBailout("alloc_map_count_mismatch")
       inner_bound = bound | {iv.uid for iv in mp.index}
       snap = self._snapshot()
       ssa_body: list[ssa.Stmt] = []
@@ -1265,6 +1297,14 @@ class _DirectFunctionBuilder:
           self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
 
       n_expr = self._lift_expr(sc.n, bound=bound)
+      for a in ordered_allocs:
+        assert a is not None
+        am = self.emitter.alloc_meta.get(a.var.uid)
+        if am is not None:
+          if len(am[1]) != 1 or not _same_dim_expr(self._lift_expr(am[1][0], bound=bound), n_expr):
+            raise _DirectBailout("alloc_scan_shape_mismatch")
+        elif not _same_dim_expr(self._lift_expr(a.count, bound=bound), n_expr):
+          raise _DirectBailout("alloc_scan_count_mismatch")
       inner_bound = bound | {sc.index.uid}
       snap = self._snapshot()
       step_body: list[ssa.Stmt] = []
@@ -1397,6 +1437,13 @@ class _DirectFunctionBuilder:
         if (
           (dest_arr is None or dest_arr.view_parent is None)
           and len(root_coords) == len(mp.index)
+          and (
+            bstate.is_param
+            or (
+              len(bstate.shape) == len(lifted_shape)
+              and all(_same_dim_expr(db, dm) for db, dm in zip(bstate.shape, lifted_shape))
+            )
+          )
           and all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(root_coords, mp.index))
         ):
           seen_bufs.add(bstate.buf_var.uid)
