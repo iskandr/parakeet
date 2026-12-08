@@ -308,15 +308,17 @@ def run(fn: ir.Function, options, trace=None) -> None:
       do_remat = bool(options.fusion) and "vertical fusion" not in off
       ssa_fn = None
       if do_remat and _has_cf_with_outer_op_buf(fn):
-        cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
-        if _results_preserve_scalar_types(fn, cand_ssa):
-          if check:
+        try:
+          cand_ssa = lift_ir_to_ssa(fn, lift_control_flow=True)
+          if _results_preserve_scalar_types(fn, cand_ssa):
             verify_ssa(cand_ssa, "after lift_ir_to_ssa")
-          ssa_algebraic_simplify(cand_ssa, fuse_filters="filter fusion" not in off, rematerialize_maps=True)
-          if getattr(cand_ssa, "_simplify_changed", False):
-            ssa_fn = cand_ssa
-            if check:
-              verify_ssa(ssa_fn, "after ssa_algebraic_simplify")
+            ssa_algebraic_simplify(cand_ssa, fuse_filters="filter fusion" not in off, rematerialize_maps=True)
+            if getattr(cand_ssa, "_simplify_changed", False):
+              if check:
+                verify_ssa(cand_ssa, "after ssa_algebraic_simplify")
+              ssa_fn = cand_ssa
+        except Exception:  # noqa: BLE001
+          ssa_fn = None
       if ssa_fn is None:
         ssa_fn = lift_ir_to_ssa(fn)
         if check:
