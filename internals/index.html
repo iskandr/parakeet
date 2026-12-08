@@ -2106,12 +2106,14 @@ sub-function is optimized and lowered once, making compile time and IR size
 (<code>verify_ssa</code>), SSA algebraic simplifier (<code>ssa_algebraic_simplify</code>), and
 alias-safe bufferizer (<code>bufferize_ssa_to_ir</code>).</p>
 <ul>
-<li><strong>Always-on 5-op SSA stage:</strong> <code>pipeline.run</code> lifts elaborated functions into
-  5-op value-level SSA (<code>lift_ir_to_ssa</code>), runs <a href="../api/#parakeet.verify_level"><code>verify_level</code></a> and
-  <code>ssa_algebraic_simplify</code>, and bufferizes back to <code>Index*</code> IR
-  (<code>bufferize_ssa_to_ir</code>) before running the <code>Index*</code> optimization passes and
-  <code>schedule_ops</code> (pass bisection via <code>par.options(skip_transforms=("ssa ir",))</code>
-  remains supported like every other pipeline stage).</li>
+<li><strong>Always-on 5-op SSA stage:</strong> the frontend emits 5-op value-level SSA directly
+  (<code>DirectSSAEmitter</code>) with exact provenance; <code>pipeline.run</code> then runs SSA loop
+  lifting (<code>lift_ssa_loops</code>), <a href="../api/#parakeet.verify_level"><code>verify_level</code></a>,
+  <code>ssa_algebraic_simplify</code>, schedule attachment (<code>ssa_attach_schedules</code>), and
+  late bufferization (<code>bufferize_ssa_to_ir</code>) before running the <code>Index*</code>
+  optimization passes and <code>schedule_ops</code> (pass bisection via
+  <code>par.options(skip_transforms=("ssa ir",))</code> remains supported like every other
+  pipeline stage).</li>
 </ul>
 <h3 id="progressive-lowering-verification-levels-04">Progressive-lowering verification (Levels 0–4)<a class="headerlink" href="#progressive-lowering-verification-levels-04" title="Permanent link">&para;</a></h3>
 <p>When <code>config.verify</code> is enabled, <a href="../api/#parakeet.verify_level"><code>verify_level</code></a> enforces the structural
