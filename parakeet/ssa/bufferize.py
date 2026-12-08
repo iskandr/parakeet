@@ -1180,6 +1180,168 @@ class _Bufferizer:
     elif v not in scope.owned:
       scope.owned.append(v)
 
+  def _is_host_scope(self, scope: ir.Scope) -> bool:
+    cur: ir.Scope | None = scope
+    while cur is not None:
+      if cur.kind not in ("function", "loop"):
+        return False
+      cur = cur.parent
+    return True
+
+  def _emit_loop_carry_updates(
+    self,
+    carry_slots: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding | None]],
+    loop_scope: ir.Scope,
+    body: list[ir.Stmt],
+  ) -> None:
+    """Emit parallel-assignment updates for all ``ForRange`` / ``While`` carries.
+
+    Semantics of ``LoopCarry`` are simultaneous (e.g. ``u, nxt = nxt, u``).
+    - Scalar carries with read-after-write conflicts are staged through temps.
+    - Host-level tensor buffer permutations among owned buffers (such as
+      Jacobi ping-pong ``u, nxt = nxt, u``) compile to O(1) zero-copy pointer
+      swaps.
+    - All other conflicting tensor updates snapshot read sources before
+      overwriting destination slots.
+    """
+    # 1. Scalar carries (simultaneous assignment)
+    scalar_updates: list[tuple[ir.Var, ir.Expr, ScalarType]] = []
+    for c, slot_var, cb in carry_slots:
+      if cb is None:
+        rhs = _cast_if_needed(self._lower_expr(c.next_val), c.result.dtype)
+        scalar_updates.append((slot_var, rhs, c.result.dtype))
+    if scalar_updates:
+      written_uids: set[int] = set()
+      needs_tmp = False
+      for slot_var, rhs, _ in scalar_updates:
+        if written_uids:
+          read_uids = {v.uid for v in ir.walk_expr(rhs) if isinstance(v, ir.Var)}
+          if read_uids & written_uids:
+            needs_tmp = True
+            break
+        written_uids.add(slot_var.uid)
+      if needs_tmp:
+        tmps: list[tuple[ir.Var, ir.Var]] = []
+        for idx_s, (slot_var, rhs, dtype) in enumerate(scalar_updates):
+          tmp_v = ir.Var(f"{slot_var.name}_ctmp_{idx_s}", dtype)
+          body.append(ir.Assign(tmp_v, rhs))
+          tmps.append((slot_var, tmp_v))
+        for slot_var, tmp_v in tmps:
+          body.append(ir.Assign(slot_var, tmp_v))
+      else:
+        for slot_var, rhs, _ in scalar_updates:
+          body.append(ir.Assign(slot_var, rhs))
+
+    # 2. Tensor carries (simultaneous assignment, O(1) swap for host permutations)
+    tensor_updates: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding, _BufferBinding]] = []
+    for c, slot_var, cb in carry_slots:
+      if cb is None:
+        continue
+      assert isinstance(c.next_val, ssa.Val)
+      nb = self.tensor_bindings[c.next_val.uid]
+      self.tensor_bindings[c.result.uid] = cb
+      same_binding = (
+        nb.buf_var.uid == slot_var.uid
+        and _expr_eq(nb.offset, cb.offset)
+        and len(nb.strides) == len(cb.strides)
+        and all(_expr_eq(a, b) for a, b in zip(nb.strides, cb.strides))
+      )
+      if not same_binding:
+        tensor_updates.append((c, slot_var, cb, nb))
+
+    if not tensor_updates:
+      return
+
+    # Identify closed buffer-pointer permutations eligible for O(1) host swap
+    swapped_dest_uids: set[int] = set()
+    if self._is_host_scope(loop_scope):
+      loop_owned_uids = {v.uid for v in loop_scope.owned}
+      by_dest: dict[int, tuple[ssa.LoopCarry, ir.Var, _BufferBinding, _BufferBinding]] = {}
+      eligible = True
+      for upd in tensor_updates:
+        _, slot_var, cb, nb = upd
+        if slot_var.uid in by_dest:
+          eligible = False
+          break
+        by_dest[slot_var.uid] = upd
+      if eligible:
+        # Check maximal cycles where every dest is an enclosing-scope owned buffer
+        # receiving another carry's slot_var with matching layout and dtype.
+        visited: set[int] = set()
+        for start_uid in list(by_dest):
+          if start_uid in visited:
+            continue
+          chain: list[int] = []
+          chain_idx: dict[int, int] = {}
+          cur = start_uid
+          while cur in by_dest and cur not in visited and cur not in chain_idx:
+            chain_idx[cur] = len(chain)
+            chain.append(cur)
+            _, slot_v, cb_v, nb_v = by_dest[cur]
+            cur = nb_v.buf_var.uid
+          if cur in chain_idx:
+            cycle = chain[chain_idx[cur] :]
+            # Verify every node in the cycle is swappable and not read by an outside update
+            cycle_set = set(cycle)
+            cycle_ok = len(cycle) >= 2
+            if cycle_ok:
+              for uid in cycle:
+                _, slot_v, cb_v, nb_v = by_dest[uid]
+                if (
+                  slot_v.uid not in self.allocated_buf_uids
+                  or slot_v.uid in loop_owned_uids
+                  or slot_v.type != nb_v.buf_var.type
+                  or not _expr_eq(cb_v.offset, nb_v.offset)
+                  or len(cb_v.shape) != len(nb_v.shape)
+                  or not all(_expr_eq(a, b) for a, b in zip(cb_v.shape, nb_v.shape))
+                  or len(cb_v.strides) != len(nb_v.strides)
+                  or not all(_expr_eq(a, b) for a, b in zip(cb_v.strides, nb_v.strides))
+                ):
+                  cycle_ok = False
+                  break
+            if cycle_ok:
+              # Ensure no non-cycle update reads any buffer in this cycle
+              for uid_o, (_, _, _, nb_o) in by_dest.items():
+                if uid_o not in cycle_set and nb_o.buf_var.uid in cycle_set:
+                  cycle_ok = False
+                  break
+            if cycle_ok:
+              slot0 = by_dest[cycle[0]][1]
+              tmp_buf = ir.Var(f"{slot0.name}_swap", slot0.type)
+              body.append(ir.Assign(tmp_buf, slot0))
+              for k in range(len(cycle) - 1):
+                body.append(ir.Assign(by_dest[cycle[k]][1], by_dest[cycle[k + 1]][1]))
+              body.append(ir.Assign(by_dest[cycle[-1]][1], tmp_buf))
+              swapped_dest_uids.update(cycle_set)
+          visited.update(chain)
+
+    remaining = [u for u in tensor_updates if u[1].uid not in swapped_dest_uids]
+    if not remaining:
+      return
+
+    # For remaining tensor updates, snapshot any source whose buffer is written by an earlier update
+    dest_uids_written: set[int] = set()
+    conflict_src_uids: set[int] = set()
+    for _, slot_var, _, nb in remaining:
+      if nb.buf_var.uid in dest_uids_written:
+        conflict_src_uids.add(nb.buf_var.uid)
+      dest_uids_written.add(slot_var.uid)
+
+    snapshots: dict[int, _BufferBinding] = {}
+    if conflict_src_uids:
+      for c, _, _, nb in remaining:
+        if nb.buf_var.uid in conflict_src_uids and nb.buf_var.uid not in snapshots:
+          snap_strides = _row_major_strides(nb.shape)
+          snap_buf = self._alloc_buf_var(c.result, suffix="_csnap")
+          body.append(ir.Alloc(snap_buf, _flat_size(nb.shape), zero=False))
+          self._own_buf(loop_scope, snap_buf)
+          self._emit_copy_tensor(nb, snap_buf, ops.ZERO, snap_strides, loop_scope, body)
+          snapshots[nb.buf_var.uid] = _BufferBinding(snap_buf, ops.ZERO, nb.shape, snap_strides, writable=False)
+
+    for _, slot_var, cb, nb in remaining:
+      src_b = snapshots.get(nb.buf_var.uid, nb)
+      self._emit_copy_tensor(src_b, slot_var, cb.offset, cb.strides, loop_scope, body)
+
   def _lower_block(
     self,
     block: list[ssa.Stmt],
@@ -1741,6 +1903,7 @@ class _Bufferizer:
       elif isinstance(s, ssa.ForRange):
         f_scope = s.scope if s.scope is not None else ir.Scope("loop", parent=scope)
         carry_slots: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding | None]] = []
+        stolen_buf_uids: set[int] = set()
         for c in s.carries:
           if c.iter_arg.is_tensor:
             assert isinstance(c.iter_arg.ty, TensorType) and isinstance(c.init, ssa.Val)
@@ -1749,14 +1912,13 @@ class _Bufferizer:
             strides = _row_major_strides(shape)
             can_steal = (
               init_b.writable
+              and init_b.buf_var.uid not in stolen_buf_uids
               and cur_last_use is not None
               and stmt_idx is not None
               and (cur_last_use.get(c.init.uid, -1) <= stmt_idx)
-              and _is_const(init_b.offset, 0)
-              and len(init_b.strides) == len(strides)
-              and all(_expr_eq(a, b) for a, b in zip(init_b.strides, strides))
             )
             if can_steal:
+              stolen_buf_uids.add(init_b.buf_var.uid)
               cbuf = init_b.buf_var
               cb = _BufferBinding(cbuf, init_b.offset, shape, init_b.strides, writable=True)
             else:
@@ -1802,15 +1964,7 @@ class _Bufferizer:
           block_last_use=body_lu,
           block_exit_live=exit_live if s.carries else None,
         )
-        for c, slot_var, cb in carry_slots:
-          if cb is not None:
-            assert isinstance(c.next_val, ssa.Val)
-            nb = self.tensor_bindings[c.next_val.uid]
-            if nb.buf_var.uid != slot_var.uid:
-              self._emit_copy_tensor(nb, slot_var, ops.ZERO, cb.strides, f_scope, body)
-            self.tensor_bindings[c.result.uid] = cb
-          else:
-            body.append(ir.Assign(slot_var, _cast_if_needed(self._lower_expr(c.next_val), c.result.dtype)))
+        self._emit_loop_carry_updates(carry_slots, f_scope, body)
         if f_scope.owned and not any(isinstance(st, ir.ReleaseScope) and st.scope is f_scope for st in body):
           body.append(ir.ReleaseScope(f_scope))
         out.append(
@@ -1829,6 +1983,7 @@ class _Bufferizer:
       elif isinstance(s, ssa.While):
         w_scope = s.scope if s.scope is not None else ir.Scope("loop", parent=scope)
         carry_slots_w: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding | None]] = []
+        stolen_buf_uids_w: set[int] = set()
         for c in s.carries:
           if c.iter_arg.is_tensor:
             assert isinstance(c.iter_arg.ty, TensorType) and isinstance(c.init, ssa.Val)
@@ -1837,21 +1992,21 @@ class _Bufferizer:
             strides = _row_major_strides(shape)
             can_steal = (
               init_b.writable
+              and init_b.buf_var.uid not in stolen_buf_uids_w
               and cur_last_use is not None
               and stmt_idx is not None
               and (cur_last_use.get(c.init.uid, -1) <= stmt_idx)
-              and _is_const(init_b.offset, 0)
-              and len(init_b.strides) == len(strides)
-              and all(_expr_eq(a, b) for a, b in zip(init_b.strides, strides))
             )
             if can_steal:
+              stolen_buf_uids_w.add(init_b.buf_var.uid)
               cbuf = init_b.buf_var
+              cb = _BufferBinding(cbuf, init_b.offset, shape, init_b.strides, writable=True)
             else:
               cbuf = self._alloc_buf_var(c.result, suffix="_wc")
               out.append(ir.Alloc(cbuf, _flat_size(shape), zero=False))
               self._own_buf(scope, cbuf)
               self._emit_copy_tensor(init_b, cbuf, ops.ZERO, strides, scope, out)
-            cb = _BufferBinding(cbuf, ops.ZERO, shape, strides, writable=True)
+              cb = _BufferBinding(cbuf, ops.ZERO, shape, strides, writable=True)
             self.tensor_bindings[c.iter_arg.uid] = cb
             carry_slots_w.append((c, cbuf, cb))
           else:
@@ -1895,15 +2050,9 @@ class _Bufferizer:
             block_exit_live=exit_live_w if s.carries else None,
           )
         )
-        for c, slot_var, cb in carry_slots_w:
-          if cb is not None:
-            assert isinstance(c.next_val, ssa.Val)
-            nb = self.tensor_bindings[c.next_val.uid]
-            if nb.buf_var.uid != slot_var.uid:
-              self._emit_copy_tensor(nb, slot_var, ops.ZERO, cb.strides, w_scope, w_body)
-            self.tensor_bindings[c.result.uid] = cb
-          else:
-            w_body.append(ir.Assign(slot_var, _cast_if_needed(self._lower_expr(c.next_val), c.result.dtype)))
+        self._emit_loop_carry_updates(carry_slots_w, w_scope, w_body)
+        if w_scope.owned and not any(isinstance(st, ir.ReleaseScope) and st.scope is w_scope for st in w_body):
+          w_body.append(ir.ReleaseScope(w_scope))
         out.append(ir.While(w_body, w_scope))
 
       elif isinstance(s, ssa.StopGrad):

@@ -296,12 +296,19 @@ def test_348_jacobi_and_kabsch_footprint_unknown_allocs():
   ping-pong ownership slots in fn.scope.owned on all platforms (including Windows)."""
   from benchmarks.scientific_suite import jacobi_numpy, jacobi_par
   from examples.bio_algorithms import batched_kabsch_rmsd
+  from parakeet.ndtypes import BufType
   from parakeet.syntax import ir
   from parakeet.transforms.memory_budget import estimate_peak_footprint
 
   grid = np.zeros((64, 64), dtype=np.float32)
   grid[0, :] = 1.0
+  ref_u = grid.copy()
+  ref_nxt = grid.copy()
+  for _ in range(5):
+    ref_nxt[1:-1, 1:-1] = 0.25 * (ref_u[:-2, 1:-1] + ref_u[2:, 1:-1] + ref_u[1:-1, :-2] + ref_u[1:-1, 2:])
+    ref_u, ref_nxt = ref_nxt, ref_u
   for fn in (jacobi_numpy, jacobi_par):
+    np.testing.assert_allclose(fn(grid, 5), ref_u, rtol=1e-6, atol=1e-6)
     spec, leaves, _ = fn._prepare((grid, 5), {}, "c")
     fp = estimate_peak_footprint(spec.function, leaves)
     assert fp.unknown_allocs == (), f"{fn.__name__} unknown_allocs={fp.unknown_allocs}"
@@ -311,8 +318,12 @@ def test_348_jacobi_and_kabsch_footprint_unknown_allocs():
       for st in ir.walk_stmts(spec.function.body)
       if isinstance(st, ir.Release) and st.var.name.startswith("keep")
     ]
-    assert released_in_loop, f"{fn.__name__} expected loop ping-pong keep_* releases"
     assert set(released_in_loop) <= owned_uids, f"{fn.__name__} dropped keep_* ownership from fn.scope.owned"
+    # Ping-pong loop must either swap buffer pointers O(1) (0 loop allocs) or release owned keep_* slots.
+    has_buf_swap = any(
+      isinstance(st, ir.Assign) and isinstance(st.var.type, BufType) for st in ir.walk_stmts(spec.function.body)
+    )
+    assert released_in_loop or has_buf_swap, f"{fn.__name__} expected ping-pong buffer swap or keep_* ownership"
 
   rng = np.random.default_rng(0)
   p_batch = rng.standard_normal((64, 16, 3)).astype(np.float64)

@@ -558,3 +558,71 @@ def test_direct_ssa_graceful_fallback_telemetry():
   assert getattr(spec2.function, "_ssa_direct_emitted", None) is False
   assert getattr(spec2.function, "_ssa_direct_bailout_reason", None) == "while_carry_shape_changed"
   np.testing.assert_allclose(shrinking_view_while(arr2), 20.0)
+
+
+def test_direct_ssa_simultaneous_loop_carry_swaps():
+  """Simultaneous LoopCarry updates (ping-pong tensor swaps, 3-way rotations,
+  and scalar swaps in ForRange and While) must never clobber live sources."""
+
+  @par.jit
+  def ping_pong_for(grid, steps):
+    u = grid.copy()
+    nxt = grid.copy()
+    for _ in range(steps):
+      nxt[1:-1] = 0.5 * (u[:-2] + u[2:])
+      u, nxt = nxt, u
+    return u
+
+  @par.jit
+  def ping_pong_while(grid, steps):
+    u = grid.copy()
+    nxt = grid.copy()
+    k = 0
+    while k < steps:
+      nxt[1:-1] = 0.5 * (u[:-2] + u[2:])
+      u, nxt = nxt, u
+      k += 1
+    return u
+
+  @par.jit
+  def rotate_three_buffers(x, steps):
+    a = x.copy()
+    b = x * 2.0
+    c = x * 3.0
+    for _ in range(steps):
+      c[:] = a + b
+      a, b, c = b, c, a
+    return a, b, c
+
+  @par.jit
+  def scalar_swap_fib(n):
+    a = 0
+    b = 1
+    for _ in range(n):
+      a, b = b, a + b
+    return a, b
+
+  g = np.zeros(16, dtype=np.float64)
+  g[0] = 1.0
+  g[-1] = 2.0
+  ref_u = g.copy()
+  ref_nxt = g.copy()
+  for _ in range(7):
+    ref_nxt[1:-1] = 0.5 * (ref_u[:-2] + ref_u[2:])
+    ref_u, ref_nxt = ref_nxt, ref_u
+
+  _assert_direct(ping_pong_for, g, 7, expected=ref_u, rtol=1e-12)
+  np.testing.assert_allclose(ping_pong_while(g, 7), ref_u, rtol=1e-12)
+
+  x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+  ra, rb, rc = x.copy(), x * 2.0, x * 3.0
+  for _ in range(5):
+    rc = ra + rb
+    ra, rb, rc = rb, rc, ra
+  _, (ga, gb, gc) = _assert_direct(rotate_three_buffers, x, 5)
+  np.testing.assert_allclose(ga, ra, rtol=1e-12)
+  np.testing.assert_allclose(gb, rb, rtol=1e-12)
+  np.testing.assert_allclose(gc, rc, rtol=1e-12)
+
+  _, (fa, fb) = _assert_direct(scalar_swap_fib, 12)
+  assert (int(fa), int(fb)) == (144, 233)
