@@ -669,3 +669,65 @@ def test_direct_ssa_emitter_pins_recorded_nodes_and_rolls_back_trials():
   jf = par.jacfwd(f)(x)
   jr = par.jacrev(f)(x)
   np.testing.assert_allclose(jf, jr, rtol=1e-10, atol=1e-10)
+
+
+def test_direct_ssa_alloc_map_preserves_full_concat_shape_cpu_and_cuda(tmp_path):
+  """Regression test: DirectSSAEmitter must not fuse an Alloc with a smaller partial
+  prefix IndexMap (e.g. np.concatenate of a dynamically filtered array + trailing sentinel),
+  which previously shrunk the buffer allocation and dropped the last bucket on GPU."""
+  import sys
+  from collections import defaultdict
+
+  from tests.test_backends import run_script
+
+  @par.jit
+  def filter_plus_sentinel(x):
+    pos = x[x > 0]
+    return np.concatenate((pos, np.array([999], dtype=np.int64)))
+
+  arr = np.array([-1, 3, -2, 7, 5], dtype=np.int64)
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      got = filter_plus_sentinel(arr)
+    np.testing.assert_array_equal(got, np.array([3, 7, 5, 999], dtype=np.int64))
+
+  @par.jit
+  def grouped_queries(keys, values, queries):
+    postings = defaultdict(set)
+    for i in range(len(keys)):
+      postings[keys[i]].add(values[i])
+    return par.map(lambda key: np.sum(postings.get(key, ())), queries)
+
+  rng = np.random.default_rng(147)
+  keys = rng.integers(0, 64, size=512, dtype=np.int64)
+  values = rng.integers(0, 16, size=keys.shape, dtype=np.int64)
+  queries = rng.integers(0, 72, size=256, dtype=np.int64)
+  ref_postings: dict[int, set[int]] = defaultdict(set)
+  for k, v in zip(keys, values, strict=True):
+    ref_postings[int(k)].add(int(v))
+  expected = np.array([sum(ref_postings.get(int(q), ())) for q in queries], dtype=np.int64)
+
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      np.testing.assert_array_equal(grouped_queries(keys, values, queries), expected)
+
+  if sys.platform == "win32":
+    return
+  script = """
+from collections import defaultdict
+import numpy as np, parakeet as par
+from benchmarks.local_containers import grouped_queries
+rng = np.random.default_rng(147)
+keys = rng.integers(0, 128, size=1024, dtype=np.int64)
+values = rng.integers(0, 16, size=keys.shape, dtype=np.int64)
+queries = rng.integers(0, 136, size=512, dtype=np.int64)
+postings = defaultdict(set)
+for k, v in zip(keys, values, strict=True):
+  postings[int(k)].add(int(v))
+expected = np.array([sum(postings.get(int(q), ())) for q in queries], dtype=np.int64)
+with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
+  got = np.asarray(par.to_host(grouped_queries(keys, values, queries)))
+np.testing.assert_array_equal(got, expected)
+"""
+  proc = run_script(tmp_path, script, PARAKEET_CUDA_SIMULATE="1")
+  assert proc.returncode == 0, proc.stdout + proc.stderr
