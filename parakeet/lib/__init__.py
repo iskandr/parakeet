@@ -5,6 +5,7 @@ from . import (  # noqa: F401, I001  (index_lib overrides pure.searchsorted)
   builtins_lib,
   bytes_lib,
   complex_lib,
+  einops_lib,
   expand_lib,
   linalg_lib,
   numpy_lib,

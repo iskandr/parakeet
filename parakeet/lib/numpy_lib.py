@@ -1934,25 +1934,61 @@ def _stacked_matmul(el, a: ArrayVal, b: ArrayVal, what: str):
   return contract(el, [a, b], [la, lb], list(range(batch)) + [i, j], what, broadcast=True)
 
 
+def _fold_repeated_labels(el, arr: ArrayVal, ls: list[int], what: str) -> tuple[ArrayVal, list[int]]:
+  """Collapse repeated intra-operand subscripts (diagonals/traces) via a zero-copy strided remap."""
+  if len(set(ls)) == len(ls):
+    return arr, ls
+  unique_ls: list[int] = []
+  label_to_pos: dict[int, int] = {}
+  label_dim: dict[int, Expr] = {}
+  for x, d in zip(ls, arr.shape):
+    if x not in label_to_pos:
+      label_to_pos[x] = len(unique_ls)
+      unique_ls.append(x)
+      label_dim[x] = d
+    else:
+      known = label_dim[x]
+      if not el.dim_equal(known, d):
+        if isinstance(known, Const) and isinstance(d, Const):
+          raise el.error(
+            TypeInferenceError,
+            f"{what}: dimensions in single operand for collapsing index do not match ({known.value} vs {d.value})",
+          )
+        el.check(
+          cmp("eq", known, d),
+          "ValueError",
+          what + ": dimensions in single operand for collapsing index do not match ({0} vs {1})",
+          known,
+          d,
+        )
+        el.assume_equal(known, d)
+  mapping = [(label_to_pos[x], ZERO, ONE) for x in ls]
+  new_shape = tuple(label_dim[x] for x in unique_ls)
+  return el.remap(arr, new_shape, mapping), unique_ls
+
+
 def contract(el, operands: list[ArrayVal], labels: list[list[int]], out: list[int], what: str, broadcast=False):
   """Einstein summation.  Each operand's dimensions carry labels; the result
   has the dimensions ``out``, and every label not in it is summed over.
 
-  The operands are viewed in one index space (result labels, then summed
-  ones), multiplied element by element, and the trailing block is reduced:
-  a map of reductions, fused, parallel, tiled when it is two-dimensional."""
+  Repeated labels within a single operand (diagonals and traces) are folded
+  into zero-copy strided/index-mapped views via ``el.remap``.  The operands are
+  then viewed in one index space (result labels, then summed ones), multiplied
+  element by element, and the trailing block is reduced: a map of reductions,
+  fused, parallel, tiled when it is two-dimensional."""
   summed = sorted({x for ls in labels for x in ls} - set(out))
   space = list(out) + summed
   sizes: dict[int, Expr] = {}
   views = []
   for arr, ls in zip(operands, labels):
-    if len(set(ls)) != len(ls):
-      raise el.error(UnsupportedError, f"{what}: a repeated subscript within one operand (a diagonal) is not supported")
+    arr, ls = _fold_repeated_labels(el, arr, ls, what)
     for x, d in zip(ls, arr.shape):
       known = sizes.get(x)
-      if known is None or (broadcast and isinstance(known, Const) and known.value == 1):
+      if known is None:
         sizes[x] = d
-      elif not el.dim_equal(known, d) and not (broadcast and isinstance(d, Const) and d.value == 1):
+      elif broadcast:
+        sizes[x] = el.broadcast_dim(known, d, what)
+      elif not el.dim_equal(known, d):
         if isinstance(known, Const) and isinstance(d, Const):
           raise el.error(TypeInferenceError, f"{what}: dimensions do not match ({known.value} vs {d.value})")
         el.check(cmp("eq", known, d), "ValueError", what + ": dimensions do not match ({0} vs {1})", known, d)
@@ -1972,35 +2008,257 @@ def contract(el, operands: list[ArrayVal], labels: list[list[int]], out: list[in
   return _reduce_prim(el, "add", prod_, axes, Const(0, prod_.elt), what)
 
 
-@register(np.einsum)
-def einsum(el, subscripts, *operands):
-  """``np.einsum`` for explicit or implicit subscripts without ellipses."""
-  spec = el.require_static(subscripts, "the subscripts of einsum")
-  if not isinstance(spec, str):
-    raise el.error(TypeInferenceError, "einsum expects a subscript string such as 'ij,jk->ik' as its first argument")
-  spec = spec.replace(" ", "")
-  if "." in spec:
-    raise el.error(UnsupportedError, "einsum with an ellipsis ('...') is not supported; name every dimension")
-  lhs, arrow, rhs = spec.partition("->")
-  terms = lhs.split(",")
-  arrs = [_arr(el, x, "an operand of einsum") for x in operands]
-  if len(terms) != len(arrs):
-    raise el.error(TypeInferenceError, f"einsum: {len(terms)} subscript groups for {len(arrs)} operands")
-  for t, arr in zip(terms, arrs):
-    if not t.isalpha() and t != "":
-      raise el.error(StaticValueError, f"einsum: invalid subscripts {t!r}")
-    if len(t) != arr.rank:
-      raise el.error(TypeInferenceError, f"einsum: subscripts {t!r} do not match an operand with {arr.rank} dimensions")
-  letters = "".join(terms)
-  if not arrow:
-    rhs = "".join(sorted(c for c in set(letters) if letters.count(c) == 1))
-  if len(set(rhs)) != len(rhs) or not set(rhs) <= set(letters):
-    raise el.error(StaticValueError, f"einsum: invalid output subscripts {rhs!r}")
-  if len(arrs) == 2 and len(terms[0]) == 2 and len(terms[1]) == 2 and len(rhs) == 2:
-    (i, k), (k2, j) = terms
-    if k == k2 and rhs == i + j and len({i, j, k}) == 3:
+def _parse_einsum_term(el, term: str) -> tuple[str, str | None]:
+  """Parse one subscript group, returning ``(prefix, suffix)`` where ``suffix`` is
+  ``None`` when no ellipsis ``'...'`` is present."""
+  if "." not in term:
+    if not all(c.isascii() and c.isalpha() for c in term):
+      raise el.error(StaticValueError, f"einsum: invalid subscripts {term!r}")
+    return term, None
+  prefix, sep, suffix = term.partition("...")
+  if not sep or "." in prefix or "." in suffix:
+    raise el.error(StaticValueError, f"einsum: invalid subscripts {term!r}")
+  if not (all(c.isascii() and c.isalpha() for c in prefix) and all(c.isascii() and c.isalpha() for c in suffix)):
+    raise el.error(StaticValueError, f"einsum: invalid subscripts {term!r}")
+  return prefix, suffix
+
+
+def _unwrap_static_nested(el, value, what: str):
+  """Unwrap ``Const``, ``ListVal``, 1-D constant ``ArrayVal``, ``list``, and ``tuple``
+  recursively into static Python objects."""
+  if isinstance(value, ListVal):
+    return [_unwrap_static_nested(el, item, what) for item in value.items]
+  if isinstance(value, ArrayVal) and value.rank == 1 and isinstance(value.shape[0], Const) and value.buf is None:
+    return [el.require_static(el.elem(value, (Const(k, I),)), what) for k in range(value.shape[0].value)]
+  if isinstance(value, tuple):
+    return tuple(_unwrap_static_nested(el, item, what) for item in value)
+  if isinstance(value, list):
+    return [_unwrap_static_nested(el, item, what) for item in value]
+  if value is Ellipsis:
+    return Ellipsis
+  return el.require_static(value, what)
+
+
+def _parse_einsum_sublist(el, sublist) -> tuple[list[int], list[int] | None]:
+  """Parse an interleaved sublist of integer axis labels and at most one ``Ellipsis``."""
+  unwrapped = _unwrap_static_nested(el, sublist, "a subscript list of einsum")
+  if not isinstance(unwrapped, (list, tuple)):
+    raise el.error(TypeInferenceError, f"einsum: expected a sequence of subscript labels, got {describe(sublist)}")
+  prefix: list[int] = []
+  suffix: list[int] | None = None
+  for item in unwrapped:
+    if item is Ellipsis:
+      if suffix is not None:
+        raise el.error(StaticValueError, "einsum: multiple ellipses in one subscript list")
+      suffix = []
+    elif isinstance(item, int) and not isinstance(item, bool) and item >= 0:
+      if suffix is None:
+        prefix.append(item)
+      else:
+        suffix.append(item)
+    else:
+      raise el.error(StaticValueError, f"einsum: invalid subscript label {item!r}")
+  return prefix, suffix
+
+
+@register(
+  np.einsum,
+  compat_defaults={
+    "casting": ("safe", "no", "equiv", "same_kind", "unsafe"),
+    "order": ("K", "C", "A"),
+    "subok": (True,),
+    "out": (None,),
+  },
+)
+def einsum(el, subscripts, *operands, optimize=False, dtype=None):
+  """``np.einsum`` supporting explicit/implicit subscripts, ellipses (``'...'``),
+  broadcasting, diagonals/traces (repeated subscripts), and interleaved sublists."""
+  _ = optimize  # Parakeet's index_network GVE pass optimizes contraction order automatically.
+  is_str = isinstance(subscripts, str) or (isinstance(subscripts, Const) and isinstance(subscripts.value, str))
+  if is_str:
+    spec = el.require_static(subscripts, "the subscripts of einsum")
+    spec = "".join(spec.split())
+    lhs, arrow, rhs = spec.partition("->")
+    if "->" in rhs:
+      raise el.error(StaticValueError, f"einsum: multiple '->' in subscripts {spec!r}")
+    terms = lhs.split(",")
+    arrs = [_arr(el, x, "an operand of einsum") for x in operands]
+    if len(terms) != len(arrs):
+      raise el.error(TypeInferenceError, f"einsum: {len(terms)} subscript groups for {len(arrs)} operands")
+    parsed_terms: list[tuple[list[int], list[int] | None]] = []
+    for t in terms:
+      pre, suf = _parse_einsum_term(el, t)
+      parsed_terms.append(([ord(c) for c in pre], None if suf is None else [ord(c) for c in suf]))
+    explicit_out = bool(arrow)
+    parsed_out: tuple[list[int], list[int] | None] | None = None
+    if explicit_out:
+      r_pre, r_suf = _parse_einsum_term(el, rhs)
+      parsed_out = ([ord(c) for c in r_pre], None if r_suf is None else [ord(c) for c in r_suf])
+  else:
+    all_args = (subscripts, *operands)
+    if len(all_args) < 2:
+      raise el.error(
+        TypeInferenceError, "einsum expects a subscript string such as 'ij,jk->ik' or interleaved (operand, sublist)"
+      )
+    explicit_out = len(all_args) % 2 == 1
+    out_raw = all_args[-1] if explicit_out else None
+    pairs = all_args[:-1] if explicit_out else all_args
+    arrs = [_arr(el, pairs[2 * k], "an operand of einsum") for k in range(len(pairs) // 2)]
+    parsed_terms = [_parse_einsum_sublist(el, pairs[2 * k + 1]) for k in range(len(pairs) // 2)]
+    parsed_out = _parse_einsum_sublist(el, out_raw) if explicit_out else None
+
+  if not arrs:
+    raise el.error(TypeInferenceError, "einsum requires at least one operand")
+
+  ell_ranks: list[int] = []
+  named_counts: dict[int, int] = {}
+  for (pre, suf), arr in zip(parsed_terms, arrs):
+    if suf is None:
+      if len(pre) != arr.rank:
+        raise el.error(
+          TypeInferenceError,
+          f"einsum: subscripts do not match an operand with {arr.rank} dimensions (got {len(pre)})",
+        )
+      ell_ranks.append(0)
+      for lbl in pre:
+        named_counts[lbl] = named_counts.get(lbl, 0) + 1
+    else:
+      named_rank = len(pre) + len(suf)
+      if named_rank > arr.rank:
+        raise el.error(
+          TypeInferenceError,
+          f"einsum: subscripts require at least {named_rank} dimensions, operand has {arr.rank}",
+        )
+      ell_ranks.append(arr.rank - named_rank)
+      for lbl in pre:
+        named_counts[lbl] = named_counts.get(lbl, 0) + 1
+      for lbl in suf:
+        named_counts[lbl] = named_counts.get(lbl, 0) + 1
+
+  ell_ndim = max(ell_ranks, default=0)
+  ell_labels = list(range(-ell_ndim, 0))
+  labels: list[list[int]] = []
+  for (pre, suf), erank in zip(parsed_terms, ell_ranks):
+    if suf is None:
+      labels.append(list(pre))
+    else:
+      op_ell = ell_labels[ell_ndim - erank :] if erank > 0 else []
+      labels.append(pre + op_ell + suf)
+
+  if not explicit_out:
+    singletons = sorted(lbl for lbl, cnt in named_counts.items() if cnt == 1)
+    out_labels = ell_labels + singletons
+  else:
+    assert parsed_out is not None
+    r_pre, r_suf = parsed_out
+    r_named = r_pre + ([] if r_suf is None else r_suf)
+    if len(set(r_named)) != len(r_named):
+      raise el.error(StaticValueError, "einsum: output subscripts include a repeated label")
+    if not set(r_named) <= set(named_counts):
+      raise el.error(StaticValueError, "einsum: output subscripts contain a label not present in inputs")
+    if r_suf is None:
+      if ell_ndim > 0:
+        raise el.error(
+          StaticValueError,
+          "einsum: output has broadcast dimensions from '...', so output subscripts must also include '...'",
+        )
+      out_labels = list(r_pre)
+    else:
+      out_labels = r_pre + ell_labels + r_suf
+
+  if dtype is not None:
+    elt = el.as_dtype(dtype)
+    arrs = [el.cast_array(a, elt) for a in arrs]
+
+  if len(arrs) == 2 and len(labels[0]) == 2 and len(labels[1]) == 2 and len(out_labels) == 2:
+    (i, k), (k2, j) = labels
+    if (
+      k == k2
+      and out_labels == [i, j]
+      and len({i, j, k}) == 3
+      and not (
+        isinstance(arrs[0].shape[1], Const)
+        and arrs[0].shape[1].value == 1
+        and not el.dim_equal(arrs[0].shape[1], arrs[1].shape[0])
+      )
+      and not (
+        isinstance(arrs[1].shape[0], Const)
+        and arrs[1].shape[0].value == 1
+        and not el.dim_equal(arrs[0].shape[1], arrs[1].shape[0])
+      )
+    ):
       return matmul(el, arrs[0], arrs[1], "einsum")  # exactly a matrix product
-  return contract(el, arrs, [[ord(c) for c in t] for t in terms], [ord(c) for c in rhs], "einsum")
+  return contract(el, arrs, labels, out_labels, "einsum", broadcast=True)
+
+
+def _normalize_tensordot_axes(el, axes, rank_a: int, rank_b: int) -> tuple[list[int], list[int]]:
+  ax = _unwrap_static_nested(el, axes, "axes of tensordot")
+  if isinstance(ax, int) and not isinstance(ax, bool):
+    if ax < 0:
+      raise el.error(StaticValueError, f"tensordot: integer axes must be non-negative, got {ax}")
+    if ax > rank_a or ax > rank_b:
+      raise el.error(
+        TypeInferenceError,
+        f"tensordot: cannot contract {ax} axes from arrays of ranks {rank_a} and {rank_b}",
+      )
+    return list(range(rank_a - ax, rank_a)), list(range(0, ax))
+  if not isinstance(ax, (tuple, list)) or len(ax) != 2:
+    raise el.error(StaticValueError, f"tensordot: axes must be an int or a pair of axis sequences, got {ax!r}")
+
+  def _norm_side(side, rank: int, which: str) -> list[int]:
+    if isinstance(side, int) and not isinstance(side, bool):
+      items = [side]
+    elif isinstance(side, (tuple, list)):
+      items = list(side)
+    else:
+      raise el.error(StaticValueError, f"tensordot: invalid {which} axes {side!r}")
+    out: list[int] = []
+    for v in items:
+      if not isinstance(v, int) or isinstance(v, bool):
+        raise el.error(StaticValueError, f"tensordot: axis must be an integer, got {v!r}")
+      nv = v + rank if v < 0 else v
+      if nv < 0 or nv >= rank:
+        raise el.error(TypeInferenceError, f"tensordot: axis {v} is out of bounds for array of rank {rank}")
+      if nv in out:
+        raise el.error(StaticValueError, f"tensordot: duplicate axis {v} in {which} axes")
+      out.append(nv)
+    return out
+
+  axes_a = _norm_side(ax[0], rank_a, "first")
+  axes_b = _norm_side(ax[1], rank_b, "second")
+  if len(axes_a) != len(axes_b):
+    raise el.error(
+      TypeInferenceError,
+      f"tensordot: axes sequences must have the same length ({len(axes_a)} vs {len(axes_b)})",
+    )
+  return axes_a, axes_b
+
+
+@register(np.tensordot)
+def tensordot(el, a, b, axes=2):
+  """``np.tensordot`` lowered cleanly onto :func:`matmul` / :func:`contract`."""
+  a = _arr(el, a, "tensordot")
+  b = _arr(el, b, "tensordot")
+  axes_a, axes_b = _normalize_tensordot_axes(el, axes, a.rank, b.rank)
+  if a.rank == 2 and b.rank == 2 and axes_a == [1] and axes_b == [0]:
+    return matmul(el, a, b, "tensordot")
+  free_a = [i for i in range(a.rank) if i not in axes_a]
+  free_b = [i for i in range(b.rank) if i not in axes_b]
+  labels_a = [-1] * a.rank
+  labels_b = [-1] * b.rank
+  next_lbl = 0
+  for i in free_a:
+    labels_a[i] = next_lbl
+    next_lbl += 1
+  for i in free_b:
+    labels_b[i] = next_lbl
+    next_lbl += 1
+  out_labels = list(range(next_lbl))
+  for ax_a, ax_b in zip(axes_a, axes_b):
+    labels_a[ax_a] = next_lbl
+    labels_b[ax_b] = next_lbl
+    next_lbl += 1
+  return contract(el, [a, b], [labels_a, labels_b], out_labels, "tensordot", broadcast=False)
 
 
 @register(np.matmul)

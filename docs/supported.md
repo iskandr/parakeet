@@ -63,10 +63,10 @@ or `import parakeet.numpy as pnp`).
 | `np.real` | `np.repeat` | `np.reshape` | `np.result_type` |
 | `np.round` | `np.searchsorted` | `np.shape` | `np.size` |
 | `np.sort` | `np.squeeze` | `np.stack` | `np.std` |
-| `np.sum` | `np.swapaxes` | `np.tile` | `np.trace` |
-| `np.transpose` | `np.tril` | `np.triu` | `np.true_divide` |
-| `np.unique` | `np.var` | `np.vdot` | `np.vstack` |
-| `np.where` | `np.zeros` | `np.zeros_like` |  |
+| `np.sum` | `np.swapaxes` | `np.tensordot` | `np.tile` |
+| `np.trace` | `np.transpose` | `np.tril` | `np.triu` |
+| `np.true_divide` | `np.unique` | `np.var` | `np.vdot` |
+| `np.vstack` | `np.where` | `np.zeros` | `np.zeros_like` |
 
 ## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)
 
