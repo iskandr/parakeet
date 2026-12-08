@@ -53,13 +53,19 @@ Shared incremental `AnalysisContext` caches `(def_use, index_facts, buffer_alias
 
 ---
 
-## 2. Per-specialization property inference (`spec.algebra`) {#per-specialization-algebraic-property-inference}
+## 2. Per-specialization property inference (`spec.algebra` & `spec.algebraic_signature`) {#per-specialization-algebraic-property-inference}
 
 Algebraic properties in Python are **never inferred on an untyped function in
 the abstract** — `a + b` means exact integer addition on `int64`, floating-point
 reassociative addition on `float32`, or elementwise array addition on `2D`
 tensors. Parakeet therefore infers algebraic laws **per specialization**,
-alongside types, ranks, symbolic shapes, and memory layouts.
+alongside types, ranks, symbolic shapes, and memory layouts, exposed via
+[`Specialization.algebra`](api.md#parakeet.Specialization.algebra),
+[`Specialization.algebraic_signature`](api.md#parakeet.Specialization.algebraic_signature),
+and [`par.algebraic_signature`](api.md#parakeet.algebraic_signature) (returning an
+[`AlgebraicSignature`](api.md#parakeet.AlgebraicSignature) with per-operator
+[`OperatorAlgebraicProfile`](api.md#parakeet.OperatorAlgebraicProfile) and qualified
+[`PropertyProof`](api.md#parakeet.PropertyProof) objects).
 
 `parakeet/transforms/algebraic_properties.py` analyzes arbitrary scalar and
 structured combiners — including user lambdas, `@dataclass` states, and
