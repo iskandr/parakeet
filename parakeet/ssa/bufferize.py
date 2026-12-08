@@ -657,17 +657,26 @@ class _Bufferizer:
   def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False) -> None:
     self.ssa_fn = ssa_fn
     self.preserve_stop_grad = preserve_stop_grad
-    has_top_mutations = any(
-      type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If) for s in ssa_fn.body
+    has_top_liveness_need = any(
+      type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If)
+      or (
+        type(s) is ssa.Map
+        and len(s.results) == 1
+        and not s.ordered
+        and not s.body
+        and len(s.yields) == 1
+        and type(s.yields[0]) is TensorGet
+      )
+      for s in ssa_fn.body
     )
-    if has_top_mutations:
+    if has_top_liveness_need:
       self.ancestors = _build_view_ancestors(ssa_fn)
-      self.exit_live: set[int] = _fn_exit_live(ssa_fn)
-      self.last_use: dict[int, int] = _compute_block_last_use(ssa_fn.body, self.exit_live, self.ancestors)
+      self.exit_live: set[int] | None = _fn_exit_live(ssa_fn)
+      self.last_use: dict[int, int] | None = _compute_block_last_use(ssa_fn.body, self.exit_live, self.ancestors)
     else:
       self.ancestors = {}
-      self.exit_live = set()
-      self.last_use = {}
+      self.exit_live = None
+      self.last_use = None
     self.fn_scope = ir.Scope("function")
     self._fn_owned_uids: set[int] = set()
 
@@ -1148,7 +1157,11 @@ class _Bufferizer:
     base_b = self.tensor_bindings[base.uid]
     lu = self.last_use if last_use_map is None else last_use_map
     can_reuse_inplace = (
-      (not force_cow) and base_b.writable and stmt_idx is not None and (lu.get(base.uid, -1) <= stmt_idx)
+      (not force_cow)
+      and base_b.writable
+      and lu is not None
+      and stmt_idx is not None
+      and (lu.get(base.uid, -1) <= stmt_idx)
     )
     if can_reuse_inplace:
       self.inplace_reuse_count += 1
@@ -1801,8 +1814,9 @@ class _Bufferizer:
             continue
 
         # Elide pure identity-copy `r = ssa.Map(shape, idxs, body=[], yields=(TensorGet(src, idxs),))`
-        # (e.g. shape-unification casts at the end of a ForRange carry body) by aliasing `src_b`
-        # directly for compiler-allocated intermediate buffers.
+        # (e.g. shape-unification casts at the end of a ForRange carry body) ONLY on a proven
+        # sole-ownership transfer of a freshly owned, contiguous, compiler-allocated buffer whose
+        # aliases are all dead after this statement (never aliasing live/returned tensors).
         if (
           len(s.results) == 1
           and not s.ordered
@@ -1817,32 +1831,35 @@ class _Bufferizer:
           r0 = s.results[0]
           if (
             src_b is not None
+            and src_b.writable
             and src_b.buf_var.uid not in self._param_buf_uids
+            and _is_const(src_b.offset, 0)
             and isinstance(r0.ty, TensorType)
             and src_b.buf_var.type.elt.strong is r0.ty.dtype.strong
             and len(src_b.shape) == len(s.shape)
+            and cur_last_use is not None
+            and stmt_idx is not None
+            and cur_last_use.get(tg.tensor.uid, -1) <= stmt_idx
           ):
-            sole_transfer = (
-              cur_last_use is not None and stmt_idx is not None and cur_last_use.get(tg.tensor.uid, -1) <= stmt_idx
-            )
-            if not sole_transfer and src_b.writable:
-              self.tensor_bindings[tg.tensor.uid] = _BufferBinding(
-                src_b.buf_var, src_b.offset, src_b.shape, src_b.strides, writable=False
-              )
-            new_shape = tuple(self._lower_expr(d) for d in s.shape)
             src_rm = _row_major_strides(src_b.shape)
             src_contig = len(src_b.strides) == len(src_rm) and all(
               _expr_eq(a, b) for a, b in zip(src_b.strides, src_rm)
             )
-            new_strides = _row_major_strides(new_shape) if src_contig else src_b.strides
-            self.tensor_bindings[r0.uid] = _BufferBinding(
-              buf_var=src_b.buf_var,
-              offset=src_b.offset,
-              shape=new_shape,
-              strides=new_strides,
-              writable=src_b.writable if sole_transfer else False,
+            no_live_alias = all(
+              cur_last_use.get(uid, -1) <= stmt_idx
+              for uid, tb in self.tensor_bindings.items()
+              if tb.buf_var.uid == src_b.buf_var.uid
             )
-            continue
+            if src_contig and no_live_alias:
+              new_shape = tuple(self._lower_expr(d) for d in s.shape)
+              self.tensor_bindings[r0.uid] = _BufferBinding(
+                buf_var=src_b.buf_var,
+                offset=src_b.offset,
+                shape=new_shape,
+                strides=_row_major_strides(new_shape),
+                writable=True,
+              )
+              continue
 
         shape = tuple(self._lower_expr(d) for d in s.shape)
         strides = _row_major_strides(shape)

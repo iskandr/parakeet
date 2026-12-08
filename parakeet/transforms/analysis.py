@@ -29,6 +29,19 @@ from ..syntax.ir import Assign, Const, Expr, Load, Prim, Var
 # Canonical multivariate polynomial / affine form for integer expressions
 # ---------------------------------------------------------------------------
 
+
+def is_lossless_int_cast(src: ir.Type, dst: ir.Type) -> bool:
+  """Return True iff every value of integer type ``src`` is represented identically by integer type ``dst``."""
+  if isinstance(src, ir.BufType) or isinstance(dst, ir.BufType):
+    return False
+  s, d = src.strong, dst.strong
+  if s.kind not in "iu" or d.kind not in "iu":
+    return False
+  if s.kind == d.kind:
+    return d.bits >= s.bits
+  return s.kind == "u" and d.kind == "i" and d.bits > s.bits
+
+
 # A Factor is either ("v", canonical_uid) or ("o", opaque_expr_key).
 # A Monomial is a sorted tuple of Factors (empty tuple () == constant 1).
 Factor = tuple
@@ -341,8 +354,8 @@ class IndexFacts:
       if direct is not None:
         return direct
       return DIM_TOP, frozenset()
-    if isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and e.type.kind in "iu":
-      if not isinstance(e.arg.type, ir.BufType) and e.arg.type.kind in "iu":
+    if isinstance(e, ir.Cast):
+      if is_lossless_int_cast(e.arg.type, e.type):
         return self.dim_info(e.arg, extra, extra_defs, budget - 1)
       return DIM_TOP, frozenset()
     if isinstance(e, Prim):
@@ -598,9 +611,8 @@ class IndexFacts:
           self._poly_cache[e.uid] = res
         return res
       return AffineExpr.factor(("v", e.uid))
-    if isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and e.type.kind in "iu":
-      if not isinstance(e.arg.type, ir.BufType) and e.arg.type.kind in "iu":
-        return self.affine(e.arg, budget - 1)
+    if isinstance(e, ir.Cast) and is_lossless_int_cast(e.arg.type, e.type):
+      return self.affine(e.arg, budget - 1)
     if isinstance(e, Prim) and budget > 0:
       if e.op == "add" and len(e.args) == 2:
         return self.affine(e.args[0], budget - 1).add(self.affine(e.args[1], budget - 1), 1)
@@ -1255,7 +1267,7 @@ def eval_interval(
     if d is not None:
       return eval_interval(d, var_intervals, facts, budget - 1)
     return TileInterval(e, e)
-  if isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and e.type.kind in "iu":
+  if isinstance(e, ir.Cast) and is_lossless_int_cast(e.arg.type, e.type):
     return eval_interval(e.arg, var_intervals, facts, budget - 1)
   if isinstance(e, Prim):
     if e.op == "neg" and len(e.args) == 1:

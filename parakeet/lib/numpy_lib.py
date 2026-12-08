@@ -2176,6 +2176,28 @@ def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"
     else:
       out_labels = r_pre + ell_labels + r_suf
 
+  # NumPy returns a direct writable view (ignoring dtype/casting) for unary non-contracting
+  # subscripts such as diagonal ("ii->i") or transpose ("ji->ij").
+  if len(arrs) == 1 and set(labels[0]) == set(out_labels):
+    a0 = arrs[0]
+    in_lbls = labels[0]
+    out_pos = {lbl: j for j, lbl in enumerate(out_labels)}
+    out_shape: list[Expr] = [ZERO] * len(out_labels)
+    seen_axis: dict[object, int] = {}
+    for k, lbl in enumerate(in_lbls):
+      if lbl in seen_axis:
+        prev_k = seen_axis[lbl]
+        el.check(
+          cmp("eq", a0.shape[prev_k], a0.shape[k]),
+          "ValueError",
+          "einsum: dimensions in single operand for collapsing index do not match",
+        )
+      else:
+        seen_axis[lbl] = k
+        out_shape[out_pos[lbl]] = a0.shape[k]
+    mapping = [(out_pos[lbl], ZERO, ONE) for lbl in in_lbls]
+    return el.remap(a0, tuple(out_shape), mapping)
+
   if dtype is not None:
     target_elt = el.as_dtype(dtype)
     target_dtype = target_elt.dtype

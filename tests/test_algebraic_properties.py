@@ -528,3 +528,116 @@ def test_specialization_algebra_and_footprint_properties():
   assert isinstance(fp, par.FootprintReport)
   assert fp.input_bytes == x.nbytes + y.nbytes
   assert fp.peak_bytes >= fp.input_bytes
+
+
+def test_float32_infinity_comparison_not_falsely_associative():
+  """Regression test for #366: infinity comparisons on potentially-overflowing or
+  cast-through-bool expressions and non-associative sentinel branches must never be
+  falsely proven associative, while sound extended-real monoids (online_lse, logaddexp) remain proven."""
+  from parakeet import prims
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f32 = ap.Float32
+  b_t = ap.Bool
+  a, b = ir.Var("a", f32), ir.Var("b", f32)
+  twice_b = ir.Prim("mul", (ir.Const(2.0, f32), b), f32)
+  max_ab = ir.Prim("max", (a, b), f32)
+
+  # Witness 1: exp(a) overflows to +inf on finite float32 input a = 100.0 (4.0 vs 6.0)
+  cond_overflow = ir.Prim("eq", (ir.Prim("exp", (a,), f32), ir.Const(float("inf"), f32)), b_t)
+  out_overflow = ir.Prim("select", (cond_overflow, twice_b, max_ab), f32)
+  (law_overflow,) = ap.analyze_combiner_ir([], [a], [b], [out_overflow], use_cache=False)
+  assert not law_overflow.associative
+  f_ov = lambda x, y: ap._eval_ir_expr_ieee(out_overflow, {a.uid: x, b.uid: y})  # noqa: E731
+  assert f_ov(f_ov(100.0, 2.0), 3.0) == 4.0 and f_ov(100.0, f_ov(2.0, 3.0)) == 6.0
+
+  # Witness 2: float32(bool(+inf)) == 1.0, not +inf (4.0 vs 6.0 on (124, 2, 3))
+  cast_bool_inf = ir.Cast(ir.Cast(ir.Const(float("inf"), f32), b_t), f32)
+  cond_cast = ir.Prim("eq", (ir.Prim("sub", (a, ir.Const(123.0, f32)), f32), cast_bool_inf), b_t)
+  out_cast = ir.Prim("select", (cond_cast, twice_b, max_ab), f32)
+  (law_cast,) = ap.analyze_combiner_ir([], [a], [b], [out_cast], use_cache=False)
+  assert not law_cast.associative
+  f_ca = lambda x, y: ap._eval_ir_expr_ieee(out_cast, {a.uid: x, b.uid: y})  # noqa: E731
+  assert f_ca(f_ca(124.0, 2.0), 3.0) == 4.0 and f_ca(124.0, f_ca(2.0, 3.0)) == 6.0
+
+  # Witness 3: isinf(exp(a)) must also reject potentially-overflowing intermediates
+  cond_isinf = ir.Prim("isinf", (ir.Prim("exp", (a,), f32),), b_t)
+  out_isinf = ir.Prim("select", (cond_isinf, twice_b, max_ab), f32)
+  (law_isinf,) = ap.analyze_combiner_ir([], [a], [b], [out_isinf], use_cache=False)
+  assert not law_isinf.associative
+
+  # Witness 4: non-associative -inf sentinel branches on direct input a
+  for bad_branch in (twice_b, a):
+    cond_ninf = ir.Prim("eq", (a, ir.Const(float("-inf"), f32)), b_t)
+    out_ninf = ir.Prim("select", (cond_ninf, bad_branch, max_ab), f32)
+    (law_ninf,) = ap.analyze_combiner_ir([], [a], [b], [out_ninf], use_cache=False)
+    assert not law_ninf.associative
+
+  # Positive extended-real monoids: logaddexp, logaddexp2, and -inf-guarded online_lse stay proven
+  for base2, canon in ((False, "logaddexp"), (True, "logaddexp2")):
+    lae = prims._logaddexp(base2)((a, b), f32)
+    (law_lae,) = ap.analyze_combiner_ir([], [a], [b], [lae], use_cache=False)
+    assert law_lae.associative and law_lae.commutative and law_lae.canonical_op == canon
+
+  ma, mb = ir.Var("ma", f32), ir.Var("mb", f32)
+  sa, sb = ir.Var("sa", f32), ir.Var("sb", f32)
+  mnew, mext = ir.Var("mnew", f32), ir.Var("mext", b_t)
+  ninf = ir.Const(float("-inf"), f32)
+  lse_comb = [ir.Assign(mnew, ir.Prim("max", (ma, mb), f32)), ir.Assign(mext, ir.Prim("eq", (mnew, ninf), b_t))]
+  lse_s = ir.Prim(
+    "add",
+    (
+      ir.Prim(
+        "mul", (sa, ir.Prim("exp", (ir.Prim("select", (mext, ninf, ir.Prim("sub", (ma, mnew), f32)), f32),), f32)), f32
+      ),
+      ir.Prim(
+        "mul", (sb, ir.Prim("exp", (ir.Prim("select", (mext, ninf, ir.Prim("sub", (mb, mnew), f32)), f32),), f32)), f32
+      ),
+    ),
+    f32,
+  )
+  (law_lse,) = ap.analyze_combiner_ir(lse_comb, [ma, sa], [mb, sb], [mnew, lse_s], use_cache=False)
+  assert law_lse.associative and law_lse.commutative and law_lse.kind == "rescaled_monoid"
+
+
+def test_negated_infinity_guard_rejects_reassociation():
+  """Regression test for #367: `-a == +inf` is reached by `a = -inf`, so sign-reversing
+  expressions must propagate the negated sentinel sign and reject reassociation."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  cond = ir.Prim("eq", (ir.Prim("neg", (a,), f), c(float("inf"))), ap.Bool)
+  out = ir.Prim("select", (cond, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+  (law,) = ap.analyze_combiner_ir([], [a], [b], [out], use_cache=False)
+
+  def combine(x, y):
+    return ap._eval_ir_expr_ieee(out, {a.uid: x, b.uid: y})
+
+  x, y, z = float("-inf"), 2, 3
+  assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
+  assert not law.associative
+
+
+def test_nan_guard_rejects_reassociation():
+  """Regression test for #368: an unconstrained float32 combiner branching on `isnan(a)`
+  must not discard the NaN branch or prove associativity."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  cond = ir.Prim("isnan", (a,), ap.Bool)
+  out = ir.Prim("select", (cond, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+  (law,) = ap.analyze_combiner_ir([], [a], [b], [out], use_cache=False)
+
+  def combine(x, y):
+    return ap._eval_ir_expr_ieee(out, {a.uid: x, b.uid: y})
+
+  x, y, z = float("nan"), 2, 3
+  assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
+  assert not law.associative

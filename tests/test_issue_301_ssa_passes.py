@@ -1017,3 +1017,376 @@ def test_ssa_algebraic_simplify_respects_flags_and_skip_transforms():
   arr = np.arange(64, dtype=np.float64)
   with par.options(verify=True, skip_transforms=("vertical fusion", "sibling fusion", "algebraic graph rewrites")):
     np.testing.assert_allclose(simple_chain(arr), np.sum((arr + 1.0) * 2.0))
+
+
+@pytest.mark.parametrize("backend", ["c", "multicore"])
+@pytest.mark.parametrize("fusion", [True, False])
+def test_copy_returns_independent_storage_for_compiled_outputs(backend, fusion):
+  """Regression test for #360: returned arrays and their explicit .copy() must never share storage."""
+
+  @par.jit
+  def pair_cumsum(x):
+    b = np.cumsum(x)
+    return b, b.copy()
+
+  @par.jit
+  def pair_matmul(x, y):
+    b = x @ y
+    return b, b.copy()
+
+  @par.jit
+  def pair_scatter(n, idx, vals):
+    b = par.scatter_add(n, idx, vals)
+    return b, b.copy()
+
+  @par.jit
+  def pair_param(x):
+    return x, x.copy()
+
+  @par.jit
+  def pair_slice_and_copy(x):
+    b = np.cumsum(x)
+    v = b[1:]
+    return b, v.copy()
+
+  @par.jit
+  def pair_view_and_copy(x):
+    b = np.cumsum(x)
+    v = b[1:]
+    return v, b.copy()
+
+  @par.jit
+  def pair_two_copies(x):
+    b = np.cumsum(x)
+    return b.copy(), b.copy()
+
+  @par.jit
+  def pair_branch_copy(x, flag):
+    b = np.cumsum(x)
+    if flag:
+      c = b.copy()
+    else:
+      c = np.zeros_like(b)
+    return b, c
+
+  x = np.arange(20.0)
+  mat = np.arange(16.0, dtype=np.float64).reshape(4, 4)
+  idx = np.array([0, 1, 0, 2, 1], dtype=np.int64)
+  vals = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+
+  with par.options(backend=backend, fusion=fusion, blas=False, verify=True):
+    for name, fn, args in [
+      ("cumsum", pair_cumsum, (x,)),
+      ("matmul", pair_matmul, (mat, mat)),
+      ("scatter", pair_scatter, (4, idx, vals)),
+      ("param", pair_param, (x.copy(),)),
+      ("slice_copy", pair_slice_and_copy, (x,)),
+      ("view_copy", pair_view_and_copy, (x,)),
+      ("two_copies", pair_two_copies, (x,)),
+      ("branch_copy", pair_branch_copy, (x, True)),
+    ]:
+      b, c = fn(*args)
+      assert not np.shares_memory(b, c), f"{name} shared storage ({backend}, fusion={fusion})"
+      if name == "param":
+        assert not np.shares_memory(args[0], c)
+      orig_b = b.copy()
+      c.flat[0] = 456.0
+      np.testing.assert_array_equal(b, orig_b)
+
+
+def test_terminal_scan_elimination_rejects_narrowing_int_cast():
+  """Regression test for #361: narrowing/wrapping integer casts must not trigger terminal scan elimination,
+  while lossless integer casts remain eligible in both SSA and bufferized passes."""
+  import copy
+
+  from parakeet.transforms import algebraic_rewrites as ar
+
+  @par.jit
+  def indexed_prefix_u8(a):
+    i = np.uint8(np.int64(len(a) - 1))
+    return np.cumsum(a)[i], i
+
+  @par.jit
+  def indexed_prefix_i8(a):
+    i = np.int8(np.int64(len(a) - 1))
+    return np.cumsum(a)[i], i
+
+  @par.jit
+  def lossless_last_prefix(a):
+    i = np.int64(len(a) - 1)
+    return np.cumsum(a)[i]
+
+  x = np.arange(300.0)
+  for fusion in (True, False):
+    with par.options(backend="c", fusion=fusion, verify=True):
+      val_u8, idx_u8 = indexed_prefix_u8(x)
+      assert idx_u8 == 43
+      assert val_u8 == 946.0
+
+      val_i8, idx_i8 = indexed_prefix_i8(x)
+      assert idx_i8 == 43
+      assert val_i8 == 946.0
+
+      assert lossless_last_prefix(x) == 44850.0
+
+  with par.options(backend="c", fusion=True):
+    ssa_stages: dict[str, tuple[bool, bool]] = {}
+
+    def _cap(stage, fn):
+      if stage == "ssa ir":
+        ssa_stages["ssa ir"] = (
+          any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(fn.body)),
+          any(isinstance(s, ir.IndexReduce) for s in ir.walk_stmts(fn.body)),
+        )
+
+    lossless_last_prefix.trace_passes(x, _trace=_cap)
+    assert ssa_stages["ssa ir"] == (False, True)
+
+    ssa_stages.clear()
+    indexed_prefix_u8.trace_passes(x, _trace=_cap)
+    assert ssa_stages["ssa ir"][0] is True
+
+    # Verify bufferized `_eliminate_terminal_scan` also rejects narrowing casts and keeps lossless ones
+    pre_u8: dict[str, ir.Function] = {}
+    indexed_prefix_u8.trace_passes(
+      x, _trace=lambda st, fn: pre_u8.setdefault(st, copy.deepcopy(fn)) if st == "before passes" else None
+    )
+    assert not ar._eliminate_terminal_scan(pre_u8["before passes"])
+
+    pre_last: dict[str, ir.Function] = {}
+    lossless_last_prefix.trace_passes(
+      x, _trace=lambda st, fn: pre_last.setdefault(st, copy.deepcopy(fn)) if st == "before passes" else None
+    )
+    assert ar._eliminate_terminal_scan(pre_last["before passes"])
+    assert not any(isinstance(s, ir.IndexScan) for s in ir.walk_stmts(pre_last["before passes"].body))
+    assert any(isinstance(s, ir.IndexReduce) for s in ir.walk_stmts(pre_last["before passes"].body))
+
+
+@par.jit
+def _independent_maps_32(x):
+  return (
+    x + 1.0,
+    x + 2.0,
+    x + 3.0,
+    x + 4.0,
+    x + 5.0,
+    x + 6.0,
+    x + 7.0,
+    x + 8.0,
+    x + 9.0,
+    x + 10.0,
+    x + 11.0,
+    x + 12.0,
+    x + 13.0,
+    x + 14.0,
+    x + 15.0,
+    x + 16.0,
+    x + 17.0,
+    x + 18.0,
+    x + 19.0,
+    x + 20.0,
+    x + 21.0,
+    x + 22.0,
+    x + 23.0,
+    x + 24.0,
+    x + 25.0,
+    x + 26.0,
+    x + 27.0,
+    x + 28.0,
+    x + 29.0,
+    x + 30.0,
+    x + 31.0,
+    x + 32.0,
+  )
+
+
+@par.jit
+def _independent_maps_128(x):
+  return (
+    x + 1.0,
+    x + 2.0,
+    x + 3.0,
+    x + 4.0,
+    x + 5.0,
+    x + 6.0,
+    x + 7.0,
+    x + 8.0,
+    x + 9.0,
+    x + 10.0,
+    x + 11.0,
+    x + 12.0,
+    x + 13.0,
+    x + 14.0,
+    x + 15.0,
+    x + 16.0,
+    x + 17.0,
+    x + 18.0,
+    x + 19.0,
+    x + 20.0,
+    x + 21.0,
+    x + 22.0,
+    x + 23.0,
+    x + 24.0,
+    x + 25.0,
+    x + 26.0,
+    x + 27.0,
+    x + 28.0,
+    x + 29.0,
+    x + 30.0,
+    x + 31.0,
+    x + 32.0,
+    x + 33.0,
+    x + 34.0,
+    x + 35.0,
+    x + 36.0,
+    x + 37.0,
+    x + 38.0,
+    x + 39.0,
+    x + 40.0,
+    x + 41.0,
+    x + 42.0,
+    x + 43.0,
+    x + 44.0,
+    x + 45.0,
+    x + 46.0,
+    x + 47.0,
+    x + 48.0,
+    x + 49.0,
+    x + 50.0,
+    x + 51.0,
+    x + 52.0,
+    x + 53.0,
+    x + 54.0,
+    x + 55.0,
+    x + 56.0,
+    x + 57.0,
+    x + 58.0,
+    x + 59.0,
+    x + 60.0,
+    x + 61.0,
+    x + 62.0,
+    x + 63.0,
+    x + 64.0,
+    x + 65.0,
+    x + 66.0,
+    x + 67.0,
+    x + 68.0,
+    x + 69.0,
+    x + 70.0,
+    x + 71.0,
+    x + 72.0,
+    x + 73.0,
+    x + 74.0,
+    x + 75.0,
+    x + 76.0,
+    x + 77.0,
+    x + 78.0,
+    x + 79.0,
+    x + 80.0,
+    x + 81.0,
+    x + 82.0,
+    x + 83.0,
+    x + 84.0,
+    x + 85.0,
+    x + 86.0,
+    x + 87.0,
+    x + 88.0,
+    x + 89.0,
+    x + 90.0,
+    x + 91.0,
+    x + 92.0,
+    x + 93.0,
+    x + 94.0,
+    x + 95.0,
+    x + 96.0,
+    x + 97.0,
+    x + 98.0,
+    x + 99.0,
+    x + 100.0,
+    x + 101.0,
+    x + 102.0,
+    x + 103.0,
+    x + 104.0,
+    x + 105.0,
+    x + 106.0,
+    x + 107.0,
+    x + 108.0,
+    x + 109.0,
+    x + 110.0,
+    x + 111.0,
+    x + 112.0,
+    x + 113.0,
+    x + 114.0,
+    x + 115.0,
+    x + 116.0,
+    x + 117.0,
+    x + 118.0,
+    x + 119.0,
+    x + 120.0,
+    x + 121.0,
+    x + 122.0,
+    x + 123.0,
+    x + 124.0,
+    x + 125.0,
+    x + 126.0,
+    x + 127.0,
+    x + 128.0,
+  )
+
+
+def test_independent_map_outputs_avoid_repeated_whole_function_use_counts(monkeypatch):
+  """Regression test for #370 / #363: nested-reduction and terminal-scan passes must not
+  perform O(N) whole-function use counts per candidate-free map block."""
+  from parakeet.ssa import passes as ssa_passes
+
+  orig_count = ssa_passes.count_ssa_uses
+  orig_flatten = ssa_passes._flatten_reduce_map_reduce_in_block
+  orig_term = ssa_passes._eliminate_terminal_scans_in_block
+
+  depth = [0]
+  counts: dict[str, int] = {"flatten": 0, "terminal_scan": 0}
+  active = [None]
+
+  def wrap_flatten(*args, **kwargs):
+    prev = active[0]
+    active[0] = "flatten"
+    depth[0] += 1
+    try:
+      return orig_flatten(*args, **kwargs)
+    finally:
+      depth[0] -= 1
+      active[0] = prev
+
+  def wrap_term(*args, **kwargs):
+    prev = active[0]
+    active[0] = "terminal_scan"
+    depth[0] += 1
+    try:
+      return orig_term(*args, **kwargs)
+    finally:
+      depth[0] -= 1
+      active[0] = prev
+
+  def wrap_count(fn):
+    if depth[0] > 0 and active[0] is not None:
+      counts[active[0]] += 1
+    return orig_count(fn)
+
+  monkeypatch.setattr(ssa_passes, "_flatten_reduce_map_reduce_in_block", wrap_flatten)
+  monkeypatch.setattr(ssa_passes, "_eliminate_terminal_scans_in_block", wrap_term)
+  monkeypatch.setattr(ssa_passes, "count_ssa_uses", wrap_count)
+
+  x = np.arange(16, dtype=np.float64)
+  recorded: list[tuple[int, int]] = []
+  with par.options(backend="c", verify=True):
+    for fn, n_out in ((_independent_maps_32, 32), (_independent_maps_128, 128)):
+      counts["flatten"] = 0
+      counts["terminal_scan"] = 0
+      outs = fn(x)
+      recorded.append((counts["flatten"], counts["terminal_scan"]))
+      assert len(outs) == n_out
+      for k, arr_k in enumerate(outs, 1):
+        np.testing.assert_allclose(arr_k, x + float(k))
+
+  # Zero whole-function use-count scans on candidate-free maps, independent of 32 vs 128 outputs
+  assert recorded == [(0, 0), (0, 0)]

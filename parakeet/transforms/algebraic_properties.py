@@ -1743,6 +1743,33 @@ class _BoolExpr:
 
 
 @dataclass(frozen=True)
+class _SymInf:
+  """Extended-real infinity (+inf when sign=+1, -inf when sign=-1)."""
+
+  sign: int  # +1 or -1
+
+
+@dataclass(frozen=True)
+class _SymNaN:
+  """Extended-IEEE NaN sentinel value for symbolic NaN-world verification."""
+
+
+_POS_INF = _SymInf(1)
+_NEG_INF = _SymInf(-1)
+_SYM_NAN = _SymNaN()
+
+
+def _sym_inf(sign: int) -> _SymInf:
+  return _POS_INF if sign > 0 else _NEG_INF
+
+
+def _sym_sentinel(tag: int) -> _SymInf | _SymNaN:
+  if tag == 0:
+    return _SYM_NAN
+  return _POS_INF if tag > 0 else _NEG_INF
+
+
+@dataclass(frozen=True)
 class _Piecewise:
   """Conditional expression ``select(cond, then_val, else_val)``."""
 
@@ -2979,101 +3006,327 @@ def _cast_concrete(v: Any, tp: ScalarType) -> Any:
   return iv
 
 
-def _const_inf_sign(e: ir.Expr) -> int | None:
-  """Return +1 for +inf, -1 for -inf, or None for finite/non-constant expressions."""
-  if isinstance(e, ir.Const) and isinstance(e.value, float) and math.isinf(e.value):
-    return 1 if e.value > 0 else -1
+# Sound IEEE-754 finiteness lattice for symbolic expressions:
+#   0 (_FIN_UNKNOWN): may overflow to +/-inf or produce NaN
+#   1 (_FIN_NONPOS):  in [-inf, 0], never +inf or NaN (so exp/exp2 maps into [0, 1])
+#   2 (_FIN_FINITE):  guaranteed finite IEEE value (never +/-inf or NaN)
+#   3 (_FIN_SMALL):   guaranteed finite with |v| <= 4 (adding to any finite IEEE float cannot overflow)
+#   4 (_FIN_UNIT):    guaranteed finite in [0, 1] (log1p maps into [0, 1])
+_FIN_UNKNOWN = 0
+_FIN_NONPOS = 1
+_FIN_FINITE = 2
+_FIN_SMALL = 3
+_FIN_UNIT = 4
+
+
+def _is_nonpos_under_guard(e: Any, guard: _BoolExpr) -> bool:
+  if isinstance(e, _Rat) and e.is_poly():
+    if e.num.is_const():
+      return e.num.const_val() <= 0
+    if guard.op in ("ge", "gt") and len(guard.args) == 2:
+      lhs, rhs = guard.args
+      if isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and lhs.is_poly() and rhs.is_poly():
+        return (e.num - (rhs.num - lhs.num)).is_zero()
+    if guard.op in ("le", "lt") and len(guard.args) == 2:
+      lhs, rhs = guard.args
+      if isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and lhs.is_poly() and rhs.is_poly():
+        return (e.num - (lhs.num - rhs.num)).is_zero()
+  return False
+
+
+def _is_nonpos_sym(v: Any) -> bool:
+  """Return True when symbolic value ``v`` is mathematically guaranteed ``<= 0``."""
+  if v is _NEG_INF:
+    return True
+  if isinstance(v, _Rat) and v.is_poly():
+    if v.num.is_const():
+      return v.num.const_val() <= 0
+    # Recognize `x - max(..., x, ...)` and `min(..., y, ...) - y`
+    if len(v.num.terms) == 2:
+      items = list(v.num.terms.items())
+      (m1, c1), (m2, c2) = items
+      if len(m1) == 1 and m1[0][1] == 1 and len(m2) == 1 and m2[0][1] == 1:
+        a1, a2 = m1[0][0], m2[0][0]
+        if c1 == 1 and c2 == -1:
+          pos_a, neg_a = a1, a2
+        elif c1 == -1 and c2 == 1:
+          pos_a, neg_a = a2, a1
+        else:
+          pos_a = neg_a = None
+        if pos_a is not None:
+          pos_sym = _Rat(_Poly.atom(pos_a)) if not isinstance(pos_a, (_MaxSet, _MinSet)) else pos_a
+          neg_sym = _Rat(_Poly.atom(neg_a)) if not isinstance(neg_a, (_MaxSet, _MinSet)) else neg_a
+          if isinstance(neg_a, _MaxSet) and any(_sym_equal(t, pos_sym) for t in neg_a.terms):
+            return True
+          if isinstance(pos_a, _MinSet) and any(_sym_equal(t, neg_sym) for t in pos_a.terms):
+            return True
+    return False
+  if isinstance(v, _Piecewise):
+    return _is_nonpos_under_guard(v.then_val, v.cond) and _is_nonpos_under_guard(v.else_val, _bool_not(v.cond))
+  return False
+
+
+def _meet_fin(v0: Any, f0: int, v1: Any, f1: int) -> int:
+  if f0 == f1:
+    return f0
+  if f0 >= _FIN_FINITE and f1 >= _FIN_FINITE:
+    return min(f0, f1)
+  if f0 == _FIN_NONPOS and f1 >= _FIN_FINITE and _is_nonpos_sym(v1):
+    return _FIN_NONPOS
+  if f1 == _FIN_NONPOS and f0 >= _FIN_FINITE and _is_nonpos_sym(v0):
+    return _FIN_NONPOS
+  return _FIN_UNKNOWN
+
+
+def _const_fin_level(val: float | int) -> int:
+  if 0 <= val <= 1:
+    return _FIN_UNIT
+  if -4 <= val <= 4:
+    return _FIN_SMALL
+  return _FIN_FINITE
+
+
+def _const_inf_sign_strict(e: ir.Expr, var_inf_signs: dict[int, int] | None = None) -> int | None:
+  """Return +1 for +inf, -1 for -inf, or None. Only propagates through float-preserving casts."""
+  if isinstance(e, ir.Var) and var_inf_signs is not None:
+    return var_inf_signs.get(e.uid)
+  if isinstance(e, ir.Const) and e.type.kind == "f" and not isinstance(e.value, bool):
+    cv = _cast_concrete(e.value, e.type)
+    if math.isinf(cv):
+      return 1 if cv > 0 else -1
+    return None
   if isinstance(e, ir.Cast):
-    return _const_inf_sign(e.arg)
-  if isinstance(e, ir.Prim) and e.op == "neg" and len(e.args) == 1:
-    s = _const_inf_sign(e.args[0])
+    if e.type.kind == "f" and e.arg.type.kind == "f":
+      return _const_inf_sign_strict(e.arg, var_inf_signs)
+    return None
+  if isinstance(e, ir.Prim) and e.op == "neg" and len(e.args) == 1 and e.type.kind == "f":
+    s = _const_inf_sign_strict(e.args[0], var_inf_signs)
     return -s if s is not None else None
   return None
 
 
-def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bool = False) -> Any:
+def _collect_inf_sentinel_fields(
+  block: list[ir.Stmt],
+  left_vars: list[ir.Var],
+  right_vars: list[ir.Var],
+  out_exprs: list[ir.Expr],
+) -> dict[int, set[int]]:
+  """Return ``{field_idx: set_of_inf_signs}`` for float input fields tested against ``+/-inf`` or ``isinf``/``isfinite``.
+
+  Propagates target infinity signs backward through pure operations (flipping sign through ``neg``,
+  preserving through ``max``/``min``/float casts, and widening to ``{-1, +1}`` through ``abs`` or
+  non-monotone ops) so e.g. ``-a == +inf`` tests ``a = -inf``."""
+  input_field: dict[int, int] = {}
+  for idx, (lv, rv) in enumerate(zip(left_vars, right_vars, strict=True)):
+    if lv.type.kind == "f":
+      input_field[lv.uid] = idx
+    if rv.type.kind == "f":
+      input_field[rv.uid] = idx
+  var_defs: dict[int, list[ir.Expr]] = {}
+  var_inf: dict[int, int] = {}
+  sentinel_fields: dict[int, set[int]] = {}
+
+  def _propagate(e: ir.Expr, signs: set[int], visited: frozenset[tuple[int, tuple[int, ...]]]) -> None:
+    if not signs:
+      return
+    if isinstance(e, ir.Var):
+      if e.uid in input_field:
+        sentinel_fields.setdefault(input_field[e.uid], set()).update(signs)
+        return
+      key = (e.uid, tuple(sorted(signs)))
+      if key in visited:
+        return
+      nxt = visited | {key}
+      for d in var_defs.get(e.uid, ()):
+        _propagate(d, signs, nxt)
+      return
+    if isinstance(e, ir.Cast):
+      if e.type.kind == "f" and e.arg.type.kind == "f":
+        _propagate(e.arg, signs, visited)
+      else:
+        _propagate(e.arg, {-1, 1}, visited)
+      return
+    if isinstance(e, ir.Prim):
+      op = e.op
+      if op == "neg" and len(e.args) == 1:
+        _propagate(e.args[0], {(-s if s != 0 else 0) for s in signs}, visited)
+      elif op == "pos" and len(e.args) == 1:
+        _propagate(e.args[0], signs, visited)
+      elif op in ("max", "min") and len(e.args) == 2:
+        _propagate(e.args[0], signs, visited)
+        _propagate(e.args[1], signs, visited)
+      elif op in ("abs", "fabs") and len(e.args) == 1:
+        abs_signs = ({-1, 1} if 1 in signs else set()) | ({0} if 0 in signs else set())
+        if abs_signs:
+          _propagate(e.args[0], abs_signs, visited)
+      elif op == "select" and len(e.args) == 3:
+        _propagate(e.args[1], signs, visited)
+        _propagate(e.args[2], signs, visited)
+      else:
+        wide = ({-1, 1} if (signs - {0}) else set()) | ({0} if 0 in signs else set())
+        for a in e.args:
+          _propagate(a, wide, visited)
+
+  def _scan_expr(e: ir.Expr) -> None:
+    if isinstance(e, ir.Prim):
+      op = e.op
+      if op in ("lt", "le", "gt", "ge", "eq", "ne") and len(e.args) == 2:
+        s0 = _const_inf_sign_strict(e.args[0], var_inf)
+        s1 = _const_inf_sign_strict(e.args[1], var_inf)
+        if s0 is not None and s1 is None:
+          _propagate(e.args[1], {s0}, frozenset())
+        elif s1 is not None and s0 is None:
+          _propagate(e.args[0], {s1}, frozenset())
+      elif op in ("isinf", "isfinite") and len(e.args) == 1:
+        _propagate(e.args[0], {-1, 1}, frozenset())
+      elif op == "isnan" and len(e.args) == 1:
+        _propagate(e.args[0], {0}, frozenset())
+      for a in e.args:
+        _scan_expr(a)
+    elif isinstance(e, ir.Cast):
+      _scan_expr(e.arg)
+
+  def _scan_block(stmts: list[ir.Stmt]) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        _scan_expr(st.value)
+        var_defs.setdefault(st.var.uid, []).append(st.value)
+        s = _const_inf_sign_strict(st.value, var_inf)
+        if s is not None:
+          var_inf[st.var.uid] = s
+      elif isinstance(st, ir.If):
+        _scan_expr(st.cond)
+        _scan_block(st.then)
+        _scan_block(st.orelse)
+
+  _scan_block(block)
+  for oe in out_exprs:
+    _scan_expr(oe)
+  return sentinel_fields
+
+
+def _eval_ir_expr_sym_fin(
+  e: ir.Expr,
+  env: dict[int, Any],
+  env_fin: dict[int, int],
+  *,
+  exact_float_consts: bool = False,
+) -> tuple[Any, int]:
   if isinstance(e, ir.Var):
     if e.uid not in env:
       raise _SymOverflow
-    return env[e.uid]
+    val = env[e.uid]
+    if isinstance(val, (_SymInf, _SymNaN)):
+      return val, _FIN_UNKNOWN
+    if e.uid in env_fin:
+      return val, env_fin[e.uid]
+    return val, _FIN_FINITE
   if isinstance(e, ir.Const):
     if e.type is Bool or isinstance(e.value, bool):
-      return _BOOL_TRUE if bool(e.value) else _BOOL_FALSE
-    if exact_float_consts and e.type.kind == "f":
+      return (_BOOL_TRUE if bool(e.value) else _BOOL_FALSE), _FIN_UNIT
+    if e.type.kind == "f":
       cv = _cast_concrete(e.value, e.type)
-      if not math.isfinite(cv):
+      if math.isnan(cv):
         raise _SymOverflow
-      return _Rat(_Poly.const(Fraction(cv)))
-    return _Rat(_Poly.const(e.value))
+      if math.isinf(cv):
+        return (_POS_INF if cv > 0 else _NEG_INF), _FIN_UNKNOWN
+      fin = _const_fin_level(cv)
+      if exact_float_consts:
+        return _Rat(_Poly.const(Fraction(cv))), fin
+      return _Rat(_Poly.const(e.value)), fin
+    return _Rat(_Poly.const(e.value)), _const_fin_level(int(e.value))
   if isinstance(e, ir.Cast):
-    v = _eval_ir_expr_sym(e.arg, env, exact_float_consts=exact_float_consts)
-    if e.type is Bool:
-      if isinstance(v, _BoolExpr):
-        return v
+    v, f = _eval_ir_expr_sym_fin(e.arg, env, env_fin, exact_float_consts=exact_float_consts)
+    if isinstance(v, (_SymInf, _SymNaN)):
+      if e.type is Bool or e.type.kind == "b":
+        return _BOOL_TRUE, _FIN_UNIT
+      if e.type.kind == "f":
+        return v, _FIN_UNKNOWN
+      raise _SymOverflow
+    if isinstance(v, _BoolExpr):
+      if e.type is Bool or e.type.kind == "b":
+        return v, _FIN_UNIT
+      if v == _BOOL_TRUE and e.type.kind in ("i", "u", "f"):
+        return _RAT_ONE, _FIN_UNIT
+      if v == _BOOL_FALSE and e.type.kind in ("i", "u", "f"):
+        return _RAT_ZERO, _FIN_UNIT
+      raise _SymOverflow
+    if e.type is Bool or e.type.kind == "b":
       if isinstance(v, _Rat) and v.is_poly() and v.num.is_const():
-        return _BOOL_TRUE if v.num.const_val() != 0 else _BOOL_FALSE
+        return (_BOOL_TRUE if v.num.const_val() != 0 else _BOOL_FALSE), _FIN_UNIT
       raise _SymOverflow
     if _is_lossless_sym_cast(e.arg.type, e.type):
-      return v
+      return v, f
     if isinstance(v, _Rat) and v.is_poly() and v.num.is_const():
       try:
         cv = _cast_concrete(v.num.const_val(), e.type)
       except (ValueError, OverflowError):
         raise _SymOverflow from None
-      if exact_float_consts and e.type.kind == "f":
-        if not math.isfinite(cv):
+      if e.type.kind == "f":
+        if math.isnan(cv):
           raise _SymOverflow
-        return _Rat(_Poly.const(Fraction(cv)))
-      return _Rat(_Poly.const(cv))
+        if math.isinf(cv):
+          return (_POS_INF if cv > 0 else _NEG_INF), _FIN_UNKNOWN
+        fin = _const_fin_level(cv)
+        if exact_float_consts:
+          return _Rat(_Poly.const(Fraction(cv))), fin
+        return _Rat(_Poly.const(cv)), fin
+      return _Rat(_Poly.const(cv)), _const_fin_level(int(cv))
     raise _SymOverflow
   if isinstance(e, ir.Prim):
     op = e.op
     # Short-circuit constant boolean select/and/or before evaluating dead branches
     if op == "select":
-      cond = _as_bool_expr(_eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts))
+      c_val, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
+      cond = _as_bool_expr(c_val)
       if cond == _BOOL_TRUE:
-        return _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
+        return _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
       if cond == _BOOL_FALSE:
-        return _eval_ir_expr_sym(e.args[2], env, exact_float_consts=exact_float_consts)
-      return _make_piecewise(
-        cond,
-        _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts),
-        _eval_ir_expr_sym(e.args[2], env, exact_float_consts=exact_float_consts),
-      )
+        return _eval_ir_expr_sym_fin(e.args[2], env, env_fin, exact_float_consts=exact_float_consts)
+      vt, ft = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
+      vf, ff = _eval_ir_expr_sym_fin(e.args[2], env, env_fin, exact_float_consts=exact_float_consts)
+      if isinstance(vt, (_SymInf, _SymNaN)) or isinstance(vf, (_SymInf, _SymNaN)):
+        raise _SymOverflow
+      return _make_piecewise(cond, vt, vf), _meet_fin(vt, ft, vf, ff)
     if op == "and":
-      a0 = _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
+      a0, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_FALSE:
-        return _BOOL_FALSE
-      a1 = _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
+        return _BOOL_FALSE, _FIN_UNIT
+      a1, _ = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
-        return _bool_and(b0, b1)
-      return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1))))
+        return _bool_and(b0, b1), _FIN_UNIT
+      return _Rat(_Poly.atom(_OpaqueAtom("bitand", (a0, a1)))), _FIN_FINITE
     if op == "or":
-      a0 = _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
+      a0, _ = _eval_ir_expr_sym_fin(e.args[0], env, env_fin, exact_float_consts=exact_float_consts)
       b0 = _try_as_bool_expr(a0)
       if b0 == _BOOL_TRUE:
-        return _BOOL_TRUE
-      a1 = _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
+        return _BOOL_TRUE, _FIN_UNIT
+      a1, _ = _eval_ir_expr_sym_fin(e.args[1], env, env_fin, exact_float_consts=exact_float_consts)
       b1 = _try_as_bool_expr(a1)
       if b0 is not None and b1 is not None:
-        return _bool_or(b0, b1)
-      return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1))))
-    if op in ("lt", "le", "gt", "ge", "eq", "ne") and len(e.args) == 2:
-      s0 = _const_inf_sign(e.args[0])
-      s1 = _const_inf_sign(e.args[1])
-      if s0 is not None or s1 is not None:
-        # Finite real-arithmetic algebraic equivalence (consistent with isinf -> False, isfinite -> True):
-        # verify the finite operand evaluates in canonical algebra before simplifying comparisons vs +/-inf.
-        if s0 is None:
-          _eval_ir_expr_sym(e.args[0], env, exact_float_consts=exact_float_consts)
-          lhs_ord, rhs_ord = 0, s1
-        elif s1 is None:
-          _eval_ir_expr_sym(e.args[1], env, exact_float_consts=exact_float_consts)
-          lhs_ord, rhs_ord = s0, 0
+        return _bool_or(b0, b1), _FIN_UNIT
+      return _Rat(_Poly.atom(_OpaqueAtom("bitor", (a0, a1)))), _FIN_FINITE
+    evaled = [_eval_ir_expr_sym_fin(a, env, env_fin, exact_float_consts=exact_float_consts) for a in e.args]
+    args = [v for v, _ in evaled]
+    fins = [f for _, f in evaled]
+    if op in ("lt", "le", "gt", "ge", "eq", "ne") and len(args) == 2:
+      v0, v1 = args
+      f0, f1 = fins
+      if isinstance(v0, _SymNaN) or isinstance(v1, _SymNaN):
+        return (_BOOL_TRUE if op == "ne" else _BOOL_FALSE), _FIN_UNIT
+      if isinstance(v0, _SymInf) or isinstance(v1, _SymInf):
+        if isinstance(v0, _SymInf) and isinstance(v1, _SymInf):
+          lhs_ord, rhs_ord = v0.sign, v1.sign
+        elif isinstance(v0, _SymInf):
+          if f1 < _FIN_FINITE:
+            raise _SymOverflow
+          lhs_ord, rhs_ord = v0.sign, 0
         else:
-          lhs_ord, rhs_ord = s0, s1
+          if f0 < _FIN_FINITE:
+            raise _SymOverflow
+          lhs_ord, rhs_ord = 0, v1.sign
         cmp_res = {
           "lt": lhs_ord < rhs_ord,
           "le": lhs_ord <= rhs_ord,
@@ -3082,86 +3335,278 @@ def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bo
           "eq": lhs_ord == rhs_ord,
           "ne": lhs_ord != rhs_ord,
         }[op]
-        return _BOOL_TRUE if cmp_res else _BOOL_FALSE
-    args = [_eval_ir_expr_sym(a, env, exact_float_consts=exact_float_consts) for a in e.args]
-    if op == "add":
-      return _sym_add(args[0], args[1])
-    if op == "sub":
-      return _sym_sub(args[0], args[1])
-    if op == "mul":
-      return _sym_mul(args[0], args[1])
-    if op == "div":
-      return _sym_div(args[0], args[1])
+        return (_BOOL_TRUE if cmp_res else _BOOL_FALSE), _FIN_UNIT
+      return _lift_binary(lambda x, y: _bool_cmp(op, x, y), v0, v1), _FIN_UNIT
+    if op == "isinf":
+      v0, f0 = args[0], fins[0]
+      if isinstance(v0, _SymInf):
+        return _BOOL_TRUE, _FIN_UNIT
+      if isinstance(v0, _SymNaN) or f0 >= _FIN_FINITE:
+        return _BOOL_FALSE, _FIN_UNIT
+      raise _SymOverflow
+    if op == "isfinite":
+      v0, f0 = args[0], fins[0]
+      if isinstance(v0, (_SymInf, _SymNaN)):
+        return _BOOL_FALSE, _FIN_UNIT
+      if f0 >= _FIN_FINITE:
+        return _BOOL_TRUE, _FIN_UNIT
+      raise _SymOverflow
+    if op == "isnan":
+      v0, f0 = args[0], fins[0]
+      if isinstance(v0, _SymNaN):
+        return _BOOL_TRUE, _FIN_UNIT
+      if isinstance(v0, _SymInf) or f0 >= _FIN_FINITE:
+        return _BOOL_FALSE, _FIN_UNIT
+      raise _SymOverflow
+    if any(isinstance(a, _SymNaN) for a in args):
+      raise _SymOverflow
     if op == "neg":
-      return _sym_neg(args[0])
+      if isinstance(args[0], _SymInf):
+        return _sym_inf(-args[0].sign), _FIN_UNKNOWN
+      res = _sym_neg(args[0])
+      fin = _FIN_SMALL if fins[0] >= _FIN_SMALL else (fins[0] if fins[0] >= _FIN_FINITE else _FIN_UNKNOWN)
+      return res, fin
     if op == "pos":
-      return args[0]
-    if op == "exp":
-      return _sym_exp(args[0], "e")
-    if op == "exp2":
-      return _sym_exp(args[0], "2")
-    if op == "log":
-      return _sym_log(args[0], "e")
-    if op == "log2":
-      return _sym_log(args[0], "2")
-    if op == "log1p":
-      return _sym_log1p(args[0])
+      return args[0], fins[0]
     if op == "abs":
-      return _sym_abs(args[0])
+      if isinstance(args[0], _SymInf):
+        return _POS_INF, _FIN_UNKNOWN
+      return _sym_abs(args[0]), (fins[0] if fins[0] >= _FIN_FINITE else _FIN_UNKNOWN)
     if op == "max":
-      # When comparing scalar expressions inside logaddexp-style formulas, `select(a>=b, a, b)`
-      # is already emitted by prims._logaddexp; MaxSet preserves tropical distributivity for Kadane & LSE!
-      return _sym_max(args[0], args[1])
+      v0, v1 = args
+      f0, f1 = fins
+      if v0 is _POS_INF or v1 is _POS_INF:
+        return _POS_INF, _FIN_UNKNOWN
+      if v0 is _NEG_INF:
+        return v1, f1
+      if v1 is _NEG_INF:
+        return v0, f0
+      return _sym_max(v0, v1), _meet_fin(v0, f0, v1, f1)
     if op == "min":
-      return _sym_min(args[0], args[1])
+      v0, v1 = args
+      f0, f1 = fins
+      if v0 is _NEG_INF or v1 is _NEG_INF:
+        return _NEG_INF, _FIN_UNKNOWN
+      if v0 is _POS_INF:
+        return v1, f1
+      if v1 is _POS_INF:
+        return v0, f0
+      return _sym_min(v0, v1), _meet_fin(v0, f0, v1, f1)
+    if op == "add":
+      v0, v1 = args
+      f0, f1 = fins
+      if isinstance(v0, _SymInf) and isinstance(v1, _SymInf):
+        if v0.sign == v1.sign:
+          return v0, _FIN_UNKNOWN
+        raise _SymOverflow
+      if isinstance(v0, _SymInf):
+        if f1 >= _FIN_FINITE:
+          return v0, _FIN_UNKNOWN
+        raise _SymOverflow
+      if isinstance(v1, _SymInf):
+        if f0 >= _FIN_FINITE:
+          return v1, _FIN_UNKNOWN
+        raise _SymOverflow
+      res = _sym_add(v0, v1)
+      if e.type.kind != "f":
+        fin = _FIN_FINITE
+      elif (f0 >= _FIN_FINITE and f1 >= _FIN_SMALL) or (f1 >= _FIN_FINITE and f0 >= _FIN_SMALL):
+        fin = _FIN_FINITE
+      else:
+        fin = _FIN_UNKNOWN
+      return res, fin
+    if op == "sub":
+      v0, v1 = args
+      f0, f1 = fins
+      if isinstance(v0, _SymInf) and isinstance(v1, _SymInf):
+        if v0.sign != v1.sign:
+          return v0, _FIN_UNKNOWN
+        raise _SymOverflow
+      if isinstance(v0, _SymInf):
+        if f1 >= _FIN_FINITE:
+          return v0, _FIN_UNKNOWN
+        raise _SymOverflow
+      if isinstance(v1, _SymInf):
+        if f0 >= _FIN_FINITE:
+          return _sym_inf(-v1.sign), _FIN_UNKNOWN
+        raise _SymOverflow
+      res = _sym_sub(v0, v1)
+      if e.type.kind != "f":
+        fin = _FIN_FINITE
+      elif f0 >= _FIN_FINITE and f1 >= _FIN_FINITE:
+        if _sym_equal(v0, v1):
+          fin = _FIN_UNIT
+        elif f0 >= _FIN_SMALL or f1 >= _FIN_SMALL:
+          fin = _FIN_FINITE
+        elif _is_nonpos_sym(res):
+          fin = _FIN_NONPOS
+        else:
+          fin = _FIN_UNKNOWN
+      else:
+        fin = _FIN_UNKNOWN
+      return res, fin
+    if op == "mul":
+      v0, v1 = args
+      f0, f1 = fins
+      if isinstance(v0, _SymInf) or isinstance(v1, _SymInf):
+        inf_v, other_v = (v0, v1) if isinstance(v0, _SymInf) else (v1, v0)
+        if isinstance(other_v, _Rat) and other_v.is_poly() and other_v.num.is_const():
+          cv = other_v.num.const_val()
+          if cv > 0:
+            return inf_v, _FIN_UNKNOWN
+          if cv < 0:
+            return _sym_inf(-inf_v.sign), _FIN_UNKNOWN
+        raise _SymOverflow
+      res = _sym_mul(v0, v1)
+      if e.type.kind != "f":
+        fin = _FIN_FINITE
+      elif f0 == _FIN_UNIT and f1 == _FIN_UNIT:
+        fin = _FIN_UNIT
+      elif (
+        f0 == _FIN_UNIT and isinstance(v1, _Rat) and v1.is_poly() and v1.num.is_const() and abs(v1.num.const_val()) <= 4
+      ) or (
+        f1 == _FIN_UNIT and isinstance(v0, _Rat) and v0.is_poly() and v0.num.is_const() and abs(v0.num.const_val()) <= 4
+      ):
+        fin = _FIN_SMALL
+      else:
+        fin = _FIN_UNKNOWN
+      return res, fin
+    if op == "div":
+      if isinstance(args[0], _SymInf) or isinstance(args[1], _SymInf):
+        raise _SymOverflow
+      return _sym_div(args[0], args[1]), (_FIN_FINITE if e.type.kind != "f" else _FIN_UNKNOWN)
+    if op == "exp":
+      v0, f0 = args[0], fins[0]
+      if v0 is _NEG_INF:
+        return _RAT_ZERO, _FIN_UNIT
+      if v0 is _POS_INF:
+        return _POS_INF, _FIN_UNKNOWN
+      res = _sym_exp(v0, "e")
+      fin = _FIN_UNIT if (f0 == _FIN_NONPOS or (f0 >= _FIN_FINITE and _is_nonpos_sym(v0))) else _FIN_UNKNOWN
+      return res, fin
+    if op == "exp2":
+      v0, f0 = args[0], fins[0]
+      if v0 is _NEG_INF:
+        return _RAT_ZERO, _FIN_UNIT
+      if v0 is _POS_INF:
+        return _POS_INF, _FIN_UNKNOWN
+      res = _sym_exp(v0, "2")
+      fin = _FIN_UNIT if (f0 == _FIN_NONPOS or (f0 >= _FIN_FINITE and _is_nonpos_sym(v0))) else _FIN_UNKNOWN
+      return res, fin
+    if op == "log":
+      if isinstance(args[0], _SymInf):
+        raise _SymOverflow
+      return _sym_log(args[0], "e"), _FIN_UNKNOWN
+    if op == "log2":
+      if isinstance(args[0], _SymInf):
+        raise _SymOverflow
+      return _sym_log(args[0], "2"), _FIN_UNKNOWN
+    if op == "log1p":
+      if isinstance(args[0], _SymInf):
+        raise _SymOverflow
+      return _sym_log1p(args[0]), (_FIN_UNIT if fins[0] == _FIN_UNIT else _FIN_UNKNOWN)
     if op == "pow":
       base, exp = args
+      if isinstance(base, _SymInf) or isinstance(exp, _SymInf):
+        raise _SymOverflow
       if isinstance(exp, _Rat) and exp.is_poly() and exp.num.is_const():
         ev = exp.num.const_val()
         if ev == 2:
-          return _sym_mul(base, base)
+          return _sym_mul(base, base), (_FIN_FINITE if e.type.kind != "f" else _FIN_UNKNOWN)
         if ev == 3:
-          return _sym_mul(_sym_mul(base, base), base)
+          return _sym_mul(_sym_mul(base, base), base), (_FIN_FINITE if e.type.kind != "f" else _FIN_UNKNOWN)
         if ev == 1:
-          return base
+          return base, fins[0]
         if ev == 0:
-          return _RAT_ONE
+          return _RAT_ONE, _FIN_UNIT
       raise _SymOverflow
-    if op in ("lt", "le", "gt", "ge", "eq", "ne"):
-      return _lift_binary(lambda x, y: _bool_cmp(op, x, y), args[0], args[1])
     if op in ("and", "bitand"):
       b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
       if b0 is not None and b1 is not None:
-        return _bool_and(b0, b1)
-      return _Rat(_Poly.atom(_OpaqueAtom("bitand", tuple(args))))
+        return _bool_and(b0, b1), _FIN_UNIT
+      return _Rat(_Poly.atom(_OpaqueAtom("bitand", tuple(args)))), _FIN_FINITE
     if op in ("or", "bitor"):
       b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
       if b0 is not None and b1 is not None:
-        return _bool_or(b0, b1)
-      return _Rat(_Poly.atom(_OpaqueAtom("bitor", tuple(args))))
+        return _bool_or(b0, b1), _FIN_UNIT
+      return _Rat(_Poly.atom(_OpaqueAtom("bitor", tuple(args)))), _FIN_FINITE
     if op in ("xor", "bitxor"):
       b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
       if b0 is not None and b1 is not None:
-        return _bool_xor(b0, b1)
-      return _Rat(_Poly.atom(_OpaqueAtom("bitxor", tuple(args))))
+        return _bool_xor(b0, b1), _FIN_UNIT
+      return _Rat(_Poly.atom(_OpaqueAtom("bitxor", tuple(args)))), _FIN_FINITE
     if op == "not":
       b0 = _try_as_bool_expr(args[0])
       if b0 is not None:
-        return _bool_not(b0)
+        return _bool_not(b0), _FIN_UNIT
       raise _SymOverflow
-    if op == "select":
-      cond, t, f = args
-      if isinstance(cond, _BoolExpr):
-        return _make_piecewise(cond, t, f)
-      raise _SymOverflow
-    if op in ("isinf", "isnan"):
-      # Finite real-arithmetic algebraic equivalence
-      return _BOOL_FALSE
-    if op == "isfinite":
-      return _BOOL_TRUE
     if op == "copysign":
       raise _SymOverflow
   raise _SymOverflow
+
+
+def _eval_ir_expr_sym(e: ir.Expr, env: dict[int, Any], *, exact_float_consts: bool = False) -> Any:
+  val, _ = _eval_ir_expr_sym_fin(e, env, {}, exact_float_consts=exact_float_consts)
+  return val
+
+
+def _eval_ir_block_sym_fin(
+  block: list[ir.Stmt],
+  env: dict[int, Any],
+  out_exprs: list[ir.Expr],
+  *,
+  env_fin: dict[int, int] | None = None,
+  exact_float_consts: bool = False,
+) -> tuple[list[Any], list[int]]:
+  """Symbolically evaluate a pure scalar IR block (Assign + pure If) to canonical expressions and finiteness levels."""
+  cur = dict(env)
+  cur_fin = (
+    dict(env_fin)
+    if env_fin is not None
+    else {uid: (_FIN_UNKNOWN if isinstance(v, (_SymInf, _SymNaN)) else _FIN_FINITE) for uid, v in env.items()}
+  )
+
+  def run(stmts: list[ir.Stmt], state: dict[int, Any], fstate: dict[int, int]) -> tuple[dict[int, Any], dict[int, int]]:
+    for s in stmts:
+      if isinstance(s, ir.Assign):
+        v, f = _eval_ir_expr_sym_fin(s.value, state, fstate, exact_float_consts=exact_float_consts)
+        state[s.var.uid] = v
+        fstate[s.var.uid] = f
+      elif isinstance(s, ir.If):
+        c_val, _ = _eval_ir_expr_sym_fin(s.cond, state, fstate, exact_float_consts=exact_float_consts)
+        cond = _as_bool_expr(c_val)
+        if cond == _BOOL_TRUE:
+          state, fstate = run(s.then, state, fstate)
+        elif cond == _BOOL_FALSE:
+          state, fstate = run(s.orelse, state, fstate)
+        else:
+          s_then, f_then = run(s.then, dict(state), dict(fstate))
+          s_else, f_else = run(s.orelse, dict(state), dict(fstate))
+          all_keys = set(s_then) | set(s_else)
+          merged: dict[int, Any] = {}
+          fmerged: dict[int, int] = {}
+          for k in all_keys:
+            if k in s_then and k in s_else:
+              if isinstance(s_then[k], (_SymInf, _SymNaN)) or isinstance(s_else[k], (_SymInf, _SymNaN)):
+                raise _SymOverflow
+              merged[k] = _make_piecewise(cond, s_then[k], s_else[k])
+              fmerged[k] = _meet_fin(s_then[k], f_then.get(k, _FIN_UNKNOWN), s_else[k], f_else.get(k, _FIN_UNKNOWN))
+            elif k in s_then:
+              merged[k] = s_then[k]
+              fmerged[k] = f_then.get(k, _FIN_UNKNOWN)
+            else:
+              merged[k] = s_else[k]
+              fmerged[k] = f_else.get(k, _FIN_UNKNOWN)
+          state, fstate = merged, fmerged
+      elif isinstance(s, (ir.Comment, ir.Check)):
+        continue
+      else:
+        raise _SymOverflow
+    return state, fstate
+
+  final, final_fin = run(block, cur, cur_fin)
+  outs = [_eval_ir_expr_sym_fin(e, final, final_fin, exact_float_consts=exact_float_consts) for e in out_exprs]
+  return [v for v, _ in outs], [f for _, f in outs]
 
 
 def _eval_ir_block_sym(
@@ -3172,39 +3617,8 @@ def _eval_ir_block_sym(
   exact_float_consts: bool = False,
 ) -> list[Any]:
   """Symbolically evaluate a pure scalar IR block (Assign + pure If) to canonical expressions."""
-  cur = dict(env)
-
-  def run(stmts: list[ir.Stmt], state: dict[int, Any]) -> dict[int, Any]:
-    for s in stmts:
-      if isinstance(s, ir.Assign):
-        state[s.var.uid] = _eval_ir_expr_sym(s.value, state, exact_float_consts=exact_float_consts)
-      elif isinstance(s, ir.If):
-        cond = _as_bool_expr(_eval_ir_expr_sym(s.cond, state, exact_float_consts=exact_float_consts))
-        if cond == _BOOL_TRUE:
-          state = run(s.then, state)
-        elif cond == _BOOL_FALSE:
-          state = run(s.orelse, state)
-        else:
-          s_then = run(s.then, dict(state))
-          s_else = run(s.orelse, dict(state))
-          all_keys = set(s_then) | set(s_else)
-          merged: dict[int, Any] = {}
-          for k in all_keys:
-            if k in s_then and k in s_else:
-              merged[k] = _make_piecewise(cond, s_then[k], s_else[k])
-            elif k in s_then:
-              merged[k] = s_then[k]
-            else:
-              merged[k] = s_else[k]
-          state = merged
-      elif isinstance(s, (ir.Comment, ir.Check)):
-        continue
-      else:
-        raise _SymOverflow
-    return state
-
-  final = run(block, cur)
-  return [_eval_ir_expr_sym(e, final, exact_float_consts=exact_float_consts) for e in out_exprs]
+  vals, _ = _eval_ir_block_sym_fin(block, env, out_exprs, exact_float_consts=exact_float_consts)
+  return vals
 
 
 # ---------------------------------------------------------------------------
@@ -6268,15 +6682,29 @@ def _analyze_combiner_ir_uncached(
         for i, v in enumerate(g_left)
       ]
 
-      def _eval_sym(xs: list[Any], ys: list[Any]) -> list[Any]:
+      def _eval_sym_fin(
+        xs: list[Any],
+        ys: list[Any],
+        fx: list[int] | None = None,
+        fy: list[int] | None = None,
+      ) -> tuple[list[Any], list[int]]:
         env = {v.uid: val for v, val in zip(g_left, xs, strict=True)}
         env.update({v.uid: val for v, val in zip(g_right, ys, strict=True)})
-        return _eval_ir_block_sym(g_block, env, g_outs)
+        efin: dict[int, int] = {}
+        for i, v in enumerate(g_left):
+          efin[v.uid] = (
+            fx[i] if fx is not None else (_FIN_UNKNOWN if isinstance(xs[i], (_SymInf, _SymNaN)) else _FIN_FINITE)
+          )
+        for i, v in enumerate(g_right):
+          efin[v.uid] = (
+            fy[i] if fy is not None else (_FIN_UNKNOWN if isinstance(ys[i], (_SymInf, _SymNaN)) else _FIN_FINITE)
+          )
+        return _eval_ir_block_sym_fin(g_block, env, g_outs, env_fin=efin)
 
-      ab = _eval_sym(sym_a, sym_b)
-      bc = _eval_sym(sym_b, sym_c)
-      lhs = _eval_sym(ab, sym_c)
-      rhs = _eval_sym(sym_a, bc)
+      ab, ab_fin = _eval_sym_fin(sym_a, sym_b)
+      bc, bc_fin = _eval_sym_fin(sym_b, sym_c)
+      lhs, _ = _eval_sym_fin(ab, sym_c, fx=ab_fin)
+      rhs, _ = _eval_sym_fin(sym_a, bc, fy=bc_fin)
 
       # Only use caller-proven positive/nonneg field domain facts — never infer positivity from guards!
       pos_vars_abc = frozenset(f"{p}_{i}" for i in g_pos for p in ("a", "b", "c"))
@@ -6302,10 +6730,10 @@ def _analyze_combiner_ir_uncached(
                 sb[fi] = _RAT_ZERO
               else:
                 sc[fi] = _RAT_ZERO
-          ab_w = _eval_sym(sa, sb)
-          bc_w = _eval_sym(sb, sc)
-          lhs_w = _eval_sym(ab_w, sc)
-          rhs_w = _eval_sym(sa, bc_w)
+          ab_w, ab_w_fin = _eval_sym_fin(sa, sb)
+          bc_w, bc_w_fin = _eval_sym_fin(sb, sc)
+          lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin)
+          rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin)
           ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=frozenset(pos_w))
           if not ok_w:
             all_ok = False
@@ -6314,6 +6742,40 @@ def _analyze_combiner_ir_uncached(
         if all_ok:
           assoc = True
           used_nz = any_nz
+
+      # When the combiner explicitly tests a float field against +/-inf or isinf/isfinite,
+      # also verify associativity across all extended-real sentinel worlds (e.g. online_lse -inf).
+      inf_fields = _collect_inf_sentinel_fields(g_block, g_left, g_right, g_outs)
+      if assoc and inf_fields:
+        inf_slots = [
+          (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b", "c")
+        ]
+        total_inf_worlds = math.prod(len(opts) for _, _, opts in inf_slots)
+        if total_inf_worlds > 64:
+          assoc = False
+        else:
+          for combo in itertools.product(*(opts for _, _, opts in inf_slots)):
+            if all(opt is None for opt in combo):
+              continue
+            sa, sb, sc = list(sym_a), list(sym_b), list(sym_c)
+            for (p_name, fi, _), opt in zip(inf_slots, combo, strict=True):
+              if opt is not None:
+                sv = _sym_sentinel(opt)
+                if p_name == "a":
+                  sa[fi] = sv
+                elif p_name == "b":
+                  sb[fi] = sv
+                else:
+                  sc[fi] = sv
+            ab_w, ab_w_fin = _eval_sym_fin(sa, sb)
+            bc_w, bc_w_fin = _eval_sym_fin(sb, sc)
+            lhs_w, _ = _eval_sym_fin(ab_w, sc, fx=ab_w_fin)
+            rhs_w, _ = _eval_sym_fin(sa, bc_w, fy=bc_w_fin)
+            ok_w, nz_w = _sym_equiv_all_worlds(lhs_w, rhs_w, positive_vars=pos_vars_abc)
+            if not ok_w:
+              assoc = False
+              break
+            used_nz = used_nz or nz_w
 
       if not assoc:
         laws.append(
@@ -6334,7 +6796,7 @@ def _analyze_combiner_ir_uncached(
 
       comm = False
       if maybe_comm:
-        ba = _eval_sym(sym_b, sym_a)
+        ba, _ = _eval_sym_fin(sym_b, sym_a)
         pos_vars_ab = frozenset(f"{p}_{i}" for i in g_pos for p in ("a", "b"))
         comm, _ = _sym_equiv_all_worlds(ab, ba, positive_vars=pos_vars_ab)
         if not comm and g_nn and len(g_nn) <= 2:
@@ -6352,15 +6814,41 @@ def _analyze_combiner_ir_uncached(
                 sa[fi] = _RAT_ZERO
               else:
                 sb[fi] = _RAT_ZERO
-            ok_w, _ = _sym_equiv_all_worlds(_eval_sym(sa, sb), _eval_sym(sb, sa), positive_vars=frozenset(pos_w))
+            ok_w, _ = _sym_equiv_all_worlds(
+              _eval_sym_fin(sa, sb)[0], _eval_sym_fin(sb, sa)[0], positive_vars=frozenset(pos_w)
+            )
             if not ok_w:
               all_ok_c = False
               break
           comm = all_ok_c
+        if comm and inf_fields:
+          inf_slots_ab = [
+            (p, fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items()) for p in ("a", "b")
+          ]
+          if math.prod(len(opts) for _, _, opts in inf_slots_ab) > 32:
+            comm = False
+          else:
+            for combo in itertools.product(*(opts for _, _, opts in inf_slots_ab)):
+              if all(opt is None for opt in combo):
+                continue
+              sa, sb = list(sym_a), list(sym_b)
+              for (p_name, fi, _), opt in zip(inf_slots_ab, combo, strict=True):
+                if opt is not None:
+                  sv = _sym_sentinel(opt)
+                  if p_name == "a":
+                    sa[fi] = sv
+                  else:
+                    sb[fi] = sv
+              ok_w, _ = _sym_equiv_all_worlds(
+                _eval_sym_fin(sa, sb)[0], _eval_sym_fin(sb, sa)[0], positive_vars=pos_vars_ab
+              )
+              if not ok_w:
+                comm = False
+                break
 
       idem = False
       if maybe_idem:
-        aa = _eval_sym(sym_a, sym_a)
+        aa, _ = _eval_sym_fin(sym_a, sym_a)
         pos_vars_a = frozenset(f"a_{i}" for i in g_pos)
         idem, _ = _sym_equiv_all_worlds(aa, sym_a, positive_vars=pos_vars_a)
         if not idem and g_nn and len(g_nn) <= 2:
@@ -6374,11 +6862,27 @@ def _analyze_combiner_ir_uncached(
                 pos_w.add(f"a_{fi}")
               else:
                 sa[fi] = _RAT_ZERO
-            ok_w, _ = _sym_equiv_all_worlds(_eval_sym(sa, sa), sa, positive_vars=frozenset(pos_w))
+            ok_w, _ = _sym_equiv_all_worlds(_eval_sym_fin(sa, sa)[0], sa, positive_vars=frozenset(pos_w))
             if not ok_w:
               all_ok_i = False
               break
           idem = all_ok_i
+        if idem and inf_fields:
+          inf_slots_a = [(fi, (None, *sorted(signs))) for fi, signs in sorted(inf_fields.items())]
+          if math.prod(len(opts) for _, opts in inf_slots_a) > 16:
+            idem = False
+          else:
+            for combo in itertools.product(*(opts for _, opts in inf_slots_a)):
+              if all(opt is None for opt in combo):
+                continue
+              sa = list(sym_a)
+              for (fi, _), opt in zip(inf_slots_a, combo, strict=True):
+                if opt is not None:
+                  sa[fi] = _sym_sentinel(opt)
+              ok_w, _ = _sym_equiv_all_worlds(_eval_sym_fin(sa, sa)[0], sa, positive_vars=pos_vars_a)
+              if not ok_w:
+                idem = False
+                break
 
       kind, ctrl, pay, can_op, ex, stab = _classify_group_kind(g_paths, g_left, g_deps, ab, comm, g_block, g_outs)
       if used_nz and not stab.division_guarded:
