@@ -3867,6 +3867,18 @@ def _build_general_direct_attn_tile(
   )
 
 
+def _is_lse_nan_fix_assign(st: Stmt, m_uids: set[int], s_uids: set[int]) -> bool:
+  """Recognize the ``nan_fix`` select ``s_var = select(isinf(m) or (m != m), nan, s_raw)`` emitted by online LSE."""
+  if not isinstance(st, Assign) or not isinstance(st.value, Prim) or st.value.op != "select" or len(st.value.args) != 3:
+    return False
+  cond, t_br, f_br = st.value.args
+  if not (isinstance(f_br, Var) and f_br.uid in s_uids):
+    return False
+  if not (isinstance(t_br, Const) and isinstance(t_br.value, float) and t_br.value != t_br.value):
+    return False
+  return _expr_uses_uids(cond, m_uids)
+
+
 def _match_single_map_lse(
   s: Stmt,
   in_buf: Var,
@@ -3877,8 +3889,9 @@ def _match_single_map_lse(
   *,
   fast_math: bool = False,
 ) -> tuple[Var, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
-  """Match a single vertically-fused ``IndexMap(*batch, M)`` doing:
-  ``m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)``."""
+  """Match a single vertically-fused ``IndexMap(*batch, M)`` doing either:
+  * 2-pass: ``m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)``, OR
+  * 1-pass: ``(m, l) = reduce_j(online_lse, (S[b.., i, j], [w])); out[b.., i] = m + log(l)``."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -3895,18 +3908,94 @@ def _match_single_map_lse(
   body = _unwrap_nonempty_if(s.body, n_dim, facts)
   reds = [i for i, t in enumerate(body) if isinstance(t, IndexReduce)]
   stores = [t for t in body if isinstance(t, Store)]
-  if (
-    len(reds) != 2
-    or len(stores) != 1
-    or any(not isinstance(t, (Assign, IndexReduce, Store, Check, ir.Comment)) for t in body)
-  ):
+  if len(stores) != 1 or any(not isinstance(t, (Assign, IndexReduce, Store, Check, ir.Comment)) for t in body):
+    return None
+  st = stores[0]
+  if st.atomic is not None:
+    return None
+
+  # --- 1-pass online_lse form ---
+  if len(reds) == 1:
+    r1 = body[reds[0]]
+    assert isinstance(r1, IndexReduce)
+    if len(r1.shape) != 1 or not facts.same_expr(r1.shape[0], n_dim) or len(r1.folds) != 1 or r1.where is not None:
+      return None
+    f1 = r1.folds[0]
+    from ..ssa.autodiff import _is_online_lse_fold
+
+    if not _is_online_lse_fold(f1):
+      return None
+    carry = f1.carries[0]
+    f_facts = facts.fork()
+    vals: dict[int, Expr] = {}
+    for t in body[: reds[0]] + r1.body:
+      f_facts.record_stmt(t)
+      if isinstance(t, Assign):
+        vals[t.var.uid] = t.value
+    expected_r1 = row_major_index((*row_idx, r1.index[0]), (*batch_shape, m_dim, n_dim))
+    row_flat = row_major_index(row_idx, (*batch_shape, m_dim))
+    v1 = _resolve_local(f1.value, vals)
+    if not (isinstance(v1, Load) and v1.buf is in_buf and f_facts.same_expr(v1.index, expected_r1)):
+      return None
+    w_raw = _resolve_local(carry.value, vals)
+    if isinstance(w_raw, Const) and float(w_raw.value) == 1.0:
+      w_expr: Expr | None = None
+    elif (
+      is_pure_expr(w_raw) and not _expr_uses_uids(w_raw, {in_buf.uid}) and _is_weight_overflow_safe(w_raw, fast_math)
+    ):
+      w_expr = w_raw
+    else:
+      return None
+    m_uids: set[int] = {f1.result.uid}
+    s_uids: set[int] = {carry.result.uid}
+    after_vals = dict(vals)
+    for t in body[reds[0] + 1 :]:
+      f_facts.record_stmt(t)
+      if isinstance(t, Assign):
+        if isinstance(t.value, Var) and t.value.uid in m_uids:
+          m_uids.add(t.var.uid)
+        elif (isinstance(t.value, Var) and t.value.uid in s_uids) or _is_lse_nan_fix_assign(t, m_uids, s_uids):
+          s_uids.add(t.var.uid)
+        else:
+          after_vals[t.var.uid] = t.value
+    if not f_facts.same_expr(st.index, row_flat):
+      return None
+    ov = _resolve_local(st.value, after_vals)
+    if not (isinstance(ov, Prim) and ov.op == "add" and len(ov.args) == 2):
+      return None
+    oa, ob = ov.args
+    is_lse = (
+      isinstance(oa, Var)
+      and oa.uid in m_uids
+      and isinstance(ob, Prim)
+      and ob.op == "log"
+      and len(ob.args) == 1
+      and isinstance(ob.args[0], Var)
+      and ob.args[0].uid in s_uids
+    ) or (
+      isinstance(ob, Var)
+      and ob.uid in m_uids
+      and isinstance(oa, Prim)
+      and oa.op == "log"
+      and len(oa.args) == 1
+      and isinstance(oa.args[0], Var)
+      and oa.args[0].uid in s_uids
+    )
+    if not is_lse:
+      return None
+    w_prefix: list[Stmt] = []
+    if w_expr is not None:
+      for t in body[: reds[0]] + r1.body:
+        if isinstance(t, Assign) and not _expr_uses_uids(t.value, {in_buf.uid, f1.result.uid}):
+          w_prefix.append(t)
+    return st.buf, w_prefix, w_expr, row_idx, r1.index[0]
+
+  if len(reds) != 2:
     return None
   r1, r2 = body[reds[0]], body[reds[1]]
-  st = stores[0]
   assert isinstance(r1, IndexReduce) and isinstance(r2, IndexReduce)
   if (
-    st.atomic is not None
-    or len(r1.shape) != 1
+    len(r1.shape) != 1
     or len(r2.shape) != 1
     or not facts.same_expr(r1.shape[0], n_dim)
     or not facts.same_expr(r2.shape[0], n_dim)
@@ -7637,10 +7726,148 @@ def _try_split_lse_from_consumer(
       return alloc_st, split_map, new_consumer
     return None
 
-  # --- Form B: Both r_max and r_sum inside mixed consumer ---
-  if len(reds) < 2:
-    return None
+  # --- Form B/C: Already-fused single-pass online_lse or 2-pass (r_max, r_sum) inside mixed consumer ---
   if _match_single_map_lse(consumer, score_buf, batch_shape, m_dim, n_dim, facts, fast_math=fast_math) is not None:
+    return None
+
+  # Form C: Single 1-pass online_lse IndexReduce inside mixed consumer (e.g. lse + reg after fuse_two_pass_monoid)
+  from ..ssa.autodiff import _is_online_lse_fold
+
+  for r_idx in reds:
+    r_lse = body[r_idx]
+    assert isinstance(r_lse, IndexReduce)
+    if (
+      len(r_lse.shape) != 1
+      or not facts.same_expr(r_lse.shape[0], n_dim)
+      or r_lse.where is not None
+      or r_lse.pre
+      or r_lse.scope.owned
+      or len(r_lse.folds) != 1
+      or _stmts_have_check_or_effect(r_lse.body)
+    ):
+      continue
+    fl = r_lse.folds[0]
+    if not _is_online_lse_fold(fl):
+      continue
+    if fl.empty is not None and any(isinstance(x, Check) for x in ir.walk_stmts(body[:r_idx])):
+      continue
+    carry = fl.carries[0]
+    rl_vals = dict(vals)
+    for t in r_lse.body:
+      f_body.record_stmt(t)
+      if isinstance(t, Assign):
+        rl_vals[t.var.uid] = t.value
+    exp_rl = row_major_index((*row_idx, r_lse.index[0]), (*row_shape, n_dim))
+    vl = _resolve_local(fl.value, rl_vals)
+    if not (isinstance(vl, Load) and vl.buf is score_buf and f_body.same_expr(vl.index, exp_rl)):
+      continue
+    w_raw = _resolve_local(carry.value, rl_vals)
+    if not (
+      (isinstance(w_raw, Const) and float(w_raw.value) == 1.0)
+      or (
+        is_pure_expr(w_raw)
+        and not _expr_uses_uids(w_raw, {score_buf.uid})
+        and _is_weight_overflow_safe(w_raw, fast_math)
+      )
+    ):
+      continue
+    m_res = fl.result
+    s_raw = carry.result
+    m_aliases: set[int] = {m_res.uid}
+    s_aliases: set[int] = {s_raw.uid}
+    aux_idxs: set[int] = set()
+    s_fix_idxs: list[int] = []
+    s_final = s_raw
+    for i in range(r_idx + 1, len(body)):
+      st_i = body[i]
+      if isinstance(st_i, Assign):
+        if isinstance(st_i.value, Var) and st_i.value.uid in m_aliases:
+          m_aliases.add(st_i.var.uid)
+          aux_idxs.add(i)
+        elif (isinstance(st_i.value, Var) and st_i.value.uid in s_aliases) or _is_lse_nan_fix_assign(
+          st_i, m_aliases, s_aliases
+        ):
+          s_aliases.add(st_i.var.uid)
+          aux_idxs.add(i)
+          s_fix_idxs.append(i)
+          s_final = st_i.var
+    lse_reads = _buf_read_counts([r_lse], {score_buf.uid})[score_buf.uid]
+    rem_idxs = [i for i in range(len(body)) if i != r_idx and i not in aux_idxs]
+    rem_body = [body[i] for i in rem_idxs]
+    if _buf_read_counts(rem_body, {score_buf.uid})[score_buf.uid] != 0:
+      continue
+    if binfo.readers.get(score_buf.uid, 0) != lse_reads:
+      continue
+    deps_l = _collect_pure_local_deps(body, r_idx, [r_lse], set())
+    if deps_l is None:
+      continue
+    ext_indices = sorted(set(deps_l) | {r_idx} | set(s_fix_idxs))
+    extracted = [body[i] for i in ext_indices]
+    ext_reads, _ = buffer_accesses(extracted)
+    if binfo.may_alias(ext_reads, consumer_writes):
+      continue
+
+    res_elt = s_final.type
+    lse_buf = Var("lse_split", BufType(res_elt))
+
+    def _rew_lse_c(e: Expr) -> Expr | None:
+      if isinstance(e, Prim) and e.op == "add" and len(e.args) == 2:
+        ea, eb = e.args
+        if (
+          isinstance(ea, Var)
+          and ea.uid in m_aliases
+          and isinstance(eb, Prim)
+          and eb.op == "log"
+          and len(eb.args) == 1
+          and isinstance(eb.args[0], Var)
+          and eb.args[0].uid in s_aliases
+        ) or (
+          isinstance(eb, Var)
+          and eb.uid in m_aliases
+          and isinstance(ea, Prim)
+          and ea.op == "log"
+          and len(ea.args) == 1
+          and isinstance(ea.args[0], Var)
+          and ea.args[0].uid in s_aliases
+        ):
+          return Load(lse_buf, row_flat)
+      return None
+
+    rw_lse_c = _InPlaceExprRewriter(rem_body, _rew_lse_c)
+    rem_lse_c = [rw_lse_c.stmt(t) for t in rem_body]
+    if _stmts_use_uids(rem_lse_c, m_aliases | s_aliases):
+      continue
+
+    split_scope = Scope("loop")
+    new_row_idx = tuple(Var(v.name.rsplit("_", 1)[0], v.type) for v in row_idx)
+    sub_map: dict[int, Expr] = {a.uid: b for a, b in zip(row_idx, new_row_idx)}
+    if len(consumer.index) == len(row_idx) + 1:
+      sub_map[consumer.index[-1].uid] = ZERO
+    cl = Cloner(sub_map, home=split_scope)
+    cloned_ext = cl.block(extracted)
+    cloned_m = cl.expr(m_res)
+    cloned_s = cl.expr(s_final)
+    new_row_flat = row_major_index(new_row_idx, row_shape)
+
+    owner.owned.append(lse_buf)
+    alloc_st = ir.Alloc(lse_buf, iprod(row_shape), zero=False)
+    split_map = IndexMap(
+      row_shape,
+      new_row_idx,
+      [
+        *cloned_ext,
+        Store(lse_buf, new_row_flat, Prim("add", (cloned_m, Prim("log", (cloned_s,), res_elt)), res_elt)),
+        ReleaseScope(split_scope),
+      ],
+      split_scope,
+      False,
+      consumer.parallel,
+      consumer.loc,
+    )
+    new_consumer = replace(consumer, body=[*rem_lse_c, ReleaseScope(consumer.scope)])
+    return alloc_st, split_map, new_consumer
+
+  if len(reds) < 2:
     return None
 
   for pos1_i, r1_idx in enumerate(reds):

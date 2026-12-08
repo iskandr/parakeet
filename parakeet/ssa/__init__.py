@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+from .analysis import (
+  clone_ssa_block,
+  clone_ssa_stmt,
+  collect_external_tensor_reads,
+  collect_ssa_defs,
+  count_ssa_uses,
+  is_expanding_map,
+  ssa_block_cost,
+  ssa_expr_cost,
+  ssa_map_cost,
+  ssa_map_is_pure,
+)
 from .autodiff import make_online_lse_fold, select_rematerializable_maps, ssa_hvp, ssa_jvp, ssa_vjp
 from .bufferize import bufferize_ssa_to_ir
 from .frontend_ad import ADStats, ad_stats, get_ad_stats, reset_ad_stats
@@ -53,7 +65,7 @@ from .ir import (
   walk_ssa_stmts,
 )
 from .lift import lift_ir_to_ssa
-from .simplify import ssa_algebraic_simplify
+from .simplify import ssa_algebraic_simplify, ssa_rematerialize_expanding_maps
 from .verify import verify_ssa
 
 __all__ = [
@@ -95,18 +107,29 @@ __all__ = [
   "While",
   "bufferize_ssa_to_ir",
   "classify_fold_laws",
+  "clone_ssa_block",
+  "clone_ssa_stmt",
+  "collect_external_tensor_reads",
+  "collect_ssa_defs",
+  "count_ssa_uses",
   "fmt_ssa_block",
   "fmt_ssa_expr",
   "fmt_ssa_function",
   "get_ad_stats",
+  "is_expanding_map",
   "lift_ir_to_ssa",
   "make_online_lse_fold",
   "reset_ad_stats",
   "select_rematerializable_maps",
   "ssa_algebraic_simplify",
+  "ssa_block_cost",
   "ssa_expr_children",
+  "ssa_expr_cost",
   "ssa_hvp",
   "ssa_jvp",
+  "ssa_map_cost",
+  "ssa_map_is_pure",
+  "ssa_rematerialize_expanding_maps",
   "ssa_stmt_defs",
   "ssa_stmt_reads",
   "ssa_sub_blocks",

@@ -580,19 +580,22 @@ def fuse_vertical_pair(
         )
       )
       allow_noncontraction_reduce = False
-      if (
-        nested_buf_read
-        and not allow_partial
-        and readers.get(buf.uid, 0) == consumer_reads == 1
-        and not (options.tiling and any(isinstance(t, IndexReduce) for t in ir.walk_stmts(prefix)))
-      ):
-        sr = _split_single_reduce_map(consumer)
-        if sr is not None:
-          _, c_red, _ = sr
-          if not _looks_like_contraction(consumer, c_red) and facts.same_expr(
-            ops.iprod(producer.shape), ops.iprod((*consumer.shape, *c_red.shape))
-          ):
-            allow_noncontraction_reduce = True
+      if nested_buf_read and not (options.tiling and any(isinstance(t, IndexReduce) for t in ir.walk_stmts(prefix))):
+        single_reader_ok = (not allow_partial) and readers.get(buf.uid, 0) == consumer_reads == 1
+        cheap_partial_ok = (
+          allow_partial
+          and consumer_reads == 1
+          and not any(isinstance(t, (ir.Check, *ir.OPERATORS, ir.ForRange, ir.While)) for t in ir.walk_stmts(prefix))
+          and op_cost(prefix) + expr_cost(value) <= CHEAP_FUSE_COST
+        )
+        if single_reader_ok or cheap_partial_ok:
+          sr = _split_single_reduce_map(consumer)
+          if sr is not None:
+            _, c_red, _ = sr
+            if not _looks_like_contraction(consumer, c_red) and facts.same_expr(
+              ops.iprod(producer.shape), ops.iprod((*consumer.shape, *c_red.shape))
+            ):
+              allow_noncontraction_reduce = True
       if (
         (not nested_buf_read or allow_noncontraction_reduce)
         and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(prefix))
@@ -1787,25 +1790,67 @@ def _resolve_local_expr(e: Expr, local_assigns: dict[int, Expr], budget: int = 1
   return e
 
 
-def _alpha_expr_key(e: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> object:
+def _alpha_expr_key(
+  e: Expr,
+  idx_slots: dict[int, object],
+  facts: IndexFacts,
+  red_keys: dict[int, object] | None = None,
+) -> object:
   """Alpha-invariant key for comparing two reduction bodies' value expressions."""
   if isinstance(e, Var):
     if e.uid in idx_slots:
       return ("idx", idx_slots[e.uid], e.type)
+    if red_keys is not None and e.uid in red_keys:
+      return red_keys[e.uid]
     if not isinstance(e.type, ir.BufType) and e.type.kind in "iu":
       return ("iv", facts.expr_key(e))
     return ("v", e.uid)
   if isinstance(e, Const):
     return ("c", e.value, e.type)
   if isinstance(e, ir.Load):
-    return ("ld", e.buf.uid, _alpha_expr_key(e.index, idx_slots, facts))
+    return ("ld", e.buf.uid, _alpha_expr_key(e.index, idx_slots, facts, red_keys))
   if isinstance(e, ir.Prim):
-    return ("p", e.op, e.type, tuple(_alpha_expr_key(a, idx_slots, facts) for a in e.args))
+    return ("p", e.op, e.type, tuple(_alpha_expr_key(a, idx_slots, facts, red_keys) for a in e.args))
   if isinstance(e, ir.Cast):
-    return ("t", e.type, _alpha_expr_key(e.arg, idx_slots, facts))
+    return ("t", e.type, _alpha_expr_key(e.arg, idx_slots, facts, red_keys))
   if isinstance(e, ir.RtCall):
-    return ("rt", e.name, e.pure, e.type, tuple(_alpha_expr_key(a, idx_slots, facts) for a in e.args))
+    return ("rt", e.name, e.pure, e.type, tuple(_alpha_expr_key(a, idx_slots, facts, red_keys) for a in e.args))
   return ("?", id(e))
+
+
+def _collect_inner_reduce_keys(
+  body: list[ir.Stmt],
+  idx_slots: dict[int, object],
+  facts: IndexFacts,
+  depth: int = 0,
+) -> dict[int, object]:
+  """Build alpha-invariant keys for pure nested single-fold ``IndexReduce`` results in ``body``."""
+  keys: dict[int, object] = {}
+  for st in body:
+    if (
+      isinstance(st, IndexReduce)
+      and st.where is None
+      and len(st.folds) == 1
+      and not st.folds[0].combine
+      and not st.folds[0].carries
+      and not has_effects(st.body)
+      and not st.scope.owned
+    ):
+      f = st.folds[0]
+      inner_slots: dict[int, object] = {**idx_slots, **{v.uid: ("inner", depth, k) for k, v in enumerate(st.index)}}
+      inner_keys = {**keys, **_collect_inner_reduce_keys(st.body, inner_slots, facts, depth + 1)}
+      r_locals = {sub.var.uid: sub.value for sub in st.body if isinstance(sub, Assign)}
+      r_val = _resolve_local_expr(f.value, r_locals)
+      init_k = None if f.init is None else _alpha_expr_key(f.init, idx_slots, facts, keys)
+      keys[f.result.uid] = (
+        "inner_red",
+        tuple(facts.expr_key(d) for d in st.shape),
+        f.op,
+        f.result.type,
+        init_k,
+        _alpha_expr_key(r_val, inner_slots, facts, inner_keys),
+      )
+  return keys
 
 
 def _expr_uses_uid(e: Expr, uid: int) -> bool:
@@ -2056,10 +2101,23 @@ def fuse_two_pass_monoid(
   b_locals = {st.var.uid: st.value for st in b.body if isinstance(st, Assign)}
   between_locals = {st.var.uid: st.value for st in between if isinstance(st, Assign)}
   b_all_locals = {**between_locals, **b_locals}
+  between_pure_scalar = all(
+    isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and pure(st.value) for st in between
+  )
+  between_uids = set(between_locals)
   v1 = _resolve_local_expr(f1.value, a_locals)
   v2 = _resolve_local_expr(f2.value, b_locals)
-  idx_a = {v.uid: k for k, v in enumerate(a.index)}
-  idx_b = {v.uid: k for k, v in enumerate(b.index)}
+  v2_all = _resolve_local_expr(f2.value, b_all_locals) if between else v2
+  idx_a: dict[int, object] = {v.uid: k for k, v in enumerate(a.index)}
+  idx_b: dict[int, object] = {v.uid: k for k, v in enumerate(b.index)}
+  a_red_keys = _collect_inner_reduce_keys(a.body, idx_a, facts)
+  b_red_keys = _collect_inner_reduce_keys(b.body, idx_b, facts)
+  b_red_uids = set(b_red_keys)
+
+  def _expr_uses_any(expr: Expr | None, uids: set[int]) -> bool:
+    if expr is None or not uids:
+      return False
+    return any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(expr))
 
   def _clone_weight(w_expr: Expr | None) -> tuple[list[ir.Stmt], Expr]:
     if w_expr is None:
@@ -2069,10 +2127,11 @@ def fuse_two_pass_monoid(
     return [Assign(wv, ops.cast(cl.expr(w_expr), t))], wv
 
   # --- Case 1: Exponential rescaled monoid (online LSE, weighted LSE, softmin) ---
-  if not between and f1.op in ("max", "min") and f1.init is None:
-    w_expr, core = _match_weighted_factor(v2, f1.result.uid)
+  if between_pure_scalar and f1.op in ("max", "min") and f1.init is None:
+    w_expr, core = _match_weighted_factor(v2_all, f1.result.uid)
     if (
       _is_weight_overflow_safe(w_expr, fast_math)
+      and not _expr_uses_any(w_expr, between_uids | b_red_uids)
       and isinstance(core, ir.Prim)
       and core.op == "exp"
       and len(core.args) == 1
@@ -2082,7 +2141,11 @@ def fuse_two_pass_monoid(
         lhs_s, rhs_s = sub_e.args
         is_max = f1.op == "max"
         x2 = lhs_s if (is_max and rhs_s is f1.result) else (rhs_s if (not is_max and lhs_s is f1.result) else None)
-        if x2 is not None and _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(x2, idx_b, facts):
+        if (
+          x2 is not None
+          and not _expr_uses_any(x2, between_uids)
+          and _alpha_expr_key(v1, idx_a, facts, a_red_keys) == _alpha_expr_key(x2, idx_b, facts, b_red_keys)
+        ):
           ma, mb = Var("ma", t), Var("mb", t)
           sa, sb = Var("sa", t), Var("sb", t)
           mnew = Var("mnew", t)
@@ -2171,20 +2234,26 @@ def fuse_two_pass_monoid(
             ]
 
   # --- Case 2: Rescaled Lp-norm: m = max(|x|) + s = sum([w *] (|x| / m) ** p) ---
-  if not between and f1.op == "max" and f1.init is None:
-    w_expr, core = _match_weighted_factor(v2, f1.result.uid)
-    lp_hit = _match_power_of_ratio(core, f1.result.uid) if _is_weight_overflow_safe(w_expr, fast_math) else None
+  if between_pure_scalar and f1.op == "max" and f1.init is None:
+    w_expr, core = _match_weighted_factor(v2_all, f1.result.uid)
+    lp_hit = (
+      _match_power_of_ratio(core, f1.result.uid)
+      if _is_weight_overflow_safe(w_expr, fast_math) and not _expr_uses_any(w_expr, between_uids | b_red_uids)
+      else None
+    )
     if lp_hit is not None:
       y2, p_val, is_even = lp_hit
       assert isinstance(p_val, float)
-      if p_val < 1.0 and not fast_math:
+      if (p_val < 1.0 and not fast_math) or _expr_uses_any(y2, between_uids):
         lp_hit = None
     if lp_hit is not None:
       y2, p_val, is_even = lp_hit
       assert isinstance(p_val, float)
-      v1_matches = _alpha_expr_key(v1, idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
+      v1_matches = _alpha_expr_key(v1, idx_a, facts, a_red_keys) == _alpha_expr_key(y2, idx_b, facts, b_red_keys)
       if not v1_matches and is_even and isinstance(v1, ir.Prim) and v1.op == "abs" and len(v1.args) == 1:
-        v1_matches = _alpha_expr_key(v1.args[0], idx_a, facts) == _alpha_expr_key(y2, idx_b, facts)
+        v1_matches = _alpha_expr_key(v1.args[0], idx_a, facts, a_red_keys) == _alpha_expr_key(
+          y2, idx_b, facts, b_red_keys
+        )
       if v1_matches and _is_provably_nonneg(v1, idx_a, facts):
         ma, mb = Var("ma", t), Var("mb", t)
         sa, sb = Var("sa", t), Var("sb", t)

@@ -260,6 +260,21 @@ def _wavefront_3d_seq(a, b, c, bias):
   return par.wavefront(step, (a.shape[0], b.shape[0], c.shape[0]), bias, offsets=((1, 0, 0), (0, 1, 0), (0, 0, 1)))
 
 
+def _l1_rowmin_colmax(x, y):
+  d1 = np.sum(np.abs(x[:, None, :] - y[None, :, :]), axis=-1)
+  return np.min(d1, axis=1), np.max(d1, axis=0)
+
+
+def _nonlinear_pairwise_rowsum_colmax(x, y):
+  s = np.sin(np.sum(np.tanh(x[:, None, :] - y[None, :, :]), axis=-1))
+  return np.sum(s, axis=1), np.max(s, axis=0)
+
+
+def _nonlinear_outer_rowmin_colmax(a, b):
+  w = np.sin(a[:, None] - b[None, :])
+  return np.min(w, axis=1), np.max(w, axis=0)
+
+
 # ---------------------------------------------------------------------------
 # 1. Static peak-temp bounds on large-shape workloads (zero giant allocs!)
 # ---------------------------------------------------------------------------
@@ -362,15 +377,22 @@ def test_peak_temps_softmax_2d_cpu():
   assert _peak_temps_mib(_softmax_2d, x, backend="c") <= 270.0
 
 
-@pytest.mark.xfail(
-  strict=False,
-  reason="#266 / Wave 6C: multi-use cost matrix C reused across Sinkhorn row+col passes awaits general SSA rematerialization policy",
-)
 def test_peak_temps_sinkhorn_2iter_reused_cost_matrix():
-  """Sinkhorn 2-iter reusing C across row/col LSE passes should rematerialize C (< 16 MiB temps)."""
+  """Sinkhorn 2-iter reusing C across row/col LSE passes rematerializes C (< 1 MiB temps)."""
   x = np.empty((16384, 16), dtype=np.float32)
   y = np.empty((16384, 16), dtype=np.float32)
-  assert _peak_temps_mib(_sinkhorn_2iter, x, y) < 16.0
+  assert _peak_temps_mib(_sinkhorn_2iter, x, y) < 1.0
+
+
+def test_peak_temps_reused_general_pairwise_multi_axis():
+  """Arbitrary reused expanding pairwise matrices across row+col reductions stay < 1 MiB."""
+  x = np.empty((16384, 16), dtype=np.float32)
+  y = np.empty((16384, 16), dtype=np.float32)
+  a = np.empty((16384,), dtype=np.float32)
+  b = np.empty((16384,), dtype=np.float32)
+  assert _peak_temps_mib(_l1_rowmin_colmax, x, y) < 1.0
+  assert _peak_temps_mib(_nonlinear_pairwise_rowsum_colmax, x, y) < 1.0
+  assert _peak_temps_mib(_nonlinear_outer_rowmin_colmax, a, b) < 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +544,43 @@ def test_numerical_parity_alibi_mixed_vjp_and_pairwise_lse_vjp():
       args_p[pos], args_m[pos] = ap, am
       fd = (float(_pairwise_lse(*args_p)) - float(_pairwise_lse(*args_m))) / (2.0 * eps)
       np.testing.assert_allclose(grad_arr[idx], fd, rtol=1e-4, atol=1e-4)
+
+
+def test_numerical_parity_sinkhorn_2iter_and_general_reused_pairwise():
+  """Verify exact numerical parity for rematerialized Sinkhorn 2-iter and general multi-axis pairwise reductions."""
+  rng = np.random.default_rng(104)
+  x = rng.normal(size=(48, 8)).astype(np.float32) * np.float32(0.5)
+  y = rng.normal(size=(40, 8)).astype(np.float32) * np.float32(0.5)
+  a = rng.normal(size=(64,)).astype(np.float32)
+  b = rng.normal(size=(48,)).astype(np.float32)
+
+  ref_sk = _sinkhorn_2iter(x, y)
+  ref_l1 = _l1_rowmin_colmax(x, y)
+  ref_nl = _nonlinear_pairwise_rowsum_colmax(x, y)
+  ref_out = _nonlinear_outer_rowmin_colmax(a, b)
+
+  j_sk = par.jit(_sinkhorn_2iter)
+  j_l1 = par.jit(_l1_rowmin_colmax)
+  j_nl = par.jit(_nonlinear_pairwise_rowsum_colmax)
+  j_out = par.jit(_nonlinear_outer_rowmin_colmax)
+
+  for backend in ("c", "multicore"):
+    with par.options(backend=backend, verify=True):
+      u_got, v_got = j_sk(x, y)
+      np.testing.assert_allclose(u_got, ref_sk[0], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(v_got, ref_sk[1], rtol=1e-4, atol=1e-4)
+
+      rmin_got, cmax_got = j_l1(x, y)
+      np.testing.assert_allclose(rmin_got, ref_l1[0], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(cmax_got, ref_l1[1], rtol=1e-4, atol=1e-4)
+
+      rsum_got, nlmax_got = j_nl(x, y)
+      np.testing.assert_allclose(rsum_got, ref_nl[0], rtol=1e-4, atol=1e-4)
+      np.testing.assert_allclose(nlmax_got, ref_nl[1], rtol=1e-4, atol=1e-4)
+
+      omin_got, omax_got = j_out(a, b)
+      np.testing.assert_allclose(omin_got, ref_out[0], rtol=1e-5, atol=1e-5)
+      np.testing.assert_allclose(omax_got, ref_out[1], rtol=1e-5, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
