@@ -1970,13 +1970,17 @@ def _try_lift_reduce(
 
   # Collect pre-loop initial scalar definitions for identity detection and top-2 ordering guard
   prev_init: dict[int, Expr] = {}
+  prev_defs: dict[int, Expr] = {}
   for s in reversed(prev_stmts):
-    if isinstance(s, Assign) and s.var.uid in carried_uids and s.var.uid not in prev_init:
-      prev_init[s.var.uid] = s.value
-    elif isinstance(s, Assign) and s.var.uid not in carried_uids:
-      continue
+    if isinstance(s, Assign):
+      if s.var.uid not in prev_defs:
+        prev_defs[s.var.uid] = s.value
+      if s.var.uid in carried_uids and s.var.uid not in prev_init:
+        prev_init[s.var.uid] = s.value
     else:
       break
+  for uid_p, val_p in list(prev_init.items()):
+    prev_init[uid_p] = _resolve_expr(val_p, prev_defs, set(), 8)
 
   # Partition live_carried into coupled connected components and certify each via analyze_combiner_ir
   comps = _partition_carried_components(update_stmts, live_carried)
@@ -2385,6 +2389,7 @@ def _match_const_fill_map(
   dp_buf: Var,
   total_count: Expr,
   facts: IndexFacts,
+  allowed_buf_uids: set[int] | None = None,
 ) -> tuple[int, Expr] | None:
   """Match a single pure constant-fill ``IndexMap`` initializing ``dp_buf`` (e.g. ``np.full``)."""
   found: tuple[int, Expr] | None = None
@@ -2399,17 +2404,20 @@ def _match_const_fill_map(
     if any(not isinstance(t, (Assign, Store)) for t in clean):
       return None
     stores = [t for t in clean if isinstance(t, Store)]
-    if len(stores) != 1 or stores[0].buf.uid != dp_buf.uid or stores[0].atomic is not None:
+    buf_stores = [t for t in stores if t.buf.uid == dp_buf.uid]
+    if len(buf_stores) != 1 or buf_stores[0].atomic is not None:
+      return None
+    if len(stores) > 1 and (allowed_buf_uids is None or any(t.buf.uid not in allowed_buf_uids for t in stores)):
       return None
     if not facts.same_expr(iprod(s.shape), total_count):
       return None
     lfacts = facts.fork()
     for t in clean:
       lfacts.record_stmt(t)
-    if not lfacts.same_expr(stores[0].index, _nd_row_major(s.index, s.shape)):
+    if not lfacts.same_expr(buf_stores[0].index, _nd_row_major(s.index, s.shape)):
       return None
     defs = _local_def_map(clean)
-    val = _resolve_expr(stores[0].value, defs, set(), 8)
+    val = _resolve_expr(buf_stores[0].value, defs, set(), 8)
     idx_uids = {v.uid for v in s.index}
     if any(isinstance(sub, (Load, RtCall)) for sub in ir.walk_expr(val)):
       return None
@@ -2598,12 +2606,14 @@ def _try_lift_wavefront(
       drop_prev_indices.append(alloc_idx)
       allowed_init_ids.add(id(dp_alloc))
     else:
-      fill_hit = _match_const_fill_map(prev_out, alloc_idx, dp_buf, total_count, facts_local)
+      fill_hit = _match_const_fill_map(prev_out, alloc_idx, dp_buf, total_count, facts_local, allowed_buf_uids=dp_uids)
       if fill_hit is None:
         return None
       fill_idx, fill_val = fill_hit
       init_exprs.append(fill_val)
-      drop_prev_indices.extend((alloc_idx, fill_idx))
+      drop_prev_indices.append(alloc_idx)
+      if fill_idx not in drop_prev_indices:
+        drop_prev_indices.append(fill_idx)
       allowed_init_ids.add(id(dp_alloc))
       allowed_init_ids.update(id(sub) for sub in ir.walk_stmts([prev_out[fill_idx]]))
     dp_allocs.append(dp_alloc)

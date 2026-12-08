@@ -206,6 +206,17 @@ def _clone_fold(
   )
 
 
+def _clone_tile_hint(
+  hint: ssa.IndexTileHint | None,
+  vm: dict[int, ir.Expr],
+  sm: dict[int, ir.Expr],
+) -> ssa.IndexTileHint | None:
+  if hint is None:
+    return None
+  new_tile = tuple(subst_ssa_expr(t, vm, sm) if isinstance(t, ir.Expr) else t for t in hint.tile_shape)
+  return ssa.IndexTileHint(tile_shape=new_tile, stages=hint.stages, monoidal_tile=hint.monoidal_tile)
+
+
 def clone_ssa_stmt(
   s: ssa.Stmt,
   var_map: dict[int, ir.Expr] | None = None,
@@ -221,7 +232,11 @@ def clone_ssa_stmt(
     nv = _fresh_val(s.result, vm, sm, suffix)
     val = subst_ssa_expr(s.value, vm, sm)
     sm[s.result.uid] = nv
-    return ssa.Const(nv, val, ir_var=None)
+    new_ir_var = None
+    if s.ir_var is not None:
+      new_ir_var = ir.Var(f"{s.ir_var.name}{suffix}", s.ir_var.type)
+      vm[s.ir_var.uid] = new_ir_var
+    return ssa.Const(nv, val, ir_var=new_ir_var)
 
   if isinstance(s, ssa.Map):
     new_shape = tuple(subst_ssa_expr(d, vm, sm) for d in s.shape)
@@ -243,7 +258,8 @@ def clone_ssa_stmt(
       yields=new_yields,
       ordered=s.ordered,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -270,7 +286,8 @@ def clone_ssa_stmt(
       where=new_where,
       pre=new_pre,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -336,7 +353,8 @@ def clone_ssa_stmt(
       track_max=s.track_max,
       max_results=new_max_results,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -388,7 +406,8 @@ def clone_ssa_stmt(
       is_filter=s.is_filter,
       keep_expr=new_keep_expr,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -445,7 +464,8 @@ def clone_ssa_stmt(
       body=new_body,
       dest_size=new_dest_size,
       parallel=s.parallel,
-      schedule_hint=s.schedule_hint,
+      schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
+      op_schedule=s.op_schedule,
       loc=s.loc,
     )
 
@@ -494,12 +514,16 @@ def clone_ssa_stmt(
   if isinstance(s, ssa.LiteralTensor):
     nv = _fresh_val(s.result, vm, sm, suffix)
     sm[s.result.uid] = nv
+    nb = None
+    if s.backing_buf is not None:
+      nb = _fresh_var(s.backing_buf, suffix)
+      vm[s.backing_buf.uid] = nb
     return ssa.LiteralTensor(
       result=nv,
       fill_value=None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm),
       zero=s.zero,
       stack=s.stack,
-      backing_buf=None,
+      backing_buf=nb,
     )
 
   if isinstance(s, ssa.Check):
@@ -593,9 +617,18 @@ def clone_ssa_stmt(
     inner_vm, inner_sm = dict(vm), dict(sm)
     new_body = clone_ssa_block(s.body, inner_vm, inner_sm, suffix=suffix)
     new_yields = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.yields)
-    new_results = tuple(_fresh_val(r, vm, sm, suffix) for r in s.results)
-    for old_r, new_r in zip(s.results, new_results):
-      sm[old_r.uid] = new_r
+    new_res_list: list[ssa.Val | None] = [None] * len(s.results)
+    for idx_r, r in enumerate(s.results):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.results):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list[idx_r] = nr
+        sm[r.uid] = nr
+    new_results = tuple(nr for nr in new_res_list if nr is not None)
     return ssa.Checkpoint(body=new_body, results=new_results, yields=new_yields)
 
   if isinstance(s, ssa.CustomAD):
@@ -604,12 +637,32 @@ def clone_ssa_stmt(
     new_body = clone_ssa_block(s.primal_body, inner_vm, inner_sm, suffix=suffix)
     new_py = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.primal_yields)
     new_ry = tuple(subst_ssa_expr(y, inner_vm, inner_sm) for y in s.residual_yields)
-    new_outs = tuple(_fresh_val(r, vm, sm, suffix) for r in s.outputs)
-    new_res = tuple(_fresh_val(r, vm, sm, suffix) for r in s.residuals)
-    for old_r, new_r in zip(s.outputs, new_outs):
-      sm[old_r.uid] = new_r
-    for old_r, new_r in zip(s.residuals, new_res):
-      sm[old_r.uid] = new_r
+    # Clone scalar outputs/residuals first so tensor output shapes referencing exported dim scalars
+    # resolve to the freshly cloned SSA dim values.
+    new_outs_list: list[ssa.Val | None] = [None] * len(s.outputs)
+    new_res_list_c: list[ssa.Val | None] = [None] * len(s.residuals)
+    for idx_r, r in enumerate(s.outputs):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_outs_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.residuals):
+      if r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list_c[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.outputs):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_outs_list[idx_r] = nr
+        sm[r.uid] = nr
+    for idx_r, r in enumerate(s.residuals):
+      if not r.is_scalar:
+        nr = _fresh_val(r, vm, sm, suffix)
+        new_res_list_c[idx_r] = nr
+        sm[r.uid] = nr
+    new_outs = tuple(nr for nr in new_outs_list if nr is not None)
+    new_res = tuple(nr for nr in new_res_list_c if nr is not None)
     return ssa.CustomAD(
       name=s.name,
       inputs=new_inputs,
@@ -644,7 +697,11 @@ def clone_ssa_stmt(
 
   if isinstance(s, ssa.BridgeToBuf):
     nt = subst_ssa_expr(s.tensor, vm, sm)
-    nb = subst_ssa_expr(s.buf, vm, sm)
+    if s.define_buf:
+      nb: ir.Expr = _fresh_var(s.buf, suffix)
+      vm[s.buf.uid] = nb
+    else:
+      nb = subst_ssa_expr(s.buf, vm, sm)
     assert isinstance(nt, ssa.Val) and isinstance(nb, ir.Var)
     return ssa.BridgeToBuf(
       tensor=nt,
@@ -654,6 +711,219 @@ def clone_ssa_stmt(
       define_buf=s.define_buf,
     )
 
+  if isinstance(s, ssa.LegacyStmt):
+    return ssa.LegacyStmt(_subst_legacy_ir_stmt(s.stmt, vm, sm))
+
+  return s
+
+
+def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
+  """Substitute outer ``vm``/``sm`` into an opaque ``ssa.LegacyStmt`` (e.g. inside ``CustomAD.primal_body``)."""
+
+  def se(e: ir.Expr) -> ir.Expr:
+    return subst_ssa_expr(e, vm, sm)
+
+  def sv(v: ir.Var) -> ir.Var:
+    mapped = se(v)
+    return mapped if isinstance(mapped, ir.Var) else v
+
+  def sf(f: ir.Fold) -> ir.Fold:
+    return ir.Fold(
+      f.result,
+      se(f.value),
+      f.a,
+      f.b,
+      [_subst_legacy_ir_stmt(cs, vm, sm) for cs in f.combine],
+      se(f.combined),
+      None if f.init is None else se(f.init),
+      f.op,
+      f.empty,
+      [
+        ir.Carry(
+          c.result,
+          se(c.value),
+          c.a,
+          c.b,
+          se(c.combined),
+          None if c.init is None else se(c.init),
+        )
+        for c in f.carries
+      ],
+    )
+
+  if isinstance(s, ir.Assign):
+    return ir.Assign(sv(s.var), se(s.value))
+  if isinstance(s, ir.Alloc):
+    return ir.Alloc(sv(s.var), se(s.count), s.zero, s.stack)
+  if isinstance(s, ir.Store):
+    return ir.Store(sv(s.buf), se(s.index), se(s.value), s.atomic)
+  if isinstance(s, ir.Check):
+    return ir.Check(se(s.cond), s.err, tuple(se(a) for a in s.args))
+  if isinstance(s, ir.If):
+    return ir.If(
+      se(s.cond),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.then],
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.orelse],
+    )
+  if isinstance(s, ir.ForRange):
+    return ir.ForRange(
+      s.var,
+      se(s.start),
+      se(s.stop),
+      se(s.step),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.simd,
+      s.reduction,
+    )
+  if isinstance(s, ir.While):
+    return ir.While([_subst_legacy_ir_stmt(st, vm, sm) for st in s.body], s.scope)
+  if isinstance(s, ir.IndexMap):
+    return ir.IndexMap(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      s.scope,
+      s.ordered,
+      s.parallel,
+      s.loc,
+      s.warp_reduce,
+      s.schedule,
+      s.column_reduce,
+    )
+  if isinstance(s, ir.IndexReduce):
+    return ir.IndexReduce(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      [sf(f) for f in s.folds],
+      s.scope,
+      s.home,
+      s.parallel,
+      s.loc,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.pre],
+      None if s.where is None else se(s.where),
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexScan):
+    return ir.IndexScan(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      sf(s.fold),
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.emit],
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexFilter):
+    return ir.IndexFilter(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      se(s.keep),
+      sv(s.out),
+      sv(s.count),
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexExpand):
+    return ir.IndexExpand(
+      se(s.n),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.count_body],
+      se(s.count),
+      s.emit_index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.emit_body],
+      [(sv(b), se(val)) for b, val in s.values],
+      sv(s.offsets),
+      sv(s.total),
+      s.scope,
+      s.parallel,
+      s.loc,
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexScatter):
+    return ir.IndexScatter(
+      tuple(se(d) for d in s.shape),
+      s.index,
+      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      se(s.dest_size),
+      se(s.target),
+      [
+        ir.ScatterUpdate(
+          sv(u.buf),
+          se(u.value),
+          u.op,
+          None if u.fold is None else sf(u.fold),
+          u.associative,
+          u.commutative,
+        )
+        for u in s.updates
+      ],
+      s.scope,
+      s.parallel,
+      s.loc,
+      None if s.where is None else se(s.where),
+      schedule=s.schedule,
+    )
+  if isinstance(s, ir.IndexTile):
+    from dataclasses import replace as _dc_replace
+
+    def _subst_stage(st: ir.TileStage) -> ir.TileStage:
+      return ir.TileStage(
+        sv(st.buf),
+        tuple(se(d) for d in st.shape),
+        st.index,
+        [_subst_legacy_ir_stmt(sub, vm, sm) for sub in st.body],
+        se(st.value),
+        st.scope,
+      )
+
+    new_stages = [_subst_stage(st) for st in s.stages]
+    mt = s.monoidal_tile
+    if mt is not None:
+      mt = ir.MonoidalTilePlan(
+        kind=mt.kind,
+        elt=mt.elt,
+        batch_shape=tuple(se(d) for d in mt.batch_shape),
+        batch_index=mt.batch_index,
+        m_dim=se(mt.m_dim),
+        n_dim=se(mt.n_dim),
+        k_dim=se(mt.k_dim),
+        d_dim=None if mt.d_dim is None else se(mt.d_dim),
+        stages={k: _subst_stage(st) for k, st in mt.stages.items()},
+        score_op=mt.score_op,
+        score_scale=None if mt.score_scale is None else se(mt.score_scale),
+        mask_cond=None if mt.mask_cond is None else se(mt.mask_cond),
+        mask_index_vars=mt.mask_index_vars,
+        mask_buf=None if mt.mask_buf is None else sv(mt.mask_buf),
+        mask_index=None if mt.mask_index is None else se(mt.mask_index),
+        mask_fill=None if mt.mask_fill is None else se(mt.mask_fill),
+        tile_false_guard=None if mt.tile_false_guard is None else se(mt.tile_false_guard),
+        tile_true_guard=None if mt.tile_true_guard is None else se(mt.tile_true_guard),
+        tile_origin_vars=mt.tile_origin_vars,
+        out_bufs={k: sv(v) for k, v in mt.out_bufs.items()},
+        aux_exprs={k: se(v) for k, v in mt.aux_exprs.items()},
+        split_k=mt.split_k,
+      )
+    return _dc_replace(
+      s,
+      shape=tuple(se(d) for d in s.shape),
+      tile_shape=tuple(None if ts is None else se(ts) for ts in s.tile_shape),
+      stages=new_stages,
+      body=[_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
+      monoidal_tile=mt,
+    )
+  if isinstance(s, ir.Release):
+    return ir.Release(sv(s.var))
+  if isinstance(s, ir.Incref):
+    return ir.Incref(se(s.buf))
+  if isinstance(s, ir.CallSub):
+    return ir.CallSub(s.sub_idx, tuple(se(a) for a in s.args), tuple(sv(o) for o in s.outs), s.slot_base)
   return s
 
 
@@ -1013,13 +1283,14 @@ def is_expanding_map(
       return False
 
   # If concrete sample dimensions are known, verify output strictly exceeds total input elements
+  # (every input has non-negative numel, so even a partial known sum >= output proves non-expansion).
   if samples:
     t_snum = _sample_numel(t_shape)
     if t_snum is not None:
       p_snums = [_sample_numel(p.ty.shape) for p in inputs if isinstance(p.ty, TensorType)]
-      if p_snums and all(n is not None for n in p_snums):
-        if t_snum <= sum(n for n in p_snums if n is not None):
-          return False
+      known_p_snums = [n for n in p_snums if n is not None]
+      if known_p_snums and t_snum <= sum(known_p_snums):
+        return False
 
   return True
 

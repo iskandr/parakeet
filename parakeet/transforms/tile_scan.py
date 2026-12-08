@@ -2500,9 +2500,13 @@ def _match_ssd_for_range(
   a_expr, is_vec_decay = a_info
   k_expr, v_expr = kv_pair
 
-  # 2. Match readout: optional transpose, contraction `tmp[v] = sum_d q(t, d) * S_next[d, v]`, optional copy
+  # 2. Match readout: optional transpose, optional 1D q-cast map, contraction `tmp[v] = sum_d q(t, d) * S_next[d, v]`, optional copy
   trans_buf: Var | None = None
   trans_map: IndexMap | None = None
+  q_cast_buf: Var | None = None
+  q_cast_map: IndexMap | None = None
+  q_cast_expr: Expr | None = None
+  q_cast_var: Var | None = None
   read_map: IndexMap | None = None
   copy_map: IndexMap | None = None
   for idx_m, m in maps:
@@ -2522,6 +2526,20 @@ def _match_ssd_for_range(
       if any(isinstance(st, IndexReduce) for st in m.body):
         read_map = m
         continue
+      if q_cast_buf is None:
+        m_stores = [st for st in m.body if isinstance(st, Store)]
+        if (
+          len(m_stores) == 1
+          and m_stores[0].buf.uid in loop_allocs
+          and isinstance(m_stores[0].index, Var)
+          and m_stores[0].index.uid == m.index[0].uid
+        ):
+          m_locals = {**outer_assigns, **{s.var.uid: s.value for s in m.body if isinstance(s, Assign)}}
+          q_cast_map = m
+          q_cast_buf = m_stores[0].buf
+          q_cast_var = m.index[0]
+          q_cast_expr = _strip_cast(_resolve_local(m_stores[0].value, m_locals))
+          continue
     if len(m.shape) == 1 and read_map is not None and copy_map is None:
       copy_map = m
       continue
@@ -2556,6 +2574,16 @@ def _match_ssd_for_range(
     q_raw = arg0_u
   else:
     return None
+  if (
+    q_cast_buf is not None
+    and q_cast_var is not None
+    and q_cast_expr is not None
+    and isinstance(q_raw, Load)
+    and q_raw.buf.uid == q_cast_buf.uid
+    and isinstance(q_raw.index, Var)
+    and q_raw.index.uid == rk_var.uid
+  ):
+    q_raw = Cloner({q_cast_var.uid: rk_var}).expr(q_cast_expr)
   if not (_expr_uses_uids(q_raw, {rk_var.uid}) and not _expr_uses_uids(q_raw, {read_map.index[0].uid})):
     return None
   q_expr = Cloner({rk_var.uid: d_var}).expr(q_raw)
@@ -2614,7 +2642,7 @@ def _match_ssd_for_range(
       if isinstance(x, Load) and x.buf.uid in (out_buf.uid, state_buf_var.uid):
         return None
 
-  recognized_maps = {m for m in (upd_map, trans_map, read_map, copy_map) if m is not None}
+  recognized_maps = {m for m in (upd_map, trans_map, q_cast_map, read_map, copy_map) if m is not None}
   if {m for _, m in maps} != recognized_maps or out_buf.uid not in buffers.local_allocs:
     return None
   if any(not isinstance(s, (Assign, Alloc, Check, IndexMap, Incref, Release, ReleaseScope, ir.Comment)) for s in body):
@@ -3316,10 +3344,17 @@ def _rewrite_ssd_loop(loop: ForRange, m: _SSDMatch, owner: Scope) -> list[Stmt]:
       parallel=True,
       loc=None,
     ),
-    Assign(m.state_buf_var, s_fin_buf),
   ]
   if m.keep_var is not None:
-    copy_final_s.extend([Incref(s_fin_buf), Release(m.keep_var), Assign(m.keep_var, s_fin_buf)])
+    copy_final_s.extend(
+      [Assign(m.state_buf_var, s_fin_buf), Incref(s_fin_buf), Release(m.keep_var), Assign(m.keep_var, s_fin_buf)]
+    )
+  elif any(v.uid == m.state_buf_var.uid for v in owner.owned):
+    copy_final_s.extend(
+      [Release(m.state_buf_var), Assign(m.state_buf_var, s_fin_buf), Assign(s_fin_buf, ir.Null(s_fin_buf.type))]
+    )
+  else:
+    copy_final_s.append(Assign(m.state_buf_var, s_fin_buf))
 
   releases = [Release(b) for b in all_tmps]
   ssd_branch: list[Stmt] = [
@@ -3732,9 +3767,21 @@ def _rewrite_vector_gated_loop(loop: ForRange, m: _VectorGatedMatch, owner: Scop
       )
     )
 
-  rebind_fin: list[Stmt] = [Assign(m.state_buf_var, s_fin_buf)]
   if m.keep_var is not None:
-    rebind_fin.extend([Incref(s_fin_buf), Release(m.keep_var), Assign(m.keep_var, s_fin_buf)])
+    rebind_fin: list[Stmt] = [
+      Assign(m.state_buf_var, s_fin_buf),
+      Incref(s_fin_buf),
+      Release(m.keep_var),
+      Assign(m.keep_var, s_fin_buf),
+    ]
+  elif any(v.uid == m.state_buf_var.uid for v in owner.owned):
+    rebind_fin = [
+      Release(m.state_buf_var),
+      Assign(m.state_buf_var, s_fin_buf),
+      Assign(s_fin_buf, ir.Null(s_fin_buf.type)),
+    ]
+  else:
+    rebind_fin = [Assign(m.state_buf_var, s_fin_buf)]
 
   tiled_branch: list[Stmt] = [
     nc_assign,
@@ -4382,10 +4429,17 @@ def _rewrite_matrix_linear_loop(loop: ForRange, m: _MatrixLinearMatch, owner: Sc
       parallel=True,
       loc=None,
     ),
-    Assign(m.state_buf_var, s_fin_buf),
   ]
   if m.keep_var is not None:
-    copy_fin.extend([Incref(s_fin_buf), Release(m.keep_var), Assign(m.keep_var, s_fin_buf)])
+    copy_fin.extend(
+      [Assign(m.state_buf_var, s_fin_buf), Incref(s_fin_buf), Release(m.keep_var), Assign(m.keep_var, s_fin_buf)]
+    )
+  elif any(v.uid == m.state_buf_var.uid for v in owner.owned):
+    copy_fin.extend(
+      [Release(m.state_buf_var), Assign(m.state_buf_var, s_fin_buf), Assign(s_fin_buf, ir.Null(s_fin_buf.type))]
+    )
+  else:
+    copy_fin.append(Assign(m.state_buf_var, s_fin_buf))
 
   tiled_branch: list[Stmt] = [
     nc_assign,

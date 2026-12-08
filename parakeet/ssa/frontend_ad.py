@@ -11,7 +11,7 @@ Pipeline:
      while ``el._ssa_ad_ctx`` captures ``stop_gradient``, ``checkpoint``, and
      ``@custom_vjp`` / ``@custom_jvp`` / ``@vjp_for`` / ``@jvp_for`` boundaries.
   3. Lift outer captured closures/free variables as read-only parameters.
-  4. Run ``loop_lift.lift_loops`` + ``lift_ir_to_ssa(primal_fn)``.
+  4. Emit 5-op Value SSA directly via ``el.ssa_emitter`` and run ``lift_ssa_loops``.
   5. Run ``ssa_vjp`` / ``ssa_jvp`` / ``ssa_hvp`` (with ``verify_ssa`` when
      ``config.verify``), then ``bufferize_ssa_to_ir(ad_ssa_fn)``.
   6. Inline ``ad_ir_fn.body`` back into ``el.block`` via
@@ -49,9 +49,8 @@ from .autodiff import (
   ssa_jvp,
   ssa_vjp,
 )
-from .bufferize import bufferize_ssa_to_ir
+from .bufferize import _row_major_strides, bufferize_ssa_to_ir
 from .ir import TensorType, subst_ssa_expr, walk_ssa_stmts
-from .lift import _row_major_strides, lift_ir_to_ssa
 from .verify import verify_ssa
 
 # ---------------------------------------------------------------------------
@@ -260,6 +259,7 @@ def _bind_wrt_tree(
     param_origs.append(c)
     wrt_indices.append(idx)
     bound_arr = ArrayVal(c.elt, c.shape, buf=pbuf, offset=c.offset, strides=bound_strides, contig=c.contig)
+    el.ssa_emitter.record_array(bound_arr)
     return bound_arr, _WrtSlot(idx, c, True)
   if in_record or allow_static:
     return v, _StaticSlot(v)
@@ -362,7 +362,7 @@ def _collect_free_vars(
   return free_scalars, free_bufs
 
 
-def _collect_known_arrays(vals: list[Any]) -> dict[int, ArrayVal]:
+def _collect_known_arrays(vals: list[Any], el=None) -> dict[int, ArrayVal]:
   """Map uniquely-viewed outer buffer uids to their ArrayVal (shape/offset/strides)."""
   known: dict[int, ArrayVal | None] = {}
   for v in vals:
@@ -373,7 +373,12 @@ def _collect_known_arrays(vals: list[Any]) -> dict[int, ArrayVal]:
           known[uid] = lf
         elif known[uid] is not lf:
           known[uid] = None
-  return {uid: arr for uid, arr in known.items() if arr is not None}
+  out = {uid: arr for uid, arr in known.items() if arr is not None}
+  if el is not None and hasattr(el, "ssa_emitter"):
+    for uid, arr in el.ssa_emitter.array_meta.items():
+      if uid not in known and isinstance(arr, ArrayVal) and arr.buf is not None and arr.rank > 0:
+        out[uid] = arr
+  return out
 
 
 def _append_captured_params(
@@ -441,7 +446,7 @@ def _prepare_primal_outputs(
         out_map.append(("static", -1, leaf))
         continue
       # Materialize lazy arrays, non-contiguous views, or pass-through param aliases so
-      # lift_ir_to_ssa produces an exact contiguous ssa.Val matching leaf.shape!
+      # DirectSSAEmitter produces an exact contiguous ssa.Val matching leaf.shape!
       if leaf.buf is None or not leaf.contig or leaf.buf.uid in param_buf_uids:
         leaf = el.materialize(leaf, "out")
       ir_idx = len(ir_results)
@@ -498,7 +503,12 @@ def _bind_param_subst(subst: dict[int, Expr], ad_param: Var | ArrayParam, actual
 
 
 def _inline_ad_fn(
-  el, ad_ir_fn: Function, param_actuals: list[Any], *, split_idx_out: list[int] | None = None
+  el,
+  ad_ir_fn: Function,
+  param_actuals: list[Any],
+  *,
+  split_idx_out: list[int] | None = None,
+  ad_ssa_fn: ssa.Function | None = None,
 ) -> list[Any]:
   """Inline ``ad_ir_fn`` into ``el.block`` using ``Cloner``, preserving buffer ownership."""
   if len(ad_ir_fn.params) != len(param_actuals):
@@ -544,23 +554,42 @@ def _inline_ad_fn(
       rm = _row_major_strides(cshp)
       is_contig = isinstance(coff, Const) and coff.value == 0 and all(ir.same(a, b) for a, b in zip(cstr, rm))
       arr = ArrayVal(r.elt, cshp, buf=cbuf, offset=coff, strides=cstr, contig=is_contig)
+      el.ssa_emitter.record_array(arr)
       el.record_store(arr)
       out_vals.append(arr)
     else:
-      out_vals.append(cloner.expr(r))
+      res_e = cloner.expr(r)
+      if not isinstance(res_e, (Var, Const)):
+        rv = Var("ad_r", res_e.type)
+        asgn = Assign(rv, res_e)
+        el.block.append(asgn)
+        cloned_body.append(asgn)
+        res_e = rv
+      out_vals.append(res_e)
+  if ad_ssa_fn is not None and cloned_body:
+    el.ssa_emitter.record_ad_inline(cloned_body[0], len(cloned_body), ad_ssa_fn, param_actuals, out_vals)
   return out_vals
 
 
-def _lift_and_check_ssa(primal_fn: Function) -> ssa.Function:
-  """Run ``loop_lift`` + ``lift_ir_to_ssa`` and reject any unlifted ``LegacyStmt`` cleanly."""
-  from ..transforms import loop_lift
+def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ssa.Function:
+  """Emit 5-op SSA directly via ``el.ssa_emitter`` (and run SSA loop lifting when requested)."""
+  if el is None or not hasattr(el, "ssa_emitter"):
+    raise _SSAAdFallback("direct_ssa_unavailable")
+  direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True)
+  if direct_fn is None:
+    raise _SSAAdFallback(bailout or "direct_ssa_failed")
+  if run_loop_lift and not ir_fn.subfunctions:
+    from .loop_lift import lift_ssa_loops
 
-  if not primal_fn.subfunctions:
-    try:
-      loop_lift.lift_loops(primal_fn)
-    except Exception:
-      pass
-  ssa_fn = lift_ir_to_ssa(primal_fn, allow_euclidean=True, lift_control_flow=True)
+    has_legacy = bool((getattr(direct_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
+    if lift_ssa_loops(direct_fn, for_ad=True) and _cfg.config.verify:
+      verify_ssa(direct_fn, f"frontend_ad loop_lift ({ir_fn.name})", allow_legacy=has_legacy)
+  return direct_fn
+
+
+def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
+  """Emit 5-op Value SSA directly and reject any unlifted ``LegacyStmt`` cleanly."""
+  ssa_fn = _emit_or_lift_ssa(el, primal_fn, run_loop_lift=True)
 
   stmt_blame: dict[int, str] = getattr(primal_fn.scope, "_ssa_stmt_blame", {})
   legacy_stmts: list[ir.Stmt] = []
@@ -593,6 +622,36 @@ def _lift_and_check_ssa(primal_fn: Function) -> ssa.Function:
     raise _SSAAdFallback(f"unlifted {type(legacy_stmts[0]).__name__}")
   if has_callsub:
     raise _SSAAdFallback("unlifted CallSub")
+  if stmt_blame:
+    # Direct SSA emission + lift_ssa_loops lifts nested loops inside ssa.Map without LegacyStmt;
+    # if an un-differentiable library call (e.g. convolve) emitted a nested loop or a variable-shape
+    # inner Reduce referencing Map-local bounds, surface its blamed library name cleanly before AD.
+    def _has_undiff_in_map(block: list[ssa.Stmt], map_local_uids: set[int] | None = None) -> bool:
+      for st in block:
+        if isinstance(st, ssa.CustomAD):
+          continue
+        if map_local_uids is not None:
+          if isinstance(st, (ssa.ForRange, ssa.While)):
+            return True
+          if isinstance(st, ssa.Reduce) and any(
+            isinstance(n, ssa.Val) and n.uid in map_local_uids for d in st.shape for n in ssa.walk_ssa_expr(d)
+          ):
+            return True
+        if isinstance(st, ssa.Map):
+          local_uids = {v.uid for sub in walk_ssa_stmts(st.body) for v in ssa.ssa_stmt_defs(sub)}
+          if _has_undiff_in_map(st.body, local_uids):
+            return True
+        else:
+          for sub in ssa.ssa_sub_blocks(st):
+            if _has_undiff_in_map(sub, map_local_uids):
+              return True
+      return False
+
+    if _has_undiff_in_map(ssa_fn.body):
+      for lst in ir.walk_stmts(primal_fn.body):
+        if isinstance(lst, (ir.ForRange, ir.While)) and (bname := stmt_blame.get(id(lst))) is not None:
+          if bname not in ("imap", "map", "vmap", "ragged_matmul"):
+            raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
   if _cfg.config.verify:
     verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
   ssa_fn = pre_ad_simplify_ssa(ssa_fn)
@@ -729,6 +788,11 @@ def _capture_sub_free_vars(
 ) -> None:
   free_s, free_b = _collect_free_vars(sub_block, sub_results, [], sub_params)
   existing_uids = {p.uid for p in sub_params if isinstance(p, Var)}
+  for p in sub_params:
+    if isinstance(p, ArrayParam):
+      for e in (p.offset, *p.shape, *(p.strides or ())):
+        if isinstance(e, Var):
+          existing_uids.add(e.uid)
   for v in free_s:
     if v.uid not in existing_uids:
       sub_params.append(v)
@@ -1001,7 +1065,7 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
       f"cbwd_{stmt.name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
     )
     bwd_ir_fn._ssa_ad_hooks = b_hooks
-    bwd_raw_ssa = lift_ir_to_ssa(bwd_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    bwd_raw_ssa = _emit_or_lift_ssa(el, bwd_ir_fn)
     bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
 
     vm: dict[int, ir.Expr] = {}
@@ -1265,7 +1329,7 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
       f"cjvp_r_{stmt.name}", j_params, j_block, j_ir_results, j_scope, loc=el.loc(), subfunctions=j_subfuncs
     )
     j_ir_fn._ssa_ad_hooks = j_hooks
-    j_raw_ssa = lift_ir_to_ssa(j_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    j_raw_ssa = _emit_or_lift_ssa(el, j_ir_fn)
     j_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(j_raw_ssa.body))
 
     vm: dict[int, ir.Expr] = {}
@@ -1540,7 +1604,7 @@ def trace_builtin_custom_ad(
       f"bad_bwd_{name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
     )
     bwd_ir_fn._ssa_ad_hooks = b_hooks
-    bwd_raw_ssa = lift_ir_to_ssa(bwd_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    bwd_raw_ssa = _emit_or_lift_ssa(el, bwd_ir_fn)
     bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
 
     vm: dict[int, ir.Expr] = {}
@@ -1746,7 +1810,7 @@ def trace_builtin_custom_ad(
     j_ir_fn = Function(
       f"bad_jvp_{name}", j_params, j_block, j_ir_results, j_scope, loc=el.loc(), subfunctions=j_subfuncs
     )
-    j_raw_ssa = lift_ir_to_ssa(j_ir_fn, allow_euclidean=True, lift_control_flow=True)
+    j_raw_ssa = _emit_or_lift_ssa(el, j_ir_fn)
     j_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(j_raw_ssa.body))
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
@@ -2128,7 +2192,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays([*bound_in_args, *bound_in_kwargs.values()]),
+      known_arrays=_collect_known_arrays([*bound_in_args, *bound_in_kwargs.values()], el=el),
     )
 
     primal_fn = Function(
@@ -2144,7 +2208,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
     )
     primal_fn._ssa_ad_hooks = hooks
 
-    ssa_fn = _lift_and_check_ssa(primal_fn)
+    ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_vjp(
       ssa_fn,
       wrt=wrt_indices,
@@ -2160,7 +2224,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     cot_seed = Const(1.0, raw_out.type.strong)
-    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed])
+    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed], ad_ssa_fn=ad_ssa_fn)
   except _SSAAdFallback as exc:
     raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
@@ -2239,7 +2303,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(args),
+      known_arrays=_collect_known_arrays(args, el=el),
     )
 
     primal_fn = Function(
@@ -2255,7 +2319,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
     )
     primal_fn._ssa_ad_hooks = hooks
 
-    ssa_fn = _lift_and_check_ssa(primal_fn)
+    ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_vjp(ssa_fn, wrt=wrt_indices, rematerialize=True, return_primals=True, name=f"{primal_fn.name}_vjp")
     if _cfg.config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
@@ -2263,7 +2327,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
     if _cfg.config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
-    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *cot_actuals])
+    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *cot_actuals], ad_ssa_fn=ad_ssa_fn)
   except _SSAAdFallback as exc:
     raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
@@ -2363,7 +2427,7 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(p_bound_in),
+      known_arrays=_collect_known_arrays(p_bound_in, el=el),
     )
 
     primal_fn = Function(
@@ -2379,7 +2443,7 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
     )
     primal_fn._ssa_ad_hooks = hooks
 
-    ssa_fn = _lift_and_check_ssa(primal_fn)
+    ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_jvp(ssa_fn, wrt=wrt_indices, name=f"{primal_fn.name}_jvp")
     if _cfg.config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
@@ -2388,7 +2452,7 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     tang_actuals = [tang_by_idx[idx] for idx in wrt_indices]
-    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *tang_actuals])
+    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *tang_actuals], ad_ssa_fn=ad_ssa_fn)
   except _SSAAdFallback as exc:
     raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 
@@ -2476,7 +2540,7 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
       param_origs,
       free_s,
       free_b,
-      known_arrays=_collect_known_arrays(p_bound_in),
+      known_arrays=_collect_known_arrays(p_bound_in, el=el),
     )
 
     primal_fn = Function(
@@ -2492,7 +2556,7 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
     )
     primal_fn._ssa_ad_hooks = hooks
 
-    ssa_fn = _lift_and_check_ssa(primal_fn)
+    ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     vjp_fn = ssa_vjp(
       ssa_fn,
       wrt=vjp_wrt_indices,
@@ -2509,7 +2573,7 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
 
     cot_seed = Const(1.0, raw_out.type.strong)
     tang_actuals = [tang_by_idx[idx] for idx in all_jvp_indices]
-    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed, *tang_actuals])
+    inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, cot_seed, *tang_actuals], ad_ssa_fn=ad_ssa_fn)
   except _SSAAdFallback as exc:
     raise el.error(UnsupportedError, f"cannot differentiate through {exc}") from None
 

@@ -399,7 +399,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     )
     primal_fn._ssa_ad_hooks = hooks
 
-    ssa_fn = _fad._lift_and_check_ssa(primal_fn)
+    ssa_fn = _fad._lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_vjp(
       ssa_fn,
       wrt=wrt_indices,

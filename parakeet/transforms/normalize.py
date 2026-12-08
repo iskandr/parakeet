@@ -689,15 +689,22 @@ def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carri
     ):
       f = st.folds[0]
       k_info, k_deps = facts.dim_info(st.shape[0])
+      pure_combine = all(
+        isinstance(b, (ir.Comment, ir.ReleaseScope))
+        or (isinstance(b, Assign) and not isinstance(b.var.type, ir.BufType) and is_pure_expr(b.value))
+        for b in f.combine
+      )
       if (
         k_info.exact is not None
         and 1 <= k_info.exact <= 8
-        and f.op in ("add", "mul", "min", "max")
-        and not f.combine
         and not f.carries
         and f.init is not None
         and is_pure_expr(f.init)
         and is_pure_expr(f.value)
+        and (
+          (f.op in ops.ALL_OPS and not f.combine)
+          or (f.combined is not None and is_pure_expr(f.combined) and pure_combine)
+        )
         and all(
           isinstance(b, (ir.Comment, ir.ReleaseScope))
           or (isinstance(b, Assign) and not isinstance(b.var.type, ir.BufType) and is_pure_expr(b.value))
@@ -706,6 +713,7 @@ def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carri
       ):
         facts.commit_dim_guards(k_deps)
         acc: Expr = f.init
+        init_resolved = facts.defs.get(f.init.uid, f.init) if isinstance(f.init, ir.Var) else f.init
         k_var = st.index[0]
         for k_i in range(k_info.exact):
           k_cl = Cloner({k_var.uid: Const(k_i, ops.I)}, home=r.scope)
@@ -714,10 +722,18 @@ def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carri
               k_cl.var(b.var)
               new_body.append(k_cl.stmt(b))
           term = k_cl.expr(f.value)
-          if k_i == 0 and f.op == "add" and isinstance(f.init, Const) and float(f.init.value) == 0.0:
+          if k_i == 0 and f.op == "add" and isinstance(init_resolved, Const) and float(init_resolved.value) == 0.0:
             acc = term
-          else:
+          elif not f.combine and f.op in ops.ALL_OPS:
             acc = ops.prim(f.op, (acc, term), f.a.type)
+          else:
+            c_cl = Cloner({f.a.uid: acc, f.b.uid: term}, home=r.scope)
+            for cb in f.combine:
+              if isinstance(cb, Assign):
+                c_cl.var(cb.var)
+                new_body.append(c_cl.stmt(cb))
+            assert f.combined is not None
+            acc = c_cl.expr(f.combined)
         new_body.append(Assign(f.result, acc))
         changed = True
         continue

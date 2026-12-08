@@ -25,9 +25,10 @@ from parakeet.ssa import (
   bufferize_ssa_to_ir,
   classify_fold_laws,
   fmt_ssa_function,
-  lift_ir_to_ssa,
+  lift_ssa_loops,
   ssa_algebraic_simplify,
   verify_ssa,
+  walk_ssa_expr,
   walk_ssa_stmts,
 )
 from parakeet.syntax import ir, ops
@@ -62,6 +63,33 @@ def _capture_pre_pipeline_ir(fn, *args, backend: str = "c") -> ir.Function:
     pass
   assert captured, "failed to capture pre-pipeline IR"
   return captured[0]
+
+
+def _capture_direct_ssa(fn, *args, backend: str = "c", run_loop_lift: bool = False) -> ssa.Function:
+  """Elaborate ``fn`` and return its directly emitted 5-op Value SSA function."""
+  pre = _capture_pre_pipeline_ir(fn, *args, backend=backend)
+  ssa_fn = getattr(pre, "_ssa_function", None)
+  assert ssa_fn is not None, (
+    f"expected direct SSA emission for {fn.__name__}, bailout={getattr(pre, '_ssa_direct_bailout_reason', None)!r}"
+  )
+  if run_loop_lift:
+    if lift_ssa_loops(ssa_fn):
+      stats = getattr(ssa_fn, "_ssa_lift_stats", None)
+      if isinstance(stats, dict):
+        op_counts = {"Map": 0, "Reduce": 0, "Recur": 0, "Expand": 0, "Scatter": 0}
+        for st in walk_ssa_stmts(ssa_fn.body):
+          if isinstance(st, ssa.Map):
+            op_counts["Map"] += 1
+          elif isinstance(st, ssa.Reduce):
+            op_counts["Reduce"] += 1
+          elif isinstance(st, ssa.Recur):
+            op_counts["Recur"] += 1
+          elif isinstance(st, ssa.Expand):
+            op_counts["Expand"] += 1
+          elif isinstance(st, ssa.Scatter):
+            op_counts["Scatter"] += 1
+        stats["lifted_ops"] = op_counts
+  return ssa_fn
 
 
 def _assert_dual_parity(fn, *args, backends=("c", "multicore"), rtol=1e-10, atol=1e-10, check_mutations=False):
@@ -381,9 +409,8 @@ def test_dual_pipeline_map_2d_matmul_broadcast():
   col = rng.standard_normal((10, 1))
   row = rng.standard_normal((1, 8))
 
-  # Verify matmul lifts into ssa.Map + nested ssa.Reduce + TensorGet
-  pre = _capture_pre_pipeline_ir(matmul_fn, a, c)
-  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  # Verify matmul emits directly into ssa.Map + nested ssa.Reduce + TensorGet
+  ssa_fn = verify_ssa(_capture_direct_ssa(matmul_fn, a, c), allow_legacy=False)
   stmts = list(walk_ssa_stmts(ssa_fn.body))
   assert any(isinstance(s, ssa.Map) for s in stmts)
   assert any(isinstance(s, ssa.Reduce) for s in stmts)
@@ -412,8 +439,7 @@ def test_dual_pipeline_reduce_sum_max_lse_welford_custom():
   x = rng.standard_normal(128)
 
   for fn in (red_sum_max, red_lse, red_welford_var, red_custom_monoid):
-    pre = _capture_pre_pipeline_ir(fn, x)
-    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    ssa_fn = verify_ssa(_capture_direct_ssa(fn, x), allow_legacy=False)
     assert any(isinstance(s, ssa.Reduce) for s in walk_ssa_stmts(ssa_fn.body))
     verify_ir(bufferize_ssa_to_ir(ssa_fn))
     _assert_dual_parity(fn, x, rtol=1e-9, atol=1e-9)
@@ -430,8 +456,7 @@ def test_dual_pipeline_recur_1d_scan_and_affine_ema():
   x = rng.standard_normal(64)
 
   for fn in (scan_cumsum, scan_ema):
-    pre = _capture_pre_pipeline_ir(fn, x)
-    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    ssa_fn = verify_ssa(_capture_direct_ssa(fn, x), allow_legacy=False)
     recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, ssa.Recur)]
     assert recurs and recurs[0].is_1d_scan and recurs[0].offsets == ((-1,),)
     buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
@@ -461,8 +486,7 @@ def test_dual_pipeline_recur_2d_wavefront_multifield_and_band():
   b = np.array([1, 3, 2, 2, 4, 5, 2, 1], dtype=np.int64)
 
   for fn in (edit_distance_banded, two_field_dp):
-    pre = _capture_pre_pipeline_ir(fn, a, b)
-    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    ssa_fn = verify_ssa(_capture_direct_ssa(fn, a, b), allow_legacy=False)
     recurs = [s for s in walk_ssa_stmts(ssa_fn.body) if isinstance(s, ssa.Recur)]
     assert recurs and not recurs[0].is_1d_scan
     # Causal offsets in SSA are negative
@@ -512,19 +536,17 @@ def test_dual_pipeline_expand_filter_and_algebraic_fusion():
   x = np.array([1.0, 3.0, 0.5, 4.0, 2.5, 6.0, -1.0, 5.0], dtype=np.float64)
   counts = np.array([2, 0, 3, 1, 2], dtype=np.int64)
 
-  # 1. Boolean filter lifts to ssa.Expand(is_filter=True)
-  pre_f = _capture_pre_pipeline_ir(filter_compact, x)
-  ssa_f = verify_ssa(lift_ir_to_ssa(pre_f))
+  # 1. Boolean filter emits directly as ssa.Expand(is_filter=True)
+  ssa_f = verify_ssa(_capture_direct_ssa(filter_compact, x), allow_legacy=False)
   exps = [s for s in walk_ssa_stmts(ssa_f.body) if isinstance(s, ssa.Expand)]
   assert exps and exps[0].is_filter
   _assert_dual_parity(filter_compact, x)
 
   # 2. Reduce(Expand(0/1, p)) -> Reduce(where=p) algebraic fusion!
-  pre_rf = _capture_pre_pipeline_ir(reduce_of_filter, x)
-  ssa_rf = verify_ssa(lift_ir_to_ssa(pre_rf))
+  ssa_rf = verify_ssa(_capture_direct_ssa(reduce_of_filter, x), allow_legacy=False)
   assert any(isinstance(s, ssa.Expand) and s.is_filter for s in walk_ssa_stmts(ssa_rf.body))
   ssa_algebraic_simplify(ssa_rf)
-  verify_ssa(ssa_rf, "after filter-reduce fusion")
+  verify_ssa(ssa_rf, "after filter-reduce fusion", allow_legacy=False)
   # ssa.Expand MUST be fused away into ssa.Reduce(where=...)
   assert not any(isinstance(s, ssa.Expand) for s in walk_ssa_stmts(ssa_rf.body))
   reds = [s for s in walk_ssa_stmts(ssa_rf.body) if isinstance(s, ssa.Reduce)]
@@ -534,8 +556,7 @@ def test_dual_pipeline_expand_filter_and_algebraic_fusion():
   _assert_dual_parity(reduce_of_filter, x)
 
   # 3. 1-to-K ragged expansion preserves exact offsets, total, and flat values
-  pre_e = _capture_pre_pipeline_ir(ragged_expand, counts)
-  ssa_e = verify_ssa(lift_ir_to_ssa(pre_e))
+  ssa_e = verify_ssa(_capture_direct_ssa(ragged_expand, counts), allow_legacy=False)
   exps_e = [s for s in walk_ssa_stmts(ssa_e.body) if isinstance(s, ssa.Expand)]
   assert exps_e and not exps_e[0].is_filter and exps_e[0].offsets_result is not None
   verify_ir(bufferize_ssa_to_ir(ssa_e))
@@ -565,15 +586,13 @@ def test_dual_pipeline_scatter_folds_and_ordered_assign():
   vals = np.array([1.5, 2.0, 7.5, -3.0, 9.0, -4.5, 11.0, 6.0], dtype=np.float64)
 
   for fn in (sc_add, sc_max, sc_min, sc_mul):
-    pre = _capture_pre_pipeline_ir(fn, idx, vals)
-    ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+    ssa_fn = verify_ssa(_capture_direct_ssa(fn, idx, vals), allow_legacy=False)
     assert any(isinstance(s, ssa.Scatter) for s in walk_ssa_stmts(ssa_fn.body))
     verify_ir(bufferize_ssa_to_ir(ssa_fn))
     _assert_dual_parity(fn, idx, vals)
 
-  # Ordered assign MUST lift to ssa.Scatter(ordered=True) and bufferize with parallel=False
-  pre_asgn = _capture_pre_pipeline_ir(sc_ordered_assign, idx, vals)
-  ssa_asgn = verify_ssa(lift_ir_to_ssa(pre_asgn))
+  # Ordered assign MUST emit as ssa.Scatter(ordered=True) and bufferize with parallel=False
+  ssa_asgn = verify_ssa(_capture_direct_ssa(sc_ordered_assign, idx, vals), allow_legacy=False)
   scats = [s for s in walk_ssa_stmts(ssa_asgn.body) if isinstance(s, ssa.Scatter)]
   assert len(scats) == 1 and scats[0].ordered is True and scats[0].updates[0].op == "assign"
   buf_asgn = verify_ir(bufferize_ssa_to_ir(ssa_asgn))
@@ -600,16 +619,29 @@ def test_view_across_mutation_reanchored_and_inplace_reuse():
     return a + b
 
   x0 = np.arange(8, dtype=np.float64)
-  pre = _capture_pre_pipeline_ir(f, x0.copy())
-  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  ssa_fn = verify_ssa(_capture_direct_ssa(f, x0.copy()), allow_legacy=False)
   stmts = list(walk_ssa_stmts(ssa_fn.body))
-  views = [s for s in stmts if isinstance(s, SliceView)]
+  reds = [s for s in stmts if isinstance(s, ssa.Reduce)]
   sets = [s for s in stmts if isinstance(s, SetItem)]
-  assert len(views) == 2
+  assert len(reds) == 2
   assert len(sets) == 1
-  # First view is rooted on pre-mutation x0; second view is re-anchored on post-mutation x1!
-  assert views[0].base is sets[0].base
-  assert views[1].base is sets[0].result
+  # First reduce reads pre-mutation x0; second reduce reads post-mutation x1!
+  r0_tensors = {
+    n.tensor
+    for st in walk_ssa_stmts([reds[0]])
+    for ex in ssa.ssa_stmt_reads(st)
+    for n in walk_ssa_expr(ex)
+    if isinstance(n, TensorGet)
+  }
+  r1_tensors = {
+    n.tensor
+    for st in walk_ssa_stmts([reds[1]])
+    for ex in ssa.ssa_stmt_reads(st)
+    for n in walk_ssa_expr(ex)
+    if isinstance(n, TensorGet)
+  }
+  assert sets[0].base in r0_tensors
+  assert sets[0].result in r1_tensors
 
   buf_fn = verify_ir(bufferize_ssa_to_ir(ssa_fn))
   stats = getattr(buf_fn, "_ssa_bufferize_stats", {})
@@ -983,8 +1015,7 @@ def test_fancy_indexing_set_dual_pipeline():
   idx = np.array([0, 3])
   mask = np.array([False, True, False, False, True])
 
-  pre = _capture_pre_pipeline_ir(f, x.copy(), idx, mask)
-  ssa_fn = verify_ssa(lift_ir_to_ssa(pre))
+  ssa_fn = verify_ssa(_capture_direct_ssa(f, x.copy(), idx, mask), allow_legacy=False)
   verify_ir(bufferize_ssa_to_ir(ssa_fn))
   _assert_dual_parity(f, x, idx, mask, check_mutations=True)
 
@@ -1083,8 +1114,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
     return np.sum(x * 2.0 + 1.0)
 
   x = np.arange(32, dtype=np.float64)
-  pre = _capture_pre_pipeline_ir(pure_map_reduce, x)
-  ssa_fn = lift_ir_to_ssa(pre)
+  ssa_fn = _capture_direct_ssa(pure_map_reduce, x)
   verify_ssa(ssa_fn, "strict pure", allow_legacy=False)
   stats = getattr(ssa_fn, "_ssa_lift_stats", None)
   assert isinstance(stats, dict)
@@ -1104,7 +1134,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
   assert len(captured_stats) == 1 and isinstance(captured_stats[0], dict)
   assert captured_stats[0]["legacy_stmts"] == {}
 
-  # Structured while loops now lift natively to ssa.While with zero LegacyStmt!
+  # Structured while loops emit natively to ssa.While with zero LegacyStmt!
   def has_while(a):
     total = 0.0
     i = 0
@@ -1113,8 +1143,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
       i = i + 1
     return total
 
-  pre_w = _capture_pre_pipeline_ir(has_while, x)
-  ssa_w = lift_ir_to_ssa(pre_w, lift_control_flow=True)
+  ssa_w = _capture_direct_ssa(has_while, x)
   verify_ssa(ssa_w, "strict while", allow_legacy=False)
   w_stats = getattr(ssa_w, "_ssa_lift_stats", None)
   assert isinstance(w_stats, dict) and w_stats["legacy_stmts"] == {}
@@ -1130,8 +1159,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
       i = i + 1
     return total
 
-  pre_b = _capture_pre_pipeline_ir(has_mid_break, x)
-  ssa_b = lift_ir_to_ssa(pre_b)
+  ssa_b = _capture_direct_ssa(has_mid_break, x)
   verify_ssa(ssa_b, "permissive", allow_legacy=True)
   b_stats = getattr(ssa_b, "_ssa_lift_stats", None)
   assert isinstance(b_stats, dict) and sum(b_stats["legacy_stmts"].values()) >= 1
@@ -1302,13 +1330,11 @@ def test_stage2a_loop_lift_precedes_ssa_ir():
   assert wf_stats["legacy_stmts"] == {}
 
   # Strict allow_legacy=False verification on both loop-lifted wavefront DP and loop-lifted reduction
-  pre_wf = _capture_post_loop_lift_ir(dp_2d_padded, grid)
-  ssa_wf = lift_ir_to_ssa(pre_wf)
+  ssa_wf = _capture_direct_ssa(dp_2d_padded, grid, run_loop_lift=True)
   verify_ssa(ssa_wf, "lifted wavefront DP", allow_legacy=False)
   assert ssa_wf._ssa_lift_stats["lifted_ops"]["Recur"] >= 1
 
-  pre_red = _capture_post_loop_lift_ir(loop_reduce, vec)
-  ssa_red = lift_ir_to_ssa(pre_red)
+  ssa_red = _capture_direct_ssa(loop_reduce, vec, run_loop_lift=True)
   verify_ssa(ssa_red, "lifted reduction loop", allow_legacy=False)
   assert ssa_red._ssa_lift_stats["lifted_ops"]["Reduce"] >= 1
 
@@ -1397,8 +1423,7 @@ def test_stage2a_zero_legacy_core_workloads():
   ]
 
   for label, fn, args, min_ops in cases:
-    pre = _capture_post_loop_lift_ir(fn, *args)
-    ssa_fn = lift_ir_to_ssa(pre)
+    ssa_fn = _capture_direct_ssa(fn, *args, run_loop_lift=True)
     verify_ssa(ssa_fn, f"strict zero-legacy ({label})", allow_legacy=False)
     stats = ssa_fn._ssa_lift_stats
     assert stats["legacy_stmts"] == {}, f"{label} had unexpected legacy_stmts: {stats['legacy_stmts']}"

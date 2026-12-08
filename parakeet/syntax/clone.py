@@ -177,7 +177,7 @@ class Cloner:
       sc = self.scope(s.scope)
       return ir.IndexMap(
         tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), sc,
-        s.ordered, s.parallel, s.loc,
+        s.ordered, s.parallel, s.loc, schedule=s.schedule, schedule_hint=s.schedule_hint,
       )  # fmt: skip
     if isinstance(s, ir.IndexTile):
       sc = self.scope(s.scope)
@@ -193,6 +193,7 @@ class Cloner:
         s.parallel,
         s.loc,
         monoidal_tile=None if s.monoidal_tile is None else self.monoidal_tile_plan(s.monoidal_tile),
+        schedule=s.schedule,
       )
     if isinstance(s, ir.IndexReduce):
       sc = self.scope(s.scope)
@@ -200,10 +201,22 @@ class Cloner:
       return ir.IndexReduce(
         tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), [self.fold(f) for f in s.folds],
         sc, home, s.parallel, s.loc, b(s.pre), None if s.where is None else x(s.where),
+        schedule=s.schedule, schedule_hint=s.schedule_hint,
       )  # fmt: skip
     if isinstance(s, ir.IndexScan):
       sc = self.scope(s.scope)
-      return ir.IndexScan(x(s.n), self.var(s.index), b(s.body), self.fold(s.fold), b(s.emit), sc, s.parallel, s.loc)
+      return ir.IndexScan(
+        x(s.n),
+        self.var(s.index),
+        b(s.body),
+        self.fold(s.fold),
+        b(s.emit),
+        sc,
+        s.parallel,
+        s.loc,
+        schedule=s.schedule,
+        schedule_hint=s.schedule_hint,
+      )
     if isinstance(s, ir.IndexWavefront):
       sc = self.scope(s.scope)
       return ir.IndexWavefront(
@@ -225,12 +238,14 @@ class Cloner:
         None if s.best_i is None else self.var(s.best_i),
         None if s.best_j is None else self.var(s.best_j),
         s.loc,
+        schedule=s.schedule,
+        schedule_hint=s.schedule_hint,
       )
     if isinstance(s, ir.IndexFilter):
       sc = self.scope(s.scope)
       return ir.IndexFilter(
         x(s.n), self.var(s.index), b(s.body), x(s.keep), self.var(s.out), self.var(s.count), sc,
-        s.parallel, s.loc,
+        s.parallel, s.loc, schedule=s.schedule, schedule_hint=s.schedule_hint,
       )  # fmt: skip
     if isinstance(s, ir.IndexExpand):
       csc = self.scope(s.count_scope)
@@ -249,6 +264,8 @@ class Cloner:
         esc,
         s.parallel,
         s.loc,
+        schedule=s.schedule,
+        schedule_hint=s.schedule_hint,
       )
     if isinstance(s, ir.IndexScatter):
       sc = self.scope(s.scope)
@@ -273,6 +290,8 @@ class Cloner:
         s.parallel,
         s.loc,
         None if s.where is None else x(s.where),
+        schedule=s.schedule,
+        schedule_hint=s.schedule_hint,
       )
     raise TypeError(f"cannot clone {type(s).__name__}")
 

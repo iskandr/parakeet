@@ -22,7 +22,6 @@ from parakeet.ssa import (
   TensorGet,
   TensorType,
   bufferize_ssa_to_ir,
-  lift_ir_to_ssa,
   make_online_lse_fold,
   select_rematerializable_maps,
   ssa_hvp,
@@ -1320,12 +1319,12 @@ def test_ssa_ad_hvp_shift_invariant_softmax_attention():
 
 
 # ---------------------------------------------------------------------------
-# 9. Lifted Python Function -> lift_ir_to_ssa -> ssa_jvp / ssa_vjp / ssa_hvp
+# 9. Direct Python Function -> DirectSSAEmitter -> ssa_jvp / ssa_vjp / ssa_hvp
 # ---------------------------------------------------------------------------
 
 
 def test_ssa_ad_on_lifted_python_function():
-  """Verify lift_ir_to_ssa -> ssa_jvp / ssa_vjp / ssa_hvp -> verify_ssa -> bufferize -> verify_ir."""
+  """Verify direct SSA emission -> ssa_jvp / ssa_vjp / ssa_hvp -> verify_ssa -> bufferize -> verify_ir."""
 
   def poly_sum(x):
     return np.sum(np.sin(x) * x + x * x * 0.5)
@@ -1345,7 +1344,9 @@ def test_ssa_ad_on_lifted_python_function():
     par.jit(poly_sum, backend="c").trace_passes(x0, _backend="c", _trace=_on_trace)
   except _Stop:
     pass
-  ssa_fn = verify_ssa(lift_ir_to_ssa(captured[0]))
+  direct_ssa = getattr(captured[0], "_ssa_function", None)
+  assert direct_ssa is not None
+  ssa_fn = verify_ssa(direct_ssa, allow_legacy=False)
   jvp_fn = verify_ssa(ssa_jvp(ssa_fn))
   vjp_fn = verify_ssa(ssa_vjp(ssa_fn))
   hvp_fn = verify_ssa(ssa_hvp(ssa_fn))

@@ -1599,7 +1599,9 @@ def ufunc_at(el, op: str, a, indices, b=None):
     dest_pos = el.tmp(el.index_expr(out, (pos,)), "dpos")
     val = cast(el.tmp(el.elem(val_c, (iv,)), "val"), out.elt)
     updates.append(ScatterUpdate(out.buf, val, scatter_op))
-  el.emit(IndexScatter((idx_c.shape[0],), (iv,), body, n, dest_pos, updates, sc, el.par_depth == 0, el.loc()))
+  sc_stmt = IndexScatter((idx_c.shape[0],), (iv,), body, n, dest_pos, updates, sc, el.par_depth == 0, el.loc())
+  el.ssa_emitter.record_scatter(sc_stmt, (out,), (pos,))
+  el.emit(sc_stmt)
   el.record_store(out)
   return None
 

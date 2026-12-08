@@ -817,7 +817,11 @@ def _clone_ssa_stmt(
 
   if isinstance(s, ssa.Const):
     val = subst_ssa_expr(s.value, vm, sm)
-    return ssa.Const(_fresh_val(s.result), val)
+    new_ir_var = None
+    if s.ir_var is not None:
+      new_ir_var = ir.Var(f"{s.ir_var.name}{suffix}", s.ir_var.type)
+      vm[s.ir_var.uid] = new_ir_var
+    return ssa.Const(_fresh_val(s.result), val, ir_var=new_ir_var)
 
   if isinstance(s, ssa.LiteralTensor):
     fv = None if s.fill_value is None else subst_ssa_expr(s.fill_value, vm, sm)
@@ -1398,12 +1402,12 @@ def _clone_ssa_block(
 
 
 # ---------------------------------------------------------------------------
-# Normalize lifted ssa.Function (from lift_ir_to_ssa) into pure value-level SSA
+# Normalize bridged ssa.Function (from DirectSSAEmitter) into pure value-level SSA
 # ---------------------------------------------------------------------------
 
 
 def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
-  """Convert a bridged ``ssa.Function`` (from ``lift_ir_to_ssa``) into a pure
+  """Convert a bridged ``ssa.Function`` (from ``DirectSSAEmitter``) into a pure
   value-level ``ssa.Function`` with ``ssa.Val`` tensor/scalar params and results.
 
   If ``fn`` is already pure value-level SSA, returns ``fn`` unchanged.
@@ -3225,10 +3229,10 @@ class _JVPBuilder:
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
 
   def _jvp_custom_ad(self, s: ssa.CustomAD, out: list[ssa.Stmt]) -> None:
-    if not any(_is_float_val(o) for o in s.outputs):
+    if not any(_is_float_val(o) for o in (*s.outputs, *s.residuals)):
       out.append(s)
       return
-    if s.jvp_rule is not None:
+    if s.jvp_rule is not None and not any(_is_float_val(r) for r in s.residuals):
       has_active = False
       for inp in s.inputs:
         if isinstance(inp, ssa.Val) and inp.is_tensor:
@@ -3242,14 +3246,14 @@ class _JVPBuilder:
       if has_active:
         s.jvp_rule(self, s, out)
         return
-    # No custom JVP rule (or no active tangent): differentiate primal_body normally
+    # No custom JVP rule (or residual tangents needed for higher-order AD): differentiate primal_body normally
     saved_ssa = dict(self.tang_ssa)
     jbody: list[ssa.Stmt] = []
     self._jvp_block(s.primal_body, jbody)
     new_outs: list[ssa.Val] = list(s.outputs)
     new_yields: list[ssa.Val | ir.Expr] = list(s.primal_yields)
     added: list[tuple[ssa.Val, ssa.Val]] = []
-    for o, y in zip(s.outputs, s.primal_yields):
+    for o, y in (*zip(s.outputs, s.primal_yields), *zip(s.residuals, s.residual_yields)):
       if not _is_float_val(o):
         continue
       if o.is_tensor:
@@ -4522,7 +4526,7 @@ def ssa_jvp(
   Parameters
   ----------
   ssa_fn:
-    Input 5-op SSA function (direct or lifted via :func:`~parakeet.ssa.lift.lift_ir_to_ssa`).
+    Input 5-op SSA function (direct or emitted via :class:`~parakeet.frontend.ssa_emit.DirectSSAEmitter`).
   wrt:
     Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
     Defaults to all float-typed ``ssa.Val`` parameters.
@@ -5650,13 +5654,19 @@ class _VJPBuilder:
       self._vjp_stmt(st)
 
   def _vjp_custom_ad(self, s: ssa.CustomAD) -> None:
-    if not any(o.uid in self.adj and _is_float_val(o) for o in s.outputs):
+    has_out_adj = any(o.uid in self.adj and _is_float_val(o) for o in s.outputs)
+    has_res_adj = any(r.uid in self.adj and _is_float_val(r) for r in s.residuals)
+    if not has_out_adj and not has_res_adj:
       return
-    if s.vjp_rule is not None:
-      s.vjp_rule(self, s)
-      return
-    # No custom VJP rule registered (e.g. @custom_jvp-only op): differentiate primal_body normally
-    self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.outputs, s.primal_yields))
+    if has_out_adj:
+      if s.vjp_rule is not None:
+        s.vjp_rule(self, s)
+      else:
+        # No custom VJP rule registered (e.g. @custom_jvp-only op): differentiate primal_body normally
+        self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.outputs, s.primal_yields))
+    if has_res_adj:
+      # Higher-order AD differentiating through residuals computed by primal_body
+      self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.residuals, s.residual_yields))
 
   def _collect_loop_outer_float_reads(
     self,
@@ -10462,7 +10472,7 @@ def ssa_vjp(
   Parameters
   ----------
   ssa_fn:
-    Input 5-op SSA function (direct or lifted via :func:`~parakeet.ssa.lift.lift_ir_to_ssa`).
+    Input 5-op SSA function (direct or emitted via :class:`~parakeet.frontend.ssa_emit.DirectSSAEmitter`).
   wrt:
     Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
     Defaults to all float-typed ``ssa.Val`` parameters.
