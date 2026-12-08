@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.53.0
+
+- **Direct 5-op Value-SSA emission & SSA-native middle-end (#301, #253, #266, #351, #358, #364, #378):**
+  - Frontend elaboration emits the 5-op value-level SSA IR (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`) directly via `DirectSSAEmitter`, retiring `parakeet/ssa/lift.py`.
+  - Added the SSA analysis module (`parakeet/ssa/analysis.py`), general expanding-map rematerialization, exact shape/count verification on `Alloc` + `IndexMap`/`IndexScan` fusion (preserving full `np.concatenate` buffer shapes on CPU and CUDA), restored SIMD reduction pragmas in SSA loop lifting, and fixed Sinkhorn online-LSE GPU tiling and `DirectSSAEmitter` `id()` reuse in `jacfwd`.
+- **Unified tiled streaming monoids & generalized GPU pairwise scores (#301, #352):**
+  - Consolidated pairwise fold tiling into unified rectangular streaming monoids supporting arbitrary user-defined associative combiners and general pairwise score expressions on CPU and CUDA.
+- **Checkpointed hyperplane-band VJP for N-D recurrences (#116, #353):**
+  - Implemented `O(sqrt(span))` checkpointed hyperplane-band reverse-mode autodiff for scalar-returning N-D `ssa.Recur` stencils/DP recurrences.
+- **Generalized data-parallel algebraic analysis & `AlgebraicSignature` (#355, #366–#368, #371–#373, #377, #379):**
+  - Added `par.algebraic_signature(...)` and `Specialization.algebraic_signature` for post-specialization algebraic type inspection with qualified exactness, caveats, monoid/semilattice classification, identity/absorbing elements, and counterexamples.
+  - Hardened floating-point combiner analysis with extended-IEEE `±inf`/`NaN` sentinels, a 5-level finiteness lattice, NaN-sound float comparison and `isfinite`/`isinf`/`isnan` sentinel propagation (preserving nonnegative zero-vs-positive splits for Welford and guarded online-LSE/FlashAttention), non-float gating of `_normalize_minmax_select` in `tile_scan`, and linear `O((|defs| + |exprs|) * |tags|)` memoized sentinel discovery on reconvergent DAGs.
+- **Complete `einsum`, `tensordot`, `einops`, `opt_einsum` adapters & correctness fixes (#280, #281, #350, #354, #356, #357, #359–#361, #369–#371, #374–#376, #379):**
+  - Added full `np.einsum` ellipses/diagonals/casting policy enforcement, `np.tensordot`, `par.einops` + optional `einops`/`opt_einsum` hooks, and per-specialization nanoGPT attribution.
+  - Fixed unary non-contracting `np.einsum` writable views (including computed arrays via `force_inplace`), independent scalar returns for rank-zero `np.einsum("->", x)`, `[0, 52)` integer-subscript bounds, `.copy()` buffer aliasing in `bufferize`, narrowing integer cast preservation in terminal scan elimination, lazy `count_ssa_uses` reuse, polymorphic MRU dispatch, and A100 Jacobi/Kabsch kernel regressions (`#344`–`#348`).
+- **Refreshed `v1.53.0` release benchmarks & documentation:**
+  - Collected matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) release bundles at `v1.53.0` with `0` failures and regenerated all release charts/SVGs, `docs/release-benchmarks.md`, `docs/performance.md`, `docs/supported.md`, `docs/autodiff.md`, `docs/wrappers.md`, and `docs/algebra.md`.
+  - Highlights vs `v1.52.0` on A100-80GB: `jacobi_2d_1024` (NumPy) `10.46 -> 0.48 ms` (**21.7× faster**), `kabsch_rmsd_2000x128` (`par.map`) `12.04 -> 0.77 ms` (**15.6× faster**), `dictionary_columns` (pandas Categorical) `3.52 -> 0.78 ms` (**4.5× faster**), `merge_asof_200k` `3.22 -> 1.03 ms` (**3.1× faster**), `lorenz_suite_gpu` (NumPy) `26.25 -> 11.41 ms` (**2.3× faster**), `nanogpt` large TF32 `28.06 -> 20.81 ms` (`nn.Module`, **25.8% faster**) / `27.94 -> 22.60 ms` (batched, **19.1% faster**), and `sinkhorn` `27.01 -> 26.40 ms`. On 32-core CPU: `ewm_expanding_500k` `44.83 -> 6.77 ms` (**6.6× faster**), `merge_asof_200k` `6.65 -> 1.98 ms` (**3.4× faster**), `patro_longread_rna` `3.60 -> 1.08 ms` (**3.3× faster**), `contact_map_4096` `9.03 -> 2.98 ms` (**3.0× faster**), and `jacobi_2d_1024` `23.65 -> 11.54 ms` (**2.05× faster**).
+
 ## 1.52.0
 
 - **nanoGPT & GPU compiled-path speedups (Phases 1–6: #312, #331, #332, #339, #341, #342):**
