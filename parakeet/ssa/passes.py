@@ -1803,12 +1803,15 @@ def _flatten_reduce_map_reduce_in_block(
   result_uids: set[int],
   same_shape,
   counter: list[int],
+  use_counts_box: list[dict[int, int] | None] | None = None,
 ) -> bool:
   """Flatten ``ssa.Reduce(ssa.Map(..., ssa.Reduce(...)))`` and directly nested ``ssa.Reduce(ssa.Reduce)``."""
+  if use_counts_box is None:
+    use_counts_box = [None]
   changed = False
   for st in block:
     for sub in ssa_sub_blocks(st):
-      if _flatten_reduce_map_reduce_in_block(sub, fn, result_uids, same_shape, counter):
+      if _flatten_reduce_map_reduce_in_block(sub, fn, result_uids, same_shape, counter, use_counts_box):
         changed = True
 
   # 1. Direct nested ssa.Reduce(ssa.Reduce)
@@ -1818,9 +1821,11 @@ def _flatten_reduce_map_reduce_in_block(
       if flat is not None:
         block[idx] = flat
         changed = True
+        use_counts_box[0] = None
 
   # 2. Cross-statement ssa.Map(..., body=[ssa.Reduce]) -> ssa.Reduce
-  use_counts = count_ssa_uses(fn)
+  if not any(isinstance(st, ssa.Reduce) for st in block):
+    return changed
   i = 0
   while i < len(block):
     prod = block[i]
@@ -1831,7 +1836,6 @@ def _flatten_reduce_map_reduce_in_block(
       and ssa_map_is_pure(prod)
       and prod.results[0].is_tensor
       and prod.results[0].uid not in result_uids
-      and use_counts.get(prod.results[0].uid, 0) == 1
     ):
       reds_in_p = [st for st in prod.body if isinstance(st, ssa.Reduce)]
       if (
@@ -1839,6 +1843,11 @@ def _flatten_reduce_map_reduce_in_block(
         and all(isinstance(st, (ssa.Const, ssa.Reduce)) for st in prod.body)
         and not _is_multi_tensor_contraction_map(prod, reds_in_p[0])
       ):
+        if use_counts_box[0] is None:
+          use_counts_box[0] = count_ssa_uses(fn)
+        if use_counts_box[0].get(prod.results[0].uid, 0) != 1:
+          i += 1
+          continue
         inner_red = reds_in_p[0]
         p_res = prod.results[0]
         # Find single downstream ssa.Reduce consumer in this block
@@ -1909,7 +1918,7 @@ def _flatten_reduce_map_reduce_in_block(
                       block[cons_pos] = flat
                       del block[i]
                       changed = True
-                      use_counts = count_ssa_uses(fn)
+                      use_counts_box[0] = None
                       continue
     i += 1
   return changed
@@ -2257,15 +2266,22 @@ def _eliminate_terminal_scans_in_block(
   result_uids: set[int],
   same_dim,
   is_top_level: bool,
+  use_counts_box: list[dict[int, int] | None] | None = None,
 ) -> bool:
   """Replace ``TensorGet(ssa.Recur(1D scan), (N - 1,))`` with ``ssa.Reduce`` when the scan tensor has no other uses."""
+  if use_counts_box is None:
+    use_counts_box = [None]
   changed = False
   for st in block:
     for sub in ssa_sub_blocks(st):
-      if _eliminate_terminal_scans_in_block(sub, fn, result_uids, same_dim, is_top_level=False):
+      if _eliminate_terminal_scans_in_block(
+        sub, fn, result_uids, same_dim, is_top_level=False, use_counts_box=use_counts_box
+      ):
         changed = True
 
-  use_counts = count_ssa_uses(fn)
+  if not any(isinstance(st, ssa.Recur) and st.is_1d_scan and len(st.results) == 1 for st in block):
+    return changed
+
   local_consts: dict[int, ir.Expr] = {st.result.uid: st.value for st in block if isinstance(st, ssa.Const)}
 
   i = 0
@@ -2273,103 +2289,107 @@ def _eliminate_terminal_scans_in_block(
     rec = block[i]
     if isinstance(rec, ssa.Recur) and rec.is_1d_scan and len(rec.results) == 1:
       scan_val = rec.results[0]
-      if scan_val.is_tensor and scan_val.uid not in result_uids and use_counts.get(scan_val.uid, 0) == 1:
-        fold_info = _recur_to_reduce_fold(rec)
-        if fold_info is not None:
-          new_fold, is_par = fold_info
-          n_expr = rec.shape[0]
-          # Case 1: Single reader is an ssa.Const(out, TensorGet(scan_val, (N - 1,))) in this block
-          reader_pos = -1
-          blocked = False
-          for j in range(i + 1, len(block)):
-            cand = block[j]
-            if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
-              blocked = True
-              break
-            if _stmt_uses_ssa_uids(cand, {scan_val.uid}):
-              if (
-                isinstance(cand, ssa.Const)
-                and isinstance(cand.value, TensorGet)
-                and cand.value.tensor.uid == scan_val.uid
-                and len(cand.value.coords) == 1
-                and _is_last_index_ssa(cand.value.coords[0], n_expr, local_consts, same_dim)
-              ):
-                reader_pos = j
-              break
-          if reader_pos > i and not blocked:
-            reader = block[reader_pos]
-            assert isinstance(reader, ssa.Const)
-            if reader.ir_var is not None:
-              new_fold = ir.Fold(
-                result=reader.ir_var,
-                value=new_fold.value,
-                a=new_fold.a,
-                b=new_fold.b,
-                combine=new_fold.combine,
-                combined=new_fold.combined,
-                init=new_fold.init,
-                op=new_fold.op,
-                empty=new_fold.empty,
-                carries=[],
-              )
-            red = ssa.Reduce(
-              shape=rec.shape,
-              indices=rec.indices,
-              folds=(new_fold,),
-              body=list(rec.step_body),
-              results=(reader.result,),
-              where=None,
-              pre=[],
-              parallel=is_par,
-              schedule_hint=rec.schedule_hint,
-              op_schedule=rec.op_schedule,
-              loc=rec.loc,
-            )
-            block[reader_pos] = red
-            del block[i]
-            changed = True
-            use_counts = count_ssa_uses(fn)
-            local_consts = {st.result.uid: st.value for st in block if isinstance(st, ssa.Const)}
-            continue
-      elif is_top_level and scan_val.is_tensor and use_counts.get(scan_val.uid, 0) == 1:
-        # Case 2: Single use is directly TensorGet(scan_val, (N - 1,)) in fn.results!
-        fold_info = _recur_to_reduce_fold(rec)
-        if fold_info is not None:
-          new_fold, is_par = fold_info
-          n_expr = rec.shape[0]
-          blocked = any(isinstance(st, (ssa.LegacyStmt, ssa.CallSub)) for st in block[i + 1 :])
-          if not blocked:
-            for r_idx, ret in enumerate(fn.results):
-              if (
-                isinstance(ret, TensorGet)
-                and ret.tensor.uid == scan_val.uid
-                and len(ret.coords) == 1
-                and _is_last_index_ssa(ret.coords[0], n_expr, local_consts, same_dim)
-              ):
-                out_v = ssa.Val(f"{scan_val.name}_last", scan_val.dtype)
-                red = ssa.Reduce(
-                  shape=rec.shape,
-                  indices=rec.indices,
-                  folds=(new_fold,),
-                  body=list(rec.step_body),
-                  results=(out_v,),
-                  where=None,
-                  pre=[],
-                  parallel=is_par,
-                  schedule_hint=rec.schedule_hint,
-                  op_schedule=rec.op_schedule,
-                  loc=rec.loc,
-                )
-                block.append(red)
-                del block[i]
-                fn.results[r_idx] = out_v
-                changed = True
-                use_counts = count_ssa_uses(fn)
+      if scan_val.is_tensor:
+        if use_counts_box[0] is None:
+          use_counts_box[0] = count_ssa_uses(fn)
+        use_counts = use_counts_box[0]
+        if scan_val.uid not in result_uids and use_counts.get(scan_val.uid, 0) == 1:
+          fold_info = _recur_to_reduce_fold(rec)
+          if fold_info is not None:
+            new_fold, is_par = fold_info
+            n_expr = rec.shape[0]
+            # Case 1: Single reader is an ssa.Const(out, TensorGet(scan_val, (N - 1,))) in this block
+            reader_pos = -1
+            blocked = False
+            for j in range(i + 1, len(block)):
+              cand = block[j]
+              if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+                blocked = True
                 break
-            else:
-              i += 1
+              if _stmt_uses_ssa_uids(cand, {scan_val.uid}):
+                if (
+                  isinstance(cand, ssa.Const)
+                  and isinstance(cand.value, TensorGet)
+                  and cand.value.tensor.uid == scan_val.uid
+                  and len(cand.value.coords) == 1
+                  and _is_last_index_ssa(cand.value.coords[0], n_expr, local_consts, same_dim)
+                ):
+                  reader_pos = j
+                break
+            if reader_pos > i and not blocked:
+              reader = block[reader_pos]
+              assert isinstance(reader, ssa.Const)
+              if reader.ir_var is not None:
+                new_fold = ir.Fold(
+                  result=reader.ir_var,
+                  value=new_fold.value,
+                  a=new_fold.a,
+                  b=new_fold.b,
+                  combine=new_fold.combine,
+                  combined=new_fold.combined,
+                  init=new_fold.init,
+                  op=new_fold.op,
+                  empty=new_fold.empty,
+                  carries=[],
+                )
+              red = ssa.Reduce(
+                shape=rec.shape,
+                indices=rec.indices,
+                folds=(new_fold,),
+                body=list(rec.step_body),
+                results=(reader.result,),
+                where=None,
+                pre=[],
+                parallel=is_par,
+                schedule_hint=rec.schedule_hint,
+                op_schedule=rec.op_schedule,
+                loc=rec.loc,
+              )
+              block[reader_pos] = red
+              del block[i]
+              changed = True
+              use_counts_box[0] = None
+              local_consts = {st.result.uid: st.value for st in block if isinstance(st, ssa.Const)}
               continue
-            continue
+        elif is_top_level and use_counts.get(scan_val.uid, 0) == 1:
+          # Case 2: Single use is directly TensorGet(scan_val, (N - 1,)) in fn.results!
+          fold_info = _recur_to_reduce_fold(rec)
+          if fold_info is not None:
+            new_fold, is_par = fold_info
+            n_expr = rec.shape[0]
+            blocked = any(isinstance(st, (ssa.LegacyStmt, ssa.CallSub)) for st in block[i + 1 :])
+            if not blocked:
+              for r_idx, ret in enumerate(fn.results):
+                if (
+                  isinstance(ret, TensorGet)
+                  and ret.tensor.uid == scan_val.uid
+                  and len(ret.coords) == 1
+                  and _is_last_index_ssa(ret.coords[0], n_expr, local_consts, same_dim)
+                ):
+                  out_v = ssa.Val(f"{scan_val.name}_last", scan_val.dtype)
+                  red = ssa.Reduce(
+                    shape=rec.shape,
+                    indices=rec.indices,
+                    folds=(new_fold,),
+                    body=list(rec.step_body),
+                    results=(out_v,),
+                    where=None,
+                    pre=[],
+                    parallel=is_par,
+                    schedule_hint=rec.schedule_hint,
+                    op_schedule=rec.op_schedule,
+                    loc=rec.loc,
+                  )
+                  block.append(red)
+                  del block[i]
+                  fn.results[r_idx] = out_v
+                  changed = True
+                  use_counts_box[0] = None
+                  break
+              else:
+                i += 1
+                continue
+              continue
     i += 1
   return changed
 

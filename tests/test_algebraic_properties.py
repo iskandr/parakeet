@@ -599,3 +599,45 @@ def test_float32_infinity_comparison_not_falsely_associative():
   )
   (law_lse,) = ap.analyze_combiner_ir(lse_comb, [ma, sa], [mb, sb], [mnew, lse_s], use_cache=False)
   assert law_lse.associative and law_lse.commutative and law_lse.kind == "rescaled_monoid"
+
+
+def test_negated_infinity_guard_rejects_reassociation():
+  """Regression test for #367: `-a == +inf` is reached by `a = -inf`, so sign-reversing
+  expressions must propagate the negated sentinel sign and reject reassociation."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  cond = ir.Prim("eq", (ir.Prim("neg", (a,), f), c(float("inf"))), ap.Bool)
+  out = ir.Prim("select", (cond, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+  (law,) = ap.analyze_combiner_ir([], [a], [b], [out], use_cache=False)
+
+  def combine(x, y):
+    return ap._eval_ir_expr_ieee(out, {a.uid: x, b.uid: y})
+
+  x, y, z = float("-inf"), 2, 3
+  assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
+  assert not law.associative
+
+
+def test_nan_guard_rejects_reassociation():
+  """Regression test for #368: an unconstrained float32 combiner branching on `isnan(a)`
+  must not discard the NaN branch or prove associativity."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  cond = ir.Prim("isnan", (a,), ap.Bool)
+  out = ir.Prim("select", (cond, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+  (law,) = ap.analyze_combiner_ir([], [a], [b], [out], use_cache=False)
+
+  def combine(x, y):
+    return ap._eval_ir_expr_ieee(out, {a.uid: x, b.uid: y})
+
+  x, y, z = float("nan"), 2, 3
+  assert (combine(combine(x, y), z), combine(x, combine(y, z))) == (4.0, 6.0)
+  assert not law.associative

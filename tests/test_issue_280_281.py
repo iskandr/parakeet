@@ -1044,3 +1044,35 @@ def test_issue_357_einsum_casting_policy():
   # Invalid casting mode raises ValueError
   with pytest.raises(ValueError, match="casting must be one of"):
     trace_bad_casting(a_f64)
+
+
+@par.jit
+def _einsum_unary_diagonal(a):
+  return np.einsum("ii->i", a, dtype=np.int8)
+
+
+@par.jit
+def _einsum_unary_transpose(a):
+  return np.einsum("ji->ij", a, dtype=np.float64)
+
+
+@pytest.mark.parametrize(
+  ("compiled_fn", "ref_fn"),
+  [
+    (_einsum_unary_diagonal, lambda a: np.einsum("ii->i", a, dtype=np.int8)),
+    (_einsum_unary_transpose, lambda a: np.einsum("ji->ij", a, dtype=np.float64)),
+  ],
+)
+def test_issue_369_unary_einsum_diagonal_and_transpose_views(compiled_fn, ref_fn):
+  """Regression test for #369: unary non-contracting einsum diagonal and transpose return
+  writable views preserving input dtype and storage sharing, matching NumPy."""
+  a = np.arange(9, dtype=np.float32).reshape(3, 3)
+  ref = ref_fn(a.copy())
+  with par.options(backend="c", verify=True):
+    got = compiled_fn(a)
+  np.testing.assert_array_equal(got, ref)
+  assert got.dtype == ref.dtype == np.float32
+  assert got.flags.writeable == ref.flags.writeable is True
+  assert np.shares_memory(got, a)
+  got.flat[0] = 123.0
+  assert a[0, 0] == 123.0
