@@ -470,11 +470,22 @@ def reduce(tensor, pattern: str, reduction, **axes_lengths):
         reshaped = reordered.reshape((*kept_shape, flat_red))
         if isinstance(reduction, np.ufunc):
           res = reduction.reduce(reshaped, axis=-1)
-        else:
-          acc = reshaped[..., 0]
+        elif not kept_shape:
+          acc = reshaped[0]
           for k in range(1, flat_red):
-            acc = reduction(acc, reshaped[..., k])
+            acc = reduction(acc, reshaped[k])
           res = acc
+        elif 0 in kept_shape:
+          res = np.empty(kept_shape, dtype=view.dtype)
+        else:
+          out_vals = []
+          for idx in np.ndindex(kept_shape):
+            row = reshaped[idx]
+            acc = row[0]
+            for k in range(1, flat_red):
+              acc = reduction(acc, row[k])
+            out_vals.append(acc)
+          res = np.asarray(out_vals).reshape(kept_shape)
     else:
       raise TypeError(f"einops reduce: reduction must be a string or callable, got {type(reduction).__name__}")
   else:
@@ -881,12 +892,12 @@ def _opt_einsum_contract_staged(
   use_blas=True,
 ):
   """Lower ``opt_einsum.contract`` directly onto Parakeet's ``einsum`` + ``index_network`` GVE."""
-  _ = (optimize, backend, memory_limit, order, casting, use_blas)
+  _ = (optimize, backend, memory_limit, order, use_blas)
   if out is not None and not (isinstance(out, Const) and out.value is None):
     raise el.error(TypeInferenceError, "opt_einsum.contract: out= argument is not supported in compiled code")
   if not operands:
     raise el.error(TypeInferenceError, "opt_einsum.contract requires subscripts and at least one operand")
-  return numpy_lib.einsum(el, operands[0], *operands[1:], optimize=True, dtype=dtype)
+  return numpy_lib.einsum(el, operands[0], *operands[1:], optimize=True, dtype=dtype, casting=casting)
 
 
 def _register_optional_einops() -> None:
