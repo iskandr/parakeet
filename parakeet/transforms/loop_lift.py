@@ -585,6 +585,7 @@ def _try_lift_scatter(
   buffers: BufferInfo,
   alloc_map: dict[int, Alloc],
   facts: IndexFacts,
+  in_parallel: bool = False,
 ) -> list[Stmt] | None:
   """Lift ``for i in range(0, n): [if cond:] h[idx] op= val`` into :class:`IndexScatter`."""
   if not (_is_const_int(loop.start, 0) and _is_const_int(loop.step, 1)):
@@ -770,7 +771,7 @@ def _try_lift_scatter(
       target=new_target,
       updates=new_updates,
       scope=sc,
-      parallel=all(u.associative and u.commutative for u in new_updates),
+      parallel=(not in_parallel) and all(u.associative and u.commutative for u in new_updates),
       loc=None,
       where=new_where,
     ),
@@ -2861,7 +2862,7 @@ def _lift_block(
 
       # Now try lifting this ForRange:
       # 1. Indexed associative scatter (h[idx[i]] += val[i])
-      lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts)
+      lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel)
       if lifted is not None:
         if changed_flag is not None:
           changed_flag[0] = True

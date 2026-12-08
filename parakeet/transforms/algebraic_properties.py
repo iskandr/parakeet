@@ -863,7 +863,9 @@ def is_associative_primitive(
   *,
   fast_math: bool = False,
 ) -> bool:
-  """Return True iff primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  """Return True iff scalar IR primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  if op not in ops.ALL_OPS:
+    return False
   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
   return ax is not None and ax.arity == 2 and ax.associative.holds
 
@@ -874,7 +876,9 @@ def is_commutative_primitive(
   *,
   fast_math: bool = False,
 ) -> bool:
-  """Return True iff primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  """Return True iff scalar IR primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  if op not in ops.ALL_OPS:
+    return False
   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
   return ax is not None and ax.arity == 2 and ax.commutative.holds
 
