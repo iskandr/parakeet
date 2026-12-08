@@ -35,7 +35,7 @@ from .algebraic_properties import (
   folds_equivalent_ir,
   infer_homomorphism_ir,
 )
-from .analysis import IndexFacts, is_pure_expr
+from .analysis import IndexFacts, is_lossless_int_cast, is_pure_expr
 from .index_network import (
   _apply_combine,
   _collapse_invariant_factors,
@@ -1327,6 +1327,8 @@ def _push_contraction_scans(fn: ir.Function) -> bool:
 def _is_last_index(idx_expr: ir.Expr, n_expr: ir.Expr, defs: dict[int, ir.Expr], facts: IndexFacts) -> bool:
   """True if ``idx_expr`` statically evaluates to ``n_expr - 1`` (handling negative-index wrap ``select``)."""
   e = _inline_local(idx_expr, defs)
+  while isinstance(e, ir.Cast) and is_lossless_int_cast(e.arg.type, e.type):
+    e = e.arg
   # Unwrap negative-index wrapper `select(lt(i, 0), add(i, n), i)`
   if isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3:
     cond, t_br, f_br = e.args

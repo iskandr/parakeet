@@ -105,6 +105,32 @@ def _collect_fn_result_uids(fn: ssa.Function) -> set[int]:
   return uids
 
 
+def _is_lossless_int_cast(src: ir.Type, dst: ir.Type) -> bool:
+  if isinstance(src, ir.BufType) or isinstance(dst, ir.BufType):
+    return False
+  s, d = src.strong, dst.strong
+  if s.kind not in "iu" or d.kind not in "iu":
+    return False
+  if s.kind == d.kind:
+    return d.bits >= s.bits
+  return s.kind == "u" and d.kind == "i" and d.bits > s.bits
+
+
+def _wrap_int_to_type(val: int, tp: ir.Type) -> int | None:
+  if isinstance(tp, ir.BufType):
+    return None
+  s = tp.strong
+  if s.kind == "u":
+    return val & ((1 << s.bits) - 1)
+  if s.kind == "i":
+    mask = (1 << s.bits) - 1
+    out = val & mask
+    if out >= (1 << (s.bits - 1)):
+      out -= 1 << s.bits
+    return out
+  return None
+
+
 def _make_dim_resolver(fn: ssa.Function):
   cdefs, parent = _build_dim_context(fn, None, None)
 
@@ -121,7 +147,7 @@ def _make_dim_resolver(fn: ssa.Function):
       return _chase(cdefs[("s", e.uid)], depth + 1)
     if isinstance(e, ir.Var) and ("v", e.uid) in cdefs:
       return _chase(cdefs[("v", e.uid)], depth + 1)
-    if isinstance(e, ir.Cast) and e.type.strong is Int64 and e.arg.type.strong.kind in "iu":
+    if isinstance(e, ir.Cast) and e.type.strong is Int64 and _is_lossless_int_cast(e.arg.type, e.type):
       return _chase(e.arg, depth + 1)
     return e
 
@@ -279,7 +305,12 @@ def _ssa_static_int(e: ir.Expr, cdefs: dict[tuple, ir.Expr], depth: int = 0) -> 
   if isinstance(e, ir.Var) and ("v", e.uid) in cdefs:
     return _ssa_static_int(cdefs[("v", e.uid)], cdefs, depth + 1)
   if isinstance(e, ir.Cast) and e.type.strong.kind in "iu" and e.arg.type.strong.kind in "iu":
-    return _ssa_static_int(e.arg, cdefs, depth + 1)
+    v = _ssa_static_int(e.arg, cdefs, depth + 1)
+    if v is None:
+      return None
+    if _is_lossless_int_cast(e.arg.type, e.type):
+      return v
+    return _wrap_int_to_type(v, e.type)
   if isinstance(e, ir.Prim) and len(e.args) == 2:
     a = _ssa_static_int(e.args[0], cdefs, depth + 1)
     b = _ssa_static_int(e.args[1], cdefs, depth + 1)
@@ -2111,7 +2142,7 @@ def _is_last_index_ssa(
     return False
   if isinstance(idx_expr, ssa.Val) and idx_expr.uid in const_defs:
     return _is_last_index_ssa(const_defs[idx_expr.uid], n_expr, const_defs, same_dim, depth + 1)
-  if isinstance(idx_expr, ir.Cast) and idx_expr.type.strong.kind in "iu" and idx_expr.arg.type.strong.kind in "iu":
+  if isinstance(idx_expr, ir.Cast) and _is_lossless_int_cast(idx_expr.arg.type, idx_expr.type):
     return _is_last_index_ssa(idx_expr.arg, n_expr, const_defs, same_dim, depth + 1)
   if isinstance(idx_expr, ir.Prim):
     if idx_expr.op == "sub" and len(idx_expr.args) == 2:
