@@ -41,6 +41,15 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul
+from .ad_builders import (
+  build_stage as _build_stage,
+)
+from .ad_builders import (
+  inline_stage as _inline_stage,
+)
+from .ad_builders import (
+  rebind_stage_batch as _rebind_stage_batch,
+)
 from .analysis import BufferInfo, IndexFacts
 from .lowering import row_major_index
 
@@ -87,60 +96,6 @@ def _buf_read_counts(stmts: list[Stmt], uids: set[int]) -> dict[int, int]:
           if isinstance(n, Load) and n.buf.uid in counts:
             counts[n.buf.uid] += 1
   return counts
-
-
-def _build_stage(
-  e: Expr,
-  idx_vars: tuple[Var, ...],
-  shape: tuple[Expr, ...],
-  assign_map: dict[int, Assign],
-  order_map: dict[int, int],
-  name_prefix: str,
-) -> TileStage:
-  used: set[int] = set()
-  stack: list[Expr] = [e]
-  while stack:
-    cur = stack.pop()
-    for node in ir.walk_expr(cur):
-      if isinstance(node, Var) and node.uid in assign_map and node.uid not in used:
-        used.add(node.uid)
-        stack.append(assign_map[node.uid].value)
-  dep_assigns = [assign_map[u] for u in sorted(used, key=lambda u: order_map[u])]
-  new_idx = tuple(Var(f"{name_prefix}_i{k}", I) for k in range(len(idx_vars)))
-  cl = Cloner({v.uid: nv for v, nv in zip(idx_vars, new_idx)})
-  for a in dep_assigns:
-    cl.var(a.var)
-  body: list[Stmt] = [cl.stmt(a) for a in dep_assigns]
-  val = cl.expr(e)
-  sbuf = Var(f"st_{name_prefix}", BufType(e.type.strong))
-  return TileStage(sbuf, shape, new_idx, body, val, Scope("stage"))
-
-
-def _rebind_stage_batch(st: TileStage, old_batch: tuple[Var, ...], new_batch: tuple[Var, ...]) -> TileStage:
-  if not old_batch:
-    return st
-  cl = Cloner({a.uid: b for a, b in zip(old_batch, new_batch)})
-  new_idx = tuple(cl.var(v) for v in st.index)
-  for sub in ir.walk_stmts(st.body):
-    if isinstance(sub, Assign):
-      cl.var(sub.var)
-  return TileStage(
-    st.buf,
-    st.shape,
-    new_idx,
-    [cl.stmt(x) for x in st.body],
-    cl.expr(st.value),
-    Scope("stage"),
-  )
-
-
-def _inline_stage(st: TileStage, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
-  cl = Cloner({v.uid: c for v, c in zip(st.index, coords)})
-  for s in st.body:
-    if isinstance(s, Assign):
-      cl.var(s.var)
-    out_stmts.append(cl.stmt(s))
-  return cl.expr(st.value)
 
 
 def _emit_dot_stage(

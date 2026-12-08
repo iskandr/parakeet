@@ -280,6 +280,53 @@ def emit_stage_axpy_pair(
   blk.append(ForRange(k, ZERO, dim, ONE, k_blk, Scope("loop"), simd=True))
 
 
+def build_stage(
+  e: Expr,
+  idx_vars: tuple[Var, ...],
+  shape: tuple[Expr, ...],
+  local_assigns: dict[int, Assign],
+  order_map: dict[int, int],
+  name_prefix: str,
+):
+  """Package pure expression ``e`` (with any needed local assigns) into a ``TileStage``."""
+  from ..ndtypes import BufType
+  from ..syntax import ir
+  from ..syntax.clone import Cloner
+  from ..syntax.ir import TileStage
+
+  dep_uids: set[int] = set()
+  stack: list[Expr] = [e]
+  while stack:
+    cur = stack.pop()
+    for node in ir.walk_expr(cur):
+      if isinstance(node, Var) and node.uid in local_assigns and node.uid not in dep_uids:
+        dep_uids.add(node.uid)
+        stack.append(local_assigns[node.uid].value)
+  dep_stmts = [local_assigns[u] for u in sorted(dep_uids, key=lambda u: order_map[u])]
+  new_idx = tuple(Var(f"{name_prefix}_{k}", I) for k in range(len(idx_vars)))
+  cl = Cloner({v.uid: nv for v, nv in zip(idx_vars, new_idx)})
+  for st in dep_stmts:
+    cl.var(st.var)
+  body = [cl.stmt(st) for st in dep_stmts]
+  val = cl.expr(e)
+  sbuf = Var(f"st_{name_prefix}", BufType(e.type.strong))
+  return TileStage(sbuf, shape, new_idx, body, val, Scope("stage"))
+
+
+def rebind_stage_batch(st, old_batch: tuple[Var, ...], new_batch: tuple[Var, ...]):
+  """Rebind batch index variables inside ``st`` to ``new_batch`` with fresh local/index vars."""
+  from ..syntax.clone import Cloner, defined
+  from ..syntax.ir import TileStage
+
+  if not old_batch or all(a is b for a, b in zip(old_batch, new_batch)):
+    return st
+  cl = Cloner({a.uid: b for a, b in zip(old_batch, new_batch)})
+  new_idx = tuple(cl.var(v) for v in st.index)
+  for v in defined(st.body).values():
+    cl.var(v)
+  return TileStage(st.buf, st.shape, new_idx, [cl.stmt(t) for t in st.body], cl.expr(st.value), Scope("stage"))
+
+
 def inline_stage(st, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
   """Clone a ``TileStage`` body at ``coords`` into ``out_stmts`` and return its scalar value."""
   from ..syntax.clone import Cloner, defined
