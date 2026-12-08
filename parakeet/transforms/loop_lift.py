@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..ndtypes import Bool, BufType, Int64, ScalarType
+from ..ssa.ir import VALID_SCATTER_OPS
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner
 from ..syntax.ir import (
@@ -78,10 +79,12 @@ from .algebraic_properties import (
   _SymOverflow,
   _weak_orderings,
   analyze_combiner_ir,
+  is_associative_primitive,
+  lookup_primitive_axiom,
 )
 from .analysis import AffineExpr, BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 
-_SCATTER_OPS = frozenset({"add", "mul", "min", "max"})
+_PRIMITIVE_SCATTER_OPS = VALID_SCATTER_OPS - frozenset({"fold", "fold_carry", "assign"})
 _COMBINER_LAW_CACHE: dict[object, tuple[CoupledGroupLaw, ...]] = {}
 _COMBINER_CACHE_LIMIT = 2048
 
@@ -406,14 +409,20 @@ def _dest_size_for_buf(buf: Var, fn: ir.Function, alloc_map: dict[int, Alloc]) -
 
 def _match_rmw_expr(
   val: Expr, buf: Var, idx: Expr, defs: dict[int, Expr], facts: IndexFacts
-) -> tuple[str, Expr, set[int]] | None:
-  """Match ``op(Load(buf, idx), rhs)`` or ``op(rhs, Load(buf, idx))`` for associative scatter ops.
+) -> tuple[str, Expr, set[int], Fold | None, bool, bool] | None:
+  """Match associative read-modify-write updates on ``Load(buf, idx)``.
 
-  Returns ``(op, rhs, rmw_var_uids)`` where ``rmw_var_uids`` are local temp Vars holding the
-  matched ``Load(buf, idx)`` that should be removed from the scatter body.
+  Queries :func:`lookup_primitive_axiom` for binary primitive RMW updates and falls back to
+  general :func:`analyze_combiner_ir` verification for arbitrary pure custom scalar RMW
+  expressions (returning ``op="fold"`` with the proven :class:`Fold` combiner).
+
+  Returns ``(op, rhs, rmw_var_uids, fold, associative, commutative)`` where ``rmw_var_uids``
+  are local temp Vars holding the matched ``Load(buf, idx)`` that should be removed from the
+  scatter body.
   """
   resolved = _resolve_expr(val, defs, set(), depth=4)
   idx_res = _resolve_expr(idx, defs, set(), depth=8)
+  buf_elt = buf.type.elt if isinstance(buf.type, BufType) else buf.type
 
   def _match_same_load(e: Expr) -> set[int] | None:
     used_rmw: set[int] = set()
@@ -430,24 +439,39 @@ def _match_rmw_expr(
         return used_rmw
     return None
 
-  if isinstance(resolved, Prim) and resolved.op in _SCATTER_OPS and len(resolved.args) == 2:
-    # Check both resolved args AND original args (to capture exact local temp var uids)
-    orig_args = val.args if isinstance(val, Prim) and val.op == resolved.op and len(val.args) == 2 else resolved.args
-    x, y = orig_args
-    rmw_x = _match_same_load(x)
-    if rmw_x is not None and not any(
-      isinstance(sub, Load) and sub.buf.uid == buf.uid for sub in ir.walk_expr(_resolve_expr(y, defs, set(), 4))
-    ):
-      return resolved.op, y, rmw_x
-    rmw_y = _match_same_load(y)
-    if rmw_y is not None and not any(
-      isinstance(sub, Load) and sub.buf.uid == buf.uid for sub in ir.walk_expr(_resolve_expr(x, defs, set(), 4))
-    ):
-      return resolved.op, x, rmw_y
+  def _make_prim_result(op: str, rhs_expr: Expr, rmw_uids: set[int], assoc: bool, comm: bool):
+    if op in _PRIMITIVE_SCATTER_OPS:
+      return op, rhs_expr, rmw_uids, None, assoc, comm
+    a_v = Var("sc_a", buf_elt)
+    b_v = Var("sc_b", buf_elt)
+    r_v = Var("sc_r", buf_elt)
+    fld = Fold(r_v, rhs_expr, a_v, b_v, [], ops.prim(op, (a_v, b_v), buf_elt), init=None, op="structured")
+    return "fold", rhs_expr, rmw_uids, fld, assoc, comm
+
+  if isinstance(resolved, Prim) and len(resolved.args) == 2:
+    ax = lookup_primitive_axiom(resolved.op, buf_elt)
+    if ax is not None and ax.associative.holds:
+      # Check both resolved args AND original args (to capture exact local temp var uids)
+      orig_args = val.args if isinstance(val, Prim) and val.op == resolved.op and len(val.args) == 2 else resolved.args
+      x, y = orig_args
+      rmw_x = _match_same_load(x)
+      if rmw_x is not None and not any(
+        isinstance(sub, Load) and sub.buf.uid == buf.uid for sub in ir.walk_expr(_resolve_expr(y, defs, set(), 4))
+      ):
+        return _make_prim_result(resolved.op, y, rmw_x, ax.associative.holds, ax.commutative.holds)
+      rmw_y = _match_same_load(y)
+      if (
+        rmw_y is not None
+        and ax.commutative.holds
+        and not any(
+          isinstance(sub, Load) and sub.buf.uid == buf.uid for sub in ir.walk_expr(_resolve_expr(x, defs, set(), 4))
+        )
+      ):
+        return _make_prim_result(resolved.op, x, rmw_y, ax.associative.holds, ax.commutative.holds)
+
   # Also handle select(rhs > Load(buf, idx), rhs, Load(buf, idx)) -> max (and < -> min)
   # Only for non-float buffers: on floats, select(rhs > old, rhs, old) ignores rhs=NaN,
   # whereas ScatterUpdate(op="max"/"min") uses NaN-propagating Prim("max"/"min").
-  buf_elt = buf.type.elt if isinstance(buf.type, BufType) else buf.type
   if (
     buf_elt.kind != "f"
     and isinstance(resolved, Prim)
@@ -467,7 +491,80 @@ def _match_rmw_expr(
         if not any(
           isinstance(sub, Load) and sub.buf.uid == buf.uid for sub in ir.walk_expr(_resolve_expr(t_v, defs, set(), 4))
         ):
-          return op, t_v, (rmw_f | rmw_cb)
+          return op, t_v, (rmw_f | rmw_cb), None, True, True
+
+  # General custom pure scalar RMW combiner (e.g. out[k] = out[k] + v + out[k] * v):
+  # replace every matched Load(buf, idx) with `a_v` and the unique external operand with `b_v`,
+  # then certify associativity + commutativity via analyze_combiner_ir.
+  if isinstance(buf_elt, ScalarType):
+    rmw_uids_custom: set[int] = set()
+    ext_vars: list[Var] = []
+    ext_uids: set[int] = set()
+    a_v = Var("sc_a", buf_elt)
+    valid_custom = True
+
+    def _subst_old(e: Expr, depth: int = 0) -> Expr:
+      nonlocal valid_custom
+      if not valid_custom or depth > 12:
+        valid_custom = False
+        return e
+      matched_u = _match_same_load(e)
+      if matched_u is not None:
+        rmw_uids_custom.update(matched_u)
+        return a_v
+      if isinstance(e, Load):
+        if e.buf.uid == buf.uid:
+          valid_custom = False
+          return e
+        valid_custom = False
+        return e
+      if isinstance(e, Var):
+        if e.uid in defs:
+          sub_def = defs[e.uid]
+          if any(
+            isinstance(n, Load) and n.buf.uid == buf.uid for n in ir.walk_expr(_resolve_expr(sub_def, defs, set(), 6))
+          ):
+            rmw_uids_custom.add(e.uid)
+            return _subst_old(sub_def, depth + 1)
+        if e.uid not in ext_uids:
+          ext_uids.add(e.uid)
+          ext_vars.append(e)
+        return e
+      if isinstance(e, Const):
+        return e
+      if isinstance(e, ir.Cast):
+        return ir.Cast(_subst_old(e.arg, depth + 1), e.type)
+      if isinstance(e, Prim):
+        return Prim(e.op, tuple(_subst_old(a, depth + 1) for a in e.args), e.type)
+      valid_custom = False
+      return e
+
+    cand_expr = _subst_old(val)
+    if (
+      valid_custom
+      and rmw_uids_custom
+      and len(ext_vars) == 1
+      and ext_vars[0].type.strong is buf_elt.strong
+      and cand_expr.type.strong is buf_elt.strong
+    ):
+      rhs_var = ext_vars[0]
+      b_v = Var("sc_b", buf_elt)
+      comb_expr = Cloner({rhs_var.uid: b_v}).expr(cand_expr)
+      laws = _analyze_combiner_cached([], [a_v], [b_v], [comb_expr])
+      if len(laws) == 1 and laws[0].associative and laws[0].commutative:
+        r_v = Var("sc_r", buf_elt)
+        tmp_c = Var("sc_c", buf_elt)
+        fld = Fold(
+          result=r_v,
+          value=rhs_var,
+          a=a_v,
+          b=b_v,
+          combine=[Assign(tmp_c, comb_expr)],
+          combined=tmp_c,
+          init=None,
+          op=laws[0].canonical_op or "structured",
+        )
+        return "fold", rhs_var, rmw_uids_custom, fld, True, True
   return None
 
 
@@ -549,7 +646,7 @@ def _try_lift_scatter(
     matched = _match_rmw_expr(st.value, st.buf, st.index, defs, facts)
     if matched is None:
       return None
-    op, rhs, st_rmw_uids = matched
+    op, rhs, st_rmw_uids, u_fold, u_assoc, u_comm = matched
     if not is_pure_expr(rhs):
       return None
     if common_idx is None:
@@ -562,7 +659,7 @@ def _try_lift_scatter(
         return None
     target_bufs.add(st.buf.uid)
     rmw_var_uids.update(st_rmw_uids)
-    updates.append(ScatterUpdate(buf=st.buf, value=rhs, op=op))
+    updates.append(ScatterUpdate(buf=st.buf, value=rhs, op=op, fold=u_fold, associative=u_assoc, commutative=u_comm))
 
   assert common_idx is not None and common_dest_size is not None
 
@@ -642,7 +739,17 @@ def _try_lift_scatter(
   else:
     new_where = None
     new_target = cl.expr(common_idx)
-  new_updates = [ScatterUpdate(buf=u.buf, value=cl.expr(u.value), op=u.op) for u in updates]
+  new_updates = [
+    ScatterUpdate(
+      buf=u.buf,
+      value=cl.expr(u.value),
+      op=u.op,
+      fold=u.fold,
+      associative=u.associative,
+      commutative=u.commutative,
+    )
+    for u in updates
+  ]
   if new_body and not any(isinstance(s, ReleaseScope) and s.scope is sc for s in new_body):
     new_body.append(ReleaseScope(sc))
   return [
@@ -655,7 +762,7 @@ def _try_lift_scatter(
       target=new_target,
       updates=new_updates,
       scope=sc,
-      parallel=True,
+      parallel=all(u.associative and u.commutative for u in new_updates),
       loc=None,
       where=new_where,
     ),
@@ -1015,7 +1122,7 @@ def _guarded_fold_ops(body, carried):
   def dependency(expr, state):
     if isinstance(expr, Var):
       return state.get(expr.uid)
-    if isinstance(expr, Prim) and len(expr.args) == 2 and expr.op in ops.ASSOCIATIVE:
+    if isinstance(expr, Prim) and len(expr.args) == 2 and is_associative_primitive(expr.op, expr.type):
       deps = [d for arg in expr.args if (d := dependency(arg, state)) is not None]
       if not deps:
         return None
@@ -1619,8 +1726,8 @@ def _analyze_component_reduce(
       laws = _analyze_combiner_cached(step_stmts, a_vars, b_vars, step_outs)
       if len(laws) == 1 and laws[0].associative:
         law = laws[0]
-        # Canonicalize single primitive ops (add/mul/min/max/and/or/bitand/bitor/bitxor)
-        if k == 1 and law.proof_method == "primitive" and law.canonical_op in ops.ASSOCIATIVE:
+        # Canonicalize single primitive ops proven associative by PRIMITIVE_AXIOMS
+        if k == 1 and law.proof_method == "primitive" and is_associative_primitive(law.canonical_op, a_vars[0].type):
           op_c = law.canonical_op
           assert op_c is not None
           elt = a_vars[0].type.strong
@@ -1671,7 +1778,7 @@ def _analyze_component_reduce(
         # Ensure non-primitive single-var folds have non-empty combine so lowering uses step()
         comb_blk = list(step_stmts)
         comb_outs = list(o_out)
-        if k == 1 and not comb_blk and op_name not in ops.ASSOCIATIVE:
+        if k == 1 and not comb_blk and not is_associative_primitive(op_name, o_a[0].type):
           tmp_r = Var(f"{o_acc[0].name}_c", o_a[0].type)
           comb_blk = [Assign(tmp_r, cast(comb_outs[0], tmp_r.type))]
           comb_outs = [tmp_r]

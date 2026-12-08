@@ -37,6 +37,7 @@ from . import (
   tile_scan,
   tiling,
 )
+from .algebraic_properties import collect_operator_folds
 from .analysis_context import AnalysisContext, current_analysis_context
 from .verify import LoweringLevel, verify, verify_level, verify_target_hull
 
@@ -272,7 +273,10 @@ def run(fn: ir.Function, options, trace=None) -> None:
         verify_level(fn, LoweringLevel.BUFFERIZED_OPS, "after ssa bufferize", verify_subs=False)
       if trace is not None:
         trace("ssa ir", fn)
+    pre_tile_folds: tuple = ()
     for name, apply in post_ssa_passes:
+      if name == "chunkwise scan" and (feats.has_reduces or feats.has_scans or feats.has_scatters):
+        pre_tile_folds = collect_operator_folds(fn)
       if name not in off:
         if _pass_needed(name, feats, options):
           _run_pass(name, apply)
@@ -283,6 +287,8 @@ def run(fn: ir.Function, options, trace=None) -> None:
     verify_level(fn, LoweringLevel.SCHEDULED_OPS, "after schedule", verify_subs=False)
   if trace is not None:
     trace("schedule", fn)
+  pre_lower_folds = collect_operator_folds(fn)
+  fn._op_folds = pre_lower_folds if len(pre_lower_folds) >= len(pre_tile_folds) else pre_tile_folds
   t_low0 = time.perf_counter()
   middle_end_ms = round((t_low0 - t_mid0) * 1e3, 3)
   target = getattr(options, "target", None)

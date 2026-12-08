@@ -52,7 +52,15 @@ from ..syntax.ir import (
   Var,
 )
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
-from .algebraic_properties import CoupledGroupLaw, analyze_combiner_ir, infer_fold_sign_fields
+from .algebraic_properties import (
+  CoupledGroupLaw,
+  analyze_combiner_ir,
+  analyze_fold_properties,
+  infer_fold_sign_fields,
+  is_associative_primitive,
+  is_commutative_fold,
+  lookup_primitive_axiom,
+)
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .contraction_layout import match_matrix_unit_plan
 from .lowering import Loops, identity, outer_expr, pure_defs, row_major_index
@@ -62,8 +70,6 @@ UNROLL_J = 4
 ROW_TILE = 32  # cache-tile row strip height for multi-core rectangular tiling
 MIN_STATIC_SIZE = 256  # maps known to be smaller than this are not worth tiling
 INTERCHANGE_TILE = 256  # L1-sized strip of contiguous output columns (256 * 8B = 2 KiB)
-COMMUTATIVE_OPS = frozenset({"add", "mul", "min", "max", "and", "or", "bitand", "bitor", "bitxor"})
-SAFE_IDENTITY_OPS = frozenset({"add", "mul", "and", "or", "bitand", "bitor", "bitxor"})
 GPU_REDUCE_SCALAR_TYPES = frozenset({"float32", "float64", "int32", "uint32", "int64", "uint64", "bool"})
 MAX_MONOID_STATE_REGS = 8
 
@@ -225,6 +231,25 @@ def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
   return True
 
 
+def _has_safe_primitive_identity(op: str | None, elt) -> bool:
+  """True when primitive ``op`` has a finite, NaN-safe identity representable by ``identity(op, elt)``."""
+  if op is None:
+    return False
+  ax = lookup_primitive_axiom(op, elt)
+  if ax is None or ax.identity is None:
+    return False
+  val = ax.identity.value
+  if isinstance(val, float) and not math.isfinite(val):
+    return False
+  if "nan-propagation" in ax.identity.caveats:
+    return False
+  # Order extrema (min/max) on integers use INT_MIN/INT_MAX; keep unseeded empty/NaN guards conservative
+  # by requiring non-extrema or matching lowering.identity().
+  if op in ("min", "max"):
+    return False
+  return identity(op, elt) is not None
+
+
 def analyze_fold_monoid(
   f: ir.Fold,
   *,
@@ -239,14 +264,15 @@ def analyze_fold_monoid(
   n_regs = len(state_types)
 
   # Fast path: single built-in associative primitive with no carries or custom combine block
-  if not f.combine and not f.carries and f.op in ops.ASSOCIATIVE:
-    has_safe_id = f.op in SAFE_IDENTITY_OPS and identity(f.op, f.a.type) is not None
+  if not f.combine and not f.carries and is_associative_primitive(f.op, f.a.type):
+    summary = analyze_fold_properties(f, red_body or ())
     return FoldMonoidInfo(
-      associative=True,
-      commutative=True,
+      associative=summary.associative.holds,
+      commutative=summary.commutative.holds,
       primitive_op=f.op,
-      has_safe_identity=has_safe_id,
+      has_safe_identity=_has_safe_primitive_identity(f.op, f.a.type),
       n_state_regs=1,
+      laws=summary.laws,
     )
 
   if not _combine_is_pure_gpu_scalar(f):
@@ -282,9 +308,15 @@ def analyze_fold_monoid(
   comm = assoc and all(law.commutative for law in laws)
   prim_op: str | None = None
   has_safe_id = False
-  if assoc and not f.carries and not f.combine and len(laws) == 1 and laws[0].canonical_op in ops.ASSOCIATIVE:
+  if (
+    assoc
+    and not f.carries
+    and not f.combine
+    and len(laws) == 1
+    and is_associative_primitive(laws[0].canonical_op, f.a.type)
+  ):
     prim_op = laws[0].canonical_op
-    has_safe_id = prim_op in SAFE_IDENTITY_OPS and identity(prim_op, f.a.type) is not None
+    has_safe_id = _has_safe_primitive_identity(prim_op, f.a.type)
   return FoldMonoidInfo(
     associative=assoc,
     commutative=comm,
@@ -418,7 +450,7 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
     return False
   if isinstance(s.shape[-1], Const) and s.shape[-1].value < 4:
     return False
-  if not all(f.op in COMMUTATIVE_OPS and not f.combine for f in red.folds):
+  if not all(not f.carries and is_commutative_fold(f, red.body) for f in red.folds):
     return False
   if len({f.init is not None for f in red.folds}) != 1:
     return False
@@ -487,7 +519,12 @@ def interchanged(
           step_lp.emit(Store(buf, pos, cast(val, f.a.type.strong)))
         else:
           cur = cast(Load(buf, pos), f.a.type)
-          step_lp.emit(Store(buf, pos, cast(ops.prim(f.op, (cur, val), f.a.type), f.a.type.strong)))
+          if not f.combine and f.op is not None and is_associative_primitive(f.op, f.a.type):
+            step_lp.emit(Store(buf, pos, cast(ops.prim(f.op, (cur, val), f.a.type), f.a.type.strong)))
+          else:
+            c_cloner = Cloner({f.a.uid: cur, f.b.uid: step_lp.tmp(val, "x")})
+            step_lp.block.extend(c_cloner.block(f.combine))
+            step_lp.emit(Store(buf, pos, cast(c_cloner.expr(f.combined), f.a.type.strong)))
 
     # 1. Initialize tile accumulators
     init_body: list = []
@@ -500,11 +537,13 @@ def interchanged(
     inner.emit(ForRange(t_init, ZERO, tile_len, ONE, init_body, Scope("loop"), simd=True))
 
     # 2. Sweep the reduction space, vectorizing across the contiguous tile of j
+    can_simd_step = not any(isinstance(st, If) for f in folds for st in ir.walk_stmts(f.combine))
+
     def step_k(k_lp: Loops, k_coords: tuple[Expr, ...]) -> None:
       t_step = Var("t", I)
       step_body: list = []
       emit_tile_step(k_lp.sub(step_body), t_step, k_coords, init_only=False)
-      k_lp.emit(ForRange(t_step, ZERO, tile_len, ONE, step_body, Scope("loop"), simd=True))
+      k_lp.emit(ForRange(t_step, ZERO, tile_len, ONE, step_body, Scope("loop"), simd=can_simd_step))
 
     if seeded:
       k_vars = tuple(Var("k", I) for _ in extent)

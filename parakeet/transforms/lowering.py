@@ -533,7 +533,14 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         inner.chunk(shape, s.index, iadd(start, 1), stop, steps(inner, local, p_local), s.scope, hint(s, local))
       else:  # the first element may not count: start from the identity instead
         for f, acc in zip(folds, local):
-          inner.emit(Assign(acc, identity(f.op, f.a.type)))
+          id_c = identity(f.op, f.a.type)
+          if id_c is None:
+            from .algebraic_properties import infer_fold_identity
+
+            id_proof = infer_fold_identity(f, s.body)
+            assert id_proof is not None
+            id_c = Const(id_proof.value, f.a.type)
+          inner.emit(Assign(acc, id_c))
         inner.chunk(shape, s.index, start, stop, steps(inner, local, p_local), s.scope)
       for f, buf, acc, pbufs, pas in zip(folds, partials, local, p_partials, p_local):
         inner.emit(Store(buf, chunk, cast(acc, f.a.type.strong)))

@@ -30,7 +30,7 @@ For conceptual guides and runnable examples, see [Operators](operators.md),
 
 ::: parakeet.Specialization
     options:
-      members: [operators, ir, algebra, footprint, source, kernels, signature]
+      members: [operators, ir, algebra, algebraic_signature, footprint, source, kernels, signature]
 
 ---
 
@@ -251,11 +251,22 @@ Lazy module-level boolean attribute (`bool`) that probes the local C toolchain o
 
 ## Data-parallel inspection & rewrites {#algebraic-inspection-rewrites}
 
-Algebraic properties and peak memory footprints are inferred per specialization
-on [`Specialization.algebra`](#parakeet.Specialization.algebra) and
+Algebraic properties, post-specialization algebraic type signatures, and peak memory footprints
+are inferred per specialization on [`Specialization.algebra`](#parakeet.Specialization.algebra),
+[`Specialization.algebraic_signature`](#parakeet.Specialization.algebraic_signature), and
 [`Specialization.footprint`](#parakeet.Specialization.footprint). See the
 [IR reference](ir-reference.md) for every `AlgebraicGraph`, `Index*`, and `parakeet.ssa.ir`
 node class.
+
+::: parakeet.algebraic_signature
+
+::: parakeet.AlgebraicSignature
+
+::: parakeet.OperatorAlgebraicProfile
+
+::: parakeet.PropertyProof
+
+::: parakeet.ElementProof
 
 ::: parakeet.inspect_algebraic_properties
 

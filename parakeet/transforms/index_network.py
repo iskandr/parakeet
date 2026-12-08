@@ -44,6 +44,7 @@ from .algebraic_properties import (
   extract_binary_combine_candidates_ir,
   folds_equivalent_ir,
   infer_semiring_ir,
+  is_associative_primitive,
 )
 from .analysis import IndexFacts, is_pure_expr
 from .lowering import row_major_index
@@ -420,7 +421,7 @@ def _extract_equation_combine(
   if not is_pure_expr(value) or value.type is not elt:
     return None
   # Fast path for standard primitive associative combine root
-  if isinstance(value, ir.Prim) and len(value.args) == 2 and value.op in ops.ASSOCIATIVE:
+  if isinstance(value, ir.Prim) and len(value.args) == 2 and is_associative_primitive(value.op, elt):
     prim_spec = BinaryOpSpec.from_prim(value.op, elt)
     sr = infer_semiring_ir(
       fold,
