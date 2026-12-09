@@ -10,6 +10,7 @@ from . import nn as _nn
 from .backends.device import DeviceArray
 from .dlpack import CudaDLPackBuffer
 from .errors import UnsupportedError
+from .lib.adverbs import custom_vjp as _custom_vjp
 from .lib.adverbs import map as _map
 from .lib.adverbs import scatter_add as _scatter_add
 from .lib.adverbs import stop_gradient
@@ -216,6 +217,186 @@ def _other(x, other):
   return other
 
 
+def _is_half_float(dt):
+  return (dt.kind == "f" and dt.itemsize == 2) or (dt.kind == "V" and dt.name == "bfloat16")
+
+
+def _acc_array(a):
+  return a.astype(np.float32) if _is_half_float(a.dtype) else a
+
+
+def _to_float(a):
+  return a if (a.dtype.kind == "f" or _is_half_float(a.dtype)) else a.astype(np.float32)
+
+
+def _normalize_reduce_dim(dim):
+  if isinstance(dim, tuple) and len(dim) == 0:
+    return None
+  return dim
+
+
+def _unbroadcast_to(arr, target):
+  out = arr
+  extra = out.ndim - target.ndim
+  if extra > 0:
+    for _ in arr.shape[:extra]:
+      out = np.sum(out, axis=0)
+  for k, d in enumerate(target.shape):
+    if d == 1:
+      out = np.sum(out, axis=k, keepdims=True)
+  return out
+
+
+@_custom_vjp
+def _torch_relu_arr(x):
+  return np.maximum(x, 0)
+
+
+def _torch_relu_fwd(x):
+  return np.maximum(x, 0), x
+
+
+def _torch_relu_bwd(x, g):
+  return (np.where(x > 0, g, 0),)
+
+
+_torch_relu_arr.defvjp(_torch_relu_fwd, _torch_relu_bwd)
+
+
+@_custom_vjp
+def _torch_sigmoid_arr(x):
+  return 1.0 / (1.0 + np.exp(-x))
+
+
+def _torch_sigmoid_fwd(x):
+  y = 1.0 / (1.0 + np.exp(-x))
+  return y, y
+
+
+def _torch_sigmoid_bwd(y, g):
+  return (g * y * (1.0 - y),)
+
+
+_torch_sigmoid_arr.defvjp(_torch_sigmoid_fwd, _torch_sigmoid_bwd)
+
+
+@_custom_vjp
+def _torch_silu_arr(x):
+  return x / (1.0 + np.exp(-x))
+
+
+def _torch_silu_fwd(x):
+  s = 1.0 / (1.0 + np.exp(-x))
+  return x * s, (x, s)
+
+
+def _torch_silu_bwd(res, g):
+  x, s = res
+  return (g * s * (1.0 + x * (1.0 - s)),)
+
+
+_torch_silu_arr.defvjp(_torch_silu_fwd, _torch_silu_bwd)
+
+
+@_custom_vjp
+def _torch_clamp_min_arr(x, lo):
+  return np.maximum(x, lo)
+
+
+def _torch_clamp_min_fwd(x, lo):
+  return np.maximum(x, lo), (x, lo)
+
+
+def _torch_clamp_min_bwd(res, g):
+  x, lo = res
+  return (np.where(x > lo, g, 0), np.sum(np.where(x < lo, g, 0)))
+
+
+_torch_clamp_min_arr.defvjp(_torch_clamp_min_fwd, _torch_clamp_min_bwd)
+
+
+@_custom_vjp
+def _torch_clamp_max_arr(x, hi):
+  return np.minimum(x, hi)
+
+
+def _torch_clamp_max_fwd(x, hi):
+  return np.minimum(x, hi), (x, hi)
+
+
+def _torch_clamp_max_bwd(res, g):
+  x, hi = res
+  return (np.where(x < hi, g, 0), np.sum(np.where(x > hi, g, 0)))
+
+
+_torch_clamp_max_arr.defvjp(_torch_clamp_max_fwd, _torch_clamp_max_bwd)
+
+
+@_custom_vjp
+def _torch_clamp_both_arr(x, lo, hi):
+  return np.minimum(np.maximum(x, lo), hi)
+
+
+def _torch_clamp_both_fwd(x, lo, hi):
+  return np.minimum(np.maximum(x, lo), hi), (x, lo, hi)
+
+
+def _torch_clamp_both_bwd(res, g):
+  x, lo, hi = res
+  return (
+    np.where((x > lo) & (x < hi), g, 0),
+    np.sum(np.where(x < lo, g, 0)),
+    np.sum(np.where(x > hi, g, 0)),
+  )
+
+
+_torch_clamp_both_arr.defvjp(_torch_clamp_both_fwd, _torch_clamp_both_bwd)
+
+
+@_custom_vjp
+def _torch_maximum_arr(a, b):
+  return np.maximum(a, b)
+
+
+def _torch_maximum_fwd(a, b):
+  return np.maximum(a, b), (a, b)
+
+
+def _torch_maximum_bwd(res, g):
+  a, b = res
+  half = g * 0.5
+  nan_any = np.isnan(a) | np.isnan(b)
+  eq = a == b
+  da = np.where(a > b, g, np.where(eq, half, np.where(nan_any, g, 0)))
+  db = np.where(b > a, g, np.where(eq, half, np.where(nan_any, g, 0)))
+  return (_unbroadcast_to(da, a), _unbroadcast_to(db, b))
+
+
+_torch_maximum_arr.defvjp(_torch_maximum_fwd, _torch_maximum_bwd)
+
+
+@_custom_vjp
+def _torch_minimum_arr(a, b):
+  return np.minimum(a, b)
+
+
+def _torch_minimum_fwd(a, b):
+  return np.minimum(a, b), (a, b)
+
+
+def _torch_minimum_bwd(res, g):
+  a, b = res
+  half = g * 0.5
+  nan_any = np.isnan(a) | np.isnan(b)
+  eq = a == b
+  da = np.where(a < b, g, np.where(eq, half, np.where(nan_any, g, 0)))
+  db = np.where(b < a, g, np.where(eq, half, np.where(nan_any, g, 0)))
+  return (_unbroadcast_to(da, a), _unbroadcast_to(db, b))
+
+
+_torch_minimum_arr.defvjp(_torch_minimum_fwd, _torch_minimum_bwd)
+
+
 @dataclass(eq=False)
 class Tensor:
   __parakeet_record__ = True
@@ -333,17 +514,16 @@ class Tensor:
     return Tensor(np.asarray(np.mean(self.values, axis=dim, keepdims=keepdim)).astype(self.values.dtype))
 
   def relu(self):
-    return Tensor(np.maximum(self.values, 0))
+    a = self.values
+    if a.dtype.kind == "f" or _is_half_float(a.dtype):
+      return Tensor(_torch_relu_arr(a))
+    return Tensor(np.maximum(a, 0))
 
   def tanh(self):
-    if self.values.dtype.kind != "f":
-      raise TypeError("tanh requires a floating-point tensor")
-    return Tensor(np.tanh(self.values))
+    return Tensor(np.tanh(_to_float(self.values)))
 
   def exp(self):
-    if self.values.dtype.kind != "f":
-      raise TypeError("exp requires a floating-point tensor")
-    return Tensor(np.exp(self.values))
+    return Tensor(np.exp(_to_float(self.values)))
 
   def clone(self):
     return Tensor(self.values.copy())
@@ -394,17 +574,34 @@ class Tensor:
 
   def clamp(self, min=None, max=None):
     a = self.values
+    is_f = a.dtype.kind == "f" or _is_half_float(a.dtype)
+    if min is not None and max is not None:
+      lo = _other(a, min)
+      hi = _other(a, max)
+      if is_f and not isinstance(min, Tensor) and not isinstance(max, Tensor):
+        return Tensor(_torch_clamp_both_arr(a, np.asarray(lo, dtype=a.dtype), np.asarray(hi, dtype=a.dtype)))
+      return Tensor(np.minimum(np.maximum(a, lo), hi))
     if min is not None:
-      a = np.maximum(a, min)
+      lo = _other(a, min)
+      if is_f and not isinstance(min, Tensor):
+        return Tensor(_torch_clamp_min_arr(a, np.asarray(lo, dtype=a.dtype)))
+      return Tensor(np.maximum(a, lo))
     if max is not None:
-      a = np.minimum(a, max)
+      hi = _other(a, max)
+      if is_f and not isinstance(max, Tensor):
+        return Tensor(_torch_clamp_max_arr(a, np.asarray(hi, dtype=a.dtype)))
+      return Tensor(np.minimum(a, hi))
     return Tensor(a)
 
   def rsqrt(self):
-    return Tensor(1.0 / np.sqrt(self.values))
+    return Tensor(1.0 / np.sqrt(_to_float(self.values)))
 
   def sigmoid(self):
-    return Tensor(1.0 / (1.0 + np.exp(-self.values)))
+    a = _to_float(self.values)
+    out_dt = a.dtype
+    acc = _acc_array(a)
+    y = _torch_sigmoid_arr(acc)
+    return Tensor(y.astype(out_dt) if y.dtype != out_dt else y)
 
   def silu(self):
     return silu(self)
@@ -416,10 +613,10 @@ class Tensor:
     return Tensor(np.abs(self.values))
 
   def sqrt(self):
-    return Tensor(np.sqrt(self.values))
+    return Tensor(np.sqrt(_to_float(self.values)))
 
   def log(self):
-    return Tensor(np.log(self.values))
+    return Tensor(np.log(_to_float(self.values)))
 
   def tril(self, diagonal=0):
     return tril(self, diagonal=diagonal)
@@ -428,6 +625,7 @@ class Tensor:
     return triu(self, diagonal=diagonal)
 
   def var(self, dim=None, unbiased=True, keepdim=False, *, correction=None):
+    dim = _normalize_reduce_dim(dim)
     ddof = (1 if unbiased else 0) if correction is None else correction
     a = self.values
     m = np.mean(a, axis=dim, keepdims=True)
@@ -447,6 +645,7 @@ class Tensor:
     return Tensor(np.sqrt(self.var(dim=dim, unbiased=unbiased, keepdim=keepdim, correction=correction).values))
 
   def prod(self, dim=None, keepdim=False):
+    dim = _normalize_reduce_dim(dim)
     return Tensor(np.asarray(np.prod(self.values, axis=dim, keepdims=keepdim)))
 
   def argmax(self, dim=None, keepdim=False):
@@ -456,9 +655,11 @@ class Tensor:
     return Tensor(np.asarray(np.argmin(self.values, axis=dim, keepdims=keepdim)))
 
   def any(self, dim=None, keepdim=False):
+    dim = _normalize_reduce_dim(dim)
     return Tensor(np.asarray(np.any(self.values, axis=dim, keepdims=keepdim)))
 
   def all(self, dim=None, keepdim=False):
+    dim = _normalize_reduce_dim(dim)
     return Tensor(np.asarray(np.all(self.values, axis=dim, keepdims=keepdim)))
 
   def float(self):
@@ -566,12 +767,47 @@ def relu(input, inplace=False):
   return input.relu()
 
 
-def softmax(input, dim):
+def _softmax_core(input, dim, *, log: bool, dtype=None):
   a = input.values
-  acc = a.astype(np.float32) if a.dtype.kind == "f" and a.dtype.itemsize == 2 else a
-  e = np.exp(acc - np.max(acc, axis=dim, keepdims=True))
-  result = e / np.sum(e, axis=dim, keepdims=True)
-  return Tensor(result.astype(a.dtype))
+  if dtype is not None:
+    np_dt = _torch_to_np_dtype(dtype)
+    if np_dt is None:
+      import torch
+
+      if dtype == torch.bfloat16:
+        import ml_dtypes
+
+        np_dt = np.dtype(ml_dtypes.bfloat16)
+      else:
+        np_dt = np.dtype(dtype)
+    out_dt = np_dt
+  else:
+    out_dt = a.dtype
+
+  if a.ndim == 0:
+    if dim != 0 and dim != -1:
+      raise IndexError("Dimension out of range")
+    val = np.zeros((), dtype=out_dt) if log else np.ones((), dtype=out_dt)
+    return Tensor(val)
+
+  d = dim if dim >= 0 else a.ndim + dim
+  if d < 0 or d >= a.ndim:
+    raise IndexError("Dimension out of range")
+  if a.shape[d] == 0:
+    return Tensor(np.empty(a.shape, dtype=out_dt))
+
+  acc = _acc_array(a)
+  shifted = acc - np.max(acc, axis=d, keepdims=True)
+  if log:
+    result = shifted - np.log(np.sum(np.exp(shifted), axis=d, keepdims=True))
+  else:
+    e = np.exp(shifted)
+    result = e / np.sum(e, axis=d, keepdims=True)
+  return Tensor(result.astype(out_dt) if result.dtype != out_dt else result)
+
+
+def softmax(input, dim, _stacklevel=3, dtype=None):
+  return _softmax_core(input, dim, log=False, dtype=dtype)
 
 
 def add(input, other, *, alpha=1):
@@ -604,9 +840,13 @@ def div(input, other, *, rounding_mode=None):
   if rounding_mode == "trunc":
     if a.dtype.kind == "f":
       return Tensor(np.trunc(a / b).astype(a.dtype))
-    q = np.floor_divide(np.abs(a), np.abs(b))
-    same_sign = (a >= 0) == (b >= 0)
-    return Tensor(np.where(same_sign, q, -q).astype(a.dtype))
+    q = np.floor_divide(a, b)
+    if a.dtype.kind == "u":
+      return Tensor(q.astype(a.dtype))
+    rem = np.remainder(a, b)
+    diff_sign = (a < 0) != (b < 0)
+    adj = np.where((rem != 0) & diff_sign, 1, 0)
+    return Tensor((q + adj).astype(a.dtype))
   raise ValueError(f"unsupported rounding_mode {rounding_mode!r}")
 
 
@@ -617,11 +857,19 @@ def pow(input, exponent):  # noqa: A001
 
 
 def maximum(input, other):
-  return Tensor(np.maximum(input.values, _other(input.values, other)))
+  a = input.values
+  b = _other(a, other)
+  if isinstance(other, Tensor) and (a.dtype.kind == "f" or _is_half_float(a.dtype)):
+    return Tensor(_torch_maximum_arr(a, b))
+  return Tensor(np.maximum(a, b))
 
 
 def minimum(input, other):
-  return Tensor(np.minimum(input.values, _other(input.values, other)))
+  a = input.values
+  b = _other(a, other)
+  if isinstance(other, Tensor) and (a.dtype.kind == "f" or _is_half_float(a.dtype)):
+    return Tensor(_torch_minimum_arr(a, b))
+  return Tensor(np.minimum(a, b))
 
 
 def cumsum(input, dim, *, dtype=None):
@@ -813,19 +1061,19 @@ def layer_norm(input, normalized_shape, weight=None, bias=None, eps=1e-5):
     if a.shape[a.ndim - len(shape) + i] != width:
       raise ValueError("normalized shape does not match input")
     size *= width
-  rows = a.reshape(a.shape[: -len(shape)] + (size,))
+  acc = _acc_array(a)
+  rows = acc.reshape(a.shape[: -len(shape)] + (size,))
   delta = rows - np.mean(rows, axis=-1, keepdims=True)
-  normalized = delta / np.sqrt(np.mean(delta * delta, axis=-1, keepdims=True) + eps)
-  result = Tensor(normalized.reshape(a.shape))
+  normalized = (delta / np.sqrt(np.mean(delta * delta, axis=-1, keepdims=True) + eps)).reshape(a.shape)
   if weight is not None:
     if weight.shape != shape:
       raise ValueError("layer normalization weight has the wrong shape")
-    result = result * weight
+    normalized = normalized * _acc_array(weight.values)
   if bias is not None:
     if bias.shape != shape:
       raise ValueError("layer normalization bias has the wrong shape")
-    result = result + bias
-  return result
+    normalized = normalized + _acc_array(bias.values)
+  return Tensor(normalized.astype(a.dtype) if normalized.dtype != a.dtype else normalized)
 
 
 def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, scale_grad_by_freq=False, sparse=False):
@@ -842,14 +1090,30 @@ def embedding(input, weight, padding_idx=None, max_norm=None, norm_type=2.0, sca
 def where(condition, input, other):
   if condition.values.dtype != np.bool_:
     raise TypeError("where requires a boolean condition")
-  return Tensor(np.where(condition.values, input.values, _other(input.values, other)))
+  cond = condition.values
+  in_t = isinstance(input, Tensor)
+  ot_t = isinstance(other, Tensor)
+  if in_t and ot_t:
+    a = input.values
+    b = _other(a, other)
+    return Tensor(np.where(cond, a, b))
+  if in_t:
+    a = input.values
+    return Tensor(np.where(cond, a, np.asarray(other, dtype=a.dtype)))
+  if ot_t:
+    b = other.values
+    return Tensor(np.where(cond, np.asarray(input, dtype=b.dtype), b))
+  dt = np.float32 if isinstance(input, float) or isinstance(other, float) else np.int64
+  return Tensor(np.where(cond, np.asarray(input, dtype=dt), np.asarray(other, dtype=dt)))
 
 
 def amax(input, dim=None, keepdim=False):
+  dim = _normalize_reduce_dim(dim)
   return Tensor(np.asarray(np.max(input.values, axis=dim, keepdims=keepdim)))
 
 
 def amin(input, dim=None, keepdim=False):
+  dim = _normalize_reduce_dim(dim)
   return Tensor(np.asarray(np.min(input.values, axis=dim, keepdims=keepdim)))
 
 
@@ -877,13 +1141,17 @@ def rms_norm(input, normalized_shape, weight=None, eps=None):
     if a.shape[a.ndim - len(shape) + i] != width:
       raise ValueError("normalized shape does not match input")
     size *= width
-  eps_v = 1e-6 if eps is None else eps
-  rows = a.reshape(a.shape[: -len(shape)] + (size,))
+  acc = _acc_array(a)
+  if eps is None:
+    eps_v = 2.220446049250313e-16 if acc.dtype == np.float64 else 1.1920928955078125e-7
+  else:
+    eps_v = eps
+  rows = acc.reshape(a.shape[: -len(shape)] + (size,))
   inv_rms = 1.0 / np.sqrt(np.mean(rows * rows, axis=-1, keepdims=True) + eps_v)
-  result = Tensor((rows * inv_rms).reshape(a.shape))
+  normed = (rows * inv_rms).reshape(a.shape)
   if weight is not None:
-    result = result * weight
-  return result
+    normed = normed * _acc_array(weight.values)
+  return Tensor(normed.astype(a.dtype) if normed.dtype != a.dtype else normed)
 
 
 def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
@@ -894,17 +1162,17 @@ def group_norm(input, num_groups, weight=None, bias=None, eps=1e-5):
   tail = 1
   for d in rest:
     tail *= d
-  grouped = a.reshape((n, num_groups, g_size * tail))
+  acc = _acc_array(a)
+  grouped = acc.reshape((n, num_groups, g_size * tail))
   delta = grouped - np.mean(grouped, axis=-1, keepdims=True)
   normed = (delta / np.sqrt(np.mean(delta * delta, axis=-1, keepdims=True) + eps)).reshape(a.shape)
-  res = Tensor(normed)
   if weight is not None:
     w_shape = (1, c) + (1,) * len(rest)
-    res = res * Tensor(weight.values.reshape(w_shape))
+    normed = normed * _acc_array(weight.values).reshape(w_shape)
   if bias is not None:
     b_shape = (1, c) + (1,) * len(rest)
-    res = res + Tensor(bias.values.reshape(b_shape))
-  return res
+    normed = normed + _acc_array(bias.values).reshape(b_shape)
+  return Tensor(normed.astype(a.dtype) if normed.dtype != a.dtype else normed)
 
 
 def conv1d(input, weight, bias=None, stride=1, padding=0, dilation=1, groups=1):
@@ -1039,18 +1307,17 @@ def tensordot(a, b, dims=2):
 
 
 def log_softmax(input, dim, _stacklevel=3, dtype=None):
-  if dtype is not None:
-    raise ValueError("log_softmax dtype override is unsupported")
-  x = input.values
-  shifted = x - np.max(x, axis=dim, keepdims=True)
-  return Tensor(shifted - np.log(np.sum(np.exp(shifted), axis=dim, keepdims=True)))
+  return _softmax_core(input, dim, log=True, dtype=dtype)
 
 
 def silu(input, inplace=False):
   if inplace:
     raise ValueError("inplace SiLU is unsupported")
-  x = input.values
-  return Tensor(x / (1 + np.exp(-x)))
+  x = _to_float(input.values)
+  out_dt = x.dtype
+  acc = _acc_array(x)
+  y = _torch_silu_arr(acc)
+  return Tensor(y.astype(out_dt) if y.dtype != out_dt else y)
 
 
 def gelu(input, approximate="none"):
@@ -1080,33 +1347,43 @@ def scaled_dot_product_attention(
   if is_causal and attn_mask is not None:
     raise ValueError("causal attention takes no additional mask")
   q, k, v = query.values, key.values, value.values
+  out_dt = q.dtype
+  if k.shape[-2] == 0:
+    return Tensor(np.zeros(q.shape[:-1] + (v.shape[-1],), dtype=out_dt))
+  q_acc = _acc_array(q)
+  k_acc = _acc_array(k)
+  v_acc = _acc_array(v)
   if scale is None:
-    sc = np.float32(q.shape[-1] ** -0.5) if q.dtype == np.float32 else (q.shape[-1] ** -0.5)
+    sc = np.float32(q.shape[-1] ** -0.5) if q_acc.dtype == np.float32 else (q.shape[-1] ** -0.5)
   else:
     sc = scale
-  scaled = np.matmul(q, np.swapaxes(k, -1, -2)) * sc
+  scaled = np.matmul(q_acc, np.swapaxes(k_acc, -1, -2)) * sc
   if is_causal:
     allowed = np.arange(k.shape[-2])[None, :] <= np.arange(q.shape[-2])[:, None]
     scaled = np.where(allowed, scaled, -np.inf)
     peak = np.max(scaled, axis=-1, keepdims=True)
     e = np.exp(scaled - peak)
-    return Tensor(np.matmul(e / np.sum(e, axis=-1, keepdims=True), v).copy())
+    out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
+    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
   if attn_mask is None:
     peak = np.max(scaled, axis=-1, keepdims=True)
     e = np.exp(scaled - peak)
-    return Tensor(np.matmul(e / np.sum(e, axis=-1, keepdims=True), v).copy())
+    out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
+    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
   m = attn_mask.values
   if m.dtype == np.bool_:
     scaled = np.where(m, scaled, -np.inf)
     peak = np.max(scaled, axis=-1, keepdims=True)
     e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
     total = np.sum(e, axis=-1, keepdims=True)
-    return Tensor(np.matmul(e / np.where(total == 0, 1, total), v).copy())
-  scaled = scaled + m
+    out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
+    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
+  scaled = scaled + _acc_array(m)
   peak = np.max(scaled, axis=-1, keepdims=True)
   e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
   total = np.sum(e, axis=-1, keepdims=True)
-  return Tensor(np.matmul(e / np.where(total == 0, 1, total), v).copy())
+  out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
+  return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
 
 
 def _class_index(label, classes, ignored):
@@ -1508,6 +1785,7 @@ def _register_optional_torch():
     ("prod", Tensor.prod),
     ("argmax", Tensor.argmax),
     ("argmin", Tensor.argmin),
+    ("log_softmax", log_softmax),
   ):
     target = getattr(torch, name)
     if fn.__qualname__.startswith("Tensor."):
@@ -1515,18 +1793,21 @@ def _register_optional_torch():
     else:
       source(target, name="torch." + name)(fn)
 
-  def unary(name):
+  def unary(name, *, promote_float: bool):
     ufunc = getattr(np, name)
 
     def lower(el, input):
-      if input.values.elt.kind != "f":
-        raise el.error(UnsupportedError, f"torch.{name} expects a floating-point tensor in this adapter")
-      return Tensor(el.call(ufunc, [input.values]))
+      arr = input.values
+      if promote_float and arr.elt.kind != "f":
+        arr = el.call(np.asarray, [arr], {"dtype": TypeVal(Float32)})
+      return Tensor(el.call(ufunc, [arr]))
 
     return lower
 
-  for name in ("sin", "cos", "log", "log1p", "expm1", "sqrt", "floor", "ceil", "abs", "isnan", "isfinite"):
-    register(getattr(torch, name), name="torch." + name)(unary(name))
+  for name in ("sin", "cos", "log", "log1p", "expm1", "sqrt"):
+    register(getattr(torch, name), name="torch." + name)(unary(name, promote_float=True))
+  for name in ("floor", "ceil", "abs", "isnan", "isfinite"):
+    register(getattr(torch, name), name="torch." + name)(unary(name, promote_float=False))
   for fn in (
     linear,
     relu,
@@ -1652,8 +1933,16 @@ def torch_op(fn):
           res_tensors = tuple(to_torch(b) for b in saved_bufs)
           out_saved = [outputs[idx] for kind, idx in split.res_sources if kind == "out"]
           ctx.out_save_map = tuple((kind, idx) for kind, idx in split.res_sources)
+          ctx.out_meta = tuple((tuple(y.shape), y.dtype, y.device) for y in outputs)
           ctx.save_for_backward(*primals, *res_tensors, *out_saved)
-          ctx.mark_non_differentiable(*(y for y in outputs if not y.is_floating_point()))
+          deps = split.out_input_deps
+          non_diff = tuple(
+            y
+            for o, y in enumerate(outputs)
+            if not y.is_floating_point() or (o < len(deps) and not any(inputs[i].requires_grad for i in deps[o]))
+          )
+          if non_diff:
+            ctx.mark_non_differentiable(*non_diff)
           return outputs if split.multiple else outputs[0]
 
         ctx.split = None
@@ -1690,7 +1979,10 @@ def torch_op(fn):
           bwd_leaves.extend(ctx.saved_scalars)
           for out_i in split.ct_out_indices:
             ct = cotangents[out_i]
-            if not ct.is_contiguous():
+            if ct is None:
+              sh, dt, dev = ctx.out_meta[out_i]
+              ct = torch.zeros(sh, dtype=dt, device=dev)
+            elif not ct.is_contiguous():
               ct = ct.contiguous()
             bwd_leaves.append(from_torch(ct.detach()).values)
           grads = split.bwd_spec.run(bwd_leaves)
