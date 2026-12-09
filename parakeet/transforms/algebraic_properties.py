@@ -3056,9 +3056,15 @@ def _is_nonpos_sym(v: Any) -> bool:
         if pos_a is not None:
           pos_sym = _Rat(_Poly.atom(pos_a)) if not isinstance(pos_a, (_MaxSet, _MinSet)) else pos_a
           neg_sym = _Rat(_Poly.atom(neg_a)) if not isinstance(neg_a, (_MaxSet, _MinSet)) else neg_a
-          if isinstance(neg_a, _MaxSet) and any(_sym_equal(t, pos_sym) for t in neg_a.terms):
+          if isinstance(neg_a, _MaxSet) and (
+            any(_sym_equal(t, pos_sym) for t in neg_a.terms)
+            or (isinstance(pos_a, _MaxSet) and all(any(_sym_equal(t, s) for t in neg_a.terms) for s in pos_a.terms))
+          ):
             return True
-          if isinstance(pos_a, _MinSet) and any(_sym_equal(t, neg_sym) for t in pos_a.terms):
+          if isinstance(pos_a, _MinSet) and (
+            any(_sym_equal(t, neg_sym) for t in pos_a.terms)
+            or (isinstance(neg_a, _MinSet) and all(any(_sym_equal(t, s) for t in pos_a.terms) for s in neg_a.terms))
+          ):
             return True
     return False
   if isinstance(v, _Piecewise):
@@ -3128,11 +3134,15 @@ def _collect_inf_sentinel_fields(
   var_defs: dict[int, list[ir.Expr]] = {}
   var_inf: dict[int, int] = {}
   sentinel_fields: dict[int, set[int]] = {}
-  work: list[tuple[ir.Expr, int]] = []
+  # Worklist entries: (expr, sentinel_tag, widen_nan_to_inf).
+  # When widen_nan_to_inf is True (e.g. from explicit isnan/isinf/isfinite or self-comparison x != x),
+  # backward propagation of NaN (0) through arithmetic ops also requests +/-inf (-1, +1) because
+  # operations like inf - inf, (+inf) + (-inf), 0 * inf, and inf / inf produce intermediate NaNs.
+  work: list[tuple[ir.Expr, int, bool]] = []
 
-  def _enqueue(e: ir.Expr, signs: tuple[int, ...]) -> None:
+  def _enqueue(e: ir.Expr, signs: tuple[int, ...], widen_inf: bool = False) -> None:
     for s in signs:
-      work.append((e, s))
+      work.append((e, s, widen_inf))
 
   def _scan_expr(e: ir.Expr) -> None:
     if isinstance(e, ir.Prim):
@@ -3141,16 +3151,18 @@ def _collect_inf_sentinel_fields(
         s0 = _const_inf_sign_strict(e.args[0], var_inf)
         s1 = _const_inf_sign_strict(e.args[1], var_inf)
         if s0 is not None and s1 is None:
-          _enqueue(e.args[1], (s0, 0))
+          _enqueue(e.args[1], (s0, 0), widen_inf=True)
         elif s1 is not None and s0 is None:
-          _enqueue(e.args[0], (s1, 0))
+          _enqueue(e.args[0], (s1, 0), widen_inf=True)
         elif e.args[0].type.kind == "f" or e.args[1].type.kind == "f":
-          _enqueue(e.args[0], (0,))
-          _enqueue(e.args[1], (0,))
+          self_cmp = ir.same(e.args[0], e.args[1])
+          _enqueue(e.args[0], (0,), widen_inf=self_cmp)
+          if not self_cmp:
+            _enqueue(e.args[1], (0,), widen_inf=False)
       elif op in ("isinf", "isfinite") and len(e.args) == 1:
-        _enqueue(e.args[0], (-1, 0, 1))
+        _enqueue(e.args[0], (-1, 0, 1), widen_inf=True)
       elif op == "isnan" and len(e.args) == 1:
-        _enqueue(e.args[0], (0,))
+        _enqueue(e.args[0], (0,), widen_inf=True)
       for a in e.args:
         _scan_expr(a)
     elif isinstance(e, ir.Cast):
@@ -3182,57 +3194,60 @@ def _collect_inf_sentinel_fields(
   for oe in out_exprs:
     _scan_expr(oe)
 
-  seen_vars: set[tuple[int, int]] = set()
-  seen_exprs: set[tuple[int, int]] = set()
+  seen_vars: set[tuple[int, int, bool]] = set()
+  seen_exprs: set[tuple[int, int, bool]] = set()
   work_pops = 0
   while work:
-    e, sign = work.pop()
+    e, sign, widen_inf = work.pop()
     work_pops += 1
     if isinstance(e, ir.Var):
       if e.uid in input_field:
         sentinel_fields.setdefault(input_field[e.uid], set()).add(sign)
         continue
-      vkey = (e.uid, sign)
+      vkey = (e.uid, sign, widen_inf)
       if vkey in seen_vars:
         continue
       seen_vars.add(vkey)
       for d in var_defs.get(e.uid, ()):
-        work.append((d, sign))
+        work.append((d, sign, widen_inf))
       continue
-    ekey = (id(e), sign)
+    ekey = (id(e), sign, widen_inf)
     if ekey in seen_exprs:
       continue
     seen_exprs.add(ekey)
     if isinstance(e, ir.Cast):
       if e.type.kind == "f" and e.arg.type.kind == "f":
-        work.append((e.arg, sign))
+        work.append((e.arg, sign, widen_inf))
       else:
         for s in (-1, 0, 1):
-          work.append((e.arg, s))
+          work.append((e.arg, s, widen_inf))
       continue
     if isinstance(e, ir.Prim):
       op = e.op
       if op == "neg" and len(e.args) == 1:
-        work.append((e.args[0], -sign if sign != 0 else 0))
+        work.append((e.args[0], -sign if sign != 0 else 0, widen_inf))
       elif op == "pos" and len(e.args) == 1:
-        work.append((e.args[0], sign))
+        work.append((e.args[0], sign, widen_inf))
       elif op in ("max", "min") and len(e.args) == 2:
-        work.append((e.args[0], sign))
-        work.append((e.args[1], sign))
+        work.append((e.args[0], sign, widen_inf))
+        work.append((e.args[1], sign, widen_inf))
       elif op in ("abs", "fabs") and len(e.args) == 1:
         if sign == 1:
-          work.append((e.args[0], -1))
-          work.append((e.args[0], 1))
+          work.append((e.args[0], -1, widen_inf))
+          work.append((e.args[0], 1, widen_inf))
         elif sign == 0:
-          work.append((e.args[0], 0))
+          work.append((e.args[0], 0, widen_inf))
       elif op == "select" and len(e.args) == 3:
-        work.append((e.args[1], sign))
-        work.append((e.args[2], sign))
+        work.append((e.args[1], sign, widen_inf))
+        work.append((e.args[2], sign, widen_inf))
       else:
-        child_signs = (0,) if sign == 0 else (-1, 1)
+        if sign == 0:
+          child_signs: tuple[int, ...] = (-1, 0, 1) if widen_inf else (0,)
+        else:
+          child_signs = (-1, 1)
         for a in e.args:
           for cs in child_signs:
-            work.append((a, cs))
+            work.append((a, cs, widen_inf))
 
   if _stats is not None:
     _stats["var_expansions"] = len(seen_vars)
@@ -3405,7 +3420,12 @@ def _eval_ir_expr_sym_fin(
         if isinstance(v0, _Rat) and v0.is_zero() and isinstance(v1, _Rat) and v1.is_poly():
           if _is_strictly_positive_poly(v1.num, positive_vars):
             return (_BOOL_TRUE if op in ("ne", "lt", "le") else _BOOL_FALSE), _FIN_UNIT
-      return _lift_binary(lambda x, y: _bool_cmp(op, x, y), v0, v1), _FIN_UNIT
+      res = _lift_binary(lambda x, y: _bool_cmp(op, x, y), v0, v1)
+      if (
+        (e.args[0].type.kind == "f" and f0 < _FIN_FINITE) or (e.args[1].type.kind == "f" and f1 < _FIN_FINITE)
+      ) and res in (_BOOL_TRUE, _BOOL_FALSE):
+        raise _SymOverflow
+      return res, _FIN_UNIT
     if op == "isinf":
       v0, f0 = args[0], fins[0]
       if isinstance(v0, _SymInf):
@@ -3472,7 +3492,7 @@ def _eval_ir_expr_sym_fin(
       if isinstance(v0, _SymInf) and isinstance(v1, _SymInf):
         if v0.sign == v1.sign:
           return v0, _FIN_UNKNOWN
-        raise _SymOverflow
+        return _SYM_NAN, _FIN_UNKNOWN
       if isinstance(v0, _SymInf):
         if f1 >= _FIN_FINITE:
           return v0, _FIN_UNKNOWN
@@ -3484,6 +3504,8 @@ def _eval_ir_expr_sym_fin(
       res = _sym_add(v0, v1)
       if e.type.kind != "f":
         fin = _FIN_FINITE
+      elif f0 == _FIN_UNIT and f1 == _FIN_UNIT and isinstance(res, _Rat) and res.is_zero():
+        fin = _FIN_UNIT
       elif (f0 >= _FIN_FINITE and f1 >= _FIN_SMALL) or (f1 >= _FIN_FINITE and f0 >= _FIN_SMALL):
         fin = _FIN_FINITE
       else:
@@ -3495,7 +3517,7 @@ def _eval_ir_expr_sym_fin(
       if isinstance(v0, _SymInf) and isinstance(v1, _SymInf):
         if v0.sign != v1.sign:
           return v0, _FIN_UNKNOWN
-        raise _SymOverflow
+        return _SYM_NAN, _FIN_UNKNOWN
       if isinstance(v0, _SymInf):
         if f1 >= _FIN_FINITE:
           return v0, _FIN_UNKNOWN
@@ -3509,7 +3531,7 @@ def _eval_ir_expr_sym_fin(
         fin = _FIN_FINITE
       elif f0 >= _FIN_FINITE and f1 >= _FIN_FINITE:
         if _sym_equal(v0, v1):
-          fin = _FIN_UNIT
+          fin = _FIN_UNIT if (f0 >= _FIN_SMALL and f1 >= _FIN_SMALL) else _FIN_NONPOS
         elif f0 >= _FIN_SMALL or f1 >= _FIN_SMALL:
           fin = _FIN_FINITE
         elif _is_nonpos_sym(res):
@@ -3530,6 +3552,8 @@ def _eval_ir_expr_sym_fin(
             return inf_v, _FIN_UNKNOWN
           if cv < 0:
             return _sym_inf(-inf_v.sign), _FIN_UNKNOWN
+          if cv == 0:
+            return _SYM_NAN, _FIN_UNKNOWN
         raise _SymOverflow
       res = _sym_mul(v0, v1)
       if e.type.kind != "f":
@@ -3546,6 +3570,8 @@ def _eval_ir_expr_sym_fin(
         fin = _FIN_UNKNOWN
       return res, fin
     if op == "div":
+      if isinstance(args[0], _SymInf) and isinstance(args[1], _SymInf):
+        return _SYM_NAN, _FIN_UNKNOWN
       if isinstance(args[0], _SymInf) or isinstance(args[1], _SymInf):
         raise _SymOverflow
       return _sym_div(args[0], args[1]), (_FIN_FINITE if e.type.kind != "f" else _FIN_UNKNOWN)
@@ -3638,7 +3664,14 @@ def _eval_ir_block_sym_fin(
   cur_fin = (
     dict(env_fin)
     if env_fin is not None
-    else {uid: (_FIN_UNKNOWN if isinstance(v, (_SymInf, _SymNaN)) else _FIN_FINITE) for uid, v in env.items()}
+    else {
+      uid: (
+        _FIN_UNKNOWN
+        if isinstance(v, (_SymInf, _SymNaN))
+        else (_FIN_UNIT if isinstance(v, _Rat) and v.is_zero() else _FIN_FINITE)
+      )
+      for uid, v in env.items()
+    }
   )
 
   def run(stmts: list[ir.Stmt], state: dict[int, Any], fstate: dict[int, int]) -> tuple[dict[int, Any], dict[int, int]]:
@@ -6780,11 +6813,23 @@ def _analyze_combiner_ir_uncached(
         efin: dict[int, int] = {}
         for i, v in enumerate(g_left):
           efin[v.uid] = (
-            fx[i] if fx is not None else (_FIN_UNKNOWN if isinstance(xs[i], (_SymInf, _SymNaN)) else _FIN_FINITE)
+            fx[i]
+            if fx is not None
+            else (
+              _FIN_UNKNOWN
+              if isinstance(xs[i], (_SymInf, _SymNaN))
+              else (_FIN_UNIT if isinstance(xs[i], _Rat) and xs[i].is_zero() else _FIN_FINITE)
+            )
           )
         for i, v in enumerate(g_right):
           efin[v.uid] = (
-            fy[i] if fy is not None else (_FIN_UNKNOWN if isinstance(ys[i], (_SymInf, _SymNaN)) else _FIN_FINITE)
+            fy[i]
+            if fy is not None
+            else (
+              _FIN_UNKNOWN
+              if isinstance(ys[i], (_SymInf, _SymNaN))
+              else (_FIN_UNIT if isinstance(ys[i], _Rat) and ys[i].is_zero() else _FIN_FINITE)
+            )
           )
         return _eval_ir_block_sym_fin(g_block, env, g_outs, env_fin=efin, positive_vars=positive_vars)
 

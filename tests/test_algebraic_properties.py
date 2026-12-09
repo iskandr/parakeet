@@ -779,3 +779,84 @@ def test_issue_377_sentinel_analysis_linear_on_reconvergent_dag():
   out_assoc = ir.Prim("select", (cond, ir.Prim("max", (a, b), f), ir.Prim("max", (a, b), f)), f)
   (law_assoc,) = ap.analyze_combiner_ir(block, [a], [b], [out_assoc], use_cache=False)
   assert law_assoc.associative
+
+
+@pytest.mark.parametrize("backend", ["c", "multicore"])
+def test_issue_380_intermediate_nan_from_infinity_scan_and_reduce(backend):
+  """Regression test for #380: an intermediate NaN produced from infinite operands
+  (e.g. `a - a` with `a = -inf`, `a * 0`, `a / a`, or overflowed `(a+a)-(a+a)`) must
+  reject false associativity proofs and preserve exact left-to-right scan/reduce prefixes."""
+  from parakeet.syntax import ir
+  from parakeet.transforms import algebraic_properties as ap
+
+  def combine(a, b):
+    if not np.isnan(a) and np.isnan(a - a):
+      return np.float32(2) * b
+    return np.maximum(a, b)
+
+  @par.jit
+  def prefixes(x):
+    return par.scan(combine, x)
+
+  @par.jit
+  def reduced(x):
+    return par.reduce(combine, x)
+
+  # 1. Three-element witness and scalar IR law-analysis rejection
+  with np.errstate(invalid="ignore"):
+    assert combine(combine(np.float32(-np.inf), np.float32(2)), np.float32(3)) == np.float32(4)
+    assert combine(np.float32(-np.inf), combine(np.float32(2), np.float32(3))) == np.float32(6)
+
+  f = ap.Float32
+  a, b = ir.Var("a", f), ir.Var("b", f)
+  c = lambda v: ir.Const(float(v), f)  # noqa: E731
+  d = ir.Var("d", f)
+  cond_cases = [
+    (
+      [],
+      ir.Prim(
+        "and",
+        (
+          ir.Prim("not", (ir.Prim("isnan", (a,), ap.Bool),), ap.Bool),
+          ir.Prim("isnan", (ir.Prim("sub", (a, a), f),), ap.Bool),
+        ),
+        ap.Bool,
+      ),
+    ),
+    ([ir.Assign(d, ir.Prim("sub", (a, a), f))], ir.Prim("ne", (d, c(0.0)), ap.Bool)),
+    ([], ir.Prim("ne", (ir.Prim("sub", (a, a), f), ir.Prim("sub", (a, a), f)), ap.Bool)),
+    ([], ir.Prim("ne", (ir.Prim("mul", (a, c(0.0)), f), c(0.0)), ap.Bool)),
+    ([], ir.Prim("ne", (ir.Prim("div", (a, a), f), c(1.0)), ap.Bool)),
+    (
+      [],
+      ir.Prim(
+        "ne",
+        (ir.Prim("sub", (ir.Prim("add", (a, a), f), ir.Prim("add", (a, a), f)), f), c(0.0)),
+        ap.Bool,
+      ),
+    ),
+  ]
+  for blk, cond in cond_cases:
+    out = ir.Prim("select", (cond, ir.Prim("mul", (c(2), b), f), ir.Prim("max", (a, b), f)), f)
+    (law,) = ap.analyze_combiner_ir(blk, [a], [b], [out], use_cache=False)
+    assert not law.associative
+
+  # 2. Public scan check comparing every prefix across all 4,096 elements
+  x = np.full(4096, -np.inf, dtype=np.float32)
+  x[2048] = np.float32(2)
+  x[2049:] = np.float32(3)
+  expected = x.copy()
+  with np.errstate(invalid="ignore"):
+    for i in range(1, len(x)):
+      expected[i] = combine(expected[i - 1], x[i])
+  with par.options(backend=backend, blas=False, verify=True):
+    got = prefixes(x)
+  np.testing.assert_array_equal(got, expected)
+
+  # 3. Large reduction check (131,072 elements)
+  x_big = np.full(131072, -np.inf, dtype=np.float32)
+  x_big[65536] = np.float32(2)
+  x_big[65537:] = np.float32(3)
+  with par.options(backend=backend, blas=False, verify=True):
+    got_red = reduced(x_big)
+  assert got_red == np.float32(4.0)
