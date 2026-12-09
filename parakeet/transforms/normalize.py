@@ -33,7 +33,7 @@ from ..syntax.ir import (
   Scope,
   Var,
 )
-from ..syntax.ops import ZERO, cast, cmp, iadd, imax, imul, iprod
+from ..syntax.ops import ONE, ZERO, cast, cmp, iadd, imax, imul, iprod
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .simplify import drop_buffers
 
@@ -744,6 +744,271 @@ def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carri
   return changed
 
 
+def _row_major_index(indices: tuple[Var, ...], shape: tuple[Expr, ...]) -> Expr:
+  if not indices:
+    return ZERO
+  acc: Expr = indices[0]
+  for idx, dim in zip(indices[1:], shape[1:]):
+    acc = iadd(imul(acc, dim), idx)
+  return acc
+
+
+def _mul_factors(e: Expr) -> list[Expr]:
+  out: list[Expr] = []
+  stack: list[Expr] = [e]
+  while stack:
+    cur = stack.pop()
+    if isinstance(cur, ir.Prim) and cur.op == "mul" and len(cur.args) == 2:
+      stack.append(cur.args[1])
+      stack.append(cur.args[0])
+    else:
+      out.append(cur)
+  return out
+
+
+def _rewrite_flat_loads(e: Expr, flat_root: Expr, src_flat: Expr, loop_uids: set[int], loc: IndexFacts) -> Expr | None:
+  """Rewrite pure value expression ``e`` so loop-dependent ``Load`` indices matching ``flat_root``
+  use ``src_flat``; return ``None`` if any other loop-dependent variable remains."""
+  if isinstance(e, (Const, ir.Null)):
+    return e
+  if isinstance(e, Var):
+    return None if e.uid in loop_uids else e
+  if isinstance(e, Load):
+    if loc.same_expr(e.index, flat_root):
+      return Load(e.buf, src_flat)
+    sub_idx = _rewrite_flat_loads(e.index, flat_root, src_flat, loop_uids, loc)
+    return None if sub_idx is None else Load(e.buf, sub_idx)
+  if isinstance(e, ir.Cast):
+    arg = _rewrite_flat_loads(e.arg, flat_root, src_flat, loop_uids, loc)
+    return None if arg is None else ir.Cast(arg, e.type)
+  if isinstance(e, ir.Prim):
+    args = tuple(_rewrite_flat_loads(a, flat_root, src_flat, loop_uids, loc) for a in e.args)
+    if any(a is None for a in args):
+      return None
+    return ir.Prim(e.op, args, e.type)  # type: ignore[arg-type]
+  if isinstance(e, ir.RtCall) and e.pure:
+    args = tuple(_rewrite_flat_loads(a, flat_root, src_flat, loop_uids, loc) for a in e.args)
+    if any(a is None for a in args):
+      return None
+    return ir.RtCall(e.name, args, e.type, e.pure)  # type: ignore[arg-type]
+  return None
+
+
+def promote_bijective_scatter(
+  s: IndexScatter,
+  facts: IndexFacts,
+  binfo: BufferInfo | None,
+  zero_alloc_uids: set[int],
+) -> IndexMap | None:
+  """Promote a strictly injective mixed-radix ``divmod`` ``IndexScatter(..., op="add")``
+  to a lock-free ``IndexMap`` (and to a coalesced N-D ``IndexMap`` with zero ``floordiv``s
+  when ``prod(shape) == dest_size``).
+
+  Eliminates atomic scatter-add overhead for reshape/transpose adjoints (e.g. ``dO``
+  ``(B*T, C) -> (B, H, T, D)``) and exposes the resulting pure ``IndexMap`` to downstream
+  vertical fusion and monoidal backward staging."""
+  if s.where is not None or s.scope.owned or len(s.updates) != 1 or not s.shape:
+    return None
+  u = s.updates[0]
+  if u.op != "add" or u.fold is not None or not is_pure_expr(u.value):
+    return None
+  dst = u.buf
+  if any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(u.value)):
+    return None
+  if any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(s.target)):
+    return None
+
+  loc = facts.fork()
+  loop_uids: set[int] = {v.uid for v in s.index}
+  body_assigns: list[Assign] = []
+  div_info: dict[int, tuple[Expr, Expr]] = {}
+  rem_info: dict[int, tuple[Expr, Expr, Var]] = {}
+  for st in s.body:
+    if isinstance(st, (ir.Comment, ir.ReleaseScope)):
+      continue
+    if not isinstance(st, Assign) or isinstance(st.var.type, ir.BufType) or st.var.uid in loop_uids:
+      return None
+    if not is_pure_expr(st.value) or any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(st.value)):
+      return None
+    body_assigns.append(st)
+    loop_uids.add(st.var.uid)
+    val = st.value
+    if isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
+      div_info[st.var.uid] = (val.args[0], val.args[1])
+    elif isinstance(val, ir.Prim) and val.op == "sub" and len(val.args) == 2:
+      x_e, sub_r = val.args
+      if isinstance(sub_r, ir.Prim) and sub_r.op == "mul" and len(sub_r.args) == 2:
+        a0, a1 = sub_r.args
+        for q_cand, d_cand in ((a0, a1), (a1, a0)):
+          if isinstance(q_cand, Var) and q_cand.uid in div_info:
+            dx, dd = div_info[q_cand.uid]
+            if loc.same_expr(x_e, dx) and loc.same_expr(d_cand, dd):
+              rem_info[st.var.uid] = (dx, dd, q_cand)
+              break
+    elif isinstance(val, ir.Prim) and val.op == "mod" and len(val.args) == 2:
+      x_e, d_e = val.args
+      for q_uid, (dx, dd) in div_info.items():
+        if loc.same_expr(x_e, dx) and loc.same_expr(d_e, dd):
+          q_var = next((a.var for a in body_assigns if a.var.uid == q_uid), None)
+          if q_var is not None:
+            rem_info[st.var.uid] = (dx, dd, q_var)
+            break
+    loc.record_stmt(st)
+
+  if not div_info or not rem_info:
+    return None
+
+  # Parse s.target into additive linear terms over loop-defined divmod vars
+  add_terms: list[Expr] = []
+  tstack: list[Expr] = [s.target]
+  while tstack:
+    cur = tstack.pop()
+    if isinstance(cur, ir.Prim) and cur.op == "add" and len(cur.args) == 2:
+      tstack.append(cur.args[1])
+      tstack.append(cur.args[0])
+    elif not (isinstance(cur, Const) and cur.value == 0):
+      add_terms.append(cur)
+
+  tvars: dict[int, tuple[Var, Expr]] = {}
+  offset_terms: list[Expr] = []
+  for term in add_terms:
+    if not any(isinstance(x, Var) and x.uid in loop_uids for x in ir.walk_expr(term)):
+      offset_terms.append(term)
+      continue
+    if isinstance(term, Var) and term.uid in loop_uids:
+      v_m, st_m = term, ONE
+    else:
+      mfs = _mul_factors(term)
+      v_m = None
+      others: list[Expr] = []
+      for mf in mfs:
+        if isinstance(mf, Var) and mf.uid in loop_uids and v_m is None:
+          v_m = mf
+        elif any(isinstance(x, Var) and x.uid in loop_uids for x in ir.walk_expr(mf)):
+          return None
+        else:
+          others.append(mf)
+      if v_m is None:
+        return None
+      st_m = ONE
+      for om in others:
+        st_m = om if st_m is ONE else imul(st_m, om)
+    if v_m.uid in tvars:
+      return None
+    tvars[v_m.uid] = (v_m, st_m)
+
+  if len(tvars) < 2:
+    return None
+
+  # Identify the unique top quotient var and verify tvars is a complete Euclidean divmod chain from flat_root
+  top_cands = [u_id for u_id in tvars if u_id in div_info and u_id not in rem_info]
+  if len(top_cands) != 1:
+    return None
+  q_top_uid = top_cands[0]
+  if any(u_id != q_top_uid and u_id not in rem_info for u_id in tvars):
+    return None
+
+  flat_root = _row_major_index(s.index, s.shape)
+  chain: list[tuple[int, Expr]] = []  # outermost -> innermost: (rem_uid, divisor)
+  seen_q: set[int] = set()
+  cur_q = q_top_uid
+  reached_root = False
+  while cur_q not in seen_q:
+    seen_q.add(cur_q)
+    parent_x, d_k = div_info[cur_q]
+    rem_match = [u_id for u_id in tvars if u_id in rem_info and rem_info[u_id][2].uid == cur_q]
+    if len(rem_match) != 1:
+      return None
+    chain.append((rem_match[0], d_k))
+    if loc.same_expr(parent_x, flat_root):
+      reached_root = True
+      break
+    if isinstance(parent_x, Var) and parent_x.uid in div_info:
+      cur_q = parent_x.uid
+    else:
+      return None
+  if not reached_root or len(chain) + 1 != len(tvars):
+    return None
+
+  # Verify target strides form a strictly injective mixed-radix permutation of (q_top, rem_1, ..., rem_m)
+  rem_pool: list[tuple[int, Expr, Expr]] = [(r_uid, d_k, tvars[r_uid][1]) for r_uid, d_k in chain]
+  peeled: list[tuple[int, Expr]] = []  # innermost -> outermost
+  exp_s: Expr = ONE
+  while rem_pool:
+    pick = next((ri for ri, (_, _, st_e) in enumerate(rem_pool) if loc.same_expr(st_e, exp_s)), -1)
+    if pick < 0:
+      return None
+    r_uid, d_k, _ = rem_pool.pop(pick)
+    peeled.append((r_uid, d_k))
+    exp_s = d_k if exp_s is ONE else imul(exp_s, d_k)
+  if not loc.same_expr(tvars[q_top_uid][1], exp_s):
+    return None
+
+  fresh_zero = (
+    binfo is not None
+    and dst.uid in binfo.local_allocs
+    and dst.uid in zero_alloc_uids
+    and binfo.store_counts.get(dst.uid, 0) == 1
+  )
+  elt = dst.type.elt
+
+  # Level 2: When prod(shape) == dest_size and offset == 0, invert to a coalesced N-D IndexMap (zero floordivs!)
+  if not offset_terms and loc.same_expr(iprod(s.shape), s.dest_size):
+    dest_factors = _mul_factors(s.dest_size)
+    rem_factors = list(dest_factors)
+    factor_ok = True
+    for _, d_k in peeled:
+      for sub_d in _mul_factors(d_k):
+        hit = next((fi for fi, f_e in enumerate(rem_factors) if loc.same_expr(f_e, sub_d)), -1)
+        if hit < 0:
+          factor_ok = False
+          break
+        rem_factors.pop(hit)
+      if not factor_ok:
+        break
+    if factor_ok and rem_factors:
+      d_top: Expr = rem_factors[0]
+      for rf in rem_factors[1:]:
+        d_top = imul(d_top, rf)
+      if loc.same_expr(imul(d_top, exp_s), s.dest_size):
+        new_shape = (d_top, *(d_k for _, d_k in reversed(peeled)))
+        new_idx = tuple(Var(f"bsm_{ci}", ops.I) for ci in range(len(new_shape)))
+        uid_to_new: dict[int, Var] = {q_top_uid: new_idx[0]}
+        for pos_i, (r_uid, _) in enumerate(reversed(peeled), start=1):
+          uid_to_new[r_uid] = new_idx[pos_i]
+        src_coords = (new_idx[0], *(uid_to_new[r_uid] for r_uid, _ in chain))
+        src_dims = (d_top, *(d_k for _, d_k in chain))
+        src_flat = _row_major_index(src_coords, src_dims)
+        new_val = _rewrite_flat_loads(u.value, flat_root, src_flat, loop_uids, loc)
+        if new_val is not None:
+          dst_pos = _row_major_index(new_idx, new_shape)
+          store_val: Expr = new_val if fresh_zero else ir.Prim("add", (Load(dst, dst_pos), new_val), elt)
+          sc = Scope("map", s.scope.parent)
+          return IndexMap(
+            new_shape,
+            new_idx,
+            [ir.Store(dst, dst_pos, store_val), ir.ReleaseScope(sc)],
+            sc,
+            ordered=False,
+            parallel=s.parallel,
+            loc=s.loc,
+          )
+
+  # Level 1 fallback: lock-free IndexMap over original s.shape (zero atomics!)
+  sc = Scope("map", s.scope.parent)
+  cl = Cloner({}, home=sc)
+  new_idx1 = tuple(cl.var(v) for v in s.index)
+  for a in body_assigns:
+    cl.var(a.var)
+  new_body: list[ir.Stmt] = [cl.stmt(a) for a in body_assigns]
+  tgt_c = cl.expr(s.target)
+  val_c = cl.expr(u.value)
+  store_val1: Expr = val_c if fresh_zero else ir.Prim("add", (Load(dst, tgt_c), val_c), elt)
+  new_body.append(ir.Store(dst, tgt_c, store_val1))
+  new_body.append(ir.ReleaseScope(sc))
+  return IndexMap(s.shape, new_idx1, new_body, sc, ordered=False, parallel=s.parallel, loc=s.loc)
+
+
 def normalize_block(
   block: list[ir.Stmt], facts: IndexFacts, binfo: BufferInfo | None = None
 ) -> tuple[list[ir.Stmt], bool]:
@@ -751,6 +1016,7 @@ def normalize_block(
   changed = False
   block, reused = reuse_extrema_values(block, binfo)
   changed |= reused
+  zero_alloc_uids = {s.var.uid for s in block if isinstance(s, ir.Alloc) and s.zero}
   local = facts.fork()
   out: list[ir.Stmt] = []
   for s in block:
@@ -758,6 +1024,11 @@ def normalize_block(
     for b in ir.sub_blocks(s):
       b[:], inner = normalize_block(b, local, binfo)
       changed |= inner
+    if isinstance(s, IndexScatter):
+      promoted = promote_bijective_scatter(s, local, binfo, zero_alloc_uids)
+      if promoted is not None:
+        s = promoted
+        changed = True
     if isinstance(s, IndexMap):
       squeezed = squeeze_unit_map(s)
       if squeezed is not None:
@@ -814,15 +1085,6 @@ def hoist_invariant_checks(fn: ir.Function) -> None:
     return res
 
   fn.body[:] = walk(fn.body, facts)
-
-
-def _row_major_index(indices: tuple[Var, ...], shape: tuple[Expr, ...]) -> Expr:
-  if not indices:
-    return ZERO
-  acc: Expr = indices[0]
-  for idx, dim in zip(indices[1:], shape[1:]):
-    acc = iadd(imul(acc, dim), idx)
-  return acc
 
 
 def _subst_fold_in_place(f: ir.Fold, repl: dict[int, Expr]) -> None:
@@ -1250,6 +1512,7 @@ __all__ = [
   "hoist_invariant_checks",
   "normalize",
   "normalize_block",
+  "promote_bijective_scatter",
   "split_invariant_map",
   "squeeze_unit_map",
 ]
