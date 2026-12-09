@@ -10,9 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int64, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType, UInt8
 from ..syntax import ir, ops
-from ..syntax.clone import Cloner, defined
+from ..syntax.clone import Cloner, defined, subst_expr
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
 
@@ -4408,6 +4408,238 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   walk_block(fn.body)
 
 
+def _mask_expr_key(e: Expr, mi_uid: int | None = None, mj_uid: int | None = None):
+  if isinstance(e, Var):
+    if e.uid == mi_uid:
+      return ("mi",)
+    if e.uid == mj_uid:
+      return ("mj",)
+    return ("v", e.uid)
+  if isinstance(e, Const):
+    return ("c", e.type, type(e.value), e.value)
+  if isinstance(e, ir.Prim):
+    return ("p", e.op, e.type, tuple(_mask_expr_key(a, mi_uid, mj_uid) for a in e.args))
+  if isinstance(e, ir.Cast):
+    return ("t", e.type, _mask_expr_key(e.arg, mi_uid, mj_uid))
+  if isinstance(e, Load):
+    return ("l", e.buf.uid, _mask_expr_key(e.index, mi_uid, mj_uid))
+  return ("o", id(e))
+
+
+def _emit_mask_tile_cls_stmts(
+  mask_buf: Var,
+  mask_index: Expr,
+  mask_index_vars: tuple[Var, Var],
+  m_dim: Expr,
+  n_dim: Expr,
+  owner: Scope,
+) -> tuple[list[ir.Stmt], Var, Var, Var]:
+  """Build statements that classify every 32x32 sub-tile of a 2D boolean mask into a
+  2-bit bitwise-OR monoid table (``uint8_t``): bit 0 = has_true, bit 1 = has_false.
+  Values: 0=empty, 1=ALL_TRUE, 2=ALL_FALSE, 3=MIXED."""
+  c31 = Const(31, I)
+  c32 = Const(32, I)
+  ntm = Var("mcls_ntm", I)
+  ntn = Var("mcls_ntn", I)
+  ntiles = Var("mcls_ntiles", I)
+  cls_buf = Var("mask_cls", BufType(UInt8))
+  owner.owned.append(cls_buf)
+
+  stmts: list[ir.Stmt] = [
+    Assign(ntm, idiv(iadd(m_dim, c31), c32)),
+    Assign(ntn, idiv(iadd(n_dim, c31), c32)),
+    Assign(ntiles, imul(ntm, ntn)),
+    Alloc(cls_buf, ntiles),
+  ]
+
+  def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
+    tid = Var("mtile", I)
+    ti = Var("mti", I)
+    tj = Var("mtj", I)
+    i0 = Var("mi0", I)
+    j0 = Var("mj0", I)
+    i_end = Var("mi_end", I)
+    j_end = Var("mj_end", I)
+    has_t = Var("m_has_t", Int32)
+    has_f = Var("m_has_f", Int32)
+    mi = Var("m_i", I)
+    mj = Var("m_j", I)
+    mi_v, mj_v = mask_index_vars
+    idx_e = subst_expr(mask_index, {mi_v.uid: mi, mj_v.uid: mj})
+    load_e = Load(mask_buf, idx_e)
+    cond_e: Expr = load_e if load_e.type is Bool else cmp("ne", load_e, Const(0, load_e.type))
+    one32 = Const(1, Int32)
+    zero32 = Const(0, Int32)
+    two32 = Const(2, Int32)
+    inner_j = ForRange(
+      mj,
+      j0,
+      j_end,
+      ONE,
+      [
+        Assign(has_t, ops.select(cond_e, one32, has_t)),
+        Assign(has_f, ops.select(cond_e, has_f, one32)),
+      ],
+      Scope("loop"),
+    )
+    inner_i = ForRange(mi, i0, i_end, ONE, [inner_j], Scope("loop"))
+    bits_e = cast(ops.prim("add", (has_t, ops.prim("mul", (has_f, two32), Int32)), Int32), UInt8)
+    tile_blk: list[ir.Stmt] = [
+      Assign(ti, idiv(tid, ntn)),
+      Assign(tj, ops.prim("mod", (tid, ntn), I)),
+      Assign(i0, imul(ti, c32)),
+      Assign(j0, imul(tj, c32)),
+      Assign(i_end, imin(iadd(i0, c32), m_dim)),
+      Assign(j_end, imin(iadd(j0, c32), n_dim)),
+      Assign(has_t, zero32),
+      Assign(has_f, zero32),
+      inner_i,
+      Store(cls_buf, tid, bits_e),
+    ]
+    inner.emit(ForRange(tid, start, stop, ONE, tile_blk, Scope("loop")))
+
+  par_blk: list[ir.Stmt] = []
+  Loops(par_blk, {}, owner).parallel(ntiles, chunk_body, kind="map")
+  stmts.append(If(cmp("gt", ntiles, ZERO), par_blk, []))
+  return stmts, cls_buf, ntm, ntn
+
+
+def attach_mask_tile_cls(fn: ir.Function) -> bool:
+  """Precompute and reuse compact 32x32 2-bit tile-classification tables for 2D
+  batch-invariant boolean masks used by GPU ``flash_monoid`` / ``flash_monoid_bwd``
+  kernels, enabling zero-load skips of all-false tiles and branchless inner loops
+  on all-true tiles for arbitrary user-supplied 2D masks."""
+  from .analysis import BufferInfo
+
+  binfo = BufferInfo.analyze(fn)
+  changed = False
+
+  def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
+    """Return eligible MonoidalTilePlans owned directly by ``stmt`` (either a
+    ``ParLoop`` or a single-branch tile guard ``If(total_tiles > 0, [..., ParLoop], [])``)."""
+    cands: list[ParLoop] = []
+    if isinstance(stmt, ParLoop):
+      cands.append(stmt)
+    elif isinstance(stmt, If) and not stmt.orelse:
+      for sub in stmt.then:
+        if isinstance(sub, ParLoop):
+          cands.append(sub)
+    out: list[ir.MonoidalTilePlan] = []
+    for pl in cands:
+      plan = pl.monoidal_tile
+      if plan is None or plan.kind not in ("flash_monoid", "flash_monoid_bwd"):
+        continue
+      if plan.mask_buf is None or plan.mask_index is None or plan.mask_fill is None or plan.mask_index_vars is None:
+        continue
+      if plan.tile_false_guard is not None or plan.tile_true_guard is not None:
+        continue
+      if "j_start" in plan.aux_exprs or "j_end" in plan.aux_exprs or "mask_tile_cls_buf" in plan.aux_exprs:
+        continue
+      batch_uids = {bv.uid for bv in plan.batch_index}
+      if batch_uids and any(isinstance(x, Var) and x.uid in batch_uids for x in ir.walk_expr(plan.mask_index)):
+        continue
+      out.append(plan)
+    return out
+
+  def _stmt_writes_and_defs(stmt: ir.Stmt) -> tuple[set[int] | None, set[int]]:
+    writes: set[int] = set()
+    defs_set: set[int] = set()
+    unknown_write = False
+    for sub in ir.walk_stmts([stmt]):
+      for v in ir.stmt_defs(sub):
+        defs_set.add(v.uid)
+      if isinstance(sub, Store):
+        writes.add(sub.buf.uid)
+      elif isinstance(sub, ir.Release):
+        writes.add(sub.var.uid)
+      elif isinstance(sub, ir.CallSub):
+        for a in sub.args:
+          if isinstance(a, Var) and isinstance(a.type, BufType):
+            writes.add(a.uid)
+      else:
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, RtCall) and not x.pure and x.name not in ("num_chunks", "num_threads", "rng_key"):
+              unknown_write = True
+    return (None if unknown_write else writes), defs_set
+
+  def walk_block(block: list[ir.Stmt], owner: Scope) -> None:
+    nonlocal changed
+    # Recurse into child blocks of control-flow statements that aren't simple tile guards.
+    for st in block:
+      if isinstance(st, (ForRange, While)):
+        walk_block(st.body, st.scope)
+      elif isinstance(st, If):
+        if st.orelse or not any(isinstance(sub, ParLoop) and sub.monoidal_tile is not None for sub in st.then):
+          walk_block(st.then, owner)
+          walk_block(st.orelse, owner)
+
+    # Active cache entries: key -> (cls_buf, ntm, ntn, mask_buf_uid, dep_var_uids, last_idx, insert_idx)
+    active: dict[tuple, list] = {}
+    inserts_before: dict[int, list[ir.Stmt]] = {}
+    releases_after: dict[int, list[ir.Stmt]] = {}
+
+    for i, st in enumerate(block):
+      plans = _find_eligible_plans(st)
+      for plan in plans:
+        assert plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+        mi_v, mj_v = plan.mask_index_vars
+        key = (
+          plan.mask_buf.uid,
+          _mask_expr_key(plan.mask_index, mi_v.uid, mj_v.uid),
+          _mask_expr_key(plan.m_dim),
+          _mask_expr_key(plan.n_dim),
+        )
+        entry = active.get(key)
+        if entry is None:
+          stmts, cls_buf, ntm, ntn = _emit_mask_tile_cls_stmts(
+            plan.mask_buf, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim, owner
+          )
+          dep_uids = {
+            x.uid
+            for expr in (plan.mask_index, plan.m_dim, plan.n_dim)
+            for x in ir.walk_expr(expr)
+            if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
+          }
+          inserts_before.setdefault(i, []).extend(stmts)
+          entry = [cls_buf, ntm, ntn, plan.mask_buf.uid, dep_uids, i]
+          active[key] = entry
+        else:
+          entry[5] = i
+        plan.aux_exprs["mask_tile_cls_buf"] = entry[0]
+        plan.aux_exprs["mask_tile_cls_ntm"] = entry[1]
+        plan.aux_exprs["mask_tile_cls_ntn"] = entry[2]
+        changed = True
+
+      if active:
+        st_writes, st_defs = _stmt_writes_and_defs(st)
+        evict = []
+        for key, entry in active.items():
+          mask_uid = entry[3]
+          dep_uids = entry[4]
+          if st_writes is None or (st_writes and binfo.may_alias({mask_uid}, st_writes)) or (st_defs & dep_uids):
+            evict.append(key)
+        for key in evict:
+          entry = active.pop(key)
+          releases_after.setdefault(entry[5], []).append(ir.Release(entry[0]))
+
+    for entry in active.values():
+      releases_after.setdefault(entry[5], []).append(ir.Release(entry[0]))
+
+    if inserts_before or releases_after:
+      new_block: list[ir.Stmt] = []
+      for i, st in enumerate(block):
+        if i in inserts_before:
+          new_block.extend(inserts_before[i])
+        new_block.append(st)
+        if i in releases_after:
+          new_block.extend(releases_after[i])
+      block[:] = new_block
+
+  walk_block(fn.body, fn.scope)
+  return changed
+
+
 def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results
@@ -4420,6 +4652,7 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
     blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn), profile=target)
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
+    attach_mask_tile_cls(fn)
     sink_gpu_scalar_loads(fn, target)
   from .index_simplify import simplify_lowered_indices
 
