@@ -18,7 +18,7 @@ canonical operator statements:
 from __future__ import annotations
 
 from ..syntax import ir, ops
-from ..syntax.clone import Cloner, defined
+from ..syntax.clone import Cloner, defined, subst_expr
 from ..syntax.ir import (
   Assign,
   Check,
@@ -33,8 +33,9 @@ from ..syntax.ir import (
   Scope,
   Var,
 )
-from ..syntax.ops import ZERO, cast, cmp, imax, iprod
+from ..syntax.ops import ZERO, cast, cmp, iadd, imax, imul, iprod
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
+from .simplify import drop_buffers
 
 
 def _ekey(e: Expr):
@@ -815,22 +816,436 @@ def hoist_invariant_checks(fn: ir.Function) -> None:
   fn.body[:] = walk(fn.body, facts)
 
 
+def _row_major_index(indices: tuple[Var, ...], shape: tuple[Expr, ...]) -> Expr:
+  if not indices:
+    return ZERO
+  acc: Expr = indices[0]
+  for idx, dim in zip(indices[1:], shape[1:]):
+    acc = iadd(imul(acc, dim), idx)
+  return acc
+
+
+def _subst_fold_in_place(f: ir.Fold, repl: dict[int, Expr]) -> None:
+  f.value = subst_expr(f.value, repl)
+  if f.init is not None:
+    f.init = subst_expr(f.init, repl)
+  if f.combined is not None:
+    f.combined = subst_expr(f.combined, repl)
+  _subst_buf_vars_in_stmts(f.combine, repl)
+  for c in f.carries:
+    c.value = subst_expr(c.value, repl)
+    if c.init is not None:
+      c.init = subst_expr(c.init, repl)
+    if c.combined is not None:
+      c.combined = subst_expr(c.combined, repl)
+
+
+def _subst_buf_vars_in_stmts(stmts: list[ir.Stmt], repl: dict[int, Expr]) -> None:
+  """Rewrite read-only references to eliminated buffer ``Var``s in ``stmts`` in place."""
+  sx = subst_expr
+  for s in stmts:
+    if isinstance(s, Assign):
+      s.value = sx(s.value, repl)
+    elif isinstance(s, ir.Store):
+      s.buf = sx(s.buf, repl)  # type: ignore[assignment]
+      s.index = sx(s.index, repl)
+      s.value = sx(s.value, repl)
+      if s.atomic_fold is not None:
+        _subst_fold_in_place(s.atomic_fold, repl)
+    elif isinstance(s, If):
+      s.cond = sx(s.cond, repl)
+      _subst_buf_vars_in_stmts(s.then, repl)
+      _subst_buf_vars_in_stmts(s.orelse, repl)
+    elif isinstance(s, ir.ForRange):
+      s.start = sx(s.start, repl)
+      s.stop = sx(s.stop, repl)
+      s.step = sx(s.step, repl)
+      if s.reduction is not None:
+        op, accs = s.reduction
+        if isinstance(accs, (list, tuple)):
+          s.reduction = (op, [sx(a, repl) for a in accs])
+        else:
+          s.reduction = (op, sx(accs, repl))
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, ir.While):
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, ir.Alloc):
+      s.count = sx(s.count, repl)
+    elif isinstance(s, ir.Incref):
+      s.buf = sx(s.buf, repl)
+    elif isinstance(s, ir.Release):
+      s.var = sx(s.var, repl)  # type: ignore[assignment]
+    elif isinstance(s, Check):
+      s.cond = sx(s.cond, repl)
+      s.args = tuple(sx(a, repl) for a in s.args)
+    elif isinstance(s, ir.CallSub):
+      s.args = tuple(sx(a, repl) for a in s.args)
+    elif isinstance(s, ir.ParLoop):
+      s.total = sx(s.total, repl)
+      s.nchunks = sx(s.nchunks, repl)
+      if s.work is not None:
+        s.work = sx(s.work, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, IndexMap):
+      s.shape = tuple(sx(d, repl) for d in s.shape)
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, ir.IndexTile):
+      s.shape = tuple(sx(d, repl) for d in s.shape)
+      s.tile_shape = tuple(None if d is None else sx(d, repl) for d in s.tile_shape)
+      for st in s.stages:
+        st.shape = tuple(sx(d, repl) for d in st.shape)
+        st.value = sx(st.value, repl)
+        _subst_buf_vars_in_stmts(st.body, repl)
+      if s.monoidal_tile is not None:
+        mp = s.monoidal_tile
+        mp.batch_shape = tuple(sx(d, repl) for d in mp.batch_shape)
+        mp.m_dim = sx(mp.m_dim, repl)
+        mp.n_dim = sx(mp.n_dim, repl)
+        mp.k_dim = sx(mp.k_dim, repl)
+        if mp.d_dim is not None:
+          mp.d_dim = sx(mp.d_dim, repl)
+        for st in mp.stages.values():
+          st.shape = tuple(sx(d, repl) for d in st.shape)
+          st.value = sx(st.value, repl)
+          _subst_buf_vars_in_stmts(st.body, repl)
+        if mp.score_scale is not None:
+          mp.score_scale = sx(mp.score_scale, repl)
+        if mp.mask_cond is not None:
+          mp.mask_cond = sx(mp.mask_cond, repl)
+        if mp.mask_buf is not None:
+          mp.mask_buf = sx(mp.mask_buf, repl)  # type: ignore[assignment]
+        if mp.mask_index is not None:
+          mp.mask_index = sx(mp.mask_index, repl)
+        if mp.mask_fill is not None:
+          mp.mask_fill = sx(mp.mask_fill, repl)
+        if mp.tile_false_guard is not None:
+          mp.tile_false_guard = sx(mp.tile_false_guard, repl)
+        if mp.tile_true_guard is not None:
+          mp.tile_true_guard = sx(mp.tile_true_guard, repl)
+        mp.out_bufs = {k: sx(v, repl) for k, v in mp.out_bufs.items()}  # type: ignore[misc]
+        mp.aux_exprs = {k: sx(v, repl) for k, v in mp.aux_exprs.items()}
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, IndexReduce):
+      s.shape = tuple(sx(d, repl) for d in s.shape)
+      if s.where is not None:
+        s.where = sx(s.where, repl)
+      _subst_buf_vars_in_stmts(s.pre, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+      for f in s.folds:
+        _subst_fold_in_place(f, repl)
+    elif isinstance(s, ir.IndexScan):
+      s.n = sx(s.n, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+      _subst_fold_in_place(s.fold, repl)
+      _subst_buf_vars_in_stmts(s.emit, repl)
+    elif isinstance(s, ir.IndexWavefront):
+      s.shape = tuple(sx(d, repl) for d in s.shape)
+      s.boundaries = tuple(tuple(sx(e, repl) for e in fields) for fields in s.boundaries)
+      s.initial = tuple(sx(e, repl) for e in s.initial)
+      s.next_vals = tuple(sx(e, repl) for e in s.next_vals)
+      if s.band is not None:
+        s.band = sx(s.band, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, IndexFilter):
+      s.n = sx(s.n, repl)
+      s.keep = sx(s.keep, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+    elif isinstance(s, ir.IndexExpand):
+      s.n = sx(s.n, repl)
+      s.count = sx(s.count, repl)
+      s.values = [(buf, sx(val, repl)) for buf, val in s.values]
+      _subst_buf_vars_in_stmts(s.count_body, repl)
+      _subst_buf_vars_in_stmts(s.emit_body, repl)
+    elif isinstance(s, IndexScatter):
+      s.shape = tuple(sx(d, repl) for d in s.shape)
+      s.dest_size = sx(s.dest_size, repl)
+      s.target = sx(s.target, repl)
+      if s.where is not None:
+        s.where = sx(s.where, repl)
+      for u in s.updates:
+        u.buf = sx(u.buf, repl)  # type: ignore[assignment]
+        u.value = sx(u.value, repl)
+        if u.fold is not None:
+          _subst_fold_in_place(u.fold, repl)
+      _subst_buf_vars_in_stmts(s.body, repl)
+
+
+def _match_identity_copy_map(s: IndexMap, facts: IndexFacts) -> tuple[Var, Var, Expr] | None:
+  """If ``s`` is a pure flat 1:1 copy ``dst[idx] = src[idx]``, return ``(dst, src, dst_idx)``."""
+  if s.scope.owned:
+    return None
+  local_defs: dict[int, Expr] = {}
+  store_op: ir.Store | None = None
+  for b in s.body:
+    if isinstance(b, (ir.Comment, ir.ReleaseScope)):
+      continue
+    if isinstance(b, Assign):
+      if isinstance(b.var.type, ir.BufType) or b.var.uid in local_defs or not is_pure_expr(b.value):
+        return None
+      local_defs[b.var.uid] = b.value
+    elif isinstance(b, ir.Store):
+      if store_op is not None or b.atomic is not None or b.atomic_fold is not None:
+        return None
+      store_op = b
+    else:
+      return None
+  if store_op is None:
+    return None
+  dst = store_op.buf
+  val: Expr = store_op.value
+  seen: set[int] = set()
+  while isinstance(val, Var) and val.uid in local_defs and val.uid not in seen:
+    seen.add(val.uid)
+    val = local_defs[val.uid]
+  if not isinstance(val, Load) or not isinstance(val.buf, Var):
+    return None
+  src = val.buf
+  if src.uid == dst.uid or src.type != dst.type:
+    return None
+  dst_idx = _inline_pure_expr(store_op.index, local_defs)
+  src_idx = _inline_pure_expr(val.index, local_defs)
+  if not facts.same_expr(dst_idx, src_idx):
+    return None
+  return dst, src, dst_idx
+
+
+def _stmt_buf_summary(s: ir.Stmt, subfns: tuple[ir.Function, ...]) -> tuple[set[int], set[int], set[int]]:
+  """Return ``(refs, writes, impure_bufs)`` for a single top-level statement."""
+  reads, writes = buffer_accesses([s])
+  if isinstance(s, ir.CallSub):
+    summary = getattr(subfns[s.sub_idx], "_outline_summary", None) if 0 <= s.sub_idx < len(subfns) else None
+    if summary is not None:
+      writes = {v.uid for v in s.outs if isinstance(v.type, ir.BufType)}
+      for arg_i, a in enumerate(s.args):
+        if arg_i in summary.written_param_indices and isinstance(a, Var) and isinstance(a.type, ir.BufType):
+          writes.add(a.uid)
+  refs = reads | writes
+  impure_bufs: set[int] = set()
+  for sub in ir.walk_stmts([s]):
+    if isinstance(sub, ir.Alloc):
+      refs.add(sub.var.uid)
+    elif isinstance(sub, ir.Release):
+      refs.add(sub.var.uid)
+    elif isinstance(sub, ir.Incref) and isinstance(sub.buf, Var):
+      refs.add(sub.buf.uid)
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and isinstance(x.type, ir.BufType):
+          refs.add(x.uid)
+        elif isinstance(x, ir.RtCall) and not x.pure:
+          for a in x.args:
+            for y in ir.walk_expr(a):
+              if isinstance(y, Var) and isinstance(y.type, ir.BufType):
+                impure_bufs.add(y.uid)
+                writes.add(y.uid)
+                refs.add(y.uid)
+  return refs, writes, impure_bufs
+
+
+def elide_identity_copies(fn: ir.Function, facts: IndexFacts, binfo: BufferInfo) -> bool:
+  """Eliminate read-only flat 1:1 identity-copy ``IndexMap``s (``dst[idx] = src[idx]``).
+
+  When ``dst`` is a non-escaping, single-write local ``Alloc`` that is never mutated
+  after the copy, and neither ``src`` nor any buffer that may alias ``src`` is written
+  between the copy and ``dst``'s last use, all reads of ``dst`` are redirected to ``src``
+  and the copy plus ``Alloc(dst)`` are removed.  Escaping copies (e.g. returned
+  ``.copy()`` arrays) are strictly preserved because they appear in ``binfo.escapes``.
+  """
+  body = fn.body
+  if not body:
+    return False
+  subfns = tuple(getattr(fn, "subfunctions", ()) or ())
+  top_allocs: dict[int, tuple[int, ir.Alloc]] = {}
+  alias_assigned: set[int] = set()
+  buf_defs: dict[int, list[int]] = {}
+  rel_pos: dict[int, list[int]] = {}
+  stmt_refs: list[set[int]] = []
+  stmt_writes: list[set[int]] = []
+  impure_all: set[int] = set()
+
+  def _note_nested(sub: ir.Stmt, pos: int) -> None:
+    if isinstance(sub, ir.Alloc):
+      buf_defs.setdefault(sub.var.uid, []).append(-1)
+    elif isinstance(sub, Assign) and isinstance(sub.var.type, ir.BufType):
+      alias_assigned.add(sub.var.uid)
+      buf_defs.setdefault(sub.var.uid, []).append(-1)
+      if isinstance(sub.value, Var):
+        alias_assigned.add(sub.value.uid)
+    elif isinstance(sub, ir.Release):
+      rel_pos.setdefault(sub.var.uid, []).append(-1)
+    elif isinstance(sub, ir.CallSub):
+      for v in sub.outs:
+        if isinstance(v.type, ir.BufType):
+          buf_defs.setdefault(v.uid, []).append(-1)
+    elif isinstance(sub, ir.IndexExpand):
+      buf_defs.setdefault(sub.offsets.uid, []).append(-1)
+      for buf, _ in sub.values:
+        buf_defs.setdefault(buf.uid, []).append(-1)
+    elif isinstance(sub, IndexFilter):
+      buf_defs.setdefault(sub.out.uid, []).append(-1)
+
+  for idx, st in enumerate(body):
+    if isinstance(st, ir.Alloc):
+      if st.var.uid in top_allocs:
+        top_allocs.pop(st.var.uid, None)
+        buf_defs.setdefault(st.var.uid, []).append(-1)
+      else:
+        top_allocs[st.var.uid] = (idx, st)
+        buf_defs.setdefault(st.var.uid, []).append(idx)
+    elif isinstance(st, Assign) and isinstance(st.var.type, ir.BufType):
+      alias_assigned.add(st.var.uid)
+      buf_defs.setdefault(st.var.uid, []).append(idx)
+      if isinstance(st.value, Var):
+        alias_assigned.add(st.value.uid)
+    elif isinstance(st, ir.Release):
+      rel_pos.setdefault(st.var.uid, []).append(idx)
+    elif isinstance(st, ir.CallSub):
+      for v in st.outs:
+        if isinstance(v.type, ir.BufType):
+          buf_defs.setdefault(v.uid, []).append(idx)
+    elif isinstance(st, ir.IndexExpand):
+      buf_defs.setdefault(st.offsets.uid, []).append(idx)
+      for buf, _ in st.values:
+        buf_defs.setdefault(buf.uid, []).append(idx)
+    elif isinstance(st, IndexFilter):
+      buf_defs.setdefault(st.out.uid, []).append(idx)
+    for b in ir.sub_blocks(st):
+      for sub in ir.walk_stmts(b):
+        _note_nested(sub, idx)
+    refs, writes, imp = _stmt_buf_summary(st, subfns)
+    stmt_refs.append(refs)
+    stmt_writes.append(writes)
+    impure_all.update(imp)
+
+  res_bufs: set[int] = set()
+  for r in fn.results:
+    if isinstance(r, Expr):
+      for x in ir.walk_expr(r):
+        if isinstance(x, Var) and isinstance(x.type, ir.BufType):
+          res_bufs.add(x.uid)
+    else:
+      for name in getattr(type(r), "__dataclass_fields__", ()):
+        val = getattr(r, name)
+        if isinstance(val, Expr):
+          for x in ir.walk_expr(val):
+            if isinstance(x, Var) and isinstance(x.type, ir.BufType):
+              res_bufs.add(x.uid)
+
+  repl: dict[int, Var] = {}
+  drop_copy_indices: set[int] = set()
+  used_srcs: set[int] = set()
+  relocate_releases: dict[int, int] = {}  # release stmt idx -> insert_after stmt idx
+
+  for i, st in enumerate(body):
+    if not isinstance(st, IndexMap):
+      continue
+    matched = _match_identity_copy_map(st, facts)
+    if matched is None:
+      continue
+    dst, src, dst_idx = matched
+    if (
+      dst.uid in repl
+      or dst.uid in used_srcs
+      or src.uid in repl
+      or dst.uid not in top_allocs
+      or dst.uid not in binfo.local_allocs
+      or dst.uid in binfo.escapes
+      or dst.uid in res_bufs
+      or dst.uid in alias_assigned
+      or dst.uid in impure_all
+      or binfo.store_counts.get(dst.uid, 0) != 1
+      or binfo.may_alias({dst.uid}, {src.uid})
+    ):
+      continue
+    alloc_idx, alloc_stmt = top_allocs[dst.uid]
+    if alloc_idx >= i:
+      continue
+    if alloc_stmt.zero:
+      if not (
+        facts.same_expr(dst_idx, _row_major_index(st.index, st.shape))
+        and facts.same_expr(iprod(st.shape), alloc_stmt.count)
+      ):
+        continue
+    # dst must not be referenced before the copy (except its Alloc) and must not be written elsewhere
+    if any(dst.uid in stmt_refs[j] for j in range(i) if j != alloc_idx):
+      continue
+    if any(dst.uid in stmt_writes[j] for j in range(len(body)) if j != i):
+      continue
+    # Find last non-Release use of dst after the copy
+    last_use_idx: int | None = None
+    for j in range(i + 1, len(body)):
+      if isinstance(body[j], ir.Release) and body[j].var.uid == dst.uid:  # type: ignore[union-attr]
+        continue
+      if dst.uid in stmt_refs[j]:
+        last_use_idx = j
+    if last_use_idx is None:
+      continue
+    # src must not be redefined or mutated (directly or via alias) in (i, last_use_idx]
+    src_defs = buf_defs.get(src.uid, ())
+    if -1 in src_defs or any(i < d <= last_use_idx for d in src_defs):
+      continue
+    if any(binfo.may_alias(stmt_writes[j], {src.uid}) for j in range(i + 1, last_use_idx + 1)):
+      continue
+    # Check Release lifetime of src (and its root allocation, if any)
+    src_root = binfo.root_alloc.get(src.uid, src.uid)
+    src_rels = list(rel_pos.get(src.uid, ()))
+    if src_root != src.uid:
+      src_rels.extend(rel_pos.get(src_root, ()))
+    if any(r < 0 or r <= i for r in src_rels):
+      continue
+    for r in src_rels:
+      if r <= last_use_idx:
+        prev_target = relocate_releases.get(r, -1)
+        if last_use_idx > prev_target:
+          relocate_releases[r] = last_use_idx
+
+    repl[dst.uid] = src
+    drop_copy_indices.add(i)
+    used_srcs.add(src.uid)
+
+  if not repl:
+    return False
+
+  # Rebuild fn.body: drop copy maps, relocate early top-level Release(src) after last_use_idx
+  inserts_after: dict[int, list[ir.Stmt]] = {}
+  for r_idx, after_idx in relocate_releases.items():
+    inserts_after.setdefault(after_idx, []).append(body[r_idx])
+  new_body: list[ir.Stmt] = []
+  for idx, st in enumerate(body):
+    if idx in drop_copy_indices or idx in relocate_releases:
+      continue
+    new_body.append(st)
+    if idx in inserts_after:
+      new_body.extend(inserts_after[idx])
+  fn.body[:] = new_body
+  drop_buffers(fn, set(repl), drop_allocs=True)
+  _subst_buf_vars_in_stmts(fn.body, repl)  # type: ignore[arg-type]
+  return True
+
+
 def normalize(fn: ir.Function, options, ctx=None) -> None:
   """Pre-fusion canonicalization: hoist invariant checks, squeeze unit map axes,
-  and split reductions out of invariant map axes."""
+  elide read-only identity copies, and split reductions out of invariant map axes."""
   if not options.fusion:
     return
   for _ in range(3):
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    elided = elide_identity_copies(fn, facts, binfo)
+    if elided:
+      if ctx is not None:
+        ctx.notify_block_changed()
+      facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+      binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     fn.body[:], changed = normalize_block(fn.body, facts, binfo)
     if changed and ctx is not None:
       ctx.notify_block_changed()
-    if not changed:
+    if not (elided or changed):
       break
 
 
 __all__ = [
+  "elide_identity_copies",
   "hoist_checks_from_op",
   "hoist_invariant_checks",
   "normalize",
