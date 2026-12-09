@@ -123,30 +123,32 @@ def _emit_axpy_buf(
   blk: list[Stmt],
   dim: Expr,
   dest_buf: Var,
-  dest_row: Expr,
+  dest_row_base: Expr,
   src_st: TileStage,
   src_row: Expr,
   coeff: Expr,
   elt: ScalarType,
   prefix: str,
+  col_stride: Expr = ONE,
 ) -> None:
   base = Var(f"{prefix}_b", I)
-  blk.append(Assign(base, imul(dest_row, dim)))
+  blk.append(Assign(base, dest_row_base))
   d = Var(f"{prefix}_d", I)
   d_blk: list[Stmt] = []
   sv = _inline_stage(src_st, (src_row, d), d_blk)
-  pos = iadd(base, d)
+  unit_stride = isinstance(col_stride, Const) and col_stride.value == 1
+  pos = iadd(base, d) if unit_stride else iadd(base, imul(d, col_stride))
   d_blk.append(Store(dest_buf, pos, ops.prim("add", (Load(dest_buf, pos), ops.prim("mul", (coeff, sv), elt)), elt)))
-  blk.append(ForRange(d, ZERO, dim, ONE, d_blk, Scope("loop"), simd=True))
+  blk.append(ForRange(d, ZERO, dim, ONE, d_blk, Scope("loop"), simd=unit_stride))
 
 
 def _emit_axpy_pair_buf(
   blk: list[Stmt],
   dim: Expr,
   dq_buf: Var | None,
-  row_i: Expr,
+  dq_row_base: Expr,
   dk_buf: Var | None,
-  row_j: Expr,
+  dk_row_base: Expr,
   q_st: TileStage,
   i_lp: Expr,
   k_st: TileStage,
@@ -154,24 +156,29 @@ def _emit_axpy_pair_buf(
   coeff: Expr,
   elt: ScalarType,
   prefix: str,
+  dq_col_stride: Expr = ONE,
+  dk_col_stride: Expr = ONE,
 ) -> None:
   dk_base = Var(f"{prefix}_dkb", I)
   dq_base = Var(f"{prefix}_dqb", I)
   if dk_buf is not None:
-    blk.append(Assign(dk_base, imul(row_j, dim)))
+    blk.append(Assign(dk_base, dk_row_base))
   if dq_buf is not None:
-    blk.append(Assign(dq_base, imul(row_i, dim)))
+    blk.append(Assign(dq_base, dq_row_base))
   k = Var(f"{prefix}_k", I)
   k_blk: list[Stmt] = []
+  dq_unit = isinstance(dq_col_stride, Const) and dq_col_stride.value == 1
+  dk_unit = isinstance(dk_col_stride, Const) and dk_col_stride.value == 1
   if dk_buf is not None:
     qv = _inline_stage(q_st, (i_lp, k), k_blk)
-    dk_pos = iadd(dk_base, k)
+    dk_pos = iadd(dk_base, k) if dk_unit else iadd(dk_base, imul(k, dk_col_stride))
     k_blk.append(Store(dk_buf, dk_pos, ops.prim("add", (Load(dk_buf, dk_pos), ops.prim("mul", (coeff, qv), elt)), elt)))
   if dq_buf is not None:
     kv = _inline_stage(k_st, (j_lp, k), k_blk)
-    dq_pos = iadd(dq_base, k)
+    dq_pos = iadd(dq_base, k) if dq_unit else iadd(dq_base, imul(k, dq_col_stride))
     k_blk.append(Store(dq_buf, dq_pos, ops.prim("add", (Load(dq_buf, dq_pos), ops.prim("mul", (coeff, kv), elt)), elt)))
-  blk.append(ForRange(k, ZERO, dim, ONE, k_blk, Scope("loop"), simd=True))
+  simd_ok = (dk_buf is None or dk_unit) and (dq_buf is None or dq_unit)
+  blk.append(ForRange(k, ZERO, dim, ONE, k_blk, Scope("loop"), simd=simd_ok))
 
 
 def _unwrap_score_expr(
@@ -857,6 +864,85 @@ def _match_ipa_coord_grad(
   return None
 
 
+def _extract_bijective_affine_strides(
+  pos_e: Expr,
+  cvars: tuple[Var, ...],
+  shp: tuple[Expr, ...],
+  wf: IndexFacts,
+) -> tuple[tuple[Expr, ...], Expr, Expr, Expr] | None:
+  """If ``pos_e`` is an injective mixed-radix affine layout over ``cvars = (*batch, row, col)``,
+  return ``(batch_strides, row_stride, col_stride, base_offset)``; otherwise ``None``."""
+  if len(cvars) < 2 or len(cvars) != len(shp):
+    return None
+  nv_pos = {nv.uid: ci for ci, nv in enumerate(cvars)}
+  nv_uids = set(nv_pos)
+  add_terms: list[Expr] = []
+  stack_t: list[Expr] = [pos_e]
+  while stack_t:
+    cur_t = stack_t.pop()
+    if isinstance(cur_t, Prim) and cur_t.op == "add" and len(cur_t.args) == 2:
+      stack_t.append(cur_t.args[1])
+      stack_t.append(cur_t.args[0])
+    elif not (isinstance(cur_t, Const) and cur_t.value == 0):
+      add_terms.append(cur_t)
+
+  strides_by_pos: dict[int, Expr] = {}
+  matched_terms: list[tuple[Var, Expr, Expr]] = []
+  offset_terms: list[Expr] = []
+  for term in add_terms:
+    if not any(isinstance(n, Var) and n.uid in nv_uids for n in ir.walk_expr(term)):
+      offset_terms.append(term)
+      continue
+    if isinstance(term, Var) and term.uid in nv_pos:
+      iv_m, st_m = term, ONE
+    else:
+      mul_fs: list[Expr] = []
+      mstack: list[Expr] = [term]
+      while mstack:
+        mf = mstack.pop()
+        if isinstance(mf, Prim) and mf.op == "mul" and len(mf.args) == 2:
+          mstack.append(mf.args[1])
+          mstack.append(mf.args[0])
+        else:
+          mul_fs.append(mf)
+      iv_m = None
+      others_m: list[Expr] = []
+      for mf in mul_fs:
+        if isinstance(mf, Var) and mf.uid in nv_pos and iv_m is None:
+          iv_m = mf
+        elif any(isinstance(n, Var) and n.uid in nv_uids for n in ir.walk_expr(mf)):
+          return None
+        else:
+          others_m.append(mf)
+      if iv_m is None:
+        return None
+      st_m = ONE
+      for om in others_m:
+        st_m = om if st_m is ONE else imul(st_m, om)
+    ci = nv_pos[iv_m.uid]
+    if ci in strides_by_pos:
+      return None
+    strides_by_pos[ci] = st_m
+    matched_terms.append((iv_m, shp[ci], st_m))
+
+  if len(matched_terms) != len(cvars):
+    return None
+  rem_t = list(matched_terms)
+  exp_s: Expr = ONE
+  while rem_t:
+    pick = next((ri for ri, (_, _, st_e) in enumerate(rem_t) if wf.same_expr(st_e, exp_s)), -1)
+    if pick < 0:
+      return None
+    _, dim_e, _ = rem_t.pop(pick)
+    exp_s = dim_e if exp_s is ONE else imul(exp_s, dim_e)
+
+  base_off: Expr = ZERO
+  for ot in offset_terms:
+    base_off = ot if base_off is ZERO else iadd(base_off, ot)
+  b_strides = tuple(strides_by_pos[ci] for ci in range(len(cvars) - 2))
+  return b_strides, strides_by_pos[len(cvars) - 2], strides_by_pos[len(cvars) - 1], base_off
+
+
 def _build_flash_bwd_tile(
   seed: _FlashBwdSeed,
   d_buf: Var,
@@ -870,6 +956,7 @@ def _build_flash_bwd_tile(
   dxq_buf: Var | None,
   dxk_buf: Var | None,
   facts: IndexFacts,
+  out_layouts: dict[str, tuple[tuple[Expr, ...], Expr, Expr, Expr, int]] | None = None,
 ) -> IndexTile:
   """Build ``IndexTile`` with CPU SIMD fallback AND ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
   from .monoid_tile import _derive_law5_guards
@@ -971,10 +1058,44 @@ def _build_flash_bwd_tile(
   ds_ij = Var("fbds", elt)
   i_blk.append(Assign(ds_ij, ds_raw))
 
+  layouts = out_layouts or {}
+
+  def _layout_row_base(kind: str, default_row: Expr, default_dim: Expr, row_lp: Expr) -> tuple[Expr, Expr]:
+    lay = layouts.get(kind)
+    if lay is None:
+      return imul(default_row, default_dim), ONE
+    b_strides, r_stride, c_stride, off_e, _ = lay
+    base: Expr = off_e
+    for bv, bs in zip(b_vars, b_strides):
+      term = imul(bv, bs)
+      base = term if (isinstance(base, Const) and base.value == 0) else iadd(base, term)
+    r_term = imul(row_lp, r_stride)
+    row_base = r_term if (isinstance(base, Const) and base.value == 0) else iadd(base, r_term)
+    return row_base, c_stride
+
   if dv_buf is not None:
-    _emit_axpy_buf(i_blk, d_dim, dv_buf, row_j, do_st, i_lp, p_ij, elt, "dv")
+    dv_rbase, dv_cs = _layout_row_base("dv", row_j, d_dim, j_lp)
+    _emit_axpy_buf(i_blk, d_dim, dv_buf, dv_rbase, do_st, i_lp, p_ij, elt, "dv", col_stride=dv_cs)
   if dq_buf is not None or dk_buf is not None:
-    _emit_axpy_pair_buf(i_blk, k_dim, dq_buf, row_i, dk_buf, row_j, q_st, i_lp, k_st, j_lp, ds_ij, elt, "dk")
+    dq_rbase, dq_cs = _layout_row_base("dq", row_i, k_dim, i_lp) if dq_buf is not None else (ZERO, ONE)
+    dk_rbase, dk_cs = _layout_row_base("dk", row_j, k_dim, j_lp) if dk_buf is not None else (ZERO, ONE)
+    _emit_axpy_pair_buf(
+      i_blk,
+      k_dim,
+      dq_buf,
+      dq_rbase,
+      dk_buf,
+      dk_rbase,
+      q_st,
+      i_lp,
+      k_st,
+      j_lp,
+      ds_ij,
+      elt,
+      "dk",
+      dq_col_stride=dq_cs,
+      dk_col_stride=dk_cs,
+    )
 
   if (
     (dxq_buf is not None or dxk_buf is not None)
@@ -1049,6 +1170,13 @@ def _build_flash_bwd_tile(
     aux_exprs["ipa_c_dim"] = seed.ipa_c_dim
     aux_exprs["active_xq"] = Const(1 if dxq_buf is not None else 0, I)
     aux_exprs["active_xk"] = Const(1 if dxk_buf is not None else 0, I)
+  for lkind, (b_strides, r_stride, c_stride, off_e, accum) in layouts.items():
+    aux_exprs[f"{lkind}_out_off"] = off_e
+    for bi, bs in enumerate(b_strides):
+      aux_exprs[f"{lkind}_out_bs_{bi}"] = bs
+    aux_exprs[f"{lkind}_out_rs"] = r_stride
+    aux_exprs[f"{lkind}_out_cs"] = c_stride
+    aux_exprs[f"{lkind}_out_accum"] = Const(accum, I)
 
   plan = MonoidalTilePlan(
     kind="flash_monoid_bwd",
@@ -1252,7 +1380,7 @@ def fuse_flash_bwd(
             continue
           reads_dead = _stmt_reads_any_buf(st, dead_uids)
           out_written = {b.uid for b in (dq_buf, dk_buf, dv_buf, db_buf, dxq_buf, dxk_buf) if b is not None} | {
-            dst_b.uid for _, dst_b, *_ in scatter_backs
+            dst_b.uid for _, _, dst_b, *_ in scatter_backs
           }
           if not reads_dead and not _stmt_writes_any_buf(st, dead_uids):
             if out_written and (_stmt_reads_any_buf(st, out_written) or _stmt_writes_any_buf(st, out_written)):
@@ -1285,7 +1413,9 @@ def fuse_flash_bwd(
                   d_dim = cand_d_dim
                 tmp_dv = Var("fb_dv", BufType(seed.elt))
                 dv_buf = tmp_dv
-                scatter_backs.append((tmp_dv, dst_b, pos_e, cvars, (*seed.batch_shape, seed.n_dim, cand_d_dim), dsize))
+                scatter_backs.append(
+                  ("dv", tmp_dv, dst_b, pos_e, cvars, (*seed.batch_shape, seed.n_dim, cand_d_dim), dsize)
+                )
                 chain.append(st)
                 end_idx = idx
                 matched = True
@@ -1299,7 +1429,7 @@ def fuse_flash_bwd(
                   tmp_dk = Var("fb_dk", BufType(seed.elt))
                   dk_buf = tmp_dk
                   scatter_backs.append(
-                    (tmp_dk, dst_b, pos_e, cvars, (*seed.batch_shape, seed.n_dim, seed.k_dim), dsize)
+                    ("dk", tmp_dk, dst_b, pos_e, cvars, (*seed.batch_shape, seed.n_dim, seed.k_dim), dsize)
                   )
                   chain.append(st)
                   end_idx = idx
@@ -1313,7 +1443,7 @@ def fuse_flash_bwd(
                   tmp_dq = Var("fb_dq", BufType(seed.elt))
                   dq_buf = tmp_dq
                   scatter_backs.append(
-                    (tmp_dq, dst_b, pos_e, cvars, (*seed.batch_shape, seed.m_dim, seed.k_dim), dsize)
+                    ("dq", tmp_dq, dst_b, pos_e, cvars, (*seed.batch_shape, seed.m_dim, seed.k_dim), dsize)
                   )
                   chain.append(st)
                   end_idx = idx
@@ -1414,12 +1544,82 @@ def fuse_flash_bwd(
         ):
           in_chain = _buf_read_counts(chain, dead_uids)
           if all(binfo.readers.get(u, 0) == in_chain[u] for u in dead_uids):
-            # Hoist non-dead statements (marking output Allocs as zero=True!)
-            tmp_uids = {tb.uid for tb, *_ in scatter_backs}
+            # Try to promote bijective affine scatter-backs (e.g. (B, H, T, D) -> (B, T, H, D))
+            # directly into strided flash_monoid_bwd outputs, avoiding temporary fb_* allocations,
+            # memsets, and post-tile transpose-add kernels while guarding against any output/input aliasing.
+            input_uids: set[int] = {seed.m_buf.uid, seed.l_buf.uid, d_buf.uid}
+            if seed.mask_buf is not None:
+              input_uids.add(seed.mask_buf.uid)
+            for stg in (
+              seed.q_stage,
+              seed.k_stage,
+              v_st,
+              do_st,
+              seed.bias_stage,
+              seed.ipa_xq_stage,
+              seed.ipa_xk_stage,
+            ):
+              if stg is not None:
+                for x in ir.walk_expr(stg.value):
+                  if isinstance(x, Load):
+                    input_uids.add(x.buf.uid)
+                for st_s in ir.walk_stmts(stg.body):
+                  for e_s in ir.stmt_exprs(st_s):
+                    for x in ir.walk_expr(e_s):
+                      if isinstance(x, Load):
+                        input_uids.add(x.buf.uid)
+
+            direct_out_layouts: dict[str, tuple[tuple[Expr, ...], Expr, Expr, Expr, int]] = {}
+            remaining_scatter_backs = []
+            # Collect candidate target buffers to detect cross-output aliasing (e.g. attn(x, x, x))
+            tmp_uids_all = {tb.uid for _, tb, *_ in scatter_backs}
+            other_out_uids: list[int] = [
+              b.uid
+              for b in (dq_buf, dk_buf, dv_buf, db_buf, dxq_buf, dxk_buf)
+              if b is not None and b.uid not in tmp_uids_all
+            ]
+            promoted_dst_uids: list[int] = []
+            sc_dst_counts: dict[int, int] = {}
+            for _, _, dst_b, *_ in scatter_backs:
+              sc_dst_counts[dst_b.uid] = sc_dst_counts.get(dst_b.uid, 0) + 1
+
+            for sb_entry in scatter_backs:
+              sb_kind, tb, dst_b, pos_e, cvars, shp4, dsize = sb_entry
+              extracted = _extract_bijective_affine_strides(pos_e, cvars, shp4, wf)
+              conflict_uids = set(other_out_uids) | set(promoted_dst_uids)
+              can_direct = (
+                extracted is not None
+                and sc_dst_counts.get(dst_b.uid, 0) == 1
+                and not binfo.may_alias({dst_b.uid}, input_uids)
+                and not binfo.may_alias({dst_b.uid}, conflict_uids)
+              )
+              if can_direct:
+                assert extracted is not None
+                b_strides, r_stride, c_stride, off_e = extracted
+                fresh_sole = dst_b.uid in binfo.local_allocs and binfo.store_counts.get(dst_b.uid, 0) == 1
+                accum = 0 if fresh_sole else 1
+                direct_out_layouts[sb_kind] = (b_strides, r_stride, c_stride, off_e, accum)
+                promoted_dst_uids.append(dst_b.uid)
+                if sb_kind == "dv":
+                  dv_buf = dst_b
+                elif sb_kind == "dk":
+                  dk_buf = dst_b
+                elif sb_kind == "dq":
+                  dq_buf = dst_b
+              else:
+                remaining_scatter_backs.append((sb_kind, tb, dst_b, pos_e, cvars, shp4, dsize, extracted is not None))
+
+            # Hoist non-dead statements (marking freshly-owned output Allocs as zero=True!)
+            rem_tmp_uids = {tb.uid for _, tb, *_ in remaining_scatter_backs}
+            accum_direct_uids = {
+              b.uid
+              for k_n, b in (("dq", dq_buf), ("dk", dk_buf), ("dv", dv_buf))
+              if b is not None and k_n in direct_out_layouts and direct_out_layouts[k_n][4] == 1
+            }
             out_buf_uids = {
               b.uid
               for b in (dq_buf, dk_buf, dv_buf, db_buf, dxq_buf, dxk_buf)
-              if b is not None and b.uid not in tmp_uids
+              if b is not None and b.uid not in rem_tmp_uids and b.uid not in accum_direct_uids
             }
             zero_out_uids.update(out_buf_uids)
             for h_st in hoist:
@@ -1429,90 +1629,35 @@ def fuse_flash_bwd(
                 out.append(replace(h_st, zero=True))
               else:
                 out.append(h_st)
-            # Allocate zeroed contiguous 4D buffers for any scatter-backed Q/K/V grads
-            for tb, _, _, _, shp4, _ in scatter_backs:
+            # Allocate zeroed contiguous 4D buffers only for non-promoted scatter-backs
+            for _, tb, _, _, _, shp4, _, _ in remaining_scatter_backs:
               cnt = shp4[0]
               for dm in shp4[1:]:
                 cnt = imul(cnt, dm)
               out.append(Alloc(tb, cnt, zero=True))
               owner.owned.append(tb)
             tile = _build_flash_bwd_tile(
-              seed, d_buf, d_dim, do_st, v_st, dq_buf, dk_buf, dv_buf, db_buf, dxq_buf, dxk_buf, wf
+              seed,
+              d_buf,
+              d_dim,
+              do_st,
+              v_st,
+              dq_buf,
+              dk_buf,
+              dv_buf,
+              db_buf,
+              dxq_buf,
+              dxk_buf,
+              wf,
+              out_layouts=direct_out_layouts or None,
             )
             out.append(tile)
-            # Emit compact O(B*T*C) write-back into the reshaped/transposed grad buffers & release temps
-            for tb, dst_b, pos_e, cvars, shp4, dsize in scatter_backs:
+            # Emit compact O(B*T*C) write-back for any remaining (aliased/non-bijective) scatter-backs
+            for _, tb, dst_b, pos_e, cvars, shp4, dsize, bijective in remaining_scatter_backs:
               new_cv = tuple(Var(f"fb_sb{ci}", I) for ci in range(len(cvars)))
               cl_p = Cloner({ov.uid: nv for ov, nv in zip(cvars, new_cv)})
               pos_c = cl_p.expr(pos_e)
               src_idx = row_major_index(new_cv, shp4)
-              # Check if pos_c is a bijective row-major permutation of new_cv (e.g. (B, H, T, D) -> (B, T, H*D)):
-              # if so, emit a single-pass parallel IndexMap instead of a privatized/atomic IndexScatter!
-              bijective = False
-              nv_pos = {nv.uid: ci for ci, nv in enumerate(new_cv)}
-              nv_uids = set(nv_pos)
-              add_terms: list[Expr] = []
-              stack_t: list[Expr] = [pos_c]
-              while stack_t:
-                cur_t = stack_t.pop()
-                if isinstance(cur_t, Prim) and cur_t.op == "add" and len(cur_t.args) == 2:
-                  stack_t.append(cur_t.args[1])
-                  stack_t.append(cur_t.args[0])
-                elif not (isinstance(cur_t, Const) and cur_t.value == 0):
-                  add_terms.append(cur_t)
-              matched_terms: list[tuple[Var, Expr, Expr]] = []
-              seen_nv: set[int] = set()
-              terms_ok = len(add_terms) == len(new_cv)
-              if terms_ok:
-                for term in add_terms:
-                  if isinstance(term, Var) and term.uid in nv_pos:
-                    iv_m, st_m = term, ONE
-                  else:
-                    mul_fs: list[Expr] = []
-                    mstack: list[Expr] = [term]
-                    while mstack:
-                      mf = mstack.pop()
-                      if isinstance(mf, Prim) and mf.op == "mul" and len(mf.args) == 2:
-                        mstack.append(mf.args[1])
-                        mstack.append(mf.args[0])
-                      else:
-                        mul_fs.append(mf)
-                    iv_m = None
-                    others_m: list[Expr] = []
-                    for mf in mul_fs:
-                      if isinstance(mf, Var) and mf.uid in nv_pos and iv_m is None:
-                        iv_m = mf
-                      elif any(isinstance(n, Var) and n.uid in nv_uids for n in ir.walk_expr(mf)):
-                        terms_ok = False
-                        break
-                      else:
-                        others_m.append(mf)
-                    if not terms_ok or iv_m is None:
-                      terms_ok = False
-                      break
-                    st_m = ONE
-                    for om in others_m:
-                      st_m = om if st_m is ONE else imul(st_m, om)
-                  if iv_m.uid in seen_nv:
-                    terms_ok = False
-                    break
-                  seen_nv.add(iv_m.uid)
-                  matched_terms.append((iv_m, shp4[nv_pos[iv_m.uid]], st_m))
-              if terms_ok and len(matched_terms) == len(new_cv):
-                rem_t = list(matched_terms)
-                exp_s: Expr = ONE
-                peel_ok = True
-                while rem_t:
-                  pick = next((ri for ri, (_, _, st_e) in enumerate(rem_t) if wf.same_expr(st_e, exp_s)), -1)
-                  if pick < 0:
-                    peel_ok = False
-                    break
-                  _, dim_e, _ = rem_t.pop(pick)
-                  exp_s = dim_e if exp_s is ONE else imul(exp_s, dim_e)
-                # Mixed-radix strides (1, d_0, d_0*d_1, ...) guarantee strict injectivity on
-                # [0, prod(shp4)) regardless of whether dsize is algebraically proven equal to exp_s.
-                if peel_ok:
-                  bijective = True
               if bijective:
                 sb_sc = Scope("map")
                 out.append(
