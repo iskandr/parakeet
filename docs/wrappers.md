@@ -200,6 +200,24 @@ def search_and_smooth(q, r, x):
 * **`signal`:** `lfilter` (general IIR/FIR; 1st-order compiles to parallel
   chunkwise 1D [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) / `Scan`).
 
+### Tensor contractions & `einops` (`einsum`, `tensordot`, `einops`, `opt_einsum`)
+
+Parakeet compiles general tensor contractions and axis rearrangements directly into
+[`Map`](ir-reference.md#parakeet.ssa.ir.Map) and [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce)
+operators inside `@par.jit` (and eagerly via [`par.einops`](api.md#parakeet.einops)):
+
+* **NumPy contractions:** `np.einsum` (arbitrary subscripts, broadcasting ellipses, diagonals,
+  traces, implicit/explicit outputs, `optimize=` path planning, and casting checks) and
+  `np.tensordot` (integer and sequence axes) lower directly to fused contractions and participate
+  in GVE pushdown and matrix-unit tiling.
+* **`einops` (`par.einops` and imported `einops` calls):** [`rearrange`](api.md#parakeet.einops.rearrange),
+  [`reduce`](api.md#parakeet.einops.reduce) (including general user-defined scalar combiners), and
+  [`repeat`](api.md#parakeet.einops.repeat) compile inside `@par.jit` and run eagerly via
+  `par.einops.*`; `einops.parse_shape`, `einops.pack`, and `einops.unpack` are also supported inside `@par.jit`.
+* **`opt_einsum`:** `opt_einsum.contract`, `opt_einsum.contract_path`, and
+  `opt_einsum.contract_expression` compile cleanly inside `@par.jit`, choosing multi-operand
+  contraction trees while fusing elementwise prologues and epilogues.
+
 ### PyTorch (`nn`, FX, and `torch.compile`)
 
 `par.jit(module)`, `@par.torch_op`, and `torch.compile(..., backend="parakeet")`
