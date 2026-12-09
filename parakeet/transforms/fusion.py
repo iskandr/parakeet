@@ -1746,8 +1746,8 @@ def compatible(a: IndexReduce, b: IndexReduce, defs: dict[int, Expr] | IndexFact
   if not same_shape(a.shape, b.shape, defs):
     return False
   # Preserve parallel eligibility: do not merge an associative reduction with a non-associative one
-  a_assoc = all(f.op is not None for f in a.folds)
-  b_assoc = all(f.op is not None for f in b.folds)
+  a_assoc = all(_fold_is_associative(f) for f in a.folds)
+  b_assoc = all(_fold_is_associative(f) for f in b.folds)
   if a_assoc != b_assoc:
     return False
   a_seeded = a.folds[0].init is not None
@@ -4174,12 +4174,19 @@ def _try_fuse_small_axis_reduction_pair(
         return None
       pf = t.folds[0]
       if (
-        pf.op not in ("add", "mul", "min", "max")
-        or pf.combine
-        or pf.carries
+        pf.carries
         or pf.init is None
+        or pf.combined is None
         or not is_pure_expr(pf.init)
         or not is_pure_expr(pf.value)
+        or not is_pure_expr(pf.combined)
+        or any(
+          not (
+            isinstance(cb, (ir.Comment, ir.ReleaseScope))
+            or (isinstance(cb, Assign) and not isinstance(cb.var.type, ir.BufType) and is_pure_expr(cb.value))
+          )
+          for cb in pf.combine
+        )
       ):
         return None
       for rb in t.body:
@@ -4219,12 +4226,26 @@ def _try_fuse_small_axis_reduction_pair(
     return None
   c_fold = c_red.folds[0]
   if (
-    c_fold.op not in ("add", "mul", "min", "max")
-    or c_fold.combine
-    or c_fold.carries
-    or c_fold.init is None
+    c_fold.init is None
+    or c_fold.combined is None
     or not is_pure_expr(c_fold.init)
     or not is_pure_expr(c_fold.value)
+    or not is_pure_expr(c_fold.combined)
+    or any(
+      not (
+        isinstance(cb, (ir.Comment, ir.ReleaseScope))
+        or (isinstance(cb, Assign) and not isinstance(cb.var.type, ir.BufType) and is_pure_expr(cb.value))
+      )
+      for cb in c_fold.combine
+    )
+    or any(
+      cy.init is None
+      or cy.combined is None
+      or not is_pure_expr(cy.init)
+      or not is_pure_expr(cy.value)
+      or not is_pure_expr(cy.combined)
+      for cy in c_fold.carries
+    )
   ):
     return None
   if any(
@@ -4261,6 +4282,19 @@ def _try_fuse_small_axis_reduction_pair(
   if _count_buf_loads(c_before + c_after, pbuf.uid) != 0:
     return None
   if any(isinstance(x, ir.Load) and x.buf.uid == pbuf.uid for x in ir.walk_expr(c_fold.init)):
+    return None
+  if any(isinstance(x, ir.Load) and x.buf.uid == pbuf.uid for cy in c_fold.carries for x in ir.walk_expr(cy.init)):
+    return None
+  if any(
+    isinstance(x, ir.Load) and x.buf.uid == pbuf.uid
+    for st_c in c_fold.combine
+    for e_c in ir.stmt_exprs(st_c)
+    for x in ir.walk_expr(e_c)
+  ) or any(
+    isinstance(x, ir.Load) and x.buf.uid == pbuf.uid
+    for ex_c in (c_fold.combined, *(cy.combined for cy in c_fold.carries))
+    for x in ir.walk_expr(ex_c)
+  ):
     return None
   red_loads = _count_buf_loads([c_red], pbuf.uid)
   if red_loads == 0 or binfo.readers.get(pbuf.uid, 0) != red_loads:
@@ -4313,10 +4347,18 @@ def _try_fuse_small_axis_reduction_pair(
               k_cl.var(rb.var)
               new_red_body.append(k_cl.stmt(rb))
           term_e = k_cl.expr(pf.value)
-          if k_i == 0 and pf.op == "add" and isinstance(pf.init, Const) and float(pf.init.value) == 0.0:
+          if k_i == 0 and _fold_init_is_exact_identity(pf):
             acc_v = term_e
-          else:
+          elif not pf.combine and pf.op in ops.ALL_OPS:
             acc_v = ops.prim(pf.op, (acc_v, term_e), pf.a.type)
+          else:
+            cb_cl = Cloner({pf.a.uid: acc_v, pf.b.uid: term_e}, home=new_red_scope)
+            for cb in pf.combine:
+              if isinstance(cb, Assign):
+                cb_cl.var(cb.var)
+                new_red_body.append(cb_cl.stmt(cb))
+            assert pf.combined is not None
+            acc_v = cb_cl.expr(pf.combined)
         res_v = p_cl.var(pf.result)
         new_red_body.append(Assign(res_v, acc_v))
       else:
@@ -4349,26 +4391,11 @@ def _try_fuse_small_axis_reduction_pair(
       if isinstance(t, Assign):
         nv = c_cl.var(t.var)
         new_red_body.append(Assign(nv, _replace_buf_loads(c_cl.expr(t.value), pbuf.uid, p_val_var)))
-    f_val = _replace_buf_loads(c_cl.expr(c_fold.value), pbuf.uid, p_val_var)
-    f_init = c_cl.expr(c_fold.init)
-    f_res = c_cl.var(c_fold.result)
-    f_a = Var(f"{c_fold.a.name}_d{d_i}", c_fold.a.type)
-    f_b = Var(f"{c_fold.b.name}_d{d_i}", c_fold.b.type)
-    f_comb = ops.prim(c_fold.op, (f_a, f_b), c_fold.a.type)
-    new_folds.append(
-      ir.Fold(
-        result=f_res,
-        value=f_val,
-        a=f_a,
-        b=f_b,
-        combine=[],
-        combined=f_comb,
-        init=f_init,
-        op=c_fold.op,
-        empty=c_fold.empty,
-        carries=[],
-      )
-    )
+    cloned_fold = c_cl.fold(c_fold)
+    cloned_fold.value = _replace_buf_loads(cloned_fold.value, pbuf.uid, p_val_var)
+    for cy in cloned_fold.carries:
+      cy.value = _replace_buf_loads(cy.value, pbuf.uid, p_val_var)
+    new_folds.append(cloned_fold)
     for t in c_after:
       if isinstance(t, Assign):
         c_cl.var(t.var)

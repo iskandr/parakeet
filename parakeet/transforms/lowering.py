@@ -2705,11 +2705,9 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   nchunks = sub.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
   size = sub.tmp(imul(nchunks, dsize), "priv_n")
   private = [Var("priv", dst.type) for dst in dests]
-  for u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
+  for _u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
     assert priv_id is not None
-    is_zero_id = u.op == "add" or (
-      isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
-    )
+    is_zero_id = isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
     sub.emit(Alloc(buf, size, zero=is_zero_id))
     lp.owner.owned.append(buf)
     if not is_zero_id:
