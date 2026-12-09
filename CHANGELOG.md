@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.53.1
+
+- **Intermediate-NaN soundness & general IEEE-754 `FloatRange` interval domain (#380, #382):**
+  - Fixed false associativity proofs on floating-point combiners that produce intermediate `NaN` from infinite inputs (e.g., `a - a`, `a * 0`, `a / a`, or overflowed `(a + a) - (a + a)`), ensuring all 4,096 scan prefixes and 131,072-element reductions agree with sequential evaluation on both `c` and `multicore`.
+  - Replaced the fixed 5-level finiteness lattice with a general, dtype-exact IEEE-754 interval + NaN abstract domain (`FloatRange(lo, hi, may_nan)`) in `parakeet/transforms/algebraic_properties.py` covering `float16`, `bfloat16`, `float32`, and `float64`, widened sentinel discovery through arithmetic operations, and generalized non-positivity tracking via subset monotonicity.
+  - Seeded `TinyNet`'s `par.nn.Linear` initialization RNG in `tests/test_phase3_pytree_mru.py` to eliminate random-init CI flakes.
+- **Zero-allocation `BufferInfo.may_alias` compile-time speedup (#383):**
+  - Optimized `BufferInfo.may_alias` (`parakeet/transforms/analysis.py`) and `buffers_may_alias` (`parakeet/transforms/fusion.py`) with C-level `isdisjoint` / `<=` fast paths and precomputed `_alias_roots` / `_local_or_disjoint` caches, reducing fresh-process nanoGPT large compile time by ~0.20 s with identical lowered IR.
+- **Exact FP32 split-K reduction precision in cuBLASLt (#384):**
+  - Restricted `CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK` in `parakeet/backends/cublas_lt.c` to `CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE` so half-precision (`float16`/`bfloat16`) cuBLASLt GEMMs never lose accuracy via `INPLACE` or `OUTPUT_TYPE` split-K partial reductions (0 / 131,072 mismatches on A100 `half_contractions`).
+- **Refreshed `v1.53.1` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.1` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights on A100-80GB: `nanogpt` large TF32 batched `21.61 ms` (down from `22.60 ms` in `v1.53.0`; `5.95 s` compile, and `4.93 s` for `nn.Module` — faster cold compile than both `torch.compile` and `jax.jit`), `causal` attention `15.69 ms` (`par`), and `torch_interop` `half_contractions` 100% exact.
+
 ## 1.53.0
 
 - **Direct 5-op Value-SSA emission & SSA-native middle-end (#301, #253, #266, #351, #358, #364, #378):**
