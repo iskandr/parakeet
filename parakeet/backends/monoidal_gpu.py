@@ -1037,6 +1037,49 @@ def _generate_flash_monoid(
   return _make_monoidal_kernel_plan(loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim)
 
 
+def _emit_flash_bwd_out_layout(
+  em: CFamilyEmitter,
+  plan: MonoidalTilePlan,
+  kind: str,
+  default_row_dim: str,
+  default_col_dim: str,
+  idx_t: str,
+  lines: list[str],
+):
+  """Emit optional strided output base/stride locals for ``dq``/``dk``/``dv`` and return
+  ``(idx_fn(row_c, col_c), store_op)`` where ``store_op`` is ``'+='`` or ``'='``."""
+  aux = plan.aux_exprs
+  if f"{kind}_out_rs" not in aux:
+    return (
+      lambda row_c, col_c: f"(parakeet_batch_id * {default_row_dim} + ({row_c})) * {default_col_dim} + ({col_c})",
+      "=",
+    )
+  off_e = aux.get(f"{kind}_out_off", ir.Const(0, ops.I))
+  terms: list[str] = []
+  if not (isinstance(off_e, ir.Const) and off_e.value == 0):
+    terms.append(f"({idx_t})({em.expr(off_e)})")
+  for bi, bv in enumerate(plan.batch_index):
+    bs = aux.get(f"{kind}_out_bs_{bi}")
+    if bs is not None:
+      terms.append(f"({bv.name} * ({idx_t})({em.expr(bs)}))")
+  base_expr_s = " + ".join(terms) if terms else "0"
+  rs_e = aux[f"{kind}_out_rs"]
+  cs_e = aux[f"{kind}_out_cs"]
+  lines.append(f"  const {idx_t} parakeet_{kind}_base = {base_expr_s};")
+  lines.append(f"  const {idx_t} parakeet_{kind}_rs = ({idx_t})({em.expr(rs_e)});")
+  unit_cs = isinstance(cs_e, ir.Const) and cs_e.value == 1
+  if not unit_cs:
+    lines.append(f"  const {idx_t} parakeet_{kind}_cs = ({idx_t})({em.expr(cs_e)});")
+  accum_e = aux.get(f"{kind}_out_accum")
+  store_op = "+=" if (isinstance(accum_e, ir.Const) and int(accum_e.value) != 0) else "="
+  if unit_cs:
+    return (lambda row_c, col_c: f"(parakeet_{kind}_base + ({row_c}) * parakeet_{kind}_rs + ({col_c}))", store_op)
+  return (
+    lambda row_c, col_c: f"(parakeet_{kind}_base + ({row_c}) * parakeet_{kind}_rs + ({col_c}) * parakeet_{kind}_cs)",
+    store_op,
+  )
+
+
 def _generate_flash_monoid_bwd(
   loop: ParLoop,
   plan: MonoidalTilePlan,
@@ -1080,6 +1123,9 @@ def _generate_flash_monoid_bwd(
   dq_buf = plan.out_bufs.get("dq")
   dk_buf = plan.out_bufs.get("dk")
   dv_buf = plan.out_bufs.get("dv")
+  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
+  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
+  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
   lse_buf = plan.aux_exprs.get("lse_buf")
   lse_off = plan.aux_exprs.get("lse_offset")
   m_buf = plan.aux_exprs.get("m_buf")
@@ -1599,7 +1645,7 @@ def _generate_flash_monoid_bwd(
     lines.append(f"            if (parakeet_d0 < {MAX_REG_D}) {{")
     lines.append("              parakeet_dv_reg[(int)((parakeet_d0 >> 2) + parakeet_c)] += parakeet_acc;")
     lines.append("            } else {")
-    lines.append(f"              {em.data(dv_buf)}[parakeet_jrow_flat * parakeet_D + parakeet_gd] += parakeet_acc;")
+    lines.append(f"              {em.data(dv_buf)}[{dv_idx('parakeet_gj', 'parakeet_gd')}] += parakeet_acc;")
     lines.append("            }")
     lines.append("          }")
     lines.append("        }")
@@ -1673,7 +1719,7 @@ def _generate_flash_monoid_bwd(
       lines.append("            if (parakeet_gk < parakeet_K) {")
       _emit_atomic_add(
         is_cuda,
-        f"&{em.data(dq_buf)}[parakeet_qrow_flat * parakeet_K + parakeet_gk]",
+        f"&{em.data(dq_buf)}[{dq_idx('parakeet_qi', 'parakeet_gk')}]",
         "parakeet_dq_reg[parakeet_u]",
         elt,
         lines,
@@ -1737,7 +1783,7 @@ def _generate_flash_monoid_bwd(
       lines.append(f"            if (parakeet_k0 < {MAX_REG_D}) {{")
       lines.append("              parakeet_dk_reg[(int)((parakeet_k0 >> 2) + parakeet_c)] += parakeet_acc;")
       lines.append("            } else {")
-      lines.append(f"              {em.data(dk_buf)}[parakeet_jrow_flat * parakeet_K + parakeet_gk] += parakeet_acc;")
+      lines.append(f"              {em.data(dk_buf)}[{dk_idx('parakeet_gj', 'parakeet_gk')}] += parakeet_acc;")
       lines.append("            }")
       lines.append("          }")
       lines.append("        }")
@@ -1758,7 +1804,7 @@ def _generate_flash_monoid_bwd(
       lines.append("                }")
       _emit_atomic_add(
         is_cuda,
-        f"&{em.data(dq_buf)}[parakeet_qrow_flat * parakeet_K + parakeet_gk]",
+        f"&{em.data(dq_buf)}[{dq_idx('parakeet_qi', 'parakeet_gk')}]",
         "parakeet_dqv",
         elt,
         lines,
@@ -1781,7 +1827,7 @@ def _generate_flash_monoid_bwd(
     lines.append("      const " + idx_t + " parakeet_gk = parakeet_u * 4 + parakeet_t;")
     lines.append("      if (parakeet_gk < parakeet_K) {")
     lines.append(
-      f"        {em.data(dk_buf)}[parakeet_jrow_flat * parakeet_K + parakeet_gk] = parakeet_dk_reg[parakeet_u];"
+      f"        {em.data(dk_buf)}[{dk_idx('parakeet_gj', 'parakeet_gk')}] {dk_store_op} parakeet_dk_reg[parakeet_u];"
     )
     lines.append("      }")
     lines.append("    }")
@@ -1790,7 +1836,7 @@ def _generate_flash_monoid_bwd(
     lines.append("      const " + idx_t + " parakeet_gd = parakeet_u * 4 + parakeet_t;")
     lines.append("      if (parakeet_gd < parakeet_D) {")
     lines.append(
-      f"        {em.data(dv_buf)}[parakeet_jrow_flat * parakeet_D + parakeet_gd] = parakeet_dv_reg[parakeet_u];"
+      f"        {em.data(dv_buf)}[{dv_idx('parakeet_gj', 'parakeet_gd')}] {dv_store_op} parakeet_dv_reg[parakeet_u];"
     )
     lines.append("      }")
     lines.append("    }")
@@ -4312,6 +4358,9 @@ def _generate_flash_monoid_bwd_matrix_unit(
   dq_buf = plan.out_bufs.get("dq")
   dk_buf = plan.out_bufs.get("dk")
   dv_buf = plan.out_bufs.get("dv")
+  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
+  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
+  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
   lse_buf = plan.aux_exprs.get("lse_buf")
   lse_off = plan.aux_exprs.get("lse_offset")
   m_buf = plan.aux_exprs.get("m_buf")
@@ -4848,7 +4897,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
       )
       lines.append("          if (parakeet_qi < parakeet_M && parakeet_gk < parakeet_K) {")
       lines.append(
-        f"            atomicAdd(&{em.data(dq_buf)}[(parakeet_batch_id * parakeet_M + parakeet_qi) * parakeet_K + parakeet_gk], parakeet_dq_frag[parakeet_rn][{reg_i}]);"
+        f"            atomicAdd(&{em.data(dq_buf)}[{dq_idx('parakeet_qi', 'parakeet_gk')}], parakeet_dq_frag[parakeet_rn][{reg_i}]);"
       )
       lines.append("          }")
       lines.append("        }")
@@ -4888,7 +4937,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
       )
       lines.append("            if (parakeet_gj < parakeet_N && parakeet_gd < parakeet_D) {")
       lines.append(
-        f"              {em.data(dv_buf)}[(parakeet_batch_id * parakeet_N + parakeet_gj) * parakeet_D + parakeet_gd] += parakeet_dvt[parakeet_rn][{reg_i}];"
+        f"              {em.data(dv_buf)}[{dv_idx('parakeet_gj', 'parakeet_gd')}] += parakeet_dvt[parakeet_rn][{reg_i}];"
       )
       lines.append("            }")
       lines.append("          }")
@@ -4952,7 +5001,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
         )
         lines.append("            if (parakeet_gj < parakeet_N && parakeet_gk < parakeet_K) {")
         lines.append(
-          f"              {em.data(dk_buf)}[(parakeet_batch_id * parakeet_N + parakeet_gj) * parakeet_K + parakeet_gk] += parakeet_dkt[parakeet_rn][{reg_i}];"
+          f"              {em.data(dk_buf)}[{dk_idx('parakeet_gj', 'parakeet_gk')}] += parakeet_dkt[parakeet_rn][{reg_i}];"
         )
         lines.append("            }")
         lines.append("          }")
@@ -4972,7 +5021,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
         )
         lines.append("            if (parakeet_qi < parakeet_M && parakeet_gk < parakeet_K) {")
         lines.append(
-          f"              atomicAdd(&{em.data(dq_buf)}[(parakeet_batch_id * parakeet_M + parakeet_qi) * parakeet_K + parakeet_gk], parakeet_dqt[parakeet_rn][{reg_i}]);"
+          f"              atomicAdd(&{em.data(dq_buf)}[{dq_idx('parakeet_qi', 'parakeet_gk')}], parakeet_dqt[parakeet_rn][{reg_i}]);"
         )
         lines.append("            }")
         lines.append("          }")
@@ -4993,13 +5042,13 @@ def _generate_flash_monoid_bwd_matrix_unit(
     if act_k:
       lines.append("        if (parakeet_gj < parakeet_N && parakeet_gc < parakeet_K) {")
       lines.append(
-        f"          {em.data(dk_buf)}[(parakeet_batch_id * parakeet_N + parakeet_gj) * parakeet_K + parakeet_gc] = parakeet_dk_frag[parakeet_rn][{reg_i}];"
+        f"          {em.data(dk_buf)}[{dk_idx('parakeet_gj', 'parakeet_gc')}] {dk_store_op} parakeet_dk_frag[parakeet_rn][{reg_i}];"
       )
       lines.append("        }")
     if act_v:
       lines.append("        if (parakeet_gj < parakeet_N && parakeet_gc < parakeet_D) {")
       lines.append(
-        f"          {em.data(dv_buf)}[(parakeet_batch_id * parakeet_N + parakeet_gj) * parakeet_D + parakeet_gc] = parakeet_dv_frag[parakeet_rn][{reg_i}];"
+        f"          {em.data(dv_buf)}[{dv_idx('parakeet_gj', 'parakeet_gc')}] {dv_store_op} parakeet_dv_frag[parakeet_rn][{reg_i}];"
       )
       lines.append("        }")
     lines.append("      }")
