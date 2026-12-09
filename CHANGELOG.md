@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.4
+
+- **Promote strictly injective mixed-radix `IndexScatter`s to lock-free `IndexMap`s (#365, #387):**
+  - Generalized `parakeet/transforms/normalize.py::promote_injective_scatters` using `IndexFacts` mixed-radix stride/extent injectivity proofs (`sum_k i_k * S_k` strictly injective over domain extents) so strictly injective scatter-adds (such as backward attention `Q`/`K`/`V` reshape-transpose gradient write-backs) lower directly to lock-free `IndexMap`s instead of atomic `IndexScatter` kernels.
+  - Eliminates atomic contention and redundant scatter launches in `nanogpt` large (bringing `A100 launches/step` down to `289` batched / `262` `nn.Module`, down from `307` in `v1.53.2`).
+- **Refreshed `v1.53.4` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.4` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights on A100-80GB: `nanogpt` medium `par.nn.Module` TF32 reached **`6.58 ms`** (faster than both `torch.compile SDPA TF32` `6.62 ms` and `JAX jit TF32` `6.66 ms` at `5.61 s` vs `10.31 s` / `8.58 s` first call), `nanogpt` small TF32 batched reached **`2.27 ms`** (**1.71× faster than `torch.compile SDPA TF32`** `3.90 ms`), and `nn` / `rbf` / `causal` / `split` / `cce` / `sinkhorn` / `torch_interop` all 0 regressions.
+
 ## 1.53.3
 
 - **Direct strided `dQ`/`dK`/`dV` output emission in `flash_monoid_bwd` (#365, #386):**
