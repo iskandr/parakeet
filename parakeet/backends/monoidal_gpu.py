@@ -376,7 +376,7 @@ def _emit_mask_cls_lookup(
   lines.append(f"{pad}const {idx_t} parakeet_mcls_ntn = ({idx_t})({em.expr(ntn_e)});")
   lines.append(f"{pad}const {idx_t} parakeet_mti = parakeet_i0 >> 5;")
   lines.append(f"{pad}const {idx_t} parakeet_mtj = parakeet_j0 >> 5;")
-  lines.append(f"{pad}unsigned char parakeet_mcls = {ptr}[parakeet_mti * parakeet_mcls_ntn + parakeet_mtj];")
+  lines.append(f"{pad}int parakeet_mcls = {ptr}[parakeet_mti * parakeet_mcls_ntn + parakeet_mtj];")
   if bn == 64:
     lines.append(
       f"{pad}if (parakeet_mtj + 1 < parakeet_mcls_ntn) parakeet_mcls |= {ptr}[parakeet_mti * parakeet_mcls_ntn + (parakeet_mtj + 1)];"

@@ -10,10 +10,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType, UInt8
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined, subst_expr
-from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
+from ..syntax.ir import (
+  Alloc,
+  Assign,
+  Break,
+  Const,
+  Expr,
+  Fold,
+  ForRange,
+  If,
+  IndexReduce,
+  Load,
+  ParLoop,
+  RtCall,
+  Scope,
+  Store,
+  Var,
+  WarpRowReducePlan,
+  WarpRowStage,
+  While,
+)
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
 
 
@@ -4433,16 +4452,22 @@ def _emit_mask_tile_cls_stmts(
   m_dim: Expr,
   n_dim: Expr,
   owner: Scope,
+  *,
+  use_warp_reduce: bool = True,
 ) -> tuple[list[ir.Stmt], Var, Var, Var]:
   """Build statements that classify every 32x32 sub-tile of a 2D boolean mask into a
-  2-bit bitwise-OR monoid table (``uint8_t``): bit 0 = has_true, bit 1 = has_false.
-  Values: 0=empty, 1=ALL_TRUE, 2=ALL_FALSE, 3=MIXED."""
+  2-bit bitwise-OR monoid table (``int32_t``): bit 0 = has_true, bit 1 = has_false.
+  Values: 0=empty, 1=ALL_TRUE, 2=ALL_FALSE, 3=MIXED.
+
+  On CUDA/Metal, attaches a 1-warp-per-tile :class:`WarpRowReducePlan` (32 coalesced
+  lanes per 32x32 tile, Direct PTX compatible) while keeping the scalar fallback body."""
   c31 = Const(31, I)
   c32 = Const(32, I)
+  c1024 = Const(1024, I)
   ntm = Var("mcls_ntm", I)
   ntn = Var("mcls_ntn", I)
   ntiles = Var("mcls_ntiles", I)
-  cls_buf = Var("mask_cls", BufType(UInt8))
+  cls_buf = Var("mask_cls", BufType(Int32))
   owner.owned.append(cls_buf)
 
   stmts: list[ir.Stmt] = [
@@ -4451,6 +4476,11 @@ def _emit_mask_tile_cls_stmts(
     Assign(ntiles, imul(ntm, ntn)),
     Alloc(cls_buf, ntiles),
   ]
+
+  one32 = Const(1, Int32)
+  zero32 = Const(0, Int32)
+  two32 = Const(2, Int32)
+  mi_v, mj_v = mask_index_vars
 
   def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
     tid = Var("mtile", I)
@@ -4464,13 +4494,9 @@ def _emit_mask_tile_cls_stmts(
     has_f = Var("m_has_f", Int32)
     mi = Var("m_i", I)
     mj = Var("m_j", I)
-    mi_v, mj_v = mask_index_vars
     idx_e = subst_expr(mask_index, {mi_v.uid: mi, mj_v.uid: mj})
     load_e = Load(mask_buf, idx_e)
     cond_e: Expr = load_e if load_e.type is Bool else cmp("ne", load_e, Const(0, load_e.type))
-    one32 = Const(1, Int32)
-    zero32 = Const(0, Int32)
-    two32 = Const(2, Int32)
     inner_j = ForRange(
       mj,
       j0,
@@ -4483,7 +4509,7 @@ def _emit_mask_tile_cls_stmts(
       Scope("loop"),
     )
     inner_i = ForRange(mi, i0, i_end, ONE, [inner_j], Scope("loop"))
-    bits_e = cast(ops.prim("add", (has_t, ops.prim("mul", (has_f, two32), Int32)), Int32), UInt8)
+    bits_e = ops.prim("add", (has_t, ops.prim("mul", (has_f, two32), Int32)), Int32)
     tile_blk: list[ir.Stmt] = [
       Assign(ti, idiv(tid, ntn)),
       Assign(tj, ops.prim("mod", (tid, ntn), I)),
@@ -4500,23 +4526,212 @@ def _emit_mask_tile_cls_stmts(
 
   par_blk: list[ir.Stmt] = []
   Loops(par_blk, {}, owner).parallel(ntiles, chunk_body, kind="map")
+  if use_warp_reduce:
+    w_ti = Var("wmti", I)
+    w_tj = Var("wmtj", I)
+    w_k = Var("wmk", I)
+    w_i0 = Var("wmi0", I)
+    w_j0 = Var("wmj0", I)
+    w_ie = Var("wmie", I)
+    w_je = Var("wmje", I)
+    w_area = Var("wmarea", Int32)
+    w_mi = Var("wmi", I)
+    w_mj = Var("wmj", I)
+    w_si = Var("wmsi", I)
+    w_sj = Var("wmsj", I)
+    w_inb = Var("wminb", Bool)
+    w_val = Var("wmval", Int32)
+    w_a = Var("wma", Int32)
+    w_b = Var("wmb", Int32)
+    w_cnt = Var("wmcnt", Int32)
+    w_ht = Var("wmht", Int32)
+    w_hf = Var("wmhf", Int32)
+    w_idx_e = subst_expr(mask_index, {mi_v.uid: w_si, mj_v.uid: w_sj})
+    w_load = Load(mask_buf, w_idx_e)
+    w_cond: Expr = w_load if w_load.type is Bool else cmp("ne", w_load, Const(0, w_load.type))
+    w_before: list[ir.Stmt] = [
+      Assign(w_i0, imul(w_ti, c32)),
+      Assign(w_j0, imul(w_tj, c32)),
+      Assign(w_ie, imin(iadd(w_i0, c32), m_dim)),
+      Assign(w_je, imin(iadd(w_j0, c32), n_dim)),
+      Assign(w_area, cast(imul(isub(w_ie, w_i0), isub(w_je, w_j0)), Int32)),
+    ]
+    w_red_body: list[ir.Stmt] = [
+      Assign(w_mi, iadd(w_i0, idiv(w_k, c32))),
+      Assign(w_mj, iadd(w_j0, ops.prim("mod", (w_k, c32), I))),
+      Assign(w_inb, ops.land(cmp("lt", w_mi, m_dim), cmp("lt", w_mj, n_dim))),
+      Assign(w_si, imin(w_mi, isub(m_dim, ONE))),
+      Assign(w_sj, imin(w_mj, isub(n_dim, ONE))),
+      Assign(w_val, ops.select(ops.land(w_inb, w_cond), one32, zero32)),
+    ]
+    w_fold = Fold(
+      result=w_cnt,
+      op="add",
+      value=w_val,
+      init=zero32,
+      a=w_a,
+      b=w_b,
+      combine=[],
+      combined=ops.prim("add", (w_a, w_b), Int32),
+    )
+    w_red = IndexReduce((c1024,), (w_k,), w_red_body, [w_fold], Scope("loop"), owner)
+    w_after: list[ir.Stmt] = [
+      Assign(w_ht, ops.select(cmp("gt", w_cnt, zero32), one32, zero32)),
+      Assign(w_hf, ops.select(cmp("lt", w_cnt, w_area), two32, zero32)),
+      Store(cls_buf, iadd(imul(w_ti, ntn), w_tj), ops.prim("add", (w_ht, w_hf), Int32)),
+    ]
+    w_plan = WarpRowReducePlan(
+      shape=(ntm, ntn),
+      index=(w_ti, w_tj),
+      k_dim=c1024,
+      stages=[WarpRowStage(before=w_before, reduce=w_red, after=w_after, broadcast_vars=[])],
+      epilogue=None,
+    )
+    for ps in par_blk:
+      if isinstance(ps, ParLoop):
+        ps.warp_reduce = w_plan
+        break
   stmts.append(If(cmp("gt", ntiles, ZERO), par_blk, []))
   return stmts, cls_buf, ntm, ntn
 
 
-def attach_mask_tile_cls(fn: ir.Function) -> bool:
+def attach_mask_tile_cls(fn: ir.Function, target=None) -> bool:
   """Precompute and reuse compact 32x32 2-bit tile-classification tables for 2D
   batch-invariant boolean masks used by GPU ``flash_monoid`` / ``flash_monoid_bwd``
   kernels, enabling zero-load skips of all-false tiles and branchless inner loops
-  on all-true tiles for arbitrary user-supplied 2D masks."""
+  on all-true tiles for arbitrary user-supplied 2D masks.
+
+  When ``fn`` has outlined subfunctions (``fn.subfunctions``), read-only parameter
+  masks used inside subfunctions are hoisted to ``fn`` and passed as extra
+  parameters so all repeated layers share a single precomputed table."""
+  from .analysis import BufferInfo
+
+  use_warp_reduce = target is None or target.kind in ("cuda", "metal")
+  changed = False
+
+  def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
+    """Return eligible MonoidalTilePlans owned directly by ``stmt`` (either a
+    ``ParLoop`` or a single-branch tile guard ``If(total_tiles > 0, [..., ParLoop], [])``)."""
+    cands: list[ParLoop] = []
+    if isinstance(stmt, ParLoop):
+      cands.append(stmt)
+    elif isinstance(stmt, If) and not stmt.orelse:
+      for sub in stmt.then:
+        if isinstance(sub, ParLoop):
+          cands.append(sub)
+    out: list[ir.MonoidalTilePlan] = []
+    for pl in cands:
+      plan = pl.monoidal_tile
+      if plan is None or plan.kind not in ("flash_monoid", "flash_monoid_bwd"):
+        continue
+      if plan.mask_buf is None or plan.mask_index is None or plan.mask_fill is None or plan.mask_index_vars is None:
+        continue
+      if plan.tile_false_guard is not None or plan.tile_true_guard is not None:
+        continue
+      if "j_start" in plan.aux_exprs or "j_end" in plan.aux_exprs or "mask_tile_cls_buf" in plan.aux_exprs:
+        continue
+      batch_uids = {bv.uid for bv in plan.batch_index}
+      if batch_uids and any(isinstance(x, Var) and x.uid in batch_uids for x in ir.walk_expr(plan.mask_index)):
+        continue
+      out.append(plan)
+    return out
+
+  # Pre-scan subfunctions for written param indices and hoistable read-only mask plans.
+  sub_written_params: list[set[int] | None] = []
+  # Per subfunction: list of (mask_buf_pidx, mask_index_template, mask_index_vars, m_dim_template, n_dim_template)
+  sub_hoisted_reqs: list[list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]]] = []
+  for sub in fn.subfunctions:
+    param_idx_by_uid = {p.uid: idx for idx, p in enumerate(sub.params)}
+    sub_binfo = BufferInfo.analyze(sub)
+    written_bufs: set[int] = set()
+    unknown_w = False
+    for st in ir.walk_stmts(sub.body):
+      if isinstance(st, Store):
+        written_bufs.add(st.buf.uid)
+      elif isinstance(st, ir.Release):
+        written_bufs.add(st.var.uid)
+      else:
+        for e in ir.stmt_exprs(st):
+          for x in ir.walk_expr(e):
+            if isinstance(x, RtCall) and not x.pure and x.name not in ("num_chunks", "num_threads", "rng_key"):
+              unknown_w = True
+    if unknown_w:
+      sub_written_params.append(None)
+    else:
+      w_pidx = {
+        idx
+        for idx, p in enumerate(sub.params)
+        if isinstance(p.type, BufType) and sub_binfo.may_alias({p.uid}, written_bufs)
+      }
+      sub_written_params.append(w_pidx)
+
+    reqs: list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]] = []
+    hoist_groups: dict[tuple, tuple[Var, Var, Var]] = {}
+    if not unknown_w:
+      w_pidx_set = sub_written_params[-1]
+      assert w_pidx_set is not None
+      for st in ir.walk_stmts(sub.body):
+        for plan in _find_eligible_plans(st):
+          assert plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+          mb_pidx = param_idx_by_uid.get(plan.mask_buf.uid)
+          if mb_pidx is None or mb_pidx in w_pidx_set:
+            continue
+          mi_v, mj_v = plan.mask_index_vars
+          dep_vars = [
+            x
+            for expr in (plan.mask_index, plan.m_dim, plan.n_dim)
+            for x in ir.walk_expr(expr)
+            if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
+          ]
+          if not all(v.uid in param_idx_by_uid for v in dep_vars):
+            continue
+          gkey = (
+            mb_pidx,
+            _mask_expr_key(plan.mask_index, mi_v.uid, mj_v.uid),
+            _mask_expr_key(plan.m_dim),
+            _mask_expr_key(plan.n_dim),
+          )
+          triple = hoist_groups.get(gkey)
+          if triple is None:
+            cls_p = Var("mask_cls_p", BufType(Int32))
+            ntm_p = Var("mcls_ntm_p", I)
+            ntn_p = Var("mcls_ntn_p", I)
+            sub.params.extend((cls_p, ntm_p, ntn_p))
+            triple = (cls_p, ntm_p, ntn_p)
+            hoist_groups[gkey] = triple
+            reqs.append((mb_pidx, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim))
+          plan.aux_exprs["mask_tile_cls_buf"] = triple[0]
+          plan.aux_exprs["mask_tile_cls_ntm"] = triple[1]
+          plan.aux_exprs["mask_tile_cls_ntn"] = triple[2]
+          changed = True
+    sub_hoisted_reqs.append(reqs)
+    # Handle any remaining non-param mask plans local to `sub`.
+    if _attach_local_mask_tile_cls(sub, use_warp_reduce=use_warp_reduce):
+      changed = True
+
+  if _attach_local_mask_tile_cls(
+    fn,
+    use_warp_reduce=use_warp_reduce,
+    sub_written_params=sub_written_params,
+    sub_hoisted_reqs=sub_hoisted_reqs,
+  ):
+    changed = True
+  return changed
+
+
+def _attach_local_mask_tile_cls(
+  fn: ir.Function,
+  *,
+  use_warp_reduce: bool = True,
+  sub_written_params: list[set[int] | None] | None = None,
+  sub_hoisted_reqs: list[list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]]] | None = None,
+) -> bool:
   from .analysis import BufferInfo
 
   binfo = BufferInfo.analyze(fn)
   changed = False
 
   def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
-    """Return eligible MonoidalTilePlans owned directly by ``stmt`` (either a
-    ``ParLoop`` or a single-branch tile guard ``If(total_tiles > 0, [..., ParLoop], [])``)."""
     cands: list[ParLoop] = []
     if isinstance(stmt, ParLoop):
       cands.append(stmt)
@@ -4553,9 +4768,20 @@ def attach_mask_tile_cls(fn: ir.Function) -> bool:
       elif isinstance(sub, ir.Release):
         writes.add(sub.var.uid)
       elif isinstance(sub, ir.CallSub):
-        for a in sub.args:
-          if isinstance(a, Var) and isinstance(a.type, BufType):
-            writes.add(a.uid)
+        if sub_written_params is not None and sub.sub_idx < len(sub_written_params):
+          wp = sub_written_params[sub.sub_idx]
+          if wp is None:
+            unknown_write = True
+          else:
+            for pidx in wp:
+              if pidx < len(sub.args):
+                a = sub.args[pidx]
+                if isinstance(a, Var) and isinstance(a.type, BufType):
+                  writes.add(a.uid)
+        else:
+          for a in sub.args:
+            if isinstance(a, Var) and isinstance(a.type, BufType):
+              writes.add(a.uid)
       else:
         for e in ir.stmt_exprs(sub):
           for x in ir.walk_expr(e):
@@ -4565,7 +4791,6 @@ def attach_mask_tile_cls(fn: ir.Function) -> bool:
 
   def walk_block(block: list[ir.Stmt], owner: Scope) -> None:
     nonlocal changed
-    # Recurse into child blocks of control-flow statements that aren't simple tile guards.
     for st in block:
       if isinstance(st, (ForRange, While)):
         walk_block(st.body, st.scope)
@@ -4574,42 +4799,71 @@ def attach_mask_tile_cls(fn: ir.Function) -> bool:
           walk_block(st.then, owner)
           walk_block(st.orelse, owner)
 
-    # Active cache entries: key -> (cls_buf, ntm, ntn, mask_buf_uid, dep_var_uids, last_idx, insert_idx)
     active: dict[tuple, list] = {}
     inserts_before: dict[int, list[ir.Stmt]] = {}
     releases_after: dict[int, list[ir.Stmt]] = {}
+
+    def _get_or_emit(
+      stmt_idx: int,
+      mask_buf: Var,
+      mask_index: Expr,
+      mask_index_vars: tuple[Var, Var],
+      m_dim: Expr,
+      n_dim: Expr,
+    ) -> list:
+      nonlocal changed
+      mi_v, mj_v = mask_index_vars
+      key = (
+        mask_buf.uid,
+        _mask_expr_key(mask_index, mi_v.uid, mj_v.uid),
+        _mask_expr_key(m_dim),
+        _mask_expr_key(n_dim),
+      )
+      entry = active.get(key)
+      if entry is None:
+        stmts, cls_buf, ntm, ntn = _emit_mask_tile_cls_stmts(
+          mask_buf, mask_index, mask_index_vars, m_dim, n_dim, owner, use_warp_reduce=use_warp_reduce
+        )
+        dep_uids = {
+          x.uid
+          for expr in (mask_index, m_dim, n_dim)
+          for x in ir.walk_expr(expr)
+          if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
+        }
+        inserts_before.setdefault(stmt_idx, []).extend(stmts)
+        entry = [cls_buf, ntm, ntn, mask_buf.uid, dep_uids, stmt_idx]
+        active[key] = entry
+      else:
+        entry[5] = stmt_idx
+      changed = True
+      return entry
 
     for i, st in enumerate(block):
       plans = _find_eligible_plans(st)
       for plan in plans:
         assert plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
-        mi_v, mj_v = plan.mask_index_vars
-        key = (
-          plan.mask_buf.uid,
-          _mask_expr_key(plan.mask_index, mi_v.uid, mj_v.uid),
-          _mask_expr_key(plan.m_dim),
-          _mask_expr_key(plan.n_dim),
-        )
-        entry = active.get(key)
-        if entry is None:
-          stmts, cls_buf, ntm, ntn = _emit_mask_tile_cls_stmts(
-            plan.mask_buf, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim, owner
-          )
-          dep_uids = {
-            x.uid
-            for expr in (plan.mask_index, plan.m_dim, plan.n_dim)
-            for x in ir.walk_expr(expr)
-            if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
-          }
-          inserts_before.setdefault(i, []).extend(stmts)
-          entry = [cls_buf, ntm, ntn, plan.mask_buf.uid, dep_uids, i]
-          active[key] = entry
-        else:
-          entry[5] = i
+        entry = _get_or_emit(i, plan.mask_buf, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim)
         plan.aux_exprs["mask_tile_cls_buf"] = entry[0]
         plan.aux_exprs["mask_tile_cls_ntm"] = entry[1]
         plan.aux_exprs["mask_tile_cls_ntn"] = entry[2]
-        changed = True
+
+      if isinstance(st, ir.CallSub) and sub_hoisted_reqs is not None and st.sub_idx < len(sub_hoisted_reqs):
+        reqs = sub_hoisted_reqs[st.sub_idx]
+        if reqs:
+          sub_fn = fn.subfunctions[st.sub_idx]
+          # Original args correspond to prefix of sub_fn.params before the 3*len(reqs) appended params.
+          n_orig = len(st.args)
+          pmap = {sub_fn.params[pidx].uid: st.args[pidx] for pidx in range(n_orig)}
+          extra_args: list[Expr] = []
+          for mb_pidx, m_idx_t, m_ivars, m_dim_t, n_dim_t in reqs:
+            caller_mb = st.args[mb_pidx]
+            assert isinstance(caller_mb, Var)
+            caller_m_idx = subst_expr(m_idx_t, pmap)
+            caller_m_dim = subst_expr(m_dim_t, pmap)
+            caller_n_dim = subst_expr(n_dim_t, pmap)
+            entry = _get_or_emit(i, caller_mb, caller_m_idx, m_ivars, caller_m_dim, caller_n_dim)
+            extra_args.extend((entry[0], entry[1], entry[2]))
+          st.args = (*st.args, *extra_args)
 
       if active:
         st_writes, st_defs = _stmt_writes_and_defs(st)
@@ -4652,7 +4906,8 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
     blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn), profile=target)
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
-    attach_mask_tile_cls(fn)
+    if not getattr(fn, "_is_subfunction", False):
+      attach_mask_tile_cls(fn, target=target)
     sink_gpu_scalar_loads(fn, target)
   from .index_simplify import simplify_lowered_indices
 
