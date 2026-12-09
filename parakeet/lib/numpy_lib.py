@@ -1696,12 +1696,21 @@ def allclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 @register(np.array_equal)
-def array_equal(el, a1, a2):
+def array_equal(el, a1, a2, equal_nan=False):
   a, b = _arr(el, a1), _arr(el, a2)
+  eq_nan = el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan
   if a.rank != b.rank:
     return ops.FALSE
+
+  def _elem_eq(x, y):
+    eq = el.apply_ufunc(UF["eq"], [x, y])
+    if eq_nan and (x.elt.is_float or x.elt.is_complex or y.elt.is_float or y.elt.is_complex):
+      both_nan = el.apply_ufunc(UF["logical_and"], [el.apply_ufunc(UF["isnan"], [x]), el.apply_ufunc(UF["isnan"], [y])])
+      eq = el.apply_ufunc(UF["logical_or"], [eq, both_nan])
+    return eq
+
   if a.rank == 0:
-    return cast(el.as_scalar(el.apply_ufunc(UF["eq"], [a, b])), WeakBool)
+    return cast(el.as_scalar(_elem_eq(a, b)), WeakBool)
   same_shape: Expr = ops.TRUE
   for x, y in zip(a.shape, b.shape):
     if not el.dim_equal(x, y):
@@ -1709,7 +1718,7 @@ def array_equal(el, a1, a2):
   if isinstance(same_shape, Const):
     if not same_shape.value:
       return ops.FALSE
-    return cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [a, b]))), WeakBool)
+    return cast(el.as_scalar(all_(el, _elem_eq(a, b))), WeakBool)
   same_shape = el.tmp(same_shape, "same")
   result = Var("equal", WeakBool)
   el.mutables.add(result.uid)
@@ -1721,7 +1730,7 @@ def array_equal(el, a1, a2):
     flat_a = el.broadcast_to(a, a.shape)
     mapping = [(k, ZERO, ONE) for k in range(b.rank)]
     b_as_a = el.remap(b, a.shape, mapping) if b.rank else b
-    el.emit(Assign(result, cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [flat_a, b_as_a]))), WeakBool)))
+    el.emit(Assign(result, cast(el.as_scalar(all_(el, _elem_eq(flat_a, b_as_a))), WeakBool)))
   el.emit(If(same_shape, blk, []))
   return result
 

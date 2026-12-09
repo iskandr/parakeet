@@ -42,6 +42,56 @@ def _slice_leading(v: Any, start: int, stop: int):
   return v[start:stop]
 
 
+def _empty_like_leading(v: Any):
+  if isinstance(v, RaggedArray):
+    return RaggedArray(_empty_like_leading(v.values), np.zeros(1, dtype=np.int64))
+  if isinstance(v, np.ndarray):
+    return np.empty((0, *v.shape[1:]), dtype=v.dtype)
+  if getattr(type(v), "__parakeet_device_array__", False):
+    arr = v.numpy()
+    return np.empty((0, *arr.shape[1:]), dtype=arr.dtype)
+  if rec := record_type(v):
+    return rec.build(_empty_like_leading(x) for x in rec.values(v))
+  arr = np.asarray(v)
+  return np.empty((0, *arr.shape[1:]), dtype=arr.dtype)
+
+
+def _concat_leading(parts: list[Any], template: Any):
+  if not parts:
+    return _empty_like_leading(template)
+  if isinstance(template, RaggedArray):
+    new_values = _concat_leading([p.values for p in parts], template.values)
+    off_chunks = [np.zeros(1, dtype=np.int64)]
+    total = 0
+    for p in parts:
+      poff = (
+        p.offsets.numpy()
+        if getattr(type(p.offsets), "__parakeet_device_array__", False)
+        else np.asarray(p.offsets, dtype=np.int64)
+      )
+      base = int(poff[0])
+      if len(poff) > 1:
+        off_chunks.append((poff[1:] - base) + total)
+        total += int(poff[-1]) - base
+    return RaggedArray(new_values, np.concatenate(off_chunks, axis=0))
+  if rec := record_type(template):
+    n_fields = len(rec.values(template))
+    per_field = [[rec.values(p)[k] for p in parts] for k in range(n_fields)]
+    return rec.build(_concat_leading(col, tmpl) for col, tmpl in zip(per_field, rec.values(template), strict=True))
+  arrays = [p.numpy() if getattr(type(p), "__parakeet_device_array__", False) else np.asarray(p) for p in parts]
+  return np.concatenate(arrays, axis=0)
+
+
+def _select_rows(ragged: RaggedArray, indices: list[int]) -> RaggedArray:
+  if not indices:
+    return RaggedArray(_empty_like_leading(ragged.values), np.zeros(1, dtype=np.int64))
+  parts = [ragged[i] for i in indices]
+  offsets = np.zeros(len(parts) + 1, dtype=np.int64)
+  for k, p in enumerate(parts):
+    offsets[k + 1] = offsets[k] + _leading_len(p)
+  return RaggedArray(_concat_leading(parts, ragged.values), offsets)
+
+
 @dataclass(frozen=True)
 class RaggedArray:
   """Immutable variable-length sequence container in CSR layout.
@@ -64,6 +114,10 @@ class RaggedArray:
     if not seqs:
       dt = np.float32 if dtype is None else np.dtype(dtype)
       return cls(np.empty((0,), dtype=dt), offsets)
+    if all(isinstance(s, RaggedArray) for s in seqs):
+      for i, s in enumerate(seqs):
+        offsets[i + 1] = offsets[i] + len(s)
+      return cls(_concat_leading(seqs, seqs[0]), offsets)
     arrays = [np.asarray(s, dtype=dtype) for s in seqs]
     non_empty = [a for a in arrays if a.shape[0] > 0]
     if non_empty:
@@ -134,34 +188,17 @@ class RaggedArray:
     if isinstance(idx, np.ndarray) and idx.dtype == np.bool_:
       if idx.ndim != 1 or len(idx) != n:
         raise IndexError(f"boolean mask shape {idx.shape} does not match RaggedArray length {n}")
-      kept = [self[i] for i in range(n) if idx[i]]
-      if not kept:
-        vals = (
-          self.values.numpy()
-          if getattr(type(self.values), "__parakeet_device_array__", False)
-          else np.asarray(self.values)
-        )
-        return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
-      return RaggedArray.from_sequences(kept)
+      return _select_rows(self, [i for i in range(n) if idx[i]])
     if isinstance(idx, (np.ndarray, list, tuple)):
       if isinstance(idx, (list, tuple)) and len(idx) == 0:
-        vals = (
-          self.values.numpy()
-          if getattr(type(self.values), "__parakeet_device_array__", False)
-          else np.asarray(self.values)
-        )
-        return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
+        return _select_rows(self, [])
       arr_idx = np.asarray(idx)
+      if arr_idx.ndim == 1 and arr_idx.dtype == np.bool_:
+        if len(arr_idx) != n:
+          raise IndexError(f"boolean mask shape {arr_idx.shape} does not match RaggedArray length {n}")
+        return _select_rows(self, [i for i in range(n) if arr_idx[i]])
       if arr_idx.ndim == 1 and arr_idx.dtype.kind in "iu":
-        kept = [self[int(k)] for k in arr_idx]
-        if not kept:
-          vals = (
-            self.values.numpy()
-            if getattr(type(self.values), "__parakeet_device_array__", False)
-            else np.asarray(self.values)
-          )
-          return RaggedArray(np.empty((0, *vals.shape[1:]), dtype=vals.dtype), np.zeros(1, dtype=np.int64))
-        return RaggedArray.from_sequences(kept)
+        return _select_rows(self, [int(k) for k in arr_idx])
     i = int(idx)
     if i < 0:
       i += n
