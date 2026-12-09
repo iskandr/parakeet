@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
+import pytest
 
 import parakeet as par
 from parakeet.backends.device import DeviceArray
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++")
 
 
 def test_zero_host_alloc_dev_outputs_and_repeated_chain(monkeypatch):
