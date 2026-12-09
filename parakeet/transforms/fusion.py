@@ -191,18 +191,41 @@ class InlineBufferLoad(Cloner):
   producer's store index with ``value`` (rejecting any other use of ``buf``)."""
 
   def __init__(
-    self, subst: dict[int, Expr], buf: Var, expected_index_key, value: Var, defs: dict[int, Expr] | IndexFacts
+    self,
+    subst: dict[int, Expr],
+    buf: Var,
+    expected_index_key,
+    value: Var,
+    defs: dict[int, Expr] | IndexFacts,
+    *,
+    allow_same_index_store: bool = False,
   ):
     super().__init__(subst)
     self.buf = buf
     self.expected_index_key = expected_index_key
     self.value = value
     self.facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
+    self.allow_same_index_store = allow_same_index_store
+    self._stored = False
     self.ok = True
     self.replaced = 0
 
+  def stmt(self, s: ir.Stmt) -> ir.Stmt:
+    if self.allow_same_index_store and isinstance(s, ir.Store) and s.buf is self.buf and s.atomic is None:
+      idx = self.expr(s.index)
+      val = self.expr(s.value)
+      if self.facts.expr_key(idx) == self.expected_index_key:
+        self._stored = True
+        return ir.Store(s.buf, idx, val, s.atomic, s.atomic_fold)
+      self.ok = False
+      return s
+    return super().stmt(s)
+
   def expr(self, e: Expr) -> Expr:
     if isinstance(e, ir.Load) and e.buf is self.buf:
+      if self._stored:
+        self.ok = False
+        return e
       idx = self.expr(e.index)
       if self.facts.expr_key(idx) == self.expected_index_key:
         self.replaced += 1
@@ -3462,6 +3485,8 @@ def _rewrite_row_loads_in_stmts(
   shared_stores: dict[int, ir.Store],
   expected_idx_key: object,
   facts: IndexFacts,
+  *,
+  overwritten_uids: set[int] = frozenset(),
 ) -> tuple[list[ir.Stmt], dict[int, Var], dict[int, int]] | None:
   """Replace every ``Load(buf, expected_idx)`` for ``buf`` in ``shared_stores``
   with a fresh scalar ``Var``.  Returns ``(new_stmts, scalar_vars, replaced_counts)``
@@ -3478,7 +3503,14 @@ def _rewrite_row_loads_in_stmts(
     c_facts = facts.fork()
     for t in cur:
       c_facts.record_stmt(t)
-    rew = InlineBufferLoad({x.uid: x for x in defined(cur).values()}, st.buf, expected_idx_key, v, c_facts)
+    rew = InlineBufferLoad(
+      {x.uid: x for x in defined(cur).values()},
+      st.buf,
+      expected_idx_key,
+      v,
+      c_facts,
+      allow_same_index_store=(uid in overwritten_uids),
+    )
     nxt = rew.block(cur)
     if not rew.ok or rew.replaced != n_reads:
       return None
@@ -3488,26 +3520,79 @@ def _rewrite_row_loads_in_stmts(
   return cur, repl_vars, repl_counts
 
 
+def _unroll_unit_reduces(block: list) -> bool:
+  """Unroll trivial single-element ``IndexReduce`` statements (every dim == 1,
+  no ``where``/``pre``/``empty``/``carries``) into plain scalar assignments so
+  keepdims-1 adjoint reductions never block row-pipeline fusion."""
+  changed = False
+  for st in block:
+    for sub in ir.sub_blocks(st):
+      if _unroll_unit_reduces(sub):
+        changed = True
+  out: list = []
+  for st in block:
+    if (
+      isinstance(st, IndexReduce)
+      and st.shape
+      and all(isinstance(d, Const) and d.value == 1 for d in st.shape)
+      and st.where is None
+      and not st.pre
+      and not st.scope.owned
+      and st.folds
+      and all(f.empty is None and not f.carries and not f.combine for f in st.folds)
+    ):
+      subst: dict[int, Expr] = {idx.uid: Const(0, idx.type) for idx in st.index}
+      cl = Cloner(subst)
+      for v in defined(st.body).values():
+        cl.var(v)
+      for bs in st.body:
+        if isinstance(bs, ir.ReleaseScope) and bs.scope is st.scope:
+          continue
+        out.append(cl.stmt(bs))
+      for f in st.folds:
+        val_c = cl.expr(f.value)
+        if f.init is None or (
+          (f.op == "add" and isinstance(f.init, Const) and f.init.value == 0)
+          or (f.op == "mul" and isinstance(f.init, Const) and f.init.value == 1)
+        ):
+          out.append(Assign(f.result, val_c))
+        else:
+          comb_c = Cloner({f.a.uid: f.init, f.b.uid: val_c}).expr(f.combined)
+          out.append(Assign(f.result, comb_c))
+      changed = True
+    else:
+      out.append(st)
+  if changed:
+    block[:] = out
+  return changed
+
+
 def _commit_row_stores(
   body: list[ir.Stmt],
   repl_vars: dict[int, Var],
   repl_counts: dict[int, int],
   binfo: BufferInfo,
   gone: set[int],
+  overwritten_uids: set[int] = frozenset(),
 ) -> list[ir.Stmt]:
   """Rewrite each shared ``Store(buf, idx, val)`` in ``body`` into
-  ``Assign(v, val)`` plus a write-through ``Store`` only if external readers remain."""
+  ``Assign(v, val)`` plus a write-through ``Store`` only if external readers remain
+  and the buffer is not unconditionally overwritten by the fused consumer."""
   out: list[ir.Stmt] = []
   for t in body:
     if isinstance(t, ir.Store) and t.buf.uid in repl_vars:
       uid = t.buf.uid
       v = repl_vars[uid]
       out.append(Assign(v, t.value))
+      if uid in overwritten_uids:
+        continue
       remaining = binfo.readers.get(uid, 0) - repl_counts.get(uid, 0)
       if remaining > 0 or uid in binfo.escapes:
         out.append(ir.Store(t.buf, t.index, v))
       else:
         gone.add(uid)
+    elif isinstance(t, ir.Store) and t.buf.uid in overwritten_uids:
+      continue
     else:
       out.append(t)
   return out
@@ -3769,12 +3854,18 @@ def _row_pipeline_block(
         nxt = block[j] if j < len(block) else None
         if isinstance(nxt, IndexMap) and not nxt.ordered and nxt.parallel and not nxt.scope.owned:
           stores_s = _row_local_stores(s, step_facts, binfo.local_allocs) or {}
+          stores_nxt = (
+            _row_local_stores(nxt, step_facts, binfo.local_allocs) or {}
+            if step_facts.same_shape(s.shape, nxt.shape)
+            else {}
+          )
           nxt_r, nxt_w = buffer_accesses(nxt.body)
           shared_uids = set(stores_s) & nxt_r
+          overlap_w = (nxt_w & set(stores_s)) & set(stores_nxt)
           if (
             shared_uids
-            and not buffers_may_alias(nxt_w, s_reads | s_writes, binfo)
-            and not buffers_may_alias(s_writes - shared_uids, nxt_r, binfo)
+            and not buffers_may_alias(nxt_w - overlap_w, s_reads | s_writes, binfo)
+            and not buffers_may_alias(s_writes - shared_uids - overlap_w, nxt_r, binfo)
             and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body))
           ):
             # Rule B: Row-Pipeline(S; K...) + Row-Pipeline(S; K...) -> Multi-stage Row-Pipeline(S; K...)
@@ -3791,12 +3882,41 @@ def _row_pipeline_block(
               nxt_cloned = [cl.stmt(t) for t in nxt_body]
               rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
               rew_res = _rewrite_row_loads_in_stmts(
-                nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts
+                nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts, overwritten_uids=overlap_w
               )
               if rew_res is not None:
                 nxt_rew, repl_vars, repl_counts = rew_res
                 s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
-                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone)
+                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w)
+                s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
+                out.extend(hoist)
+                walk_facts = step_facts
+                out.append(s)
+                k = j + 1
+                changed = True
+                continue
+
+            # Rule B2: Row-Pipeline(S; K...) + Pure Map(S) -> fuse scalar row post-processing into Row-Pipeline
+            if (
+              not contains_reduce(nxt)
+              and step_facts.same_shape(s.shape, nxt.shape)
+              and not any(
+                isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(nxt.body)
+              )
+            ):
+              nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+              cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)}, home=s.scope)
+              for v in defined(nxt_body).values():
+                cl.var(v)
+              nxt_cloned = [cl.stmt(t) for t in nxt_body]
+              rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
+              rew_res = _rewrite_row_loads_in_stmts(
+                nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts, overwritten_uids=overlap_w
+              )
+              if rew_res is not None:
+                nxt_rew, repl_vars, repl_counts = rew_res
+                s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w)
                 s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
                 out.extend(hoist)
                 walk_facts = step_facts
@@ -3807,7 +3927,8 @@ def _row_pipeline_block(
 
             # Rule C: Row-Pipeline(S; K...) + Pure Map(*S, *K...) -> Row-Pipeline(S; K...) with trailing epilogue
             if (
-              not contains_reduce(nxt)
+              not overlap_w
+              and not contains_reduce(nxt)
               and len(nxt.shape) == len(s.shape) + k_rank
               and step_facts.same_shape(nxt.shape[: len(s.shape)], s.shape)
               and step_facts.same_shape(nxt.shape[len(s.shape) :], k_shape)
@@ -4493,6 +4614,10 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     return
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   any_changed = False
+  if _unroll_unit_reduces(fn.body):
+    any_changed = True
+    if ctx is not None:
+      ctx.notify_block_changed()
   for _ in range(6):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
