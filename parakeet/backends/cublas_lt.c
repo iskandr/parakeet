@@ -54,8 +54,12 @@ PARAKEET_EXPORT void *parakeet_lt_create(size_t workspace_bytes) {
   if (!pool) return NULL;
   uint64_t limit = workspace_bytes;
   uint32_t alignment = 16;  /* validated at each dispatch, including subviews */
+  /* Restrict split-K reductions to compute type (FP32) so half-precision GEMMs
+     never lose accuracy through INPLACE or OUTPUT_TYPE partial reductions. */
+  uint32_t reduction_mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
   if (cublasLtCreate(&pool->handle) || cublasLtMatmulPreferenceCreate(&pool->preference) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)) ||
+      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction_mask, sizeof(reduction_mask)) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alignment, sizeof(alignment)) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment, sizeof(alignment)) ||
       cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment, sizeof(alignment)) ||
