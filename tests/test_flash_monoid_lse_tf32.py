@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -19,6 +21,7 @@ def _causal_attention_ref(q: np.ndarray, k: np.ndarray, v: np.ndarray, mask: np.
   return np.einsum("bhts,bhsd->bhtd", e / e.sum(axis=-1, keepdims=True), v)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++")
 @pytest.mark.parametrize("d_head", [32, 64, 80])
 @pytest.mark.parametrize("fill", [-1e9, -np.inf])
 def test_flash_monoid_fwd_bwd_sh_lse2_tf32_parity(monkeypatch, d_head: int, fill: float):
