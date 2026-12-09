@@ -226,8 +226,9 @@ def test_pytree_mru_alias_sensitivity_and_readonly_write_error():
 def test_pytree_mru_value_and_grad_and_nn_module():
   class TinyNet(par.nn.Module):
     def __init__(self):
-      self.fc1 = par.nn.Linear(4, 4, dtype=np.float32)
-      self.fc2 = par.nn.Linear(4, 2, dtype=np.float32)
+      rng = np.random.default_rng(0)
+      self.fc1 = par.nn.Linear(4, 4, rng=rng, dtype=np.float32)
+      self.fc2 = par.nn.Linear(4, 2, rng=rng, dtype=np.float32)
 
     def __call__(self, x):
       return self.fc2(np.tanh(self.fc1(x)))
