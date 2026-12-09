@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1531" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.1
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1530" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3337,6 +3348,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1531" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1530" class="md-nav__link">
@@ -5044,6 +5066,20 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1531">1.53.1<a class="headerlink" href="#1531" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Intermediate-NaN soundness &amp; general IEEE-754 <code>FloatRange</code> interval domain (#380, #382):</strong></li>
+<li>Fixed false associativity proofs on floating-point combiners that produce intermediate <code>NaN</code> from infinite inputs (e.g., <code>a - a</code>, <code>a * 0</code>, <code>a / a</code>, or overflowed <code>(a + a) - (a + a)</code>), ensuring all 4,096 scan prefixes and 131,072-element reductions agree with sequential evaluation on both <code>c</code> and <code>multicore</code>.</li>
+<li>Replaced the fixed 5-level finiteness lattice with a general, dtype-exact IEEE-754 interval + NaN abstract domain (<code>FloatRange(lo, hi, may_nan)</code>) in <code>parakeet/transforms/algebraic_properties.py</code> covering <code>float16</code>, <code>bfloat16</code>, <code>float32</code>, and <code>float64</code>, widened sentinel discovery through arithmetic operations, and generalized non-positivity tracking via subset monotonicity.</li>
+<li>Seeded <code>TinyNet</code>'s <code>par.nn.Linear</code> initialization RNG in <code>tests/test_phase3_pytree_mru.py</code> to eliminate random-init CI flakes.</li>
+<li><strong>Zero-allocation <code>BufferInfo.may_alias</code> compile-time speedup (#383):</strong></li>
+<li>Optimized <code>BufferInfo.may_alias</code> (<code>parakeet/transforms/analysis.py</code>) and <code>buffers_may_alias</code> (<code>parakeet/transforms/fusion.py</code>) with C-level <code>isdisjoint</code> / <code>&lt;=</code> fast paths and precomputed <code>_alias_roots</code> / <code>_local_or_disjoint</code> caches, reducing fresh-process nanoGPT large compile time by ~0.20 s with identical lowered IR.</li>
+<li><strong>Exact FP32 split-K reduction precision in cuBLASLt (#384):</strong></li>
+<li>Restricted <code>CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK</code> in <code>parakeet/backends/cublas_lt.c</code> to <code>CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE</code> so half-precision (<code>float16</code>/<code>bfloat16</code>) cuBLASLt GEMMs never lose accuracy via <code>INPLACE</code> or <code>OUTPUT_TYPE</code> split-K partial reductions (0 / 131,072 mismatches on A100 <code>half_contractions</code>).</li>
+<li><strong>Refreshed <code>v1.53.1</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.1</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights on A100-80GB: <code>nanogpt</code> large TF32 batched <code>21.61 ms</code> (down from <code>22.60 ms</code> in <code>v1.53.0</code>; <code>5.95 s</code> compile, and <code>4.93 s</code> for <code>nn.Module</code> — faster cold compile than both <code>torch.compile</code> and <code>jax.jit</code>), <code>causal</code> attention <code>15.69 ms</code> (<code>par</code>), and <code>torch_interop</code> <code>half_contractions</code> 100% exact.</li>
+</ul>
 <h2 id="1530">1.53.0<a class="headerlink" href="#1530" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Direct 5-op Value-SSA emission &amp; SSA-native middle-end (#301, #253, #266, #351, #358, #364, #378):</strong></li>
