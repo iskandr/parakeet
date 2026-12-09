@@ -1242,6 +1242,56 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
               ):
                 rep_by_base[ib] = ia
                 param_eqs.append((ops.imul(dp, pa), ops.imul(dp, pb)))
+      # Also propagate exact-divisibility equalities ``d * p_num == d * (p_den * p_q)``
+      # when ``p_q = floordiv(p_num, p_den)`` (e.g. ``(B*T) * C == (B*T) * (H * head_dim)``).
+      if param_defs and derived_indices:
+        from ..syntax import ops
+
+        p_uid_to_idx = {
+          p.uid: pi
+          for pi, p in enumerate(sub_fn.params)
+          if isinstance(p, ir.Var) and not isinstance(p.type, ir.BufType)
+        }
+        for q_uid, q_def in param_defs.items():
+          if (
+            isinstance(q_def, ir.Prim)
+            and q_def.op == "floordiv"
+            and len(q_def.args) == 2
+            and isinstance(q_def.args[0], ir.Var)
+            and isinstance(q_def.args[1], ir.Var)
+          ):
+            q_idx = p_uid_to_idx.get(q_uid)
+            num_idx = p_uid_to_idx.get(q_def.args[0].uid)
+            den_idx = p_uid_to_idx.get(q_def.args[1].uid)
+            if q_idx is None or num_idx is None or den_idx is None:
+              continue
+            pq, pnum, pden = sub_fn.params[q_idx], sub_fn.params[num_idx], sub_fn.params[den_idx]
+            assert isinstance(pq, ir.Var) and isinstance(pnum, ir.Var) and isinstance(pden, ir.Var)
+            if pq.type != pnum.type or pden.type != pnum.type:
+              continue
+            if all(
+              fn_facts_pre.same_expr(
+                c.args[num_idx],  # type: ignore[arg-type]
+                ops.imul(c.args[den_idx], c.args[q_idx]),  # type: ignore[arg-type]
+              )
+              for c in calls
+            ):
+              param_eqs.append((pnum, ops.imul(pden, pq)))
+            else:
+              for d_idx in derived_indices:
+                dp = sub_fn.params[d_idx]
+                assert isinstance(dp, ir.Var)
+                if dp.type != pnum.type:
+                  continue
+                if all(
+                  fn_facts_pre.same_expr(
+                    ops.imul(c.args[d_idx], c.args[num_idx]),  # type: ignore[arg-type]
+                    ops.imul(c.args[d_idx], ops.imul(c.args[den_idx], c.args[q_idx])),  # type: ignore[arg-type]
+                  )
+                  for c in calls
+                ):
+                  param_eqs.append((ops.imul(dp, pnum), ops.imul(dp, ops.imul(pden, pq))))
+                  break
       if param_eqs:
         sub_fn._param_eqs = param_eqs  # type: ignore[attr-defined]
 
