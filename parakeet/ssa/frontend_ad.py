@@ -2278,7 +2278,8 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       f"{what}: cotangent structure does not match output ({describe(ct)} vs {describe(raw_out)})",
     )
   cot_actuals: list[Any] = []
-  for (kind, _, ol), cl in zip(out_map, ct_leaves):
+  cot_shape_pairs: list[tuple[int, int]] = []
+  for (kind, ir_i, ol), cl in zip(out_map, ct_leaves):
     if kind != "ir":
       continue
     if isinstance(ol, Expr) and is_float(ol):
@@ -2287,11 +2288,10 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       ca = el.as_array(cl)
       if ca.rank != ol.rank:
         raise el.error(TypeInferenceError, f"{what}: cotangent rank {ca.rank} does not match output rank {ol.rank}")
-      for d1, d2 in zip(ol.shape, ca.shape):
-        el.check(cmp("eq", d1, d2), "ValueError", f"{what}: cotangent shape does not match output shape")
       ca = el.as_concrete(el.cast_array(ca, ol.elt))
       if not ca.contig:
         ca = el.materialize(ca, "ct_c")
+      cot_shape_pairs.append((ir_i, len(cot_actuals)))
       cot_actuals.append(ca)
     else:
       cot_actuals.append(zero_like_leaf(el, ol))
@@ -2324,6 +2324,38 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
     if _cfg.config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
     ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn, preserve_stop_grad=getattr(el, "_ssa_ad_ctx", None) is not None)
+    if cot_shape_pairs:
+      # Insert cotangent shape checks inside ad_ir_fn right after each output shape dim is
+      # defined (and strictly before backward ops read the cotangent buffer) so computed
+      # primal output dims like conv1d l_out are always in scope.
+      n_primal_p = len(param_origs)
+      def_pos: dict[int, int] = {}
+      for st_i, st in enumerate(ad_ir_fn.body):
+        for dv in ir.stmt_defs(st):
+          def_pos[dv.uid] = st_i
+      checks_by_pos: dict[int, list[ir.Stmt]] = {}
+      err_info = ir.ErrorInfo("ValueError", f"{what}: cotangent shape does not match output shape", el.loc())
+      for ir_i, cot_i in cot_shape_pairs:
+        res_item = ad_ir_fn.results[ir_i]
+        ct_param = ad_ir_fn.params[n_primal_p + cot_i]
+        if isinstance(res_item, ArrayResult) and isinstance(ct_param, ArrayParam):
+          for r_d, c_d in zip(res_item.shape, ct_param.shape):
+            if ir.same(r_d, c_d):
+              continue
+            ins = 0
+            for node in ir.walk_expr(r_d):
+              if isinstance(node, ir.Var) and node.uid in def_pos:
+                ins = max(ins, def_pos[node.uid] + 1)
+            checks_by_pos.setdefault(ins, []).append(ir.Check(cmp("eq", r_d, c_d), err_info, ()))
+      if checks_by_pos:
+        new_body: list[ir.Stmt] = []
+        for st_i, st in enumerate(ad_ir_fn.body):
+          if st_i in checks_by_pos:
+            new_body.extend(checks_by_pos[st_i])
+          new_body.append(st)
+        if len(ad_ir_fn.body) in checks_by_pos:
+          new_body.extend(checks_by_pos[len(ad_ir_fn.body)])
+        ad_ir_fn.body = new_body
     if _cfg.config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
