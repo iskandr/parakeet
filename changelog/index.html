@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1533" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.3
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1532" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3359,6 +3370,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1533" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.3
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1532" class="md-nav__link">
@@ -5088,6 +5110,17 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1533">1.53.3<a class="headerlink" href="#1533" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Direct strided <code>dQ</code>/<code>dK</code>/<code>dV</code> output emission in <code>flash_monoid_bwd</code> (#365, #386):</strong></li>
+<li>Promoted bijective mixed-radix affine scatter-backs in <code>parakeet/transforms/monoid_bwd.py::fuse_flash_bwd</code> directly into strided output layouts (<code>dq_out_*</code>, <code>dk_out_*</code>, <code>dv_out_*</code> in <code>MonoidalTilePlan.aux_exprs</code>) across CPU, scalar GPU (CUDA/Metal), and Tensor Core MMA (<code>parakeet/backends/monoidal_gpu.py::_emit_flash_bwd_out_layout</code>).</li>
+<li>Added full aliasing guards for shared inputs/outputs (e.g. <code>attn(x, x, x)</code>) and residual gradient accumulation (<code>*_out_accum = 1</code> -&gt; <code>+=</code>).</li>
+<li>Eliminates all 18 temporary <code>fb_dv</code>/<code>fb_dk</code>/<code>fb_dq</code> allocations, 18 memsets, and 18 post-tile transpose-add kernels in <code>nanogpt</code> large (<code>216 MiB</code> VRAM + <code>~648 MiB/step</code> HBM traffic).</li>
+<li>Added 10 unit tests in <code>tests/test_flash_bwd_strided_output.py</code>.</li>
+<li><strong>Refreshed <code>v1.53.3</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.3</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights on A100-80GB: <code>nanogpt</code> large TF32 batched dropped to <strong><code>20.45 ms</code></strong> (down from <code>21.61 ms</code> in <code>v1.53.1</code> and <code>22.60 ms</code> in <code>v1.53.0</code>; <code>nn.Module</code> dropped from <code>25.24 ms</code> to <strong><code>21.23 ms</code></strong>, <strong>-15.9%</strong>), <code>nanogpt</code> medium <code>nn.Module</code> TF32 dropped to <strong><code>5.89 ms</code></strong> (matching JAX JIT <code>5.89 ms</code> with <code>4.06 s</code> vs <code>6.88 s</code> compile), and <code>nanogpt</code> small TF32 batched dropped to <strong><code>1.69 ms</code></strong> (<strong>1.23× faster than JAX JIT</strong> <code>2.07 ms</code> and <strong>1.51× faster than <code>torch.compile</code></strong> <code>2.55 ms</code>).</li>
+</ul>
 <h2 id="1532">1.53.2<a class="headerlink" href="#1532" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>General alias-safe read-only identity-copy elision (#365, #385):</strong></li>
