@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.53.3
+
+- **Direct strided `dQ`/`dK`/`dV` output emission in `flash_monoid_bwd` (#365, #386):**
+  - Promoted bijective mixed-radix affine scatter-backs in `parakeet/transforms/monoid_bwd.py::fuse_flash_bwd` directly into strided output layouts (`dq_out_*`, `dk_out_*`, `dv_out_*` in `MonoidalTilePlan.aux_exprs`) across CPU, scalar GPU (CUDA/Metal), and Tensor Core MMA (`parakeet/backends/monoidal_gpu.py::_emit_flash_bwd_out_layout`).
+  - Added full aliasing guards for shared inputs/outputs (e.g. `attn(x, x, x)`) and residual gradient accumulation (`*_out_accum = 1` -> `+=`).
+  - Eliminates all 18 temporary `fb_dv`/`fb_dk`/`fb_dq` allocations, 18 memsets, and 18 post-tile transpose-add kernels in `nanogpt` large (`216 MiB` VRAM + `~648 MiB/step` HBM traffic).
+  - Added 10 unit tests in `tests/test_flash_bwd_strided_output.py`.
+- **Refreshed `v1.53.3` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.3` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights on A100-80GB: `nanogpt` large TF32 batched dropped to **`20.45 ms`** (down from `21.61 ms` in `v1.53.1` and `22.60 ms` in `v1.53.0`; `nn.Module` dropped from `25.24 ms` to **`21.23 ms`**, **-15.9%**), `nanogpt` medium `nn.Module` TF32 dropped to **`5.89 ms`** (matching JAX JIT `5.89 ms` with `4.06 s` vs `6.88 s` compile), and `nanogpt` small TF32 batched dropped to **`1.69 ms`** (**1.23× faster than JAX JIT** `2.07 ms` and **1.51× faster than `torch.compile`** `2.55 ms`).
+
 ## 1.53.2
 
 - **General alias-safe read-only identity-copy elision (#365, #385):**
