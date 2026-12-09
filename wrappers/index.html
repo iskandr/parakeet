@@ -1294,6 +1294,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#tensor-contractions-einops-einsum-tensordot-einops-opt_einsum" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tensor contractions &amp; einops (einsum, tensordot, einops, opt_einsum)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#pytorch-nn-fx-and-torchcompile" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1954,6 +1965,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#tensor-contractions-einops-einsum-tensordot-einops-opt_einsum" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Tensor contractions &amp; einops (einsum, tensordot, einops, opt_einsum)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#pytorch-nn-fx-and-torchcompile" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2265,6 +2287,23 @@ dispatch automatically when <code>pandas</code> is imported:</p>
   <code>cityblock</code>, <code>cosine</code>), fusing into tiled pairwise <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> folds.</li>
 <li><strong><code>signal</code>:</strong> <code>lfilter</code> (general IIR/FIR; 1st-order compiles to parallel
   chunkwise 1D <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> / <code>Scan</code>).</li>
+</ul>
+<h3 id="tensor-contractions-einops-einsum-tensordot-einops-opt_einsum">Tensor contractions &amp; <code>einops</code> (<code>einsum</code>, <code>tensordot</code>, <code>einops</code>, <code>opt_einsum</code>)<a class="headerlink" href="#tensor-contractions-einops-einsum-tensordot-einops-opt_einsum" title="Permanent link">&para;</a></h3>
+<p>Parakeet compiles general tensor contractions and axis rearrangements directly into
+<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> and <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>
+operators inside <code>@par.jit</code> (and eagerly via <a href="../api/#parakeet.einops"><code>par.einops</code></a>):</p>
+<ul>
+<li><strong>NumPy contractions:</strong> <code>np.einsum</code> (arbitrary subscripts, broadcasting ellipses, diagonals,
+  traces, implicit/explicit outputs, <code>optimize=</code> path planning, and casting checks) and
+  <code>np.tensordot</code> (integer and sequence axes) lower directly to fused contractions and participate
+  in GVE pushdown and matrix-unit tiling.</li>
+<li><strong><code>einops</code> (<code>par.einops</code> and imported <code>einops</code> calls):</strong> <a href="../api/#parakeet.einops.rearrange"><code>rearrange</code></a>,
+  <a href="../api/#parakeet.einops.reduce"><code>reduce</code></a> (including general user-defined scalar combiners), and
+  <a href="../api/#parakeet.einops.repeat"><code>repeat</code></a> compile inside <code>@par.jit</code> and run eagerly via
+  <code>par.einops.*</code>; <code>einops.parse_shape</code>, <code>einops.pack</code>, and <code>einops.unpack</code> are also supported inside <code>@par.jit</code>.</li>
+<li><strong><code>opt_einsum</code>:</strong> <code>opt_einsum.contract</code>, <code>opt_einsum.contract_path</code>, and
+  <code>opt_einsum.contract_expression</code> compile cleanly inside <code>@par.jit</code>, choosing multi-operand
+  contraction trees while fusing elementwise prologues and epilogues.</li>
 </ul>
 <h3 id="pytorch-nn-fx-and-torchcompile">PyTorch (<code>nn</code>, FX, and <code>torch.compile</code>)<a class="headerlink" href="#pytorch-nn-fx-and-torchcompile" title="Permanent link">&para;</a></h3>
 <p><code>par.jit(module)</code>, <code>@par.torch_op</code>, and <code>torch.compile(..., backend="parakeet")</code>

@@ -933,7 +933,7 @@
   <a href="#per-specialization-algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Per-specialization property inference (spec.algebra)
+        2. Per-specialization property inference (spec.algebra &amp; spec.algebraic_signature)
       
     </span>
   </a>
@@ -1940,7 +1940,7 @@
   <a href="#per-specialization-algebraic-property-inference" class="md-nav__link">
     <span class="md-ellipsis">
       
-        2. Per-specialization property inference (spec.algebra)
+        2. Per-specialization property inference (spec.algebra &amp; spec.algebraic_signature)
       
     </span>
   </a>
@@ -2245,12 +2245,18 @@ derives four reusable relations across statement and helper boundaries:</p>
 </ul>
 <p>Shared incremental <code>AnalysisContext</code> caches <code>(def_use, index_facts, buffer_alias, algebraic_laws)</code> across middle-end passes inside <code>pipeline.run</code> and invalidates selectively on IR mutations.</p>
 <hr />
-<h2 id="per-specialization-algebraic-property-inference">2. Per-specialization property inference (<code>spec.algebra</code>)<a class="headerlink" href="#per-specialization-algebraic-property-inference" title="Permanent link">&para;</a></h2>
+<h2 id="per-specialization-algebraic-property-inference">2. Per-specialization property inference (<code>spec.algebra</code> &amp; <code>spec.algebraic_signature</code>)<a class="headerlink" href="#per-specialization-algebraic-property-inference" title="Permanent link">&para;</a></h2>
 <p>Algebraic properties in Python are <strong>never inferred on an untyped function in
 the abstract</strong> — <code>a + b</code> means exact integer addition on <code>int64</code>, floating-point
 reassociative addition on <code>float32</code>, or elementwise array addition on <code>2D</code>
 tensors. Parakeet therefore infers algebraic laws <strong>per specialization</strong>,
-alongside types, ranks, symbolic shapes, and memory layouts.</p>
+alongside types, ranks, symbolic shapes, and memory layouts, exposed via
+<a href="../api/#parakeet.Specialization.algebra"><code>Specialization.algebra</code></a>,
+<a href="../api/#parakeet.Specialization.algebraic_signature"><code>Specialization.algebraic_signature</code></a>,
+and <a href="../api/#parakeet.algebraic_signature"><code>par.algebraic_signature</code></a> (returning an
+<a href="../api/#parakeet.AlgebraicSignature"><code>AlgebraicSignature</code></a> with per-operator
+<a href="../api/#parakeet.OperatorAlgebraicProfile"><code>OperatorAlgebraicProfile</code></a> and qualified
+<a href="../api/#parakeet.PropertyProof"><code>PropertyProof</code></a> objects).</p>
 <p><code>parakeet/transforms/algebraic_properties.py</code> analyzes arbitrary scalar and
 structured combiners — including user lambdas, <code>@dataclass</code> states, and
 <a href="../api/#parakeet.arrow.MaskedArray"><code>MaskedArray</code></a> combiners — and certifies:</p>

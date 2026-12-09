@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1530" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.0
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1520" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3326,6 +3337,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1530" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1520" class="md-nav__link">
@@ -5022,6 +5044,25 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1530">1.53.0<a class="headerlink" href="#1530" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Direct 5-op Value-SSA emission &amp; SSA-native middle-end (#301, #253, #266, #351, #358, #364, #378):</strong></li>
+<li>Frontend elaboration emits the 5-op value-level SSA IR (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>) directly via <code>DirectSSAEmitter</code>, retiring <code>parakeet/ssa/lift.py</code>.</li>
+<li>Added the SSA analysis module (<code>parakeet/ssa/analysis.py</code>), general expanding-map rematerialization, exact shape/count verification on <code>Alloc</code> + <code>IndexMap</code>/<code>IndexScan</code> fusion (preserving full <code>np.concatenate</code> buffer shapes on CPU and CUDA), restored SIMD reduction pragmas in SSA loop lifting, and fixed Sinkhorn online-LSE GPU tiling and <code>DirectSSAEmitter</code> <code>id()</code> reuse in <code>jacfwd</code>.</li>
+<li><strong>Unified tiled streaming monoids &amp; generalized GPU pairwise scores (#301, #352):</strong></li>
+<li>Consolidated pairwise fold tiling into unified rectangular streaming monoids supporting arbitrary user-defined associative combiners and general pairwise score expressions on CPU and CUDA.</li>
+<li><strong>Checkpointed hyperplane-band VJP for N-D recurrences (#116, #353):</strong></li>
+<li>Implemented <code>O(sqrt(span))</code> checkpointed hyperplane-band reverse-mode autodiff for scalar-returning N-D <code>ssa.Recur</code> stencils/DP recurrences.</li>
+<li><strong>Generalized data-parallel algebraic analysis &amp; <code>AlgebraicSignature</code> (#355, #366–#368, #371–#373, #377, #379):</strong></li>
+<li>Added <code>par.algebraic_signature(...)</code> and <code>Specialization.algebraic_signature</code> for post-specialization algebraic type inspection with qualified exactness, caveats, monoid/semilattice classification, identity/absorbing elements, and counterexamples.</li>
+<li>Hardened floating-point combiner analysis with extended-IEEE <code>±inf</code>/<code>NaN</code> sentinels, a 5-level finiteness lattice, NaN-sound float comparison and <code>isfinite</code>/<code>isinf</code>/<code>isnan</code> sentinel propagation (preserving nonnegative zero-vs-positive splits for Welford and guarded online-LSE/FlashAttention), non-float gating of <code>_normalize_minmax_select</code> in <code>tile_scan</code>, and linear <code>O((|defs| + |exprs|) * |tags|)</code> memoized sentinel discovery on reconvergent DAGs.</li>
+<li><strong>Complete <code>einsum</code>, <code>tensordot</code>, <code>einops</code>, <code>opt_einsum</code> adapters &amp; correctness fixes (#280, #281, #350, #354, #356, #357, #359–#361, #369–#371, #374–#376, #379):</strong></li>
+<li>Added full <code>np.einsum</code> ellipses/diagonals/casting policy enforcement, <code>np.tensordot</code>, <code>par.einops</code> + optional <code>einops</code>/<code>opt_einsum</code> hooks, and per-specialization nanoGPT attribution.</li>
+<li>Fixed unary non-contracting <code>np.einsum</code> writable views (including computed arrays via <code>force_inplace</code>), independent scalar returns for rank-zero <code>np.einsum("-&gt;", x)</code>, <code>[0, 52)</code> integer-subscript bounds, <code>.copy()</code> buffer aliasing in <code>bufferize</code>, narrowing integer cast preservation in terminal scan elimination, lazy <code>count_ssa_uses</code> reuse, polymorphic MRU dispatch, and A100 Jacobi/Kabsch kernel regressions (<code>#344</code>–<code>#348</code>).</li>
+<li><strong>Refreshed <code>v1.53.0</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) release bundles at <code>v1.53.0</code> with <code>0</code> failures and regenerated all release charts/SVGs, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, <code>docs/supported.md</code>, <code>docs/autodiff.md</code>, <code>docs/wrappers.md</code>, and <code>docs/algebra.md</code>.</li>
+<li>Highlights vs <code>v1.52.0</code> on A100-80GB: <code>jacobi_2d_1024</code> (NumPy) <code>10.46 -&gt; 0.48 ms</code> (<strong>21.7× faster</strong>), <code>kabsch_rmsd_2000x128</code> (<code>par.map</code>) <code>12.04 -&gt; 0.77 ms</code> (<strong>15.6× faster</strong>), <code>dictionary_columns</code> (pandas Categorical) <code>3.52 -&gt; 0.78 ms</code> (<strong>4.5× faster</strong>), <code>merge_asof_200k</code> <code>3.22 -&gt; 1.03 ms</code> (<strong>3.1× faster</strong>), <code>lorenz_suite_gpu</code> (NumPy) <code>26.25 -&gt; 11.41 ms</code> (<strong>2.3× faster</strong>), <code>nanogpt</code> large TF32 <code>28.06 -&gt; 20.81 ms</code> (<code>nn.Module</code>, <strong>25.8% faster</strong>) / <code>27.94 -&gt; 22.60 ms</code> (batched, <strong>19.1% faster</strong>), and <code>sinkhorn</code> <code>27.01 -&gt; 26.40 ms</code>. On 32-core CPU: <code>ewm_expanding_500k</code> <code>44.83 -&gt; 6.77 ms</code> (<strong>6.6× faster</strong>), <code>merge_asof_200k</code> <code>6.65 -&gt; 1.98 ms</code> (<strong>3.4× faster</strong>), <code>patro_longread_rna</code> <code>3.60 -&gt; 1.08 ms</code> (<strong>3.3× faster</strong>), <code>contact_map_4096</code> <code>9.03 -&gt; 2.98 ms</code> (<strong>3.0× faster</strong>), and <code>jacobi_2d_1024</code> <code>23.65 -&gt; 11.54 ms</code> (<strong>2.05× faster</strong>).</li>
+</ul>
 <h2 id="1520">1.52.0<a class="headerlink" href="#1520" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>nanoGPT &amp; GPU compiled-path speedups (Phases 1–6: #312, #331, #332, #339, #341, #342):</strong></li>

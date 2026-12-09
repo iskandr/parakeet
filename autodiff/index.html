@@ -2098,7 +2098,7 @@ optimizer updates into one native binary:</p>
 </tr>
 <tr>
 <td>Wavefronts &amp; DP</td>
-<td><strong>Wavefront JVP:</strong> <a href="../api/#parakeet.jvp"><code>par.jvp</code></a> linearizes the scalar body of <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> and carries tangents on the same parallel hyperplanes on CPU &amp; CUDA. <a href="../api/#parakeet.soft_align"><code>par.soft_align</code></a> provides <code>O(√M · N)</code> checkpointed reverse AD.</td>
+<td><strong>Wavefront JVP &amp; checkpointed N-D VJP:</strong> <a href="../api/#parakeet.jvp"><code>par.jvp</code></a> linearizes the scalar body of <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> and carries tangents on the same parallel hyperplanes on CPU &amp; CUDA. Scalar-returning N-D <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> uses <code>O(√span)</code> checkpointed hyperplane-band reverse AD (<code>parakeet/ssa/autodiff.py</code>), and <a href="../api/#parakeet.soft_align"><code>par.soft_align</code></a> provides <code>O(√M · N)</code> checkpointed reverse AD.</td>
 </tr>
 <tr>
 <td>Loops &amp; branches</td>
