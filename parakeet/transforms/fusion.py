@@ -142,9 +142,11 @@ def buffers_may_alias(first: set[int], second: set[int], local_allocs: set[int] 
     return local_allocs.may_alias(first, second)
   if not first or not second:
     return False
-  if first & second:
+  if not first.isdisjoint(second):
     return True
-  return any(u not in local_allocs for u in first) and any(u not in local_allocs for u in second)
+  if len(first) <= len(second):
+    return not (first <= local_allocs or second <= local_allocs)
+  return not (second <= local_allocs or first <= local_allocs)
 
 
 def function_buffer_info(fn: ir.Function) -> tuple[set[int], dict[int, int]]:
