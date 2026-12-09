@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -29,14 +29,17 @@ def _leading_len(v: Any) -> int:
 def _slice_leading(v: Any, start: int, stop: int):
   stop = max(start, stop)
   if isinstance(v, RaggedArray):
-    sub_off = np.asarray(v.offsets[start : stop + 1], dtype=np.int64)
+    off = v.offsets.numpy() if getattr(type(v.offsets), "__parakeet_device_array__", False) else np.asarray(v.offsets)
+    sub_off = np.asarray(off[start : stop + 1])
     base = int(sub_off[0])
     end = int(sub_off[-1])
-    return RaggedArray(_slice_leading(v.values, base, end), sub_off - base)
+    return RaggedArray(_slice_leading(v.values, base, end), sub_off - sub_off.dtype.type(base), v.arrow_format)
   if isinstance(v, np.ndarray):
     return v[start:stop]
   if getattr(type(v), "__parakeet_device_array__", False):
     return v.numpy()[start:stop]
+  if hasattr(v, "__parakeet_slice_leading__"):
+    return v.__parakeet_slice_leading__(start, stop)
   if rec := record_type(v):
     return rec.build(_slice_leading(x, start, stop) for x in rec.values(v))
   return v[start:stop]
@@ -55,6 +58,7 @@ class RaggedArray:
 
   values: Any
   offsets: Any
+  arrow_format: str = field(default="", repr=False, compare=False)
 
   @classmethod
   def from_sequences(cls, sequences, dtype=None) -> RaggedArray:
@@ -127,10 +131,10 @@ class RaggedArray:
       if step != 1:
         raise ValueError("RaggedArray slicing only supports step == 1")
       stop = max(start, stop)
-      sub_off = np.asarray(off[start : stop + 1], dtype=np.int64)
+      sub_off = np.asarray(off[start : stop + 1])
       base = int(sub_off[0])
       end = int(sub_off[-1])
-      return RaggedArray(_slice_leading(self.values, base, end), sub_off - base)
+      return RaggedArray(_slice_leading(self.values, base, end), sub_off - sub_off.dtype.type(base), self.arrow_format)
     if isinstance(idx, np.ndarray) and idx.dtype == np.bool_:
       if idx.ndim != 1 or len(idx) != n:
         raise IndexError(f"boolean mask shape {idx.shape} does not match RaggedArray length {n}")

@@ -1758,7 +1758,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaves: list = []
     fixups: list = []
     try:
-      arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
+      with sig.adapt_scope():
+        arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cells = self._closure_cells
@@ -2033,8 +2034,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaves: list = []
     fixups: list = []
     try:
-      arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
-      fn_key = sig.classify(self.fn, leaves, fixups)
+      with sig.adapt_scope():
+        arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
+        fn_key = sig.classify(self.fn, leaves, fixups)
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
