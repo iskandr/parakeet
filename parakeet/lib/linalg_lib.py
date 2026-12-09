@@ -177,21 +177,31 @@ def _qr_2d(a, mode="reduced"):
   R = af.copy()
   Q = np.eye(m, dtype=af.dtype)
   for j in range(k):
+    col_max = af.dtype.type(0.0)
+    for i in range(j, m):
+      av = np.abs(R[i, j])
+      if av > col_max:
+        col_max = av
+    if col_max == 0.0:
+      continue
+    inv_max = af.dtype.type(1.0) / col_max
     norm_sq = af.dtype.type(0.0)
     for i in range(j, m):
-      norm_sq = norm_sq + R[i, j] * R[i, j]
-    norm = np.sqrt(norm_sq)
-    if norm == 0.0:
+      s_ij = R[i, j] * inv_max
+      norm_sq = norm_sq + s_ij * s_ij
+    norm_scaled = np.sqrt(norm_sq)
+    if norm_scaled == 0.0:
       continue
-    r0 = R[j, j]
-    alpha = -norm if r0 >= 0.0 else norm
-    v0 = r0 - alpha
+    r0_s = R[j, j] * inv_max
+    alpha_s = -norm_scaled if r0_s >= 0.0 else norm_scaled
+    v0 = r0_s - alpha_s
     v = np.zeros(m, dtype=af.dtype)
     v[j] = v0
     v_sq = v0 * v0
     for i in range(j + 1, m):
-      v[i] = R[i, j]
-      v_sq = v_sq + R[i, j] * R[i, j]
+      s_ij = R[i, j] * inv_max
+      v[i] = s_ij
+      v_sq = v_sq + s_ij * s_ij
     if v_sq == 0.0:
       continue
     beta = af.dtype.type(2.0) / v_sq

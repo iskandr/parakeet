@@ -57,14 +57,44 @@ def erfc(x):
   return _unary_special(_math.erfc, "erfc", x)
 
 
+def _safe_gamma_scalar(v: float) -> float:
+  if _math.isnan(v):
+    return float("nan")
+  if v == 0.0:
+    return _math.copysign(float("inf"), v)
+  if _math.isinf(v):
+    return float("inf") if v > 0.0 else float("nan")
+  if v < 0.0 and v == _math.floor(v):
+    return float("nan")
+  try:
+    return _math.gamma(v)
+  except OverflowError:
+    return float("inf")
+  except ValueError:
+    return float("nan")
+
+
+def _safe_lgamma_scalar(v: float) -> float:
+  if _math.isnan(v):
+    return float("nan")
+  if v <= 0.0 and (_math.isinf(v) or v == _math.floor(v)):
+    return float("inf")
+  if _math.isinf(v):
+    return float("inf")
+  try:
+    return _math.lgamma(v)
+  except ValueError:
+    return float("inf")
+
+
 def gamma(x):
   """Gamma function (preserves ``float32``)."""
-  return _unary_special(_math.gamma, "tgamma", x)
+  return _unary_special(_safe_gamma_scalar, "tgamma", x)
 
 
 def gammaln(x):
   """Logarithm of the absolute value of the gamma function (``lgamma``, preserves ``float32``)."""
-  return _unary_special(_math.lgamma, "lgamma", x)
+  return _unary_special(_safe_lgamma_scalar, "lgamma", x)
 
 
 for _fn_obj, _uf_name, _pub_name in (
@@ -92,7 +122,8 @@ def expit(x):
 
 def logit(p):
   """Log-odds ``log(p / (1 - p))``."""
-  return _np.log(p / (1.0 - p))
+  pf = _np.float64(p) if _np.ndim(p) == 0 else p
+  return _np.log(pf / (1.0 - pf))
 
 
 def ndtr(x):
@@ -108,7 +139,19 @@ def xlogy(x, y):
 
 
 def logsumexp(a, axis=None, keepdims=False):
-  """Numerically stable ``log(sum(exp(a)))`` (handles all-``-inf`` slices without NaN)."""
+  """Numerically stable ``log(sum(exp(a)))`` (handles empty and all-``-inf`` slices without NaN)."""
+  if a.size == 0:
+    out_dt = _np.float32 if a.dtype == _np.float32 else _np.float64
+    if axis is None:
+      if keepdims:
+        return _np.full((1,) * a.ndim, -_np.inf, dtype=out_dt)
+      return out_dt(-_np.inf)
+    ax = axis + a.ndim if axis < 0 else axis
+    if keepdims:
+      shape = a.shape[:ax] + (1,) + a.shape[ax + 1 :]
+    else:
+      shape = a.shape[:ax] + a.shape[ax + 1 :]
+    return _np.full(shape, -_np.inf, dtype=out_dt)
   m = _np.max(a, axis=axis, keepdims=True)
   finite = _np.isfinite(m)
   m_safe = _np.where(finite, m, 0.0)
@@ -136,10 +179,31 @@ def softmax(x, axis=None):
 
 def cholesky(a, lower=False):
   """Cholesky decomposition matching ``scipy.linalg.cholesky`` (default: upper triangular ``U``)."""
-  L = _np.linalg.cholesky(a)
   if lower:
-    return L
-  return _np.swapaxes(L, -1, -2)
+    return _np.linalg.cholesky(a)
+  # SciPy reads the upper triangle when lower=False (U^H @ U = A); transposing puts the
+  # upper triangle into the lower position and yields L L^H = A^T => U = L^T satisfies U^H U = A.
+  return _np.swapaxes(_np.linalg.cholesky(_np.swapaxes(a, -1, -2)), -1, -2)
+
+
+def qr(a, mode="full"):
+  """QR factorization matching ``scipy.linalg.qr`` (default: ``mode='full'``)."""
+  if mode == "full":
+    return _np.linalg.qr(a, mode="complete")
+  if mode == "economic":
+    return _np.linalg.qr(a, mode="reduced")
+  if mode == "r":
+    _, r = _np.linalg.qr(a, mode="complete")
+    return (r,)
+  raise ValueError(f"unsupported qr mode {mode!r}; supported: full, economic, r")
+
+
+def lstsq(a, b, cond=None):
+  """Linear least-squares matching ``scipy.linalg.lstsq`` residual shape conventions."""
+  x, residuals, rank, s = _np.linalg.lstsq(a, b, rcond=-1.0 if cond is None else cond)
+  if b.ndim == 1:
+    return x, residuals[0] if len(residuals) == 1 else _np.sum(residuals), rank, s
+  return x, residuals, rank, s
 
 
 # ---------------------------------------------------------------------------
@@ -205,7 +269,8 @@ def lfilter(b, a, x):
   a0 = a[0]
   nb = len(b)
   na = len(a)
-  zero_f = (x[0] * b[0] / a0) * 0
+  out[0] = 0
+  zero_f = out[0]
   if na == 2 and nb == 1:
     decay = -a[1] / a0
     gain = b[0] / a0
@@ -251,8 +316,9 @@ special.__all__ = sorted(_SPECIAL_FUNCS)
 linalg = _types.ModuleType("parakeet.scipy.linalg")
 linalg.__doc__ = "Supported subset of ``scipy.linalg`` compiled by Parakeet."
 _LINALG_NAMES = ("cholesky", "det", "eigh", "eigvalsh", "inv", "lstsq", "norm", "pinv", "qr", "solve", "svd")
+_LINALG_OVERRIDES = {"cholesky": cholesky, "qr": qr, "lstsq": lstsq}
 for _n in _LINALG_NAMES:
-  setattr(linalg, _n, cholesky if _n == "cholesky" else getattr(_np.linalg, _n))
+  setattr(linalg, _n, _LINALG_OVERRIDES.get(_n, getattr(_np.linalg, _n)))
 linalg.__all__ = list(_LINALG_NAMES)
 
 _distance = _types.ModuleType("parakeet.scipy.spatial.distance")
@@ -316,8 +382,8 @@ def _register_optional_scipy() -> None:
     target = getattr(_sp_linalg, name, None)
     if target is None:
       continue
-    if name == "cholesky":
-      _source(target, name="scipy.linalg.cholesky")(cholesky)
+    if name in _LINALG_OVERRIDES:
+      _source(target, name=f"scipy.linalg.{name}")(_LINALG_OVERRIDES[name])
       continue
     np_target = getattr(_np.linalg, name, None)
     if np_target is not None:
