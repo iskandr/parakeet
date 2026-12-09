@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 import numpy as np
 import pytest
 
 import parakeet as par
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="CUDA simulator is POSIX-only")
 
 
 def _repeated_block_step(x, w1, w2, w3, w4):
