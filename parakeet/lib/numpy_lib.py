@@ -982,8 +982,11 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
   a = _arr(el, a)
   ft = el.as_dtype(dtype) if dtype is not None else _float_type(a.elt)
   axes = _axes(el, axis, a.rank)
+  ddof_i = el.as_index(ddof, "ddof")
   if a.rank == 0:
-    return Const(0.0, ft)
+    denom = cast(ops.prim("max", (isub(ONE, ddof_i), ZERO), I), ft)
+    res = el.apply_ufunc(UF["div"], [Const(0.0, ft), denom])
+    return el.apply_ufunc(UF["sqrt"], [res]) if sqrt else res
   a = el.cast_array(a, ft)
   if a.buf is None and a.cost > 4:
     a = el.as_concrete(a)
@@ -993,7 +996,7 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
   sq = el.apply_ufunc(UF["mul"], [dev, dev])
   total = _reduce_prim(el, "add", sq, axis, Const(0, ft), "var", keepdims)
   n = _count(el, a, axes)
-  denom = cast(isub(n, el.as_index(ddof, "ddof")), ft)
+  denom = cast(ops.prim("max", (isub(n, ddof_i), ZERO), I), ft)
   res = el.apply_ufunc(UF["div"], [total, denom])
   return el.apply_ufunc(UF["sqrt"], [res]) if sqrt else res
 
@@ -1061,7 +1064,8 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
     return arg_res
 
   if axis is None:
-    return lane(el.flat_view(a) if a.rank != 1 else a)
+    res = lane(el.flat_view(a) if a.rank != 1 else a)
+    return _keepdims(el, res, a, None, keepdims)
   k = norm_axis(el, axis, a.rank)
   if a.rank > 1:
     el.check(cmp("gt", a.shape[k], 0), "ValueError", f"attempt to get {what} of an empty sequence")
@@ -1733,6 +1737,8 @@ def diff(el, a, n=1, axis=-1):
     raise el.error(TypeInferenceError, "diff requires input that is at least one dimensional")
   k = norm_axis(el, axis, a.rank)
   count = el.static_int(n, "n") if not isinstance(n, int) else n
+  if count < 0:
+    raise el.error(StaticValueError, f"order must be non-negative but got {count}")
   for _ in range(count):
     if a.buf is None and a.cost > 4:
       a = el.as_concrete(a)
