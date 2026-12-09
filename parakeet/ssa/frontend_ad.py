@@ -2291,7 +2291,8 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       ca = el.as_concrete(el.cast_array(ca, ol.elt))
       if not ca.contig:
         ca = el.materialize(ca, "ct_c")
-      cot_shape_pairs.append((ir_i, len(cot_actuals)))
+      if ca.rank > 0:
+        cot_shape_pairs.append((ir_i, len(cot_actuals)))
       cot_actuals.append(ca)
     else:
       cot_actuals.append(zero_like_leaf(el, ol))
@@ -2328,7 +2329,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
       # Insert cotangent shape checks inside ad_ir_fn right after each output shape dim is
       # defined (and strictly before backward ops read the cotangent buffer) so computed
       # primal output dims like conv1d l_out are always in scope.
-      n_primal_p = len(param_origs)
+      n_primal_p = len(ad_ir_fn.params) - len(cot_actuals)
       def_pos: dict[int, int] = {}
       for st_i, st in enumerate(ad_ir_fn.body):
         for dv in ir.stmt_defs(st):
