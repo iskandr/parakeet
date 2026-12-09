@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1534" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.4
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1533" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3370,6 +3381,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1534" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.4
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1533" class="md-nav__link">
@@ -5110,6 +5132,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1534">1.53.4<a class="headerlink" href="#1534" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Promote strictly injective mixed-radix <code>IndexScatter</code>s to lock-free <code>IndexMap</code>s (#365, #387):</strong></li>
+<li>Generalized <code>parakeet/transforms/normalize.py::promote_injective_scatters</code> using <code>IndexFacts</code> mixed-radix stride/extent injectivity proofs (<code>sum_k i_k * S_k</code> strictly injective over domain extents) so strictly injective scatter-adds (such as backward attention <code>Q</code>/<code>K</code>/<code>V</code> reshape-transpose gradient write-backs) lower directly to lock-free <code>IndexMap</code>s instead of atomic <code>IndexScatter</code> kernels.</li>
+<li>Eliminates atomic contention and redundant scatter launches in <code>nanogpt</code> large (bringing <code>A100 launches/step</code> down to <code>289</code> batched / <code>262</code> <code>nn.Module</code>, down from <code>307</code> in <code>v1.53.2</code>).</li>
+<li><strong>Refreshed <code>v1.53.4</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.4</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights on A100-80GB: <code>nanogpt</code> medium <code>par.nn.Module</code> TF32 reached <strong><code>6.58 ms</code></strong> (faster than both <code>torch.compile SDPA TF32</code> <code>6.62 ms</code> and <code>JAX jit TF32</code> <code>6.66 ms</code> at <code>5.61 s</code> vs <code>10.31 s</code> / <code>8.58 s</code> first call), <code>nanogpt</code> small TF32 batched reached <strong><code>2.27 ms</code></strong> (<strong>1.71× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.90 ms</code>), and <code>nn</code> / <code>rbf</code> / <code>causal</code> / <code>split</code> / <code>cce</code> / <code>sinkhorn</code> / <code>torch_interop</code> all 0 regressions.</li>
+</ul>
 <h2 id="1533">1.53.3<a class="headerlink" href="#1533" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Direct strided <code>dQ</code>/<code>dK</code>/<code>dV</code> output emission in <code>flash_monoid_bwd</code> (#365, #386):</strong></li>
