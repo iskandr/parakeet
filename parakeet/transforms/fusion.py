@@ -3915,15 +3915,25 @@ def _row_pipeline_block(
               )
               if rew_res is not None:
                 nxt_rew, repl_vars, repl_counts = rew_res
-                s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
-                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w)
-                s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
-                out.extend(hoist)
-                walk_facts = step_facts
-                out.append(s)
-                k = j + 1
-                changed = True
-                continue
+                # Only fuse a trailing pure Map(S) when it eliminates or overwrites at
+                # least one intermediate row buffer (preserving escaping recurrence-state
+                # steps followed by a history copy for chunkwise_scan).
+                eliminates_buf = any(
+                  u in overlap_w or (u not in binfo.escapes and binfo.readers.get(u, 0) <= repl_counts.get(u, 0))
+                  for u in repl_vars
+                )
+                if eliminates_buf:
+                  s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+                  new_s_body = _commit_row_stores(
+                    s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w
+                  )
+                  s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
+                  out.extend(hoist)
+                  walk_facts = step_facts
+                  out.append(s)
+                  k = j + 1
+                  changed = True
+                  continue
 
             # Rule C: Row-Pipeline(S; K...) + Pure Map(*S, *K...) -> Row-Pipeline(S; K...) with trailing epilogue
             if (
