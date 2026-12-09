@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1532" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.2
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1531" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3348,6 +3359,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1532" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.2
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1531" class="md-nav__link">
@@ -5066,6 +5088,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1532">1.53.2<a class="headerlink" href="#1532" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General alias-safe read-only identity-copy elision (#365, #385):</strong></li>
+<li>Added <code>elide_identity_copies</code> in <code>parakeet/transforms/normalize.py</code> using <code>IndexFacts.same_expr</code> and <code>BufferInfo.may_alias</code> to elide redundant flat copy <code>IndexMap</code>s (<code>dst[i] = src[i]</code> where <code>dst</code> is local, read-only after creation, does not escape, and <code>src</code> is not mutated during <code>dst</code>'s lifetime) and relocate early <code>Release(src)</code> past the last consumer of <code>dst</code>.</li>
+<li>Eliminates both flat backward layout-copy loops in the outlined transformer block of <code>nanogpt</code> large (<code>720 MiB/step</code> HBM traffic, 12 kernel launches, and <code>60 MiB</code> scratch VRAM) while preserving escaping <code>.copy()</code> isolation (<code>#360</code>).</li>
+<li>Added 10 regression tests in <code>tests/test_identity_copy_elision.py</code> covering alias safety, escaping copies, shape mismatches, early-release relocation, and mini-nanoGPT parity under <code>PARAKEET_VERIFY=1 PARAKEET_VERIFY_ANALYSIS=1</code>.</li>
+<li><strong>Refreshed <code>v1.53.2</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.2</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights on A100-80GB: <code>nanogpt</code> medium TF32 batched dropped from <code>7.01 ms</code> to <code>6.02 ms</code> (<strong>14.2% faster</strong>), <code>causal</code> attention <code>par</code> <code>15.05 ms</code> (down from <code>15.69 ms</code>), and <code>nn</code> / <code>rbf</code> / <code>cce</code> / <code>sinkhorn</code> / <code>torch_interop</code> all 0 regressions.</li>
+</ul>
 <h2 id="1531">1.53.1<a class="headerlink" href="#1531" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Intermediate-NaN soundness &amp; general IEEE-754 <code>FloatRange</code> interval domain (#380, #382):</strong></li>
