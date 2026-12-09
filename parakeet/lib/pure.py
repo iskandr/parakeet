@@ -89,13 +89,15 @@ def argsort1d(a):
 
 @source(np.median)
 def median(a):
-  s = np.sort(a)
+  s = np.sort(np.ravel(a))
   n = len(s)
   if n == 0:
     return np.nan
+  if s[n - 1] != s[n - 1]:
+    return s[n - 1] * 1.0
   if n % 2 == 1:
     return s[n // 2] * 1.0
-  return (s[n // 2 - 1] + s[n // 2]) / 2.0
+  return s[n // 2 - 1] * 0.5 + s[n // 2] * 0.5
 
 
 @source(np.searchsorted)

@@ -440,7 +440,8 @@ class Tensor:
         n = n * a.shape[ax]
     else:
       n = a.shape[dim]
-    v = np.sum(d * d, axis=dim, keepdims=keepdim) / (n - ddof)
+    denom = max(n - ddof, 0)
+    v = np.sum(d * d, axis=dim, keepdims=keepdim) / denom
     return Tensor(np.asarray(v).astype(a.dtype))
 
   def std(self, dim=None, unbiased=True, keepdim=False, *, correction=None):

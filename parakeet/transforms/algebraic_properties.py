@@ -3007,65 +3007,108 @@ def _cast_concrete(v: Any, tp: ScalarType) -> Any:
   return iv
 
 
-# Exact IEEE-754 (max_finite, overflow_threshold) bounds per floating-point dtype.
+# Exact IEEE-754 (max_finite, overflow_threshold, min_normal, significand_bits) per floating-point dtype.
 # overflow_threshold = max_finite + 0.5 * ulp(max_finite) under round-to-nearest-even.
-_FLOAT_DTYPE_LIMITS: dict[str, tuple[float, float]] = {
-  "float16": (65504.0, 65520.0),
-  "bfloat16": (math.ldexp(255, 120), math.ldexp(255.5, 120)),
-  "float32": (math.ldexp((1 << 24) - 1, 104), math.ldexp((1 << 24) - 0.5, 104)),
-  "float64": (sys.float_info.max, float("inf")),
+_FLOAT_DTYPE_LIMITS: dict[str, tuple[float, float, float, int]] = {
+  "float16": (65504.0, 65520.0, math.ldexp(1.0, -14), 11),
+  "bfloat16": (math.ldexp(255, 120), math.ldexp(255.5, 120), math.ldexp(1.0, -126), 8),
+  "float32": (math.ldexp((1 << 24) - 1, 104), math.ldexp((1 << 24) - 0.5, 104), math.ldexp(1.0, -126), 24),
+  "float64": (sys.float_info.max, float("inf"), sys.float_info.min, 53),
 }
 
 
-def _dtype_float_limits(tp: ScalarType) -> tuple[float, float]:
-  return _FLOAT_DTYPE_LIMITS.get(tp.name, (sys.float_info.max, float("inf")))
+def _dtype_float_limits(tp: ScalarType) -> tuple[float, float, float, int]:
+  return _FLOAT_DTYPE_LIMITS.get(tp.name, (sys.float_info.max, float("inf"), sys.float_info.min, 53))
 
 
-def _clamp_to_float_dtype(val: float, tp: ScalarType) -> float:
-  if math.isnan(val) or tp.kind != "f":
+def _clamp_to_float_dtype(val: float, tp: ScalarType, *, toward: int = 0, ulp_pad: int = 0) -> float:
+  """Soundly clamp/round a float64 bound ``val`` into ``tp``.
+
+  ``toward == -1`` rounds conservatively downward (for interval lower bounds);
+  ``toward == +1`` rounds conservatively upward (for interval upper bounds);
+  ``toward == 0`` clamps overflow/underflow to nearest representable value.
+  Subnormal magnitudes (``0 < |val| < min_normal``) conservatively allow
+  underflow/FTZ flush to ``0.0`` on the toward-zero side and widen to
+  ``±min_normal`` on the away-from-zero side.
+  """
+  if math.isnan(val) or val == 0.0 or tp.kind != "f":
     return val
-  max_fin, ov_thresh = _dtype_float_limits(tp)
+  max_fin, ov_thresh, min_norm, sig_bits = _dtype_float_limits(tp)
   av = abs(val)
   if av >= ov_thresh:
     return math.copysign(float("inf"), val)
   if av > max_fin:
+    if (toward < 0 and val < 0.0) or (toward > 0 and val > 0.0):
+      return math.copysign(float("inf"), val)
     return math.copysign(max_fin, val)
-  return val
+  if av < min_norm:
+    if toward < 0:
+      return 0.0 if val > 0.0 else -min_norm
+    if toward > 0:
+      return min_norm if val > 0.0 else 0.0
+    # Nearest: flush values strictly below half the smallest subnormal to 0.0
+    if av <= math.ldexp(min_norm, -sig_bits):
+      return 0.0
+    return val
+  if toward == 0 and ulp_pad == 0:
+    return val
+  # Bracket normal magnitude using tp's exact significand precision + optional transcendental ULP pad.
+  m, exp = math.frexp(av)
+  scale_exp = exp - sig_bits
+  scaled = math.ldexp(m, sig_bits)
+  widen_away = (toward < 0 and val < 0.0) or (toward > 0 and val > 0.0)
+  if widen_away:
+    q = math.ceil(scaled) + ulp_pad
+    res = math.ldexp(float(q), scale_exp)
+    if res > max_fin:
+      res = float("inf")
+  else:
+    q = math.floor(scaled) - ulp_pad
+    res = math.ldexp(float(q), scale_exp)
+    if res < min_norm:
+      res = 0.0
+  return math.copysign(res, val)
 
 
-def _safe_exp_bound(val: float, base: str, tp: ScalarType) -> float:
+def _safe_exp_bound(val: float, base: str, tp: ScalarType, *, toward: int) -> float:
   if math.isnan(val):
     return val
   if val == float("-inf"):
     return 0.0
   if val == float("inf"):
     return float("inf")
+  if val == 0.0:
+    return 1.0
   try:
     raw = math.exp(val) if base == "e" else math.pow(2.0, val)
   except OverflowError:
     return float("inf")
-  return _clamp_to_float_dtype(raw, tp)
+  return _clamp_to_float_dtype(raw, tp, toward=toward, ulp_pad=1)
 
 
-def _safe_log_bound(val: float, base: str, tp: ScalarType) -> float:
+def _safe_log_bound(val: float, base: str, tp: ScalarType, *, toward: int) -> float:
   if math.isnan(val):
     return val
   if val <= 0.0:
     return float("-inf")
   if val == float("inf"):
     return float("inf")
+  if val == 1.0:
+    return 0.0
   raw = math.log(val) if base == "e" else math.log2(val)
-  return _clamp_to_float_dtype(raw, tp)
+  return _clamp_to_float_dtype(raw, tp, toward=toward, ulp_pad=1)
 
 
-def _safe_log1p_bound(val: float, tp: ScalarType) -> float:
+def _safe_log1p_bound(val: float, tp: ScalarType, *, toward: int) -> float:
   if math.isnan(val):
     return val
   if val <= -1.0:
     return float("-inf")
   if val == float("inf"):
     return float("inf")
-  return _clamp_to_float_dtype(math.log1p(val), tp)
+  if val == 0.0:
+    return 0.0
+  return _clamp_to_float_dtype(math.log1p(val), tp, toward=toward, ulp_pad=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3094,7 +3137,7 @@ class FloatRange:
   def finite_for(tp: ScalarType) -> FloatRange:
     if tp.kind != "f":
       return _RANGE_FINITE_INT
-    mx, _ = _dtype_float_limits(tp)
+    mx, _, _, _ = _dtype_float_limits(tp)
     return FloatRange(-mx, mx, False)
 
   @staticmethod
@@ -3107,10 +3150,12 @@ class FloatRange:
       return _RANGE_UNIT
     if isinstance(val, _Rat) and val.is_poly() and val.num.is_const():
       try:
-        cv = _clamp_to_float_dtype(float(val.num.const_val()), tp)
+        fv = float(val.num.const_val())
       except OverflowError:
         return _RANGE_TOP
-      return FloatRange.point(cv)
+      lo = _clamp_to_float_dtype(fv, tp, toward=-1)
+      hi = _clamp_to_float_dtype(fv, tp, toward=1)
+      return FloatRange(lo, hi, False)
     return FloatRange.finite_for(tp)
 
   def join(self, other: FloatRange) -> FloatRange:
@@ -3164,7 +3209,9 @@ class FloatRange:
     hi_raw = (
       inf if (self.hi == -inf and other.hi == inf) or (self.hi == inf and other.hi == -inf) else (self.hi + other.hi)
     )
-    return FloatRange(_clamp_to_float_dtype(lo_raw, tp), _clamp_to_float_dtype(hi_raw, tp), may_nan)
+    return FloatRange(
+      _clamp_to_float_dtype(lo_raw, tp, toward=-1), _clamp_to_float_dtype(hi_raw, tp, toward=1), may_nan
+    )
 
   def sub(self, other: FloatRange, tp: ScalarType) -> FloatRange:
     return self.add(other.neg(), tp)
@@ -3179,16 +3226,19 @@ class FloatRange:
       other.lo <= 0.0 <= other.hi and (math.isinf(self.lo) or math.isinf(self.hi))
     ):
       may_nan = True
-    corners: list[float] = []
+    lo_corners: list[float] = []
+    hi_corners: list[float] = []
     for x in (self.lo, self.hi):
       for y in (other.lo, other.hi):
         if (x == 0.0 and math.isinf(y)) or (y == 0.0 and math.isinf(x)):
           may_nan = True
           continue
-        corners.append(_clamp_to_float_dtype(x * y, tp))
-    if not corners:
+        prod = x * y
+        lo_corners.append(_clamp_to_float_dtype(prod, tp, toward=-1))
+        hi_corners.append(_clamp_to_float_dtype(prod, tp, toward=1))
+    if not lo_corners:
       return _RANGE_NAN
-    return FloatRange(min(corners), max(corners), may_nan)
+    return FloatRange(min(lo_corners), max(hi_corners), may_nan)
 
   def div(self, other: FloatRange, tp: ScalarType) -> FloatRange:
     if tp.kind != "f":
@@ -3200,33 +3250,40 @@ class FloatRange:
     may_nan = self.may_nan or other.may_nan
     if (math.isinf(self.lo) or math.isinf(self.hi)) and (math.isinf(other.lo) or math.isinf(other.hi)):
       may_nan = True
-    corners: list[float] = []
+    lo_corners: list[float] = []
+    hi_corners: list[float] = []
     for x in (self.lo, self.hi):
       for y in (other.lo, other.hi):
         if math.isinf(x) and math.isinf(y):
           may_nan = True
           continue
-        corners.append(_clamp_to_float_dtype(x / y, tp))
-    if not corners:
+        q = x / y
+        lo_corners.append(_clamp_to_float_dtype(q, tp, toward=-1))
+        hi_corners.append(_clamp_to_float_dtype(q, tp, toward=1))
+    if not lo_corners:
       return _RANGE_NAN
-    return FloatRange(min(corners), max(corners), may_nan)
+    return FloatRange(min(lo_corners), max(hi_corners), may_nan)
 
   def exp(self, base: str, tp: ScalarType) -> FloatRange:
     if self.is_definite_nan:
       return _RANGE_NAN
-    return FloatRange(_safe_exp_bound(self.lo, base, tp), _safe_exp_bound(self.hi, base, tp), self.may_nan)
+    return FloatRange(
+      _safe_exp_bound(self.lo, base, tp, toward=-1), _safe_exp_bound(self.hi, base, tp, toward=1), self.may_nan
+    )
 
   def log(self, base: str, tp: ScalarType) -> FloatRange:
     if self.is_definite_nan or self.hi < 0.0:
       return _RANGE_NAN
     may_nan = self.may_nan or (self.lo < 0.0)
-    return FloatRange(_safe_log_bound(self.lo, base, tp), _safe_log_bound(self.hi, base, tp), may_nan)
+    return FloatRange(
+      _safe_log_bound(self.lo, base, tp, toward=-1), _safe_log_bound(self.hi, base, tp, toward=1), may_nan
+    )
 
   def log1p(self, tp: ScalarType) -> FloatRange:
     if self.is_definite_nan or self.hi < -1.0:
       return _RANGE_NAN
     may_nan = self.may_nan or (self.lo < -1.0)
-    return FloatRange(_safe_log1p_bound(self.lo, tp), _safe_log1p_bound(self.hi, tp), may_nan)
+    return FloatRange(_safe_log1p_bound(self.lo, tp, toward=-1), _safe_log1p_bound(self.hi, tp, toward=1), may_nan)
 
   def cast_to(self, tp: ScalarType) -> FloatRange:
     if tp is Bool or tp.kind == "b":
@@ -3235,7 +3292,9 @@ class FloatRange:
       return _RANGE_FINITE_INT
     if self.is_definite_nan:
       return _RANGE_NAN
-    return FloatRange(_clamp_to_float_dtype(self.lo, tp), _clamp_to_float_dtype(self.hi, tp), self.may_nan)
+    return FloatRange(
+      _clamp_to_float_dtype(self.lo, tp, toward=-1), _clamp_to_float_dtype(self.hi, tp, toward=1), self.may_nan
+    )
 
 
 _RANGE_TOP = FloatRange(float("-inf"), float("inf"), True)
