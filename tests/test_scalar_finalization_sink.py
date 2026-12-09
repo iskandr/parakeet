@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pytest
 
 import parakeet as par
 from parakeet.syntax import ir
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires POSIX C++ toolchain")
 
 
 def _last_gpu_launch_idx(fn: ir.Function) -> int:
