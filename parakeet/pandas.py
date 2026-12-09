@@ -821,9 +821,76 @@ class Expanding:
     return Series(np.where(idx + 1 >= mp, res.values.astype(np.float64), np.nan), self.series.name, self.series.index)
 
 
+def _rolling_vhgw(x, w, combine):
+  """O(N) van Herk-Gil-Werman fixed-window reduction for any associative combiner.
+
+  Splits ``x`` into blocks of width ``w`` and computes segmented forward prefix
+  and backward suffix scans, combining at most two half-blocks per window with
+  zero subtractions (no catastrophic cancellation and exact NaN/Inf behavior).
+  """
+  n = len(x)
+  f_rst = _pimap(lambda i: (i % w) == 0, n)
+  pref, _ = _pscan(
+    lambda a, b: (b[0] if b[1] else combine(a[0], b[0]), a[1] | b[1]),
+    (x, f_rst),
+  )
+  xr = _pimap(lambda j: x[n - 1 - j], n)
+  b_rst = _pimap(lambda j: ((n - 1 - j) % w) == (w - 1), n)
+  bs, _ = _pscan(
+    lambda a, b: (b[0] if b[1] else combine(b[0], a[0]), a[1] | b[1]),
+    (xr, b_rst),
+  )
+  return _pimap(
+    lambda i: (np.nan if i + 1 < w else (pref[i] if (i % w) == (w - 1) else combine(bs[n - 1 - (i + 1 - w)], pref[i]))),
+    n,
+  )
+
+
+def _chan_seg_step(a, b):
+  na, ma, sa, fa = a
+  nb, mb, sb, fb = b
+  nab = na + nb
+  delta = mb - ma
+  mab = ma + delta * (nb / nab)
+  sab = sa + sb + delta * delta * (na * nb / nab)
+  return (
+    nb if fb else nab,
+    mb if fb else mab,
+    sb if fb else sab,
+    fa | fb,
+  )
+
+
+def _rolling_vhgw_var(x, w, ddof):
+  """O(N) van Herk-Gil-Werman fixed-window variance via Chan's parallel monoid."""
+  n = len(x)
+  ones = np.ones(n, dtype=np.float64)
+  zeros = np.zeros(n, dtype=np.float64)
+  f_rst = _pimap(lambda i: (i % w) == 0, n)
+  pn, pm, ps, _ = _pscan(_chan_seg_step, (ones, x, zeros, f_rst))
+  xr = _pimap(lambda j: x[n - 1 - j], n)
+  b_rst = _pimap(lambda j: ((n - 1 - j) % w) == (w - 1), n)
+  bn, bm, bs, _ = _pscan(_chan_seg_step, (ones, xr, zeros, b_rst))
+
+  def _win_var(i):
+    if i + 1 < w or w <= ddof:
+      return np.nan
+    if (i % w) == (w - 1):
+      return ps[i] / float(w - ddof)
+    j = n - 1 - (i + 1 - w)
+    na, ma, sa = bn[j], bm[j], bs[j]
+    nb, mb, sb = pn[i], pm[i], ps[i]
+    nab = na + nb
+    delta = mb - ma
+    sab = sa + sb + delta * delta * (na * nb / nab)
+    return sab / float(w - ddof)
+
+  return _pimap(_win_var, n)
+
+
 @dataclass(frozen=True)
 class Rolling:
-  """Fixed-window rolling view over a :class:`Series` lowering to parallel ``IndexMap``."""
+  """Fixed-window rolling view over a :class:`Series` lowering to O(N) segmented scans."""
 
   __parakeet_record__ = True
 
@@ -832,31 +899,41 @@ class Rolling:
 
   def _apply(self, agg_kind: str, ddof: int = 1):
     w = self.window
+    if isinstance(w, (int, np.integer)) and int(w) < 0:
+      raise ValueError("window must be an integer 0 or greater")
     vals = self.series.values
     n = len(vals)
     is_masked = isinstance(vals, MaskedArray)
     data = vals.data if is_masked else vals
+    if isinstance(w, (int, np.integer)) and int(w) == 0:
+      fill = 0.0 if agg_kind == "sum" else np.nan
+      out_d = _pimap(lambda i: fill, n)
+      if is_masked:
+        out_v = _pimap(lambda i: True if agg_kind == "sum" else False, n)
+        return Series(MaskedArray(out_d, out_v), self.series.name, self.series.index)
+      return Series(out_d, self.series.name, self.series.index)
 
-    def _window_stat(i):
-      if i + 1 < w:
-        return np.nan
-      sl = data[i + 1 - w : i + 1]
-      if agg_kind == "sum":
-        return float(np.sum(sl))
-      if agg_kind == "mean":
-        return float(np.mean(sl))
-      if agg_kind == "min":
-        return float(np.min(sl))
-      if agg_kind == "max":
-        return float(np.max(sl))
-      if agg_kind == "var":
-        return float(np.var(sl, ddof=ddof))
-      return float(np.std(sl, ddof=ddof))
+    x = data.astype(np.float64)
+    if agg_kind == "sum":
+      out_d = _rolling_vhgw(x, w, lambda a, b: a + b)
+    elif agg_kind == "mean":
+      raw = _rolling_vhgw(x, w, lambda a, b: a + b)
+      out_d = _pimap(lambda i: raw[i] / float(w), n)
+    elif agg_kind == "min":
+      out_d = _rolling_vhgw(x, w, np.minimum)
+    elif agg_kind == "max":
+      out_d = _rolling_vhgw(x, w, np.maximum)
+    elif agg_kind == "var":
+      out_d = _rolling_vhgw_var(x, w, ddof)
+    else:
+      raw_v = _rolling_vhgw_var(x, w, ddof)
+      out_d = _pimap(lambda i: np.sqrt(raw_v[i]), n)
 
-    out_d = _pimap(_window_stat, n)
     if is_masked:
       valid = vals.valid
-      out_v = _pimap(lambda i: False if i + 1 < w else bool(np.all(valid[i + 1 - w : i + 1])), n)
+      inv_cs = np.cumsum((~valid).astype(np.int64))
+      out_v = _pimap(lambda i: False if i + 1 < w else (inv_cs[i] - (inv_cs[i - w] if i >= w else 0)) == 0, n)
+      out_d = _pimap(lambda i: out_d[i] if out_v[i] else np.nan, n)
       return Series(MaskedArray(out_d, out_v), self.series.name, self.series.index)
     return Series(out_d, self.series.name, self.series.index)
 
