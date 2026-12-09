@@ -1037,6 +1037,14 @@ class BufferInfo:
   escapes: set[int] = field(default_factory=set)
   store_counts: dict[int, int] = field(default_factory=dict)
   readers: dict[int, int] = field(default_factory=dict)
+  _alias_roots: dict[int, int] = field(default_factory=dict, repr=False, compare=False)
+  _local_or_disjoint: set[int] = field(default_factory=set, repr=False, compare=False)
+
+  def __post_init__(self) -> None:
+    if self.root_alloc and not self._alias_roots:
+      self._alias_roots = {u: r for u, r in self.root_alloc.items() if r != u}
+    if not self._local_or_disjoint and (self.local_allocs or self.disjoint_params):
+      self._local_or_disjoint = self.local_allocs | self.disjoint_params
 
   @classmethod
   def analyze(cls, fn: ir.Function) -> BufferInfo:
@@ -1062,6 +1070,8 @@ class BufferInfo:
         root = info.root_alloc.get(s.value.uid)
         if root is not None:
           info.root_alloc[s.var.uid] = root
+          if root != s.var.uid:
+            info._alias_roots[s.var.uid] = root
       elif isinstance(s, ir.Store):
         info.store_counts[s.buf.uid] = info.store_counts.get(s.buf.uid, 0) + 1
         note_expr(s.index)
@@ -1104,6 +1114,8 @@ class BufferInfo:
                 root = info.root_alloc.get(src_arg.uid)
                 if root is not None:
                   info.root_alloc[v.uid] = root
+                  if root != v.uid:
+                    info._alias_roots[v.uid] = root
               info.escapes.add(v.uid)
             else:
               info.local_allocs.add(v.uid)
@@ -1133,6 +1145,7 @@ class BufferInfo:
           note_expr(val)
         if isinstance(r, ir.ArrayResult) and isinstance(r.buf, Var):
           info.escapes.add(r.buf.uid)
+    info._local_or_disjoint = info.local_allocs | info.disjoint_params if info.disjoint_params else info.local_allocs
     return info
 
   def may_alias(self, first: set[int], second: set[int]) -> bool:
@@ -1142,13 +1155,30 @@ class BufferInfo:
     parameter; non-local parameters conservatively may alias each other."""
     if not first or not second:
       return False
-    r1 = {self.root_alloc.get(u, u) for u in first}
-    r2 = {self.root_alloc.get(u, u) for u in second}
-    if r1 & r2:
+    if not first.isdisjoint(second):
       return True
-    ext1 = [u for u in r1 if u not in self.local_allocs]
-    ext2 = [u for u in r2 if u not in self.local_allocs]
-    return bool(ext1 and ext2) and any(u not in self.disjoint_params for u in (*ext1, *ext2))
+    alias_roots = self._alias_roots
+    local_allocs = self.local_allocs
+    if not alias_roots or (first.isdisjoint(alias_roots) and second.isdisjoint(alias_roots)):
+      if len(first) <= len(second):
+        if first <= local_allocs or second <= local_allocs:
+          return False
+      elif second <= local_allocs or first <= local_allocs:
+        return False
+      if not self.disjoint_params:
+        return True
+      local_or_disjoint = self._local_or_disjoint
+      return not (first <= local_or_disjoint and second <= local_or_disjoint)
+    r1 = first if first.isdisjoint(alias_roots) else {alias_roots.get(u, u) for u in first}
+    r2 = second if second.isdisjoint(alias_roots) else {alias_roots.get(u, u) for u in second}
+    if not r1.isdisjoint(r2):
+      return True
+    if r1 <= local_allocs or r2 <= local_allocs:
+      return False
+    if not self.disjoint_params:
+      return True
+    local_or_disjoint = self._local_or_disjoint
+    return not (r1 <= local_or_disjoint and r2 <= local_or_disjoint)
 
 
 # ---------------------------------------------------------------------------

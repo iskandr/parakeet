@@ -882,3 +882,49 @@ def test_direct_options_verify_flag_runs_verifier():
   assert stats.get("verifications", 0) > 0
   assert (stats.get("index_facts_hits", 0) + stats.get("buffer_info_hits", 0)) > 0
   assert isinstance(DefUseInfo.build(fn), DefUseInfo)
+
+
+def test_buffer_info_may_alias_fast_path_differential_equivalence():
+  """Exhaustively verify BufferInfo.may_alias and buffers_may_alias against the
+  reference specification across local allocs, aliases, disjoint params, and external buffers."""
+  import itertools
+
+  from parakeet.transforms.analysis import BufferInfo
+  from parakeet.transforms.fusion import buffers_may_alias
+
+  def _ref_may_alias(info: BufferInfo, first: set[int], second: set[int]) -> bool:
+    if not first or not second:
+      return False
+    r1 = {info.root_alloc.get(u, u) for u in first}
+    r2 = {info.root_alloc.get(u, u) for u in second}
+    if r1 & r2:
+      return True
+    ext1 = [u for u in r1 if u not in info.local_allocs]
+    ext2 = [u for u in r2 if u not in info.local_allocs]
+    return bool(ext1 and ext2) and any(u not in info.disjoint_params for u in (*ext1, *ext2))
+
+  # Universe: 0,1 = local allocs; 2 = alias of 0; 3,4 = disjoint external params; 5 = non-disjoint param
+  universe = (0, 1, 2, 3, 4, 5)
+  subsets = [set(s) for r in range(len(universe) + 1) for s in itertools.combinations(universe, r)]
+  configs = [
+    BufferInfo(local_allocs={0, 1}, root_alloc={0: 0, 1: 1}, disjoint_params=set()),
+    BufferInfo(local_allocs={0, 1}, root_alloc={0: 0, 1: 1}, disjoint_params={3, 4}),
+    BufferInfo(local_allocs={0, 1}, root_alloc={0: 0, 1: 1, 2: 0}, disjoint_params=set()),
+    BufferInfo(local_allocs={0, 1}, root_alloc={0: 0, 1: 1, 2: 0}, disjoint_params={3, 4}),
+    BufferInfo(local_allocs={0, 1}, root_alloc={0: 0, 1: 1, 2: 0}, disjoint_params={3, 4, 5}),
+  ]
+  for info in configs:
+    for a in subsets:
+      for b in subsets:
+        expected = _ref_may_alias(info, a, b)
+        assert info.may_alias(a, b) is expected
+        assert buffers_may_alias(a, b, info) is expected
+
+  # Also check plain-set buffers_may_alias path
+  local_set = {0, 1}
+  for a in subsets:
+    for b in subsets:
+      expected_plain = bool(a and b) and (
+        bool(a & b) or (any(u not in local_set for u in a) and any(u not in local_set for u in b))
+      )
+      assert buffers_may_alias(a, b, local_set) is expected_plain
