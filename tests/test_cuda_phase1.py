@@ -3530,6 +3530,7 @@ def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
     lib.parakeet_cu_init_child_graph_custom(None, None, None, None, None, None)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
 def test_cuda_graph_adaptive_bypass_preserves_arena(monkeypatch):
   """Empirical A/B probe switches dynamic-update graphs to direct stream mode when faster,
   retains the pre-packed GPU scratch arena, keeps CUDA Graphs when graphs win, and honors
