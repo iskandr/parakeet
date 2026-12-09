@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.2
+
+- **General alias-safe read-only identity-copy elision (#365, #385):**
+  - Added `elide_identity_copies` in `parakeet/transforms/normalize.py` using `IndexFacts.same_expr` and `BufferInfo.may_alias` to elide redundant flat copy `IndexMap`s (`dst[i] = src[i]` where `dst` is local, read-only after creation, does not escape, and `src` is not mutated during `dst`'s lifetime) and relocate early `Release(src)` past the last consumer of `dst`.
+  - Eliminates both flat backward layout-copy loops in the outlined transformer block of `nanogpt` large (`720 MiB/step` HBM traffic, 12 kernel launches, and `60 MiB` scratch VRAM) while preserving escaping `.copy()` isolation (`#360`).
+  - Added 10 regression tests in `tests/test_identity_copy_elision.py` covering alias safety, escaping copies, shape mismatches, early-release relocation, and mini-nanoGPT parity under `PARAKEET_VERIFY=1 PARAKEET_VERIFY_ANALYSIS=1`.
+- **Refreshed `v1.53.2` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-SXM4-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.2` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights on A100-80GB: `nanogpt` medium TF32 batched dropped from `7.01 ms` to `6.02 ms` (**14.2% faster**), `causal` attention `par` `15.05 ms` (down from `15.69 ms`), and `nn` / `rbf` / `cce` / `sinkhorn` / `torch_interop` all 0 regressions.
+
 ## 1.53.1
 
 - **Intermediate-NaN soundness & general IEEE-754 `FloatRange` interval domain (#380, #382):**
