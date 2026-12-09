@@ -189,6 +189,10 @@ def lookup(obj) -> Callable | None:
     uf = prims.BY_NUMPY.get(obj)
     if uf is not None:
       return lambda el, *args, **kwargs: call_ufunc(el, uf, *args, **kwargs)
+  if type(obj).__name__ == "ContractExpression" and type(obj).__module__.startswith("opt_einsum"):
+    from . import einops_lib as _einops
+
+    return _einops._call_external_contract_expression(obj)
   return None
 
 

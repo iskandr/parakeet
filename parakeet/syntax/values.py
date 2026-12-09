@@ -45,7 +45,7 @@ class ArrayVal:
   __slots__ = (
         "elt", "shape", "buf", "offset", "strides", "fn", "roots", "cost", "contig",
         "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base", "flat_fn",
-        "ssa_val", "view_parent", "view_spec",
+        "ssa_val", "view_parent", "view_spec", "logical_strides",
     )  # fmt: skip
 
   def __init__(
@@ -85,6 +85,7 @@ class ArrayVal:
     self.ssa_val: Any = None  # optional Level-0 5-op SSA Val for direct SSA emission
     self.view_parent: ArrayVal | None = None  # concrete parent ArrayVal for remap/reshape views
     self.view_spec: tuple | None = None  # ("remap", mapping) or ("reshape", src_shape, dst_shape)
+    self.logical_strides: tuple[Expr, ...] | None = None  # effective strides for delayed remap views
 
   @property
   def rank(self) -> int:
