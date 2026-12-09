@@ -152,6 +152,8 @@ class HostEmitter(CFamilyEmitter):
       if isinstance(t, ir.Alloc) and t.stack and isinstance(t.count, ir.Const)
     }
     self.dev_only_bufs: dict[int, int] = {}
+    self.dev_out_bufs: set[int] = set()
+    self.host_param_indices: set[int] = set()
     self._sub_dev_slots: list[dict[int, int]] = []
     self._total_dev_slots: int = 0
     self._in_subfunction: bool = False
@@ -213,6 +215,11 @@ class HostEmitter(CFamilyEmitter):
       out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
       out.append(f"{pad}  {name}_d = ({ct}*){name}->data;")
       out.append(f"{pad}}}")
+      return
+    if s.var.uid in self.dev_out_bufs and not self.nesting and not self._in_subfunction:
+      out.append(f"{pad}{name} = parakeet_alloc_dev_out(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+      out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}{name}_d = ({name}->flags & PARAKEET_DEV_ONLY) ? NULL : ({ct}*){name}->data;")
       return
     out.append(f"{pad}{name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
     out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
@@ -857,15 +864,16 @@ class HostEmitter(CFamilyEmitter):
     if self.device is None or dev_name != "cuda":
       return
 
-    def _collect_excluded(target_fn: ir.Function) -> set[int]:
+    def _collect_excluded(target_fn: ir.Function, *, exclude_results: bool = True) -> set[int]:
       excl: set[int] = set()
-      for r in target_fn.results:
-        if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-          excl.add(r.buf.uid)
-        elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
-          excl.add(r.uid)
+      if exclude_results:
+        for r in target_fn.results:
+          if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+            excl.add(r.buf.uid)
+          elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+            excl.add(r.uid)
       for s in ir.walk_stmts(target_fn.body):
-        if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+        if exclude_results and isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
           excl.add(s.buf.uid)
         elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
           excl.add(s.var.uid)
@@ -929,13 +937,47 @@ class HostEmitter(CFamilyEmitter):
       self._sub_dev_slots.append(local_slots)
 
     # Exclude caller buffers that escape, are host-touched directly, or passed to a host-touched subfunction param
-    excluded = _collect_excluded(fn)
+    excluded = _collect_excluded(fn, exclude_results=True)
+    host_only_excluded = _collect_excluded(fn, exclude_results=False)
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.CallSub):
         touched = sub_param_host_touched[s.sub_idx]
         for i, a in enumerate(s.args):
           if i in touched and isinstance(a, ir.Var) and isinstance(a.type, BufType):
             excluded.add(a.uid)
+            host_only_excluded.add(a.uid)
+
+    # Record which external ArrayParams may be touched on the host so lazy DeviceArray
+    # inputs materialize host memory before entry when needed.
+    for pi, p in enumerate(fn.params):
+      if isinstance(p, ir.ArrayParam) and p.buf.uid in host_only_excluded:
+        self.host_param_indices.add(pi)
+
+    # Identify top-level escaping output allocations written by a GPU-eligible
+    # ParLoop and never touched on the host — eligible for zero-host-alloc parakeet_alloc_dev_out.
+    res_buf_counts: dict[int, int] = {}
+    res_buf_ok: set[int] = set()
+    for r in fn.results:
+      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+        uid = r.buf.uid
+        res_buf_counts[uid] = res_buf_counts.get(uid, 0) + 1
+        if isinstance(r.offset, ir.Const) and int(r.offset.value) == 0:
+          res_buf_ok.add(uid)
+        else:
+          res_buf_ok.discard(uid)
+      elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+        uid = r.uid
+        res_buf_counts[uid] = res_buf_counts.get(uid, 0) + 1
+    res_buf_uids = {uid for uid in res_buf_ok if res_buf_counts.get(uid, 0) == 1}
+    gpu_written_uids: set[int] = set()
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.ParLoop) and self.device.eligible(s):
+        for inner in ir.walk_stmts(s.body):
+          if isinstance(inner, ir.Store):
+            gpu_written_uids.add(inner.buf.uid)
+        if s.monoidal_tile is not None:
+          for ob in s.monoidal_tile.out_bufs.values():
+            gpu_written_uids.add(ob.uid)
 
     # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements and CallSub sites
     slot = 0
@@ -951,6 +993,14 @@ class HostEmitter(CFamilyEmitter):
           if not st.stack and st.var.uid not in excluded and seen_alloc.get(st.var.uid, 0) == 1 and slot < 2048:
             self.dev_only_bufs[st.var.uid] = slot
             slot += 1
+          elif (
+            not st.stack
+            and st.var.uid in res_buf_uids
+            and st.var.uid not in host_only_excluded
+            and st.var.uid in gpu_written_uids
+            and seen_alloc.get(st.var.uid, 0) == 1
+          ):
+            self.dev_out_bufs.add(st.var.uid)
         elif isinstance(st, ir.CallSub):
           n_local = len(self._sub_dev_slots[st.sub_idx])
           if n_local > 0 and slot + n_local <= 2048:
@@ -1102,7 +1152,9 @@ class HostEmitter(CFamilyEmitter):
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
     head.append("  rt->blas = ia[7]; rt->gemm[0] = (void*)(intptr_t)ia[8]; rt->gemm[1] = (void*)(intptr_t)ia[9];")
-    head.append("  rt->dev_live = ia[10]; rt->blas_ctrl = (void*)(intptr_t)ia[11];")
+    head.append(
+      "  rt->dev_live = ia[10] & 1; rt->dev_out_ok = (ia[10] & 2) ? 1 : 0; rt->blas_ctrl = (void*)(intptr_t)ia[11];"
+    )
     i_pos, f_pos = HEADER_SLOTS, 0
     ext: list[str] = []
     param_uids: set[int] = set()
@@ -1226,3 +1278,4 @@ class CModule:
     self.ctrl_ia_slots = emitter.ctrl_ia_slots
     self.ctrl_fa_slots = emitter.ctrl_fa_slots
     self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)
+    self.host_param_indices = frozenset(emitter.host_param_indices)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import ctypes
+import math
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +22,19 @@ from ..syntax import ir
 from .cfamily import Unsupported, defined_vars, used_vars
 
 SYNTHETIC_BASE = 0xD000000000000000
+_LAZY_DEV_ADDR_BASE = 0x5000000000000000
+_lazy_dev_addr_lock = threading.Lock()
+_lazy_dev_addr_cur = _LAZY_DEV_ADDR_BASE
+
+
+def _alloc_lazy_dev_addr(nbytes: int) -> int:
+  global _lazy_dev_addr_cur
+  step = ((nbytes + 63) & ~63) if nbytes > 0 else 64
+  with _lazy_dev_addr_lock:
+    addr = _lazy_dev_addr_cur
+    _lazy_dev_addr_cur = addr + step
+    return addr
+
 
 DEVICE_FN = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
 
@@ -287,7 +301,19 @@ class DeviceArray:
   """
 
   __parakeet_device_array__ = True
-  __slots__ = ("_addr", "_dev_buf", "_device", "_dirty", "_host", "_nbytes")
+  __slots__ = (
+    "_addr",
+    "_c_contig",
+    "_dev_buf",
+    "_device",
+    "_dirty",
+    "_dtype",
+    "_host_buf",
+    "_nbytes",
+    "_shape",
+    "_strides",
+    "_writeable",
+  )
 
   def __init__(
     self,
@@ -304,28 +330,86 @@ class DeviceArray:
       host = np.ascontiguousarray(host)
       _addr = None
       _nbytes = None
-    self._host = host
+    self._host_buf = host
+    self._shape = host.shape
+    self._dtype = host.dtype
+    self._strides = host.strides
+    self._c_contig = True if _c_contig else bool(host.flags.c_contiguous)
+    self._writeable = bool(host.flags.writeable)
     self._addr = host.ctypes.data if _addr is None else _addr
     self._nbytes = host.nbytes if _nbytes is None else _nbytes
     self._device = device
     self._dev_buf = dev_buf
     self._dirty = dirty
 
+  @classmethod
+  def _from_device_only(
+    cls,
+    device: DeviceBase,
+    dev_buf: Any,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    dtype: np.dtype,
+    nbytes: int,
+    *,
+    dirty: bool = True,
+  ) -> DeviceArray:
+    obj = object.__new__(cls)
+    obj._host_buf = None
+    obj._shape = shape
+    obj._dtype = dtype
+    obj._strides = strides
+    c_contig = True
+    exp = dtype.itemsize
+    for d, s in zip(reversed(shape), reversed(strides)):
+      if d > 1 and s != exp:
+        c_contig = False
+        break
+      exp *= d
+    obj._c_contig = c_contig
+    obj._writeable = True
+    obj._addr = _alloc_lazy_dev_addr(nbytes)
+    obj._nbytes = nbytes
+    obj._device = device
+    obj._dev_buf = dev_buf
+    obj._dirty = dirty
+    return obj
+
+  @property
+  def _host(self) -> np.ndarray:
+    host = self._host_buf
+    if host is None:
+      host = np.empty(self._shape, dtype=self._dtype)
+      self._host_buf = host
+      if self._addr >= _LAZY_DEV_ADDR_BASE:
+        self._addr = host.ctypes.data
+    return host
+
+  @_host.setter
+  def _host(self, value: np.ndarray | None) -> None:
+    self._host_buf = value
+    if value is not None:
+      self._shape = value.shape
+      self._dtype = value.dtype
+      self._strides = value.strides
+      self._c_contig = bool(value.flags.c_contiguous)
+      self._writeable = bool(value.flags.writeable)
+
   @property
   def shape(self) -> tuple[int, ...]:
-    return self._host.shape
+    return self._shape
 
   @property
   def dtype(self) -> np.dtype:
-    return self._host.dtype
+    return self._dtype
 
   @property
   def ndim(self) -> int:
-    return self._host.ndim
+    return len(self._shape)
 
   @property
   def size(self) -> int:
-    return self._host.size
+    return math.prod(self._shape)
 
   @property
   def nbytes(self) -> int:
@@ -333,7 +417,7 @@ class DeviceArray:
 
   @property
   def strides(self) -> tuple[int, ...]:
-    return self._host.strides
+    return self._strides
 
   @property
   def device(self) -> str:
@@ -349,11 +433,21 @@ class DeviceArray:
 
   def sync_host(self) -> np.ndarray:
     """Bring the host backing array up to date if the device copy is newer."""
+    host = self._host_buf
+    if host is None:
+      host = np.empty(self._shape, dtype=self._dtype)
+      self._host_buf = host
+      if self._dirty and self._dev_buf is not None and self._nbytes > 0:
+        self._device.download(self.ensure_device(), host.ctypes.data, self._nbytes)
+        self._device.downloads += 1
+        self._dirty = False
+      self._addr = host.ctypes.data
+      return host
     if self._dirty and self._dev_buf is not None and self._nbytes > 0:
-      self._device.download(self.ensure_device(), self._host_addr, self._nbytes)
+      self._device.download(self.ensure_device(), host.ctypes.data, self._nbytes)
       self._device.downloads += 1
       self._dirty = False
-    return self._host
+    return host
 
   def ensure_device(self) -> Any:
     """Ensure a device buffer exists for this array, uploading once if needed."""
@@ -605,6 +699,19 @@ class DeviceBase:
         dev_buf = dev_buf[:nbytes]
       return DeviceArray(arr, self, dev_buf, dirty=entry.dirty, _addr=addr, _nbytes=nbytes, _c_contig=True)
     return DeviceArray(arr, self, None, dirty=False, _addr=addr, _nbytes=nbytes)
+
+  def _promote_dev_only(
+    self, synth_addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype, nbytes: int
+  ) -> DeviceArray:
+    """Promote a zero-host-alloc ``PARAKEET_DEV_ONLY`` output to a lazy ``DeviceArray``."""
+    entry = self._state.cache.pop(synth_addr, None)
+    if entry is not None and entry.nbytes >= nbytes:
+      dev_buf = entry.dev
+      if entry.nbytes > nbytes and hasattr(dev_buf, "ndim"):
+        dev_buf = dev_buf[:nbytes]
+      return DeviceArray._from_device_only(self, dev_buf, shape, strides, dtype, nbytes, dirty=entry.dirty)
+    arr = np.zeros(shape, dtype=dtype)
+    return self.promote(arr)
 
   def _retire(self, entry: _Resident, download: bool) -> None:
     self._state.cache.pop(entry.addr, None)

@@ -482,6 +482,7 @@ typedef struct parakeet_call {
   uint64_t rng_key;
   volatile int64_t rng_counter;
   int64_t dev_live; /* arrays are on the device: flush before the host touches array memory */
+  int64_t dev_out_ok; /* caller will promote PARAKEET_DEV_ONLY outputs directly to DeviceArray */
   int64_t dev_seq;  /* monotonic counter for unique synthetic PARAKEET_DEV_ONLY keys */
   int64_t blas;     /* bit 0: there is one; bit 1: it takes 64-bit integers */
   void* gemm[2];    /* cblas_sgemm, cblas_dgemm */
@@ -559,6 +560,34 @@ PARAKEET_OUTLINE int parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b,
   return 1;
 }
 
+PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
+  if (rt->device && rt->dev_out_ok && count > 0) {
+    if (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    int64_t nbytes = count * itemsize;
+    size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+    if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
+    else { size = (size + 63) / 64 * 64; }
+    parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
+    if (!b) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    /* Non-arena synthetic slot (0xFFFFFF >= PARAKEET_MAX_SLOTS) so CUDA allocates from
+       the device pool and transfers ownership directly to DeviceArray with zero host mmap/munmap. */
+    uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+    uint64_t synth = UINT64_C(0xD000000000000000) | (UINT64_C(0xFFFFFF) << 24) | seq;
+    b->data = (void*)(uintptr_t)synth;
+    b->nbytes = (int64_t)size;
+    b->refcount = 1;
+    b->flags = PARAKEET_DEV_ONLY | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
+    return b;
+  }
+  return parakeet_alloc(rt, count, itemsize, zero);
+}
+
 PARAKEET_OUTLINE void parakeet_ensure_zero(parakeet_buf* b) {
   if (b && (b->flags & PARAKEET_LAZY_ZERO)) {
     if (b->data && !(b->flags & PARAKEET_DEV_ONLY) && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
@@ -609,7 +638,15 @@ PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
 PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io) {
   int k;
   if (!b) b = parakeet_alloc(rt, 0, 1, 0);
-  if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b);
+  if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_DEV_ONLY))) {
+    if (rt->dev_out_ok && !(b->flags & (PARAKEET_EXTERNAL | PARAKEET_STACK_HDR))) {
+      io[0] = 2;
+      io[1] = (int64_t)(intptr_t)b;
+      io[2] = (int64_t)(intptr_t)b->data;
+      return;
+    }
+    parakeet_ensure_host(rt, b);
+  }
   if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b);
   for (k = 0; k < n_ext; k++) {
     if (b == exts[k]) { io[0] = 1; io[1] = k; io[2] = (int64_t)(intptr_t)b->data; return; }

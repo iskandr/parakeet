@@ -337,9 +337,10 @@ class Specialization:
 
   def _arguments(self, leaves, scalar_slots=None):
     dev = self.backend._device
+    host_params = getattr(self.module, "host_param_indices", frozenset())
     ia: list[int] = self.backend.header()
     fa: list[float] = []
-    arrays: list[np.ndarray] = []
+    arrays: list[Any] = []
     input_das: list[DeviceArray | None] = []
     pinned: list[tuple[DeviceArray, bool]] = []
     keep_on_device = False
@@ -363,21 +364,23 @@ class Specialization:
             da = v
             keep_on_device = True
             pinned.append((da, param.writes))
-            arr = da._host
+            arr = da.sync_host() if index in host_params else da
           else:
             arr = v.sync_host()
         else:
           arr = v
-        if param.writes and not arr.flags.writeable:
-          raise ValueError("assignment destination is read-only")
+        if param.writes:
+          writeable = da._writeable if da is not None else arr.flags.writeable
+          if not writeable:
+            raise ValueError("assignment destination is read-only")
         arrays.append(arr)
         input_das.append(da)
         ptr = da._addr if da is not None else arr.ctypes.data
         if stride_axes is not None:
-          if da is not None and getattr(da, "__parakeet_cuda_buffer__", False):
+          if da is not None and (da._host_buf is None or getattr(da, "__parakeet_cuda_buffer__", False)):
             low, high = ptr, ptr + da._nbytes
           else:
-            low, high = _byte_bounds(arr)
+            low, high = _byte_bounds(da._host if da is not None else arr)
           itemsize = elt.itemsize
           ia += [low, high - low, (ptr - low) // itemsize, *arr.shape]
           ia += [arr.strides[ax] // itemsize for ax in stride_axes]
@@ -426,6 +429,7 @@ class Specialization:
       lines.append(f"  ({', '.join(f'lv{k}' for k in range(n_leaves))},) = leaves")
     arr_names: list[str] = []
     da_names: list[str] = []
+    host_params = getattr(self.module, "host_param_indices", frozenset())
     for k, entry in enumerate(self.plan):
       lv = f"lv{k}"
       if entry[0] == "s":
@@ -447,12 +451,16 @@ class Specialization:
         arr_names.append(an)
         da_names.append(dn)
         writes_lit = "True" if param.writes else "False"
+        need_host = k in host_params
         lines.append(f"  if _type({lv}) is _DeviceArray or _isinstance({lv}, _DeviceArray):")
         lines.append(f"    if _dev is not None and {lv}._device is _dev:")
         lines.append(f"      {dn} = {lv}")
         lines.append("      keep_on_device = True")
         lines.append(f"      pinned.append(({lv}, {writes_lit}))")
-        lines.append(f"      {an} = {lv}._host")
+        if need_host:
+          lines.append(f"      {an} = {lv}.sync_host()")
+        else:
+          lines.append(f"      {an} = {lv}")
         lines.append(f"      _ptr = {lv}._addr")
         lines.append(f"      _nb = {lv}._nbytes")
         lines.append("    else:")
@@ -466,7 +474,7 @@ class Specialization:
         lines.append(f"    _ptr = {an}.ctypes.data")
         lines.append(f"    _nb = {an}.nbytes")
         if param.writes:
-          lines.append(f"  if not {an}.flags.writeable:")
+          lines.append(f"  if not ({dn}._writeable if {dn} is not None else {an}.flags.writeable):")
           lines.append("    raise _ValueError('assignment destination is read-only')")
         if stride_axes is None:
           lines.append(f"  ia[{ia_off}] = _ptr")
@@ -479,10 +487,12 @@ class Specialization:
           ia_off += 3 + rank
         else:
           itemsize = elt.itemsize
-          lines.append(f"  if {dn} is not None and getattr({dn}, '__parakeet_cuda_buffer__', False):")
+          lines.append(
+            f"  if {dn} is not None and ({dn}._host_buf is None or getattr({dn}, '__parakeet_cuda_buffer__', False)):"
+          )
           lines.append(f"    _lo = _ptr; _hi = _ptr + {dn}._nbytes")
           lines.append("  else:")
-          lines.append(f"    _lo, _hi = _byte_bounds({an})")
+          lines.append(f"    _lo, _hi = _byte_bounds({dn}._host if {dn} is not None else {an})")
           lines.append(f"  ia[{ia_off}] = _lo")
           lines.append(f"  ia[{ia_off + 1}] = _hi - _lo")
           lines.append(f"  ia[{ia_off + 2}] = (_ptr - _lo) // {itemsize}")
@@ -529,8 +539,11 @@ class Specialization:
       # Inputs already live on the GPU: mark device state live so any CPU
       # fallback syncs dirty external buffers before host reads/writes, and keep
       # small GPU-eligible loops resident instead of bouncing over PCIe.
+      # Bit 1 (2) signals that PARAKEET_DEV_ONLY outputs can be promoted directly
+      # to lazy DeviceArrays without allocating host buffers.
       ia_c[4] = 1
-      ia_c[10] = 1
+      dev_out_ok = 2 if (dev is not None and backend.device_kind == "cuda") else 0
+      ia_c[10] = 1 | dev_out_ok
     io = self._io_type()
     fo = self._fo_type()
     eo = self._eo_type()
@@ -724,34 +737,21 @@ class Specialization:
       shape = tuple(io[pos + 4 : pos + 4 + rank])
       itemsize = elt.itemsize
       strides = tuple(s * itemsize for s in io[pos + 4 + rank : pos + 4 + 2 * rank])
-      addr = data + offset * itemsize
-      readonly = False
-      if kind == 1:
-        keep = arrays[ref]
-        if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
-          if promote_dev is not None and input_das is not None and input_das[ref] is not None:
-            return input_das[ref]
-          return keep
-        if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
-          return input_das[ref].view_meta(addr, shape, strides, elt.dtype)
-        readonly = not keep.flags.writeable
-      else:
-        keep = None
-      mem = _Memory(
-        {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": elt.dtype.str, "version": 3},
-        keep,
-        self.module.decref if kind == 0 else None,
+      return _decode_array_leaf(
+        elt.dtype,
+        elt.dtype.str,
+        itemsize,
+        shape,
+        strides,
+        kind,
         ref,
+        data,
+        offset,
+        arrays,
+        promote_dev,
+        input_das,
+        self.module.decref,
       )
-      arr = np.asarray(mem)
-      if arr.dtype != elt.dtype:
-        arr = arr.view(elt.dtype)
-      if promote_dev is not None:
-        if kind == 1 and input_das is not None and hasattr(input_das[ref], "view"):
-          return input_das[ref].view(arr)
-        pfast = getattr(promote_dev, "_promote_fast", None)
-        return pfast(arr, addr) if pfast is not None else promote_dev.promote(arr)
-      return arr
     if tag == "byte_rows":
       ids, arena, offsets = (
         np.asarray(a) for a in self._decode(spec[1], results, io, fo, arrays, promote_dev, input_das)
@@ -780,16 +780,31 @@ class Specialization:
 def _decode_array_leaf(
   dtype, typestr, itemsize, shape, strides, kind, ref, data, offset, arrays, promote_dev, input_das, decref
 ):
+  if kind == 2:
+    # Zero-host-alloc PARAKEET_DEV_ONLY GPU output: free the 32-byte header immediately
+    # and promote the native GPU buffer directly to a lazy DeviceArray.
+    decref(ref)
+    uaddr = (data & 0xFFFFFFFFFFFFFFFF) + offset * itemsize
+    nbytes = itemsize
+    for d in shape:
+      nbytes *= d
+    if promote_dev is not None:
+      return promote_dev._promote_dev_only(uaddr, shape, strides, dtype, nbytes)
+    return np.empty(shape, dtype=dtype)
   addr = data + offset * itemsize
   readonly = False
   if kind == 1:
-    keep = arrays[ref]
-    if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
-      if promote_dev is not None and input_das is not None and input_das[ref] is not None:
-        return input_das[ref]
-      return keep
-    if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
-      return input_das[ref].view_meta(addr, shape, strides, dtype)
+    in_da = input_das[ref] if input_das is not None else None
+    if in_da is not None:
+      if in_da._addr == addr and in_da._shape == shape and in_da._strides == strides:
+        return in_da if promote_dev is not None else in_da.sync_host()
+      if promote_dev is not None and hasattr(in_da, "view_meta"):
+        return in_da.view_meta(addr, shape, strides, dtype)
+      keep = in_da.sync_host()
+    else:
+      keep = arrays[ref]
+      if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
+        return keep
     readonly = not keep.flags.writeable
     mem = _Memory(
       {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
@@ -1341,20 +1356,31 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         pi = passed_idx[0]
         passed_idx[0] += 1
         is_da = t is not np.ndarray
-        arr = val._host if is_da else val
-        dt = arr.dtype
-        if dt not in sig._DTYPE_TO_ELT:
-          return False
-        flags = arr.flags
-        if not is_da and not flags.aligned:
-          return False
-        if flags.c_contiguous:
-          layout_kind = 0
-        elif flags.f_contiguous:
-          layout_kind = 1
+        if is_da:
+          dt = val._dtype
+          if dt not in sig._DTYPE_TO_ELT:
+            return False
+          if val._c_contig:
+            layout_kind = 0
+          elif val._host.flags.f_contiguous:
+            layout_kind = 1
+          else:
+            return False
+          shape = val._shape
         else:
-          return False
-        shape = arr.shape
+          dt = val.dtype
+          if dt not in sig._DTYPE_TO_ELT:
+            return False
+          flags = val.flags
+          if not flags.aligned:
+            return False
+          if flags.c_contiguous:
+            layout_kind = 0
+          elif flags.f_contiguous:
+            layout_kind = 1
+          else:
+            return False
+          shape = val.shape
         ndim = len(shape)
         unit_dims = None if (1 not in shape) else tuple(d == 1 for d in shape)
         static_dims = tuple((ax, shape[ax]) for ax in range(ndim) if (li, ax) in static)
@@ -1368,8 +1394,6 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         ns[shn] = shape
         body.append(f"  if _type({expr}) is not {tn}: return None")
         if is_da:
-          hvar = fresh("h")
-          body.append(f"  {hvar} = {expr}._host")
           dev_n = fresh("_dv")
           ns[dev_n] = val._device
           exp_on_dev = bool(val.on_device)
@@ -1377,26 +1401,25 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             body.append(f"  if {expr}._device is not {dev_n} or not {expr}.on_device: _same = False")
           else:
             body.append(f"  if {expr}._device is not {dev_n} or {expr}.on_device: _same = False")
-        else:
-          hvar = expr
-        body.append(f"  if {hvar}.dtype != {dtn}: return None")
-        if layout_kind == 0:
-          if is_da:
-            body.append(f"  if not {hvar}.flags.c_contiguous: return None")
+          body.append(f"  if {expr}._dtype != {dtn}: return None")
+          if layout_kind == 0:
+            body.append(f"  if not {expr}._c_contig: return None")
           else:
-            body.append(f"  _fl = {hvar}.flags")
-            body.append("  if not _fl.aligned or not _fl.c_contiguous: return None")
-        else:
-          body.append(f"  _fl = {hvar}.flags")
-          if is_da:
+            body.append(f"  _fl = {expr}._host.flags")
             body.append("  if _fl.c_contiguous or not _fl.f_contiguous: return None")
+          body.append(f"  _cur_sh = {expr}._shape")
+        else:
+          body.append(f"  if {expr}.dtype != {dtn}: return None")
+          if layout_kind == 0:
+            body.append(f"  _fl = {expr}.flags")
+            body.append("  if not _fl.aligned or not _fl.c_contiguous: return None")
           else:
+            body.append(f"  _fl = {expr}.flags")
             body.append("  if not _fl.aligned or _fl.c_contiguous or not _fl.f_contiguous: return None")
             isz = dt.itemsize
-            body.append(f"  for _st in {hvar}.strides:")
+            body.append(f"  for _st in {expr}.strides:")
             body.append(f"    if _st % {isz}: return None")
-        # Fast exact-shape check: skips ndim, unit_dims, static_dims, and dim_guards on steady-state shape!
-        body.append(f"  _cur_sh = {hvar}.shape")
+          body.append(f"  _cur_sh = {expr}.shape")
         body.append(f"  if _cur_sh != {shn}:")
         body.append("    _same = False")
         body.append(f"    if _len(_cur_sh) != {ndim}: return None")
