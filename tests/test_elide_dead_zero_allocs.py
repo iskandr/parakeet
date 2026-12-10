@@ -121,3 +121,55 @@ def test_elide_dead_zero_allocs_mini_nanogpt_parity_and_elision(monkeypatch):
       l_cu, _, _, _ = step_batched_compiled(model, m, v, 1, tokens, targets, causal, cfg.heads)
     assert abs(float(l_cu) - float(l1)) < 1e-4
     assert elided_total[0] >= 6, f"Expected >= 6 elided dead zero allocs on nanoGPT, got {elided_total[0]}"
+
+
+def test_preserves_zero_for_flash_bwd_dq_atomic_output():
+  """``flash_monoid_bwd`` accumulates ``dq`` via atomicAdd across KV tiles even when
+  ``dq_out_accum == 0``, so its zero-init must be preserved while ``dk``/``dv`` may elide."""
+  sc = ir.Scope("fn")
+  m = ir.Var("m", Int64)
+  n = ir.Var("n", Int64)
+  d = ir.Var("d", Int64)
+  dq = ir.Var("dq", BufType(Float32))
+  dk = ir.Var("dk", BufType(Float32))
+  dv = ir.Var("dv", BufType(Float32))
+  a_dq = ir.Alloc(dq, ops.iprod((m, d)), zero=True)
+  a_dk = ir.Alloc(dk, ops.iprod((n, d)), zero=True)
+  a_dv = ir.Alloc(dv, ops.iprod((n, d)), zero=True)
+  mp = ir.MonoidalTilePlan(
+    kind="flash_bwd",
+    elt=Float32,
+    batch_shape=(),
+    batch_index=(),
+    m_dim=m,
+    n_dim=n,
+    k_dim=d,
+    d_dim=d,
+    stages={},
+    out_bufs={"dq": dq, "dk": dk, "dv": dv},
+    aux_exprs={"dq_out_accum": ops.ZERO, "dk_out_accum": ops.ZERO, "dv_out_accum": ops.ZERO},
+  )
+  tile_sc = ir.Scope("tile", sc)
+  tile = ir.IndexTile(
+    shape=(n, d),
+    tile_shape=(ir.Const(32, Int64), ir.Const(64, Int64)),
+    origin=(ir.Var("o0", Int64), ir.Var("o1", Int64)),
+    extent=(ir.Var("e0", Int64), ir.Var("e1", Int64)),
+    stages=[],
+    body=[ir.ReleaseScope(tile_sc)],
+    scope=tile_sc,
+    level="cache",
+    monoidal_tile=mp,
+  )
+  fn = ir.Function(
+    name="f",
+    params=[m, n, d],
+    body=[a_dq, a_dk, a_dv, tile, ir.ReleaseScope(sc)],
+    results=[ir.ArrayResult(dq, ops.ZERO, (m, d), (d, ops.ONE), Float32)],
+    scope=sc,
+  )
+  n_elided = elide_dead_zero_allocs(fn)
+  assert n_elided == 2
+  assert a_dq.zero is True
+  assert a_dk.zero is False
+  assert a_dv.zero is False

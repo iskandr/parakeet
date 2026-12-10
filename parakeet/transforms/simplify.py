@@ -527,9 +527,9 @@ def _is_total_overwrite_tile(t: ir.IndexTile, buf_uid: int, count: Expr, facts) 
       exp_cnt = iprod((*mp.batch_shape, mp.m_dim, mp.d_dim))
     elif k in ("out", "lse", "m", "l", "argmax", "argmin"):
       exp_cnt = iprod((*mp.batch_shape, mp.m_dim))
-    elif k == "dq" and mp.d_dim is not None:
-      exp_cnt = iprod((*mp.batch_shape, mp.m_dim, mp.d_dim))
     elif k in ("dk", "dv") and mp.d_dim is not None:
+      # Note: ``dq`` in flash_monoid_bwd accumulates across KV tiles via atomicAdd
+      # even when ``dq_out_accum == 0``, so its zero-initialization must be preserved.
       exp_cnt = iprod((*mp.batch_shape, mp.n_dim, mp.d_dim))
     else:
       return False
