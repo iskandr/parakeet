@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1539" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.9
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1538" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3425,6 +3436,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1539" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.9
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1538" class="md-nav__link">
@@ -5220,6 +5242,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1539">1.53.9<a class="headerlink" href="#1539" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Generalized data-parallel graph analysis, reduction fusion, scheduling &amp; injective scatter promotion beyond op allowlists (#481, fixes #483, #484):</strong></li>
+<li>Removed hardcoded op-name (<code>"add"</code>, <code>"mul"</code>, <code>"min"</code>, <code>"max"</code>) allowlists from algebraic graph marginal-reduction matching, sibling reduction fusion, small-axis reduction fusion, scheduling, and scatter promotion/bufferization — inferring associativity, commutativity, and identities strictly from general IR analysis (<code>analyze_combiner_ir</code> / <code>analyze_fold_monoid</code>).</li>
+<li>Separated destination injectivity proof from combiner identity elision in scatter promotion so arbitrary user-defined multi-field or order-sensitive folds promote to lock-free maps when destinations are provably disjoint, while preserving exact floating-point IEEE-754 semantics (<code>NaN</code> / signed zero) and captured outer loop indices (<code>#483</code>, <code>#484</code>).</li>
+<li><strong>Refreshed <code>v1.53.9</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.9</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>367.1 ms</code></strong> (<strong>4.26× faster than Faiss</strong> <code>1,564.0 ms</code>, <strong>1.85× faster than JAX blocked GEMM</strong> <code>679.9 ms</code>), A100 <code>causal</code> attention <code>par.*</code> <strong><code>14.969 ms</code></strong> (<strong>1.50× faster than JAX causal SDPA</strong> <code>22.404 ms</code>; CPU32 <code>434.1 ms</code> = <strong>4.66× faster than JAX</strong> <code>2,025.2 ms</code>), A100 <code>Sinkhorn</code> <strong><code>26.640 ms</code></strong> (CPU32 <code>968.9 ms</code> = <strong>23.2× faster than SciPy</strong> <code>22,461.4 ms</code>, faster than Numba <code>1,045.9 ms</code> and JAX <code>1,709.9 ms</code>), and <code>0</code> regressions across all 22 A100 and 21 CPU32 stages.</li>
+</ul>
 <h2 id="1538">1.53.8<a class="headerlink" href="#1538" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Holistic pandas &amp; xarray label alignment, collision-free composite keys, concat &amp; numerical semantics (#447–#461, #490):</strong></li>
