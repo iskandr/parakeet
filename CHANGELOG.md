@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.6
+
+- **Holistic PyTorch numerical semantics & public derivative parity (#426–#433, #435–#441, #488):**
+  - **Public derivative rules & autograd parity:** Preserved exact PyTorch boundary derivatives for `relu` (`0` at `0`), `clamp` (`0` outside bounds, `1` on bounds), `sigmoid`/`silu` overflow-safe backward (finite `0` gradient at `x = -100` instead of `NaN`), and tie-splitting (`0.5 / 0.5`) for binary `torch.maximum`/`torch.minimum`; preserved per-output `requires_grad` across `detach()` in the Torch autograd bridge (`#426`, `#427`, `#432`, `#433`, `#441`).
+  - **Numerical widening & dtype preservation:** Widened accumulation and preserved output dtypes across `layer_norm`, `group_norm`, `rms_norm` (including exact `finfo(dtype).eps` default), `log_softmax`, `softmax` (scalar and empty tensors), and `scaled_dot_product_attention` (float16 overflow-free online softmax + zero-key handling); fixed `int8` truncating division (`-128 // 2`), empty-dim `amax`/`amin`, scalar branches in `torch.where`, and integer inputs to `exp`/`tanh` (`#428`–`#431`, `#435`–`#440`).
+- **Refreshed `v1.53.6` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.6` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `1-NN` (`par.*`) improved to **`358.9 ms`** (2.25× faster than Faiss `806.1 ms`, 2.55× faster than JAX blocked GEMM `916.9 ms`), A100 `Sinkhorn` **`26.50 ms`** (CPU32 `859.8 ms`), A100 `nanoGPT` small TF32 **`2.37 ms`** (**1.70× faster than `torch.compile SDPA`** `4.02 ms`, faster than `JAX jit` `2.55 ms`), `nanoGPT` medium TF32 PTX **`6.32 ms`** (matching `torch.compile` `6.32–6.37 ms` and faster than `JAX jit` `7.36 ms` on the full suite), and `0` regressions across all 22 A100 and 21 CPU32 stages.
+
 ## 1.53.5
 
 - **Float32 underflow soundness in algebraic associativity proofs & NumPy/Torch compatibility fixes (#396–#400, #419, #434):**
