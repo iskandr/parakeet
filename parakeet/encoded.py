@@ -110,6 +110,9 @@ class EncodedArray:
       return None
     return self.domain[self.codes[index]]
 
+  def __parakeet_slice_leading__(self, start: int, stop: int):
+    return self[slice(start, stop)]
+
   def isna(self):
     return np.zeros(self.codes.shape, dtype=np.bool_) if self.valid is None else np.logical_not(self.valid)
 

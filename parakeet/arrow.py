@@ -554,6 +554,11 @@ class MaskedArray:
   def __arrow_c_array__(self, requested_schema=None):
     return to_arrow(self, requested_schema=requested_schema)
 
+  def __parakeet_slice_leading__(self, start: int, stop: int):
+    from .ragged import _slice_leading
+
+    return MaskedArray(_slice_leading(self.data, start, stop), self.valid[start:stop])
+
 
 @dataclass(frozen=True)
 class Table:
@@ -568,6 +573,7 @@ class Table:
   __parakeet_record__ = True
 
   columns: dict[str, Any]
+  nullable_columns: tuple[str, ...] = ()
 
   @property
   def column_names(self) -> tuple[str, ...]:
@@ -594,22 +600,28 @@ class Table:
 
   def filter(self, mask):
     m = mask.data & mask.valid if isinstance(mask, MaskedArray) else mask
-    return Table({k: v[m] for k, v in self.columns.items()})
+    return Table({k: v[m] for k, v in self.columns.items()}, self.nullable_columns)
 
   def take(self, indices):
-    return Table({k: v[indices] for k, v in self.columns.items()})
+    return Table({k: v[indices] for k, v in self.columns.items()}, self.nullable_columns)
 
   def select(self, *names: str):
-    return Table({k: self.columns[k] for k in names})
+    nc = tuple(k for k in names if k in self.nullable_columns)
+    return Table({k: self.columns[k] for k in names}, nc)
 
   def drop(self, *names: str):
-    return Table({k: v for k, v in self.columns.items() if k not in names})
+    nc = tuple(k for k in self.nullable_columns if k not in names)
+    return Table({k: v for k, v in self.columns.items() if k not in names}, nc)
 
   def rename(self, mapping: dict[str, str]):
-    return Table({mapping.get(k, k): v for k, v in self.columns.items()})
+    nc = tuple(mapping.get(k, k) for k in self.nullable_columns)
+    return Table({mapping.get(k, k): v for k, v in self.columns.items()}, nc)
 
   def with_column(self, name: str, col):
-    return Table({**self.columns, name: col})
+    nc = self.nullable_columns
+    if isinstance(col, MaskedArray) and name not in nc:
+      nc = (*nc, name)
+    return Table({**self.columns, name: col}, nc)
 
   def __arrow_c_array__(self, requested_schema=None):
     return to_arrow(self, requested_schema=requested_schema)
@@ -738,20 +750,26 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
     return np.empty(0, dtype=np.int64)
   if fmt in (b"z", b"Z", b"u", b"U"):
     off_dt = np.int64 if fmt in (b"Z", b"U") else np.int32
-    return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt))
+    return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt), fmt.decode("ascii"))
   if fmt in (b"+l", b"+L"):
     if sch.n_children != 1:
       raise ValueError(f"Arrow list schema ({fmt.decode()}) requires 1 child")
     off_dt = np.int64 if fmt == b"+L" else np.int32
-    child_empty = _empty_from_schema(sch.children[0].contents)
-    return RaggedArray(child_empty, np.zeros(1, dtype=off_dt))
+    csch0 = sch.children[0].contents
+    c_null = bool(csch0.flags & 2)
+    afmt = fmt.decode("ascii") + ("?" if c_null else "")
+    child_empty = _empty_from_schema(csch0)
+    return RaggedArray(child_empty, np.zeros(1, dtype=off_dt), afmt)
   if fmt == b"+s":
     cols: dict[str, Any] = {}
+    nullable_cols: list[str] = []
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
       cols[cname] = _empty_from_schema(csch)
-    return Table(cols)
+      if bool(csch.flags & 2):
+        nullable_cols.append(cname)
+    return Table(cols, tuple(nullable_cols))
   raise NotImplementedError(
     f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
     f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
@@ -816,15 +834,16 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     if arr.n_buffers < 3:
       raise ValueError(f"Arrow variable-length array ({fmt.decode()}) requires 3 buffers")
     off_dt = np.dtype(np.int64) if fmt in (b"Z", b"U") else np.dtype(np.int32)
+    afmt = fmt.decode("ascii")
     if length == 0:
-      return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt))
+      return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=off_dt), afmt)
     offs = _zero_copy_1d(arr.buffers[1], length + 1, off_dt, owner, offset_elems=offset)
     base = int(offs[0])
     end = int(offs[-1])
     vals = _zero_copy_1d(arr.buffers[2], end - base, np.dtype(np.uint8), owner, offset_elems=base)
     if base != 0:
       offs = np.ascontiguousarray(offs - off_dt.type(base))
-    rag = RaggedArray(vals, offs)
+    rag = RaggedArray(vals, offs, afmt)
     valid = _extract_validity(arr, owner)
     return MaskedArray(rag, valid) if valid is not None else rag
 
@@ -833,17 +852,20 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     if arr.n_buffers < 2 or arr.n_children != 1 or sch.n_children != 1:
       raise ValueError(f"Arrow list array ({fmt.decode()}) requires 2 buffers and 1 child")
     off_dt = np.dtype(np.int64) if fmt == b"+L" else np.dtype(np.int32)
+    csch0 = sch.children[0].contents
+    c_null = bool(csch0.flags & 2)
+    afmt = fmt.decode("ascii") + ("?" if c_null else "")
     if length == 0:
-      child_empty = _empty_from_schema(sch.children[0].contents)
-      return RaggedArray(child_empty, np.zeros(1, dtype=off_dt))
+      child_empty = _empty_from_schema(csch0)
+      return RaggedArray(child_empty, np.zeros(1, dtype=off_dt), afmt)
     offs = _zero_copy_1d(arr.buffers[1], length + 1, off_dt, owner, offset_elems=offset)
-    child_val = _import_array_node(sch.children[0].contents, arr.children[0].contents, owner)
+    child_val = _import_array_node(csch0, arr.children[0].contents, owner)
     base = int(offs[0])
     end = int(offs[-1])
     if base != 0 or end != len(child_val):
       child_val = child_val[base:end]
       offs = np.ascontiguousarray(offs - off_dt.type(base))
-    rag = RaggedArray(child_val, offs)
+    rag = RaggedArray(child_val, offs, afmt)
     valid = _extract_validity(arr, owner)
     return MaskedArray(rag, valid) if valid is not None else rag
 
@@ -857,15 +879,18 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
         "flatten or fill struct-level nulls first"
       )
     cols: dict[str, Any] = {}
+    nullable_cols: list[str] = []
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
       carr = arr.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
       col = _import_array_node(csch, carr, owner)
       if offset != 0 or len(col) != length:
         col = col[offset : offset + length]
       cols[cname] = col
-    return Table(cols)
+      if bool(csch.flags & 2):
+        nullable_cols.append(cname)
+    return Table(cols, tuple(nullable_cols))
 
   raise NotImplementedError(
     f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
@@ -929,15 +954,25 @@ def _concat_columns(cols: list[Any]) -> Any:
     return MaskedArray(_concat_columns([c.data for c in norm]), np.concatenate([c.valid for c in norm], axis=0))
   if isinstance(first, RaggedArray):
     vals = _concat_columns([c.values for c in cols])
-    off_parts = [np.zeros(1, dtype=np.int64)]
+    all_i32 = all(np.asarray(c.offsets).dtype == np.dtype(np.int32) for c in cols)
+    total_vals = sum(int(np.asarray(c.offsets)[-1]) for c in cols)
+    off_dt = np.int32 if (all_i32 and total_vals <= 2_147_483_647) else np.int64
+    off_parts = [np.zeros(1, dtype=off_dt)]
     acc = 0
     for c in cols:
-      o = np.asarray(c.offsets, dtype=np.int64)
-      off_parts.append(o[1:] + acc)
+      o = np.asarray(c.offsets, dtype=off_dt)
+      off_parts.append(o[1:] + off_dt(acc))
       acc += int(o[-1])
-    return RaggedArray(vals, np.concatenate(off_parts, axis=0))
+    afmt = first.arrow_format
+    if off_dt == np.int64 and afmt:
+      if afmt.startswith("+l"):
+        afmt = "+L" + afmt[2:]
+      elif afmt in ("u", "z"):
+        afmt = afmt.upper()
+    return RaggedArray(vals, np.concatenate(off_parts, axis=0), afmt)
   if isinstance(first, Table):
-    return Table({k: _concat_columns([c.columns[k] for c in cols]) for k in first.columns})
+    nc = tuple(k for k in first.columns if any(k in c.nullable_columns for c in cols))
+    return Table({k: _concat_columns([c.columns[k] for c in cols]) for k in first.columns}, nc)
   return np.concatenate(cols, axis=0)
 
 
@@ -1084,7 +1119,7 @@ def _attach_dictionary(parent, child):
 def _dictionary_format(sch, obj):
   if obj.value_format in ("u", "U", "z", "Z"):
     # Slicing and concatenation may widen the offsets to 64 bits.
-    fmt = obj.value_format.lower() if sch.format == b"z" else obj.value_format.upper()
+    fmt = obj.value_format.lower() if sch.format in (b"z", b"u") else obj.value_format.upper()
     sch.format = fmt.encode("ascii")
 
 
@@ -1108,15 +1143,22 @@ def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False)
     vals = obj.values
     offs = np.asarray(obj.offsets)
     is_i32 = offs.dtype == np.dtype(np.int32)
-    if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
-      fmt = b"z" if is_i32 else b"Z"
+    afmt = obj.arrow_format
+    child_nullable = afmt.endswith("?")
+    base_fmt = afmt[:-1] if child_nullable else afmt
+    force_list = base_fmt in ("+l", "+L")
+    if not force_list and isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
+      if base_fmt in ("u", "U"):
+        fmt = b"u" if is_i32 else b"U"
+      else:
+        fmt = b"z" if is_i32 else b"Z"
       sch.format = fmt
       sch.name = name
       sch.flags = 2 if nullable else 0
       sch.release = _release_exported_schema
       sch.private_data = _alloc_export_token({"keep": [fmt, name]})
       return sch
-    csch = _build_export_schema(vals, name=b"item", nullable=False)
+    csch = _build_export_schema(vals, name=b"item", nullable=child_nullable)
     fmt = b"+l" if is_i32 else b"+L"
     sch_children = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(csch))
     sch.format = fmt
@@ -1131,7 +1173,10 @@ def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False)
   if isinstance(obj, Table):
     names = list(obj.columns.keys())
     n_cols = len(names)
-    cschs = [_build_export_schema(obj.columns[cname], name=cname.encode("utf-8"), nullable=False) for cname in names]
+    nc = obj.nullable_columns
+    cschs = [
+      _build_export_schema(obj.columns[cname], name=cname.encode("utf-8"), nullable=(cname in nc)) for cname in names
+    ]
     sch_children = (ctypes.POINTER(ArrowSchema) * n_cols)(*(ctypes.pointer(c) for c in cschs))
     fmt = b"+s"
     sch.format = fmt
@@ -1196,9 +1241,17 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
     if offs.dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
       offs = offs.astype(np.int64)
     n_seg = max(0, len(offs) - 1)
-    if isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
+    is_i32 = offs.dtype == np.dtype(np.int32)
+    afmt = obj.arrow_format
+    child_nullable = afmt.endswith("?")
+    base_fmt = afmt[:-1] if child_nullable else afmt
+    force_list = base_fmt in ("+l", "+L")
+    if not force_list and isinstance(vals, np.ndarray) and vals.ndim == 1 and vals.dtype == np.dtype(np.uint8):
       vals = np.ascontiguousarray(vals)
-      fmt = b"Z" if offs.dtype == np.dtype(np.int64) else b"z"
+      if base_fmt in ("u", "U"):
+        fmt = b"u" if is_i32 else b"U"
+      else:
+        fmt = b"z" if is_i32 else b"Z"
       sch.format = fmt
       sch.name = name
       sch.flags = 2 if nullable else 0
@@ -1221,8 +1274,8 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
       return sch, arr
 
     # Generic List / LargeList
-    csch, carr = _build_export_pair(vals, name=b"item", nullable=False)
-    fmt = b"+L" if offs.dtype == np.dtype(np.int64) else b"+l"
+    csch, carr = _build_export_pair(vals, name=b"item", nullable=child_nullable)
+    fmt = b"+l" if is_i32 else b"+L"
     sch_children = (ctypes.POINTER(ArrowSchema) * 1)(ctypes.pointer(csch))
     sch.format = fmt
     sch.name = name
@@ -1249,10 +1302,11 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
     names = list(obj.columns.keys())
     n_cols = len(names)
     nrows = len(obj)
+    nc = obj.nullable_columns
     cschs = []
     carrs = []
     for cname in names:
-      cs, ca = _build_export_pair(obj.columns[cname], name=cname.encode("utf-8"), nullable=False)
+      cs, ca = _build_export_pair(obj.columns[cname], name=cname.encode("utf-8"), nullable=(cname in nc))
       cschs.append(cs)
       carrs.append(ca)
     sch_children = (ctypes.POINTER(ArrowSchema) * n_cols)(*(ctypes.pointer(c) for c in cschs))
