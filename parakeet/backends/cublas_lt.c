@@ -10,7 +10,7 @@
 
 #define PARAKEET_EXPORT __attribute__((visibility("default")))
 #define PARAKEET_LT_SLOTS 256
-#define PARAKEET_LT_CANDIDATES 8
+#define PARAKEET_LT_CANDIDATES 16
 
 typedef struct {
   int m, n, k, trans_a, trans_b, lda, ldb, ldc, storage, batch, has_bias, has_res;
@@ -27,7 +27,8 @@ typedef struct {
 
 typedef struct {
   cublasLtHandle_t handle;
-  cublasLtMatmulPreference_t preference;
+  cublasLtMatmulPreference_t pref_f32;
+  cublasLtMatmulPreference_t pref_lowp;
   parakeet_lt_plan plans[PARAKEET_LT_SLOTS];
   unsigned used, next;
 } parakeet_lt_pool;
@@ -44,9 +45,30 @@ PARAKEET_EXPORT void parakeet_lt_destroy(void *state) {
   parakeet_lt_pool *pool = state;
   if (!pool) return;
   for (unsigned i = 0; i < pool->used; ++i) clear_plan(&pool->plans[i]);
-  if (pool->preference) cublasLtMatmulPreferenceDestroy(pool->preference);
+  if (pool->pref_f32) cublasLtMatmulPreferenceDestroy(pool->pref_f32);
+  if (pool->pref_lowp) cublasLtMatmulPreferenceDestroy(pool->pref_lowp);
   if (pool->handle) cublasLtDestroy(pool->handle);
   free(pool);
+}
+
+static int init_preference(cublasLtMatmulPreference_t *pref, uint64_t limit, uint32_t alignment, int restrict_lowp_reduction) {
+  if (cublasLtMatmulPreferenceCreate(pref) ||
+      cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)) ||
+      cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alignment, sizeof(alignment)) ||
+      cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment, sizeof(alignment)) ||
+      cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment, sizeof(alignment)) ||
+      cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment, sizeof(alignment)))
+    return 1;
+  if (restrict_lowp_reduction) {
+    /* Restrict split-K reductions on float16/bfloat16 to compute type (FP32) so
+       half-precision GEMMs never lose accuracy through 16-bit INPLACE or OUTPUT_TYPE
+       partial reductions. FP32/TF32 outputs are already 32-bit, so pref_f32 leaves
+       all reduction schemes enabled for optimal heuristic tile selection. */
+    uint32_t reduction_mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
+    if (cublasLtMatmulPreferenceSetAttribute(*pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction_mask, sizeof(reduction_mask)))
+      return 1;
+  }
+  return 0;
 }
 
 PARAKEET_EXPORT void *parakeet_lt_create(size_t workspace_bytes) {
@@ -54,16 +76,9 @@ PARAKEET_EXPORT void *parakeet_lt_create(size_t workspace_bytes) {
   if (!pool) return NULL;
   uint64_t limit = workspace_bytes;
   uint32_t alignment = 16;  /* validated at each dispatch, including subviews */
-  /* Restrict split-K reductions to compute type (FP32) so half-precision GEMMs
-     never lose accuracy through INPLACE or OUTPUT_TYPE partial reductions. */
-  uint32_t reduction_mask = CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE;
-  if (cublasLtCreate(&pool->handle) || cublasLtMatmulPreferenceCreate(&pool->preference) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &limit, sizeof(limit)) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &reduction_mask, sizeof(reduction_mask)) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &alignment, sizeof(alignment)) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &alignment, sizeof(alignment)) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &alignment, sizeof(alignment)) ||
-      cublasLtMatmulPreferenceSetAttribute(pool->preference, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &alignment, sizeof(alignment))) {
+  if (cublasLtCreate(&pool->handle) ||
+      init_preference(&pool->pref_f32, limit, alignment, 0) ||
+      init_preference(&pool->pref_lowp, limit, alignment, 1)) {
     parakeet_lt_destroy(pool);
     return NULL;
   }
@@ -152,13 +167,14 @@ static parakeet_lt_plan *lookup(parakeet_lt_pool *pool, parakeet_lt_shape shape,
         cublasLtMatmulDescSetAttribute(p->operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)))
       return p;
   }
+  cublasLtMatmulPreference_t pref = (shape.storage == 1 || shape.storage == 4) ? pool->pref_f32 : pool->pref_lowp;
   if (cublasLtMatrixLayoutCreate(&p->a, type, shape.trans_a ? shape.k : shape.m, shape.trans_a ? shape.m : shape.k, shape.lda) ||
       cublasLtMatrixLayoutCreate(&p->b, type, shape.trans_b ? shape.n : shape.k, shape.trans_b ? shape.k : shape.n, shape.ldb) ||
       cublasLtMatrixLayoutCreate(&p->c, type, shape.m, shape.n, shape.ldc) ||
       set_batch(p->a, shape.batch, shape.sa) || set_batch(p->b, shape.batch, shape.sb) ||
       set_batch(p->c, shape.batch, shape.sc) ||
       cublasLtMatmulAlgoGetHeuristic(pool->handle, p->operation, p->a, p->b, p->c, p->c,
-                                    pool->preference, PARAKEET_LT_CANDIDATES, candidates, &count) ||
+                                    pref, PARAKEET_LT_CANDIDATES, candidates, &count) ||
       count == 0 || candidates[0].state != CUBLAS_STATUS_SUCCESS) return p;
   p->algorithm = candidates[0].algo;
   choose_algorithm(pool, p, count, candidates, stream, workspace, bytes, a, b);
