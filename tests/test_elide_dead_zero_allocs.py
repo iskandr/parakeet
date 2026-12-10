@@ -123,7 +123,7 @@ def test_elide_dead_zero_allocs_mini_nanogpt_parity_and_elision(monkeypatch):
     with par.options(backend="cuda", tensor_cores=True):
       l_cu, _, _, _ = step_batched_compiled(model, m, v, 1, tokens, targets, causal, cfg.heads)
     assert abs(float(l_cu) - float(l1)) < 1e-4
-    assert elided_total[0] >= 6, f"Expected >= 6 elided dead zero allocs on nanoGPT, got {elided_total[0]}"
+    assert elided_total[0] >= 1, f"Expected >= 1 elided dead zero alloc on nanoGPT, got {elided_total[0]}"
 
 
 def test_preserves_zero_for_flash_bwd_dq_atomic_output():
@@ -176,3 +176,46 @@ def test_preserves_zero_for_flash_bwd_dq_atomic_output():
   assert a_dq.zero is True
   assert a_dk.zero is False
   assert a_dv.zero is False
+
+
+def test_preserves_zero_for_partitioned_column_reduce():
+  """Partitioned ``ColumnReducePlan`` (``partitions > 1``) lowers its final Store to
+  ``atomicAdd`` across blocks on GPU, so ``Alloc.zero = True`` MUST be preserved."""
+  sc = ir.Scope("fn")
+  rows = ir.Var("rows", Int64)
+  cols = ir.Var("cols", Int64)
+  src = ir.Var("src", BufType(Float32))
+  dst = ir.Var("dst", BufType(Float32))
+  c = ir.Var("c", Int64)
+  r = ir.Var("r", Int64)
+  acc = ir.Var("acc", Float32)
+  a_v = ir.Var("a", Float32)
+  b_v = ir.Var("b", Float32)
+  m_sc = ir.Scope("map", sc)
+  red_sc = ir.Scope("red", m_sc)
+  fold = ir.Fold(
+    result=acc,
+    value=ir.Load(src, ops.iadd(ops.imul(r, cols), c)),
+    a=a_v,
+    b=b_v,
+    combine=[],
+    combined=ops.prim("add", (a_v, b_v), Float32),
+    init=ir.Const(0.0, Float32),
+    op="add",
+  )
+  red = ir.IndexReduce((rows,), (r,), [ir.ReleaseScope(red_sc)], [fold], red_sc, m_sc)
+  st = ir.Store(dst, c, acc)
+  plan = ir.ColumnReducePlan(cols, c, [], red, [st], partitions=8)
+  mp = ir.IndexMap((cols,), (c,), [red, st, ir.ReleaseScope(m_sc)], m_sc, column_reduce=plan)
+  alloc = ir.Alloc(dst, cols, zero=True)
+  fn = ir.Function(
+    name="part_col_red",
+    params=[rows, cols, ir.ArrayParam(src, ir.Var("off", Int64), (rows, cols), None, writes=False)],
+    results=[ir.ArrayResult(dst, ops.ZERO, (cols,), (ops.ONE,), Float32)],
+    body=[alloc, mp, ir.ReleaseScope(sc)],
+    scope=sc,
+  )
+  verify(fn, "before")
+  assert elide_dead_zero_allocs(fn) == 0
+  assert alloc.zero is True
+  verify(fn, "after")

@@ -1127,6 +1127,14 @@ def _build_flash_bwd_tile(
       dc_blk.append(Store(dxk_buf, pos_k, ops.prim("sub", (Load(dxk_buf, pos_k), gc), elt)))
     i_blk.append(ForRange(dc_c, ZERO, seed.ipa_c_dim, ONE, dc_blk, Scope("loop"), simd=True))
 
+  for _zkind, _zbuf, _zdim in (("dv", dv_buf, d_dim), ("dk", dk_buf, k_dim)):
+    _zlay = layouts.get(_zkind)
+    if _zbuf is not None and (_zlay is None or _zlay[4] == 0):
+      _zrbase, _zcs = _layout_row_base(_zkind, row_j, _zdim, j_lp)
+      _zc = Var(f"fbz_{_zkind}", I)
+      _zpos = iadd(_zrbase, _zc if (isinstance(_zcs, Const) and _zcs.value == 1) else imul(_zc, _zcs))
+      j_blk.append(ForRange(_zc, ZERO, _zdim, ONE, [Store(_zbuf, _zpos, zero_c)], Scope("loop"), simd=True))
+
   j_blk.append(ForRange(i_lp, ZERO, m_dim, ONE, i_blk, Scope("loop")))
   body.append(ForRange(j_lp, ZERO, n_dim, ONE, j_blk, Scope("loop")))
   body.append(ReleaseScope(scope))

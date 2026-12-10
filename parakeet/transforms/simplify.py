@@ -483,7 +483,12 @@ def _is_total_overwrite_map(m: IndexMap, buf_uid: int, count: Expr, facts) -> bo
   """True iff ``m`` unconditionally writes every element ``0..count-1`` of ``buf_uid`` without reading it."""
   from ..syntax.ops import iprod
 
-  if m.ordered or not m.shape or _buf_read_in_stmt(m, buf_uid):
+  if (
+    m.ordered
+    or not m.shape
+    or (m.column_reduce is not None and m.column_reduce.partitions > 1)
+    or _buf_read_in_stmt(m, buf_uid)
+  ):
     return False
   if not facts.same_expr(iprod(m.shape), count):
     return False
