@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1537" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.7
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1536" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3403,6 +3414,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1537" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.7
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1536" class="md-nav__link">
@@ -5176,6 +5198,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1537">1.53.7<a class="headerlink" href="#1537" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Arrow logical schema preservation, aliased stream reuse &amp; stateful FASTQ framing (#462–#469, #489):</strong></li>
+<li>Preserved Arrow column logical types (<code>list&lt;uint8&gt;</code>), declared field nullability across zero-null batches, offset widths, row counts on zero-column tables, and dictionary metadata across import, slicing, concatenation, and IPC export (<code>#462</code>, <code>#463</code>, <code>#464</code>, <code>#465</code>, <code>#466</code>).</li>
+<li>Adapted one-shot Arrow <code>RecordBatchReader</code> inputs once per JIT call and reused the adapted value across aliased parameters (<code>#467</code>).</li>
+<li>Made BGZF/FASTQ record framing stateful across arbitrary slab boundaries and normalized <code>CRLF</code>/<code>LF</code> line endings so base counts and quality sums are invariant to slab size and line-ending format (<code>#468</code>, <code>#469</code>).</li>
+<li><strong>Refreshed <code>v1.53.7</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.7</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>1-NN</code> (<code>par.*</code>) improved to <strong><code>350.3 ms</code></strong> (<strong>3.54× faster than Faiss</strong> <code>1,238.7 ms</code>, <strong>2.09× faster than JAX blocked GEMM</strong> <code>731.6 ms</code>), A100 <code>Sinkhorn</code> <strong><code>26.45 ms</code></strong> (CPU32 <code>987.4 ms</code>), A100 <code>causal</code> attention <code>par.*</code> <strong><code>15.07 ms</code></strong> (<strong>1.57× faster than JAX causal SDPA</strong> <code>23.65 ms</code>; CPU32 <code>382.1 ms</code> = <strong>4.59× faster than JAX</strong> <code>1,753.5 ms</code>), and <code>0</code> regressions across all 22 A100 and 21 CPU32 stages.</li>
+</ul>
 <h2 id="1536">1.53.6<a class="headerlink" href="#1536" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Holistic PyTorch numerical semantics &amp; public derivative parity (#426–#433, #435–#441, #488):</strong></li>
