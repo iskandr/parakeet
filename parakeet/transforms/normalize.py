@@ -820,8 +820,78 @@ def _scatter_update_groups(updates: list[ir.ScatterUpdate]) -> list[tuple[ir.Sca
   return groups
 
 
+def _zero_const_for_elt(elt) -> Const:
+  if elt.kind == "b":
+    return Const(False, elt)
+  if elt.kind == "f":
+    return Const(0.0, elt)
+  return Const(0, elt)
+
+
+def _float_bits_equal(a: object, b: object) -> bool:
+  import math
+
+  fa, fb = float(a), float(b)
+  if math.isnan(fa) and math.isnan(fb):
+    return True
+  if math.isnan(fa) or math.isnan(fb):
+    return False
+  if fa != fb:
+    return False
+  return math.copysign(1.0, fa) == math.copysign(1.0, fb)
+
+
+def _zero_is_strict_ieee_left_identity(
+  stmts: list[ir.Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  outs: list[Expr],
+  elts: list,
+) -> bool:
+  """Verify bit-exact IEEE-754 left identity ``combine(0, b) == b`` (preserving ``±inf``,
+  ``NaN``, and signed zero ``-0.0``) for any floating-point field in ``elts``."""
+  if all(elt.kind != "f" for elt in elts):
+    return True
+  from .algebraic_properties import _cast_concrete, _eval_ir_block_concrete
+
+  float_probes = (0.0, -0.0, 1.25, -1.25, float("inf"), float("-inf"), float("nan"))
+  int_probes = (0, 1, -1)
+  bool_probes = (False, True)
+  zero_left = {
+    lv.uid: _cast_concrete(False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0), elt)
+    for lv, elt in zip(left_vars, elts)
+  }
+  # Probe each field over its full boundary set while holding other fields at representative values
+  base_right = [_cast_concrete(True if elt.kind == "b" else (1.25 if elt.kind == "f" else 1), elt) for elt in elts]
+  probe_vectors: list[list] = [list(base_right)]
+  for k, elt in enumerate(elts):
+    pvals = float_probes if elt.kind == "f" else (bool_probes if elt.kind == "b" else int_probes)
+    for pv in pvals:
+      vec = list(base_right)
+      vec[k] = _cast_concrete(pv, elt)
+      probe_vectors.append(vec)
+  try:
+    for rvec in probe_vectors:
+      env = dict(zero_left)
+      for rv, val in zip(right_vars, rvec):
+        env[rv.uid] = val
+      res = _eval_ir_block_concrete(stmts, env, outs, exact_dtype=True)
+      for out_v, in_v, elt in zip(res, rvec, elts):
+        if elt.kind == "f":
+          if not _float_bits_equal(out_v, in_v):
+            return False
+        elif elt.kind == "b":
+          if bool(out_v) is not bool(in_v):
+            return False
+        elif int(out_v) != int(in_v):
+          return False
+  except Exception:  # noqa: BLE001
+    return False
+  return True
+
+
 def _zero_is_left_identity_for_group(group: tuple[ir.ScatterUpdate, ...]) -> bool:
-  """True iff an initial all-zero destination state is a proven left identity for ``group``."""
+  """True iff an initial all-zero destination state is a proven bit-exact left identity for ``group``."""
   if len(group) == 1:
     u = group[0]
     if u.op == "assign":
@@ -832,13 +902,16 @@ def _zero_is_left_identity_for_group(group: tuple[ir.ScatterUpdate, ...]) -> boo
       elt = u.buf.type.elt
       a = Var("id_a", elt)
       b = Var("id_b", elt)
-      laws = analyze_combiner_ir([], [a], [b], [ir.Prim(u.op, (a, b), elt)])
+      out_e = ir.Prim(u.op, (a, b), elt)
+      laws = analyze_combiner_ir([], [a], [b], [out_e])
       if len(laws) != 1 or not laws[0].identity or len(laws[0].identity) != 1:
         return False
       iv = laws[0].identity[0]
       if elt.kind == "b":
         return iv is False
-      return not isinstance(iv, bool) and isinstance(iv, (int, float)) and iv == 0
+      if isinstance(iv, bool) or not isinstance(iv, (int, float)) or iv != 0:
+        return False
+      return _zero_is_strict_ieee_left_identity([], [a], [b], [out_e], [elt])
   u0 = group[0]
   assert u0.fold is not None
   from .algebraic_properties import analyze_combiner_ir
@@ -870,11 +943,37 @@ def _zero_is_left_identity_for_group(group: tuple[ir.ScatterUpdate, ...]) -> boo
       elif isinstance(iv, bool) or not isinstance(iv, (int, float)) or iv != 0:
         return False
       field_id_zero[idx] = True
-  return all(field_id_zero)
+  if not all(field_id_zero):
+    return False
+  elts = [u.buf.type.elt for u in group]
+  return _zero_is_strict_ieee_left_identity(f.combine, left_vars, right_vars, outs, elts)  # type: ignore[arg-type]
 
 
 def _cast_to(expr: Expr, elt) -> Expr:
   return expr if expr.type is elt else ir.Cast(expr, elt)
+
+
+def _fold_captures_any(f: ir.Fold, outer_uids: set[int]) -> bool:
+  """True iff ``f.combine`` or any combined output expression references a var in ``outer_uids``."""
+  bound: set[int] = {
+    f.a.uid,
+    f.b.uid,
+    *(cy.a.uid for cy in f.carries),
+    *(cy.b.uid for cy in f.carries),
+    *(cb.var.uid for cb in f.combine if isinstance(cb, Assign)),
+  }
+  for cb in f.combine:
+    for e in ir.stmt_exprs(cb):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and x.uid in outer_uids and x.uid not in bound:
+          return True
+  for ex in (f.combined, *(cy.combined for cy in f.carries)):
+    if ex is None:
+      continue
+    for x in ir.walk_expr(ex):
+      if isinstance(x, Var) and x.uid in outer_uids and x.uid not in bound:
+        return True
+  return False
 
 
 def _emit_injective_group_stores(
@@ -883,8 +982,16 @@ def _emit_injective_group_stores(
   vals: list[Expr],
   scope: Scope,
   fresh_zero_uids: set[int],
+  extra_subst: dict[int, Expr] | None = None,
 ) -> list[ir.Stmt]:
-  """Emit lock-free statements applying ``group`` to ``dst_pos`` with precomputed ``vals``."""
+  """Emit lock-free statements applying ``group`` to ``dst_pos`` with precomputed ``vals``.
+
+  When destination buffers are fresh zero allocations, no HBM ``Load(dst)`` is ever emitted:
+  - if ``0`` is a strict bit-exact left identity (preserving IEEE ``±inf``, ``NaN``, and ``-0.0``),
+    the combiner itself is elided and ``vals`` are stored directly;
+  - otherwise, ``Const(0, elt)`` is substituted for the old state so the combiner preserves exact
+    IEEE floating-point behavior without loading zeros from memory.
+  """
   cast_vals = [_cast_to(val, u.buf.type.elt) for u, val in zip(group, vals)]
   if all(u.buf.uid in fresh_zero_uids for u in group) and _zero_is_left_identity_for_group(group):
     return [ir.Store(u.buf, dst_pos, val) for u, val in zip(group, cast_vals)]
@@ -893,20 +1000,27 @@ def _emit_injective_group_stores(
     if u.op == "assign":
       return [ir.Store(u.buf, dst_pos, cast_vals[0])]
     elt = u.buf.type.elt
-    return [ir.Store(u.buf, dst_pos, ir.Prim(u.op, (Load(u.buf, dst_pos), cast_vals[0]), elt))]
-  # Coupled custom fold (+ optional fold_carry updates): load old state, run combine body, store updated state
+    old_e: Expr = _zero_const_for_elt(elt) if u.buf.uid in fresh_zero_uids else Load(u.buf, dst_pos)
+    return [ir.Store(u.buf, dst_pos, ir.Prim(u.op, (old_e, cast_vals[0]), elt))]
+  # Coupled custom fold (+ optional fold_carry updates): read old state (or Const(0) if fresh zero),
+  # run combine body (translating any captured outer loop variables via extra_subst), store updated state
   u0 = group[0]
   assert u0.fold is not None
   f = u0.fold
   stmts: list[ir.Stmt] = []
-  old_vars: list[Var] = []
+  old_exprs: list[Expr] = []
   for k, u in enumerate(group):
-    ov = Var(f"sc_old_{k}", u.buf.type.elt)
-    stmts.append(Assign(ov, Load(u.buf, dst_pos)))
-    old_vars.append(ov)
-  subst: dict[int, Expr] = {f.a.uid: old_vars[0], f.b.uid: cast_vals[0]}
+    if u.buf.uid in fresh_zero_uids:
+      old_exprs.append(_zero_const_for_elt(u.buf.type.elt))
+    else:
+      ov = Var(f"sc_old_{k}", u.buf.type.elt)
+      stmts.append(Assign(ov, Load(u.buf, dst_pos)))
+      old_exprs.append(ov)
+  subst: dict[int, Expr] = dict(extra_subst) if extra_subst else {}
+  subst[f.a.uid] = old_exprs[0]
+  subst[f.b.uid] = cast_vals[0]
   for k, cy in enumerate(f.carries, start=1):
-    subst[cy.a.uid] = old_vars[k]
+    subst[cy.a.uid] = old_exprs[k]
     subst[cy.b.uid] = cast_vals[k]
   c_cl = Cloner(subst, home=scope)
   for cb in f.combine:
@@ -1275,6 +1389,9 @@ def promote_bijective_scatter(
         rewritten_vals: list[list[Expr]] = []
         vals_ok = True
         for grp in groups:
+          if grp[0].op == "fold" and grp[0].fold is not None and _fold_captures_any(grp[0].fold, loop_uids):
+            vals_ok = False
+            break
           gvals: list[Expr] = []
           for u in grp:
             nv = _rewrite_flat_loads(u.value, flat_root, src_flat, loop_uids, loc)
@@ -1313,7 +1430,7 @@ def promote_bijective_scatter(
   update_stmts: list[ir.Stmt] = []
   for grp in groups:
     gvals_c = [cl.expr(u.value) for u in grp]
-    update_stmts.extend(_emit_injective_group_stores(grp, tgt_c, gvals_c, sc, fresh_zero_uids))
+    update_stmts.extend(_emit_injective_group_stores(grp, tgt_c, gvals_c, sc, fresh_zero_uids, extra_subst=cl.m))
   if s.where is not None:
     new_body.append(ir.If(cl.expr(s.where), update_stmts, []))
   else:

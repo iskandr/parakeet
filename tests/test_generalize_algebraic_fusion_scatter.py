@@ -159,8 +159,9 @@ def _build_transpose_scatter(op: str, *, fold: ir.Fold | None = None, fresh_zero
 
 def test_injective_transpose_scatter_promotes_for_builtin_max_and_custom_folds():
   """Transpose scatter promotion must fire for built-in add, built-in max, explicit Fold(a+b),
-  and custom associative monoid Fold(a+b+a*b), eliding old loads iff 0 is a proven left identity."""
-  # 1. Built-in add on fresh zero -> elides Load(dst)
+  and custom associative monoid Fold(a+b+a*b), never loading a fresh zero destination while
+  preserving exact IEEE-754 float behavior (#484) and eliding combiners when bit-exact."""
+  # 1. Built-in add on fresh zero -> promotes with zero Load(dst)
   sct_add, _, binfo_add, z_add, dst_add = _build_transpose_scatter("add", fresh_zero=True)
   m_add = promote_bijective_scatter(sct_add, IndexFacts(), binfo_add, z_add)
   assert isinstance(m_add, ir.IndexMap)
@@ -171,9 +172,9 @@ def test_injective_transpose_scatter_promotes_for_builtin_max_and_custom_folds()
     for x in ir.walk_expr(e)
   )
 
-  # 2. Built-in max on fresh zero -> promotes to lock-free IndexMap, MUST keep Load(dst) since 0 != -inf!
-  sct_max, _, binfo_max, z_max, dst_max = _build_transpose_scatter("max", fresh_zero=True)
-  m_max = promote_bijective_scatter(sct_max, IndexFacts(), binfo_max, z_max)
+  # 2. Built-in max on non-fresh dst -> promotes to lock-free IndexMap and MUST keep Load(dst)
+  sct_max, _, binfo_max, _, dst_max = _build_transpose_scatter("max", fresh_zero=False)
+  m_max = promote_bijective_scatter(sct_max, IndexFacts(), binfo_max, set())
   assert isinstance(m_max, ir.IndexMap)
   assert any(
     isinstance(x, ir.Load) and x.buf.uid == dst_max.uid
@@ -181,8 +182,21 @@ def test_injective_transpose_scatter_promotes_for_builtin_max_and_custom_folds()
     for e in ir.stmt_exprs(st)
     for x in ir.walk_expr(e)
   )
+  # Built-in max on fresh zero -> substitutes Const(0.0) without Load(dst), keeping max(0.0, val)
+  sct_max_z, _, binfo_max_z, z_max, dst_max_z = _build_transpose_scatter("max", fresh_zero=True)
+  m_max_z = promote_bijective_scatter(sct_max_z, IndexFacts(), binfo_max_z, z_max)
+  assert isinstance(m_max_z, ir.IndexMap)
+  assert not any(
+    isinstance(x, ir.Load) and x.buf.uid == dst_max_z.uid
+    for st in m_max_z.body
+    for e in ir.stmt_exprs(st)
+    for x in ir.walk_expr(e)
+  )
+  assert any(
+    isinstance(x, ir.Prim) and x.op == "max" for st in m_max_z.body for e in ir.stmt_exprs(st) for x in ir.walk_expr(e)
+  )
 
-  # 3. Explicit op=None Fold(a + b) on fresh zero -> promotes AND elides Load(dst) via law proof!
+  # 3. Explicit op=None Fold(a + b) on fresh zero -> promotes with zero Load(dst)
   dummy_val = ir.Const(0.0, Float32)
   f_add = _make_custom_add_fold(dummy_val, op=None)
   sct_fadd, _, binfo_fa, z_fa, dst_fa = _build_transpose_scatter("fold", fold=f_add, fresh_zero=True)
@@ -195,7 +209,8 @@ def test_injective_transpose_scatter_promotes_for_builtin_max_and_custom_folds()
     for x in ir.walk_expr(e)
   )
 
-  # 4. Custom monoid Fold(a + b + a*b) on fresh zero -> promotes AND elides Load(dst) since 0 is identity!
+  # 4. Float32 custom monoid Fold(a + b + a*b) on fresh zero (#484): promotes with zero Load(dst),
+  #    AND retains combiner over Const(0.0) so 0*inf == NaN and 0.0 + (-0.0) == +0.0 stay bit-exact!
   f_ab = _make_monoid_ab_fold(dummy_val)
   sct_ab, _, binfo_ab, z_ab, dst_ab = _build_transpose_scatter("fold", fold=f_ab, fresh_zero=True)
   m_ab = promote_bijective_scatter(sct_ab, IndexFacts(), binfo_ab, z_ab)
@@ -206,6 +221,93 @@ def test_injective_transpose_scatter_promotes_for_builtin_max_and_custom_folds()
     for e in ir.stmt_exprs(st)
     for x in ir.walk_expr(e)
   )
+  assert any(
+    isinstance(x, ir.Prim) and x.op == "mul" for st in m_ab.body for e in ir.stmt_exprs(st) for x in ir.walk_expr(e)
+  )
+
+
+def test_injective_float32_custom_fold_preserves_ieee_inf_nan_and_signbit_484():
+  """Differential native CPU test for #484: promoted float32 custom fold (a + b) + a * b on
+  fresh zero destination must match unpromoted scatter bit-for-bit on +inf, -inf, -0.0, +0.0,
+  NaN, and finite values."""
+  import ctypes
+
+  from parakeet.backends.c import CModule
+  from parakeet.transforms.lowering import lower
+  from parakeet.transforms.verify import verify
+
+  def _run_ir(inp: np.ndarray, *, promote: bool) -> np.ndarray:
+    sc = ir.Scope("fn")
+    src = ir.Var("src", BufType(Float32))
+    dst = ir.Var("dst", BufType(Float32))
+    i_v = ir.Var("i", Int64)
+    n_v = ir.Var("n", Int64)
+    a, b = ir.Var("a", Float32), ir.Var("b", Float32)
+    comb = ops.prim("add", (ops.prim("add", (a, b), Float32), ops.prim("mul", (a, b), Float32)), Float32)
+    fold = ir.Fold(ir.Var("r", Float32), ir.Load(src, i_v), a, b, [], comb, ir.Const(0.0, Float32), op=None)
+    sct = ir.IndexScatter(
+      (n_v,),
+      (i_v,),
+      [],
+      n_v,
+      i_v,
+      [ir.ScatterUpdate(dst, ir.Load(src, i_v), "fold", fold=fold, associative=True, commutative=True)],
+      ir.Scope("sc", sc),
+      parallel=False,
+    )
+    fn = ir.Function(
+      name="f_484_prom" if promote else "f_484_orig",
+      params=[ir.ArrayParam(src, ir.Var("off", Int64), (n_v,), None, writes=False)],
+      results=[ir.ArrayResult(dst, ops.ZERO, (n_v,), (ops.ONE,), Float32)],
+      body=[ir.Alloc(dst, n_v, zero=True), sct, ir.ReleaseScope(sc)],
+      scope=sc,
+    )
+    verify(fn, "before")
+    if promote:
+      m = promote_bijective_scatter(sct, IndexFacts.from_function(fn), BufferInfo.analyze(fn), {dst.uid})
+      assert isinstance(m, ir.IndexMap)
+      fn.body[1] = m
+      verify(fn, "after")
+    lower(fn)
+    mod = CModule(fn)
+    from parakeet.api import _decode_array_leaf, get_backend
+
+    hdr = get_backend("c").header()
+    ia = (ctypes.c_int64 * mod.n_ia)(*hdr, inp.ctypes.data, inp.nbytes, 0, len(inp))
+    fa = (ctypes.c_double * max(mod.n_fa, 1))(0.0)
+    io = (ctypes.c_int64 * mod.n_io)(0)
+    fo = (ctypes.c_double * max(mod.n_fo, 1))(0.0)
+    err = (ctypes.c_int64 * 8)(0)
+    rc = mod.entry(ia, fa, io, fo, err)
+    assert rc == 0
+    _, _, _, o_pos = mod.results_plan[0]
+    dt = np.dtype(np.float32)
+    return _decode_array_leaf(
+      dt,
+      dt.str,
+      dt.itemsize,
+      (int(io[o_pos + 4]),),
+      (int(io[o_pos + 5]) * dt.itemsize,),
+      int(io[o_pos]),
+      int(io[o_pos + 1]),
+      int(io[o_pos + 2]),
+      int(io[o_pos + 3]),
+      [inp],
+      None,
+      None,
+      mod.decref,
+    )
+
+  inp = np.array([np.inf, -np.inf, -0.0, 0.0, np.nan, 1.25], dtype=np.float32)
+  out_orig = _run_ir(inp, promote=False)
+  out_prom = _run_ir(inp, promote=True)
+  assert np.isnan(out_orig[0]) and np.isnan(out_prom[0])
+  assert np.isnan(out_orig[1]) and np.isnan(out_prom[1])
+  assert out_orig[2] == 0.0 and out_prom[2] == 0.0
+  assert bool(np.signbit(out_orig[2])) is bool(np.signbit(out_prom[2]))
+  assert bool(np.signbit(out_orig[3])) is bool(np.signbit(out_prom[3]))
+  assert np.isnan(out_orig[4]) and np.isnan(out_prom[4])
+  assert out_orig[5] == np.float32(1.25) and out_prom[5] == np.float32(1.25)
 
 
 def test_injective_hole_leaving_two_field_order_sensitive_scatter_and_colliding_control():
