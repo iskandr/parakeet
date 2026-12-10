@@ -342,7 +342,7 @@ def _analyze_fold_law(fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] =
 
 
 def _is_comm_assoc_fold(fold: ir.Fold, law: CoupledGroupLaw | None) -> bool:
-  return fold.op is not None and law is not None and law.associative and law.commutative
+  return law is not None and law.associative and law.commutative
 
 
 def _folds_match_for_marginal(fold_1: ir.Fold, fold_2: ir.Fold) -> bool:
@@ -548,8 +548,8 @@ def _lift_top_stmt(
   ) -> None:
     if has_where or len(elim_src) != 1 or not _is_comm_assoc_fold(f, law):
       return
-    assert law is not None and f.op is not None
-    op_label = law.canonical_op or f.op
+    assert law is not None
+    op_label = law.canonical_op or f.op or "custom"
     src_id, src_axes = elim_src[0]
     if src_id in marginal_of:
       root_id, root_op, root_elim, root_fold = marginal_of[src_id]

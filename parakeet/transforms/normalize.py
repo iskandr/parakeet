@@ -794,29 +794,361 @@ def _rewrite_flat_loads(e: Expr, flat_root: Expr, src_flat: Expr, loop_uids: set
   return None
 
 
+def _scatter_update_groups(updates: list[ir.ScatterUpdate]) -> list[tuple[ir.ScatterUpdate, ...]] | None:
+  """Group scatter updates into independent scalar updates or coupled ``(fold, *fold_carry)`` tuples."""
+  groups: list[tuple[ir.ScatterUpdate, ...]] = []
+  i = 0
+  n = len(updates)
+  while i < n:
+    u = updates[i]
+    if u.op == "fold":
+      if u.fold is None:
+        return None
+      n_carries = len(u.fold.carries)
+      if i + 1 + n_carries > n:
+        return None
+      carries = tuple(updates[i + 1 : i + 1 + n_carries])
+      if any(c.op != "fold_carry" for c in carries):
+        return None
+      groups.append((u, *carries))
+      i += 1 + n_carries
+    elif u.op == "fold_carry":
+      return None
+    else:
+      groups.append((u,))
+      i += 1
+  return groups
+
+
+def _zero_const_for_elt(elt) -> Const:
+  if elt.kind == "b":
+    return Const(False, elt)
+  if elt.kind == "f":
+    return Const(0.0, elt)
+  return Const(0, elt)
+
+
+def _float_bits_equal(a: object, b: object) -> bool:
+  import math
+
+  fa, fb = float(a), float(b)
+  if math.isnan(fa) and math.isnan(fb):
+    return True
+  if math.isnan(fa) or math.isnan(fb):
+    return False
+  if fa != fb:
+    return False
+  return math.copysign(1.0, fa) == math.copysign(1.0, fb)
+
+
+def _zero_is_strict_ieee_left_identity(
+  stmts: list[ir.Stmt],
+  left_vars: list[Var],
+  right_vars: list[Var],
+  outs: list[Expr],
+  elts: list,
+) -> bool:
+  """Verify bit-exact IEEE-754 left identity ``combine(0, b) == b`` (preserving ``±inf``,
+  ``NaN``, and signed zero ``-0.0``) for any floating-point field in ``elts``."""
+  if all(elt.kind != "f" for elt in elts):
+    return True
+  from .algebraic_properties import _cast_concrete, _eval_ir_block_concrete
+
+  float_probes = (0.0, -0.0, 1.25, -1.25, float("inf"), float("-inf"), float("nan"))
+  int_probes = (0, 1, -1)
+  bool_probes = (False, True)
+  zero_left = {
+    lv.uid: _cast_concrete(False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0), elt)
+    for lv, elt in zip(left_vars, elts)
+  }
+  # Probe each field over its full boundary set while holding other fields at representative values
+  base_right = [_cast_concrete(True if elt.kind == "b" else (1.25 if elt.kind == "f" else 1), elt) for elt in elts]
+  probe_vectors: list[list] = [list(base_right)]
+  for k, elt in enumerate(elts):
+    pvals = float_probes if elt.kind == "f" else (bool_probes if elt.kind == "b" else int_probes)
+    for pv in pvals:
+      vec = list(base_right)
+      vec[k] = _cast_concrete(pv, elt)
+      probe_vectors.append(vec)
+  try:
+    for rvec in probe_vectors:
+      env = dict(zero_left)
+      for rv, val in zip(right_vars, rvec):
+        env[rv.uid] = val
+      res = _eval_ir_block_concrete(stmts, env, outs, exact_dtype=True)
+      for out_v, in_v, elt in zip(res, rvec, elts):
+        if elt.kind == "f":
+          if not _float_bits_equal(out_v, in_v):
+            return False
+        elif elt.kind == "b":
+          if bool(out_v) is not bool(in_v):
+            return False
+        elif int(out_v) != int(in_v):
+          return False
+  except Exception:  # noqa: BLE001
+    return False
+  return True
+
+
+def _zero_is_left_identity_for_group(group: tuple[ir.ScatterUpdate, ...]) -> bool:
+  """True iff an initial all-zero destination state is a proven bit-exact left identity for ``group``."""
+  if len(group) == 1:
+    u = group[0]
+    if u.op == "assign":
+      return True
+    if u.op != "fold":
+      from .algebraic_properties import analyze_combiner_ir
+
+      elt = u.buf.type.elt
+      a = Var("id_a", elt)
+      b = Var("id_b", elt)
+      out_e = ir.Prim(u.op, (a, b), elt)
+      laws = analyze_combiner_ir([], [a], [b], [out_e])
+      if len(laws) != 1 or not laws[0].identity or len(laws[0].identity) != 1:
+        return False
+      iv = laws[0].identity[0]
+      if elt.kind == "b":
+        return iv is False
+      if isinstance(iv, bool) or not isinstance(iv, (int, float)) or iv != 0:
+        return False
+      return _zero_is_strict_ieee_left_identity([], [a], [b], [out_e], [elt])
+  u0 = group[0]
+  assert u0.fold is not None
+  from .algebraic_properties import analyze_combiner_ir
+
+  f = u0.fold
+  left_vars = [f.a, *(c.a for c in f.carries)]
+  right_vars = [f.b, *(c.b for c in f.carries)]
+  outs = [f.combined, *(c.combined for c in f.carries)]
+  if any(o is None for o in outs):
+    return False
+  laws = analyze_combiner_ir(f.combine, left_vars, right_vars, outs)  # type: ignore[arg-type]
+  if not laws:
+    return False
+  # Map each field index to its proven identity across all coupled groups
+  n_fields = len(left_vars)
+  field_id_zero = [False] * n_fields
+  path_to_idx = {v.name: k for k, v in enumerate(left_vars)}
+  for law in laws:
+    if law.identity is None or len(law.identity) != len(law.leaf_paths):
+      return False
+    for path, iv in zip(law.leaf_paths, law.identity):
+      idx = path_to_idx.get(path)
+      if idx is None:
+        return False
+      elt = group[idx].buf.type.elt
+      if elt.kind == "b":
+        if iv is not False:
+          return False
+      elif isinstance(iv, bool) or not isinstance(iv, (int, float)) or iv != 0:
+        return False
+      field_id_zero[idx] = True
+  if not all(field_id_zero):
+    return False
+  elts = [u.buf.type.elt for u in group]
+  return _zero_is_strict_ieee_left_identity(f.combine, left_vars, right_vars, outs, elts)  # type: ignore[arg-type]
+
+
+def _cast_to(expr: Expr, elt) -> Expr:
+  return expr if expr.type is elt else ir.Cast(expr, elt)
+
+
+def _fold_captures_any(f: ir.Fold, outer_uids: set[int]) -> bool:
+  """True iff ``f.combine`` or any combined output expression references a var in ``outer_uids``."""
+  bound: set[int] = {
+    f.a.uid,
+    f.b.uid,
+    *(cy.a.uid for cy in f.carries),
+    *(cy.b.uid for cy in f.carries),
+    *(cb.var.uid for cb in f.combine if isinstance(cb, Assign)),
+  }
+  for cb in f.combine:
+    for e in ir.stmt_exprs(cb):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and x.uid in outer_uids and x.uid not in bound:
+          return True
+  for ex in (f.combined, *(cy.combined for cy in f.carries)):
+    if ex is None:
+      continue
+    for x in ir.walk_expr(ex):
+      if isinstance(x, Var) and x.uid in outer_uids and x.uid not in bound:
+        return True
+  return False
+
+
+def _emit_injective_group_stores(
+  group: tuple[ir.ScatterUpdate, ...],
+  dst_pos: Expr,
+  vals: list[Expr],
+  scope: Scope,
+  fresh_zero_uids: set[int],
+  extra_subst: dict[int, Expr] | None = None,
+) -> list[ir.Stmt]:
+  """Emit lock-free statements applying ``group`` to ``dst_pos`` with precomputed ``vals``.
+
+  When destination buffers are fresh zero allocations, no HBM ``Load(dst)`` is ever emitted:
+  - if ``0`` is a strict bit-exact left identity (preserving IEEE ``±inf``, ``NaN``, and ``-0.0``),
+    the combiner itself is elided and ``vals`` are stored directly;
+  - otherwise, ``Const(0, elt)`` is substituted for the old state so the combiner preserves exact
+    IEEE floating-point behavior without loading zeros from memory.
+  """
+  cast_vals = [_cast_to(val, u.buf.type.elt) for u, val in zip(group, vals)]
+  if all(u.buf.uid in fresh_zero_uids for u in group) and _zero_is_left_identity_for_group(group):
+    return [ir.Store(u.buf, dst_pos, val) for u, val in zip(group, cast_vals)]
+  if len(group) == 1 and group[0].op != "fold":
+    u = group[0]
+    if u.op == "assign":
+      return [ir.Store(u.buf, dst_pos, cast_vals[0])]
+    elt = u.buf.type.elt
+    old_e: Expr = _zero_const_for_elt(elt) if u.buf.uid in fresh_zero_uids else Load(u.buf, dst_pos)
+    return [ir.Store(u.buf, dst_pos, ir.Prim(u.op, (old_e, cast_vals[0]), elt))]
+  # Coupled custom fold (+ optional fold_carry updates): read old state (or Const(0) if fresh zero),
+  # run combine body (translating any captured outer loop variables via extra_subst), store updated state
+  u0 = group[0]
+  assert u0.fold is not None
+  f = u0.fold
+  stmts: list[ir.Stmt] = []
+  old_exprs: list[Expr] = []
+  for k, u in enumerate(group):
+    if u.buf.uid in fresh_zero_uids:
+      old_exprs.append(_zero_const_for_elt(u.buf.type.elt))
+    else:
+      ov = Var(f"sc_old_{k}", u.buf.type.elt)
+      stmts.append(Assign(ov, Load(u.buf, dst_pos)))
+      old_exprs.append(ov)
+  subst: dict[int, Expr] = dict(extra_subst) if extra_subst else {}
+  subst[f.a.uid] = old_exprs[0]
+  subst[f.b.uid] = cast_vals[0]
+  for k, cy in enumerate(f.carries, start=1):
+    subst[cy.a.uid] = old_exprs[k]
+    subst[cy.b.uid] = cast_vals[k]
+  c_cl = Cloner(subst, home=scope)
+  for cb in f.combine:
+    if isinstance(cb, Assign):
+      c_cl.var(cb.var)
+    stmts.append(c_cl.stmt(cb))
+  assert f.combined is not None
+  new_vals: list[Expr] = [_cast_to(c_cl.expr(f.combined), group[0].buf.type.elt)]
+  for k, cy in enumerate(f.carries, start=1):
+    assert cy.combined is not None
+    new_vals.append(_cast_to(c_cl.expr(cy.combined), group[k].buf.type.elt))
+  for u, nv in zip(group, new_vals):
+    stmts.append(ir.Store(u.buf, dst_pos, nv))
+  return stmts
+
+
+def _prove_direct_injective_affine(
+  s: IndexScatter,
+  tvars: dict[int, tuple[Var, Expr]],
+  loc: IndexFacts,
+) -> bool:
+  """True iff ``tvars`` maps ``s.index`` strictly injectively via positive non-overlapping
+  mixed-radix strides (including permutations and hole-leaving strided targets)."""
+  idx_uids = {v.uid for v in s.index}
+  if set(tvars.keys()) != idx_uids:
+    return False
+  axes = [(v, d, tvars[v.uid][1]) for v, d in zip(s.index, s.shape)]
+  # Case A: symbolic or constant tight mixed-radix permutation (stride 1, dim_0, dim_0*dim_1, ...)
+  pool = list(axes)
+  exp_s: Expr = ONE
+  while pool:
+    pick = next((ri for ri, (_, _, st_e) in enumerate(pool) if loc.same_expr(st_e, exp_s)), -1)
+    if pick < 0:
+      break
+    _, d_k, _ = pool.pop(pick)
+    exp_s = d_k if exp_s is ONE else imul(exp_s, d_k)
+  if not pool:
+    return True
+  # Case B: general hole-leaving strided affine map: sort by stride lower bound and verify
+  # stride_0 >= 1 and stride_k >= stride_{k-1} * dim_{k-1} for every consecutive axis.
+  resolved: list[tuple[int, int, int]] = []  # (st_lo, st_hi, dim_hi)
+  for _, d_e, st_e in axes:
+    st_info = loc.dim_info(st_e)[0]
+    d_info = loc.dim_info(d_e)[0]
+    if st_info.lo < 1:
+      return False
+    if len(axes) == 1:
+      return True
+    if st_info.hi is None or d_info.hi is None:
+      return False
+    resolved.append((st_info.lo, st_info.hi, d_info.hi))
+  resolved.sort(key=lambda item: item[0])
+  for k in range(1, len(resolved)):
+    prev_st_hi, prev_dim_hi = resolved[k - 1][1], resolved[k - 1][2]
+    cur_st_lo = resolved[k][0]
+    if prev_dim_hi < 1 or cur_st_lo < prev_st_hi * prev_dim_hi:
+      return False
+  return True
+
+
 def promote_bijective_scatter(
   s: IndexScatter,
   facts: IndexFacts,
   binfo: BufferInfo | None,
   zero_alloc_uids: set[int],
 ) -> IndexMap | None:
-  """Promote a strictly injective mixed-radix ``divmod`` ``IndexScatter(..., op="add")``
-  to a lock-free ``IndexMap`` (and to a coalesced N-D ``IndexMap`` with zero ``floordiv``s
-  when ``prod(shape) == dest_size``).
+  """Promote any strictly injective ``IndexScatter`` to a lock-free ``IndexMap``
+  (and to a coalesced N-D ``IndexMap`` with zero ``floordiv``s when bijective over
+  ``dest_size``).
 
-  Eliminates atomic scatter-add overhead for reshape/transpose adjoints (e.g. ``dO``
-  ``(B*T, C) -> (B, H, T, D)``) and exposes the resulting pure ``IndexMap`` to downstream
-  vertical fusion and monoidal backward staging."""
-  if s.where is not None or s.scope.owned or len(s.updates) != 1 or not s.shape:
+  Destination injectivity is proved independently of the update payload: once every
+  iteration is guaranteed to target a distinct destination index, ANY update — built-in
+  operators, ``assign``, or arbitrary multi-field order-sensitive custom folds — runs
+  lock-free without synchronization. Old-value loads are elided only when the destination
+  is a fresh zero allocation and ``0`` is a proven left identity of the update."""
+  if s.scope.owned or not s.updates or not s.shape:
     return None
-  u = s.updates[0]
-  if u.op != "add" or u.fold is not None or not is_pure_expr(u.value):
+  groups = _scatter_update_groups(s.updates)
+  if groups is None:
     return None
-  dst = u.buf
-  if any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(u.value)):
+  dst_uids: set[int] = set()
+  for u in s.updates:
+    if u.buf.uid in dst_uids:
+      return None
+    dst_uids.add(u.buf.uid)
+    if not is_pure_expr(u.value):
+      return None
+    if u.op == "fold":
+      assert u.fold is not None
+      if u.fold.combined is None or not is_pure_expr(u.fold.combined):
+        return None
+      if any(cy.combined is None or not is_pure_expr(cy.combined) for cy in u.fold.carries):
+        return None
+      for cb in u.fold.combine:
+        if isinstance(cb, (ir.Comment, ir.ReleaseScope)):
+          continue
+        if not (isinstance(cb, Assign) and not isinstance(cb.var.type, ir.BufType) and is_pure_expr(cb.value)):
+          return None
+        if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(cb.value)):
+          return None
+      for ex_f in (u.fold.combined, *(cy.combined for cy in u.fold.carries)):
+        if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(ex_f)):
+          return None
+  for u in s.updates:
+    if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(u.value)):
+      return None
+  if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(s.target)):
     return None
-  if any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(s.target)):
+  if s.where is not None and (
+    not is_pure_expr(s.where) or any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(s.where))
+  ):
     return None
+  if binfo is not None:
+    # Ensure distinct update destination buffers cannot alias each other or any read buffer
+    read_uids = {
+      x.buf.uid
+      for ex in (s.target, *(u.value for u in s.updates), *((s.where,) if s.where is not None else ()))
+      for x in ir.walk_expr(ex)
+      if isinstance(x, Load)
+    }
+    if read_uids and binfo.may_alias(read_uids, dst_uids):
+      return None
+    if len(dst_uids) > 1:
+      dst_list = list(dst_uids)
+      for di in range(len(dst_list)):
+        for dj in range(di + 1, len(dst_list)):
+          if binfo.may_alias({dst_list[di]}, {dst_list[dj]}):
+            return None
 
   loc = facts.fork()
   loop_uids: set[int] = {v.uid for v in s.index}
@@ -828,7 +1160,7 @@ def promote_bijective_scatter(
       continue
     if not isinstance(st, Assign) or isinstance(st.var.type, ir.BufType) or st.var.uid in loop_uids:
       return None
-    if not is_pure_expr(st.value) or any(isinstance(x, Load) and x.buf.uid == dst.uid for x in ir.walk_expr(st.value)):
+    if not is_pure_expr(st.value) or any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(st.value)):
       return None
     body_assigns.append(st)
     loop_uids.add(st.var.uid)
@@ -855,10 +1187,7 @@ def promote_bijective_scatter(
             break
     loc.record_stmt(st)
 
-  if not div_info or not rem_info:
-    return None
-
-  # Parse s.target into additive linear terms over loop-defined divmod vars
+  # Parse s.target into additive linear terms over loop-defined vars (direct indices or divmod vars)
   add_terms: list[Expr] = []
   tstack: list[Expr] = [s.target]
   while tstack:
@@ -897,63 +1226,128 @@ def promote_bijective_scatter(
       return None
     tvars[v_m.uid] = (v_m, st_m)
 
-  if len(tvars) < 2:
+  if not tvars:
     return None
 
-  # Identify the unique top quotient var and verify tvars is a complete Euclidean divmod chain from flat_root
-  top_cands = [u_id for u_id in tvars if u_id in div_info and u_id not in rem_info]
-  if len(top_cands) != 1:
-    return None
-  q_top_uid = top_cands[0]
-  if any(u_id != q_top_uid and u_id not in rem_info for u_id in tvars):
-    return None
-
-  flat_root = _row_major_index(s.index, s.shape)
-  chain: list[tuple[int, Expr]] = []  # outermost -> innermost: (rem_uid, divisor)
-  seen_q: set[int] = set()
-  cur_q = q_top_uid
-  reached_root = False
-  while cur_q not in seen_q:
-    seen_q.add(cur_q)
-    parent_x, d_k = div_info[cur_q]
-    rem_match = [u_id for u_id in tvars if u_id in rem_info and rem_info[u_id][2].uid == cur_q]
-    if len(rem_match) != 1:
-      return None
-    chain.append((rem_match[0], d_k))
-    if loc.same_expr(parent_x, flat_root):
-      reached_root = True
-      break
-    if isinstance(parent_x, Var) and parent_x.uid in div_info:
-      cur_q = parent_x.uid
-    else:
-      return None
-  if not reached_root or len(chain) + 1 != len(tvars):
-    return None
-
-  # Verify target strides form a strictly injective mixed-radix permutation of (q_top, rem_1, ..., rem_m)
-  rem_pool: list[tuple[int, Expr, Expr]] = [(r_uid, d_k, tvars[r_uid][1]) for r_uid, d_k in chain]
-  peeled: list[tuple[int, Expr]] = []  # innermost -> outermost
-  exp_s: Expr = ONE
-  while rem_pool:
-    pick = next((ri for ri, (_, _, st_e) in enumerate(rem_pool) if loc.same_expr(st_e, exp_s)), -1)
-    if pick < 0:
-      return None
-    r_uid, d_k, _ = rem_pool.pop(pick)
-    peeled.append((r_uid, d_k))
-    exp_s = d_k if exp_s is ONE else imul(exp_s, d_k)
-  if not loc.same_expr(tvars[q_top_uid][1], exp_s):
-    return None
-
-  fresh_zero = (
-    binfo is not None
-    and dst.uid in binfo.local_allocs
-    and dst.uid in zero_alloc_uids
-    and binfo.store_counts.get(dst.uid, 0) == 1
+  fresh_zero_uids: set[int] = (
+    {
+      u.buf.uid
+      for u in s.updates
+      if u.buf.uid in binfo.local_allocs and u.buf.uid in zero_alloc_uids and binfo.store_counts.get(u.buf.uid, 0) == 1
+    }
+    if binfo is not None
+    else set()
   )
-  elt = dst.type.elt
 
-  # Level 2: When prod(shape) == dest_size and offset == 0, invert to a coalesced N-D IndexMap (zero floordivs!)
-  if not offset_terms and loc.same_expr(iprod(s.shape), s.dest_size):
+  # Proof 1: Complete Euclidean divmod chain from flat_root (supports Level 2 coalesced N-D inversion)
+  is_divmod_injective = False
+  q_top_uid = -1
+  chain: list[tuple[int, Expr]] = []
+  peeled: list[tuple[int, Expr]] = []
+  exp_s: Expr = ONE
+  flat_root = _row_major_index(s.index, s.shape)
+
+  if div_info and rem_info and len(tvars) >= 2:
+    top_cands = [u_id for u_id in tvars if u_id in div_info and u_id not in rem_info]
+    if len(top_cands) == 1 and all(u_id == top_cands[0] or u_id in rem_info for u_id in tvars):
+      q_top_uid = top_cands[0]
+      seen_q: set[int] = set()
+      cur_q = q_top_uid
+      reached_root = False
+      while cur_q not in seen_q:
+        seen_q.add(cur_q)
+        parent_x, d_k = div_info[cur_q]
+        rem_match = [u_id for u_id in tvars if u_id in rem_info and rem_info[u_id][2].uid == cur_q]
+        if len(rem_match) != 1:
+          break
+        chain.append((rem_match[0], d_k))
+        if loc.same_expr(parent_x, flat_root):
+          reached_root = True
+          break
+        if isinstance(parent_x, Var) and parent_x.uid in div_info:
+          cur_q = parent_x.uid
+        else:
+          break
+      if reached_root and len(chain) + 1 == len(tvars):
+        # Compute d_top = prod(s.shape) / prod(chain divisors) so q_top can appear at ANY
+        # position in the target permutation (including 2-D transposes ``r * M + q``!).
+        shape_factors: list[Expr] = []
+        for dim_e in s.shape:
+          shape_factors.extend(_mul_factors(dim_e))
+        rem_shape_factors = list(shape_factors)
+        q_dim_ok = True
+        for _, d_k in chain:
+          for sub_d in _mul_factors(d_k):
+            hit = next((fi for fi, f_e in enumerate(rem_shape_factors) if loc.same_expr(f_e, sub_d)), -1)
+            if hit < 0:
+              q_dim_ok = False
+              break
+            rem_shape_factors.pop(hit)
+          if not q_dim_ok:
+            break
+        q_top_dim: Expr | None = None
+        if q_dim_ok and rem_shape_factors:
+          q_top_dim = rem_shape_factors[0]
+          for rf in rem_shape_factors[1:]:
+            q_top_dim = imul(q_top_dim, rf)
+        elif q_dim_ok and not rem_shape_factors:
+          q_top_dim = ONE
+        else:
+          # Fallback when prod(s.shape) and chain divisors are integer constants (e.g. 96 / 12 = 8)
+          p_info = loc.dim_info(iprod(s.shape))[0]
+          c_prod = 1
+          c_ok = p_info.exact is not None
+          for _, d_k in chain:
+            dk_info = loc.dim_info(d_k)[0]
+            if dk_info.exact is None or dk_info.exact <= 0:
+              c_ok = False
+              break
+            c_prod *= dk_info.exact
+          if c_ok and p_info.exact is not None and p_info.exact % c_prod == 0:
+            q_top_dim = Const(p_info.exact // c_prod, ops.I)
+
+        # Try peeling all axes (including q_top if its extent is known) from innermost stride=1 outward
+        all_pool: list[tuple[int, Expr | None, Expr]] = [(r_uid, d_k, tvars[r_uid][1]) for r_uid, d_k in chain]
+        all_pool.append((q_top_uid, q_top_dim, tvars[q_top_uid][1]))
+        peeled_all: list[tuple[int, Expr | None]] = []
+        ok_stride = True
+        cur_stride: Expr = ONE
+        while len(all_pool) > 1:
+          pick = next(
+            (ri for ri, (_, d_k, st_e) in enumerate(all_pool) if d_k is not None and loc.same_expr(st_e, cur_stride)),
+            -1,
+          )
+          if pick < 0:
+            ok_stride = False
+            break
+          u_id, d_k, _ = all_pool.pop(pick)
+          assert d_k is not None
+          peeled_all.append((u_id, d_k))
+          cur_stride = d_k if cur_stride is ONE else imul(cur_stride, d_k)
+        if ok_stride and len(all_pool) == 1 and loc.same_expr(all_pool[0][2], cur_stride):
+          outer_uid, outer_dim, _ = all_pool[0]
+          peeled = [(u_id, d_k) for u_id, d_k in peeled_all if d_k is not None]
+          q_top_uid = outer_uid
+          exp_s = cur_stride
+          is_divmod_injective = True
+          # Keep chain_orig intact for src_flat reconstruction below!
+          chain_orig_q = top_cands[0]
+          chain_orig_q_dim = q_top_dim
+        else:
+          chain_orig_q = top_cands[0]
+          chain_orig_q_dim = q_top_dim
+  else:
+    chain_orig_q = -1
+    chain_orig_q_dim = None
+
+  # Proof 2: Direct affine / strided coordinate map over s.index (permutations & hole-leaving scatters)
+  is_direct_injective = False if is_divmod_injective else _prove_direct_injective_affine(s, tvars, loc)
+  if not is_divmod_injective and not is_direct_injective:
+    return None
+
+  # Level 2: When divmod-bijective with prod(shape) == dest_size, offset == 0, and no where mask,
+  # invert to a coalesced N-D IndexMap with zero floordivs!
+  if is_divmod_injective and s.where is None and not offset_terms and loc.same_expr(iprod(s.shape), s.dest_size):
     dest_factors = _mul_factors(s.dest_size)
     rem_factors = list(dest_factors)
     factor_ok = True
@@ -966,35 +1360,66 @@ def promote_bijective_scatter(
         rem_factors.pop(hit)
       if not factor_ok:
         break
+    d_top: Expr | None = None
     if factor_ok and rem_factors:
-      d_top: Expr = rem_factors[0]
+      d_top = rem_factors[0]
       for rf in rem_factors[1:]:
         d_top = imul(d_top, rf)
-      if loc.same_expr(imul(d_top, exp_s), s.dest_size):
-        new_shape = (d_top, *(d_k for _, d_k in reversed(peeled)))
-        new_idx = tuple(Var(f"bsm_{ci}", ops.I) for ci in range(len(new_shape)))
-        uid_to_new: dict[int, Var] = {q_top_uid: new_idx[0]}
-        for pos_i, (r_uid, _) in enumerate(reversed(peeled), start=1):
-          uid_to_new[r_uid] = new_idx[pos_i]
-        src_coords = (new_idx[0], *(uid_to_new[r_uid] for r_uid, _ in chain))
-        src_dims = (d_top, *(d_k for _, d_k in chain))
+    else:
+      ds_info = loc.dim_info(s.dest_size)[0]
+      es_info = loc.dim_info(exp_s)[0]
+      if (
+        ds_info.exact is not None
+        and es_info.exact is not None
+        and es_info.exact > 0
+        and ds_info.exact % es_info.exact == 0
+      ):
+        d_top = Const(ds_info.exact // es_info.exact, ops.I)
+    if d_top is not None and loc.same_expr(imul(d_top, exp_s), s.dest_size):
+      new_shape = (d_top, *(d_k for _, d_k in reversed(peeled)))
+      new_idx = tuple(Var(f"bsm_{ci}", ops.I) for ci in range(len(new_shape)))
+      uid_to_new: dict[int, Var] = {q_top_uid: new_idx[0]}
+      for pos_i, (r_uid, _) in enumerate(reversed(peeled), start=1):
+        uid_to_new[r_uid] = new_idx[pos_i]
+      orig_q_dim = d_top if chain_orig_q == q_top_uid else chain_orig_q_dim
+      if orig_q_dim is not None:
+        src_coords = (uid_to_new[chain_orig_q], *(uid_to_new[r_uid] for r_uid, _ in chain))
+        src_dims = (orig_q_dim, *(d_k for _, d_k in chain))
         src_flat = _row_major_index(src_coords, src_dims)
-        new_val = _rewrite_flat_loads(u.value, flat_root, src_flat, loop_uids, loc)
-        if new_val is not None:
+        rewritten_vals: list[list[Expr]] = []
+        vals_ok = True
+        for grp in groups:
+          if grp[0].op == "fold" and grp[0].fold is not None and _fold_captures_any(grp[0].fold, loop_uids):
+            vals_ok = False
+            break
+          gvals: list[Expr] = []
+          for u in grp:
+            nv = _rewrite_flat_loads(u.value, flat_root, src_flat, loop_uids, loc)
+            if nv is None:
+              vals_ok = False
+              break
+            gvals.append(nv)
+          if not vals_ok:
+            break
+          rewritten_vals.append(gvals)
+        if vals_ok:
           dst_pos = _row_major_index(new_idx, new_shape)
-          store_val: Expr = new_val if fresh_zero else ir.Prim("add", (Load(dst, dst_pos), new_val), elt)
           sc = Scope("map", s.scope.parent)
+          l2_body: list[ir.Stmt] = []
+          for grp, gvals in zip(groups, rewritten_vals):
+            l2_body.extend(_emit_injective_group_stores(grp, dst_pos, gvals, sc, fresh_zero_uids))
+          l2_body.append(ir.ReleaseScope(sc))
           return IndexMap(
             new_shape,
             new_idx,
-            [ir.Store(dst, dst_pos, store_val), ir.ReleaseScope(sc)],
+            l2_body,
             sc,
             ordered=False,
             parallel=s.parallel,
             loc=s.loc,
           )
 
-  # Level 1 fallback: lock-free IndexMap over original s.shape (zero atomics!)
+  # Level 1 fallback: lock-free IndexMap over original s.shape (zero atomics, preserves holes & where!)
   sc = Scope("map", s.scope.parent)
   cl = Cloner({}, home=sc)
   new_idx1 = tuple(cl.var(v) for v in s.index)
@@ -1002,9 +1427,14 @@ def promote_bijective_scatter(
     cl.var(a.var)
   new_body: list[ir.Stmt] = [cl.stmt(a) for a in body_assigns]
   tgt_c = cl.expr(s.target)
-  val_c = cl.expr(u.value)
-  store_val1: Expr = val_c if fresh_zero else ir.Prim("add", (Load(dst, tgt_c), val_c), elt)
-  new_body.append(ir.Store(dst, tgt_c, store_val1))
+  update_stmts: list[ir.Stmt] = []
+  for grp in groups:
+    gvals_c = [cl.expr(u.value) for u in grp]
+    update_stmts.extend(_emit_injective_group_stores(grp, tgt_c, gvals_c, sc, fresh_zero_uids, extra_subst=cl.m))
+  if s.where is not None:
+    new_body.append(ir.If(cl.expr(s.where), update_stmts, []))
+  else:
+    new_body.extend(update_stmts)
   new_body.append(ir.ReleaseScope(sc))
   return IndexMap(s.shape, new_idx1, new_body, sc, ordered=False, parallel=s.parallel, loc=s.loc)
 
