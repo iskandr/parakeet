@@ -124,7 +124,13 @@ class DataArray:
     import xarray as xr
 
     coords = {}
-    for k, (dims, v, attrs, temporal) in self.coords.items():
+    for k, entry in self.coords.items():
+      if len(entry) == 5:
+        dims, v, attrs, temporal, keep = entry
+        if not bool(keep):
+          continue
+      else:
+        dims, v, attrs, temporal = entry
       raw = v.sync_host() if isinstance(v, DeviceArray) else v
       if temporal is not None:
         raw = np.asarray(raw).view("datetime64[" + temporal[0] + "]")
@@ -270,8 +276,9 @@ def _align_names(el, left, right):
       )
   for k, meta in right.coords.items():
     if k in coords:
-      ldim, lval, _, ltime = coords[k]
-      rdim, rval, _, rtime = meta
+      lentry = coords[k]
+      ldim, lval, lattrs, ltime = lentry[:4]
+      rdim, rval, _rattrs, rtime = meta[:4]
       if ldim != rdim or (ltime is None) != (rtime is None):
         raise UnsupportedError("coordinate dimensions or label types differ between operands")
       if ltime is None or ltime[0] == rtime[0]:
@@ -280,11 +287,20 @@ def _align_names(el, left, right):
         lu, ru = TICKS[ltime[0]], TICKS[rtime[0]]
         coarse, fine = (lval, rval) if lu > ru else (rval, lval)
         equal = el.call(PyFunc(_same_time_index, {}), [coarse, fine, el.lift(max(lu, ru) // min(lu, ru))])
-      el.check(
-        equal,
-        "ValueError",
-        "align unequal coordinates in xarray before calling jit",
-      )
+      if ldim == () and rdim == ():
+        # Non-index scalar metadata: keep if equal at runtime, drop if conflicting (matching eager xarray).
+        keep = equal
+        if len(lentry) == 5:
+          keep = el.call(np.logical_and, [keep, lentry[4]])
+        if len(meta) == 5:
+          keep = el.call(np.logical_and, [keep, meta[4]])
+        coords[k] = (ldim, lval, lattrs, ltime, keep)
+      else:
+        el.check(
+          equal,
+          "ValueError",
+          "align unequal coordinates in xarray before calling jit",
+        )
     else:
       coords[k] = meta
   return dims, coords
@@ -305,18 +321,19 @@ def _binary(el, left, right, operation):
 
 def _nan_reduce(data, axis, kind):
   valid = ~np.isnan(data)
+  acc = data.astype(np.float32) if data.dtype == np.float16 else data
   if kind == "sum":
-    return np.sum(np.where(valid, data, 0), axis=axis)
+    return np.sum(np.where(valid, acc, 0), axis=axis).astype(data.dtype)
   if kind == "std":
-    count = np.asarray(np.sum(valid, axis=axis, keepdims=True)).astype(data.dtype)
-    avg = np.sum(np.where(valid, data, 0), axis=axis, keepdims=True) / np.where(count == 0, 1, count)
-    delta = np.where(valid, data - avg, 0)
-    n = np.asarray(np.sum(valid, axis=axis)).astype(data.dtype)
+    count = np.asarray(np.sum(valid, axis=axis, keepdims=True)).astype(acc.dtype)
+    avg = np.sum(np.where(valid, acc, 0), axis=axis, keepdims=True) / np.where(count == 0, 1, count)
+    delta = np.where(valid, acc - avg, 0)
+    n = np.asarray(np.sum(valid, axis=axis)).astype(acc.dtype)
     squared = np.sum(delta * delta, axis=axis)
     return np.where(n != 0, np.sqrt(squared / np.where(n == 0, 1, n)), np.nan).astype(data.dtype)
   if kind == "mean":
-    total = np.sum(np.where(valid, data, 0), axis=axis)
-    count = np.asarray(np.sum(valid, axis=axis)).astype(data.dtype)
+    total = np.sum(np.where(valid, acc, 0), axis=axis)
+    count = np.asarray(np.sum(valid, axis=axis)).astype(acc.dtype)
     return np.where(count != 0, total / np.where(count == 0, 1, count), np.nan).astype(data.dtype)
   if kind == "min":
     result = np.min(np.where(valid, data, np.inf), axis=axis)
@@ -337,6 +354,13 @@ def _reduce(el, x, kind, dim, skipna):
       raise TypeError("skipna requires a boolean or None")
   if x.data.elt.kind == "f" and skipna is not False:
     reduced = el.call(PyFunc(_nan_reduce, {}), [x.data, axes, kind])
+  elif x.data.elt.kind == "f" and x.data.elt.itemsize == 2 and kind in ("sum", "mean", "std"):
+    from .ndtypes import Float32
+    from .syntax.values import TypeVal
+
+    acc = el.call(np.asarray, [x.data], {"dtype": TypeVal(Float32)})
+    raw_red = el.call(getattr(np, kind), [acc], {"axis": axes})
+    reduced = el.call(np.asarray, [raw_red], {"dtype": TypeVal(x.data.elt)})
   else:
     reduced = el.call(getattr(np, kind), [x.data], {"axis": axes})
   dims = tuple(d for d in x.dims if d not in selected)
@@ -435,7 +459,19 @@ def _where(el, x, cond, other):
     raise UnsupportedError("where requires a scalar replacement")
   # Reuse exact index validation and named broadcast order from arithmetic.
   dims, coords = _align_names(el, x, cond)
-  result = el.call(np.where, [_ordered(el, cond, dims), _ordered(el, x, dims), other])
+  x_ord = _ordered(el, x, dims)
+  c_ord = _ordered(el, cond, dims)
+  other_v = other
+  if hasattr(other, "type") and other.type.kind == "f":
+    if x_ord.elt.kind in ("b", "i", "u") and x_ord.elt.itemsize <= 2:
+      from .ndtypes import Float32
+      from .syntax.values import TypeVal
+
+      x_ord = el.call(np.asarray, [x_ord], {"dtype": TypeVal(Float32)})
+      other_v = ops.cast(other, Float32)
+    elif x_ord.elt.kind == "f" and other.type != x_ord.elt:
+      other_v = ops.cast(other, x_ord.elt)
+  result = el.call(np.where, [c_ord, x_ord, other_v])
   return DataArray(result, dims, coords, x.name, x.attrs)
 
 
@@ -487,6 +523,10 @@ def _position(coord, label, method):
       return 0
     if at == len(coord):
       return at - 1
+    if coord.dtype.kind in ("i", "u"):
+      lo = np.uint64(label) - np.uint64(coord[at - 1])
+      hi = np.uint64(coord[at]) - np.uint64(label)
+      return at if lo >= hi else at - 1
     return at if label - coord[at - 1] >= coord[at] - label else at - 1
   if at == len(coord) or coord[at] != label:
     raise KeyError("coordinate label is absent")
