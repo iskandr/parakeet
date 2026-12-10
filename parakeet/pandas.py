@@ -363,19 +363,45 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
   """Align ``series`` onto ``target_index`` by row label (#448)."""
   src_vals = series.values
   nr = len(src_vals)
-  if (
-    (target_index is None or isinstance(target_index, RangeAxis))
-    and (series.index is None or isinstance(series.index, RangeAxis))
-    and matching_extent(target_len, nr)
+  is_float_nd = not isinstance(src_vals, (MaskedArray, RaggedArray)) and src_vals.dtype.kind == "f"
+  # Two default RangeAxis/None indices have sorted labels 0..target_len-1 and 0..nr-1:
+  # never need argsort/searchsorted (avoids dead-branch sort IR and atomic scatters).
+  if (target_index is None or isinstance(target_index, RangeAxis)) and (
+    series.index is None or isinstance(series.index, RangeAxis)
   ):
-    return src_vals
+    if matching_extent(target_len, nr):
+      return src_vals
+    if require_exact:
+      if target_len != nr:
+        raise ValueError("Unalignable boolean Series provided as indexer")
+      return src_vals
+    if target_len == nr:
+      if is_float_nd or isinstance(src_vals, (MaskedArray, RaggedArray)):
+        return src_vals
+      return MaskedArray.from_array(src_vals)
+    idx = np.arange(target_len, dtype=np.int64)
+    matched = idx < nr
+    if isinstance(src_vals, RaggedArray):
+      if not np.all(matched):
+        raise ValueError("cannot assign unaligned string Series with missing target labels")
+      return src_vals[idx]
+    if isinstance(src_vals, MaskedArray) and isinstance(src_vals.data, RaggedArray):
+      if not np.all(matched):
+        raise ValueError("cannot assign unaligned string Series with missing target labels")
+      return MaskedArray(src_vals.data[idx], src_vals.valid[idx])
+    if is_float_nd:
+      if nr == 0:
+        return np.full(target_len, np.nan, dtype=src_vals.dtype)
+      safe = np.minimum(idx, nr - 1)
+      return np.where(matched, src_vals[safe], np.nan)
+    rows = np.where(matched, idx, nr)
+    return gather_numeric(src_vals, rows)
   if (
     isinstance(target_index, RowLabels)
     and isinstance(series.index, RowLabels)
     and shared_labels(target_index, series.index)
   ):
     return src_vals
-  is_float_nd = not isinstance(src_vals, (MaskedArray, RaggedArray)) and src_vals.dtype.kind == "f"
   if same_rows(target_index, series.index, target_len, nr):
     if require_exact or is_float_nd or isinstance(src_vals, (MaskedArray, RaggedArray)):
       return src_vals
