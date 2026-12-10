@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.8
+
+- **Holistic pandas & xarray label alignment, collision-free composite keys, concat & numerical semantics (#447–#461, #490):**
+  - Replaced overflowing integer key packing in `pandas` `groupby` and `drop_duplicates` with collision-free composite key factorization so >256 distinct keys are preserved without silent collisions (`#447`, `#453`).
+  - Centralized index/label alignment across `Series`/`DataFrame` assignment, boolean selection, `concat` (label appending and column reconciliation), `merge`/`join`, `reindex`, and `idxmax`/`idxmin` (`#448`–`#452`, `#454`–`#457`).
+  - Fixed `xarray` `sel(method="nearest")` coordinate lookup (`#458`), widened `xarray` `mean` count accumulation to avoid float16 overflow (`#459`), and fixed `xarray` alignment and reduction edge cases (`#460`, `#461`).
+- **Refreshed `v1.53.8` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.8` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `causal` attention `par.*` improved to **`14.725 ms`** (**1.52× faster than JAX causal SDPA** `22.424 ms`; CPU32 `447.6 ms` = **5.17× faster than JAX** `2,312.4 ms`), CPU32 `1-NN` (`par.*`) **`408.5 ms`** (**2.78× faster than Faiss** `1,135.7 ms`, **1.78× faster than JAX blocked GEMM** `726.4 ms`), A100 `Sinkhorn` **`26.935 ms`** (CPU32 `987.7 ms` = **26.1× faster than SciPy** `25,734 ms`), and `0` regressions across all 22 A100 and 21 CPU32 stages.
+
 ## 1.53.7
 
 - **Arrow logical schema preservation, aliased stream reuse & stateful FASTQ framing (#462–#469, #489):**
