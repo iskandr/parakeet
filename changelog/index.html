@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1538" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.8
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1537" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3414,6 +3425,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1538" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.8
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1537" class="md-nav__link">
@@ -5198,6 +5220,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1538">1.53.8<a class="headerlink" href="#1538" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Holistic pandas &amp; xarray label alignment, collision-free composite keys, concat &amp; numerical semantics (#447–#461, #490):</strong></li>
+<li>Replaced overflowing integer key packing in <code>pandas</code> <code>groupby</code> and <code>drop_duplicates</code> with collision-free composite key factorization so &gt;256 distinct keys are preserved without silent collisions (<code>#447</code>, <code>#453</code>).</li>
+<li>Centralized index/label alignment across <code>Series</code>/<code>DataFrame</code> assignment, boolean selection, <code>concat</code> (label appending and column reconciliation), <code>merge</code>/<code>join</code>, <code>reindex</code>, and <code>idxmax</code>/<code>idxmin</code> (<code>#448</code>–<code>#452</code>, <code>#454</code>–<code>#457</code>).</li>
+<li>Fixed <code>xarray</code> <code>sel(method="nearest")</code> coordinate lookup (<code>#458</code>), widened <code>xarray</code> <code>mean</code> count accumulation to avoid float16 overflow (<code>#459</code>), and fixed <code>xarray</code> alignment and reduction edge cases (<code>#460</code>, <code>#461</code>).</li>
+<li><strong>Refreshed <code>v1.53.8</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.8</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>causal</code> attention <code>par.*</code> improved to <strong><code>14.725 ms</code></strong> (<strong>1.52× faster than JAX causal SDPA</strong> <code>22.424 ms</code>; CPU32 <code>447.6 ms</code> = <strong>5.17× faster than JAX</strong> <code>2,312.4 ms</code>), CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>408.5 ms</code></strong> (<strong>2.78× faster than Faiss</strong> <code>1,135.7 ms</code>, <strong>1.78× faster than JAX blocked GEMM</strong> <code>726.4 ms</code>), A100 <code>Sinkhorn</code> <strong><code>26.935 ms</code></strong> (CPU32 <code>987.7 ms</code> = <strong>26.1× faster than SciPy</strong> <code>25,734 ms</code>), and <code>0</code> regressions across all 22 A100 and 21 CPU32 stages.</li>
+</ul>
 <h2 id="1537">1.53.7<a class="headerlink" href="#1537" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Arrow logical schema preservation, aliased stream reuse &amp; stateful FASTQ framing (#462–#469, #489):</strong></li>
