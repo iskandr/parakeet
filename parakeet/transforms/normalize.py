@@ -326,7 +326,7 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   Fixes ``O(M * N^2)`` / ``O(M^2 * N)`` redundant recomputation in expressions
   like ``x - np.max(x, axis=1, keepdims=True)`` (``softmax``, ``layer_norm``)
   and ``x - np.mean(x, axis=0, keepdims=True)`` (column variance / batch norm)."""
-  if s.ordered or s.scope.owned or len(s.shape) < 2:
+  if s.ordered or s.scope.owned or not s.shape:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   red_positions = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
@@ -351,7 +351,7 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   )
   inv_shape = tuple(s.shape[k] for k in inv_axes)
   inv_index = tuple(s.index[k] for k in inv_axes)
-  tail_scope = Scope("loop")
+  tail_scope = Scope("loop", s.scope.parent if not used_axes else s.scope)
   inner_map = IndexMap(
     inv_shape,
     inv_index,
@@ -362,6 +362,10 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
     s.loc,
   )
   if not used_axes:
+    for st_p in prefix:
+      if isinstance(st_p, IndexReduce):
+        st_p.home = s.scope.parent
+        st_p.scope.parent = s.scope.parent
     if prefix_can_raise:
       return [If(cmp("gt", iprod(s.shape), ZERO), prefix + [inner_map], [])]
     return prefix + [inner_map]
