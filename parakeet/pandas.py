@@ -199,7 +199,7 @@ def _factorize_ragged(rag: RaggedArray):
   """Sorted unique ``RaggedArray[uint8]`` and dense ``0..K-1`` int64 group codes."""
   n = len(rag)
   if n == 0:
-    return rag, np.empty(0, dtype=np.int64)
+    return rag[np.empty(0, dtype=np.int64)], np.empty(0, dtype=np.int64)
   order = _argsort_ragged(rag)
   vals = rag.values
   offs = rag.offsets
