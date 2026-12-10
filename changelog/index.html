@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1536" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.6
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1535" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3392,6 +3403,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1536" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.6
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1535" class="md-nav__link">
@@ -5154,6 +5176,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1536">1.53.6<a class="headerlink" href="#1536" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Holistic PyTorch numerical semantics &amp; public derivative parity (#426–#433, #435–#441, #488):</strong></li>
+<li><strong>Public derivative rules &amp; autograd parity:</strong> Preserved exact PyTorch boundary derivatives for <code>relu</code> (<code>0</code> at <code>0</code>), <code>clamp</code> (<code>0</code> outside bounds, <code>1</code> on bounds), <code>sigmoid</code>/<code>silu</code> overflow-safe backward (finite <code>0</code> gradient at <code>x = -100</code> instead of <code>NaN</code>), and tie-splitting (<code>0.5 / 0.5</code>) for binary <code>torch.maximum</code>/<code>torch.minimum</code>; preserved per-output <code>requires_grad</code> across <code>detach()</code> in the Torch autograd bridge (<code>#426</code>, <code>#427</code>, <code>#432</code>, <code>#433</code>, <code>#441</code>).</li>
+<li><strong>Numerical widening &amp; dtype preservation:</strong> Widened accumulation and preserved output dtypes across <code>layer_norm</code>, <code>group_norm</code>, <code>rms_norm</code> (including exact <code>finfo(dtype).eps</code> default), <code>log_softmax</code>, <code>softmax</code> (scalar and empty tensors), and <code>scaled_dot_product_attention</code> (float16 overflow-free online softmax + zero-key handling); fixed <code>int8</code> truncating division (<code>-128 // 2</code>), empty-dim <code>amax</code>/<code>amin</code>, scalar branches in <code>torch.where</code>, and integer inputs to <code>exp</code>/<code>tanh</code> (<code>#428</code>–<code>#431</code>, <code>#435</code>–<code>#440</code>).</li>
+<li><strong>Refreshed <code>v1.53.6</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.6</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>1-NN</code> (<code>par.*</code>) improved to <strong><code>358.9 ms</code></strong> (2.25× faster than Faiss <code>806.1 ms</code>, 2.55× faster than JAX blocked GEMM <code>916.9 ms</code>), A100 <code>Sinkhorn</code> <strong><code>26.50 ms</code></strong> (CPU32 <code>859.8 ms</code>), A100 <code>nanoGPT</code> small TF32 <strong><code>2.37 ms</code></strong> (<strong>1.70× faster than <code>torch.compile SDPA</code></strong> <code>4.02 ms</code>, faster than <code>JAX jit</code> <code>2.55 ms</code>), <code>nanoGPT</code> medium TF32 PTX <strong><code>6.32 ms</code></strong> (matching <code>torch.compile</code> <code>6.32–6.37 ms</code> and faster than <code>JAX jit</code> <code>7.36 ms</code> on the full suite), and <code>0</code> regressions across all 22 A100 and 21 CPU32 stages.</li>
+</ul>
 <h2 id="1535">1.53.5<a class="headerlink" href="#1535" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Float32 underflow soundness in algebraic associativity proofs &amp; NumPy/Torch compatibility fixes (#396–#400, #419, #434):</strong></li>
