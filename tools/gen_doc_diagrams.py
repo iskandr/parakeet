@@ -143,147 +143,68 @@ def _arrow(
 
 
 def gen_pipeline() -> str:
-  w, h = 680, 316
-  out = [_svg_open(w, h, "Parakeet compiler pipeline from Python to CPU, Metal, and CUDA")]
+  """Visual-abstract compilation flow (docs/assets/diag-pipeline.svg)."""
+  w, h = 720, 290
+  teal_bg, teal_bd, teal_dark = "#f0fdfa", "#0d9488", "#0f766e"
+  out = [_svg_open(w, h, "Parakeet compilation pipeline from Python to CPU, CUDA, and Metal")]
   out.append(
     _title(
       "Parakeet Compilation Pipeline",
-      "Staged elaboration, algebraic operator optimization, loop lowering, and multi-target codegen.",
+      "Python array code lowered through 5-op data-parallel IR into native CPU & GPU kernels.",
     )
   )
 
-  # Top row: 4 main stages
+  # Top chevron flow: 4 crisp stages with generous whitespace & >=11px typography
   stages = [
-    (
-      20,
-      66,
-      134,
-      88,
-      BG_SOFT,
-      BORDER,
-      INK,
-      "1. Python Source",
-      ["@par.jit function", "NumPy, loops, par.*", "+ argument type key"],
-    ),
-    (
-      176,
-      66,
-      146,
-      88,
-      BLUE_BG,
-      BLUE_BD,
-      BLUE_DARK,
-      "2. Elaboration",
-      ["Staged interpreter", "Delayed arrays", "AD tape (grad / jvp)"],
-    ),
-    (
-      344,
-      66,
-      156,
-      88,
-      GREEN_BG,
-      GREEN_BD,
-      GREEN_DARK,
-      "3. Operator Algebra",
-      ["Index* operator IR", "Algebraic rewrite passes", "Fusion & monoidal tiling"],
-    ),
-    (
-      522,
-      66,
-      138,
-      88,
-      BG_SOFT,
-      BORDER,
-      INK,
-      "4. Lowered Loop IR",
-      ["ParLoop & ForRange", "Flat buffer offsets", "Verified static SSA"],
-    ),
+    (24, 68, 150, 76, BG_SOFT, BORDER, INK, "Python + NumPy", "loops · par.* · wrappers"),
+    (198, 68, 150, 76, BLUE_BG, BLUE_BD, BLUE_DARK, "Elaboration", "types · coords · AD"),
+    (372, 68, 162, 76, teal_bg, teal_bd, teal_dark, "Data-Parallel IR", "5 ops · fusion · tiling"),
+    (558, 68, 138, 76, GREEN_BG, GREEN_BD, GREEN_DARK, "Verified Loops", "ParLoop · SSA"),
   ]
-  for x, y, bw, bh, fill, stroke, hdr, title, lines in stages:
-    out.append(_box(x, y, bw, bh, fill=fill, stroke=stroke))
-    out.append(_text(x + bw / 2, y + 22, title, size=12, weight="700", fill=hdr, anchor="middle"))
-    out.append(
-      f'<line x1="{x + 10:.1f}" y1="{y + 30:.1f}" x2="{x + bw - 10:.1f}" y2="{y + 30:.1f}" stroke="{stroke}" stroke-opacity="0.7" stroke-width="1"/>\n'
-    )
-    for idx, line in enumerate(lines):
-      out.append(_text(x + bw / 2, y + 48 + idx * 15, line, size=10.8, weight="400", fill=SUB, anchor="middle"))
-
-  out.append(_arrow(154, 110, 174, 110))
-  out.append(_arrow(322, 110, 342, 110))
-  out.append(_arrow(500, 110, 520, 110))
+  for idx, (x, y, bw, bh, fill, stroke, hdr, title, sub) in enumerate(stages):
+    out.append(_box(x, y, bw, bh, fill=fill, stroke=stroke, rx=10, stroke_width=1.4))
+    out.append(f'<circle cx="{x + 18:.1f}" cy="{y + 20:.1f}" r="9" fill="{hdr}"/>\n')
+    out.append(_text(x + 18, y + 23.8, str(idx + 1), size=10.5, weight="700", fill="#ffffff", anchor="middle"))
+    out.append(_text(x + 34, y + 24.5, title, size=12.5, weight="700", fill=hdr))
+    out.append(_text(x + 16, y + 53, sub, size=11.0, weight="500", fill=SUB))
+    if idx < 3:
+      nx = stages[idx + 1][0]
+      out.append(_arrow(x + bw + 3, y + bh / 2, nx - 4, y + bh / 2, color=MUTED, width=1.8))
 
   # Inspection hooks strip
-  out.append(_text(20, 178, "Inspect:", size=11, weight="600", fill=MUTED))
+  out.append(_text(24, 174, "Inspect:", size=11.5, weight="700", fill=MUTED))
   out.append(
-    _pill(205, 164, 108, 22, "spec.operators", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, mono=True, size=10)
+    _pill(212, 158, 122, 24, "spec.operators", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, mono=True, size=10.5)
   )
   out.append(
-    _pill(348, 164, 148, 22, "par.show_rewrite()", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=10)
+    _pill(386, 158, 134, 24, "show_rewrite()", fill=teal_bg, stroke=teal_bd, ink=teal_dark, mono=True, size=10.5)
   )
-  out.append(_pill(550, 164, 82, 22, "spec.ir", fill=BG_LIGHT, stroke=BORDER, ink=INK, mono=True, size=10))
-
-  # Dashed connectors down from stages to inspect pills
-  for px in (259, 422, 591):
+  out.append(_pill(582, 158, 90, 24, "spec.ir", fill=GREEN_BG, stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=10.5))
+  for px in (273, 453, 627):
     out.append(
-      f'<line x1="{px}" y1="154" x2="{px}" y2="164" stroke="{LINE}" stroke-width="1" stroke-dasharray="2,2"/>\n'
+      f'<line x1="{px}" y1="144" x2="{px}" y2="158" stroke="{LINE}" stroke-width="1.1" stroke-dasharray="3,2"/>\n'
     )
 
-  # Branching arrows from stage 4 down to 3 codegen backends
+  # Clean branching rail to 3 native targets
   out.append(
-    f'<path d="M 591 186 L 591 208 L 122 208 L 122 222" fill="none" stroke="{MUTED}" stroke-width="1.5" marker-end="url(#arr)"/>\n'
+    f'<path d="M 627 182 L 627 198 L 130 198 L 130 212" fill="none" stroke="{MUTED}" stroke-width="1.6" marker-end="url(#arr)"/>\n'
   )
   out.append(
-    f'<path d="M 340 208 L 340 222" fill="none" stroke="{MUTED}" stroke-width="1.5" marker-end="url(#arr)"/>\n'
+    f'<path d="M 360 198 L 360 212" fill="none" stroke="{MUTED}" stroke-width="1.6" marker-end="url(#arr)"/>\n'
   )
   out.append(
-    f'<path d="M 558 208 L 558 222" fill="none" stroke="{MUTED}" stroke-width="1.5" marker-end="url(#arr)"/>\n'
+    f'<path d="M 590 198 L 590 212" fill="none" stroke="{MUTED}" stroke-width="1.6" marker-end="url(#arr)"/>\n'
   )
-  out.append(_text(20, 200, "Codegen & runtime:", size=11, weight="600", fill=MUTED))
 
-  # Bottom row: 3 targets
-  backends = [
-    (
-      20,
-      224,
-      204,
-      74,
-      BG_SOFT,
-      BORDER,
-      INK,
-      "Host C (CPU & Orchestration)",
-      "Thread pool · OpenMP · GCD · BLAS",
-      "spec.source  →  cached .so / .dylib",
-    ),
-    (
-      238,
-      224,
-      204,
-      74,
-      GREEN_BG,
-      GREEN_BD,
-      GREEN_DARK,
-      "NVIDIA CUDA",
-      "NVRTC · Shared SRAM · TF32 WMMA",
-      "spec.kernels  →  device-resident",
-    ),
-    (
-      456,
-      224,
-      204,
-      74,
-      BLUE_BG,
-      BLUE_BD,
-      BLUE_DARK,
-      "Apple Metal",
-      "MSL · Threadgroup · simdgroup_matrix",
-      "spec.kernels  →  unified memory",
-    ),
+  targets = [
+    (24, 214, 212, 58, BG_SOFT, BORDER, INK, "Host C / CPU", "SIMD · OpenMP · BLAS"),
+    (254, 214, 212, 58, GREEN_BG, GREEN_BD, GREEN_DARK, "NVIDIA CUDA", "NVRTC · PTX · Tensor Cores"),
+    (484, 214, 212, 58, BLUE_BG, BLUE_BD, BLUE_DARK, "Apple Metal", "MSL · simdgroup_matrix"),
   ]
-  for x, y, bw, bh, fill, stroke, hdr, title, sub1, sub2 in backends:
-    out.append(_box(x, y, bw, bh, fill=fill, stroke=stroke))
-    out.append(_text(x + bw / 2, y + 22, title, size=11.8, weight="700", fill=hdr, anchor="middle"))
-    out.append(_text(x + bw / 2, y + 41, sub1, size=10.5, weight="400", fill=SUB, anchor="middle"))
-    out.append(_text(x + bw / 2, y + 59, sub2, size=9.8, weight="500", fill=MUTED, anchor="middle", mono=True))
+  for x, y, bw, bh, fill, stroke, hdr, title, sub in targets:
+    out.append(_box(x, y, bw, bh, fill=fill, stroke=stroke, rx=10, stroke_width=1.4))
+    out.append(_text(x + bw / 2, y + 25, title, size=13.0, weight="700", fill=hdr, anchor="middle"))
+    out.append(_text(x + bw / 2, y + 45, sub, size=11.0, weight="500", fill=SUB, anchor="middle"))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -311,80 +232,38 @@ def gen_indexification() -> str:
   )
 
   # Column headers
-  out.append(_text(20, 72, "SURFACE PYTHON / NUMPY / PAR.*", size=10.2, weight="700", fill=SUB))
-  out.append(_text(324, 72, "INDEX-SPACE PRIMITIVE", size=10.2, weight="700", fill=GREEN_DARK))
+  out.append(_text(24, 72, "SURFACE PYTHON / NUMPY", size=11.0, weight="700", fill=SUB))
+  out.append(_text(334, 72, "COORDINATE-DRIVEN IR", size=11.0, weight="700", fill=GREEN_DARK))
 
-  # Top band: Map family -> IndexMap
+  # Top band: Map family -> Map
   y1 = 82
-  out.append(_box(20, y1, 260, 108, fill=BG_SOFT, stroke=BORDER))
-  map_inputs = [
-    ("x[:, None] - y[None, :]", "broadcast"),
-    ("x.T * 2.0", "transpose + ufunc"),
-    ("par.allpairs(f, x, y)", "pairwise map"),
-    ("[f(xi) for xi in x]", "comprehension"),
-  ]
-  for idx, (code, tag) in enumerate(map_inputs):
-    ry = y1 + 10 + idx * 23
-    out.append(_box(28, ry, 244, 19, fill="#ffffff", stroke=BORDER, rx=4, stroke_width=1.0))
-    out.append(_text(35, ry + 13, code, size=9.6, weight="600", fill=INK, mono=True))
-    out.append(_text(265, ry + 13, tag, size=9.2, fill=MUTED, anchor="end"))
+  out.append(_box(24, y1, 260, 100, fill=BG_SOFT, stroke=BORDER, rx=10))
+  for idx, code in enumerate(["x[:, None] - y[None, :]", "x.T * 2.0", "par.allpairs(f, x, y)"]):
+    ry = y1 + 12 + idx * 28
+    out.append(_pill(34, ry, 240, 22, code, fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=10.5))
 
-  out.append(_arrow(284, y1 + 54, 316, y1 + 54, color=GREEN_DARK, marker="arr-green", width=2.0))
+  out.append(_arrow(290, y1 + 50, 326, y1 + 50, color=GREEN_DARK, marker="arr-green", width=2.4))
 
-  out.append(_box(324, y1, 336, 108, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(338, y1 + 21, "IndexMap", size=12.5, weight="700", fill=GREEN_DARK, mono=True))
-  out.append(
-    _pill(422, y1 + 7, 134, 20, "coordinate box (M, N)", fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, size=9.5)
-  )
-  out.append(_box(338, y1 + 34, 308, 42, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
-  out.append(_text(348, y1 + 51, "for (i, j) in (0..M-1, 0..N-1):", size=9.8, weight="600", fill=INK, mono=True))
-  out.append(_text(348, y1 + 67, "  out[i, j] = body(x[i], y[j])", size=9.8, fill=SUB, mono=True))
-  out.append(
-    _text(
-      338,
-      y1 + 95,
-      "No array operands: broadcasts & views become index math",
-      size=9.5,
-      weight="500",
-      fill=GREEN_DARK,
-    )
-  )
+  out.append(_box(334, y1, 326, 100, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.4))
+  out.append(_text(350, y1 + 26, "Map", size=13.5, weight="700", fill=GREEN_DARK, mono=True))
+  out.append(_pill(402, y1 + 10, 134, 22, "box (M, N)", fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, size=10.5))
+  out.append(_text(350, y1 + 56, "out[i, j] = body(x[i], y[j])", size=11.2, weight="600", fill=INK, mono=True))
+  out.append(_text(350, y1 + 80, "Views & broadcasts become index math", size=10.8, weight="500", fill=SUB))
 
-  # Bottom band: Reduce family -> IndexReduce
-  y2 = 202
-  out.append(_box(20, y2, 260, 96, fill=BG_SOFT, stroke=BORDER))
-  red_inputs = [
-    ("np.sum(x * x, axis=1)", "reduction"),
-    ("np.argmin(d2, axis=1)", "value + index"),
-    ("par.fold(lift, merge, x)", "ordered carry"),
-    ("par.ireduce(f, (K,))", "index reduction"),
-  ]
-  for idx, (code, tag) in enumerate(red_inputs):
-    ry = y2 + 7 + idx * 21
-    out.append(_box(28, ry, 244, 18, fill="#ffffff", stroke=BORDER, rx=4, stroke_width=1.0))
-    out.append(_text(35, ry + 12.5, code, size=9.4, weight="600", fill=INK, mono=True))
-    out.append(_text(265, ry + 12.5, tag, size=9.0, fill=MUTED, anchor="end"))
+  # Bottom band: Reduce family -> Reduce
+  y2 = 196
+  out.append(_box(24, y2, 260, 100, fill=BG_SOFT, stroke=BORDER, rx=10))
+  for idx, code in enumerate(["np.sum(x * x, axis=1)", "np.argmin(d2, axis=1)", "par.fold(lift, merge, x)"]):
+    ry = y2 + 12 + idx * 28
+    out.append(_pill(34, ry, 240, 22, code, fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=10.5))
 
-  out.append(_arrow(284, y2 + 48, 316, y2 + 48, color=BLUE_DARK, marker="arr-blue", width=2.0))
+  out.append(_arrow(290, y2 + 50, 326, y2 + 50, color=BLUE_DARK, marker="arr-blue", width=2.4))
 
-  out.append(_box(324, y2, 336, 96, fill=BLUE_BG, stroke=BLUE_BD))
-  out.append(_text(338, y2 + 21, "IndexReduce", size=12.5, weight="700", fill=BLUE_DARK, mono=True))
-  out.append(
-    _pill(444, y2 + 7, 134, 20, "reduction axis (0..K-1)", fill="#ffffff", stroke=BLUE_BD, ink=BLUE_DARK, size=9.5)
-  )
-  out.append(_box(338, y2 + 32, 308, 38, fill="#ffffff", stroke=BLUE_BD, rx=5, stroke_width=1.0))
-  out.append(_text(348, y2 + 48, "fold (⊕, carries) over k in 0..K-1:", size=9.8, weight="600", fill=INK, mono=True))
-  out.append(_text(348, y2 + 63, "  acc = combine(acc, body(k))", size=9.8, fill=SUB, mono=True))
-  out.append(
-    _text(
-      338,
-      y2 + 86,
-      "One fusion & tiling pass handles sum, argmin, @, einsum & fold",
-      size=9.5,
-      weight="500",
-      fill=BLUE_DARK,
-    )
-  )
+  out.append(_box(334, y2, 326, 100, fill=BLUE_BG, stroke=BLUE_BD, rx=10, stroke_width=1.4))
+  out.append(_text(350, y2 + 26, "Reduce", size=13.5, weight="700", fill=BLUE_DARK, mono=True))
+  out.append(_pill(424, y2 + 10, 118, 22, "axis 0..K−1", fill="#ffffff", stroke=BLUE_BD, ink=BLUE_DARK, size=10.5))
+  out.append(_text(350, y2 + 56, "acc = combine(acc, body(k))", size=11.2, weight="600", fill=INK, mono=True))
+  out.append(_text(350, y2 + 80, "One pass fuses sum, argmin, @ & fold", size=10.8, weight="500", fill=SUB))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -396,100 +275,67 @@ def gen_indexification() -> str:
 
 
 def gen_fusion() -> str:
-  w, h = 680, 294
-  out = [_svg_open(w, h, "Vertical, filter-reduce, and sibling fusion eliminate intermediate arrays")]
+  """Visual-abstract memory-pass collapse diagram (docs/assets/diag-fusion.svg)."""
+  w, h = 720, 296
+  out = [_svg_open(w, h, "Data-parallel fusion collapses multiple memory passes into single-pass loops")]
   out.append(
     _title(
-      "Data-Parallel Fusion: Collapsing Memory Passes",
-      "Producer-consumer chains, boolean filters, and sibling passes merge before loop lowering.",
+      "Data-Parallel Fusion",
+      "Eliminates temporary buffers by collapsing vertical, filtered, and sibling loops.",
     )
   )
 
-  # Column headers
-  out.append(_text(20, 72, "NAIVE NUMPY (ALLOCATES INTERMEDIATES)", size=10.2, weight="700", fill=RED_DARK))
-  out.append(_text(404, 72, "PARAKEET FUSED (SINGLE PASS)", size=10.2, weight="700", fill=GREEN_DARK))
+  out.append(_text(24, 72, "UNFUSED  (MULTIPLE PASSES)", size=11.0, weight="700", fill=RED_DARK))
+  out.append(_text(426, 72, "FUSED  (SINGLE PASS)", size=11.0, weight="700", fill=GREEN_DARK))
 
-  # Row 1: Vertical fusion
-  r1 = 82
-  out.append(_box(20, r1, 344, 58, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(30, r1 + 16, "Vertical:", size=10.5, weight="700", fill=SUB))
-  out.append(_text(82, r1 + 16, "np.tanh(x * a) + b", size=10.5, weight="600", fill=INK, mono=True))
-  out.append(_pill(30, r1 + 26, 42, 22, "x", fill="#ffffff", stroke=BORDER, ink=INK, mono=True))
-  out.append(_arrow(72, r1 + 37, 88, r1 + 37, width=1.3))
-  out.append(_pill(90, r1 + 26, 74, 22, "tmp1 = x*a", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=9.5))
-  out.append(_arrow(164, r1 + 37, 180, r1 + 37, width=1.3))
-  out.append(_pill(182, r1 + 26, 86, 22, "tmp2 = tanh", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=9.5))
-  out.append(_arrow(268, r1 + 37, 284, r1 + 37, width=1.3))
-  out.append(_pill(286, r1 + 26, 68, 22, "y = + b", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=9.5))
+  rows = [
+    (
+      84,
+      "Vertical",
+      "tanh(x * a) + b",
+      ["x * a", "tanh", "+ b"],
+      "tanh(x[i] * a) + b",
+      "3 passes → 1",
+    ),
+    (
+      154,
+      "Filter-Reduce",
+      "sum(x[x > 0])",
+      ["compact(x>0)", "sum"],
+      "sum(x[i] if x[i] > 0)",
+      "0 alloc",
+    ),
+    (
+      224,
+      "Sibling",
+      "x.min(), x.max()",
+      ["read x → lo", "read x → hi"],
+      "lo, hi = fold2(x)",
+      "1 read",
+    ),
+  ]
+  for ry, label, expr, naive_steps, fused_expr, badge in rows:
+    # Left: unfused visual memory bars
+    out.append(_box(24, ry, 344, 58, fill=BG_SOFT, stroke=BORDER, rx=9))
+    out.append(_text(36, ry + 19, label, size=11.5, weight="700", fill=INK))
+    out.append(_text(124, ry + 19, expr, size=11.0, weight="500", fill=SUB, mono=True))
+    n = len(naive_steps)
+    bw = 96 if n == 3 else 148
+    gap = 16
+    for j, step in enumerate(naive_steps):
+      sx = 36 + j * (bw + gap)
+      out.append(_pill(sx, ry + 28, bw, 22, step, fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=10.5))
+      if j < n - 1:
+        out.append(_arrow(sx + bw + 2, ry + 39, sx + bw + gap - 2, ry + 39, color=RED, marker="arr-red", width=1.4))
 
-  out.append(_arrow(368, r1 + 29, 398, r1 + 29, color=GREEN_DARK, marker="arr-green", width=2.0))
+    # Big transform arrow
+    out.append(_arrow(376, ry + 29, 418, ry + 29, color=GREEN_DARK, marker="arr-green", width=2.4))
 
-  out.append(_box(404, r1, 256, 58, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(
-    _pill(
-      416,
-      r1 + 10,
-      174,
-      22,
-      "y[i] = tanh(x[i]*a) + b",
-      fill="#ffffff",
-      stroke=GREEN_BD,
-      ink=GREEN_DARK,
-      mono=True,
-      size=9.6,
-    )
-  )
-  out.append(_pill(596, r1 + 10, 54, 22, "1 pass", fill=GREEN_DARK, stroke=GREEN_DARK, ink="#ffffff", size=9.8))
-  out.append(_text(416, r1 + 48, "0 temporaries · 3 memory passes → 1", size=10.5, weight="500", fill=GREEN_DARK))
-
-  # Row 2: Filter + Reduce fusion
-  r2 = 152
-  out.append(_box(20, r2, 344, 58, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(30, r2 + 16, "Filter-Reduce:", size=10.5, weight="700", fill=SUB))
-  out.append(_text(112, r2 + 16, "np.sum(x[x > 0])", size=10.5, weight="600", fill=INK, mono=True))
-  out.append(_pill(30, r2 + 26, 42, 22, "x", fill="#ffffff", stroke=BORDER, ink=INK, mono=True))
-  out.append(_arrow(72, r2 + 37, 90, r2 + 37, width=1.3))
-  out.append(
-    _pill(92, r2 + 26, 134, 22, "kept = compact(x>0)", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=9.5)
-  )
-  out.append(_arrow(226, r2 + 37, 244, r2 + 37, width=1.3))
-  out.append(_pill(246, r2 + 26, 108, 22, "sum(kept)", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=9.5))
-
-  out.append(_arrow(368, r2 + 29, 398, r2 + 29, color=GREEN_DARK, marker="arr-green", width=2.0))
-
-  out.append(_box(404, r2, 256, 58, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(
-    _pill(
-      416, r2 + 10, 174, 22, "sum(x[i] if x[i]>0)", fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=9.6
-    )
-  )
-  out.append(_pill(596, r2 + 10, 54, 22, "0 alloc", fill=GREEN_DARK, stroke=GREEN_DARK, ink="#ffffff", size=9.8))
-  out.append(_text(416, r2 + 48, "No index array · no gather bounds check", size=10.5, weight="500", fill=GREEN_DARK))
-
-  # Row 3: Sibling fusion
-  r3 = 222
-  out.append(_box(20, r3, 344, 58, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(30, r3 + 16, "Sibling:", size=10.5, weight="700", fill=SUB))
-  out.append(_text(80, r3 + 16, "x.min(), x.max()", size=10.5, weight="600", fill=INK, mono=True))
-  out.append(
-    _pill(30, r3 + 26, 148, 22, "Pass 1: read x → lo", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=9.5)
-  )
-  out.append(
-    _pill(190, r3 + 26, 162, 22, "Pass 2: read x → hi", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=9.5)
-  )
-
-  out.append(_arrow(368, r3 + 29, 398, r3 + 29, color=GREEN_DARK, marker="arr-green", width=2.0))
-
-  out.append(_box(404, r3, 256, 58, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(
-    _pill(
-      416, r3 + 10, 174, 22, "lo, hi = fold2(x)", fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=9.6
-    )
-  )
-  out.append(_pill(596, r3 + 10, 54, 22, "1 read", fill=GREEN_DARK, stroke=GREEN_DARK, ink="#ffffff", size=9.8))
-  out.append(
-    _text(416, r3 + 48, "Also fuses sibling maps & same-key scatters", size=10.5, weight="500", fill=GREEN_DARK)
-  )
+    # Right: single fused pass
+    out.append(_box(426, ry, 270, 58, fill=GREEN_BG, stroke=GREEN_BD, rx=9, stroke_width=1.4))
+    out.append(_text(440, ry + 24, fused_expr, size=11.5, weight="700", fill=GREEN_DARK, mono=True))
+    out.append(_pill(606, ry + 30, 80, 20, badge, fill=GREEN_DARK, stroke=GREEN_DARK, ink="#ffffff", size=10.5))
+    out.append(_text(440, ry + 45, "0 intermediate arrays", size=10.8, weight="500", fill=SUB))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -501,101 +347,77 @@ def gen_fusion() -> str:
 
 
 def gen_attention_tiling() -> str:
-  w, h = 680, 338
+  w, h = 720, 326
   out = [
     _svg_open(w, h, "Causal self-attention compiled from naive O(T^2) NumPy to O(T) tiled monoid with block skipping")
   ]
   out.append(
     _title(
       "Causal Attention: O(T²) Buffers → Single Tiled Kernel",
-      "Rescaled-monoid tiling drops 3 quadratic buffers; mask pruning skips upper-triangle blocks.",
+      "Online monoid tiling removes 3 quadratic buffers; mask pruning skips future blocks.",
     )
   )
 
-  # Left panel: Naive NumPy
-  out.append(_box(20, 62, 232, 258, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(34, 83, "Naive NumPy Execution", size=12.5, weight="700", fill=RED_DARK))
-  out.append(_text(34, 99, "4 passes · 3 × O(T²) buffers in RAM", size=10.8, fill=SUB))
+  # Left panel: Naive NumPy (visual stacked T×T blocks)
+  out.append(_box(24, 66, 224, 240, fill=RED_BG, stroke=RED_BD, rx=10, stroke_width=1.3))
+  out.append(_text(40, 90, "Naive Execution", size=13.0, weight="700", fill=RED_DARK))
+  out.append(_text(40, 108, "3 × O(T²) DRAM buffers", size=11.0, weight="500", fill=SUB))
 
-  out.append(
-    _pill(36, 112, 200, 24, "Inputs: Q, K, V  (T × D)", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=10)
-  )
-  out.append(_arrow(136, 136, 136, 150, color=RED, marker="arr-red", width=1.4))
-  out.append(
-    _pill(36, 152, 200, 26, "1. scores  (T × T)  alloc", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=10)
-  )
-  out.append(_arrow(136, 178, 136, 192, color=RED, marker="arr-red", width=1.4))
-  out.append(
-    _pill(36, 194, 200, 26, "2. exp_s   (T × T)  alloc", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=10)
-  )
-  out.append(_arrow(136, 220, 136, 234, color=RED, marker="arr-red", width=1.4))
-  out.append(
-    _pill(36, 236, 200, 26, "3. weights (T × T)  alloc", fill=RED_BG, stroke=RED_BD, ink=RED_DARK, mono=True, size=10)
-  )
-  out.append(_arrow(136, 262, 136, 276, color=MUTED, marker="arr", width=1.4))
-  out.append(
-    _pill(36, 278, 200, 26, "4. Output O  (T × D)", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=10)
-  )
+  for idx, lbl in enumerate(["scores (T×T)", "exp_s (T×T)", "weights (T×T)"]):
+    py = 124 + idx * 42
+    out.append(_pill(40, py, 192, 28, lbl, fill="#ffffff", stroke=RED_BD, ink=RED_DARK, mono=True, size=11.0))
+    if idx < 2:
+      out.append(_arrow(136, py + 28, 136, py + 40, color=RED, marker="arr-red", width=1.6))
+  out.append(_arrow(136, 236, 136, 254, color=MUTED, marker="arr", width=1.6))
+  out.append(_pill(40, 256, 192, 30, "Output O (T×D)", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=11.0))
 
   # Transition arrow
-  out.append(_arrow(258, 190, 286, 190, color=GREEN_DARK, marker="arr-green", width=2.2))
+  out.append(_arrow(256, 186, 294, 186, color=GREEN_DARK, marker="arr-green", width=2.6))
 
-  # Right panel: Parakeet Tiled + Affine Tile-Interval Mask Pruning
-  out.append(_box(294, 62, 366, 258, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(310, 83, "Parakeet Tiled Kernel (Monoid + Mask Pruning)", size=12.2, weight="700", fill=GREEN_DARK))
-  out.append(_text(310, 99, "1 pass · 0 quadratic buffers · only O(T · D) output", size=10.8, fill=GREEN_DARK))
+  # Right panel: Parakeet Tiled Kernel
+  out.append(_box(302, 66, 394, 240, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.4))
+  out.append(_text(318, 90, "Tiled Monoid + Causal Mask Pruning", size=13.0, weight="700", fill=GREEN_DARK))
+  out.append(_text(318, 108, "1 pass · 0 quadratic buffers · O(T·D) output", size=11.0, weight="500", fill=SUB))
 
-  # 4x4 tile grid showing causal block structure
-  gx, gy, cell, gap = 312, 124, 34, 4
-  out.append(_text(gx + 74, gy - 8, "Key / Value tiles  j₀  →", size=10, weight="600", fill=SUB, anchor="middle"))
+  # 4x4 causal tile grid (clean color-coded graphic, larger cells & legible 10.5px labels)
+  gx, gy, cell, gap = 332, 130, 36, 4
+  out.append(_text(gx + 78, gy - 8, "K / V tiles →", size=10.5, weight="600", fill=SUB, anchor="middle"))
   out.append(
-    f'<text x="{gx - 8}" y="{gy + 74}" text-anchor="middle" font-family="{SANS}" '
-    f'font-size="10" font-weight="600" fill="{SUB}" transform="rotate(-90 {gx - 8} {gy + 74})">Query tiles  i₀  →</text>\n'
+    f'<text x="{gx - 12}" y="{gy + 78}" text-anchor="middle" font-family="{SANS}" '
+    f'font-size="10.5" font-weight="600" fill="{SUB}" transform="rotate(-90 {gx - 12} {gy + 78})">Q tiles →</text>\n'
   )
-
   for r in range(4):
     for c in range(4):
       cx = gx + c * (cell + gap)
       cy = gy + r * (cell + gap)
       if c > r:
-        # Upper triangle: skipped by affine tile-interval mask pruning
-        out.append(_box(cx, cy, cell, cell, fill="url(#hatch)", stroke="#cbd5e1", rx=4, stroke_width=1))
-        out.append(_text(cx + cell / 2, cy + cell / 2 + 3.5, "skip", size=9, weight="600", fill=MUTED, anchor="middle"))
-      elif c == r:
-        # Diagonal: masked tile
-        out.append(_box(cx, cy, cell, cell, fill=AMBER_BG, stroke=AMBER_BD, rx=4, stroke_width=1.2))
+        out.append(_box(cx, cy, cell, cell, fill="url(#hatch)", stroke="#cbd5e1", rx=5, stroke_width=1))
         out.append(
-          _text(cx + cell / 2, cy + cell / 2 + 3.5, "mask", size=9, weight="600", fill=AMBER_DARK, anchor="middle")
+          _text(cx + cell / 2, cy + cell / 2 + 4, "skip", size=10.5, weight="600", fill=MUTED, anchor="middle")
+        )
+      elif c == r:
+        out.append(_box(cx, cy, cell, cell, fill=AMBER_BG, stroke=AMBER_BD, rx=5, stroke_width=1.3))
+        out.append(
+          _text(cx + cell / 2, cy + cell / 2 + 4, "mask", size=10.5, weight="700", fill=AMBER_DARK, anchor="middle")
         )
       else:
-        # Interior: branchless tile
-        out.append(_box(cx, cy, cell, cell, fill="#d1fae5", stroke=GREEN, rx=4, stroke_width=1.2))
+        out.append(_box(cx, cy, cell, cell, fill="#d1fae5", stroke=GREEN, rx=5, stroke_width=1.3))
         out.append(
-          _text(cx + cell / 2, cy + cell / 2 + 3.5, "full", size=9.2, weight="700", fill=GREEN_DARK, anchor="middle")
+          _text(cx + cell / 2, cy + cell / 2 + 4, "full", size=10.5, weight="700", fill=GREEN_DARK, anchor="middle")
         )
 
-  # On-chip SRAM state box to the right of the grid
-  sx, sy = 478, 124
-  out.append(_box(sx, sy, 168, 148, fill="#ffffff", stroke=GREEN_BD, rx=7))
-  out.append(_text(sx + 84, sy + 20, "On-Chip SRAM / Cache", size=11, weight="700", fill=GREEN_DARK, anchor="middle"))
-  out.append(_text(sx + 12, sy + 40, "Stage Q_tile  (BM × D)", size=10, fill=SUB, mono=True))
-  out.append(_text(sx + 12, sy + 56, "Stream K, V   (BN × D)", size=10, fill=SUB, mono=True))
+  # Right side: concise On-Chip SRAM monoid state
+  sx, sy = 512, 130
+  out.append(_box(sx, sy, 168, 156, fill="#ffffff", stroke=GREEN_BD, rx=8, stroke_width=1.2))
+  out.append(_text(sx + 84, sy + 24, "On-Chip SRAM", size=12.0, weight="700", fill=GREEN_DARK, anchor="middle"))
+  out.append(_text(sx + 14, sy + 48, "Q tile (BM×D)", size=11.0, fill=SUB, mono=True))
+  out.append(_text(sx + 14, sy + 68, "K, V   (BN×D)", size=11.0, fill=SUB, mono=True))
   out.append(
-    f'<line x1="{sx + 10}" y1="{sy + 68}" x2="{sx + 158}" y2="{sy + 68}" stroke="{BORDER}" stroke-width="1"/>\n'
+    f'<line x1="{sx + 12}" y1="{sy + 82}" x2="{sx + 156}" y2="{sy + 82}" stroke="{BORDER}" stroke-width="1"/>\n'
   )
-  out.append(_text(sx + 12, sy + 85, "Running Monoid State:", size=10.2, weight="700", fill=INK))
-  out.append(_text(sx + 12, sy + 103, "m : row max", size=10, fill=SUB, mono=True))
-  out.append(_text(sx + 12, sy + 118, "l : exp normalizer", size=10, fill=SUB, mono=True))
-  out.append(_text(sx + 12, sy + 133, "o : weighted output", size=10, fill=SUB, mono=True))
-
-  # Legend at bottom of right panel
-  ly = 294
-  out.append(_box(310, ly, 12, 12, fill="#d1fae5", stroke=GREEN, rx=2.5))
-  out.append(_text(327, ly + 10, "Branchless (j₀+BN ≤ i₀)", size=9.8, fill=INK))
-  out.append(_box(448, ly, 12, 12, fill=AMBER_BG, stroke=AMBER_BD, rx=2.5))
-  out.append(_text(465, ly + 10, "Masked diag", size=9.8, fill=INK))
-  out.append(_box(544, ly, 12, 12, fill="url(#hatch)", stroke="#cbd5e1", rx=2.5))
-  out.append(_text(561, ly + 10, "Skipped (not loaded)", size=9.8, fill=MUTED))
+  out.append(_text(sx + 14, sy + 104, "m : row max", size=11.0, weight="600", fill=INK, mono=True))
+  out.append(_text(sx + 14, sy + 124, "l : exp sum", size=11.0, weight="600", fill=INK, mono=True))
+  out.append(_text(sx + 14, sy + 144, "o : output", size=11.0, weight="600", fill=INK, mono=True))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -607,7 +429,7 @@ def gen_attention_tiling() -> str:
 
 
 def gen_pairwise_1nn() -> str:
-  w, h = 680, 276
+  w, h = 720, 268
   out = [_svg_open(w, h, "Exact 1-NN tiled pairwise fold avoids O(Q*R) distance matrix while keeping tie order")]
   out.append(
     _title(
@@ -616,60 +438,37 @@ def gen_pairwise_1nn() -> str:
     )
   )
 
-  # Left: Conceptual Q x R matrix never allocated
-  out.append(_box(20, 64, 272, 194, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(34, 84, "Logical Q × R Distance Grid (never allocated)", size=11.5, weight="700", fill=INK))
-  out.append(_text(34, 100, "At Q=1,024, R=16,384: 64 MiB eliminated", size=10.5, fill=RED_DARK))
+  # Left: Visual streaming strip across virtual Q x R matrix
+  out.append(_box(24, 66, 296, 184, fill=BG_SOFT, stroke=BORDER, rx=10))
+  out.append(_text(40, 90, "Virtual Q × R Grid", size=13.0, weight="700", fill=INK))
+  out.append(_text(40, 108, "Never allocated · 64 MiB saved", size=11.0, fill=RED_DARK))
 
-  # Draw tiled strips across R
-  gx, gy = 36, 114
-  out.append(_box(gx, gy, 240, 108, fill="#ffffff", stroke=BORDER, dash="4,3", rx=5))
-  # Active query strip (row band)
-  out.append(_box(gx + 2, gy + 24, 236, 30, fill=GREEN_BG, stroke=GREEN_BD, rx=3))
-  # Active tile inside strip
-  out.append(_box(gx + 60, gy + 26, 56, 26, fill="#d1fae5", stroke=GREEN, rx=3, stroke_width=1.5))
-  out.append(_text(gx + 88, gy + 43, "16×128", size=9.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
-  # Completed tile to the left
-  out.append(_box(gx + 4, gy + 26, 52, 26, fill=BG_LIGHT, stroke=BORDER, rx=3))
-  out.append(_text(gx + 30, gy + 43, "done", size=9, fill=MUTED, anchor="middle"))
-  # Arrow moving right across reference blocks
-  out.append(_arrow(gx + 120, gy + 39, gx + 174, gy + 39, color=GREEN_DARK, marker="arr-green", width=1.6))
-  out.append(_text(gx + 206, gy + 42, "r₀ += 128", size=9.2, weight="600", fill=GREEN_DARK, anchor="middle", mono=True))
+  gx, gy = 40, 122
+  out.append(_box(gx, gy, 264, 86, fill="#ffffff", stroke=BORDER, dash="4,3", rx=6))
+  out.append(_box(gx + 4, gy + 24, 256, 36, fill=GREEN_BG, stroke=GREEN_BD, rx=4))
+  out.append(_box(gx + 8, gy + 28, 56, 28, fill=BG_LIGHT, stroke=BORDER, rx=4))
+  out.append(_text(gx + 36, gy + 46, "done", size=10.5, fill=MUTED, anchor="middle"))
+  out.append(_box(gx + 70, gy + 28, 68, 28, fill="#d1fae5", stroke=GREEN, rx=4, stroke_width=1.6))
+  out.append(_text(gx + 104, gy + 46, "16×128", size=11.0, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_arrow(gx + 144, gy + 42, gx + 190, gy + 42, color=GREEN_DARK, marker="arr-green", width=1.8))
+  out.append(_text(gx + 226, gy + 46, "r₀+=128", size=10.5, weight="600", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_text(40, 232, "8 KiB L1 (CPU) · 16 KiB SRAM (GPU)", size=11.0, weight="600", fill=GREEN_DARK))
 
-  out.append(
-    _text(gx + 120, gy + 74, "One query strip (16 rows) per thread / block", size=10, fill=SUB, anchor="middle")
-  )
-  out.append(
-    _text(gx + 120, gy + 92, "Left-to-right reference order keeps first-index ties", size=10, fill=SUB, anchor="middle")
-  )
+  out.append(_arrow(328, 158, 364, 158, color=GREEN_DARK, marker="arr-green", width=2.4))
 
-  out.append(_text(34, 244, "Scratch: 8 KiB L1 (CPU) · 16 KiB SRAM (GPU)", size=10.3, weight="600", fill=GREEN_DARK))
+  # Right: Ordered Carry Reduction
+  out.append(_box(372, 66, 324, 184, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.4))
+  out.append(_text(388, 90, "Ordered Carry Reduction", size=13.0, weight="700", fill=GREEN_DARK))
+  out.append(_text(388, 108, "Tiles merge strictly left-to-right", size=11.0, fill=SUB))
 
-  # Arrow to right panel
-  out.append(_arrow(298, 160, 326, 160, color=GREEN_DARK, marker="arr-green", width=2.0))
+  for i, val in enumerate(["(d₀, i₀)", "(d₁, i₁)", "(d₂, i₂)"]):
+    tx = 388 + i * 100
+    out.append(_pill(tx, 126, 88, 32, val, fill="#ffffff", stroke=GREEN_BD, ink=GREEN_DARK, mono=True, size=11.0))
+    out.append(_arrow(tx + 44, 160, 534, 190, color=GREEN_DARK, marker="arr-green", width=1.5))
 
-  # Right: Ordered Carry Merge
-  out.append(_box(334, 64, 326, 194, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(350, 84, "Ordered Carry Reduction", size=12, weight="700", fill=GREEN_DARK))
-  out.append(_text(350, 100, "Each tile produces local winner (d_tile, r₀ + arg);", size=10.5, fill=SUB))
-  out.append(_text(350, 115, "merged strictly left-to-right in global index order.", size=10.5, fill=SUB))
-
-  # 3 tile summary pills merging into final winner
-  tiles = [("Tile 0", "(d₀, idx₀)"), ("Tile 1", "(d₁, idx₁)"), ("Tile 2", "(d₂, idx₂)")]
-  for i, (lbl, val) in enumerate(tiles):
-    tx = 350 + i * 102
-    out.append(_box(tx, 128, 92, 46, fill="#ffffff", stroke=GREEN_BD, rx=6))
-    out.append(_text(tx + 46, 146, lbl, size=10, weight="700", fill=GREEN_DARK, anchor="middle"))
-    out.append(_text(tx + 46, 163, val, size=9.8, fill=SUB, anchor="middle", mono=True))
-    out.append(_arrow(tx + 46, 174, 497, 200, color=GREEN_DARK, marker="arr-green", width=1.3))
-
-  out.append(_box(363, 202, 268, 42, fill="#ffffff", stroke=GREEN, rx=6, stroke_width=1.5))
-  out.append(
-    _text(
-      497, 220, "merge(a, b):  a if a.d <= b.d else b", size=10.2, weight="700", fill=INK, anchor="middle", mono=True
-    )
-  )
-  out.append(_text(497, 236, "Exact NumPy argmin tie & NaN semantics", size=10, fill=GREEN_DARK, anchor="middle"))
+  out.append(_box(392, 192, 284, 44, fill="#ffffff", stroke=GREEN, rx=8, stroke_width=1.5))
+  out.append(_text(534, 212, "a if a.d <= b.d else b", size=11.5, weight="700", fill=INK, anchor="middle", mono=True))
+  out.append(_text(534, 229, "Exact first-index ties & NaNs", size=10.5, fill=GREEN_DARK, anchor="middle"))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -681,108 +480,54 @@ def gen_pairwise_1nn() -> str:
 
 
 def gen_chunkwise_scan() -> str:
-  w, h = 680, 290
+  w, h = 720, 286
   out = [_svg_open(w, h, "Chunkwise state-space duality turns an O(T) serial recurrence into parallel 4-step chunks")]
   out.append(
     _title(
       "Chunkwise State-Space Duality",
-      "Rewrites a serial O(T) recurrence into 64× shorter inter-chunk scan + parallel matmuls (C = 64).",
+      "Rewrites a serial O(T) recurrence into a 64× shorter scan + parallel matmuls.",
     )
   )
 
   # Top strip: Serial recurrence
-  out.append(_box(20, 62, 640, 62, fill=RED_BG, stroke=RED_BD))
-  out.append(_text(34, 80, "Before: Serial for-loop  (O(T) depth · 1 core)", size=11.5, weight="700", fill=RED_DARK))
+  out.append(_box(24, 66, 672, 66, fill=RED_BG, stroke=RED_BD, rx=10, stroke_width=1.3))
+  out.append(_text(40, 88, "Before: Serial O(T) Loop", size=12.5, weight="700", fill=RED_DARK))
   out.append(
-    _text(644, 80, "S = a[t]·S + k[t] ⊗ v[t]", size=10.2, weight="600", fill=RED_DARK, mono=True, anchor="end")
+    _text(680, 88, "S = a[t]·S + k[t] ⊗ v[t]", size=11.2, weight="600", fill=RED_DARK, mono=True, anchor="end")
   )
-  serial_labels = ["t = 0", "t = 1", "t = 2", "t = 3", "…", "t = T−1"]
-  for i, lbl in enumerate(serial_labels):
-    bx = 34 + i * 106
-    out.append(_pill(bx, 90, 76, 24, lbl, fill="#ffffff", stroke=RED_BD, ink=RED_DARK, mono=True, size=9.8))
-    if i < len(serial_labels) - 1:
-      out.append(_arrow(bx + 76, 102, bx + 104, 102, color=RED, marker="arr-red", width=1.4))
+  for i, lbl in enumerate(["t=0", "t=1", "t=2", "…", "t=T−1"]):
+    bx = 40 + i * 134
+    out.append(_pill(bx, 98, 92, 24, lbl, fill="#ffffff", stroke=RED_BD, ink=RED_DARK, mono=True, size=11.0))
+    if i < 4:
+      out.append(_arrow(bx + 94, 110, bx + 130, 110, color=RED, marker="arr-red", width=1.6))
 
-  # Down arrow
-  out.append(_arrow(340, 124, 340, 144, color=GREEN_DARK, marker="arr-green", width=2.0))
+  out.append(_arrow(360, 134, 360, 156, color=GREEN_DARK, marker="arr-green", width=2.4))
 
   # Bottom panel: 4 parallel chunkwise steps
-  out.append(_box(20, 148, 640, 126, fill=GREEN_BG, stroke=GREEN_BD))
+  out.append(_box(24, 160, 672, 110, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.4))
   out.append(
     _text(
-      34,
-      168,
-      "After: Parallel 4-Step Chunkwise Scan  (C = 64 · division-free · Tensor Core ready)",
-      size=11.5,
+      40,
+      184,
+      "After: 4-Step Parallel Chunkwise Scan  (C = 64 · Tensor Core Ready)",
+      size=12.5,
       weight="700",
       fill=GREEN_DARK,
     )
   )
 
   steps = [
-    (
-      34,
-      180,
-      142,
-      80,
-      "#ffffff",
-      GREEN_BD,
-      GREEN_DARK,
-      "Step 1 · Parallel",
-      "Intra-chunk matmul",
-      "Y_intra = (Q@Kᵀ·L)@V",
-      "All T/C chunks at once",
-    ),
-    (
-      190,
-      180,
-      142,
-      80,
-      BLUE_BG,
-      BLUE_BD,
-      BLUE_DARK,
-      "Step 2 · Parallel",
-      "Chunk summaries",
-      "B[c] = K_s[c]ᵀ @ V[c]",
-      "One matmul per chunk",
-    ),
-    (
-      346,
-      180,
-      142,
-      80,
-      AMBER_BG,
-      AMBER_BD,
-      AMBER_DARK,
-      "Step 3 · 64× Shorter",
-      "Inter-chunk scan",
-      "S[c+1] = A·S[c] + B[c]",
-      "Tiny T/64 recurrence",
-    ),
-    (
-      502,
-      180,
-      144,
-      80,
-      "#ffffff",
-      GREEN_BD,
-      GREEN_DARK,
-      "Step 4 · Parallel",
-      "Off-diag readout",
-      "Y = Y_intra + Q@S[c]",
-      "Flows into WMMA/SIMD",
-    ),
+    (40, "#ffffff", GREEN_BD, GREEN_DARK, "1. Intra-chunk", "Parallel matmul"),
+    (204, BLUE_BG, BLUE_BD, BLUE_DARK, "2. Summaries", "B[c] = Kᵀ @ V"),
+    (368, AMBER_BG, AMBER_BD, AMBER_DARK, "3. Inter-chunk", "T/64 short scan"),
+    (532, "#ffffff", GREEN_BD, GREEN_DARK, "4. Readout", "Y + Q @ S[c]"),
   ]
-  for x, y, bw, bh, fill, stroke, hdr, k, t, eq, note in steps:
-    out.append(_box(x, y, bw, bh, fill=fill, stroke=stroke, rx=6))
-    out.append(_text(x + bw / 2, y + 17, k, size=9.5, weight="700", fill=hdr, anchor="middle"))
-    out.append(_text(x + bw / 2, y + 33, t, size=10.8, weight="700", fill=INK, anchor="middle"))
-    out.append(_text(x + bw / 2, y + 51, eq, size=9.2, fill=SUB, anchor="middle", mono=True))
-    out.append(_text(x + bw / 2, y + 69, note, size=9.5, fill=MUTED, anchor="middle"))
-
-  out.append(_arrow(176, 220, 188, 220, color=GREEN_DARK, marker="arr-green", width=1.4))
-  out.append(_arrow(332, 220, 344, 220, color=GREEN_DARK, marker="arr-green", width=1.4))
-  out.append(_arrow(488, 220, 500, 220, color=GREEN_DARK, marker="arr-green", width=1.4))
+  for idx, (x, fill, stroke, hdr, title, sub) in enumerate(steps):
+    out.append(_box(x, 198, 148, 58, fill=fill, stroke=stroke, rx=8, stroke_width=1.2))
+    out.append(_text(x + 74, 222, title, size=12.0, weight="700", fill=hdr, anchor="middle"))
+    out.append(_text(x + 74, 244, sub, size=10.8, weight="500", fill=SUB, anchor="middle", mono=(idx in (1, 3))))
+    if idx < 3:
+      out.append(_arrow(x + 150, 227, x + 162, 227, color=GREEN_DARK, marker="arr-green", width=1.8))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -794,98 +539,91 @@ def gen_chunkwise_scan() -> str:
 
 
 def gen_autodiff_modes() -> str:
-  w, h = 680, 236
+  """Visual-abstract JVP vs VJP flow (docs/assets/diag-autodiff-modes.svg)."""
+  w, h = 720, 232
   out = [_svg_open(w, h, "Forward-mode JVP vs reverse-mode VJP data flow")]
   out.append(
     _title(
       "Forward Mode (JVP) vs. Reverse Mode (VJP)",
-      "Choose forward mode when outputs m >> inputs n, and reverse mode when inputs n >> outputs m.",
+      "JVP scales with inputs n (O(1) memory); VJP scales with outputs m (ideal for scalar loss).",
     )
   )
 
-  # Forward mode row
-  out.append(_box(20, 62, 640, 70, fill=BG_SOFT, stroke=BORDER))
-  out.append(_text(36, 84, "Forward Mode  (par.jvp / par.jacfwd)", size=12, weight="700", fill=BLUE_DARK))
-  out.append(_text(36, 100, "Cost scales with inputs n · O(1) memory, no backward tape", size=10.5, fill=SUB))
-  out.append(_pill(340, 82, 82, 28, "(x, v)", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, mono=True, size=10.5))
-  out.append(_arrow(422, 96, 450, 96, color=BLUE_DARK, marker="arr-blue", width=1.6))
-  out.append(_pill(452, 82, 80, 28, "f  +  df", fill="#ffffff", stroke=BLUE_BD, ink=INK, mono=True, size=10.5))
-  out.append(_arrow(532, 96, 560, 96, color=BLUE_DARK, marker="arr-blue", width=1.6))
-  out.append(_pill(562, 82, 84, 28, "(y, J·v)", fill=BLUE_BG, stroke=BLUE_BD, ink=BLUE_DARK, mono=True, size=10.5))
+  # Forward lane
+  out.append(_box(24, 66, 672, 66, fill=BLUE_BG, stroke=BLUE_BD, rx=10, stroke_width=1.3))
+  out.append(_text(40, 92, "Forward (JVP)", size=13.0, weight="700", fill=BLUE_DARK))
+  out.append(_text(40, 113, "m ≫ n  ·  O(1) memory", size=11.0, weight="500", fill=SUB))
+  out.append(_pill(290, 83, 88, 30, "(x, v)", fill="#ffffff", stroke=BLUE_BD, ink=BLUE_DARK, mono=True, size=11.5))
+  out.append(_arrow(382, 98, 424, 98, color=BLUE_DARK, marker="arr-blue", width=2.0))
+  out.append(_pill(428, 83, 94, 30, "f  +  df", fill="#ffffff", stroke=BLUE_DARK, ink=INK, mono=True, size=11.5))
+  out.append(_arrow(526, 98, 568, 98, color=BLUE_DARK, marker="arr-blue", width=2.0))
+  out.append(_pill(572, 83, 102, 30, "(y, J·v)", fill=BLUE_DARK, stroke=BLUE_DARK, ink="#ffffff", mono=True, size=11.5))
 
-  # Reverse mode row
-  out.append(_box(20, 144, 640, 78, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(36, 166, "Reverse Mode  (par.grad / par.vjp / par.jacrev)", size=12, weight="700", fill=GREEN_DARK))
-  out.append(_text(36, 182, "Cost scales with outputs m · ideal for scalar training losses", size=10.5, fill=SUB))
-  out.append(_pill(340, 154, 82, 24, "x", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=10))
-  out.append(_arrow(422, 166, 450, 166, color=MUTED, marker="arr", width=1.4))
-  out.append(_pill(452, 154, 80, 24, "forward f", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=9.8))
-  out.append(_arrow(532, 166, 560, 166, color=MUTED, marker="arr", width=1.4))
-  out.append(_pill(562, 154, 84, 24, "y (+ stats)", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=9.5))
+  # Reverse lane
+  out.append(_box(24, 144, 672, 74, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.3))
+  out.append(_text(40, 174, "Reverse (VJP)", size=13.0, weight="700", fill=GREEN_DARK))
+  out.append(_text(40, 195, "n ≫ m  ·  scalar loss", size=11.0, weight="500", fill=SUB))
+  out.append(_pill(290, 152, 88, 24, "x", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=11.0))
+  out.append(_arrow(382, 164, 424, 164, color=MUTED, width=1.6))
+  out.append(_pill(428, 152, 94, 24, "forward f", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=11.0))
+  out.append(_arrow(526, 164, 568, 164, color=MUTED, width=1.6))
+  out.append(_pill(572, 152, 102, 24, "y + stats", fill="#ffffff", stroke=BORDER, ink=INK, mono=True, size=11.0))
 
-  out.append(_pill(340, 188, 82, 24, "uᵀ · J", fill="#ffffff", stroke=GREEN, ink=GREEN_DARK, mono=True, size=10))
-  out.append(_arrow(450, 200, 424, 200, color=GREEN_DARK, marker="arr-green", width=1.5))
-  out.append(_pill(452, 188, 80, 24, "pullback", fill="#ffffff", stroke=GREEN, ink=GREEN_DARK, mono=True, size=9.8))
-  out.append(_arrow(560, 200, 534, 200, color=GREEN_DARK, marker="arr-green", width=1.5))
-  out.append(_pill(562, 188, 84, 24, "seed u", fill="#ffffff", stroke=GREEN, ink=GREEN_DARK, mono=True, size=9.8))
+  out.append(_pill(290, 186, 88, 24, "uᵀ·J", fill=GREEN_DARK, stroke=GREEN_DARK, ink="#ffffff", mono=True, size=11.0))
+  out.append(_arrow(424, 198, 382, 198, color=GREEN_DARK, marker="arr-green", width=2.0))
+  out.append(
+    _pill(428, 186, 94, 24, "pullback", fill="#ffffff", stroke=GREEN_DARK, ink=GREEN_DARK, mono=True, size=11.0)
+  )
+  out.append(_arrow(568, 198, 526, 198, color=GREEN_DARK, marker="arr-green", width=2.0))
+  out.append(
+    _pill(572, 186, 102, 24, "seed u", fill="#ffffff", stroke=GREEN_DARK, ink=GREEN_DARK, mono=True, size=11.0)
+  )
 
   out.append("</svg>\n")
   return "".join(out)
 
 
 def gen_rematerialization() -> str:
-  w, h = 680, 204
-  out = [_svg_open(w, h, "Algebraic rematerialization replaces O(T^2) backward tapes with on-chip tile recomputation")]
+  """Visual-abstract memory footprint comparison for algebraic rematerialization."""
+  w, h = 720, 224
+  out = [
+    _svg_open(w, h, "Data-parallel rematerialization replaces O(T^2) backward tapes with O(T*D) sufficient statistics")
+  ]
   out.append(
     _title(
-      "Algebraic Rematerialization in Reverse-Mode AD",
-      "Substitutes sufficient-statistic adjoints so backward never allocates O(T²) or O(M·V) tapes.",
+      "Rematerialization in Reverse-Mode AD",
+      "Saves compact sufficient statistics instead of materializing O(T²) or O(M·V) tapes.",
     )
   )
 
-  # Left box: Naive tape
-  out.append(_box(20, 64, 294, 122, fill=RED_BG, stroke=RED_BD))
-  out.append(_text(36, 86, "Naive Reverse-Mode Tape", size=12, weight="700", fill=RED_DARK))
-  out.append(_text(36, 108, "Saves full score & probability matrices:", size=10.5, fill=SUB))
-  out.append(
-    _pill(
-      36,
-      118,
-      260,
-      26,
-      "S (T×T), P (T×T)  or  logits (M×V)",
-      fill="#ffffff",
-      stroke=RED_BD,
-      ink=RED_DARK,
-      mono=True,
-      size=9.8,
-    )
-  )
-  out.append(_text(36, 168, "O(T²) / O(M·V) DRAM traffic & memory blow-up", size=10.2, weight="600", fill=RED_DARK))
+  # Left visual: huge red T x T matrix block
+  out.append(_box(24, 66, 304, 140, fill=RED_BG, stroke=RED_BD, rx=10, stroke_width=1.3))
+  out.append(_text(40, 90, "Naive Backward Tape", size=13.0, weight="700", fill=RED_DARK))
+  # Big T x T square visual
+  out.append(_box(44, 104, 84, 84, fill="#fecaca", stroke=RED, rx=6, stroke_width=1.5))
+  out.append(_text(86, 143, "S, P", size=12.5, weight="700", fill=RED_DARK, anchor="middle", mono=True))
+  out.append(_text(86, 161, "T × T", size=11.5, weight="600", fill=RED_DARK, anchor="middle", mono=True))
+  out.append(_text(144, 134, "O(T²) DRAM", size=12.5, weight="700", fill=RED_DARK))
+  out.append(_text(144, 155, "Full score & prob", size=11.0, weight="500", fill=SUB))
+  out.append(_text(144, 173, "matrices saved", size=11.0, weight="500", fill=SUB))
 
-  out.append(_arrow(318, 125, 358, 125, color=GREEN_DARK, marker="arr-green", width=2.2))
+  # Center arrow
+  out.append(_arrow(336, 136, 382, 136, color=GREEN_DARK, marker="arr-green", width=2.6))
 
-  # Right box: Algebraic VJP
-  out.append(_box(364, 64, 296, 122, fill=GREEN_BG, stroke=GREEN_BD))
-  out.append(_text(380, 86, "Parakeet Algebraic VJP / HVP", size=12, weight="700", fill=GREEN_DARK))
-  out.append(_text(380, 108, "Saves only compact O(T·D) sufficient stats:", size=10.5, fill=SUB))
-  out.append(
-    _pill(
-      380,
-      118,
-      264,
-      26,
-      "(Q, K, V, O, lse)  or  (H, W, y, lse)",
-      fill="#ffffff",
-      stroke=GREEN,
-      ink=INK,
-      mono=True,
-      size=9.8,
-    )
-  )
-  out.append(
-    _text(380, 168, "Recomputes P = exp(S − lse) tile-by-tile on-chip", size=10.2, weight="600", fill=GREEN_DARK)
-  )
+  # Right visual: slim T x D vector + tiny SRAM tile
+  out.append(_box(390, 66, 306, 140, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.4))
+  out.append(_text(406, 90, "Parakeet Rematerialized VJP", size=13.0, weight="700", fill=GREEN_DARK))
+  # Slim T x D bar + tiny lse strip
+  out.append(_box(410, 104, 28, 84, fill="#bbf7d0", stroke=GREEN_DARK, rx=5, stroke_width=1.4))
+  out.append(_text(424, 150, "O", size=11.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_box(444, 104, 14, 84, fill=GREEN_DARK, stroke=GREEN_DARK, rx=4, stroke_width=1.0))
+  out.append(_text(451, 200, "lse", size=10.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  # Tiny SRAM tile recompute icon
+  out.append(_box(472, 128, 34, 34, fill="#ffffff", stroke=GREEN, rx=5, stroke_width=1.5, dash="3,2"))
+  out.append(_text(489, 149, "tile", size=10.5, weight="700", fill=GREEN_DARK, anchor="middle", mono=True))
+  out.append(_text(520, 134, "O(T·D) saved", size=12.5, weight="700", fill=GREEN_DARK))
+  out.append(_text(520, 155, "Recompute P on-chip", size=11.0, weight="500", fill=SUB))
+  out.append(_text(520, 173, "tile-by-tile in SRAM", size=11.0, weight="500", fill=SUB))
 
   out.append("</svg>\n")
   return "".join(out)
@@ -1428,63 +1166,83 @@ def gen_op_index_tile() -> str:
 
 
 def gen_operator_basis() -> str:
-  w, h = 680, 316
-  out = [
-    _svg_open(
-      w,
-      h,
-      "Parakeet index-space operator basis: six irreducible dependence patterns, IndexFilter shortcut, and IndexTile schedule",
-    )
-  ]
+  """Visual-abstract 5-op data-parallel basis with topology glyphs (docs/assets/diag-operator-basis.svg)."""
+  w, h = 720, 266
+  teal_bg, teal_bd, teal_dark = "#f0fdfa", "#0d9488", "#0f766e"
+  out = [_svg_open(w, h, "Parakeet 5-operator data-parallel basis with topology glyphs and IndexTile schedule")]
   out.append(
     _title(
-      "The Index-Space Operator Basis",
-      "Six irreducible patterns, one 0/1 shortcut (IndexFilter), and one optimizer schedule (IndexTile).",
+      "The 5-Operator Data-Parallel Basis",
+      "Five core dependence patterns cover dense, ragged, recursive, and sparse kernels.",
     )
   )
 
-  # Band 1: Regular & Associative Basis (Green)
-  out.append(_text(20, 74, "REGULAR & ASSOCIATIVE BASIS  (IRREDUCIBLE)", size=9.4, weight="700", fill=GREEN_DARK))
-  row1 = [
-    ("IndexMap", "0 deps · N-D 1-to-1", "Independent parallel grid", "Any rank · pure body"),
-    ("IndexReduce", "N-to-1 · N-D + Carry", "Tree / ordered fold + where", "Multi-fold · multi-carry"),
-    ("IndexScan", "1D causal prefix chain", "3-stage / chunked GEMM", "Nests in Map for N-D"),
+  ops_spec = [
+    ("Map", "1-to-1", "parallel grid", GREEN_BG, GREEN_BD, GREEN_DARK, "map"),
+    ("Reduce", "N-to-1", "monoid fold", GREEN_BG, GREEN_BD, GREEN_DARK, "reduce"),
+    ("Recur", "causal", "scan & wave", teal_bg, teal_bd, teal_dark, "recur"),
+    ("Expand", "1-to-K", "filter & CSR", BLUE_BG, BLUE_BD, BLUE_DARK, "expand"),
+    ("Scatter", "N-to-M", "indexed fold", BLUE_BG, BLUE_BD, BLUE_DARK, "scatter"),
   ]
-  cw, ch, gap = 204, 74, 14
-  for i, (name, topo, desc, gen) in enumerate(row1):
-    x = 20 + i * (cw + gap)
-    out.append(_box(x, 82, cw, ch, fill=GREEN_BG, stroke=GREEN_BD, rx=7))
-    out.append(_text(x + 12, 100, name, size=11.5, weight="700", fill=GREEN_DARK, mono=True))
-    out.append(_text(x + 12, 116, topo, size=9.6, weight="600", fill=INK))
-    out.append(_text(x + 12, 131, desc, size=9.4, fill=SUB))
-    out.append(_text(x + 12, 146, gen, size=9.0, fill=GREEN_DARK, mono=True))
+  cw, ch, gap = 124, 128, 13
+  for i, (name, tag, sub, fill, stroke, ink, kind) in enumerate(ops_spec):
+    x = 24 + i * (cw + gap)
+    y = 66
+    out.append(_box(x, y, cw, ch, fill=fill, stroke=stroke, rx=10, stroke_width=1.4))
+    out.append(_text(x + cw / 2, y + 24, name, size=13.5, weight="700", fill=ink, anchor="middle", mono=True))
+    # Crisp miniature topology glyph (y = 98..136)
+    gx, gy = x + 22, y + 40
+    if kind == "map":
+      for k in range(4):
+        xx = gx + 10 + k * 20
+        out.append(f'<circle cx="{xx}" cy="{gy}" r="3.5" fill="{ink}"/>\n')
+        out.append(f'<line x1="{xx}" y1="{gy + 5}" x2="{xx}" y2="{gy + 26}" stroke="{ink}" stroke-width="1.8"/>\n')
+        out.append(f'<circle cx="{xx}" cy="{gy + 31}" r="3.5" fill="{ink}"/>\n')
+    elif kind == "reduce":
+      for k in range(4):
+        xx = gx + 10 + k * 20
+        out.append(f'<circle cx="{xx}" cy="{gy}" r="3.5" fill="{ink}"/>\n')
+        out.append(f'<line x1="{xx}" y1="{gy + 4}" x2="{gx + 40}" y2="{gy + 28}" stroke="{ink}" stroke-width="1.6"/>\n')
+      out.append(f'<circle cx="{gx + 40}" cy="{gy + 31}" r="5.5" fill="{ink}"/>\n')
+    elif kind == "recur":
+      for k in range(4):
+        xx = gx + 10 + k * 20
+        out.append(f'<circle cx="{xx}" cy="{gy + 16}" r="4" fill="{ink}"/>\n')
+        if k < 3:
+          out.append(
+            f'<line x1="{xx + 5}" y1="{gy + 16}" x2="{xx + 14}" y2="{gy + 16}" stroke="{ink}" stroke-width="2.0"/>\n'
+          )
+    elif kind == "expand":
+      out.append(f'<circle cx="{gx + 18}" cy="{gy}" r="4" fill="{ink}"/>\n')
+      out.append(f'<circle cx="{gx + 60}" cy="{gy}" r="4" fill="{ink}" fill-opacity="0.35"/>\n')
+      for tx in (gx + 6, gx + 20, gx + 34):
+        out.append(f'<line x1="{gx + 18}" y1="{gy + 5}" x2="{tx}" y2="{gy + 27}" stroke="{ink}" stroke-width="1.6"/>\n')
+        out.append(f'<circle cx="{tx}" cy="{gy + 31}" r="3.5" fill="{ink}"/>\n')
+      out.append(
+        f'<line x1="{gx + 60}" y1="{gy + 5}" x2="{gx + 64}" y2="{gy + 27}" stroke="{ink}" stroke-width="1.6"/>\n'
+      )
+      out.append(f'<circle cx="{gx + 64}" cy="{gy + 31}" r="3.5" fill="{ink}"/>\n')
+    else:  # scatter
+      src_x = (gx + 10, gx + 30, gx + 50, gx + 70)
+      dst_x = (gx + 54, gx + 18, gx + 54, gx + 36)
+      for sx, dx in zip(src_x, dst_x):
+        out.append(f'<circle cx="{sx}" cy="{gy}" r="3.5" fill="{ink}"/>\n')
+        out.append(f'<line x1="{sx}" y1="{gy + 4}" x2="{dx}" y2="{gy + 27}" stroke="{ink}" stroke-width="1.6"/>\n')
+      for dx in (gx + 18, gx + 36, gx + 54):
+        out.append(f'<circle cx="{dx}" cy="{gy + 31}" r="4.5" fill="{ink}"/>\n')
 
-  # Band 2: Irregular & Multi-Axis Basis (Blue)
-  out.append(
-    _text(20, 174, "IRREGULAR & MULTI-AXIS BASIS  (IRREDUCIBLE + 0/1 SHORTCUT)", size=9.4, weight="700", fill=BLUE_DARK)
-  )
-  row2 = [
-    ("IndexExpand", "1-to-K ragged CSR", "Count → scan → parallel emit", "IndexFilter = 0/1 shortcut"),
-    ("IndexScatter", "N-D colliding writes", "Privatized CPU / GPU atomic", "Multi-channel · gather adj."),
-    ("IndexWavefront", "Multi-axis causal cone", "Parallel anti-diag ring buffer", "2D today · N-D (#116)"),
-  ]
-  for i, (name, topo, desc, gen) in enumerate(row2):
-    x = 20 + i * (cw + gap)
-    out.append(_box(x, 182, cw, ch, fill=BLUE_BG, stroke=BLUE_BD, rx=7))
-    out.append(_text(x + 12, 200, name, size=11.5, weight="700", fill=BLUE_DARK, mono=True))
-    out.append(_text(x + 12, 216, topo, size=9.6, weight="600", fill=INK))
-    out.append(_text(x + 12, 231, desc, size=9.4, fill=SUB))
-    out.append(_text(x + 12, 246, gen, size=9.0, fill=BLUE_DARK, mono=True))
+    out.append(_text(x + cw / 2, y + 98, tag, size=11.5, weight="700", fill=INK, anchor="middle"))
+    out.append(_text(x + cw / 2, y + 116, sub, size=10.8, weight="500", fill=SUB, anchor="middle"))
 
-  # Band 3: Optimizer-derived schedule (Amber)
-  out.append(_box(20, 268, 640, 36, fill=AMBER_BG, stroke=AMBER_BD, rx=7))
-  out.append(_text(34, 290, "IndexTile", size=11.5, weight="700", fill=AMBER_DARK, mono=True))
+  # Bottom schedule ribbon
+  out.append(_box(24, 210, 672, 40, fill=AMBER_BG, stroke=AMBER_BD, rx=9, stroke_width=1.3))
+  out.append(_text(42, 234, "IndexTile", size=12.5, weight="700", fill=AMBER_DARK, mono=True))
   out.append(
     _text(
-      112,
-      290,
-      "Derived from Map + Reduce · N-D composable cache / SRAM / matrix-unit blocking (TileStage)",
-      size=9.5,
+      132,
+      234,
+      "Optimizer schedule · cache, SRAM & tensor-core blocking (not a 6th op)",
+      size=11.5,
       weight="600",
       fill=INK,
     )
@@ -1495,117 +1253,86 @@ def gen_operator_basis() -> str:
 
 
 def gen_arrow_wrappers() -> str:
-  w, h = 680, 320
+  """Visual-abstract funnel from ecosystem libraries to 5-op IR (docs/assets/diag-arrow-wrappers.svg)."""
+  w, h = 720, 296
+  teal_bg, teal_bd, teal_dark = "#f0fdfa", "#0d9488", "#0f766e"
   out = [
-    _svg_open(
-      w,
-      h,
-      "Thin library wrappers (numpy, scipy, arrow, pandas) lower onto Parakeet compile-time records and core Index* primitives",
-    )
+    _svg_open(w, h, "Library adapters lower NumPy, SciPy, PyTorch, Arrow, and pandas into records and 5 core operators")
   ]
   out.append(
     _title(
-      "Library Adapters → Core Index* Primitives",
-      "Thin wrappers map NumPy, SciPy, Arrow, and pandas onto records and existing IR.",
+      "Library Adapters → 5-Op Core IR",
+      "Thin frontends dissolve external containers into zero-copy records — zero library-specific IR.",
     )
   )
 
-  # Tier 1: Explicit Wrapper Submodules (Blue)
-  out.append(
-    _text(
-      20,
-      74,
-      "1. EXPLICIT WRAPPER MODULES  (CLEAR SUPPORTED / UNSUPPORTED BOUNDARIES)",
-      size=9.2,
-      weight="700",
-      fill=BLUE_DARK,
-    )
-  )
-  wrappers = [
-    ("parakeet.numpy", "ufuncs · linalg · random"),
-    ("parakeet.scipy", "special · linalg · cdist · lfilter"),
-    ("parakeet.arrow", "C Data PyCapsule · zero-copy"),
-    ("parakeet.pandas", "Series · DataFrame · GroupBy"),
+  # Top row: 5 clean library pills converging via smooth Bezier curves
+  libs = [
+    ("NumPy", "arrays"),
+    ("PyTorch", "tensors"),
+    ("SciPy", "linalg"),
+    ("Arrow", "PyCapsule"),
+    ("pandas", "frames"),
   ]
-  ww, wh, wgap = 151, 46, 12
-  for i, (name, sub) in enumerate(wrappers):
-    x = 20 + i * (ww + wgap)
-    out.append(_box(x, 82, ww, wh, fill=BLUE_BG, stroke=BLUE_BD, rx=6))
-    out.append(_text(x + ww / 2, 101, name, size=10.0, weight="700", fill=BLUE_DARK, mono=True, anchor="middle"))
-    out.append(_text(x + ww / 2, 117, sub, size=8.6, fill=SUB, anchor="middle"))
-    out.append(_arrow(x + ww / 2, 128, x + ww / 2, 152, color=BLUE_DARK, marker="arr-blue", width=1.4))
-
-  # Tier 2: General Compile-Time Records & Protocols (Amber)
-  out.append(_box(20, 154, 640, 52, fill=AMBER_BG, stroke=AMBER_BD, rx=7))
-  out.append(
-    _text(
-      34,
-      173,
-      "2. GENERAL COMPILE-TIME RECORDS & PROTOCOLS  (NO LIBRARY-SPECIFIC IR)",
-      size=9.2,
-      weight="700",
-      fill=AMBER_DARK,
+  lw, lh, lgap = 124, 48, 13
+  for i, (name, sub) in enumerate(libs):
+    x = 24 + i * (lw + lgap)
+    out.append(_box(x, 66, lw, lh, fill=BLUE_BG, stroke=BLUE_BD, rx=9, stroke_width=1.3))
+    out.append(_text(x + lw / 2, 87, name, size=12.5, weight="700", fill=BLUE_DARK, anchor="middle"))
+    out.append(_text(x + lw / 2, 104, sub, size=10.8, weight="500", fill=SUB, anchor="middle"))
+    cx = x + lw / 2
+    out.append(
+      f'<path d="M {cx:.1f} 114 C {cx:.1f} 136, 360 128, 360 144" fill="none" stroke="{BLUE_BD}" stroke-width="1.6"/>\n'
     )
+
+  out.append(_arrow(360, 136, 360, 146, color=BLUE_DARK, marker="arr-blue", width=1.8))
+
+  # Middle tier: Zero-copy compile-time records
+  out.append(_box(64, 148, 592, 48, fill=AMBER_BG, stroke=AMBER_BD, rx=10, stroke_width=1.3))
+  out.append(
+    _text(360, 168, "Compile-Time Zero-Copy Records", size=12.0, weight="700", fill=AMBER_DARK, anchor="middle")
   )
   out.append(
     _text(
-      34,
-      193,
-      "Record + Python dunders  ·  MaskedArray(data, valid)  ·  Table(columns)  ·  RaggedArray  ·  FrozenHashTable",
-      size=9.5,
+      360,
+      186,
+      "Table  ·  MaskedArray  ·  RaggedArray  ·  EncodedArray",
+      size=11.2,
       weight="600",
       fill=INK,
+      anchor="middle",
+      mono=True,
     )
   )
-  out.append(_arrow(340, 206, 340, 230, color=GREEN_DARK, marker="arr-green", width=1.8))
 
-  # Tier 3: Core Index* Primitives (Green)
-  out.append(_box(20, 232, 640, 74, fill=GREEN_BG, stroke=GREEN_BD, rx=7))
+  out.append(_arrow(360, 196, 360, 218, color=teal_dark, marker="arr-teal", width=2.2))
+
+  # Bottom tier: 5-op IR pills
+  out.append(_box(24, 220, 672, 60, fill=teal_bg, stroke=teal_bd, rx=10, stroke_width=1.5))
   out.append(
     _text(
-      34,
-      251,
-      "3. CORE INDEX-SPACE PRIMITIVES  (CPU · APPLE METAL · NVIDIA CUDA)",
-      size=9.2,
+      360,
+      240,
+      "5-Op Data-Parallel Kernel IR  (CPU · CUDA · Metal)",
+      size=11.5,
       weight="700",
-      fill=GREEN_DARK,
-    )
-  )
-  out.append(
-    _text(
-      340,
-      272,
-      "IndexMap  ·  IndexReduce(where=)  ·  IndexScan  ·  IndexFilter / IndexExpand",
-      size=9.4,
-      weight="700",
-      fill=GREEN_DARK,
-      mono=True,
+      fill=teal_dark,
       anchor="middle",
     )
   )
-  out.append(
-    _text(
-      340,
-      291,
-      "IndexScatter(op, where=)  ·  IndexWavefront  ·  IndexTile",
-      size=9.4,
-      weight="700",
-      fill=GREEN_DARK,
-      mono=True,
-      anchor="middle",
-    )
-  )
+  ops = ("Map", "Reduce", "Recur", "Expand", "Scatter")
+  for i, op in enumerate(ops):
+    ox = 52 + i * 126
+    out.append(_pill(ox, 248, 112, 24, op, fill="#ffffff", stroke=teal_bd, ink=teal_dark, mono=True, size=11.5))
 
   out.append("</svg>\n")
   return "".join(out)
 
 
 def gen_compiler_overview() -> str:
-  """Render the compiler architecture visual abstract (docs/assets/diag-compiler-overview.svg)."""
-  w, h = 680, 558
-  teal_bg = "#f0fdfa"
-  teal_bd = "#0d9488"
-  teal_dark = "#0f766e"
+  """Visual-abstract compiler architecture (docs/assets/diag-compiler-overview.svg)."""
+  w, h = 720, 444
+  teal_bg, teal_bd, teal_dark = "#f0fdfa", "#0d9488", "#0f766e"
   extra_defs = (
     '  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" '
     'markerHeight="6.5" orient="auto-start-reverse">\n'
@@ -1616,218 +1343,102 @@ def gen_compiler_overview() -> str:
     _svg_open(
       w,
       h,
-      "Parakeet compiler architecture: from Python, NumPy, PyTorch, and pandas code through type specialization and coordinate lowering, 5-op SSA IR and autodiff, algebraic fusion and tiling, to native CPU, Metal, CUDA, and optional vendor BLAS",
+      "Parakeet compiler architecture visual abstract: Python frontends through 5-op SSA IR, autodiff, fusion and tiling to CPU, Metal, and CUDA",
       extra_defs=extra_defs,
     )
   ]
   out.append(
     _title(
       "Parakeet Compiler Architecture",
-      "From Python array code through 5-op SSA IR, autodiff, algebraic fusion & tiling to native CPU and GPU kernels.",
+      "Clean five-stage flow from Python array code to native CPU & GPU kernels.",
     )
   )
 
-  def _stage_badge(x: float, y: float, num: str, fill: str) -> str:
-    return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="9.5" fill="{fill}"/>\n' + _text(
-      x, y + 3.6, num, size=10.5, weight="700", fill="#ffffff", anchor="middle"
-    )
+  # Stage 1: Frontends (clean single strip, 4 pills)
+  out.append(_text(24, 72, "1 · SOURCE", size=11.0, weight="700", fill=MUTED))
+  src_pills = ("NumPy & views", "Python loops", "par.* adverbs", "PyTorch · pandas · Arrow")
+  sx = 128
+  for label, pw in zip(src_pills, (124, 112, 118, 184)):
+    out.append(_pill(sx, 56, pw, 28, label, fill=BG_SOFT, stroke=BORDER, ink=INK, size=11.0))
+    sx += pw + 10
+  out.append(_arrow(360, 86, 360, 102, color=MUTED, width=1.8))
 
-  # --- Stage 1: Python & Library Input (y=62..130) ---
-  out.append(_box(20, 62, 640, 68, fill=BG_SOFT, stroke=BORDER, rx=8))
-  out.append(_stage_badge(38, 79, "1", INK))
-  out.append(_text(55, 83, "Python, NumPy, PyTorch & pandas Code", size=11.8, weight="700", fill=INK))
-  s1_cards = [
-    ("NumPy & views", "x[:, None] - y"),
-    ("Loops & syntax", "for · if · comprehensions"),
-    ("par.* operators", "reduce · fold · scan"),
-    ("Library adapters", "PyTorch · pandas · Arrow"),
-  ]
-  for idx, (head, detail) in enumerate(s1_cards):
-    cx = 32 + idx * 156
-    out.append(_box(cx, 93, 148, 29, fill="#ffffff", stroke=BORDER, rx=5, stroke_width=1.0))
-    out.append(_text(cx + 74, 105.0, head, size=9.6, weight="700", fill=INK, anchor="middle"))
-    out.append(_text(cx + 74, 117.5, detail, size=8.6, weight="500", fill=SUB, anchor="middle", mono=(idx in (0, 2))))
-
-  out.append(_arrow(340, 132, 340, 145, color=MUTED, marker="arr", width=1.6))
-
-  # --- Stage 2: Type Specialization & Coordinate Lowering (y=147..225) ---
-  out.append(_box(20, 147, 640, 78, fill=BLUE_BG, stroke=BLUE_BD, rx=8))
-  out.append(_stage_badge(38, 164, "2", BLUE_DARK))
+  # Stage 2: Type Specialization & Coordinate Lowering
+  out.append(_box(24, 104, 672, 54, fill=BLUE_BG, stroke=BLUE_BD, rx=10, stroke_width=1.3))
+  out.append(_text(42, 127, "2 · Specialize & Lower to Coordinates", size=13.0, weight="700", fill=BLUE_DARK))
   out.append(
     _text(
-      55,
-      168,
-      "Type Specialization & Coordinate Lowering",
-      size=11.8,
-      weight="700",
-      fill=BLUE_DARK,
-    )
-  )
-  out.append(
-    _text(
-      32,
-      185,
-      "Specializes on dtypes, ranks, and layouts; dissolves Python structs; lowers views and broadcasts into coordinate indexing.",
-      size=9.4,
+      42,
+      146,
+      "Slices, broadcasts & structs → coordinate maps  ·  Repeated layers → CallSub",
+      size=11.0,
       weight="500",
       fill=SUB,
     )
   )
-  out.append(_box(32, 193, 304, 24, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
-  out.append(
-    _text(
-      184,
-      208.5,
-      "Views, slices & broadcasts → coordinate indexing",
-      size=8.6,
-      weight="600",
-      fill=BLUE_DARK,
-      anchor="middle",
-    )
-  )
-  out.append(_box(344, 193, 304, 24, fill="#ffffff", stroke=BLUE_BD, rx=4, stroke_width=0.9))
-  out.append(
-    _text(
-      496,
-      208.5,
-      "Repeated layers → CallSub  (O(1) compile depth)",
-      size=8.6,
-      weight="600",
-      fill=BLUE_DARK,
-      anchor="middle",
-    )
-  )
+  out.append(_arrow(360, 158, 360, 174, color=teal_dark, marker="arr-teal", width=2.0))
 
-  out.append(_arrow(340, 227, 340, 240, color=teal_dark, marker="arr-teal", width=1.8))
-
-  # --- Stage 3: 5-Op Value-Level SSA IR & Autodiff (y=242..338) ---
-  out.append(_box(20, 242, 640, 96, fill=teal_bg, stroke=teal_bd, rx=8, stroke_width=1.4))
-  out.append(_stage_badge(38, 259, "3", teal_bd))
-  out.append(_text(55, 263, "5-Op Value-Level SSA IR & Autodiff", size=11.8, weight="700", fill=teal_dark))
-  out.append(_text(274, 263, "parakeet/ssa/ · grad · jvp · vjp · hvp", size=9.4, weight="600", fill=teal_bd, mono=True))
-  ssa_ops = [
-    ("Map", "0-dep N-D grid"),
-    ("Reduce", "Fold + Carry"),
-    ("Recur", "Scan & Wavefront"),
-    ("Expand", "1-to-K & filter"),
-    ("Scatter", "Indexed fold"),
-  ]
-  for idx, (op_name, desc) in enumerate(ssa_ops):
-    ox = 32 + idx * 125
-    out.append(_box(ox, 275, 116, 39, fill="#ffffff", stroke=teal_bd, rx=6, stroke_width=1.1))
-    out.append(_text(ox + 58, 291.0, op_name, size=9.6, weight="700", fill=teal_dark, anchor="middle", mono=True))
-    out.append(_text(ox + 58, 305.5, desc, size=8.7, weight="500", fill=SUB, anchor="middle"))
+  # Stage 3: 5-Op Value-Level SSA IR & Autodiff (the visual centerpiece!)
+  out.append(_box(24, 176, 672, 86, fill=teal_bg, stroke=teal_bd, rx=10, stroke_width=1.6))
+  out.append(_text(42, 200, "3 · 5-Op SSA IR & Autodiff", size=13.5, weight="700", fill=teal_dark))
   out.append(
-    _text(
-      340,
-      329.0,
-      "Value-level SSA simplification, forward / reverse / higher-order autodiff, and alias-safe bufferization",
-      size=8.7,
-      weight="600",
-      fill=teal_dark,
-      anchor="middle",
+    _pill(
+      516, 184, 164, 24, "grad · jvp · vjp · hvp", fill="#ffffff", stroke=teal_bd, ink=teal_dark, mono=True, size=10.8
     )
   )
+  for idx, (op_name, desc) in enumerate(
+    [
+      ("Map", "N-D grid"),
+      ("Reduce", "monoid"),
+      ("Recur", "scan/wave"),
+      ("Expand", "filter/CSR"),
+      ("Scatter", "indexed"),
+    ]
+  ):
+    ox = 42 + idx * 129
+    out.append(_box(ox, 214, 119, 38, fill="#ffffff", stroke=teal_bd, rx=7, stroke_width=1.2))
+    out.append(_text(ox + 59.5, 231, op_name, size=12.0, weight="700", fill=teal_dark, anchor="middle", mono=True))
+    out.append(_text(ox + 59.5, 246, desc, size=10.5, weight="500", fill=SUB, anchor="middle"))
+  out.append(_arrow(360, 262, 360, 278, color=GREEN_DARK, marker="arr-green", width=2.0))
 
-  out.append(_arrow(340, 340, 340, 353, color=GREEN_DARK, marker="arr-green", width=1.8))
+  # Stage 4: Data-Parallel Fusion & Tiling (2 bold visual cards)
+  out.append(_box(24, 280, 326, 64, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.3))
+  out.append(_text(42, 304, "4a · Data-Parallel Fusion", size=13.0, weight="700", fill=GREEN_DARK))
+  out.append(_text(42, 325, "Monoid & semiring laws · 0 temp arrays", size=11.0, weight="500", fill=SUB))
 
-  # --- Stage 4: Algebraic Fusion, Tiling & Scheduling (y=355..431) ---
-  out.append(_box(20, 355, 640, 76, fill=GREEN_BG, stroke=GREEN_BD, rx=8))
-  out.append(_stage_badge(38, 372, "4", GREEN_DARK))
-  out.append(
-    _text(
-      55,
-      376,
-      "Data-Parallel Fusion, Monoidal Tiling & Scheduling",
-      size=11.8,
-      weight="700",
-      fill=GREEN_DARK,
-    )
-  )
-  out.append(_box(32, 385, 303, 37, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
-  out.append(
-    _text(183.5, 399.5, "AlgebraicGraph & Fusion Passes", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle")
-  )
-  out.append(
-    _text(
-      183.5,
-      413.5,
-      "Monoid / Semiring laws · GVE · vertical & sibling fusion",
-      size=8.7,
-      weight="500",
-      fill=SUB,
-      anchor="middle",
-    )
-  )
-  out.append(_box(345, 385, 303, 37, fill="#ffffff", stroke=GREEN_BD, rx=5, stroke_width=1.0))
-  out.append(
-    _text(496.5, 399.5, "Cache / SRAM Tiling & OpSchedule", size=9.8, weight="700", fill=GREEN_DARK, anchor="middle")
-  )
-  out.append(
-    _text(
-      496.5,
-      413.5,
-      "FlashAttention · Cut Cross-Entropy · IndexTile · schedule",
-      size=8.7,
-      weight="500",
-      fill=SUB,
-      anchor="middle",
-    )
-  )
+  out.append(_box(370, 280, 326, 64, fill=GREEN_BG, stroke=GREEN_BD, rx=10, stroke_width=1.3))
+  out.append(_text(388, 304, "4b · Cache & SRAM Tiling", size=13.0, weight="700", fill=GREEN_DARK))
+  out.append(_text(388, 325, "FlashAttention · CCE · Tensor Cores", size=11.0, weight="500", fill=SUB))
 
-  out.append(_arrow(340, 433, 340, 446, color=MUTED, marker="arr", width=1.6))
+  out.append(_arrow(360, 344, 360, 362, color=MUTED, width=1.8))
 
-  # --- Stage 5: Loop Lowering, Verification & Native Codegen (y=448..544) ---
-  out.append(_box(20, 448, 640, 96, fill=BG_SOFT, stroke=BORDER, rx=8))
-  out.append(_stage_badge(38, 465, "5", INK))
-  out.append(_text(55, 469, "Loop Lowering, Verification & Native Code Generation", size=11.5, weight="700", fill=INK))
-  out.append(
-    _text(
-      32,
-      485,
-      "Lowers operators to loops, checks invariants (Levels 0–4) & target hull, plans VRAM streaming, and compiles kernels:",
-      size=9.1,
-      weight="500",
-      fill=SUB,
-    )
-  )
+  # Stage 5: Native Targets
+  out.append(_text(24, 378, "5 · NATIVE CODEGEN", size=11.0, weight="700", fill=MUTED))
   targets = [
-    ("Host C / OpenMP", "threads · GCD · SIMD", "#ffffff", BORDER, INK),
-    ("Apple Metal", "MSL · simdgroup_matrix", BLUE_BG, BLUE_BD, BLUE_DARK),
-    ("NVIDIA CUDA / PTX", "NVRTC · Direct PTX · DAG", teal_bg, teal_bd, teal_dark),
-    ("Vendor BLAS (opt.)", "cblas_?gemm · cublasLt", AMBER_BG, AMBER_BD, AMBER_DARK),
+    ("CPU / SIMD", "C · OpenMP", BG_SOFT, BORDER, INK),
+    ("CUDA / PTX", "NVRTC · MMA", teal_bg, teal_bd, teal_dark),
+    ("Apple Metal", "MSL · GPU", BLUE_BG, BLUE_BD, BLUE_DARK),
+    ("BLAS (opt.)", "cublasLt", AMBER_BG, AMBER_BD, AMBER_DARK),
   ]
-  for idx, (head, detail, tfill, tstroke, tink) in enumerate(targets):
-    tx = 32 + idx * 156
-    out.append(_box(tx, 494, 148, 32, fill=tfill, stroke=tstroke, rx=5, stroke_width=1.0))
-    out.append(_text(tx + 74, 507.0, head, size=9.5, weight="700", fill=tink, anchor="middle"))
-    out.append(_text(tx + 74, 520.0, detail, size=8.4, weight="500", fill=SUB, anchor="middle"))
-  out.append(
-    _text(
-      340,
-      537.5,
-      "Late-matched cblas_?gemm & cublasLt accelerate eligible dense contractions when compiled fusion does not win.",
-      size=8.5,
-      weight="600",
-      fill=SUB,
-      anchor="middle",
-    )
-  )
+  for idx, (head, sub, tfill, tstroke, tink) in enumerate(targets):
+    tx = 24 + idx * 171
+    out.append(_box(tx, 386, 159, 44, fill=tfill, stroke=tstroke, rx=8, stroke_width=1.3))
+    out.append(_text(tx + 79.5, 405, head, size=12.0, weight="700", fill=tink, anchor="middle"))
+    out.append(_text(tx + 79.5, 422, sub, size=10.8, weight="500", fill=SUB, anchor="middle"))
 
   out.append("</svg>\n")
   return "".join(out)
 
 
 # ---------------------------------------------------------------------------
-# 16. ExecutionEngine & ExecutionPlan architecture (docs/execution-engine.md)
+# 16. ExecutionEngine & ExecutionPlan visual abstract (docs/execution-engine.md)
 # ---------------------------------------------------------------------------
 
 
 def gen_execution_engine_diagram() -> str:
-  w, h = 680, 594
-  teal_bg = "#f0fdfa"
-  teal_bd = "#0d9488"
-  teal_dark = "#0f766e"
+  """Visual-abstract ExecutionEngine dispatch, VRAM ladder & I/O boundary."""
+  w, h = 720, 446
+  teal_bg, teal_bd, teal_dark = "#f0fdfa", "#0d9488", "#0f766e"
 
   extra_defs = (
     f'  <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" '
@@ -1844,190 +1455,107 @@ def gen_execution_engine_diagram() -> str:
     _svg_open(
       w,
       h,
-      "ExecutionEngine and ExecutionPlan architecture: inputs, direct and chunked dispatch modes, VRAM pressure degradation ladder, and streaming I/O boundary outside the 5-op kernel IR",
+      "ExecutionEngine visual abstract: VRAM budget gauge dispatching direct, 1-stream, and 2-stream modes, smooth degradation ladder, and strict boundary between streaming I/O and the 5-op kernel IR",
       extra_defs=extra_defs,
     )
   ]
   out.append(
     _title(
-      "ExecutionEngine & ExecutionPlan Architecture",
-      "Runtime dispatch, live VRAM budgeting, vendor-library accounting, and streaming I/O boundary.",
+      "ExecutionEngine: VRAM-Aware Dispatch & I/O Boundary",
+      "Matches kernel footprint against live VRAM, degrades smoothly under pressure, keeps I/O out of IR.",
     )
   )
 
-  def _stage_badge(x: float, y: float, num: str, fill: str) -> str:
-    return f'<circle cx="{x:.1f}" cy="{y:.1f}" r="9.5" fill="{fill}"/>\n' + _text(
-      x, y + 3.6, num, size=10.5, weight="700", fill="#ffffff", anchor="middle"
-    )
+  # --- Zone 1: VRAM Gauge -> 3 Visual Dispatch Modes (y=64..228) ---
+  # Left gauge panel (x=24..206)
+  out.append(_box(24, 66, 178, 154, fill=BG_SOFT, stroke=BORDER, rx=10, stroke_width=1.3))
+  out.append(_text(113, 89, "Live VRAM Check", size=12.5, weight="700", fill=INK, anchor="middle"))
+  # Visual vertical VRAM tank gauge
+  out.append(_box(48, 102, 46, 98, fill="#ffffff", stroke=BORDER, rx=6, stroke_width=1.3))
+  out.append(_box(51, 152, 40, 45, fill=GREEN_BG, stroke=GREEN_BD, rx=3, stroke_width=1.0))
+  out.append(_box(51, 134, 40, 16, fill=AMBER_BG, stroke=AMBER_BD, rx=3, stroke_width=1.0))
+  # 80% budget dashed line
+  out.append(f'<line x1="42" y1="122" x2="100" y2="122" stroke="{RED}" stroke-width="1.6" stroke-dasharray="4,2"/>\n')
+  out.append(_text(106, 125, "80% cap", size=10.8, weight="700", fill=RED_DARK))
+  out.append(_text(106, 146, "Workspace", size=10.8, weight="600", fill=AMBER_DARK))
+  out.append(_text(106, 176, "Footprint", size=10.8, weight="600", fill=GREEN_DARK))
+  out.append(_text(113, 214, "IR · Target · VRAM", size=10.5, weight="500", fill=SUB, anchor="middle"))
 
-  # --- Band 1: Inputs to ExecutionEngine (y=62..140) ---
-  out.append(_box(20, 62, 640, 78, fill=BG_SOFT, stroke=BORDER, rx=8))
-  out.append(_stage_badge(38, 79, "1", INK))
-  out.append(_text(55, 83, "Inputs to ExecutionEngine", size=11.5, weight="700", fill=INK))
-  inputs = [
-    ("Compiled IR + Footprint", "5-op kernels · FootprintReport", BLUE_BG, BLUE_BD, BLUE_DARK),
-    ("TargetProfile", "SMs · cache · SRAM · PCIe", "#ffffff", BORDER, INK),
-    ("VendorLibRegistry", "Post-fusion cost · workspace", AMBER_BG, AMBER_BD, AMBER_DARK),
-    ("Live VRAM & Budget", "cuMemGetInfo · memory_budget", teal_bg, teal_bd, teal_dark),
-  ]
-  for idx, (head, detail, cfill, cstroke, cink) in enumerate(inputs):
-    cx = 32 + idx * 156
-    out.append(_box(cx, 93, 148, 38, fill=cfill, stroke=cstroke, rx=5, stroke_width=1.0))
-    out.append(_text(cx + 74, 108.0, head, size=9.4, weight="700", fill=cink, anchor="middle"))
-    out.append(_text(cx + 74, 122.5, detail, size=8.3, weight="500", fill=SUB, anchor="middle"))
+  # Arrow from gauge to modes
+  out.append(_arrow(204, 143, 228, 143, color=GREEN_DARK, marker="arr-green", width=2.2))
 
-  out.append(_arrow(340, 140, 340, 155, color=GREEN_DARK, marker="arr-green", width=1.8))
-
-  # --- Band 2: Decision & ExecutionPlan Dispatch (y=157..327) ---
-  out.append(_box(20, 157, 640, 170, fill=GREEN_BG, stroke=GREEN_BD, rx=8))
-  out.append(_stage_badge(38, 174, "2", GREEN_DARK))
-  out.append(
-    _text(55, 178, "ExecutionEngine Decision & ExecutionPlan Dispatch", size=11.5, weight="700", fill=GREEN_DARK)
-  )
-  out.append(
-    _text(
-      32,
-      195,
-      "Compares FootprintReport + vendor workspace (e.g. 32 MiB cublasLt) against 80% live free VRAM & roofline:",
-      size=9.2,
-      weight="500",
-      fill=SUB,
-    )
-  )
-
+  # Right: 3 graphic mode cards with real timeline/block icons (no text walls!)
   modes = [
-    (
-      32,
-      "direct",
-      GREEN_BG,
-      GREEN_BD,
-      GREEN_DARK,
-      [
-        "Fits inside active VRAM budget",
-        "Hot device arenas & CUDA Graphs",
-        "Zero eviction, zero chunking",
-        "Fastest resident path (default)",
-      ],
-      "peak + workspace <= budget",
-    ),
-    (
-      241,
-      "chunked_1stream",
-      BLUE_BG,
-      BLUE_BD,
-      BLUE_DARK,
-      [
-        "Out-of-core across all 5 ops",
-        "Algebraic combiners & carry chain",
-        "Single stream (minimal staging)",
-        "Re-checks VRAM between chunks",
-      ],
-      "Map·Reduce·Recur·Expand·Scatter",
-    ),
-    (
-      450,
-      "chunked_2stream",
-      teal_bg,
-      teal_bd,
-      teal_dark,
-      [
-        "2x headroom + roofline eligible",
-        "Double-buffered pinned host pool",
-        "H2D(i+1) || Compute(i) || D2H(i)",
-        "Explicit CUDA event ordering",
-      ],
-      "2 non-blocking CUDA streams",
-    ),
+    (232, "direct", "Fits VRAM · resident", GREEN_BG, GREEN_BD, GREEN_DARK, "direct"),
+    (390, "chunked_1stream", "Out-of-core · 1 stream", BLUE_BG, BLUE_BD, BLUE_DARK, "1s"),
+    (548, "chunked_2stream", "Overlap · 2 streams", teal_bg, teal_bd, teal_dark, "2s"),
   ]
-  for mx, mname, pfill, pstroke, pink, bullets, footer in modes:
-    out.append(_box(mx, 205, 198, 112, fill="#ffffff", stroke=pstroke, rx=6, stroke_width=1.1))
-    out.append(_pill(mx + 10, 212, 178, 20, mname, fill=pfill, stroke=pstroke, ink=pink, mono=True, size=9.4))
-    for bidx, line in enumerate(bullets):
-      out.append(_text(mx + 12, 246 + bidx * 14, line, size=8.6, weight="500", fill=SUB))
-    out.append(f'<line x1="{mx + 10}" y1="296" x2="{mx + 188}" y2="296" stroke="{BORDER}" stroke-width="0.9"/>\n')
-    out.append(_text(mx + 99, 309, footer, size=8.0, weight="600", fill=pink, anchor="middle", mono=True))
+  for mx, mname, msub, mfill, mstroke, mink, mkind in modes:
+    out.append(_box(mx, 66, 148, 154, fill="#ffffff", stroke=mstroke, rx=10, stroke_width=1.4))
+    out.append(_pill(mx + 10, 76, 128, 24, mname, fill=mfill, stroke=mstroke, ink=mink, mono=True, size=10.6))
+    # Visual graphic in y=112..180
+    if mkind == "direct":
+      out.append(_box(mx + 22, 118, 104, 48, fill=GREEN_BG, stroke=GREEN_DARK, rx=7, stroke_width=1.5))
+      out.append(_text(mx + 74, 146, "Full GPU", size=12.0, weight="700", fill=GREEN_DARK, anchor="middle"))
+    elif mkind == "1s":
+      for c in range(3):
+        cx = mx + 14 + c * 42
+        out.append(_box(cx, 126, 32, 32, fill=BLUE_BG, stroke=BLUE_DARK, rx=5, stroke_width=1.3))
+        out.append(_text(cx + 16, 146, f"c{c}", size=11.0, weight="700", fill=BLUE_DARK, anchor="middle", mono=True))
+        if c < 2:
+          out.append(_arrow(cx + 33, 142, cx + 41, 142, color=BLUE_DARK, marker="arr-blue", width=1.3))
+    else:
+      # Staggered dual-stream H2D / Compute / D2H overlap timeline!
+      tracks = [
+        (114, 16, 46, AMBER_BG, AMBER_BD, AMBER_DARK, "H2D"),
+        (134, 44, 58, teal_bg, teal_bd, teal_dark, "GPU"),
+        (154, 78, 46, BLUE_BG, BLUE_BD, BLUE_DARK, "D2H"),
+      ]
+      for ty, dx, tw, tf, ts, ti, tlbl in tracks:
+        out.append(_box(mx + dx, ty, tw, 17, fill=tf, stroke=ts, rx=4, stroke_width=1.1))
+        out.append(
+          _text(mx + dx + tw / 2, ty + 12.2, tlbl, size=10.5, weight="700", fill=ti, anchor="middle", mono=True)
+        )
+    out.append(_text(mx + 74, 204, msub, size=10.8, weight="600", fill=SUB, anchor="middle"))
 
-  out.append(_arrow(340, 327, 340, 342, color=AMBER_DARK, marker="arr-amber", width=1.8))
-
-  # --- Band 3: Smooth VRAM Pressure Degradation Ladder (y=344..424) ---
-  out.append(_box(20, 344, 640, 80, fill=AMBER_BG, stroke=AMBER_BD, rx=8))
-  out.append(_stage_badge(38, 361, "3", AMBER_DARK))
-  out.append(_text(55, 365, "Smooth VRAM Pressure Degradation Ladder", size=11.4, weight="700", fill=AMBER_DARK))
+  # --- Zone 2: Smooth VRAM Degradation Ladder (y=236..308) ---
+  out.append(_box(24, 236, 672, 68, fill=AMBER_BG, stroke=AMBER_BD, rx=10, stroke_width=1.3))
   out.append(
-    _text(
-      648,
-      365,
-      "Triggered by live cuMemGetInfo between calls or chunks",
-      size=8.6,
-      weight="500",
-      fill=AMBER_DARK,
-      anchor="end",
-    )
+    _text(40, 257, "Under VRAM Pressure  (Degrade Smoothly, Never OOM)", size=12.0, weight="700", fill=AMBER_DARK)
   )
-
-  ladder = [
-    (32, "1. Evict idle arenas", "Free cached pools & Split-K"),
-    (246, "2. Drop 2-stream → 1-stream", "Reclaim double-buffer staging"),
-    (460, "3. Shrink chunk size", "Reduce N_chunk (or MemoryError)"),
+  steps = [
+    (40, "1 · Evict idle arenas"),
+    (258, "2 · 2-stream → 1-stream"),
+    (488, "3 · Shrink chunk size"),
   ]
-  for idx, (lx, title, detail) in enumerate(ladder):
-    out.append(_box(lx, 375, 188, 39, fill="#ffffff", stroke=AMBER_BD, rx=5, stroke_width=1.0))
-    out.append(_text(lx + 94, 391.0, title, size=9.2, weight="700", fill=AMBER_DARK, anchor="middle"))
-    out.append(_text(lx + 94, 405.0, detail, size=8.3, weight="500", fill=SUB, anchor="middle"))
+  for idx, (sx, label) in enumerate(steps):
+    sw = 190 if idx != 1 else 202
+    out.append(_pill(sx, 267, sw, 26, label, fill="#ffffff", stroke=AMBER_BD, ink=AMBER_DARK, size=11.0))
     if idx < 2:
-      out.append(_arrow(lx + 190, 394.5, lx + 212, 394.5, color=AMBER_DARK, marker="arr-amber", width=1.6))
+      nx = steps[idx + 1][0]
+      out.append(_arrow(sx + sw + 4, 280, nx - 4, 280, color=AMBER_DARK, marker="arr-amber", width=1.8))
 
-  # --- Boundary Separator (y=439) ---
-  out.append(f'<line x1="20" y1="440" x2="660" y2="440" stroke="{LINE}" stroke-width="1.2" stroke-dasharray="5,4"/>\n')
+  # --- Zone 3: Strict Boundary — Host Streaming I/O  |  5-Op Kernel IR (y=324..428) ---
+  out.append(_box(24, 326, 262, 100, fill=BG_SOFT, stroke=BORDER, rx=10, stroke_width=1.3, dash="5,3"))
+  out.append(_text(155, 349, "Host Streaming I/O", size=12.5, weight="700", fill=INK, anchor="middle"))
+  out.append(_text(155, 368, "Outside IR · feeds row batches", size=10.8, weight="500", fill=SUB, anchor="middle"))
+  out.append(_pill(42, 382, 72, 26, "Parquet", fill="#ffffff", stroke=BORDER, ink=INK, size=11.0))
+  out.append(_pill(120, 382, 70, 26, "Arrow", fill="#ffffff", stroke=BORDER, ink=INK, size=11.0))
+  out.append(_pill(196, 382, 72, 26, "BAM", fill="#ffffff", stroke=BORDER, ink=INK, size=11.0))
+
+  # Vertical dashed boundary line + bold arrow across it
+  out.append(f'<line x1="312" y1="322" x2="312" y2="430" stroke="{LINE}" stroke-width="1.6" stroke-dasharray="5,4"/>\n')
+  out.append(_arrow(288, 376, 338, 376, color=teal_dark, marker="arr-teal", width=2.4))
+  out.append(_text(312, 363, "batch", size=10.5, weight="700", fill=teal_dark, anchor="middle"))
+
+  out.append(_box(342, 326, 354, 100, fill=teal_bg, stroke=teal_bd, rx=10, stroke_width=1.5))
+  out.append(_text(519, 349, "5-Op Kernel IR  (In-Memory)", size=12.5, weight="700", fill=teal_dark, anchor="middle"))
   out.append(
-    _pill(
-      188,
-      431,
-      304,
-      18,
-      "EXECUTION BOUNDARY  ·  OUTSIDE 5-OP KERNEL IR",
-      fill="#ffffff",
-      stroke=LINE,
-      ink=SUB,
-      size=8.3,
-    )
+    _text(519, 368, "Zero file I/O or container schemas in IR", size=10.8, weight="500", fill=SUB, anchor="middle")
   )
-
-  # --- Band 4: Streaming I/O Boundary vs 5-Op Kernel IR (y=458..578) ---
-  out.append(_box(20, 458, 398, 120, fill=BG_SOFT, stroke=BORDER, rx=8, dash="5,3"))
-  out.append(_text(32, 476, "Streaming I/O & Adapter Boundary  (Host / Outside IR)", size=10.4, weight="700", fill=INK))
-  boundary_cards = [
-    (32, 486, "Streaming I/O Readers", "Parquet · Arrow · BAM batches"),
-    (222, 486, "Column Pruning (Planned #284)", "Dead-param elim → required cols"),
-    (32, 530, "Predicate Pushdown (#283)", "Planned row-group skip on host"),
-    (222, 530, "Multi-GPU Scheduling", "Planned work-stealing dispatch"),
-  ]
-  for bx, by, btitle, bsub in boundary_cards:
-    out.append(_box(bx, by, 184, 36, fill="#ffffff", stroke=BORDER, rx=5, stroke_width=1.0))
-    out.append(_text(bx + 92, by + 15.0, btitle, size=9.1, weight="700", fill=INK, anchor="middle"))
-    out.append(_text(bx + 92, by + 28.5, bsub, size=8.2, weight="500", fill=SUB, anchor="middle"))
-
-  out.append(_arrow(418, 518, 439, 518, color=teal_dark, marker="arr-teal", width=1.8))
-
-  out.append(_box(442, 458, 218, 120, fill=teal_bg, stroke=teal_bd, rx=8, stroke_width=1.2))
-  out.append(_text(551, 476, "5-Op Kernel IR (In-Memory)", size=10.4, weight="700", fill=teal_dark, anchor="middle"))
-  out.append(_text(551, 492, "Compiled kernel sees batch N_chunk", size=8.6, weight="500", fill=SUB, anchor="middle"))
-  out.append(_box(454, 502, 194, 44, fill="#ffffff", stroke=teal_bd, rx=5, stroke_width=1.0))
-  out.append(
-    _text(551, 519.0, "Map · Reduce · Recur", size=9.0, weight="700", fill=teal_dark, anchor="middle", mono=True)
-  )
-  out.append(_text(551, 535.5, "Expand · Scatter", size=9.0, weight="700", fill=teal_dark, anchor="middle", mono=True))
-  out.append(
-    _text(
-      551,
-      564,
-      "Zero file I/O or schema logic in IR",
-      size=8.6,
-      weight="600",
-      fill=teal_dark,
-      anchor="middle",
-    )
-  )
+  for i, op in enumerate(("Map", "Reduce", "Recur", "Expand", "Scatter")):
+    ox = 354 + i * 67
+    out.append(_pill(ox, 382, 62, 26, op, fill="#ffffff", stroke=teal_bd, ink=teal_dark, mono=True, size=10.5))
 
   out.append("</svg>\n")
   return "".join(out)
