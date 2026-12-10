@@ -504,6 +504,47 @@ class IndexFacts:
         eqs = self._mut_expr_eqs()
         eqs.add((ka, kb))
         eqs.add((kb, ka))
+      # Cancel common multiplicative factors under non-empty positivity guards:
+      # ``(c_1 * ... * c_m) * A == (c_1 * ... * c_m) * B`` implies ``A == B`` whenever every c_i > 0.
+      fa = self._collect_mul_factors(ra)
+      fb = self._collect_mul_factors(rb)
+      if len(fa) >= 2 and len(fb) >= 2:
+        fb_pool = list(fb)
+        common_keys: list[object] = []
+        rem_a: list[Expr] = []
+        for x in fa:
+          kx = self.expr_key(x)
+          hit = next((j for j, y in enumerate(fb_pool) if self.expr_key(y) == kx), -1)
+          if hit >= 0:
+            fb_pool.pop(hit)
+            if not (isinstance(x, Const) and x.value > 0):
+              common_keys.append(kx)
+          else:
+            rem_a.append(x)
+        rem_b = fb_pool
+        if rem_a and rem_b and (len(rem_a) < len(fa) or len(rem_b) < len(fb)):
+          lhs_rem = rem_a[0]
+          for x in rem_a[1:]:
+            lhs_rem = Prim("mul", (lhs_rem, x), lhs_rem.type)
+          rhs_rem = rem_b[0]
+          for x in rem_b[1:]:
+            rhs_rem = Prim("mul", (rhs_rem, x), rhs_rem.type)
+          if not common_keys:
+            self.record_equality(lhs_rem, rhs_rem)
+          else:
+            self._mut_guarded().append((frozenset(common_keys), lhs_rem, rhs_rem))
+
+  def _collect_mul_factors(self, e: Expr) -> list[Expr]:
+    out: list[Expr] = []
+    stack: list[Expr] = [e]
+    while stack:
+      cur = self.resolve(stack.pop())
+      if isinstance(cur, Prim) and cur.op == "mul" and len(cur.args) == 2:
+        stack.append(cur.args[1])
+        stack.append(cur.args[0])
+      else:
+        out.append(cur)
+    return out
 
   def record_stmt(self, s: ir.Stmt) -> None:
     """Absorb integer definitions and checked equalities from ``s``."""
@@ -519,6 +560,17 @@ class IndexFacts:
         self._clear_poly()
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
+    elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "ne" and len(s.cond.args) == 2:
+      # For a non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
+      v_nz, z_c = s.cond.args
+      if isinstance(z_c, Const) and z_c.value == 0 and isinstance(v_nz, Var):
+        cur_info, cur_deps = self.dim_info(v_nz)
+        if cur_info.lo == 0:
+          self._mut_dims()[v_nz.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
+      elif isinstance(v_nz, Const) and v_nz.value == 0 and isinstance(z_c, Var):
+        cur_info, cur_deps = self.dim_info(z_c)
+        if cur_info.lo == 0:
+          self._mut_dims()[z_c.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
       # Guarded hoisted check: ``if prod(dims) > 0: check (a == b)``
       guard_dims = self._positive_product_dims(s.cond)
