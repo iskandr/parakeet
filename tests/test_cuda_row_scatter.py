@@ -148,3 +148,34 @@ def test_cuda_row_scatter_rejects_row_dependent_base_offset(monkeypatch):
     val_g, dx_g = par.value_and_grad(gn_loss, argnum=0)(img)
   np.testing.assert_allclose(val_g, val_c, rtol=1e-4, atol=1e-4)
   np.testing.assert_allclose(dx_g, dx_c, rtol=1e-4, atol=1e-4)
+
+
+def test_cuda_row_scatter_ptx_falls_back_cleanly(monkeypatch):
+  """SMEM row-scatter plans carry custom tiled launch geometry in plan.extra['tiled'];
+  emit_ptx_entry_body must return None so cuda_compiler='ptx' falls back to NVRTC
+  rather than emitting a plain ParLoop kernel with a mismatched grid."""
+  if not _cuda_sim_available():
+    pytest.skip("CUDA simulator requires POSIX")
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.backends.ptx import emit_ptx_entry_body
+
+  def emb_loss(w, idx, scale):
+    return np.sum(w[idx] * scale)
+
+  @par.jit
+  def grad_emb(w, idx, scale):
+    return par.grad(emb_loss, wrt=0)(w, idx, scale)
+
+  rng = np.random.default_rng(23)
+  w = rng.standard_normal((65, 64)).astype(np.float32)
+  idx = rng.integers(0, 65, size=256, dtype=np.int64)
+  scale = rng.standard_normal((256, 64)).astype(np.float32)
+
+  with par.options(backend="cuda", cuda_compiler="ptx", device_threshold=1, device_fallback="error"):
+    spec = grad_emb.specialize(w, idx, scale)
+    smem_plans = [
+      k.device for k in spec.module.kernels if k.device is not None and "parakeet_use_smem" in (k.device.source or "")
+    ]
+    assert smem_plans, "Expected an SMEM row-scatter KernelPlan"
+    for plan in smem_plans:
+      assert emit_ptx_entry_body(plan) is None
