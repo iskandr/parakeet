@@ -375,8 +375,9 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
     and shared_labels(target_index, series.index)
   ):
     return src_vals
+  is_float_nd = not isinstance(src_vals, (MaskedArray, RaggedArray)) and src_vals.dtype.kind == "f"
   if same_rows(target_index, series.index, target_len, nr):
-    if require_exact or isinstance(src_vals, (MaskedArray, RaggedArray)):
+    if require_exact or is_float_nd or isinstance(src_vals, (MaskedArray, RaggedArray)):
       return src_vals
     return MaskedArray.from_array(src_vals)
   lhs, rhs = _encode_index_pair(target_index, series.index, target_len, nr)
@@ -393,6 +394,8 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
       if target_len > 0:
         raise ValueError("cannot assign unaligned string Series with missing target labels")
       return src_vals
+    if is_float_nd:
+      return np.full(target_len, np.nan, dtype=src_vals.dtype)
     return gather_numeric(src_vals, np.zeros(target_len, dtype=np.int64))
   r_ord = np.argsort(rhs, kind="mergesort")
   rs = rhs[r_ord]
@@ -410,6 +413,8 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
     if target_len != nr or not np.all(matched):
       raise ValueError("Unalignable boolean Series provided as indexer")
     return src_vals[r_ord[safe_pos]]
+  if is_float_nd:
+    return np.where(matched, src_vals[r_ord[safe_pos]], np.nan)
   rows = np.where(matched, r_ord[safe_pos], nr)
   if isinstance(src_vals, RaggedArray):
     if not np.all(matched):
