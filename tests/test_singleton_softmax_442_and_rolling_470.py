@@ -289,3 +289,36 @@ def test_rolling_masked_and_edge_cases():
 
   with pytest.raises(ValueError, match="0 or greater"):
     Series(np.array([1.0, 2.0])).rolling(-1).sum()
+
+
+def test_split_invariant_1d_map_preserves_cuda_residency(monkeypatch):
+  """Hoisting an invariant reduction out of a 1-D IndexMap must keep the reduction
+  inside a 1-element device-resident IndexMap (0 uploads, 0 downloads on CUDA)."""
+  import os
+
+  if os.name != "posix":
+    pytest.skip("CUDA simulator requires POSIX")
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  from parakeet.backends.cuda import CudaDevice
+
+  @par.jit
+  def softmax_1row(x):
+    m = np.max(x, axis=-1, keepdims=True)
+    e = np.exp(x - m)
+    return e / np.sum(e, axis=-1, keepdims=True)
+
+  arr = np.linspace(-2.0, 2.0, 128, dtype=np.float32).reshape(1, 128)
+  with par.options(backend="c"):
+    ref = softmax_1row(arr)
+
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    dev = CudaDevice.get()
+    x_dev = par.to_device(arr, backend="cuda")
+    softmax_1row(x_dev)
+    before = (dev.launches, dev.uploads, dev.downloads)
+    got_dev = softmax_1row(x_dev)
+    after = (dev.launches, dev.uploads, dev.downloads)
+    assert after[0] > before[0]
+    assert after[1] == before[1], f"Unexpected H2D uploads: {after[1] - before[1]}"
+    assert after[2] == before[2], f"Unexpected D2H downloads: {after[2] - before[2]}"
+    np.testing.assert_allclose(got_dev.sync_host(), ref, rtol=1e-5, atol=1e-6)

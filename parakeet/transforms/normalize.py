@@ -17,9 +17,11 @@ canonical operator statements:
 
 from __future__ import annotations
 
+from ..ndtypes import BufType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined, subst_expr
 from ..syntax.ir import (
+  Alloc,
   Assign,
   Check,
   Const,
@@ -31,9 +33,10 @@ from ..syntax.ir import (
   IndexScatter,
   Load,
   Scope,
+  Store,
   Var,
 )
-from ..syntax.ops import ONE, ZERO, cast, cmp, iadd, imax, imul, iprod
+from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imax, imul, iprod
 from .analysis import BufferInfo, IndexFacts, buffer_accesses, is_pure_expr
 from .simplify import drop_buffers
 
@@ -328,6 +331,8 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   and ``x - np.mean(x, axis=0, keepdims=True)`` (column variance / batch norm)."""
   if s.ordered or s.scope.owned or not s.shape:
     return None
+  if all(isinstance(d, Const) and d.value == 1 for d in s.shape):
+    return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   red_positions = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
   if not red_positions:
@@ -335,7 +340,7 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   last_red = red_positions[-1]
   prefix = body[: last_red + 1]
   tail = body[last_red + 1 :]
-  if not tail or any(isinstance(t, ir.Store) for t in prefix):
+  if not tail or any(isinstance(t, (ir.Store, ir.Alloc)) for t in prefix):
     return None
   used_uids = {
     x.uid for st in ir.walk_stmts(prefix) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
@@ -351,24 +356,77 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   )
   inv_shape = tuple(s.shape[k] for k in inv_axes)
   inv_index = tuple(s.index[k] for k in inv_axes)
-  tail_scope = Scope("loop", s.scope.parent if not used_axes else s.scope)
+  if not used_axes:
+    parent_scope = s.scope.parent
+    if parent_scope is None:
+      return None
+    tail_used_uids = {
+      x.uid for st in ir.walk_stmts(tail) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
+    }
+    prefix_defs: list[Var] = []
+    seen_def_uids: set[int] = set()
+    for st_p in prefix:
+      for v in ir.stmt_defs(st_p):
+        if v.uid in tail_used_uids and v.uid not in seen_def_uids:
+          if isinstance(v.type, BufType):
+            return None
+          seen_def_uids.add(v.uid)
+          prefix_defs.append(v)
+    # Keep hoisted prefix inside a 1-element parallel IndexMap writing live scalar
+    # results to 1-element buffers so GPU backends stay 100% device-resident (0 D2H
+    # downloads) while CPU still runs the reduction once instead of O(N) times.
+    p_sc = Scope("loop", parent_scope)
+    allocs: list[ir.Stmt] = []
+    stores: list[ir.Stmt] = []
+    tail_loads: list[ir.Stmt] = []
+    tail_subst: dict[int, Expr] = {}
+    for v in prefix_defs:
+      buf_v = Var(f"inv_{v.name}", BufType(v.type))
+      parent_scope.owned.append(buf_v)
+      allocs.append(Alloc(buf_v, ONE))
+      stores.append(Store(buf_v, ZERO, v))
+      lv = Var(v.name, v.type)
+      tail_loads.append(Assign(lv, Load(buf_v, ZERO)))
+      tail_subst[v.uid] = lv
+    for st_p in prefix:
+      if isinstance(st_p, IndexReduce):
+        st_p.home = p_sc
+        st_p.scope.parent = p_sc
+    prefix_map = IndexMap(
+      (ONE,),
+      (Var("_inv0", I),),
+      prefix + stores + [ir.ReleaseScope(p_sc)],
+      p_sc,
+      False,
+      s.parallel,
+      s.loc,
+    )
+    tail_scope = Scope("loop", parent_scope)
+    tail_cl = Cloner(tail_subst)
+    new_tail = [tail_cl.stmt(t) for t in tail]
+    inner_map = IndexMap(
+      inv_shape,
+      inv_index,
+      tail_loads + new_tail + [ir.ReleaseScope(tail_scope)],
+      tail_scope,
+      False,
+      s.parallel,
+      s.loc,
+    )
+    if prefix_can_raise:
+      return allocs + [If(cmp("gt", iprod(s.shape), ZERO), [prefix_map, inner_map], [])]
+    return allocs + [prefix_map, inner_map]
+
+  tail_scope = Scope("loop", s.scope)
   inner_map = IndexMap(
     inv_shape,
     inv_index,
     tail + [ir.ReleaseScope(tail_scope)],
     tail_scope,
     False,
-    s.parallel if not used_axes else False,
+    False,
     s.loc,
   )
-  if not used_axes:
-    for st_p in prefix:
-      if isinstance(st_p, IndexReduce):
-        st_p.home = s.scope.parent
-        st_p.scope.parent = s.scope.parent
-    if prefix_can_raise:
-      return [If(cmp("gt", iprod(s.shape), ZERO), prefix + [inner_map], [])]
-    return prefix + [inner_map]
 
   inner_block: list[ir.Stmt] = prefix + [inner_map]
   if prefix_can_raise:
