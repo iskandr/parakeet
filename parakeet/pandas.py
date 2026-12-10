@@ -821,12 +821,15 @@ class Expanding:
     return Series(np.where(idx + 1 >= mp, res.values.astype(np.float64), np.nan), self.series.name, self.series.index)
 
 
+_ROLLING_SCAN_THRESHOLD = 32
+
+
 def _rolling_vhgw(x, w, combine):
   """O(N) van Herk-Gil-Werman fixed-window reduction for any associative combiner.
 
   Splits ``x`` into blocks of width ``w`` and computes segmented forward prefix
   and backward suffix scans, combining at most two half-blocks per window with
-  zero subtractions (no catastrophic cancellation and exact NaN/Inf behavior).
+  zero subtractions (no catastrophic cancellation and exact NaN behavior).
   """
   n = len(x)
   f_rst = _pimap(lambda i: (i % w) == 0, n)
@@ -841,7 +844,7 @@ def _rolling_vhgw(x, w, combine):
     (xr, b_rst),
   )
   return _pimap(
-    lambda i: (np.nan if i + 1 < w else (pref[i] if (i % w) == (w - 1) else combine(bs[n - 1 - (i + 1 - w)], pref[i]))),
+    lambda i: np.nan if i + 1 < w else (pref[i] if (i % w) == (w - 1) else combine(bs[n - 1 - (i + 1 - w)], pref[i])),
     n,
   )
 
@@ -865,7 +868,9 @@ def _rolling_vhgw_var(x, w, ddof):
   """O(N) van Herk-Gil-Werman fixed-window variance via Chan's parallel monoid."""
   n = len(x)
   ones = np.ones(n, dtype=np.float64)
-  zeros = np.zeros(n, dtype=np.float64)
+  # ``x - x`` is 0.0 for finite inputs and NaN for NaN inputs so singleton blocks
+  # (w == 1, ddof == 0) preserve missing observations as NaN (#486).
+  zeros = x - x
   f_rst = _pimap(lambda i: (i % w) == 0, n)
   pn, pm, ps, _ = _pscan(_chan_seg_step, (ones, x, zeros, f_rst))
   xr = _pimap(lambda j: x[n - 1 - j], n)
@@ -888,9 +893,24 @@ def _rolling_vhgw_var(x, w, ddof):
   return _pimap(_win_var, n)
 
 
+def _rolling_direct_var(x, w, ddof):
+  """Single-pass L1-resident window variance for narrow windows (w <= 32)."""
+  n = len(x)
+
+  def _cell(i):
+    if i + 1 < w or w <= ddof:
+      return np.nan
+    sl = x[i + 1 - w : i + 1]
+    m = np.sum(sl) / float(w)
+    d = sl - m
+    return np.sum(d * d) / float(w - ddof)
+
+  return _pimap(_cell, n)
+
+
 @dataclass(frozen=True)
 class Rolling:
-  """Fixed-window rolling view over a :class:`Series` lowering to O(N) segmented scans."""
+  """Fixed-window rolling view over a :class:`Series` lowering to L1 loops (small ``w``) or O(N) scans."""
 
   __parakeet_record__ = True
 
@@ -913,20 +933,43 @@ class Rolling:
         return Series(MaskedArray(out_d, out_v), self.series.name, self.series.index)
       return Series(out_d, self.series.name, self.series.index)
 
-    x = data.astype(np.float64)
+    # Pandas rolling treats ±inf identically to missing (NaN) across all window aggs (#485).
+    x_raw = data.astype(np.float64)
+    x = np.where(np.isfinite(x_raw), x_raw, np.nan) if data.dtype.kind == "f" else x_raw
+
+    # Use a single-pass L1 loop for narrow windows (w <= 32, zero temporary scan buffers)
+    # and O(N) van Herk-Gil-Werman segmented scans for wide windows (#470, #487).
     if agg_kind == "sum":
-      out_d = _rolling_vhgw(x, w, lambda a, b: a + b)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        out_d = _pimap(lambda i: np.nan if i + 1 < w else np.sum(x[i + 1 - w : i + 1]), n)
+      else:
+        out_d = _rolling_vhgw(x, w, lambda a, b: a + b)
     elif agg_kind == "mean":
-      raw = _rolling_vhgw(x, w, lambda a, b: a + b)
-      out_d = _pimap(lambda i: raw[i] / float(w), n)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        out_d = _pimap(lambda i: np.nan if i + 1 < w else np.sum(x[i + 1 - w : i + 1]) / float(w), n)
+      else:
+        raw = _rolling_vhgw(x, w, lambda a, b: a + b)
+        out_d = _pimap(lambda i: raw[i] / float(w), n)
     elif agg_kind == "min":
-      out_d = _rolling_vhgw(x, w, np.minimum)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        out_d = _pimap(lambda i: np.nan if i + 1 < w else np.min(x[i + 1 - w : i + 1]), n)
+      else:
+        out_d = _rolling_vhgw(x, w, np.minimum)
     elif agg_kind == "max":
-      out_d = _rolling_vhgw(x, w, np.maximum)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        out_d = _pimap(lambda i: np.nan if i + 1 < w else np.max(x[i + 1 - w : i + 1]), n)
+      else:
+        out_d = _rolling_vhgw(x, w, np.maximum)
     elif agg_kind == "var":
-      out_d = _rolling_vhgw_var(x, w, ddof)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        out_d = _rolling_direct_var(x, w, ddof)
+      else:
+        out_d = _rolling_vhgw_var(x, w, ddof)
     else:
-      raw_v = _rolling_vhgw_var(x, w, ddof)
+      if w <= _ROLLING_SCAN_THRESHOLD:
+        raw_v = _rolling_direct_var(x, w, ddof)
+      else:
+        raw_v = _rolling_vhgw_var(x, w, ddof)
       out_d = _pimap(lambda i: np.sqrt(raw_v[i]), n)
 
     if is_masked:

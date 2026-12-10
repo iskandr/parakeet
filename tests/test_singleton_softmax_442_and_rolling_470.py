@@ -179,28 +179,83 @@ def test_rolling_large_window_no_nested_reduce():
   assert not _has_nested_reduce_in_map(spec.function), "Rolling sum lowered with nested O(N*W) reduction (#470)"
 
 
-def test_rolling_no_catastrophic_cancellation_and_nonfinite_exact():
-  """VHGW rolling avoids prefix-sum subtraction cancellation and handles NaN/Inf exactly."""
+def test_rolling_no_catastrophic_cancellation_and_nonfinite_pandas_parity():
+  """Rolling avoids prefix-sum cancellation, matches pandas ±inf->NaN (#485), and preserves
+  missing singleton observations for ddof=0 var/std (#486) across narrow and wide windows."""
 
   @par.jit(backend="c")
-  def roll_ops(s):
-    return s.rolling(2).sum(), s.rolling(2).var(), s.rolling(3).min(), s.rolling(3).max()
+  def roll_ops_wide(s):
+    return s.rolling(40).sum(), s.rolling(40).var(), s.rolling(40).min(), s.rolling(40).max()
 
   # Huge leading value followed by small values: prefix subtraction would cancel to 0.0.
-  big = np.array([1e16, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
-  s2, v2, _, _ = roll_ops(Series(big))
-  np.testing.assert_allclose(s2.values[2:], [2.0, 2.0, 2.0], rtol=0, atol=1e-12)
-  np.testing.assert_allclose(v2.values[2:], [0.0, 0.0, 0.0], rtol=0, atol=1e-12)
+  big = np.concatenate(([1e16], np.ones(60, dtype=np.float64)))
+  s_w, v_w, _, _ = roll_ops_wide(Series(big))
+  np.testing.assert_allclose(s_w.values[40:], np.full(21, 40.0), rtol=0, atol=1e-11)
+  np.testing.assert_allclose(v_w.values[40:], np.zeros(21), rtol=0, atol=1e-11)
 
-  # Non-finite values: NaN, +inf, -inf, and +inf + (-inf) -> NaN.
-  nf = np.array([1.0, np.nan, 2.0, 3.0, -np.inf, 5.0, np.inf, 4.0], dtype=np.float64)
-  s2_nf, _, mn3_nf, mx3_nf = roll_ops(Series(nf))
-  exp_s2 = np.array([np.nan if i < 1 else np.sum(nf[i - 1 : i + 1]) for i in range(len(nf))])
-  exp_mn3 = np.array([np.nan if i < 2 else np.min(nf[i - 2 : i + 1]) for i in range(len(nf))])
-  exp_mx3 = np.array([np.nan if i < 2 else np.max(nf[i - 2 : i + 1]) for i in range(len(nf))])
-  np.testing.assert_allclose(s2_nf.values, exp_s2, equal_nan=True)
-  np.testing.assert_allclose(mn3_nf.values, exp_mn3, equal_nan=True)
-  np.testing.assert_allclose(mx3_nf.values, exp_mx3, equal_nan=True)
+  # Non-finite values (#485): pandas rolling treats ±inf identically to NaN across all aggs.
+  nf = np.array([1.0, np.inf, 3.0, 4.0, np.nan, 6.0, -np.inf, 7.0, 8.0], dtype=np.float64)
+
+  @par.jit(backend="c")
+  def roll_nf(s):
+    return (
+      s.rolling(2).sum(),
+      s.rolling(2).mean(),
+      s.rolling(2).min(),
+      s.rolling(2).max(),
+      s.rolling(1).var(ddof=0),
+      s.rolling(1).std(ddof=0),
+    )
+
+  r_sum, r_mean, r_min, r_max, r_var1, r_std1 = roll_nf(Series(nf))
+  # Expected: windows with +inf/-inf/NaN -> NaN; finite windows exact; singleton var(ddof=0) -> NaN on inf/NaN (#486)
+  exp_sum = np.array([np.nan, np.nan, np.nan, 7.0, np.nan, np.nan, np.nan, np.nan, 15.0])
+  exp_max = np.array([np.nan, np.nan, np.nan, 4.0, np.nan, np.nan, np.nan, np.nan, 8.0])
+  exp_var1 = np.array([0.0, np.nan, 0.0, 0.0, np.nan, 0.0, np.nan, 0.0, 0.0])
+  np.testing.assert_allclose(r_sum.values, exp_sum, equal_nan=True)
+  np.testing.assert_allclose(r_mean.values, exp_sum / 2.0, equal_nan=True)
+  np.testing.assert_allclose(r_max.values, exp_max, equal_nan=True)
+  np.testing.assert_allclose(r_var1.values, exp_var1, equal_nan=True)
+  np.testing.assert_allclose(r_std1.values, exp_var1, equal_nan=True)
+
+  # Also test VHGW Chan variance directly with singleton/missing values (#486)
+  from parakeet.pandas import _rolling_vhgw_var
+
+  @par.jit(backend="c")
+  def vhgw_var1(a):
+    x = np.where(np.isfinite(a), a, np.nan)
+    return _rolling_vhgw_var(x, 1, 0)
+
+  np.testing.assert_allclose(vhgw_var1(nf), exp_var1, equal_nan=True)
+
+  try:
+    import pandas as pd
+  except ImportError:
+    return
+  ps = pd.Series(nf)
+  np.testing.assert_allclose(r_sum.values, ps.rolling(2).sum().to_numpy(), equal_nan=True)
+  np.testing.assert_allclose(r_mean.values, ps.rolling(2).mean().to_numpy(), equal_nan=True)
+  np.testing.assert_allclose(r_min.values, ps.rolling(2).min().to_numpy(), equal_nan=True)
+  np.testing.assert_allclose(r_max.values, ps.rolling(2).max().to_numpy(), equal_nan=True)
+  np.testing.assert_allclose(r_var1.values, ps.rolling(1).var(ddof=0).to_numpy(), equal_nan=True)
+  np.testing.assert_allclose(r_std1.values, ps.rolling(1).std(ddof=0).to_numpy(), equal_nan=True)
+
+
+def test_rolling_narrow_window_uses_direct_loop_487():
+  """Narrow rolling windows (w <= 32) avoid VHGW scan buffer overhead (#487)."""
+  from parakeet.syntax import ir
+
+  @par.jit(backend="c")
+  def roll_narrow(s):
+    return s.rolling(8).sum()
+
+  arr = np.arange(128, dtype=np.float64)
+  got = roll_narrow(Series(arr)).values
+  exp = np.array([np.nan if i < 7 else float(np.sum(arr[i - 7 : i + 1])) for i in range(128)])
+  np.testing.assert_allclose(got, exp, equal_nan=True)
+  spec = roll_narrow.specialize(Series(arr))
+  has_scan = any(isinstance(st, ir.IndexScan) for st in ir.walk_stmts(spec.function.body))
+  assert not has_scan, "Narrow rolling(8) should use single-pass L1 loop without IndexScan overhead (#487)"
 
 
 def test_rolling_masked_and_edge_cases():
