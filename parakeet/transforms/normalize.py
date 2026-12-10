@@ -1574,11 +1574,20 @@ def promote_bijective_scatter(
 
 
 def _dce_local_pure_assigns(stmts: list[ir.Stmt]) -> None:
-  """Drop dead pure scalar ``Assign`` statements inside an operator body."""
+  """Drop dead single-assignment pure scalar ``Assign`` statements inside an operator body."""
+  assign_counts: dict[int, int] = {}
+  for sub in ir.walk_stmts(stmts):
+    if isinstance(sub, Assign) and not isinstance(sub.var.type, ir.BufType):
+      assign_counts[sub.var.uid] = assign_counts.get(sub.var.uid, 0) + 1
   live_local: set[int] = set()
   kept_rev: list[ir.Stmt] = []
   for st in reversed(stmts):
-    if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and is_pure_expr(st.value):
+    if (
+      isinstance(st, Assign)
+      and not isinstance(st.var.type, ir.BufType)
+      and assign_counts.get(st.var.uid, 0) == 1
+      and is_pure_expr(st.value)
+    ):
       if st.var.uid not in live_local:
         continue
     for sub in ir.walk_stmts([st]):
@@ -1912,10 +1921,22 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
         final_body.append(Assign(st.var, _cancel_divmod_addr(st.value)))
       else:
         final_body.append(st)
-    # Substitute simple Var -> Var aliases (e.g. q_36 = i_28) into Store/Check so dead Assigns can be dropped
+    # Substitute ONLY single-assignment integer Var -> Var aliases (e.g. q_36 = i_28)
+    # so mutable loop-carried variables (like ForRange accumulators) are never aliased.
+    assign_counts: dict[int, int] = {}
+    for sub in ir.walk_stmts(final_body):
+      if isinstance(sub, Assign) and not isinstance(sub.var.type, ir.BufType):
+        assign_counts[sub.var.uid] = assign_counts.get(sub.var.uid, 0) + 1
     alias_map: dict[int, Expr] = {}
     for st in final_body:
-      if isinstance(st, Assign) and isinstance(st.value, Var) and not isinstance(st.var.type, ir.BufType):
+      if (
+        isinstance(st, Assign)
+        and isinstance(st.value, Var)
+        and not isinstance(st.var.type, ir.BufType)
+        and st.var.type.kind in "iu"
+        and assign_counts.get(st.var.uid, 0) == 1
+        and assign_counts.get(st.value.uid, 0) <= 1
+      ):
         alias_map[st.var.uid] = alias_map.get(st.value.uid, st.value)
     if alias_map:
       for idx_st, st in enumerate(final_body):
