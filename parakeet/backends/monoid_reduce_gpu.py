@@ -1551,12 +1551,29 @@ def generate_row_scatter_cuda_kernel(
   if any(isinstance(s, ir.Check) for s in col_stmts):
     return None
 
+  # Reject self-read of the scatter target buffer (SMEM privatization defers writes until CTA flush)
+  if any(
+    isinstance(e_node, ir.Load) and e_node.buf.uid == st_store.buf.uid
+    for s in (*body_stmts, st_store)
+    for e_root in ir.stmt_exprs(s)
+    for e_node in ir.walk_expr(e_root)
+  ):
+    return None
+
   row_defined = {row_var.uid} | {s.var.uid for s in row_stmts if isinstance(s, ir.Assign)}
   lin = _extract_linear_col_index(st_store.index, col_var.uid, row_defined)
   if lin is None:
     return None
   dest_row_expr, c_stride_expr, base_off_expr = lin
   if any(isinstance(x, ir.Var) and x.uid in col_dep for x in ir.walk_expr(dest_row_expr)):
+    return None
+  # Both c_stride_expr and base_off_expr are evaluated outside the row loop during SMEM flush;
+  # they must depend ONLY on loop-invariant free scalars (never row_defined or col_dep).
+  if any(isinstance(x, ir.Var) and x.uid not in free_scalar_uids for x in ir.walk_expr(c_stride_expr)):
+    return None
+  if base_off_expr is not None and any(
+    isinstance(x, ir.Var) and x.uid not in free_scalar_uids for x in ir.walk_expr(base_off_expr)
+  ):
     return None
   v_expr = _infer_row_bound(dest_row_expr, row_stmts, free_scalar_uids)
   if v_expr is None:

@@ -123,3 +123,28 @@ def test_cuda_row_scatter_oob_index_error_no_deadlock(monkeypatch):
   with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     with pytest.raises(IndexError):
       grad_emb(w, idx, scale)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires a POSIX C++ toolchain")
+def test_cuda_row_scatter_rejects_row_dependent_base_offset(monkeypatch):
+  """Multi-batch scatters whose destination index adds a row-dependent batch offset
+  (like GroupNorm VJP) must NOT fold distinct batch slices into the same SMEM row."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def gn_loss(x):
+    n, c, h, w = x.shape
+    xg = x.reshape((n, 2, c // 2, h, w))
+    mean = np.mean(xg, axis=(2, 3, 4), keepdims=True)
+    var = np.mean((xg - mean) ** 2, axis=(2, 3, 4), keepdims=True)
+    y = ((xg - mean) / np.sqrt(var + np.float32(1e-5))).reshape((n, c, h, w))
+    return np.sum(y * y * np.float32(0.5) + y * x)
+
+  rng = np.random.default_rng(501)
+  img = rng.standard_normal((2, 4, 3, 3)).astype(np.float32) * np.float32(0.6)
+  with par.options(backend="c", blas=False, verify=True):
+    val_c, dx_c = par.value_and_grad(gn_loss, argnum=0)(img)
+  with par.options(backend="cuda", blas=False, device_threshold=1, device_fallback="error", verify=True):
+    val_g, dx_g = par.value_and_grad(gn_loss, argnum=0)(img)
+  np.testing.assert_allclose(val_g, val_c, rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(dx_g, dx_c, rtol=1e-4, atol=1e-4)
