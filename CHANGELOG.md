@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.7
+
+- **Arrow logical schema preservation, aliased stream reuse & stateful FASTQ framing (#462–#469, #489):**
+  - Preserved Arrow column logical types (`list<uint8>`), declared field nullability across zero-null batches, offset widths, row counts on zero-column tables, and dictionary metadata across import, slicing, concatenation, and IPC export (`#462`, `#463`, `#464`, `#465`, `#466`).
+  - Adapted one-shot Arrow `RecordBatchReader` inputs once per JIT call and reused the adapted value across aliased parameters (`#467`).
+  - Made BGZF/FASTQ record framing stateful across arbitrary slab boundaries and normalized `CRLF`/`LF` line endings so base counts and quality sums are invariant to slab size and line-ending format (`#468`, `#469`).
+- **Refreshed `v1.53.7` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.7` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `1-NN` (`par.*`) improved to **`350.3 ms`** (**3.54× faster than Faiss** `1,238.7 ms`, **2.09× faster than JAX blocked GEMM** `731.6 ms`), A100 `Sinkhorn` **`26.45 ms`** (CPU32 `987.4 ms`), A100 `causal` attention `par.*` **`15.07 ms`** (**1.57× faster than JAX causal SDPA** `23.65 ms`; CPU32 `382.1 ms` = **4.59× faster than JAX** `1,753.5 ms`), and `0` regressions across all 22 A100 and 21 CPU32 stages.
+
 ## 1.53.6
 
 - **Holistic PyTorch numerical semantics & public derivative parity (#426–#433, #435–#441, #488):**
