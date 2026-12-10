@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#1535" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.5
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1534" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3381,6 +3392,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1535" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.5
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1534" class="md-nav__link">
@@ -5132,6 +5154,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1535">1.53.5<a class="headerlink" href="#1535" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Float32 underflow soundness in algebraic associativity proofs &amp; NumPy/Torch compatibility fixes (#396–#400, #419, #434):</strong></li>
+<li>Hardened IEEE-754 interval range analysis in <code>parakeet/transforms/algebraic_properties.py</code> so float32/float16/bfloat16 subnormal underflow to zero (e.g. <code>exp(-110)</code> in <code>float32</code>) is never treated as strictly positive, eliminating false associativity proofs on guarded combiners (<code>#396</code>).</li>
+<li>Fixed <code>np.median</code> NaN propagation, integer midpoint overflow, and multi-dimensional flattening (<code>#397</code>), <code>np.var</code> / <code>np.std</code> negative-denominator &amp; 0-D <code>ddof</code> handling (<code>#398</code>), <code>np.argmax</code>/<code>np.argmin(..., axis=None, keepdims=True)</code> shape preservation (<code>#399</code>), <code>np.diff</code> negative-order validation (<code>#400</code>), and <code>torch.nn.functional</code> compatibility (<code>#419</code>).</li>
+<li><strong>Refreshed <code>v1.53.5</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.5</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>1-NN</code> improved to <code>389.8–425.6 ms</code> (3.0–5.0× faster than Faiss/Numba/PyKeOps), CPU32 tiled <code>1024×1024</code> matmul <code>6.41 ms</code> (ahead of NumPy BLAS <code>6.51 ms</code>), A100 <code>causal</code> attention <code>par</code> <code>14.91 ms</code> (1.60× faster than <code>JAX jit causal SDPA</code> <code>23.90 ms</code>), and A100 GPU showcase kernels (<code>Black-Scholes</code> <code>28.84 ms</code>, <code>Julia</code> <code>18.18 ms</code>, <code>n-body</code> <code>3.83 ms</code>, <code>heat</code> <code>26.52 ms</code>) all 0 regressions.</li>
+</ul>
 <h2 id="1534">1.53.4<a class="headerlink" href="#1534" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Promote strictly injective mixed-radix <code>IndexScatter</code>s to lock-free <code>IndexMap</code>s (#365, #387):</strong></li>
