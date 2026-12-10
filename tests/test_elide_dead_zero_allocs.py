@@ -117,6 +117,9 @@ def test_elide_dead_zero_allocs_mini_nanogpt_parity_and_elision(monkeypatch):
       return n_el
 
     monkeypatch.setattr(simplify, "elide_dead_zero_allocs", _spy)
+    par.api._tables.pop(step_batched_compiled.fn.__code__, None)
+    step_batched_compiled._mru = None
+    step_batched_compiled._variant_cache = None
     with par.options(backend="cuda", tensor_cores=True):
       l_cu, _, _, _ = step_batched_compiled(model, m, v, 1, tokens, targets, causal, cfg.heads)
     assert abs(float(l_cu) - float(l1)) < 1e-4
