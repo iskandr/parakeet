@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.5
+
+- **Float32 underflow soundness in algebraic associativity proofs & NumPy/Torch compatibility fixes (#396–#400, #419, #434):**
+  - Hardened IEEE-754 interval range analysis in `parakeet/transforms/algebraic_properties.py` so float32/float16/bfloat16 subnormal underflow to zero (e.g. `exp(-110)` in `float32`) is never treated as strictly positive, eliminating false associativity proofs on guarded combiners (`#396`).
+  - Fixed `np.median` NaN propagation, integer midpoint overflow, and multi-dimensional flattening (`#397`), `np.var` / `np.std` negative-denominator & 0-D `ddof` handling (`#398`), `np.argmax`/`np.argmin(..., axis=None, keepdims=True)` shape preservation (`#399`), `np.diff` negative-order validation (`#400`), and `torch.nn.functional` compatibility (`#419`).
+- **Refreshed `v1.53.5` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.5` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `1-NN` improved to `389.8–425.6 ms` (3.0–5.0× faster than Faiss/Numba/PyKeOps), CPU32 tiled `1024×1024` matmul `6.41 ms` (ahead of NumPy BLAS `6.51 ms`), A100 `causal` attention `par` `14.91 ms` (1.60× faster than `JAX jit causal SDPA` `23.90 ms`), and A100 GPU showcase kernels (`Black-Scholes` `28.84 ms`, `Julia` `18.18 ms`, `n-body` `3.83 ms`, `heat` `26.52 ms`) all 0 regressions.
+
 ## 1.53.4
 
 - **Promote strictly injective mixed-radix `IndexScatter`s to lock-free `IndexMap`s (#365, #387):**
