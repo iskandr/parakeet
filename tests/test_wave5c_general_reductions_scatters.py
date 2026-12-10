@@ -1150,9 +1150,10 @@ def test_nanogpt_direct_ptx_coverage_preserved(monkeypatch):
     )
     non_ptx = len(unique) - ptx_count
     coverage = ptx_count / len(unique)
-    # Guard the absolute non-PTX kernel count (3 monoidal kernels: flash fwd/bwd + lse)
+    # Guard the absolute non-PTX kernel count (3 monoidal kernels: flash fwd/bwd + lse,
+    # plus 2 custom-tiled SMEM row-scatter kernels for wte/wpe embeddings)
     # so eliminating redundant PTX copy/transpose kernels cannot spuriously fail a ratio check.
-    assert non_ptx <= 3 and coverage >= 0.90, (
+    assert non_ptx <= 5 and coverage >= 0.85, (
       f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%} ({non_ptx} non-PTX)"
     )
   finally:
