@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.9
+
+- **Generalized data-parallel graph analysis, reduction fusion, scheduling & injective scatter promotion beyond op allowlists (#481, fixes #483, #484):**
+  - Removed hardcoded op-name (`"add"`, `"mul"`, `"min"`, `"max"`) allowlists from algebraic graph marginal-reduction matching, sibling reduction fusion, small-axis reduction fusion, scheduling, and scatter promotion/bufferization — inferring associativity, commutativity, and identities strictly from general IR analysis (`analyze_combiner_ir` / `analyze_fold_monoid`).
+  - Separated destination injectivity proof from combiner identity elision in scatter promotion so arbitrary user-defined multi-field or order-sensitive folds promote to lock-free maps when destinations are provably disjoint, while preserving exact floating-point IEEE-754 semantics (`NaN` / signed zero) and captured outer loop indices (`#483`, `#484`).
+- **Refreshed `v1.53.9` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.9` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `1-NN` (`par.*`) **`367.1 ms`** (**4.26× faster than Faiss** `1,564.0 ms`, **1.85× faster than JAX blocked GEMM** `679.9 ms`), A100 `causal` attention `par.*` **`14.969 ms`** (**1.50× faster than JAX causal SDPA** `22.404 ms`; CPU32 `434.1 ms` = **4.66× faster than JAX** `2,025.2 ms`), A100 `Sinkhorn` **`26.640 ms`** (CPU32 `968.9 ms` = **23.2× faster than SciPy** `22,461.4 ms`, faster than Numba `1,045.9 ms` and JAX `1,709.9 ms`), and `0` regressions across all 22 A100 and 21 CPU32 stages.
+
 ## 1.53.8
 
 - **Holistic pandas & xarray label alignment, collision-free composite keys, concat & numerical semantics (#447–#461, #490):**
