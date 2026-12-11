@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15312" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.12
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15311" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3458,6 +3469,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15312" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.12
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15311" class="md-nav__link">
@@ -5286,6 +5308,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15312">1.53.12<a class="headerlink" href="#15312" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General direct-fold loop interchange &amp; row-partitioned parallel CPU column reductions (#504):</strong></li>
+<li>Extended <code>should_interchange</code> in <code>parakeet/transforms/tiling.py</code> to scan <code>Fold.value</code> expressions directly (not only statement-level loads) and allow broadcast reduction-axis loads for 1-D maps over <code>&gt;= 2</code>-D reductions without interfering with 2-D/3-D GEMM recognition.</li>
+<li>Added general row-partitioned parallel accumulation for arbitrary associative and commutative user-defined folds (seeded and unseeded, identity or non-identity <code>init</code>, inferred via <code>analyze_fold_monoid</code> rather than hardcoded op allowlists) so wide multi-column reductions use all CPU cores in row-major order.</li>
+<li><strong>Refreshed <code>v1.53.12</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.12</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.952 ms</code></strong> (<strong>1.35× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.638 ms</code>, matching <code>JAX jit TF32</code> <code>1.948 ms</code> at <code>4.167 s</code> first call), A100 <code>nanoGPT</code> medium TF32 <strong><code>6.140 ms</code></strong> (<code>4.006 s</code> first call), A100 <code>nanoGPT</code> large TF32 <strong><code>20.849 ms</code></strong> (<code>NumPy functional</code>, <code>4.886–5.753 s</code> first call vs <code>torch.compile</code> <code>8.917 s</code> / <code>JAX</code> <code>7.384 s</code>), A100 <code>nanoGPT</code> large FP32 <strong><code>51.405 ms</code></strong> (faster than PyTorch eager <code>52.662 ms</code>), CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>387.3 ms</code></strong> (4.38× faster than Faiss <code>1,694.6 ms</code>), and CPU32 <code>Sinkhorn</code> <strong><code>953.2 ms</code></strong>.</li>
+</ul>
 <h2 id="15311">1.53.11<a class="headerlink" href="#15311" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>General CPU tiled <code>MonoidalTilePlan</code> forward/backward lowering with mask-tile pruning &amp; compiled SIMD micro-GEMM (#506, #510):</strong></li>
