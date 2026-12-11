@@ -159,6 +159,11 @@ class HostEmitter(CFamilyEmitter):
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
 
+  def math_fn(self, op: str, t: ScalarType) -> str:
+    if t.name == "float32" and op in ("exp", "tanh", "log"):
+      return f"parakeet_{op}f"
+    return super().math_fn(op, t)
+
   # ---- statements ----------------------------------------------------------
 
   def check(self, s: ir.Check, out: list[str], pad: str) -> None:
