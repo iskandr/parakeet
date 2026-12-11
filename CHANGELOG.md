@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.13
+
+- **FlashAttention transpose-copy elision & materialized logits reuse in cross-entropy backward (#509):**
+  - Added general `elide_flash_transpose_copies` pass in `parakeet/transforms/monoid_bwd.py`: forwards single-consumer transpose/copy outputs directly through `o_out_rs` (across CPU fallback, CPU BLAS/micro-GEMM, and GPU `monoidal_gpu.py`) and inlines single-producer `dO` permutation copies into `flash_monoid_bwd` (refreshing CPU tiled BLAS descriptors via `_extract_dense_batched_blas` so both CPU and GPU backends share the same elision).
+  - Added `_find_materialized_dot_buf` in `fuse_cce_bwd` so when forward already materializes the logits matrix (`A @ B`), cross-entropy backward reuses that buffer instead of launching a redundant recomputation tile.
+- **Refreshed `v1.53.13` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.13` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` large TF32 `batched` dropped **6.3%** from `20.849 ms` to **`19.526 ms`** (first call **`5.81 s`** vs `torch.compile SDPA` `8.10 s` / `JAX` `7.94 s`), A100 `nanoGPT` medium TF32 `par.nn.Module` improved to **`5.830 ms`** (first call **`4.09 s`**), A100 `nanoGPT` small TF32 `batched` hit **`1.971 ms`** (**1.36× faster than `torch.compile SDPA TF32`** `2.688 ms`, faster than `JAX jit TF32` `2.068 ms`), and CPU32 `nanoGPT` large `par.nn.Module` narrowed further to `1.21×` PyTorch eager (`1,479.7 ms` vs `1,225.9 ms`; `small` **`35.07 ms`**, **1.64× faster than `torch.compile`** `57.38 ms`).
+
 ## 1.53.12
 
 - **General direct-fold loop interchange & row-partitioned parallel CPU column reductions (#504):**
