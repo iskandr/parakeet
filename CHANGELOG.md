@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.10
+
+- **Hoist 1-D invariant reductions out of `IndexMap` & O(N) associative rolling-window scans (#482, #503, fixes #442, #470, #485, #486, #487):**
+  - Eliminated quadratic recomputation in single-row softmax and similar 1-D invariant-reduction patterns by hoisting inner reductions out of `IndexMap` via `split_invariant_map` (`#442`), keeping hoisted 0-used-axis reductions device-resident on GPU inside 1-element parallel `IndexMap` buffers so host-device transfers stay at zero (`#503`).
+  - Added general O(N) associative rolling-window prefix/suffix (van Herk / Gil-Werman) lowering for wide windows (`#470`) with exact pandas missing-window / NaN and variance semantics (`#485`, `#486`) and adaptive short-window dispatch (`#487`).
+- **Refreshed `v1.53.10` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.10` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.946 ms`** (**1.68× faster than `torch.compile SDPA TF32`** `3.264 ms`; CPU32 `27.528 ms` = **1.77× faster than `torch.compile`** `48.793 ms`), A100 `nanoGPT` medium TF32 **`6.220 ms`**, A100 `nanoGPT` large TF32 **`23.274 ms`** (first call **`5.554 s`** vs `torch.compile` `10.877 s` / `JAX` `10.366 s`), CPU32 `causal` attention **`295.2–300.8 ms`** (A100 `par.*` `14.807 ms`), CPU32 `split`-finding **`3.910–4.224 ms`**, CPU32 `Sinkhorn` **`903.9 ms`**, and CPU32 `Time-Series Rolling + EWM` (500k rows) **`1.889 ms`** (**9.5× faster than pandas** `17.930 ms`).
+
 ## 1.53.9
 
 - **Generalized data-parallel graph analysis, reduction fusion, scheduling & injective scatter promotion beyond op allowlists (#481, fixes #483, #484):**
