@@ -129,6 +129,7 @@ typedef CUresult (*fn_cuModuleLoadDataEx)(
 typedef CUresult (*fn_cuModuleGetFunction)(CUfunction* hfunc, CUmodule hmod, const char* name);
 typedef CUresult (*fn_cuModuleUnload)(CUmodule hmod);
 typedef CUresult (*fn_cuFuncSetAttribute)(CUfunction hfunc, int attrib, int value);
+typedef CUresult (*fn_cuFuncGetAttribute)(int* pi, int attrib, CUfunction hfunc);
 
 /* CUDA Graph Driver API function pointers */
 typedef CUresult (*fn_cuGraphCreate)(CUgraph* phGraph, unsigned int flags);
@@ -352,6 +353,7 @@ typedef struct {
   int32_t cap_nodes;
   int32_t has_dag_parallel;
   int32_t dag_parallel_nodes;
+  int32_t replay_ptrs_changed;
 } parakeet_gseg;
 
 typedef struct {
@@ -381,6 +383,7 @@ typedef struct {
   fn_cuModuleGetFunction mod_get_fn;
   fn_cuModuleUnload mod_unload;
   fn_cuFuncSetAttribute func_set_attr;
+  fn_cuFuncGetAttribute func_get_attr;
   /* Graph API */
   fn_cuGraphCreate graph_create;
   fn_cuGraphDestroy graph_destroy;
@@ -496,6 +499,7 @@ typedef struct {
   int64_t vendor_calls, lt_calls;
   int32_t g_abort_site;
   int32_t g_abort_rc;
+  CUcontext cur_ctx;
 
   /* Open-addressed hash table of host_addr -> GPU buffer */
   parakeet_tbl_entry tbl[PARAKEET_TBL_CAP];
@@ -1811,19 +1815,24 @@ static CUresult parakeet_cu_emit_memset(parakeet_cu_rt* rt, CUdeviceptr dst, siz
     parakeet_cu_abort_graph(rt);
     return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 1) {
     parakeet_cu_abort_graph(rt);
     return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
-  CUdeviceptr mdptr_r[1] = { dst };
-  int64_t msize_r[1] = { (int64_t)nbytes };
-  uint8_t mwr_r[1] = { 1 };
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, mdptr_r, msize_r, mwr_r, 1, 0, 0)) {
-    parakeet_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, active_stream);
+  int dirty = (gn->last_memset_dst != dst || gn->last_memset_bytes != nbytes);
+  if (dirty) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed) {
+    CUdeviceptr mdptr_r[1] = { dst };
+    int64_t msize_r[1] = { (int64_t)nbytes };
+    uint8_t mwr_r[1] = { 1 };
+    if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, mdptr_r, msize_r, mwr_r, 1, 0, 0)) {
+      parakeet_cu_abort_graph(rt);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
+    }
   }
-  if (gn->last_memset_dst != dst || gn->last_memset_bytes != nbytes) {
+  if (dirty) {
     CUresult rc = g_drv.graph_set_memset_params(seg->exec, gn->node, &mp, ctx);
     if (rc != 0) {
       parakeet_cu_abort_graph_at(rt, __LINE__, (int32_t)rc);
@@ -1943,23 +1952,26 @@ static CUresult parakeet_cu_emit_kernel(
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 0 || gn->kernel_idx != kernel_idx || gn->cu_fn != cu_fn || gn->n_bufs != n_bufs) {
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dptrs, sizes, written, n_bufs, has_errors, flag_ptr)) {
+  int ptrs_changed = (gn->last_flag_ptr != flag_ptr ||
+                      (n_bufs > 0 && (memcmp(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t)) != 0 ||
+                                      memcmp(gn->last_sizes, sizes, (size_t)n_bufs * sizeof(int64_t)) != 0)));
+  if (ptrs_changed) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed &&
+      parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dptrs, sizes, written, n_bufs, has_errors, flag_ptr)) {
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
-  int dirty = (gn->grid_x != grid_x || gn->block_x != block_x ||
+  int dirty = (ptrs_changed || gn->grid_x != grid_x || gn->block_x != block_x ||
                gn->shared_mem_bytes != smem_bytes ||
                gn->last_total != k_total || gn->last_csize != k_csize ||
-               gn->last_flag_ptr != flag_ptr || gn->last_info_ptr != info_ptr ||
+               gn->last_info_ptr != info_ptr ||
                gn->scalar_nbytes != scalar_nbytes);
-  if (!dirty && n_bufs > 0 && memcmp(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t)) != 0) {
-    dirty = 1;
-  }
   if (!dirty && scalar_nbytes > 0 && memcmp(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes) != 0) {
     dirty = 1;
   }
@@ -2142,16 +2154,22 @@ static int parakeet_cu_emit_lt_calls(
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 2 || !gn->lt_rec || gn->lt_rec->n_calls != n_calls || gn->n_bufs != n_dep_bufs) {
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dep_dptrs, dep_sizes, dep_written, n_dep_bufs, 0, 0)) {
+  int ptrs_changed = (n_dep_bufs > 0 &&
+                      (memcmp(gn->last_dptrs, dep_dptrs, (size_t)n_dep_bufs * sizeof(uint64_t)) != 0 ||
+                       memcmp(gn->last_sizes, dep_sizes, (size_t)n_dep_bufs * sizeof(int64_t)) != 0));
+  if (ptrs_changed) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed &&
+      parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dep_dptrs, dep_sizes, dep_written, n_dep_bufs, 0, 0)) {
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
-  int dirty = (gn->lt_rec->lt != lt ||
+  int dirty = (ptrs_changed || gn->lt_rec->lt != lt ||
                memcmp(gn->lt_rec->calls, calls, (size_t)n_calls * sizeof(parakeet_lt_call)) != 0);
   if (dirty) {
     CUstream cap_s = parakeet_pool_capture_stream(rt->pool);
@@ -2278,6 +2296,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init(void) {
   g_drv.mod_get_fn = (fn_cuModuleGetFunction)dlsym(lib, "cuModuleGetFunction");
   g_drv.mod_unload = (fn_cuModuleUnload)dlsym(lib, "cuModuleUnload");
   g_drv.func_set_attr = (fn_cuFuncSetAttribute)dlsym(lib, "cuFuncSetAttribute");
+  g_drv.func_get_attr = (fn_cuFuncGetAttribute)dlsym(lib, "cuFuncGetAttribute");
 
   g_drv.graph_create = (fn_cuGraphCreate)dlsym(lib, "cuGraphCreate");
   g_drv.graph_destroy = (fn_cuGraphDestroy)dlsym(lib, "cuGraphDestroy");
@@ -2355,6 +2374,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_custom(
   g_drv.mod_get_fn = NULL;
   g_drv.mod_unload = NULL;
   g_drv.func_set_attr = NULL;
+  g_drv.func_get_attr = NULL;
   g_drv.graph_create = NULL;
   g_drv.graph_destroy = NULL;
   g_drv.graph_add_kernel = NULL;
@@ -2523,6 +2543,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->vendor_calls = rt->lt_calls = 0;
   rt->g_abort_site = 0;
   rt->g_abort_rc = 0;
+  rt->cur_ctx = NULL;
+  if (g_drv.ctx_get_current) g_drv.ctx_get_current(&rt->cur_ctx);
 }
 
 PARAKEET_EXPORT void parakeet_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, void* splitk_reduce_fn) {
@@ -2602,8 +2624,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_take_output(
   *out_cap = e->cap;
   *out_dirty = e->dirty;
   *generation = rt->pool ? rt->pool->generation : 0;
-  *owner_ctx = NULL;
-  if (g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
+  *owner_ctx = rt->cur_ctx;
+  if (!*owner_ctx && g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
   e->dptr = 0;
   e->occupied = 2;
   return 1;
@@ -3594,6 +3616,13 @@ PARAKEET_EXPORT int32_t parakeet_cu_get_function(void* mod, const char* name, vo
   if (!g_drv.ready || !g_drv.mod_get_fn || !mod) return -1;
   CUfunction fn = NULL;
   CUresult rc = g_drv.mod_get_fn(&fn, (CUmodule)mod, name);
+  if (rc == 0 && fn && g_drv.func_get_attr && g_drv.func_set_attr) {
+    /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1; CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9 */
+    int static_smem = 0;
+    if (g_drv.func_get_attr(&static_smem, 1, fn) == 0 && static_smem >= 16384) {
+      g_drv.func_set_attr(fn, 9, 100);
+    }
+  }
   if (out_fn) *out_fn = fn;
   return (int32_t)rc;
 }
