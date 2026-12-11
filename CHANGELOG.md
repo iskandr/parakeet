@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.15
+
+- **Branchless auto-vectorizable SIMD `float32` transcendentals (`exp`, `tanh`, `log`) (#505):**
+  - Added branchless degree-7/11 Horner polynomial helpers (`parakeet_simd_expf`, `parakeet_simd_tanhf`, `parakeet_simd_logf`) in `parakeet/backends/runtime_c.py` and wired them into vectorized C/multicore loops in `parakeet/backends/c.py` so Clang/GCC auto-vectorize `float32` `exp`/`tanh`/`log` across AVX2/AVX-512/NEON instead of falling back to scalar libm calls.
+  - Verified accuracy within `<= 4 ULP` across ARM64, x86-64, and Windows with full IEEE edge-case handling (`NaN`, `±inf`, underflow/overflow).
+- **Refreshed `v1.53.15` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.15` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `Black-Scholes` (20M `float32` options) improved **16.6%** single-core (`1,203.9 ms` → **`1,003.7 ms`**) and **13.1%** 32-core (`49.6 ms` → **`43.1 ms`**); CPU32 `nanoGPT` on AVX2 32-core improved across all sizes vs `v1.53.13` (`small` **`28.05 ms`**, **1.97× faster than `torch.compile`** `55.18 ms`; `med` **`298.9 ms`**; `large` **`1,254.3 ms`**, `-15.2%`); A100 `nanoGPT` small TF32 hit **`1.82 ms`** (`batched`, **1.43× faster than `torch.compile SDPA TF32`** `2.60 ms` and **1.14× faster than `JAX jit TF32`** `2.08 ms`).
+
 ## 1.53.14
 
 - **Reuse saved `Map` outputs in VJP & general nonlinear dense-GEMM epilogue splitting (#478):**
