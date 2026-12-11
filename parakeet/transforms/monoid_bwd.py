@@ -957,9 +957,12 @@ def _build_flash_bwd_tile(
   dxk_buf: Var | None,
   facts: IndexFacts,
   out_layouts: dict[str, tuple[tuple[Expr, ...], Expr, Expr, Expr, int]] | None = None,
+  *,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> IndexTile:
   """Build ``IndexTile`` with CPU SIMD fallback AND ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
-  from .monoid_tile import _derive_law5_guards
+  from .monoid_tile import _derive_law5_guards, _extract_dense_batched_blas
 
   elt = seed.elt
   batch_shape = seed.batch_shape
@@ -1178,6 +1181,33 @@ def _build_flash_bwd_tile(
     aux_exprs[f"{lkind}_out_cs"] = c_stride
     aux_exprs[f"{lkind}_out_accum"] = Const(accum, I)
 
+  if (
+    (cpu_tiled or cpu_blas)
+    and elt.name in ("float32", "float64")
+    and bias_st is None
+    and xq_st is None
+    and db_buf is None
+    and dxq_buf is None
+    and dxk_buf is None
+    and all(isinstance(cs, Const) and cs.value == 1 for _, _, cs, _, _ in layouts.values())
+  ):
+    qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
+    kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=False)
+    vb = _extract_dense_batched_blas(v_st, b_vars, facts, transpose_semantic=False)
+    dob = _extract_dense_batched_blas(do_st, b_vars, facts, transpose_semantic=False)
+    if qb is not None and kb is not None and vb is not None and dob is not None:
+      aux_exprs["_cpu_tiled"] = Const(1, I)
+      if cpu_blas:
+        aux_exprs["_cpu_blas"] = Const(1, I)
+      for pfx, desc in (("q", qb), ("k", kb), ("v", vb), ("do", dob)):
+        dbuf, doff, dbs, dld, dt = desc
+        aux_exprs[f"_{pfx}_buf"] = dbuf
+        aux_exprs[f"_{pfx}_off"] = doff
+        aux_exprs[f"_{pfx}_ld"] = dld
+        aux_exprs[f"_{pfx}_t"] = Const(dt, I)
+        for bi, bs in enumerate(dbs):
+          aux_exprs[f"_{pfx}_bs_{bi}"] = bs
+
   plan = MonoidalTilePlan(
     kind="flash_monoid_bwd",
     elt=elt,
@@ -1320,6 +1350,9 @@ def fuse_flash_bwd(
   binfo: BufferInfo,
   gone: set[int],
   owner: Scope,
+  *,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> tuple[list[Stmt], bool]:
   """Fuse post-AD FlashAttention backward chains into ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
   out: list[Stmt] = []
@@ -1650,6 +1683,8 @@ def fuse_flash_bwd(
               dxk_buf,
               wf,
               out_layouts=direct_out_layouts or None,
+              cpu_blas=cpu_blas,
+              cpu_tiled=cpu_tiled,
             )
             out.append(tile)
             # Emit compact O(B*T*C) write-back for any remaining (aliased/non-bijective) scatter-backs

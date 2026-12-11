@@ -1831,6 +1831,7 @@ def _build_flash_monoid_tile(
   facts: IndexFacts,
   *,
   cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> IndexTile:
   """Build ONE :class:`IndexTile` with 1-pass rescaled ``(m, l, O)`` monoid
   CPU fallback AND :class:`MonoidalTilePlan` (``kind="flash_monoid"``) for GPU."""
@@ -1992,12 +1993,11 @@ def _build_flash_monoid_tile(
     aux_exprs["ipa_gamma"] = cast(sc.ipa_gamma, elt)
     aux_exprs["ipa_c_dim"] = sc.ipa_c_dim
   if (
-    cpu_blas
+    (cpu_blas or cpu_tiled)
     and elt.name in ("float32", "float64")
     and sc.score_op == "dot"
     and bias_st is None
     and xq_st is None
-    and sc.mask_buf is None
   ):
     qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
     kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=True)
@@ -2006,7 +2006,9 @@ def _build_flash_monoid_tile(
       q_buf, q_off, q_bs, q_ld, q_ta = qb
       k_buf, k_off, k_bs, k_ld, k_tb = kb
       v_buf, v_off, v_bs, v_ld, v_tb = vb
-      aux_exprs["_cpu_blas"] = Const(1, I)
+      aux_exprs["_cpu_tiled"] = Const(1, I)
+      if cpu_blas:
+        aux_exprs["_cpu_blas"] = Const(1, I)
       aux_exprs["_q_buf"] = q_buf
       aux_exprs["_q_off"] = q_off
       aux_exprs["_q_ld"] = q_ld
@@ -2658,6 +2660,7 @@ def _build_monoid_lse_tile(
   facts: IndexFacts,
   *,
   cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> IndexTile:
   """Build ONE :class:`IndexTile` with 1-pass online ``(m, l)`` (+ optional
   target dot product ``picked``) CPU fallback AND :class:`MonoidalTilePlan`
@@ -5728,7 +5731,17 @@ def _fuse_block(
                   sc_f, v_st_f, v_b_f, gqa_pre = _maybe_fold_gqa_group(sc, v_stage, v_batch)
                   out.extend(gqa_pre)
                   tile = _build_flash_monoid_tile(
-                    sc_f, o_buf, d_dim, v_st_f, v_b_f, m_buf, l_buf, None, f3, cpu_blas=cpu_blas
+                    sc_f,
+                    o_buf,
+                    d_dim,
+                    v_st_f,
+                    v_b_f,
+                    m_buf,
+                    l_buf,
+                    None,
+                    f3,
+                    cpu_blas=cpu_blas,
+                    cpu_tiled=not (target is not None and target.is_gpu),
                   )
                   ml_uids = {b.uid for b in (m_buf, l_buf) if b is not None}
                   ml_chain = _buf_read_counts(matched_stmts, ml_uids) if ml_uids else {}
@@ -5829,7 +5842,17 @@ def _fuse_block(
                           for chk in sc.pre_checks:
                             out.append(chk)
                           tile = _build_flash_monoid_tile(
-                            sc_mod, o_buf, d_dim, v_stage, v_batch, m_buf_t, l_buf_t, None, tf4, cpu_blas=cpu_blas
+                            sc_mod,
+                            o_buf,
+                            d_dim,
+                            v_stage,
+                            v_batch,
+                            m_buf_t,
+                            l_buf_t,
+                            None,
+                            tf4,
+                            cpu_blas=cpu_blas,
+                            cpu_tiled=not (target is not None and target.is_gpu),
                           )
                           out.append(tile)
                           gone.update(dead_uids)
@@ -5901,7 +5924,17 @@ def _fuse_block(
                     sc_f, v_st_f, v_b_f, gqa_pre = _maybe_fold_gqa_group(sc, v_stage, v_batch)
                     out.extend(gqa_pre)
                     tile = _build_flash_monoid_tile(
-                      sc_f, o_buf, d_dim, v_st_f, v_b_f, m_keep, l_keep, None, of3, cpu_blas=cpu_blas
+                      sc_f,
+                      o_buf,
+                      d_dim,
+                      v_st_f,
+                      v_b_f,
+                      m_keep,
+                      l_keep,
+                      None,
+                      of3,
+                      cpu_blas=cpu_blas,
+                      cpu_tiled=not (target is not None and target.is_gpu),
                     )
                     if m_keep is None and l_keep is None:
                       out.extend(
@@ -8605,7 +8638,15 @@ def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     if _bwd_pass == "flash":
-      fn.body[:], bwd_changed = _monoid_bwd.fuse_flash_bwd(fn.body, facts, binfo, gone_bwd, fn.scope)
+      fn.body[:], bwd_changed = _monoid_bwd.fuse_flash_bwd(
+        fn.body,
+        facts,
+        binfo,
+        gone_bwd,
+        fn.scope,
+        cpu_blas=cpu_blas,
+        cpu_tiled=not (target is not None and target.is_gpu),
+      )
     elif _bwd_pass == "cce":
       fn.body[:], bwd_changed = _monoid_bwd.fuse_cce_bwd(fn.body, facts, binfo, gone_bwd, fn.scope, cpu_blas=cpu_blas)
     else:

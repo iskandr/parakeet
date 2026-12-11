@@ -305,7 +305,7 @@ class HostEmitter(CFamilyEmitter):
       return None
     return f"#pragma omp simd reduction({sym}:{', '.join(a.name for a in accs)})"
 
-  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "mat_all_finite"})
+  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)
