@@ -132,6 +132,51 @@ def uses(stmts: list, uids: set[int]) -> bool:
   return False
 
 
+def _stmt_used_uids(stmt: ir.Stmt) -> frozenset[int]:
+  """Exact set of ``Var.uid``s checked by :func:`uses` for a single statement."""
+  var_t = Var
+  const_t = Const
+  prim_t = ir.Prim
+  rtcall_t = ir.RtCall
+  load_t = ir.Load
+  cast_t = ir.Cast
+  store_t = ir.Store
+  null_t = ir.Null
+  out: set[int] = set()
+  add = out.add
+  for s in ir.walk_stmts([stmt]):
+    for e in ir.stmt_exprs(s):
+      t = type(e)
+      if t is var_t:
+        add(e.uid)  # type: ignore[union-attr]
+        continue
+      if t is const_t or t is null_t:
+        continue
+      stack = [e]
+      pop = stack.pop
+      extend = stack.extend
+      append = stack.append
+      while stack:
+        cur = pop()
+        ct = type(cur)
+        if ct is var_t:
+          add(cur.uid)  # type: ignore[union-attr]
+        elif ct is prim_t or ct is rtcall_t:
+          extend(cur.args)  # type: ignore[union-attr]
+        elif ct is load_t:
+          add(cur.buf.uid)  # type: ignore[union-attr]
+          append(cur.index)  # type: ignore[union-attr]
+        elif ct is cast_t:
+          append(cur.arg)  # type: ignore[union-attr]
+        elif ct is not const_t and ct is not null_t:
+          ch = ir.children(cur)
+          if ch:
+            extend(ch)
+    if type(s) is store_t:
+      add(s.buf.uid)  # type: ignore[union-attr]
+  return frozenset(out)
+
+
 def pure(e: Expr) -> bool:
   return is_pure_expr(e)
 
@@ -2540,18 +2585,26 @@ def _lane_local_conflicts(a, b, facts, allocs):
 
 
 def compatible_maps(
-  a: IndexMap, b: IndexMap, defs: dict[int, Expr] | IndexFacts, allocs: set[int] | BufferInfo
+  a: IndexMap,
+  b: IndexMap,
+  defs: dict[int, Expr] | IndexFacts,
+  allocs: set[int] | BufferInfo,
+  *,
+  a_acc: tuple[set[int], set[int]] | None = None,
+  b_acc: tuple[set[int], set[int]] | None = None,
+  shape_checked: bool = False,
 ) -> bool:
   """True if two ``IndexMap`` statements over the same shape are independent
   and safe to merge into one loop."""
   facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
-  if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
-    return False
-  # Leave matmul-shaped maps untouched so tiling / interchange still recognise them
-  if contains_reduce(a) or contains_reduce(b):
-    return False
-  a_reads, a_writes = buffer_accesses(a.body)
-  b_reads, b_writes = buffer_accesses(b.body)
+  if not shape_checked:
+    if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
+      return False
+    # Leave matmul-shaped maps untouched so tiling / interchange still recognise them
+    if contains_reduce(a) or contains_reduce(b):
+      return False
+  a_reads, a_writes = buffer_accesses(a.body) if a_acc is None else a_acc
+  b_reads, b_writes = buffer_accesses(b.body) if b_acc is None else b_acc
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
   if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
     # Keep the write-through producer substitution for temporary arrays. When
@@ -2575,17 +2628,27 @@ def absorb_map(a: IndexMap, b: IndexMap) -> None:
   a.scope.owned.extend(cloner.scope(b.scope).owned)
 
 
-def fuse_write_through_map(a: IndexMap, b: IndexMap, facts: IndexFacts, allocs: set[int] | BufferInfo) -> bool:
+def fuse_write_through_map(
+  a: IndexMap,
+  b: IndexMap,
+  facts: IndexFacts,
+  allocs: set[int] | BufferInfo,
+  *,
+  a_acc: tuple[set[int], set[int]] | None = None,
+  b_acc: tuple[set[int], set[int]] | None = None,
+  shape_checked: bool = False,
+) -> bool:
   """Merge dependent same-shape ``IndexMap`` ``b`` into ``a`` when ``b`` reads
   local buffers written by ``a`` at the exact same index (e.g. Adam's
   ``mn, vn -> pn`` or saved forward activations).  Keeps ``a``'s stores
   (write-through) while passing the computed values directly in registers to ``b``."""
-  if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
-    return False
-  if contains_reduce(a) or contains_reduce(b):
-    return False
-  a_reads, a_writes = buffer_accesses(a.body)
-  b_reads, b_writes = buffer_accesses(b.body)
+  if not shape_checked:
+    if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
+      return False
+    if contains_reduce(a) or contains_reduce(b):
+      return False
+  a_reads, a_writes = buffer_accesses(a.body) if a_acc is None else a_acc
+  b_reads, b_writes = buffer_accesses(b.body) if b_acc is None else b_acc
   # b must not overwrite anything a reads or writes
   if buffers_may_alias(b_writes, a_reads | a_writes, allocs):
     return False
@@ -2798,10 +2861,107 @@ def fuse_block(
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  # Per-block immutable statement caches (invalidated for ``s`` whenever ``s`` mutates).
+  uses_cache: dict[int, frozenset[int]] = {}
+  defs_cache: dict[int, frozenset[int]] = {}
+  map_acc_cache: dict[int, tuple[set[int], set[int]]] = {}
+  map_red_cache: dict[int, bool] = {}
+  check_pure_cache: dict[int, bool] = {}
+  alloc_var_uids_cache: dict[int, tuple[int, ...]] = {}
+  prod_expr_cache: dict[int, Expr] = {}
+  shape_key_cache: dict[int, tuple[int, tuple[object, ...]]] = {}
+  walk_epoch = 0
+
+  def _cached_uses(st: ir.Stmt) -> frozenset[int]:
+    sid = id(st)
+    u = uses_cache.get(sid)
+    if u is None:
+      u = _stmt_used_uids(st)
+      uses_cache[sid] = u
+    return u
+
+  def _cached_defs(st: ir.Stmt) -> frozenset[int]:
+    sid = id(st)
+    d = defs_cache.get(sid)
+    if d is None:
+      d = frozenset(defined([st]))
+      defs_cache[sid] = d
+    return d
+
+  def _cached_map_acc(m: IndexMap) -> tuple[set[int], set[int]]:
+    sid = id(m)
+    acc = map_acc_cache.get(sid)
+    if acc is None:
+      acc = buffer_accesses(m.body)
+      map_acc_cache[sid] = acc
+    return acc
+
+  def _cached_has_red(m: IndexMap) -> bool:
+    sid = id(m)
+    r = map_red_cache.get(sid)
+    if r is None:
+      r = contains_reduce(m)
+      map_red_cache[sid] = r
+    return r
+
+  def _cached_check_pure(c: ir.Check) -> bool:
+    sid = id(c)
+    r = check_pure_cache.get(sid)
+    if r is None:
+      r = not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(c) for x in ir.walk_expr(e))
+      check_pure_cache[sid] = r
+    return r
+
+  def _cached_alloc_count_uids(a: ir.Alloc) -> tuple[int, ...]:
+    sid = id(a)
+    r = alloc_var_uids_cache.get(sid)
+    if r is None:
+      r = tuple(x.uid for x in ir.walk_expr(a.count) if isinstance(x, Var))
+      alloc_var_uids_cache[sid] = r
+    return r
+
+  def _cached_prod_expr(m: IndexMap) -> Expr:
+    sid = id(m)
+    p = prod_expr_cache.get(sid)
+    if p is None:
+      p = ops.iprod(m.shape)
+      prod_expr_cache[sid] = p
+    return p
+
+  def _cached_shape_keys(m: IndexMap, cur_facts: IndexFacts, cur_epoch: int) -> tuple[object, ...]:
+    sid = id(m)
+    entry = shape_key_cache.get(sid)
+    if entry is not None and entry[0] == cur_epoch:
+      return entry[1]
+    keys = tuple(cur_facts.canon_key(d) for d in m.shape)
+    shape_key_cache[sid] = (cur_epoch, keys)
+    return keys
+
+  def _invalidate_map(m: IndexMap) -> None:
+    sid = id(m)
+    uses_cache.pop(sid, None)
+    defs_cache.pop(sid, None)
+    map_acc_cache.pop(sid, None)
+    map_red_cache.pop(sid, None)
+
+  # Track variables defined more than once in this block so single-assignment
+  # scalar Assigns never invalidate cached shape keys for other maps.
+  seen_assigns: set[int] = set()
+  redef_uids: set[int] = set()
+  for st in block:
+    if isinstance(st, Assign):
+      u = st.var.uid
+      if u in seen_assigns:
+        redef_uids.add(u)
+      else:
+        seen_assigns.add(u)
+
   k = 0
   while k < len(block):
     s = block[k]
     k += 1
+    if isinstance(s, ir.Check) or (isinstance(s, Assign) and s.var.uid in redef_uids):
+      walk_epoch += 1
     walk_facts.record_stmt(s)
     if isinstance(s, IndexScatter):
       k = _scatter_siblings(block, k, s, walk_facts, allocs, out)
@@ -2891,11 +3051,12 @@ def fuse_block(
     if isinstance(s, IndexMap):
       sunk = []
       while True:
-        a_reads, a_writes = buffer_accesses(s.body)
-        map_outputs = set(defined([s])) | a_writes
+        a_reads, a_writes = _cached_map_acc(s)
+        map_outputs = set(_cached_defs(s)) | a_writes
         hoist = []
         sink_more = []
         step_facts = walk_facts.fork()
+        step_changed = False
         j = k
         while j < len(block):
           t = block[j]
@@ -2903,55 +3064,79 @@ def fuse_block(
             hoist.append(t)
           elif isinstance(t, ir.Incref):
             sink_more.append(t)
-          elif isinstance(t, ir.Alloc) and not uses([t], map_outputs):
+          elif isinstance(t, ir.Alloc) and _cached_uses(t).isdisjoint(map_outputs):
             hoist.append(t)
           elif (
             isinstance(t, ir.Check)
-            and not uses([t], map_outputs)
+            and _cached_uses(t).isdisjoint(map_outputs)
             and (a_writes <= local_allocs)
             and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
           ):
             step_facts.record_stmt(t)
+            step_changed = True
             hoist.append(t)
           elif (
             isinstance(t, Assign)
             and not isinstance(t.var.type, ir.BufType)
             and pure(t.value)
-            and not uses([t], map_outputs)
+            and _cached_uses(t).isdisjoint(map_outputs)
           ):
             step_facts.record_stmt(t)
+            step_changed = True
             hoist.append(t)
           else:
             break
           j += 1
         nxt = block[j] if j < len(block) else None
         if isinstance(nxt, IndexMap):
-          nxt_r, nxt_w = buffer_accesses(nxt.body)
+          nxt_r, nxt_w = _cached_map_acc(nxt)
           if len(a_reads | a_writes | nxt_r | nxt_w) <= max_bufs:
-            if compatible_maps(s, nxt, step_facts, allocs):
-              out.extend(hoist)
-              walk_facts = step_facts
-              sunk.extend(sink_more)
-              absorb_map(s, nxt)
-              k = j + 1
-              continue
-            if fuse_write_through_map(s, nxt, step_facts, allocs):
-              out.extend(hoist)
-              walk_facts = step_facts
-              sunk.extend(sink_more)
-              k = j + 1
-              continue
+            s_has_red = _cached_has_red(s)
+            nxt_has_red = _cached_has_red(nxt)
+            if (
+              not s_has_red
+              and not nxt_has_red
+              and s.ordered == nxt.ordered
+              and s.parallel == nxt.parallel
+              and len(s.shape) == len(nxt.shape)
+              and step_facts.same_iteration_shape(s.shape, nxt.shape)
+            ):
+              if compatible_maps(
+                s, nxt, step_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(nxt_r, nxt_w), shape_checked=True
+              ):
+                out.extend(hoist)
+                walk_facts = step_facts
+                if step_changed:
+                  walk_epoch += 1
+                sunk.extend(sink_more)
+                absorb_map(s, nxt)
+                _invalidate_map(s)
+                k = j + 1
+                continue
+              if fuse_write_through_map(
+                s, nxt, step_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(nxt_r, nxt_w), shape_checked=True
+              ):
+                out.extend(hoist)
+                walk_facts = step_facts
+                if step_changed:
+                  walk_epoch += 1
+                sunk.extend(sink_more)
+                _invalidate_map(s)
+                k = j + 1
+                continue
             if fuse_reduce_maps(s, nxt, step_facts, allocs):
               out.extend(hoist)
               walk_facts = step_facts
+              if step_changed:
+                walk_epoch += 1
               sunk.extend(sink_more)
+              _invalidate_map(s)
               k = j + 1
               continue
         # Bounded lookahead: pull later independent same-shape maps (e.g. Adam's pn/mn/vn
         # or Q/K/V backward transposes separated by matmuls) into s while keeping buffers <= max_bufs.
-        if not contains_reduce(s) and not s.ordered:
+        if not _cached_has_red(s) and not s.ordered:
           merged_ahead = False
-          a_reads, a_writes = buffer_accesses(s.body)
           s_bufs = a_reads | a_writes
           if len(s_bufs) < max_bufs:
             def_defs: set[int] = set()
@@ -2962,85 +3147,126 @@ def fuse_block(
             hoist_checks: list[int] = []
             passed_effectful_map = False
             scan_facts = walk_facts.fork()
+            scan_epoch = walk_epoch
+            s_rank = len(s.shape)
+            s_par = s.parallel
+            s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
+            s_prod_key: object = None
+            s_prod_epoch = -1
             limit = min(len(block), k + 2400)
             for m in range(k, limit):
               t = block[m]
-              if isinstance(t, ir.Comment):
+              tt = type(t)
+              if tt is ir.Comment:
                 continue
-              if isinstance(t, ir.Alloc):
-                need_assigns = [
-                  hoist_assign_idx[x.uid]
-                  for x in ir.walk_expr(t.count)
-                  if isinstance(x, Var) and x.uid in hoist_assign_idx
-                ]
-                needed_uids = {block[idx].var.uid for idx in need_assigns}
-                if not uses([t], (def_defs - needed_uids) | def_writes | map_outputs):
+              if tt is ir.Alloc:
+                need_assigns = [hoist_assign_idx[u] for u in _cached_alloc_count_uids(t) if u in hoist_assign_idx]
+                needed_uids = {block[idx].var.uid for idx in need_assigns} if need_assigns else ()
+                t_u = _cached_uses(t)
+                if not needed_uids:
+                  ok_alloc = t_u.isdisjoint(def_defs) and t_u.isdisjoint(def_writes) and t_u.isdisjoint(map_outputs)
+                else:
+                  ok_alloc = t_u.isdisjoint((def_defs - needed_uids) | def_writes | map_outputs)
+                if ok_alloc:
                   alloc_idx_by_uid[t.var.uid] = (m, need_assigns)
                 def_defs.add(t.var.uid)
                 continue
-              if isinstance(t, Assign) and not isinstance(t.var.type, ir.BufType) and pure(t.value):
-                scan_facts.record_stmt(t)
-                if not uses([t], def_defs | def_writes | map_outputs):
+              if tt is Assign and not isinstance(t.var.type, ir.BufType) and pure(t.value):
+                if t.var.type.kind in "iu":
+                  if t.var.uid in redef_uids or t.var.uid in scan_facts.defs:
+                    scan_epoch += 1
+                    scan_facts.record_stmt(t)
+                    s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
+                  else:
+                    scan_facts.record_stmt(t)
+                t_u = _cached_uses(t)
+                if t_u.isdisjoint(def_defs) and t_u.isdisjoint(def_writes) and t_u.isdisjoint(map_outputs):
                   hoist_assign_idx[t.var.uid] = m
                 def_defs.add(t.var.uid)
                 continue
-              if isinstance(t, ir.Incref):
+              if tt is ir.Incref:
                 continue
               if (
-                isinstance(t, ir.Check)
+                tt is ir.Check
                 and not passed_effectful_map
-                and not uses([t], def_defs | def_writes | map_outputs)
                 and (a_writes <= local_allocs)
-                and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+                and _cached_check_pure(t)
+                and _cached_uses(t).isdisjoint(def_defs)
+                and _cached_uses(t).isdisjoint(def_writes)
+                and _cached_uses(t).isdisjoint(map_outputs)
               ):
+                prev_eqs = len(scan_facts.expr_eqs)
+                prev_defs = len(scan_facts.defs)
                 scan_facts.record_stmt(t)
+                if len(scan_facts.expr_eqs) != prev_eqs or len(scan_facts.defs) != prev_defs:
+                  scan_epoch += 1
+                  s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
                 hoist_checks.append(m)
                 continue
-              if isinstance(t, IndexMap) and not t.ordered:
-                tr, tw = buffer_accesses(t.body)
-                if not contains_reduce(t):
-                  hoist_indices: set[int] = set(hoist_checks)
-                  hoisted_uids: set[int] = set()
-                  for u in tw:
-                    if u in alloc_idx_by_uid:
-                      a_idx, dep_assigns = alloc_idx_by_uid[u]
-                      hoist_indices.add(a_idx)
-                      hoisted_uids.add(u)
-                      for da in dep_assigns:
-                        hoist_indices.add(da)
-                        hoisted_uids.add(block[da].var.uid)
-                  rem_defs = def_defs - hoisted_uids
-                  # Do not pull a single-consumer temp map (e.g. LayerNorm inv_std) across
-                  # a reduction away from its sole consumer row-pipeline.
-                  is_single_temp = (
-                    passed_effectful_map
-                    and isinstance(allocs, BufferInfo)
-                    and len(tw) == 1
-                    and allocs.readers.get(next(iter(tw)), 0) == 1
-                    and next(iter(tw)) not in allocs.escapes
-                  )
-                  if (
-                    not is_single_temp
-                    and len(s_bufs | tr | tw) <= max_bufs
-                    and not uses([t], rem_defs)
-                    and not buffers_may_alias(tr, def_writes, allocs)
-                    and not buffers_may_alias(tw, def_reads | def_writes, allocs)
-                  ):
-                    is_compat = compatible_maps(s, t, scan_facts, allocs)
-                    if is_compat or fuse_write_through_map(s, t, scan_facts, allocs):
-                      if is_compat:
-                        absorb_map(s, t)
-                      for idx in sorted(hoist_indices):
-                        out.append(block[idx])
-                      for idx in sorted({m, *hoist_indices}, reverse=True):
-                        block.pop(idx)
-                      merged_ahead = True
-                      break
+              if tt is IndexMap and not t.ordered:
+                tr, tw = _cached_map_acc(t)
+                if not _cached_has_red(t):
+                  if t.parallel == s_par and len(t.shape) == s_rank and len(s_bufs | tr | tw) <= max_bufs:
+                    # Fast O(1) cached canonical shape filter (compute iprod lazily only on 1-axis diff).
+                    t_shape_keys = _cached_shape_keys(t, scan_facts, scan_epoch)
+                    if t_shape_keys == s_shape_keys:
+                      shape_ok = True
+                    elif s_rank >= 2 and sum(x != y for x, y in zip(s_shape_keys, t_shape_keys)) == 1:
+                      if s_prod_epoch != scan_epoch:
+                        s_prod_key = scan_facts.canon_key(_cached_prod_expr(s))
+                        s_prod_epoch = scan_epoch
+                      shape_ok = scan_facts.canon_key(_cached_prod_expr(t)) == s_prod_key
+                    else:
+                      shape_ok = False
+                    if shape_ok:
+                      hoist_indices: set[int] = set(hoist_checks)
+                      hoisted_uids: set[int] = set()
+                      for u in tw:
+                        if u in alloc_idx_by_uid:
+                          a_idx, dep_assigns = alloc_idx_by_uid[u]
+                          hoist_indices.add(a_idx)
+                          hoisted_uids.add(u)
+                          for da in dep_assigns:
+                            hoist_indices.add(da)
+                            hoisted_uids.add(block[da].var.uid)
+                      rem_defs = def_defs - hoisted_uids
+                      # Do not pull a single-consumer temp map (e.g. LayerNorm inv_std) across
+                      # a reduction away from its sole consumer row-pipeline.
+                      is_single_temp = (
+                        passed_effectful_map
+                        and isinstance(allocs, BufferInfo)
+                        and len(tw) == 1
+                        and allocs.readers.get(next(iter(tw)), 0) == 1
+                        and next(iter(tw)) not in allocs.escapes
+                      )
+                      if (
+                        not is_single_temp
+                        and _cached_uses(t).isdisjoint(rem_defs)
+                        and not buffers_may_alias(tr, def_writes, allocs)
+                        and not buffers_may_alias(tw, def_reads | def_writes, allocs)
+                      ):
+                        is_compat = compatible_maps(
+                          s, t, scan_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(tr, tw), shape_checked=True
+                        )
+                        if is_compat or fuse_write_through_map(
+                          s, t, scan_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(tr, tw), shape_checked=True
+                        ):
+                          if is_compat:
+                            absorb_map(s, t)
+                          _invalidate_map(s)
+                          if any(isinstance(block[idx], (Assign, ir.Check)) for idx in hoist_indices):
+                            walk_epoch += 1
+                          for idx in sorted(hoist_indices):
+                            out.append(block[idx])
+                          for idx in sorted({m, *hoist_indices}, reverse=True):
+                            block.pop(idx)
+                          merged_ahead = True
+                          break
                 else:
                   if any(isinstance(x, ir.Check) for x in ir.walk_stmts(t.body)) or not (tw <= local_allocs):
                     break
                   passed_effectful_map = True
-                def_defs |= set(defined([t]))
+                def_defs |= _cached_defs(t)
                 def_reads |= tr
                 def_writes |= tw
                 continue
