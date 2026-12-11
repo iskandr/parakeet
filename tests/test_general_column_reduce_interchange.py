@@ -120,3 +120,27 @@ def test_row_split_interchange_edge_shapes():
     with par.options(backend="multicore", verify=True):
       got = col_sum(x)
     np.testing.assert_allclose(got, x.sum(axis=0), rtol=1e-4, atol=1e-4)
+
+
+def test_row_split_interchange_preserves_non_identity_initial():
+  """Non-identity ``initial`` values must be applied once, not once per row partition."""
+
+  @par.jit
+  def col_sum_init(x):
+    return np.sum(x, axis=0, initial=10.0)
+
+  @par.jit
+  def custom_init(x):
+    return par.reduce(_custom_assoc_comm, x, axis=0, init=np.float32(2.5))
+
+  rng = np.random.default_rng(6)
+  x = (rng.standard_normal((256, 64)) * 0.05).astype(np.float32)
+  with par.options(backend="multicore", verify=True):
+    spec = col_sum_init.specialize(x)
+    assert "part_acc" in spec.module.source
+    got_sum = col_sum_init(x)
+    got_custom = custom_init(x)
+  with par.options(backend="c", tiling=False, verify=True):
+    ref_custom = custom_init(x)
+  np.testing.assert_allclose(got_sum, x.sum(axis=0, initial=10.0), rtol=1e-4, atol=1e-4)
+  np.testing.assert_allclose(got_custom, ref_custom, rtol=1e-4, atol=1e-4)

@@ -465,13 +465,14 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
       local_defs[t.var.uid] = t.value
   map_inner, reduce_inner = s.index[-1], red.index[-1]
   unit_map_strided_reduce = False
+  allow_bcast_red_load = len(s.shape) == 1 and len(red.index) >= 2
   scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
   for e in scan_exprs:
     for x in ir.walk_expr(e):
       if isinstance(x, Load):
         reduce_stride = linear_stride(x.index, reduce_inner, local_defs)
         map_stride = linear_stride(x.index, map_inner, local_defs)
-        if is_const(reduce_stride, 1) and not is_const(map_stride, 0):
+        if is_const(reduce_stride, 1) and not (allow_bcast_red_load and is_const(map_stride, 0)):
           return False  # already contiguous along the reduction axis
         if is_const(map_stride, 1) and reduce_stride is not None and not is_const(reduce_stride, 0):
           unit_map_strided_reduce = True
@@ -648,14 +649,11 @@ def interchanged(
         t_base = strip_lp.tmp(iadd(p_base, j0), "tbase")
         init_body: list = []
         t_init = Var("t", I)
-        if seeded:
-          for f, pbuf in zip(folds, part_bufs):
-            init_body.append(Store(pbuf, iadd(t_base, t_init), cast(f.init, f.a.type.strong)))
-          k_loop_start: Expr = k_start
-        else:
-          k0_coords = (k_start,) if len(extent) == 1 else strip_lp.unravel(k_start, extent)
-          emit_tile_step(strip_lp.sub(init_body), (), j0, t_init, k0_coords, t_base, part_bufs, True)
-          k_loop_start = iadd(k_start, ONE)
+        # Always seed each non-empty partition from its first element ``k_start`` so
+        # non-identity user ``init`` values (e.g. ``initial=10.0``) are applied once
+        # during the final merge rather than once per partition.
+        k0_coords = (k_start,) if len(extent) == 1 else strip_lp.unravel(k_start, extent)
+        emit_tile_step(strip_lp.sub(init_body), (), j0, t_init, k0_coords, t_base, part_bufs, True)
         strip_lp.emit(ForRange(t_init, ZERO, tile_len, ONE, init_body, Scope("loop"), simd=True))
 
         k_flat = Var("kf", I)
@@ -666,20 +664,24 @@ def interchanged(
         step_body: list = []
         emit_tile_step(k_lp.sub(step_body), (), j0, t_step, k_coords, t_base, part_bufs, False)
         k_lp.emit(ForRange(t_step, ZERO, tile_len, ONE, step_body, Scope("loop"), simd=can_simd_step))
-        strip_lp.emit(ForRange(k_flat, k_loop_start, k_stop, ONE, k_body, Scope("loop")))
+        strip_lp.emit(ForRange(k_flat, iadd(k_start, ONE), k_stop, ONE, k_body, Scope("loop")))
 
       loop(inner, ZERO, n_tiles, one_strip, name="ptile")
 
     dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True)
 
-    # Merge the ``nchunks_k`` partition strips and execute the original epilogue
+    # Merge the ``nchunks_k`` partition strips (applying ``f.init`` once if seeded)
+    # and execute the original epilogue.
     j_m = Var("jm", I)
     merge_body: list = []
     merge_lp = dst_lp.sub(merge_body)
     acc_vars: list[Var] = []
     for f, pbuf in zip(folds, part_bufs):
       av = Var("macc", f.a.type)
-      merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
+      if seeded:
+        merge_lp.emit(Assign(av, cast(f.init, f.a.type)))
+      else:
+        merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
       acc_vars.append(av)
     p_idx = Var("pi", I)
     p_body: list = []
@@ -688,7 +690,7 @@ def interchanged(
     for f, pbuf, av in zip(folds, part_bufs, acc_vars):
       pv = cast(Load(pbuf, p_off), f.a.type)
       p_lp.emit(Assign(av, _combine_fold(p_lp, f, av, pv)))
-    merge_lp.emit(ForRange(p_idx, ONE, nchunks_k, ONE, p_body, Scope("loop")))
+    merge_lp.emit(ForRange(p_idx, ZERO if seeded else ONE, nchunks_k, ONE, p_body, Scope("loop")))
 
     ep_cloner = Cloner({s.index[-1].uid: j_m})
     if before_defs.keys() & after_uses:
