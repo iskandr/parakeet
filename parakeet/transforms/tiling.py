@@ -32,7 +32,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass
 
-from ..ndtypes import Bool, BufType
+from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import (
@@ -2018,10 +2018,26 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
   """
   if len(m.extent) != 1 or len(m.reduce.folds) != 1 or facts is None:
     return None
-  depth = facts.dim_info(m.extent[0])[0].lo
-  elements = math.prod(facts.dim_info(d)[0].lo for d in s.shape)
+  depth_rng = facts.dim_info(m.extent[0])[0]
+  elem_rngs = [facts.dim_info(d)[0] for d in s.shape]
+  depth = depth_rng.lo
+  elements = math.prod(r.lo for r in elem_rngs)
+  # Any non-additive floating-point epilogue (e.g. activations or custom user
+  # nonlinearities) cannot be fused into a dense library contraction epilogue;
+  # split dynamically shaped contractions unless statically proven small.
+  has_nonlinear_epilogue = any(
+    isinstance(x, ir.Prim) and isinstance(x.type, ScalarType) and x.type.is_float and x.op != "add"
+    for t in m.after
+    for e in ir.stmt_exprs(t)
+    for x in ir.walk_expr(e)
+  )
   if depth < 256 or elements < 65536:
-    return None
+    if not has_nonlinear_epilogue:
+      return None
+    if (depth_rng.hi is not None and depth_rng.hi < 256) or (
+      all(r.hi is not None for r in elem_rngs) and math.prod(r.hi for r in elem_rngs) < 65536
+    ):
+      return None
   stores = [t for t in m.after if isinstance(t, Store)]
   if len(stores) != 1 or stores[0].atomic is not None or stores[0].buf.uid not in allocations:
     return None
@@ -2512,7 +2528,13 @@ def _try_gpu_split_slice_accum_map(
 
 
 def tile_block(
-  block: list, defs: dict[int, Expr], owner: Scope, tile_bytes: int, target=None, facts: IndexFacts | None = None
+  block: list,
+  defs: dict[int, Expr],
+  owner: Scope,
+  tile_bytes: int,
+  target=None,
+  facts: IndexFacts | None = None,
+  allow_epilogue_split: bool = True,
 ) -> list:
   out: list = []
   # A root copied into a differently named pointer may be read indirectly.
@@ -2525,12 +2547,12 @@ def tile_block(
   allocations = {t.var.uid for t in block if isinstance(t, Alloc)} - aliases
   for s in block:
     if isinstance(s, If):
-      s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts)
-      s.orelse[:] = tile_block(s.orelse, defs, owner, tile_bytes, target, facts)
+      s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts, allow_epilogue_split)
+      s.orelse[:] = tile_block(s.orelse, defs, owner, tile_bytes, target, facts, allow_epilogue_split)
     elif isinstance(s, IndexReduce):
-      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
+      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split)
     elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
-      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts)
+      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split)
     if isinstance(s, IndexMap) and s.column_reduce is not None:
       out.append(s)
       continue
@@ -2548,7 +2570,7 @@ def tile_block(
       out.append(s)
     else:
       separate = None
-      if target is not None and target.kind == "cuda" and target.tensor_cores:
+      if allow_epilogue_split and target is not None and target.kind == "cuda" and target.tensor_cores:
         separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
       out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
   return out
@@ -2559,8 +2581,17 @@ def tiling(fn: ir.Function, options, ctx=None) -> None:
   if options.tiling:
     before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    from .. import config as _cfg
+
+    allow_split = bool(_cfg.blas and _cfg.vendor_libs)
     fn.body[:] = tile_block(
-      fn.body, pure_defs(fn.body), fn.scope, options.tile_bytes, getattr(options, "target", None), facts=facts
+      fn.body,
+      pure_defs(fn.body),
+      fn.scope,
+      options.tile_bytes,
+      getattr(options, "target", None),
+      facts=facts,
+      allow_epilogue_split=allow_split,
     )
     if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
       ctx.notify_block_changed()

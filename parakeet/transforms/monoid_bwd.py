@@ -3425,6 +3425,53 @@ def fuse_ephemeral_pairwise_bwd(
             else:
               n_cons.extend(sc_cons)
 
+          # Partition hoist statements into those independent of scalar_reduce
+          # outputs (emitted before the tile) and those depending on them
+          # (emitted after the scalar_reduce results are materialized). If any
+          # fused node or consumer depends on a deferred scalar_reduce output,
+          # skip fusing this chain.
+          sc_dep_uids: set[int] = {c.scalar_result.uid for c in sc_cons if c.scalar_result is not None}
+          pre_hoist: list[Stmt] = []
+          post_hoist: list[Stmt] = []
+          if sc_dep_uids:
+            for h_st in hoist:
+              used_h = {ex.uid for e in ir.stmt_exprs(h_st) for ex in ir.walk_expr(e) if isinstance(ex, Var)}
+              if used_h & sc_dep_uids:
+                post_hoist.append(h_st)
+                if isinstance(h_st, Assign):
+                  sc_dep_uids.add(h_st.var.uid)
+                elif isinstance(h_st, Alloc):
+                  sc_dep_uids.add(h_st.var.uid)
+              else:
+                pre_hoist.append(h_st)
+          else:
+            pre_hoist = list(hoist)
+
+          tile_uses_sc = False
+          if sc_dep_uids:
+            for nd in eph_nodes:
+              if any(
+                isinstance(ex, Var) and ex.uid in sc_dep_uids
+                for root_e in (nd.val_expr, *(e for st_ in nd.pre_stmts for e in ir.stmt_exprs(st_)))
+                for ex in ir.walk_expr(root_e)
+              ):
+                tile_uses_sc = True
+                break
+            if not tile_uses_sc:
+              for c in consumers:
+                if any(
+                  isinstance(ex, Var) and ex.uid in sc_dep_uids
+                  for root_e in (c.val_expr, *(e for st_ in c.pre_stmts for e in ir.stmt_exprs(st_)))
+                  for ex in ir.walk_expr(root_e)
+                ):
+                  tile_uses_sc = True
+                  break
+          if tile_uses_sc:
+            walk_facts.record_stmt(s)
+            out.append(s)
+            k += 1
+            continue
+
           # Mark output Allocs of accumulating IndexMap consumers as zero=True
           out_buf_uids = {
             c.out_buf.uid
@@ -3435,7 +3482,7 @@ def fuse_ephemeral_pairwise_bwd(
           }
           zero_out_uids.update(out_buf_uids)
 
-          for h_st in hoist:
+          for h_st in pre_hoist:
             if isinstance(h_st, ir.Comment) and h_st.text == "promoted_eph":
               continue
             if isinstance(h_st, Alloc) and h_st.var.uid in dead_uids:
@@ -3501,6 +3548,13 @@ def fuse_ephemeral_pairwise_bwd(
             sb = scalar_bufs[c.scalar_result.uid]
             out.append(Assign(c.scalar_result, Load(sb, ZERO)))
             out.append(Release(sb))
+
+          for h_st in post_hoist:
+            if isinstance(h_st, ir.Comment) and h_st.text == "promoted_eph":
+              continue
+            if isinstance(h_st, Alloc) and h_st.var.uid in dead_uids:
+              continue
+            out.append(h_st)
 
           gone.update(dead_uids)
           walk_facts = wf

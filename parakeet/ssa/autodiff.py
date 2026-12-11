@@ -6582,7 +6582,8 @@ class _VJPBuilder:
           continue
         assert isinstance(dr, ssa.Val) and dr.is_tensor
         y_c = subst_ssa_expr(y, vm, sm)
-        backprop_ssa(y_c, TensorGet(dr, idx), local_out, _on_ssa, lambda v, a: None, _on_get)
+        bound_e = TensorGet(self._resolve_primal_val(r), idx) if r.uid not in self.remat_set else None
+        backprop_ssa(y_c, TensorGet(dr, idx), local_out, _on_ssa, lambda v, a: None, _on_get, bound=bound_e)
 
       self._backprop_local_stmts(cloned_body, local_adj, local_out, pb, internal_uids)
       self._emit_domain_pullback(s.shape, idx, local_out, pb)
@@ -6690,7 +6691,10 @@ class _VJPBuilder:
       if isinstance(y, ssa.Val) and y.uid in direct_yield_map:
         post_local_adj[y.uid] = TensorGet(dr, idx)
       else:
-        backprop_ssa(y_c, TensorGet(dr, idx), post_local_out, _on_post_ssa, lambda v, a: None, _on_post_get)
+        bound_e = TensorGet(self._resolve_primal_val(r), idx) if r.uid not in self.remat_set else None
+        backprop_ssa(
+          y_c, TensorGet(dr, idx), post_local_out, _on_post_ssa, lambda v, a: None, _on_post_get, bound=bound_e
+        )
 
     self._backprop_local_stmts(cloned_post, post_local_adj, post_local_out, post_pb, all_local_uids)
 
