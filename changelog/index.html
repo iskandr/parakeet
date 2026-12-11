@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15311" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.11
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15310" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3447,6 +3458,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15311" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.11
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15310" class="md-nav__link">
@@ -5264,6 +5286,17 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15311">1.53.11<a class="headerlink" href="#15311" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General CPU tiled <code>MonoidalTilePlan</code> forward/backward lowering with mask-tile pruning &amp; compiled SIMD micro-GEMM (#506, #510):</strong></li>
+<li>Enabled general CPU tiled lowering for <code>flash_monoid</code> forward (removing the <code>mask_buf</code> rejection so arbitrary boolean mask buffers — causal, sliding-window, block-sparse, padding — prune masked tiles) with adaptive <code>(BM=64, BN=64)</code> tiling for short masked sequences (<code>N &lt;= 512</code>) and <code>(BM=128, BN=256)</code> for long sequences (<code>N &gt; 512</code>).</li>
+<li>Added general CPU tiled lowering for <code>flash_monoid_bwd</code> (<code>_lower_cpu_tiled_flash_bwd</code>, parallelized across <code>(B, H)</code> with zero atomics and IEEE <code>0*NaN</code> finiteness guards).</li>
+<li>Added a compiled SIMD 4×4 / 4×N register-blocked <code>parakeet_micro_gemm_f32</code>/<code>f64</code> (<code>@micro_gemm_acc</code>) kernel in <code>parakeet/backends/runtime_c.py</code> so pure-compiled (<code>blas=False</code>) execution also runs tiled contractions without vendor BLAS.</li>
+<li>Isolated the CUDA simulator 1-D residency regression test in a subprocess (<code>#510</code>).</li>
+<li><strong>Refreshed <code>v1.53.11</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.11</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>nanoGPT</code> large <code>par.nn.Module</code> improved relative to PyTorch eager from <code>1.63×</code> (<code>v1.53.10</code>) to <code>1.37×</code> (<code>1,515 ms</code> vs <code>1,109 ms</code>), CPU32 <code>causal</code> attention (<code>T=4096</code>) <code>323.6–324.9 ms</code>, A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.196 ms</code></strong> (<strong>1.53× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.370 ms</code>), A100 <code>nanoGPT</code> medium <code>par.nn.Module</code> TF32 <strong><code>6.253 ms</code></strong> (first call <strong><code>4.792 s</code></strong> vs <code>torch.compile</code> <code>8.636 s</code> / <code>JAX</code> <code>9.199 s</code>), and <code>0</code> failures across all 22 A100 and 21 CPU32 stages.</li>
+</ul>
 <h2 id="15310">1.53.10<a class="headerlink" href="#15310" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Hoist 1-D invariant reductions out of <code>IndexMap</code> &amp; O(N) associative rolling-window scans (#482, #503, fixes #442, #470, #485, #486, #487):</strong></li>
