@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15314" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.14
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15313" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3480,6 +3491,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15314" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.14
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15313" class="md-nav__link">
@@ -5330,6 +5352,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15314">1.53.14<a class="headerlink" href="#15314" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Reuse saved <code>Map</code> outputs in VJP &amp; general nonlinear dense-GEMM epilogue splitting (#478):</strong></li>
+<li>Updated reverse-mode AD (<code>parakeet/ssa/autodiff.py</code>) so <code>Map</code> pullbacks reuse already-materialized forward <code>Map</code> outputs (e.g. <code>tanh(z)</code> in GELU/activations and custom user-defined nonlinearities) instead of recomputing them in the backward pass.</li>
+<li>Generalized <code>split_dense_epilogue</code> in <code>parakeet/transforms/tiling.py</code> to split arbitrary non-additive floating-point epilogues (not a hardcoded op list) off large dense contractions when vendor BLAS/cuBLASLt is enabled (<code>blas=True</code>), while keeping fused compiled tiles intact under <code>blas=False</code>.</li>
+<li><strong>Refreshed <code>v1.53.14</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.14</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> large <code>par.nn.Module</code> TF32 dropped <strong>15.3%</strong> from <code>23.59 ms</code> to <strong><code>19.97 ms</code></strong> (first call <strong><code>7.83 s</code></strong> vs <code>torch.compile SDPA</code> <code>8.84 s</code> / <code>JAX</code> <code>7.86 s</code>), A100 <code>nanoGPT</code> medium <code>batched</code> TF32 dropped <strong>14.3%</strong> to <strong><code>5.34 ms</code></strong>, A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 hit <strong><code>1.89 ms</code></strong> (<strong>1.60× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.02 ms</code>), and CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> hit <strong><code>17.83 ms</code></strong> (<strong>faster than all three baselines</strong>: <code>torch.compile</code> <code>23.09 ms</code>, PyTorch eager <code>21.48 ms</code>, and <code>JAX jit</code> <code>19.44 ms</code>; CPU32 <code>large</code> <code>par.nn.Module</code> <strong><code>691.1 ms</code></strong>).</li>
+</ul>
 <h2 id="15313">1.53.13<a class="headerlink" href="#15313" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>FlashAttention transpose-copy elision &amp; materialized logits reuse in cross-entropy backward (#509):</strong></li>
