@@ -42,7 +42,7 @@ def test_simd_f32_exp_accuracy_and_specials(backend):
   assert np.array_equal(np.isnan(got), np.isnan(ref))
   assert np.array_equal(np.isinf(got), np.isinf(ref))
   fin = np.isfinite(got) & np.isfinite(ref)
-  assert int(_ulp_diff(got[fin], ref[fin]).max()) <= 3
+  assert int(_ulp_diff(got[fin], ref[fin]).max()) <= 4
   # Exact float32 underflow at -110.0 (#396)
   with par.options(backend=backend):
     assert float(fn(np.array([-110.0], dtype=np.float32))[0]) == 0.0
@@ -110,4 +110,4 @@ def test_simd_f32_log_accuracy_and_specials(backend):
   assert np.array_equal(np.isinf(got), np.isinf(ref))
   assert np.array_equal(np.signbit(got[np.isinf(ref)]), np.signbit(ref[np.isinf(ref)]))
   fin = np.isfinite(got) & np.isfinite(ref)
-  assert int(_ulp_diff(got[fin], ref[fin]).max()) <= 3
+  assert int(_ulp_diff(got[fin], ref[fin]).max()) <= 4

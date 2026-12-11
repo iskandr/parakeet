@@ -318,7 +318,8 @@ PARAKEET_INLINE float parakeet_simd_expf(float x) {
   int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
   float kf = (float)k;
   float r = (xc - kf * 0.693145751953125f) - kf * 1.4286068203094172e-6f;
-  float p = 0.0013888889f;
+  float p = 0.0001984127f;
+  p = p * r + 0.0013888889f;
   p = p * r + 0.0083333338f;
   p = p * r + 0.0416666679f;
   p = p * r + 0.1666666716f;
@@ -363,7 +364,8 @@ PARAKEET_INLINE float parakeet_simd_logf(float x) {
   e += hi ? 1 : 0;
   float t = (m - 1.0f) / (m + 1.0f);
   float t2 = t * t;
-  float poly = 0.111111112f;
+  float poly = 0.0909090936f;
+  poly = poly * t2 + 0.111111112f;
   poly = poly * t2 + 0.142857149f;
   poly = poly * t2 + 0.200000003f;
   poly = poly * t2 + 0.333333343f;
