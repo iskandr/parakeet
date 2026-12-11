@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15310" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.10
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1539" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3436,6 +3447,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15310" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.10
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1539" class="md-nav__link">
@@ -5242,6 +5264,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15310">1.53.10<a class="headerlink" href="#15310" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Hoist 1-D invariant reductions out of <code>IndexMap</code> &amp; O(N) associative rolling-window scans (#482, #503, fixes #442, #470, #485, #486, #487):</strong></li>
+<li>Eliminated quadratic recomputation in single-row softmax and similar 1-D invariant-reduction patterns by hoisting inner reductions out of <code>IndexMap</code> via <code>split_invariant_map</code> (<code>#442</code>), keeping hoisted 0-used-axis reductions device-resident on GPU inside 1-element parallel <code>IndexMap</code> buffers so host-device transfers stay at zero (<code>#503</code>).</li>
+<li>Added general O(N) associative rolling-window prefix/suffix (van Herk / Gil-Werman) lowering for wide windows (<code>#470</code>) with exact pandas missing-window / NaN and variance semantics (<code>#485</code>, <code>#486</code>) and adaptive short-window dispatch (<code>#487</code>).</li>
+<li><strong>Refreshed <code>v1.53.10</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.10</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.946 ms</code></strong> (<strong>1.68× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.264 ms</code>; CPU32 <code>27.528 ms</code> = <strong>1.77× faster than <code>torch.compile</code></strong> <code>48.793 ms</code>), A100 <code>nanoGPT</code> medium TF32 <strong><code>6.220 ms</code></strong>, A100 <code>nanoGPT</code> large TF32 <strong><code>23.274 ms</code></strong> (first call <strong><code>5.554 s</code></strong> vs <code>torch.compile</code> <code>10.877 s</code> / <code>JAX</code> <code>10.366 s</code>), CPU32 <code>causal</code> attention <strong><code>295.2–300.8 ms</code></strong> (A100 <code>par.*</code> <code>14.807 ms</code>), CPU32 <code>split</code>-finding <strong><code>3.910–4.224 ms</code></strong>, CPU32 <code>Sinkhorn</code> <strong><code>903.9 ms</code></strong>, and CPU32 <code>Time-Series Rolling + EWM</code> (500k rows) <strong><code>1.889 ms</code></strong> (<strong>9.5× faster than pandas</strong> <code>17.930 ms</code>).</li>
+</ul>
 <h2 id="1539">1.53.9<a class="headerlink" href="#1539" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Generalized data-parallel graph analysis, reduction fusion, scheduling &amp; injective scatter promotion beyond op allowlists (#481, fixes #483, #484):</strong></li>
