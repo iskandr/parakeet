@@ -1938,10 +1938,8 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   has_buf_mask = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
   has_expr_mask = plan.mask_cond is not None and plan.mask_index_vars is not None
   is_masked = (has_buf_mask or has_expr_mask) and plan.mask_fill is not None
-  bm_val = 64 if (is_masked or elt.name == "float64") else 128
-  bn_val = 64 if is_masked else 256
-  bm_const = Const(bm_val, I)
-  bn_const = Const(bn_val, I)
+  bm_big = Const(128 if elt.name == "float32" else 64, I)
+  bn_big = Const(256, I)
   zero_c = Const(0.0, elt)
   one_c = Const(1.0, elt)
   neg_inf_c = Const(float("-inf"), elt)
@@ -1955,10 +1953,19 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
   work_blk: list = []
   wl = lp.sub(work_blk, owner)
+  # Use 64x64 tiles for short masked sequences (N <= 512, e.g. T=64..256) so triangular
+  # masks skip ~40% of tiles, and scale up to 128x256 for long sequences (N > 512, e.g. T=4096)
+  # so OpenBLAS/Accelerate GEMMs run at full throughput while still skipping ~47% of tiles.
+  if is_masked:
+    bm_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bm_big), "fbm_blk")
+    bn_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bn_big), "fbn_blk")
+  else:
+    bm_const = bm_big
+    bn_const = bn_big
   bm_v = wl.tmp(imin(bm_const, m_dim), "fbm")
   bn_v = wl.tmp(imin(bn_const, n_dim), "fbn")
   s_tile_sz = wl.tmp(imul(bm_v, bn_v), "fstile_n")
-  m_tiles = wl.tmp(idiv(iadd(m_dim, Const(bm_val - 1, I)), bm_const), "fmtiles")
+  m_tiles = wl.tmp(idiv(isub(iadd(m_dim, bm_const), ONE), bm_const), "fmtiles")
   b_total: Expr = ONE
   for bi, bd in enumerate(b_dims):
     b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
