@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.14
+
+- **Reuse saved `Map` outputs in VJP & general nonlinear dense-GEMM epilogue splitting (#478):**
+  - Updated reverse-mode AD (`parakeet/ssa/autodiff.py`) so `Map` pullbacks reuse already-materialized forward `Map` outputs (e.g. `tanh(z)` in GELU/activations and custom user-defined nonlinearities) instead of recomputing them in the backward pass.
+  - Generalized `split_dense_epilogue` in `parakeet/transforms/tiling.py` to split arbitrary non-additive floating-point epilogues (not a hardcoded op list) off large dense contractions when vendor BLAS/cuBLASLt is enabled (`blas=True`), while keeping fused compiled tiles intact under `blas=False`.
+- **Refreshed `v1.53.14` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.14` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` large `par.nn.Module` TF32 dropped **15.3%** from `23.59 ms` to **`19.97 ms`** (first call **`7.83 s`** vs `torch.compile SDPA` `8.84 s` / `JAX` `7.86 s`), A100 `nanoGPT` medium `batched` TF32 dropped **14.3%** to **`5.34 ms`**, A100 `nanoGPT` small `par.nn.Module` TF32 hit **`1.89 ms`** (**1.60× faster than `torch.compile SDPA TF32`** `3.02 ms`), and CPU32 `nanoGPT` small `par.nn.Module` hit **`17.83 ms`** (**faster than all three baselines**: `torch.compile` `23.09 ms`, PyTorch eager `21.48 ms`, and `JAX jit` `19.44 ms`; CPU32 `large` `par.nn.Module` **`691.1 ms`**).
+
 ## 1.53.13
 
 - **FlashAttention transpose-copy elision & materialized logits reuse in cross-entropy backward (#509):**
