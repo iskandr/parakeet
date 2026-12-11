@@ -2207,11 +2207,32 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
   body = hoisted_red_body
 
   # Pass 2: Inline cheap pure elementwise rank >= 2 ssa.Map intermediates into downstream Map/Reduce ops
+  def _stmt_val_read_uids(st_in: ssa.Stmt) -> set[int]:
+    uids: set[int] = set()
+    for sub in walk_ssa_stmts([st_in]):
+      for e in ssa_stmt_reads(sub):
+        for n in walk_ssa_expr(e):
+          if isinstance(n, ssa.Val):
+            uids.add(n.uid)
+    return uids
+
+  body_slots: list[ssa.Stmt | None] = list(body)
+  slot_reads: list[set[int]] = [_stmt_val_read_uids(s_i) for s_i in body]
+  uid_consumers: dict[int, set[int]] = {}
+  for i_slot, r_uids in enumerate(slot_reads):
+    for u in r_uids:
+      uid_consumers.setdefault(u, set()).add(i_slot)
+
+  n_slots = len(body_slots)
+  last_live_idx = n_slots - 1
   changed = True
   while changed:
     changed = False
-    for idx_s, st in enumerate(body):
-      if not isinstance(st, ssa.Map) or len(st.results) != 1 or len(st.shape) < 2:
+    while last_live_idx >= 0 and body_slots[last_live_idx] is None:
+      last_live_idx -= 1
+    for idx_s in range(last_live_idx):
+      st = body_slots[idx_s]
+      if st is None or not isinstance(st, ssa.Map) or len(st.results) != 1 or len(st.shape) < 2:
         continue
       tv = st.results[0]
       if tv.uid in result_uids or not tv.is_tensor:
@@ -2236,44 +2257,46 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
         for n in walk_ssa_expr(y_expr)
       ):
         continue
-      rest = body[idx_s + 1 :]
+      cons_indices = [j for j in sorted(uid_consumers.get(tv.uid, ())) if j > idx_s and body_slots[j] is not None]
+      cons_stmts = [body_slots[j] for j in cons_indices]  # type: ignore[misc]
       # Pure zero-cost views/transposes (single TensorGet) can always inline; arithmetic/transcendental
       # maps must not inline into higher-rank contractions (e.g. exp inside P @ V's D-loop),
       # and multi-use arithmetic maps (e.g. residual adds `x = x + mlp + b`) must not be duplicated
       # across multiple consumers unless feeding a max/min/exp reduction (enabling Pass 3 online_lse).
       is_pure_view = isinstance(y_expr, TensorGet)
       max_r = None if is_pure_view else len(st.shape)
-      if not rest or not _only_read_via_tensor_get_in_map_reduce(rest, tv.uid, max_iter_rank=max_r):
+      if cons_stmts and not _only_read_via_tensor_get_in_map_reduce(cons_stmts, tv.uid, max_iter_rank=max_r):
         continue
-      if not is_pure_view:
-        cons_stmts = [
-          r
-          for r in rest
-          if any(
-            isinstance(n, ssa.Val) and n.uid == tv.uid
-            for sub in walk_ssa_stmts([r])
-            for e in ssa_stmt_reads(sub)
-            for n in walk_ssa_expr(e)
+      if not is_pure_view and len(cons_stmts) >= 2:
+        y_has_exp = any(isinstance(n, ir.Prim) and n.op == "exp" for n in walk_ssa_expr(y_expr))
+        feeds_lse_red = any(
+          isinstance(sub, ssa.Reduce)
+          and (
+            any(f.op in ("max", "min", "online_lse") for f in sub.folds)
+            or (y_has_exp and any(f.op == "add" for f in sub.folds))
+            or any(isinstance(n, ir.Prim) and n.op == "exp" for e in ssa_stmt_reads(sub) for n in walk_ssa_expr(e))
           )
-        ]
-        if len(cons_stmts) >= 2:
-          y_has_exp = any(isinstance(n, ir.Prim) and n.op == "exp" for n in walk_ssa_expr(y_expr))
-          feeds_lse_red = any(
-            isinstance(sub, ssa.Reduce)
-            and (
-              any(f.op in ("max", "min", "online_lse") for f in sub.folds)
-              or (y_has_exp and any(f.op == "add" for f in sub.folds))
-              or any(isinstance(n, ir.Prim) and n.op == "exp" for e in ssa_stmt_reads(sub) for n in walk_ssa_expr(e))
-            )
-            for c_st in cons_stmts
-            for sub in walk_ssa_stmts([c_st])
-          )
-          if not feeds_lse_red:
-            continue
-      new_rest = [_subst_tensor_get_in_stmt(r, tv.uid, st.indices, y_expr) for r in rest]
-      body = [*body[:idx_s], *new_rest]
+          for c_st in cons_stmts
+          for sub in walk_ssa_stmts([c_st])
+        )
+        if not feeds_lse_red:
+          continue
+      for j in cons_indices:
+        old_reads = slot_reads[j]
+        new_st = _subst_tensor_get_in_stmt(body_slots[j], tv.uid, st.indices, y_expr)  # type: ignore[arg-type]
+        body_slots[j] = new_st
+        new_reads = _stmt_val_read_uids(new_st)
+        for u in old_reads - new_reads:
+          uid_consumers[u].discard(j)
+        for u in new_reads - old_reads:
+          uid_consumers.setdefault(u, set()).add(j)
+        slot_reads[j] = new_reads
+      for u in slot_reads[idx_s]:
+        uid_consumers[u].discard(idx_s)
+      slot_reads[idx_s] = set()
+      body_slots[idx_s] = None
       changed = True
-      break
+  body = [s_i for s_i in body_slots if s_i is not None]
 
   # Pass 3: Fuse 2-pass `max` + `sum(exp(x - m))` over identical domains into 1-pass `online_lse`
   fused_body: list[ssa.Stmt] = []
