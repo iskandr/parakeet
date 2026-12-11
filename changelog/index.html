@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15313" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.13
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15312" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3469,6 +3480,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15313" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.13
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15312" class="md-nav__link">
@@ -5308,6 +5330,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15313">1.53.13<a class="headerlink" href="#15313" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>FlashAttention transpose-copy elision &amp; materialized logits reuse in cross-entropy backward (#509):</strong></li>
+<li>Added general <code>elide_flash_transpose_copies</code> pass in <code>parakeet/transforms/monoid_bwd.py</code>: forwards single-consumer transpose/copy outputs directly through <code>o_out_rs</code> (across CPU fallback, CPU BLAS/micro-GEMM, and GPU <code>monoidal_gpu.py</code>) and inlines single-producer <code>dO</code> permutation copies into <code>flash_monoid_bwd</code> (refreshing CPU tiled BLAS descriptors via <code>_extract_dense_batched_blas</code> so both CPU and GPU backends share the same elision).</li>
+<li>Added <code>_find_materialized_dot_buf</code> in <code>fuse_cce_bwd</code> so when forward already materializes the logits matrix (<code>A @ B</code>), cross-entropy backward reuses that buffer instead of launching a redundant recomputation tile.</li>
+<li><strong>Refreshed <code>v1.53.13</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.13</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> large TF32 <code>batched</code> dropped <strong>6.3%</strong> from <code>20.849 ms</code> to <strong><code>19.526 ms</code></strong> (first call <strong><code>5.81 s</code></strong> vs <code>torch.compile SDPA</code> <code>8.10 s</code> / <code>JAX</code> <code>7.94 s</code>), A100 <code>nanoGPT</code> medium TF32 <code>par.nn.Module</code> improved to <strong><code>5.830 ms</code></strong> (first call <strong><code>4.09 s</code></strong>), A100 <code>nanoGPT</code> small TF32 <code>batched</code> hit <strong><code>1.971 ms</code></strong> (<strong>1.36× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.688 ms</code>, faster than <code>JAX jit TF32</code> <code>2.068 ms</code>), and CPU32 <code>nanoGPT</code> large <code>par.nn.Module</code> narrowed further to <code>1.21×</code> PyTorch eager (<code>1,479.7 ms</code> vs <code>1,225.9 ms</code>; <code>small</code> <strong><code>35.07 ms</code></strong>, <strong>1.64× faster than <code>torch.compile</code></strong> <code>57.38 ms</code>).</li>
+</ul>
 <h2 id="15312">1.53.12<a class="headerlink" href="#15312" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>General direct-fold loop interchange &amp; row-partitioned parallel CPU column reductions (#504):</strong></li>
