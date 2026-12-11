@@ -559,6 +559,30 @@ PARAKEET_OUTLINE int parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b,
   return 1;
 }
 
+PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id) {
+  if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
+  if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
+    parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+    return NULL;
+  }
+  int64_t nbytes = count * itemsize;
+  size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+  if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
+  else { size = (size + 63) / 64 * 64; }
+  parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
+  if (!b) {
+    parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+    return NULL;
+  }
+  uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+  uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
+  b->data = (void*)(uintptr_t)synth;
+  b->nbytes = (int64_t)size;
+  b->refcount = 1;
+  b->flags = PARAKEET_DEV_ONLY | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
+  return b;
+}
+
 PARAKEET_OUTLINE void parakeet_ensure_zero(parakeet_buf* b) {
   if (b && (b->flags & PARAKEET_LAZY_ZERO)) {
     if (b->data && !(b->flags & PARAKEET_DEV_ONLY) && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
