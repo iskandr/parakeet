@@ -309,6 +309,75 @@ PARAKEET_INLINE int64_t parakeet_f2i64f(float x) {
 PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
   return (x >= 0.0f && x < 18446744073709551616.0f) ? (uint64_t)x : (uint64_t)parakeet_f2i64f(x);
 }
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+/* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
+   full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
+PARAKEET_INLINE float parakeet_simd_expf(float x) {
+  float xc = x < -104.0f ? -104.0f : (x > 89.0f ? 89.0f : x);
+  float z = xc * 1.44269504088896341f;
+  int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
+  float kf = (float)k;
+  float r = (xc - kf * 0.693145751953125f) - kf * 1.4286068203094172e-6f;
+  float p = 0.0001984127f;
+  p = p * r + 0.0013888889f;
+  p = p * r + 0.0083333338f;
+  p = p * r + 0.0416666679f;
+  p = p * r + 0.1666666716f;
+  p = p * r + 0.5f;
+  p = p * r + 1.0f;
+  p = p * r + 1.0f;
+  int32_t k1 = k >> 1;
+  int32_t k2 = k - k1;
+  uint32_t u1 = (uint32_t)(k1 + 127) << 23;
+  uint32_t u2 = (uint32_t)(k2 + 127) << 23;
+  float s1, s2;
+  memcpy(&s1, &u1, 4);
+  memcpy(&s2, &u2, 4);
+  float res = (p * s1) * s2;
+  res = (x <= -103.972076416015625f) ? 0.0f : res;
+  res = (x >= 88.72283935546875f) ? (float)INFINITY : res;
+  return (x == x) ? res : x;
+}
+PARAKEET_INLINE float parakeet_simd_tanhf(float x) {
+  float ax = fabsf(x);
+  float ac = ax > 9.010913848876953f ? 9.010913848876953f : ax;
+  float z = ac * ac;
+  float num = ac * (135135.0f + z * (17325.0f + z * (378.0f + z)));
+  float den = 135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z));
+  float y_lo = num / den;
+  float e = parakeet_simd_expf(-2.0f * ac);
+  float y_hi = (1.0f - e) / (1.0f + e);
+  float y = (ax < 0.7f) ? y_lo : ((ax >= 9.010913848876953f) ? 1.0f : y_hi);
+  return (x == x) ? copysignf(y, x) : x;
+}
+PARAKEET_INLINE float parakeet_simd_logf(float x) {
+  int sub = (x > 0.0f && x < 1.1754943508222875e-38f);
+  float xs = sub ? (x * 16777216.0f) : x;
+  uint32_t u;
+  memcpy(&u, &xs, 4);
+  int32_t e = (int32_t)((u >> 23) & 0xffu) - 127 - (sub ? 24 : 0);
+  uint32_t mu = (u & 0x007fffffu) | 0x3f800000u;
+  float m;
+  memcpy(&m, &mu, 4);
+  int hi = (m >= 1.4142135623730951f);
+  m = hi ? (m * 0.5f) : m;
+  e += hi ? 1 : 0;
+  float t = (m - 1.0f) / (m + 1.0f);
+  float t2 = t * t;
+  float poly = 0.0909090936f;
+  poly = poly * t2 + 0.111111112f;
+  poly = poly * t2 + 0.142857149f;
+  poly = poly * t2 + 0.200000003f;
+  poly = poly * t2 + 0.333333343f;
+  poly = poly * t2 + 1.0f;
+  float ef = (float)e;
+  float res = (2.0f * t * poly + ef * 1.428606765330187045e-6f) + ef * 0.693145751953125f;
+  res = (x == 0.0f) ? (float)(-INFINITY) : res;
+  res = (x < 0.0f) ? (float)NAN : res;
+  res = (x == (float)INFINITY) ? (float)INFINITY : res;
+  return (x == x) ? res : x;
+}
+#endif
 """
 
 HELPERS_F64 = r"""
