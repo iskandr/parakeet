@@ -161,7 +161,7 @@ class HostEmitter(CFamilyEmitter):
 
   def math_fn(self, op: str, t: ScalarType) -> str:
     if t.name == "float32" and op in ("exp", "tanh", "log"):
-      return f"parakeet_{op}f"
+      return f"parakeet_simd_{op}f"
     return super().math_fn(op, t)
 
   # ---- statements ----------------------------------------------------------

@@ -312,7 +312,7 @@ PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
 #if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
 /* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
    full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
-PARAKEET_INLINE float parakeet_expf(float x) {
+PARAKEET_INLINE float parakeet_simd_expf(float x) {
   float xc = x < -104.0f ? -104.0f : (x > 89.0f ? 89.0f : x);
   float z = xc * 1.44269504088896341f;
   int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
@@ -337,19 +337,19 @@ PARAKEET_INLINE float parakeet_expf(float x) {
   res = (x >= 88.72283935546875f) ? (float)INFINITY : res;
   return (x == x) ? res : x;
 }
-PARAKEET_INLINE float parakeet_tanhf(float x) {
+PARAKEET_INLINE float parakeet_simd_tanhf(float x) {
   float ax = fabsf(x);
   float ac = ax > 9.010913848876953f ? 9.010913848876953f : ax;
   float z = ac * ac;
   float num = ac * (135135.0f + z * (17325.0f + z * (378.0f + z)));
   float den = 135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z));
   float y_lo = num / den;
-  float e = parakeet_expf(-2.0f * ac);
+  float e = parakeet_simd_expf(-2.0f * ac);
   float y_hi = (1.0f - e) / (1.0f + e);
   float y = (ax < 0.7f) ? y_lo : ((ax >= 9.010913848876953f) ? 1.0f : y_hi);
   return (x == x) ? copysignf(y, x) : x;
 }
-PARAKEET_INLINE float parakeet_logf(float x) {
+PARAKEET_INLINE float parakeet_simd_logf(float x) {
   int sub = (x > 0.0f && x < 1.1754943508222875e-38f);
   float xs = sub ? (x * 16777216.0f) : x;
   uint32_t u;

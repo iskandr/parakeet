@@ -35,7 +35,7 @@ def test_simd_f32_exp_accuracy_and_specials(backend):
   )
   with par.options(backend=backend, verify=True):
     spec = fn.specialize(pts)
-    assert "parakeet_expf(" in spec.module.source
+    assert "parakeet_simd_expf(" in spec.module.source
     got = fn(pts)
   with np.errstate(over="ignore"):
     ref = np.exp(pts)
@@ -67,7 +67,7 @@ def test_simd_f32_tanh_accuracy_and_specials(backend):
   )
   with par.options(backend=backend, verify=True):
     spec = fn.specialize(pts)
-    assert "parakeet_tanhf(" in spec.module.source
+    assert "parakeet_simd_tanhf(" in spec.module.source
     got = fn(pts)
   ref = np.tanh(pts)
   assert np.array_equal(np.isnan(got), np.isnan(ref))
@@ -102,7 +102,7 @@ def test_simd_f32_log_accuracy_and_specials(backend):
   )
   with par.options(backend=backend, verify=True):
     spec = fn.specialize(pts)
-    assert "parakeet_logf(" in spec.module.source
+    assert "parakeet_simd_logf(" in spec.module.source
     got = fn(pts)
   with np.errstate(divide="ignore", invalid="ignore"):
     ref = np.log(pts)
