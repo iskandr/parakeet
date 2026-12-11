@@ -3528,3 +3528,286 @@ def test_phase2_monolithic_cuda_graph_cublaslt_child_nodes_and_ping_pong():
   finally:
     lib.parakeet_cu_set_lt_custom(None, None, None)
     lib.parakeet_cu_init_child_graph_custom(None, None, None, None, None, None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NativeCudaRuntime uses POSIX pthreads/dlopen")
+def test_cuda_graph_adaptive_bypass_preserves_arena(monkeypatch):
+  """Empirical A/B probe switches dynamic-update graphs to direct stream mode when faster,
+  retains the pre-packed GPU scratch arena, keeps CUDA Graphs when graphs win, and honors
+  PARAKEET_CUDA_GRAPHS=force / PARAKEET_CUDA_GRAPHS_AUTO=0."""
+  import time
+
+  from parakeet.backends.cuda_rt import NativeCudaRuntime, ParakeetCuKDesc
+
+  rt = NativeCudaRuntime(init_driver=False)
+  lib = rt.lib
+
+  LAUNCH_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_CREATE_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32)
+  G_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_ADD_K_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+  )
+  G_ADD_M_T = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  G_INST_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint64)
+  G_EXEC_DESTROY_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+  G_LAUNCH_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_K_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+  G_SET_M_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+  FB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
+
+  delays = {"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.0}
+  next_dptr = [0x60000000]
+  next_h = [0x9000]
+  stream_launches = [0]
+  graph_launches = [0]
+
+  @LAUNCH_T
+  def mock_launch(*_a):
+    stream_launches[0] += 1
+    if delays["launch"] > 0:
+      time.sleep(delays["launch"])
+    return 0
+
+  @ALLOC_T
+  def mock_alloc(out_p, sz):
+    out_p[0] = next_dptr[0]
+    next_dptr[0] += max(int(sz), 4096) + 4096
+    return 0
+
+  @FREE_T
+  def mock_free(_p):
+    return 0
+
+  @MEMSET_T
+  def mock_memset(*_a):
+    return 0
+
+  @HTOD_T
+  def mock_htod(*_a):
+    return 0
+
+  @DTOH_T
+  def mock_dtoh(*_a):
+    return 0
+
+  @SYNC_T
+  def mock_sync(_s):
+    return 0
+
+  @G_CREATE_T
+  def mock_g_create(out_g, _f):
+    next_h[0] += 1
+    out_g[0] = next_h[0]
+    return 0
+
+  @G_DESTROY_T
+  def mock_g_destroy(_g):
+    return 0
+
+  @G_ADD_K_T
+  def mock_g_add_k(out_n, *_a):
+    next_h[0] += 1
+    out_n[0] = next_h[0]
+    return 0
+
+  @G_ADD_M_T
+  def mock_g_add_m(out_n, *_a):
+    next_h[0] += 1
+    out_n[0] = next_h[0]
+    return 0
+
+  @G_INST_T
+  def mock_g_inst(out_e, *_a):
+    next_h[0] += 1
+    out_e[0] = next_h[0]
+    return 0
+
+  @G_EXEC_DESTROY_T
+  def mock_g_exec_destroy(_e):
+    return 0
+
+  @G_LAUNCH_T
+  def mock_g_launch(*_a):
+    graph_launches[0] += 1
+    if delays["g_launch"] > 0:
+      time.sleep(delays["g_launch"])
+    return 0
+
+  @G_SET_K_T
+  def mock_g_set_k(*_a):
+    if delays["g_set_k"] > 0:
+      time.sleep(delays["g_set_k"])
+    return 0
+
+  @G_SET_M_T
+  def mock_g_set_m(*_a):
+    return 0
+
+  @FB_T
+  def mock_fb(*_a):
+    return 0
+
+  lib.parakeet_cu_init_custom(
+    ctypes.cast(mock_launch, ctypes.c_void_p),
+    ctypes.cast(mock_alloc, ctypes.c_void_p),
+    ctypes.cast(mock_free, ctypes.c_void_p),
+    ctypes.cast(mock_memset, ctypes.c_void_p),
+    ctypes.cast(mock_htod, ctypes.c_void_p),
+    ctypes.cast(mock_dtoh, ctypes.c_void_p),
+    ctypes.cast(mock_sync, ctypes.c_void_p),
+  )
+  lib.parakeet_cu_init_graph_custom(
+    ctypes.cast(mock_g_create, ctypes.c_void_p),
+    ctypes.cast(mock_g_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_add_m, ctypes.c_void_p),
+    ctypes.cast(mock_g_inst, ctypes.c_void_p),
+    ctypes.cast(mock_g_exec_destroy, ctypes.c_void_p),
+    ctypes.cast(mock_g_launch, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_k, ctypes.c_void_p),
+    ctypes.cast(mock_g_set_m, ctypes.c_void_p),
+  )
+  _PHASE2_MOCK_REFS.extend(
+    [
+      mock_launch,
+      mock_alloc,
+      mock_free,
+      mock_memset,
+      mock_htod,
+      mock_dtoh,
+      mock_sync,
+      mock_g_create,
+      mock_g_destroy,
+      mock_g_add_k,
+      mock_g_add_m,
+      mock_g_inst,
+      mock_g_exec_destroy,
+      mock_g_launch,
+      mock_g_set_k,
+      mock_g_set_m,
+      mock_fb,
+    ]
+  )
+
+  class Buf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class StepCtx(ctypes.Structure):
+    _fields_ = [
+      ("x", ctypes.POINTER(Buf)),
+      ("tmp", ctypes.POINTER(Buf)),
+      ("step", ctypes.c_int64),
+    ]
+
+  descs = (ParakeetCuKDesc * 1)()
+  d0 = descs[0]
+  d0.cu_fn = 0xCAFE11
+  d0.is_map = 1
+  d0.block_threads = 128
+  d0.n_bufs = 2
+  d0.buf_offsets[0] = StepCtx.x.offset
+  d0.buf_offsets[1] = StepCtx.tmp.offset
+  d0.buf_written[0] = 0
+  d0.buf_written[1] = 1
+  d0.n_scalars = 1
+  d0.scalar_offsets[0] = StepCtx.step.offset
+  d0.scalar_sizes[0] = 8
+
+  host_x = (ctypes.c_uint8 * 1024)()
+  synth_tmp = 0xD000000000000000 | (1 << 24)  # PARAKEET_DEV_ONLY slot 1
+
+  def run_steps(call_key: int, n_steps: int) -> list[tuple[int, int, int]]:
+    out = []
+    for step in range(1, n_steps + 1):
+      lib.parakeet_cu_begin_call(
+        0xC100, 108, ctypes.cast(mock_fb, ctypes.c_void_p), ctypes.addressof(descs), 1, 0x100, 0x200, 0x300, 0x400, 16
+      )
+      lib.parakeet_cu_begin_call_ex(call_key, 1, 0)
+      lib.parakeet_cu_add_pinned(ctypes.addressof(host_x), 0x70000000, 1024, 0, 0)
+      bx = Buf(ctypes.addressof(host_x), 1024, 1, 0)
+      btmp = Buf(synth_tmp, 1024, 1, 16)  # PARAKEET_DEV_ONLY_FLAG
+      ctx = StepCtx(ctypes.pointer(bx), ctypes.pointer(btmp), step)
+      assert lib.parakeet_cu_dispatch(0, ctypes.byref(ctx), 256, 1) == 0
+      # Release dev-only scratch before end_call
+      assert lib.parakeet_cu_dispatch(-2, ctypes.c_void_p(synth_tmp), 0, 0) == 0
+      out_dirty = (ctypes.c_int32 * 1)()
+      out_inval = (ctypes.c_int32 * 1)()
+      out_stats = (ctypes.c_int64 * 7)()
+      out_err_n = ctypes.c_int32(0)
+      out_err_k = (ctypes.c_int32 * 16)()
+      p1 = (ctypes.c_int64 * 4)()
+      lib.parakeet_cu_end_call(out_dirty, out_inval, 1, out_stats, ctypes.byref(out_err_n), out_err_k)
+      lib.parakeet_cu_get_phase1_stats(p1)
+      out.append((int(p1[0]), int(p1[1]), int(p1[2])))  # (arena_hits, graph_launches, graph_param_updates)
+    return out
+
+  try:
+    # 1. Dynamic graph SetParams slower than stream -> switches to stream mode while keeping arena_hits >= 1!
+    monkeypatch.delenv("PARAKEET_CUDA_GRAPHS", raising=False)
+    monkeypatch.delenv("PARAKEET_CUDA_GRAPHS_AUTO", raising=False)
+    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.002})
+    res_stream = run_steps(0xAD00000000000001, 12)
+    assert res_stream[1][1] == 1  # Step 2 records graph
+    assert res_stream[4][1] == 1 and res_stream[4][2] == 1  # Step 5 replays with param update
+    for ah, gl, _pu in res_stream[9:]:
+      assert ah >= 1 and gl == 0  # Locked in stream mode, scratch arena still active!
+
+    # 2. CUDA Graph faster than direct stream -> locks in CUDA Graphs!
+    delays.update({"launch": 0.003, "g_launch": 0.0006, "g_set_k": 0.0001})
+    res_graph = run_steps(0xAD00000000000002, 12)
+    for ah, gl, _pu in res_graph[9:]:
+      assert ah >= 1 and gl == 1  # Locked in CUDA Graph mode!
+
+    # 3. PARAKEET_CUDA_GRAPHS=force disables auto-bypass even when SetParams is slow
+    monkeypatch.setenv("PARAKEET_CUDA_GRAPHS", "force")
+    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.002})
+    res_force = run_steps(0xAD00000000000003, 12)
+    for ah, gl, _pu in res_force[9:]:
+      assert ah >= 1 and gl == 1
+
+    # 4. PARAKEET_CUDA_GRAPHS_AUTO=0 disables auto-bypass even when SetParams is slow
+    monkeypatch.delenv("PARAKEET_CUDA_GRAPHS", raising=False)
+    monkeypatch.setenv("PARAKEET_CUDA_GRAPHS_AUTO", "0")
+    res_noauto = run_steps(0xAD00000000000004, 12)
+    for ah, gl, _pu in res_noauto[9:]:
+      assert ah >= 1 and gl == 1
+  finally:
+    lib.parakeet_cu_release_cached(1)

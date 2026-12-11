@@ -52,6 +52,7 @@ CUDA_RT_SOURCE = r"""
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <pthread.h>
 
@@ -273,6 +274,13 @@ typedef struct {
   int32_t last_use[PARAKEET_MAX_SLOTS];
   uint8_t slot_seen[PARAKEET_MAX_SLOTS];
   uint8_t slot_forgotten[PARAKEET_MAX_SLOTS];
+  /* Adaptive CUDA Graph A/B probe (per call_key):
+     0=idle, 1=measure_graph, 2=measure_stream, 3=decided_graph, 4=decided_stream */
+  int32_t graph_probe_state;
+  int32_t graph_replays;
+  int32_t graph_probe_samples;
+  int64_t graph_probe_graph_ns;
+  int64_t graph_probe_stream_ns;
 } parakeet_arena_plan;
 
 #define PARAKEET_ANC_WORDS 8
@@ -472,6 +480,8 @@ typedef struct {
   int32_t cur_node_idx;
   CUgraphNode prev_node;
   int32_t graph_submitted_end;
+  int32_t probe_active; /* 0=none, 1=timing_graph, 2=timing_stream */
+  int64_t probe_t0_ns;
 
   CUdeviceptr flag_dptr;
   CUdeviceptr info_dptr;
@@ -564,11 +574,37 @@ static void parakeet_gplan_clear_cuda(parakeet_gplan* gp) {
   gp->n_segs = 0;
 }
 
+static inline int64_t parakeet_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static int parakeet_cu_graph_auto_enabled(void) {
+  const char* g = getenv("PARAKEET_CUDA_GRAPHS");
+  if (g && (g[0] == 'f' || g[0] == 'F') && (g[1] == 'o' || g[1] == 'O')) return 0;
+  const char* env = getenv("PARAKEET_CUDA_GRAPHS_AUTO");
+  if (!env || !env[0]) return 1;
+  return !(env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F');
+}
+
+static inline void parakeet_arena_plan_reset_probe(parakeet_arena_plan* p) {
+  if (!p) return;
+  p->graph_probe_state = 0;
+  p->graph_replays = 0;
+  p->graph_probe_samples = 0;
+  p->graph_probe_graph_ns = 0;
+  p->graph_probe_stream_ns = 0;
+}
+
 static void parakeet_pool_invalidate_graphs(parakeet_pool* pool) {
   if (!pool) return;
   for (int i = 0; i < pool->n_gplans; ++i) {
     parakeet_gplan_clear_cuda(pool->gplans[i]);
     if (pool->gplans[i]->ready != -1) pool->gplans[i]->ready = 0;
+  }
+  for (int i = 0; i < pool->n_arena_plans; ++i) {
+    parakeet_arena_plan_reset_probe(pool->arena_plans[i]);
   }
 }
 
@@ -1043,6 +1079,8 @@ static inline void parakeet_cu_resolve_gplan(parakeet_cu_rt* rt) {
   rt->gplan_resolved = 1;
   if (rt->pool && rt->call_key && rt->graph_enabled && g_drv.has_graphs &&
       rt->arena_plan && rt->arena_plan->state == 1) {
+    int32_t ps = rt->arena_plan->graph_probe_state;
+    if ((ps == 2 || ps == 4) && parakeet_cu_graph_auto_enabled()) return;
     rt->gplan = parakeet_pool_get_gplan(rt->pool, rt->call_key, rt->pin_dptr_hash);
     if (rt->gplan) {
       if (rt->gplan->ready == 0) {
@@ -2503,6 +2541,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->cur_node_idx = 0;
   rt->prev_node = NULL;
   rt->graph_submitted_end = 0;
+  rt->probe_active = 0;
+  rt->probe_t0_ns = 0;
   rt->flag_dptr = flag_dptr;
   rt->info_dptr = info_dptr;
   rt->err_flags_dptr = err_flags_dptr;
@@ -2541,12 +2581,20 @@ PARAKEET_EXPORT void parakeet_cu_begin_call_ex(uint64_t call_key, int32_t graph_
       memset(rt->arena_plan->slot_seen, 0, sizeof(rt->arena_plan->slot_seen));
       memset(rt->arena_plan->slot_forgotten, 0, sizeof(rt->arena_plan->slot_forgotten));
       memset(rt->arena_plan->slot_nbytes, 0, sizeof(rt->arena_plan->slot_nbytes));
+      parakeet_arena_plan_reset_probe(rt->arena_plan);
       if (parakeet_cu_dag_enabled()) {
         rt->s1_dag = parakeet_pool_get_s1_dag(rt->pool);
         if (rt->s1_dag) {
           parakeet_s1_dag_reset(rt->s1_dag);
           rt->s1_dag->enabled = 1;
         }
+      }
+    } else if (rt->arena_plan && rt->arena_plan->state == 1 && parakeet_cu_graph_auto_enabled()) {
+      int32_t ps = rt->arena_plan->graph_probe_state;
+      if (ps == 1 || ps == 2) {
+        if (g_drv.stream_sync) g_drv.stream_sync(parakeet_active_stream(rt));
+        rt->probe_t0_ns = parakeet_now_ns();
+        rt->probe_active = ps;
       }
     }
   }
@@ -2676,6 +2724,67 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
     e->from_arena = 0;
     e->occupied = 0;
   }
+  /* Empirical ABBA (G, S, S, G) A/B probe: when steady-state graph replays
+     still pay dynamic parameter/child-graph update overhead, balance both
+     monotonic clock ramp-up and period-2 ping-pong parity across 2 graph + 2
+     direct-stream steps (retaining the pre-packed GPU scratch arena) and lock
+     in stream dispatch whenever it is meaningfully faster. */
+  if (rt->arena_plan && rt->arena_plan->state == 1 && !rt->py_cache_nonempty &&
+      parakeet_cu_graph_auto_enabled()) {
+    parakeet_arena_plan* ap = rt->arena_plan;
+    if (rt->probe_active == 0 && ap->graph_probe_state == 0) {
+      if (rt->gmode == 2 && rt->graph_launches > 0) {
+        ap->graph_replays++;
+        if (ap->graph_replays >= 3 && rt->graph_param_updates > 0) {
+          ap->graph_probe_state = 1;
+          ap->graph_probe_samples = 0;
+          ap->graph_probe_graph_ns = 0;
+          ap->graph_probe_stream_ns = 0;
+        }
+      }
+    } else if (rt->probe_active == 1 && ap->graph_probe_state == 1) {
+      if (rt->gmode == 2 && rt->graph_launches > 0) {
+        if (!exact_synced && g_drv.stream_sync) {
+          g_drv.stream_sync(parakeet_active_stream(rt));
+          exact_synced = 1;
+        }
+        int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
+        if (ap->graph_probe_samples == 0 && dt < INT64_C(500000)) {
+          /* Sub-0.5ms workload (or mock test): keep CUDA Graphs without further probing. */
+          ap->graph_probe_state = 3;
+        } else {
+          ap->graph_probe_graph_ns += dt;
+          ap->graph_probe_samples++;
+          if (ap->graph_probe_samples == 1) {
+            ap->graph_probe_state = 2; /* G1 done -> S1 */
+          } else {
+            int64_t g_ns = ap->graph_probe_graph_ns;
+            int64_t s_ns = ap->graph_probe_stream_ns;
+            if (s_ns > 0 && g_ns > 0 &&
+                s_ns * 100 < g_ns * 95 &&
+                (g_ns - s_ns) >= INT64_C(200000)) {
+              ap->graph_probe_state = 4; /* decided_stream */
+            } else {
+              ap->graph_probe_state = 3; /* decided_graph */
+            }
+          }
+        }
+      } else if (rt->gmode == 0) {
+        ap->graph_probe_state = 0;
+      }
+    } else if (rt->probe_active == 2 && ap->graph_probe_state == 2) {
+      if (!exact_synced && g_drv.stream_sync) {
+        g_drv.stream_sync(parakeet_active_stream(rt));
+        exact_synced = 1;
+      }
+      int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
+      ap->graph_probe_stream_ns += dt;
+      ap->graph_probe_samples++;
+      if (ap->graph_probe_samples >= 3) {
+        ap->graph_probe_state = 1; /* S1, S2 done -> G2 */
+      }
+    }
+  }
   /* Pack learned GPU scratch arena after releasing Step 1 transient buffers */
   if (rt->arena_plan && rt->arena_plan->state == 0 && !rt->py_cache_nonempty && rt->op_idx > 0 && rt->pool) {
     parakeet_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx, rt->s1_dag);
@@ -2684,6 +2793,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
   rt->n_used = 0;
   rt->active = 0;
   rt->gmode = 0;
+  rt->probe_active = 0;
   out_stats[0] = rt->launches;
   out_stats[1] = rt->uploads;
   out_stats[2] = rt->downloads;
