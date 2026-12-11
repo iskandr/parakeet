@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.53.11
+
+- **General CPU tiled `MonoidalTilePlan` forward/backward lowering with mask-tile pruning & compiled SIMD micro-GEMM (#506, #510):**
+  - Enabled general CPU tiled lowering for `flash_monoid` forward (removing the `mask_buf` rejection so arbitrary boolean mask buffers — causal, sliding-window, block-sparse, padding — prune masked tiles) with adaptive `(BM=64, BN=64)` tiling for short masked sequences (`N <= 512`) and `(BM=128, BN=256)` for long sequences (`N > 512`).
+  - Added general CPU tiled lowering for `flash_monoid_bwd` (`_lower_cpu_tiled_flash_bwd`, parallelized across `(B, H)` with zero atomics and IEEE `0*NaN` finiteness guards).
+  - Added a compiled SIMD 4×4 / 4×N register-blocked `parakeet_micro_gemm_f32`/`f64` (`@micro_gemm_acc`) kernel in `parakeet/backends/runtime_c.py` so pure-compiled (`blas=False`) execution also runs tiled contractions without vendor BLAS.
+  - Isolated the CUDA simulator 1-D residency regression test in a subprocess (`#510`).
+- **Refreshed `v1.53.11` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.11` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: CPU32 `nanoGPT` large `par.nn.Module` improved relative to PyTorch eager from `1.63×` (`v1.53.10`) to `1.37×` (`1,515 ms` vs `1,109 ms`), CPU32 `causal` attention (`T=4096`) `323.6–324.9 ms`, A100 `nanoGPT` small `par.nn.Module` TF32 **`2.196 ms`** (**1.53× faster than `torch.compile SDPA TF32`** `3.370 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.253 ms`** (first call **`4.792 s`** vs `torch.compile` `8.636 s` / `JAX` `9.199 s`), and `0` failures across all 22 A100 and 21 CPU32 stages.
+
 ## 1.53.10
 
 - **Hoist 1-D invariant reductions out of `IndexMap` & O(N) associative rolling-window scans (#482, #503, fixes #442, #470, #485, #486, #487):**
