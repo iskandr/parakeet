@@ -357,6 +357,25 @@ class AffineInlineBufferLoad(Cloner):
     return out
 
 
+def _has_unit_stride_axis(expr: Expr, var: Var) -> bool:
+  """True iff ``expr`` is an additive expression containing ``var`` once with unit stride ``+1``."""
+  count = 0
+  stack: list[Expr] = [expr]
+  while stack:
+    cur = stack.pop()
+    if isinstance(cur, Var):
+      if cur.uid == var.uid:
+        count += 1
+      continue
+    if isinstance(cur, ir.Prim) and cur.op == "add" and len(cur.args) == 2:
+      stack.append(cur.args[0])
+      stack.append(cur.args[1])
+      continue
+    if any(isinstance(x, Var) and x.uid == var.uid for x in ir.walk_expr(cur)):
+      return False
+  return count == 1
+
+
 def _is_row_major_store(store_index: Expr, producer: IndexMap, facts: IndexFacts) -> bool:
   """True if ``store_index`` equals ``row_major(producer.index, producer.shape)``."""
   if not producer.index:
@@ -603,6 +622,17 @@ def fuse_vertical_pair(
             if not _looks_like_contraction(consumer, c_red) and facts.same_expr(
               ops.iprod(producer.shape), ops.iprod((*consumer.shape, *c_red.shape))
             ):
+              allow_noncontraction_reduce = True
+            elif (
+              single_reader_ok
+              and not prefix
+              and isinstance(value, ir.Load)
+              and producer.index
+              and _has_unit_stride_axis(value.index, producer.index[-1])
+            ):
+              # Pure zero-compute unit-stride view (e.g. contiguous sliding-window patch slice
+              # into a contraction): preserves unit-stride inner loads without undoing transposes
+              # like ``b.T.copy()`` and eliminates the intermediate copy buffer entirely.
               allow_noncontraction_reduce = True
       if (
         (not nested_buf_read or allow_noncontraction_reduce)
