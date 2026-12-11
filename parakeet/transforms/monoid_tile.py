@@ -8633,7 +8633,7 @@ def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
   # Backward Law 2 sweep: fuse FlashAttention & CCE backward chains into zero-O(T^2)/O(M*V) SRAM tiles
   from . import monoid_bwd as _monoid_bwd
 
-  for _bwd_pass in ("flash", "cce", "ephemeral"):
+  for _bwd_pass in ("flash", "flash_transpose", "cce", "ephemeral"):
     gone_bwd: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
@@ -8647,6 +8647,8 @@ def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
         cpu_blas=cpu_blas,
         cpu_tiled=not (target is not None and target.is_gpu),
       )
+    elif _bwd_pass == "flash_transpose":
+      fn.body[:], bwd_changed = _monoid_bwd.elide_flash_transpose_copies(fn.body, facts, binfo, gone_bwd, fn.scope)
     elif _bwd_pass == "cce":
       fn.body[:], bwd_changed = _monoid_bwd.fuse_cce_bwd(fn.body, facts, binfo, gone_bwd, fn.scope, cpu_blas=cpu_blas)
     else:
