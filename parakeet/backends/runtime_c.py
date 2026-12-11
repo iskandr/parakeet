@@ -710,6 +710,173 @@ PARAKEET_OUTLINE void parakeet_blas_single_thread_exit(parakeet_call* rt) {
   parakeet_atomic_cas(lk, 1, 0);
 }
 
+/* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
+   Used when BLAS is disabled (blas=False) or unavailable inside tiled CPU kernels. */
+#define PARAKEET_DEF_MICRO_GEMM(T, SFX) \
+static void parakeet_micro_gemm_##SFX( \
+    T* c, int64_t ldc, int64_t beta_one, \
+    const T* a, int64_t lda, int64_t ta, \
+    const T* b, int64_t ldb, int64_t tb, \
+    int64_t m, int64_t n, int64_t k) { \
+  if (!beta_one) { \
+    for (int64_t i = 0; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      for (int64_t j = 0; j < n; j++) ci[j] = (T)0; \
+    } \
+  } \
+  if (ta == 0 && tb == 1) { \
+    /* C[i, j] += dot(A[i, :], B[j, :]) : 4x4 register-blocked dot micro-kernel */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      const T* a0 = a + (i + 0) * lda; \
+      const T* a1 = a + (i + 1) * lda; \
+      const T* a2 = a + (i + 2) * lda; \
+      const T* a3 = a + (i + 3) * lda; \
+      int64_t j = 0; \
+      for (; j + 4 <= n; j += 4) { \
+        const T* b0 = b + (j + 0) * ldb; \
+        const T* b1 = b + (j + 1) * ldb; \
+        const T* b2 = b + (j + 2) * ldb; \
+        const T* b3 = b + (j + 3) * ldb; \
+        T s00 = 0, s01 = 0, s02 = 0, s03 = 0; \
+        T s10 = 0, s11 = 0, s12 = 0, s13 = 0; \
+        T s20 = 0, s21 = 0, s22 = 0, s23 = 0; \
+        T s30 = 0, s31 = 0, s32 = 0, s33 = 0; \
+        for (int64_t p = 0; p < k; p++) { \
+          T av0 = a0[p], av1 = a1[p], av2 = a2[p], av3 = a3[p]; \
+          T bv0 = b0[p], bv1 = b1[p], bv2 = b2[p], bv3 = b3[p]; \
+          s00 += av0 * bv0; s01 += av0 * bv1; s02 += av0 * bv2; s03 += av0 * bv3; \
+          s10 += av1 * bv0; s11 += av1 * bv1; s12 += av1 * bv2; s13 += av1 * bv3; \
+          s20 += av2 * bv0; s21 += av2 * bv1; s22 += av2 * bv2; s23 += av2 * bv3; \
+          s30 += av3 * bv0; s31 += av3 * bv1; s32 += av3 * bv2; s33 += av3 * bv3; \
+        } \
+        c[(i + 0) * ldc + j + 0] += s00; c[(i + 0) * ldc + j + 1] += s01; \
+        c[(i + 0) * ldc + j + 2] += s02; c[(i + 0) * ldc + j + 3] += s03; \
+        c[(i + 1) * ldc + j + 0] += s10; c[(i + 1) * ldc + j + 1] += s11; \
+        c[(i + 1) * ldc + j + 2] += s12; c[(i + 1) * ldc + j + 3] += s13; \
+        c[(i + 2) * ldc + j + 0] += s20; c[(i + 2) * ldc + j + 1] += s21; \
+        c[(i + 2) * ldc + j + 2] += s22; c[(i + 2) * ldc + j + 3] += s23; \
+        c[(i + 3) * ldc + j + 0] += s30; c[(i + 3) * ldc + j + 1] += s31; \
+        c[(i + 3) * ldc + j + 2] += s32; c[(i + 3) * ldc + j + 3] += s33; \
+      } \
+      for (; j < n; j++) { \
+        const T* bj = b + j * ldb; \
+        T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+        for (int64_t p = 0; p < k; p++) { \
+          T bv = bj[p]; s0 += a0[p] * bv; s1 += a1[p] * bv; s2 += a2[p] * bv; s3 += a3[p] * bv; \
+        } \
+        c[(i + 0) * ldc + j] += s0; c[(i + 1) * ldc + j] += s1; \
+        c[(i + 2) * ldc + j] += s2; c[(i + 3) * ldc + j] += s3; \
+      } \
+    } \
+    for (; i < m; i++) { \
+      const T* ai = a + i * lda; \
+      for (int64_t j = 0; j < n; j++) { \
+        const T* bj = b + j * ldb; \
+        T s = 0; \
+        for (int64_t p = 0; p < k; p++) s += ai[p] * bj[p]; \
+        c[i * ldc + j] += s; \
+      } \
+    } \
+  } else if (ta == 0 && tb == 0) { \
+    /* C[i, j] += sum_p A[i, p] * B[p, j] : 4-row stride-1 SIMD streaming */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      T* c0 = c + (i + 0) * ldc; T* c1 = c + (i + 1) * ldc; \
+      T* c2 = c + (i + 2) * ldc; T* c3 = c + (i + 3) * ldc; \
+      const T* a0 = a + (i + 0) * lda; const T* a1 = a + (i + 1) * lda; \
+      const T* a2 = a + (i + 2) * lda; const T* a3 = a + (i + 3) * lda; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av0 = a0[p], av1 = a1[p], av2 = a2[p], av3 = a3[p]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) { \
+          T bv = bp[j]; \
+          c0[j] += av0 * bv; c1[j] += av1 * bv; c2[j] += av2 * bv; c3[j] += av3 * bv; \
+        } \
+      } \
+    } \
+    for (; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      const T* ai = a + i * lda; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av = ai[p]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) ci[j] += av * bp[j]; \
+      } \
+    } \
+  } else if (ta == 1 && tb == 0) { \
+    /* C[i, j] += sum_p A[p, i] * B[p, j] : 4-row stride-1 SIMD streaming */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      T* c0 = c + (i + 0) * ldc; T* c1 = c + (i + 1) * ldc; \
+      T* c2 = c + (i + 2) * ldc; T* c3 = c + (i + 3) * ldc; \
+      for (int64_t p = 0; p < k; p++) { \
+        const T* ap = a + p * lda + i; \
+        T av0 = ap[0], av1 = ap[1], av2 = ap[2], av3 = ap[3]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) { \
+          T bv = bp[j]; \
+          c0[j] += av0 * bv; c1[j] += av1 * bv; c2[j] += av2 * bv; c3[j] += av3 * bv; \
+        } \
+      } \
+    } \
+    for (; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av = a[p * lda + i]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) ci[j] += av * bp[j]; \
+      } \
+    } \
+  } else { \
+    for (int64_t i = 0; i < m; i++) { \
+      for (int64_t j = 0; j < n; j++) { \
+        T s = 0; \
+        for (int64_t p = 0; p < k; p++) s += a[p * lda + i] * b[j * ldb + p]; \
+        c[i * ldc + j] += s; \
+      } \
+    } \
+  } \
+}
+
+PARAKEET_DEF_MICRO_GEMM(float, f32)
+PARAKEET_DEF_MICRO_GEMM(double, f64)
+
+PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                           parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                           parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                           int64_t m, int64_t n, int64_t k) {
+  (void)rt;
+  if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
+  if (PARAKEET_UNLIKELY(a->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(a);
+  if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
+  int64_t item = dbl ? 8 : 4;
+  int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
+  char* cp = (char*)c->data + c_off * item;
+  if (m <= 0 || n <= 0) return 1;
+  if (ldc < n) ldc = n;
+  if (k <= 0) {
+    if (!beta_one) {
+      if (ldc == n) {
+        memset(cp, 0, (size_t)(m * n * item));
+      } else {
+        for (int64_t r = 0; r < m; r++) memset(cp + r * ldc * item, 0, (size_t)(n * item));
+      }
+    }
+    return 1;
+  }
+  if (lda < a_cols) lda = a_cols;
+  if (ldb < b_cols) ldb = b_cols;
+  if (dbl) {
+    parakeet_micro_gemm_f64((double*)cp, ldc, beta_one, (const double*)a->data + a_off, lda, ta,
+                            (const double*)b->data + b_off, ldb, tb, m, n, k);
+  } else {
+    parakeet_micro_gemm_f32((float*)cp, ldc, beta_one, (const float*)a->data + a_off, lda, ta,
+                            (const float*)b->data + b_off, ldb, tb, m, n, k);
+  }
+  return 1;
+}
+
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before parakeet_parallel_for. */
@@ -717,6 +884,9 @@ PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parak
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k) {
+  if (!rt->blas || !rt->gemm[dbl ? 1 : 0]) {
+    return parakeet_micro_gemm_acc(rt, dbl, c, c_off, ldc, beta_one, a, a_off, lda, ta, b, b_off, ldb, tb, m, n, k);
+  }
   if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
   if (PARAKEET_UNLIKELY(a->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(a);
   if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
