@@ -5033,6 +5033,9 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
+    from .scalar_finalization import sink_deferred_host_reads
+
+    sink_deferred_host_reads(fn)
   from .index_simplify import simplify_lowered_indices
 
   simplify_lowered_indices(fn)
