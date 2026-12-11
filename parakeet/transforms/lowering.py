@@ -2065,11 +2065,23 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     k_h_v = tl.tmp(k_h_off, "fk_hoff")
     v_h_v = tl.tmp(v_h_off, "fv_hoff")
     row_base_head = tl.tmp(imul(b_flat, m_dim), "fr_head")
+    has_o_layout = "o_out_rs" in aux
+    if has_o_layout:
+      o_h_off_e: Expr = aux.get("o_out_off", ZERO)
+      for bi, bv in enumerate(b_vars):
+        obs = aux.get(f"o_out_bs_{bi}", ZERO)
+        if not (isinstance(obs, Const) and obs.value == 0):
+          o_h_off_e = iadd(o_h_off_e, imul(bv, obs))
+      o_h_v = tl.tmp(o_h_off_e, "fo_hoff")
+      o_r_stride = aux["o_out_rs"]
+    else:
+      o_h_v = tl.tmp(imul(row_base_head, d_dim), "fo_hoff")
+      o_r_stride = d_dim
 
     i0 = tl.tmp(imul(p_tile, bm_const), "fi0")
     mi = tl.tmp(imin(bm_const, isub(m_dim, i0)), "fmi")
     q_tile_off = tl.tmp(iadd(q_h_v, i0 if q_ta else imul(i0, q_ld)), "fq_toff")
-    o_tile_off = tl.tmp(imul(iadd(row_base_head, i0), d_dim), "fo_toff")
+    o_tile_off = tl.tmp(iadd(o_h_v, imul(i0, o_r_stride)), "fo_toff")
     has_seen = Var("fseen", I)
     tl.emit(Assign(has_seen, ZERO))
     v_is_fin: Expr | None = None
@@ -2254,7 +2266,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     row_body: list = [
       Assign(gi, iadd(i0, ii)),
       Assign(row_off, imul(ii, nj)),
-      Assign(o_row, imul(iadd(row_base_head, gi), d_dim)),
+      Assign(o_row, iadd(o_h_v, imul(gi, o_r_stride))),
       Assign(tmax, neg_inf_c),
       pass1_stmt,
       If(
@@ -2365,7 +2377,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
           dbl,
           o_buf,
           o_tile_off,
-          d_dim,
+          o_r_stride,
           has_seen,
           s_tile,
           ZERO,
@@ -2442,7 +2454,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
               [
                 Store(m_loc, iiz, neg_inf_c),
                 Store(l_loc, iiz, zero_c),
-                Assign(oz_row, imul(iadd(row_base_head, iadd(i0, iiz)), d_dim)),
+                Assign(oz_row, iadd(o_h_v, imul(iadd(i0, iiz), o_r_stride))),
                 ForRange(
                   ddz,
                   ZERO,
@@ -2476,7 +2488,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       If(
         cmp("eq", lv, zero_c),
         [
-          Assign(fo_row, imul(r_flat, d_dim)),
+          Assign(fo_row, iadd(o_h_v, imul(iadd(i0, fi), o_r_stride))),
           Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
           ForRange(
             fdd,

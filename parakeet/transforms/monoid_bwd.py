@@ -2245,6 +2245,81 @@ def _match_cce_grad_scatter(
   return "dh", upd.buf, None
 
 
+def _find_materialized_dot_buf(
+  out: list[Stmt],
+  seed: _CCEBwdSeed,
+  facts: IndexFacts,
+) -> Var | None:
+  """Return an already-materialized ``(M, N)`` buffer in ``out`` holding the exact same
+  ``dot(H[i], W[v])`` as ``seed``, provided neither the buffer nor ``H``/``W`` was
+  overwritten afterwards.
+
+  When the forward logits matrix ``logits = H @ W`` is still materialized in memory
+  (not eliminated by ``flash_lse``), recomputing ``H @ W`` inside ``cce_bwd`` saves zero
+  peak memory while replacing two fast GEMMs with an atomic-heavy recomputation kernel.
+  Reusing ``logits`` turns ``dLogits`` into a cheap elementwise kernel and keeps ``dW`` /
+  ``dH`` as pure GEMMs (fast on both vendor BLAS and compiled tiled GEMM).
+  """
+  from .monoid_tile import _analyze_red_contraction
+
+  def _stage_buf_uids(st: TileStage) -> set[int]:
+    uids: set[int] = set()
+    for x in ir.walk_expr(st.value):
+      if isinstance(x, Load):
+        uids.add(x.buf.uid)
+    for b_st in ir.walk_stmts(st.body):
+      for e_s in ir.stmt_exprs(b_st):
+        for x in ir.walk_expr(e_s):
+          if isinstance(x, Load):
+            uids.add(x.buf.uid)
+    return uids
+
+  def _same_stage(a: TileStage, b: TileStage) -> bool:
+    if len(a.index) != len(b.index) or a.body or b.body:
+      return False
+    sub = {bv.uid: av for av, bv in zip(a.index, b.index)}
+    b_val = Cloner(sub).expr(b.value)
+    return facts.same_expr(a.value, b_val)
+
+  hw_uids = _stage_buf_uids(seed.h_stage) | _stage_buf_uids(seed.w_stage)
+  clobbered: set[int] = set()
+  for st in reversed(out):
+    if isinstance(st, IndexMap) and not st.ordered and len(st.shape) == 2 and not st.scope.owned:
+      if facts.same_expr(st.shape[0], seed.m_dim) and facts.same_expr(st.shape[1], seed.n_dim):
+        body = [t for t in st.body if not isinstance(t, (ir.Comment, ReleaseScope))]
+        reds = [(pos, t) for pos, t in enumerate(body) if isinstance(t, IndexReduce)]
+        stores = [t for t in body if isinstance(t, Store)]
+        if len(reds) == 1 and len(stores) == 1 and stores[0].atomic is None:
+          r_pos, red = reds[0]
+          store = stores[0]
+          if (
+            store.buf.type.elt is seed.elt
+            and store.buf.uid not in clobbered
+            and not (hw_uids & clobbered)
+            and facts.same_expr(store.index, row_major_index(st.index, st.shape))
+          ):
+            i_v, v_v = st.index
+            an = _analyze_red_contraction(
+              red, i_v, v_v, {i_v.uid, v_v.uid}, [t for t in body[:r_pos] if isinstance(t, Assign)]
+            )
+            if an is not None and an[0] == "dot":
+              _, k_d, h_st, w_st, dot_v, _, _ = an
+              if (
+                facts.same_expr(k_d, seed.k_dim)
+                and isinstance(store.value, Var)
+                and store.value.uid == dot_v.uid
+                and (
+                  (_same_stage(seed.h_stage, h_st) and _same_stage(seed.w_stage, w_st))
+                  or (_same_stage(seed.h_stage, w_st) and _same_stage(seed.w_stage, h_st))
+                )
+              ):
+                return store.buf
+    for wr in ir.walk_stmts([st]):
+      if isinstance(wr, Store):
+        clobbered.add(wr.buf.uid)
+  return None
+
+
 def fuse_cce_bwd(
   block: list[Stmt],
   facts: IndexFacts,
@@ -2266,6 +2341,27 @@ def fuse_cce_bwd(
     s = block[k]
     seed = _match_cce_bwd_seed(s, k, walk_facts)
     if seed is not None and seed.dlog_buf.uid in binfo.local_allocs and seed.dlog_buf.uid not in binfo.escapes:
+      # If the forward logits matrix `H @ W` is already materialized in `out`, reuse it directly
+      # inside `s` (turning `dLogits` into an elementwise map and keeping `dW`/`dH` as pure GEMMs).
+      mat_logits = _find_materialized_dot_buf(out, seed, walk_facts)
+      if mat_logits is not None and isinstance(s, IndexMap):
+        i_v, v_v = s.index
+        logits_load = Load(mat_logits, row_major_index((i_v, v_v), s.shape))
+        new_body: list[Stmt] = []
+        replaced_dot = False
+        for t in s.body:
+          if isinstance(t, IndexReduce) and len(t.folds) == 1:
+            new_body.append(Assign(t.folds[0].result, logits_load))
+            replaced_dot = True
+          else:
+            new_body.append(t)
+        if replaced_dot:
+          new_s = replace(s, body=new_body)
+          out.append(new_s)
+          walk_facts.record_stmt(new_s)
+          k += 1
+          changed = True
+          continue
       hoist: list[Stmt] = []
       chain: list[Stmt] = [s]
       wf = walk_facts.fork()
@@ -3421,4 +3517,655 @@ def fuse_ephemeral_pairwise_bwd(
   return out, changed
 
 
-__all__ = ["fuse_cce_bwd", "fuse_ephemeral_pairwise_bwd", "fuse_flash_bwd"]
+def _decompose_row_major_index(idx: Expr, shape: tuple[Expr, ...], facts: IndexFacts) -> tuple[Expr, ...] | None:
+  """Decompose a flat index expression into coordinates ``(c_0, ..., c_{r-1})`` for row-major ``shape``."""
+  r = len(shape)
+  if r == 0:
+    return None
+  if r == 1:
+    return (idx,)
+
+  # 1. Try Horner form: (((c0 * D1 + c1) * D2 + c2) * ... + c_{r-1})
+  def _peel_horner(e: Expr, k: int) -> list[Expr] | None:
+    if k == 0:
+      return [e]
+    if isinstance(e, Prim) and e.op == "add":
+      for lhs, rhs in ((e.args[0], e.args[1]), (e.args[1], e.args[0])):
+        if isinstance(lhs, Prim) and lhs.op == "mul":
+          for ma, mb in ((lhs.args[0], lhs.args[1]), (lhs.args[1], lhs.args[0])):
+            if facts.same_expr(mb, shape[k]):
+              rest = _peel_horner(ma, k - 1)
+              if rest is not None:
+                return [*rest, rhs]
+    return None
+
+  horner = _peel_horner(idx, r - 1)
+  if horner is not None:
+    return tuple(horner)
+
+  # 2. Try expanded additive form: sum_k (c_k * prod(shape[k+1:])) + c_{r-1}
+  terms: list[Expr] = []
+
+  def _flat_add(e: Expr) -> None:
+    if isinstance(e, Prim) and e.op == "add":
+      _flat_add(e.args[0])
+      _flat_add(e.args[1])
+    else:
+      terms.append(e)
+
+  _flat_add(idx)
+  if len(terms) != r:
+    return None
+
+  # Compute expected strides for axes 0..r-2
+  strides: list[Expr] = []
+  acc: Expr = shape[-1]
+  strides.append(acc)
+  for k in range(r - 2, 0, -1):
+    acc = imul(shape[k], acc)
+    strides.append(acc)
+  strides.reverse()  # strides[k] = prod(shape[k+1:]) for k in 0..r-2
+
+  used = [False] * len(terms)
+  coords: list[Expr | None] = [None] * r
+  for k in range(r - 1):
+    st_k = strides[k]
+    found = False
+    for ti, t in enumerate(terms):
+      if used[ti]:
+        continue
+      if isinstance(t, Prim) and t.op == "mul":
+        for ca, cb in ((t.args[0], t.args[1]), (t.args[1], t.args[0])):
+          if facts.same_expr(cb, st_k):
+            coords[k] = ca
+            used[ti] = True
+            found = True
+            break
+      if found:
+        break
+    if not found:
+      return None
+  rem = [terms[ti] for ti in range(len(terms)) if not used[ti]]
+  if len(rem) != 1:
+    return None
+  coords[-1] = rem[0]
+  return tuple(c for c in coords if c is not None)
+
+
+def _rewrite_loads_in_expr(
+  e: Expr,
+  old_buf: Var,
+  new_buf: Var,
+  src_shape: tuple[Expr, ...],
+  map_coords,
+  facts: IndexFacts,
+  failed: list[bool],
+) -> Expr:
+  if isinstance(e, Load):
+    new_idx = _rewrite_loads_in_expr(e.index, old_buf, new_buf, src_shape, map_coords, facts, failed)
+    if e.buf.uid == old_buf.uid:
+      coords = _decompose_row_major_index(new_idx, src_shape, facts)
+      if coords is None:
+        failed[0] = True
+        return e
+      mapped = map_coords(coords)
+      if mapped is None:
+        failed[0] = True
+        return e
+      return Load(new_buf, mapped)
+    return Load(e.buf, new_idx) if new_idx is not e.index else e
+  if isinstance(e, Prim):
+    args = tuple(_rewrite_loads_in_expr(a, old_buf, new_buf, src_shape, map_coords, facts, failed) for a in e.args)
+    return Prim(e.op, args, e.type)
+  if isinstance(e, Cast):
+    return Cast(_rewrite_loads_in_expr(e.arg, old_buf, new_buf, src_shape, map_coords, facts, failed), e.type)
+  return e
+
+
+def _rewrite_loads_in_stmts(
+  stmts: list[Stmt],
+  old_buf: Var,
+  new_buf: Var,
+  src_shape: tuple[Expr, ...],
+  map_coords,
+  facts: IndexFacts,
+  failed: list[bool],
+) -> list[Stmt]:
+  out: list[Stmt] = []
+  for s in stmts:
+    if isinstance(s, Assign):
+      out.append(Assign(s.var, _rewrite_loads_in_expr(s.value, old_buf, new_buf, src_shape, map_coords, facts, failed)))
+    elif isinstance(s, Store):
+      if s.buf.uid == old_buf.uid:
+        failed[0] = True
+        out.append(s)
+      else:
+        out.append(
+          replace(
+            s,
+            index=_rewrite_loads_in_expr(s.index, old_buf, new_buf, src_shape, map_coords, facts, failed),
+            value=_rewrite_loads_in_expr(s.value, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          )
+        )
+    elif isinstance(s, ForRange):
+      out.append(
+        replace(
+          s,
+          body=_rewrite_loads_in_stmts(s.body, old_buf, new_buf, src_shape, map_coords, facts, failed),
+        )
+      )
+    elif isinstance(s, ir.If):
+      out.append(
+        replace(
+          s,
+          cond=_rewrite_loads_in_expr(s.cond, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          then=_rewrite_loads_in_stmts(s.then, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          orelse=_rewrite_loads_in_stmts(s.orelse, old_buf, new_buf, src_shape, map_coords, facts, failed),
+        )
+      )
+    elif isinstance(s, IndexMap):
+      out.append(
+        replace(
+          s,
+          body=_rewrite_loads_in_stmts(s.body, old_buf, new_buf, src_shape, map_coords, facts, failed),
+        )
+      )
+    elif isinstance(s, IndexReduce):
+      new_folds = [
+        replace(
+          f,
+          value=_rewrite_loads_in_expr(f.value, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          carries=[
+            replace(c, value=_rewrite_loads_in_expr(c.value, old_buf, new_buf, src_shape, map_coords, facts, failed))
+            for c in f.carries
+          ],
+        )
+        for f in s.folds
+      ]
+      out.append(
+        replace(
+          s,
+          body=_rewrite_loads_in_stmts(s.body, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          folds=new_folds,
+        )
+      )
+    elif isinstance(s, IndexTile):
+      new_body = _rewrite_loads_in_stmts(s.body, old_buf, new_buf, src_shape, map_coords, facts, failed)
+      new_stages = [
+        replace(
+          st,
+          body=_rewrite_loads_in_stmts(st.body, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          value=_rewrite_loads_in_expr(st.value, old_buf, new_buf, src_shape, map_coords, facts, failed),
+        )
+        for st in s.stages
+      ]
+      new_mt = s.monoidal_tile
+      if new_mt is not None:
+        mt_stages = {
+          k: replace(
+            st,
+            body=_rewrite_loads_in_stmts(st.body, old_buf, new_buf, src_shape, map_coords, facts, failed),
+            value=_rewrite_loads_in_expr(st.value, old_buf, new_buf, src_shape, map_coords, facts, failed),
+          )
+          for k, st in new_mt.stages.items()
+        }
+        new_aux = dict(new_mt.aux_exprs)
+        for pfx in ("q", "k", "v", "do"):
+          abuf = new_aux.get(f"_{pfx}_buf")
+          if isinstance(abuf, Var) and abuf.uid == old_buf.uid and pfx in mt_stages:
+            from .monoid_tile import _extract_dense_batched_blas
+
+            is_fwd_kv = new_mt.kind == "flash_monoid" and pfx in ("q", "k", "v")
+            desc = _extract_dense_batched_blas(
+              mt_stages[pfx],
+              new_mt.batch_index,
+              facts,
+              transpose_semantic=(new_mt.kind == "flash_monoid" and pfx == "k"),
+            )
+            if desc is None:
+              failed[0] = True
+            else:
+              dbuf, doff, dbs, dld, dt = desc
+              new_aux[f"_{pfx}_buf"] = dbuf
+              new_aux[f"_{pfx}_off"] = doff
+              new_aux[f"_{pfx}_ld"] = dld
+              if f"_{pfx}_t" in new_aux:
+                new_aux[f"_{pfx}_t"] = Const(dt, I)
+              if is_fwd_kv and f"_{pfx}_ta" in new_aux:
+                new_aux[f"_{pfx}_ta"] = Const(dt, I)
+              if is_fwd_kv and f"_{pfx}_tb" in new_aux:
+                new_aux[f"_{pfx}_tb"] = Const(dt, I)
+              for bi, bs in enumerate(dbs):
+                new_aux[f"_{pfx}_bs_{bi}"] = bs
+        if any(isinstance(x, Var) and x.uid == old_buf.uid for e in new_aux.values() for x in ir.walk_expr(e)):
+          failed[0] = True
+        new_mt = replace(new_mt, stages=mt_stages, aux_exprs=new_aux)
+      out.append(replace(s, body=new_body, stages=new_stages, monoidal_tile=new_mt))
+    else:
+      if _stmt_reads_any_buf(s, {old_buf.uid}) or any(
+        isinstance(x, Var) and x.uid == old_buf.uid for e in ir.stmt_exprs(s) for x in ir.walk_expr(e)
+      ):
+        failed[0] = True
+      out.append(s)
+  return out
+
+
+def _match_mixed_radix_o_transpose(
+  s: IndexMap,
+  o_buf: Var,
+  src_shape: tuple[Expr, ...],
+  facts: IndexFacts,
+) -> tuple[Var, tuple[Expr, ...]] | None:
+  """Match a pure flat-to-permuted copy ``dst[flat] = o_buf[row_major(perm(digits(flat)), src_shape)]``.
+
+  Returns ``(dst_buf, dst_strides_for_src_shape)`` when ``dst_strides[-1] == 1`` (unit inner stride).
+  """
+  if s.scope.owned:
+    return None
+  stmts = [st for st in s.body if not isinstance(st, (ir.Comment, ReleaseScope))]
+  if not stmts or any(not isinstance(st, (Assign, Store)) for st in stmts):
+    return None
+  stores = [st for st in stmts if isinstance(st, Store)]
+  if len(stores) != 1 or stores[0] is not stmts[-1]:
+    return None
+  st_out = stores[0]
+  if st_out.atomic is not None or not isinstance(st_out.value, Load) or st_out.value.buf.uid != o_buf.uid:
+    return None
+  dst_buf = st_out.buf
+  if dst_buf.uid == o_buf.uid or dst_buf.type.elt is not o_buf.type.elt:
+    return None
+  dst_idx = row_major_index(s.index, s.shape)
+  if not facts.same_expr(st_out.index, dst_idx):
+    return None
+
+  assigns: dict[int, Expr] = {}
+  flat_equivs: set[int] = set()
+  div_info: dict[int, tuple[int, Expr]] = {}
+  rem_info: dict[int, tuple[int, Expr]] = {}
+
+  def _is_flat_equiv(e: Expr) -> bool:
+    if isinstance(e, Var) and e.uid in flat_equivs:
+      return True
+    return facts.same_expr(e, dst_idx)
+
+  for st in stmts[:-1]:
+    assert isinstance(st, Assign)
+    assigns[st.var.uid] = st.value
+    v = st.value
+    if _is_flat_equiv(v):
+      flat_equivs.add(st.var.uid)
+      continue
+    if isinstance(v, Prim) and v.op == "floordiv" and isinstance(v.args[0], Var):
+      div_info[st.var.uid] = (v.args[0].uid, v.args[1])
+      continue
+    if isinstance(v, Prim) and v.op == "mod" and isinstance(v.args[0], Var):
+      rem_info[st.var.uid] = (v.args[0].uid, v.args[1])
+      continue
+    if isinstance(v, Prim) and v.op == "sub" and isinstance(v.args[0], Var):
+      if isinstance(v.args[1], Prim) and v.args[1].op == "mul":
+        p_uid = v.args[0].uid
+        for ca, cb in ((v.args[1].args[0], v.args[1].args[1]), (v.args[1].args[1], v.args[1].args[0])):
+          if isinstance(ca, Var) and div_info.get(ca.uid) is not None:
+            dp_uid, d_div = div_info[ca.uid]
+            if dp_uid == p_uid and facts.same_expr(cb, d_div):
+              rem_info[st.var.uid] = (p_uid, d_div)
+              break
+      continue
+    terms: list[Expr] = []
+
+    def _collect_add(e: Expr) -> None:
+      if isinstance(e, Prim) and e.op == "add":
+        _collect_add(e.args[0])
+        _collect_add(e.args[1])
+      else:
+        terms.append(e)
+
+    _collect_add(v)
+    if len(terms) >= 2:
+      weighted: list[tuple[int, Expr]] = []
+      ok_w = True
+      for t in terms:
+        if isinstance(t, Var):
+          weighted.append((t.uid, ONE))
+        elif isinstance(t, Prim) and t.op == "mul" and isinstance(t.args[0], Var):
+          weighted.append((t.args[0].uid, t.args[1]))
+        elif isinstance(t, Prim) and t.op == "mul" and isinstance(t.args[1], Var):
+          weighted.append((t.args[1].uid, t.args[0]))
+        else:
+          ok_w = False
+          break
+      if ok_w:
+        changed_w = True
+        while changed_w and len(weighted) > 1:
+          changed_w = False
+          for i_r, (r_uid, r_w) in enumerate(weighted):
+            ri = rem_info.get(r_uid)
+            if ri is None:
+              continue
+            par_uid, div_e = ri
+            want_q_w = div_e if (isinstance(r_w, Const) and r_w.value == 1) else imul(r_w, div_e)
+            for i_q, (q_uid, q_w) in enumerate(weighted):
+              if i_q == i_r:
+                continue
+              qi = div_info.get(q_uid)
+              if (
+                qi is not None and qi[0] == par_uid and facts.same_expr(qi[1], div_e) and facts.same_expr(q_w, want_q_w)
+              ):
+                new_w = [w for idx_w, w in enumerate(weighted) if idx_w not in (i_r, i_q)]
+                new_w.append((par_uid, r_w))
+                weighted = new_w
+                changed_w = True
+                break
+            if changed_w:
+              break
+        if len(weighted) == 1 and weighted[0][0] in flat_equivs and facts.same_expr(weighted[0][1], ONE):
+          flat_equivs.add(st.var.uid)
+
+  src_coords = _decompose_row_major_index(st_out.value.index, src_shape, facts)
+  if src_coords is None or any(not isinstance(c, Var) for c in src_coords):
+    return None
+  src_uids = [c.uid for c in src_coords if isinstance(c, Var)]
+  if len(set(src_uids)) != len(src_shape):
+    return None
+
+  by_parent_div: dict[int, list[tuple[int, Expr]]] = {}
+  by_parent_rem: dict[int, list[tuple[int, Expr]]] = {}
+  for q_u, (p_u, d_e) in div_info.items():
+    by_parent_div.setdefault(p_u, []).append((q_u, d_e))
+  for r_u, (p_u, d_e) in rem_info.items():
+    by_parent_rem.setdefault(p_u, []).append((r_u, d_e))
+
+  src_uid_set = set(src_uids)
+  for root in flat_equivs:
+    cur = root
+    digit_strides: dict[int, Expr] = {}
+    cur_stride: Expr = ONE
+    ok_chain = True
+    for step in range(len(src_shape) - 1):
+      divs = by_parent_div.get(cur, [])
+      rems = by_parent_rem.get(cur, [])
+      matched_step = False
+      for q_u, d_e in divs:
+        for r_u, rd_e in rems:
+          if facts.same_expr(d_e, rd_e) and r_u in src_uid_set and r_u not in digit_strides:
+            digit_strides[r_u] = cur_stride
+            cur_stride = d_e if step == 0 else imul(cur_stride, d_e)
+            cur = q_u
+            matched_step = True
+            break
+        if matched_step:
+          break
+      if not matched_step:
+        ok_chain = False
+        break
+    if ok_chain and cur in src_uid_set and cur not in digit_strides:
+      digit_strides[cur] = cur_stride
+      if set(digit_strides.keys()) == src_uid_set:
+        dst_strides = tuple(digit_strides[u] for u in src_uids)
+        if isinstance(dst_strides[-1], Const) and dst_strides[-1].value == 1:
+          return dst_buf, dst_strides
+  return None
+
+
+def elide_flash_transpose_copies(
+  block: list[Stmt],
+  facts: IndexFacts,
+  binfo: BufferInfo,
+  gone: set[int],
+  owner: Scope,
+) -> tuple[list[Stmt], bool]:
+  """Eliminate pure layout-transpose copies feeding or fed by FlashAttention tiles."""
+  cur = list(block)
+  changed = False
+
+  # --- Pass 1: Direct strided O output on flash_monoid ---
+  wf = facts.fork()
+  k = 0
+  while k < len(cur):
+    s = cur[k]
+    wf.record_stmt(s)
+    if (
+      isinstance(s, IndexTile)
+      and s.monoidal_tile is not None
+      and s.monoidal_tile.kind == "flash_monoid"
+      and "o" in s.monoidal_tile.out_bufs
+      and "o_out_rs" not in s.monoidal_tile.aux_exprs
+      and s.monoidal_tile.d_dim is not None
+    ):
+      plan = s.monoidal_tile
+      o_buf = plan.out_bufs["o"]
+      if (
+        o_buf.uid in binfo.local_allocs
+        and o_buf.uid not in binfo.escapes
+        and not any(_stmt_writes_any_buf(other, {o_buf.uid}) for idx_o, other in enumerate(cur) if idx_o != k)
+      ):
+        src_shape = (*plan.batch_shape, plan.m_dim, plan.d_dim)
+        wf_scan = wf.fork()
+        copy_idx = -1
+        matched_o: tuple[Var, tuple[Expr, ...]] | None = None
+        for j in range(k + 1, min(len(cur), k + 16)):
+          sj = cur[j]
+          if isinstance(sj, (Assign, Check, Alloc, ir.Comment)):
+            wf_scan.record_stmt(sj)
+            continue
+          if isinstance(sj, IndexMap):
+            m_res = _match_mixed_radix_o_transpose(sj, o_buf, src_shape, wf_scan)
+            if m_res is not None:
+              copy_idx = j
+              matched_o = m_res
+          break
+        if matched_o is not None and copy_idx > k:
+          dst_buf, dst_strides = matched_o
+          if (
+            dst_buf.uid in binfo.local_allocs
+            and binfo.store_counts.get(dst_buf.uid, 0) == 1
+            and not _stmt_reads_any_buf(s, {dst_buf.uid})
+          ):
+            o_size = src_shape[0]
+            for d_s in src_shape[1:]:
+              o_size = imul(o_size, d_s)
+            m_stmt = cur[copy_idx]
+            assert isinstance(m_stmt, IndexMap)
+            dst_size = m_stmt.shape[0]
+            for d_s in m_stmt.shape[1:]:
+              dst_size = imul(dst_size, d_s)
+
+            def _mul_factors(e: Expr, f: IndexFacts, depth: int = 0) -> list[Expr]:
+              if depth > 8:
+                return [e]
+              if isinstance(e, Var) and e.uid in f.values:
+                return _mul_factors(f.values[e.uid], f, depth + 1)
+              if isinstance(e, Prim) and e.op == "mul":
+                return [*_mul_factors(e.args[0], f, depth + 1), *_mul_factors(e.args[1], f, depth + 1)]
+              return [e]
+
+            def _same_product(e0: Expr, e1: Expr, f: IndexFacts) -> bool:
+              if f.same_expr(e0, e1):
+                return True
+              f0 = _mul_factors(e0, f)
+              f1 = _mul_factors(e1, f)
+              if len(f0) != len(f1):
+                return False
+              used_f = [False] * len(f1)
+              for x0 in f0:
+                matched_f = False
+                for idx_f, x1 in enumerate(f1):
+                  if not used_f[idx_f] and f.same_expr(x0, x1):
+                    used_f[idx_f] = True
+                    matched_f = True
+                    break
+                if not matched_f:
+                  return False
+              return True
+
+            size_ok = _same_product(dst_size, o_size, wf_scan)
+            if not size_ok:
+              for chk_s in cur[k + 1 : copy_idx]:
+                if isinstance(chk_s, Check) and isinstance(chk_s.cond, Prim) and chk_s.cond.op == "eq":
+                  a0, a1 = chk_s.cond.args
+                  if (_same_product(a0, dst_size, wf_scan) and _same_product(a1, o_size, wf_scan)) or (
+                    _same_product(a1, dst_size, wf_scan) and _same_product(a0, o_size, wf_scan)
+                  ):
+                    size_ok = True
+                    break
+
+            def _stmt_uses_buf(st_u: Stmt, buid: int) -> bool:
+              if _stmt_reads_any_buf(st_u, {buid}):
+                return True
+              return any(isinstance(x, Var) and x.uid == buid for e in ir.stmt_exprs(st_u) for x in ir.walk_expr(e))
+
+            between = cur[k + 1 : copy_idx]
+            if size_ok and not any(_stmt_uses_buf(b_st, o_buf.uid) for b_st in between):
+
+              def _map_o_coords(coords: tuple[Expr, ...], _ds=dst_strides) -> Expr:
+                acc_e: Expr = coords[-1]
+                for c_e, s_e in zip(coords[:-1], _ds[:-1]):
+                  acc_e = iadd(imul(c_e, s_e), acc_e)
+                return acc_e
+
+              failed_rw = [False]
+              tail_rw = _rewrite_loads_in_stmts(
+                cur[copy_idx + 1 :], o_buf, dst_buf, src_shape, _map_o_coords, wf_scan, failed_rw
+              )
+              if not failed_rw[0] and not any(_stmt_uses_buf(pre_s, o_buf.uid) for pre_s in cur[:k]):
+                new_aux = dict(plan.aux_exprs)
+                new_aux["o_out_off"] = ZERO
+                for bi, bs in enumerate(dst_strides[:-2]):
+                  new_aux[f"o_out_bs_{bi}"] = bs
+                new_aux["o_out_rs"] = dst_strides[-2]
+                new_out_bufs = dict(plan.out_bufs)
+                new_out_bufs["o"] = dst_buf
+                new_plan = replace(plan, out_bufs=new_out_bufs, aux_exprs=new_aux)
+
+                b_origins = s.origin[:-1]
+                i_origin = s.origin[-1]
+                new_o_base: Expr = imul(i_origin, dst_strides[-2])
+                for bo, bs in zip(b_origins, dst_strides[:-2]):
+                  new_o_base = iadd(imul(bo, bs), new_o_base)
+
+                def _swap_buf_in_expr(e: Expr) -> Expr:
+                  if isinstance(e, Load):
+                    nb = dst_buf if e.buf.uid == o_buf.uid else e.buf
+                    return Load(nb, _swap_buf_in_expr(e.index))
+                  if isinstance(e, Prim):
+                    return Prim(e.op, tuple(_swap_buf_in_expr(a) for a in e.args), e.type)
+                  if isinstance(e, Cast):
+                    return Cast(_swap_buf_in_expr(e.arg), e.type)
+                  return e
+
+                def _swap_o_in_body(bstmts: list[Stmt]) -> list[Stmt]:
+                  res: list[Stmt] = []
+                  for bs_i, bs_st in enumerate(bstmts):
+                    if bs_i == 0 and isinstance(bs_st, Assign) and bs_st.var.name.startswith("o_base_"):
+                      res.append(Assign(bs_st.var, new_o_base))
+                    elif isinstance(bs_st, Store):
+                      nb = dst_buf if bs_st.buf.uid == o_buf.uid else bs_st.buf
+                      res.append(replace(bs_st, buf=nb, value=_swap_buf_in_expr(bs_st.value)))
+                    elif isinstance(bs_st, Assign):
+                      res.append(Assign(bs_st.var, _swap_buf_in_expr(bs_st.value)))
+                    elif isinstance(bs_st, ForRange):
+                      res.append(replace(bs_st, body=_swap_o_in_body(bs_st.body)))
+                    elif isinstance(bs_st, ir.If):
+                      res.append(
+                        replace(
+                          bs_st,
+                          cond=_swap_buf_in_expr(bs_st.cond),
+                          then=_swap_o_in_body(bs_st.then),
+                          orelse=_swap_o_in_body(bs_st.orelse),
+                        )
+                      )
+                    else:
+                      res.append(bs_st)
+                  return res
+
+                if s.body and isinstance(s.body[0], Assign) and s.body[0].var.name.startswith("o_base_"):
+                  new_tile = replace(s, body=_swap_o_in_body(s.body), monoidal_tile=new_plan)
+                  cur = [*cur[:k], *between, new_tile, *tail_rw]
+                  gone.add(o_buf.uid)
+                  changed = True
+                  k += len(between) + 1
+                  wf = facts.fork()
+                  for pre_s in cur[:k]:
+                    wf.record_stmt(pre_s)
+                  continue
+    k += 1
+
+  # --- Pass 2: Inline pure unit-inner-stride permutation IndexMaps (e.g. dO transpose) into sm_D + flash_monoid_bwd ---
+  wf2 = facts.fork()
+  k = 0
+  while k < len(cur):
+    s = cur[k]
+    wf2.record_stmt(s)
+    if isinstance(s, IndexMap) and len(s.shape) >= 2 and not s.scope.owned:
+      stmts = [st for st in s.body if not isinstance(st, (ir.Comment, ReleaseScope))]
+      if len(stmts) == 1 and isinstance(stmts[0], Store):
+        st_out = stmts[0]
+        if (
+          st_out.atomic is None
+          and isinstance(st_out.value, Load)
+          and st_out.buf.uid != st_out.value.buf.uid
+          and st_out.buf.type.elt is st_out.value.buf.type.elt
+          and st_out.buf.uid in binfo.local_allocs
+          and st_out.buf.uid not in binfo.escapes
+          and binfo.store_counts.get(st_out.buf.uid, 0) == 1
+        ):
+          dst_b = st_out.buf
+          src_b = st_out.value.buf
+          dst_rm = row_major_index(s.index, s.shape)
+          if wf2.same_expr(st_out.index, dst_rm):
+            inner_v = s.index[-1]
+            src_idx_e = st_out.value.index
+            unit_inner = (
+              isinstance(src_idx_e, Prim)
+              and src_idx_e.op == "add"
+              and (
+                (isinstance(src_idx_e.args[1], Var) and src_idx_e.args[1].uid == inner_v.uid)
+                or (isinstance(src_idx_e.args[0], Var) and src_idx_e.args[0].uid == inner_v.uid)
+              )
+            )
+            if unit_inner:
+
+              def _uses_dst(st_u: Stmt, buid: int) -> bool:
+                if _stmt_reads_any_buf(st_u, {buid}):
+                  return True
+                return any(isinstance(x, Var) and x.uid == buid for e in ir.stmt_exprs(st_u) for x in ir.walk_expr(e))
+
+              has_pre = any(_uses_dst(ps, dst_b.uid) for ps in cur[:k])
+              reader_indices = [ri for ri in range(k + 1, len(cur)) if _uses_dst(cur[ri], dst_b.uid)]
+              if not has_pre and reader_indices:
+                last_r = reader_indices[-1]
+                src_clobbered = any(_stmt_writes_any_buf(cur[mi], {src_b.uid}) for mi in range(k + 1, last_r + 1))
+                all_ok_kind = all(isinstance(cur[ri], (IndexMap, IndexTile)) for ri in reader_indices)
+                has_monoid_reader = any(
+                  isinstance(cur[ri], IndexTile) and cur[ri].monoidal_tile is not None for ri in reader_indices
+                )
+                if not src_clobbered and all_ok_kind and has_monoid_reader:
+                  idx_vars = s.index
+
+                  def _subst_perm(coords: tuple[Expr, ...], _iv=idx_vars, _se=src_idx_e) -> Expr:
+                    env = {v.uid: c for v, c in zip(_iv, coords)}
+
+                    def _sub(e: Expr) -> Expr:
+                      if isinstance(e, Var) and e.uid in env:
+                        return env[e.uid]
+                      if isinstance(e, Prim):
+                        return Prim(e.op, tuple(_sub(a) for a in e.args), e.type)
+                      if isinstance(e, Cast):
+                        return Cast(_sub(e.arg), e.type)
+                      return e
+
+                    return _sub(_se)
+
+                  failed_p = [False]
+                  tail_p = _rewrite_loads_in_stmts(cur[k + 1 :], dst_b, src_b, s.shape, _subst_perm, wf2, failed_p)
+                  if not failed_p[0]:
+                    cur = [*cur[:k], *tail_p]
+                    gone.add(dst_b.uid)
+                    changed = True
+                    continue
+    k += 1
+
+  return cur, changed
+
+
+__all__ = ["elide_flash_transpose_copies", "fuse_cce_bwd", "fuse_ephemeral_pairwise_bwd", "fuse_flash_bwd"]
