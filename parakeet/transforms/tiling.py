@@ -465,16 +465,16 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
       local_defs[t.var.uid] = t.value
   map_inner, reduce_inner = s.index[-1], red.index[-1]
   unit_map_strided_reduce = False
-  for t in ir.walk_stmts(red.body):
-    for e in ir.stmt_exprs(t):
-      for x in ir.walk_expr(e):
-        if isinstance(x, Load):
-          reduce_stride = linear_stride(x.index, reduce_inner, local_defs)
-          map_stride = linear_stride(x.index, map_inner, local_defs)
-          if is_const(reduce_stride, 1):
-            return False  # already contiguous along the reduction axis
-          if is_const(map_stride, 1) and reduce_stride is not None and not is_const(reduce_stride, 0):
-            unit_map_strided_reduce = True
+  scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
+  for e in scan_exprs:
+    for x in ir.walk_expr(e):
+      if isinstance(x, Load):
+        reduce_stride = linear_stride(x.index, reduce_inner, local_defs)
+        map_stride = linear_stride(x.index, map_inner, local_defs)
+        if is_const(reduce_stride, 1) and not is_const(map_stride, 0):
+          return False  # already contiguous along the reduction axis
+        if is_const(map_stride, 1) and reduce_stride is not None and not is_const(reduce_stride, 0):
+          unit_map_strided_reduce = True
   return unit_map_strided_reduce
 
 
@@ -498,34 +498,51 @@ def interchanged(
   extent = tuple(lp.tmp(d, "k") for d in m.extent)
   total_k = lp.tmp(iprod(extent), "k_total")
 
+  can_simd_step = not any(isinstance(st, If) for f in folds for st in ir.walk_stmts(f.combine))
+  before_defs = defined(m.before)
+  after_uses = {
+    x.uid for st in ir.walk_stmts(m.after) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
+  }
+
+  def _combine_fold(step_lp: Loops, f: ir.Fold, cur: Expr, val: Expr) -> Expr:
+    if not f.combine and f.op is not None and is_associative_primitive(f.op, f.a.type):
+      return ops.prim(f.op, (cur, val), f.a.type)
+    c_cloner = Cloner({f.a.uid: cur, f.b.uid: step_lp.tmp(val, "x")})
+    step_lp.block.extend(c_cloner.block(f.combine))
+    return c_cloner.expr(f.combined)
+
+  def emit_tile_step(
+    step_lp: Loops,
+    row_coords: tuple[Expr, ...],
+    j0: Expr,
+    t: Var,
+    k_coords: tuple[Expr, ...],
+    base: Expr,
+    acc_bufs: list[Var],
+    init_only: bool,
+  ) -> None:
+    """Evaluate the reduction body at ``(row_coords, j0 + t, k_coords)`` and
+    either initialize or fold into ``acc_bufs``."""
+    j = iadd(j0, t)
+    subst = {v.uid: e for v, e in zip(s.index, (*row_coords, j))}
+    subst.update({v.uid: e for v, e in zip(red.index, k_coords)})
+    cloner = Cloner(subst)
+    for v in defined(m.before + red.body).values():
+      cloner.var(v)
+    step_lp.block.extend(cloner.stmt(st) for st in m.before)
+    step_lp.block.extend(cloner.stmt(st) for st in red.body)
+    pos = iadd(base, t)
+    for f, buf in zip(folds, acc_bufs):
+      val = cast(cloner.expr(f.value), f.a.type)
+      if init_only:
+        step_lp.emit(Store(buf, pos, cast(val, f.a.type.strong)))
+      else:
+        cur = cast(Load(buf, pos), f.a.type)
+        merged = _combine_fold(step_lp, f, cur, val)
+        step_lp.emit(Store(buf, pos, cast(merged, f.a.type.strong)))
+
   def emit_tile(inner: Loops, row_coords: tuple[Expr, ...], j0: Expr, tile_len: Expr, base: Expr, acc_bufs: list[Var]):
     """Compute one ``tile_len``-wide strip of columns for ``row_coords``."""
-
-    def emit_tile_step(step_lp: Loops, t: Var, k_coords: tuple[Expr, ...], init_only: bool) -> None:
-      """Evaluate the reduction body at ``(row_coords, j0 + t, k_coords)`` and
-      either initialize or fold into ``acc_bufs``."""
-      j = iadd(j0, t)
-      subst = {v.uid: e for v, e in zip(s.index, (*row_coords, j))}
-      subst.update({v.uid: e for v, e in zip(red.index, k_coords)})
-      cloner = Cloner(subst)
-      for v in defined(m.before + red.body).values():
-        cloner.var(v)
-      step_lp.block.extend(cloner.stmt(st) for st in m.before)
-      step_lp.block.extend(cloner.stmt(st) for st in red.body)
-      pos = iadd(base, t)
-      for f, buf in zip(folds, acc_bufs):
-        val = cast(cloner.expr(f.value), f.a.type)
-        if init_only:
-          step_lp.emit(Store(buf, pos, cast(val, f.a.type.strong)))
-        else:
-          cur = cast(Load(buf, pos), f.a.type)
-          if not f.combine and f.op is not None and is_associative_primitive(f.op, f.a.type):
-            step_lp.emit(Store(buf, pos, cast(ops.prim(f.op, (cur, val), f.a.type), f.a.type.strong)))
-          else:
-            c_cloner = Cloner({f.a.uid: cur, f.b.uid: step_lp.tmp(val, "x")})
-            step_lp.block.extend(c_cloner.block(f.combine))
-            step_lp.emit(Store(buf, pos, cast(c_cloner.expr(f.combined), f.a.type.strong)))
-
     # 1. Initialize tile accumulators
     init_body: list = []
     t_init = Var("t", I)
@@ -533,16 +550,14 @@ def interchanged(
       for f, buf in zip(folds, acc_bufs):
         init_body.append(Store(buf, iadd(base, t_init), cast(f.init, f.a.type.strong)))
     else:
-      emit_tile_step(inner.sub(init_body), t_init, (ZERO,) * len(extent), init_only=True)
+      emit_tile_step(inner.sub(init_body), row_coords, j0, t_init, (ZERO,) * len(extent), base, acc_bufs, True)
     inner.emit(ForRange(t_init, ZERO, tile_len, ONE, init_body, Scope("loop"), simd=True))
 
     # 2. Sweep the reduction space, vectorizing across the contiguous tile of j
-    can_simd_step = not any(isinstance(st, If) for f in folds for st in ir.walk_stmts(f.combine))
-
     def step_k(k_lp: Loops, k_coords: tuple[Expr, ...]) -> None:
       t_step = Var("t", I)
       step_body: list = []
-      emit_tile_step(k_lp.sub(step_body), t_step, k_coords, init_only=False)
+      emit_tile_step(k_lp.sub(step_body), row_coords, j0, t_step, k_coords, base, acc_bufs, False)
       k_lp.emit(ForRange(t_step, ZERO, tile_len, ONE, step_body, Scope("loop"), simd=can_simd_step))
 
     if seeded:
@@ -563,10 +578,6 @@ def interchanged(
     epilogue: list = []
     subst = {v.uid: e for v, e in zip(s.index, (*row_coords, iadd(j0, t_end)))}
     epilogue_cloner = Cloner(subst)
-    before_defs = defined(m.before)
-    after_uses = {
-      x.uid for st in ir.walk_stmts(m.after) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
-    }
     if before_defs.keys() & after_uses:
       for v in before_defs.values():
         epilogue_cloner.var(v)
@@ -597,22 +608,14 @@ def interchanged(
 
     loop(inner, start, stop, one_tile, name="tile")
 
-  work: list = []
-  work_lp = lp.sub(work)
-  if not seeded:
-    for f in folds:
-      if f.empty is not None:
-        work_lp.emit(ir.Check(cmp("gt", total_k, 0), f.empty))
-        break
-  if s.parallel:
-    nchunks = work_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
+  def emit_col_parallel(dst_lp: Loops, dst_owner: Scope, nchunks: Var) -> None:
     acc_bufs = []
     for f in folds:
       buf = Var("tile_acc", BufType(f.a.type.strong))
-      work_lp.emit(Alloc(buf, imul(nchunks, acc_stride)))
-      owner.owned.append(buf)
+      dst_lp.emit(Alloc(buf, imul(nchunks, acc_stride)))
+      dst_owner.owned.append(buf)
       acc_bufs.append(buf)
-    work_lp.parallel(
+    dst_lp.parallel(
       total,
       lambda inner, chunk, start, stop: run_range(
         inner, start, stop, inner.tmp(imul(chunk, acc_stride), "base"), acc_bufs
@@ -623,7 +626,123 @@ def interchanged(
       heavy=True,
     )
     for buf in acc_bufs:
-      work_lp.emit(ir.Release(buf))
+      dst_lp.emit(ir.Release(buf))
+
+  def emit_row_split_parallel(dst_lp: Loops, dst_owner: Scope, nchunks_k: Var) -> None:
+    """Split the reduction domain across all cores into per-partition L1-tiled
+    column accumulators, then merge partitions using the exact fold combiner."""
+    padded = dst_lp.tmp(imul(idiv(iadd(ncols, Const(15, I)), Const(16, I)), Const(16, I)), "pstride")
+    part_bufs = []
+    for f in folds:
+      pbuf = Var("part_acc", BufType(f.a.type.strong))
+      dst_lp.emit(Alloc(pbuf, imul(nchunks_k, padded)))
+      dst_owner.owned.append(pbuf)
+      part_bufs.append(pbuf)
+
+    def run_k_chunk(inner: Loops, chunk: Var, k_start: Var, k_stop: Var) -> None:
+      p_base = inner.tmp(imul(chunk, padded), "pbase")
+
+      def one_strip(strip_lp: Loops, tile_idx: Var) -> None:
+        j0 = strip_lp.tmp(imul(tile_idx, tile_width), "j0")
+        tile_len = strip_lp.tmp(imin(tile_width, isub(ncols, j0)), "tlen")
+        t_base = strip_lp.tmp(iadd(p_base, j0), "tbase")
+        init_body: list = []
+        t_init = Var("t", I)
+        if seeded:
+          for f, pbuf in zip(folds, part_bufs):
+            init_body.append(Store(pbuf, iadd(t_base, t_init), cast(f.init, f.a.type.strong)))
+          k_loop_start: Expr = k_start
+        else:
+          k0_coords = (k_start,) if len(extent) == 1 else strip_lp.unravel(k_start, extent)
+          emit_tile_step(strip_lp.sub(init_body), (), j0, t_init, k0_coords, t_base, part_bufs, True)
+          k_loop_start = iadd(k_start, ONE)
+        strip_lp.emit(ForRange(t_init, ZERO, tile_len, ONE, init_body, Scope("loop"), simd=True))
+
+        k_flat = Var("kf", I)
+        k_body: list = []
+        k_lp = strip_lp.sub(k_body)
+        k_coords = (k_flat,) if len(extent) == 1 else k_lp.unravel(k_flat, extent)
+        t_step = Var("t", I)
+        step_body: list = []
+        emit_tile_step(k_lp.sub(step_body), (), j0, t_step, k_coords, t_base, part_bufs, False)
+        k_lp.emit(ForRange(t_step, ZERO, tile_len, ONE, step_body, Scope("loop"), simd=can_simd_step))
+        strip_lp.emit(ForRange(k_flat, k_loop_start, k_stop, ONE, k_body, Scope("loop")))
+
+      loop(inner, ZERO, n_tiles, one_strip, name="ptile")
+
+    dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True)
+
+    # Merge the ``nchunks_k`` partition strips and execute the original epilogue
+    j_m = Var("jm", I)
+    merge_body: list = []
+    merge_lp = dst_lp.sub(merge_body)
+    acc_vars: list[Var] = []
+    for f, pbuf in zip(folds, part_bufs):
+      av = Var("macc", f.a.type)
+      merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
+      acc_vars.append(av)
+    p_idx = Var("pi", I)
+    p_body: list = []
+    p_lp = merge_lp.sub(p_body)
+    p_off = p_lp.tmp(iadd(imul(p_idx, padded), j_m), "poff")
+    for f, pbuf, av in zip(folds, part_bufs, acc_vars):
+      pv = cast(Load(pbuf, p_off), f.a.type)
+      p_lp.emit(Assign(av, _combine_fold(p_lp, f, av, pv)))
+    merge_lp.emit(ForRange(p_idx, ONE, nchunks_k, ONE, p_body, Scope("loop")))
+
+    ep_cloner = Cloner({s.index[-1].uid: j_m})
+    if before_defs.keys() & after_uses:
+      for v in before_defs.values():
+        ep_cloner.var(v)
+      merge_body.extend(ep_cloner.stmt(st) for st in m.before)
+    for v in defined(m.after).values():
+      ep_cloner.var(v)
+    for f, av in zip(folds, acc_vars):
+      merge_body.append(Assign(ep_cloner.var(f.result), cast(av, f.result.type)))
+    merge_body.extend(ep_cloner.stmt(st) for st in m.after)
+    dst_lp.emit(ForRange(j_m, ZERO, ncols, ONE, merge_body, Scope("loop")))
+    for pbuf in part_bufs:
+      dst_lp.emit(ir.Release(pbuf))
+
+  work: list = []
+  work_lp = lp.sub(work)
+  if not seeded:
+    for f in folds:
+      if f.empty is not None:
+        work_lp.emit(ir.Check(cmp("gt", total_k, 0), f.empty))
+        break
+  if s.parallel:
+    nchunks = work_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
+    if not lead:
+      nchunks_k = work_lp.tmp(RtCall("num_chunks", (total_k, Const(True, Bool)), I), "nchunks_k")
+      can_split = ops.prim(
+        "and",
+        (
+          ops.prim("and", (cmp("gt", nchunks_k, nchunks), cmp("gt", nchunks_k, ONE)), Bool),
+          ops.prim(
+            "and",
+            (
+              cmp("le", ncols, Const(16384, I)),
+              ops.prim(
+                "and", (cmp("ge", total_k, Const(64, I)), cmp("ge", total_k, imul(nchunks_k, Const(2, I)))), Bool
+              ),
+            ),
+            Bool,
+          ),
+        ),
+        Bool,
+      )
+      split_sc = Scope("loop", owner)
+      split_body: list = []
+      emit_row_split_parallel(work_lp.sub(split_body), split_sc, nchunks_k)
+      split_body.append(ir.ReleaseScope(split_sc))
+      col_sc = Scope("loop", owner)
+      col_body: list = []
+      emit_col_parallel(work_lp.sub(col_body), col_sc, nchunks)
+      col_body.append(ir.ReleaseScope(col_sc))
+      work_lp.emit(If(can_split, split_body, col_body))
+    else:
+      emit_col_parallel(work_lp, owner, nchunks)
   else:
     acc_bufs = []
     for f in folds:
