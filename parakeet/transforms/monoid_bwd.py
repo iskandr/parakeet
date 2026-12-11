@@ -3709,7 +3709,37 @@ def _rewrite_loads_in_stmts(
           )
           for k, st in new_mt.stages.items()
         }
-        new_mt = replace(new_mt, stages=mt_stages)
+        new_aux = dict(new_mt.aux_exprs)
+        for pfx in ("q", "k", "v", "do"):
+          abuf = new_aux.get(f"_{pfx}_buf")
+          if isinstance(abuf, Var) and abuf.uid == old_buf.uid and pfx in mt_stages:
+            from .monoid_tile import _extract_dense_batched_blas
+
+            is_fwd_kv = new_mt.kind == "flash_monoid" and pfx in ("q", "k", "v")
+            desc = _extract_dense_batched_blas(
+              mt_stages[pfx],
+              new_mt.batch_index,
+              facts,
+              transpose_semantic=(new_mt.kind == "flash_monoid" and pfx == "k"),
+            )
+            if desc is None:
+              failed[0] = True
+            else:
+              dbuf, doff, dbs, dld, dt = desc
+              new_aux[f"_{pfx}_buf"] = dbuf
+              new_aux[f"_{pfx}_off"] = doff
+              new_aux[f"_{pfx}_ld"] = dld
+              if f"_{pfx}_t" in new_aux:
+                new_aux[f"_{pfx}_t"] = Const(dt, I)
+              if is_fwd_kv and f"_{pfx}_ta" in new_aux:
+                new_aux[f"_{pfx}_ta"] = Const(dt, I)
+              if is_fwd_kv and f"_{pfx}_tb" in new_aux:
+                new_aux[f"_{pfx}_tb"] = Const(dt, I)
+              for bi, bs in enumerate(dbs):
+                new_aux[f"_{pfx}_bs_{bi}"] = bs
+        if any(isinstance(x, Var) and x.uid == old_buf.uid for e in new_aux.values() for x in ir.walk_expr(e)):
+          failed[0] = True
+        new_mt = replace(new_mt, stages=mt_stages, aux_exprs=new_aux)
       out.append(replace(s, body=new_body, stages=new_stages, monoidal_tile=new_mt))
     else:
       if _stmt_reads_any_buf(s, {old_buf.uid}) or any(
