@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.12
+
+- **General direct-fold loop interchange & row-partitioned parallel CPU column reductions (#504):**
+  - Extended `should_interchange` in `parakeet/transforms/tiling.py` to scan `Fold.value` expressions directly (not only statement-level loads) and allow broadcast reduction-axis loads for 1-D maps over `>= 2`-D reductions without interfering with 2-D/3-D GEMM recognition.
+  - Added general row-partitioned parallel accumulation for arbitrary associative and commutative user-defined folds (seeded and unseeded, identity or non-identity `init`, inferred via `analyze_fold_monoid` rather than hardcoded op allowlists) so wide multi-column reductions use all CPU cores in row-major order.
+- **Refreshed `v1.53.12` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.12` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.952 ms`** (**1.35× faster than `torch.compile SDPA TF32`** `2.638 ms`, matching `JAX jit TF32` `1.948 ms` at `4.167 s` first call), A100 `nanoGPT` medium TF32 **`6.140 ms`** (`4.006 s` first call), A100 `nanoGPT` large TF32 **`20.849 ms`** (`NumPy functional`, `4.886–5.753 s` first call vs `torch.compile` `8.917 s` / `JAX` `7.384 s`), A100 `nanoGPT` large FP32 **`51.405 ms`** (faster than PyTorch eager `52.662 ms`), CPU32 `1-NN` (`par.*`) **`387.3 ms`** (4.38× faster than Faiss `1,694.6 ms`), and CPU32 `Sinkhorn` **`953.2 ms`**.
+
 ## 1.53.11
 
 - **General CPU tiled `MonoidalTilePlan` forward/backward lowering with mask-tile pruning & compiled SIMD micro-GEMM (#506, #510):**
