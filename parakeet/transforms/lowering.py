@@ -110,6 +110,7 @@ class Loops:
     monoidal_tile=None,
     warp_reduce=None,
     column_reduce=None,
+    block_resident=None,
     single_thread_blas: bool = False,
   ):
     """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
@@ -139,6 +140,7 @@ class Loops:
         monoidal_tile=monoidal_tile,
         warp_reduce=warp_reduce,
         column_reduce=column_reduce,
+        block_resident=block_resident,
         single_thread_blas=single_thread_blas,
       )
     )
@@ -333,6 +335,7 @@ def lower_map(lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = Fal
     total,
     lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
     loc=s.loc, work=est, heavy=heavy, warp_reduce=s.warp_reduce, column_reduce=s.column_reduce,
+    block_resident=s.block_resident,
   )  # fmt: skip
 
 
@@ -4993,6 +4996,7 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
           and nxt.monoidal_tile is None
           and nxt.warp_reduce is None
           and nxt.column_reduce is None
+          and nxt.block_resident is None
         ):
           hdr_uses = sum(
             1

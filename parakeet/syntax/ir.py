@@ -377,6 +377,7 @@ class ParLoop(Stmt):
   monoidal_tile: MonoidalTilePlan | None = None  # optional GPU SRAM-tiled rescaled-monoid plan (Laws 1, 2, 5)
   warp_reduce: WarpRowReducePlan | None = None  # optional CUDA 1-warp-per-row coalesced reduction plan
   column_reduce: ColumnReducePlan | None = None
+  block_resident: BlockResidentPlan | None = None  # optional GPU 1-CTA-per-lane SMEM-resident cooperative plan
   single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
 
 
@@ -458,6 +459,7 @@ class IndexMap(Stmt):
   warp_reduce: WarpRowReducePlan | None = None
   schedule: OpSchedule | None = None
   column_reduce: ColumnReducePlan | None = None
+  block_resident: BlockResidentPlan | None = None
   schedule_hint: object | None = None
 
 
@@ -774,6 +776,25 @@ class ColumnReducePlan:
   reduce: IndexReduce
   after: list[Stmt]
   partitions: int = 1
+
+
+@dataclass(eq=False)
+class BlockResidentPlan:
+  """GPU 1-CTA-per-lane cooperative block-resident execution plan.
+
+  Promotes per-lane ``Alloc`` buffers (<= ``smem_budget`` bytes) into dynamic
+  CTA ``__shared__`` memory, executes inner unordered ``IndexMap`` loops
+  cooperatively across CTA threads (plus general rolling-row 2-D anti-diagonal
+  wavefronts), and keeps serial control flow coherent with ``__syncthreads()``.
+  """
+
+  n_lanes: Expr
+  lane_var: Var
+  allocs: tuple[tuple[Var, Expr, bool], ...]  # (buf_var, count_expr, zero) promoted to SMEM
+  body: list[Stmt]  # per-lane body statements excluding promoted Alloc/Release
+  threads: int = 32
+  smem_budget: int = 32768
+  wavefront_extra_bufs: tuple[tuple[ScalarType, Expr], ...] = ()  # extra rolling SMEM rows reserved
 
 
 @dataclass(eq=False)
