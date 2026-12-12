@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15316" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.16
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15315" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3502,6 +3513,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15316" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.16
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15315" class="md-nav__link">
@@ -5374,6 +5396,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15316">1.53.16<a class="headerlink" href="#15316" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Per-precision cuBLASLt preferences &amp; 16-candidate heuristic autotuning (#497):</strong></li>
+<li>Updated <code>parakeet/backends/cublas_lt.c</code> to select per-precision cuBLASLt algorithm preferences (<code>FP32</code>, <code>TF32</code>, <code>FP16</code>, <code>BF16</code>, <code>FP64</code>) and empirically autotune across up to 16 cuBLASLt heuristic candidates per contraction shape instead of blindly taking candidate 0.</li>
+<li><strong>Refreshed <code>v1.53.16</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.16</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> medium TF32 <code>batched</code> hit <strong><code>6.42 ms</code></strong> (<strong>faster than both <code>torch.compile SDPA TF32</code></strong> <code>6.91 ms</code> and <strong><code>JAX jit TF32</code></strong> <code>7.65 ms</code> on the same A100 container), A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 hit <strong><code>2.37 ms</code></strong> (<strong>1.71× faster than <code>torch.compile SDPA TF32</code></strong> <code>4.06 ms</code>), A100 <code>nanoGPT</code> large <code>batched</code> TF32 narrowed to within <strong>10.5% of <code>JAX jit TF32</code></strong> (<code>21.63 ms</code> vs <code>19.58 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) hit <strong><code>357.6 ms</code></strong> (<strong>7.49× faster than Faiss</strong> <code>2,678.3 ms</code> and <strong>4.57× faster than Numba</strong> <code>1,633.4 ms</code>).</li>
+</ul>
 <h2 id="15315">1.53.15<a class="headerlink" href="#15315" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Branchless auto-vectorizable SIMD <code>float32</code> transcendentals (<code>exp</code>, <code>tanh</code>, <code>log</code>) (#505):</strong></li>
