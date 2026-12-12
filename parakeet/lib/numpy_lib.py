@@ -1708,7 +1708,7 @@ def array_equal(el, a1, a2, equal_nan=False):
 
   def _elem_eq(x, y):
     eq = el.apply_ufunc(UF["eq"], [x, y])
-    if eq_nan and (x.elt.is_float or x.elt.is_complex or y.elt.is_float or y.elt.is_complex):
+    if eq_nan and (x.elt.is_float or y.elt.is_float):
       both_nan = el.apply_ufunc(UF["logical_and"], [el.apply_ufunc(UF["isnan"], [x]), el.apply_ufunc(UF["isnan"], [y])])
       eq = el.apply_ufunc(UF["logical_or"], [eq, both_nan])
     return eq

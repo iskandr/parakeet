@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.19
+
+- **pandas, xarray, and nested RaggedArray compatibility fixes (#473, fixes #404, #405, #406, #407):**
+  - Fixed pandas `idxmin`/`idxmax` label return semantics and float reduction/`cumsum` `skipna` handling (`parakeet/pandas.py`, `#404`, `#405`).
+  - Fixed xarray `NaN` coordinate alignment (`parakeet/xarray.py`, `#406`).
+  - Fixed Awkward/Arrow nested ragged boolean selection (`parakeet/arrow.py`, `#407`).
+- **Refreshed `v1.53.19` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.19` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.71 ms`** (**1.54× faster than `torch.compile SDPA TF32`** `2.64 ms` and **1.23× faster than `JAX jit TF32`** `2.10 ms`), A100 `nanoGPT` large `batched` TF32 **`20.75 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`29.60 ms`** (**1.70× faster than `torch.compile`** `50.42 ms`, faster than `JAX jit` `29.82 ms`), and CPU32 `1-NN` (`par.*`) **`442.2 ms`** (**4.12× faster than Numba** `1,823.9 ms` and **3.24× faster than Faiss** `1,433.6 ms`).
+
 ## 1.53.18
 
 - **SciPy and NumPy compatibility fixes (#472, fixes #409, #410, #411, #412, #413, #414, #415, #416):**
