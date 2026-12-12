@@ -9,11 +9,12 @@ import numpy as np
 from . import nn as _nn
 from .backends.device import DeviceArray
 from .dlpack import CudaDLPackBuffer
-from .errors import UnsupportedError
+from .errors import StaticValueError, UnsupportedError
 from .lib.adverbs import custom_vjp as _custom_vjp
 from .lib.adverbs import map as _map
 from .lib.adverbs import scatter_add as _scatter_add
 from .lib.adverbs import stop_gradient
+from .lib.core import register as _register
 from .scipy import erf as _erf
 
 API_BASELINE = {"library": "PyTorch 2", "semantics": "dense CPU and CUDA tensors, explicit functional operations"}
@@ -397,6 +398,96 @@ def _torch_minimum_bwd(res, g):
 _torch_minimum_arr.defvjp(_torch_minimum_fwd, _torch_minimum_bwd)
 
 
+def _torch_view(arr, shape):
+  a = np.asarray(arr)
+  target = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
+  if a.shape == target:
+    return a
+  v = a.view()
+  try:
+    v.shape = target
+  except AttributeError as err:
+    raise RuntimeError(
+      "view size is not compatible with input tensor's size and stride "
+      "(at least one dimension spans across two contiguous subspaces). Use .reshape(...) instead."
+    ) from err
+  return v
+
+
+@_register(_torch_view, name="torch.Tensor.view")
+def _torch_view_staged(el, arr, shape):
+  from .lib import numpy_lib
+
+  a = numpy_lib._arr(el, arr, "view")
+  dims = el.shape_tuple(shape, "new shape")
+  return el.reshape(a, dims, require_view=True)
+
+
+def _torch_squeeze(arr, dim=None):
+  a = np.asarray(arr)
+  if dim is None:
+    return np.squeeze(a)
+  dims = (dim,) if isinstance(dim, (int, np.integer)) else tuple(dim)
+  if a.ndim == 0:
+    for d in dims:
+      if int(d) not in (0, -1):
+        raise IndexError(f"Dimension out of range (expected to be in range of [-1, 0], but got {d})")
+    return a
+  drop = []
+  seen = set()
+  for d in dims:
+    k = int(d)
+    if k < 0:
+      k += a.ndim
+    if not 0 <= k < a.ndim:
+      raise IndexError(f"Dimension out of range (expected to be in range of [{-a.ndim}, {a.ndim - 1}], but got {d})")
+    if k in seen:
+      raise RuntimeError(f"dim {k} appears multiple times in the list of dims")
+    seen.add(k)
+    if a.shape[k] == 1:
+      drop.append(k)
+  return np.squeeze(a, axis=tuple(drop)) if drop else a
+
+
+@_register(_torch_squeeze, name="torch.Tensor.squeeze")
+def _torch_squeeze_staged(el, arr, dim=None):
+  from .lib import numpy_lib
+  from .syntax import ops
+  from .syntax.ir import Const
+  from .syntax.ops import I
+
+  a = numpy_lib._arr(el, arr, "squeeze")
+  if dim is None or (isinstance(dim, Const) and dim.value is None):
+    return numpy_lib.squeeze(el, a, None)
+  if a.rank == 0:
+    raw = dim if isinstance(dim, tuple) else (dim,)
+    for d in raw:
+      val = el.static_int(d, "dim")
+      if val not in (0, -1):
+        el.check(
+          ops.FALSE,
+          "IndexError",
+          f"Dimension out of range (expected to be in range of [-1, 0], but got {val})",
+        )
+    return a
+  axes = numpy_lib._axes(el, dim, a.rank) or []
+  drop: list[int] = []
+  for k in axes:
+    d = a.shape[k]
+    if isinstance(d, Const):
+      if d.value == 1:
+        drop.append(k)
+    elif not el.is_not_one(d):
+      raise el.error(
+        StaticValueError,
+        f"squeeze() cannot tell at compile time whether dimension {k} has length 1 "
+        "(the number of dimensions of the result must be known)",
+      )
+  if not drop:
+    return a
+  return numpy_lib.squeeze(el, a, tuple(Const(k, I) for k in drop))
+
+
 @dataclass(eq=False)
 class Tensor:
   __parakeet_record__ = True
@@ -532,16 +623,25 @@ class Tensor:
     return Tensor(np.ascontiguousarray(self.values))
 
   def view(self, *shape):
-    return self.reshape(*shape)
+    dims = shape[0] if len(shape) == 1 and isinstance(shape[0], (tuple, list)) else shape
+    return Tensor(_torch_view(self.values, dims))
 
   def squeeze(self, dim=None):
-    return Tensor(np.squeeze(self.values, axis=dim))
+    return Tensor(_torch_squeeze(self.values, dim))
 
   def flatten(self, start_dim=0, end_dim=-1):
     a = self.values
     nd = a.ndim
+    if nd == 0:
+      if start_dim not in (0, -1) or end_dim not in (0, -1):
+        raise IndexError("Dimension out of range")
+      return Tensor(a.reshape((1,)))
     s = start_dim if start_dim >= 0 else nd + start_dim
     e = end_dim if end_dim >= 0 else nd + end_dim
+    if s < 0 or s >= nd or e < 0 or e >= nd:
+      raise IndexError("Dimension out of range")
+    if s > e:
+      raise RuntimeError("flatten() has invalid args: start_dim cannot come after end_dim")
     mid = 1
     for i in range(s, e + 1):
       mid = mid * a.shape[i]
