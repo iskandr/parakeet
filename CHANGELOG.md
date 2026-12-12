@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.53.17
+
+- **Arrow/pandas/AnnData/SciPy silent data fixes, PyTorch `Conv1d` VJP, CPU `flash_monoid`, and `*list` unpacking (#445, fixes #401, #402, #403, #408, #417, #420):**
+  - Reject duplicate column names during Arrow struct/table import instead of silently discarding earlier columns (`#401`).
+  - Guard Arrow timestamp conversions against silent int64 nanosecond wrap-around (`#402`).
+  - Preserve row count (`_num_rows`) alongside `nullable_columns` on zero-column Arrow, pandas, and AnnData tables across `filter`, `take`, `select`, `drop`, `rename`, concatenation, and import (`#403`).
+  - Promote unsigned integer coordinates before subtraction in SciPy `cdist` so `uint8` Euclidean distances never wrap modulo 256 (`#408`).
+  - Fix VJP cotangent shape handling and parameter indexing for 0-d outputs and compiled `Conv1d` pullbacks (`#417`), and preserve CPU `flash_monoid` `monoidal_tile` metadata (`#420`).
+  - Generalized `Elaborator.unpack_star` in `parakeet/frontend/elab.py` to support star-unpacking compile-time `ListVal` across `@par.jit` calls and literals.
+- **Refreshed `v1.53.17` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.17` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.94 ms`** (**1.71× faster than `torch.compile SDPA TF32`** `3.32 ms`, faster than `JAX jit TF32` `1.97 ms`), A100 `nanoGPT` large `batched` TF32 **`21.74 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`43.13 ms`** (**2.32× faster than `torch.compile`** `99.92 ms`), and CPU32 `1-NN` (`par.*`) **`346.1 ms`** (**4.49× faster than Numba** `1,552.5 ms`).
+
 ## 1.53.16
 
 - **Per-precision cuBLASLt preferences & 16-candidate heuristic autotuning (#497):**
