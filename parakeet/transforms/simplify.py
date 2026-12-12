@@ -686,12 +686,12 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
         s.initial = tuple(new_init)
       new_vals = []
       c4 = False
-      for e in s.values:
+      for e in s.next_vals:
         ne, c = _rewrite_zero_loads_expr(e, repl)
         new_vals.append(ne)
         c4 |= c
       if c4:
-        s.values = tuple(new_vals)
+        s.next_vals = tuple(new_vals)
       c5 = False
       if s.band is not None:
         s.band, c5 = _rewrite_zero_loads_expr(s.band, repl)
