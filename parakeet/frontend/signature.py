@@ -454,19 +454,19 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
     )
   if getattr(t, "__parakeet_device_array__", False):
-    host = value._host
-    info = _DTYPE_TO_ELT.get(host.dtype)
-    elt = info[0] if info is not None else _lookup_dtype_elt(host.dtype)
+    dt = value.dtype
+    info = _DTYPE_TO_ELT.get(dt)
+    elt = info[0] if info is not None else _lookup_dtype_elt(dt)
     if elt is None:
       return classify(value.numpy(), leaves, fixups)
     leaves.append(value)
-    shape = host.shape
+    shape = value.shape
     ndim = len(shape)
     return (
       "a",
       elt,
       ndim,
-      _C_LAYOUTS[ndim] if (ndim < 16 and host.flags.c_contiguous) else classify_layout(host),
+      _C_LAYOUTS[ndim] if (ndim < 16 and value._c_contig) else classify_layout(value._host),
       _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
     )
   if t is float:
