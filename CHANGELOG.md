@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.16
+
+- **Per-precision cuBLASLt preferences & 16-candidate heuristic autotuning (#497):**
+  - Updated `parakeet/backends/cublas_lt.c` to select per-precision cuBLASLt algorithm preferences (`FP32`, `TF32`, `FP16`, `BF16`, `FP64`) and empirically autotune across up to 16 cuBLASLt heuristic candidates per contraction shape instead of blindly taking candidate 0.
+- **Refreshed `v1.53.16` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.16` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium TF32 `batched` hit **`6.42 ms`** (**faster than both `torch.compile SDPA TF32`** `6.91 ms` and **`JAX jit TF32`** `7.65 ms` on the same A100 container), A100 `nanoGPT` small `par.nn.Module` TF32 hit **`2.37 ms`** (**1.71× faster than `torch.compile SDPA TF32`** `4.06 ms`), A100 `nanoGPT` large `batched` TF32 narrowed to within **10.5% of `JAX jit TF32`** (`21.63 ms` vs `19.58 ms`), and CPU32 `1-NN` (`par.*`) hit **`357.6 ms`** (**7.49× faster than Faiss** `2,678.3 ms` and **4.57× faster than Numba** `1,633.4 ms`).
+
 ## 1.53.15
 
 - **Branchless auto-vectorizable SIMD `float32` transcendentals (`exp`, `tanh`, `log`) (#505):**
