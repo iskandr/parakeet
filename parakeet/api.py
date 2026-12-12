@@ -550,17 +550,37 @@ class Specialization:
       fast_dec = self._compile_fast_decode()
       self._fast_decode_fn = fast_dec
       self._fast_decode_compiled = True
+    finish_fn = mod.finish
+    finished = False
+    status = -1
     try:
       status = mod.entry(ia_c, fa_c, io, fo, eo)
       if status == 0 and keep_on_device and dev is not None and token is not None and token.pending is None:
-        # Promote GPU-resident outputs to DeviceArray BEFORE end_call flushes the device cache
+        # Promote GPU-resident outputs to DeviceArray BEFORE end_call flushes the device cache.
+        # When parakeet_finish exists, overlap array decoding behind GPU execution and run
+        # finish_fn right before reading deferred scalar results.
         if fast_dec is not None:
-          decoded = fast_dec(io, fo, arrays, dev, input_das)
+          if finish_fn is not None:
+
+            def _run_finish():
+              nonlocal finished
+              finished = True
+              finish_fn(ia_c, io, fo)
+
+            decoded = fast_dec(io, fo, arrays, dev, input_das, _run_finish)
+          else:
+            decoded = fast_dec(io, fo, arrays, dev, input_das, None)
         else:
+          if finish_fn is not None:
+            finished = True
+            finish_fn(ia_c, io, fo)
           decoded = self._decode(
             self.result_spec, iter(mod.results_plan), io, fo, arrays, promote_dev=dev, input_das=input_das
           )
     finally:
+      if status == 0 and finish_fn is not None and not finished:
+        finished = True
+        finish_fn(ia_c, io, fo)
       pending = backend.end_call(token)
     if pending is not None:
       raise pending
@@ -569,7 +589,7 @@ class Specialization:
     if decoded is not None:
       return decoded
     if fast_dec is not None:
-      return fast_dec(io, fo, arrays, None, None)
+      return fast_dec(io, fo, arrays, None, None, None)
     results = iter(mod.results_plan)
     return self._decode(self.result_spec, results, io, fo, arrays)
 
@@ -598,31 +618,32 @@ class Specialization:
       "_tup_new": tuple.__new__,
       "_SN": pytypes.SimpleNamespace,
     }
-    lines: list[str] = ["def _fast_decode(io, fo, arrays, promote_dev, input_das):"]
+    pre_lines: list[str] = []
+    post_lines: list[str] = []
     counter = [0]
 
     def fresh(prefix: str) -> str:
       counter[0] += 1
       return f"{prefix}{counter[0]}"
 
-    def emit(spec) -> str | None:
+    def emit(spec) -> tuple[str, bool] | None:
       tag = spec[0]
       if tag == "s":
         _, t, pos = next(results_iter)
         v = fresh("s")
         if t.weak:
           if t.kind == "b":
-            lines.append(f"  {v} = bool(io[{pos}])")
+            post_lines.append(f"  {v} = bool(io[{pos}])")
           elif t.kind == "f":
-            lines.append(f"  {v} = float(fo[{pos}])")
+            post_lines.append(f"  {v} = float(fo[{pos}])")
           else:
-            lines.append(f"  {v} = int(io[{pos}])")
+            post_lines.append(f"  {v} = int(io[{pos}])")
         else:
           tn = fresh("_t")
           ns[tn] = t
           arr_s = "fo" if t.kind == "f" else "io"
-          lines.append(f"  {v} = _scalar({tn}, {arr_s}[{pos}])")
-        return v
+          post_lines.append(f"  {v} = _scalar({tn}, {arr_s}[{pos}])")
+        return v, True
       if tag == "a":
         _, elt, rank, pos = next(results_iter)
         v = fresh("a")
@@ -639,29 +660,33 @@ class Specialization:
         else:
           sh_s = f"({', '.join(f'io[{pos + 4 + i}]' for i in range(rank))})"
           st_s = f"({', '.join(f'io[{pos + 4 + rank + i}] * {isz}' for i in range(rank))})"
-        lines.append(
+        pre_lines.append(
           f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref)"
         )
-        return v
+        return v, False
       if tag == "n":
-        return "None"
+        return "None", False
       if tag == "static":
         vn = fresh("_st")
         ns[vn] = spec[1]
-        return vn
+        return vn, False
       if tag == "t":
         items: list[str] = []
+        uses_sc = False
         for sub in spec[1:]:
-          item = emit(sub)
-          if item is None:
+          res = emit(sub)
+          if res is None:
             return None
+          item, sc = res
           items.append(item)
+          uses_sc = uses_sc or sc
         v = fresh("t")
+        tgt = post_lines if uses_sc else pre_lines
         if len(items) == 1:
-          lines.append(f"  {v} = ({items[0]},)")
+          tgt.append(f"  {v} = ({items[0]},)")
         else:
-          lines.append(f"  {v} = ({', '.join(items)})")
-        return v
+          tgt.append(f"  {v} = ({', '.join(items)})")
+        return v, uses_sc
       if tag == "rec":
         rec = spec[1]
         if type(rec) is not Record:
@@ -670,45 +695,59 @@ class Specialization:
         if sub[0] != "t" or len(sub) - 1 != len(rec.names):
           return None
         vals: list[str] = []
+        uses_sc = False
         for s in sub[1:]:
-          val = emit(s)
-          if val is None:
+          res = emit(s)
+          if res is None:
             return None
+          val, sc = res
           vals.append(val)
+          uses_sc = uses_sc or sc
         v = fresh("r")
+        tgt = post_lines if uses_sc else pre_lines
         cls = rec.cls
         unwrap = getattr(cls, "__parakeet_result__", None)
         if cls is dict:
           pairs = ", ".join(f"{name!r}: {val}" for name, val in zip(rec.names, vals, strict=True))
-          lines.append(f"  {v} = {{{pairs}}}")
+          tgt.append(f"  {v} = {{{pairs}}}")
         elif cls is pytypes.SimpleNamespace:
           if all(name.isidentifier() and not keyword.iskeyword(name) for name in rec.names):
             pairs = ", ".join(f"{name}={val}" for name, val in zip(rec.names, vals, strict=True))
-            lines.append(f"  {v} = _SN({pairs})")
+            tgt.append(f"  {v} = _SN({pairs})")
           else:
             pairs = ", ".join(f"{name!r}: {val}" for name, val in zip(rec.names, vals, strict=True))
-            lines.append(f"  {v} = _SN(**{{{pairs}}})")
+            tgt.append(f"  {v} = _SN(**{{{pairs}}})")
         elif issubclass(cls, tuple):
           cn = fresh("_c")
           ns[cn] = cls
           tup_s = f"({vals[0]},)" if len(vals) == 1 else f"({', '.join(vals)})"
-          lines.append(f"  {v} = _tup_new({cn}, {tup_s})")
+          tgt.append(f"  {v} = _tup_new({cn}, {tup_s})")
         else:
           cn = fresh("_c")
           ns[cn] = cls
-          lines.append(f"  {v} = _obj_new({cn})")
+          tgt.append(f"  {v} = _obj_new({cn})")
           for name, val in zip(rec.names, vals, strict=True):
-            lines.append(f"  _obj_setattr({v}, {name!r}, {val})")
+            tgt.append(f"  _obj_setattr({v}, {name!r}, {val})")
         if unwrap is not None:
           un = fresh("_u")
           ns[un] = unwrap
-          lines.append(f"  {v} = {un}({v})")
-        return v
+          tgt.append(f"  {v} = {un}({v})")
+        return v, uses_sc
       return None
 
-    root = emit(self.result_spec)
-    if root is None:
+    root_res = emit(self.result_spec)
+    if root_res is None:
       return None
+    root, _ = root_res
+    lines: list[str] = ["def _fast_decode(io, fo, arrays, promote_dev, input_das, _finish=None):"]
+    lines.extend(pre_lines)
+    if post_lines:
+      lines.append("  if _finish is not None:")
+      lines.append("    _finish()")
+      lines.extend(post_lines)
+    else:
+      lines.append("  if _finish is not None:")
+      lines.append("    _finish()")
     lines.append(f"  return {root}")
     exec("\n".join(lines), ns)  # noqa: S102
     return ns["_fast_decode"]

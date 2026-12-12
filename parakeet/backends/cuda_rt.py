@@ -3086,8 +3086,15 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     return fb ? fb(kernel, ctx, total, nchunks) : 1;
   }
 
-  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host */
+  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host, -7 submit pending graph */
   if (kernel < 0) {
+    if (kernel == -7) {
+      if (!rt->graph_submitted_end) {
+        parakeet_cu_submit_pending_graph(rt);
+        rt->graph_submitted_end = 1;
+      }
+      return 0;
+    }
     if (kernel == -2) {
       uint64_t addr = (uint64_t)(uintptr_t)ctx;
       if (addr >= PARAKEET_SYNTH_BASE && rt->arena_plan && rt->arena_plan->state == 0) {

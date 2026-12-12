@@ -1258,6 +1258,9 @@ PARAKEET_OUTLINE void parakeet_dev_flush(parakeet_call* rt) {
 PARAKEET_OUTLINE void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b) {
   if (b && b->refcount == 1 && !(b->flags & PARAKEET_EXTERNAL) && rt->device) ((parakeet_device_fn)rt->device)(-2, b->data, 0, 0);
 }
+PARAKEET_OUTLINE void parakeet_dev_submit(parakeet_call* rt) {
+  if (rt->device) ((parakeet_device_fn)rt->device)(-7, NULL, 0, 0);
+}
 PARAKEET_OUTLINE void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write) {
   if (b && b->data && b->nbytes > 0 && rt->device) {
     if (((parakeet_device_fn)rt->device)(write ? -4 : -3, b->data, b->nbytes, 0) != 0) {
