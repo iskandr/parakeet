@@ -4477,7 +4477,121 @@ def _row_major_batch_strides(shape: tuple[Expr, ...]) -> tuple[Expr, ...]:
   return tuple(strides)
 
 
-def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn) -> None:
+def _try_match_gemm_row_pipeline_fusion(
+  spec: _GemmSpec,
+  s: ir.Stmt,
+  block: list,
+  idx: int,
+  blas_ctx: _BlasCtx,
+) -> tuple[ir.IndexMap, tuple[Expr, ...], list, int, bool] | None:
+  """If a CPU BLAS GEMM with epilogue ``spec`` is immediately followed (modulo
+  hoistable pure scalar/Alloc/Comment stmts) by a row-pipeline ``IndexMap(S)``
+  consuming its output strictly row-locally along ``K``, fuse the epilogue as a
+  leading row-slice ``IndexMap(K)`` inside the row pipeline to keep each row in L1."""
+  if spec.pure_out is not None or not spec.parallel:
+    return None
+  if any(
+    isinstance(st, (ir.IndexMap, ir.IndexReduce, ir.Check, ir.ForRange, ir.While))
+    for st in ir.walk_stmts([*spec.before, *spec.after])
+  ):
+    return None
+  top_stores = [st for st in spec.after if isinstance(st, Store)]
+  all_stores = [st for st in ir.walk_stmts(spec.after) if isinstance(st, Store)]
+  if len(top_stores) != 1 or len(all_stores) != 1:
+    return None
+  st = top_stores[0]
+  if st.atomic is not None:
+    return None
+  facts = blas_ctx.facts
+  binfo = blas_ctx.binfo
+  ep_facts = facts.fork()
+  for sub_st in (*spec.before, *spec.after):
+    ep_facts.record_stmt(sub_st)
+  if not ep_facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape)):
+    return None
+  ep_out_buf = st.buf
+
+  from .analysis import buffer_accesses
+  from .fusion import (
+    _all_inner_loads_match,
+    _cpu_row_pipeline_locality_ok,
+    _match_row_pipeline,
+    count_reads_in,
+    pure,
+    uses,
+  )
+
+  s_reads, s_writes = buffer_accesses([s])
+  s_defs = set(defined([s]))
+  hoist: list = []
+  step_facts = facts.fork()
+  j = idx + 1
+  while j < len(block):
+    t = block[j]
+    if isinstance(t, ir.Comment):
+      hoist.append(t)
+    elif isinstance(t, Alloc) and not uses([t], s_defs | s_writes):
+      hoist.append(t)
+    elif (
+      isinstance(t, Assign)
+      and not isinstance(t.var.type, BufType)
+      and pure(t.value)
+      and not uses([t], s_defs | s_writes)
+    ):
+      step_facts.record_stmt(t)
+      hoist.append(t)
+    elif (
+      isinstance(t, ir.Check)
+      and (s_writes <= binfo.local_allocs)
+      and not uses([t], s_defs | s_writes)
+      and not any(isinstance(x, (Load, RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+    ):
+      step_facts.record_stmt(t)
+      hoist.append(t)
+    else:
+      break
+    j += 1
+  if j >= len(block):
+    return None
+  nxt = block[j]
+  if not isinstance(nxt, ir.IndexMap) or nxt.ordered or not nxt.parallel or nxt.scope.owned:
+    return None
+  if any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body)):
+    return None
+  rp = _match_row_pipeline(nxt, step_facts, allow_leading_map=True)
+  if rp is None:
+    return None
+  k_shape, _ = rp
+  if not _cpu_row_pipeline_locality_ok(nxt.shape, k_shape):
+    return None
+  if count_reads_in([nxt], ep_out_buf) <= 0:
+    return None
+  nxt_r, nxt_w = buffer_accesses(nxt.body)
+  if ep_out_buf.uid in nxt_w:
+    return None
+  if binfo.may_alias(s_reads | {ep_out_buf.uid}, nxt_w) or binfo.may_alias(s_writes - {ep_out_buf.uid}, nxt_r):
+    return None
+  k_rank = len(k_shape)
+  exact_outer = (
+    len(spec.out_shape) == len(nxt.shape) + k_rank
+    and step_facts.same_shape(spec.out_shape[: len(nxt.shape)], nxt.shape)
+    and step_facts.same_shape(spec.out_shape[len(nxt.shape) :], k_shape)
+  )
+  flat_outer = (
+    not exact_outer
+    and len(spec.out_shape) == 1 + k_rank
+    and step_facts.same_expr(spec.out_shape[0], iprod(nxt.shape))
+    and step_facts.same_shape(spec.out_shape[1:], k_shape)
+  )
+  if not (exact_outer or flat_outer):
+    return None
+  nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+  if not _all_inner_loads_match(nxt_body, nxt.index, nxt.shape, k_shape, ep_out_buf, step_facts):
+    return None
+  return nxt, k_shape, hoist, j + 1, exact_outer
+
+
+def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn, fused_rp=None) -> None:
   """Emit CPU BLAS ``RtCall("gemm", ...)`` (plus optional vectorized epilogue and
   optional runtime stride guard with loop fallback)."""
   dbl = Const(1 if spec.elt.name == "float64" else 0, I)
@@ -4631,6 +4745,9 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
     }
     has_checks = any(isinstance(st, ir.Check) for st in ir.walk_stmts([*spec.before, *spec.after]))
     inplace_buf: Var | None = None
+    ep_facts = facts.fork()
+    for sub_st in (*spec.before, *spec.after):
+      ep_facts.record_stmt(sub_st)
     if len(top_stores) == 1 and len(all_stores) == 1:
       st = top_stores[0]
       if (
@@ -4639,7 +4756,7 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
         and st.buf.uid not in ep_reads
         and not binfo.may_alias({st.buf.uid}, ep_reads | {spec.a_buf.uid, spec.b_buf.uid})
         and (st.buf.uid in binfo.local_allocs or not has_checks)
-        and facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape))
+        and ep_facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape))
       ):
         inplace_buf = st.buf
 
@@ -4654,35 +4771,90 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
 
     emit_gemm_calls(sub, gemm_buf, ZERO, _row_major_batch_strides(spec.out_shape))
 
-    # Parallel vectorized epilogue map over out_shape
-    ep_index = tuple(Var(v.name, I) for v in spec.out_index)
-    ep_scope = Scope("map", sub.owner)
-    ep_fold = Var("gemm_val", spec.elt)
-    subst: dict[int, Expr] = {old.uid: new for old, new in zip(spec.out_index, ep_index, strict=True)}
-    subst[spec.fold_result.uid] = ep_fold
-    cl = Cloner(subst, ep_scope)
-    before_defs = defined(spec.before)
-    after_uses = {
-      x.uid
-      for st in ir.walk_stmts(spec.after)
-      for e in ir.stmt_exprs(st)
-      for x in ir.walk_expr(e)
-      if isinstance(x, Var)
-    }
-    ep_body: list = []
-    if before_defs.keys() & after_uses:
-      for v in before_defs.values():
+    if fused_rp is None:
+      # Parallel vectorized epilogue map over out_shape
+      ep_index = tuple(Var(v.name, I) for v in spec.out_index)
+      ep_scope = Scope("map", sub.owner)
+      ep_fold = Var("gemm_val", spec.elt)
+      subst: dict[int, Expr] = {old.uid: new for old, new in zip(spec.out_index, ep_index, strict=True)}
+      subst[spec.fold_result.uid] = ep_fold
+      cl = Cloner(subst, ep_scope)
+      before_defs = defined(spec.before)
+      after_uses = {
+        x.uid
+        for st in ir.walk_stmts(spec.after)
+        for e in ir.stmt_exprs(st)
+        for x in ir.walk_expr(e)
+        if isinstance(x, Var)
+      }
+      ep_body: list = []
+      if before_defs.keys() & after_uses:
+        for v in before_defs.values():
+          cl.var(v)
+        ep_body.extend(cl.stmt(st) for st in spec.before)
+      ep_body.append(Assign(ep_fold, Load(gemm_buf, row_major_index(ep_index, spec.out_shape))))
+      for v in defined(spec.after).values():
         cl.var(v)
-      ep_body.extend(cl.stmt(st) for st in spec.before)
-    ep_body.append(Assign(ep_fold, Load(gemm_buf, row_major_index(ep_index, spec.out_shape))))
-    for v in defined(spec.after).values():
-      cl.var(v)
-    ep_body.extend(cl.stmt(st) for st in spec.after)
-    ep_body.append(ir.ReleaseScope(ep_scope))
-    ep_map = ir.IndexMap(
-      spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc
-    )
-    lower_map(sub, ep_map)
+      ep_body.extend(cl.stmt(st) for st in spec.after)
+      ep_body.append(ir.ReleaseScope(ep_scope))
+      ep_map = ir.IndexMap(
+        spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc
+      )
+      lower_map(sub, ep_map)
+    else:
+      # Fuse GEMM epilogue as a leading row-slice IndexMap(k_shape) inside the downstream row pipeline
+      nxt_rp, k_shape, exact_outer, lower_rp_fn = fused_rp
+      k_rank = len(k_shape)
+      fused_scope = Scope("map", sub.owner)
+      nxt_index = tuple(Var(v.name, v.type) for v in nxt_rp.index)
+      nxt_raw = [t for t in nxt_rp.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt_rp.scope)]
+      cl_nxt = Cloner({old.uid: new for old, new in zip(nxt_rp.index, nxt_index, strict=True)}, fused_scope)
+      for v in defined(nxt_raw).values():
+        cl_nxt.var(v)
+      nxt_cloned = [cl_nxt.stmt(t) for t in nxt_raw]
+
+      ep_k_vars = tuple(Var(v.name, I) for v in spec.out_index[-k_rank:])
+      ep_scope = Scope("loop", fused_scope)
+      ep_fold = Var("gemm_val", spec.elt)
+      if exact_outer:
+        subst = {old.uid: new for old, new in zip(spec.out_index[: len(nxt_rp.shape)], nxt_index, strict=True)}
+      else:
+        subst = {spec.out_index[0].uid: row_major_index(nxt_index, nxt_rp.shape)}
+      for old, new in zip(spec.out_index[-k_rank:], ep_k_vars, strict=True):
+        subst[old.uid] = new
+      subst[spec.fold_result.uid] = ep_fold
+      cl_ep = Cloner(subst, ep_scope)
+      before_defs = defined(spec.before)
+      after_uses = {
+        x.uid
+        for st in ir.walk_stmts(spec.after)
+        for e in ir.stmt_exprs(st)
+        for x in ir.walk_expr(e)
+        if isinstance(x, Var)
+      }
+      ep_body = []
+      if before_defs.keys() & after_uses:
+        for v in before_defs.values():
+          cl_ep.var(v)
+        ep_body.extend(cl_ep.stmt(st) for st in spec.before)
+      ep_body.append(
+        Assign(ep_fold, Load(gemm_buf, row_major_index((*nxt_index, *ep_k_vars), (*nxt_rp.shape, *k_shape))))
+      )
+      for v in defined(spec.after).values():
+        cl_ep.var(v)
+      ep_body.extend(cl_ep.stmt(st) for st in spec.after)
+      ep_body.append(ir.ReleaseScope(ep_scope))
+      ep_inner = ir.IndexMap(k_shape, ep_k_vars, ep_body, ep_scope, ordered=False, parallel=False, loc=spec.loc)
+      fused_map = ir.IndexMap(
+        nxt_rp.shape,
+        nxt_index,
+        [ep_inner, *nxt_cloned, ir.ReleaseScope(fused_scope)],
+        fused_scope,
+        ordered=False,
+        parallel=nxt_rp.parallel,
+        loc=nxt_rp.loc,
+      )
+      lower_rp_fn(sub, fused_map)
 
     if need_temp:
       sub.emit(ir.Release(gemm_buf))
@@ -4693,7 +4865,10 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
     then_blk: list = []
     else_blk: list = []
     emit_blas_path(lp.sub(then_blk, lp.owner))
-    fallback_fn(lp.sub(else_blk, lp.owner))
+    else_lp = lp.sub(else_blk, lp.owner)
+    fallback_fn(else_lp)
+    if fused_rp is not None:
+      fused_rp[3](else_lp, fused_rp[0])
     lp.emit(If(spec.guard, then_blk, else_blk))
 
 
@@ -4717,7 +4892,17 @@ def lower_block(
   out: list = []
   blas_active = blas_ctx is not None and blas_ctx.enabled and not blas_ctx.in_parallel
   par_ctx = blas_ctx.parallel_child() if blas_ctx is not None else None
-  for s in block:
+
+  def _lower_rp_map(sub_lp: Loops, rp_map: ir.IndexMap) -> None:
+    rp_map.body[:] = lower_block(
+      rp_map.body, defs, rp_map.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(rp_map) else blas_ctx
+    )
+    lower_map(sub_lp, rp_map, target=target, in_seq_loop=in_seq_loop)
+
+  idx = 0
+  while idx < len(block):
+    s = block[idx]
+    idx += 1
     final = scalar_results.get(id(s)) if scalar_results else None
     if final is not None and isinstance(s, Assign):
       final.body.append(s)
@@ -4732,11 +4917,22 @@ def lower_block(
         unwrapped = _unwrap_cache_tile_map(s)
         spec = _match_gemm_index_map(unwrapped, blas_ctx) if unwrapped is not None else None
         if spec is not None:
+          fused_match = _try_match_gemm_row_pipeline_fusion(spec, s, block, idx - 1, blas_ctx)
+          fused_rp = None
+          if fused_match is not None:
+            nxt_rp, k_shape, hoist, next_idx, exact_outer = fused_match
+            for hs in hoist:
+              if isinstance(hs, Assign):
+                defs[hs.var.uid] = hs.value
+              out.append(hs)
+            idx = next_idx
+            fused_rp = (nxt_rp, k_shape, exact_outer, _lower_rp_map)
           _emit_cpu_blas_gemm(
             Loops(out, defs, owner),
             spec,
             blas_ctx,
             lambda fb_lp, tile_s=s: lower_tile(fb_lp, tile_s, defs, owner, target),
+            fused_rp=fused_rp,
           )
           continue
       lower_tile(Loops(out, defs, owner), s, defs, owner, target)
@@ -4760,6 +4956,16 @@ def lower_block(
       if blas_active and blas_ctx is not None:
         spec = _match_gemm_index_map(s, blas_ctx)
         if spec is not None:
+          fused_match = _try_match_gemm_row_pipeline_fusion(spec, s, block, idx - 1, blas_ctx)
+          fused_rp = None
+          if fused_match is not None:
+            nxt_rp, k_shape, hoist, next_idx, exact_outer = fused_match
+            for hs in hoist:
+              if isinstance(hs, Assign):
+                defs[hs.var.uid] = hs.value
+              out.append(hs)
+            idx = next_idx
+            fused_rp = (nxt_rp, k_shape, exact_outer, _lower_rp_map)
 
           def _fb_map(fb_lp, map_s=s):
             map_s.body[:] = lower_block(
@@ -4767,7 +4973,7 @@ def lower_block(
             )
             lower_map(fb_lp, map_s, target=target, in_seq_loop=in_seq_loop)
 
-          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map)
+          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map, fused_rp=fused_rp)
           continue
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx

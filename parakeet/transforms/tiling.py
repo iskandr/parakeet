@@ -1918,6 +1918,40 @@ def extract_warp_reduce_plan(s: IndexMap, m: Shape, target) -> ir.WarpRowReduceP
   return extract_warp_row_pipeline_plan(s, {}, target)
 
 
+def _has_2d_contraction_reuse(s: IndexMap, m: Shape) -> bool:
+  """True iff ``m.reduce`` has at least one ``Load`` depending on ``s.index[-2]`` without
+  ``s.index[-1]``, or ``s.index[-1]`` without ``s.index[-2]`` (classic 2-D matrix / pairwise
+  data reuse). Pure row reductions over a ``(B, T, C)`` tensor (e.g. LayerNorm / RMSNorm /
+  Softmax) access ``x[b, t, c]`` depending on both ``b`` and ``t``, so 32x32 CPU cache-tiling
+  adds overhead with zero spatial reuse."""
+  if len(s.index) < 2:
+    return False
+  i_uid = s.index[-2].uid
+  j_uid = s.index[-1].uid
+  local_deps: dict[int, set[int]] = {i_uid: {i_uid}, j_uid: {j_uid}}
+  for st in ir.walk_stmts(s.body):
+    if isinstance(st, ir.Assign):
+      deps: set[int] = set()
+      for x in ir.walk_expr(st.value):
+        if isinstance(x, Var):
+          deps |= local_deps.get(x.uid, set())
+      if deps:
+        local_deps[st.var.uid] = deps
+  for st in ir.walk_stmts([m.reduce]):
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load):
+          idx_deps: set[int] = set()
+          for u in ir.walk_expr(x.index):
+            if isinstance(u, Var):
+              idx_deps |= local_deps.get(u.uid, set())
+          has_i = i_uid in idx_deps
+          has_j = j_uid in idx_deps
+          if has_i != has_j:
+            return True
+  return False
+
+
 def tiled(
   s: IndexMap,
   m: Shape,
@@ -1949,6 +1983,10 @@ def tiled(
       if wp is not None:
         s.warp_reduce = wp
       return [s]
+  if (target is None or not target.is_gpu) and not _has_2d_contraction_reuse(s, m):
+    # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
+    # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
+    return [s]
   col_tile = tile_size(lp, length, itemsize, tile_bytes)
 
   # Outer cache tile: step leading batch axes 1-by-1, tile rows by ROW_TILE and columns by col_tile
