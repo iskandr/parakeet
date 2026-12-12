@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextlib
 import io
+import sys
 
 import numpy as np
+import pytest
 
 import parakeet as par
 from parakeet.backends.c import HostEmitter
@@ -61,6 +63,8 @@ def test_encoded_array_equality_elides_zero_alloc_and_short_circuit():
 
 
 def test_encoded_array_equality_cuda_sim(monkeypatch):
+  if sys.platform == "win32":
+    pytest.skip("CUDA simulator requires a POSIX C++ toolchain")
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   labels = ("blue", "silver", "ochre", "red")
   codes = np.random.default_rng(7).integers(-1, len(labels), size=256, dtype=np.int8)
