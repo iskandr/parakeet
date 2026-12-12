@@ -1481,9 +1481,11 @@ def filter_reduce(
 ):
   """Fuse an ``IndexFilter`` followed by an ``IndexReduce`` over its survivors
   into one guarded ``IndexReduce`` with no intermediate index array."""
-  from .lowering import identity
-
-  if len(r.shape) != 1 or r.where is not None or any(g.init is None for g in r.folds):
+  if len(r.shape) != 1 or r.where is not None:
+    return None
+  all_seeded = all(g.init is not None for g in r.folds)
+  all_unseeded = all(g.init is None for g in r.folds)
+  if not (all_seeded or all_unseeded):
     return None
   if resolved(r.shape[0], defs) is not f.count:
     return None
@@ -1503,15 +1505,15 @@ def filter_reduce(
     return None
   remaining_count_reads = readers.get(f.count.uid, 0) - dead_count_reads
   if remaining_count_reads > 1:  # someone else wants to know how many survived
+    if not all_seeded:
+      return None
     a, b = Var("acc", f.count.type), Var("x", f.count.type)
     folds.append(
       ir.Fold(
         f.count, Const(1, f.count.type), a, b, [], ir.Prim("add", (a, b), f.count.type), Const(0, f.count.type), "add"
       )
     )
-  parallel = f.parallel and all(
-    g.op is not None and not g.combine and identity(g.op, g.a.type) is not None for g in folds
-  )
+  parallel = f.parallel and r.parallel and all(_fold_is_associative(g) for g in folds)
   scope = rewriter.scope(r.scope)
   scope.owned.extend(f.scope.owned)
   return IndexReduce((f.n,), (f.index,), body, folds, scope, r.home, parallel, r.loc, list(f.body), f.keep)
