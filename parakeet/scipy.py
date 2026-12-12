@@ -155,6 +155,10 @@ def cdist(XA, XB, metric="euclidean"):
   (such as ``np.argmin`` or kernel sums) without allocating the full ``M × N``
   distance matrix.
   """
+  if XA.dtype.kind != "f":
+    XA = XA.astype(_np.float64)
+  if XB.dtype.kind != "f":
+    XB = XB.astype(_np.float64)
   if metric == "sqeuclidean":
     diff = XA[:, None, :] - XB[None, :, :]
     return _np.sum(diff * diff, axis=2)
