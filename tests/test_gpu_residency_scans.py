@@ -171,8 +171,9 @@ def test_gpu_residency_gbdt_and_scans_cuda():
     assert uploads == 0
     assert downloads == 2
 
-    # 2. Small (n=256) and large (n=3000) array-returning scan + last-element broadcast: 0 uploads, 0 downloads!
-    for n, expected_launches in ((256, 2), (3000, 4)):
+    # 2. Small (n=256) and large (n=3000) array-returning scan + last-element broadcast:
+    # single-pass chained scan + normalize map = 2 launches, 0 uploads, 0 downloads!
+    for n, expected_launches in ((256, 2), (3000, 2)):
       x = rng.uniform(0.5, 1.5, size=n).astype(np.float32)
       dx = pk.to_device(x, backend="cuda")
       _norm_cdf(dx)

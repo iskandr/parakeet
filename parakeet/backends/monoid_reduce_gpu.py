@@ -1228,6 +1228,409 @@ def generate_warp_reduce_metal_kernel(
   )
 
 
+# ---------------------------------------------------------------------------
+# Single-Pass Decoupled Look-Back (Chained) Scan CUDA Kernel
+# ---------------------------------------------------------------------------
+
+
+def generate_chained_scan_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+) -> KernelPlan | None:
+  """Emit a single-pass CTA-chained decoupled look-back CUDA scan kernel for an
+  arbitrary ``analyze_combiner_ir``-certified associative ``IndexScan`` (scalar
+  or coupled multi-field ``Fold``+``Carry``, commutative or non-commutative,
+  seeded or unseeded)."""
+  plan = loop.chained_scan
+  if plan is None:
+    return None
+  f = plan.fold
+  info = analyze_fold_monoid(f)
+  field_types: list[ScalarType] = [f.a.type.strong, *(cy.a.type.strong for cy in f.carries)]
+  nfields = len(field_types)
+  threads = plan.threads
+  tile_items = plan.tile_items
+  if threads <= 0 or threads > 256 or (threads & 31) != 0 or tile_items % threads != 0:
+    return None
+  ipt = tile_items // threads
+  num_warps = threads // 32
+  if num_warps < 1 or num_warps > 8:
+    return None
+  seeded = f.init is not None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+
+  cts = [em.ctype(t) for t in field_types]
+  zeros = [_c_zero_literal(em, t) for t in field_types]
+  status_d = f"{plan.status_buf.name}_d"
+  agg_ds = [f"{b.name}_d" for b in plan.agg_bufs]
+  pfx_ds = [f"{b.name}_d" for b in plan.prefix_bufs]
+  n_expr = em.expr(plan.n)
+
+  # Synthetic Var handles used with _emit_c_fold_combine so arbitrary user combine IR lowers identically.
+  acc_vars = [ir.Var(f"parakeet_cs_acc_{k}", t) for k, t in enumerate(field_types)]
+  rhs_vars = [ir.Var(f"parakeet_cs_rhs_{k}", t) for k, t in enumerate(field_types)]
+
+  def emit_combine(
+    lhs_names: list[str], rhs_names: list[str], dst_names: list[str], lines: list[str], pad: str
+  ) -> None:
+    for av, ln in zip(acc_vars, lhs_names, strict=True):
+      lines.append(f"{pad}{av.name} = {ln};")
+    for rv, rn in zip(rhs_vars, rhs_names, strict=True):
+      lines.append(f"{pad}{rv.name} = {rn};")
+    _emit_c_fold_combine(em, f, info, acc_vars, rhs_vars, lines, pad)
+    for dn, av in zip(dst_names, acc_vars, strict=True):
+      lines.append(f"{pad}{dn} = {av.name};")
+
+  lines: list[str] = [
+    prelude,
+    f'extern "C" __global__ PARAKEET_LAUNCH_BOUNDS({threads}, 2) void parakeet_kernel({", ".join(params)}) {{',
+    "  (void)parakeet_total; (void)parakeet_csize; (void)parakeet_flag; (void)parakeet_info;",
+    "  __shared__ int parakeet_sh_tile_id;",
+    f"  __shared__ int parakeet_sh_warp_valid[{num_warps}];",
+    "  __shared__ int parakeet_sh_has_blk_excl;",
+  ]
+  for k, ct in enumerate(cts):
+    lines.append(f"  __shared__ {ct} parakeet_sh_buf_{k}[{tile_items}];")
+    lines.append(f"  __shared__ {ct} parakeet_sh_warp_{k}[{num_warps}];")
+    lines.append(f"  __shared__ {ct} parakeet_sh_blk_excl_{k};")
+
+  lines.extend(
+    (
+      "  const int parakeet_tid = (int)threadIdx.x;",
+      "  const int parakeet_lane = parakeet_tid & 31;",
+      "  const int parakeet_warp = parakeet_tid >> 5;",
+      f"  const long long parakeet_n = (long long)({n_expr});",
+      f"  if (parakeet_tid == 0) parakeet_sh_tile_id = atomicAdd(&{status_d}[0], 1);",
+      "  __syncthreads();",
+      "  const int parakeet_tile_id = parakeet_sh_tile_id;",
+      f"  const long long parakeet_tile_base = (long long)parakeet_tile_id * {tile_items}LL;",
+      "  if (parakeet_tile_base >= parakeet_n) return;",
+    )
+  )
+  # Declare combine scratch vars once per thread
+  for av, rv, ct, z in zip(acc_vars, rhs_vars, cts, zeros, strict=True):
+    lines.append(f"  {ct} {av.name} = {z}; {ct} {rv.name} = {z};")
+
+  # Step 1: Coalesced load of input elements into shared memory
+  gidx_var = ir.Var("parakeet_gidx", plan.index.type)
+  cl_load = Cloner({plan.index.uid: gidx_var})
+  load_body = [t for t in cl_load.block(plan.body) if not isinstance(t, ir.ReleaseScope)]
+  val_exprs = [cl_load.expr(f.value), *(cl_load.expr(cy.value) for cy in f.carries)]
+  declared_outer = {v.uid for v in (*scalars, *bufs, gidx_var)}
+
+  lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {ipt}; ++parakeet_ki) {{")
+  lines.append(f"    const int parakeet_off = parakeet_ki * {threads} + parakeet_tid;")
+  lines.append(f"    const long long {gidx_var.name} = parakeet_tile_base + (long long)parakeet_off;")
+  lines.append(f"    if ({gidx_var.name} < parakeet_n) {{")
+  _emit_c_decl_locals_simple(em, load_body, declared_outer, lines, "      ")
+  em.block(load_body, lines, 3)
+  for k, (ve, ct) in enumerate(zip(val_exprs, cts, strict=True)):
+    lines.append(f"      parakeet_sh_buf_{k}[parakeet_off] = ({ct})({em.expr(ve)});")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  # Step 2: Thread-local sequential scan over IPT contiguous elements in registers
+  for k, ct in enumerate(cts):
+    lines.append(f"  {ct} parakeet_r_{k}[{ipt}];")
+  lines.extend(
+    (
+      f"  const int parakeet_t_base = parakeet_tid * {ipt};",
+      "  long long parakeet_rem = parakeet_n - (parakeet_tile_base + (long long)parakeet_t_base);",
+      f"  const int parakeet_t_cnt = (parakeet_rem <= 0LL) ? 0 : (parakeet_rem >= {ipt}LL ? {ipt} : (int)parakeet_rem);",
+      "  if (parakeet_t_cnt > 0) {",
+    )
+  )
+  for k in range(nfields):
+    lines.append(f"    parakeet_r_{k}[0] = parakeet_sh_buf_{k}[parakeet_t_base];")
+  lines.append("    for (int parakeet_m = 1; parakeet_m < parakeet_t_cnt; ++parakeet_m) {")
+  emit_combine(
+    [f"parakeet_r_{k}[parakeet_m - 1]" for k in range(nfields)],
+    [f"parakeet_sh_buf_{k}[parakeet_t_base + parakeet_m]" for k in range(nfields)],
+    [f"parakeet_r_{k}[parakeet_m]" for k in range(nfields)],
+    lines,
+    "      ",
+  )
+  lines.append("    }")
+  lines.append("  }")
+
+  # Step 3: Intra-warp inclusive scan via parakeet_shfl_up (preserves non-commutative order)
+  for k, (ct, z) in enumerate(zip(cts, zeros, strict=True)):
+    lines.append(f"  {ct} parakeet_w_acc_{k} = (parakeet_t_cnt > 0) ? parakeet_r_{k}[parakeet_t_cnt - 1] : {z};")
+  lines.append("  int parakeet_w_valid = (parakeet_t_cnt > 0) ? 1 : 0;")
+  lines.append("  for (int parakeet_delta = 1; parakeet_delta < 32; parakeet_delta <<= 1) {")
+  for k, ct in enumerate(cts):
+    lines.append(f"    {ct} parakeet_up_{k} = parakeet_shfl_up(parakeet_w_acc_{k}, parakeet_delta);")
+  lines.append("    int parakeet_up_v = parakeet_shfl_up(parakeet_w_valid, parakeet_delta);")
+  lines.append("    if (parakeet_lane >= parakeet_delta && parakeet_up_v) {")
+  lines.append("      if (parakeet_w_valid) {")
+  emit_combine(
+    [f"parakeet_up_{k}" for k in range(nfields)],
+    [f"parakeet_w_acc_{k}" for k in range(nfields)],
+    [f"parakeet_w_acc_{k}" for k in range(nfields)],
+    lines,
+    "        ",
+  )
+  lines.append("      } else {")
+  for k in range(nfields):
+    lines.append(f"        parakeet_w_acc_{k} = parakeet_up_{k};")
+  lines.append("        parakeet_w_valid = 1;")
+  lines.append("      }")
+  lines.append("    }")
+  lines.append("  }")
+  for k, ct in enumerate(cts):
+    lines.append(f"  {ct} parakeet_tw_excl_{k} = parakeet_shfl_up(parakeet_w_acc_{k}, 1);")
+  lines.append("  int parakeet_tw_has_excl_raw = parakeet_shfl_up(parakeet_w_valid, 1);")
+  lines.append("  int parakeet_tw_has_excl = (parakeet_lane > 0) ? parakeet_tw_has_excl_raw : 0;")
+  lines.append("  if (parakeet_lane == 31) {")
+  for k in range(nfields):
+    lines.append(f"    parakeet_sh_warp_{k}[parakeet_warp] = parakeet_w_acc_{k};")
+  lines.append("    parakeet_sh_warp_valid[parakeet_warp] = parakeet_w_valid;")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  # Step 4: Warp 0 scans warp aggregates + decoupled look-back across CTAs
+  lines.append("  if (parakeet_warp == 0) {")
+  for k, (ct, z) in enumerate(zip(cts, zeros, strict=True)):
+    lines.append(
+      f"    {ct} parakeet_b_acc_{k} = (parakeet_lane < {num_warps}) ? parakeet_sh_warp_{k}[parakeet_lane] : {z};"
+    )
+  lines.append(f"    int parakeet_b_valid = (parakeet_lane < {num_warps}) ? parakeet_sh_warp_valid[parakeet_lane] : 0;")
+  if num_warps > 1:
+    lines.append(f"    for (int parakeet_delta = 1; parakeet_delta < {num_warps}; parakeet_delta <<= 1) {{")
+    for k, ct in enumerate(cts):
+      lines.append(f"      {ct} parakeet_bup_{k} = parakeet_shfl_up(parakeet_b_acc_{k}, parakeet_delta);")
+    lines.append("      int parakeet_bup_v = parakeet_shfl_up(parakeet_b_valid, parakeet_delta);")
+    lines.append("      if (parakeet_lane >= parakeet_delta && parakeet_bup_v) {")
+    lines.append("        if (parakeet_b_valid) {")
+    emit_combine(
+      [f"parakeet_bup_{k}" for k in range(nfields)],
+      [f"parakeet_b_acc_{k}" for k in range(nfields)],
+      [f"parakeet_b_acc_{k}" for k in range(nfields)],
+      lines,
+      "          ",
+    )
+    lines.append("        } else {")
+    for k in range(nfields):
+      lines.append(f"          parakeet_b_acc_{k} = parakeet_bup_{k};")
+    lines.append("          parakeet_b_valid = 1;")
+    lines.append("        }")
+    lines.append("      }")
+    lines.append("    }")
+  for k, ct in enumerate(cts):
+    lines.append(f"    {ct} parakeet_bw_excl_{k} = parakeet_shfl_up(parakeet_b_acc_{k}, 1);")
+  lines.append("    int parakeet_bw_has_excl_raw = parakeet_shfl_up(parakeet_b_valid, 1);")
+  lines.append("    int parakeet_bw_has_excl = (parakeet_lane > 0) ? parakeet_bw_has_excl_raw : 0;")
+  lines.append(f"    if (parakeet_lane < {num_warps}) {{")
+  for k in range(nfields):
+    lines.append(f"      parakeet_sh_warp_{k}[parakeet_lane] = parakeet_bw_excl_{k};")
+  lines.append("      parakeet_sh_warp_valid[parakeet_lane] = parakeet_bw_has_excl;")
+  lines.append("    }")
+  for k, ct in enumerate(cts):
+    lines.append(f"    {ct} parakeet_blk_agg_{k} = parakeet_shfl_bcast(parakeet_b_acc_{k}, {num_warps - 1});")
+  lines.append("    if (parakeet_lane == 0) {")
+  lines.append("      if (parakeet_tile_id == 0) {")
+  if seeded:
+    init_exprs = [f.init, *(cy.init for cy in f.carries)]
+    for k, (ie, ct) in enumerate(zip(init_exprs, cts, strict=True)):
+      lines.append(f"        const {ct} parakeet_init_{k} = ({ct})({em.expr(ie)});")
+    emit_combine(
+      [f"parakeet_init_{k}" for k in range(nfields)],
+      [f"parakeet_blk_agg_{k}" for k in range(nfields)],
+      [f"{pfx_ds[k]}[0]" for k in range(nfields)],
+      lines,
+      "        ",
+    )
+    lines.append(f"        parakeet_atomic_store_release(&{status_d}[1], 2);")
+    for k in range(nfields):
+      lines.append(f"        parakeet_sh_blk_excl_{k} = parakeet_init_{k};")
+    lines.append("        parakeet_sh_has_blk_excl = 1;")
+  else:
+    for k in range(nfields):
+      lines.append(f"        {pfx_ds[k]}[0] = parakeet_blk_agg_{k};")
+    lines.append(f"        parakeet_atomic_store_release(&{status_d}[1], 2);")
+    lines.append("        parakeet_sh_has_blk_excl = 0;")
+  lines.append("      } else {")
+  for k in range(nfields):
+    lines.append(f"        {agg_ds[k]}[parakeet_tile_id] = parakeet_blk_agg_{k};")
+  lines.append(f"        parakeet_atomic_store_release(&{status_d}[1 + parakeet_tile_id], 1);")
+  for k, (ct, z) in enumerate(zip(cts, zeros, strict=True)):
+    lines.append(f"        {ct} parakeet_lb_run_{k} = {z};")
+    lines.append(f"        {ct} parakeet_lb_excl_{k} = {z};")
+  lines.extend(
+    (
+      "        int parakeet_lb_has_run = 0;",
+      "        int parakeet_lb_p = parakeet_tile_id - 1;",
+      "        for (;;) {",
+      f"          int parakeet_lb_fl = parakeet_atomic_load_acquire(&{status_d}[1 + parakeet_lb_p]);",
+      "          while (parakeet_lb_fl == 0) {",
+      f"            parakeet_lb_fl = parakeet_atomic_load_acquire(&{status_d}[1 + parakeet_lb_p]);",
+      "          }",
+      "          if (parakeet_lb_fl == 2) {",
+    )
+  )
+  for k, ct in enumerate(cts):
+    lines.append(f"            {ct} parakeet_pv_{k} = parakeet_load_coherent(&{pfx_ds[k]}[parakeet_lb_p]);")
+  lines.append("            if (parakeet_lb_has_run) {")
+  emit_combine(
+    [f"parakeet_pv_{k}" for k in range(nfields)],
+    [f"parakeet_lb_run_{k}" for k in range(nfields)],
+    [f"parakeet_lb_excl_{k}" for k in range(nfields)],
+    lines,
+    "              ",
+  )
+  lines.append("            } else {")
+  for k in range(nfields):
+    lines.append(f"              parakeet_lb_excl_{k} = parakeet_pv_{k};")
+  lines.append("            }")
+  lines.append("            break;")
+  lines.append("          } else {")
+  for k, ct in enumerate(cts):
+    lines.append(f"            {ct} parakeet_av_{k} = parakeet_load_coherent(&{agg_ds[k]}[parakeet_lb_p]);")
+  lines.append("            if (parakeet_lb_has_run) {")
+  emit_combine(
+    [f"parakeet_av_{k}" for k in range(nfields)],
+    [f"parakeet_lb_run_{k}" for k in range(nfields)],
+    [f"parakeet_lb_run_{k}" for k in range(nfields)],
+    lines,
+    "              ",
+  )
+  lines.append("            } else {")
+  for k in range(nfields):
+    lines.append(f"              parakeet_lb_run_{k} = parakeet_av_{k};")
+  lines.append("              parakeet_lb_has_run = 1;")
+  lines.append("            }")
+  lines.append("            parakeet_lb_p -= 1;")
+  lines.append("          }")
+  lines.append("        }")
+  emit_combine(
+    [f"parakeet_lb_excl_{k}" for k in range(nfields)],
+    [f"parakeet_blk_agg_{k}" for k in range(nfields)],
+    [f"{pfx_ds[k]}[parakeet_tile_id]" for k in range(nfields)],
+    lines,
+    "        ",
+  )
+  lines.append(f"        parakeet_atomic_store_release(&{status_d}[1 + parakeet_tile_id], 2);")
+  for k in range(nfields):
+    lines.append(f"        parakeet_sh_blk_excl_{k} = parakeet_lb_excl_{k};")
+  lines.append("        parakeet_sh_has_blk_excl = 1;")
+  lines.append("      }")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  # Step 5: Compose thread exclusive prefix, apply to IPT items, transpose via SMEM, coalesced emit
+  for k, (ct, z) in enumerate(zip(cts, zeros, strict=True)):
+    lines.append(f"  {ct} parakeet_pfx_{k} = {z};")
+  lines.append("  int parakeet_has_pfx = 0;")
+  lines.append("  if (parakeet_sh_has_blk_excl) {")
+  for k in range(nfields):
+    lines.append(f"    parakeet_pfx_{k} = parakeet_sh_blk_excl_{k};")
+  lines.append("    parakeet_has_pfx = 1;")
+  lines.append("  }")
+  lines.append("  if (parakeet_sh_warp_valid[parakeet_warp]) {")
+  lines.append("    if (parakeet_has_pfx) {")
+  emit_combine(
+    [f"parakeet_pfx_{k}" for k in range(nfields)],
+    [f"parakeet_sh_warp_{k}[parakeet_warp]" for k in range(nfields)],
+    [f"parakeet_pfx_{k}" for k in range(nfields)],
+    lines,
+    "      ",
+  )
+  lines.append("    } else {")
+  for k in range(nfields):
+    lines.append(f"      parakeet_pfx_{k} = parakeet_sh_warp_{k}[parakeet_warp];")
+  lines.append("      parakeet_has_pfx = 1;")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  if (parakeet_tw_has_excl) {")
+  lines.append("    if (parakeet_has_pfx) {")
+  emit_combine(
+    [f"parakeet_pfx_{k}" for k in range(nfields)],
+    [f"parakeet_tw_excl_{k}" for k in range(nfields)],
+    [f"parakeet_pfx_{k}" for k in range(nfields)],
+    lines,
+    "      ",
+  )
+  lines.append("    } else {")
+  for k in range(nfields):
+    lines.append(f"      parakeet_pfx_{k} = parakeet_tw_excl_{k};")
+  lines.append("      parakeet_has_pfx = 1;")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  for (int parakeet_m = 0; parakeet_m < parakeet_t_cnt; ++parakeet_m) {")
+  lines.append("    if (parakeet_has_pfx) {")
+  emit_combine(
+    [f"parakeet_pfx_{k}" for k in range(nfields)],
+    [f"parakeet_r_{k}[parakeet_m]" for k in range(nfields)],
+    [f"parakeet_sh_buf_{k}[parakeet_t_base + parakeet_m]" for k in range(nfields)],
+    lines,
+    "      ",
+  )
+  lines.append("    } else {")
+  for k in range(nfields):
+    lines.append(f"      parakeet_sh_buf_{k}[parakeet_t_base + parakeet_m] = parakeet_r_{k}[parakeet_m];")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  # Coalesced emit
+  egidx_var = ir.Var("parakeet_egidx", plan.index.type)
+  res_vars = [
+    ir.Var(f"parakeet_eres_{k}", t) for k, t in enumerate([f.result.type, *(cy.result.type for cy in f.carries)])
+  ]
+  emit_subst: dict[int, ir.Expr] = {plan.index.uid: egidx_var, f.result.uid: res_vars[0]}
+  for ci, cy in enumerate(f.carries):
+    emit_subst[cy.result.uid] = res_vars[1 + ci]
+  cl_emit = Cloner(emit_subst)
+  emit_stmts = [t for t in cl_emit.block(plan.emit) if not isinstance(t, ir.ReleaseScope)]
+  declared_emit = {v.uid for v in (*scalars, *bufs, egidx_var, *res_vars)}
+
+  lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {ipt}; ++parakeet_ki) {{")
+  lines.append(f"    const int parakeet_off = parakeet_ki * {threads} + parakeet_tid;")
+  lines.append(f"    const long long {egidx_var.name} = parakeet_tile_base + (long long)parakeet_off;")
+  lines.append(f"    if ({egidx_var.name} < parakeet_n) {{")
+  for k, rv in enumerate(res_vars):
+    ct = em.ctype(rv.type)
+    lines.append(f"      const {ct} {rv.name} = ({ct})parakeet_sh_buf_{k}[parakeet_off];")
+  _emit_c_decl_locals_simple(em, emit_stmts, declared_emit, lines, "      ")
+  em.block(emit_stmts, lines, 3)
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("}")
+
+  dim = ("c", int(plan.n.value)) if isinstance(plan.n, ir.Const) else ("v", plan.n.name)
+  meta = {
+    "bm": 1,
+    "bn": tile_items,
+    "bk": 1,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", 1), dim],
+  }
+  written = {plan.status_buf.uid, *(b.uid for b in plan.agg_bufs), *(b.uid for b in plan.prefix_bufs)}
+  written |= {s.buf.uid for s in ir.walk_stmts(plan.body) if isinstance(s, ir.Store)}
+  written |= {s.buf.uid for s in ir.walk_stmts(plan.emit) if isinstance(s, ir.Store)}
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": meta},
+  )
+
+
 __all__ = [
   "CUDA_ATOMIC_CAS_TYPES",
   "CUDA_ATOMIC_INT_TYPES",
@@ -1235,6 +1638,7 @@ __all__ = [
   "canonical_atomic_op",
   "emit_cuda_atomic_cas_monoid",
   "emit_cuda_atomic_store",
+  "generate_chained_scan_cuda_kernel",
   "generate_column_reduce_cuda_kernel_general",
   "generate_warp_reduce_cuda_kernel_general",
   "generate_warp_reduce_metal_kernel",

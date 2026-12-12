@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int64, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
@@ -110,6 +110,7 @@ class Loops:
     monoidal_tile=None,
     warp_reduce=None,
     column_reduce=None,
+    chained_scan=None,
     single_thread_blas: bool = False,
   ):
     """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
@@ -139,6 +140,7 @@ class Loops:
         monoidal_tile=monoidal_tile,
         warp_reduce=warp_reduce,
         column_reduce=column_reduce,
+        chained_scan=chained_scan,
         single_thread_blas=single_thread_blas,
       )
     )
@@ -820,6 +822,46 @@ def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
 GPU_SINGLE_SCAN_MAX = 2048  # max elements for a 1-launch GPU scan without carries round-trip
 
 
+def _can_lower_chained_scan(s: ir.IndexScan, target) -> tuple[int, int] | None:
+  """Return ``(threads, tile_items)`` if ``s`` can lower to a single-pass CUDA
+  decoupled look-back scan kernel, else ``None``."""
+  if target is None or getattr(target, "kind", None) != "cuda":
+    return None
+  if s.scope.owned:
+    return None
+  f = s.fold
+  field_types = [f.a.type.strong, *(cy.a.type.strong for cy in f.carries)]
+  if len(field_types) > 8:
+    return None
+  if any(not isinstance(t, ScalarType) or t.bits > 64 for t in field_types):
+    return None
+  disallowed = (Alloc, ParLoop, ir.CallSub, While, *ir.OPERATORS)
+  for blk in (s.body, f.combine, s.emit):
+    for st in ir.walk_stmts(blk):
+      if isinstance(st, disallowed):
+        return None
+      if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+        return None
+  if any(isinstance(st, (Store, ir.Check)) for st in ir.walk_stmts(f.combine)):
+    return None
+  # Coalesced emit executes after SMEM transpose and cannot read locals defined in s.body.
+  body_defs = set(defined(s.body))
+  if body_defs:
+    emit_used = {
+      x.uid for st in ir.walk_stmts(s.emit) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
+    }
+    if body_defs & emit_used:
+      return None
+  # Check SMEM budget (<= 32 KiB for tile buffer across all state fields)
+  threads = 256
+  row_bytes = sum(max(1, t.bits // 8) for t in field_types)
+  for ipt in (4, 2, 1):
+    tile_items = threads * ipt
+    if tile_items * row_bytes <= 32768:
+      return threads, tile_items
+  return None
+
+
 def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
   """A loop that carries the accumulator; when the combiner is associative,
   two parallel passes instead: fold every chunk, turn the chunk totals into
@@ -911,6 +953,68 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
     return
 
   if target is not None and target.is_gpu:
+    cs_cfg = _can_lower_chained_scan(s, target)
+    if cs_cfg is not None:
+      cs_threads, cs_tile_items = cs_cfg
+      field_types = [strong, *p_strongs]
+      cs_blk: list = []
+      cslp = lp.sub(cs_blk)
+      tile_c = Const(cs_tile_items, I)
+      num_tiles = cslp.tmp(idiv(iadd(n, Const(cs_tile_items - 1, I)), tile_c), "cs_ntiles")
+      status_buf = Var("cs_status", BufType(Int32))
+      cslp.emit(Alloc(status_buf, iadd(num_tiles, ONE), zero=True))
+      lp.owner.owned.append(status_buf)
+      agg_bufs: list[Var] = []
+      prefix_bufs: list[Var] = []
+      for ft in field_types:
+        ab = Var("cs_agg", BufType(ft))
+        pb = Var("cs_pfx", BufType(ft))
+        cslp.emit(Alloc(ab, num_tiles, zero=False))
+        cslp.emit(Alloc(pb, num_tiles, zero=False))
+        lp.owner.owned.extend([ab, pb])
+        agg_bufs.append(ab)
+        prefix_bufs.append(pb)
+
+      def fallback_scan(inner: Loops, _chunk, start, stop):
+        acc = Var("acc", f.a.type)
+        pas = [Var("pacc", cy.a.type) for cy in f.carries]
+        if seeded:
+          inner.emit(Assign(acc, cast(f.init, acc.type)))
+          for cy, pa in zip(f.carries, pas, strict=True):
+            inner.emit(Assign(pa, cast(cy.init, pa.type)))
+          rest(inner, start, stop, acc, pas, True, True)
+        else:
+          value_at(inner, start, acc, pas, True)
+          rest(inner, iadd(start, 1), stop, acc, pas, True, True)
+
+      cs_plan = ir.ChainedScanPlan(
+        n=n,
+        index=s.index,
+        body=list(s.body),
+        fold=f,
+        emit=list(s.emit),
+        status_buf=status_buf,
+        agg_bufs=tuple(agg_bufs),
+        prefix_bufs=tuple(prefix_bufs),
+        tile_items=cs_tile_items,
+        threads=cs_threads,
+      )
+      cslp.parallel(
+        n,
+        fallback_scan,
+        kind="reduce",
+        nchunks=ONE,
+        loc=s.loc,
+        heavy=depth(s.body) > 0,
+        chained_scan=cs_plan,
+      )
+      cslp.emit(ir.Release(status_buf))
+      for ab, pb in zip(agg_bufs, prefix_bufs, strict=True):
+        cslp.emit(ir.Release(ab))
+        cslp.emit(ir.Release(pb))
+      lp.emit(If(cmp("gt", n, ZERO), cs_blk, []))
+      return
+
     single_blk: list = []
 
     def single_scan(inner: Loops, _chunk, start, stop):
@@ -4993,6 +5097,7 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
           and nxt.monoidal_tile is None
           and nxt.warp_reduce is None
           and nxt.column_reduce is None
+          and nxt.chained_scan is None
         ):
           hdr_uses = sum(
             1

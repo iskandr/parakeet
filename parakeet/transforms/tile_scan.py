@@ -1191,6 +1191,93 @@ def _tile_semiring_affine_index_scan(
   return [If(guard, tiled_branch, [fallback])]
 
 
+def _semiring_mul_identity(mul_op: str, elt: ScalarType) -> Expr | None:
+  if mul_op == "mul":
+    return Const(1.0 if elt.kind == "f" else 1, elt)
+  if mul_op == "add":
+    return Const(0.0 if elt.kind == "f" else 0, elt)
+  if mul_op == "and" and elt.kind == "b":
+    return Const(True, elt)
+  return None
+
+
+def _lift_gpu_semiring_affine_scan(
+  s: IndexScan,
+  add_op: str,
+  mul_op: str,
+  a_expr: Expr,
+  b_expr: Expr,
+  extra_guards: list[Expr] | None,
+  orig_stmt: Stmt | None,
+) -> list[Stmt] | None:
+  """Lift a seeded 1-D semiring-affine ``IndexScan`` (``s_t = (a_t * s_{t-1}) + b_t``)
+  directly into a single 1-D associative 2-field ``IndexScan`` so GPU lowering executes
+  it in one single-pass decoupled look-back kernel with coalesced memory accesses."""
+  f = s.fold
+  if f.init is None or f.carries or s.scope.owned:
+    return None
+  if not all(isinstance(st, (Assign, ir.Comment)) for st in (*s.body, *f.combine)):
+    return None
+  elt = f.a.type.strong
+  acc_elt = _acc_type(elt)
+  mul_id = _semiring_mul_identity(mul_op, acc_elt)
+  if mul_id is None:
+    return None
+  body_defs = {v.uid for st in ir.walk_stmts(s.body) for v in ir.stmt_defs(st)}
+  if body_defs:
+    emit_used = {
+      x.uid for st in ir.walk_stmts(s.emit) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
+    }
+    if body_defs & emit_used:
+      return None
+
+  t_var = Var("cs_t", I)
+  cl_ab = Cloner({s.index.uid: t_var})
+  a_val = cast(cl_ab.expr(a_expr), acc_elt)
+  b_val = cast(cl_ab.expr(b_expr), acc_elt)
+
+  la, ra = Var("cs_la", acc_elt), Var("cs_ra", acc_elt)
+  lb, rb = Var("cs_lb", acc_elt), Var("cs_rb", acc_elt)
+  resa, resb = Var("cs_resa", acc_elt), Var("cs_resb", acc_elt)
+  fold = Fold(
+    result=resa,
+    value=a_val,
+    a=la,
+    b=ra,
+    combine=[],
+    combined=ops.prim(mul_op, (ra, la), acc_elt),
+    init=mul_id,
+    op="structured",
+    carries=[
+      Carry(
+        result=resb,
+        value=b_val,
+        a=lb,
+        b=rb,
+        combined=ops.prim(add_op, (ops.prim(mul_op, (ra, lb), acc_elt), rb), acc_elt),
+        init=cast(f.init, acc_elt),
+      )
+    ],
+  )
+  cl_emit = Cloner({s.index.uid: t_var, f.result.uid: cast(resb, f.result.type)})
+  new_emit = cl_emit.block(s.emit)
+  lifted = IndexScan(
+    n=s.n,
+    index=t_var,
+    body=[],
+    fold=fold,
+    emit=new_emit,
+    scope=Scope("loop"),
+    parallel=True,
+    loc=s.loc,
+  )
+  if extra_guards:
+    fallback = orig_stmt if orig_stmt is not None else s
+    guard = _guard_with_extras(cmp("gt", s.n, ZERO), extra_guards)
+    return [If(guard, [lifted], [fallback])]
+  return [lifted]
+
+
 def _try_tile_index_scan(
   s: IndexScan,
   owner: Scope,
@@ -1230,12 +1317,17 @@ def _try_tile_index_scan(
   if same_types and not comb_uses_body:
     laws = analyze_combiner_ir(f.combine, all_left, all_right, all_out)
     if bool(laws) and all(law.associative for law in laws):
-      # Standalone 1D primitive associative IndexScan (e.g. cumsum/cumprod/bitxor with
-      # no carries/combine block) is already lowered into an optimal 3-stage parallel
-      # chunk scan by lowering.lower_scan on both CPU and GPU (and on GPU, lower_scan
-      # also runs structured parallel IndexScan with zero host-device transfers).
+      # Standalone 1D associative IndexScan:
+      # On GPU, lower_scan lowers any certified 1-D associative IndexScan (including
+      # custom user combiners with f.op is None and coupled multi-field carries) into
+      # a single-pass decoupled look-back kernel without 3-stage chunking.
+      if not batch_shape and is_gpu:
+        if not s.parallel:
+          s.parallel = True
+          return [s]
+        return None
       if not batch_shape and s.parallel and f.op is not None:
-        if is_gpu or (f.op in ops.ASSOCIATIVE and not f.carries and not f.combine):
+        if f.op in ops.ASSOCIATIVE and not f.carries and not f.combine:
           return None
       op_name = f.op
       if op_name is None:
@@ -1267,6 +1359,10 @@ def _try_tile_index_scan(
       if f.init is None and add_op == "add" and mul_op == "mul" and ops.is_const(a_expr, 1):
         return None
       if is_pure_expr(a_expr) and is_pure_expr(b_expr):
+        if is_gpu and not batch_shape and f.init is not None and not s.scope.owned:
+          lifted = _lift_gpu_semiring_affine_scan(s, add_op, mul_op, a_expr, b_expr, extra_guards, orig_stmt)
+          if lifted is not None:
+            return lifted
         return _tile_semiring_affine_index_scan(
           s,
           add_op,
