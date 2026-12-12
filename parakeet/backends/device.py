@@ -164,6 +164,37 @@ class DevicePlanner:
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
             used[x.uid] = x
+    if loop.chained_scan is not None:
+      cs = loop.chained_scan
+      cs_bound: set[int] = {
+        cs.index.uid,
+        cs.fold.a.uid,
+        cs.fold.b.uid,
+        cs.fold.result.uid,
+        *(v.uid for cy in cs.fold.carries for v in (cy.a, cy.b, cy.result)),
+      }
+      cs_def = defined_vars(cs.body, into_parloops=True)
+      cs_def.update(defined_vars(cs.fold.combine, into_parloops=True))
+      cs_def.update(defined_vars(cs.emit, into_parloops=True))
+      for u in cs_bound:
+        cs_def[u] = cs.index
+      cs_exprs: list[ir.Expr] = [
+        cs.n,
+        cs.fold.value,
+        cs.fold.combined,
+        *(() if cs.fold.init is None else (cs.fold.init,)),
+        *(e for cy in cs.fold.carries for e in (cy.value, cy.combined, *(() if cy.init is None else (cy.init,)))),
+      ]
+      for e in cs_exprs:
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid not in cs_def:
+            used[x.uid] = x
+      for blk in (cs.body, cs.fold.combine, cs.emit):
+        for v_uid, v in used_vars(blk).items():
+          if v_uid not in cs_def:
+            used[v_uid] = v
+      for b in (cs.status_buf, *cs.agg_bufs, *cs.prefix_bufs):
+        used[b.uid] = b
     if loop.monoidal_tile is not None:
       mp = loop.monoidal_tile
       mp_bound: set[int] = {v.uid for v in mp.batch_index}

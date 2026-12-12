@@ -159,12 +159,69 @@ __device__ __forceinline__ T parakeet_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
 }
 template <typename T>
+__device__ __forceinline__ T parakeet_shfl_up(T v, int delta) {
+  return __shfl_up_sync(0xffffffffu, v, delta);
+}
+__device__ __forceinline__ bool parakeet_shfl_up(bool v, int delta) {
+  return __shfl_up_sync(0xffffffffu, (int)v, delta) != 0;
+}
+__device__ __forceinline__ int8_t parakeet_shfl_up(int8_t v, int delta) {
+  return (int8_t)__shfl_up_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ uint8_t parakeet_shfl_up(uint8_t v, int delta) {
+  return (uint8_t)__shfl_up_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ int16_t parakeet_shfl_up(int16_t v, int delta) {
+  return (int16_t)__shfl_up_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ uint16_t parakeet_shfl_up(uint16_t v, int delta) {
+  return (uint16_t)__shfl_up_sync(0xffffffffu, (int)v, delta);
+}
+template <typename T>
 __device__ __forceinline__ T parakeet_shfl_xor(T v, int lane_mask) {
   return __shfl_xor_sync(0xffffffffu, v, lane_mask);
 }
 template <typename T>
 __device__ __forceinline__ T parakeet_shfl_bcast(T v, int src_lane) {
   return __shfl_sync(0xffffffffu, v, src_lane);
+}
+__device__ __forceinline__ bool parakeet_shfl_bcast(bool v, int src_lane) {
+  return __shfl_sync(0xffffffffu, (int)v, src_lane) != 0;
+}
+__device__ __forceinline__ int8_t parakeet_shfl_bcast(int8_t v, int src_lane) {
+  return (int8_t)__shfl_sync(0xffffffffu, (int)v, src_lane);
+}
+__device__ __forceinline__ uint8_t parakeet_shfl_bcast(uint8_t v, int src_lane) {
+  return (uint8_t)__shfl_sync(0xffffffffu, (int)v, src_lane);
+}
+__device__ __forceinline__ int16_t parakeet_shfl_bcast(int16_t v, int src_lane) {
+  return (int16_t)__shfl_sync(0xffffffffu, (int)v, src_lane);
+}
+__device__ __forceinline__ uint16_t parakeet_shfl_bcast(uint16_t v, int src_lane) {
+  return (uint16_t)__shfl_sync(0xffffffffu, (int)v, src_lane);
+}
+__device__ __forceinline__ int parakeet_atomic_load_acquire(int* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  int r;
+  asm volatile("ld.acquire.gpu.global.s32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
+  return r;
+#else
+  int r = atomicAdd(p, 0);
+  __threadfence();
+  return r;
+#endif
+}
+__device__ __forceinline__ void parakeet_atomic_store_release(int* p, int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+  __threadfence();
+  atomicExch(p, v);
+#endif
+}
+template <typename T>
+__device__ __forceinline__ T parakeet_load_coherent(const T* p) {
+  return *(const volatile T*)p;
 }
 __device__ __forceinline__ unsigned int parakeet_ballot_sync(int pred) {
   return __ballot_sync(0xffffffffu, pred);
@@ -275,6 +332,7 @@ _SIM_LOCK = threading.Lock()
 
 SIM_SHIM = r"""
 #define PARAKEET_CUDA_SIMULATE 1
+#include <atomic>
 #include <cmath>
 #include <cstring>
 using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
@@ -327,11 +385,23 @@ static inline T atomicXor(T* p, T value) {
   *p = old ^ value;
   return old;
 }
+template <typename T>
+static inline T atomicExch(T* p, T value) {
+  T old = *p;
+  *p = value;
+  return old;
+}
+static inline void __threadfence() {}
+static inline int parakeet_atomic_load_acquire(int* p) { return *p; }
+static inline void parakeet_atomic_store_release(int* p, int v) { *p = v; }
+template <typename T>
+static inline T parakeet_load_coherent(const T* p) { return *p; }
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 """
 
 SIM_SHIM_TILED = r"""
 #define PARAKEET_CUDA_SIMULATE 1
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -469,6 +539,38 @@ static inline T parakeet_shfl_down(T v, int delta) {
   T res = (l + delta < 32) ? parakeet_shfl_buf[w][l + delta] : v;
   __syncwarp();
   return res;
+}
+template <typename T>
+static inline T parakeet_shfl_up(T v, int delta) {
+  static T parakeet_shfl_up_buf[8][32];
+  int w = (int)((threadIdx.x >> 5) & 7u);
+  int l = (int)(threadIdx.x & 31u);
+  parakeet_shfl_up_buf[w][l] = v;
+  __syncwarp();
+  T res = (l >= delta) ? parakeet_shfl_up_buf[w][l - delta] : v;
+  __syncwarp();
+  return res;
+}
+static inline void __threadfence() { std::atomic_thread_fence(std::memory_order_seq_cst); }
+template <typename T>
+static inline T atomicExch(T* p, T value) {
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
+  T old = *p;
+  *p = value;
+  return old;
+}
+static inline int parakeet_atomic_load_acquire(int* p) {
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
+  return *p;
+}
+static inline void parakeet_atomic_store_release(int* p, int v) {
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
+  *p = v;
+}
+template <typename T>
+static inline T parakeet_load_coherent(const T* p) {
+  std::lock_guard<std::mutex> lk(parakeet_atomic_mtx);
+  return *p;
 }
 template <typename T>
 static inline T parakeet_shfl_xor(T v, int lane_mask) {
@@ -798,6 +900,12 @@ class CudaPlanner(DevicePlanner):
         return _finish(mon_plan)
     if loop.column_reduce is not None:
       return _finish(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE))
+    if loop.chained_scan is not None:
+      from .monoid_reduce_gpu import generate_chained_scan_cuda_kernel
+
+      cs_plan = generate_chained_scan_cuda_kernel(loop, free, em, PRELUDE)
+      if cs_plan is not None:
+        return _finish(cs_plan)
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:

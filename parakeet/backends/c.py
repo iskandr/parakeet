@@ -535,8 +535,46 @@ class HostEmitter(CFamilyEmitter):
     if s.column_reduce is not None:
       cp = s.column_reduce
       column_key = expr_key(cp.columns), tuple(expr_key(d) for d in cp.reduce.shape)
+    chained_key = None
+    if s.chained_scan is not None:
+      cs = s.chained_scan
+      saved_def = set(defined)
+      try:
+        for v in (
+          cs.index,
+          cs.fold.a,
+          cs.fold.b,
+          cs.fold.result,
+          *(v for cy in cs.fold.carries for v in (cy.a, cy.b, cy.result)),
+        ):
+          defined[v.uid] = v
+        for blk in (cs.body, cs.fold.combine, cs.emit):
+          for v_uid, v in defined_vars(blk, into_parloops=True).items():
+            defined[v_uid] = v
+        chained_key = (
+          expr_key(cs.n),
+          cs.tile_items,
+          cs.threads,
+          var_key(cs.status_buf),
+          tuple(var_key(b) for b in cs.agg_bufs),
+          tuple(var_key(b) for b in cs.prefix_bufs),
+          block_key(cs.body),
+          expr_key(cs.fold.value),
+          None if cs.fold.init is None else expr_key(cs.fold.init),
+          block_key(cs.fold.combine),
+          expr_key(cs.fold.combined),
+          tuple(
+            (expr_key(cy.value), None if cy.init is None else expr_key(cy.init), expr_key(cy.combined))
+            for cy in cs.fold.carries
+          ),
+          block_key(cs.emit),
+        )
+      finally:
+        for u in list(defined):
+          if u not in saved_def:
+            defined.pop(u, None)
     free_types = tuple(v.type for v in free)
-    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key, column_key), free
+    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key, column_key, chained_key), free
 
   def par_loop(self, s: ir.ParLoop, out: list[str], indent: int) -> None:
     pad = "  " * indent

@@ -813,6 +813,19 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
     check_block(cp.before)
     check_block([cp.reduce])
     check_block(cp.after)
+  elif loop.chained_scan is not None and not metal:
+    cs = loop.chained_scan
+    check_expr(cs.n)
+    check_block(cs.body)
+    check_block(cs.fold.combine)
+    check_block(cs.emit)
+    for e in (cs.fold.value, cs.fold.combined, cs.fold.init):
+      if e is not None:
+        check_expr(e)
+    for cy in cs.fold.carries:
+      for e in (cy.value, cy.combined, cy.init):
+        if e is not None:
+          check_expr(e)
   elif wp is not None and wp.stages and not metal:
     for e in (*wp.shape, wp.k_dim):
       check_expr(e)
