@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15315" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.15
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15314" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3491,6 +3502,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15315" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.15
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15314" class="md-nav__link">
@@ -5352,6 +5374,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15315">1.53.15<a class="headerlink" href="#15315" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Branchless auto-vectorizable SIMD <code>float32</code> transcendentals (<code>exp</code>, <code>tanh</code>, <code>log</code>) (#505):</strong></li>
+<li>Added branchless degree-7/11 Horner polynomial helpers (<code>parakeet_simd_expf</code>, <code>parakeet_simd_tanhf</code>, <code>parakeet_simd_logf</code>) in <code>parakeet/backends/runtime_c.py</code> and wired them into vectorized C/multicore loops in <code>parakeet/backends/c.py</code> so Clang/GCC auto-vectorize <code>float32</code> <code>exp</code>/<code>tanh</code>/<code>log</code> across AVX2/AVX-512/NEON instead of falling back to scalar libm calls.</li>
+<li>Verified accuracy within <code>&lt;= 4 ULP</code> across ARM64, x86-64, and Windows with full IEEE edge-case handling (<code>NaN</code>, <code>±inf</code>, underflow/overflow).</li>
+<li><strong>Refreshed <code>v1.53.15</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.15</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: CPU32 <code>Black-Scholes</code> (20M <code>float32</code> options) improved <strong>16.6%</strong> single-core (<code>1,203.9 ms</code> → <strong><code>1,003.7 ms</code></strong>) and <strong>13.1%</strong> 32-core (<code>49.6 ms</code> → <strong><code>43.1 ms</code></strong>); CPU32 <code>nanoGPT</code> on AVX2 32-core improved across all sizes vs <code>v1.53.13</code> (<code>small</code> <strong><code>28.05 ms</code></strong>, <strong>1.97× faster than <code>torch.compile</code></strong> <code>55.18 ms</code>; <code>med</code> <strong><code>298.9 ms</code></strong>; <code>large</code> <strong><code>1,254.3 ms</code></strong>, <code>-15.2%</code>); A100 <code>nanoGPT</code> small TF32 hit <strong><code>1.82 ms</code></strong> (<code>batched</code>, <strong>1.43× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.60 ms</code> and <strong>1.14× faster than <code>JAX jit TF32</code></strong> <code>2.08 ms</code>).</li>
+</ul>
 <h2 id="15314">1.53.14<a class="headerlink" href="#15314" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Reuse saved <code>Map</code> outputs in VJP &amp; general nonlinear dense-GEMM epilogue splitting (#478):</strong></li>
