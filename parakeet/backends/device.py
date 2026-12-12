@@ -164,6 +164,25 @@ class DevicePlanner:
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
             used[x.uid] = x
+    if loop.block_resident is not None:
+      br = loop.block_resident
+      br_def = defined_vars(br.body, into_parloops=True)
+      br_def[br.lane_var.uid] = br.lane_var
+      for bv, cnt, _z in br.allocs:
+        br_def[bv.uid] = bv
+        for x in ir.walk_expr(cnt):
+          if isinstance(x, ir.Var) and x.uid not in br_def:
+            used[x.uid] = x
+      for _elt, cnt in br.wavefront_extra_bufs:
+        for x in ir.walk_expr(cnt):
+          if isinstance(x, ir.Var) and x.uid not in br_def:
+            used[x.uid] = x
+      for x in ir.walk_expr(br.n_lanes):
+        if isinstance(x, ir.Var) and x.uid not in br_def:
+          used[x.uid] = x
+      for v_uid, v in used_vars(br.body).items():
+        if v_uid not in br_def:
+          used[v_uid] = v
     if loop.monoidal_tile is not None:
       mp = loop.monoidal_tile
       mp_bound: set[int] = {v.uid for v in mp.batch_index}

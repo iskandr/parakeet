@@ -535,8 +535,30 @@ class HostEmitter(CFamilyEmitter):
     if s.column_reduce is not None:
       cp = s.column_reduce
       column_key = expr_key(cp.columns), tuple(expr_key(d) for d in cp.reduce.shape)
+    br_key = None
+    if s.block_resident is not None:
+      br = s.block_resident
+      saved_def = set(defined)
+      try:
+        defined[br.lane_var.uid] = br.lane_var
+        for bv, _cnt, _z in br.allocs:
+          defined[bv.uid] = bv
+        for v_uid, v in defined_vars(br.body, into_parloops=True).items():
+          defined[v_uid] = v
+        br_key = (
+          expr_key(br.n_lanes),
+          br.threads,
+          br.smem_budget,
+          tuple((var_key(bv), expr_key(cnt), z) for bv, cnt, z in br.allocs),
+          tuple((elt, expr_key(cnt)) for elt, cnt in br.wavefront_extra_bufs),
+          block_key(br.body),
+        )
+      finally:
+        for u in list(defined):
+          if u not in saved_def:
+            defined.pop(u, None)
     free_types = tuple(v.type for v in free)
-    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key, column_key), free
+    return (s.kind, free_types, body_key, owned_key, shared_key, monoid_key, warp_key, column_key, br_key), free
 
   def par_loop(self, s: ir.ParLoop, out: list[str], indent: int) -> None:
     pad = "  " * indent
