@@ -201,8 +201,21 @@ def _subst_var_stmts(stmts: list, target_uid: int, replacement: ir.Expr) -> None
       _subst_var_stmts(s.body, target_uid, replacement)
       if s.where is not None:
         s.where = _subst_var_expr(s.where, target_uid, replacement)
-      s.dest = _subst_var_expr(s.dest, target_uid, replacement)
-      s.value = _subst_var_expr(s.value, target_uid, replacement)
+      s.target = _subst_var_expr(s.target, target_uid, replacement)
+      for u in s.updates:
+        u.value = _subst_var_expr(u.value, target_uid, replacement)
+        if u.fold is not None:
+          f = u.fold
+          f.value = _subst_var_expr(f.value, target_uid, replacement)
+          if f.init is not None:
+            f.init = _subst_var_expr(f.init, target_uid, replacement)
+          _subst_var_stmts(f.combine, target_uid, replacement)
+          f.combined = _subst_var_expr(f.combined, target_uid, replacement)
+          for cy in f.carries:
+            cy.value = _subst_var_expr(cy.value, target_uid, replacement)
+            if cy.init is not None:
+              cy.init = _subst_var_expr(cy.init, target_uid, replacement)
+            cy.combined = _subst_var_expr(cy.combined, target_uid, replacement)
     elif isinstance(s, ir.IndexFilter):
       _subst_var_stmts(s.body, target_uid, replacement)
       s.keep = _subst_var_expr(s.keep, target_uid, replacement)
@@ -383,7 +396,11 @@ def promote_gpu_loop_scalars(fn: ir.Function) -> bool:
         ):
           v_ok = False
           break
-        if any(_expr_uses_uid(d, v.uid) for d in ts.shape):
+        op_dims = ts.shape if hasattr(ts, "shape") else (ts.n,)
+        if any(_expr_uses_uid(d, v.uid) for d in op_dims):
+          v_ok = False
+          break
+        if isinstance(ts, ir.IndexScatter) and _expr_uses_uid(ts.dest_size, v.uid):
           v_ok = False
           break
         # For WarpRowReducePlan, verify v is not used in k_dim
@@ -450,7 +467,7 @@ def _block_writes_buf(stmts: list, buf_uid: int) -> bool:
   for s in ir.walk_stmts(stmts):
     if isinstance(s, ir.Store) and s.buf.uid == buf_uid:
       return True
-    if isinstance(s, ir.IndexScatter) and s.buf.uid == buf_uid:
+    if isinstance(s, ir.IndexScatter) and any(u.buf.uid == buf_uid for u in s.updates):
       return True
   return False
 
