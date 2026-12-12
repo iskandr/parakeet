@@ -124,6 +124,10 @@ def convolve(a, v):
   """Full discrete convolution of two 1-d arrays."""
   n = len(a)
   m = len(v)
+  if n == 0:
+    raise ValueError("a cannot be empty")
+  if m == 0:
+    raise ValueError("v cannot be empty")
 
   def at(k):
     lo = max(0, k - m + 1)
