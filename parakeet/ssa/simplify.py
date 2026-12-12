@@ -513,12 +513,48 @@ class _TensorUseSite:
   contracted_axes: tuple[int, ...]
   missing_map_idx: bool
   cross_cf: bool
+  cross_loop: bool = False
+
+
+def _is_axis_reordering_map(prod: ssa.Map) -> bool:
+  """True when a 2-D+ ``ssa.Map`` reads a 2-D+ tensor with a different innermost axis
+  (e.g. ``np.ascontiguousarray(c.T)``), so rematerializing it into a loop would turn
+  coalesced stride-1 reads into repeated strided reads."""
+  if len(prod.indices) < 2:
+    return False
+  last_uid = prod.indices[-1].uid
+  local_deps: dict[int, set[int]] = {}
+
+  def _expr_uids(e: ir.Expr) -> set[int]:
+    out: set[int] = set()
+    for n in walk_ssa_expr(e):
+      if isinstance(n, ir.Var):
+        out.add(n.uid)
+      elif isinstance(n, ssa.Val) and n.uid in local_deps:
+        out.update(local_deps[n.uid])
+    return out
+
+  def _check_expr(e: ir.Expr) -> bool:
+    for n in walk_ssa_expr(e):
+      if isinstance(n, TensorGet) and len(n.coords) >= 2:
+        if last_uid not in _expr_uids(n.coords[-1]) and any(last_uid in _expr_uids(c) for c in n.coords[:-1]):
+          return True
+    return False
+
+  for st in prod.body:
+    if isinstance(st, ssa.Const):
+      if _check_expr(st.value):
+        return True
+      deps = _expr_uids(st.value)
+      if deps:
+        local_deps[st.result.uid] = deps
+  return any(_check_expr(y) for y in prod.yields)
 
 
 def _analyze_tensor_remat_uses(
   fn: ssa.Function,
   target: ssa.Val,
-  producer_cf_path: tuple[int, ...],
+  producer_cf_path: tuple[tuple[str, int], ...],
 ) -> tuple[bool, list[_TensorUseSite]]:
   """Inspect every occurrence of ``target`` across ``fn.body``.
 
@@ -584,6 +620,7 @@ def _analyze_tensor_remat_uses(
             contracted_axes=tuple(contracted),
             missing_map_idx=missing_map,
             cross_cf=(cf_path != producer_cf_path),
+            cross_loop=any(entry[0] == "loop" and entry not in producer_cf_path for entry in cf_path),
           )
         )
       return
@@ -713,8 +750,8 @@ def _analyze_tensor_remat_uses(
           _scan_spliceable_expr(s.cond, cf_path, True, non_unit_map_idxs, reduce_idxs, local_deps)
         else:
           _forbid_expr(s.cond)
-        then_cf = cf_path if in_consumer_op else (*cf_path, id(s.then))
-        else_cf = cf_path if in_consumer_op else (*cf_path, id(s.orelse))
+        then_cf = cf_path if in_consumer_op else (*cf_path, ("cf", id(s.then)))
+        else_cf = cf_path if in_consumer_op else (*cf_path, ("cf", id(s.orelse)))
         then_deps = dict(local_deps)
         else_deps = dict(local_deps)
         _scan_block(s.then, then_cf, in_consumer_op, non_unit_map_idxs, reduce_idxs, then_deps)
@@ -733,7 +770,9 @@ def _analyze_tensor_remat_uses(
         for c in s.carries:
           _forbid_expr(c.init)
           _forbid_expr(c.next_val)
-        _scan_block(s.body, (*cf_path, id(s.body)), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps))
+        _scan_block(
+          s.body, (*cf_path, ("loop", id(s.body))), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps)
+        )
       elif isinstance(s, ssa.While):
         if s.cond is not None:
           _forbid_expr(s.cond)
@@ -743,14 +782,16 @@ def _analyze_tensor_remat_uses(
         for sub in walk_ssa_stmts(s.cond_body):
           for ex in ssa_stmt_reads(sub):
             _forbid_expr(ex)
-        _scan_block(s.body, (*cf_path, id(s.body)), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps))
+        _scan_block(
+          s.body, (*cf_path, ("loop", id(s.body))), in_consumer_op, non_unit_map_idxs, reduce_idxs, dict(local_deps)
+        )
       else:
         # Recur, SliceView, SetItem, SetSlice, LiteralTensor, Bridge*, Check, CallSub, LegacyStmt, Checkpoint, CustomAD, StopGrad
         for sub in walk_ssa_stmts([s]):
           for ex in ssa_stmt_reads(sub):
             _forbid_expr(ex)
 
-  _scan_block(fn.body, (id(fn.body),), False, set(), set(), {})
+  _scan_block(fn.body, (("cf", id(fn.body)),), False, set(), set(), {})
   return valid, sites
 
 
@@ -907,18 +948,18 @@ def _apply_remat_in_block(
 
 def _collect_candidate_maps(
   block: list[ssa.Stmt],
-  cf_path: tuple[int, ...],
-  out: list[tuple[ssa.Map, tuple[int, ...]]],
+  cf_path: tuple[tuple[str, int], ...],
+  out: list[tuple[ssa.Map, tuple[tuple[str, int], ...]]],
 ) -> None:
   """Collect pure single-result ``ssa.Map`` statements from top-level and structured CF blocks (innermost first)."""
   for s in block:
     if isinstance(s, ssa.ForRange):
-      _collect_candidate_maps(s.body, (*cf_path, id(s.body)), out)
+      _collect_candidate_maps(s.body, (*cf_path, ("loop", id(s.body))), out)
     elif isinstance(s, ssa.While):
-      _collect_candidate_maps(s.body, (*cf_path, id(s.body)), out)
+      _collect_candidate_maps(s.body, (*cf_path, ("loop", id(s.body))), out)
     elif isinstance(s, ssa.If):
-      _collect_candidate_maps(s.then, (*cf_path, id(s.then)), out)
-      _collect_candidate_maps(s.orelse, (*cf_path, id(s.orelse)), out)
+      _collect_candidate_maps(s.then, (*cf_path, ("cf", id(s.then))), out)
+      _collect_candidate_maps(s.orelse, (*cf_path, ("cf", id(s.orelse))), out)
     elif isinstance(s, ssa.Map) and len(s.results) == 1 and len(s.yields) == 1:
       out.append((s, cf_path))
 
@@ -946,8 +987,8 @@ def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
 
   while True:
     use_counts = count_ssa_uses(fn)
-    candidates: list[tuple[ssa.Map, tuple[int, ...]]] = []
-    _collect_candidate_maps(fn.body, (id(fn.body),), candidates)
+    candidates: list[tuple[ssa.Map, tuple[tuple[str, int], ...]]] = []
+    _collect_candidate_maps(fn.body, (("cf", id(fn.body)),), candidates)
     # Process cheap pointwise maps first (e.g. `s2 = c + u[:, None]`) so downstream
     # uses of their upstream expanding producer (`c`) become directly visible.
     candidates.sort(key=lambda pair: ssa_map_cost(pair[0]))
@@ -974,21 +1015,28 @@ def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
       )
       has_inner_reduce = any(isinstance(st, ssa.Reduce) for st in walk_ssa_stmts(prod.body))
 
+      cross_loop = any(st.cross_loop for st in sites)
       should_remat = False
 
       # Rule (a): Cheap pointwise map (no inner ops, bounded fan-out, no contraction amplification)
       if not has_inner_op and cost <= CHEAP_FUSE_COST and n_sites <= MAX_CHEAP_REMAT_USES:
         no_amp = all((not st.has_enclosing_reduce) or (not st.missing_map_idx) for st in sites)
         # Only rematerialize cheap maps that either feed reductions or cross control flow
-        # (single-use same-block Map->Map is already fused cleanly).
-        if no_amp and (any(st.in_reduce for st in sites) or any(st.cross_cf for st in sites)):
+        # (single-use same-block Map->Map is already fused cleanly). Never push a precomputed
+        # loop-invariant layout transpose (e.g. ascontiguousarray(c.T)) into an inner loop.
+        if (
+          no_amp
+          and (any(st.in_reduce for st in sites) or any(st.cross_cf for st in sites))
+          and not (cross_loop and _is_axis_reordering_map(prod))
+        ):
           should_remat = True
 
       # Rule (b): Strictly expanding map whose consumers all contract an axis without amplification
       if not should_remat and n_sites <= MAX_EXPANDING_REMAT_USES:
         if all(st.in_reduce and not st.missing_map_idx for st in sites) and is_expanding_map(prod, fn=fn):
           if not has_inner_reduce:
-            should_remat = True
+            if not (cross_loop and _is_axis_reordering_map(prod)):
+              should_remat = True
           else:
             # Preserve single-axis same-block contractions (e.g. CCE H @ W.T -> monoid_lse BLAS)
             # while rematerializing cross-control-flow and multi-axis contractions.

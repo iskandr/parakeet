@@ -816,7 +816,8 @@ def should_split_gpu_reduce(
   # Static tiny reduction or already huge static outer grid: skip
   if all(isinstance(d, Const) for d in m.extent) and math.prod(d.value for d in m.extent) < 128:
     return False
-  min_threads = max(target.num_compute_units * 256, 4096)
+  is_warp_row = extract_warp_reduce_plan(s, m, target) is not None
+  min_threads = max(target.num_compute_units * 8, 128) if is_warp_row else max(target.num_compute_units * 256, 4096)
   if all(isinstance(d, Const) for d in s.shape) and math.prod(d.value for d in s.shape) >= min_threads:
     return False
   if facts is not None and facts.has_dim_facts():
@@ -918,6 +919,8 @@ def split_gpu_reduce(
   red_shape = tuple(lp.tmp(d, "k") for d in m.extent)
   red_total = lp.tmp(iprod(red_shape), "red_n")
   min_threads = max(target.num_compute_units * 256, 4096)
+  is_warp_row = extract_warp_reduce_plan(s, m, target) is not None
+  row_thresh = max(target.num_compute_units * 8, 128) if is_warp_row else min_threads
   always_split = False
   if facts is not None and facts.has_dim_facts():
     out_info, out_deps = facts.dim_info(iprod(s.shape))
@@ -925,7 +928,7 @@ def split_gpu_reduce(
     if (
       out_info.lo >= 1
       and out_info.hi is not None
-      and out_info.hi < min_threads
+      and out_info.hi < row_thresh
       and (red_info.lo >= 1024 or (red_info.lo >= 128 and red_info.lo > out_info.hi))
     ):
       facts.commit_dim_guards(out_deps | red_deps)
@@ -944,7 +947,7 @@ def split_gpu_reduce(
   cond = ops.prim(
     "and",
     (
-      ops.prim("and", (cmp("gt", out_total, ZERO), cmp("lt", out_total, Const(min_threads, I))), Bool),
+      ops.prim("and", (cmp("gt", out_total, ZERO), cmp("lt", out_total, Const(row_thresh, I))), Bool),
       long_red,
     ),
     Bool,
@@ -1554,6 +1557,63 @@ def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, 
   return False
 
 
+def _has_strided_k_unit_outer_load(
+  stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, outer_uid: int, local_defs: dict[int, Expr]
+) -> bool:
+  """True when a global Load has unit stride along ``outer_uid`` and non-unit
+  stride along ``k_uid`` (e.g. column reduction ``C[k * N + j]`` along ``k``),
+  where 1-warp-per-row would suffer stride-N uncoalesced memory transactions."""
+
+  def _has_unit_var(e: Expr, target_uid: int, depth: int = 10) -> bool:
+    if depth <= 0:
+      return False
+    if isinstance(e, Var):
+      if e.uid == target_uid:
+        return True
+      if e.uid in local_defs:
+        return _has_unit_var(local_defs[e.uid], target_uid, depth - 1)
+      return False
+    if isinstance(e, ir.Prim):
+      if e.op in ("add", "sub"):
+        return any(_has_unit_var(a, target_uid, depth - 1) for a in e.args)
+      if e.op == "mul" and len(e.args) == 2:
+        a, b = e.args
+        if isinstance(a, Const) and a.value == 1:
+          return _has_unit_var(b, target_uid, depth - 1)
+        if isinstance(b, Const) and b.value == 1:
+          return _has_unit_var(a, target_uid, depth - 1)
+    return False
+
+  def _uses_var(e: Expr, target_uid: int, depth: int = 10) -> bool:
+    if depth <= 0:
+      return False
+    if isinstance(e, Var):
+      if e.uid == target_uid:
+        return True
+      if e.uid in local_defs:
+        return _uses_var(local_defs[e.uid], target_uid, depth - 1)
+      return False
+    if isinstance(e, ir.Prim):
+      return any(_uses_var(a, target_uid, depth - 1) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return _uses_var(e.arg, target_uid, depth - 1)
+    return False
+
+  def _is_col_load(idx: Expr) -> bool:
+    return _has_unit_var(idx, outer_uid) and _uses_var(idx, k_uid) and not _has_unit_var(idx, k_uid)
+
+  for st in stmts:
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Load) and _is_col_load(x.index):
+          return True
+  for e in extra_exprs:
+    for x in ir.walk_expr(e):
+      if isinstance(x, Load) and _is_col_load(x.index):
+        return True
+  return False
+
+
 def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
   """Tile the retained unit-stride axis and distribute the reduced axes over lanes."""
   if not s.parallel or s.ordered or s.scope.owned or len(s.shape) != 1 or not isinstance(s.shape[0], (Const, Var)):
@@ -1848,6 +1908,8 @@ def extract_warp_row_pipeline_plan(
     local_defs = {t.var.uid: t.value for t in (*before, *red.body) if isinstance(t, Assign)}
     fold_vals = [e for f in red.folds for e in (f.value, *(cy.value for cy in f.carries))]
     if not _has_unit_k_load(red.body, fold_vals, red.index[-1].uid, local_defs):
+      return None
+    if s.index and _has_strided_k_unit_outer_load(red.body, fold_vals, red.index[-1].uid, s.index[-1].uid, local_defs):
       return None
     raw_stages.append((before, red, after))
 

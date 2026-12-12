@@ -316,7 +316,6 @@ def identity(el, n, dtype=None):
 @register(
   np.array,
   np.asarray,
-  np.ascontiguousarray,
   np.asanyarray,
   compat_defaults={"device": (None, "cpu"), "like": (None,)},
 )
@@ -363,6 +362,14 @@ def array(el, obj, dtype=None, copy=None, order=None, ndmin=0):
     raise el.error(TypeInferenceError, f"cannot build an array from {describe(obj)}")
   if elt is not None:
     arr = el.cast_array(arr, elt)
+  return arr
+
+
+@register(np.ascontiguousarray, compat_defaults={"like": (None,)})
+def ascontiguousarray(el, a, dtype=None):
+  arr = array(el, a, dtype=dtype)
+  if isinstance(arr, ArrayVal) and arr.rank >= 1 and not (arr.concrete and arr.contig):
+    arr = el.materialize(arr)
   return arr
 
 

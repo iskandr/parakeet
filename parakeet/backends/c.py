@@ -949,14 +949,51 @@ class HostEmitter(CFamilyEmitter):
       if isinstance(s, ir.Alloc):
         seen_alloc[s.var.uid] = seen_alloc.get(s.var.uid, 0) + 1
 
-    def _collect_dev_allocs(stmts: list[ir.Stmt]) -> None:
+    # Track buffers copied/aliased into another buffer variable or incref'd so loop-local
+    # stack headers (&v_s) can never outlive a single ForRange iteration.
+    buf_aliased: set[int] = set()
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var):
+        buf_aliased.add(s.value.uid)
+        buf_aliased.add(s.var.uid)
+      elif isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+        buf_aliased.add(s.buf.uid)
+
+    def _collect_loop_owned(loop: ir.ForRange) -> set[int]:
+      owned: set[int] = {v.uid for v in loop.scope.owned}
+      for sub in ir.walk_stmts(loop.body):
+        sc = getattr(sub, "scope", None)
+        if isinstance(sc, ir.Scope):
+          owned.update(v.uid for v in sc.owned)
+      return owned
+
+    def _has_host_loop_exit(stmts: list[ir.Stmt]) -> bool:
+      for sub in stmts:
+        if isinstance(sub, (ir.Break, ir.Continue)):
+          return True
+        if isinstance(sub, ir.If):
+          if _has_host_loop_exit(sub.then) or _has_host_loop_exit(sub.orelse):
+            return True
+      return False
+
+    def _collect_dev_allocs(stmts: list[ir.Stmt], *, loop_local: set[int] | None = None) -> None:
       nonlocal slot
       for st in stmts:
         if isinstance(st, ir.Alloc):
-          if not st.stack and st.var.uid not in excluded and seen_alloc.get(st.var.uid, 0) == 1 and slot < 2048:
+          in_loop_ok = loop_local is None or (st.var.uid in loop_local and st.var.uid not in buf_aliased)
+          if (
+            in_loop_ok
+            and not st.stack
+            and st.var.uid not in excluded
+            and seen_alloc.get(st.var.uid, 0) == 1
+            and slot < 2048
+          ):
             self.dev_only_bufs[st.var.uid] = slot
             slot += 1
         elif isinstance(st, ir.CallSub):
+          if loop_local is not None:
+            st.slot_base = -1
+            continue
           n_local = len(self._sub_dev_slots[st.sub_idx])
           if n_local > 0 and slot + n_local <= 2048:
             st.slot_base = slot
@@ -965,8 +1002,20 @@ class HostEmitter(CFamilyEmitter):
             st.slot_base = -1
         elif isinstance(st, ir.If):
           if self.graph_safe and not _is_mem_dep(st.cond):
-            _collect_dev_allocs(st.then)
-            _collect_dev_allocs(st.orelse)
+            _collect_dev_allocs(st.then, loop_local=loop_local)
+            _collect_dev_allocs(st.orelse, loop_local=loop_local)
+        elif isinstance(st, ir.ForRange):
+          if (
+            self.graph_safe
+            and not _is_mem_dep(st.start)
+            and not _is_mem_dep(st.stop)
+            and not _is_mem_dep(st.step)
+            and not _has_host_loop_exit(st.body)
+          ):
+            inner_owned = _collect_loop_owned(st)
+            if loop_local is not None:
+              inner_owned &= loop_local
+            _collect_dev_allocs(st.body, loop_local=inner_owned)
 
     _collect_dev_allocs(fn.body)
     self._total_dev_slots = slot
