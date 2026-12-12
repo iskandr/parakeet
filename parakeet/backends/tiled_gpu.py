@@ -1969,13 +1969,22 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   lines.append("  if (live) {")
   em.block(plan.before, lines, 2)
   if plan.partitions > 1:
-    # Linearize the entire fold so short inner axes do not strand blocks.
+    # Contiguous row chunk per partition so each CTA sweeps contiguous rows in L2.
     dims = [em.expr(size) for size in red.shape]
     count = " * ".join(f"({size})" for size in dims)
     group = threads // cols
+    p_c = plan.partitions
+    lines.append(f"    const long long parakeet_col_total = {count};")
     lines.append(
-      f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
-      f"flat < {count}; flat += {group * plan.partitions}) {{"
+      f"    const long long parakeet_col_chunk = (((parakeet_col_total + {p_c - 1}) / {p_c} + {group - 1}) / {group}) * {group};"
+    )
+    lines.append(f"    const long long parakeet_col_base = (blockIdx.x % {p_c}) * parakeet_col_chunk;")
+    lines.append(
+      "    const long long parakeet_col_end = (parakeet_col_base + parakeet_col_chunk < parakeet_col_total) "
+      "? (parakeet_col_base + parakeet_col_chunk) : parakeet_col_total;"
+    )
+    lines.append(
+      f"    for (long long flat = parakeet_col_base + tid / {cols}; flat < parakeet_col_end; flat += {group}) {{"
     )
     lines.append("      long long coord = flat;")
     for axis in reversed(range(1, len(red.index))):
