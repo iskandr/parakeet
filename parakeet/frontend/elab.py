@@ -3509,6 +3509,8 @@ class Elaborator(ArrayMixin):
   def unpack_star(self, v, node) -> list:
     if isinstance(v, tuple):
       return list(v)
+    if isinstance(v, ListVal):
+      return list(v.items)
     if isinstance(v, ArrayVal) and v.rank >= 1 and isinstance(v.shape[0], Const):
       return [self.getitem(v, Const(k, I)) for k in range(v.shape[0].value)]
     raise self.error(

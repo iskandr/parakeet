@@ -185,3 +185,23 @@ def test_issue_420_cpu_blas_flash_monoid_preserves_monoidal_tile():
       if isinstance(st, ir.ParLoop) and st.monoidal_tile is not None
     )
   assert "flash_monoid" in kinds, f"expected flash_monoid plan on CPU ParLoop, got {kinds}"
+
+
+def test_star_unpack_compile_time_list_in_jit():
+  """Star-unpacking a compile-time Python list (including heterogeneous/string ListVal) works in @par.jit."""
+  from parakeet.arrow import Table
+
+  def pick(a, b, c):
+    return a + 2 * b + 3 * c
+
+  @par.jit
+  def fn(x, tbl):
+    vals = [x[0], x[1], x[2]]
+    out = (*vals, x[3])
+    cols = ["a", "b"]
+    sub = tbl.select(*cols)
+    return pick(*vals) + out[3] + np.sum(sub["a"] + sub["b"])
+
+  x = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+  tbl = Table({"a": np.array([10.0, 20.0]), "b": np.array([1.0, 2.0]), "c": np.array([99.0, 99.0])})
+  assert fn(x, tbl) == pytest.approx(1.0 + 4.0 + 9.0 + 4.0 + 33.0)
