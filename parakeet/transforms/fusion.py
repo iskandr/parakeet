@@ -4281,7 +4281,7 @@ def _row_pipeline_block(
                       changed = True
                       fused_into_rp = True
             break
-          if isinstance(t, ir.ReleaseScope) or (isinstance(t, ir.Release) and t.buf.uid in s_reads):
+          if isinstance(t, ir.ReleaseScope) or (isinstance(t, ir.Release) and t.var.uid in s_reads):
             break
           if uses([t], s_defs | s_writes) or uses([s], set(defined([t]))):
             break
