@@ -1545,43 +1545,83 @@ class Series:
 
   def min(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        keep = self.values.valid & np.logical_not(np.isnan(self.values.data))
+        clean = self.values.data[keep]
+        if len(clean) == 0:
+          return np.nan
+        return np.min(clean)
       return self.values.min()
     if self.values.dtype.kind == "f":
-      return np.min(self.values[np.logical_not(np.isnan(self.values))])
+      clean = self.values[np.logical_not(np.isnan(self.values))]
+      if len(clean) == 0:
+        return np.nan
+      return np.min(clean)
     return np.min(self.values)
 
   def max(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        keep = self.values.valid & np.logical_not(np.isnan(self.values.data))
+        clean = self.values.data[keep]
+        if len(clean) == 0:
+          return np.nan
+        return np.max(clean)
       return self.values.max()
     if self.values.dtype.kind == "f":
-      return np.max(self.values[np.logical_not(np.isnan(self.values))])
+      clean = self.values[np.logical_not(np.isnan(self.values))]
+      if len(clean) == 0:
+        return np.nan
+      return np.max(clean)
     return np.max(self.values)
 
   def any(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        return np.any(self.values.valid & np.logical_not(np.isnan(self.values.data)) & (self.values.data != 0))
       return np.any(self.values.data[self.values.valid])
+    if self.values.dtype.kind == "f":
+      return np.any(np.logical_not(np.isnan(self.values)) & (self.values != 0))
     return np.any(self.values)
 
   def all(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        return np.all(np.logical_not(self.values.valid) | np.isnan(self.values.data) | (self.values.data != 0))
       return np.all(self.values.data[self.values.valid])
+    if self.values.dtype.kind == "f":
+      return np.all(np.isnan(self.values) | (self.values != 0))
     return np.all(self.values)
+
+  def _label_at(self, pos):
+    if self.index is None or isinstance(self.index, RangeAxis):
+      return pos
+    if len(self.index.levels) == 1:
+      return self.index.levels[0][pos]
+    out = ()
+    for level in self.index.levels:
+      out = (*out, level[pos])
+    return out
 
   def idxmin(self):
     if isinstance(self.values, MaskedArray):
       clean = np.where(self.values.valid, self.values.data.astype(np.float64), np.inf)
-      return np.argmin(clean)
-    if self.values.dtype.kind == "f":
-      return np.argmin(np.where(np.isnan(self.values), np.inf, self.values))
-    return np.argmin(self.values)
+      pos = np.argmin(clean)
+    elif self.values.dtype.kind == "f":
+      pos = np.argmin(np.where(np.isnan(self.values), np.inf, self.values))
+    else:
+      pos = np.argmin(self.values)
+    return self._label_at(pos)
 
   def idxmax(self):
     if isinstance(self.values, MaskedArray):
       clean = np.where(self.values.valid, self.values.data.astype(np.float64), -np.inf)
-      return np.argmax(clean)
-    if self.values.dtype.kind == "f":
-      return np.argmax(np.where(np.isnan(self.values), -np.inf, self.values))
-    return np.argmax(self.values)
+      pos = np.argmax(clean)
+    elif self.values.dtype.kind == "f":
+      pos = np.argmax(np.where(np.isnan(self.values), -np.inf, self.values))
+    else:
+      pos = np.argmax(self.values)
+    return self._label_at(pos)
 
   def var(self, ddof=1):
     if isinstance(self.values, MaskedArray):
@@ -1664,32 +1704,68 @@ class Series:
 
   def cumsum(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, 0.0, self.values.data)
+        out = np.where(is_na, np.nan, np.cumsum(filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(MaskedArray(np.cumsum(self.values.fillna(0)), self.values.valid), self.name, self.index)
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, 0.0, self.values)
+      return Series(np.where(is_na, np.nan, np.cumsum(filled)), self.name, self.index)
     return Series(np.cumsum(self.values), self.name, self.index)
 
   def cumprod(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, 1.0, self.values.data)
+        out = np.where(is_na, np.nan, np.cumprod(filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(MaskedArray(np.cumprod(self.values.fillna(1)), self.values.valid), self.name, self.index)
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, 1.0, self.values)
+      return Series(np.where(is_na, np.nan, np.cumprod(filled)), self.name, self.index)
     return Series(np.cumprod(self.values), self.name, self.index)
 
   def cummax(self):
     if isinstance(self.values, MaskedArray):
       fill = _min_sentinel(self.values.data)
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, fill, self.values.data)
+        out = np.where(is_na, np.nan, _pscan(np.maximum, filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(
         MaskedArray(_pscan(np.maximum, self.values.fillna(fill)), self.values.valid),
         self.name,
         self.index,
       )
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, -np.inf, self.values)
+      return Series(np.where(is_na, np.nan, _pscan(np.maximum, filled)), self.name, self.index)
     return Series(_pscan(np.maximum, self.values), self.name, self.index)
 
   def cummin(self):
     if isinstance(self.values, MaskedArray):
       fill = _max_sentinel(self.values.data)
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, fill, self.values.data)
+        out = np.where(is_na, np.nan, _pscan(np.minimum, filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(
         MaskedArray(_pscan(np.minimum, self.values.fillna(fill)), self.values.valid),
         self.name,
         self.index,
       )
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, np.inf, self.values)
+      return Series(np.where(is_na, np.nan, _pscan(np.minimum, filled)), self.name, self.index)
     return Series(_pscan(np.minimum, self.values), self.name, self.index)
 
   def shift(self, periods=1, fill_value=None):
