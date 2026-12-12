@@ -282,7 +282,7 @@ def _align_names(el, left, right):
       if ldim != rdim or (ltime is None) != (rtime is None):
         raise UnsupportedError("coordinate dimensions or label types differ between operands")
       if ltime is None or ltime[0] == rtime[0]:
-        equal = el.call(np.array_equal, [lval, rval])
+        equal = el.call(np.array_equal, [lval, rval], {"equal_nan": el.lift(True)})
       else:
         lu, ru = TICKS[ltime[0]], TICKS[rtime[0]]
         coarse, fine = (lval, rval) if lu > ru else (rval, lval)

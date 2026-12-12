@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.53.19
+
+- **pandas, xarray, and nested RaggedArray compatibility fixes (#473, fixes #404, #405, #406, #407):**
+  - Fixed pandas `idxmin`/`idxmax` label return semantics and float reduction/`cumsum` `skipna` handling (`parakeet/pandas.py`, `#404`, `#405`).
+  - Fixed xarray `NaN` coordinate alignment (`parakeet/xarray.py`, `#406`).
+  - Fixed Awkward/Arrow nested ragged boolean selection (`parakeet/arrow.py`, `#407`).
+- **Refreshed `v1.53.19` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.19` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.71 ms`** (**1.54× faster than `torch.compile SDPA TF32`** `2.64 ms` and **1.23× faster than `JAX jit TF32`** `2.10 ms`), A100 `nanoGPT` large `batched` TF32 **`20.75 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`29.60 ms`** (**1.70× faster than `torch.compile`** `50.42 ms`, faster than `JAX jit` `29.82 ms`), and CPU32 `1-NN` (`par.*`) **`442.2 ms`** (**4.12× faster than Numba** `1,823.9 ms` and **3.24× faster than Faiss** `1,433.6 ms`).
+
+## 1.53.18
+
+- **SciPy and NumPy compatibility fixes (#472, fixes #409, #410, #411, #412, #413, #414, #415, #416):**
+  - Fixed SciPy upper-triangular Cholesky (`lower=False`) conjugation/layout, QR/`lstsq` output shapes, float32 QR overflow scaling, identity `lfilter` `inf -> NaN` edge handling, empty `logsumexp`, and eager `gamma`/`logit` (`parakeet/scipy.py`).
+  - Added NumPy `random` and `convolve` argument/edge guards (`parakeet/lib/numpy_lib.py`).
+- **Refreshed `v1.53.18` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.18` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.92 ms`** (**1.68× faster than `torch.compile SDPA TF32`** `3.22 ms` and **1.31× faster than `JAX jit TF32`** `2.52 ms`), A100 `nanoGPT` medium TF32 **`6.58 ms`** (faster than `JAX jit TF32` `7.12 ms`), A100 `nanoGPT` large `batched` TF32 **`19.96 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`32.73 ms`** (**1.74× faster than `torch.compile`** `56.80 ms`), and CPU32 `1-NN` (`par.*`) **`359.4 ms`** (**4.97× faster than Faiss** `1,785.0 ms` and **4.61× faster than Numba** `1,655.9 ms`).
+
+## 1.53.17
+
+- **Arrow/pandas/AnnData/SciPy silent data fixes, PyTorch `Conv1d` VJP, CPU `flash_monoid`, and `*list` unpacking (#445, fixes #401, #402, #403, #408, #417, #420):**
+  - Reject duplicate column names during Arrow struct/table import instead of silently discarding earlier columns (`#401`).
+  - Guard Arrow timestamp conversions against silent int64 nanosecond wrap-around (`#402`).
+  - Preserve row count (`_num_rows`) alongside `nullable_columns` on zero-column Arrow, pandas, and AnnData tables across `filter`, `take`, `select`, `drop`, `rename`, concatenation, and import (`#403`).
+  - Promote unsigned integer coordinates before subtraction in SciPy `cdist` so `uint8` Euclidean distances never wrap modulo 256 (`#408`).
+  - Fix VJP cotangent shape handling and parameter indexing for 0-d outputs and compiled `Conv1d` pullbacks (`#417`), and preserve CPU `flash_monoid` `monoidal_tile` metadata (`#420`).
+  - Generalized `Elaborator.unpack_star` in `parakeet/frontend/elab.py` to support star-unpacking compile-time `ListVal` across `@par.jit` calls and literals.
+- **Refreshed `v1.53.17` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.17` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.94 ms`** (**1.71× faster than `torch.compile SDPA TF32`** `3.32 ms`, faster than `JAX jit TF32` `1.97 ms`), A100 `nanoGPT` large `batched` TF32 **`21.74 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`43.13 ms`** (**2.32× faster than `torch.compile`** `99.92 ms`), and CPU32 `1-NN` (`par.*`) **`346.1 ms`** (**4.49× faster than Numba** `1,552.5 ms`).
+
 ## 1.53.16
 
 - **Per-precision cuBLASLt preferences & 16-candidate heuristic autotuning (#497):**
