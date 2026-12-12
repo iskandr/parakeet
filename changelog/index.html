@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15317" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.17
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15316" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3513,6 +3524,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15317" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.17
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15316" class="md-nav__link">
@@ -5396,6 +5418,19 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15317">1.53.17<a class="headerlink" href="#15317" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Arrow/pandas/AnnData/SciPy silent data fixes, PyTorch <code>Conv1d</code> VJP, CPU <code>flash_monoid</code>, and <code>*list</code> unpacking (#445, fixes #401, #402, #403, #408, #417, #420):</strong></li>
+<li>Reject duplicate column names during Arrow struct/table import instead of silently discarding earlier columns (<code>#401</code>).</li>
+<li>Guard Arrow timestamp conversions against silent int64 nanosecond wrap-around (<code>#402</code>).</li>
+<li>Preserve row count (<code>_num_rows</code>) alongside <code>nullable_columns</code> on zero-column Arrow, pandas, and AnnData tables across <code>filter</code>, <code>take</code>, <code>select</code>, <code>drop</code>, <code>rename</code>, concatenation, and import (<code>#403</code>).</li>
+<li>Promote unsigned integer coordinates before subtraction in SciPy <code>cdist</code> so <code>uint8</code> Euclidean distances never wrap modulo 256 (<code>#408</code>).</li>
+<li>Fix VJP cotangent shape handling and parameter indexing for 0-d outputs and compiled <code>Conv1d</code> pullbacks (<code>#417</code>), and preserve CPU <code>flash_monoid</code> <code>monoidal_tile</code> metadata (<code>#420</code>).</li>
+<li>Generalized <code>Elaborator.unpack_star</code> in <code>parakeet/frontend/elab.py</code> to support star-unpacking compile-time <code>ListVal</code> across <code>@par.jit</code> calls and literals.</li>
+<li><strong>Refreshed <code>v1.53.17</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.17</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.94 ms</code></strong> (<strong>1.71× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.32 ms</code>, faster than <code>JAX jit TF32</code> <code>1.97 ms</code>), A100 <code>nanoGPT</code> large <code>batched</code> TF32 <strong><code>21.74 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>43.13 ms</code></strong> (<strong>2.32× faster than <code>torch.compile</code></strong> <code>99.92 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>346.1 ms</code></strong> (<strong>4.49× faster than Numba</strong> <code>1,552.5 ms</code>).</li>
+</ul>
 <h2 id="15316">1.53.16<a class="headerlink" href="#15316" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Per-precision cuBLASLt preferences &amp; 16-candidate heuristic autotuning (#497):</strong></li>
