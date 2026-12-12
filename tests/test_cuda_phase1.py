@@ -2164,6 +2164,10 @@ def test_dense_gemm_fp32_exact_vs_tf32(tmp_path):
   assert "shape.storage == 1 ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F" in lt_src
   assert "CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK" in lt_src
   assert "CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE" in lt_src
+  assert "pool->pref_f32" in lt_src
+  assert "pool->pref_lowp" in lt_src
+  assert "(shape.storage == 1 || shape.storage == 4) ? pool->pref_f32 : pool->pref_lowp" in lt_src
+  assert "#define PARAKEET_LT_CANDIDATES 16" in lt_src
 
   # 2. Verify end-to-end CUDA planner + _build_native_descs for tensor_cores=False vs tensor_cores=True
   script = tmp_path / "check_fp32_exact_vs_tf32.py"
