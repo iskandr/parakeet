@@ -20,7 +20,7 @@ to an input array, an impure runtime call) is kept.
 
 from __future__ import annotations
 
-from ..syntax import ir
+from ..syntax import ir, ops
 from ..syntax.ir import (
   Expr,
   IndexExpand,
@@ -29,6 +29,7 @@ from ..syntax.ir import (
   IndexReduce,
   IndexScan,
   IndexScatter,
+  IndexTile,
   IndexWavefront,
   Var,
 )
@@ -363,8 +364,377 @@ def sweep(
   return out, changed
 
 
+def _expr_has_impure_rtcall(e: Expr) -> bool:
+  return any(isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(e))
+
+
+def _scan_expr_for_non_load_bufs(e: Expr, disqualified: set[int]) -> None:
+  """Mark any buffer ``Var`` used outside ``Load.buf`` (or loaded with an impure index) as disqualified."""
+  if isinstance(e, ir.Load):
+    if _expr_has_impure_rtcall(e.index):
+      disqualified.add(e.buf.uid)
+    _scan_expr_for_non_load_bufs(e.index, disqualified)
+  elif isinstance(e, Var):
+    if isinstance(e.type, ir.BufType):
+      disqualified.add(e.uid)
+  elif isinstance(e, ir.Prim):
+    for a in e.args:
+      _scan_expr_for_non_load_bufs(a, disqualified)
+  elif isinstance(e, ir.Cast):
+    _scan_expr_for_non_load_bufs(e.arg, disqualified)
+  elif isinstance(e, ir.RtCall):
+    for a in e.args:
+      _scan_expr_for_non_load_bufs(a, disqualified)
+
+
+def _rewrite_zero_loads_expr(e: Expr, repl: dict[int, ir.Const]) -> tuple[Expr, bool]:
+  if isinstance(e, ir.Load):
+    new_idx, idx_changed = _rewrite_zero_loads_expr(e.index, repl)
+    zero_c = repl.get(e.buf.uid)
+    if zero_c is not None:
+      return zero_c, True
+    if idx_changed:
+      return ir.Load(e.buf, new_idx), True
+    return e, False
+  if isinstance(e, ir.Prim):
+    changed = False
+    new_args: list[Expr] = []
+    for a in e.args:
+      na, c = _rewrite_zero_loads_expr(a, repl)
+      new_args.append(na)
+      changed |= c
+    if not changed:
+      return e, False
+    args_t = tuple(new_args)
+    if any(_expr_has_impure_rtcall(a) for a in args_t):
+      return ir.Prim(e.op, args_t, e.type), True
+    return ops.prim(e.op, args_t, e.type), True
+  if isinstance(e, ir.Cast):
+    na, c = _rewrite_zero_loads_expr(e.arg, repl)
+    if not c:
+      return e, False
+    return ops.cast(na, e.type), True
+  if isinstance(e, ir.RtCall):
+    changed = False
+    new_args = []
+    for a in e.args:
+      na, c = _rewrite_zero_loads_expr(a, repl)
+      new_args.append(na)
+      changed |= c
+    if not changed:
+      return e, False
+    return ir.RtCall(e.name, tuple(new_args), e.type, e.pure), True
+  return e, False
+
+
+def _rewrite_fold_zero_loads(f: ir.Fold, repl: dict[int, ir.Const]) -> bool:
+  changed = False
+  f.value, c = _rewrite_zero_loads_expr(f.value, repl)
+  changed |= c
+  f.combined, c = _rewrite_zero_loads_expr(f.combined, repl)
+  changed |= c
+  if f.init is not None:
+    f.init, c = _rewrite_zero_loads_expr(f.init, repl)
+    changed |= c
+  for carry in f.carries:
+    carry.value, c = _rewrite_zero_loads_expr(carry.value, repl)
+    changed |= c
+    carry.combined, c = _rewrite_zero_loads_expr(carry.combined, repl)
+    changed |= c
+    if carry.init is not None:
+      carry.init, c = _rewrite_zero_loads_expr(carry.init, repl)
+      changed |= c
+  return changed
+
+
+def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
+  """Fold loads from non-escaping zero-initialized local ``Alloc`` buffers that have zero stores.
+
+  Replaces ``Load(buf, _)`` with the typed zero ``Const`` and simplifies enclosing
+  ``Prim`` / ``Cast`` expressions (e.g. ``False or x -> x``, ``0 + x -> x``) so the
+  subsequent dead-code sweep eliminates the allocation and ``memset`` completely.
+  """
+  zero_allocs: dict[int, ir.Alloc] = {}
+  alloc_counts: dict[int, int] = {}
+  disqualified: set[int] = set()
+
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      disqualified.add(p.buf.uid)
+    elif isinstance(p, Var) and isinstance(p.type, ir.BufType):
+      disqualified.add(p.uid)
+  for r in fn.results:
+    if isinstance(r, Expr):
+      _note_exprs(r, disqualified)
+    else:
+      for name in getattr(type(r), "__dataclass_fields__", ()):
+        _note_exprs(getattr(r, name), disqualified)
+
+  for s in ir.walk_stmts(fn.body):
+    if isinstance(s, ir.Alloc):
+      uid = s.var.uid
+      alloc_counts[uid] = alloc_counts.get(uid, 0) + 1
+      if s.zero:
+        zero_allocs[uid] = s
+      else:
+        disqualified.add(uid)
+      _scan_expr_for_non_load_bufs(s.count, disqualified)
+    elif isinstance(s, ir.Store):
+      disqualified.add(s.buf.uid)
+      _scan_expr_for_non_load_bufs(s.index, disqualified)
+      _scan_expr_for_non_load_bufs(s.value, disqualified)
+    elif isinstance(s, ir.Assign):
+      if isinstance(s.var.type, ir.BufType):
+        disqualified.add(s.var.uid)
+      _scan_expr_for_non_load_bufs(s.value, disqualified)
+    elif isinstance(s, ir.CallSub):
+      for v in s.outs:
+        if isinstance(v.type, ir.BufType):
+          disqualified.add(v.uid)
+      for a in s.args:
+        _scan_expr_for_non_load_bufs(a, disqualified)
+    elif isinstance(s, IndexFilter):
+      disqualified.add(s.out.uid)
+      _scan_expr_for_non_load_bufs(s.n, disqualified)
+      _scan_expr_for_non_load_bufs(s.keep, disqualified)
+    elif isinstance(s, IndexExpand):
+      disqualified.add(s.offsets.uid)
+      for buf, val in s.values:
+        disqualified.add(buf.uid)
+        _scan_expr_for_non_load_bufs(val, disqualified)
+      _scan_expr_for_non_load_bufs(s.n, disqualified)
+      _scan_expr_for_non_load_bufs(s.count, disqualified)
+    elif isinstance(s, IndexScatter):
+      for u in s.updates:
+        disqualified.add(u.buf.uid)
+        _scan_expr_for_non_load_bufs(u.value, disqualified)
+        if u.fold is not None:
+          for e in (
+            u.fold.combined,
+            *(() if u.fold.init is None else (u.fold.init,)),
+            *(c.combined for c in u.fold.carries),
+            *(c.init for c in u.fold.carries if c.init is not None),
+          ):
+            _scan_expr_for_non_load_bufs(e, disqualified)
+      for e in (*s.shape, s.dest_size, s.target, *(() if s.where is None else (s.where,))):
+        _scan_expr_for_non_load_bufs(e, disqualified)
+    elif isinstance(s, IndexTile):
+      for stg in s.stages:
+        disqualified.add(stg.buf.uid)
+        for e in (*stg.shape, stg.value):
+          _scan_expr_for_non_load_bufs(e, disqualified)
+      if s.monoidal_tile is not None:
+        mp = s.monoidal_tile
+        for stg in mp.stages.values():
+          disqualified.add(stg.buf.uid)
+          for e in (*stg.shape, stg.value):
+            _scan_expr_for_non_load_bufs(e, disqualified)
+        for v in mp.out_bufs.values():
+          disqualified.add(v.uid)
+        if mp.mask_buf is not None:
+          disqualified.add(mp.mask_buf.uid)
+        for e in ir.stmt_exprs(s):
+          _scan_expr_for_non_load_bufs(e, disqualified)
+      else:
+        for e in (*s.shape, *(d for d in s.tile_shape if d is not None)):
+          _scan_expr_for_non_load_bufs(e, disqualified)
+    elif isinstance(s, ir.ParLoop):
+      if (
+        s.shared_tile is not None
+        or s.monoidal_tile is not None
+        or s.row_pipeline is not None
+        or s.column_reduce is not None
+      ):
+        # Plans attached to ParLoop may reference buffers outside stmt_exprs; keep them untouched.
+        for sub in ir.walk_stmts(s.body):
+          for e in ir.stmt_exprs(sub):
+            _note_exprs(e, disqualified)
+      for e in ir.stmt_exprs(s):
+        _scan_expr_for_non_load_bufs(e, disqualified)
+    else:
+      for e in ir.stmt_exprs(s):
+        _scan_expr_for_non_load_bufs(e, disqualified)
+
+  repl: dict[int, ir.Const] = {}
+  for uid, alloc in zero_allocs.items():
+    if uid in disqualified or alloc_counts.get(uid, 0) != 1:
+      continue
+    elt = alloc.var.type.elt
+    zero_val = False if elt.kind == "b" else (0.0 if elt.kind == "f" else 0)
+    repl[uid] = ir.Const(zero_val, elt)
+
+  if not repl:
+    return False
+
+  changed = False
+  modified: list[ir.Stmt] = []
+  for s in ir.walk_stmts(fn.body):
+    stmt_changed = False
+    if isinstance(s, ir.Assign):
+      s.value, stmt_changed = _rewrite_zero_loads_expr(s.value, repl)
+    elif isinstance(s, ir.Store):
+      s.index, c1 = _rewrite_zero_loads_expr(s.index, repl)
+      s.value, c2 = _rewrite_zero_loads_expr(s.value, repl)
+      stmt_changed = c1 or c2
+    elif isinstance(s, ir.If):
+      s.cond, stmt_changed = _rewrite_zero_loads_expr(s.cond, repl)
+    elif isinstance(s, ir.ForRange):
+      s.start, c1 = _rewrite_zero_loads_expr(s.start, repl)
+      s.stop, c2 = _rewrite_zero_loads_expr(s.stop, repl)
+      s.step, c3 = _rewrite_zero_loads_expr(s.step, repl)
+      stmt_changed = c1 or c2 or c3
+    elif isinstance(s, ir.Alloc):
+      s.count, stmt_changed = _rewrite_zero_loads_expr(s.count, repl)
+    elif isinstance(s, ir.Check):
+      s.cond, c1 = _rewrite_zero_loads_expr(s.cond, repl)
+      new_args = []
+      c2 = False
+      for a in s.args:
+        na, c = _rewrite_zero_loads_expr(a, repl)
+        new_args.append(na)
+        c2 |= c
+      if c2:
+        s.args = tuple(new_args)
+      stmt_changed = c1 or c2
+    elif isinstance(s, ir.CallSub):
+      new_args = []
+      c1 = False
+      for a in s.args:
+        na, c = _rewrite_zero_loads_expr(a, repl)
+        new_args.append(na)
+        c1 |= c
+      if c1:
+        s.args = tuple(new_args)
+      stmt_changed = c1
+    elif isinstance(s, ir.ParLoop):
+      s.total, c1 = _rewrite_zero_loads_expr(s.total, repl)
+      s.nchunks, c2 = _rewrite_zero_loads_expr(s.nchunks, repl)
+      stmt_changed = c1 or c2
+    elif isinstance(s, IndexMap):
+      new_shape = []
+      c1 = False
+      for d in s.shape:
+        nd, c = _rewrite_zero_loads_expr(d, repl)
+        new_shape.append(nd)
+        c1 |= c
+      if c1:
+        s.shape = tuple(new_shape)
+      stmt_changed = c1
+    elif isinstance(s, IndexReduce):
+      new_shape = []
+      c1 = False
+      for d in s.shape:
+        nd, c = _rewrite_zero_loads_expr(d, repl)
+        new_shape.append(nd)
+        c1 |= c
+      if c1:
+        s.shape = tuple(new_shape)
+      c2 = False
+      if s.where is not None:
+        s.where, c2 = _rewrite_zero_loads_expr(s.where, repl)
+      c3 = False
+      for f in s.folds:
+        c3 |= _rewrite_fold_zero_loads(f, repl)
+      stmt_changed = c1 or c2 or c3
+    elif isinstance(s, IndexFilter):
+      s.n, c1 = _rewrite_zero_loads_expr(s.n, repl)
+      s.keep, c2 = _rewrite_zero_loads_expr(s.keep, repl)
+      stmt_changed = c1 or c2
+    elif isinstance(s, IndexExpand):
+      s.n, c1 = _rewrite_zero_loads_expr(s.n, repl)
+      s.count, c2 = _rewrite_zero_loads_expr(s.count, repl)
+      c3 = False
+      new_vals = []
+      for buf, val in s.values:
+        nv, c = _rewrite_zero_loads_expr(val, repl)
+        new_vals.append((buf, nv))
+        c3 |= c
+      if c3:
+        s.values[:] = new_vals
+      stmt_changed = c1 or c2 or c3
+    elif isinstance(s, IndexScan):
+      s.n, c1 = _rewrite_zero_loads_expr(s.n, repl)
+      c2 = _rewrite_fold_zero_loads(s.fold, repl)
+      stmt_changed = c1 or c2
+    elif isinstance(s, IndexWavefront):
+      new_shape = []
+      c1 = False
+      for d in s.shape:
+        nd, c = _rewrite_zero_loads_expr(d, repl)
+        new_shape.append(nd)
+        c1 |= c
+      if c1:
+        s.shape = tuple(new_shape)
+      new_bounds = []
+      c2 = False
+      for bnd in s.boundaries:
+        nb = []
+        for e in bnd:
+          ne, c = _rewrite_zero_loads_expr(e, repl)
+          nb.append(ne)
+          c2 |= c
+        new_bounds.append(tuple(nb))
+      if c2:
+        s.boundaries = tuple(new_bounds)
+      new_init = []
+      c3 = False
+      for e in s.initial:
+        ne, c = _rewrite_zero_loads_expr(e, repl)
+        new_init.append(ne)
+        c3 |= c
+      if c3:
+        s.initial = tuple(new_init)
+      new_vals = []
+      c4 = False
+      for e in s.next_vals:
+        ne, c = _rewrite_zero_loads_expr(e, repl)
+        new_vals.append(ne)
+        c4 |= c
+      if c4:
+        s.next_vals = tuple(new_vals)
+      c5 = False
+      if s.band is not None:
+        s.band, c5 = _rewrite_zero_loads_expr(s.band, repl)
+      stmt_changed = c1 or c2 or c3 or c4 or c5
+    elif isinstance(s, IndexScatter):
+      new_shape = []
+      c1 = False
+      for d in s.shape:
+        nd, c = _rewrite_zero_loads_expr(d, repl)
+        new_shape.append(nd)
+        c1 |= c
+      if c1:
+        s.shape = tuple(new_shape)
+      s.dest_size, c2 = _rewrite_zero_loads_expr(s.dest_size, repl)
+      s.target, c3 = _rewrite_zero_loads_expr(s.target, repl)
+      c4 = False
+      if s.where is not None:
+        s.where, c4 = _rewrite_zero_loads_expr(s.where, repl)
+      c5 = False
+      for u in s.updates:
+        u.value, c = _rewrite_zero_loads_expr(u.value, repl)
+        c5 |= c
+        if u.fold is not None:
+          c5 |= _rewrite_fold_zero_loads(u.fold, repl)
+      stmt_changed = c1 or c2 or c3 or c4 or c5
+    elif isinstance(s, IndexTile):
+      c1 = False
+      for stg in s.stages:
+        stg.value, c = _rewrite_zero_loads_expr(stg.value, repl)
+        c1 |= c
+      stmt_changed = c1
+    if stmt_changed:
+      changed = True
+      modified.append(s)
+
+  if changed and ctx is not None:
+    ctx.notify_block_changed(modified=modified)
+  return changed
+
+
 def dead_code(fn: ir.Function, options, ctx=None) -> None:
   """Remove dead operators and allocations nobody reads."""
+  fold_readonly_zero_allocs(fn, ctx=ctx)
   gone: set[int] = set()
   for _ in range(8):  # removing one dead operator can make its producers dead too
     live = ctx.def_use.live_vars() if ctx is not None else read_vars(fn)
@@ -394,4 +764,13 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
       break
 
 
-__all__ = ["buffer_liveness", "dead_code", "drop_buffers", "has_effects", "pure_writes_only", "read_vars", "sweep"]
+__all__ = [
+  "buffer_liveness",
+  "dead_code",
+  "drop_buffers",
+  "fold_readonly_zero_allocs",
+  "has_effects",
+  "pure_writes_only",
+  "read_vars",
+  "sweep",
+]

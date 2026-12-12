@@ -158,11 +158,117 @@ class HostEmitter(CFamilyEmitter):
     self.graph_safe: bool = False
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
+    self._simd_depth: int = 0
+    self._simd_ind_vars: set[int] = set()
+    self._simd_body_defs: set[int] = set()
 
   def math_fn(self, op: str, t: ScalarType) -> str:
     if t.name == "float32" and op in ("exp", "tanh", "log"):
       return f"parakeet_simd_{op}f"
     return super().math_fn(op, t)
+
+  _UNSAFE_EAGER_OPS = frozenset({"div", "floordiv", "mod", "fmod", "pow", "lshift", "rshift"})
+  _CMP_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge"})
+
+  @staticmethod
+  def _is_affine_loop_index(e: ir.Expr, ind_vars: set[int], body_defs: set[int]) -> tuple[bool, bool]:
+    """Return ``(ok, uses_ind_var)``: True iff ``e`` is a pure affine expression of
+    enclosing loop induction vars and loop-invariant vars (no loads, calls, selects,
+    or loop-body-defined locals)."""
+    if isinstance(e, ir.Const):
+      return True, False
+    if isinstance(e, ir.Var):
+      if e.uid in body_defs:
+        return False, False
+      return True, e.uid in ind_vars
+    if isinstance(e, ir.Cast):
+      return HostEmitter._is_affine_loop_index(e.arg, ind_vars, body_defs)
+    if isinstance(e, ir.Prim) and e.op in ("add", "sub", "mul", "neg"):
+      uses_ind = False
+      for a in e.args:
+        ok, u = HostEmitter._is_affine_loop_index(a, ind_vars, body_defs)
+        if not ok:
+          return False, False
+        uses_ind |= u
+      return True, uses_ind
+    return False, False
+
+  @staticmethod
+  def _lhs_guards_load(e: ir.Expr, ind_vars: set[int]) -> bool:
+    """Conservatively return True if ``e`` may be a bounds or validity guard
+    (e.g. a comparison mentioning an active induction variable outside a ``Load``
+    index, or a bare ``Bool`` variable like ``in_bounds`` / ``nonempty``)."""
+    if isinstance(e, ir.Load):
+      return False
+    if isinstance(e, ir.Var):
+      return e.type.kind == "b" or e.uid in ind_vars
+    if isinstance(e, ir.Prim):
+      if e.op in HostEmitter._CMP_OPS:
+        return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+      return any(HostEmitter._lhs_guards_load(a, ind_vars) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return HostEmitter._lhs_guards_load(e.arg, ind_vars)
+    return False
+
+  @staticmethod
+  def _expr_mentions_ind_outside_load(e: ir.Expr, ind_vars: set[int]) -> bool:
+    if isinstance(e, ir.Load):
+      return False
+    if isinstance(e, ir.Var):
+      return e.uid in ind_vars
+    if isinstance(e, ir.Prim):
+      return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return HostEmitter._expr_mentions_ind_outside_load(e.arg, ind_vars)
+    if isinstance(e, ir.RtCall):
+      return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+    return False
+
+  def _can_bitwise_simd_bool(self, lhs: ir.Expr, rhs: ir.Expr) -> bool:
+    """True iff ``lhs && rhs`` / ``lhs || rhs`` inside a ``ForRange(simd=True)`` loop
+    can safely evaluate ``rhs`` unconditionally as bitwise ``&`` / ``|`` without
+    risking traps, division by zero, or unguarded out-of-bounds loads."""
+    has_load = False
+    for x in ir.walk_expr(rhs):
+      if isinstance(x, ir.RtCall):
+        return False
+      if isinstance(x, ir.Prim) and x.op in self._UNSAFE_EAGER_OPS:
+        return False
+      if isinstance(x, ir.Load):
+        has_load = True
+        ok, uses_ind = self._is_affine_loop_index(x.index, self._simd_ind_vars, self._simd_body_defs)
+        if not ok or not uses_ind:
+          return False
+    if has_load and self._lhs_guards_load(lhs, self._simd_ind_vars):
+      return False
+    return True
+
+  def prim(self, e: ir.Prim) -> str:
+    if self._simd_depth > 0 and e.op in ("and", "or") and len(e.args) == 2 and e.type.kind == "b":
+      lhs, rhs = e.args
+      if self._can_bitwise_simd_bool(lhs, rhs):
+        args = [self.unpack(self.expr(a), a.type) for a in e.args]
+        sym = "&" if e.op == "and" else "|"
+        return f"((bool)((int)({args[0]}) {sym} (int)({args[1]})))"
+    return super().prim(e)
+
+  def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
+    saved_depth = self._simd_depth
+    saved_ind = self._simd_ind_vars
+    saved_defs = self._simd_body_defs
+    try:
+      self._simd_ind_vars = saved_ind | {s.var.uid}
+      if s.simd:
+        self._simd_depth = saved_depth + 1
+        body_defs = set(defined_vars(s.body, into_parloops=False)) - {s.var.uid}
+        self._simd_body_defs = saved_defs | body_defs
+      else:
+        self._simd_depth = 0
+      super().for_range_body(s, out, indent)
+    finally:
+      self._simd_depth = saved_depth
+      self._simd_ind_vars = saved_ind
+      self._simd_body_defs = saved_defs
 
   # ---- statements ----------------------------------------------------------
 

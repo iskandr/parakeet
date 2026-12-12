@@ -336,8 +336,11 @@ class CFamilyEmitter:
     if pragma:
       out.append(f"{pad}{pragma}")
     out.append(f"{pad}for ({i} = {start}; {cond}; {inc}) {{")
-    self.block(s.body, out, indent + 1)
+    self.for_range_body(s, out, indent + 1)
     out.append(f"{pad}}}")
+
+  def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
+    self.block(s.body, out, indent)
 
   def loop_pragma(self, s: ir.ForRange) -> str | None:
     return None

@@ -673,7 +673,7 @@ def test_auto_footprint_cache_key_ignores_non_alloc_scalar_step_counter(monkeypa
 
   @par.jit
   def alloc_sized_by_n(x, n):
-    tmp = np.zeros(n, dtype=np.float32)
+    tmp = np.cumsum(np.arange(n, dtype=np.float32))
     return np.sum(x) + np.sum(tmp)
 
   @par.jit
