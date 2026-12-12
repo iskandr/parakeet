@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.18
+
+- **SciPy and NumPy compatibility fixes (#472, fixes #409, #410, #411, #412, #413, #414, #415, #416):**
+  - Fixed SciPy upper-triangular Cholesky (`lower=False`) conjugation/layout, QR/`lstsq` output shapes, float32 QR overflow scaling, identity `lfilter` `inf -> NaN` edge handling, empty `logsumexp`, and eager `gamma`/`logit` (`parakeet/scipy.py`).
+  - Added NumPy `random` and `convolve` argument/edge guards (`parakeet/lib/numpy_lib.py`).
+- **Refreshed `v1.53.18` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.18` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.92 ms`** (**1.68× faster than `torch.compile SDPA TF32`** `3.22 ms` and **1.31× faster than `JAX jit TF32`** `2.52 ms`), A100 `nanoGPT` medium TF32 **`6.58 ms`** (faster than `JAX jit TF32` `7.12 ms`), A100 `nanoGPT` large `batched` TF32 **`19.96 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`32.73 ms`** (**1.74× faster than `torch.compile`** `56.80 ms`), and CPU32 `1-NN` (`par.*`) **`359.4 ms`** (**4.97× faster than Faiss** `1,785.0 ms` and **4.61× faster than Numba** `1,655.9 ms`).
+
 ## 1.53.17
 
 - **Arrow/pandas/AnnData/SciPy silent data fixes, PyTorch `Conv1d` VJP, CPU `flash_monoid`, and `*list` unpacking (#445, fixes #401, #402, #403, #408, #417, #420):**
