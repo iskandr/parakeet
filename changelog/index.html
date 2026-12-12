@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15319" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.19
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15318" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3535,6 +3546,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15319" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.19
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15318" class="md-nav__link">
@@ -5440,6 +5462,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15319">1.53.19<a class="headerlink" href="#15319" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>pandas, xarray, and nested RaggedArray compatibility fixes (#473, fixes #404, #405, #406, #407):</strong></li>
+<li>Fixed pandas <code>idxmin</code>/<code>idxmax</code> label return semantics and float reduction/<code>cumsum</code> <code>skipna</code> handling (<code>parakeet/pandas.py</code>, <code>#404</code>, <code>#405</code>).</li>
+<li>Fixed xarray <code>NaN</code> coordinate alignment (<code>parakeet/xarray.py</code>, <code>#406</code>).</li>
+<li>Fixed Awkward/Arrow nested ragged boolean selection (<code>parakeet/arrow.py</code>, <code>#407</code>).</li>
+<li><strong>Refreshed <code>v1.53.19</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.19</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.71 ms</code></strong> (<strong>1.54× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.64 ms</code> and <strong>1.23× faster than <code>JAX jit TF32</code></strong> <code>2.10 ms</code>), A100 <code>nanoGPT</code> large <code>batched</code> TF32 <strong><code>20.75 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>29.60 ms</code></strong> (<strong>1.70× faster than <code>torch.compile</code></strong> <code>50.42 ms</code>, faster than <code>JAX jit</code> <code>29.82 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>442.2 ms</code></strong> (<strong>4.12× faster than Numba</strong> <code>1,823.9 ms</code> and <strong>3.24× faster than Faiss</strong> <code>1,433.6 ms</code>).</li>
+</ul>
 <h2 id="15318">1.53.18<a class="headerlink" href="#15318" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>SciPy and NumPy compatibility fixes (#472, fixes #409, #410, #411, #412, #413, #414, #415, #416):</strong></li>
