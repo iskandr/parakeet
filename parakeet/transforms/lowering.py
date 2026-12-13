@@ -5020,7 +5020,9 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   walk_block(fn.body)
 
 
-def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None) -> None:
+def lower(
+  fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None, coalesce_parloops: bool = True
+) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results
 
@@ -5037,7 +5039,8 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
   from .index_simplify import simplify_lowered_indices
 
   simplify_lowered_indices(fn)
-  coalesce_cpu_parloops(fn, target=target)
+  if coalesce_parloops:
+    coalesce_cpu_parloops(fn, target=target)
 
 
 __all__ = [
