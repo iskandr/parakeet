@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.21
+
+- **Exclude adaptive CUDA Graph probe steps from `nanoGPT` steady-state benchmark samples (#471, fixes #390):**
+  - Updated `benchmarks/nanogpt_bench.py` warmup so adaptive CUDA Graph probe steps run before timed steady-state sampling begins, ensuring clean steady-state latency medians and IQRs.
+- **Refreshed `v1.53.21` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.21` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.87 ms`** (**1.78× faster than `torch.compile SDPA TF32`** `5.11 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`7.46 ms`** (**1.44× faster than `torch.compile SDPA TF32`** `10.73 ms`, faster than `torch.compile TF32` `7.64 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`32.66 ms`** (**1.75× faster than `torch.compile`** `57.14 ms`, faster than PyTorch eager `32.74 ms`), and CPU32 `1-NN` (`par.*`) **`360.3 ms`** (**4.46× faster than Numba** `1,608.0 ms`, **3.92× faster than Faiss** `1,413.4 ms`, and **2.25× faster than JAX jit blocked GEMM** `810.7 ms`).
+
 ## 1.53.20
 
 - **PyTorch `squeeze`/`view`/`flatten`, `einops`, and `opt_einsum` compatibility fixes (#474, fixes #418, #421, #422, #423):**
