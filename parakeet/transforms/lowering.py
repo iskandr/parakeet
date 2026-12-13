@@ -5034,8 +5034,10 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
   if target is not None and target.is_gpu:
     sink_gpu_scalar_loads(fn, target)
   from .index_simplify import simplify_lowered_indices
+  from .licm import hoist_for_range_invariants
 
   simplify_lowered_indices(fn)
+  hoist_for_range_invariants(fn, target=target)
 
 
 __all__ = [
