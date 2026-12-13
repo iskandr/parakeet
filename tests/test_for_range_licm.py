@@ -41,22 +41,29 @@ def test_licm_hoists_sqrt_and_mean_in_layernorm_fwd_and_bwd():
   y = ((x - mean) / np.sqrt(var + np.float32(1e-5))) * gamma + beta
   np.testing.assert_allclose(val, np.sum(y * y), rtol=1e-4, atol=1e-4)
 
-  # Finite-difference check on a slice of x, gamma, beta
-  eps = np.float32(1e-3)
+  # Float64 finite-difference reference check (avoids float32 cancellation in sum(y*y))
+  def _ref_loss_f64(xv, gv, bv):
+    x64, g64, b64 = xv.astype(np.float64), gv.astype(np.float64), bv.astype(np.float64)
+    m64 = np.mean(x64, axis=-1, keepdims=True)
+    v64 = np.mean((x64 - m64) ** 2, axis=-1, keepdims=True)
+    y64 = ((x64 - m64) / np.sqrt(v64 + 1e-5)) * g64 + b64
+    return float(np.sum(y64 * y64))
+
+  eps = 1e-5
   for r, c in ((0, 0), (3, 17), (15, 63)):
-    xp = x.copy()
-    xm = x.copy()
+    xp = x.astype(np.float64)
+    xm = x.astype(np.float64)
     xp[r, c] += eps
     xm[r, c] -= eps
-    fd = (float(val_and_grad((xp, gamma, beta))[0]) - float(val_and_grad((xm, gamma, beta))[0])) / (2 * float(eps))
-    np.testing.assert_allclose(gx[r, c], fd, rtol=2e-2, atol=2e-2)
+    fd = (_ref_loss_f64(xp, gamma, beta) - _ref_loss_f64(xm, gamma, beta)) / (2 * eps)
+    np.testing.assert_allclose(float(gx[r, c]), fd, rtol=1e-3, atol=1e-3)
   for c in (0, 19, 63):
-    gp = gamma.copy()
-    gm = gamma.copy()
+    gp = gamma.astype(np.float64)
+    gm = gamma.astype(np.float64)
     gp[c] += eps
     gm[c] -= eps
-    fd = (float(val_and_grad((x, gp, beta))[0]) - float(val_and_grad((x, gm, beta))[0])) / (2 * float(eps))
-    np.testing.assert_allclose(gg[c], fd, rtol=2e-2, atol=2e-2)
+    fd = (_ref_loss_f64(x, gp, beta) - _ref_loss_f64(x, gm, beta)) / (2 * eps)
+    np.testing.assert_allclose(float(gg[c]), fd, rtol=1e-3, atol=1e-3)
 
   spec = val_and_grad.specialize((x, gamma, beta))
   src = spec.source
