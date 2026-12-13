@@ -242,10 +242,29 @@ def test_vendor_workspace_accounting_cublaslt_vs_elementwise_and_flags():
     assert est_el.workspace_bytes == 0
     assert est_el.matched_ops == 0
 
+    @par.jit(backend="cuda")
+    def _custom_semiring(a, b):
+      return np.sum(np.abs(a[:, None, :] - b[None, :, :]), axis=-1)
+
+    # Large FP32 tanh(a @ b) splits its nonlinear epilogue under blas=True (reserving 32 MiB cuBLASLt workspace),
+    # whereas blas=False or a non-bilinear contraction stays a fused compiled tile (0 workspace).
     spec_th, leaves_th, _ = _fused_tanh._prepare((a, b), {}, "cuda")
     est_th = engine.estimate_vendor_workspace(spec_th, "cuda", build_shape_env(spec_th.function, leaves_th))
-    assert est_th.workspace_bytes == 0
-    assert est_th.matched_ops == 0
+    assert est_th.workspace_bytes == CUBLASLT_WORKSPACE_BYTES
+    assert est_th.matched_ops == 1
+
+    with par.options(blas=False):
+      spec_th_nb, leaves_th_nb, _ = _fused_tanh._prepare((a, b), {}, "cuda")
+      est_th_nb = engine.estimate_vendor_workspace(
+        spec_th_nb, "cuda", build_shape_env(spec_th_nb.function, leaves_th_nb)
+      )
+      assert est_th_nb.workspace_bytes == 0
+      assert est_th_nb.matched_ops == 0
+
+    spec_nb, leaves_nb, _ = _custom_semiring._prepare((a[:64, :32], b[:64, :32]), {}, "cuda")
+    est_nb = engine.estimate_vendor_workspace(spec_nb, "cuda", build_shape_env(spec_nb.function, leaves_nb))
+    assert est_nb.workspace_bytes == 0
+    assert est_nb.matched_ops == 0
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
