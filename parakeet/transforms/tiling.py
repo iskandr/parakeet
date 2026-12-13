@@ -2031,6 +2031,11 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
     for e in ir.stmt_exprs(t)
     for x in ir.walk_expr(e)
   )
+  # When tensor_cores=False (FP32 exact), cuBLASLt already fuses pure additive
+  # bias/residual epilogues directly without splitting; only split nonlinear
+  # floating-point epilogues that cuBLASLt cannot absorb.
+  if not target.tensor_cores and not has_nonlinear_epilogue:
+    return None
   if depth < 256 or elements < 65536:
     if not has_nonlinear_epilogue:
       return None
@@ -2570,7 +2575,7 @@ def tile_block(
       out.append(s)
     else:
       separate = None
-      if allow_epilogue_split and target is not None and target.kind == "cuda" and target.tensor_cores:
+      if allow_epilogue_split and target is not None and target.kind == "cuda":
         separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
       out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
   return out
