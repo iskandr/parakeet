@@ -856,6 +856,7 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
     if init is not None:
       res = combine(cast(init, a.elt), a)
     else:
+      a = _use(el, a)
       res = el.delayed(a.elt, a.shape, lambda idx: el.elem(a, idx), roots=el.get_roots(a), cost=a.cost)
     return _keepdims(el, res, a, axes, keepdims)
 
@@ -1034,7 +1035,7 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
     threads = el.can_parallel((n,))
     body: list = []
     scope = el.new_scope("loop")
-    with el.in_block(body, scope, loop=True, par=threads):
+    with el.in_block(body, scope, loop=True, par=threads, full_axes=((index, n),)):
       value = el.tmp(el.elem(v, (index,)), "x")
 
     best_a, cand_b = Var("best", v.elt), Var("x", v.elt)
@@ -1210,6 +1211,7 @@ def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
   """``a`` with position ``index[...]`` picked along ``axis`` at every element."""
   k = norm_axis(el, axis, a.rank)
   el.consume(a)
+  el.consume(index)
 
   def at(idx):
     j = cast(el.tmp(el.elem(index, idx), "j"), I)
