@@ -1684,6 +1684,10 @@ def isclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
     UF["add"], [atol, el.apply_ufunc(UF["mul"], [rtol, el.apply_ufunc(UF["abs"], [convert(el, Float64, b)])])]
   )
   close = el.apply_ufunc(UF["le"], [diff, tol])
+  finite_a = el.apply_ufunc(UF["isfinite"], [a])
+  finite_b = el.apply_ufunc(UF["isfinite"], [b])
+  both_finite = el.apply_ufunc(UF["logical_and"], [finite_a, finite_b])
+  close = el.apply_ufunc(UF["logical_and"], [both_finite, close])
   same = el.apply_ufunc(UF["eq"], [a, b])  # also true for equal infinities
   res = el.apply_ufunc(UF["logical_or"], [close, same])
   if el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan:
