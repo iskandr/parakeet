@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.53.20
+
+- **PyTorch `squeeze`/`view`/`flatten`, `einops`, and `opt_einsum` compatibility fixes (#474, fixes #418, #421, #422, #423):**
+  - Fixed PyTorch `squeeze`/`view`/`flatten` shape validation and inference edge cases (`parakeet/torch.py`, `parakeet/frontend/arrays.py`, `#418`).
+  - Added full `einops` grouped ellipsis, `parse_shape`, `pack`, and `unpack` support (`parakeet/lib/einops_lib.py`, `#421`, `#422`).
+  - Added `opt_einsum` `contract_path` and `contract_expression` compatibility (`#423`).
+- **Refreshed `v1.53.20` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.20` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.70 ms`** (**1.34× faster than `JAX jit TF32`** `8.94 ms` and **1.23× faster than `torch.compile SDPA TF32`** `8.26 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`2.94 ms`** (**1.70× faster than `torch.compile SDPA TF32`** `5.00 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`30.81 ms`** (**1.92× faster than `torch.compile`** `59.00 ms`), and CPU32 `1-NN` (`par.*`) **`348.2 ms`** (**4.44× faster than Numba** `1,546.7 ms` and **2.64× faster than Faiss** `917.9 ms`).
+
 ## 1.53.19
 
 - **pandas, xarray, and nested RaggedArray compatibility fixes (#473, fixes #404, #405, #406, #407):**
