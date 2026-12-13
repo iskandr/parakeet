@@ -817,7 +817,7 @@ def should_split_gpu_reduce(
   if all(isinstance(d, Const) for d in m.extent) and math.prod(d.value for d in m.extent) < 128:
     return False
   is_warp_row = extract_warp_reduce_plan(s, m, target) is not None
-  min_threads = max(target.num_compute_units * 8, 128) if is_warp_row else max(target.num_compute_units * 256, 4096)
+  min_threads = max(target.num_compute_units * 8, 256) if is_warp_row else max(target.num_compute_units * 256, 4096)
   if all(isinstance(d, Const) for d in s.shape) and math.prod(d.value for d in s.shape) >= min_threads:
     return False
   if facts is not None and facts.has_dim_facts():
@@ -920,7 +920,7 @@ def split_gpu_reduce(
   red_total = lp.tmp(iprod(red_shape), "red_n")
   min_threads = max(target.num_compute_units * 256, 4096)
   is_warp_row = extract_warp_reduce_plan(s, m, target) is not None
-  row_thresh = max(target.num_compute_units * 8, 128) if is_warp_row else min_threads
+  row_thresh = max(target.num_compute_units * 8, 256) if is_warp_row else min_threads
   always_split = False
   if facts is not None and facts.has_dim_facts():
     out_info, out_deps = facts.dim_info(iprod(s.shape))

@@ -589,9 +589,9 @@ def test_pairwise_1nn_cuda_footprint_exact_and_chunk_within_budget(n_r, monkeypa
     assert chunk_rep.unknown_allocs == ()
     assert chunk_rep.peak_bytes <= budget
 
-    # Also verify conditional gpart/gcpart branch inside ir.If when Q < 4096 and ref_tiles >= 1024
+    # Also verify conditional gpart/gcpart branch inside ir.If when Q is small enough to split and ref_tiles >= 1024
     if n_r == 512:
-      q_small = np.empty((2048, d), dtype=np.float32)
+      q_small = np.empty((64, d), dtype=np.float32)
       r_big = np.empty((65536, d), dtype=np.float32)
       rep_br = estimate_peak_footprint(spec.function, [q_small, r_big])
       assert rep_br.unknown_allocs == ()
