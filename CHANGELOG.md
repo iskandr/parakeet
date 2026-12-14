@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.53.24
+
+- **Fusion soundness: mutation ordering, delayed view aliasing, complex in-place atomicity, and deferred gather bounds checks (#555, fixes #529, #530, #531, #532):**
+  - Preserved mutation ordering after delayed uses in `parakeet/frontend/elab.py` and `parakeet/frontend/arrays.py`, and fixed SSA vertical/nested-reduce/scan fusion passes in `parakeet/ssa/passes.py` to treat `ssa.BridgeToBuf` as a memory barrier so reads never sink past in-place writes (`#529`).
+  - Tracked delayed view ancestry (`delayed_view_parent`) across `remap` and view-compatible `reshape` plus multi-return shared-memory alias checks so writes through computed views update their base array while read-only view chains stay fully fused (`#530`).
+  - Added atomic `store_complex_array` and `setitem_complex` lowering so in-place complex updates (`z *= 1j`, etc.) evaluate both real and imaginary components before writing in a single fused loop when disjoint (`#531`).
+  - Added deferred `_GatherCheck` bounds validation with zero extra loops for full-domain gathers, `nonzero1d`, and O(1) permutation checks for `argsort`, while flushing checks on partial/unused reads, early returns, and index mutations (`#532`).
+- **Refreshed `v1.53.24` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.24` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.964 ms`** (**1.64× faster than `torch.compile SDPA TF32`** `3.221 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.039 ms`**, A100 `nanoGPT` large `par.nn.Module` TF32 **`21.624 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`27.823 ms`** (**1.22× faster than `torch.compile`** `33.980 ms` and **1.13× faster than `JAX jit`** `31.409 ms`), and CPU32 `1-NN` (`par.*`) **`383.6 ms`** (**6.24× faster than Faiss** `2,392.7 ms`, **4.46× faster than Numba** `1,710.7 ms`, and **2.29× faster than `JAX jit` blocked GEMM** `877.4 ms`).
+
 ## 1.53.23
 
 - **Array ownership, in-place casts/rank, lazy `assert` messages, `ravel` copy, and read-only `broadcast_to` (#557, fixes #533, #534, #535, #536, #537, #538):**
