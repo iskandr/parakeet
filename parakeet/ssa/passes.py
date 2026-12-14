@@ -259,6 +259,15 @@ def _stmt_all_defined_ssa_uids(s: ssa.Stmt) -> set[int]:
   return {v.uid for sub in walk_ssa_stmts([s]) for v in ssa_stmt_defs(sub)}
 
 
+def _stmt_is_memory_barrier(s: ssa.Stmt) -> bool:
+  """True if ``s`` (or any nested statement) can mutate a bridged or legacy
+  buffer in memory (``BridgeToBuf``, ``LegacyStmt``, ``CallSub``)."""
+  for sub in walk_ssa_stmts([s]):
+    if isinstance(sub, (ssa.LegacyStmt, ssa.CallSub, ssa.BridgeToBuf)):
+      return True
+  return False
+
+
 def _fold_is_associative(fold: ir.Fold) -> tuple[bool, bool, str | None]:
   """Return ``(associative, commutative, canonical_op)`` inferred via ``analyze_combiner_ir``."""
   laws = classify_fold_laws(fold)
@@ -1220,7 +1229,7 @@ def ssa_fuse_vertical(fn: ssa.Function) -> bool:
           blocked = False
           for j in range(i + 1, len(block)):
             cand = block[j]
-            if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+            if _stmt_is_memory_barrier(cand):
               blocked = True
               break
             c_counts = _count_uses_in_stmt(cand, res_uids)
@@ -1855,7 +1864,7 @@ def _flatten_reduce_map_reduce_in_block(
         blocked = False
         for j in range(i + 1, len(block)):
           cand = block[j]
-          if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+          if _stmt_is_memory_barrier(cand):
             blocked = True
             break
           if _stmt_uses_ssa_uids(cand, {p_res.uid}):
@@ -2303,7 +2312,7 @@ def _eliminate_terminal_scans_in_block(
             blocked = False
             for j in range(i + 1, len(block)):
               cand = block[j]
-              if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+              if _stmt_is_memory_barrier(cand):
                 blocked = True
                 break
               if _stmt_uses_ssa_uids(cand, {scan_val.uid}):
@@ -2357,7 +2366,7 @@ def _eliminate_terminal_scans_in_block(
           if fold_info is not None:
             new_fold, is_par = fold_info
             n_expr = rec.shape[0]
-            blocked = any(isinstance(st, (ssa.LegacyStmt, ssa.CallSub)) for st in block[i + 1 :])
+            blocked = any(_stmt_is_memory_barrier(st) for st in block[i + 1 :])
             if not blocked:
               for r_idx, ret in enumerate(fn.results):
                 if (
