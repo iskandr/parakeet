@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.53.25
+
+- **Numerical semantics, dtype promotion, and unsupported `out=` validation (#558, fixes #542, #543, #544, #545, #546, #547):**
+  - Honored explicit ufunc `dtype=` calculation loops and NumPy `same_kind` casting rules in `parakeet/frontend/elab.py` so e.g. `np.multiply(int8_a, int8_b, dtype=np.int64)` promotes inputs before multiplying (`#542`).
+  - Promoted dynamic negative Python integer exponents to `float64` and raised `ValueError` for negative exponents in strong signed integer arrays (`#543`).
+  - Guarded `np.isclose` / `np.allclose` relative-tolerance comparisons with `isfinite(b)` so opposite infinities never compare close (`#544`).
+  - Added exact 64-bit round-half-to-even integer `np.round` for `decimals < 0` with proper copy semantics (`#545`).
+  - Honored integer `dtype=` in `np.mean` (`#546`) and rejected unsupported `out=` across all 17 NumPy reductions/scans/clip/round (also fixing 3 internal positional `amin`/`amax` calls in `wavefront_lib.py` and `spatial_lib.py`, `#547`).
+- **Refreshed `v1.53.25` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.25` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.080 ms`** (**1.95× faster than `torch.compile SDPA TF32`** `4.065 ms` and **1.24× faster than `JAX jit TF32`** `2.569 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`7.231 ms`** (faster than `JAX jit TF32` `7.357 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`20.381 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`35.597 ms`** (**1.65× faster than `torch.compile`** `58.674 ms` and faster than `JAX jit` `37.888 ms`), and CPU32 `1-NN` (`par.*`) **`362.3 ms`** (**4.70× faster than Numba** `1,703.5 ms`, **2.43× faster than `JAX jit` blocked GEMM** `881.8 ms`, and **1.92× faster than Faiss** `694.9 ms`).
+
 ## 1.53.24
 
 - **Fusion soundness: mutation ordering, delayed view aliasing, complex in-place atomicity, and deferred gather bounds checks (#555, fixes #529, #530, #531, #532):**
