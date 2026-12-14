@@ -325,10 +325,8 @@ def to_python_scalar(el, type: ScalarType, x: Expr) -> Expr:
 def call_ufunc(el, uf: prims.UFunc, *args, dtype=None, out=None, where=None):
   if out is not None or where is not None:
     raise el.error(UnsupportedError, f"the 'out' and 'where' arguments of {uf.name} are not supported")
-  res = el.apply_ufunc(uf, list(args), python=False)
-  if dtype is not None:
-    res = convert(el, el.as_dtype(dtype), res)
-  return res
+  target = el.as_dtype(dtype) if dtype is not None else None
+  return el.apply_ufunc(uf, list(args), python=False, dtype=target)
 
 
 # ---------------------------------------------------------------------------
