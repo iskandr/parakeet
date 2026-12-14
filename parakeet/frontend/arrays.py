@@ -646,6 +646,7 @@ class ArrayMixin:
       )
       out.view_parent = arr
       out.view_spec = ("remap", tuple(mapping))
+      out.readonly = arr.readonly
       return out
     if not consumed:
       self.check_fresh(arr)
@@ -671,6 +672,13 @@ class ArrayMixin:
     out = self.delayed(arr.elt, shape, fn, roots=arr.roots, cost=arr.cost, origin=arr.origin)
     if out.buf is None:
       out.epoch = arr.epoch
+      base_strides = arr.logical_strides if arr.logical_strides is not None else self.c_strides(arr.shape)
+      lstrides: list[Expr] = [ZERO] * len(shape)
+      for (j, _start, step), s in zip(mapping, base_strides):
+        if j is not None:
+          lstrides[j] = iadd(lstrides[j], imul(step, s))
+      out.logical_strides = tuple(lstrides)
+      out.readonly = arr.readonly
     return out
 
   def settle(self, arr: ArrayVal) -> ArrayVal:
@@ -721,13 +729,14 @@ class ArrayMixin:
     """1-d C-order view of ``arr`` (copying only if it is strided)."""
     return self.reshape(arr, (self.tmp(iprod(arr.shape), "size"),), checked=True)
 
-  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...]):
+  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...], src_strides: tuple[Expr, ...] | None = None):
     """Prove that a reshaped block of adjacent axes has an affine address.
 
     Unchanged leading and trailing dimensions may have arbitrary strides.
     Within the block, increasing the last logical index must advance by a
     constant physical stride, including across each old axis boundary.
     """
+    strides_in = arr.strides if src_strides is None else src_strides
     left = 0
     while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
       left += 1
@@ -740,7 +749,7 @@ class ArrayMixin:
       dim = arr.shape[axis]
       if isinstance(dim, Const) and dim.value == 1:
         continue
-      stride = arr.strides[axis]
+      stride = strides_in[axis]
       if expected is None:
         step = stride
       else:
@@ -749,9 +758,50 @@ class ArrayMixin:
           return None
       expected = imul(stride, dim)
     middle = self.c_strides(shape[left:new_end])
-    return (*arr.strides[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *arr.strides[old_end:])
+    return (*strides_in[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *strides_in[old_end:])
 
-  def reshape(self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False) -> ArrayVal:
+  def _check_view_compatible(self, arr: ArrayVal, shape: tuple[Expr, ...], src_strides: tuple[Expr, ...]) -> None:
+    """Emit a runtime check enforcing PyTorch-style contiguous-subspace view compatibility."""
+    left = 0
+    while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
+      left += 1
+    old_end, new_end = arr.rank, len(shape)
+    while min(old_end, new_end) > left and self.dim_equal(arr.shape[old_end - 1], shape[new_end - 1]):
+      old_end -= 1
+      new_end -= 1
+    expected: Expr | None = None
+    compat: Expr = ops.TRUE
+    for axis in reversed(range(left, old_end)):
+      dim = arr.shape[axis]
+      if isinstance(dim, Const) and dim.value == 1:
+        continue
+      stride = src_strides[axis]
+      if expected is None:
+        expected = imul(stride, dim)
+      else:
+        if isinstance(dim, Const):
+          axis_ok = cmp("eq", stride, expected)
+          expected = imul(stride, dim)
+        else:
+          is_one_d = cmp("eq", dim, 1)
+          axis_ok = ops.lor(is_one_d, cmp("eq", stride, expected))
+          expected = ops.select(is_one_d, expected, imul(stride, dim))
+        compat = ops.land(compat, axis_ok)
+    if len(shape) == arr.rank:
+      same_shape: Expr = ops.TRUE
+      for d1, d2 in zip(arr.shape, shape):
+        same_shape = ops.land(same_shape, cmp("eq", d1, d2))
+      compat = ops.lor(same_shape, compat)
+    self.check(
+      compat,
+      "RuntimeError",
+      "view size is not compatible with input tensor's size and stride "
+      "(at least one dimension spans across two contiguous subspaces). Use .reshape(...) instead.",
+    )
+
+  def reshape(
+    self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False, require_view: bool = False
+  ) -> ArrayVal:
     shape = list(shape)
     arr = self.settle(arr)
     unknown = [k for k, d in enumerate(shape) if isinstance(d, Const) and d.value == -1]
@@ -801,7 +851,13 @@ class ArrayMixin:
         out.inj = arr.inj
         out.view_parent = arr
         out.view_spec = ("reshape", tuple(arr.shape), shape_t)
+        out.readonly = arr.readonly
         return out
+      if require_view:
+        self._check_view_compatible(arr, shape_t, arr.strides)
+    elif require_view and arr.logical_strides is not None:
+      if self.reshape_view_strides(arr, shape_t, src_strides=arr.logical_strides) is None:
+        self._check_view_compatible(arr, shape_t, arr.logical_strides)
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
     src_shape = arr.shape
@@ -1108,6 +1164,7 @@ class ArrayMixin:
 
   def getitem(self, arr: ArrayVal, index):
     items = self._expand_index(arr, index)
+    had_0d_int_array = any(isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind in "iu" for it in items)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
@@ -1138,10 +1195,25 @@ class ArrayMixin:
       and all(j == k and is_zero(start) and is_one(step) for k, (j, start, step) in enumerate(mapping))
       and all(a is b for a, b in zip(shape, arr.shape))
     ):
-      return arr  # x[:], x[...]: same view
-    return self.remap(arr, shape, mapping)
+      out = arr  # x[:], x[...]: same view
+    else:
+      out = self.remap(arr, shape, mapping)
+    if had_0d_int_array:
+      # Indexing with a 0-d integer ndarray is advanced indexing in NumPy and
+      # always returns a copy rather than a view aliasing ``arr``.
+      self.consume(out)
+      return self.delayed(
+        out.elt,
+        out.shape,
+        lambda idx, _r=out: self.elem(_r, idx),
+        roots=self.get_roots(out),
+        cost=out.cost,
+      )
+    return out
 
   def setitem(self, arr: ArrayVal, index, value) -> None:
+    if arr.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self.force_inplace(arr)
     items = self._expand_index(arr, index)
     items = [
@@ -1210,6 +1282,8 @@ class ArrayMixin:
     self.store_array_plain(dest, value)
 
   def store_array_plain(self, dest: ArrayVal, value) -> None:
+    if dest.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     if isinstance(value, ArrayVal):
       if value.rank > dest.rank:
         # NumPy allows leading length-1 dimensions on the right-hand side

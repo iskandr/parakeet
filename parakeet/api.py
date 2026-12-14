@@ -638,6 +638,7 @@ class Specialization:
         return v
       if tag == "a":
         _, elt, rank, pos = next(results_iter)
+        force_ro = bool(len(spec) > 3 and spec[3])
         v = fresh("a")
         dtn = fresh("_dt")
         ns[dtn] = elt.dtype
@@ -652,8 +653,9 @@ class Specialization:
         else:
           sh_s = f"({', '.join(f'io[{pos + 4 + i}]' for i in range(rank))})"
           st_s = f"({', '.join(f'io[{pos + 4 + rank + i}] * {isz}' for i in range(rank))})"
+        ro_arg = ", True" if force_ro else ""
         lines.append(
-          f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref)"
+          f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref{ro_arg})"
         )
         return v
       if tag == "n":
@@ -751,6 +753,7 @@ class Specialization:
         promote_dev,
         input_das,
         self.module.decref,
+        bool(len(spec) > 3 and spec[3]),
       )
     if tag == "byte_rows":
       ids, arena, offsets = (
@@ -778,7 +781,20 @@ class Specialization:
 
 
 def _decode_array_leaf(
-  dtype, typestr, itemsize, shape, strides, kind, ref, data, offset, arrays, promote_dev, input_das, decref
+  dtype,
+  typestr,
+  itemsize,
+  shape,
+  strides,
+  kind,
+  ref,
+  data,
+  offset,
+  arrays,
+  promote_dev,
+  input_das,
+  decref,
+  force_readonly=False,
 ):
   if kind == 2:
     # Zero-host-alloc PARAKEET_DEV_ONLY GPU output: free the 32-byte header immediately
@@ -792,27 +808,27 @@ def _decode_array_leaf(
       return promote_dev._promote_dev_only(uaddr, shape, strides, dtype, nbytes)
     return np.empty(shape, dtype=dtype)
   addr = data + offset * itemsize
-  readonly = False
+  readonly = force_readonly
   if kind == 1:
     in_da = input_das[ref] if input_das is not None else None
     if in_da is not None:
-      if in_da._addr == addr and in_da._shape == shape and in_da._strides == strides:
+      if not force_readonly and in_da._addr == addr and in_da._shape == shape and in_da._strides == strides:
         return in_da if promote_dev is not None else in_da.sync_host()
       if promote_dev is not None and hasattr(in_da, "view_meta"):
         return in_da.view_meta(addr, shape, strides, dtype)
       keep = in_da.sync_host()
     else:
       keep = arrays[ref]
-      if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
+      if not force_readonly and keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
         return keep
-    readonly = not keep.flags.writeable
+    readonly = force_readonly or (not keep.flags.writeable)
     mem = _Memory(
       {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
       keep,
     )
   else:
     mem = _Memory(
-      {"data": (addr, False), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
+      {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
       None,
       decref,
       ref,
@@ -1781,7 +1797,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaves: list = []
     fixups: list = []
     try:
-      arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
+      with sig.adapt_scope():
+        arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cells = self._closure_cells
@@ -2056,8 +2073,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaves: list = []
     fixups: list = []
     try:
-      arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
-      fn_key = sig.classify(self.fn, leaves, fixups)
+      with sig.adapt_scope():
+        arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
+        fn_key = sig.classify(self.fn, leaves, fixups)
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()

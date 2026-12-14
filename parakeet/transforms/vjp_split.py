@@ -76,6 +76,102 @@ class SplitVJP:
   n_saved_scalars: int
   ct_out_indices: tuple[int, ...]
   ct_dtypes: tuple[ScalarType, ...]
+  out_input_deps: tuple[frozenset[int], ...] = ()
+
+
+def _is_float_val(v) -> bool:
+  t = getattr(v, "type", None)
+  elt = getattr(t, "elt", t)
+  return getattr(elt, "kind", None) == "f"
+
+
+def _ssa_output_input_deps(ssa_fn, param_to_arg: dict[int, int]) -> tuple[frozenset[int], ...]:
+  """For each SSA result, return primal argument indices with a non-stopped floating path."""
+  from ..ssa import ir as _ssa
+
+  deps: dict[int, set[int]] = {}
+  for idx, p in enumerate(ssa_fn.params):
+    arg_idx = param_to_arg.get(idx)
+    if arg_idx is not None and _is_float_val(p):
+      deps[p.uid] = {arg_idx}
+
+  def _walk(stmts) -> None:
+    for st in stmts:
+      if isinstance(st, _ssa.StopGrad):
+        deps[st.result.uid] = set()
+        continue
+      if isinstance(st, _ssa.If):
+        _walk(st.then)
+        _walk(st.orelse)
+        for phi in st.phis:
+          s: set[int] = set()
+          for v in (phi.then_val, phi.else_val):
+            for node in _ssa.walk_ssa_expr(v):
+              if isinstance(node, _ssa.Val):
+                s |= deps.get(node.uid, set())
+          if s and _is_float_val(phi.result):
+            deps[phi.result.uid] = s
+        continue
+      if isinstance(st, (_ssa.ForRange, _ssa.While)):
+        for _ in range(2):
+          for carry in st.carries:
+            s = set()
+            for v in (carry.init, carry.next_val):
+              for node in _ssa.walk_ssa_expr(v):
+                if isinstance(node, _ssa.Val):
+                  s |= deps.get(node.uid, set())
+            if s and _is_float_val(carry.iter_arg):
+              deps[carry.iter_arg.uid] = deps.get(carry.iter_arg.uid, set()) | s
+          if isinstance(st, _ssa.While) and st.cond_body:
+            _walk(st.cond_body)
+          _walk(st.body)
+          for carry in st.carries:
+            s = set(deps.get(carry.iter_arg.uid, set()))
+            for node in _ssa.walk_ssa_expr(carry.next_val):
+              if isinstance(node, _ssa.Val):
+                s |= deps.get(node.uid, set())
+            if s and _is_float_val(carry.result):
+              deps[carry.result.uid] = deps.get(carry.result.uid, set()) | s
+        continue
+      if isinstance(st, (_ssa.CustomAD, _ssa.Checkpoint)):
+        in_vals = getattr(st, "inputs", ())
+        in_params = getattr(st, "primal_params", ())
+        for iv, pv in zip(in_vals, in_params):
+          if isinstance(iv, _ssa.Val) and iv.uid in deps:
+            deps[pv.uid] = set(deps[iv.uid])
+        for sub in _ssa.ssa_sub_blocks(st):
+          _walk(sub)
+        out_exprs = getattr(st, "primal_results", ())
+        if out_exprs and len(out_exprs) == len(st.results):
+          for oe, dv in zip(out_exprs, st.results):
+            if _is_float_val(dv):
+              rd: set[int] = set()
+              for node in _ssa.walk_ssa_expr(oe):
+                if isinstance(node, _ssa.Val):
+                  rd |= deps.get(node.uid, set())
+              if rd:
+                deps[dv.uid] = deps.get(dv.uid, set()) | rd
+          continue
+      for sub in _ssa.ssa_sub_blocks(st):
+        _walk(sub)
+      read_deps: set[int] = set()
+      for rv in _ssa.ssa_stmt_reads(st):
+        for node in _ssa.walk_ssa_expr(rv):
+          if isinstance(node, _ssa.Val):
+            read_deps |= deps.get(node.uid, set())
+      if read_deps:
+        for dv in _ssa.ssa_stmt_defs(st):
+          if isinstance(dv, _ssa.Val) and _is_float_val(dv):
+            deps[dv.uid] = deps.get(dv.uid, set()) | read_deps
+
+  _walk(ssa_fn.body)
+  out_deps: list[frozenset[int]] = []
+  for r in ssa_fn.results:
+    if isinstance(r, _ssa.Val) and _is_float_val(r):
+      out_deps.append(frozenset(deps.get(r.uid, ())))
+    else:
+      out_deps.append(frozenset())
+  return tuple(out_deps)
 
 
 def _collect_expr_vars(e: Expr, out: dict[int, Var]) -> None:
@@ -309,6 +405,12 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     )
     bound_args.append(ba)
     slots.append(sl)
+  param_to_arg: dict[int, int] = {}
+  leaf_i = 0
+  for p_i, p in enumerate(sub_primal_params):
+    if isinstance(p, ArrayParam):
+      param_to_arg[p_i] = leaf_i
+      leaf_i += 1
   if not wrt_indices:
     return None
 
@@ -400,6 +502,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     primal_fn._ssa_ad_hooks = hooks
 
     ssa_fn = _fad._lift_and_check_ssa(primal_fn, el=el)
+    out_input_deps = _ssa_output_input_deps(ssa_fn, param_to_arg)
     ad_ssa_fn = ssa_vjp(
       ssa_fn,
       wrt=wrt_indices,
@@ -667,6 +770,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     len(saved_scalars),
     tuple(ct_out_indices),
     tuple(ct_dtypes),
+    out_input_deps,
     cur_static,
     keys,
   )
@@ -706,7 +810,18 @@ def compile_split_vjp(
   if built is None:
     return None
   fwd_elab, bwd_elab, meta = built
-  multiple, n_outputs, res_sources, n_saved_bufs, n_saved_scalars, ct_out_indices, ct_dtypes, _static, keys = meta
+  (
+    multiple,
+    n_outputs,
+    res_sources,
+    n_saved_bufs,
+    n_saved_scalars,
+    ct_out_indices,
+    ct_dtypes,
+    out_input_deps,
+    _static,
+    keys,
+  ) = meta
 
   try:
     _pipeline.run(fwd_elab.function, options)
@@ -734,5 +849,6 @@ def compile_split_vjp(
     n_saved_scalars=n_saved_scalars,
     ct_out_indices=ct_out_indices,
     ct_dtypes=ct_dtypes,
+    out_input_deps=out_input_deps,
   )
   return split, passed

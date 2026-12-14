@@ -14,6 +14,7 @@ import mmap
 import threading
 import types as pytypes
 import weakref
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -353,6 +354,21 @@ def _classify_function(value: pytypes.FunctionType, leaves: list, fixups: list |
   return ("fn", code, id(value.__globals__), tuple(cell_keys))
 
 
+@contextmanager
+def adapt_scope():
+  """Scope per-call boundary adaptation so aliased one-shot streams are materialized once."""
+  prev = getattr(_active, "adapted", None)
+  if prev is not None:
+    yield prev
+    return
+  cache: dict[int, tuple[Any, Any]] = {}
+  _active.adapted = cache
+  try:
+    yield cache
+  finally:
+    _active.adapted = None
+
+
 def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
   """Return the type key of ``value`` and append its runtime leaves to ``leaves``.
 
@@ -637,12 +653,18 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
     return classify(converted, leaves, fixups)
   # Apache Arrow C Data / PyCapsule Interface (PyArrow, Polars, DuckDB, nanoarrow)
   if hasattr(value, "__arrow_c_array__") or hasattr(value, "__arrow_c_stream__"):
+    adapted = getattr(_active, "adapted", None)
+    oid = id(value)
+    if adapted is not None and oid in adapted and adapted[oid][0] is value:
+      return classify(adapted[oid][1], leaves, fixups)
     from ..arrow import from_arrow
 
     try:
       converted = from_arrow(value)
     except Exception as e:  # noqa: BLE001 - foreign Arrow exporters can raise anything
       raise Unsupported(f"could not import Arrow object {type(value).__module__}.{type(value).__name__}: {e}") from None
+    if adapted is not None:
+      adapted[oid] = (value, converted)
     return classify(converted, leaves, fixups)
   # last resort: anything that can present itself as a numeric array
   if hasattr(value, "__array__") or hasattr(value, "__array_interface__"):
