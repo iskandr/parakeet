@@ -1960,6 +1960,26 @@ def _make_prim_fold(op: str, elt: ScalarType) -> ir.Fold:
   return ir.Fold(r, a, a, b, [], ops.prim(op, (a, b), elt), None, op, None)
 
 
+def _hom_needs_nonempty_guard(f_tmpl: ir.Expr, x_var: ir.Var, elt: ScalarType) -> bool:
+  """True if applying ``f_tmpl`` to a floating-point monoid identity on a
+  0-element reduction could produce ``NaN`` (e.g. ``0.0 * inf``, ``0.0 / 0.0``,
+  ``-inf + inf``)."""
+  if elt.kind != "f":
+    return False
+  for n in walk_ssa_expr(f_tmpl):
+    if isinstance(n, ir.Var):
+      if n.uid != x_var.uid:
+        return True
+    elif isinstance(n, ssa.Val):
+      return True
+    elif isinstance(n, ir.Const):
+      if isinstance(n.value, float) and not math.isfinite(n.value):
+        return True
+    elif isinstance(n, ir.Prim) and n.op in ("div", "mod", "fmod", "pow"):
+      return True
+  return False
+
+
 def _try_hoist_homomorphism_from_reduce(
   red: ssa.Reduce,
   *,
@@ -2059,6 +2079,7 @@ def _try_hoist_homomorphism_from_reduce(
     in_law = in_laws[0]
 
     # Empty-axis / neutral identity soundness
+    needs_nonempty_guard = False
     if fold.init is None:
       new_init: ir.Expr | None = None
       new_empty = fold.empty
@@ -2066,6 +2087,11 @@ def _try_hoist_homomorphism_from_reduce(
       if not _init_matches_neutral(fold.init, out_id):
         continue
       if not hom.preserves_identity or in_law.identity is None:
+        continue
+      needs_nonempty_guard = _hom_needs_nonempty_guard(f_tmpl, x_var, elt)
+      if needs_nonempty_guard and red.where is not None:
+        # Masked reduction can have 0 active elements even when red.shape > 0;
+        # applying f(e_in) outside the reduction would turn 0.0 into NaN.
         continue
       new_init = ir.Const(in_law.identity[0], elt_in)
       new_empty = None
@@ -2114,6 +2140,10 @@ def _try_hoist_homomorphism_from_reduce(
     post_vm: dict[int, ir.Expr] = dict(rmap)
     post_vm[x_var.uid] = r_inner
     post_expr = subst_ssa_expr(f_tmpl, post_vm, {})
+    if needs_nonempty_guard and fold.init is not None:
+      if not all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape):
+        non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
+        post_expr = ops.select(non_empty, post_expr, fold.init)
     post_const = ssa.Const(r_orig, post_expr, ir_var=fold.result)
     return new_red, post_const
 

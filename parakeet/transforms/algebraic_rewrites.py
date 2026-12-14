@@ -278,6 +278,23 @@ def _extract_unary_hom_wrapper(val: ir.Expr) -> tuple[ir.Expr, ir.Var, ir.Expr] 
   return None
 
 
+def _ir_hom_needs_nonempty_guard(f_expr: ir.Expr, y_var: ir.Var, elt: ScalarType) -> bool:
+  """True if applying ``f_expr`` to a floating-point monoid identity on an
+  empty reduction could yield ``NaN`` (e.g. ``0.0 * inf`` or ``-inf + inf``)."""
+  if elt.kind != "f":
+    return False
+  for n in ir.walk_expr(f_expr):
+    if isinstance(n, ir.Var):
+      if n.uid != y_var.uid:
+        return True
+    elif isinstance(n, ir.Const):
+      if isinstance(n.value, float) and not math.isfinite(n.value):
+        return True
+    elif isinstance(n, ir.Prim) and n.op in ("div", "mod", "fmod", "pow"):
+      return True
+  return False
+
+
 def _rewrite_reduce_homomorphism(
   red: ir.IndexReduce,
   enclosing_defs: dict[int, ir.Expr],
@@ -362,6 +379,7 @@ def _rewrite_reduce_homomorphism(
     in_law = in_laws[0]
 
     # Empty-axis / identity soundness
+    needs_nonempty_guard = False
     if fold_out.init is None:
       new_init: ir.Expr | None = None
       new_empty = fold_out.empty
@@ -370,6 +388,9 @@ def _rewrite_reduce_homomorphism(
       if not _init_matches_neutral(fold_out.init, out_id):
         continue
       if not hom.preserves_identity or in_law.identity is None:
+        continue
+      needs_nonempty_guard = _ir_hom_needs_nonempty_guard(f_expr, y_var, elt_out)
+      if needs_nonempty_guard and red.where is not None:
         continue
       new_init = ir.Const(in_law.identity[0], elt_in)
       new_empty = None
@@ -400,7 +421,12 @@ def _rewrite_reduce_homomorphism(
       red.where,
       red.schedule,
     )
-    post_assign = ir.Assign(fold_out.result, subst_expr(f_expr, {y_var.uid: res_in}))
+    post_val = subst_expr(f_expr, {y_var.uid: res_in})
+    if needs_nonempty_guard and fold_out.init is not None:
+      if not all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape):
+        non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
+        post_val = ops.select(non_empty, post_val, fold_out.init)
+    post_assign = ir.Assign(fold_out.result, post_val)
     return new_red, post_assign
   return None
 
