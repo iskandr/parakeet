@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.53.23
+
+- **Array ownership, in-place casts/rank, lazy `assert` messages, `ravel` copy, and read-only `broadcast_to` (#557, fixes #533, #534, #535, #536, #537, #538):**
+  - Materialized computed outputs in `parakeet/frontend/elab.py` and `parakeet/frontend/arrays.py` so returned arrays never share mutable buffers with input arrays when aliasing is unsafe (`#533`).
+  - Enforced NumPy same-kind casting and rank-matching rules on in-place augmented assignments (`+=`, `*=`, etc.) (`#534`, `#535`).
+  - Evaluated `assert cond, msg` message expressions lazily only when `cond` fails (`#536`).
+  - Returned a C-contiguous copy from `np.ravel` / `ndarray.ravel` on non-contiguous strided views instead of an aliased strided view (`#537`).
+  - Marked `np.broadcast_to` views `readonly = True`, rejecting in-JIT writes and exposing `flags.writeable = False` on returned NumPy views (`#538`).
+- **Refreshed `v1.53.23` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.23` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.174 ms`** (**1.24× faster than `torch.compile SDPA TF32`** `2.689 ms`), A100 `nanoGPT` medium TF32 **`5.940 ms`** (`5.674 ms` nvcc), A100 `nanoGPT` large `NumPy functional` TF32 **`20.217 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`29.925 ms`** (**2.27× faster than `torch.compile`** `67.923 ms` and faster than `JAX jit` `31.914 ms`), and CPU32 `1-NN` (`par.*`) **`337.4 ms`** (**4.61× faster than Numba** `1,554.5 ms`, **3.26× faster than Faiss** `1,098.3 ms`, and **2.03× faster than `JAX jit` blocked GEMM** `686.4 ms`).
+
 ## 1.53.22
 
 - **General parallel filtered/masked reductions on CPU and GPU (#517):**
