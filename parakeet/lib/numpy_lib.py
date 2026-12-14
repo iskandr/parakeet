@@ -455,9 +455,28 @@ def _reshape_method(el, a, *more, shape=None, order="C"):
 def ravel(el, a, order="C"):
   from ..syntax.records import ComplexArray
 
+  def _ravel_one(arr: ArrayVal) -> ArrayVal:
+    flat = el.flat_view(arr)
+    if flat.buf is not None:
+      s0 = flat.strides[0]
+      n0 = flat.shape[0]
+      is_contig_1d = (isinstance(s0, Const) and s0.value == 1) or (isinstance(n0, Const) and n0.value <= 1)
+      if not is_contig_1d:
+        # Non-contiguous concrete input (e.g. stepped slice x[::2]): NumPy
+        # returns a C-contiguous copy rather than a strided alias.
+        el.consume(flat)
+        return el.delayed(
+          flat.elt,
+          flat.shape,
+          lambda idx, _f=flat: el.elem(_f, idx),
+          roots=el.get_roots(flat),
+          cost=flat.cost,
+        )
+    return flat
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.flat_view(a.re), el.flat_view(a.im))
-  return el.flat_view(_arr(el, a))
+    return ComplexArray(_ravel_one(a.re), _ravel_one(a.im))
+  return _ravel_one(_arr(el, a))
 
 
 @method("flatten")
@@ -588,7 +607,21 @@ def atleast_2d(el, a):
 @register(np.broadcast_to)
 def broadcast_to(el, a, shape):
   a = _arr(el, a)
-  return el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  out = el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  if out is a:
+    if a.buf is not None:
+      out = ArrayVal(a.elt, a.shape, buf=a.buf, offset=a.offset, strides=a.strides, roots=a.roots, contig=a.contig)
+      out.inj = a.inj
+      out.base = a if a.contig else a.base
+      out.view_parent = a
+      out.view_spec = ("remap", tuple((k, ZERO, ONE) for k in range(a.rank)))
+    else:
+      el.consume(a)
+      out = el.delayed(
+        a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost, origin=a.origin
+      )
+  out.readonly = True
+  return out
 
 
 @register(np.flip)

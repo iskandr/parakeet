@@ -714,6 +714,7 @@ class ArrayMixin:
       )
       out.view_parent = arr
       out.view_spec = ("remap", tuple(mapping))
+      out.readonly = arr.readonly
       return out
     if not consumed:
       self.check_fresh(arr)
@@ -746,6 +747,7 @@ class ArrayMixin:
         if j is not None:
           lstrides[j] = iadd(lstrides[j], imul(step, s))
       out.logical_strides = tuple(lstrides)
+      out.readonly = arr.readonly
     return out
 
   def settle(self, arr: ArrayVal) -> ArrayVal:
@@ -918,6 +920,7 @@ class ArrayMixin:
         out.inj = arr.inj
         out.view_parent = arr
         out.view_spec = ("reshape", tuple(arr.shape), shape_t)
+        out.readonly = arr.readonly
         return out
       if require_view:
         self._check_view_compatible(arr, shape_t, arr.strides)
@@ -1241,6 +1244,7 @@ class ArrayMixin:
 
   def getitem(self, arr: ArrayVal, index):
     items = self._expand_index(arr, index)
+    had_0d_int_array = any(isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind in "iu" for it in items)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
@@ -1271,10 +1275,25 @@ class ArrayMixin:
       and all(j == k and is_zero(start) and is_one(step) for k, (j, start, step) in enumerate(mapping))
       and all(a is b for a, b in zip(shape, arr.shape))
     ):
-      return arr  # x[:], x[...]: same view
-    return self.remap(arr, shape, mapping)
+      out = arr  # x[:], x[...]: same view
+    else:
+      out = self.remap(arr, shape, mapping)
+    if had_0d_int_array:
+      # Indexing with a 0-d integer ndarray is advanced indexing in NumPy and
+      # always returns a copy rather than a view aliasing ``arr``.
+      self.consume(out)
+      return self.delayed(
+        out.elt,
+        out.shape,
+        lambda idx, _r=out: self.elem(_r, idx),
+        roots=self.get_roots(out),
+        cost=out.cost,
+      )
+    return out
 
   def setitem(self, arr: ArrayVal, index, value) -> None:
+    if arr.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self.force_inplace(arr)
     self._flush_gather_checks_for(arr)
     items = self._expand_index(arr, index)
@@ -1395,6 +1414,8 @@ class ArrayMixin:
     self.store_array_plain(dest, value)
 
   def store_array_plain(self, dest: ArrayVal, value) -> None:
+    if dest.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self._flush_gather_checks_for(dest)
     if isinstance(value, ArrayVal):
       value = self._strip_leading_ones(dest, value)
@@ -1415,6 +1436,8 @@ class ArrayMixin:
     (in a single fused loop when aliasing permits, or after materializing any
     cross-index-aliasing RHS component).
     """
+    if re_dest.readonly or im_dest.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self._flush_gather_checks_for(re_dest)
     self._flush_gather_checks_for(im_dest)
     dests_disjoint = not self.may_alias(self.get_roots(re_dest), self.get_roots(im_dest))
@@ -1466,6 +1489,8 @@ class ArrayMixin:
   def setitem_complex(self, re_arr: ArrayVal, im_arr: ArrayVal, index, re_val, im_val) -> None:
     """Indexed assignment ``z[index] = (re_val, im_val)`` reading both parts
     before mutating either component."""
+    if re_arr.readonly or im_arr.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self.force_inplace(re_arr)
     self.force_inplace(im_arr)
     self._flush_gather_checks_for(re_arr)
