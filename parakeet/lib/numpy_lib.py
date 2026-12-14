@@ -1126,12 +1126,13 @@ def cumulative_plain(el, a: ArrayVal, axis, op: str):
 
   if a.rank == 0:
     a = el.expand_dims(a, [0])
-  if axis is None or a.rank == 1:
+  k = norm_axis(el, axis, a.rank) if axis is not None else None
+  if k is None or a.rank == 1:
     if a.rank != 1:
       a = el.flat_view(a)
     a = _use(el, a)
     return scan_values(el, a.shape[0], lambda i: el.tmp(el.elem(a, (i,)), "x"), combine, None, "cumulative")
-  return scan_axis(el, a, norm_axis(el, axis, a.rank), combine)
+  return scan_axis(el, a, k, combine)
 
 
 @register(np.cumsum)
