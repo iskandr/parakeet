@@ -455,9 +455,28 @@ def _reshape_method(el, a, *more, shape=None, order="C"):
 def ravel(el, a, order="C"):
   from ..syntax.records import ComplexArray
 
+  def _ravel_one(arr: ArrayVal) -> ArrayVal:
+    flat = el.flat_view(arr)
+    if flat.buf is not None:
+      s0 = flat.strides[0]
+      n0 = flat.shape[0]
+      is_contig_1d = (isinstance(s0, Const) and s0.value == 1) or (isinstance(n0, Const) and n0.value <= 1)
+      if not is_contig_1d:
+        # Non-contiguous concrete input (e.g. stepped slice x[::2]): NumPy
+        # returns a C-contiguous copy rather than a strided alias.
+        el.consume(flat)
+        return el.delayed(
+          flat.elt,
+          flat.shape,
+          lambda idx, _f=flat: el.elem(_f, idx),
+          roots=el.get_roots(flat),
+          cost=flat.cost,
+        )
+    return flat
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.flat_view(a.re), el.flat_view(a.im))
-  return el.flat_view(_arr(el, a))
+    return ComplexArray(_ravel_one(a.re), _ravel_one(a.im))
+  return _ravel_one(_arr(el, a))
 
 
 @method("flatten")
@@ -588,7 +607,21 @@ def atleast_2d(el, a):
 @register(np.broadcast_to)
 def broadcast_to(el, a, shape):
   a = _arr(el, a)
-  return el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  out = el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  if out is a:
+    if a.buf is not None:
+      out = ArrayVal(a.elt, a.shape, buf=a.buf, offset=a.offset, strides=a.strides, roots=a.roots, contig=a.contig)
+      out.inj = a.inj
+      out.base = a if a.contig else a.base
+      out.view_parent = a
+      out.view_spec = ("remap", tuple((k, ZERO, ONE) for k in range(a.rank)))
+    else:
+      el.consume(a)
+      out = el.delayed(
+        a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost, origin=a.origin
+      )
+  out.readonly = True
+  return out
 
 
 @register(np.flip)
@@ -856,6 +889,7 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
     if init is not None:
       res = combine(cast(init, a.elt), a)
     else:
+      a = _use(el, a)
       res = el.delayed(a.elt, a.shape, lambda idx: el.elem(a, idx), roots=el.get_roots(a), cost=a.cost)
     return _keepdims(el, res, a, axes, keepdims)
 
@@ -1034,7 +1068,7 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
     threads = el.can_parallel((n,))
     body: list = []
     scope = el.new_scope("loop")
-    with el.in_block(body, scope, loop=True, par=threads):
+    with el.in_block(body, scope, loop=True, par=threads, full_axes=((index, n),)):
       value = el.tmp(el.elem(v, (index,)), "x")
 
     best_a, cand_b = Var("best", v.elt), Var("x", v.elt)
@@ -1211,6 +1245,7 @@ def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
   """``a`` with position ``index[...]`` picked along ``axis`` at every element."""
   k = norm_axis(el, axis, a.rank)
   el.consume(a)
+  el.consume(index)
 
   def at(idx):
     j = cast(el.tmp(el.elem(index, idx), "j"), I)
@@ -1347,7 +1382,7 @@ def _scatter_reduce(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative and op != "assign"
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1452,7 +1487,7 @@ def _scatter_reduce_multi(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1590,7 +1625,7 @@ def ufunc_at(el, op: str, a, indices, b=None):
   sc = Scope("scatter")
   body: list = []
   updates: list[ScatterUpdate] = []
-  with el.in_block(body, sc, loop=True, par=el.par_depth == 0):
+  with el.in_block(body, sc, loop=True, par=el.par_depth == 0, full_axes=((iv, idx_c.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx_c, (iv,)), "idx"), I)
     pos = el.tmp(ops.select(cmp("lt", raw, ZERO), iadd(raw, n), raw), "pos")
     if el.options.bounds_check:

@@ -108,7 +108,10 @@ def searchsorted(el, a, v, side="left", sorter=None):
 
 def _argsort_1d(el, lane: ArrayVal) -> ArrayVal:
   if lane.rank == 0:
-    return el.alloc_array(Int64, (ONE,), zero=True, label="order")
+    out = el.alloc_array(Int64, (ONE,), zero=True, label="order")
+    if hasattr(el, "_perm_upper"):
+      el._perm_upper[out.buf.uid] = (ONE, el.get_roots(out))
+    return out
   if lane.rank != 1:
     lane = el.flat_view(lane)
   lane = el.as_concrete(lane)
@@ -129,6 +132,8 @@ def _argsort_1d(el, lane: ArrayVal) -> ArrayVal:
     )
   )
   el.record_store(out)
+  if hasattr(el, "_perm_upper"):
+    el._perm_upper[out.buf.uid] = (n, el.get_roots(out))
   return out
 
 

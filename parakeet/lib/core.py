@@ -1099,7 +1099,7 @@ def _reduce_structured_values(
   threads = bool(associative and assoc_op is not None and el.can_parallel(shape))
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=tuple(zip(index, shape))):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
 
   a_vars = [Var(f"acc{k}", t) for k, t in enumerate(acc_types)]
@@ -1264,7 +1264,7 @@ def reduce_values(
   threads = bool(associative and assoc_op is not None and el.can_parallel(shape))
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=tuple(zip(index, shape))):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
   a, b = Var("acc", acc_type), Var("x", value.type)
   combine_block: list = []
@@ -1432,7 +1432,7 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan"):
   el.upper[index.uid] = n
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=((index, n),)):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
   a, b = Var("acc", acc_type), Var("x", value.type)
   combine_block: list = []
