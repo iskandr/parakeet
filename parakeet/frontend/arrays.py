@@ -1160,12 +1160,13 @@ class ArrayMixin:
       if step.value > 0:
         start = ZERO if sl.start is None else self._slice_bound(sl.start, dim, ZERO, True)
         stop = dim if sl.stop is None else self._slice_bound(sl.stop, dim, ZERO, True)
-        span = isub(stop, start)
-        if step.value != 1:
-          span = idiv(iadd(span, step.value - 1), step)
         if sl.start is None and sl.stop is None and step.value == 1:
           return ZERO, ONE, dim
-        length = span if (sl.start is None and step.value == 1) else imax(span, 0)
+        dist = self.tmp(isub(stop, start), "dist")
+        if step.value == 1:
+          length = dist if sl.start is None else imax(dist, 0)
+        else:
+          length = ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), step), ONE), ZERO)
         length = self.tmp(length, "len")
       else:
         neg = Const(-1, I)
@@ -1173,8 +1174,9 @@ class ArrayMixin:
         if sl.start is None and sl.stop is None and step.value == -1:
           return self.tmp(start, "start"), step, dim
         stop = neg if sl.stop is None else self._slice_bound(sl.stop, dim, neg, False)
-        span = idiv(iadd(isub(start, stop), -step.value - 1), -step.value)
-        length = self.tmp(imax(span, 0), "len")
+        dist = self.tmp(isub(start, stop), "dist")
+        mag = Const(-step.value, I)
+        length = self.tmp(ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), mag), ONE), ZERO), "len")
       if isinstance(length, Var):
         self.nonneg.add(length.uid)
       return self.tmp(start, "start"), step, length
@@ -1195,8 +1197,8 @@ class ArrayMixin:
       stop = ops.select(pos, self._slice_bound(sl.stop, dim, ZERO, True), self._slice_bound(sl.stop, dim, neg1, False))
     start, stop = self.tmp(start, "start"), self.tmp(stop, "stop")
     mag = self.tmp(ops.select(pos, step, isub(0, step)), "mag")
-    dist = ops.select(pos, isub(stop, start), isub(start, stop))
-    length = self.tmp(imax(idiv(iadd(dist, isub(mag, 1)), mag), 0), "len")
+    dist = self.tmp(ops.select(pos, isub(stop, start), isub(start, stop)), "dist")
+    length = self.tmp(ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), mag), ONE), ZERO), "len")
     if isinstance(length, Var):
       self.nonneg.add(length.uid)
     return start, step, length
@@ -1242,14 +1244,26 @@ class ArrayMixin:
       k += 1
     return shape, mapping
 
+  def _ellipsis_separates_advanced(self, index) -> bool:
+    """True when an explicit ``...`` sits between two advanced-index items."""
+    raw = list(index) if isinstance(index, tuple) else [index]
+    ell_pos = next((i for i, it in enumerate(raw) if it is Ellipsis), None)
+    if ell_pos is None:
+      return False
+    has_left = any(isinstance(it, ArrayVal) for it in raw[:ell_pos])
+    has_right = any(isinstance(it, ArrayVal) for it in raw[ell_pos + 1 :])
+    return has_left and has_right
+
   def getitem(self, arr: ArrayVal, index):
+    had_ellipsis = index is Ellipsis or (isinstance(index, tuple) and any(it is Ellipsis for it in index))
+    ellipsis_sep = self._ellipsis_separates_advanced(index)
     items = self._expand_index(arr, index)
     had_0d_int_array = any(isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind in "iu" for it in items)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
     if any(isinstance(it, ArrayVal) for it in items):
-      shape, src_index, base = self._fancy_plan(arr, items)
+      shape, src_index, base = self._fancy_plan(arr, items, ellipsis_separated=ellipsis_sep)
       # Indirect gathers incur random memory accesses + bounds checks; under AD, reusing a
       # lazy gather duplicates its Scatter backward passes, so mark its cost above CHEAP_COST
       # (single-use gathers like CCE `logits[i, tgt[i]]` stay lazy; multi-use gathers like
@@ -1261,14 +1275,14 @@ class ArrayMixin:
                 roots=self.union_roots(self.get_roots(base), *index_roots), cost=cost,
             )  # fmt: skip
     shape, mapping = self._basic_plan(arr, items)
-    if not shape and all(j is None for j, _, _ in mapping) and arr.rank > 0:
+    if not shape and not had_ellipsis and all(j is None for j, _, _ in mapping) and arr.rank > 0:
       idx = tuple(start for _, start, _ in mapping)
       if arr.buf is None:
         self.check_fresh(arr)
         if self.loop_depth > arr.depth:
           self.conflict(arr, "indexed inside a loop")
       return self.tmp(self.elem(arr, idx), "x")
-    if arr.rank == 0 and not shape:
+    if arr.rank == 0 and not shape and not had_ellipsis:
       return self.tmp(self.elem(arr, ()), "x")
     if (
       len(shape) == arr.rank
@@ -1295,13 +1309,14 @@ class ArrayMixin:
     if arr.readonly:
       raise self.error(StaticValueError, "assignment destination is read-only")
     self.force_inplace(arr)
+    ellipsis_sep = self._ellipsis_separates_advanced(index)
     self._flush_gather_checks_for(arr)
     items = self._expand_index(arr, index)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
     if any(isinstance(it, ArrayVal) for it in items):
-      shape, src_index, base = self._fancy_plan(arr, items, for_store=True)
+      shape, src_index, base = self._fancy_plan(arr, items, for_store=True, ellipsis_separated=ellipsis_sep)
       if isinstance(value, ArrayVal):
         value = self.broadcast_to(self.as_concrete(value), shape, check=True, what="in indexed assignment")
       else:
@@ -1669,7 +1684,7 @@ class ArrayMixin:
     elif not other_dims:
       rec.satisfied_blocks.add(id(self.block))
 
-  def _fancy_plan(self, arr: ArrayVal, items: list, for_store: bool = False):
+  def _fancy_plan(self, arr: ArrayVal, items: list, for_store: bool = False, ellipsis_separated: bool = False):
     """Plan integer-array / boolean-mask indexing.
 
     Returns ``(result_shape, src_index, base)`` where ``src_index(idx)`` maps
@@ -1686,7 +1701,7 @@ class ArrayMixin:
           dim = arr.shape[k]
           if not self.dim_equal(it.shape[0], dim):
             self.check(
-                            cmp("eq", it.shape[0], dim), "IndexError",
+                            lor(cmp("eq", it.shape[0], ZERO), cmp("eq", it.shape[0], dim)), "IndexError",
                             f"boolean index did not match indexed array along axis {k}; "
                             "size of axis is {1} but size of boolean index is {0}", it.shape[0], dim,
                         )  # fmt: skip
@@ -1697,7 +1712,7 @@ class ArrayMixin:
           for a, b in zip(it.shape, arr.shape):
             if not self.dim_equal(a, b):
               self.check(
-                cmp("eq", a, b),
+                lor(cmp("eq", a, ZERO), cmp("eq", a, b)),
                 "IndexError",
                 "boolean index did not match indexed array; dimension is {1} but corresponding boolean dimension is {0}",
                 a,
@@ -1721,17 +1736,19 @@ class ArrayMixin:
     if full_mask:
       if for_store and not (arr.buf is not None and arr.contig):
         # element positions via explicit unravelling of the flat index
-        idx_arr = expanded[0]
+        mask_pos = next(i for i, it in enumerate(expanded) if isinstance(it, ArrayVal))
+        idx_arr = expanded[mask_pos]
         shape_src = arr.shape
+        out_shape = tuple(ONE if it is None else idx_arr.shape[0] for it in expanded)
 
         def src_full(idx):
-          flat = self.tmp(self.elem(idx_arr, idx), "flat")
+          flat = self.tmp(self.elem(idx_arr, (idx[mask_pos],)), "flat")
           return self.unravel(flat, shape_src)
 
-        return idx_arr.shape, src_full, arr
+        return out_shape, src_full, arr
       arr = self.flat_view(arr)
-      items = [expanded[0]]
-      items_from_mask = [True]
+      items = expanded
+      items_from_mask = expanded_from_mask
     else:
       items = expanded
       items_from_mask = expanded_from_mask
@@ -1752,9 +1769,12 @@ class ArrayMixin:
       return isinstance(it, slice) or it is None
 
     # NumPy: when a scalar index is separated from the index arrays by a
-    # slice, the indexed dimensions move to the front of the result
+    # slice, or an explicit ellipsis sits between advanced indices, the indexed
+    # dimensions move to the front of the result
     scalar_pos = [i for i, it in enumerate(items) if not is_slice(it) and not isinstance(it, ArrayVal)]
-    separated = any(any(is_slice(items[k]) for k in range(min(i, first) + 1, max(i, last))) for i in scalar_pos)
+    separated = ellipsis_separated or any(
+      any(is_slice(items[k]) for k in range(min(i, first) + 1, max(i, last))) for i in scalar_pos
+    )
     basic_items = [slice(None) if isinstance(it, ArrayVal) else it for it in items]
     base_shape, mapping = self._basic_plan(arr, basic_items)
     base = self.remap(arr, base_shape, mapping)
