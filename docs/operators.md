@@ -142,8 +142,10 @@ par.scan(lambda acc, v: 0.9 * acc + 0.1 * v, x)
 * **`par.filter(pred, *args, map=None)`:** compact elements satisfying `pred`
   (equivalent to `x[pred(x)]`).
 * **`par.filter_reduce(f, pred, *args, map=None, init=None, axis=None)`:**
-  with `init`, fuses into a zero-allocation guarded reduction (same path as
-  `np.sum(x[x > 0])`).
+  fuses into a zero-allocation guarded [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
+  (same path as `np.sum(x[x > 0])`) and lowers in parallel across CPU cores and
+  GPU blocks for arbitrary associative/commutative payloads (both seeded and
+  unseeded, single- and multi-field).
 * **`par.flatmap(count_fn, emit_fn, *xs)`:** two-pass lock-free 1-to-K ragged
   expansion returning `RaggedArray(values, offsets)`.
 * **`par.filter_pairs(pred, x, y, value_fn=None)`:** compact matching pairs
