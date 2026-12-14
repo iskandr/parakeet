@@ -1520,7 +1520,7 @@ class ArrayMixin:
       for idx_arr, dim, axis in rec.specs:
         self.normalize_index(self.elem(idx_arr, sub), dim, axis)
 
-    self.loop_nest(rec.ishape, check_body, parallel=False)
+    self.loop_nest(rec.ishape, check_body, parallel=True)
 
   def _emit_gather_check(self, rec: _GatherCheck) -> None:
     if rec.satisfied:
@@ -1746,7 +1746,14 @@ class ArrayMixin:
 
     gather_check: _GatherCheck | None = None
     if not for_store and self.options.bounds_check:
-      check_specs = [(a, dims[m], q + m) for m, a in enumerate(index_arrays) if not index_from_mask[m]]
+      nonzero_upper = getattr(self, "_nonzero_upper", {})
+      check_specs = []
+      for m, a in enumerate(index_arrays):
+        if index_from_mask[m]:
+          continue
+        if a.buf is not None and a.buf.uid in nonzero_upper and self.dim_equal(nonzero_upper[a.buf.uid], dims[m]):
+          continue
+        check_specs.append((a, dims[m], q + m))
       if check_specs:
         check_roots = self.union_roots(*(self.get_roots(a) for a, _, _ in check_specs))
         gather_check = _GatherCheck(
@@ -1790,11 +1797,12 @@ class ArrayMixin:
     threads = self.can_parallel((n,))
     blk: list = []
     scope = self.new_scope("loop")
-    with self.in_block(blk, scope, loop=True, par=threads):
+    with self.in_block(blk, scope, loop=True, par=threads, full_axes=((index, n),)):
       keep = self.tmp(ops.cast(self.elem(mask, (index,)), Bool), "keep")
     count = Var("nnz", I)
     self.nonneg.add(count.uid)
     out = self.alloc_array(Int64, (count,), label="idx", alloc=False)  # the statement allocates it
+    self._nonzero_upper[out.buf.uid] = n
     self.emit(IndexFilter(n, index, blk, keep, out.buf, count, scope, threads, self.loc()))
     return out
 

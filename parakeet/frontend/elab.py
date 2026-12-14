@@ -495,6 +495,7 @@ class Elaborator(ArrayMixin):
     self._force_list_node: ast.AST | None = None  # ast.List bound to a mutated local list name
     self._pending_gather_checks: list = []
     self._loop_entry_stack: list = []
+    self._nonzero_upper: dict[int, Expr] = {}
     self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
