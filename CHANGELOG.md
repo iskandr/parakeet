@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.53.27
+
+- **IEEE-754 soundness for empty/masked homomorphism hoisting & 5-pillar compiler audit (#560):**
+  - Guarded floating-point homomorphism hoisting out of reductions in both `parakeet/ssa/passes.py` (`_try_hoist_homomorphism_from_reduce`) and `parakeet/transforms/algebraic_rewrites.py` (`_rewrite_reduce_homomorphism`) with an empty-domain `select(iprod(shape) > 0, post_expr, init)` outside the loop, and blocked unsafe hoisting out of masked reductions so empty or all-false masked reductions (`np.sum(empty * np.inf)`, `np.sum((x * np.inf)[x > 0])`, `np.max(empty + np.inf, initial=-np.inf)`) return the neutral identity instead of `NaN`.
+  - Added `tests/test_audit_compiler_soundness.py` covering algebraic rewrites, loop lifting with overlapping/aliased dependencies, reverse & forward AD vs finite differences, CPU vs CUDA-simulator differential execution, and specialization cache invariants.
+- **Refreshed `v1.53.27` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.27` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.066 ms`** (**1.54× faster than `torch.compile SDPA TF32`** `3.174 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.132 ms`** (`6.128 ms` PTX), CPU32 `nanoGPT` small `NumPy functional` **`32.090 ms`** (**1.68× faster than `torch.compile`** `54.012 ms`), and CPU32 `1-NN` (`par.*`) **`377.1 ms`** (**4.48× faster than Numba** `1,690.3 ms`, **3.09× faster than Faiss** `1,167.0 ms`, and **1.93× faster than `JAX jit` blocked GEMM** `726.3 ms`).
+
 ## 1.53.26
 
 - **Indexing and dimension soundness fixes (#559, fixes #539, #540, #541, #548, #549):**
