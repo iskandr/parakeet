@@ -2477,8 +2477,10 @@ and structured states) compile to a 3-stage parallel prefix scan (<a href="../ir
 <li><strong><code>par.filter(pred, *args, map=None)</code>:</strong> compact elements satisfying <code>pred</code>
   (equivalent to <code>x[pred(x)]</code>).</li>
 <li><strong><code>par.filter_reduce(f, pred, *args, map=None, init=None, axis=None)</code>:</strong>
-  with <code>init</code>, fuses into a zero-allocation guarded reduction (same path as
-  <code>np.sum(x[x &gt; 0])</code>).</li>
+  fuses into a zero-allocation guarded <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>
+  (same path as <code>np.sum(x[x &gt; 0])</code>) and lowers in parallel across CPU cores and
+  GPU blocks for arbitrary associative/commutative payloads (both seeded and
+  unseeded, single- and multi-field).</li>
 <li><strong><code>par.flatmap(count_fn, emit_fn, *xs)</code>:</strong> two-pass lock-free 1-to-K ragged
   expansion returning <code>RaggedArray(values, offsets)</code>.</li>
 <li><strong><code>par.filter_pairs(pred, x, y, value_fn=None)</code>:</strong> compact matching pairs

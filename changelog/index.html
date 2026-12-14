@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15322" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.22
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15321" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3568,6 +3579,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15322" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.22
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15321" class="md-nav__link">
@@ -5506,6 +5528,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15322">1.53.22<a class="headerlink" href="#15322" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General parallel filtered/masked reductions on CPU and GPU (#517):</strong></li>
+<li>Generalized guarded <code>IndexReduce</code> (<code>where=...</code>) lowering in <code>parakeet/transforms/lowering.py</code>, <code>parakeet/transforms/schedule.py</code>, and <code>parakeet/backends/ptx.py</code> so arbitrary associative/commutative user-defined payloads (both seeded and unseeded, single- and multi-field) execute in parallel across CPU cores and GPU thread blocks via per-chunk/per-thread <code>valid</code> tracking rather than falling back to sequential execution.</li>
+<li><strong>Refreshed <code>v1.53.22</code> release benchmarks &amp; documentation audit:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.22</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, <code>docs/operators.md</code>, and <code>docs/supported.md</code> (with full docs version/link audit and <code>mkdocs build --strict</code> clean).</li>
+<li>Highlights: A100 <code>dictionary_columns</code> (1M rows, static dictionary) <strong><code>0.092 ms</code></strong> (<strong>2.26× faster than <code>JAX jit</code></strong> <code>0.208 ms</code>), A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.954 ms</code></strong> (<strong>1.69× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.302 ms</code>), A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>19.974 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>30.520 ms</code></strong> (<strong>1.83× faster than <code>torch.compile</code></strong> <code>55.890 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>350.0 ms</code></strong> (<strong>4.65× faster than Numba</strong> <code>1,627.3 ms</code> and <strong>3.73× faster than Faiss</strong> <code>1,305.5 ms</code>).</li>
+</ul>
 <h2 id="15321">1.53.21<a class="headerlink" href="#15321" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Exclude adaptive CUDA Graph probe steps from <code>nanoGPT</code> steady-state benchmark samples (#471, fixes #390):</strong></li>
