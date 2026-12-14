@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.53.26
+
+- **Indexing and dimension soundness fixes (#559, fixes #539, #540, #541, #548, #549):**
+  - Preserved `None` (`np.newaxis`) axes alongside full-array boolean masks (`#539`).
+  - Handled zero-width `...` ellipsis separators between advanced indices (moving broadcast advanced dimensions to the front) and preserved writable 0-d views for `x[1, ...]` (`#540`).
+  - Replaced int64 slice length subtraction with overflow-free `(dist - 1) // mag + 1` arithmetic (`#541`).
+  - Validated `axis` bounds for 1-D `np.cumsum` and `np.cumprod` (`#548`), and permitted 0-length boolean masks along any axis size matching NumPy (`#549`).
+- **Refreshed `v1.53.26` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.26` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.300 ms`** (**1.66× faster than `torch.compile SDPA TF32`** `3.812 ms` and faster than `JAX jit TF32` `2.582 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.567 ms`** (faster than `JAX jit TF32` `7.241 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`35.401 ms`** (**1.53× faster than `torch.compile`** `54.035 ms`), and CPU32 `1-NN` (`par.*`) **`353.5 ms`** (**4.38× faster than Numba** `1,547.0 ms`, **1.85× faster than `JAX jit` blocked GEMM** `655.6 ms`, and **1.57× faster than Faiss** `556.7 ms`).
+
 ## 1.53.25
 
 - **Numerical semantics, dtype promotion, and unsupported `out=` validation (#558, fixes #542, #543, #544, #545, #546, #547):**
