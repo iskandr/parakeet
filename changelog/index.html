@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15324" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.24
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15323" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3590,6 +3601,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15324" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.24
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15323" class="md-nav__link">
@@ -5550,6 +5572,17 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15324">1.53.24<a class="headerlink" href="#15324" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Fusion soundness: mutation ordering, delayed view aliasing, complex in-place atomicity, and deferred gather bounds checks (#555, fixes #529, #530, #531, #532):</strong></li>
+<li>Preserved mutation ordering after delayed uses in <code>parakeet/frontend/elab.py</code> and <code>parakeet/frontend/arrays.py</code>, and fixed SSA vertical/nested-reduce/scan fusion passes in <code>parakeet/ssa/passes.py</code> to treat <code>ssa.BridgeToBuf</code> as a memory barrier so reads never sink past in-place writes (<code>#529</code>).</li>
+<li>Tracked delayed view ancestry (<code>delayed_view_parent</code>) across <code>remap</code> and view-compatible <code>reshape</code> plus multi-return shared-memory alias checks so writes through computed views update their base array while read-only view chains stay fully fused (<code>#530</code>).</li>
+<li>Added atomic <code>store_complex_array</code> and <code>setitem_complex</code> lowering so in-place complex updates (<code>z *= 1j</code>, etc.) evaluate both real and imaginary components before writing in a single fused loop when disjoint (<code>#531</code>).</li>
+<li>Added deferred <code>_GatherCheck</code> bounds validation with zero extra loops for full-domain gathers, <code>nonzero1d</code>, and O(1) permutation checks for <code>argsort</code>, while flushing checks on partial/unused reads, early returns, and index mutations (<code>#532</code>).</li>
+<li><strong>Refreshed <code>v1.53.24</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.24</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>1.964 ms</code></strong> (<strong>1.64× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.221 ms</code>), A100 <code>nanoGPT</code> medium <code>par.nn.Module</code> TF32 <strong><code>6.039 ms</code></strong>, A100 <code>nanoGPT</code> large <code>par.nn.Module</code> TF32 <strong><code>21.624 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>27.823 ms</code></strong> (<strong>1.22× faster than <code>torch.compile</code></strong> <code>33.980 ms</code> and <strong>1.13× faster than <code>JAX jit</code></strong> <code>31.409 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>383.6 ms</code></strong> (<strong>6.24× faster than Faiss</strong> <code>2,392.7 ms</code>, <strong>4.46× faster than Numba</strong> <code>1,710.7 ms</code>, and <strong>2.29× faster than <code>JAX jit</code> blocked GEMM</strong> <code>877.4 ms</code>).</li>
+</ul>
 <h2 id="15323">1.53.23<a class="headerlink" href="#15323" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Array ownership, in-place casts/rank, lazy <code>assert</code> messages, <code>ravel</code> copy, and read-only <code>broadcast_to</code> (#557, fixes #533, #534, #535, #536, #537, #538):</strong></li>
