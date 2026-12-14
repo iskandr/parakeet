@@ -4782,7 +4782,9 @@ class Elaborator(ArrayMixin):
     what = f"operand of '{symbol}'" if symbol else "operand"
     raise self.error(TypeInferenceError, f"unsupported {what}: {describe(v)}")
 
-  def apply_ufunc(self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = ""):
+  def apply_ufunc(
+    self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = "", dtype: ScalarType | None = None
+  ):
     if uf.nin == 1 and (method := self._record_dunder(args[0], "__parakeet_unary__")) is not None:
       return self.call_user(PyFunc(method, {}), [args[0], uf], {}, None)
     if any(isinstance(a, (ComplexArray, ComplexScalar)) for a in args):
@@ -4813,16 +4815,36 @@ class Elaborator(ArrayMixin):
       vals = [self.tmp(self.elem(v, ()), "x") if isinstance(v, ArrayVal) else v for v in vals]
     types = tuple(v.elt if isinstance(v, ArrayVal) else v.type for v in vals)
     all_weak = all(t.weak for t in types)
-    if python and all_weak and uf.kind == "pow" and types[0].kind != "f" and types[1].kind != "f":
-      if isinstance(vals[1], Const) and vals[1].value < 0:
+    if dtype is None and python and all_weak and uf.kind == "pow" and types[0].kind != "f" and types[1].kind != "f":
+      if isinstance(vals[1], Const):
+        if vals[1].value < 0:
+          types = (WeakFloat, WeakFloat)
+      elif not self.is_nonneg(vals[1]):
+        # Runtime Python int exponent whose sign is unknown at compile time:
+        # Python evaluates `2 ** -1` as `0.5` (float), so use float64 power
+        # rather than returning 0 from integer pow.
         types = (WeakFloat, WeakFloat)
     try:
       ins, out = prims.resolve(uf, types, python)
+      if dtype is not None and out.strong != dtype:
+        ins, out = prims.resolve(uf, (dtype,) * len(types), False)
+        for idx_i, (orig_t, target_t) in enumerate(zip(types, ins)):
+          if not np.can_cast(orig_t.strong.dtype, target_t.strong.dtype, "same_kind"):
+            raise TypeError(
+              f"Cannot cast ufunc '{uf.name}' input {idx_i} from dtype('{orig_t.strong.name}') "
+              f"to dtype('{target_t.strong.name}') with casting rule 'same_kind'"
+            )
     except TypeError as e:
       shown = ", ".join(describe(v) for v in vals)
       raise self.error(
         TypeInferenceError, f"'{symbol or uf.name}' is not supported for operands ({shown}): {e}"
       ) from None
+    check_neg_int_pow = (
+      uf.kind == "pow"
+      and out.kind in "iu"
+      and ins[1].kind == "i"
+      and not (isinstance(vals[1], Expr) and self.is_nonneg(vals[1]))
+    )
     if python and all_weak and uf.kind in ("div", "intdiv") and not any(isinstance(v, ArrayVal) for v in vals):
       vals[1] = self.tmp(vals[1])
       self.check(
@@ -4830,10 +4852,24 @@ class Elaborator(ArrayMixin):
                 "float division by zero" if out.kind == "f" and uf.kind == "div" else "division by zero",
             )  # fmt: skip
     if not any(isinstance(v, ArrayVal) for v in vals):
-      return uf.emit(tuple(cast(v, t) for v, t in zip(vals, ins)), out)
+      casted = tuple(cast(v, t) for v, t in zip(vals, ins))
+      if check_neg_int_pow:
+        self.check(
+          cmp("ge", casted[1], Const(0, ins[1])),
+          "ValueError",
+          "Integers to negative integer powers are not allowed.",
+        )
+      return uf.emit(casted, out)
 
     def f(*xs):
-      return uf.emit(tuple(cast(x, t) for x, t in zip(xs, ins)), out)
+      casted = tuple(cast(x, t) for x, t in zip(xs, ins))
+      if check_neg_int_pow:
+        self.check(
+          cmp("ge", casted[1], Const(0, ins[1])),
+          "ValueError",
+          "Integers to negative integer powers are not allowed.",
+        )
+      return uf.emit(casted, out)
 
     return self.elementwise(vals, f, out.strong, cost=uf.cost)
 

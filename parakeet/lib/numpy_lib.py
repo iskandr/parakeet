@@ -927,9 +927,15 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
   return _keepdims(el, res, a, axes, keepdims)
 
 
+def _check_no_out(el, out, name: str) -> None:
+  if out is not None:
+    raise el.error(UnsupportedError, f"the 'out' argument of {name} is not supported")
+
+
 @register(np.sum)
 @method("sum")
 def sum_(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "sum")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -944,6 +950,7 @@ def sum_(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
 @register(np.prod)
 @method("prod")
 def prod(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "prod")
   a = _arr(el, a)
   elt = el.as_dtype(dtype) if dtype is not None else _sum_type(a.elt)
   init = Const(1, elt) if initial is None else cast(el.as_scalar(initial, "initial"), elt)
@@ -953,6 +960,7 @@ def prod(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
 @register(np.min, np.amin)
 @method("min")
 def amin(el, a, axis=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "min")
   init = None if initial is None else el.as_scalar(initial, "initial")
   return _reduce_prim(el, "min", a, axis, init, "minimum", keepdims)
 
@@ -960,6 +968,7 @@ def amin(el, a, axis=None, out=None, keepdims=False, initial=None):
 @register(np.max, np.amax)
 @method("max")
 def amax(el, a, axis=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "max")
   init = None if initial is None else el.as_scalar(initial, "initial")
   return _reduce_prim(el, "max", a, axis, init, "maximum", keepdims)
 
@@ -967,6 +976,7 @@ def amax(el, a, axis=None, out=None, keepdims=False, initial=None):
 @register(np.any)
 @method("any")
 def any_(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "any")
   a = el.cast_array(_arr(el, a), Bool)
   return _reduce_prim(el, "logical_or", a, axis, Const(False, Bool), "any", keepdims)
 
@@ -974,6 +984,7 @@ def any_(el, a, axis=None, out=None, keepdims=False):
 @register(np.all)
 @method("all")
 def all_(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "all")
   a = el.cast_array(_arr(el, a), Bool)
   return _reduce_prim(el, "logical_and", a, axis, Const(True, Bool), "all", keepdims)
 
@@ -997,6 +1008,7 @@ def _count(el, a: ArrayVal, axes) -> Expr:
 @register(np.mean)
 @method("mean")
 def mean(el, a, axis=None, dtype=None, out=None, keepdims=False):
+  _check_no_out(el, out, "mean")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -1009,7 +1021,10 @@ def mean(el, a, axis=None, dtype=None, out=None, keepdims=False):
   axes = _axes(el, axis, a.rank)
   total = _reduce_prim(el, "add", a, axis, Const(0, ft), "mean", keepdims, ft)
   n = cast(_count(el, a, axes), ft)
-  return el.apply_ufunc(UF["div"], [total, n])
+  res = el.apply_ufunc(UF["div"], [total, n])
+  if ft.kind != "f":
+    res = convert(el, ft, res)
+  return res
 
 
 def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
@@ -1038,12 +1053,14 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
 @register(np.var, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("var")
 def var(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  _check_no_out(el, out, "var")
   return _var(el, a, axis, ddof, keepdims, False, dtype)
 
 
 @register(np.std, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("std")
 def std(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  _check_no_out(el, out, "std")
   return _var(el, a, axis, ddof, keepdims, True, dtype)
 
 
@@ -1110,12 +1127,14 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
 @register(np.argmin)
 @method("argmin")
 def argmin(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "argmin")
   return _arg_extreme(el, a, axis, "lt", "argmin", keepdims)
 
 
 @register(np.argmax)
 @method("argmax")
 def argmax(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "argmax")
   return _arg_extreme(el, a, axis, "gt", "argmax", keepdims)
 
 
@@ -1171,6 +1190,7 @@ def cumulative_plain(el, a: ArrayVal, axis, op: str):
 @register(np.cumsum)
 @method("cumsum")
 def cumsum(el, a, axis=None, dtype=None, out=None):
+  _check_no_out(el, out, "cumsum")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -1182,6 +1202,7 @@ def cumsum(el, a, axis=None, dtype=None, out=None):
 @register(np.cumprod)
 @method("cumprod")
 def cumprod(el, a, axis=None, dtype=None, out=None):
+  _check_no_out(el, out, "cumprod")
   return _cumulative(el, a, axis, "mul", dtype)
 
 
@@ -1685,6 +1706,7 @@ def bincount(el, x, weights=None, minlength=0):
 @register(np.clip, aliases={"min": "a_min", "max": "a_max"})
 @method("clip")
 def clip(el, a, a_min=None, a_max=None, out=None):
+  _check_no_out(el, out, "clip")
   res = el.operand(a, "clip")
   if a_min is not None:
     res = el.apply_ufunc(UF["max"], [res, a_min])
@@ -1696,11 +1718,44 @@ def clip(el, a, a_min=None, a_max=None, out=None):
 @register(np.round, np.around)
 @method("round")
 def round_(el, a, decimals=0, out=None):
+  _check_no_out(el, out, "round")
   a = el.operand(a, "round")
   d = el.static_int(decimals, "decimals") if not isinstance(decimals, int) else decimals
   t = a.elt if isinstance(a, ArrayVal) else a.type
   if t.kind != "f":
-    return a
+    if d >= 0:
+      if isinstance(a, ArrayVal):
+        # NumPy returns a new array copy rather than a writable alias of ``a``.
+        el.consume(a)
+        return el.delayed(a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost)
+      return a
+    # Negative decimals on integers: exact round-half-to-even to multiples of 10**(-d).
+    step_val = 10 ** (-d)
+    max_abs = (1 << t.bits) if t.kind == "u" else (1 << (t.bits - 1))
+    if step_val > 2 * max_abs:
+      zero = Const(0, t)
+      if isinstance(a, ArrayVal):
+        return el.delayed(t.strong, a.shape, lambda _idx, _z=zero: _z, cost=0)
+      return zero
+    work_t = UInt64 if t.kind == "u" else Int64
+    step = Const(step_val, work_t)
+    half = Const(step_val // 2, work_t)
+    one_w = Const(1, work_t)
+
+    def _round_int_scalar(v: Expr) -> Expr:
+      w = el.tmp(cast(v, work_t), "rw")
+      q = el.tmp(ops.prim("floordiv", (w, step), work_t), "rq")
+      r = el.tmp(ops.prim("mod", (w, step), work_t), "rr")
+      gt_half = ops.prim("gt", (r, half), Bool)
+      eq_half = ops.prim("eq", (r, half), Bool)
+      q_odd = ops.prim("ne", (ops.prim("bitand", (q, one_w), work_t), Const(0, work_t)), Bool)
+      round_up = ops.lor(gt_half, ops.land(eq_half, q_odd))
+      q_final = ops.select(round_up, ops.prim("add", (q, one_w), work_t), q)
+      return cast(ops.prim("mul", (q_final, step), work_t), t)
+
+    if isinstance(a, ArrayVal):
+      return el.elementwise([a], _round_int_scalar, t.strong, cost=a.cost + 6)
+    return _round_int_scalar(a)
   if d == 0:
     return el.apply_ufunc(UF["rint"], [a])
   scale = Const(10.0**d, Float64 if t.weak else t)
@@ -1714,11 +1769,12 @@ def isclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
     a = el.as_concrete(a)
   if isinstance(b, ArrayVal) and b.buf is None and b.cost > 4:
     b = el.as_concrete(b)
-  diff = el.apply_ufunc(UF["abs"], [el.apply_ufunc(UF["sub"], [convert(el, Float64, a), convert(el, Float64, b)])])
-  tol = el.apply_ufunc(
-    UF["add"], [atol, el.apply_ufunc(UF["mul"], [rtol, el.apply_ufunc(UF["abs"], [convert(el, Float64, b)])])]
-  )
-  close = el.apply_ufunc(UF["le"], [diff, tol])
+  a64 = convert(el, Float64, a)
+  b64 = convert(el, Float64, b)
+  diff = el.apply_ufunc(UF["abs"], [el.apply_ufunc(UF["sub"], [a64, b64])])
+  tol = el.apply_ufunc(UF["add"], [atol, el.apply_ufunc(UF["mul"], [rtol, el.apply_ufunc(UF["abs"], [b64])])])
+  fin_b = el.apply_ufunc(UF["isfinite"], [b64])
+  close = el.apply_ufunc(UF["logical_and"], [fin_b, el.apply_ufunc(UF["le"], [diff, tol])])
   same = el.apply_ufunc(UF["eq"], [a, b])  # also true for equal infinities
   res = el.apply_ufunc(UF["logical_or"], [close, same])
   if el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan:
