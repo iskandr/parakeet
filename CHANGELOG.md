@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.22
+
+- **General parallel filtered/masked reductions on CPU and GPU (#517):**
+  - Generalized guarded `IndexReduce` (`where=...`) lowering in `parakeet/transforms/lowering.py`, `parakeet/transforms/schedule.py`, and `parakeet/backends/ptx.py` so arbitrary associative/commutative user-defined payloads (both seeded and unseeded, single- and multi-field) execute in parallel across CPU cores and GPU thread blocks via per-chunk/per-thread `valid` tracking rather than falling back to sequential execution.
+- **Refreshed `v1.53.22` release benchmarks & documentation audit:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.22` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, `docs/operators.md`, and `docs/supported.md` (with full docs version/link audit and `mkdocs build --strict` clean).
+  - Highlights: A100 `dictionary_columns` (1M rows, static dictionary) **`0.092 ms`** (**2.26× faster than `JAX jit`** `0.208 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`1.954 ms`** (**1.69× faster than `torch.compile SDPA TF32`** `3.302 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`19.974 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`30.520 ms`** (**1.83× faster than `torch.compile`** `55.890 ms`), and CPU32 `1-NN` (`par.*`) **`350.0 ms`** (**4.65× faster than Numba** `1,627.3 ms` and **3.73× faster than Faiss** `1,305.5 ms`).
+
 ## 1.53.21
 
 - **Exclude adaptive CUDA Graph probe steps from `nanoGPT` steady-state benchmark samples (#471, fixes #390):**
