@@ -1348,7 +1348,7 @@ def _scatter_reduce(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative and op != "assign"
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1453,7 +1453,7 @@ def _scatter_reduce_multi(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1591,7 +1591,7 @@ def ufunc_at(el, op: str, a, indices, b=None):
   sc = Scope("scatter")
   body: list = []
   updates: list[ScatterUpdate] = []
-  with el.in_block(body, sc, loop=True, par=el.par_depth == 0):
+  with el.in_block(body, sc, loop=True, par=el.par_depth == 0, full_axes=((iv, idx_c.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx_c, (iv,)), "idx"), I)
     pos = el.tmp(ops.select(cmp("lt", raw, ZERO), iadd(raw, n), raw), "pos")
     if el.options.bounds_check:

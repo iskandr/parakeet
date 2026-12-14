@@ -140,6 +140,11 @@ class ArrayMixin:
   def record_store(self, arr: ArrayVal) -> None:
     self._flush_gather_checks_for(arr)
     roots = self.get_roots(arr)
+    for tbl_name in ("_nonzero_upper", "_perm_upper"):
+      tbl = getattr(self, tbl_name, None)
+      if tbl:
+        for uid in [u for u, (_, r) in tbl.items() if self.may_alias(r, roots)]:
+          tbl.pop(uid, None)
     if roots and self.frozen_posting_roots.intersection(roots):
       raise self.error(UnsupportedError, "mutating an aliased defaultdict bucket is unsupported")
     self.stores.append(roots)
@@ -1747,12 +1752,28 @@ class ArrayMixin:
     gather_check: _GatherCheck | None = None
     if not for_store and self.options.bounds_check:
       nonzero_upper = getattr(self, "_nonzero_upper", {})
+      perm_upper = getattr(self, "_perm_upper", {})
       check_specs = []
       for m, a in enumerate(index_arrays):
         if index_from_mask[m]:
           continue
-        if a.buf is not None and a.buf.uid in nonzero_upper and self.dim_equal(nonzero_upper[a.buf.uid], dims[m]):
-          continue
+        if a.buf is not None:
+          if a.buf.uid in nonzero_upper and self.dim_equal(nonzero_upper[a.buf.uid][0], dims[m]):
+            continue
+          if a.buf.uid in perm_upper:
+            p_n = perm_upper[a.buf.uid][0]
+            if self.dim_equal(p_n, dims[m]):
+              continue
+            if a.rank == 1 and a.contig and is_zero(a.offset) and self.dim_equal(a.shape[0], p_n):
+              # Full permutation of 0..p_n-1 is in-bounds iff p_n == 0 or p_n <= dims[m].
+              self.check(
+                ops.lor(cmp("eq", p_n, ZERO), cmp("le", p_n, dims[m])),
+                "IndexError",
+                f"index {{0}} is out of bounds for axis {q + m} with size {{1}}",
+                isub(p_n, ONE),
+                dims[m],
+              )
+              continue
         check_specs.append((a, dims[m], q + m))
       if check_specs:
         check_roots = self.union_roots(*(self.get_roots(a) for a, _, _ in check_specs))
@@ -1802,7 +1823,7 @@ class ArrayMixin:
     count = Var("nnz", I)
     self.nonneg.add(count.uid)
     out = self.alloc_array(Int64, (count,), label="idx", alloc=False)  # the statement allocates it
-    self._nonzero_upper[out.buf.uid] = n
+    self._nonzero_upper[out.buf.uid] = (n, self.get_roots(out))
     self.emit(IndexFilter(n, index, blk, keep, out.buf, count, scope, threads, self.loc()))
     return out
 

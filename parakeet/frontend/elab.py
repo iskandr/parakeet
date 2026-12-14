@@ -496,6 +496,7 @@ class Elaborator(ArrayMixin):
     self._pending_gather_checks: list = []
     self._loop_entry_stack: list = []
     self._nonzero_upper: dict[int, Expr] = {}
+    self._perm_upper: dict[int, Expr] = {}
     self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
