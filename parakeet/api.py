@@ -646,6 +646,7 @@ class Specialization:
         return v, True
       if tag == "a":
         _, elt, rank, pos = next(results_iter)
+        force_ro = bool(len(spec) > 3 and spec[3])
         v = fresh("a")
         dtn = fresh("_dt")
         ns[dtn] = elt.dtype
@@ -660,8 +661,9 @@ class Specialization:
         else:
           sh_s = f"({', '.join(f'io[{pos + 4 + i}]' for i in range(rank))})"
           st_s = f"({', '.join(f'io[{pos + 4 + rank + i}] * {isz}' for i in range(rank))})"
+        ro_arg = ", True" if force_ro else ""
         pre_lines.append(
-          f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref)"
+          f"  {v} = _decode_arr({dtn}, {tstr!r}, {isz}, {sh_s}, {st_s}, io[{pos}], io[{pos + 1}], io[{pos + 2}], io[{pos + 3}], arrays, promote_dev, input_das, _decref{ro_arg})"
         )
         return v, False
       if tag == "n":
@@ -764,16 +766,17 @@ class Specialization:
       itemsize = elt.itemsize
       strides = tuple(s * itemsize for s in io[pos + 4 + rank : pos + 4 + 2 * rank])
       addr = data + offset * itemsize
-      readonly = False
+      force_ro = bool(len(spec) > 3 and spec[3])
+      readonly = force_ro
       if kind == 1:
         keep = arrays[ref]
-        if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
+        if not force_ro and keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
           if promote_dev is not None and input_das is not None and input_das[ref] is not None:
             return input_das[ref]
           return keep
         if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
           return input_das[ref].view_meta(addr, shape, strides, elt.dtype)
-        readonly = not keep.flags.writeable
+        readonly = force_ro or (not keep.flags.writeable)
       else:
         keep = None
       mem = _Memory(
@@ -817,26 +820,39 @@ class Specialization:
 
 
 def _decode_array_leaf(
-  dtype, typestr, itemsize, shape, strides, kind, ref, data, offset, arrays, promote_dev, input_das, decref
+  dtype,
+  typestr,
+  itemsize,
+  shape,
+  strides,
+  kind,
+  ref,
+  data,
+  offset,
+  arrays,
+  promote_dev,
+  input_das,
+  decref,
+  force_readonly=False,
 ):
   addr = data + offset * itemsize
-  readonly = False
+  readonly = force_readonly
   if kind == 1:
     keep = arrays[ref]
-    if keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
+    if not force_readonly and keep.ctypes.data == addr and keep.shape == shape and keep.strides == strides:
       if promote_dev is not None and input_das is not None and input_das[ref] is not None:
         return input_das[ref]
       return keep
     if promote_dev is not None and input_das is not None and hasattr(input_das[ref], "view_meta"):
       return input_das[ref].view_meta(addr, shape, strides, dtype)
-    readonly = not keep.flags.writeable
+    readonly = force_readonly or (not keep.flags.writeable)
     mem = _Memory(
       {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
       keep,
     )
   else:
     mem = _Memory(
-      {"data": (addr, False), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
+      {"data": (addr, readonly), "shape": shape, "strides": strides, "typestr": typestr, "version": 3},
       None,
       decref,
       ref,

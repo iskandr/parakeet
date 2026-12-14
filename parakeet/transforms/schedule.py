@@ -494,7 +494,9 @@ def _schedule_stmt(
     return
 
   if isinstance(s, ir.IndexReduce):
-    assoc = all(f.op is not None for f in s.folds)
+    from .algebraic_properties import is_associative_fold
+
+    assoc = all(is_associative_fold(f, s.body)[0] for f in s.folds)
     vec = s.where is None and bool(s.folds) and all(_simd_reduce_op(f) is not None for f in s.folds)
     heavy = loop_depth(s.body) > 0
     sched = _decide_general(
@@ -549,7 +551,9 @@ def _schedule_stmt(
     return
 
   if isinstance(s, ir.IndexScan):
-    assoc = s.fold.op is not None or s.parallel
+    from .algebraic_properties import is_associative_fold
+
+    assoc = s.parallel or is_associative_fold(s.fold, s.body)[0]
     heavy = loop_depth(s.body) > 0
     sched = _decide_general(
       (s.n,),

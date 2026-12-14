@@ -159,6 +159,11 @@ class HostEmitter(CFamilyEmitter):
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
 
+  def math_fn(self, op: str, t: ScalarType) -> str:
+    if t.name == "float32" and op in ("exp", "tanh", "log"):
+      return f"parakeet_simd_{op}f"
+    return super().math_fn(op, t)
+
   # ---- statements ----------------------------------------------------------
 
   def check(self, s: ir.Check, out: list[str], pad: str) -> None:
@@ -305,7 +310,7 @@ class HostEmitter(CFamilyEmitter):
       return None
     return f"#pragma omp simd reduction({sym}:{', '.join(a.name for a in accs)})"
 
-  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "mat_all_finite"})
+  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)

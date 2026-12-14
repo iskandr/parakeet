@@ -738,12 +738,18 @@ class _Bufferizer:
           else:
             off = ir.Var(f"{p.name}_off", Int64)
           shape_vars: list[ir.Var] = []
+          bound_shape: list[ir.Expr] = []
           for ax, d in enumerate(p.ty.shape):
             if isinstance(d, ir.Var) and d.uid not in claimed_var_uids:
               shape_vars.append(d)
               claimed_var_uids.add(d.uid)
+              bound_shape.append(d)
             else:
-              shape_vars.append(ir.Var(f"{p.name}_n{ax}", Int64))
+              sv_dim = ir.Var(f"{p.name}_n{ax}", Int64)
+              shape_vars.append(sv_dim)
+              has_ssa_val = any(isinstance(n, ssa.Val) for n in ssa.walk_ssa_expr(d))
+              bound_shape.append(sv_dim if has_ssa_val else d)
+          bshape_t = tuple(bound_shape)
           if layout is not None:
             l_off, l_strides = layout
             stride_vars: list[ir.Var] = []
@@ -756,22 +762,26 @@ class _Bufferizer:
             ap = ir.ArrayParam(buf, off, tuple(shape_vars), tuple(stride_vars), writes=False, disjoint=False)
             self.ir_params.append(ap)
             self.allocated_buf_uids.add(buf.uid)
+            bound_strides = tuple(
+              sv_st if any(isinstance(n, ssa.Val) for n in ssa.walk_ssa_expr(st_e)) else st_e
+              for st_e, sv_st in zip(l_strides, stride_vars)
+            )
             self.tensor_bindings[p.uid] = _BufferBinding(
               buf_var=buf,
               offset=l_off if isinstance(l_off, ir.Expr) else off,
-              shape=tuple(p.ty.shape),
-              strides=tuple(l_strides),
+              shape=bshape_t,
+              strides=bound_strides,
               writable=False,
             )
           else:
             ap = ir.ArrayParam(buf, off, tuple(shape_vars), None, writes=False, disjoint=False)
             self.ir_params.append(ap)
             self.allocated_buf_uids.add(buf.uid)
-            strides = _row_major_strides(tuple(p.ty.shape))
+            strides = _row_major_strides(bshape_t)
             self.tensor_bindings[p.uid] = _BufferBinding(
               buf_var=buf,
               offset=off,
-              shape=tuple(p.ty.shape),
+              shape=bshape_t,
               strides=strides,
               writable=False,
             )

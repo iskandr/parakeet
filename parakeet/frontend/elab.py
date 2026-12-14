@@ -1304,7 +1304,7 @@ class Elaborator(ArrayMixin):
       c = self.as_concrete(v)
       self.emit(Incref(c.buf))
       self.results.append(ArrayResult(c.buf, c.offset, c.shape, c.strides, c.elt))
-      return ("a", c.elt, c.rank)
+      return ("a", c.elt, c.rank, True) if v.readonly else ("a", c.elt, c.rank)
     if record := record_type(v):
       return ("rec", record, self.export(record.values(v)))
     if isinstance(v, tuple):
@@ -2136,10 +2136,33 @@ class Elaborator(ArrayMixin):
       rhs = self.eval(node.value)
       if isinstance(cur, ArrayVal):
         # NumPy semantics: arrays are updated in place
+        if cur.readonly:
+          raise self.error(StaticValueError, "assignment destination is read-only")
         new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
-        if not isinstance(new, ArrayVal) or new.rank != cur.rank:
+        if isinstance(new, Expr):
+          if cur.rank != 0:
+            raise self.error(
+              StaticValueError,
+              f"non-broadcastable output operand of rank {cur.rank} cannot receive a scalar result",
+            )
+          new_elt = new.type.strong
+          if not np.can_cast(new_elt.dtype, cur.elt.dtype, "same_kind"):
+            raise self.error(
+              TypeInferenceError,
+              f"cannot cast the result of '{_SYMBOL.get(op, '@')}=' from {new_elt.name} to {cur.elt.name} in place",
+              hint=f"write `{target.id} = {target.id} {_SYMBOL.get(op, '@')} ...` to create a new array",
+            )
+          self.force_inplace(cur)
+          self.store_array(cur, new)
+          return False
+        if not isinstance(new, ArrayVal):
           self.bind(target.id, new)
           return False
+        if new.rank > cur.rank:
+          raise self.error(
+            StaticValueError,
+            f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+          )
         if not np.can_cast(new.elt.dtype, cur.elt.dtype, "same_kind"):
           raise self.error(
             TypeInferenceError,
@@ -2151,8 +2174,15 @@ class Elaborator(ArrayMixin):
       elif isinstance(cur, ComplexArray):
         from ..lib import complex_lib
 
+        if cur.re.readonly or cur.im.readonly:
+          raise self.error(StaticValueError, "assignment destination is read-only")
         new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
-        if not isinstance(new, ComplexArray) or new.rank != cur.rank:
+        if isinstance(new, ComplexArray) and new.rank > cur.rank:
+          raise self.error(
+            StaticValueError,
+            f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+          )
+        if not isinstance(new, ComplexArray) and cur.rank != 0:
           self.bind(target.id, new)
           return False
         re_n, im_n = complex_lib.to_parts(self, new, cur.elt)
@@ -2187,11 +2217,30 @@ class Elaborator(ArrayMixin):
         return False
       if not isinstance(obj, ArrayVal):
         raise self.error(TypeInferenceError, f"{describe(obj)} does not support item assignment", target)
+      if obj.readonly:
+        raise self.error(StaticValueError, "assignment destination is read-only")
       index = self.bindable(self.eval_index(target.slice), "idx")
       self.force_inplace(obj)
       cur = self.getitem(obj, index)
       rhs = self.eval(node.value)
       new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
+      if isinstance(cur, ArrayVal):
+        if isinstance(new, ArrayVal):
+          if new.rank > cur.rank:
+            raise self.error(
+              StaticValueError,
+              f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+            )
+          new_elt = new.elt
+        elif isinstance(new, Expr):
+          new_elt = new.type.strong
+        else:
+          new_elt = None
+        if new_elt is not None and not np.can_cast(new_elt.dtype, obj.elt.dtype, "same_kind"):
+          raise self.error(
+            TypeInferenceError,
+            f"cannot cast the result of '{_SYMBOL.get(op, '@')}=' from {new_elt.name} to {obj.elt.name} in place",
+          )
       self.setitem(obj, index, new)
     elif isinstance(target, ast.Attribute):
       cur = self.eval(target)
@@ -2220,13 +2269,38 @@ class Elaborator(ArrayMixin):
 
   def exec_Assert(self, node: ast.Assert) -> bool:
     cond = self.truth(self.eval(node.test), node.test)
-    msg = ""
-    if node.msg is not None:
-      m = self.eval(node.msg)
-      msg = m if isinstance(m, str) else "assertion failed"
     if isinstance(cond, Const) and cond.value:
       return False
-    self.check(cond, "AssertionError", _escape(msg))
+    if node.msg is None:
+      self.check(cond, "AssertionError", "")
+      return False
+    if isinstance(node.msg, ast.Constant) and isinstance(node.msg.value, str):
+      self.check(cond, "AssertionError", _escape(node.msg.value))
+      return False
+    if isinstance(cond, Const) and not cond.value:
+      m = self.eval(node.msg)
+      msg = m if isinstance(m, str) else "assertion failed"
+      self.check(cond, "AssertionError", _escape(msg))
+      return False
+    # Runtime condition with non-literal message expression: only evaluate the
+    # message (and any side effects or bounds checks inside it) when the
+    # assertion actually fails.
+    fail_blk: list = []
+    fail_scope = self.new_scope("if")
+    saved_envs = [dict(f.env) for f in self.frames]
+    saved_if = len(self.if_stack)
+    self.if_stack.append((self.frame, node))
+    try:
+      with self.in_block(fail_blk, fail_scope):
+        m = self.eval(node.msg)
+        msg = m if isinstance(m, str) else "assertion failed"
+        self.check(Const(False, Bool), "AssertionError", _escape(msg))
+        self.emit(ReleaseScope(fail_scope))
+    finally:
+      del self.if_stack[saved_if:]
+      for f, env in zip(self.frames, saved_envs):
+        f.env = env
+    self.emit(If(ops.lnot(cond), fail_blk, []))
     return False
 
   def exec_Raise(self, node: ast.Raise) -> bool:
@@ -3509,6 +3583,8 @@ class Elaborator(ArrayMixin):
   def unpack_star(self, v, node) -> list:
     if isinstance(v, tuple):
       return list(v)
+    if isinstance(v, ListVal):
+      return list(v.items)
     if isinstance(v, ArrayVal) and v.rank >= 1 and isinstance(v.shape[0], Const):
       return [self.getitem(v, Const(k, I)) for k in range(v.shape[0].value)]
     raise self.error(

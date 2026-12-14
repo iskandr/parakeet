@@ -574,6 +574,7 @@ class Table:
 
   columns: dict[str, Any]
   nullable_columns: tuple[str, ...] = ()
+  _num_rows: int = 0
 
   @property
   def column_names(self) -> tuple[str, ...]:
@@ -585,7 +586,7 @@ class Table:
 
   def __len__(self):
     vals = tuple(self.columns.values())
-    return len(vals[0]) if len(vals) > 0 else 0
+    return len(vals[0]) if len(vals) > 0 else self._num_rows
 
   def __contains__(self, name):
     return name in self.columns
@@ -600,22 +601,29 @@ class Table:
 
   def filter(self, mask):
     m = mask.data & mask.valid if isinstance(mask, MaskedArray) else mask
+    if not self.columns:
+      return Table({}, self.nullable_columns, int(np.sum(m)))
     return Table({k: v[m] for k, v in self.columns.items()}, self.nullable_columns)
 
   def take(self, indices):
+    if not self.columns:
+      return Table({}, self.nullable_columns, len(indices))
     return Table({k: v[indices] for k, v in self.columns.items()}, self.nullable_columns)
 
   def select(self, *names: str):
     nc = tuple(k for k in names if k in self.nullable_columns)
-    return Table({k: self.columns[k] for k in names}, nc)
+    cols = {k: self.columns[k] for k in names}
+    return Table(cols, nc, 0 if cols else len(self))
 
   def drop(self, *names: str):
     nc = tuple(k for k in self.nullable_columns if k not in names)
-    return Table({k: v for k, v in self.columns.items() if k not in names}, nc)
+    cols = {k: v for k, v in self.columns.items() if k not in names}
+    return Table(cols, nc, 0 if cols else len(self))
 
   def rename(self, mapping: dict[str, str]):
     nc = tuple(mapping.get(k, k) for k in self.nullable_columns)
-    return Table({mapping.get(k, k): v for k, v in self.columns.items()}, nc)
+    cols = {mapping.get(k, k): v for k, v in self.columns.items()}
+    return Table(cols, nc, 0 if cols else len(self))
 
   def with_column(self, name: str, col):
     nc = self.nullable_columns
@@ -765,7 +773,9 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
     nullable_cols: list[str] = []
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      if cname in cols:
+        raise ValueError(f"Arrow struct/table contains duplicate column name {cname!r}")
       cols[cname] = _empty_from_schema(csch)
       if bool(csch.flags & 2):
         nullable_cols.append(cname)
@@ -824,6 +834,14 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     valid = _extract_validity(arr, owner)
     if scale != 1 or storage_dt != np.dtype(np.int64):
       safe = np.where(valid, raw_t.astype(np.int64), np.int64(0)) if valid is not None else raw_t.astype(np.int64)
+      if scale > 1 and safe.size > 0:
+        i64 = np.iinfo(np.int64)
+        lo_lim = -((-int(i64.min)) // scale)
+        hi_lim = int(i64.max) // scale
+        if bool(np.any((safe < lo_lim) | (safe > hi_lim))):
+          raise OverflowError(
+            f"Arrow temporal values ({fmt.decode()}) exceed int64 nanosecond range [{lo_lim}, {hi_lim}]"
+          )
       data = np.ascontiguousarray(safe * np.int64(scale))
     else:
       data = raw_t
@@ -883,14 +901,16 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
       carr = arr.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      if cname in cols:
+        raise ValueError(f"Arrow struct/table contains duplicate column name {cname!r}")
       col = _import_array_node(csch, carr, owner)
       if offset != 0 or len(col) != length:
         col = col[offset : offset + length]
       cols[cname] = col
       if bool(csch.flags & 2):
         nullable_cols.append(cname)
-    return Table(cols, tuple(nullable_cols))
+    return Table(cols, tuple(nullable_cols), 0 if cols else length)
 
   raise NotImplementedError(
     f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
@@ -972,6 +992,8 @@ def _concat_columns(cols: list[Any]) -> Any:
     return RaggedArray(vals, np.concatenate(off_parts, axis=0), afmt)
   if isinstance(first, Table):
     nc = tuple(k for k in first.columns if any(k in c.nullable_columns for c in cols))
+    if not first.columns:
+      return Table({}, nc, sum(len(c) for c in cols))
     return Table({k: _concat_columns([c.columns[k] for c in cols]) for k in first.columns}, nc)
   return np.concatenate(cols, axis=0)
 

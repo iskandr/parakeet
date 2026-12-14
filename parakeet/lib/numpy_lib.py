@@ -455,9 +455,28 @@ def _reshape_method(el, a, *more, shape=None, order="C"):
 def ravel(el, a, order="C"):
   from ..syntax.records import ComplexArray
 
+  def _ravel_one(arr: ArrayVal) -> ArrayVal:
+    flat = el.flat_view(arr)
+    if flat.buf is not None:
+      s0 = flat.strides[0]
+      n0 = flat.shape[0]
+      is_contig_1d = (isinstance(s0, Const) and s0.value == 1) or (isinstance(n0, Const) and n0.value <= 1)
+      if not is_contig_1d:
+        # Non-contiguous concrete input (e.g. stepped slice x[::2]): NumPy
+        # returns a C-contiguous copy rather than a strided alias.
+        el.consume(flat)
+        return el.delayed(
+          flat.elt,
+          flat.shape,
+          lambda idx, _f=flat: el.elem(_f, idx),
+          roots=el.get_roots(flat),
+          cost=flat.cost,
+        )
+    return flat
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.flat_view(a.re), el.flat_view(a.im))
-  return el.flat_view(_arr(el, a))
+    return ComplexArray(_ravel_one(a.re), _ravel_one(a.im))
+  return _ravel_one(_arr(el, a))
 
 
 @method("flatten")
@@ -588,7 +607,21 @@ def atleast_2d(el, a):
 @register(np.broadcast_to)
 def broadcast_to(el, a, shape):
   a = _arr(el, a)
-  return el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  out = el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  if out is a:
+    if a.buf is not None:
+      out = ArrayVal(a.elt, a.shape, buf=a.buf, offset=a.offset, strides=a.strides, roots=a.roots, contig=a.contig)
+      out.inj = a.inj
+      out.base = a if a.contig else a.base
+      out.view_parent = a
+      out.view_spec = ("remap", tuple((k, ZERO, ONE) for k in range(a.rank)))
+    else:
+      el.consume(a)
+      out = el.delayed(
+        a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost, origin=a.origin
+      )
+  out.readonly = True
+  return out
 
 
 @register(np.flip)
@@ -1700,12 +1733,21 @@ def allclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 @register(np.array_equal)
-def array_equal(el, a1, a2):
+def array_equal(el, a1, a2, equal_nan=False):
   a, b = _arr(el, a1), _arr(el, a2)
+  eq_nan = el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan
   if a.rank != b.rank:
     return ops.FALSE
+
+  def _elem_eq(x, y):
+    eq = el.apply_ufunc(UF["eq"], [x, y])
+    if eq_nan and (x.elt.is_float or y.elt.is_float):
+      both_nan = el.apply_ufunc(UF["logical_and"], [el.apply_ufunc(UF["isnan"], [x]), el.apply_ufunc(UF["isnan"], [y])])
+      eq = el.apply_ufunc(UF["logical_or"], [eq, both_nan])
+    return eq
+
   if a.rank == 0:
-    return cast(el.as_scalar(el.apply_ufunc(UF["eq"], [a, b])), WeakBool)
+    return cast(el.as_scalar(_elem_eq(a, b)), WeakBool)
   same_shape: Expr = ops.TRUE
   for x, y in zip(a.shape, b.shape):
     if not el.dim_equal(x, y):
@@ -1713,7 +1755,7 @@ def array_equal(el, a1, a2):
   if isinstance(same_shape, Const):
     if not same_shape.value:
       return ops.FALSE
-    return cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [a, b]))), WeakBool)
+    return cast(el.as_scalar(all_(el, _elem_eq(a, b))), WeakBool)
   same_shape = el.tmp(same_shape, "same")
   result = Var("equal", WeakBool)
   el.mutables.add(result.uid)
@@ -1725,7 +1767,7 @@ def array_equal(el, a1, a2):
     flat_a = el.broadcast_to(a, a.shape)
     mapping = [(k, ZERO, ONE) for k in range(b.rank)]
     b_as_a = el.remap(b, a.shape, mapping) if b.rank else b
-    el.emit(Assign(result, cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [flat_a, b_as_a]))), WeakBool)))
+    el.emit(Assign(result, cast(el.as_scalar(all_(el, _elem_eq(flat_a, b_as_a))), WeakBool)))
   el.emit(If(same_shape, blk, []))
   return result
 

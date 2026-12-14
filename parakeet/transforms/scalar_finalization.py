@@ -54,7 +54,7 @@ def _is_finalizable_reduce(s: ir.IndexReduce, definitions: Counter) -> bool:
   finalization can run entirely inside a 1-thread CUDA kernel without host syncs."""
   if not s.parallel or not s.folds:
     return False
-  if not all(f.op is not None for f in s.folds):
+  if not all(is_associative_fold(f, s.body)[0] for f in s.folds):
     return False
   if s.where is not None and not all(
     not f.carries and is_associative_fold(f, s.body)[0] and infer_fold_identity(f, s.body) is not None for f in s.folds
