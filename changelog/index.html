@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15325" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.25
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15324" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3601,6 +3612,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15325" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.25
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15324" class="md-nav__link">
@@ -5572,6 +5594,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15325">1.53.25<a class="headerlink" href="#15325" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Numerical semantics, dtype promotion, and unsupported <code>out=</code> validation (#558, fixes #542, #543, #544, #545, #546, #547):</strong></li>
+<li>Honored explicit ufunc <code>dtype=</code> calculation loops and NumPy <code>same_kind</code> casting rules in <code>parakeet/frontend/elab.py</code> so e.g. <code>np.multiply(int8_a, int8_b, dtype=np.int64)</code> promotes inputs before multiplying (<code>#542</code>).</li>
+<li>Promoted dynamic negative Python integer exponents to <code>float64</code> and raised <code>ValueError</code> for negative exponents in strong signed integer arrays (<code>#543</code>).</li>
+<li>Guarded <code>np.isclose</code> / <code>np.allclose</code> relative-tolerance comparisons with <code>isfinite(b)</code> so opposite infinities never compare close (<code>#544</code>).</li>
+<li>Added exact 64-bit round-half-to-even integer <code>np.round</code> for <code>decimals &lt; 0</code> with proper copy semantics (<code>#545</code>).</li>
+<li>Honored integer <code>dtype=</code> in <code>np.mean</code> (<code>#546</code>) and rejected unsupported <code>out=</code> across all 17 NumPy reductions/scans/clip/round (also fixing 3 internal positional <code>amin</code>/<code>amax</code> calls in <code>wavefront_lib.py</code> and <code>spatial_lib.py</code>, <code>#547</code>).</li>
+<li><strong>Refreshed <code>v1.53.25</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.25</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.080 ms</code></strong> (<strong>1.95× faster than <code>torch.compile SDPA TF32</code></strong> <code>4.065 ms</code> and <strong>1.24× faster than <code>JAX jit TF32</code></strong> <code>2.569 ms</code>), A100 <code>nanoGPT</code> medium <code>NumPy functional</code> TF32 <strong><code>7.231 ms</code></strong> (faster than <code>JAX jit TF32</code> <code>7.357 ms</code>), A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>20.381 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>35.597 ms</code></strong> (<strong>1.65× faster than <code>torch.compile</code></strong> <code>58.674 ms</code> and faster than <code>JAX jit</code> <code>37.888 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>362.3 ms</code></strong> (<strong>4.70× faster than Numba</strong> <code>1,703.5 ms</code>, <strong>2.43× faster than <code>JAX jit</code> blocked GEMM</strong> <code>881.8 ms</code>, and <strong>1.92× faster than Faiss</strong> <code>694.9 ms</code>).</li>
+</ul>
 <h2 id="15324">1.53.24<a class="headerlink" href="#15324" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Fusion soundness: mutation ordering, delayed view aliasing, complex in-place atomicity, and deferred gather bounds checks (#555, fixes #529, #530, #531, #532):</strong></li>
