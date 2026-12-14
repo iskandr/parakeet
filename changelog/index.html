@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15323" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.23
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15322" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3579,6 +3590,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15323" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.23
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15322" class="md-nav__link">
@@ -5528,6 +5550,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15323">1.53.23<a class="headerlink" href="#15323" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Array ownership, in-place casts/rank, lazy <code>assert</code> messages, <code>ravel</code> copy, and read-only <code>broadcast_to</code> (#557, fixes #533, #534, #535, #536, #537, #538):</strong></li>
+<li>Materialized computed outputs in <code>parakeet/frontend/elab.py</code> and <code>parakeet/frontend/arrays.py</code> so returned arrays never share mutable buffers with input arrays when aliasing is unsafe (<code>#533</code>).</li>
+<li>Enforced NumPy same-kind casting and rank-matching rules on in-place augmented assignments (<code>+=</code>, <code>*=</code>, etc.) (<code>#534</code>, <code>#535</code>).</li>
+<li>Evaluated <code>assert cond, msg</code> message expressions lazily only when <code>cond</code> fails (<code>#536</code>).</li>
+<li>Returned a C-contiguous copy from <code>np.ravel</code> / <code>ndarray.ravel</code> on non-contiguous strided views instead of an aliased strided view (<code>#537</code>).</li>
+<li>Marked <code>np.broadcast_to</code> views <code>readonly = True</code>, rejecting in-JIT writes and exposing <code>flags.writeable = False</code> on returned NumPy views (<code>#538</code>).</li>
+<li><strong>Refreshed <code>v1.53.23</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.23</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.174 ms</code></strong> (<strong>1.24× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.689 ms</code>), A100 <code>nanoGPT</code> medium TF32 <strong><code>5.940 ms</code></strong> (<code>5.674 ms</code> nvcc), A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>20.217 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>29.925 ms</code></strong> (<strong>2.27× faster than <code>torch.compile</code></strong> <code>67.923 ms</code> and faster than <code>JAX jit</code> <code>31.914 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>337.4 ms</code></strong> (<strong>4.61× faster than Numba</strong> <code>1,554.5 ms</code>, <strong>3.26× faster than Faiss</strong> <code>1,098.3 ms</code>, and <strong>2.03× faster than <code>JAX jit</code> blocked GEMM</strong> <code>686.4 ms</code>).</li>
+</ul>
 <h2 id="15322">1.53.22<a class="headerlink" href="#15322" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>General parallel filtered/masked reductions on CPU and GPU (#517):</strong></li>
