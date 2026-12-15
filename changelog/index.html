@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15331" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.31
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15330" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3667,6 +3678,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15331" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.31
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15330" class="md-nav__link">
@@ -5704,6 +5726,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15331">1.53.31<a class="headerlink" href="#15331" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Eliminate host allocations for GPU-resident outputs via lazy <code>DeviceArray</code> (#480, part of #365):</strong></li>
+<li>Added zero-host-alloc <code>PARAKEET_DEV_ONLY</code> output headers and lazy <code>DeviceArray</code> promotion in <code>parakeet/api.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/c.py</code>, and <code>parakeet/backends/runtime_c.py</code> so GPU-resident outputs avoid host <code>malloc</code>/<code>free</code> overhead and stay on device across iterative steps.</li>
+<li><strong>Refreshed <code>v1.53.31</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.31</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>NumPy functional</code> TF32 <strong><code>2.272 ms</code></strong> (<strong>1.66× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.766 ms</code>), A100 <code>nanoGPT</code> medium <code>NumPy functional</code> TF32 <strong><code>5.859 ms</code></strong> (<strong>1.18× faster than <code>JAX jit TF32</code></strong> <code>6.900 ms</code> and faster than <code>torch.compile SDPA TF32</code> <code>6.273 ms</code>; <code>5.827 ms</code> NVRTC), A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>19.173 ms</code></strong> (down from <code>23.617 ms</code> in <code>v1.53.30</code>), A100 <code>K-Means</code> Lloyd step <strong><code>1.250 ms</code></strong> (down from <code>1.569 ms</code>, 20% faster), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>337.2 ms</code></strong> (<strong>4.61× faster than Numba</strong> <code>1,554.8 ms</code>).</li>
+</ul>
 <h2 id="15330">1.53.30<a class="headerlink" href="#15330" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>SMEM-privatized column-tiled row-indexed 2D atomic scatter on CUDA (#501, part of #365):</strong></li>
