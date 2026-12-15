@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.30
+
+- **SMEM-privatized column-tiled row-indexed 2D atomic scatter on CUDA (#501, part of #365):**
+  - Added SMEM-privatized column-tiled lowering for row-indexed 2D `IndexScatter` in `parakeet/backends/monoid_reduce_gpu.py`, `parakeet/backends/cuda.py`, and `parakeet/backends/ptx.py`, reducing global atomic contention across high-collision embedding and histogram scatter-adds.
+- **Refreshed `v1.53.30` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.30` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.154 ms`** (**1.22× faster than `torch.compile SDPA TF32`** `2.629 ms`), A100 `nanoGPT` medium TF32 direct PTX **`6.167 ms`**, CPU32 `nanoGPT` small `NumPy functional` **`17.919 ms`** (**1.85× faster than `torch.compile`** `33.146 ms` and **1.09× faster than `JAX jit`** `19.617 ms`), CPU32 `nanoGPT` medium `par.nn.Module` **`171.259 ms`** (matching `JAX jit` `171.108 ms`), and CPU32 `nanoGPT` large `par.nn.Module` **`701.872 ms`**.
+
 ## 1.53.29
 
 - **Elide dead zero-initialization on totally overwritten `Alloc` buffers (#495, part of #365):**
