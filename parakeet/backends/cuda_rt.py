@@ -496,6 +496,7 @@ typedef struct {
   int64_t vendor_calls, lt_calls;
   int32_t g_abort_site;
   int32_t g_abort_rc;
+  CUcontext cur_ctx;
 
   /* Open-addressed hash table of host_addr -> GPU buffer */
   parakeet_tbl_entry tbl[PARAKEET_TBL_CAP];
@@ -2216,7 +2217,8 @@ static int parakeet_cu_flush_to_host_internal(parakeet_cu_rt* rt, int include_pi
     parakeet_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
     if (e->occupied != 1) continue;
     if (e->pinned) {
-      if (include_pinned && e->dirty && !e->invalidated && e->dptr && e->nbytes > 0) {
+      if (include_pinned && e->dirty && !e->invalidated && e->dptr && e->nbytes > 0 &&
+          e->host_addr < UINT64_C(0x5000000000000000)) {
         parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
         rt->downloads++;
         e->dirty = 0;
@@ -2523,6 +2525,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->vendor_calls = rt->lt_calls = 0;
   rt->g_abort_site = 0;
   rt->g_abort_rc = 0;
+  rt->cur_ctx = NULL;
+  if (g_drv.ctx_get_current) g_drv.ctx_get_current(&rt->cur_ctx);
 }
 
 PARAKEET_EXPORT void parakeet_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, void* splitk_reduce_fn) {
@@ -2602,8 +2606,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_take_output(
   *out_cap = e->cap;
   *out_dirty = e->dirty;
   *generation = rt->pool ? rt->pool->generation : 0;
-  *owner_ctx = NULL;
-  if (g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
+  *owner_ctx = rt->cur_ctx;
+  if (!*owner_ctx && g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
   e->dptr = 0;
   e->occupied = 2;
   return 1;
@@ -3271,7 +3275,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     int64_t fl = orig_flags[i];
     int w = kd->buf_written[i];
     int is_dev_only = (fl & PARAKEET_DEV_ONLY_FLAG) != 0;
-    int32_t dev_slot = is_dev_only ? (int32_t)((addrs[i] >> 24) & UINT64_C(0xFFFFFFFF)) : -1;
+    int32_t raw_slot = is_dev_only ? (int32_t)((addrs[i] >> 24) & UINT64_C(0xFFFFFF)) : -1;
+    int32_t dev_slot = (raw_slot >= 0 && raw_slot < PARAKEET_MAX_SLOTS) ? raw_slot : -1;
     if (is_dev_only && rt->arena_plan && rt->arena_plan->state == 0 && dev_slot >= 0 && dev_slot < PARAKEET_MAX_SLOTS) {
       if (!rt->arena_plan->slot_seen[dev_slot]) {
         rt->arena_plan->slot_seen[dev_slot] = 1;
