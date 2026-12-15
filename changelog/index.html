@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15330" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.30
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15329" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3656,6 +3667,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15330" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.30
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15329" class="md-nav__link">
@@ -5682,6 +5704,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15330">1.53.30<a class="headerlink" href="#15330" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>SMEM-privatized column-tiled row-indexed 2D atomic scatter on CUDA (#501, part of #365):</strong></li>
+<li>Added SMEM-privatized column-tiled lowering for row-indexed 2D <code>IndexScatter</code> in <code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/backends/cuda.py</code>, and <code>parakeet/backends/ptx.py</code>, reducing global atomic contention across high-collision embedding and histogram scatter-adds.</li>
+<li><strong>Refreshed <code>v1.53.30</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.30</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.154 ms</code></strong> (<strong>1.22× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.629 ms</code>), A100 <code>nanoGPT</code> medium TF32 direct PTX <strong><code>6.167 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>NumPy functional</code> <strong><code>17.919 ms</code></strong> (<strong>1.85× faster than <code>torch.compile</code></strong> <code>33.146 ms</code> and <strong>1.09× faster than <code>JAX jit</code></strong> <code>19.617 ms</code>), CPU32 <code>nanoGPT</code> medium <code>par.nn.Module</code> <strong><code>171.259 ms</code></strong> (matching <code>JAX jit</code> <code>171.108 ms</code>), and CPU32 <code>nanoGPT</code> large <code>par.nn.Module</code> <strong><code>701.872 ms</code></strong>.</li>
+</ul>
 <h2 id="15329">1.53.29<a class="headerlink" href="#15329" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Elide dead zero-initialization on totally overwritten <code>Alloc</code> buffers (#495, part of #365):</strong></li>
