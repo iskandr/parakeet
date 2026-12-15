@@ -790,7 +790,8 @@ def test_ssa_reassociate_distributive_factor_hoisting_general_semirings():
   reds = [s for s in fn_add.body if isinstance(s, Reduce)]
   consts = [s for s in fn_add.body if isinstance(s, Const)]
   assert len(reds) == 1 and isinstance(reds[0].folds[0].value, TensorGet)
-  assert len(consts) == 1 and isinstance(consts[0].value, ir.Prim) and consts[0].value.op == "mul"
+  assert len(consts) == 1 and isinstance(consts[0].value, ir.Prim) and consts[0].value.op == "select"
+  assert isinstance(consts[0].value.args[1], ir.Prim) and consts[0].value.args[1].op == "mul"
 
   # (b) Tropical semiring (max, +): reduce(max, c + x[i]) -> c + reduce(max, x[i])
   j = ir.Var("j", Int64)
@@ -819,7 +820,8 @@ def test_ssa_reassociate_distributive_factor_hoisting_general_semirings():
   reds_t = [s for s in fn_trop.body if isinstance(s, Reduce)]
   consts_t = [s for s in fn_trop.body if isinstance(s, Const)]
   assert len(reds_t) == 1 and isinstance(reds_t[0].folds[0].value, TensorGet)
-  assert len(consts_t) == 1 and isinstance(consts_t[0].value, ir.Prim) and consts_t[0].value.op == "add"
+  assert len(consts_t) == 1 and isinstance(consts_t[0].value, ir.Prim) and consts_t[0].value.op == "select"
+  assert isinstance(consts_t[0].value.args[1], ir.Prim) and consts_t[0].value.args[1].op == "add"
 
   # (c) Soundness guard: non-neutral init=10.0 must NOT hoist c * x[k] out of add!
   k = ir.Var("k", Int64)
