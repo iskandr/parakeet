@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.31
+
+- **Eliminate host allocations for GPU-resident outputs via lazy `DeviceArray` (#480, part of #365):**
+  - Added zero-host-alloc `PARAKEET_DEV_ONLY` output headers and lazy `DeviceArray` promotion in `parakeet/api.py`, `parakeet/backends/device.py`, `parakeet/backends/cuda.py`, `parakeet/backends/cuda_rt.py`, `parakeet/backends/c.py`, and `parakeet/backends/runtime_c.py` so GPU-resident outputs avoid host `malloc`/`free` overhead and stay on device across iterative steps.
+- **Refreshed `v1.53.31` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.31` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.272 ms`** (**1.66× faster than `torch.compile SDPA TF32`** `3.766 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`5.859 ms`** (**1.18× faster than `JAX jit TF32`** `6.900 ms` and faster than `torch.compile SDPA TF32` `6.273 ms`; `5.827 ms` NVRTC), A100 `nanoGPT` large `NumPy functional` TF32 **`19.173 ms`** (down from `23.617 ms` in `v1.53.30`), A100 `K-Means` Lloyd step **`1.250 ms`** (down from `1.569 ms`, 20% faster), and CPU32 `1-NN` (`par.*`) **`337.2 ms`** (**4.61× faster than Numba** `1,554.8 ms`).
+
 ## 1.53.30
 
 - **SMEM-privatized column-tiled row-indexed 2D atomic scatter on CUDA (#501, part of #365):**
