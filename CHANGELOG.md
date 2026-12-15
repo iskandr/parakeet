@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.53.28
+
+- **Sibling NumPy soundness fixes: `np.array` copy/`ndmin`/`order`, `astype(..., copy=False)`, Fortran `order="F"`, read-only `diag`/`diagonal`, `var`/`std` integer `dtype=`, and `sort`/`argsort` argument validation (#561):**
+  - Split `np.array` (`copy=True` default, honoring `copy=False`/`None`, `ndmin=`, and `order=`) from `np.asarray` / `np.asanyarray` / `np.ascontiguousarray` in `parakeet/lib/numpy_lib.py` so `np.array(x)` never silently mutates `x`.
+  - Honored `copy=False` in `ndarray.astype` for matching dtypes (both real and complex arrays).
+  - Implemented exact Fortran `order="F"` for `np.reshape` / `ndarray.reshape`, `np.ravel` / `ndarray.ravel`, and `ndarray.flatten` via transpose identities, and added `order=` validation for `zeros`, `ones`, `empty`, `full`, and `copy`.
+  - Marked 2D-to-1D `np.diag(M)` / `np.diagonal(M)` / `M.diagonal()` views `readonly = True`, blocking in-JIT mutation and exposing `flags.writeable = False` on returned views.
+  - Fixed integer `dtype=` accumulation/truncation in `np.var` / `np.std` (rejecting array-returning `std(..., dtype=<int>)` under NumPy's `same_kind` `sqrt` rule) and added `kind=`/`stable=` validation in `np.sort` / `np.argsort`.
+- **Refreshed `v1.53.28` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.28` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.308 ms`** (**1.35× faster than `torch.compile SDPA TF32`** `3.124 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.184 ms`** (`6.166 ms` nvcc), A100 `nanoGPT` large `NumPy functional` TF32 **`20.155 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`30.675 ms`** (**1.90× faster than `torch.compile`** `58.289 ms`), and CPU32 `1-NN` (`par.*`) **`349.6 ms`** (**4.56× faster than Numba** `1,595.6 ms`, **2.33× faster than Faiss** `813.6 ms`, and **1.99× faster than `JAX jit` blocked GEMM** `694.7 ms`).
+
 ## 1.53.27
 
 - **IEEE-754 soundness for empty/masked homomorphism hoisting & 5-pillar compiler audit (#560):**
