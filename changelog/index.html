@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15328" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.28
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15327" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3634,6 +3645,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15328" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.28
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15327" class="md-nav__link">
@@ -5638,6 +5660,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15328">1.53.28<a class="headerlink" href="#15328" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Sibling NumPy soundness fixes: <code>np.array</code> copy/<code>ndmin</code>/<code>order</code>, <code>astype(..., copy=False)</code>, Fortran <code>order="F"</code>, read-only <code>diag</code>/<code>diagonal</code>, <code>var</code>/<code>std</code> integer <code>dtype=</code>, and <code>sort</code>/<code>argsort</code> argument validation (#561):</strong></li>
+<li>Split <code>np.array</code> (<code>copy=True</code> default, honoring <code>copy=False</code>/<code>None</code>, <code>ndmin=</code>, and <code>order=</code>) from <code>np.asarray</code> / <code>np.asanyarray</code> / <code>np.ascontiguousarray</code> in <code>parakeet/lib/numpy_lib.py</code> so <code>np.array(x)</code> never silently mutates <code>x</code>.</li>
+<li>Honored <code>copy=False</code> in <code>ndarray.astype</code> for matching dtypes (both real and complex arrays).</li>
+<li>Implemented exact Fortran <code>order="F"</code> for <code>np.reshape</code> / <code>ndarray.reshape</code>, <code>np.ravel</code> / <code>ndarray.ravel</code>, and <code>ndarray.flatten</code> via transpose identities, and added <code>order=</code> validation for <code>zeros</code>, <code>ones</code>, <code>empty</code>, <code>full</code>, and <code>copy</code>.</li>
+<li>Marked 2D-to-1D <code>np.diag(M)</code> / <code>np.diagonal(M)</code> / <code>M.diagonal()</code> views <code>readonly = True</code>, blocking in-JIT mutation and exposing <code>flags.writeable = False</code> on returned views.</li>
+<li>Fixed integer <code>dtype=</code> accumulation/truncation in <code>np.var</code> / <code>np.std</code> (rejecting array-returning <code>std(..., dtype=&lt;int&gt;)</code> under NumPy's <code>same_kind</code> <code>sqrt</code> rule) and added <code>kind=</code>/<code>stable=</code> validation in <code>np.sort</code> / <code>np.argsort</code>.</li>
+<li><strong>Refreshed <code>v1.53.28</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.28</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.308 ms</code></strong> (<strong>1.35× faster than <code>torch.compile SDPA TF32</code></strong> <code>3.124 ms</code>), A100 <code>nanoGPT</code> medium <code>par.nn.Module</code> TF32 <strong><code>6.184 ms</code></strong> (<code>6.166 ms</code> nvcc), A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>20.155 ms</code></strong>, CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>30.675 ms</code></strong> (<strong>1.90× faster than <code>torch.compile</code></strong> <code>58.289 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>349.6 ms</code></strong> (<strong>4.56× faster than Numba</strong> <code>1,595.6 ms</code>, <strong>2.33× faster than Faiss</strong> <code>813.6 ms</code>, and <strong>1.99× faster than <code>JAX jit</code> blocked GEMM</strong> <code>694.7 ms</code>).</li>
+</ul>
 <h2 id="15327">1.53.27<a class="headerlink" href="#15327" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>IEEE-754 soundness for empty/masked homomorphism hoisting &amp; 5-pillar compiler audit (#560):</strong></li>
