@@ -824,6 +824,13 @@ class CudaPlanner(DevicePlanner):
     written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
     written_set = {v.uid for v in bufs if v.uid in written}
     disjoint_ro = bool(written_set) and written_set.issubset(self.fresh_bufs)
+    from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
+
+    rs_plan = generate_row_scatter_cuda_kernel(
+      loop, free, em, PRELUDE, disjoint_ro=disjoint_ro, written_set=written_set
+    )
+    if rs_plan is not None:
+      return _finish(rs_plan)
     gs = match_grid_stride_map(loop)
     body: list[str] = []
     if gs is not None:

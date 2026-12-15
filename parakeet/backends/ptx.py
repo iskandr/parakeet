@@ -4198,7 +4198,7 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", a
       entry = _emit_warp_reduce_entry(plan, entry_name, arch=arch)
     elif plan.loop.shared_tile is not None:
       entry = _emit_shared_tile_entry(plan, entry_name, arch=arch)
-    elif plan.loop.monoidal_tile is None:
+    elif plan.loop.monoidal_tile is None and plan.extra.get("tiled") is None:
       entry = _emit_plain_parloop_entry(plan, entry_name, arch=arch)
     else:
       return None
