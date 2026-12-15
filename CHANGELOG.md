@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.32
+
+- **Deferred GPU scalar postlude and early pending graph submit (#499, part of #365):**
+  - Split GPU scalar output readbacks into a deferred postlude in `parakeet/api.py`, `parakeet/backends/c.py`, `parakeet/backends/cuda_rt.py`, and `parakeet/backends/runtime_c.py` so pending CUDA Graphs submit immediately before host scalar synchronization and array outputs decode without stalling the GPU stream.
+- **Refreshed `v1.53.32` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.32` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.351 ms`** (**1.64× faster than `torch.compile SDPA TF32`** `3.858 ms` and faster than `JAX jit TF32` `2.495 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.814 ms`** (faster than `JAX jit TF32` `7.061 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`20.516 ms`**, CPU32 `nanoGPT` small `NumPy functional` **`20.151 ms`** (**2.24× faster than `torch.compile`** `45.080 ms`), and CPU32 `nanoGPT` large `NumPy functional` **`663.392 ms`** (tying `JAX jit` `661.660 ms` and faster than PyTorch eager `723.322 ms`).
+
 ## 1.53.31
 
 - **Eliminate host allocations for GPU-resident outputs via lazy `DeviceArray` (#480, part of #365):**
