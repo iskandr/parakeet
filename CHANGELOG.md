@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.29
+
+- **Elide dead zero-initialization on totally overwritten `Alloc` buffers (#495, part of #365):**
+  - Added a general dead-zero-init elision pass in `parakeet/transforms/simplify.py` (wired into `parakeet/transforms/pipeline.py` and `parakeet/transforms/monoid_bwd.py`) that proves when a local `Alloc(..., zero=True)` buffer is completely overwritten before any read and converts it to `zero=False`, eliminating redundant `cuMemsetD8Async` / CPU `memset` passes on both GPU and CPU workloads.
+- **Refreshed `v1.53.29` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.29` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.261 ms`** (faster than `JAX jit TF32` `2.310 ms`, `torch.compile TF32` `2.447 ms`, and `torch.compile SDPA TF32` `2.533 ms`), A100 `nanoGPT` large `par.nn.Module` TF32 **`20.058 ms`** (down from `22.597 ms` in `v1.53.28`), CPU32 `nanoGPT` small `par.nn.Module` **`31.335 ms`** (**1.93× faster than `torch.compile`** `60.614 ms` and faster than `JAX jit` `32.475 ms`), and CPU32 `1-NN` (`par.*`) **`365.4 ms`** (**4.95× faster than Faiss** `1,809.8 ms`, **4.64× faster than Numba** `1,695.8 ms`, and **2.15× faster than `JAX jit` blocked GEMM** `783.9 ms`).
+
 ## 1.53.28
 
 - **Sibling NumPy soundness fixes: `np.array` copy/`ndmin`/`order`, `astype(..., copy=False)`, Fortran `order="F"`, read-only `diag`/`diagonal`, `var`/`std` integer `dtype=`, and `sort`/`argsort` argument validation (#561):**
