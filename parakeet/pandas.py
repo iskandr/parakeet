@@ -1545,43 +1545,83 @@ class Series:
 
   def min(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        keep = self.values.valid & np.logical_not(np.isnan(self.values.data))
+        clean = self.values.data[keep]
+        if len(clean) == 0:
+          return np.nan
+        return np.min(clean)
       return self.values.min()
     if self.values.dtype.kind == "f":
-      return np.min(self.values[np.logical_not(np.isnan(self.values))])
+      clean = self.values[np.logical_not(np.isnan(self.values))]
+      if len(clean) == 0:
+        return np.nan
+      return np.min(clean)
     return np.min(self.values)
 
   def max(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        keep = self.values.valid & np.logical_not(np.isnan(self.values.data))
+        clean = self.values.data[keep]
+        if len(clean) == 0:
+          return np.nan
+        return np.max(clean)
       return self.values.max()
     if self.values.dtype.kind == "f":
-      return np.max(self.values[np.logical_not(np.isnan(self.values))])
+      clean = self.values[np.logical_not(np.isnan(self.values))]
+      if len(clean) == 0:
+        return np.nan
+      return np.max(clean)
     return np.max(self.values)
 
   def any(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        return np.any(self.values.valid & np.logical_not(np.isnan(self.values.data)) & (self.values.data != 0))
       return np.any(self.values.data[self.values.valid])
+    if self.values.dtype.kind == "f":
+      return np.any(np.logical_not(np.isnan(self.values)) & (self.values != 0))
     return np.any(self.values)
 
   def all(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        return np.all(np.logical_not(self.values.valid) | np.isnan(self.values.data) | (self.values.data != 0))
       return np.all(self.values.data[self.values.valid])
+    if self.values.dtype.kind == "f":
+      return np.all(np.isnan(self.values) | (self.values != 0))
     return np.all(self.values)
+
+  def _label_at(self, pos):
+    if self.index is None or isinstance(self.index, RangeAxis):
+      return pos
+    if len(self.index.levels) == 1:
+      return self.index.levels[0][pos]
+    out = ()
+    for level in self.index.levels:
+      out = (*out, level[pos])
+    return out
 
   def idxmin(self):
     if isinstance(self.values, MaskedArray):
       clean = np.where(self.values.valid, self.values.data.astype(np.float64), np.inf)
-      return np.argmin(clean)
-    if self.values.dtype.kind == "f":
-      return np.argmin(np.where(np.isnan(self.values), np.inf, self.values))
-    return np.argmin(self.values)
+      pos = np.argmin(clean)
+    elif self.values.dtype.kind == "f":
+      pos = np.argmin(np.where(np.isnan(self.values), np.inf, self.values))
+    else:
+      pos = np.argmin(self.values)
+    return self._label_at(pos)
 
   def idxmax(self):
     if isinstance(self.values, MaskedArray):
       clean = np.where(self.values.valid, self.values.data.astype(np.float64), -np.inf)
-      return np.argmax(clean)
-    if self.values.dtype.kind == "f":
-      return np.argmax(np.where(np.isnan(self.values), -np.inf, self.values))
-    return np.argmax(self.values)
+      pos = np.argmax(clean)
+    elif self.values.dtype.kind == "f":
+      pos = np.argmax(np.where(np.isnan(self.values), -np.inf, self.values))
+    else:
+      pos = np.argmax(self.values)
+    return self._label_at(pos)
 
   def var(self, ddof=1):
     if isinstance(self.values, MaskedArray):
@@ -1664,32 +1704,68 @@ class Series:
 
   def cumsum(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, 0.0, self.values.data)
+        out = np.where(is_na, np.nan, np.cumsum(filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(MaskedArray(np.cumsum(self.values.fillna(0)), self.values.valid), self.name, self.index)
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, 0.0, self.values)
+      return Series(np.where(is_na, np.nan, np.cumsum(filled)), self.name, self.index)
     return Series(np.cumsum(self.values), self.name, self.index)
 
   def cumprod(self):
     if isinstance(self.values, MaskedArray):
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, 1.0, self.values.data)
+        out = np.where(is_na, np.nan, np.cumprod(filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(MaskedArray(np.cumprod(self.values.fillna(1)), self.values.valid), self.name, self.index)
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, 1.0, self.values)
+      return Series(np.where(is_na, np.nan, np.cumprod(filled)), self.name, self.index)
     return Series(np.cumprod(self.values), self.name, self.index)
 
   def cummax(self):
     if isinstance(self.values, MaskedArray):
       fill = _min_sentinel(self.values.data)
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, fill, self.values.data)
+        out = np.where(is_na, np.nan, _pscan(np.maximum, filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(
         MaskedArray(_pscan(np.maximum, self.values.fillna(fill)), self.values.valid),
         self.name,
         self.index,
       )
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, -np.inf, self.values)
+      return Series(np.where(is_na, np.nan, _pscan(np.maximum, filled)), self.name, self.index)
     return Series(_pscan(np.maximum, self.values), self.name, self.index)
 
   def cummin(self):
     if isinstance(self.values, MaskedArray):
       fill = _max_sentinel(self.values.data)
+      if self.values.data.dtype.kind == "f":
+        is_na = np.logical_not(self.values.valid) | np.isnan(self.values.data)
+        filled = np.where(is_na, fill, self.values.data)
+        out = np.where(is_na, np.nan, _pscan(np.minimum, filled))
+        return Series(MaskedArray(out, self.values.valid), self.name, self.index)
       return Series(
         MaskedArray(_pscan(np.minimum, self.values.fillna(fill)), self.values.valid),
         self.name,
         self.index,
       )
+    if self.values.dtype.kind == "f":
+      is_na = np.isnan(self.values)
+      filled = np.where(is_na, np.inf, self.values)
+      return Series(np.where(is_na, np.nan, _pscan(np.minimum, filled)), self.name, self.index)
     return Series(_pscan(np.minimum, self.values), self.name, self.index)
 
   def shift(self, periods=1, fill_value=None):
@@ -2791,7 +2867,7 @@ class DataFrame:
     if isinstance(key, str):
       return Series(self.table.columns[key], key, self.index)
     if isinstance(key, (list, tuple)):
-      return DataFrame(Table({k: self.table.columns[k] for k in key}), self.index)
+      return DataFrame(self.table.select(*key), self.index)
     if isinstance(key, Series):
       return self.filter(key)
     return self.filter(key)
@@ -2834,7 +2910,7 @@ class DataFrame:
   def drop(self, columns):
     if isinstance(columns, str):
       return DataFrame(self.table.drop(columns), self.index)
-    return DataFrame(Table({k: v for k, v in self.table.columns.items() if k not in columns}), self.index)
+    return DataFrame(self.table.drop(*columns), self.index)
 
   def rename(self, columns: dict[str, str]):
     return DataFrame(self.table.rename(columns), self.index)
@@ -3755,7 +3831,8 @@ def from_pandas(obj: Any) -> Series | DataFrame:
   row_index = from_index(obj.index) if hasattr(obj, "index") and hasattr(obj.index, "nlevels") else None
   if isinstance(row_index, RowLabels):
     if col_pairs is not None:
-      return DataFrame(Table({name: _import_pandas_column(obj[c]) for c, name in col_pairs}), row_index)
+      cols = {name: _import_pandas_column(obj[c]) for c, name in col_pairs}
+      return DataFrame(Table(cols, _num_rows=0 if cols else len(obj)), row_index)
     return Series(_import_pandas_column(obj), str(getattr(obj, "name", "") or ""), row_index)
   # pandas' Arrow exporter can normalize distinct Python str and bytes
   # categories to the same binary label. Inspect categorical domains while
@@ -3763,7 +3840,8 @@ def from_pandas(obj: Any) -> Series | DataFrame:
   if type(getattr(obj, "dtype", None)).__name__ == "CategoricalDtype":
     return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   if col_pairs is not None and any(type(dt).__name__ == "CategoricalDtype" for dt in obj.dtypes):
-    return DataFrame(Table({name: _import_pandas_column(obj[c]) for c, name in col_pairs}), row_index)
+    cols = {name: _import_pandas_column(obj[c]) for c, name in col_pairs}
+    return DataFrame(Table(cols, _num_rows=0 if cols else len(obj)), row_index)
   # Fast zero-copy path for plain NumPy-backed pandas DataFrames / Series (avoids PyArrow
   # C-stream export and bool bit-packing/unpacking overhead on pandas 2.x/3+ with PyArrow).
   if (
@@ -3771,7 +3849,8 @@ def from_pandas(obj: Any) -> Series | DataFrame:
     and hasattr(obj, "dtypes")
     and all(isinstance(dt, np.dtype) and dt.kind in "biuf" for dt in obj.dtypes)
   ):
-    return DataFrame(Table({name: np.asarray(obj[c]) for c, name in col_pairs}), row_index)
+    cols = {name: np.asarray(obj[c]) for c, name in col_pairs}
+    return DataFrame(Table(cols, _num_rows=0 if cols else len(obj)), row_index)
   if col_pairs is None:
     dt = getattr(obj, "dtype", None)
     if isinstance(dt, np.dtype) and dt.kind in "biuf":
@@ -3784,7 +3863,7 @@ def from_pandas(obj: Any) -> Series | DataFrame:
   # Capability-detected fallback for pandas 2.x DataFrames / Series
   if col_pairs is not None and hasattr(obj, "__getitem__"):
     cols = {name: _import_pandas_column(obj[c]) for c, name in col_pairs}
-    return DataFrame(Table(cols), row_index)
+    return DataFrame(Table(cols, _num_rows=0 if cols else len(obj)), row_index)
   if hasattr(obj, "array") or hasattr(obj, "__array__"):
     return Series(_import_pandas_column(obj), name=str(getattr(obj, "name", "") or ""), index=row_index)
   raise TypeError(f"cannot import {type(obj).__module__}.{type(obj).__name__} via from_pandas()")

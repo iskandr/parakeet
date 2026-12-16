@@ -603,7 +603,8 @@ def test_nanogpt_outlining_preserves_flash_attention_and_fusion_on_cuda():
   assert out_monoids == ref_monoids
   assert out_monoids["flash_monoid"] == 4
   assert out_monoids["flash_monoid_bwd"] == 4
-  assert out_monoids["cce_bwd"] == 1
+  # Forward logits are materialized in nanoGPT, so fuse_cce_bwd reuses them instead of recomputing cce_bwd.
+  assert out_monoids.get("cce_bwd", 0) == 0
   # Dynamic ParLoop count with outlining ON must stay within 5% of un-outlined (no +42 explosion)
   assert out_parloops <= int(ref_parloops * 1.05), f"out={out_parloops} vs ref={ref_parloops}"
 
@@ -614,7 +615,7 @@ def test_nanogpt_outlining_preserves_flash_attention_and_fusion_on_cuda():
   assert calls12 >= 20
   assert monoids12["flash_monoid"] == 12
   assert monoids12["flash_monoid_bwd"] == 12
-  assert monoids12["cce_bwd"] == 1
+  assert monoids12.get("cce_bwd", 0) == 0
   assert elapsed12 < 20.0, f"L=12 elab+pipeline took {elapsed12:.2f}s (expected fast O(1) scaling)"
 
 
@@ -688,7 +689,7 @@ p_out, m_out, n_sub = stats(run_out.specializations[0])
 p_ref, m_ref, _ = stats(run_ref.specializations[0])
 assert n_sub >= 2, n_sub
 assert m_out == m_ref, (m_out, m_ref)
-assert m_out["flash_monoid"] == 4 and m_out["flash_monoid_bwd"] == 4 and m_out["cce_bwd"] == 1
+assert m_out["flash_monoid"] == 4 and m_out["flash_monoid_bwd"] == 4 and m_out.get("cce_bwd", 0) == 0
 assert p_out <= int(p_ref * 1.05), (p_out, p_ref)
 
 np.testing.assert_allclose(np.asarray(v_out), np.asarray(v_ref), rtol=1e-4, atol=1e-4)

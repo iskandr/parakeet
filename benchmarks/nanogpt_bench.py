@@ -256,6 +256,84 @@ def step_mapped_compiled(model, m, v, step, tokens, targets, causal, n_head, lr=
   return loss_val, model, m, v
 
 
+def collect_steady_state_samples(
+  run_step,
+  sync,
+  initial_state,
+  *,
+  steps: int,
+  min_warmup: int = 2,
+  is_tuning=None,
+  max_tuning_steps: int = 16,
+  on_first_step=None,
+  read_counters=None,
+) -> dict:
+  """Run step 1 (compile + first sync), fixed warm-up, optional adaptive tuning,
+  then collect ``steps`` steady-state timed samples and counter deltas.
+
+  When ``is_tuning`` is ``None`` or returns ``False`` immediately (CPU runs,
+  non-adaptive CUDA graphs, or already-settled plans), preserves the exact
+  ``1 + min_warmup + steps`` call count with zero extra synchronization.
+  """
+  t_compile = time.perf_counter()
+  loss0, *state = run_step(1, *initial_state)
+  sync()
+  compile_s = time.perf_counter() - t_compile
+  if on_first_step is not None:
+    on_first_step(loss0, state)
+
+  loss_end = loss0
+  next_step = 2
+  for _ in range(min_warmup):
+    loss_end, *state = run_step(next_step, *state)
+    next_step += 1
+
+  tuning_steps = 0
+  if is_tuning is not None:
+    while tuning_steps < max_tuning_steps and is_tuning():
+      loss_end, *state = run_step(next_step, *state)
+      next_step += 1
+      tuning_steps += 1
+  sync()
+
+  counters_before = read_counters() if read_counters is not None else None
+  sample_start_step = next_step
+  times_ms: list[float] = []
+  for _ in range(steps):
+    t0 = time.perf_counter()
+    loss_end, *state = run_step(next_step, *state)
+    sync()
+    times_ms.append((time.perf_counter() - t0) * 1e3)
+    next_step += 1
+  counters_after = read_counters() if read_counters is not None else None
+
+  return {
+    "times_ms": times_ms,
+    "compile_s": compile_s,
+    "loss0": loss0,
+    "loss_end": loss_end,
+    "state": tuple(state),
+    "next_step": next_step,
+    "warmup_steps": min_warmup,
+    "tuning_steps": tuning_steps,
+    "sample_start_step": sample_start_step,
+    "sample_end_step": next_step - 1,
+    "counters_before": counters_before,
+    "counters_after": counters_after,
+  }
+
+
+def _cuda_probe_state(dev) -> int:
+  """Return adaptive CUDA Graph probe state (0..2=tuning, 3=graph, 4=stream, -1=n/a)."""
+  native = getattr(dev, "_native", None)
+  if native is None:
+    return -1
+  fn = getattr(native.lib, "parakeet_cu_get_graph_probe_state", None)
+  if fn is None:
+    return -1
+  return int(fn())
+
+
 def _summarize_times(times_ms: list[float], compile_s: float, loss0: float, loss_end: float) -> dict:
   arr = np.asarray(times_ms, dtype=np.float64)
   q25, q75 = np.percentile(arr, [25, 75])
@@ -337,38 +415,62 @@ def bench_parakeet(
     else:
       raise ValueError(f"unknown Parakeet variant: {variant}")
 
-    t_compile = time.perf_counter()
-    loss0, model, m, v = run_step(1, model, m, v)
-    sync()
-    compile_s = time.perf_counter() - t_compile
-
     def audit_tree(tree):
       if variant == "nn_module":
         return _model_to_pytree(_nn_module_weights(tree))
       return _model_to_pytree(tree)
 
-    # Adam starts from zero moments. m1 / (1 - beta1) is the actual gradient
-    # consumed in the timed update, including compiler transformations.
-    snapshot = first_step(_model_to_pytree(initial), audit_tree(model), audit_tree(m), gradient_scale=0.1)
+    snapshot = None
 
-    for s in (2, 3):
-      loss_end, model, m, v = run_step(s, model, m, v)
-    sync()
+    def _capture_first_step(_loss0, st):
+      nonlocal snapshot
+      # Adam starts from zero moments. m1 / (1 - beta1) is the actual gradient
+      # consumed in the timed update, including compiler transformations.
+      snapshot = first_step(_model_to_pytree(initial), audit_tree(st[0]), audit_tree(st[1]), gradient_scale=0.1)
 
     dev = par.api.get_backend("cuda").device() if backend == "cuda" else None
-    lt_start = dev.lt_calls if dev is not None else 0
-    before = (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls) if dev is not None else None
 
-    times_ms = []
-    for s in range(4, 4 + steps):
-      t0 = time.perf_counter()
-      loss_end, model, m, v = run_step(s, model, m, v)
-      sync()
-      times_ms.append((time.perf_counter() - t0) * 1e3)
+    def _is_tuning() -> bool:
+      if dev is None or variant == "host_adam":
+        return False
+      return _cuda_probe_state(dev) in (0, 1, 2)
+
+    def _read_counters():
+      if dev is None:
+        return None
+      return (dev.uploads, dev.downloads, dev.launches, dev.vendor_calls, dev.lt_calls, dev.graph_launches)
+
+    sampled = collect_steady_state_samples(
+      run_step,
+      sync,
+      (model, m, v),
+      steps=steps,
+      min_warmup=2,
+      is_tuning=_is_tuning if (dev is not None and variant != "host_adam") else None,
+      on_first_step=_capture_first_step,
+      read_counters=_read_counters if dev is not None else None,
+    )
+    times_ms = sampled["times_ms"]
+    compile_s = sampled["compile_s"]
+    loss0 = sampled["loss0"]
+    loss_end = sampled["loss_end"]
+    model, m, v = sampled["state"]
+    next_step = sampled["next_step"]
+    before = sampled["counters_before"]
+    after = sampled["counters_after"]
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
+    out["warmup_steps"] = sampled["warmup_steps"]
+    out["tuning_steps"] = sampled["tuning_steps"]
+    out["sample_window"] = [sampled["sample_start_step"], sampled["sample_end_step"]]
+    if dev is not None:
+      pstate = _cuda_probe_state(dev)
+      if pstate == 3:
+        out["graph_mode"] = "graph"
+      elif pstate == 4:
+        out["graph_mode"] = "stream"
     if step_fn is not None:
-      matched_spec, _, _ = step_fn._prepare(build_call_args(4 + steps, model, m, v), {}, backend)
+      matched_spec, _, _ = step_fn._prepare(build_call_args(next_step, model, m, v), {}, backend)
       cache_reused = id(matched_spec) in before_spec_ids
       out["compile_cache_reused"] = cache_reused
       out["warm_reuse"] = cache_reused
@@ -379,18 +481,20 @@ def bench_parakeet(
       phases = getattr(matched_spec, "compile_phases_ms", None)
       if phases:
         out["compile_phases_ms"] = dict(phases)
-    if dev is not None and before is not None:
-      u0, d0, l0, vendor_start = before
-      out["uploads_per_step"] = round((dev.uploads - u0) / steps, 2)
-      out["downloads_per_step"] = round((dev.downloads - d0) / steps, 2)
-      out["launches_per_step"] = round((dev.launches - l0) / steps, 1)
+    if dev is not None and before is not None and after is not None:
+      u0, d0, l0, vendor_start, lt_start, gl_start = before
+      u1, d1, l1, vendor_end, lt_end, gl_end = after
+      out["uploads_per_step"] = round((u1 - u0) / steps, 2)
+      out["downloads_per_step"] = round((d1 - d0) / steps, 2)
+      out["launches_per_step"] = round((l1 - l0) / steps, 1)
+      out["graph_launches_per_step"] = round((gl_end - gl_start) / steps, 2)
       drv = dev.driver
       out["cuda_compiler"] = cuda_compiler
       out["ptx_kernels"] = getattr(drv, "ptx_compiled_count", 0)
       out["nvrtc_kernels"] = getattr(drv, "nvrtc_compiled_count", 0)
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
-      lt_measured = dev.lt_calls - lt_start
-      vendor_calls = dev.vendor_calls - vendor_start
+      lt_measured = lt_end - lt_start
+      vendor_calls = vendor_end - vendor_start
       if vendor_calls:
         import torch
 
@@ -400,7 +504,7 @@ def bench_parakeet(
         with torch.profiler.profile(
           activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
         ) as prof:
-          run_step(4 + steps, model, m, v)
+          run_step(next_step, model, m, v)
           sync()
         kernels = [
           e

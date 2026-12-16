@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, Int64, ScalarType
 from ..syntax import ir
 from ..syntax.clone import Cloner
 from ..transforms.lowering import identity as fold_identity
@@ -1228,6 +1228,493 @@ def generate_warp_reduce_metal_kernel(
   )
 
 
+def _extract_linear_col_index(
+  idx: ir.Expr, col_uid: int, row_defined: set[int]
+) -> tuple[ir.Expr, ir.Expr, ir.Expr | None] | None:
+  """Match ``base + dest_row * stride + col_var`` (commutatively).
+
+  Returns ``(dest_row, stride, base_off_or_None)`` when ``dest_row``, ``stride``,
+  and ``base_off`` do not reference ``col_uid``.
+  """
+
+  def _uses(e: ir.Expr, uid: int) -> bool:
+    return any(isinstance(x, ir.Var) and x.uid == uid for x in ir.walk_expr(e))
+
+  # Flatten additive terms
+  terms: list[ir.Expr] = []
+
+  def _collect(e: ir.Expr) -> None:
+    if isinstance(e, ir.Prim) and e.op == "add":
+      _collect(e.args[0])
+      _collect(e.args[1])
+    else:
+      terms.append(e)
+
+  _collect(idx)
+  col_idx = -1
+  for i, t in enumerate(terms):
+    if isinstance(t, ir.Var) and t.uid == col_uid:
+      if col_idx >= 0:
+        return None
+      col_idx = i
+  if col_idx < 0:
+    return None
+  rest = [t for i, t in enumerate(terms) if i != col_idx]
+  if any(_uses(t, col_uid) for t in rest):
+    return None
+
+  # Find a mul(dest_row, stride) term where one side is a loop-invariant Var/Const stride
+  # and the other side depends on row_defined (or is the dynamic row index).
+  mul_idx = -1
+  dest_row: ir.Expr | None = None
+  stride: ir.Expr | None = None
+  for i, t in enumerate(rest):
+    if isinstance(t, ir.Prim) and t.op == "mul":
+      a, b = t.args
+      a_inv = isinstance(a, ir.Const) or (isinstance(a, ir.Var) and a.uid not in row_defined)
+      b_inv = isinstance(b, ir.Const) or (isinstance(b, ir.Var) and b.uid not in row_defined)
+      if b_inv and not a_inv:
+        mul_idx, dest_row, stride = i, a, b
+        break
+      if a_inv and not b_inv:
+        mul_idx, dest_row, stride = i, b, a
+        break
+  if mul_idx < 0 or dest_row is None or stride is None:
+    return None
+  base_terms = [t for i, t in enumerate(rest) if i != mul_idx]
+  base_off: ir.Expr | None = None
+  for bt in base_terms:
+    base_off = bt if base_off is None else ir.Prim("add", (base_off, bt), bt.type)
+  return dest_row, stride, base_off
+
+
+def _infer_row_bound(dest_row: ir.Expr, row_stmts: list[ir.Stmt], free_scalar_uids: set[int]) -> ir.Expr | None:
+  """Infer a loop-invariant upper bound ``V`` such that ``0 <= dest_row < V``."""
+  if not isinstance(dest_row, ir.Var):
+    return None
+  dr_uid = dest_row.uid
+
+  def _is_inv(e: ir.Expr) -> bool:
+    return isinstance(e, ir.Const) or (isinstance(e, ir.Var) and e.uid in free_scalar_uids)
+
+  def _check_lt(cond: ir.Expr) -> ir.Expr | None:
+    if isinstance(cond, ir.Prim) and cond.op == "and":
+      return _check_lt(cond.args[0]) or _check_lt(cond.args[1])
+    if (
+      isinstance(cond, ir.Prim)
+      and cond.op == "lt"
+      and isinstance(cond.args[0], ir.Var)
+      and cond.args[0].uid == dr_uid
+      and _is_inv(cond.args[1])
+    ):
+      return cond.args[1]
+    return None
+
+  assigns: dict[int, ir.Expr] = {}
+  for s in row_stmts:
+    if isinstance(s, ir.Check):
+      v = _check_lt(s.cond)
+      if v is not None:
+        return v
+    elif isinstance(s, ir.Assign):
+      assigns[s.var.uid] = s.value
+
+  rhs = assigns.get(dr_uid)
+  if isinstance(rhs, ir.Prim):
+    if rhs.op == "mod" and _is_inv(rhs.args[1]):
+      return rhs.args[1]
+    # sub(x, mul(floordiv(x, V), V))
+    if rhs.op == "sub" and isinstance(rhs.args[1], ir.Prim) and rhs.args[1].op == "mul":
+      ma, mb = rhs.args[1].args
+      for cand_q, cand_v in ((ma, mb), (mb, ma)):
+        if _is_inv(cand_v) and isinstance(cand_q, ir.Var):
+          qrhs = assigns.get(cand_q.uid)
+          if (
+            isinstance(qrhs, ir.Prim)
+            and qrhs.op == "floordiv"
+            and repr(qrhs.args[0]) == repr(rhs.args[0])
+            and repr(qrhs.args[1]) == repr(cand_v)
+          ):
+            return cand_v
+  return None
+
+
+def generate_row_scatter_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  *,
+  disjoint_ro: bool = False,
+  written_set: set[int] | None = None,
+) -> KernelPlan | None:
+  """Generate an SMEM-privatized column-tiled CUDA kernel for row-indexed 2D atomic scatters.
+
+  Matches any ``ParLoop`` whose body performs a single associative+commutative
+  atomic update ``out[dest_row(r) * C_stride + c + off] <op>= val(r, c)`` where
+  ``c`` is the contiguous inner column index ``0..C-1`` and ``dest_row(r)`` is
+  independent of ``c``.  Works for built-in ops AND arbitrary user-defined
+  associative+commutative ``Fold`` combiners (inferred via ``analyze_fold_monoid``).
+
+  When ``V <= 256`` (static SMEM ``256 * 32 * sizeof(elt)`` = 32 KiB for f32),
+  threads accumulate into bank-conflict-free shared memory and flush once per
+  row stripe (16 global atomics instead of ``R``).  Larger ``V`` uses the same
+  100% coalesced row-by-column schedule directly in global memory.
+  """
+  from .cuda import match_grid_stride_map
+
+  gs = match_grid_stride_map(loop)
+  if gs is None:
+    return None
+  gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
+  stmts = [s for s in gs_inner if not isinstance(s, (ir.Comment, ir.ReleaseScope))]
+  if not stmts:
+    return None
+  if any(not isinstance(s, (ir.Assign, ir.Check, ir.Store)) for s in stmts):
+    return None
+  stores = [s for s in stmts if isinstance(s, ir.Store)]
+  if len(stores) != 1 or stores[-1] is not stmts[-1]:
+    return None
+  st_store = stores[0]
+  if not st_store.atomic:
+    return None
+  elt = st_store.buf.type.elt
+  if elt.name != "float32":
+    return None
+
+  # Determine associativity, commutativity, and identity from general IR analysis (never a closed allowlist)
+  ident_expr: ir.Expr | None = None
+  if st_store.atomic == "fold" and st_store.atomic_fold is not None:
+    minfo = analyze_fold_monoid(st_store.atomic_fold)
+    if (
+      minfo is None
+      or not minfo.associative
+      or not minfo.commutative
+      or not minfo.has_safe_identity
+      or st_store.atomic_fold.init is None
+    ):
+      return None
+    ident_expr = st_store.atomic_fold.init
+  else:
+    op = canonical_atomic_op(st_store.atomic)
+    if op is None:
+      return None
+    try:
+      ident_expr = fold_identity(op, elt)
+    except Exception:  # noqa: BLE001
+      return None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  free_scalar_uids = {v.uid for v in scalars}
+
+  def _is_inv_scalar(e: ir.Expr) -> bool:
+    return isinstance(e, ir.Const) or (isinstance(e, ir.Var) and e.uid in free_scalar_uids)
+
+  # Identify (row_var, col_var, C_expr) and rewrite flat-index projections
+  row_var: ir.Var
+  col_var: ir.Var
+  c_expr: ir.Expr
+  body_stmts: list[ir.Stmt]
+
+  if gs_kind == "chunk":
+    if gs_row is None or gs_w is None or not _is_inv_scalar(gs_w):
+      return None
+    row_var, col_var, c_expr = gs_row, gs_iv, gs_w
+    # Rewrite redundant `flat = row * C + col; q = flat // C` -> `q = row` so row-only
+    # loads/checks (e.g. token bounds checks) hoist out of the column lane!
+    flat_aliases: set[int] = set()
+    body_stmts = []
+    for s in stmts[:-1]:
+      if isinstance(s, ir.Assign):
+        v = s.value
+        if (
+          isinstance(v, ir.Prim)
+          and v.op == "add"
+          and (
+            (
+              isinstance(v.args[1], ir.Var)
+              and v.args[1].uid == col_var.uid
+              and isinstance(v.args[0], ir.Prim)
+              and v.args[0].op == "mul"
+              and {repr(v.args[0].args[0]), repr(v.args[0].args[1])} == {repr(row_var), repr(c_expr)}
+            )
+            or (
+              isinstance(v.args[0], ir.Var)
+              and v.args[0].uid == col_var.uid
+              and isinstance(v.args[1], ir.Prim)
+              and v.args[1].op == "mul"
+              and {repr(v.args[1].args[0]), repr(v.args[1].args[1])} == {repr(row_var), repr(c_expr)}
+            )
+          )
+        ):
+          flat_aliases.add(s.var.uid)
+          body_stmts.append(s)
+          continue
+        if (
+          isinstance(v, ir.Prim)
+          and v.op == "floordiv"
+          and isinstance(v.args[0], ir.Var)
+          and v.args[0].uid in flat_aliases
+          and repr(v.args[1]) == repr(c_expr)
+        ):
+          body_stmts.append(ir.Assign(s.var, row_var))
+          continue
+      body_stmts.append(s)
+  elif gs_kind == "flat":
+    # Match `flat_a = flat_i` (optional), `q = floordiv(flat, C)`, `c = sub(flat, mul(q, C))` (or `mod(flat, C)`)
+    flat_uids = {gs_iv.uid}
+    found_row: ir.Var | None = None
+    found_col: ir.Var | None = None
+    found_c: ir.Expr | None = None
+    skip_assign_uids: set[int] = set()
+    rebuilt: list[ir.Stmt] = []
+    for s in stmts[:-1]:
+      if isinstance(s, ir.Assign):
+        v = s.value
+        if isinstance(v, ir.Var) and v.uid in flat_uids:
+          flat_uids.add(s.var.uid)
+          skip_assign_uids.add(s.var.uid)
+          continue
+        if (
+          found_row is None
+          and isinstance(v, ir.Prim)
+          and v.op == "floordiv"
+          and isinstance(v.args[0], ir.Var)
+          and v.args[0].uid in flat_uids
+          and _is_inv_scalar(v.args[1])
+        ):
+          found_row = s.var
+          found_c = v.args[1]
+          skip_assign_uids.add(s.var.uid)
+          continue
+        if found_row is not None and found_col is None and found_c is not None:
+          if (
+            isinstance(v, ir.Prim)
+            and v.op == "mod"
+            and isinstance(v.args[0], ir.Var)
+            and v.args[0].uid in flat_uids
+            and repr(v.args[1]) == repr(found_c)
+          ):
+            found_col = s.var
+            skip_assign_uids.add(s.var.uid)
+            continue
+          if (
+            isinstance(v, ir.Prim)
+            and v.op == "sub"
+            and isinstance(v.args[0], ir.Var)
+            and v.args[0].uid in flat_uids
+            and isinstance(v.args[1], ir.Prim)
+            and v.args[1].op == "mul"
+            and {repr(v.args[1].args[0]), repr(v.args[1].args[1])} == {repr(found_row), repr(found_c)}
+          ):
+            found_col = s.var
+            skip_assign_uids.add(s.var.uid)
+            continue
+      rebuilt.append(s)
+    if found_row is None or found_col is None or found_c is None:
+      return None
+    row_var, col_var, c_expr = found_row, found_col, found_c
+    # Re-materialize any skipped flat aliases in terms of `row_var * C + col_var` if still referenced
+    used_in_rest = {
+      x.uid
+      for st_r in (*rebuilt, st_store)
+      for e_r in ir.stmt_exprs(st_r)
+      for x in ir.walk_expr(e_r)
+      if isinstance(x, ir.Var)
+    }
+    flat_expr = ir.Prim("add", (ir.Prim("mul", (row_var, c_expr), row_var.type), col_var), row_var.type)
+    prefix_flats: list[ir.Stmt] = []
+    if gs_iv.uid in used_in_rest:
+      prefix_flats.append(ir.Assign(gs_iv, flat_expr))
+    for s in stmts[:-1]:
+      if isinstance(s, ir.Assign) and s.var.uid in flat_uids and s.var.uid != gs_iv.uid and s.var.uid in used_in_rest:
+        prefix_flats.append(ir.Assign(s.var, flat_expr))
+    body_stmts = [*prefix_flats, *rebuilt]
+  else:
+    return None
+
+  # Partition body_stmts into row_stmts (independent of col_var) and col_stmts
+  col_dep: set[int] = {col_var.uid}
+  row_stmts: list[ir.Stmt] = []
+  col_stmts: list[ir.Stmt] = []
+  for s in body_stmts:
+    uses_col = any(isinstance(x, ir.Var) and x.uid in col_dep for e in ir.stmt_exprs(s) for x in ir.walk_expr(e))
+    if uses_col:
+      col_stmts.append(s)
+      if isinstance(s, ir.Assign):
+        col_dep.add(s.var.uid)
+    else:
+      row_stmts.append(s)
+
+  # Ensure no Check sits inside col_stmts (only row_stmts checks are hoisted safely before __syncthreads)
+  if any(isinstance(s, ir.Check) for s in col_stmts):
+    return None
+
+  # Reject self-read of the scatter target buffer (SMEM privatization defers writes until CTA flush)
+  if any(
+    isinstance(e_node, ir.Load) and e_node.buf.uid == st_store.buf.uid
+    for s in (*body_stmts, st_store)
+    for e_root in ir.stmt_exprs(s)
+    for e_node in ir.walk_expr(e_root)
+  ):
+    return None
+
+  row_defined = {row_var.uid} | {s.var.uid for s in row_stmts if isinstance(s, ir.Assign)}
+  lin = _extract_linear_col_index(st_store.index, col_var.uid, row_defined)
+  if lin is None:
+    return None
+  dest_row_expr, c_stride_expr, base_off_expr = lin
+  if any(isinstance(x, ir.Var) and x.uid in col_dep for x in ir.walk_expr(dest_row_expr)):
+    return None
+  # Both c_stride_expr and base_off_expr are evaluated outside the row loop during SMEM flush;
+  # they must depend ONLY on loop-invariant free scalars (never row_defined or col_dep).
+  if any(isinstance(x, ir.Var) and x.uid not in free_scalar_uids for x in ir.walk_expr(c_stride_expr)):
+    return None
+  if base_off_expr is not None and any(
+    isinstance(x, ir.Var) and x.uid not in free_scalar_uids for x in ir.walk_expr(base_off_expr)
+  ):
+    return None
+  v_expr = _infer_row_bound(dest_row_expr, row_stmts, free_scalar_uids)
+  if v_expr is None:
+    return None
+
+  # Emit SMEM-privatized row-scatter CUDA kernel
+  ct = em.ctype(elt)
+  ident_c = em.expr(ident_expr)
+  max_smem_v = 256
+  row_stripes = 16
+  rows_per_cta = 8
+  threads = 32 * rows_per_cta  # 256
+
+  wset = written_set if written_set is not None else {st_store.buf.uid}
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  if disjoint_ro:
+    params += [
+      f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+      if v.uid in wset
+      else f"const {em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+      for v in bufs
+    ]
+  else:
+    params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+
+  sh_var = ir.Var("parakeet_sh", BufType(elt))
+  sh_idx_v = ir.Var("parakeet_sh_idx", Int64)
+  v_var = ir.Var("parakeet_v", Int64)
+  acc_var = ir.Var("parakeet_acc", elt)
+  sh_arr = em.data(sh_var)
+
+  lines = [
+    prelude,
+    'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {",
+    f"  const long long parakeet_C = (long long)({em.expr(c_expr)});",
+    f"  const long long parakeet_V = (long long)({em.expr(v_expr)});",
+    "  if (parakeet_total <= 0 || parakeet_C <= 0) return;",
+    "  const long long parakeet_R = (parakeet_total + parakeet_C - 1) / parakeet_C;",
+    "  const long long parakeet_nb_c = (parakeet_C + 31) / 32;",
+    "  const long long parakeet_blk = (long long)blockIdx.x;",
+    "  const long long parakeet_blk_c = parakeet_blk % parakeet_nb_c;",
+    "  const long long parakeet_blk_r = parakeet_blk / parakeet_nb_c;",
+    "  const int parakeet_tid = (int)threadIdx.x;",
+    "  const int parakeet_tx = parakeet_tid & 31;",
+    "  const int parakeet_ty = parakeet_tid >> 5;",
+    f"  const {em.ctype(col_var.type)} {col_var.name} = ({em.ctype(col_var.type)})(parakeet_blk_c * 32 + parakeet_tx);",
+    f"  const int parakeet_in_c = ((long long){col_var.name} < parakeet_C);",
+    f"  __shared__ {ct} {sh_arr}[{max_smem_v} * 32];",
+    "  __shared__ int parakeet_err;",
+    f"  const int parakeet_use_smem = (parakeet_V > 0 && parakeet_V <= {max_smem_v});",
+    "  if (parakeet_tid == 0) parakeet_err = 0;",
+    "  if (parakeet_use_smem) {",
+    "    const int parakeet_sh_n = (int)(parakeet_V * 32);",
+    f"    for (int parakeet_si = parakeet_tid; parakeet_si < parakeet_sh_n; parakeet_si += {threads}) {{",
+    f"      {sh_arr}[parakeet_si] = ({ct})({ident_c});",
+    "    }",
+    "  }",
+    "  __syncthreads();",
+  ]
+
+  declared_uids = {row_var.uid, col_var.uid}
+  _emit_c_decl_locals_simple(em, [*row_stmts, *col_stmts], declared_uids, lines, "  ")
+
+  lines.append(
+    f"  for (long long parakeet_r = parakeet_blk_r * {rows_per_cta} + parakeet_ty; parakeet_r < parakeet_R; parakeet_r += {row_stripes * rows_per_cta}) {{"
+  )
+  lines.append(f"    const {em.ctype(row_var.type)} {row_var.name} = ({em.ctype(row_var.type)})parakeet_r;")
+  for s in row_stmts:
+    if isinstance(s, ir.Check):
+      eid = em.error_id(s.err)
+      c_args = [f"(long long)({em.expr(a)})" for a in s.args[:4]]
+      c_args += ["0LL"] * (4 - len(c_args))
+      lines.append(
+        f"    if (!({em.expr(s.cond)})) {{ parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(c_args)}); parakeet_err = 1; break; }}"
+      )
+    else:
+      em.stmt(s, lines, 2)
+
+  lines.append(f"    const long long parakeet_dr = (long long)({em.expr(dest_row_expr)});")
+  lines.append(f"    if (parakeet_in_c && parakeet_r * parakeet_C + (long long){col_var.name} < parakeet_total) {{")
+  for s in col_stmts:
+    em.stmt(s, lines, 3)
+
+  val_c = em.expr(st_store.value)
+  lines.append("      if (parakeet_use_smem && parakeet_dr >= 0 && parakeet_dr < parakeet_V) {")
+  lines.append(f"        const long long {sh_idx_v.name} = parakeet_dr * 32 + parakeet_tx;")
+  sh_store = replace(st_store, buf=sh_var, index=sh_idx_v)
+  if not emit_cuda_atomic_store(em, sh_store, ct, val_c, lines, "        "):
+    return None
+  lines.append("      } else {")
+  if not emit_cuda_atomic_store(em, st_store, ct, val_c, lines, "        "):
+    return None
+  lines.append("      }")
+  lines.append("    }")
+  lines.append("  }")
+
+  # Flush SMEM into global output (at most `row_stripes` = 16 global atomics per output element)
+  lines.append("  if (parakeet_use_smem) {")
+  lines.append("    __syncthreads();")
+  lines.append("    if (parakeet_in_c && !parakeet_err) {")
+  lines.append(
+    f"      for (long long {v_var.name} = parakeet_ty; {v_var.name} < parakeet_V; {v_var.name} += {rows_per_cta}) {{"
+  )
+  lines.append(f"        const {ct} {acc_var.name} = {sh_arr}[{v_var.name} * 32 + parakeet_tx];")
+  lines.append(f"        if ({acc_var.name} != ({ct})({ident_c})) {{")
+  g_idx: ir.Expr = ir.Prim("add", (ir.Prim("mul", (v_var, c_stride_expr), Int64), col_var), Int64)
+  if base_off_expr is not None:
+    g_idx = ir.Prim("add", (base_off_expr, g_idx), Int64)
+  g_store = replace(st_store, index=g_idx, value=acc_var)
+  if not emit_cuda_atomic_store(em, g_store, ct, acc_var.name, lines, "          "):
+    return None
+  lines.append("        }")
+  lines.append("      }")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("}")
+
+  c_meta = ("c", int(c_expr.value)) if isinstance(c_expr, ir.Const) else ("v", c_expr.name)
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in wset},
+    extra={
+      "tiled": {
+        "bm": 1,
+        "bn": 32,
+        "bk": 1,
+        "tm": 1,
+        "tn": 1,
+        "threads": threads,
+        "shape": [("c", row_stripes), c_meta],
+      }
+    },
+  )
+
+
 __all__ = [
   "CUDA_ATOMIC_CAS_TYPES",
   "CUDA_ATOMIC_INT_TYPES",
@@ -1236,6 +1723,7 @@ __all__ = [
   "emit_cuda_atomic_cas_monoid",
   "emit_cuda_atomic_store",
   "generate_column_reduce_cuda_kernel_general",
+  "generate_row_scatter_cuda_kernel",
   "generate_warp_reduce_cuda_kernel_general",
   "generate_warp_reduce_metal_kernel",
 ]

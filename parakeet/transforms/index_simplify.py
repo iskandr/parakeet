@@ -299,7 +299,14 @@ def _record_safe_product(env: _IndexEnv, exprs, *, positive: bool = False) -> No
       env.pos_keys.add(k)
 
 
-def _mul_no_overflow(q_part: Expr, den: Expr, env: _IndexEnv, *, with_rem: bool) -> bool:
+def _mul_no_overflow(
+  q_part: Expr,
+  den: Expr,
+  env: _IndexEnv,
+  *,
+  with_rem: bool,
+  rem: Expr | None = None,
+) -> bool:
   """Return True only when ``q_part * den (+ rem)`` is proven free of signed int64 overflow."""
   q_c = _strip_i64_cast(q_part)
   d_c = _strip_i64_cast(den)
@@ -349,6 +356,22 @@ def _mul_no_overflow(q_part: Expr, den: Expr, env: _IndexEnv, *, with_rem: bool)
             extra = s_bag - u_bag
             if all(_is_pos_key(k, env) for k in extra):
               return True
+
+  # 5. Direct upper bound from chunked remainder: q_c = qx // d_c (qx >= 0, d_c > 0)
+  #    and 0 <= rem < S - q_c * d_c for some int64 S >= 0, so
+  #    0 <= q_c * d_c + rem < S <= INT64_MAX.
+  if with_rem and isinstance(rem, Var) and isinstance(q_c, Var) and q_c.uid in env.div_defs:
+    qx, qd = env.div_defs[q_c.uid]
+    if _ekey(qd) == d_key and _is_nonneg_expr(qx, env) and _is_pos_expr(d_c, env):
+      mul_key = _ekey(Prim("mul", (q_c, d_c), Int64))
+      for ub_key in env.bounded_in.get(rem.uid, ()):
+        if ub_key[0] == "p" and ub_key[1] == "sub" and len(ub_key[2]) == 2:
+          s_key, rhs_key = ub_key[2]
+          if rhs_key == mul_key and (
+            (s_key[0] == "v" and s_key[1] in env.nonneg)
+            or (s_key[0] == "c" and isinstance(s_key[3], int) and s_key[3] >= 0)
+          ):
+            return True
 
   return False
 
@@ -646,7 +669,7 @@ def _simplify_expr(e: Expr, env: _IndexEnv) -> Expr:
             q_part is not None
             and isinstance(rem_t, Var)
             and d_key in env.bounded_in.get(rem_t.uid, ())
-            and _mul_no_overflow(q_part, den, env, with_rem=True)
+            and _mul_no_overflow(q_part, den, env, with_rem=True, rem=rem_t)
           ):
             return q_part
       elif not neg_n and len(pos_n) == 1:
@@ -668,12 +691,129 @@ def _mutated_in_stmts(stmts: list) -> set[int]:
   return out
 
 
+def _match_chunk_while_invariant(
+  prev_assign: Assign,
+  while_stmt: While,
+  env: _IndexEnv,
+) -> tuple[Var, Expr] | None:
+  """Recognize a ``Loops.chunk`` unravel loop of arbitrary rank >= 2:
+
+  ``flat = start`` (with ``start >= 0``) followed by::
+
+    while True:
+      if flat >= stop: break
+      row = floordiv(flat, W)
+      j0 = flat - row * W
+      j1 = min(W, stop - row * W)
+      ... (body not mutating flat, row, j0, j1, stop, W) ...
+      flat = j1 + row * W
+
+  When ``start >= 0``, ``stop >= 0``, and ``W > 0``, ``0 <= flat < stop`` is an
+  inductive loop invariant on every iteration after the break guard.
+  Returns ``(flat_var, stop_expr)`` if proven, else ``None``.
+  """
+  flat_v = prev_assign.var
+  if not _is_int64(flat_v) or not _is_nonneg_expr(prev_assign.value, env):
+    return None
+  wbody = while_stmt.body
+  if len(wbody) < 5:
+    return None
+  st_brk, st_row, st_j0, st_j1 = wbody[0], wbody[1], wbody[2], wbody[3]
+  st_adv = wbody[-1]
+  if not (
+    isinstance(st_brk, If)
+    and not st_brk.orelse
+    and len(st_brk.then) == 1
+    and isinstance(st_brk.then[0], Break)
+    and isinstance(st_brk.cond, Prim)
+    and st_brk.cond.op == "ge"
+    and len(st_brk.cond.args) == 2
+    and _strip_i64_cast(st_brk.cond.args[0]) is flat_v
+  ):
+    return None
+  stop_e = _strip_i64_cast(st_brk.cond.args[1])
+  if not _is_nonneg_expr(stop_e, env):
+    return None
+  if not isinstance(st_row, Assign):
+    return None
+  row_v = st_row.var
+  row_val = _strip_i64_cast(st_row.value)
+  if not (
+    isinstance(row_val, Prim)
+    and row_val.op == "floordiv"
+    and len(row_val.args) == 2
+    and _strip_i64_cast(row_val.args[0]) is flat_v
+  ):
+    return None
+  w_e = _strip_i64_cast(row_val.args[1])
+  if not _is_pos_expr(w_e, env):
+    return None
+  row_w_key = _ekey(Prim("mul", (row_v, w_e), Int64))
+  # Verify j0 = flat - row * W
+  if not isinstance(st_j0, Assign):
+    return None
+  j0_v = st_j0.var
+  j0_val = _strip_i64_cast(st_j0.value)
+  if not (
+    isinstance(j0_val, Prim)
+    and j0_val.op == "sub"
+    and len(j0_val.args) == 2
+    and _strip_i64_cast(j0_val.args[0]) is flat_v
+    and _ekey(_strip_i64_cast(j0_val.args[1])) == row_w_key
+  ):
+    return None
+  # Verify j1 = min(W, stop - row * W) OR pre-simplification min(W, j0 + (stop - flat))
+  if not isinstance(st_j1, Assign):
+    return None
+  j1_v = st_j1.var
+  j1_ubs = _upper_bounds(st_j1.value, env)
+  rem_stop_key = _ekey(Prim("sub", (stop_e, Prim("mul", (row_v, w_e), Int64)), Int64))
+  rem_stop_pre_key = _ekey(Prim("add", (j0_v, Prim("sub", (stop_e, flat_v), Int64)), Int64))
+  if _ekey(w_e) not in j1_ubs or (rem_stop_key not in j1_ubs and rem_stop_pre_key not in j1_ubs):
+    return None
+  # Verify st_adv: flat = j1 + row * W (post-simplification) OR flat = flat + (j1 - j0) (pre-simplification)
+  if not (isinstance(st_adv, Assign) and st_adv.var is flat_v):
+    return None
+  adv_val = _strip_i64_cast(st_adv.value)
+  if not (isinstance(adv_val, Prim) and adv_val.op == "add" and len(adv_val.args) == 2):
+    return None
+  a0, a1 = _strip_i64_cast(adv_val.args[0]), _strip_i64_cast(adv_val.args[1])
+  sub_j1_j0_key = _ekey(Prim("sub", (j1_v, j0_v), Int64))
+  is_post_adv = (a0 is j1_v and _ekey(a1) == row_w_key) or (a1 is j1_v and _ekey(a0) == row_w_key)
+  is_pre_adv = (a0 is flat_v and _ekey(a1) == sub_j1_j0_key) or (a1 is flat_v and _ekey(a0) == sub_j1_j0_key)
+  if not (is_post_adv or is_pre_adv):
+    return None
+  # Verify neither the control vars nor stop/W are mutated inside the inner body wbody[4:-1]
+  guarded = {flat_v.uid, row_v.uid, j0_v.uid, j1_v.uid} | _expr_vars(stop_e) | _expr_vars(w_e)
+  if guarded & _mutated_in_stmts(wbody[4:-1]):
+    return None
+  return flat_v, stop_e
+
+
 def _simplify_block(stmts: list, env: _IndexEnv) -> None:
+  prev_assign: Assign | None = None
   for s in stmts:
     if isinstance(s, Assign):
       s.value = _simplify_expr(s.value, env)
       env.record_assign(s.var, s.value)
-    elif isinstance(s, Alloc):
+      prev_assign = s
+      continue
+    if isinstance(s, While):
+      mut = _mutated_in_stmts(s.body)
+      inner = env.copy()
+      inner.invalidate(mut)
+      if prev_assign is not None:
+        chunk_inv = _match_chunk_while_invariant(prev_assign, s, env)
+        if chunk_inv is not None:
+          flat_v, stop_e = chunk_inv
+          inner.nonneg.add(flat_v.uid)
+          inner.bounded_in[flat_v.uid] = _upper_bounds(stop_e, env)
+      _simplify_block(s.body, inner)
+      env.invalidate(mut)
+      prev_assign = None
+      continue
+    prev_assign = None
+    if isinstance(s, Alloc):
       s.count = _simplify_expr(s.count, env)
       if not s.stack:
         _record_safe_product(env, [s.count], positive=False)
@@ -713,12 +853,6 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         if fs_stop and all(_is_nonneg_expr(f, env) for f in fs_stop):
           for f in fs_stop:
             inner.pos_keys.add(_ekey(f))
-      _simplify_block(s.body, inner)
-      env.invalidate(mut)
-    elif isinstance(s, While):
-      mut = _mutated_in_stmts(s.body)
-      inner = env.copy()
-      inner.invalidate(mut)
       _simplify_block(s.body, inner)
       env.invalidate(mut)
     elif isinstance(s, ParLoop):

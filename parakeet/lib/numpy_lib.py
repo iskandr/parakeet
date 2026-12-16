@@ -145,6 +145,21 @@ def _flat(el, x):
 # ---------------------------------------------------------------------------
 
 
+def _check_order(el, order, name: str, *, allow: tuple[str, ...], support: tuple[str, ...]) -> str:
+  if order is None:
+    return "C"
+  if isinstance(order, Const) and isinstance(order.value, str):
+    order = order.value
+  if not isinstance(order, str) or len(order) != 1:
+    raise el.error(StaticValueError, f"{name}() order not understood: {order!r}")
+  o = order.upper()
+  if o not in allow:
+    raise el.error(StaticValueError, f"{name}() order not understood: {order!r}")
+  if o not in support:
+    raise el.error(UnsupportedError, f"{name}(order={order!r}) is not supported")
+  return o
+
+
 def _full(el, shape, value: Expr | None, elt: ScalarType, zero: bool = False) -> ArrayVal:
   dims = el.shape_tuple(shape)
   out = el.alloc_array(elt, dims, zero=zero)
@@ -157,6 +172,7 @@ def _full(el, shape, value: Expr | None, elt: ScalarType, zero: bool = False) ->
 def zeros(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
+  _check_order(el, order, "zeros", allow=("C", "F"), support=("C",))
   if complex_lib.is_complex_dtype(dtype):
     return complex_lib.complex_zeros(el, shape, dtype)
   return _full(el, shape, None, _dtype(el, dtype, Float64), zero=True)
@@ -166,6 +182,7 @@ def zeros(el, shape, dtype=None, order="C"):
 def ones(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
+  _check_order(el, order, "ones", allow=("C", "F"), support=("C",))
   if complex_lib.is_complex_dtype(dtype):
     return complex_lib.complex_ones(el, shape, dtype)
   elt = _dtype(el, dtype, Float64)
@@ -176,6 +193,7 @@ def ones(el, shape, dtype=None, order="C"):
 def empty(el, shape, dtype=None, order="C"):
   from . import complex_lib
 
+  _check_order(el, order, "empty", allow=("C", "F"), support=("C",))
   if complex_lib.is_complex_dtype(dtype):
     return complex_lib.complex_empty(el, shape, dtype)
   return _full(el, shape, None, _dtype(el, dtype, Float64))
@@ -185,6 +203,7 @@ def empty(el, shape, dtype=None, order="C"):
 def full(el, shape, fill_value, dtype=None, order="C"):
   from . import complex_lib
 
+  _check_order(el, order, "full", allow=("C", "F"), support=("C",))
   if complex_lib.is_complex_dtype(dtype) or complex_lib.is_complex(fill_value):
     return complex_lib.complex_full(el, shape, fill_value, dtype)
   value = el.as_scalar(fill_value, "fill_value")
@@ -313,36 +332,66 @@ def identity(el, n, dtype=None):
   return eye(el, n, dtype=dtype)
 
 
-@register(
-  np.array,
-  np.asarray,
-  np.ascontiguousarray,
-  np.asanyarray,
-  compat_defaults={"device": (None, "cpu"), "like": (None,)},
-)
-def array(el, obj, dtype=None, copy=None, order=None, ndmin=0):
-  from ..frontend.local_sets import SortedRows
+def _apply_ndmin(el, arr, nd: int):
+  from ..syntax.records import ComplexArray
 
-  if isinstance(obj, SortedRows):
-    obj = el.as_array(obj)
+  if nd <= arr.rank:
+    return arr
+  axes = list(range(nd - arr.rank))
+  if isinstance(arr, ComplexArray):
+    return ComplexArray(el.expand_dims(arr.re, axes), el.expand_dims(arr.im, axes))
+  return el.expand_dims(arr, axes)
+
+
+def _array_impl(el, obj, dtype=None, copy=None, order=None, ndmin=0, *, name: str, contiguous: bool = False):
+  from ..frontend.local_sets import SortedRows
   from ..syntax.records import ComplexArray, ComplexScalar
   from . import complex_lib
 
+  _check_order(el, order, name, allow=("C", "F", "A", "K"), support=("C", "A", "K"))
+  copy_mode = copy if (copy is None or isinstance(copy, bool)) else el.static_bool(copy, "copy")
+  nd = el.static_int(ndmin, "ndmin") if not isinstance(ndmin, int) else ndmin
+
+  if isinstance(obj, SortedRows):
+    obj = el.as_array(obj)
+
   if isinstance(obj, (ComplexArray, ComplexScalar)) or complex_lib.is_complex_dtype(dtype):
+    if copy_mode is False:
+      if not isinstance(obj, ComplexArray):
+        raise el.error(StaticValueError, "Unable to avoid copy while creating an array as requested")
+      if dtype is not None and complex_lib.complex_float_elt(el, dtype) is not obj.elt:
+        raise el.error(StaticValueError, "Unable to avoid copy while creating an array as requested")
+      return _apply_ndmin(el, obj, nd)
     if dtype is not None:
-      return (
+      res = (
         complex_lib.complex_astype(el, obj, dtype)
         if complex_lib.is_complex(obj)
         else complex_lib.make_complex(el, *complex_lib.to_parts(el, obj, complex_lib.complex_float_elt(el, dtype)))
       )
-    if isinstance(obj, ComplexScalar):
-      return ComplexArray(el.scalar_to_array(obj.re), el.scalar_to_array(obj.im))
-    return obj
+    elif isinstance(obj, ComplexScalar):
+      res = ComplexArray(el.scalar_to_array(obj.re), el.scalar_to_array(obj.im))
+    else:
+      res = obj
+    if copy_mode is True and isinstance(res, ComplexArray):
+      if res.re.buf is not None or el.get_roots(res.re) or res.im.buf is not None or el.get_roots(res.im):
+        res = ComplexArray(el.materialize(res.re), el.materialize(res.im))
+    return _apply_ndmin(el, res, nd)
+
   if isinstance(obj, (tuple, ListVal)):
     seq = obj.items if isinstance(obj, ListVal) else obj
     if seq and any(complex_lib.is_complex(x) for x in seq):
-      return complex_lib.complex_stack(el, seq, axis=0, dtype=dtype)
+      if copy_mode is False:
+        raise el.error(StaticValueError, "Unable to avoid copy while creating an array as requested")
+      return _apply_ndmin(el, complex_lib.complex_stack(el, seq, axis=0, dtype=dtype), nd)
+
   elt = None if dtype is None else el.as_dtype(dtype)
+  if copy_mode is False:
+    if not isinstance(obj, ArrayVal):
+      raise el.error(StaticValueError, "Unable to avoid copy while creating an array as requested")
+    if elt is not None and elt is not obj.elt:
+      raise el.error(StaticValueError, "Unable to avoid copy while creating an array as requested")
+    return _apply_ndmin(el, obj, nd)
+
   if isinstance(obj, ListVal):
     arr = array_literal(el, list(obj.items), elt)
   elif isinstance(obj, VecVal):
@@ -363,14 +412,46 @@ def array(el, obj, dtype=None, copy=None, order=None, ndmin=0):
     raise el.error(TypeInferenceError, f"cannot build an array from {describe(obj)}")
   if elt is not None:
     arr = el.cast_array(arr, elt)
-  return arr
+  if copy_mode is True and (arr.buf is not None or el.get_roots(arr)):
+    arr = el.materialize(arr)
+  elif contiguous and arr.buf is not None and arr.rank == 1:
+    s0, n0 = arr.strides[0], arr.shape[0]
+    if isinstance(s0, Const) and s0.value != 1 and not (isinstance(n0, Const) and n0.value <= 1):
+      arr = el.materialize(arr)
+  return _apply_ndmin(el, arr, nd)
+
+
+@register(
+  np.array,
+  compat_defaults={"device": (None, "cpu"), "like": (None,), "subok": (False,)},
+)
+def array(el, obj, dtype=None, copy=True, order="K", ndmin=0):
+  return _array_impl(el, obj, dtype=dtype, copy=copy, order=order, ndmin=ndmin, name="array")
+
+
+@register(
+  np.asarray,
+  np.asanyarray,
+  compat_defaults={"device": (None, "cpu"), "like": (None,)},
+)
+def asarray(el, a, dtype=None, order=None, copy=None):
+  return _array_impl(el, a, dtype=dtype, copy=copy, order=order, name="asarray")
+
+
+@register(
+  np.ascontiguousarray,
+  compat_defaults={"like": (None,)},
+)
+def ascontiguousarray(el, a, dtype=None):
+  return _array_impl(el, a, dtype=dtype, copy=None, order="C", name="ascontiguousarray", contiguous=True)
 
 
 @register(np.copy)
 @method("copy")
-def copy(el, a, order="C"):
+def copy(el, a, order="K"):
   from ..syntax.records import ComplexArray
 
+  _check_order(el, order, "copy", allow=("C", "F", "A", "K"), support=("C", "A", "K"))
   if isinstance(a, ComplexArray):
     return ComplexArray(el.materialize(a.re), el.materialize(a.im))
   a = _arr(el, a)
@@ -379,18 +460,27 @@ def copy(el, a, order="C"):
 
 @method("astype")
 def astype(el, a, dtype, copy=True):
+  from ..syntax.records import ComplexArray
   from . import complex_lib
 
+  do_copy = copy if isinstance(copy, bool) else el.static_bool(copy, "copy")
   if complex_lib.is_complex(a) or complex_lib.is_complex_dtype(dtype):
     if complex_lib.is_complex(a):
+      elt = complex_lib.complex_float_elt(el, dtype)
+      if isinstance(a, ComplexArray) and a.elt is elt:
+        return ComplexArray(el.materialize(a.re), el.materialize(a.im)) if do_copy else a
       return complex_lib.complex_astype(el, a, dtype)
     elt = complex_lib.complex_float_elt(el, dtype)
     re, im = complex_lib.to_parts(el, a, elt)
     return complex_lib.make_complex(el, re, im)
   a = _arr(el, a)
   elt = el.as_dtype(dtype)
-  if a.elt is elt and a.buf is not None:
-    return el.materialize(a)
+  if a.elt is elt:
+    if not do_copy:
+      return a
+    if a.buf is not None or el.get_roots(a):
+      return el.materialize(a)
+    return a
   return el.cast_array(a, elt)
 
 
@@ -429,12 +519,21 @@ def tolist(el, a):
 def reshape(el, a, shape, *more, order="C"):
   from ..syntax.records import ComplexArray
 
+  o = _check_order(el, order, "reshape", allow=("C", "F", "A"), support=("C", "F"))
   if more:
     shape = (shape, *more)
   dims = el.shape_tuple(shape, "new shape")
+
+  def _reshape_one(arr: ArrayVal) -> ArrayVal:
+    if o == "F":
+      t = el.transpose(arr) if arr.rank > 1 else arr
+      r = el.reshape(t, dims[::-1])
+      return el.transpose(r) if r.rank > 1 else r
+    return el.reshape(arr, dims)
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.reshape(a.re, dims), el.reshape(a.im, dims))
-  return el.reshape(_arr(el, a), dims)
+    return ComplexArray(_reshape_one(a.re), _reshape_one(a.im))
+  return _reshape_one(_arr(el, a))
 
 
 @method("reshape", aliases={"newshape": "shape"}, compat_defaults={"copy": (None, False)})
@@ -455,18 +554,48 @@ def _reshape_method(el, a, *more, shape=None, order="C"):
 def ravel(el, a, order="C"):
   from ..syntax.records import ComplexArray
 
+  o = _check_order(el, order, "ravel", allow=("C", "F", "A", "K"), support=("C", "F"))
+
+  def _ravel_one(arr: ArrayVal) -> ArrayVal:
+    if o == "F" and arr.rank > 1:
+      arr = el.transpose(arr)
+    flat = el.flat_view(arr)
+    if flat.buf is not None:
+      s0 = flat.strides[0]
+      n0 = flat.shape[0]
+      is_contig_1d = (isinstance(s0, Const) and s0.value == 1) or (isinstance(n0, Const) and n0.value <= 1)
+      if not is_contig_1d:
+        # Non-contiguous concrete input (e.g. stepped slice x[::2]): NumPy
+        # returns a C-contiguous copy rather than a strided alias.
+        el.consume(flat)
+        return el.delayed(
+          flat.elt,
+          flat.shape,
+          lambda idx, _f=flat: el.elem(_f, idx),
+          roots=el.get_roots(flat),
+          cost=flat.cost,
+        )
+    return flat
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.flat_view(a.re), el.flat_view(a.im))
-  return el.flat_view(_arr(el, a))
+    return ComplexArray(_ravel_one(a.re), _ravel_one(a.im))
+  return _ravel_one(_arr(el, a))
 
 
 @method("flatten")
 def flatten(el, a, order="C"):
   from ..syntax.records import ComplexArray
 
+  o = _check_order(el, order, "flatten", allow=("C", "F", "A", "K"), support=("C", "F"))
+
+  def _flatten_one(arr: ArrayVal) -> ArrayVal:
+    if o == "F" and arr.rank > 1:
+      arr = el.transpose(arr)
+    return el.materialize(el.flat_view(arr))
+
   if isinstance(a, ComplexArray):
-    return ComplexArray(el.materialize(el.flat_view(a.re)), el.materialize(el.flat_view(a.im)))
-  return el.materialize(el.flat_view(_arr(el, a)))
+    return ComplexArray(_flatten_one(a.re), _flatten_one(a.im))
+  return _flatten_one(_arr(el, a))
 
 
 @register(np.transpose)
@@ -588,7 +717,21 @@ def atleast_2d(el, a):
 @register(np.broadcast_to)
 def broadcast_to(el, a, shape):
   a = _arr(el, a)
-  return el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  out = el.broadcast_to(a, el.check_dims(el.shape_tuple(shape)), check=True)
+  if out is a:
+    if a.buf is not None:
+      out = ArrayVal(a.elt, a.shape, buf=a.buf, offset=a.offset, strides=a.strides, roots=a.roots, contig=a.contig)
+      out.inj = a.inj
+      out.base = a if a.contig else a.base
+      out.view_parent = a
+      out.view_spec = ("remap", tuple((k, ZERO, ONE) for k in range(a.rank)))
+    else:
+      el.consume(a)
+      out = el.delayed(
+        a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost, origin=a.origin
+      )
+  out.readonly = True
+  return out
 
 
 @register(np.flip)
@@ -772,7 +915,9 @@ def diag(el, v, k=0):
     row_off, col_off = max(-kk, 0), max(kk, 0)
     n = el.tmp(ops.imax(ops.imin(isub(rows, row_off), isub(cols, col_off)), 0), "n")
     el.nonneg.add(n.uid) if isinstance(n, Var) else None
-    return el.remap(v, (n,), [(0, Const(row_off, I), ONE), (0, Const(col_off, I), ONE)])
+    out = el.remap(v, (n,), [(0, Const(row_off, I), ONE), (0, Const(col_off, I), ONE)])
+    out.readonly = True
+    return out
   raise el.error(TypeInferenceError, "diag() input must be 1- or 2-d")
 
 
@@ -856,6 +1001,7 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
     if init is not None:
       res = combine(cast(init, a.elt), a)
     else:
+      a = _use(el, a)
       res = el.delayed(a.elt, a.shape, lambda idx: el.elem(a, idx), roots=el.get_roots(a), cost=a.cost)
     return _keepdims(el, res, a, axes, keepdims)
 
@@ -893,9 +1039,15 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
   return _keepdims(el, res, a, axes, keepdims)
 
 
+def _check_no_out(el, out, name: str) -> None:
+  if out is not None:
+    raise el.error(UnsupportedError, f"the 'out' argument of {name} is not supported")
+
+
 @register(np.sum)
 @method("sum")
 def sum_(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "sum")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -910,6 +1062,7 @@ def sum_(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
 @register(np.prod)
 @method("prod")
 def prod(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "prod")
   a = _arr(el, a)
   elt = el.as_dtype(dtype) if dtype is not None else _sum_type(a.elt)
   init = Const(1, elt) if initial is None else cast(el.as_scalar(initial, "initial"), elt)
@@ -919,6 +1072,7 @@ def prod(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
 @register(np.min, np.amin)
 @method("min")
 def amin(el, a, axis=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "min")
   init = None if initial is None else el.as_scalar(initial, "initial")
   return _reduce_prim(el, "min", a, axis, init, "minimum", keepdims)
 
@@ -926,6 +1080,7 @@ def amin(el, a, axis=None, out=None, keepdims=False, initial=None):
 @register(np.max, np.amax)
 @method("max")
 def amax(el, a, axis=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "max")
   init = None if initial is None else el.as_scalar(initial, "initial")
   return _reduce_prim(el, "max", a, axis, init, "maximum", keepdims)
 
@@ -933,6 +1088,7 @@ def amax(el, a, axis=None, out=None, keepdims=False, initial=None):
 @register(np.any)
 @method("any")
 def any_(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "any")
   a = el.cast_array(_arr(el, a), Bool)
   return _reduce_prim(el, "logical_or", a, axis, Const(False, Bool), "any", keepdims)
 
@@ -940,6 +1096,7 @@ def any_(el, a, axis=None, out=None, keepdims=False):
 @register(np.all)
 @method("all")
 def all_(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "all")
   a = el.cast_array(_arr(el, a), Bool)
   return _reduce_prim(el, "logical_and", a, axis, Const(True, Bool), "all", keepdims)
 
@@ -963,6 +1120,7 @@ def _count(el, a: ArrayVal, axes) -> Expr:
 @register(np.mean)
 @method("mean")
 def mean(el, a, axis=None, dtype=None, out=None, keepdims=False):
+  _check_no_out(el, out, "mean")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -975,7 +1133,10 @@ def mean(el, a, axis=None, dtype=None, out=None, keepdims=False):
   axes = _axes(el, axis, a.rank)
   total = _reduce_prim(el, "add", a, axis, Const(0, ft), "mean", keepdims, ft)
   n = cast(_count(el, a, axes), ft)
-  return el.apply_ufunc(UF["div"], [total, n])
+  res = el.apply_ufunc(UF["div"], [total, n])
+  if ft.kind != "f":
+    res = convert(el, ft, res)
+  return res
 
 
 def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
@@ -985,12 +1146,20 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
   ddof_i = el.as_index(ddof, "ddof")
   if a.rank == 0:
     denom = cast(ops.prim("max", (isub(ONE, ddof_i), ZERO), I), ft)
-    res = el.apply_ufunc(UF["div"], [Const(0.0, ft), denom])
-    return el.apply_ufunc(UF["sqrt"], [res]) if sqrt else res
+    res = el.apply_ufunc(UF["div"], [Const(0, ft), denom])
+    if ft.kind != "f":
+      res = convert(el, ft, res)
+    if sqrt:
+      res = el.apply_ufunc(UF["sqrt"], [res])
+      if ft.kind != "f":
+        res = convert(el, ft, res)
+    return res
   a = el.cast_array(a, ft)
   if a.buf is None and a.cost > 4:
     a = el.as_concrete(a)
-  m = mean(el, a, axis=axis, keepdims=True)
+  m = mean(el, a, axis=axis, dtype=TypeVal(ft), keepdims=True)
+  if ft.kind != "f":
+    m = convert(el, ft, m)
   m = el.as_concrete(m) if isinstance(m, ArrayVal) and m.buf is None else m
   dev = el.apply_ufunc(UF["sub"], [a, m])
   sq = el.apply_ufunc(UF["mul"], [dev, dev])
@@ -998,18 +1167,31 @@ def _var(el, a, axis, ddof, keepdims, sqrt: bool, dtype=None):
   n = _count(el, a, axes)
   denom = cast(ops.prim("max", (isub(n, ddof_i), ZERO), I), ft)
   res = el.apply_ufunc(UF["div"], [total, denom])
-  return el.apply_ufunc(UF["sqrt"], [res]) if sqrt else res
+  if ft.kind != "f":
+    res = convert(el, ft, res)
+  if sqrt:
+    if ft.kind != "f" and isinstance(res, ArrayVal):
+      raise el.error(
+        TypeInferenceError,
+        f"cannot cast std() sqrt output from float64 to {ft.name} with casting rule 'same_kind'",
+      )
+    res = el.apply_ufunc(UF["sqrt"], [res])
+    if ft.kind != "f":
+      res = convert(el, ft, res)
+  return res
 
 
 @register(np.var, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("var")
 def var(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  _check_no_out(el, out, "var")
   return _var(el, a, axis, ddof, keepdims, False, dtype)
 
 
 @register(np.std, aliases={"correction": "ddof"}, compat_defaults={"mean": (None,)})
 @method("std")
 def std(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  _check_no_out(el, out, "std")
   return _var(el, a, axis, ddof, keepdims, True, dtype)
 
 
@@ -1034,7 +1216,7 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
     threads = el.can_parallel((n,))
     body: list = []
     scope = el.new_scope("loop")
-    with el.in_block(body, scope, loop=True, par=threads):
+    with el.in_block(body, scope, loop=True, par=threads, full_axes=((index, n),)):
       value = el.tmp(el.elem(v, (index,)), "x")
 
     best_a, cand_b = Var("best", v.elt), Var("x", v.elt)
@@ -1076,12 +1258,14 @@ def _arg_extreme(el, a, axis, op: str, what: str, keepdims=False):
 @register(np.argmin)
 @method("argmin")
 def argmin(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "argmin")
   return _arg_extreme(el, a, axis, "lt", "argmin", keepdims)
 
 
 @register(np.argmax)
 @method("argmax")
 def argmax(el, a, axis=None, out=None, keepdims=False):
+  _check_no_out(el, out, "argmax")
   return _arg_extreme(el, a, axis, "gt", "argmax", keepdims)
 
 
@@ -1126,17 +1310,19 @@ def cumulative_plain(el, a: ArrayVal, axis, op: str):
 
   if a.rank == 0:
     a = el.expand_dims(a, [0])
-  if axis is None or a.rank == 1:
+  k = norm_axis(el, axis, a.rank) if axis is not None else None
+  if k is None or a.rank == 1:
     if a.rank != 1:
       a = el.flat_view(a)
     a = _use(el, a)
     return scan_values(el, a.shape[0], lambda i: el.tmp(el.elem(a, (i,)), "x"), combine, None, "cumulative")
-  return scan_axis(el, a, norm_axis(el, axis, a.rank), combine)
+  return scan_axis(el, a, k, combine)
 
 
 @register(np.cumsum)
 @method("cumsum")
 def cumsum(el, a, axis=None, dtype=None, out=None):
+  _check_no_out(el, out, "cumsum")
   from ..syntax.records import ComplexArray
   from . import complex_lib
 
@@ -1148,6 +1334,7 @@ def cumsum(el, a, axis=None, dtype=None, out=None):
 @register(np.cumprod)
 @method("cumprod")
 def cumprod(el, a, axis=None, dtype=None, out=None):
+  _check_no_out(el, out, "cumprod")
   return _cumulative(el, a, axis, "mul", dtype)
 
 
@@ -1184,11 +1371,31 @@ def _sorted(el, a, axis, one_lane, what: str):
   return el.transpose(el.as_concrete(lanes), perm)
 
 
+_SORT_KINDS = frozenset(
+  {"quicksort", "quick", "q", "mergesort", "merge", "m", "heapsort", "heap", "h", "stable", "s", "timsort", "t"}
+)
+
+
+def _check_sort_args(el, kind, order, stable, name: str) -> None:
+  if order is not None:
+    raise el.error(UnsupportedError, f"{name}() 'order' argument is not supported")
+  if kind is not None and stable is not None:
+    raise el.error(StaticValueError, f"{name}() cannot specify both 'kind' and 'stable'")
+  if kind is not None:
+    k = kind.value if isinstance(kind, Const) and isinstance(kind.value, str) else kind
+    if not isinstance(k, str) or k.lower() not in _SORT_KINDS:
+      raise el.error(
+        StaticValueError,
+        f"{name}() sort kind must be one of 'quicksort', 'mergesort', 'heapsort', 'stable', or 'timsort', got {k!r}",
+      )
+  if stable is not None and not isinstance(stable, bool):
+    el.static_bool(stable, "stable")
+
+
 @register(np.sort)
 def sort(el, a, axis=-1, kind=None, order=None, stable=None):
   """Sorted copy of ``a`` along ``axis`` (stable parallel radix sort; NaNs last)."""
-  if order is not None:
-    raise el.error(UnsupportedError, "sort() 'order' argument is not supported")
+  _check_sort_args(el, kind, order, stable, "sort")
   from . import index_lib
 
   if getattr(el, "_ssa_ad_ctx", None) is not None:
@@ -1210,6 +1417,7 @@ def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
   """``a`` with position ``index[...]`` picked along ``axis`` at every element."""
   k = norm_axis(el, axis, a.rank)
   el.consume(a)
+  el.consume(index)
 
   def at(idx):
     j = cast(el.tmp(el.elem(index, idx), "j"), I)
@@ -1222,8 +1430,7 @@ def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
 @method("argsort")
 def argsort(el, a, axis=-1, kind=None, order=None, stable=None):
   """Indices that sort ``a`` along ``axis`` (stable parallel radix sort; NaNs last)."""
-  if order is not None:
-    raise el.error(UnsupportedError, "argsort() 'order' argument is not supported")
+  _check_sort_args(el, kind, order, stable, "argsort")
   from . import index_lib
 
   if getattr(el, "_ssa_ad_ctx", None) is not None:
@@ -1346,7 +1553,7 @@ def _scatter_reduce(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative and op != "assign"
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1451,7 +1658,7 @@ def _scatter_reduce_multi(
   el.nonneg.add(iv.uid)
   el.upper[iv.uid] = idx.shape[0]
   can_par = el.par_depth == 0 and associative and commutative
-  with el.in_block(body, sc, loop=True, par=can_par):
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
     cond: Expr | None = None
     if where is not None:
@@ -1589,7 +1796,7 @@ def ufunc_at(el, op: str, a, indices, b=None):
   sc = Scope("scatter")
   body: list = []
   updates: list[ScatterUpdate] = []
-  with el.in_block(body, sc, loop=True, par=el.par_depth == 0):
+  with el.in_block(body, sc, loop=True, par=el.par_depth == 0, full_axes=((iv, idx_c.shape[0]),)):
     raw = cast(el.tmp(el.elem(idx_c, (iv,)), "idx"), I)
     pos = el.tmp(ops.select(cmp("lt", raw, ZERO), iadd(raw, n), raw), "pos")
     if el.options.bounds_check:
@@ -1650,6 +1857,7 @@ def bincount(el, x, weights=None, minlength=0):
 @register(np.clip, aliases={"min": "a_min", "max": "a_max"})
 @method("clip")
 def clip(el, a, a_min=None, a_max=None, out=None):
+  _check_no_out(el, out, "clip")
   res = el.operand(a, "clip")
   if a_min is not None:
     res = el.apply_ufunc(UF["max"], [res, a_min])
@@ -1661,11 +1869,44 @@ def clip(el, a, a_min=None, a_max=None, out=None):
 @register(np.round, np.around)
 @method("round")
 def round_(el, a, decimals=0, out=None):
+  _check_no_out(el, out, "round")
   a = el.operand(a, "round")
   d = el.static_int(decimals, "decimals") if not isinstance(decimals, int) else decimals
   t = a.elt if isinstance(a, ArrayVal) else a.type
   if t.kind != "f":
-    return a
+    if d >= 0:
+      if isinstance(a, ArrayVal):
+        # NumPy returns a new array copy rather than a writable alias of ``a``.
+        el.consume(a)
+        return el.delayed(a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost)
+      return a
+    # Negative decimals on integers: exact round-half-to-even to multiples of 10**(-d).
+    step_val = 10 ** (-d)
+    max_abs = (1 << t.bits) if t.kind == "u" else (1 << (t.bits - 1))
+    if step_val > 2 * max_abs:
+      zero = Const(0, t)
+      if isinstance(a, ArrayVal):
+        return el.delayed(t.strong, a.shape, lambda _idx, _z=zero: _z, cost=0)
+      return zero
+    work_t = UInt64 if t.kind == "u" else Int64
+    step = Const(step_val, work_t)
+    half = Const(step_val // 2, work_t)
+    one_w = Const(1, work_t)
+
+    def _round_int_scalar(v: Expr) -> Expr:
+      w = el.tmp(cast(v, work_t), "rw")
+      q = el.tmp(ops.prim("floordiv", (w, step), work_t), "rq")
+      r = el.tmp(ops.prim("mod", (w, step), work_t), "rr")
+      gt_half = ops.prim("gt", (r, half), Bool)
+      eq_half = ops.prim("eq", (r, half), Bool)
+      q_odd = ops.prim("ne", (ops.prim("bitand", (q, one_w), work_t), Const(0, work_t)), Bool)
+      round_up = ops.lor(gt_half, ops.land(eq_half, q_odd))
+      q_final = ops.select(round_up, ops.prim("add", (q, one_w), work_t), q)
+      return cast(ops.prim("mul", (q_final, step), work_t), t)
+
+    if isinstance(a, ArrayVal):
+      return el.elementwise([a], _round_int_scalar, t.strong, cost=a.cost + 6)
+    return _round_int_scalar(a)
   if d == 0:
     return el.apply_ufunc(UF["rint"], [a])
   scale = Const(10.0**d, Float64 if t.weak else t)
@@ -1679,11 +1920,12 @@ def isclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
     a = el.as_concrete(a)
   if isinstance(b, ArrayVal) and b.buf is None and b.cost > 4:
     b = el.as_concrete(b)
-  diff = el.apply_ufunc(UF["abs"], [el.apply_ufunc(UF["sub"], [convert(el, Float64, a), convert(el, Float64, b)])])
-  tol = el.apply_ufunc(
-    UF["add"], [atol, el.apply_ufunc(UF["mul"], [rtol, el.apply_ufunc(UF["abs"], [convert(el, Float64, b)])])]
-  )
-  close = el.apply_ufunc(UF["le"], [diff, tol])
+  a64 = convert(el, Float64, a)
+  b64 = convert(el, Float64, b)
+  diff = el.apply_ufunc(UF["abs"], [el.apply_ufunc(UF["sub"], [a64, b64])])
+  tol = el.apply_ufunc(UF["add"], [atol, el.apply_ufunc(UF["mul"], [rtol, el.apply_ufunc(UF["abs"], [b64])])])
+  fin_b = el.apply_ufunc(UF["isfinite"], [b64])
+  close = el.apply_ufunc(UF["logical_and"], [fin_b, el.apply_ufunc(UF["le"], [diff, tol])])
   same = el.apply_ufunc(UF["eq"], [a, b])  # also true for equal infinities
   res = el.apply_ufunc(UF["logical_or"], [close, same])
   if el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan:
@@ -1700,12 +1942,21 @@ def allclose(el, a, b, rtol=1e-05, atol=1e-08, equal_nan=False):
 
 
 @register(np.array_equal)
-def array_equal(el, a1, a2):
+def array_equal(el, a1, a2, equal_nan=False):
   a, b = _arr(el, a1), _arr(el, a2)
+  eq_nan = el.static_bool(equal_nan, "equal_nan") if not isinstance(equal_nan, bool) else equal_nan
   if a.rank != b.rank:
     return ops.FALSE
+
+  def _elem_eq(x, y):
+    eq = el.apply_ufunc(UF["eq"], [x, y])
+    if eq_nan and (x.elt.is_float or y.elt.is_float):
+      both_nan = el.apply_ufunc(UF["logical_and"], [el.apply_ufunc(UF["isnan"], [x]), el.apply_ufunc(UF["isnan"], [y])])
+      eq = el.apply_ufunc(UF["logical_or"], [eq, both_nan])
+    return eq
+
   if a.rank == 0:
-    return cast(el.as_scalar(el.apply_ufunc(UF["eq"], [a, b])), WeakBool)
+    return cast(el.as_scalar(_elem_eq(a, b)), WeakBool)
   same_shape: Expr = ops.TRUE
   for x, y in zip(a.shape, b.shape):
     if not el.dim_equal(x, y):
@@ -1713,7 +1964,7 @@ def array_equal(el, a1, a2):
   if isinstance(same_shape, Const):
     if not same_shape.value:
       return ops.FALSE
-    return cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [a, b]))), WeakBool)
+    return cast(el.as_scalar(all_(el, _elem_eq(a, b))), WeakBool)
   same_shape = el.tmp(same_shape, "same")
   result = Var("equal", WeakBool)
   el.mutables.add(result.uid)
@@ -1725,7 +1976,7 @@ def array_equal(el, a1, a2):
     flat_a = el.broadcast_to(a, a.shape)
     mapping = [(k, ZERO, ONE) for k in range(b.rank)]
     b_as_a = el.remap(b, a.shape, mapping) if b.rank else b
-    el.emit(Assign(result, cast(el.as_scalar(all_(el, el.apply_ufunc(UF["eq"], [flat_a, b_as_a]))), WeakBool)))
+    el.emit(Assign(result, cast(el.as_scalar(all_(el, _elem_eq(flat_a, b_as_a))), WeakBool)))
   el.emit(If(same_shape, blk, []))
   return result
 

@@ -376,6 +376,7 @@ class _DirectBufState:
   is_unit_contig: bool = True
   zero_rank_wrapped: bool = False
   alias_of: ir.Var | None = None
+  _gen: int = 0
 
 
 class DirectSSAEmitter:
@@ -629,6 +630,29 @@ class _DirectFunctionBuilder:
     self._param_true_strides: dict[int, tuple[ir.Expr, ...]] = {}
     self._dim_eq_pairs: list[tuple[ir.Expr, ir.Expr]] = []
     self._const_exprs: dict[int, ir.Expr] = {}
+    self._buf_cow_gen: int = 0
+
+  def _mut_buf(self, uid: int) -> _DirectBufState:
+    """Copy-on-write accessor for mutating ``self.buf_states[uid]`` without deep-copying
+    all ``_DirectBufState`` records on every ``_snapshot()``."""
+    st = self.buf_states[uid]
+    if st._gen != self._buf_cow_gen:
+      st = _DirectBufState(
+        buf_var=st.buf_var,
+        shape=st.shape,
+        offset=st.offset,
+        strides=st.strides,
+        current_val=st.current_val,
+        writable=st.writable,
+        is_param=st.is_param,
+        disjoint=st.disjoint,
+        is_unit_contig=st.is_unit_contig,
+        zero_rank_wrapped=st.zero_rank_wrapped,
+        alias_of=st.alias_of,
+        _gen=self._buf_cow_gen,
+      )
+      self.buf_states[uid] = st
+    return st
 
   def _fresh_ssa(self, name: str, ty: ssa.ValueType) -> ssa.Val:
     return ssa.Val(name, ty)
@@ -652,26 +676,11 @@ class _DirectFunctionBuilder:
     return sv
 
   def _snapshot(self):
-    buf_snap = {
-      uid: _DirectBufState(
-        buf_var=st.buf_var,
-        shape=st.shape,
-        offset=st.offset,
-        strides=st.strides,
-        current_val=st.current_val,
-        writable=st.writable,
-        is_param=st.is_param,
-        disjoint=st.disjoint,
-        is_unit_contig=st.is_unit_contig,
-        zero_rank_wrapped=st.zero_rank_wrapped,
-        alias_of=st.alias_of,
-      )
-      for uid, st in self.buf_states.items()
-    }
+    self._buf_cow_gen += 1
     return (
       dict(self.var_to_ssa),
       dict(self.var_subst),
-      buf_snap,
+      dict(self.buf_states),
       set(self.claimed_ir_vars),
       dict(self.val_to_ir_var),
       set(self.defined_ir_bufs),
@@ -700,19 +709,20 @@ class _DirectFunctionBuilder:
       leg_cnts,
       mat_bufs,
     ) = snap
-    self.var_to_ssa = v2s
-    self.var_subst = vsub
-    self.buf_states = bsnap
-    self.claimed_ir_vars = claimed
-    self.val_to_ir_var = v2ir
-    self.defined_ir_bufs = def_bufs
-    self.synced_buf_vals = sync_bufs
-    self.defined_ir_scalars = def_sc
-    self.synced_scalar_vals = sync_sc
-    self.skipped_gc_inits = skip_gc
-    self.legacy_bufs = leg_bufs
-    self.legacy_stmt_counts = leg_cnts
-    self.materialized_bufs = mat_bufs
+    self._buf_cow_gen += 1
+    self.var_to_ssa = dict(v2s)
+    self.var_subst = dict(vsub)
+    self.buf_states = dict(bsnap)
+    self.claimed_ir_vars = set(claimed)
+    self.val_to_ir_var = dict(v2ir)
+    self.defined_ir_bufs = set(def_bufs)
+    self.synced_buf_vals = dict(sync_bufs)
+    self.defined_ir_scalars = set(def_sc)
+    self.synced_scalar_vals = dict(sync_sc)
+    self.skipped_gc_inits = dict(skip_gc)
+    self.legacy_bufs = set(leg_bufs)
+    self.legacy_stmt_counts = dict(leg_cnts)
+    self.materialized_bufs = set(mat_bufs)
 
   def _sync_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
     """Ensure concrete ``ir.Var`` buffer ``uid`` holds the latest SSA tensor value."""
@@ -757,6 +767,7 @@ class _DirectFunctionBuilder:
     strides = self._param_true_strides.get(uid, bst.strides) if bst.is_param else bst.strides
     nv = self._fresh_ssa(bst.buf_var.name, bst.current_val.ty)
     out.append(ssa.BridgeFromBuf(nv, bst.buf_var, offset=bst.offset, strides=strides, writable=bst.writable))
+    bst = self._mut_buf(uid)
     bst.current_val = nv
     self.synced_buf_vals[uid] = nv
 
@@ -1461,7 +1472,7 @@ class _DirectFunctionBuilder:
           self._restore(snap)
         res_vals: list[ssa.Val] = []
         for bstate, _ in whole_targets:
-          cur_bst = self.buf_states[bstate.buf_var.uid]
+          cur_bst = self._mut_buf(bstate.buf_var.uid)
           rv = self._fresh_ssa(cur_bst.buf_var.name, TensorType(cur_bst.buf_var.type.elt, lifted_shape))
           res_vals.append(rv)
           cur_bst.current_val = rv
@@ -1542,7 +1553,7 @@ class _DirectFunctionBuilder:
               )
             )
             rhs_val = rhs_t
-          cur_bst = self.buf_states[bstate.buf_var.uid]
+          cur_bst = self._mut_buf(bstate.buf_var.uid)
           new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
           out.append(SetSlice(new_val, cur_bst.current_val, l_starts, l_stops, l_steps, rhs_val))
           cur_bst.current_val = new_val
@@ -1574,7 +1585,7 @@ class _DirectFunctionBuilder:
           loc=mp.loc,
         )
       )
-      cur_bst.current_val = new_val
+      self._mut_buf(cur_bst.buf_var.uid).current_val = new_val
       self._sync_aliasing_params(cur_bst.buf_var.uid, out)
       return
 
@@ -1914,7 +1925,7 @@ class _DirectFunctionBuilder:
     init_vals = tuple(bst.current_val for bst in cur_states)
     res_vals = tuple(self._fresh_ssa(bst.buf_var.name, bst.current_val.ty) for bst in cur_states)
     for bst, rv in zip(cur_states, res_vals):
-      bst.current_val = rv
+      self._mut_buf(bst.buf_var.uid).current_val = rv
     has_assign = any(u.op == "assign" for u in ssa_updates)
     ordered = has_assign or not s.parallel
     out.append(
@@ -2002,7 +2013,7 @@ class _DirectFunctionBuilder:
         if uid not in self.buf_states:
           self.buf_states[uid] = then_bufs[uid]
         else:
-          self.buf_states[uid].current_val = tv
+          self._mut_buf(uid).current_val = tv
         continue
       if not (isinstance(tv.ty, TensorType) and isinstance(ev.ty, TensorType)):
         raise _DirectBailout("if_phi_non_tensor_buf")
@@ -2014,7 +2025,7 @@ class _DirectFunctionBuilder:
       res = self._fresh_ssa(ref_st.buf_var.name, tv.ty)
       phis.append(ssa.Phi(res, tv, ev))
       if uid in self.buf_states:
-        self.buf_states[uid].current_val = res
+        self._mut_buf(uid).current_val = res
       else:
         self.buf_states[uid] = _DirectBufState(
           buf_var=ref_st.buf_var,
@@ -2114,7 +2125,7 @@ class _DirectFunctionBuilder:
       lc = ssa.LoopCarry(init=init_t, iter_arg=ia, next_val=ia, result=res)
       carries.append(lc)
       buf_carries.append((buid, lc))
-      bst.current_val = ia
+      self._mut_buf(buid).current_val = ia
 
     inner_bound = bound | {s.var.uid}
     body_ssa: list[ssa.Stmt] = []
@@ -2162,7 +2173,7 @@ class _DirectFunctionBuilder:
     for uid, lc in scalar_carries:
       self.var_to_ssa[uid] = lc.result
     for buid, lc in buf_carries:
-      self.buf_states[buid].current_val = lc.result
+      self._mut_buf(buid).current_val = lc.result
 
     out.append(
       ssa.ForRange(
@@ -2253,7 +2264,7 @@ class _DirectFunctionBuilder:
       lc = ssa.LoopCarry(init=init_t, iter_arg=ia, next_val=ia, result=res)
       carries.append(lc)
       buf_carries.append((buid, lc))
-      bst.current_val = ia
+      self._mut_buf(buid).current_val = ia
 
     cond_ssa: list[ssa.Stmt] = []
     body_ssa: list[ssa.Stmt] = []
@@ -2279,7 +2290,7 @@ class _DirectFunctionBuilder:
     for uid, lc in scalar_carries:
       self.var_to_ssa[uid] = lc.result
     for buid, lc in buf_carries:
-      self.buf_states[buid].current_val = lc.result
+      self._mut_buf(buid).current_val = lc.result
 
     out.append(
       ssa.While(
@@ -3160,6 +3171,13 @@ class _DirectFunctionBuilder:
     while i < n:
       s = block[i]
       if allow_legacy:
+        if isinstance(s, (ir.Comment, ir.ReleaseScope, ir.Release, ir.Incref)) and id(s) not in self.emitter.inline_ad:
+          try:
+            i = self._emit_one_stmt(block, i, out, bound=bound)
+          except _DirectBailout:
+            self._emit_legacy_stmt(s, out, bound=bound, after_stmts=block[i + 1 :])
+            i += 1
+          continue
         snap_stmt = self._snapshot()
         out_mark = len(out)
         try:
@@ -3271,7 +3289,7 @@ class _DirectFunctionBuilder:
       l_val = self._lift_expr(s.value, bound=bound)
       new_val = self._fresh_ssa(bstate.buf_var.name, bstate.current_val.ty)
       out.append(SetItem(new_val, bstate.current_val, l_coords, l_val))
-      bstate.current_val = new_val
+      self._mut_buf(bstate.buf_var.uid).current_val = new_val
       self._sync_aliasing_params(bstate.buf_var.uid, out)
       return i + 1
 
@@ -3361,7 +3379,7 @@ class _DirectFunctionBuilder:
           rm_strides = _row_major_strides(l_shape)
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
-            existing.current_val = mat_v
+            self._mut_buf(s.var.uid).current_val = mat_v
           else:
             self.buf_states[s.var.uid] = _DirectBufState(
               buf_var=s.var,
@@ -3395,7 +3413,7 @@ class _DirectFunctionBuilder:
           src_st = self.buf_states[s.value.uid]
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
-            existing.current_val = src_st.current_val
+            self._mut_buf(s.var.uid).current_val = src_st.current_val
           else:
             self.buf_states[s.var.uid] = _DirectBufState(
               buf_var=s.var,
@@ -3434,7 +3452,7 @@ class _DirectFunctionBuilder:
         src_st = self.buf_states[s.value.uid]
         existing = self.buf_states.get(s.var.uid)
         if existing is not None:
-          existing.current_val = src_st.current_val
+          self._mut_buf(s.var.uid).current_val = src_st.current_val
         else:
           self.buf_states[s.var.uid] = _DirectBufState(
             buf_var=s.var,

@@ -115,3 +115,30 @@ def test_cpu_tiled_flash_monoid_strided_bthd_layout_and_nan_safety():
     np.testing.assert_allclose(got_l, ref_l, rtol=1e-4, atol=1e-4)
     for g, r in zip(got_g, ref_g, strict=True):
       np.testing.assert_allclose(g, r, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("blas", [True, False])
+def test_cpu_tiled_flash_monoid_long_sequence_adaptive_tile(blas):
+  """Long masked sequences (N > 512) switch to (BM=128, BN=256) tiles while preserving exact parity."""
+  rng = np.random.default_rng(77 + int(blas))
+  t, d = 640, 32
+  q = (rng.standard_normal((1, 2, t, d)) * 0.25).astype(np.float32)
+  k = (rng.standard_normal((1, 2, t, d)) * 0.25).astype(np.float32)
+  v = (rng.standard_normal((1, 2, t, d)) * 0.25).astype(np.float32)
+  mask = np.tril(np.ones((t, t), dtype=bool))
+
+  @par.jit
+  def causal_fwd(q_, k_, v_, m_):
+    s = np.matmul(q_, np.swapaxes(k_, -1, -2)) * np.float32(d**-0.5)
+    s = np.where(m_, s, np.float32(-np.inf))
+    mx = np.max(s, axis=-1, keepdims=True)
+    e = np.exp(s - mx)
+    return np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_)
+
+  with par.options(backend="multicore", blas=blas, verify=True):
+    got = causal_fwd(q, k, v, mask)
+  scores = np.matmul(q.astype(np.float64), np.swapaxes(k.astype(np.float64), -1, -2)) * (d**-0.5)
+  scores = np.where(mask, scores, -np.inf)
+  probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
+  ref = np.matmul(probs / probs.sum(axis=-1, keepdims=True), v.astype(np.float64)).astype(np.float32)
+  np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)

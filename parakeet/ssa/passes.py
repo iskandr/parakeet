@@ -259,6 +259,15 @@ def _stmt_all_defined_ssa_uids(s: ssa.Stmt) -> set[int]:
   return {v.uid for sub in walk_ssa_stmts([s]) for v in ssa_stmt_defs(sub)}
 
 
+def _stmt_is_memory_barrier(s: ssa.Stmt) -> bool:
+  """True if ``s`` (or any nested statement) can mutate a bridged or legacy
+  buffer in memory (``BridgeToBuf``, ``LegacyStmt``, ``CallSub``)."""
+  for sub in walk_ssa_stmts([s]):
+    if isinstance(sub, (ssa.LegacyStmt, ssa.CallSub, ssa.BridgeToBuf)):
+      return True
+  return False
+
+
 def _fold_is_associative(fold: ir.Fold) -> tuple[bool, bool, str | None]:
   """Return ``(associative, commutative, canonical_op)`` inferred via ``analyze_combiner_ir``."""
   laws = classify_fold_laws(fold)
@@ -1220,7 +1229,7 @@ def ssa_fuse_vertical(fn: ssa.Function) -> bool:
           blocked = False
           for j in range(i + 1, len(block)):
             cand = block[j]
-            if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+            if _stmt_is_memory_barrier(cand):
               blocked = True
               break
             c_counts = _count_uses_in_stmt(cand, res_uids)
@@ -1855,7 +1864,7 @@ def _flatten_reduce_map_reduce_in_block(
         blocked = False
         for j in range(i + 1, len(block)):
           cand = block[j]
-          if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+          if _stmt_is_memory_barrier(cand):
             blocked = True
             break
           if _stmt_uses_ssa_uids(cand, {p_res.uid}):
@@ -1949,6 +1958,26 @@ def _expr_has_unsafe_div(e: ir.Expr) -> bool:
 def _make_prim_fold(op: str, elt: ScalarType) -> ir.Fold:
   a, b, r = ir.Var("ha", elt), ir.Var("hb", elt), ir.Var("hr", elt)
   return ir.Fold(r, a, a, b, [], ops.prim(op, (a, b), elt), None, op, None)
+
+
+def _hom_needs_nonempty_guard(f_tmpl: ir.Expr, x_var: ir.Var, elt: ScalarType) -> bool:
+  """True if applying ``f_tmpl`` to a floating-point monoid identity on a
+  0-element reduction could produce ``NaN`` (e.g. ``0.0 * inf``, ``0.0 / 0.0``,
+  ``-inf + inf``)."""
+  if elt.kind != "f":
+    return False
+  for n in walk_ssa_expr(f_tmpl):
+    if isinstance(n, ir.Var):
+      if n.uid != x_var.uid:
+        return True
+    elif isinstance(n, ssa.Val):
+      return True
+    elif isinstance(n, ir.Const):
+      if isinstance(n.value, float) and not math.isfinite(n.value):
+        return True
+    elif isinstance(n, ir.Prim) and n.op in ("div", "mod", "fmod", "pow"):
+      return True
+  return False
 
 
 def _try_hoist_homomorphism_from_reduce(
@@ -2050,6 +2079,7 @@ def _try_hoist_homomorphism_from_reduce(
     in_law = in_laws[0]
 
     # Empty-axis / neutral identity soundness
+    needs_nonempty_guard = False
     if fold.init is None:
       new_init: ir.Expr | None = None
       new_empty = fold.empty
@@ -2057,6 +2087,11 @@ def _try_hoist_homomorphism_from_reduce(
       if not _init_matches_neutral(fold.init, out_id):
         continue
       if not hom.preserves_identity or in_law.identity is None:
+        continue
+      needs_nonempty_guard = _hom_needs_nonempty_guard(f_tmpl, x_var, elt)
+      if needs_nonempty_guard and red.where is not None:
+        # Masked reduction can have 0 active elements even when red.shape > 0;
+        # applying f(e_in) outside the reduction would turn 0.0 into NaN.
         continue
       new_init = ir.Const(in_law.identity[0], elt_in)
       new_empty = None
@@ -2105,6 +2140,10 @@ def _try_hoist_homomorphism_from_reduce(
     post_vm: dict[int, ir.Expr] = dict(rmap)
     post_vm[x_var.uid] = r_inner
     post_expr = subst_ssa_expr(f_tmpl, post_vm, {})
+    if needs_nonempty_guard and fold.init is not None:
+      if not all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape):
+        non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
+        post_expr = ops.select(non_empty, post_expr, fold.init)
     post_const = ssa.Const(r_orig, post_expr, ir_var=fold.result)
     return new_red, post_const
 
@@ -2303,7 +2342,7 @@ def _eliminate_terminal_scans_in_block(
             blocked = False
             for j in range(i + 1, len(block)):
               cand = block[j]
-              if isinstance(cand, (ssa.LegacyStmt, ssa.CallSub)):
+              if _stmt_is_memory_barrier(cand):
                 blocked = True
                 break
               if _stmt_uses_ssa_uids(cand, {scan_val.uid}):
@@ -2357,7 +2396,7 @@ def _eliminate_terminal_scans_in_block(
           if fold_info is not None:
             new_fold, is_par = fold_info
             n_expr = rec.shape[0]
-            blocked = any(isinstance(st, (ssa.LegacyStmt, ssa.CallSub)) for st in block[i + 1 :])
+            blocked = any(_stmt_is_memory_barrier(st) for st in block[i + 1 :])
             if not blocked:
               for r_idx, ret in enumerate(fn.results):
                 if (
