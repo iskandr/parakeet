@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.34
+
+- **Precompute LSE/TF32 in Flash-monoid GPU kernels and enable `approx_math` NVRTC flags (#479, part of #365):**
+  - Precomputed log-sum-exp (`lse`) and TF32 operands in `parakeet/backends/monoidal_gpu.py` and wired `--use_fast_math` / approximate-math NVRTC compilation flags in `parakeet/backends/cuda.py` for Flash-monoid attention kernels.
+- **Refreshed `v1.53.34` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.34` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium TF32 backends dropped ~20% across the board — direct PTX **`5.090 ms`** (down from `6.361 ms`), NVRTC **`5.117 ms`** (down from `6.256 ms`), and `nvcc` **`5.041 ms`** (down from `6.581 ms`); A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.298 ms`** (down from `5.907 ms`, FP32 **`11.396 ms`** down from `12.728 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.058 ms`** (**1.34× faster than `torch.compile FP32`** `2.763 ms` and faster than `JAX jit FP32` `2.161 ms`), A100 `nanoGPT` small `NumPy functional` TF32 **`2.065 ms`** (**1.39× faster than `torch.compile SDPA TF32`** `2.863 ms`), and A100 causal self-attention (`par.*`) **`14.786 ms`** (**1.63× faster than `JAX jit (causal SDPA)`** `24.055 ms`, CPU32 **`552.875 ms`** = **3.88× faster than `JAX jit`** `2,143.088 ms`).
+
 ## 1.53.33
 
 - **O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached `CUcontext` (#508, part of #365):**
