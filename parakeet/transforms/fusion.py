@@ -3748,15 +3748,22 @@ def _rewrite_row_loads_in_stmts(
   return cur, repl_vars, repl_counts
 
 
-def _unroll_unit_reduces(block: list) -> bool:
+def _unroll_unit_reduces(block: list, *, in_nonunit_map: bool = False) -> bool:
   """Unroll trivial single-element ``IndexReduce`` statements (every dim == 1,
-  no ``where``/``pre``/``empty``/``carries``) into plain scalar assignments so
-  keepdims-1 adjoint reductions never block row-pipeline fusion."""
+  no ``where``/``pre``/``empty``/``carries``) nested inside a non-unit
+  ``IndexMap`` into plain scalar assignments so keepdims-1 adjoint reductions
+  never block row-pipeline fusion, without demoting standalone/unit GPU maps
+  to the host."""
   changed = False
   for st in block:
+    child_nonunit = in_nonunit_map or (
+      isinstance(st, IndexMap) and not (st.shape and all(isinstance(d, Const) and d.value <= 1 for d in st.shape))
+    )
     for sub in ir.sub_blocks(st):
-      if _unroll_unit_reduces(sub):
+      if _unroll_unit_reduces(sub, in_nonunit_map=child_nonunit):
         changed = True
+  if not in_nonunit_map:
+    return changed
   out: list = []
   for st in block:
     if (
