@@ -443,7 +443,10 @@ def asarray(el, a, dtype=None, order=None, copy=None):
   compat_defaults={"like": (None,)},
 )
 def ascontiguousarray(el, a, dtype=None):
-  return _array_impl(el, a, dtype=dtype, copy=None, order="C", name="ascontiguousarray", contiguous=True)
+  arr = _array_impl(el, a, dtype=dtype, copy=None, order="C", name="ascontiguousarray", contiguous=True)
+  if isinstance(arr, ArrayVal) and arr.rank >= 1 and not (arr.concrete and arr.contig):
+    arr = el.materialize(arr)
+  return arr
 
 
 @register(np.copy)

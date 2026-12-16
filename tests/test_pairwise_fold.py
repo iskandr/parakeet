@@ -188,15 +188,15 @@ def test_online_lse_neg_inf_guard_associative_and_tiles_sinkhorn_gpu(tmp_path):
     pytest.skip("the CUDA simulator needs a POSIX C++ toolchain")
   script = """
 import numpy as np, parakeet as par
-from examples.diverse_algorithms import sinkhorn_precomp_numpy
+from examples.diverse_algorithms import sinkhorn_log_numpy
 rng = np.random.default_rng(7)
 x = rng.normal(size=(64, 16)).astype(np.float32)
 y = rng.normal(size=(64, 16)).astype(np.float32)
-ref_f, ref_g = sinkhorn_precomp_numpy(x, y, 0.5, 6, _backend="python")
-f, g = sinkhorn_precomp_numpy(x, y, 0.5, 6, _backend="cuda")
+ref_f, ref_g = sinkhorn_log_numpy(x, y, 0.5, 6, _backend="python")
+f, g = sinkhorn_log_numpy(x, y, 0.5, 6, _backend="cuda")
 np.testing.assert_allclose(np.asarray(par.to_host(f)), ref_f, rtol=1e-4, atol=1e-4)
 np.testing.assert_allclose(np.asarray(par.to_host(g)), ref_g, rtol=1e-4, atol=1e-4)
-sp = sinkhorn_precomp_numpy.specializations[-1]
+sp = sinkhorn_log_numpy.specializations[-1]
 smem_kernels = [k for k in sp.kernels if "__shared__" in k[k.find('extern "C"'):]]
 assert len(smem_kernels) >= 2, f"expected >=2 shared-memory tiled kernels, got {len(smem_kernels)}"
 """

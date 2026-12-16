@@ -5235,7 +5235,16 @@ def lower_block(
     elif isinstance(s, ParLoop):
       s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx, in_seq_loop=False)
     elif isinstance(s, (ForRange, While)):
-      s.body[:] = lower_block(s.body, defs, s.scope, target, tiling=tiling, blas_ctx=blas_ctx, in_seq_loop=True)
+      s.body[:] = lower_block(
+        s.body,
+        defs,
+        s.scope,
+        target,
+        scalar_results if isinstance(s, ForRange) else None,
+        tiling=tiling,
+        blas_ctx=blas_ctx,
+        in_seq_loop=True,
+      )
     out.append(s)
   return out
 
@@ -5902,9 +5911,13 @@ def lower(
   fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None, coalesce_parloops: bool = True
 ) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
-  from .scalar_finalization import plan_scalar_results
+  from .scalar_finalization import plan_scalar_results, promote_gpu_loop_scalars
 
-  sinks = plan_scalar_results(fn) if target is not None and target.kind == "cuda" else None
+  if target is not None and target.kind == "cuda":
+    promote_gpu_loop_scalars(fn)
+    sinks = plan_scalar_results(fn)
+  else:
+    sinks = None
   blas_ctx: _BlasCtx | None = None
   if _cpu_blas_enabled(fn, target, blas):
     from .analysis import BufferInfo, IndexFacts
