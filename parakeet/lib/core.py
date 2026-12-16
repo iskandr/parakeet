@@ -189,6 +189,10 @@ def lookup(obj) -> Callable | None:
     uf = prims.BY_NUMPY.get(obj)
     if uf is not None:
       return lambda el, *args, **kwargs: call_ufunc(el, uf, *args, **kwargs)
+  if type(obj).__name__ == "ContractExpression" and type(obj).__module__.startswith("opt_einsum"):
+    from . import einops_lib as _einops
+
+    return _einops._call_external_contract_expression(obj)
   return None
 
 
@@ -321,10 +325,8 @@ def to_python_scalar(el, type: ScalarType, x: Expr) -> Expr:
 def call_ufunc(el, uf: prims.UFunc, *args, dtype=None, out=None, where=None):
   if out is not None or where is not None:
     raise el.error(UnsupportedError, f"the 'out' and 'where' arguments of {uf.name} are not supported")
-  res = el.apply_ufunc(uf, list(args), python=False)
-  if dtype is not None:
-    res = convert(el, el.as_dtype(dtype), res)
-  return res
+  target = el.as_dtype(dtype) if dtype is not None else None
+  return el.apply_ufunc(uf, list(args), python=False, dtype=target)
 
 
 # ---------------------------------------------------------------------------
@@ -1095,7 +1097,7 @@ def _reduce_structured_values(
   threads = bool(associative and assoc_op is not None and el.can_parallel(shape))
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=tuple(zip(index, shape))):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
 
   a_vars = [Var(f"acc{k}", t) for k, t in enumerate(acc_types)]
@@ -1260,7 +1262,7 @@ def reduce_values(
   threads = bool(associative and assoc_op is not None and el.can_parallel(shape))
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=tuple(zip(index, shape))):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
   a, b = Var("acc", acc_type), Var("x", value.type)
   combine_block: list = []
@@ -1428,7 +1430,7 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan"):
   el.upper[index.uid] = n
   body: list = []
   scope = el.new_scope("loop")
-  with el.in_block(body, scope, loop=True, par=threads):
+  with el.in_block(body, scope, loop=True, par=threads, full_axes=((index, n),)):
     value = el.tmp(el.as_scalar(elem(index), "element"), "x")
   a, b = Var("acc", acc_type), Var("x", value.type)
   combine_block: list = []

@@ -1,5 +1,154 @@
 # Changelog
 
+## 1.53.35
+
+- **1-D+ column-reduce planning, contiguous row-chunk 4× unrolling, and PTX approximate `rsqrt` (#476, part of #365):**
+  - Generalized column-reduce planning in `parakeet/transforms/tiling.py` to 1-D+ shapes, enabled 4× unrolled contiguous row-chunk emission in `parakeet/backends/tiled_gpu.py`, and lowered `rsqrt` to PTX `rsqrt.approx.f32` in `parakeet/backends/ptx.py` under approximate math.
+- **Refreshed `v1.53.35` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.35` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.299 ms`** (**faster than `JAX jit TF32`** `5.653 ms` and within 1.3% of `torch.compile SDPA TF32` `5.229 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`18.195 ms`** (down from `19.377 ms` in `v1.53.34`, tying `JAX jit TF32` `18.000 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.162 ms`** (**1.43× faster than `torch.compile FP32`** `3.092 ms` and **1.32× faster than `JAX jit FP32`** `2.860 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`2.203 ms`** (**1.48× faster than `torch.compile SDPA TF32`** `3.251 ms`), and A100 `nanoGPT` medium `nvcc` TF32 **`5.835 ms`** (faster than `JAX jit TF32` `6.240 ms`).
+
+## 1.53.34
+
+- **Precompute LSE/TF32 in Flash-monoid GPU kernels and enable `approx_math` NVRTC flags (#479, part of #365):**
+  - Precomputed log-sum-exp (`lse`) and TF32 operands in `parakeet/backends/monoidal_gpu.py` and wired `--use_fast_math` / approximate-math NVRTC compilation flags in `parakeet/backends/cuda.py` for Flash-monoid attention kernels.
+- **Refreshed `v1.53.34` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.34` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium TF32 backends dropped ~20% across the board — direct PTX **`5.090 ms`** (down from `6.361 ms`), NVRTC **`5.117 ms`** (down from `6.256 ms`), and `nvcc` **`5.041 ms`** (down from `6.581 ms`); A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.298 ms`** (down from `5.907 ms`, FP32 **`11.396 ms`** down from `12.728 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.058 ms`** (**1.34× faster than `torch.compile FP32`** `2.763 ms` and faster than `JAX jit FP32` `2.161 ms`), A100 `nanoGPT` small `NumPy functional` TF32 **`2.065 ms`** (**1.39× faster than `torch.compile SDPA TF32`** `2.863 ms`), and A100 causal self-attention (`par.*`) **`14.786 ms`** (**1.63× faster than `JAX jit (causal SDPA)`** `24.055 ms`, CPU32 **`552.875 ms`** = **3.88× faster than `JAX jit`** `2,143.088 ms`).
+
+## 1.53.33
+
+- **O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached `CUcontext` (#508, part of #365):**
+  - Replaced linear replay conflict scanning in `parakeet/backends/cuda_rt.py` with an O(1) steady-state replay conflict guard, added automatic shared-memory carveout preference for high-SMEM kernels, and cached the active `CUcontext` on the runtime stream.
+- **Refreshed `v1.53.33` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.33` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.076 ms`** (faster than `JAX jit TF32` `2.104 ms`, `torch.compile TF32` `2.517 ms`, and `torch.compile SDPA TF32` `2.580 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.907 ms`**, A100 `nanoGPT` large `NumPy functional` TF32 **`19.012 ms`** (down from `20.516 ms` in `v1.53.32`), CPU32 `nanoGPT` small `par.nn.Module` **`29.929 ms`** (**2.53× faster than `torch.compile`** `75.787 ms` and faster than `JAX jit` `33.022 ms`), and CPU32 `1-NN` (`par.*`) **`365.425 ms`** (**4.45× faster than Numba** `1,626.477 ms`, **3.54× faster than Faiss** `1,294.147 ms`, and **1.88× faster than `JAX jit` blocked GEMM** `686.371 ms`).
+
+## 1.53.32
+
+- **Deferred GPU scalar postlude and early pending graph submit (#499, part of #365):**
+  - Split GPU scalar output readbacks into a deferred postlude in `parakeet/api.py`, `parakeet/backends/c.py`, `parakeet/backends/cuda_rt.py`, and `parakeet/backends/runtime_c.py` so pending CUDA Graphs submit immediately before host scalar synchronization and array outputs decode without stalling the GPU stream.
+- **Refreshed `v1.53.32` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.32` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.351 ms`** (**1.64× faster than `torch.compile SDPA TF32`** `3.858 ms` and faster than `JAX jit TF32` `2.495 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.814 ms`** (faster than `JAX jit TF32` `7.061 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`20.516 ms`**, CPU32 `nanoGPT` small `NumPy functional` **`20.151 ms`** (**2.24× faster than `torch.compile`** `45.080 ms`), and CPU32 `nanoGPT` large `NumPy functional` **`663.392 ms`** (tying `JAX jit` `661.660 ms` and faster than PyTorch eager `723.322 ms`).
+
+## 1.53.31
+
+- **Eliminate host allocations for GPU-resident outputs via lazy `DeviceArray` (#480, part of #365):**
+  - Added zero-host-alloc `PARAKEET_DEV_ONLY` output headers and lazy `DeviceArray` promotion in `parakeet/api.py`, `parakeet/backends/device.py`, `parakeet/backends/cuda.py`, `parakeet/backends/cuda_rt.py`, `parakeet/backends/c.py`, and `parakeet/backends/runtime_c.py` so GPU-resident outputs avoid host `malloc`/`free` overhead and stay on device across iterative steps.
+- **Refreshed `v1.53.31` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.31` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.272 ms`** (**1.66× faster than `torch.compile SDPA TF32`** `3.766 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`5.859 ms`** (**1.18× faster than `JAX jit TF32`** `6.900 ms` and faster than `torch.compile SDPA TF32` `6.273 ms`; `5.827 ms` NVRTC), A100 `nanoGPT` large `NumPy functional` TF32 **`19.173 ms`** (down from `23.617 ms` in `v1.53.30`), A100 `K-Means` Lloyd step **`1.250 ms`** (down from `1.569 ms`, 20% faster), and CPU32 `1-NN` (`par.*`) **`337.2 ms`** (**4.61× faster than Numba** `1,554.8 ms`).
+
+## 1.53.30
+
+- **SMEM-privatized column-tiled row-indexed 2D atomic scatter on CUDA (#501, part of #365):**
+  - Added SMEM-privatized column-tiled lowering for row-indexed 2D `IndexScatter` in `parakeet/backends/monoid_reduce_gpu.py`, `parakeet/backends/cuda.py`, and `parakeet/backends/ptx.py`, reducing global atomic contention across high-collision embedding and histogram scatter-adds.
+- **Refreshed `v1.53.30` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.30` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.154 ms`** (**1.22× faster than `torch.compile SDPA TF32`** `2.629 ms`), A100 `nanoGPT` medium TF32 direct PTX **`6.167 ms`**, CPU32 `nanoGPT` small `NumPy functional` **`17.919 ms`** (**1.85× faster than `torch.compile`** `33.146 ms` and **1.09× faster than `JAX jit`** `19.617 ms`), CPU32 `nanoGPT` medium `par.nn.Module` **`171.259 ms`** (matching `JAX jit` `171.108 ms`), and CPU32 `nanoGPT` large `par.nn.Module` **`701.872 ms`**.
+
+## 1.53.29
+
+- **Elide dead zero-initialization on totally overwritten `Alloc` buffers (#495, part of #365):**
+  - Added a general dead-zero-init elision pass in `parakeet/transforms/simplify.py` (wired into `parakeet/transforms/pipeline.py` and `parakeet/transforms/monoid_bwd.py`) that proves when a local `Alloc(..., zero=True)` buffer is completely overwritten before any read and converts it to `zero=False`, eliminating redundant `cuMemsetD8Async` / CPU `memset` passes on both GPU and CPU workloads.
+- **Refreshed `v1.53.29` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.29` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.261 ms`** (faster than `JAX jit TF32` `2.310 ms`, `torch.compile TF32` `2.447 ms`, and `torch.compile SDPA TF32` `2.533 ms`), A100 `nanoGPT` large `par.nn.Module` TF32 **`20.058 ms`** (down from `22.597 ms` in `v1.53.28`), CPU32 `nanoGPT` small `par.nn.Module` **`31.335 ms`** (**1.93× faster than `torch.compile`** `60.614 ms` and faster than `JAX jit` `32.475 ms`), and CPU32 `1-NN` (`par.*`) **`365.4 ms`** (**4.95× faster than Faiss** `1,809.8 ms`, **4.64× faster than Numba** `1,695.8 ms`, and **2.15× faster than `JAX jit` blocked GEMM** `783.9 ms`).
+
+## 1.53.28
+
+- **Sibling NumPy soundness fixes: `np.array` copy/`ndmin`/`order`, `astype(..., copy=False)`, Fortran `order="F"`, read-only `diag`/`diagonal`, `var`/`std` integer `dtype=`, and `sort`/`argsort` argument validation (#561):**
+  - Split `np.array` (`copy=True` default, honoring `copy=False`/`None`, `ndmin=`, and `order=`) from `np.asarray` / `np.asanyarray` / `np.ascontiguousarray` in `parakeet/lib/numpy_lib.py` so `np.array(x)` never silently mutates `x`.
+  - Honored `copy=False` in `ndarray.astype` for matching dtypes (both real and complex arrays).
+  - Implemented exact Fortran `order="F"` for `np.reshape` / `ndarray.reshape`, `np.ravel` / `ndarray.ravel`, and `ndarray.flatten` via transpose identities, and added `order=` validation for `zeros`, `ones`, `empty`, `full`, and `copy`.
+  - Marked 2D-to-1D `np.diag(M)` / `np.diagonal(M)` / `M.diagonal()` views `readonly = True`, blocking in-JIT mutation and exposing `flags.writeable = False` on returned views.
+  - Fixed integer `dtype=` accumulation/truncation in `np.var` / `np.std` (rejecting array-returning `std(..., dtype=<int>)` under NumPy's `same_kind` `sqrt` rule) and added `kind=`/`stable=` validation in `np.sort` / `np.argsort`.
+- **Refreshed `v1.53.28` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.28` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.308 ms`** (**1.35× faster than `torch.compile SDPA TF32`** `3.124 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.184 ms`** (`6.166 ms` nvcc), A100 `nanoGPT` large `NumPy functional` TF32 **`20.155 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`30.675 ms`** (**1.90× faster than `torch.compile`** `58.289 ms`), and CPU32 `1-NN` (`par.*`) **`349.6 ms`** (**4.56× faster than Numba** `1,595.6 ms`, **2.33× faster than Faiss** `813.6 ms`, and **1.99× faster than `JAX jit` blocked GEMM** `694.7 ms`).
+
+## 1.53.27
+
+- **IEEE-754 soundness for empty/masked homomorphism hoisting & 5-pillar compiler audit (#560):**
+  - Guarded floating-point homomorphism hoisting out of reductions in both `parakeet/ssa/passes.py` (`_try_hoist_homomorphism_from_reduce`) and `parakeet/transforms/algebraic_rewrites.py` (`_rewrite_reduce_homomorphism`) with an empty-domain `select(iprod(shape) > 0, post_expr, init)` outside the loop, and blocked unsafe hoisting out of masked reductions so empty or all-false masked reductions (`np.sum(empty * np.inf)`, `np.sum((x * np.inf)[x > 0])`, `np.max(empty + np.inf, initial=-np.inf)`) return the neutral identity instead of `NaN`.
+  - Added `tests/test_audit_compiler_soundness.py` covering algebraic rewrites, loop lifting with overlapping/aliased dependencies, reverse & forward AD vs finite differences, CPU vs CUDA-simulator differential execution, and specialization cache invariants.
+- **Refreshed `v1.53.27` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.27` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `NumPy functional` TF32 **`2.066 ms`** (**1.54× faster than `torch.compile SDPA TF32`** `3.174 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.132 ms`** (`6.128 ms` PTX), CPU32 `nanoGPT` small `NumPy functional` **`32.090 ms`** (**1.68× faster than `torch.compile`** `54.012 ms`), and CPU32 `1-NN` (`par.*`) **`377.1 ms`** (**4.48× faster than Numba** `1,690.3 ms`, **3.09× faster than Faiss** `1,167.0 ms`, and **1.93× faster than `JAX jit` blocked GEMM** `726.3 ms`).
+
+## 1.53.26
+
+- **Indexing and dimension soundness fixes (#559, fixes #539, #540, #541, #548, #549):**
+  - Preserved `None` (`np.newaxis`) axes alongside full-array boolean masks (`#539`).
+  - Handled zero-width `...` ellipsis separators between advanced indices (moving broadcast advanced dimensions to the front) and preserved writable 0-d views for `x[1, ...]` (`#540`).
+  - Replaced int64 slice length subtraction with overflow-free `(dist - 1) // mag + 1` arithmetic (`#541`).
+  - Validated `axis` bounds for 1-D `np.cumsum` and `np.cumprod` (`#548`), and permitted 0-length boolean masks along any axis size matching NumPy (`#549`).
+- **Refreshed `v1.53.26` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.26` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.300 ms`** (**1.66× faster than `torch.compile SDPA TF32`** `3.812 ms` and faster than `JAX jit TF32` `2.582 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`6.567 ms`** (faster than `JAX jit TF32` `7.241 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`35.401 ms`** (**1.53× faster than `torch.compile`** `54.035 ms`), and CPU32 `1-NN` (`par.*`) **`353.5 ms`** (**4.38× faster than Numba** `1,547.0 ms`, **1.85× faster than `JAX jit` blocked GEMM** `655.6 ms`, and **1.57× faster than Faiss** `556.7 ms`).
+
+## 1.53.25
+
+- **Numerical semantics, dtype promotion, and unsupported `out=` validation (#558, fixes #542, #543, #544, #545, #546, #547):**
+  - Honored explicit ufunc `dtype=` calculation loops and NumPy `same_kind` casting rules in `parakeet/frontend/elab.py` so e.g. `np.multiply(int8_a, int8_b, dtype=np.int64)` promotes inputs before multiplying (`#542`).
+  - Promoted dynamic negative Python integer exponents to `float64` and raised `ValueError` for negative exponents in strong signed integer arrays (`#543`).
+  - Guarded `np.isclose` / `np.allclose` relative-tolerance comparisons with `isfinite(b)` so opposite infinities never compare close (`#544`).
+  - Added exact 64-bit round-half-to-even integer `np.round` for `decimals < 0` with proper copy semantics (`#545`).
+  - Honored integer `dtype=` in `np.mean` (`#546`) and rejected unsupported `out=` across all 17 NumPy reductions/scans/clip/round (also fixing 3 internal positional `amin`/`amax` calls in `wavefront_lib.py` and `spatial_lib.py`, `#547`).
+- **Refreshed `v1.53.25` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.25` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.080 ms`** (**1.95× faster than `torch.compile SDPA TF32`** `4.065 ms` and **1.24× faster than `JAX jit TF32`** `2.569 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`7.231 ms`** (faster than `JAX jit TF32` `7.357 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`20.381 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`35.597 ms`** (**1.65× faster than `torch.compile`** `58.674 ms` and faster than `JAX jit` `37.888 ms`), and CPU32 `1-NN` (`par.*`) **`362.3 ms`** (**4.70× faster than Numba** `1,703.5 ms`, **2.43× faster than `JAX jit` blocked GEMM** `881.8 ms`, and **1.92× faster than Faiss** `694.9 ms`).
+
+## 1.53.24
+
+- **Fusion soundness: mutation ordering, delayed view aliasing, complex in-place atomicity, and deferred gather bounds checks (#555, fixes #529, #530, #531, #532):**
+  - Preserved mutation ordering after delayed uses in `parakeet/frontend/elab.py` and `parakeet/frontend/arrays.py`, and fixed SSA vertical/nested-reduce/scan fusion passes in `parakeet/ssa/passes.py` to treat `ssa.BridgeToBuf` as a memory barrier so reads never sink past in-place writes (`#529`).
+  - Tracked delayed view ancestry (`delayed_view_parent`) across `remap` and view-compatible `reshape` plus multi-return shared-memory alias checks so writes through computed views update their base array while read-only view chains stay fully fused (`#530`).
+  - Added atomic `store_complex_array` and `setitem_complex` lowering so in-place complex updates (`z *= 1j`, etc.) evaluate both real and imaginary components before writing in a single fused loop when disjoint (`#531`).
+  - Added deferred `_GatherCheck` bounds validation with zero extra loops for full-domain gathers, `nonzero1d`, and O(1) permutation checks for `argsort`, while flushing checks on partial/unused reads, early returns, and index mutations (`#532`).
+- **Refreshed `v1.53.24` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.24` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`1.964 ms`** (**1.64× faster than `torch.compile SDPA TF32`** `3.221 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.039 ms`**, A100 `nanoGPT` large `par.nn.Module` TF32 **`21.624 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`27.823 ms`** (**1.22× faster than `torch.compile`** `33.980 ms` and **1.13× faster than `JAX jit`** `31.409 ms`), and CPU32 `1-NN` (`par.*`) **`383.6 ms`** (**6.24× faster than Faiss** `2,392.7 ms`, **4.46× faster than Numba** `1,710.7 ms`, and **2.29× faster than `JAX jit` blocked GEMM** `877.4 ms`).
+
+## 1.53.23
+
+- **Array ownership, in-place casts/rank, lazy `assert` messages, `ravel` copy, and read-only `broadcast_to` (#557, fixes #533, #534, #535, #536, #537, #538):**
+  - Materialized computed outputs in `parakeet/frontend/elab.py` and `parakeet/frontend/arrays.py` so returned arrays never share mutable buffers with input arrays when aliasing is unsafe (`#533`).
+  - Enforced NumPy same-kind casting and rank-matching rules on in-place augmented assignments (`+=`, `*=`, etc.) (`#534`, `#535`).
+  - Evaluated `assert cond, msg` message expressions lazily only when `cond` fails (`#536`).
+  - Returned a C-contiguous copy from `np.ravel` / `ndarray.ravel` on non-contiguous strided views instead of an aliased strided view (`#537`).
+  - Marked `np.broadcast_to` views `readonly = True`, rejecting in-JIT writes and exposing `flags.writeable = False` on returned NumPy views (`#538`).
+- **Refreshed `v1.53.23` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.23` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.174 ms`** (**1.24× faster than `torch.compile SDPA TF32`** `2.689 ms`), A100 `nanoGPT` medium TF32 **`5.940 ms`** (`5.674 ms` nvcc), A100 `nanoGPT` large `NumPy functional` TF32 **`20.217 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`29.925 ms`** (**2.27× faster than `torch.compile`** `67.923 ms` and faster than `JAX jit` `31.914 ms`), and CPU32 `1-NN` (`par.*`) **`337.4 ms`** (**4.61× faster than Numba** `1,554.5 ms`, **3.26× faster than Faiss** `1,098.3 ms`, and **2.03× faster than `JAX jit` blocked GEMM** `686.4 ms`).
+
+## 1.53.22
+
+- **General parallel filtered/masked reductions on CPU and GPU (#517):**
+  - Generalized guarded `IndexReduce` (`where=...`) lowering in `parakeet/transforms/lowering.py`, `parakeet/transforms/schedule.py`, and `parakeet/backends/ptx.py` so arbitrary associative/commutative user-defined payloads (both seeded and unseeded, single- and multi-field) execute in parallel across CPU cores and GPU thread blocks via per-chunk/per-thread `valid` tracking rather than falling back to sequential execution.
+- **Refreshed `v1.53.22` release benchmarks & documentation audit:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.22` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, `docs/operators.md`, and `docs/supported.md` (with full docs version/link audit and `mkdocs build --strict` clean).
+  - Highlights: A100 `dictionary_columns` (1M rows, static dictionary) **`0.092 ms`** (**2.26× faster than `JAX jit`** `0.208 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`1.954 ms`** (**1.69× faster than `torch.compile SDPA TF32`** `3.302 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`19.974 ms`**, CPU32 `nanoGPT` small `par.nn.Module` **`30.520 ms`** (**1.83× faster than `torch.compile`** `55.890 ms`), and CPU32 `1-NN` (`par.*`) **`350.0 ms`** (**4.65× faster than Numba** `1,627.3 ms` and **3.73× faster than Faiss** `1,305.5 ms`).
+
+## 1.53.21
+
+- **Exclude adaptive CUDA Graph probe steps from `nanoGPT` steady-state benchmark samples (#471, fixes #390):**
+  - Updated `benchmarks/nanogpt_bench.py` warmup so adaptive CUDA Graph probe steps run before timed steady-state sampling begins, ensuring clean steady-state latency medians and IQRs.
+- **Refreshed `v1.53.21` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.21` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.87 ms`** (**1.78× faster than `torch.compile SDPA TF32`** `5.11 ms`), A100 `nanoGPT` medium `NumPy functional` TF32 **`7.46 ms`** (**1.44× faster than `torch.compile SDPA TF32`** `10.73 ms`, faster than `torch.compile TF32` `7.64 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`32.66 ms`** (**1.75× faster than `torch.compile`** `57.14 ms`, faster than PyTorch eager `32.74 ms`), and CPU32 `1-NN` (`par.*`) **`360.3 ms`** (**4.46× faster than Numba** `1,608.0 ms`, **3.92× faster than Faiss** `1,413.4 ms`, and **2.25× faster than JAX jit blocked GEMM** `810.7 ms`).
+
+## 1.53.20
+
+- **PyTorch `squeeze`/`view`/`flatten`, `einops`, and `opt_einsum` compatibility fixes (#474, fixes #418, #421, #422, #423):**
+  - Fixed PyTorch `squeeze`/`view`/`flatten` shape validation and inference edge cases (`parakeet/torch.py`, `parakeet/frontend/arrays.py`, `#418`).
+  - Added full `einops` grouped ellipsis, `parse_shape`, `pack`, and `unpack` support (`parakeet/lib/einops_lib.py`, `#421`, `#422`).
+  - Added `opt_einsum` `contract_path` and `contract_expression` compatibility (`#423`).
+- **Refreshed `v1.53.20` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.20` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium `par.nn.Module` TF32 **`6.70 ms`** (**1.34× faster than `JAX jit TF32`** `8.94 ms` and **1.23× faster than `torch.compile SDPA TF32`** `8.26 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`2.94 ms`** (**1.70× faster than `torch.compile SDPA TF32`** `5.00 ms`), CPU32 `nanoGPT` small `par.nn.Module` **`30.81 ms`** (**1.92× faster than `torch.compile`** `59.00 ms`), and CPU32 `1-NN` (`par.*`) **`348.2 ms`** (**4.44× faster than Numba** `1,546.7 ms` and **2.64× faster than Faiss** `917.9 ms`).
+
 ## 1.53.19
 
 - **pandas, xarray, and nested RaggedArray compatibility fixes (#473, fixes #404, #405, #406, #407):**
