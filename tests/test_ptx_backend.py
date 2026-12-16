@@ -853,7 +853,9 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
     bundled = bundle_ptx_module(bodies, arch="sm_80")
     verify_ptx(bundled)
 
-    # With tensor_cores=False (default), SIMT SharedTilePlan GEMMs also emit direct PTX (>90% coverage)
+    # With tensor_cores=False (default), SIMT SharedTilePlan GEMMs also emit direct PTX.
+    # Custom-launch NVRTC-only kernels (monoidal_tile FlashAttention and SMEM row-scatter)
+    # carry custom geometry in plan.extra["tiled"] and intentionally stay on NVRTC.
     CudaDevice._instance = None
     plans_simt = _cuda_plans(compiled_vg, model, tok, tgt, cas, tensor_cores=False)
     unique_simt = {}
@@ -864,7 +866,7 @@ def test_ptx_nanogpt_coverage_and_bundled_module(monkeypatch):
       body = emit_ptx_entry_body(p, entry_name=f"parakeet_simt_{idx}")
       if body is not None:
         simt_bodies.append(body)
-    assert len(simt_bodies) >= 0.90 * len(unique_simt), (len(simt_bodies), len(unique_simt))
+    assert len(simt_bodies) >= 0.85 * len(unique_simt), (len(simt_bodies), len(unique_simt))
     bundled_simt = bundle_ptx_module(simt_bodies, arch="sm_80")
     verify_ptx(bundled_simt)
     assert ".shared .align 16 .b8 parakeet_smem[" in bundled_simt
