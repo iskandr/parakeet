@@ -110,8 +110,9 @@ def test_ptx_vec4_flat_and_chunk_and_col_reduce_fast_unravel():
           assert ptx is not None
           verify_ptx(ptx)
           assert "ld.global.nc.f32" in ptx
-          # Hoisted fast unsigned divmod (L_udm_* / bfind.u32 / shr.u64) replaces raw rem.s64 in unravel
-          assert "L_udm_" in ptx or "shr.u64" in ptx or "bfind.u32" in ptx
+          # Vectorized linearized v4.f32 loads or hoisted fast unsigned divmod replace raw rem.s64 in unravel
+          assert "rem.s64" not in ptx
+          assert "ld.global.nc.v4.f32" in ptx or "L_udm_" in ptx or "shr.u64" in ptx or "bfind.u32" in ptx
       assert saw_col
       np.testing.assert_allclose(np.asarray(_col_sum_3d(x3)), np.sum(x3, axis=(0, 1)), rtol=1e-4, atol=1e-4)
   finally:
