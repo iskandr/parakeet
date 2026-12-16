@@ -349,6 +349,7 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define PARAKEET_LAUNCH_BOUNDS(t, b)
 struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
+struct uint4 { unsigned int x, y, z, w; };
 static inline float2 make_float2(float x, float y) { return {x, y}; }
 static inline float parakeet_exp2_approx_f32(float x) { return std::exp2(x); }
 struct parakeet_dim3 { unsigned int x, y, z; };
