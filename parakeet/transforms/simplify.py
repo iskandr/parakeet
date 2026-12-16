@@ -394,4 +394,250 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
       break
 
 
-__all__ = ["buffer_liveness", "dead_code", "drop_buffers", "has_effects", "pure_writes_only", "read_vars", "sweep"]
+def _row_major_expr(indices: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
+  from ..syntax.ops import ZERO, iadd, imul
+
+  if not indices:
+    return ZERO
+  acc: Expr = indices[0]
+  for iv, dim in zip(indices[1:], shape[1:]):
+    acc = iadd(imul(acc, dim), iv)
+  return acc
+
+
+def _buf_read_in_stmt(st: ir.Stmt, buf_uid: int) -> bool:
+  """True iff ``buf_uid`` is read, aliased, refcounted, passed to a call, or atomically updated in ``st``."""
+  for sub in ir.walk_stmts([st]):
+    if isinstance(sub, ir.Store):
+      if sub.buf.uid == buf_uid and (sub.atomic is not None or sub.atomic_fold is not None):
+        return True
+      for e in (sub.index, sub.value):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var) and x.uid == buf_uid:
+            return True
+    elif isinstance(sub, ir.IndexScatter):
+      for u in sub.updates:
+        if u.buf.uid == buf_uid:
+          return True
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var) and x.uid == buf_uid:
+            return True
+    elif isinstance(sub, (ir.Incref, ir.Release, ir.CallSub)):
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var) and x.uid == buf_uid:
+            return True
+    elif isinstance(sub, ir.IndexTile):
+      for stg in sub.stages:
+        if stg.buf.uid == buf_uid:
+          return True
+        for e in (stg.value, *stg.shape):
+          for x in ir.walk_expr(e):
+            if isinstance(x, Var) and x.uid == buf_uid:
+              return True
+      if sub.monoidal_tile is not None:
+        mp = sub.monoidal_tile
+        for stg in mp.stages.values():
+          if stg.buf.uid == buf_uid:
+            return True
+          for e in (stg.value, *stg.shape):
+            for x in ir.walk_expr(e):
+              if isinstance(x, Var) and x.uid == buf_uid:
+                return True
+        if mp.mask_buf is not None and mp.mask_buf.uid == buf_uid:
+          return True
+        for ex in mp.aux_exprs.values():
+          for x in ir.walk_expr(ex):
+            if isinstance(x, Var) and x.uid == buf_uid:
+              return True
+    else:
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var) and x.uid == buf_uid:
+            return True
+  return False
+
+
+def _stmt_mentions_buf(st: ir.Stmt, buf_uid: int) -> bool:
+  for sub in ir.walk_stmts([st]):
+    if isinstance(sub, ir.Store) and sub.buf.uid == buf_uid:
+      return True
+    if isinstance(sub, ir.Alloc) and sub.var.uid == buf_uid:
+      return True
+    if isinstance(sub, ir.Release) and sub.var.uid == buf_uid:
+      return True
+    if isinstance(sub, ir.IndexScatter) and any(u.buf.uid == buf_uid for u in sub.updates):
+      return True
+    if isinstance(sub, ir.IndexTile) and sub.monoidal_tile is not None:
+      if any(v.uid == buf_uid for v in sub.monoidal_tile.out_bufs.values()):
+        return True
+    for e in ir.stmt_exprs(sub):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and x.uid == buf_uid:
+          return True
+  return False
+
+
+def _is_total_overwrite_map(m: IndexMap, buf_uid: int, count: Expr, facts) -> bool:
+  """True iff ``m`` unconditionally writes every element ``0..count-1`` of ``buf_uid`` without reading it."""
+  from ..syntax.ops import iprod
+
+  if (
+    m.ordered
+    or not m.shape
+    or (m.column_reduce is not None and m.column_reduce.partitions > 1)
+    or _buf_read_in_stmt(m, buf_uid)
+  ):
+    return False
+  if not facts.same_expr(iprod(m.shape), count):
+    return False
+  loc = facts.fork()
+  loc.activate_nonempty(m.shape)
+  expected_idx = _row_major_expr(m.index, m.shape)
+  for t in m.body:
+    if isinstance(t, (ir.Comment, ir.ReleaseScope)):
+      continue
+    if isinstance(t, ir.Assign):
+      loc.record_stmt(t)
+      continue
+    if isinstance(t, ir.IndexReduce):
+      continue
+    if isinstance(t, ir.Store):
+      if t.buf.uid == buf_uid and t.atomic is None and t.atomic_fold is None and loc.same_expr(t.index, expected_idx):
+        return True
+      continue
+    # Any Check, If, loop, or other control flow may skip or abort before storing
+    return False
+  return False
+
+
+def _is_total_overwrite_tile(t: ir.IndexTile, buf_uid: int, count: Expr, facts) -> bool:
+  """True iff ``IndexTile`` ``t`` unconditionally overwrites ``0..count-1`` of ``buf_uid`` without reading it."""
+  from ..syntax.ops import iadd, iprod
+
+  if t.level != "cache" or not t.shape or _buf_read_in_stmt(t, buf_uid):
+    return False
+  if t.monoidal_tile is not None:
+    mp = t.monoidal_tile
+    matched_keys = [k for k, bv in mp.out_bufs.items() if bv.uid == buf_uid]
+    if len(matched_keys) != 1:
+      return False
+    k = matched_keys[0]
+    acc_flag = mp.aux_exprs.get(f"{k}_out_accum")
+    if acc_flag is not None and not (isinstance(acc_flag, ir.Const) and acc_flag.value == 0):
+      return False
+    # Check total element count matches allocation size for standard monoidal outputs
+    if k in ("out", "o") and mp.d_dim is not None:
+      exp_cnt = iprod((*mp.batch_shape, mp.m_dim, mp.d_dim))
+    elif k in ("out", "lse", "m", "l", "argmax", "argmin"):
+      exp_cnt = iprod((*mp.batch_shape, mp.m_dim))
+    elif k in ("dk", "dv") and mp.d_dim is not None:
+      # Note: ``dq`` in flash_monoid_bwd accumulates across KV tiles via atomicAdd
+      # even when ``dq_out_accum == 0``, so its zero-initialization must be preserved.
+      exp_cnt = iprod((*mp.batch_shape, mp.n_dim, mp.d_dim))
+    else:
+      return False
+    return facts.same_expr(exp_cnt, count)
+
+  # Standard nested cache -> register -> IndexMap contraction tile
+  if not facts.same_expr(iprod(t.shape), count):
+    return False
+  regs = [s for s in t.body if isinstance(s, ir.IndexTile) and s.level == "register"]
+  if len(regs) != 1:
+    return False
+  reg = regs[0]
+  maps = [s for s in reg.body if isinstance(s, IndexMap)]
+  if len(maps) != 1:
+    return False
+  em = maps[0]
+  if len(em.index) != len(t.shape):
+    return False
+  full_coords = tuple(iadd(iadd(co, ro), u) for co, ro, u in zip(t.origin, reg.origin, em.index))
+  expected_idx = _row_major_expr(full_coords, t.shape)
+  loc = facts.fork()
+  loc.activate_nonempty(t.shape)
+  for sub in em.body:
+    if isinstance(sub, (ir.Comment, ir.ReleaseScope, ir.IndexReduce)):
+      continue
+    if isinstance(sub, ir.Assign):
+      loc.record_stmt(sub)
+      continue
+    if isinstance(sub, ir.Store):
+      if (
+        sub.buf.uid == buf_uid
+        and sub.atomic is None
+        and sub.atomic_fold is None
+        and loc.same_expr(sub.index, expected_idx)
+      ):
+        return True
+      continue
+    return False
+  return False
+
+
+def _elide_dead_zero_in_block(block: list[ir.Stmt], facts) -> int:
+  from ..syntax.ops import ONE, ZERO
+
+  loc = facts.fork()
+  elided = 0
+  for i, s in enumerate(block):
+    loc.record_stmt(s)
+    for b in ir.sub_blocks(s):
+      elided += _elide_dead_zero_in_block(b, loc)
+    if not (isinstance(s, ir.Alloc) and s.zero):
+      continue
+    buf_uid = s.var.uid
+    count = s.count
+    scan_facts = loc.fork()
+    for nxt in block[i + 1 :]:
+      if not _stmt_mentions_buf(nxt, buf_uid):
+        scan_facts.record_stmt(nxt)
+        continue
+      # First statement referencing buf_uid: elide zero-init iff guaranteed total non-reading overwrite!
+      if isinstance(nxt, IndexMap) and _is_total_overwrite_map(nxt, buf_uid, count, scan_facts):
+        s.zero = False
+        elided += 1
+      elif isinstance(nxt, ir.IndexTile) and _is_total_overwrite_tile(nxt, buf_uid, count, scan_facts):
+        s.zero = False
+        elided += 1
+      elif (
+        isinstance(nxt, ir.Store)
+        and nxt.buf.uid == buf_uid
+        and nxt.atomic is None
+        and nxt.atomic_fold is None
+        and scan_facts.same_expr(count, ONE)
+        and scan_facts.same_expr(nxt.index, ZERO)
+        and not _buf_read_in_stmt(nxt, buf_uid)
+      ):
+        s.zero = False
+        elided += 1
+      break
+  return elided
+
+
+def elide_dead_zero_allocs(fn: ir.Function) -> int:
+  """Set ``Alloc.zero = False`` whenever a freshly zero-allocated buffer is guaranteed to be
+  totally overwritten on every element ``[0, count)`` before any read, alias, or atomic update.
+
+  Eliminates redundant ``calloc`` / ``cudaMemsetAsync`` traffic across ``fn`` and all outlined
+  subfunctions (e.g. AD gradient outputs overwritten by promoted bijective maps, GEMMs, or
+  non-accumulating FlashAttention backward tiles)."""
+  from .analysis import IndexFacts
+
+  total = _elide_dead_zero_in_block(fn.body, IndexFacts.from_function(fn))
+  for sf in getattr(fn, "subfunctions", ()) or ():
+    total += _elide_dead_zero_in_block(sf.body, IndexFacts.from_function(sf))
+  return total
+
+
+__all__ = [
+  "buffer_liveness",
+  "dead_code",
+  "drop_buffers",
+  "elide_dead_zero_allocs",
+  "has_effects",
+  "pure_writes_only",
+  "read_vars",
+  "sweep",
+]

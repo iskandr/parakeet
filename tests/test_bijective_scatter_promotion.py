@@ -105,7 +105,12 @@ def test_promote_bijective_scatter_level2_coalesced_nd_map():
     for x in ir.walk_expr(e)
   )
   stores = [st for st in promoted.body if isinstance(st, ir.Store)]
-  assert len(stores) == 1 and stores[0].atomic is None and isinstance(stores[0].value, ir.Load)
+  assert len(stores) == 1 and stores[0].atomic is None
+  # Fresh zero-alloc sole writer: must never load from dst
+  dst_uid = stores[0].buf.uid
+  assert not any(
+    isinstance(x, ir.Load) and x.buf.uid == dst_uid for e in ir.stmt_exprs(stores[0]) for x in ir.walk_expr(e)
+  )
   fn.body[fn.body.index(scatter)] = promoted
   verify(fn, "after level 2 scatter promotion")
 
@@ -174,6 +179,24 @@ def test_non_injective_histogram_scatter_is_not_promoted():
   binfo = BufferInfo.analyze(fn)
   zero_allocs = {dst.uid}
   assert promote_bijective_scatter(scatter, facts, binfo, zero_allocs) is None
+
+
+def test_promote_bijective_scatter_custom_fold_capturing_loop_index_verifies():
+  """Regression test for #483: custom fold capturing outer scatter loop index verifies cleanly
+  on both matching_dest_size=True (declines Level 2, uses Level 1) and False."""
+  for matching in (True, False):
+    fn, scatter = _make_transpose_scatter_fn(matching_dest_size=matching, extra_store=True)
+    u = scatter.updates[0]
+    u.op = "fold"
+    ty = u.value.type
+    a, b = ir.Var("a", ty), ir.Var("b", ty)
+    v = ops.prim("add", (b, ir.Cast(scatter.index[1], ty)), ty)
+    u.fold = ir.Fold(ir.Var("res", ty), u.value, a, b, [], ops.prim("add", (a, v), ty), ir.Const(0.0, ty))
+    verify(fn, f"before custom fold capture match={matching}")
+    promoted = promote_bijective_scatter(scatter, IndexFacts.from_function(fn), BufferInfo.analyze(fn), set())
+    assert isinstance(promoted, ir.IndexMap)
+    fn.body[fn.body.index(scatter)] = promoted
+    verify(fn, f"after custom fold capture match={matching}")
 
 
 def test_mini_nanogpt_parity_and_no_do_atomic_scatter(monkeypatch):

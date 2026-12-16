@@ -60,6 +60,40 @@ class LiveRoots:
     self.hint_key = hint_key
 
 
+class _GatherCheck:
+  """Deferred bounds check for a fused integer-array gather.
+
+  If the gather is consumed unconditionally over its full index domain (e.g.
+  ``wte[tokens] + wpe``), the consumer's loop already executes every bounds
+  check and nothing extra is emitted. Otherwise (e.g. ``x[idx][0]``,
+  ``x[idx][:1]``, or ``x[idx].shape``), the check is flushed as a lightweight
+  index-only loop before the block exits or before any index array is mutated.
+  """
+
+  __slots__ = (
+    "ishape",
+    "specs",
+    "roots",
+    "block",
+    "if_depth",
+    "loop_stack_depth",
+    "satisfied",
+    "guard_dims",
+    "satisfied_blocks",
+  )
+
+  def __init__(self, ishape, specs, roots, block, if_depth: int, loop_stack_depth: int):
+    self.ishape = ishape
+    self.specs = specs  # list of (idx_arr, dim, axis)
+    self.roots = roots
+    self.block = block
+    self.if_depth = if_depth
+    self.loop_stack_depth = loop_stack_depth
+    self.satisfied = False
+    self.guard_dims: tuple[Expr, ...] = ()
+    self.satisfied_blocks: set[int] = set()
+
+
 class ArrayMixin:
   # attributes provided by Elaborator
   block: list
@@ -104,7 +138,13 @@ class ArrayMixin:
     )
 
   def record_store(self, arr: ArrayVal) -> None:
+    self._flush_gather_checks_for(arr)
     roots = self.get_roots(arr)
+    for tbl_name in ("_nonzero_upper", "_perm_upper"):
+      tbl = getattr(self, tbl_name, None)
+      if tbl:
+        for uid in [u for u, (_, r) in tbl.items() if self.may_alias(r, roots)]:
+          tbl.pop(uid, None)
     if roots and self.frozen_posting_roots.intersection(roots):
       raise self.error(UnsupportedError, "mutating an aliased defaultdict bucket is unsupported")
     self.stores.append(roots)
@@ -349,10 +389,37 @@ class ArrayMixin:
 
     self.loop_nest(dest.shape, body, parallel=parallel)
 
+  def _delayed_view_root(self, arr: ArrayVal) -> ArrayVal:
+    cur = arr
+    while cur.delayed_view_parent is not None and cur.delayed_view_parent.buf is None:
+      cur = cur.delayed_view_parent
+    return cur
+
+  def _conflict_delayed_view_root(self, root_d: ArrayVal, why: str) -> None:
+    """Force a delayed view root to materialize eagerly on restart.
+
+    If ``root_d`` was created within the currently active AST node (e.g. inside
+    a library helper that also constructs a view before returning), promote its
+    origin directly to ``strict`` so ``root_d`` materializes before the view is
+    built.
+    """
+    if root_d.origin is not None and self.node_stack and root_d.origin is self.node_stack[-1]:
+      key = id(root_d.origin)
+      self.state.keep.append(root_d.origin)
+      self.state.eager.add(key)
+      self.state.strict.add(key)
+      raise Restart(why)
+    self.conflict(root_d, why)
+
   def force_inplace(self, arr: ArrayVal) -> None:
     """Turn a delayed array into a concrete one *in place* (for mutation)."""
     if arr.buf is not None:
       return
+    root_d = self._delayed_view_root(arr)
+    if root_d is not arr:
+      self._conflict_delayed_view_root(root_d, "view of delayed array mutated")
+    if arr.uses > 0 and arr.origin is not None:
+      self.conflict(arr, "mutated after delayed use")
     if self.block is not arr.block:
       self.conflict(arr, "mutated after a branch")
     out = self.materialize(arr)
@@ -363,6 +430,7 @@ class ArrayMixin:
     arr.ssa_val = out.ssa_val
     arr.view_parent = None
     arr.view_spec = None
+    arr.delayed_view_parent = None
 
   # ------------------------------------------------------------------- loops
 
@@ -427,7 +495,7 @@ class ArrayMixin:
     threads = not ordered and self.can_parallel(shape)
     blk: list = []
     scope = self.new_scope("loop")
-    with self.in_block(blk, scope, loop=True, par=threads):
+    with self.in_block(blk, scope, loop=True, par=threads, full_axes=tuple(zip(index, shape))):
       body(index)
       self.emit(ReleaseScope(scope))
     self.emit(IndexMap(shape, index, blk, scope, ordered, threads, self.loc()))
@@ -646,6 +714,7 @@ class ArrayMixin:
       )
       out.view_parent = arr
       out.view_spec = ("remap", tuple(mapping))
+      out.readonly = arr.readonly
       return out
     if not consumed:
       self.check_fresh(arr)
@@ -671,6 +740,14 @@ class ArrayMixin:
     out = self.delayed(arr.elt, shape, fn, roots=arr.roots, cost=arr.cost, origin=arr.origin)
     if out.buf is None:
       out.epoch = arr.epoch
+      out.delayed_view_parent = arr
+      base_strides = arr.logical_strides if arr.logical_strides is not None else self.c_strides(arr.shape)
+      lstrides: list[Expr] = [ZERO] * len(shape)
+      for (j, _start, step), s in zip(mapping, base_strides):
+        if j is not None:
+          lstrides[j] = iadd(lstrides[j], imul(step, s))
+      out.logical_strides = tuple(lstrides)
+      out.readonly = arr.readonly
     return out
 
   def settle(self, arr: ArrayVal) -> ArrayVal:
@@ -721,13 +798,14 @@ class ArrayMixin:
     """1-d C-order view of ``arr`` (copying only if it is strided)."""
     return self.reshape(arr, (self.tmp(iprod(arr.shape), "size"),), checked=True)
 
-  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...]):
+  def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...], src_strides: tuple[Expr, ...] | None = None):
     """Prove that a reshaped block of adjacent axes has an affine address.
 
     Unchanged leading and trailing dimensions may have arbitrary strides.
     Within the block, increasing the last logical index must advance by a
     constant physical stride, including across each old axis boundary.
     """
+    strides_in = arr.strides if src_strides is None else src_strides
     left = 0
     while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
       left += 1
@@ -740,7 +818,7 @@ class ArrayMixin:
       dim = arr.shape[axis]
       if isinstance(dim, Const) and dim.value == 1:
         continue
-      stride = arr.strides[axis]
+      stride = strides_in[axis]
       if expected is None:
         step = stride
       else:
@@ -749,9 +827,50 @@ class ArrayMixin:
           return None
       expected = imul(stride, dim)
     middle = self.c_strides(shape[left:new_end])
-    return (*arr.strides[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *arr.strides[old_end:])
+    return (*strides_in[:left], *(self.tmp(imul(s, step), "stride") for s in middle), *strides_in[old_end:])
 
-  def reshape(self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False) -> ArrayVal:
+  def _check_view_compatible(self, arr: ArrayVal, shape: tuple[Expr, ...], src_strides: tuple[Expr, ...]) -> None:
+    """Emit a runtime check enforcing PyTorch-style contiguous-subspace view compatibility."""
+    left = 0
+    while left < min(arr.rank, len(shape)) and self.dim_equal(arr.shape[left], shape[left]):
+      left += 1
+    old_end, new_end = arr.rank, len(shape)
+    while min(old_end, new_end) > left and self.dim_equal(arr.shape[old_end - 1], shape[new_end - 1]):
+      old_end -= 1
+      new_end -= 1
+    expected: Expr | None = None
+    compat: Expr = ops.TRUE
+    for axis in reversed(range(left, old_end)):
+      dim = arr.shape[axis]
+      if isinstance(dim, Const) and dim.value == 1:
+        continue
+      stride = src_strides[axis]
+      if expected is None:
+        expected = imul(stride, dim)
+      else:
+        if isinstance(dim, Const):
+          axis_ok = cmp("eq", stride, expected)
+          expected = imul(stride, dim)
+        else:
+          is_one_d = cmp("eq", dim, 1)
+          axis_ok = ops.lor(is_one_d, cmp("eq", stride, expected))
+          expected = ops.select(is_one_d, expected, imul(stride, dim))
+        compat = ops.land(compat, axis_ok)
+    if len(shape) == arr.rank:
+      same_shape: Expr = ops.TRUE
+      for d1, d2 in zip(arr.shape, shape):
+        same_shape = ops.land(same_shape, cmp("eq", d1, d2))
+      compat = ops.lor(same_shape, compat)
+    self.check(
+      compat,
+      "RuntimeError",
+      "view size is not compatible with input tensor's size and stride "
+      "(at least one dimension spans across two contiguous subspaces). Use .reshape(...) instead.",
+    )
+
+  def reshape(
+    self, arr: ArrayVal, shape: Sequence[Expr], checked: bool = False, require_view: bool = False
+  ) -> ArrayVal:
     shape = list(shape)
     arr = self.settle(arr)
     unknown = [k for k, d in enumerate(shape) if isinstance(d, Const) and d.value == -1]
@@ -801,7 +920,20 @@ class ArrayMixin:
         out.inj = arr.inj
         out.view_parent = arr
         out.view_spec = ("reshape", tuple(arr.shape), shape_t)
+        out.readonly = arr.readonly
         return out
+      if require_view:
+        self._check_view_compatible(arr, shape_t, arr.strides)
+    delayed_view_strides = None
+    is_delayed_view = False
+    if arr.buf is None:
+      if arr.logical_strides is None:
+        is_delayed_view = True
+      else:
+        delayed_view_strides = self.reshape_view_strides(arr, shape_t, src_strides=arr.logical_strides)
+        is_delayed_view = delayed_view_strides is not None
+        if require_view and not is_delayed_view:
+          self._check_view_compatible(arr, shape_t, arr.logical_strides)
     # general case: index arithmetic over the source (copies when stored into)
     self.consume(arr)
     src_shape = arr.shape
@@ -825,8 +957,12 @@ class ArrayMixin:
       cost=arr.cost + (0 if flat_access else 2 * arr.rank),
       origin=arr.origin,
     )
-    if out.buf is None and flat_access:
-      out.flat_fn = lambda offset: self.flat_elem(arr, offset)
+    if out.buf is None:
+      if flat_access:
+        out.flat_fn = lambda offset: self.flat_elem(arr, offset)
+      if is_delayed_view:
+        out.delayed_view_parent = arr
+        out.logical_strides = delayed_view_strides
     return out
 
   # ------------------------------------------------------------ broadcasting
@@ -1024,12 +1160,13 @@ class ArrayMixin:
       if step.value > 0:
         start = ZERO if sl.start is None else self._slice_bound(sl.start, dim, ZERO, True)
         stop = dim if sl.stop is None else self._slice_bound(sl.stop, dim, ZERO, True)
-        span = isub(stop, start)
-        if step.value != 1:
-          span = idiv(iadd(span, step.value - 1), step)
         if sl.start is None and sl.stop is None and step.value == 1:
           return ZERO, ONE, dim
-        length = span if (sl.start is None and step.value == 1) else imax(span, 0)
+        dist = self.tmp(isub(stop, start), "dist")
+        if step.value == 1:
+          length = dist if sl.start is None else imax(dist, 0)
+        else:
+          length = ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), step), ONE), ZERO)
         length = self.tmp(length, "len")
       else:
         neg = Const(-1, I)
@@ -1037,8 +1174,9 @@ class ArrayMixin:
         if sl.start is None and sl.stop is None and step.value == -1:
           return self.tmp(start, "start"), step, dim
         stop = neg if sl.stop is None else self._slice_bound(sl.stop, dim, neg, False)
-        span = idiv(iadd(isub(start, stop), -step.value - 1), -step.value)
-        length = self.tmp(imax(span, 0), "len")
+        dist = self.tmp(isub(start, stop), "dist")
+        mag = Const(-step.value, I)
+        length = self.tmp(ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), mag), ONE), ZERO), "len")
       if isinstance(length, Var):
         self.nonneg.add(length.uid)
       return self.tmp(start, "start"), step, length
@@ -1059,8 +1197,8 @@ class ArrayMixin:
       stop = ops.select(pos, self._slice_bound(sl.stop, dim, ZERO, True), self._slice_bound(sl.stop, dim, neg1, False))
     start, stop = self.tmp(start, "start"), self.tmp(stop, "stop")
     mag = self.tmp(ops.select(pos, step, isub(0, step)), "mag")
-    dist = ops.select(pos, isub(stop, start), isub(start, stop))
-    length = self.tmp(imax(idiv(iadd(dist, isub(mag, 1)), mag), 0), "len")
+    dist = self.tmp(ops.select(pos, isub(stop, start), isub(start, stop)), "dist")
+    length = self.tmp(ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), mag), ONE), ZERO), "len")
     if isinstance(length, Var):
       self.nonneg.add(length.uid)
     return start, step, length
@@ -1106,13 +1244,26 @@ class ArrayMixin:
       k += 1
     return shape, mapping
 
+  def _ellipsis_separates_advanced(self, index) -> bool:
+    """True when an explicit ``...`` sits between two advanced-index items."""
+    raw = list(index) if isinstance(index, tuple) else [index]
+    ell_pos = next((i for i, it in enumerate(raw) if it is Ellipsis), None)
+    if ell_pos is None:
+      return False
+    has_left = any(isinstance(it, ArrayVal) for it in raw[:ell_pos])
+    has_right = any(isinstance(it, ArrayVal) for it in raw[ell_pos + 1 :])
+    return has_left and has_right
+
   def getitem(self, arr: ArrayVal, index):
+    had_ellipsis = index is Ellipsis or (isinstance(index, tuple) and any(it is Ellipsis for it in index))
+    ellipsis_sep = self._ellipsis_separates_advanced(index)
     items = self._expand_index(arr, index)
+    had_0d_int_array = any(isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind in "iu" for it in items)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
     if any(isinstance(it, ArrayVal) for it in items):
-      shape, src_index, base = self._fancy_plan(arr, items)
+      shape, src_index, base = self._fancy_plan(arr, items, ellipsis_separated=ellipsis_sep)
       # Indirect gathers incur random memory accesses + bounds checks; under AD, reusing a
       # lazy gather duplicates its Scatter backward passes, so mark its cost above CHEAP_COST
       # (single-use gathers like CCE `logits[i, tgt[i]]` stay lazy; multi-use gathers like
@@ -1124,31 +1275,48 @@ class ArrayMixin:
                 roots=self.union_roots(self.get_roots(base), *index_roots), cost=cost,
             )  # fmt: skip
     shape, mapping = self._basic_plan(arr, items)
-    if not shape and all(j is None for j, _, _ in mapping) and arr.rank > 0:
+    if not shape and not had_ellipsis and all(j is None for j, _, _ in mapping) and arr.rank > 0:
       idx = tuple(start for _, start, _ in mapping)
       if arr.buf is None:
         self.check_fresh(arr)
         if self.loop_depth > arr.depth:
           self.conflict(arr, "indexed inside a loop")
       return self.tmp(self.elem(arr, idx), "x")
-    if arr.rank == 0 and not shape:
+    if arr.rank == 0 and not shape and not had_ellipsis:
       return self.tmp(self.elem(arr, ()), "x")
     if (
       len(shape) == arr.rank
       and all(j == k and is_zero(start) and is_one(step) for k, (j, start, step) in enumerate(mapping))
       and all(a is b for a, b in zip(shape, arr.shape))
     ):
-      return arr  # x[:], x[...]: same view
-    return self.remap(arr, shape, mapping)
+      out = arr  # x[:], x[...]: same view
+    else:
+      out = self.remap(arr, shape, mapping)
+    if had_0d_int_array:
+      # Indexing with a 0-d integer ndarray is advanced indexing in NumPy and
+      # always returns a copy rather than a view aliasing ``arr``.
+      self.consume(out)
+      return self.delayed(
+        out.elt,
+        out.shape,
+        lambda idx, _r=out: self.elem(_r, idx),
+        roots=self.get_roots(out),
+        cost=out.cost,
+      )
+    return out
 
   def setitem(self, arr: ArrayVal, index, value) -> None:
+    if arr.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
     self.force_inplace(arr)
+    ellipsis_sep = self._ellipsis_separates_advanced(index)
+    self._flush_gather_checks_for(arr)
     items = self._expand_index(arr, index)
     items = [
       self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
     ]
     if any(isinstance(it, ArrayVal) for it in items):
-      shape, src_index, base = self._fancy_plan(arr, items, for_store=True)
+      shape, src_index, base = self._fancy_plan(arr, items, for_store=True, ellipsis_separated=ellipsis_sep)
       if isinstance(value, ArrayVal):
         value = self.broadcast_to(self.as_concrete(value), shape, check=True, what="in indexed assignment")
       else:
@@ -1205,26 +1373,67 @@ class ArrayMixin:
         return False
     return True
 
+  def _same_view(self, a: ArrayVal, b: ArrayVal) -> bool:
+    return (
+      a.buf is b.buf
+      and a.rank == b.rank
+      and same(a.offset, b.offset)
+      and all(same(x, y) for x, y in zip(a.strides, b.strides))
+    )
+
+  def _strip_leading_ones(self, dest: ArrayVal, value: ArrayVal) -> ArrayVal:
+    if value.rank > dest.rank:
+      # NumPy allows leading length-1 dimensions on the right-hand side
+      lead = value.rank - dest.rank
+      for d in value.shape[:lead]:
+        if isinstance(d, Const) and d.value != 1:
+          raise self.error(
+            TypeInferenceError,
+            f"could not broadcast {describe(value)} into a {dest.rank}-dimensional destination",
+          )
+        self.check(cmp("eq", d, 1), "ValueError", "could not broadcast input array into the destination shape")
+      value = self.remap(
+        value,
+        value.shape[lead:],
+        [(None, ZERO, ZERO)] * lead + [(k, ZERO, ONE) for k in range(dest.rank)],
+      )
+    return value
+
+  def _safe_complex_rhs(self, re_dest: ArrayVal, im_dest: ArrayVal, src: ArrayVal) -> bool:
+    """True if evaluating ``src`` element-by-element while writing both
+    ``re_dest`` and ``im_dest`` in one fused loop is free of cross-index
+    aliasing."""
+    rroots = self.get_roots(re_dest)
+    iroots = self.get_roots(im_dest)
+    sroots = self.get_roots(src)
+    alias_re = self.may_alias(sroots, rroots)
+    alias_im = self.may_alias(sroots, iroots)
+    if not alias_re and not alias_im:
+      return True
+    reads = (src,) if src.buf is not None else src.reads
+    if reads is None:
+      return False
+    for r in reads:
+      a_re = self.may_alias(self.get_roots(r), rroots)
+      a_im = self.may_alias(self.get_roots(r), iroots)
+      if not a_re and not a_im:
+        continue
+      if a_re and not self._same_view(r, re_dest):
+        return False
+      if a_im and not self._same_view(r, im_dest):
+        return False
+    return True
+
   def store_array(self, dest: ArrayVal, value) -> None:
     """``dest[...] = value`` with NumPy broadcasting and overlap semantics."""
     self.store_array_plain(dest, value)
 
   def store_array_plain(self, dest: ArrayVal, value) -> None:
+    if dest.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
+    self._flush_gather_checks_for(dest)
     if isinstance(value, ArrayVal):
-      if value.rank > dest.rank:
-        # NumPy allows leading length-1 dimensions on the right-hand side
-        lead = value.rank - dest.rank
-        for d in value.shape[:lead]:
-          if isinstance(d, Const) and d.value != 1:
-            raise self.error(
-              TypeInferenceError,
-              f"could not broadcast {describe(value)} into a {dest.rank}-dimensional destination",
-            )
-          self.check(cmp("eq", d, 1), "ValueError", "could not broadcast input array into the destination shape")
-        value = self.remap(
-                    value, value.shape[lead:],
-                    [(None, ZERO, ZERO)] * lead + [(k, ZERO, ONE) for k in range(dest.rank)],
-                )  # fmt: skip
+      value = self._strip_leading_ones(dest, value)
       if not self.safe_inplace(dest, value):
         value = self.materialize(value, "tmp")
       else:
@@ -1235,7 +1444,247 @@ class ArrayMixin:
     self.fill(dest, value)
     self.record_store(dest)
 
-  def _fancy_plan(self, arr: ArrayVal, items: list, for_store: bool = False):
+  def store_complex_array(self, re_dest: ArrayVal, im_dest: ArrayVal, re_val, im_val) -> None:
+    """Store ``(re_val, im_val)`` into ``(re_dest, im_dest)`` atomically.
+
+    Evaluates both real and imaginary elements before writing either component
+    (in a single fused loop when aliasing permits, or after materializing any
+    cross-index-aliasing RHS component).
+    """
+    if re_dest.readonly or im_dest.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
+    self._flush_gather_checks_for(re_dest)
+    self._flush_gather_checks_for(im_dest)
+    dests_disjoint = not self.may_alias(self.get_roots(re_dest), self.get_roots(im_dest))
+    can_fuse_pair = dests_disjoint and re_dest.inj and im_dest.inj
+
+    if isinstance(re_val, ArrayVal):
+      re_val = self._strip_leading_ones(re_dest, re_val)
+      if not can_fuse_pair or not self._safe_complex_rhs(re_dest, im_dest, re_val):
+        re_val = self.materialize(re_val, "tmp")
+      else:
+        self.consume(re_val)
+      re_val = self.broadcast_to(re_val, re_dest.shape, consumed=True, check=True, what="in assignment")
+    else:
+      re_val = self.tmp(ops.cast(self.as_scalar(re_val, "assigned value"), re_dest.elt))
+
+    if isinstance(im_val, ArrayVal):
+      im_val = self._strip_leading_ones(im_dest, im_val)
+      if not can_fuse_pair or not self._safe_complex_rhs(re_dest, im_dest, im_val):
+        im_val = self.materialize(im_val, "tmp")
+      else:
+        self.consume(im_val)
+      im_val = self.broadcast_to(im_val, im_dest.shape, consumed=True, check=True, what="in assignment")
+    else:
+      im_val = self.tmp(ops.cast(self.as_scalar(im_val, "assigned value"), im_dest.elt))
+
+    if not dests_disjoint:
+      self.fill(re_dest, re_val)
+      self.record_store(re_dest)
+      self.fill(im_dest, im_val)
+      self.record_store(im_dest)
+      return
+
+    re_elt, im_elt = re_dest.elt, im_dest.elt
+
+    def body(idx):
+      rv = self.tmp(ops.cast(self.elem(re_val, idx), re_elt)) if isinstance(re_val, ArrayVal) else re_val
+      iv = self.tmp(ops.cast(self.elem(im_val, idx), im_elt)) if isinstance(im_val, ArrayVal) else im_val
+      st_re = Store(re_dest.buf, self.index_expr(re_dest, idx), rv)
+      self.ssa_emitter.record_store(st_re, re_dest, tuple(idx))
+      self.emit(st_re)
+      st_im = Store(im_dest.buf, self.index_expr(im_dest, idx), iv)
+      self.ssa_emitter.record_store(st_im, im_dest, tuple(idx))
+      self.emit(st_im)
+
+    self.loop_nest(re_dest.shape, body, parallel=True)
+    self.record_store(re_dest)
+    self.record_store(im_dest)
+
+  def setitem_complex(self, re_arr: ArrayVal, im_arr: ArrayVal, index, re_val, im_val) -> None:
+    """Indexed assignment ``z[index] = (re_val, im_val)`` reading both parts
+    before mutating either component."""
+    if re_arr.readonly or im_arr.readonly:
+      raise self.error(StaticValueError, "assignment destination is read-only")
+    self.force_inplace(re_arr)
+    self.force_inplace(im_arr)
+    self._flush_gather_checks_for(re_arr)
+    self._flush_gather_checks_for(im_arr)
+    items = self._expand_index(re_arr, index)
+    items = [
+      self.elem(it, ()) if isinstance(it, ArrayVal) and it.rank == 0 and it.elt.kind != "b" else it for it in items
+    ]
+    if any(isinstance(it, ArrayVal) for it in items):
+      # Materialize any RHS component that could alias either destination
+      # before either array is mutated.
+      if isinstance(re_val, ArrayVal):
+        if re_val.buf is None or self.may_alias(self.get_roots(re_val), self.get_roots(im_arr)):
+          re_val = self.materialize(re_val, "tmp")
+      if isinstance(im_val, ArrayVal):
+        if im_val.buf is None or self.may_alias(self.get_roots(im_val), self.get_roots(re_arr)):
+          im_val = self.materialize(im_val, "tmp")
+      self.setitem(re_arr, index, re_val)
+      self.setitem(im_arr, index, im_val)
+      return
+    shape, mapping = self._basic_plan(re_arr, items)
+    if not shape and (re_arr.rank == 0 or all(j is None for j, _, _ in mapping)):
+      idx = tuple(start for _, start, _ in mapping)
+      if isinstance(re_val, ArrayVal):
+        if re_val.rank != 0:
+          raise self.error(
+            TypeInferenceError,
+            f"cannot assign {describe(re_val)} to a single element (setting an array element with a sequence)",
+          )
+        re_val = self.elem(re_val, ())
+      if isinstance(im_val, ArrayVal):
+        if im_val.rank != 0:
+          raise self.error(
+            TypeInferenceError,
+            f"cannot assign {describe(im_val)} to a single element (setting an array element with a sequence)",
+          )
+        im_val = self.elem(im_val, ())
+      rv = self.tmp(ops.cast(self.as_scalar(re_val, "assigned value"), re_arr.elt))
+      iv = self.tmp(ops.cast(self.as_scalar(im_val, "assigned value"), im_arr.elt))
+      pos_re = self.tmp(self.index_expr(re_arr, idx), "pos")
+      pos_im = self.tmp(self.index_expr(im_arr, idx), "pos")
+      st_re = Store(re_arr.buf, pos_re, rv)
+      self.ssa_emitter.record_store(st_re, re_arr, tuple(idx))
+      self.emit(st_re)
+      st_im = Store(im_arr.buf, pos_im, iv)
+      self.ssa_emitter.record_store(st_im, im_arr, tuple(idx))
+      self.emit(st_im)
+      self.record_store(re_arr)
+      self.record_store(im_arr)
+      return
+    re_dest = self.remap(re_arr, shape, mapping)
+    im_dest = self.remap(im_arr, shape, mapping)
+    self.store_complex_array(re_dest, im_dest, re_val, im_val)
+
+  def _emit_gather_check_loop(self, rec: _GatherCheck) -> None:
+    def check_body(sub):
+      for idx_arr, dim, axis in rec.specs:
+        self.normalize_index(self.elem(idx_arr, sub), dim, axis)
+
+    self.loop_nest(rec.ishape, check_body, parallel=True)
+
+  def _emit_gather_check(self, rec: _GatherCheck) -> None:
+    if rec.satisfied:
+      if not rec.guard_dims:
+        return
+      any_zero = ops.FALSE
+      for d in rec.guard_dims:
+        any_zero = ops.lor(any_zero, cmp("eq", d, 0))
+      then_blk: list = []
+      with self.in_block(then_blk):
+        self._emit_gather_check_loop(rec)
+      self.emit(If(any_zero, then_blk, []))
+      return
+    self._emit_gather_check_loop(rec)
+
+  def _flush_gather_checks_for(self, arr: ArrayVal) -> None:
+    """Flush any pending gather bounds checks whose index arrays may alias ``arr``."""
+    pending = getattr(self, "_pending_gather_checks", None)
+    if not pending:
+      return
+    droots = self.get_roots(arr)
+    cur_blk_id = id(self.block)
+    remaining: list[_GatherCheck] = []
+    to_flush: list[_GatherCheck] = []
+    for rec in pending:
+      if (
+        not (rec.satisfied and not rec.guard_dims)
+        and cur_blk_id not in rec.satisfied_blocks
+        and self.may_alias(rec.roots, droots)
+      ):
+        to_flush.append(rec)
+        # If the check belongs to an outer block (we are in an inner branch),
+        # keep it pending for sibling paths; otherwise mark it satisfied.
+        if rec.block is not self.block:
+          remaining.append(rec)
+      else:
+        remaining.append(rec)
+    if not to_flush:
+      return
+    self._pending_gather_checks = remaining
+    for rec in to_flush:
+      self._emit_gather_check(rec)
+      if rec.block is self.block:
+        rec.satisfied = True
+        rec.guard_dims = ()
+      else:
+        rec.satisfied_blocks.add(cur_blk_id)
+
+  def _flush_gather_checks_in_block(self, blk: list) -> None:
+    """Flush pending gather checks created in ``blk`` before ``blk`` exits."""
+    pending = getattr(self, "_pending_gather_checks", None)
+    if not pending:
+      return
+    mine = [rec for rec in pending if rec.block is blk]
+    if not mine:
+      return
+    self._pending_gather_checks = [rec for rec in pending if rec.block is not blk]
+    unsatisfied = [rec for rec in mine if not (rec.satisfied and not rec.guard_dims)]
+    if not unsatisfied:
+      return
+    trailing = blk.pop() if blk and isinstance(blk[-1], ReleaseScope) else None
+    saved_block = self.block
+    self.block = blk
+    try:
+      for rec in unsatisfied:
+        self._emit_gather_check(rec)
+        rec.satisfied = True
+        rec.guard_dims = ()
+    finally:
+      self.block = saved_block
+      if trailing is not None:
+        blk.append(trailing)
+
+  def _flush_gather_checks_on_exit(self, *, min_loop_stack_depth: int = 0) -> None:
+    """Flush unsatisfied checks visible from ``self.block`` before an early
+    ``return`` / ``break`` / ``continue`` without retiring outer-block checks
+    needed by sibling control-flow paths."""
+    pending = getattr(self, "_pending_gather_checks", None)
+    if not pending:
+      return
+    cur_blk_id = id(self.block)
+    to_emit: list[_GatherCheck] = []
+    for rec in pending:
+      if rec.loop_stack_depth < min_loop_stack_depth:
+        continue
+      if not (rec.satisfied and not rec.guard_dims) and cur_blk_id not in rec.satisfied_blocks:
+        to_emit.append(rec)
+    for rec in to_emit:
+      self._emit_gather_check(rec)
+      rec.satisfied_blocks.add(cur_blk_id)
+
+  def _mark_gather_check_used(self, rec: _GatherCheck, sub: tuple[Expr, ...]) -> None:
+    if self.journal is not None:
+      return
+    active_loops = self._loop_entry_stack[rec.loop_stack_depth :]
+    if any(entry is None for entry in active_loops):
+      return
+    all_axes = [ax for entry in active_loops for ax in entry]
+    var_to_dim = {v.uid: d for v, d in all_axes}
+    used_uids: set[int] = set()
+    for s_d, dim_d in zip(sub, rec.ishape):
+      if isinstance(dim_d, Const) and dim_d.value == 1:
+        if isinstance(s_d, Var) and s_d.uid in var_to_dim:
+          used_uids.add(s_d.uid)
+        continue
+      if not isinstance(s_d, Var) or s_d.uid not in var_to_dim or s_d.uid in used_uids:
+        return
+      if not self.dim_equal(var_to_dim[s_d.uid], dim_d):
+        return
+      used_uids.add(s_d.uid)
+    other_dims = tuple(d for v, d in all_axes if v.uid not in used_uids and not (isinstance(d, Const) and d.value > 0))
+    if len(self.if_stack) == rec.if_depth:
+      if not rec.satisfied or not other_dims:
+        rec.satisfied = True
+        rec.guard_dims = other_dims
+    elif not other_dims:
+      rec.satisfied_blocks.add(id(self.block))
+
+  def _fancy_plan(self, arr: ArrayVal, items: list, for_store: bool = False, ellipsis_separated: bool = False):
     """Plan integer-array / boolean-mask indexing.
 
     Returns ``(result_shape, src_index, base)`` where ``src_index(idx)`` maps
@@ -1243,6 +1692,7 @@ class ArrayMixin:
     """
     # boolean masks -> integer index arrays
     expanded: list = []
+    expanded_from_mask: list[bool] = []
     k = 0
     full_mask = False
     for it in items:
@@ -1251,17 +1701,18 @@ class ArrayMixin:
           dim = arr.shape[k]
           if not self.dim_equal(it.shape[0], dim):
             self.check(
-                            cmp("eq", it.shape[0], dim), "IndexError",
+                            lor(cmp("eq", it.shape[0], ZERO), cmp("eq", it.shape[0], dim)), "IndexError",
                             f"boolean index did not match indexed array along axis {k}; "
                             "size of axis is {1} but size of boolean index is {0}", it.shape[0], dim,
                         )  # fmt: skip
           expanded.append(self.nonzero1d(it))
+          expanded_from_mask.append(True)
           k += 1
         elif it.rank == arr.rank and len([x for x in items if x is not None]) == 1:
           for a, b in zip(it.shape, arr.shape):
             if not self.dim_equal(a, b):
               self.check(
-                cmp("eq", a, b),
+                lor(cmp("eq", a, ZERO), cmp("eq", a, b)),
                 "IndexError",
                 "boolean index did not match indexed array; dimension is {1} but corresponding boolean dimension is {0}",
                 a,
@@ -1269,6 +1720,7 @@ class ArrayMixin:
               )
           full_mask = True
           expanded.append(self.nonzero1d(self.flat_view(it)))
+          expanded_from_mask.append(True)
           k += it.rank
         else:
           raise self.error(
@@ -1278,23 +1730,28 @@ class ArrayMixin:
           )
       else:
         expanded.append(it)
+        expanded_from_mask.append(False)
         if it is not None:
           k += 1
     if full_mask:
       if for_store and not (arr.buf is not None and arr.contig):
         # element positions via explicit unravelling of the flat index
-        idx_arr = expanded[0]
+        mask_pos = next(i for i, it in enumerate(expanded) if isinstance(it, ArrayVal))
+        idx_arr = expanded[mask_pos]
         shape_src = arr.shape
+        out_shape = tuple(ONE if it is None else idx_arr.shape[0] for it in expanded)
 
         def src_full(idx):
-          flat = self.tmp(self.elem(idx_arr, idx), "flat")
+          flat = self.tmp(self.elem(idx_arr, (idx[mask_pos],)), "flat")
           return self.unravel(flat, shape_src)
 
-        return idx_arr.shape, src_full, arr
+        return out_shape, src_full, arr
       arr = self.flat_view(arr)
-      items = [expanded[0]]
+      items = expanded
+      items_from_mask = expanded_from_mask
     else:
       items = expanded
+      items_from_mask = expanded_from_mask
     arr_pos = [i for i, it in enumerate(items) if isinstance(it, ArrayVal)]
     first, last = arr_pos[0], arr_pos[-1]
     if arr_pos != list(range(first, last + 1)):
@@ -1312,14 +1769,18 @@ class ArrayMixin:
       return isinstance(it, slice) or it is None
 
     # NumPy: when a scalar index is separated from the index arrays by a
-    # slice, the indexed dimensions move to the front of the result
+    # slice, or an explicit ellipsis sits between advanced indices, the indexed
+    # dimensions move to the front of the result
     scalar_pos = [i for i, it in enumerate(items) if not is_slice(it) and not isinstance(it, ArrayVal)]
-    separated = any(any(is_slice(items[k]) for k in range(min(i, first) + 1, max(i, last))) for i in scalar_pos)
+    separated = ellipsis_separated or any(
+      any(is_slice(items[k]) for k in range(min(i, first) + 1, max(i, last))) for i in scalar_pos
+    )
     basic_items = [slice(None) if isinstance(it, ArrayVal) else it for it in items]
     base_shape, mapping = self._basic_plan(arr, basic_items)
     base = self.remap(arr, base_shape, mapping)
     q = sum(1 for it in items[:first] if isinstance(it, slice) or it is None)
     index_arrays = [items[i] for i in arr_pos]
+    index_from_mask = [items_from_mask[i] for i in arr_pos]
     n = len(index_arrays)
     ishape = self.broadcast_shapes([a.shape for a in index_arrays], "index arrays")
     index_arrays = [self.broadcast_to(self.as_concrete(a) if a.cost > CHEAP_COST else a, ishape) for a in index_arrays]
@@ -1333,7 +1794,47 @@ class ArrayMixin:
       self.consume(base)
     front = separated and q > 0
 
+    gather_check: _GatherCheck | None = None
+    if not for_store and self.options.bounds_check:
+      nonzero_upper = getattr(self, "_nonzero_upper", {})
+      perm_upper = getattr(self, "_perm_upper", {})
+      check_specs = []
+      for m, a in enumerate(index_arrays):
+        if index_from_mask[m]:
+          continue
+        if a.buf is not None:
+          if a.buf.uid in nonzero_upper and self.dim_equal(nonzero_upper[a.buf.uid][0], dims[m]):
+            continue
+          if a.buf.uid in perm_upper:
+            p_n = perm_upper[a.buf.uid][0]
+            if self.dim_equal(p_n, dims[m]):
+              continue
+            if a.rank == 1 and a.contig and is_zero(a.offset) and self.dim_equal(a.shape[0], p_n):
+              # Full permutation of 0..p_n-1 is in-bounds iff p_n == 0 or p_n <= dims[m].
+              self.check(
+                ops.lor(cmp("eq", p_n, ZERO), cmp("le", p_n, dims[m])),
+                "IndexError",
+                f"index {{0}} is out of bounds for axis {q + m} with size {{1}}",
+                isub(p_n, ONE),
+                dims[m],
+              )
+              continue
+        check_specs.append((a, dims[m], q + m))
+      if check_specs:
+        check_roots = self.union_roots(*(self.get_roots(a) for a, _, _ in check_specs))
+        gather_check = _GatherCheck(
+          tuple(ishape),
+          check_specs,
+          check_roots,
+          self.block,
+          len(self.if_stack),
+          len(self._loop_entry_stack),
+        )
+        self._pending_gather_checks.append(gather_check)
+
     def pick(sub):
+      if gather_check is not None:
+        self._mark_gather_check_used(gather_check, tuple(sub))
       return tuple(self.normalize_index(self.elem(a, sub), dims[m], q + m) for m, a in enumerate(index_arrays))
 
     if front:
@@ -1362,11 +1863,12 @@ class ArrayMixin:
     threads = self.can_parallel((n,))
     blk: list = []
     scope = self.new_scope("loop")
-    with self.in_block(blk, scope, loop=True, par=threads):
+    with self.in_block(blk, scope, loop=True, par=threads, full_axes=((index, n),)):
       keep = self.tmp(ops.cast(self.elem(mask, (index,)), Bool), "keep")
     count = Var("nnz", I)
     self.nonneg.add(count.uid)
     out = self.alloc_array(Int64, (count,), label="idx", alloc=False)  # the statement allocates it
+    self._nonzero_upper[out.buf.uid] = (n, self.get_roots(out))
     self.emit(IndexFilter(n, index, blk, keep, out.buf, count, scope, threads, self.loc()))
     return out
 

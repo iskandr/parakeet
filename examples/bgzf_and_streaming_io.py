@@ -454,18 +454,93 @@ GC = par.Alphabet.mask("GC", ignore_case=True)
 @par.jit
 def fastq_slab_qc(fastq_bytes):
   """Parse a raw FASTQ byte slab in parallel, returning ``(n_reads, total_bases, gc_bases, phred_sum)``."""
-  lines = par.split_bytes(fastq_bytes, ord("\n"), skip_empty=True)
+  lines = par.split_bytes(fastq_bytes, ord("\n"), skip_empty=False)
   n_reads = len(lines) // 4
 
   def read_stats(r):
     seq = lines[4 * r + 1]
     qual = lines[4 * r + 3]
-    gc = np.sum(GC[seq].astype(np.int64))
-    qsum = np.sum(qual.astype(np.int64) - 33)
-    return len(seq), gc, qsum
+    slen = len(seq)
+    if slen > 0 and seq[slen - 1] == 13:
+      slen = slen - 1
+    qlen = len(qual)
+    if qlen > 0 and qual[qlen - 1] == 13:
+      qlen = qlen - 1
+    s_clean = seq[:slen]
+    q_clean = qual[:qlen]
+    gc = np.sum(GC[s_clean].astype(np.int64))
+    qsum = np.sum(q_clean.astype(np.int64) - 33)
+    return slen, gc, qsum
 
   lens, gcs, qsums = par.map(read_stats, np.arange(n_reads))
   return n_reads, np.sum(lens), np.sum(gcs), np.sum(qsums)
+
+
+class _FastqStreamFramer:
+  """Stateful FASTQ record framer preserving empty records, wrapped lines, and CRLF across chunks."""
+
+  def __init__(self) -> None:
+    self._line_carry = b""
+    self._state = 0  # 0: header, 1: seq lines until '+', 2: qual lines until len >= seq_len
+    self._header = b""
+    self._seq_parts: list[bytes] = []
+    self._seq_len = 0
+    self._qual_parts: list[bytes] = []
+    self._qual_len = 0
+
+  def _consume_line(self, raw_line: bytes, out: bytearray) -> None:
+    line = raw_line[:-1] if raw_line.endswith(b"\r") else raw_line
+    if self._state == 0:
+      if not line:
+        return
+      if not line.startswith(b"@"):
+        raise ValueError(f"FASTQ header must start with '@', got {line[:20]!r}")
+      self._header = line
+      self._seq_parts.clear()
+      self._seq_len = 0
+      self._qual_parts.clear()
+      self._qual_len = 0
+      self._state = 1
+    elif self._state == 1:
+      if line.startswith(b"+"):
+        self._state = 2
+      else:
+        self._seq_parts.append(line)
+        self._seq_len += len(line)
+    else:
+      self._qual_parts.append(line)
+      self._qual_len += len(line)
+      if self._qual_len >= self._seq_len:
+        out.extend(self._header)
+        out.append(10)
+        for p in self._seq_parts:
+          out.extend(p)
+        out.extend(b"\n+\n")
+        for p in self._qual_parts:
+          out.extend(p)
+        out.append(10)
+        self._state = 0
+
+  def feed(self, data: bytes, *, final: bool = False) -> bytes:
+    buf = self._line_carry + data
+    out = bytearray()
+    pos = 0
+    while True:
+      nl = buf.find(b"\n", pos)
+      if nl < 0:
+        break
+      self._consume_line(buf[pos:nl], out)
+      pos = nl + 1
+    rem = buf[pos:]
+    if final:
+      self._line_carry = b""
+      if rem or self._state == 2:
+        self._consume_line(rem, out)
+      if self._state != 0:
+        raise ValueError("truncated FASTQ record at end of stream")
+    else:
+      self._line_carry = rem
+    return bytes(out)
 
 
 def stream_fastq_overlapped(bgzf_data: bytes, blocks_per_slab: int = 16):
@@ -474,35 +549,25 @@ def stream_fastq_overlapped(bgzf_data: bytes, blocks_per_slab: int = 16):
   n_blocks = len(c_starts)
   raw_mv = memoryview(bgzf_data)
   slabs: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=2)
+  prod_err: list[BaseException] = []
 
   def producer():
-    carry = b""
-    for lo in range(0, n_blocks, blocks_per_slab):
-      hi = min(lo + blocks_per_slab, n_blocks)
-      chunk = carry + b"".join(zlib.decompress(raw_mv[int(c_starts[b]) : int(c_ends[b])], -15) for b in range(lo, hi))
-      if hi < n_blocks:
-        # Keep only complete 4-line FASTQ records in each slab; carry the partial tail forward
-        n_nl = chunk.count(b"\n")
-        keep_nl = (n_nl // 4) * 4
-        if keep_nl == 0:
-          carry = chunk
-          continue
-        cut = len(chunk)
-        drop = n_nl - keep_nl
-        # Strip trailing partial line after the last newline
-        last_nl = chunk.rfind(b"\n")
-        cut = last_nl + 1
-        while drop > 0:
-          last_nl = chunk.rfind(b"\n", 0, cut - 1)
-          cut = last_nl + 1
-          drop -= 1
-        carry = chunk[cut:]
-        chunk = chunk[:cut]
-      else:
-        carry = b""
-      if chunk:
-        slabs.put(np.frombuffer(chunk, dtype=np.uint8))
-    slabs.put(None)
+    try:
+      framer = _FastqStreamFramer()
+      for lo in range(0, n_blocks, blocks_per_slab):
+        hi = min(lo + blocks_per_slab, n_blocks)
+        raw_chunk = b"".join(zlib.decompress(raw_mv[int(c_starts[b]) : int(c_ends[b])], -15) for b in range(lo, hi))
+        slab_bytes = framer.feed(raw_chunk, final=(hi >= n_blocks))
+        if slab_bytes:
+          slabs.put(np.frombuffer(slab_bytes, dtype=np.uint8))
+      if n_blocks == 0:
+        slab_bytes = framer.feed(b"", final=True)
+        if slab_bytes:
+          slabs.put(np.frombuffer(slab_bytes, dtype=np.uint8))
+    except BaseException as exc:  # noqa: BLE001
+      prod_err.append(exc)
+    finally:
+      slabs.put(None)
 
   t = threading.Thread(target=producer, daemon=True)
   t.start()
@@ -518,6 +583,8 @@ def stream_fastq_overlapped(bgzf_data: bytes, blocks_per_slab: int = 16):
     total_gc += int(ngc)
     total_q += int(nq)
   t.join()
+  if prod_err:
+    raise prod_err[0]
   return total_reads, total_bases, total_gc, total_q
 
 

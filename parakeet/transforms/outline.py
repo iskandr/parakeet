@@ -239,8 +239,8 @@ def _slice_live_io(
         work.append(src_u)
 
   escaping = [v for v in top_defs if v.uid in escaping_uids]
-  # Owned buffers created inside the slice that do NOT escape move to sub_fn.scope.owned
-  local_owned = [v for v in top_defs if v.uid in fn_owned and v.uid not in escaping_uids]
+  # Owned buffers created anywhere inside the slice that do NOT escape move to sub_fn.scope.owned
+  local_owned = [v for v in defined_by_uid.values() if v.uid in fn_owned and v.uid not in escaping_uids]
   return escaping, local_owned, set(defined_by_uid), defined_by_uid
 
 

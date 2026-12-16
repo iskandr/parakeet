@@ -264,7 +264,7 @@ def batched_wavefront(
   el.emit(Assign(max_m, ONE))
   bm_blk: list = []
   with el.in_block(bm_blk):
-    el.emit(Assign(max_m, imax(ONE, cast(el.as_scalar(amax(el, ms, None, False)), I))))
+    el.emit(Assign(max_m, imax(ONE, cast(el.as_scalar(amax(el, ms, None, keepdims=False)), I))))
   el.emit(If(cmp("gt", B, ZERO), bm_blk, []))
   stride_b = el.tmp(imul(Const(3, I), max_m), "wf_sb")
   rings = [el.alloc_array(field_types[f], (imul(B, stride_b),), label=f"bwf_r{f}") for f in range(k_fields)]
