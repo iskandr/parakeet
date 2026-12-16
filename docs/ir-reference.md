@@ -178,6 +178,8 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.syntax.ir.BlockResidentPlan
 
+::: parakeet.syntax.ir.ChainedScanPlan
+
 ::: parakeet.syntax.ir.WarpRowReducePlan
 
 ::: parakeet.syntax.ir.WarpRowStage

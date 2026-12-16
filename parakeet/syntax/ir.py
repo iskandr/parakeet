@@ -378,6 +378,7 @@ class ParLoop(Stmt):
   warp_reduce: WarpRowReducePlan | None = None  # optional CUDA 1-warp-per-row coalesced reduction plan
   column_reduce: ColumnReducePlan | None = None
   block_resident: BlockResidentPlan | None = None  # optional GPU 1-CTA-per-lane SMEM-resident cooperative plan
+  chained_scan: ChainedScanPlan | None = None  # optional GPU single-pass decoupled look-back scan plan
   single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
 
 
@@ -795,6 +796,26 @@ class BlockResidentPlan:
   threads: int = 32
   smem_budget: int = 32768
   wavefront_extra_bufs: tuple[tuple[ScalarType, Expr], ...] = ()  # extra rolling SMEM rows reserved
+
+
+@dataclass(eq=False)
+class ChainedScanPlan:
+  """Single-pass GPU decoupled look-back (chained) scan plan for an associative :class:`IndexScan`.
+
+  Supports any ``analyze_combiner_ir``-certified associative scalar or coupled
+  multi-field combiner (commutative or non-commutative, seeded or unseeded).
+  """
+
+  n: Expr
+  index: Var
+  body: list[Stmt]
+  fold: Fold
+  emit: list[Stmt]
+  status_buf: Var  # int32[num_tiles + 1], zero-initialized: [0] = dynamic tile counter, [1+t] = 0/1/2
+  agg_bufs: tuple[Var, ...]  # one per state field (fold + carries), length num_tiles
+  prefix_bufs: tuple[Var, ...]  # one per state field (fold + carries), length num_tiles
+  tile_items: int = 1024  # elements processed per CTA (threads * items_per_thread)
+  threads: int = 256  # CTA thread count (<= 256)
 
 
 @dataclass(eq=False)
