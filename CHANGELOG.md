@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.33
+
+- **O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached `CUcontext` (#508, part of #365):**
+  - Replaced linear replay conflict scanning in `parakeet/backends/cuda_rt.py` with an O(1) steady-state replay conflict guard, added automatic shared-memory carveout preference for high-SMEM kernels, and cached the active `CUcontext` on the runtime stream.
+- **Refreshed `v1.53.33` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.33` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.076 ms`** (faster than `JAX jit TF32` `2.104 ms`, `torch.compile TF32` `2.517 ms`, and `torch.compile SDPA TF32` `2.580 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.907 ms`**, A100 `nanoGPT` large `NumPy functional` TF32 **`19.012 ms`** (down from `20.516 ms` in `v1.53.32`), CPU32 `nanoGPT` small `par.nn.Module` **`29.929 ms`** (**2.53× faster than `torch.compile`** `75.787 ms` and faster than `JAX jit` `33.022 ms`), and CPU32 `1-NN` (`par.*`) **`365.425 ms`** (**4.45× faster than Numba** `1,626.477 ms`, **3.54× faster than Faiss** `1,294.147 ms`, and **1.88× faster than `JAX jit` blocked GEMM** `686.371 ms`).
+
 ## 1.53.32
 
 - **Deferred GPU scalar postlude and early pending graph submit (#499, part of #365):**
