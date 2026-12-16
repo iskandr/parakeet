@@ -3787,7 +3787,7 @@ def test_cuda_graph_adaptive_bypass_preserves_arena(monkeypatch):
     # 1. Dynamic graph SetParams slower than stream -> switches to stream mode while keeping arena_hits >= 1!
     monkeypatch.delenv("PARAKEET_CUDA_GRAPHS", raising=False)
     monkeypatch.delenv("PARAKEET_CUDA_GRAPHS_AUTO", raising=False)
-    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.002})
+    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.012})
     res_stream = run_steps(0xAD00000000000001, 12)
     assert res_stream[1][1] == 1  # Step 2 records graph
     assert res_stream[4][1] == 1 and res_stream[4][2] == 1  # Step 5 replays with param update
@@ -3795,14 +3795,14 @@ def test_cuda_graph_adaptive_bypass_preserves_arena(monkeypatch):
       assert ah >= 1 and gl == 0  # Locked in stream mode, scratch arena still active!
 
     # 2. CUDA Graph faster than direct stream -> locks in CUDA Graphs!
-    delays.update({"launch": 0.003, "g_launch": 0.0006, "g_set_k": 0.0001})
+    delays.update({"launch": 0.015, "g_launch": 0.0005, "g_set_k": 0.0})
     res_graph = run_steps(0xAD00000000000002, 12)
     for ah, gl, _pu in res_graph[9:]:
       assert ah >= 1 and gl == 1  # Locked in CUDA Graph mode!
 
     # 3. PARAKEET_CUDA_GRAPHS=force disables auto-bypass even when SetParams is slow
     monkeypatch.setenv("PARAKEET_CUDA_GRAPHS", "force")
-    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.002})
+    delays.update({"launch": 0.0, "g_launch": 0.0, "g_set_k": 0.012})
     res_force = run_steps(0xAD00000000000003, 12)
     for ah, gl, _pu in res_force[9:]:
       assert ah >= 1 and gl == 1
