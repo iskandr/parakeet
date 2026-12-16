@@ -20,14 +20,6 @@ def cuda_sim(monkeypatch):
   if sys.platform == "win32":
     pytest.skip("CUDA simulator is only available on POSIX")
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  from parakeet.backends.cuda import CudaDevice
-
-  old = CudaDevice._instance
-  CudaDevice._instance = None
-  try:
-    yield
-  finally:
-    CudaDevice._instance = old
 
 
 def _compile_cuda_and_inspect(fn, *args, **kwargs):
