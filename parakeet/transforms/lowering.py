@@ -5806,6 +5806,9 @@ def lower(
     if not getattr(fn, "_is_subfunction", False):
       attach_mask_tile_cls(fn, target=target)
     sink_gpu_scalar_loads(fn, target)
+    from .scalar_finalization import sink_deferred_host_reads
+
+    sink_deferred_host_reads(fn)
   from .coalesce_cpu_parloops import coalesce_cpu_parloops
   from .index_simplify import simplify_lowered_indices
   from .licm import hoist_for_range_invariants
