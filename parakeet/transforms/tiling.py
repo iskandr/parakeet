@@ -1926,16 +1926,80 @@ def extract_warp_reduce_plan(s: IndexMap, m: Shape, target) -> ir.WarpRowReduceP
   return extract_warp_row_pipeline_plan(s, {}, target)
 
 
-def _has_2d_contraction_reuse(s: IndexMap, m: Shape) -> bool:
-  """True iff ``m.reduce`` has at least one ``Load`` depending on ``s.index[-2]`` without
-  ``s.index[-1]``, or ``s.index[-1]`` without ``s.index[-2]`` (classic 2-D matrix / pairwise
+def _choose_cpu_tile_axes(s: IndexMap, m: Shape) -> tuple[int, int]:
+  """Choose the two outer axes ``(m_ax, n_ax)`` for CPU cache + register tiling.
+
+  For rank-2 maps this is always ``(0, 1)``. For higher-rank contractions where a
+  batch axis is not leading (e.g. ``einsum("bpi,poi->bpo", patches, w)`` where ``p``
+  appears in both operands while ``b`` and ``o`` each index only one operand), picking
+  the two single-operand axes gives true outer-product register reuse across the jammed
+  micro-tile instead of jamming a batch axis with zero reuse.
+  """
+  rank = len(s.shape)
+  if rank <= 2:
+    return rank - 2, rank - 1
+  idx_pos = {v.uid: k for k, v in enumerate(s.index)}
+  local_defs: dict[int, Expr] = {}
+  for st in (*m.before, *m.reduce.body):
+    if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType):
+      local_defs[st.var.uid] = st.value
+
+  def _axis_deps(expr: Expr, seen: set[int] | None = None) -> set[int]:
+    out_ax: set[int] = set()
+    vis = set() if seen is None else seen
+    for x in ir.walk_expr(expr):
+      if isinstance(x, Var):
+        if x.uid in idx_pos:
+          out_ax.add(idx_pos[x.uid])
+        elif x.uid in local_defs and x.uid not in vis:
+          vis.add(x.uid)
+          out_ax.update(_axis_deps(local_defs[x.uid], vis))
+    return out_ax
+
+  buf_axes: dict[int, set[int]] = {}
+  for st in (*m.reduce.body,):
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Load) and isinstance(x.buf, Var):
+          buf_axes.setdefault(x.buf.uid, set()).update(_axis_deps(x.index))
+  for f in m.reduce.folds:
+    for ex in (f.value, *(c.value for c in f.carries)):
+      for x in ir.walk_expr(ex):
+        if isinstance(x, Load) and isinstance(x.buf, Var):
+          buf_axes.setdefault(x.buf.uid, set()).update(_axis_deps(x.index))
+
+  if len(buf_axes) < 2:
+    return rank - 2, rank - 1
+
+  # Map each outer axis to the set of distinct loaded buffers that depend on it
+  axis_bufs: dict[int, set[int]] = {k: set() for k in range(rank)}
+  for buid, axes in buf_axes.items():
+    for ax in axes:
+      axis_bufs[ax].add(buid)
+
+  # Pick single-operand axes (axes indexing exactly 1 buffer), preferring innermost per buffer
+  priv_by_buf: dict[int, int] = {}
+  for ax in range(rank):
+    if len(axis_bufs[ax]) == 1:
+      buid = next(iter(axis_bufs[ax]))
+      priv_by_buf[buid] = ax  # keeps rightmost (most contiguous) axis per buffer
+  if len(priv_by_buf) >= 2:
+    # Prefer the two innermost distinct-buffer private axes
+    chosen = sorted(priv_by_buf.values())[-2:]
+    return chosen[0], chosen[1]
+  return rank - 2, rank - 1
+
+
+def _has_2d_contraction_reuse(s: IndexMap, m: Shape, m_ax: int = -2, n_ax: int = -1) -> bool:
+  """True iff ``m.reduce`` has at least one ``Load`` depending on ``s.index[m_ax]`` without
+  ``s.index[n_ax]``, or ``s.index[n_ax]`` without ``s.index[m_ax]`` (classic 2-D matrix / pairwise
   data reuse). Pure row reductions over a ``(B, T, C)`` tensor (e.g. LayerNorm / RMSNorm /
   Softmax) access ``x[b, t, c]`` depending on both ``b`` and ``t``, so 32x32 CPU cache-tiling
   adds overhead with zero spatial reuse."""
   if len(s.index) < 2:
     return False
-  i_uid = s.index[-2].uid
-  j_uid = s.index[-1].uid
+  i_uid = s.index[m_ax].uid
+  j_uid = s.index[n_ax].uid
   local_deps: dict[int, set[int]] = {i_uid: {i_uid}, j_uid: {j_uid}}
   for st in ir.walk_stmts(s.body):
     if isinstance(st, ir.Assign):
@@ -1991,27 +2055,27 @@ def tiled(
       if wp is not None:
         s.warp_reduce = wp
       return [s]
-  if (target is None or not target.is_gpu) and not _has_2d_contraction_reuse(s, m):
+  m_ax, n_ax = _choose_cpu_tile_axes(s, m) if shared_plan is None else (rank - 2, rank - 1)
+  if (target is None or not target.is_gpu) and not _has_2d_contraction_reuse(s, m, m_ax, n_ax):
     # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
     # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
     return [s]
   col_tile = tile_size(lp, length, itemsize, tile_bytes)
+  unroll_i = 4 if (shared_plan is None and itemsize <= 4 and (m_ax, n_ax) != (rank - 2, rank - 1)) else UNROLL_I
 
-  # Outer cache tile: step leading batch axes 1-by-1, tile rows by ROW_TILE and columns by col_tile
-  cache_tile_shape: tuple[Expr | None, ...] = (
-    *(ONE,) * (rank - 2),
-    Const(ROW_TILE, I),
-    col_tile,
-  )
+  # Outer cache tile: step batch axes 1-by-1, tile m_ax by ROW_TILE and n_ax by col_tile
+  cache_tile_list: list[Expr | None] = [ONE] * rank
+  cache_tile_list[m_ax] = Const(ROW_TILE, I)
+  cache_tile_list[n_ax] = col_tile
+  cache_tile_shape: tuple[Expr | None, ...] = tuple(cache_tile_list)
   cache_origin = tuple(Var("t0", I) for _ in range(rank))
   cache_extent = tuple(Var("te", I) for _ in range(rank))
 
   # Inner register micro-tile over the cache tile's clamped extent
-  reg_tile_shape: tuple[Expr | None, ...] = (
-    *(None,) * (rank - 2),
-    Const(UNROLL_I, I),
-    Const(UNROLL_J, I),
-  )
+  reg_tile_list: list[Expr | None] = [None] * rank
+  reg_tile_list[m_ax] = Const(unroll_i, I)
+  reg_tile_list[n_ax] = Const(UNROLL_J, I)
+  reg_tile_shape: tuple[Expr | None, ...] = tuple(reg_tile_list)
   reg_origin = tuple(Var("r0", I) for _ in range(rank))
   reg_extent = tuple(Var("re", I) for _ in range(rank))
 
