@@ -103,8 +103,8 @@ def morton_order(el, coords):
         ),
         cost=2,
       )
-      mn = el.tmp(el.as_scalar(amin(el, safe_min, None, False)), "mn")
-      mx = el.tmp(el.as_scalar(amax(el, safe_max, None, False)), "mx")
+      mn = el.tmp(el.as_scalar(amin(el, safe_min, None, keepdims=False)), "mn")
+      mx = el.tmp(el.as_scalar(amax(el, safe_max, None, keepdims=False)), "mx")
       valid = ops.land(ops.prim("isfinite", (mn,), Bool), ops.prim("isfinite", (mx,), Bool))
       el.emit(Store(lo.buf, Const(axis_k, I), ops.select(valid, mn, zero_f)))
       el.emit(Store(hi.buf, Const(axis_k, I), ops.select(valid, mx, zero_f)))
