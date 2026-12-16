@@ -5789,7 +5789,9 @@ def _attach_local_mask_tile_cls(
   return changed
 
 
-def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None) -> None:
+def lower(
+  fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None, coalesce_parloops: bool = True
+) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results
 
@@ -5804,11 +5806,14 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
     if not getattr(fn, "_is_subfunction", False):
       attach_mask_tile_cls(fn, target=target)
     sink_gpu_scalar_loads(fn, target)
+  from .coalesce_cpu_parloops import coalesce_cpu_parloops
   from .index_simplify import simplify_lowered_indices
   from .licm import hoist_for_range_invariants
 
   simplify_lowered_indices(fn)
   hoist_for_range_invariants(fn, target=target)
+  if coalesce_parloops:
+    coalesce_cpu_parloops(fn, target=target)
 
 
 __all__ = [
