@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.53.35
+
+- **1-D+ column-reduce planning, contiguous row-chunk 4× unrolling, and PTX approximate `rsqrt` (#476, part of #365):**
+  - Generalized column-reduce planning in `parakeet/transforms/tiling.py` to 1-D+ shapes, enabled 4× unrolled contiguous row-chunk emission in `parakeet/backends/tiled_gpu.py`, and lowered `rsqrt` to PTX `rsqrt.approx.f32` in `parakeet/backends/ptx.py` under approximate math.
+- **Refreshed `v1.53.35` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.35` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.299 ms`** (**faster than `JAX jit TF32`** `5.653 ms` and within 1.3% of `torch.compile SDPA TF32` `5.229 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`18.195 ms`** (down from `19.377 ms` in `v1.53.34`, tying `JAX jit TF32` `18.000 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.162 ms`** (**1.43× faster than `torch.compile FP32`** `3.092 ms` and **1.32× faster than `JAX jit FP32`** `2.860 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`2.203 ms`** (**1.48× faster than `torch.compile SDPA TF32`** `3.251 ms`), and A100 `nanoGPT` medium `nvcc` TF32 **`5.835 ms`** (faster than `JAX jit TF32` `6.240 ms`).
+
 ## 1.53.34
 
 - **Precompute LSE/TF32 in Flash-monoid GPU kernels and enable `approx_math` NVRTC flags (#479, part of #365):**
