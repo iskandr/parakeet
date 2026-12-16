@@ -2054,86 +2054,22 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   return KernelPlan(loop, "\n".join(lines), scalars, bufs, em.errors, written, extra={"tiled": meta})
 
 
-def generate_warp_reduce_cuda_kernel(
-  loop: ir.ParLoop,
-  free: list[ir.Var],
-  em: CFamilyEmitter,
-  prelude: str,
-) -> KernelPlan | None:
-  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel for
-  ``loop.warp_reduce`` (8 warps = 256 threads/block, 100% coalesced stride-32
-  reads, 5-step ``__shfl_down_sync`` reductions + ``__shfl_sync`` broadcasts
-  + optional trailing coalesced row epilogue, with zero shared memory)."""
-  plan = loop.warp_reduce
-  if plan is None or not plan.stages:
-    return None
-  if (plan.epilogue is not None and len(plan.epilogue.index) > 1) or any(
-    len(st.reduce.index) > 1
-    or any(
-      f.op not in ("add", "mul", "max", "min")
-      or f.combine
-      or f.carries
-      or f.a.type.name not in ("float32", "float64", "int32", "int64")
-      for f in st.reduce.folds
-    )
-    for st in plan.stages
-  ):
-    from .monoid_reduce_gpu import generate_warp_reduce_cuda_kernel_general
+def hoist_warp_reduce_plan(
+  plan: ir.WarpRowReducePlan,
+  free_uids: set[int],
+  *,
+  use_recip_hoist: bool = False,
+) -> tuple[
+  set[int],
+  list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]],
+  tuple[list[ir.Assign], list[ir.Stmt]] | None,
+]:
+  """General warp-scope LICM + cross-stage CSE + alias/reciprocal hoisting for ``WarpRowReducePlan``.
 
-    return generate_warp_reduce_cuda_kernel_general(loop, free, em, prelude, _emit_decl_locals)
-
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-
-  for v in free:
-    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
-  for e in (*plan.shape, plan.k_dim):
-    for x in ir.walk_expr(e):
-      if isinstance(x.type, ScalarType):
-        em.ctype(x.type)
-  for st in plan.stages:
-    for f in st.reduce.folds:
-      em.ctype(f.a.type)
-
-  lines: list[str] = [prelude]
-  params = ["long long parakeet_total", "long long parakeet_csize"]
-  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-  params += ["int* parakeet_flag", "long long* parakeet_info"]
-  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-  lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
-  lines.append("  const long long parakeet_blk = (long long)blockIdx.x;")
-  lines.append("  const long long parakeet_tid = (long long)threadIdx.x;")
-  lines.append("  const long long parakeet_wid = parakeet_tid >> 5;")
-  lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31LL);")
-
-  n_div_8 = False
-  k_nonempty = False
-  k_unroll_iters = 0
-  if plan.dim_hints is not None:
-    nh, kh = plan.dim_hints
-    n_div_8 = nh.divisible_by(8)
-    k_nonempty = kh.lo >= 1
-    if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
-      k_unroll_iters = kh.exact // 32
-
-  lines.append(f"  const long long parakeet_N = (long long)({em.expr(plan.shape[-1])});")
-  lines.append("  const long long parakeet_nb_n = (parakeet_N + 7LL) / 8LL;")
-  lines.append("  const long long parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
-  lines.append(f"  const long long {plan.index[-1].name} = parakeet_blk_n * 8LL + parakeet_wid;")
-  if not n_div_8:
-    lines.append(f"  if ({plan.index[-1].name} >= parakeet_N) return;")
-
-  if len(plan.shape) >= 2:
-    lines.append("  long long parakeet_rem = parakeet_blk / parakeet_nb_n;")
-    for ax in range(len(plan.shape) - 2, 0, -1):
-      d_e = em.expr(plan.shape[ax])
-      iv = plan.index[ax]
-      lines.append(f"  const long long {iv.name} = parakeet_rem % (long long)({d_e});")
-      lines.append(f"  parakeet_rem = parakeet_rem / (long long)({d_e});")
-    lines.append(f"  const long long {plan.index[0].name} = parakeet_rem;")
-
-  declared_uids: set[int] = {v.uid for v in plan.index}
-  written: set[int] = set()
+  Hoists row-constant read-only ``Load``s, pure float/index expressions, and float32 loop-invariant
+  reciprocals out of every ``k`` reduction/epilogue loop so they execute once per row instead of
+  ``K / 32`` times. Shared by both CUDA C and direct PTX warp-reduce emitters.
+  """
   all_written_bufs: set[int] = {
     s.buf.uid
     for st in plan.stages
@@ -2143,11 +2079,10 @@ def generate_warp_reduce_cuda_kernel(
   if plan.epilogue is not None:
     all_written_bufs |= {s.buf.uid for s in ir.walk_stmts(plan.epilogue.body) if isinstance(s, ir.Store)}
 
-  # General warp-scope LICM + cross-stage CSE for expressions independent of the k loop index.
-  # Hoists row-constant Loads (read-only buffers) and pure float/index expressions (including
-  # float zero-guarded expressions like ``adj == 0.0f ? 0.0f : adj * rsqrt(var/N + eps)``)
-  # out of every k reduction/epilogue loop so they execute once per row instead of K/32 times.
-  free_uids: set[int] = {v.uid for v in free}
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  if plan.stages and plan.stages[0].before:
+    declared_uids |= set(defined_vars(plan.stages[0].before))
+
   inv_cache: dict[tuple, ir.Var] = {}
   inv_seq = [0]
   _HOIST_PRIMS = frozenset(
@@ -2218,19 +2153,28 @@ def generate_warp_reduce_cuda_kernel(
           return False
     return True
 
-  def _hoist_expr(e: ir.Expr, avail: set[int], hoisted: list[ir.Assign], *, guarded: bool = False) -> ir.Expr:
-    if isinstance(e, (ir.Const, ir.Var)):
+  def _hoist_expr(
+    e: ir.Expr,
+    avail: set[int],
+    hoisted: list[ir.Assign],
+    subst: dict[int, ir.Expr],
+    *,
+    guarded: bool = False,
+  ) -> ir.Expr:
+    if isinstance(e, ir.Const):
       return e
+    if isinstance(e, ir.Var):
+      return subst.get(e.uid, e)
     if isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3:
-      c = _hoist_expr(e.args[0], avail, hoisted, guarded=guarded)
-      branch_guarded = guarded if _is_float_zero_guard(e.args[0]) else True
-      t = _hoist_expr(e.args[1], avail, hoisted, guarded=branch_guarded)
-      f = _hoist_expr(e.args[2], avail, hoisted, guarded=branch_guarded)
+      c = _hoist_expr(e.args[0], avail, hoisted, subst, guarded=guarded)
+      branch_guarded = guarded if _is_float_zero_guard(c) else True
+      t = _hoist_expr(e.args[1], avail, hoisted, subst, guarded=branch_guarded)
+      f = _hoist_expr(e.args[2], avail, hoisted, subst, guarded=branch_guarded)
       return (
         ir.Prim("select", (c, t, f), e.type) if (c is not e.args[0] or t is not e.args[1] or f is not e.args[2]) else e
       )
     if isinstance(e, ir.Load):
-      idx_r = _hoist_expr(e.index, avail, hoisted, guarded=guarded)
+      idx_r = _hoist_expr(e.index, avail, hoisted, subst, guarded=guarded)
       e_r = ir.Load(e.buf, idx_r) if idx_r is not e.index else e
       if _expr_is_hoistable(e_r, avail, guarded=guarded):
         k = _expr_key(e_r)
@@ -2245,7 +2189,7 @@ def generate_warp_reduce_cuda_kernel(
           return hv
       return e_r
     if isinstance(e, ir.Cast):
-      v_r = _hoist_expr(e.arg, avail, hoisted, guarded=guarded)
+      v_r = _hoist_expr(e.arg, avail, hoisted, subst, guarded=guarded)
       e_r = ir.Cast(v_r, e.type) if v_r is not e.arg else e
       if _expr_is_hoistable(e_r, avail, guarded=guarded):
         k = _expr_key(e_r)
@@ -2260,8 +2204,26 @@ def generate_warp_reduce_cuda_kernel(
           return hv
       return e_r
     if isinstance(e, ir.Prim):
-      new_args = tuple(_hoist_expr(a, avail, hoisted, guarded=guarded) for a in e.args)
+      new_args = tuple(_hoist_expr(a, avail, hoisted, subst, guarded=guarded) for a in e.args)
       e_r = ir.Prim(e.op, new_args, e.type) if any(na is not oa for na, oa in zip(new_args, e.args)) else e
+      if (
+        e.op == "div"
+        and e.type.name == "float32"
+        and use_recip_hoist
+        and not _expr_is_hoistable(new_args[0], avail, guarded=guarded)
+        and _expr_is_hoistable(new_args[1], avail, guarded=guarded)
+      ):
+        recip_e = ir.Prim("div", (ir.Const(1.0, e.type), new_args[1]), e.type)
+        rk = _expr_key(recip_e)
+        if rk is not None:
+          inv_v = inv_cache.get(rk)
+          if inv_v is None:
+            inv_v = ir.Var(f"parakeet_licm_{inv_seq[0]}", e.type)
+            inv_seq[0] += 1
+            hoisted.append(ir.Assign(inv_v, recip_e))
+            avail.add(inv_v.uid)
+            inv_cache[rk] = inv_v
+          return ir.Prim("mul", (new_args[0], inv_v), e.type)
       if e.op in _HOIST_PRIMS and _expr_is_hoistable(e_r, avail, guarded=guarded):
         k = _expr_key(e_r)
         if k is not None:
@@ -2276,20 +2238,136 @@ def generate_warp_reduce_cuda_kernel(
       return e_r
     return e
 
-  def _hoist_stmts(stmts: list[ir.Stmt], avail: set[int]) -> tuple[list[ir.Assign], list[ir.Stmt]]:
+  def _hoist_stmts(stmts: list[ir.Stmt], avail: set[int]) -> tuple[list[ir.Assign], list[ir.Stmt], dict[int, ir.Expr]]:
     hoisted: list[ir.Assign] = []
     out: list[ir.Stmt] = []
+    straight = all(isinstance(t, (ir.Assign, ir.Store, ir.Comment, ir.ReleaseScope)) for t in stmts)
+    subst: dict[int, ir.Expr] = {}
     for st_i in stmts:
       if isinstance(st_i, ir.Assign):
-        nv = _hoist_expr(st_i.value, avail, hoisted, guarded=False)
-        out.append(ir.Assign(st_i.var, nv) if nv is not st_i.value else st_i)
+        nv = _hoist_expr(st_i.value, avail, hoisted, subst, guarded=False)
+        if straight and ((isinstance(nv, ir.Var) and nv.uid in avail) or isinstance(nv, ir.Const)):
+          subst[st_i.var.uid] = nv
+        else:
+          out.append(ir.Assign(st_i.var, nv) if nv is not st_i.value else st_i)
       elif isinstance(st_i, ir.Store):
-        ni = _hoist_expr(st_i.index, avail, hoisted, guarded=False)
-        nv = _hoist_expr(st_i.value, avail, hoisted, guarded=False)
+        ni = _hoist_expr(st_i.index, avail, hoisted, subst, guarded=False)
+        nv = _hoist_expr(st_i.value, avail, hoisted, subst, guarded=False)
         out.append(replace(st_i, index=ni, value=nv) if (ni is not st_i.index or nv is not st_i.value) else st_i)
       else:
         out.append(st_i)
-    return hoisted, out
+    return hoisted, out, subst
+
+  stage_opt: list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]] = []
+  for si, stage in enumerate(plan.stages):
+    if si > 0 and stage.before:
+      declared_uids |= set(defined_vars(stage.before))
+    avail_uids = free_uids | declared_uids
+    stage_hoisted, red_body_opt, subst = _hoist_stmts(stage.reduce.body, avail_uids)
+    fold_vals_opt = [_hoist_expr(f.value, avail_uids, stage_hoisted, subst, guarded=False) for f in stage.reduce.folds]
+    carry_vals_opt = [
+      [_hoist_expr(cy.value, avail_uids, stage_hoisted, subst, guarded=False) for cy in f.carries]
+      for f in stage.reduce.folds
+    ]
+    declared_uids |= {h.var.uid for h in stage_hoisted}
+    declared_uids |= {bv.uid for bv in stage.broadcast_vars}
+    stage_opt.append((stage_hoisted, red_body_opt, fold_vals_opt, carry_vals_opt))
+
+  ep_opt: tuple[list[ir.Assign], list[ir.Stmt]] | None = None
+  if plan.epilogue is not None:
+    ep = plan.epilogue
+    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    ep_hoisted, ep_body_opt, _ = _hoist_stmts(ep_body, free_uids | declared_uids)
+    ep_opt = (ep_hoisted, ep_body_opt)
+
+  return all_written_bufs, stage_opt, ep_opt
+
+
+def generate_warp_reduce_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+) -> KernelPlan | None:
+  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel for
+  ``loop.warp_reduce`` (8 warps = 256 threads/block, 100% coalesced stride-32
+  reads, 5-step ``__shfl_down_sync`` reductions + ``__shfl_sync`` broadcasts
+  + optional trailing coalesced row epilogue, with zero shared memory)."""
+  plan = loop.warp_reduce
+  if plan is None or not plan.stages:
+    return None
+  from .. import config
+
+  use_recip_hoist = bool(config.tensor_cores or config.fast_math)
+  if (plan.epilogue is not None and len(plan.epilogue.index) > 1) or any(
+    len(st.reduce.index) > 1
+    or any(
+      f.op not in ("add", "mul", "max", "min")
+      or f.combine
+      or f.carries
+      or f.a.type.name not in ("float32", "float64", "int32", "int64")
+      for f in st.reduce.folds
+    )
+    for st in plan.stages
+  ):
+    from .monoid_reduce_gpu import generate_warp_reduce_cuda_kernel_general
+
+    return generate_warp_reduce_cuda_kernel_general(loop, free, em, prelude, _emit_decl_locals)
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+
+  for v in free:
+    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+  for e in (*plan.shape, plan.k_dim):
+    for x in ir.walk_expr(e):
+      if isinstance(x.type, ScalarType):
+        em.ctype(x.type)
+  for st in plan.stages:
+    for f in st.reduce.folds:
+      em.ctype(f.a.type)
+
+  lines: list[str] = [prelude]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+  lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
+  lines.append("  const long long parakeet_blk = (long long)blockIdx.x;")
+  lines.append("  const long long parakeet_tid = (long long)threadIdx.x;")
+  lines.append("  const long long parakeet_wid = parakeet_tid >> 5;")
+  lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31LL);")
+
+  n_div_8 = False
+  k_nonempty = False
+  k_unroll_iters = 0
+  if plan.dim_hints is not None:
+    nh, kh = plan.dim_hints
+    n_div_8 = nh.divisible_by(8)
+    k_nonempty = kh.lo >= 1
+    if kh.exact is not None and 32 <= kh.exact <= 256 and kh.exact % 32 == 0:
+      k_unroll_iters = kh.exact // 32
+
+  lines.append(f"  const long long parakeet_N = (long long)({em.expr(plan.shape[-1])});")
+  lines.append("  const long long parakeet_nb_n = (parakeet_N + 7LL) / 8LL;")
+  lines.append("  const long long parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
+  lines.append(f"  const long long {plan.index[-1].name} = parakeet_blk_n * 8LL + parakeet_wid;")
+  if not n_div_8:
+    lines.append(f"  if ({plan.index[-1].name} >= parakeet_N) return;")
+
+  if len(plan.shape) >= 2:
+    lines.append("  long long parakeet_rem = parakeet_blk / parakeet_nb_n;")
+    for ax in range(len(plan.shape) - 2, 0, -1):
+      d_e = em.expr(plan.shape[ax])
+      iv = plan.index[ax]
+      lines.append(f"  const long long {iv.name} = parakeet_rem % (long long)({d_e});")
+      lines.append(f"  parakeet_rem = parakeet_rem / (long long)({d_e});")
+    lines.append(f"  const long long {plan.index[0].name} = parakeet_rem;")
+
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  written: set[int] = set()
+  free_uids: set[int] = {v.uid for v in free}
+  _all_written_bufs, stage_opt, ep_opt = hoist_warp_reduce_plan(plan, free_uids, use_recip_hoist=use_recip_hoist)
 
   # Emit stage-0 prelude before evaluating parakeet_K: lifted reductions may define k_dim in stage[0].before.
   if plan.stages and plan.stages[0].before:
@@ -2316,10 +2394,8 @@ def generate_warp_reduce_cuda_kernel(
       em.block(stage.before, lines, 1)
       declared_uids |= set(defined_vars(stage.before))
 
-    # Hoist k-invariant expressions out of this reduction stage's loop
-    avail_uids = free_uids | declared_uids
-    stage_hoisted, red_body_opt = _hoist_stmts(red.body, avail_uids)
-    fold_vals_opt = [_hoist_expr(f.value, avail_uids, stage_hoisted, guarded=False) for f in folds]
+    # Emit k-invariant hoisted expressions for this reduction stage
+    stage_hoisted, red_body_opt, fold_vals_opt, _carry_vals_opt = stage_opt[si]
     if stage_hoisted:
       _emit_decl_locals(em, stage_hoisted, declared_uids, lines, "  ")
       em.block(stage_hoisted, lines, 1)
@@ -2366,6 +2442,7 @@ def generate_warp_reduce_cuda_kernel(
     if has_unseeded:
       lines.append(f"    {has_name} = 1;")
     lines.append("  }")
+    written |= {s.buf.uid for s in ir.walk_stmts(red_body_opt) if isinstance(s, ir.Store)}
 
     # 5-step butterfly warp shuffle reduction (zero shared memory, zero __syncthreads!)
     lines.append("  #pragma unroll")
@@ -2430,11 +2507,10 @@ def generate_warp_reduce_cuda_kernel(
     written |= {s.buf.uid for s in ir.walk_stmts(stage.after) if isinstance(s, ir.Store)}
 
   # Optional trailing coalesced 1-D row epilogue over parakeet_K (all 32 warp lanes!)
-  if plan.epilogue is not None:
+  if plan.epilogue is not None and ep_opt is not None:
     ep = plan.epilogue
     ep_k = ep.index[0]
-    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
-    ep_hoisted, ep_body_opt = _hoist_stmts(ep_body, free_uids | declared_uids)
+    ep_hoisted, ep_body_opt = ep_opt
     if ep_hoisted:
       _emit_decl_locals(em, ep_hoisted, declared_uids, lines, "  ")
       em.block(ep_hoisted, lines, 1)

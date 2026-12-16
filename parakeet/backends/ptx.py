@@ -42,6 +42,7 @@ from .tiled_gpu import (
   _collect_epilogue_before,
   _stage_prefers_dim0_fast,
   column_reduce_geometry,
+  hoist_warp_reduce_plan,
 )
 
 _MAX_STATIC_SMEM_BYTES = 48 * 1024  # 48 KiB standard CUDA static shared-memory limit per CTA
@@ -294,6 +295,9 @@ class PtxEmitter:
   ) -> None:
     if side_effect and "bra " in text:
       self._cse.clear()
+    elif self._cse and defs:
+      for d in defs:
+        self._invalidate_cse_reg(d)
     self.insts.append(PtxInst(text=text, defs=defs, uses=uses, side_effect=side_effect))
 
   def emit_label(self, label: str) -> None:
@@ -472,8 +476,13 @@ class PtxEmitter:
 
   def expr(self, e: ir.Expr) -> str:
     if isinstance(e, ir.Const):
+      ckey = ("const", e.type.name, type(e.value).__name__, repr(e.value))
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       r = self.new_reg(e.type)
       self.emit_const_into(r, e.value, e.type)
+      self._cse[ckey] = r
       return r
     if isinstance(e, ir.Var):
       if isinstance(e.type, BufType):
@@ -660,6 +669,10 @@ class PtxEmitter:
     # Comparisons
     if op in ("eq", "ne", "lt", "le", "gt", "ge"):
       a, b = self.expr(e.args[0]), self.expr(e.args[1])
+      ckey = ("cmp", op, at.name, (min(a, b), max(a, b)) if op in ("eq", "ne") else (a, b))
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_pred()
       if at.name == "bool":
         if op == "ne":
@@ -670,10 +683,12 @@ class PtxEmitter:
           self.emit(f"not.pred {dst}, {tmp};", defs=(dst,), uses=(tmp,))
         else:
           raise PtxUnsupported(f"ordering comparison {op} on bool")
+        self._cse[ckey] = dst
         return dst
       cmp_op = "neu" if (op == "ne" and at.kind == "f") else op
       aty = _PTX_ARITH_TYPE[at.name]
       self.emit(f"setp.{cmp_op}.{aty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      self._cse[ckey] = dst
       return dst
 
     # Select
@@ -681,6 +696,10 @@ class PtxEmitter:
       cond = self.expr(e.args[0])
       vt = self.expr(e.args[1])
       vf = self.expr(e.args[2])
+      ckey = ("select", t.name, cond, vt, vf)
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       if t.name == "bool":
         # (cond & vt) | (!cond & vf)
         t1, nc, t2, dst = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
@@ -688,10 +707,12 @@ class PtxEmitter:
         self.emit(f"not.pred {nc}, {cond};", defs=(nc,), uses=(cond,))
         self.emit(f"and.pred {t2}, {nc}, {vf};", defs=(t2,), uses=(nc, vf))
         self.emit(f"or.pred {dst}, {t1}, {t2};", defs=(dst,), uses=(t1, t2))
+        self._cse[ckey] = dst
         return dst
       dst = self.new_reg(t)
       ty = _PTX_ARITH_TYPE[t.name]
       self.emit(f"selp.{ty} {dst}, {vt}, {vf}, {cond};", defs=(dst,), uses=(vt, vf, cond))
+      self._cse[ckey] = dst
       return dst
 
     # Float classification predicates
@@ -1020,8 +1041,14 @@ class PtxEmitter:
       return dst
     elif op == "neg":
       a = self.expr(args[0])
+      ckey = ("fprim", "neg", t.name, a)
+      cached = self._cse.get(ckey)
+      if cached is not None:
+        return cached
       dst = self.new_reg(t)
       self.emit(f"neg.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
+      self._cse[ckey] = dst
+      return dst
     elif op == "abs":
       a = self.expr(args[0])
       dst = self.new_reg(t)
@@ -2045,14 +2072,21 @@ def _match_ptx_vec4_map(
   gs_iv: ir.Var,
   gs_inner: list[ir.Stmt],
   plan: KernelPlan,
-) -> tuple[dict[int, ir.Expr], list[tuple[ir.Var, ir.Expr]]] | None:
-  """Return ``(affine_vars, vec_base_pairs)`` when ``gs_inner`` is safe to emit as a
-  4-wide ``v4.f32`` vectorized grid-stride loop with a runtime 16-byte alignment guard."""
+) -> tuple[dict[int, ir.Expr], list[tuple[ir.Var, ir.Expr]], list[ir.Expr]] | None:
+  """Return ``(affine_vars, vec_base_pairs, if_bounds)`` when ``gs_inner`` is safe to emit as a
+  4-wide ``v4.f32`` vectorized grid-stride loop with a runtime 16-byte alignment guard.
+
+  For ``gs_kind == "flat"``, also supports pure binary-search ``If(lt(gs_iv, bound), then, orelse)``
+  trees (such as batched multi-tensor Adam/elementwise kernels), checking ``(bound & 3) == 0`` in
+  the entry alignment mask so all 4 lanes always take the same branch.
+  """
   if not plan.extra.get("disjoint_ro"):
     return None
   affine_vars: dict[int, ir.Expr] = {}
   local_assigned: set[int] = set()
+  div_dims: list[ir.Expr] = []
   vec_pairs: list[tuple[ir.Var, ir.Expr]] = []
+  if_bounds: list[ir.Expr] = []
   store_buf_idx: dict[int, list[tuple[int, str]]] = {}
   load_buf_idx: dict[int, list[tuple[int, str]]] = {}
   n_vec_mem = 0
@@ -2083,33 +2117,79 @@ def _match_ptx_vec4_map(
       return _check_expr_no_iv(e.cond) and _check_expr_no_iv(e.when_true) and _check_expr_no_iv(e.when_false)
     return False
 
-  for s in gs_inner:
-    if isinstance(s, (ir.Comment, ir.ReleaseScope)):
-      continue
-    if isinstance(s, ir.Assign):
-      if s.var.uid in local_assigned:
-        return None
-      local_assigned.add(s.var.uid)
-      if s.var.type.kind == "i" and not any(isinstance(x, ir.Load) for x in ir.walk_expr(s.value)):
-        ok, base = _affine_unit_base(s.value, gs_iv.uid, affine_vars)
-        if ok and base is not None:
-          affine_vars[s.var.uid] = base
+  def _check_stmts(stmts: list[ir.Stmt]) -> bool:
+    nonlocal n_vec_mem
+    for s in stmts:
+      if isinstance(s, (ir.Comment, ir.ReleaseScope)):
+        continue
+      if isinstance(s, ir.Assign):
+        if s.var.uid in local_assigned:
+          return False
+        local_assigned.add(s.var.uid)
+        if (
+          gs_kind == "flat"
+          and s.var.type.kind == "i"
+          and isinstance(s.value, ir.Prim)
+          and s.value.op == "floordiv"
+          and isinstance(s.value.args[0], ir.Var)
+          and s.value.args[0].uid == gs_iv.uid
+          and (
+            isinstance(s.value.args[1], ir.Const)
+            or (
+              isinstance(s.value.args[1], ir.Var)
+              and s.value.args[1].uid not in local_assigned
+              and s.value.args[1].uid != gs_iv.uid
+            )
+          )
+        ):
+          # floordiv(iv + k, D) == floordiv(iv, D) for k in 0..3 whenever (iv & 3) == 0 and (D & 3) == 0
+          d_expr = s.value.args[1]
+          if_bounds.append(d_expr)
+          div_dims.append(d_expr)
           continue
-      if not _check_expr_no_iv(s.value):
-        return None
-    elif isinstance(s, ir.Store):
-      if s.atomic is not None or s.buf.type.elt.name != "float32":
-        return None
-      ok, base = _affine_unit_base(s.index, gs_iv.uid, affine_vars)
-      if not ok or base is None:
-        return None
-      if not _check_expr_no_iv(s.value):
-        return None
-      n_vec_mem += 1
-      vec_pairs.append((s.buf, base))
-      store_buf_idx.setdefault(s.buf.uid, []).append((s.buf.uid, repr(s.index)))
-    else:
-      return None
+        if s.var.type.kind == "i" and not any(isinstance(x, ir.Load) for x in ir.walk_expr(s.value)):
+          ok, base = _affine_unit_base(s.value, gs_iv.uid, affine_vars)
+          if ok and base is not None:
+            affine_vars[s.var.uid] = base
+            continue
+        if not _check_expr_no_iv(s.value):
+          return False
+      elif isinstance(s, ir.Store):
+        if s.atomic is not None or s.buf.type.elt.name != "float32":
+          return False
+        ok, base = _affine_unit_base(s.index, gs_iv.uid, affine_vars)
+        if not ok or base is None:
+          return False
+        if not _check_expr_no_iv(s.value):
+          return False
+        n_vec_mem += 1
+        vec_pairs.append((s.buf, base))
+        store_buf_idx.setdefault(s.buf.uid, []).append((s.buf.uid, repr(s.index)))
+      elif (
+        gs_kind == "flat"
+        and isinstance(s, ir.If)
+        and isinstance(s.cond, ir.Prim)
+        and s.cond.op == "lt"
+        and isinstance(s.cond.args[0], ir.Var)
+        and s.cond.args[0].uid == gs_iv.uid
+        and (
+          isinstance(s.cond.args[1], ir.Const)
+          or (
+            isinstance(s.cond.args[1], ir.Var)
+            and s.cond.args[1].uid not in local_assigned
+            and s.cond.args[1].uid != gs_iv.uid
+          )
+        )
+      ):
+        if_bounds.append(s.cond.args[1])
+        if not _check_stmts(s.then) or not _check_stmts(s.orelse):
+          return False
+      else:
+        return False
+    return True
+
+  if not _check_stmts(gs_inner):
+    return None
 
   if n_vec_mem == 0:
     return None
@@ -2127,13 +2207,20 @@ def _match_ptx_vec4_map(
       seen_align.add(key)
       uniq_pairs.append((b, base))
   if gs_kind == "flat":
-    # Require flat bases to be loop-invariant so alignment is checked ONCE before the loop
-    for _b, base in uniq_pairs:
+    # Require flat bases to be loop-invariant (so alignment is checked ONCE before the loop),
+    # OR provably a multiple of 4 whenever the guarded divisor(s) D satisfy (D & 3) == 0.
+    checked_pairs: list[tuple[ir.Var, ir.Expr]] = []
+    for b, base in uniq_pairs:
       if any(isinstance(x, ir.Var) and x.uid in local_assigned for x in ir.walk_expr(base)):
-        return None
+        if not any(_is_mult_of_c_or_4(base, d) for d in div_dims):
+          return None
+        checked_pairs.append((b, ir.Const(0, ops.I)))
+      else:
+        checked_pairs.append((b, base))
+    uniq_pairs = checked_pairs
   elif len(uniq_pairs) > 16:
     return None
-  return affine_vars, uniq_pairs
+  return affine_vars, uniq_pairs, if_bounds
 
 
 def _emit_ptx_vec4_stmts(
@@ -2223,32 +2310,51 @@ def _emit_ptx_vec4_stmts(
       return (out_r[0], out_r[1], out_r[2], out_r[3])
     raise PtxUnsupported(f"vec4 unsupported expr {type(e).__name__}")
 
-  for s in gs_inner:
-    if isinstance(s, (ir.Comment, ir.ReleaseScope)):
-      continue
-    if isinstance(s, ir.Assign):
-      if s.var.uid in affine_vars:
+  def _emit_v4_stmts(stmts: list[ir.Stmt]) -> None:
+    for s in stmts:
+      if isinstance(s, (ir.Comment, ir.ReleaseScope)):
         continue
-      val_r = _eval_v4(s.value)
-      if isinstance(val_r, tuple):
-        lane_regs[s.var.uid] = val_r
-      else:
-        dst_r = em.ensure_var_reg(s.var)
-        em.emit_mov(dst_r, val_r, s.var.type)
-    elif isinstance(s, ir.Store):
-      ok, base = _affine_unit_base(s.index, gs_iv.uid, affine_vars)
-      assert ok and base is not None
-      val_r = _eval_v4(s.value)
-      if isinstance(val_r, tuple):
-        v0, v1, v2, v3 = val_r
-      else:
-        v0 = v1 = v2 = v3 = val_r
-      addr_r = _addr_f32_v4(s.buf, base)
-      em.emit(
-        f"st.global.v4.f32 [{addr_r}], {{{v0}, {v1}, {v2}, {v3}}};",
-        uses=(addr_r, v0, v1, v2, v3),
-        side_effect=True,
-      )
+      if isinstance(s, ir.Assign):
+        if s.var.uid in affine_vars:
+          continue
+        val_r = _eval_v4(s.value)
+        if isinstance(val_r, tuple):
+          lane_regs[s.var.uid] = val_r
+        else:
+          dst_r = em.ensure_var_reg(s.var)
+          em.emit_mov(dst_r, val_r, s.var.type)
+      elif isinstance(s, ir.Store):
+        ok, base = _affine_unit_base(s.index, gs_iv.uid, affine_vars)
+        assert ok and base is not None
+        val_r = _eval_v4(s.value)
+        if isinstance(val_r, tuple):
+          v0, v1, v2, v3 = val_r
+        else:
+          v0 = v1 = v2 = v3 = val_r
+        addr_r = _addr_f32_v4(s.buf, base)
+        em.emit(
+          f"st.global.v4.f32 [{addr_r}], {{{v0}, {v1}, {v2}, {v3}}};",
+          uses=(addr_r, v0, v1, v2, v3),
+          side_effect=True,
+        )
+      elif isinstance(s, ir.If) and isinstance(s.cond, ir.Prim) and s.cond.op == "lt":
+        bnd_r = em._to_i64(em.expr(s.cond.args[1]), s.cond.args[1].type)
+        p_br = em.new_pred()
+        l_else = em.new_label("L_v4if_else")
+        l_end = em.new_label("L_v4if_end")
+        em.emit(f"setp.lt.s64 {p_br}, {iv_r}, {bnd_r};", defs=(p_br,), uses=(iv_r, bnd_r))
+        em.emit(f"@!{p_br} bra {l_else};", uses=(p_br,), side_effect=True)
+        em._cse.clear()
+        load_v4_cache.clear()
+        _emit_v4_stmts(s.then)
+        em.emit(f"bra {l_end};", side_effect=True)
+        em.emit_label(l_else)
+        load_v4_cache.clear()
+        _emit_v4_stmts(s.orelse)
+        em.emit_label(l_end)
+        load_v4_cache.clear()
+
+  _emit_v4_stmts(gs_inner)
   em._cse.clear()
 
 
@@ -2296,8 +2402,8 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     if gs_kind == "flat":
       iv_r = em.ensure_var_reg(gs_iv)
       if vec4_match is not None:
-        affine_vars, uniq_pairs = vec4_match
-        # Check loop-invariant 16-byte alignment across all vectorized buffers once before the loop
+        affine_vars, uniq_pairs, if_bounds = vec4_match
+        # Check loop-invariant 16-byte alignment across all vectorized buffers & If-tree bounds once before the loop
         align_or = em.new_b64()
         em.emit(f"mov.u64 {align_or}, 0;", defs=(align_or,))
         for b_var, base_e in uniq_pairs:
@@ -2311,6 +2417,11 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
             em.emit(f"shl.b64 {boff}, {br}, 2;", defs=(boff,), uses=(br,))
             em.emit(f"add.u64 {baddr}, {ptr_r}, {boff};", defs=(baddr,), uses=(ptr_r, boff))
             em.emit(f"or.b64 {align_or}, {align_or}, {baddr};", defs=(align_or,), uses=(align_or, baddr))
+        for bnd_e in if_bounds:
+          br = em._to_i64(em.expr(bnd_e), bnd_e.type)
+          bsh = em.new_b64()
+          em.emit(f"shl.b64 {bsh}, {br}, 2;", defs=(bsh,), uses=(br,))
+          em.emit(f"or.b64 {align_or}, {align_or}, {bsh};", defs=(align_or,), uses=(align_or, bsh))
         align_lo = em.new_b64()
         p_al = em.new_pred()
         l_scalar = em.new_label("L_gsv4_scalar")
@@ -2368,7 +2479,7 @@ def _emit_plain_parloop_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
       w_r = em._to_i64(em.expr(gs_w), gs_w.type)
       w_desc = _prepare_ptx_divmod_dim(em, gs_w, dim_reg=w_r)
       if vec4_match is not None:
-        affine_vars, uniq_pairs = vec4_match
+        affine_vars, uniq_pairs, _ = vec4_match
         w_lo = em.new_b64()
         p_w4 = em.new_pred()
         l_scalar = em.new_label("L_gsc4_scalar")
@@ -2651,6 +2762,384 @@ def _emit_ptx_unravel(
   em.emit(f"mov.b64 {idx0_r}, {coord_r};", defs=(idx0_r,), uses=(coord_r,))
 
 
+def _flatten_row_major_red_axes(
+  red_index: tuple[ir.Var, ...],
+  red_shape: tuple[ir.Expr, ...],
+  red_body: list[ir.Stmt],
+  folds: list[ir.Fold],
+) -> tuple[ir.Var, list[ir.Stmt], list[ir.Fold]] | None:
+  """When a multi-axis column reduction only uses ``red_index`` via row-major flat
+  expressions ``i0*D1 + i1`` or ``i0*(D1*S) + i1*S`` (e.g. ``(b*T + t)*C + col``),
+  rewrite those directly in terms of a single ``flat_row`` variable so the PTX inner
+  loop eliminates all per-iteration 64-bit div/mod unravels."""
+  if len(red_index) != 2:
+    return None
+  i0, i1 = red_index
+  d1 = red_shape[1]
+  d1_key = repr(d1)
+  idx_uids = {i0.uid, i1.uid}
+  flat_v = ir.Var("col_flat_r", ops.I)
+
+  def _mul_other(e: ir.Expr, target_uid: int) -> ir.Expr | None:
+    if isinstance(e, ir.Var) and e.uid == target_uid:
+      return ops.ONE
+    if isinstance(e, ir.Prim) and e.op == "mul":
+      if isinstance(e.args[0], ir.Var) and e.args[0].uid == target_uid:
+        return e.args[1]
+      if isinstance(e.args[1], ir.Var) and e.args[1].uid == target_uid:
+        return e.args[0]
+    return None
+
+  def _strip_factor_d1(e: ir.Expr) -> ir.Expr | None:
+    if repr(e) == d1_key:
+      return ops.ONE
+    if isinstance(e, ir.Prim) and e.op == "mul":
+      if repr(e.args[0]) == d1_key:
+        return e.args[1]
+      if repr(e.args[1]) == d1_key:
+        return e.args[0]
+      r0 = _strip_factor_d1(e.args[0])
+      if r0 is not None:
+        return e.args[1] if (isinstance(r0, ir.Const) and r0.value == 1) else ops.imul(r0, e.args[1])
+      r1 = _strip_factor_d1(e.args[1])
+      if r1 is not None:
+        return e.args[0] if (isinstance(r1, ir.Const) and r1.value == 1) else ops.imul(e.args[0], r1)
+    return None
+
+  def _rw_expr(e: ir.Expr) -> ir.Expr:
+    if isinstance(e, ir.Prim) and e.op == "add":
+      terms: list[ir.Expr] = []
+
+      def _flat(x: ir.Expr) -> None:
+        if isinstance(x, ir.Prim) and x.op == "add":
+          _flat(x.args[0])
+          _flat(x.args[1])
+        else:
+          terms.append(x)
+
+      _flat(e)
+      t0_idx = -1
+      t1_idx = -1
+      s_match: ir.Expr | None = None
+      for a_i, ta in enumerate(terms):
+        m0 = _mul_other(ta, i0.uid)
+        if m0 is None:
+          continue
+        s0 = _strip_factor_d1(m0)
+        if s0 is None:
+          continue
+        for b_i, tb in enumerate(terms):
+          if b_i == a_i:
+            continue
+          s1 = _mul_other(tb, i1.uid)
+          if s1 is not None and repr(s0) == repr(s1):
+            t0_idx, t1_idx, s_match = a_i, b_i, s1
+            break
+        if t0_idx >= 0:
+          break
+      if t0_idx >= 0 and t1_idx >= 0 and s_match is not None:
+        repl: ir.Expr = flat_v if (isinstance(s_match, ir.Const) and s_match.value == 1) else ops.imul(flat_v, s_match)
+        rest = [_rw_expr(t) for ti, t in enumerate(terms) if ti not in (t0_idx, t1_idx)]
+        acc = repl
+        for r_t in rest:
+          acc = ops.iadd(acc, r_t)
+        return acc
+      return ir.Prim("add", (_rw_expr(e.args[0]), _rw_expr(e.args[1])), e.type)
+    if isinstance(e, ir.Prim):
+      return ir.Prim(e.op, tuple(_rw_expr(a) for a in e.args), e.type)
+    if isinstance(e, ir.Load):
+      return ir.Load(e.buf, _rw_expr(e.index))
+    if isinstance(e, ir.Cast):
+      return ir.Cast(_rw_expr(e.arg), e.type)
+    return e
+
+  new_body: list[ir.Stmt] = []
+  for st in red_body:
+    if isinstance(st, ir.Assign):
+      new_body.append(ir.Assign(st.var, _rw_expr(st.value)))
+    elif isinstance(st, ir.Comment):
+      new_body.append(st)
+    else:
+      return None
+  new_folds = [
+    replace(f, value=_rw_expr(f.value), carries=[replace(c, value=_rw_expr(c.value)) for c in f.carries]) for f in folds
+  ]
+  for st in new_body:
+    for ex in ir.stmt_exprs(st):
+      if any(isinstance(x, ir.Var) and x.uid in idx_uids for x in ir.walk_expr(ex)):
+        return None
+  for f in new_folds:
+    for ex in (f.value, *(c.value for c in f.carries)):
+      if any(isinstance(x, ir.Var) and x.uid in idx_uids for x in ir.walk_expr(ex)):
+        return None
+  return flat_v, new_body, new_folds
+
+
+def _is_mult_of_c_or_4(expr: ir.Expr, c_expr: ir.Expr) -> bool:
+  """Return True if ``expr`` is provably a multiple of 4 whenever ``(c_expr & 3) == 0``."""
+  if repr(expr) == repr(c_expr):
+    return True
+  if isinstance(expr, ir.Const):
+    return isinstance(expr.value, int) and (int(expr.value) & 3) == 0
+  if isinstance(expr, ir.Cast):
+    return expr.type.kind in ("i", "u") and expr.arg.type.kind in ("i", "u") and _is_mult_of_c_or_4(expr.arg, c_expr)
+  if isinstance(expr, ir.Prim):
+    if expr.op == "mul" and len(expr.args) == 2:
+      return _is_mult_of_c_or_4(expr.args[0], c_expr) or _is_mult_of_c_or_4(expr.args[1], c_expr)
+    if expr.op in ("add", "sub") and len(expr.args) == 2:
+      return _is_mult_of_c_or_4(expr.args[0], c_expr) and _is_mult_of_c_or_4(expr.args[1], c_expr)
+    if expr.op == "neg" and len(expr.args) == 1:
+      return _is_mult_of_c_or_4(expr.args[0], c_expr)
+  return False
+
+
+def _split_col_red_align_guards(
+  expr: ir.Expr,
+  c_expr: ir.Expr,
+  param_uids: frozenset[int],
+) -> list[ir.Expr] | None:
+  """Return loop-invariant scalar expressions whose ``(e & 3) == 0`` guarantees ``(expr & 3) == 0``
+  whenever ``(c_expr & 3) == 0``, or ``None`` if ``expr`` cannot be statically/entry-guarded."""
+  if _is_mult_of_c_or_4(expr, c_expr):
+    return []
+  terms: list[ir.Expr] = []
+
+  def _collect(e: ir.Expr) -> None:
+    if isinstance(e, ir.Prim) and e.op in ("add", "sub") and len(e.args) == 2:
+      _collect(e.args[0])
+      _collect(e.args[1])
+    elif isinstance(e, ir.Prim) and e.op == "neg" and len(e.args) == 1:
+      _collect(e.args[0])
+    else:
+      terms.append(e)
+
+  _collect(expr)
+  guards: list[ir.Expr] = []
+  for t in terms:
+    if _is_mult_of_c_or_4(t, c_expr):
+      continue
+    if all(
+      (isinstance(x, ir.Var) and x.uid in param_uids)
+      or isinstance(x, ir.Const)
+      or (isinstance(x, ir.Prim) and x.op in ("add", "sub", "mul", "neg"))
+      or (isinstance(x, ir.Cast) and x.type.kind in ("i", "u"))
+      for x in ir.walk_expr(t)
+    ):
+      guards.append(t)
+    else:
+      return None
+  return guards
+
+
+def _match_col_red_vec4(
+  col_var: ir.Var,
+  c_expr: ir.Expr,
+  step_body: list[ir.Stmt],
+  step_folds: list[ir.Fold],
+  param_uids: frozenset[int] = frozenset(),
+) -> tuple[list[ir.Var], list[ir.Expr]] | None:
+  """Check whether a column_reduce step body can be vectorized 4-wide along ``col_var``
+  using 128-bit ``v4.f32`` loads and stores.
+
+  Returns ``(vec_bufs, align_exprs)`` (float32 buffers to guard for 16-byte alignment and
+  loop-invariant offset expressions to guard for 4-element alignment at kernel entry),
+  or ``None`` if not eligible.
+  """
+  col_uid = col_var.uid
+  affine_vars: dict[int, ir.Expr] = {}
+  vec_bufs: list[ir.Var] = []
+  vec_buf_uids: set[int] = set()
+  align_exprs: list[ir.Expr] = []
+  seen_align: set[str] = set()
+  n_vec_mem = 0
+
+  def _add_guards(base: ir.Expr) -> bool:
+    guards = _split_col_red_align_guards(base, c_expr, param_uids)
+    if guards is None:
+      return False
+    for g in guards:
+      gk = repr(g)
+      if gk not in seen_align:
+        seen_align.add(gk)
+        align_exprs.append(g)
+    return True
+
+  def _check_expr(e: ir.Expr) -> bool:
+    nonlocal n_vec_mem
+    if isinstance(e, ir.Load):
+      ok, base = _affine_unit_base(e.index, col_uid, affine_vars)
+      if not ok:
+        return False
+      if base is not None:
+        if e.buf.type.elt.name != "float32" or not _add_guards(base):
+          return False
+        n_vec_mem += 1
+        if e.buf.uid not in vec_buf_uids:
+          vec_buf_uids.add(e.buf.uid)
+          vec_bufs.append(e.buf)
+      return True
+    if isinstance(e, ir.Var):
+      return e.uid != col_uid and e.uid not in affine_vars
+    if isinstance(e, ir.Const):
+      return True
+    if isinstance(e, ir.Prim):
+      return all(_check_expr(a) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return _check_expr(e.arg)
+    return False
+
+  assigned_uids: set[int] = set()
+  for s in step_body:
+    if isinstance(s, (ir.Comment, ir.ReleaseScope)):
+      continue
+    if isinstance(s, ir.Assign):
+      if s.var.uid in assigned_uids:
+        return None
+      assigned_uids.add(s.var.uid)
+      if s.var.type.kind == "i" and not any(isinstance(x, ir.Load) for x in ir.walk_expr(s.value)):
+        ok, base = _affine_unit_base(s.value, col_uid, affine_vars)
+        if ok and base is not None:
+          affine_vars[s.var.uid] = base
+          continue
+      if not _check_expr(s.value):
+        return None
+    elif isinstance(s, ir.Store):
+      if s.atomic is not None or s.buf.type.elt.name != "float32":
+        return None
+      ok, base = _affine_unit_base(s.index, col_uid, affine_vars)
+      if not ok or base is None or not _add_guards(base):
+        return None
+      if not _check_expr(s.value):
+        return None
+      n_vec_mem += 1
+      if s.buf.uid not in vec_buf_uids:
+        vec_buf_uids.add(s.buf.uid)
+        vec_bufs.append(s.buf)
+    else:
+      return None
+
+  for f in step_folds:
+    if f.carries or not _check_expr(f.value):
+      return None
+
+  return (vec_bufs, align_exprs) if n_vec_mem > 0 else None
+
+
+def _emit_col_red_vec4_step(
+  em: PtxEmitter,
+  col_var: ir.Var,
+  col4_r: str,
+  step_body: list[ir.Stmt],
+  step_folds: list[ir.Fold],
+  infos: list,
+  v4_accs: list[list[str]],
+) -> None:
+  """Emit one 4-column vectorized step of ``column_reduce`` using ``v4.f32`` loads/stores."""
+  col_uid = col_var.uid
+  affine_vars: dict[int, ir.Expr] = {}
+  v4_vars: dict[int, tuple[str, str, str, str]] = {}
+  v4_ro_loads: dict[tuple[int, str], tuple[str, str, str, str]] = {}
+
+  def _v4_addr(buf: ir.Var, base_expr: ir.Expr) -> str:
+    base_ptr = em.buf_regs.get(buf.uid)
+    if base_ptr is None:
+      raise PtxUnsupported(f"unmapped buffer {buf.name}")
+    if isinstance(base_expr, ir.Const) and base_expr.value == 0:
+      idx_r = col4_r
+    else:
+      b_r = em._to_i64(em.expr(base_expr), base_expr.type)
+      idx_r = em.new_b64()
+      em.emit(f"add.s64 {idx_r}, {b_r}, {col4_r};", defs=(idx_r,), uses=(b_r, col4_r))
+    off_r = em.new_b64()
+    addr_r = em.new_b64()
+    em.emit(f"shl.b64 {off_r}, {idx_r}, 2;", defs=(off_r,), uses=(idx_r,))
+    em.emit(f"add.u64 {addr_r}, {base_ptr}, {off_r};", defs=(addr_r,), uses=(base_ptr, off_r))
+    return addr_r
+
+  def _eval_v4(e: ir.Expr) -> tuple[str, str, str, str] | str:
+    if isinstance(e, ir.Const):
+      return em.expr(e)
+    if isinstance(e, ir.Var):
+      if e.uid in v4_vars:
+        return v4_vars[e.uid]
+      return em.expr(e)
+    if isinstance(e, ir.Load):
+      ok, base = _affine_unit_base(e.index, col_uid, affine_vars)
+      assert ok
+      if base is None:
+        return em.expr(e)
+      is_ro = e.buf.uid in em.ro_bufs
+      lkey = (e.buf.uid, repr(base))
+      if is_ro and lkey in v4_ro_loads:
+        return v4_ro_loads[lkey]
+      addr_r = _v4_addr(e.buf, base)
+      r0, r1, r2, r3 = em.new_f32(), em.new_f32(), em.new_f32(), em.new_f32()
+      ld_op = "ld.global.nc.v4.f32" if is_ro else "ld.global.v4.f32"
+      em.emit(f"{ld_op} {{{r0}, {r1}, {r2}, {r3}}}, [{addr_r}];", defs=(r0, r1, r2, r3), uses=(addr_r,))
+      tup = (r0, r1, r2, r3)
+      if is_ro:
+        v4_ro_loads[lkey] = tup
+      return tup
+    if isinstance(e, ir.Prim):
+      arg_vals = [_eval_v4(a) for a in e.args]
+      if not any(isinstance(v, tuple) for v in arg_vals):
+        return em.expr(e)
+      out_r: list[str] = []
+      for k in range(4):
+        k_args: list[ir.Expr] = []
+        for a, av in zip(e.args, arg_vals, strict=True):
+          tv = ir.Var(f"_crv4_{k}", a.type)
+          em.var_regs[tv.uid] = av[k] if isinstance(av, tuple) else av
+          k_args.append(tv)
+        out_r.append(em.expr(ir.Prim(e.op, tuple(k_args), e.type)))
+      return (out_r[0], out_r[1], out_r[2], out_r[3])
+    if isinstance(e, ir.Cast):
+      av = _eval_v4(e.arg)
+      if not isinstance(av, tuple):
+        return em.expr(e)
+      out_r = []
+      for k in range(4):
+        tv = ir.Var(f"_crv4c_{k}", e.arg.type)
+        em.var_regs[tv.uid] = av[k]
+        out_r.append(em.expr(ir.Cast(tv, e.type)))
+      return (out_r[0], out_r[1], out_r[2], out_r[3])
+    raise PtxUnsupported(f"unsupported v4 col_red expr {type(e).__name__}")
+
+  for s in step_body:
+    if isinstance(s, (ir.Comment, ir.ReleaseScope)):
+      continue
+    if isinstance(s, ir.Assign):
+      if s.var.type.kind == "i" and not any(isinstance(x, ir.Load) for x in ir.walk_expr(s.value)):
+        ok, base = _affine_unit_base(s.value, col_uid, affine_vars)
+        if ok and base is not None:
+          affine_vars[s.var.uid] = base
+          continue
+      vr = _eval_v4(s.value)
+      if isinstance(vr, tuple):
+        v4_vars[s.var.uid] = vr
+      else:
+        dst = em.ensure_var_reg(s.var)
+        em.emit_mov(dst, vr, s.var.type)
+    elif isinstance(s, ir.Store):
+      ok, base = _affine_unit_base(s.index, col_uid, affine_vars)
+      assert ok and base is not None
+      addr_r = _v4_addr(s.buf, base)
+      vr = _eval_v4(s.value)
+      v0, v1, v2, v3 = vr if isinstance(vr, tuple) else (vr, vr, vr, vr)
+      em.emit(
+        f"st.global.v4.f32 [{addr_r}], {{{v0}, {v1}, {v2}, {v3}}};",
+        uses=(addr_r, v0, v1, v2, v3),
+        side_effect=True,
+      )
+
+  for fi, (f, info) in enumerate(zip(step_folds, infos, strict=True)):
+    vr = _eval_v4(f.value)
+    vals = vr if isinstance(vr, tuple) else (vr, vr, vr, vr)
+    for k in range(4):
+      out_k = em.emit_fold_combine_regs(f, info, [v4_accs[fi][k]], [vals[k]])
+      em.emit_mov(v4_accs[fi][k], out_k[0], f.a.type)
+
+
 def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
   """Emit the column tile's lane mapping, generalized monoid fold body and block reduction."""
   cp = plan.loop.column_reduce
@@ -2670,18 +3159,55 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   em = PtxEmitter(arch=arch, ro_bufs=ro_bufs, approx_math=bool(plan.extra.get("approx_math", False)))
   params, _, _ = em.load_params(plan.scalars, plan.bufs)
 
-  def coordinate(name: str) -> ir.Var:
+  def coordinate(name: str) -> tuple[ir.Var, str]:
     var = ir.Var(name, ops.I)
     narrow = em.new_b32()
     reg = em.ensure_var_reg(var)
     em.emit(f"mov.u32 {narrow}, %{name}.x;", defs=(narrow,))
     em.emit(f"cvt.u64.u32 {reg}, {narrow};", defs=(reg,), uses=(narrow,))
-    return var
+    return var, narrow
 
-  tid, block = coordinate("tid"), coordinate("ctaid")
+  tid, tid32 = coordinate("tid")
+  block, blk32 = coordinate("ctaid")
   tid_r = em.ensure_var_reg(tid)
-  column = ops.iadd(ops.imul(ops.idiv(block, cp.partitions), columns), ops.imod(tid, columns))
-  em.stmt(ir.Assign(cp.column_index, column))
+
+  def _u32_div_const(src32: str, c: int) -> str:
+    q32 = em.new_b32()
+    if c == 1:
+      em.emit(f"mov.b32 {q32}, {src32};", defs=(q32,), uses=(src32,))
+    elif c & (c - 1) == 0:
+      em.emit(f"shr.u32 {q32}, {src32}, {c.bit_length() - 1};", defs=(q32,), uses=(src32,))
+    else:
+      em.emit(f"div.u32 {q32}, {src32}, {c};", defs=(q32,), uses=(src32,))
+    q64 = em.new_b64()
+    em.emit(f"cvt.u64.u32 {q64}, {q32};", defs=(q64,), uses=(q32,))
+    return q64
+
+  def _u32_rem_const(src32: str, c: int) -> str:
+    r32 = em.new_b32()
+    if c == 1:
+      em.emit(f"mov.u32 {r32}, 0;", defs=(r32,))
+    elif c & (c - 1) == 0:
+      em.emit(f"and.b32 {r32}, {src32}, {c - 1};", defs=(r32,), uses=(src32,))
+    else:
+      em.emit(f"rem.u32 {r32}, {src32}, {c};", defs=(r32,), uses=(src32,))
+    r64 = em.new_b64()
+    em.emit(f"cvt.u64.u32 {r64}, {r32};", defs=(r64,), uses=(r32,))
+    return r64
+
+  blk_col_r = _u32_div_const(blk32, cp.partitions)
+  tid_col_r = _u32_rem_const(tid32, columns)
+  col_r = em.ensure_var_reg(cp.column_index)
+  blk_col_scaled = em.new_b64()
+  if columns & (columns - 1) == 0:
+    em.emit(
+      f"shl.b64 {blk_col_scaled}, {blk_col_r}, {columns.bit_length() - 1};",
+      defs=(blk_col_scaled,),
+      uses=(blk_col_r,),
+    )
+  else:
+    em.emit(f"mul.lo.s64 {blk_col_scaled}, {blk_col_r}, {columns};", defs=(blk_col_scaled,), uses=(blk_col_r,))
+  em.emit(f"add.s64 {col_r}, {blk_col_scaled}, {tid_col_r};", defs=(col_r,), uses=(blk_col_scaled, tid_col_r))
   live = ops.cmp("lt", cp.column_index, cp.columns)
   live_r = em.expr(live)
 
@@ -2737,10 +3263,13 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
       r = em.ensure_var_reg(v)
       em.emit_zero_reg(r, v.type)
 
-  def _emit_step_body() -> None:
-    _init_locals(red.body, {v.uid for v in red.index})
-    em.block(red.body)
-    for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
+  def _emit_step_body(step_body=None, step_folds=None, extra_skip=None) -> None:
+    sb = red.body if step_body is None else step_body
+    sf = folds if step_folds is None else step_folds
+    sk = {v.uid for v in red.index} if extra_skip is None else extra_skip
+    _init_locals(sb, sk)
+    em.block(sb)
+    for fi, (f, info, st_types) in enumerate(zip(sf, infos, acc_types, strict=True)):
       st_exprs = [f.value, *(cy.value for cy in f.carries)]
       rhs_regs: list[str] = []
       for se, st_t in zip(st_exprs, st_types, strict=True):
@@ -2769,6 +3298,236 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     if has_unseeded:
       em.emit(f"mov.b32 {has_r}, 1;", defs=(has_r,))
 
+  # Pre-compute shared memory layout for every state register (shared between v4 and scalar paths)
+  scratch_decls: list[str] = []
+  slot_addrs: list[list[tuple[str, int, ScalarType]]] = []
+  slot_bases: list[list[str]] = []
+  for fi, st_types in enumerate(acc_types):
+    f_slots: list[tuple[str, int, ScalarType]] = []
+    f_bases: list[str] = []
+    for si, st_t in enumerate(st_types):
+      slot_size = 1 if st_t.name == "bool" else (4 if st_t.low_precision else st_t.itemsize)
+      align = max(slot_size, 16 if (slot_size == 4 and columns == 32) else 1)
+      sym = f"scratch_{fi}_{si}"
+      scratch_decls.append(f".shared .align {align} .b8 {sym}[{threads * slot_size}];")
+      step = em.new_b64()
+      if slot_size & (slot_size - 1) == 0:
+        if slot_size == 1:
+          em.emit(f"mov.b64 {step}, {tid_r};", defs=(step,), uses=(tid_r,))
+        else:
+          em.emit(f"shl.b64 {step}, {tid_r}, {slot_size.bit_length() - 1};", defs=(step,), uses=(tid_r,))
+      else:
+        em.emit(f"mul.lo.s64 {step}, {tid_r}, {slot_size};", defs=(step,), uses=(tid_r,))
+      base = em.new_b64()
+      addr = em.new_b64()
+      em.emit(f"mov.u64 {base}, {sym};", defs=(base,))
+      em.emit(f"add.u64 {addr}, {base}, {step};", defs=(addr,), uses=(base, step))
+      f_slots.append((addr, slot_size, st_t))
+      f_bases.append(base)
+    slot_addrs.append(f_slots)
+    slot_bases.append(f_bases)
+
+  l_tree_reduce = em.new_label("L_col_tree_reduce")
+  flat_opt = (
+    _flatten_row_major_red_axes(red.index, red.shape, red.body, folds)
+    if (cp.partitions > 1 and len(red.index) > 1)
+    else None
+  )
+
+  # Optional 128-bit v4.f32 fast path (8 col-lanes x 32 row-lanes = 256 threads, same 32 cols/CTA!)
+  v4_match: tuple[list[ir.Var], list[ir.Expr]] | None = None
+  if (
+    cp.partitions > 1
+    and columns == 32
+    and threads == 256
+    and not cp.before
+    and not has_unseeded
+    and all(len(st) == 1 and st[0].name == "float32" for st in acc_types)
+    and all(info.has_safe_identity for info in infos)
+    and (len(red.index) == 1 or flat_opt is not None)
+    and len(red.body) <= 24
+  ):
+    v4_body = flat_opt[1] if flat_opt is not None else red.body
+    v4_folds = flat_opt[2] if flat_opt is not None else folds
+    param_uids = frozenset(v.uid for v in plan.scalars)
+    v4_match = _match_col_red_vec4(cp.column_index, cp.columns, v4_body, v4_folds, param_uids)
+
+  if v4_match is not None:
+    v4_vec_bufs, v4_align_exprs = v4_match
+    l_col_scalar = em.new_label("L_col_scalar")
+    c_lim_r = em._to_i64(em.expr(cp.columns), cp.columns.type)
+    # Guard: (C & 3) == 0 && blk_col_scaled + 32 <= C && all vec_bufs 16-byte aligned && offsets 4-aligned
+    c_mod4 = em.new_b64()
+    blk_end_c = em.new_b64()
+    p_c4 = em.new_pred()
+    p_blk_in = em.new_pred()
+    p_v4 = em.new_pred()
+    em.emit(f"and.b64 {c_mod4}, {c_lim_r}, 3;", defs=(c_mod4,), uses=(c_lim_r,))
+    em.emit(f"setp.eq.s64 {p_c4}, {c_mod4}, 0;", defs=(p_c4,), uses=(c_mod4,))
+    em.emit(f"add.s64 {blk_end_c}, {blk_col_scaled}, 32;", defs=(blk_end_c,), uses=(blk_col_scaled,))
+    em.emit(f"setp.le.s64 {p_blk_in}, {blk_end_c}, {c_lim_r};", defs=(p_blk_in,), uses=(blk_end_c, c_lim_r))
+    em.emit(f"and.pred {p_v4}, {p_c4}, {p_blk_in};", defs=(p_v4,), uses=(p_c4, p_blk_in))
+    for g_expr in v4_align_exprs:
+      g_r = em._to_i64(em.expr(g_expr), g_expr.type)
+      g_mod4 = em.new_b64()
+      p_g4 = em.new_pred()
+      em.emit(f"and.b64 {g_mod4}, {g_r}, 3;", defs=(g_mod4,), uses=(g_r,))
+      em.emit(f"setp.eq.s64 {p_g4}, {g_mod4}, 0;", defs=(p_g4,), uses=(g_mod4,))
+      em.emit(f"and.pred {p_v4}, {p_v4}, {p_g4};", defs=(p_v4,), uses=(p_v4, p_g4))
+    for vb in v4_vec_bufs:
+      bptr = em.buf_regs.get(vb.uid)
+      if bptr is None:
+        raise PtxUnsupported(f"unmapped buffer {vb.name}")
+      al_r = em.new_b64()
+      p_al = em.new_pred()
+      em.emit(f"and.b64 {al_r}, {bptr}, 15;", defs=(al_r,), uses=(bptr,))
+      em.emit(f"setp.eq.u64 {p_al}, {al_r}, 0;", defs=(p_al,), uses=(al_r,))
+      em.emit(f"and.pred {p_v4}, {p_v4}, {p_al};", defs=(p_v4,), uses=(p_v4, p_al))
+    em.emit(f"@!{p_v4} bra {l_col_scalar};", uses=(p_v4,), side_effect=True)
+
+    # 8 contiguous 4-float column lanes x 32 row lanes
+    tx4_32 = em.new_b32()
+    ty32_32 = em.new_b32()
+    tx4_off = em.new_b32()
+    tx4_64 = em.new_b64()
+    ty32_64 = em.new_b64()
+    col4_r = em.new_b64()
+    em.emit(f"and.b32 {tx4_32}, {tid32}, 7;", defs=(tx4_32,), uses=(tid32,))
+    em.emit(f"shr.u32 {ty32_32}, {tid32}, 3;", defs=(ty32_32,), uses=(tid32,))
+    em.emit(f"shl.b32 {tx4_off}, {tx4_32}, 2;", defs=(tx4_off,), uses=(tx4_32,))
+    em.emit(f"cvt.u64.u32 {tx4_64}, {tx4_off};", defs=(tx4_64,), uses=(tx4_off,))
+    em.emit(f"cvt.u64.u32 {ty32_64}, {ty32_32};", defs=(ty32_64,), uses=(ty32_32,))
+    em.emit(f"add.s64 {col4_r}, {blk_col_scaled}, {tx4_64};", defs=(col4_r,), uses=(blk_col_scaled, tx4_64))
+
+    v4_accs: list[list[str]] = []
+    for info, st_types in zip(infos, acc_types, strict=True):
+      id_c = fold_identity(info.primitive_op, st_types[0])
+      assert id_c is not None
+      a4 = [em.new_f32() for _ in range(4)]
+      for r in a4:
+        em.emit_const_into(r, id_c.value, st_types[0])
+      v4_accs.append(a4)
+
+    size_e_v4: ir.Expr = ops.ONE
+    for dimension in red.shape:
+      size_e_v4 = ops.imul(size_e_v4, dimension)
+    size_v4 = em._to_i64(em.expr(size_e_v4), size_e_v4.type)
+    part_v4 = _u32_rem_const(blk32, cp.partitions)
+    p_c = cp.partitions
+    chunk_v4 = em.new_b64()
+    tmp_p4 = em.new_b64()
+    em.emit(f"add.s64 {tmp_p4}, {size_v4}, {p_c - 1};", defs=(tmp_p4,), uses=(size_v4,))
+    if p_c & (p_c - 1) == 0:
+      em.emit(f"shr.s64 {chunk_v4}, {tmp_p4}, {p_c.bit_length() - 1};", defs=(chunk_v4,), uses=(tmp_p4,))
+    else:
+      em.emit(f"div.s64 {chunk_v4}, {tmp_p4}, {p_c};", defs=(chunk_v4,), uses=(tmp_p4,))
+    tmp_l4 = em.new_b64()
+    tmp_l4b = em.new_b64()
+    em.emit(f"add.s64 {tmp_l4}, {chunk_v4}, 31;", defs=(tmp_l4,), uses=(chunk_v4,))
+    em.emit(f"shr.s64 {tmp_l4b}, {tmp_l4}, 5;", defs=(tmp_l4b,), uses=(tmp_l4,))
+    em.emit(f"shl.b64 {chunk_v4}, {tmp_l4b}, 5;", defs=(chunk_v4,), uses=(tmp_l4b,))
+
+    base_v4 = em.new_b64()
+    end_raw4 = em.new_b64()
+    end_v4 = em.new_b64()
+    flat_v4 = em.new_b64()
+    em.emit(f"mul.lo.s64 {base_v4}, {part_v4}, {chunk_v4};", defs=(base_v4,), uses=(part_v4, chunk_v4))
+    em.emit(f"add.s64 {end_raw4}, {base_v4}, {chunk_v4};", defs=(end_raw4,), uses=(base_v4, chunk_v4))
+    em.emit(f"min.s64 {end_v4}, {end_raw4}, {size_v4};", defs=(end_v4,), uses=(end_raw4, size_v4))
+    em.emit(f"add.s64 {flat_v4}, {base_v4}, {ty32_64};", defs=(flat_v4,), uses=(base_v4, ty32_64))
+
+    row_iv = flat_opt[0] if flat_opt is not None else red.index[0]
+    v4_body = flat_opt[1] if flat_opt is not None else red.body
+    v4_folds = flat_opt[2] if flat_opt is not None else folds
+
+    # 2x unrolled main loop (each thread does 2 x 4 = 8 floats = 32B/iter, 256B/warp/iter)
+    ulim_v4 = em.new_b64()
+    em.emit(f"sub.s64 {ulim_v4}, {end_v4}, 32;", defs=(ulim_v4,), uses=(end_v4,))
+    l_v4_uh = em.new_label("L_col_v4_uh")
+    l_v4_ue = em.new_label("L_col_v4_ue")
+    em.emit_label(l_v4_uh)
+    p_u4 = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_u4}, {flat_v4}, {ulim_v4};", defs=(p_u4,), uses=(flat_v4, ulim_v4))
+    em.emit(f"@{p_u4} bra {l_v4_ue};", uses=(p_u4,), side_effect=True)
+    for u_k in range(2):
+      em._cse.clear()
+      if u_k == 0:
+        fk4 = flat_v4
+      else:
+        fk4 = em.new_b64()
+        em.emit(f"add.s64 {fk4}, {flat_v4}, 32;", defs=(fk4,), uses=(flat_v4,))
+      em.var_regs[row_iv.uid] = fk4
+      _emit_col_red_vec4_step(em, cp.column_index, col4_r, v4_body, v4_folds, infos, v4_accs)
+    em.emit(f"add.s64 {flat_v4}, {flat_v4}, 64;", defs=(flat_v4,), uses=(flat_v4,))
+    em.emit(f"bra {l_v4_uh};", side_effect=True)
+    em.emit_label(l_v4_ue)
+
+    l_v4_th = em.new_label("L_col_v4_th")
+    l_v4_te = em.new_label("L_col_v4_te")
+    em.emit_label(l_v4_th)
+    p_t4 = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_t4}, {flat_v4}, {end_v4};", defs=(p_t4,), uses=(flat_v4, end_v4))
+    em.emit(f"@{p_t4} bra {l_v4_te};", uses=(p_t4,), side_effect=True)
+    em._cse.clear()
+    em.var_regs[row_iv.uid] = flat_v4
+    _emit_col_red_vec4_step(em, cp.column_index, col4_r, v4_body, v4_folds, infos, v4_accs)
+    em.emit(f"add.s64 {flat_v4}, {flat_v4}, 32;", defs=(flat_v4,), uses=(flat_v4,))
+    em.emit(f"bra {l_v4_th};", side_effect=True)
+    em.emit_label(l_v4_te)
+
+    # Warp shuffle reduction across the 4 rows within each warp (offsets 16, 8)
+    for off_shfl in (16, 8):
+      for fi, (f, info) in enumerate(zip(v4_folds, infos, strict=True)):
+        for k in range(4):
+          src_b = em.new_b32()
+          oth_b = em.new_b32()
+          oth_f = em.new_f32()
+          em.emit(f"mov.b32 {src_b}, {v4_accs[fi][k]};", defs=(src_b,), uses=(v4_accs[fi][k],))
+          em.emit(
+            f"shfl.sync.down.b32 {oth_b}, {src_b}, {off_shfl}, 31, 0xffffffff;",
+            defs=(oth_b,),
+            uses=(src_b,),
+            side_effect=True,
+          )
+          em.emit(f"mov.b32 {oth_f}, {oth_b};", defs=(oth_f,), uses=(oth_b,))
+          comb_k = em.emit_fold_combine_regs(f, info, [v4_accs[fi][k]], [oth_f])
+          em.emit_mov(v4_accs[fi][k], comb_k[0], f.a.type)
+
+    # Row-0 threads in each warp (tid32 & 24 == 0) store 4 floats into scratch[warp_id*32 + tx4*4 .. +3]
+    rw_mask = em.new_b32()
+    p_rw0 = em.new_pred()
+    l_v4_skip_st = em.new_label("L_col_v4_skip_st")
+    em.emit(f"and.b32 {rw_mask}, {tid32}, 24;", defs=(rw_mask,), uses=(tid32,))
+    em.emit(f"setp.ne.u32 {p_rw0}, {rw_mask}, 0;", defs=(p_rw0,), uses=(rw_mask,))
+    em.emit(f"@{p_rw0} bra {l_v4_skip_st};", uses=(p_rw0,), side_effect=True)
+    wid_v4 = em.new_b32()
+    wid_sh = em.new_b32()
+    tx4_sh = em.new_b32()
+    sh_boff32 = em.new_b32()
+    sh_boff64 = em.new_b64()
+    em.emit(f"shr.u32 {wid_v4}, {tid32}, 5;", defs=(wid_v4,), uses=(tid32,))
+    em.emit(f"shl.b32 {wid_sh}, {wid_v4}, 7;", defs=(wid_sh,), uses=(wid_v4,))
+    em.emit(f"shl.b32 {tx4_sh}, {tx4_32}, 4;", defs=(tx4_sh,), uses=(tx4_32,))
+    em.emit(f"add.u32 {sh_boff32}, {wid_sh}, {tx4_sh};", defs=(sh_boff32,), uses=(wid_sh, tx4_sh))
+    em.emit(f"cvt.u64.u32 {sh_boff64}, {sh_boff32};", defs=(sh_boff64,), uses=(sh_boff32,))
+    for fi in range(len(v4_folds)):
+      saddr = em.new_b64()
+      em.emit(f"add.u64 {saddr}, {slot_bases[fi][0]}, {sh_boff64};", defs=(saddr,), uses=(slot_bases[fi][0], sh_boff64))
+      a0, a1, a2, a3 = v4_accs[fi]
+      em.emit(
+        f"st.shared.v4.f32 [{saddr}], {{{a0}, {a1}, {a2}, {a3}}};",
+        uses=(saddr, a0, a1, a2, a3),
+        side_effect=True,
+      )
+    em.emit_label(l_v4_skip_st)
+    em.emit("bar.sync 0;", side_effect=True)
+    # Load per-thread scalar slot back into acc_regs and merge straight into shared tree reduction
+    for fi in range(len(v4_folds)):
+      ld_v = em.emit_shared_load(slot_addrs[fi][0][0], acc_types[fi][0])
+      em.emit_mov(acc_regs[fi][0], ld_v, acc_types[fi][0])
+    em.emit(f"bra {l_tree_reduce};", side_effect=True)
+    em.emit_label(l_col_scalar)
+
   # Guard per-thread fold loop under `live`
   l_skip_live = em.new_label("L_col_not_live")
   em.emit(f"@!{live_r} bra {l_skip_live};", uses=(live_r,), side_effect=True)
@@ -2777,14 +3536,15 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     em.block(cp.before)
     declared_uids |= set(defined_vars(cp.before))
 
-  lane = ops.idiv(tid, columns)
+  lane_r = _u32_div_const(tid32, columns)
+  lane = ir.Var("_col_lane", ops.I)
+  em.var_regs[lane.uid] = lane_r
   if cp.partitions > 1:
     size_e: ir.Expr = ops.ONE
     for dimension in red.shape:
       size_e = ops.imul(size_e, dimension)
     size_r = em._to_i64(em.expr(size_e), size_e.type)
-    part_r = em._to_i64(em.expr(ops.imod(block, cp.partitions)), ops.I)
-    lane_r = em._to_i64(em.expr(lane), ops.I)
+    part_r = _u32_rem_const(blk32, cp.partitions)
     # Contiguous row chunk per partition, rounded up to a multiple of `lanes`,
     # so each CTA sweeps contiguous rows in L2 instead of striding across the whole tensor.
     p_c = cp.partitions
@@ -2815,7 +3575,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     em.emit(f"add.s64 {end_raw}, {base_r}, {chunk_r};", defs=(end_raw,), uses=(base_r, chunk_r))
     em.emit(f"min.s64 {end_r}, {end_raw}, {size_r};", defs=(end_r,), uses=(end_raw, size_r))
     em.emit(f"add.s64 {start_r}, {base_r}, {lane_r};", defs=(start_r,), uses=(base_r, lane_r))
-    unravel_dims = _prepare_ptx_unravel_dims(em, red.shape) if len(red.index) > 1 else None
+    unravel_dims = _prepare_ptx_unravel_dims(em, red.shape) if (len(red.index) > 1 and flat_opt is None) else None
     flat_r = em.new_b64()
     em.emit(f"mov.b64 {flat_r}, {start_r};", defs=(flat_r,), uses=(start_r,))
     if not has_unseeded and len(red.body) <= 24:
@@ -2835,8 +3595,13 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
         else:
           f_k = em.new_b64()
           em.emit(f"add.s64 {f_k}, {flat_r}, {u_k * lanes};", defs=(f_k,), uses=(flat_r,))
-        _emit_ptx_unravel(em, f_k, red.index, red.shape, prepared=unravel_dims)
-        _emit_step_body()
+        if flat_opt is not None:
+          fv, fb, ff = flat_opt
+          em.var_regs[fv.uid] = f_k
+          _emit_step_body(fb, ff, {fv.uid})
+        else:
+          _emit_ptx_unravel(em, f_k, red.index, red.shape, prepared=unravel_dims)
+          _emit_step_body()
       em.emit(f"add.s64 {flat_r}, {flat_r}, {4 * lanes};", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_uh};", side_effect=True)
       em.emit_label(l_ue)
@@ -2847,8 +3612,13 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {end_r};", defs=(p_done,), uses=(flat_r, end_r))
     em.emit(f"@{p_done} bra {l_e};", uses=(p_done,), side_effect=True)
     em._cse.clear()
-    _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
-    _emit_step_body()
+    if flat_opt is not None:
+      fv, fb, ff = flat_opt
+      em.var_regs[fv.uid] = flat_r
+      _emit_step_body(fb, ff, {fv.uid})
+    else:
+      _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
+      _emit_step_body()
     em.emit(f"add.s64 {flat_r}, {flat_r}, {lanes};", defs=(flat_r,), uses=(flat_r,))
     em.emit(f"bra {l_h};", side_effect=True)
     em.emit_label(l_e)
@@ -2881,24 +3651,6 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 
   em.emit_label(l_skip_live)
 
-  # Shared memory layout for every state register (plus optional has_r)
-  scratch_decls: list[str] = []
-  slot_addrs: list[list[tuple[str, int, ScalarType]]] = []
-  for fi, st_types in enumerate(acc_types):
-    f_slots: list[tuple[str, int, ScalarType]] = []
-    for si, st_t in enumerate(st_types):
-      slot_size = 1 if st_t.name == "bool" else (4 if st_t.low_precision else st_t.itemsize)
-      align = max(slot_size, 1)
-      sym = f"scratch_{fi}_{si}"
-      scratch_decls.append(f".shared .align {align} .b8 {sym}[{threads * slot_size}];")
-      step = em.expr(ops.imul(tid, slot_size))
-      base = em.new_b64()
-      addr = em.new_b64()
-      em.emit(f"mov.u64 {base}, {sym};", defs=(base,))
-      em.emit(f"add.u64 {addr}, {base}, {step};", defs=(addr,), uses=(base, step))
-      f_slots.append((addr, slot_size, st_t))
-    slot_addrs.append(f_slots)
-
   has_addr = ""
   if has_unseeded:
     scratch_decls.append(f".shared .align 4 .b8 scratch_has[{threads * 4}];")
@@ -2915,6 +3667,7 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   if has_unseeded:
     em.emit(f"st.shared.u32 [{has_addr}], {has_r};", uses=(has_addr, has_r), side_effect=True)
   em.emit("bar.sync 0;", side_effect=True)
+  em.emit_label(l_tree_reduce)
 
   # Tree reduction across block lanes
   delta = threads // 2
@@ -3093,6 +3846,9 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em.emit(f"mov.b64 {idx0_r}, {rem_r};", defs=(idx0_r,), uses=(rem_r,))
 
   declared_uids: set[int] = {v.uid for v in wplan.index}
+  free_uids: set[int] = {v.uid for v in (*plan.scalars, *plan.bufs)}
+  approx_math = bool(plan.extra.get("approx_math", False))
+  _all_written_bufs, stage_opt, ep_opt = hoist_warp_reduce_plan(wplan, free_uids, use_recip_hoist=approx_math)
 
   def _init_locals(stmts: list[ir.Stmt], extra_skip: set[int] = frozenset()) -> None:
     for uid, v in sorted(defined_vars(stmts, into_parloops=True).items()):
@@ -3125,12 +3881,224 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em._emit_fail_body(eid, [], l_empty_ret)
     em.emit_label(l_nonempty)
 
+  # Cross-stage per-warp .shared row caching (K <= 512, up to 2 read-only float32 rows = 32 KiB max).
+  # Eliminates redundant global HBM reads across multi-stage warp reductions (LayerNorm fwd/bwd,
+  # softmax, RMSNorm, custom normalizations) with zero barriers (same lane owns the same k indices).
+  stage_infos = [
+    [
+      analyze_fold_monoid(f, red_indices=st.reduce.index, red_shape=st.reduce.shape, red_body=st.reduce.body)
+      for f in st.reduce.folds
+    ]
+    for st in wplan.stages
+  ]
+  n_total_loops = len(wplan.stages) + (1 if ep_opt is not None else 0)
+  can_rc = (
+    n_total_loops >= 2
+    and all(len(st.reduce.index) == 1 for st in wplan.stages)
+    and (wplan.epilogue is None or len(wplan.epilogue.index) == 1)
+    and all(info.commutative or info.is_witnessed_arg for infos_s in stage_infos for info in infos_s)
+  )
+  # Each entry: (buf_var, base_var_or_None, first_loop_idx, set_of_used_loop_idxs, wbase_reg)
+  rc_slots: list[tuple[ir.Var, ir.Var | None, int, set[int], str]] = []
+  rc_decls: list[str] = []
+  p_rc = ""
+  if can_rc and ro_bufs:
+
+    def _match_row_k_load(e: ir.Expr, k_uid: int) -> tuple[ir.Var, ir.Var | None] | None:
+      if not (isinstance(e, ir.Load) and e.buf.uid in ro_bufs and e.buf.type.elt.name == "float32"):
+        return None
+      idx = e.index
+      if isinstance(idx, ir.Var) and idx.uid == k_uid:
+        return (e.buf, None)
+      if isinstance(idx, ir.Prim) and idx.op == "add" and len(idx.args) == 2:
+        a, b = idx.args
+        if isinstance(b, ir.Var) and b.uid == k_uid and isinstance(a, ir.Var):
+          return (e.buf, a)
+        if isinstance(a, ir.Var) and a.uid == k_uid and isinstance(b, ir.Var):
+          return (e.buf, b)
+      return None
+
+    def _walk_uncond_loads(
+      e: ir.Expr,
+      k_uid: int,
+      out_set: set[tuple[int, int]],
+      meta_map: dict[tuple[int, int], tuple[ir.Var, ir.Var | None]],
+    ) -> None:
+      m = _match_row_k_load(e, k_uid)
+      if m is not None:
+        key = (m[0].uid, m[1].uid if m[1] is not None else -1)
+        out_set.add(key)
+        meta_map.setdefault(key, m)
+        return
+      if isinstance(e, ir.Prim):
+        if e.op == "select":
+          _walk_uncond_loads(e.args[0], k_uid, out_set, meta_map)
+          return
+        for a in e.args:
+          _walk_uncond_loads(a, k_uid, out_set, meta_map)
+      elif isinstance(e, ir.Cast):
+        _walk_uncond_loads(e.arg, k_uid, out_set, meta_map)
+      elif isinstance(e, ir.Load):
+        _walk_uncond_loads(e.index, k_uid, out_set, meta_map)
+
+    uncond_per_loop: list[set[tuple[int, int]]] = []
+    any_per_loop: list[set[tuple[int, int]]] = []
+    cand_meta: dict[tuple[int, int], tuple[ir.Var, ir.Var | None]] = {}
+    avail_by_loop: list[set[int]] = []
+    cur_avail = set(free_uids) | set(declared_uids)
+    for si, stage in enumerate(wplan.stages):
+      if si > 0 and stage.before:
+        cur_avail |= set(defined_vars(stage.before))
+      sh_s, rb_s, fv_s, cv_s = stage_opt[si]
+      cur_avail |= {h.var.uid for h in sh_s}
+      avail_by_loop.append(set(cur_avail))
+      k_uid = stage.reduce.index[0].uid
+      u_set: set[tuple[int, int]] = set()
+      a_set: set[tuple[int, int]] = set()
+      straight = all(isinstance(t, (ir.Assign, ir.Store, ir.Comment, ir.ReleaseScope)) for t in rb_s)
+      if straight:
+        for t in rb_s:
+          if isinstance(t, ir.Assign):
+            _walk_uncond_loads(t.value, k_uid, u_set, cand_meta)
+          elif isinstance(t, ir.Store):
+            _walk_uncond_loads(t.index, k_uid, u_set, cand_meta)
+            _walk_uncond_loads(t.value, k_uid, u_set, cand_meta)
+        for fe in fv_s:
+          _walk_uncond_loads(fe, k_uid, u_set, cand_meta)
+        for c_list in cv_s:
+          for ce in c_list:
+            _walk_uncond_loads(ce, k_uid, u_set, cand_meta)
+      for t in rb_s:
+        for ex in ir.stmt_exprs(t):
+          for x in ir.walk_expr(ex):
+            m = _match_row_k_load(x, k_uid)
+            if m is not None:
+              key = (m[0].uid, m[1].uid if m[1] is not None else -1)
+              a_set.add(key)
+              cand_meta.setdefault(key, m)
+      for fe in fv_s:
+        for x in ir.walk_expr(fe):
+          m = _match_row_k_load(x, k_uid)
+          if m is not None:
+            key = (m[0].uid, m[1].uid if m[1] is not None else -1)
+            a_set.add(key)
+            cand_meta.setdefault(key, m)
+      uncond_per_loop.append(u_set)
+      any_per_loop.append(a_set)
+      cur_avail |= {bv.uid for bv in stage.broadcast_vars}
+    if ep_opt is not None and wplan.epilogue is not None:
+      ep_h, ep_b = ep_opt
+      cur_avail |= {h.var.uid for h in ep_h}
+      avail_by_loop.append(set(cur_avail))
+      k_uid = wplan.epilogue.index[0].uid
+      u_set = set()
+      a_set = set()
+      for t in ep_b:
+        for ex in ir.stmt_exprs(t):
+          for x in ir.walk_expr(ex):
+            m = _match_row_k_load(x, k_uid)
+            if m is not None:
+              key = (m[0].uid, m[1].uid if m[1] is not None else -1)
+              a_set.add(key)
+              cand_meta.setdefault(key, m)
+      uncond_per_loop.append(u_set)
+      any_per_loop.append(a_set)
+
+    # Pick up to 2 candidates that appear unconditionally in some loop first_L and are reused in >= 1 later loop
+    scored: list[tuple[int, int, tuple[int, int], int, set[int]]] = []
+    for key, (_bvar, base_v) in cand_meta.items():
+      first_l = next((li for li in range(n_total_loops - 1) if key in uncond_per_loop[li]), -1)
+      if first_l < 0:
+        continue
+      if base_v is not None and base_v.uid not in avail_by_loop[first_l]:
+        continue
+      later = {li for li in range(first_l + 1, n_total_loops) if key in any_per_loop[li]}
+      if not later:
+        continue
+      # Prioritize row-offset tensors (base_v is not None) over small 1-D broadcast vectors
+      pri = (1 if base_v is not None else 0, len(later))
+      scored.append((pri[0], pri[1], key, first_l, {first_l} | later))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[3], item[2]))
+    chosen = scored[:2]
+    if chosen:
+      p_rc = em.new_pred()
+      em.emit(f"setp.le.s64 {p_rc}, {k_r}, 512;", defs=(p_rc,), uses=(k_r,))
+      wid_sh_off = em.new_b64()
+      em.emit(f"shl.b64 {wid_sh_off}, {wid_r}, 11;", defs=(wid_sh_off,), uses=(wid_r,))
+      for slot_i, (_p0, _p1, key, first_l, used_ls) in enumerate(chosen):
+        bvar, base_v = cand_meta[key]
+        sym = f"rc_row_{slot_i}"
+        rc_decls.append(f".shared .align 4 .b8 {sym}[16384];")
+        s_raw = em.new_b64()
+        s_wbase = em.new_b64()
+        em.emit(f"mov.u64 {s_raw}, {sym};", defs=(s_raw,))
+        em.emit(f"add.u64 {s_wbase}, {s_raw}, {wid_sh_off};", defs=(s_wbase,), uses=(s_raw, wid_sh_off))
+        rc_slots.append((bvar, base_v, first_l, used_ls, s_wbase))
+
+  def _rc_active_for(loop_idx: int) -> bool:
+    return any(loop_idx in used_ls for _, _, _, used_ls, _ in rc_slots)
+
+  def _emit_rc_iter_preamble(loop_idx: int, k_var: ir.Var, k_reg: str, *, branchless_smem: bool = False) -> None:
+    if not rc_slots:
+      return
+    k_sh_off = ""
+    for bvar, base_v, first_l, used_ls, s_wbase in rc_slots:
+      if loop_idx not in used_ls:
+        continue
+      idx_e: ir.Expr = ir.Prim("add", (base_v, k_var), ops.I) if base_v is not None else k_var
+      if not k_sh_off:
+        k_sh_off = em.new_b64()
+        em.emit(f"shl.b64 {k_sh_off}, {k_reg}, 2;", defs=(k_sh_off,), uses=(k_reg,))
+      if loop_idx == first_l:
+        val_r = em._emit_load(ir.Load(bvar, idx_e))
+        if branchless_smem:
+          saddr = em.new_b64()
+          em.emit(f"add.u64 {saddr}, {s_wbase}, {k_sh_off};", defs=(saddr,), uses=(s_wbase, k_sh_off))
+          em.emit(f"st.shared.f32 [{saddr}], {val_r};", uses=(saddr, val_r), side_effect=True)
+        else:
+          saved_cse = dict(em._cse)
+          l_skip_st = em.new_label("L_rc_skip_st")
+          em.emit(f"@!{p_rc} bra {l_skip_st};", uses=(p_rc,), side_effect=True)
+          saddr = em.new_b64()
+          em.emit(f"add.u64 {saddr}, {s_wbase}, {k_sh_off};", defs=(saddr,), uses=(s_wbase, k_sh_off))
+          em.emit(f"st.shared.f32 [{saddr}], {val_r};", uses=(saddr, val_r), side_effect=True)
+          em.emit_label(l_skip_st)
+          em._cse = saved_cse
+      else:
+        idx_r = em._to_i64(em.expr(idx_e), idx_e.type)
+        if branchless_smem:
+          val_r = em.new_f32()
+          saddr = em.new_b64()
+          em.emit(f"add.u64 {saddr}, {s_wbase}, {k_sh_off};", defs=(saddr,), uses=(s_wbase, k_sh_off))
+          em.emit(f"ld.shared.f32 {val_r}, [{saddr}];", defs=(val_r,), uses=(saddr,))
+          em._cse[("ro_load", bvar.uid, idx_r)] = val_r
+        else:
+          saved_cse = dict(em._cse)
+          val_r = em.new_f32()
+          l_gld = em.new_label("L_rc_gld")
+          l_done = em.new_label("L_rc_done")
+          em.emit(f"@!{p_rc} bra {l_gld};", uses=(p_rc,), side_effect=True)
+          saddr = em.new_b64()
+          em.emit(f"add.u64 {saddr}, {s_wbase}, {k_sh_off};", defs=(saddr,), uses=(s_wbase, k_sh_off))
+          em.emit(f"ld.shared.f32 {val_r}, [{saddr}];", defs=(val_r,), uses=(saddr,))
+          em.emit(f"bra {l_done};", side_effect=True)
+          em.emit_label(l_gld)
+          goff = em.new_b64()
+          gaddr = em.new_b64()
+          b_reg = em.buf_regs[bvar.uid]
+          em.emit(f"shl.b64 {goff}, {idx_r}, 2;", defs=(goff,), uses=(idx_r,))
+          em.emit(f"add.u64 {gaddr}, {b_reg}, {goff};", defs=(gaddr,), uses=(b_reg, goff))
+          em.emit(f"ld.global.nc.f32 {val_r}, [{gaddr}];", defs=(val_r,), uses=(gaddr,))
+          em.emit_label(l_done)
+          em._cse = saved_cse
+          em._cse[("ro_load", bvar.uid, idx_r)] = val_r
+
   int32_t = ScalarType("int32")
 
   for si, stage in enumerate(wplan.stages):
     red = stage.reduce
     folds = red.folds
-    infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
+    infos = stage_infos[si]
     is_ordered = any(not info.commutative and not info.is_witnessed_arg for info in infos)
     has_unseeded = is_ordered or any(not info.has_safe_identity for info in infos)
     multi_axis = len(red.index) > 1
@@ -3139,6 +4107,12 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       _init_locals(stage.before)
       em.block(stage.before)
       declared_uids |= set(defined_vars(stage.before))
+
+    stage_hoisted, red_body_opt, fold_vals_opt, carry_vals_opt = stage_opt[si]
+    if stage_hoisted:
+      _init_locals(stage_hoisted)
+      em.block(stage_hoisted)
+      declared_uids |= {h.var.uid for h in stage_hoisted}
 
     acc_types: list[list[ScalarType]] = [[f.a.type, *(cy.a.type for cy in f.carries)] for f in folds]
     acc_regs: list[list[str]] = []
@@ -3160,12 +4134,16 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"mov.b32 {has_r}, 0;", defs=(has_r,))
 
     idx_skip = {v.uid for v in red.index}
+    outer_cse = dict(em._cse)
 
-    def _emit_fold_iter() -> None:
-      _init_locals(red.body, idx_skip)
-      em.block(red.body)
+    def _emit_fold_iter(k_reg_for_rc: str = "", *, branchless_smem: bool = False) -> None:
+      em._cse = dict(outer_cse)
+      if k_reg_for_rc:
+        _emit_rc_iter_preamble(si, red.index[0], k_reg_for_rc, branchless_smem=branchless_smem)
+      _init_locals(red_body_opt, idx_skip)
+      em.block(red_body_opt)
       for fi, (f, info, st_types) in enumerate(zip(folds, infos, acc_types, strict=True)):
-        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        st_exprs = [fold_vals_opt[fi], *carry_vals_opt[fi]]
         rhs_regs: list[str] = []
         for se, st_t in zip(st_exprs, st_types, strict=True):
           vr = em.expr(se)
@@ -3229,7 +4207,32 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
           em.emit(f"mov.b64 {k_var_r}, {lane64_r};", defs=(k_var_r,), uses=(lane64_r,))
         else:
           em.emit(f"add.s64 {k_var_r}, {lane64_r}, {ki * 32};", defs=(k_var_r,), uses=(lane64_r,))
-        _emit_fold_iter()
+        _emit_fold_iter(k_var_r)
+    elif not multi_axis and _rc_active_for(si):
+      flat_r = em.ensure_var_reg(red.index[0])
+      l_slow = em.new_label("L_wk_slow")
+      l_done_k = em.new_label("L_wk_done")
+      em.emit(f"@!{p_rc} bra {l_slow};", uses=(p_rc,), side_effect=True)
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
+      l_fh = em.new_label("L_wkf_head")
+      em.emit_label(l_fh)
+      p_fd = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_fd}, {flat_r}, {k_r};", defs=(p_fd,), uses=(flat_r, k_r))
+      em.emit(f"@{p_fd} bra {l_done_k};", uses=(p_fd,), side_effect=True)
+      _emit_fold_iter(flat_r, branchless_smem=True)
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_fh};", side_effect=True)
+      em.emit_label(l_slow)
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
+      l_sh = em.new_label("L_wks_head")
+      em.emit_label(l_sh)
+      p_sd = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_sd}, {flat_r}, {k_r};", defs=(p_sd,), uses=(flat_r, k_r))
+      em.emit(f"@{p_sd} bra {l_done_k};", uses=(p_sd,), side_effect=True)
+      _emit_fold_iter()
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_sh};", side_effect=True)
+      em.emit_label(l_done_k)
     else:
       flat_r = em.new_b64() if multi_axis else em.ensure_var_reg(red.index[0])
       em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
@@ -3241,10 +4244,11 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"@{p_kd} bra {l_ke};", uses=(p_kd,), side_effect=True)
       if multi_axis:
         _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
-      _emit_fold_iter()
+      _emit_fold_iter("" if multi_axis else flat_r)
       em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_kh};", side_effect=True)
       em.emit_label(l_ke)
+    em._cse = outer_cse
 
     # 5-step unrolled warp shuffle reduction (all shfl.sync.down execute warp-uniformly!)
     offsets = (1, 2, 4, 8, 16) if is_ordered else (16, 8, 4, 2, 1)
@@ -3378,11 +4382,17 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       bcast = em.emit_shfl_bcast(br, 0, bv.type)
       em.emit_mov(br, bcast, bv.type)
 
-  if wplan.epilogue is not None:
+  if wplan.epilogue is not None and ep_opt is not None:
     ep = wplan.epilogue
-    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    ep_hoisted, ep_body = ep_opt
+    if ep_hoisted:
+      _init_locals(ep_hoisted)
+      em.block(ep_hoisted)
+      declared_uids |= {h.var.uid for h in ep_hoisted}
     ep_multi = len(ep.index) > 1
     ep_skip = {v.uid for v in ep.index}
+    ep_loop_idx = len(wplan.stages)
+    ep_outer_cse = dict(em._cse)
     if not ep_multi and k_unroll_iters > 0:
       ep_k_r = em.ensure_var_reg(ep.index[0])
       for ki in range(k_unroll_iters):
@@ -3390,8 +4400,40 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
           em.emit(f"mov.b64 {ep_k_r}, {lane64_r};", defs=(ep_k_r,), uses=(lane64_r,))
         else:
           em.emit(f"add.s64 {ep_k_r}, {lane64_r}, {ki * 32};", defs=(ep_k_r,), uses=(lane64_r,))
+        em._cse = dict(ep_outer_cse)
+        _emit_rc_iter_preamble(ep_loop_idx, ep.index[0], ep_k_r)
         _init_locals(ep_body, ep_skip)
         em.block(ep_body)
+    elif not ep_multi and _rc_active_for(ep_loop_idx):
+      flat_r = em.ensure_var_reg(ep.index[0])
+      l_eslow = em.new_label("L_ep_slow")
+      l_edone = em.new_label("L_ep_done")
+      em.emit(f"@!{p_rc} bra {l_eslow};", uses=(p_rc,), side_effect=True)
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
+      l_efh = em.new_label("L_epf_head")
+      em.emit_label(l_efh)
+      p_efd = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_efd}, {flat_r}, {k_r};", defs=(p_efd,), uses=(flat_r, k_r))
+      em.emit(f"@{p_efd} bra {l_edone};", uses=(p_efd,), side_effect=True)
+      em._cse = dict(ep_outer_cse)
+      _emit_rc_iter_preamble(ep_loop_idx, ep.index[0], flat_r, branchless_smem=True)
+      _init_locals(ep_body, ep_skip)
+      em.block(ep_body)
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_efh};", side_effect=True)
+      em.emit_label(l_eslow)
+      em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
+      l_esh = em.new_label("L_eps_head")
+      em.emit_label(l_esh)
+      p_esd = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_esd}, {flat_r}, {k_r};", defs=(p_esd,), uses=(flat_r, k_r))
+      em.emit(f"@{p_esd} bra {l_edone};", uses=(p_esd,), side_effect=True)
+      em._cse = dict(ep_outer_cse)
+      _init_locals(ep_body, ep_skip)
+      em.block(ep_body)
+      em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_esh};", side_effect=True)
+      em.emit_label(l_edone)
     else:
       flat_r = em.new_b64() if ep_multi else em.ensure_var_reg(ep.index[0])
       em.emit(f"mov.b64 {flat_r}, {lane64_r};", defs=(flat_r,), uses=(lane64_r,))
@@ -3403,16 +4445,20 @@ def _emit_warp_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       em.emit(f"@{p_ed} bra {l_ee};", uses=(p_ed,), side_effect=True)
       if ep_multi:
         _emit_ptx_unravel(em, flat_r, ep.index, ep.shape)
+      em._cse = dict(ep_outer_cse)
+      if not ep_multi:
+        _emit_rc_iter_preamble(ep_loop_idx, ep.index[0], flat_r)
       _init_locals(ep_body, ep_skip)
       em.block(ep_body)
       em.emit(f"add.s64 {flat_r}, {flat_r}, 32;", defs=(flat_r,), uses=(flat_r,))
       em.emit(f"bra {l_eh};", side_effect=True)
       em.emit_label(l_ee)
+    em._cse = ep_outer_cse
 
   em.emit("ret;", side_effect=True)
   if em.errors != plan.errors:
     raise PtxUnsupported("error ID mismatch with CUDA plan")
-  return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts)
+  return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts, declarations=rc_decls)
 
 
 def _has_control_flow(stmts: list[ir.Stmt]) -> bool:

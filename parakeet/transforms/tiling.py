@@ -1600,9 +1600,13 @@ def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
   return ir.ColumnReducePlan(s.shape[0], s.index[0], before, red, after)
 
 
+def _is_i64_type(t) -> bool:
+  return not isinstance(t, BufType) and getattr(t, "name", None) == "int64"
+
+
 def _address_polynomial(expr, mutable):
   return all(
-    x.type is I
+    _is_i64_type(x.type)
     and (
       isinstance(x, Const)
       or isinstance(x, Var)
@@ -1703,7 +1707,10 @@ def _share_projected_traversals(fn):
     while j < len(block):
       other = block[j]
       if not (
-        isinstance(other, Alloc) or isinstance(other, Assign) and other.var.type is I and other.var.uid not in mutable
+        isinstance(other, Alloc)
+        or isinstance(other, Assign)
+        and _is_i64_type(other.var.type)
+        and other.var.uid not in mutable
       ):
         break
       if any(isinstance(x, (Load, RtCall)) for e in ir.stmt_exprs(other) for x in ir.walk_expr(e)):
@@ -1753,7 +1760,7 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
             stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
             if stores and all(t.index is plan.column_index for t, _ in stores):
               sm_count = max(1, target.num_compute_units)
-              plan.partitions = 64 if sm_count >= 64 else (32 if sm_count >= 32 else 16)
+              plan.partitions = 32 if sm_count >= 64 else (16 if sm_count >= 16 else 8)
               if isinstance(plan.columns, Const) and all(isinstance(d, Const) for d in plan.reduce.shape):
                 # Eight warps cover 32 adjacent columns. Keep several blocks
                 # per SM available, with enough rows per block to amortize the atomic.
