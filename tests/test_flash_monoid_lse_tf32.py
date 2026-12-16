@@ -74,9 +74,9 @@ def test_flash_monoid_emits_sh_lse2_and_tf32_preconvert():
 
   src_text = open(monoidal_gpu.__file__, encoding="utf-8").read()
   assert "parakeet_sh_lse2" in src_text
-  assert "((unsigned int*)parakeet_sh_a)" in src_text
-  assert "((unsigned int*)parakeet_sh_k)" in src_text
-  assert "((unsigned int*)parakeet_sh_v)" in src_text
+  assert "((unsigned int*){sh_name})" in src_text
+  assert "to_tf32=True" in src_text
+  assert "parakeet_f32_to_tf32" in src_text
 
 
 def test_nvrtc_approx_math_flags_and_chunk_separation(monkeypatch):
