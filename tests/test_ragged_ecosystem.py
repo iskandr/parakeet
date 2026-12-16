@@ -34,7 +34,8 @@ def test_native_tokenizers_and_packed_boundaries():
 
   tok = tokenizers.Tokenizer(WordLevel({"?": 0, "hello": 1, "world": 2}, unk_token="?"))
   tok.pre_tokenizer = tokenizers.pre_tokenizers.Whitespace()
-  rows = par.TokenBatch.from_ids(tok.encode_batch(["hello world", "", "world"]))
+  runner = tok.compile() if hasattr(tok, "compile") else tok
+  rows = par.TokenBatch.from_ids(runner.encode_batch(["hello world", "", "world"]))
   np.testing.assert_array_equal(rows.codes.values, [1, 2, 2])
   assert rows.codes.offsets.tolist() == [0, 2, 2, 3]
   ids = np.arange(5, dtype=np.int32)

@@ -132,6 +132,51 @@ def uses(stmts: list, uids: set[int]) -> bool:
   return False
 
 
+def _stmt_used_uids(stmt: ir.Stmt) -> frozenset[int]:
+  """Exact set of ``Var.uid``s checked by :func:`uses` for a single statement."""
+  var_t = Var
+  const_t = Const
+  prim_t = ir.Prim
+  rtcall_t = ir.RtCall
+  load_t = ir.Load
+  cast_t = ir.Cast
+  store_t = ir.Store
+  null_t = ir.Null
+  out: set[int] = set()
+  add = out.add
+  for s in ir.walk_stmts([stmt]):
+    for e in ir.stmt_exprs(s):
+      t = type(e)
+      if t is var_t:
+        add(e.uid)  # type: ignore[union-attr]
+        continue
+      if t is const_t or t is null_t:
+        continue
+      stack = [e]
+      pop = stack.pop
+      extend = stack.extend
+      append = stack.append
+      while stack:
+        cur = pop()
+        ct = type(cur)
+        if ct is var_t:
+          add(cur.uid)  # type: ignore[union-attr]
+        elif ct is prim_t or ct is rtcall_t:
+          extend(cur.args)  # type: ignore[union-attr]
+        elif ct is load_t:
+          add(cur.buf.uid)  # type: ignore[union-attr]
+          append(cur.index)  # type: ignore[union-attr]
+        elif ct is cast_t:
+          append(cur.arg)  # type: ignore[union-attr]
+        elif ct is not const_t and ct is not null_t:
+          ch = ir.children(cur)
+          if ch:
+            extend(ch)
+    if type(s) is store_t:
+      add(s.buf.uid)  # type: ignore[union-attr]
+  return frozenset(out)
+
+
 def pure(e: Expr) -> bool:
   return is_pure_expr(e)
 
@@ -191,18 +236,41 @@ class InlineBufferLoad(Cloner):
   producer's store index with ``value`` (rejecting any other use of ``buf``)."""
 
   def __init__(
-    self, subst: dict[int, Expr], buf: Var, expected_index_key, value: Var, defs: dict[int, Expr] | IndexFacts
+    self,
+    subst: dict[int, Expr],
+    buf: Var,
+    expected_index_key,
+    value: Var,
+    defs: dict[int, Expr] | IndexFacts,
+    *,
+    allow_same_index_store: bool = False,
   ):
     super().__init__(subst)
     self.buf = buf
     self.expected_index_key = expected_index_key
     self.value = value
     self.facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
+    self.allow_same_index_store = allow_same_index_store
+    self._stored = False
     self.ok = True
     self.replaced = 0
 
+  def stmt(self, s: ir.Stmt) -> ir.Stmt:
+    if self.allow_same_index_store and isinstance(s, ir.Store) and s.buf is self.buf and s.atomic is None:
+      idx = self.expr(s.index)
+      val = self.expr(s.value)
+      if self.facts.expr_key(idx) == self.expected_index_key:
+        self._stored = True
+        return ir.Store(s.buf, idx, val, s.atomic, s.atomic_fold)
+      self.ok = False
+      return s
+    return super().stmt(s)
+
   def expr(self, e: Expr) -> Expr:
     if isinstance(e, ir.Load) and e.buf is self.buf:
+      if self._stored:
+        self.ok = False
+        return e
       idx = self.expr(e.index)
       if self.facts.expr_key(idx) == self.expected_index_key:
         self.replaced += 1
@@ -2542,18 +2610,26 @@ def _lane_local_conflicts(a, b, facts, allocs):
 
 
 def compatible_maps(
-  a: IndexMap, b: IndexMap, defs: dict[int, Expr] | IndexFacts, allocs: set[int] | BufferInfo
+  a: IndexMap,
+  b: IndexMap,
+  defs: dict[int, Expr] | IndexFacts,
+  allocs: set[int] | BufferInfo,
+  *,
+  a_acc: tuple[set[int], set[int]] | None = None,
+  b_acc: tuple[set[int], set[int]] | None = None,
+  shape_checked: bool = False,
 ) -> bool:
   """True if two ``IndexMap`` statements over the same shape are independent
   and safe to merge into one loop."""
   facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
-  if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
-    return False
-  # Leave matmul-shaped maps untouched so tiling / interchange still recognise them
-  if contains_reduce(a) or contains_reduce(b):
-    return False
-  a_reads, a_writes = buffer_accesses(a.body)
-  b_reads, b_writes = buffer_accesses(b.body)
+  if not shape_checked:
+    if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
+      return False
+    # Leave matmul-shaped maps untouched so tiling / interchange still recognise them
+    if contains_reduce(a) or contains_reduce(b):
+      return False
+  a_reads, a_writes = buffer_accesses(a.body) if a_acc is None else a_acc
+  b_reads, b_writes = buffer_accesses(b.body) if b_acc is None else b_acc
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
   if buffers_may_alias(a_writes, b_reads | b_writes, allocs) or buffers_may_alias(b_writes, a_reads | a_writes, allocs):
     # Keep the write-through producer substitution for temporary arrays. When
@@ -2577,17 +2653,27 @@ def absorb_map(a: IndexMap, b: IndexMap) -> None:
   a.scope.owned.extend(cloner.scope(b.scope).owned)
 
 
-def fuse_write_through_map(a: IndexMap, b: IndexMap, facts: IndexFacts, allocs: set[int] | BufferInfo) -> bool:
+def fuse_write_through_map(
+  a: IndexMap,
+  b: IndexMap,
+  facts: IndexFacts,
+  allocs: set[int] | BufferInfo,
+  *,
+  a_acc: tuple[set[int], set[int]] | None = None,
+  b_acc: tuple[set[int], set[int]] | None = None,
+  shape_checked: bool = False,
+) -> bool:
   """Merge dependent same-shape ``IndexMap`` ``b`` into ``a`` when ``b`` reads
   local buffers written by ``a`` at the exact same index (e.g. Adam's
   ``mn, vn -> pn`` or saved forward activations).  Keeps ``a``'s stores
   (write-through) while passing the computed values directly in registers to ``b``."""
-  if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
-    return False
-  if contains_reduce(a) or contains_reduce(b):
-    return False
-  a_reads, a_writes = buffer_accesses(a.body)
-  b_reads, b_writes = buffer_accesses(b.body)
+  if not shape_checked:
+    if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
+      return False
+    if contains_reduce(a) or contains_reduce(b):
+      return False
+  a_reads, a_writes = buffer_accesses(a.body) if a_acc is None else a_acc
+  b_reads, b_writes = buffer_accesses(b.body) if b_acc is None else b_acc
   # b must not overwrite anything a reads or writes
   if buffers_may_alias(b_writes, a_reads | a_writes, allocs):
     return False
@@ -2800,10 +2886,107 @@ def fuse_block(
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  # Per-block immutable statement caches (invalidated for ``s`` whenever ``s`` mutates).
+  uses_cache: dict[int, frozenset[int]] = {}
+  defs_cache: dict[int, frozenset[int]] = {}
+  map_acc_cache: dict[int, tuple[set[int], set[int]]] = {}
+  map_red_cache: dict[int, bool] = {}
+  check_pure_cache: dict[int, bool] = {}
+  alloc_var_uids_cache: dict[int, tuple[int, ...]] = {}
+  prod_expr_cache: dict[int, Expr] = {}
+  shape_key_cache: dict[int, tuple[int, tuple[object, ...]]] = {}
+  walk_epoch = 0
+
+  def _cached_uses(st: ir.Stmt) -> frozenset[int]:
+    sid = id(st)
+    u = uses_cache.get(sid)
+    if u is None:
+      u = _stmt_used_uids(st)
+      uses_cache[sid] = u
+    return u
+
+  def _cached_defs(st: ir.Stmt) -> frozenset[int]:
+    sid = id(st)
+    d = defs_cache.get(sid)
+    if d is None:
+      d = frozenset(defined([st]))
+      defs_cache[sid] = d
+    return d
+
+  def _cached_map_acc(m: IndexMap) -> tuple[set[int], set[int]]:
+    sid = id(m)
+    acc = map_acc_cache.get(sid)
+    if acc is None:
+      acc = buffer_accesses(m.body)
+      map_acc_cache[sid] = acc
+    return acc
+
+  def _cached_has_red(m: IndexMap) -> bool:
+    sid = id(m)
+    r = map_red_cache.get(sid)
+    if r is None:
+      r = contains_reduce(m)
+      map_red_cache[sid] = r
+    return r
+
+  def _cached_check_pure(c: ir.Check) -> bool:
+    sid = id(c)
+    r = check_pure_cache.get(sid)
+    if r is None:
+      r = not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(c) for x in ir.walk_expr(e))
+      check_pure_cache[sid] = r
+    return r
+
+  def _cached_alloc_count_uids(a: ir.Alloc) -> tuple[int, ...]:
+    sid = id(a)
+    r = alloc_var_uids_cache.get(sid)
+    if r is None:
+      r = tuple(x.uid for x in ir.walk_expr(a.count) if isinstance(x, Var))
+      alloc_var_uids_cache[sid] = r
+    return r
+
+  def _cached_prod_expr(m: IndexMap) -> Expr:
+    sid = id(m)
+    p = prod_expr_cache.get(sid)
+    if p is None:
+      p = ops.iprod(m.shape)
+      prod_expr_cache[sid] = p
+    return p
+
+  def _cached_shape_keys(m: IndexMap, cur_facts: IndexFacts, cur_epoch: int) -> tuple[object, ...]:
+    sid = id(m)
+    entry = shape_key_cache.get(sid)
+    if entry is not None and entry[0] == cur_epoch:
+      return entry[1]
+    keys = tuple(cur_facts.canon_key(d) for d in m.shape)
+    shape_key_cache[sid] = (cur_epoch, keys)
+    return keys
+
+  def _invalidate_map(m: IndexMap) -> None:
+    sid = id(m)
+    uses_cache.pop(sid, None)
+    defs_cache.pop(sid, None)
+    map_acc_cache.pop(sid, None)
+    map_red_cache.pop(sid, None)
+
+  # Track variables defined more than once in this block so single-assignment
+  # scalar Assigns never invalidate cached shape keys for other maps.
+  seen_assigns: set[int] = set()
+  redef_uids: set[int] = set()
+  for st in block:
+    if isinstance(st, Assign):
+      u = st.var.uid
+      if u in seen_assigns:
+        redef_uids.add(u)
+      else:
+        seen_assigns.add(u)
+
   k = 0
   while k < len(block):
     s = block[k]
     k += 1
+    if isinstance(s, ir.Check) or (isinstance(s, Assign) and s.var.uid in redef_uids):
+      walk_epoch += 1
     walk_facts.record_stmt(s)
     if isinstance(s, IndexScatter):
       k = _scatter_siblings(block, k, s, walk_facts, allocs, out)
@@ -2893,11 +3076,12 @@ def fuse_block(
     if isinstance(s, IndexMap):
       sunk = []
       while True:
-        a_reads, a_writes = buffer_accesses(s.body)
-        map_outputs = set(defined([s])) | a_writes
+        a_reads, a_writes = _cached_map_acc(s)
+        map_outputs = set(_cached_defs(s)) | a_writes
         hoist = []
         sink_more = []
         step_facts = walk_facts.fork()
+        step_changed = False
         j = k
         while j < len(block):
           t = block[j]
@@ -2905,55 +3089,79 @@ def fuse_block(
             hoist.append(t)
           elif isinstance(t, ir.Incref):
             sink_more.append(t)
-          elif isinstance(t, ir.Alloc) and not uses([t], map_outputs):
+          elif isinstance(t, ir.Alloc) and _cached_uses(t).isdisjoint(map_outputs):
             hoist.append(t)
           elif (
             isinstance(t, ir.Check)
-            and not uses([t], map_outputs)
+            and _cached_uses(t).isdisjoint(map_outputs)
             and (a_writes <= local_allocs)
             and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
           ):
             step_facts.record_stmt(t)
+            step_changed = True
             hoist.append(t)
           elif (
             isinstance(t, Assign)
             and not isinstance(t.var.type, ir.BufType)
             and pure(t.value)
-            and not uses([t], map_outputs)
+            and _cached_uses(t).isdisjoint(map_outputs)
           ):
             step_facts.record_stmt(t)
+            step_changed = True
             hoist.append(t)
           else:
             break
           j += 1
         nxt = block[j] if j < len(block) else None
         if isinstance(nxt, IndexMap):
-          nxt_r, nxt_w = buffer_accesses(nxt.body)
+          nxt_r, nxt_w = _cached_map_acc(nxt)
           if len(a_reads | a_writes | nxt_r | nxt_w) <= max_bufs:
-            if compatible_maps(s, nxt, step_facts, allocs):
-              out.extend(hoist)
-              walk_facts = step_facts
-              sunk.extend(sink_more)
-              absorb_map(s, nxt)
-              k = j + 1
-              continue
-            if fuse_write_through_map(s, nxt, step_facts, allocs):
-              out.extend(hoist)
-              walk_facts = step_facts
-              sunk.extend(sink_more)
-              k = j + 1
-              continue
+            s_has_red = _cached_has_red(s)
+            nxt_has_red = _cached_has_red(nxt)
+            if (
+              not s_has_red
+              and not nxt_has_red
+              and s.ordered == nxt.ordered
+              and s.parallel == nxt.parallel
+              and len(s.shape) == len(nxt.shape)
+              and step_facts.same_iteration_shape(s.shape, nxt.shape)
+            ):
+              if compatible_maps(
+                s, nxt, step_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(nxt_r, nxt_w), shape_checked=True
+              ):
+                out.extend(hoist)
+                walk_facts = step_facts
+                if step_changed:
+                  walk_epoch += 1
+                sunk.extend(sink_more)
+                absorb_map(s, nxt)
+                _invalidate_map(s)
+                k = j + 1
+                continue
+              if fuse_write_through_map(
+                s, nxt, step_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(nxt_r, nxt_w), shape_checked=True
+              ):
+                out.extend(hoist)
+                walk_facts = step_facts
+                if step_changed:
+                  walk_epoch += 1
+                sunk.extend(sink_more)
+                _invalidate_map(s)
+                k = j + 1
+                continue
             if fuse_reduce_maps(s, nxt, step_facts, allocs):
               out.extend(hoist)
               walk_facts = step_facts
+              if step_changed:
+                walk_epoch += 1
               sunk.extend(sink_more)
+              _invalidate_map(s)
               k = j + 1
               continue
         # Bounded lookahead: pull later independent same-shape maps (e.g. Adam's pn/mn/vn
         # or Q/K/V backward transposes separated by matmuls) into s while keeping buffers <= max_bufs.
-        if not contains_reduce(s) and not s.ordered:
+        if not _cached_has_red(s) and not s.ordered:
           merged_ahead = False
-          a_reads, a_writes = buffer_accesses(s.body)
           s_bufs = a_reads | a_writes
           if len(s_bufs) < max_bufs:
             def_defs: set[int] = set()
@@ -2964,85 +3172,126 @@ def fuse_block(
             hoist_checks: list[int] = []
             passed_effectful_map = False
             scan_facts = walk_facts.fork()
+            scan_epoch = walk_epoch
+            s_rank = len(s.shape)
+            s_par = s.parallel
+            s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
+            s_prod_key: object = None
+            s_prod_epoch = -1
             limit = min(len(block), k + 2400)
             for m in range(k, limit):
               t = block[m]
-              if isinstance(t, ir.Comment):
+              tt = type(t)
+              if tt is ir.Comment:
                 continue
-              if isinstance(t, ir.Alloc):
-                need_assigns = [
-                  hoist_assign_idx[x.uid]
-                  for x in ir.walk_expr(t.count)
-                  if isinstance(x, Var) and x.uid in hoist_assign_idx
-                ]
-                needed_uids = {block[idx].var.uid for idx in need_assigns}
-                if not uses([t], (def_defs - needed_uids) | def_writes | map_outputs):
+              if tt is ir.Alloc:
+                need_assigns = [hoist_assign_idx[u] for u in _cached_alloc_count_uids(t) if u in hoist_assign_idx]
+                needed_uids = {block[idx].var.uid for idx in need_assigns} if need_assigns else ()
+                t_u = _cached_uses(t)
+                if not needed_uids:
+                  ok_alloc = t_u.isdisjoint(def_defs) and t_u.isdisjoint(def_writes) and t_u.isdisjoint(map_outputs)
+                else:
+                  ok_alloc = t_u.isdisjoint((def_defs - needed_uids) | def_writes | map_outputs)
+                if ok_alloc:
                   alloc_idx_by_uid[t.var.uid] = (m, need_assigns)
                 def_defs.add(t.var.uid)
                 continue
-              if isinstance(t, Assign) and not isinstance(t.var.type, ir.BufType) and pure(t.value):
-                scan_facts.record_stmt(t)
-                if not uses([t], def_defs | def_writes | map_outputs):
+              if tt is Assign and not isinstance(t.var.type, ir.BufType) and pure(t.value):
+                if t.var.type.kind in "iu":
+                  if t.var.uid in redef_uids or t.var.uid in scan_facts.defs:
+                    scan_epoch += 1
+                    scan_facts.record_stmt(t)
+                    s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
+                  else:
+                    scan_facts.record_stmt(t)
+                t_u = _cached_uses(t)
+                if t_u.isdisjoint(def_defs) and t_u.isdisjoint(def_writes) and t_u.isdisjoint(map_outputs):
                   hoist_assign_idx[t.var.uid] = m
                 def_defs.add(t.var.uid)
                 continue
-              if isinstance(t, ir.Incref):
+              if tt is ir.Incref:
                 continue
               if (
-                isinstance(t, ir.Check)
+                tt is ir.Check
                 and not passed_effectful_map
-                and not uses([t], def_defs | def_writes | map_outputs)
                 and (a_writes <= local_allocs)
-                and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+                and _cached_check_pure(t)
+                and _cached_uses(t).isdisjoint(def_defs)
+                and _cached_uses(t).isdisjoint(def_writes)
+                and _cached_uses(t).isdisjoint(map_outputs)
               ):
+                prev_eqs = len(scan_facts.expr_eqs)
+                prev_defs = len(scan_facts.defs)
                 scan_facts.record_stmt(t)
+                if len(scan_facts.expr_eqs) != prev_eqs or len(scan_facts.defs) != prev_defs:
+                  scan_epoch += 1
+                  s_shape_keys = _cached_shape_keys(s, scan_facts, scan_epoch)
                 hoist_checks.append(m)
                 continue
-              if isinstance(t, IndexMap) and not t.ordered:
-                tr, tw = buffer_accesses(t.body)
-                if not contains_reduce(t):
-                  hoist_indices: set[int] = set(hoist_checks)
-                  hoisted_uids: set[int] = set()
-                  for u in tw:
-                    if u in alloc_idx_by_uid:
-                      a_idx, dep_assigns = alloc_idx_by_uid[u]
-                      hoist_indices.add(a_idx)
-                      hoisted_uids.add(u)
-                      for da in dep_assigns:
-                        hoist_indices.add(da)
-                        hoisted_uids.add(block[da].var.uid)
-                  rem_defs = def_defs - hoisted_uids
-                  # Do not pull a single-consumer temp map (e.g. LayerNorm inv_std) across
-                  # a reduction away from its sole consumer row-pipeline.
-                  is_single_temp = (
-                    passed_effectful_map
-                    and isinstance(allocs, BufferInfo)
-                    and len(tw) == 1
-                    and allocs.readers.get(next(iter(tw)), 0) == 1
-                    and next(iter(tw)) not in allocs.escapes
-                  )
-                  if (
-                    not is_single_temp
-                    and len(s_bufs | tr | tw) <= max_bufs
-                    and not uses([t], rem_defs)
-                    and not buffers_may_alias(tr, def_writes, allocs)
-                    and not buffers_may_alias(tw, def_reads | def_writes, allocs)
-                  ):
-                    is_compat = compatible_maps(s, t, scan_facts, allocs)
-                    if is_compat or fuse_write_through_map(s, t, scan_facts, allocs):
-                      if is_compat:
-                        absorb_map(s, t)
-                      for idx in sorted(hoist_indices):
-                        out.append(block[idx])
-                      for idx in sorted({m, *hoist_indices}, reverse=True):
-                        block.pop(idx)
-                      merged_ahead = True
-                      break
+              if tt is IndexMap and not t.ordered:
+                tr, tw = _cached_map_acc(t)
+                if not _cached_has_red(t):
+                  if t.parallel == s_par and len(t.shape) == s_rank and len(s_bufs | tr | tw) <= max_bufs:
+                    # Fast O(1) cached canonical shape filter (compute iprod lazily only on 1-axis diff).
+                    t_shape_keys = _cached_shape_keys(t, scan_facts, scan_epoch)
+                    if t_shape_keys == s_shape_keys:
+                      shape_ok = True
+                    elif s_rank >= 2 and sum(x != y for x, y in zip(s_shape_keys, t_shape_keys)) == 1:
+                      if s_prod_epoch != scan_epoch:
+                        s_prod_key = scan_facts.canon_key(_cached_prod_expr(s))
+                        s_prod_epoch = scan_epoch
+                      shape_ok = scan_facts.canon_key(_cached_prod_expr(t)) == s_prod_key
+                    else:
+                      shape_ok = False
+                    if shape_ok:
+                      hoist_indices: set[int] = set(hoist_checks)
+                      hoisted_uids: set[int] = set()
+                      for u in tw:
+                        if u in alloc_idx_by_uid:
+                          a_idx, dep_assigns = alloc_idx_by_uid[u]
+                          hoist_indices.add(a_idx)
+                          hoisted_uids.add(u)
+                          for da in dep_assigns:
+                            hoist_indices.add(da)
+                            hoisted_uids.add(block[da].var.uid)
+                      rem_defs = def_defs - hoisted_uids
+                      # Do not pull a single-consumer temp map (e.g. LayerNorm inv_std) across
+                      # a reduction away from its sole consumer row-pipeline.
+                      is_single_temp = (
+                        passed_effectful_map
+                        and isinstance(allocs, BufferInfo)
+                        and len(tw) == 1
+                        and allocs.readers.get(next(iter(tw)), 0) == 1
+                        and next(iter(tw)) not in allocs.escapes
+                      )
+                      if (
+                        not is_single_temp
+                        and _cached_uses(t).isdisjoint(rem_defs)
+                        and not buffers_may_alias(tr, def_writes, allocs)
+                        and not buffers_may_alias(tw, def_reads | def_writes, allocs)
+                      ):
+                        is_compat = compatible_maps(
+                          s, t, scan_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(tr, tw), shape_checked=True
+                        )
+                        if is_compat or fuse_write_through_map(
+                          s, t, scan_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(tr, tw), shape_checked=True
+                        ):
+                          if is_compat:
+                            absorb_map(s, t)
+                          _invalidate_map(s)
+                          if any(isinstance(block[idx], (Assign, ir.Check)) for idx in hoist_indices):
+                            walk_epoch += 1
+                          for idx in sorted(hoist_indices):
+                            out.append(block[idx])
+                          for idx in sorted({m, *hoist_indices}, reverse=True):
+                            block.pop(idx)
+                          merged_ahead = True
+                          break
                 else:
                   if any(isinstance(x, ir.Check) for x in ir.walk_stmts(t.body)) or not (tw <= local_allocs):
                     break
                   passed_effectful_map = True
-                def_defs |= set(defined([t]))
+                def_defs |= _cached_defs(t)
                 def_reads |= tr
                 def_writes |= tw
                 continue
@@ -3371,8 +3620,29 @@ def _is_pure_row_stmt(t: ir.Stmt) -> bool:
   return False
 
 
+def _static_shape_prod(shape: tuple[Expr, ...]) -> int | None:
+  p = 1
+  for d in shape:
+    if not isinstance(d, Const) or not isinstance(d.value, int):
+      return None
+    p *= d.value
+  return p
+
+
+def _cpu_row_pipeline_locality_ok(outer_shape: tuple[Expr, ...], k_shape: tuple[Expr, ...]) -> bool:
+  """Keep CPU L1-row prologue fusion from serializing tiny-outer / huge-inner maps
+  or blowing past L2 cache per core."""
+  k_prod = _static_shape_prod(k_shape)
+  if k_prod is not None and k_prod > 65536:
+    return False
+  o_prod = _static_shape_prod(outer_shape)
+  if o_prod is not None and o_prod < 8 and (k_prod is None or k_prod > 4096):
+    return False
+  return True
+
+
 def _match_row_pipeline(
-  s: IndexMap, facts: IndexFacts, *, allow_serial: bool = False
+  s: IndexMap, facts: IndexFacts, *, allow_serial: bool = False, allow_leading_map: bool = False
 ) -> tuple[tuple[Expr, ...], bool] | None:
   """If ``s`` is a non-contraction ``IndexMap(S)`` with 1+ sequential associative
   ``IndexReduce(K_shape)`` stages (1D or multi-axis, primitive or coupled ``Fold``+``Carry``)
@@ -3421,16 +3691,75 @@ def _match_row_pipeline(
     nxt_p = red_pos[idx_i + 1] if idx_i + 1 < len(red_pos) else len(body)
     after = body[pos + 1 : nxt_p]
     prev = nxt_p
-    if not all(_is_pure_row_stmt(t) for t in (*before, *red.body)):
+    for bt in before:
+      if allow_leading_map and isinstance(bt, IndexMap):
+        if (
+          bt.ordered
+          or bt.parallel
+          or bt.scope.owned
+          or not bt.shape
+          or not lfacts.same_shape(bt.shape, k_shape)
+          or any(
+            isinstance(x, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for x in ir.walk_stmts(bt.body)
+          )
+        ):
+          return None
+      else:
+        if not _is_pure_row_stmt(bt) or any(isinstance(x, (ir.Store, ir.IndexScatter)) for x in ir.walk_stmts([bt])):
+          return None
+    if not all(_is_pure_row_stmt(t) for t in red.body):
       return None
-    if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(after)):
-      return None
-    if any(isinstance(t, (ir.Store, ir.IndexScatter)) for t in ir.walk_stmts(before)):
-      return None
+    for at in after:
+      if allow_leading_map and isinstance(at, IndexMap):
+        if (
+          at.ordered
+          or at.parallel
+          or at.scope.owned
+          or not at.shape
+          or not lfacts.same_shape(at.shape, k_shape)
+          or any(
+            isinstance(x, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for x in ir.walk_stmts(at.body)
+          )
+        ):
+          return None
+      elif any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts([at])):
+        return None
   assert k_shape is not None
   if has_ep and ep_shape is not None and not lfacts.same_shape(k_shape, ep_shape):
     return None
   return k_shape, has_ep
+
+
+def _row_leading_map_bufs(
+  s: IndexMap, k_shape: tuple[Expr, ...], facts: IndexFacts, local_allocs: set[int]
+) -> dict[int, Var]:
+  """Return ``{buf.uid: buf}`` for local buffers written row-locally by leading
+  ``IndexMap(k_shape)`` prologues before the first ``IndexReduce`` in ``s.body``."""
+  body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+  leading: dict[int, Var] = {}
+  other_writes: set[int] = set()
+  seen_reduce = False
+  for t in body:
+    if isinstance(t, IndexReduce):
+      seen_reduce = True
+    if not seen_reduce and isinstance(t, IndexMap) and not t.ordered and not t.parallel and not t.scope.owned:
+      if facts.same_shape(t.shape, k_shape):
+        m_body = [st for st in t.body if not (isinstance(st, ir.ReleaseScope) and st.scope is t.scope)]
+        m_stores = [st for st in m_body if isinstance(st, ir.Store)]
+        if len(m_stores) == 1 and m_stores[0].atomic is None and m_stores[0].buf.uid in local_allocs:
+          st = m_stores[0]
+          m_facts = facts.fork()
+          for sub in m_body:
+            m_facts.record_stmt(sub)
+          exp_idx = _row_major_expr((*s.index, *t.index), (*s.shape, *k_shape))
+          if m_facts.same_expr(st.index, exp_idx):
+            leading[st.buf.uid] = st.buf
+            continue
+    _, tw = buffer_accesses([t])
+    other_writes |= tw
+  for u in other_writes:
+    leading.pop(u, None)
+  return leading
 
 
 def _row_local_stores(s: IndexMap, facts: IndexFacts, local_allocs: set[int]) -> dict[int, ir.Store] | None:
@@ -3464,6 +3793,8 @@ def _rewrite_row_loads_in_stmts(
   shared_stores: dict[int, ir.Store],
   expected_idx_key: object,
   facts: IndexFacts,
+  *,
+  overwritten_uids: set[int] = frozenset(),
 ) -> tuple[list[ir.Stmt], dict[int, Var], dict[int, int]] | None:
   """Replace every ``Load(buf, expected_idx)`` for ``buf`` in ``shared_stores``
   with a fresh scalar ``Var``.  Returns ``(new_stmts, scalar_vars, replaced_counts)``
@@ -3480,7 +3811,14 @@ def _rewrite_row_loads_in_stmts(
     c_facts = facts.fork()
     for t in cur:
       c_facts.record_stmt(t)
-    rew = InlineBufferLoad({x.uid: x for x in defined(cur).values()}, st.buf, expected_idx_key, v, c_facts)
+    rew = InlineBufferLoad(
+      {x.uid: x for x in defined(cur).values()},
+      st.buf,
+      expected_idx_key,
+      v,
+      c_facts,
+      allow_same_index_store=(uid in overwritten_uids),
+    )
     nxt = rew.block(cur)
     if not rew.ok or rew.replaced != n_reads:
       return None
@@ -3490,26 +3828,86 @@ def _rewrite_row_loads_in_stmts(
   return cur, repl_vars, repl_counts
 
 
+def _unroll_unit_reduces(block: list, *, in_nonunit_map: bool = False) -> bool:
+  """Unroll trivial single-element ``IndexReduce`` statements (every dim == 1,
+  no ``where``/``pre``/``empty``/``carries``) nested inside a non-unit
+  ``IndexMap`` into plain scalar assignments so keepdims-1 adjoint reductions
+  never block row-pipeline fusion, without demoting standalone/unit GPU maps
+  to the host."""
+  changed = False
+  for st in block:
+    child_nonunit = in_nonunit_map or (
+      isinstance(st, IndexMap) and not (st.shape and all(isinstance(d, Const) and d.value <= 1 for d in st.shape))
+    )
+    for sub in ir.sub_blocks(st):
+      if _unroll_unit_reduces(sub, in_nonunit_map=child_nonunit):
+        changed = True
+  if not in_nonunit_map:
+    return changed
+  out: list = []
+  for st in block:
+    if (
+      isinstance(st, IndexReduce)
+      and st.shape
+      and all(isinstance(d, Const) and d.value == 1 for d in st.shape)
+      and st.where is None
+      and not st.pre
+      and not st.scope.owned
+      and st.folds
+      and all(f.empty is None and not f.carries and not f.combine for f in st.folds)
+    ):
+      subst: dict[int, Expr] = {idx.uid: Const(0, idx.type) for idx in st.index}
+      cl = Cloner(subst)
+      for v in defined(st.body).values():
+        cl.var(v)
+      for bs in st.body:
+        if isinstance(bs, ir.ReleaseScope) and bs.scope is st.scope:
+          continue
+        out.append(cl.stmt(bs))
+      for f in st.folds:
+        val_c = cl.expr(f.value)
+        if f.init is None or (
+          (f.op == "add" and isinstance(f.init, Const) and f.init.value == 0)
+          or (f.op == "mul" and isinstance(f.init, Const) and f.init.value == 1)
+        ):
+          out.append(Assign(f.result, val_c))
+        else:
+          comb_c = Cloner({f.a.uid: f.init, f.b.uid: val_c}).expr(f.combined)
+          out.append(Assign(f.result, comb_c))
+      changed = True
+    else:
+      out.append(st)
+  if changed:
+    block[:] = out
+  return changed
+
+
 def _commit_row_stores(
   body: list[ir.Stmt],
   repl_vars: dict[int, Var],
   repl_counts: dict[int, int],
   binfo: BufferInfo,
   gone: set[int],
+  overwritten_uids: set[int] = frozenset(),
 ) -> list[ir.Stmt]:
   """Rewrite each shared ``Store(buf, idx, val)`` in ``body`` into
-  ``Assign(v, val)`` plus a write-through ``Store`` only if external readers remain."""
+  ``Assign(v, val)`` plus a write-through ``Store`` only if external readers remain
+  and the buffer is not unconditionally overwritten by the fused consumer."""
   out: list[ir.Stmt] = []
   for t in body:
     if isinstance(t, ir.Store) and t.buf.uid in repl_vars:
       uid = t.buf.uid
       v = repl_vars[uid]
       out.append(Assign(v, t.value))
+      if uid in overwritten_uids:
+        continue
       remaining = binfo.readers.get(uid, 0) - repl_counts.get(uid, 0)
       if remaining > 0 or uid in binfo.escapes:
         out.append(ir.Store(t.buf, t.index, v))
       else:
         gone.add(uid)
+    elif isinstance(t, ir.Store) and t.buf.uid in overwritten_uids:
+      continue
     else:
       out.append(t)
   return out
@@ -3732,7 +4130,7 @@ def _row_pipeline_block(
       out.append(s)
       continue
 
-    rp_s = _match_row_pipeline(s, walk_facts)
+    rp_s = _match_row_pipeline(s, walk_facts, allow_leading_map=not is_gpu)
     if rp_s is not None:
       k_shape, has_ep = rp_s
       k_rank = len(k_shape)
@@ -3771,20 +4169,64 @@ def _row_pipeline_block(
         nxt = block[j] if j < len(block) else None
         if isinstance(nxt, IndexMap) and not nxt.ordered and nxt.parallel and not nxt.scope.owned:
           stores_s = _row_local_stores(s, step_facts, binfo.local_allocs) or {}
+          lead_s = _row_leading_map_bufs(s, k_shape, step_facts, binfo.local_allocs) if not is_gpu else {}
+          stores_nxt = (
+            _row_local_stores(nxt, step_facts, binfo.local_allocs) or {}
+            if step_facts.same_shape(s.shape, nxt.shape)
+            else {}
+          )
           nxt_r, nxt_w = buffer_accesses(nxt.body)
           shared_uids = set(stores_s) & nxt_r
+          lead_shared = set(lead_s) & nxt_r
+          overlap_w = (nxt_w & set(stores_s)) & set(stores_nxt)
           if (
             shared_uids
-            and not buffers_may_alias(nxt_w, s_reads | s_writes, binfo)
-            and not buffers_may_alias(s_writes - shared_uids, nxt_r, binfo)
+            and not buffers_may_alias(nxt_w - overlap_w, s_reads | s_writes, binfo)
+            and not buffers_may_alias(s_writes - shared_uids - lead_shared - overlap_w, nxt_r, binfo)
             and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body))
           ):
             # Rule B: Row-Pipeline(S; K...) + Row-Pipeline(S; K...) -> Multi-stage Row-Pipeline(S; K...)
-            rp_nxt = _match_row_pipeline(nxt, step_facts)
+            rp_nxt = _match_row_pipeline(nxt, step_facts, allow_leading_map=not is_gpu)
             if (
               rp_nxt is not None
               and step_facts.same_shape(s.shape, nxt.shape)
               and step_facts.same_shape(k_shape, rp_nxt[0])
+            ):
+              nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+              if all(
+                _all_inner_loads_match(nxt_body, nxt.index, nxt.shape, k_shape, lead_s[u], step_facts)
+                for u in lead_shared
+              ):
+                cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)}, home=s.scope)
+                for v in defined(nxt_body).values():
+                  cl.var(v)
+                nxt_cloned = [cl.stmt(t) for t in nxt_body]
+                rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
+                rew_res = _rewrite_row_loads_in_stmts(
+                  nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts, overwritten_uids=overlap_w
+                )
+                if rew_res is not None:
+                  nxt_rew, repl_vars, repl_counts = rew_res
+                  s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+                  new_s_body = _commit_row_stores(
+                    s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w
+                  )
+                  s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
+                  out.extend(hoist)
+                  walk_facts = step_facts
+                  out.append(s)
+                  k = j + 1
+                  changed = True
+                  continue
+
+            # Rule B2: Row-Pipeline(S; K...) + Pure Map(S) -> fuse scalar row post-processing into Row-Pipeline
+            if (
+              not lead_shared
+              and not contains_reduce(nxt)
+              and step_facts.same_shape(s.shape, nxt.shape)
+              and not any(
+                isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(nxt.body)
+              )
             ):
               nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
               cl = Cloner({v.uid: u for v, u in zip(nxt.index, s.index)}, home=s.scope)
@@ -3793,23 +4235,34 @@ def _row_pipeline_block(
               nxt_cloned = [cl.stmt(t) for t in nxt_body]
               rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
               rew_res = _rewrite_row_loads_in_stmts(
-                nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts
+                nxt_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts, overwritten_uids=overlap_w
               )
               if rew_res is not None:
                 nxt_rew, repl_vars, repl_counts = rew_res
-                s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
-                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone)
-                s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
-                out.extend(hoist)
-                walk_facts = step_facts
-                out.append(s)
-                k = j + 1
-                changed = True
-                continue
+                # Only fuse a trailing pure Map(S) when it eliminates or overwrites at
+                # least one intermediate row buffer (preserving escaping recurrence-state
+                # steps followed by a history copy for chunkwise_scan).
+                eliminates_buf = any(
+                  u in overlap_w or (u not in binfo.escapes and binfo.readers.get(u, 0) <= repl_counts.get(u, 0))
+                  for u in repl_vars
+                )
+                if eliminates_buf:
+                  s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+                  new_s_body = _commit_row_stores(
+                    s_body, repl_vars, repl_counts, binfo, gone, overwritten_uids=overlap_w
+                  )
+                  s.body[:] = new_s_body + nxt_rew + [ir.ReleaseScope(s.scope)]
+                  out.extend(hoist)
+                  walk_facts = step_facts
+                  out.append(s)
+                  k = j + 1
+                  changed = True
+                  continue
 
             # Rule C: Row-Pipeline(S; K...) + Pure Map(*S, *K...) -> Row-Pipeline(S; K...) with trailing epilogue
             if (
-              not contains_reduce(nxt)
+              not overlap_w
+              and not contains_reduce(nxt)
               and len(nxt.shape) == len(s.shape) + k_rank
               and step_facts.same_shape(nxt.shape[: len(s.shape)], s.shape)
               and step_facts.same_shape(nxt.shape[len(s.shape) :], k_shape)
@@ -3818,33 +4271,124 @@ def _row_pipeline_block(
               )
             ):
               nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
-              ep_vars = tuple(Var(v.name, v.type) for v in nxt.index[len(s.shape) :])
-              subst: dict[int, Expr] = {v.uid: u for v, u in zip(nxt.index[: len(s.shape)], s.index)}
-              for v, ev in zip(nxt.index[len(s.shape) :], ep_vars):
-                subst[v.uid] = ev
-              cl = Cloner(subst)
-              for v in defined(nxt_body).values():
-                cl.var(v)
-              ep_cloned = [cl.stmt(t) for t in nxt_body]
-              rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
-              rew_res = _rewrite_row_loads_in_stmts(
-                ep_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts
-              )
-              if rew_res is not None:
-                ep_rew, repl_vars, repl_counts = rew_res
-                s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
-                new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone)
-                ep_scope = ir.Scope("loop")
-                ep_map = IndexMap(
-                  k_shape, ep_vars, ep_rew + [ir.ReleaseScope(ep_scope)], ep_scope, False, False, nxt.loc
+              lead_ok = True
+              if lead_shared:
+                n_facts = step_facts.fork()
+                for st in nxt_body:
+                  n_facts.record_stmt(st)
+                exp_nxt_idx = _row_major_expr(nxt.index, nxt.shape)
+                for st in ir.walk_stmts(nxt_body):
+                  for e in ir.stmt_exprs(st):
+                    for x in ir.walk_expr(e):
+                      if (
+                        isinstance(x, ir.Load)
+                        and x.buf.uid in lead_shared
+                        and not n_facts.same_expr(x.index, exp_nxt_idx)
+                      ):
+                        lead_ok = False
+              if lead_ok:
+                ep_vars = tuple(Var(v.name, v.type) for v in nxt.index[len(s.shape) :])
+                subst: dict[int, Expr] = {v.uid: u for v, u in zip(nxt.index[: len(s.shape)], s.index)}
+                for v, ev in zip(nxt.index[len(s.shape) :], ep_vars):
+                  subst[v.uid] = ev
+                cl = Cloner(subst)
+                for v in defined(nxt_body).values():
+                  cl.var(v)
+                ep_cloned = [cl.stmt(t) for t in nxt_body]
+                rm_key = step_facts.expr_key(_row_major_expr(s.index, s.shape))
+                rew_res = _rewrite_row_loads_in_stmts(
+                  ep_cloned, {u: stores_s[u] for u in shared_uids}, rm_key, step_facts
                 )
-                s.body[:] = new_s_body + [ep_map, ir.ReleaseScope(s.scope)]
-                out.extend(hoist)
-                walk_facts = step_facts
-                out.append(s)
-                k = j + 1
-                changed = True
-                continue
+                if rew_res is not None:
+                  ep_rew, repl_vars, repl_counts = rew_res
+                  s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+                  new_s_body = _commit_row_stores(s_body, repl_vars, repl_counts, binfo, gone)
+                  ep_scope = ir.Scope("loop")
+                  ep_map = IndexMap(
+                    k_shape, ep_vars, ep_rew + [ir.ReleaseScope(ep_scope)], ep_scope, False, False, nxt.loc
+                  )
+                  s.body[:] = new_s_body + [ep_map, ir.ReleaseScope(s.scope)]
+                  out.extend(hoist)
+                  walk_facts = step_facts
+                  out.append(s)
+                  k = j + 1
+                  changed = True
+                  continue
+
+      # Rule C-sib (CPU L1 sibling fusion): Row-Pipeline(S; K...) + independent Pure Map(*S, *K...)
+      # sharing input buffers (e.g. returned residual r = x + a after inlined LayerNorm(x + a)).
+      if not is_gpu and _cpu_row_pipeline_locality_ok(s.shape, k_shape):
+        s_reads, s_writes = buffer_accesses(s.body)
+        s_defs = set(defined([s]))
+        hoist = []
+        step_facts = walk_facts.fork()
+        j = k
+        while j < len(block):
+          t = block[j]
+          if isinstance(t, ir.Comment):
+            hoist.append(t)
+          elif isinstance(t, ir.Alloc) and not uses([t], s_defs | s_writes):
+            hoist.append(t)
+          elif (
+            isinstance(t, Assign)
+            and not isinstance(t.var.type, ir.BufType)
+            and pure(t.value)
+            and not uses([t], s_defs | s_writes)
+          ):
+            step_facts.record_stmt(t)
+            hoist.append(t)
+          elif (
+            isinstance(t, ir.Check)
+            and (s_writes <= binfo.local_allocs)
+            and not uses([t], s_defs | s_writes)
+            and not any(isinstance(x, (ir.Load, ir.RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+          ):
+            step_facts.record_stmt(t)
+            hoist.append(t)
+          else:
+            break
+          j += 1
+        nxt = block[j] if j < len(block) else None
+        if (
+          isinstance(nxt, IndexMap)
+          and not nxt.ordered
+          and nxt.parallel
+          and not nxt.scope.owned
+          and not contains_reduce(nxt)
+          and len(nxt.shape) == len(s.shape) + k_rank
+          and step_facts.same_shape(nxt.shape[: len(s.shape)], s.shape)
+          and step_facts.same_shape(nxt.shape[len(s.shape) :], k_shape)
+          and not any(
+            isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(nxt.body)
+          )
+        ):
+          nxt_r, nxt_w = buffer_accesses(nxt.body)
+          if (
+            (s_reads & nxt_r)
+            and not buffers_may_alias(nxt_w, s_reads | s_writes, binfo)
+            and not buffers_may_alias(s_writes, nxt_r, binfo)
+          ):
+            nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+            ep_vars = tuple(Var(v.name, v.type) for v in nxt.index[len(s.shape) :])
+            subst_sib: dict[int, Expr] = {v.uid: u for v, u in zip(nxt.index[: len(s.shape)], s.index)}
+            for v, ev in zip(nxt.index[len(s.shape) :], ep_vars):
+              subst_sib[v.uid] = ev
+            ep_scope = ir.Scope("loop")
+            cl = Cloner(subst_sib, home=ep_scope)
+            for v in defined(nxt_body).values():
+              cl.var(v)
+            ep_cloned = [cl.stmt(t) for t in nxt_body]
+            s_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
+            ep_map = IndexMap(
+              k_shape, ep_vars, ep_cloned + [ir.ReleaseScope(ep_scope)], ep_scope, False, False, nxt.loc
+            )
+            s.body[:] = s_body + [ep_map, ir.ReleaseScope(s.scope)]
+            out.extend(hoist)
+            walk_facts = step_facts
+            out.append(s)
+            k = j + 1
+            changed = True
+            continue
 
     # Rule E: Epilogue Row-Pipeline(S; K...) writing dead (*S, *K...) buffer -> Consumer Row-Pipeline(S; K...)
     # (e.g. 2D softmax: [max + exp(x-m)->e] + [sum(e) + e/s->out] -> single row loop eliminating 256 MiB e!)
@@ -3989,11 +4533,13 @@ def _row_pipeline_block(
     ):
       prefix, s_buf, store_index, _, s_val = m_s
       total_r = binfo.readers.get(s_buf.uid, 0)
-      if s_buf.uid not in binfo.escapes and total_r >= 1 and _is_row_major_store(store_index, s, walk_facts):
+      can_drop_buf = s_buf.uid not in binfo.escapes
+      if (can_drop_buf or not is_gpu) and total_r >= 1 and _is_row_major_store(store_index, s, walk_facts):
         s_reads, s_writes = buffer_accesses([s])
         s_defs = set(defined([s]))
         scan_facts = walk_facts.fork()
         scan_defs: set[int] = set()
+        scan_reads: set[int] = set()
         scan_writes: set[int] = set()
         limit = min(len(block), k + 64)
         fused_into_rp = False
@@ -4001,18 +4547,19 @@ def _row_pipeline_block(
           t = block[m]
           c_reads = count_reads_in([t], s_buf)
           if c_reads > 0:
+            t_reads, t_writes = buffer_accesses([t])
             if (
-              c_reads == total_r
-              and isinstance(t, IndexMap)
+              isinstance(t, IndexMap)
               and not uses([s], scan_defs)
               and not binfo.may_alias(s_reads, scan_writes)
-              and not binfo.may_alias(s_reads, buffer_accesses([t])[1])
+              and not binfo.may_alias(s_reads, t_writes)
+              and not binfo.may_alias(s_writes, scan_reads | scan_writes)
             ):
-              rp_t = _match_row_pipeline(t, scan_facts)
+              rp_t = _match_row_pipeline(t, scan_facts, allow_leading_map=not is_gpu)
               if rp_t is not None:
                 tk_shape, _ = rp_t
                 # Rule A: Pure row map (S) -> Row-Pipeline (S; K...) (e.g. inv_std -> LN bwd)
-                if scan_facts.same_shape(s.shape, t.shape):
+                if can_drop_buf and c_reads == total_r and scan_facts.same_shape(s.shape, t.shape):
                   t_body = [st for st in t.body if not (isinstance(st, ir.ReleaseScope) and st.scope is t.scope)]
                   rm_key = scan_facts.expr_key(_row_major_expr(t.index, t.shape))
                   pv = Var("rpre", s_buf.type.elt)
@@ -4029,7 +4576,9 @@ def _row_pipeline_block(
                     fused_into_rp = True
                 # Rule D: Cheap arithmetic (*S, *K...) map -> Row-Pipeline (S; K...)
                 elif (
-                  len(s.shape) == len(t.shape) + len(tk_shape)
+                  can_drop_buf
+                  and c_reads == total_r
+                  and len(s.shape) == len(t.shape) + len(tk_shape)
                   and scan_facts.same_shape(s.shape[: len(t.shape)], t.shape)
                   and scan_facts.same_shape(s.shape[len(t.shape) :], tk_shape)
                   and op_cost(prefix) + expr_cost(s_val) <= 32
@@ -4054,13 +4603,62 @@ def _row_pipeline_block(
                     gone.add(s_buf.uid)
                     changed = True
                     fused_into_rp = True
+                # Rule D-wt (CPU L1-row write-through prologue): when s_buf has external readers,
+                # escapes, or contains expensive ops (sqrt/div/exp/tanh), compute row i of s_buf
+                # inside t's parallel row loop right before t reduces/consumes row i out of L1.
+                if (
+                  not fused_into_rp
+                  and not is_gpu
+                  and s.parallel
+                  and t.parallel
+                  and s_buf.uid not in t_writes
+                  and not binfo.may_alias(s_writes, t_writes)
+                  and not any(isinstance(st, ir.Check) for st in ir.walk_stmts(t.body))
+                  and _cpu_row_pipeline_locality_ok(t.shape, tk_shape)
+                ):
+                  tk_rank = len(tk_shape)
+                  exact_outer = (
+                    len(s.shape) == len(t.shape) + tk_rank
+                    and scan_facts.same_shape(s.shape[: len(t.shape)], t.shape)
+                    and scan_facts.same_shape(s.shape[len(t.shape) :], tk_shape)
+                  )
+                  flat_outer = (
+                    not exact_outer
+                    and len(s.shape) == 1 + tk_rank
+                    and scan_facts.same_expr(s.shape[0], ops.iprod(t.shape))
+                    and scan_facts.same_shape(s.shape[1:], tk_shape)
+                  )
+                  if exact_outer or flat_outer:
+                    t_body = [st for st in t.body if not (isinstance(st, ir.ReleaseScope) and st.scope is t.scope)]
+                    if _all_inner_loads_match(t_body, t.index, t.shape, tk_shape, s_buf, scan_facts):
+                      pre_vars = tuple(Var(v.name, v.type) for v in s.index[-tk_rank:])
+                      if exact_outer:
+                        subst: dict[int, Expr] = {v.uid: u for v, u in zip(s.index[: len(t.shape)], t.index)}
+                      else:
+                        subst = {s.index[0].uid: _row_major_expr(t.index, t.shape)}
+                      for v, pv in zip(s.index[-tk_rank:], pre_vars):
+                        subst[v.uid] = pv
+                      pre_scope = ir.Scope("loop")
+                      cl = Cloner(subst, home=pre_scope)
+                      for v in defined(prefix).values():
+                        cl.var(v)
+                      pre_body = [cl.stmt(st) for st in prefix]
+                      pre_body.append(ir.Store(s_buf, cl.expr(store_index), cl.expr(s_val)))
+                      pre_body.append(ir.ReleaseScope(pre_scope))
+                      pre_map = IndexMap(tk_shape, pre_vars, pre_body, pre_scope, False, False, s.loc)
+                      t.body[:] = [pre_map, *t_body, ir.ReleaseScope(t.scope)]
+                      changed = True
+                      fused_into_rp = True
+            break
+          if isinstance(t, ir.ReleaseScope) or (isinstance(t, ir.Release) and t.var.uid in s_reads):
             break
           if uses([t], s_defs | s_writes) or uses([s], set(defined([t]))):
             break
-          _, tw = buffer_accesses([t])
-          if binfo.may_alias(s_reads, tw):
+          tr, tw = buffer_accesses([t])
+          if binfo.may_alias(s_reads, tw) or binfo.may_alias(s_writes, tr | tw):
             break
           scan_defs |= set(defined([t]))
+          scan_reads |= tr
           scan_writes |= tw
           scan_facts.record_stmt(t)
         if fused_into_rp:
@@ -4522,6 +5120,10 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     return
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   any_changed = False
+  if _unroll_unit_reduces(fn.body):
+    any_changed = True
+    if ctx is not None:
+      ctx.notify_block_changed()
   for _ in range(6):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)

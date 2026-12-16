@@ -1625,7 +1625,7 @@ def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
   i = reductions[0]
   red = body[i]
   before, after = body[:i], body[i + 1 :]
-  if len(red.shape) < 2 or red.scope.owned or red.pre or red.where is not None or not red.folds:
+  if len(red.shape) < 1 or red.scope.owned or red.pre or red.where is not None or not red.folds:
     return None
   if not all(isinstance(d, (Const, Var)) for d in red.shape):
     return None
@@ -1660,9 +1660,13 @@ def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
   return ir.ColumnReducePlan(s.shape[0], s.index[0], before, red, after)
 
 
+def _is_i64_type(t) -> bool:
+  return not isinstance(t, BufType) and getattr(t, "name", None) == "int64"
+
+
 def _address_polynomial(expr, mutable):
   return all(
-    x.type is I
+    _is_i64_type(x.type)
     and (
       isinstance(x, Const)
       or isinstance(x, Var)
@@ -1763,7 +1767,10 @@ def _share_projected_traversals(fn):
     while j < len(block):
       other = block[j]
       if not (
-        isinstance(other, Alloc) or isinstance(other, Assign) and other.var.type is I and other.var.uid not in mutable
+        isinstance(other, Alloc)
+        or isinstance(other, Assign)
+        and _is_i64_type(other.var.type)
+        and other.var.uid not in mutable
       ):
         break
       if any(isinstance(x, (Load, RtCall)) for e in ir.stmt_exprs(other) for x in ir.walk_expr(e)):
@@ -1812,13 +1819,14 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
           if m is not None:
             stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
             if stores and all(t.index is plan.column_index for t, _ in stores):
-              plan.partitions = 16
+              sm_count = max(1, target.num_compute_units)
+              plan.partitions = 32 if sm_count >= 64 else (16 if sm_count >= 16 else 8)
               if isinstance(plan.columns, Const) and all(isinstance(d, Const) for d in plan.reduce.shape):
                 # Eight warps cover 32 adjacent columns. Keep several blocks
                 # per SM available, with enough rows per block to amortize the atomic.
                 column_tiles = max(1, (int(plan.columns.value) + 31) // 32)
                 rows = math.prod(int(d.value) for d in plan.reduce.shape)
-                saturation = (max(1, target.num_compute_units) * 8 + column_tiles - 1) // column_tiles
+                saturation = (sm_count * 8 + column_tiles - 1) // column_tiles
                 plan.partitions = max(1, min(saturation, (rows + 63) // 64))
               for t, _ in stores:
                 allocs[t.buf.uid].zero = True
@@ -1980,6 +1988,40 @@ def extract_warp_reduce_plan(s: IndexMap, m: Shape, target) -> ir.WarpRowReduceP
   return extract_warp_row_pipeline_plan(s, {}, target)
 
 
+def _has_2d_contraction_reuse(s: IndexMap, m: Shape) -> bool:
+  """True iff ``m.reduce`` has at least one ``Load`` depending on ``s.index[-2]`` without
+  ``s.index[-1]``, or ``s.index[-1]`` without ``s.index[-2]`` (classic 2-D matrix / pairwise
+  data reuse). Pure row reductions over a ``(B, T, C)`` tensor (e.g. LayerNorm / RMSNorm /
+  Softmax) access ``x[b, t, c]`` depending on both ``b`` and ``t``, so 32x32 CPU cache-tiling
+  adds overhead with zero spatial reuse."""
+  if len(s.index) < 2:
+    return False
+  i_uid = s.index[-2].uid
+  j_uid = s.index[-1].uid
+  local_deps: dict[int, set[int]] = {i_uid: {i_uid}, j_uid: {j_uid}}
+  for st in ir.walk_stmts(s.body):
+    if isinstance(st, ir.Assign):
+      deps: set[int] = set()
+      for x in ir.walk_expr(st.value):
+        if isinstance(x, Var):
+          deps |= local_deps.get(x.uid, set())
+      if deps:
+        local_deps[st.var.uid] = deps
+  for st in ir.walk_stmts([m.reduce]):
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load):
+          idx_deps: set[int] = set()
+          for u in ir.walk_expr(x.index):
+            if isinstance(u, Var):
+              idx_deps |= local_deps.get(u.uid, set())
+          has_i = i_uid in idx_deps
+          has_j = j_uid in idx_deps
+          if has_i != has_j:
+            return True
+  return False
+
+
 def tiled(
   s: IndexMap,
   m: Shape,
@@ -2011,6 +2053,10 @@ def tiled(
       if wp is not None:
         s.warp_reduce = wp
       return [s]
+  if (target is None or not target.is_gpu) and not _has_2d_contraction_reuse(s, m):
+    # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
+    # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
+    return [s]
   col_tile = tile_size(lp, length, itemsize, tile_bytes)
 
   # Outer cache tile: step leading batch axes 1-by-1, tile rows by ROW_TILE and columns by col_tile
@@ -2093,6 +2139,11 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
     for e in ir.stmt_exprs(t)
     for x in ir.walk_expr(e)
   )
+  # When tensor_cores=False (FP32 exact), cuBLASLt already fuses pure additive
+  # bias/residual epilogues directly without splitting; only split nonlinear
+  # floating-point epilogues that cuBLASLt cannot absorb.
+  if not target.tensor_cores and not has_nonlinear_epilogue:
+    return None
   if depth < 256 or elements < 65536:
     if not has_nonlinear_epilogue:
       return None
@@ -2124,26 +2175,225 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
       value = stage_defs[value.uid]
     if not isinstance(value, Load):
       return None
+  # If m.after adds a 1D column bias ``bias[j]`` to ``fold.result`` before a further
+  # nonlinear epilogue (e.g. ``tanh(A @ B + b)``), keep ``fold.result + bias[j]`` inside
+  # ``pure`` so cuBLASLt fuses the bias epilogue for free and ``post`` becomes a flat
+  # 1-input elementwise map with zero index divmod and zero bias reload.
+  col_var = s.index[-1]
+  col_uid = col_var.uid
+  col_dim = s.shape[-1]
+  other_idx_uids = {v.uid for v in s.index[:-1]}
+  after_defs = {t.var.uid: t.value for t in (*m.before, *m.after) if isinstance(t, Assign)}
+
+  def _same_dim(a: Expr, b: Expr) -> bool:
+    if isinstance(a, Var) and isinstance(b, Var):
+      return a.uid == b.uid
+    if isinstance(a, Const) and isinstance(b, Const):
+      return a.value == b.value
+    return False
+
+  def _unwrap_def(expr: Expr) -> Expr:
+    cur = expr
+    seen: set[int] = set()
+    while isinstance(cur, Var) and cur.uid in after_defs and cur.uid not in seen:
+      seen.add(cur.uid)
+      cur = after_defs[cur.uid]
+    return cur
+
+  def _is_flat_mod_col(expr: Expr) -> bool:
+    """Recognize ``flat - floordiv(flat, N) * N`` or ``mod(flat, N)`` where ``N == s.shape[-1]``
+    and ``flat == (...) * N + col_var``, which algebraically equals ``col_var``."""
+    e = _unwrap_def(expr)
+    while isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+      if isinstance(e.args[0], Const) and e.args[0].value == 0:
+        e = _unwrap_def(e.args[1])
+      elif isinstance(e.args[1], Const) and e.args[1].value == 0:
+        e = _unwrap_def(e.args[0])
+      else:
+        break
+    if isinstance(e, Var) and e.uid == col_uid:
+      return True
+    if isinstance(e, ir.Prim) and e.op == "sub" and len(e.args) == 2:
+      lhs, rhs = e.args
+      r_e = _unwrap_def(rhs)
+      if isinstance(r_e, ir.Prim) and r_e.op == "mul" and len(r_e.args) == 2:
+        q_c, n_c = r_e.args
+        if _same_dim(n_c, col_dim):
+          q_e = _unwrap_def(q_c)
+        elif _same_dim(q_c, col_dim):
+          q_e = _unwrap_def(n_c)
+        else:
+          q_e = None
+        if (
+          isinstance(q_e, ir.Prim)
+          and q_e.op in ("floordiv", "div")
+          and len(q_e.args) == 2
+          and _same_dim(q_e.args[1], col_dim)
+        ):
+          flat_a = _unwrap_def(lhs)
+          flat_b = _unwrap_def(q_e.args[0])
+          if (isinstance(lhs, Var) and isinstance(q_e.args[0], Var) and lhs.uid == q_e.args[0].uid) or (
+            flat_a is flat_b
+          ):
+            if isinstance(flat_a, ir.Prim) and flat_a.op == "add" and len(flat_a.args) == 2:
+              fa0, fa1 = flat_a.args
+              if isinstance(fa1, Var) and fa1.uid == col_uid:
+                hi = _unwrap_def(fa0)
+                if isinstance(hi, ir.Prim) and hi.op == "mul" and any(_same_dim(x, col_dim) for x in hi.args):
+                  return True
+              if isinstance(fa0, Var) and fa0.uid == col_uid:
+                hi = _unwrap_def(fa1)
+                if isinstance(hi, ir.Prim) and hi.op == "mul" and any(_same_dim(x, col_dim) for x in hi.args):
+                  return True
+    return False
+
+  def _extract_col_bias_load(expr: Expr) -> Load | None:
+    cur = _unwrap_def(expr)
+    if not isinstance(cur, Load) or cur.buf.uid == stores[0].buf.uid or cur.type != fold.result.type:
+      return None
+    if _is_flat_mod_col(cur.index):
+      return Load(cur.buf, col_var)
+    work = [cur.index]
+    visited: set[int] = set()
+    saw_col = False
+    while work:
+      ex = work.pop()
+      for x in ir.walk_expr(ex):
+        if isinstance(x, Var):
+          if x.uid in other_idx_uids or x.uid == fold.result.uid:
+            return None
+          if x.uid == col_uid:
+            saw_col = True
+          elif x.uid in after_defs and x.uid not in visited:
+            visited.add(x.uid)
+            work.append(after_defs[x.uid])
+        elif isinstance(x, Load):
+          return None
+    return cur if saw_col else None
+
+  # Track trivial copy aliases of fold.result (e.g. ``v = fold.result``) in m.after
+  fold_aliases: set[int] = {fold.result.uid}
+  for t in m.after:
+    if isinstance(t, Assign) and isinstance(t.value, Var) and t.value.uid in fold_aliases:
+      fold_aliases.add(t.var.uid)
+
+  fold_real_uses = 0
+  bias_add_node: ir.Prim | None = None
+  bias_load_clean: Load | None = None
+  for t in m.after:
+    if isinstance(t, Assign) and t.var.uid in fold_aliases and isinstance(t.value, Var) and t.value.uid in fold_aliases:
+      continue
+    for e in ir.stmt_exprs(t):
+      for x in ir.walk_expr(e):
+        if isinstance(x, Var) and x.uid in fold_aliases:
+          fold_real_uses += 1
+        elif isinstance(x, ir.Prim) and x.op == "add" and len(x.args) == 2 and x.type == fold.result.type:
+          a0, a1 = x.args
+          if isinstance(a0, Var) and a0.uid in fold_aliases:
+            bl = _extract_col_bias_load(a1)
+            if bl is not None:
+              bias_add_node = x
+              bias_load_clean = bl
+          elif isinstance(a1, Var) and a1.uid in fold_aliases:
+            bl = _extract_col_bias_load(a0)
+            if bl is not None:
+              bias_add_node = x
+              bias_load_clean = bl
+
+  # Only fold bias into ``pure`` if fold.result (via aliases) appears solely in that add
+  # and there is still a non-trivial operation after the add.
+  if fold_real_uses != 1 or bias_add_node is None or bias_load_clean is None or stores[0].value is bias_add_node:
+    bias_add_node = None
+  elif isinstance(stores[0].value, Var) and after_defs.get(stores[0].value.uid) is bias_add_node:
+    bias_add_node = None
+
   scope = Scope("loop", owner)
   temp = Var("contraction_values", BufType(fold.result.type))
   owner.owned.append(temp)
   pos = row_major_index(s.index, s.shape)
-  pure = IndexMap(
-    s.shape,
-    s.index,
-    [*m.before, m.reduce, Store(temp, pos, fold.result), ir.ReleaseScope(s.scope)],
-    s.scope,
-    parallel=True,
-    loc=s.loc,
-  )
-  shape = match(pure, defs)
-  assert shape is not None
-  indices = tuple(Var("post_i", I) for _ in s.index)
-  subst = {i.uid: j for i, j in zip(s.index, indices, strict=True)}
-  subst[fold.result.uid] = Load(temp, row_major_index(indices, s.shape))
-  clone = Cloner(subst, scope)
-  body = clone.block([*m.before, *m.after])
-  post = IndexMap(s.shape, indices, [*body, ir.ReleaseScope(scope)], scope, parallel=True, loc=s.loc)
+
+  if bias_add_node is not None and bias_load_clean is not None:
+    pure_val = ir.Prim("add", (fold.result, bias_load_clean), fold.result.type)
+    need_uids: set[int] = {x.uid for x in ir.walk_expr(bias_load_clean.index) if isinstance(x, Var)}
+    changed_u = True
+    while changed_u:
+      changed_u = False
+      for t in m.after:
+        if isinstance(t, Assign) and t.var.uid in need_uids:
+          for x in ir.walk_expr(t.value):
+            if isinstance(x, Var) and x.uid not in need_uids:
+              need_uids.add(x.uid)
+              changed_u = True
+    pure_bias_stmts = [t for t in m.after if isinstance(t, Assign) and t.var.uid in need_uids]
+    pure = IndexMap(
+      s.shape,
+      s.index,
+      [*m.before, m.reduce, *pure_bias_stmts, Store(temp, pos, pure_val), ir.ReleaseScope(s.scope)],
+      s.scope,
+      parallel=True,
+      loc=s.loc,
+    )
+    shape = match(pure, defs)
+    assert shape is not None
+    indices = tuple(Var("post_i", I) for _ in s.index)
+    temp_load_var = Var("contraction_biased", fold.result.type)
+    target_id = id(bias_add_node)
+
+    def _replace_bias_add(expr: Expr) -> Expr:
+      if id(expr) == target_id:
+        return temp_load_var
+      if isinstance(expr, ir.Prim):
+        na = tuple(_replace_bias_add(a) for a in expr.args)
+        return ir.Prim(expr.op, na, expr.type) if any(x is not y for x, y in zip(na, expr.args)) else expr
+      if isinstance(expr, ir.Cast):
+        nv = _replace_bias_add(expr.arg)
+        return ir.Cast(nv, expr.type) if nv is not expr.arg else expr
+      if isinstance(expr, Load):
+        ni = _replace_bias_add(expr.index)
+        return Load(expr.buf, ni) if ni is not expr.index else expr
+      return expr
+
+    rewritten_after: list[ir.Stmt] = []
+    for t in m.after:
+      if isinstance(t, Assign):
+        nv = _replace_bias_add(t.value)
+        rewritten_after.append(Assign(t.var, nv) if nv is not t.value else t)
+      elif isinstance(t, Store):
+        ni = _replace_bias_add(t.index)
+        nv = _replace_bias_add(t.value)
+        rewritten_after.append(Store(t.buf, ni, nv, atomic=t.atomic) if (ni is not t.index or nv is not t.value) else t)
+      else:
+        rewritten_after.append(t)
+    live_uids: set[int] = set()
+    for t in reversed([*m.before, *rewritten_after]):
+      if isinstance(t, Store):
+        live_uids |= {x.uid for x in ir.walk_expr(t.index) if isinstance(x, Var)}
+        live_uids |= {x.uid for x in ir.walk_expr(t.value) if isinstance(x, Var)}
+      elif isinstance(t, Assign) and t.var.uid in live_uids:
+        live_uids |= {x.uid for x in ir.walk_expr(t.value) if isinstance(x, Var)}
+    pruned = [t for t in (*m.before, *rewritten_after) if not isinstance(t, Assign) or t.var.uid in live_uids]
+    subst = {i.uid: j for i, j in zip(s.index, indices, strict=True)}
+    subst[temp_load_var.uid] = Load(temp, row_major_index(indices, s.shape))
+    clone = Cloner(subst, scope)
+    body = clone.block(pruned)
+    post = IndexMap(s.shape, indices, [*body, ir.ReleaseScope(scope)], scope, parallel=True, loc=s.loc)
+  else:
+    pure = IndexMap(
+      s.shape,
+      s.index,
+      [*m.before, m.reduce, Store(temp, pos, fold.result), ir.ReleaseScope(s.scope)],
+      s.scope,
+      parallel=True,
+      loc=s.loc,
+    )
+    shape = match(pure, defs)
+    assert shape is not None
+    indices = tuple(Var("post_i", I) for _ in s.index)
+    subst = {i.uid: j for i, j in zip(s.index, indices, strict=True)}
+    subst[fold.result.uid] = Load(temp, row_major_index(indices, s.shape))
+    clone = Cloner(subst, scope)
+    body = clone.block([*m.before, *m.after])
+    post = IndexMap(s.shape, indices, [*body, ir.ReleaseScope(scope)], scope, parallel=True, loc=s.loc)
   return [
     Alloc(temp, iprod(s.shape)),
     *tiled(pure, shape, defs, owner, tile_bytes, target, facts),
@@ -2632,7 +2882,7 @@ def tile_block(
       out.append(s)
     else:
       separate = None
-      if allow_epilogue_split and target is not None and target.kind == "cuda" and target.tensor_cores:
+      if allow_epilogue_split and target is not None and target.kind == "cuda":
         separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
       out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
   return out
