@@ -508,6 +508,22 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
           hint(red_s, accs),
         )
 
+  def _fold_is_parallel_assoc(f: ir.Fold) -> bool:
+    if f.op is not None:
+      return True
+    from .algebraic_properties import is_associative_fold
+
+    ok, _ = is_associative_fold(f)
+    return ok
+
+  def _where_identity_const(f: ir.Fold) -> Const | None:
+    if f.carries or f.combine or f.op in ("min", "max"):
+      return None
+    return identity(f.op, f.a.type)
+
+  where_id_consts = [_where_identity_const(f) for f in folds] if (s.where is not None and seeded) else []
+  use_has_partials = s.where is not None and (not seeded or any(c is None for c in where_id_consts))
+
   def emit_parallel(dst_lp: Loops, heavy_flag: bool, check_empty: bool) -> None:
     nchunks = dst_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
@@ -524,6 +540,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         lp.owner.owned.append(pbuf)
         pbufs.append(pbuf)
       p_partials.append(pbufs)
+    has_partials: Var | None = None
+    if use_has_partials:
+      has_partials = Var("has_partials", BufType(Bool))
+      dst_lp.emit(Alloc(has_partials, nchunks))
+      lp.owner.owned.append(has_partials)
 
     def chunk_body(inner: Loops, chunk, start, stop):
       local = [Var("acc", f.a.type) for f in folds]
@@ -531,17 +552,37 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       if s.where is None:
         first(inner, s, inner.unravel(start, shape), local, p_local)
         inner.chunk(shape, s.index, iadd(start, 1), stop, steps(inner, local, p_local), s.scope, hint(s, local))
-      else:  # the first element may not count: start from the identity instead
-        for f, acc in zip(folds, local):
-          id_c = identity(f.op, f.a.type)
-          if id_c is None:
-            from .algebraic_properties import infer_fold_identity
-
-            id_proof = infer_fold_identity(f, s.body)
-            assert id_proof is not None
-            id_c = Const(id_proof.value, f.a.type)
+      elif not use_has_partials:  # seeded filtered fold with proven safe identity
+        for acc, id_c in zip(local, where_id_consts):
+          assert id_c is not None
           inner.emit(Assign(acc, id_c))
         inner.chunk(shape, s.index, start, stop, steps(inner, local, p_local), s.scope)
+      else:
+        # General filtered parallel chunk: tracks whether any element matched ``s.where``
+        # so arbitrary associative combiners (seeded or unseeded, scalar or multi-field,
+        # with or without an identity) preserve exact sequential semantics.
+        local_has = Var("has_val", Bool)
+        inner.emit(Assign(local_has, Const(False, Bool)))
+        for acc, pas in zip(local, p_local):
+          inner.emit(Assign(acc, Const(False if acc.type is Bool else 0, acc.type)))
+          for pa in pas:
+            inner.emit(Assign(pa, Const(False if pa.type is Bool else 0, pa.type)))
+        blk = list(body)
+        then_step: list = []
+        sub_step = inner.sub(then_step, s.scope)
+        for f, acc, pas, sc in zip(folds, local, p_local, scratch):
+          step(sub_step, f, acc, f.value, sc, pas, [cy.value for cy in f.carries])
+        else_seed: list = []
+        for f, acc, pas in zip(folds, local, p_local):
+          else_seed.append(Assign(acc, cast(f.value, acc.type)))
+          for cy, pa in zip(f.carries, pas):
+            else_seed.append(Assign(pa, cast(cy.value, pa.type)))
+        else_seed.append(Assign(local_has, Const(True, Bool)))
+        blk.append(If(local_has, then_step, else_seed))
+        wrapped = [*s.pre, If(s.where, blk, []), ir.ReleaseScope(s.scope)]
+        inner.chunk(shape, s.index, start, stop, wrapped, s.scope)
+        assert has_partials is not None
+        inner.emit(Store(has_partials, chunk, local_has))
       for f, buf, acc, pbufs, pas in zip(folds, partials, local, p_partials, p_local):
         inner.emit(Store(buf, chunk, cast(acc, f.a.type.strong)))
         for cy, pbuf, pa in zip(f.carries, pbufs, pas):
@@ -554,16 +595,55 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       sub = dst_lp.sub(blk)
       for f, buf, acc, pbufs, pas, sc in zip(folds, partials, accs, p_partials, p_accs, scratch):
         loaded = cast(Load(buf, c), acc.type)
-        if f.carries or f.combine or f.op == "structured":
+        if f.op is None or f.carries or f.combine or f.op == "structured":
           p_loaded = [cast(Load(pbuf, c), pa.type) for pbuf, pa in zip(pbufs, pas)]
           step(sub, f, acc, loaded, sc, pas, p_loaded)
         else:
           blk.append(Assign(acc, cast(ops.prim(f.op, (acc, loaded), acc.type), acc.type)))
       return blk
 
+    def assign_partials(c: Expr) -> list:
+      blk: list = []
+      for buf, acc, pbufs, pas in zip(partials, accs, p_partials, p_accs):
+        blk.append(Assign(acc, cast(Load(buf, c), acc.type)))
+        for pbuf, pa in zip(pbufs, pas):
+          blk.append(Assign(pa, cast(Load(pbuf, c), pa.type)))
+      return blk
+
     comb_lp = dst_lp.sub(final.body) if final is not None else dst_lp
     c = Var("c", I)
-    if seeded:
+    if use_has_partials:
+      assert has_partials is not None
+      if seeded:
+        for f, acc, pas in zip(folds, accs, p_accs):
+          comb_lp.emit(Assign(acc, cast(f.init, acc.type)))
+          for cy, pa in zip(f.carries, pas):
+            if cy.init is not None:
+              comb_lp.emit(Assign(pa, cast(cy.init, pa.type)))
+        comb_lp.emit(
+          ForRange(c, ZERO, nchunks, ONE, [If(Load(has_partials, c), combine_partials(c), [])], Scope("loop"))
+        )
+      else:
+        any_has = Var("has_val", Bool)
+        comb_lp.emit(Assign(any_has, Const(False, Bool)))
+        for acc, pas in zip(accs, p_accs):
+          comb_lp.emit(Assign(acc, Const(False if acc.type is Bool else 0, acc.type)))
+          for pa in pas:
+            comb_lp.emit(Assign(pa, Const(False if pa.type is Bool else 0, pa.type)))
+        merge_chunk = [
+          If(
+            any_has,
+            combine_partials(c),
+            [*assign_partials(c), Assign(any_has, Const(True, Bool))],
+          )
+        ]
+        comb_lp.emit(ForRange(c, ZERO, nchunks, ONE, [If(Load(has_partials, c), merge_chunk, [])], Scope("loop")))
+        if check_empty:
+          for f in folds:
+            if f.empty is not None:
+              comb_lp.emit(ir.Check(any_has, f.empty))
+              break
+    elif seeded:
       for f, acc, pas in zip(folds, accs, p_accs):
         comb_lp.emit(Assign(acc, cast(f.init, acc.type)))
         for cy, pa in zip(f.carries, pas):
@@ -583,15 +663,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
     for pbufs in p_partials:
       for pbuf in pbufs:
         (final.releases if final is not None else comb_lp.block).append(ir.Release(pbuf))
+    if has_partials is not None:
+      (final.releases if final is not None else comb_lp.block).append(ir.Release(has_partials))
 
   used_final = False
-  if (
-    _is_parallel(s)
-    and all(f.op is not None for f in folds)
-    and (
-      s.where is None or all(not f.carries and not f.combine and identity(f.op, f.a.type) is not None for f in folds)
-    )
-  ):
+  if _is_parallel(s) and all(_fold_is_parallel_assoc(f) for f in folds):
     heavy_flag = depth(body) > 0
     is_cpu = target is None or not target.is_gpu
     if is_cpu and final is None:
@@ -600,11 +676,12 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       if isinstance(guard, Const) and not guard.value:
         emit_serial(lp, s, body, scratch, check_empty=True)
       elif guard is not None:
-        if not seeded:
+        if not seeded and s.where is None:
           check_not_empty(lp)
+        branch_check_empty = s.where is not None
         par_blk: list = []
         seq_blk: list = []
-        emit_parallel(lp.sub(par_blk), heavy_flag, check_empty=False)
+        emit_parallel(lp.sub(par_blk), heavy_flag, check_empty=branch_check_empty)
         cl = Cloner(home=lp.owner)
         seq_idx = tuple(cl.var(v) for v in s.index)
         seq_pre = cl.block(s.pre)
@@ -615,7 +692,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         s_seq = ir.IndexReduce(
           s.shape, seq_idx, seq_body, seq_folds, seq_scope, lp.owner, False, s.loc, seq_pre, seq_where
         )
-        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=False)
+        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=branch_check_empty)
         lp.emit(If(guard, par_blk, seq_blk))
       else:
         emit_parallel(lp, heavy_flag, check_empty=True)

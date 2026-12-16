@@ -824,6 +824,13 @@ class CudaPlanner(DevicePlanner):
     written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
     written_set = {v.uid for v in bufs if v.uid in written}
     disjoint_ro = bool(written_set) and written_set.issubset(self.fresh_bufs)
+    from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
+
+    rs_plan = generate_row_scatter_cuda_kernel(
+      loop, free, em, PRELUDE, disjoint_ro=disjoint_ro, written_set=written_set
+    )
+    if rs_plan is not None:
+      return _finish(rs_plan)
     gs = match_grid_stride_map(loop)
     body: list[str] = []
     if gs is not None:
@@ -2229,6 +2236,22 @@ class CudaDevice(DeviceBase):
           owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
           return DeviceArray(arr, self, owner, dirty=bool(dirty.value), _addr=addr, _nbytes=nbytes, _c_contig=True)
     return super()._promote_fast(arr, addr)
+
+  def _promote_dev_only(
+    self, synth_addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype, nbytes: int
+  ) -> DeviceArray:
+    """Promote a zero-host-alloc ``PARAKEET_DEV_ONLY`` output directly to a lazy ``DeviceArray``."""
+    if self._native is not None and getattr(self._state, "native_token", None) is not None:
+      output = getattr(self._state, "output_descriptor", None)
+      if output is None:
+        fields = ctypes.c_uint64(), ctypes.c_int64(), ctypes.c_int32(), ctypes.c_void_p(), ctypes.c_uint64()
+        output = self._state.output_descriptor = fields, tuple(ctypes.byref(v) for v in fields)
+      fields, args = output
+      if self._native.lib.parakeet_cu_take_output(synth_addr, nbytes, *args):
+        dptr, cap, dirty, ctx, generation = fields
+        owner = self._native.make_owner(dptr.value, cap.value, ctx.value, generation.value)
+        return DeviceArray._from_device_only(self, owner, shape, strides, dtype, nbytes, dirty=bool(dirty.value))
+    return super()._promote_dev_only(synth_addr, shape, strides, dtype, nbytes)
 
   def _end_call_bufs(self, n_pin: int):
     """Per-host-thread reusable ctypes output buffers for native ``end_call``."""
