@@ -45,7 +45,7 @@ class ArrayVal:
   __slots__ = (
         "elt", "shape", "buf", "offset", "strides", "fn", "roots", "cost", "contig",
         "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base", "flat_fn",
-        "ssa_val", "view_parent", "view_spec", "logical_strides",
+        "ssa_val", "view_parent", "view_spec", "logical_strides", "delayed_view_parent", "readonly",
     )  # fmt: skip
 
   def __init__(
@@ -86,6 +86,8 @@ class ArrayVal:
     self.view_parent: ArrayVal | None = None  # concrete parent ArrayVal for remap/reshape views
     self.view_spec: tuple | None = None  # ("remap", mapping) or ("reshape", src_shape, dst_shape)
     self.logical_strides: tuple[Expr, ...] | None = None  # effective strides for delayed remap views
+    self.delayed_view_parent: ArrayVal | None = None  # delayed parent ArrayVal for view aliasing
+    self.readonly: bool = False  # True for read-only views such as np.broadcast_to()
 
   @property
   def rank(self) -> int:

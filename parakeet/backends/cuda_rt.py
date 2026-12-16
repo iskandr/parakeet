@@ -52,6 +52,7 @@ CUDA_RT_SOURCE = r"""
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <dlfcn.h>
 #include <pthread.h>
 
@@ -129,6 +130,7 @@ typedef CUresult (*fn_cuModuleLoadDataEx)(
 typedef CUresult (*fn_cuModuleGetFunction)(CUfunction* hfunc, CUmodule hmod, const char* name);
 typedef CUresult (*fn_cuModuleUnload)(CUmodule hmod);
 typedef CUresult (*fn_cuFuncSetAttribute)(CUfunction hfunc, int attrib, int value);
+typedef CUresult (*fn_cuFuncGetAttribute)(int* pi, int attrib, CUfunction hfunc);
 
 /* CUDA Graph Driver API function pointers */
 typedef CUresult (*fn_cuGraphCreate)(CUgraph* phGraph, unsigned int flags);
@@ -273,6 +275,13 @@ typedef struct {
   int32_t last_use[PARAKEET_MAX_SLOTS];
   uint8_t slot_seen[PARAKEET_MAX_SLOTS];
   uint8_t slot_forgotten[PARAKEET_MAX_SLOTS];
+  /* Adaptive CUDA Graph A/B probe (per call_key):
+     0=idle, 1=measure_graph, 2=measure_stream, 3=decided_graph, 4=decided_stream */
+  int32_t graph_probe_state;
+  int32_t graph_replays;
+  int32_t graph_probe_samples;
+  int64_t graph_probe_graph_ns;
+  int64_t graph_probe_stream_ns;
 } parakeet_arena_plan;
 
 #define PARAKEET_ANC_WORDS 8
@@ -352,6 +361,7 @@ typedef struct {
   int32_t cap_nodes;
   int32_t has_dag_parallel;
   int32_t dag_parallel_nodes;
+  int32_t replay_ptrs_changed;
 } parakeet_gseg;
 
 typedef struct {
@@ -381,6 +391,7 @@ typedef struct {
   fn_cuModuleGetFunction mod_get_fn;
   fn_cuModuleUnload mod_unload;
   fn_cuFuncSetAttribute func_set_attr;
+  fn_cuFuncGetAttribute func_get_attr;
   /* Graph API */
   fn_cuGraphCreate graph_create;
   fn_cuGraphDestroy graph_destroy;
@@ -472,6 +483,8 @@ typedef struct {
   int32_t cur_node_idx;
   CUgraphNode prev_node;
   int32_t graph_submitted_end;
+  int32_t probe_active; /* 0=none, 1=timing_graph, 2=timing_stream */
+  int64_t probe_t0_ns;
 
   CUdeviceptr flag_dptr;
   CUdeviceptr info_dptr;
@@ -496,6 +509,7 @@ typedef struct {
   int64_t vendor_calls, lt_calls;
   int32_t g_abort_site;
   int32_t g_abort_rc;
+  CUcontext cur_ctx;
 
   /* Open-addressed hash table of host_addr -> GPU buffer */
   parakeet_tbl_entry tbl[PARAKEET_TBL_CAP];
@@ -564,11 +578,37 @@ static void parakeet_gplan_clear_cuda(parakeet_gplan* gp) {
   gp->n_segs = 0;
 }
 
+static inline int64_t parakeet_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
+static int parakeet_cu_graph_auto_enabled(void) {
+  const char* g = getenv("PARAKEET_CUDA_GRAPHS");
+  if (g && (g[0] == 'f' || g[0] == 'F') && (g[1] == 'o' || g[1] == 'O')) return 0;
+  const char* env = getenv("PARAKEET_CUDA_GRAPHS_AUTO");
+  if (!env || !env[0]) return 1;
+  return !(env[0] == '0' || env[0] == 'n' || env[0] == 'N' || env[0] == 'f' || env[0] == 'F');
+}
+
+static inline void parakeet_arena_plan_reset_probe(parakeet_arena_plan* p) {
+  if (!p) return;
+  p->graph_probe_state = 0;
+  p->graph_replays = 0;
+  p->graph_probe_samples = 0;
+  p->graph_probe_graph_ns = 0;
+  p->graph_probe_stream_ns = 0;
+}
+
 static void parakeet_pool_invalidate_graphs(parakeet_pool* pool) {
   if (!pool) return;
   for (int i = 0; i < pool->n_gplans; ++i) {
     parakeet_gplan_clear_cuda(pool->gplans[i]);
     if (pool->gplans[i]->ready != -1) pool->gplans[i]->ready = 0;
+  }
+  for (int i = 0; i < pool->n_arena_plans; ++i) {
+    parakeet_arena_plan_reset_probe(pool->arena_plans[i]);
   }
 }
 
@@ -1043,6 +1083,8 @@ static inline void parakeet_cu_resolve_gplan(parakeet_cu_rt* rt) {
   rt->gplan_resolved = 1;
   if (rt->pool && rt->call_key && rt->graph_enabled && g_drv.has_graphs &&
       rt->arena_plan && rt->arena_plan->state == 1) {
+    int32_t ps = rt->arena_plan->graph_probe_state;
+    if ((ps == 2 || ps == 4) && parakeet_cu_graph_auto_enabled()) return;
     rt->gplan = parakeet_pool_get_gplan(rt->pool, rt->call_key, rt->pin_dptr_hash);
     if (rt->gplan) {
       if (rt->gplan->ready == 0) {
@@ -1811,19 +1853,24 @@ static CUresult parakeet_cu_emit_memset(parakeet_cu_rt* rt, CUdeviceptr dst, siz
     parakeet_cu_abort_graph(rt);
     return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 1) {
     parakeet_cu_abort_graph(rt);
     return g_drv.memset_async(dst, 0, nbytes, active_stream);
   }
-  CUdeviceptr mdptr_r[1] = { dst };
-  int64_t msize_r[1] = { (int64_t)nbytes };
-  uint8_t mwr_r[1] = { 1 };
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, mdptr_r, msize_r, mwr_r, 1, 0, 0)) {
-    parakeet_cu_abort_graph(rt);
-    return g_drv.memset_async(dst, 0, nbytes, active_stream);
+  int dirty = (gn->last_memset_dst != dst || gn->last_memset_bytes != nbytes);
+  if (dirty) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed) {
+    CUdeviceptr mdptr_r[1] = { dst };
+    int64_t msize_r[1] = { (int64_t)nbytes };
+    uint8_t mwr_r[1] = { 1 };
+    if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, mdptr_r, msize_r, mwr_r, 1, 0, 0)) {
+      parakeet_cu_abort_graph(rt);
+      return g_drv.memset_async(dst, 0, nbytes, active_stream);
+    }
   }
-  if (gn->last_memset_dst != dst || gn->last_memset_bytes != nbytes) {
+  if (dirty) {
     CUresult rc = g_drv.graph_set_memset_params(seg->exec, gn->node, &mp, ctx);
     if (rc != 0) {
       parakeet_cu_abort_graph_at(rt, __LINE__, (int32_t)rc);
@@ -1943,23 +1990,26 @@ static CUresult parakeet_cu_emit_kernel(
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 0 || gn->kernel_idx != kernel_idx || gn->cu_fn != cu_fn || gn->n_bufs != n_bufs) {
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dptrs, sizes, written, n_bufs, has_errors, flag_ptr)) {
+  int ptrs_changed = (gn->last_flag_ptr != flag_ptr ||
+                      (n_bufs > 0 && (memcmp(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t)) != 0 ||
+                                      memcmp(gn->last_sizes, sizes, (size_t)n_bufs * sizeof(int64_t)) != 0)));
+  if (ptrs_changed) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed &&
+      parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dptrs, sizes, written, n_bufs, has_errors, flag_ptr)) {
     parakeet_cu_abort_graph(rt);
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
-  int dirty = (gn->grid_x != grid_x || gn->block_x != block_x ||
+  int dirty = (ptrs_changed || gn->grid_x != grid_x || gn->block_x != block_x ||
                gn->shared_mem_bytes != smem_bytes ||
                gn->last_total != k_total || gn->last_csize != k_csize ||
-               gn->last_flag_ptr != flag_ptr || gn->last_info_ptr != info_ptr ||
+               gn->last_info_ptr != info_ptr ||
                gn->scalar_nbytes != scalar_nbytes);
-  if (!dirty && n_bufs > 0 && memcmp(gn->last_dptrs, dptrs, (size_t)n_bufs * sizeof(uint64_t)) != 0) {
-    dirty = 1;
-  }
   if (!dirty && scalar_nbytes > 0 && memcmp(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes) != 0) {
     dirty = 1;
   }
@@ -2142,16 +2192,22 @@ static int parakeet_cu_emit_lt_calls(
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
+  if (rt->cur_node_idx == 0) seg->replay_ptrs_changed = 0;
   parakeet_gnode* gn = &seg->nodes[rt->cur_node_idx];
   if (gn->kind != 2 || !gn->lt_rec || gn->lt_rec->n_calls != n_calls || gn->n_bufs != n_dep_bufs) {
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
-  if (parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dep_dptrs, dep_sizes, dep_written, n_dep_bufs, 0, 0)) {
+  int ptrs_changed = (n_dep_bufs > 0 &&
+                      (memcmp(gn->last_dptrs, dep_dptrs, (size_t)n_dep_bufs * sizeof(uint64_t)) != 0 ||
+                       memcmp(gn->last_sizes, dep_sizes, (size_t)n_dep_bufs * sizeof(int64_t)) != 0));
+  if (ptrs_changed) seg->replay_ptrs_changed = 1;
+  if (seg->replay_ptrs_changed &&
+      parakeet_cu_replay_has_new_conflict(seg, rt->cur_node_idx, dep_dptrs, dep_sizes, dep_written, n_dep_bufs, 0, 0)) {
     parakeet_cu_abort_graph(rt);
     goto eager_run;
   }
-  int dirty = (gn->lt_rec->lt != lt ||
+  int dirty = (ptrs_changed || gn->lt_rec->lt != lt ||
                memcmp(gn->lt_rec->calls, calls, (size_t)n_calls * sizeof(parakeet_lt_call)) != 0);
   if (dirty) {
     CUstream cap_s = parakeet_pool_capture_stream(rt->pool);
@@ -2216,7 +2272,8 @@ static int parakeet_cu_flush_to_host_internal(parakeet_cu_rt* rt, int include_pi
     parakeet_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
     if (e->occupied != 1) continue;
     if (e->pinned) {
-      if (include_pinned && e->dirty && !e->invalidated && e->dptr && e->nbytes > 0) {
+      if (include_pinned && e->dirty && !e->invalidated && e->dptr && e->nbytes > 0 &&
+          e->host_addr < UINT64_C(0x5000000000000000)) {
         parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
         rt->downloads++;
         e->dirty = 0;
@@ -2278,6 +2335,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init(void) {
   g_drv.mod_get_fn = (fn_cuModuleGetFunction)dlsym(lib, "cuModuleGetFunction");
   g_drv.mod_unload = (fn_cuModuleUnload)dlsym(lib, "cuModuleUnload");
   g_drv.func_set_attr = (fn_cuFuncSetAttribute)dlsym(lib, "cuFuncSetAttribute");
+  g_drv.func_get_attr = (fn_cuFuncGetAttribute)dlsym(lib, "cuFuncGetAttribute");
 
   g_drv.graph_create = (fn_cuGraphCreate)dlsym(lib, "cuGraphCreate");
   g_drv.graph_destroy = (fn_cuGraphDestroy)dlsym(lib, "cuGraphDestroy");
@@ -2355,6 +2413,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_custom(
   g_drv.mod_get_fn = NULL;
   g_drv.mod_unload = NULL;
   g_drv.func_set_attr = NULL;
+  g_drv.func_get_attr = NULL;
   g_drv.graph_create = NULL;
   g_drv.graph_destroy = NULL;
   g_drv.graph_add_kernel = NULL;
@@ -2503,6 +2562,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->cur_node_idx = 0;
   rt->prev_node = NULL;
   rt->graph_submitted_end = 0;
+  rt->probe_active = 0;
+  rt->probe_t0_ns = 0;
   rt->flag_dptr = flag_dptr;
   rt->info_dptr = info_dptr;
   rt->err_flags_dptr = err_flags_dptr;
@@ -2523,6 +2584,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->vendor_calls = rt->lt_calls = 0;
   rt->g_abort_site = 0;
   rt->g_abort_rc = 0;
+  rt->cur_ctx = NULL;
+  if (g_drv.ctx_get_current) g_drv.ctx_get_current(&rt->cur_ctx);
 }
 
 PARAKEET_EXPORT void parakeet_cu_begin_call_ex(uint64_t call_key, int32_t graph_enabled, void* splitk_reduce_fn) {
@@ -2541,12 +2604,20 @@ PARAKEET_EXPORT void parakeet_cu_begin_call_ex(uint64_t call_key, int32_t graph_
       memset(rt->arena_plan->slot_seen, 0, sizeof(rt->arena_plan->slot_seen));
       memset(rt->arena_plan->slot_forgotten, 0, sizeof(rt->arena_plan->slot_forgotten));
       memset(rt->arena_plan->slot_nbytes, 0, sizeof(rt->arena_plan->slot_nbytes));
+      parakeet_arena_plan_reset_probe(rt->arena_plan);
       if (parakeet_cu_dag_enabled()) {
         rt->s1_dag = parakeet_pool_get_s1_dag(rt->pool);
         if (rt->s1_dag) {
           parakeet_s1_dag_reset(rt->s1_dag);
           rt->s1_dag->enabled = 1;
         }
+      }
+    } else if (rt->arena_plan && rt->arena_plan->state == 1 && parakeet_cu_graph_auto_enabled()) {
+      int32_t ps = rt->arena_plan->graph_probe_state;
+      if (ps == 1 || ps == 2) {
+        if (g_drv.stream_sync) g_drv.stream_sync(parakeet_active_stream(rt));
+        rt->probe_t0_ns = parakeet_now_ns();
+        rt->probe_active = ps;
       }
     }
   }
@@ -2602,8 +2673,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_take_output(
   *out_cap = e->cap;
   *out_dirty = e->dirty;
   *generation = rt->pool ? rt->pool->generation : 0;
-  *owner_ctx = NULL;
-  if (g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
+  *owner_ctx = rt->cur_ctx;
+  if (!*owner_ctx && g_drv.ctx_get_current) g_drv.ctx_get_current(owner_ctx);
   e->dptr = 0;
   e->occupied = 2;
   return 1;
@@ -2676,6 +2747,67 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
     e->from_arena = 0;
     e->occupied = 0;
   }
+  /* Empirical ABBA (G, S, S, G) A/B probe: when steady-state graph replays
+     still pay dynamic parameter/child-graph update overhead, balance both
+     monotonic clock ramp-up and period-2 ping-pong parity across 2 graph + 2
+     direct-stream steps (retaining the pre-packed GPU scratch arena) and lock
+     in stream dispatch whenever it is meaningfully faster. */
+  if (rt->arena_plan && rt->arena_plan->state == 1 && !rt->py_cache_nonempty &&
+      parakeet_cu_graph_auto_enabled()) {
+    parakeet_arena_plan* ap = rt->arena_plan;
+    if (rt->probe_active == 0 && ap->graph_probe_state == 0) {
+      if (rt->gmode == 2 && rt->graph_launches > 0) {
+        ap->graph_replays++;
+        if (ap->graph_replays >= 3 && rt->graph_param_updates > 0) {
+          ap->graph_probe_state = 1;
+          ap->graph_probe_samples = 0;
+          ap->graph_probe_graph_ns = 0;
+          ap->graph_probe_stream_ns = 0;
+        }
+      }
+    } else if (rt->probe_active == 1 && ap->graph_probe_state == 1) {
+      if (rt->gmode == 2 && rt->graph_launches > 0) {
+        if (!exact_synced && g_drv.stream_sync) {
+          g_drv.stream_sync(parakeet_active_stream(rt));
+          exact_synced = 1;
+        }
+        int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
+        if (ap->graph_probe_samples == 0 && dt < INT64_C(500000)) {
+          /* Sub-0.5ms workload (or mock test): keep CUDA Graphs without further probing. */
+          ap->graph_probe_state = 3;
+        } else {
+          ap->graph_probe_graph_ns += dt;
+          ap->graph_probe_samples++;
+          if (ap->graph_probe_samples == 1) {
+            ap->graph_probe_state = 2; /* G1 done -> S1 */
+          } else {
+            int64_t g_ns = ap->graph_probe_graph_ns;
+            int64_t s_ns = ap->graph_probe_stream_ns;
+            if (s_ns > 0 && g_ns > 0 &&
+                s_ns * 100 < g_ns * 95 &&
+                (g_ns - s_ns) >= INT64_C(200000)) {
+              ap->graph_probe_state = 4; /* decided_stream */
+            } else {
+              ap->graph_probe_state = 3; /* decided_graph */
+            }
+          }
+        }
+      } else if (rt->gmode == 0) {
+        ap->graph_probe_state = 0;
+      }
+    } else if (rt->probe_active == 2 && ap->graph_probe_state == 2) {
+      if (!exact_synced && g_drv.stream_sync) {
+        g_drv.stream_sync(parakeet_active_stream(rt));
+        exact_synced = 1;
+      }
+      int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
+      ap->graph_probe_stream_ns += dt;
+      ap->graph_probe_samples++;
+      if (ap->graph_probe_samples >= 3) {
+        ap->graph_probe_state = 1; /* S1, S2 done -> G2 */
+      }
+    }
+  }
   /* Pack learned GPU scratch arena after releasing Step 1 transient buffers */
   if (rt->arena_plan && rt->arena_plan->state == 0 && !rt->py_cache_nonempty && rt->op_idx > 0 && rt->pool) {
     parakeet_arena_pack_plan(rt->pool, rt->arena_plan, rt->op_idx, rt->s1_dag);
@@ -2684,6 +2816,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
   rt->n_used = 0;
   rt->active = 0;
   rt->gmode = 0;
+  rt->probe_active = 0;
   out_stats[0] = rt->launches;
   out_stats[1] = rt->uploads;
   out_stats[2] = rt->downloads;
@@ -3086,8 +3219,15 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     return fb ? fb(kernel, ctx, total, nchunks) : 1;
   }
 
-  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host */
+  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host, -7 submit pending graph */
   if (kernel < 0) {
+    if (kernel == -7) {
+      if (!rt->graph_submitted_end) {
+        parakeet_cu_submit_pending_graph(rt);
+        rt->graph_submitted_end = 1;
+      }
+      return 0;
+    }
     if (kernel == -2) {
       uint64_t addr = (uint64_t)(uintptr_t)ctx;
       if (addr >= PARAKEET_SYNTH_BASE && rt->arena_plan && rt->arena_plan->state == 0) {
@@ -3271,7 +3411,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     int64_t fl = orig_flags[i];
     int w = kd->buf_written[i];
     int is_dev_only = (fl & PARAKEET_DEV_ONLY_FLAG) != 0;
-    int32_t dev_slot = is_dev_only ? (int32_t)((addrs[i] >> 24) & UINT64_C(0xFFFFFFFF)) : -1;
+    int32_t raw_slot = is_dev_only ? (int32_t)((addrs[i] >> 24) & UINT64_C(0xFFFFFF)) : -1;
+    int32_t dev_slot = (raw_slot >= 0 && raw_slot < PARAKEET_MAX_SLOTS) ? raw_slot : -1;
     if (is_dev_only && rt->arena_plan && rt->arena_plan->state == 0 && dev_slot >= 0 && dev_slot < PARAKEET_MAX_SLOTS) {
       if (!rt->arena_plan->slot_seen[dev_slot]) {
         rt->arena_plan->slot_seen[dev_slot] = 1;
@@ -3594,6 +3735,13 @@ PARAKEET_EXPORT int32_t parakeet_cu_get_function(void* mod, const char* name, vo
   if (!g_drv.ready || !g_drv.mod_get_fn || !mod) return -1;
   CUfunction fn = NULL;
   CUresult rc = g_drv.mod_get_fn(&fn, (CUmodule)mod, name);
+  if (rc == 0 && fn && g_drv.func_get_attr && g_drv.func_set_attr) {
+    /* CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1; CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9 */
+    int static_smem = 0;
+    if (g_drv.func_get_attr(&static_smem, 1, fn) == 0 && static_smem >= 16384) {
+      g_drv.func_set_attr(fn, 9, 100);
+    }
+  }
   if (out_fn) *out_fn = fn;
   return (int32_t)rc;
 }
