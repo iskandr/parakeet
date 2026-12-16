@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15333" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.33
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15332" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3689,6 +3700,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15333" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.33
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15332" class="md-nav__link">
@@ -5748,6 +5770,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15333">1.53.33<a class="headerlink" href="#15333" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached <code>CUcontext</code> (#508, part of #365):</strong></li>
+<li>Replaced linear replay conflict scanning in <code>parakeet/backends/cuda_rt.py</code> with an O(1) steady-state replay conflict guard, added automatic shared-memory carveout preference for high-SMEM kernels, and cached the active <code>CUcontext</code> on the runtime stream.</li>
+<li><strong>Refreshed <code>v1.53.33</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.33</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> small <code>par.nn.Module</code> TF32 <strong><code>2.076 ms</code></strong> (faster than <code>JAX jit TF32</code> <code>2.104 ms</code>, <code>torch.compile TF32</code> <code>2.517 ms</code>, and <code>torch.compile SDPA TF32</code> <code>2.580 ms</code>), A100 <code>nanoGPT</code> medium <code>par.nn.Module</code> TF32 <strong><code>5.907 ms</code></strong>, A100 <code>nanoGPT</code> large <code>NumPy functional</code> TF32 <strong><code>19.012 ms</code></strong> (down from <code>20.516 ms</code> in <code>v1.53.32</code>), CPU32 <code>nanoGPT</code> small <code>par.nn.Module</code> <strong><code>29.929 ms</code></strong> (<strong>2.53× faster than <code>torch.compile</code></strong> <code>75.787 ms</code> and faster than <code>JAX jit</code> <code>33.022 ms</code>), and CPU32 <code>1-NN</code> (<code>par.*</code>) <strong><code>365.425 ms</code></strong> (<strong>4.45× faster than Numba</strong> <code>1,626.477 ms</code>, <strong>3.54× faster than Faiss</strong> <code>1,294.147 ms</code>, and <strong>1.88× faster than <code>JAX jit</code> blocked GEMM</strong> <code>686.371 ms</code>).</li>
+</ul>
 <h2 id="15332">1.53.32<a class="headerlink" href="#15332" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Deferred GPU scalar postlude and early pending graph submit (#499, part of #365):</strong></li>
