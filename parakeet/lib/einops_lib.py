@@ -20,8 +20,8 @@ from .. import prims
 from ..errors import StaticValueError, TypeInferenceError
 from ..syntax import ops
 from ..syntax.ir import Const, Expr, Var
-from ..syntax.ops import ONE, I, cmp, idiv, imod, iprod
-from ..syntax.values import CHEAP_COST, ArrayVal, PyFunc, describe
+from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imod, iprod
+from ..syntax.values import CHEAP_COST, ArrayVal, ListVal, Partial, PyFunc, describe
 from . import numpy_lib
 from .core import build_map, reduce_values, register, sub_view
 
@@ -62,7 +62,7 @@ def _parse_atom(token: str) -> str | int:
   raise ValueError(f"einops pattern: invalid axis name {token!r}")
 
 
-def _parse_side(side: str) -> _ParsedSide:
+def _parse_side(side: str, *, allow_grouped_ellipsis: bool = False) -> _ParsedSide:
   groups: list[str | tuple[str | int, ...]] = []
   named: list[str] = []
   seen_named: set[str] = set()
@@ -82,17 +82,37 @@ def _parse_side(side: str) -> _ParsedSide:
       inner = side[i + 1 : j]
       if "(" in inner:
         raise ValueError(f"einops pattern: nested parentheses are not allowed in {side!r}")
-      if "." in inner:
-        raise ValueError(f"einops pattern: ellipsis '...' cannot appear inside parentheses in {side!r}")
       atoms: list[str | int] = []
-      for tok in inner.split():
-        atom = _parse_atom(tok)
+      k = 0
+      m = len(inner)
+      while k < m:
+        if inner[k].isspace():
+          k += 1
+          continue
+        if inner.startswith("...", k):
+          if not allow_grouped_ellipsis:
+            raise ValueError(f"einops pattern: ellipsis '...' cannot appear inside parentheses in {side!r}")
+          if has_ellipsis:
+            raise ValueError(f"einops pattern: multiple ellipses '...' in {side!r}")
+          if k + 3 < m and inner[k + 3] == ".":
+            raise ValueError(f"einops pattern: invalid ellipsis in {side!r}")
+          has_ellipsis = True
+          atoms.append(_ELLIPSIS)
+          k += 3
+          continue
+        if inner[k] == ".":
+          raise ValueError(f"einops pattern: stray '.' in {side!r}")
+        end = k
+        while end < m and not inner[end].isspace() and inner[end] != ".":
+          end += 1
+        atom = _parse_atom(inner[k:end])
         if isinstance(atom, str):
           if atom in seen_named:
             raise ValueError(f"einops pattern: duplicate axis name {atom!r} in {side!r}")
           seen_named.add(atom)
           named.append(atom)
         atoms.append(atom)
+        k = end
       groups.append(tuple(atoms))
       i = j + 1
       continue
@@ -132,8 +152,8 @@ def _parse_pattern(pattern: str) -> _ParsedPattern:
   parts = pattern.split("->")
   if len(parts) != 2:
     raise ValueError(f"einops pattern must contain exactly one '->', got {pattern!r}")
-  lhs = _parse_side(parts[0])
-  rhs = _parse_side(parts[1])
+  lhs = _parse_side(parts[0], allow_grouped_ellipsis=False)
+  rhs = _parse_side(parts[1], allow_grouped_ellipsis=True)
   if rhs.has_ellipsis and not lhs.has_ellipsis:
     raise ValueError(f"einops pattern: '...' on right-hand side requires '...' on left-hand side in {pattern!r}")
   return _ParsedPattern(lhs, rhs)
@@ -308,7 +328,10 @@ def _eager_rhs_shape(parsed: _ParsedPattern, dims: dict[Any, int], ell_ndim: int
     assert isinstance(g, tuple)
     prod_d = 1
     for atom in g:
-      if isinstance(atom, int):
+      if atom == _ELLIPSIS:
+        for k in range(ell_ndim):
+          prod_d *= dims[("__ell__", k)]
+      elif isinstance(atom, int):
         prod_d *= atom
       else:
         prod_d *= dims[atom]
@@ -339,7 +362,9 @@ def rearrange(tensor, pattern: str, **axes_lengths):
     else:
       assert isinstance(g, tuple)
       for atom in g:
-        if isinstance(atom, str):
+        if atom == _ELLIPSIS:
+          rhs_order.extend(("__ell__", k) for k in range(ell_ndim))
+        elif isinstance(atom, str):
           rhs_order.append(atom)
 
   perm = [elem_axes.index(a) for a in rhs_order]
@@ -385,7 +410,11 @@ def repeat(tensor, pattern: str, **axes_lengths):
       anon_counter += 1
       continue
     for atom in g:
-      if isinstance(atom, int):
+      if atom == _ELLIPSIS:
+        for k in range(ell_ndim):
+          key = ("__ell__", k)
+          rhs_elems.append((key, dims[key], True))
+      elif isinstance(atom, int):
         rhs_elems.append((("__anon_rhs__", anon_counter), atom, False))
         anon_counter += 1
       elif atom in elem_axes:
@@ -434,7 +463,9 @@ def reduce(tensor, pattern: str, reduction, **axes_lengths):
     else:
       assert isinstance(g, tuple)
       for atom in g:
-        if isinstance(atom, str):
+        if atom == _ELLIPSIS:
+          rhs_kept_order.extend(("__ell__", k) for k in range(ell_ndim))
+        elif isinstance(atom, str):
           rhs_kept_order.append(atom)
 
   rhs_kept_set = set(rhs_kept_order)
@@ -685,7 +716,10 @@ def _staged_rhs_shape(el, parsed: _ParsedPattern, dims: dict[Any, Expr], ell_ndi
     assert isinstance(g, tuple)
     factors: list[Expr] = []
     for atom in g:
-      if isinstance(atom, int):
+      if atom == _ELLIPSIS:
+        for k in range(ell_ndim):
+          factors.append(dims[("__ell__", k)])
+      elif isinstance(atom, int):
         if atom != 1:
           factors.append(Const(atom, I))
       else:
@@ -715,7 +749,9 @@ def _rearrange_staged(el, tensor, pattern, **axes_lengths):
     else:
       assert isinstance(g, tuple)
       for atom in g:
-        if isinstance(atom, str):
+        if atom == _ELLIPSIS:
+          rhs_order.extend(("__ell__", k) for k in range(ell_ndim))
+        elif isinstance(atom, str):
           rhs_order.append(atom)
 
   perm = [elem_axes.index(a) for a in rhs_order]
@@ -751,7 +787,11 @@ def _repeat_staged(el, tensor, pattern, **axes_lengths):
       anon_counter += 1
       continue
     for atom in g:
-      if isinstance(atom, int):
+      if atom == _ELLIPSIS:
+        for k in range(ell_ndim):
+          key = ("__ell__", k)
+          rhs_elems.append((key, dims[key], True))
+      elif isinstance(atom, int):
         rhs_elems.append((("__anon_rhs__", anon_counter), Const(atom, I), False))
         anon_counter += 1
       elif atom in elem_axes:
@@ -820,7 +860,9 @@ def _reduce_staged(el, tensor, pattern, reduction, **axes_lengths):
     else:
       assert isinstance(g, tuple)
       for atom in g:
-        if isinstance(atom, str):
+        if atom == _ELLIPSIS:
+          rhs_kept_order.extend(("__ell__", k) for k in range(ell_ndim))
+        elif isinstance(atom, str):
           rhs_kept_order.append(atom)
 
   rhs_kept_set = set(rhs_kept_order)
@@ -875,6 +917,328 @@ def _reduce_staged(el, tensor, pattern, reduction, **axes_lengths):
 
 
 # ---------------------------------------------------------------------------
+# parse_shape, pack, unpack (eager + staged)
+# ---------------------------------------------------------------------------
+
+
+def _parse_shape_tokens(pattern: str) -> tuple[list[str], bool]:
+  if not isinstance(pattern, str):
+    raise TypeError(f"einops parse_shape pattern must be a string, got {type(pattern).__name__}")
+  tokens: list[str] = []
+  seen: set[str] = set()
+  has_ellipsis = False
+  i = 0
+  n = len(pattern)
+  while i < n:
+    if pattern[i].isspace():
+      i += 1
+      continue
+    if pattern.startswith("...", i):
+      if has_ellipsis:
+        raise ValueError(f"einops parse_shape: multiple ellipses '...' in {pattern!r}")
+      if i + 3 < n and pattern[i + 3] == ".":
+        raise ValueError(f"einops parse_shape: invalid ellipsis in {pattern!r}")
+      has_ellipsis = True
+      tokens.append(_ELLIPSIS)
+      i += 3
+      continue
+    if pattern[i] in "().":
+      raise ValueError(f"einops parse_shape: invalid token in {pattern!r}")
+    j = i
+    while j < n and not pattern[j].isspace() and pattern[j] not in "().":
+      j += 1
+    tok = pattern[i:j]
+    if tok != "_":
+      if not tok.isidentifier():
+        raise ValueError(f"einops parse_shape: invalid axis name {tok!r}")
+      if tok in seen:
+        raise ValueError(f"einops parse_shape: duplicate axis name {tok!r} in {pattern!r}")
+      seen.add(tok)
+    tokens.append(tok)
+    i = j
+  return tokens, has_ellipsis
+
+
+def parse_shape(x, pattern: str) -> dict[str, int]:
+  """Parse axis lengths of ``x`` according to an ``einops.parse_shape`` pattern."""
+  arr = np.asarray(x)
+  tokens, has_ellipsis = _parse_shape_tokens(pattern)
+  n_non_ell = sum(1 for t in tokens if t != _ELLIPSIS)
+  if has_ellipsis:
+    if arr.ndim < n_non_ell:
+      raise ValueError(f"einops parse_shape: input has {arr.ndim} dims, pattern requires at least {n_non_ell}")
+    ell_ndim = arr.ndim - n_non_ell
+  else:
+    if arr.ndim != n_non_ell:
+      raise ValueError(f"einops parse_shape: input has {arr.ndim} dims, pattern expects {n_non_ell}")
+    ell_ndim = 0
+  out: dict[str, int] = {}
+  axis = 0
+  for tok in tokens:
+    if tok == _ELLIPSIS:
+      axis += ell_ndim
+    elif tok == "_":
+      axis += 1
+    else:
+      out[tok] = int(arr.shape[axis])
+      axis += 1
+  return out
+
+
+@register(parse_shape, name="einops.parse_shape")
+def _parse_shape_staged(el, x, pattern):
+  arr = numpy_lib._arr(el, x, "einops.parse_shape")
+  pat_str = el.require_static(pattern, "pattern of einops.parse_shape")
+  try:
+    tokens, has_ellipsis = _parse_shape_tokens(pat_str)
+  except (TypeError, ValueError) as exc:
+    raise el.error(StaticValueError, str(exc)) from None
+  n_non_ell = sum(1 for t in tokens if t != _ELLIPSIS)
+  if has_ellipsis:
+    if arr.rank < n_non_ell:
+      raise el.error(
+        StaticValueError,
+        f"einops parse_shape: input has {arr.rank} dims, pattern requires at least {n_non_ell}",
+      )
+    ell_ndim = arr.rank - n_non_ell
+  else:
+    if arr.rank != n_non_ell:
+      raise el.error(
+        StaticValueError,
+        f"einops parse_shape: input has {arr.rank} dims, pattern expects {n_non_ell}",
+      )
+    ell_ndim = 0
+  out: dict[str, Expr] = {}
+  axis = 0
+  for tok in tokens:
+    if tok == _ELLIPSIS:
+      axis += ell_ndim
+    elif tok == "_":
+      axis += 1
+    else:
+      out[tok] = arr.shape[axis]
+      axis += 1
+  return out
+
+
+def _parse_pack_pattern(pattern: str) -> tuple[int, int]:
+  if not isinstance(pattern, str):
+    raise TypeError(f"einops pack/unpack pattern must be a string, got {type(pattern).__name__}")
+  tokens = pattern.split()
+  stars = [i for i, t in enumerate(tokens) if t == "*"]
+  if len(stars) != 1:
+    raise ValueError(f"einops pack/unpack pattern must contain exactly one '*', got {pattern!r}")
+  seen: set[str] = set()
+  for tok in tokens:
+    if tok == "*":
+      continue
+    if tok != "_":
+      if not tok.isidentifier():
+        raise ValueError(f"einops pack/unpack: invalid axis name {tok!r} in {pattern!r}")
+      if tok in seen:
+        raise ValueError(f"einops pack/unpack: duplicate axis name {tok!r} in {pattern!r}")
+      seen.add(tok)
+  pos = stars[0]
+  return pos, len(tokens) - pos - 1
+
+
+def pack(tensors, pattern: str):
+  """Pack a sequence of tensors along the ``*`` axis per ``einops.pack``."""
+  n_prefix, n_suffix = _parse_pack_pattern(pattern)
+  arrs = [np.asarray(t) for t in tensors]
+  if not arrs:
+    raise ValueError("einops pack: tensors sequence cannot be empty")
+  ref_prefix = None
+  ref_suffix = None
+  packed_shapes: list[tuple[int, ...]] = []
+  reshaped: list[np.ndarray] = []
+  for a in arrs:
+    if a.ndim < n_prefix + n_suffix:
+      raise ValueError(f"einops pack: tensor has rank {a.ndim}, pattern requires at least {n_prefix + n_suffix}")
+    prefix = a.shape[:n_prefix]
+    suffix = a.shape[a.ndim - n_suffix :] if n_suffix > 0 else ()
+    if ref_prefix is None:
+      ref_prefix, ref_suffix = prefix, suffix
+    elif prefix != ref_prefix or suffix != ref_suffix:
+      raise ValueError(f"einops pack: mismatched non-packed shapes {prefix}/{suffix} vs {ref_prefix}/{ref_suffix}")
+    ps = a.shape[n_prefix : a.ndim - n_suffix] if n_suffix > 0 else a.shape[n_prefix:]
+    packed_shapes.append(tuple(int(d) for d in ps))
+    flat_star = int(np.prod(ps)) if ps else 1
+    reshaped.append(a.reshape((*prefix, flat_star, *suffix)))
+  return np.concatenate(reshaped, axis=n_prefix), packed_shapes
+
+
+@register(pack, name="einops.pack")
+def _pack_staged(el, tensors, pattern):
+  pat_str = el.require_static(pattern, "pattern of einops.pack")
+  try:
+    n_prefix, n_suffix = _parse_pack_pattern(pat_str)
+  except (TypeError, ValueError) as exc:
+    raise el.error(StaticValueError, str(exc)) from None
+  if isinstance(tensors, ListVal):
+    items = tensors.items
+  elif isinstance(tensors, (list, tuple)):
+    items = list(tensors)
+  elif isinstance(tensors, ArrayVal) and tensors.rank >= 1 and isinstance(tensors.shape[0], Const):
+    items = [el.axis_view(tensors, 0, Const(i, I)) for i in range(tensors.shape[0].value)]
+  else:
+    raise el.error(TypeInferenceError, "einops.pack expects a sequence of arrays")
+  if not items:
+    raise el.error(StaticValueError, "einops pack: tensors sequence cannot be empty")
+  arrs = [numpy_lib._arr(el, t, "einops.pack") for t in items]
+  ref_prefix: tuple[Expr, ...] | None = None
+  ref_suffix: tuple[Expr, ...] | None = None
+  packed_shapes: list[tuple[Expr, ...]] = []
+  reshaped: list[ArrayVal] = []
+  for a in arrs:
+    if a.rank < n_prefix + n_suffix:
+      raise el.error(
+        StaticValueError,
+        f"einops pack: tensor has rank {a.rank}, pattern requires at least {n_prefix + n_suffix}",
+      )
+    prefix = a.shape[:n_prefix]
+    suffix = a.shape[a.rank - n_suffix :] if n_suffix > 0 else ()
+    if ref_prefix is None:
+      ref_prefix, ref_suffix = prefix, suffix
+    else:
+      assert ref_suffix is not None
+      for d1, d2 in zip(prefix, ref_prefix):
+        if not el.dim_equal(d1, d2):
+          el.check(cmp("eq", d1, d2), "ValueError", "einops pack: mismatched prefix dimensions")
+      for d1, d2 in zip(suffix, ref_suffix):
+        if not el.dim_equal(d1, d2):
+          el.check(cmp("eq", d1, d2), "ValueError", "einops pack: mismatched suffix dimensions")
+    ps = a.shape[n_prefix : a.rank - n_suffix] if n_suffix > 0 else a.shape[n_prefix:]
+    packed_shapes.append(ps)
+    flat_star = el.tmp(iprod(ps), "dim") if ps else ONE
+    reshaped.append(el.reshape(a, (*prefix, flat_star, *suffix), checked=True))
+  packed = numpy_lib.concatenate(el, tuple(reshaped), axis=Const(n_prefix, I))
+  return (packed, tuple(packed_shapes))
+
+
+def unpack(tensor, packed_shapes, pattern: str) -> list[np.ndarray]:
+  """Unpack a packed tensor along the ``*`` axis per ``einops.unpack``."""
+  n_prefix, n_suffix = _parse_pack_pattern(pattern)
+  arr = np.asarray(tensor)
+  if arr.ndim != n_prefix + 1 + n_suffix:
+    raise ValueError(f"einops unpack: tensor has rank {arr.ndim}, pattern expects {n_prefix + 1 + n_suffix}")
+  prefix = arr.shape[:n_prefix]
+  suffix = arr.shape[arr.ndim - n_suffix :] if n_suffix > 0 else ()
+  total = int(arr.shape[n_prefix])
+  raw_shapes = [tuple(int(d) for d in s) for s in packed_shapes]
+  unknown_slot: tuple[int, int] | None = None
+  known_sum = 0
+  for idx, ps in enumerate(raw_shapes):
+    negs = [j for j, d in enumerate(ps) if d == -1]
+    if len(negs) > 1 or (negs and unknown_slot is not None):
+      raise ValueError("einops unpack: at most one -1 wildcard is allowed in packed_shapes")
+    if negs:
+      unknown_slot = (idx, negs[0])
+    else:
+      known_sum += int(np.prod(ps)) if ps else 1
+  resolved_shapes = list(raw_shapes)
+  if unknown_slot is not None:
+    rem = total - known_sum
+    idx, neg_pos = unknown_slot
+    other = int(np.prod([d for j, d in enumerate(raw_shapes[idx]) if j != neg_pos])) if len(raw_shapes[idx]) > 1 else 1
+    if rem < 0 or other <= 0 or rem % other != 0:
+      raise ValueError("einops unpack: cannot infer wildcard dimension from packed tensor size")
+    ps_list = list(raw_shapes[idx])
+    ps_list[neg_pos] = rem // other
+    resolved_shapes[idx] = tuple(ps_list)
+  out: list[np.ndarray] = []
+  offset = 0
+  for ps in resolved_shapes:
+    size = int(np.prod(ps)) if ps else 1
+    slc = (slice(None),) * n_prefix + (slice(offset, offset + size),) + (slice(None),) * n_suffix
+    out.append(arr[slc].reshape((*prefix, *ps, *suffix)))
+    offset += size
+  if offset != total:
+    raise ValueError(f"einops unpack: packed_shapes total ({offset}) does not match axis size ({total})")
+  return out
+
+
+@register(unpack, name="einops.unpack")
+def _unpack_staged(el, tensor, packed_shapes, pattern):
+  arr = numpy_lib._arr(el, tensor, "einops.unpack")
+  pat_str = el.require_static(pattern, "pattern of einops.unpack")
+  try:
+    n_prefix, n_suffix = _parse_pack_pattern(pat_str)
+  except (TypeError, ValueError) as exc:
+    raise el.error(StaticValueError, str(exc)) from None
+  if arr.rank != n_prefix + 1 + n_suffix:
+    raise el.error(
+      StaticValueError,
+      f"einops unpack: tensor has rank {arr.rank}, pattern expects {n_prefix + 1 + n_suffix}",
+    )
+  if isinstance(packed_shapes, ListVal):
+    raw_entries = packed_shapes.items
+  elif isinstance(packed_shapes, (list, tuple)):
+    raw_entries = list(packed_shapes)
+  elif isinstance(packed_shapes, ArrayVal) and packed_shapes.rank == 2 and isinstance(packed_shapes.shape[0], Const):
+    raw_entries = [el.axis_view(packed_shapes, 0, Const(i, I)) for i in range(packed_shapes.shape[0].value)]
+  else:
+    raise el.error(TypeInferenceError, "einops.unpack expects a sequence of packed_shapes")
+
+  parsed_shapes: list[list[Expr]] = []
+  unknown_slot: tuple[int, int] | None = None
+  known_sum: Expr = ZERO
+  for idx, entry in enumerate(raw_entries):
+    if isinstance(entry, ListVal):
+      dims_raw = tuple(entry.items)
+    elif isinstance(entry, (list, tuple)):
+      dims_raw = tuple(entry)
+    elif isinstance(entry, ArrayVal) and entry.rank == 1 and isinstance(entry.shape[0], Const):
+      dims_raw = tuple(el.elem(entry, (Const(j, I),)) for j in range(entry.shape[0].value))
+    else:
+      raise el.error(TypeInferenceError, "einops.unpack: each entry of packed_shapes must be a shape tuple")
+    dims_expr = [el.as_index(d, "packed_shapes") for d in dims_raw]
+    negs = [j for j, d in enumerate(dims_expr) if isinstance(d, Const) and d.value == -1]
+    if len(negs) > 1 or (negs and unknown_slot is not None):
+      raise el.error(StaticValueError, "einops unpack: at most one -1 wildcard is allowed in packed_shapes")
+    if negs:
+      unknown_slot = (idx, negs[0])
+    else:
+      sz = el.tmp(iprod(dims_expr), "dim") if dims_expr else ONE
+      known_sum = iadd(known_sum, sz)
+    parsed_shapes.append(dims_expr)
+
+  total = arr.shape[n_prefix]
+  if unknown_slot is not None:
+    idx, neg_pos = unknown_slot
+    rem = el.tmp(ops.isub(total, known_sum), "rem")
+    other_dims = [d for j, d in enumerate(parsed_shapes[idx]) if j != neg_pos]
+    other = el.tmp(iprod(other_dims), "other") if other_dims else ONE
+    el.check(
+      ops.land(ops.land(cmp("ge", rem, 0), cmp("gt", other, 0)), cmp("eq", imod(rem, ops.imax(other, 1)), 0)),
+      "ValueError",
+      "einops unpack: cannot infer wildcard dimension from packed tensor size",
+    )
+    inferred = el.tmp(idiv(rem, ops.imax(other, 1)), "dim")
+    if isinstance(inferred, Var):
+      el.nonneg.add(inferred.uid)
+    parsed_shapes[idx][neg_pos] = inferred
+
+  prefix = arr.shape[:n_prefix]
+  suffix = arr.shape[arr.rank - n_suffix :] if n_suffix > 0 else ()
+  outputs: list[ArrayVal] = []
+  offset: Expr = ZERO
+  for dims_expr in parsed_shapes:
+    size = el.tmp(iprod(dims_expr), "dim") if dims_expr else ONE
+    mapping = [(k, offset if k == n_prefix else ZERO, ONE) for k in range(arr.rank)]
+    slice_shape = (*prefix, size, *suffix)
+    sliced = el.remap(arr, slice_shape, mapping)
+    target_shape = (*prefix, *dims_expr, *suffix)
+    if len(target_shape) != sliced.rank or not all(el.dim_equal(a, b) for a, b in zip(target_shape, sliced.shape)):
+      sliced = el.reshape(sliced, target_shape, checked=True)
+    outputs.append(sliced)
+    offset = el.tmp(iadd(offset, size), "off")
+  if not el.dim_equal(offset, total):
+    el.check(cmp("eq", offset, total), "ValueError", "einops unpack: packed_shapes total does not match axis size")
+  return tuple(outputs)
+
+
+# ---------------------------------------------------------------------------
 # Optional third-party registrations (einops & opt_einsum)
 # ---------------------------------------------------------------------------
 
@@ -900,8 +1264,172 @@ def _opt_einsum_contract_staged(
   return numpy_lib.einsum(el, operands[0], *operands[1:], optimize=True, dtype=dtype, casting=casting)
 
 
+def _static_shape_for_path(el, val) -> tuple[int, ...]:
+  if isinstance(val, ArrayVal):
+    return tuple(int(d.value) if isinstance(d, Const) else 10 for d in val.shape)
+  if isinstance(val, ListVal):
+    return tuple(int(el.static_int(d, "shape")) for d in val.items)
+  if isinstance(val, (tuple, list)):
+    return tuple(int(el.static_int(d, "shape")) for d in val)
+  raise el.error(TypeInferenceError, f"opt_einsum.contract_path: expected array or shape tuple, got {describe(val)}")
+
+
+def _opt_einsum_contract_path_staged(
+  el,
+  *operands,
+  optimize="greedy",
+  use_blas=True,
+  einsum_call=False,
+  memory_limit=None,
+  shapes=False,
+):
+  """Evaluate ``opt_einsum.contract_path`` at compile time from static ranks/shapes."""
+  if not operands:
+    raise el.error(TypeInferenceError, "opt_einsum.contract_path requires subscripts and at least one operand")
+  opt_val = el.require_static(optimize, "optimize") if not isinstance(optimize, (str, bool, list, tuple)) else optimize
+  if isinstance(opt_val, ListVal):
+    opt_val = [el.require_static(x, "optimize") for x in opt_val.items]
+  use_blas_val = el.static_bool(use_blas, "use_blas") if not isinstance(use_blas, bool) else use_blas
+  einsum_call_val = el.static_bool(einsum_call, "einsum_call") if not isinstance(einsum_call, bool) else einsum_call
+  mem_val = (
+    None
+    if (memory_limit is None or (isinstance(memory_limit, Const) and memory_limit.value is None))
+    else el.require_static(memory_limit, "memory_limit")
+  )
+  _ = shapes
+
+  shape_ops: list[Any] = []
+  first = operands[0]
+  if isinstance(first, str) or (isinstance(first, Const) and isinstance(first.value, str)):
+    shape_ops.append(el.require_static(first, "subscripts"))
+    for op in operands[1:]:
+      shape_ops.append(_static_shape_for_path(el, op))
+  else:
+    i = 0
+    while i < len(operands):
+      if i == len(operands) - 1:
+        sub = operands[i]
+        if isinstance(sub, ListVal):
+          shape_ops.append([el.require_static(x, "subscripts") for x in sub.items])
+        elif isinstance(sub, (list, tuple)):
+          shape_ops.append([el.require_static(x, "subscripts") for x in sub])
+        else:
+          shape_ops.append(el.require_static(sub, "subscripts"))
+        break
+      shape_ops.append(_static_shape_for_path(el, operands[i]))
+      sub = operands[i + 1]
+      if isinstance(sub, ListVal):
+        shape_ops.append([el.require_static(x, "subscripts") for x in sub.items])
+      elif isinstance(sub, (list, tuple)):
+        shape_ops.append([el.require_static(x, "subscripts") for x in sub])
+      else:
+        shape_ops.append(el.require_static(sub, "subscripts"))
+      i += 2
+
+  oe = sys.modules.get("opt_einsum")
+  if oe is not None:
+    path, info = oe.contract_path(
+      *shape_ops,
+      optimize=opt_val,
+      use_blas=use_blas_val,
+      einsum_call=einsum_call_val,
+      memory_limit=mem_val,
+      shapes=True,
+    )
+  else:
+    dummy = [shape_ops[0], *(np.empty(s, dtype=np.float32) for s in shape_ops[1:])]
+    path, info = np.einsum_path(*dummy, optimize="greedy")
+    path = list(path[1:])
+
+  if einsum_call_val:
+    return (shape_ops[0] if isinstance(shape_ops[0], str) else "", path)
+  lifted_path = tuple(tuple(Const(int(k), I) for k in step) for step in path)
+  return (lifted_path, info)
+
+
+def _contract_expr_apply(subscripts, total_n, constants_map, *arrays, backend="numpy", out=None):
+  raise AssertionError("_contract_expr_apply is only invoked in staged compilation")
+
+
+@register(_contract_expr_apply, name="opt_einsum.ContractExpression")
+def _contract_expr_apply_staged(el, subscripts, total_n, constants_map, *arrays, backend="numpy", out=None):
+  _ = backend
+  if out is not None and not (isinstance(out, Const) and out.value is None):
+    raise el.error(TypeInferenceError, "opt_einsum.ContractExpression: out= argument is not supported in compiled code")
+  expected_dyn = total_n - len(constants_map)
+  if len(arrays) != expected_dyn:
+    raise el.error(
+      TypeInferenceError,
+      f"opt_einsum.ContractExpression expected {expected_dyn} array arguments, got {len(arrays)}",
+    )
+  merged: list[Any] = []
+  dyn_iter = iter(arrays)
+  for idx in range(total_n):
+    if idx in constants_map:
+      merged.append(constants_map[idx])
+    else:
+      merged.append(next(dyn_iter))
+  return numpy_lib.einsum(el, subscripts, *merged, optimize=True)
+
+
+def _opt_einsum_contract_expression_staged(
+  el,
+  subscripts,
+  *shapes,
+  constants=None,
+  optimize="greedy",
+  memory_limit=None,
+  use_blas=True,
+):
+  """Stage ``opt_einsum.contract_expression`` as a compile-time callable lowering to ``einsum``."""
+  _ = (optimize, memory_limit, use_blas)
+  sub_str = el.require_static(subscripts, "subscripts of opt_einsum.contract_expression")
+  const_indices: set[int] = set()
+  if constants is not None and not (isinstance(constants, Const) and constants.value is None):
+    raw_c = constants.items if isinstance(constants, ListVal) else constants
+    if isinstance(raw_c, (list, tuple, set, frozenset)):
+      for c in raw_c:
+        const_indices.add(int(el.static_int(c, "constants")))
+    else:
+      raise el.error(TypeInferenceError, "opt_einsum.contract_expression: constants must be a sequence of indices")
+  constants_map: dict[int, Any] = {}
+  for idx in sorted(const_indices):
+    if not 0 <= idx < len(shapes):
+      raise el.error(StaticValueError, f"opt_einsum.contract_expression: constant index {idx} out of range")
+    constants_map[idx] = shapes[idx]
+  return Partial(_contract_expr_apply, (sub_str, len(shapes), constants_map))
+
+
+def _call_external_contract_expression(expr_obj):
+  """Wrap an eagerly constructed ``opt_einsum.contract.ContractExpression`` for ``@par.jit``."""
+
+  def _impl(el, *arrays, backend="numpy", out=None):
+    _ = backend
+    if out is not None and not (isinstance(out, Const) and out.value is None):
+      raise el.error(
+        TypeInferenceError, "opt_einsum.ContractExpression: out= argument is not supported in compiled code"
+      )
+    subs = getattr(expr_obj, "contraction", None)
+    if not isinstance(subs, str):
+      raise el.error(TypeInferenceError, "opt_einsum.ContractExpression is missing subscripts metadata")
+    consts = getattr(expr_obj, "constants", None) or {}
+    if consts:
+      total_n = len(arrays) + len(consts)
+      merged: list[Any] = []
+      dyn_iter = iter(arrays)
+      for idx in range(total_n):
+        if idx in consts:
+          merged.append(el.lift(consts[idx]))
+        else:
+          merged.append(next(dyn_iter))
+      return numpy_lib.einsum(el, subs, *merged, optimize=True)
+    return numpy_lib.einsum(el, subs, *arrays, optimize=True)
+
+  return _impl
+
+
 def _register_optional_einops() -> None:
-  """Register ``einops.rearrange``, ``einops.repeat``, ``einops.reduce`` when ``einops`` is imported."""
+  """Register ``einops`` helpers when ``einops`` is imported."""
   mod = sys.modules.get("einops")
   if mod is None:
     return
@@ -909,6 +1437,9 @@ def _register_optional_einops() -> None:
     ("rearrange", _rearrange_staged),
     ("repeat", _repeat_staged),
     ("reduce", _reduce_staged),
+    ("parse_shape", _parse_shape_staged),
+    ("pack", _pack_staged),
+    ("unpack", _unpack_staged),
   ):
     fn = getattr(mod, attr, None)
     if fn is not None:
@@ -916,13 +1447,18 @@ def _register_optional_einops() -> None:
 
 
 def _register_optional_opt_einsum() -> None:
-  """Register ``opt_einsum.contract`` when ``opt_einsum`` is imported."""
+  """Register ``opt_einsum`` helpers when ``opt_einsum`` is imported."""
   mod = sys.modules.get("opt_einsum")
   if mod is None:
     return
-  fn = getattr(mod, "contract", None)
-  if fn is not None:
-    register(fn, name="opt_einsum.contract")(_opt_einsum_contract_staged)
+  for attr, impl in (
+    ("contract", _opt_einsum_contract_staged),
+    ("contract_path", _opt_einsum_contract_path_staged),
+    ("contract_expression", _opt_einsum_contract_expression_staged),
+  ):
+    fn = getattr(mod, attr, None)
+    if fn is not None:
+      register(fn, name=f"opt_einsum.{attr}")(impl)
 
 
 # If third-party packages were already imported before parakeet, wire them immediately.

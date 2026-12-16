@@ -12,7 +12,7 @@ import math
 
 import numpy as np
 
-from ..errors import UnsupportedError
+from ..errors import TypeInferenceError, UnsupportedError
 from ..ndtypes import Float64, Int64, WeakFloat, WeakInt
 from ..syntax import ops
 from ..syntax.ir import Const, Expr, RtCall, Var
@@ -111,11 +111,13 @@ def standard_normal(el, size=None):
 
 @register(np.random.normal)
 def normal(el, loc=0.0, scale=1.0, size=None):
+  scale_s = el.tmp(el.as_scalar(scale, "scale"))
+  el.check(cmp("ge", scale_s, cast(ops.ZERO, scale_s.type.strong)), "ValueError", "scale < 0")
   return _affine(
     el,
     _draw(el, _size(el, size), _normal, Float64, WeakFloat),
     el.as_scalar(loc, "loc"),
-    el.as_scalar(scale, "scale"),
+    scale_s,
   )
 
 
@@ -123,10 +125,24 @@ def normal(el, loc=0.0, scale=1.0, size=None):
 def randint(el, low, high=None, size=None, dtype=None):
   if high is None:
     low, high = Const(0, I), low
+  elt = Int64 if dtype is None else el.as_dtype(dtype)
+  if elt.kind not in ("i", "u", "b"):
+    raise el.error(TypeInferenceError, f"Unsupported dtype {elt.name!r} for randint")
   lo = el.tmp(el.as_index(low, "low"))
   hi = el.tmp(el.as_index(high, "high"))
   el.check(cmp("lt", lo, hi), "ValueError", "low >= high in randint ({0} >= {1})", lo, hi)
-  elt = Int64 if dtype is None else el.as_dtype(dtype)
+  if elt.kind == "b":
+    el.check(cmp("ge", lo, Const(0, I)), "ValueError", "low is out of bounds for bool")
+    el.check(cmp("le", hi, Const(2, I)), "ValueError", "high is out of bounds for bool")
+  elif elt.kind == "u":
+    el.check(cmp("ge", lo, Const(0, I)), "ValueError", f"low is out of bounds for {elt.name}")
+    if elt.bits < 64:
+      el.check(cmp("le", hi, Const(1 << elt.bits, I)), "ValueError", f"high is out of bounds for {elt.name}")
+  elif elt.kind == "i" and elt.bits < 64:
+    lo_min = -(1 << (elt.bits - 1))
+    hi_max = 1 << (elt.bits - 1)
+    el.check(cmp("ge", lo, Const(lo_min, I)), "ValueError", f"low is out of bounds for {elt.name}")
+    el.check(cmp("le", hi, Const(hi_max, I)), "ValueError", f"high is out of bounds for {elt.name}")
 
   def sample(key, i):
     return cast(RtCall("rand_int", (key, i, lo, hi), I, pure=True), elt)

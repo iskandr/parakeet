@@ -152,12 +152,19 @@ class HostEmitter(CFamilyEmitter):
       if isinstance(t, ir.Alloc) and t.stack and isinstance(t.count, ir.Const)
     }
     self.dev_only_bufs: dict[int, int] = {}
+    self.dev_out_bufs: set[int] = set()
+    self.host_param_indices: set[int] = set()
     self._sub_dev_slots: list[dict[int, int]] = []
     self._total_dev_slots: int = 0
     self._in_subfunction: bool = False
     self.graph_safe: bool = False
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
+
+  def math_fn(self, op: str, t: ScalarType) -> str:
+    if t.name == "float32" and op in ("exp", "tanh", "log"):
+      return f"parakeet_simd_{op}f"
+    return super().math_fn(op, t)
 
   # ---- statements ----------------------------------------------------------
 
@@ -213,6 +220,11 @@ class HostEmitter(CFamilyEmitter):
       out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
       out.append(f"{pad}  {name}_d = ({ct}*){name}->data;")
       out.append(f"{pad}}}")
+      return
+    if s.var.uid in self.dev_out_bufs and not self.nesting and not self._in_subfunction:
+      out.append(f"{pad}{name} = parakeet_alloc_dev_out(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+      out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}{name}_d = ({name}->flags & PARAKEET_DEV_ONLY) ? NULL : ({ct}*){name}->data;")
       return
     out.append(f"{pad}{name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
     out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
@@ -305,7 +317,7 @@ class HostEmitter(CFamilyEmitter):
       return None
     return f"#pragma omp simd reduction({sym}:{', '.join(a.name for a in accs)})"
 
-  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "mat_all_finite"})
+  _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
     args = ", ".join(self.expr(a) for a in e.args)
@@ -857,15 +869,16 @@ class HostEmitter(CFamilyEmitter):
     if self.device is None or dev_name != "cuda":
       return
 
-    def _collect_excluded(target_fn: ir.Function) -> set[int]:
+    def _collect_excluded(target_fn: ir.Function, *, exclude_results: bool = True) -> set[int]:
       excl: set[int] = set()
-      for r in target_fn.results:
-        if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-          excl.add(r.buf.uid)
-        elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
-          excl.add(r.uid)
+      if exclude_results:
+        for r in target_fn.results:
+          if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+            excl.add(r.buf.uid)
+          elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+            excl.add(r.uid)
       for s in ir.walk_stmts(target_fn.body):
-        if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+        if exclude_results and isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
           excl.add(s.buf.uid)
         elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
           excl.add(s.var.uid)
@@ -929,13 +942,47 @@ class HostEmitter(CFamilyEmitter):
       self._sub_dev_slots.append(local_slots)
 
     # Exclude caller buffers that escape, are host-touched directly, or passed to a host-touched subfunction param
-    excluded = _collect_excluded(fn)
+    excluded = _collect_excluded(fn, exclude_results=True)
+    host_only_excluded = _collect_excluded(fn, exclude_results=False)
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.CallSub):
         touched = sub_param_host_touched[s.sub_idx]
         for i, a in enumerate(s.args):
           if i in touched and isinstance(a, ir.Var) and isinstance(a.type, BufType):
             excluded.add(a.uid)
+            host_only_excluded.add(a.uid)
+
+    # Record which external ArrayParams may be touched on the host so lazy DeviceArray
+    # inputs materialize host memory before entry when needed.
+    for pi, p in enumerate(fn.params):
+      if isinstance(p, ir.ArrayParam) and p.buf.uid in host_only_excluded:
+        self.host_param_indices.add(pi)
+
+    # Identify top-level escaping output allocations written by a GPU-eligible
+    # ParLoop and never touched on the host — eligible for zero-host-alloc parakeet_alloc_dev_out.
+    res_buf_counts: dict[int, int] = {}
+    res_buf_ok: set[int] = set()
+    for r in fn.results:
+      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+        uid = r.buf.uid
+        res_buf_counts[uid] = res_buf_counts.get(uid, 0) + 1
+        if isinstance(r.offset, ir.Const) and int(r.offset.value) == 0:
+          res_buf_ok.add(uid)
+        else:
+          res_buf_ok.discard(uid)
+      elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+        uid = r.uid
+        res_buf_counts[uid] = res_buf_counts.get(uid, 0) + 1
+    res_buf_uids = {uid for uid in res_buf_ok if res_buf_counts.get(uid, 0) == 1}
+    gpu_written_uids: set[int] = set()
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.ParLoop) and self.device.eligible(s):
+        for inner in ir.walk_stmts(s.body):
+          if isinstance(inner, ir.Store):
+            gpu_written_uids.add(inner.buf.uid)
+        if s.monoidal_tile is not None:
+          for ob in s.monoidal_tile.out_bufs.values():
+            gpu_written_uids.add(ob.uid)
 
     # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements and CallSub sites
     slot = 0
@@ -951,6 +998,14 @@ class HostEmitter(CFamilyEmitter):
           if not st.stack and st.var.uid not in excluded and seen_alloc.get(st.var.uid, 0) == 1 and slot < 2048:
             self.dev_only_bufs[st.var.uid] = slot
             slot += 1
+          elif (
+            not st.stack
+            and st.var.uid in res_buf_uids
+            and st.var.uid not in host_only_excluded
+            and st.var.uid in gpu_written_uids
+            and seen_alloc.get(st.var.uid, 0) == 1
+          ):
+            self.dev_out_bufs.add(st.var.uid)
         elif isinstance(st, ir.CallSub):
           n_local = len(self._sub_dev_slots[st.sub_idx])
           if n_local > 0 and slot + n_local <= 2048:
@@ -1060,6 +1115,104 @@ class HostEmitter(CFamilyEmitter):
       self._in_subfunction = saved_in_sub
       self.dev_only_bufs = saved_dev
 
+  def _split_deferred_scalar_postlude(self, fn: ir.Function):
+    """Split a pure host-scalar tail postlude (e.g. summing tiny GPU partial-reduction
+    buffers for a scalar loss output) into ``parakeet_finish`` so ``parakeet_entry`` can
+    launch GPU work asynchronously and overlap Python output decoding behind the GPU."""
+    if self.device is None:
+      return fn.body, [], [], []
+    arr_res = [r for r in fn.results if isinstance(r, ir.ArrayResult)]
+    sc_res = [r for r in fn.results if not isinstance(r, ir.ArrayResult)]
+    if len(arr_res) < 2 or not sc_res:
+      return fn.body, [], [], []
+
+    bad_types = (
+      ir.ParLoop,
+      ir.CallSub,
+      ir.Alloc,
+      ir.Store,
+      ir.IndexScatter,
+      ir.Incref,
+      ir.Check,
+      ir.ReleaseScope,
+      ir.While,
+      ir.RtCall,
+    )
+
+    def _stmt_ok(st: ir.Stmt) -> bool:
+      return not any(isinstance(sub, bad_types) for sub in ir.walk_stmts([st]))
+
+    # Trailing Increfs on exported array results stay in parakeet_entry while the
+    # pure host-scalar tail immediately preceding them moves into parakeet_finish.
+    end_core = len(fn.body)
+    while end_core > 0 and isinstance(fn.body[end_core - 1], ir.Incref):
+      end_core -= 1
+    trailing_increfs = fn.body[end_core:]
+    incref_uids = {st.buf.uid for st in trailing_increfs}
+
+    cut = end_core
+    while cut > 0 and _stmt_ok(fn.body[cut - 1]):
+      cut -= 1
+    post = fn.body[cut:end_core]
+    if not post:
+      return fn.body, [], [], []
+    # Only split if post actually reads a buffer (which triggers PARAKEET_DEV_SYNC_READ)
+    has_load = any(
+      isinstance(x, ir.Load) for st in ir.walk_stmts(post) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e)
+    )
+    if not has_load:
+      return fn.body, [], [], []
+
+    post_defs = {st.var.uid for st in ir.walk_stmts(post) if isinstance(st, (ir.Assign, ir.ForRange))}
+    post_released = {st.var.uid for st in ir.walk_stmts(post) if isinstance(st, ir.Release)}
+    # No ArrayResult or trailing Incref may depend on anything defined or released in post
+    arr_used: set[int] = set(incref_uids)
+    for r in arr_res:
+      for e in (r.buf, r.offset, *r.shape, *r.strides):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var):
+            arr_used.add(x.uid)
+    if (post_defs | post_released) & arr_used:
+      return fn.body, [], [], []
+
+    # Collect all vars used in post or in scalar results that depend on post_defs
+    deferred_sc_used: set[int] = set()
+    for r in sc_res:
+      r_uids = {x.uid for x in ir.walk_expr(r) if isinstance(x, ir.Var)}
+      if r_uids & post_defs:
+        deferred_sc_used |= r_uids
+    if not deferred_sc_used:
+      return fn.body, [], [], []
+
+    used_in_post: dict[int, ir.Var] = {}
+    for st in ir.walk_stmts(post):
+      if isinstance(st, ir.Release):
+        used_in_post[st.var.uid] = st.var
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var):
+            used_in_post[x.uid] = x
+    for r in sc_res:
+      r_vars = [x for x in ir.walk_expr(r) if isinstance(x, ir.Var)]
+      if any(x.uid in post_defs for x in r_vars):
+        for x in r_vars:
+          used_in_post[x.uid] = x
+
+    ext_buf_uids = {p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam)}
+
+    free_vars: list[ir.Var] = []
+    for uid, v in sorted(used_in_post.items()):
+      if uid in post_defs:
+        continue
+      if isinstance(v.type, BufType):
+        # External array headers and stack buffers live on parakeet_entry's stack; decline if post reads one.
+        if uid in ext_buf_uids or uid in self.stack_bufs:
+          return fn.body, [], [], []
+      free_vars.append(v)
+
+    post_owned = [v for v in fn.scope.owned if v.uid in used_in_post]
+    return fn.body[:cut] + trailing_increfs, post, free_vars, post_owned
+
   def module(self) -> str:
     fn = self.fn
     self._analyze_device_temps()
@@ -1073,9 +1226,18 @@ class HostEmitter(CFamilyEmitter):
     for sub_idx, sub in enumerate(fn.subfunctions):
       self._emit_subfunction(sub_idx, sub)
 
+    main_body, post_stmts, post_free_vars, post_owned = self._split_deferred_scalar_postlude(fn)
+    self.has_finish = bool(post_stmts)
+    post_defs = (
+      {st.var.uid for st in ir.walk_stmts(post_stmts) if isinstance(st, (ir.Assign, ir.ForRange))}
+      if post_stmts
+      else set()
+    )
+    post_owned_uids = {v.uid for v in post_owned}
+
     body: list[str] = []
     self.fail_label = "parakeet_fail_0"
-    self.block(fn.body, body, 1)
+    self.block(main_body, body, 1)
 
     head: list[str] = []
     # Wide parameter-unpacking or huge dispatch wrappers trigger expensive -O3
@@ -1102,7 +1264,9 @@ class HostEmitter(CFamilyEmitter):
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
     head.append("  rt->blas = ia[7]; rt->gemm[0] = (void*)(intptr_t)ia[8]; rt->gemm[1] = (void*)(intptr_t)ia[9];")
-    head.append("  rt->dev_live = ia[10]; rt->blas_ctrl = (void*)(intptr_t)ia[11];")
+    head.append(
+      "  rt->dev_live = ia[10] & 1; rt->dev_out_ok = (ia[10] & 2) ? 1 : 0; rt->blas_ctrl = (void*)(intptr_t)ia[11];"
+    )
     i_pos, f_pos = HEADER_SLOTS, 0
     ext: list[str] = []
     param_uids: set[int] = set()
@@ -1145,13 +1309,14 @@ class HostEmitter(CFamilyEmitter):
         self.params_plan.append(("s", t))
     self.n_ia, self.n_fa = i_pos, f_pos
     head.append(f"  parakeet_buf* parakeet_exts[{max(len(ext), 1)}] = {{ {', '.join(ext) if ext else 'NULL'} }};")
-    for uid, v in sorted(defined_vars(fn.body).items()):
+    for uid, v in sorted(defined_vars(main_body).items()):
       if uid not in param_uids:
         self.declare(v, head)
 
     tail: list[str] = []
     o_pos, fo_pos = 0, 0
     self.results_plan: list[tuple] = []
+    deferred_sc_emits: list[tuple[ir.Expr, ScalarType, int]] = []
     for r in fn.results:
       if isinstance(r, ir.ArrayResult):
         rank = len(r.shape)
@@ -1165,18 +1330,49 @@ class HostEmitter(CFamilyEmitter):
         o_pos += 4 + 2 * rank
       else:
         t: ScalarType = r.type  # type: ignore[assignment]
+        is_def_sc = bool(post_defs) and any(x.uid in post_defs for x in ir.walk_expr(r) if isinstance(x, ir.Var))
         if t.kind == "f":
-          tail.append(f"  fo[{fo_pos}] = (double)({self.unpack(self.expr(r), t)});")
+          if is_def_sc:
+            deferred_sc_emits.append((r, t, fo_pos))
+          else:
+            tail.append(f"  fo[{fo_pos}] = (double)({self.unpack(self.expr(r), t)});")
           self.results_plan.append(("s", t, fo_pos))
           fo_pos += 1
         else:
-          tail.append(f"  io[{o_pos}] = (int64_t)({self.expr(r)});")
+          if is_def_sc:
+            deferred_sc_emits.append((r, t, o_pos))
+          else:
+            tail.append(f"  io[{o_pos}] = (int64_t)({self.expr(r)});")
           self.results_plan.append(("s", t, o_pos))
           o_pos += 1
+
+    post_save_slots: list[tuple[ir.Var, str, int]] = []
+    dev_live_slot = -1
+    if self.has_finish:
+      dev_live_slot = o_pos
+      tail.append(f"  io[{dev_live_slot}] = rt->dev_live;")
+      o_pos += 1
+      for v in post_free_vars:
+        if isinstance(v.type, BufType):
+          tail.append(f"  io[{o_pos}] = (int64_t)(intptr_t){v.name};")
+          post_save_slots.append((v, "i", o_pos))
+          o_pos += 1
+        elif v.type.kind == "f":
+          tail.append(f"  fo[{fo_pos}] = (double)({self.unpack(v.name, v.type)});")
+          post_save_slots.append((v, "f", fo_pos))
+          fo_pos += 1
+        else:
+          tail.append(f"  io[{o_pos}] = (int64_t)({v.name});")
+          post_save_slots.append((v, "i", o_pos))
+          o_pos += 1
+
     self.n_io, self.n_fo = o_pos, fo_pos
     tail.append("  if (PARAKEET_UNLIKELY(rt->err_code)) goto parakeet_fail_0;")
     for v in fn.scope.owned:  # results hold their own references by now
-      self.release(v, tail, "  ")
+      if v.uid not in post_owned_uids:
+        self.release(v, tail, "  ")
+    if self.device is not None:
+      tail.append("  if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_submit(rt);")
     tail.append("  return 0;")
     tail.append("parakeet_fail_0:")
     for v in owned_vars(fn.body, fn.scope):
@@ -1189,8 +1385,46 @@ class HostEmitter(CFamilyEmitter):
       tail.append("#if defined(__clang__)")
       tail.append("#pragma clang optimize on")
       tail.append("#endif")
+
+    finish_fn: list[str] = []
+    if self.has_finish:
+      finish_fn.append("PARAKEET_EXPORT int32_t parakeet_finish(const int64_t* ia, int64_t* io, double* fo) {")
+      finish_fn.append("  parakeet_call rt_; parakeet_call* rt = &rt_;")
+      finish_fn.append("  memset(rt, 0, sizeof(parakeet_call));")
+      finish_fn.append("  rt->nthreads = ia[0]; rt->grain = ia[1];")
+      finish_fn.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
+      finish_fn.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
+      finish_fn.append(f"  rt->dev_live = (int)io[{dev_live_slot}]; rt->blas_ctrl = (void*)(intptr_t)ia[11];")
+      for v, kind, slot in post_save_slots:
+        if isinstance(v.type, BufType):
+          ct = self.ctype(v.type.elt)
+          finish_fn.append(f"  parakeet_buf* {v.name} = (parakeet_buf*)(intptr_t)io[{slot}];")
+          finish_fn.append(f"  {ct}* {v.name}_d = {v.name} ? ({ct}*){v.name}->data : NULL;")
+        elif kind == "f":
+          ct = self.ctype(v.type)
+          finish_fn.append(f"  {ct} {v.name} = ({ct}){self.pack(f'fo[{slot}]', v.type)};")
+        elif v.type.kind == "b":
+          finish_fn.append(f"  bool {v.name} = io[{slot}] != 0;")
+        else:
+          ct = self.ctype(v.type)
+          finish_fn.append(f"  {ct} {v.name} = ({ct})io[{slot}];")
+      free_uids_fin = {v.uid for v, _, _ in post_save_slots}
+      for uid, v in sorted(defined_vars(post_stmts).items()):
+        if uid not in free_uids_fin:
+          self.declare(v, finish_fn)
+      self.block(post_stmts, finish_fn, 1)
+      for r, t, slot in deferred_sc_emits:
+        if t.kind == "f":
+          finish_fn.append(f"  fo[{slot}] = (double)({self.unpack(self.expr(r), t)});")
+        else:
+          finish_fn.append(f"  io[{slot}] = (int64_t)({self.expr(r)});")
+      for v in post_owned:
+        self.release(v, finish_fn, "  ")
+      finish_fn.append("  return rt->err_code;")
+      finish_fn.append("}")
+
     loc = fn.loc.short() if fn.loc else fn.name
-    parts = [f"/* Generated by Parakeet from {loc} */", PRELUDE, *self.functions, *head, *body, *tail, ""]
+    parts = [f"/* Generated by Parakeet from {loc} */", PRELUDE, *self.functions, *head, *body, *tail, *finish_fn, ""]
     return "\n".join(parts)
 
 
@@ -1212,6 +1446,12 @@ class CModule:
     self.entry = self.lib.parakeet_entry
     self.entry.restype = ctypes.c_int32
     self.entry.argtypes = [ctypes.c_void_p] * 5
+    if emitter.has_finish:
+      self.finish = self.lib.parakeet_finish
+      self.finish.restype = ctypes.c_int32
+      self.finish.argtypes = [ctypes.c_void_p] * 3
+    else:
+      self.finish = None
     self.decref = self.lib.parakeet_decref
     self.decref.restype = None
     self.decref.argtypes = [ctypes.c_void_p]
@@ -1226,3 +1466,4 @@ class CModule:
     self.ctrl_ia_slots = emitter.ctrl_ia_slots
     self.ctrl_fa_slots = emitter.ctrl_fa_slots
     self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)
+    self.host_param_indices = frozenset(emitter.host_param_indices)

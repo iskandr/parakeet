@@ -89,13 +89,15 @@ def argsort1d(a):
 
 @source(np.median)
 def median(a):
-  s = np.sort(a)
+  s = np.sort(np.ravel(a))
   n = len(s)
   if n == 0:
     return np.nan
+  if s[n - 1] != s[n - 1]:
+    return s[n - 1] * 1.0
   if n % 2 == 1:
     return s[n // 2] * 1.0
-  return (s[n // 2 - 1] + s[n // 2]) / 2.0
+  return s[n // 2 - 1] * 0.5 + s[n // 2] * 0.5
 
 
 @source(np.searchsorted)
@@ -122,6 +124,10 @@ def convolve(a, v):
   """Full discrete convolution of two 1-d arrays."""
   n = len(a)
   m = len(v)
+  if n == 0:
+    raise ValueError("a cannot be empty")
+  if m == 0:
+    raise ValueError("v cannot be empty")
 
   def at(k):
     lo = max(0, k - m + 1)
