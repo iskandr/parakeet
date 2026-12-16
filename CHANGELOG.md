@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.53.35
+
+- **1-D+ column-reduce planning, contiguous row-chunk 4× unrolling, and PTX approximate `rsqrt` (#476, part of #365):**
+  - Generalized column-reduce planning in `parakeet/transforms/tiling.py` to 1-D+ shapes, enabled 4× unrolled contiguous row-chunk emission in `parakeet/backends/tiled_gpu.py`, and lowered `rsqrt` to PTX `rsqrt.approx.f32` in `parakeet/backends/ptx.py` under approximate math.
+- **Refreshed `v1.53.35` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.35` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.299 ms`** (**faster than `JAX jit TF32`** `5.653 ms` and within 1.3% of `torch.compile SDPA TF32` `5.229 ms`), A100 `nanoGPT` large `NumPy functional` TF32 **`18.195 ms`** (down from `19.377 ms` in `v1.53.34`, tying `JAX jit TF32` `18.000 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.162 ms`** (**1.43× faster than `torch.compile FP32`** `3.092 ms` and **1.32× faster than `JAX jit FP32`** `2.860 ms`), A100 `nanoGPT` small `par.nn.Module` TF32 **`2.203 ms`** (**1.48× faster than `torch.compile SDPA TF32`** `3.251 ms`), and A100 `nanoGPT` medium `nvcc` TF32 **`5.835 ms`** (faster than `JAX jit TF32` `6.240 ms`).
+
+## 1.53.34
+
+- **Precompute LSE/TF32 in Flash-monoid GPU kernels and enable `approx_math` NVRTC flags (#479, part of #365):**
+  - Precomputed log-sum-exp (`lse`) and TF32 operands in `parakeet/backends/monoidal_gpu.py` and wired `--use_fast_math` / approximate-math NVRTC compilation flags in `parakeet/backends/cuda.py` for Flash-monoid attention kernels.
+- **Refreshed `v1.53.34` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.34` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` medium TF32 backends dropped ~20% across the board — direct PTX **`5.090 ms`** (down from `6.361 ms`), NVRTC **`5.117 ms`** (down from `6.256 ms`), and `nvcc` **`5.041 ms`** (down from `6.581 ms`); A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.298 ms`** (down from `5.907 ms`, FP32 **`11.396 ms`** down from `12.728 ms`), A100 `nanoGPT` small `par.nn.Module` FP32 **`2.058 ms`** (**1.34× faster than `torch.compile FP32`** `2.763 ms` and faster than `JAX jit FP32` `2.161 ms`), A100 `nanoGPT` small `NumPy functional` TF32 **`2.065 ms`** (**1.39× faster than `torch.compile SDPA TF32`** `2.863 ms`), and A100 causal self-attention (`par.*`) **`14.786 ms`** (**1.63× faster than `JAX jit (causal SDPA)`** `24.055 ms`, CPU32 **`552.875 ms`** = **3.88× faster than `JAX jit`** `2,143.088 ms`).
+
+## 1.53.33
+
+- **O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached `CUcontext` (#508, part of #365):**
+  - Replaced linear replay conflict scanning in `parakeet/backends/cuda_rt.py` with an O(1) steady-state replay conflict guard, added automatic shared-memory carveout preference for high-SMEM kernels, and cached the active `CUcontext` on the runtime stream.
+- **Refreshed `v1.53.33` release benchmarks & documentation:**
+  - Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at `v1.53.33` with `0` failures and regenerated all release figures/SVGs, `README.md`, `docs/release-benchmarks.md`, `docs/performance.md`, and `docs/supported.md`.
+  - Highlights: A100 `nanoGPT` small `par.nn.Module` TF32 **`2.076 ms`** (faster than `JAX jit TF32` `2.104 ms`, `torch.compile TF32` `2.517 ms`, and `torch.compile SDPA TF32` `2.580 ms`), A100 `nanoGPT` medium `par.nn.Module` TF32 **`5.907 ms`**, A100 `nanoGPT` large `NumPy functional` TF32 **`19.012 ms`** (down from `20.516 ms` in `v1.53.32`), CPU32 `nanoGPT` small `par.nn.Module` **`29.929 ms`** (**2.53× faster than `torch.compile`** `75.787 ms` and faster than `JAX jit` `33.022 ms`), and CPU32 `1-NN` (`par.*`) **`365.425 ms`** (**4.45× faster than Numba** `1,626.477 ms`, **3.54× faster than Faiss** `1,294.147 ms`, and **1.88× faster than `JAX jit` blocked GEMM** `686.371 ms`).
+
 ## 1.53.32
 
 - **Deferred GPU scalar postlude and early pending graph submit (#499, part of #365):**

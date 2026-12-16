@@ -170,6 +170,7 @@ class IndexFacts:
     "dim_facts",
     "used_guards",
     "_poly_cache",
+    "_eq_rep",
     "_cow",
   )
 
@@ -191,6 +192,7 @@ class IndexFacts:
     self.dim_facts: dict[int, tuple[DimInfo, frozenset[tuple]]] = {} if dim_facts is None else dict(dim_facts)
     self.used_guards: set[tuple] = set() if used_guards is None else used_guards
     self._poly_cache: dict[int, AffineExpr] = {}
+    self._eq_rep: dict[object, object] | None = None
     self._cow: int = 0
 
   def _mut_defs(self) -> dict[int, Expr]:
@@ -215,6 +217,7 @@ class IndexFacts:
     if self._cow & _COW_EXPRS:
       self.expr_eqs = set(self.expr_eqs)
       self._cow &= ~_COW_EXPRS
+    self._eq_rep = None
     return self.expr_eqs
 
   def _mut_dims(self) -> dict[int, tuple[DimInfo, frozenset[tuple]]]:
@@ -319,6 +322,7 @@ class IndexFacts:
     child.dim_facts = self.dim_facts
     child.used_guards = self.used_guards
     child._poly_cache = self._poly_cache
+    child._eq_rep = self._eq_rep
     self._cow = _COW_ALL
     child._cow = _COW_ALL
     return child
@@ -513,10 +517,13 @@ class IndexFacts:
       and s.var.type.kind in "iu"
       and is_pure_expr(s.value)
     ):
-      self.vars_by_uid[s.var.uid] = s.var
-      if s.var.uid not in self.defs:
-        self._mut_defs()[s.var.uid] = s.value
-        self._clear_poly()
+      uid = s.var.uid
+      was_seen = uid in self.vars_by_uid
+      self.vars_by_uid[uid] = s.var
+      if uid not in self.defs:
+        self._mut_defs()[uid] = s.value
+        if was_seen:
+          self._clear_poly()
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
@@ -656,30 +663,62 @@ class IndexFacts:
 
   def expr_key(self, e: Expr) -> object:
     """Canonical equality key for ``e`` (polynomial-normal for integers, structural otherwise)."""
-    if not isinstance(e.type, ir.BufType) and e.type.kind in "iu":
+    et = e.type
+    if not isinstance(et, ir.BufType) and et.kind in "iu":
+      te = type(e)
+      if te is Var:
+        uid = e.uid  # type: ignore[union-attr]
+        if uid not in self.defs:
+          self.vars_by_uid[uid] = e  # type: ignore[assignment]
+          return ("aff", (((("v", uid),), 1),))
+      elif te is Const and not isinstance(e.value, bool):  # type: ignore[union-attr]
+        v = int(e.value)  # type: ignore[union-attr]
+        return ("aff", (((), v),) if v else ())
       return ("aff", self.affine(e).terms)
     return self._struct_key(e)
 
-  def same_expr(self, a: Expr, b: Expr) -> bool:
-    ka, kb = self.expr_key(a), self.expr_key(b)
+  def _build_eq_rep(self) -> dict[object, object]:
+    rep: dict[object, object] = {}
+    if self.expr_eqs:
+      adj: dict[object, list[object]] = {}
+      for x, y in self.expr_eqs:
+        adj.setdefault(x, []).append(y)
+      for node in adj:
+        if node in rep:
+          continue
+        stack = [node]
+        rep[node] = node
+        while stack:
+          cur = stack.pop()
+          for nxt in adj.get(cur, ()):
+            if nxt not in rep:
+              rep[nxt] = node
+              stack.append(nxt)
+    self._eq_rep = rep
+    return rep
+
+  def canon_key(self, e: Expr) -> object:
+    """Canonical equality key for ``e`` modulo recorded ``expr_eqs``."""
+    k = self.expr_key(e)
+    if not self.expr_eqs:
+      return k
+    rep = self._eq_rep
+    if rep is None:
+      rep = self._build_eq_rep()
+    return rep.get(k, k)
+
+  def _same_key(self, ka: object, kb: object) -> bool:
     if ka == kb:
       return True
     if not self.expr_eqs:
       return False
-    if (ka, kb) in self.expr_eqs:
-      return True
-    # Transitive closure over recorded checked expression equalities
-    seen = {ka}
-    stack = [ka]
-    while stack:
-      cur = stack.pop()
-      for x, y in self.expr_eqs:
-        if x == cur and y not in seen:
-          if y == kb:
-            return True
-          seen.add(y)
-          stack.append(y)
-    return False
+    rep = self._eq_rep
+    if rep is None:
+      rep = self._build_eq_rep()
+    return rep.get(ka, ka) == rep.get(kb, kb)
+
+  def same_expr(self, a: Expr, b: Expr) -> bool:
+    return self._same_key(self.expr_key(a), self.expr_key(b))
 
   def same_shape(self, a: tuple[Expr, ...], b: tuple[Expr, ...]) -> bool:
     return len(a) == len(b) and all(self.same_expr(x, y) for x, y in zip(a, b))
@@ -691,12 +730,18 @@ class IndexFacts:
     have the same rank, match on every axis except one, and ``prod(a) == prod(b)``
     is proven, then either a shared axis is 0 (both loops execute 0 times) or all
     shared axes are positive (proving the remaining axis equal)."""
-    if self.same_shape(a, b):
-      return True
-    if len(a) != len(b) or len(a) < 2:
+    n = len(a)
+    if n != len(b):
       return False
-    diffs = [i for i, (x, y) in enumerate(zip(a, b)) if not self.same_expr(x, y)]
-    return len(diffs) == 1 and self.same_expr(ops.iprod(a), ops.iprod(b))
+    diff_count = 0
+    for x, y in zip(a, b):
+      if not self._same_key(self.expr_key(x), self.expr_key(y)):
+        diff_count += 1
+        if diff_count > 1 or n < 2:
+          return False
+    if diff_count == 0:
+      return True
+    return self.same_expr(ops.iprod(a), ops.iprod(b))
 
   def _rebuild_expr(self, poly: AffineExpr) -> Expr | None:
     """Rebuild an :class:`Expr` from an :class:`AffineExpr` if every factor is a known Var."""

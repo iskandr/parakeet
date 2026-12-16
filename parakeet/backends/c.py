@@ -152,19 +152,127 @@ class HostEmitter(CFamilyEmitter):
       if isinstance(t, ir.Alloc) and t.stack and isinstance(t.count, ir.Const)
     }
     self.dev_only_bufs: dict[int, int] = {}
+    self.dev_heap_bufs: dict[int, int] = {}
     self.dev_out_bufs: set[int] = set()
     self.host_param_indices: set[int] = set()
     self._sub_dev_slots: list[dict[int, int]] = []
+    self._sub_dev_heap_slots: list[dict[int, int]] = []
     self._total_dev_slots: int = 0
     self._in_subfunction: bool = False
     self.graph_safe: bool = False
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
+    self._simd_depth: int = 0
+    self._simd_ind_vars: set[int] = set()
+    self._simd_body_defs: set[int] = set()
 
   def math_fn(self, op: str, t: ScalarType) -> str:
     if t.name == "float32" and op in ("exp", "tanh", "log"):
       return f"parakeet_simd_{op}f"
     return super().math_fn(op, t)
+
+  _UNSAFE_EAGER_OPS = frozenset({"div", "floordiv", "mod", "fmod", "pow", "lshift", "rshift"})
+  _CMP_OPS = frozenset({"eq", "ne", "lt", "le", "gt", "ge"})
+
+  @staticmethod
+  def _is_affine_loop_index(e: ir.Expr, ind_vars: set[int], body_defs: set[int]) -> tuple[bool, bool]:
+    """Return ``(ok, uses_ind_var)``: True iff ``e`` is a pure affine expression of
+    enclosing loop induction vars and loop-invariant vars (no loads, calls, selects,
+    or loop-body-defined locals)."""
+    if isinstance(e, ir.Const):
+      return True, False
+    if isinstance(e, ir.Var):
+      if e.uid in body_defs:
+        return False, False
+      return True, e.uid in ind_vars
+    if isinstance(e, ir.Cast):
+      return HostEmitter._is_affine_loop_index(e.arg, ind_vars, body_defs)
+    if isinstance(e, ir.Prim) and e.op in ("add", "sub", "mul", "neg"):
+      uses_ind = False
+      for a in e.args:
+        ok, u = HostEmitter._is_affine_loop_index(a, ind_vars, body_defs)
+        if not ok:
+          return False, False
+        uses_ind |= u
+      return True, uses_ind
+    return False, False
+
+  @staticmethod
+  def _lhs_guards_load(e: ir.Expr, ind_vars: set[int]) -> bool:
+    """Conservatively return True if ``e`` may be a bounds or validity guard
+    (e.g. a comparison mentioning an active induction variable outside a ``Load``
+    index, or a bare ``Bool`` variable like ``in_bounds`` / ``nonempty``)."""
+    if isinstance(e, ir.Load):
+      return False
+    if isinstance(e, ir.Var):
+      return e.type.kind == "b" or e.uid in ind_vars
+    if isinstance(e, ir.Prim):
+      if e.op in HostEmitter._CMP_OPS:
+        return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+      return any(HostEmitter._lhs_guards_load(a, ind_vars) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return HostEmitter._lhs_guards_load(e.arg, ind_vars)
+    return False
+
+  @staticmethod
+  def _expr_mentions_ind_outside_load(e: ir.Expr, ind_vars: set[int]) -> bool:
+    if isinstance(e, ir.Load):
+      return False
+    if isinstance(e, ir.Var):
+      return e.uid in ind_vars
+    if isinstance(e, ir.Prim):
+      return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+    if isinstance(e, ir.Cast):
+      return HostEmitter._expr_mentions_ind_outside_load(e.arg, ind_vars)
+    if isinstance(e, ir.RtCall):
+      return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
+    return False
+
+  def _can_bitwise_simd_bool(self, lhs: ir.Expr, rhs: ir.Expr) -> bool:
+    """True iff ``lhs && rhs`` / ``lhs || rhs`` inside a ``ForRange(simd=True)`` loop
+    can safely evaluate ``rhs`` unconditionally as bitwise ``&`` / ``|`` without
+    risking traps, division by zero, or unguarded out-of-bounds loads."""
+    has_load = False
+    for x in ir.walk_expr(rhs):
+      if isinstance(x, ir.RtCall):
+        return False
+      if isinstance(x, ir.Prim) and x.op in self._UNSAFE_EAGER_OPS:
+        return False
+      if isinstance(x, ir.Load):
+        has_load = True
+        ok, uses_ind = self._is_affine_loop_index(x.index, self._simd_ind_vars, self._simd_body_defs)
+        if not ok or not uses_ind:
+          return False
+    if has_load and self._lhs_guards_load(lhs, self._simd_ind_vars):
+      return False
+    return True
+
+  def prim(self, e: ir.Prim) -> str:
+    if self._simd_depth > 0 and e.op in ("and", "or") and len(e.args) == 2 and e.type.kind == "b":
+      lhs, rhs = e.args
+      if self._can_bitwise_simd_bool(lhs, rhs):
+        args = [self.unpack(self.expr(a), a.type) for a in e.args]
+        sym = "&" if e.op == "and" else "|"
+        return f"((bool)((int)({args[0]}) {sym} (int)({args[1]})))"
+    return super().prim(e)
+
+  def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
+    saved_depth = self._simd_depth
+    saved_ind = self._simd_ind_vars
+    saved_defs = self._simd_body_defs
+    try:
+      self._simd_ind_vars = saved_ind | {s.var.uid}
+      if s.simd:
+        self._simd_depth = saved_depth + 1
+        body_defs = set(defined_vars(s.body, into_parloops=False)) - {s.var.uid}
+        self._simd_body_defs = saved_defs | body_defs
+      else:
+        self._simd_depth = 0
+      super().for_range_body(s, out, indent)
+    finally:
+      self._simd_depth = saved_depth
+      self._simd_ind_vars = saved_ind
+      self._simd_body_defs = saved_defs
 
   # ---- statements ----------------------------------------------------------
 
@@ -215,6 +323,22 @@ class HostEmitter(CFamilyEmitter):
         f"{pad}  if (PARAKEET_UNLIKELY(!parakeet_alloc_dev_slot(rt, &{name}_s, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_expr}))) goto {self.fail_label};"
       )
       out.append(f"{pad}  {name} = &{name}_s; {name}_d = NULL;")
+      out.append(f"{pad}}} else {{")
+      out.append(f"{pad}  {name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
+      out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}  {name}_d = ({ct}*){name}->data;")
+      out.append(f"{pad}}}")
+      return
+    hslot_id = self.dev_heap_bufs.get(s.var.uid)
+    if hslot_id is not None and not self.nesting:
+      cond = "rt->device && parakeet_slot_base >= 0" if self._in_subfunction else "rt->device"
+      slot_expr = f"parakeet_slot_base + {hslot_id}" if self._in_subfunction else str(hslot_id)
+      out.append(f"{pad}if ({cond}) {{")
+      out.append(
+        f"{pad}  {name} = parakeet_alloc_dev_heap(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)}, {slot_expr});"
+      )
+      out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
+      out.append(f"{pad}  {name}_d = NULL;")
       out.append(f"{pad}}} else {{")
       out.append(f"{pad}  {name} = parakeet_alloc(rt, {self.expr(s.count)}, sizeof({ct}), {int(s.zero)});")
       out.append(f"{pad}  if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
@@ -696,9 +820,10 @@ class HostEmitter(CFamilyEmitter):
         sync = " ".join(lazy_prep) + " "
     if on_device:
       host_prep = "".join(
-        f"parakeet_ensure_host(rt, {v.name}); c.{name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; "
+        f"if ({v.name}) {{ if (PARAKEET_UNLIKELY({v.name}->flags & PARAKEET_DEV_ONLY)) parakeet_ensure_host(rt, {v.name}); "
+        f"c.{name}_d = {v.name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; }} "
         for name, v in zip(fields, free)
-        if isinstance(v.type, BufType) and v.uid in self.dev_only_bufs
+        if isinstance(v.type, BufType)
       )
       out.append(
         f"{pad}  if (rt->device && c.total >= parakeet_device_min(rt, {self.expr(s.work) if s.work is not None else 1}) && "
@@ -909,15 +1034,18 @@ class HostEmitter(CFamilyEmitter):
 
     def _collect_excluded(target_fn: ir.Function, *, exclude_results: bool = True) -> set[int]:
       excl: set[int] = set()
+      res_uids: set[int] = set()
+      for r in target_fn.results:
+        if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+          res_uids.add(r.buf.uid)
+        elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+          res_uids.add(r.uid)
       if exclude_results:
-        for r in target_fn.results:
-          if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-            excl.add(r.buf.uid)
-          elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
-            excl.add(r.uid)
+        excl.update(res_uids)
       for s in ir.walk_stmts(target_fn.body):
-        if exclude_results and isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
-          excl.add(s.buf.uid)
+        if isinstance(s, ir.Incref) and isinstance(s.buf, ir.Var):
+          if exclude_results or s.buf.uid not in res_uids:
+            excl.add(s.buf.uid)
         elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
           excl.add(s.var.uid)
           if isinstance(s.value, ir.Var):
@@ -958,26 +1086,19 @@ class HostEmitter(CFamilyEmitter):
       _mark_host_touches(target_fn.body)
       return excl
 
-    # Analyze each subfunction's host-touched params and local non-escaping dev-only slots
+    # Analyze each subfunction's host-touched params first, then caller exclusions, so
+    # subfunction-returned buffers that never escape or touch host in the caller can use
+    # heap-header PARAKEET_DEV_ONLY slots (eliminating host posix_memalign/mmap/munmap!).
     sub_param_host_touched: list[set[int]] = []
-    self._sub_dev_slots = []
+    sub_nonres_excl: list[set[int]] = []
+    sub_host_excl: list[set[int]] = []
     for sub in fn.subfunctions:
-      sub_excl = _collect_excluded(sub)
-      touched_idx = {i for i, p in enumerate(sub.params) if isinstance(p, ir.Var) and p.uid in sub_excl}
+      s_excl = _collect_excluded(sub, exclude_results=True)
+      h_excl = _collect_excluded(sub, exclude_results=False)
+      sub_nonres_excl.append(s_excl)
+      sub_host_excl.append(h_excl)
+      touched_idx = {i for i, p in enumerate(sub.params) if isinstance(p, ir.Var) and p.uid in h_excl}
       sub_param_host_touched.append(touched_idx)
-      sub_seen: dict[int, int] = {}
-      for s in ir.walk_stmts(sub.body):
-        if isinstance(s, ir.Alloc):
-          sub_seen[s.var.uid] = sub_seen.get(s.var.uid, 0) + 1
-      local_slots: dict[int, int] = {}
-      lslot = 0
-      for st in sub.body:
-        if (
-          isinstance(st, ir.Alloc) and not st.stack and st.var.uid not in sub_excl and sub_seen.get(st.var.uid, 0) == 1
-        ):
-          local_slots[st.var.uid] = lslot
-          lslot += 1
-      self._sub_dev_slots.append(local_slots)
 
     # Exclude caller buffers that escape, are host-touched directly, or passed to a host-touched subfunction param
     excluded = _collect_excluded(fn, exclude_results=True)
@@ -1022,6 +1143,44 @@ class HostEmitter(CFamilyEmitter):
           for ob in s.monoidal_tile.out_bufs.values():
             gpu_written_uids.add(ob.uid)
 
+    # Determine which subfunction result indices remain device-only across every CallSub site in fn
+    sub_res_excluded: list[set[int]] = [set() for _ in fn.subfunctions]
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, ir.CallSub):
+        for k, ov in enumerate(s.outs):
+          if isinstance(ov.type, BufType) and ov.uid in excluded:
+            sub_res_excluded[s.sub_idx].add(k)
+
+    self._sub_dev_slots = []
+    self._sub_dev_heap_slots = []
+    for sub_idx, sub in enumerate(fn.subfunctions):
+      sub_excl = sub_nonres_excl[sub_idx]
+      h_excl = sub_host_excl[sub_idx]
+      res_idx_by_uid: dict[int, list[int]] = {}
+      for k, r in enumerate(sub.results):
+        if isinstance(r, ir.Var) and isinstance(r.type, BufType):
+          res_idx_by_uid.setdefault(r.uid, []).append(k)
+      sub_seen: dict[int, int] = {}
+      for s in ir.walk_stmts(sub.body):
+        if isinstance(s, ir.Alloc):
+          sub_seen[s.var.uid] = sub_seen.get(s.var.uid, 0) + 1
+      local_slots: dict[int, int] = {}
+      heap_slots: dict[int, int] = {}
+      lslot = 0
+      for st in sub.body:
+        if not (isinstance(st, ir.Alloc) and not st.stack and sub_seen.get(st.var.uid, 0) == 1):
+          continue
+        uid = st.var.uid
+        if uid not in sub_excl:
+          local_slots[uid] = lslot
+          lslot += 1
+        elif uid not in h_excl and uid in res_idx_by_uid:
+          if all(k not in sub_res_excluded[sub_idx] for k in res_idx_by_uid[uid]):
+            heap_slots[uid] = lslot
+            lslot += 1
+      self._sub_dev_slots.append(local_slots)
+      self._sub_dev_heap_slots.append(heap_slots)
+
     # Assign contiguous slot IDs (0..N-1) to eligible single-execution Alloc statements and CallSub sites
     slot = 0
     seen_alloc: dict[int, int] = {}
@@ -1045,7 +1204,7 @@ class HostEmitter(CFamilyEmitter):
           ):
             self.dev_out_bufs.add(st.var.uid)
         elif isinstance(st, ir.CallSub):
-          n_local = len(self._sub_dev_slots[st.sub_idx])
+          n_local = len(self._sub_dev_slots[st.sub_idx]) + len(self._sub_dev_heap_slots[st.sub_idx])
           if n_local > 0 and slot + n_local <= 2048:
             st.slot_base = slot
             slot += n_local
@@ -1076,9 +1235,11 @@ class HostEmitter(CFamilyEmitter):
     saved_fail = self.fail_label
     saved_in_sub = self._in_subfunction
     saved_dev = self.dev_only_bufs
+    saved_dev_heap = self.dev_heap_bufs
     self.fail_label = f"parakeet_fail_sub_{sub_idx}"
     self._in_subfunction = True
     self.dev_only_bufs = self._sub_dev_slots[sub_idx] if sub_idx < len(self._sub_dev_slots) else {}
+    self.dev_heap_bufs = self._sub_dev_heap_slots[sub_idx] if sub_idx < len(self._sub_dev_heap_slots) else {}
     try:
       sig_params = ["parakeet_call* rt", "int32_t parakeet_slot_base"]
       param_uids: set[int] = set()
@@ -1152,6 +1313,7 @@ class HostEmitter(CFamilyEmitter):
       self.fail_label = saved_fail
       self._in_subfunction = saved_in_sub
       self.dev_only_bufs = saved_dev
+      self.dev_heap_bufs = saved_dev_heap
 
   def _split_deferred_scalar_postlude(self, fn: ir.Function):
     """Split a pure host-scalar tail postlude (e.g. summing tiny GPU partial-reduction

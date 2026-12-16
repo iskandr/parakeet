@@ -419,6 +419,7 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define PARAKEET_LAUNCH_BOUNDS(t, b)
 struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
+struct uint4 { unsigned int x, y, z, w; };
 static inline float2 make_float2(float x, float y) { return {x, y}; }
 static inline float parakeet_exp2_approx_f32(float x) { return std::exp2(x); }
 struct parakeet_dim3 { unsigned int x, y, z; };
@@ -1232,10 +1233,10 @@ class CuPyDriver:
     except Exception:  # noqa: BLE001
       return f"cupy_{getattr(cupy, '__version__', 'unknown')}"
 
-  def _compile_nvrtc_binary(self, code: str) -> bytes | None:
+  def _compile_nvrtc_binary(self, code: str, *, approx_math: bool = False) -> bytes | None:
     """Compile zero-header CUDA C++ directly through ``cupy.cuda.nvrtc`` to
     CUBIN (or PTX fallback), caching the compiled binary persistently on disk."""
-    key = self._binary_cache.key_for(code)
+    key = self._binary_cache.key_for(f"am{int(approx_math)}:{code}")
     cached = self._binary_cache.get(key)
     if cached is not None:
       return cached
@@ -1247,10 +1248,11 @@ class CuPyDriver:
       prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
       try:
         use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
+        extra_math = ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"] if approx_math else []
         opts = (
-          [f"--gpu-architecture={arch_sm}"]
+          [f"--gpu-architecture={arch_sm}", *extra_math]
           if use_cubin
-          else ([f"--gpu-architecture={arch_compute}"] if arch_compute else [])
+          else ([f"--gpu-architecture={arch_compute}", *extra_math] if arch_compute else list(extra_math))
         )
         try:
           nvrtc.compileProgram(prog, opts)
@@ -1260,7 +1262,7 @@ class CuPyDriver:
             nvrtc.destroyProgram(prog)
             prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
             use_cubin = False
-            nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}"])
+            nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}", *extra_math])
           else:
             raise
         binary = nvrtc.getCUBIN(prog) if use_cubin else nvrtc.getPTX(prog)
@@ -1342,7 +1344,8 @@ class CuPyDriver:
   def compile(self, plan: KernelPlan, *, allow_ptx: bool = True, source: str | None = None):
     mode = self._effective_compiler()
     canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
-    cache_key = f"{mode}:{canon}"
+    am = 1 if plan.extra.get("approx_math") else 0
+    cache_key = f"{mode}:{am}:{canon}"
     with self._cache_lock:
       cached = self._compiled_cache.get(cache_key)
     if cached is not None:
@@ -1367,7 +1370,7 @@ class CuPyDriver:
           self._compiled_cache[cache_key] = kernel
           self.nvcc_compiled_count += 1
         return kernel
-    binary = self._compile_nvrtc_binary(canon)
+    binary = self._compile_nvrtc_binary(canon, approx_math=bool(plan.extra.get("approx_math")))
     if binary is not None:
       mod = self._load_binary_module(binary)
       kernel = mod.get_function("parakeet_kernel")
@@ -1461,7 +1464,7 @@ class CuPyDriver:
       else:
         c_todo.extend((p, canon, ckey) for p, canon, ckey, _, _ in ptx_todo)
 
-    def _compile_single_source(canon: str, ckey: str) -> object:
+    def _compile_single_source(canon: str, ckey: str, *, approx_math: bool = False) -> object:
       binary = None
       used_kind = "nvrtc"
       if mode == "nvcc":
@@ -1469,7 +1472,7 @@ class CuPyDriver:
         if binary is not None:
           used_kind = "nvcc"
       if binary is None:
-        binary = self._compile_nvrtc_binary(canon)
+        binary = self._compile_nvrtc_binary(canon, approx_math=approx_math)
       if binary is not None:
         mod = self._load_binary_module(binary)
         fn = mod.get_function("parakeet_kernel")
@@ -1506,7 +1509,9 @@ class CuPyDriver:
           _assign_all()
         return
 
-    def _build_chunk(chunk: list[tuple[KernelPlan | None, str, str]]) -> tuple[str, list[tuple[str, object]]]:
+    def _build_chunk(
+      chunk: list[tuple[KernelPlan | None, str, str]], approx_math: bool
+    ) -> tuple[str, list[tuple[str, object]]]:
       parts: list[str] = [PRELUDE]
       for idx, (_, canon, _) in enumerate(chunk):
         pos = canon.find(marker)
@@ -1519,7 +1524,7 @@ class CuPyDriver:
         if binary is not None:
           used_kind = "nvcc"
       if binary is None:
-        binary = self._compile_nvrtc_binary(code)
+        binary = self._compile_nvrtc_binary(code, approx_math=approx_math)
       if binary is not None:
         mod = self._load_binary_module(binary)
       else:
@@ -1527,26 +1532,34 @@ class CuPyDriver:
         mod.compile()
       return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey) in enumerate(chunk)]
 
-    # Sort canonically for deterministic chunk CUBIN disk caching across runs.
-    sorted_todo = sorted(c_todo, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
+    # Group by approx_math so fast div/sqrt flags apply only to approx_math=True chunks,
+    # then sort canonically for deterministic chunk CUBIN disk caching across runs.
     max_workers = min(os.cpu_count() or 1, 8)
-    n_workers = min(max(1, len(sorted_todo) // 4), max_workers) if len(sorted_todo) >= 8 else 1
-    chunks = [sorted_todo[i::n_workers] for i in range(n_workers)]
-    chunks = [c for c in chunks if c]
+    chunk_specs: list[tuple[list[tuple[KernelPlan | None, str, str]], bool]] = []
+    for am_flag in (False, True):
+      group = [item for item in c_todo if bool(item[0] is not None and item[0].extra.get("approx_math")) is am_flag]
+      if not group:
+        continue
+      sorted_grp = sorted(group, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
+      n_w = min(max(1, len(sorted_grp) // 4), max_workers) if len(sorted_grp) >= 8 else 1
+      for i in range(n_w):
+        c = sorted_grp[i::n_w]
+        if c:
+          chunk_specs.append((c, am_flag))
 
-    if len(chunks) <= 1:
-      chunk_outs = [_build_chunk(chunks[0])] if chunks else []
+    if len(chunk_specs) <= 1:
+      chunk_outs = [_build_chunk(*chunk_specs[0])] if chunk_specs else []
     else:
       from concurrent.futures import ThreadPoolExecutor
 
       dev_id = int(self.cp.cuda.runtime.getDevice())
 
-      def _worker(chunk: list[tuple[KernelPlan | None, str, str]]):
+      def _worker(spec: tuple[list[tuple[KernelPlan | None, str, str]], bool]):
         with self.cp.cuda.Device(dev_id):
-          return _build_chunk(chunk)
+          return _build_chunk(*spec)
 
-      with ThreadPoolExecutor(max_workers=min(len(chunks), max_workers)) as pool:
-        chunk_outs = list(pool.map(_worker, chunks))
+      with ThreadPoolExecutor(max_workers=min(len(chunk_specs), max_workers)) as pool:
+        chunk_outs = list(pool.map(_worker, chunk_specs))
 
     with self._cache_lock:
       for used_kind, pairs in chunk_outs:
