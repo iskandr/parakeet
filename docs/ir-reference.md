@@ -176,6 +176,8 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.syntax.ir.ColumnReducePlan
 
+::: parakeet.syntax.ir.BlockResidentPlan
+
 ::: parakeet.syntax.ir.ChainedScanPlan
 
 ::: parakeet.syntax.ir.WarpRowReducePlan

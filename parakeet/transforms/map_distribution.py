@@ -318,11 +318,124 @@ def _bounded_distribution(m, owner, info, promoted, budget, *, private=False):
   return [ir.Assign(tilesize, step), ir.ForRange(origin, ops.ZERO, m.shape[0], tilesize, body, scope)]
 
 
+def _try_block_resident(m: ir.IndexMap, owner: ir.Scope, info: BufferInfo) -> tuple[ir.Expr, ir.IndexMap] | None:
+  """Attempt to build a 1-CTA-per-lane SMEM-resident cooperative ``IndexMap`` for ``m``.
+
+  Returns ``(smem_bytes_expr, coop_map)`` when ``m`` is a 1-D parallel map whose
+  lane-private ``Alloc``s are uniform and safe to promote into CTA ``__shared__``
+  memory, else ``None``.
+  """
+  from ..backends.coop_block_gpu import find_wavefront_extra_bufs
+
+  layout = _workspace_layout(m)
+  if layout is None:
+    return None
+  sizes, _ = layout
+  owned = {v.uid for v in m.scope.owned}
+  if owned != sizes.keys() or owned & info.escapes:
+    return None
+  allocs = [s for s in m.body if isinstance(s, ir.Alloc)]
+  if len(sizes) != len(allocs) or not allocs:
+    return None
+  allowed = (
+    ir.Assign,
+    ir.Alloc,
+    ir.Store,
+    ir.Check,
+    ir.Comment,
+    ir.If,
+    ir.ForRange,
+    ir.While,
+    ir.IndexMap,
+    ir.ReleaseScope,
+  )
+  has_inner_loop = False
+  has_inner_map = False
+  for s in ir.walk_stmts(m.body):
+    if not isinstance(s, allowed) or (isinstance(s, ir.Alloc) and s.var.uid not in sizes):
+      return None
+    if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      return None
+    if isinstance(s, (ir.ForRange, ir.While)):
+      has_inner_loop = True
+    elif isinstance(s, ir.IndexMap):
+      has_inner_map = True
+      if s.ordered or s.scope.owned:
+        return None
+    exprs = (s.index, s.value) if isinstance(s, ir.Store) else ir.stmt_exprs(s)
+    pending = list(exprs)
+    while pending:
+      expr = pending.pop()
+      if isinstance(expr, ir.RtCall) or (isinstance(expr, ir.Var) and expr.uid in owned):
+        return None
+      pending.extend((expr.index,) if isinstance(expr, ir.Load) else ir.children(expr))
+  if not (has_inner_loop or has_inner_map):
+    return None
+
+  # Clone a fresh copy for the BlockResidentPlan body (separate var UIDs from host fallback)
+  cl_br = Cloner(home=owner)
+  br_lane = cl_br.var(m.index[0])
+  br_allocs: list[tuple[ir.Var, ir.Expr, bool]] = []
+  smem_uids: set[int] = set()
+  alloc_counts: dict[int, ir.Expr] = {}
+  for a in allocs:
+    bv = cl_br.var(a.var)
+    cnt = sizes[a.var.uid]
+    br_allocs.append((bv, cnt, a.zero))
+    smem_uids.add(bv.uid)
+    alloc_counts[bv.uid] = cnt
+  br_body = [
+    cl_br.stmt(s)
+    for s in m.body
+    if not isinstance(s, (ir.Alloc, ir.ReleaseScope)) and not (isinstance(s, ir.Release) and s.var.uid in owned)
+  ]
+  wf_extra = find_wavefront_extra_bufs(br_body, smem_uids, alloc_counts)
+
+  def _aligned8(cnt: ir.Expr, itemsize: int) -> ir.Expr:
+    raw = ops.imul(ops.imax(cnt, ops.ZERO), ir.Const(itemsize, ops.I))
+    return ops.imul(ops.idiv(ops.iadd(raw, ir.Const(7, ops.I)), ir.Const(8, ops.I)), ir.Const(8, ops.I))
+
+  smem_bytes: ir.Expr = ops.ZERO
+  for bv, cnt, _z in br_allocs:
+    smem_bytes = ops.iadd(smem_bytes, _aligned8(cnt, max(1, bv.type.elt.bits // 8)))
+  for elt, cnt in wf_extra:
+    smem_bytes = ops.iadd(smem_bytes, _aligned8(cnt, max(1, elt.bits // 8)))
+
+  threads = 128 if wf_extra else 32
+  br_plan = ir.BlockResidentPlan(
+    n_lanes=m.shape[0],
+    lane_var=br_lane,
+    allocs=tuple(br_allocs),
+    body=br_body,
+    threads=threads,
+    smem_budget=32768,
+    wavefront_extra_bufs=tuple(wf_extra),
+  )
+
+  # Clone m for the host-fallback body of the block-resident IndexMap
+  cl_fb = Cloner(home=owner)
+  fb_idx = tuple(cl_fb.var(v) for v in m.index)
+  fb_scope = cl_fb.scope(m.scope)
+  fb_body = cl_fb.block(m.body)
+  br_map = ir.IndexMap(
+    m.shape,
+    fb_idx,
+    fb_body,
+    fb_scope,
+    ordered=False,
+    parallel=True,
+    loc=m.loc,
+    block_resident=br_plan,
+  )
+  return smem_bytes, br_map
+
+
 def private_workspace(fn, options, ctx=None):
   if not options.tiling or not getattr(options.target, "is_gpu", False):
     return
   info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   budget = max(options.target.tile_bytes, options.target.l2_bytes)
+  is_cuda = getattr(options.target, "kind", None) == "cuda"
   changed = False
 
   def visit(block, owner):
@@ -330,6 +443,7 @@ def private_workspace(fn, options, ctx=None):
     result = []
     for s in block:
       if isinstance(s, ir.IndexMap) and not s.ordered and s.parallel and s.scope.owned:
+        br_res = _try_block_resident(s, owner, info) if is_cuda else None
         tiled = _bounded_distribution(s, owner, info, set(), budget, private=True)
         if tiled is None:
           from .private_storage import lift_private_storage
@@ -353,7 +467,11 @@ def private_workspace(fn, options, ctx=None):
           shape_vars = {d.uid for p in fn.params if isinstance(p, ir.ArrayParam) for d in p.shape}
           tiled = lift_private_storage(s, owner, budget, outside, shape_vars, info=info)
         if tiled is not None:
-          result.extend(tiled)
+          if br_res is not None:
+            smem_bytes, br_map = br_res
+            result.append(ir.If(ops.cmp("le", smem_bytes, ir.Const(32768, ops.I)), [br_map], tiled))
+          else:
+            result.extend(tiled)
           changed = True
           continue
       # An enclosing map already binds GPU lanes; inner host launches would

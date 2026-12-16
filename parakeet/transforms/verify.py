@@ -813,6 +813,13 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
     check_block(cp.before)
     check_block([cp.reduce])
     check_block(cp.after)
+  elif loop.block_resident is not None and not metal:
+    br = loop.block_resident
+    check_expr(br.n_lanes)
+    for bv, cnt, _z in br.allocs:
+      check_type(bv.type)
+      check_expr(cnt)
+    check_block(br.body)
   elif loop.chained_scan is not None and not metal:
     cs = loop.chained_scan
     check_expr(cs.n)

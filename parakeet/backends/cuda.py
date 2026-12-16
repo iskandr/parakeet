@@ -901,6 +901,12 @@ class CudaPlanner(DevicePlanner):
         return _finish(mon_plan)
     if loop.column_reduce is not None:
       return _finish(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE))
+    if loop.block_resident is not None:
+      from .coop_block_gpu import generate_block_resident_cuda_kernel
+
+      br_plan = generate_block_resident_cuda_kernel(loop, free, em, PRELUDE)
+      if br_plan is not None:
+        return _finish(br_plan)
     if loop.chained_scan is not None:
       from .monoid_reduce_gpu import generate_chained_scan_cuda_kernel
 
