@@ -226,6 +226,7 @@ class PtxEmitter:
 
   def __init__(self, *, arch: str = "sm_80", ro_bufs: frozenset[int] = frozenset(), approx_math: bool = False) -> None:
     self.arch = arch
+    self.approx_math = approx_math
     self._has_bf16_cvt = _arch_supports_bf16_cvt(arch)
     self._has_tanh_approx = approx_math and _arch_supports_tanh_approx(arch)
     self.ro_bufs = ro_bufs
@@ -240,6 +241,7 @@ class PtxEmitter:
     self._loop_stack: list[tuple[str, str]] = []  # (continue_label, break_label)
     self._packed_low: dict[str, tuple[str, str]] = {}  # f32_reg -> (low_type_name, b16_reg)
     self._cse: dict[tuple, str] = {}
+    self._sqrt_reg_src: dict[str, str] = {}  # f32 sqrt result reg -> f32 input reg
     self.flag_reg: str = ""
     self.info_reg: str = ""
 
@@ -961,13 +963,57 @@ class PtxEmitter:
       self._cse[ckey] = dst
       return dst
     elif op == "div":
+      if (
+        self.approx_math
+        and ty == "f32"
+        and not needs_low_round
+        and isinstance(args[1], ir.Prim)
+        and args[1].op == "sqrt"
+      ):
+        inner_r = self.expr(args[1].args[0])
+        rsq_key = ("fprim", "rsqrt", t.name, inner_r)
+        inv_r = self._cse.get(rsq_key)
+        if inv_r is None:
+          inv_r = self.new_reg(t)
+          self.emit(f"rsqrt.approx.f32 {inv_r}, {inner_r};", defs=(inv_r,), uses=(inner_r,))
+          self._cse[rsq_key] = inv_r
+        if isinstance(args[0], ir.Const) and float(args[0].value) == 1.0:
+          return inv_r
+        a = self.expr(args[0])
+        ckey = ("fprim", "mul", t.name, a, inv_r)
+        cached = self._cse.get(ckey)
+        if cached is not None:
+          return cached
+        dst = self.new_reg(t)
+        self.emit(f"mul.f32 {dst}, {a}, {inv_r};", defs=(dst,), uses=(a, inv_r))
+        self._cse[ckey] = dst
+        return dst
       a, b = self.expr(args[0]), self.expr(args[1])
+      if self.approx_math and ty == "f32" and not needs_low_round and b in self._sqrt_reg_src:
+        inner_r = self._sqrt_reg_src[b]
+        rsq_key = ("fprim", "rsqrt", t.name, inner_r)
+        inv_r = self._cse.get(rsq_key)
+        if inv_r is None:
+          inv_r = self.new_reg(t)
+          self.emit(f"rsqrt.approx.f32 {inv_r}, {inner_r};", defs=(inv_r,), uses=(inner_r,))
+          self._cse[rsq_key] = inv_r
+        if isinstance(args[0], ir.Const) and float(args[0].value) == 1.0:
+          return inv_r
+        ckey = ("fprim", "mul", t.name, a, inv_r)
+        cached = self._cse.get(ckey)
+        if cached is not None:
+          return cached
+        dst = self.new_reg(t)
+        self.emit(f"mul.f32 {dst}, {a}, {inv_r};", defs=(dst,), uses=(a, inv_r))
+        self._cse[ckey] = dst
+        return dst
       ckey = ("fprim", op, t.name, a, b)
       cached = self._cse.get(ckey)
       if cached is not None:
         return cached
       dst = self.new_reg(t)
-      self.emit(f"div.rn.{ty} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
+      div_op = "div.approx.f32" if (self.approx_math and ty == "f32") else f"div.rn.{ty}"
+      self.emit(f"{div_op} {dst}, {a}, {b};", defs=(dst,), uses=(a, b))
       if needs_low_round:
         dst = self._round_low_precision(dst, t)
       self._cse[ckey] = dst
@@ -983,7 +1029,10 @@ class PtxEmitter:
     elif op == "sqrt":
       a = self.expr(args[0])
       dst = self.new_reg(t)
-      self.emit(f"sqrt.rn.{ty} {dst}, {a};", defs=(dst,), uses=(a,))
+      sqrt_op = "sqrt.approx.f32" if (self.approx_math and ty == "f32") else f"sqrt.rn.{ty}"
+      self.emit(f"{sqrt_op} {dst}, {a};", defs=(dst,), uses=(a,))
+      if self.approx_math and ty == "f32" and not needs_low_round:
+        self._sqrt_reg_src[dst] = a
     elif op in ("min", "max"):
       # Exact NaN-propagating semantics matching parakeet_min_float32/parakeet_max_float32:
       # (a != a) ? a : ((b != b) ? b : (a < b ? a : b))
@@ -1288,6 +1337,10 @@ class PtxEmitter:
       dst_r = self.ensure_var_reg(s.var)
       self.emit_mov(dst_r, val_r, s.var.type)
       self._invalidate_cse_reg(dst_r)
+      if val_r in self._sqrt_reg_src:
+        self._sqrt_reg_src[dst_r] = self._sqrt_reg_src[val_r]
+      else:
+        self._sqrt_reg_src.pop(dst_r, None)
     elif isinstance(s, ir.Store):
       self._emit_store(s)
     elif isinstance(s, ir.If):
@@ -2726,26 +2779,77 @@ def _emit_column_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 
   lane = ops.idiv(tid, columns)
   if cp.partitions > 1:
-    start_r = em._to_i64(
-      em.expr(ops.iadd(ops.imul(ops.imod(block, cp.partitions), lanes), lane)),
-      ops.I,
-    )
     size_e: ir.Expr = ops.ONE
     for dimension in red.shape:
       size_e = ops.imul(size_e, dimension)
     size_r = em._to_i64(em.expr(size_e), size_e.type)
+    part_r = em._to_i64(em.expr(ops.imod(block, cp.partitions)), ops.I)
+    lane_r = em._to_i64(em.expr(lane), ops.I)
+    # Contiguous row chunk per partition, rounded up to a multiple of `lanes`,
+    # so each CTA sweeps contiguous rows in L2 instead of striding across the whole tensor.
+    p_c = cp.partitions
+    chunk_r = em.new_b64()
+    tmp_p = em.new_b64()
+    em.emit(f"add.s64 {tmp_p}, {size_r}, {p_c - 1};", defs=(tmp_p,), uses=(size_r,))
+    if p_c & (p_c - 1) == 0:
+      em.emit(f"shr.s64 {chunk_r}, {tmp_p}, {p_c.bit_length() - 1};", defs=(chunk_r,), uses=(tmp_p,))
+    else:
+      em.emit(f"div.s64 {chunk_r}, {tmp_p}, {p_c};", defs=(chunk_r,), uses=(tmp_p,))
+    if lanes > 1:
+      tmp_l = em.new_b64()
+      em.emit(f"add.s64 {tmp_l}, {chunk_r}, {lanes - 1};", defs=(tmp_l,), uses=(chunk_r,))
+      if lanes & (lanes - 1) == 0:
+        sh_l = lanes.bit_length() - 1
+        tmp_l2 = em.new_b64()
+        em.emit(f"shr.s64 {tmp_l2}, {tmp_l}, {sh_l};", defs=(tmp_l2,), uses=(tmp_l,))
+        em.emit(f"shl.b64 {chunk_r}, {tmp_l2}, {sh_l};", defs=(chunk_r,), uses=(tmp_l2,))
+      else:
+        tmp_l2 = em.new_b64()
+        em.emit(f"div.s64 {tmp_l2}, {tmp_l}, {lanes};", defs=(tmp_l2,), uses=(tmp_l,))
+        em.emit(f"mul.lo.s64 {chunk_r}, {tmp_l2}, {lanes};", defs=(chunk_r,), uses=(tmp_l2,))
+    base_r = em.new_b64()
+    end_raw = em.new_b64()
+    end_r = em.new_b64()
+    start_r = em.new_b64()
+    em.emit(f"mul.lo.s64 {base_r}, {part_r}, {chunk_r};", defs=(base_r,), uses=(part_r, chunk_r))
+    em.emit(f"add.s64 {end_raw}, {base_r}, {chunk_r};", defs=(end_raw,), uses=(base_r, chunk_r))
+    em.emit(f"min.s64 {end_r}, {end_raw}, {size_r};", defs=(end_r,), uses=(end_raw, size_r))
+    em.emit(f"add.s64 {start_r}, {base_r}, {lane_r};", defs=(start_r,), uses=(base_r, lane_r))
     unravel_dims = _prepare_ptx_unravel_dims(em, red.shape) if len(red.index) > 1 else None
     flat_r = em.new_b64()
     em.emit(f"mov.b64 {flat_r}, {start_r};", defs=(flat_r,), uses=(start_r,))
+    if not has_unseeded and len(red.body) <= 24:
+      # 4x unrolled main loop to keep 4 coalesced warp loads in flight simultaneously.
+      unroll_lim = em.new_b64()
+      em.emit(f"sub.s64 {unroll_lim}, {end_r}, {3 * lanes};", defs=(unroll_lim,), uses=(end_r,))
+      l_uh = em.new_label("L_col_uh")
+      l_ue = em.new_label("L_col_ue")
+      em.emit_label(l_uh)
+      p_udone = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_udone}, {flat_r}, {unroll_lim};", defs=(p_udone,), uses=(flat_r, unroll_lim))
+      em.emit(f"@{p_udone} bra {l_ue};", uses=(p_udone,), side_effect=True)
+      for u_k in range(4):
+        em._cse.clear()
+        if u_k == 0:
+          f_k = flat_r
+        else:
+          f_k = em.new_b64()
+          em.emit(f"add.s64 {f_k}, {flat_r}, {u_k * lanes};", defs=(f_k,), uses=(flat_r,))
+        _emit_ptx_unravel(em, f_k, red.index, red.shape, prepared=unravel_dims)
+        _emit_step_body()
+      em.emit(f"add.s64 {flat_r}, {flat_r}, {4 * lanes};", defs=(flat_r,), uses=(flat_r,))
+      em.emit(f"bra {l_uh};", side_effect=True)
+      em.emit_label(l_ue)
     l_h = em.new_label("L_col_fh")
     l_e = em.new_label("L_col_fe")
     em.emit_label(l_h)
     p_done = em.new_pred()
-    em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {size_r};", defs=(p_done,), uses=(flat_r, size_r))
+    em.emit(f"setp.ge.s64 {p_done}, {flat_r}, {end_r};", defs=(p_done,), uses=(flat_r, end_r))
     em.emit(f"@{p_done} bra {l_e};", uses=(p_done,), side_effect=True)
+    em._cse.clear()
     _emit_ptx_unravel(em, flat_r, red.index, red.shape, prepared=unravel_dims)
     _emit_step_body()
-    em.emit(f"add.s64 {flat_r}, {flat_r}, {lanes * cp.partitions};", defs=(flat_r,), uses=(flat_r,))
+    em.emit(f"add.s64 {flat_r}, {flat_r}, {lanes};", defs=(flat_r,), uses=(flat_r,))
     em.emit(f"bra {l_h};", side_effect=True)
     em.emit_label(l_e)
   else:
