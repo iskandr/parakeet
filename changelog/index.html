@@ -1660,6 +1660,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#15334" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.34
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#15333" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -3700,6 +3711,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15334" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.34
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15333" class="md-nav__link">
@@ -5770,6 +5792,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15334">1.53.34<a class="headerlink" href="#15334" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Precompute LSE/TF32 in Flash-monoid GPU kernels and enable <code>approx_math</code> NVRTC flags (#479, part of #365):</strong></li>
+<li>Precomputed log-sum-exp (<code>lse</code>) and TF32 operands in <code>parakeet/backends/monoidal_gpu.py</code> and wired <code>--use_fast_math</code> / approximate-math NVRTC compilation flags in <code>parakeet/backends/cuda.py</code> for Flash-monoid attention kernels.</li>
+<li><strong>Refreshed <code>v1.53.34</code> release benchmarks &amp; documentation:</strong></li>
+<li>Collected fresh matched NVIDIA A100-80GB (22 stages) and 32-core CPU (21 stages) benchmark bundles at <code>v1.53.34</code> with <code>0</code> failures and regenerated all release figures/SVGs, <code>README.md</code>, <code>docs/release-benchmarks.md</code>, <code>docs/performance.md</code>, and <code>docs/supported.md</code>.</li>
+<li>Highlights: A100 <code>nanoGPT</code> medium TF32 backends dropped ~20% across the board — direct PTX <strong><code>5.090 ms</code></strong> (down from <code>6.361 ms</code>), NVRTC <strong><code>5.117 ms</code></strong> (down from <code>6.256 ms</code>), and <code>nvcc</code> <strong><code>5.041 ms</code></strong> (down from <code>6.581 ms</code>); A100 <code>nanoGPT</code> medium <code>par.nn.Module</code> TF32 <strong><code>5.298 ms</code></strong> (down from <code>5.907 ms</code>, FP32 <strong><code>11.396 ms</code></strong> down from <code>12.728 ms</code>), A100 <code>nanoGPT</code> small <code>par.nn.Module</code> FP32 <strong><code>2.058 ms</code></strong> (<strong>1.34× faster than <code>torch.compile FP32</code></strong> <code>2.763 ms</code> and faster than <code>JAX jit FP32</code> <code>2.161 ms</code>), A100 <code>nanoGPT</code> small <code>NumPy functional</code> TF32 <strong><code>2.065 ms</code></strong> (<strong>1.39× faster than <code>torch.compile SDPA TF32</code></strong> <code>2.863 ms</code>), and A100 causal self-attention (<code>par.*</code>) <strong><code>14.786 ms</code></strong> (<strong>1.63× faster than <code>JAX jit (causal SDPA)</code></strong> <code>24.055 ms</code>, CPU32 <strong><code>552.875 ms</code></strong> = <strong>3.88× faster than <code>JAX jit</code></strong> <code>2,143.088 ms</code>).</li>
+</ul>
 <h2 id="15333">1.53.33<a class="headerlink" href="#15333" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>O(1) CUDA Graph steady-state replay conflict guard, SMEM carveout, and cached <code>CUcontext</code> (#508, part of #365):</strong></li>
