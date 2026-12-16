@@ -434,8 +434,8 @@ with par.options(device_threshold=1, device_fallback="error", verify=True):
   np.testing.assert_allclose(smooth_loop(q, r, obs, _backend="cuda"), smooth_numpy(q, r, obs), atol=1e-4)
   gl = gbdt_split_loop(bins, g, h, 8, np.float32(1.0), _backend="cuda")
   gn = gbdt_split_numpy(bins, g, h, 8, np.float32(1.0))
-  np.testing.assert_allclose(gl[0], gn[0], atol=1e-4)
-  assert gl[1] == gn[1]
+  assert gl[0] == gn[0]
+  np.testing.assert_allclose(gl[1], gn[1], atol=1e-4)
 print("loop-lift-cuda-ok")
 """,
     encoding="utf-8",
