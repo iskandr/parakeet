@@ -585,6 +585,152 @@ static void parakeet_aligned_free(void* p) {
 #endif
 }
 
+/* Thread-safe slab cache for large page-aligned host buffers (>= 64 KiB).
+   Avoids repeated OS mmap/munmap, page-fault storms, and TLB shootdowns across
+   worker cores on iterative workloads while staying bounded by PARAKEET_CPU_POOL_MB. */
+#define PARAKEET_POOL_MAX_SLOTS 64
+#define PARAKEET_POOL_MIN_BYTES 65536
+#define PARAKEET_POOL_MAX_ITEM  ((size_t)128 * 1024 * 1024)
+#define PARAKEET_POOL_DEFAULT_CAP ((size_t)512 * 1024 * 1024)
+static volatile int32_t parakeet_pool_lock_v = 0;
+static void* parakeet_pool_ptrs[PARAKEET_POOL_MAX_SLOTS];
+static size_t parakeet_pool_sizes[PARAKEET_POOL_MAX_SLOTS];
+static int parakeet_pool_count = 0;
+static size_t parakeet_pool_bytes = 0;
+static int parakeet_pool_cap_init = 0;
+static size_t parakeet_pool_cap = PARAKEET_POOL_DEFAULT_CAP;
+static uint64_t parakeet_pool_hits = 0;
+
+PARAKEET_INLINE void parakeet_pool_acquire(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  while (_InterlockedExchange((volatile long*)&parakeet_pool_lock_v, 1) != 0) {}
+#else
+  while (__atomic_exchange_n(&parakeet_pool_lock_v, 1, __ATOMIC_ACQUIRE) != 0) {}
+#endif
+}
+
+PARAKEET_INLINE void parakeet_pool_release(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  _InterlockedExchange((volatile long*)&parakeet_pool_lock_v, 0);
+#else
+  __atomic_store_n(&parakeet_pool_lock_v, 0, __ATOMIC_RELEASE);
+#endif
+}
+
+static size_t parakeet_pool_read_cap_locked(void) {
+  if (!parakeet_pool_cap_init) {
+    parakeet_pool_cap_init = 1;
+#if defined(_MSC_VER)
+    char* env_buf = NULL;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "PARAKEET_CPU_POOL_MB") == 0 && env_buf) {
+      char* endp = NULL;
+      unsigned long long mb = strtoull(env_buf, &endp, 10);
+      if (endp != env_buf) parakeet_pool_cap = (size_t)mb * 1024 * 1024;
+      free(env_buf);
+    }
+#else
+    const char* env_v = getenv("PARAKEET_CPU_POOL_MB");
+    if (env_v && env_v[0] != '\0') {
+      char* endp = NULL;
+      unsigned long long mb = strtoull(env_v, &endp, 10);
+      if (endp != env_v) parakeet_pool_cap = (size_t)mb * 1024 * 1024;
+    }
+#endif
+  }
+  return parakeet_pool_cap;
+}
+
+PARAKEET_EXPORT void parakeet_cpu_pool_clear(void) {
+  void* to_free[PARAKEET_POOL_MAX_SLOTS];
+  int n = 0;
+  parakeet_pool_acquire();
+  n = parakeet_pool_count;
+  for (int i = 0; i < n; ++i) to_free[i] = parakeet_pool_ptrs[i];
+  parakeet_pool_count = 0;
+  parakeet_pool_bytes = 0;
+  parakeet_pool_release();
+  for (int i = 0; i < n; ++i) parakeet_aligned_free(to_free[i]);
+}
+
+PARAKEET_EXPORT void parakeet_cpu_pool_stats(int64_t* out3) {
+  parakeet_pool_acquire();
+  out3[0] = (int64_t)parakeet_pool_count;
+  out3[1] = (int64_t)parakeet_pool_bytes;
+  out3[2] = (int64_t)parakeet_pool_hits;
+  parakeet_pool_release();
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void parakeet_cpu_pool_fini(void) {
+  parakeet_cpu_pool_clear();
+}
+#endif
+
+static void* parakeet_cpu_pool_alloc(size_t align, size_t size) {
+  if (align == PARAKEET_PAGE && size >= PARAKEET_POOL_MIN_BYTES && size <= PARAKEET_POOL_MAX_ITEM) {
+    void* hit = NULL;
+    parakeet_pool_acquire();
+    for (int i = parakeet_pool_count - 1; i >= 0; --i) {
+      if (parakeet_pool_sizes[i] == size) {
+        hit = parakeet_pool_ptrs[i];
+        int last = --parakeet_pool_count;
+        if (i != last) {
+          parakeet_pool_ptrs[i] = parakeet_pool_ptrs[last];
+          parakeet_pool_sizes[i] = parakeet_pool_sizes[last];
+        }
+        parakeet_pool_bytes -= size;
+        parakeet_pool_hits++;
+        break;
+      }
+    }
+    parakeet_pool_release();
+    if (hit) return hit;
+  }
+  void* p = parakeet_aligned_alloc(align, size);
+  if (!p) {
+    parakeet_cpu_pool_clear();
+    p = parakeet_aligned_alloc(align, size);
+  }
+  return p;
+}
+
+static void parakeet_cpu_pool_free(void* p, size_t size) {
+  if (!p) return;
+  if (size < PARAKEET_POOL_MIN_BYTES || size > PARAKEET_POOL_MAX_ITEM || (size & (PARAKEET_PAGE - 1)) != 0) {
+    parakeet_aligned_free(p);
+    return;
+  }
+  void* evicted[PARAKEET_POOL_MAX_SLOTS];
+  int n_evict = 0;
+  int stored = 0;
+  parakeet_pool_acquire();
+  size_t cap = parakeet_pool_read_cap_locked();
+  if (cap >= size) {
+    while (parakeet_pool_count >= PARAKEET_POOL_MAX_SLOTS || parakeet_pool_bytes + size > cap) {
+      if (parakeet_pool_count == 0) break;
+      evicted[n_evict++] = parakeet_pool_ptrs[0];
+      parakeet_pool_bytes -= parakeet_pool_sizes[0];
+      parakeet_pool_count--;
+      for (int i = 0; i < parakeet_pool_count; ++i) {
+        parakeet_pool_ptrs[i] = parakeet_pool_ptrs[i + 1];
+        parakeet_pool_sizes[i] = parakeet_pool_sizes[i + 1];
+      }
+    }
+    if (parakeet_pool_count < PARAKEET_POOL_MAX_SLOTS && parakeet_pool_bytes + size <= cap) {
+      parakeet_pool_ptrs[parakeet_pool_count] = p;
+      parakeet_pool_sizes[parakeet_pool_count] = size;
+      parakeet_pool_count++;
+      parakeet_pool_bytes += size;
+      stored = 1;
+    }
+  }
+  parakeet_pool_release();
+  for (int i = 0; i < n_evict; ++i) parakeet_aligned_free(evicted[i]);
+  if (!stored) parakeet_aligned_free(p);
+}
+
 PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
   if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
@@ -597,7 +743,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, 
   if (size >= PARAKEET_PAGE) { align = PARAKEET_PAGE; size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
   else { size = (size + 63) / 64 * 64; }
   parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
-  void* data = b ? parakeet_aligned_alloc(align, size) : NULL;
+  void* data = b ? parakeet_cpu_pool_alloc(align, size) : NULL;
   if (!b || !data) {
     free(b);
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
@@ -670,7 +816,7 @@ PARAKEET_INLINE void parakeet_incref(parakeet_buf* b) {
 
 PARAKEET_OUTLINE void parakeet_drop(parakeet_buf* b) {
   if (b && parakeet_atomic_add(&b->refcount, -1) == 0 && !(b->flags & PARAKEET_EXTERNAL)) {
-    if (!(b->flags & PARAKEET_DEV_ONLY)) parakeet_aligned_free(b->data);
+    if (!(b->flags & PARAKEET_DEV_ONLY)) parakeet_cpu_pool_free(b->data, (size_t)(b->nbytes > 0 ? b->nbytes : 0));
     if (!(b->flags & PARAKEET_STACK_HDR)) free(b);
   }
 }
@@ -689,7 +835,7 @@ PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
   if (!b || !(b->flags & PARAKEET_DEV_ONLY)) return 1;
   size_t size = (size_t)(b->nbytes > 0 ? b->nbytes : 1);
   size_t align = size >= PARAKEET_PAGE ? PARAKEET_PAGE : 64;
-  void* data = parakeet_aligned_alloc(align, size);
+  void* data = parakeet_cpu_pool_alloc(align, size);
   if (!data) {
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, b->nbytes, 1, 0, 0);
     return 0;
