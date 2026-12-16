@@ -493,6 +493,10 @@ class Elaborator(ArrayMixin):
     self.reach: dict[int, set | None] = {}  # buffer of a merged array -> the allocations it may be
     self.lib_calls: list[tuple[str, int]] = []  # library functions being elaborated (name, frame depth)
     self._force_list_node: ast.AST | None = None  # ast.List bound to a mutated local list name
+    self._pending_gather_checks: list = []
+    self._loop_entry_stack: list = []
+    self._nonzero_upper: dict[int, Expr] = {}
+    self._perm_upper: dict[int, Expr] = {}
     self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
@@ -592,7 +596,9 @@ class Elaborator(ArrayMixin):
     self.not_one.update(saved[2])
 
   @contextlib.contextmanager
-  def in_block(self, blk: list, scope: Scope | None = None, loop: bool = False, par: bool = False):
+  def in_block(
+    self, blk: list, scope: Scope | None = None, loop: bool = False, par: bool = False, full_axes: tuple = ()
+  ):
     saved_block, saved_scope = self.block, self.scope
     fact_mark = self._push_fact_scope()
     self.block = blk
@@ -600,9 +606,20 @@ class Elaborator(ArrayMixin):
       self.scope = scope
     self.loop_depth += loop
     self.par_depth += par
+    if loop:
+      self._loop_entry_stack.append(full_axes if full_axes else None)
     try:
       yield
+    except BaseException:
+      if self._pending_gather_checks:
+        self._pending_gather_checks = [rec for rec in self._pending_gather_checks if rec.block is not blk]
+      raise
+    else:
+      if self.journal is None:
+        self._flush_gather_checks_in_block(blk)
     finally:
+      if loop:
+        self._loop_entry_stack.pop()
       self.loop_depth -= loop
       self.par_depth -= par
       self.block, self.scope = saved_block, saved_scope
@@ -616,6 +633,8 @@ class Elaborator(ArrayMixin):
     stores_len = len(self.stores)
     journal, self.journal = self.journal, []
     write_journal, self._write_journal = self._write_journal, []
+    pending_checks = list(self._pending_gather_checks)
+    loop_entries = list(self._loop_entry_stack)
     writes = self.writes_unknown
     n_frames = len(self.frames)
     ssa_snap = self.ssa_emitter.snapshot()
@@ -629,6 +648,8 @@ class Elaborator(ArrayMixin):
       for p in self._write_journal:
         p.writes = False
       self._write_journal = write_journal
+      self._pending_gather_checks = pending_checks
+      self._loop_entry_stack = loop_entries
       del self.scope.owned[owned_len:]
       del self.stores[stores_len:]
       del self.frames[n_frames:]
@@ -1247,7 +1268,9 @@ class Elaborator(ArrayMixin):
     self._deferred_keys: set[int] = set()
     try:
       result = self.call_user(root, [], {}, None, env=dict(zip(self.arg_keys[0], arg_values)))
+      self._check_returned_delayed_views(result)
       spec = self.export(result)
+      self._flush_gather_checks_in_block(self.body_block)
     except CompileError as e:
       if self._deferred_restart is not None:
         raise Restart(self._deferred_restart) from None
@@ -1272,6 +1295,37 @@ class Elaborator(ArrayMixin):
       ssa_function=ssa_fn,
       ssa_bailout_reason=ssa_bailout,
     )
+
+  def _check_returned_delayed_views(self, v) -> None:
+    """If multiple returned arrays share an unmaterialized delayed view root
+    (e.g. ``return base, base[1:]``), materialize the root so the returned
+    NumPy arrays share memory as expected."""
+    seen: dict[int, ArrayVal] = {}
+
+    def walk(x):
+      if isinstance(x, ArrayVal):
+        if x.buf is None:
+          root_d = self._delayed_view_root(x)
+          rid = id(root_d)
+          if rid in seen:
+            if root_d.origin is not None:
+              self._conflict_delayed_view_root(root_d, "returned array and view must share memory")
+          else:
+            seen[rid] = root_d
+        return
+      if isinstance(x, ListVal):
+        for item in x.items:
+          walk(item)
+        return
+      if record := record_type(x):
+        for item in record.values(x):
+          walk(item)
+        return
+      if isinstance(x, tuple):
+        for item in x:
+          walk(item)
+
+    walk(v)
 
   def export(self, v) -> tuple:
     """Turn the function's result into IR results plus a decoding spec."""
@@ -1304,7 +1358,7 @@ class Elaborator(ArrayMixin):
       c = self.as_concrete(v)
       self.emit(Incref(c.buf))
       self.results.append(ArrayResult(c.buf, c.offset, c.shape, c.strides, c.elt))
-      return ("a", c.elt, c.rank)
+      return ("a", c.elt, c.rank, True) if v.readonly else ("a", c.elt, c.rank)
     if record := record_type(v):
       return ("rec", record, self.export(record.values(v)))
     if isinstance(v, tuple):
@@ -1967,8 +2021,7 @@ class Elaborator(ArrayMixin):
         from ..lib import complex_lib
 
         re_v, im_v = complex_lib.to_parts(self, v, obj.elt)
-        self.setitem(obj.re, index, re_v)
-        self.setitem(obj.im, index, im_v)
+        self.setitem_complex(obj.re, obj.im, index, re_v, im_v)
       elif isinstance(obj, ListVal):
         self.list_setitem(obj, index, v, target)
       elif isinstance(obj, VecVal):
@@ -2136,10 +2189,33 @@ class Elaborator(ArrayMixin):
       rhs = self.eval(node.value)
       if isinstance(cur, ArrayVal):
         # NumPy semantics: arrays are updated in place
+        if cur.readonly:
+          raise self.error(StaticValueError, "assignment destination is read-only")
         new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
-        if not isinstance(new, ArrayVal) or new.rank != cur.rank:
+        if isinstance(new, Expr):
+          if cur.rank != 0:
+            raise self.error(
+              StaticValueError,
+              f"non-broadcastable output operand of rank {cur.rank} cannot receive a scalar result",
+            )
+          new_elt = new.type.strong
+          if not np.can_cast(new_elt.dtype, cur.elt.dtype, "same_kind"):
+            raise self.error(
+              TypeInferenceError,
+              f"cannot cast the result of '{_SYMBOL.get(op, '@')}=' from {new_elt.name} to {cur.elt.name} in place",
+              hint=f"write `{target.id} = {target.id} {_SYMBOL.get(op, '@')} ...` to create a new array",
+            )
+          self.force_inplace(cur)
+          self.store_array(cur, new)
+          return False
+        if not isinstance(new, ArrayVal):
           self.bind(target.id, new)
           return False
+        if new.rank > cur.rank:
+          raise self.error(
+            StaticValueError,
+            f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+          )
         if not np.can_cast(new.elt.dtype, cur.elt.dtype, "same_kind"):
           raise self.error(
             TypeInferenceError,
@@ -2151,15 +2227,21 @@ class Elaborator(ArrayMixin):
       elif isinstance(cur, ComplexArray):
         from ..lib import complex_lib
 
+        if cur.re.readonly or cur.im.readonly:
+          raise self.error(StaticValueError, "assignment destination is read-only")
         new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
-        if not isinstance(new, ComplexArray) or new.rank != cur.rank:
+        if isinstance(new, ComplexArray) and new.rank > cur.rank:
+          raise self.error(
+            StaticValueError,
+            f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+          )
+        if not isinstance(new, ComplexArray) and cur.rank != 0:
           self.bind(target.id, new)
           return False
         re_n, im_n = complex_lib.to_parts(self, new, cur.elt)
         self.force_inplace(cur.re)
         self.force_inplace(cur.im)
-        self.store_array(cur.re, re_n)
-        self.store_array(cur.im, im_n)
+        self.store_complex_array(cur.re, cur.im, re_n, im_n)
       else:
         self.bind(target.id, self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs))
     elif isinstance(target, ast.Subscript):
@@ -2182,16 +2264,34 @@ class Elaborator(ArrayMixin):
         rhs = self.eval(node.value)
         new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
         re_n, im_n = complex_lib.to_parts(self, new, obj.elt)
-        self.setitem(obj.re, index, re_n)
-        self.setitem(obj.im, index, im_n)
+        self.setitem_complex(obj.re, obj.im, index, re_n, im_n)
         return False
       if not isinstance(obj, ArrayVal):
         raise self.error(TypeInferenceError, f"{describe(obj)} does not support item assignment", target)
+      if obj.readonly:
+        raise self.error(StaticValueError, "assignment destination is read-only")
       index = self.bindable(self.eval_index(target.slice), "idx")
       self.force_inplace(obj)
       cur = self.getitem(obj, index)
       rhs = self.eval(node.value)
       new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
+      if isinstance(cur, ArrayVal):
+        if isinstance(new, ArrayVal):
+          if new.rank > cur.rank:
+            raise self.error(
+              StaticValueError,
+              f"non-broadcastable output operand of rank {cur.rank} doesn't match the broadcast result of rank {new.rank}",
+            )
+          new_elt = new.elt
+        elif isinstance(new, Expr):
+          new_elt = new.type.strong
+        else:
+          new_elt = None
+        if new_elt is not None and not np.can_cast(new_elt.dtype, obj.elt.dtype, "same_kind"):
+          raise self.error(
+            TypeInferenceError,
+            f"cannot cast the result of '{_SYMBOL.get(op, '@')}=' from {new_elt.name} to {obj.elt.name} in place",
+          )
       self.setitem(obj, index, new)
     elif isinstance(target, ast.Attribute):
       cur = self.eval(target)
@@ -2220,13 +2320,38 @@ class Elaborator(ArrayMixin):
 
   def exec_Assert(self, node: ast.Assert) -> bool:
     cond = self.truth(self.eval(node.test), node.test)
-    msg = ""
-    if node.msg is not None:
-      m = self.eval(node.msg)
-      msg = m if isinstance(m, str) else "assertion failed"
     if isinstance(cond, Const) and cond.value:
       return False
-    self.check(cond, "AssertionError", _escape(msg))
+    if node.msg is None:
+      self.check(cond, "AssertionError", "")
+      return False
+    if isinstance(node.msg, ast.Constant) and isinstance(node.msg.value, str):
+      self.check(cond, "AssertionError", _escape(node.msg.value))
+      return False
+    if isinstance(cond, Const) and not cond.value:
+      m = self.eval(node.msg)
+      msg = m if isinstance(m, str) else "assertion failed"
+      self.check(cond, "AssertionError", _escape(msg))
+      return False
+    # Runtime condition with non-literal message expression: only evaluate the
+    # message (and any side effects or bounds checks inside it) when the
+    # assertion actually fails.
+    fail_blk: list = []
+    fail_scope = self.new_scope("if")
+    saved_envs = [dict(f.env) for f in self.frames]
+    saved_if = len(self.if_stack)
+    self.if_stack.append((self.frame, node))
+    try:
+      with self.in_block(fail_blk, fail_scope):
+        m = self.eval(node.msg)
+        msg = m if isinstance(m, str) else "assertion failed"
+        self.check(Const(False, Bool), "AssertionError", _escape(msg))
+        self.emit(ReleaseScope(fail_scope))
+    finally:
+      del self.if_stack[saved_if:]
+      for f, env in zip(self.frames, saved_envs):
+        f.env = env
+    self.emit(If(ops.lnot(cond), fail_blk, []))
     return False
 
   def exec_Raise(self, node: ast.Raise) -> bool:
@@ -3352,6 +3477,7 @@ class Elaborator(ArrayMixin):
 
   def exec_Break(self, node) -> bool:
     ctx = self._innermost_loop(node)
+    self._flush_gather_checks_on_exit(min_loop_stack_depth=len(self._loop_entry_stack))
     if ctx.exhausted is not None:
       self.emit(Assign(ctx.exhausted, ops.FALSE))
     self.sync(ctx)
@@ -3361,6 +3487,7 @@ class Elaborator(ArrayMixin):
 
   def exec_Continue(self, node) -> bool:
     ctx = self._innermost_loop(node)
+    self._flush_gather_checks_on_exit(min_loop_stack_depth=len(self._loop_entry_stack))
     self.sync(ctx)
     self.emit(ReleaseScope(ctx.scope))
     self.emit(Continue())
@@ -3405,6 +3532,7 @@ class Elaborator(ArrayMixin):
         self.restart("return type")
     if ret.vtype[0] in ("s", "a", "t", "sl", "rec"):
       self.assign_target(ret.target, v)
+    self._flush_gather_checks_on_exit(min_loop_stack_depth=0)
     if fr.loops:
       if ret.flag is None:
         ret.flag = Var("returned", Bool)
@@ -3509,6 +3637,8 @@ class Elaborator(ArrayMixin):
   def unpack_star(self, v, node) -> list:
     if isinstance(v, tuple):
       return list(v)
+    if isinstance(v, ListVal):
+      return list(v.items)
     if isinstance(v, ArrayVal) and v.rank >= 1 and isinstance(v.shape[0], Const):
       return [self.getitem(v, Const(k, I)) for k in range(v.shape[0].value)]
     raise self.error(
@@ -4652,7 +4782,9 @@ class Elaborator(ArrayMixin):
     what = f"operand of '{symbol}'" if symbol else "operand"
     raise self.error(TypeInferenceError, f"unsupported {what}: {describe(v)}")
 
-  def apply_ufunc(self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = ""):
+  def apply_ufunc(
+    self, uf: prims.UFunc, args: list, python: bool = False, symbol: str = "", dtype: ScalarType | None = None
+  ):
     if uf.nin == 1 and (method := self._record_dunder(args[0], "__parakeet_unary__")) is not None:
       return self.call_user(PyFunc(method, {}), [args[0], uf], {}, None)
     if any(isinstance(a, (ComplexArray, ComplexScalar)) for a in args):
@@ -4683,16 +4815,36 @@ class Elaborator(ArrayMixin):
       vals = [self.tmp(self.elem(v, ()), "x") if isinstance(v, ArrayVal) else v for v in vals]
     types = tuple(v.elt if isinstance(v, ArrayVal) else v.type for v in vals)
     all_weak = all(t.weak for t in types)
-    if python and all_weak and uf.kind == "pow" and types[0].kind != "f" and types[1].kind != "f":
-      if isinstance(vals[1], Const) and vals[1].value < 0:
+    if dtype is None and python and all_weak and uf.kind == "pow" and types[0].kind != "f" and types[1].kind != "f":
+      if isinstance(vals[1], Const):
+        if vals[1].value < 0:
+          types = (WeakFloat, WeakFloat)
+      elif not self.is_nonneg(vals[1]):
+        # Runtime Python int exponent whose sign is unknown at compile time:
+        # Python evaluates `2 ** -1` as `0.5` (float), so use float64 power
+        # rather than returning 0 from integer pow.
         types = (WeakFloat, WeakFloat)
     try:
       ins, out = prims.resolve(uf, types, python)
+      if dtype is not None and out.strong != dtype:
+        ins, out = prims.resolve(uf, (dtype,) * len(types), False)
+        for idx_i, (orig_t, target_t) in enumerate(zip(types, ins)):
+          if not np.can_cast(orig_t.strong.dtype, target_t.strong.dtype, "same_kind"):
+            raise TypeError(
+              f"Cannot cast ufunc '{uf.name}' input {idx_i} from dtype('{orig_t.strong.name}') "
+              f"to dtype('{target_t.strong.name}') with casting rule 'same_kind'"
+            )
     except TypeError as e:
       shown = ", ".join(describe(v) for v in vals)
       raise self.error(
         TypeInferenceError, f"'{symbol or uf.name}' is not supported for operands ({shown}): {e}"
       ) from None
+    check_neg_int_pow = (
+      uf.kind == "pow"
+      and out.kind in "iu"
+      and ins[1].kind == "i"
+      and not (isinstance(vals[1], Expr) and self.is_nonneg(vals[1]))
+    )
     if python and all_weak and uf.kind in ("div", "intdiv") and not any(isinstance(v, ArrayVal) for v in vals):
       vals[1] = self.tmp(vals[1])
       self.check(
@@ -4700,10 +4852,24 @@ class Elaborator(ArrayMixin):
                 "float division by zero" if out.kind == "f" and uf.kind == "div" else "division by zero",
             )  # fmt: skip
     if not any(isinstance(v, ArrayVal) for v in vals):
-      return uf.emit(tuple(cast(v, t) for v, t in zip(vals, ins)), out)
+      casted = tuple(cast(v, t) for v, t in zip(vals, ins))
+      if check_neg_int_pow:
+        self.check(
+          cmp("ge", casted[1], Const(0, ins[1])),
+          "ValueError",
+          "Integers to negative integer powers are not allowed.",
+        )
+      return uf.emit(casted, out)
 
     def f(*xs):
-      return uf.emit(tuple(cast(x, t) for x, t in zip(xs, ins)), out)
+      casted = tuple(cast(x, t) for x, t in zip(xs, ins))
+      if check_neg_int_pow:
+        self.check(
+          cmp("ge", casted[1], Const(0, ins[1])),
+          "ValueError",
+          "Integers to negative integer powers are not allowed.",
+        )
+      return uf.emit(casted, out)
 
     return self.elementwise(vals, f, out.strong, cost=uf.cost)
 

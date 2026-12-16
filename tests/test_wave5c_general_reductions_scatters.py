@@ -1148,8 +1148,14 @@ def test_nanogpt_direct_ptx_coverage_preserved(monkeypatch):
     ptx_count = sum(
       1 for idx, p in enumerate(unique.values()) if emit_ptx_entry_body(p, entry_name=f"parakeet_n_{idx}") is not None
     )
+    non_ptx = len(unique) - ptx_count
     coverage = ptx_count / len(unique)
-    assert coverage >= 0.932, f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%}"
+    # Guard the absolute non-PTX kernel count (3 monoidal kernels: flash fwd/bwd + lse,
+    # plus 2 custom-tiled SMEM row-scatter kernels for wte/wpe embeddings)
+    # so eliminating redundant PTX copy/transpose kernels cannot spuriously fail a ratio check.
+    assert non_ptx <= 5 and coverage >= 0.85, (
+      f"nanoGPT Direct PTX coverage regressed: {ptx_count}/{len(unique)} = {coverage:.3%} ({non_ptx} non-PTX)"
+    )
   finally:
     _reset_cuda_backend()
 

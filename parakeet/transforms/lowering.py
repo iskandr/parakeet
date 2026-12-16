@@ -10,10 +10,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int64, ScalarType
+from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType
 from ..syntax import ir, ops
-from ..syntax.clone import Cloner, defined
-from ..syntax.ir import Alloc, Assign, Break, Const, Expr, ForRange, If, Load, ParLoop, RtCall, Scope, Store, Var, While
+from ..syntax.clone import Cloner, defined, subst_expr
+from ..syntax.ir import (
+  Alloc,
+  Assign,
+  Break,
+  Const,
+  Expr,
+  Fold,
+  ForRange,
+  If,
+  IndexReduce,
+  Load,
+  ParLoop,
+  RtCall,
+  Scope,
+  Store,
+  Var,
+  WarpRowReducePlan,
+  WarpRowStage,
+  While,
+)
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, idiv, imax, imin, imul, iprod, isub
 
 
@@ -508,6 +527,22 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
           hint(red_s, accs),
         )
 
+  def _fold_is_parallel_assoc(f: ir.Fold) -> bool:
+    if f.op is not None:
+      return True
+    from .algebraic_properties import is_associative_fold
+
+    ok, _ = is_associative_fold(f)
+    return ok
+
+  def _where_identity_const(f: ir.Fold) -> Const | None:
+    if f.carries or f.combine or f.op in ("min", "max"):
+      return None
+    return identity(f.op, f.a.type)
+
+  where_id_consts = [_where_identity_const(f) for f in folds] if (s.where is not None and seeded) else []
+  use_has_partials = s.where is not None and (not seeded or any(c is None for c in where_id_consts))
+
   def emit_parallel(dst_lp: Loops, heavy_flag: bool, check_empty: bool) -> None:
     nchunks = dst_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
@@ -524,6 +559,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         lp.owner.owned.append(pbuf)
         pbufs.append(pbuf)
       p_partials.append(pbufs)
+    has_partials: Var | None = None
+    if use_has_partials:
+      has_partials = Var("has_partials", BufType(Bool))
+      dst_lp.emit(Alloc(has_partials, nchunks))
+      lp.owner.owned.append(has_partials)
 
     def chunk_body(inner: Loops, chunk, start, stop):
       local = [Var("acc", f.a.type) for f in folds]
@@ -531,17 +571,37 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       if s.where is None:
         first(inner, s, inner.unravel(start, shape), local, p_local)
         inner.chunk(shape, s.index, iadd(start, 1), stop, steps(inner, local, p_local), s.scope, hint(s, local))
-      else:  # the first element may not count: start from the identity instead
-        for f, acc in zip(folds, local):
-          id_c = identity(f.op, f.a.type)
-          if id_c is None:
-            from .algebraic_properties import infer_fold_identity
-
-            id_proof = infer_fold_identity(f, s.body)
-            assert id_proof is not None
-            id_c = Const(id_proof.value, f.a.type)
+      elif not use_has_partials:  # seeded filtered fold with proven safe identity
+        for acc, id_c in zip(local, where_id_consts):
+          assert id_c is not None
           inner.emit(Assign(acc, id_c))
         inner.chunk(shape, s.index, start, stop, steps(inner, local, p_local), s.scope)
+      else:
+        # General filtered parallel chunk: tracks whether any element matched ``s.where``
+        # so arbitrary associative combiners (seeded or unseeded, scalar or multi-field,
+        # with or without an identity) preserve exact sequential semantics.
+        local_has = Var("has_val", Bool)
+        inner.emit(Assign(local_has, Const(False, Bool)))
+        for acc, pas in zip(local, p_local):
+          inner.emit(Assign(acc, Const(False if acc.type is Bool else 0, acc.type)))
+          for pa in pas:
+            inner.emit(Assign(pa, Const(False if pa.type is Bool else 0, pa.type)))
+        blk = list(body)
+        then_step: list = []
+        sub_step = inner.sub(then_step, s.scope)
+        for f, acc, pas, sc in zip(folds, local, p_local, scratch):
+          step(sub_step, f, acc, f.value, sc, pas, [cy.value for cy in f.carries])
+        else_seed: list = []
+        for f, acc, pas in zip(folds, local, p_local):
+          else_seed.append(Assign(acc, cast(f.value, acc.type)))
+          for cy, pa in zip(f.carries, pas):
+            else_seed.append(Assign(pa, cast(cy.value, pa.type)))
+        else_seed.append(Assign(local_has, Const(True, Bool)))
+        blk.append(If(local_has, then_step, else_seed))
+        wrapped = [*s.pre, If(s.where, blk, []), ir.ReleaseScope(s.scope)]
+        inner.chunk(shape, s.index, start, stop, wrapped, s.scope)
+        assert has_partials is not None
+        inner.emit(Store(has_partials, chunk, local_has))
       for f, buf, acc, pbufs, pas in zip(folds, partials, local, p_partials, p_local):
         inner.emit(Store(buf, chunk, cast(acc, f.a.type.strong)))
         for cy, pbuf, pa in zip(f.carries, pbufs, pas):
@@ -554,16 +614,55 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       sub = dst_lp.sub(blk)
       for f, buf, acc, pbufs, pas, sc in zip(folds, partials, accs, p_partials, p_accs, scratch):
         loaded = cast(Load(buf, c), acc.type)
-        if f.carries or f.combine or f.op == "structured":
+        if f.op is None or f.carries or f.combine or f.op == "structured":
           p_loaded = [cast(Load(pbuf, c), pa.type) for pbuf, pa in zip(pbufs, pas)]
           step(sub, f, acc, loaded, sc, pas, p_loaded)
         else:
           blk.append(Assign(acc, cast(ops.prim(f.op, (acc, loaded), acc.type), acc.type)))
       return blk
 
+    def assign_partials(c: Expr) -> list:
+      blk: list = []
+      for buf, acc, pbufs, pas in zip(partials, accs, p_partials, p_accs):
+        blk.append(Assign(acc, cast(Load(buf, c), acc.type)))
+        for pbuf, pa in zip(pbufs, pas):
+          blk.append(Assign(pa, cast(Load(pbuf, c), pa.type)))
+      return blk
+
     comb_lp = dst_lp.sub(final.body) if final is not None else dst_lp
     c = Var("c", I)
-    if seeded:
+    if use_has_partials:
+      assert has_partials is not None
+      if seeded:
+        for f, acc, pas in zip(folds, accs, p_accs):
+          comb_lp.emit(Assign(acc, cast(f.init, acc.type)))
+          for cy, pa in zip(f.carries, pas):
+            if cy.init is not None:
+              comb_lp.emit(Assign(pa, cast(cy.init, pa.type)))
+        comb_lp.emit(
+          ForRange(c, ZERO, nchunks, ONE, [If(Load(has_partials, c), combine_partials(c), [])], Scope("loop"))
+        )
+      else:
+        any_has = Var("has_val", Bool)
+        comb_lp.emit(Assign(any_has, Const(False, Bool)))
+        for acc, pas in zip(accs, p_accs):
+          comb_lp.emit(Assign(acc, Const(False if acc.type is Bool else 0, acc.type)))
+          for pa in pas:
+            comb_lp.emit(Assign(pa, Const(False if pa.type is Bool else 0, pa.type)))
+        merge_chunk = [
+          If(
+            any_has,
+            combine_partials(c),
+            [*assign_partials(c), Assign(any_has, Const(True, Bool))],
+          )
+        ]
+        comb_lp.emit(ForRange(c, ZERO, nchunks, ONE, [If(Load(has_partials, c), merge_chunk, [])], Scope("loop")))
+        if check_empty:
+          for f in folds:
+            if f.empty is not None:
+              comb_lp.emit(ir.Check(any_has, f.empty))
+              break
+    elif seeded:
       for f, acc, pas in zip(folds, accs, p_accs):
         comb_lp.emit(Assign(acc, cast(f.init, acc.type)))
         for cy, pa in zip(f.carries, pas):
@@ -583,15 +682,11 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
     for pbufs in p_partials:
       for pbuf in pbufs:
         (final.releases if final is not None else comb_lp.block).append(ir.Release(pbuf))
+    if has_partials is not None:
+      (final.releases if final is not None else comb_lp.block).append(ir.Release(has_partials))
 
   used_final = False
-  if (
-    _is_parallel(s)
-    and all(f.op is not None for f in folds)
-    and (
-      s.where is None or all(not f.carries and not f.combine and identity(f.op, f.a.type) is not None for f in folds)
-    )
-  ):
+  if _is_parallel(s) and all(_fold_is_parallel_assoc(f) for f in folds):
     heavy_flag = depth(body) > 0
     is_cpu = target is None or not target.is_gpu
     if is_cpu and final is None:
@@ -600,11 +695,12 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       if isinstance(guard, Const) and not guard.value:
         emit_serial(lp, s, body, scratch, check_empty=True)
       elif guard is not None:
-        if not seeded:
+        if not seeded and s.where is None:
           check_not_empty(lp)
+        branch_check_empty = s.where is not None
         par_blk: list = []
         seq_blk: list = []
-        emit_parallel(lp.sub(par_blk), heavy_flag, check_empty=False)
+        emit_parallel(lp.sub(par_blk), heavy_flag, check_empty=branch_check_empty)
         cl = Cloner(home=lp.owner)
         seq_idx = tuple(cl.var(v) for v in s.index)
         seq_pre = cl.block(s.pre)
@@ -615,7 +711,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         s_seq = ir.IndexReduce(
           s.shape, seq_idx, seq_body, seq_folds, seq_scope, lp.owner, False, s.loc, seq_pre, seq_where
         )
-        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=False)
+        emit_serial(lp.sub(seq_blk), s_seq, seq_body, [cl.scope(sc) for sc in scratch], check_empty=branch_check_empty)
         lp.emit(If(guard, par_blk, seq_blk))
       else:
         emit_parallel(lp, heavy_flag, check_empty=True)
@@ -1883,10 +1979,15 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   ``@gemm_acc`` tiles (``Q_tile @ K_tile.T`` and ``P_tile @ V_tile`` directly into ``O``)
   with Law 5 affine tile-interval mask pruning and paired triangular load balancing."""
   plan = s.monoidal_tile
-  if plan is None or plan.kind != "flash_monoid" or "_cpu_blas" not in plan.aux_exprs:
+  if (
+    plan is None
+    or plan.kind != "flash_monoid"
+    or ("_cpu_blas" not in plan.aux_exprs and "_cpu_tiled" not in plan.aux_exprs)
+  ):
     return False
   from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
 
+  want_blas = "_cpu_blas" in plan.aux_exprs
   decision = VendorLibRegistry.default().decide(
     "cpu",
     VendorCandidate(
@@ -1899,8 +2000,8 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       in_parallel_region=True,
     ),
   )
-  if not decision.use_vendor:
-    return False
+  use_blas = bool(want_blas and decision.use_vendor)
+  gemm_op = "gemm_acc" if use_blas else "micro_gemm_acc"
   from .analysis import IndexFacts, TileInterval, tile_predicate_guards
 
   aux = plan.aux_exprs
@@ -1930,10 +2031,11 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   assert plan.d_dim is not None
   d_dim = lp.tmp(plan.d_dim, "fd")
   b_dims = tuple(lp.tmp(d, f"fb{bi}") for bi, d in enumerate(plan.batch_shape))
-  bm_val = 128 if elt.name == "float32" else 64
-  bn_val = 256
-  bm_const = Const(bm_val, I)
-  bn_const = Const(bn_val, I)
+  has_buf_mask = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+  has_expr_mask = plan.mask_cond is not None and plan.mask_index_vars is not None
+  is_masked = (has_buf_mask or has_expr_mask) and plan.mask_fill is not None
+  bm_big = Const(128 if elt.name == "float32" else 64, I)
+  bn_big = Const(256, I)
   zero_c = Const(0.0, elt)
   one_c = Const(1.0, elt)
   neg_inf_c = Const(float("-inf"), elt)
@@ -1947,10 +2049,19 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
   work_blk: list = []
   wl = lp.sub(work_blk, owner)
+  # Use 64x64 tiles for short masked sequences (N <= 512, e.g. T=64..256) so triangular
+  # masks skip ~40% of tiles, and scale up to 128x256 for long sequences (N > 512, e.g. T=4096)
+  # so OpenBLAS/Accelerate GEMMs run at full throughput while still skipping ~47% of tiles.
+  if is_masked:
+    bm_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bm_big), "fbm_blk")
+    bn_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bn_big), "fbn_blk")
+  else:
+    bm_const = bm_big
+    bn_const = bn_big
   bm_v = wl.tmp(imin(bm_const, m_dim), "fbm")
   bn_v = wl.tmp(imin(bn_const, n_dim), "fbn")
   s_tile_sz = wl.tmp(imul(bm_v, bn_v), "fstile_n")
-  m_tiles = wl.tmp(idiv(iadd(m_dim, Const(bm_val - 1, I)), bm_const), "fmtiles")
+  m_tiles = wl.tmp(idiv(isub(iadd(m_dim, bm_const), ONE), bm_const), "fmtiles")
   b_total: Expr = ONE
   for bi, bd in enumerate(b_dims):
     b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
@@ -1960,7 +2071,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   # 0.0 * NaN / 0.0 * inf contributions if V has non-finite entries in that head.
   # Pre-check per-head V finiteness once (O(B*H*N*D) integer bitmask scan, <0.5ms)
   # and only enable Law 5 tile pruning on heads proven all-finite.
-  has_mask_prune = plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None
+  has_mask_prune = is_masked
   v_fin_scalar: Var | None = None
   v_fin_buf: Var | None = None
   if has_mask_prune:
@@ -2050,11 +2161,23 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     k_h_v = tl.tmp(k_h_off, "fk_hoff")
     v_h_v = tl.tmp(v_h_off, "fv_hoff")
     row_base_head = tl.tmp(imul(b_flat, m_dim), "fr_head")
+    has_o_layout = "o_out_rs" in aux
+    if has_o_layout:
+      o_h_off_e: Expr = aux.get("o_out_off", ZERO)
+      for bi, bv in enumerate(b_vars):
+        obs = aux.get(f"o_out_bs_{bi}", ZERO)
+        if not (isinstance(obs, Const) and obs.value == 0):
+          o_h_off_e = iadd(o_h_off_e, imul(bv, obs))
+      o_h_v = tl.tmp(o_h_off_e, "fo_hoff")
+      o_r_stride = aux["o_out_rs"]
+    else:
+      o_h_v = tl.tmp(imul(row_base_head, d_dim), "fo_hoff")
+      o_r_stride = d_dim
 
     i0 = tl.tmp(imul(p_tile, bm_const), "fi0")
     mi = tl.tmp(imin(bm_const, isub(m_dim, i0)), "fmi")
     q_tile_off = tl.tmp(iadd(q_h_v, i0 if q_ta else imul(i0, q_ld)), "fq_toff")
-    o_tile_off = tl.tmp(imul(iadd(row_base_head, i0), d_dim), "fo_toff")
+    o_tile_off = tl.tmp(iadd(o_h_v, imul(i0, o_r_stride)), "fo_toff")
     has_seen = Var("fseen", I)
     tl.emit(Assign(has_seen, ZERO))
     v_is_fin: Expr | None = None
@@ -2070,7 +2193,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
     tile_false_e: Expr | None = None
     tile_true_e: Expr | None = None
-    if plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None:
+    if has_expr_mask and fill_e is not None and plan.mask_index_vars is not None and plan.mask_cond is not None:
       i_m, j_m = plan.mask_index_vars
       b_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
       cond_b = Cloner(b_sub).expr(plan.mask_cond)
@@ -2083,16 +2206,59 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
         tile_false_e = af_e
       if not (isinstance(at_e, Const) and not at_e.value):
         tile_true_e = at_e
+    elif (
+      has_buf_mask
+      and fill_e is not None
+      and plan.mask_index_vars is not None
+      and plan.mask_buf is not None
+      and plan.mask_index is not None
+    ):
+      i_m, j_m = plan.mask_index_vars
+      m_any_t = Var("fm_any_t", I)
+      m_any_f = Var("fm_any_f", I)
+      mr = Var("fmr", I)
+      mc = Var("fmc", I)
+      m_sub_tile = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+      m_sub_tile[i_m.uid] = iadd(i0, mr)
+      m_sub_tile[j_m.uid] = iadd(j0, mc)
+      m_bit = Load(plan.mask_buf, Cloner(m_sub_tile).expr(plan.mask_index))
+      jl.emit(Assign(m_any_t, ZERO))
+      jl.emit(Assign(m_any_f, ZERO))
+      jl.emit(
+        ForRange(
+          mr,
+          ZERO,
+          mi,
+          ONE,
+          [
+            ForRange(
+              mc,
+              ZERO,
+              nj,
+              ONE,
+              [
+                Assign(m_any_t, ops.select(m_bit, ONE, m_any_t)),
+                Assign(m_any_f, ops.select(m_bit, m_any_f, ONE)),
+              ],
+              Scope("loop"),
+              simd=True,
+            )
+          ],
+          Scope("loop"),
+        )
+      )
+      tile_false_e = cmp("eq", m_any_t, ZERO)
+      tile_true_e = cmp("eq", m_any_f, ZERO)
 
     do_blk: list = []
     dl = jl.sub(do_blk, inner.owner)
     k_tile_off = dl.tmp(iadd(k_h_v, imul(j0, k_ld) if k_tb else j0), "fk_toff")
     v_tile_off = dl.tmp(iadd(v_h_v, j0 if v_tb else imul(j0, v_ld)), "fv_toff")
 
-    # 1. S_tile[mi, nj] = Q_tile[mi, K] @ K_tile[nj, K].T (single-threaded BLAS)
+    # 1. S_tile[mi, nj] = Q_tile[mi, K] @ K_tile[nj, K].T (BLAS or compiled micro-GEMM)
     dl.tmp(
       RtCall(
-        "gemm_acc",
+        gemm_op,
         (
           dbl,
           s_tile,
@@ -2146,12 +2312,16 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
     def _masked_score(jj_v: Var) -> Expr:
       sv = _scaled(Load(s_tile, iadd(row_off, jj_v)))
-      if plan.mask_cond is not None and fill_e is not None and plan.mask_index_vars is not None:
+      if is_masked and fill_e is not None and plan.mask_index_vars is not None:
         i_m, j_m = plan.mask_index_vars
         m_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
         m_sub[i_m.uid] = gi
         m_sub[j_m.uid] = iadd(j0, jj_v)
-        cond_e = Cloner(m_sub).expr(plan.mask_cond)
+        if plan.mask_buf is not None and plan.mask_index is not None:
+          cond_e: Expr = Load(plan.mask_buf, Cloner(m_sub).expr(plan.mask_index))
+        else:
+          assert plan.mask_cond is not None
+          cond_e = Cloner(m_sub).expr(plan.mask_cond)
         sv = ops.select(cond_e, sv, fill_e)
       return sv
 
@@ -2186,13 +2356,13 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     pass1_stmt = (
       If(tile_all_true_v, [unmasked_pass1], [masked_pass1])
       if tile_all_true_v is not None
-      else (unmasked_pass1 if plan.mask_cond is None else masked_pass1)
+      else (unmasked_pass1 if not is_masked else masked_pass1)
     )
 
     row_body: list = [
       Assign(gi, iadd(i0, ii)),
       Assign(row_off, imul(ii, nj)),
-      Assign(o_row, imul(iadd(row_base_head, gi), d_dim)),
+      Assign(o_row, iadd(o_h_v, imul(gi, o_r_stride))),
       Assign(tmax, neg_inf_c),
       pass1_stmt,
       If(
@@ -2298,12 +2468,12 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     #    (beta = 0 on first active tile, beta = 1 on subsequent tiles -> zero o_tmp buffer/copy!)
     dl.tmp(
       RtCall(
-        "gemm_acc",
+        gemm_op,
         (
           dbl,
           o_buf,
           o_tile_off,
-          d_dim,
+          o_r_stride,
           has_seen,
           s_tile,
           ZERO,
@@ -2380,7 +2550,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
               [
                 Store(m_loc, iiz, neg_inf_c),
                 Store(l_loc, iiz, zero_c),
-                Assign(oz_row, imul(iadd(row_base_head, iadd(i0, iiz)), d_dim)),
+                Assign(oz_row, iadd(o_h_v, imul(iadd(i0, iiz), o_r_stride))),
                 ForRange(
                   ddz,
                   ZERO,
@@ -2414,7 +2584,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       If(
         cmp("eq", lv, zero_c),
         [
-          Assign(fo_row, imul(r_flat, d_dim)),
+          Assign(fo_row, iadd(o_h_v, imul(iadd(i0, fi), o_r_stride))),
           Assign(inv_l, ops.prim("div", (one_c, lv), elt)),
           ForRange(
             fdd,
@@ -2441,9 +2611,548 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
     inner.emit(ForRange(t_idx, start, stop, ONE, t_blk, Scope("loop")))
 
-  wl.parallel(total_tiles, tile_chunk, loc=s.loc, heavy=True, single_thread_blas=True)
+  wl.parallel(total_tiles, tile_chunk, loc=s.loc, heavy=True, monoidal_tile=plan, single_thread_blas=use_blas)
   if v_fin_buf is not None:
     wl.emit(ir.Release(v_fin_buf))
+  cond: Expr = ops.land(cmp("gt", m_dim, ZERO), ops.land(cmp("gt", n_dim, ZERO), cmp("gt", d_dim, ZERO)))
+  for bd in b_dims:
+    cond = ops.land(cond, cmp("gt", bd, ZERO))
+  lp.emit(If(cond, work_blk, []))
+  return True
+
+
+def _lower_cpu_tiled_flash_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
+  """Lower a CPU ``flash_monoid_bwd`` :class:`~parakeet.syntax.ir.IndexTile` into a single
+  outer ``ParLoop`` over ``batch`` running L1-resident ``(BM=64, BN=64)`` tiled contractions
+  (via ``@gemm_acc`` when BLAS is enabled or compiled ``@micro_gemm_acc`` when ``blas=False``)
+  with 2D mask-tile pruning and zero atomics."""
+  plan = s.monoidal_tile
+  if plan is None or plan.kind != "flash_monoid_bwd" or "_cpu_tiled" not in plan.aux_exprs:
+    return False
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+  from .analysis import IndexFacts, TileInterval, tile_predicate_guards
+
+  aux = plan.aux_exprs
+  want_blas = "_cpu_blas" in aux
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=VendorOpKind.BATCHED_GEMM if plan.batch_shape else VendorOpKind.GEMM,
+      dtype=plan.elt.name,
+      m=_vendor_const_int(plan.m_dim),
+      n=_vendor_const_int(plan.n_dim),
+      k=_vendor_const_int(plan.k_dim),
+      batch=_vendor_const_batch(plan.batch_shape),
+      in_parallel_region=True,
+    ),
+  )
+  use_blas = bool(want_blas and decision.use_vendor)
+  gemm_op = "gemm_acc" if use_blas else "micro_gemm_acc"
+
+  elt = plan.elt
+  dbl = Const(1 if elt.name == "float64" else 0, I)
+  nbatch = len(plan.batch_shape)
+  m_dim = lp.tmp(plan.m_dim, "fbm_d")
+  n_dim = lp.tmp(plan.n_dim, "fbn_d")
+  k_dim = lp.tmp(plan.k_dim, "fbk_d")
+  assert plan.d_dim is not None
+  d_dim = lp.tmp(plan.d_dim, "fbd_d")
+  b_dims = tuple(lp.tmp(d, f"fbb{bi}") for bi, d in enumerate(plan.batch_shape))
+
+  q_buf, q_off, q_ld, q_t = aux["_q_buf"], aux["_q_off"], aux["_q_ld"], int(aux["_q_t"].value)  # type: ignore[union-attr]
+  k_buf, k_off, k_ld, k_t = aux["_k_buf"], aux["_k_off"], aux["_k_ld"], int(aux["_k_t"].value)  # type: ignore[union-attr]
+  v_buf, v_off, v_ld, v_t = aux["_v_buf"], aux["_v_off"], aux["_v_ld"], int(aux["_v_t"].value)  # type: ignore[union-attr]
+  do_buf, do_off, do_ld, do_t = aux["_do_buf"], aux["_do_off"], aux["_do_ld"], int(aux["_do_t"].value)  # type: ignore[union-attr]
+  q_bs = tuple(aux[f"_q_bs_{bi}"] for bi in range(nbatch))
+  k_bs = tuple(aux[f"_k_bs_{bi}"] for bi in range(nbatch))
+  v_bs = tuple(aux[f"_v_bs_{bi}"] for bi in range(nbatch))
+  do_bs = tuple(aux[f"_do_bs_{bi}"] for bi in range(nbatch))
+
+  m_buf = aux["m_buf"]
+  l_buf = aux["l_buf"]
+  d_buf = aux["d_buf"]
+  dq_buf = plan.out_bufs.get("dq")
+  dk_buf = plan.out_bufs.get("dk")
+  dv_buf = plan.out_bufs.get("dv")
+
+  def _out_desc(kind: str, rows_d: Expr, cols_d: Expr) -> tuple[Expr, tuple[Expr, ...], Expr, int]:
+    if f"{kind}_out_rs" in aux:
+      off_e = aux[f"{kind}_out_off"]
+      bs_t = tuple(aux[f"{kind}_out_bs_{bi}"] for bi in range(nbatch))
+      rs_e = aux[f"{kind}_out_rs"]
+      acc_v = int(aux[f"{kind}_out_accum"].value)  # type: ignore[union-attr]
+      return off_e, bs_t, rs_e, acc_v
+    # Default contiguous 4D/3D layout (*batch, rows_d, cols_d)
+    b_strides: list[Expr] = []
+    stride_acc: Expr = imul(rows_d, cols_d)
+    for bi in range(nbatch - 1, -1, -1):
+      b_strides.append(stride_acc)
+      if bi > 0:
+        stride_acc = imul(stride_acc, b_dims[bi])
+    b_strides.reverse()
+    return ZERO, tuple(b_strides), cols_d, 0
+
+  dq_desc = _out_desc("dq", m_dim, k_dim) if dq_buf is not None else None
+  dk_desc = _out_desc("dk", n_dim, k_dim) if dk_buf is not None else None
+  dv_desc = _out_desc("dv", n_dim, d_dim) if dv_buf is not None else None
+
+  bm_val = 64
+  bn_val = 64
+  bm_const = Const(bm_val, I)
+  bn_const = Const(bn_val, I)
+  zero_c = Const(0.0, elt)
+  scale_e = None if plan.score_scale is None else ops.cast(plan.score_scale, elt)
+  fill_e = None if plan.mask_fill is None else ops.cast(plan.mask_fill, elt)
+  has_buf_mask = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+  has_expr_mask = plan.mask_cond is not None and plan.mask_index_vars is not None
+  is_masked = (has_buf_mask or has_expr_mask) and fill_e is not None
+  is_neg_inf_fill = isinstance(plan.mask_fill, Const) and float(plan.mask_fill.value) == float("-inf")
+  skip_eps = Const(105.0 if elt.name == "float32" else 750.0, elt)
+
+  work_blk: list = []
+  wl = lp.sub(work_blk, owner)
+  bm_v = wl.tmp(imin(bm_const, m_dim), "fbbm")
+  bn_v = wl.tmp(imin(bn_const, n_dim), "fbbn")
+  tile_sz = wl.tmp(imul(bm_v, bn_v), "fbtile_n")
+  b_total: Expr = ONE
+  for bi, bd in enumerate(b_dims):
+    b_total = wl.tmp(imul(b_total, bd), f"fbbtot{bi}")
+
+  def _head_off(base_off: Expr, b_vars: tuple[Var, ...], b_strides: tuple[Expr, ...]) -> Expr:
+    off = base_off
+    for bv, bs in zip(b_vars, b_strides):
+      if not (isinstance(bs, Const) and bs.value == 0):
+        off = iadd(off, imul(bv, bs))
+    return off
+
+  def head_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    p_tile = Var("fbp_tile", ir.BufType(elt))
+    ds_tile = Var("fbds_tile", ir.BufType(elt))
+    inner.emit(Alloc(p_tile, tile_sz, zero=False))
+    inner.emit(Alloc(ds_tile, tile_sz, zero=False))
+    inner.owner.owned.extend((p_tile, ds_tile))
+
+    b_flat = Var("fbbflat", I)
+    h_blk: list = []
+    hl = inner.sub(h_blk, inner.owner)
+    b_vars = tuple(Var(f"fbbv{bi}", I) for bi in range(nbatch))
+    if nbatch > 0:
+      rem_e: Expr = b_flat
+      for bi in range(nbatch - 1, -1, -1):
+        if bi == 0:
+          hl.emit(Assign(b_vars[bi], rem_e))
+        else:
+          qv = hl.tmp(idiv(rem_e, b_dims[bi]), f"fbbq{bi}")
+          hl.emit(Assign(b_vars[bi], isub(rem_e, imul(qv, b_dims[bi]))))
+          rem_e = qv
+
+    q_h = hl.tmp(_head_off(q_off, b_vars, q_bs), "fbq_h")
+    k_h = hl.tmp(_head_off(k_off, b_vars, k_bs), "fbk_h")
+    v_h = hl.tmp(_head_off(v_off, b_vars, v_bs), "fbv_h")
+    do_h = hl.tmp(_head_off(do_off, b_vars, do_bs), "fbdo_h")
+    dq_h = hl.tmp(_head_off(dq_desc[0], b_vars, dq_desc[1]), "fbdq_h") if dq_desc is not None else ZERO
+    dk_h = hl.tmp(_head_off(dk_desc[0], b_vars, dk_desc[1]), "fbdk_h") if dk_desc is not None else ZERO
+    dv_h = hl.tmp(_head_off(dv_desc[0], b_vars, dv_desc[1]), "fbdv_h") if dv_desc is not None else ZERO
+    row_base_head = hl.tmp(imul(b_flat, m_dim), "fbr_head")
+
+    # Zero non-accumulating outputs for this head before tiling
+    for buf_v, desc, rows_d, cols_d, h_off, tag in (
+      (dq_buf, dq_desc, m_dim, k_dim, dq_h, "dq"),
+      (dk_buf, dk_desc, n_dim, k_dim, dk_h, "dk"),
+      (dv_buf, dv_desc, n_dim, d_dim, dv_h, "dv"),
+    ):
+      if buf_v is not None and desc is not None and desc[3] == 0:
+        zr = Var(f"fbzr_{tag}", I)
+        zc = Var(f"fbzc_{tag}", I)
+        zrb = Var(f"fbzrb_{tag}", I)
+        hl.emit(
+          ForRange(
+            zr,
+            ZERO,
+            rows_d,
+            ONE,
+            [
+              Assign(zrb, iadd(h_off, imul(zr, desc[2]))),
+              ForRange(zc, ZERO, cols_d, ONE, [Store(buf_v, iadd(zrb, zc), zero_c)], Scope("loop"), simd=True),
+            ],
+            Scope("loop"),
+          )
+        )
+
+    j0 = Var("fbj0", I)
+    j_blk: list = []
+    jl = hl.sub(j_blk, inner.owner)
+    nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "fbnj")
+    k_t_off = jl.tmp(iadd(k_h, j0 if k_t else imul(j0, k_ld)), "fbk_t")
+    v_t_off = jl.tmp(iadd(v_h, j0 if v_t else imul(j0, v_ld)), "fbv_t")
+    dk_t_off = jl.tmp(iadd(dk_h, imul(j0, dk_desc[2])), "fbdk_t") if dk_desc is not None else ZERO
+    dv_t_off = jl.tmp(iadd(dv_h, imul(j0, dv_desc[2])), "fbdv_t") if dv_desc is not None else ZERO
+
+    i0 = Var("fbi0", I)
+    i_blk: list = []
+    il = jl.sub(i_blk, inner.owner)
+    mi = il.tmp(imin(bm_const, isub(m_dim, i0)), "fbmi")
+
+    tile_false_e: Expr | None = None
+    tile_true_e: Expr | None = None
+    if has_expr_mask and fill_e is not None and plan.mask_index_vars is not None and plan.mask_cond is not None:
+      i_m, j_m = plan.mask_index_vars
+      b_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+      cond_b = Cloner(b_sub).expr(plan.mask_cond)
+      iv_map = {
+        i_m.uid: TileInterval(i0, isub(iadd(i0, mi), ONE)),
+        j_m.uid: TileInterval(j0, isub(iadd(j0, nj), ONE)),
+      }
+      af_e, at_e = tile_predicate_guards(cond_b, iv_map, IndexFacts())
+      if not (isinstance(af_e, Const) and not af_e.value):
+        tile_false_e = af_e
+      if not (isinstance(at_e, Const) and not at_e.value):
+        tile_true_e = at_e
+    elif (
+      has_buf_mask
+      and fill_e is not None
+      and plan.mask_index_vars is not None
+      and plan.mask_buf is not None
+      and plan.mask_index is not None
+    ):
+      i_m, j_m = plan.mask_index_vars
+      m_any_t = Var("fbm_any_t", I)
+      m_any_f = Var("fbm_any_f", I)
+      mr = Var("fbmr", I)
+      mc = Var("fbmc", I)
+      m_sub_tile = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+      m_sub_tile[i_m.uid] = iadd(i0, mr)
+      m_sub_tile[j_m.uid] = iadd(j0, mc)
+      m_bit = Load(plan.mask_buf, Cloner(m_sub_tile).expr(plan.mask_index))
+      il.emit(Assign(m_any_t, ZERO))
+      il.emit(Assign(m_any_f, ZERO))
+      il.emit(
+        ForRange(
+          mr,
+          ZERO,
+          mi,
+          ONE,
+          [
+            ForRange(
+              mc,
+              ZERO,
+              nj,
+              ONE,
+              [
+                Assign(m_any_t, ops.select(m_bit, ONE, m_any_t)),
+                Assign(m_any_f, ops.select(m_bit, m_any_f, ONE)),
+              ],
+              Scope("loop"),
+              simd=True,
+            )
+          ],
+          Scope("loop"),
+        )
+      )
+      tile_false_e = cmp("eq", m_any_t, ZERO)
+      tile_true_e = cmp("eq", m_any_f, ZERO)
+
+    do_blk: list = []
+    dl = il.sub(do_blk, inner.owner)
+    q_t_off = dl.tmp(iadd(q_h, i0 if q_t else imul(i0, q_ld)), "fbq_t")
+    do_t_off = dl.tmp(iadd(do_h, i0 if do_t else imul(i0, do_ld)), "fbdo_t")
+    dq_t_off = dl.tmp(iadd(dq_h, imul(i0, dq_desc[2])), "fbdq_t") if dq_desc is not None else ZERO
+
+    # 1. P_tile[mi, nj] = Q[i0..i0+mi, K] @ K[j0..j0+nj, K]^T
+    dl.tmp(
+      RtCall(
+        gemm_op,
+        (
+          dbl,
+          p_tile,
+          ZERO,
+          nj,
+          ZERO,
+          q_buf,
+          q_t_off,
+          q_ld,
+          Const(q_t, I),
+          k_buf,
+          k_t_off,
+          k_ld,
+          Const(1 - k_t, I),
+          mi,
+          nj,
+          k_dim,
+        ),
+        I,
+      ),
+      "fbg_qk",
+    )
+    # 2. dS_tile[mi, nj] = dO[i0..i0+mi, D] @ V[j0..j0+nj, D]^T
+    dl.tmp(
+      RtCall(
+        gemm_op,
+        (
+          dbl,
+          ds_tile,
+          ZERO,
+          nj,
+          ZERO,
+          do_buf,
+          do_t_off,
+          do_ld,
+          Const(do_t, I),
+          v_buf,
+          v_t_off,
+          v_ld,
+          Const(1 - v_t, I),
+          mi,
+          nj,
+          d_dim,
+        ),
+        I,
+      ),
+      "fbg_dov",
+    )
+
+    # 3. Vectorized in-place P_tile = exp((mask ? S*scale : fill) - m_i) / l_i
+    #    and dS_tile = (mask ? P * (dP - D_i) * scale : 0)
+    tile_all_true_v: Var | None = dl.tmp(tile_true_e, "fbat") if tile_true_e is not None else None
+    rr = Var("fbrr", I)
+    cc_u = Var("fbccu", I)
+    cc_m = Var("fbccm", I)
+    gi = Var("fbgi", I)
+    r_flat = Var("fbrf", I)
+    row_off = Var("fbroff", I)
+    mi_v = Var("fbmv", elt)
+    inv_li_v = Var("fbinvl", elt)
+    di_v = Var("fbdv", elt)
+    s_raw = Var("fbsraw", elt)
+    p_v = Var("fbpv", elt)
+    dp_v = Var("fbdpv", elt)
+    ds_v = Var("fbdsv", elt)
+    one_c = Const(1.0, elt)
+
+    def _emit_ew_loop(cc_v: Var, masked: bool) -> ForRange:
+      pos = iadd(row_off, cc_v)
+      sv: Expr = Load(p_tile, pos)
+      if scale_e is not None:
+        sv = ops.prim("mul", (sv, scale_e), elt)
+      ew_body: list = []
+      if masked and is_masked and fill_e is not None and plan.mask_index_vars is not None:
+        i_m, j_m = plan.mask_index_vars
+        m_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+        m_sub[i_m.uid] = gi
+        m_sub[j_m.uid] = iadd(j0, cc_v)
+        if plan.mask_buf is not None and plan.mask_index is not None:
+          mc_e: Expr = Load(plan.mask_buf, Cloner(m_sub).expr(plan.mask_index))
+        else:
+          assert plan.mask_cond is not None
+          mc_e = Cloner(m_sub).expr(plan.mask_cond)
+        mc_v = Var("fbmcv", Bool)
+        ew_body.append(Assign(mc_v, mc_e))
+        ew_body.append(Assign(s_raw, ops.select(mc_v, sv, fill_e)))
+        ew_body.append(
+          Assign(p_v, ops.prim("mul", (ops.prim("exp", (ops.prim("sub", (s_raw, mi_v), elt),), elt), inv_li_v), elt))
+        )
+        ew_body.append(Store(p_tile, pos, p_v))
+        ew_body.append(Assign(dp_v, Load(ds_tile, pos)))
+        ds_e: Expr = ops.prim("mul", (p_v, ops.prim("sub", (dp_v, di_v), elt)), elt)
+        ds_e = ops.select(mc_v, ds_e, zero_c)
+        if scale_e is not None:
+          ds_e = ops.prim("mul", (ds_e, scale_e), elt)
+        ew_body.append(Assign(ds_v, ds_e))
+        ew_body.append(Store(ds_tile, pos, ds_v))
+      else:
+        ew_body.append(Assign(s_raw, sv))
+        ew_body.append(
+          Assign(p_v, ops.prim("mul", (ops.prim("exp", (ops.prim("sub", (s_raw, mi_v), elt),), elt), inv_li_v), elt))
+        )
+        ew_body.append(Store(p_tile, pos, p_v))
+        ew_body.append(Assign(dp_v, Load(ds_tile, pos)))
+        ds_e = ops.prim("mul", (p_v, ops.prim("sub", (dp_v, di_v), elt)), elt)
+        if scale_e is not None:
+          ds_e = ops.prim("mul", (ds_e, scale_e), elt)
+        ew_body.append(Assign(ds_v, ds_e))
+        ew_body.append(Store(ds_tile, pos, ds_v))
+      return ForRange(cc_v, ZERO, nj, ONE, ew_body, Scope("loop"), simd=True)
+
+    unmasked_ew = _emit_ew_loop(cc_u, masked=False)
+    masked_ew = _emit_ew_loop(cc_m, masked=True)
+    ew_stmt = (
+      If(tile_all_true_v, [unmasked_ew], [masked_ew])
+      if tile_all_true_v is not None
+      else (unmasked_ew if not is_masked else masked_ew)
+    )
+    dl.emit(
+      ForRange(
+        rr,
+        ZERO,
+        mi,
+        ONE,
+        [
+          Assign(gi, iadd(i0, rr)),
+          Assign(r_flat, iadd(row_base_head, gi)),
+          Assign(row_off, imul(rr, nj)),
+          Assign(mi_v, Load(m_buf, r_flat)),
+          Assign(inv_li_v, ops.prim("div", (one_c, Load(l_buf, r_flat)), elt)),
+          Assign(di_v, Load(d_buf, r_flat)),
+          ew_stmt,
+        ],
+        Scope("loop"),
+      )
+    )
+
+    # 4. dV[j0..j0+nj, D] += P_tile^T @ dO[i0..i0+mi, D]
+    if dv_buf is not None and dv_desc is not None:
+      dl.tmp(
+        RtCall(
+          gemm_op,
+          (
+            dbl,
+            dv_buf,
+            dv_t_off,
+            dv_desc[2],
+            ONE,
+            p_tile,
+            ZERO,
+            nj,
+            ONE,
+            do_buf,
+            do_t_off,
+            do_ld,
+            Const(do_t, I),
+            nj,
+            d_dim,
+            mi,
+          ),
+          I,
+        ),
+        "fbg_dv",
+      )
+    # 5. dK[j0..j0+nj, K] += dS_tile^T @ Q[i0..i0+mi, K]
+    if dk_buf is not None and dk_desc is not None:
+      dl.tmp(
+        RtCall(
+          gemm_op,
+          (
+            dbl,
+            dk_buf,
+            dk_t_off,
+            dk_desc[2],
+            ONE,
+            ds_tile,
+            ZERO,
+            nj,
+            ONE,
+            q_buf,
+            q_t_off,
+            q_ld,
+            Const(q_t, I),
+            nj,
+            k_dim,
+            mi,
+          ),
+          I,
+        ),
+        "fbg_dk",
+      )
+    # 6. dQ[i0..i0+mi, K] += dS_tile @ K[j0..j0+nj, K]
+    if dq_buf is not None and dq_desc is not None:
+      dl.tmp(
+        RtCall(
+          gemm_op,
+          (
+            dbl,
+            dq_buf,
+            dq_t_off,
+            dq_desc[2],
+            ONE,
+            ds_tile,
+            ZERO,
+            nj,
+            ZERO,
+            k_buf,
+            k_t_off,
+            k_ld,
+            Const(k_t, I),
+            mi,
+            k_dim,
+            nj,
+          ),
+          I,
+        ),
+        "fbg_dq",
+      )
+
+    if tile_false_e is None:
+      il.block.extend(do_blk)
+    elif is_neg_inf_fill:
+      # Guard -inf tile pruning with per-head finiteness of Q, K, V, dO to preserve IEEE 0 * NaN semantics
+      fin_ok = il.tmp(
+        ops.land(
+          ops.land(
+            cmp("ne", RtCall("mat_all_finite", (dbl, q_buf, q_h, q_ld, Const(q_t, I), m_dim, k_dim), I), ZERO),
+            cmp("ne", RtCall("mat_all_finite", (dbl, k_buf, k_h, k_ld, Const(k_t, I), n_dim, k_dim), I), ZERO),
+          ),
+          ops.land(
+            cmp("ne", RtCall("mat_all_finite", (dbl, v_buf, v_h, v_ld, Const(v_t, I), n_dim, d_dim), I), ZERO),
+            cmp("ne", RtCall("mat_all_finite", (dbl, do_buf, do_h, do_ld, Const(do_t, I), m_dim, d_dim), I), ZERO),
+          ),
+        ),
+        "fbfin_ok",
+      )
+      il.emit(If(ops.lnot(ops.land(fin_ok, tile_false_e)), do_blk, []))
+    else:
+      assert fill_e is not None
+      skip_v = Var("fbskip", I)
+      sr = Var("fbsr", I)
+      thresh = ops.prim("add", (fill_e, skip_eps), elt)
+      il.emit(Assign(skip_v, ZERO))
+      il.emit(
+        If(
+          tile_false_e,
+          [
+            Assign(
+              skip_v,
+              ops.select(
+                ops.land(
+                  ops.land(
+                    cmp("ne", RtCall("mat_all_finite", (dbl, q_buf, q_h, q_ld, Const(q_t, I), m_dim, k_dim), I), ZERO),
+                    cmp("ne", RtCall("mat_all_finite", (dbl, k_buf, k_h, k_ld, Const(k_t, I), n_dim, k_dim), I), ZERO),
+                  ),
+                  ops.land(
+                    cmp("ne", RtCall("mat_all_finite", (dbl, v_buf, v_h, v_ld, Const(v_t, I), n_dim, d_dim), I), ZERO),
+                    cmp(
+                      "ne", RtCall("mat_all_finite", (dbl, do_buf, do_h, do_ld, Const(do_t, I), m_dim, d_dim), I), ZERO
+                    ),
+                  ),
+                ),
+                ONE,
+                ZERO,
+              ),
+            ),
+            ForRange(
+              sr,
+              ZERO,
+              mi,
+              ONE,
+              [
+                If(
+                  ops.lnot(cmp("gt", Load(m_buf, iadd(row_base_head, iadd(i0, sr))), thresh)),
+                  [Assign(skip_v, ZERO)],
+                  [],
+                )
+              ],
+              Scope("loop"),
+            ),
+          ],
+          [],
+        )
+      )
+      il.emit(If(cmp("eq", skip_v, ZERO), do_blk, []))
+
+    jl.emit(ForRange(i0, ZERO, m_dim, bm_const, i_blk, Scope("loop")))
+    hl.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
+    inner.emit(ForRange(b_flat, start, stop, ONE, h_blk, Scope("loop")))
+
+  wl.parallel(b_total, head_chunk, loc=s.loc, heavy=True, monoidal_tile=plan, single_thread_blas=use_blas)
   cond: Expr = ops.land(cmp("gt", m_dim, ZERO), ops.land(cmp("gt", n_dim, ZERO), cmp("gt", d_dim, ZERO)))
   for bd in b_dims:
     cond = ops.land(cond, cmp("gt", bd, ZERO))
@@ -2458,6 +3167,7 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
     _lower_cpu_blas_monoid_lse(lp, s, owner)
     or _lower_cpu_blas_cce_bwd(lp, s, owner)
     or _lower_cpu_blas_flash_monoid(lp, s, owner)
+    or _lower_cpu_tiled_flash_bwd(lp, s, owner)
   ):
     return
   if s.level == "register" and jam_register_tile(lp, s, defs, owner):
@@ -2705,11 +3415,9 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   nchunks = sub.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
   size = sub.tmp(imul(nchunks, dsize), "priv_n")
   private = [Var("priv", dst.type) for dst in dests]
-  for u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
+  for _u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
     assert priv_id is not None
-    is_zero_id = u.op == "add" or (
-      isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
-    )
+    is_zero_id = isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
     sub.emit(Alloc(buf, size, zero=is_zero_id))
     lp.owner.owned.append(buf)
     if not is_zero_id:
@@ -3865,7 +4573,121 @@ def _row_major_batch_strides(shape: tuple[Expr, ...]) -> tuple[Expr, ...]:
   return tuple(strides)
 
 
-def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn) -> None:
+def _try_match_gemm_row_pipeline_fusion(
+  spec: _GemmSpec,
+  s: ir.Stmt,
+  block: list,
+  idx: int,
+  blas_ctx: _BlasCtx,
+) -> tuple[ir.IndexMap, tuple[Expr, ...], list, int, bool] | None:
+  """If a CPU BLAS GEMM with epilogue ``spec`` is immediately followed (modulo
+  hoistable pure scalar/Alloc/Comment stmts) by a row-pipeline ``IndexMap(S)``
+  consuming its output strictly row-locally along ``K``, fuse the epilogue as a
+  leading row-slice ``IndexMap(K)`` inside the row pipeline to keep each row in L1."""
+  if spec.pure_out is not None or not spec.parallel:
+    return None
+  if any(
+    isinstance(st, (ir.IndexMap, ir.IndexReduce, ir.Check, ir.ForRange, ir.While))
+    for st in ir.walk_stmts([*spec.before, *spec.after])
+  ):
+    return None
+  top_stores = [st for st in spec.after if isinstance(st, Store)]
+  all_stores = [st for st in ir.walk_stmts(spec.after) if isinstance(st, Store)]
+  if len(top_stores) != 1 or len(all_stores) != 1:
+    return None
+  st = top_stores[0]
+  if st.atomic is not None:
+    return None
+  facts = blas_ctx.facts
+  binfo = blas_ctx.binfo
+  ep_facts = facts.fork()
+  for sub_st in (*spec.before, *spec.after):
+    ep_facts.record_stmt(sub_st)
+  if not ep_facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape)):
+    return None
+  ep_out_buf = st.buf
+
+  from .analysis import buffer_accesses
+  from .fusion import (
+    _all_inner_loads_match,
+    _cpu_row_pipeline_locality_ok,
+    _match_row_pipeline,
+    count_reads_in,
+    pure,
+    uses,
+  )
+
+  s_reads, s_writes = buffer_accesses([s])
+  s_defs = set(defined([s]))
+  hoist: list = []
+  step_facts = facts.fork()
+  j = idx + 1
+  while j < len(block):
+    t = block[j]
+    if isinstance(t, ir.Comment):
+      hoist.append(t)
+    elif isinstance(t, Alloc) and not uses([t], s_defs | s_writes):
+      hoist.append(t)
+    elif (
+      isinstance(t, Assign)
+      and not isinstance(t.var.type, BufType)
+      and pure(t.value)
+      and not uses([t], s_defs | s_writes)
+    ):
+      step_facts.record_stmt(t)
+      hoist.append(t)
+    elif (
+      isinstance(t, ir.Check)
+      and (s_writes <= binfo.local_allocs)
+      and not uses([t], s_defs | s_writes)
+      and not any(isinstance(x, (Load, RtCall)) for e in ir.stmt_exprs(t) for x in ir.walk_expr(e))
+    ):
+      step_facts.record_stmt(t)
+      hoist.append(t)
+    else:
+      break
+    j += 1
+  if j >= len(block):
+    return None
+  nxt = block[j]
+  if not isinstance(nxt, ir.IndexMap) or nxt.ordered or not nxt.parallel or nxt.scope.owned:
+    return None
+  if any(isinstance(t, ir.Check) for t in ir.walk_stmts(nxt.body)):
+    return None
+  rp = _match_row_pipeline(nxt, step_facts, allow_leading_map=True)
+  if rp is None:
+    return None
+  k_shape, _ = rp
+  if not _cpu_row_pipeline_locality_ok(nxt.shape, k_shape):
+    return None
+  if count_reads_in([nxt], ep_out_buf) <= 0:
+    return None
+  nxt_r, nxt_w = buffer_accesses(nxt.body)
+  if ep_out_buf.uid in nxt_w:
+    return None
+  if binfo.may_alias(s_reads | {ep_out_buf.uid}, nxt_w) or binfo.may_alias(s_writes - {ep_out_buf.uid}, nxt_r):
+    return None
+  k_rank = len(k_shape)
+  exact_outer = (
+    len(spec.out_shape) == len(nxt.shape) + k_rank
+    and step_facts.same_shape(spec.out_shape[: len(nxt.shape)], nxt.shape)
+    and step_facts.same_shape(spec.out_shape[len(nxt.shape) :], k_shape)
+  )
+  flat_outer = (
+    not exact_outer
+    and len(spec.out_shape) == 1 + k_rank
+    and step_facts.same_expr(spec.out_shape[0], iprod(nxt.shape))
+    and step_facts.same_shape(spec.out_shape[1:], k_shape)
+  )
+  if not (exact_outer or flat_outer):
+    return None
+  nxt_body = [t for t in nxt.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt.scope)]
+  if not _all_inner_loads_match(nxt_body, nxt.index, nxt.shape, k_shape, ep_out_buf, step_facts):
+    return None
+  return nxt, k_shape, hoist, j + 1, exact_outer
+
+
+def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn, fused_rp=None) -> None:
   """Emit CPU BLAS ``RtCall("gemm", ...)`` (plus optional vectorized epilogue and
   optional runtime stride guard with loop fallback)."""
   dbl = Const(1 if spec.elt.name == "float64" else 0, I)
@@ -4019,6 +4841,9 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
     }
     has_checks = any(isinstance(st, ir.Check) for st in ir.walk_stmts([*spec.before, *spec.after]))
     inplace_buf: Var | None = None
+    ep_facts = facts.fork()
+    for sub_st in (*spec.before, *spec.after):
+      ep_facts.record_stmt(sub_st)
     if len(top_stores) == 1 and len(all_stores) == 1:
       st = top_stores[0]
       if (
@@ -4027,7 +4852,7 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
         and st.buf.uid not in ep_reads
         and not binfo.may_alias({st.buf.uid}, ep_reads | {spec.a_buf.uid, spec.b_buf.uid})
         and (st.buf.uid in binfo.local_allocs or not has_checks)
-        and facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape))
+        and ep_facts.same_expr(st.index, row_major_index(spec.out_index, spec.out_shape))
       ):
         inplace_buf = st.buf
 
@@ -4042,35 +4867,90 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
 
     emit_gemm_calls(sub, gemm_buf, ZERO, _row_major_batch_strides(spec.out_shape))
 
-    # Parallel vectorized epilogue map over out_shape
-    ep_index = tuple(Var(v.name, I) for v in spec.out_index)
-    ep_scope = Scope("map", sub.owner)
-    ep_fold = Var("gemm_val", spec.elt)
-    subst: dict[int, Expr] = {old.uid: new for old, new in zip(spec.out_index, ep_index, strict=True)}
-    subst[spec.fold_result.uid] = ep_fold
-    cl = Cloner(subst, ep_scope)
-    before_defs = defined(spec.before)
-    after_uses = {
-      x.uid
-      for st in ir.walk_stmts(spec.after)
-      for e in ir.stmt_exprs(st)
-      for x in ir.walk_expr(e)
-      if isinstance(x, Var)
-    }
-    ep_body: list = []
-    if before_defs.keys() & after_uses:
-      for v in before_defs.values():
+    if fused_rp is None:
+      # Parallel vectorized epilogue map over out_shape
+      ep_index = tuple(Var(v.name, I) for v in spec.out_index)
+      ep_scope = Scope("map", sub.owner)
+      ep_fold = Var("gemm_val", spec.elt)
+      subst: dict[int, Expr] = {old.uid: new for old, new in zip(spec.out_index, ep_index, strict=True)}
+      subst[spec.fold_result.uid] = ep_fold
+      cl = Cloner(subst, ep_scope)
+      before_defs = defined(spec.before)
+      after_uses = {
+        x.uid
+        for st in ir.walk_stmts(spec.after)
+        for e in ir.stmt_exprs(st)
+        for x in ir.walk_expr(e)
+        if isinstance(x, Var)
+      }
+      ep_body: list = []
+      if before_defs.keys() & after_uses:
+        for v in before_defs.values():
+          cl.var(v)
+        ep_body.extend(cl.stmt(st) for st in spec.before)
+      ep_body.append(Assign(ep_fold, Load(gemm_buf, row_major_index(ep_index, spec.out_shape))))
+      for v in defined(spec.after).values():
         cl.var(v)
-      ep_body.extend(cl.stmt(st) for st in spec.before)
-    ep_body.append(Assign(ep_fold, Load(gemm_buf, row_major_index(ep_index, spec.out_shape))))
-    for v in defined(spec.after).values():
-      cl.var(v)
-    ep_body.extend(cl.stmt(st) for st in spec.after)
-    ep_body.append(ir.ReleaseScope(ep_scope))
-    ep_map = ir.IndexMap(
-      spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc
-    )
-    lower_map(sub, ep_map)
+      ep_body.extend(cl.stmt(st) for st in spec.after)
+      ep_body.append(ir.ReleaseScope(ep_scope))
+      ep_map = ir.IndexMap(
+        spec.out_shape, ep_index, ep_body, ep_scope, ordered=False, parallel=spec.parallel, loc=spec.loc
+      )
+      lower_map(sub, ep_map)
+    else:
+      # Fuse GEMM epilogue as a leading row-slice IndexMap(k_shape) inside the downstream row pipeline
+      nxt_rp, k_shape, exact_outer, lower_rp_fn = fused_rp
+      k_rank = len(k_shape)
+      fused_scope = Scope("map", sub.owner)
+      nxt_index = tuple(Var(v.name, v.type) for v in nxt_rp.index)
+      nxt_raw = [t for t in nxt_rp.body if not (isinstance(t, ir.ReleaseScope) and t.scope is nxt_rp.scope)]
+      cl_nxt = Cloner({old.uid: new for old, new in zip(nxt_rp.index, nxt_index, strict=True)}, fused_scope)
+      for v in defined(nxt_raw).values():
+        cl_nxt.var(v)
+      nxt_cloned = [cl_nxt.stmt(t) for t in nxt_raw]
+
+      ep_k_vars = tuple(Var(v.name, I) for v in spec.out_index[-k_rank:])
+      ep_scope = Scope("loop", fused_scope)
+      ep_fold = Var("gemm_val", spec.elt)
+      if exact_outer:
+        subst = {old.uid: new for old, new in zip(spec.out_index[: len(nxt_rp.shape)], nxt_index, strict=True)}
+      else:
+        subst = {spec.out_index[0].uid: row_major_index(nxt_index, nxt_rp.shape)}
+      for old, new in zip(spec.out_index[-k_rank:], ep_k_vars, strict=True):
+        subst[old.uid] = new
+      subst[spec.fold_result.uid] = ep_fold
+      cl_ep = Cloner(subst, ep_scope)
+      before_defs = defined(spec.before)
+      after_uses = {
+        x.uid
+        for st in ir.walk_stmts(spec.after)
+        for e in ir.stmt_exprs(st)
+        for x in ir.walk_expr(e)
+        if isinstance(x, Var)
+      }
+      ep_body = []
+      if before_defs.keys() & after_uses:
+        for v in before_defs.values():
+          cl_ep.var(v)
+        ep_body.extend(cl_ep.stmt(st) for st in spec.before)
+      ep_body.append(
+        Assign(ep_fold, Load(gemm_buf, row_major_index((*nxt_index, *ep_k_vars), (*nxt_rp.shape, *k_shape))))
+      )
+      for v in defined(spec.after).values():
+        cl_ep.var(v)
+      ep_body.extend(cl_ep.stmt(st) for st in spec.after)
+      ep_body.append(ir.ReleaseScope(ep_scope))
+      ep_inner = ir.IndexMap(k_shape, ep_k_vars, ep_body, ep_scope, ordered=False, parallel=False, loc=spec.loc)
+      fused_map = ir.IndexMap(
+        nxt_rp.shape,
+        nxt_index,
+        [ep_inner, *nxt_cloned, ir.ReleaseScope(fused_scope)],
+        fused_scope,
+        ordered=False,
+        parallel=nxt_rp.parallel,
+        loc=nxt_rp.loc,
+      )
+      lower_rp_fn(sub, fused_map)
 
     if need_temp:
       sub.emit(ir.Release(gemm_buf))
@@ -4081,7 +4961,10 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
     then_blk: list = []
     else_blk: list = []
     emit_blas_path(lp.sub(then_blk, lp.owner))
-    fallback_fn(lp.sub(else_blk, lp.owner))
+    else_lp = lp.sub(else_blk, lp.owner)
+    fallback_fn(else_lp)
+    if fused_rp is not None:
+      fused_rp[3](else_lp, fused_rp[0])
     lp.emit(If(spec.guard, then_blk, else_blk))
 
 
@@ -4105,7 +4988,17 @@ def lower_block(
   out: list = []
   blas_active = blas_ctx is not None and blas_ctx.enabled and not blas_ctx.in_parallel
   par_ctx = blas_ctx.parallel_child() if blas_ctx is not None else None
-  for s in block:
+
+  def _lower_rp_map(sub_lp: Loops, rp_map: ir.IndexMap) -> None:
+    rp_map.body[:] = lower_block(
+      rp_map.body, defs, rp_map.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(rp_map) else blas_ctx
+    )
+    lower_map(sub_lp, rp_map, target=target, in_seq_loop=in_seq_loop)
+
+  idx = 0
+  while idx < len(block):
+    s = block[idx]
+    idx += 1
     final = scalar_results.get(id(s)) if scalar_results else None
     if final is not None and isinstance(s, Assign):
       final.body.append(s)
@@ -4120,11 +5013,22 @@ def lower_block(
         unwrapped = _unwrap_cache_tile_map(s)
         spec = _match_gemm_index_map(unwrapped, blas_ctx) if unwrapped is not None else None
         if spec is not None:
+          fused_match = _try_match_gemm_row_pipeline_fusion(spec, s, block, idx - 1, blas_ctx)
+          fused_rp = None
+          if fused_match is not None:
+            nxt_rp, k_shape, hoist, next_idx, exact_outer = fused_match
+            for hs in hoist:
+              if isinstance(hs, Assign):
+                defs[hs.var.uid] = hs.value
+              out.append(hs)
+            idx = next_idx
+            fused_rp = (nxt_rp, k_shape, exact_outer, _lower_rp_map)
           _emit_cpu_blas_gemm(
             Loops(out, defs, owner),
             spec,
             blas_ctx,
             lambda fb_lp, tile_s=s: lower_tile(fb_lp, tile_s, defs, owner, target),
+            fused_rp=fused_rp,
           )
           continue
       lower_tile(Loops(out, defs, owner), s, defs, owner, target)
@@ -4148,6 +5052,16 @@ def lower_block(
       if blas_active and blas_ctx is not None:
         spec = _match_gemm_index_map(s, blas_ctx)
         if spec is not None:
+          fused_match = _try_match_gemm_row_pipeline_fusion(spec, s, block, idx - 1, blas_ctx)
+          fused_rp = None
+          if fused_match is not None:
+            nxt_rp, k_shape, hoist, next_idx, exact_outer = fused_match
+            for hs in hoist:
+              if isinstance(hs, Assign):
+                defs[hs.var.uid] = hs.value
+              out.append(hs)
+            idx = next_idx
+            fused_rp = (nxt_rp, k_shape, exact_outer, _lower_rp_map)
 
           def _fb_map(fb_lp, map_s=s):
             map_s.body[:] = lower_block(
@@ -4155,7 +5069,7 @@ def lower_block(
             )
             lower_map(fb_lp, map_s, target=target, in_seq_loop=in_seq_loop)
 
-          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map)
+          _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map, fused_rp=fused_rp)
           continue
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
@@ -4408,6 +5322,473 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   walk_block(fn.body)
 
 
+def _mask_expr_key(e: Expr, mi_uid: int | None = None, mj_uid: int | None = None):
+  if isinstance(e, Var):
+    if e.uid == mi_uid:
+      return ("mi",)
+    if e.uid == mj_uid:
+      return ("mj",)
+    return ("v", e.uid)
+  if isinstance(e, Const):
+    return ("c", e.type, type(e.value), e.value)
+  if isinstance(e, ir.Prim):
+    return ("p", e.op, e.type, tuple(_mask_expr_key(a, mi_uid, mj_uid) for a in e.args))
+  if isinstance(e, ir.Cast):
+    return ("t", e.type, _mask_expr_key(e.arg, mi_uid, mj_uid))
+  if isinstance(e, Load):
+    return ("l", e.buf.uid, _mask_expr_key(e.index, mi_uid, mj_uid))
+  return ("o", id(e))
+
+
+def _emit_mask_tile_cls_stmts(
+  mask_buf: Var,
+  mask_index: Expr,
+  mask_index_vars: tuple[Var, Var],
+  m_dim: Expr,
+  n_dim: Expr,
+  owner: Scope,
+  *,
+  use_warp_reduce: bool = True,
+) -> tuple[list[ir.Stmt], Var, Var, Var]:
+  """Build statements that classify every 32x32 sub-tile of a 2D boolean mask into a
+  2-bit bitwise-OR monoid table (``int32_t``): bit 0 = has_true, bit 1 = has_false.
+  Values: 0=empty, 1=ALL_TRUE, 2=ALL_FALSE, 3=MIXED.
+
+  On CUDA/Metal, attaches a 1-warp-per-tile :class:`WarpRowReducePlan` (32 coalesced
+  lanes per 32x32 tile, Direct PTX compatible) while keeping the scalar fallback body."""
+  c31 = Const(31, I)
+  c32 = Const(32, I)
+  c1024 = Const(1024, I)
+  ntm = Var("mcls_ntm", I)
+  ntn = Var("mcls_ntn", I)
+  ntiles = Var("mcls_ntiles", I)
+  cls_buf = Var("mask_cls", BufType(Int32))
+  owner.owned.append(cls_buf)
+
+  stmts: list[ir.Stmt] = [
+    Assign(ntm, idiv(iadd(m_dim, c31), c32)),
+    Assign(ntn, idiv(iadd(n_dim, c31), c32)),
+    Assign(ntiles, imul(ntm, ntn)),
+    Alloc(cls_buf, ntiles),
+  ]
+
+  one32 = Const(1, Int32)
+  zero32 = Const(0, Int32)
+  two32 = Const(2, Int32)
+  mi_v, mj_v = mask_index_vars
+
+  def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
+    tid = Var("mtile", I)
+    ti = Var("mti", I)
+    tj = Var("mtj", I)
+    i0 = Var("mi0", I)
+    j0 = Var("mj0", I)
+    i_end = Var("mi_end", I)
+    j_end = Var("mj_end", I)
+    has_t = Var("m_has_t", Int32)
+    has_f = Var("m_has_f", Int32)
+    mi = Var("m_i", I)
+    mj = Var("m_j", I)
+    idx_e = subst_expr(mask_index, {mi_v.uid: mi, mj_v.uid: mj})
+    load_e = Load(mask_buf, idx_e)
+    cond_e: Expr = load_e if load_e.type is Bool else cmp("ne", load_e, Const(0, load_e.type))
+    inner_j = ForRange(
+      mj,
+      j0,
+      j_end,
+      ONE,
+      [
+        Assign(has_t, ops.select(cond_e, one32, has_t)),
+        Assign(has_f, ops.select(cond_e, has_f, one32)),
+      ],
+      Scope("loop"),
+    )
+    inner_i = ForRange(mi, i0, i_end, ONE, [inner_j], Scope("loop"))
+    bits_e = ops.prim("add", (has_t, ops.prim("mul", (has_f, two32), Int32)), Int32)
+    tile_blk: list[ir.Stmt] = [
+      Assign(ti, idiv(tid, ntn)),
+      Assign(tj, ops.prim("mod", (tid, ntn), I)),
+      Assign(i0, imul(ti, c32)),
+      Assign(j0, imul(tj, c32)),
+      Assign(i_end, imin(iadd(i0, c32), m_dim)),
+      Assign(j_end, imin(iadd(j0, c32), n_dim)),
+      Assign(has_t, zero32),
+      Assign(has_f, zero32),
+      inner_i,
+      Store(cls_buf, tid, bits_e),
+    ]
+    inner.emit(ForRange(tid, start, stop, ONE, tile_blk, Scope("loop")))
+
+  par_blk: list[ir.Stmt] = []
+  Loops(par_blk, {}, owner).parallel(ntiles, chunk_body, kind="map")
+  if use_warp_reduce:
+    w_ti = Var("wmti", I)
+    w_tj = Var("wmtj", I)
+    w_k = Var("wmk", I)
+    w_i0 = Var("wmi0", I)
+    w_j0 = Var("wmj0", I)
+    w_ie = Var("wmie", I)
+    w_je = Var("wmje", I)
+    w_area = Var("wmarea", Int32)
+    w_mi = Var("wmi", I)
+    w_mj = Var("wmj", I)
+    w_si = Var("wmsi", I)
+    w_sj = Var("wmsj", I)
+    w_inb = Var("wminb", Bool)
+    w_val = Var("wmval", Int32)
+    w_a = Var("wma", Int32)
+    w_b = Var("wmb", Int32)
+    w_cnt = Var("wmcnt", Int32)
+    w_ht = Var("wmht", Int32)
+    w_hf = Var("wmhf", Int32)
+    w_idx_e = subst_expr(mask_index, {mi_v.uid: w_si, mj_v.uid: w_sj})
+    w_load = Load(mask_buf, w_idx_e)
+    w_cond: Expr = w_load if w_load.type is Bool else cmp("ne", w_load, Const(0, w_load.type))
+    w_before: list[ir.Stmt] = [
+      Assign(w_i0, imul(w_ti, c32)),
+      Assign(w_j0, imul(w_tj, c32)),
+      Assign(w_ie, imin(iadd(w_i0, c32), m_dim)),
+      Assign(w_je, imin(iadd(w_j0, c32), n_dim)),
+      Assign(w_area, cast(imul(isub(w_ie, w_i0), isub(w_je, w_j0)), Int32)),
+    ]
+    w_red_body: list[ir.Stmt] = [
+      Assign(w_mi, iadd(w_i0, idiv(w_k, c32))),
+      Assign(w_mj, iadd(w_j0, ops.prim("mod", (w_k, c32), I))),
+      Assign(w_inb, ops.land(cmp("lt", w_mi, m_dim), cmp("lt", w_mj, n_dim))),
+      Assign(w_si, imin(w_mi, isub(m_dim, ONE))),
+      Assign(w_sj, imin(w_mj, isub(n_dim, ONE))),
+      Assign(w_val, ops.select(ops.land(w_inb, w_cond), one32, zero32)),
+    ]
+    w_fold = Fold(
+      result=w_cnt,
+      op="add",
+      value=w_val,
+      init=zero32,
+      a=w_a,
+      b=w_b,
+      combine=[],
+      combined=ops.prim("add", (w_a, w_b), Int32),
+    )
+    w_red = IndexReduce((c1024,), (w_k,), w_red_body, [w_fold], Scope("loop"), owner)
+    w_after: list[ir.Stmt] = [
+      Assign(w_ht, ops.select(cmp("gt", w_cnt, zero32), one32, zero32)),
+      Assign(w_hf, ops.select(cmp("lt", w_cnt, w_area), two32, zero32)),
+      Store(cls_buf, iadd(imul(w_ti, ntn), w_tj), ops.prim("add", (w_ht, w_hf), Int32)),
+    ]
+    w_plan = WarpRowReducePlan(
+      shape=(ntm, ntn),
+      index=(w_ti, w_tj),
+      k_dim=c1024,
+      stages=[WarpRowStage(before=w_before, reduce=w_red, after=w_after, broadcast_vars=[])],
+      epilogue=None,
+    )
+    for ps in par_blk:
+      if isinstance(ps, ParLoop):
+        ps.warp_reduce = w_plan
+        break
+  stmts.append(If(cmp("gt", ntiles, ZERO), par_blk, []))
+  return stmts, cls_buf, ntm, ntn
+
+
+def attach_mask_tile_cls(fn: ir.Function, target=None) -> bool:
+  """Precompute and reuse compact 32x32 2-bit tile-classification tables for 2D
+  batch-invariant boolean masks used by GPU ``flash_monoid`` / ``flash_monoid_bwd``
+  kernels, enabling zero-load skips of all-false tiles and branchless inner loops
+  on all-true tiles for arbitrary user-supplied 2D masks.
+
+  When ``fn`` has outlined subfunctions (``fn.subfunctions``), read-only parameter
+  masks used inside subfunctions are hoisted to ``fn`` and passed as extra
+  parameters so all repeated layers share a single precomputed table."""
+  from .analysis import BufferInfo
+
+  use_warp_reduce = target is None or target.kind in ("cuda", "metal")
+  changed = False
+
+  def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
+    """Return eligible MonoidalTilePlans owned directly by ``stmt`` (either a
+    ``ParLoop`` or a single-branch tile guard ``If(total_tiles > 0, [..., ParLoop], [])``)."""
+    cands: list[ParLoop] = []
+    if isinstance(stmt, ParLoop):
+      cands.append(stmt)
+    elif isinstance(stmt, If) and not stmt.orelse:
+      for sub in stmt.then:
+        if isinstance(sub, ParLoop):
+          cands.append(sub)
+    out: list[ir.MonoidalTilePlan] = []
+    for pl in cands:
+      plan = pl.monoidal_tile
+      if plan is None or plan.kind not in ("flash_monoid", "flash_monoid_bwd"):
+        continue
+      if plan.mask_buf is None or plan.mask_index is None or plan.mask_fill is None or plan.mask_index_vars is None:
+        continue
+      if plan.tile_false_guard is not None or plan.tile_true_guard is not None:
+        continue
+      if "j_start" in plan.aux_exprs or "j_end" in plan.aux_exprs or "mask_tile_cls_buf" in plan.aux_exprs:
+        continue
+      batch_uids = {bv.uid for bv in plan.batch_index}
+      if batch_uids and any(isinstance(x, Var) and x.uid in batch_uids for x in ir.walk_expr(plan.mask_index)):
+        continue
+      out.append(plan)
+    return out
+
+  # Pre-scan subfunctions for written param indices and hoistable read-only mask plans.
+  sub_written_params: list[set[int] | None] = []
+  # Per subfunction: list of (mask_buf_pidx, mask_index_template, mask_index_vars, m_dim_template, n_dim_template)
+  sub_hoisted_reqs: list[list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]]] = []
+  for sub in fn.subfunctions:
+    param_idx_by_uid = {p.uid: idx for idx, p in enumerate(sub.params)}
+    sub_binfo = BufferInfo.analyze(sub)
+    written_bufs: set[int] = set()
+    unknown_w = False
+    for st in ir.walk_stmts(sub.body):
+      if isinstance(st, Store):
+        written_bufs.add(st.buf.uid)
+      elif isinstance(st, ir.Release):
+        written_bufs.add(st.var.uid)
+      else:
+        for e in ir.stmt_exprs(st):
+          for x in ir.walk_expr(e):
+            if isinstance(x, RtCall) and not x.pure and x.name not in ("num_chunks", "num_threads", "rng_key"):
+              unknown_w = True
+    if unknown_w:
+      sub_written_params.append(None)
+    else:
+      w_pidx = {
+        idx
+        for idx, p in enumerate(sub.params)
+        if isinstance(p.type, BufType) and sub_binfo.may_alias({p.uid}, written_bufs)
+      }
+      sub_written_params.append(w_pidx)
+
+    reqs: list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]] = []
+    hoist_groups: dict[tuple, tuple[Var, Var, Var]] = {}
+    if not unknown_w:
+      w_pidx_set = sub_written_params[-1]
+      assert w_pidx_set is not None
+      for st in ir.walk_stmts(sub.body):
+        for plan in _find_eligible_plans(st):
+          assert plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+          mb_pidx = param_idx_by_uid.get(plan.mask_buf.uid)
+          if mb_pidx is None or mb_pidx in w_pidx_set:
+            continue
+          mi_v, mj_v = plan.mask_index_vars
+          dep_vars = [
+            x
+            for expr in (plan.mask_index, plan.m_dim, plan.n_dim)
+            for x in ir.walk_expr(expr)
+            if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
+          ]
+          if not all(v.uid in param_idx_by_uid for v in dep_vars):
+            continue
+          gkey = (
+            mb_pidx,
+            _mask_expr_key(plan.mask_index, mi_v.uid, mj_v.uid),
+            _mask_expr_key(plan.m_dim),
+            _mask_expr_key(plan.n_dim),
+          )
+          triple = hoist_groups.get(gkey)
+          if triple is None:
+            cls_p = Var("mask_cls_p", BufType(Int32))
+            ntm_p = Var("mcls_ntm_p", I)
+            ntn_p = Var("mcls_ntn_p", I)
+            sub.params.extend((cls_p, ntm_p, ntn_p))
+            triple = (cls_p, ntm_p, ntn_p)
+            hoist_groups[gkey] = triple
+            reqs.append((mb_pidx, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim))
+          plan.aux_exprs["mask_tile_cls_buf"] = triple[0]
+          plan.aux_exprs["mask_tile_cls_ntm"] = triple[1]
+          plan.aux_exprs["mask_tile_cls_ntn"] = triple[2]
+          changed = True
+    sub_hoisted_reqs.append(reqs)
+    # Handle any remaining non-param mask plans local to `sub`.
+    if _attach_local_mask_tile_cls(sub, use_warp_reduce=use_warp_reduce):
+      changed = True
+
+  if _attach_local_mask_tile_cls(
+    fn,
+    use_warp_reduce=use_warp_reduce,
+    sub_written_params=sub_written_params,
+    sub_hoisted_reqs=sub_hoisted_reqs,
+  ):
+    changed = True
+  return changed
+
+
+def _attach_local_mask_tile_cls(
+  fn: ir.Function,
+  *,
+  use_warp_reduce: bool = True,
+  sub_written_params: list[set[int] | None] | None = None,
+  sub_hoisted_reqs: list[list[tuple[int, Expr, tuple[Var, Var], Expr, Expr]]] | None = None,
+) -> bool:
+  from .analysis import BufferInfo
+
+  binfo = BufferInfo.analyze(fn)
+  changed = False
+
+  def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
+    cands: list[ParLoop] = []
+    if isinstance(stmt, ParLoop):
+      cands.append(stmt)
+    elif isinstance(stmt, If) and not stmt.orelse:
+      for sub in stmt.then:
+        if isinstance(sub, ParLoop):
+          cands.append(sub)
+    out: list[ir.MonoidalTilePlan] = []
+    for pl in cands:
+      plan = pl.monoidal_tile
+      if plan is None or plan.kind not in ("flash_monoid", "flash_monoid_bwd"):
+        continue
+      if plan.mask_buf is None or plan.mask_index is None or plan.mask_fill is None or plan.mask_index_vars is None:
+        continue
+      if plan.tile_false_guard is not None or plan.tile_true_guard is not None:
+        continue
+      if "j_start" in plan.aux_exprs or "j_end" in plan.aux_exprs or "mask_tile_cls_buf" in plan.aux_exprs:
+        continue
+      batch_uids = {bv.uid for bv in plan.batch_index}
+      if batch_uids and any(isinstance(x, Var) and x.uid in batch_uids for x in ir.walk_expr(plan.mask_index)):
+        continue
+      out.append(plan)
+    return out
+
+  def _stmt_writes_and_defs(stmt: ir.Stmt) -> tuple[set[int] | None, set[int]]:
+    writes: set[int] = set()
+    defs_set: set[int] = set()
+    unknown_write = False
+    for sub in ir.walk_stmts([stmt]):
+      for v in ir.stmt_defs(sub):
+        defs_set.add(v.uid)
+      if isinstance(sub, Store):
+        writes.add(sub.buf.uid)
+      elif isinstance(sub, ir.Release):
+        writes.add(sub.var.uid)
+      elif isinstance(sub, ir.CallSub):
+        if sub_written_params is not None and sub.sub_idx < len(sub_written_params):
+          wp = sub_written_params[sub.sub_idx]
+          if wp is None:
+            unknown_write = True
+          else:
+            for pidx in wp:
+              if pidx < len(sub.args):
+                a = sub.args[pidx]
+                if isinstance(a, Var) and isinstance(a.type, BufType):
+                  writes.add(a.uid)
+        else:
+          for a in sub.args:
+            if isinstance(a, Var) and isinstance(a.type, BufType):
+              writes.add(a.uid)
+      else:
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, RtCall) and not x.pure and x.name not in ("num_chunks", "num_threads", "rng_key"):
+              unknown_write = True
+    return (None if unknown_write else writes), defs_set
+
+  def walk_block(block: list[ir.Stmt], owner: Scope) -> None:
+    nonlocal changed
+    for st in block:
+      if isinstance(st, (ForRange, While)):
+        walk_block(st.body, st.scope)
+      elif isinstance(st, If):
+        if st.orelse or not any(isinstance(sub, ParLoop) and sub.monoidal_tile is not None for sub in st.then):
+          walk_block(st.then, owner)
+          walk_block(st.orelse, owner)
+
+    active: dict[tuple, list] = {}
+    inserts_before: dict[int, list[ir.Stmt]] = {}
+    releases_after: dict[int, list[ir.Stmt]] = {}
+
+    def _get_or_emit(
+      stmt_idx: int,
+      mask_buf: Var,
+      mask_index: Expr,
+      mask_index_vars: tuple[Var, Var],
+      m_dim: Expr,
+      n_dim: Expr,
+    ) -> list:
+      nonlocal changed
+      mi_v, mj_v = mask_index_vars
+      key = (
+        mask_buf.uid,
+        _mask_expr_key(mask_index, mi_v.uid, mj_v.uid),
+        _mask_expr_key(m_dim),
+        _mask_expr_key(n_dim),
+      )
+      entry = active.get(key)
+      if entry is None:
+        stmts, cls_buf, ntm, ntn = _emit_mask_tile_cls_stmts(
+          mask_buf, mask_index, mask_index_vars, m_dim, n_dim, owner, use_warp_reduce=use_warp_reduce
+        )
+        dep_uids = {
+          x.uid
+          for expr in (mask_index, m_dim, n_dim)
+          for x in ir.walk_expr(expr)
+          if isinstance(x, Var) and x.uid not in (mi_v.uid, mj_v.uid)
+        }
+        inserts_before.setdefault(stmt_idx, []).extend(stmts)
+        entry = [cls_buf, ntm, ntn, mask_buf.uid, dep_uids, stmt_idx]
+        active[key] = entry
+      else:
+        entry[5] = stmt_idx
+      changed = True
+      return entry
+
+    for i, st in enumerate(block):
+      plans = _find_eligible_plans(st)
+      for plan in plans:
+        assert plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
+        entry = _get_or_emit(i, plan.mask_buf, plan.mask_index, plan.mask_index_vars, plan.m_dim, plan.n_dim)
+        plan.aux_exprs["mask_tile_cls_buf"] = entry[0]
+        plan.aux_exprs["mask_tile_cls_ntm"] = entry[1]
+        plan.aux_exprs["mask_tile_cls_ntn"] = entry[2]
+
+      if isinstance(st, ir.CallSub) and sub_hoisted_reqs is not None and st.sub_idx < len(sub_hoisted_reqs):
+        reqs = sub_hoisted_reqs[st.sub_idx]
+        if reqs:
+          sub_fn = fn.subfunctions[st.sub_idx]
+          # Original args correspond to prefix of sub_fn.params before the 3*len(reqs) appended params.
+          n_orig = len(st.args)
+          pmap = {sub_fn.params[pidx].uid: st.args[pidx] for pidx in range(n_orig)}
+          extra_args: list[Expr] = []
+          for mb_pidx, m_idx_t, m_ivars, m_dim_t, n_dim_t in reqs:
+            caller_mb = st.args[mb_pidx]
+            assert isinstance(caller_mb, Var)
+            caller_m_idx = subst_expr(m_idx_t, pmap)
+            caller_m_dim = subst_expr(m_dim_t, pmap)
+            caller_n_dim = subst_expr(n_dim_t, pmap)
+            entry = _get_or_emit(i, caller_mb, caller_m_idx, m_ivars, caller_m_dim, caller_n_dim)
+            extra_args.extend((entry[0], entry[1], entry[2]))
+          st.args = (*st.args, *extra_args)
+
+      if active:
+        st_writes, st_defs = _stmt_writes_and_defs(st)
+        evict = []
+        for key, entry in active.items():
+          mask_uid = entry[3]
+          dep_uids = entry[4]
+          if st_writes is None or (st_writes and binfo.may_alias({mask_uid}, st_writes)) or (st_defs & dep_uids):
+            evict.append(key)
+        for key in evict:
+          entry = active.pop(key)
+          releases_after.setdefault(entry[5], []).append(ir.Release(entry[0]))
+
+    for entry in active.values():
+      releases_after.setdefault(entry[5], []).append(ir.Release(entry[0]))
+
+    if inserts_before or releases_after:
+      new_block: list[ir.Stmt] = []
+      for i, st in enumerate(block):
+        if i in inserts_before:
+          new_block.extend(inserts_before[i])
+        new_block.append(st)
+        if i in releases_after:
+          new_block.extend(releases_after[i])
+      block[:] = new_block
+
+  walk_block(fn.body, fn.scope)
+  return changed
+
+
 def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results
@@ -4420,13 +5801,17 @@ def lower(fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | Non
     blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn), profile=target)
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
+    if not getattr(fn, "_is_subfunction", False):
+      attach_mask_tile_cls(fn, target=target)
     sink_gpu_scalar_loads(fn, target)
     from .scalar_finalization import sink_deferred_host_reads
 
     sink_deferred_host_reads(fn)
   from .index_simplify import simplify_lowered_indices
+  from .licm import hoist_for_range_invariants
 
   simplify_lowered_indices(fn)
+  hoist_for_range_invariants(fn, target=target)
 
 
 __all__ = [

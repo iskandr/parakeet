@@ -309,6 +309,75 @@ PARAKEET_INLINE int64_t parakeet_f2i64f(float x) {
 PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
   return (x >= 0.0f && x < 18446744073709551616.0f) ? (uint64_t)x : (uint64_t)parakeet_f2i64f(x);
 }
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+/* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
+   full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
+PARAKEET_INLINE float parakeet_simd_expf(float x) {
+  float xc = x < -104.0f ? -104.0f : (x > 89.0f ? 89.0f : x);
+  float z = xc * 1.44269504088896341f;
+  int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
+  float kf = (float)k;
+  float r = (xc - kf * 0.693145751953125f) - kf * 1.4286068203094172e-6f;
+  float p = 0.0001984127f;
+  p = p * r + 0.0013888889f;
+  p = p * r + 0.0083333338f;
+  p = p * r + 0.0416666679f;
+  p = p * r + 0.1666666716f;
+  p = p * r + 0.5f;
+  p = p * r + 1.0f;
+  p = p * r + 1.0f;
+  int32_t k1 = k >> 1;
+  int32_t k2 = k - k1;
+  uint32_t u1 = (uint32_t)(k1 + 127) << 23;
+  uint32_t u2 = (uint32_t)(k2 + 127) << 23;
+  float s1, s2;
+  memcpy(&s1, &u1, 4);
+  memcpy(&s2, &u2, 4);
+  float res = (p * s1) * s2;
+  res = (x <= -103.972076416015625f) ? 0.0f : res;
+  res = (x >= 88.72283935546875f) ? (float)INFINITY : res;
+  return (x == x) ? res : x;
+}
+PARAKEET_INLINE float parakeet_simd_tanhf(float x) {
+  float ax = fabsf(x);
+  float ac = ax > 9.010913848876953f ? 9.010913848876953f : ax;
+  float z = ac * ac;
+  float num = ac * (135135.0f + z * (17325.0f + z * (378.0f + z)));
+  float den = 135135.0f + z * (62370.0f + z * (3150.0f + 28.0f * z));
+  float y_lo = num / den;
+  float e = parakeet_simd_expf(-2.0f * ac);
+  float y_hi = (1.0f - e) / (1.0f + e);
+  float y = (ax < 0.7f) ? y_lo : ((ax >= 9.010913848876953f) ? 1.0f : y_hi);
+  return (x == x) ? copysignf(y, x) : x;
+}
+PARAKEET_INLINE float parakeet_simd_logf(float x) {
+  int sub = (x > 0.0f && x < 1.1754943508222875e-38f);
+  float xs = sub ? (x * 16777216.0f) : x;
+  uint32_t u;
+  memcpy(&u, &xs, 4);
+  int32_t e = (int32_t)((u >> 23) & 0xffu) - 127 - (sub ? 24 : 0);
+  uint32_t mu = (u & 0x007fffffu) | 0x3f800000u;
+  float m;
+  memcpy(&m, &mu, 4);
+  int hi = (m >= 1.4142135623730951f);
+  m = hi ? (m * 0.5f) : m;
+  e += hi ? 1 : 0;
+  float t = (m - 1.0f) / (m + 1.0f);
+  float t2 = t * t;
+  float poly = 0.0909090936f;
+  poly = poly * t2 + 0.111111112f;
+  poly = poly * t2 + 0.142857149f;
+  poly = poly * t2 + 0.200000003f;
+  poly = poly * t2 + 0.333333343f;
+  poly = poly * t2 + 1.0f;
+  float ef = (float)e;
+  float res = (2.0f * t * poly + ef * 1.428606765330187045e-6f) + ef * 0.693145751953125f;
+  res = (x == 0.0f) ? (float)(-INFINITY) : res;
+  res = (x < 0.0f) ? (float)NAN : res;
+  res = (x == (float)INFINITY) ? (float)INFINITY : res;
+  return (x == x) ? res : x;
+}
+#endif
 """
 
 HELPERS_F64 = r"""
@@ -482,6 +551,7 @@ typedef struct parakeet_call {
   uint64_t rng_key;
   volatile int64_t rng_counter;
   int64_t dev_live; /* arrays are on the device: flush before the host touches array memory */
+  int64_t dev_out_ok; /* caller will promote PARAKEET_DEV_ONLY outputs directly to DeviceArray */
   int64_t dev_seq;  /* monotonic counter for unique synthetic PARAKEET_DEV_ONLY keys */
   int64_t blas;     /* bit 0: there is one; bit 1: it takes 64-bit integers */
   void* gemm[2];    /* cblas_sgemm, cblas_dgemm */
@@ -515,6 +585,152 @@ static void parakeet_aligned_free(void* p) {
 #endif
 }
 
+/* Thread-safe slab cache for large page-aligned host buffers (>= 64 KiB).
+   Avoids repeated OS mmap/munmap, page-fault storms, and TLB shootdowns across
+   worker cores on iterative workloads while staying bounded by PARAKEET_CPU_POOL_MB. */
+#define PARAKEET_POOL_MAX_SLOTS 64
+#define PARAKEET_POOL_MIN_BYTES 65536
+#define PARAKEET_POOL_MAX_ITEM  ((size_t)128 * 1024 * 1024)
+#define PARAKEET_POOL_DEFAULT_CAP ((size_t)512 * 1024 * 1024)
+static volatile int32_t parakeet_pool_lock_v = 0;
+static void* parakeet_pool_ptrs[PARAKEET_POOL_MAX_SLOTS];
+static size_t parakeet_pool_sizes[PARAKEET_POOL_MAX_SLOTS];
+static int parakeet_pool_count = 0;
+static size_t parakeet_pool_bytes = 0;
+static int parakeet_pool_cap_init = 0;
+static size_t parakeet_pool_cap = PARAKEET_POOL_DEFAULT_CAP;
+static uint64_t parakeet_pool_hits = 0;
+
+PARAKEET_INLINE void parakeet_pool_acquire(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  while (_InterlockedExchange((volatile long*)&parakeet_pool_lock_v, 1) != 0) {}
+#else
+  while (__atomic_exchange_n(&parakeet_pool_lock_v, 1, __ATOMIC_ACQUIRE) != 0) {}
+#endif
+}
+
+PARAKEET_INLINE void parakeet_pool_release(void) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  _InterlockedExchange((volatile long*)&parakeet_pool_lock_v, 0);
+#else
+  __atomic_store_n(&parakeet_pool_lock_v, 0, __ATOMIC_RELEASE);
+#endif
+}
+
+static size_t parakeet_pool_read_cap_locked(void) {
+  if (!parakeet_pool_cap_init) {
+    parakeet_pool_cap_init = 1;
+#if defined(_MSC_VER)
+    char* env_buf = NULL;
+    size_t env_len = 0;
+    if (_dupenv_s(&env_buf, &env_len, "PARAKEET_CPU_POOL_MB") == 0 && env_buf) {
+      char* endp = NULL;
+      unsigned long long mb = strtoull(env_buf, &endp, 10);
+      if (endp != env_buf) parakeet_pool_cap = (size_t)mb * 1024 * 1024;
+      free(env_buf);
+    }
+#else
+    const char* env_v = getenv("PARAKEET_CPU_POOL_MB");
+    if (env_v && env_v[0] != '\0') {
+      char* endp = NULL;
+      unsigned long long mb = strtoull(env_v, &endp, 10);
+      if (endp != env_v) parakeet_pool_cap = (size_t)mb * 1024 * 1024;
+    }
+#endif
+  }
+  return parakeet_pool_cap;
+}
+
+PARAKEET_EXPORT void parakeet_cpu_pool_clear(void) {
+  void* to_free[PARAKEET_POOL_MAX_SLOTS];
+  int n = 0;
+  parakeet_pool_acquire();
+  n = parakeet_pool_count;
+  for (int i = 0; i < n; ++i) to_free[i] = parakeet_pool_ptrs[i];
+  parakeet_pool_count = 0;
+  parakeet_pool_bytes = 0;
+  parakeet_pool_release();
+  for (int i = 0; i < n; ++i) parakeet_aligned_free(to_free[i]);
+}
+
+PARAKEET_EXPORT void parakeet_cpu_pool_stats(int64_t* out3) {
+  parakeet_pool_acquire();
+  out3[0] = (int64_t)parakeet_pool_count;
+  out3[1] = (int64_t)parakeet_pool_bytes;
+  out3[2] = (int64_t)parakeet_pool_hits;
+  parakeet_pool_release();
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+static void parakeet_cpu_pool_fini(void) {
+  parakeet_cpu_pool_clear();
+}
+#endif
+
+static void* parakeet_cpu_pool_alloc(size_t align, size_t size) {
+  if (align == PARAKEET_PAGE && size >= PARAKEET_POOL_MIN_BYTES && size <= PARAKEET_POOL_MAX_ITEM) {
+    void* hit = NULL;
+    parakeet_pool_acquire();
+    for (int i = parakeet_pool_count - 1; i >= 0; --i) {
+      if (parakeet_pool_sizes[i] == size) {
+        hit = parakeet_pool_ptrs[i];
+        int last = --parakeet_pool_count;
+        if (i != last) {
+          parakeet_pool_ptrs[i] = parakeet_pool_ptrs[last];
+          parakeet_pool_sizes[i] = parakeet_pool_sizes[last];
+        }
+        parakeet_pool_bytes -= size;
+        parakeet_pool_hits++;
+        break;
+      }
+    }
+    parakeet_pool_release();
+    if (hit) return hit;
+  }
+  void* p = parakeet_aligned_alloc(align, size);
+  if (!p) {
+    parakeet_cpu_pool_clear();
+    p = parakeet_aligned_alloc(align, size);
+  }
+  return p;
+}
+
+static void parakeet_cpu_pool_free(void* p, size_t size) {
+  if (!p) return;
+  if (size < PARAKEET_POOL_MIN_BYTES || size > PARAKEET_POOL_MAX_ITEM || (size & (PARAKEET_PAGE - 1)) != 0) {
+    parakeet_aligned_free(p);
+    return;
+  }
+  void* evicted[PARAKEET_POOL_MAX_SLOTS];
+  int n_evict = 0;
+  int stored = 0;
+  parakeet_pool_acquire();
+  size_t cap = parakeet_pool_read_cap_locked();
+  if (cap >= size) {
+    while (parakeet_pool_count >= PARAKEET_POOL_MAX_SLOTS || parakeet_pool_bytes + size > cap) {
+      if (parakeet_pool_count == 0) break;
+      evicted[n_evict++] = parakeet_pool_ptrs[0];
+      parakeet_pool_bytes -= parakeet_pool_sizes[0];
+      parakeet_pool_count--;
+      for (int i = 0; i < parakeet_pool_count; ++i) {
+        parakeet_pool_ptrs[i] = parakeet_pool_ptrs[i + 1];
+        parakeet_pool_sizes[i] = parakeet_pool_sizes[i + 1];
+      }
+    }
+    if (parakeet_pool_count < PARAKEET_POOL_MAX_SLOTS && parakeet_pool_bytes + size <= cap) {
+      parakeet_pool_ptrs[parakeet_pool_count] = p;
+      parakeet_pool_sizes[parakeet_pool_count] = size;
+      parakeet_pool_count++;
+      parakeet_pool_bytes += size;
+      stored = 1;
+    }
+  }
+  parakeet_pool_release();
+  for (int i = 0; i < n_evict; ++i) parakeet_aligned_free(evicted[i]);
+  if (!stored) parakeet_aligned_free(p);
+}
+
 PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
   if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
@@ -527,7 +743,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, 
   if (size >= PARAKEET_PAGE) { align = PARAKEET_PAGE; size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
   else { size = (size + 63) / 64 * 64; }
   parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
-  void* data = b ? parakeet_aligned_alloc(align, size) : NULL;
+  void* data = b ? parakeet_cpu_pool_alloc(align, size) : NULL;
   if (!b || !data) {
     free(b);
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
@@ -559,6 +775,34 @@ PARAKEET_OUTLINE int parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b,
   return 1;
 }
 
+PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
+  if (rt->device && rt->dev_out_ok && count > 0) {
+    if (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    int64_t nbytes = count * itemsize;
+    size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+    if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
+    else { size = (size + 63) / 64 * 64; }
+    parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
+    if (!b) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    /* Non-arena synthetic slot (0xFFFFFF >= PARAKEET_MAX_SLOTS) so CUDA allocates from
+       the device pool and transfers ownership directly to DeviceArray with zero host mmap/munmap. */
+    uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+    uint64_t synth = UINT64_C(0xD000000000000000) | (UINT64_C(0xFFFFFF) << 24) | seq;
+    b->data = (void*)(uintptr_t)synth;
+    b->nbytes = (int64_t)size;
+    b->refcount = 1;
+    b->flags = PARAKEET_DEV_ONLY | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
+    return b;
+  }
+  return parakeet_alloc(rt, count, itemsize, zero);
+}
+
 PARAKEET_OUTLINE void parakeet_ensure_zero(parakeet_buf* b) {
   if (b && (b->flags & PARAKEET_LAZY_ZERO)) {
     if (b->data && !(b->flags & PARAKEET_DEV_ONLY) && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
@@ -572,7 +816,7 @@ PARAKEET_INLINE void parakeet_incref(parakeet_buf* b) {
 
 PARAKEET_OUTLINE void parakeet_drop(parakeet_buf* b) {
   if (b && parakeet_atomic_add(&b->refcount, -1) == 0 && !(b->flags & PARAKEET_EXTERNAL)) {
-    if (!(b->flags & PARAKEET_DEV_ONLY)) parakeet_aligned_free(b->data);
+    if (!(b->flags & PARAKEET_DEV_ONLY)) parakeet_cpu_pool_free(b->data, (size_t)(b->nbytes > 0 ? b->nbytes : 0));
     if (!(b->flags & PARAKEET_STACK_HDR)) free(b);
   }
 }
@@ -591,7 +835,7 @@ PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
   if (!b || !(b->flags & PARAKEET_DEV_ONLY)) return 1;
   size_t size = (size_t)(b->nbytes > 0 ? b->nbytes : 1);
   size_t align = size >= PARAKEET_PAGE ? PARAKEET_PAGE : 64;
-  void* data = parakeet_aligned_alloc(align, size);
+  void* data = parakeet_cpu_pool_alloc(align, size);
   if (!data) {
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, b->nbytes, 1, 0, 0);
     return 0;
@@ -609,7 +853,15 @@ PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
 PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io) {
   int k;
   if (!b) b = parakeet_alloc(rt, 0, 1, 0);
-  if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b);
+  if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_DEV_ONLY))) {
+    if (rt->dev_out_ok && !(b->flags & (PARAKEET_EXTERNAL | PARAKEET_STACK_HDR))) {
+      io[0] = 2;
+      io[1] = (int64_t)(intptr_t)b;
+      io[2] = (int64_t)(intptr_t)b->data;
+      return;
+    }
+    parakeet_ensure_host(rt, b);
+  }
   if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b);
   for (k = 0; k < n_ext; k++) {
     if (b == exts[k]) { io[0] = 1; io[1] = k; io[2] = (int64_t)(intptr_t)b->data; return; }
@@ -710,6 +962,173 @@ PARAKEET_OUTLINE void parakeet_blas_single_thread_exit(parakeet_call* rt) {
   parakeet_atomic_cas(lk, 1, 0);
 }
 
+/* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
+   Used when BLAS is disabled (blas=False) or unavailable inside tiled CPU kernels. */
+#define PARAKEET_DEF_MICRO_GEMM(T, SFX) \
+static void parakeet_micro_gemm_##SFX( \
+    T* c, int64_t ldc, int64_t beta_one, \
+    const T* a, int64_t lda, int64_t ta, \
+    const T* b, int64_t ldb, int64_t tb, \
+    int64_t m, int64_t n, int64_t k) { \
+  if (!beta_one) { \
+    for (int64_t i = 0; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      for (int64_t j = 0; j < n; j++) ci[j] = (T)0; \
+    } \
+  } \
+  if (ta == 0 && tb == 1) { \
+    /* C[i, j] += dot(A[i, :], B[j, :]) : 4x4 register-blocked dot micro-kernel */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      const T* a0 = a + (i + 0) * lda; \
+      const T* a1 = a + (i + 1) * lda; \
+      const T* a2 = a + (i + 2) * lda; \
+      const T* a3 = a + (i + 3) * lda; \
+      int64_t j = 0; \
+      for (; j + 4 <= n; j += 4) { \
+        const T* b0 = b + (j + 0) * ldb; \
+        const T* b1 = b + (j + 1) * ldb; \
+        const T* b2 = b + (j + 2) * ldb; \
+        const T* b3 = b + (j + 3) * ldb; \
+        T s00 = 0, s01 = 0, s02 = 0, s03 = 0; \
+        T s10 = 0, s11 = 0, s12 = 0, s13 = 0; \
+        T s20 = 0, s21 = 0, s22 = 0, s23 = 0; \
+        T s30 = 0, s31 = 0, s32 = 0, s33 = 0; \
+        for (int64_t p = 0; p < k; p++) { \
+          T av0 = a0[p], av1 = a1[p], av2 = a2[p], av3 = a3[p]; \
+          T bv0 = b0[p], bv1 = b1[p], bv2 = b2[p], bv3 = b3[p]; \
+          s00 += av0 * bv0; s01 += av0 * bv1; s02 += av0 * bv2; s03 += av0 * bv3; \
+          s10 += av1 * bv0; s11 += av1 * bv1; s12 += av1 * bv2; s13 += av1 * bv3; \
+          s20 += av2 * bv0; s21 += av2 * bv1; s22 += av2 * bv2; s23 += av2 * bv3; \
+          s30 += av3 * bv0; s31 += av3 * bv1; s32 += av3 * bv2; s33 += av3 * bv3; \
+        } \
+        c[(i + 0) * ldc + j + 0] += s00; c[(i + 0) * ldc + j + 1] += s01; \
+        c[(i + 0) * ldc + j + 2] += s02; c[(i + 0) * ldc + j + 3] += s03; \
+        c[(i + 1) * ldc + j + 0] += s10; c[(i + 1) * ldc + j + 1] += s11; \
+        c[(i + 1) * ldc + j + 2] += s12; c[(i + 1) * ldc + j + 3] += s13; \
+        c[(i + 2) * ldc + j + 0] += s20; c[(i + 2) * ldc + j + 1] += s21; \
+        c[(i + 2) * ldc + j + 2] += s22; c[(i + 2) * ldc + j + 3] += s23; \
+        c[(i + 3) * ldc + j + 0] += s30; c[(i + 3) * ldc + j + 1] += s31; \
+        c[(i + 3) * ldc + j + 2] += s32; c[(i + 3) * ldc + j + 3] += s33; \
+      } \
+      for (; j < n; j++) { \
+        const T* bj = b + j * ldb; \
+        T s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+        for (int64_t p = 0; p < k; p++) { \
+          T bv = bj[p]; s0 += a0[p] * bv; s1 += a1[p] * bv; s2 += a2[p] * bv; s3 += a3[p] * bv; \
+        } \
+        c[(i + 0) * ldc + j] += s0; c[(i + 1) * ldc + j] += s1; \
+        c[(i + 2) * ldc + j] += s2; c[(i + 3) * ldc + j] += s3; \
+      } \
+    } \
+    for (; i < m; i++) { \
+      const T* ai = a + i * lda; \
+      for (int64_t j = 0; j < n; j++) { \
+        const T* bj = b + j * ldb; \
+        T s = 0; \
+        for (int64_t p = 0; p < k; p++) s += ai[p] * bj[p]; \
+        c[i * ldc + j] += s; \
+      } \
+    } \
+  } else if (ta == 0 && tb == 0) { \
+    /* C[i, j] += sum_p A[i, p] * B[p, j] : 4-row stride-1 SIMD streaming */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      T* c0 = c + (i + 0) * ldc; T* c1 = c + (i + 1) * ldc; \
+      T* c2 = c + (i + 2) * ldc; T* c3 = c + (i + 3) * ldc; \
+      const T* a0 = a + (i + 0) * lda; const T* a1 = a + (i + 1) * lda; \
+      const T* a2 = a + (i + 2) * lda; const T* a3 = a + (i + 3) * lda; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av0 = a0[p], av1 = a1[p], av2 = a2[p], av3 = a3[p]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) { \
+          T bv = bp[j]; \
+          c0[j] += av0 * bv; c1[j] += av1 * bv; c2[j] += av2 * bv; c3[j] += av3 * bv; \
+        } \
+      } \
+    } \
+    for (; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      const T* ai = a + i * lda; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av = ai[p]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) ci[j] += av * bp[j]; \
+      } \
+    } \
+  } else if (ta == 1 && tb == 0) { \
+    /* C[i, j] += sum_p A[p, i] * B[p, j] : 4-row stride-1 SIMD streaming */ \
+    int64_t i = 0; \
+    for (; i + 4 <= m; i += 4) { \
+      T* c0 = c + (i + 0) * ldc; T* c1 = c + (i + 1) * ldc; \
+      T* c2 = c + (i + 2) * ldc; T* c3 = c + (i + 3) * ldc; \
+      for (int64_t p = 0; p < k; p++) { \
+        const T* ap = a + p * lda + i; \
+        T av0 = ap[0], av1 = ap[1], av2 = ap[2], av3 = ap[3]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) { \
+          T bv = bp[j]; \
+          c0[j] += av0 * bv; c1[j] += av1 * bv; c2[j] += av2 * bv; c3[j] += av3 * bv; \
+        } \
+      } \
+    } \
+    for (; i < m; i++) { \
+      T* ci = c + i * ldc; \
+      for (int64_t p = 0; p < k; p++) { \
+        T av = a[p * lda + i]; \
+        const T* bp = b + p * ldb; \
+        for (int64_t j = 0; j < n; j++) ci[j] += av * bp[j]; \
+      } \
+    } \
+  } else { \
+    for (int64_t i = 0; i < m; i++) { \
+      for (int64_t j = 0; j < n; j++) { \
+        T s = 0; \
+        for (int64_t p = 0; p < k; p++) s += a[p * lda + i] * b[j * ldb + p]; \
+        c[i * ldc + j] += s; \
+      } \
+    } \
+  } \
+}
+
+PARAKEET_DEF_MICRO_GEMM(float, f32)
+PARAKEET_DEF_MICRO_GEMM(double, f64)
+
+PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                           parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                           parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                           int64_t m, int64_t n, int64_t k) {
+  (void)rt;
+  if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
+  if (PARAKEET_UNLIKELY(a->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(a);
+  if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
+  int64_t item = dbl ? 8 : 4;
+  int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
+  char* cp = (char*)c->data + c_off * item;
+  if (m <= 0 || n <= 0) return 1;
+  if (ldc < n) ldc = n;
+  if (k <= 0) {
+    if (!beta_one) {
+      if (ldc == n) {
+        memset(cp, 0, (size_t)(m * n * item));
+      } else {
+        for (int64_t r = 0; r < m; r++) memset(cp + r * ldc * item, 0, (size_t)(n * item));
+      }
+    }
+    return 1;
+  }
+  if (lda < a_cols) lda = a_cols;
+  if (ldb < b_cols) ldb = b_cols;
+  if (dbl) {
+    parakeet_micro_gemm_f64((double*)cp, ldc, beta_one, (const double*)a->data + a_off, lda, ta,
+                            (const double*)b->data + b_off, ldb, tb, m, n, k);
+  } else {
+    parakeet_micro_gemm_f32((float*)cp, ldc, beta_one, (const float*)a->data + a_off, lda, ta,
+                            (const float*)b->data + b_off, ldb, tb, m, n, k);
+  }
+  return 1;
+}
+
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before parakeet_parallel_for. */
@@ -717,6 +1136,9 @@ PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parak
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k) {
+  if (!rt->blas || !rt->gemm[dbl ? 1 : 0]) {
+    return parakeet_micro_gemm_acc(rt, dbl, c, c_off, ldc, beta_one, a, a_off, lda, ta, b, b_off, ldb, tb, m, n, k);
+  }
   if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
   if (PARAKEET_UNLIKELY(a->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(a);
   if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
@@ -1018,6 +1440,9 @@ PARAKEET_OUTLINE void parakeet_dev_flush(parakeet_call* rt) {
 }
 PARAKEET_OUTLINE void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b) {
   if (b && b->refcount == 1 && !(b->flags & PARAKEET_EXTERNAL) && rt->device) ((parakeet_device_fn)rt->device)(-2, b->data, 0, 0);
+}
+PARAKEET_OUTLINE void parakeet_dev_submit(parakeet_call* rt) {
+  if (rt->device) ((parakeet_device_fn)rt->device)(-7, NULL, 0, 0);
 }
 PARAKEET_OUTLINE void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write) {
   if (b && b->data && b->nbytes > 0 && rt->device) {

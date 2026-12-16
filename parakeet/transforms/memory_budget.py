@@ -5329,6 +5329,14 @@ def _find_2d_map_plan(
   return None
 
 
+_LEAF_SLOT = object()
+
+
+def _is_static_record_leaf(val: Any) -> bool:
+  """True for static dataclass metadata fields (e.g. ``str`` or ``None``) that carry zero runtime array leaves."""
+  return val is None or isinstance(val, str)
+
+
 def _flatten_runtime_result(val: Any) -> list[Any]:
   if isinstance(val, tuple):
     out: list[Any] = []
@@ -5338,19 +5346,28 @@ def _flatten_runtime_result(val: Any) -> list[Any]:
   if is_dataclass(val) and not isinstance(val, type):
     out = []
     for f in dc_fields(val):
-      out.extend(_flatten_runtime_result(getattr(val, f.name)))
+      fv = getattr(val, f.name)
+      if _is_static_record_leaf(fv):
+        continue
+      out.extend(_flatten_runtime_result(fv))
     return out
   return [val]
 
 
 def _structure_template(val: Any) -> Any:
-  """Return a container skeleton (tuples/dataclasses) with leaves replaced by None so
-  retaining a template across streaming chunks never pins DeviceArray / GPU allocations."""
+  """Return a container skeleton (tuples/dataclasses) with runtime leaves replaced by ``_LEAF_SLOT``
+  so retaining a template across streaming chunks never pins DeviceArray / GPU allocations while
+  preserving static metadata fields (like ``RaggedArray.arrow_format``)."""
   if isinstance(val, tuple):
     return tuple(_structure_template(item) for item in val)
   if is_dataclass(val) and not isinstance(val, type):
-    return type(val)(*(_structure_template(getattr(val, f.name)) for f in dc_fields(val)))
-  return None
+    return type(val)(
+      *(
+        fv if _is_static_record_leaf(fv) else _structure_template(fv)
+        for fv in (getattr(val, f.name) for f in dc_fields(val))
+      )
+    )
+  return _LEAF_SLOT
 
 
 def _materialize_host_leaf(val: Any) -> Any:
@@ -5366,11 +5383,13 @@ def _unflatten_runtime_result(template: Any, leaves: list[Any]) -> Any:
   it = iter(leaves)
 
   def _rebuild(node: Any) -> Any:
+    if node is _LEAF_SLOT:
+      return next(it)
     if isinstance(node, tuple):
       return tuple(_rebuild(item) for item in node)
     if is_dataclass(node) and not isinstance(node, type):
       return type(node)(*(_rebuild(getattr(node, f.name)) for f in dc_fields(node)))
-    return next(it)
+    return node
 
   return _rebuild(template)
 
