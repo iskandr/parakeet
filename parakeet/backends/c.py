@@ -165,6 +165,16 @@ class HostEmitter(CFamilyEmitter):
     self._simd_depth: int = 0
     self._simd_ind_vars: set[int] = set()
     self._simd_body_defs: set[int] = set()
+    self._lane_var_exprs: dict[int, str] = {}
+    self._var_read_counts: dict[int, int] = {}
+    self._strip_counter: int = 0
+
+  def var(self, v: ir.Var) -> str:
+    if self._lane_var_exprs:
+      ov = self._lane_var_exprs.get(v.uid)
+      if ov is not None:
+        return ov
+    return v.name
 
   def math_fn(self, op: str, t: ScalarType) -> str:
     if t.name == "float32" and op in ("exp", "tanh", "log"):
@@ -255,6 +265,410 @@ class HostEmitter(CFamilyEmitter):
         sym = "&" if e.op == "and" else "|"
         return f"((bool)((uint8_t)({args[0]}) {sym} (uint8_t)({args[1]})))"
     return super().prim(e)
+
+  @staticmethod
+  def _count_stmt_var_reads(stmts: list[ir.Stmt], counts: dict[int, int]) -> None:
+    for st in ir.walk_stmts(stmts):
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var):
+            counts[x.uid] = counts.get(x.uid, 0) + 1
+
+  def _analyze_outer_vector_strip(self, s: ir.ForRange):
+    """Analyze a data-parallel outer ``ForRange(simd=True, step=1)`` containing nested
+    invariant-bound scalar ``ForRange`` loops for outer-loop vector strip-mining.
+
+    Strip-mining the outer loop by ``V`` and interchanging the fixed ``0..V`` SIMD lane
+    loop inside the nested scalar loops preserves exact per-element evaluation order
+    (bit-for-bit identical floating-point results, no associativity required) while
+    hoisting uniform index/weight computations and exposing contiguous vector loads."""
+    if not any(isinstance(st, ir.ForRange) for st in s.body):
+      return None
+
+    read_bufs: dict[int, ir.Var] = {}
+    write_bufs: dict[int, ir.Var] = {}
+    all_defs: dict[int, ir.Var] = {s.var.uid: s.var}
+    has_store = False
+
+    def _check_block(stmts: list[ir.Stmt], depth: int) -> bool:
+      nonlocal has_store
+      for st in stmts:
+        if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
+          continue
+        if isinstance(st, ir.Assign):
+          if isinstance(st.var.type, BufType):
+            return False
+          for x in ir.walk_expr(st.value):
+            if isinstance(x, ir.RtCall):
+              return False
+            if isinstance(x, ir.Load):
+              read_bufs[x.buf.uid] = x.buf
+          all_defs[st.var.uid] = st.var
+          continue
+        if isinstance(st, ir.Store):
+          if depth != 0 or st.atomic is not None or st.atomic_fold is not None:
+            return False
+          for ex in (st.index, st.value):
+            for x in ir.walk_expr(ex):
+              if isinstance(x, ir.RtCall):
+                return False
+              if isinstance(x, ir.Load):
+                read_bufs[x.buf.uid] = x.buf
+          write_bufs[st.buf.uid] = st.buf
+          has_store = True
+          continue
+        if isinstance(st, ir.ForRange):
+          if not isinstance(st.step, ir.Const) or isinstance(st.step.value, bool) or st.step.value == 0:
+            return False
+          for ex in (st.start, st.stop, st.step):
+            for x in ir.walk_expr(ex):
+              if isinstance(x, ir.RtCall):
+                return False
+              if isinstance(x, ir.Load):
+                read_bufs[x.buf.uid] = x.buf
+          all_defs[st.var.uid] = st.var
+          if not _check_block(st.body, depth + 1):
+            return False
+          continue
+        return False
+      return True
+
+    if not _check_block(s.body, 0) or not has_store:
+      return None
+    if set(write_bufs) & set(read_bufs):
+      return None
+
+    # Ensure no variable defined inside s.body escapes to any statement outside s.
+    inside_reads: dict[int, int] = {}
+    self._count_stmt_var_reads(s.body, inside_reads)
+    for uid in all_defs:
+      if self._var_read_counts.get(uid, 0) > inside_reads.get(uid, 0):
+        return None
+
+    # Uniform vs varying dataflow fixed-point seeded by the outer induction variable.
+    varying: set[int] = {s.var.uid}
+    changed = True
+    while changed:
+      changed = False
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(sub, ir.Assign) and sub.var.uid not in varying:
+          if any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(sub.value)):
+            varying.add(sub.var.uid)
+            changed = True
+    if len(varying) <= 1:
+      return None
+
+    # Every nested ForRange bound and induction var must be uniform across lanes.
+    for sub in ir.walk_stmts(s.body):
+      if isinstance(sub, ir.ForRange):
+        if sub.var.uid in varying:
+          return None
+        for ex in (sub.start, sub.stop, sub.step):
+          if any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(ex)):
+            return None
+
+    # Partition each block into uniform statements, coalesced varying runs, and nested loops.
+    def _partition(stmts: list[ir.Stmt]) -> list[tuple]:
+      items: list[tuple] = []
+      cur_u: list[ir.Assign] = []
+      cur_v: list[ir.Stmt] = []
+      cur_v_reads: set[int] = set()
+      cur_v_has_store = False
+
+      def _flush() -> None:
+        nonlocal cur_u, cur_v, cur_v_reads, cur_v_has_store
+        for u in cur_u:
+          items.append(("u", u))
+        if cur_v:
+          items.append(("v", cur_v))
+        cur_u = []
+        cur_v = []
+        cur_v_reads = set()
+        cur_v_has_store = False
+
+      for st in stmts:
+        if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
+          continue
+        if isinstance(st, ir.ForRange):
+          _flush()
+          items.append(("for", st, _partition(st.body)))
+        elif isinstance(st, ir.Assign) and st.var.uid not in varying:
+          if not cur_v_has_store and st.var.uid not in cur_v_reads:
+            cur_u.append(st)
+          else:
+            _flush()
+            cur_u.append(st)
+        else:
+          cur_v.append(st)
+          if isinstance(st, ir.Store):
+            cur_v_has_store = True
+          for e in ir.stmt_exprs(st):
+            for x in ir.walk_expr(e):
+              if isinstance(x, ir.Var):
+                cur_v_reads.add(x.uid)
+      _flush()
+      return items
+
+    tree = _partition(s.body)
+
+    # A varying var needs a V-element stack array iff it is read upward-exposed in any vrun.
+    lane_arr_uids: set[int] = set()
+
+    def _collect_lane_arrs(items: list[tuple]) -> None:
+      for it in items:
+        if it[0] == "for":
+          _collect_lane_arrs(it[2])
+        elif it[0] == "v":
+          defd: set[int] = set()
+          for st in it[1]:
+            if isinstance(st, ir.Assign):
+              for x in ir.walk_expr(st.value):
+                if isinstance(x, ir.Var) and x.uid in varying and x.uid != s.var.uid and x.uid not in defd:
+                  lane_arr_uids.add(x.uid)
+              defd.add(st.var.uid)
+            elif isinstance(st, ir.Store):
+              for ex in (st.index, st.value):
+                for x in ir.walk_expr(ex):
+                  if isinstance(x, ir.Var) and x.uid in varying and x.uid != s.var.uid and x.uid not in defd:
+                    lane_arr_uids.add(x.uid)
+
+    _collect_lane_arrs(tree)
+    if len(lane_arr_uids) > 16:
+      return None
+
+    lane_arr_vars = [all_defs[uid] for uid in sorted(lane_arr_uids)]
+    width = 8 if any(v.type.bits > 32 for v in lane_arr_vars) else 16
+    return (width, tree, lane_arr_vars, lane_arr_uids, varying, list(write_bufs.values()), list(read_bufs.values()))
+
+  def _emit_outer_vector_strip(self, s: ir.ForRange, plan: tuple, out: list[str], indent: int) -> None:
+    width, tree, lane_arr_vars, lane_arr_uids, varying, write_bufs, read_bufs = plan
+    sid = self._strip_counter
+    self._strip_counter += 1
+    pad = "  " * indent
+    x0 = f"_vs{sid}_x0"
+    stop_v = f"_vs{sid}_stop"
+    xend = f"_vs{sid}_xend"
+    v_idx = f"_vs{sid}_v"
+    start_expr = self.expr(s.start)
+    stop_expr = self.expr(s.stop)
+    alias_checks = [f"((void*){self.data(w)} != (void*){self.data(r)})" for w in write_bufs for r in read_bufs]
+    guard = " && ".join([f"({x0} < {stop_v})", *alias_checks])
+
+    out.append(f"{pad}{{")
+    out.append(f"{pad}  int64_t {x0} = {start_expr};")
+    out.append(f"{pad}  int64_t {stop_v} = {stop_expr};")
+    out.append(f"{pad}  if ({guard}) {{")
+    out.append(f"{pad}    int64_t {xend} = {stop_v} - INT64_C({width});")
+    out.append(f"{pad}    for (; {x0} <= {xend}; {x0} += INT64_C({width})) {{")
+    for lv in lane_arr_vars:
+      out.append(f"{pad}      {self.ctype(lv.type)} {lv.name}_v[{width}] = {{0}};")
+
+    base_lane_map: dict[int, str] = {s.var.uid: f"({x0} + {v_idx})"}
+    for lv in lane_arr_vars:
+      base_lane_map[lv.uid] = f"{lv.name}_v[{v_idx}]"
+
+    def _inline_vlocal(e: ir.Expr, vdefs: dict[int, ir.Expr], depth: int = 4) -> ir.Expr:
+      if depth <= 0:
+        return e
+      if isinstance(e, ir.Var) and e.uid in vdefs:
+        return _inline_vlocal(vdefs[e.uid], vdefs, depth - 1)
+      if isinstance(e, ir.Prim):
+        return ir.Prim(e.op, tuple(_inline_vlocal(a, vdefs, depth - 1) for a in e.args), e.type)
+      if isinstance(e, ir.Cast):
+        return ir.Cast(_inline_vlocal(e.arg, vdefs, depth - 1), e.type)
+      return e
+
+    def _same_vexpr(a: ir.Expr, b: ir.Expr) -> bool:
+      if type(a) is not type(b):
+        return False
+      if isinstance(a, ir.Var):
+        return a.uid == b.uid  # type: ignore[union-attr]
+      if isinstance(a, ir.Const):
+        return a.type == b.type and a.value == b.value and type(a.value) is type(b.value)  # type: ignore[union-attr]
+      if isinstance(a, ir.Cast):
+        return a.type == b.type and _same_vexpr(a.arg, b.arg)  # type: ignore[union-attr]
+      if isinstance(a, ir.Prim):
+        return (
+          a.op == b.op  # type: ignore[union-attr]
+          and len(a.args) == len(b.args)  # type: ignore[union-attr]
+          and all(_same_vexpr(x, y) for x, y in zip(a.args, b.args))  # type: ignore[union-attr]
+        )
+      return False
+
+    def _is_zero_c(e: ir.Expr) -> bool:
+      return isinstance(e, ir.Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value == 0
+
+    def _is_uniform_expr(e: ir.Expr) -> bool:
+      return not any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(e))
+
+    def _extract_unit_shift(e: ir.Expr) -> tuple[ir.Expr | None, bool]:
+      """If ``e`` is ``s.var + uniform`` (or ``uniform + s.var`` or ``s.var``), return ``(uniform_off, True)``."""
+      if isinstance(e, ir.Var) and e.uid == s.var.uid:
+        return None, True
+      if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+        a, b = e.args
+        if isinstance(a, ir.Var) and a.uid == s.var.uid and _is_uniform_expr(b):
+          return b, True
+        if isinstance(b, ir.Var) and b.uid == s.var.uid and _is_uniform_expr(a):
+          return a, True
+      return None, False
+
+    def _match_clamp_unit_shift(
+      val: ir.Expr, vdefs: dict[int, ir.Expr]
+    ) -> tuple[ir.Expr, ir.Expr | None, ir.Expr] | None:
+      """If ``val`` clamps ``raw = s.var + off`` into ``[0, N - 1]`` with uniform ``off`` and ``N``,
+      return ``(raw_var_or_expr, off_expr, n_expr)``."""
+      if not (isinstance(val, ir.Prim) and val.op == "select" and len(val.args) == 3):
+        return None
+      c0 = _inline_vlocal(val.args[0], vdefs)
+      t0, f0 = val.args[1], val.args[2]
+      if not (isinstance(c0, ir.Prim) and c0.op == "lt" and len(c0.args) == 2 and _is_zero_c(c0.args[1])):
+        return None
+      if not _is_zero_c(t0):
+        return None
+      if not (isinstance(f0, ir.Prim) and f0.op == "select" and len(f0.args) == 3):
+        return None
+      c1 = _inline_vlocal(f0.args[0], vdefs)
+      t1, f1 = f0.args[1], f0.args[2]
+      if not (isinstance(c1, ir.Prim) and c1.op == "ge" and len(c1.args) == 2):
+        return None
+      raw_in = c0.args[0]
+      n_expr = c1.args[1]
+      if not _is_uniform_expr(n_expr):
+        return None
+      if not _same_vexpr(c1.args[0], raw_in):
+        return None
+      if not _same_vexpr(_inline_vlocal(f1, vdefs), raw_in):
+        return None
+      # Check t1 is N - 1
+      t1_in = _inline_vlocal(t1, vdefs)
+      if not (
+        isinstance(t1_in, ir.Prim)
+        and t1_in.op == "sub"
+        and len(t1_in.args) == 2
+        and _same_vexpr(t1_in.args[0], n_expr)
+        and isinstance(t1_in.args[1], ir.Const)
+        and not isinstance(t1_in.args[1].value, bool)
+        and t1_in.args[1].value == 1
+      ):
+        return None
+      off, ok = _extract_unit_shift(raw_in)
+      if not ok:
+        return None
+      return f1, off, n_expr
+
+    def _emit_vloop(vstmts: list[ir.Stmt], cur_indent: int, clamp_repls: dict[int, ir.Expr] | None = None) -> None:
+      cpad = "  " * cur_indent
+      out.append(f"{cpad}#if defined(__clang__)")
+      out.append(f"{cpad}#pragma clang loop vectorize(enable)")
+      out.append(f"{cpad}#elif defined(__GNUC__)")
+      out.append(f"{cpad}#pragma GCC ivdep")
+      out.append(f"{cpad}#endif")
+      out.append(f"{cpad}for (int64_t {v_idx} = 0; {v_idx} < INT64_C({width}); ++{v_idx}) {{")
+      saved_lane = self._lane_var_exprs
+      saved_depth = self._simd_depth
+      saved_ind = self._simd_ind_vars
+      saved_defs = self._simd_body_defs
+      try:
+        lmap = dict(base_lane_map)
+        self._lane_var_exprs = lmap
+        self._simd_depth = 1
+        self._simd_ind_vars = saved_ind | {s.var.uid}
+        v_defs = {st.var.uid for st in vstmts if isinstance(st, ir.Assign)} - {s.var.uid}
+        self._simd_body_defs = saved_defs | v_defs
+        declared_local: set[int] = set()
+        vpad = "  " * (cur_indent + 1)
+        for st_i, vst in enumerate(vstmts):
+          if isinstance(vst, ir.Assign):
+            val_e = clamp_repls[st_i] if (clamp_repls is not None and st_i in clamp_repls) else vst.value
+            rhs = self.expr(val_e)
+            uid = vst.var.uid
+            if uid in lane_arr_uids:
+              out.append(f"{vpad}{vst.var.name}_v[{v_idx}] = {rhs};")
+            elif uid not in declared_local:
+              declared_local.add(uid)
+              lname = f"{vst.var.name}_l"
+              out.append(f"{vpad}{self.ctype(vst.var.type)} {lname} = {rhs};")
+              lmap[uid] = lname
+            else:
+              out.append(f"{vpad}{lmap[uid]} = {rhs};")
+          elif isinstance(vst, ir.Store):
+            self.store(vst, out, vpad)
+      finally:
+        self._lane_var_exprs = saved_lane
+        self._simd_depth = saved_depth
+        self._simd_ind_vars = saved_ind
+        self._simd_body_defs = saved_defs
+      out.append(f"{cpad}}}")
+
+    def _emit_items(items: list[tuple], cur_indent: int) -> None:
+      cpad = "  " * cur_indent
+      for it in items:
+        kind = it[0]
+        if kind == "u":
+          self.assign(it[1], out, cpad)
+        elif kind == "for":
+          r: ir.ForRange = it[1]
+          rn = r.var.name
+          rs, re, rst = self.expr(r.start), self.expr(r.stop), self.expr(r.step)
+          if r.step.value > 0:
+            cond = f"{rn} < {re}"
+            inc = f"++{rn}" if r.step.value == 1 else f"{rn} += {rst}"
+          else:
+            cond = f"{rn} > {re}"
+            inc = f"--{rn}" if r.step.value == -1 else f"{rn} += {rst}"
+          out.append(f"{cpad}for ({rn} = {rs}; {cond}; {inc}) {{")
+          _emit_items(it[2], cur_indent + 1)
+          out.append(f"{cpad}}}")
+        else:
+          vstmts: list[ir.Stmt] = it[1]
+          # Detect clamped unit-stride indices so interior strips emit direct contiguous vector loads.
+          vdefs: dict[int, ir.Expr] = {}
+          clamps: list[tuple[int, ir.Expr, ir.Expr | None, ir.Expr]] = []
+          for st_i, vst in enumerate(vstmts):
+            if isinstance(vst, ir.Assign):
+              m = _match_clamp_unit_shift(vst.value, vdefs)
+              if m is not None:
+                clamps.append((st_i, m[0], m[1], m[2]))
+              vdefs[vst.var.uid] = vst.value
+          if clamps and len(clamps) <= 2:
+            conds: list[str] = []
+            repls: dict[int, ir.Expr] = {}
+            for st_i, raw_e, off_e, n_e in clamps:
+              base_s = f"({x0} + ({self.expr(off_e)}))" if off_e is not None else x0
+              n_s = self.expr(n_e)
+              conds.append(f"(({base_s} >= INT64_C(0)) && ({base_s} < ({n_s} - INT64_C({width - 1}))))")
+              repls[st_i] = raw_e
+            out.append(f"{cpad}if ({' && '.join(conds)}) {{")
+            _emit_vloop(vstmts, cur_indent + 1, repls)
+            out.append(f"{cpad}}} else {{")
+            _emit_vloop(vstmts, cur_indent + 1, None)
+            out.append(f"{cpad}}}")
+          else:
+            _emit_vloop(vstmts, cur_indent, None)
+
+    _emit_items(tree, indent + 3)
+    out.append(f"{pad}    }}")
+    out.append(f"{pad}  }}")
+    out.append(f"{pad}  for ({s.var.name} = {x0}; {s.var.name} < {stop_v}; ++{s.var.name}) {{")
+    self.for_range_body(s, out, indent + 2)
+    out.append(f"{pad}  }}")
+    out.append(f"{pad}}}")
+
+  def for_range(self, s: ir.ForRange, out: list[str], indent: int) -> None:
+    if (
+      not self._lane_var_exprs
+      and s.simd
+      and s.reduction is None
+      and isinstance(s.step, ir.Const)
+      and not isinstance(s.step.value, bool)
+      and s.step.value == 1
+    ):
+      plan = self._analyze_outer_vector_strip(s)
+      if plan is not None:
+        self._emit_outer_vector_strip(s, plan, out, indent)
+        return
+    super().for_range(s, out, indent)
 
   def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
     saved_depth = self._simd_depth
@@ -1504,6 +1918,15 @@ class HostEmitter(CFamilyEmitter):
 
   def module(self) -> str:
     fn = self.fn
+    self._var_read_counts = {}
+    for fobj in (fn, *fn.subfunctions):
+      self._count_stmt_var_reads(fobj.body, self._var_read_counts)
+      for r in fobj.results:
+        rexprs = (r.buf, r.offset, *r.shape, *r.strides) if isinstance(r, ir.ArrayResult) else (r,)
+        for e in rexprs:
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Var):
+              self._var_read_counts[x.uid] = self._var_read_counts.get(x.uid, 0) + 1
     self._analyze_device_temps()
     # which nchunks variables belong to which loop (for heavy / work / device hints)
     for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):

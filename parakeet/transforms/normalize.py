@@ -1960,6 +1960,967 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
   return changed
 
 
+def _strip_lossless_int_cast(e: Expr) -> Expr:
+  while isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and not isinstance(e.arg.type, ir.BufType):
+    if e.type.kind == e.arg.type.kind and e.type.bits == e.arg.type.bits:
+      e = e.arg
+    else:
+      break
+  return e
+
+
+def _phi_const_or_var(val: Expr, target_type, known: dict[int, Expr]) -> Expr | None:
+  if isinstance(target_type, ir.BufType):
+    return None
+  cur = _strip_lossless_int_cast(val)
+  if isinstance(cur, Var):
+    cur = known.get(cur.uid, cur)
+  if isinstance(cur, Const):
+    if cur.type.kind == target_type.kind:
+      return cur if cur.type == target_type else Const(cur.value, target_type)
+    return None
+  if isinstance(cur, Var) and not isinstance(cur.type, ir.BufType):
+    if cur.type == target_type or (cur.type.kind == target_type.kind == "i" and cur.type.bits == target_type.bits):
+      return cur
+  return None
+
+
+def _elide_invariant_loop_phis_block(
+  block: list[ir.Stmt], known: dict[int, Expr], seen_before: set[int]
+) -> tuple[list[ir.Stmt], bool]:
+  """Eliminate loop-carried scalar phi cycles whose initial values and back-edge copies all equal
+  the same loop-invariant ``Var`` or ``Const`` (e.g. ``u, nxt = nxt, u`` shape/stride swaps)."""
+  changed = False
+  out: list[ir.Stmt] = []
+  for s in block:
+    if isinstance(s, Assign):
+      uid = s.var.uid
+      resolved = _phi_const_or_var(s.value, s.var.type, known)
+      for k in [k for k, v in known.items() if k == uid or (isinstance(v, Var) and v.uid == uid)]:
+        del known[k]
+      if resolved is not None:
+        known[uid] = resolved
+      seen_before.add(uid)
+      out.append(s)
+      continue
+    if isinstance(s, If):
+      k_then = dict(known)
+      k_else = dict(known)
+      s_then = set(seen_before)
+      s_else = set(seen_before)
+      s.then[:], ct = _elide_invariant_loop_phis_block(s.then, k_then, s_then)
+      s.orelse[:], ce = _elide_invariant_loop_phis_block(s.orelse, k_else, s_else)
+      changed |= ct or ce
+      mut: set[int] = set()
+      for sub in ir.walk_stmts([*s.then, *s.orelse]):
+        for v in ir.stmt_defs(sub):
+          mut.add(v.uid)
+      for k in [k for k, v in known.items() if k in mut or (isinstance(v, Var) and v.uid in mut)]:
+        if k in k_then and k in k_else and _ekey(k_then[k]) == _ekey(k_else[k]):
+          known[k] = k_then[k]
+        else:
+          del known[k]
+      seen_before |= mut
+      out.append(s)
+      continue
+    if isinstance(s, (ir.ForRange, ir.While)):
+      non_assign_defs: set[int] = set()
+      assign_by_uid: dict[int, list[Expr]] = {}
+      var_by_uid: dict[int, Var] = {}
+      if isinstance(s, ir.ForRange):
+        non_assign_defs.add(s.var.uid)
+      top_level_assigned: set[int] = set()
+      for st in s.body:
+        if isinstance(st, Assign):
+          top_level_assigned.add(st.var.uid)
+      for st in ir.walk_stmts(s.body):
+        if isinstance(st, Assign):
+          assign_by_uid.setdefault(st.var.uid, []).append(st.value)
+          var_by_uid[st.var.uid] = st.var
+        else:
+          for v in ir.stmt_defs(st):
+            non_assign_defs.add(v.uid)
+      all_mut = non_assign_defs | set(assign_by_uid)
+
+      body_single_def: dict[int, Expr] = {}
+      for u, vals in assign_by_uid.items():
+        if len(vals) == 1 and u not in seen_before and u not in non_assign_defs and u in top_level_assigned:
+          body_single_def[u] = _strip_lossless_int_cast(vals[0])
+
+      groups: dict[object, tuple[Expr, list[int]]] = {}
+      for u in assign_by_uid:
+        if u not in known or u in non_assign_defs:
+          continue
+        v = var_by_uid[u]
+        if isinstance(v.type, ir.BufType):
+          continue
+        init_e = known[u]
+        if isinstance(init_e, Var) and init_e.uid in all_mut:
+          continue
+        key = _ekey(init_e)
+        if key not in groups:
+          groups[key] = (init_e, [])
+        groups[key][1].append(u)
+
+      repl: dict[int, Expr] = {}
+      for key, (init_e, uids) in groups.items():
+        surviving = set(uids)
+        while surviving:
+          bad: set[int] = set()
+          for u in surviving:
+            for rhs in assign_by_uid[u]:
+              cur = _strip_lossless_int_cast(rhs)
+              visited: set[int] = set()
+              while isinstance(cur, Var) and cur.uid in body_single_def and cur.uid not in visited:
+                visited.add(cur.uid)
+                cur = body_single_def[cur.uid]
+              if isinstance(cur, Var) and cur.uid in surviving:
+                continue
+              if _ekey(cur) == key:
+                continue
+              bad.add(u)
+              break
+          if not bad:
+            break
+          surviving -= bad
+        for u in surviving:
+          v = var_by_uid[u]
+          if isinstance(init_e, Const):
+            repl[u] = init_e if init_e.type == v.type else Const(init_e.value, v.type)
+          else:
+            repl[u] = init_e
+
+      if repl:
+        changed = True
+        drop_uids = set(repl)
+
+        def _drop_dead_phi_assigns(stmts: list[ir.Stmt]) -> list[ir.Stmt]:
+          kept_s: list[ir.Stmt] = []
+          for st in stmts:
+            if isinstance(st, Assign) and st.var.uid in drop_uids:
+              continue
+            for sb in ir.sub_blocks(st):
+              sb[:] = _drop_dead_phi_assigns(sb)
+            kept_s.append(st)
+          return kept_s
+
+        s.body[:] = _drop_dead_phi_assigns(s.body)
+        _subst_buf_vars_in_stmts(s.body, repl)
+
+      # Recurse into loop body with non-mutated outer known values
+      inner_known = {
+        k: v
+        for k, v in known.items()
+        if (k not in all_mut or k in repl) and not (isinstance(v, Var) and v.uid in all_mut)
+      }
+      inner_seen = set(seen_before) | ({s.var.uid} if isinstance(s, ir.ForRange) else set())
+      s.body[:], inner_ch = _elide_invariant_loop_phis_block(s.body, inner_known, inner_seen)
+      changed |= inner_ch
+
+      truly_mut = all_mut - set(repl)
+      for k in [k for k, v in known.items() if k in truly_mut or (isinstance(v, Var) and v.uid in truly_mut)]:
+        del known[k]
+      seen_before |= all_mut
+      out.append(s)
+      continue
+
+    # Recurse into sub-blocks of other statements (e.g. IndexMap containing ForRange)
+    stmt_mut: set[int] = set()
+    for sub in ir.walk_stmts([s]):
+      for v in ir.stmt_defs(sub):
+        stmt_mut.add(v.uid)
+    for b in ir.sub_blocks(s):
+      b[:], sub_ch = _elide_invariant_loop_phis_block(b, dict(known), set(seen_before))
+      changed |= sub_ch
+    for k in [k for k, v in known.items() if k in stmt_mut or (isinstance(v, Var) and v.uid in stmt_mut)]:
+      del known[k]
+    seen_before |= stmt_mut
+    out.append(s)
+  return out, changed
+
+
+def elide_invariant_loop_phis(fn: ir.Function) -> bool:
+  """Eliminate loop-carried scalar phi cycles that always hold a loop-invariant value."""
+  seen: set[int] = set()
+  for p in fn.params:
+    if isinstance(p, Var):
+      seen.add(p.uid)
+    else:
+      seen.add(p.buf.uid)
+      seen.add(p.offset.uid)
+      for d in p.shape:
+        seen.add(d.uid)
+      if p.strides:
+        for st in p.strides:
+          seen.add(st.uid)
+  fn.body[:], changed = _elide_invariant_loop_phis_block(fn.body, {}, seen)
+  return changed
+
+
+_NO_SPEC_OPS = frozenset({"div", "floordiv", "mod", "rem", "fmod"})
+
+
+def _is_speculatable_scalar(e: Expr) -> bool:
+  for x in ir.walk_expr(e):
+    if isinstance(x, (ir.Load, ir.RtCall, ir.Null)):
+      return False
+    if isinstance(x, ir.Prim) and x.op in _NO_SPEC_OPS:
+      return False
+    if isinstance(x.type, ir.BufType):
+      return False
+  return True
+
+
+def _stmts_upward_reads(stmts: list[ir.Stmt]) -> set[int]:
+  """Variables read in ``stmts`` that may read a value defined before ``stmts``."""
+  reads: set[int] = set()
+  defd: set[int] = set()
+  for st in stmts:
+    if isinstance(st, Assign):
+      for x in ir.walk_expr(st.value):
+        if isinstance(x, Var) and x.uid not in defd:
+          reads.add(x.uid)
+      defd.add(st.var.uid)
+    elif isinstance(st, If):
+      for x in ir.walk_expr(st.cond):
+        if isinstance(x, Var) and x.uid not in defd:
+          reads.add(x.uid)
+      reads |= _stmts_upward_reads(st.then) - defd
+      reads |= _stmts_upward_reads(st.orelse) - defd
+    else:
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var) and x.uid not in defd:
+            reads.add(x.uid)
+      for sb in ir.sub_blocks(st):
+        reads |= _stmts_upward_reads(sb) - defd
+      for v in ir.stmt_defs(st):
+        defd.add(v.uid)
+  return reads
+
+
+def _eval_pure_branch(stmts: list[ir.Stmt]) -> dict[int, tuple[Var, Expr]] | None:
+  """Symbolically evaluate a straight-line block of pure speculatable scalar ``Assign``s."""
+  env: dict[int, tuple[Var, Expr]] = {}
+  repl: dict[int, Expr] = {}
+  for st in stmts:
+    if not isinstance(st, Assign) or isinstance(st.var.type, ir.BufType):
+      return None
+    if not _is_speculatable_scalar(st.value):
+      return None
+    val = subst_expr(st.value, repl) if repl else st.value
+    env[st.var.uid] = (st.var, val)
+    repl[st.var.uid] = val
+  return env
+
+
+def _if_convert_scalar_block(stmts: list[ir.Stmt], live_after: set[int]) -> tuple[list[ir.Stmt], bool]:
+  """Convert pure speculatable scalar ``If`` diamonds (including nested clamps) into ``Select``."""
+  changed = False
+  n = len(stmts)
+  # Precompute upward-exposed live-after sets backwards so branch-local temps never appear live
+  after_reads: list[set[int]] = [set() for _ in range(n + 1)]
+  after_reads[n] = set(live_after)
+  for i in range(n - 1, -1, -1):
+    st = stmts[i]
+    if isinstance(st, Assign):
+      cur = (after_reads[i + 1] - {st.var.uid}) | {x.uid for x in ir.walk_expr(st.value) if isinstance(x, Var)}
+    else:
+      cur = after_reads[i + 1] | _stmts_upward_reads([st])
+    after_reads[i] = cur
+
+  out: list[ir.Stmt] = []
+  for idx, st in enumerate(stmts):
+    if isinstance(st, If):
+      tail_live = after_reads[idx + 1]
+      st.then[:], ct = _if_convert_scalar_block(st.then, tail_live)
+      st.orelse[:], ce = _if_convert_scalar_block(st.orelse, tail_live)
+      changed |= ct or ce
+      if st.then and st.orelse and _is_speculatable_scalar(st.cond):
+        t_env = _eval_pure_branch(st.then)
+        e_env = _eval_pure_branch(st.orelse)
+        if t_env is not None and e_env is not None:
+          common = set(t_env) & set(e_env)
+          only_one = (set(t_env) ^ set(e_env)) & tail_live
+          if common and not only_one and len(common) <= 4:
+            # Emit Select for each variable defined on both branches (preserve then-branch order)
+            emitted: set[int] = set()
+            for sub in st.then:
+              if isinstance(sub, Assign) and sub.var.uid in common and sub.var.uid not in emitted:
+                uid = sub.var.uid
+                emitted.add(uid)
+                v, tv = t_env[uid]
+                _, ev = e_env[uid]
+                out.append(Assign(v, ir.Prim("select", (st.cond, tv, ev), v.type)))
+            changed = True
+            continue
+    elif isinstance(st, ir.ForRange):
+      loop_live = after_reads[idx + 1] | _stmts_upward_reads(st.body)
+      st.body[:], cb = _if_convert_scalar_block(st.body, loop_live)
+      changed |= cb
+    elif isinstance(st, IndexReduce):
+      fold_reads: set[int] = set()
+      for f in st.folds:
+        for ex in (f.value, *(c.value for c in f.carries)):
+          for x in ir.walk_expr(ex):
+            if isinstance(x, Var):
+              fold_reads.add(x.uid)
+      body_live = fold_reads | _stmts_upward_reads(st.body)
+      st.body[:], cb = _if_convert_scalar_block(st.body, body_live)
+      changed |= cb
+      if st.pre:
+        where_reads = {x.uid for x in ir.walk_expr(st.where) if isinstance(x, Var)} if st.where is not None else set()
+        pre_live = where_reads | _stmts_upward_reads(st.body) | fold_reads | after_reads[idx + 1]
+        st.pre[:], cp = _if_convert_scalar_block(st.pre, pre_live)
+        changed |= cp
+    out.append(st)
+  return out, changed
+
+
+def _is_zero_const_expr(e: Expr) -> bool:
+  return isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value == 0
+
+
+def _match_clamp_0_n(e: Expr, n_expr: Expr, facts: IndexFacts) -> bool:
+  """Return True if ``e`` clamps an integer into ``[0, n_expr - 1]`` (assuming ``n_expr > 0``)."""
+  e = _strip_lossless_int_cast(e)
+  if not isinstance(e, ir.Prim):
+    return False
+  n_minus_1 = isub(n_expr, ONE)
+  # min(max(x, 0), N - 1) or max(min(x, N - 1), 0)
+  if e.op == "min" and len(e.args) == 2:
+    a, b = e.args
+    for hi, lo_side in ((a, b), (b, a)):
+      if facts.same_expr(hi, n_minus_1) and isinstance(lo_side, ir.Prim) and lo_side.op == "max":
+        if any(_is_zero_const_expr(x) for x in lo_side.args):
+          return True
+  if e.op == "max" and len(e.args) == 2:
+    a, b = e.args
+    for lo, hi_side in ((a, b), (b, a)):
+      if _is_zero_const_expr(lo) and isinstance(hi_side, ir.Prim) and hi_side.op == "min":
+        if any(facts.same_expr(x, n_minus_1) for x in hi_side.args):
+          return True
+  if e.op != "select" or len(e.args) != 3:
+    return False
+  cond, t_val, f_val = e.args
+  if not isinstance(cond, ir.Prim) or len(cond.args) != 2:
+    return False
+
+  def _is_lt_zero(c: ir.Prim) -> Expr | None:
+    if c.op == "lt" and _is_zero_const_expr(c.args[1]):
+      return c.args[0]
+    if c.op == "gt" and _is_zero_const_expr(c.args[0]):
+      return c.args[1]
+    return None
+
+  def _is_ge_n(c: ir.Prim) -> Expr | None:
+    if c.op == "ge" and facts.same_expr(c.args[1], n_expr):
+      return c.args[0]
+    if c.op == "gt" and facts.same_expr(c.args[1], n_minus_1):
+      return c.args[0]
+    if c.op == "le" and facts.same_expr(c.args[0], n_expr):
+      return c.args[1]
+    if c.op == "lt" and facts.same_expr(c.args[0], n_minus_1):
+      return c.args[1]
+    return None
+
+  # Pattern 1: select(x < 0, 0, select(x >= N, N - 1, x))
+  x0 = _is_lt_zero(cond)
+  if x0 is not None and _is_zero_const_expr(t_val):
+    inner = _strip_lossless_int_cast(f_val)
+    if isinstance(inner, ir.Prim) and inner.op == "select" and len(inner.args) == 3:
+      ic, it, if_ = inner.args
+      if isinstance(ic, ir.Prim) and len(ic.args) == 2:
+        x1 = _is_ge_n(ic)
+        if x1 is not None and facts.same_expr(x0, x1) and facts.same_expr(it, n_minus_1) and facts.same_expr(if_, x0):
+          return True
+  # Pattern 2: select(x >= N, N - 1, select(x < 0, 0, x))
+  x0 = _is_ge_n(cond)
+  if x0 is not None and facts.same_expr(t_val, n_minus_1):
+    inner = _strip_lossless_int_cast(f_val)
+    if isinstance(inner, ir.Prim) and inner.op == "select" and len(inner.args) == 3:
+      ic, it, if_ = inner.args
+      if isinstance(ic, ir.Prim) and len(ic.args) == 2:
+        x1 = _is_lt_zero(ic)
+        if x1 is not None and facts.same_expr(x0, x1) and _is_zero_const_expr(it) and facts.same_expr(if_, x0):
+          return True
+  return False
+
+
+def _affine_const_val(e: Expr, facts: IndexFacts) -> int | None:
+  terms = facts.affine(e).terms
+  if not terms:
+    return 0
+  if len(terms) == 1 and terms[0][0] == ():
+    return int(terms[0][1])
+  return None
+
+
+def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None = None) -> bool:
+  c = _affine_const_val(e, facts)
+  if c is not None:
+    return c >= 0
+  if nonneg_uids and isinstance(e, Var) and e.uid in nonneg_uids:
+    return True
+  info, deps = facts.dim_info(e)
+  return not deps and info.lo >= 0
+
+
+def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) -> bool:
+  c = _affine_const_val(e, facts)
+  if c is not None:
+    return c > 0
+  info, deps = facts.dim_info(e)
+  if not deps and info.lo >= 1:
+    return True
+  ke = facts.expr_key(e)
+  for d in bound_dims.values():
+    if facts.expr_key(d) == ke:
+      return True
+  return False
+
+
+def _proven_in_range_inner(
+  expr: Expr,
+  n_expr: Expr,
+  local_defs: dict[int, Expr],
+  bound_dims: dict[int, Expr],
+  range_bounds: dict[int, tuple[Expr, Expr]],
+  facts: IndexFacts,
+) -> bool:
+  """Return True if ``0 <= expr < n_expr`` is provably satisfied under enclosing loop bounds."""
+  e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
+  # 1. Clamped expression: clamp(x, 0, N - 1) with N > 0
+  if _is_positive_sym(n_expr, bound_dims, facts) and _match_clamp_0_n(e, n_expr, facts):
+    return True
+  # 2. Affine shift of a single bounded loop variable: v + off where lo <= v < hi
+  aff = facts.affine(e)
+  v_hit: tuple[int, int] | None = None
+  for term, coeff in aff.terms:
+    if len(term) == 1 and term[0][0] == "v" and term[0][1] in range_bounds:
+      if v_hit is not None or coeff != 1:
+        v_hit = None
+        break
+      v_hit = (term[0][1], coeff)
+    elif any(k == "v" and uid in range_bounds for k, uid in term):
+      v_hit = None
+      break
+  if v_hit is not None:
+    v_uid, _ = v_hit
+    lo, hi = range_bounds[v_uid]
+    v_var = facts.vars_by_uid.get(v_uid)
+    if v_var is not None:
+      # Inside a loop `lo <= v < hi` with `lo >= 0`, executing the body implies `hi > lo >= 0`;
+      # thus if `hi` resolves to `max(A, 0)`, then `A > 0` and `hi == A` identically.
+      hi_eff = hi
+      if _is_expr_nonneg_sym(lo, facts):
+        hi_u = _strip_lossless_int_cast(hi_eff)
+        seen_hi: set[int] = set()
+        while isinstance(hi_u, Var) and hi_u.uid not in seen_hi:
+          seen_hi.add(hi_u.uid)
+          d = local_defs.get(hi_u.uid, facts.defs.get(hi_u.uid))
+          if d is None:
+            break
+          hi_u = _strip_lossless_int_cast(d)
+        if isinstance(hi_u, ir.Prim) and hi_u.op == "max" and len(hi_u.args) == 2:
+          if _is_zero_const_expr(hi_u.args[1]):
+            hi_eff = hi_u.args[0]
+          elif _is_zero_const_expr(hi_u.args[0]):
+            hi_eff = hi_u.args[1]
+      off = isub(e, v_var)
+      lo_shifted = iadd(lo, off)
+      hi_shifted = iadd(hi_eff, off)
+      if _is_expr_nonneg_sym(lo_shifted, facts) and _is_expr_nonneg_sym(isub(n_expr, hi_shifted), facts):
+        return True
+  return False
+
+
+def _elim_inner_bounds_block(
+  stmts: list[ir.Stmt],
+  bound_dims: dict[int, Expr],
+  range_bounds: dict[int, tuple[Expr, Expr]],
+  facts: IndexFacts,
+  local_defs: dict[int, Expr] | None = None,
+  proven_in: dict[int, Expr] | None = None,
+) -> bool:
+  """Eliminate provably-redundant negative-index wraparounds and bounds ``Check``s inside
+  operator bodies and nested ``ForRange`` loops (including clamped and signed-range indices)."""
+  changed = False
+  ldefs = {} if local_defs is None else dict(local_defs)
+  pin = {} if proven_in is None else dict(proven_in)
+  # Track variables assigned more than once in this block so ldefs stays sound
+  mut_counts: dict[int, int] = {}
+  for st in ir.walk_stmts(stmts):
+    for v in ir.stmt_defs(st):
+      mut_counts[v.uid] = mut_counts.get(v.uid, 0) + 1
+
+  out: list[ir.Stmt] = []
+  for st in stmts:
+    if isinstance(st, Assign):
+      val = st.value
+      # Recognize negative-index normalization: select(raw < 0, raw + N, raw)
+      if (
+        isinstance(val, ir.Prim)
+        and val.op == "select"
+        and len(val.args) == 3
+        and isinstance(val.args[0], ir.Prim)
+        and val.args[0].op == "lt"
+        and len(val.args[0].args) == 2
+        and _is_zero_const_expr(val.args[0].args[1])
+      ):
+        raw = val.args[0].args[0]
+        t_br, f_br = val.args[1], val.args[2]
+        if (
+          isinstance(t_br, ir.Prim)
+          and t_br.op == "add"
+          and len(t_br.args) == 2
+          and facts.same_expr(t_br.args[0], raw)
+          and facts.same_expr(f_br, raw)
+        ):
+          n_expr = t_br.args[1]
+          if _proven_in_range_inner(raw, n_expr, ldefs, bound_dims, range_bounds, facts):
+            st = Assign(st.var, raw)
+            pin[st.var.uid] = n_expr
+            changed = True
+      if mut_counts.get(st.var.uid, 0) == 1 and is_pure_expr(st.value):
+        ldefs[st.var.uid] = st.value
+      out.append(st)
+      continue
+    if isinstance(st, Check) and is_pure_expr(st.cond):
+      c = _strip_lossless_int_cast(st.cond)
+      conjs = list(c.args) if (isinstance(c, ir.Prim) and c.op == "and" and len(c.args) == 2) else [c]
+      # Check if every conjunct is implied by 0 <= x < N
+      ge_var: Expr | None = None
+      lt_pair: tuple[Expr, Expr] | None = None
+      all_ok = True
+      for conj in conjs:
+        if isinstance(conj, ir.Prim) and conj.op == "ge" and len(conj.args) == 2 and _is_zero_const_expr(conj.args[1]):
+          ge_var = conj.args[0]
+        elif isinstance(conj, ir.Prim) and conj.op == "lt" and len(conj.args) == 2:
+          lt_pair = (conj.args[0], conj.args[1])
+        else:
+          all_ok = False
+          break
+      if all_ok and lt_pair is not None:
+        lx, n_expr = lt_pair
+        if ge_var is None or facts.same_expr(ge_var, lx):
+          ok = (
+            isinstance(lx, Var) and lx.uid in pin and facts.same_expr(pin[lx.uid], n_expr)
+          ) or _proven_in_range_inner(lx, n_expr, ldefs, bound_dims, range_bounds, facts)
+          if ok:
+            changed = True
+            continue
+      out.append(st)
+      continue
+    if isinstance(st, ir.ForRange):
+      inner_rb = dict(range_bounds)
+      if isinstance(st.step, Const) and not isinstance(st.step.value, bool) and st.step.value == 1:
+        facts.note_var(st.var)
+        inner_rb[st.var.uid] = (st.start, st.stop)
+      inner_ch = _elim_inner_bounds_block(st.body, bound_dims, inner_rb, facts, ldefs, pin)
+      changed |= inner_ch
+      out.append(st)
+      continue
+    if isinstance(st, IndexReduce):
+      inner_bd = dict(bound_dims)
+      inner_rb = dict(range_bounds)
+      for v, d in zip(st.index, st.shape, strict=True):
+        facts.note_var(v)
+        inner_bd[v.uid] = d
+        inner_rb[v.uid] = (ZERO, d)
+      if st.pre:
+        changed |= _elim_inner_bounds_block(st.pre, inner_bd, inner_rb, facts, ldefs, pin)
+      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin)
+      out.append(st)
+      continue
+    out.append(st)
+  if changed:
+    stmts[:] = out
+  return changed
+
+
+def _const_nonneg_int(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: int = 6) -> int | None:
+  if depth <= 0:
+    return None
+  e = _strip_lossless_int_cast(e)
+  if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and 0 <= e.value < (1 << 60):
+    return int(e.value)
+  if isinstance(e, Var):
+    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    if d is not None:
+      return _const_nonneg_int(d, ldefs, facts, depth - 1)
+  return None
+
+
+def _is_nonneg_uncond(
+  e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int], depth: int = 6
+) -> bool:
+  if depth <= 0:
+    return False
+  e = _strip_lossless_int_cast(e)
+  if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
+    return e.value >= 0
+  if isinstance(e, Var):
+    if e.uid in nonneg_uids:
+      return True
+    info, deps = facts.dim_info(e)
+    if not deps and info.lo >= 0:
+      return True
+    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    if d is not None:
+      return _is_nonneg_uncond(d, ldefs, facts, nonneg_uids, depth - 1)
+    return False
+  if isinstance(e, ir.Prim) and e.op == "max" and len(e.args) == 2:
+    if _is_zero_const_expr(e.args[0]) or _is_zero_const_expr(e.args[1]):
+      return True
+  info, deps = facts.dim_info(e)
+  return not deps and info.lo >= 0
+
+
+def _match_min_const(e: Expr, base: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: int = 6) -> int | None:
+  if depth <= 0:
+    return None
+  e = _strip_lossless_int_cast(e)
+  if isinstance(e, Var):
+    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    if d is not None:
+      return _match_min_const(d, base, ldefs, facts, depth - 1)
+    return None
+  if isinstance(e, ir.Prim) and e.op == "min" and len(e.args) == 2:
+    a, b = e.args
+    if facts.expr_key(a) == facts.expr_key(base):
+      return _const_nonneg_int(b, ldefs, facts, depth - 1)
+    if facts.expr_key(b) == facts.expr_key(base):
+      return _const_nonneg_int(a, ldefs, facts, depth - 1)
+  return None
+
+
+def _extract_clamped_sub(
+  e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int], depth: int = 8
+) -> tuple[Expr, int] | None:
+  """Recognize integer slice-length expressions algebraically equal to ``max(N - k, 0)``
+  for unconditionally non-negative ``N >= 0`` and constant ``k >= 0``."""
+  if depth <= 0:
+    return None
+  e = _strip_lossless_int_cast(e)
+  if isinstance(e, Var):
+    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    if d is not None:
+      return _extract_clamped_sub(d, ldefs, facts, nonneg_uids, depth - 1)
+    return None
+  if not (isinstance(e, ir.Prim) and e.op == "max" and len(e.args) == 2):
+    return None
+  if _is_zero_const_expr(e.args[1]):
+    inner = e.args[0]
+  elif _is_zero_const_expr(e.args[0]):
+    inner = e.args[1]
+  else:
+    return None
+  inner_u = _strip_lossless_int_cast(inner)
+  seen: set[int] = set()
+  while isinstance(inner_u, Var) and inner_u.uid not in seen:
+    seen.add(inner_u.uid)
+    d = ldefs.get(inner_u.uid, facts.defs.get(inner_u.uid))
+    if d is None:
+      break
+    inner_u = _strip_lossless_int_cast(d)
+
+  # Case 1: affine form N - k (covers N + -k, (N - a) - b, N, etc.)
+  aff = facts.affine(inner_u)
+  if len(aff.terms) == 1:
+    t0, c0 = aff.terms[0]
+    if len(t0) == 1 and t0[0][0] == "v" and c0 == 1:
+      nv = facts.vars_by_uid.get(t0[0][1])
+      if nv is not None and _is_nonneg_uncond(nv, ldefs, facts, nonneg_uids):
+        return nv, 0
+  elif len(aff.terms) == 2:
+    (t0, c0), (t1, c1) = aff.terms
+    nv_uid: int | None = None
+    k_val: int | None = None
+    if t0 == () and len(t1) == 1 and t1[0][0] == "v" and c1 == 1:
+      k_val, nv_uid = -int(c0), t1[0][1]
+    elif t1 == () and len(t0) == 1 and t0[0][0] == "v" and c0 == 1:
+      k_val, nv_uid = -int(c1), t0[0][1]
+    if nv_uid is not None and k_val is not None and 0 <= k_val < (1 << 60):
+      nv = facts.vars_by_uid.get(nv_uid)
+      if nv is not None and _is_nonneg_uncond(nv, ldefs, facts, nonneg_uids):
+        return nv, k_val
+
+  # Case 2: sub(lhs, rhs) where lhs is N or max(N - a, 0) and rhs is const b or min(b, N)
+  if isinstance(inner_u, ir.Prim) and inner_u.op == "sub" and len(inner_u.args) == 2:
+    lhs, rhs = inner_u.args
+    if _is_nonneg_uncond(lhs, ldefs, facts, nonneg_uids):
+      k_min = _match_min_const(rhs, lhs, ldefs, facts, depth - 1)
+      if k_min is not None:
+        return lhs, k_min
+    sub_l = _extract_clamped_sub(lhs, ldefs, facts, nonneg_uids, depth - 1)
+    if sub_l is not None:
+      base, a = sub_l
+      b = _const_nonneg_int(rhs, ldefs, facts, depth - 1)
+      if b is None:
+        b = _match_min_const(rhs, base, ldefs, facts, depth - 1)
+      if b is not None and a + b < (1 << 60):
+        return base, a + b
+  return None
+
+
+def _is_canonical_clamped_sub(e: Expr, base: Expr, k: int) -> bool:
+  if k == 0:
+    return isinstance(e, Var) and isinstance(base, Var) and e.uid == base.uid
+  if not (isinstance(e, ir.Prim) and e.op == "max" and len(e.args) == 2 and _is_zero_const_expr(e.args[1])):
+    return False
+  sub = e.args[0]
+  if not (isinstance(sub, ir.Prim) and sub.op == "sub" and len(sub.args) == 2):
+    return False
+  return (
+    _ekey(sub.args[0]) == _ekey(base)
+    and isinstance(sub.args[1], Const)
+    and not isinstance(sub.args[1].value, bool)
+    and sub.args[1].value == k
+  )
+
+
+def _match_bmul_dim(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: int = 4) -> Expr | None:
+  """If ``e`` is ``select(dim == 1, 0, 1)``, return ``dim``."""
+  if depth <= 0:
+    return None
+  e = _strip_lossless_int_cast(e)
+  if isinstance(e, Var):
+    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    if d is not None:
+      return _match_bmul_dim(d, ldefs, facts, depth - 1)
+    return None
+  if not (isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3):
+    return None
+  cond, t_v, f_v = e.args
+  if not (
+    _is_zero_const_expr(t_v)
+    and isinstance(f_v, Const)
+    and not isinstance(f_v.value, bool)
+    and f_v.value == 1
+    and isinstance(cond, ir.Prim)
+    and cond.op == "eq"
+    and len(cond.args) == 2
+  ):
+    return None
+  a, b = cond.args
+  if isinstance(b, Const) and not isinstance(b.value, bool) and b.value == 1:
+    return a
+  if isinstance(a, Const) and not isinstance(a.value, bool) and a.value == 1:
+    return b
+  return None
+
+
+def _inline_by_defs(e: Expr, ldefs: dict[int, Expr], depth: int = 12) -> Expr:
+  """Substitute only pure ``Assign`` definitions in ``ldefs`` (never ``Check``-derived equalities)."""
+  if depth <= 0:
+    return e
+  if isinstance(e, Var):
+    d = ldefs.get(e.uid)
+    return _inline_by_defs(d, ldefs, depth - 1) if d is not None else e
+  if isinstance(e, ir.Cast):
+    return ir.Cast(_inline_by_defs(e.arg, ldefs, depth - 1), e.type)
+  if isinstance(e, ir.Prim):
+    return ir.Prim(e.op, tuple(_inline_by_defs(a, ldefs, depth - 1) for a in e.args), e.type)
+  return e
+
+
+def _same_by_defs(a: Expr, b: Expr, ldefs: dict[int, Expr]) -> bool:
+  """True iff ``a`` and ``b`` are structurally identical after pure ``Assign`` substitution."""
+  return _ekey(_inline_by_defs(a, ldefs)) == _ekey(_inline_by_defs(b, ldefs))
+
+
+def _is_trivial_broadcast_check(cond: Expr, ldefs: dict[int, Expr]) -> bool:
+  """True when ``cond`` is a disjunction containing ``eq(A, B)`` where ``A`` and ``B``
+  are algebraically identical by pure ``Assign`` definitions alone (never consulting
+  ``Check``-derived equalities, which would circularly delete the ``Check`` itself)."""
+  if not isinstance(cond, ir.Prim):
+    return False
+  if cond.op == "eq" and len(cond.args) == 2:
+    return _same_by_defs(cond.args[0], cond.args[1], ldefs)
+  if cond.op == "or" and len(cond.args) == 2:
+    return _is_trivial_broadcast_check(cond.args[0], ldefs) or _is_trivial_broadcast_check(cond.args[1], ldefs)
+  return False
+
+
+def _strip_unit_bmul_expr(
+  e: Expr, bound_dims: dict[int, Expr], ldefs: dict[int, Expr], facts: IndexFacts
+) -> tuple[Expr, bool]:
+  """Simplify ``idx * select(dim == 1, 0, 1)`` to ``idx`` when ``0 <= idx < dim``."""
+  if isinstance(e, ir.Prim):
+    ch = False
+    new_args: list[Expr] = []
+    for a in e.args:
+      na, c = _strip_unit_bmul_expr(a, bound_dims, ldefs, facts)
+      new_args.append(na)
+      ch |= c
+    if e.op == "mul" and len(new_args) == 2:
+      a, b = new_args
+      for idx_cand, bmul_cand in ((a, b), (b, a)):
+        if isinstance(idx_cand, Var) and idx_cand.uid in bound_dims:
+          bdim = _match_bmul_dim(bmul_cand, ldefs, facts)
+          if bdim is not None and _same_by_defs(bdim, bound_dims[idx_cand.uid], ldefs):
+            return idx_cand, True
+    return (ir.Prim(e.op, tuple(new_args), e.type), True) if ch else (e, False)
+  if isinstance(e, ir.Cast):
+    na, ch = _strip_unit_bmul_expr(e.arg, bound_dims, ldefs, facts)
+    return (ir.Cast(na, e.type), True) if ch else (e, False)
+  if isinstance(e, Load):
+    ni, ch = _strip_unit_bmul_expr(e.index, bound_dims, ldefs, facts)
+    return (Load(e.buf, ni), True) if ch else (e, False)
+  if isinstance(e, ir.RtCall):
+    ch = False
+    new_args = []
+    for a in e.args:
+      na, c = _strip_unit_bmul_expr(a, bound_dims, ldefs, facts)
+      new_args.append(na)
+      ch |= c
+    return (ir.RtCall(e.name, tuple(new_args), e.type, e.pure), True) if ch else (e, False)
+  return e, False
+
+
+def _strip_unit_bmul_stmts(
+  stmts: list[ir.Stmt], bound_dims: dict[int, Expr], ldefs: dict[int, Expr], facts: IndexFacts
+) -> bool:
+  changed = False
+  for st in stmts:
+    if isinstance(st, Assign):
+      nv, ch = _strip_unit_bmul_expr(st.value, bound_dims, ldefs, facts)
+      if ch:
+        st.value = nv
+        changed = True
+    elif isinstance(st, ir.Store):
+      ni, ci = _strip_unit_bmul_expr(st.index, bound_dims, ldefs, facts)
+      nv, cv = _strip_unit_bmul_expr(st.value, bound_dims, ldefs, facts)
+      if ci:
+        st.index = ni
+        changed = True
+      if cv:
+        st.value = nv
+        changed = True
+    elif isinstance(st, Check):
+      nc, ch = _strip_unit_bmul_expr(st.cond, bound_dims, ldefs, facts)
+      if ch:
+        st.cond = nc
+        changed = True
+    elif isinstance(st, If):
+      nc, ch = _strip_unit_bmul_expr(st.cond, bound_dims, ldefs, facts)
+      if ch:
+        st.cond = nc
+        changed = True
+      changed |= _strip_unit_bmul_stmts(st.then, bound_dims, ldefs, facts)
+      changed |= _strip_unit_bmul_stmts(st.orelse, bound_dims, ldefs, facts)
+    elif isinstance(st, ir.ForRange):
+      changed |= _strip_unit_bmul_stmts(st.body, bound_dims, ldefs, facts)
+    elif isinstance(st, IndexMap):
+      ib = dict(bound_dims)
+      for v, d in zip(st.index, st.shape, strict=True):
+        ib[v.uid] = d
+      changed |= _strip_unit_bmul_stmts(st.body, ib, ldefs, facts)
+    elif isinstance(st, IndexReduce):
+      ib = dict(bound_dims)
+      for v, d in zip(st.index, st.shape, strict=True):
+        ib[v.uid] = d
+      changed |= _strip_unit_bmul_stmts(st.pre, ib, ldefs, facts)
+      changed |= _strip_unit_bmul_stmts(st.body, ib, ldefs, facts)
+      for f in st.folds:
+        nv, cv = _strip_unit_bmul_expr(f.value, ib, ldefs, facts)
+        if cv:
+          f.value = nv
+          changed = True
+    elif isinstance(st, IndexScatter):
+      ib = dict(bound_dims)
+      for v, d in zip(st.index, st.shape, strict=True):
+        ib[v.uid] = d
+      changed |= _strip_unit_bmul_stmts(st.body, ib, ldefs, facts)
+      nt, ct = _strip_unit_bmul_expr(st.target, ib, ldefs, facts)
+      if ct:
+        st.target = nt
+        changed = True
+      for u in st.updates:
+        nv, cv = _strip_unit_bmul_expr(u.value, ib, ldefs, facts)
+        if cv:
+          u.value = nv
+          changed = True
+  return changed
+
+
+def canonicalize_slice_lengths_and_broadcasts(
+  block: list[ir.Stmt],
+  facts: IndexFacts,
+  nonneg_uids: set[int],
+  ldefs: dict[int, Expr] | None = None,
+) -> tuple[list[ir.Stmt], bool]:
+  """Canonicalize non-negative slice length expressions (``max(N - min(k, N), 0)`` and
+  ``max(max(N - a, 0) - min(b, N), 0)`` -> ``max(N - (a + b), 0)``), drop provably-true
+  same-dimension broadcast checks, fold ``select(A == 1, A, A) -> A``, and strip unit
+  broadcast multipliers ``idx * select(dim == 1, 0, 1) -> idx`` for ``0 <= idx < dim``."""
+  changed = False
+  cur_defs = {} if ldefs is None else dict(ldefs)
+  mut_counts: dict[int, int] = {}
+  for st in ir.walk_stmts(block):
+    for v in ir.stmt_defs(st):
+      mut_counts[v.uid] = mut_counts.get(v.uid, 0) + 1
+  local = facts.fork()
+  out: list[ir.Stmt] = []
+  for st in block:
+    if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and st.var.type == I:
+      clamped = _extract_clamped_sub(st.value, cur_defs, local, nonneg_uids)
+      if clamped is not None:
+        base, k = clamped
+        if not _is_canonical_clamped_sub(st.value, base, k):
+          canon: Expr = base if k == 0 else ir.Prim("max", (isub(base, Const(k, I)), ZERO), I)
+          st = Assign(st.var, canon)
+          changed = True
+      elif (
+        isinstance(st.value, ir.Prim)
+        and st.value.op == "select"
+        and len(st.value.args) == 3
+        and _same_by_defs(st.value.args[1], st.value.args[2], cur_defs)
+      ):
+        st = Assign(st.var, st.value.args[1])
+        changed = True
+      if mut_counts.get(st.var.uid, 0) == 1 and is_pure_expr(st.value):
+        cur_defs[st.var.uid] = st.value
+        local._mut_defs()[st.var.uid] = st.value
+        local._clear_poly()
+    elif isinstance(st, Check) and _is_trivial_broadcast_check(st.cond, cur_defs):
+      changed = True
+      continue
+
+    if isinstance(st, IndexMap):
+      bdims = {v.uid: d for v, d in zip(st.index, st.shape, strict=True)}
+      changed |= _strip_unit_bmul_stmts(st.body, bdims, cur_defs, local)
+    elif isinstance(st, IndexReduce):
+      bdims = {v.uid: d for v, d in zip(st.index, st.shape, strict=True)}
+      changed |= _strip_unit_bmul_stmts(st.pre, bdims, cur_defs, local)
+      changed |= _strip_unit_bmul_stmts(st.body, bdims, cur_defs, local)
+      for f in st.folds:
+        nv, cv = _strip_unit_bmul_expr(f.value, bdims, cur_defs, local)
+        if cv:
+          f.value = nv
+          changed = True
+    elif isinstance(st, IndexScatter):
+      bdims = {v.uid: d for v, d in zip(st.index, st.shape, strict=True)}
+      changed |= _strip_unit_bmul_stmts(st.body, bdims, cur_defs, local)
+      nt, ct = _strip_unit_bmul_expr(st.target, bdims, cur_defs, local)
+      if ct:
+        st.target = nt
+        changed = True
+      for u in st.updates:
+        nv, cv = _strip_unit_bmul_expr(u.value, bdims, cur_defs, local)
+        if cv:
+          u.value = nv
+          changed = True
+
+    local.record_stmt(st)
+    for sb in ir.sub_blocks(st):
+      sb[:], sc = canonicalize_slice_lengths_and_broadcasts(sb, local, nonneg_uids, cur_defs)
+      changed |= sc
+    out.append(st)
+  return out, changed
+
+
 def normalize_block(
   block: list[ir.Stmt], facts: IndexFacts, binfo: BufferInfo | None = None
 ) -> tuple[list[ir.Stmt], bool]:
@@ -1981,6 +2942,12 @@ def normalize_block(
         s = promoted
         changed = True
     if isinstance(s, IndexMap):
+      s.body[:], ic = _if_convert_scalar_block(s.body, set())
+      changed |= ic
+      bdims = {v.uid: d for v, d in zip(s.index, s.shape, strict=True)}
+      rbounds = {v.uid: (ZERO, d) for v, d in zip(s.index, s.shape, strict=True)}
+      if _elim_inner_bounds_block(s.body, bdims, rbounds, local):
+        changed = True
       if simplify_euclidean_divmod_map(s, local):
         changed = True
       squeezed = squeeze_unit_map(s)
@@ -2441,12 +3408,22 @@ def elide_identity_copies(fn: ir.Function, facts: IndexFacts, binfo: BufferInfo)
 
 
 def normalize(fn: ir.Function, options, ctx=None) -> None:
-  """Pre-fusion canonicalization: hoist invariant checks, squeeze unit map axes,
-  elide read-only identity copies, and split reductions out of invariant map axes."""
+  """Pre-fusion canonicalization: eliminate loop-invariant phi cycles, canonicalize slice
+  lengths and broadcasts, hoist invariant checks, squeeze unit map axes, elide read-only
+  identity copies, and split reductions out of invariant map axes."""
   if not options.fusion:
     return
+  nonneg_uids = {d.uid for p in fn.params if not isinstance(p, Var) for d in p.shape}
   for _ in range(3):
+    phi_elided = elide_invariant_loop_phis(fn)
+    if phi_elided and ctx is not None:
+      ctx.notify_block_changed()
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    fn.body[:], canon_ch = canonicalize_slice_lengths_and_broadcasts(fn.body, facts, nonneg_uids)
+    if canon_ch:
+      if ctx is not None:
+        ctx.notify_block_changed()
+      facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     elided = elide_identity_copies(fn, facts, binfo)
     if elided:
@@ -2457,7 +3434,7 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
     fn.body[:], changed = normalize_block(fn.body, facts, binfo)
     if changed and ctx is not None:
       ctx.notify_block_changed()
-    if not (elided or changed):
+    if not (phi_elided or canon_ch or elided or changed):
       break
 
 
