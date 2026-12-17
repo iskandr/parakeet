@@ -451,6 +451,8 @@ class HostEmitter(CFamilyEmitter):
   _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
+    if e.name in ("block_max_f32", "block_max_f64"):
+      return f"parakeet_{e.name}({self.data(e.args[0])}, {self.expr(e.args[1])})"
     args = ", ".join(self.expr(a) for a in e.args)
     if e.name == "rng_key":
       return "parakeet_rng_key(rt)"

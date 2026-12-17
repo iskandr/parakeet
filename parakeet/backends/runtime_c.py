@@ -377,6 +377,33 @@ PARAKEET_INLINE float parakeet_simd_logf(float x) {
   res = (x == (float)INFINITY) ? (float)INFINITY : res;
   return (x == x) ? res : x;
 }
+PARAKEET_INLINE float parakeet_block_max_f32(const float* x, int64_t n) {
+  float m[8] = {
+    (float)-INFINITY, (float)-INFINITY, (float)-INFINITY, (float)-INFINITY,
+    (float)-INFINITY, (float)-INFINITY, (float)-INFINITY, (float)-INFINITY
+  };
+  uint32_t nanv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    for (int k = 0; k < 8; ++k) {
+      float v = x[i + k];
+      m[k] = (v > m[k]) ? v : m[k];
+      nanv[k] |= (uint32_t)(v != v);
+    }
+  }
+  float res = (float)-INFINITY;
+  uint32_t any_nan = 0;
+  for (int k = 0; k < 8; ++k) {
+    if (m[k] > res) res = m[k];
+    any_nan |= nanv[k];
+  }
+  for (; i < n; ++i) {
+    float v = x[i];
+    if (v > res) res = v;
+    any_nan |= (uint32_t)(v != v);
+  }
+  return any_nan ? (float)NAN : res;
+}
 #endif
 """
 
@@ -388,6 +415,32 @@ PARAKEET_INLINE int64_t parakeet_f2i64(double x) {
 PARAKEET_INLINE uint64_t parakeet_f2u64(double x) {
   return (x >= 0.0 && x < 18446744073709551616.0) ? (uint64_t)x : (uint64_t)parakeet_f2i64(x);
 }
+#if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+PARAKEET_INLINE double parakeet_block_max_f64(const double* x, int64_t n) {
+  double m[4] = {(double)-INFINITY, (double)-INFINITY, (double)-INFINITY, (double)-INFINITY};
+  uint64_t nanv[4] = {0, 0, 0, 0};
+  int64_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    for (int k = 0; k < 4; ++k) {
+      double v = x[i + k];
+      m[k] = (v > m[k]) ? v : m[k];
+      nanv[k] |= (uint64_t)(v != v);
+    }
+  }
+  double res = (double)-INFINITY;
+  uint64_t any_nan = 0;
+  for (int k = 0; k < 4; ++k) {
+    if (m[k] > res) res = m[k];
+    any_nan |= nanv[k];
+  }
+  for (; i < n; ++i) {
+    double v = x[i];
+    if (v > res) res = v;
+    any_nan |= (uint64_t)(v != v);
+  }
+  return any_nan ? (double)NAN : res;
+}
+#endif
 """
 
 HELPERS_RNG = r"""

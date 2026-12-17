@@ -220,38 +220,75 @@ def work(defs: dict[int, Expr], block: list, bound: tuple[Var, ...] = ()) -> Exp
     out = outer_expr(defs, e, inner)
     return imax(out, 1) if out is not None else Const(8, I)
 
-  def cost(stmts: list) -> Expr:
+  def _nonneg_max(a: Expr, b: Expr) -> Expr:
+    if a is ZERO or (isinstance(a, Const) and a.value == 0):
+      return b
+    if b is ZERO or (isinstance(b, Const) and b.value == 0):
+      return a
+    return imax(a, b)
+
+  def _add_cost(a: Expr, b: Expr) -> Expr:
+    if a is ZERO or (isinstance(a, Const) and a.value == 0):
+      return b
+    if b is ZERO or (isinstance(b, Const) and b.value == 0):
+      return a
+    return iadd(a, b)
+
+  def cost(stmts: list, tile_caps: dict[int, Expr] | None = None) -> Expr:
+    caps = tile_caps or {}
     total: Expr = ZERO
     for s in stmts:
       if isinstance(s, ForRange):
         span = isub(s.stop, s.start)
-        if isinstance(s.step, Const) and s.step.value > 1:
-          span = idiv(span, s.step)
-        w = imul(known(span), imax(cost(s.body), 1))
+        step_v = s.step.value if isinstance(s.step, Const) and not isinstance(s.step.value, bool) else 1
+        if step_v > 1:
+          outer_span = outer_expr(defs, span, inner)
+          n_tiles = known(idiv(iadd(span, Const(step_v - 1, I)), s.step))
+          inner_caps = dict(caps)
+          if outer_span is not None:
+            inner_caps[step_v] = imin(Const(step_v, I), outer_span)
+          w = imul(n_tiles, _nonneg_max(cost(s.body, inner_caps), ONE))
+        else:
+          k_span = outer_expr(defs, span, inner)
+          if k_span is None and caps:
+            # Recognize tile tail length ``blen = min(B, stop - b0)`` inside a B-stepped loop.
+            stop_def = defs.get(s.stop.uid, s.stop) if isinstance(s.stop, Var) else s.stop
+            if isinstance(stop_def, ir.Prim) and stop_def.op == "min" and len(stop_def.args) == 2:
+              for a in stop_def.args:
+                if isinstance(a, Const) and not isinstance(a.value, bool) and int(a.value) in caps:
+                  k_span = caps[int(a.value)]
+                  break
+          span_est = imax(k_span, ONE) if k_span is not None else known(span)
+          body_c = cost(s.body, caps)
+          w = (
+            span_est
+            if (body_c is ZERO or (isinstance(body_c, Const) and body_c.value <= 1))
+            else imul(span_est, body_c)
+          )
       elif isinstance(s, While):
-        w = imul(Const(8, I), imax(cost(s.body), 1))
+        w = imul(Const(8, I), _nonneg_max(cost(s.body, caps), ONE))
       elif isinstance(s, If):
-        w = imax(cost(s.then), cost(s.orelse))
+        w = _nonneg_max(cost(s.then, caps), cost(s.orelse, caps))
       elif isinstance(s, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
-        w = imul(known(iprod(s.shape)), imax(cost(s.body), 1))
+        w = imul(known(iprod(s.shape)), _nonneg_max(cost(s.body, caps), ONE))
       elif isinstance(s, ir.IndexTile):
         # Total tiles times inner tile work (approximated by inner body cost)
         tiled = [d for d, b in zip(s.shape, s.tile_shape) if b is not None]
-        w = imul(known(iprod(tiled)) if tiled else ONE, imax(cost(s.body), 1))
+        w = imul(known(iprod(tiled)) if tiled else ONE, _nonneg_max(cost(s.body, caps), ONE))
       elif isinstance(s, (ir.IndexFilter, ir.IndexScan)):
-        w = imul(known(s.n), imax(cost(s.body), 1))
+        w = imul(known(s.n), _nonneg_max(cost(s.body, caps), ONE))
       elif isinstance(s, ir.IndexExpand):
-        w = imul(known(s.n), imax(iadd(cost(s.count_body), cost(s.emit_body)), 1))
+        w = imul(known(s.n), _nonneg_max(_add_cost(cost(s.count_body, caps), cost(s.emit_body, caps)), ONE))
       elif isinstance(s, ir.IndexWavefront):
         dims = [known(d) for d in s.shape]
         if s.band is not None:
           dims[-1] = imin(dims[-1], imul(Const(2, I), known(s.band)))
-        w = imul(iprod(dims), imax(cost(s.body), 1))
+        w = imul(iprod(dims), _nonneg_max(cost(s.body, caps), ONE))
       elif isinstance(s, ParLoop):
-        w = cost(s.body)
+        w = cost(s.body, caps)
       else:
         continue
-      total = iadd(total, w)
+      total = _add_cost(total, w)
     return total
 
   return imax(cost(block), 1)
@@ -438,6 +475,168 @@ def hint(s: ir.IndexReduce, accs: list[Var]):
   return None
 
 
+_CPU_ONLINE_LSE_BLOCK = 256
+
+
+def _cpu_chunked_online_lse_info(s: ir.IndexReduce, target) -> tuple[bool, bool]:
+  """Return ``(eligible, guarded_neginf)`` for CPU L1-chunked 2-pass SIMD ``online_lse`` lowering.
+
+  Recognizes any single-fold, single-carry, unfiltered float32/float64 ``IndexReduce``
+  whose combiner is symbolically proven by ``_is_online_lse_fold`` to implement the
+  exact unit-temperature ``online_lse`` monoid (covering both compiler-fused unit/weighted
+  log-sum-exp and arbitrary user-defined ``par.reduce`` online LSE combiners).
+  """
+  if target is not None and getattr(target, "is_gpu", False):
+    return False, False
+  if s.where is not None or not s.shape or len(s.folds) != 1:
+    return False, False
+  f = s.folds[0]
+  if len(f.carries) != 1:
+    return False, False
+  cy = f.carries[0]
+  if f.a.type.name not in ("float32", "float64") or cy.a.type.name not in ("float32", "float64"):
+    return False, False
+  if f.op not in ("online_lse", "structured", None):
+    return False, False
+  from ..ssa.autodiff import _fold_mentions_inf, _is_online_lse_fold
+
+  if not _is_online_lse_fold(f):
+    return False, False
+  return True, _fold_mentions_inf(f, cy)
+
+
+def _emit_cpu_chunked_online_lse(
+  dst_lp: Loops,
+  red_s: ir.IndexReduce,
+  red_body: list,
+  red_scratch: list[Scope],
+  shape: tuple[Expr, ...],
+  start: Expr,
+  stop: Expr,
+  acc: Var,
+  pacc: Var,
+  *,
+  seeded_acc: bool,
+  guarded_neginf: bool,
+) -> None:
+  """Lower an ``online_lse`` reduction range ``[start, stop)`` into L1-chunked
+  2-pass SIMD blocks (B = 256) using stack-allocated scratch buffers.
+
+  Each block evaluates ``red_body`` exactly once (Pass 1) to populate stack buffer(s)
+  and find the exact IEEE NaN-propagating block maximum ``m_blk``, then computes
+  ``s_blk = sum_k w_k * exp(x_k - m_blk)`` in a flat auto-vectorizable SIMD reduction
+  loop (Pass 2, 1 vectorized ``exp``/element instead of 2 serial ``exp``s), merging
+  into ``(acc, pacc)`` via the fold's own combiner once per 256 elements.
+  """
+  f = red_s.folds[0]
+  cy = f.carries[0]
+  sc = red_scratch[0]
+  t = f.a.type
+  ct = cy.a.type
+  unit_weight = isinstance(cy.value, Const) and not isinstance(cy.value.value, bool) and float(cy.value.value) == 1.0
+
+  if not seeded_acc:
+    dst_lp.emit(Assign(acc, Const(float("-inf"), t)))
+    dst_lp.emit(Assign(pacc, Const(0.0, ct)))
+
+  x_buf = Var("lse_x", BufType(t.strong))
+  dst_lp.emit(Alloc(x_buf, Const(_CPU_ONLINE_LSE_BLOCK, I), zero=False, stack=True))
+  w_buf: Var | None = None
+  if not unit_weight:
+    w_buf = Var("lse_w", BufType(ct.strong))
+    dst_lp.emit(Alloc(w_buf, Const(_CPU_ONLINE_LSE_BLOCK, I), zero=False, stack=True))
+
+  b0 = Var("lse_b0", I)
+  block_body: list = []
+  blp = dst_lp.sub(block_body)
+  blen = blp.tmp(imin(Const(_CPU_ONLINE_LSE_BLOCK, I), isub(stop, b0)), "lse_blen")
+
+  # Pass 1a: evaluate body once per element into stack buffer(s) (pure vectorizable map,
+  # free of any loop-carried reduction dependency).
+  k_var = Var("lse_k", I)
+  xv = Var("lse_xv", t)
+  if len(shape) == 1:
+    p1_body: list = [Assign(red_s.index[0], iadd(b0, k_var)), *red_body]
+    p1_body.append(Assign(xv, cast(f.value, t)))
+    p1_body.append(Store(x_buf, k_var, cast(xv, t.strong)))
+    if w_buf is not None:
+      p1_body.append(Store(w_buf, k_var, cast(cy.value, ct.strong)))
+    p1_body.append(ir.ReleaseScope(red_s.scope))
+    blp.emit(ForRange(k_var, ZERO, blen, ONE, p1_body, red_s.scope, simd=True))
+  else:
+    b1 = blp.tmp(iadd(b0, blen), "lse_b1")
+    blp.emit(Assign(k_var, ZERO))
+    p1_body = list(red_body)
+    p1_body.append(Assign(xv, cast(f.value, t)))
+    p1_body.append(Store(x_buf, k_var, cast(xv, t.strong)))
+    if w_buf is not None:
+      p1_body.append(Store(w_buf, k_var, cast(cy.value, ct.strong)))
+    p1_body.append(Assign(k_var, iadd(k_var, ONE)))
+    p1_body.append(ir.ReleaseScope(red_s.scope))
+    blp.chunk(shape, red_s.index, b0, b1, p1_body, red_s.scope, simd=False)
+
+  # Pass 1b: SIMD multi-lane exact IEEE NaN-propagating block maximum over L1-resident x_buf.
+  m_blk = Var("lse_m", t)
+  bmax_fn = "block_max_f32" if t.name == "float32" else "block_max_f64"
+  blp.emit(Assign(m_blk, RtCall(bmax_fn, (x_buf, blen), t, pure=True)))
+
+  # Pass 2: SIMD exp-sum over the L1-resident block buffer.
+  s_blk = Var("lse_s", ct)
+  k2 = Var("lse_k2", I)
+  x_ld = cast(Load(x_buf, k2), t)
+  exp_term = cast(ops.prim("exp", (ops.prim("sub", (x_ld, m_blk), t),), t), ct)
+  add_term = ops.prim("mul", (cast(Load(w_buf, k2), ct), exp_term), ct) if w_buf is not None else exp_term
+  p2_loop = ForRange(
+    k2,
+    ZERO,
+    blen,
+    ONE,
+    [Assign(s_blk, ops.prim("add", (s_blk, add_term), ct))],
+    Scope("loop"),
+    simd=True,
+    reduction=("add", [s_blk]),
+  )
+  p2_normal = [Assign(s_blk, Const(0.0, ct)), p2_loop]
+
+  if guarded_neginf:
+    if w_buf is not None:
+      k_z = Var("lse_kz", I)
+      zero_loop = ForRange(
+        k_z,
+        ZERO,
+        blen,
+        ONE,
+        [
+          Assign(
+            s_blk,
+            ops.prim("add", (s_blk, ops.prim("mul", (cast(Load(w_buf, k_z), ct), Const(0.0, ct)), ct)), ct),
+          )
+        ],
+        Scope("loop"),
+        simd=True,
+        reduction=("add", [s_blk]),
+      )
+      neginf_blk: list = [Assign(s_blk, Const(0.0, ct)), zero_loop]
+    else:
+      neginf_blk = [Assign(s_blk, Const(0.0, ct))]
+    p2_multi: list = [If(cmp("eq", m_blk, Const(float("-inf"), t)), neginf_blk, p2_normal)]
+  else:
+    p2_multi = p2_normal
+
+  one_elem_val: Expr = Const(1.0, ct) if w_buf is None else cast(Load(w_buf, ZERO), ct)
+  blp.emit(If(cmp("eq", blen, ONE), [Assign(s_blk, one_elem_val)], p2_multi))
+
+  # Merge block summary (m_blk, s_blk) into running (acc, pacc) via the fold's combiner.
+  merge_blk: list = []
+  step(blp.sub(merge_blk), f, acc, m_blk, sc, [pacc], [s_blk])
+  if seeded_acc:
+    block_body.extend(merge_blk)
+  else:
+    blp.emit(If(cmp("eq", b0, start), [Assign(acc, m_blk), Assign(pacc, s_blk)], merge_blk))
+
+  dst_lp.emit(ForRange(b0, start, stop, Const(_CPU_ONLINE_LSE_BLOCK, I), block_body, Scope("loop"), simd=False))
+
+
 def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None, *, target=None) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
@@ -472,10 +671,35 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         dst_lp.emit(ir.Check(cmp("gt", total, 0), f.empty))
         return
 
+  chunked_lse, lse_guarded_neginf = _cpu_chunked_online_lse_info(s, target)
+
   def emit_serial(
     dst_lp: Loops, red_s: ir.IndexReduce, red_body: list, red_scratch: list[Scope], check_empty: bool
   ) -> None:
     red_folds = red_s.folds
+    if chunked_lse:
+      if seeded:
+        for f, acc, pas in zip(red_folds, accs, p_accs):
+          dst_lp.emit(Assign(acc, cast(f.init, acc.type)))
+          for cy, pa in zip(f.carries, pas):
+            if cy.init is not None:
+              dst_lp.emit(Assign(pa, cast(cy.init, pa.type)))
+      elif check_empty:
+        check_not_empty(dst_lp)
+      _emit_cpu_chunked_online_lse(
+        dst_lp,
+        red_s,
+        red_body,
+        red_scratch,
+        shape,
+        ZERO,
+        total,
+        accs[0],
+        p_accs[0][0],
+        seeded_acc=seeded,
+        guarded_neginf=lse_guarded_neginf,
+      )
+      return
     if seeded:
       for f, acc, pas in zip(red_folds, accs, p_accs):
         dst_lp.emit(Assign(acc, cast(f.init, acc.type)))
@@ -574,8 +798,23 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       local = [Var("acc", f.a.type) for f in folds]
       p_local = [[Var("pacc", cy.a.type) for cy in f.carries] for f in folds]
       if s.where is None:
-        first(inner, s, inner.unravel(start, shape), local, p_local)
-        inner.chunk(shape, s.index, iadd(start, 1), stop, steps(inner, local, p_local), s.scope, hint(s, local))
+        if chunked_lse:
+          _emit_cpu_chunked_online_lse(
+            inner,
+            s,
+            body,
+            scratch,
+            shape,
+            start,
+            stop,
+            local[0],
+            p_local[0][0],
+            seeded_acc=False,
+            guarded_neginf=lse_guarded_neginf,
+          )
+        else:
+          first(inner, s, inner.unravel(start, shape), local, p_local)
+          inner.chunk(shape, s.index, iadd(start, 1), stop, steps(inner, local, p_local), s.scope, hint(s, local))
       elif not use_has_partials:  # seeded filtered fold with proven safe identity
         for acc, id_c in zip(local, where_id_consts):
           assert id_c is not None
