@@ -1317,6 +1317,7 @@ class _Bufferizer:
                   slot_v.uid not in self.allocated_buf_uids
                   or slot_v.uid in self._param_buf_uids
                   or slot_v.uid in loop_owned_uids
+                  or (cb_v.writable and not nb_v.writable)
                   or slot_v.type != nb_v.buf_var.type
                   or not _expr_eq(cb_v.offset, nb_v.offset)
                   or len(cb_v.shape) != len(nb_v.shape)
@@ -1347,33 +1348,73 @@ class _Bufferizer:
       return
 
     # O(1) zero-copy ownership transfer for host carries receiving a uniquely-used
-    # loop-allocated buffer (e.g. `for _ in range(n): a = a * 0.5 + 1.0`).
+    # loop-allocated buffer — including both direct updates (`a = a * 0.5 + 1.0`)
+    # and shift-register chains (`prev, cur = cur, prev + cur`, `x, y, z = y, z, x`).
+    # Crucially, a carry slot may ONLY be released/overwritten in-place once no
+    # remaining carry still reads its previous buffer (prevents use-after-overwrite
+    # on multi-carry recurrences where one carry shifts from another).
     moved_dest_uids: set[int] = set()
     if self._is_host_scope(loop_scope):
       loop_owned_uids = {v.uid for v in loop_scope.owned}
+      rem_dest_uids = {u[1].uid for u in remaining}
+      reserved_buf_uids = set(swapped_dest_uids)
+      for _c, sv_all, cb_all in carry_slots:
+        if cb_all is not None and sv_all.uid not in rem_dest_uids:
+          reserved_buf_uids.add(sv_all.uid)
       src_counts: dict[int, int] = {}
-      dest_set = {u[1].uid for u in remaining}
-      for _, _, _, nb in remaining:
-        src_counts[nb.buf_var.uid] = src_counts.get(nb.buf_var.uid, 0) + 1
-      for _c, slot_var, cb, nb in remaining:
-        if (
-          slot_var.uid in self.allocated_buf_uids
-          and slot_var.uid not in self._param_buf_uids
-          and slot_var.uid not in loop_owned_uids
-          and nb.buf_var.uid in loop_owned_uids
-          and nb.buf_var.uid not in dest_set
-          and src_counts.get(nb.buf_var.uid, 0) == 1
-          and nb.buf_var.type == slot_var.type
-          and len(nb.strides) == len(cb.strides)
-          and all(_expr_eq(a, b) for a, b in zip(nb.strides, cb.strides))
-          and (_expr_eq(nb.offset, cb.offset) or isinstance(cb.offset, ir.Var))
-        ):
-          body.append(ir.Release(slot_var))
-          body.append(ir.Assign(slot_var, nb.buf_var))
-          body.append(ir.Assign(nb.buf_var, ir.Null(nb.buf_var.type)))
-          if isinstance(cb.offset, ir.Var) and not _expr_eq(cb.offset, nb.offset):
-            body.append(ir.Assign(cb.offset, nb.offset))
-          moved_dest_uids.add(slot_var.uid)
+      dest_counts: dict[int, int] = {}
+      by_dest_rem: dict[int, tuple[ssa.LoopCarry, ir.Var, _BufferBinding, _BufferBinding]] = {}
+      for upd in remaining:
+        _, sv_u, _, nb_u = upd
+        dest_counts[sv_u.uid] = dest_counts.get(sv_u.uid, 0) + 1
+        src_counts[nb_u.buf_var.uid] = src_counts.get(nb_u.buf_var.uid, 0) + 1
+        by_dest_rem[sv_u.uid] = upd
+
+      def _can_move_edge(sv: ir.Var, cb_v: _BufferBinding, nb_v: _BufferBinding) -> bool:
+        return (
+          sv.uid in self.allocated_buf_uids
+          and sv.uid not in self._param_buf_uids
+          and sv.uid not in loop_owned_uids
+          and sv.uid not in reserved_buf_uids
+          and dest_counts.get(sv.uid, 0) == 1
+          and (not cb_v.writable or nb_v.writable)
+          and nb_v.buf_var.type == sv.type
+          and len(nb_v.strides) == len(cb_v.strides)
+          and all(_expr_eq(a, b) for a, b in zip(nb_v.strides, cb_v.strides))
+          and (_expr_eq(nb_v.offset, cb_v.offset) or isinstance(cb_v.offset, ir.Var))
+        )
+
+      for head_uid in list(by_dest_rem):
+        if head_uid in moved_dest_uids or src_counts.get(head_uid, 0) != 0:
+          continue
+        chain: list[tuple[ssa.LoopCarry, ir.Var, _BufferBinding, _BufferBinding]] = []
+        seen_uids: set[int] = set()
+        cur_uid = head_uid
+        fresh_var: ir.Var | None = None
+        while cur_uid in by_dest_rem and cur_uid not in seen_uids and cur_uid not in moved_dest_uids:
+          upd = by_dest_rem[cur_uid]
+          _, sv_c, cb_c, nb_c = upd
+          if not _can_move_edge(sv_c, cb_c, nb_c):
+            break
+          seen_uids.add(cur_uid)
+          chain.append(upd)
+          nxt_uid = nb_c.buf_var.uid
+          if nxt_uid in loop_owned_uids:
+            if nxt_uid not in rem_dest_uids and nxt_uid not in reserved_buf_uids and src_counts.get(nxt_uid, 0) == 1:
+              fresh_var = nb_c.buf_var
+            break
+          if nxt_uid in by_dest_rem and src_counts.get(nxt_uid, 0) == 1:
+            cur_uid = nxt_uid
+          else:
+            break
+        if fresh_var is not None and chain:
+          body.append(ir.Release(chain[0][1]))
+          for _, sv_c, cb_c, nb_c in chain:
+            body.append(ir.Assign(sv_c, nb_c.buf_var))
+            if isinstance(cb_c.offset, ir.Var) and not _expr_eq(cb_c.offset, nb_c.offset):
+              body.append(ir.Assign(cb_c.offset, nb_c.offset))
+            moved_dest_uids.add(sv_c.uid)
+          body.append(ir.Assign(fresh_var, ir.Null(fresh_var.type)))
 
     remaining = [u for u in remaining if u[1].uid not in moved_dest_uids]
     if not remaining:

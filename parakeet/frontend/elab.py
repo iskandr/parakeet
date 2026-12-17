@@ -832,7 +832,9 @@ class Elaborator(ArrayMixin):
       return parts if tag == "t" else slice(*parts)
     return like  # static values merge only with themselves
 
-  def assign_target(self, target, v) -> None:
+  def assign_target(self, target, v, _deferred: list[tuple[Var, Expr]] | None = None) -> None:
+    top_level = _deferred is None
+    deferred: list[tuple[Var, Expr]] = [] if top_level else _deferred
     if isinstance(target, Var):
       sv = self.as_scalar(v, "value")
       self.emit(Assign(target, cast(sv, target.type)))
@@ -872,17 +874,24 @@ class Elaborator(ArrayMixin):
           info.slot = Var("keep", target.buf.type)
           info.home.owned.append(info.slot)
         self.emit(Incref(c.buf))
-        self.emit(Release(info.slot))
-        self.emit(Assign(info.slot, c.buf))
+        if top_level:
+          self.emit(Release(info.slot))
+          self.emit(Assign(info.slot, c.buf))
+        else:
+          deferred.append((info.slot, c.buf))
       return
     elif record := record_type(target):
-      self.assign_target(record.values(target), record.values(v))
+      self.assign_target(record.values(target), record.values(v), deferred)
     elif isinstance(target, tuple):
       for t, x in zip(target, v):
-        self.assign_target(t, x)
+        self.assign_target(t, x, deferred)
     elif isinstance(target, slice):
       for t, x in zip((target.start, target.stop, target.step), (v.start, v.stop, v.step)):
-        self.assign_target(t, x)
+        self.assign_target(t, x, deferred)
+    if top_level and deferred:
+      for slot, buf in deferred:
+        self.emit(Release(slot))
+        self.emit(Assign(slot, buf))
 
   def _roots_unknown(self, target: ArrayVal, live: LiveRoots) -> None:
     if live.consulted:
@@ -3208,10 +3217,14 @@ class Elaborator(ArrayMixin):
         self.restart("loop variable type")
       if not isinstance(target, Undefined):
         pending.append((target, v))
-    if len(pending) > 1:
+    if len(pending) > 1 or any(isinstance(t, (tuple, slice)) or record_type(t) is not None for t, _ in pending):
       pending = [(t, self.snapshot(v)) for t, v in pending]
+    deferred_keep: list[tuple[Var, Expr]] = []
     for target, v in pending:
-      self.assign_target(target, v)
+      self.assign_target(target, v, deferred_keep)
+    for slot, buf in deferred_keep:
+      self.emit(Release(slot))
+      self.emit(Assign(slot, buf))
 
   def end_loop(self, ctx: LoopCtx) -> None:
     fr = self.frame
