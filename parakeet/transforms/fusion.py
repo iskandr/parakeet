@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import replace
 
@@ -291,6 +292,35 @@ class InlineBufferLoad(Cloner):
     return super().expr(e)
 
 
+class _FoldCloner(Cloner):
+  """Cloner that constant-folds primitive ops (e.g. ``select(0 == 0, a, b) -> a``)."""
+
+  def expr(self, e: Expr) -> Expr:
+    if isinstance(e, Var):
+      return self.m.get(e.uid, e)
+    if isinstance(e, (Const, ir.Null)):
+      return e
+    if isinstance(e, ir.Prim):
+      if e.op == "select" and len(e.args) == 3:
+        cond = self.expr(e.args[0])
+        if isinstance(cond, Const):
+          branch = self.expr(e.args[1] if cond.value else e.args[2])
+          return ops.retype(branch, e.type) if branch.type.name == e.type.name else branch
+        return ops.prim("select", (cond, self.expr(e.args[1]), self.expr(e.args[2])), e.type)
+      args = tuple(self.expr(a) for a in e.args)
+      return ops.prim(e.op, args, e.type)
+    if isinstance(e, ir.Cast):
+      arg = self.expr(e.arg)
+      return ops.cast(arg, e.type) if isinstance(arg, Const) else (e if arg is e.arg else ir.Cast(arg, e.type))
+    if isinstance(e, ir.Load):
+      buf, index = self.expr(e.buf), self.expr(e.index)
+      return e if buf is e.buf and index is e.index else ir.Load(buf, index)  # type: ignore[arg-type]
+    if isinstance(e, ir.RtCall):
+      args = tuple(self.expr(a) for a in e.args)
+      return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
+    return e
+
+
 class AffineInlineBufferLoad(Cloner):
   """Clone a consumer body, replacing every ``Load(buf, idx)`` whose flat index
   decomposes via :meth:`IndexFacts.decompose_row_major` into provably in-bounds
@@ -318,9 +348,12 @@ class AffineInlineBufferLoad(Cloner):
     self.pending: list[ir.Stmt] = []
     self.ok = True
     self.replaced = 0
+    self.coord_keys: set[tuple] = set()
 
   def _inline_at(self, coords: tuple[Expr, ...], want_type) -> Expr:
-    cl = Cloner({p.uid: c for p, c in zip(self.producer.index, coords)})
+    self.coord_keys.add(tuple(self.facts.expr_key(c) for c in coords))
+    cl_cls = _FoldCloner if any(isinstance(c, Const) for c in coords) else Cloner
+    cl = cl_cls({p.uid: c for p, c in zip(self.producer.index, coords)})
     for v in defined(self.prefix).values():
       cl.var(v)
     inlined_prefix = [cl.stmt(t) for t in self.prefix]
@@ -702,16 +735,27 @@ def fuse_vertical_pair(
               # into a contraction): preserves unit-stride inner loads without undoing transposes
               # like ``b.T.copy()`` and eliminates the intermediate copy buffer entirely.
               allow_noncontraction_reduce = True
+      profitable = allow_noncontraction_reduce or _affine_fusion_profitable(
+        producer, consumer.shape, prefix, value, readers.get(buf.uid, consumer_reads), facts
+      )
+      distinct_reads_only = False
+      if (
+        not profitable
+        and not allow_partial
+        and 1 < consumer_reads <= 4
+        and readers.get(buf.uid, 0) == consumer_reads
+        and not any(isinstance(t, (ir.Check, *ir.OPERATORS, ir.ForRange, ir.While)) for t in ir.walk_stmts(prefix))
+        and facts.same_expr(
+          ops.iprod(producer.shape), ops.imul(ops.iprod(consumer.shape), Const(consumer_reads, ops.I))
+        )
+      ):
+        profitable = True
+        distinct_reads_only = True
       if (
         (not nested_buf_read or allow_noncontraction_reduce)
         and not any(isinstance(t, ir.Check) for t in ir.walk_stmts(prefix))
         and _is_row_major_store(store_index, producer, facts)
-        and (
-          allow_noncontraction_reduce
-          or _affine_fusion_profitable(
-            producer, consumer.shape, prefix, value, readers.get(buf.uid, consumer_reads), facts
-          )
-        )
+        and profitable
       ):
         c_facts = facts.fork()
         c_facts.activate_nonempty(consumer.shape)
@@ -721,7 +765,11 @@ def fuse_vertical_pair(
         subst = {v.uid: v for v in defined([consumer]).values()}
         aff = AffineInlineBufferLoad(producer, prefix, value, buf, c_facts, subst)
         new_body = aff.block(consumer_body)
-        if aff.ok and aff.replaced == consumer_reads:
+        if (
+          aff.ok
+          and aff.replaced == consumer_reads
+          and (not distinct_reads_only or len(aff.coord_keys) == consumer_reads)
+        ):
           consumer.body[:] = new_body + [ir.ReleaseScope(consumer.scope)]
           return consumer, buf.uid
 
@@ -1131,12 +1179,97 @@ def vertical_block(
   return out, changed
 
 
+def _unroll_small_const_reduces(block: list, *, in_nonunit_map: bool = False) -> bool:
+  """Unroll small constant-extent ``IndexReduce`` statements (``2 <= prod(shape) <= 4``,
+  pure straight-line scalar body, no ``where``/``pre``/``empty``/``carries``) nested
+  inside a non-unit ``IndexMap`` into straight-line scalar code with constant folding."""
+  changed = False
+  for st in block:
+    child_nonunit = in_nonunit_map or (
+      isinstance(st, IndexMap) and not (st.shape and all(isinstance(d, Const) and d.value <= 1 for d in st.shape))
+    )
+    for sub in ir.sub_blocks(st):
+      if _unroll_small_const_reduces(sub, in_nonunit_map=child_nonunit):
+        changed = True
+  if not in_nonunit_map:
+    return changed
+  out: list = []
+  for st in block:
+    if (
+      isinstance(st, IndexReduce)
+      and st.shape
+      and all(isinstance(d, Const) and not isinstance(d.value, bool) and 1 <= int(d.value) <= 4 for d in st.shape)
+      and 2 <= math.prod(int(d.value) for d in st.shape) <= 4
+      and st.where is None
+      and not st.pre
+      and not st.scope.owned
+      and st.folds
+      and len(st.body) <= 16
+      and all(isinstance(bs, (Assign, ir.Comment, ir.ReleaseScope)) for bs in st.body)
+      and all(
+        f.empty is None
+        and not f.carries
+        and len(f.combine) <= 8
+        and all(isinstance(cs, (Assign, ir.Comment)) for cs in f.combine)
+        for f in st.folds
+      )
+    ):
+      coords_list = list(itertools.product(*(range(int(d.value)) for d in st.shape)))
+      total = len(coords_list)
+      accs: list[Expr | None] = [None] * len(st.folds)
+      for step, k_vals in enumerate(coords_list):
+        subst: dict[int, Expr] = {idx.uid: Const(k, idx.type) for idx, k in zip(st.index, k_vals, strict=True)}
+        cl = _FoldCloner(subst)
+        for v in defined(st.body).values():
+          cl.var(v)
+        for bs in st.body:
+          if isinstance(bs, ir.ReleaseScope) and bs.scope is st.scope:
+            continue
+          out.append(cl.stmt(bs))
+        for fi, f in enumerate(st.folds):
+          val_c = cl.expr(f.value)
+          if step == 0 and f.init is None:
+            accs[fi] = val_c
+          else:
+            lhs = f.init if step == 0 else accs[fi]
+            assert lhs is not None
+            c_cl = _FoldCloner({f.a.uid: lhs, f.b.uid: val_c})
+            for v in defined(f.combine).values():
+              c_cl.var(v)
+            for cs in f.combine:
+              out.append(c_cl.stmt(cs))
+            res_expr = c_cl.expr(f.combined)
+            if res_expr.type is not f.result.type and res_expr.type.name == f.result.type.name:
+              res_expr = ops.retype(res_expr, f.result.type)
+            if step < total - 1:
+              tmp = Var(f"{f.result.name.rsplit('_', 1)[0]}_u", f.result.type)
+              out.append(Assign(tmp, res_expr))
+              accs[fi] = tmp
+            else:
+              accs[fi] = res_expr
+      for fi, f in enumerate(st.folds):
+        acc = accs[fi]
+        assert acc is not None
+        if acc.type is not f.result.type and acc.type.name == f.result.type.name:
+          acc = ops.retype(acc, f.result.type)
+        out.append(Assign(f.result, acc))
+      changed = True
+    else:
+      out.append(st)
+  if changed:
+    block[:] = out
+  return changed
+
+
 def fuse_vertical(fn: ir.Function, options, ctx=None) -> None:
   """Vertical fusion across operator statements: CombineNestedMaps, affine
   Map->Map (including epilogues, transposes, stencils, and cheap multi-consumer
   fusion), Map->Filter, Scan->Map, and Map->Reduce."""
   if not options.fusion:
     return
+  if _unroll_small_const_reduces(fn.body):
+    if ctx is not None:
+      ctx.notify_block_changed()
   for _ in range(4):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)

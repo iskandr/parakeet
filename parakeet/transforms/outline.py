@@ -1335,6 +1335,16 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
 
       for occs in groups.values():
         if len(occs) >= 2:
+          if len(occs) == 2:
+            # Skip outlining tiny 2-call fragments (<= 3 heavy ops) whose escaping
+            # buffers are consumed downstream in the caller: outlining saves negligible
+            # compile time while severing vertical/sibling fusion across CallSub.
+            s0_c, e0_c, _, esc0_c, _ = occs[0]
+            n_heavy = sum(1 for st in fn.body[s0_c:e0_c] if _is_heavy(st))
+            if n_heavy <= 3 and any(
+              isinstance(v.type, BufType) and last_use.get(v.uid, len(fn.body)) < len(fn.body) for v in esc0_c
+            ):
+              continue
           gain = (occs[0][1] - occs[0][0]) * (len(occs) - 1)
           if gain > best_gain:
             best_gain = gain

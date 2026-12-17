@@ -399,6 +399,33 @@ def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | 
   rank = arrays[0].rank + 1
   axis = norm_axis(el, axis, rank)
   shape = inner[:axis] + (Const(len(arrays), I),) + inner[axis:]
+  # Small multi-D stacks (e.g. 3-vector np.cross / RGB / quaternions) stay delayed so
+  # downstream indexing (`s[..., 0]`, `np.sum(..., axis=-1)`) fuses with zero allocations.
+  if rank >= 2 and 1 <= len(arrays) <= 8 and el.node_stack:
+    arrs: list[ArrayVal] = []
+    for a in arrays:
+      if a.buf is None and a.cost >= INF_COST:
+        a = el.as_concrete(a)
+      el.consume(a)
+      arrs.append(a)
+    roots = frozenset()
+    for a in arrs:
+      roots = el.union_roots(roots, el.get_roots(a))
+    stack_ax = axis
+
+    def _stack_elem(idx):
+      k_idx = idx[stack_ax]
+      inner_idx = idx[:stack_ax] + idx[stack_ax + 1 :]
+      if isinstance(k_idx, Const) and not isinstance(k_idx.value, bool):
+        kk = int(k_idx.value)
+        if 0 <= kk < len(arrs):
+          return cast(el.elem(arrs[kk], inner_idx), elt)
+      res = cast(el.elem(arrs[-1], inner_idx), elt)
+      for k in range(len(arrs) - 2, -1, -1):
+        res = ops.select(cmp("eq", k_idx, Const(k, I)), cast(el.elem(arrs[k], inner_idx), elt), res)
+      return res
+
+    return el.delayed(elt, shape, _stack_elem, roots=roots, cost=max(a.cost for a in arrs) + len(arrs))
   out = el.alloc_array(elt, shape, label="stack")
   with packing(el, out) as parts:
     for k, a in enumerate(arrays):

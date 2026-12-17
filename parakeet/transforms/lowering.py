@@ -235,6 +235,19 @@ def work(
         out_a = outer_expr(cur_defs, a, cur_inner)
         if out_a is not None:
           return imax(out_a, 1)
+    # Recognize triangular/suffix spans ``max(N - start, 0)`` or ``N - start`` -> average ``N // 2``.
+    tri = val
+    if isinstance(tri, ir.Prim) and tri.op == "max" and len(tri.args) == 2:
+      a0, a1 = tri.args
+      if isinstance(a1, Const) and not isinstance(a1.value, bool) and a1.value == 0:
+        tri = a0
+      elif isinstance(a0, Const) and not isinstance(a0.value, bool) and a0.value == 0:
+        tri = a1
+    tri = cur_defs.get(tri.uid, tri) if isinstance(tri, Var) else tri
+    if isinstance(tri, ir.Prim) and tri.op == "sub" and len(tri.args) == 2:
+      out_lhs = outer_expr(cur_defs, tri.args[0], cur_inner)
+      if out_lhs is not None:
+        return imax(idiv(out_lhs, Const(2, I)), ONE)
     return Const(8, I)
 
   def _nonneg_max(a: Expr, b: Expr) -> Expr:
