@@ -17,7 +17,7 @@ canonical operator statements:
 
 from __future__ import annotations
 
-from ..ndtypes import BufType
+from ..ndtypes import BufType, ScalarType
 from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined, subst_expr
 from ..syntax.ir import (
@@ -420,7 +420,7 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
   used_axes = [k for k, idx_var in enumerate(s.index) if idx_var.uid in used_uids]
   inv_axes = [k for k, idx_var in enumerate(s.index) if idx_var.uid not in used_uids]
   if not inv_axes:
-    return None  # prefix depends on all axes (e.g. matmul)
+    return _split_individual_invariant_reduces(s, body, red_positions)
 
   prefix_can_raise = any(
     isinstance(x, Check) or (isinstance(x, IndexReduce) and any(f.empty is not None for f in x.folds))
@@ -513,6 +513,195 @@ def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
     s.loc,
   )
   return [outer_map]
+
+
+def _row_major_flat(coords: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
+  if not coords:
+    return ZERO
+  acc: Expr = coords[0]
+  for c, d in zip(coords[1:], shape[1:], strict=True):
+    acc = iadd(imul(acc, d), c)
+  return acc
+
+
+def _split_individual_invariant_reduces(
+  s: IndexMap, body: list[ir.Stmt], red_positions: list[int]
+) -> list[ir.Stmt] | None:
+  """Hoist individual ``IndexReduce`` statements inside ``s`` that depend on a strict subset
+  of ``s.index`` axes (e.g. ``pop_q[:, None] + pop_l[None, :]`` where two independent per-axis
+  reductions together cover all axes of ``s``)."""
+  parent_scope = s.scope.parent
+  if parent_scope is None or len(s.shape) < 2:
+    return None
+  # Only hoist reductions from the pure read-only prefix before any Store/Alloc.
+  first_side_effect = len(body)
+  for k, t in enumerate(body):
+    if isinstance(t, (ir.Store, ir.Alloc)):
+      first_side_effect = k
+      break
+  # Track per-var single-def positions in body[:first_side_effect].
+  def_pos: dict[int, int] = {}
+  def_counts: dict[int, int] = {}
+  for k in range(first_side_effect):
+    for v in ir.stmt_defs(body[k]):
+      def_counts[v.uid] = def_counts.get(v.uid, 0) + 1
+      def_pos[v.uid] = k
+
+  hoisted_allocs: list[ir.Stmt] = []
+  hoisted_maps: list[ir.Stmt] = []
+  hoisted_guarded: list[ir.Stmt] = []
+  replacements: dict[int, list[ir.Stmt]] = {}
+  hoisted_red_positions: set[int] = set()
+
+  for r_pos in red_positions:
+    if r_pos >= first_side_effect:
+      continue
+    red = body[r_pos]
+    assert isinstance(red, IndexReduce)
+    if any(isinstance(t, (ir.Store, ir.Alloc)) for t in ir.walk_stmts([red])):
+      continue
+    # Backward slice of pure scalar Assigns in body[:r_pos] feeding `red`.
+    red_local_defs = set(defined([red]))
+    needed: set[int] = {
+      x.uid
+      for st_r in ir.walk_stmts([red])
+      for e in ir.stmt_exprs(st_r)
+      for x in ir.walk_expr(e)
+      if isinstance(x, Var) and x.uid not in red_local_defs
+    }
+    slice_idxs: list[int] = []
+    ok_slice = True
+    work = list(needed)
+    visited_pos: set[int] = set()
+    while work:
+      u = work.pop()
+      p = def_pos.get(u)
+      if p is None or p >= r_pos:
+        continue
+      if p in visited_pos:
+        continue
+      if def_counts.get(u, 0) != 1 or p in hoisted_red_positions:
+        ok_slice = False
+        break
+      st_p = body[p]
+      if not isinstance(st_p, Assign) or isinstance(st_p.var.type, BufType):
+        ok_slice = False
+        break
+      if any(isinstance(x, ir.RtCall) and not x.pure for x in ir.walk_expr(st_p.value)):
+        ok_slice = False
+        break
+      visited_pos.add(p)
+      slice_idxs.append(p)
+      for x in ir.walk_expr(st_p.value):
+        if isinstance(x, Var) and x.uid not in needed:
+          needed.add(x.uid)
+          work.append(x.uid)
+    if not ok_slice:
+      continue
+    slice_idxs.sort()
+    slice_stmts = [body[p] for p in slice_idxs]
+    red_can_raise = any(
+      isinstance(x, Check) or (isinstance(x, IndexReduce) and any(f.empty is not None for f in x.folds))
+      for x in ir.walk_stmts([*slice_stmts, red])
+    ) or any(
+      isinstance(x, ir.Prim)
+      and x.op in ("div", "mod", "floordiv")
+      and isinstance(x.type, ScalarType)
+      and x.type.kind in "iu"
+      for st_x in ir.walk_stmts([*slice_stmts, red])
+      for e in ir.stmt_exprs(st_x)
+      for x in ir.walk_expr(e)
+    )
+    # Do not reorder a raising/trapping reduction past an earlier Check in body.
+    if red_can_raise and any(isinstance(x, Check) for k_prev in range(r_pos) for x in ir.walk_stmts([body[k_prev]])):
+      continue
+    all_slice_uids = {
+      x.uid
+      for st_s in ir.walk_stmts([*slice_stmts, red])
+      for e in ir.stmt_exprs(st_s)
+      for x in ir.walk_expr(e)
+      if isinstance(x, Var)
+    }
+    used_axes = [k for k, iv in enumerate(s.index) if iv.uid in all_slice_uids]
+    inv_axes = [k for k, iv in enumerate(s.index) if iv.uid not in all_slice_uids]
+    if not inv_axes:
+      continue
+
+    res_vars: list[Var] = []
+    for f in red.folds:
+      res_vars.append(f.result)
+      for cy in f.carries:
+        res_vars.append(cy.result)
+    if not res_vars or any(isinstance(v.type, BufType) for v in res_vars):
+      continue
+
+    used_shape = tuple(s.shape[k] for k in used_axes)
+    used_index = tuple(s.index[k] for k in used_axes)
+    p_sc = Scope("loop", parent_scope)
+    if used_axes:
+      map_shape = used_shape
+      map_index = tuple(Var(s.index[k].name, I) for k in used_axes)
+      subst: dict[int, Expr] = {s.index[k].uid: ni for k, ni in zip(used_axes, map_index, strict=True)}
+      buf_count = iprod(used_shape)
+    else:
+      map_shape = (ONE,)
+      map_index = (Var("_inv0", I),)
+      subst = {}
+      buf_count = ONE
+
+    cl = Cloner(subst, home=p_sc)
+    cl.scopes[id(s.scope)] = p_sc
+    for v in defined([*slice_stmts, red]).values():
+      cl.var(v)
+    cloned_slice = [cl.stmt(st_p) for st_p in slice_stmts]
+    cloned_red = cl.stmt(red)
+    assert isinstance(cloned_red, IndexReduce)
+
+    flat_store = _row_major_flat(map_index if used_axes else (), used_shape)
+    flat_load = _row_major_flat(used_index, used_shape)
+    stores: list[ir.Stmt] = []
+    loads: list[ir.Stmt] = []
+    for rv in res_vars:
+      buf_v = Var(f"inv_{rv.name}", BufType(rv.type))
+      parent_scope.owned.append(buf_v)
+      hoisted_allocs.append(Alloc(buf_v, buf_count))
+      stores.append(Store(buf_v, flat_store, cl.var(rv)))
+      loads.append(Assign(rv, Load(buf_v, flat_load)))
+
+    hmap = IndexMap(
+      map_shape,
+      map_index,
+      [*cloned_slice, cloned_red, *stores, ir.ReleaseScope(p_sc)],
+      p_sc,
+      False,
+      s.parallel,
+      s.loc,
+    )
+    if red_can_raise:
+      hoisted_guarded.append(hmap)
+    else:
+      hoisted_maps.append(hmap)
+    replacements[r_pos] = loads
+    hoisted_red_positions.add(r_pos)
+
+  if not replacements:
+    return None
+
+  new_body: list[ir.Stmt] = []
+  for k, t in enumerate(body):
+    if k in replacements:
+      new_body.extend(replacements[k])
+    else:
+      new_body.append(t)
+  new_body.append(ir.ReleaseScope(s.scope))
+  s.body[:] = new_body
+  _dce_local_pure_assigns(s.body)
+
+  result: list[ir.Stmt] = [*hoisted_allocs, *hoisted_maps]
+  if hoisted_guarded:
+    result.append(If(cmp("gt", iprod(s.shape), ZERO), hoisted_guarded, []))
+  result.append(s)
+  return result
 
 
 def _inline_pure_expr(e: Expr, defs: dict[int, Expr], depth: int = 16) -> Expr:

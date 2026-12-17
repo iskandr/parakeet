@@ -758,6 +758,14 @@ def test_audit_fixes_cosine_allpairs_col_var_filter_dedup_and_sunk_sibling_reduc
     )
 
   @jit
+  def pair_ratio_allpairs(x, y):
+    return allpairs(
+      lambda u, v: np.sum(u * v) / (np.sum((u - v) * (u - v)) + 1e-6),
+      x,
+      y,
+    )
+
+  @jit
   def sum_pos_scaled(x, w):
     mask = x > 0.0
     return np.sum(x[mask] * w[mask])
@@ -774,13 +782,18 @@ def test_audit_fixes_cosine_allpairs_col_var_filter_dedup_and_sunk_sibling_reduc
 
   rng = np.random.default_rng(31)
   with parakeet.options(verify=True):
-    # 1. Checked-equality propagation lets cosine_allpairs sibling-fuse all 3 reductions and tile
+    # 1. Axis-invariant norm reductions in cosine_allpairs hoist into 1 coalesced O((N+M)*K) map + 1 tiled dot map;
+    #    two fully pair-dependent reductions sibling-fuse into 1 tiled parallel[map].
     x = rng.standard_normal((16, 20))
     y = rng.standard_normal((12, 20))
     want_cos = (x @ y.T) / (np.linalg.norm(x, axis=1, keepdims=True) * np.linalg.norm(y, axis=1)[None, :] + 1e-6)
     np.testing.assert_allclose(cosine_allpairs(x, y), want_cos, rtol=1e-6)
     cos_spec = cosine_allpairs.specialize(x, y)
-    assert "tile" in cos_spec.ir and cos_spec.ir.count("parallel[map]") == 1
+    assert "tile" in cos_spec.ir and "inv_red_" in cos_spec.ir and cos_spec.ir.count("parallel[map]") == 2
+    want_pr = (x @ y.T) / (np.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=-1) + 1e-6)
+    np.testing.assert_allclose(pair_ratio_allpairs(x, y), want_pr, rtol=1e-6)
+    pr_spec = pair_ratio_allpairs.specialize(x, y)
+    assert "tile" in pr_spec.ir and pr_spec.ir.count("parallel[map]") == 1
 
     # 2. Duplicate IndexFilter CSE collapses mask=x>0; sum(x[mask]*w[mask]) into 1 FilterReduce loop
     a = rng.standard_normal(2000)
