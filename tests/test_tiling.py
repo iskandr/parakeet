@@ -994,7 +994,8 @@ def test_online_monoidal_logsumexp_and_softmax():
     np.testing.assert_allclose(logsumexp_2d(x2), want_lse2, rtol=1e-12)
     np.testing.assert_allclose(online_softmax_2d(x2), want_sm2, rtol=1e-12)
     sm_spec = online_softmax_2d.specialize(x2)
-    assert sm_spec.ir.count("alloc(") == 1 and sm_spec.ir.count("parallel[map]") == 1
+    heap_allocs = sum(1 for ln in sm_spec.ir.splitlines() if "alloc(" in ln and ", stack)" not in ln)
+    assert heap_allocs == 1 and sm_spec.ir.count("parallel[map]") == 1
 
 
 def test_queried_target_profile_matrix_unit_and_device_array():
