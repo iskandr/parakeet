@@ -2570,6 +2570,12 @@ def _const_nonneg_int(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth:
 def _is_nonneg_uncond(
   e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int], depth: int = 6
 ) -> bool:
+  """Return True only if ``e`` is unconditionally ``>= 0`` at its point of evaluation.
+
+  Never consults ``facts.dim_info(e)`` because ``IndexFacts`` records post-dominating
+  or branch-local ``Check`` bounds (e.g. a later ``n >= 0`` check must not erase an
+  earlier ``max(n, 0)`` clamp in ``range(n)`` when ``n < 0``).
+  """
   if depth <= 0:
     return False
   e = _strip_lossless_int_cast(e)
@@ -2578,18 +2584,21 @@ def _is_nonneg_uncond(
   if isinstance(e, Var):
     if e.uid in nonneg_uids:
       return True
-    info, deps = facts.dim_info(e)
-    if not deps and info.lo >= 0:
-      return True
-    d = ldefs.get(e.uid, facts.defs.get(e.uid))
+    d = ldefs.get(e.uid)
     if d is not None:
       return _is_nonneg_uncond(d, ldefs, facts, nonneg_uids, depth - 1)
     return False
   if isinstance(e, ir.Prim) and e.op == "max" and len(e.args) == 2:
     if _is_zero_const_expr(e.args[0]) or _is_zero_const_expr(e.args[1]):
       return True
-  info, deps = facts.dim_info(e)
-  return not deps and info.lo >= 0
+    return _is_nonneg_uncond(e.args[0], ldefs, facts, nonneg_uids, depth - 1) or _is_nonneg_uncond(
+      e.args[1], ldefs, facts, nonneg_uids, depth - 1
+    )
+  if isinstance(e, ir.Prim) and e.op in ("add", "mul") and len(e.args) == 2:
+    return _is_nonneg_uncond(e.args[0], ldefs, facts, nonneg_uids, depth - 1) and _is_nonneg_uncond(
+      e.args[1], ldefs, facts, nonneg_uids, depth - 1
+    )
+  return False
 
 
 def _match_min_const(e: Expr, base: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: int = 6) -> int | None:
@@ -2895,6 +2904,9 @@ def canonicalize_slice_lengths_and_broadcasts(
         and st.value.op == "select"
         and len(st.value.args) == 3
         and _same_by_defs(st.value.args[1], st.value.args[2], cur_defs)
+        and (
+          (cl_sel := _extract_clamped_sub(st.value.args[1], cur_defs, local, nonneg_uids)) is not None and cl_sel[1] > 0
+        )
       ):
         st = Assign(st.var, st.value.args[1])
         changed = True
