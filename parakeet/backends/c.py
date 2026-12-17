@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from ..config import config
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
+from ..syntax.clone import subst_expr
 from . import toolchain
 from .cfamily import CFamilyEmitter, defined_vars, owned_vars
 from .runtime_c import HEADER_SLOTS, PRELUDE
@@ -168,6 +169,7 @@ class HostEmitter(CFamilyEmitter):
     self._lane_var_exprs: dict[int, str] = {}
     self._var_read_counts: dict[int, int] = {}
     self._strip_counter: int = 0
+    self._hoisted_scratch: dict[int, tuple[ir.Alloc, str]] = {}
 
   def var(self, v: ir.Var) -> str:
     if self._lane_var_exprs:
@@ -730,6 +732,12 @@ class HostEmitter(CFamilyEmitter):
   def alloc(self, s: ir.Alloc, out: list[str], pad: str) -> None:
     name = s.var.name
     ct = self.ctype(s.var.type.elt)
+    hoist = self._hoisted_scratch.get(s.var.uid)
+    if hoist is not None:
+      _, cnt_c = hoist
+      if s.zero:
+        out.append(f"{pad}if (({cnt_c}) > 0) memset({name}_d, 0, (size_t)({cnt_c}) * sizeof({ct}));")
+      return
     if s.stack and isinstance(s.count, ir.Const):
       if s.zero:
         out.append(f"{pad}memset({name}_d, 0, sizeof({name}_d));")
@@ -786,6 +794,8 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}parakeet_incref({self.expr(s.buf)});")
 
   def release(self, v: ir.Var, out: list[str], pad: str) -> None:
+    if v.uid in self._hoisted_scratch:
+      return
     if self.device is not None and not self.nesting:
       out.append(f"{pad}if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_forget(rt, {v.name});")
     out.append(f"{pad}parakeet_release(&{v.name});")
@@ -1177,6 +1187,228 @@ class HostEmitter(CFamilyEmitter):
       chained_key,
     ), free
 
+  def _analyze_parloop_scratch_hoist(
+    self, s: ir.ParLoop, free: list[ir.Var]
+  ) -> list[tuple[tuple[str, ...], ir.Alloc, str]]:
+    """Find loop-invariant heap ``Alloc``s inside a CPU ``ParLoop`` chunk loop that can be
+    allocated once per chunk before ``for (i = start; i < stop; ++i)`` and released once after."""
+    non_empty = [st for st in s.body if not (isinstance(st, ir.ReleaseScope) and not st.scope.owned)]
+    if len(non_empty) != 1 or not isinstance(non_empty[0], ir.ForRange):
+      return []
+    fl = non_empty[0]
+    if (
+      not isinstance(fl.start, ir.Var)
+      or fl.start.uid != s.start.uid
+      or not isinstance(fl.stop, ir.Var)
+      or fl.stop.uid != s.stop.uid
+      or not (isinstance(fl.step, ir.Const) and not isinstance(fl.step.value, bool) and fl.step.value == 1)
+      or fl.reduction is not None
+      or not fl.body
+      or not isinstance(fl.body[-1], ir.ReleaseScope)
+    ):
+      return []
+    end_scope = fl.body[-1].scope
+    end_owned = {v.uid for v in end_scope.owned}
+    if not end_owned:
+      return []
+    if any(isinstance(st, ir.ParLoop) for st in ir.walk_stmts(fl.body)):
+      return []
+
+    # Reject if any Break/Continue directly targets fl (outside nested loops).
+    def _has_direct_jump(stmts: list[ir.Stmt]) -> bool:
+      for st in stmts:
+        if isinstance(st, (ir.Break, ir.Continue)):
+          return True
+        if isinstance(st, ir.If) and (_has_direct_jump(st.then) or _has_direct_jump(st.orelse)):
+          return True
+      return False
+
+    if _has_direct_jump(fl.body):
+      return []
+
+    free_uids = {v.uid for v in free}
+    scalar_def_counts: dict[int, int] = {}
+    buf_alloc_counts: dict[int, int] = {}
+    buf_assign_targets: set[int] = set()
+    early_released_uids: set[int] = set()
+    rtcall_buf_uids: set[int] = set()
+    buf_edges: dict[int, set[int]] = {}
+    buf_upward_reads: set[int] = set()
+
+    # Collect per-statement buffer usage, aliasing, and release sites across fl.body[:-1].
+    body_main = fl.body[:-1]
+    for st in ir.walk_stmts(body_main):
+      for v in ir.stmt_defs(st):
+        if not isinstance(v.type, BufType):
+          scalar_def_counts[v.uid] = scalar_def_counts.get(v.uid, 0) + 1
+      if isinstance(st, ir.Alloc):
+        buf_alloc_counts[st.var.uid] = buf_alloc_counts.get(st.var.uid, 0) + 1
+      elif isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+        buf_assign_targets.add(st.var.uid)
+        if isinstance(st.value, ir.Var):
+          buf_edges.setdefault(st.value.uid, set()).add(st.var.uid)
+      elif isinstance(st, ir.Release):
+        early_released_uids.add(st.var.uid)
+      elif isinstance(st, ir.ReleaseScope):
+        for v in st.scope.owned:
+          early_released_uids.add(v.uid)
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.RtCall):
+            for arg in x.args:
+              if isinstance(arg, ir.Var) and isinstance(arg.type, BufType):
+                rtcall_buf_uids.add(arg.uid)
+
+    # Identify safe `keep_*` owning vars: released inside body_main ONLY in a matched
+    # `Release(u); Assign(u, rhs)` pair backed by an earlier unmatched `Incref(rhs)` in the
+    # same straight-line block (either interleaved or batched), and released in end_scope.
+    safe_keep_uids: set[int] = set()
+    if early_released_uids:
+      matched_rel_ids: set[int] = set()
+      matched_assign_ids: set[int] = set()
+      all_rel_by_uid: dict[int, list[int]] = {}
+      all_assign_by_uid: dict[int, list[int]] = {}
+
+      def _scan_keeps(stmts: list[ir.Stmt]) -> None:
+        pending_increfs: dict[int, int] = {}
+        for idx, st in enumerate(stmts):
+          if isinstance(st, ir.Release):
+            all_rel_by_uid.setdefault(st.var.uid, []).append(id(st))
+            continue
+          if isinstance(st, ir.Incref):
+            if isinstance(st.buf, ir.Var):
+              pending_increfs[st.buf.uid] = pending_increfs.get(st.buf.uid, 0) + 1
+            continue
+          if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+            all_assign_by_uid.setdefault(st.var.uid, []).append(id(st))
+            if (
+              idx >= 1
+              and isinstance(st.value, ir.Var)
+              and isinstance(stmts[idx - 1], ir.Release)
+              and stmts[idx - 1].var.uid == st.var.uid
+              and pending_increfs.get(st.value.uid, 0) > 0
+            ):
+              pending_increfs[st.value.uid] -= 1
+              matched_rel_ids.add(id(stmts[idx - 1]))
+              matched_assign_ids.add(id(st))
+            pending_increfs.pop(st.var.uid, None)
+            continue
+          if isinstance(st, (ir.If, ir.ForRange, ir.While, ir.Check, ir.Break, ir.Continue)):
+            pending_increfs.clear()
+          for sb in ir.sub_blocks(st):
+            _scan_keeps(sb)
+
+      _scan_keeps(body_main)
+      for u in early_released_uids:
+        rels = all_rel_by_uid.get(u, [])
+        asgs = all_assign_by_uid.get(u, [])
+        if (
+          u in end_owned
+          and rels
+          and asgs
+          and all(rid in matched_rel_ids for rid in rels)
+          and all(aid in matched_assign_ids for aid in asgs)
+        ):
+          safe_keep_uids.add(u)
+
+    unsafe_rel_uids = early_released_uids - safe_keep_uids
+
+    # Check upward-exposed buffer reads in body_main (excluding free_uids & safe_keep_uids).
+    def _collect_buf_upward(stmts: list[ir.Stmt], defd: set[int]) -> set[int]:
+      reads: set[int] = set()
+      d = set(defd)
+      for st in stmts:
+        if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+          if isinstance(st.value, ir.Var) and st.value.uid not in d:
+            reads.add(st.value.uid)
+          d.add(st.var.uid)
+          continue
+        if isinstance(st, ir.Alloc):
+          d.add(st.var.uid)
+          continue
+        if isinstance(st, ir.Store) and st.buf.uid not in d:
+          reads.add(st.buf.uid)
+        for e in ir.stmt_exprs(st):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Var) and isinstance(x.type, BufType) and x.uid not in d:
+              reads.add(x.uid)
+        if isinstance(st, ir.If):
+          reads |= _collect_buf_upward(st.then, d)
+          reads |= _collect_buf_upward(st.orelse, d)
+        else:
+          for sb in ir.sub_blocks(st):
+            reads |= _collect_buf_upward(sb, d)
+      return reads
+
+    buf_upward_reads = _collect_buf_upward(body_main, set(free_uids))
+
+    def _is_pure_inv_expr(e: ir.Expr, allowed_uids: set[int]) -> bool:
+      for x in ir.walk_expr(e):
+        if isinstance(x, (ir.Load, ir.Null)):
+          return False
+        if isinstance(x, ir.RtCall) and not x.pure:
+          return False
+        if isinstance(x, ir.Var):
+          if isinstance(x.type, BufType) or x.uid not in allowed_uids:
+            return False
+      return True
+
+    def _can_hoist_var(v: ir.Var) -> bool:
+      u = v.uid
+      if (
+        u not in end_owned
+        or u in self.stack_bufs
+        or u in early_released_uids
+        or u in buf_assign_targets
+        or buf_alloc_counts.get(u, 0) != 1
+      ):
+        return False
+      # BFS over all buffer vars that may alias v.
+      seen: set[int] = {u}
+      stack = [u]
+      while stack:
+        cur = stack.pop()
+        if cur in rtcall_buf_uids or cur in unsafe_rel_uids or cur in free_uids:
+          return False
+        if cur != u and cur not in safe_keep_uids and cur in buf_upward_reads:
+          return False
+        for nxt in buf_edges.get(cur, ()):
+          if nxt not in seen:
+            seen.add(nxt)
+            stack.append(nxt)
+      return True
+
+    hoisted: list[tuple[tuple[str, ...], ir.Alloc, str]] = []
+
+    def _walk(stmts: list[ir.Stmt], guards: tuple[str, ...], inv_defs: dict[int, ir.Expr], seen_check: bool) -> bool:
+      allowed = free_uids | set(inv_defs)
+      for st in stmts:
+        if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+          if scalar_def_counts.get(st.var.uid, 0) == 1 and _is_pure_inv_expr(st.value, allowed):
+            inv_defs[st.var.uid] = subst_expr(st.value, inv_defs) if inv_defs else st.value
+            allowed.add(st.var.uid)
+          continue
+        if isinstance(st, ir.Alloc):
+          if not seen_check and not st.stack and _can_hoist_var(st.var) and _is_pure_inv_expr(st.count, allowed):
+            cnt_inv = subst_expr(st.count, inv_defs) if inv_defs else st.count
+            hoisted.append((guards, st, self.expr(cnt_inv)))
+          continue
+        if isinstance(st, ir.If):
+          if not seen_check and _is_pure_inv_expr(st.cond, allowed):
+            cond_inv = subst_expr(st.cond, inv_defs) if inv_defs else st.cond
+            cond_c = self.expr(cond_inv)
+            _walk(st.then, (*guards, f"({cond_c})"), dict(inv_defs), seen_check)
+            _walk(st.orelse, (*guards, f"!({cond_c})"), dict(inv_defs), seen_check)
+          if any(isinstance(x, ir.Check) for x in ir.walk_stmts([st])):
+            seen_check = True
+          continue
+        if isinstance(st, ir.Check) or any(isinstance(x, ir.Check) for x in ir.walk_stmts([st])):
+          seen_check = True
+      return seen_check
+
+    _walk(body_main, (), {}, False)
+    return hoisted
+
   def par_loop(self, s: ir.ParLoop, out: list[str], indent: int) -> None:
     pad = "  " * indent
     k = len(self.kernels)
@@ -1226,8 +1458,40 @@ class HostEmitter(CFamilyEmitter):
       lines.append(f"  {s.stop.name} = {s.start.name} + ctx->csize;")
       lines.append(f"  if ({s.stop.name} > ctx->total) {s.stop.name} = ctx->total;")
       self.nesting += 1
+      hoisted_scratch = self._analyze_parloop_scratch_hoist(s, free)
       try:
-        self.block(s.body, lines, 1)
+        if hoisted_scratch:
+          self.label_used = True
+          lines.append(f"  if ({s.start.name} < {s.stop.name}) {{")
+          idx_h = 0
+          while idx_h < len(hoisted_scratch):
+            g_conds = hoisted_scratch[idx_h][0]
+            group: list[tuple[ir.Alloc, str]] = []
+            while idx_h < len(hoisted_scratch) and hoisted_scratch[idx_h][0] == g_conds:
+              group.append((hoisted_scratch[idx_h][1], hoisted_scratch[idx_h][2]))
+              idx_h += 1
+            hpad = "      " if g_conds else "    "
+            if g_conds:
+              lines.append(f"    if ({' && '.join(g_conds)}) {{")
+            for a_st, cnt_c in group:
+              aname = a_st.var.name
+              act = self.ctype(a_st.var.type.elt)
+              lines.append(f"{hpad}{aname} = parakeet_alloc(rt, {cnt_c}, sizeof({act}), 0);")
+              lines.append(f"{hpad}if (PARAKEET_UNLIKELY(!{aname})) goto {self.fail_label};")
+              lines.append(f"{hpad}{aname}_d = ({act}*){aname}->data;")
+            if g_conds:
+              lines.append("    }")
+          saved_hoist = self._hoisted_scratch
+          self._hoisted_scratch = {a_st.var.uid: (a_st, cnt_c) for _, a_st, cnt_c in hoisted_scratch}
+          try:
+            self.block(s.body, lines, 2)
+          finally:
+            self._hoisted_scratch = saved_hoist
+          for _, a_st, _ in hoisted_scratch:
+            lines.append(f"    parakeet_release(&{a_st.var.name});")
+          lines.append("  }")
+        else:
+          self.block(s.body, lines, 1)
       finally:
         self.nesting -= 1
       lines.append("  return;")
