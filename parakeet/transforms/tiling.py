@@ -3268,10 +3268,24 @@ def _invert_injective_scatter(
     else:
       out_pre.append(st)
 
-  # If s.where only depends on out_vars, gate the reduction; otherwise pass where into IndexReduce.
+  # If s.where only depends on out_vars, gate the reduction; otherwise pass where into IndexReduce,
+  # moving any red_body assigns that s.where transitively depends on into IndexReduce.pre.
   where_uses_red = s.where is not None and any(
     isinstance(n, Var) and n.uid in red_dep_uids for n in ir.walk_expr(s.where)
   )
+  red_pre: list[Stmt] = []
+  if where_uses_red and s.where is not None:
+    needed: set[int] = {n.uid for n in ir.walk_expr(s.where) if isinstance(n, Var)}
+    pre_uids: set[int] = set()
+    for st in reversed(red_body):
+      if st.var.uid in needed:
+        pre_uids.add(st.var.uid)
+        for n in ir.walk_expr(st.value):
+          if isinstance(n, Var):
+            needed.add(n.uid)
+    if pre_uids:
+      red_pre = [st for st in red_body if st.var.uid in pre_uids]
+      red_body = [st for st in red_body if st.var.uid not in pre_uids]
   red_scope = Scope("reduce")
   red_stmt = IndexReduce(
     red_shape,
@@ -3283,6 +3297,7 @@ def _invert_injective_scatter(
     parallel=False,
     loc=s.loc,
     where=s.where if where_uses_red else None,
+    pre=red_pre,
   )
   map_body: list[Stmt] = [*out_pre]
   if s.where is not None and not where_uses_red:
