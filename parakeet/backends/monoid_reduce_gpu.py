@@ -144,8 +144,13 @@ def emit_host_atomic_store(
     out.append(f"{pad}  {bits_ty}* parakeet_ap = ({bits_ty}*)({ptr});")
     out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
     out.append(f"{pad}  {bits_ty} parakeet_old_b, parakeet_new_b;")
+    out.append("#if defined(_MSC_VER) && !defined(__clang__)")
     out.append(f"{pad}  do {{")
     out.append(f"{pad}    parakeet_old_b = *(volatile {bits_ty}*)parakeet_ap;")
+    out.append("#else")
+    out.append(f"{pad}  parakeet_old_b = __atomic_load_n(parakeet_ap, __ATOMIC_RELAXED);")
+    out.append(f"{pad}  do {{")
+    out.append("#endif")
     out.append(f"{pad}    {ct} {v_old.name};")
     out.append(f"{pad}    memcpy(&{v_old.name}, &parakeet_old_b, {nbytes});")
     _emit_c_fold_combine(em, s.atomic_fold, info, [v_old], [v_rhs], out, pad + "    ")
@@ -161,7 +166,9 @@ def emit_host_atomic_store(
         f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)parakeet_ap, (__int64)parakeet_new_b, (__int64)parakeet_old_b) != (__int64)parakeet_old_b);"
       )
     out.append("#else")
-    out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(parakeet_ap, parakeet_old_b, parakeet_new_b));")
+    out.append(
+      f"{pad}  }} while (!__atomic_compare_exchange_n(parakeet_ap, &parakeet_old_b, parakeet_new_b, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));"
+    )
     out.append("#endif")
     out.append(f"{pad}}}")
     return True
@@ -186,8 +193,13 @@ def emit_host_atomic_store(
   out.append(f"{pad}  {bits_ty}* parakeet_ap = ({bits_ty}*)({ptr});")
   out.append(f"{pad}  const {ct} {v_rhs.name} = ({ct})({value});")
   out.append(f"{pad}  {bits_ty} parakeet_old_b, parakeet_new_b;")
+  out.append("#if defined(_MSC_VER) && !defined(__clang__)")
   out.append(f"{pad}  do {{")
   out.append(f"{pad}    parakeet_old_b = *(volatile {bits_ty}*)parakeet_ap;")
+  out.append("#else")
+  out.append(f"{pad}  parakeet_old_b = __atomic_load_n(parakeet_ap, __ATOMIC_RELAXED);")
+  out.append(f"{pad}  do {{")
+  out.append("#endif")
   out.append(f"{pad}    {ct} {v_old.name};")
   out.append(f"{pad}    memcpy(&{v_old.name}, &parakeet_old_b, {nbytes});")
   out.append(f"{pad}    {ct} parakeet_anew = ({ct})({comb_e});")
@@ -203,7 +215,9 @@ def emit_host_atomic_store(
       f"{pad}  }} while (_InterlockedCompareExchange64((volatile __int64*)parakeet_ap, (__int64)parakeet_new_b, (__int64)parakeet_old_b) != (__int64)parakeet_old_b);"
     )
   out.append("#else")
-  out.append(f"{pad}  }} while (!__sync_bool_compare_and_swap(parakeet_ap, parakeet_old_b, parakeet_new_b));")
+  out.append(
+    f"{pad}  }} while (!__atomic_compare_exchange_n(parakeet_ap, &parakeet_old_b, parakeet_new_b, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));"
+  )
   out.append("#endif")
   out.append(f"{pad}}}")
   return True
