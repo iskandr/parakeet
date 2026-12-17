@@ -1235,7 +1235,7 @@ def _row_stream_fold_identity(fold: ir.Fold, body: list) -> Expr | None:
   return Const(val, fold.result.type.strong)
 
 
-def _emit_fold_combine(fold: ir.Fold, acc_expr: Expr, val_expr: Expr) -> tuple[list[Stmt], Expr]:
+def _emit_rs_fold_combine(fold: ir.Fold, acc_expr: Expr, val_expr: Expr) -> tuple[list[Stmt], Expr]:
   """Instantiate ``fold``'s binary combiner on ``(acc_expr, val_expr)``."""
   if fold.combine or fold.combined is not None:
     cl = Cloner({fold.a.uid: acc_expr, fold.b.uid: val_expr})
@@ -1698,7 +1698,7 @@ def _fuse_row_streaming_block(
               row_body.extend(r_cl.block(list(sr.body)))
               for f, av in zip(sr.folds, a_list, strict=True):
                 r_val = r_cl.expr(f.value)
-                c_stmts, combined = _emit_fold_combine(f, av, r_val)
+                c_stmts, combined = _emit_rs_fold_combine(f, av, r_val)
                 row_body.extend(c_stmts)
                 row_body.append(Assign(av, combined))
 
@@ -1721,7 +1721,7 @@ def _fuse_row_streaming_block(
                 cur_v = Var("rs_cur", f.result.type.strong)
                 slot = iadd(c_base, j_upd)
                 col_upd_body.append(Assign(cur_v, Load(pb, slot)))
-                c_stmts, combined = _emit_fold_combine(f, cur_v, c_val)
+                c_stmts, combined = _emit_rs_fold_combine(f, cur_v, c_val)
                 col_upd_body.extend(c_stmts)
                 col_upd_body.append(Store(pb, slot, combined))
             row_body.append(ForRange(j_upd, ZERO, d_dim, ONE, col_upd_body, j_upd_sc, simd=True))
