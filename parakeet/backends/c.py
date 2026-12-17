@@ -44,106 +44,9 @@ def _mul_factor_uids(expr: ir.Expr, defs: dict[int, ir.Expr], depth: int = 0) ->
   return set()
 
 
-_TRANSCENDENTAL_OPS = frozenset(
-  {
-    "exp",
-    "exp2",
-    "expm1",
-    "log",
-    "log2",
-    "log10",
-    "log1p",
-    "sin",
-    "cos",
-    "tan",
-    "asin",
-    "acos",
-    "atan",
-    "atan2",
-    "sinh",
-    "cosh",
-    "tanh",
-    "asinh",
-    "acosh",
-    "atanh",
-    "erf",
-    "erfc",
-    "lgamma",
-    "tgamma",
-    "pow",
-    "sqrt",
-    "cbrt",
-    "hypot",
-  }
-)
-_DIV_OPS = frozenset({"div", "floordiv", "mod", "rem"})
-
-
-def _expr_cost(e: ir.Expr) -> int:
-  cost = 0
-  stack: list[ir.Expr] = [e]
-  while stack:
-    sub = stack.pop()
-    if isinstance(sub, ir.Load):
-      elt = sub.type
-      cost += max(1, elt.bits // 8) if isinstance(elt, ScalarType) else 4
-      continue
-    if isinstance(sub, ir.Prim):
-      if sub.op in _TRANSCENDENTAL_OPS:
-        cost += 24
-      elif sub.op in _DIV_OPS:
-        cost += 8
-      else:
-        cost += 1
-      stack.extend(sub.args)
-    elif isinstance(sub, ir.Cast):
-      stack.append(sub.arg)
-    elif isinstance(sub, ir.RtCall):
-      cost += 24
-      stack.extend(sub.args)
-  return cost
-
-
-def _block_cost(stmts: list[ir.Stmt]) -> int | None:
-  """Estimate per-iteration cost units of a flat loop body; ``None`` if nested loops exist."""
-  cost = 0
-  for st in stmts:
-    if isinstance(st, (ir.ForRange, ir.While, ir.ParLoop)):
-      return None
-    if isinstance(st, ir.Assign):
-      cost += _expr_cost(st.value)
-    elif isinstance(st, ir.Store):
-      elt = st.buf.type.elt if isinstance(st.buf.type, BufType) else None
-      cost += (max(1, elt.bits // 8) if isinstance(elt, ScalarType) else 4) + _expr_cost(st.value)
-    elif isinstance(st, ir.If):
-      tc = _block_cost(st.then)
-      ec = _block_cost(st.orelse)
-      if tc is None or ec is None:
-        return None
-      cost += 2 + _expr_cost(st.cond) + max(tc, ec)
-    elif isinstance(st, ir.Check):
-      cost += 2 + _expr_cost(st.cond)
-    elif isinstance(st, ir.CallSub):
-      return None
-  return cost
-
-
-def _par_loop_cost(s: ir.ParLoop) -> int:
-  """Return ``0`` for heavy/nested loops or ``>= 1`` estimated per-element cost units for flat loops."""
-  if s.heavy:
-    return 0
-  loops = [st for st in s.body if isinstance(st, ir.ForRange)]
-  if len(loops) != 1 or any(isinstance(st, (ir.While, ir.ParLoop)) for st in s.body):
-    return 0
-  body_cost = _block_cost(loops[0].body)
-  if body_cost is None:
-    return 0
-  return max(1, min(256, body_cost))
-
-
 def _is_small_par_fallback_if(
   s: ir.If,
-  loop_info: dict[int, tuple[int, bool, ir.Expr | None]],
+  loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr],
 ) -> bool:
   """Return True if ``s`` is a compiler-generated runtime parallel-threshold
@@ -180,7 +83,7 @@ def _is_small_par_fallback_if(
 
 def _entry_has_cpu_loops(
   stmts: list[ir.Stmt],
-  loop_info: dict[int, tuple[int, bool, ir.Expr | None]],
+  loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr] | None = None,
 ) -> bool:
   """Return True if ``stmts`` contains a direct CPU loop in ``parakeet_entry`` (ignoring
@@ -239,7 +142,7 @@ class HostEmitter(CFamilyEmitter):
     self.bodies: dict[tuple, int] = {}  # structural IR key of an outlined loop body -> the kernel that owns it
     self.nesting = 0  # > 0 while printing the body of an outlined loop
     self._host_sync_suppressed = False
-    self.loop_info: dict[int, tuple[int, bool, ir.Expr | None]] = {}
+    self.loop_info: dict[int, tuple[bool, bool, ir.Expr | None]] = {}
     self.n_labels = 0
     self.label_used = False
     self.stack_bufs: dict[int, int] = {
@@ -350,7 +253,7 @@ class HostEmitter(CFamilyEmitter):
       if self._can_bitwise_simd_bool(lhs, rhs):
         args = [self.unpack(self.expr(a), a.type) for a in e.args]
         sym = "&" if e.op == "and" else "|"
-        return f"((bool)((int)({args[0]}) {sym} (int)({args[1]})))"
+        return f"((bool)((uint8_t)({args[0]}) {sym} (uint8_t)({args[1]})))"
     return super().prim(e)
 
   def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
@@ -387,12 +290,14 @@ class HostEmitter(CFamilyEmitter):
   def assign(self, s: ir.Assign, out: list[str], pad: str) -> None:
     v = s.value
     if isinstance(v, ir.RtCall) and v.name == "num_chunks":
-      cost, on_device, work_expr = self.loop_info.get(s.var.uid, (0, False, None))
-      if cost == 0 and work_expr is not None:
+      heavy, on_device, work_expr = self.loop_info.get(s.var.uid, (False, False, None))
+      if heavy and work_expr is not None:
         w = self.expr(work_expr)
         cost_c = f"-((({w}) > INT64_C(0)) ? ({w}) : INT64_C(1))"
+      elif heavy:
+        cost_c = "INT64_C(0)"
       else:
-        cost_c = f"INT64_C({cost})"
+        cost_c = "INT64_C(1)"
       out.append(
         f"{pad}{s.var.name} = parakeet_num_chunks(rt, {self.expr(v.args[0])}, "
         f"{int(bool(v.args[1].value))}, {cost_c}, {int(on_device)});"
@@ -628,8 +533,8 @@ class HostEmitter(CFamilyEmitter):
           continue
         if isinstance(t, ir.Assign):
           if isinstance(t.value, ir.RtCall) and t.value.name == "num_chunks":
-            c_cost, c_dev, c_work = self.loop_info.get(t.var.uid, (0, False, None))
-            chunk_hint = (c_cost, c_dev, expr_key(c_work) if c_work is not None else None)
+            c_heavy, c_dev, c_work = self.loop_info.get(t.var.uid, (False, False, None))
+            chunk_hint = (c_heavy, c_dev, expr_key(c_work) if c_work is not None else None)
           else:
             chunk_hint = None
           items.append(("assign", var_key(t.var), expr_key(t.value), chunk_hint))
@@ -1600,13 +1505,12 @@ class HostEmitter(CFamilyEmitter):
   def module(self) -> str:
     fn = self.fn
     self._analyze_device_temps()
-    # which nchunks variables belong to which loop (for per-element cost / device hints)
+    # which nchunks variables belong to which loop (for heavy / work / device hints)
     for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
       for s in ir.walk_stmts(blk):
         if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
           on_device = self.device is not None and self.device.eligible(s)
-          cost = _par_loop_cost(s)
-          self.loop_info[s.nchunks.uid] = (cost, on_device, s.work if cost == 0 else None)
+          self.loop_info[s.nchunks.uid] = (s.heavy, on_device, s.work if s.heavy else None)
 
     for sub_idx, sub in enumerate(fn.subfunctions):
       self._emit_subfunction(sub_idx, sub)
