@@ -4812,6 +4812,8 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
     s_row: Expr,
     s_col: Expr,
     dst_buf: Var,
+    *,
+    parallel: bool | None = None,
   ) -> None:
     wi, wj = Var("wi", I), Var("wj", I)
     wsc = Scope("map", sub_lp.owner)
@@ -4834,53 +4836,63 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
       Store(dst_buf, iadd(imul(wi, cols), wj), cast(Load(src_buf, src_idx), Float32)),
       ir.ReleaseScope(wsc),
     ]
-    wmap = ir.IndexMap((rows, cols), (wi, wj), wbody, wsc, ordered=False, parallel=spec.parallel, loc=spec.loc)
+    use_par = spec.parallel if parallel is None else parallel
+    wmap = ir.IndexMap((rows, cols), (wi, wj), wbody, wsc, ordered=False, parallel=use_par, loc=spec.loc)
     lower_map(sub_lp, wmap)
 
   def emit_gemm_calls(sub: Loops, c_buf: Var, c_base: Expr, c_batch_strides: tuple[Expr, ...]) -> None:
+    from ..backends import blas as _blas
+
     m_v = sub.tmp(spec.m_dim, "gm")
     n_v = sub.tmp(spec.n_dim, "gn")
     k_v = sub.tmp(spec.k_dim, "gk")
     lda_v = sub.tmp(spec.lda, "glda")
     ldb_v = sub.tmp(spec.ldb, "gldb")
 
-    a_tmp: Var | None = None
     a_batch_invariant = True
     aw_rows = aw_cols = aw_sr = aw_sc = ZERO
+    shared_a_tmp: Var | None = None
     if spec.a_widen_strides is not None:
       sa_i, sa_k = spec.a_widen_strides
       if spec.ta == 0:
         aw_rows, aw_cols, aw_sr, aw_sc = m_v, k_v, sa_i, sa_k
       else:
         aw_rows, aw_cols, aw_sr, aw_sc = k_v, m_v, sa_k, sa_i
-      a_tmp = Var("blas_a", BufType(Float32))
-      sub.emit(Alloc(a_tmp, sub.tmp(imul(aw_rows, aw_cols), "blas_an"), zero=False))
-      sub.owner.owned.append(a_tmp)
       a_batch_invariant = (not spec.batch_shape) or all(
         isinstance(st_e, Const) and st_e.value == 0 for st_e in spec.a_batch_strides
       )
       if a_batch_invariant:
-        _emit_widen_2d(sub, spec.a_buf, spec.a_base, aw_rows, aw_cols, aw_sr, aw_sc, a_tmp)
+        shared_a_tmp = Var("blas_a", BufType(Float32))
+        sub.emit(Alloc(shared_a_tmp, sub.tmp(imul(aw_rows, aw_cols), "blas_an"), zero=False))
+        sub.owner.owned.append(shared_a_tmp)
+        _emit_widen_2d(sub, spec.a_buf, spec.a_base, aw_rows, aw_cols, aw_sr, aw_sc, shared_a_tmp)
 
-    b_tmp: Var | None = None
     b_batch_invariant = True
     bw_rows = bw_cols = bw_sr = bw_sc = ZERO
+    shared_b_tmp: Var | None = None
     if spec.b_widen_strides is not None:
       sb_k, sb_j = spec.b_widen_strides
       if spec.tb == 0:
         bw_rows, bw_cols, bw_sr, bw_sc = k_v, n_v, sb_k, sb_j
       else:
         bw_rows, bw_cols, bw_sr, bw_sc = n_v, k_v, sb_j, sb_k
-      b_tmp = Var("blas_b", BufType(Float32))
-      sub.emit(Alloc(b_tmp, sub.tmp(imul(bw_rows, bw_cols), "blas_bn"), zero=False))
-      sub.owner.owned.append(b_tmp)
       b_batch_invariant = (not spec.batch_shape) or all(
         isinstance(st_e, Const) and st_e.value == 0 for st_e in spec.b_batch_strides
       )
       if b_batch_invariant:
-        _emit_widen_2d(sub, spec.b_buf, spec.b_base, bw_rows, bw_cols, bw_sr, bw_sc, b_tmp)
+        shared_b_tmp = Var("blas_b", BufType(Float32))
+        sub.emit(Alloc(shared_b_tmp, sub.tmp(imul(bw_rows, bw_cols), "blas_bn"), zero=False))
+        sub.owner.owned.append(shared_b_tmp)
+        _emit_widen_2d(sub, spec.b_buf, spec.b_base, bw_rows, bw_cols, bw_sr, bw_sc, shared_b_tmp)
 
-    def one_call(inner: Loops, b_coords: tuple[Expr, ...]) -> None:
+    def one_call(
+      inner: Loops,
+      b_coords: tuple[Expr, ...],
+      a_tmp: Var | None,
+      b_tmp: Var | None,
+      *,
+      in_par_worker: bool = False,
+    ) -> None:
       c_off = c_base
       a_off = spec.a_base
       b_off = spec.b_base
@@ -4892,43 +4904,125 @@ def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback
         if not (isinstance(b_s, Const) and b_s.value == 0):
           b_off = iadd(b_off, imul(bv, b_s))
       if a_tmp is not None and not a_batch_invariant:
-        _emit_widen_2d(inner, spec.a_buf, a_off, aw_rows, aw_cols, aw_sr, aw_sc, a_tmp)
+        _emit_widen_2d(
+          inner, spec.a_buf, a_off, aw_rows, aw_cols, aw_sr, aw_sc, a_tmp, parallel=False if in_par_worker else None
+        )
       if b_tmp is not None and not b_batch_invariant:
-        _emit_widen_2d(inner, spec.b_buf, b_off, bw_rows, bw_cols, bw_sr, bw_sc, b_tmp)
+        _emit_widen_2d(
+          inner, spec.b_buf, b_off, bw_rows, bw_cols, bw_sr, bw_sc, b_tmp, parallel=False if in_par_worker else None
+        )
       call_a_buf = a_tmp if a_tmp is not None else spec.a_buf
       call_a_off = ZERO if a_tmp is not None else inner.tmp(a_off, "ga_off")
       call_b_buf = b_tmp if b_tmp is not None else spec.b_buf
       call_b_off = ZERO if b_tmp is not None else inner.tmp(b_off, "gb_off")
-      args = (
-        dbl,
-        c_buf,
-        inner.tmp(c_off, "gc_off"),
-        call_a_buf,
-        call_a_off,
-        lda_v,
-        ta_c,
-        call_b_buf,
-        call_b_off,
-        ldb_v,
-        tb_c,
-        m_v,
-        n_v,
-        k_v,
-      )
-      inner.tmp(RtCall("gemm", args, I), "blas")
+      c_off_v = inner.tmp(c_off, "gc_off")
+      if in_par_worker:
+        acc_args = (
+          dbl,
+          c_buf,
+          c_off_v,
+          n_v,
+          ZERO,
+          call_a_buf,
+          call_a_off,
+          lda_v,
+          ta_c,
+          call_b_buf,
+          call_b_off,
+          ldb_v,
+          tb_c,
+          m_v,
+          n_v,
+          k_v,
+        )
+        inner.tmp(RtCall("gemm_acc", acc_args, I), "blas")
+      else:
+        args = (
+          dbl,
+          c_buf,
+          c_off_v,
+          call_a_buf,
+          call_a_off,
+          lda_v,
+          ta_c,
+          call_b_buf,
+          call_b_off,
+          ldb_v,
+          tb_c,
+          m_v,
+          n_v,
+          k_v,
+        )
+        inner.tmp(RtCall("gemm", args, I), "blas")
 
-    if not spec.batch_shape:
-      one_call(sub, ())
-    else:
+    def emit_seq_batched(dst: Loops) -> None:
+      seq_a = shared_a_tmp
+      if spec.a_widen_strides is not None and not a_batch_invariant:
+        seq_a = Var("blas_a", BufType(Float32))
+        dst.emit(Alloc(seq_a, dst.tmp(imul(aw_rows, aw_cols), "blas_an"), zero=False))
+        dst.owner.owned.append(seq_a)
+      seq_b = shared_b_tmp
+      if spec.b_widen_strides is not None and not b_batch_invariant:
+        seq_b = Var("blas_b", BufType(Float32))
+        dst.emit(Alloc(seq_b, dst.tmp(imul(bw_rows, bw_cols), "blas_bn"), zero=False))
+        dst.owner.owned.append(seq_b)
       b_vars = tuple(Var("gb", I) for _ in spec.batch_shape)
       b_blk: list = []
-      one_call(sub.sub(b_blk), b_vars)
-      sub.nest(spec.batch_shape, b_vars, b_blk, Scope("loop"), simd=False)
+      one_call(dst.sub(b_blk), b_vars, seq_a, seq_b, in_par_worker=False)
+      dst.nest(spec.batch_shape, b_vars, b_blk, Scope("loop"), simd=False)
+      if seq_a is not None and seq_a is not shared_a_tmp:
+        dst.emit(ir.Release(seq_a))
+      if seq_b is not None and seq_b is not shared_b_tmp:
+        dst.emit(ir.Release(seq_b))
 
-    if a_tmp is not None:
-      sub.emit(ir.Release(a_tmp))
-    if b_tmp is not None:
-      sub.emit(ir.Release(b_tmp))
+    def emit_par_batched(dst: Loops, b_total: Expr) -> None:
+      def batch_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+        chunk_a = shared_a_tmp
+        if spec.a_widen_strides is not None and not a_batch_invariant:
+          chunk_a = Var("blas_ca", BufType(Float32))
+          inner.emit(Alloc(chunk_a, inner.tmp(imul(aw_rows, aw_cols), "blas_can"), zero=False))
+          inner.owner.owned.append(chunk_a)
+        chunk_b = shared_b_tmp
+        if spec.b_widen_strides is not None and not b_batch_invariant:
+          chunk_b = Var("blas_cb", BufType(Float32))
+          inner.emit(Alloc(chunk_b, inner.tmp(imul(bw_rows, bw_cols), "blas_cbn"), zero=False))
+          inner.owner.owned.append(chunk_b)
+        b_vars = tuple(Var("gb", I) for _ in spec.batch_shape)
+        b_blk: list = []
+        b_scope = Scope("loop", inner.owner)
+        one_call(inner.sub(b_blk, b_scope), b_vars, chunk_a, chunk_b, in_par_worker=True)
+        b_blk.append(ir.ReleaseScope(b_scope))
+        inner.chunk(spec.batch_shape, b_vars, start, stop, b_blk, b_scope, simd=False)
+
+      dst.parallel(b_total, batch_chunk, loc=spec.loc, heavy=True, single_thread_blas=True)
+
+    if not spec.batch_shape:
+      one_call(sub, (), shared_a_tmp, shared_b_tmp, in_par_worker=False)
+    elif spec.parallel and _blas.supports_parallel_single_thread():
+      b_total = sub.tmp(iprod(spec.batch_shape), "gbtotal")
+      b_const = int(b_total.value) if isinstance(b_total, Const) else None
+      if b_const is None and isinstance(b_total, Var):
+        b_def = sub.defs.get(b_total.uid)
+        if isinstance(b_def, Const):
+          b_const = int(b_def.value)
+      if b_const is not None:
+        if b_const >= 8:
+          emit_par_batched(sub, b_total)
+        else:
+          emit_seq_batched(sub)
+      else:
+        par_blk: list = []
+        seq_blk: list = []
+        emit_par_batched(sub.sub(par_blk), b_total)
+        emit_seq_batched(sub.sub(seq_blk))
+        sub.emit(If(cmp("ge", b_total, Const(8, I)), par_blk, seq_blk))
+    else:
+      emit_seq_batched(sub)
+
+    if shared_a_tmp is not None:
+      sub.emit(ir.Release(shared_a_tmp))
+    if shared_b_tmp is not None:
+      sub.emit(ir.Release(shared_b_tmp))
 
   def emit_blas_path(sub: Loops) -> None:
     if spec.pure_out is not None:

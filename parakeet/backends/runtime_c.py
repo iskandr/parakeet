@@ -901,6 +901,7 @@ PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parake
 /* ---- chunked parallel loops --------------------------------------------- */
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
+typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
 
 PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int heavy, int on_device) {
   int64_t want, size;
@@ -918,40 +919,6 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
   if (want > total) want = total;
   size = (total + want - 1) / want;
   return (total + size - 1) / size;
-}
-
-/* C = op(A) op(B) through the BLAS found at run time: C is m x n and
-   contiguous, A and B are row-major with leading dimensions lda and ldb,
-   taken transposed when ta / tb are set. */
-#define PARAKEET_GEMM_TYPES(NAME, INT, REAL) \
-  typedef void (*NAME)(int, int, int, INT, INT, INT, REAL, const REAL*, INT, const REAL*, INT, REAL, REAL*, INT);
-PARAKEET_GEMM_TYPES(parakeet_sgemm32, int, float)
-PARAKEET_GEMM_TYPES(parakeet_sgemm64, int64_t, float)
-PARAKEET_GEMM_TYPES(parakeet_dgemm32, int, double)
-PARAKEET_GEMM_TYPES(parakeet_dgemm64, int64_t, double)
-
-PARAKEET_OUTLINE int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
-                           int64_t lda, int64_t ta, parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
-                           int64_t m, int64_t n, int64_t k) {
-  parakeet_ensure_zero(c); parakeet_ensure_zero(a); parakeet_ensure_zero(b);
-  int64_t item = dbl ? 8 : 4;
-  int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
-  void* fn = rt->gemm[dbl ? 1 : 0];
-  char* cp = (char*)c->data + c_off * item;
-  if (m <= 0 || n <= 0) return 1;
-  if (k <= 0) { memset(cp, 0, (size_t)(m * n * item)); return 1; }
-  if (lda < a_cols) lda = a_cols;
-  if (ldb < b_cols) ldb = b_cols;
-  if (dbl) {
-    const double* ap = (const double*)a->data + a_off; const double* bp = (const double*)b->data + b_off;
-    if (rt->blas & 2) ((parakeet_dgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0, ap, lda, bp, ldb, 0.0, (double*)cp, n);
-    else ((parakeet_dgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0, ap, (int)lda, bp, (int)ldb, 0.0, (double*)cp, (int)n);
-  } else {
-    const float* ap = (const float*)a->data + a_off; const float* bp = (const float*)b->data + b_off;
-    if (rt->blas & 2) ((parakeet_sgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0f, ap, lda, bp, ldb, 0.0f, (float*)cp, n);
-    else ((parakeet_sgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0f, ap, (int)lda, bp, (int)ldb, 0.0f, (float*)cp, (int)n);
-  }
-  return 1;
 }
 
 typedef int (*parakeet_blas_get_nt_fn)(void);
@@ -984,6 +951,132 @@ PARAKEET_OUTLINE void parakeet_blas_single_thread_exit(parakeet_call* rt) {
     }
   }
   parakeet_atomic_cas(lk, 1, 0);
+}
+
+/* C = op(A) op(B) through the BLAS found at run time: C is m x n and
+   contiguous, A and B are row-major with leading dimensions lda and ldb,
+   taken transposed when ta / tb are set. */
+#define PARAKEET_GEMM_TYPES(NAME, INT, REAL) \
+  typedef void (*NAME)(int, int, int, INT, INT, INT, REAL, const REAL*, INT, const REAL*, INT, REAL, REAL*, INT);
+PARAKEET_GEMM_TYPES(parakeet_sgemm32, int, float)
+PARAKEET_GEMM_TYPES(parakeet_sgemm64, int64_t, float)
+PARAKEET_GEMM_TYPES(parakeet_dgemm32, int, double)
+PARAKEET_GEMM_TYPES(parakeet_dgemm64, int64_t, double)
+
+PARAKEET_INLINE void parakeet_gemm_call(void* fn, int64_t blas_flags, int64_t dbl,
+                                        void* cp, int64_t ldc,
+                                        const void* ap, int64_t lda, int64_t ta,
+                                        const void* bp, int64_t ldb, int64_t tb,
+                                        int64_t m, int64_t n, int64_t k) {
+  if (dbl) {
+    if (blas_flags & 2) ((parakeet_dgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0, (const double*)ap, lda, (const double*)bp, ldb, 0.0, (double*)cp, ldc);
+    else ((parakeet_dgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0, (const double*)ap, (int)lda, (const double*)bp, (int)ldb, 0.0, (double*)cp, (int)ldc);
+  } else {
+    if (blas_flags & 2) ((parakeet_sgemm64)fn)(101, ta ? 112 : 111, tb ? 112 : 111, m, n, k, 1.0f, (const float*)ap, lda, (const float*)bp, ldb, 0.0f, (float*)cp, ldc);
+    else ((parakeet_sgemm32)fn)(101, ta ? 112 : 111, tb ? 112 : 111, (int)m, (int)n, (int)k, 1.0f, (const float*)ap, (int)lda, (const float*)bp, (int)ldb, 0.0f, (float*)cp, (int)ldc);
+  }
+}
+
+typedef struct {
+  void* fn;
+  int64_t blas_flags, dbl, item;
+  char* cp;
+  const char* ap;
+  const char* bp;
+  int64_t lda, ta, ldb, tb, m, n, k;
+  int64_t tm, tn, mb, nb;
+} parakeet_gemm_ctx;
+
+static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
+  parakeet_gemm_ctx* g = (parakeet_gemm_ctx*)ctx_;
+  int64_t bi = chunk / g->tn;
+  int64_t bj = chunk % g->tn;
+  int64_t r0 = bi * g->mb;
+  int64_t r1 = r0 + g->mb;
+  if (r1 > g->m) r1 = g->m;
+  int64_t c0 = bj * g->nb;
+  int64_t c1 = c0 + g->nb;
+  if (c1 > g->n) c1 = g->n;
+  int64_t mr = r1 - r0, nc = c1 - c0;
+  if (mr <= 0 || nc <= 0) return;
+  char* cp = g->cp + (r0 * g->n + c0) * g->item;
+  const char* ap = g->ap + (g->ta ? r0 : r0 * g->lda) * g->item;
+  const char* bp = g->bp + (g->tb ? c0 * g->ldb : c0) * g->item;
+  parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
+}
+
+PARAKEET_OUTLINE int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
+                           int64_t lda, int64_t ta, parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                           int64_t m, int64_t n, int64_t k) {
+  parakeet_ensure_zero(c); parakeet_ensure_zero(a); parakeet_ensure_zero(b);
+  int64_t item = dbl ? 8 : 4;
+  int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
+  void* fn = rt->gemm[dbl ? 1 : 0];
+  char* cp = (char*)c->data + c_off * item;
+  if (m <= 0 || n <= 0) return 1;
+  if (k <= 0) { memset(cp, 0, (size_t)(m * n * item)); return 1; }
+  if (lda < a_cols) lda = a_cols;
+  if (ldb < b_cols) ldb = b_cols;
+  const char* ap = (const char*)a->data + a_off * item;
+  const char* bp = (const char*)b->data + b_off * item;
+  int64_t* ctrl = (int64_t*)rt->blas_ctrl;
+  if (ctrl && ctrl[0] && ctrl[1] && rt->nthreads > 1 && rt->parfor) {
+    /* Drive single-threaded BLAS microkernels from Parakeet's own thread pool to eliminate
+       OpenBLAS/OpenMP pool thrashing and oversubscription on small/medium GEMMs. */
+    parakeet_blas_single_thread_enter(rt);
+    double flops = (double)m * (double)n * (double)k;
+    double unit = dbl ? 250000.0 : 500000.0;
+    int64_t want = (flops < unit * 2.0) ? 1 : (int64_t)(flops / unit);
+    if (want > rt->nthreads) want = rt->nthreads;
+    int64_t best_tm = 1, best_tn = 1;
+    if (want > 1) {
+      int64_t max_tm = m >= 16 ? (m / 16) : 1;
+      int64_t max_tn = n >= 16 ? (n / 16) : 1;
+      if (m >= want * 32) {
+        best_tm = want;
+        best_tn = 1;
+      } else if (n >= want * 64 && m < 32) {
+        best_tm = 1;
+        best_tn = want <= max_tn ? want : max_tn;
+      } else if (max_tm * max_tn > 1) {
+        int64_t best_tiles = 1;
+        int64_t best_perim = m + n + 1;
+        for (int64_t tm = 1; tm <= want && tm <= max_tm; ++tm) {
+          int64_t tn = want / tm;
+          if (tn < 1) tn = 1;
+          if (tn > max_tn) tn = max_tn;
+          int64_t tiles = tm * tn;
+          int64_t perim = (m + tm - 1) / tm + (n + tn - 1) / tn;
+          if (tiles > best_tiles || (tiles == best_tiles && perim < best_perim)) {
+            best_tiles = tiles;
+            best_tm = tm;
+            best_tn = tn;
+            best_perim = perim;
+          }
+        }
+      }
+    }
+    int64_t mb = (m + best_tm - 1) / best_tm;
+    int64_t nb = best_tn > 1 ? ((((n + best_tn - 1) / best_tn) + 15) & ~INT64_C(15)) : n;
+    if (nb < 16 && best_tn > 1) nb = 16;
+    int64_t tm = (m + mb - 1) / mb;
+    int64_t tn = (n + nb - 1) / nb;
+    if (tm * tn > 1) {
+      parakeet_gemm_ctx g;
+      g.fn = fn; g.blas_flags = rt->blas; g.dbl = dbl; g.item = item;
+      g.cp = cp; g.ap = ap; g.bp = bp;
+      g.lda = lda; g.ta = ta; g.ldb = ldb; g.tb = tb;
+      g.m = m; g.n = n; g.k = k;
+      g.tm = tm; g.tn = tn; g.mb = mb; g.nb = nb;
+      ((parakeet_parfor_fn)rt->parfor)(parakeet_gemm_tile_fn, &g, tm * tn, want);
+    } else {
+      parakeet_gemm_call(fn, rt->blas, dbl, cp, n, ap, lda, ta, bp, ldb, tb, m, n, k);
+    }
+    parakeet_blas_single_thread_exit(rt);
+    return 1;
+  }
+  parakeet_gemm_call(fn, rt->blas, dbl, cp, n, ap, lda, ta, bp, ldb, tb, m, n, k);
+  return 1;
 }
 
 /* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
@@ -1450,7 +1543,6 @@ PARAKEET_INLINE int64_t parakeet_device_min(parakeet_call* rt, int64_t work) {
 
 /* ---- hooks supplied by the Python side on every call --------------------- */
 
-typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
 typedef int32_t (*parakeet_device_fn)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
 
 /* Arrays stay on the device between the loops of one call.  Before host code
@@ -1516,6 +1608,7 @@ RUNTIME = r"""
 #endif
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
+typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
 
 static void parakeet_serial(parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;
