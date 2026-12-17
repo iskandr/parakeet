@@ -268,6 +268,8 @@ def _is_hoistable_expr(
     )
     return ok, worth, has_ld
   if isinstance(e, Load):
+    if e.buf.uid in variant_vars:
+      return False, False, False
     if not _is_buf_readonly_disjoint(e.buf.uid, written_bufs, has_opaque_call, local_allocs, disjoint_params):
       return False, False, False
     idx_ok, _, idx_ld = _is_hoistable_expr(
