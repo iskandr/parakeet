@@ -1465,12 +1465,12 @@ def scaled_dot_product_attention(
     peak = np.max(scaled, axis=-1, keepdims=True)
     e = np.exp(scaled - peak)
     out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
-    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
+    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
   if attn_mask is None:
     peak = np.max(scaled, axis=-1, keepdims=True)
     e = np.exp(scaled - peak)
     out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
-    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
+    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
   m = attn_mask.values
   if m.dtype == np.bool_:
     scaled = np.where(m, scaled, -np.inf)
@@ -1478,13 +1478,13 @@ def scaled_dot_product_attention(
     e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
     total = np.sum(e, axis=-1, keepdims=True)
     out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
-    return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
+    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
   scaled = scaled + _acc_array(m)
   peak = np.max(scaled, axis=-1, keepdims=True)
   e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
   total = np.sum(e, axis=-1, keepdims=True)
   out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
-  return Tensor((out.astype(out_dt) if out.dtype != out_dt else out).copy())
+  return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
 
 
 def _class_index(label, classes, ignored):
@@ -1517,8 +1517,8 @@ def cross_entropy(
   if reduction != "mean":
     raise ValueError("unknown cross_entropy reduction")
   # Preserve both reductions as tensors through the quotient and its pullback.
-  total = np.sum(losses.reshape((1, -1)), axis=1)
-  count = np.sum(keep.reshape((1, -1)), axis=1).astype(x.dtype)
+  total = np.sum(losses, axis=0, keepdims=True)
+  count = np.sum(keep, axis=0, keepdims=True).astype(x.dtype)
   return Tensor((total / count).reshape(()))
 
 

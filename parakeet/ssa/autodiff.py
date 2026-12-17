@@ -1738,19 +1738,24 @@ def _extract_single_reduce_map_expr(
   return st, red, f, val_e
 
 
-def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
-  """Pure general SSA pre-AD simplification (zero domain-specific matchers):
-
-  1. Hoist loop-invariant nested ``ssa.Reduce`` out of higher-rank ``ssa.Map``
-     (eliminates redundant ``O(T^3)`` reductions inside broadcast maps like ``scores - max(scores)``).
-  2. Inline cheap pure elementwise rank >= 2 ``ssa.Map`` intermediates into
-     downstream ``ssa.Map`` / ``ssa.Reduce`` consumers.
-  3. Fuse 2-pass ``max`` + ``sum(exp(x - m))`` reductions over identical domains
-     into 1-pass associative ``online_lse`` (enabling zero-``O(T^2)`` saved residuals in ``ssa_vjp``).
-  """
-  fn = _normalize_ssa_for_ad(fn)
-  body = list(fn.body)
-  result_uids = {r.uid for r in fn.results if isinstance(r, ssa.Val)}
+def _pre_simplify_ssa_block(body: list[ssa.Stmt], result_uids: set[int]) -> list[ssa.Stmt]:
+  """Run general pre-AD SSA simplifications (Passes 0-3) recursively on a statement block."""
+  rec_body: list[ssa.Stmt] = []
+  for st in body:
+    if isinstance(st, ssa.If):
+      t_res = {p.then_val.uid for p in st.phis if isinstance(p.then_val, ssa.Val)}
+      e_res = {p.else_val.uid for p in st.phis if isinstance(p.else_val, ssa.Val)}
+      rec_body.append(
+        ssa.If(
+          st.cond,
+          _pre_simplify_ssa_block(list(st.then), t_res),
+          _pre_simplify_ssa_block(list(st.orelse), e_res),
+          st.phis,
+        )
+      )
+    else:
+      rec_body.append(st)
+  body = rec_body
 
   # Pass 1: Hoist loop-invariant nested ssa.Reduce out of ssa.Map
   new_body: list[ssa.Stmt] = []
@@ -2264,6 +2269,28 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
       # and multi-use arithmetic maps (e.g. residual adds `x = x + mlp + b`) must not be duplicated
       # across multiple consumers unless feeding a max/min/exp reduction (enabling Pass 3 online_lse).
       is_pure_view = isinstance(y_expr, TensorGet)
+      if is_pure_view:
+        # Never inline a non-identity view/transpose (e.g. `(B, T, H, D) <- ctx[b, h, t, d]`)
+        # into a consumer that reshapes `tv` via `floordiv`/`mod` (e.g. `.contiguous().reshape(B, T, C) @ W`):
+        # doing so destroys contiguity, prevents BLAS GEMM lowering in forward/backward, and forces
+        # Rule 2 AD to emit an unparallelizable 3D `floordiv` `IndexScatter` for the contraction gradient.
+        is_identity_copy = (
+          len(y_expr.coords) == len(st.indices)
+          and all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(y_expr.coords, st.indices))
+          and isinstance(y_expr.tensor.ty, TensorType)
+          and len(y_expr.tensor.ty.shape) == len(st.shape)
+          and all(_same_dim(a, b) for a, b in zip(y_expr.tensor.ty.shape, st.shape))
+        )
+        if not is_identity_copy and any(
+          isinstance(n, TensorGet)
+          and n.tensor.uid == tv.uid
+          and any(isinstance(cn, ir.Prim) and cn.op in ("floordiv", "mod") for c in n.coords for cn in walk_ssa_expr(c))
+          for c_st in cons_stmts
+          for sub in walk_ssa_stmts([c_st])
+          for e in ssa_stmt_reads(sub)
+          for n in walk_ssa_expr(e)
+        ):
+          continue
       max_r = None if is_pure_view else len(st.shape)
       if cons_stmts and not _only_read_via_tensor_get_in_map_reduce(cons_stmts, tv.uid, max_iter_rank=max_r):
         continue
@@ -2429,6 +2456,22 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
     else:
       fused_body.append(st)
 
+  return fused_body
+
+
+def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
+  """Pure general SSA pre-AD simplification (zero domain-specific matchers):
+
+  1. Hoist loop-invariant nested ``ssa.Reduce`` out of higher-rank ``ssa.Map``
+     (eliminates redundant ``O(T^3)`` reductions inside broadcast maps like ``scores - max(scores)``).
+  2. Inline cheap pure elementwise rank >= 2 ``ssa.Map`` intermediates into
+     downstream ``ssa.Map`` / ``ssa.Reduce`` consumers.
+  3. Fuse 2-pass ``max`` + ``sum(exp(x - m))`` reductions over identical domains
+     into 1-pass associative ``online_lse`` (enabling zero-``O(T^2)`` saved residuals in ``ssa_vjp``).
+  """
+  fn = _normalize_ssa_for_ad(fn)
+  result_uids = {r.uid for r in fn.results if isinstance(r, ssa.Val)}
+  fused_body = _pre_simplify_ssa_block(list(fn.body), result_uids)
   return ssa.Function(
     name=fn.name,
     params=fn.params,
@@ -6487,18 +6530,58 @@ class _VJPBuilder:
       branch_body.extend(cloned_branch)
 
       # Seed cotangents from active ssa.Phi outputs into this branch's incoming values
+      branch_results: list[ir.Expr] = []
       for p, adj_p in active_phis:
         raw_val = p.then_val if is_then else p.else_val
         branch_val = subst_ssa_expr(raw_val, {}, sm)
+        branch_results.append(branch_val)
         if p.result.is_tensor:
           assert isinstance(branch_val, ssa.Val) and isinstance(adj_p, ssa.Val)
           self._add_tensor_adj(branch_val, adj_p)
         else:
           self._backprop_top_level(self._resolve_expr_remat(branch_val), adj_p)
 
-      # Traverse branch statements in reverse under the branch condition
-      for st in reversed(cloned_branch):
-        self._vjp_stmt(st)
+      # Detect shift-invariant Softmax/Attention and LSE/CCE subgraphs inside this branch
+      saved_softmax = dict(self._softmax_p_plans)
+      saved_cce = dict(self._cce_out_plans)
+      saved_skip = set(self._skip_vjp_stmt_ids)
+      saved_attn_o = dict(self._attn_o_stmt_uids)
+      saved_attn_go = dict(self._attn_saved_gO)
+      saved_remat = set(self.remat_set)
+      added_map_uids: list[int] = []
+      for st in cloned_branch:
+        if isinstance(st, ssa.Map):
+          for rv in st.results:
+            if rv.uid not in self.map_defs:
+              self.map_defs[rv.uid] = st
+              added_map_uids.append(rv.uid)
+      try:
+        self._init_shift_invariant_plans(cloned_branch, branch_results, fwd_body_target=branch_body)
+
+        # Traverse branch statements in reverse under the branch condition
+        for st in reversed(cloned_branch):
+          sid = id(st)
+          if sid in self._skip_vjp_stmt_ids:
+            continue
+          if sid in self._attn_o_stmt_uids:
+            o_uid = self._attn_o_stmt_uids[sid]
+            self._attn_saved_gO[o_uid] = self.adj.get(o_uid)
+          if sid in self._softmax_p_plans:
+            self._vjp_shift_invariant_softmax(self._softmax_p_plans[sid])
+            continue
+          if sid in self._cce_out_plans:
+            self._vjp_shift_invariant_cce(self._cce_out_plans[sid])
+            continue
+          self._vjp_stmt(st)
+      finally:
+        self._softmax_p_plans = saved_softmax
+        self._cce_out_plans = saved_cce
+        self._skip_vjp_stmt_ids = saved_skip
+        self._attn_o_stmt_uids = saved_attn_o
+        self._attn_saved_gO = saved_attn_go
+        self.remat_set = saved_remat
+        for u in added_map_uids:
+          self.map_defs.pop(u, None)
 
       # Include any internal VJP temporaries created inside branch_body (e.g. structured-reduce loops)
       for sub in walk_ssa_stmts(branch_body):
@@ -9580,7 +9663,13 @@ class _VJPBuilder:
 
   # ---- Shift-invariant Softmax / Attention & LSE / CCE algebraic VJP --------
 
-  def _init_shift_invariant_plans(self, cloned_body: list[ssa.Stmt], cloned_results: list) -> None:
+  def _init_shift_invariant_plans(
+    self,
+    cloned_body: list[ssa.Stmt],
+    cloned_results: list,
+    *,
+    fwd_body_target: list[ssa.Stmt] | None = None,
+  ) -> None:
     """Detect shift-invariant Softmax (with optional attention ``O = P @ V``) and
     LogSumExp / Cut Cross-Entropy subgraphs in the cloned 5-op SSA forward body.
 
@@ -9590,6 +9679,7 @@ class _VJPBuilder:
     intermediates (so ``monoid_tile.py`` fuses both forward and backward into
     zero-quadratic SRAM tiles).
     """
+    fwd_target = self.fwd_body if fwd_body_target is None else fwd_body_target
     result_uids: set[int] = set()
     for r in cloned_results:
       if isinstance(r, ir.Expr):
@@ -9842,8 +9932,8 @@ class _VJPBuilder:
                       )
                       c_pos = cloned_body.index(cand_o)
                       cloned_body[c_pos : c_pos + 1] = [o_pure_stmt, ep_stmt]
-                      f_pos = self.fwd_body.index(cand_o)
-                      self.fwd_body[f_pos : f_pos + 1] = [o_pure_stmt, ep_stmt]
+                      f_pos = fwd_target.index(cand_o)
+                      fwd_target[f_pos : f_pos + 1] = [o_pure_stmt, ep_stmt]
                       self.map_defs[o_pure_val.uid] = o_pure_stmt
                       self.map_defs[cand_o.results[0].uid] = ep_stmt
                       o_stmt = o_pure_stmt
@@ -9978,6 +10068,29 @@ class _VJPBuilder:
             return None
         return t_coord
 
+      # Unwrap optional outer `select(keep, inner, 0)` (e.g. ignore_index masking) and `neg(inner)`.
+      keep_cond: ir.Expr | None = None
+      keep_negated = False
+      oy_negated = False
+      oy_cur = oy
+      if isinstance(oy_cur, ir.Prim) and oy_cur.op == "select" and len(oy_cur.args) == 3:
+        s_cond = _resolve_consts(oy_cur.args[0], ocmap)
+        s_t = _resolve_consts(oy_cur.args[1], ocmap)
+        s_f = _resolve_consts(oy_cur.args[2], ocmap)
+        cond_ok = not any(
+          isinstance(n, ssa.Val) and n.uid in (s_val.uid, m_val.uid, l_s.uid) for n in walk_ssa_expr(s_cond)
+        )
+        if cond_ok and isinstance(s_f, ir.Const) and float(s_f.value) == 0.0:
+          keep_cond = oy_cur.args[0]
+          oy_cur = s_t
+        elif cond_ok and isinstance(s_t, ir.Const) and float(s_t.value) == 0.0:
+          keep_cond = oy_cur.args[0]
+          keep_negated = True
+          oy_cur = s_f
+      if isinstance(oy_cur, ir.Prim) and oy_cur.op == "neg" and len(oy_cur.args) == 1:
+        oy_negated = True
+        oy_cur = _resolve_consts(oy_cur.args[0], ocmap)
+
       cce_mode: str | None = None
       t_idx_expr: ir.Expr | None = None
       extra_expr: ir.Expr | None = None
@@ -9985,44 +10098,50 @@ class _VJPBuilder:
 
       if len(out_reds) == 1:
         # Case 2A: (S[i, t] - m[i]) - log(l)  OR  S[i, t] - (m[i] + log(l))
-        if isinstance(oy, ir.Prim) and oy.op == "sub" and len(oy.args) == 2:
-          a0, a1 = _resolve_consts(oy.args[0], ocmap), _resolve_consts(oy.args[1], ocmap)
+        if isinstance(oy_cur, ir.Prim) and oy_cur.op == "sub" and len(oy_cur.args) == 2:
+          a0, a1 = _resolve_consts(oy_cur.args[0], ocmap), _resolve_consts(oy_cur.args[1], ocmap)
           if (
             isinstance(a0, ir.Prim) and a0.op == "sub" and len(a0.args) == 2 and _is_m_get(a0.args[1]) and _is_log_l(a1)
           ):
             t_idx_expr = _extract_picked_idx(a0.args[0])
             if t_idx_expr is not None:
-              cce_mode = "picked_minus_lse"
+              cce_mode = "lse_minus_picked" if oy_negated else "picked_minus_lse"
           elif _is_lse_expr(a1):
             t_idx_expr = _extract_picked_idx(a0)
             if t_idx_expr is not None:
-              cce_mode = "picked_minus_lse"
+              cce_mode = "lse_minus_picked" if oy_negated else "picked_minus_lse"
           # Case 2B: (m[i] + log(l)) - S[i, t]  OR  log(l) - (S[i, t] - m[i])
           elif _is_lse_expr(a0):
             t_idx_expr = _extract_picked_idx(a1)
             if t_idx_expr is not None:
-              cce_mode = "lse_minus_picked"
+              cce_mode = "picked_minus_lse" if oy_negated else "lse_minus_picked"
           elif (
             _is_log_l(a0) and isinstance(a1, ir.Prim) and a1.op == "sub" and len(a1.args) == 2 and _is_m_get(a1.args[1])
           ):
             t_idx_expr = _extract_picked_idx(a1.args[0])
             if t_idx_expr is not None:
-              cce_mode = "lse_minus_picked"
+              cce_mode = "picked_minus_lse" if oy_negated else "lse_minus_picked"
         # Case 2C-pure: standalone LSE = m[i] + log(l)
-        elif _is_lse_expr(oy):
+        elif _is_lse_expr(oy_cur) and not oy_negated:
           cce_mode = "pure_lse"
-      elif isinstance(oy, ir.Prim) and oy.op in ("sub", "add") and len(oy.args) == 2:
+      elif (
+        keep_cond is None
+        and not oy_negated
+        and isinstance(oy_cur, ir.Prim)
+        and oy_cur.op in ("sub", "add")
+        and len(oy_cur.args) == 2
+      ):
         # Case 2C-split: (m[i] + log(l)) +/- extra_term (e.g. lse - sum_k(H[i,k] * W[tgt[i],k]))
-        a0, a1 = _resolve_consts(oy.args[0], ocmap), _resolve_consts(oy.args[1], ocmap)
+        a0, a1 = _resolve_consts(oy_cur.args[0], ocmap), _resolve_consts(oy_cur.args[1], ocmap)
         if _is_lse_expr(a0):
           if not any(isinstance(n, ssa.Val) and n.uid in (s_val.uid, m_val.uid, l_s.uid) for n in walk_ssa_expr(a1)):
             cce_mode = "lse_plus_extra"
-            extra_expr = oy.args[1]
-            extra_sign = -1.0 if oy.op == "sub" else 1.0
-        elif oy.op == "add" and _is_lse_expr(a1):
+            extra_expr = oy_cur.args[1]
+            extra_sign = -1.0 if oy_cur.op == "sub" else 1.0
+        elif oy_cur.op == "add" and _is_lse_expr(a1):
           if not any(isinstance(n, ssa.Val) and n.uid in (s_val.uid, m_val.uid, l_s.uid) for n in walk_ssa_expr(a0)):
             cce_mode = "lse_plus_extra"
-            extra_expr = oy.args[0]
+            extra_expr = oy_cur.args[0]
             extra_sign = 1.0
 
       if cce_mode is None:
@@ -10043,8 +10162,8 @@ class _VJPBuilder:
         schedule_hint=out_stmt.schedule_hint,
         loc=out_stmt.loc,
       )
-      out_fwd_pos = self.fwd_body.index(out_stmt)
-      self.fwd_body[out_fwd_pos] = aug_out_stmt
+      out_fwd_pos = fwd_target.index(out_stmt)
+      fwd_target[out_fwd_pos] = aug_out_stmt
       self.map_defs[out_val.uid] = aug_out_stmt
       self.map_defs[l_val.uid] = aug_out_stmt
       self.remat_set.discard(m_val.uid)
@@ -10061,6 +10180,8 @@ class _VJPBuilder:
         t_idx_expr,
         extra_expr,
         extra_sign,
+        keep_cond,
+        keep_negated,
       )
       self._skip_vjp_stmt_ids.add(id(st))
 
@@ -10127,6 +10248,8 @@ class _VJPBuilder:
       t_idx_expr,
       extra_expr,
       extra_sign,
+      keep_cond,
+      keep_negated,
     ) = plan
     g_out = self.adj.get(out_val.uid)
     if g_out is None:
@@ -10154,13 +10277,33 @@ class _VJPBuilder:
     else:
       t_idx_sub = None
 
+    # Lift per-row masking `select(keep, g_out[i], 0)` out of the O(N*V) vocab loop into a compact O(N) Map
+    # so `keep` is evaluated once per token and `dLogits` has clean `g_eff[i] * (p - 1_{v==tgt})` form.
+    if keep_cond is not None:
+      k_idx = tuple(ir.Var(f"cce_ki{k}", Int64) for k in range(len(out_stmt.shape)))
+      k_vm: dict[int, ir.Expr] = {ov.uid: nv for ov, nv in zip(out_stmt.indices, k_idx)}
+      k_sm: dict[int, ir.Expr] = {}
+      k_body: list[ssa.Stmt] = []
+      for bs in out_stmt.body:
+        if isinstance(bs, ssa.Const):
+          nv = ssa.Val(f"{bs.result.name}_km", bs.result.ty)
+          k_body.append(ssa.Const(nv, subst_ssa_expr(bs.value, k_vm, k_sm)))
+          k_sm[bs.result.uid] = nv
+      keep_sub = subst_ssa_expr(keep_cond, k_vm, k_sm)
+      raw_gi = TensorGet(g_out, k_idx)
+      masked_gi = ops.select(keep_sub, z, raw_gi) if keep_negated else ops.select(keep_sub, raw_gi, z)
+      g_eff_val = ssa.Val(f"g_eff_{out_val.name}", g_out.ty)
+      self.bwd_body.append(ssa.Map(out_stmt.shape, k_idx, k_body, (g_eff_val,), (masked_gi,)))
+      g_i: ir.Expr = TensorGet(g_eff_val, row_idx)
+    else:
+      g_i = TensorGet(g_out, row_idx)
+
     p_iv = _fop(
       "div",
       t,
       _fop("exp", t, _fop("sub", t, TensorGet(s_bwd, ds_idx), TensorGet(m_val, row_idx))),
       TensorGet(l_val, row_idx),
     )
-    g_i = TensorGet(g_out, row_idx)
     if cce_mode == "picked_minus_lse" and t_idx_sub is not None:
       ind = ops.select(ops.cmp("eq", v_idx, t_idx_sub), one, z)
       ds_e = _fop("mul", t, g_i, _fop("sub", t, ind, p_iv))

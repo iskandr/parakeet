@@ -2014,7 +2014,7 @@ def _lower_cpu_blas_cce_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
     ]
     inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
 
-  jl.parallel(mi, dlog_chunk, loc=s.loc, heavy=True)
+  jl.parallel(mi, dlog_chunk, loc=s.loc, heavy=True, monoidal_tile=plan)
 
   # 3. Accumulate dH[i0:i0+mi, :] += dLogits @ W_tile^T
   if dh_buf is not None:

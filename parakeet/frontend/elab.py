@@ -221,6 +221,7 @@ class TargetInfo:
   home: Scope
   hint_key: Any
   slot: Var | None = None
+  assigned: list[ArrayVal] = field(default_factory=list)
 
 
 @dataclass(eq=False)
@@ -839,6 +840,7 @@ class Elaborator(ArrayMixin):
     elif isinstance(target, ArrayVal):
       info = self.targets[id(target)]
       c = self.as_concrete(self.cast_array(v, target.elt))
+      info.assigned.append(c)
       buf_assign = Assign(target.buf, c.buf)
       self.emit(buf_assign)
       self.ssa_emitter.record_target_assign(buf_assign, target, c)
@@ -1489,7 +1491,11 @@ class Elaborator(ArrayMixin):
           self.exec_Return(ast.Return(value=None))
         ret = frame.ret
         if ret.target is not _MISSING:
-          result = ret.target
+          result = (
+            self._refine_merged_target(ret.target, self._subblock_defined_uids(frame.entry_block[frame.entry_pos :]))
+            if terminated
+            else ret.target
+          )
         elif ret.done:
           result = ret.value
         else:
@@ -2963,6 +2969,139 @@ class Elaborator(ArrayMixin):
       self.block = blk
       self.assign_target(target, v)
     self.block = saved
+    return self._refine_merged_target(target, self._block_defined_uids(blk_a) | self._block_defined_uids(blk_b))
+
+  @staticmethod
+  def _expr_struct_eq(a: Expr, b: Expr) -> bool:
+    if a is b:
+      return True
+    if type(a) is not type(b):
+      return False
+    if isinstance(a, Var):
+      return a.uid == b.uid  # type: ignore[union-attr]
+    if isinstance(a, Const):
+      return a.value == b.value and a.type == b.type  # type: ignore[union-attr]
+    if isinstance(a, ops.Prim):
+      return (
+        a.op == b.op  # type: ignore[union-attr]
+        and a.type == b.type
+        and len(a.args) == len(b.args)  # type: ignore[union-attr]
+        and all(Elaborator._expr_struct_eq(x, y) for x, y in zip(a.args, b.args))  # type: ignore[union-attr]
+      )
+    if isinstance(a, ops.Cast):
+      return a.type == b.type and Elaborator._expr_struct_eq(a.arg, b.arg)  # type: ignore[union-attr]
+    return False
+
+  @staticmethod
+  def _block_defined_uids(stmts: list) -> set[int]:
+    uids: set[int] = set()
+    for s in walk_stmts(stmts):
+      if isinstance(s, (Assign, Alloc)):
+        uids.add(s.var.uid)
+      elif isinstance(s, ForRange):
+        uids.add(s.var.uid)
+    return uids
+
+  @classmethod
+  def _subblock_defined_uids(cls, stmts: list) -> set[int]:
+    uids: set[int] = set()
+    for s in stmts:
+      if isinstance(s, If):
+        uids |= cls._block_defined_uids(s.then)
+        uids |= cls._block_defined_uids(s.orelse)
+      elif isinstance(s, ForRange):
+        uids.add(s.var.uid)
+        uids |= cls._block_defined_uids(s.body)
+      elif isinstance(s, While):
+        uids |= cls._block_defined_uids(s.body)
+    return uids
+
+  def _expr_outer_invariant(self, e: Expr, local_uids: set[int]) -> bool:
+    for n in walk_expr(e):
+      if isinstance(n, Var):
+        if n.uid in local_uids or n.uid in self.mutables:
+          return False
+      elif not isinstance(n, (Const, ops.Prim, ops.Cast)):
+        return False
+    return True
+
+  def _refine_merged_target(self, target, local_uids: set[int]):
+    """Preserve common outer-scoped shape, offset, strides, and contiguity across merged branches."""
+    if isinstance(target, ArrayVal):
+      info = self.targets.get(id(target))
+      if info is None or not info.assigned:
+        return target
+      assigned = info.assigned
+      if not all(isinstance(c, ArrayVal) and c.rank == target.rank for c in assigned):
+        return target
+      c0 = assigned[0]
+      new_shape = list(target.shape)
+      all_dims_matched = True
+      for k in range(target.rank):
+        d0 = c0.shape[k]
+        if self._expr_outer_invariant(d0, local_uids) and all(
+          self._expr_struct_eq(d0, c.shape[k]) for c in assigned[1:]
+        ):
+          new_shape[k] = d0
+        else:
+          all_dims_matched = False
+      new_shape_t = tuple(new_shape)
+      off0 = c0.offset
+      if self._expr_outer_invariant(off0, local_uids) and all(
+        self._expr_struct_eq(off0, c.offset) for c in assigned[1:]
+      ):
+        new_off = off0
+      else:
+        new_off = target.offset
+      all_contig = all(c.contig for c in assigned)
+      off_is_zero = isinstance(new_off, Const) and int(new_off.value) == 0
+      if all_contig and all_dims_matched and off_is_zero:
+        stride: Expr = ONE
+        rm_strides: list[Expr] = []
+        for d in reversed(new_shape_t):
+          rm_strides.append(stride)
+          stride = imul(stride, d)
+        rm_strides.reverse()
+        new_strides_t = tuple(rm_strides)
+        new_contig = True
+      else:
+        new_strides = list(target.strides)
+        for k in range(target.rank):
+          s0 = c0.strides[k]
+          if self._expr_outer_invariant(s0, local_uids) and all(
+            self._expr_struct_eq(s0, c.strides[k]) for c in assigned[1:]
+          ):
+            new_strides[k] = s0
+        new_strides_t = tuple(new_strides)
+        new_contig = False
+      if (
+        new_shape_t == target.shape
+        and new_off is target.offset
+        and new_strides_t == target.strides
+        and new_contig == target.contig
+      ):
+        return target
+      refined = ArrayVal(
+        target.elt,
+        new_shape_t,
+        buf=target.buf,
+        offset=new_off,
+        strides=new_strides_t,
+        contig=new_contig,
+        roots=target.roots,
+      )
+      self._keep.append(refined)
+      return refined
+    if record := record_type(target):
+      return record.build(self._refine_merged_target(record.values(target), local_uids))
+    if isinstance(target, tuple):
+      return tuple(self._refine_merged_target(x, local_uids) for x in target)
+    if isinstance(target, slice):
+      return slice(
+        self._refine_merged_target(target.start, local_uids),
+        self._refine_merged_target(target.stop, local_uids),
+        self._refine_merged_target(target.step, local_uids),
+      )
     return target
 
   def _mergeable(self, vt, va, vb) -> bool:

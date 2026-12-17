@@ -114,8 +114,10 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
     return bool(options.tiling) and (feats.has_scans or feats.has_loops)
   if name == "pairwise fold tiling":
     return bool(options.tiling) and feats.has_ordered_carry
-  if name in ("projected reduction tiling", "reduction interchange", "shared-factor tiling", "tiling"):
+  if name in ("projected reduction tiling", "shared-factor tiling"):
     return bool(options.tiling) and feats.has_reduces
+  if name in ("reduction interchange", "tiling"):
+    return bool(options.tiling) and (feats.has_reduces or feats.has_scatters)
   return True
 
 

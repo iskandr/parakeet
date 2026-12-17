@@ -1361,6 +1361,7 @@ def fuse_flash_bwd(
   *,
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
+  _zero_out_uids_parent: set[int] | None = None,
 ) -> tuple[list[Stmt], bool]:
   """Fuse post-AD FlashAttention backward chains into ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
   out: list[Stmt] = []
@@ -1737,10 +1738,65 @@ def fuse_flash_bwd(
             changed = True
             continue
 
+    if isinstance(s, ir.If):
+      new_then, ch_t = fuse_flash_bwd(
+        s.then,
+        walk_facts.fork(),
+        binfo,
+        gone,
+        owner,
+        cpu_blas=cpu_blas,
+        cpu_tiled=cpu_tiled,
+        _zero_out_uids_parent=zero_out_uids,
+      )
+      new_else, ch_e = fuse_flash_bwd(
+        s.orelse,
+        walk_facts.fork(),
+        binfo,
+        gone,
+        owner,
+        cpu_blas=cpu_blas,
+        cpu_tiled=cpu_tiled,
+        _zero_out_uids_parent=zero_out_uids,
+      )
+      if ch_t or ch_e:
+        s = ir.If(s.cond, new_then, new_else)
+        changed = True
+    elif isinstance(s, ForRange):
+      new_body, ch_b = fuse_flash_bwd(
+        s.body,
+        walk_facts.fork(),
+        binfo,
+        gone,
+        owner,
+        cpu_blas=cpu_blas,
+        cpu_tiled=cpu_tiled,
+        _zero_out_uids_parent=zero_out_uids,
+      )
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+    elif isinstance(s, ir.While):
+      new_body, ch_b = fuse_flash_bwd(
+        s.body,
+        walk_facts.fork(),
+        binfo,
+        gone,
+        owner,
+        cpu_blas=cpu_blas,
+        cpu_tiled=cpu_tiled,
+        _zero_out_uids_parent=zero_out_uids,
+      )
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+
     walk_facts.record_stmt(s)
     out.append(s)
     k += 1
 
+  if _zero_out_uids_parent is not None and zero_out_uids:
+    _zero_out_uids_parent.update(zero_out_uids)
   if changed and zero_out_uids:
     out = _zero_allocs_in(out, zero_out_uids)
   return out, changed
@@ -1770,6 +1826,8 @@ class _CCEBwdSeed:
   tgt_buf: Var | None
   tgt_offset: Expr | None
   sign: int  # +1 for (1_{v==tgt} - p), -1 for (p - 1_{v==tgt}), 0 for pure (+p)
+  g_row_ivar: Var | None = None
+  g_row_expr: Expr | None = None
 
 
 def _match_cce_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _CCEBwdSeed | None:
@@ -1930,6 +1988,8 @@ def _match_cce_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _CCEBwdSeed | N
   m_buf, l_buf, tgt_buf, tgt_off, sign = rhs_m
   g_buf: Var | None = None
   g_off: Expr | None = None
+  g_row_ivar: Var | None = None
+  g_row_expr: Expr | None = None
   if isinstance(g_e, Load):
     gi = _resolve_local(g_e.index, vals)
     if isinstance(gi, Var) and gi.uid == i_var.uid:
@@ -1940,8 +2000,29 @@ def _match_cce_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _CCEBwdSeed | N
         g_buf, g_off = g_e.buf, ga
       elif isinstance(ga, Var) and ga.uid == i_var.uid and not _expr_uses_uids(gb, {i_var.uid, v_var.uid}):
         g_buf, g_off = g_e.buf, gb
-  elif _expr_uses_uids(g_e, {i_var.uid}):
-    return None
+  if g_buf is None and _expr_uses_uids(g_e, {i_var.uid}):
+    # Support arbitrary v_var-independent per-row weights/masks (e.g. ignore_index masking)
+    # by materializing a compact O(M) row-weight buffer before the CCE tile.
+    def _inline_row_locals(ex: Expr, depth: int = 0) -> Expr:
+      if depth > 16:
+        return ex
+      if isinstance(ex, Var) and ex.uid in vals:
+        return _inline_row_locals(vals[ex.uid], depth + 1)
+      if isinstance(ex, Prim):
+        return Prim(ex.op, tuple(_inline_row_locals(a, depth + 1) for a in ex.args), ex.type)
+      if isinstance(ex, Cast):
+        return Cast(_inline_row_locals(ex.arg, depth + 1), ex.type)
+      if isinstance(ex, Load):
+        return Load(ex.buf, _inline_row_locals(ex.index, depth + 1))
+      return ex
+
+    g_inlined = _inline_row_locals(g_e)
+    if _expr_uses_uids(g_inlined, {v_var.uid, dot_var.uid, store.buf.uid}) or any(
+      isinstance(n, ir.RtCall) for n in ir.walk_expr(g_inlined)
+    ):
+      return None
+    g_row_ivar = i_var
+    g_row_expr = g_inlined
 
   return _CCEBwdSeed(
     stmt_idx=idx,
@@ -1961,6 +2042,8 @@ def _match_cce_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _CCEBwdSeed | N
     tgt_buf=tgt_buf,
     tgt_offset=tgt_off,
     sign=sign,
+    g_row_ivar=g_row_ivar,
+    g_row_expr=g_row_expr,
   )
 
 
@@ -2336,6 +2419,7 @@ def fuse_cce_bwd(
   owner: Scope,
   *,
   cpu_blas: bool = False,
+  _zero_out_uids_parent: set[int] | None = None,
 ) -> tuple[list[Stmt], bool]:
   """Fuse post-AD Cut Cross-Entropy / LogSumExp backward chains into zero-``O(M*V)`` ``cce_bwd`` tiles."""
   out: list[Stmt] = []
@@ -2456,17 +2540,71 @@ def fuse_cce_bwd(
               cidx = row_major_index((ci0, ci1), shp)
               csc = Scope("map")
               out.append(IndexMap(shp, (ci0, ci1), [Store(dst_b, cidx, Load(prev_b, cidx)), ReleaseScope(csc)], csc))
-          out.extend(_build_cce_bwd_stmts(seed, dh_buf, dw_buf, dw_transposed, owner, wf, cpu_blas=cpu_blas))
+          seed_eff = seed
+          g_tmp_buf: Var | None = None
+          if seed.g_row_expr is not None and seed.g_row_ivar is not None:
+            g_tmp_buf = Var("cce_grow", BufType(seed.elt))
+            owner.owned.append(g_tmp_buf)
+            out.append(Alloc(g_tmp_buf, seed.m_dim, zero=False))
+            gi_v = Var("cce_gi", I)
+            g_sc = Scope("map")
+            cl_g = Cloner({seed.g_row_ivar.uid: gi_v})
+            out.append(
+              IndexMap(
+                (seed.m_dim,),
+                (gi_v,),
+                [Store(g_tmp_buf, gi_v, cl_g.expr(seed.g_row_expr)), ReleaseScope(g_sc)],
+                g_sc,
+              )
+            )
+            seed_eff = replace(
+              seed,
+              g_buf=g_tmp_buf,
+              g_offset=ZERO,
+              g_expr=Load(g_tmp_buf, gi_v),
+              g_row_ivar=None,
+              g_row_expr=None,
+            )
+          out.extend(_build_cce_bwd_stmts(seed_eff, dh_buf, dw_buf, dw_transposed, owner, wf, cpu_blas=cpu_blas))
+          if g_tmp_buf is not None:
+            out.append(Release(g_tmp_buf))
           gone.update(dead_uids)
           walk_facts = wf
           k = end_idx + 1
           changed = True
           continue
 
+    if isinstance(s, ir.If):
+      new_then, ch_t = fuse_cce_bwd(
+        s.then, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas, _zero_out_uids_parent=zero_out_uids
+      )
+      new_else, ch_e = fuse_cce_bwd(
+        s.orelse, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas, _zero_out_uids_parent=zero_out_uids
+      )
+      if ch_t or ch_e:
+        s = ir.If(s.cond, new_then, new_else)
+        changed = True
+    elif isinstance(s, ForRange):
+      new_body, ch_b = fuse_cce_bwd(
+        s.body, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas, _zero_out_uids_parent=zero_out_uids
+      )
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+    elif isinstance(s, ir.While):
+      new_body, ch_b = fuse_cce_bwd(
+        s.body, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas, _zero_out_uids_parent=zero_out_uids
+      )
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+
     walk_facts.record_stmt(s)
     out.append(s)
     k += 1
 
+  if _zero_out_uids_parent is not None and zero_out_uids:
+    _zero_out_uids_parent.update(zero_out_uids)
   if changed and zero_out_uids:
     out = _zero_allocs_in(out, zero_out_uids)
   return out, changed
@@ -3570,6 +3708,23 @@ def fuse_ephemeral_pairwise_bwd(
           changed = True
           continue
 
+    if isinstance(s, ir.If):
+      new_then, ch_t = fuse_ephemeral_pairwise_bwd(s.then, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas)
+      new_else, ch_e = fuse_ephemeral_pairwise_bwd(s.orelse, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas)
+      if ch_t or ch_e:
+        s = ir.If(s.cond, new_then, new_else)
+        changed = True
+    elif isinstance(s, ForRange):
+      new_body, ch_b = fuse_ephemeral_pairwise_bwd(s.body, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas)
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+    elif isinstance(s, ir.While):
+      new_body, ch_b = fuse_ephemeral_pairwise_bwd(s.body, walk_facts.fork(), binfo, gone, owner, cpu_blas=cpu_blas)
+      if ch_b:
+        s = replace(s, body=new_body)
+        changed = True
+
     walk_facts.record_stmt(s)
     out.append(s)
     k += 1
@@ -3979,6 +4134,26 @@ def elide_flash_transpose_copies(
   """Eliminate pure layout-transpose copies feeding or fed by FlashAttention tiles."""
   cur = list(block)
   changed = False
+
+  wf_rec = facts.fork()
+  for ri, st_r in enumerate(cur):
+    if isinstance(st_r, ir.If):
+      nt, cht = elide_flash_transpose_copies(st_r.then, wf_rec.fork(), binfo, gone, owner)
+      ne, che = elide_flash_transpose_copies(st_r.orelse, wf_rec.fork(), binfo, gone, owner)
+      if cht or che:
+        cur[ri] = ir.If(st_r.cond, nt, ne)
+        changed = True
+    elif isinstance(st_r, ForRange):
+      nb, chb = elide_flash_transpose_copies(st_r.body, wf_rec.fork(), binfo, gone, owner)
+      if chb:
+        cur[ri] = replace(st_r, body=nb)
+        changed = True
+    elif isinstance(st_r, ir.While):
+      nb, chb = elide_flash_transpose_copies(st_r.body, wf_rec.fork(), binfo, gone, owner)
+      if chb:
+        cur[ri] = replace(st_r, body=nb)
+        changed = True
+    wf_rec.record_stmt(cur[ri])
 
   # --- Pass 1: Direct strided O output on flash_monoid ---
   wf = facts.fork()
