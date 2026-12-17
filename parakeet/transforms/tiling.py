@@ -1226,10 +1226,15 @@ def loop(lp: Loops, start: Expr, stop: Expr, fill, step: Expr = ONE, name: str =
   lp.emit(ForRange(v, start, stop, step, blk, scope))
 
 
-def tile_size(lp: Loops, length: Expr, itemsize: int, tile_bytes: int) -> Expr:
+MAX_CPU_COL_TILE = 256
+
+
+def tile_size(lp: Loops, length: Expr, itemsize: int, tile_bytes: int, max_cols: int | None = None) -> Expr:
   """How many ``j`` rows of ``length`` elements make one tile."""
   budget = max(tile_bytes // max(itemsize, 1), 1)
   rows = idiv(Const(budget, I), imax(length, 1))
+  if max_cols is not None:
+    rows = imin(rows, Const(max_cols, I))
   whole = imul(idiv(rows, UNROLL_J), UNROLL_J)
   size = lp.tmp(imax(whole, UNROLL_J), "tile")
   if isinstance(size, Const):  # the printed IR says so either way
@@ -2127,7 +2132,13 @@ def tiled(
     # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
     # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
     return [s]
-  col_tile = tile_size(lp, length, itemsize, tile_bytes)
+  col_tile = tile_size(
+    lp,
+    length,
+    itemsize,
+    tile_bytes,
+    max_cols=None if (target is not None and target.is_gpu) else MAX_CPU_COL_TILE,
+  )
   unroll_i = 4 if (shared_plan is None and itemsize <= 4 and (m_ax, n_ax) != (rank - 2, rank - 1)) else UNROLL_I
 
   # Outer cache tile: step batch axes 1-by-1, tile m_ax by ROW_TILE and n_ax by col_tile

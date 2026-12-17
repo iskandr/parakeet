@@ -210,15 +210,32 @@ def outer_expr(defs: dict[int, Expr], e: Expr, inner: set[int], budget: int = 40
   return None
 
 
-def work(defs: dict[int, Expr], block: list, bound: tuple[Var, ...] = ()) -> Expr:
+def work(
+  defs: dict[int, Expr],
+  block: list,
+  bound: tuple[Var, ...] = (),
+  extent_bounds: dict[int, Expr] | None = None,
+) -> Expr:
   """Roughly how many inner iterations one run of ``block`` costs, as an
   expression that can be evaluated before the block's loop starts (so not in
   terms of ``bound``, the loop's own variables, or anything the block defines)."""
+  base_defs = {**defs, **extent_bounds} if extent_bounds else defs
   inner = {v.uid for s in ir.walk_stmts(block) for v in ir.stmt_defs(s)} | {v.uid for v in bound}
+  if extent_bounds:
+    inner |= extent_bounds.keys()
 
-  def known(e: Expr) -> Expr:
-    out = outer_expr(defs, e, inner)
-    return imax(out, 1) if out is not None else Const(8, I)
+  def known(e: Expr, cur_defs: dict[int, Expr], cur_inner: set[int]) -> Expr:
+    out = outer_expr(cur_defs, e, cur_inner)
+    if out is not None:
+      return imax(out, 1)
+    # Recognize tile-tail extents ``min(tile_cap, dim - offset)`` bounded by ``tile_cap``.
+    val = cur_defs.get(e.uid, e) if isinstance(e, Var) else e
+    if isinstance(val, ir.Prim) and val.op == "min" and len(val.args) == 2:
+      for a in val.args:
+        out_a = outer_expr(cur_defs, a, cur_inner)
+        if out_a is not None:
+          return imax(out_a, 1)
+    return Const(8, I)
 
   def _nonneg_max(a: Expr, b: Expr) -> Expr:
     if a is ZERO or (isinstance(a, Const) and a.value == 0):
@@ -234,7 +251,12 @@ def work(defs: dict[int, Expr], block: list, bound: tuple[Var, ...] = ()) -> Exp
       return a
     return iadd(a, b)
 
-  def cost(stmts: list, tile_caps: dict[int, Expr] | None = None) -> Expr:
+  def cost(
+    stmts: list,
+    tile_caps: dict[int, Expr] | None = None,
+    cur_defs: dict[int, Expr] = base_defs,
+    cur_inner: set[int] = inner,
+  ) -> Expr:
     caps = tile_caps or {}
     total: Expr = ZERO
     for s in stmts:
@@ -242,50 +264,70 @@ def work(defs: dict[int, Expr], block: list, bound: tuple[Var, ...] = ()) -> Exp
         span = isub(s.stop, s.start)
         step_v = s.step.value if isinstance(s.step, Const) and not isinstance(s.step.value, bool) else 1
         if step_v > 1:
-          outer_span = outer_expr(defs, span, inner)
-          n_tiles = known(idiv(iadd(span, Const(step_v - 1, I)), s.step))
+          outer_span = outer_expr(cur_defs, span, cur_inner)
+          n_tiles = known(idiv(iadd(span, Const(step_v - 1, I)), s.step), cur_defs, cur_inner)
           inner_caps = dict(caps)
           if outer_span is not None:
             inner_caps[step_v] = imin(Const(step_v, I), outer_span)
-          w = imul(n_tiles, _nonneg_max(cost(s.body, inner_caps), ONE))
+          w = imul(n_tiles, _nonneg_max(cost(s.body, inner_caps, cur_defs, cur_inner), ONE))
         else:
-          k_span = outer_expr(defs, span, inner)
+          k_span = outer_expr(cur_defs, span, cur_inner)
           if k_span is None and caps:
             # Recognize tile tail length ``blen = min(B, stop - b0)`` inside a B-stepped loop.
-            stop_def = defs.get(s.stop.uid, s.stop) if isinstance(s.stop, Var) else s.stop
+            stop_def = cur_defs.get(s.stop.uid, s.stop) if isinstance(s.stop, Var) else s.stop
             if isinstance(stop_def, ir.Prim) and stop_def.op == "min" and len(stop_def.args) == 2:
               for a in stop_def.args:
                 if isinstance(a, Const) and not isinstance(a.value, bool) and int(a.value) in caps:
                   k_span = caps[int(a.value)]
                   break
-          span_est = imax(k_span, ONE) if k_span is not None else known(span)
-          body_c = cost(s.body, caps)
+          span_est = imax(k_span, ONE) if k_span is not None else known(span, cur_defs, cur_inner)
+          body_c = cost(s.body, caps, cur_defs, cur_inner)
           w = (
             span_est
             if (body_c is ZERO or (isinstance(body_c, Const) and body_c.value <= 1))
             else imul(span_est, body_c)
           )
       elif isinstance(s, While):
-        w = imul(Const(8, I), _nonneg_max(cost(s.body, caps), ONE))
+        w = imul(Const(8, I), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, If):
-        w = _nonneg_max(cost(s.then, caps), cost(s.orelse, caps))
+        w = _nonneg_max(cost(s.then, caps, cur_defs, cur_inner), cost(s.orelse, caps, cur_defs, cur_inner))
       elif isinstance(s, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
-        w = imul(known(iprod(s.shape)), _nonneg_max(cost(s.body, caps), ONE))
+        w = imul(known(iprod(s.shape), cur_defs, cur_inner), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, ir.IndexTile):
-        # Total tiles times inner tile work (approximated by inner body cost)
-        tiled = [d for d, b in zip(s.shape, s.tile_shape) if b is not None]
-        w = imul(known(iprod(tiled)) if tiled else ONE, _nonneg_max(cost(s.body, caps), ONE))
+        # Compute tile count per tiled axis and propagate each tile's extent bound into s.body.
+        tile_counts: list[Expr] = []
+        child_defs = dict(cur_defs)
+        child_inner = set(cur_inner) | {v.uid for v in s.origin}
+        for d, b, e in zip(s.shape, s.tile_shape, s.extent):
+          d_est = known(d, cur_defs, cur_inner)
+          if b is None:
+            child_defs[e.uid] = d_est
+          elif isinstance(b, Const) and b.value == 1:
+            tile_counts.append(d_est)
+            child_defs[e.uid] = ONE
+          else:
+            b_est = known(b, cur_defs, cur_inner)
+            tile_counts.append(imax(idiv(isub(iadd(d_est, b_est), 1), b_est), ONE))
+            child_defs[e.uid] = imin(b_est, d_est)
+          child_inner.add(e.uid)
+        n_tiles = iprod(tile_counts) if tile_counts else ONE
+        w = imul(n_tiles, _nonneg_max(cost(s.body, caps, child_defs, child_inner), ONE))
       elif isinstance(s, (ir.IndexFilter, ir.IndexScan)):
-        w = imul(known(s.n), _nonneg_max(cost(s.body, caps), ONE))
+        w = imul(known(s.n, cur_defs, cur_inner), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, ir.IndexExpand):
-        w = imul(known(s.n), _nonneg_max(_add_cost(cost(s.count_body, caps), cost(s.emit_body, caps)), ONE))
+        w = imul(
+          known(s.n, cur_defs, cur_inner),
+          _nonneg_max(
+            _add_cost(cost(s.count_body, caps, cur_defs, cur_inner), cost(s.emit_body, caps, cur_defs, cur_inner)), ONE
+          ),
+        )
       elif isinstance(s, ir.IndexWavefront):
-        dims = [known(d) for d in s.shape]
+        dims = [known(d, cur_defs, cur_inner) for d in s.shape]
         if s.band is not None:
-          dims[-1] = imin(dims[-1], imul(Const(2, I), known(s.band)))
-        w = imul(iprod(dims), _nonneg_max(cost(s.body, caps), ONE))
+          dims[-1] = imin(dims[-1], imul(Const(2, I), known(s.band, cur_defs, cur_inner)))
+        w = imul(iprod(dims), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, ParLoop):
-        w = cost(s.body, caps)
+        w = cost(s.body, caps, cur_defs, cur_inner)
       else:
         continue
       total = _add_cost(total, w)
@@ -4361,7 +4403,15 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
 
   total_tiles = lp.tmp(iprod(ntiles), "total_tiles")
   heavy = depth(s.body) > 0
-  est = lp.tmp(work(defs, s.body, (*s.origin, *s.extent)), "work") if heavy else None
+  extent_bounds: dict[int, Expr] = {}
+  for d, b, e in zip(shape, tile_sizes, s.extent):
+    if b is None:
+      extent_bounds[e.uid] = d
+    elif isinstance(b, Const) and b.value == 1:
+      extent_bounds[e.uid] = ONE
+    else:
+      extent_bounds[e.uid] = imin(b, d)
+  est = lp.tmp(work(defs, s.body, s.origin, extent_bounds), "work") if heavy else None
 
   def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
     flat = Var("tile", I)

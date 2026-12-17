@@ -2605,42 +2605,10 @@ _DSL_MAX = _make_minmax("max", prims.maximum, _np_adverbs.max, _np_adverbs.maxim
 
 
 def _popcount_u64(el, x: Expr) -> Expr:
-  """Exact branchless 64-bit SWAR popcount (works on C, multicore, CUDA, and Metal)."""
-  from ..ndtypes import UInt64
+  """Exact 64-bit hardware popcount (lowers to __builtin_popcountll / __popcll / Metal popcount / PTX popc.b64)."""
+  from ..ndtypes import Int32, UInt64
 
-  u = cast(x, UInt64)
-  m1 = Const(0x5555555555555555, UInt64)
-  m2 = Const(0x3333333333333333, UInt64)
-  m4 = Const(0x0F0F0F0F0F0F0F0F, UInt64)
-  h01 = Const(0x0101010101010101, UInt64)
-  u = el.tmp(
-    ops.prim(
-      "sub",
-      (u, ops.prim("bitand", (ops.prim("rshift", (u, Const(1, UInt64)), UInt64), m1), UInt64)),
-      UInt64,
-    ),
-    "pc1",
-  )
-  u = el.tmp(
-    ops.prim(
-      "add",
-      (
-        ops.prim("bitand", (u, m2), UInt64),
-        ops.prim("bitand", (ops.prim("rshift", (u, Const(2, UInt64)), UInt64), m2), UInt64),
-      ),
-      UInt64,
-    ),
-    "pc2",
-  )
-  u = el.tmp(
-    ops.prim(
-      "bitand",
-      (ops.prim("add", (u, ops.prim("rshift", (u, Const(4, UInt64)), UInt64)), UInt64), m4),
-      UInt64,
-    ),
-    "pc4",
-  )
-  return ops.prim("rshift", (ops.prim("mul", (u, h01), UInt64), Const(56, UInt64)), UInt64)
+  return cast(ops.prim("popcount", (cast(x, UInt64),), Int32), UInt64)
 
 
 def _topk_sentinel(elt, largest: bool) -> Const:

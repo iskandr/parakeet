@@ -32,7 +32,7 @@ from dataclasses import dataclass, replace
 
 from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir, ops
-from ..syntax.clone import Cloner, defined
+from ..syntax.clone import Cloner, defined, subst_expr
 from ..syntax.ir import (
   Assign,
   Check,
@@ -67,7 +67,7 @@ from .ad_builders import (
 )
 from .algebraic_properties import is_associative_fold
 from .analysis import BufferInfo, IndexFacts, TileInterval, buffer_accesses, is_pure_expr, tile_predicate_guards
-from .fusion import _is_weight_overflow_safe
+from .fusion import InlineBufferLoad, _is_weight_overflow_safe, count_reads_in, match_single_output_map
 from .lowering import row_major_index
 from .simplify import drop_buffers
 from .tiling import UNROLL_I, UNROLL_J
@@ -8612,7 +8612,7 @@ def _tile_pairwise_cpu(
     if cpu_tiled
     else None
   )
-  bm_rows = 32 if pw_plan is not None else ROWS
+  bm_rows = 32 if pw_plan is not None else min(ROWS, 8)
   bn_cols = 64 if pw_plan is not None else COLUMNS
 
   body = list(checks)
@@ -8841,6 +8841,170 @@ def _tile_pairwise_gpu(
   return [*prefix, tile, merge, *(ir.Release(buf) for buf in states)]
 
 
+def _try_fuse_pairwise_producer(
+  out: list[Stmt],
+  s: IndexMap,
+  info: BufferInfo,
+  local_f: IndexFacts,
+  owner: Scope,
+  options,
+  *,
+  cpu_blas: bool,
+  cpu_tiled: bool,
+  only_uncarried: bool,
+) -> tuple[list[int], list[int], list[Stmt]] | None:
+  """Fuse an upstream chain of single-consumer ``IndexMap``s (ending in a contraction
+  ``IndexMap``) into a pairwise row-fold ``IndexMap`` when the fused form tiles via
+  ``_match_pairwise_fold``.
+
+  Handles multiple reads of a score/epilogue buffer at the same ``(*rows.index, *refs.index)``
+  coordinate (e.g. ``denom = pop_q + pop_l - inter; sim = where(denom > 0, inter / denom, 0)``)
+  by evaluating each producer once per pair inside ``refs.body`` and eliminating the
+  ``O(N * M)`` intermediate matrices altogether across CPU, CUDA, and Metal.
+  """
+  if len(s.shape) < 1 or s.ordered or s.scope.owned:
+    return None
+  parts0 = _split_unique_stmt(
+    [t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope) and not isinstance(t, ir.Comment)],
+    IndexReduce,
+  )
+  if parts0 is None:
+    return None
+  _before0, refs0, _outputs0 = parts0
+  if len(refs0.shape) < 1 or refs0.pre or refs0.where is not None or refs0.scope.owned or len(refs0.folds) != 1:
+    return None
+  if any(isinstance(t, IndexReduce) for t in refs0.body):
+    return None
+  fold0 = refs0.folds[0]
+  if only_uncarried and fold0.carries:
+    return None
+
+  _, cons_writes = buffer_accesses([s])
+  s_cur: IndexMap = s
+  absorbed_indices: list[int] = []
+  absorbed_set: set[int] = set()
+  absorbed_bufs: list[int] = []
+
+  for _hop in range(4):
+    parts = _split_unique_stmt(
+      [
+        t
+        for t in s_cur.body
+        if not (isinstance(t, ReleaseScope) and t.scope is s_cur.scope) and not isinstance(t, ir.Comment)
+      ],
+      IndexReduce,
+    )
+    if parts is None:
+      return None
+    before, refs, _outputs = parts
+    fold = refs.folds[0]
+    refs_reads, _ = buffer_accesses([refs])
+    if not refs_reads:
+      return None
+
+    init_combine_exprs = [e for st in ir.walk_stmts(fold.combine) for e in ir.stmt_exprs(st)]
+    for fld in (fold, *fold.carries):
+      if fld.init is not None:
+        init_combine_exprs.append(fld.init)
+    init_combine_uids = {x.uid for e in init_combine_exprs for x in ir.walk_expr(e) if isinstance(x, Var)}
+
+    c_facts = local_f.fork()
+    for st in before:
+      c_facts.record_stmt(st)
+    for st in refs.body:
+      c_facts.record_stmt(st)
+    self_subst = {v.uid: v for v in defined([s_cur]).values()}
+    combined_shape = (*s_cur.shape, *refs.shape)
+    combined_index = (*s_cur.index, *refs.index)
+    orig_cluster = [s, *(out[k] for k in absorbed_indices)]
+
+    fused_hop = False
+    for p_idx in range(len(out) - 1, -1, -1):
+      if p_idx in absorbed_set:
+        continue
+      prod = out[p_idx]
+      mm = match_single_output_map(prod, local_f, info.local_allocs, info.store_counts)
+      if mm is None:
+        continue
+      assert isinstance(prod, IndexMap)
+      prefix, buf, store_index, _index_key, value = mm
+      if buf.uid not in refs_reads or buf.uid in info.escapes or buf.uid in init_combine_uids:
+        continue
+      if any(isinstance(t, (Check, ir.Alloc, Store)) for t in ir.walk_stmts(prefix)):
+        continue
+      if not local_f.same_shape(prod.shape, combined_shape):
+        continue
+      # Verify every read of `buf` in the whole function belongs to `s` or already-absorbed producers,
+      # and every remaining read in `s_cur` occurs inside `refs`.
+      total_reads = info.readers.get(buf.uid, 0)
+      cluster_orig_reads = count_reads_in(orig_cluster, buf)
+      c_reads = count_reads_in([s_cur], buf)
+      r_reads = count_reads_in([refs], buf)
+      if total_reads == 0 or total_reads != cluster_orig_reads or c_reads == 0 or c_reads != r_reads:
+        continue
+      prod_reads, _ = buffer_accesses([prod])
+      mid_stmts = [out[k] for k in range(p_idx + 1, len(out)) if k not in absorbed_set]
+      _, mid_writes = buffer_accesses(mid_stmts)
+      if info.may_alias(prod_reads, mid_writes | cons_writes):
+        continue
+
+      expected_idx = subst_expr(
+        store_index,
+        {p_v.uid: c_v for p_v, c_v in zip(prod.index, combined_index, strict=True)},
+      )
+      expected_key = c_facts.expr_key(expected_idx)
+      elem = Var("pair_v", buf.type.elt)
+      rewriter = InlineBufferLoad(self_subst, buf, expected_key, elem, c_facts)
+      s_cand = rewriter.stmt(s_cur)
+      if not rewriter.ok or rewriter.replaced != r_reads or not isinstance(s_cand, IndexMap):
+        continue
+      s_cand.parallel = s_cur.parallel and prod.parallel
+      parts_c = _split_unique_stmt(
+        [
+          t
+          for t in s_cand.body
+          if not (isinstance(t, ReleaseScope) and t.scope is s_cand.scope) and not isinstance(t, ir.Comment)
+        ],
+        IndexReduce,
+      )
+      if parts_c is None:
+        continue
+      _, refs_cand, _ = parts_c
+      p_cl = Cloner(
+        {p_v.uid: c_v for p_v, c_v in zip(prod.index, (*s_cand.index, *refs_cand.index), strict=True)},
+        home=refs_cand.scope,
+      )
+      p_cl.scopes[id(prod.scope)] = refs_cand.scope
+      inlined_prefix = p_cl.block(prefix)
+      inlined_val = p_cl.expr(value)
+      refs_cand.body[:] = [*inlined_prefix, Assign(elem, inlined_val), *refs_cand.body]
+
+      s_cur = s_cand
+      absorbed_indices.append(p_idx)
+      absorbed_set.add(p_idx)
+      absorbed_bufs.append(buf.uid)
+      fused_hop = True
+
+      if any(isinstance(t, IndexReduce) for t in refs_cand.body):
+        match = _match_pairwise_fold(s_cur, info, only_uncarried=only_uncarried)
+        if match is not None:
+          if not options.target.is_gpu:
+            return (
+              absorbed_indices,
+              absorbed_bufs,
+              [_tile_pairwise_cpu(s_cur, *match, facts=local_f, cpu_blas=cpu_blas, cpu_tiled=cpu_tiled)],
+            )
+          gpu_tiles = _tile_pairwise_gpu(s_cur, *match, owner, options.target)
+          if gpu_tiles is not None:
+            return absorbed_indices, absorbed_bufs, gpu_tiles
+        return None
+      break
+
+    if not fused_hop:
+      return None
+  return None
+
+
 def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = False, ctx=None) -> None:
   """Rewrite pairwise query-vs-reference associative folds into rectangular tiled CPU or GPU schedules."""
   if not (options.tiling and options.fusion):
@@ -8850,11 +9014,12 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
   cpu_tiled = not options.target.is_gpu
   cpu_blas = bool(options.blas and cpu_tiled)
   changed = False
+  gone: set[int] = set()
 
   def visit(block, owner, f):
     nonlocal changed
     local_f = f.fork()
-    out = []
+    out: list[Stmt] = []
     for s in block:
       local_f.record_stmt(s)
       match = _match_pairwise_fold(s, info, only_uncarried=only_uncarried) if isinstance(s, IndexMap) else None
@@ -8868,13 +9033,35 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
           out.extend(tiles)
           changed = True
           continue
+      if isinstance(s, IndexMap):
+        fused_pair = _try_fuse_pairwise_producer(
+          out,
+          s,
+          info,
+          local_f,
+          owner,
+          options,
+          cpu_blas=cpu_blas,
+          cpu_tiled=cpu_tiled,
+          only_uncarried=only_uncarried,
+        )
+        if fused_pair is not None:
+          p_idxs, buf_uids, tiled_stmts = fused_pair
+          for p_idx in sorted(p_idxs, reverse=True):
+            del out[p_idx]
+          out.extend(tiled_stmts)
+          gone.update(buf_uids)
+          changed = True
+          continue
       for child in ir.sub_blocks(s):
         visit(child, getattr(s, "scope", owner), local_f)
       out.append(s)
     block[:] = out
 
   visit(fn.body, fn.scope, base_facts)
-  if changed and ctx is not None:
+  if gone:
+    drop_buffers(fn, gone, drop_allocs=True)
+  if (changed or gone) and ctx is not None:
     ctx.notify_block_changed()
 
   if only_uncarried:
