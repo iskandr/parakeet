@@ -891,6 +891,23 @@ class ArrayMixin:
       matched_all = True
       for kd in known_dims:
         hit = next((idx for idx, ad in enumerate(rem_factors) if self.dim_equal(ad, kd)), None)
+        if (
+          hit is None
+          and isinstance(kd, Const)
+          and isinstance(kd.value, int)
+          and kd.value > 1
+          and self.options.shape_specialization
+        ):
+          # When reshaping against a compile-time constant (e.g. `logits.reshape(-1, self.vocab)`)
+          # that matches a dynamic parameter axis at runtime, specialize that axis into the cache key
+          # so the reshape remains a zero-divmod view and enables Cut Cross-Entropy / BLAS fusion.
+          cand = [
+            ad
+            for ad in rem_factors
+            if isinstance(ad, Var) and ad.uid in self.param_origin and self.dim_samples.get(ad.uid) == kd.value
+          ]
+          if len(cand) == 1:
+            self.require_static(cand[0], "reshape dimension")
         if hit is None:
           matched_all = False
           break

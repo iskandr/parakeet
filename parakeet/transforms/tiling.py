@@ -44,10 +44,14 @@ from ..syntax.ir import (
   If,
   IndexMap,
   IndexReduce,
+  IndexScatter,
   IndexTile,
   Load,
+  Prim,
+  ReleaseScope,
   RtCall,
   Scope,
+  Stmt,
   Store,
   Var,
 )
@@ -1184,6 +1188,7 @@ def interchange(fn: ir.Function, options, ctx=None) -> None:
   axis reductions on GPU targets."""
   if not options.tiling:
     return
+  invert_injective_scatters(fn, options, ctx=ctx)
   target = getattr(options, "target", None)
   tw = target.interchange_tile() if target is not None else INTERCHANGE_TILE
   before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
@@ -2952,9 +2957,439 @@ def tile_block(
   return out
 
 
+def _invert_injective_scatter(
+  s: IndexScatter,
+  facts: IndexFacts,
+  fresh_zero_bufs: set[int],
+  owner: Scope,
+) -> IndexMap | None:
+  """Invert an ``IndexScatter`` whose ``target`` is a provably injective mixed-radix
+  affine function of a subset of its iteration axes into a parallel ``IndexMap``
+  (wrapping an ``IndexReduce`` over the remaining axes when non-empty).
+
+  Works uniformly for all built-in associative/commutative scatter ops and arbitrary
+  user-defined ``Fold`` combiners (properties verified via ``analyze_combiner_ir``).
+  """
+  from .lowering import identity
+
+  if not s.updates or s.scope.owned:
+    return None
+
+  # Require pure straight-line Assign body (no nested control flow, Stores, Checks, or impure RtCalls).
+  local_defs: dict[int, Expr] = {}
+  body_assigns: list[Assign] = []
+  for st in s.body:
+    if isinstance(st, ReleaseScope) and st.scope is s.scope:
+      continue
+    if not isinstance(st, Assign) or isinstance(st.var.type, BufType):
+      return None
+    if any(isinstance(n, RtCall) and not n.pure for n in ir.walk_expr(st.value)):
+      return None
+    if st.var.uid in local_defs:
+      return None
+    local_defs[st.var.uid] = st.value
+    body_assigns.append(st)
+
+  dest_uids = [u.buf.uid for u in s.updates]
+  if len(set(dest_uids)) != len(dest_uids):
+    return None
+  dest_uid_set = set(dest_uids)
+
+  # Ensure none of the destination buffers are read anywhere inside the scatter.
+  def _reads_dest(e: Expr) -> bool:
+    return any(isinstance(n, Load) and isinstance(n.buf, Var) and n.buf.uid in dest_uid_set for n in ir.walk_expr(e))
+
+  if _reads_dest(s.target) or (s.where is not None and _reads_dest(s.where)):
+    return None
+  if any(_reads_dest(st.value) for st in body_assigns) or any(_reads_dest(u.value) for u in s.updates):
+    return None
+
+  # Inline pure local scalar Assigns into `s.target` (only expressions without Load/RtCall).
+  def _inline_target(e: Expr, depth: int = 0) -> Expr:
+    if depth > 16:
+      return e
+    if isinstance(e, Var) and e.uid in local_defs:
+      rhs = local_defs[e.uid]
+      if not any(isinstance(n, (Load, RtCall)) for n in ir.walk_expr(rhs)):
+        return _inline_target(rhs, depth + 1)
+      return e
+    if isinstance(e, Prim):
+      return Prim(e.op, tuple(_inline_target(a, depth + 1) for a in e.args), e.type)
+    if isinstance(e, ir.Cast):
+      return ir.Cast(_inline_target(e.arg, depth + 1), e.type)
+    return e
+
+  # Positive dimensions inside the scatter body: all shape extents and their multiplicative factors.
+  pos_dims: list[Expr] = list(s.shape)
+  for d in list(pos_dims):
+    cur = facts.defs.get(d.uid) if isinstance(d, Var) else None
+    if isinstance(cur, Prim) and cur.op == "mul" and len(cur.args) == 2:
+      pos_dims.extend(cur.args)
+
+  def _is_pos_dim(e: Expr) -> bool:
+    if isinstance(e, Const) and isinstance(e.value, int) and e.value >= 1:
+      return True
+    return any(facts.same_expr(e, pd) for pd in pos_dims)
+
+  idx_by_uid = {v.uid: k for k, v in enumerate(s.index)}
+  idx_uids = set(idx_by_uid)
+
+  def _is_nonneg_expr(e: Expr) -> bool:
+    if isinstance(e, Const) and isinstance(e.value, int):
+      return e.value >= 0
+    if isinstance(e, Var):
+      return e.uid in idx_uids or _is_pos_dim(e) or e.uid in facts.nonneg
+    if isinstance(e, Prim) and e.op in ("add", "mul", "floordiv", "mod", "max"):
+      return all(_is_nonneg_expr(a) for a in e.args)
+    if isinstance(e, ir.Cast) and e.type.kind == "i":
+      return _is_nonneg_expr(e.arg)
+    return False
+
+  def _simplify_idx_expr(e: Expr) -> Expr:
+    if isinstance(e, ir.Cast) and e.type.kind == "i" and e.arg.type.kind == "i":
+      return _simplify_idx_expr(e.arg)
+    if not isinstance(e, Prim):
+      return e
+    args = tuple(_simplify_idx_expr(a) for a in e.args)
+    e2 = Prim(e.op, args, e.type)
+    # max(d, 1) -> d when d >= 1 inside the loop body
+    if e2.op == "max" and len(args) == 2:
+      if isinstance(args[1], Const) and args[1].value == 1 and _is_pos_dim(args[0]):
+        return args[0]
+      if isinstance(args[0], Const) and args[0].value == 1 and _is_pos_dim(args[1]):
+        return args[1]
+    # (q * d + r) // d -> q  and  (q * d + r) % d -> r  when q >= 0 and 0 <= r < d
+    if e2.op in ("floordiv", "mod") and len(args) == 2 and _is_pos_dim(args[1]):
+      num, den = args
+      if isinstance(num, Prim) and num.op == "add" and len(num.args) == 2:
+        for lhs, rhs in ((num.args[0], num.args[1]), (num.args[1], num.args[0])):
+          if isinstance(rhs, Var) and rhs.uid in idx_by_uid and facts.same_expr(s.shape[idx_by_uid[rhs.uid]], den):
+            if isinstance(lhs, Prim) and lhs.op == "mul" and len(lhs.args) == 2:
+              for fa, fb in ((lhs.args[0], lhs.args[1]), (lhs.args[1], lhs.args[0])):
+                if facts.same_expr(fb, den) and _is_nonneg_expr(fa):
+                  return fa if e2.op == "floordiv" else rhs
+    # (x // d) * d + (x % d) -> x  when x >= 0 and d >= 1
+    if e2.op == "add" and len(args) == 2:
+      for lhs, rhs in ((args[0], args[1]), (args[1], args[0])):
+        if isinstance(rhs, Prim) and rhs.op == "mod" and len(rhs.args) == 2 and _is_pos_dim(rhs.args[1]):
+          x_e, d_e = rhs.args
+          if isinstance(lhs, Prim) and lhs.op == "mul" and len(lhs.args) == 2:
+            for fa, fb in ((lhs.args[0], lhs.args[1]), (lhs.args[1], lhs.args[0])):
+              if (
+                facts.same_expr(fb, d_e)
+                and isinstance(fa, Prim)
+                and fa.op == "floordiv"
+                and len(fa.args) == 2
+                and facts.same_expr(fa.args[0], x_e)
+                and facts.same_expr(fa.args[1], d_e)
+                and _is_nonneg_expr(x_e)
+              ):
+                return x_e
+    return e2
+
+  tgt_expr = _simplify_idx_expr(_inline_target(s.target))
+
+  # Parse affine form: base + sum_{ax} stride[ax] * s.index[ax]
+  forbidden_uids = idx_uids | set(local_defs)
+
+  def _is_invariant(e: Expr) -> bool:
+    for n in ir.walk_expr(e):
+      if isinstance(n, (Load, RtCall)):
+        return False
+      if isinstance(n, Var) and n.uid in forbidden_uids:
+        return False
+    return True
+
+  terms: dict[int, list[Expr]] = {}
+  base_terms: list[Expr] = []
+
+  def _parse_affine(e: Expr, scale: Expr | None) -> bool:
+    if _is_invariant(e):
+      base_terms.append(e if scale is None else imul(scale, e))
+      return True
+    if isinstance(e, Var) and e.uid in idx_by_uid:
+      ax = idx_by_uid[e.uid]
+      terms.setdefault(ax, []).append(ONE if scale is None else scale)
+      return True
+    if isinstance(e, Prim) and e.op == "add" and len(e.args) == 2:
+      return _parse_affine(e.args[0], scale) and _parse_affine(e.args[1], scale)
+    if isinstance(e, Prim) and e.op == "mul" and len(e.args) == 2:
+      a0, a1 = e.args
+      if _is_invariant(a0):
+        return _parse_affine(a1, a0 if scale is None else imul(scale, a0))
+      if _is_invariant(a1):
+        return _parse_affine(a0, a1 if scale is None else imul(scale, a1))
+      return False
+    if isinstance(e, ir.Cast) and e.type.kind == "i" and e.arg.type.kind == "i":
+      return _parse_affine(e.arg, scale)
+    return False
+
+  if not _parse_affine(tgt_expr, None) or not terms:
+    return None
+
+  # Each axis may appear at most once in the affine form (no duplicate/ambiguous strides).
+  strides_by_ax: dict[int, Expr] = {}
+  for ax, slist in terms.items():
+    if len(slist) != 1:
+      return None
+    strides_by_ax[ax] = slist[0]
+
+  # Prove strict injectivity via contiguous mixed-radix chain starting from unit stride (1).
+  remaining = set(strides_by_ax)
+  ordered_inner_to_outer: list[int] = []
+  running: Expr = ONE
+  while remaining:
+    found_ax: int | None = None
+    for ax in sorted(remaining):
+      if facts.same_expr(strides_by_ax[ax], running):
+        found_ax = ax
+        break
+    if found_ax is None:
+      return None
+    ordered_inner_to_outer.append(found_ax)
+    remaining.remove(found_ax)
+    running = imul(running, s.shape[found_ax])
+
+  out_axes = tuple(reversed(ordered_inner_to_outer))
+  out_axis_set = set(out_axes)
+  red_axes = tuple(ax for ax in range(len(s.shape)) if ax not in out_axis_set)
+
+  # Build base expression (usually ZERO).
+  if not base_terms:
+    base_expr: Expr = ZERO
+  else:
+    base_expr = base_terms[0]
+    for bt in base_terms[1:]:
+      base_expr = iadd(base_expr, bt)
+
+  # Validate updates and construct Fold objects when red_axes is non-empty.
+  out_vars = tuple(s.index[ax] for ax in out_axes)
+  out_shape = tuple(s.shape[ax] for ax in out_axes)
+  red_vars = tuple(s.index[ax] for ax in red_axes)
+  red_shape = tuple(s.shape[ax] for ax in red_axes)
+  red_uid_set = {v.uid for v in red_vars}
+
+  # Reconstruct canonical row-major position expression: base + row_major(out_vars, out_shape).
+  pos_expr: Expr = ZERO
+  for ov, od in zip(out_vars, out_shape):
+    pos_expr = ov if pos_expr is ZERO else iadd(imul(pos_expr, od), ov)
+  if not (isinstance(base_expr, Const) and base_expr.value == 0):
+    pos_expr = iadd(base_expr, pos_expr)
+
+  def _is_zero_const(e: Expr | None) -> bool:
+    return isinstance(e, Const) and (e.value == 0 or e.value is False)
+
+  map_scope = Scope("map")
+
+  if not red_axes:
+    # Pure bijective permutation/copy scatter -> direct parallel IndexMap!
+    stores: list[Stmt] = []
+    for u in s.updates:
+      if u.op == "fold_carry":
+        return None
+      elt = u.buf.type.elt.strong
+      if u.op == "assign":
+        stores.append(Store(u.buf, pos_expr, u.value))
+      elif u.op == "fold":
+        if u.fold is None or u.fold.carries:
+          return None
+        if u.buf.uid in fresh_zero_bufs and _is_zero_const(u.fold.init):
+          stores.append(Store(u.buf, pos_expr, u.value))
+        else:
+          cl = Cloner({u.fold.a.uid: Load(u.buf, pos_expr), u.fold.b.uid: u.value})
+          stores.extend(cl.block(u.fold.combine))
+          stores.append(Store(u.buf, pos_expr, cl.expr(u.fold.combined)))
+      else:
+        ident = identity(u.op, elt)
+        if ident is None:
+          return None
+        if u.buf.uid in fresh_zero_bufs and _is_zero_const(ident):
+          stores.append(Store(u.buf, pos_expr, u.value))
+        else:
+          stores.append(Store(u.buf, pos_expr, Prim(u.op, (Load(u.buf, pos_expr), u.value), elt)))
+    body_stmts: list[Stmt] = list(body_assigns)
+    if s.where is not None:
+      body_stmts.append(If(s.where, stores, []))
+    else:
+      body_stmts.extend(stores)
+    body_stmts.append(ReleaseScope(map_scope))
+    return IndexMap(out_shape, out_vars, body_stmts, map_scope, parallel=s.parallel, loc=s.loc)
+
+  # General reduction case (len(red_axes) > 0): require associative + commutative updates
+  # (all built-in ops or arbitrary user-defined Fold combiners analyzed via analyze_combiner_ir).
+  folds: list[ir.Fold] = []
+  post_stores: list[Stmt] = []
+  for ui, u in enumerate(s.updates):
+    if u.op in ("assign", "fold_carry"):
+      return None
+    elt = u.buf.type.elt.strong
+    res_v = Var(f"scinv_r{ui}", elt)
+    if u.op == "fold":
+      if u.fold is None or u.fold.carries or u.fold.init is None:
+        return None
+      props = analyze_fold_properties(u.fold)
+      if not (props.associative and props.commutative):
+        return None
+      a_v = Var(f"scinv_a{ui}", elt)
+      b_v = Var(f"scinv_b{ui}", elt)
+      cl_f = Cloner({u.fold.a.uid: a_v, u.fold.b.uid: b_v})
+      comb_stmts = cl_f.block(u.fold.combine)
+      comb_expr = cl_f.expr(u.fold.combined)
+      folds.append(ir.Fold(res_v, u.value, a_v, b_v, comb_stmts, comb_expr, init=u.fold.init, op=u.fold.op))
+      if u.buf.uid in fresh_zero_bufs and _is_zero_const(u.fold.init):
+        post_stores.append(Store(u.buf, pos_expr, res_v))
+      else:
+        cl_m = Cloner({u.fold.a.uid: Load(u.buf, pos_expr), u.fold.b.uid: res_v})
+        post_stores.extend(cl_m.block(u.fold.combine))
+        post_stores.append(Store(u.buf, pos_expr, cl_m.expr(u.fold.combined)))
+    else:
+      if not (u.associative and u.commutative):
+        return None
+      ident = identity(u.op, elt)
+      if ident is None:
+        return None
+      a_v = Var(f"scinv_a{ui}", elt)
+      b_v = Var(f"scinv_b{ui}", elt)
+      folds.append(ir.Fold(res_v, u.value, a_v, b_v, [], Prim(u.op, (a_v, b_v), elt), init=ident, op=u.op))
+      if u.buf.uid in fresh_zero_bufs and _is_zero_const(ident):
+        post_stores.append(Store(u.buf, pos_expr, res_v))
+      else:
+        post_stores.append(Store(u.buf, pos_expr, Prim(u.op, (Load(u.buf, pos_expr), res_v), elt)))
+
+  # Partition s.body into statements independent of red_vars (outer map) vs dependent (inner reduce).
+  out_pre: list[Stmt] = []
+  red_body: list[Stmt] = []
+  red_dep_uids = set(red_uid_set)
+  for st in body_assigns:
+    uses_red = any(isinstance(n, Var) and n.uid in red_dep_uids for n in ir.walk_expr(st.value))
+    if uses_red:
+      red_body.append(st)
+      red_dep_uids.add(st.var.uid)
+    else:
+      out_pre.append(st)
+
+  # If s.where only depends on out_vars, gate the reduction; otherwise pass where into IndexReduce,
+  # moving any red_body assigns that s.where transitively depends on into IndexReduce.pre.
+  where_uses_red = s.where is not None and any(
+    isinstance(n, Var) and n.uid in red_dep_uids for n in ir.walk_expr(s.where)
+  )
+  red_pre: list[Stmt] = []
+  if where_uses_red and s.where is not None:
+    needed: set[int] = {n.uid for n in ir.walk_expr(s.where) if isinstance(n, Var)}
+    pre_uids: set[int] = set()
+    for st in reversed(red_body):
+      if st.var.uid in needed:
+        pre_uids.add(st.var.uid)
+        for n in ir.walk_expr(st.value):
+          if isinstance(n, Var):
+            needed.add(n.uid)
+    if pre_uids:
+      red_pre = [st for st in red_body if st.var.uid in pre_uids]
+      red_body = [st for st in red_body if st.var.uid not in pre_uids]
+  red_scope = Scope("reduce")
+  red_stmt = IndexReduce(
+    red_shape,
+    red_vars,
+    red_body,
+    folds,
+    red_scope,
+    map_scope,
+    parallel=False,
+    loc=s.loc,
+    where=s.where if where_uses_red else None,
+    pre=red_pre,
+  )
+  map_body: list[Stmt] = [*out_pre]
+  if s.where is not None and not where_uses_red:
+    map_body.append(If(s.where, [red_stmt, *post_stores], []))
+  else:
+    map_body.append(red_stmt)
+    map_body.extend(post_stores)
+  map_body.append(ReleaseScope(map_scope))
+  return IndexMap(out_shape, out_vars, map_body, map_scope, parallel=s.parallel, loc=s.loc)
+
+
+def _invert_injective_scatters_block(
+  block: list[Stmt],
+  facts: IndexFacts,
+  owner: Scope,
+  fresh_zero_bufs: set[int] | None = None,
+) -> tuple[list[Stmt], bool]:
+  out: list[Stmt] = []
+  changed = False
+  wf = facts.fork()
+  fresh = set() if fresh_zero_bufs is None else set(fresh_zero_bufs)
+
+  def _touch_uids(st: Stmt) -> set[int]:
+    uids: set[int] = set()
+    for sub in ir.walk_stmts([st]):
+      if isinstance(sub, Store) and isinstance(sub.buf, Var):
+        uids.add(sub.buf.uid)
+      elif isinstance(sub, IndexScatter):
+        for u in sub.updates:
+          uids.add(u.buf.uid)
+      elif isinstance(sub, ir.CallSub):
+        for a in sub.args:
+          if isinstance(a, Var):
+            uids.add(a.uid)
+      for e in ir.stmt_exprs(sub):
+        for n in ir.walk_expr(e):
+          if isinstance(n, Var) and isinstance(n.type, BufType):
+            uids.add(n.uid)
+    return uids
+
+  for s in block:
+    if isinstance(s, Alloc):
+      if s.zero:
+        fresh.add(s.var.uid)
+      else:
+        fresh.discard(s.var.uid)
+      wf.record_stmt(s)
+      out.append(s)
+      continue
+    if isinstance(s, IndexScatter):
+      inv = _invert_injective_scatter(s, wf, fresh, owner)
+      if inv is not None:
+        changed = True
+        s = inv
+    elif isinstance(s, If):
+      nt, cht = _invert_injective_scatters_block(s.then, wf.fork(), owner, fresh)
+      ne, che = _invert_injective_scatters_block(s.orelse, wf.fork(), owner, fresh)
+      if cht or che:
+        s = If(s.cond, nt, ne)
+        changed = True
+    elif isinstance(s, ForRange):
+      nb, chb = _invert_injective_scatters_block(s.body, wf.fork(), owner, set())
+      if chb:
+        s = ForRange(s.var, s.start, s.stop, s.step, nb, s.scope, s.simd, s.reduction)
+        changed = True
+    elif isinstance(s, ir.While):
+      nb, chb = _invert_injective_scatters_block(s.body, wf.fork(), owner, set())
+      if chb:
+        s = ir.While(nb, s.scope)
+        changed = True
+    fresh -= _touch_uids(s)
+    wf.record_stmt(s)
+    out.append(s)
+  return out, changed
+
+
+def invert_injective_scatters(fn: ir.Function, options, ctx=None) -> None:
+  """Invert injective affine ``IndexScatter`` statements into ``IndexMap`` (+ ``IndexReduce``)."""
+  if not options.fusion and not options.tiling:
+    return
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  new_body, changed = _invert_injective_scatters_block(fn.body, facts, fn.scope)
+  if changed:
+    fn.body[:] = new_body
+    if ctx is not None:
+      ctx.notify_block_changed()
+
+
 def tiling(fn: ir.Function, options, ctx=None) -> None:
   """TiledMap: tile and jam every matmul-shaped map of ``fn``."""
   if options.tiling:
+    invert_injective_scatters(fn, options, ctx=ctx)
     before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     from .. import config as _cfg
@@ -2982,6 +3417,7 @@ __all__ = [
   "interchange",
   "interchange_block",
   "interchanged",
+  "invert_injective_scatters",
   "linear_stride",
   "match",
   "should_interchange",

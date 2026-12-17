@@ -593,6 +593,8 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   # Map top-level definitions in entry_block + fwd_raw for dependency tracing.
   top_assigns: dict[int, tuple[int, Assign]] = {}
   top_allocs: dict[int, Alloc] = {}
+  all_allocs: dict[int, Alloc] = {}
+  released_in_fwd: set[int] = set()
   all_fwd_prefix = el.entry_block + fwd_raw
   for order_i, st in enumerate(all_fwd_prefix):
     if isinstance(st, Assign):
@@ -603,6 +605,22 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
         top_assigns[st.var.uid] = (order_i, st)
     elif isinstance(st, Alloc):
       top_allocs[st.var.uid] = st
+
+  def _collect_if_allocs(stmts: list[Stmt]) -> None:
+    for st in stmts:
+      if isinstance(st, Alloc):
+        all_allocs[st.var.uid] = st
+      elif isinstance(st, Release):
+        released_in_fwd.add(st.var.uid)
+      elif isinstance(st, ir.If):
+        _collect_if_allocs(st.then)
+        _collect_if_allocs(st.orelse)
+
+  _collect_if_allocs(all_fwd_prefix)
+  for st in ir.walk_stmts(all_fwd_prefix):
+    if isinstance(st, Release):
+      released_in_fwd.add(st.var.uid)
+  orig_owned_uids = {ov.uid for ov in orig_owned}
 
   primal_param_uids = _param_var_uids(primal_params)
   ct_param_uids = _param_var_uids(ct_params)
@@ -635,24 +653,77 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
       out_buf_map[c_out.buf.uid] = o_idx
 
   # Separate live buffers vs live scalars.
+  out_all_buf_uids = {c_out.buf.uid for c_out in concrete_outs}
   live_bufs: list[Var] = []
   live_scalars: list[Var] = []
+  # For live BufType phis defined inside top-level If branches (e.g. SDPA empty-key guard),
+  # record the per-branch (block, assign_idx, count_expr) sites so we can thread a runtime length.
+  if_phi_buf_sites: dict[int, list[tuple[list[Stmt], int, Expr]]] = {}
+
+  def _resolve_if_phi_buf(
+    target_uid: int,
+    stmts: list[Stmt],
+    alias_allocs: dict[int, Alloc],
+  ) -> list[tuple[list[Stmt], int, Expr]] | None:
+    """Return defining (block, assign_idx, count_expr) sites if ``target_uid`` is definitely
+    assigned owned, non-released, read-only Alloc buffers along all paths through ``stmts``."""
+    cur_sites: list[tuple[list[Stmt], int, Expr]] | None = None
+    local_aliases = dict(alias_allocs)
+    for idx_s, st in enumerate(stmts):
+      if isinstance(st, Alloc):
+        if (
+          st.var.uid in orig_owned_uids
+          and st.var.uid not in released_in_fwd
+          and st.var.uid not in bwd_written_bufs
+          and st.var.uid not in out_all_buf_uids
+        ):
+          local_aliases[st.var.uid] = st
+      elif isinstance(st, Assign) and isinstance(st.var.type, BufType):
+        src_alloc = local_aliases.get(st.value.uid) if isinstance(st.value, Var) else None
+        if st.var.uid == target_uid:
+          if src_alloc is None:
+            return None
+          cur_sites = [(stmts, idx_s, src_alloc.count)]
+        elif src_alloc is not None:
+          local_aliases[st.var.uid] = src_alloc
+        else:
+          local_aliases.pop(st.var.uid, None)
+      elif isinstance(st, ir.If):
+        t_sites = _resolve_if_phi_buf(target_uid, st.then, local_aliases)
+        e_sites = _resolve_if_phi_buf(target_uid, st.orelse, local_aliases)
+        if t_sites is not None and e_sites is not None:
+          cur_sites = [*t_sites, *e_sites]
+        elif t_sites is not None or e_sites is not None:
+          # Only one branch re-assigned target_uid: unsafe unless already defined before If
+          if cur_sites is None:
+            return None
+          cur_sites = [*cur_sites, *(t_sites or ()), *(e_sites or ())]
+      elif isinstance(st, (ir.ForRange, ir.While)):
+        # Bail if target_uid is assigned inside a loop
+        if any(isinstance(sub, Assign) and sub.var.uid == target_uid for sub in ir.walk_stmts([st])):
+          return None
+    return cur_sites
+
   for uid in sorted(need_from_fwd):
     v = need_from_fwd[uid]
     if isinstance(v.type, BufType):
-      if uid not in top_allocs:
-        # Allocated inside a nested loop/branch or non-Alloc producer -> fall back safely.
-        return None
-      # Verify the buffer is owned by fn_scope (not freed early by a nested ReleaseScope).
-      if not any(ov.uid == uid for ov in orig_owned):
-        return None
-      live_bufs.append(v)
+      if uid in top_allocs:
+        # Verify the buffer is owned by fn_scope (not freed early by a nested ReleaseScope).
+        if uid not in orig_owned_uids or uid in released_in_fwd:
+          return None
+        live_bufs.append(v)
+      else:
+        sites = _resolve_if_phi_buf(uid, all_fwd_prefix, {})
+        if not sites:
+          # Allocated inside a nested loop or non-Alloc producer -> fall back safely.
+          return None
+        if_phi_buf_sites[uid] = sites
+        live_bufs.append(v)
     else:
       live_scalars.append(v)
 
   # Any live buffer that overlaps with a non-full-contiguous output buffer falls back safely
   # (avoids duplicate address promotion on CUDA native output handoff).
-  out_all_buf_uids = {c_out.buf.uid for c_out in concrete_outs}
   for bv in live_bufs:
     if bv.uid in out_all_buf_uids and bv.uid not in out_buf_map:
       return None
@@ -685,8 +756,37 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     if not try_hoist(sv, set()):
       saved_scalars.append(sv)
 
+  # Preserve pure primal-dimension Checks (e.g. matmul inner-dim equality `K_x == K_w`)
+  # in bwd_fn so IndexFacts in backward has the exact same dimension equalities as forward.
+  hoisted_checks: list[ir.Check] = []
+  for st in all_fwd_prefix:
+    if isinstance(st, ir.Check) and _is_pure_scalar_expr(st.cond):
+      c_deps: dict[int, Var] = {}
+      _collect_expr_vars(st.cond, c_deps)
+      for a in st.args:
+        _collect_expr_vars(a, c_deps)
+      if all(try_hoist(dv, set()) for dv in c_deps.values()):
+        hoisted_checks.append(st)
+
   # Build fwd_ir: returns (outputs, *saved_bufs, *saved_scalars).
   fwd_body = list(el.entry_block) + list(fwd_raw)
+  # Thread runtime length scalars for any If-phi saved buffers so ArrayResult has exact count.
+  if_phi_len_vars: dict[int, Var] = {}
+  if if_phi_buf_sites:
+    pending_inserts: dict[int, tuple[list[Stmt], list[tuple[int, Assign]]]] = {}
+    init_len_stmts: list[Stmt] = []
+    for uid, sites in if_phi_buf_sites.items():
+      bv = need_from_fwd[uid]
+      len_v = Var(f"{bv.name}_res_len", I)
+      if_phi_len_vars[uid] = len_v
+      init_len_stmts.append(Assign(len_v, ZERO))
+      for blk, assign_idx, cnt_e in sites:
+        target_blk = fwd_body if blk is all_fwd_prefix else blk
+        pending_inserts.setdefault(id(target_blk), (target_blk, []))[1].append((assign_idx, Assign(len_v, cnt_e)))
+    for target_blk, items in pending_inserts.values():
+      for assign_idx, ins_st in sorted(items, key=lambda x: x[0], reverse=True):
+        target_blk.insert(assign_idx + 1, ins_st)
+    fwd_body[:0] = init_len_stmts
   fwd_results: list = []
   out_res_specs: list = []
   for c_out in concrete_outs:
@@ -699,7 +799,6 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   saved_buf_specs: list = []
   res_idx = 0
   for bi, bv in enumerate(live_bufs):
-    alloc = top_allocs[bv.uid]
     if bv.uid in out_buf_map:
       # Reuse output tensor directly instead of returning the same buffer twice!
       res_sources.append(("out", out_buf_map[bv.uid]))
@@ -708,10 +807,11 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
       rb_shape = tuple(Var(f"res{bi}_n{k}", I) for k in range(c_out.rank))
       saved_buf_params.append(ArrayParam(bv, rb_off, rb_shape, None))
     else:
+      res_count: Expr = top_allocs[bv.uid].count if bv.uid in top_allocs else if_phi_len_vars[bv.uid]
       res_sources.append(("res", res_idx))
       res_idx += 1
       fwd_body.append(Incref(bv))
-      fwd_results.append(ArrayResult(bv, ZERO, (alloc.count,), (ONE,), bv.type.elt))
+      fwd_results.append(ArrayResult(bv, ZERO, (res_count,), (ONE,), bv.type.elt))
       saved_buf_specs.append(("a", bv.type.elt, 1))
       rb_off = Var(f"res{bi}_off", I)
       rb_n = Var(f"res{bi}_n0", I)
@@ -736,7 +836,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   _rebind_fn_scope(bwd_body, fwd_scope, bwd_scope)
 
   hoisted_assigns = [Assign(st.var, st.value) for _, st in sorted(pure_hoist.values(), key=lambda x: x[0])]
-  bwd_full_body = hoisted_assigns + bwd_body
+  bwd_full_body = hoisted_assigns + hoisted_checks + bwd_body
   bwd_params = [_copy_param(p) for p in primal_params] + saved_buf_params + list(saved_scalars) + ct_params
 
   fwd_fn = Function(
