@@ -61,6 +61,7 @@ from .algebraic_properties import (
   analyze_combiner_ir,
   analyze_fold_properties,
   infer_fold_sign_fields,
+  is_associative_fold,
   is_associative_primitive,
   is_commutative_fold,
   lookup_primitive_axiom,
@@ -1183,6 +1184,610 @@ def split_gpu_reduce_block(
   return out
 
 
+ROW_STREAM_MAX_D = 4096
+ROW_STREAM_STRIPS = 64
+
+
+class _ReplaceBufAtIndex(Cloner):
+  """Clone IR statements/expressions, replacing every ``Load(buf, idx)`` for any
+  ``buf.uid in repls`` whose pre-substitution index matches ``target_key``."""
+
+  def __init__(self, subst: dict[int, Expr], repls: dict[int, Var], target_key, facts: IndexFacts):
+    super().__init__(subst)
+    self.repls = repls
+    self.target_key = target_key
+    self.facts = facts
+    self.ok = True
+    self.replaced = 0
+
+  def expr(self, e: Expr) -> Expr:
+    if isinstance(e, Load):
+      repl = self.repls.get(e.buf.uid)
+      if repl is not None:
+        if self.facts.expr_key(e.index) == self.target_key:
+          self.replaced += 1
+          return cast(repl, e.type) if e.type is not repl.type else repl
+        self.ok = False
+        return e
+      return Load(self.expr(e.buf), self.expr(e.index))  # type: ignore[arg-type]
+    if isinstance(e, Var) and e.uid in self.repls:
+      self.ok = False
+      return e
+    if isinstance(e, Prim):
+      return Prim(e.op, tuple(self.expr(a) for a in e.args), e.type)
+    if isinstance(e, ir.Cast):
+      return ir.Cast(self.expr(e.arg), e.type)
+    if isinstance(e, RtCall):
+      return RtCall(e.name, tuple(self.expr(a) for a in e.args), e.type, e.pure)
+    return super().expr(e)
+
+
+def _row_stream_fold_identity(fold: ir.Fold, body: list) -> Expr | None:
+  """Return a constant monoid identity for a single-field associative fold via general IR analysis."""
+  if fold.carries or fold.empty is not None or fold.init is None:
+    return None
+  ok, laws = is_associative_fold(fold, body)
+  if not ok or len(laws) != 1 or not laws[0].identity or len(laws[0].identity) != 1:
+    return None
+  val = laws[0].identity[0]
+  if not isinstance(val, (int, float, bool)):
+    return None
+  return Const(val, fold.result.type.strong)
+
+
+def _emit_rs_fold_combine(fold: ir.Fold, acc_expr: Expr, val_expr: Expr) -> tuple[list[Stmt], Expr]:
+  """Instantiate ``fold``'s binary combiner on ``(acc_expr, val_expr)``."""
+  if fold.combine or fold.combined is not None:
+    cl = Cloner({fold.a.uid: acc_expr, fold.b.uid: val_expr})
+    stmts = cl.block(list(fold.combine))
+    res = cl.expr(fold.combined)
+    return stmts, res
+  assert fold.op is not None
+  return [], ops.prim(fold.op, (acc_expr, val_expr), fold.a.type)
+
+
+def _clone_merge_fold(fold: ir.Fold, val_expr: Expr, result_var: Var, init_expr: Expr) -> ir.Fold:
+  """Clone ``fold`` for the post-strip merge reduction over chunk partials."""
+  na = Var(fold.a.name.rsplit("_", 1)[0], fold.a.type)
+  nb = Var(fold.b.name.rsplit("_", 1)[0], fold.b.type)
+  cl = Cloner({fold.a.uid: na, fold.b.uid: nb})
+  comb = cl.block(list(fold.combine))
+  combined = cl.expr(fold.combined) if fold.combined is not None else None
+  return ir.Fold(result_var, val_expr, na, nb, comb, combined, init_expr, fold.op, None, [])
+
+
+def _split_col_reduce_map(
+  s: IndexMap,
+) -> tuple[list[Stmt], IndexReduce, list[Stmt]] | None:
+  """Split a 1-D ``IndexMap`` into ``(before, unique_reduce, after)`` if it contains exactly one top-level ``IndexReduce``."""
+  if len(s.shape) != 1 or s.ordered or s.scope.owned:
+    return None
+  body = [
+    t for t in s.body if not (isinstance(t, ReleaseScope) and t.scope is s.scope) and not isinstance(t, ir.Comment)
+  ]
+  pos = [k for k, t in enumerate(body) if isinstance(t, IndexReduce)]
+  if len(pos) != 1:
+    return None
+  k = pos[0]
+  red = body[k]
+  assert isinstance(red, IndexReduce)
+  return body[:k], red, body[k + 1 :]
+
+
+def _fuse_row_streaming_block(
+  block: list[Stmt],
+  owner: Scope,
+  binfo: BufferInfo,
+  facts: IndexFacts,
+  target,
+) -> tuple[list[Stmt], bool]:
+  """Fuse a 1-D row producer ``IndexMap(N)`` with downstream associative scalar
+  ``IndexReduce(N)`` and column ``IndexMap(D)(IndexReduce(N))`` consumers that share
+  an input matrix (e.g. ``X @ w -> elem -> X.T @ diff + sum(diff)``) into a single
+  L1-streaming chunked pass over ``0..N`` (guarded by ``D <= ROW_STREAM_MAX_D``)."""
+  from .fusion import _is_row_major_store, count_reads_in, match_single_output_map
+
+  any_changed = False
+  # First descend into nested blocks (e.g. training loops like ``for _ in range(n_steps)``).
+  for st in block:
+    if isinstance(st, If):
+      st.then[:], c1 = _fuse_row_streaming_block(st.then, owner, binfo, facts.fork(), target)
+      st.orelse[:], c2 = _fuse_row_streaming_block(st.orelse, owner, binfo, facts.fork(), target)
+      any_changed = any_changed or c1 or c2
+    elif isinstance(st, (ForRange, ir.While)):
+      st.body[:], c1 = _fuse_row_streaming_block(st.body, st.scope, binfo, facts.fork(), target)
+      any_changed = any_changed or c1
+
+  walk_facts = facts.fork()
+  out: list[Stmt] = []
+  i = 0
+  n = len(block)
+
+  while i < n:
+    s = block[i]
+    if isinstance(s, IndexMap) and len(s.shape) == 1:
+      mm = match_single_output_map(s, walk_facts, binfo.local_allocs, binfo.store_counts)
+    else:
+      mm = None
+
+    if mm is not None:
+      assert isinstance(s, IndexMap)
+      prefix, buf, store_index, _store_key, value = mm
+      total_buf_reads = binfo.readers.get(buf.uid, 0)
+      if (
+        total_buf_reads > 0
+        and buf.uid not in binfo.escapes
+        and _is_row_major_store(store_index, s, walk_facts)
+        and not any(isinstance(t, (ir.Check, Alloc, Store, IndexScatter)) for t in ir.walk_stmts(prefix))
+      ):
+        n_dim = s.shape[0]
+        prod_reads, _ = buffer_accesses([s])
+        stream_bufs: dict[int, Var] = {buf.uid: buf}
+        matched_reads: dict[int, int] = {buf.uid: 0}
+        mid_maps: list[tuple[int, IndexMap, list[Stmt], Var, Expr]] = []
+        scalar_reds: list[tuple[int, IndexReduce, list[Expr]]] = []
+        col_maps: list[tuple[int, IndexMap, list[Stmt], IndexReduce, list[Stmt], list[Expr]]] = []
+        pre_stmts: list[Stmt] = []
+        post_stmts: list[Stmt] = []
+        r_def_uids: set[int] = set()
+        post_def_uids: set[int] = set()
+        last_idx = i
+        scan_ok = True
+        d_dim: Expr | None = None
+
+        for j in range(i + 1, n):
+          st = block[j]
+          reads_per_sb = {uid: count_reads_in([st], sb) for uid, sb in stream_bufs.items()}
+          st_reads_total = sum(reads_per_sb.values())
+          if st_reads_total == 0:
+            if isinstance(st, ir.Comment):
+              continue
+            if isinstance(st, Alloc):
+              cnt_uids = {x.uid for x in ir.walk_expr(st.count) if isinstance(x, Var)}
+              if cnt_uids & (r_def_uids | post_def_uids):
+                break
+              pre_stmts.append(st)
+              continue
+            if isinstance(st, Assign) and not isinstance(st.var.type, BufType) and is_pure_expr(st.value):
+              val_uids = {x.uid for x in ir.walk_expr(st.value) if isinstance(x, Var)}
+              if val_uids & (r_def_uids | post_def_uids):
+                post_stmts.append(st)
+                post_def_uids.add(st.var.uid)
+              else:
+                pre_stmts.append(st)
+              continue
+            break
+
+          # Statement reads one or more streamed 1-D buffers.
+          if isinstance(st, IndexReduce):
+            if (
+              not walk_facts.same_shape(st.shape, (n_dim,))
+              or st.pre
+              or st.where is not None
+              or st.scope.owned
+              or any(isinstance(t, (ir.Check, Alloc, Store, IndexScatter, IndexReduce)) for t in ir.walk_stmts(st.body))
+            ):
+              scan_ok = False
+              break
+            st_uids = {
+              x.uid
+              for sub in ir.walk_stmts([st])
+              for e in ir.stmt_exprs(sub)
+              for x in ir.walk_expr(e)
+              if isinstance(x, Var)
+            }
+            if st_uids & post_def_uids:
+              scan_ok = False
+              break
+            ids: list[Expr] = []
+            bad_fold = False
+            for f in st.folds:
+              ic_exprs = [e for sub in ir.walk_stmts(f.combine) for e in ir.stmt_exprs(sub)]
+              if f.init is not None:
+                ic_exprs.append(f.init)
+              if any(isinstance(x, Var) and x.uid in stream_bufs for e in ic_exprs for x in ir.walk_expr(e)):
+                bad_fold = True
+                break
+              id_e = _row_stream_fold_identity(f, st.body)
+              if id_e is None:
+                bad_fold = True
+                break
+              ids.append(id_e)
+            if bad_fold:
+              scan_ok = False
+              break
+            rf = walk_facts.fork()
+            for b_st in st.body:
+              rf.record_stmt(b_st)
+            tkey = rf.expr_key(st.index[0])
+            chk_repls = {uid: Var("_chk", sb.type.elt) for uid, sb in stream_bufs.items()}
+            chk_cl = _ReplaceBufAtIndex({}, chk_repls, tkey, rf)
+            chk_cl.block(list(st.body))
+            for f in st.folds:
+              chk_cl.expr(f.value)
+            if not chk_cl.ok or chk_cl.replaced != st_reads_total:
+              scan_ok = False
+              break
+            scalar_reds.append((j, st, ids))
+            for f in st.folds:
+              r_def_uids.add(f.result.uid)
+            for uid, cnt in reads_per_sb.items():
+              matched_reads[uid] += cnt
+            last_idx = j
+          elif isinstance(st, IndexMap):
+            sp = _split_col_reduce_map(st)
+            if sp is not None:
+              c_before, c_red, c_after = sp
+              if (
+                not walk_facts.same_shape(c_red.shape, (n_dim,))
+                or c_red.pre
+                or c_red.where is not None
+                or c_red.scope.owned
+                or any(
+                  count_reads_in(c_before, sb) > 0 or count_reads_in(c_after, sb) > 0 for sb in stream_bufs.values()
+                )
+                or any(
+                  not isinstance(t, Assign) or isinstance(t.var.type, BufType) or not is_pure_expr(t.value)
+                  for t in c_before
+                )
+                or any(
+                  isinstance(t, (ir.Check, Alloc, Store, IndexScatter, IndexReduce)) for t in ir.walk_stmts(c_red.body)
+                )
+              ):
+                scan_ok = False
+                break
+              if d_dim is None:
+                d_dim = st.shape[0]
+              elif not walk_facts.same_expr(st.shape[0], d_dim):
+                scan_ok = False
+                break
+              st_uids = {
+                x.uid
+                for sub in ir.walk_stmts([st])
+                for e in ir.stmt_exprs(sub)
+                for x in ir.walk_expr(e)
+                if isinstance(x, Var)
+              }
+              if st_uids & post_def_uids:
+                scan_ok = False
+                break
+              ids = []
+              bad_fold = False
+              for f in c_red.folds:
+                ic_exprs = [e for sub in ir.walk_stmts(f.combine) for e in ir.stmt_exprs(sub)]
+                if f.init is not None:
+                  ic_exprs.append(f.init)
+                if any(isinstance(x, Var) and x.uid in stream_bufs for e in ic_exprs for x in ir.walk_expr(e)):
+                  bad_fold = True
+                  break
+                id_e = _row_stream_fold_identity(f, c_red.body)
+                if id_e is None:
+                  bad_fold = True
+                  break
+                ids.append(id_e)
+              if bad_fold:
+                scan_ok = False
+                break
+              cf = walk_facts.fork()
+              for b_st in c_before:
+                cf.record_stmt(b_st)
+              for b_st in c_red.body:
+                cf.record_stmt(b_st)
+              tkey = cf.expr_key(c_red.index[0])
+              chk_repls = {uid: Var("_chk", sb.type.elt) for uid, sb in stream_bufs.items()}
+              chk_cl = _ReplaceBufAtIndex({}, chk_repls, tkey, cf)
+              chk_cl.block(list(c_red.body))
+              for f in c_red.folds:
+                chk_cl.expr(f.value)
+              if not chk_cl.ok or chk_cl.replaced != st_reads_total:
+                scan_ok = False
+                break
+              col_maps.append((j, st, c_before, c_red, c_after, ids))
+              for uid, cnt in reads_per_sb.items():
+                matched_reads[uid] += cnt
+              last_idx = j
+            elif len(st.shape) == 1 and walk_facts.same_shape(st.shape, (n_dim,)):
+              # Pure 1-D elementwise intermediate map over streamed values (e.g. `diff = sigmoid(logits) - y`).
+              m_mm = match_single_output_map(st, walk_facts, binfo.local_allocs, binfo.store_counts)
+              if m_mm is None:
+                scan_ok = False
+                break
+              m_prefix, m_buf, m_sidx, _, m_val = m_mm
+              if (
+                m_buf.uid in stream_bufs
+                or m_buf.uid in binfo.escapes
+                or binfo.readers.get(m_buf.uid, 0) == 0
+                or not _is_row_major_store(m_sidx, st, walk_facts)
+                or any(
+                  isinstance(t, (ir.Check, Alloc, Store, IndexScatter, IndexReduce, IndexMap))
+                  for t in ir.walk_stmts(m_prefix)
+                )
+              ):
+                scan_ok = False
+                break
+              st_uids = {
+                x.uid
+                for sub in ir.walk_stmts([st])
+                for e in ir.stmt_exprs(sub)
+                for x in ir.walk_expr(e)
+                if isinstance(x, Var)
+              }
+              if st_uids & post_def_uids:
+                scan_ok = False
+                break
+              mf = walk_facts.fork()
+              for b_st in m_prefix:
+                mf.record_stmt(b_st)
+              tkey = mf.expr_key(st.index[0])
+              chk_repls = {uid: Var("_chk", sb.type.elt) for uid, sb in stream_bufs.items()}
+              chk_cl = _ReplaceBufAtIndex({}, chk_repls, tkey, mf)
+              chk_cl.block(list(m_prefix))
+              chk_cl.expr(m_val)
+              if not chk_cl.ok or chk_cl.replaced != st_reads_total:
+                scan_ok = False
+                break
+              mid_maps.append((j, st, m_prefix, m_buf, m_val))
+              for uid, cnt in reads_per_sb.items():
+                matched_reads[uid] += cnt
+              stream_bufs[m_buf.uid] = m_buf
+              matched_reads[m_buf.uid] = 0
+              last_idx = j
+            else:
+              scan_ok = False
+              break
+          else:
+            scan_ok = False
+            break
+
+          if all(matched_reads[uid] == binfo.readers.get(uid, 0) for uid in stream_bufs):
+            break
+
+        # Check profitability & aliasing: require >= 1 column consumer sharing an input buffer with producer.
+        all_bufs_consumed = all(matched_reads[uid] == binfo.readers.get(uid, 0) for uid in stream_bufs)
+        if scan_ok and all_bufs_consumed and col_maps and d_dim is not None:
+          stream_uids = set(stream_bufs.keys())
+          col_red_reads = set()
+          for _, _, _, c_red, _, _ in col_maps:
+            cr, _ = buffer_accesses([c_red])
+            col_red_reads |= cr
+          shared_inputs = (prod_reads - stream_uids) & (col_red_reads - stream_uids)
+          all_cons_stmts: list[Stmt] = [st for _, st, _ in scalar_reds] + [st for _, st, _, _, _, _ in col_maps]
+          _, all_writes = buffer_accesses(all_cons_stmts)
+          all_writes -= stream_uids
+          post_reads, _ = buffer_accesses(post_stmts)
+          fresh_alloc_uids = {ps.var.uid for ps in pre_stmts if isinstance(ps, Alloc)} - stream_uids
+          # Buffers freshly allocated inside pre_stmts cannot alias pre-existing inputs (e.g. loop-carried
+          # buffer swaps like `w = w_next` at loop tail), and all column epilogues (`c_after`) run strictly
+          # after the chunked streaming pass over `0..N` has finished reading all inputs.
+          multi_col_hazard = len(col_maps) > 1 and binfo.may_alias(
+            col_red_reads - stream_uids, all_writes - fresh_alloc_uids
+          )
+          post_hazard = bool(post_reads) and binfo.may_alias(post_reads, all_writes)
+          if shared_inputs and not multi_col_hazard and not post_hazard:
+            # Move Alloc(sb, ...) for streamed buffers into else_blk so then_blk skips O(N) allocations.
+            moved_allocs: list[Alloc] = []
+            for a_k in range(len(out) - 1, -1, -1):
+              st_a = out[a_k]
+              if isinstance(st_a, Alloc) and st_a.var.uid in stream_uids:
+                if count_reads_in(out[a_k + 1 :], st_a.var) == 0:
+                  moved_allocs.append(st_a)
+                  out.pop(a_k)
+            kept_pre: list[Stmt] = []
+            for ps in pre_stmts:
+              if isinstance(ps, Alloc) and ps.var.uid in stream_uids:
+                moved_allocs.append(ps)
+              else:
+                kept_pre.append(ps)
+
+            # Emit non-streamed pre_stmts (e.g. Alloc of destination arrays) before the branch.
+            for ps in kept_pre:
+              out.append(ps)
+              walk_facts.record_stmt(ps)
+
+            # Build else_blk: original unfused sequence for huge D > ROW_STREAM_MAX_D.
+            orig_by_pos: list[tuple[int, Stmt]] = (
+              [(p, st) for p, st, _, _, _ in mid_maps]
+              + [(p, st) for p, st, _ in scalar_reds]
+              + [(p, st) for p, st, _, _, _, _ in col_maps]
+            )
+            orig_by_pos.sort(key=lambda pair: pair[0])
+            else_blk: list[Stmt] = [*moved_allocs, s, *(st for _, st in orig_by_pos)]
+            for ma in moved_allocs:
+              else_blk.append(ir.Release(ma.var))
+
+            # Build then_blk: single-pass L1-streaming chunked fusion over 0..N.
+            then_blk: list[Stmt] = []
+            is_par = (
+              s.parallel
+              and all(mm_st.parallel for _, mm_st, _, _, _ in mid_maps)
+              and all(cm.parallel for _, cm, _, _, _, _ in col_maps)
+            )
+            n_cores = int(getattr(target, "num_compute_units", 0) or 0)
+            max_strips = 1 if not is_par else min(128, max(ROW_STREAM_STRIPS, n_cores * 2))
+            n_strips = Var("rs_strips", I)
+            chunk_sz = Var("rs_chunk", I)
+            then_blk.append(Assign(n_strips, imin(n_dim, Const(max_strips, I))))
+            then_blk.append(Assign(chunk_sz, imax(idiv(iadd(n_dim, isub(n_strips, ONE)), imax(n_strips, ONE)), ONE)))
+
+            part_bufs: list[Var] = []
+            r_parts: list[list[Var]] = []
+            for _, sr, _ in scalar_reds:
+              p_list: list[Var] = []
+              for f in sr.folds:
+                pb = Var(f"rs_pr_{f.result.name.rsplit('_', 1)[0]}", BufType(f.result.type.strong))
+                owner.owned.append(pb)
+                part_bufs.append(pb)
+                then_blk.append(Alloc(pb, n_strips))
+                p_list.append(pb)
+              r_parts.append(p_list)
+
+            c_parts: list[list[Var]] = []
+            for _, _, _, c_red, _, _ in col_maps:
+              p_list = []
+              for f in c_red.folds:
+                pb = Var(f"rs_pc_{f.result.name.rsplit('_', 1)[0]}", BufType(f.result.type.strong))
+                owner.owned.append(pb)
+                part_bufs.append(pb)
+                then_blk.append(Alloc(pb, imul(n_strips, d_dim)))
+                p_list.append(pb)
+              c_parts.append(p_list)
+
+            # Chunked streaming IndexMap over c in 0..n_strips.
+            map_sc = Scope("loop", owner)
+            c_var = Var("rs_c", I)
+            lo_var = Var("rs_lo", I)
+            len_var = Var("rs_len", I)
+            c_base = Var("rs_base", I)
+            map_body: list[Stmt] = [
+              Assign(lo_var, imin(imul(c_var, chunk_sz), n_dim)),
+              Assign(len_var, imin(chunk_sz, isub(n_dim, lo_var))),
+              Assign(c_base, imul(c_var, d_dim)),
+            ]
+
+            # Initialize thread-private column partial buffers for this strip.
+            j_init = Var("rs_ji", I)
+            j_init_sc = Scope("loop", map_sc)
+            init_stores: list[Stmt] = []
+            for (_, _, _, _, _, ids), p_list in zip(col_maps, c_parts, strict=True):
+              for id_e, pb in zip(ids, p_list, strict=True):
+                init_stores.append(Store(pb, iadd(c_base, j_init), id_e))
+            map_body.append(ForRange(j_init, ZERO, d_dim, ONE, init_stores, j_init_sc, simd=True))
+
+            # Initialize thread-private scalar accumulators.
+            r_accs: list[list[Var]] = []
+            for _, sr, ids in scalar_reds:
+              a_list: list[Var] = []
+              for f, id_e in zip(sr.folds, ids, strict=True):
+                av = Var(f"rs_ra_{f.result.name.rsplit('_', 1)[0]}", f.result.type.strong)
+                map_body.append(Assign(av, id_e))
+                a_list.append(av)
+              r_accs.append(a_list)
+
+            # Inner row loop over off_i in 0..len_var.
+            off_i = Var("rs_off", I)
+            row_sc = Scope("loop", map_sc)
+            i_var = Var("rs_i", I)
+            row_body: list[Stmt] = [Assign(i_var, iadd(lo_var, off_i))]
+
+            # 1. Producer row body -> v_p, plus any intermediate 1-D pure elementwise maps.
+            p_cl = Cloner({s.index[0].uid: i_var}, home=row_sc)
+            p_cl.scopes[id(s.scope)] = row_sc
+            row_body.extend(p_cl.block(prefix))
+            v_p = Var("rs_val", buf.type.elt)
+            row_body.append(Assign(v_p, p_cl.expr(value)))
+            row_repls: dict[int, Var] = {buf.uid: v_p}
+
+            for _, m_st, m_prefix, m_buf, m_val in mid_maps:
+              mf = walk_facts.fork()
+              for b_st in m_prefix:
+                mf.record_stmt(b_st)
+              tkey = mf.expr_key(m_st.index[0])
+              m_cl = _ReplaceBufAtIndex({m_st.index[0].uid: i_var}, row_repls, tkey, mf)
+              row_body.extend(m_cl.block(list(m_prefix)))
+              v_m = Var("rs_mid", m_buf.type.elt)
+              row_body.append(Assign(v_m, m_cl.expr(m_val)))
+              row_repls[m_buf.uid] = v_m
+
+            # 2. Scalar reduction updates in registers.
+            for (_, sr, _), a_list in zip(scalar_reds, r_accs, strict=True):
+              rf = walk_facts.fork()
+              for b_st in sr.body:
+                rf.record_stmt(b_st)
+              tkey = rf.expr_key(sr.index[0])
+              r_cl = _ReplaceBufAtIndex({sr.index[0].uid: i_var}, row_repls, tkey, rf)
+              row_body.extend(r_cl.block(list(sr.body)))
+              for f, av in zip(sr.folds, a_list, strict=True):
+                r_val = r_cl.expr(f.value)
+                c_stmts, combined = _emit_rs_fold_combine(f, av, r_val)
+                row_body.extend(c_stmts)
+                row_body.append(Assign(av, combined))
+
+            # 3. Column reduction updates (SIMD across j in 0..D while X[i, :] is hot in L1).
+            j_upd = Var("rs_j", I)
+            j_upd_sc = Scope("loop", row_sc)
+            col_upd_body: list[Stmt] = []
+            for (_, cm, c_before, c_red, _, _), p_list in zip(col_maps, c_parts, strict=True):
+              cf = walk_facts.fork()
+              for b_st in c_before:
+                cf.record_stmt(b_st)
+              for b_st in c_red.body:
+                cf.record_stmt(b_st)
+              tkey = cf.expr_key(c_red.index[0])
+              c_cl = _ReplaceBufAtIndex({c_red.index[0].uid: i_var, cm.index[0].uid: j_upd}, row_repls, tkey, cf)
+              col_upd_body.extend(c_cl.block(list(c_before)))
+              col_upd_body.extend(c_cl.block(list(c_red.body)))
+              for f, pb in zip(c_red.folds, p_list, strict=True):
+                c_val = c_cl.expr(f.value)
+                cur_v = Var("rs_cur", f.result.type.strong)
+                slot = iadd(c_base, j_upd)
+                col_upd_body.append(Assign(cur_v, Load(pb, slot)))
+                c_stmts, combined = _emit_rs_fold_combine(f, cur_v, c_val)
+                col_upd_body.extend(c_stmts)
+                col_upd_body.append(Store(pb, slot, combined))
+            row_body.append(ForRange(j_upd, ZERO, d_dim, ONE, col_upd_body, j_upd_sc, simd=True))
+
+            map_body.append(ForRange(off_i, ZERO, len_var, ONE, row_body, row_sc, simd=False))
+
+            # Flush thread-private scalar accumulators to part_R[c].
+            for a_list, p_list in zip(r_accs, r_parts, strict=True):
+              for av, pb in zip(a_list, p_list, strict=True):
+                map_body.append(Store(pb, c_var, av))
+            map_body.append(ReleaseScope(map_sc))
+            then_blk.append(IndexMap((n_strips,), (c_var,), map_body, map_sc, False, is_par, s.loc))
+
+            # Merge tiny scalar partials over 0..n_strips into original R result vars.
+            for (_, sr, _), p_list in zip(scalar_reds, r_parts, strict=True):
+              cm_v = Var("rs_mc", I)
+              m_sc = Scope("reduce", owner)
+              m_body: list[Stmt] = []
+              m_folds: list[ir.Fold] = []
+              for f, pb in zip(sr.folds, p_list, strict=True):
+                mv = Var("rs_mv", f.result.type.strong)
+                m_body.append(Assign(mv, Load(pb, cm_v)))
+                assert f.init is not None
+                m_folds.append(_clone_merge_fold(f, mv, f.result, f.init))
+              then_blk.append(IndexReduce((n_strips,), (cm_v,), m_body, m_folds, m_sc, owner, False, sr.loc))
+
+            # Merge tiny column partials over 0..n_strips + run each C_q's epilogue.
+            for (_, cm, c_before, c_red, c_after, _), p_list in zip(col_maps, c_parts, strict=True):
+              jm_v = Var("rs_mj", I)
+              cm_map_sc = Scope("map", owner)
+              cm_cl = Cloner({cm.index[0].uid: jm_v}, home=cm_map_sc)
+              cm_cl.scopes[id(cm.scope)] = cm_map_sc
+              cm_body: list[Stmt] = cm_cl.block(list(c_before))
+              cr_v = Var("rs_mc", I)
+              cr_sc = Scope("reduce", cm_map_sc)
+              cr_body: list[Stmt] = []
+              cr_folds: list[ir.Fold] = []
+              for f, pb in zip(c_red.folds, p_list, strict=True):
+                mv = Var("rs_mv", f.result.type.strong)
+                cr_body.append(Assign(mv, Load(pb, iadd(imul(cr_v, d_dim), jm_v))))
+                m_res = cm_cl.var(f.result)
+                assert f.init is not None
+                cr_folds.append(_clone_merge_fold(f, mv, m_res, cm_cl.expr(f.init)))
+              cm_body.append(IndexReduce((n_strips,), (cr_v,), cr_body, cr_folds, cr_sc, cm_map_sc, False, c_red.loc))
+              cm_body.extend(cm_cl.block(list(c_after)))
+              cm_body.append(ReleaseScope(cm_map_sc))
+              then_blk.append(IndexMap((d_dim,), (jm_v,), cm_body, cm_map_sc, False, False, cm.loc))
+
+            for pb in part_bufs:
+              then_blk.append(ir.Release(pb))
+
+            out.append(If(cmp("le", d_dim, Const(ROW_STREAM_MAX_D, I)), then_blk, else_blk))
+            for ps in post_stmts:
+              out.append(ps)
+              walk_facts.record_stmt(ps)
+            any_changed = True
+            i = last_idx + 1
+            continue
+
+    out.append(s)
+    walk_facts.record_stmt(s)
+    i += 1
+
+  return out, any_changed
+
+
 def interchange(fn: ir.Function, options, ctx=None) -> None:
   """PermuteReductions on CPU, and 2D Split-K parallelization of low-occupancy
   axis reductions on GPU targets."""
@@ -1208,6 +1813,13 @@ def interchange(fn: ir.Function, options, ctx=None) -> None:
     if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
       ctx.notify_block_changed()
     return
+  if options.fusion:
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    fn.body[:], rs_changed = _fuse_row_streaming_block(fn.body, fn.scope, binfo, facts, target)
+    if rs_changed and ctx is not None:
+      ctx.notify_block_changed()
+      before = tuple(id(s) for s in ir.walk_stmts(fn.body))
   fn.body[:] = interchange_block(fn.body, pure_defs(fn.body), fn.scope, tile_width_val=tw)
   if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
     ctx.notify_block_changed()
