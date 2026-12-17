@@ -170,24 +170,47 @@ def flatmap(el, count_fn, emit_fn, *xs):
   return RaggedArray(rebuild(out_arrays), offsets_arr)
 
 
+def _take_leading_ir(el, v, indices: ArrayVal):
+  """Gather elements along axis 0 of an elaborated array, ragged, masked, encoded, or record value."""
+  from ..arrow import MaskedArray
+  from ..encoded import EncodedArray
+
+  if isinstance(v, RaggedArray):
+    return ragged_take(el, v, indices)
+  if isinstance(v, ArrayVal):
+    return el.subscript(v, indices)
+  if isinstance(v, MaskedArray):
+    return MaskedArray(_take_leading_ir(el, v.data, indices), el.subscript(v.valid, indices))
+  if isinstance(v, EncodedArray):
+    valid = None if v.valid is None else el.subscript(v.valid, indices)
+    return EncodedArray(el.subscript(v.codes, indices), v.domain, valid, v.value_format, v.ordered, v.null_mode)
+  if rec := record_type(v):
+    return rec.build(_take_leading_ir(el, x, indices) for x in rec.values(v))
+  raise el.error(
+    UnsupportedError,
+    f"fancy/mask indexing on RaggedArray does not support payload {describe(v)}",
+  )
+
+
 def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
   """Gather segments ``[r[indices[0]], r[indices[1]], ...]`` into a new
-  :class:`RaggedArray` via a two-pass parallel :class:`IndexExpand`."""
-  if not isinstance(r.values, ArrayVal) or r.values.rank != 1:
-    raise el.error(
-      UnsupportedError,
-      f"fancy/mask indexing on RaggedArray currently requires 1-d flat values, got {describe(r.values)}",
-    )
+  :class:`RaggedArray` via a two-pass parallel :class:`IndexExpand`.
+
+  Supports flat 1-D values (single-pass direct value gather) as well as nested
+  :class:`RaggedArray`s of arbitrary depth, multi-dimensional arrays,
+  :class:`~parakeet.MaskedArray`s, :class:`~parakeet.EncodedArray`s, and frozen records."""
+  flat_1d = isinstance(r.values, ArrayVal) and r.values.rank == 1
   offsets = r.offsets
   if el.options.bounds_check:
     el.check(cmp("ge", offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
-  total_vals = r.values.shape[0]
+  total_vals = r.values.shape[0] if flat_1d else el.tmp(el._ragged_leading_len(r.values), "rtot")
   if indices.buf is None and indices.cost > 24:
     indices = el.as_concrete(indices)
   el.consume(indices)
   el.consume(offsets)
-  el.consume(r.values)
+  if flat_1d:
+    el.consume(r.values)
   n = el.tmp(indices.shape[0], "n")
 
   idx = Var("i", I)
@@ -211,15 +234,16 @@ def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
   el.nonneg.add(emit_k.uid)
   emit_scope = el.new_scope("rag_take_emit")
   emit_blk: list = []
-  elt = r.values.elt.strong
+  elt = r.values.elt.strong if flat_1d else Int64
   with el.in_block(emit_blk, emit_scope, loop=True, par=el.can_parallel((n,))):
     raw2 = el.tmp(cast(el.elem(indices, (idx,)), I), "raw")
     src2 = el.tmp(ops.select(cmp("lt", raw2, ZERO), iadd(raw2, n_seg), raw2), "src")
     base2 = el.tmp(cast(el.elem(offsets, (src2,)), I), "base")
-    val = el.tmp(cast(el.elem(r.values, (iadd(base2, emit_k),)), elt), "val")
+    pos2 = iadd(base2, emit_k)
+    val = el.tmp(cast(el.elem(r.values, (pos2,)), elt), "val") if flat_1d else el.tmp(pos2, "inner_idx")
 
   offsets_buf = Var("rt_off", BufType(Int64))
-  out_buf = Var("rt_val", BufType(elt))
+  out_buf = Var("rt_val" if flat_1d else "rt_idx", BufType(elt))
   total_var = Var("rt_tot", I)
   el.nonneg.add(total_var.uid)
   el.scope.owned.extend((offsets_buf, out_buf))
@@ -261,7 +285,10 @@ def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
     contig=True,
   )
   out_arr.inj = True
-  return RaggedArray(out_arr, offsets_arr)
+  if flat_1d:
+    return RaggedArray(out_arr, offsets_arr)
+  gathered = _take_leading_ir(el, r.values, out_arr)
+  return RaggedArray(gathered, offsets_arr)
 
 
 @libfunction("filter_pairs")

@@ -563,6 +563,11 @@ class MaskedArray:
 
     return MaskedArray(_slice_leading(self.data, start, stop), self.valid[start:stop])
 
+  def __parakeet_take_leading__(self, indices):
+    from .ragged import _take_leading
+
+    return MaskedArray(_take_leading(self.data, indices), self.valid[indices])
+
 
 @dataclass(frozen=True)
 class Table:
@@ -613,6 +618,9 @@ class Table:
     if not self.columns:
       return Table({}, self.nullable_columns, len(indices))
     return Table({k: v[indices] for k, v in self.columns.items()}, self.nullable_columns)
+
+  def __parakeet_take_leading__(self, indices):
+    return self.take(indices)
 
   def select(self, *names: str):
     nc = tuple(k for k in names if k in self.nullable_columns)

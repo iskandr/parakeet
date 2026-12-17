@@ -47,16 +47,33 @@ def _slice_leading(v: Any, start: int, stop: int):
 
 def _empty_like_leading(v: Any):
   if isinstance(v, RaggedArray):
-    return RaggedArray(_empty_like_leading(v.values), np.zeros(1, dtype=np.int64))
+    return RaggedArray(_empty_like_leading(v.values), np.zeros(1, dtype=np.int64), v.arrow_format)
   if isinstance(v, np.ndarray):
     return np.empty((0, *v.shape[1:]), dtype=v.dtype)
   if getattr(type(v), "__parakeet_device_array__", False):
     arr = v.numpy()
     return np.empty((0, *arr.shape[1:]), dtype=arr.dtype)
+  if hasattr(v, "__parakeet_slice_leading__"):
+    return v.__parakeet_slice_leading__(0, 0)
   if rec := record_type(v):
     return rec.build(_empty_like_leading(x) for x in rec.values(v))
   arr = np.asarray(v)
   return np.empty((0, *arr.shape[1:]), dtype=arr.dtype)
+
+
+def _take_leading(v: Any, indices: np.ndarray):
+  """Gather elements along axis 0 of a dense, ragged, masked, encoded, or record container."""
+  if isinstance(v, RaggedArray):
+    return _select_rows(v, indices)
+  if isinstance(v, np.ndarray):
+    return v[indices]
+  if getattr(type(v), "__parakeet_device_array__", False):
+    return v.numpy()[indices]
+  if hasattr(v, "__parakeet_take_leading__"):
+    return v.__parakeet_take_leading__(indices)
+  if rec := record_type(v):
+    return rec.build(_take_leading(x, indices) for x in rec.values(v))
+  return np.asarray(v)[indices]
 
 
 def _concat_leading(parts: list[Any], template: Any):
@@ -76,7 +93,7 @@ def _concat_leading(parts: list[Any], template: Any):
       if len(poff) > 1:
         off_chunks.append((poff[1:] - base) + total)
         total += int(poff[-1]) - base
-    return RaggedArray(new_values, np.concatenate(off_chunks, axis=0))
+    return RaggedArray(new_values, np.concatenate(off_chunks, axis=0), template.arrow_format)
   if rec := record_type(template):
     n_fields = len(rec.values(template))
     per_field = [[rec.values(p)[k] for p in parts] for k in range(n_fields)]
@@ -85,14 +102,32 @@ def _concat_leading(parts: list[Any], template: Any):
   return np.concatenate(arrays, axis=0)
 
 
-def _select_rows(ragged: RaggedArray, indices: list[int]) -> RaggedArray:
-  if not indices:
-    return RaggedArray(_empty_like_leading(ragged.values), np.zeros(1, dtype=np.int64))
-  parts = [ragged[i] for i in indices]
-  offsets = np.zeros(len(parts) + 1, dtype=np.int64)
-  for k, p in enumerate(parts):
-    offsets[k + 1] = offsets[k] + _leading_len(p)
-  return RaggedArray(_concat_leading(parts, ragged.values), offsets)
+def _select_rows(ragged: RaggedArray, indices: list[int] | np.ndarray) -> RaggedArray:
+  off = (
+    ragged.offsets.numpy()
+    if getattr(type(ragged.offsets), "__parakeet_device_array__", False)
+    else np.asarray(ragged.offsets)
+  )
+  n = len(off) - 1
+  idx_arr = np.asarray(indices, dtype=np.int64)
+  if len(idx_arr) == 0:
+    return RaggedArray(_empty_like_leading(ragged.values), np.zeros(1, dtype=np.int64), ragged.arrow_format)
+  norm = np.where(idx_arr < 0, idx_arr + n, idx_arr)
+  bad = (norm < 0) | (norm >= n)
+  if np.any(bad):
+    first_bad = int(idx_arr[int(np.nonzero(bad)[0][0])])
+    raise IndexError(f"RaggedArray index {first_bad} out of range for {n} segments")
+  starts = off[norm].astype(np.int64, copy=False)
+  stops = off[norm + 1].astype(np.int64, copy=False)
+  lens = stops - starts
+  new_off = np.zeros(len(norm) + 1, dtype=np.int64)
+  np.cumsum(lens, out=new_off[1:])
+  total = int(new_off[-1])
+  if total == 0:
+    return RaggedArray(_empty_like_leading(ragged.values), new_off, ragged.arrow_format)
+  seg_ids = np.repeat(np.arange(len(norm), dtype=np.int64), lens)
+  inner_idx = np.arange(total, dtype=np.int64) + (starts - new_off[:-1])[seg_ids]
+  return RaggedArray(_take_leading(ragged.values, inner_idx), new_off, ragged.arrow_format)
 
 
 @dataclass(frozen=True)

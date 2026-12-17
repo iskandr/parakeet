@@ -189,6 +189,9 @@ class EncodedArray:
   def __parakeet_slice_leading__(self, start: int, stop: int):
     return self[slice(start, stop)]
 
+  def __parakeet_take_leading__(self, indices):
+    return self[indices]
+
   def isna(self):
     if self.valid is not None:
       return np.logical_not(self.valid)
