@@ -3,7 +3,7 @@
 Usage::
 
     PARAKEET_COLAB_GPU=A100 runplz colab tools/colab_gallery_bench.py
-    PARAKEET_COLAB_GPU=L4   runplz colab tools/colab_gallery_bench.py
+    PARAKEET_COLAB_GPU=L4   runplz --detach --outputs-dir /tmp/parakeet-gallery colab tools/colab_gallery_bench.py
 """
 
 import os
@@ -13,12 +13,19 @@ import sys
 
 from runplz import App, Image
 
+try:
+  from runplz import Retries
+
+  _RETRY_KW: dict[str, object] = {"retries": Retries(2, delay=10)}
+except ImportError:
+  _RETRY_KW = {}
+
 GPU = os.environ.get("PARAKEET_COLAB_GPU", "L4")
 app = App("parakeet-gallery-bench")
 image = Image.from_registry("python:3.12")
 
 
-@app.function(image=image, gpu=GPU, timeout=20 * 60)
+@app.function(image=image, gpu=GPU, timeout=20 * 60, **_RETRY_KW)
 def run_bench():
   repo = pathlib.Path(__file__).resolve().parents[1]
   py = sys.executable

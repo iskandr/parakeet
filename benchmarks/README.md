@@ -35,14 +35,23 @@ modal run tools/modal_cuda_test.py
 
 ## Running on Google Colab via `runplz`
 
+All `tools/colab_*.py` runners are compatible with `runplz >= 5.0.0` (configuring `retries=Retries(2, delay=10)` for automatic recovery from transient Colab runtime disconnects while falling back cleanly on `runplz 4.x`). For new `runplz 5.0+` scripts, use `retries=Retries(...)` and `min_gpus=` instead of removed 4.x `retry_*` / `num_gpus=` kwargs.
+
 ```bash
 # NVIDIA A100 GPU benchmarks (select any subset with PARAKEET_BENCHMARKS)
 PARAKEET_BENCH_MODE=gpu PARAKEET_COLAB_GPU=A100 PARAKEET_BENCHMARKS=array,diverse,nanogpt \
   runplz --outputs-dir /tmp/parakeet-a100 colab tools/colab_full_bench.py
 
-# 24-core EPYC CPU benchmarks
+# 24-core EPYC CPU benchmarks (TPU host, CPU backends)
 PARAKEET_BENCH_MODE=cpu PARAKEET_COLAB_TPU=v5e1 PARAKEET_BENCHMARKS=array,diverse,nanogpt,bio,scientific,pandas,trees \
   runplz --outputs-dir /tmp/parakeet-cpu colab tools/colab_full_bench.py
+
+# Detached Colab execution on runplz >= 5.0.0 (prints receipt telemetry: walltime, peak RSS, VRAM)
+PARAKEET_BENCH_MODE=cpu PARAKEET_BENCHMARKS=bio,diverse \
+  runplz --detach --outputs-dir /tmp/parakeet-cpu-spot colab tools/colab_full_bench.py
+runplz status --outputs-dir /tmp/parakeet-cpu-spot
+runplz tail --outputs-dir /tmp/parakeet-cpu-spot -f
+runplz collect --outputs-dir /tmp/parakeet-cpu-spot
 ```
 
 ## Regenerating benchmark figures

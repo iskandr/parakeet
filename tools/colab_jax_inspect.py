@@ -3,6 +3,7 @@
 Usage::
 
     runplz --outputs-dir /tmp/parakeet-jax-inspect colab tools/colab_jax_inspect.py
+    runplz --detach --outputs-dir /tmp/parakeet-jax-inspect colab tools/colab_jax_inspect.py
 """
 
 from __future__ import annotations
@@ -13,6 +14,13 @@ import subprocess
 import sys
 
 from runplz import App, Image
+
+try:
+  from runplz import Retries
+
+  _RETRY_KW: dict[str, object] = {"retries": Retries(2, delay=10)}
+except ImportError:
+  _RETRY_KW = {}
 
 GPU = os.environ.get("PARAKEET_COLAB_GPU", "A100")
 app = App("parakeet-jax-inspect")
@@ -188,7 +196,7 @@ analyze_hlo("nanogpt_med", step_fn, (j_params, j_m, j_v, tok, tgt_g, cas, jnp.in
 """
 
 
-@app.function(image=image, gpu=GPU, timeout=15 * 60)
+@app.function(image=image, gpu=GPU, timeout=15 * 60, **_RETRY_KW)
 def inspect():
   repo = pathlib.Path(__file__).resolve().parents[1]
   py = sys.executable

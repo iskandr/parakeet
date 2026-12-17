@@ -7,6 +7,7 @@ It needs `runplz <https://github.com/pirl-unc/runplz>`_ and a Colab account::
     PARAKEET_COLAB_GPU=A100 runplz colab tools/colab_job.py
     PARAKEET_COLAB_STAGES=cuda_core,showcase runplz colab tools/colab_job.py   # only some stages
     PARAKEET_COLAB_TPU=v5e1 runplz colab tools/colab_job.py   # TPU host (CPU backends + probe)
+    runplz --detach --outputs-dir /tmp/parakeet-hw colab tools/colab_job.py   # detached (runplz >= 5.0)
 
 Logs and a ``summary.json`` land in ``out/``.
 """
@@ -14,6 +15,13 @@ Logs and a ``summary.json`` land in ``out/``.
 import os
 
 from runplz import App, ColabConfig, Image
+
+try:
+  from runplz import Retries
+
+  _RETRY_KW: dict[str, object] = {"retries": Retries(2, delay=10)}
+except ImportError:
+  _RETRY_KW = {}
 
 TPU = os.environ.get("PARAKEET_COLAB_TPU") or None
 GPU = None if TPU else os.environ.get("PARAKEET_COLAB_GPU", "T4")
@@ -68,7 +76,7 @@ except Exception as e:
 """
 
 
-@app.function(image=image, gpu=GPU, timeout=90 * 60)
+@app.function(image=image, gpu=GPU, timeout=90 * 60, **_RETRY_KW)
 def hardware_check(tpu: bool = False, stages: str = ""):
   import json
   import pathlib
