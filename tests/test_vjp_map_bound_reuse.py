@@ -53,14 +53,13 @@ def test_vjp_map_reuses_saved_tanh_output():
       assert np.allclose(dw2, ref_dw2, rtol=1e-4, atol=1e-4)
       assert np.allclose(db2, ref_db2, rtol=1e-4, atol=1e-4)
 
-  # Verify the generated C source computes tanh only once (primal), not again in backward.
+  # Verify the lowered IR computes tanh only once (primal), not again in backward.
+  # (Checking lowered IR rather than C text avoids false positives when outer-SIMD
+  # strip-mining emits a main vector strip and a scalar tail for the same primal loop.)
   with par.options(backend="c", tiling=False, verify=True):
     spec = mlp_loss_and_grad.specialize(x, w1, b1, w2, b2)
-    entry_idx = spec.source.find("parakeet_entry(")
-    body = spec.source[entry_idx:] if entry_idx >= 0 else spec.source
-    assert body.count("tanhf(") == 1, (
-      f"Expected backward to reuse saved tanh output, got {body.count('tanhf(')} tanhf calls"
-    )
+    tanh_count = spec.ir.count("tanh(")
+    assert tanh_count == 1, f"Expected backward to reuse saved tanh output, got {tanh_count} tanh ops in IR"
 
 
 def test_monoid_bwd_scalar_reduce_post_hoist_scope():
