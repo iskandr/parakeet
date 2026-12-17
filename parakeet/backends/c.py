@@ -1546,9 +1546,21 @@ class HostEmitter(CFamilyEmitter):
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
     head.append("  rt->blas = ia[7]; rt->gemm[0] = (void*)(intptr_t)ia[8]; rt->gemm[1] = (void*)(intptr_t)ia[9];")
+    # Hold single-threaded BLAS once across the entire multicore CPU call when the
+    # module uses CPU BLAS GEMM or single-thread BLAS worker loops, avoiding repeated
+    # OpenBLAS/MKL thread-pool toggling and OpenBLAS<->OpenMP pool contention.
+    entry_st_blas = self.device is None and any(
+      (isinstance(st, ir.ParLoop) and st.single_thread_blas)
+      or any(isinstance(ex, ir.RtCall) and ex.name == "gemm" for e in ir.stmt_exprs(st) for ex in ir.walk_expr(e))
+      for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
+      for st in ir.walk_stmts(blk)
+    )
     head.append(
       "  rt->dev_live = ia[10] & 1; rt->dev_out_ok = (ia[10] & 2) ? 1 : 0; rt->blas_ctrl = (void*)(intptr_t)ia[11];"
     )
+    if entry_st_blas:
+      head.append("  int parakeet_st_blas = (rt->nthreads > 1 && rt->parfor != NULL && rt->blas_ctrl != NULL);")
+      head.append("  if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt);")
     i_pos, f_pos = HEADER_SLOTS, 0
     ext: list[str] = []
     param_uids: set[int] = set()
@@ -1655,10 +1667,14 @@ class HostEmitter(CFamilyEmitter):
         self.release(v, tail, "  ")
     if self.device is not None:
       tail.append("  if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_submit(rt);")
+    if entry_st_blas:
+      tail.append("  if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);")
     tail.append("  return 0;")
     tail.append("parakeet_fail_0:")
     for v in owned_vars(fn.body, fn.scope):
       self.release(v, tail, "  ")
+    if entry_st_blas:
+      tail.append("  if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);")
     tail.append("  eo[0] = rt->err_id;")
     tail.append("  eo[1] = rt->err_args[0]; eo[2] = rt->err_args[1]; eo[3] = rt->err_args[2]; eo[4] = rt->err_args[3];")
     tail.append("  return 1;")
