@@ -607,7 +607,7 @@ def test_cpu_blas_tiled_monoid_lse_for_all_cce_variants():
       rep = parakeet.show_rewrite(fn, h, w, tgt)
       assert "monoid_lse" in rep.monoidal_plans
       spec = fn.specialize(h, w, tgt)
-      assert "@gemm(" in str(spec.ir)
+      assert "@gemm_acc(" in str(spec.ir) or "@gemm(" in str(spec.ir)
       # Matches NumPy float64 reference, including negative target indices
       ref = float(fn.fn(h, w, tgt_neg))
       got = float(fn(h, w, tgt_neg))

@@ -1819,6 +1819,98 @@ def _extract_dense_batched_blas(
   return None
 
 
+def _ld_is_valid_static(ld: Expr, min_cols: Expr, facts: IndexFacts) -> bool:
+  """Return True when ``ld`` is statically known to be a non-negative stride ``>= min_cols``."""
+  if facts.same_expr(ld, min_cols):
+    return True
+  if isinstance(ld, Const) and isinstance(ld.value, int) and ld.value > 0:
+    if isinstance(min_cols, Const) and isinstance(min_cols.value, int):
+      return ld.value >= min_cols.value
+  if isinstance(ld, Prim) and ld.op == "mul" and len(ld.args) == 2:
+    a, b = ld.args
+    if facts.same_expr(a, min_cols) and isinstance(b, Const) and isinstance(b.value, int) and b.value >= 1:
+      return True
+    if facts.same_expr(b, min_cols) and isinstance(a, Const) and isinstance(a.value, int) and a.value >= 1:
+      return True
+  return False
+
+
+def _attach_cpu_flash_dense_aux(
+  aux_exprs: dict[str, Expr],
+  q_st: TileStage,
+  k_st: TileStage,
+  v_st: TileStage,
+  b_vars: tuple[Var, ...],
+  elt: ScalarType,
+  facts: IndexFacts,
+  *,
+  cpu_blas: bool,
+) -> bool:
+  """Extract dense batched 2D matrix descriptors for CPU tiled ``flash_monoid`` lowering."""
+  qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
+  kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=True)
+  vb = _extract_dense_batched_blas(v_st, b_vars, facts, transpose_semantic=False)
+  if qb is None or kb is None or vb is None:
+    return False
+  q_buf, q_off, q_bs, q_ld, q_ta = qb
+  k_buf, k_off, k_bs, k_ld, k_tb = kb
+  v_buf, v_off, v_bs, v_ld, v_tb = vb
+  if q_buf.type.elt is not elt or k_buf.type.elt is not elt or v_buf.type.elt is not elt:
+    return False
+  aux_exprs["_cpu_tiled"] = Const(1, I)
+  if cpu_blas:
+    aux_exprs["_cpu_blas"] = Const(1, I)
+  aux_exprs["_q_buf"] = q_buf
+  aux_exprs["_q_off"] = q_off
+  aux_exprs["_q_ld"] = q_ld
+  aux_exprs["_q_ta"] = Const(q_ta, I)
+  aux_exprs["_k_buf"] = k_buf
+  aux_exprs["_k_off"] = k_off
+  aux_exprs["_k_ld"] = k_ld
+  aux_exprs["_k_tb"] = Const(k_tb, I)
+  aux_exprs["_v_buf"] = v_buf
+  aux_exprs["_v_off"] = v_off
+  aux_exprs["_v_ld"] = v_ld
+  aux_exprs["_v_tb"] = Const(v_tb, I)
+  for bi, (qs, ks, vs) in enumerate(zip(q_bs, k_bs, v_bs)):
+    aux_exprs[f"_q_bs_{bi}"] = qs
+    aux_exprs[f"_k_bs_{bi}"] = ks
+    aux_exprs[f"_v_bs_{bi}"] = vs
+  return True
+
+
+def _attach_cpu_lse_dense_aux(
+  aux_exprs: dict[str, Expr],
+  h_st: TileStage,
+  w_st: TileStage,
+  elt: ScalarType,
+  facts: IndexFacts,
+  *,
+  cpu_blas: bool,
+) -> bool:
+  """Extract dense 2D matrix descriptors for CPU tiled ``monoid_lse`` lowering."""
+  ha = _extract_dense_2d_blas(h_st, facts, transpose_semantic=False)
+  wb = _extract_dense_2d_blas(w_st, facts, transpose_semantic=True)
+  if ha is None or wb is None:
+    return False
+  a_buf, a_off, lda, ta = ha
+  b_buf, b_off, ldb, tb = wb
+  if a_buf.type.elt is not elt or b_buf.type.elt is not elt:
+    return False
+  aux_exprs["_cpu_tiled"] = Const(1, I)
+  if cpu_blas:
+    aux_exprs["_cpu_blas"] = Const(1, I)
+  aux_exprs["_a_buf"] = a_buf
+  aux_exprs["_a_off"] = a_off
+  aux_exprs["_lda"] = lda
+  aux_exprs["_ta"] = Const(ta, I)
+  aux_exprs["_b_buf"] = b_buf
+  aux_exprs["_b_off"] = b_off
+  aux_exprs["_ldb"] = ldb
+  aux_exprs["_tb"] = Const(tb, I)
+  return True
+
+
 def _build_flash_monoid_tile(
   sc: _ScoreContraction,
   o_buf: Var,
@@ -1995,36 +2087,10 @@ def _build_flash_monoid_tile(
   if (
     (cpu_blas or cpu_tiled)
     and elt.name in ("float32", "float64")
-    and sc.score_op == "dot"
-    and bias_st is None
+    and sc.score_op in ("dot", "sqdist")
     and xq_st is None
   ):
-    qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
-    kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=True)
-    vb = _extract_dense_batched_blas(v_st, b_vars, facts, transpose_semantic=False)
-    if qb is not None and kb is not None and vb is not None:
-      q_buf, q_off, q_bs, q_ld, q_ta = qb
-      k_buf, k_off, k_bs, k_ld, k_tb = kb
-      v_buf, v_off, v_bs, v_ld, v_tb = vb
-      aux_exprs["_cpu_tiled"] = Const(1, I)
-      if cpu_blas:
-        aux_exprs["_cpu_blas"] = Const(1, I)
-      aux_exprs["_q_buf"] = q_buf
-      aux_exprs["_q_off"] = q_off
-      aux_exprs["_q_ld"] = q_ld
-      aux_exprs["_q_ta"] = Const(q_ta, I)
-      aux_exprs["_k_buf"] = k_buf
-      aux_exprs["_k_off"] = k_off
-      aux_exprs["_k_ld"] = k_ld
-      aux_exprs["_k_tb"] = Const(k_tb, I)
-      aux_exprs["_v_buf"] = v_buf
-      aux_exprs["_v_off"] = v_off
-      aux_exprs["_v_ld"] = v_ld
-      aux_exprs["_v_tb"] = Const(v_tb, I)
-      for bi, (qs, ks, vs) in enumerate(zip(q_bs, k_bs, v_bs)):
-        aux_exprs[f"_q_bs_{bi}"] = qs
-        aux_exprs[f"_k_bs_{bi}"] = ks
-        aux_exprs[f"_v_bs_{bi}"] = vs
+    _attach_cpu_flash_dense_aux(aux_exprs, q_st, k_st, v_st, b_vars, elt, facts, cpu_blas=cpu_blas)
 
   plan = MonoidalTilePlan(
     kind="flash_monoid",
@@ -2892,29 +2958,15 @@ def _build_monoid_lse_tile(
       aux_exprs["ipa_gamma"] = cast(sc.ipa_gamma, elt)
       aux_exprs["ipa_c_dim"] = sc.ipa_c_dim
     if (
-      cpu_blas
+      (cpu_blas or cpu_tiled)
       and elt.name in ("float32", "float64")
-      and sc.score_op == "dot"
+      and sc.score_op in ("dot", "sqdist")
       and not sc.batch_shape
-      and bias_st is None
       and mask_cond is None
       and sc.mask_buf is None
       and xq_st is None
     ):
-      ha = _extract_dense_2d_blas(h_st, facts, transpose_semantic=False)
-      wb = _extract_dense_2d_blas(w_st, facts, transpose_semantic=True)
-      if ha is not None and wb is not None:
-        a_buf, a_off, lda, ta = ha
-        b_buf, b_off, ldb, tb = wb
-        aux_exprs["_cpu_blas"] = Const(1, I)
-        aux_exprs["_a_buf"] = a_buf
-        aux_exprs["_a_off"] = a_off
-        aux_exprs["_lda"] = lda
-        aux_exprs["_ta"] = Const(ta, I)
-        aux_exprs["_b_buf"] = b_buf
-        aux_exprs["_b_off"] = b_off
-        aux_exprs["_ldb"] = ldb
-        aux_exprs["_tb"] = Const(tb, I)
+      _attach_cpu_lse_dense_aux(aux_exprs, h_st, w_st, elt, facts, cpu_blas=cpu_blas)
     gpu_plan = MonoidalTilePlan(
       kind="monoid_lse",
       elt=elt,
@@ -3670,6 +3722,10 @@ def _build_general_softmax_attn_tile(
   v_batch: tuple[Var, ...],
   m_buf: Var | None,
   l_buf: Var | None,
+  *,
+  facts: IndexFacts | None = None,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> IndexTile:
   """Build a portable CPU streaming + GPU SRAM-tiled 1-pass online ``(m, l, O)``
   ``IndexTile`` for arbitrary pairwise score producers & post-score transforms."""
@@ -3756,6 +3812,15 @@ def _build_general_softmax_attn_tile(
   if extracted is not None:
     sc_op, k_dim_g, sc_stages, sc_aux = extracted
     sc_stages["v"] = v_st
+    if (
+      (cpu_blas or cpu_tiled)
+      and facts is not None
+      and elt.name in ("float32", "float64")
+      and sc_op in ("dot", "sqdist")
+      and "q" in sc_stages
+      and "k" in sc_stages
+    ):
+      _attach_cpu_flash_dense_aux(sc_aux, sc_stages["q"], sc_stages["k"], v_st, b_vars, elt, facts, cpu_blas=cpu_blas)
     out_bufs: dict[str, Var] = {"o": o_buf}
     if m_buf is not None:
       out_bufs["m"] = m_buf
@@ -4251,6 +4316,9 @@ def _build_general_lse_cluster_tile(
   weight_expr: Expr | None,
   weight_row_idx: tuple[Var, ...] | None,
   weight_j_var: Var | None,
+  facts: IndexFacts | None = None,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> IndexTile:
   """Build ONE portable streaming ``IndexTile`` computing any subset of online LSE
   (optionally weighted), ``m``, ``l = sum(w * exp(S - m))``, target gather ``picked``,
@@ -4410,6 +4478,19 @@ def _build_general_lse_cluster_tile(
           out_bufs["row_sum"] = row_sum_buf
           if row_sum_scale is not None:
             lse_aux["row_sum_scale"] = cast(row_sum_scale, elt)
+        if (
+          (cpu_blas or cpu_tiled)
+          and facts is not None
+          and elt.name in ("float32", "float64")
+          and sc_op in ("dot", "sqdist")
+          and not gsc.batch_shape
+          and "h" in sc_stages
+          and "w" in sc_stages
+          and "weight" not in sc_stages
+          and picked_buf is None
+          and row_sum_buf is None
+        ):
+          _attach_cpu_lse_dense_aux(lse_aux, sc_stages["h"], sc_stages["w"], elt, facts, cpu_blas=cpu_blas)
         gpu_plan = MonoidalTilePlan(
           kind="monoid_lse",
           elt=elt,
@@ -4907,6 +4988,8 @@ def _try_fuse_general_chain(
   owner: Scope,
   *,
   fast_math: bool = False,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ) -> tuple[list[Stmt], set[int], int, IndexFacts] | None:
   """Tier 2 generalized monoidal tiling for non-dot/non-sqdist score producers,
   arbitrary pointwise post-score transforms (softcap, bias, mask, sigmoid, L1,
@@ -5039,7 +5122,11 @@ def _try_fuse_general_chain(
                   dead.add(l_buf.uid)
                   l_keep = None
               emitted = _emit_clean_hoist(hoist_prod + h1 + hm + h2 + hl + h3, dead)
-              emitted.append(_build_general_softmax_attn_tile(gsc, o_buf, d_dim, v_stage, v_batch, m_keep, l_keep))
+              emitted.append(
+                _build_general_softmax_attn_tile(
+                  gsc, o_buf, d_dim, v_stage, v_batch, m_keep, l_keep, facts=f3, cpu_blas=cpu_blas, cpu_tiled=cpu_tiled
+                )
+              )
               return emitted, dead, p3 + 1, f3
 
     # Also check 1-pass online_lse form: S -> (M, L[, P])=online_lse(S) [-> P=exp(S-M)/L] -> O=P@V
@@ -5091,7 +5178,20 @@ def _try_fuse_general_chain(
                     dead.add(ol_buf.uid)
                     l_keep = None
                 emitted = _emit_clean_hoist(hoist_prod + h1 + oh2_g + oh3_g, dead)
-                emitted.append(_build_general_softmax_attn_tile(gsc, o_buf, d_dim, v_stage, v_batch, m_keep, l_keep))
+                emitted.append(
+                  _build_general_softmax_attn_tile(
+                    gsc,
+                    o_buf,
+                    d_dim,
+                    v_stage,
+                    v_batch,
+                    m_keep,
+                    l_keep,
+                    facts=of3_g,
+                    cpu_blas=cpu_blas,
+                    cpu_tiled=cpu_tiled,
+                  )
+                )
                 return emitted, dead, op3_g + 1, of3_g
 
     # Also check training form with arbitrary fused score transform F(S):
@@ -5146,7 +5246,18 @@ def _try_fuse_general_chain(
                       )
                       emitted = _emit_clean_hoist(hoist_prod + h1 + ht2 + ht3 + ht4, dead)
                       emitted.append(
-                        _build_general_softmax_attn_tile(gsc_eff, o_buf, d_dim, v_stage, v_batch, m_buf_t, l_buf_t)
+                        _build_general_softmax_attn_tile(
+                          gsc_eff,
+                          o_buf,
+                          d_dim,
+                          v_stage,
+                          v_batch,
+                          m_buf_t,
+                          l_buf_t,
+                          facts=ft4,
+                          cpu_blas=cpu_blas,
+                          cpu_tiled=cpu_tiled,
+                        )
                       )
                       return emitted, dead, tp4 + 1, ft4
 
@@ -5262,6 +5373,9 @@ def _try_fuse_general_chain(
                 weight_expr=w_expr_c,
                 weight_row_idx=w_row_idx_c,
                 weight_j_var=w_j_var_c,
+                facts=fl,
+                cpu_blas=cpu_blas,
+                cpu_tiled=cpu_tiled,
               )
             )
             emitted.extend(post_after_tile)
@@ -5547,6 +5661,9 @@ def _try_fuse_general_chain(
           weight_expr=w_expr_c,
           weight_row_idx=w_row_idx_c,
           weight_j_var=w_j_var_c,
+          facts=fl,
+          cpu_blas=cpu_blas,
+          cpu_tiled=cpu_tiled,
         )
       )
       emitted.extend(post_after_tile)
@@ -6026,6 +6143,7 @@ def _fuse_block(
                       mode,
                       f_after_z,
                       cpu_blas=cpu_blas,
+                      cpu_tiled=not (target is not None and target.is_gpu),
                     )
                     out.append(tile)
                     gone.update(dead_uids)
@@ -6091,6 +6209,7 @@ def _fuse_block(
                               "picked_minus_m",
                               f_post,
                               cpu_blas=cpu_blas,
+                              cpu_tiled=not (target is not None and target.is_gpu),
                             )
                             out.append(tile)
                             gone.update(dead_uids)
@@ -6156,6 +6275,7 @@ def _fuse_block(
                                 "picked_minus_m",
                                 f_red,
                                 cpu_blas=cpu_blas,
+                                cpu_tiled=not (target is not None and target.is_gpu),
                               )
                               out.append(tile)
                               new_body = list(red.body)
@@ -6196,7 +6316,17 @@ def _fuse_block(
                 out_map = block[p2]
                 assert isinstance(out_map, IndexMap)
                 tile = _build_monoid_lse_tile(
-                  sc, out_buf, m_buf, s_buf, out_map.index, idx_prefix, idx_j, mode, f2, cpu_blas=cpu_blas
+                  sc,
+                  out_buf,
+                  m_buf,
+                  s_buf,
+                  out_map.index,
+                  idx_prefix,
+                  idx_j,
+                  mode,
+                  f2,
+                  cpu_blas=cpu_blas,
+                  cpu_tiled=not (target is not None and target.is_gpu),
                 )
                 out.append(tile)
                 gone.update(dead_uids)
@@ -6243,6 +6373,7 @@ def _fuse_block(
                         "picked_minus_lse",
                         f_after_s,
                         cpu_blas=cpu_blas,
+                        cpu_tiled=not (target is not None and target.is_gpu),
                       )
                       out.append(tile)
                       gone.update(dead_uids)
@@ -6252,7 +6383,16 @@ def _fuse_block(
                       continue
 
     # --- Tier 2: Generalized score-producer + streaming associative monoids ---
-    gen = _try_fuse_general_chain(block, k, walk_facts, binfo, owner, fast_math=fast_math)
+    gen = _try_fuse_general_chain(
+      block,
+      k,
+      walk_facts,
+      binfo,
+      owner,
+      fast_math=fast_math,
+      cpu_blas=cpu_blas,
+      cpu_tiled=not (target is not None and target.is_gpu),
+    )
     if gen is not None:
       emitted_g, dead_g, next_k, next_facts = gen
       out.extend(emitted_g)
@@ -8311,8 +8451,144 @@ def _match_pairwise_fold(rows: IndexMap, info: BufferInfo, *, only_uncarried: bo
   return refs, fold, row_defs, checks, outputs, program
 
 
+def _extract_pairwise_cpu_gemm_plan(
+  rows: IndexMap,
+  refs: IndexReduce,
+  row_defs: list[Assign],
+  checks: list[Stmt],
+  program: _ScoreProgram,
+  b_origins: tuple[Var, ...],
+  scores: Var,
+  facts: IndexFacts | None,
+  *,
+  cpu_blas: bool,
+  bm: int,
+  bn: int,
+) -> MonoidalTilePlan | None:
+  """Recognize a dense ``dot`` or ``sqdist`` pairwise contraction for CPU tiled GEMM lowering."""
+  if facts is None or len(refs.shape) != 1 or program.lift is not None:
+    return None
+  red_pos = [idx for idx, st in enumerate(program.body) if isinstance(st, IndexReduce)]
+  if len(red_pos) != 1:
+    return None
+  rp = red_pos[0]
+  pre_stmts = program.body[:rp]
+  score_red = program.body[rp]
+  post_stmts = program.body[rp + 1 :]
+  assert isinstance(score_red, IndexReduce)
+  if any(not isinstance(st, (Assign, ir.Comment)) for st in pre_stmts):
+    return None
+  if any(not isinstance(st, (Assign, ir.Comment)) for st in post_stmts):
+    return None
+  if any(isinstance(st, Assign) and not is_pure_expr(st.value) for st in post_stmts):
+    return None
+
+  batch_shape = rows.shape[:-1]
+  batch_idx = rows.index[:-1]
+  row = rows.index[-1]
+  col = refs.index[0]
+  s_index_uids = {v.uid for v in (*rows.index, col)}
+  base_assigns = [*row_defs, *(st for st in pre_stmts if isinstance(st, Assign))]
+  analyzed = _analyze_red_contraction(score_red, row, col, s_index_uids, base_assigns)
+  if analyzed is None:
+    return None
+  score_op, k_dim, q_st, k_st, red_res, _amap, _omap = analyzed
+  elt = score_red.folds[0].a.type.strong
+  if elt.name not in ("float32", "float64") or program.value.type.strong is not elt:
+    return None
+
+  local_f = facts.fork()
+  for chk in checks:
+    local_f.record_stmt(chk)
+  qb = _extract_dense_batched_blas(q_st, batch_idx, local_f, transpose_semantic=False)
+  kb = _extract_dense_batched_blas(k_st, batch_idx, local_f, transpose_semantic=True)
+  if qb is None or kb is None:
+    return None
+  q_buf, q_off, q_bs, q_ld, q_ta = qb
+  k_buf, k_off, k_bs, k_ld, k_tb = kb
+  if q_buf.type.elt is not elt or k_buf.type.elt is not elt:
+    return None
+  q_cols = rows.shape[-1] if q_ta else k_dim
+  k_cols = k_dim if k_tb else refs.shape[0]
+  if not _ld_is_valid_static(q_ld, q_cols, local_f) or not _ld_is_valid_static(k_ld, k_cols, local_f):
+    return None
+
+  stages: dict[str, TileStage] = {}
+  if post_stmts or program.value is not red_res:
+    raw_v = Var("pwsp_s", elt)
+    pi_v = Var("pwsp_i", I)
+    pj_v = Var("pwsp_j", I)
+    subst: dict[int, Expr] = {a.uid: b for a, b in zip(batch_idx, b_origins)}
+    subst[row.uid] = pi_v
+    subst[col.uid] = pj_v
+    subst[red_res.uid] = raw_v
+    p_cl = Cloner(subst)
+    post_used = {
+      nd.uid for st in post_stmts for ex in ir.stmt_exprs(st) for nd in ir.walk_expr(ex) if isinstance(nd, Var)
+    } | {nd.uid for nd in ir.walk_expr(program.value) if isinstance(nd, Var)}
+    needed_base = [st for st in base_assigns if st.var.uid in post_used]
+    for st in needed_base:
+      p_cl.var(st.var)
+    for st in post_stmts:
+      if isinstance(st, Assign):
+        p_cl.var(st.var)
+    post_body = [p_cl.stmt(st) for st in (*needed_base, *post_stmts)]
+    stages["score_post"] = TileStage(
+      Var("st_pw_score_post", BufType(elt)),
+      (ONE, rows.shape[-1], refs.shape[0]),
+      (raw_v, pi_v, pj_v),
+      post_body,
+      cast(p_cl.expr(program.value), elt),
+      Scope("stage"),
+    )
+
+  aux_exprs: dict[str, Expr] = {
+    "_cpu_tiled": Const(1, I),
+    "_bm": Const(bm, I),
+    "_bn": Const(bn, I),
+    "_scores_buf": scores,
+    "_q_buf": q_buf,
+    "_q_off": q_off,
+    "_q_ld": q_ld,
+    "_q_ta": Const(q_ta, I),
+    "_k_buf": k_buf,
+    "_k_off": k_off,
+    "_k_ld": k_ld,
+    "_k_tb": Const(k_tb, I),
+  }
+  if cpu_blas:
+    aux_exprs["_cpu_blas"] = Const(1, I)
+  for bi, (qs, ks) in enumerate(zip(q_bs, k_bs)):
+    aux_exprs[f"_q_bs_{bi}"] = qs
+    aux_exprs[f"_k_bs_{bi}"] = ks
+
+  return MonoidalTilePlan(
+    kind="pairwise_gemm",
+    elt=elt,
+    batch_shape=batch_shape,
+    batch_index=b_origins,
+    m_dim=rows.shape[-1],
+    n_dim=refs.shape[0],
+    k_dim=k_dim,
+    stages=stages,
+    score_op=score_op,
+    out_bufs={},
+    aux_exprs=aux_exprs,
+  )
+
+
 def _tile_pairwise_cpu(
-  rows: IndexMap, refs: IndexReduce, fold: ir.Fold, row_defs, checks, outputs, program: _ScoreProgram
+  rows: IndexMap,
+  refs: IndexReduce,
+  fold: ir.Fold,
+  row_defs,
+  checks,
+  outputs,
+  program: _ScoreProgram,
+  *,
+  facts: IndexFacts | None = None,
+  cpu_blas: bool = False,
+  cpu_tiled: bool = False,
 ):
   """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
   batch_shape = rows.shape[:-1]
@@ -8328,6 +8604,17 @@ def _tile_pairwise_cpu(
   scores = Var("score_tile", BufType(program.value.type.strong))
   states = [Var("row_summary", BufType(f.result.type.strong)) for f in fields]
   scope.owned.extend([scores, *states])
+
+  pw_plan = (
+    _extract_pairwise_cpu_gemm_plan(
+      rows, refs, row_defs, checks, program, b_origins, scores, facts, cpu_blas=cpu_blas, bm=32, bn=64
+    )
+    if cpu_tiled
+    else None
+  )
+  bm_rows = 32 if pw_plan is not None else ROWS
+  bn_cols = 64 if pw_plan is not None else COLUMNS
+
   body = list(checks)
   if len(refs.shape) == 1:
     total_refs: Expr = refs.shape[0]
@@ -8336,7 +8623,10 @@ def _tile_pairwise_cpu(
     body.append(Assign(total_refs, iprod(refs.shape)))
   if not seeded:
     body.append(Check(cmp("gt", total_refs, ZERO), fold.empty))
-  body += [ir.Alloc(scores, Const(ROWS * COLUMNS, I)), *(ir.Alloc(s, Const(ROWS, I)) for s in states)]
+  body += [
+    ir.Alloc(scores, Const(bm_rows * bn_cols, I), zero=False),
+    *(ir.Alloc(s, Const(bm_rows, I), zero=False) for s in states),
+  ]
 
   if seeded:
     r_init = Var("r_init", I)
@@ -8349,8 +8639,8 @@ def _tile_pairwise_cpu(
   tile = Var("ref_tile", I)
   offset, width = Var("ref_base", I), Var("ref_count", I)
   ref_body = [
-    Assign(offset, imul(tile, COLUMNS)),
-    Assign(width, imin(COLUMNS, ops.isub(total_refs, offset))),
+    Assign(offset, imul(tile, bn_cols)),
+    Assign(width, imin(bn_cols, ops.isub(total_refs, offset))),
   ]
   axes = (height, width)
   origin = tuple(Var("micro_base", I) for _ in axes)
@@ -8360,7 +8650,7 @@ def _tile_pairwise_cpu(
   ref_map_pt, ref_stmts_pt = _unravel_ref_exprs(iadd(offset, j), refs.shape, refs.index)
   cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_pt}, home=scope)
   point = [*ref_stmts_pt, *cl.block([*row_defs, *program.body])]
-  point.append(Store(scores, iadd(imul(r, COLUMNS), j), cl.expr(program.value)))
+  point.append(Store(scores, iadd(imul(r, bn_cols), j), cl.expr(program.value)))
   point_map = IndexMap(extent, index, point, Scope("loop"), parallel=False)
   ref_body.append(
     IndexTile(
@@ -8380,7 +8670,7 @@ def _tile_pairwise_cpu(
   ref_map_row, ref_stmts_row = _unravel_ref_exprs(iadd(offset, j), refs.shape, refs.index)
   row_cl = Cloner({**batch_map, row.uid: iadd(base, r), **ref_map_row})
   update = row_cl.block(row_defs)
-  lift, partial = program.tile_fold(fold, row_cl, Load(scores, iadd(imul(r, COLUMNS), j)))
+  lift, partial = program.tile_fold(fold, row_cl, Load(scores, iadd(imul(r, bn_cols), j)))
   partial.init = None
   partial.empty = None
   for cy in partial.carries:
@@ -8410,12 +8700,12 @@ def _tile_pairwise_cpu(
     update.append(If(cmp("eq", tile, ZERO), first, merge))
   ref_body.append(IndexMap((height,), (r,), update, Scope("loop"), parallel=False))
 
-  blocks = iadd(idiv(total_refs, COLUMNS), cast(cmp("ne", imod(total_refs, COLUMNS), ZERO), I))
+  blocks = iadd(idiv(total_refs, bn_cols), cast(cmp("ne", imod(total_refs, bn_cols), ZERO), I))
   body.append(IndexMap((blocks,), (tile,), ref_body, Scope("loop"), ordered=True, parallel=False))
   r = Var("r", I)
   out = Cloner({**batch_map, row.uid: iadd(base, r), **{f.result.uid: Load(buf, r) for f, buf in zip(fields, states)}})
   body.append(IndexMap((height,), (r,), out.block([*row_defs, *outputs]), Scope("loop"), parallel=False))
-  tile_shape = (*(ONE,) * len(batch_shape), Const(ROWS, I))
+  tile_shape = (*(ONE,) * len(batch_shape), Const(bm_rows, I))
   return IndexTile(
     rows.shape,
     tile_shape,
@@ -8426,6 +8716,7 @@ def _tile_pairwise_cpu(
     scope,
     parallel=rows.parallel,
     loc=rows.loc,
+    monoidal_tile=pw_plan,
   )
 
 
@@ -8555,16 +8846,21 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
   if not (options.tiling and options.fusion):
     return
   info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+  base_facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+  cpu_tiled = not options.target.is_gpu
+  cpu_blas = bool(options.blas and cpu_tiled)
   changed = False
 
-  def visit(block, owner):
+  def visit(block, owner, f):
     nonlocal changed
+    local_f = f.fork()
     out = []
     for s in block:
+      local_f.record_stmt(s)
       match = _match_pairwise_fold(s, info, only_uncarried=only_uncarried) if isinstance(s, IndexMap) else None
       if match is not None:
         if not options.target.is_gpu:
-          out.append(_tile_pairwise_cpu(s, *match))
+          out.append(_tile_pairwise_cpu(s, *match, facts=local_f, cpu_blas=cpu_blas, cpu_tiled=cpu_tiled))
           changed = True
           continue
         tiles = _tile_pairwise_gpu(s, *match, owner, options.target)
@@ -8573,11 +8869,11 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
           changed = True
           continue
       for child in ir.sub_blocks(s):
-        visit(child, getattr(s, "scope", owner))
+        visit(child, getattr(s, "scope", owner), local_f)
       out.append(s)
     block[:] = out
 
-  visit(fn.body, fn.scope)
+  visit(fn.body, fn.scope, base_facts)
   if changed and ctx is not None:
     ctx.notify_block_changed()
 

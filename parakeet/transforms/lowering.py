@@ -8,7 +8,7 @@ backends print.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, Bool, BufType, Float32, Int32, Int64, ScalarType
 from ..syntax import ir, ops
@@ -1634,15 +1634,345 @@ def _vendor_const_batch(dims: tuple[Expr, ...]) -> int | None:
   return prod
 
 
-def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
-  """Lower a CPU ``monoid_lse`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
-  chunked ``@gemm`` calls (``BM x BN`` scratch tile) paired with parallel SIMD online
-  log-sum-exp updates and O(1) target gather."""
+def _inline_stage_expr(
+  stage: ir.TileStage,
+  args: tuple[Expr, ...],
+  out_stmts: list,
+  batch_map: dict[int, Expr] | None = None,
+) -> Expr:
+  """Clone ``stage`` body + value substituting ``stage.index -> args`` and optional ``batch_map``."""
+  subst: dict[int, Expr] = {} if batch_map is None else dict(batch_map)
+  for iv, arg in zip(stage.index, args, strict=True):
+    subst[iv.uid] = arg
+  cl = Cloner(subst)
+  for v in defined(stage.body).values():
+    cl.var(v)
+  for st in stage.body:
+    out_stmts.append(cl.stmt(st))
+  return cl.expr(stage.value)
+
+
+def _stride_proven_valid(ld: Expr, cols: Expr) -> bool:
+  """True when leading dimension ``ld`` is statically known ``>= cols`` and non-negative."""
+  if ir.same(ld, cols):
+    return True
+  if isinstance(ld, Const) and isinstance(ld.value, int) and ld.value > 0:
+    if isinstance(cols, Const) and isinstance(cols.value, int):
+      return ld.value >= cols.value
+  if isinstance(ld, ir.Prim) and ld.op == "mul" and len(ld.args) == 2:
+    a, b = ld.args
+    if ir.same(a, cols) and isinstance(b, Const) and isinstance(b.value, int) and b.value >= 1:
+      return True
+    if ir.same(b, cols) and isinstance(a, Const) and isinstance(a.value, int) and a.value >= 1:
+      return True
+  return False
+
+
+def _cpu_stride_guard(mats: list[tuple[Expr, Expr, Expr]]) -> Expr | None:
+  """Return a runtime guard ensuring every ``(ld, rows, cols)`` satisfies BLAS/micro-GEMM
+  stride requirements, or ``None`` when all matrices are already statically proven valid."""
+  checks: list[Expr] = []
+  for ld, rows, cols in mats:
+    if _stride_proven_valid(ld, cols):
+      continue
+    ok = ops.lor(
+      cmp("le", cols, ZERO),
+      ops.lor(cmp("le", rows, ONE), ops.land(cmp("gt", ld, ZERO), cmp("ge", ld, cols))),
+    )
+    checks.append(ok)
+  if not checks:
+    return None
+  cond = checks[0]
+  for c in checks[1:]:
+    cond = ops.land(cond, c)
+  return cond
+
+
+def _cpu_mat_elem(buf: Expr, h_off: Expr, row: Expr, col: Expr, ld: Expr, trans: int) -> Expr:
+  """Load logical ``(row, col)`` element of a dense 2D matrix slice ``(buf, h_off, ld, trans)``.
+
+  ``trans == 0`` means row-major ``(rows, cols)`` (``h_off + row * ld + col``);
+  ``trans == 1`` means col-major ``(cols, rows)`` (``h_off + col * ld + row``).
+  """
+  if trans == 0:
+    idx = iadd(iadd(h_off, imul(row, ld)), col)
+  else:
+    idx = iadd(iadd(h_off, imul(col, ld)), row)
+  return Load(buf, idx)  # type: ignore[arg-type]
+
+
+def _emit_cpu_norm2_buf(
+  wl: Loops,
+  owner: Scope,
+  buf: Expr,
+  off: Expr,
+  b_strides: tuple[Expr, ...],
+  ld: Expr,
+  trans: int,
+  b_dims: tuple[Expr, ...],
+  b_total: Expr,
+  rows_dim: Expr,
+  k_dim: Expr,
+  elt: ScalarType,
+  tag: str,
+  loc,
+) -> Var:
+  """Precompute row squared norms ``||X[b, r, :]||^2`` into a contiguous ``b_total * rows_dim`` buffer."""
+  nbatch = len(b_dims)
+  total_rows = wl.tmp(imul(b_total, rows_dim) if nbatch else rows_dim, f"{tag}_n2_tot")
+  norm_buf = Var(f"{tag}_norm2", BufType(elt))
+  wl.emit(Alloc(norm_buf, total_rows, zero=False))
+  owner.owned.append(norm_buf)
+  zero_c = Const(0.0, elt)
+
+  def norm_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    idx = Var(f"{tag}_ni", I)
+    body: list = []
+    nl = inner.sub(body, inner.owner)
+    if nbatch == 0:
+      r_idx: Expr = idx
+      h_off: Expr = off
+    else:
+      b_flat = nl.tmp(idiv(idx, rows_dim), f"{tag}_nbf")
+      r_idx = nl.tmp(isub(idx, imul(b_flat, rows_dim)), f"{tag}_nr")
+      rem_e: Expr = b_flat
+      h_e: Expr = off
+      for bi in range(nbatch - 1, -1, -1):
+        if bi == 0:
+          bv = rem_e
+        else:
+          qv = nl.tmp(idiv(rem_e, b_dims[bi]), f"{tag}_nbq{bi}")
+          bv = nl.tmp(isub(rem_e, imul(qv, b_dims[bi])), f"{tag}_nbr{bi}")
+          rem_e = qv
+        bs = b_strides[bi]
+        if not (isinstance(bs, Const) and bs.value == 0):
+          h_e = iadd(h_e, imul(bv, bs))
+      h_off = nl.tmp(h_e, f"{tag}_nho")
+    acc = Var(f"{tag}_nacc", elt)
+    kk = Var(f"{tag}_nkk", I)
+    v_tmp = Var(f"{tag}_nv", elt)
+    body.append(Assign(acc, zero_c))
+    body.append(
+      ForRange(
+        kk,
+        ZERO,
+        k_dim,
+        ONE,
+        [
+          Assign(v_tmp, _cpu_mat_elem(buf, h_off, r_idx, kk, ld, trans)),
+          Assign(acc, ops.prim("add", (acc, ops.prim("mul", (v_tmp, v_tmp), elt)), elt)),
+        ],
+        Scope("loop"),
+        simd=True,
+        reduction=("add", [acc]),
+      )
+    )
+    body.append(Store(norm_buf, idx, acc))
+    inner.emit(ForRange(idx, start, stop, ONE, body, Scope("loop")))
+
+  wl.parallel(total_rows, norm_chunk, loc=loc)
+  return norm_buf
+
+
+def _emit_cpu_norm2_strip(
+  out_stmts: list,
+  norm_buf: Var,
+  buf: Expr,
+  h_off: Expr,
+  r0: Expr,
+  count: Expr,
+  ld: Expr,
+  trans: int,
+  k_dim: Expr,
+  elt: ScalarType,
+  tag: str,
+) -> None:
+  """Fill a small O(1) strip ``norm_buf[0..count]`` with row squared norms for ``r0 .. r0 + count``."""
+  zero_c = Const(0.0, elt)
+  ri = Var(f"{tag}_sr", I)
+  gr = Var(f"{tag}_sgr", I)
+  acc = Var(f"{tag}_sacc", elt)
+  kk = Var(f"{tag}_skk", I)
+  v_tmp = Var(f"{tag}_sv", elt)
+  out_stmts.append(
+    ForRange(
+      ri,
+      ZERO,
+      count,
+      ONE,
+      [
+        Assign(gr, iadd(r0, ri)),
+        Assign(acc, zero_c),
+        ForRange(
+          kk,
+          ZERO,
+          k_dim,
+          ONE,
+          [
+            Assign(v_tmp, _cpu_mat_elem(buf, h_off, gr, kk, ld, trans)),
+            Assign(acc, ops.prim("add", (acc, ops.prim("mul", (v_tmp, v_tmp), elt)), elt)),
+          ],
+          Scope("loop"),
+          simd=True,
+          reduction=("add", [acc]),
+        ),
+        Store(norm_buf, ri, acc),
+      ],
+      Scope("loop"),
+    )
+  )
+
+
+def _emit_cpu_sqdist_row_fixup(
+  out_stmts: list,
+  elt: ScalarType,
+  s_tile: Var,
+  row_off: Expr,
+  nj: Expr,
+  q2_val: Expr,
+  k_norm2: Var,
+  k_norm2_base: Expr,
+  bad_mask: Var,
+  q_buf: Expr,
+  q_h_v: Expr,
+  gi: Expr,
+  q_ld: Expr,
+  q_ta: int,
+  k_buf: Expr,
+  k_h_v: Expr,
+  j0: Expr,
+  k_ld: Expr,
+  k_tb: int,
+  k_dim: Expr,
+  tag: str,
+) -> None:
+  """Convert ``s_tile[row_off .. row_off + nj]`` in-place from ``Q[i] . K[j]`` into
+  ``||Q[i] - K[j]||^2`` using ``||Q[i]||^2 + ||K[j]||^2 - 2 (Q[i] . K[j])``, with a
+  branchless precision/finiteness guard that refines any near-cancelling or non-finite pair
+  directly via ``sum_k (Q[i, k] - K[j, k])^2``."""
+  zero_c = Const(0.0, elt)
+  two_c = Const(2.0, elt)
+  tol_c = Const(0.02 if elt.name == "float32" else 1e-5, elt)
+  q2_s = Var(f"{tag}_q2", elt)
+  bad_cnt = Var(f"{tag}_bcnt", I)
+  jj = Var(f"{tag}_sqj", I)
+  dot_v = Var(f"{tag}_dot", elt)
+  k2_v = Var(f"{tag}_k2", elt)
+  sum_n2 = Var(f"{tag}_sn2", elt)
+  d2_v = Var(f"{tag}_d2", elt)
+  is_bad = Var(f"{tag}_bad", Bool)
+
+  out_stmts.append(Assign(q2_s, q2_val))
+  out_stmts.append(Assign(bad_cnt, ZERO))
+  out_stmts.append(
+    ForRange(
+      jj,
+      ZERO,
+      nj,
+      ONE,
+      [
+        Assign(dot_v, Load(s_tile, iadd(row_off, jj))),
+        Assign(k2_v, Load(k_norm2, iadd(k_norm2_base, jj))),
+        Assign(sum_n2, ops.prim("add", (q2_s, k2_v), elt)),
+        Assign(d2_v, ops.prim("sub", (sum_n2, ops.prim("mul", (two_c, dot_v), elt)), elt)),
+        Assign(
+          is_bad,
+          ops.lnot(
+            ops.prim(
+              "or",
+              (
+                cmp("gt", d2_v, ops.prim("mul", (tol_c, sum_n2), elt)),
+                ops.prim("and", (cmp("eq", sum_n2, zero_c), cmp("eq", dot_v, zero_c)), Bool),
+              ),
+              Bool,
+            )
+          ),
+        ),
+        Store(bad_mask, jj, is_bad),
+        Assign(bad_cnt, iadd(bad_cnt, ops.cast(is_bad, I))),
+        Store(s_tile, iadd(row_off, jj), d2_v),
+      ],
+      Scope("loop"),
+      simd=True,
+      reduction=("add", [bad_cnt]),
+    )
+  )
+
+  jj_f = Var(f"{tag}_sqjf", I)
+  gj_f = Var(f"{tag}_sqgj", I)
+  kk_f = Var(f"{tag}_sqkk", I)
+  acc_f = Var(f"{tag}_sqacc", elt)
+  diff_f = Var(f"{tag}_sqdf", elt)
+  q_trans = q_ta
+  k_trans = 1 - k_tb
+  out_stmts.append(
+    If(
+      cmp("gt", bad_cnt, ZERO),
+      [
+        ForRange(
+          jj_f,
+          ZERO,
+          nj,
+          ONE,
+          [
+            If(
+              Load(bad_mask, jj_f),
+              [
+                Assign(gj_f, iadd(j0, jj_f)),
+                Assign(acc_f, zero_c),
+                ForRange(
+                  kk_f,
+                  ZERO,
+                  k_dim,
+                  ONE,
+                  [
+                    Assign(
+                      diff_f,
+                      ops.prim(
+                        "sub",
+                        (
+                          _cpu_mat_elem(q_buf, q_h_v, gi, kk_f, q_ld, q_trans),
+                          _cpu_mat_elem(k_buf, k_h_v, gj_f, kk_f, k_ld, k_trans),
+                        ),
+                        elt,
+                      ),
+                    ),
+                    Assign(acc_f, ops.prim("add", (acc_f, ops.prim("mul", (diff_f, diff_f), elt)), elt)),
+                  ],
+                  Scope("loop"),
+                  simd=True,
+                  reduction=("add", [acc_f]),
+                ),
+                Store(s_tile, iadd(row_off, jj_f), acc_f),
+              ],
+              [],
+            )
+          ],
+          Scope("loop"),
+        )
+      ],
+      [],
+    )
+  )
+
+
+def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
+  """Lower a CPU ``monoid_lse`` :class:`~parakeet.syntax.ir.IndexTile` into a single
+  outer ``ParLoop`` over row tiles running L2-resident ``@gemm_acc`` (or compiled
+  ``@micro_gemm_acc`` when ``blas=False``) for ``dot`` or exact-guarded ``sqdist``
+  contractions, arbitrary ``bias`` / ``score_post`` stages, online log-sum-exp, and
+  optional O(1) target gather."""
   plan = s.monoidal_tile
-  if plan is None or plan.kind != "monoid_lse" or "_cpu_blas" not in plan.aux_exprs:
+  if (
+    plan is None
+    or plan.kind != "monoid_lse"
+    or plan.score_op not in ("dot", "sqdist")
+    or ("_cpu_blas" not in plan.aux_exprs and "_cpu_tiled" not in plan.aux_exprs)
+  ):
     return False
   from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
 
+  want_blas = "_cpu_blas" in plan.aux_exprs
   decision = VendorLibRegistry.default().decide(
     "cpu",
     VendorCandidate(
@@ -1651,11 +1981,11 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
       m=_vendor_const_int(plan.m_dim),
       n=_vendor_const_int(plan.n_dim),
       k=_vendor_const_int(plan.k_dim),
-      in_parallel_region=False,
+      in_parallel_region=True,
     ),
   )
-  if not decision.use_vendor:
-    return False
+  use_blas = bool(want_blas and decision.use_vendor)
+  gemm_op = "gemm_acc" if use_blas else "micro_gemm_acc"
   aux = plan.aux_exprs
   elt = plan.elt
   dbl = Const(1 if elt.name == "float64" else 0, I)
@@ -1667,6 +1997,9 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
   b_off = aux["_b_off"]
   ldb = aux["_ldb"]
   tb = int(aux["_tb"].value)  # type: ignore[union-attr]
+  is_sqdist = plan.score_op == "sqdist"
+  bias_st = plan.stages.get("bias")
+  post_st = plan.stages.get("score_post")
 
   # Extract target-index prefix (statements before `lm_acc = -inf`)
   tgt_stmts: list = []
@@ -1689,9 +2022,17 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
   m_dim = lp.tmp(plan.m_dim, "cm")
   n_dim = lp.tmp(plan.n_dim, "cn")
   k_dim = lp.tmp(plan.k_dim, "ck")
-  bm_const = Const(1024 if elt.name == "float32" else 512, I)
-  bn_const = Const(2048, I)
+  stride_guard = _cpu_stride_guard(
+    [
+      (lda, k_dim if ta else m_dim, m_dim if ta else k_dim),
+      (ldb, n_dim if tb else k_dim, k_dim if tb else n_dim),
+    ]
+  )
+  bm_big = Const(128 if elt.name == "float32" else 64, I)
+  bn_const = Const(256, I)
   zero_c = Const(0.0, elt)
+  one_c = Const(1.0, elt)
+  neg_inf_c = Const(float("-inf"), elt)
   scale_e = None if plan.score_scale is None else ops.cast(plan.score_scale, elt)
 
   def _scaled(val: Expr) -> Expr:
@@ -1699,127 +2040,217 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
 
   work_blk: list = []
   wl = lp.sub(work_blk, owner)
+  bm_small = wl.tmp(imax(ONE, idiv(iadd(m_dim, Const(15, I)), Const(16, I))), "cbm_sm")
+  bm_const: Expr = wl.tmp(
+    ops.select(
+      cmp("le", m_dim, Const(256, I)),
+      bm_small,
+      ops.select(cmp("le", m_dim, Const(4096, I)), Const(64, I), bm_big),
+    ),
+    "cbm_blk",
+  )
   bm_v = wl.tmp(imin(bm_const, m_dim), "cbm")
   bn_v = wl.tmp(imin(bn_const, n_dim), "cbn")
   tile_sz = wl.tmp(imul(bm_v, bn_v), "ctile_n")
-  s_tile = Var("cs_tile", ir.BufType(elt))
-  m_loc = Var("cm_loc", ir.BufType(elt))
-  l_loc = Var("cl_loc", ir.BufType(elt))
-  wl.emit(Alloc(s_tile, tile_sz, zero=False))
-  wl.emit(Alloc(m_loc, bm_v, zero=False))
-  wl.emit(Alloc(l_loc, bm_v, zero=False))
-  owner.owned.extend((s_tile, m_loc, l_loc))
-  p_loc: Var | None = None
-  tgt_loc: Var | None = None
-  if tgt_var is not None:
-    p_loc = Var("cp_loc", ir.BufType(elt))
-    tgt_loc = Var("ctgt_loc", ir.BufType(I))
-    wl.emit(Alloc(p_loc, bm_v, zero=False))
-    wl.emit(Alloc(tgt_loc, bm_v, zero=False))
-    owner.owned.extend((p_loc, tgt_loc))
+  m_tiles = wl.tmp(idiv(isub(iadd(m_dim, bm_const), ONE), bm_const), "cmtiles")
 
-  i0 = Var("ci0", I)
-  i_blk: list = []
-  il = wl.sub(i_blk, owner)
-  mi = il.tmp(imin(bm_const, isub(m_dim, i0)), "cmi")
+  a_norm2: Var | None = None
+  b_norm2: Var | None = None
+  if is_sqdist:
+    a_norm2 = _emit_cpu_norm2_buf(wl, owner, a_buf, a_off, (), lda, ta, (), ONE, m_dim, k_dim, elt, "ca", s.loc)
+    b_norm2 = _emit_cpu_norm2_buf(wl, owner, b_buf, b_off, (), ldb, 1 - tb, (), ONE, n_dim, k_dim, elt, "cb", s.loc)
 
-  if tgt_var is not None and p_loc is not None and tgt_loc is not None:
-    orig_i = s.origin[-1]
+  def tile_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
+    s_tile = Var("cs_tile", BufType(elt))
+    m_loc = Var("cm_loc", BufType(elt))
+    l_loc = Var("cl_loc", BufType(elt))
+    inner.emit(Alloc(s_tile, tile_sz, zero=False))
+    inner.emit(Alloc(m_loc, bm_v, zero=False))
+    inner.emit(Alloc(l_loc, bm_v, zero=False))
+    inner.owner.owned.extend((s_tile, m_loc, l_loc))
+    bad_mask: Var | None = None
+    if is_sqdist:
+      bad_mask = Var("cbad_m", BufType(Bool))
+      inner.emit(Alloc(bad_mask, bn_v, zero=False))
+      inner.owner.owned.append(bad_mask)
+    p_loc: Var | None = None
+    tgt_loc: Var | None = None
+    if tgt_var is not None:
+      p_loc = Var("cp_loc", BufType(elt))
+      tgt_loc = Var("ctgt_loc", BufType(I))
+      inner.emit(Alloc(p_loc, bm_v, zero=False))
+      inner.emit(Alloc(tgt_loc, bm_v, zero=False))
+      inner.owner.owned.extend((p_loc, tgt_loc))
 
-    def init_tgt_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
-      ii = Var("cii", I)
-      gi = Var("cgi", I)
-      cl = Cloner({orig_i.uid: gi})
+    t_idx = Var("ctidx", I)
+    t_blk: list = []
+    tl = inner.sub(t_blk, inner.owner)
+    i0 = tl.tmp(imul(t_idx, bm_const), "ci0")
+    mi = tl.tmp(imin(bm_const, isub(m_dim, i0)), "cmi")
+    a_tile_off = tl.tmp(iadd(a_off, i0 if ta else imul(i0, lda)), "ca_off")
+
+    if tgt_var is not None and p_loc is not None and tgt_loc is not None:
+      orig_i = s.origin[-1]
+      ii_t = Var("cii", I)
+      gi_t = Var("cgi", I)
+      cl = Cloner({orig_i.uid: gi_t})
       for v in defined(tgt_stmts).values():
         cl.var(v)
-      row_body: list = [Assign(gi, iadd(i0, ii))]
-      row_body.extend(cl.stmt(st) for st in tgt_stmts)
-      row_body.append(Store(tgt_loc, ii, cl.expr(tgt_var)))
-      row_body.append(Store(p_loc, ii, zero_c))
-      inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+      t_init_body: list = [Assign(gi_t, iadd(i0, ii_t))]
+      t_init_body.extend(cl.stmt(st) for st in tgt_stmts)
+      t_init_body.append(Store(tgt_loc, ii_t, cl.expr(tgt_var)))
+      t_init_body.append(Store(p_loc, ii_t, zero_c))
+      tl.emit(ForRange(ii_t, ZERO, mi, ONE, t_init_body, Scope("loop")))
 
-    il.parallel(mi, init_tgt_chunk, loc=s.loc)
+    j0 = Var("cj0", I)
+    j_blk: list = []
+    jl = tl.sub(j_blk, inner.owner)
+    nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "cnj")
+    b_tile_off = jl.tmp(iadd(b_off, imul(j0, ldb) if tb else j0), "cb_off")
+    jl.tmp(
+      RtCall(
+        gemm_op,
+        (
+          dbl,
+          s_tile,
+          ZERO,
+          nj,
+          ZERO,
+          a_buf,
+          a_tile_off,
+          lda,
+          Const(ta, I),
+          b_buf,
+          b_tile_off,
+          ldb,
+          Const(tb, I),
+          mi,
+          nj,
+          k_dim,
+        ),
+        I,
+      ),
+      "cblas",
+    )
 
-  j0 = Var("cj0", I)
-  j_blk: list = []
-  jl = il.sub(j_blk, owner)
-  nj = jl.tmp(imin(bn_const, isub(n_dim, j0)), "cnj")
-  a_tile_off = jl.tmp(iadd(a_off, i0 if ta else imul(i0, lda)), "ca_off")
-  b_tile_off = jl.tmp(iadd(b_off, imul(j0, ldb) if tb else j0), "cb_off")
-  gemm_args = (
-    dbl,
-    s_tile,
-    ZERO,
-    a_buf,
-    a_tile_off,
-    lda,
-    Const(ta, I),
-    b_buf,
-    b_tile_off,
-    ldb,
-    Const(tb, I),
-    mi,
-    nj,
-    k_dim,
-  )
-  jl.tmp(RtCall("gemm", gemm_args, I), "cblas")
-
-  def reduce_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
     ii = Var("cri", I)
+    gi = Var("crgi", I)
     row_off = Var("crow_off", I)
     tmax = Var("ctmax", elt)
     tsum = Var("ctsum", elt)
     jj1 = Var("cjj1", I)
     jj2 = Var("cjj2", I)
-    row_body: list = [
-      Assign(row_off, imul(ii, nj)),
-      Assign(tmax, _scaled(Load(s_tile, row_off))),
-      ForRange(
-        jj1,
-        ONE,
+    s_val1 = Var("csv1", elt)
+    s_cur2 = Var("csc2", elt)
+    row_body: list = [Assign(gi, iadd(i0, ii)), Assign(row_off, imul(ii, nj))]
+    if is_sqdist:
+      assert a_norm2 is not None and b_norm2 is not None and bad_mask is not None
+      _emit_cpu_sqdist_row_fixup(
+        row_body,
+        elt,
+        s_tile,
+        row_off,
         nj,
-        ONE,
-        [Assign(tmax, ops.prim("max", (tmax, _scaled(Load(s_tile, iadd(row_off, jj1)))), elt))],
-        Scope("loop"),
-        simd=True,
-        reduction=("max", [tmax]),
-      ),
-      Assign(tsum, zero_c),
-      ForRange(
-        jj2,
-        ZERO,
-        nj,
-        ONE,
-        [
-          Assign(
-            tsum,
-            ops.prim(
-              "add",
-              (tsum, ops.prim("exp", (ops.prim("sub", (_scaled(Load(s_tile, iadd(row_off, jj2))), tmax), elt),), elt)),
-              elt,
+        Load(a_norm2, gi),
+        b_norm2,
+        j0,
+        bad_mask,
+        a_buf,
+        a_off,
+        gi,
+        lda,
+        ta,
+        b_buf,
+        b_off,
+        j0,
+        ldb,
+        tb,
+        k_dim,
+        "clse",
+      )
+    p1_blk: list = []
+    sv: Expr = _scaled(Load(s_tile, iadd(row_off, jj1)))
+    if bias_st is not None:
+      bv = _inline_stage_expr(bias_st, (gi, iadd(j0, jj1)), p1_blk)
+      sv = ops.prim("add", (sv, ops.cast(bv, elt)), elt)
+    if post_st is not None:
+      sv = _inline_stage_expr(post_st, (sv, gi, iadd(j0, jj1)), p1_blk)
+    p1_blk.append(Assign(s_val1, sv))
+    if scale_e is not None or bias_st is not None or post_st is not None:
+      p1_blk.append(Store(s_tile, iadd(row_off, jj1), s_val1))
+    p1_blk.append(Assign(tmax, ops.prim("max", (tmax, s_val1), elt)))
+    row_body.extend(
+      [
+        Assign(tmax, neg_inf_c),
+        ForRange(jj1, ZERO, nj, ONE, p1_blk, Scope("loop"), simd=True, reduction=("max", [tmax])),
+        Assign(tsum, zero_c),
+        ForRange(
+          jj2,
+          ZERO,
+          nj,
+          ONE,
+          [
+            Assign(s_cur2, Load(s_tile, iadd(row_off, jj2))),
+            Assign(
+              tsum,
+              ops.prim(
+                "add",
+                (
+                  tsum,
+                  ops.select(
+                    cmp("eq", s_cur2, neg_inf_c),
+                    zero_c,
+                    ops.prim("exp", (ops.prim("sub", (s_cur2, tmax), elt),), elt),
+                  ),
+                ),
+                elt,
+              ),
             ),
-          )
-        ],
-        Scope("loop"),
-        simd=True,
-        reduction=("add", [tsum]),
-      ),
-    ]
+          ],
+          Scope("loop"),
+          simd=True,
+          reduction=("add", [tsum]),
+        ),
+      ]
+    )
     m_old = Var("cm_old", elt)
     m_new = Var("cm_new", elt)
+    s_old_sc = Var("cs_osc", elt)
+    s_new_sc = Var("cs_nsc", elt)
     l_new = Var("cl_new", elt)
     then_b: list = [Store(m_loc, ii, tmax), Store(l_loc, ii, tsum)]
     else_b: list = [
       Assign(m_old, Load(m_loc, ii)),
       Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
       Assign(
+        s_old_sc,
+        ops.select(
+          cmp("eq", m_old, m_new),
+          one_c,
+          ops.select(
+            cmp("eq", m_new, neg_inf_c),
+            zero_c,
+            ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt),
+          ),
+        ),
+      ),
+      Assign(
+        s_new_sc,
+        ops.select(
+          cmp("eq", tmax, m_new),
+          one_c,
+          ops.select(
+            cmp("eq", m_new, neg_inf_c),
+            zero_c,
+            ops.prim("exp", (ops.prim("sub", (tmax, m_new), elt),), elt),
+          ),
+        ),
+      ),
+      Assign(
         l_new,
         ops.prim(
           "add",
-          (
-            ops.prim("mul", (Load(l_loc, ii), ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt)), elt),
-            ops.prim("mul", (tsum, ops.prim("exp", (ops.prim("sub", (tmax, m_new), elt),), elt)), elt),
-          ),
+          (ops.prim("mul", (Load(l_loc, ii), s_old_sc), elt), ops.prim("mul", (tsum, s_new_sc), elt)),
           elt,
         ),
       ),
@@ -1833,50 +2264,56 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
       row_body.append(
         If(
           ops.land(cmp("ge", tv, j0), cmp("lt", tv, iadd(j0, nj))),
-          [Store(p_loc, ii, _scaled(Load(s_tile, iadd(row_off, isub(tv, j0)))))],
+          [Store(p_loc, ii, Load(s_tile, iadd(row_off, isub(tv, j0))))],
           [],
         )
       )
-    inner.emit(ForRange(ii, start, stop, ONE, row_body, Scope("loop")))
+    jl.emit(ForRange(ii, ZERO, mi, ONE, row_body, Scope("loop")))
+    tl.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
 
-  jl.parallel(mi, reduce_chunk, loc=s.loc, heavy=True)
-  il.emit(ForRange(j0, ZERO, n_dim, bn_const, j_blk, Scope("loop")))
-
-  def finalize_chunk(inner: Loops, _ch, start: Expr, stop: Expr) -> None:
-    ii = Var("cfi", I)
-    gi = Var("cfgi", I)
+    fi = Var("cfi", I)
+    fgi = Var("cfgi", I)
     mv = Var("cfmv", elt)
     lv = Var("cflv", elt)
     lse = Var("cflse", elt)
     f_body: list = [
-      Assign(gi, iadd(i0, ii)),
-      Assign(mv, Load(m_loc, ii)),
-      Assign(lv, Load(l_loc, ii)),
+      Assign(fgi, iadd(i0, fi)),
+      Assign(mv, Load(m_loc, fi)),
+      Assign(lv, Load(l_loc, fi)),
       Assign(lse, ops.prim("add", (mv, ops.prim("log", (lv,), elt)), elt)),
     ]
     if "m" in plan.out_bufs:
-      f_body.append(Store(plan.out_bufs["m"], gi, mv))
+      f_body.append(Store(plan.out_bufs["m"], fgi, mv))
     if "l" in plan.out_bufs:
-      f_body.append(Store(plan.out_bufs["l"], gi, lv))
+      f_body.append(Store(plan.out_bufs["l"], fgi, lv))
     if "out" in plan.out_bufs and p_loc is not None:
-      f_body.append(Store(plan.out_bufs["out"], gi, ops.prim("sub", (Load(p_loc, ii), lse), elt)))
+      f_body.append(Store(plan.out_bufs["out"], fgi, ops.prim("sub", (Load(p_loc, fi), lse), elt)))
     elif "lse_sub_picked" in plan.out_bufs and p_loc is not None:
-      f_body.append(Store(plan.out_bufs["lse_sub_picked"], gi, ops.prim("sub", (lse, Load(p_loc, ii)), elt)))
+      f_body.append(Store(plan.out_bufs["lse_sub_picked"], fgi, ops.prim("sub", (lse, Load(p_loc, fi)), elt)))
     elif "picked_sub_m" in plan.out_bufs and p_loc is not None:
-      f_body.append(Store(plan.out_bufs["picked_sub_m"], gi, ops.prim("sub", (Load(p_loc, ii), mv), elt)))
+      f_body.append(Store(plan.out_bufs["picked_sub_m"], fgi, ops.prim("sub", (Load(p_loc, fi), mv), elt)))
     elif "lse" in plan.out_bufs:
-      f_body.append(Store(plan.out_bufs["lse"], gi, lse))
-    inner.emit(ForRange(ii, start, stop, ONE, f_body, Scope("loop"), simd=True))
+      f_body.append(Store(plan.out_bufs["lse"], fgi, lse))
+    tl.emit(ForRange(fi, ZERO, mi, ONE, f_body, Scope("loop"), simd=True))
+    inner.emit(ForRange(t_idx, start, stop, ONE, t_blk, Scope("loop")))
 
-  il.parallel(mi, finalize_chunk, loc=s.loc)
-  wl.emit(ForRange(i0, ZERO, m_dim, bm_const, i_blk, Scope("loop")))
-  wl.emit(ir.Release(s_tile))
-  wl.emit(ir.Release(m_loc))
-  wl.emit(ir.Release(l_loc))
-  if p_loc is not None and tgt_loc is not None:
-    wl.emit(ir.Release(p_loc))
-    wl.emit(ir.Release(tgt_loc))
-  lp.emit(If(ops.land(cmp("gt", m_dim, ZERO), cmp("gt", n_dim, ZERO)), work_blk, []))
+  cpu_plan = (
+    replace(plan, aux_exprs={k: v for k, v in plan.aux_exprs.items() if k != "target_index"})
+    if "target_index" in plan.aux_exprs
+    else plan
+  )
+  wl.parallel(m_tiles, tile_chunk, loc=s.loc, heavy=True, monoidal_tile=cpu_plan, single_thread_blas=use_blas)
+  if a_norm2 is not None:
+    wl.emit(ir.Release(a_norm2))
+  if b_norm2 is not None:
+    wl.emit(ir.Release(b_norm2))
+  nonempty = ops.land(cmp("gt", m_dim, ZERO), cmp("gt", n_dim, ZERO))
+  if stride_guard is None:
+    lp.emit(If(nonempty, work_blk, []))
+  else:
+    fb_blk: list = []
+    lower_tile(lp.sub(fb_blk, owner), replace(s, monoidal_tile=None), defs, owner)
+    lp.emit(If(stride_guard, [If(nonempty, work_blk, [])], fb_blk))
   return True
 
 
@@ -2080,15 +2517,17 @@ def _lower_cpu_blas_cce_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
   return True
 
 
-def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
+def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
   """Lower a CPU ``flash_monoid`` :class:`~parakeet.syntax.ir.IndexTile` into a single
   outer ``ParLoop`` over ``(*batch, query_tile)`` running single-threaded L2-resident
-  ``@gemm_acc`` tiles (``Q_tile @ K_tile.T`` and ``P_tile @ V_tile`` directly into ``O``)
-  with Law 5 affine tile-interval mask pruning and paired triangular load balancing."""
+  ``@gemm_acc`` / ``@micro_gemm_acc`` tiles (``dot`` or exact-guarded ``sqdist``, optional
+  ``bias`` / ``score_post``, Law 5 affine tile-interval mask pruning, and paired load balancing)."""
   plan = s.monoidal_tile
   if (
     plan is None
     or plan.kind != "flash_monoid"
+    or plan.score_op not in ("dot", "sqdist")
+    or "direct_weight" in plan.aux_exprs
     or ("_cpu_blas" not in plan.aux_exprs and "_cpu_tiled" not in plan.aux_exprs)
   ):
     return False
@@ -2131,6 +2570,9 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   q_bs = tuple(aux[f"_q_bs_{bi}"] for bi in range(nbatch))
   k_bs = tuple(aux[f"_k_bs_{bi}"] for bi in range(nbatch))
   v_bs = tuple(aux[f"_v_bs_{bi}"] for bi in range(nbatch))
+  is_sqdist = plan.score_op == "sqdist"
+  bias_st = plan.stages.get("bias")
+  post_st = plan.stages.get("score_post")
 
   m_dim = lp.tmp(plan.m_dim, "fm")
   n_dim = lp.tmp(plan.n_dim, "fn")
@@ -2138,6 +2580,13 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   assert plan.d_dim is not None
   d_dim = lp.tmp(plan.d_dim, "fd")
   b_dims = tuple(lp.tmp(d, f"fb{bi}") for bi, d in enumerate(plan.batch_shape))
+  stride_guard = _cpu_stride_guard(
+    [
+      (q_ld, k_dim if q_ta else m_dim, m_dim if q_ta else k_dim),
+      (k_ld, n_dim if k_tb else k_dim, k_dim if k_tb else n_dim),
+      (v_ld, d_dim if v_tb else n_dim, n_dim if v_tb else d_dim),
+    ]
+  )
   has_buf_mask = plan.mask_buf is not None and plan.mask_index is not None and plan.mask_index_vars is not None
   has_expr_mask = plan.mask_cond is not None and plan.mask_index_vars is not None
   is_masked = (has_buf_mask or has_expr_mask) and plan.mask_fill is not None
@@ -2156,12 +2605,19 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
 
   work_blk: list = []
   wl = lp.sub(work_blk, owner)
+  b_total: Expr = ONE
+  for bi, bd in enumerate(b_dims):
+    b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
   # Use 64x64 tiles for short masked sequences (N <= 512, e.g. T=64..256) so triangular
   # masks skip ~40% of tiles, and scale up to 128x256 for long sequences (N > 512, e.g. T=4096)
   # so OpenBLAS/Accelerate GEMMs run at full throughput while still skipping ~47% of tiles.
   if is_masked:
     bm_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bm_big), "fbm_blk")
     bn_const: Expr = wl.tmp(ops.select(cmp("le", n_dim, Const(512, I)), Const(64, I), bn_big), "fbn_blk")
+  elif elt.name == "float32":
+    total_q_rows = wl.tmp(imul(b_total, m_dim), "fqrows")
+    bm_const = wl.tmp(ops.select(cmp("le", total_q_rows, Const(4096, I)), Const(64, I), bm_big), "fbm_blk")
+    bn_const = bn_big
   else:
     bm_const = bm_big
     bn_const = bn_big
@@ -2169,10 +2625,17 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
   bn_v = wl.tmp(imin(bn_const, n_dim), "fbn")
   s_tile_sz = wl.tmp(imul(bm_v, bn_v), "fstile_n")
   m_tiles = wl.tmp(idiv(isub(iadd(m_dim, bm_const), ONE), bm_const), "fmtiles")
-  b_total: Expr = ONE
-  for bi, bd in enumerate(b_dims):
-    b_total = wl.tmp(imul(b_total, bd), f"fbtot{bi}")
   total_tiles = wl.tmp(imul(b_total, m_tiles), "fttiles")
+
+  q_norm2: Var | None = None
+  k_norm2: Var | None = None
+  if is_sqdist:
+    q_norm2 = _emit_cpu_norm2_buf(
+      wl, owner, q_buf, q_off, q_bs, q_ld, q_ta, b_dims, b_total, m_dim, k_dim, elt, "fq", s.loc
+    )
+    k_norm2 = _emit_cpu_norm2_buf(
+      wl, owner, k_buf, k_off, k_bs, k_ld, 1 - k_tb, b_dims, b_total, n_dim, k_dim, elt, "fk", s.loc
+    )
 
   # Under IEEE-754 (fast_math=False), skipping a masked-out P_tile @ V_tile drops
   # 0.0 * NaN / 0.0 * inf contributions if V has non-finite entries in that head.
@@ -2227,6 +2690,11 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     inner.emit(Alloc(m_loc, bm_v, zero=False))
     inner.emit(Alloc(l_loc, bm_v, zero=False))
     inner.owner.owned.extend((s_tile, m_loc, l_loc))
+    bad_mask: Var | None = None
+    if is_sqdist:
+      bad_mask = Var("fbad_m", BufType(Bool))
+      inner.emit(Alloc(bad_mask, bn_v, zero=False))
+      inner.owner.owned.append(bad_mask)
 
     t_idx = Var("ftidx", I)
     t_blk: list = []
@@ -2268,6 +2736,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     k_h_v = tl.tmp(k_h_off, "fk_hoff")
     v_h_v = tl.tmp(v_h_off, "fv_hoff")
     row_base_head = tl.tmp(imul(b_flat, m_dim), "fr_head")
+    k_row_base_head: Expr = ZERO if nbatch == 0 else tl.tmp(imul(b_flat, n_dim), "fkr_head")
     has_o_layout = "o_out_rs" in aux
     if has_o_layout:
       o_h_off_e: Expr = aux.get("o_out_off", ZERO)
@@ -2417,11 +2886,19 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     p_val = Var("fpv", elt)
     s_cur2 = Var("fsc2", elt)
 
-    def _masked_score(jj_v: Var) -> Expr:
+    b_stage_map = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+
+    def _emit_score_eval(jj_v: Var, target_v: Var, *, apply_mask: bool) -> list:
+      stmts: list = []
       sv = _scaled(Load(s_tile, iadd(row_off, jj_v)))
-      if is_masked and fill_e is not None and plan.mask_index_vars is not None:
+      if bias_st is not None:
+        bv = _inline_stage_expr(bias_st, (gi, iadd(j0, jj_v)), stmts, b_stage_map)
+        sv = ops.prim("add", (sv, ops.cast(bv, elt)), elt)
+      if post_st is not None:
+        sv = _inline_stage_expr(post_st, (sv, gi, iadd(j0, jj_v)), stmts, b_stage_map)
+      if apply_mask and is_masked and fill_e is not None and plan.mask_index_vars is not None:
         i_m, j_m = plan.mask_index_vars
-        m_sub = {a.uid: b for a, b in zip(plan.batch_index, b_vars)}
+        m_sub = dict(b_stage_map)
         m_sub[i_m.uid] = gi
         m_sub[j_m.uid] = iadd(j0, jj_v)
         if plan.mask_buf is not None and plan.mask_index is not None:
@@ -2430,18 +2907,17 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
           assert plan.mask_cond is not None
           cond_e = Cloner(m_sub).expr(plan.mask_cond)
         sv = ops.select(cond_e, sv, fill_e)
-      return sv
+      stmts.append(Assign(target_v, sv))
+      stmts.append(Store(s_tile, iadd(row_off, jj_v), target_v))
+      stmts.append(Assign(tmax, ops.prim("max", (tmax, target_v), elt)))
+      return stmts
 
     unmasked_pass1 = ForRange(
       jj1_u,
       ZERO,
       nj,
       ONE,
-      [
-        Assign(s_val1_u, _scaled(Load(s_tile, iadd(row_off, jj1_u)))),
-        Store(s_tile, iadd(row_off, jj1_u), s_val1_u),
-        Assign(tmax, ops.prim("max", (tmax, s_val1_u), elt)),
-      ],
+      _emit_score_eval(jj1_u, s_val1_u, apply_mask=False),
       Scope("loop"),
       simd=True,
       reduction=("max", [tmax]),
@@ -2451,11 +2927,7 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       ZERO,
       nj,
       ONE,
-      [
-        Assign(s_val1, _masked_score(jj1)),
-        Store(s_tile, iadd(row_off, jj1), s_val1),
-        Assign(tmax, ops.prim("max", (tmax, s_val1), elt)),
-      ],
+      _emit_score_eval(jj1, s_val1, apply_mask=True),
       Scope("loop"),
       simd=True,
       reduction=("max", [tmax]),
@@ -2470,105 +2942,138 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
       Assign(gi, iadd(i0, ii)),
       Assign(row_off, imul(ii, nj)),
       Assign(o_row, iadd(o_h_v, imul(gi, o_r_stride))),
-      Assign(tmax, neg_inf_c),
-      pass1_stmt,
-      If(
-        cmp("eq", has_seen, ZERO),
-        [Assign(m_new, tmax), Assign(alpha, zero_c)],
-        [
-          Assign(m_old, Load(m_loc, ii)),
-          Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
-          Assign(
-            alpha,
-            ops.select(
-              cmp("eq", m_old, m_new),
-              one_c,
-              ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt),
-            ),
-          ),
-        ],
-      ),
-      Assign(tsum, zero_c),
-      ForRange(
-        jj2,
-        ZERO,
-        nj,
-        ONE,
-        [
-          Assign(s_cur2, Load(s_tile, iadd(row_off, jj2))),
-          Assign(
-            p_val,
-            ops.select(
-              cmp("eq", s_cur2, neg_inf_c),
-              zero_c,
-              ops.prim("exp", (ops.prim("sub", (s_cur2, m_new), elt),), elt),
-            ),
-          ),
-          Store(s_tile, iadd(row_off, jj2), p_val),
-          Assign(tsum, ops.prim("add", (tsum, p_val), elt)),
-        ],
-        Scope("loop"),
-        simd=True,
-        reduction=("add", [tsum]),
-      ),
-      Store(m_loc, ii, m_new),
-      If(
-        cmp("eq", has_seen, ZERO),
-        [
-          Assign(l_new, tsum),
-          Assign(o_scale, zero_c),
-        ],
-        [
-          Assign(l_old, Load(l_loc, ii)),
-          Assign(l_new, ops.prim("add", (ops.prim("mul", (l_old, alpha), elt), tsum), elt)),
-          Assign(
-            o_scale,
-            ops.select(
-              cmp("eq", l_new, zero_c),
-              zero_c,
-              ops.prim("div", (ops.prim("mul", (l_old, alpha), elt), l_new), elt),
-            ),
-          ),
-        ],
-      ),
-      Store(l_loc, ii, l_new),
-      # Keep O running-normalized (P_tile /= l_new, O *= (l_old * alpha) / l_new) so
-      # convex averages of large finite V values (e.g. 2e38) never overflow intermediate sums.
-      Assign(
-        inv_l_new,
-        ops.select(cmp("eq", l_new, zero_c), zero_c, ops.prim("div", (one_c, l_new), elt)),
-      ),
-      If(
-        cmp("ne", inv_l_new, one_c),
-        [
-          ForRange(
-            jj3,
-            ZERO,
-            nj,
-            ONE,
-            [Store(s_tile, iadd(row_off, jj3), ops.prim("mul", (Load(s_tile, iadd(row_off, jj3)), inv_l_new), elt))],
-            Scope("loop"),
-            simd=True,
-          )
-        ],
-        [],
-      ),
-      If(
-        ops.land(cmp("ne", has_seen, ZERO), cmp("ne", o_scale, one_c)),
-        [
-          ForRange(
-            dd,
-            ZERO,
-            d_dim,
-            ONE,
-            [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), o_scale), elt))],
-            Scope("loop"),
-            simd=True,
-          )
-        ],
-        [],
-      ),
     ]
+    if is_sqdist:
+      assert q_norm2 is not None and k_norm2 is not None and bad_mask is not None
+      _emit_cpu_sqdist_row_fixup(
+        row_body,
+        elt,
+        s_tile,
+        row_off,
+        nj,
+        Load(q_norm2, iadd(row_base_head, gi)),
+        k_norm2,
+        iadd(k_row_base_head, j0),
+        bad_mask,
+        q_buf,
+        q_h_v,
+        gi,
+        q_ld,
+        q_ta,
+        k_buf,
+        k_h_v,
+        j0,
+        k_ld,
+        k_tb,
+        k_dim,
+        "ffl",
+      )
+    row_body.extend(
+      [
+        Assign(tmax, neg_inf_c),
+        pass1_stmt,
+      ]
+    )
+    row_body.extend(
+      [
+        If(
+          cmp("eq", has_seen, ZERO),
+          [Assign(m_new, tmax), Assign(alpha, zero_c)],
+          [
+            Assign(m_old, Load(m_loc, ii)),
+            Assign(m_new, ops.prim("max", (m_old, tmax), elt)),
+            Assign(
+              alpha,
+              ops.select(
+                cmp("eq", m_old, m_new),
+                one_c,
+                ops.prim("exp", (ops.prim("sub", (m_old, m_new), elt),), elt),
+              ),
+            ),
+          ],
+        ),
+        Assign(tsum, zero_c),
+        ForRange(
+          jj2,
+          ZERO,
+          nj,
+          ONE,
+          [
+            Assign(s_cur2, Load(s_tile, iadd(row_off, jj2))),
+            Assign(
+              p_val,
+              ops.select(
+                cmp("eq", s_cur2, neg_inf_c),
+                zero_c,
+                ops.prim("exp", (ops.prim("sub", (s_cur2, m_new), elt),), elt),
+              ),
+            ),
+            Store(s_tile, iadd(row_off, jj2), p_val),
+            Assign(tsum, ops.prim("add", (tsum, p_val), elt)),
+          ],
+          Scope("loop"),
+          simd=True,
+          reduction=("add", [tsum]),
+        ),
+        Store(m_loc, ii, m_new),
+        If(
+          cmp("eq", has_seen, ZERO),
+          [
+            Assign(l_new, tsum),
+            Assign(o_scale, zero_c),
+          ],
+          [
+            Assign(l_old, Load(l_loc, ii)),
+            Assign(l_new, ops.prim("add", (ops.prim("mul", (l_old, alpha), elt), tsum), elt)),
+            Assign(
+              o_scale,
+              ops.select(
+                cmp("eq", l_new, zero_c),
+                zero_c,
+                ops.prim("div", (ops.prim("mul", (l_old, alpha), elt), l_new), elt),
+              ),
+            ),
+          ],
+        ),
+        Store(l_loc, ii, l_new),
+        # Keep O running-normalized (P_tile /= l_new, O *= (l_old * alpha) / l_new) so
+        # convex averages of large finite V values (e.g. 2e38) never overflow intermediate sums.
+        Assign(
+          inv_l_new,
+          ops.select(cmp("eq", l_new, zero_c), zero_c, ops.prim("div", (one_c, l_new), elt)),
+        ),
+        If(
+          cmp("ne", inv_l_new, one_c),
+          [
+            ForRange(
+              jj3,
+              ZERO,
+              nj,
+              ONE,
+              [Store(s_tile, iadd(row_off, jj3), ops.prim("mul", (Load(s_tile, iadd(row_off, jj3)), inv_l_new), elt))],
+              Scope("loop"),
+              simd=True,
+            )
+          ],
+          [],
+        ),
+        If(
+          ops.land(cmp("ne", has_seen, ZERO), cmp("ne", o_scale, one_c)),
+          [
+            ForRange(
+              dd,
+              ZERO,
+              d_dim,
+              ONE,
+              [Store(o_buf, iadd(o_row, dd), ops.prim("mul", (Load(o_buf, iadd(o_row, dd)), o_scale), elt))],
+              Scope("loop"),
+              simd=True,
+            )
+          ],
+          [],
+        ),
+      ]
+    )
     dl.emit(ForRange(ii, ZERO, mi, ONE, row_body, Scope("loop")))
 
     # 3. Accumulate P_tile[mi, nj] @ V_tile[nj, D] directly into O[i0:i0+mi, 0:D]
@@ -2719,12 +3224,21 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, owner: Scope) -> bo
     inner.emit(ForRange(t_idx, start, stop, ONE, t_blk, Scope("loop")))
 
   wl.parallel(total_tiles, tile_chunk, loc=s.loc, heavy=True, monoidal_tile=plan, single_thread_blas=use_blas)
+  if q_norm2 is not None:
+    wl.emit(ir.Release(q_norm2))
+  if k_norm2 is not None:
+    wl.emit(ir.Release(k_norm2))
   if v_fin_buf is not None:
     wl.emit(ir.Release(v_fin_buf))
   cond: Expr = ops.land(cmp("gt", m_dim, ZERO), ops.land(cmp("gt", n_dim, ZERO), cmp("gt", d_dim, ZERO)))
   for bd in b_dims:
     cond = ops.land(cond, cmp("gt", bd, ZERO))
-  lp.emit(If(cond, work_blk, []))
+  if stride_guard is None:
+    lp.emit(If(cond, work_blk, []))
+  else:
+    fb_blk: list = []
+    lower_tile(lp.sub(fb_blk, owner), replace(s, monoidal_tile=None), defs, owner)
+    lp.emit(If(stride_guard, [If(cond, work_blk, [])], fb_blk))
   return True
 
 
@@ -3267,14 +3781,295 @@ def _lower_cpu_tiled_flash_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
   return True
 
 
+def _lower_cpu_tiled_pairwise_gemm(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
+  """Lower a CPU ``pairwise_gemm`` :class:`~parakeet.syntax.ir.IndexTile` using chunk-hoisted
+  O(1) scratch buffers and single-threaded ``@gemm_acc`` / ``@micro_gemm_acc`` tiles (with exact
+  ``sqdist`` refinement) feeding the tile's arbitrary associative row fold."""
+  plan = s.monoidal_tile
+  if plan is None or plan.kind != "pairwise_gemm" or "_cpu_tiled" not in plan.aux_exprs:
+    return False
+  from ..backends.vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+
+  aux = plan.aux_exprs
+  want_blas = "_cpu_blas" in aux
+  decision = VendorLibRegistry.default().decide(
+    "cpu",
+    VendorCandidate(
+      kind=VendorOpKind.BATCHED_GEMM if plan.batch_shape else VendorOpKind.GEMM,
+      dtype=plan.elt.name,
+      m=_vendor_const_int(plan.m_dim),
+      n=_vendor_const_int(plan.n_dim),
+      k=_vendor_const_int(plan.k_dim),
+      batch=_vendor_const_batch(plan.batch_shape),
+      in_parallel_region=_is_parallel(s),
+    ),
+  )
+  use_blas = bool(want_blas and decision.use_vendor)
+  gemm_op = "gemm_acc" if use_blas else "micro_gemm_acc"
+
+  elt = plan.elt
+  dbl = Const(1 if elt.name == "float64" else 0, I)
+  bm = int(aux["_bm"].value)  # type: ignore[union-attr]
+  bn = int(aux["_bn"].value)  # type: ignore[union-attr]
+  scores = aux["_scores_buf"]
+  q_buf = aux["_q_buf"]
+  q_off = aux["_q_off"]
+  q_ld = aux["_q_ld"]
+  q_ta = int(aux["_q_ta"].value)  # type: ignore[union-attr]
+  k_buf = aux["_k_buf"]
+  k_off = aux["_k_off"]
+  k_ld = aux["_k_ld"]
+  k_tb = int(aux["_k_tb"].value)  # type: ignore[union-attr]
+  nbatch = len(plan.batch_shape)
+  q_bs = tuple(aux[f"_q_bs_{bi}"] for bi in range(nbatch))
+  k_bs = tuple(aux[f"_k_bs_{bi}"] for bi in range(nbatch))
+  is_sqdist = plan.score_op == "sqdist"
+  post_st = plan.stages.get("score_post")
+  k_dim = lp.tmp(plan.k_dim, "pwk")
+
+  # Locate the ordered ref-tile IndexMap and its inner register-level IndexTile
+  ref_map_idx: int | None = None
+  for idx_st, st in enumerate(s.body):
+    if isinstance(st, ir.IndexMap) and st.ordered and not st.parallel and len(st.shape) == 1:
+      ref_map_idx = idx_st
+      break
+  if ref_map_idx is None:
+    return False
+  ref_map = s.body[ref_map_idx]
+  assert isinstance(ref_map, ir.IndexMap)
+  reg_idx: int | None = None
+  for ridx, rst in enumerate(ref_map.body):
+    if isinstance(rst, ir.IndexTile) and rst.level == "register":
+      reg_idx = ridx
+      break
+  if reg_idx is None or reg_idx < 2:
+    return False
+  off_st, wid_st = ref_map.body[0], ref_map.body[1]
+  if not (isinstance(off_st, Assign) and isinstance(wid_st, Assign)):
+    return False
+  ref_offset_v = off_st.var
+  ref_width_v = wid_st.var
+
+  # Hoist constant-size zero=False scratch allocs (scores, row_summary) to chunk level
+  owned_uids = {v.uid for v in s.scope.owned}
+  hoisted_allocs: list[Alloc] = []
+  hoisted_uids: set[int] = set()
+  for st in s.body:
+    if isinstance(st, Alloc) and st.var.uid in owned_uids and not st.zero and isinstance(st.count, Const):
+      hoisted_allocs.append(st)
+      hoisted_uids.add(st.var.uid)
+
+  shape = tuple(lp.tmp(d, "tn") for d in s.shape)
+  tile_sizes = tuple(None if b is None else lp.tmp(b, "tile") for b in s.tile_shape)
+  tiled_axes = [k for k, b in enumerate(tile_sizes) if b is not None]
+  if not tiled_axes:
+    return False
+  ntiles = tuple(
+    shape[k]
+    if (isinstance(tile_sizes[k], Const) and tile_sizes[k].value == 1)
+    else lp.tmp(idiv(isub(iadd(shape[k], tile_sizes[k]), 1), tile_sizes[k]), "ntiles")  # type: ignore[arg-type]
+    for k in tiled_axes
+  )
+
+  b_origins = s.origin[:-1]
+  base_v = s.origin[-1]
+  height_v = s.extent[-1]
+  b_stage_map = {a.uid: b for a, b in zip(plan.batch_index, b_origins)}
+
+  def emit_hoisted_setup(chunk_lp: Loops) -> tuple[Var | None, Var | None, Var | None, list[Var]]:
+    chunk_vars: list[Var] = []
+    for al in hoisted_allocs:
+      chunk_lp.emit(Alloc(al.var, al.count, zero=False))
+      chunk_lp.owner.owned.append(al.var)
+      chunk_vars.append(al.var)
+    q_n2: Var | None = None
+    k_n2: Var | None = None
+    b_msk: Var | None = None
+    if is_sqdist:
+      q_n2 = Var("pw_qn2", BufType(elt))
+      k_n2 = Var("pw_kn2", BufType(elt))
+      b_msk = Var("pw_bmsk", BufType(Bool))
+      chunk_lp.emit(Alloc(q_n2, Const(bm, I), zero=False))
+      chunk_lp.emit(Alloc(k_n2, Const(bn, I), zero=False))
+      chunk_lp.emit(Alloc(b_msk, Const(bn, I), zero=False))
+      chunk_lp.owner.owned.extend((q_n2, k_n2, b_msk))
+      chunk_vars.extend((q_n2, k_n2, b_msk))
+    return q_n2, k_n2, b_msk, chunk_vars
+
+  def emit_tile_body(
+    inner: Loops,
+    tile_indices: tuple[Expr, ...],
+    q_n2: Var | None,
+    k_n2: Var | None,
+    b_msk: Var | None,
+  ) -> None:
+    ti_iter = iter(tile_indices)
+    for o, e, dim, b in zip(s.origin, s.extent, shape, tile_sizes):
+      if b is None:
+        inner.emit(Assign(o, ZERO))
+        inner.emit(Assign(e, dim))
+      else:
+        t_idx = next(ti_iter)
+        if isinstance(b, Const) and b.value == 1:
+          inner.emit(Assign(o, t_idx))
+          inner.emit(Assign(e, ONE))
+        else:
+          orig = inner.tmp(imul(t_idx, b), "t0")
+          inner.emit(Assign(o, orig))
+          inner.emit(Assign(e, imin(b, isub(dim, orig))))
+
+    tile_scope = Scope("loop", inner.owner)
+    tile_scope.owned = [v for v in s.scope.owned if v.uid not in hoisted_uids]
+
+    q_h_e: Expr = q_off
+    k_h_e: Expr = k_off
+    for bv, qs, ks in zip(b_origins, q_bs, k_bs):
+      if not (isinstance(qs, Const) and qs.value == 0):
+        q_h_e = iadd(q_h_e, imul(bv, qs))
+      if not (isinstance(ks, Const) and ks.value == 0):
+        k_h_e = iadd(k_h_e, imul(bv, ks))
+    q_h_v = inner.tmp(q_h_e, "pwq_h")
+    k_h_v = inner.tmp(k_h_e, "pwk_h")
+    q_tile_off = inner.tmp(iadd(q_h_v, base_v if q_ta else imul(base_v, q_ld)), "pwq_toff")
+
+    # Emit statements before ref_map (checks, seeded init), skipping hoisted allocs
+    pre_stmts = [st for st in s.body[:ref_map_idx] if not (isinstance(st, Alloc) and st.var.uid in hoisted_uids)]
+    inner.block.extend(lower_block(pre_stmts, defs, tile_scope))
+
+    if is_sqdist:
+      assert q_n2 is not None
+      _emit_cpu_norm2_strip(inner.block, q_n2, q_buf, q_h_v, base_v, height_v, q_ld, q_ta, k_dim, elt, "pwq")
+
+    # Lower ordered ref_map replacing the inner register IndexTile with tiled GEMM + sqdist fixup
+    ref_blocks = inner.tmp(ref_map.shape[0], "pw_nblk")
+    ref_tile_v = ref_map.index[0]
+    ref_loop_blk: list = []
+    rl = inner.sub(ref_loop_blk, tile_scope)
+    rl.block.extend(lower_block(list(ref_map.body[:reg_idx]), defs, tile_scope))
+    k_tile_off = rl.tmp(iadd(k_h_v, imul(ref_offset_v, k_ld) if k_tb else ref_offset_v), "pwk_toff")
+    rl.tmp(
+      RtCall(
+        gemm_op,
+        (
+          dbl,
+          scores,
+          ZERO,
+          Const(bn, I),
+          ZERO,
+          q_buf,
+          q_tile_off,
+          q_ld,
+          Const(q_ta, I),
+          k_buf,
+          k_tile_off,
+          k_ld,
+          Const(k_tb, I),
+          height_v,
+          ref_width_v,
+          k_dim,
+        ),
+        I,
+      ),
+      "pwblas",
+    )
+    if is_sqdist:
+      assert q_n2 is not None and k_n2 is not None and b_msk is not None
+      _emit_cpu_norm2_strip(rl.block, k_n2, k_buf, k_h_v, ref_offset_v, ref_width_v, k_ld, 1 - k_tb, k_dim, elt, "pwk")
+      rf_r = Var("pwrf", I)
+      rf_body: list = []
+      _emit_cpu_sqdist_row_fixup(
+        rf_body,
+        elt,
+        scores,
+        imul(rf_r, Const(bn, I)),
+        ref_width_v,
+        Load(q_n2, rf_r),
+        k_n2,
+        ZERO,
+        b_msk,
+        q_buf,
+        q_h_v,
+        iadd(base_v, rf_r),
+        q_ld,
+        q_ta,
+        k_buf,
+        k_h_v,
+        ref_offset_v,
+        k_ld,
+        k_tb,
+        k_dim,
+        "pw",
+      )
+      rl.emit(ForRange(rf_r, ZERO, height_v, ONE, rf_body, Scope("loop")))
+    if post_st is not None:
+      sp_r = Var("pwsp_r", I)
+      sp_j = Var("pwsp_j", I)
+      sp_pos = iadd(imul(sp_r, Const(bn, I)), sp_j)
+      sp_j_blk: list = []
+      sp_val = _inline_stage_expr(
+        post_st, (Load(scores, sp_pos), iadd(base_v, sp_r), iadd(ref_offset_v, sp_j)), sp_j_blk, b_stage_map
+      )
+      sp_j_blk.append(Store(scores, sp_pos, sp_val))
+      rl.emit(
+        ForRange(
+          sp_r,
+          ZERO,
+          height_v,
+          ONE,
+          [ForRange(sp_j, ZERO, ref_width_v, ONE, sp_j_blk, Scope("loop"), simd=True)],
+          Scope("loop"),
+        )
+      )
+    rl.block.extend(lower_block(list(ref_map.body[reg_idx + 1 :]), defs, tile_scope))
+    inner.emit(ForRange(ref_tile_v, ZERO, ref_blocks, ONE, ref_loop_blk, Scope("loop")))
+
+    # Emit statements after ref_map (final output writes)
+    post_stmts = [st for st in s.body[ref_map_idx + 1 :] if not (isinstance(st, Alloc) and st.var.uid in hoisted_uids)]
+    inner.block.extend(lower_block(post_stmts, defs, tile_scope))
+    inner.emit(ir.ReleaseScope(tile_scope))
+
+  if not _is_parallel(s):
+    q_n2, k_n2, b_msk, chunk_vars = emit_hoisted_setup(lp)
+    t_vars = tuple(Var("t", I) for _ in tiled_axes)
+    inner_blk: list = []
+    emit_tile_body(lp.sub(inner_blk, owner), t_vars, q_n2, k_n2, b_msk)
+    lp.nest(ntiles, t_vars, inner_blk, Scope("loop"))
+    for v in chunk_vars:
+      lp.emit(ir.Release(v))
+    return True
+
+  total_tiles = lp.tmp(iprod(ntiles), "total_tiles")
+
+  def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
+    q_n2, k_n2, b_msk, _chunk_vars = emit_hoisted_setup(inner)
+    flat = Var("tile", I)
+    one_blk: list = []
+    one_lp = inner.sub(one_blk, inner.owner)
+    t_coords = (flat,) if len(ntiles) == 1 else one_lp.unravel(flat, ntiles)
+    emit_tile_body(one_lp, t_coords, q_n2, k_n2, b_msk)
+    inner.emit(ForRange(flat, start, stop, ONE, one_blk, Scope("loop")))
+
+  work_blk: list = []
+  lp.sub(work_blk, owner).parallel(
+    total_tiles,
+    chunk_body,
+    loc=s.loc,
+    heavy=True,
+    single_thread_blas=use_blas,
+  )
+  lp.emit(If(cmp("gt", total_tiles, 0), work_blk, []))
+  return True
+
+
 def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, target=None) -> None:
   """Lower an N-dimensional :class:`~parakeet.syntax.ir.IndexTile` at any level
   (``"cache"``, ``"shared"``, or ``"register"``)."""
   if (target is None or not target.is_gpu) and (
-    _lower_cpu_blas_monoid_lse(lp, s, owner)
+    _lower_cpu_blas_monoid_lse(lp, s, defs, owner)
     or _lower_cpu_blas_cce_bwd(lp, s, owner)
-    or _lower_cpu_blas_flash_monoid(lp, s, owner)
+    or _lower_cpu_blas_flash_monoid(lp, s, defs, owner)
     or _lower_cpu_tiled_flash_bwd(lp, s, owner)
+    or _lower_cpu_tiled_pairwise_gemm(lp, s, defs, owner)
   ):
     return
   if s.level == "register" and jam_register_tile(lp, s, defs, owner):
