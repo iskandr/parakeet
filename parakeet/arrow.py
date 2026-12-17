@@ -308,7 +308,11 @@ def unpack_validity_bitmap(bitmap_bytes: np.ndarray, length: int, offset: int = 
   bit_off = offset % 8
   nbytes = (bit_off + length + 7) // 8
   bits = np.unpackbits(bitmap_bytes[byte_off : byte_off + nbytes], bitorder="little")
-  return np.ascontiguousarray(bits[bit_off : bit_off + length], dtype=np.bool_)
+  sliced = bits[bit_off : bit_off + length]
+  # unpackbits produces contiguous 0/1 uint8 bytes, so viewing as bool is zero-copy when aligned.
+  if sliced.flags.c_contiguous:
+    return sliced.view(np.bool_)
+  return np.ascontiguousarray(sliced, dtype=np.bool_)
 
 
 # ---------------------------------------------------------------------------
@@ -773,7 +777,7 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
     nullable_cols: list[str] = []
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
       if cname in cols:
         raise ValueError(f"Arrow struct/table contains duplicate column name {cname!r}")
       cols[cname] = _empty_from_schema(csch)
@@ -784,6 +788,36 @@ def _empty_from_schema(sch: ArrowSchema) -> Any:
     f"Arrow format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
     f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
   )
+
+
+def _check_dictionary_bounds(codes: np.ndarray, valid: np.ndarray | None, domain_len: int) -> None:
+  if codes.size == 0:
+    return
+  cmin = int(codes.min())
+  cmax = int(codes.max())
+  if cmin >= 0 and cmax < domain_len:
+    return
+  if valid is None:
+    raise ValueError("Arrow dictionary index out of bounds")
+  if cmin < 0:
+    oob = codes < 0
+    oob &= valid
+    if bool(oob.any()):
+      raise ValueError("Arrow dictionary index out of bounds")
+  if cmax >= domain_len:
+    oob = codes >= domain_len
+    oob &= valid
+    if bool(oob.any()):
+      raise ValueError("Arrow dictionary index out of bounds")
+
+
+def _materialize_encoded_valid(col: EncodedArray) -> np.ndarray | None:
+  if col.valid is not None:
+    return col.valid
+  if col.null_mode == "negative":
+    valid = col.codes >= 0
+    return None if bool(valid.all()) else valid
+  return None
 
 
 def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
@@ -797,9 +831,7 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     if isinstance(domain, MaskedArray):
       raise NotImplementedError("nullable dictionary values require explicit decoding")
     codes, valid = (indices.data, indices.valid) if isinstance(indices, MaskedArray) else (indices, None)
-    live = codes if valid is None else codes[valid]
-    if live.size and (live.min() < 0 or live.max() >= len(domain)):
-      raise ValueError("Arrow dictionary index out of bounds")
+    _check_dictionary_bounds(codes, valid, len(domain))
     return EncodedArray(codes, domain, valid, value_format, bool(sch.flags & 1))
   length = int(arr.length)
   offset = int(arr.offset)
@@ -901,7 +933,7 @@ def _import_array_node(sch: ArrowSchema, arr: ArrowArray, owner: object) -> Any:
     for idx in range(int(sch.n_children)):
       csch = sch.children[idx].contents
       carr = arr.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name else f"col_{idx}"
+      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
       if cname in cols:
         raise ValueError(f"Arrow struct/table contains duplicate column name {cname!r}")
       col = _import_array_node(csch, carr, owner)
@@ -929,10 +961,11 @@ def _concat_encoded(cols):
   domains = [dictionary_keys(c) for c in cols]
   if any(c.value_format != first.value_format or c.ordered != first.ordered for c in cols):
     raise ValueError("incompatible dictionary column schemas")
+  valids = [_materialize_encoded_valid(c) for c in cols]
   valid = (
     None
-    if all(c.valid is None for c in cols)
-    else np.concatenate([np.ones(len(c), dtype=np.bool_) if c.valid is None else c.valid for c in cols])
+    if all(v is None for v in valids)
+    else np.concatenate([np.ones(len(c), dtype=np.bool_) if v is None else v for c, v in zip(cols, valids)])
   )
   if all(d == domains[0] for d in domains[1:]):
     return EncodedArray(np.concatenate([c.codes for c in cols]), first.domain, valid, first.value_format, first.ordered)
@@ -941,7 +974,7 @@ def _concat_encoded(cols):
   positions = {}
   values = []
   chunks = []
-  for col, domain in zip(cols, domains):
+  for col, domain, cvalid in zip(cols, domains, valids):
     remap = np.empty(len(domain), dtype=np.int64)
     for i, key in enumerate(domain):
       if key not in positions:
@@ -949,10 +982,10 @@ def _concat_encoded(cols):
         values.append(col.domain[i])
       remap[i] = positions[key]
     indices = np.zeros(len(col), dtype=np.int64)
-    if col.valid is None:
+    if cvalid is None:
       indices[:] = remap[col.codes]
     else:
-      indices[col.valid] = remap[col.codes[col.valid]]
+      indices[cvalid] = remap[col.codes[cvalid]]
     chunks.append(indices)
   combined = (
     RaggedArray.from_sequences(values, dtype=np.uint8)
@@ -1115,9 +1148,7 @@ def _validate_dictionary(col, *, check_bounds):
   elif col.value_format and col.value_format.encode("ascii") != DTYPE_TO_ARROW[domain.dtype]:
     raise ValueError("dictionary value format disagrees with the numeric dtype")
   if check_bounds:
-    live = codes if col.valid is None else codes[col.valid]
-    if live.size and (live.min() < 0 or live.max() >= len(domain)):
-      raise ValueError("Arrow dictionary index out of bounds")
+    _check_dictionary_bounds(codes, _materialize_encoded_valid(col), len(domain))
 
 
 def _dictionary_values(col):
@@ -1231,7 +1262,8 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
 
   if isinstance(obj, EncodedArray):
     _validate_dictionary(obj, check_bounds=True)
-    codes = obj.codes if obj.valid is None else MaskedArray(obj.codes, obj.valid)
+    valid = _materialize_encoded_valid(obj)
+    codes = obj.codes if valid is None else MaskedArray(obj.codes, valid)
     parent_s, parent_a = _build_export_pair(codes, name=name, nullable=nullable)
     child_s, child_a = _build_export_pair(_dictionary_values(obj))
     _dictionary_format(child_s, obj)

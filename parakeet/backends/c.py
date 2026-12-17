@@ -46,7 +46,7 @@ def _mul_factor_uids(expr: ir.Expr, defs: dict[int, ir.Expr], depth: int = 0) ->
 
 def _is_small_par_fallback_if(
   s: ir.If,
-  loop_info: dict[int, tuple[bool, bool]],
+  loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr],
 ) -> bool:
   """Return True if ``s`` is a compiler-generated runtime parallel-threshold
@@ -83,7 +83,7 @@ def _is_small_par_fallback_if(
 
 def _entry_has_cpu_loops(
   stmts: list[ir.Stmt],
-  loop_info: dict[int, tuple[bool, bool]],
+  loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr] | None = None,
 ) -> bool:
   """Return True if ``stmts`` contains a direct CPU loop in ``parakeet_entry`` (ignoring
@@ -142,7 +142,7 @@ class HostEmitter(CFamilyEmitter):
     self.bodies: dict[tuple, int] = {}  # structural IR key of an outlined loop body -> the kernel that owns it
     self.nesting = 0  # > 0 while printing the body of an outlined loop
     self._host_sync_suppressed = False
-    self.loop_info: dict[int, tuple[bool, bool]] = {}
+    self.loop_info: dict[int, tuple[bool, bool, ir.Expr | None]] = {}
     self.n_labels = 0
     self.label_used = False
     self.stack_bufs: dict[int, int] = {
@@ -253,7 +253,7 @@ class HostEmitter(CFamilyEmitter):
       if self._can_bitwise_simd_bool(lhs, rhs):
         args = [self.unpack(self.expr(a), a.type) for a in e.args]
         sym = "&" if e.op == "and" else "|"
-        return f"((bool)((int)({args[0]}) {sym} (int)({args[1]})))"
+        return f"((bool)((uint8_t)({args[0]}) {sym} (uint8_t)({args[1]})))"
     return super().prim(e)
 
   def for_range_body(self, s: ir.ForRange, out: list[str], indent: int) -> None:
@@ -290,10 +290,17 @@ class HostEmitter(CFamilyEmitter):
   def assign(self, s: ir.Assign, out: list[str], pad: str) -> None:
     v = s.value
     if isinstance(v, ir.RtCall) and v.name == "num_chunks":
-      heavy, on_device = self.loop_info.get(s.var.uid, (False, False))
+      heavy, on_device, work_expr = self.loop_info.get(s.var.uid, (False, False, None))
+      if heavy and work_expr is not None:
+        w = self.expr(work_expr)
+        cost_c = f"-((({w}) > INT64_C(0)) ? ({w}) : INT64_C(1))"
+      elif heavy:
+        cost_c = "INT64_C(0)"
+      else:
+        cost_c = "INT64_C(1)"
       out.append(
         f"{pad}{s.var.name} = parakeet_num_chunks(rt, {self.expr(v.args[0])}, "
-        f"{int(bool(v.args[1].value))}, {int(heavy)}, {int(on_device)});"
+        f"{int(bool(v.args[1].value))}, {cost_c}, {int(on_device)});"
       )
       return
     super().assign(s, out, pad)
@@ -525,11 +532,11 @@ class HostEmitter(CFamilyEmitter):
         if isinstance(t, ir.Comment):
           continue
         if isinstance(t, ir.Assign):
-          chunk_hint = (
-            self.loop_info.get(t.var.uid, (False, False))
-            if isinstance(t.value, ir.RtCall) and t.value.name == "num_chunks"
-            else None
-          )
+          if isinstance(t.value, ir.RtCall) and t.value.name == "num_chunks":
+            c_heavy, c_dev, c_work = self.loop_info.get(t.var.uid, (False, False, None))
+            chunk_hint = (c_heavy, c_dev, expr_key(c_work) if c_work is not None else None)
+          else:
+            chunk_hint = None
           items.append(("assign", var_key(t.var), expr_key(t.value), chunk_hint))
         elif isinstance(t, ir.Store):
           items.append(("store", var_key(t.buf), expr_key(t.index), expr_key(t.value), t.atomic))
@@ -1498,12 +1505,12 @@ class HostEmitter(CFamilyEmitter):
   def module(self) -> str:
     fn = self.fn
     self._analyze_device_temps()
-    # which nchunks variables belong to which loop (for heavy / device hints)
+    # which nchunks variables belong to which loop (for heavy / work / device hints)
     for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
       for s in ir.walk_stmts(blk):
         if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
           on_device = self.device is not None and self.device.eligible(s)
-          self.loop_info[s.nchunks.uid] = (s.heavy, on_device)
+          self.loop_info[s.nchunks.uid] = (s.heavy, on_device, s.work if s.heavy else None)
 
     for sub_idx, sub in enumerate(fn.subfunctions):
       self._emit_subfunction(sub_idx, sub)
