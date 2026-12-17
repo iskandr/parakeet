@@ -159,11 +159,19 @@ def match_rolling_row_wavefront(s: ir.ForRange, smem_uids: set[int]) -> _Wavefro
   if sto not in inner.body:
     return None
 
-  # Check prefix: only Assign, Check, Comment, and at most one Store(curr_buf, Const(0), left_val)
+  def _is_check_only_if(st: ir.Stmt) -> bool:
+    return (
+      isinstance(st, ir.If)
+      and not st.orelse
+      and bool(st.then)
+      and all(isinstance(t, ir.Check) or _is_check_only_if(t) for t in st.then)
+    )
+
+  # Check prefix: only Assign, Check, check-only If, Comment, and at most one Store(curr_buf, Const(0), left_val)
   prefix_stmts: list[ir.Stmt] = []
   left_val: ir.Expr | None = None
   for st in prefix_raw:
-    if isinstance(st, (ir.Assign, ir.Check, ir.Comment)):
+    if isinstance(st, (ir.Assign, ir.Check, ir.Comment)) or _is_check_only_if(st):
       prefix_stmts.append(st)
     elif (
       isinstance(st, ir.Store)
