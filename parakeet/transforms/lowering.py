@@ -1713,19 +1713,19 @@ def row_major_index(index: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
   return acc
 
 
-def emit_tile_stage(lp: Loops, st: ir.TileStage, defs: dict[int, Expr], owner: Scope) -> None:
+def emit_tile_stage(lp: Loops, st: ir.TileStage, defs: dict[int, Expr], owner: Scope, target=None) -> None:
   """Fill a tile-local staged buffer ``st.buf`` over ``st.shape``."""
   shape = tuple(lp.tmp(d, "sn") for d in st.shape)
   count = lp.tmp(iprod(shape), "scount")
   lp.emit(Alloc(st.buf, count))
   owner.owned.append(st.buf)
-  body = lower_block(list(st.body), defs, st.scope)
+  body = lower_block(list(st.body), defs, st.scope, target)
   body.append(Store(st.buf, row_major_index(st.index, shape), cast(st.value, st.buf.type.elt)))
   body.append(ir.ReleaseScope(st.scope))
   lp.nest(shape, st.index, body, st.scope)
 
 
-def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
+def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, target=None) -> bool:
   """Lower a compile-time ``level="register"`` N-D micro-tile whose body is
   ``before; IndexReduce; after`` by jamming all ``prod(tile_shape)`` copies of
   the inner reduction into one multi-fold ``IndexReduce`` (generalized N-D
@@ -1779,7 +1779,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
       subst[e.uid] = ONE
       subst[v.uid] = ZERO
     cl = Cloner(subst)
-    inner.block.extend(lower_block(cl.block(before + [red] + after), defs, owner))
+    inner.block.extend(lower_block(cl.block(before + [red] + after), defs, owner, target))
 
   def emit_jammed(inner: Loops, base_coords: tuple[Expr, ...], block_sizes: tuple[int, ...]) -> None:
     """Jam all ``prod(block_sizes)`` elements starting at ``base_coords`` into one IndexReduce."""
@@ -1801,7 +1801,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
       cl = Cloner(subst)
       for v in local_defs:
         cl.var(v)
-      inner.block.extend(lower_block([cl.stmt(t) for t in before], defs, owner))
+      inner.block.extend(lower_block([cl.stmt(t) for t in before], defs, owner, target))
       r_body.extend(cl.stmt(t) for t in red.body)
       r_folds.extend(cl.fold(f) for f in red.folds)
       r_scope.owned.extend(cl.scope(red.scope).owned)
@@ -1809,9 +1809,9 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
     c0 = Cloner({o.uid: bc for o, bc in zip(s.origin, base_coords)})
     r_extent = tuple(c0.expr(d) for d in red.shape)
     fused = ir.IndexReduce(r_extent, k_index, r_body, r_folds, r_scope, red.home, False, red.loc)
-    inner.block.extend(lower_block([fused], defs, owner))
+    inner.block.extend(lower_block([fused], defs, owner, target))
     for tail in tails:
-      inner.block.extend(lower_block(tail, defs, owner))
+      inner.block.extend(lower_block(tail, defs, owner, target))
 
   # Partition the N-D box ``shape`` into disjoint hyper-rectangles: each axis k
   # with factor f > 1 splits into [0, full_k) (step f, block size f) and
@@ -3516,7 +3516,7 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
     or _lower_cpu_tiled_flash_bwd(lp, s, owner)
   ):
     return
-  if s.level == "register" and jam_register_tile(lp, s, defs, owner):
+  if s.level == "register" and jam_register_tile(lp, s, defs, owner, target):
     return
 
   shape = tuple(lp.tmp(d, "tn") for d in s.shape)
@@ -3539,8 +3539,8 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
           inner.emit(Assign(o, orig))
           inner.emit(Assign(e, imin(b, isub(dim, orig))))
     for st in s.stages:
-      emit_tile_stage(inner, st, defs, tile_owner)
-    inner.block.extend(lower_block(list(s.body), defs, s.scope))
+      emit_tile_stage(inner, st, defs, tile_owner, target)
+    inner.block.extend(lower_block(list(s.body), defs, s.scope, target))
     for st in s.stages:
       inner.emit(ir.Release(st.buf))
     inner.emit(ir.ReleaseScope(s.scope))
