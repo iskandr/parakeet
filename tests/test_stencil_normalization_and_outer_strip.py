@@ -339,3 +339,43 @@ def test_outer_strip_runtime_alias_guard_and_varying_bounds():
   # Varying inner loop bounds must skip strip-mining and compute exact prefix sums.
   v = rng.random(40, dtype=np.float64)
   np.testing.assert_allclose(_triangular_varying_bounds(v), np.cumsum(v), rtol=1e-13, atol=1e-13)
+
+
+def test_shrinking_slice_in_while_and_if_convert_simultaneous_swap():
+  """Regression tests for loop-mutated slice lengths in while loops and simultaneous swaps
+  inside if-converted scalar branches."""
+
+  @par.jit
+  def _shrink_sum(x):
+    total = 0.0
+    while len(x) > 0:
+      total += x[0]
+      x = x[2:]
+    return total
+
+  @par.jit
+  def _swap_in_map(a, b, mask):
+    n = a.shape[0]
+    out = np.empty(n, dtype=np.float64)
+
+    def _row(i):
+      x = a[i]
+      y = b[i]
+      if mask[i] > 0.0:
+        x, y = y, x
+      else:
+        x = x + 1.0
+        y = y - 1.0
+      out[i] = x * 10.0 + y
+
+    par.parfor(_row, n)
+    return out
+
+  arr = np.arange(9.0)
+  np.testing.assert_allclose(_shrink_sum(arr), 20.0, rtol=1e-12, atol=1e-12)
+
+  a = np.array([1.0, 2.0, 3.0, 4.0])
+  b = np.array([10.0, 20.0, 30.0, 40.0])
+  mask = np.array([1.0, 0.0, 1.0, 0.0])
+  want = np.array([10.0 * 10.0 + 1.0, 3.0 * 10.0 + 19.0, 30.0 * 10.0 + 3.0, 5.0 * 10.0 + 39.0])
+  np.testing.assert_allclose(_swap_in_map(a, b, mask), want, rtol=1e-12, atol=1e-12)

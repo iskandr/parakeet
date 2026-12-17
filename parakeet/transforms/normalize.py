@@ -1998,7 +1998,7 @@ def _elide_invariant_loop_phis_block(
       resolved = _phi_const_or_var(s.value, s.var.type, known)
       for k in [k for k, v in known.items() if k == uid or (isinstance(v, Var) and v.uid == uid)]:
         del known[k]
-      if resolved is not None:
+      if resolved is not None and not (isinstance(resolved, Var) and resolved.uid == uid):
         known[uid] = resolved
       seen_before.add(uid)
       out.append(s)
@@ -2243,15 +2243,30 @@ def _if_convert_scalar_block(stmts: list[ir.Stmt], live_after: set[int]) -> tupl
           common = set(t_env) & set(e_env)
           only_one = (set(t_env) ^ set(e_env)) & tail_live
           if common and not only_one and len(common) <= 4:
-            # Emit Select for each variable defined on both branches (preserve then-branch order)
-            emitted: set[int] = set()
+            # Emit Select for each variable defined on both branches. When multiple variables
+            # are updated simultaneously (e.g. a swap `a, b = b, a`), evaluate all selects into
+            # fresh temps before writing back so earlier writes cannot clobber later reads.
+            ordered_uids: list[int] = []
+            seen_c: set[int] = set()
             for sub in st.then:
-              if isinstance(sub, Assign) and sub.var.uid in common and sub.var.uid not in emitted:
-                uid = sub.var.uid
-                emitted.add(uid)
+              if isinstance(sub, Assign) and sub.var.uid in common and sub.var.uid not in seen_c:
+                seen_c.add(sub.var.uid)
+                ordered_uids.append(sub.var.uid)
+            if len(ordered_uids) == 1:
+              uid = ordered_uids[0]
+              v, tv = t_env[uid]
+              _, ev = e_env[uid]
+              out.append(Assign(v, ir.Prim("select", (st.cond, tv, ev), v.type)))
+            else:
+              tmps: list[tuple[Var, Var]] = []
+              for uid in ordered_uids:
                 v, tv = t_env[uid]
                 _, ev = e_env[uid]
-                out.append(Assign(v, ir.Prim("select", (st.cond, tv, ev), v.type)))
+                tmp = Var(f"{v.name}_ic", v.type)
+                out.append(Assign(tmp, ir.Prim("select", (st.cond, tv, ev), v.type)))
+                tmps.append((v, tmp))
+              for v, tmp in tmps:
+                out.append(Assign(v, tmp))
             changed = True
             continue
     elif isinstance(st, ir.ForRange):
@@ -2845,11 +2860,17 @@ def _strip_unit_bmul_stmts(
   return changed
 
 
+def _expr_uses_uids_norm(e: Expr, uids: set[int]) -> bool:
+  return any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(e))
+
+
 def canonicalize_slice_lengths_and_broadcasts(
   block: list[ir.Stmt],
   facts: IndexFacts,
   nonneg_uids: set[int],
+  fn_def_counts: dict[int, int],
   ldefs: dict[int, Expr] | None = None,
+  mut_uids: set[int] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
   """Canonicalize non-negative slice length expressions (``max(N - min(k, N), 0)`` and
   ``max(max(N - a, 0) - min(b, N), 0)`` -> ``max(N - (a + b), 0)``), drop provably-true
@@ -2857,10 +2878,7 @@ def canonicalize_slice_lengths_and_broadcasts(
   broadcast multipliers ``idx * select(dim == 1, 0, 1) -> idx`` for ``0 <= idx < dim``."""
   changed = False
   cur_defs = {} if ldefs is None else dict(ldefs)
-  mut_counts: dict[int, int] = {}
-  for st in ir.walk_stmts(block):
-    for v in ir.stmt_defs(st):
-      mut_counts[v.uid] = mut_counts.get(v.uid, 0) + 1
+  mut = set() if mut_uids is None else set(mut_uids)
   local = facts.fork()
   out: list[ir.Stmt] = []
   for st in block:
@@ -2880,10 +2898,21 @@ def canonicalize_slice_lengths_and_broadcasts(
       ):
         st = Assign(st.var, st.value.args[1])
         changed = True
-      if mut_counts.get(st.var.uid, 0) == 1 and is_pure_expr(st.value):
-        cur_defs[st.var.uid] = st.value
-        local._mut_defs()[st.var.uid] = st.value
+      uid = st.var.uid
+      if (
+        fn_def_counts.get(uid, 0) == 1
+        and uid not in mut
+        and is_pure_expr(st.value)
+        and not _expr_uses_uids_norm(st.value, mut | {uid})
+      ):
+        cur_defs[uid] = st.value
+        local._mut_defs()[uid] = st.value
         local._clear_poly()
+      else:
+        # Invalidate any cached definitions depending on a mutated variable.
+        kill = {uid}
+        for k in [k for k, v in cur_defs.items() if k in kill or _expr_uses_uids_norm(v, kill)]:
+          del cur_defs[k]
     elif isinstance(st, Check) and _is_trivial_broadcast_check(st.cond, cur_defs):
       changed = True
       continue
@@ -2913,10 +2942,33 @@ def canonicalize_slice_lengths_and_broadcasts(
           u.value = nv
           changed = True
 
-    local.record_stmt(st)
-    for sb in ir.sub_blocks(st):
-      sb[:], sc = canonicalize_slice_lengths_and_broadcasts(sb, local, nonneg_uids, cur_defs)
-      changed |= sc
+    if not (isinstance(st, Assign) and (fn_def_counts.get(st.var.uid, 0) != 1 or st.var.uid in mut)):
+      local.record_stmt(st)
+    sub_blocks = ir.sub_blocks(st)
+    if sub_blocks:
+      st_defs = {v.uid for sb in sub_blocks for sub in ir.walk_stmts(sb) for v in ir.stmt_defs(sub)}
+      st_mut = {u for u in st_defs if fn_def_counts.get(u, 0) > 1}
+      if isinstance(st, ir.ForRange):
+        st_mut.add(st.var.uid)
+      if isinstance(st, (ir.ForRange, ir.While)):
+        sub_mut = mut | st_mut
+        sub_defs = {k: v for k, v in cur_defs.items() if k not in st_mut and not _expr_uses_uids_norm(v, st_mut)}
+        sub_facts = local.fork()
+        for k in [k for k, v in sub_facts.defs.items() if k in st_mut or _expr_uses_uids_norm(v, st_mut)]:
+          del sub_facts._mut_defs()[k]
+        sub_facts._clear_poly()
+      else:
+        sub_mut = mut
+        sub_defs = cur_defs
+        sub_facts = local
+      for sb in sub_blocks:
+        sb[:], sc = canonicalize_slice_lengths_and_broadcasts(
+          sb, sub_facts, nonneg_uids, fn_def_counts, sub_defs, sub_mut
+        )
+        changed |= sc
+      if st_mut:
+        for k in [k for k, v in cur_defs.items() if k in st_mut or _expr_uses_uids_norm(v, st_mut)]:
+          del cur_defs[k]
     out.append(st)
   return out, changed
 
@@ -3419,7 +3471,23 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
     if phi_elided and ctx is not None:
       ctx.notify_block_changed()
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
-    fn.body[:], canon_ch = canonicalize_slice_lengths_and_broadcasts(fn.body, facts, nonneg_uids)
+    fn_def_counts: dict[int, int] = {}
+    for p in fn.params:
+      if isinstance(p, Var):
+        fn_def_counts[p.uid] = 1
+      else:
+        fn_def_counts[p.buf.uid] = 1
+        fn_def_counts[p.offset.uid] = 1
+        for d in p.shape:
+          fn_def_counts[d.uid] = 1
+        if p.strides:
+          for st_v in p.strides:
+            fn_def_counts[st_v.uid] = 1
+    for st_w in ir.walk_stmts(fn.body):
+      for v_w in ir.stmt_defs(st_w):
+        fn_def_counts[v_w.uid] = fn_def_counts.get(v_w.uid, 0) + 1
+    safe_nonneg = {u for u in nonneg_uids if fn_def_counts.get(u, 0) == 1}
+    fn.body[:], canon_ch = canonicalize_slice_lengths_and_broadcasts(fn.body, facts, safe_nonneg, fn_def_counts)
     if canon_ch:
       if ctx is not None:
         ctx.notify_block_changed()
