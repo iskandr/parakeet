@@ -902,15 +902,29 @@ PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parake
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 
-PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int heavy, int on_device) {
+PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device) {
   int64_t want, size;
   if (total <= 0) return 0;
   if (on_device && rt->device && total >= rt->gpu_min) {
-    if (reduce && !heavy && total <= 512) return 1;
+    if (reduce && cost > 0 && total <= 512) return 1;
     want = rt->device_chunks > 0 ? rt->device_chunks : 4096;
+  } else if (cost <= 0) {
+    int64_t grain = rt->grain > 0 ? rt->grain : 1;
+    int64_t inner = -cost;
+    if (grain >= 1024 && inner > 0 && total <= (grain * 4) / inner) {
+      want = 1;
+    } else {
+      want = rt->nthreads <= 1 ? 1 : rt->nthreads * 4;
+      if (want > total) want = total;
+    }
   } else {
-    int64_t grain = heavy ? 1 : (rt->grain > 0 ? rt->grain : 1);
-    want = rt->nthreads <= 1 ? 1 : rt->nthreads * 4;
+    int64_t grain = rt->grain > 0 ? rt->grain : 1;
+    if (grain >= 1024 && cost < 256) {
+      int64_t target_work = grain * 256;
+      int64_t scaled = (target_work + cost - 1) / cost;
+      if (scaled > grain) grain = scaled;
+    }
+    want = rt->nthreads <= 1 ? 1 : rt->nthreads;
     if (want > total / grain) want = total / grain;
   }
   (void)reduce;

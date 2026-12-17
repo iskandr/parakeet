@@ -3721,26 +3721,54 @@ def _is_missing_scalar(item: Any) -> bool:
   return type(item).__name__ == "NAType"
 
 
+def _import_categorical_domain(categories: Any) -> tuple[np.ndarray | RaggedArray, str]:
+  """Convert pandas Categorical categories into a Parakeet dictionary domain and Arrow format."""
+  cat_dtype = getattr(categories, "dtype", None)
+  if isinstance(cat_dtype, np.dtype) and cat_dtype.kind in "biuf" and cat_dtype in _arrow.DTYPE_TO_ARROW:
+    return np.asarray(categories), _arrow.DTYPE_TO_ARROW[cat_dtype].decode("ascii")
+  arr = np.asarray(categories)
+  if arr.dtype.kind in "biuf" and arr.dtype in _arrow.DTYPE_TO_ARROW:
+    return arr, _arrow.DTYPE_TO_ARROW[arr.dtype].decode("ascii")
+  if arr.dtype == object or arr.dtype.kind in "SU":
+    n = len(arr)
+    if n == 0:
+      return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=np.int64)), "U"
+    raw_items = arr.tolist()
+    has_str = False
+    has_bytes = False
+    chunks: list[bytes] = []
+    offsets = np.empty(n + 1, dtype=np.int64)
+    offsets[0] = 0
+    pos = 0
+    for idx, item in enumerate(raw_items):
+      if isinstance(item, str):
+        has_str = True
+        b = item.encode("utf-8")
+      elif isinstance(item, bytes):
+        has_bytes = True
+        b = item
+      else:
+        raise TypeError("categorical labels must be numeric, UTF-8 or binary")
+      chunks.append(b)
+      pos += len(b)
+      offsets[idx + 1] = pos
+    if has_str and has_bytes:
+      raise TypeError("mixed binary and UTF-8 categorical labels require explicit conversion")
+    joined = b"".join(chunks)
+    values = np.frombuffer(joined, dtype=np.uint8).copy() if joined else np.empty(0, dtype=np.uint8)
+    return RaggedArray(values, offsets), ("Z" if has_bytes else "U")
+  raise TypeError("categorical labels must be numeric, UTF-8 or binary")
+
+
 def _import_pandas_column(col: Any) -> np.ndarray | MaskedArray | RaggedArray | EncodedArray:
   """Import a single pandas 2.x or 3+ Series / column with zero-copy Arrow when available."""
   dtype = getattr(col, "dtype", None)
   if type(dtype).__name__ == "CategoricalDtype":
     categorical = getattr(col, "array", col)
     codes = np.asarray(categorical.codes)
-    domain = _import_pandas_column(np.asarray(categorical.categories))
-    if isinstance(domain, RaggedArray):
-      if len(categorical.categories) and all(isinstance(v, bytes) for v in categorical.categories):
-        value_format = "Z"
-      elif all(isinstance(v, str) for v in categorical.categories):
-        value_format = "U"
-      else:
-        raise TypeError("mixed binary and UTF-8 categorical labels require explicit conversion")
-    elif isinstance(domain, np.ndarray) and domain.dtype in _arrow.DTYPE_TO_ARROW:
-      value_format = _arrow.DTYPE_TO_ARROW[domain.dtype].decode("ascii")
-    else:
-      raise TypeError("categorical labels must be numeric, UTF-8 or binary")
-    valid = codes >= 0
-    return EncodedArray(codes, domain, None if valid.all() else valid, value_format, bool(categorical.ordered))
+    domain, value_format = _import_categorical_domain(categorical.categories)
+    null_mode = "negative" if codes.dtype.kind == "i" else ""
+    return EncodedArray(codes, domain, None, value_format, bool(categorical.ordered), null_mode)
   if hasattr(col, "__arrow_c_array__"):
     return _arrow.from_arrow(col)
   dtype = getattr(col, "dtype", None)
@@ -3878,7 +3906,10 @@ def _col_to_pandas_values(v: Any):
       categories = [s.decode("utf-8") for s in values] if v.value_format in ("u", "U") else values
     else:
       categories = v.domain
-    codes = v.codes if v.valid is None else np.where(v.valid, v.codes.astype(np.int64), -1)
+    if v.valid is None:
+      codes = v.codes
+    else:
+      codes = np.where(v.valid, v.codes.astype(np.int64), -1)
     return pd.Categorical.from_codes(codes, categories=categories, ordered=v.ordered)
   if isinstance(v, MaskedArray):
     valid = np.asarray(v.valid, dtype=bool)

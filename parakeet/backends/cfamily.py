@@ -12,7 +12,7 @@ import math
 import numpy as np
 
 from ..errors import InternalError
-from ..ndtypes import BufType, Float32, ScalarType
+from ..ndtypes import BufType, Float32, ScalarType, UInt8, UInt16
 from ..syntax import ir
 
 _CMP = {"eq": "==", "ne": "!=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
@@ -159,6 +159,15 @@ class CFamilyEmitter:
       t = Float32
     ct = self.ctype(t)
     if op in _CMP:
+      if (
+        op in ("eq", "ne")
+        and isinstance(at, ScalarType)
+        and at.kind == "i"
+        and at.bits in (8, 16)
+        and at == e.args[1].type
+      ):
+        uct = self.ctype(UInt8 if at.bits == 8 else UInt16)
+        return f"(({uct})({args[0]}) {_CMP[op]} ({uct})({args[1]}))"
       return f"({args[0]} {_CMP[op]} {args[1]})"
     if op == "and":
       return f"({args[0]} && {args[1]})"
