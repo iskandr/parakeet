@@ -19,6 +19,13 @@ Usage::
     PARAKEET_BENCH_MODE=cpu PARAKEET_COLAB_TPU=v6e1 PARAKEET_BENCHMARKS=all \
       PARAKEET_RELEASE_EXTRAS=1 \
       runplz --outputs-dir /tmp/parakeet-cpu-suite colab tools/colab_full_bench.py
+
+    # 4. Detached run on runplz >= 5.0.0 (monitor with status/tail, fetch with collect)
+    PARAKEET_BENCH_MODE=cpu PARAKEET_BENCHMARKS=bio,diverse \
+      runplz --detach --outputs-dir /tmp/parakeet-cpu-spot colab tools/colab_full_bench.py
+    runplz status --outputs-dir /tmp/parakeet-cpu-spot
+    runplz tail --outputs-dir /tmp/parakeet-cpu-spot -f
+    runplz collect --outputs-dir /tmp/parakeet-cpu-spot
 """
 
 from __future__ import annotations
@@ -30,6 +37,13 @@ import subprocess
 import sys
 
 from runplz import App, ColabConfig, Image
+
+try:
+  from runplz import Retries
+
+  _RETRY_KW: dict[str, object] = {"retries": Retries(2, delay=10)}
+except ImportError:
+  _RETRY_KW = {}
 
 MODE = os.environ.get("PARAKEET_BENCH_MODE", "gpu")
 TPU = os.environ.get("PARAKEET_COLAB_TPU") or None
@@ -96,7 +110,7 @@ def _stamp_release_metadata(bundle: dict, release: str, revision: str) -> dict:
   }
 
 
-@app.function(image=image, gpu=GPU, timeout=120 * 60)
+@app.function(image=image, gpu=GPU, timeout=120 * 60, **_RETRY_KW)
 def run_suite(
   mode: str = "gpu",
   threads: int = 0,
