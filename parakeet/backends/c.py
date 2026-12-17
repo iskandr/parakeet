@@ -955,7 +955,21 @@ class HostEmitter(CFamilyEmitter):
             chunk_hint = None
           items.append(("assign", var_key(t.var), expr_key(t.value), chunk_hint))
         elif isinstance(t, ir.Store):
-          items.append(("store", var_key(t.buf), expr_key(t.index), expr_key(t.value), t.atomic))
+          af_key = None
+          if t.atomic_fold is not None:
+            af = t.atomic_fold
+            saved_af = set(defined)
+            try:
+              defined[af.a.uid] = af.a
+              defined[af.b.uid] = af.b
+              for v_uid, v in defined_vars(af.combine, into_parloops=True).items():
+                defined[v_uid] = v
+              af_key = (block_key(af.combine), expr_key(af.combined))
+            finally:
+              for u in list(defined):
+                if u not in saved_af:
+                  defined.pop(u, None)
+          items.append(("store", var_key(t.buf), expr_key(t.index), expr_key(t.value), t.atomic, af_key))
         elif isinstance(t, ir.If):
           items.append(("if", expr_key(t.cond), block_key(t.then), block_key(t.orelse)))
         elif isinstance(t, ir.ForRange):

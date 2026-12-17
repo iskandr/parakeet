@@ -4384,8 +4384,10 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
   lp.emit(If(cmp("gt", total_tiles, 0), work_blk, []))
 
 
-PRIVATIZE_MAX = 65536  # max destination elements for thread-privatized parallel scatter
+PRIVATIZE_MAX = 65536  # legacy export: small-dest threshold per single update
 PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
+PRIVATIZE_MAX_BYTES = 24 * 1024 * 1024  # total L2/L3-friendly scratch budget across private thread copies
+PRIVATIZE_MIN_OPS_PER_BIN = 1  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
 
 
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
@@ -4430,15 +4432,30 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 
   priv_ids = _scatter_priv_identities()
 
-  def iteration(cl, dests, base=ZERO, atomic=False):
+  def iteration(cl, dests, base=ZERO, atomic=False, aos_buf: Var | None = None):
     body = cl.block(s.body)
     pos = cl.expr(s.target)
-    pos = pos if base is ZERO else iadd(base, pos)
+    pos_eff = pos if base is ZERO else iadd(base, pos)
+    aos_stride = Const(len(s.updates), I) if aos_buf is not None else None
+    aos_row: Var | None = None
+    if aos_buf is not None:
+      assert aos_stride is not None
+      aos_row = Var("sc_row", I)
     stores = []
+    if aos_row is not None:
+      assert aos_stride is not None
+      stores.append(Assign(aos_row, imul(pos_eff, aos_stride)))
+
+    def _slot_buf_pos(slot_idx: int) -> tuple[Var, Expr]:
+      if aos_buf is not None:
+        assert aos_row is not None
+        return aos_buf, (aos_row if slot_idx == 0 else iadd(aos_row, Const(slot_idx, I)))
+      return dests[slot_idx], pos_eff
+
     idx = 0
     while idx < len(s.updates):
       u = s.updates[idx]
-      dst = dests[idx]
+      dst, spos = _slot_buf_pos(idx)
       elt = dst.type.elt
       if u.op == "fold":
         assert u.fold is not None
@@ -4446,26 +4463,26 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
         if n_carries == 0:
           val = cast(cl.expr(u.value), elt)
           if atomic:
-            stores.append(Store(dst, pos, val, atomic="fold", atomic_fold=cl.fold(u.fold)))
+            stores.append(Store(dst, spos, val, atomic="fold", atomic_fold=cl.fold(u.fold)))
           else:
             cur_v = Var("sc_cur", elt)
             rhs_v = Var("sc_rhs", elt)
-            stores.append(Assign(cur_v, Load(dst, pos)))
+            stores.append(Assign(cur_v, Load(dst, spos)))
             stores.append(Assign(rhs_v, val))
             ccl = Cloner({u.fold.a.uid: cur_v, u.fold.b.uid: rhs_v})
             stores.extend(ccl.block(u.fold.combine))
-            stores.append(Store(dst, pos, cast(ccl.expr(u.fold.combined), elt)))
+            stores.append(Store(dst, spos, cast(ccl.expr(u.fold.combined), elt)))
         else:
           assert not atomic
           grp_u = s.updates[idx : idx + 1 + n_carries]
-          grp_dst = dests[idx : idx + 1 + n_carries]
+          grp_slots = [_slot_buf_pos(idx + k) for k in range(1 + n_carries)]
           cur_vars: list[Var] = []
           rhs_vars: list[Var] = []
-          for k, (uk, dk) in enumerate(zip(grp_u, grp_dst, strict=True)):
+          for k, (uk, (dk, pk)) in enumerate(zip(grp_u, grp_slots, strict=True)):
             kelt = dk.type.elt
             cv = Var(f"sc_cur_{k}", kelt)
             rv = Var(f"sc_rhs_{k}", kelt)
-            stores.append(Assign(cv, Load(dk, pos)))
+            stores.append(Assign(cv, Load(dk, pk)))
             stores.append(Assign(rv, cast(cl.expr(uk.value), kelt)))
             cur_vars.append(cv)
             rhs_vars.append(rv)
@@ -4477,28 +4494,28 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
           stores.extend(ccl.block(u.fold.combine))
           comb_exprs = [u.fold.combined, *(ck.combined for ck in u.fold.carries)]
           nxt_vars: list[Var] = []
-          for k, (ce, dk) in enumerate(zip(comb_exprs, grp_dst, strict=True)):
+          for k, (ce, (dk, _pk)) in enumerate(zip(comb_exprs, grp_slots, strict=True)):
             nv = Var(f"sc_nxt_{k}", dk.type.elt)
             stores.append(Assign(nv, cast(ccl.expr(ce), dk.type.elt)))
             nxt_vars.append(nv)
-          for dk, nv in zip(grp_dst, nxt_vars, strict=True):
-            stores.append(Store(dk, pos, nv))
+          for (dk, pk), nv in zip(grp_slots, nxt_vars, strict=True):
+            stores.append(Store(dk, pk, nv))
         idx += 1 + n_carries
         continue
       val = cast(cl.expr(u.value), elt)
       if atomic:
-        stores.append(Store(dst, pos, val, atomic=u.op))
+        stores.append(Store(dst, spos, val, atomic=u.op))
       elif u.op == "assign":
-        stores.append(Store(dst, pos, val))
+        stores.append(Store(dst, spos, val))
       else:
-        val = ops.prim(u.op, (Load(dst, pos), val), elt)
-        stores.append(Store(dst, pos, val))
+        val = ops.prim(u.op, (Load(dst, spos), val), elt)
+        stores.append(Store(dst, spos, val))
       idx += 1
     body.extend(stores if s.where is None else [If(cl.expr(s.where), stores, [])])
     body.append(ir.ReleaseScope(cl.scope(s.scope)))
     return body
 
-  def _cuda_atomic_supported(u: ir.ScatterUpdate) -> bool:
+  def _atomic_supported(u: ir.ScatterUpdate) -> bool:
     if not (u.associative and u.commutative) or u.op == "assign":
       return False
     ename = u.buf.type.elt.name
@@ -4520,7 +4537,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     and target.kind == "cuda"
     and _is_parallel(s)
     and bool(s.updates)
-    and all(_cuda_atomic_supported(u) for u in s.updates)
+    and all(_atomic_supported(u) for u in s.updates)
   ):
     cl = Cloner()
     indices = tuple(cl.var(v) for v in s.index)
@@ -4547,88 +4564,272 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     return
 
   dsize = lp.tmp(s.dest_size, "dsize")
+  if target is not None and target.is_gpu:
+    # GPU targets (e.g. Metal, or CUDA non-atomic scatters) require device-eligible
+    # single-loop ParLoops: zero-initialized SoA buffers + j-outer combine_chunk so each
+    # GPU thread owns one destination bin without host fallback.
+    can_priv = ops.land(
+      cmp("ge", total, Const(PRIVATIZE_MIN_WORK, I)),
+      ops.land(cmp("gt", dsize, ZERO), cmp("le", dsize, Const(PRIVATIZE_MAX // len(dests), I))),
+    )
+    par = []
+    sub = lp.sub(par)
+    nchunks = sub.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
+    size = sub.tmp(imul(nchunks, dsize), "priv_n")
+    private = [Var("priv", dst.type) for dst in dests]
+    for _u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
+      assert priv_id is not None
+      is_zero_id = isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
+      sub.emit(Alloc(buf, size, zero=is_zero_id))
+      lp.owner.owned.append(buf)
+      if not is_zero_id:
+        j = Var("j", I)
+        init = Store(buf, j, cast(priv_id, buf.type.elt))
+        sub.parallel(
+          size, lambda inner, ch, a, b: inner.emit(ForRange(j, a, b, ONE, [init], Scope("loop"), simd=True)), loc=s.loc
+        )
+
+    def gpu_scatter_chunk(inner, chunk, start, stop):
+      cl_g = Cloner()
+      indices_g = tuple(cl_g.var(v) for v in s.index)
+      base = inner.tmp(imul(chunk, dsize), "pbase")
+      inner.chunk(shape, indices_g, start, stop, iteration(cl_g, private, base), cl_g.scope(s.scope), simd=False)
+
+    sub.parallel(total, gpu_scatter_chunk, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=depth(s.body) > 0)
+
+    def gpu_combine_chunk(inner, chunk, start, stop):
+      j, c = Var("j", I), Var("c", I)
+      init_s, steps, stores = [], [], []
+      idx = 0
+      while idx < len(s.updates):
+        u = s.updates[idx]
+        buf = private[idx]
+        if u.op == "fold":
+          assert u.fold is not None
+          n_carries = len(u.fold.carries)
+          if n_carries == 0:
+            acc = Var("acc", buf.type.elt)
+            init_s.append(Assign(acc, Load(u.buf, j)))
+            rhs_v = Var("sc_priv", acc.type)
+            steps.append(Assign(rhs_v, Load(buf, iadd(imul(c, dsize), j))))
+            ccl = Cloner({u.fold.a.uid: acc, u.fold.b.uid: rhs_v})
+            steps.extend(ccl.block(u.fold.combine))
+            steps.append(Assign(acc, cast(ccl.expr(u.fold.combined), acc.type)))
+            stores.append(Store(u.buf, j, acc))
+          else:
+            grp_u = s.updates[idx : idx + 1 + n_carries]
+            grp_buf = private[idx : idx + 1 + n_carries]
+            acc_vars = [Var(f"acc_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
+            rhs_vars = [Var(f"sc_priv_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
+            for uk, av in zip(grp_u, acc_vars, strict=True):
+              init_s.append(Assign(av, Load(uk.buf, j)))
+            for pb, rv in zip(grp_buf, rhs_vars, strict=True):
+              steps.append(Assign(rv, Load(pb, iadd(imul(c, dsize), j))))
+            ccl_map: dict[int, Expr] = {u.fold.a.uid: acc_vars[0], u.fold.b.uid: rhs_vars[0]}
+            for k, ck in enumerate(u.fold.carries):
+              ccl_map[ck.a.uid] = acc_vars[k + 1]
+              ccl_map[ck.b.uid] = rhs_vars[k + 1]
+            ccl = Cloner(ccl_map)
+            steps.extend(ccl.block(u.fold.combine))
+            comb_exprs = [u.fold.combined, *(ck.combined for ck in u.fold.carries)]
+            nxt_vars: list[Var] = []
+            for k, (ce, av) in enumerate(zip(comb_exprs, acc_vars, strict=True)):
+              nv = Var(f"sc_mrg_{k}", av.type)
+              steps.append(Assign(nv, cast(ccl.expr(ce), av.type)))
+              nxt_vars.append(nv)
+            for av, nv in zip(acc_vars, nxt_vars, strict=True):
+              steps.append(Assign(av, nv))
+            for uk, av in zip(grp_u, acc_vars, strict=True):
+              stores.append(Store(uk.buf, j, av))
+          idx += 1 + n_carries
+          continue
+        acc = Var("acc", buf.type.elt)
+        init_s.append(Assign(acc, Load(u.buf, j)))
+        steps.append(Assign(acc, ops.prim(u.op, (acc, Load(buf, iadd(imul(c, dsize), j))), acc.type)))
+        stores.append(Store(u.buf, j, acc))
+        idx += 1
+      body = [*init_s, ForRange(c, ZERO, nchunks, ONE, steps, Scope("loop")), *stores]
+      inner.emit(ForRange(j, start, stop, ONE, body, Scope("loop"), simd=True))
+
+    sub.parallel(dsize, gpu_combine_chunk, kind="map", loc=s.loc)
+    par.extend(ir.Release(buf) for buf in private)
+    lp.emit(If(can_priv, par, seq))
+    return
+
+  row_bytes = max(sum(dst.type.elt.itemsize for dst in dests), 1)
+  max_elems_budget = max(PRIVATIZE_MAX_BYTES // row_bytes, 1)
+  # Cap parallel private copies by both memory budget (PRIVATIZE_MAX_BYTES) and
+  # amortization ratio (total >= nchunks * dsize) so large-dest scatters parallelize
+  # across as many cores as fit in cache without over-allocating on sparse scatters.
+  raw_chunks = lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "raw_chunks")
+  safe_dsize = lp.tmp(imax(dsize, ONE), "safe_dsize")
+  mem_cap = lp.tmp(idiv(Const(max_elems_budget, I), safe_dsize), "mem_cap")
+  work_cap = lp.tmp(idiv(total, imul(safe_dsize, Const(PRIVATIZE_MIN_OPS_PER_BIN, I))), "work_cap")
+  nchunks = lp.tmp(imin(raw_chunks, imin(mem_cap, work_cap)), "nchunks")
   can_priv = ops.land(
     cmp("ge", total, Const(PRIVATIZE_MIN_WORK, I)),
-    ops.land(cmp("gt", dsize, ZERO), cmp("le", dsize, Const(PRIVATIZE_MAX // len(dests), I))),
+    ops.land(cmp("gt", dsize, ZERO), cmp("ge", nchunks, Const(2, I))),
   )
   par = []
   sub = lp.sub(par)
-  nchunks = sub.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
-  size = sub.tmp(imul(nchunks, dsize), "priv_n")
-  private = [Var("priv", dst.type) for dst in dests]
-  for _u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
-    assert priv_id is not None
-    is_zero_id = isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
-    sub.emit(Alloc(buf, size, zero=is_zero_id))
-    lp.owner.owned.append(buf)
-    if not is_zero_id:
-      j = Var("j", I)
-      init = Store(buf, j, cast(priv_id, buf.type.elt))
-      sub.parallel(
-        size, lambda inner, ch, a, b: inner.emit(ForRange(j, a, b, ONE, [init], Scope("loop"), simd=True)), loc=s.loc
-      )
+  # When scattering multiple updates of the same dtype to the same target index,
+  # pack per-thread private copies in interleaved AoS layout ``priv[(chunk * dsize + pos) * K + k]``
+  # so all K channel updates at ``pos`` touch a single cache line instead of K independent misses.
+  n_upd = len(dests)
+  use_aos = (
+    n_upd >= 2 and all(dst.type.elt == dests[0].type.elt for dst in dests) and n_upd * dests[0].type.elt.itemsize <= 128
+  )
+  aos_buf: Var | None = None
+  if use_aos:
+    k_const = Const(n_upd, I)
+    aos_size = sub.tmp(imul(imul(nchunks, dsize), k_const), "priv_n")
+    aos_buf = Var("priv_aos", dests[0].type)
+    sub.emit(Alloc(aos_buf, aos_size, zero=False))
+    lp.owner.owned.append(aos_buf)
+    private = [aos_buf]
+  else:
+    size = sub.tmp(imul(nchunks, dsize), "priv_n")
+    private = [Var("priv", dst.type) for dst in dests]
+    for buf in private:
+      # Parallel first-touch initialization happens inside each worker's scatter_chunk,
+      # keeping pages NUMA-local, L2-warm, and avoiding a single-threaded memset bottleneck.
+      sub.emit(Alloc(buf, size, zero=False))
+      lp.owner.owned.append(buf)
 
   def scatter_chunk(inner, chunk, start, stop):
-    cl = Cloner()
-    indices = tuple(cl.var(v) for v in s.index)
+    cl_c = Cloner()
+    indices_c = tuple(cl_c.var(v) for v in s.index)
     base = inner.tmp(imul(chunk, dsize), "pbase")
-    inner.chunk(shape, indices, start, stop, iteration(cl, private, base), cl.scope(s.scope), simd=False)
+    if aos_buf is not None:
+      k_c = Const(n_upd, I)
+
+      def _same_const(a: Expr | None, b: Expr | None) -> bool:
+        if not (isinstance(a, Const) and isinstance(b, Const) and type(a.value) is type(b.value)):
+          return False
+        if isinstance(a.value, float):
+          import math
+
+          return (
+            not (math.isnan(a.value) or math.isnan(b.value))
+            and a.value == b.value
+            and math.copysign(1.0, a.value) == math.copysign(1.0, b.value)
+          )
+        return a.value == b.value
+
+      same_const_id = all(_same_const(pid, priv_ids[0]) for pid in priv_ids)
+      if same_const_id:
+        assert priv_ids[0] is not None
+        a_lo = inner.tmp(imul(base, k_c), "alo")
+        a_hi = inner.tmp(iadd(a_lo, imul(dsize, k_c)), "ahi")
+        j_init = Var("j_init", I)
+        inner.emit(
+          ForRange(
+            j_init,
+            a_lo,
+            a_hi,
+            ONE,
+            [Store(aos_buf, j_init, cast(priv_ids[0], aos_buf.type.elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        )
+      else:
+        end = inner.tmp(iadd(base, dsize), "pend")
+        j_init = Var("j_init", I)
+        row_i = Var("row_i", I)
+        init_stmts: list = [Assign(row_i, imul(j_init, k_c))]
+        for k_i, pid in enumerate(priv_ids):
+          assert pid is not None
+          slot = row_i if k_i == 0 else iadd(row_i, Const(k_i, I))
+          init_stmts.append(Store(aos_buf, slot, cast(pid, aos_buf.type.elt)))
+        inner.emit(ForRange(j_init, base, end, ONE, init_stmts, Scope("loop"), simd=True))
+      inner.chunk(
+        shape, indices_c, start, stop, iteration(cl_c, dests, base, aos_buf=aos_buf), cl_c.scope(s.scope), simd=False
+      )
+    else:
+      end = inner.tmp(iadd(base, dsize), "pend")
+      for buf, priv_id in zip(private, priv_ids, strict=True):
+        assert priv_id is not None
+        j_init = Var("j_init", I)
+        inner.emit(
+          ForRange(
+            j_init,
+            base,
+            end,
+            ONE,
+            [Store(buf, j_init, cast(priv_id, buf.type.elt))],
+            Scope("loop"),
+            simd=True,
+          )
+        )
+      inner.chunk(shape, indices_c, start, stop, iteration(cl_c, private, base), cl_c.scope(s.scope), simd=False)
 
   sub.parallel(total, scatter_chunk, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=depth(s.body) > 0)
 
   def combine_chunk(inner, chunk, start, stop):
     j, c = Var("j", I), Var("c", I)
-    init, steps, stores = [], [], []
+    c_base = Var("c_base", I)
+    k_c = Const(n_upd, I)
+
+    def _priv_load(slot_idx: int, row_off: Expr) -> Expr:
+      if aos_buf is not None:
+        return Load(aos_buf, row_off if slot_idx == 0 else iadd(row_off, Const(slot_idx, I)))
+      return Load(private[slot_idx], iadd(c_base, j))
+
+    # Stream one contiguous private chunk at a time (c outer, j inner) so each worker
+    # sweeps linear cache lines and vectorizes across j without TLB thrashing.
+    j_body: list = []
+    row_off: Expr = ZERO
+    if aos_buf is not None:
+      row_v = Var("m_row", I)
+      j_body.append(Assign(row_v, imul(iadd(c_base, j), k_c)))
+      row_off = row_v
     idx = 0
     while idx < len(s.updates):
       u = s.updates[idx]
-      buf = private[idx]
+      elt = u.buf.type.elt
       if u.op == "fold":
         assert u.fold is not None
         n_carries = len(u.fold.carries)
         if n_carries == 0:
-          acc = Var("acc", buf.type.elt)
-          init.append(Assign(acc, Load(u.buf, j)))
-          rhs_v = Var("sc_priv", acc.type)
-          steps.append(Assign(rhs_v, Load(buf, iadd(imul(c, dsize), j))))
+          acc = Var("acc", elt)
+          rhs_v = Var("sc_priv", elt)
+          j_body.append(Assign(acc, Load(u.buf, j)))
+          j_body.append(Assign(rhs_v, _priv_load(idx, row_off)))
           ccl = Cloner({u.fold.a.uid: acc, u.fold.b.uid: rhs_v})
-          steps.extend(ccl.block(u.fold.combine))
-          steps.append(Assign(acc, cast(ccl.expr(u.fold.combined), acc.type)))
-          stores.append(Store(u.buf, j, acc))
+          j_body.extend(ccl.block(u.fold.combine))
+          j_body.append(Store(u.buf, j, cast(ccl.expr(u.fold.combined), elt)))
         else:
           grp_u = s.updates[idx : idx + 1 + n_carries]
-          grp_buf = private[idx : idx + 1 + n_carries]
-          acc_vars = [Var(f"acc_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
-          rhs_vars = [Var(f"sc_priv_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
+          acc_vars = [Var(f"acc_{k}", uk.buf.type.elt) for k, uk in enumerate(grp_u)]
+          rhs_vars = [Var(f"sc_priv_{k}", uk.buf.type.elt) for k, uk in enumerate(grp_u)]
           for uk, av in zip(grp_u, acc_vars, strict=True):
-            init.append(Assign(av, Load(uk.buf, j)))
-          for pb, rv in zip(grp_buf, rhs_vars, strict=True):
-            steps.append(Assign(rv, Load(pb, iadd(imul(c, dsize), j))))
+            j_body.append(Assign(av, Load(uk.buf, j)))
+          for k, rv in enumerate(rhs_vars):
+            j_body.append(Assign(rv, _priv_load(idx + k, row_off)))
           ccl_map: dict[int, Expr] = {u.fold.a.uid: acc_vars[0], u.fold.b.uid: rhs_vars[0]}
           for k, ck in enumerate(u.fold.carries):
             ccl_map[ck.a.uid] = acc_vars[k + 1]
             ccl_map[ck.b.uid] = rhs_vars[k + 1]
           ccl = Cloner(ccl_map)
-          steps.extend(ccl.block(u.fold.combine))
+          j_body.extend(ccl.block(u.fold.combine))
           comb_exprs = [u.fold.combined, *(ck.combined for ck in u.fold.carries)]
           nxt_vars: list[Var] = []
-          for k, (ce, av) in enumerate(zip(comb_exprs, acc_vars, strict=True)):
-            nv = Var(f"sc_mrg_{k}", av.type)
-            steps.append(Assign(nv, cast(ccl.expr(ce), av.type)))
+          for k, (ce, uk) in enumerate(zip(comb_exprs, grp_u, strict=True)):
+            nv = Var(f"sc_mrg_{k}", uk.buf.type.elt)
+            j_body.append(Assign(nv, cast(ccl.expr(ce), uk.buf.type.elt)))
             nxt_vars.append(nv)
-          for av, nv in zip(acc_vars, nxt_vars, strict=True):
-            steps.append(Assign(av, nv))
-          for uk, av in zip(grp_u, acc_vars, strict=True):
-            stores.append(Store(uk.buf, j, av))
+          for uk, nv in zip(grp_u, nxt_vars, strict=True):
+            j_body.append(Store(uk.buf, j, nv))
         idx += 1 + n_carries
         continue
-      acc = Var("acc", buf.type.elt)
-      init.append(Assign(acc, Load(u.buf, j)))
-      steps.append(Assign(acc, ops.prim(u.op, (acc, Load(buf, iadd(imul(c, dsize), j))), acc.type)))
-      stores.append(Store(u.buf, j, acc))
+      j_body.append(Store(u.buf, j, ops.prim(u.op, (Load(u.buf, j), _priv_load(idx, row_off)), elt)))
       idx += 1
-    body = [*init, ForRange(c, ZERO, nchunks, ONE, steps, Scope("loop")), *stores]
-    inner.emit(ForRange(j, start, stop, ONE, body, Scope("loop"), simd=True))
+    c_body: list = [
+      Assign(c_base, imul(c, dsize)),
+      ForRange(j, start, stop, ONE, j_body, Scope("loop"), simd=True),
+    ]
+    inner.emit(ForRange(c, ZERO, nchunks, ONE, c_body, Scope("loop"), simd=False))
 
   sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc)
   par.extend(ir.Release(buf) for buf in private)

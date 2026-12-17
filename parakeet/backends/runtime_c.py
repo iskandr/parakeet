@@ -539,29 +539,27 @@ _PRELUDE_TEMPLATE = r"""
     return __sync_bool_compare_and_swap(p, expect, val);
   }
   PARAKEET_INLINE void parakeet_atomic_add_float32(float* p, float v) {
-    uint32_t old_i, new_i;
+    uint32_t old_i = __atomic_load_n((uint32_t*)p, __ATOMIC_RELAXED), new_i;
     float old_f, new_f;
     do {
-      old_i = __atomic_load_n((uint32_t*)p, __ATOMIC_RELAXED);
       memcpy(&old_f, &old_i, 4);
       new_f = old_f + v;
       memcpy(&new_i, &new_f, 4);
-    } while (!__sync_bool_compare_and_swap((uint32_t*)p, old_i, new_i));
+    } while (!__atomic_compare_exchange_n((uint32_t*)p, &old_i, new_i, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   }
   PARAKEET_INLINE void parakeet_atomic_add_float64(double* p, double v) {
-    uint64_t old_i, new_i;
+    uint64_t old_i = __atomic_load_n((uint64_t*)p, __ATOMIC_RELAXED), new_i;
     double old_f, new_f;
     do {
-      old_i = __atomic_load_n((uint64_t*)p, __ATOMIC_RELAXED);
       memcpy(&old_f, &old_i, 8);
       new_f = old_f + v;
       memcpy(&new_i, &new_f, 8);
-    } while (!__sync_bool_compare_and_swap((uint64_t*)p, old_i, new_i));
+    } while (!__atomic_compare_exchange_n((uint64_t*)p, &old_i, new_i, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
   }
-  PARAKEET_INLINE void parakeet_atomic_add_int64(int64_t* p, int64_t v) { __sync_fetch_and_add(p, v); }
-  PARAKEET_INLINE void parakeet_atomic_add_uint64(uint64_t* p, uint64_t v) { __sync_fetch_and_add(p, v); }
-  PARAKEET_INLINE void parakeet_atomic_add_int32(int32_t* p, int32_t v) { __sync_fetch_and_add(p, v); }
-  PARAKEET_INLINE void parakeet_atomic_add_uint32(uint32_t* p, uint32_t v) { __sync_fetch_and_add(p, v); }
+  PARAKEET_INLINE void parakeet_atomic_add_int64(int64_t* p, int64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+  PARAKEET_INLINE void parakeet_atomic_add_uint64(uint64_t* p, uint64_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+  PARAKEET_INLINE void parakeet_atomic_add_int32(int32_t* p, int32_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
+  PARAKEET_INLINE void parakeet_atomic_add_uint32(uint32_t* p, uint32_t v) { __atomic_fetch_add(p, v, __ATOMIC_RELAXED); }
 #endif
 
 #ifndef INFINITY
