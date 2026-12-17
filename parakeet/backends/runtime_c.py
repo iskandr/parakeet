@@ -919,8 +919,8 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
     }
   } else {
     int64_t grain = rt->grain > 0 ? rt->grain : 1;
-    if (grain >= 1024 && cost < 256) {
-      int64_t target_work = grain * 256;
+    if (grain >= 1024 && cost < 384) {
+      int64_t target_work = grain * 384;
       int64_t scaled = (target_work + cost - 1) / cost;
       if (scaled > grain) grain = scaled;
     }

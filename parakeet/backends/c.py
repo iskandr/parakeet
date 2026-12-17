@@ -81,19 +81,26 @@ _DIV_OPS = frozenset({"div", "floordiv", "mod", "rem"})
 
 def _expr_cost(e: ir.Expr) -> int:
   cost = 0
-  for sub in ir.walk_expr(e):
+  stack: list[ir.Expr] = [e]
+  while stack:
+    sub = stack.pop()
     if isinstance(sub, ir.Load):
       elt = sub.type
       cost += max(1, elt.bits // 8) if isinstance(elt, ScalarType) else 4
-    elif isinstance(sub, ir.Prim):
+      continue
+    if isinstance(sub, ir.Prim):
       if sub.op in _TRANSCENDENTAL_OPS:
         cost += 24
       elif sub.op in _DIV_OPS:
         cost += 8
       else:
         cost += 1
+      stack.extend(sub.args)
+    elif isinstance(sub, ir.Cast):
+      stack.append(sub.arg)
     elif isinstance(sub, ir.RtCall):
       cost += 24
+      stack.extend(sub.args)
   return cost
 
 
