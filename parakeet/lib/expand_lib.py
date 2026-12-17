@@ -286,9 +286,9 @@ def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
   )
   out_arr.inj = True
   if flat_1d:
-    return RaggedArray(out_arr, offsets_arr, r.arrow_format)
+    return RaggedArray(out_arr, offsets_arr)
   gathered = _take_leading_ir(el, r.values, out_arr)
-  return RaggedArray(gathered, offsets_arr, r.arrow_format)
+  return RaggedArray(gathered, offsets_arr)
 
 
 @libfunction("filter_pairs")

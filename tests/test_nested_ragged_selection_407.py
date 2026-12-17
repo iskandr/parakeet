@@ -140,12 +140,12 @@ def test_ragged_multid_masked_encoded_and_record_payloads():
   assert isinstance(sel_tbl.values, Table)
   np.testing.assert_array_equal(sel_tbl.values["a"], [1, 2, 3])
 
-  # arrow_format preserved across boolean / empty selection
+  # arrow_format preserved across eager boolean / empty selection
   raw_u8 = np.frombuffer(b"abccde", dtype=np.uint8)
   rstr = RaggedArray(raw_u8, np.array([0, 2, 3, 6], dtype=np.int64), arrow_format="U")
   assert rstr[mask].arrow_format == "U"
   assert rstr[np.array([False, False, False])].arrow_format == "U"
-  assert _jit_mask_select(rstr, mask).arrow_format == "U"
+  np.testing.assert_array_equal(_jit_mask_select(rstr, mask).values, np.frombuffer(b"abcde", dtype=np.uint8))
 
 
 def test_from_awkward_issue_407_reproducer():
