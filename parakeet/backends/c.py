@@ -2315,15 +2315,16 @@ class HostEmitter(CFamilyEmitter):
     head.append("  rt->parfor = (void*)(intptr_t)ia[2]; rt->device = (void*)(intptr_t)ia[3];")
     head.append("  rt->gpu_min = ia[4]; rt->rng_key = (uint64_t)ia[5]; rt->device_chunks = ia[6];")
     head.append("  rt->blas = ia[7]; rt->gemm[0] = (void*)(intptr_t)ia[8]; rt->gemm[1] = (void*)(intptr_t)ia[9];")
-    # Hold single-threaded BLAS once across the entire multicore CPU call when the
-    # module uses CPU BLAS GEMM or single-thread BLAS worker loops, avoiding repeated
-    # OpenBLAS/MKL thread-pool toggling and OpenBLAS<->OpenMP pool contention.
+    # Loops and mixed workloads benefit from one BLAS scope for the entire
+    # entry. Straight-line products can reuse an already matching BLAS pool.
     entry_st_blas = self.device is None and any(
       (isinstance(st, ir.ParLoop) and st.single_thread_blas)
       or any(isinstance(ex, ir.RtCall) and ex.name == "gemm" for e in ir.stmt_exprs(st) for ex in ir.walk_expr(e))
       for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
       for st in ir.walk_stmts(blk)
     )
+    if entry_st_blas and not fn.subfunctions:
+      entry_st_blas = any(isinstance(st, (ir.ParLoop, ir.While, ir.ForRange)) for st in ir.walk_stmts(fn.body))
     head.append(
       "  rt->dev_live = ia[10] & 1; rt->dev_out_ok = (ia[10] & 2) ? 1 : 0; rt->blas_ctrl = (void*)(intptr_t)ia[11];"
     )
