@@ -292,6 +292,11 @@ def _coalesce_block(
         j += 1
         continue
       if isinstance(cand, ParLoop):
+        # The merged schedule divides iterations evenly. Mixing nested
+        # loops with flat maps can leave just one worker with most of the
+        # work even when the batch contains many more cheap iterations.
+        if cand.heavy != s.heavy:
+          break
         c_info = _analyze_map_parloop(cand, local_allocs | pending_allocs, disjoint_params)
         if c_info is None:
           break
