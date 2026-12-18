@@ -6,8 +6,10 @@ release bundles. Preserve the surrounding hand-written discussion and anchors.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
+import runpy
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -182,7 +184,15 @@ def figure_path(group, key):
   return f"release/{group}-{key}.svg"
 
 
-def render(group, key, w, assets, release):
+def _publish(path, text, check):
+  if check:
+    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+      raise ValueError(f"{path.name} is stale. Run python -m tools.render_release_benchmarks")
+  else:
+    path.write_text(text, encoding="utf-8")
+
+
+def render(group, key, w, assets, release, *, check=False):
   title, _, details = w.title.partition(" (")
   subtitle = w.subtitle or details.removesuffix(")")
   depth = "####" if group in {"pairwise", "cuda_compilers"} else "###"
@@ -230,7 +240,7 @@ def render(group, key, w, assets, release):
         cpu_label="CPU · 32 cores",
         footer=f"{release} · Bars show median latency. Each dot represents one timed call.",
       )
-    (assets / name).write_text(svg)
+    _publish(assets / name, svg, check)
     lines.extend([f"![{w.title}](assets/{name})", ""])
 
   devices = [d for d in DEVICES if w.arms[d]]
@@ -328,11 +338,12 @@ def render_hardware(bundles):
     versions.extend(
       ", ".join(sorted({m["packages"].get(pkg, "—") for m in provenance})) for pkg in ("numpy", "torch", "jax")
     )
-    hardware = (
-      ", ".join(sorted({m["gpu"].split(",")[0] for m in runs.values() if "gpu" in m}))
-      if device == "A100"
-      else "32 logical CPUs per worker"
-    )
+    hardware = ", ".join(sorted({m["gpu"].split(",")[0] for m in runs.values() if "gpu" in m}))
+    if device == "32-core CPU":
+      cores = bundle["provenance"].get("physical_cores")
+      hardware = f"{cores} physical cores" if cores else f"{bundle['provenance']['cpu_count']} logical CPUs per worker"
+    if gcp := bundle["provenance"].get("gcp"):
+      hardware += f" · GCP `{gcp['machine_type']}` in `{gcp['zone']}`"
     blocks.append("| " + " | ".join([device, hardware, *versions]) + " |")
     links = [f"[{key.replace(',', ', ')}]({m['run_url']})" for key, m in runs.items() if m.get("run_url")]
     if links:
@@ -341,7 +352,7 @@ def render_hardware(bundles):
   return "\n".join(blocks) + "\n\n" + "\n\n".join(jobs) + "\n\n" + render_failure_summary(bundles)
 
 
-def render_guide(bundles):
+def render_guide(bundles, *, check=False):
   gpu, cpu = (b["stages"]["guide"] for b in bundles)
   page = DOCS / "performance.md"
   release = bundles[0]["release"]
@@ -394,23 +405,53 @@ def render_guide(bundles):
       ("NumPy BLAS", None, t["NumPy BLAS"]),
     ],
   )
-  page.write_text(text)
+  _publish(page, text, check)
 
 
-def main():
-  assets = DOCS / "assets"
-  (assets / "release").mkdir(exist_ok=True)
-  bundles = [json.loads((assets / f"suite-{name}.json").read_text()) for name in ("a100", "cpu32")]
+def validate_release(bundles, version, changelog):
+  """Reject stale or mixed results before touching any published measurements."""
+  from benchmarks.__main__ import _row_failures
+
+  heading = re.search(r"^## (\S+)", changelog, re.M)
+  if not heading or heading[1] != version:
+    raise ValueError(f"First changelog entry must be {version}")
+  revision = bundles[0]["revision"]
+  if not re.fullmatch("[0-9a-f]{40}", revision):
+    raise ValueError("Expected a full measured Git commit")
   for bundle, device in zip(bundles, ("cuda", "cpu"), strict=True):
+    if bundle["release"] != f"v{version}" or bundle["revision"] != revision:
+      raise ValueError(f"Expected {device} bundle for v{version} at {revision}")
+    if bundle["scale"] != "suite" or bundle["failures"]:
+      raise ValueError(f"Expected a complete, successful {device} release suite")
+    if error := next(_row_failures(bundle["stages"]), None):
+      raise ValueError(f"Unexpected {device} measurement failure at {error['path']}")
+    if set(bundle["runs"]) != set(bundle["stages"]):
+      raise ValueError(f"Missing or extra {device} stage records")
+    for name, record in [("bundle", bundle), *bundle["runs"].items()]:
+      prov = record["provenance"]
+      if record["revision"] != revision or prov["device"] != device or prov["packages"]["parakeet"] != version:
+        raise ValueError(f"Wrong {device} revision, device or package version in {name}")
+      sha = prov.get("git_sha", "")
+      if (prov.get("gcp") or sha != "unknown") and (len(sha) < 7 or not revision.startswith(sha)):
+        raise ValueError(f"Measured {device} checkout does not match {revision} in {name}")
+      if device == "cpu" and prov.get("physical_cores", prov.get("cpu_count")) != 32:
+        raise ValueError(f"Expected a 32-core CPU allocation in {name}")
+    if device == "cuda" and any("A100" not in run.get("gpu", "") for run in bundle["runs"].values()):
+      raise ValueError("Expected an A100 for every CUDA stage")
     supported = {b.suite for b in BENCHMARKS if (b.supports_gpu if device == "cuda" else b.supports_cpu)}
     required = supported | {"guide", "pairwise" if device == "cuda" else "shape_reuse"}
     missing = required.difference(bundle["stages"])
     if missing:
       raise ValueError(f"{device} release bundle is missing {sorted(missing)}")
-  commits = {b["revision"] for b in bundles}
-  versions = {b["release"] for b in bundles}
-  if len(commits) != 1 or len(versions) != 1:
-    raise ValueError("Both hardware tiers must report the same release and commit")
+
+
+def main(*, check=False):
+  assets = DOCS / "assets"
+  bundles = [json.loads((assets / f"suite-{name}.json").read_text()) for name in ("a100", "cpu32")]
+  version = runpy.run_path(str(DOCS.parent / "parakeet" / "_version.py"))["__version__"]
+  validate_release(bundles, version, (DOCS.parent / "CHANGELOG.md").read_text(encoding="utf-8"))
+  if not check:
+    (assets / "release").mkdir(exist_ok=True)
   groups = collect(bundles)
   page = DOCS / "release-benchmarks.md"
   included = set()
@@ -423,7 +464,7 @@ def main():
         raise ValueError(f"Missing release measurements for {name}")
       included.add(name)
       for key, w in groups[name].items():
-        blocks.append(render(name, key, w, assets, bundles[0]["release"]))
+        blocks.append(render(name, key, w, assets, bundles[0]["release"], check=check))
     return match[0].split("\n", 1)[0] + "\n\n" + "\n\n".join(blocks) + "\n\n<!-- end measurements -->"
 
   rendered = re.sub(
@@ -443,12 +484,22 @@ def main():
     release,
     rendered,
   )
-  page.write_text(rendered)
+  _publish(page, rendered, check)
   readme = DOCS.parent / "README.md"
-  if readme.exists():
-    readme.write_text(re.sub(r"v\d+\.\d+\.\d+(?= release report)", release, readme.read_text()))
-  render_guide(bundles)
+  _publish(readme, re.sub(r"v\d+\.\d+\.\d+(?= release report)", release, readme.read_text(encoding="utf-8")), check)
+  render_guide(bundles, check=check)
+  for path, marker in (
+    (readme, f"{release} release report"),
+    (page, f"Parakeet {release} was measured"),
+    (DOCS / "performance.md", f"{release} CPU run uses"),
+  ):
+    if marker not in path.read_text(encoding="utf-8"):
+      raise ValueError(f"Missing current release reference in {path.name}")
 
 
 if __name__ == "__main__":
-  main()
+  parser = argparse.ArgumentParser(description=__doc__)
+  parser.add_argument(
+    "--check", action="store_true", help="Fail on stale release files without writing to the checkout"
+  )
+  main(check=parser.parse_args().check)
