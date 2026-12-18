@@ -722,3 +722,53 @@ def test_auto_footprint_cache_key_ignores_non_alloc_scalar_step_counter(monkeypa
   kf_t = mb.auto_footprint_cache_key(tuple(lf_t), spec=spec_f)
   kf_f = mb.auto_footprint_cache_key(tuple(lf_f), spec=spec_f)
   assert kf_t is not None and kf_f is not None and kf_t != kf_f
+
+
+def test_dynamic_body_analysis_reuses_only_matching_bounds(monkeypatch):
+  @par.jit
+  def dynamic(x, n):
+    return np.arange(x[0]), np.arange(n)
+
+  original = mb._analyze_body_footprint
+  walks = 0
+
+  def count_body(*args, **kwargs):
+    nonlocal walks
+    if "synth_counter" not in kwargs:
+      walks += 1
+    return original(*args, **kwargs)
+
+  monkeypatch.setattr(mb, "_analyze_body_footprint", count_body)
+
+  def call(x, n):
+    return mb.run_with_vram_budget(dynamic, (x, n), "c", auto_mode=True)
+
+  free = 65536
+  with override_cuda_mem_info(lambda: (free, 1048576)):
+    x = np.array([2, 0], dtype=np.int64)
+    np.testing.assert_array_equal(call(x, 8)[0], np.arange(2))
+    spec = dynamic.specializations[0]
+    assert walks == 1
+    x[0] = 19
+    np.testing.assert_array_equal(call(x, 8)[0], np.arange(19))
+    assert walks == 1
+    assert not getattr(spec, "_auto_peak_cache", None)
+
+    # Scheduling bounds enter the body analysis even when shapes match.
+    with par.options(num_threads=par.config.num_threads + 1):
+      np.testing.assert_array_equal(call(x, 8)[0], np.arange(19))
+    assert walks == 2
+    np.testing.assert_array_equal(call(x, 8)[0], np.arange(19))
+    assert walks == 3
+
+    # The unproven allocation still requires fresh budget admission.
+    free = 32
+    with pytest.raises(MemoryError, match="unknown allocation"):
+      call(x, 8)
+    free = 65536
+    for args in ((np.ones(16384, dtype=np.int64), 8), (x, 16384)):
+      with pytest.raises(MemoryError, match="unknown allocation"):
+        call(*args)
+
+    with pytest.raises(MemoryError, match="unknown allocation"):
+      mb.run_with_vram_budget(dynamic, (x, 8), "c", budget_override=free)
