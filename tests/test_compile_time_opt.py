@@ -81,6 +81,64 @@ def test_pch_built_reused_and_cleared(tmp_path, monkeypatch):
       assert list(tmp_path.glob("parakeet_*")) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="hidden pool symbols require ELF or Mach-O")
+def test_pool_object_reused_but_allocator_state_is_module_local(tmp_path, monkeypatch):
+  import ctypes
+
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  monkeypatch.setenv("PARAKEET_CPU_POOL_MB", "2")
+  if toolchain.get_toolchain().kind not in ("gcc", "clang"):
+    pytest.skip("needs a toolchain with hidden symbol support")
+
+  def build(name):
+    code = (
+      runtime_c.PRELUDE
+      + f"""
+PARAKEET_EXPORT void {name}(void) {{
+  void* p = parakeet_cpu_pool_alloc(PARAKEET_PAGE, 65536);
+  if (p) parakeet_cpu_pool_free(p, 65536);
+}}
+"""
+    )
+    return toolchain.load(toolchain.compile_shared(code, prelude=runtime_c.PRELUDE))
+
+  def count(lib):
+    stats = (ctypes.c_int64 * 3)()
+    lib.parakeet_cpu_pool_stats(stats)
+    return stats[0]
+
+  a = build("allocate_a")
+  (obj,) = tmp_path.glob("parakeet_pool_*.o")
+  original = obj.stat().st_mtime_ns
+  b = build("allocate_b")
+  assert obj.stat().st_mtime_ns == original
+  a.allocate_a()
+  assert (count(a), count(b)) == (1, 0)
+  b.allocate_b()
+  a.parakeet_cpu_pool_clear()
+  assert (count(a), count(b)) == (0, 1)
+  par.clear_cache()
+  assert not obj.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="hidden pool symbols require ELF or Mach-O")
+def test_pool_object_failure_retries_standalone_source(tmp_path, monkeypatch):
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  run = toolchain._run
+
+  def fail_pool(cmd, timeout):
+    if "-c" in cmd and any(str(arg).endswith("/pool.c") for arg in cmd):
+      raise OSError("object build failed")
+    return run(cmd, timeout)
+
+  monkeypatch.setattr(toolchain, "_run", fail_pool)
+  src = runtime_c.PRELUDE + "\nPARAKEET_EXPORT int answer(void) { return 42; }"
+  mod = toolchain.load(toolchain.compile_shared(src, prelude=runtime_c.PRELUDE))
+  assert mod.answer() == 42
+  assert mod.parakeet_cpu_pool_clear
+  assert not list(tmp_path.glob("parakeet_pool_*.o"))
+
+
 def test_pch_returns_none_on_msvc():
   fake_msvc = toolchain.Toolchain(cc=("cl.exe",), kind="msvc", version="MSVC 19", flags=("/O2",))
   assert toolchain._get_prelude_pch(fake_msvc, runtime_c.PRELUDE) is None

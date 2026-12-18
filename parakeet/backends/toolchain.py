@@ -238,6 +238,49 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
   return None
 
 
+def _module_support(tc: Toolchain, prelude: str) -> tuple[Path | None, tuple[str, ...]]:
+  """Compile allocator code once, linking private storage into each module."""
+  if os.name == "nt" or tc.kind not in ("gcc", "clang") or prelude != runtime_c.PRELUDE:
+    return _get_prelude_pch(tc, prelude), ()
+
+  # The split CPU build already defines a hidden ABI for the allocator. Use
+  # that ABI for single-unit builds too, retaining the per-module destructor.
+  definitions = "#define PARAKEET_ENTRY_UNIT\n" + prelude
+  declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
+  digest = hashlib.sha256(
+    "\0".join([definitions, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
+  ).hexdigest()[:24]
+  obj = cache_dir() / f"parakeet_pool_{digest}.o"
+
+  def build_pool() -> bool:
+    with tempfile.TemporaryDirectory(prefix="parakeet_pool_", dir=obj.parent) as d:
+      src = Path(d) / "pool.c"
+      tmp = Path(d) / obj.name
+      src.write_text(definitions)
+      proc = _run([*tc.cc, *tc.flags, "-c", str(src), "-o", str(tmp)], 60)
+      if proc.returncode != 0 or not tmp.is_file():
+        return False
+      _publish_file(tmp, obj)
+      return True
+
+  try:
+    if obj.is_file() and obj.stat().st_size:
+      pch = _get_prelude_pch(tc, declarations)
+    else:
+      from concurrent.futures import ThreadPoolExecutor
+
+      # Overlap the two one-time builds on the first cache miss. Only
+      # the calling thread takes the compiler lock.
+      with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(build_pool)
+        pch = _get_prelude_pch(tc, declarations)
+        if not pending.result():
+          return None, ()
+    return (pch, (str(obj),)) if pch is not None else (None, ())
+  except (OSError, RuntimeError, subprocess.TimeoutExpired):
+    return None, ()
+
+
 def _pch_flags(tc: Toolchain, pch: Path) -> tuple[str, ...]:
   if tc.kind == "clang":
     return ("-include-pch", str(pch))
@@ -313,14 +356,15 @@ def compile_shared(
           return out
       # Retry as one standalone source on toolchains without split-build support.
     pch: Path | None = None
+    support = ()
     if prelude is not None and not extra_flags and prelude in source:
-      pch = _get_prelude_pch(tc, prelude)
+      pch, support = _module_support(tc, prelude)
     with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
       src = Path(d) / f"parakeet_{tag}_{digest}.c"
       tmp_out = Path(d) / out.name
       if pch is not None:
         src.write_text(source.replace(prelude, "", 1))  # type: ignore[arg-type]
-        cmd = _link_cmd(tc, src, tmp_out, extra_flags, pre_flags=_pch_flags(tc, pch))
+        cmd = _link_cmd(tc, src, tmp_out, support, pre_flags=_pch_flags(tc, pch))
       else:
         src.write_text(source)
         cmd = _link_cmd(tc, src, tmp_out, extra_flags)
