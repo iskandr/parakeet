@@ -403,6 +403,38 @@ def test_merge_lut_signed_unsigned_duplicates_and_nulls():
   np.testing.assert_allclose(mm["rv"].values.data[0], 100.0)
 
 
+@pytest.mark.parametrize(
+  "keys",
+  [
+    [-(1 << 63), -(1 << 63) + 1, -(1 << 63)],
+    [(1 << 63) - 1, (1 << 63) - 2, (1 << 63) - 1],
+    [-(1 << 63), (1 << 63) - 1, -(1 << 63)],
+    [0, 65535, 0],
+    [0, 65536, 0],
+    [],
+  ],
+)
+def test_merge_preserves_first_match_across_integer_spans(keys):
+  left_keys = np.array([*keys, 42], dtype=np.int64)
+  right_keys = np.array(keys, dtype=np.int64)
+  left = ppd.DataFrame.from_dict({"k": left_keys})
+  right = ppd.DataFrame.from_dict({"k": right_keys, "rv": np.arange(len(keys), dtype=np.int64)})
+  for result in (left.merge(right, on="k", how="left"), _j_merge_left(left, right)):
+    rows = result["rv"].values
+    np.testing.assert_array_equal(rows.valid, [True] * len(keys) + [False])
+    np.testing.assert_array_equal(rows.data[rows.valid], [keys.index(k) for k in keys])
+
+
+def test_merge_masked_sparse_and_all_invalid():
+  left = ppd.DataFrame.from_dict({"k": np.array([1, 100001, 0], dtype=np.int64)})
+  for valid in ([False, True, True, True], [False] * 4):
+    keys = par.MaskedArray(np.array([1, 1, 100001, 1], dtype=np.int64), np.array(valid))
+    right = ppd.DataFrame.from_dict({"k": keys, "rv": np.arange(4, dtype=np.int64)})
+    rows = _j_merge_left(left, right)["rv"].values
+    np.testing.assert_array_equal(rows.valid, [valid[1], valid[2], False])
+    np.testing.assert_array_equal(rows.data[rows.valid], [1, 2] if valid[1] else [])
+
+
 def test_topk_nlargest_nsmallest_ties_nans_and_adversarial():
   rng = np.random.default_rng(27102)
   n = 20_000
@@ -499,10 +531,16 @@ def test_multikey_groupby_and_align_cuda_simulator_parity(monkeypatch):
   val = rng.normal(50.0, 5.0, size=n)
   df = ppd.DataFrame.from_dict({"k1": k1, "k2": k2, "val": val})
 
+  left = ppd.Series(val, "x", ppd.RowLabels((rng.permutation(n),), (None,)))
+  right = ppd.Series(val, "x", ppd.RowLabels((rng.permutation(n) + 128,), (None,)))
   with par.options(backend="multicore", verify=True):
     ref = _j_mk_groupby(df)
+    ref_idx, ref_diff = _j_align_sub(left, right)
   with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     got = _j_mk_groupby(df)
+    idx, diff = _j_align_sub(left, right)
+  np.testing.assert_array_equal(idx, ref_idx)
+  np.testing.assert_allclose(diff, ref_diff, equal_nan=True)
   np.testing.assert_array_equal(got["k1"].values, ref["k1"].values)
   np.testing.assert_array_equal(got["k2"].values, ref["k2"].values)
   np.testing.assert_allclose(got["val_sum"].values, ref["val_sum"].values, rtol=1e-9)

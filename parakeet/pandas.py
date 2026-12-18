@@ -241,85 +241,43 @@ def _merge_match_indices(lk_raw, rk_raw, lk_ok, rk_ok):
   binary search while matching stable ``argsort`` + ``searchsorted(side='left')``
   first-occurrence semantics identically.
   """
-  m_r = len(rk_raw)
-  if m_r == 0:
-    return np.zeros(len(lk_raw), dtype=np.bool_), np.zeros(len(lk_raw), dtype=np.int64), np.int64(0)
+  valid_r = rk_raw[rk_ok] if rk_ok is not None else rk_raw
+  m = np.int64(len(valid_r))
+  if m == 0:
+    return np.zeros(len(lk_raw), dtype=np.bool_), np.zeros(len(lk_raw), dtype=np.int64), m
 
   if not isinstance(lk_raw, RaggedArray) and not isinstance(rk_raw, RaggedArray):
-    if lk_raw.dtype.kind == "i" and rk_raw.dtype.kind == "i":
-      rk_i64 = rk_raw if rk_raw.dtype == np.int64 else rk_raw.astype(np.int64)
-      if rk_ok is not None:
-        rk_valid_vals = rk_i64[rk_ok]
-        has_valid_r = len(rk_valid_vals) > 0
-        kmin = np.min(rk_valid_vals) if has_valid_r else np.int64(0)
-        kmax = np.max(rk_valid_vals) if has_valid_r else np.int64(-1)
+    if lk_raw.dtype.kind == rk_raw.dtype.kind and rk_raw.dtype.kind in "iu":
+      # Widen before subtracting, including narrow integer keys. Flipping the
+      # sign bit maps signed bounds into unsigned sort order, so even the span
+      # from INT64_MIN to INT64_MAX can be tested without signed overflow.
+      dtype = np.int64 if rk_raw.dtype.kind == "i" else np.uint64
+      lo = np.min(valid_r).astype(dtype)
+      hi = np.max(valid_r).astype(dtype)
+      if rk_raw.dtype.kind == "i":
+        sign = np.uint64(1 << 63)
+        width = (hi.astype(np.uint64) ^ sign) - (lo.astype(np.uint64) ^ sign)
       else:
-        has_valid_r = True
-        kmin = np.min(rk_i64)
-        kmax = np.max(rk_i64)
-      if (
-        has_valid_r
-        and kmax >= kmin
-        and kmin > -1_000_000_000
-        and kmax < 1_000_000_000
-        and (kmax - kmin) < _DENSE_INT_FACTORIZE_MAX_SPAN
-      ):
-        span = kmax - kmin + np.int64(1)
-        r_pos = np.arange(m_r, dtype=np.int64)
-        rk_shifted = np.where(rk_ok, rk_i64 - kmin, np.int64(0)) if rk_ok is not None else (rk_i64 - kmin)
-        lut = scatter_reduce(span, rk_shifted, r_pos, op="min", where=rk_ok)
-        lk_i64 = lk_raw if lk_raw.dtype == np.int64 else lk_raw.astype(np.int64)
-        in_bounds = (lk_i64 >= kmin) & (lk_i64 <= kmax)
-        lk_shifted = np.where(in_bounds, lk_i64 - kmin, np.int64(0))
-        hit = lut[lk_shifted]
-        matched = in_bounds & (hit < m_r)
+        width = hi - lo
+      if width < np.uint64(_DENSE_INT_FACTORIZE_MAX_SPAN):
+        span = width.astype(np.int64) + np.int64(1)
+        rk = rk_raw if rk_raw.dtype == dtype else rk_raw.astype(dtype)
+        lk = lk_raw if lk_raw.dtype == dtype else lk_raw.astype(dtype)
+        safe_r = np.where(rk_ok, rk, lo) if rk_ok is not None else rk
+        offsets = (safe_r - lo).astype(np.int64)
+        right_rows = np.arange(len(rk), dtype=np.int64)
+        lut = scatter_reduce(span, offsets, right_rows, op="min", where=rk_ok)
+        in_bounds = (lk >= lo) & (lk <= hi)
         if lk_ok is not None:
-          matched = matched & lk_ok
-        right_idx = np.where(matched, hit, np.int64(0))
-        return matched, right_idx, np.int64(m_r)
-    elif lk_raw.dtype.kind == "u" and rk_raw.dtype.kind == "u":
-      rk_u64 = rk_raw if rk_raw.dtype == np.uint64 else rk_raw.astype(np.uint64)
-      if rk_ok is not None:
-        rk_valid_vals_u = rk_u64[rk_ok]
-        has_valid_u = len(rk_valid_vals_u) > 0
-        kmin_u = np.min(rk_valid_vals_u) if has_valid_u else np.uint64(0)
-        kmax_u = np.max(rk_valid_vals_u) if has_valid_u else np.uint64(0)
-      else:
-        has_valid_u = True
-        kmin_u = np.min(rk_u64)
-        kmax_u = np.max(rk_u64)
-      if has_valid_u and kmax_u >= kmin_u and (kmax_u - kmin_u) < np.uint64(_DENSE_INT_FACTORIZE_MAX_SPAN):
-        span = (kmax_u - kmin_u).astype(np.int64) + np.int64(1)
-        r_pos = np.arange(m_r, dtype=np.int64)
-        rk_shifted = (
-          np.where(rk_ok, (rk_u64 - kmin_u).astype(np.int64), np.int64(0))
-          if rk_ok is not None
-          else (rk_u64 - kmin_u).astype(np.int64)
-        )
-        lut = scatter_reduce(span, rk_shifted, r_pos, op="min", where=rk_ok)
-        lk_u64 = lk_raw if lk_raw.dtype == np.uint64 else lk_raw.astype(np.uint64)
-        in_bounds = (lk_u64 >= kmin_u) & (lk_u64 <= kmax_u)
-        lk_shifted = np.where(in_bounds, (lk_u64 - kmin_u).astype(np.int64), np.int64(0))
-        hit = lut[lk_shifted]
-        matched = in_bounds & (hit < m_r)
-        if lk_ok is not None:
-          matched = matched & lk_ok
-        right_idx = np.where(matched, hit, np.int64(0))
-        return matched, right_idx, np.int64(m_r)
+          in_bounds = in_bounds & lk_ok
+        hit = lut[(np.where(in_bounds, lk, lo) - lo).astype(np.int64)]
+        matched = in_bounds & (hit < len(rk))
+        return matched, np.where(matched, hit, np.int64(0)), m
 
-  # Filter out null right keys before sorting so null payload slots never shadow valid keys
-  if rk_ok is not None:
-    valid_r_rows = np.nonzero(rk_ok)[0]
-    rk_valid_vals = rk_raw[valid_r_rows]
-    order_v = np.argsort(rk_valid_vals)
-    rk_sorted = rk_valid_vals[order_v]
-    right_orig = valid_r_rows[order_v]
-  else:
-    right_orig = np.argsort(rk_raw)
-    rk_sorted = rk_raw[right_orig]
-  m = np.int64(len(rk_sorted))
-  if m == 0:
-    return np.zeros(len(lk_raw), dtype=np.bool_), np.zeros(len(lk_raw), dtype=np.int64), np.int64(0)
+  # Preserve the first valid row for duplicates on the sort path too.
+  order = np.argsort(valid_r, kind="mergesort")
+  rk_sorted = valid_r[order]
+  right_orig = np.nonzero(rk_ok)[0][order] if rk_ok is not None else order
   pos = np.searchsorted(rk_sorted, lk_raw).copy()
   in_bounds = pos < m
   safe_pos = np.where(in_bounds, pos, 0)
@@ -333,9 +291,9 @@ def _merge_match_indices(lk_raw, rk_raw, lk_ok, rk_ok):
 def _topk_indices(s: Series, k: int, *, largest: bool):
   """Return row indices of the top-``k`` largest or smallest elements of ``s`` (stable, NaNs/nulls last).
 
-  Uses an exact O(N) sample-pivot filter for numeric Series when ``0 < k <= 512``
-  and ``len(s) >= max(4096, 16 * k)``, avoiding full O(N log N) sorting while
-  preserving exact tie-breaking and NaN/null-last ordering.
+  A sampled threshold filters large numeric inputs in one pass. Sorting all
+  candidates, including threshold ties, is exact whenever at least k survive.
+  Use the full stable sort for small inputs or unhelpful samples.
   """
   n_total = len(s)
   if k <= 0 or n_total == 0:
@@ -353,16 +311,14 @@ def _topk_indices(s: Series, k: int, *, largest: bool):
     valid = vals.valid if isinstance(vals, MaskedArray) else None
     if raw.dtype.kind == "f":
       valid = ~np.isnan(raw) if valid is None else (valid & ~np.isnan(raw))
-    sample_target = np.int64(4096)
-    step = n_total // sample_target
-    sample_idx = np.arange(0, n_total, step, dtype=np.int64)
-    s_raw = raw[sample_idx]
+    step = n_total // 4096
+    s_raw = raw[::step]
     if valid is not None:
-      s_raw = s_raw[valid[sample_idx]]
+      s_raw = s_raw[valid[::step]]
     ns = len(s_raw)
     if ns >= 64:
       s_sorted = np.sort(s_raw)
-      margin = min(ns - 1, max(32, (k_eff * ns * 4) // n_total + 32))
+      margin = min(ns - 1, (k_eff * ns * 4) // n_total + 32)
       if largest:
         thresh = s_sorted[ns - 1 - margin]
         cand_mask = raw >= thresh
@@ -422,15 +378,6 @@ def _factorize_composite_columns(cols, *, keep_null_group: bool):
   Returns ``(codes_int64, n_groups, first_pos_by_group, key_valid_or_None)``.
   """
   n = len(cols[0])
-  if n == 0:
-    key_valid = None
-    if not keep_null_group:
-      for col in cols:
-        _, _, kv = _factorize_column(col)
-        if kv is not None:
-          key_valid = kv if key_valid is None else (key_valid & kv)
-    return np.empty(0, dtype=np.int64), 0, np.empty(0, dtype=np.int64), key_valid
-
   codes = np.zeros(n, dtype=np.int64)
   key_valid = None
   code_bound = np.int64(1)
@@ -452,21 +399,19 @@ def _factorize_composite_columns(cols, *, keep_null_group: bool):
       codes = ck.astype(np.int64)
       code_bound = stride
     else:
-      # Column 0 already yields dense codes in 0..code_bound-1 (<= n+1), so
-      # column 1 skips redundant re-factorization unless near int64 overflow.
-      if col_idx >= 2 and (
-        code_bound > np.int64(1_000_000_000) // stride or code_bound > np.int64(_DENSE_INT_FACTORIZE_MAX_SPAN) // stride
-      ):
-        uk_prev, codes = _factorize_int_array(codes)
-        code_bound = np.int64(max(len(uk_prev), 1))
-      elif col_idx == 1 and code_bound > np.int64(4_000_000_000) // stride:
+      # The first column is already dense. For subsequent columns,
+      # compress the observed prefixes before the product grows too large.
+      if col_idx >= 2 and code_bound > np.int64(_DENSE_INT_FACTORIZE_MAX_SPAN) // stride:
         uk_prev, codes = _factorize_int_array(codes)
         code_bound = np.int64(max(len(uk_prev), 1))
       codes = codes * stride + ck.astype(np.int64)
       code_bound = code_bound * stride
     col_idx = col_idx + 1
 
-  # O(N) parallel dense bucket fast path: avoids O(N log N) argsort and serial scatter loop.
+  if n == 0:
+    return codes, 0, np.empty(0, dtype=np.int64), key_valid
+
+  # The smallest row index in each occupied bucket identifies the group.
   if code_bound <= np.int64(_DENSE_INT_FACTORIZE_MAX_SPAN):
     row_idx = np.arange(n, dtype=np.int64)
     if not keep_null_group and key_valid is not None:
@@ -3308,9 +3253,9 @@ class DataFrame:
   def merge(self, right: DataFrame, on: str, how: str = "left", suffixes=("_x", "_y")):
     """Compiled keyed join (``how='left'`` or ``how='inner'``) on numeric or string keys.
 
-    Lowers cleanly onto ``np.argsort`` + ``np.searchsorted`` + ``IndexMap``
-    (plus ``IndexFilter`` for inner joins), working inside ``@par.jit`` with
-    numeric, ``MaskedArray``, and ``RaggedArray`` key and payload columns.
+    Each left row matches the first valid right row with the same key.
+    Bounded integer keys use a direct lookup table. Wider key ranges use
+    a stable sort and binary search. Null keys never match.
     """
     if how != "left" and how != "inner":
       raise ValueError(f"merge() supports how='left' or 'inner', got {how!r}")
@@ -3765,20 +3710,18 @@ def align_rows(left, right, nl, nr):
     n_unique = np.max(codes) + np.int64(1)
 
   lhs, rhs = codes[:nl], codes[nl:]
-  # O(N) parallel unique-index fast path (avoids argsorts, searchsorted, and serial nested loop).
   if n_unique > 0:
-    ones_l = np.ones(nl, dtype=np.int64)
-    ones_r = np.ones(nr, dtype=np.int64)
-    lc = scatter_reduce(n_unique, lhs, ones_l, op="add")
-    rc = scatter_reduce(n_unique, rhs, ones_r, op="add")
-    if np.max(lc) <= 1 and np.max(rc) <= 1:
-      lg_raw = scatter_reduce(n_unique, lhs, np.arange(nl, dtype=np.int64), op="min")
-      rg_raw = scatter_reduce(n_unique, rhs, np.arange(nr, dtype=np.int64), op="min")
-      lg = np.where(lc > 0, lg_raw, nl)
-      rg = np.where(rc > 0, rg_raw, nr)
+    # Each occupied bucket contributes one first position. A side is
+    # unique exactly when all of its rows occupy different buckets.
+    lg_raw = scatter_reduce(n_unique, lhs, np.arange(nl, dtype=np.int64), op="min")
+    rg_raw = scatter_reduce(n_unique, rhs, np.arange(nr, dtype=np.int64), op="min")
+    has_left, has_right = lg_raw < nl, rg_raw < nr
+    if np.sum(has_left) == nl and np.sum(has_right) == nr:
+      lg = np.where(has_left, lg_raw, nl)
+      rg = np.where(has_right, rg_raw, nr)
       if lvl_idx == 1 and level0_kv is None:
         return RowLabels((level0_keys,), names), lg, rg
-      rows = np.where(lc > 0, lg, nl + rg)
+      rows = np.where(has_left, lg, nl + rg)
       return RowLabels(all_levels, names).take(rows), lg, rg
 
   lorder, rorder = np.argsort(lhs, kind="mergesort"), np.argsort(rhs, kind="mergesort")
