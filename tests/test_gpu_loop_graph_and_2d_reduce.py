@@ -57,6 +57,7 @@ def _compile_cuda_and_inspect(fn, *args, **kwargs):
     res = orig_analyze(self)
     stats["graph_safe"] = self.graph_safe
     stats["n_dev_slots"] = self._total_dev_slots
+    stats["dynamic_device_allocations"] = sum(slot < 0 for slot in self.dev_only_bufs.values())
     return res
 
   lowering.lower = spy_lower
@@ -69,6 +70,23 @@ def _compile_cuda_and_inspect(fn, *args, **kwargs):
     pipeline.lower = orig_lower
     c_backend.HostEmitter._analyze_device_temps = orig_analyze
   return out, stats
+
+
+def test_gpu_zeroed_loop_workspace_uses_dynamic_device_allocation(cuda_sim):
+  from benchmarks.scientific_suite import kmeans_step_numpy
+
+  rng = np.random.default_rng(51)
+  points = rng.standard_normal((257, 7), dtype=np.float32)
+  centers = points[:5].copy()
+  labels = np.argmin(np.sum((points[:, None, :] - centers[None, :, :]) ** 2, axis=-1), axis=1)
+  expected = np.stack([points[labels == i].mean(axis=0) for i in range(len(centers))])
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
+    run = par.jit(kmeans_step_numpy.fn)
+    result, stats = _compile_cuda_and_inspect(run, points, centers)
+    assert stats["dynamic_device_allocations"] > 0
+    assert stats["n_dev_slots"] > 0
+    np.testing.assert_allclose(result, expected, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(run(-points, -centers), -expected, rtol=1e-4, atol=1e-6)
 
 
 def test_gpu_loop_carried_scalar_reduction_stays_on_device(cuda_sim):
