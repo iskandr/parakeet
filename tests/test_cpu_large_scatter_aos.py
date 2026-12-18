@@ -162,3 +162,22 @@ def test_non_commutative_sparse_empty_and_oob_edge_cases():
   idx_oob[7777] = 20
   with pytest.raises(IndexError):
     _multi_same_dtype_scatter(idx_oob, v_neg, v_neg, v_neg, 16, _backend="multicore")
+
+
+def test_serial_fallback_keeps_custom_combiner_in_one_worker():
+  # A sparse destination rules out private copies even above the work threshold.
+  from parakeet.syntax import ir
+
+  idx = np.arange(8192, dtype=np.int64) % 37
+  vals = np.arange(len(idx), dtype=np.float64)
+  args = (idx, vals, 32768)
+  expected = _custom_multi_field_fold_scatter(*args, _backend="c")
+  with par.options(backend="multicore", num_threads=4):
+    actual = _custom_multi_field_fold_scatter(*args)
+    fn = _custom_multi_field_fold_scatter.specialize(*args).function
+  for x, y in zip(actual, expected, strict=True):
+    np.testing.assert_array_equal(x, y)
+  assert any(
+    isinstance(stmt, ir.ParLoop) and isinstance(stmt.nchunks, ir.Const) and stmt.nchunks.value == 1
+    for stmt in ir.walk_stmts(fn.body)
+  )

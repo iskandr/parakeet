@@ -4896,7 +4896,14 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 
   sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc)
   par.extend(ir.Release(buf) for buf in private)
-  lp.emit(If(can_priv, par, seq))
+  # The work and memory limits can select the serial path even for large
+  # inputs. Keep its loop in a separately optimized worker so that dispatch
+  # alone doesn't force full optimization of a large entry function.
+  fallback = []
+  lp.sub(fallback).parallel(
+    total, lambda inner, _chunk, _start, _stop: inner.block.extend(seq), kind="reduce", nchunks=ONE, loc=s.loc
+  )
+  lp.emit(If(can_priv, par, fallback))
 
 
 # ---------------------------------------------------------------------------
