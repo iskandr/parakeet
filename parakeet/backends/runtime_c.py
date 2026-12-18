@@ -623,6 +623,17 @@ PARAKEET_OUTLINE void parakeet_fail(parakeet_call* rt, int32_t id, int64_t a0, i
   }
 }
 
+/* A split CPU build still has just one pool, lock and destructor per module. */
+#if defined(PARAKEET_WORKER_UNIT)
+__attribute__((visibility("hidden"))) void* parakeet_cpu_pool_alloc(size_t align, size_t size);
+__attribute__((visibility("hidden"))) void parakeet_cpu_pool_free(void* p, size_t size);
+#else
+#if defined(PARAKEET_ENTRY_UNIT)
+#define PARAKEET_POOL_LINKAGE __attribute__((visibility("hidden")))
+#else
+#define PARAKEET_POOL_LINKAGE static
+#endif
+
 static void* parakeet_aligned_alloc(size_t align, size_t size) {
 #if defined(_WIN32)
   return _aligned_malloc(size, align);
@@ -724,7 +735,7 @@ static void parakeet_cpu_pool_fini(void) {
 }
 #endif
 
-static void* parakeet_cpu_pool_alloc(size_t align, size_t size) {
+PARAKEET_POOL_LINKAGE void* parakeet_cpu_pool_alloc(size_t align, size_t size) {
   if (align == PARAKEET_PAGE && size >= PARAKEET_POOL_MIN_BYTES && size <= PARAKEET_POOL_MAX_ITEM) {
     void* hit = NULL;
     parakeet_pool_acquire();
@@ -752,7 +763,7 @@ static void* parakeet_cpu_pool_alloc(size_t align, size_t size) {
   return p;
 }
 
-static void parakeet_cpu_pool_free(void* p, size_t size) {
+PARAKEET_POOL_LINKAGE void parakeet_cpu_pool_free(void* p, size_t size) {
   if (!p) return;
   if (size < PARAKEET_POOL_MIN_BYTES || size > PARAKEET_POOL_MAX_ITEM || (size & (PARAKEET_PAGE - 1)) != 0) {
     parakeet_aligned_free(p);
@@ -786,6 +797,7 @@ static void parakeet_cpu_pool_free(void* p, size_t size) {
   for (int i = 0; i < n_evict; ++i) parakeet_aligned_free(evicted[i]);
   if (!stored) parakeet_aligned_free(p);
 }
+#endif
 
 PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
@@ -906,8 +918,10 @@ PARAKEET_OUTLINE void parakeet_release(parakeet_buf** pb) {
   if (b) { *pb = NULL; parakeet_drop(b); }
 }
 
+#ifndef PARAKEET_WORKER_UNIT
 /* Called from Python when the last NumPy view of a result goes away. */
 PARAKEET_EXPORT void parakeet_decref(void* b) { parakeet_drop((parakeet_buf*)b); }
+#endif
 
 typedef int32_t (*parakeet_device_fn_early)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
 
