@@ -27,7 +27,7 @@
     
     
       
-        <title>Performance - Parakeet</title>
+        <title>Performance - Parakeet v1.53.35</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.35" class="md-header__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet
+            Parakeet v1.53.35
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet" class="md-nav__button md-logo" aria-label="Parakeet" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.35" class="md-nav__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet
+    Parakeet v1.53.35
   </label>
   
     <div class="md-nav__source">
@@ -696,6 +696,17 @@
     <span class="md-ellipsis">
       
         Where Parakeet excels vs. where to watch out
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#first-call-and-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        First call and reuse
       
     </span>
   </a>
@@ -1781,6 +1792,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#first-call-and-reuse" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        First call and reuse
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#cpu-microbenchmarks" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1938,6 +1960,17 @@ Earlier hardware baselines live in the <a href="../benchmarks-archive/">benchmar
 </tr>
 </tbody>
 </table>
+<h2 id="first-call-and-reuse">First call and reuse<a class="headerlink" href="#first-call-and-reuse" title="Permanent link">&para;</a></h2>
+<p>Measure the first call to a fresh specialization and the median of repeated
+calls separately. Synchronize the GPU before ending each measurement.
+The first call includes compilation, any deferred CUDA work and execution.
+Adding <a href="../api/#parakeet.Specialization">specialization time</a> again would
+count some of that time twice.</p>
+<p>If an optimization adds 362 ms to the first call and saves 13.65 ms on
+each later call, it pays back after <code>ceil(362 / 13.65) = 27</code> additional
+calls. These figures come from the <a href="https://github.com/iskandr/parakeet/pull/596">A100 alignment measurements</a>.
+Apply the calculation separately whenever a new dtype, rank or other
+specialization requires a fresh compilation.</p>
 <h2 id="cpu-microbenchmarks">CPU microbenchmarks<a class="headerlink" href="#cpu-microbenchmarks" title="Permanent link">&para;</a></h2>
 <p>The v1.53.35 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.

@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet</title>
+        <title>API - Parakeet v1.53.35</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet" class="md-header__button md-logo" aria-label="Parakeet" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.35" class="md-header__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet
+            Parakeet v1.53.35
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet" class="md-nav__button md-logo" aria-label="Parakeet" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.35" class="md-nav__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet
+    Parakeet v1.53.35
   </label>
   
     <div class="md-nav__source">
@@ -10983,7 +10983,12 @@ using the specialization's sampled dimensions and cached on this
 
     </div>
 
-</div><hr />
+</div><p>For a function <code>f</code> compiled with <a href="#parakeet.jit"><code>@par.jit</code></a>, inspect
+<code>f.specialize(x).compile_phases_ms</code> to see how long Parakeet spent on
+elaboration, optimization, lowering and backend construction. The
+<code>total_compile_ms</code> field measures specialization through the backend build.
+CUDA can compile device code later, during the <a href="../performance/#first-call-and-reuse">first call</a>.</p>
+<hr />
 <h2 id="automatic-differentiation">Automatic differentiation<a class="headerlink" href="#automatic-differentiation" title="Permanent link">&para;</a></h2>
 
 
