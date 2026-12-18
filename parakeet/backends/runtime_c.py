@@ -310,6 +310,11 @@ PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
   return (x >= 0.0f && x < 18446744073709551616.0f) ? (uint64_t)x : (uint64_t)parakeet_f2i64f(x);
 }
 #if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__FMA__) || defined(__aarch64__) || defined(__ARM_FEATURE_FMA))
+#define PARAKEET_FMAF(a, b, c) __builtin_fmaf((a), (b), (c))
+#else
+#define PARAKEET_FMAF(a, b, c) ((a) * (b) + (c))
+#endif
 /* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
    full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
 PARAKEET_INLINE float parakeet_simd_expf(float x) {
@@ -317,15 +322,15 @@ PARAKEET_INLINE float parakeet_simd_expf(float x) {
   float z = xc * 1.44269504088896341f;
   int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
   float kf = (float)k;
-  float r = (xc - kf * 0.693145751953125f) - kf * 1.4286068203094172e-6f;
+  float r = PARAKEET_FMAF(kf, -1.4286068203094172e-6f, PARAKEET_FMAF(kf, -0.693145751953125f, xc));
   float p = 0.0001984127f;
-  p = p * r + 0.0013888889f;
-  p = p * r + 0.0083333338f;
-  p = p * r + 0.0416666679f;
-  p = p * r + 0.1666666716f;
-  p = p * r + 0.5f;
-  p = p * r + 1.0f;
-  p = p * r + 1.0f;
+  p = PARAKEET_FMAF(p, r, 0.0013888889f);
+  p = PARAKEET_FMAF(p, r, 0.0083333338f);
+  p = PARAKEET_FMAF(p, r, 0.0416666679f);
+  p = PARAKEET_FMAF(p, r, 0.1666666716f);
+  p = PARAKEET_FMAF(p, r, 0.5f);
+  p = PARAKEET_FMAF(p, r, 1.0f);
+  p = PARAKEET_FMAF(p, r, 1.0f);
   int32_t k1 = k >> 1;
   int32_t k2 = k - k1;
   uint32_t u1 = (uint32_t)(k1 + 127) << 23;

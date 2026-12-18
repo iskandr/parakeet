@@ -564,7 +564,10 @@ class HostEmitter(CFamilyEmitter):
       out.append(f"{cpad}#if defined(__clang__)")
       out.append(f"{cpad}#pragma clang loop vectorize(enable)")
       out.append(f"{cpad}#elif defined(__GNUC__)")
-      out.append(f"{cpad}#pragma GCC ivdep")
+      if toolchain.supports_simd_pragmas():
+        out.append(f"{cpad}#pragma omp simd")
+      else:
+        out.append(f"{cpad}#pragma GCC ivdep")
       out.append(f"{cpad}#endif")
       out.append(f"{cpad}for (int64_t {v_idx} = 0; {v_idx} < INT64_C({width}); ++{v_idx}) {{")
       saved_lane = self._lane_var_exprs

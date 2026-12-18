@@ -2784,29 +2784,37 @@ def _proven_in_range_inner(
           )
           if ceil_gap is not None and ceil_gap >= 0:
             return True
-  # 4. Affine shift of a single bounded loop variable: v + off or off - v where lo <= v < hi
+  # 4. Affine shift of a bounded loop variable: v + off or off - v where lo <= v < hi
+  #    Try each linear bounded loop variable (supports nested triangular loops like j = (i + 1) + k).
   aff = facts.affine(e)
-  v_hit: tuple[int, int] | None = None
+  v_candidates: list[tuple[int, int]] = []
+  has_nonlinear_rb = False
   for term, coeff in aff.terms:
     if len(term) == 1 and term[0][0] == "v" and term[0][1] in range_bounds:
-      if v_hit is not None or coeff not in (1, -1):
-        v_hit = None
-        break
-      v_hit = (term[0][1], coeff)
+      if coeff in (1, -1):
+        v_candidates.append((term[0][1], coeff))
     elif any(k == "v" and uid in range_bounds for k, uid in term):
-      v_hit = None
+      has_nonlinear_rb = True
       break
-  if v_hit is not None:
-    v_uid, coeff = v_hit
-    lo, hi = range_bounds[v_uid]
-    v_var = facts.vars_by_uid.get(v_uid)
-    if v_var is not None:
+  if not has_nonlinear_rb:
+    for v_uid, coeff in v_candidates:
+      lo, hi = range_bounds[v_uid]
+      v_var = facts.vars_by_uid.get(v_uid)
+      if v_var is None:
+        continue
       hi_eff = _unwrap_loop_hi_max0(hi, local_defs, facts) if _is_expr_nonneg_sym(lo, facts) else hi
       if coeff == 1:
         off = isub(e, v_var)
         lo_shifted = iadd(lo, off)
         hi_shifted = iadd(hi_eff, off)
-        if _is_expr_nonneg_sym(lo_shifted, facts) and _is_expr_nonneg_sym(isub(n_expr, hi_shifted), facts):
+        lo_ok = _is_expr_nonneg_sym(lo_shifted, facts) or (
+          (_affine_lower_bound_uncond(lo_shifted, facts, nonneg_uids) or -1) >= 0
+        )
+        hi_gap = isub(n_expr, hi_shifted)
+        hi_ok = _is_expr_nonneg_sym(hi_gap, facts) or (
+          (_affine_lower_bound_uncond(hi_gap, facts, nonneg_uids) or -1) >= 0
+        )
+        if lo_ok and hi_ok:
           return True
       else:
         off = iadd(e, v_var)
@@ -2950,23 +2958,59 @@ def _elim_inner_bounds_block(
     if isinstance(st, (IndexMap, IndexScatter)):
       inner_bd = dict(bound_dims)
       inner_rb = dict(range_bounds)
+      inner_nn = set(nonneg_uids or ())
       for v, d in zip(st.index, st.shape, strict=True):
         facts.note_var(v)
         inner_bd[v.uid] = d
         inner_rb[v.uid] = (ZERO, d)
-      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin, nonneg_uids)
+        inner_nn.add(v.uid)
+      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
       out.append(st)
       continue
     if isinstance(st, IndexReduce):
       inner_bd = dict(bound_dims)
       inner_rb = dict(range_bounds)
+      inner_nn = set(nonneg_uids or ())
       for v, d in zip(st.index, st.shape, strict=True):
         facts.note_var(v)
         inner_bd[v.uid] = d
         inner_rb[v.uid] = (ZERO, d)
+        inner_nn.add(v.uid)
       if st.pre:
-        changed |= _elim_inner_bounds_block(st.pre, inner_bd, inner_rb, facts, ldefs, pin, nonneg_uids)
-      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin, nonneg_uids)
+        changed |= _elim_inner_bounds_block(st.pre, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
+      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
+      out.append(st)
+      continue
+    if isinstance(st, (IndexFilter, ir.IndexScan)):
+      inner_bd = dict(bound_dims)
+      inner_rb = dict(range_bounds)
+      inner_nn = set(nonneg_uids or ())
+      facts.note_var(st.index)
+      inner_bd[st.index.uid] = st.n
+      inner_rb[st.index.uid] = (ZERO, st.n)
+      inner_nn.add(st.index.uid)
+      changed |= _elim_inner_bounds_block(st.body, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
+      if isinstance(st, ir.IndexScan) and st.emit:
+        changed |= _elim_inner_bounds_block(st.emit, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
+      out.append(st)
+      continue
+    if isinstance(st, ir.IndexExpand):
+      inner_bd = dict(bound_dims)
+      inner_rb = dict(range_bounds)
+      inner_nn = set(nonneg_uids or ())
+      facts.note_var(st.index)
+      inner_bd[st.index.uid] = st.n
+      inner_rb[st.index.uid] = (ZERO, st.n)
+      inner_nn.add(st.index.uid)
+      changed |= _elim_inner_bounds_block(st.count_body, inner_bd, inner_rb, facts, ldefs, pin, inner_nn)
+      emit_bd = dict(inner_bd)
+      emit_rb = dict(inner_rb)
+      emit_nn = set(inner_nn)
+      facts.note_var(st.emit_index)
+      emit_bd[st.emit_index.uid] = st.count
+      emit_rb[st.emit_index.uid] = (ZERO, st.count)
+      emit_nn.add(st.emit_index.uid)
+      changed |= _elim_inner_bounds_block(st.emit_body, emit_bd, emit_rb, facts, ldefs, pin, emit_nn)
       out.append(st)
       continue
     out.append(st)
@@ -3566,12 +3610,26 @@ def normalize_block(
       if promoted is not None:
         s = promoted
         changed = True
+    if isinstance(s, ir.IndexExpand):
+      local.note_var(s.index)
+      ebdims = {s.index.uid: s.n}
+      erbounds = {s.index.uid: (ZERO, s.n)}
+      enn = set(nonneg_uids or ()) | {s.index.uid}
+      if _elim_inner_bounds_block(s.count_body, ebdims, erbounds, local, nonneg_uids=enn):
+        changed = True
+      local.note_var(s.emit_index)
+      ebdims_e = {**ebdims, s.emit_index.uid: s.count}
+      erbounds_e = {**erbounds, s.emit_index.uid: (ZERO, s.count)}
+      enn_e = enn | {s.emit_index.uid}
+      if _elim_inner_bounds_block(s.emit_body, ebdims_e, erbounds_e, local, nonneg_uids=enn_e):
+        changed = True
     if isinstance(s, IndexMap):
       s.body[:], ic = _if_convert_scalar_block(s.body, set())
       changed |= ic
       bdims = {v.uid: d for v, d in zip(s.index, s.shape, strict=True)}
       rbounds = {v.uid: (ZERO, d) for v, d in zip(s.index, s.shape, strict=True)}
-      if _elim_inner_bounds_block(s.body, bdims, rbounds, local, nonneg_uids=nonneg_uids):
+      mnn = set(nonneg_uids or ()) | {v.uid for v in s.index}
+      if _elim_inner_bounds_block(s.body, bdims, rbounds, local, nonneg_uids=mnn):
         changed = True
       if simplify_euclidean_divmod_map(s, local):
         changed = True

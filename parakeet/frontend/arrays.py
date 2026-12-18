@@ -595,11 +595,56 @@ class ArrayMixin:
       root = parent[root]
     return root
 
+  def _dim_atom(self, e: Expr, _depth: int = 0) -> tuple:
+    if isinstance(e, Const) and not isinstance(e.value, bool):
+      return ("c", int(e.value))
+    if isinstance(e, Var):
+      r = self._find(e.uid)
+      if _depth < 6:
+        d = self.pure_defs.get(e.uid) or self.pure_defs.get(r)
+        if isinstance(d, ops.Prim) and len(d.args) == 2 and d.op in ("add", "sub", "max", "min"):
+          a0, a1 = d.args
+          if d.op == "sub" and isinstance(a1, Const) and not isinstance(a1.value, bool):
+            k0, k1 = self._dim_atom(a0, _depth + 1), ("c", -int(a1.value))
+            return ("add", tuple(sorted((k0, k1), key=repr)))
+          k0, k1 = self._dim_atom(a0, _depth + 1), self._dim_atom(a1, _depth + 1)
+          if d.op in ("add", "max", "min"):
+            return (d.op, tuple(sorted((k0, k1), key=repr)))
+          return (d.op, (k0, k1))
+      return ("v", r)
+    if _depth < 6 and isinstance(e, ops.Prim) and len(e.args) == 2 and e.op in ("add", "sub", "max", "min"):
+      a0, a1 = e.args
+      if e.op == "sub" and isinstance(a1, Const) and not isinstance(a1.value, bool):
+        k0, k1 = self._dim_atom(a0, _depth + 1), ("c", -int(a1.value))
+        return ("add", tuple(sorted((k0, k1), key=repr)))
+      k0, k1 = self._dim_atom(a0, _depth + 1), self._dim_atom(a1, _depth + 1)
+      if e.op in ("add", "max", "min"):
+        return (e.op, tuple(sorted((k0, k1), key=repr)))
+      return (e.op, (k0, k1))
+    return ("e", id(e))
+
+  def _bcast_leaf_set(self, e: Expr) -> frozenset | None:
+    if isinstance(e, Var):
+      r = self._find(e.uid)
+      hit = self.bcast_leaves.get(e.uid) or self.bcast_leaves.get(r)
+      if hit is not None:
+        return hit
+      return frozenset((self._dim_atom(e),))
+    return None
+
   def dim_equal(self, a: Expr, b: Expr) -> bool:
     if same(a, b):
       return True
     if isinstance(a, Var) and isinstance(b, Var):
-      return self._find(a.uid) == self._find(b.uid)
+      ra, rb = self._find(a.uid), self._find(b.uid)
+      if ra == rb:
+        return True
+      la = self.bcast_leaves.get(a.uid) or self.bcast_leaves.get(ra)
+      lb = self.bcast_leaves.get(b.uid) or self.bcast_leaves.get(rb)
+      if la is not None and lb is not None and la == lb:
+        return True
+      if (a.uid in self.pure_defs or ra in self.pure_defs) and (b.uid in self.pure_defs or rb in self.pure_defs):
+        return self._dim_atom(a) == self._dim_atom(b)
     return False
 
   def assume_equal(self, a: Expr, b: Expr) -> None:
@@ -1001,11 +1046,33 @@ class ArrayMixin:
       self.check(cmp("eq", a, b), "ValueError", msg, a, b)
       self.assume_equal(a, b)
       return a
+    la = self._bcast_leaf_set(a)
+    lb = self._bcast_leaf_set(b)
+    if la is not None and lb is not None:
+      merged = la | lb
+      if merged == la:
+        return a
+      if merged == lb:
+        return b
+      hit = self.bcast_by_leaves.get(merged)
+      if hit is not None:
+        res_v, blk_id = hit
+        if blk_id == id(self.block) or blk_id in self._enclosing_blocks:
+          return res_v
     ok = lor(cmp("eq", a, b), lor(cmp("eq", a, 1), cmp("eq", b, 1)))
     self.check(ok, "ValueError", msg, a, b)
+    if isinstance(a, Const) and not isinstance(a.value, bool) and a.value != 1:
+      return a
+    if isinstance(b, Const) and not isinstance(b.value, bool) and b.value != 1:
+      return b
     res = self.tmp(ops.select(cmp("eq", a, 1), b, a), "dim")
-    if isinstance(res, Var) and self.is_nonneg(a) and self.is_nonneg(b):
-      self.nonneg.add(res.uid)
+    if isinstance(res, Var):
+      if self.is_nonneg(a) and self.is_nonneg(b):
+        self.nonneg.add(res.uid)
+      if la is not None and lb is not None:
+        merged = la | lb
+        self.bcast_leaves[res.uid] = merged
+        self.bcast_by_leaves[merged] = (res, id(self.block))
     return res
 
   def broadcast_shapes(self, shapes: Sequence[Sequence[Expr]], what: str = "operands") -> tuple[Expr, ...]:
@@ -1179,11 +1246,27 @@ class ArrayMixin:
         stop = dim if sl.stop is None else self._slice_bound(sl.stop, dim, ZERO, True)
         if sl.start is None and sl.stop is None and step.value == 1:
           return ZERO, ONE, dim
-        dist = self.tmp(isub(stop, start), "dist")
-        if step.value == 1:
-          length = dist if sl.start is None else imax(dist, 0)
+        if (
+          step.value == 1
+          and sl.stop is None
+          and isinstance(start, ops.Prim)
+          and start.op == "min"
+          and len(start.args) == 2
+          and isinstance(start.args[0], Const)
+          and not isinstance(start.args[0].value, bool)
+          and start.args[0].value >= 0
+          and same(start.args[1], dim)
+          and self.is_nonneg(dim)
+        ):
+          # Canonicalize ``x[k:]`` length to ``max(dim - k, 0)``, matching ``x[:-k]``.
+          k_off = int(start.args[0].value)
+          length = dim if k_off == 0 else imax(iadd(dim, Const(-k_off, I)), ZERO)
         else:
-          length = ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), step), ONE), ZERO)
+          dist = self.tmp(isub(stop, start), "dist")
+          if step.value == 1:
+            length = dist if sl.start is None else imax(dist, 0)
+          else:
+            length = ops.select(cmp("gt", dist, ZERO), iadd(idiv(isub(dist, ONE), step), ONE), ZERO)
         length = self.tmp(length, "len")
       else:
         neg = Const(-1, I)

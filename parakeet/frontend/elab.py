@@ -477,6 +477,9 @@ class Elaborator(ArrayMixin):
     self.nonneg: set[int] = _TrackedSet()
     self.not_one: set[int] = _TrackedSet()
     self.facts: dict[int, int] = _TrackedDict()
+    self.bcast_leaves: dict[int, frozenset] = _TrackedDict()
+    self.bcast_by_leaves: dict[frozenset, tuple[Var, int]] = _TrackedDict()
+    self._enclosing_blocks: list[int] = []
     self._fact_log: list = []
     self._fact_depth: int = 0
     self.upper: dict[int, Expr] = {}
@@ -542,6 +545,8 @@ class Elaborator(ArrayMixin):
       self.facts._log = log  # type: ignore[attr-defined]
       self.nonneg._log = log  # type: ignore[attr-defined]
       self.not_one._log = log  # type: ignore[attr-defined]
+      self.bcast_leaves._log = log  # type: ignore[attr-defined]
+      self.bcast_by_leaves._log = log  # type: ignore[attr-defined]
       return 0
     return len(self._fact_log)
 
@@ -570,6 +575,8 @@ class Elaborator(ArrayMixin):
       self.facts._log = None  # type: ignore[attr-defined]
       self.nonneg._log = None  # type: ignore[attr-defined]
       self.not_one._log = None  # type: ignore[attr-defined]
+      self.bcast_leaves._log = None  # type: ignore[attr-defined]
+      self.bcast_by_leaves._log = None  # type: ignore[attr-defined]
 
   def _replay_facts(self, delta: list) -> None:
     for entry in delta:
@@ -586,7 +593,13 @@ class Elaborator(ArrayMixin):
         entry[1].discard(entry[2])
 
   def save_facts(self):
-    return dict(self.facts), set(self.nonneg), set(self.not_one)
+    return (
+      dict(self.facts),
+      set(self.nonneg),
+      set(self.not_one),
+      dict(self.bcast_leaves),
+      dict(self.bcast_by_leaves),
+    )
 
   def restore_facts(self, saved) -> None:
     self.facts.clear()
@@ -595,6 +608,10 @@ class Elaborator(ArrayMixin):
     self.nonneg.update(saved[1])
     self.not_one.clear()
     self.not_one.update(saved[2])
+    self.bcast_leaves.clear()
+    self.bcast_leaves.update(saved[3])
+    self.bcast_by_leaves.clear()
+    self.bcast_by_leaves.update(saved[4])
 
   @contextlib.contextmanager
   def in_block(
@@ -602,6 +619,7 @@ class Elaborator(ArrayMixin):
   ):
     saved_block, saved_scope = self.block, self.scope
     fact_mark = self._push_fact_scope()
+    self._enclosing_blocks.append(id(saved_block))
     self.block = blk
     if scope is not None:
       self.scope = scope
@@ -624,6 +642,7 @@ class Elaborator(ArrayMixin):
       self.loop_depth -= loop
       self.par_depth -= par
       self.block, self.scope = saved_block, saved_scope
+      self._enclosing_blocks.pop()
       self._pop_fact_scope(fact_mark, rollback=True)
 
   @contextlib.contextmanager
