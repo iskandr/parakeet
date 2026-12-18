@@ -86,6 +86,13 @@ For conceptual walkthroughs of how these IRs fit together, see
 
 ::: parakeet.syntax.ir.IndexScan
 
+For example, a cumulative sum produces one prefix per input element.
+When the compiler proves the combiner associative, CUDA can use a
+[`ChainedScanPlan`](#parakeet.syntax.ir.ChainedScanPlan) to compute these
+prefixes in one kernel. A block reads earlier tiles’ partial results in
+order, so the combiner need not commute. See the
+[lowering conditions](https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/lowering.py#L1218).
+
 ::: parakeet.syntax.ir.IndexWavefront
 
 ::: parakeet.syntax.ir.IndexFilter

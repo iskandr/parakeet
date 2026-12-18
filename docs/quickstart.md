@@ -47,6 +47,10 @@ rms(x)                      # subsequent calls: cached native code
 rms(x.astype(np.float32))   # separate float32 specialization
 ```
 
+To inspect compilation time, run `rms.specialize(x).compile_phases_ms` after
+the first call. The [performance guide](performance.md#first-call-and-reuse)
+explains how to compare it with the time saved on subsequent calls.
+
 NumPy expressions (`_numpy`), comprehensions (`_comp`), explicit loops (`_loop`),
 and data-parallel operators (`_par`) compile through the same pipeline; helper
 functions inline automatically without `@par.jit`:

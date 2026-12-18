@@ -32,6 +32,12 @@ For conceptual guides and runnable examples, see [Operators](operators.md),
     options:
       members: [operators, ir, algebra, algebraic_signature, footprint, source, kernels, signature]
 
+For a function `f` compiled with [`@par.jit`](#parakeet.jit), inspect
+`f.specialize(x).compile_phases_ms` to see how long Parakeet spent on
+elaboration, optimization, lowering and backend construction. The
+`total_compile_ms` field measures specialization through the backend build.
+CUDA can compile device code later, during the [first call](performance.md#first-call-and-reuse).
+
 ---
 
 ## Automatic differentiation
