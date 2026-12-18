@@ -4448,6 +4448,7 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
 
 
 PRIVATIZE_MAX = 65536  # legacy export: small-dest threshold per single update
+_OUTLINE_MIN_BUFFERS = 16
 PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 PRIVATIZE_MAX_BYTES = 24 * 1024 * 1024  # total L2/L3-friendly scratch budget across private thread copies
 PRIVATIZE_MIN_OPS_PER_BIN = 1  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
@@ -4896,6 +4897,12 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 
   sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc)
   par.extend(ir.Release(buf) for buf in private)
+  # Buffer setup and cleanup grow with the owning scope. In small functions
+  # the entry itself stays optimized, so an extra worker just adds build cost.
+  if len(lp.owner.owned) < _OUTLINE_MIN_BUFFERS:
+    lp.emit(If(can_priv, par, seq))
+    return
+
   # The work and memory limits can select the serial path even for large
   # inputs. Keep its loop in a separately optimized worker so that dispatch
   # alone doesn't force full optimization of a large entry function.
