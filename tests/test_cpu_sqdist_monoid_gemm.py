@@ -19,6 +19,7 @@ from examples.algebraic_gallery import (
   rbf_regression_par,
 )
 from examples.diverse_algorithms import sinkhorn_log_numpy
+from parakeet.backends import blas as cpu_blas
 
 
 @pytest.mark.parametrize("blas", [True, False])
@@ -145,11 +146,12 @@ def test_cpu_tiled_pairwise_fold_sqdist_and_dot_gemm(blas, dtype):
   d2_64 = np.sum((q.astype(np.float64)[:, None, :] - r.astype(np.float64)[None, :, :]) ** 2, axis=-1)
   expected_post = np.argmin(np.sqrt(d2_64 + 1e-6) + pen.astype(np.float64)[None, :], axis=1)
 
-  expected_op = "@gemm_acc(" if blas else "@micro_gemm_acc("
+  expected_op = "@gemm_acc(" if blas and cpu_blas.available() else "@micro_gemm_acc("
   with par.options(backend="multicore", blas=blas, verify=True):
     for fn in (nearest_numpy, nearest_comp, nearest_par):
       sp = fn.specialize(q, r)
-      assert expected_op not in str(sp.ir)
+      code = str(sp.ir)
+      assert "@gemm_acc(" not in code and "@micro_gemm_acc(" not in code
       np.testing.assert_array_equal(fn(q, r), expected_nn)
     sp_mip = max_inner_product.specialize(q, r)
     assert expected_op in str(sp_mip.ir)
@@ -169,6 +171,7 @@ def test_cpu_distance_strategy_across_cached_widths(blas):
     return np.argmin(np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=-1), axis=1)
 
   wide = None
+  use_blas = blas and cpu_blas.available()
   with par.options(backend="multicore", blas=blas, verify=True):
     for width in (32, 128, 256, 512, 32):
       q = rng.standard_normal((35, width), dtype=np.float32)
@@ -176,7 +179,7 @@ def test_cpu_distance_strategy_across_cached_widths(blas):
       spec = nearest.specialize(q, r)
       code = str(spec.ir)
       assert "@micro_gemm_acc(" not in code
-      if blas and width >= 128:
+      if use_blas and width >= 128:
         # These widths share a shape bucket across both sides of the crossover.
         assert "@gemm_acc(" in code and " < 256)" in code
         if wide is None:
