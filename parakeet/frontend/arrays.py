@@ -1744,21 +1744,7 @@ class ArrayMixin:
     if not mine:
       return
     self._pending_gather_checks = [rec for rec in pending if rec.block is not blk]
-    unsatisfied = [rec for rec in mine if not (rec.satisfied and not rec.guard_dims)]
-    if not unsatisfied:
-      return
-    trailing = blk.pop() if blk and isinstance(blk[-1], ReleaseScope) else None
-    saved_block = self.block
-    self.block = blk
-    try:
-      for rec in unsatisfied:
-        self._emit_gather_check(rec)
-        rec.satisfied = True
-        rec.guard_dims = ()
-    finally:
-      self.block = saved_block
-      if trailing is not None:
-        blk.append(trailing)
+    self._flush_gather_checks_list(mine, blk)
 
   def _flush_gather_checks_on_exit(self, *, min_loop_stack_depth: int = 0) -> None:
     """Flush unsatisfied checks visible from ``self.block`` before an early

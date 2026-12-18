@@ -142,6 +142,99 @@ def test_nested_early_return_soundness():
     assert _nested_if_break_continue(0, 3, 6) == 0 + 1 + 2 + 4 + 5
 
 
+def test_match_nested_returns_and_guards():
+  @par.jit
+  def select(tag, enabled, early):
+    match tag:
+      case 1:
+        if early:
+          return 11
+      case 2 if enabled:
+        if early:
+          return 22
+      case other if enabled:
+        if early:
+          return other + 30
+    return 99
+
+  for tag in (1, 2, 3):
+    for enabled in (True, False):
+      expected = 11 if tag == 1 else (22 if tag == 2 else 33) if enabled else 99
+      assert select(tag, enabled, True) == expected
+      assert select(tag, enabled, False) == 99
+
+
+def test_inlined_gather_after_early_return():
+  def length(x, idx, skip):
+    if skip:
+      return 0
+    selected = x[idx]
+    return len(selected)
+
+  @par.jit
+  def caller(x, idx, skip, done):
+    n = length(x, idx, skip)
+    if done:
+      return n
+    return n + 1
+
+  x = np.arange(4)
+  good, bad = np.array([1, -1]), np.array([1, 5])
+  for done in (True, False):
+    assert caller(x, bad, True, done) == (0 if done else 1)
+    assert caller(x, good, False, done) == (2 if done else 3)
+    with pytest.raises(IndexError):
+      caller(x, bad, False, done)
+
+
+def test_gather_in_loop_continuation():
+  @par.jit
+  def count(x, idx, n):
+    total = 0
+    for i in range(n):
+      if i == 0:
+        continue
+      selected = x[idx]
+      total += len(selected)
+    if total == 1:
+      return -1
+    return total
+
+  x = np.arange(4)
+  bad = np.array([1, 5])
+  assert count(x, bad, 0) == 0
+  assert count(x, bad, 1) == 0
+  assert count(x, np.array([1, 2]), 3) == 4
+  with pytest.raises(IndexError):
+    count(x, bad, 2)
+
+
+def test_gather_in_match_and_implicit_return():
+  @par.jit
+  def select(x, idx, tag):
+    match tag:
+      case 1:
+        return len(x[idx])
+      case _:
+        return 42
+
+  @par.jit
+  def check(x, idx, skip):
+    if skip:
+      return
+    selected = x[idx]
+
+  x = np.arange(4)
+  bad = np.array([1, 5])
+  assert select(x, bad, 0) == 42
+  assert select(x, np.array([1, 2]), 1) == 2
+  assert check(x, bad, True) is None
+  with pytest.raises(IndexError):
+    select(x, bad, 1)
+  with pytest.raises(IndexError):
+    check(x, bad, False)
+
+
 # ---------------------------------------------------------------------------
 # 2. Multi-key groupby & drop_duplicates O(N) composite factorization
 # ---------------------------------------------------------------------------

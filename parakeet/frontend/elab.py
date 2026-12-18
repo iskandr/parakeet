@@ -27,6 +27,7 @@ import mmap
 import operator
 import types as pytypes
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
 from typing import Any
 
@@ -1984,6 +1985,9 @@ class Elaborator(ArrayMixin):
 
   def exec_block(self, stmts: list[ast.stmt]) -> bool:
     """Elaborate statements; True if control cannot fall off the end."""
+    entry = self.block
+    inherited = set(self._pending_gather_checks) if self._pending_gather_checks else ()
+    terminated = False
     for stmt in stmts:
       self.node_stack.append(stmt)
       try:
@@ -2011,8 +2015,21 @@ class Elaborator(ArrayMixin):
       finally:
         self.node_stack.pop()
       if terminated:
-        return True
-    return False
+        break
+
+    # An early exit can move the rest of this suite into a nested continuation.
+    # Its gathers are unreachable on the other path. Retire them here, before
+    # we restore an inlined caller or leave a loop. Explicit exits already
+    # emitted their checks. Gathers in the entry block can still fuse later.
+    if self.block is not entry and self._pending_gather_checks:
+      local = [rec for rec in self._pending_gather_checks if rec.block is not entry and rec not in inherited]
+      if local:
+        self._pending_gather_checks = [
+          rec for rec in self._pending_gather_checks if rec.block is entry or rec in inherited
+        ]
+        if not terminated:
+          self._flush_gather_checks_list(local, self.block)
+    return terminated
 
   def exec_Pass(self, node) -> bool:
     return False
@@ -2406,6 +2423,7 @@ class Elaborator(ArrayMixin):
         if not isinstance(m, str):
           raise self.error(UnsupportedError, "exception messages must be string literals", node)
         msg = m
+    self._flush_gather_checks_on_exit()
     self.check(Const(False, Bool), exc_name, _escape(msg))
     return True
 
@@ -2477,188 +2495,58 @@ class Elaborator(ArrayMixin):
         return self._exec_match_cases(node, subject, cases[:idx] + expanded + cases[idx + 1 :], idx)
 
     fr = self.frame
-    outer = self.block
     base_env = fr.env
-
     pat_cond, binds = self._match_pattern(pat, subject)
-    if isinstance(pat_cond, Const) and not pat_cond.value:
+
+    def next_case():
       return self._exec_match_cases(node, subject, cases, idx + 1)
 
-    if case.guard is None:
-      if isinstance(pat_cond, Const) and pat_cond.value:
-        for bname, bval in binds:
-          self.bind(bname, bval)
-        return self.exec_block(case.body)
-      cond = self.tmp(pat_cond, "match_cond")
-      then_blk: list = []
-      else_blk: list = []
-      fact_mark = self._push_fact_scope()
-      try:
-        fr.env = dict(base_env)
-        self.block = then_blk
-        for bname, bval in binds:
-          self.bind(bname, bval)
-        t_term = self.exec_block(case.body)
-        then_env, then_end = fr.env, self.block
-        then_delta = self._fact_log[fact_mark:]
+    def run_case():
+      for bname, bval in binds:
+        self.bind(bname, bval)
+      return self.exec_block(case.body)
 
-        self._undo_facts_to(fact_mark)
-        fr.env = dict(base_env)
-        self.block = else_blk
-        e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-        else_env, else_end = fr.env, self.block
-      except BaseException:
-        self._pop_fact_scope(fact_mark, rollback=True)
-        raise
-      return self._finish_branch(
-        outer,
-        base_env,
-        fact_mark,
-        cond,
-        then_blk,
-        then_env,
-        then_end,
-        then_delta,
-        t_term,
-        else_blk,
-        else_env,
-        else_end,
-        e_term,
-      )
-
-    # Guarded case: evaluate guard only when the pattern matched, with captures in scope.
-    if isinstance(pat_cond, Const) and pat_cond.value:
-      guard_env = dict(base_env)
-      fr.env = guard_env
+    if isinstance(pat_cond, Const):
+      if not pat_cond.value:
+        return next_case()
+      if case.guard is None:
+        return run_case()
+      fr.env = dict(base_env)
       for bname, bval in binds:
         self.bind(bname, bval)
       guard_cond = self.truth(self.eval(case.guard), case.guard)
+      guard_env, fr.env = fr.env, base_env
+
+      def run_guarded_case():
+        fr.env = guard_env
+        return self.exec_block(case.body)
+
       if isinstance(guard_cond, Const):
-        if guard_cond.value:
-          return self.exec_block(case.body)
-        fr.env = base_env
-        return self._exec_match_cases(node, subject, cases, idx + 1)
-      cond = self.tmp(guard_cond, "guard_cond")
-      then_blk = []
-      else_blk = []
-      fact_mark = self._push_fact_scope()
-      try:
-        fr.env = dict(guard_env)
-        self.block = then_blk
-        t_term = self.exec_block(case.body)
-        then_env, then_end = fr.env, self.block
-        then_delta = self._fact_log[fact_mark:]
+        return run_guarded_case() if guard_cond.value else next_case()
+      return self._branch(node, self.tmp(guard_cond, "guard_cond"), run_guarded_case, next_case)
 
-        self._undo_facts_to(fact_mark)
-        fr.env = dict(base_env)
-        self.block = else_blk
-        e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-        else_env, else_end = fr.env, self.block
-      except BaseException:
-        self._pop_fact_scope(fact_mark, rollback=True)
-        raise
-      return self._finish_branch(
-        outer,
-        base_env,
-        fact_mark,
-        cond,
-        then_blk,
-        then_env,
-        then_end,
-        then_delta,
-        t_term,
-        else_blk,
-        else_env,
-        else_end,
-        e_term,
-      )
+    cond = self.tmp(pat_cond, "match_cond")
+    if case.guard is None:
+      return self._branch(node, cond, run_case, next_case)
 
-    # Runtime pattern condition AND guard: short-circuit guard inside If(pat_cond, ...).
-    pat_cond = self.tmp(pat_cond, "match_cond")
+    # Evaluate the guard only when the pattern matched, with captures in scope.
     matched = Var("match_ok", Bool)
     self.mutables.add(matched.uid)
     self.emit(Assign(matched, ops.FALSE))
     guard_blk: list = []
     fr.env = dict(base_env)
-    with self.in_block(guard_blk):
-      for bname, bval in binds:
-        self.bind(bname, bval)
-      gcond = self.truth(self.eval(case.guard), case.guard)
-      self.emit(Assign(matched, cast(gcond, Bool)))
-    self.emit(If(pat_cond, guard_blk, []))
-
-    then_blk = []
-    else_blk = []
-    fact_mark = self._push_fact_scope()
+    self.if_stack.append((fr, node))
     try:
-      fr.env = dict(base_env)
-      self.block = then_blk
-      for bname, bval in binds:
-        self.bind(bname, bval)
-      t_term = self.exec_block(case.body)
-      then_env, then_end = fr.env, self.block
-      then_delta = self._fact_log[fact_mark:]
-
-      self._undo_facts_to(fact_mark)
-      fr.env = dict(base_env)
-      self.block = else_blk
-      e_term = self._exec_match_cases(node, subject, cases, idx + 1)
-      else_env, else_end = fr.env, self.block
-    except BaseException:
-      self._pop_fact_scope(fact_mark, rollback=True)
-      raise
-    return self._finish_branch(
-      outer,
-      base_env,
-      fact_mark,
-      matched,
-      then_blk,
-      then_env,
-      then_end,
-      then_delta,
-      t_term,
-      else_blk,
-      else_env,
-      else_end,
-      e_term,
-    )
-
-  def _finish_branch(
-    self,
-    outer: list,
-    base_env: dict,
-    fact_mark: int,
-    cond: Expr,
-    then_blk: list,
-    then_env: dict,
-    then_end: list,
-    then_delta: list,
-    t_term: bool,
-    else_blk: list,
-    else_env: dict,
-    else_end: list,
-    e_term: bool,
-  ) -> bool:
-    fr = self.frame
-    outer.append(If(cond, then_blk, else_blk))
-    if t_term and e_term:
-      self.block, fr.env = outer, base_env
-      self._pop_fact_scope(fact_mark, rollback=True)
-      return True
-    if t_term:
-      self.block, fr.env = else_end, else_env
-      self._pop_fact_scope(fact_mark, rollback=False)
-      return False
-    if e_term:
-      self.block, fr.env = then_end, then_env
-      self._undo_facts_to(fact_mark)
-      self._replay_facts(then_delta)
-      self._pop_fact_scope(fact_mark, rollback=False)
-      return False
-    self._pop_fact_scope(fact_mark, rollback=True)
-    fr.env = self.merge_envs(then_env, then_end, else_env, else_end, outer)
-    self.block = outer
-    return False
+      with self.in_block(guard_blk):
+        for bname, bval in binds:
+          self.bind(bname, bval)
+        gcond = self.truth(self.eval(case.guard), case.guard)
+        self.emit(Assign(matched, cast(gcond, Bool)))
+    finally:
+      self.if_stack.pop()
+      fr.env = base_env
+    self.emit(If(cond, guard_blk, []))
+    return self._branch(node, matched, run_case, next_case)
 
   @staticmethod
   def _pattern_binds_names(pat: ast.pattern) -> bool:
@@ -2902,35 +2790,40 @@ class Elaborator(ArrayMixin):
   def _conditional(self, node: ast.If, cond: Expr) -> bool:
     if isinstance(cond, Const):
       return self.exec_block(node.body if cond.value else node.orelse)
-    cond = self.tmp(cond, "cond")
+    return self._branch(
+      node, self.tmp(cond, "cond"), lambda: self.exec_block(node.body), lambda: self.exec_block(node.orelse)
+    )
+
+  def _branch(
+    self, node: ast.If | ast.Match, cond: Expr, run_then: Callable[[], bool], run_else: Callable[[], bool]
+  ) -> bool:
+    """Elaborate both paths of a runtime branch and merge only their fallthroughs."""
     fr = self.frame
     base_env = fr.env
     outer = self.block
     fact_mark = self._push_fact_scope()
     ret_before = fr.ret.count
     outer_pending = list(self._pending_gather_checks)
-    outer_pending_ids = {id(rec) for rec in outer_pending}
+    inherited = set(outer_pending)
     then_blk: list = []
     else_blk: list = []
-    then_local: list = []
-    else_local: list = []
 
     self.if_stack.append((fr, node))
     try:
       fr.env = dict(base_env)
       self.block = then_blk
-      t_term = self.exec_block(node.body)
+      t_term = run_then()
       then_env, then_end = fr.env, self.block
       then_delta = self._fact_log[fact_mark:]
-      then_local = [rec for rec in self._pending_gather_checks if id(rec) not in outer_pending_ids]
+      then_local = [rec for rec in self._pending_gather_checks if rec not in inherited]
       self._pending_gather_checks = list(outer_pending)
 
       self._undo_facts_to(fact_mark)
       fr.env = dict(base_env)
       self.block = else_blk
-      e_term = self.exec_block(node.orelse)
+      e_term = run_else()
       else_env, else_end = fr.env, self.block
-      else_local = [rec for rec in self._pending_gather_checks if id(rec) not in outer_pending_ids]
+      else_local = [rec for rec in self._pending_gather_checks if rec not in inherited]
       self._pending_gather_checks = list(outer_pending)
     except BaseException:
       self._pending_gather_checks = list(outer_pending)
@@ -2939,7 +2832,7 @@ class Elaborator(ArrayMixin):
     finally:
       self.if_stack.pop()
 
-    if t_term != e_term:
+    if isinstance(node, ast.If) and t_term != e_term:
       # a guard: one branch never falls through.  If all it does is raise, what
       # follows always runs, so it continues in the enclosing block
       taken, taken_end = (else_blk, else_end) if t_term else (then_blk, then_end)
