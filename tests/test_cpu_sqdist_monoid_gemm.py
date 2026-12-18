@@ -123,7 +123,7 @@ def test_cpu_tiled_sqdist_monoid_lse_and_sinkhorn(blas, dtype):
 @pytest.mark.parametrize("blas", [True, False])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_cpu_tiled_pairwise_fold_sqdist_and_dot_gemm(blas, dtype):
-  """Pairwise fold CPU GEMM handles nearest_numpy/comp/par plus general dot/post-op folds."""
+  """Direct distances and tiled dot and post-op folds preserve the nearest index."""
   rng = np.random.default_rng(404)
   q = rng.standard_normal((75, 24)).astype(dtype)
   r = rng.standard_normal((195, 24)).astype(dtype)
@@ -145,18 +145,47 @@ def test_cpu_tiled_pairwise_fold_sqdist_and_dot_gemm(blas, dtype):
   d2_64 = np.sum((q.astype(np.float64)[:, None, :] - r.astype(np.float64)[None, :, :]) ** 2, axis=-1)
   expected_post = np.argmin(np.sqrt(d2_64 + 1e-6) + pen.astype(np.float64)[None, :], axis=1)
 
-  expected_op = "parakeet_gemm_acc(" if blas else "parakeet_micro_gemm_acc("
+  expected_op = "@gemm_acc(" if blas else "@micro_gemm_acc("
   with par.options(backend="multicore", blas=blas, verify=True):
     for fn in (nearest_numpy, nearest_comp, nearest_par):
       sp = fn.specialize(q, r)
-      assert expected_op in sp.module.source
+      assert expected_op not in str(sp.ir)
       np.testing.assert_array_equal(fn(q, r), expected_nn)
     sp_mip = max_inner_product.specialize(q, r)
-    assert expected_op in sp_mip.module.source
+    assert expected_op in str(sp_mip.ir)
     np.testing.assert_array_equal(max_inner_product(q, r), expected_mip)
     sp_post = min_l2_with_post_bias.specialize(q, r, pen)
-    assert expected_op in sp_post.module.source
+    assert expected_op in str(sp_post.ir)
     np.testing.assert_array_equal(min_l2_with_post_bias(q, r, pen), expected_post)
+
+
+@pytest.mark.parametrize("blas", [True, False])
+def test_cpu_distance_strategy_across_cached_widths(blas):
+  """An initially narrow specialization must leave wide BLAS available."""
+  rng = np.random.default_rng(405)
+
+  @par.jit
+  def nearest(q, r):
+    return np.argmin(np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=-1), axis=1)
+
+  wide = None
+  with par.options(backend="multicore", blas=blas, verify=True):
+    for width in (32, 128, 256, 512, 32):
+      q = rng.standard_normal((35, width), dtype=np.float32)
+      r = rng.standard_normal((73, width), dtype=np.float32)
+      spec = nearest.specialize(q, r)
+      code = str(spec.ir)
+      assert "@micro_gemm_acc(" not in code
+      if blas and width >= 128:
+        # These widths share a shape bucket across both sides of the crossover.
+        assert "@gemm_acc(" in code and " < 256)" in code
+        if wide is None:
+          wide = spec
+        assert spec is wide
+      elif wide is None:
+        assert "@gemm_acc(" not in code
+      expected = np.argmin(np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=-1), axis=1)
+      np.testing.assert_array_equal(nearest(q, r), expected)
 
 
 @pytest.mark.parametrize("blas", [True, False])

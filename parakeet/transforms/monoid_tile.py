@@ -74,6 +74,10 @@ from .tiling import UNROLL_I, UNROLL_J
 
 ROWS = 16
 COLUMNS = 128
+# On 32 N2 cores, direct differences beat two norms plus BLAS through
+# 128 features. BLAS wins at 256 and 512. The compiled microkernel
+# still loses to the vectorized direct reduction at both widths.
+CPU_DISTANCE_BLAS_MIN_K = 256
 
 
 @dataclass
@@ -8589,6 +8593,7 @@ def _tile_pairwise_cpu(
   facts: IndexFacts | None = None,
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
+  direct_rows: int = min(ROWS, 8),
 ):
   """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
   batch_shape = rows.shape[:-1]
@@ -8612,7 +8617,24 @@ def _tile_pairwise_cpu(
     if cpu_tiled
     else None
   )
-  bm_rows = 32 if pw_plan is not None else min(ROWS, 8)
+  choose_direct = None
+  if pw_plan is not None and pw_plan.score_op == "sqdist" and not pw_plan.stages:
+    direct_rows = ROWS
+    if not cpu_blas:
+      pw_plan = None
+    else:
+      assert facts is not None
+      info, deps = facts.dim_info(pw_plan.k_dim)
+      if info.hi is not None and info.hi < CPU_DISTANCE_BLAS_MIN_K:
+        facts.commit_dim_guards(deps)
+        pw_plan = None
+      elif info.lo >= CPU_DISTANCE_BLAS_MIN_K:
+        facts.commit_dim_guards(deps)
+      else:
+        # One specialization can serve both 128 and 512 features. Choose
+        # once outside the parallel loops when the interval spans both.
+        choose_direct = cmp("lt", pw_plan.k_dim, Const(CPU_DISTANCE_BLAS_MIN_K, I))
+  bm_rows = 32 if pw_plan is not None else direct_rows
   bn_cols = 64 if pw_plan is not None else COLUMNS
 
   body = list(checks)
@@ -8706,7 +8728,7 @@ def _tile_pairwise_cpu(
   out = Cloner({**batch_map, row.uid: iadd(base, r), **{f.result.uid: Load(buf, r) for f, buf in zip(fields, states)}})
   body.append(IndexMap((height,), (r,), out.block([*row_defs, *outputs]), Scope("loop"), parallel=False))
   tile_shape = (*(ONE,) * len(batch_shape), Const(bm_rows, I))
-  return IndexTile(
+  tiled = IndexTile(
     rows.shape,
     tile_shape,
     (*b_origins, base),
@@ -8718,6 +8740,10 @@ def _tile_pairwise_cpu(
     loc=rows.loc,
     monoidal_tile=pw_plan,
   )
+  if choose_direct is not None:
+    direct = _tile_pairwise_cpu(rows, refs, fold, row_defs, checks, outputs, program, direct_rows=direct_rows)
+    return If(choose_direct, [direct], [tiled])
+  return tiled
 
 
 def _tile_pairwise_gpu(
