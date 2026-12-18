@@ -296,3 +296,35 @@ def test_pipeline_skips_redundant_verify_and_catches_unnotified_mutation(monkeyp
   monkeypatch.setattr(pipeline, "PASSES", [("broken pass", broken_pass_no_notify)])
   with pytest.raises(InternalError, match="undefined_ghost"):
     par.jit(_pw_kernel_d)(x)
+
+
+def test_source_lookup_indexes_each_module_once(monkeypatch):
+  import ast
+  from parakeet.frontend import source
+
+  def identity(fn):
+    return fn
+
+  @identity
+  def decorated(x):
+    return x + 1
+
+  def another(x):
+    return x - 1
+
+  monkeypatch.setattr(source, "_module_cache", {})
+  monkeypatch.setattr(source, "_source_cache", {})
+  walk = ast.walk
+  visits = []
+
+  def track_walk(tree):
+    if isinstance(tree, ast.Module):
+      visits.append(tree)
+    return walk(tree)
+
+  monkeypatch.setattr(ast, "walk", track_walk)
+  for fn in (decorated, another):
+    node = source.get_source(fn).node
+    assert node.name == fn.__name__
+    assert node.lineno == fn.__code__.co_firstlineno + (fn is decorated)
+  assert len(visits) == 1
