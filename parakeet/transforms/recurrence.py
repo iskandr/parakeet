@@ -169,6 +169,8 @@ def _interchange(loop, preceding, live_after):
     ]:
       state.bindings[m.index[0].uid] = idx
 
+    local_vars: dict[int, ir.Var] = {}
+
     def scalar(e):
       if isinstance(e, ir.Load):
         uid = e.buf.uid
@@ -194,6 +196,8 @@ def _interchange(loop, preceding, live_after):
         return ops.prim(e.op, tuple(scalar(a) for a in e.args), e.type)
       if isinstance(e, ir.Cast):
         return ops.cast(scalar(e.arg), e.type)
+      if isinstance(e, ir.Var) and e.uid in local_vars:
+        return local_vars[e.uid]
       if isinstance(e, ir.Var) and e.uid in start.bindings:
         _require(facts.same_expr(start.expr(e), steady.expr(e)))
         return steady.expr(e)
@@ -209,6 +213,17 @@ def _interchange(loop, preceding, live_after):
         temps[uid] = ir.Var("element", s.buf.type.elt)
         steps.append(ir.Assign(temps[uid], value))
 
+      elif (
+        isinstance(s, ir.Assign)
+        and not isinstance(s.var.type, BufType)
+        and s.var.uid not in local_vars
+        and s.var.uid not in start.bindings
+        and s.var.uid not in steady.bindings
+      ):
+        val = scalar(s.value)
+        lv = ir.Var(s.var.name.rsplit("_", 1)[0], s.var.type)
+        local_vars[s.var.uid] = lv
+        steps.append(ir.Assign(lv, val))
       else:
         _require(isinstance(s, (ir.Comment, ir.ReleaseScope)) and not getattr(getattr(s, "scope", None), "owned", []))
 
