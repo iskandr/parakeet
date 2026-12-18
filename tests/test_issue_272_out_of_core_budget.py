@@ -1129,11 +1129,120 @@ def test_modal_oom_stress_harness_local_deterministic_fixture():
     "case10_filter_gt_thresh",
   ]
   for r in records:
-    assert r.status == "PASS"
+    expected_status = "EXPECTED_REFUSAL" if r.name == "case6_negative_soundness" else "PASS"
+    assert r.status == expected_status
     assert r.unknown_allocs == ()
+    assert r.host_input_bytes > 0
     if r.name != "case6_negative_soundness":
       assert r.num_chunks >= 2
       assert r.predicted_chunk_bytes <= r.budget_bytes
       assert r.tail_chunk != r.chunk_sz, (
         f"{r.name}: expected uneven final chunk (extent={r.extent}, chunk={r.chunk_sz})"
       )
+
+  from tools.modal_oom_stress import _format_records
+
+  summary = _format_records(records)
+  assert "12 passed, 1 expected_refusal, 0 failed" in summary
+  assert "[EXPECTED_REFUSAL] case6_negative_soundness" in summary
+  assert "host_in=" in summary and "pred_unchunked=" in summary
+  assert "budget=" in summary and "cap=" in summary and "dev_total=" in summary
+  assert "gpu(launches=" in summary
+
+
+def test_modal_oom_stress_cuda_dispatch_trace_and_default_threshold_cooperative_gpu(monkeypatch):
+  """Verify #274 follow-ups under simulated CUDA with DEFAULT device_threshold=32768:
+  1. Cooperative GPU plans (shared_tile X.T @ Y / X @ W, column_reduce mean(axis=0),
+     warp_reduce softmax) dispatch to the GPU instead of silently falling back to CPU
+     when c.total < 1024 (the bug behind case3_xty_reduce's 0.00 GiB VRAM delta on T4).
+  2. Tiny 8x8 matmuls whose total work < device_threshold still stay on CPU.
+  3. CaseRecord captures non-zero launches and transferred H2D/D2H bytes on CUDA,
+     case6_negative_soundness is classified EXPECTED_REFUSAL with 0 launches, and
+     _verify_cuda_dispatch rejects silent 0-launch CPU fallbacks.
+  """
+  import os
+  import sys
+
+  if sys.platform == "win32":
+    pytest.skip("CUDA simulator requires POSIX")
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  assert os.environ["PARAKEET_CUDA_SIMULATE"] == "1"
+
+  from parakeet.backends.cuda import CudaDevice
+  from tools.modal_oom_stress import (
+    _verify_cuda_dispatch,
+    _xty_reduce,
+    run_oom_stress_suite,
+  )
+
+  # 1. Tiny 8x8 matmul stays on CPU under default device_threshold=32768
+  j_tiny = par.jit(_xty_reduce, backend="cuda")
+  a_tiny = np.ones((8, 8), dtype=np.float32)
+  b_tiny = np.ones((8, 8), dtype=np.float32)
+  with par.options(backend="cuda", blas=False, device_threshold=32768):
+    dev0 = CudaDevice._instance
+    l0 = dev0.launches if dev0 is not None else 0
+    np.testing.assert_allclose(j_tiny(a_tiny, b_tiny), a_tiny.T @ b_tiny, rtol=1e-5, atol=1e-5)
+    dev1 = CudaDevice._instance
+    assert (dev1.launches if dev1 is not None else 0) == l0
+
+  # 2. Full small OOM stress suite on simulated CUDA with default device_threshold=32768
+  #    (blas=False so the 512 KiB local budget is not exceeded by a 32 MiB cuBLASLt workspace)
+  with par.options(backend="cuda", blas=False, device_threshold=32768):
+    records = run_oom_stress_suite(scale="small", backend="cuda", run_cold_1nn=False)
+
+  by_name = {r.name: r for r in records}
+  assert by_name["case6_negative_soundness"].status == "EXPECTED_REFUSAL"
+  assert by_name["case6_negative_soundness"].cuda_launches == 0
+  assert by_name["case6_negative_soundness"].cuda_vendor_calls == 0
+
+  # Previously-falling-back cooperative cases MUST record real GPU launches + transfer bytes
+  for name in ("case1_affine_relu_map", "case3_xty_reduce", "case5_softmax_2d", "case7b_mean_axis0", "case8a_1nn_warm"):
+    rec = by_name[name]
+    assert rec.status == "PASS"
+    assert rec.cuda_launches + rec.cuda_vendor_calls > 0, f"{name} had 0 GPU dispatches"
+    assert rec.cuda_uploads > 0 and rec.cuda_upload_bytes > 0, f"{name} missing H2D transfer trace"
+    assert rec.cuda_downloads > 0 and rec.cuda_download_bytes > 0, f"{name} missing D2H transfer trace"
+
+  # 3. _verify_cuda_dispatch MUST raise on silent 0-launch CPU fallback under backend="cuda"
+  with pytest.raises(AssertionError, match="silent CPU fallback"):
+    _verify_cuda_dispatch(
+      "case3_xty_reduce",
+      "cuda",
+      {"launches": 0, "vendor_calls": 0, "uploads": 0, "downloads": 0, "upload_bytes": 0, "download_bytes": 0},
+    )
+
+
+def test_modal_oom_stress_cli_exits_nonzero_on_failure(monkeypatch):
+  """_cli() must exit non-zero if any record has a status outside (PASS, EXPECTED_REFUSAL)."""
+  import sys
+
+  from tools import modal_oom_stress as mod
+
+  bad_rec = mod.CaseRecord(
+    name="case_bad",
+    status="FAIL",
+    elapsed_s=0.01,
+    extent=10,
+    chunk_sz=5,
+    num_chunks=2,
+    tail_chunk=5,
+    predicted_full_bytes=100,
+    predicted_chunk_bytes=50,
+    budget_bytes=64,
+    permitted_overhead_bytes=0,
+    unknown_allocs=(),
+    allocator_before={},
+    allocator_peak={},
+    allocator_after={},
+    baseline_device_used_bytes=0,
+    vram_peak_bytes=0,
+    peak_delta_bytes=0,
+    vram_total_bytes=0,
+    poll_interval_s=0.0,
+    sample_count=0,
+    monitor_errors=(),
+  )
+  monkeypatch.setattr(mod, "run_oom_stress_suite", lambda **_kw: [bad_rec])
+  monkeypatch.setattr(sys, "argv", ["modal_oom_stress.py", "--local"])
+  assert mod._cli() == 1

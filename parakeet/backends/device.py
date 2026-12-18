@@ -490,12 +490,16 @@ class DeviceArray:
       if self._dirty and self._dev_buf is not None and self._nbytes > 0:
         self._device.download(self.ensure_device(), host.ctypes.data, self._nbytes)
         self._device.downloads += 1
+        if hasattr(self._device, "download_bytes"):
+          self._device.download_bytes += self._nbytes
         self._dirty = False
       self._addr = host.ctypes.data
       return host
     if self._dirty and self._dev_buf is not None and self._nbytes > 0:
       self._device.download(self.ensure_device(), host.ctypes.data, self._nbytes)
       self._device.downloads += 1
+      if hasattr(self._device, "download_bytes"):
+        self._device.download_bytes += self._nbytes
       self._dirty = False
     return host
 
@@ -506,6 +510,8 @@ class DeviceArray:
       self._dev_buf = self._device.upload(self._host_addr, nbytes, external=True, untouched=0)
       if nbytes > 0:
         self._device.uploads += 1
+        if hasattr(self._device, "upload_bytes"):
+          self._device.upload_bytes += nbytes
       self._dirty = False
     elif isinstance(self._dev_buf, NativeDeviceBuffer):
       self._dev_buf = self._dev_buf.materialize(self._device, self._nbytes)
@@ -637,6 +643,10 @@ class DeviceBase:
     self.uploads = 0
     #: number of device->host copies performed (diagnostics)
     self.downloads = 0
+    #: total host->device bytes transferred (diagnostics)
+    self.upload_bytes = 0
+    #: total device->host bytes transferred (diagnostics)
+    self.download_bytes = 0
     self._callback = DEVICE_FN(self._launch)  # keep alive: C holds its address
     self.callback_address = ctypes.cast(self._callback, ctypes.c_void_p).value or 0
 
@@ -726,6 +736,7 @@ class DeviceBase:
         dev_buf = self.upload(addr, nbytes, external[r], untouched[r])
         if untouched[r] == 0:
           self.uploads += 1
+          self.upload_bytes += nbytes
         hit = cache[addr] = _Resident(addr, nbytes, dev_buf)
         if untouched[r] == 4:
           # Host skipped memset (PARAKEET_LAZY_ZERO): device holds the only zeroed copy
@@ -768,6 +779,7 @@ class DeviceBase:
     if download and entry.dirty and entry.addr < SYNTHETIC_BASE:
       self.download(entry.dev, entry.addr, entry.nbytes)
       self.downloads += 1
+      self.download_bytes += entry.nbytes
 
   def flush(self, mid_call: bool = True) -> None:
     """Bring the host up to date and forget non-persistent buffers on the device."""
@@ -800,6 +812,7 @@ class DeviceBase:
         if entry.dirty:
           self.download(entry.dev, entry.addr, entry.nbytes)
           self.downloads += 1
+          self.download_bytes += entry.nbytes
           entry.dirty = False
         if write:
           cache.pop(entry.addr, None)
@@ -824,8 +837,10 @@ class DeviceBase:
     if entry is not None:
       entry.addr = new_host
       if entry.dirty and entry.nbytes > 0:
-        self.download(entry.dev, new_host, min(entry.nbytes, nbytes))
+        cp_bytes = min(entry.nbytes, nbytes)
+        self.download(entry.dev, new_host, cp_bytes)
         self.downloads += 1
+        self.download_bytes += cp_bytes
         entry.dirty = False
       cache[new_host] = entry
 

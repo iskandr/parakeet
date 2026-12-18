@@ -148,6 +148,10 @@ def test_torch_interop_diagnostic_capture_covers_all_arms(tmp_path, monkeypatch,
   assert np.isfinite(detail["max_rel_error"])
   assert len(detail["mean"]) == 1 and len(detail["reference"]) == 1
   assert len(detail["linear"]) == 1 and len(detail["activation"]) == 1
+  stage_errs = detail["stage_max_abs_error"]
+  assert stage_errs["linear_vs_f64"] < 1e-4
+  assert stage_errs["tanh_from_linear_vs_f64"] < 1e-4
+  assert stage_errs["mean_from_activation_vs_f64"] >= 9e-4
 
   # Verify end-to-end failure JSON write on a non-eager arm in run()
   if arm == "Parakeet (native torch.Tensor)":

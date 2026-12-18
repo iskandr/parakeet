@@ -2439,6 +2439,8 @@ class CudaDevice(DeviceBase):
       self.launches += int(out_stats[0])
       self.uploads += int(out_stats[1])
       self.downloads += int(out_stats[2])
+      self.upload_bytes += int(self._native.lib.parakeet_cu_upload_bytes())
+      self.download_bytes += int(self._native.lib.parakeet_cu_download_bytes())
       n_err = int(out_err_count.value)
       if n_err > 0:
         ks = token.spec.module.kernels

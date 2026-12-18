@@ -111,6 +111,17 @@ def _capture_projection_failure(
     linear, activation = (stage.cpu().numpy()[rows] for stage in stages)
     detail["linear"] = linear.tolist()
     detail["activation"] = activation.tolist()
+    x_rows64 = args[0][rows.tolist()].cpu().numpy().astype(np.float64)
+    w64 = args[1].cpu().numpy().astype(np.float64)
+    b64 = args[2].cpu().numpy().astype(np.float64)
+    ref_linear = x_rows64 @ w64.T + b64
+    ref_tanh_from_linear = np.tanh(linear.astype(np.float64))
+    ref_mean_from_act = activation.astype(np.float64).mean(axis=-1)
+    detail["stage_max_abs_error"] = {
+      "linear_vs_f64": float(np.max(np.abs(linear.astype(np.float64) - ref_linear))),
+      "tanh_from_linear_vs_f64": float(np.max(np.abs(activation.astype(np.float64) - ref_tanh_from_linear))),
+      "mean_from_activation_vs_f64": float(np.max(np.abs(actual[rows].astype(np.float64) - ref_mean_from_act))),
+    }
     if intermediates_source is not None:
       detail["intermediates_source"] = intermediates_source
   return detail
@@ -342,7 +353,8 @@ def run(device, threads, repeats, *, failure_output=None):
     nonlocal checked_eager
     actual = value.cpu().numpy()
     bad = np.flatnonzero(~np.isclose(actual, expected, rtol=_PROJECTION_RTOL, atol=_PROJECTION_ATOL))
-    if len(bad) and failure_output is not None:
+    err_detail = ""
+    if len(bad):
       stages = None
       intermediates_source = None
       if arm == "PyTorch eager" and eager_stages:
@@ -360,7 +372,7 @@ def run(device, threads, repeats, *, failure_output=None):
           intermediates_source = "recomputed_stages"
         except Exception:  # noqa: BLE001
           stages = None
-      # Store the exact failing rows and BLAS/oneDNN config before the runner cleans up.
+      # Store the exact failing rows, stage attributions, and BLAS/oneDNN config before cleanup.
       detail = _capture_projection_failure(
         arm,
         device,
@@ -372,7 +384,16 @@ def run(device, threads, repeats, *, failure_output=None):
         intermediates_source=intermediates_source,
       )
       if detail is not None:
-        write_json(failure_output, {"workloads": {"projection": {"arms": {arm: detail}}}})
+        if failure_output is not None:
+          write_json(failure_output, {"workloads": {"projection": {"arms": {arm: detail}}}})
+        stage_errs = detail.get("stage_max_abs_error")
+        if stage_errs is not None:
+          err_detail = (
+            f" (stage_max_abs_error: linear={stage_errs['linear_vs_f64']:.3e}, "
+            f"tanh={stage_errs['tanh_from_linear_vs_f64']:.3e}, "
+            f"mean={stage_errs['mean_from_activation_vs_f64']:.3e}, "
+            f"source={detail.get('intermediates_source')})"
+          )
     if arm == "PyTorch eager":
       checked_eager = True
       eager_stages.clear()
@@ -381,7 +402,7 @@ def run(device, threads, repeats, *, failure_output=None):
       expected,
       rtol=_PROJECTION_RTOL,
       atol=_PROJECTION_ATOL,
-      err_msg=f"{arm} projection on {device}",
+      err_msg=f"{arm} projection on {device}{err_detail}",
     )
 
   optimized = par.jit(projection)

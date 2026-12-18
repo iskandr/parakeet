@@ -778,7 +778,7 @@ def test_modal_oom_stress_suite_auto_budget_mode():
 
   records = run_oom_stress_suite(scale="small", backend="c", run_cold_1nn=False, auto_budget=True)
   assert len(records) >= 12
-  assert all(r.status == "PASS" for r in records)
+  assert all(r.status == ("EXPECTED_REFUSAL" if r.name == "case6_negative_soundness" else "PASS") for r in records)
   names = {r.name for r in records}
   assert "case7b_mean_axis0" in names
   assert "case7c_mlp_mean_vjp_grad" in names
