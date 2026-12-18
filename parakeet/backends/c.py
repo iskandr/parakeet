@@ -1603,8 +1603,17 @@ class HostEmitter(CFamilyEmitter):
         for name, v in zip(fields, free)
         if isinstance(v.type, BufType)
       )
+      coop_gpu = (
+        s.shared_tile is not None
+        or s.monoidal_tile is not None
+        or s.warp_reduce is not None
+        or s.column_reduce is not None
+        or s.block_resident is not None
+        or s.chained_scan is not None
+      )
+      min_fn = "parakeet_device_min_coop" if coop_gpu else "parakeet_device_min"
       out.append(
-        f"{pad}  if (rt->device && c.total >= parakeet_device_min(rt, {self.expr(s.work) if s.work is not None else 1}) && "
+        f"{pad}  if (rt->device && c.total >= {min_fn}(rt, {self.expr(s.work) if s.work is not None else 1}) && "
         f"((parakeet_device_fn)rt->device)({shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
       )
       out.append(f"{pad}  else {{ {host_prep}{sync}{launch} }}")

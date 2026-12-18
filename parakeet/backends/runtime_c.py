@@ -1600,11 +1600,22 @@ PARAKEET_OUTLINE int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int6
 PARAKEET_INLINE int64_t parakeet_device_min(parakeet_call* rt, int64_t work) {
   /* ...and when the loop is wide enough: a device runs one slow thread per
      element, so a few dozen elements cannot use it however heavy each is. */
+  if (rt->gpu_min <= 0) return 0;
   int64_t width = rt->gpu_min < 1024 ? rt->gpu_min : 1024;
   int64_t need;
   if (work < 1) work = 1;
-  need = (rt->gpu_min + work - 1) / work;
+  need = work >= rt->gpu_min ? 1 : (rt->gpu_min + work - 1) / work;
   return need > width ? need : width;
+}
+
+PARAKEET_INLINE int64_t parakeet_device_min_coop(parakeet_call* rt, int64_t work) {
+  /* Cooperative GPU plans (shared_tile, monoidal_tile, warp_reduce,
+     column_reduce, block_resident, chained_scan) parallelize across inner
+     tile/reduction/lane dimensions too, so total work >= gpu_min suffices
+     without the 1-thread-per-outer-element width floor. */
+  if (rt->gpu_min <= 0) return 0;
+  if (work < 1) work = 1;
+  return work >= rt->gpu_min ? 1 : (rt->gpu_min + work - 1) / work;
 }
 
 /* ---- hooks supplied by the Python side on every call --------------------- */

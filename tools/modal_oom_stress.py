@@ -190,6 +190,54 @@ def _verify_physical_vram_cap(
   return "PASS"
 
 
+def _host_input_bytes(args: tuple) -> int:
+  """Return total byte size of host NumPy array inputs passed to a workload."""
+  return sum(int(a.nbytes) for a in args if isinstance(a, np.ndarray))
+
+
+def _cuda_dispatch_counters(backend: str) -> dict[str, int]:
+  """Snapshot cumulative CUDA device kernel/vendor dispatch and transfer counters."""
+  zeros = {
+    "launches": 0,
+    "vendor_calls": 0,
+    "uploads": 0,
+    "downloads": 0,
+    "upload_bytes": 0,
+    "download_bytes": 0,
+  }
+  if backend != "cuda":
+    return zeros
+  from parakeet.backends.cuda import CudaDevice
+
+  dev = CudaDevice._instance
+  if dev is None:
+    return zeros
+  return {
+    "launches": int(dev.launches),
+    "vendor_calls": int(getattr(dev, "vendor_calls", 0)),
+    "uploads": int(dev.uploads),
+    "downloads": int(dev.downloads),
+    "upload_bytes": int(getattr(dev, "upload_bytes", 0)),
+    "download_bytes": int(getattr(dev, "download_bytes", 0)),
+  }
+
+
+def _diff_dispatch_counters(before: dict[str, int], after: dict[str, int]) -> dict[str, int]:
+  return {k: int(after.get(k, 0)) - int(before.get(k, 0)) for k in after}
+
+
+def _verify_cuda_dispatch(name: str, backend: str, delta: dict[str, int], *, required: bool = True) -> None:
+  """Assert that a positive CUDA workload recorded real GPU launches or vendor calls."""
+  if backend != "cuda" or not required:
+    return
+  gpu_ops = int(delta.get("launches", 0)) + int(delta.get("vendor_calls", 0))
+  if gpu_ops <= 0:
+    raise AssertionError(
+      f"{name}: FAIL — expected GPU execution under backend='cuda', but recorded "
+      f"0 kernel launches and 0 vendor calls (possible silent CPU fallback); dispatch_delta={delta}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Workloads (top-level functions so Parakeet reads clean Python source)
 # ---------------------------------------------------------------------------
@@ -357,6 +405,13 @@ class CaseRecord:
   poll_interval_s: float
   sample_count: int
   monitor_errors: tuple[str, ...]
+  host_input_bytes: int = 0
+  cuda_launches: int = 0
+  cuda_vendor_calls: int = 0
+  cuda_uploads: int = 0
+  cuda_downloads: int = 0
+  cuda_upload_bytes: int = 0
+  cuda_download_bytes: int = 0
 
 
 def _make_periodic_i32(n: int) -> tuple[np.ndarray, np.ndarray]:
@@ -444,6 +499,7 @@ def run_single_1nn_case(
   assert chunk_peak <= eff_budget, f"chunk_peak={chunk_peak} exceeds budget={eff_budget}"
 
   alloc_before = cuda_allocator_stats()
+  disp_before = _cuda_dispatch_counters(backend)
   t0 = time.perf_counter()
   with _VramPeakMonitor(enabled=real_cuda) as mon:
     if auto_budget:
@@ -460,8 +516,13 @@ def run_single_1nn_case(
         got = np.asarray(j_1nn(q, r))
   elapsed = time.perf_counter() - t0
   alloc_after = cuda_allocator_stats()
+  disp_delta = _diff_dispatch_counters(disp_before, _cuda_dispatch_counters(backend))
 
   status = _verify_physical_vram_cap(case_name, mon, eff_budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
+  require_gpu = backend == "cuda" and (
+    real_cuda or par.config.device_threshold <= max(chunk_sz, int(q.size // max(n_chunks, 1)))
+  )
+  _verify_cuda_dispatch(case_name, backend, disp_delta, required=require_gpu)
   assert got.shape == (n_q,)
   probes = _boundary_probe_indices(n_q, chunk_sz, margin=4)
   q_p = q[probes]
@@ -492,6 +553,13 @@ def run_single_1nn_case(
     poll_interval_s=mon.poll_interval_s,
     sample_count=mon.sample_count,
     monitor_errors=tuple(mon.errors),
+    host_input_bytes=_host_input_bytes((q, r)),
+    cuda_launches=disp_delta["launches"],
+    cuda_vendor_calls=disp_delta["vendor_calls"],
+    cuda_uploads=disp_delta["uploads"],
+    cuda_downloads=disp_delta["downloads"],
+    cuda_upload_bytes=disp_delta["upload_bytes"],
+    cuda_download_bytes=disp_delta["download_bytes"],
   )
 
 
@@ -563,6 +631,7 @@ def run_oom_stress_suite(
     assert chunk_peak <= eff_budget, f"{name}: chunk_peak={chunk_peak} > budget={eff_budget}"
 
     alloc_before = cuda_allocator_stats()
+    disp_before = _cuda_dispatch_counters(backend)
     t0 = time.perf_counter()
     with _VramPeakMonitor(enabled=real_cuda) as mon:
       if auto_budget:
@@ -579,8 +648,12 @@ def run_oom_stress_suite(
           got = jfn(*args)
     elapsed = time.perf_counter() - t0
     alloc_after = cuda_allocator_stats()
+    disp_delta = _diff_dispatch_counters(disp_before, _cuda_dispatch_counters(backend))
 
     status = _verify_physical_vram_cap(name, mon, eff_budget, PERMITTED_RUNTIME_OVERHEAD_BYTES)
+    per_chunk_elems = max(chunk_sz, int(args[0].size // max(n_chunks, 1)))
+    require_gpu = backend == "cuda" and (scale != "small" or par.config.device_threshold <= per_chunk_elems)
+    _verify_cuda_dispatch(name, backend, disp_delta, required=require_gpu)
     check_fn(got, chunk_sz, args)
     rec = CaseRecord(
       name=name,
@@ -605,6 +678,13 @@ def run_oom_stress_suite(
       poll_interval_s=mon.poll_interval_s,
       sample_count=mon.sample_count,
       monitor_errors=tuple(mon.errors),
+      host_input_bytes=_host_input_bytes(args),
+      cuda_launches=disp_delta["launches"],
+      cuda_vendor_calls=disp_delta["vendor_calls"],
+      cuda_uploads=disp_delta["uploads"],
+      cuda_downloads=disp_delta["downloads"],
+      cuda_upload_bytes=disp_delta["upload_bytes"],
+      cuda_download_bytes=disp_delta["download_bytes"],
     )
     records.append(rec)
     return rec
@@ -698,6 +778,7 @@ def run_oom_stress_suite(
   j_exp_mean = par.jit(_exp_mean_bad, backend=backend)
   j_bn_bad = par.jit(_batch_norm_bad, backend=backend)
 
+  disp_neg_before = _cuda_dispatch_counters(backend)
   t0 = time.perf_counter()
   with par.options(vram_budget_bytes=budget, backend=backend):
     declined_exp_mean = False
@@ -713,10 +794,11 @@ def run_oom_stress_suite(
     except MemoryError:
       declined_bn = True
     assert declined_bn, "batch_norm(x) MUST decline under tight vram_budget_bytes!"
+  disp_neg_delta = _diff_dispatch_counters(disp_neg_before, _cuda_dispatch_counters(backend))
   records.append(
     CaseRecord(
       name="case6_negative_soundness",
-      status="PASS",
+      status="EXPECTED_REFUSAL",
       elapsed_s=time.perf_counter() - t0,
       extent=n_mlp,
       chunk_sz=0,
@@ -737,6 +819,13 @@ def run_oom_stress_suite(
       poll_interval_s=0.0,
       sample_count=0,
       monitor_errors=(),
+      host_input_bytes=_host_input_bytes((x6,)),
+      cuda_launches=disp_neg_delta["launches"],
+      cuda_vendor_calls=disp_neg_delta["vendor_calls"],
+      cuda_uploads=disp_neg_delta["uploads"],
+      cuda_downloads=disp_neg_delta["downloads"],
+      cuda_upload_bytes=disp_neg_delta["upload_bytes"],
+      cuda_download_bytes=disp_neg_delta["download_bytes"],
     )
   )
 
@@ -865,15 +954,24 @@ def run_oom_stress_suite(
 def _format_records(records: list[CaseRecord]) -> str:
   gib = 1024**3
   mib = 1024**2
-  lines = ["=== Out-of-Core OOM Stress Summary ==="]
+  n_pass = sum(1 for r in records if r.status == "PASS")
+  n_refusal = sum(1 for r in records if r.status == "EXPECTED_REFUSAL")
+  n_fail = len(records) - n_pass - n_refusal
+  lines = [f"=== Out-of-Core OOM Stress Summary ({n_pass} passed, {n_refusal} expected_refusal, {n_fail} failed) ==="]
   for r in records:
     lines.append(
       f"  [{r.status}] {r.name:30s} time={r.elapsed_s:6.2f}s "
       f"extent={r.extent} chunk={r.chunk_sz} (n={r.num_chunks}, tail={r.tail_chunk}) "
-      f"pred_full={r.predicted_full_bytes / mib:.1f}MiB pred_chunk={r.predicted_chunk_bytes / mib:.1f}MiB "
+      f"host_in={r.host_input_bytes / mib:.1f}MiB "
+      f"pred_unchunked={r.predicted_full_bytes / mib:.1f}MiB pred_chunk={r.predicted_chunk_bytes / mib:.1f}MiB "
       f"vram_delta={r.peak_delta_bytes / gib:.2f}GiB (base={r.baseline_device_used_bytes / gib:.2f}GiB, "
-      f"peak={r.vram_peak_bytes / gib:.2f}GiB, cap={(r.budget_bytes + r.permitted_overhead_bytes) / gib:.2f}GiB, "
+      f"peak={r.vram_peak_bytes / gib:.2f}GiB, budget={r.budget_bytes / gib:.2f}GiB, "
+      f"cap={(r.budget_bytes + r.permitted_overhead_bytes) / gib:.2f}GiB, "
+      f"dev_total={r.vram_total_bytes / mib:.0f}MiB, "
       f"samples={r.sample_count}@{r.poll_interval_s * 1000:.0f}ms) "
+      f"gpu(launches={r.cuda_launches}, vendor={r.cuda_vendor_calls}, "
+      f"up={r.cuda_uploads}/{r.cuda_upload_bytes / mib:.1f}MiB, "
+      f"down={r.cuda_downloads}/{r.cuda_download_bytes / mib:.1f}MiB) "
       f"hwm(arena={r.allocator_peak.get('parakeet_arena_bytes', 0) / mib:.1f}MiB, "
       f"fl={r.allocator_peak.get('parakeet_freelist_bytes', 0) / mib:.1f}MiB, "
       f"cupy={r.allocator_peak.get('cupy_total_bytes', 0) / mib:.1f}MiB) "
@@ -955,11 +1053,11 @@ def _cli() -> int:
         auto_budget=args.auto_budget,
       )
     print("COLD_1NN_JSON:" + json.dumps(asdict(rec)), flush=True)
-    return 0
+    return 0 if rec.status == "PASS" else 1
 
   recs = run_oom_stress_suite(scale=args.scale, backend=args.backend, run_cold_1nn=True, auto_budget=args.auto_budget)
   print(_format_records(recs))
-  return 0
+  return 0 if all(r.status in ("PASS", "EXPECTED_REFUSAL") for r in recs) else 1
 
 
 if __name__ == "__main__":

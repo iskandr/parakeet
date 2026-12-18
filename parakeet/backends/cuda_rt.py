@@ -498,6 +498,8 @@ typedef struct {
   int64_t launches;
   int64_t uploads;
   int64_t downloads;
+  int64_t upload_bytes;
+  int64_t download_bytes;
   int64_t fallback_reason;
   int64_t fallback_kernel;
   int64_t fallback_rc;
@@ -2276,6 +2278,7 @@ static int parakeet_cu_flush_to_host_internal(parakeet_cu_rt* rt, int include_pi
           e->host_addr < UINT64_C(0x5000000000000000)) {
         parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
         rt->downloads++;
+        rt->download_bytes += e->nbytes;
         e->dirty = 0;
       }
       continue;
@@ -2291,6 +2294,7 @@ static int parakeet_cu_flush_to_host_internal(parakeet_cu_rt* rt, int include_pi
     if (e->dirty && e->dptr && e->nbytes > 0 && e->host_addr < PARAKEET_SYNTH_BASE) {
       parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
       rt->downloads++;
+      rt->download_bytes += e->nbytes;
       e->dirty = 0;
     }
     if (!e->from_arena) {
@@ -2573,6 +2577,8 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->launches = 0;
   rt->uploads = 0;
   rt->downloads = 0;
+  rt->upload_bytes = 0;
+  rt->download_bytes = 0;
   rt->fallback_reason = 0;
   rt->fallback_kernel = -1;
   rt->fallback_rc = 0;
@@ -2730,6 +2736,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
     if (e->dirty && e->dptr && e->nbytes > 0 && e->host_addr < PARAKEET_SYNTH_BASE) {
       parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
       rt->downloads++;
+      rt->download_bytes += e->nbytes;
       exact_synced = 1;
     }
     if (!e->from_arena) {
@@ -2947,6 +2954,10 @@ static void parakeet_select_tiled_variant(
 PARAKEET_EXPORT int64_t parakeet_cu_lt_calls(void) { return t_rt.lt_calls; }
 
 PARAKEET_EXPORT int64_t parakeet_cu_vendor_calls(void) { return t_rt.vendor_calls; }
+
+PARAKEET_EXPORT int64_t parakeet_cu_upload_bytes(void) { return t_rt.upload_bytes; }
+
+PARAKEET_EXPORT int64_t parakeet_cu_download_bytes(void) { return t_rt.download_bytes; }
 
 PARAKEET_EXPORT int64_t parakeet_cu_dag_parallel_nodes(void) { return t_rt.graph_dag_parallel_nodes; }
 
@@ -3260,6 +3271,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
           size_t cp = (size_t)(nbytes < e->nbytes ? nbytes : e->nbytes);
           parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)new_host, e->dptr, cp);
           rt->downloads++;
+          rt->download_bytes += (int64_t)cp;
           e->dirty = 0;
         }
         if (!e->from_arena) {
@@ -3312,6 +3324,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
             if (e->dirty && e->dptr && e->nbytes > 0) {
               parakeet_sync_and_dtoh(rt, (void*)(uintptr_t)e->host_addr, e->dptr, (size_t)e->nbytes);
               rt->downloads++;
+              rt->download_bytes += e->nbytes;
               e->dirty = 0;
             }
             if (is_write) {
@@ -3496,6 +3509,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         if (rt->gmode != 0) parakeet_cu_abort_graph(rt);
         g_drv.htod_async(dptr, (const void*)(uintptr_t)addrs[i], (size_t)sizes[i], parakeet_active_stream(rt));
         rt->uploads++;
+        rt->upload_bytes += sizes[i];
       }
       parakeet_tbl_entry* ne = parakeet_tbl_insert(rt, addrs[i]);
       if (!ne) {
@@ -4110,6 +4124,10 @@ class NativeCudaRuntime:
     lib.parakeet_cu_get_graph_diag.argtypes = [ctypes.POINTER(ctypes.c_int32)]
     lib.parakeet_cu_vendor_calls.restype = ctypes.c_int64
     lib.parakeet_cu_vendor_calls.argtypes = []
+    lib.parakeet_cu_upload_bytes.restype = ctypes.c_int64
+    lib.parakeet_cu_upload_bytes.argtypes = []
+    lib.parakeet_cu_download_bytes.restype = ctypes.c_int64
+    lib.parakeet_cu_download_bytes.argtypes = []
     lib.parakeet_cu_dag_parallel_nodes.restype = ctypes.c_int64
     lib.parakeet_cu_dag_parallel_nodes.argtypes = []
     lib.parakeet_cu_arena_plan_bytes.restype = ctypes.c_int64

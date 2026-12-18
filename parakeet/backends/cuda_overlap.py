@@ -592,6 +592,11 @@ class TwoStreamChunkPipeline:
         np.copyto(dst_view, arr)
         self._rt.htod_async(slot.dev_in[k], int(slot.pinned_in[k].ctypes.data), nbytes, stream)
         stats.h2d_async_count += 1
+        if self._device is not None:
+          if hasattr(self._device, "uploads"):
+            self._device.uploads += 1
+          if hasattr(self._device, "upload_bytes"):
+            self._device.upload_bytes += nbytes
     slot.out_shapes = [s for s, _, _ in out_specs]
     slot.out_dtypes = [dt for _, dt, _ in out_specs]
     slot.out_nbytes = [nb for _, _, nb in out_specs]
@@ -651,6 +656,11 @@ class TwoStreamChunkPipeline:
       if nbytes > 0:
         self._rt.dtoh_async(int(slot.pinned_out[k].ctypes.data), slot.dev_out[k], nbytes, stream)
         stats.dtoh_async_count += 1
+        if self._device is not None:
+          if hasattr(self._device, "downloads"):
+            self._device.downloads += 1
+          if hasattr(self._device, "download_bytes"):
+            self._device.download_bytes += nbytes
 
   def run(
     self,
