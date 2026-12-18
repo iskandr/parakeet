@@ -309,22 +309,22 @@ def _topk_indices(s: Series, k: int, *, largest: bool):
   ):
     raw = vals.data if isinstance(vals, MaskedArray) else vals
     valid = vals.valid if isinstance(vals, MaskedArray) else None
-    if raw.dtype.kind == "f":
-      valid = ~np.isnan(raw) if valid is None else (valid & ~np.isnan(raw))
     step = n_total // 4096
-    s_raw = raw[::step]
+    sample = raw[::step]
     if valid is not None:
-      s_raw = s_raw[valid[::step]]
-    ns = len(s_raw)
+      sample = sample[valid[::step]]
+    ns = len(sample)
     if ns >= 64:
-      s_sorted = np.sort(s_raw)
+      # Only the cutoff is needed. Descending floats use the same NaNs-last
+      # order as the final sort. Comparisons discard NaNs automatically, and
+      # a NaN cutoff produces no candidates, triggering the full stable sort.
       margin = min(ns - 1, (k_eff * ns * 4) // n_total + 32)
-      if largest:
-        thresh = s_sorted[ns - 1 - margin]
-        cand_mask = raw >= thresh
+      if largest and raw.dtype.kind == "f":
+        cutoff = sample[np.argsort(-sample)[margin]]
       else:
-        thresh = s_sorted[margin]
-        cand_mask = raw <= thresh
+        rank = ns - 1 - margin if largest else margin
+        cutoff = sample[np.argsort(sample)[rank]]
+      cand_mask = raw >= cutoff if largest else raw <= cutoff
       if valid is not None:
         cand_mask = cand_mask & valid
       cand_idx = np.nonzero(cand_mask)[0]

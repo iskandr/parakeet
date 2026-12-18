@@ -545,3 +545,20 @@ def test_multikey_groupby_and_align_cuda_simulator_parity(monkeypatch):
   np.testing.assert_array_equal(got["k2"].values, ref["k2"].values)
   np.testing.assert_allclose(got["val_sum"].values, ref["val_sum"].values, rtol=1e-9)
   np.testing.assert_allclose(got["val_std"].values, ref["val_std"].values, rtol=1e-7, equal_nan=True)
+
+
+@pytest.mark.parametrize("largest", [False, True])
+def test_sampled_topk_extremes_and_missing_cutoff(largest):
+  # Every other row is sampled. If the sample is all NaNs, a stable full
+  # sort must still find the tied winners in the unsampled half.
+  size = 8192
+  rows = np.arange(size, dtype=np.int64)
+  scores = np.full(size, np.nan)
+  scores[1::2] = (rows[1::2] % 139).astype(np.float64)
+  scores[101:107:2] = np.inf if largest else -np.inf
+  fn = _j_df_nlargest if largest else _j_df_nsmallest
+  for values in (scores, np.roll(scores, 1), rows.astype(np.uint64) + np.uint64(2**64 - size)):
+    df = ppd.DataFrame.from_dict({"id": rows, "score": values})
+    order = sorted((i for i in range(size) if not np.isnan(values[i])), key=values.__getitem__, reverse=largest)
+    got = fn(df, 32)
+    np.testing.assert_array_equal(got["id"].values, order[:32])
