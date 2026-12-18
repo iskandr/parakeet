@@ -257,19 +257,46 @@ def _link_cmd(
   return cmd
 
 
+def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path) -> bool:
+  """Compile the entry and outlined workers concurrently, then link one library."""
+  from concurrent.futures import ThreadPoolExecutor
+
+  def compile_object(name: str, source: str) -> Path | None:
+    src = out.parent / f"{name}.c"
+    obj = src.with_suffix(".o")
+    src.write_text(source)
+    proc = _run([*tc.cc, *tc.flags, "-c", str(src), "-o", str(obj)], 600)
+    return obj if proc.returncode == 0 else None
+
+  try:
+    with ThreadPoolExecutor(max_workers=1) as pool:
+      pending = pool.submit(compile_object, "workers", units[1])
+      entry = compile_object("entry", units[0])
+      workers = pending.result()
+    if entry is None or workers is None:
+      return False
+    return _run(_link_cmd(tc, entry, out, (str(workers),)), 600).returncode == 0 and out.exists()
+  except (OSError, RuntimeError, subprocess.TimeoutExpired):
+    # A process or helper thread may be unavailable under resource limits.
+    return False
+
+
 def compile_shared(
   source: str,
   extra_flags: tuple[str, ...] = (),
   tag: str = "mod",
   opt_level: int | None = None,
   prelude: str | None = None,
+  units: tuple[str, str] | None = None,
 ) -> Path:
   """Compile ``source`` into a shared library; returns the (cached) path."""
   tc = (
     get_toolchain() if opt_level is None else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags))
   )
+  if tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags:
+    units = None
   digest = hashlib.sha256(
-    "\0".join([source, tc.version, " ".join(tc.cc), " ".join(tc.flags), " ".join(extra_flags)]).encode()
+    "\0".join([source, *(units or ()), tc.version, " ".join(tc.cc), " ".join(tc.flags), " ".join(extra_flags)]).encode()
   ).hexdigest()[:24]
   cdir = cache_dir()
   out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"
@@ -278,6 +305,13 @@ def compile_shared(
   with _lock:
     if out.exists() and out.stat().st_size > 0:
       return out
+    if units is not None:
+      with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
+        tmp_out = Path(d) / out.name
+        if _compile_units(tc, units, tmp_out):
+          _publish_file(tmp_out, out)
+          return out
+      # Retry as one standalone source on toolchains without split-build support.
     pch: Path | None = None
     if prelude is not None and not extra_flags and prelude in source:
       pch = _get_prelude_pch(tc, prelude)

@@ -1714,16 +1714,12 @@ class ArrayMixin:
       else:
         rec.satisfied_blocks.add(cur_blk_id)
 
-  def _flush_gather_checks_in_block(self, blk: list) -> None:
-    """Flush pending gather checks created in ``blk`` before ``blk`` exits."""
-    pending = getattr(self, "_pending_gather_checks", None)
-    if not pending:
-      return
-    mine = [rec for rec in pending if rec.block is blk]
-    if not mine:
-      return
-    self._pending_gather_checks = [rec for rec in pending if rec.block is not blk]
-    unsatisfied = [rec for rec in mine if not (rec.satisfied and not rec.guard_dims)]
+  def _flush_gather_checks_list(self, recs: list[_GatherCheck], blk: list) -> None:
+    """Flush any still-unsatisfied gather checks in ``recs`` into ``blk``."""
+    blk_id = id(blk)
+    unsatisfied = [
+      rec for rec in recs if not (rec.satisfied and not rec.guard_dims) and blk_id not in rec.satisfied_blocks
+    ]
     if not unsatisfied:
       return
     trailing = blk.pop() if blk and isinstance(blk[-1], ReleaseScope) else None
@@ -1738,6 +1734,17 @@ class ArrayMixin:
       self.block = saved_block
       if trailing is not None:
         blk.append(trailing)
+
+  def _flush_gather_checks_in_block(self, blk: list) -> None:
+    """Flush pending gather checks created in ``blk`` before ``blk`` exits."""
+    pending = getattr(self, "_pending_gather_checks", None)
+    if not pending:
+      return
+    mine = [rec for rec in pending if rec.block is blk]
+    if not mine:
+      return
+    self._pending_gather_checks = [rec for rec in pending if rec.block is not blk]
+    self._flush_gather_checks_list(mine, blk)
 
   def _flush_gather_checks_on_exit(self, *, min_loop_stack_depth: int = 0) -> None:
     """Flush unsatisfied checks visible from ``self.block`` before an early

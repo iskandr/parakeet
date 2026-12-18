@@ -296,3 +296,97 @@ def test_pipeline_skips_redundant_verify_and_catches_unnotified_mutation(monkeyp
   monkeypatch.setattr(pipeline, "PASSES", [("broken pass", broken_pass_no_notify)])
   with pytest.raises(InternalError, match="undefined_ghost"):
     par.jit(_pw_kernel_d)(x)
+
+
+def test_source_lookup_indexes_each_module_once(monkeypatch):
+  import ast
+  from parakeet.frontend import source
+
+  def identity(fn):
+    return fn
+
+  @identity
+  def decorated(x):
+    return x + 1
+
+  def another(x):
+    return x - 1
+
+  monkeypatch.setattr(source, "_module_cache", {})
+  monkeypatch.setattr(source, "_source_cache", {})
+  walk = ast.walk
+  visits = []
+
+  def track_walk(tree):
+    if isinstance(tree, ast.Module):
+      visits.append(tree)
+    return walk(tree)
+
+  monkeypatch.setattr(ast, "walk", track_walk)
+  for fn in (decorated, another):
+    node = source.get_source(fn).node
+    assert node.name == fn.__name__
+    assert node.lineno == fn.__code__.co_firstlineno + (fn is decorated)
+  assert len(visits) == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="split CPU builds use hidden ELF or Mach-O symbols")
+def test_parallel_cpu_build_reuses_pool_and_cached_library(tmp_path, monkeypatch):
+  import ctypes
+
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  monkeypatch.setenv("PARAKEET_CPU_POOL_MB", "2")
+  scope = ir.Scope("function")
+  buf = ir.Var("out", BufType(Int64))
+  scope.owned.append(buf)
+  body = [ir.Alloc(buf, ops.ONE)]
+  for i in range(16):
+    inner = ir.Scope("loop", parent=scope)
+    scratch = ir.Var("scratch", BufType(Int64))
+    inner.owned.append(scratch)
+    work = [
+      ir.Alloc(scratch, ops.const(8192)),
+      ir.Store(scratch, ops.ZERO, ops.const(i)),
+      ir.Store(buf, ops.ZERO, ir.Load(scratch, ops.ZERO)),
+      ir.Release(scratch),
+    ]
+    chunk, start, stop = (ir.Var(name, Int64) for name in ("chunk", "start", "stop"))
+    body.append(ir.ParLoop(ops.ONE, ops.ONE, chunk, start, stop, work, inner))
+  fn = ir.Function("workers", [], body, [ir.Load(buf, ops.ZERO)], scope)
+  builds = []
+  compile_units = toolchain._compile_units
+
+  def track(*args):
+    builds.append(compile_units(*args))
+    return builds[-1]
+
+  monkeypatch.setattr(toolchain, "_compile_units", track)
+  with par.options(num_threads=2, opt_level=3):
+    mod = c_backend.CModule(fn)
+    assert c_backend.CModule(fn).path == mod.path
+    assert builds == [True]
+    assert "static void parakeet_body_0" in mod.source
+    assert not hasattr(mod.lib, "parakeet_body_0")
+    ia = (ctypes.c_int64 * runtime_c.HEADER_SLOTS)()
+    out = (ctypes.c_int64 * 1)()
+    err = (ctypes.c_int64 * 5)()
+    assert mod.entry(ia, None, out, None, err) == 0
+    assert out[0] == 15
+    stats = (ctypes.c_int64 * 3)()
+    mod.lib.parakeet_cpu_pool_stats(stats)
+    assert tuple(stats) == (1, 65536, 15)
+    with par.options(num_threads=1):
+      single = c_backend.CModule(fn)
+      assert single.path != mod.path
+      assert single.entry(ia, None, out, None, err) == 0
+      assert out[0] == 15
+      assert builds == [True]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="split CPU builds use hidden ELF or Mach-O symbols")
+def test_parallel_cpu_build_falls_back_to_standalone_source(tmp_path, monkeypatch):
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  source = "int answer(void) { return 42; }"
+  path = toolchain.compile_shared(source, units=(source, "#error split compilation unavailable"))
+  assert toolchain.load(path).answer() == 42
+  assert not list(tmp_path.glob("parakeet_build_*"))

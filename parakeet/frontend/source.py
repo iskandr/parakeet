@@ -63,11 +63,26 @@ class FunctionSource:
     return cached
 
 
-_module_cache: dict[str, tuple[tuple, ast.Module]] = {}
+_FunctionIndex = dict[tuple[int, str], list[FuncNode]]
+_module_cache: dict[str, tuple[tuple, _FunctionIndex]] = {}
 _source_cache: dict[pytypes.CodeType, FunctionSource] = {}
 
 
-def _parse_file(filename: str) -> ast.Module | None:
+def _index_functions(tree: ast.AST) -> _FunctionIndex:
+  """Walk a module once, including nested definitions and same-line lambdas."""
+  index: _FunctionIndex = {}
+  for node in ast.walk(tree):
+    if isinstance(node, ast.FunctionDef):
+      key = (_first_line(node), node.name)
+    elif isinstance(node, ast.Lambda):
+      key = (node.lineno, "<lambda>")
+    else:
+      continue
+    index.setdefault(key, []).append(node)
+  return index
+
+
+def _parse_file(filename: str) -> _FunctionIndex | None:
   lines = linecache.getlines(filename)
   if not lines:
     return None
@@ -82,8 +97,9 @@ def _parse_file(filename: str) -> ast.Module | None:
     tree = ast.parse("".join(lines), filename=filename)
   except SyntaxError:
     return None
-  _module_cache[filename] = (stamp, tree)
-  return tree
+  index = _index_functions(tree)
+  _module_cache[filename] = (stamp, index)
+  return index
 
 
 def _first_line(node: ast.AST) -> int:
@@ -116,18 +132,11 @@ def _code_arg_names(code: pytypes.CodeType) -> tuple[str, ...]:
   return tuple(out + kwonly + rest)
 
 
-def _find_node(tree: ast.AST, code: pytypes.CodeType) -> FuncNode | None:
-  is_lambda = code.co_name == "<lambda>"
-  want_args = _code_arg_names(code)
-  candidates: list[FuncNode] = []
-  for node in ast.walk(tree):
-    if is_lambda:
-      if isinstance(node, ast.Lambda) and node.lineno == code.co_firstlineno:
-        if _arg_names(node.args) == want_args:
-          candidates.append(node)
-    elif isinstance(node, ast.FunctionDef):
-      if node.name == code.co_name and _first_line(node) == code.co_firstlineno:
-        candidates.append(node)
+def _find_node(index: _FunctionIndex, code: pytypes.CodeType) -> FuncNode | None:
+  candidates = index.get((code.co_firstlineno, code.co_name), [])
+  if code.co_name == "<lambda>":
+    want_args = _code_arg_names(code)
+    candidates = [node for node in candidates if _arg_names(node.args) == want_args]
   if not candidates:
     return None
   if len(candidates) == 1:
@@ -170,9 +179,9 @@ def get_source(fn: pytypes.FunctionType) -> FunctionSource:
     raise UnsupportedError(f"{name} is a generator or coroutine; only plain functions can be compiled")
   filename = code.co_filename
   node: FuncNode | None = None
-  tree = _parse_file(filename)
-  if tree is not None:
-    node = _find_node(tree, code)
+  index = _parse_file(filename)
+  if index is not None:
+    node = _find_node(index, code)
   if node is None:
     # e.g. the file changed on disk, or the function was built by exec()
     try:
@@ -182,7 +191,7 @@ def get_source(fn: pytypes.FunctionType) -> FunctionSource:
       snippet = ast.parse(textwrap.dedent("".join(lines)))
       ast.increment_lineno(snippet, first - 1)
       fake = pytypes.CodeType.replace(code, co_firstlineno=first)
-      node = _find_node(snippet, fake)
+      node = _find_node(_index_functions(snippet), fake)
     except (OSError, TypeError, SyntaxError, IndentationError):
       node = None
   if node is None:

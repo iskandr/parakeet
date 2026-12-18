@@ -1218,7 +1218,7 @@ def _is_resident_cuda_leaf(lv: Any) -> bool:
 
 
 def estimate_peak_footprint(
-  fn: ir.Function, leaves: list | None = None, *, max_device_chunks: int | None = None
+  fn: ir.Function, leaves: list | None = None, *, max_device_chunks: int | None = None, _specialization=None
 ) -> FootprintReport:
   """Estimate peak live buffer bytes (inputs + intermediates) for ``fn``.
 
@@ -1256,9 +1256,28 @@ def estimate_peak_footprint(
         if w is not None:
           env[p.uid] = w
 
-  peak_temp, temp_bufs, _, _, unknown_allocs, _ = _analyze_body_footprint(
-    fn.body, fn.results, env, fn.subfunctions, max_device_chunks=max_device_chunks
-  )
+  # A compiled body is fixed. Its symbolic analysis only sees the bound
+  # integer environment and chunk limits, never input data or device residency.
+  # Keep just the last analysis, including any unknowns, as one immutable entry.
+  # A partial estimate must never qualify for the known-peak fast path.
+  cached = None
+  if _specialization is not None:
+    key = (
+      tuple(env.items()),
+      max_device_chunks,
+      config.num_threads,
+      config.device_threshold,
+      config.device_reduce_chunks,
+    )
+    cached = getattr(_specialization, "_last_body_footprint", None)
+  if cached is not None and cached[0] == key:
+    _, peak_temp, temp_bufs, unknown_allocs = cached
+  else:
+    peak_temp, temp_bufs, _, _, unknown_allocs, _ = _analyze_body_footprint(
+      fn.body, fn.results, env, fn.subfunctions, max_device_chunks=max_device_chunks
+    )
+    if _specialization is not None and unknown_allocs:
+      _specialization._last_body_footprint = (key, peak_temp, tuple(temp_bufs), tuple(unknown_allocs))
   input_total = sum(b.nbytes for b in input_bufs)
 
   return FootprintReport(
@@ -6341,7 +6360,9 @@ def run_with_vram_budget(
       return res
     spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
   max_dev_chunks = _spec_max_device_chunks(spec)
-  report = estimate_peak_footprint(spec.function, leaves, max_device_chunks=max_dev_chunks)
+  report = estimate_peak_footprint(
+    spec.function, leaves, max_device_chunks=max_dev_chunks, _specialization=spec if auto_mode else None
+  )
 
   from ..backends import cuda as _cuda_backend
   from ..runtime.engine import (
