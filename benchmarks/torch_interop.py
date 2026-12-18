@@ -290,9 +290,15 @@ def half_contractions(device, repeats):
 
       def native():
         if cuda:
-          before = dev.lt_calls, dev.uploads, dev.downloads
+          before = dev.lt_calls, dev.uploads, dev.downloads, dev.launches
         product = optimized(a, b)
-        if cuda and (dev.lt_calls - before[0], dev.uploads - before[1], dev.downloads - before[2]) != (1, 0, 0):
+        if not cuda:
+          return product
+        activity = dev.lt_calls - before[0], dev.uploads - before[1], dev.downloads - before[2]
+        if not (par.config.blas and par.config.vendor_libs):
+          if activity != (0, 0, 0) or dev.launches <= before[3]:
+            raise AssertionError(f"{label} {dtype} requires a resident compiled kernel without cuBLASLt or transfers")
+        elif activity != (1, 0, 0):
           spec = optimized.specialize(a, b)
           metadata = [k.device.extra.get("tiled", {}) if k.device else {} for k in spec.module.kernels]
           native_desc = getattr(spec.module, "_cu_descs", None)
