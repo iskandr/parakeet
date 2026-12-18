@@ -361,6 +361,32 @@ class HostEmitter(CFamilyEmitter):
       return None
 
     # Every nested ForRange bound and induction var must be uniform across lanes.
+    # Also reject nested loops whose loads gather at non-unit varying strides or call
+    # hardware-scalar popcount (outer strip-mining hurts spatial locality there).
+    def _is_nonunit_varying_mul(e: ir.Expr) -> bool:
+      if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+        a, b = e.args
+        a_v = any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(a))
+        b_v = any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(b))
+        if a_v and not (isinstance(b, ir.Const) and not isinstance(b.value, bool) and b.value in (1, -1)):
+          return True
+        if b_v and not (isinstance(a, ir.Const) and not isinstance(a.value, bool) and a.value in (1, -1)):
+          return True
+      return False
+
+    strided_varying: set[int] = set()
+    sv_changed = True
+    while sv_changed:
+      sv_changed = False
+      for sub in ir.walk_stmts(s.body):
+        if isinstance(sub, ir.Assign) and sub.var.uid not in strided_varying and sub.var.uid in varying:
+          if any(
+            (isinstance(x, ir.Var) and x.uid in strided_varying) or _is_nonunit_varying_mul(x)
+            for x in ir.walk_expr(sub.value)
+          ):
+            strided_varying.add(sub.var.uid)
+            sv_changed = True
+
     for sub in ir.walk_stmts(s.body):
       if isinstance(sub, ir.ForRange):
         if sub.var.uid in varying:
@@ -368,6 +394,16 @@ class HostEmitter(CFamilyEmitter):
         for ex in (sub.start, sub.stop, sub.step):
           if any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(ex)):
             return None
+        for nst in ir.walk_stmts(sub.body):
+          for nex in ir.stmt_exprs(nst):
+            for x in ir.walk_expr(nex):
+              if isinstance(x, ir.Prim) and x.op == "popcount":
+                return None
+              if isinstance(x, ir.Load) and any(
+                (isinstance(y, ir.Var) and y.uid in strided_varying) or _is_nonunit_varying_mul(y)
+                for y in ir.walk_expr(x.index)
+              ):
+                return None
 
     # Partition each block into uniform statements, coalesced varying runs, and nested loops.
     def _partition(stmts: list[ir.Stmt]) -> list[tuple]:
@@ -1528,7 +1564,12 @@ class HostEmitter(CFamilyEmitter):
       else:
         out.append(f"{pad}  c.{name} = {v.name};")
     launch = f"parakeet_parallel_for(rt, parakeet_body_{shared}, &c, {nchunks});"
-    if s.single_thread_blas:
+    needs_st_blas = s.single_thread_blas or any(
+      isinstance(e, ir.RtCall) and e.name in ("gemm", "gemm_acc")
+      for st in ir.walk_stmts(s.body)
+      for e in ir.stmt_exprs(st)
+    )
+    if needs_st_blas:
       launch = (
         f"int parakeet_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
         f"if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt); "

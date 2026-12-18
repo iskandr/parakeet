@@ -1313,7 +1313,8 @@ PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parak
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k) {
-  if (!rt->blas || !rt->gemm[dbl ? 1 : 0]) {
+  if (!rt->blas || !rt->gemm[dbl ? 1 : 0] ||
+      (m > 0 && n > 0 && k > 0 && m <= 64 && n <= 64 && k <= 64 && m * n * k < INT64_C(8192))) {
     return parakeet_micro_gemm_acc(rt, dbl, c, c_off, ldc, beta_one, a, a_off, lda, ta, b, b_off, ldb, tb, m, n, k);
   }
   if (PARAKEET_UNLIKELY(c->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(c);
