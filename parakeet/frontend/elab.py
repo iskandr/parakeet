@@ -181,6 +181,7 @@ class Ret:
   vtype: Any = None
   flag: Var | None = None
   done: bool = False
+  count: int = 0
 
 
 @dataclass(eq=False)
@@ -2906,8 +2907,13 @@ class Elaborator(ArrayMixin):
     base_env = fr.env
     outer = self.block
     fact_mark = self._push_fact_scope()
+    ret_before = fr.ret.count
+    outer_pending = list(self._pending_gather_checks)
+    outer_pending_ids = {id(rec) for rec in outer_pending}
     then_blk: list = []
     else_blk: list = []
+    then_local: list = []
+    else_local: list = []
 
     self.if_stack.append((fr, node))
     try:
@@ -2916,13 +2922,18 @@ class Elaborator(ArrayMixin):
       t_term = self.exec_block(node.body)
       then_env, then_end = fr.env, self.block
       then_delta = self._fact_log[fact_mark:]
+      then_local = [rec for rec in self._pending_gather_checks if id(rec) not in outer_pending_ids]
+      self._pending_gather_checks = list(outer_pending)
 
       self._undo_facts_to(fact_mark)
       fr.env = dict(base_env)
       self.block = else_blk
       e_term = self.exec_block(node.orelse)
       else_env, else_end = fr.env, self.block
+      else_local = [rec for rec in self._pending_gather_checks if id(rec) not in outer_pending_ids]
+      self._pending_gather_checks = list(outer_pending)
     except BaseException:
+      self._pending_gather_checks = list(outer_pending)
       self._pop_fact_scope(fact_mark, rollback=True)
       raise
     finally:
@@ -2936,33 +2947,63 @@ class Elaborator(ArrayMixin):
         outer.append(If(cond, then_blk, []) if t_term else If(cond, [], else_blk))
         outer.extend(taken)
         self.block, fr.env = outer, else_env if t_term else then_env
+        surviving = else_local if t_term else then_local
+        for rec in surviving:
+          if rec.block is taken:
+            rec.block = outer
+        self._pending_gather_checks.extend(surviving)
         if e_term:
           self._undo_facts_to(fact_mark)
           self._replay_facts(then_delta)
         self._pop_fact_scope(fact_mark, rollback=False)
         return False
-    outer.append(If(cond, then_blk, else_blk))
     if t_term and e_term:
+      outer.append(If(cond, then_blk, else_blk))
       self.block, fr.env = outer, base_env
       self._pop_fact_scope(fact_mark, rollback=True)
       return True
     if t_term:
+      outer.append(If(cond, then_blk, else_blk))
       self.block, fr.env = else_end, else_env
+      self._pending_gather_checks.extend(else_local)
       self._pop_fact_scope(fact_mark, rollback=False)
       return False
     if e_term:
+      outer.append(If(cond, then_blk, else_blk))
       self.block, fr.env = then_end, then_env
+      self._pending_gather_checks.extend(then_local)
       self._undo_facts_to(fact_mark)
       self._replay_facts(then_delta)
       self._pop_fact_scope(fact_mark, rollback=False)
       return False
     self._pop_fact_scope(fact_mark, rollback=True)
+    # If either branch had a nested partial early-return (so its fallthrough block
+    # is nested inside an inner If), guard all subsequent statements with a local
+    # fallthrough flag so paths that already returned never fall through and overwrite ret.
+    nested_ret = (fr.ret.count > ret_before) and (then_end is not then_blk or else_end is not else_blk)
+    fell_through: Var | None = None
+    if nested_ret:
+      fell_through = Var("cont", Bool)
+      self.mutables.add(fell_through.uid)
+      outer.append(Assign(fell_through, Const(False, Bool)))
+    outer.append(If(cond, then_blk, else_blk))
     self.if_stack.append((fr, node))  # the merged variables are assigned on behalf of this statement
     try:
       fr.env = self.merge_envs(then_env, then_end, else_env, else_end, outer)
     finally:
       self.if_stack.pop()
-    self.block = outer
+    if then_local:
+      self._flush_gather_checks_list(then_local, then_end)
+    if else_local:
+      self._flush_gather_checks_list(else_local, else_end)
+    if fell_through is not None:
+      then_end.append(Assign(fell_through, Const(True, Bool)))
+      else_end.append(Assign(fell_through, Const(True, Bool)))
+      rest: list = []
+      outer.append(If(fell_through, rest, []))
+      self.block = rest
+    else:
+      self.block = outer
     return False
 
   def merge_envs(self, env_a: dict, blk_a: list, env_b: dict, blk_b: list, outer: list) -> dict:
@@ -3672,6 +3713,7 @@ class Elaborator(ArrayMixin):
         raise self.error(TypeInferenceError, "__init__() should return None", node)
       v = fr.env[fr.return_self]
     ret = fr.ret
+    ret.count += 1
     if self.block is fr.entry_block and not fr.loops and ret.target is _MISSING:
       ret.value, ret.done = v, True
       return True

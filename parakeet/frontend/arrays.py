@@ -1714,6 +1714,27 @@ class ArrayMixin:
       else:
         rec.satisfied_blocks.add(cur_blk_id)
 
+  def _flush_gather_checks_list(self, recs: list[_GatherCheck], blk: list) -> None:
+    """Flush any still-unsatisfied gather checks in ``recs`` into ``blk``."""
+    blk_id = id(blk)
+    unsatisfied = [
+      rec for rec in recs if not (rec.satisfied and not rec.guard_dims) and blk_id not in rec.satisfied_blocks
+    ]
+    if not unsatisfied:
+      return
+    trailing = blk.pop() if blk and isinstance(blk[-1], ReleaseScope) else None
+    saved_block = self.block
+    self.block = blk
+    try:
+      for rec in unsatisfied:
+        self._emit_gather_check(rec)
+        rec.satisfied = True
+        rec.guard_dims = ()
+    finally:
+      self.block = saved_block
+      if trailing is not None:
+        blk.append(trailing)
+
   def _flush_gather_checks_in_block(self, blk: list) -> None:
     """Flush pending gather checks created in ``blk`` before ``blk`` exits."""
     pending = getattr(self, "_pending_gather_checks", None)
