@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.53.35</title>
+        <title>Changelog - Parakeet v1.53.36</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.53.35" class="md-header__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.36" class="md-header__button md-logo" aria-label="Parakeet v1.53.36" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.53.35
+            Parakeet v1.53.36
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.53.35" class="md-nav__button md-logo" aria-label="Parakeet v1.53.35" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.36" class="md-nav__button md-logo" aria-label="Parakeet v1.53.36" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.53.35
+    Parakeet v1.53.36
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15336" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.36
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15335" class="md-nav__link">
@@ -3722,6 +3733,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15336" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.36
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15335" class="md-nav__link">
@@ -5814,6 +5836,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15336">1.53.36<a class="headerlink" href="#15336" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Fixed a CPU scheduling regression for nested loops over variable-length rows. The scheduler uses the mean row length to estimate work from adjacent offsets while keeping all data reads and bounds checks inside the loop (<a href="https://github.com/iskandr/parakeet/issues/615">#615</a>).</li>
+<li>Reduced CUDA compilation time for programs that mix independent kernels with kernels that can be compiled together (<a href="https://github.com/iskandr/parakeet/pull/604">#604</a>). Cached the compiled CPU allocator while keeping each module's buffers and locks independent (<a href="https://github.com/iskandr/parakeet/pull/609">#609</a>).</li>
+<li>Kept full-axis tensor reductions with retained dimensions on the GPU. Fixed CUDA loop workspace allocation and preserved ownership of buffers carried through loops (<a href="https://github.com/iskandr/parakeet/pull/606">#606</a>, <a href="https://github.com/iskandr/parakeet/pull/611">#611</a>, <a href="https://github.com/iskandr/parakeet/pull/613">#613</a>).</li>
+<li>Improved CPU scheduling for nearest-neighbor searches, multidimensional reductions and nested loops. Straight-line matrix products can reuse a BLAS thread pool when its size matches the requested worker count (<a href="https://github.com/iskandr/parakeet/pull/607">#607</a>, <a href="https://github.com/iskandr/parakeet/pull/608">#608</a>, <a href="https://github.com/iskandr/parakeet/pull/610">#610</a>, <a href="https://github.com/iskandr/parakeet/pull/614">#614</a>).</li>
+<li>Fixed nested returns and branch-local gather checks in <a href="https://github.com/iskandr/parakeet/pull/596">#596</a>. Against v1.53.35, warmed A100 index alignment improved from 19.56 to 2.86 ms. The extra 375.5 ms on the first call paid back after 23 additional calls. On 32 CPU cores, a direct pandas join improved from 8.96 to 2.86 ms warm and from 671 to 589 ms on the first call.</li>
+<li>Improved CPU code generation for chained matrix products, stencils, dictionary columns and reductions. Prevented nested BLAS thread pools from oversubscribing CPU workers (<a href="https://github.com/iskandr/parakeet/pull/580">#580</a>, <a href="https://github.com/iskandr/parakeet/pull/582">#582</a>, <a href="https://github.com/iskandr/parakeet/pull/592">#592</a>, <a href="https://github.com/iskandr/parakeet/pull/594">#594</a>).</li>
+<li>Fixed overwritten loop results and nested ragged selections (<a href="https://github.com/iskandr/parakeet/pull/583">#583</a>, <a href="https://github.com/iskandr/parakeet/pull/584">#584</a>). Improved gradient compilation for conditional branches and attention in <a href="https://github.com/iskandr/parakeet/pull/579">#579</a>.</li>
+<li>Added single-pass CUDA prefix scans and adaptive graph replay (<a href="https://github.com/iskandr/parakeet/pull/520">#520</a>, <a href="https://github.com/iskandr/parakeet/pull/389">#389</a>). The runtime can switch to direct launches when a repeated workload spends more time updating a graph than it saves on dispatch.</li>
+<li>Added <a href="https://github.com/iskandr/parakeet/blob/master/benchmarks/README.md#usd-per-run">per-run Google Cloud cost estimates</a> for release benchmarks.</li>
+</ul>
 <h2 id="15335">1.53.35<a class="headerlink" href="#15335" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>1-D+ column-reduce planning, contiguous row-chunk 4× unrolling, and PTX approximate <code>rsqrt</code> (#476, part of #365):</strong></li>
