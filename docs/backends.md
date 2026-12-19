@@ -10,8 +10,8 @@ how parallel loops, matrix contractions, and device memory execute.
 | `"threads"` | Parakeet's persistent thread pool | POSIX; fork-safe; zero extra runtime dependency |
 | `"gcd"` | Grand Central Dispatch | macOS |
 | `"openmp"` | Compiler's OpenMP runtime | Requires `libgomp` / `libomp` |
-| `"metal"` / `"mps"` | Apple Silicon GPU | `pip install "parakeet[metal]"` |
-| `"cuda"` | NVIDIA GPU | `pip install "parakeet[cuda12]"` (CuPy) |
+| `"metal"` / `"mps"` | Apple Silicon GPU | [Install the Metal extra](quickstart.md#install) |
+| `"cuda"` | NVIDIA GPU | [Install the CUDA 12 extra](quickstart.md#install) for CuPy |
 | `"gpu"` | `"metal"` on macOS, `"cuda"` elsewhere | Portable GPU shorthand |
 | `"python"` | Uncompiled Python | Runs the original function for debugging |
 
@@ -37,7 +37,13 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   reductions split across `config.num_threads` threads (default: all cores)
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
-* **BLAS & cache tiling:** `a @ b` stays as pure `IndexMap(IndexReduce)`
+* For nested loops over variable-length rows, the CPU scheduler can
+  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/transforms/lowering.py#L213)
+  when adjacent offsets describe each row. This lets a small batch of long
+  rows use multiple cores. Actual row lengths and bounds checks still use
+  the offsets for each row, including empty rows.
+* **BLAS & cache tiling:** `a @ b` stays as an [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
+  over an [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
   through all middle-end passes (unlocking CPU algebraic pushdown, contraction
   reassociation, and fusion) and lowers dense `(+, *)` contractions (2D,
   transposed, matvec, batched, fused epilogues) plus BLAS-tiled monoidal
@@ -45,6 +51,15 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   `config.blas = True`. Custom semirings and `blas=False` contractions tile to
   `config.tile_bytes` (default half of per-core L2) with `2×4` register
   micro-tiles.
+* Straight-line matrix products can reuse an existing BLAS pool when its
+  thread count matches the requested worker count. For a different pool size,
+  Parakeet can split the product into panels and run single-threaded BLAS
+  calls on its own workers. This avoids nesting two sets of parallel workers.
+  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/backends/runtime_c.py#L1101).
+* For a nearest-neighbor search with unmodified squared Euclidean distance,
+  the CPU can compute differences directly for short vectors. For wide
+  vectors it can switch to a tiled product when BLAS is available. A cached
+  specialization that spans both regimes checks the feature width at runtime.
 * **GIL-free concurrency:** compiled functions release the Python GIL and are
   safe to call concurrently from Python threads. With `multiprocessing`, use
   `"threads"` (fork-safe) or `"spawn"` for `"openmp"` / `"gcd"`.
@@ -97,6 +112,10 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
+  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/backends/cuda.py#L1496)
+  so they can share a compilation. A kernel with its own declarations or
+  launch attributes can compile separately while the remaining kernels stay
+  in the group.
 * **`"ptx"`:** emits PTX 7.8 directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
   inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
@@ -137,6 +156,13 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 Repeated calls with resident device buffers automatically capture and replay
 CUDA Graphs (`PARAKEET_CUDA_GRAPHS=1`, enabled by default) to eliminate host
 launch overhead.
+
+If repeated calls need graph parameter updates, the runtime can time graph
+replay and direct launches on the same workload. It keeps direct launches
+when they are consistently faster and reuses the device scratch space in
+either case. Set `PARAKEET_CUDA_GRAPHS_AUTO=0` to disable this comparison
+while keeping graph capture enabled. See the
+[dispatch decision](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/cuda_rt.py#L2758).
 
 Within each captured graph segment, Parakeet performs **buffer-level RAW / WAR /
 WAW hazard analysis with transitive reduction** to construct a minimal

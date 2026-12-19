@@ -93,10 +93,10 @@ Install
 Parakeet requires Python 3.11 or later and a C compiler.
 
 ```bash
-pip install parakeet                 # CPU backends
-pip install "parakeet[metal]"        # + Apple GPUs
-pip install "parakeet[cuda12]"       # + NVIDIA GPUs
+python -m pip install "https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
 ```
+
+For NVIDIA or Apple GPUs, follow the [CUDA and Metal installation instructions](https://rubinsteyn.com/parakeet/quickstart/#install).
 
 
 Dependencies
@@ -207,7 +207,7 @@ where Parakeet leads and where other tools are faster.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v1.53.35 release report includes warmed timings, first-call costs, and individual
+The v1.53.36 release report includes warmed timings, first-call costs, and individual
 measurements for every suite on the NVIDIA A100 and 32-core CPU tiers. It also
 covers CPU-only workloads and compares direct PTX, NVRTC and nvcc for nanoGPT.
 [Benchmarks report](https://rubinsteyn.com/parakeet/release-benchmarks/) ·

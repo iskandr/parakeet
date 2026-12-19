@@ -40,6 +40,31 @@ Save the verified default bundles as `docs/assets/suite-cpu32.json` and
 `docs/assets/suite-a100.json`, retain the BLAS-disabled comparisons, and run
 `python -m tools.render_release_benchmarks`.
 
+### Reproducing the A100 comparisons
+
+Record the exact framework builds alongside the measured GPU and driver.
+The A100 RBF comparison with TF32 enabled passed its original numerical
+check with PyTorch `2.15.0+cu132`. The `2.13.0+cu129` build missed five
+of the 256 checked outputs on the same workload. Keep a failing arm in the
+diagnostics and verify it again on the matched framework build before
+publishing results.
+
+PyKeOps links its CUDA extension at run time. On the Compute Engine CUDA
+development image, make the toolkit visible to the linker before Python
+first imports PyKeOps.
+
+```bash
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export LIBRARY_PATH="$CUDA_HOME/lib64:$CUDA_HOME/lib64/stubs${LIBRARY_PATH:+:$LIBRARY_PATH}"
+python -m benchmarks.release_comparison keops results/keops.json --scale suite --repeats 11 --tensor-cores --tasks nn rbf
+```
+
+Check the individual numerical results even when the process exits
+successfully. The suite driver records per-arm errors in `failures`.
+The documentation build also checks for stale results. Run
+`python -m tools.render_release_benchmarks --check` to verify the release
+files without rewriting them.
+
 ### USD per run
 
 Record each benchmark process duration, VM uptime including setup and idle

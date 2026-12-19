@@ -23,34 +23,36 @@ The first call includes compilation, any deferred CUDA work and execution.
 Adding [specialization time](api.md#parakeet.Specialization) again would
 count some of that time twice.
 
-If an optimization adds 362 ms to the first call and saves 13.65 ms on
-each later call, it pays back after `ceil(362 / 13.65) = 27` additional
-calls. These figures come from the [A100 alignment measurements](https://github.com/iskandr/parakeet/pull/596).
+In the [v1.53.36 comparison](https://github.com/iskandr/parakeet/pull/603),
+A100 index alignment took 375.5 ms longer on its first call than in v1.53.35.
+Each later call saved 16.70 ms, so the extra latency paid back after
+`ceil(375.5 / 16.70) = 23` warm calls. With BLAS disabled, the first call
+cost an extra 432 ms and each later call saved 17.21 ms, giving 26 warm calls.
 Apply the calculation separately whenever a new dtype, rank or other
 specialization requires a fresh compilation.
 
 ## CPU microbenchmarks
 
-The v1.53.35 CPU run uses float64 inputs. Native backends report the best of
+The v1.53.36 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.53.35/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.53.36/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 72.15 | 56.87 | 3.13 |
-| euclidean_norm | 11.16 | 3.20 | 1.53 |
-| arc_distance | 355.69 | 332.57 | 13.06 |
-| rosenbrock_derivative | 54.16 | 11.23 | 2.50 |
-| harris | 83.10 | 8.46 | 1.82 |
-| diffuse (20 steps) | 212.30 | 82.48 | 34.93 |
-| allpairs_distances | 287.63 | 12.03 | 1.89 |
-| convolution_3x3 | 71.29 | 23.07 | 2.56 |
-| julia set | 797.49 | 58.37 | 2.68 |
-| matmult 300x300 | 0.60 | 0.47 | 0.52 |
-| sum_loop | — | 1.91 | 0.85 |
-| growcut 64x64 | — | 4.25 | 0.71 |
+| tanh_rescale | 16.92 | 48.68 | 3.24 |
+| euclidean_norm | 10.26 | 4.74 | 0.70 |
+| arc_distance | 248.98 | 305.92 | 10.66 |
+| rosenbrock_derivative | 55.52 | 4.62 | 0.56 |
+| harris | 93.01 | 4.54 | 0.60 |
+| diffuse (20 steps) | 102.38 | 31.20 | 8.68 |
+| allpairs_distances | 338.86 | 13.53 | 0.74 |
+| convolution_3x3 | 80.64 | 21.28 | 1.16 |
+| julia set | 782.63 | 64.91 | 2.44 |
+| matmult 300x300 | 0.18 | 0.17 | 0.16 |
+| sum_loop | — | 2.17 | 0.39 |
+| growcut 64x64 | — | 3.19 | 0.25 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -60,17 +62,17 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.53.35/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.53.36/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 510.74 | 1,302.63 | 52.26 | 35.41 |
-| Julia set · 4096 x 4096 | — | 962.82 | 42.89 | 20.69 |
-| n-body forces · 16,384 bodies | — | 260.97 | 9.74 | 4.75 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,148.66 | 2,104.78 | 73.75 | 47.83 |
-| heat equation · 2048², 200 steps | 3,935.09 | 2,726.56 | 450.61 | 26.60 |
+| Black-Scholes · 20,000,000 options | 377.87 | 1,043.07 | 34.54 | 67.76 |
+| Julia set · 4096 x 4096 | — | 1,110.29 | 37.60 | 27.91 |
+| n-body forces · 16,384 bodies | — | 279.97 | 10.16 | 5.08 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,593.93 | 2,301.14 | 72.83 | 60.93 |
+| heat equation · 2048², 200 steps | 3,884.64 | 496.88 | 92.62 | 35.48 |
 
 <!-- end GPU showcase -->
 
@@ -88,9 +90,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 247.69 | 13.37 |
-| Tiled | 99.65 | 6.29 |
-| NumPy BLAS | — | 4.89 |
+| Untiled | 315.06 | 16.14 |
+| Tiled | 96.77 | 4.15 |
+| NumPy BLAS | — | 2.06 |
 
 <!-- end CPU tiling -->
 

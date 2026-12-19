@@ -210,11 +210,71 @@ def outer_expr(defs: dict[int, Expr], e: Expr, inner: set[int], budget: int = 40
   return None
 
 
+def _partition_span(loop: ForRange, defs: dict[int, Expr], inner: set[int], axis: Var, count: Expr) -> Expr | None:
+  """Estimate a row's length from a partition's flat size and row count.
+
+  Recognize a loop over a slice delimited by consecutive offsets. Use the
+  mean only for scheduling this loop, never to evaluate other expressions
+  involving the length. Offset reads and bounds checks stay in the loop.
+  """
+  from .analysis import IndexFacts
+
+  def definition(e: Expr) -> Expr:
+    return defs.get(e.uid, e) if isinstance(e, Var) else e
+
+  def zero(e: Expr) -> bool:
+    return isinstance(e, Const) and e.value == 0
+
+  # Both range(n) and range(k, n + k) visit n elements.
+  size = definition(loop.stop)
+  if not zero(loop.start):
+    if not (isinstance(size, ir.Prim) and size.op == "add" and isinstance(loop.start, Const)):
+      return None
+    n, k = size.args
+    if not isinstance(k, Const) or k.value != loop.start.value:
+      return None
+    size = definition(n)
+  if isinstance(size, ir.Prim) and size.op == "max" and zero(size.args[1]):
+    size = definition(size.args[0])
+  if not (isinstance(size, ir.Prim) and size.op == "sub" and size.type == I):
+    return None
+  end, start = size.args
+  if not (isinstance(start, ir.Prim) and isinstance(end, ir.Prim) and start.op == end.op == "min"):
+    return None
+  limit = start.args[1]
+  if end.args[1] is not limit or limit.type != I or not isinstance(limit, (Var, Const)):
+    return None
+  if isinstance(limit, Var) and limit.uid in inner:
+    return None
+
+  def offset(e: Expr) -> Load | None:
+    # Peel the lower clamp and negative-index normalization of a slice.
+    if isinstance(e, ir.Prim) and e.op == "max" and zero(e.args[1]):
+      e = e.args[0]
+    if isinstance(e, ir.Prim) and e.op == "select":
+      e = e.args[2]
+    e = definition(e)
+    if isinstance(e, ir.Cast):
+      e = e.arg
+    return e if isinstance(e, Load) else None
+
+  a, b = offset(start.args[0]), offset(end.args[0])
+  if a is None or b is None or a.buf is not b.buf:
+    return None
+  facts = IndexFacts()
+  stride = facts.stride_of(a.index, axis)
+  if stride is None or not facts.same_expr(stride, ONE) or not facts.same_expr(b.index, iadd(a.index, ONE)):
+    return None
+  return idiv(limit, imax(count, ONE))
+
+
 def work(
   defs: dict[int, Expr],
   block: list,
   bound: tuple[Var, ...] = (),
   extent_bounds: dict[int, Expr] | None = None,
+  *,
+  partition_count: Expr | None = None,
 ) -> Expr:
   """Roughly how many inner iterations one run of ``block`` costs, as an
   expression that can be evaluated before the block's loop starts (so not in
@@ -293,6 +353,8 @@ def work(
                 if isinstance(a, Const) and not isinstance(a.value, bool) and int(a.value) in caps:
                   k_span = caps[int(a.value)]
                   break
+          if k_span is None and partition_count is not None and len(bound) == 1:
+            k_span = _partition_span(s, cur_defs, cur_inner, bound[0], partition_count)
           span_est = imax(k_span, ONE) if k_span is not None else known(span, cur_defs, cur_inner)
           body_c = cost(s.body, caps, cur_defs, cur_inner)
           w = (
@@ -421,9 +483,13 @@ def lower_map(
     lp.nest(shape, s.index, s.body, s.scope, simd=simd)
     return
   total = lp.tmp(iprod(shape), "total")
-  heavy = depth(s.body) > 0
-  est = lp.tmp(inner_work if inner_work is not None else work(lp.defs, s.body, s.index), "work") if heavy else None
+  nesting = depth(s.body)
+  heavy = nesting > 0
   is_cpu = target is None or not target.is_gpu
+  if heavy and inner_work is None:
+    count = total if is_cpu and nesting > 1 else None
+    inner_work = work(lp.defs, s.body, s.index, partition_count=count)
+  est = lp.tmp(inner_work, "work") if heavy and inner_work is not None else None
   if is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24:
     guard = _cpu_par_guard(lp, total, heavy, est, PAR_NESTED_MAP_MIN_WORK)
     if isinstance(guard, Const) and not guard.value:

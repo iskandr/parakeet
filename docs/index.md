@@ -127,10 +127,10 @@ code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 <div class="pk-install" markdown>
 
 ```bash
-pip install parakeet              # Multi-core CPU (Python 3.11+, NumPy 2, C compiler)
-pip install "parakeet[cuda12]"    # + NVIDIA CUDA (NVRTC, Direct PTX, cublasLt, CUDA Graphs)
-pip install "parakeet[metal]"     # + Apple Silicon Metal (MSL + simdgroup_matrix)
+python -m pip install "https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
 ```
+
+For NVIDIA or Apple GPUs, follow the [CUDA and Metal installation instructions](quickstart.md#install).
 
 Core `parakeet` depends only on NumPy and a C compiler. Optional library
 adapters for PyTorch, pandas, Apache Arrow, SciPy, xarray, and Biotite/ASE/RDKit
