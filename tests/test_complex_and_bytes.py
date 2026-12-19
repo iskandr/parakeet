@@ -155,6 +155,39 @@ def test_complex_wirtinger_grad_and_jvp(dtype):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+  "rows",
+  [
+    ["", "A\x00B", "", "xyz", ""],
+    ["", "", ""],
+    ["AC", b"\xff", b"", "GT"],
+    ["x" * 5000, "y", "z" * 4097],
+  ],
+)
+def test_text_batch_preserves_offsets_and_writable_storage(rows):
+  @par.jit
+  def packed(text):
+    return text.values, text.offsets
+
+  expected = [r.encode("ascii") if isinstance(r, str) else r for r in rows]
+  data, offsets = packed(rows)
+  assert data.dtype == np.uint8 and offsets.dtype == np.int64
+  np.testing.assert_array_equal(offsets, np.cumsum([0, *map(len, expected)]))
+  assert data.tobytes() == b"".join(expected)
+  if len(data):
+    data[0] ^= np.uint8(1)
+    assert packed(rows)[0].tobytes() == b"".join(expected)
+
+
+def test_text_batch_non_ascii_diagnostic_is_row_relative():
+  from parakeet.frontend.signature import Unsupported, classify
+
+  with pytest.raises(Unsupported, match="ASCII: .*position 1"):
+    classify(["first row", "aé"], [])
+  with pytest.raises(Unsupported, match="ASCII: .*position 2"):
+    classify(["A" * 65536, "ab🧬"], [])
+
+
 def test_bytes_literals_ord_lut_and_split_bytes():
   @par.jit
   def fasta_gc_counts(buf):
