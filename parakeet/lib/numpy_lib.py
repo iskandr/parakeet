@@ -1026,6 +1026,13 @@ def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
     for k in axes:
       el.check(cmp("gt", a.shape[k], 0), "ValueError", f"zero-size array to {what}, which has no identity")
   if axes is None or len(axes) == a.rank:
+    target = getattr(el.options, "target", None)
+    if target is not None and target.kind == "cuda" and el.par_depth == 0:
+      retain_dims = keepdims if isinstance(keepdims, bool) else el.static_bool(keepdims, "keepdims")
+      if retain_dims:
+        # A full-axis reduction with retained dimensions returns a tensor. Produce
+        # it directly on device, including when its only consumer is a pullback.
+        return build_map(el, (Const(1, I),) * a.rank, lambda idx: over(a), what)
     res = over(a)
   elif len(axes) == 1:
     res = along_axis(el, a, axes[0], over, what)
