@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.53.36</title>
+        <title>Changelog - Parakeet v1.53.37</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.53.36" class="md-header__button md-logo" aria-label="Parakeet v1.53.36" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.37" class="md-header__button md-logo" aria-label="Parakeet v1.53.37" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.53.36
+            Parakeet v1.53.37
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.53.36" class="md-nav__button md-logo" aria-label="Parakeet v1.53.36" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.37" class="md-nav__button md-logo" aria-label="Parakeet v1.53.37" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.53.36
+    Parakeet v1.53.37
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15337" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.37
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15336" class="md-nav__link">
@@ -3733,6 +3744,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15337" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.53.37
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15336" class="md-nav__link">
@@ -5836,6 +5858,10 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15337">1.53.37<a class="headerlink" href="#15337" title="Permanent link">&para;</a></h2>
+<ul>
+<li>The CPU backend reuses reference data across more queries when pairwise scores are narrow. A float32 tile can fit sixteen query rows in the same 8 KiB budget used for eight float64 rows. Short query batches keep smaller strips to distribute work across the available CPU threads (<a href="https://github.com/iskandr/parakeet/pull/617">#617</a>).</li>
+</ul>
 <h2 id="15336">1.53.36<a class="headerlink" href="#15336" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Fixed a CPU scheduling regression for nested loops over variable-length rows. The scheduler uses the mean row length to estimate work from adjacent offsets while keeping all data reads and bounds checks inside the loop (<a href="https://github.com/iskandr/parakeet/issues/615">#615</a>).</li>
