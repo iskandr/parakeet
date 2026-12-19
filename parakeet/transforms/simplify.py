@@ -141,7 +141,7 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
   """Return ``(local_allocs, read_bufs, stored_bufs)`` across ``fn``.
 
   ``read_bufs`` collects every buffer variable that is loaded, returned,
-  reference-counted, assigned to another variable, or passed to a runtime call
+  reference-counted, assigned to or from another variable, or passed to a runtime call
   — i.e. anything other than being allocated, stored into, or released."""
   allocs: set[int] = set()
   read_bufs: set[int] = set()
@@ -149,6 +149,12 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
   for s in ir.walk_stmts(fn.body):
     if isinstance(s, ir.Alloc):
       allocs.add(s.var.uid)
+    elif isinstance(s, ir.Assign) and isinstance(s.var.type, ir.BufType) and not isinstance(s.value, ir.Null):
+      # A move can transfer ownership into an otherwise unread loop carry.
+      # Dropping its initial allocation also drops the releases on subsequent
+      # iterations and at scope exit, leaking every buffer it receives.
+      read_bufs.add(s.var.uid)
+      _note_exprs(s.value, read_bufs)
     elif isinstance(s, ir.Store):
       stored_bufs.add(s.buf.uid)
       _note_exprs(s.index, read_bufs)

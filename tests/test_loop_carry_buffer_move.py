@@ -108,6 +108,32 @@ def _sliced_view_shift_recurrence(a, steps):
   return prev, cur
 
 
+def test_unread_loop_carry_keeps_ownership_after_buffer_move():
+  """An overwritten workspace still owns the previous iteration's result."""
+  from examples.diverse_algorithms import make_pagerank_graph, pagerank_csr_par
+  from parakeet.syntax import ir
+
+  args = make_pagerank_graph(256, 4, seed=0)
+  offsets, src, weights, dangling = args
+  dst = np.repeat(np.arange(256), np.diff(offsets))
+  with par.options(backend="multicore", num_threads=2, verify=True):
+    for steps in (0, 1, 5):
+      scores = np.full(256, 1 / 256)
+      for _ in range(steps):
+        incoming = np.bincount(dst, weights * scores[src], minlength=256)
+        scores = 0.15 / 256 + 0.85 * (scores[dangling].sum() / 256 + incoming)
+      np.testing.assert_allclose(pagerank_csr_par(*args, steps), scores)
+
+    fn = pagerank_csr_par.specialize(*args, 5).function
+    owners = {v.uid for v in fn.scope.owned}
+    loop = next(s for s in fn.body if isinstance(s, ir.ForRange))
+    moves = [s for s in loop.body if isinstance(s, ir.Assign) and isinstance(s.var.type, ir.BufType)]
+    destinations = {s.var.uid for s in moves if isinstance(s.value, ir.Var)}
+    releases = {s.var.uid for s in loop.body if isinstance(s, ir.Release)}
+    assert destinations and destinations <= owners
+    assert destinations & releases
+
+
 def test_cycle3_buffer_rotation_exact_and_zero_copy():
   rng = np.random.default_rng(0)
   a = rng.random(32, dtype=np.float64)
