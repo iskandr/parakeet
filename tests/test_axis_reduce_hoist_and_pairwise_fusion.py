@@ -25,6 +25,25 @@ import parakeet as par
 from parakeet.syntax import ir
 
 
+def test_parallel_map_keeps_multiaxis_reduction_cost():
+  from benchmarks.index_networks import bottleneck
+
+  rng = np.random.default_rng(862)
+  skip = ("index network planning", "contraction reassociation", "shared-factor tiling")
+  with par.options(backend="multicore", num_threads=2, verify=True, skip_transforms=skip):
+    for m, n, k in ((512, 256, 384), (33, 7, 9)):
+      a, b, t = [rng.integers(-100, 100, shape, dtype=np.int32) for shape in ((m, n), (n, k), k)]
+      expected = np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, t), axis=1)), axis=1)
+      np.testing.assert_array_equal(bottleneck(a, b, t), expected)
+      fn = bottleneck.specialize(a, b, t).function
+      loop = next(s for s in fn.body if isinstance(s, ir.ParLoop))
+      defs = {s.var.uid: s.value for s in fn.body if isinstance(s, ir.Assign)}
+      work = defs[loop.work.uid] if isinstance(loop.work, ir.Var) else loop.work
+      # A fixed estimate of 8 × 8 serializes the large input at the default grain.
+      dependencies = {v.uid for v in ir.walk_expr(work) if isinstance(v, ir.Var)}
+      assert {fn.params[0].shape[1].uid, fn.params[1].shape[1].uid} <= dependencies
+
+
 class _BestHit(NamedTuple):
   score: np.float32
   index: np.int64
