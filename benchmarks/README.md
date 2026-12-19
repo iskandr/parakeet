@@ -20,6 +20,53 @@ python -m benchmarks --benchmarks array,diverse,nanogpt --device cpu --scale sui
 python -m benchmarks --benchmarks bio,scientific --device cuda --out-dir /tmp/parakeet-gpu-scibio
 ```
 
+## Release benchmarks on Google Cloud
+
+For every release, use Compute Engine for both the 32-physical-core CPU and
+NVIDIA A100 runs. Match the release commit, benchmark selection, shapes and
+package versions. Record the commit, zone, machine type, provisioning model,
+hardware, driver, and CPU topology. For example, an `n2-standard-64` with
+`--threads-per-core=1` exposes 32 physical cores and is
+[billed for 64 vCPUs](https://docs.cloud.google.com/compute/docs/instances/set-threads-per-core).
+An `a2-highgpu-1g` provides one A100. Verify with `lscpu` and `nvidia-smi`.
+
+Run the release suites on each VM in fresh processes with default settings
+and again with `PARAKEET_BLAS=0`. Use separate output and cache directories.
+Keep the full release workload selection, including any supplemental stages
+from the prior release. Use `python -m benchmarks --list` to check the
+registered suites. Validate the results and compare per-workload compilation,
+first-call latency and warm execution against matched baseline measurements.
+Save the verified default bundles as `docs/assets/suite-cpu32.json` and
+`docs/assets/suite-a100.json`, retain the BLAS-disabled comparisons, and run
+`python -m tools.render_release_benchmarks`.
+
+### USD per run
+
+Record each benchmark process duration, VM uptime including setup and idle
+time, and disk lifetime through deletion. Use automatic deletion limits and
+verify cleanup after collecting the results. Report the cost of each run and
+the total, including retries. Prefer attributable Cloud Billing charges when
+available. Otherwise label the results as estimates, date the rates, and
+link the applicable [CPU](https://cloud.google.com/products/compute/pricing/general-purpose),
+[GPU](https://cloud.google.com/products/compute/pricing/accelerator-optimized),
+[Flex-start](https://cloud.google.com/products/dws/pricing) and
+[disk](https://cloud.google.com/compute/disks-image-pricing) prices.
+Include the GPU only once when its price is bundled with the VM.
+
+For estimates, run the following once per VM start with its own measured
+durations and region-specific rates. The calculator applies the
+[one-minute VM minimum](https://cloud.google.com/products/compute/pricing)
+once and shares setup, idle, disk and other costs equally among sequential
+runs. Include failed attempts with distinct names and pass any known
+extra charges using `--other-usd`. Retain the JSON with the benchmark logs.
+
+```bash
+python -m tools.gcp_benchmark_cost \
+  --vm-seconds "$VM_SECONDS" --vm-usd-hour "$VM_RATE" \
+  --disk-seconds "$DISK_SECONDS" --disk-gib "$DISK_GIB" --disk-usd-gib-hour "$DISK_RATE" \
+  default="$DEFAULT_SECONDS" compiled="$COMPILED_SECONDS"
+```
+
 ## Running on Modal (NVIDIA A100 GPU and/or 32-core CPU)
 
 ```bash
