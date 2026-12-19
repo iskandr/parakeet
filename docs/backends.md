@@ -10,8 +10,8 @@ how parallel loops, matrix contractions, and device memory execute.
 | `"threads"` | Parakeet's persistent thread pool | POSIX; fork-safe; zero extra runtime dependency |
 | `"gcd"` | Grand Central Dispatch | macOS |
 | `"openmp"` | Compiler's OpenMP runtime | Requires `libgomp` / `libomp` |
-| `"metal"` / `"mps"` | Apple Silicon GPU | `pip install "parakeet[metal]"` |
-| `"cuda"` | NVIDIA GPU | `pip install "parakeet[cuda12]"` (CuPy) |
+| `"metal"` / `"mps"` | Apple Silicon GPU | [Install the Metal extra](quickstart.md#install) |
+| `"cuda"` | NVIDIA GPU | [Install the CUDA 12 extra](quickstart.md#install) for CuPy |
 | `"gpu"` | `"metal"` on macOS, `"cuda"` elsewhere | Portable GPU shorthand |
 | `"python"` | Uncompiled Python | Runs the original function for debugging |
 
@@ -55,7 +55,7 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   thread count matches the requested worker count. For a different pool size,
   Parakeet can split the product into panels and run single-threaded BLAS
   calls on its own workers. This avoids nesting two sets of parallel workers.
-  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/9bd847ec/parakeet/backends/runtime_c.py#L1101).
+  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/backends/runtime_c.py#L1101).
 * For a nearest-neighbor search with unmodified squared Euclidean distance,
   the CPU can compute differences directly for short vectors. For wide
   vectors it can switch to a tiled product when BLAS is available. A cached
@@ -112,7 +112,7 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
-  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/9bd847ec/parakeet/backends/cuda.py#L1496)
+  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/backends/cuda.py#L1496)
   so they can share a compilation. A kernel with its own declarations or
   launch attributes can compile separately while the remaining kernels stay
   in the group.

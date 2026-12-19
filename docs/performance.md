@@ -23,9 +23,11 @@ The first call includes compilation, any deferred CUDA work and execution.
 Adding [specialization time](api.md#parakeet.Specialization) again would
 count some of that time twice.
 
-If an optimization adds 362 ms to the first call and saves 13.65 ms on
-each later call, it pays back after `ceil(362 / 13.65) = 27` additional
-calls. These figures come from the [A100 alignment measurements](https://github.com/iskandr/parakeet/pull/596).
+In the [v1.53.36 comparison](https://github.com/iskandr/parakeet/pull/603),
+A100 index alignment took 375.5 ms longer on its first call than in v1.53.35.
+Each later call saved 16.70 ms, so the extra latency paid back after
+`ceil(375.5 / 16.70) = 23` warm calls. With BLAS disabled, the first call
+cost an extra 432 ms and each later call saved 17.21 ms, giving 26 warm calls.
 Apply the calculation separately whenever a new dtype, rank or other
 specialization requires a fresh compilation.
 
@@ -39,18 +41,18 @@ five warmed calls. The NumPy column reports the best of two calls.
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 18.52 | 51.23 | 3.30 |
-| euclidean_norm | 13.80 | 5.01 | 0.98 |
-| arc_distance | 258.56 | 305.78 | 10.88 |
-| rosenbrock_derivative | 59.67 | 5.05 | 0.84 |
-| harris | 105.65 | 5.09 | 1.00 |
-| diffuse (20 steps) | 112.95 | 31.79 | 14.31 |
-| allpairs_distances | 368.02 | 13.74 | 0.83 |
-| convolution_3x3 | 96.15 | 21.49 | 1.36 |
-| julia set | 892.44 | 64.95 | 2.52 |
-| matmult 300x300 | 0.18 | 0.17 | 0.17 |
-| sum_loop | — | 2.63 | 0.62 |
-| growcut 64x64 | — | 3.21 | 0.39 |
+| tanh_rescale | 16.92 | 48.68 | 3.24 |
+| euclidean_norm | 10.26 | 4.74 | 0.70 |
+| arc_distance | 248.98 | 305.92 | 10.66 |
+| rosenbrock_derivative | 55.52 | 4.62 | 0.56 |
+| harris | 93.01 | 4.54 | 0.60 |
+| diffuse (20 steps) | 102.38 | 31.20 | 8.68 |
+| allpairs_distances | 338.86 | 13.53 | 0.74 |
+| convolution_3x3 | 80.64 | 21.28 | 1.16 |
+| julia set | 782.63 | 64.91 | 2.44 |
+| matmult 300x300 | 0.18 | 0.17 | 0.16 |
+| sum_loop | — | 2.17 | 0.39 |
+| growcut 64x64 | — | 3.19 | 0.25 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -66,11 +68,11 @@ include transfers for host-array arguments.
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 396.34 | 1,047.86 | 33.22 | 68.60 |
-| Julia set · 4096 x 4096 | — | 1,112.50 | 37.97 | 27.88 |
-| n-body forces · 16,384 bodies | — | 279.77 | 10.23 | 5.07 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,687.10 | 2,304.40 | 67.49 | 61.66 |
-| heat equation · 2048², 200 steps | 4,636.74 | 694.84 | 158.35 | 33.39 |
+| Black-Scholes · 20,000,000 options | 377.87 | 1,043.07 | 34.54 | 67.76 |
+| Julia set · 4096 x 4096 | — | 1,110.29 | 37.60 | 27.91 |
+| n-body forces · 16,384 bodies | — | 279.97 | 10.16 | 5.08 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,593.93 | 2,301.14 | 72.83 | 60.93 |
+| heat equation · 2048², 200 steps | 3,884.64 | 496.88 | 92.62 | 35.48 |
 
 <!-- end GPU showcase -->
 
@@ -88,9 +90,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 318.67 | 14.47 |
-| Tiled | 97.96 | 3.95 |
-| NumPy BLAS | — | 1.90 |
+| Untiled | 315.06 | 16.14 |
+| Tiled | 96.77 | 4.15 |
+| NumPy BLAS | — | 2.06 |
 
 <!-- end CPU tiling -->
 
