@@ -175,3 +175,27 @@ def test_coalesce_cpu_parloops_nanogpt_step_verifies_and_reduces_barriers():
     loss1, _, _, _ = step_fn(model1, m1, v1, np.int64(2), tokens, targets, causal)
     assert np.isfinite(float(loss0)) and np.isfinite(float(loss1))
     assert float(loss1) < float(loss0)
+
+
+def test_expensive_flat_map_uses_smaller_grain_without_nested_loop_scheduling():
+  from benchmarks.scientific_suite import black_scholes_numpy
+
+  @par.jit
+  def cheap(x):
+    return x * x + 1
+
+  rng = np.random.default_rng(42)
+  with par.options(backend="multicore", num_threads=4, verify=True, parallel_grain=8192):
+    for n in (0, 1, 32771):
+      x = rng.uniform(0.1, 1.0, size=n)
+      args = (x + 10, x + 9, x, 0.05, x + 0.1)
+      np.testing.assert_allclose(black_scholes_numpy(*args), black_scholes_numpy.fn(*args), atol=1e-12)
+      np.testing.assert_array_equal(cheap(x), cheap.fn(x))
+    for fn, inputs, costly in ((black_scholes_numpy, args, True), (cheap, (x,), False)):
+      spec = fn.specialize(*inputs)
+      [loop] = [s for s in ir.walk_stmts(spec.function.body) if isinstance(s, ir.ParLoop)]
+      assert not loop.heavy and loop.kind == "map"
+      if costly:
+        assert isinstance(loop.work, ir.Const) and loop.work.value > 1
+      else:
+        assert loop.work is None

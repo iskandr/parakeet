@@ -512,6 +512,16 @@ def lower_map(
       lp.sub(seq_blk).nest(shape, seq_idx, seq_body, seq_scope, simd=True)
       lp.emit(If(guard, par_blk, seq_blk))
       return
+  if is_cpu and not heavy:
+    # op_cost charges twelve units for an expensive scalar operation.
+    # At eight such operations per element, allow eight times as many
+    # workers for a short map. Larger maps still stop at the thread limit.
+    # Unknown control flow keeps the ordinary flat-map grain.
+    from .analysis import LOOP_COST, op_cost
+
+    scalar_cost = op_cost(s.body)
+    if 8 * 12 <= scalar_cost < LOOP_COST:
+      est = Const(8, I)
   lp.parallel(
     total,
     lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
