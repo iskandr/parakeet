@@ -408,7 +408,9 @@ def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_fl
   return ops.land(cmp("gt", total, ONE), cmp("ge", scaled, cap))
 
 
-def lower_map(lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = False) -> None:
+def lower_map(
+  lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = False, inner_work: Expr | None = None
+) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   if s.ordered or not _is_parallel(s):
     simd = True
@@ -420,7 +422,7 @@ def lower_map(lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = Fal
     return
   total = lp.tmp(iprod(shape), "total")
   heavy = depth(s.body) > 0
-  est = lp.tmp(work(lp.defs, s.body, s.index), "work") if heavy else None
+  est = lp.tmp(inner_work if inner_work is not None else work(lp.defs, s.body, s.index), "work") if heavy else None
   is_cpu = target is None or not target.is_gpu
   if is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24:
     guard = _cpu_par_guard(lp, total, heavy, est, PAR_NESTED_MAP_MIN_WORK)
@@ -6584,10 +6586,21 @@ def lower_block(
 
           _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map, fused_rp=fused_rp)
           continue
+      # A flattened multidimensional reduction becomes a while loop over
+      # row fragments. Preserve the shape product before the generic loop
+      # estimator loses both extents and can serialize an expensive map.
+      inner_work = None
+      if (
+        (target is None or not target.is_gpu)
+        and _is_parallel(s)
+        and not s.ordered
+        and any(isinstance(t, ir.IndexReduce) and len(t.shape) > 1 for t in s.body)
+      ):
+        inner_work = work(defs, s.body, s.index)
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
       )
-      lower_map(Loops(out, defs, owner), s, target=target, in_seq_loop=in_seq_loop)
+      lower_map(Loops(out, defs, owner), s, target=target, in_seq_loop=in_seq_loop, inner_work=inner_work)
       continue
     if isinstance(s, ir.IndexFilter):
       s.body[:] = lower_block(
