@@ -131,7 +131,7 @@ order, so the combiner need not commute. See the
 
 When an [`Assign`](#parakeet.syntax.ir.Assign) moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/transforms/simplify.py#L140)
+elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/transforms/simplify.py#L140)
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.
 
@@ -168,6 +168,12 @@ the last buffer at scope exit.
 ::: parakeet.syntax.ir.Const
 
 ::: parakeet.syntax.ir.Prim
+
+When integer minima and maxima are nested, each operand appears once in
+the [generated code](https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/backends/cfamily.py#L242).
+For example, the inner maximum in `min(max(i, 0), n)` is passed as one
+argument to the outer minimum. Source size grows linearly with the number
+of bounds in a chain.
 
 ::: parakeet.syntax.ir.Cast
 

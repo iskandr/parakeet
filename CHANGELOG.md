@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.40
+
+- Generated C, CUDA and Metal code now evaluates each integer minimum and maximum operand once. Nested bounds grow linearly in source size ([#620](https://github.com/iskandr/parakeet/pull/620)).
+
 ## 1.53.39
 
 - The compiler can discover multiple delayed arrays indexed in one loop before restarting type inference. It retains the existing limits and rollback behavior ([#619](https://github.com/iskandr/parakeet/pull/619)).
