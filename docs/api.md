@@ -39,7 +39,7 @@ elaboration, optimization, lowering and backend construction. The
 CUDA can compile device code later, during the [first call](performance.md#first-call-and-reuse).
 
 Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.37/parakeet/backends/toolchain.py#L253)
+work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.38/parakeet/backends/toolchain.py#L253)
 while keeping each module's buffers, locks and counters separate. To measure
 a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
 importing Parakeet.
@@ -355,6 +355,12 @@ node class.
 ::: parakeet.Vocab
 
 ::: parakeet.RaggedArray
+
+A nonempty list of ASCII strings is packed into writable bytes and row
+offsets. For example, `["AC", "", "T"]` yields the bytes `b"ACT"` and
+offsets `[0, 2, 2, 3]`. Lists that mix strings and bytes retain the
+original byte values. A non-ASCII string reports the position inside
+the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v1.53.38/parakeet/frontend/signature.py#L565).
 
 ::: parakeet.EncodedArray
 

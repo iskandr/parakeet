@@ -131,7 +131,7 @@ order, so the combiner need not commute. See the
 
 When an [`Assign`](#parakeet.syntax.ir.Assign) moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.53.37/parakeet/transforms/simplify.py#L140)
+elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.53.38/parakeet/transforms/simplify.py#L140)
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.
 

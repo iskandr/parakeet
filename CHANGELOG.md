@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.38
+
+- Packing batches of ASCII strings now uses a single encoding pass and preserves writable storage, empty rows and row-specific error messages ([#618](https://github.com/iskandr/parakeet/pull/618)).
+
 ## 1.53.37
 
 - The CPU backend reuses reference data across more queries when pairwise scores are narrow. A float32 tile can fit sixteen query rows in the same 8 KiB budget used for eight float64 rows. Short query batches keep smaller strips to distribute work across the available CPU threads ([#617](https://github.com/iskandr/parakeet/pull/617)).
