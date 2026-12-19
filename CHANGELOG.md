@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.39
+
+- The compiler can discover multiple delayed arrays indexed in one loop before restarting type inference. It retains the existing limits and rollback behavior ([#619](https://github.com/iskandr/parakeet/pull/619)).
+
 ## 1.53.38
 
 - Packing batches of ASCII strings now uses a single encoding pass and preserves writable storage, empty rows and row-specific error messages ([#618](https://github.com/iskandr/parakeet/pull/618)).
