@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.41
+
+- The compiler releases temporary comparison helpers sooner and recognizes unions nested in tuples passed to `isinstance` ([#621](https://github.com/iskandr/parakeet/pull/621)).
+
 ## 1.53.40
 
 - Generated C, CUDA and Metal code now evaluates each integer minimum and maximum operand once. Nested bounds grow linearly in source size ([#620](https://github.com/iskandr/parakeet/pull/620)).
