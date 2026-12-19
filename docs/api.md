@@ -39,14 +39,14 @@ elaboration, optimization, lowering and backend construction. The
 CUDA can compile device code later, during the [first call](performance.md#first-call-and-reuse).
 
 Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/backends/toolchain.py#L253)
+work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/backends/toolchain.py#L253)
 while keeping each module's buffers, locks and counters separate. To measure
 a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
 importing Parakeet.
 
 If a loop indexes several arrays formed by earlier expressions, the
 compiler can discover them together before it restarts elaboration.
-[This optimization](https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/frontend/arrays.py#L297)
+[This optimization](https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/frontend/arrays.py#L297)
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.
 
@@ -366,7 +366,7 @@ A nonempty list of ASCII strings is packed into writable bytes and row
 offsets. For example, `["AC", "", "T"]` yields the bytes `b"ACT"` and
 offsets `[0, 2, 2, 3]`. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/frontend/signature.py#L565).
+the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/frontend/signature.py#L565).
 
 ::: parakeet.EncodedArray
 
