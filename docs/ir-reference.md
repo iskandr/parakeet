@@ -129,6 +129,12 @@ order, so the combiner need not commute. See the
 
 ::: parakeet.syntax.ir.Assign
 
+When an [`Assign`](#parakeet.syntax.ir.Assign) moves a buffer into a loop
+variable, that variable owns the buffer even if later code never reads its
+elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/9bd847ec/parakeet/transforms/simplify.py#L140)
+keeps the releases that free the previous buffer on the next iteration and
+the last buffer at scope exit.
+
 ::: parakeet.syntax.ir.ForRange
 
 ::: parakeet.syntax.ir.While
@@ -170,6 +176,12 @@ order, so the combiner need not commute. See the
 ::: parakeet.syntax.ir.Null
 
 ### Lowered parallel loops & tiling plans
+
+The CPU scheduler estimates how much work each iteration performs before
+flattening multidimensional reductions. For example, reducing an `m × n`
+slice contributes both dimensions to the cost of the enclosing
+[`ParLoop`](#parakeet.syntax.ir.ParLoop). This helps the scheduler decide how
+many workers to use even when the output is small.
 
 ::: parakeet.syntax.ir.ParLoop
 

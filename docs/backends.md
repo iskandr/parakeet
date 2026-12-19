@@ -37,7 +37,8 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   reductions split across `config.num_threads` threads (default: all cores)
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
-* **BLAS & cache tiling:** `a @ b` stays as pure `IndexMap(IndexReduce)`
+* **BLAS & cache tiling:** `a @ b` stays as an [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
+  over an [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
   through all middle-end passes (unlocking CPU algebraic pushdown, contraction
   reassociation, and fusion) and lowers dense `(+, *)` contractions (2D,
   transposed, matvec, batched, fused epilogues) plus BLAS-tiled monoidal
@@ -45,6 +46,15 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   `config.blas = True`. Custom semirings and `blas=False` contractions tile to
   `config.tile_bytes` (default half of per-core L2) with `2×4` register
   micro-tiles.
+* Straight-line matrix products can reuse an existing BLAS pool when its
+  thread count matches the requested worker count. For a different pool size,
+  Parakeet can split the product into panels and run single-threaded BLAS
+  calls on its own workers. This avoids nesting two sets of parallel workers.
+  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/9bd847ec/parakeet/backends/runtime_c.py#L1101).
+* For a nearest-neighbor search with unmodified squared Euclidean distance,
+  the CPU can compute differences directly for short vectors. For wide
+  vectors it can switch to a tiled product when BLAS is available. A cached
+  specialization that spans both regimes checks the feature width at runtime.
 * **GIL-free concurrency:** compiled functions release the Python GIL and are
   safe to call concurrently from Python threads. With `multiprocessing`, use
   `"threads"` (fork-safe) or `"spawn"` for `"openmp"` / `"gcd"`.
@@ -97,6 +107,10 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
+  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/9bd847ec/parakeet/backends/cuda.py#L1496)
+  so they can share a compilation. A kernel with its own declarations or
+  launch attributes can compile separately while the remaining kernels stay
+  in the group.
 * **`"ptx"`:** emits PTX 7.8 directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
   inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
