@@ -8607,6 +8607,7 @@ def _tile_pairwise_cpu(
   fields = [fold, *fold.carries]
   seeded = fold.init is not None
   scores = Var("score_tile", BufType(program.value.type.strong))
+  auto_rows = direct_rows is None
   if direct_rows is None:
     # Reuse each reference block across more queries for narrow scores.
     # Keep the direct score buffer within the footprint of 8 double rows.
@@ -8731,7 +8732,13 @@ def _tile_pairwise_cpu(
   r = Var("r", I)
   out = Cloner({**batch_map, row.uid: iadd(base, r), **{f.result.uid: Load(buf, r) for f, buf in zip(fields, states)}})
   body.append(IndexMap((height,), (r,), out.block([*row_defs, *outputs]), Scope("loop"), parallel=False))
-  tile_shape = (*(ONE,) * len(batch_shape), Const(bm_rows, I))
+  strip = Const(bm_rows, I)
+  if auto_rows and pw_plan is None and bm_rows > 8 and rows.parallel:
+    # Leave at least four strips per worker before widening the direct
+    # tile. The same specialization can see different pool and batch sizes.
+    threshold = imul(ir.RtCall("num_threads", (), I), 4 * bm_rows)
+    strip = ops.select(cmp("lt", rows.shape[-1], threshold), Const(8, I), strip)
+  tile_shape = (*(ONE,) * len(batch_shape), strip)
   tiled = IndexTile(
     rows.shape,
     tile_shape,

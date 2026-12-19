@@ -2,7 +2,7 @@
 
 ## 1.53.37
 
-- The CPU backend reuses reference data across more queries when pairwise scores are narrow. A float32 tile now fits sixteen query rows in the same 8 KiB budget used for eight float64 rows. ([#617](https://github.com/iskandr/parakeet/pull/617)).
+- The CPU backend reuses reference data across more queries when pairwise scores are narrow. A float32 tile can fit sixteen query rows in the same 8 KiB budget used for eight float64 rows. Short query batches keep smaller strips to distribute work across the available CPU threads ([#617](https://github.com/iskandr/parakeet/pull/617)).
 
 ## 1.53.36
 
