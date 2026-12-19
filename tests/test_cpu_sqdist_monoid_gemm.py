@@ -322,7 +322,13 @@ def test_direct_pairwise_strips_account_for_worker_count(blas):
   union = np.bitwise_count(queries[:, None] | refs).sum(axis=2)
   expected = np.argmax(intersection / union, axis=1)
   with par.options(backend="multicore", num_threads=2, blas=blas, verify=True):
-    spec = tanimoto_nearest_hit.specialize(queries, refs)
+    # A float32 score over uint64 inputs retains the smaller fixed tile.
+    wide = tanimoto_nearest_hit.specialize(queries, refs)
+    assert "parakeet_num_threads(rt)" not in wide.module.source
+    np.testing.assert_array_equal(tanimoto_nearest_hit(queries, refs), expected)
+    q, r = (x.astype(np.float32) / np.float32(2**63) for x in (queries, refs))
+    nearest = np.argmin(np.square(q[:, None] - r).sum(axis=2), axis=1)
+    spec = nearest_par.specialize(q, r)
     # The strip size must stay a runtime choice even with a cached plan.
     strips = [
       s.value
@@ -334,4 +340,4 @@ def test_direct_pairwise_strips_account_for_worker_count(blas):
     ]
     assert any(tuple(getattr(x, "value", None) for x in strip.args[1:]) == (8, 16) for strip in strips)
     for n in (1, 127, 128, 129, 256, 257):
-      np.testing.assert_array_equal(tanimoto_nearest_hit(queries[:n], refs), expected[:n])
+      np.testing.assert_array_equal(nearest_par(q[:n], r), nearest[:n])

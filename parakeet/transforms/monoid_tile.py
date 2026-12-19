@@ -8609,9 +8609,15 @@ def _tile_pairwise_cpu(
   scores = Var("score_tile", BufType(program.value.type.strong))
   auto_rows = direct_rows is None
   if direct_rows is None:
-    # Reuse each reference block across more queries for narrow scores.
-    # Keep the direct score buffer within the footprint of 8 double rows.
-    direct_rows = min(ROWS, (8 * 1024) // (COLUMNS * scores.type.elt.itemsize))
+    # A narrow score can still read wide inputs. Budget the strip for
+    # the widest element in the score or its input streams.
+    itemsize = scores.type.elt.itemsize
+    for stmt in ir.walk_stmts(program.body):
+      for expr in ir.stmt_exprs(stmt):
+        for node in ir.walk_expr(expr):
+          if isinstance(node, Load):
+            itemsize = max(itemsize, node.type.strong.itemsize)
+    direct_rows = max(1, min(ROWS, (8 * 1024) // (COLUMNS * itemsize)))
   states = [Var("row_summary", BufType(f.result.type.strong)) for f in fields]
   scope.owned.extend([scores, *states])
 
