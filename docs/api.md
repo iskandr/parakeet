@@ -39,7 +39,7 @@ elaboration, optimization, lowering and backend construction. The
 CUDA can compile device code later, during the [first call](performance.md#first-call-and-reuse).
 
 Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/backends/toolchain.py#L253)
+work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.37/parakeet/backends/toolchain.py#L253)
 while keeping each module's buffers, locks and counters separate. To measure
 a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
 importing Parakeet.

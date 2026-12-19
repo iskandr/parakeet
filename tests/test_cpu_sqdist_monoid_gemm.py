@@ -309,3 +309,35 @@ def test_sqdist_flash_monoid_and_lse_autodiff_parity():
     np.testing.assert_allclose(got_l, ref_l, rtol=1e-4, atol=1e-4)
     for g, r in zip(got_g, ref_g, strict=True):
       np.testing.assert_allclose(g, r, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("blas", [True, False])
+def test_direct_pairwise_strips_account_for_worker_count(blas):
+  from examples.bio_gallery import tanimoto_nearest_hit
+  from parakeet.syntax import ir
+
+  rng = np.random.default_rng(617)
+  queries, refs = (rng.integers(0, 1 << 63, size=(n, 4), dtype=np.uint64) for n in (257, 133))
+  intersection = np.bitwise_count(queries[:, None] & refs).sum(axis=2)
+  union = np.bitwise_count(queries[:, None] | refs).sum(axis=2)
+  expected = np.argmax(intersection / union, axis=1)
+  with par.options(backend="multicore", num_threads=2, blas=blas, verify=True):
+    # A float32 score over uint64 inputs retains the smaller fixed tile.
+    wide = tanimoto_nearest_hit.specialize(queries, refs)
+    assert "parakeet_num_threads(rt)" not in wide.module.source
+    np.testing.assert_array_equal(tanimoto_nearest_hit(queries, refs), expected)
+    q, r = (x.astype(np.float32) / np.float32(2**63) for x in (queries, refs))
+    nearest = np.argmin(np.square(q[:, None] - r).sum(axis=2), axis=1)
+    spec = nearest_par.specialize(q, r)
+    # The strip size must stay a runtime choice even with a cached plan.
+    strips = [
+      s.value
+      for s in spec.function.body
+      if isinstance(s, ir.Assign)
+      and isinstance(s.value, ir.Prim)
+      and s.value.op == "select"
+      and any(isinstance(e, ir.RtCall) and e.name == "num_threads" for e in ir.walk_expr(s.value))
+    ]
+    assert any(tuple(getattr(x, "value", None) for x in strip.args[1:]) == (8, 16) for strip in strips)
+    for n in (1, 127, 128, 129, 256, 257):
+      np.testing.assert_array_equal(nearest_par(q[:n], r), nearest[:n])
