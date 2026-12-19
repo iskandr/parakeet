@@ -8,11 +8,26 @@ import inspect
 import os
 import pathlib
 import re
+import runpy
+import subprocess
+import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BLOB_BASE = "https://github.com/iskandr/parakeet/blob/master"
 
 _AST_CACHE: dict[str, dict[str, int]] = {}
+
+
+def on_config(config):
+  """Show the version from this checkout in the header of every guide and reference."""
+  version = runpy.run_path(str(REPO_ROOT / "parakeet" / "_version.py"))["__version__"]
+  config["site_name"] = f"Parakeet v{version}"
+  return config
+
+
+def on_pre_build(config):
+  """Use the same read-only release check locally, in CI and during deployment."""
+  subprocess.run([sys.executable, "-m", "tools.render_release_benchmarks", "--check"], cwd=REPO_ROOT, check=True)
 
 
 def _module_assign_lines(src_file: str) -> dict[str, int]:

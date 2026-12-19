@@ -15,6 +15,20 @@
 | Custom loops, stencils, DP wavefronts, bit-parallel bio & tabular pipelines | Single-threaded scalar transcendentals (`np.exp`, `np.tanh`: NumPy uses SIMD; Parakeet wins once multi-core or fusion kicks in) |
 | Deep homogeneous models (repeated blocks outline into [`CallSub`](ir-reference.md#parakeet.syntax.ir.CallSub) for `O(1)` compile time) | Unfused Python loops calling `@par.jit` per iteration instead of putting the loop inside `@par.jit` |
 
+## First call and reuse
+
+Measure the first call to a fresh specialization and the median of repeated
+calls separately. Synchronize the GPU before ending each measurement.
+The first call includes compilation, any deferred CUDA work and execution.
+Adding [specialization time](api.md#parakeet.Specialization) again would
+count some of that time twice.
+
+If an optimization adds 362 ms to the first call and saves 13.65 ms on
+each later call, it pays back after `ceil(362 / 13.65) = 27` additional
+calls. These figures come from the [A100 alignment measurements](https://github.com/iskandr/parakeet/pull/596).
+Apply the calculation separately whenever a new dtype, rank or other
+specialization requires a fresh compilation.
+
 ## CPU microbenchmarks
 
 The v1.53.35 CPU run uses float64 inputs. Native backends report the best of
