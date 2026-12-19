@@ -8,17 +8,18 @@ Install Parakeet, compile a NumPy function, inspect the generated specialization
 Requires Python 3.11+, NumPy 2, and a C compiler (`xcode-select --install` on
 macOS, `gcc` or `clang` on Linux, MinGW-w64 or LLVM on Windows).
 
-Choose one command for the backend you want to use. Each installs v1.53.36.
+Choose the command for your backend to install the latest release from
+[PyPI](https://pypi.org/project/parakeet/).
 
 ```bash
 # Multi-core CPU
-python -m pip install "https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
+python -m pip install --upgrade parakeet
 
 # NVIDIA CUDA 12
-python -m pip install "parakeet[cuda12] @ https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
+python -m pip install --upgrade "parakeet[cuda12]"
 
 # Apple Silicon Metal
-python -m pip install "parakeet[metal] @ https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
+python -m pip install --upgrade "parakeet[metal]"
 ```
 
 Check which backends are available.

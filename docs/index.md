@@ -127,7 +127,7 @@ code for multi-core CPUs, Apple Metal, and NVIDIA CUDA.
 <div class="pk-install" markdown>
 
 ```bash
-python -m pip install "https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
+python -m pip install --upgrade parakeet
 ```
 
 For NVIDIA or Apple GPUs, follow the [CUDA and Metal installation instructions](quickstart.md#install).
