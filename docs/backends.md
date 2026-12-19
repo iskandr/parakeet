@@ -138,6 +138,13 @@ Repeated calls with resident device buffers automatically capture and replay
 CUDA Graphs (`PARAKEET_CUDA_GRAPHS=1`, enabled by default) to eliminate host
 launch overhead.
 
+If repeated calls need graph parameter updates, the runtime can time graph
+replay and direct launches on the same workload. It keeps direct launches
+when they are consistently faster and reuses the device scratch space in
+either case. Set `PARAKEET_CUDA_GRAPHS_AUTO=0` to disable this comparison
+while keeping graph capture enabled. See the
+[dispatch decision](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/cuda_rt.py#L2758).
+
 Within each captured graph segment, Parakeet performs **buffer-level RAW / WAR /
 WAW hazard analysis with transitive reduction** to construct a minimal
 **concurrent CUDA Graph DAG** rather than a serial launch chain: independent

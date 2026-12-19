@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.53.36
+
+- Reduced CUDA compilation time for programs that mix independent kernels with kernels that can be compiled together ([#604](https://github.com/iskandr/parakeet/pull/604)). Cached the compiled CPU allocator while keeping each module's buffers and locks independent ([#609](https://github.com/iskandr/parakeet/pull/609)).
+- Kept full-axis tensor reductions with retained dimensions on the GPU. Fixed CUDA loop workspace allocation and preserved ownership of buffers carried through loops ([#606](https://github.com/iskandr/parakeet/pull/606), [#611](https://github.com/iskandr/parakeet/pull/611), [#613](https://github.com/iskandr/parakeet/pull/613)).
+- Improved CPU scheduling for nearest-neighbor searches, multidimensional reductions and nested loops. Straight-line matrix products can reuse a BLAS thread pool when its size matches the requested worker count ([#607](https://github.com/iskandr/parakeet/pull/607), [#608](https://github.com/iskandr/parakeet/pull/608), [#610](https://github.com/iskandr/parakeet/pull/610), [#614](https://github.com/iskandr/parakeet/pull/614)).
+- Fixed nested returns and branch-local gather checks in [#596](https://github.com/iskandr/parakeet/pull/596). In the matched pandas comparison for that change, default A100 shuffled alignment saved 13.65 ms per warm call. The extra 362 ms on the first call paid back after 27 additional calls. A direct pandas join on 32 CPU cores compiled 115 ms faster and ran 3.14 times as fast.
+- Improved CPU code generation for chained matrix products, stencils, dictionary columns and reductions. Prevented nested BLAS thread pools from oversubscribing CPU workers ([#580](https://github.com/iskandr/parakeet/pull/580), [#582](https://github.com/iskandr/parakeet/pull/582), [#592](https://github.com/iskandr/parakeet/pull/592), [#594](https://github.com/iskandr/parakeet/pull/594)).
+- Fixed overwritten loop results and nested ragged selections ([#583](https://github.com/iskandr/parakeet/pull/583), [#584](https://github.com/iskandr/parakeet/pull/584)). Improved gradient compilation for conditional branches and attention in [#579](https://github.com/iskandr/parakeet/pull/579).
+- Added single-pass CUDA prefix scans and adaptive graph replay ([#520](https://github.com/iskandr/parakeet/pull/520), [#389](https://github.com/iskandr/parakeet/pull/389)). The runtime can switch to direct launches when a repeated workload spends more time updating a graph than it saves on dispatch.
+- Added [per-run Google Cloud cost estimates](https://github.com/iskandr/parakeet/blob/master/benchmarks/README.md#usd-per-run) for release benchmarks.
+
 ## 1.53.35
 
 - **1-D+ column-reduce planning, contiguous row-chunk 4× unrolling, and PTX approximate `rsqrt` (#476, part of #365):**
