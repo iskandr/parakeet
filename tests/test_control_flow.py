@@ -151,6 +151,21 @@ def test_chained_comparison():
   check(f, 2, 2, 2)
 
 
+def test_chained_comparison_evaluates_middle_once_and_short_circuits():
+  @jit
+  def compare(a, lower):
+    def next_value():
+      a[0] += 1
+      return a[0]
+
+    return lower < next_value() < next_value() < 4
+
+  for lower, calls in ((0, 2), (1, 1)):
+    a = np.zeros(1, dtype=np.int64)
+    assert bool(compare(a, lower)) == (lower == 0)
+    assert a[0] == calls
+
+
 def test_nested_functions_and_closures():
   def f(x, k):
     def scale(v, factor=2):

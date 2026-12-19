@@ -5106,17 +5106,17 @@ class Elaborator(ArrayMixin):
 
   def eval_Compare(self, node: ast.Compare):
     left = self.eval(node.left)
+    return self._compare_part(node, 0, left)
 
-    def part(k, lhs):
-      right_node = node.comparators[k]
-      right = self.eval(right_node)
-      if k + 1 == len(node.ops):
-        return self.compare(node.ops[k], lhs, right, node)
-      right = self.bindable(right, "cmp")
-      condition = self.compare(node.ops[k], lhs, right, node)
-      return self._short_circuit(True, condition, lambda: part(k + 1, right), right_node)
-
-    return part(0, left)
+  def _compare_part(self, node: ast.Compare, k: int, left):
+    # A self-recursive local function retains the elaborator until cyclic GC.
+    right_node = node.comparators[k]
+    right = self.eval(right_node)
+    if k + 1 == len(node.ops):
+      return self.compare(node.ops[k], left, right, node)
+    right = self.bindable(right, "cmp")
+    condition = self.compare(node.ops[k], left, right, node)
+    return self._short_circuit(True, condition, lambda: self._compare_part(node, k + 1, right), right_node)
 
   def logical_and(self, a, b):
     if isinstance(a, Expr) and isinstance(b, Expr):

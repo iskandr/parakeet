@@ -538,60 +538,63 @@ def _sorted(el, x, *, reverse=False):
   return npl.flip(el, out, 0) if rev else out
 
 
+def _matches_type(el, x, t) -> bool:
+  if isinstance(t, pytypes.UnionType):
+    t = t.__args__
+  # The frontend can also represent a union as a tuple of staged types.
+  if isinstance(t, tuple):
+    return builtins.any(_matches_type(el, x, sub) for sub in t)
+  if isinstance(t, TypeVal):
+    if not isinstance(x, Expr):
+      return False
+    if t.type.weak:  # bool / int / float: Python scalars only
+      return x.type.weak and (x.type.kind == t.type.kind or (t.type.kind == "i" and x.type.kind == "b"))
+    return x.type is t.type
+  if isinstance(t, ComplexTypeVal):
+    if isinstance(x, ComplexScalar):
+      return x.python_complex if t.weak else (not x.python_complex and x.elt.strong is t.elt.strong)
+    return False
+  if t is np.ndarray:
+    return isinstance(x, (ArrayVal, ComplexArray))
+  if t is tuple:
+    return isinstance(x, tuple)
+  if t is list:
+    return isinstance(x, (ListVal, VecVal, FixedListVal))
+  if t is dict:
+    return isinstance(x, dict)
+  if t is range:
+    return isinstance(x, RangeVal)
+  if t is slice:
+    return isinstance(x, slice)
+  if t is type(None):
+    return x is None
+  if t is str:
+    return isinstance(x, str)
+  if t is set:
+    return isinstance(x, (set, frozenset))
+  if isinstance(t, type) and issubclass(t, (np.integer, np.floating, np.number, np.generic)):
+    if not isinstance(x, Expr) or x.type.weak:
+      return False
+    return issubclass(x.type.dtype.type, t)
+  import numbers
+
+  if t in (numbers.Number, numbers.Real):
+    return isinstance(x, Expr)
+  if t is numbers.Integral:
+    return isinstance(x, Expr) and x.type.kind in "iu"
+  if isinstance(t, type):
+    rec = record_type(x)
+    if rec is not None:
+      return issubclass(rec.cls, t)
+    if isinstance(x, (ArrayVal, Expr, RangeVal, ZipVal, EnumerateVal, TypeVal)) or x is None:
+      return False
+    return builtins.isinstance(x, t)
+  raise el.error(UnsupportedError, f"isinstance() with {describe(t)} is not supported")
+
+
 @register(isinstance)
 def _isinstance(el, x, types):
-  def one(t) -> bool:
-    if isinstance(t, pytypes.UnionType):
-      return builtins.any(one(sub) for sub in t.__args__)
-    if isinstance(t, TypeVal):
-      if not isinstance(x, Expr):
-        return False
-      if t.type.weak:  # bool / int / float: Python scalars only
-        return x.type.weak and (x.type.kind == t.type.kind or (t.type.kind == "i" and x.type.kind == "b"))
-      return x.type is t.type
-    if isinstance(t, ComplexTypeVal):
-      if isinstance(x, ComplexScalar):
-        return x.python_complex if t.weak else (not x.python_complex and x.elt.strong is t.elt.strong)
-      return False
-    if t is np.ndarray:
-      return isinstance(x, (ArrayVal, ComplexArray))
-    if t is tuple:
-      return isinstance(x, tuple)
-    if t is list:
-      return isinstance(x, (ListVal, VecVal, FixedListVal))
-    if t is dict:
-      return isinstance(x, dict)
-    if t is range:
-      return isinstance(x, RangeVal)
-    if t is slice:
-      return isinstance(x, slice)
-    if t is type(None):
-      return x is None
-    if t is str:
-      return isinstance(x, str)
-    if t is set:
-      return isinstance(x, (set, frozenset))
-    if isinstance(t, type) and issubclass(t, (np.integer, np.floating, np.number, np.generic)):
-      if not isinstance(x, Expr) or x.type.weak:
-        return False
-      return issubclass(x.type.dtype.type, t)
-    import numbers
-
-    if t in (numbers.Number, numbers.Real):
-      return isinstance(x, Expr)
-    if t is numbers.Integral:
-      return isinstance(x, Expr) and x.type.kind in "iu"
-    if isinstance(t, type):
-      rec = record_type(x)
-      if rec is not None:
-        return issubclass(rec.cls, t)
-      if isinstance(x, (ArrayVal, Expr, RangeVal, ZipVal, EnumerateVal, TypeVal)) or x is None:
-        return False
-      return builtins.isinstance(x, t)
-    raise el.error(UnsupportedError, f"isinstance() with {describe(t)} is not supported")
-
-  ts = types if isinstance(types, tuple) else (types,)
-  return Const(builtins.any(one(t) for t in ts), WeakBool)
+  return Const(_matches_type(el, x, types), WeakBool)
 
 
 _MISSING_ATTR = object()
