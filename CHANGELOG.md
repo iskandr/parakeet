@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.37
+
+- The CPU backend reuses reference data across more queries when pairwise scores are narrow. A float32 tile now fits sixteen query rows in the same 8 KiB budget used for eight float64 rows. ([#617](https://github.com/iskandr/parakeet/pull/617)).
+
 ## 1.53.36
 
 - Fixed a CPU scheduling regression for nested loops over variable-length rows. The scheduler uses the mean row length to estimate work from adjacent offsets while keeping all data reads and bounds checks inside the loop ([#615](https://github.com/iskandr/parakeet/issues/615)).
