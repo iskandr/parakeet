@@ -2020,8 +2020,14 @@ class HostEmitter(CFamilyEmitter):
             and seen_alloc.get(st.var.uid, 0) == 1
             and slot < 2048
           ):
-            self.dev_only_bufs[st.var.uid] = slot
-            slot += 1
+            if loop_local is not None and st.zero:
+              # Give each zero-filled loop temporary its own allocation site
+              # during graph replay. Reusing a single packed arena address
+              # forces independent iterations to share the same workspace.
+              self.dev_only_bufs[st.var.uid] = -1
+            else:
+              self.dev_only_bufs[st.var.uid] = slot
+              slot += 1
           elif (
             not st.stack
             and st.var.uid in res_buf_uids
