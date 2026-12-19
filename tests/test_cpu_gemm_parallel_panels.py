@@ -11,8 +11,8 @@ import parakeet as par
 from parakeet.backends import blas
 
 
-def test_panel_parallel_gemm_all_transposes_and_shapes(monkeypatch):
-  """Exercise parakeet_gemm's 2D (tm x tn) panel-parallel path and refcounted single-thread BLAS."""
+@pytest.fixture
+def blas_thread_control(monkeypatch):
   if blas.find() is None:
     pytest.skip("CPU BLAS unavailable")
 
@@ -37,6 +37,36 @@ def test_panel_parallel_gemm_all_transposes_and_shapes(monkeypatch):
     0,
   )
   monkeypatch.setattr(blas, "thread_ctrl", lambda: ctypes.addressof(ctrl))
+  # Keep the ctypes callbacks alive until native calls have returned.
+  yield calls, cur, ctrl
+
+
+@pytest.mark.parametrize("pool_threads", [4, 8])
+def test_straight_line_products_reuse_only_matching_blas_threads(blas_thread_control, pool_threads):
+  """A matching pool needs no writes. A mismatched pool must be restored."""
+  changes, current, ctrl = blas_thread_control
+  current[0] = pool_threads
+
+  @par.jit
+  def products(a, b, c):
+    return a @ b, a @ c
+
+  rng = np.random.default_rng(612)
+  x, y, z = (rng.standard_normal(shape, dtype=np.float32) for shape in [(512, 128), (128, 128), (128, 97)])
+  with par.options(backend="multicore", num_threads=4, verify=True):
+    for output, w in zip(products(x, y, z), (y, z), strict=True):
+      np.testing.assert_allclose(output, x @ w, atol=1e-4, rtol=1e-4)
+  if pool_threads == 4:
+    assert not changes
+  else:
+    assert changes and changes == [1, pool_threads] * (len(changes) // 2)
+  assert current[0] == pool_threads
+  assert ctrl[2] == ctrl[3] == 0
+
+
+def test_panel_parallel_gemm_all_transposes_and_shapes(blas_thread_control):
+  """Exercise parakeet_gemm's 2D (tm x tn) panel-parallel path and refcounted single-thread BLAS."""
+  calls, cur, ctrl = blas_thread_control
 
   @par.jit
   def mm_nn(a, b):
