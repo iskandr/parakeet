@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet v1.53.39</title>
+        <title>API - Parakeet v1.53.40</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.53.39" class="md-header__button md-logo" aria-label="Parakeet v1.53.39" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.40" class="md-header__button md-logo" aria-label="Parakeet v1.53.40" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.53.39
+            Parakeet v1.53.40
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.53.39" class="md-nav__button md-logo" aria-label="Parakeet v1.53.39" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.40" class="md-nav__button md-logo" aria-label="Parakeet v1.53.40" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.53.39
+    Parakeet v1.53.40
   </label>
   
     <div class="md-nav__source">
@@ -10989,13 +10989,13 @@ elaboration, optimization, lowering and backend construction. The
 <code>total_compile_ms</code> field measures specialization through the backend build.
 CUDA can compile device code later, during the <a href="../performance/#first-call-and-reuse">first call</a>.</p>
 <p>Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
+work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
 while keeping each module's buffers, locks and counters separate. To measure
 a cold build, start a new process with an empty <code>PARAKEET_CACHE_DIR</code> before
 importing Parakeet.</p>
 <p>If a loop indexes several arrays formed by earlier expressions, the
 compiler can discover them together before it restarts elaboration.
-<a href="https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/frontend/arrays.py#L297">This optimization</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/frontend/arrays.py#L297">This optimization</a>
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.</p>
 <hr />
@@ -15964,7 +15964,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
 offsets. For example, <code>["AC", "", "T"]</code> yields the bytes <code>b"ACT"</code> and
 offsets <code>[0, 2, 2, 3]</code>. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.53.39/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
+the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.53.40/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
 
 
 <div class="doc doc-object doc-class">
