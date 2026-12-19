@@ -1493,27 +1493,21 @@ class CuPyDriver:
           self.nvrtc_compiled_count += 1
       return fn
 
-    if len(c_todo) <= 1:
-      for p, canon, ckey in c_todo:
-        if p is not None:
-          p.compiled = self.compile(p, allow_ptx=False)
-        else:
-          _compile_single_source(canon, ckey)
-      with self._cache_lock:
-        _assign_all()
-      return
-
+    # Chunks share one prelude and rename each entry. Keep launch attributes
+    # and source-specific declarations intact by compiling only those entries
+    # separately, without forcing the rest of the module down the same path.
     marker = _KERNEL_MARKER
-    for _, canon, _ in c_todo:
-      if canon.find(marker) < 0:
-        for q, qcanon, qkey in c_todo:
-          if q is not None:
-            q.compiled = self.compile(q, allow_ptx=False)
-          else:
-            _compile_single_source(qcanon, qkey)
-        with self._cache_lock:
-          _assign_all()
-        return
+    batchable = []
+    for item in c_todo:
+      p, canon, ckey = item
+      start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
+      pos = canon.find(marker, start)
+      if len(c_todo) > 1 and pos >= 0 and not canon[start:pos].strip():
+        batchable.append(item)
+      elif p is not None:
+        p.compiled = self.compile(p, allow_ptx=False)
+      else:
+        _compile_single_source(canon, ckey)
 
     def _build_chunk(
       chunk: list[tuple[KernelPlan | None, str, str]], approx_math: bool
@@ -1543,7 +1537,7 @@ class CuPyDriver:
     max_workers = min(os.cpu_count() or 1, 8)
     chunk_specs: list[tuple[list[tuple[KernelPlan | None, str, str]], bool]] = []
     for am_flag in (False, True):
-      group = [item for item in c_todo if bool(item[0] is not None and item[0].extra.get("approx_math")) is am_flag]
+      group = [item for item in batchable if bool(item[0] is not None and item[0].extra.get("approx_math")) is am_flag]
       if not group:
         continue
       sorted_grp = sorted(group, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
