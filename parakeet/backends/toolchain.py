@@ -300,8 +300,8 @@ def _link_cmd(
   return cmd
 
 
-def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path) -> bool:
-  """Compile the entry and outlined workers concurrently, then link one library."""
+def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path, support: Path | None = None) -> bool:
+  """Build two units concurrently. Only the generic support unit is cacheable."""
   from concurrent.futures import ThreadPoolExecutor
 
   def compile_object(name: str, source: str) -> Path | None:
@@ -312,13 +312,21 @@ def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path) -> bool:
     return obj if proc.returncode == 0 else None
 
   try:
+    if support is not None and support.is_file() and support.stat().st_size:
+      src = out.parent / "entry.c"
+      src.write_text(units[0])
+      return _run(_link_cmd(tc, src, out, (str(support),)), 600).returncode == 0 and out.exists()
     with ThreadPoolExecutor(max_workers=1) as pool:
       pending = pool.submit(compile_object, "workers", units[1])
       entry = compile_object("entry", units[0])
       workers = pending.result()
     if entry is None or workers is None:
       return False
-    return _run(_link_cmd(tc, entry, out, (str(workers),)), 600).returncode == 0 and out.exists()
+    if _run(_link_cmd(tc, entry, out, (str(workers),)), 600).returncode != 0 or not out.exists():
+      return False
+    if support is not None:
+      _publish_file(workers, support)
+    return True
   except (OSError, RuntimeError, subprocess.TimeoutExpired):
     # A process or helper thread may be unavailable under resource limits.
     return False
@@ -331,13 +339,24 @@ def compile_shared(
   opt_level: int | None = None,
   prelude: str | None = None,
   units: tuple[str, str] | None = None,
+  uses_gemm: bool = False,
 ) -> Path:
   """Compile ``source`` into a shared library; returns the (cached) path."""
   tc = (
     get_toolchain() if opt_level is None else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags))
   )
+  support_obj = None
   if tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags:
     units = None
+  elif uses_gemm and units is None and prelude == runtime_c.PRELUDE and prelude in source:
+    # Compile the generic dense dispatcher and allocator alongside the first
+    # caller. Subsequent specializations link the same object, with private
+    # storage and thread controls supplied by the calling module.
+    prefix = "#define PARAKEET_POOL_GEMM\n"
+    definitions = prefix + "#define PARAKEET_ENTRY_UNIT\n" + prelude
+    units = (prefix + "#define PARAKEET_WORKER_UNIT\n" + source, definitions)
+    key = hashlib.sha256("\0".join([definitions, tc.version, *tc.cc, *tc.flags]).encode()).hexdigest()[:24]
+    support_obj = cache_dir() / f"parakeet_gemm_{key}.o"
   digest = hashlib.sha256(
     "\0".join([source, *(units or ()), tc.version, " ".join(tc.cc), " ".join(tc.flags), " ".join(extra_flags)]).encode()
   ).hexdigest()[:24]
@@ -351,7 +370,7 @@ def compile_shared(
     if units is not None:
       with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
         tmp_out = Path(d) / out.name
-        if _compile_units(tc, units, tmp_out):
+        if _compile_units(tc, units, tmp_out, support_obj):
           _publish_file(tmp_out, out)
           return out
       # Retry as one standalone source on toolchains without split-build support.

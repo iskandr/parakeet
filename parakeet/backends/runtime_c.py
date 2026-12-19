@@ -1090,9 +1090,19 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
-PARAKEET_OUTLINE int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
+/* Share compiled GEMM dispatch with the caller via a hidden symbol. */
+#ifdef PARAKEET_POOL_GEMM
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
                            int64_t lda, int64_t ta, parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
-                           int64_t m, int64_t n, int64_t k) {
+                           int64_t m, int64_t n, int64_t k)
+#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
+;
+#else
+{
   parakeet_ensure_zero(c); parakeet_ensure_zero(a); parakeet_ensure_zero(b);
   int64_t item = dbl ? 8 : 4;
   int64_t a_cols = ta ? m : k, b_cols = tb ? k : n;
@@ -1175,6 +1185,7 @@ PARAKEET_OUTLINE int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_
   parakeet_gemm_call(fn, rt->blas, dbl, cp, n, ap, lda, ta, bp, ldb, tb, m, n, k);
   return 1;
 }
+#endif
 
 /* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
    Used when BLAS is disabled (blas=False) or unavailable inside tiled CPU kernels. */

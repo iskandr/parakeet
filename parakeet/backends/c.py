@@ -139,6 +139,7 @@ class HostEmitter(CFamilyEmitter):
                 aliased_bufs.add(ex.uid)
       device.fresh_bufs = frozenset(alloc_uids - aliased_bufs)
     self.functions: list[str] = []
+    self.uses_gemm = False
     self.worker_parts: list[tuple[str, str, str]] = []
     self.build_units: tuple[str, str] | None = None
     self.kernels: list[KernelInfo] = []
@@ -916,6 +917,8 @@ class HostEmitter(CFamilyEmitter):
   _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
+    if self.device is None and e.name == "gemm":
+      self.uses_gemm = True
     if e.name in ("block_max_f32", "block_max_f64"):
       return f"parakeet_{e.name}({self.data(e.args[0])}, {self.expr(e.args[1])})"
     args = ", ".join(self.expr(a) for a in e.args)
@@ -2533,7 +2536,9 @@ class CModule:
       if (device is not None and config.opt_level > 0)
       else None
     )
-    self.path = toolchain.compile_shared(self.source, opt_level=gpu_opt, prelude=PRELUDE, units=emitter.build_units)
+    self.path = toolchain.compile_shared(
+      self.source, opt_level=gpu_opt, prelude=PRELUDE, units=emitter.build_units, uses_gemm=emitter.uses_gemm
+    )
     self.lib = toolchain.load(self.path)
     self.entry = self.lib.parakeet_entry
     self.entry.restype = ctypes.c_int32
