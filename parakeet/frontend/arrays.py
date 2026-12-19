@@ -1380,7 +1380,10 @@ class ArrayMixin:
       if arr.buf is None:
         self.check_fresh(arr)
         if self.loop_depth > arr.depth:
-          self.conflict(arr, "indexed inside a loop")
+          # A second delayed operand may be indexed later in this loop.
+          # Discover its origin before restarting, using the same bounds and
+          # speculative-rollback rules as repeated whole-array consumption.
+          self._defer_multiuse_conflict(arr, "indexed inside a loop")
       return self.tmp(self.elem(arr, idx), "x")
     if arr.rank == 0 and not shape and not had_ellipsis:
       return self.tmp(self.elem(arr, ()), "x")
