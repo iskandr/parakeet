@@ -256,6 +256,16 @@ def test_structural_match_case_destructuring(backend):
 # ---------------------------------------------------------------------------
 
 
+def test_isinstance_union_inside_tuple():
+  @par.jit
+  def matches(x):
+    return isinstance(x, (str, int | float)), isinstance(x, (np.ndarray, tuple))
+
+  assert matches(5) == (True, False)
+  assert matches(2.5) == (True, False)
+  assert matches(np.arange(3)) == (False, True)
+
+
 def test_compile_time_isinstance_hasattr_getattr_and_none_pruning():
   @par.jit
   def smart_reduce(x, mask=None):
