@@ -37,6 +37,11 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   reductions split across `config.num_threads` threads (default: all cores)
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
+* For nested loops over variable-length rows, the CPU scheduler can
+  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.53.36/parakeet/transforms/lowering.py#L213)
+  when adjacent offsets describe each row. This lets a small batch of long
+  rows use multiple cores. Actual row lengths and bounds checks still use
+  the offsets for each row, including empty rows.
 * **BLAS & cache tiling:** `a @ b` stays as an [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
   over an [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
   through all middle-end passes (unlocking CPU algebraic pushdown, contraction

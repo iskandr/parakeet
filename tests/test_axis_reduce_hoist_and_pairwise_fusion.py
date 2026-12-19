@@ -44,6 +44,54 @@ def test_parallel_map_keeps_multiaxis_reduction_cost():
       assert {fn.params[0].shape[1].uid, fn.params[1].shape[1].uid} <= dependencies
 
 
+def test_nested_partition_work_uses_outer_sizes_for_uneven_and_empty_rows():
+  from benchmarks.bio_inputs import gotoh_rows
+  from examples.bio_algorithms import gotoh_score_naive
+
+  rng = np.random.default_rng(613)
+  with par.options(backend="multicore", num_threads=2, verify=True):
+    for lengths in [(), (0,) * 4, (4,) * 4, (0, 8, 5, 128, 129, 200), (1,) * 32 + (4096,), (128,) * 200]:
+      rows = [rng.integers(0, 4, n, dtype=np.uint8) for n in lengths]
+      a = par.RaggedArray.from_sequences(rows, dtype=np.uint8)
+      b = par.RaggedArray.from_sequences(rows[::-1], dtype=np.uint8)
+      expected = [gotoh_score_naive(x, y, 2, -1, -4, -1) for x, y in zip(rows, rows[::-1])]
+      np.testing.assert_array_equal(gotoh_rows(a, b), expected)
+      if not lengths:
+        continue
+      fn = gotoh_rows.specialize(a, b).function
+      loop = next(s for s in fn.body if isinstance(s, ir.ParLoop))
+      defs = {s.var.uid: s.value for s in fn.body if isinstance(s, ir.Assign)}
+      work = defs[loop.work.uid] if isinstance(loop.work, ir.Var) else loop.work
+      # Only the two flat sizes and row count should be needed before dispatch.
+      assert not any(isinstance(v, ir.Load) for v in ir.walk_expr(work))
+      dependencies = {v.uid for v in ir.walk_expr(work) if isinstance(v, ir.Var)}
+      assert {fn.params[0].shape[0].uid, fn.params[2].shape[0].uid, loop.total.uid} == dependencies
+
+
+def test_partition_work_requires_adjacent_offsets_and_an_outer_bound():
+  from parakeet.ndtypes import BufType
+  from parakeet.syntax.ops import ONE, ZERO, I, iadd, imul, imin, isub
+  from parakeet.transforms.lowering import _partition_span
+
+  axis, limit = ir.Var("row", I), ir.Var("size", I)
+  offsets = ir.Var("offsets", BufType(I))
+  other = ir.Var("other", BufType(I))
+
+  def estimate(left, right, buf=offsets, inner=None, count=ONE):
+    start = imin(ir.Load(offsets, left), limit)
+    stop = imin(ir.Load(buf, right), limit)
+    loop = ir.ForRange(ir.Var("j", I), ZERO, isub(stop, start), ONE, [], ir.Scope("loop"))
+    return _partition_span(loop, {}, inner or {axis.uid}, axis, count)
+
+  end = iadd(axis, ONE)
+  assert estimate(axis, end, count=ZERO) is limit
+  assert estimate(axis, iadd(end, ONE)) is None
+  assert estimate(axis, end, other) is None
+  assert estimate(axis, end, inner={limit.uid, axis.uid}) is None
+  stride = imul(axis, 2)
+  assert estimate(stride, iadd(stride, ONE)) is None
+
+
 class _BestHit(NamedTuple):
   score: np.float32
   index: np.int64

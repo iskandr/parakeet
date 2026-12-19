@@ -2,6 +2,7 @@
 
 ## 1.53.36
 
+- Fixed a CPU scheduling regression for nested loops over variable-length rows. The scheduler uses the mean row length to estimate work from adjacent offsets while keeping all data reads and bounds checks inside the loop ([#615](https://github.com/iskandr/parakeet/issues/615)).
 - Reduced CUDA compilation time for programs that mix independent kernels with kernels that can be compiled together ([#604](https://github.com/iskandr/parakeet/pull/604)). Cached the compiled CPU allocator while keeping each module's buffers and locks independent ([#609](https://github.com/iskandr/parakeet/pull/609)).
 - Kept full-axis tensor reductions with retained dimensions on the GPU. Fixed CUDA loop workspace allocation and preserved ownership of buffers carried through loops ([#606](https://github.com/iskandr/parakeet/pull/606), [#611](https://github.com/iskandr/parakeet/pull/611), [#613](https://github.com/iskandr/parakeet/pull/613)).
 - Improved CPU scheduling for nearest-neighbor searches, multidimensional reductions and nested loops. Straight-line matrix products can reuse a BLAS thread pool when its size matches the requested worker count ([#607](https://github.com/iskandr/parakeet/pull/607), [#608](https://github.com/iskandr/parakeet/pull/608), [#610](https://github.com/iskandr/parakeet/pull/610), [#614](https://github.com/iskandr/parakeet/pull/614)).
