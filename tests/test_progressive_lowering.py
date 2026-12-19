@@ -97,6 +97,73 @@ def test_verify_level_2_3_4_pipeline_invariants():
     verify_level(buf_fn, LoweringLevel.VALUE_SSA)
 
 
+def test_loop_indexing_discovers_independent_delayed_arrays_together(monkeypatch):
+  from parakeet.frontend.elab import Elaborator
+
+  @par.jit
+  def indexed(a, indices):
+    b = a + 1
+    c = a * 2
+    d = a - 3
+    e = a * a
+    out = np.empty_like(indices)
+    for i in range(len(indices)):
+      j = indices[i]
+      out[i] = b[j] + c[j] - d[j] + e[j]
+    return out
+
+  attempts = []
+  original = Elaborator.run
+
+  def run(self):
+    attempts.append(len(self.state.eager))
+    return original(self)
+
+  monkeypatch.setattr(Elaborator, "run", run)
+  a = np.arange(32, dtype=np.int64)
+  indices = np.array([3, -1, 2, 1, 3])
+  with par.options(backend="c", bounds_check=True):
+    np.testing.assert_array_equal(indexed(a, indices), indexed.fn(a, indices))
+    assert attempts == [0, 4]
+    with pytest.raises(IndexError):
+      indexed(a, indices + 32)
+
+
+def test_index_discovery_preserves_snapshot_and_early_return():
+  @par.jit
+  def snapshot(a, k):
+    old = a * 3
+    shifted = a + 1
+    for i in range(len(a)):
+      a[i] = 0
+      if i == k:
+        return old[i] + shifted[i]
+    return -1
+
+  for k in (0, 4, 12):
+    a = np.arange(10, dtype=np.int64)
+    b = a.copy()
+    assert snapshot(a, k) == snapshot.fn(b, k)
+    np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("journal,count", [([], 0), (None, 512)])
+def test_index_discovery_restarts_immediately_in_journal_or_at_limit(journal, count):
+  from parakeet.frontend.arrays import Restart
+  from parakeet.frontend.elab import Elaborator, ElabState, Options
+  from parakeet.syntax.values import ArrayVal
+
+  el = Elaborator(lambda: None, ((), ()), ElabState(), Options())
+  el.journal = journal
+  el._deferred_count = count
+  el.loop_depth = 1
+  a = ArrayVal(Int64, (ir.Const(2, Int64),), fn=lambda index: index[0])
+  a.origin = object()
+  with pytest.raises(Restart, match="indexed inside a loop"):
+    el.getitem(a, ir.Const(0, Int64))
+  assert a.buf is None and el._deferred_count == count
+
+
 def test_multilayer_transformer_elaborates_in_constant_restarts():
   """Deferred INF_COST multi-use batching keeps Elaborator.run() count O(1) in layer depth L."""
   from parakeet.frontend import elab
