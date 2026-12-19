@@ -41,6 +41,29 @@ def blas_thread_control(monkeypatch):
   yield calls, cur, ctrl
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_projection_dispatch_across_pool_sizes(blas_thread_control, dtype):
+  """One specialization may reuse a matching pool or run panels on another call."""
+  changes, current, ctrl = blas_thread_control
+
+  @par.jit
+  def projections(x, a, b, c):
+    return x @ a, x @ b.T, x @ c
+
+  rng = np.random.default_rng(612)
+  args = [rng.normal(size=shape).astype(dtype) for shape in [(513, 129), (129, 128), (97, 129), (129, 65)]]
+  expected = projections.fn(*args)
+  with par.options(backend="multicore", num_threads=4, verify=True, blas=True):
+    for pool in (4, 8, 4):
+      current[0] = pool
+      changes.clear()
+      for product, ref in zip(projections(*args), expected, strict=True):
+        np.testing.assert_allclose(product, ref, atol=1e-4, rtol=1e-4)
+      assert current[0] == pool and ctrl[2] == ctrl[3] == 0
+      if pool == 4:
+        assert not changes
+
+
 @pytest.mark.parametrize("pool_threads", [4, 8])
 def test_straight_line_products_reuse_only_matching_blas_threads(blas_thread_control, pool_threads):
   """A matching pool needs no writes. A mismatched pool must be restored."""

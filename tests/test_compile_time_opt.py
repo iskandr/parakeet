@@ -81,6 +81,64 @@ def test_pch_built_reused_and_cleared(tmp_path, monkeypatch):
       assert list(tmp_path.glob("parakeet_*")) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="requires hidden ELF or Mach-O symbols")
+def test_cached_gemm_support_is_private_and_reused(tmp_path, monkeypatch):
+  import ctypes
+
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  tc = toolchain.get_toolchain()
+  if tc.kind not in ("gcc", "clang"):
+    pytest.skip("needs a toolchain with hidden symbol support")
+  mtime = None
+  # Link a call with an empty contraction, exercising the zero-fill path
+  # without requiring a particular BLAS library on the test machine.
+  for name in ("first", "second"):
+    source = (
+      runtime_c.PRELUDE
+      + """
+PARAKEET_EXPORT int32_t NAME(void) {
+  parakeet_call rt = {0};
+  parakeet_buf buf = {0};
+  float output = 1;
+  buf.data = &output;
+  parakeet_gemm(&rt, 0, &buf, 0, &buf, 0, 1, 0, &buf, 0, 1, 0, 1, 1, 0);
+  return output == 0;
+}
+""".replace("NAME", name)
+    )
+    path = toolchain.compile_shared(source, prelude=runtime_c.PRELUDE, uses_gemm=True)
+    lib = ctypes.CDLL(str(path))
+    assert getattr(lib, name)() == 1
+    assert not hasattr(lib, "parakeet_gemm")
+    [obj] = tmp_path.glob("parakeet_gemm_*.o")
+    if mtime is None:
+      mtime = obj.stat().st_mtime_ns
+    assert obj.stat().st_mtime_ns == mtime
+  par.clear_cache()
+  assert not obj.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires hidden ELF or Mach-O symbols")
+def test_failed_dense_support_build_uses_standalone_fallback(tmp_path, monkeypatch):
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  if toolchain.get_toolchain().kind not in ("gcc", "clang"):
+    pytest.skip("needs a toolchain with hidden symbol support")
+  run = toolchain._run
+  attempted = []
+
+  def fail_support(cmd, timeout):
+    if "-c" in cmd and any(str(arg).endswith("/workers.c") for arg in cmd):
+      attempted.append(True)
+      raise OSError("support object unavailable")
+    return run(cmd, timeout)
+
+  monkeypatch.setattr(toolchain, "_run", fail_support)
+  source = runtime_c.PRELUDE + "\nPARAKEET_EXPORT int answer(void) { return 42; }"
+  path = toolchain.compile_shared(source, prelude=runtime_c.PRELUDE, uses_gemm=True)
+  assert attempted and toolchain.load(path).answer() == 42
+  assert not list(tmp_path.glob("parakeet_gemm_*.o"))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="hidden pool symbols require ELF or Mach-O")
 def test_pool_object_reused_but_allocator_state_is_module_local(tmp_path, monkeypatch):
   import ctypes
