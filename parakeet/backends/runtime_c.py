@@ -1100,6 +1100,18 @@ PARAKEET_OUTLINE int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_
   const char* bp = (const char*)b->data + b_off * item;
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (ctrl && ctrl[0] && ctrl[1] && rt->nthreads > 1 && rt->parfor) {
+    /* For a standalone product, use an existing pool of the requested size.
+       Keep the process-wide thread setting stable for the entire call. An
+       active worker scope always takes the single-thread panel path below. */
+    volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
+    if (parakeet_atomic_cas(lk, 0, 1)) {
+      if (ctrl[3] == 0 && ((parakeet_blas_get_nt_fn)(intptr_t)ctrl[0])() == rt->nthreads) {
+        parakeet_gemm_call(fn, rt->blas, dbl, cp, n, ap, lda, ta, bp, ldb, tb, m, n, k);
+        parakeet_atomic_cas(lk, 1, 0);
+        return 1;
+      }
+      parakeet_atomic_cas(lk, 1, 0);
+    }
     /* Drive single-threaded BLAS microkernels from Parakeet's own thread pool to eliminate
        OpenBLAS/OpenMP pool thrashing and oversubscription on small/medium GEMMs. */
     parakeet_blas_single_thread_enter(rt);
