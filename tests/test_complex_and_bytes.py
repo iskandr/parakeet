@@ -184,6 +184,8 @@ def test_text_batch_non_ascii_diagnostic_is_row_relative():
 
   with pytest.raises(Unsupported, match="ASCII: .*position 1"):
     classify(["first row", "aé"], [])
+  with pytest.raises(Unsupported, match="ASCII: .*position 2"):
+    classify(["A" * 65536, "ab🧬"], [])
 
 
 def test_bytes_literals_ord_lut_and_split_bytes():
