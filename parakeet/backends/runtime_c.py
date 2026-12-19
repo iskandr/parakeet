@@ -19,7 +19,12 @@ HEADER_SLOTS = 12
 # ---------------------------------------------------------------------------
 
 HELPERS_INT = r"""
+#define PARAKEET_DEF_INT_EXTREMA(T, N) \
+  PARAKEET_INLINE T parakeet_min_##N(T a, T b) { return a < b ? a : b; } \
+  PARAKEET_INLINE T parakeet_max_##N(T a, T b) { return a > b ? a : b; }
+
 #define PARAKEET_DEF_SIGNED(T, N, UT, BITS) \
+  PARAKEET_DEF_INT_EXTREMA(T, N) \
   PARAKEET_INLINE T parakeet_floordiv_##N(T a, T b) { \
     if (b == 0) return 0; \
     if (b == (T)-1) return (T)(0 - (UT)a); \
@@ -45,6 +50,7 @@ HELPERS_INT = r"""
     return (b < 0 || b >= BITS) ? (T)(a < 0 ? -1 : 0) : (T)(a >> b); }
 
 #define PARAKEET_DEF_UNSIGNED(T, N, BITS) \
+  PARAKEET_DEF_INT_EXTREMA(T, N) \
   PARAKEET_INLINE T parakeet_floordiv_##N(T a, T b) { return b == 0 ? (T)0 : (T)(a / b); } \
   PARAKEET_INLINE T parakeet_mod_##N(T a, T b) { return b == 0 ? (T)0 : (T)(a % b); } \
   PARAKEET_INLINE T parakeet_cmod_##N(T a, T b) { return b == 0 ? (T)0 : (T)(a % b); } \

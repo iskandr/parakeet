@@ -238,10 +238,10 @@ class CFamilyEmitter:
       return f"(({ct})(0 - {a[0]}))"
     if op == "abs":
       return f"(({ct})({a[0]} < 0 ? (0 - {a[0]}) : {a[0]}))"
-    if op == "min":
-      return f"({a[0]} < {a[1]} ? {a[0]} : {a[1]})"
-    if op == "max":
-      return f"({a[0]} > {a[1]} ? {a[0]} : {a[1]})"
+    if op in ("min", "max"):
+      # Nested bounds and work estimates can be deep. A conditional at each
+      # level doubles the printed subtree even when the IR is linear.
+      return f"parakeet_{op}_{n}({a[0]}, {a[1]})"
     if op == "bitand":
       return f"(({ct})({a[0]} & {a[1]}))"
     if op == "bitor":

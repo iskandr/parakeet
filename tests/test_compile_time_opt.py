@@ -180,6 +180,18 @@ def test_pch_fallback_on_compile_failure_keeps_standalone_failed_source(tmp_path
 # ---------------------------------------------------------------------------
 
 
+def test_nested_integer_bounds_print_each_operand_once():
+  x = ir.Var("length", Int64)
+  expr = x
+  for i in range(12):
+    expr = (ops.imin if i % 2 else ops.imax)(expr, ops.const(i + 1))
+  fn = ir.Function("bounds", [x], [], [expr], ir.Scope("function"))
+  source = c_backend.HostEmitter(fn).expr(expr)
+  assert source.count(x.name) == 1
+  assert source.count("parakeet_min_int64(") == 6
+  assert source.count("parakeet_max_int64(") == 6
+
+
 def test_giant_cpu_entry_guard_wraps_only_entry():
   fn_scope = ir.Scope("function")
   n = ir.Var("n", Int64)
@@ -448,3 +460,18 @@ def test_parallel_cpu_build_falls_back_to_standalone_source(tmp_path, monkeypatc
   path = toolchain.compile_shared(source, units=(source, "#error split compilation unavailable"))
   assert toolchain.load(path).answer() == 42
   assert not list(tmp_path.glob("parakeet_build_*"))
+
+
+@pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64])
+def test_native_integer_bounds_keep_operand_type(dtype):
+  @par.jit
+  def bounds(x, y):
+    return np.minimum(x, y), np.maximum(x, y)
+
+  limits = np.iinfo(dtype)
+  x = np.array([limits.min, 1, limits.max, limits.min, limits.max], dtype=dtype)
+  y = x[::-1].copy()
+  with par.options(backend="c", verify=True):
+    for out, expected in zip(bounds(x, y), bounds.fn(x, y), strict=True):
+      assert out.dtype == dtype
+      np.testing.assert_array_equal(out, expected)
