@@ -562,6 +562,20 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       ):
         raise Unsupported("a sequence batch must contain only Biotite sequences")
       return classify(from_sequence_rows(value), leaves, fixups)
+    if value and type(value[0]) is str and all(type(s) is str for s in value):
+      # For ASCII text each character is exactly one byte. Pack the batch
+      # in one encoding pass and count row lengths without temporary bytes
+      # objects. Keep the row-specific error below for non-ASCII input.
+      text = "".join(value)
+      if text.isascii():
+        from ..ragged import RaggedArray
+
+        offsets = np.empty(len(value) + 1, dtype=np.int64)
+        offsets[0] = 0
+        offsets[1:] = np.fromiter(map(len, value), dtype=np.int64, count=len(value))
+        np.cumsum(offsets, out=offsets)
+        data = np.frombuffer(bytearray(text, "ascii"), dtype=np.uint8)
+        return classify(RaggedArray(data, offsets), leaves, fixups)
     if value and all(isinstance(s, (str, bytes)) for s in value):
       try:
         raw = [s.encode("ascii") if isinstance(s, str) else s for s in value]
