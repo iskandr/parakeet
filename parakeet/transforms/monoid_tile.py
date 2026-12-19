@@ -8593,7 +8593,7 @@ def _tile_pairwise_cpu(
   facts: IndexFacts | None = None,
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
-  direct_rows: int = min(ROWS, 8),
+  direct_rows: int | None = None,
 ):
   """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
   batch_shape = rows.shape[:-1]
@@ -8607,6 +8607,10 @@ def _tile_pairwise_cpu(
   fields = [fold, *fold.carries]
   seeded = fold.init is not None
   scores = Var("score_tile", BufType(program.value.type.strong))
+  if direct_rows is None:
+    # Reuse each reference block across more queries for narrow scores.
+    # Keep the direct score buffer within the footprint of 8 double rows.
+    direct_rows = min(ROWS, (8 * 1024) // (COLUMNS * scores.type.elt.itemsize))
   states = [Var("row_summary", BufType(f.result.type.strong)) for f in fields]
   scope.owned.extend([scores, *states])
 
