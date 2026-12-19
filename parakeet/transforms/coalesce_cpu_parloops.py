@@ -137,6 +137,11 @@ def _analyze_map_parloop(
   return read_bufs, write_bufs, defined_uids, used_uids
 
 
+def _flat_weight(pl: ParLoop) -> int:
+  """Only a constant weight can be carried across a combined flat loop."""
+  return max(1, int(pl.work.value)) if isinstance(pl.work, Const) else 1
+
+
 def _build_coalesced_parloop(batch: list[ParLoop]) -> list:
   """Build prefix offset assignments + one coalesced ``ParLoop`` for ``batch``."""
   out: list = []
@@ -180,6 +185,7 @@ def _build_coalesced_parloop(batch: list[ParLoop]) -> list:
 
   body.append(ReleaseScope(scope))
   heavy = any(pl.heavy for pl in batch)
+  weight = 1 if heavy else _flat_weight(batch[0])
   out.append(
     ParLoop(
       total=total_v,
@@ -192,6 +198,7 @@ def _build_coalesced_parloop(batch: list[ParLoop]) -> list:
       kind="map",
       loc=batch[0].loc,
       heavy=heavy,
+      work=Const(weight, Int64) if weight > 1 else None,
     )
   )
   return out
@@ -295,7 +302,7 @@ def _coalesce_block(
         # The merged schedule divides iterations evenly. Mixing nested
         # loops with flat maps can leave just one worker with most of the
         # work even when the batch contains many more cheap iterations.
-        if cand.heavy != s.heavy:
+        if cand.heavy != s.heavy or (not s.heavy and _flat_weight(cand) != _flat_weight(s)):
           break
         c_info = _analyze_map_parloop(cand, local_allocs | pending_allocs, disjoint_params)
         if c_info is None:

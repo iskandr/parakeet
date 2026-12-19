@@ -372,7 +372,7 @@ class ParLoop(Stmt):
   kind: str = "map"  # "map" | "reduce"
   loc: SourceLocation | None = None
   heavy: bool = False  # each iteration contains loops of its own
-  work: Expr | None = None  # estimated inner iterations per element (None: one), valid just before the loop
+  work: Expr | None = None  # estimated inner iterations or a constant flat-map weight, valid just before the loop
   shared_tile: SharedTilePlan | None = None  # optional GPU __shared__/threadgroup block-tiling plan
   monoidal_tile: MonoidalTilePlan | None = None  # optional GPU SRAM-tiled rescaled-monoid plan (Laws 1, 2, 5)
   warp_reduce: WarpRowReducePlan | None = None  # optional CUDA 1-warp-per-row coalesced reduction plan

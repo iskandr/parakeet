@@ -146,6 +146,23 @@ def test_coalesce_cpu_parloops_soundness_rejects_raw_alias_and_chunk_dep():
     coalesce_cpu_parloops(fn)
     assert sum(isinstance(s, ir.ParLoop) for s in fn.body) == count
 
+  # Equal weights survive a merge. A cheap sibling cannot dilute the
+  # scheduling weight of a costly loop, in either order.
+  for left, right in ((8, 8), (8, 1), (1, 8), (8, 4)):
+    x, y = _make_pl(a_buf, tmp1), _make_pl(a_buf, tmp2)
+    x.work = ir.Const(left, Int64) if left > 1 else None
+    y.work = ir.Const(right, Int64) if right > 1 else None
+    fn = ir.Function(
+      name="flat_weights",
+      params=[ir.ArrayParam(a_buf, off_a, (n_v,), None, writes=False, disjoint=True)],
+      body=[ir.Alloc(tmp1, n_v), ir.Alloc(tmp2, n_v), x, y],
+      results=[ir.ArrayResult(tmp2, ZERO, (n_v,), (ONE,), Float32)],
+      scope=ir.Scope("function"),
+    )
+    coalesce_cpu_parloops(fn)
+    weights = [s.work.value if s.work is not None else 1 for s in fn.body if isinstance(s, ir.ParLoop)]
+    assert weights == ([left] if left == right else [left, right])
+
 
 def test_coalesce_cpu_parloops_nanogpt_step_verifies_and_reduces_barriers():
   """Mini nanoGPT training step with Adam coalesces per-leaf optimizer ParLoops

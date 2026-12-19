@@ -753,7 +753,7 @@ class HostEmitter(CFamilyEmitter):
         cost_c = f"-((({w}) > INT64_C(0)) ? ({w}) : INT64_C(1))"
       elif heavy:
         cost_c = "INT64_C(0)"
-      elif work_expr is not None:
+      elif isinstance(work_expr, ir.Const) and work_expr.value > 1:
         cost_c = self.expr(work_expr)
       else:
         cost_c = "INT64_C(1)"
