@@ -131,6 +131,21 @@ def test_coalesce_cpu_parloops_soundness_rejects_raw_alias_and_chunk_dep():
   coalesce_cpu_parloops(fn_chunk)
   assert sum(isinstance(s, ir.ParLoop) for s in fn_chunk.body) == 2
 
+  # Work estimates distinguish a nested map from a flat one. Equally
+  # weighted neighbors can still share a parallel region.
+  for left, right, count in ((True, False, 2), (False, True, 2), (False, False, 1), (True, True, 1)):
+    x, y = _make_pl(a_buf, tmp1), _make_pl(a_buf, tmp2)
+    x.heavy, y.heavy = left, right
+    fn = ir.Function(
+      name="work_balance",
+      params=[ir.ArrayParam(a_buf, off_a, (n_v,), None, writes=False, disjoint=True)],
+      body=[ir.Alloc(tmp1, n_v), ir.Alloc(tmp2, n_v), x, y],
+      results=[ir.ArrayResult(tmp2, ZERO, (n_v,), (ONE,), Float32)],
+      scope=ir.Scope("function"),
+    )
+    coalesce_cpu_parloops(fn)
+    assert sum(isinstance(s, ir.ParLoop) for s in fn.body) == count
+
 
 def test_coalesce_cpu_parloops_nanogpt_step_verifies_and_reduces_barriers():
   """Mini nanoGPT training step with Adam coalesces per-leaf optimizer ParLoops
