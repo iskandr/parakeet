@@ -90,10 +90,11 @@ loop with zero temporary arrays; `_loop` compiles to a single sequential C loop.
 Install
 =======
 
-Parakeet requires Python 3.11 or later and a C compiler.
+Parakeet requires Python 3.11 or later and a C compiler. Install the latest
+release from [PyPI](https://pypi.org/project/parakeet/).
 
 ```bash
-python -m pip install "https://github.com/iskandr/parakeet/archive/refs/tags/v1.53.36.zip"
+python -m pip install --upgrade parakeet
 ```
 
 For NVIDIA or Apple GPUs, follow the [CUDA and Metal installation instructions](https://rubinsteyn.com/parakeet/quickstart/#install).
