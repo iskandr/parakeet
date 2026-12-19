@@ -162,6 +162,22 @@ def test_cpu_tiled_pairwise_fold_sqdist_and_dot_gemm(blas, dtype):
 
 
 @pytest.mark.parametrize("blas", [True, False])
+def test_custom_winner_fold_across_query_and_reference_tails(blas):
+  # A full query strip plus a tail. Ties cross a reference tile boundary.
+  rng = np.random.default_rng(812)
+  queries = rng.normal(size=(35, 32)).astype(np.float32)
+  references = rng.normal(size=(259, 32)).astype(np.float32)
+  references[127] = references[128] = queries[16]
+  references[258] = queries[-1]
+  with par.options(backend="multicore", num_threads=2, blas=blas, verify=True):
+    for q in (queries, queries[::-1]):
+      distances = np.square(q[:, None, :] - references[None, :, :]).sum(axis=2)
+      np.testing.assert_array_equal(nearest_par(q, references), np.argmin(distances, axis=1))
+    references[130, 0] = references[256, 1] = np.nan
+    np.testing.assert_array_equal(nearest_par(queries, references), np.full(len(queries), 130))
+
+
+@pytest.mark.parametrize("blas", [True, False])
 def test_cpu_distance_strategy_across_cached_widths(blas):
   """An initially narrow specialization must leave wide BLAS available."""
   rng = np.random.default_rng(405)
