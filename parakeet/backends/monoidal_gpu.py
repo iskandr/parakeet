@@ -611,23 +611,20 @@ def _emit_score_tile_eval(
       zero_lit,
     )
     lines.append(f"      {barrier}")
-    lines.append("      #pragma unroll")
-    lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
-    lines.append(f"        const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
+    # Keep all eight independent scores live. Each feature of this query
+    # is shared by the eight updates, in the original order for each score.
+    lines.append(f"      for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
+    lines.append("        #pragma unroll")
+    lines.append("        for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
+    lines.append(f"          const {idx_t} parakeet_jc = parakeet_c * 4 + parakeet_t;")
     if guard_general:
-      lines.append(f"        if (parakeet_gi < parakeet_M && (parakeet_j0 + parakeet_jc) < {j_lim}) {{")
-      lines.append(f"          {ct} parakeet_dot = {acc_init};")
-      lines.append(f"          for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
-      _emit_score_inner_step(em, plan, q_fast_pad, "parakeet_kk", ct, fmax, fmin, lines, "            ")
+      lines.append(f"          if (parakeet_gi < parakeet_M && (parakeet_j0 + parakeet_jc) < {j_lim}) {{")
+    lines.append(f"          {ct} parakeet_dot = parakeet_s_acc[parakeet_c];")
+    _emit_score_inner_step(em, plan, q_fast_pad, "parakeet_kk", ct, fmax, fmin, lines, "          ")
+    lines.append("          parakeet_s_acc[parakeet_c] = parakeet_dot;")
+    if guard_general:
       lines.append("          }")
-      lines.append("          parakeet_s_acc[parakeet_c] = parakeet_dot;")
-      lines.append("        }")
-    else:
-      lines.append(f"        {ct} parakeet_dot = {acc_init};")
-      lines.append(f"        for ({idx_t} parakeet_kk = 0; parakeet_kk < parakeet_K; ++parakeet_kk) {{")
-      _emit_score_inner_step(em, plan, q_fast_pad, "parakeet_kk", ct, fmax, fmin, lines, "          ")
-      lines.append("        }")
-      lines.append("        parakeet_s_acc[parakeet_c] = parakeet_dot;")
+    lines.append("        }")
     lines.append("      }")
     lines.append(f"      {barrier}")
     lines.append("    } else {")
@@ -1051,16 +1048,26 @@ def _generate_flash_monoid(
     zero_lit,
   )
   lines.append(f"      {barrier}")
+  # Each thread consumes the same weight for all eight output columns.
+  # The stage loader zero-fills the final partial value tile.
+  lines.append(f"      {ct} parakeet_pv[8] = {{}};")
+  lines.append("      if (parakeet_gi < parakeet_M) {")
+  lines.append(f"        for ({idx_t} parakeet_jj = 0; parakeet_jj < parakeet_jlen; ++parakeet_jj) {{")
+  lines.append(f"          const {ct} parakeet_weight = parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jj];")
+  lines.append("          #pragma unroll")
+  lines.append("          for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
+  lines.append(
+    f"            parakeet_pv[parakeet_c] += parakeet_weight * parakeet_sh_b[parakeet_jj * {k_pad} + parakeet_c * 4 + parakeet_t];"
+  )
+  lines.append("          }")
+  lines.append("        }")
+  lines.append("      }")
+  lines.append("      #pragma unroll")
   lines.append("      for (int parakeet_c = 0; parakeet_c < 8; ++parakeet_c) {")
   lines.append(f"        const {idx_t} parakeet_dc = parakeet_c * 4 + parakeet_t;")
   lines.append(f"        const {idx_t} parakeet_gd = parakeet_d0 + parakeet_dc;")
   lines.append("        if (parakeet_gi < parakeet_M && parakeet_gd < parakeet_D) {")
-  lines.append(f"          {ct} parakeet_pv_sum = {zero_lit};")
-  lines.append(f"          for ({idx_t} parakeet_jj = 0; parakeet_jj < parakeet_jlen; ++parakeet_jj) {{")
-  lines.append(
-    f"            parakeet_pv_sum += parakeet_sh_s[parakeet_r * {s_pad} + parakeet_jj] * parakeet_sh_b[parakeet_jj * {k_pad} + parakeet_dc];"
-  )
-  lines.append("          }")
+  lines.append(f"          const {ct} parakeet_pv_sum = parakeet_pv[parakeet_c];")
   lines.append(f"          if (parakeet_d0 < {MAX_REG_D}) {{")
   lines.append("            const int parakeet_slot = (int)((parakeet_d0 >> 2) + parakeet_c);")
   lines.append(

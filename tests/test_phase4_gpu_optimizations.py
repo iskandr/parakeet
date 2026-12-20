@@ -138,7 +138,8 @@ def _qkv_vg_jit(x, wq, wk, wv, gq, gk, gv):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
-def test_piecewise_cp_async_and_multi_output_split_k_codegen():
+@pytest.mark.parametrize("tensor_cores", [True, False])
+def test_piecewise_cp_async_and_multi_output_split_k_codegen(tensor_cores):
   rng = np.random.default_rng(19)
   x = rng.standard_normal((128, 64)).astype(np.float32) * 0.1
   wq = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
@@ -151,7 +152,7 @@ def test_piecewise_cp_async_and_multi_output_split_k_codegen():
   prev_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
   os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
   try:
-    with par.options(backend="cuda", device_threshold=1, tensor_cores=True, verify=False, blas=False):
+    with par.options(backend="cuda", device_threshold=1, tensor_cores=tensor_cores, verify=False, blas=False):
       spec, _, _ = _qkv_vg_jit._prepare((x, wq, wk, wv, gq, gk, gv), {}, "cuda")
       saw_multi_out_sk = False
       saw_partitioned_cp_async = False
@@ -159,20 +160,41 @@ def test_piecewise_cp_async_and_multi_output_split_k_codegen():
         p = k.device
         if p is None or p.loop.shared_tile is None:
           continue
-        sk = (p.extra.get("tiled") or {}).get("split_k")
+        sk = (p.extra.get("tiled") or {}).get("split_k" if tensor_cores else "simt_split_k")
         if sk and sk.get("out_buf_idx") == -2 and sk.get("out_buf_mask", 0) != 0:
+          assert sk["out_buf_mask"].bit_count() == 3
+          assert "atomicAdd(" in p.source[p.source.rfind('extern "C"') :]
           saw_multi_out_sk = True
         idx = p.source.find('extern "C" __global__')
         body = p.source[idx:] if idx >= 0 else ""
         if body.count("parakeet_cp_async_16") >= 12:
           saw_partitioned_cp_async = True
       assert saw_multi_out_sk, "horizontally-fused multi-output GEMM (dWq, dWk, dWv) should enable multi-output Split-K"
-      assert saw_partitioned_cp_async, "horizontally-fused 3-piece Select GEMM should emit cp.async_16 on all pieces"
+      if tensor_cores:
+        assert saw_partitioned_cp_async, "horizontally-fused 3-piece Select GEMM should emit cp.async_16 on all pieces"
   finally:
     if prev_sim is None:
       os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
     else:
       os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+
+
+@par.jit
+def _project_pair(x, left, right):
+  return x @ left, x @ right
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_piecewise_simt_edge_tiles_avoid_duplicate_store_paths(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  inputs = tuple(np.ones(shape, dtype=np.float32) for shape in ((512, 256), (256, 128), (256, 193)))
+  with par.options(backend="cuda", device_threshold=1, tensor_cores=False, verify=False, blas=False):
+    spec, _, _ = _project_pair._prepare(inputs, {}, "cuda")
+  plans = [k.device for k in spec.module.kernels if k.device and k.device.loop.shared_tile is not None]
+  assert len(plans) == 1
+  plan = plans[0]
+  assert not plan.extra["tiled"].get("simt_split_k")
+  assert "atomicAdd(" not in plan.source[plan.source.rfind('extern "C"') :]
 
 
 def _masked_attn_loss(q, k, v, mask):
@@ -222,3 +244,33 @@ def test_coalesced_flash_mask_arbitrary_user_masks_parity():
           os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
         else:
           os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+
+
+def test_split_stores_require_stable_destinations_and_plain_writes():
+  from types import SimpleNamespace
+
+  from parakeet.backends.tiled_gpu import _match_piecewise_pure_store_epilogue, _split_k_output_mask
+  from parakeet.ndtypes import Bool, BufType, Float32, Int64
+  from parakeet.syntax import ir
+
+  acc = ir.Var("sum", Float32)
+  flag, branch = ir.Var("flag", Bool), ir.Var("branch", Bool)
+  index = ir.Var("index", Int64)
+  buffers = [ir.Var("output", BufType(Float32)) for _ in range(65)]
+  assert _split_k_output_mask(buffers, [buffers[i].uid for i in (0, 63)]) == 1 | (1 << 63)
+  assert _split_k_output_mask(buffers, [buffers[i].uid for i in (0, 64)]) == 0
+
+  fold = SimpleNamespace(result=acc)
+  left, right = (ir.Store(b, index, acc) for b in buffers[:2])
+  choose = ir.If(branch, [left], [right])
+  plan = SimpleNamespace(before=[], after=[ir.Assign(branch, flag), choose])
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is not None
+  # An alias can capture a partial sum even if its source is overwritten later.
+  dependent = ir.Assign(flag, ir.Prim("gt", (acc, ir.Const(0.0, Float32)), Bool))
+  plan.after = [dependent, ir.Assign(branch, flag), ir.Assign(flag, ir.Const(True, Bool)), choose]
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None
+  plan.after = [ir.Assign(index, ir.Cast(acc, Int64)), choose]
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None
+  plan.after = [choose]
+  left.atomic_fold = fold
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None

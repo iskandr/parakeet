@@ -190,3 +190,22 @@ def test_flash_register_shuffle_pv_d64_and_d80_parity():
       os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
     else:
       os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+@pytest.mark.parametrize("width,values", [(37, 45), (64, 131), (80, 32)])
+def test_fp32_attention_partial_tiles_and_finite_fill(monkeypatch, width, values):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  rng = np.random.default_rng(365)
+  q, k = rng.normal(0, 0.2, (2, 1, 2, 39, width)).astype("f")
+  v = rng.normal(0, 0.2, (1, 2, 39, values)).astype("f")
+  mask = np.tri(39, dtype=bool)
+  mask[3] = False
+  scores = np.where(mask, (q @ k.swapaxes(-1, -2)) * np.float32(width**-0.5), np.float32(-1e9))
+  numer = np.exp(scores - scores.max(axis=-1, keepdims=True))
+  expected = (numer / numer.sum(axis=-1, keepdims=True)) @ v
+  with par.options(backend="cuda", tensor_cores=False, device_threshold=1, device_fallback="error", verify=True):
+    result = _flash_attn_fwd_only(q, k, v, mask)
+    spec = _flash_attn_fwd_only.specialize(q, k, v, mask)
+    assert any("parakeet_pv[8]" in plan.device.source for plan in spec.module.kernels if plan.device is not None)
+    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)

@@ -360,6 +360,7 @@ def bench_parakeet(
   backend: str = "cuda",
   tensor_cores: bool = False,
   cuda_compiler: str = "nvrtc",
+  trace_path: Path | None = None,
   steps: int = 20,
 ) -> dict:
   def sync():
@@ -498,7 +499,7 @@ def bench_parakeet(
       out["nvcc_kernels"] = getattr(drv, "nvcc_compiled_count", 0)
       lt_measured = lt_end - lt_start
       vendor_calls = vendor_end - vendor_start
-      if vendor_calls:
+      if vendor_calls or trace_path is not None:
         import torch
 
         out["vendor_calls_per_step"] = vendor_calls / steps
@@ -509,6 +510,8 @@ def bench_parakeet(
         ) as prof:
           run_step(next_step, model, m, v)
           sync()
+        if trace_path is not None:
+          prof.export_chrome_trace(str(trace_path))
         kernels = [
           e
           for e in prof.events()
@@ -735,6 +738,7 @@ def bench_jax(
   causal: np.ndarray,
   *,
   tf32: bool = False,
+  trace_path: Path | None = None,
   steps: int = 20,
 ) -> dict:
   import jax
@@ -814,12 +818,31 @@ def bench_jax(
     jax.block_until_ready((loss_end, params, m, v))
     times_ms.append((time.perf_counter() - t0) * 1e3)
 
+  if trace_path is not None:
+    import torch
+
+    with torch.profiler.profile(
+      activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+      jax.block_until_ready(train_step(params, m, v, tok, tgt, mask, jnp.int32(4 + steps)))
+    prof.export_chrome_trace(str(trace_path))
+
   return dict(_summarize_times(times_ms, compile_s, float(loss0), float(loss_end)), _step=snapshot)
 
 
 # ---------------------------------------------------------------------------
 # Benchmark driver
 # ---------------------------------------------------------------------------
+
+
+def training_inputs(cfg: GPTConfig):
+  """Use the same weights and batch for every timed and profiled provider."""
+  rng = np.random.default_rng(42)
+  initial = init_gpt(cfg, seed=0)
+  tokens = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+  targets = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+  causal = np.tril(np.ones((cfg.context, cfg.context), dtype=bool))
+  return initial, tokens, targets, causal
 
 
 def run_benchmark(
@@ -839,11 +862,7 @@ def run_benchmark(
 
   for key in config_names:
     cfg = DEFAULT_CONFIGS[key]
-    rng = np.random.default_rng(42)
-    initial = init_gpt(cfg, seed=0)
-    tokens = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
-    targets = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
-    causal = np.tril(np.ones((cfg.context, cfg.context), dtype=bool))
+    initial, tokens, targets, causal = training_inputs(cfg)
 
     runners = []
     if device == "cuda" and compare_cuda_compilers:
