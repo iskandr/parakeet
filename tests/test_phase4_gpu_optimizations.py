@@ -179,6 +179,24 @@ def test_piecewise_cp_async_and_multi_output_split_k_codegen(tensor_cores):
       os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
 
 
+@par.jit
+def _project_pair(x, left, right):
+  return x @ left, x @ right
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
+def test_piecewise_simt_edge_tiles_avoid_duplicate_store_paths(monkeypatch):
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  inputs = tuple(np.ones(shape, dtype=np.float32) for shape in ((512, 256), (256, 128), (256, 193)))
+  with par.options(backend="cuda", device_threshold=1, tensor_cores=False, verify=False, blas=False):
+    spec, _, _ = _project_pair._prepare(inputs, {}, "cuda")
+  plans = [k.device for k in spec.module.kernels if k.device and k.device.loop.shared_tile is not None]
+  assert len(plans) == 1
+  plan = plans[0]
+  assert not plan.extra["tiled"].get("simt_split_k")
+  assert "atomicAdd(" not in plan.source[plan.source.rfind('extern "C"') :]
+
+
 def _masked_attn_loss(q, k, v, mask):
   scale = np.float32(q.shape[-1] ** -0.5)
   scores = (q @ k.transpose((0, 1, 3, 2))) * scale

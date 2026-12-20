@@ -3096,6 +3096,16 @@ def _generate_shared_tile_kernel(
   lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
   lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
 
+  m_div_bm = isinstance(plan.shape[-2], ir.Const) and int(plan.shape[-2].value) % bm == 0
+  n_div_bn = isinstance(plan.shape[-1], ir.Const) and int(plan.shape[-1].value) % bn == 0
+  k_div_bk = isinstance(plan.reduce.shape[0], ir.Const) and int(plan.reduce.shape[0].value) % bk == 0
+  if plan.dim_hints is not None:
+    mh, nh, kh = plan.dim_hints
+    m_div_bm = m_div_bm or mh.divisible_by(bm)
+    n_div_bn = n_div_bn or nh.divisible_by(bn)
+    k_div_bk = k_div_bk or kh.divisible_by(bk)
+
+  simt_ep_full = m_div_bm and n_div_bn
   # Single outputs may use a reduction workspace. For partitioned stores the
   # same runtime mask as the matrix-unit path selects atomic accumulation.
   simt_pure_ep = None
@@ -3120,7 +3130,9 @@ def _generate_shared_tile_kernel(
         if bv.uid == out_uid:
           simt_split_k_out_buf = b_i
           break
-    elif cand_ep is None:
+    elif cand_ep is None and simt_ep_full:
+      # Edge tiles already guard every output. Duplicating the entire store
+      # tree inside each guard for atomic updates is expensive to compile.
       simt_piecewise_ep = _match_piecewise_pure_store_epilogue(plan, plan.mixed_folds[0])
       if simt_piecewise_ep is not None:
         simt_split_k_mask = _split_k_output_mask(bufs, simt_piecewise_ep[2])
@@ -3231,16 +3243,6 @@ def _generate_shared_tile_kernel(
   mixed_uses_k = k_var.uid in mixed_used
   stage_var_uids = {sv.uid for sv in plan.stage_vars}
   has_unseeded_fold = any(f.init is None for f in plan.mixed_folds)
-
-  # Shape-divisibility facts for Hielscher's interior f^k fast path
-  m_div_bm = isinstance(plan.shape[-2], ir.Const) and int(plan.shape[-2].value) % bm == 0
-  n_div_bn = isinstance(plan.shape[-1], ir.Const) and int(plan.shape[-1].value) % bn == 0
-  k_div_bk = isinstance(plan.reduce.shape[0], ir.Const) and int(plan.reduce.shape[0].value) % bk == 0
-  if plan.dim_hints is not None:
-    mh, nh, kh = plan.dim_hints
-    m_div_bm = m_div_bm or mh.divisible_by(bm)
-    n_div_bn = n_div_bn or nh.divisible_by(bn)
-    k_div_bk = k_div_bk or kh.divisible_by(bk)
 
   def _emit_all_stages(stg_expr: str | None, k_expr: str, pad_s: str) -> None:
     for lay in stage_layouts:
@@ -3429,7 +3431,6 @@ def _generate_shared_tile_kernel(
   fold_result_uids = {f.result.uid for f in plan.mixed_folds} | {
     c.result.uid for f in plan.mixed_folds for c in f.carries
   }
-  simt_ep_full = m_div_bm and n_div_bn
   for mi in range(tm):
     for nj in range(tn):
       lines.append("  {")
