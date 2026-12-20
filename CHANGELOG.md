@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.54.1
+
+- CUDA attention reuses data across independent outputs. Long FP32 contractions can split work across more blocks when writing separate output buffers, including nanoGPT projection gradients. The new nanoGPT profiler compares GPU activity and first-step updates against JAX ([#632](https://github.com/iskandr/parakeet/pull/632)).
+
 ## 1.54.0
 
 - Measure specialization and deferred CUDA preparation with [`par.measure_compilation`](https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation). The release report separates both costs and shows cache reuse. Cached PTX kernels now retain the correct launch settings ([#631](https://github.com/iskandr/parakeet/pull/631)).
