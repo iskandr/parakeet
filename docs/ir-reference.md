@@ -131,7 +131,7 @@ order, so the combiner need not commute. See the
 
 When an [`Assign`](#parakeet.syntax.ir.Assign) moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/transforms/simplify.py#L140)
+elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.54.0/parakeet/transforms/simplify.py#L140)
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.
 
@@ -170,7 +170,7 @@ the last buffer at scope exit.
 ::: parakeet.syntax.ir.Prim
 
 When integer minima and maxima are nested, each operand appears once in
-the [generated code](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/cfamily.py#L242).
+the [generated code](https://github.com/iskandr/parakeet/blob/v1.54.0/parakeet/backends/cfamily.py#L242).
 For example, the inner maximum in `min(max(i, 0), n)` is passed as one
 argument to the outer minimum. Source size grows linearly with the number
 of bounds in a chain.
@@ -190,7 +190,7 @@ slice contributes both dimensions to the cost of the enclosing
 many workers to use even when the output is small.
 
 A flat [`ParLoop`](#parakeet.syntax.ir.ParLoop) with expensive arithmetic
-can carry a constant work estimate. The [CPU scheduler](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/runtime_c.py#L999)
+can carry a constant work estimate. The [CPU scheduler](https://github.com/iskandr/parakeet/blob/v1.54.0/parakeet/backends/runtime_c.py#L999)
 uses it to reduce the number of elements required per worker without
 exceeding the thread limit. Independent flat loops can share a parallel
 region when their weights agree.
