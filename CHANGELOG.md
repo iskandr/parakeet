@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.42
+
+- The CPU backend can reuse compiled matrix multiplication support across specializations with GCC and Clang. Each module retains its own storage and thread controls ([#622](https://github.com/iskandr/parakeet/pull/622)).
+
 ## 1.53.41
 
 - The compiler releases temporary comparison helpers sooner and recognizes unions nested in tuples passed to `isinstance` ([#621](https://github.com/iskandr/parakeet/pull/621)).
