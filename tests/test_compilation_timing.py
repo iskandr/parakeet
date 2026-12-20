@@ -132,3 +132,43 @@ def test_report_distinguishes_missing_data_from_reuse():
   assert compilation_table(workload) == []
   arm["first_call_compilation"] = _spec().compile_phases_ms
   assert "Parakeet | A100 | 250.000 | 0.000 | 250.000 | 0 | 0" in "\n".join(compilation_table(workload))
+
+
+def test_specialized_benchmark_harnesses_record_first_call_only():
+  from benchmarks import bio_head_to_head, diverse_suite, isovar_bench, scientific_suite
+
+  def f():
+    _spec()
+    return 42
+
+  for suite in (scientific_suite, bio_head_to_head):
+    syncs = []
+    cpu = suite._bench(f, repeats=2)
+    gpu = suite._bench_gpu(f, repeats=2, warmup=2, sync=lambda: syncs.append(True))
+    assert len(syncs) == 4
+    assert cpu["first_call_compilation"]["specializations"] == gpu["first_call_compilation"]["specializations"] == 1
+  for suite in (diverse_suite, isovar_bench):
+    row = suite._time_fn(f, repeats=2)
+    assert row["first_call_compilation"]["specializations"] == 1
+
+
+def test_array_comparison_counts_deferred_work_at_sync(monkeypatch):
+  from benchmarks import release_comparison
+
+  values = np.arange(3)
+  monkeypatch.setattr(release_comparison, "cases", lambda **kwargs: [("nn", (values,), values)])
+
+  def sync(out):
+    if out is not None:
+      with compilation.cuda_preparation(None):
+        compilation.record_cache_event("binary_hit")
+
+  def adapters(*args, **kwargs):
+    for name in ("parakeet-numpy", "numpy"):
+      yield name, lambda: values, sync, np.asarray
+
+  monkeypatch.setattr(release_comparison, "adapters", adapters)
+  row, baseline = release_comparison.run("cpu", repeats=2)["rows"]
+  assert row["first_call_compilation"]["cuda_binary_cache_hits"] == 1
+  assert len(row["samples_ms"]) == len(baseline["samples_ms"]) == 2
+  assert "first_call_compilation" not in baseline

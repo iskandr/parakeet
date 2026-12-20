@@ -30,6 +30,7 @@ import numpy as np
 
 import parakeet as par
 import parakeet.scipy as psp
+from benchmarks.harness import time_first_call
 
 # ---------------------------------------------------------------------------
 # 1. Black-Scholes option pricing (2,000,000 float64 options)
@@ -359,9 +360,7 @@ def kmeans_step_loop(points, centroids):
 
 
 def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
-  t0 = time.perf_counter()
-  first_out = fn()
-  first_call_s = time.perf_counter() - t0
+  first_out, first_call_s, compilation = time_first_call(fn)
   if check is not None:
     check(first_out)
   for _ in range(max(0, warmup - 1)):
@@ -374,6 +373,7 @@ def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
   arr = np.asarray(samples, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
+    "first_call_compilation": compilation,
     "first_call_s": round(float(first_call_s), 4),
     "median_ms": round(float(med), 4),
     "iqr_ms": round(float(q75 - q25), 4),
@@ -816,10 +816,7 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
   import statistics
 
-  t0 = time.perf_counter()
-  out = fn()
-  sync()
-  first_s = time.perf_counter() - t0
+  out, first_s, compilation = time_first_call(fn, lambda _: sync())
   if check is not None:
     check(out)
   for _ in range(max(0, warmup - 1)):
@@ -835,6 +832,7 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   med = statistics.median(samples_ms)
   q = statistics.quantiles(samples_ms, n=4) if len(samples_ms) >= 4 else [samples_ms[0], med, samples_ms[-1]]
   return {
+    "first_call_compilation": compilation,
     "first_call_s": round(first_s, 4),
     "median_ms": round(med, 4),
     "iqr_ms": round(q[2] - q[0], 4),
