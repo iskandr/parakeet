@@ -226,3 +226,33 @@ def test_coalesced_flash_mask_arbitrary_user_masks_parity():
           os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
         else:
           os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+
+
+def test_split_stores_require_stable_destinations_and_plain_writes():
+  from types import SimpleNamespace
+
+  from parakeet.backends.tiled_gpu import _match_piecewise_pure_store_epilogue, _split_k_output_mask
+  from parakeet.ndtypes import Bool, BufType, Float32, Int64
+  from parakeet.syntax import ir
+
+  acc = ir.Var("sum", Float32)
+  flag, branch = ir.Var("flag", Bool), ir.Var("branch", Bool)
+  index = ir.Var("index", Int64)
+  buffers = [ir.Var("output", BufType(Float32)) for _ in range(65)]
+  assert _split_k_output_mask(buffers, [buffers[i].uid for i in (0, 63)]) == 1 | (1 << 63)
+  assert _split_k_output_mask(buffers, [buffers[i].uid for i in (0, 64)]) == 0
+
+  fold = SimpleNamespace(result=acc)
+  left, right = (ir.Store(b, index, acc) for b in buffers[:2])
+  choose = ir.If(branch, [left], [right])
+  plan = SimpleNamespace(before=[], after=[ir.Assign(branch, flag), choose])
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is not None
+  # An alias can capture a partial sum even if its source is overwritten later.
+  dependent = ir.Assign(flag, ir.Prim("gt", (acc, ir.Const(0.0, Float32)), Bool))
+  plan.after = [dependent, ir.Assign(branch, flag), ir.Assign(flag, ir.Const(True, Bool)), choose]
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None
+  plan.after = [ir.Assign(index, ir.Cast(acc, Int64)), choose]
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None
+  plan.after = [choose]
+  left.atomic_fold = fold
+  assert _match_piecewise_pure_store_epilogue(plan, fold) is None

@@ -204,6 +204,38 @@ def _emit_fold_step(
   out.append(f"{pad}}}")
 
 
+def _split_store_defs(prefix: list[ir.Stmt], fold: ir.Fold):
+  """Only follow aliases that refer to the same value throughout the epilogue."""
+  defs = {}
+  seen = {fold.result.uid}
+  for stmt in prefix:
+    if not isinstance(stmt, ir.Assign):
+      return None
+    seen.update(x.uid for x in ir.walk_expr(stmt.value) if isinstance(x, ir.Var))
+    if stmt.var.uid in seen:
+      return None
+    seen.add(stmt.var.uid)
+    defs[stmt.var.uid] = stmt.value
+  return defs
+
+
+def _split_destination_independent(expr: ir.Expr, fold: ir.Fold, defs: dict) -> bool:
+  # Partial sums must all choose the same destination. Inspect aliases too.
+  pending = [expr]
+  seen = set()
+  while pending:
+    for x in ir.walk_expr(pending.pop()):
+      if isinstance(x, (ir.Load, ir.RtCall)):
+        return False
+      if isinstance(x, ir.Var):
+        if x.uid == fold.result.uid:
+          return False
+        if x.uid in defs and x.uid not in seen:
+          pending.append(defs[x.uid])
+          seen.add(x.uid)
+  return True
+
+
 def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[list[ir.Stmt], ir.Store] | None:
   """Return ``(index_assigns, store)`` when ``plan``'s epilogue is a pure
   linear ``out[idx] = fold.result`` store into a float32 buffer (eligible for
@@ -213,11 +245,11 @@ def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[
   if not stmts or not isinstance(stmts[-1], ir.Store):
     return None
   st = stmts[-1]
-  if st.atomic is not None or st.buf.type.elt != Float32:
+  if st.atomic is not None or st.atomic_fold is not None or st.buf.type.elt != Float32:
     return None
-  if any(not isinstance(s, ir.Assign) for s in stmts[:-1]):
+  defs = _split_store_defs(stmts[:-1], fold)
+  if defs is None:
     return None
-  defs = {s.var.uid: s.value for s in stmts[:-1] if isinstance(s, ir.Assign)}
   v: ir.Expr = st.value
   for _ in range(8):
     if isinstance(v, ir.Cast) and v.type == Float32:
@@ -228,8 +260,7 @@ def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[
       break
   if not (isinstance(v, ir.Var) and v.uid == fold.result.uid):
     return None
-  idx_uids = {x.uid for x in ir.walk_expr(st.index) if isinstance(x, ir.Var)}
-  if fold.result.uid in idx_uids:
+  if not _split_destination_independent(st.index, fold, defs):
     return None
   return stmts[:-1], st
 
@@ -244,26 +275,10 @@ def _match_piecewise_pure_store_epilogue(
   stmts = [s for s in epilogue_before + plan.after if not isinstance(s, ir.Comment)]
   if not stmts or not isinstance(stmts[-1], ir.If):
     return None
-  if any(not isinstance(s, ir.Assign) for s in stmts[:-1]):
+  defs = _split_store_defs(stmts[:-1], fold)
+  if defs is None:
     return None
-  defs = {s.var.uid: s.value for s in stmts[:-1] if isinstance(s, ir.Assign)}
   out_uids: list[int] = []
-
-  def _independent(expr: ir.Expr) -> bool:
-    # Partial sums must all choose the same destination. Inspect aliases too.
-    pending = [expr]
-    seen = set()
-    while pending:
-      for x in ir.walk_expr(pending.pop()):
-        if isinstance(x, (ir.Load, ir.RtCall)):
-          return False
-        if isinstance(x, ir.Var):
-          if x.uid == fold.result.uid:
-            return False
-          if x.uid in defs and x.uid not in seen:
-            pending.append(defs[x.uid])
-            seen.add(x.uid)
-    return True
 
   def _check_branch(block: list[ir.Stmt]) -> bool:
     clean = [s for s in block if not isinstance(s, ir.Comment)]
@@ -271,7 +286,7 @@ def _match_piecewise_pure_store_epilogue(
       return False
     s = clean[0]
     if isinstance(s, ir.Store):
-      if s.atomic is not None or s.buf.type.elt != Float32:
+      if s.atomic is not None or s.atomic_fold is not None or s.buf.type.elt != Float32:
         return False
       v: ir.Expr = s.value
       for _ in range(8):
@@ -283,13 +298,13 @@ def _match_piecewise_pure_store_epilogue(
           break
       if not (isinstance(v, ir.Var) and v.uid == fold.result.uid):
         return False
-      if not _independent(s.index):
+      if not _split_destination_independent(s.index, fold, defs):
         return False
       if s.buf.uid not in out_uids:
         out_uids.append(s.buf.uid)
       return True
     if isinstance(s, ir.If):
-      if not _independent(s.cond):
+      if not _split_destination_independent(s.cond, fold, defs):
         return False
       return _check_branch(s.then) and _check_branch(s.orelse)
     return False
