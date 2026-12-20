@@ -52,28 +52,48 @@ cost an extra 432 ms and each later call saved 17.21 ms, giving 26 warm calls.
 Apply the calculation separately whenever a new dtype, rank or other
 specialization requires a fresh compilation.
 
+## Profiling a nanoGPT step on CUDA
+
+Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/nanogpt_profile.py#L100)
+from a checkout with CUDA builds of JAX, PyTorch and CuPy. PyTorch records
+a separate step with CUPTI, which requires GPU profiling access.
+
+```sh
+python -m benchmarks.nanogpt_profile --out-dir /tmp/nano --precision fp32
+python -m benchmarks.nanogpt_profile --out-dir /tmp/nano --precision tf32
+```
+
+Use a fresh output directory for each repeat of the same precision.
+Each run compares JAX with Parakeet using default settings and with BLAS
+disabled. Each implementation starts in a new process with fresh caches
+and the same weights and batch. The comparison checks first-step gradients
+and Adam updates. Open the trace files in Perfetto to inspect the streams.
+The warm median excludes the traced step. Kernel durations on concurrent
+streams overlap, so use the busy time in `comparison.json` to measure their
+combined device time.
+
 ## CPU microbenchmarks
 
-The v1.54.0 CPU run uses float64 inputs. Native backends report the best of
+The v1.54.1 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.0/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 17.23 | 48.74 | 3.27 |
-| euclidean_norm | 11.88 | 4.60 | 0.69 |
-| arc_distance | 244.97 | 305.40 | 10.32 |
-| rosenbrock_derivative | 52.80 | 4.36 | 0.51 |
-| harris | 94.24 | 4.43 | 0.56 |
-| diffuse (20 steps) | 100.42 | 31.72 | 8.46 |
-| allpairs_distances | 336.63 | 13.18 | 0.78 |
-| convolution_3x3 | 74.58 | 21.27 | 1.02 |
-| julia set | 722.85 | 64.80 | 2.45 |
-| matmult 300x300 | 0.13 | 0.15 | 0.18 |
-| sum_loop | — | 2.21 | 0.37 |
-| growcut 64x64 | — | 3.13 | 0.24 |
+| tanh_rescale | 18.59 | 48.74 | 4.36 |
+| euclidean_norm | 13.60 | 4.82 | 0.91 |
+| arc_distance | 255.10 | 305.81 | 10.64 |
+| rosenbrock_derivative | 61.75 | 4.95 | 0.83 |
+| harris | 103.53 | 5.03 | 0.86 |
+| diffuse (20 steps) | 111.69 | 31.85 | 14.45 |
+| allpairs_distances | 345.60 | 13.57 | 0.91 |
+| convolution_3x3 | 95.74 | 21.38 | 1.23 |
+| julia set | 884.20 | 64.90 | 2.50 |
+| matmult 300x300 | 0.22 | 0.17 | 0.23 |
+| sum_loop | — | 2.46 | 0.59 |
+| growcut 64x64 | — | 3.14 | 0.30 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -83,17 +103,17 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.0/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 368.34 | 1,045.97 | 33.08 | 68.69 |
-| Julia set · 4096 x 4096 | — | 1,110.43 | 37.57 | 28.01 |
-| n-body forces · 16,384 bodies | — | 307.33 | 10.04 | 5.08 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,535.36 | 2,358.11 | 72.66 | 59.40 |
-| heat equation · 2048², 200 steps | 3,568.25 | 521.10 | 79.57 | 31.97 |
+| Black-Scholes · 20,000,000 options | 379.79 | 1,048.03 | 33.57 | 66.30 |
+| Julia set · 4096 x 4096 | — | 1,112.07 | 37.67 | 27.87 |
+| n-body forces · 16,384 bodies | — | 306.98 | 11.09 | 5.07 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,655.28 | 2,303.63 | 69.49 | 68.19 |
+| heat equation · 2048², 200 steps | 4,486.13 | 770.94 | 161.05 | 31.57 |
 
 <!-- end GPU showcase -->
 
@@ -111,9 +131,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 313.77 | 15.69 |
-| Tiled | 95.98 | 4.04 |
-| NumPy BLAS | — | 1.54 |
+| Untiled | 317.73 | 13.94 |
+| Tiled | 97.97 | 4.16 |
+| NumPy BLAS | — | 1.87 |
 
 <!-- end CPU tiling -->
 
