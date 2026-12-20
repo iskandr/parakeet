@@ -38,7 +38,7 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
 * For nested loops over variable-length rows, the CPU scheduler can
-  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/transforms/lowering.py#L213)
+  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/transforms/lowering.py#L213)
   when adjacent offsets describe each row. This lets a small batch of long
   rows use multiple cores. Actual row lengths and bounds checks still use
   the offsets for each row, including empty rows.
@@ -55,12 +55,12 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   thread count matches the requested worker count. For a different pool size,
   Parakeet can split the product into panels and run single-threaded BLAS
   calls on its own workers. This avoids nesting two sets of parallel workers.
-  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/backends/runtime_c.py#L1119).
+  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/runtime_c.py#L1122).
 * For a nearest-neighbor search with unmodified squared Euclidean distance,
   the CPU can compute differences directly for short vectors. For wide
   vectors it can switch to a tiled product when BLAS is available. A cached
   specialization that spans both regimes checks the feature width at runtime.
-  In the [direct CPU path](https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/transforms/monoid_tile.py#L8611),
+  In the [direct CPU path](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/transforms/monoid_tile.py#L8611),
   each block of 128 references serves up to 16 float32 queries or 8 float64
   queries. Both layouts fit within 8 KiB for scores. Wider inputs can limit
   the number of queries even with narrow scores. For example, packed 64-bit
@@ -119,7 +119,7 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under `config.cache_dir`.
-  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/backends/cuda.py#L1496)
+  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/cuda.py#L1496)
   so they can share a compilation. A kernel with its own declarations or
   launch attributes can compile separately while the remaining kernels stay
   in the group.

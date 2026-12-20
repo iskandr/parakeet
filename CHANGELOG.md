@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.53.43
+
+- The CPU scheduler distributes short maps with expensive arithmetic across more workers while retaining the thread limit ([#623](https://github.com/iskandr/parakeet/pull/623)).
+
 ## 1.53.42
 
 - The CPU backend can reuse compiled matrix multiplication support across specializations with GCC and Clang. Each module retains its own storage and thread controls ([#622](https://github.com/iskandr/parakeet/pull/622)).
