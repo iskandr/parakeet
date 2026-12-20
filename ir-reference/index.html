@@ -27,7 +27,7 @@
     
     
       
-        <title>IR reference - Parakeet v1.53.42</title>
+        <title>IR reference - Parakeet v1.53.43</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.53.42" class="md-header__button md-logo" aria-label="Parakeet v1.53.42" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.43" class="md-header__button md-logo" aria-label="Parakeet v1.53.43" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.53.42
+            Parakeet v1.53.43
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.53.42" class="md-nav__button md-logo" aria-label="Parakeet v1.53.42" data-md-component="logo">
+    <a href=".." title="Parakeet v1.53.43" class="md-nav__button md-logo" aria-label="Parakeet v1.53.43" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.53.42
+    Parakeet v1.53.43
   </label>
   
     <div class="md-nav__source">
@@ -8212,7 +8212,7 @@ they were handed to a longer-lived owner first.</p>
 
 </div><p>When an <a href="#parakeet.syntax.ir.Assign"><code>Assign</code></a> moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/transforms/simplify.py#L140">liveness analysis</a>
+elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/transforms/simplify.py#L140">liveness analysis</a>
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.</p>
 
@@ -9029,7 +9029,7 @@ the last buffer at scope exit.</p>
     </div>
 
 </div><p>When integer minima and maxima are nested, each operand appears once in
-the <a href="https://github.com/iskandr/parakeet/blob/v1.53.42/parakeet/backends/cfamily.py#L242">generated code</a>.
+the <a href="https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/cfamily.py#L242">generated code</a>.
 For example, the inner maximum in <code>min(max(i, 0), n)</code> is passed as one
 argument to the outer minimum. Source size grows linearly with the number
 of bounds in a chain.</p>
@@ -9184,6 +9184,11 @@ flattening multidimensional reductions. For example, reducing an <code>m × n</c
 slice contributes both dimensions to the cost of the enclosing
 <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a>. This helps the scheduler decide how
 many workers to use even when the output is small.</p>
+<p>A flat <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> with expensive arithmetic
+can carry a constant work estimate. The <a href="https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/runtime_c.py#L999">CPU scheduler</a>
+uses it to reduce the number of elements required per worker without
+exceeding the thread limit. Independent flat loops can share a parallel
+region when their weights agree.</p>
 
 
 <div class="doc doc-object doc-class">
