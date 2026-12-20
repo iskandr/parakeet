@@ -1127,7 +1127,7 @@ class CuPyDriver:
     if count < 1:
       raise BackendUnavailable("CuPy is installed but no CUDA device was found on this machine")
     self.cp = cupy
-    self._compiled_cache: dict[str, object] = {}
+    self._compiled_cache: dict[str, tuple[object, bool]] = {}
     self._loaded_modules: list[object] = []
     self._cache_lock = threading.Lock()
     self.profile = self._query_profile(cupy, count)
@@ -1354,13 +1354,24 @@ class CuPyDriver:
       prefer_interchange=False,
     )
 
+  def _cached_kernel(self, key: str, plan: KernelPlan | None = None):
+    """Restore the launch convention together with the function, including duplicates."""
+    entry = self._compiled_cache.get(key)
+    if entry is None:
+      return None
+    kernel, direct_ptx = entry
+    if plan is not None:
+      # Direct PTX uses an unsplit grid even when the CUDA source supports Split-K.
+      plan.extra["compiled_by_ptx"] = direct_ptx
+    return kernel
+
   def compile(self, plan: KernelPlan, *, allow_ptx: bool = True, source: str | None = None):
     mode = self._effective_compiler()
     canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
     am = 1 if plan.extra.get("approx_math") else 0
     cache_key = f"{mode}:{am}:{canon}"
     with self._cache_lock:
-      cached = self._compiled_cache.get(cache_key)
+      cached = self._cached_kernel(cache_key, plan if source is None else None)
     if cached is not None:
       record_cache_event("kernel_hit")
       return cached
@@ -1372,7 +1383,7 @@ class CuPyDriver:
           kernel = loaded[0]
           plan.extra["compiled_by_ptx"] = True
           with self._cache_lock:
-            self._compiled_cache[cache_key] = kernel
+            self._compiled_cache[cache_key] = (kernel, True)
             self.ptx_compiled_count += 1
           return kernel
     if mode == "nvcc":
@@ -1381,7 +1392,7 @@ class CuPyDriver:
         mod = self._load_binary_module(binary)
         kernel = mod.get_function("parakeet_kernel")
         with self._cache_lock:
-          self._compiled_cache[cache_key] = kernel
+          self._compiled_cache[cache_key] = (kernel, False)
           self.nvcc_compiled_count += 1
         return kernel
     binary = self._compile_nvrtc_binary(canon, approx_math=bool(plan.extra.get("approx_math")))
@@ -1392,7 +1403,7 @@ class CuPyDriver:
       kernel = self.cp.RawKernel(canon, "parakeet_kernel")
       kernel.compile()  # surface compilation problems here, not at first launch
     with self._cache_lock:
-      self._compiled_cache[cache_key] = kernel
+      self._compiled_cache[cache_key] = (kernel, False)
       self.nvrtc_compiled_count += 1
     return kernel
 
@@ -1419,7 +1430,7 @@ class CuPyDriver:
         am = 1 if p.extra.get("approx_math") else 0
         ckey = f"{mode}:{am}:{canon}"
         plan_keys.append((p, ckey))
-        cached = self._compiled_cache.get(ckey)
+        cached = self._cached_kernel(ckey, p)
         if cached is not None:
           record_cache_event("kernel_hit")
           p.compiled = cached
@@ -1434,7 +1445,7 @@ class CuPyDriver:
           vcanon = _canonicalize_cuda_kernel(v["source"])
           vkey = f"{mode}:{vcanon}"
           var_keys.append((v, vkey))
-          vcached = self._compiled_cache.get(vkey)
+          vcached = self._cached_kernel(vkey)
           if vcached is not None:
             record_cache_event("kernel_hit")
             v["compiled"] = vcached
@@ -1445,10 +1456,10 @@ class CuPyDriver:
     def _assign_all() -> None:
       for p, ckey in plan_keys:
         if p.compiled is None:
-          p.compiled = self._compiled_cache.get(ckey)
+          p.compiled = self._cached_kernel(ckey, p)
       for v, vkey in var_keys:
         if v.get("compiled") is None:
-          v["compiled"] = self._compiled_cache.get(vkey)
+          v["compiled"] = self._cached_kernel(vkey)
 
     if not todo:
       _assign_all()
@@ -1475,7 +1486,7 @@ class CuPyDriver:
         with self._cache_lock:
           for (p_ptx, _, ckey, _, _), fn in zip(ptx_todo, loaded):
             p_ptx.extra["compiled_by_ptx"] = True
-            self._compiled_cache[ckey] = fn
+            self._compiled_cache[ckey] = (fn, True)
           self.ptx_compiled_count += len(ptx_todo)
       else:
         c_todo.extend((p, canon, ckey) for p, canon, ckey, _, _ in ptx_todo)
@@ -1496,7 +1507,7 @@ class CuPyDriver:
         fn = self.cp.RawKernel(canon, "parakeet_kernel")
         fn.compile()
       with self._cache_lock:
-        self._compiled_cache[ckey] = fn
+        self._compiled_cache[ckey] = (fn, False)
         if used_kind == "nvcc":
           self.nvcc_compiled_count += 1
         else:
@@ -1576,7 +1587,7 @@ class CuPyDriver:
     with self._cache_lock:
       for used_kind, pairs in chunk_outs:
         for ckey, fn in pairs:
-          self._compiled_cache[ckey] = fn
+          self._compiled_cache[ckey] = (fn, False)
         if used_kind == "nvcc":
           self.nvcc_compiled_count += len(pairs)
         else:

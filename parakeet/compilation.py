@@ -29,6 +29,7 @@ def _elapsed(spans: list[tuple[float, float]]) -> float:
 
 class _Timings:
   def __init__(self):
+    self.active = True
     self.host: list[tuple[float, float]] = []
     self.cuda: list[tuple[float, float]] = []
     self.cache: Counter[str] = Counter()
@@ -66,6 +67,11 @@ def measure_compilation() -> Iterator[dict[str, float | int]]:
     _observers.reset(token)
     with _lock:
       result.update(stats.summary())
+      # A task created inside the scope can keep a copied context indefinitely.
+      stats.active = False
+      stats.host.clear()
+      stats.cuda.clear()
+      stats.cache.clear()
 
 
 def record_specialization(spec, start: float, stop: float) -> None:
@@ -75,7 +81,8 @@ def record_specialization(spec, start: float, stop: float) -> None:
   spec.compile_phases_ms.update(stats.summary())
   with _lock:
     for observer in _observers.get():
-      observer.host.append((start, stop))
+      if observer.active:
+        observer.host.append((start, stop))
 
 
 def cache_worker_initializer():
@@ -108,5 +115,6 @@ def cuda_preparation(spec):
         stats.cache.update(events)
         spec.compile_phases_ms.update(stats.summary())
       for observer in _observers.get():
-        observer.cuda.append(span)
-        observer.cache.update(events)
+        if observer.active:
+          observer.cuda.append(span)
+          observer.cache.update(events)

@@ -172,3 +172,25 @@ def test_array_comparison_counts_deferred_work_at_sync(monkeypatch):
   assert row["first_call_compilation"]["cuda_binary_cache_hits"] == 1
   assert len(row["samples_ms"]) == len(baseline["samples_ms"]) == 2
   assert "first_call_compilation" not in baseline
+
+
+def test_inherited_context_stops_recording_after_exit():
+  from contextvars import copy_context
+
+  with par.measure_compilation() as outer:
+    with par.measure_compilation() as inner:
+      inherited = copy_context()
+      observer = compilation._observers.get()[-1]
+      _spec()
+    inherited.run(_spec)
+
+    def prepare():
+      with compilation.cuda_preparation(None):
+        compilation.record_cache_event("kernel_hit")
+
+    inherited.run(prepare)
+    assert not observer.cache
+  assert outer["cuda_kernel_cache_hits"] == 1
+  assert inner["specializations"] == 1
+  assert outer["specializations"] == 2
+  assert not observer.host and not observer.cuda

@@ -106,6 +106,14 @@ def test_mixed_modules_partition_after_ptx_selection(monkeypatch, ptx_loaded):
   assert first.compiled == ("loaded" if ptx_loaded else (1, False))
   assert duplicate.compiled is first.compiled
   assert [p.compiled for p in plans[1:4]] == [(2, False), (3, False), (4, False)]
+  # Split-K is safe only for kernels compiled from CUDA source. Duplicates
+  # and later cache hits must use the same launch convention as the original.
+  later = _plan(first.source)
+  driver.compile_module([later])
+  single = _plan(first.source)
+  assert driver.compile(single) is first.compiled
+  for plan in (first, duplicate, later, single):
+    assert bool(plan.extra.get("compiled_by_ptx")) == ptx_loaded
   assert driver.ptx_compiled_count == int(ptx_loaded)
   assert driver.nvrtc_compiled_count == 4 - int(ptx_loaded)
 
