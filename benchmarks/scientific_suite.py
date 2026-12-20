@@ -462,6 +462,14 @@ def _build_torch_ema_fn(torch_mod, n: int, alpha: float, device: str):
 # ---------------------------------------------------------------------------
 
 
+def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
+  return time_callable(fn, repeats=repeats, warmup=warmup, check=check)
+
+
+def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> dict:
+  return time_callable(fn, repeats=repeats, warmup=warmup, sync=sync, check=check)
+
+
 def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, scale: str = "default") -> dict:
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   cuda = device == "cuda"
