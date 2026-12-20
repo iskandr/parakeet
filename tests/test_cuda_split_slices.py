@@ -76,3 +76,24 @@ def test_shuffle_needs_a_neutral_seed_and_reorderable_combiner():
   assert _shuffle_combiner(loop, ir.Assign(acc, ir.Const(2.0, Float64))) is None
   loop.body = [ir.Assign(acc, ir.Prim("sub", (acc, v), Float64))]
   assert _shuffle_combiner(loop, ir.Assign(acc, ir.Const(0.0, Float64))) is None
+
+
+def test_shuffle_cannot_discard_another_carried_field():
+  acc = ir.Var("acc", Float64)
+  carried = ir.Var("carried", Float64)
+  value = ir.Var("value", Float64)
+  seed = ir.Assign(acc, ir.Const(0.0, Float64))
+  loop = ir.ForRange(
+    ir.Var("i", Int64),
+    ir.Const(0, Int64),
+    ir.Const(33, Int64),
+    ir.Const(1, Int64),
+    [
+      ir.Assign(carried, ir.Prim("add", (carried, value), Float64)),
+      ir.Assign(acc, ir.Prim("add", (acc, carried), Float64)),
+    ],
+    ir.Scope("loop"),
+    True,
+    ("add", [carried, acc]),
+  )
+  assert _shuffle_combiner(loop, seed) is None

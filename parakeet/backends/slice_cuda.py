@@ -12,7 +12,11 @@ def _shuffle_combiner(loop, seed):
   if not loop.simd or not loop.reduction or not isinstance(seed, ir.Assign) or not isinstance(seed.value, ir.Const):
     return None
   acc = seed.var
-  if acc.type.bits not in (32, 64):
+  # Other carried fields require their own shuffles. Preserve the general
+  # schedule until we can prove and lower the whole state together.
+  carried = loop.reduction[1]
+  fields = tuple(carried) if isinstance(carried, (list, tuple)) else (carried,)
+  if fields != (acc,) or acc.type.bits not in (32, 64):
     return None
   stmts = [s for s in loop.body if not isinstance(s, (ir.Comment, ir.ReleaseScope))]
   if not stmts or not all(isinstance(s, ir.Assign) for s in stmts):
@@ -77,7 +81,7 @@ def emit_warp_slices(em, body, lines):
     escapes = local.intersection(used_vars(outside))
     stores = [st for st in s.body if isinstance(st, ir.Store)]
     if stores:
-      if escapes:
+      if escapes or s.reduction:
         return False
       if len(stores) != 1 or stores[0].buf.uid not in columns:
         return False
