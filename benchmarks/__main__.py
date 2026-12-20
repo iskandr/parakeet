@@ -19,7 +19,14 @@ import tempfile
 from pathlib import Path
 
 from benchmarks.harness import system_provenance, write_json
-from benchmarks.registry import BENCHMARKS, BENCHMARKS_BY_ID, SUITES
+from benchmarks.registry import (
+  BENCHMARKS,
+  BENCHMARKS_BY_ID,
+  SUITES,
+  classify_comparator_families,
+  not_applicable_for_workload,
+  required_comparators_for_workload,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -102,13 +109,14 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           key = (stage_name, str(row.get("task", "")), method)
           parakeet_matrix.setdefault(key, {})[device] = row
       elif "workloads" in stage_data:
-        for wkey, w in stage_data["workloads"].items():
+        for raw_wkey, w in stage_data["workloads"].items():
           if not isinstance(w, dict):
             continue
+          wkey = str(raw_wkey).removesuffix("_gpu")
           for arm_label, row in w.get("arms", {}).items():
             if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
               continue
-            key = (stage_name, str(wkey), str(arm_label))
+            key = (stage_name, wkey, str(arm_label))
             parakeet_matrix.setdefault(key, {})[device] = row
       elif "configs" in stage_data:
         for cname, arms in stage_data["configs"].items():
@@ -154,6 +162,128 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
   return {"arm_failures": arm_failures, "cross_backend_gaps": cross_backend_gaps}
 
 
+def _bundle_device_tier(device_label: str, bundle: dict) -> str:
+  mode = str(bundle.get("mode", "")).lower()
+  if mode in ("gpu", "cuda"):
+    return "gpu"
+  if mode == "cpu":
+    return "cpu"
+  low = device_label.lower()
+  return "gpu" if any(tok in low for tok in ("gpu", "cuda", "a100", "h100", "l4")) else "cpu"
+
+
+def _iter_stage_workloads(stage_name: str, stage_data: dict):
+  """Yield ``(workload_key, arm_labels)`` pairs for any benchmark stage schema."""
+  if not isinstance(stage_data, dict):
+    return
+  if "rows" in stage_data and isinstance(stage_data["rows"], list):
+    by_task: dict[str, list[str]] = {}
+    for row in stage_data["rows"]:
+      if isinstance(row, dict) and row.get("task") and row.get("method"):
+        by_task.setdefault(str(row["task"]), []).append(str(row["method"]))
+    yield from sorted(by_task.items())
+  elif "workloads" in stage_data and isinstance(stage_data["workloads"], dict):
+    for raw_wkey, w in sorted(stage_data["workloads"].items()):
+      if isinstance(w, dict) and isinstance(w.get("arms"), dict):
+        yield str(raw_wkey).removesuffix("_gpu"), [str(k) for k in w["arms"]]
+  elif "datasets" in stage_data and isinstance(stage_data["datasets"], dict):
+    for dkey, arms in sorted(stage_data["datasets"].items()):
+      if isinstance(arms, dict):
+        yield str(dkey), [str(k) for k in arms]
+  elif "configs" in stage_data and isinstance(stage_data["configs"], dict):
+    for ckey, arms in sorted(stage_data["configs"].items()):
+      if isinstance(arms, dict):
+        yield str(ckey), [str(k) for k in arms]
+
+
+def comparator_coverage_audit(bundles_by_device: dict[str, dict]) -> dict:
+  """Audit comparator family coverage against the registry contract for each device.
+
+  Returns a dict with:
+    - ``summary``: per-device counts of workloads, zero-comparator workloads,
+      compliant workloads, and per-family coverage totals.
+    - ``missing_comparators``: per-workload entries missing one or more required
+      comparator families from :mod:`benchmarks.registry`.
+  """
+  summary: dict[str, dict] = {}
+  missing_comparators: list[dict] = []
+
+  for device, bundle in bundles_by_device.items():
+    tier = _bundle_device_tier(device, bundle)
+    dev_total = 0
+    dev_compliant = 0
+    dev_zero = 0
+    family_counts: dict[str, int] = {}
+
+    for stage_name, stage_data in sorted(bundle.get("stages", {}).items()):
+      if stage_name in ("guide", "pairwise", "shape_reuse"):
+        continue
+      for wkey, arm_labels in _iter_stage_workloads(stage_name, stage_data):
+        dev_total += 1
+        present: set[str] = set()
+        for lbl in arm_labels:
+          present.update(classify_comparator_families(lbl))
+        if not present:
+          dev_zero += 1
+        for fam in present:
+          family_counts[fam] = family_counts.get(fam, 0) + 1
+        required = required_comparators_for_workload(stage_name, wkey, tier)
+        na_map = not_applicable_for_workload(stage_name, wkey, tier)
+        missing = [fam for fam in required if fam not in present and fam not in na_map]
+        if missing:
+          missing_comparators.append(
+            {
+              "device": device,
+              "tier": tier,
+              "stage": stage_name,
+              "workload": wkey,
+              "missing_families": missing,
+              "present_families": sorted(present),
+              "not_applicable": na_map,
+            }
+          )
+        else:
+          dev_compliant += 1
+
+    summary[device] = {
+      "tier": tier,
+      "total_workloads": dev_total,
+      "compliant_workloads": dev_compliant,
+      "zero_comparator_workloads": dev_zero,
+      "family_counts": dict(sorted(family_counts.items())),
+    }
+
+  return {"summary": summary, "missing_comparators": missing_comparators}
+
+
+def _print_audit(paths: list[Path]) -> int:
+  bundles: dict[str, dict] = {}
+  for p in paths:
+    data = json.loads(p.read_text(encoding="utf-8"))
+    tier = str(data.get("mode") or p.stem)
+    label = f"{tier} ({p.name})" if tier in bundles else tier
+    bundles[label] = data
+  parity = cross_backend_audit(bundles)
+  comp = comparator_coverage_audit(bundles)
+  print("Parakeet Benchmark Audit")
+  print("=" * 72)
+  print(f"Arm failures: {len(parity['arm_failures'])}")
+  print(f"Cross-backend Parakeet parity gaps: {len(parity['cross_backend_gaps'])}")
+  print("\nComparator coverage summary:")
+  for dev, stats in comp["summary"].items():
+    print(
+      f"  {dev}: {stats['compliant_workloads']}/{stats['total_workloads']} compliant, "
+      f"{stats['zero_comparator_workloads']} with 0 comparators | families={stats['family_counts']}"
+    )
+  print(f"\nMissing required comparator entries: {len(comp['missing_comparators'])}")
+  for item in comp["missing_comparators"]:
+    print(
+      f"  [{item['device']}] {item['stage']}.{item['workload']}: "
+      f"missing={item['missing_families']} (present={item['present_families']})"
+    )
+  return 0
+
+
 def _expand_requested(raw: str) -> list[str]:
   items = [s.strip() for s in raw.split(",") if s.strip()]
   if not items or "all" in items:
@@ -175,21 +305,33 @@ def _expand_requested(raw: str) -> list[str]:
 
 def _print_listing() -> None:
   print("Parakeet Benchmark Registry")
-  print("=" * 72)
-  print(f"{'ID':<16} {'Suite':<15} {'GPU':<5} {'CPU':<5} Title")
-  print("-" * 72)
+  print("=" * 96)
+  print(f"{'ID':<16} {'Suite':<15} {'Category':<18} {'GPU':<5} {'CPU':<5} Title")
+  print("-" * 96)
   for b in BENCHMARKS:
     gpu = "yes" if b.supports_gpu else "no"
     cpu = "yes" if b.supports_cpu else "no"
-    print(f"{b.id:<16} {b.suite:<15} {gpu:<5} {cpu:<5} {b.title}")
+    print(f"{b.id:<16} {b.suite:<15} {b.category:<18} {gpu:<5} {cpu:<5} {b.title}")
     if b.cpu_only_reason:
-      print(f"{'':<16} {'':<15}       (CPU-only: {b.cpu_only_reason})")
+      print(f"{'':<16} {'':<15} {'':<18}       (CPU-only: {b.cpu_only_reason})")
+    if b.required_gpu_comparators or b.required_cpu_comparators:
+      req_g = ", ".join(b.required_gpu_comparators) or "—"
+      req_c = ", ".join(b.required_cpu_comparators) or "—"
+      print(f"{'':<16} {'':<15} {'':<18}       GPU req: [{req_g}] | CPU req: [{req_c}]")
   print("\nSuites:", ", ".join(SUITES))
 
 
 def main(argv: list[str] | None = None) -> int:
   ap = argparse.ArgumentParser(description="Unified Parakeet benchmark suite runner")
   ap.add_argument("--list", action="store_true", help="List all registered benchmarks and exit")
+  ap.add_argument(
+    "--audit-bundles",
+    nargs="+",
+    type=Path,
+    default=None,
+    metavar="BUNDLE_JSON",
+    help="Audit one or more benchmark JSON bundles for parity and comparator coverage and exit",
+  )
   ap.add_argument(
     "--benchmarks",
     default=os.environ.get("PARAKEET_BENCHMARKS", "array,diverse,nanogpt"),
@@ -213,6 +355,9 @@ def main(argv: list[str] | None = None) -> int:
   if args.list:
     _print_listing()
     return 0
+
+  if args.audit_bundles:
+    return _print_audit(args.audit_bundles)
 
   selected = _expand_requested(args.benchmarks)
   if args.training_baseline:

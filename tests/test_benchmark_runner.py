@@ -221,3 +221,107 @@ def test_pairwise_fold_allocations_resolves_for_range_strip():
   large = allocations(_DummyFn(), (np.empty((20000, 128), dtype=np.float32),))
   assert len(large) == 1
   assert large[0]["bytes"] == 10190 * 128 * 4
+
+
+def test_cross_backend_audit_strips_gpu_workload_suffix():
+  gpu = {
+    "mode": "gpu",
+    "stages": {
+      "diverse": {
+        "workloads": {
+          "bilateral_suite_gpu": {
+            "arms": {"Parakeet (par.parfor)": {"samples_ms": [1.0]}},
+          }
+        }
+      }
+    },
+  }
+  cpu = {
+    "mode": "cpu",
+    "stages": {
+      "diverse": {
+        "workloads": {
+          "bilateral_suite": {
+            "arms": {"Parakeet (par.parfor)": {"samples_ms": [5.0]}},
+          }
+        }
+      }
+    },
+  }
+  report = runner.cross_backend_audit({"A100": gpu, "32-core CPU": cpu})
+  assert report["arm_failures"] == []
+  assert report["cross_backend_gaps"] == []
+
+
+def test_comparator_coverage_audit_detects_missing_and_compliant():
+  gpu = {
+    "mode": "gpu",
+    "stages": {
+      "scientific": {
+        "workloads": {
+          "black_scholes_2m": {
+            "arms": {
+              "Parakeet (NumPy)": {"samples_ms": [0.2]},
+              "PyTorch (torch.compile)": {"samples_ms": [0.3]},
+              "JAX (jit)": {"samples_ms": [0.3]},
+            }
+          },
+          "mandelbrot_1024": {
+            "arms": {
+              "Parakeet (par.allpairs)": {"samples_ms": [0.2]},
+              "JAX (jit)": {"samples_ms": [0.5]},
+            }
+          },
+        }
+      }
+    },
+  }
+  cpu = {
+    "mode": "cpu",
+    "stages": {
+      "pandas": {
+        "workloads": {
+          "groupby_500k": {
+            "arms": {
+              "Parakeet (parakeet.pandas)": {"samples_ms": [2.0]},
+              "pandas (eager)": {"samples_ms": [10.0]},
+              "Polars": {"samples_ms": [1.8]},
+              "DuckDB": {"samples_ms": [2.2]},
+            }
+          }
+        }
+      }
+    },
+  }
+  audit = runner.comparator_coverage_audit({"A100": gpu, "32-core CPU": cpu})
+  assert audit["summary"]["A100"]["total_workloads"] == 2
+  assert audit["summary"]["A100"]["compliant_workloads"] == 1
+  assert audit["summary"]["32-core CPU"]["compliant_workloads"] == 1
+  assert len(audit["missing_comparators"]) == 1
+  miss = audit["missing_comparators"][0]
+  assert miss["stage"] == "scientific" and miss["workload"] == "mandelbrot_1024"
+  assert miss["missing_families"] == ["pytorch", "torch_compile"]
+
+
+def test_time_callable_adaptive_min_window_and_scale_config():
+  from benchmarks.harness import make_scale_config, system_provenance, time_callable
+
+  calls = 0
+
+  def fast():
+    nonlocal calls
+    calls += 1
+    return 1
+
+  stats = time_callable(fast, repeats=3, warmup=1, min_window_s=0.005, max_repeats=25)
+  assert len(stats["samples_ms"]) >= 3
+  assert len(stats["samples_ms"]) <= 25
+  assert calls >= len(stats["samples_ms"]) + 1
+
+  cfg = make_scale_config("suite", {"default": {"n": 100}, "suite": {"n": 1000}})
+  assert cfg == {"n": 1000}
+  with pytest.raises(ValueError, match="Unknown benchmark scale"):
+    make_scale_config("bogus", {"default": {"n": 100}})
+
+  prov = system_provenance("cpu")
+  assert "cpu_model" in prov and prov["cpu_model"]

@@ -3086,7 +3086,12 @@ def _classify_arm_color(name: str) -> tuple[str, bool]:
     return PAR_MAIN, True
   if "jax" in low:
     return BASE_PURPLE, False
-  if any(k in low for k in ("eager", "numpy", "cupy", "scipy")):
+  if any(
+    k in low
+    for k in ("triton", "rawkernel", "raw kernel", "numba-cuda", "numba cuda", "polars", "duckdb", "cudf", "catboost")
+  ):
+    return BASE_BLUE, False
+  if any(k in low for k in ("eager", "numpy", "cupy", "scipy", "xarray")):
     return BASE_SLATE, False
   return BASE_BLUE, False
 
@@ -3109,7 +3114,9 @@ def _clean_suite_method_label(method: str) -> str:
     "pk-loop": "Parakeet (for loop)",
     "torch-compile-cdist": "torch.compile (cdist)",
     "torch-compile-broadcast": "torch.compile (broadcast)",
+    "torch-compile-blocked": "torch.compile (blocked GEMM)",
     "torch-compile": "torch.compile",
+    "torch-blocked-gemm": "PyTorch (blocked GEMM)",
     "torch-cdist": "PyTorch (cdist)",
     "torch-sdpa": "PyTorch SDPA",
     "torch-compile-sdpa": "torch.compile (SDPA)",
@@ -3132,6 +3139,12 @@ def _clean_suite_method_label(method: str) -> str:
     "scipy-cdist": "SciPy (cdist)",
     "scipy-tree": "SciPy (cKDTree)",
     "sklearn-brute": "scikit-learn (brute)",
+    "polars": "Polars",
+    "polars-gpu": "Polars (GPU)",
+    "duckdb": "DuckDB",
+    "cudf": "cuDF",
+    "triton": "Triton",
+    "catboost": "CatBoost",
   }
   return table.get(method, method)
 
