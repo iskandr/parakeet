@@ -28,6 +28,34 @@ For conceptual guides and runnable examples, see [Operators](operators.md),
 
 ::: parakeet.typed_repr
 
+::: parakeet.measure_compilation
+
+Use this [context manager](https://github.com/iskandr/parakeet/blob/master/parakeet/compilation.py)
+to measure how much compilation a call triggers. For a compiled function
+`f`, the first block can include specialization and device preparation.
+Calling it again with the same input types usually reuses both.
+
+```python
+import numpy as np
+import parakeet as par
+
+@par.jit
+def square(x):
+    return x * x
+
+x = np.arange(1024, dtype=np.float32)
+with par.measure_compilation() as cold:
+    square(x)
+with par.measure_compilation() as warm:
+    square(x)
+
+print(cold["combined_compile_ms"], warm["combined_compile_ms"])
+```
+
+Read each result after its block exits. Overlapping compilation intervals
+count once, including when a block creates several specializations.
+See [first-call timing](performance.md#first-call-and-reuse) for field definitions.
+
 ::: parakeet.Specialization
     options:
       members: [operators, ir, algebra, algebraic_signature, footprint, source, kernels, signature]
@@ -37,15 +65,17 @@ For a function `f` compiled with [`@par.jit`](#parakeet.jit), inspect
 elaboration, optimization, lowering and backend construction. The
 `total_compile_ms` field measures specialization through the backend build.
 CUDA can compile device code later, during the [first call](performance.md#first-call-and-reuse).
+The same dictionary accumulates that additional time in `deferred_cuda_ms`.
+Use `combined_compile_ms` for the total across the lifetime of that specialization.
+For a single call or a group of calls, use
+[`par.measure_compilation`](#parakeet.measure_compilation).
 
 Two functions with different specializations can still share some build
 work. With GCC or Clang, the CPU backend can [reuse compiled allocator code](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/toolchain.py#L253)
 while keeping each module's buffers, locks and counters separate.
 The CPU backend can also [reuse matrix multiplication support](https://github.com/iskandr/parakeet/blob/v1.53.43/parakeet/backends/toolchain.py#L351)
 across specializations that use the same compiler, flags and runtime code.
-Each call still reads its own thread settings.
- To measure
-a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
+Each call still reads its own thread settings. To measure a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
 importing Parakeet.
 
 If a loop indexes several arrays formed by earlier expressions, the

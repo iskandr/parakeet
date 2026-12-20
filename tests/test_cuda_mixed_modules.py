@@ -120,3 +120,30 @@ def test_only_standalone_entries_bind_variants_and_duplicates():
   assert parent.compiled is duplicate.compiled
   assert parent.compiled == (1, False)
   assert variant["compiled"] == (2, False)
+
+
+def test_parallel_cache_hits_belong_to_one_module_preparation(monkeypatch, tmp_path):
+  from parakeet import compilation
+
+  monkeypatch.setattr(cuda.os, "cpu_count", lambda: 2)
+  cache = cuda._CudaBinaryCache("test", "compiler", tmp_path)
+  driver, _ = _driver()
+  compile_binary = driver._compile_nvrtc_binary
+
+  def lookup(source, **kwargs):
+    key = cache.key_for(source)
+    if cache.get(key) is None:
+      cache.put(key, b"binary")
+    return compile_binary(source, **kwargs)
+
+  driver._compile_nvrtc_binary = lookup
+  for kind in ("miss", "disk", "memory"):
+    plans = [_plan(_source(i)) for i in range(8)]
+    if kind == "disk":
+      driver._compiled_cache.clear()
+    with compilation.measure_compilation() as stats, compilation.cuda_preparation(None):
+      driver.compile_module(plans)
+    assert stats["cuda_preparations"] == 1
+    assert stats["cuda_kernel_cache_hits"] == (8 if kind == "memory" else 0)
+    assert stats["cuda_binary_cache_hits"] == (2 if kind == "disk" else 0)
+    assert stats["cuda_binary_cache_misses"] == (2 if kind == "miss" else 0)

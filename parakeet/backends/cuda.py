@@ -23,6 +23,7 @@ import time
 
 import numpy as np
 
+from ..compilation import cache_worker_initializer, cuda_preparation, record_cache_event
 from ..config import config
 from ..errors import BackendUnavailable, InternalError
 from ..ndtypes import BufType, ScalarType
@@ -1077,10 +1078,12 @@ class _CudaBinaryCache:
       data = path.read_bytes()
       if data:
         self.hits += 1
+        record_cache_event("binary_hit")
         return data
     except OSError:
       pass
     self.misses += 1
+    record_cache_event("binary_miss")
     return None
 
   def put(self, key: str, data: bytes) -> None:
@@ -1143,11 +1146,15 @@ class CuPyDriver:
     self.last_nvcc_error: str | None = None
     self._splitk_reduce_pair: tuple[object, int] | None = None
 
-  def get_splitk_reduce_fn(self) -> tuple[object | None, int]:
+  def get_splitk_reduce_fn(self, spec=None) -> tuple[object | None, int]:
     """Compile (once) and return the shared lock-free Split-K reduction kernel."""
     pair = self._splitk_reduce_pair
     if pair is not None:
       return pair
+    with cuda_preparation(spec):
+      return self._compile_splitk_reduce_fn()
+
+  def _compile_splitk_reduce_fn(self):
     binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA)
     if binary is not None:
       mod = self._load_binary_module(binary)
@@ -1161,8 +1168,8 @@ class CuPyDriver:
         self._splitk_reduce_pair = pair
       return self._splitk_reduce_pair
 
-  def splitk_reduce(self, dst_dev, ws_dev, numel: int, sk: int) -> None:
-    fn, _ = self.get_splitk_reduce_fn()
+  def splitk_reduce(self, dst_dev, ws_dev, numel: int, sk: int, spec=None) -> None:
+    fn, _ = self.get_splitk_reduce_fn(spec)
     grid = (numel + 255) // 256
     fn((grid,), (256,), (dst_dev, ws_dev, np.int64(numel), np.int64(sk)))
 
@@ -1355,6 +1362,7 @@ class CuPyDriver:
     with self._cache_lock:
       cached = self._compiled_cache.get(cache_key)
     if cached is not None:
+      record_cache_event("kernel_hit")
       return cached
     if mode == "ptx" and allow_ptx and source is None:
       ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=self._ptx_arch)
@@ -1413,6 +1421,7 @@ class CuPyDriver:
         plan_keys.append((p, ckey))
         cached = self._compiled_cache.get(ckey)
         if cached is not None:
+          record_cache_event("kernel_hit")
           p.compiled = cached
         elif ckey not in seen_keys:
           seen_keys.add(ckey)
@@ -1427,6 +1436,7 @@ class CuPyDriver:
           var_keys.append((v, vkey))
           vcached = self._compiled_cache.get(vkey)
           if vcached is not None:
+            record_cache_event("kernel_hit")
             v["compiled"] = vcached
           elif vkey not in seen_keys:
             seen_keys.add(vkey)
@@ -1558,7 +1568,9 @@ class CuPyDriver:
         with self.cp.cuda.Device(dev_id):
           return _build_chunk(*spec)
 
-      with ThreadPoolExecutor(max_workers=min(len(chunk_specs), max_workers)) as pool:
+      with ThreadPoolExecutor(
+        max_workers=min(len(chunk_specs), max_workers), initializer=cache_worker_initializer()
+      ) as pool:
         chunk_outs = list(pool.map(_worker, chunk_specs))
 
     with self._cache_lock:
@@ -1762,7 +1774,7 @@ class SimulatorDriver:
     lib.parakeet_sim_launch.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     return lib
 
-  def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int) -> None:
+  def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int, spec=None) -> None:
     ws_f = ws_dev.view(np.float32)[: sk * numel].reshape(sk, numel)
     dst_f = dst_dev.view(np.float32)[:numel]
     acc = ws_f[0].copy()
@@ -2255,7 +2267,8 @@ class CudaDevice(DeviceBase):
         # The native dispatcher needs compiled descriptors on the first call too
         # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
-        self.driver.compile_module(plans)
+        with cuda_preparation(spec):
+          self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
     if len(self._state.stack) == 1 and (self._native is not None or self.simulated):
       call_key = self._call_key(spec, arrays, pinned, ctrl_scalars)
@@ -2298,7 +2311,7 @@ class CudaDevice(DeviceBase):
         graph_enabled = (
           1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
         )
-        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
+        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn(spec)
         lib.parakeet_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         if budget_mode:
           lib.parakeet_cu_set_exact_alloc(1)
@@ -2503,11 +2516,13 @@ class CudaDevice(DeviceBase):
   def run(self, plan: KernelPlan, ctx_addr: int, total: int, nchunks: int) -> None:
     drv = self.driver
     if plan.compiled is None:
-      if hasattr(drv, "compile_module") and self._state.stack:
-        mod_plans = [k.device for k in self._state.stack[-1].spec.module.kernels if k.device is not None]
-        drv.compile_module(mod_plans)
-      if plan.compiled is None:
-        plan.compiled = drv.compile(plan)
+      spec = self._state.stack[-1].spec if self._state.stack else None
+      with cuda_preparation(spec):
+        if hasattr(drv, "compile_module") and spec is not None:
+          mod_plans = [k.device for k in spec.module.kernels if k.device is not None]
+          drv.compile_module(mod_plans)
+        if plan.compiled is None:
+          plan.compiled = drv.compile(plan)
     fast = plan.extra.get("_fast")
     if fast is None:
       fast = plan.extra["_fast"] = _build_fast_meta(plan)
@@ -2654,7 +2669,8 @@ class CudaDevice(DeviceBase):
         if best_v.get("source") == plan.source:
           best_v["compiled"] = plan.compiled
         else:
-          best_v["compiled"] = drv.compile(plan, source=best_v["source"])
+          with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
+            best_v["compiled"] = drv.compile(plan, source=best_v["source"])
       launch_kernel = best_v["compiled"]
       launch_threads = int(best_v["threads"])
       launch_smem = int(best_v.get("dynamic_smem_bytes", 0))
@@ -2759,7 +2775,8 @@ class CudaDevice(DeviceBase):
 
     drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
     if lf_orig_out is not None and lf_ws is not None:
-      drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val)
+      spec = self._state.stack[-1].spec if self._state.stack else None
+      drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val, spec)
       self.splitk_lockfree_launches += 1
 
 

@@ -23,6 +23,27 @@ The first call includes compilation, any deferred CUDA work and execution.
 Adding [specialization time](api.md#parakeet.Specialization) again would
 count some of that time twice.
 
+[`par.measure_compilation`](api.md#parakeet.measure_compilation) records
+the following fields for the calls in a block. The benchmark harness stores
+the first call's measurements under `first_call_compilation`.
+
+| Field | What it measures |
+|---|---|
+| `total_compile_ms` | Time from the start of specialization through the backend build. |
+| `deferred_cuda_ms` | Additional time preparing CUDA kernels, including cache lookup, compilation and loading. |
+| `combined_compile_ms` | Wall time covered by either phase, counting overlapping work once. |
+| `specializations` | Number of new specializations built. |
+| `cuda_preparations` | Number of calls to prepare device code. A single call can prepare many kernels in parallel. |
+| `cuda_kernel_cache_hits` | Lookups that reuse an already loaded CUDA function. |
+| `cuda_binary_cache_hits` and `cuda_binary_cache_misses` | Successful and unsuccessful lookups in Parakeet’s on-disk CUDA binary cache. |
+
+For example, 250 ms of specialization followed by 100 ms of CUDA preparation
+accounts for 350 ms of a 400 ms first call. The remaining 50 ms includes
+execution and other overhead. A disk cache hit can still require loading
+the binary. A prepared kernel can run again without a cache lookup.
+Measurements cover the current context and the time spent waiting for its
+compiler workers. Independent calls on unrelated threads are excluded.
+
 In the [v1.53.36 comparison](https://github.com/iskandr/parakeet/pull/603),
 A100 index alignment took 375.5 ms longer on its first call than in v1.53.35.
 Each later call saved 16.70 ms, so the extra latency paid back after
