@@ -12602,7 +12602,7 @@ for the toolkit paths and numerical checks.</p>
 </table>
 <h3 id="backend-failure-cross-backend-parity-audit">Backend failure &amp; cross-backend parity audit<a class="headerlink" href="#backend-failure-cross-backend-parity-audit" title="Permanent link">&para;</a></h3>
 <p>Parakeet and comparator arm failures (excluding expected baseline OOMs): <strong>0</strong>.</p>
-<p>Cross-backend Parakeet coverage gaps (<strong>121</strong> arm(s) succeeded on one backend and failed or did not run on another):</p>
+<p>Cross-backend Parakeet coverage gaps (<strong>97</strong> arm(s) succeeded on one backend and failed or did not run on another):</p>
 <table>
 <thead>
 <tr>
@@ -12969,138 +12969,10 @@ for the toolkit paths and numerical checks.</p>
 </tr>
 <tr>
 <td><code>diverse</code></td>
-<td><code>bilateral_suite</code></td>
-<td>Parakeet (2D comprehension)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>bilateral_suite</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>bilateral_suite_gpu</code></td>
-<td>Parakeet (2D comprehension)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>bilateral_suite_gpu</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
 <td><code>dtw_1000x128</code></td>
 <td>Parakeet (loop, 1T)</td>
 <td>32-core CPU</td>
 <td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>dtw_1000x128</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>dtw_1000x128_gpu</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite</code></td>
-<td>Parakeet (closed-form grad)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite</code></td>
-<td>Parakeet (fused 1-pass parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite</code></td>
-<td>Parakeet (par.value_and_grad)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite_gpu</code></td>
-<td>Parakeet (closed-form grad)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite_gpu</code></td>
-<td>Parakeet (fused 1-pass parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>logreg_suite_gpu</code></td>
-<td>Parakeet (par.value_and_grad)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>lorenz_suite</code></td>
-<td>Parakeet (NumPy vectorized)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>lorenz_suite</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>lorenz_suite_gpu</code></td>
-<td>Parakeet (NumPy vectorized)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>lorenz_suite_gpu</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
 <td>not run / missing on this backend</td>
 </tr>
 <tr>
@@ -13117,70 +12989,6 @@ for the toolkit paths and numerical checks.</p>
 <td>Parakeet (loop, 1T)</td>
 <td>32-core CPU</td>
 <td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>pagerank_100k</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>pagerank_100k_gpu</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>sinkhorn_suite</code></td>
-<td>Parakeet (NumPy precomputed C)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>sinkhorn_suite</code></td>
-<td>Parakeet (online parfor, O(N) mem)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>sinkhorn_suite_gpu</code></td>
-<td>Parakeet (NumPy precomputed C)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>sinkhorn_suite_gpu</code></td>
-<td>Parakeet (online parfor, O(N) mem)</td>
-<td>A100</td>
-<td>32-core CPU</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>viterbi_2000x128</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>32-core CPU</td>
-<td>A100</td>
-<td>not run / missing on this backend</td>
-</tr>
-<tr>
-<td><code>diverse</code></td>
-<td><code>viterbi_2000x128_gpu</code></td>
-<td>Parakeet (par.parfor)</td>
-<td>A100</td>
-<td>32-core CPU</td>
 <td>not run / missing on this backend</td>
 </tr>
 <tr>
