@@ -149,6 +149,33 @@ def status(row, *, other_ran: bool = False, is_parakeet: bool = False):
   return f"Failed ({first_line[:110]})"
 
 
+def compilation_table(workload):
+  """Show the parts of first-call latency only for measurements that recorded them."""
+  rows = []
+  for device in DEVICES:
+    for label, arm in workload.arms[device].items():
+      timing = arm.get("first_call_compilation")
+      if not timing or not label.lower().startswith("parakeet"):
+        continue
+      values = [label.replace("|", " / "), device]
+      values.extend(f"{timing[k]:,.3f}" for k in ("total_compile_ms", "deferred_cuda_ms", "combined_compile_ms"))
+      values.extend(str(timing[k]) for k in ("cuda_kernel_cache_hits", "cuda_binary_cache_hits"))
+      rows.append("    | " + " | ".join(values) + " |")
+  if not rows:
+    return []
+  return [
+    "",
+    '??? note "Compilation during the first call"',
+    "",
+    "    These times are included in the first call. Overlapping work counts once.",
+    "    Kernel hits reuse loaded CUDA functions. Binary hits reuse files from the CUDA disk cache.",
+    "",
+    "    | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |",
+    "    |---|---|---:|---:|---:|---:|---:|",
+    *rows,
+  ]
+
+
 def first_call(row):
   val = row.get("first_call_s", row.get("compile_s"))
   return "—" if val is None else f"{val:,.3f}"
@@ -275,6 +302,7 @@ def render(group, key, w, assets, release, *, check=False):
         size = sum(item["bytes"] for item in scratch if item["shared_score_tile"] == shared)
         values.append(f"{size / 1024:,.1f}")
     lines.append("| " + " | ".join([label.replace("|", " / "), *values]) + " |")
+  lines.extend(compilation_table(w))
   return "\n".join(lines)
 
 

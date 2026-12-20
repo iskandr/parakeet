@@ -58,6 +58,7 @@ from .api import (
 )
 from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerprint, from_graph, from_molecules
+from .compilation import measure_compilation
 from .config import config, options
 from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
@@ -337,7 +338,7 @@ __all__ = [
     "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
     "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "hessian", "hvp", "ifilter_reduce",
     "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
-    "linear_transpose", "linearize", "map", "morton_order", "nn", "numpy", "optim",
+    "linear_transpose", "linearize", "map", "measure_compilation", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
     "pmap2_trim", "popcount", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
     "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",

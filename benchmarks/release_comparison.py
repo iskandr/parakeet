@@ -830,10 +830,15 @@ def run(
         try:
           if provider != "jax":
             sync(None)
-          start = time.perf_counter()
-          out = call()
-          sync(out)
-          item["first_call_s"] = time.perf_counter() - start
+          if name.startswith("parakeet-"):
+            from benchmarks.harness import time_first_call
+
+            out, item["first_call_s"], item["first_call_compilation"] = time_first_call(call, sync)
+          else:
+            start = time.perf_counter()
+            out = call()
+            sync(out)
+            item["first_call_s"] = time.perf_counter() - start
           actual = np.asarray(to_host(out))
           if isinstance(ref, tuple):
             sample_idx, ref_vals = ref

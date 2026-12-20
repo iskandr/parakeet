@@ -35,6 +35,19 @@ def median_iqr(samples_ms: list[float]) -> tuple[float, float]:
   return med, iqr
 
 
+def time_first_call(fn: Callable[[], Any], sync: Callable[[Any], None] | None = None):
+  """Time a synchronized call and report only compilation triggered by this call."""
+  from parakeet import measure_compilation
+
+  with measure_compilation() as compilation:
+    t0 = time.perf_counter()
+    out = fn()
+    if sync is not None:
+      sync(out)
+    first_call_s = time.perf_counter() - t0
+  return out, first_call_s, compilation
+
+
 def time_callable(
   fn: Callable[[], Any],
   *,
@@ -44,11 +57,7 @@ def time_callable(
   check: Callable[[Any], None] | None = None,
 ) -> dict[str, Any]:
   """Measure first-call (compile + run) time, verify accuracy, and record warmed replicates."""
-  t0 = time.perf_counter()
-  out = fn()
-  if sync is not None:
-    sync()
-  first_call_s = time.perf_counter() - t0
+  out, first_call_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
   if check is not None:
     check(out)
   for _ in range(max(0, warmup - 1)):
@@ -65,6 +74,7 @@ def time_callable(
   med, iqr = median_iqr(samples_ms)
   return {
     "first_call_s": round(first_call_s, 4),
+    "first_call_compilation": compilation,
     "median_ms": round(med, 4),
     "iqr_ms": round(iqr, 4),
     "samples_ms": samples_ms,

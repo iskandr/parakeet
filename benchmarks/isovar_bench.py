@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 
 import parakeet as par
+from benchmarks.harness import time_first_call
 from examples.isovar_assembly import (
   CLASS_ALT,
   CODON_LUT,
@@ -34,9 +35,7 @@ from examples.isovar_assembly import (
 
 
 def _time_fn(fn, repeats: int) -> dict:
-  t0 = time.perf_counter()
-  out = fn()
-  first_s = time.perf_counter() - t0
+  out, first_s, compilation = time_first_call(fn)
   if first_s <= 15.0:
     fn()
   eff_rep = min(repeats, 3) if first_s > 5.0 else repeats
@@ -50,6 +49,7 @@ def _time_fn(fn, repeats: int) -> dict:
   q1 = samples[len(samples) // 4]
   q3 = samples[(3 * len(samples)) // 4]
   return {
+    "first_call_compilation": compilation,
     "first_call_s": round(first_s, 4),
     "median_ms": round(med, 4),
     "iqr_ms": round(q3 - q1, 4),

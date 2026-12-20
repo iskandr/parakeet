@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.54.0
+
+- Measure specialization and deferred CUDA preparation with [`par.measure_compilation`](https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation). The release report separates both costs and shows cache reuse. Cached PTX kernels now retain the correct launch settings ([#631](https://github.com/iskandr/parakeet/pull/631)).
+
 ## 1.53.43
 
 - The CPU scheduler distributes short maps with expensive arithmetic across more workers while retaining the thread limit ([#623](https://github.com/iskandr/parakeet/pull/623)).

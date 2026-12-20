@@ -25,6 +25,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks import bio_inputs as inputs
+from benchmarks.harness import time_first_call
 from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
@@ -120,9 +121,7 @@ def _assert_eq(a, b) -> None:
 
 
 def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
-  t0 = time.perf_counter()
-  first_out = fn()
-  first_call_s = time.perf_counter() - t0
+  first_out, first_call_s, compilation = time_first_call(fn)
   if check is not None:
     check(first_out)
   for _ in range(max(0, warmup - 1)):
@@ -135,6 +134,7 @@ def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
   arr = np.asarray(samples, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
+    "first_call_compilation": compilation,
     "first_call_s": round(float(first_call_s), 4),
     "median_ms": round(float(med), 4),
     "iqr_ms": round(float(q75 - q25), 4),
@@ -1425,10 +1425,7 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
 
 def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> dict:
   """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
-  t0 = time.perf_counter()
-  out = fn()
-  sync()
-  first_s = time.perf_counter() - t0
+  out, first_s, compilation = time_first_call(fn, lambda _: sync())
   if check is not None:
     check(out)
   for _ in range(max(0, warmup - 1)):
@@ -1444,6 +1441,7 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   med = float(np.median(samples))
   q25, q75 = float(np.percentile(samples, 25)), float(np.percentile(samples, 75))
   return {
+    "first_call_compilation": compilation,
     "first_call_s": round(first_s, 4),
     "median_ms": round(med, 4),
     "iqr_ms": round(q75 - q25, 4),

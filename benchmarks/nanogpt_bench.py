@@ -275,10 +275,11 @@ def collect_steady_state_samples(
   non-adaptive CUDA graphs, or already-settled plans), preserves the exact
   ``1 + min_warmup + steps`` call count with zero extra synchronization.
   """
-  t_compile = time.perf_counter()
-  loss0, *state = run_step(1, *initial_state)
-  sync()
-  compile_s = time.perf_counter() - t_compile
+  with par.measure_compilation() as compilation:
+    t_compile = time.perf_counter()
+    loss0, *state = run_step(1, *initial_state)
+    sync()
+    compile_s = time.perf_counter() - t_compile
   if on_first_step is not None:
     on_first_step(loss0, state)
 
@@ -309,6 +310,7 @@ def collect_steady_state_samples(
 
   return {
     "times_ms": times_ms,
+    "first_call_compilation": compilation,
     "compile_s": compile_s,
     "loss0": loss0,
     "loss_end": loss_end,
@@ -460,6 +462,7 @@ def bench_parakeet(
     after = sampled["counters_after"]
 
     out = _summarize_times(times_ms, compile_s, float(loss0), float(loss_end))
+    out["first_call_compilation"] = sampled["first_call_compilation"]
     out["warmup_steps"] = sampled["warmup_steps"]
     out["tuning_steps"] = sampled["tuning_steps"]
     out["sample_window"] = [sampled["sample_start_step"], sampled["sample_end_step"]]

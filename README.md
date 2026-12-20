@@ -208,9 +208,14 @@ where Parakeet leads and where other tools are faster.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v1.53.43 release report includes warmed timings, first-call costs, and individual
+The v1.54.0 release report includes warmed timings, first-call costs, and individual
 measurements for every suite on the NVIDIA A100 and 32-core CPU tiers. It also
 covers CPU-only workloads and compares direct PTX, NVRTC and nvcc for nanoGPT.
+
+Use [`par.measure_compilation()`](https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation)
+to see how much of the first call went to specialization and how much went
+to preparing CUDA kernels. The same breakdown appears in the release report.
+
 [Benchmarks report](https://rubinsteyn.com/parakeet/release-benchmarks/) ·
 [Performance guide](https://rubinsteyn.com/parakeet/performance/).
 

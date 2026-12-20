@@ -23,6 +23,7 @@ import time
 
 import numpy as np
 
+from ..compilation import cache_worker_initializer, cuda_preparation, record_cache_event
 from ..config import config
 from ..errors import BackendUnavailable, InternalError
 from ..ndtypes import BufType, ScalarType
@@ -1077,10 +1078,12 @@ class _CudaBinaryCache:
       data = path.read_bytes()
       if data:
         self.hits += 1
+        record_cache_event("binary_hit")
         return data
     except OSError:
       pass
     self.misses += 1
+    record_cache_event("binary_miss")
     return None
 
   def put(self, key: str, data: bytes) -> None:
@@ -1124,7 +1127,7 @@ class CuPyDriver:
     if count < 1:
       raise BackendUnavailable("CuPy is installed but no CUDA device was found on this machine")
     self.cp = cupy
-    self._compiled_cache: dict[str, object] = {}
+    self._compiled_cache: dict[str, tuple[object, bool]] = {}
     self._loaded_modules: list[object] = []
     self._cache_lock = threading.Lock()
     self.profile = self._query_profile(cupy, count)
@@ -1143,11 +1146,15 @@ class CuPyDriver:
     self.last_nvcc_error: str | None = None
     self._splitk_reduce_pair: tuple[object, int] | None = None
 
-  def get_splitk_reduce_fn(self) -> tuple[object | None, int]:
+  def get_splitk_reduce_fn(self, spec=None) -> tuple[object | None, int]:
     """Compile (once) and return the shared lock-free Split-K reduction kernel."""
     pair = self._splitk_reduce_pair
     if pair is not None:
       return pair
+    with cuda_preparation(spec):
+      return self._compile_splitk_reduce_fn()
+
+  def _compile_splitk_reduce_fn(self):
     binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA)
     if binary is not None:
       mod = self._load_binary_module(binary)
@@ -1161,8 +1168,8 @@ class CuPyDriver:
         self._splitk_reduce_pair = pair
       return self._splitk_reduce_pair
 
-  def splitk_reduce(self, dst_dev, ws_dev, numel: int, sk: int) -> None:
-    fn, _ = self.get_splitk_reduce_fn()
+  def splitk_reduce(self, dst_dev, ws_dev, numel: int, sk: int, spec=None) -> None:
+    fn, _ = self.get_splitk_reduce_fn(spec)
     grid = (numel + 255) // 256
     fn((grid,), (256,), (dst_dev, ws_dev, np.int64(numel), np.int64(sk)))
 
@@ -1347,14 +1354,26 @@ class CuPyDriver:
       prefer_interchange=False,
     )
 
+  def _cached_kernel(self, key: str, plan: KernelPlan | None = None):
+    """Restore the launch convention together with the function, including duplicates."""
+    entry = self._compiled_cache.get(key)
+    if entry is None:
+      return None
+    kernel, direct_ptx = entry
+    if plan is not None:
+      # Direct PTX uses an unsplit grid even when the CUDA source supports Split-K.
+      plan.extra["compiled_by_ptx"] = direct_ptx
+    return kernel
+
   def compile(self, plan: KernelPlan, *, allow_ptx: bool = True, source: str | None = None):
     mode = self._effective_compiler()
     canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
     am = 1 if plan.extra.get("approx_math") else 0
     cache_key = f"{mode}:{am}:{canon}"
     with self._cache_lock:
-      cached = self._compiled_cache.get(cache_key)
+      cached = self._cached_kernel(cache_key, plan if source is None else None)
     if cached is not None:
+      record_cache_event("kernel_hit")
       return cached
     if mode == "ptx" and allow_ptx and source is None:
       ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=self._ptx_arch)
@@ -1364,7 +1383,7 @@ class CuPyDriver:
           kernel = loaded[0]
           plan.extra["compiled_by_ptx"] = True
           with self._cache_lock:
-            self._compiled_cache[cache_key] = kernel
+            self._compiled_cache[cache_key] = (kernel, True)
             self.ptx_compiled_count += 1
           return kernel
     if mode == "nvcc":
@@ -1373,7 +1392,7 @@ class CuPyDriver:
         mod = self._load_binary_module(binary)
         kernel = mod.get_function("parakeet_kernel")
         with self._cache_lock:
-          self._compiled_cache[cache_key] = kernel
+          self._compiled_cache[cache_key] = (kernel, False)
           self.nvcc_compiled_count += 1
         return kernel
     binary = self._compile_nvrtc_binary(canon, approx_math=bool(plan.extra.get("approx_math")))
@@ -1384,7 +1403,7 @@ class CuPyDriver:
       kernel = self.cp.RawKernel(canon, "parakeet_kernel")
       kernel.compile()  # surface compilation problems here, not at first launch
     with self._cache_lock:
-      self._compiled_cache[cache_key] = kernel
+      self._compiled_cache[cache_key] = (kernel, False)
       self.nvrtc_compiled_count += 1
     return kernel
 
@@ -1411,8 +1430,9 @@ class CuPyDriver:
         am = 1 if p.extra.get("approx_math") else 0
         ckey = f"{mode}:{am}:{canon}"
         plan_keys.append((p, ckey))
-        cached = self._compiled_cache.get(ckey)
+        cached = self._cached_kernel(ckey, p)
         if cached is not None:
+          record_cache_event("kernel_hit")
           p.compiled = cached
         elif ckey not in seen_keys:
           seen_keys.add(ckey)
@@ -1425,8 +1445,9 @@ class CuPyDriver:
           vcanon = _canonicalize_cuda_kernel(v["source"])
           vkey = f"{mode}:{vcanon}"
           var_keys.append((v, vkey))
-          vcached = self._compiled_cache.get(vkey)
+          vcached = self._cached_kernel(vkey)
           if vcached is not None:
+            record_cache_event("kernel_hit")
             v["compiled"] = vcached
           elif vkey not in seen_keys:
             seen_keys.add(vkey)
@@ -1435,10 +1456,10 @@ class CuPyDriver:
     def _assign_all() -> None:
       for p, ckey in plan_keys:
         if p.compiled is None:
-          p.compiled = self._compiled_cache.get(ckey)
+          p.compiled = self._cached_kernel(ckey, p)
       for v, vkey in var_keys:
         if v.get("compiled") is None:
-          v["compiled"] = self._compiled_cache.get(vkey)
+          v["compiled"] = self._cached_kernel(vkey)
 
     if not todo:
       _assign_all()
@@ -1465,7 +1486,7 @@ class CuPyDriver:
         with self._cache_lock:
           for (p_ptx, _, ckey, _, _), fn in zip(ptx_todo, loaded):
             p_ptx.extra["compiled_by_ptx"] = True
-            self._compiled_cache[ckey] = fn
+            self._compiled_cache[ckey] = (fn, True)
           self.ptx_compiled_count += len(ptx_todo)
       else:
         c_todo.extend((p, canon, ckey) for p, canon, ckey, _, _ in ptx_todo)
@@ -1486,7 +1507,7 @@ class CuPyDriver:
         fn = self.cp.RawKernel(canon, "parakeet_kernel")
         fn.compile()
       with self._cache_lock:
-        self._compiled_cache[ckey] = fn
+        self._compiled_cache[ckey] = (fn, False)
         if used_kind == "nvcc":
           self.nvcc_compiled_count += 1
         else:
@@ -1558,13 +1579,15 @@ class CuPyDriver:
         with self.cp.cuda.Device(dev_id):
           return _build_chunk(*spec)
 
-      with ThreadPoolExecutor(max_workers=min(len(chunk_specs), max_workers)) as pool:
+      with ThreadPoolExecutor(
+        max_workers=min(len(chunk_specs), max_workers), initializer=cache_worker_initializer()
+      ) as pool:
         chunk_outs = list(pool.map(_worker, chunk_specs))
 
     with self._cache_lock:
       for used_kind, pairs in chunk_outs:
         for ckey, fn in pairs:
-          self._compiled_cache[ckey] = fn
+          self._compiled_cache[ckey] = (fn, False)
         if used_kind == "nvcc":
           self.nvcc_compiled_count += len(pairs)
         else:
@@ -1762,7 +1785,7 @@ class SimulatorDriver:
     lib.parakeet_sim_launch.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
     return lib
 
-  def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int) -> None:
+  def splitk_reduce(self, dst_dev: np.ndarray, ws_dev: np.ndarray, numel: int, sk: int, spec=None) -> None:
     ws_f = ws_dev.view(np.float32)[: sk * numel].reshape(sk, numel)
     dst_f = dst_dev.view(np.float32)[:numel]
     acc = ws_f[0].copy()
@@ -2255,7 +2278,8 @@ class CudaDevice(DeviceBase):
         # The native dispatcher needs compiled descriptors on the first call too
         # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
-        self.driver.compile_module(plans)
+        with cuda_preparation(spec):
+          self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
     if len(self._state.stack) == 1 and (self._native is not None or self.simulated):
       call_key = self._call_key(spec, arrays, pinned, ctrl_scalars)
@@ -2298,7 +2322,7 @@ class CudaDevice(DeviceBase):
         graph_enabled = (
           1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
         )
-        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn()
+        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn(spec)
         lib.parakeet_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
         if budget_mode:
           lib.parakeet_cu_set_exact_alloc(1)
@@ -2503,11 +2527,13 @@ class CudaDevice(DeviceBase):
   def run(self, plan: KernelPlan, ctx_addr: int, total: int, nchunks: int) -> None:
     drv = self.driver
     if plan.compiled is None:
-      if hasattr(drv, "compile_module") and self._state.stack:
-        mod_plans = [k.device for k in self._state.stack[-1].spec.module.kernels if k.device is not None]
-        drv.compile_module(mod_plans)
-      if plan.compiled is None:
-        plan.compiled = drv.compile(plan)
+      spec = self._state.stack[-1].spec if self._state.stack else None
+      with cuda_preparation(spec):
+        if hasattr(drv, "compile_module") and spec is not None:
+          mod_plans = [k.device for k in spec.module.kernels if k.device is not None]
+          drv.compile_module(mod_plans)
+        if plan.compiled is None:
+          plan.compiled = drv.compile(plan)
     fast = plan.extra.get("_fast")
     if fast is None:
       fast = plan.extra["_fast"] = _build_fast_meta(plan)
@@ -2654,7 +2680,8 @@ class CudaDevice(DeviceBase):
         if best_v.get("source") == plan.source:
           best_v["compiled"] = plan.compiled
         else:
-          best_v["compiled"] = drv.compile(plan, source=best_v["source"])
+          with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
+            best_v["compiled"] = drv.compile(plan, source=best_v["source"])
       launch_kernel = best_v["compiled"]
       launch_threads = int(best_v["threads"])
       launch_smem = int(best_v.get("dynamic_smem_bytes", 0))
@@ -2759,7 +2786,8 @@ class CudaDevice(DeviceBase):
 
     drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
     if lf_orig_out is not None and lf_ws is not None:
-      drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val)
+      spec = self._state.stack[-1].spec if self._state.stack else None
+      drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val, spec)
       self.splitk_lockfree_launches += 1
 
 

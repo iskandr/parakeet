@@ -21,6 +21,7 @@ import numpy as np
 
 from .backends import blas
 from .backends.device import BoundPins, DeviceArray, NativeDeviceBuffer
+from .compilation import record_specialization
 from .config import config, normalize_backend
 from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalError, ParakeetError
 from .frontend import signature as sig
@@ -2088,10 +2089,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       "middle_end_ms": timings.get("middle_end_ms", 0.0),
       "lower_ms": timings.get("lower_ms", 0.0),
       "build_ms": round((t_build - t_pipe) * 1e3, 3),
-      "total_compile_ms": round((t_build - t_start) * 1e3, 3),
       "ir_stmts_before": int(timings.get("ir_stmts_before", 0)),
       "ir_stmts_after": int(timings.get("ir_stmts_after", 0)),
     }
+    record_specialization(spec, t_start, t_build)
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)
