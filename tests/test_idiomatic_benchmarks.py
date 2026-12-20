@@ -329,3 +329,14 @@ def test_scientific_suite_tiny_runner_and_comparator_parity():
       assert "error" not in arm, f"{wkey} / {arm_name} failed: {arm.get('error')}"
       assert arm.get("samples_ms"), f"{wkey} / {arm_name} missing samples"
     assert any(a.startswith("Parakeet") for a in w["arms"]), f"{wkey} missing Parakeet arm"
+
+
+def test_pandas_suite_tiny_runner_zero_errors():
+  from benchmarks import pandas_suite
+
+  report = pandas_suite.run_all(threads=2, repeats=1, device="cpu", scale="tiny")
+  assert len(report["workloads"]) >= 11
+  for wkey, w in report["workloads"].items():
+    for arm_name, arm in w["arms"].items():
+      assert "error" not in arm, f"{wkey} / {arm_name} failed: {arm.get('error')}"
+      assert arm.get("samples_ms"), f"{wkey} / {arm_name} missing samples"

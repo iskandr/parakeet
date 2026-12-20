@@ -108,6 +108,40 @@ def test_bio_trees_isovar_baseline_coverage():
   assert "CuPy RawKernel (partition + assemble + translate)" in inspect.getsource(isovar_bench.main)
 
 
+def test_pandas_suite_modern_tabular_baselines():
+  """pandas_suite wires Polars, DuckDB, PyArrow, Numba, PyTorch, JAX, and cuDF baselines."""
+  from benchmarks import pandas_suite, tabular_baselines
+
+  assert set(pandas_suite.SCALE_CONFIGS) >= {"tiny", "default", "suite"}
+  tb_src = inspect.getsource(tabular_baselines)
+  for token in (
+    '"Polars"',
+    '"DuckDB"',
+    '"PyArrow (compute)"',
+    '"cuDF (GPU)"',
+    '"PyTorch (torch.compile)"',
+    '"JAX (jit)"',
+    '"Numba (parallel)"',
+  ):
+    assert token in tb_src, f"tabular_baselines missing {token}"
+  pd_src = inspect.getsource(pandas_suite.run_all)
+  for fn_name in (
+    "add_groupby_baselines",
+    "add_multikey_groupby_baselines",
+    "add_join_topk_baselines",
+    "add_merge_asof_baselines",
+    "add_timeseries_baselines",
+    "add_ewm_expanding_baselines",
+    "add_string_ops_baselines",
+    "add_clean_rank_baselines",
+    "add_cut_groupby_baselines",
+    "add_portfolio_baselines",
+    "add_gc_content_baselines",
+    "add_alignment_query_indicator_baselines",
+  ):
+    assert fn_name in pd_src, f"pandas_suite.run_all missing {fn_name}"
+
+
 def test_diverse_suite_shared_parakeet_variants():
   """CPU and GPU runners in diverse_suite share one PARAKEET_VARIANTS registry."""
   expected_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}

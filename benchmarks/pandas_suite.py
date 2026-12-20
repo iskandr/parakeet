@@ -35,6 +35,47 @@ import numpy as np
 import parakeet as par
 import parakeet.arrow as pa_pk
 import parakeet.pandas as ppd
+from benchmarks import tabular_baselines as tbase
+from benchmarks.harness import make_scale_config
+
+SCALE_CONFIGS: dict[str, dict[str, int]] = {
+  "tiny": {
+    "n_gb": 16_000,
+    "n_ord": 2_000,
+    "n_asof": 2_000,
+    "n_ts": 4_000,
+    "n_str": 2_000,
+    "n_cln": 2_000,
+    "n_dna": 50_000,
+    "n_align": 512,
+    "n_short": 1_000,
+    "n_long": 1_500,
+  },
+  "default": {
+    "n_gb": 500_000,
+    "n_ord": 200_000,
+    "n_asof": 200_000,
+    "n_ts": 500_000,
+    "n_str": 200_000,
+    "n_cln": 200_000,
+    "n_dna": 10_000_000,
+    "n_align": 4_096,
+    "n_short": 64_000,
+    "n_long": 96_000,
+  },
+  "suite": {
+    "n_gb": 5_000_000,
+    "n_ord": 2_000_000,
+    "n_asof": 2_000_000,
+    "n_ts": 5_000_000,
+    "n_str": 1_000_000,
+    "n_cln": 2_000_000,
+    "n_dna": 50_000_000,
+    "n_align": 65_536,
+    "n_short": 512_000,
+    "n_long": 768_000,
+  },
+}
 
 # ---------------------------------------------------------------------------
 # 1. Filter + GroupBy multi-agg (fused single-pass IndexScatter)
@@ -285,9 +326,10 @@ def range_difference(left, right):
   return (left - right).values.fillna(np.nan)
 
 
-def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> dict:
+def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scale: str = "default") -> dict:
   from benchmarks.harness import time_callable
 
+  cfg = make_scale_config(scale, SCALE_CONFIGS)
   cuda = device == "cuda"
   backend = "cuda" if cuda else "multicore"
   if cuda:
@@ -356,8 +398,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
   except ImportError:
     has_pyarrow = False
 
-  # 1. Filter + GroupBy multi-agg (500,000 rows, 64 groups)
-  n_gb = 500_000
+  # 1. Filter + GroupBy multi-agg (64 groups)
+  n_gb = cfg["n_gb"]
   dept = rng.integers(0, 64, size=n_gb, dtype=np.int64)
   region = rng.integers(0, 8, size=n_gb, dtype=np.int64)
   salary = rng.uniform(40_000.0, 200_000.0, size=n_gb)
@@ -420,7 +462,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_array_equal(df["count"].to_numpy(), ref_gb_box[0][3])
 
       gb_arms["pandas (eager)"] = _bench(_eager_pd_gb, repeats, check=_chk_pd_gb)
-  workloads["groupby_500k"] = {"label": "Filter + GroupBy 4-Agg (500k rows, 64 groups)", "arms": gb_arms}
+  tbase.add_groupby_baselines(
+    gb_arms, dept, salary, active, ref_gb_box[0], device=device, threads=threads, repeats=repeats
+  )
+  workloads["groupby_500k"] = {"label": f"Filter + GroupBy 4-Agg ({n_gb:,} rows, 64 groups)", "arms": gb_arms}
 
   # 2. Multi-Key GroupBy (500,000 rows, 64 x 8 = 512 groups)
   parakeet_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
@@ -464,10 +509,13 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_array_equal(df["count"].to_numpy(), ref_mk_box[0]["salary_count"].values)
 
       mk_arms["pandas (eager)"] = _bench(_eager_pd_mk, repeats, check=_chk_mk_pd)
-  workloads["multikey_groupby_500k"] = {"label": "Multi-Key GroupBy (500k rows, 512 groups)", "arms": mk_arms}
+  tbase.add_multikey_groupby_baselines(
+    mk_arms, dept, region, salary, ref_mk_box[0], device=device, threads=threads, repeats=repeats
+  )
+  workloads["multikey_groupby_500k"] = {"label": f"Multi-Key GroupBy ({n_gb:,} rows, 512 groups)", "arms": mk_arms}
 
-  # 3. Keyed Left Join + Sort + Top-K (200,000 rows, 1,024 dim rows)
-  n_ord = 200_000
+  # 3. Keyed Left Join + Sort + Top-K (1,024 dim rows)
+  n_ord = cfg["n_ord"]
   ord_dept = rng.integers(0, 1024, size=n_ord, dtype=np.int64)
   ord_sal = rng.uniform(10.0, 1000.0, size=n_ord)
   dim_dept = np.arange(1024, dtype=np.int64)
@@ -526,10 +574,24 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         assert df["label"].tolist() == _decode_labels(ref_top_box[0]["label"])
 
       join_arms["pandas (eager)"] = _bench(_eager_pd_join, repeats, check=_chk_join_pd)
-  workloads["join_topk_200k"] = {"label": "Left Join + Sort + Top-50 (200k rows, string col)", "arms": join_arms}
+  dim_labels_py = [f"dept_{i:04d}" for i in range(1024)]
+  tbase.add_join_topk_baselines(
+    join_arms,
+    ord_dept,
+    ord_sal,
+    dim_dept,
+    dim_bonus,
+    dim_labels_py,
+    ref_top_box[0],
+    _decode_labels,
+    device=device,
+    threads=threads,
+    repeats=repeats,
+  )
+  workloads["join_topk_200k"] = {"label": f"Left Join + Sort + Top-50 ({n_ord:,} rows, string col)", "arms": join_arms}
 
-  # 4. Time-Series merge_asof (200,000 trades x 200,000 quotes)
-  n_asof = 200_000
+  # 4. Time-Series merge_asof
+  n_asof = cfg["n_asof"]
   q_ts = np.cumsum(rng.integers(1, 20, size=n_asof, dtype=np.int64))
   t_ts = np.cumsum(rng.integers(1, 20, size=n_asof, dtype=np.int64))
   q_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
@@ -575,10 +637,21 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_allclose(df["slippage"].to_numpy(), expected, equal_nan=True, rtol=1e-12)
 
       asof_arms["pandas (eager)"] = _bench(_eager_pd_asof, repeats, check=_chk_asof_pd)
-  workloads["merge_asof_200k"] = {"label": "merge_asof Backward Join (200k x 200k)", "arms": asof_arms}
+  tbase.add_merge_asof_baselines(
+    asof_arms,
+    t_ts,
+    t_px,
+    q_ts,
+    q_px,
+    ref_asof_box[0]["slippage"].values,
+    device=device,
+    threads=threads,
+    repeats=repeats,
+  )
+  workloads["merge_asof_200k"] = {"label": f"merge_asof Backward Join ({n_asof:,} × {n_asof:,})", "arms": asof_arms}
 
-  # 5. Time-series pipeline (500,000 rows)
-  n_ts = 500_000
+  # 5. Time-series pipeline
+  n_ts = cfg["n_ts"]
   px = 100.0 + np.cumsum(rng.standard_normal(n_ts) * 0.25)
   px[0::1000] = 100.0
   px[1::1000] = 105.0
@@ -590,7 +663,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     def _chk_ts_ref(out):
       ref_ts_box.append(out)
-      assert int(np.sum(out[3].values)) >= 1500
+      assert int(np.sum(out[3].values)) >= max(3, 3 * (n_ts // 1000))
 
     def _chk_ts_pk(out):
       np.testing.assert_allclose(out[0].values, ref_ts_box[0][0].values, equal_nan=True, rtol=1e-9, atol=1e-12)
@@ -628,7 +701,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_array_equal(out[3].to_numpy(), ref_ts_box[0][3].values)
 
       ts_arms["pandas (eager)"] = _bench(_eager_pd_ts, repeats, check=_chk_ts_pd)
-  workloads["timeseries_500k"] = {"label": "Time-Series Rolling + EWM + Returns (500k rows)", "arms": ts_arms}
+  tbase.add_timeseries_baselines(ts_arms, px, ref_ts_box[0], device=device, threads=threads, repeats=repeats)
+  workloads["timeseries_500k"] = {"label": f"Time-Series Rolling + EWM + Returns ({n_ts:,} rows)", "arms": ts_arms}
 
   # 6. EWM(span=19) mean/std + Expanding mean/max (500,000 rows)
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
@@ -665,10 +739,11 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
           np.testing.assert_allclose(got.to_numpy(), ref.values, equal_nan=True, rtol=1e-7, atol=1e-10)
 
       ee_arms["pandas (eager)"] = _bench(_eager_pd_ee, repeats, check=_chk_ee_pd)
-  workloads["ewm_expanding_500k"] = {"label": "EWM(span=19) Mean/Std + Expanding (500k rows)", "arms": ee_arms}
+  tbase.add_ewm_expanding_baselines(ee_arms, px, ref_ee_box[0], device=device, threads=threads, repeats=repeats)
+  workloads["ewm_expanding_500k"] = {"label": f"EWM(span=19) Mean/Std + Expanding ({n_ts:,} rows)", "arms": ee_arms}
 
-  # 7. Vectorized String .str Pipeline (200,000 strings)
-  n_str = 200_000
+  # 7. Vectorized String .str Pipeline
+  n_str = cfg["n_str"]
   vocab = [
     f"{pfx}_{i:04d}_code" for pfx in ("dept", "sales", "ops", "eng") for i in range(256)
   ]  # 1,024 distinct strings
@@ -725,10 +800,12 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
           check=_chk_str_pk,
         )
         str_arms["pandas (eager, pyarrow str)"] = _bench(lambda: _eager_pd_str(ps_arrow), repeats, check=_chk_str_pd)
-  workloads["string_ops_200k"] = {"label": "String .str Pipeline (200k rows, 4 ops)", "arms": str_arms}
+  py_strs_all = [vocab[i] for i in str_idx]
+  tbase.add_string_ops_baselines(str_arms, py_strs_all, ref_str_box[0], device=device, threads=threads, repeats=repeats)
+  workloads["string_ops_200k"] = {"label": f"String .str Pipeline ({n_str:,} rows, 4 ops)", "arms": str_arms}
 
-  # 8. Cleaning, Masking & Ranking (200,000 rows, 10% nulls)
-  n_cln = 200_000
+  # 8. Cleaning, Masking & Ranking (10% nulls)
+  n_cln = cfg["n_cln"]
   cln_raw = rng.normal(0.0, 2.0, size=n_cln)
   cln_valid = rng.random(n_cln) > 0.10
   cln_valid[0] = False  # exercise leading null -> fillna(0.0)
@@ -774,7 +851,13 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_allclose(out[2].to_numpy(), ref_cln_box[0][2].values, rtol=1e-12)
 
       cln_arms["pandas (eager)"] = _bench(_eager_pd_cln, repeats, check=_chk_cln_pd)
-  workloads["clean_rank_200k"] = {"label": "Clean + Clip + Between + Rank (200k rows, 10% nulls)", "arms": cln_arms}
+  tbase.add_clean_rank_baselines(
+    cln_arms, cln_raw, cln_valid, ref_cln_box[0], device=device, threads=threads, repeats=repeats
+  )
+  workloads["clean_rank_200k"] = {
+    "label": f"Clean + Clip + Between + Rank ({n_cln:,} rows, 10% nulls)",
+    "arms": cln_arms,
+  }
 
   # 9. Binning (cut) + GroupBy (500,000 rows, 10 bins)
   score = rng.uniform(0.0, 100.0, size=n_gb)
@@ -815,7 +898,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_array_equal(df["count"].to_numpy(), ref_cut_box[0]["n"].values)
 
       cut_arms["pandas (eager)"] = _bench(_eager_pd_cut, repeats, check=_chk_cut_pd)
-  workloads["cut_groupby_500k"] = {"label": "cut Binning + GroupBy (500k rows, 10 bins)", "arms": cut_arms}
+  tbase.add_cut_groupby_baselines(
+    cut_arms, score, salary, edges, ref_cut_box[0], device=device, threads=threads, repeats=repeats
+  )
+  workloads["cut_groupby_500k"] = {"label": f"cut Binning + GroupBy ({n_gb:,} rows, 10 bins)", "arms": cut_arms}
 
   # 10. Object-Oriented @par.record Portfolio Valuation (500,000 positions)
   shares = rng.uniform(-500.0, 500.0, size=n_gb)
@@ -840,10 +926,13 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         check=_chk_port,
       ),
     }
-  workloads["record_portfolio_500k"] = {"label": "@par.record Portfolio Class (500k positions)", "arms": port_arms}
+  tbase.add_portfolio_baselines(
+    port_arms, shares, entry_px, live_px, 0.0005, 1.05, ref_port, device=device, threads=threads, repeats=repeats
+  )
+  workloads["record_portfolio_500k"] = {"label": f"@par.record Portfolio Class ({n_gb:,} positions)", "arms": port_arms}
 
-  # 11. Idiomatic Pythonic GC-content (10,000,000 bases)
-  n_dna = 10_000_000
+  # 11. Idiomatic Pythonic GC-content
+  n_dna = cfg["n_dna"]
   bases = np.frombuffer(b"ACGT", dtype=np.uint8)
   seq = bases[rng.integers(0, 4, size=n_dna)]
   ref_gc = float(np.mean((seq == ord("G")) | (seq == ord("C"))))
@@ -856,7 +945,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
       "Parakeet (loop, 1T)": _pk_bench(lambda: gc_content_loop(seq), repeats, check=_chk_gc),
       "NumPy (broadcast)": _bench(lambda: float(np.mean((seq == ord("G")) | (seq == ord("C")))), repeats),
     }
-  workloads["gc_content_10m"] = {"label": "Idiomatic GC-Content (10M DNA bases)", "arms": gc_arms}
+  tbase.add_gc_content_baselines(gc_arms, seq, ref_gc, device=device, threads=threads, repeats=repeats)
+  workloads["gc_content_10m"] = {"label": f"Idiomatic GC-Content ({n_dna:,} DNA bases)", "arms": gc_arms}
 
   if has_pandas:
     frame = pd.DataFrame({"salary": salary, "dept": dept, "active": active})
@@ -880,9 +970,13 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
 
     indicators = native_dummies()
     with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
-      keys = np.arange(4096, dtype=np.int64)
-      left = pd.Series(rng.normal(size=len(keys)), index=rng.permutation(keys * 2), name="reading")
-      right = pd.Series(rng.normal(size=len(keys)), index=rng.permutation(keys + 1024), name="reading")
+      keys = np.arange(cfg["n_align"], dtype=np.int64)
+      left_idx = rng.permutation(keys * 2)
+      right_idx = rng.permutation(keys + (cfg["n_align"] // 4))
+      left_vals = rng.normal(size=len(keys))
+      right_vals = rng.normal(size=len(keys))
+      left = pd.Series(left_vals, index=left_idx, name="reading")
+      right = pd.Series(right_vals, index=right_idx, name="reading")
       aligned = left - right
 
       def check_aligned(actual):
@@ -890,7 +984,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         np.testing.assert_allclose(actual[1], aligned.values, equal_nan=True)
 
       workloads["index_alignment"] = {
-        "label": "Outer alignment of shuffled Series (4,096 rows per side)",
+        "label": f"Outer alignment of shuffled Series ({cfg['n_align']:,} rows per side)",
         "arms": {
           "Parakeet (native pandas inputs)": _pk_bench(
             lambda: aligned_difference(left, right), repeats, check=check_aligned
@@ -898,15 +992,17 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
           "pandas (eager)": _bench(lambda: left - right, repeats),
         },
       }
-      short = pd.Series(rng.standard_normal(64_000), name="x")
-      long = pd.Series(rng.standard_normal(96_000), name="x")
+      short_vals = rng.standard_normal(cfg["n_short"])
+      long_vals = rng.standard_normal(cfg["n_long"])
+      short = pd.Series(short_vals, name="x")
+      long = pd.Series(long_vals, name="x")
       expected_range = (short - long).to_numpy()
 
       def check_ranges(actual):
         np.testing.assert_allclose(actual, expected_range, equal_nan=True)
 
       workloads["range_alignment"] = {
-        "label": "Outer alignment of default ranges (64k and 96k rows)",
+        "label": f"Outer alignment of default ranges ({cfg['n_short']:,} and {cfg['n_long']:,} rows)",
         "arms": {
           "Parakeet (native pandas inputs)": _pk_bench(
             lambda: range_difference(short, long), repeats, check=check_ranges
@@ -915,7 +1011,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         },
       }
       workloads["query_eval"] = {
-        "label": "Static query and column arithmetic (500k rows)",
+        "label": f"Static query and column arithmetic ({n_gb:,} rows)",
         "arms": {
           "Parakeet (native pandas input)": _pk_bench(
             lambda: query_and_evaluate(frame, minimum),
@@ -926,7 +1022,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
         },
       }
       workloads["indicator_columns"] = {
-        "label": "Dictionary-encoded indicator columns (500k rows)",
+        "label": f"Dictionary-encoded indicator columns ({n_gb:,} rows)",
         "arms": {
           "Parakeet (native categorical input)": _pk_bench(
             lambda: indicator_frame(frame_labels),
@@ -936,6 +1032,28 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu") -> d
           "pandas (eager)": _bench(native_dummies, repeats),
         },
       }
+    tbase.add_alignment_query_indicator_baselines(
+      workloads,
+      left_vals=left_vals,
+      left_idx=left_idx,
+      right_vals=right_vals,
+      right_idx=right_idx,
+      expected_aligned_idx=aligned.index.to_numpy(),
+      expected_aligned_vals=aligned.to_numpy(),
+      short_vals=short_vals,
+      long_vals=long_vals,
+      expected_range=expected_range,
+      salary=salary,
+      dept=dept,
+      active=active,
+      minimum=minimum,
+      expected_query=expected,
+      region_codes=(region % 3).astype(np.int8),
+      expected_indicators=indicators,
+      device=device,
+      threads=threads,
+      repeats=repeats,
+    )
   for workload in workloads.values():
     workload["arms"] = {name: arm for name, arm in workload["arms"].items() if arm is not None}
   if cuda:
@@ -961,10 +1079,11 @@ def main():
   ap.add_argument("--threads", type=int, default=os.cpu_count() or 4)
   ap.add_argument("--repeats", type=int, default=11)
   ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  ap.add_argument("--scale", choices=tuple(SCALE_CONFIGS), default="default")
   ap.add_argument("--json", default=None)
   args = ap.parse_args()
 
-  report = run_all(threads=args.threads, repeats=args.repeats, device=args.device)
+  report = run_all(threads=args.threads, repeats=args.repeats, device=args.device, scale=args.scale)
   print(
     f"\nMachine: {report['machine']} | threads={report['threads']} | "
     f"Parakeet {report['parakeet']} | pandas={report['pandas']}\n"
