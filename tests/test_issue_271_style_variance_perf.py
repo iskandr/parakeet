@@ -186,6 +186,7 @@ def test_logreg_fused_par_lifts_feature_update_and_gpu_splits_chunks(monkeypatch
       ir_str = str(art.ir)
       assert "gsp_s_" in ir_str, "expected GPU sub-chunk split factor on 64-chunk slice-sum loop"
       assert "16777216" in ir_str, "expected bounded 16 MB scratch budget"
+      assert any("parakeet_shfl_bcast(" in src[src.rfind('extern "C"') :] for src in _kernel_sources(art))
       # Feature update `for j in range(d)` must be lifted to a parallel[map] over X_n1, not a host loop of reduces
       assert ir_str.count("parallel[reduce]") == 1, "only gb reduction should remain as parallel[reduce]"
 

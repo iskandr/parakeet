@@ -171,13 +171,14 @@ class Cloner:
       return ir.ParLoop(
         x(s.total), x(s.nchunks), self.var(s.chunk), self.var(s.start), self.var(s.stop), b(s.body),
         sc, s.kind, s.loc, s.heavy, None if s.work is None else x(s.work),
-        single_thread_blas=s.single_thread_blas,
+        single_thread_blas=s.single_thread_blas, split_slice_rows=s.split_slice_rows,
       )  # fmt: skip
     if isinstance(s, ir.IndexMap):
       sc = self.scope(s.scope)
       return ir.IndexMap(
         tuple(x(d) for d in s.shape), tuple(self.var(v) for v in s.index), b(s.body), sc,
         s.ordered, s.parallel, s.loc, schedule=s.schedule, schedule_hint=s.schedule_hint,
+        split_slice_rows=s.split_slice_rows,
       )  # fmt: skip
     if isinstance(s, ir.IndexTile):
       sc = self.scope(s.scope)

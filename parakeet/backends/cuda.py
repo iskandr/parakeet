@@ -949,9 +949,15 @@ class CudaPlanner(DevicePlanner):
       return _finish(rs_plan)
     gs = match_grid_stride_map(loop)
     body: list[str] = []
+    warp_slices = False
     if gs is not None:
       gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
-      em.block(gs_inner, body, 2)
+      if loop.split_slice_rows and gs_kind == "chunk" and isinstance(gs_w, ir.Var) and gs_w in scalars:
+        from .slice_cuda import emit_warp_slices
+
+        warp_slices = emit_warp_slices(em, gs_inner, body)
+      if not warp_slices:
+        em.block(gs_inner, body, 2)
     else:
       em.block(loop.body, body, 1)
     params = ["long long parakeet_total", "long long parakeet_csize"]
@@ -988,8 +994,12 @@ class CudaPlanner(DevicePlanner):
           raise Unsupported("it creates arrays inside the loop")
         init = "false" if v.type.kind == "b" else "0"
         lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
-      lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-      lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
+      if warp_slices:
+        lines.append("  const long long parakeet_tid0 = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;")
+        lines.append("  const long long parakeet_gstride = ((long long)gridDim.x * blockDim.x) >> 5;")
+      else:
+        lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
+        lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
       if gs_kind == "flat":
         lines.append(
           f"  for (long long {gs_iv.name} = parakeet_tid0; {gs_iv.name} < parakeet_total; {gs_iv.name} += parakeet_gstride) {{"
@@ -1027,7 +1037,18 @@ class CudaPlanner(DevicePlanner):
       extra["approx_math"] = True
     if disjoint_ro:
       extra["disjoint_ro"] = True
-    if gs is not None:
+    if warp_slices:
+      extra["tiled"] = {
+        "bm": 1,
+        "bn": 8,
+        "bk": 32,
+        "tm": 1,
+        "tn": 1,
+        "threads": 256,
+        "warp_slices": True,
+        "shape": [("c", loop.split_slice_rows), ("v", gs_w.name)],
+      }
+    elif gs is not None:
       extra["grid_stride"] = True
     return KernelPlan(
       loop=loop,

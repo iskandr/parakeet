@@ -3461,7 +3461,15 @@ def _try_gpu_split_slice_accum_map(
     k1_body.append(Store(ss, slot_v, cl.expr(acc_v)))
   k1_body.append(ir.ReleaseScope(k1_scope))
   out_stmts.append(
-    IndexMap(shape=(Const(m_val, I), s_dim), index=(c_v, s_v), body=k1_body, scope=k1_scope, parallel=True, loc=s.loc)
+    IndexMap(
+      shape=(Const(m_val, I), s_dim),
+      index=(c_v, s_v),
+      body=k1_body,
+      scope=k1_scope,
+      parallel=True,
+      loc=s.loc,
+      split_slice_rows=m_val,
+    )
   )
 
   # Kernel 2: Reduce sub_w[c, 0..S, j] -> w_buf[c, j]
