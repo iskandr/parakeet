@@ -667,9 +667,24 @@ def main(argv=None):
   )
 
   if cli.device == "cuda":
+    import cupy as cp
+
+    from benchmarks.bio_gpu_kernels import build_isovar_cuda
+    from benchmarks.harness import time_callable
     from examples.isovar_assembly import run_isovar_python
 
-    arms = {"Parakeet (joint pipeline)": _joint_arm(data, cli, run_isovar_python(data))}
+    reference = run_isovar_python(data)
+    arms = {"Parakeet (joint pipeline)": _joint_arm(data, cli, reference)}
+    try:
+      cp_isovar = build_isovar_cuda(CODON_LUT)
+      arms["CuPy RawKernel (partition + assemble + translate)"] = time_callable(
+        lambda: cp_isovar(data),
+        repeats=cli.repeats,
+        sync=cp.cuda.Stream.null.synchronize,
+        check=lambda out: _check_python_result(out, reference),
+      )
+    except Exception as exc:  # noqa: BLE001
+      arms["CuPy RawKernel (partition + assemble + translate)"] = {"error": f"{type(exc).__name__}: {exc}"}
   else:
     arms = _cpu_arms(data, cli)
   payload = {

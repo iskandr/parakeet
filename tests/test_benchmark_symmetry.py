@@ -64,6 +64,50 @@ def test_array_diverse_graph_baseline_coverage():
     assert token in gs_src, f"graph_sequence_gpu missing {token}"
 
 
+def test_bio_trees_isovar_baseline_coverage():
+  """bio_head_to_head, bio_gpu_kernels, tree_models, and isovar_bench wire symmetric comparators."""
+  from benchmarks import bio_gpu_kernels, bio_head_to_head, isovar_bench, tree_models
+
+  for fn_name in (
+    "build_myers_cuda",
+    "build_gotoh_cuda",
+    "build_fastq_kmers_cuda",
+    "build_patro_cuda",
+    "build_rnaseq_em_cuda",
+    "build_isovar_cuda",
+  ):
+    assert callable(getattr(bio_gpu_kernels, fn_name)), f"missing {fn_name}"
+
+  cpu_bio = inspect.getsource(bio_head_to_head.run_all)
+  gpu_bio = inspect.getsource(bio_head_to_head.run_gpu)
+  for token in (
+    "JAX (jit float32)",
+    "JAX (jit batched SVD)",
+    "JAX (jit scatter)",
+    "JAX (jit)",
+    "JAX (jit pairwise + nonzero)",
+    "PyTorch (torch.compile float32)",
+    "PyTorch (torch.compile)",
+    "PyTorch (cdist + nonzero)",
+  ):
+    assert token in cpu_bio, f"bio run_all missing {token}"
+    assert token in gpu_bio, f"bio run_gpu missing {token}"
+  assert "Numba (parallel)" in cpu_bio and "_nb_kabsch" in cpu_bio
+  for token in (
+    "CuPy RawKernel (Myers 64-bit)",
+    "CuPy RawKernel (Gotoh affine DP)",
+    "CuPy RawKernel (rolling 21-mer)",
+    "CuPy RawKernel (unitig scoring)",
+    "CuPy RawKernel (rolling EC + EM)",
+  ):
+    assert token in gpu_bio, f"bio run_gpu missing {token}"
+
+  tree_src = inspect.getsource(tree_models.run_benchmark)
+  assert "CatBoost (CUDA, 1 tree)" in tree_src and "CatBoost (CPU, 1 tree)" in tree_src
+  assert "suite" in tree_models.SCALE_CONFIGS
+  assert "CuPy RawKernel (partition + assemble + translate)" in inspect.getsource(isovar_bench.main)
+
+
 def test_diverse_suite_shared_parakeet_variants():
   """CPU and GPU runners in diverse_suite share one PARAKEET_VARIANTS registry."""
   expected_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}

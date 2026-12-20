@@ -21,8 +21,13 @@ import platform
 import numpy as np
 
 import parakeet as par
-from benchmarks.harness import time_callable
+from benchmarks.harness import make_scale_config, time_callable
 from examples.cudatree_gbdt import fit_cudatree_gbdt, fit_gbdt_bfs
+
+SCALE_CONFIGS: dict[str, dict[str, int]] = {
+  "default": {"n_samples": 50_000, "n_features": 16, "n_bins": 32, "max_depth": 6},
+  "suite": {"n_samples": 250_000, "n_features": 32, "n_bins": 32, "max_depth": 6},
+}
 
 
 def make_dataset(n_samples: int, n_features: int, n_bins: int, *, skewed: bool = False, seed: int = 0):
@@ -97,7 +102,7 @@ def _parakeet_arms(X, y, grads, hess, n_bins, depth, reps, device):
       def check(tree):
         quality.append(_check_tree(X, y, tree, depth))
 
-      label = {"c": "1T", "multicore": "multicore", "cuda": "CUDA"}[backend]
+      label = {"c": f"Parakeet ({name}, 1T)", "multicore": f"Parakeet ({name})", "cuda": f"Parakeet ({name})"}[backend]
       try:
         with par.options(device_fallback="error", device_threshold=1):
           stats = time_callable(run, repeats=reps, sync=sync, check=check)
@@ -108,7 +113,7 @@ def _parakeet_arms(X, y, grads, hess, n_bins, depth, reps, device):
         import traceback
 
         stats = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
-      arms[f"Parakeet ({name}, {label})"] = stats
+      arms[label] = stats
   return arms
 
 
@@ -134,6 +139,45 @@ def _cuda_xgboost(X, y, n_bins, depth, reps):
   return stats
 
 
+def _catboost_arm(X, y, n_bins, depth, reps, device):
+  from catboost import CatBoostRegressor
+
+  X_f = X.astype(np.float32)
+  sync = None
+  if device == "cuda":
+    import cupy as cp
+
+    sync = cp.cuda.Stream.null.synchronize
+  params = dict(
+    iterations=1,
+    depth=depth,
+    border_count=n_bins,
+    l2_leaf_reg=1.0,
+    learning_rate=1.0,
+    loss_function="RMSE",
+    task_type="GPU" if device == "cuda" else "CPU",
+    verbose=False,
+    allow_writing_files=False,
+  )
+  if device != "cuda":
+    params["thread_count"] = int(os.environ.get("PARAKEET_NUM_THREADS") or os.cpu_count() or 1)
+  quality = []
+
+  def fit_once():
+    model = CatBoostRegressor(**params)
+    model.fit(X_f, y)
+    return model
+
+  stats = time_callable(
+    fit_once,
+    repeats=reps,
+    sync=sync,
+    check=lambda model: quality.append(_checked_predictions(X_f, y, model.predict(X_f))),
+  )
+  stats["mse"] = quality[0]
+  return stats
+
+
 def run_benchmark(
   n_samples: int = 50_000,
   n_features: int = 16,
@@ -142,10 +186,18 @@ def run_benchmark(
   reps: int = 9,
   json_out: str | None = None,
   device="cpu",
+  scale: str | None = None,
 ):
+  if scale is not None:
+    cfg = make_scale_config(scale, SCALE_CONFIGS)
+    n_samples = cfg["n_samples"]
+    n_features = cfg["n_features"]
+    n_bins = cfg["n_bins"]
+    max_depth = cfg["max_depth"]
   report = {
     "machine": f"{platform.machine()} / {platform.system()} ({os.cpu_count()} cores)",
     "device": device,
+    "scale": scale or "default",
     "n_samples": n_samples,
     "n_features": n_features,
     "n_bins": n_bins,
@@ -161,10 +213,26 @@ def run_benchmark(
         arms["XGBoost (CUDA hist, 1 tree)"] = _cuda_xgboost(X_bin, y, n_bins, max_depth, reps)
       except Exception as exc:
         arms["XGBoost (CUDA hist, 1 tree)"] = {"error": f"{type(exc).__name__}: {exc}"}
+      try:
+        import catboost  # noqa: F401
+
+        arms["CatBoost (CUDA, 1 tree)"] = _catboost_arm(X_bin, y, n_bins, max_depth, reps, "cuda")
+      except ImportError:
+        pass
+      except Exception as exc:
+        arms["CatBoost (CUDA, 1 tree)"] = {"error": f"{type(exc).__name__}: {exc}"}
       report["datasets"][label] = arms
       continue
 
     X_f = X_bin.astype(np.float32)
+    try:
+      import catboost  # noqa: F401
+
+      arms["CatBoost (CPU, 1 tree)"] = _catboost_arm(X_bin, y, n_bins, max_depth, reps, "cpu")
+    except ImportError:
+      pass
+    except Exception as exc:
+      arms["CatBoost (CPU, 1 tree)"] = {"error": f"{type(exc).__name__}: {exc}"}
     try:
       from sklearn.ensemble import HistGradientBoostingRegressor
 
@@ -239,10 +307,11 @@ if __name__ == "__main__":
   ap.add_argument("--json", default=None)
   ap.add_argument("--repeats", type=int, default=9)
   ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  ap.add_argument("--scale", choices=tuple(SCALE_CONFIGS), default=None)
   ap.add_argument("--threads", type=int, default=None)
   args = ap.parse_args()
   if args.threads is not None:
     os.environ["PARAKEET_NUM_THREADS"] = str(args.threads)
     os.environ["OMP_NUM_THREADS"] = str(args.threads)
     par.config.num_threads = args.threads
-  run_benchmark(reps=args.repeats, json_out=args.json, device=args.device)
+  run_benchmark(reps=args.repeats, json_out=args.json, device=args.device, scale=args.scale)
