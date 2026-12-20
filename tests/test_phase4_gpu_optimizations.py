@@ -138,7 +138,8 @@ def _qkv_vg_jit(x, wq, wk, wv, gq, gk, gv):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator test requires POSIX")
-def test_piecewise_cp_async_and_multi_output_split_k_codegen():
+@pytest.mark.parametrize("tensor_cores", [True, False])
+def test_piecewise_cp_async_and_multi_output_split_k_codegen(tensor_cores):
   rng = np.random.default_rng(19)
   x = rng.standard_normal((128, 64)).astype(np.float32) * 0.1
   wq = rng.standard_normal((64, 64)).astype(np.float32) * 0.1
@@ -151,7 +152,7 @@ def test_piecewise_cp_async_and_multi_output_split_k_codegen():
   prev_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
   os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
   try:
-    with par.options(backend="cuda", device_threshold=1, tensor_cores=True, verify=False, blas=False):
+    with par.options(backend="cuda", device_threshold=1, tensor_cores=tensor_cores, verify=False, blas=False):
       spec, _, _ = _qkv_vg_jit._prepare((x, wq, wk, wv, gq, gk, gv), {}, "cuda")
       saw_multi_out_sk = False
       saw_partitioned_cp_async = False
@@ -159,15 +160,18 @@ def test_piecewise_cp_async_and_multi_output_split_k_codegen():
         p = k.device
         if p is None or p.loop.shared_tile is None:
           continue
-        sk = (p.extra.get("tiled") or {}).get("split_k")
+        sk = (p.extra.get("tiled") or {}).get("split_k" if tensor_cores else "simt_split_k")
         if sk and sk.get("out_buf_idx") == -2 and sk.get("out_buf_mask", 0) != 0:
+          assert sk["out_buf_mask"].bit_count() == 3
+          assert "atomicAdd(" in p.source[p.source.rfind('extern "C"') :]
           saw_multi_out_sk = True
         idx = p.source.find('extern "C" __global__')
         body = p.source[idx:] if idx >= 0 else ""
         if body.count("parakeet_cp_async_16") >= 12:
           saw_partitioned_cp_async = True
       assert saw_multi_out_sk, "horizontally-fused multi-output GEMM (dWq, dWk, dWv) should enable multi-output Split-K"
-      assert saw_partitioned_cp_async, "horizontally-fused 3-piece Select GEMM should emit cp.async_16 on all pieces"
+      if tensor_cores:
+        assert saw_partitioned_cp_async, "horizontally-fused 3-piece Select GEMM should emit cp.async_16 on all pieces"
   finally:
     if prev_sim is None:
       os.environ.pop("PARAKEET_CUDA_SIMULATE", None)

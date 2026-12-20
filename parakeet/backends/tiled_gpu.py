@@ -249,6 +249,22 @@ def _match_piecewise_pure_store_epilogue(
   defs = {s.var.uid: s.value for s in stmts[:-1] if isinstance(s, ir.Assign)}
   out_uids: list[int] = []
 
+  def _independent(expr: ir.Expr) -> bool:
+    # Partial sums must all choose the same destination. Inspect aliases too.
+    pending = [expr]
+    seen = set()
+    while pending:
+      for x in ir.walk_expr(pending.pop()):
+        if isinstance(x, (ir.Load, ir.RtCall)):
+          return False
+        if isinstance(x, ir.Var):
+          if x.uid == fold.result.uid:
+            return False
+          if x.uid in defs and x.uid not in seen:
+            pending.append(defs[x.uid])
+            seen.add(x.uid)
+    return True
+
   def _check_branch(block: list[ir.Stmt]) -> bool:
     clean = [s for s in block if not isinstance(s, ir.Comment)]
     if len(clean) != 1:
@@ -267,31 +283,34 @@ def _match_piecewise_pure_store_epilogue(
           break
       if not (isinstance(v, ir.Var) and v.uid == fold.result.uid):
         return False
-      if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(s.index)):
-        return False
-      if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(s.index)):
+      if not _independent(s.index):
         return False
       if s.buf.uid not in out_uids:
         out_uids.append(s.buf.uid)
       return True
     if isinstance(s, ir.If):
-      if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(s.cond)):
-        return False
-      if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(s.cond)):
+      if not _independent(s.cond):
         return False
       return _check_branch(s.then) and _check_branch(s.orelse)
     return False
 
   root_if = stmts[-1]
-  if any(isinstance(x, (ir.Load, ir.RtCall)) for x in ir.walk_expr(root_if.cond)):
-    return None
-  if any(isinstance(x, ir.Var) and x.uid == fold.result.uid for x in ir.walk_expr(root_if.cond)):
-    return None
-  if not (_check_branch(root_if.then) and _check_branch(root_if.orelse)):
+  if not _check_branch([root_if]):
     return None
   if len(out_uids) < 2:
     return None
   return stmts[:-1], root_if, out_uids
+
+
+def _split_k_output_mask(bufs: list[ir.Var], outputs: list[int]) -> int:
+  """The CUDA runtime can clear and accumulate at most 64 distinct output slots."""
+  slots = {v.uid: i for i, v in enumerate(bufs[:64])}
+  mask = 0
+  for uid in outputs:
+    if uid not in slots:
+      return 0
+    mask |= 1 << slots[uid]
+  return mask
 
 
 def _emit_piecewise_atomic_if(em: CFamilyEmitter, stmt: ir.If, lines: list[str], pad: str) -> None:
@@ -1153,22 +1172,9 @@ def _generate_matrix_unit_kernel(
         split_k_out_buf = b_i
         break
   elif piecewise_ep is not None:
-    mask = 0
-    all_found = True
-    for out_uid in piecewise_ep[2]:
-      found_bi = -1
-      for b_i, bv in enumerate(bufs):
-        if bv.uid == out_uid:
-          found_bi = b_i
-          break
-      if 0 <= found_bi < 64:
-        mask |= 1 << found_bi
-      else:
-        all_found = False
-        break
-    if all_found and mask:
+    split_k_out_mask = _split_k_output_mask(bufs, piecewise_ep[2])
+    if split_k_out_mask:
       split_k_out_buf = -2
-      split_k_out_mask = mask
   split_k_enabled = split_k_out_buf >= 0 or split_k_out_buf == -2
 
   # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
@@ -3075,8 +3081,11 @@ def _generate_shared_tile_kernel(
   lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
   lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
 
-  # Enable lock-free Split-K for pure float32 additive SIMT contractions on CUDA
+  # Single outputs may use a reduction workspace. For partitioned stores the
+  # same runtime mask as the matrix-unit path selects atomic accumulation.
   simt_pure_ep = None
+  simt_piecewise_ep = None
+  simt_split_k_mask = 0
   simt_split_k_out_buf = -1
   if (
     is_cuda
@@ -3096,7 +3105,13 @@ def _generate_shared_tile_kernel(
         if bv.uid == out_uid:
           simt_split_k_out_buf = b_i
           break
-  simt_split_k = simt_split_k_out_buf >= 0
+    elif cand_ep is None:
+      simt_piecewise_ep = _match_piecewise_pure_store_epilogue(plan, plan.mixed_folds[0])
+      if simt_piecewise_ep is not None:
+        simt_split_k_mask = _split_k_output_mask(bufs, simt_piecewise_ep[2])
+        if simt_split_k_mask:
+          simt_split_k_out_buf = -2
+  simt_split_k = simt_split_k_out_buf != -1
 
   # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
@@ -3428,6 +3443,15 @@ def _generate_shared_tile_kernel(
         lines.append(f"{ep_pad}}} else {{")
         lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
         lines.append(f"{ep_pad}}}")
+      elif simt_split_k and simt_piecewise_ep is not None:
+        prefix_ep, root_if, _ = simt_piecewise_ep
+        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+        em.block(prefix_ep, lines, ep_ind)
+        lines.append(f"{ep_pad}if (parakeet_split_k > 1) {{")
+        _emit_piecewise_atomic_if(em, root_if, lines, ep_pad + "  ")
+        lines.append(f"{ep_pad}}} else {{")
+        em.block([root_if], lines, ep_ind + 1)
+        lines.append(f"{ep_pad}}}")
       else:
         _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
         em.block(epilogue_stmts, lines, ep_ind)
@@ -3471,6 +3495,8 @@ def _generate_shared_tile_kernel(
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
       "out_buf_idx": simt_split_k_out_buf,
     }
+    if simt_split_k_mask:
+      tiled_meta["simt_split_k"]["out_buf_mask"] = simt_split_k_mask
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),
