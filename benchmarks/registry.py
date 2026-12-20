@@ -17,6 +17,89 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 GITHUB_BLOB_BASE = "https://github.com/iskandr/parakeet/blob/master"
 
 
+CATEGORIES: tuple[str, ...] = (
+  "dense_tensor",
+  "tabular",
+  "irregular_systems",
+  "compiler_ablation",
+)
+
+COMPARATOR_FAMILIES: tuple[str, ...] = (
+  "pytorch",
+  "torch_compile",
+  "jax",
+  "numba",
+  "numpy_scipy",
+  "cupy",
+  "pandas",
+  "polars",
+  "duckdb",
+  "pyarrow",
+  "cudf",
+  "triton_raw_gpu",
+  "domain",
+)
+
+_DOMAIN_TOKENS: tuple[str, ...] = (
+  "faiss",
+  "keops",
+  "pykeops",
+  "sklearn",
+  "scikit",
+  "xgboost",
+  "lightgbm",
+  "catboost",
+  "rdkit",
+  "biotite",
+  "biopython",
+  "parasail",
+  "edlib",
+  "rapidfuzz",
+  "isovar",
+  "xarray",
+  "salmon",
+)
+
+
+def classify_comparator_families(arm_label: str) -> set[str]:
+  """Map a benchmark arm label to canonical comparator family tags.
+
+  Returns an empty set for Parakeet arms.
+  """
+  low = arm_label.strip().lower()
+  if not low or low.startswith(("parakeet", "pk-", "pk_")):
+    return set()
+
+  families: set[str] = set()
+  if "triton" in low or "rawkernel" in low or "raw kernel" in low or "numba-cuda" in low or "numba cuda" in low:
+    families.add("triton_raw_gpu")
+  if "torch" in low:
+    families.add("pytorch")
+    if "compile" in low or "inductor" in low:
+      families.add("torch_compile")
+  if "jax" in low:
+    families.add("jax")
+  if "numba" in low and "cuda" not in low:
+    families.add("numba")
+  if "numpy" in low or "scipy" in low:
+    families.add("numpy_scipy")
+  if "cupy" in low and "triton_raw_gpu" not in families:
+    families.add("cupy")
+  if "pandas" in low and "cudf" not in low:
+    families.add("pandas")
+  if "polars" in low:
+    families.add("polars")
+  if "duckdb" in low:
+    families.add("duckdb")
+  if "pyarrow" in low:
+    families.add("pyarrow")
+  if "cudf" in low:
+    families.add("cudf")
+  if any(tok in low for tok in _DOMAIN_TOKENS):
+    families.add("domain")
+  return families
+
+
 @dataclass(frozen=True)
 class SourceRef:
   """A clickable link to a concrete implementation function or file in this repo."""
@@ -24,6 +107,16 @@ class SourceRef:
   label: str
   path: str
   symbol: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkloadComparatorRule:
+  """Per-workload comparator override when a suite mixes workload paradigms."""
+
+  workload_prefixes: tuple[str, ...]
+  required_gpu: tuple[str, ...]
+  required_cpu: tuple[str, ...]
+  not_applicable_reasons: tuple[tuple[str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -39,6 +132,11 @@ class BenchmarkSpec:
   parakeet_sources: tuple[SourceRef, ...]
   comparator_sources: tuple[SourceRef, ...]
   cpu_only_reason: str | None = None
+  category: str = "dense_tensor"
+  required_gpu_comparators: tuple[str, ...] = ()
+  required_cpu_comparators: tuple[str, ...] = ()
+  not_applicable_reasons: tuple[tuple[str, str, str], ...] = ()
+  workload_rules: tuple[WorkloadComparatorRule, ...] = ()
 
 
 SUITES: tuple[str, ...] = (
@@ -73,6 +171,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Irregular histories, packed tokens and grouped products",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
     parakeet_sources=(
       SourceRef("Event windows", "benchmarks/ragged_inputs.py", "windowed"),
       SourceRef("Token counts", "benchmarks/ragged_inputs.py", "token_sum"),
@@ -90,6 +191,25 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Periodic atomistic and molecular workloads",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
+    workload_rules=(
+      WorkloadComparatorRule(
+        workload_prefixes=("ingest",),
+        required_gpu=("domain",),
+        required_cpu=("domain",),
+        not_applicable_reasons=(
+          ("both", "pytorch", "SMILES parsing into Morgan fingerprints is an RDKit domain operation"),
+          ("both", "jax", "SMILES parsing into Morgan fingerprints is an RDKit domain operation"),
+        ),
+      ),
+      WorkloadComparatorRule(
+        workload_prefixes=("resident",),
+        required_gpu=("domain", "jax", "pytorch"),
+        required_cpu=("domain", "jax", "pytorch", "numba"),
+      ),
+    ),
     parakeet_sources=(
       SourceRef("Periodic image enumeration", "parakeet/atomistic.py", "periodic_neighbors"),
       SourceRef("Lennard-Jones energy", "parakeet/atomistic.py", "pair_energy"),
@@ -103,6 +223,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Typed postings and parallel lookups",
     supports_gpu=True,
     supports_cpu=True,
+    category="irregular_systems",
+    required_gpu_comparators=("cupy", "jax", "pytorch"),
+    required_cpu_comparators=("numpy_scipy", "numba", "jax", "pytorch"),
     parakeet_sources=(SourceRef("Compiled postings", "benchmarks/local_containers.py", "grouped_queries"),),
     comparator_sources=(SourceRef("Vectorized grouping", "benchmarks/local_containers.py", "vectorized"),),
   ),
@@ -113,6 +236,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Sparse products and alignment coverage",
     supports_gpu=True,
     supports_cpu=True,
+    category="tabular",
+    required_gpu_comparators=("cupy", "pytorch", "jax"),
+    required_cpu_comparators=("numpy_scipy", "numba", "pytorch", "jax"),
     parakeet_sources=(
       SourceRef("CSR row normalization", "parakeet/sparse.py", "normalize_rows"),
       SourceRef("Aligned-base coverage", "parakeet/alignment.py", "coverage"),
@@ -126,6 +252,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Labeled climate arrays",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("domain", "jax", "pytorch"),
+    required_cpu_comparators=("domain", "jax", "pytorch", "numba"),
     parakeet_sources=(SourceRef("Named temperature differences", "benchmarks/labeled_arrays.py", "tendency"),),
     comparator_sources=(SourceRef("Native xarray", "benchmarks/labeled_arrays.py", "run"),),
   ),
@@ -136,6 +265,10 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="One PyTorch function across compilers",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax"),
+    not_applicable_reasons=(("cpu", "numba", "Evaluates PyTorch tensor interop and autodiff compilers"),),
     parakeet_sources=(SourceRef("Shared projection", "benchmarks/torch_interop.py", "projection"),),
     comparator_sources=(SourceRef("torch.compile and eager", "benchmarks/torch_interop.py", "run"),),
   ),
@@ -146,6 +279,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Sub-byte sequence indexing",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch", "torch_compile"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
     parakeet_sources=(SourceRef("2-bit indexed gather", "benchmarks/packed_sequences.py", "gather"),),
     comparator_sources=(SourceRef("JAX packed gather", "benchmarks/packed_sequences.py", "run"),),
   ),
@@ -156,6 +292,20 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Dictionary label comparisons",
     supports_gpu=True,
     supports_cpu=True,
+    category="tabular",
+    required_gpu_comparators=("jax", "pytorch"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
+    workload_rules=(
+      WorkloadComparatorRule(
+        workload_prefixes=("native",),
+        required_gpu=("cudf",),
+        required_cpu=("pandas", "polars", "pyarrow"),
+        not_applicable_reasons=(
+          ("both", "jax", "Native pandas Categorical / Arrow DictionaryArray ingestion has no JAX type"),
+          ("both", "pytorch", "Native pandas Categorical / Arrow DictionaryArray ingestion has no PyTorch type"),
+        ),
+      ),
+    ),
     parakeet_sources=(SourceRef("Label equality", "benchmarks/dictionary_columns.py", "matches"),),
     comparator_sources=(SourceRef("pandas and JAX", "benchmarks/dictionary_columns.py", "run"),),
   ),
@@ -166,6 +316,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="N-dimensional causal wavefronts",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
     parakeet_sources=(SourceRef("3D stencil", "benchmarks/wavefront_stencils.py", "sweep"),),
     comparator_sources=(SourceRef("JAX rolling hyperplanes", "benchmarks/wavefront_stencils.py", "run"),),
   ),
@@ -176,6 +329,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Nested CSR log pooling and gradient",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
     parakeet_sources=(SourceRef("Two-level log pooling", "benchmarks/segmented_normalization.py", "pool"),),
     comparator_sources=(SourceRef("Sorted JAX segment reductions", "benchmarks/segmented_normalization.py", "run"),),
   ),
@@ -186,6 +342,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Distributive index-network planning",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("jax", "pytorch", "torch_compile"),
+    required_cpu_comparators=("jax", "pytorch", "numba"),
     parakeet_sources=(
       SourceRef("Product, reachability and bottleneck programs", "benchmarks/index_networks.py", "cases"),
     ),
@@ -198,6 +357,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Exact 1-NN search",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax", "cupy", "domain"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy", "domain"),
     parakeet_sources=(
       SourceRef("nearest_numpy / comp / par / exact_1nn", "examples/algebraic_gallery.py", "nearest_numpy"),
     ),
@@ -212,6 +374,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Gaussian / RBF kernel regression",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax", "cupy", "domain"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy", "domain"),
     parakeet_sources=(
       SourceRef("rbf_regression_numpy / helpers / comp / par", "examples/algebraic_gallery.py", "rbf_regression_numpy"),
     ),
@@ -226,6 +391,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Causal self-attention",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax", "cupy"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
     parakeet_sources=(
       SourceRef("causal_attention_numpy / helpers / par", "examples/algebraic_gallery.py", "causal_attention_numpy"),
     ),
@@ -240,6 +408,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="GBDT histogram split",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax", "cupy"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
     parakeet_sources=(
       SourceRef("gbdt_split_numpy / comp / par / loop", "examples/algebraic_gallery.py", "gbdt_split_numpy"),
     ),
@@ -254,6 +425,17 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="GBDT decision-tree training",
     supports_gpu=True,
     supports_cpu=True,
+    category="irregular_systems",
+    required_gpu_comparators=("domain",),
+    required_cpu_comparators=("domain",),
+    not_applicable_reasons=(
+      (
+        "both",
+        "pytorch",
+        "Histogram decision-tree induction uses dedicated GBDT libraries (XGBoost/LightGBM/CatBoost)",
+      ),
+      ("both", "jax", "Histogram decision-tree induction uses dedicated GBDT libraries (XGBoost/LightGBM/CatBoost)"),
+    ),
     parakeet_sources=(
       SourceRef("Parakeet BFS / BFS->DFS tree builders", "examples/cudatree_gbdt.py", "fit_cudatree_gbdt"),
     ),
@@ -268,6 +450,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Linear cross-entropy",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax", "cupy"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
     parakeet_sources=(
       SourceRef("cross_entropy_numpy / helpers / par", "examples/algebraic_gallery.py", "cross_entropy_numpy"),
     ),
@@ -280,6 +465,10 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="End-to-end nanoGPT training",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax"),
+    not_applicable_reasons=(("cpu", "numba", "Full Transformer reverse-mode AD + Adam step has no native Numba AD"),),
     parakeet_sources=(
       SourceRef("NanoGPT model", "examples/nanogpt.py", "loss"),
       SourceRef("batched & nn.Module train_step", "benchmarks/nanogpt_bench.py", "loss_batched"),
@@ -295,6 +484,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="CUDA compiler backends (NVRTC vs. nvcc vs. direct PTX)",
     supports_gpu=True,
     supports_cpu=False,
+    category="compiler_ablation",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=(),
     parakeet_sources=(
       SourceRef("direct PTX emitter", "parakeet/backends/ptx.py", None),
       SourceRef("CUDA driver & NVRTC/nvcc pipeline", "parakeet/backends/cuda.py", "CuPyDriver"),
@@ -310,6 +502,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="2D bilateral image filter",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba"),
     parakeet_sources=(
       SourceRef("bilateral_filter_par / comp", "examples/diverse_algorithms.py", "bilateral_filter_par"),
     ),
@@ -324,6 +519,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Sinkhorn optimal transport",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
     parakeet_sources=(
       SourceRef(
         "sinkhorn_precomp_numpy / sinkhorn_online_par", "examples/diverse_algorithms.py", "sinkhorn_precomp_numpy"
@@ -340,6 +538,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Lorenz-63 RK4 chaotic ODE ensemble",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
     parakeet_sources=(
       SourceRef("lorenz_rk4_par / lorenz_rk4_numpy", "examples/diverse_algorithms.py", "lorenz_rk4_par"),
     ),
@@ -354,6 +555,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="L2-regularized logistic regression",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy", "domain"),
     parakeet_sources=(
       SourceRef("logreg_train_fused_par / manual / grad", "examples/diverse_algorithms.py", "logreg_train_grad"),
     ),
@@ -368,6 +572,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Sparse graph PageRank, DTW, and HMM Viterbi",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "jax"),
+    required_cpu_comparators=("pytorch", "jax", "numba"),
     parakeet_sources=(
       SourceRef("pagerank_csr_par", "examples/diverse_algorithms.py", "pagerank_csr_par"),
       SourceRef("dtw_batch_par / viterbi_batch_par", "examples/diverse_algorithms.py", "dtw_batch_par"),
@@ -386,6 +593,9 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Scientific computing (Black-Scholes, Mandelbrot, N-Body, Jacobi, EMA, K-Means)",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "torch_compile", "jax"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba"),
     parakeet_sources=(
       SourceRef(
         "Black-Scholes / Mandelbrot / N-Body / Jacobi / EMA / K-Means",
@@ -404,6 +614,20 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Bioinformatics & structural biology (data-parallel GPU + CPU)",
     supports_gpu=True,
     supports_cpu=True,
+    category="dense_tensor",
+    required_gpu_comparators=("pytorch", "jax"),
+    required_cpu_comparators=("pytorch", "jax", "numba"),
+    workload_rules=(
+      WorkloadComparatorRule(
+        workload_prefixes=("gotoh", "edit_distance"),
+        required_gpu=("triton_raw_gpu",),
+        required_cpu=("numba", "domain"),
+        not_applicable_reasons=(
+          ("both", "pytorch", "Bit-parallel Myers edit distance & affine Gotoh DP use custom kernels/C SIMD libraries"),
+          ("both", "jax", "Bit-parallel Myers edit distance & affine Gotoh DP use custom kernels/C SIMD libraries"),
+        ),
+      ),
+    ),
     parakeet_sources=(
       SourceRef("myers / gotoh / kabsch_rmsd", "examples/bio_algorithms.py", "myers_edit_distance"),
       SourceRef("tanimoto / single_pass_pileup", "examples/bio_gallery.py", "tanimoto_nearest_hit"),
@@ -424,6 +648,13 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Bioinformatics k-mer indexing, FASTQ, and RNA-seq EM",
     supports_gpu=True,
     supports_cpu=True,
+    category="irregular_systems",
+    required_gpu_comparators=("triton_raw_gpu",),
+    required_cpu_comparators=("numba",),
+    not_applicable_reasons=(
+      ("both", "pytorch", "Open-addressed k-mer hash tables and rolling FASTQ parsers have no native PyTorch op"),
+      ("both", "jax", "Open-addressed k-mer hash tables and rolling FASTQ parsers have no native JAX primitive"),
+    ),
     parakeet_sources=(
       SourceRef("stream_map_long_reads", "examples/patro_longread_rna.py", "stream_map_long_reads"),
       SourceRef("fastq_kmers / rnaseq_quant_kmer_em", "examples/bio_extended.py", "fastq_kmers_rolling"),
@@ -439,6 +670,13 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="OpenVax Isovar RNA-seq variant assembly & translation",
     supports_gpu=True,
     supports_cpu=True,
+    category="irregular_systems",
+    required_gpu_comparators=("triton_raw_gpu",),
+    required_cpu_comparators=("numba", "domain"),
+    not_applicable_reasons=(
+      ("both", "pytorch", "Variable-length contig overlap assembly & codon translation has no dense tensor equivalent"),
+      ("both", "jax", "Variable-length contig overlap assembly & codon translation has no dense tensor equivalent"),
+    ),
     parakeet_sources=(
       SourceRef("partition / assemble / translate", "examples/isovar_assembly.py", "run_isovar_parakeet"),
     ),
@@ -451,6 +689,34 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     title="Tabular / pandas and idiomatic Python styles",
     supports_gpu=True,
     supports_cpu=True,
+    category="tabular",
+    required_gpu_comparators=("cudf",),
+    required_cpu_comparators=("pandas", "polars", "duckdb"),
+    not_applicable_reasons=(
+      (
+        "both",
+        "pytorch",
+        "Relational joins, merge_asof, and string pipelines use DataFrame engines (Polars/DuckDB/cuDF)",
+      ),
+      ("both", "jax", "Relational joins, merge_asof, and string pipelines use DataFrame engines (Polars/DuckDB/cuDF)"),
+    ),
+    workload_rules=(
+      WorkloadComparatorRule(
+        workload_prefixes=("record_portfolio", "gc_content"),
+        required_gpu=("pytorch", "jax"),
+        required_cpu=("pytorch", "jax", "numba", "numpy_scipy"),
+        not_applicable_reasons=(
+          ("both", "cudf", "Idiomatic array/record micro-workload uses array/JIT baselines rather than DataFrame SQL"),
+          ("cpu", "duckdb", "Idiomatic array/record micro-workload uses array/JIT baselines rather than DataFrame SQL"),
+        ),
+      ),
+      WorkloadComparatorRule(
+        workload_prefixes=("index_alignment", "range_alignment"),
+        required_gpu=("cudf",),
+        required_cpu=("pandas", "polars"),
+        not_applicable_reasons=(("cpu", "duckdb", "pandas Series index alignment is a DataFrame-library operation"),),
+      ),
+    ),
     parakeet_sources=(SourceRef("parakeet.pandas compiler adapter", "parakeet/pandas.py", None),),
     comparator_sources=(
       SourceRef("pandas / pyarrow / Parakeet tabular harness", "benchmarks/pandas_suite.py", "run_all"),
@@ -459,6 +725,53 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
 )
 
 BENCHMARKS_BY_ID: dict[str, BenchmarkSpec] = {b.id: b for b in BENCHMARKS}
+BENCHMARKS_BY_SUITE: dict[str, tuple[BenchmarkSpec, ...]] = {
+  s: tuple(b for b in BENCHMARKS if b.suite == s) for s in SUITES
+}
+
+
+def _spec_and_rule_for_workload(
+  stage: str, workload: str
+) -> tuple[BenchmarkSpec | None, WorkloadComparatorRule | None]:
+  specs = BENCHMARKS_BY_SUITE.get(stage, ())
+  if not specs:
+    return None, None
+  spec = specs[0]
+  low = workload.lower()
+  if len(specs) > 1:
+    if stage == "array":
+      match_id = "1nn" if low == "nn" else low
+      spec = BENCHMARKS_BY_ID.get(match_id, spec)
+    elif stage == "diverse":
+      if low.startswith(("pagerank", "dtw", "viterbi")):
+        spec = BENCHMARKS_BY_ID["graph_dp"]
+      else:
+        spec = BENCHMARKS_BY_ID.get(low.split("_", 1)[0], spec)
+    elif stage == "bio":
+      spec = BENCHMARKS_BY_ID["bio_cpu_seq" if low.startswith(("fastq", "patro", "rnaseq")) else "bio_gpu"]
+  for rule in spec.workload_rules:
+    if any(low.startswith(pfx) for pfx in rule.workload_prefixes):
+      return spec, rule
+  return spec, None
+
+
+def required_comparators_for_workload(stage: str, workload: str, device: str) -> tuple[str, ...]:
+  """Return required comparator families for ``(stage, workload)`` on ``device`` (``'gpu'`` or ``'cpu'``)."""
+  spec, rule = _spec_and_rule_for_workload(stage, workload)
+  if spec is None:
+    return ()
+  if rule is not None:
+    return rule.required_gpu if device == "gpu" else rule.required_cpu
+  return spec.required_gpu_comparators if device == "gpu" else spec.required_cpu_comparators
+
+
+def not_applicable_for_workload(stage: str, workload: str, device: str) -> dict[str, str]:
+  """Return ``{family: reason}`` for comparators explicitly marked N/A on ``device``."""
+  spec, rule = _spec_and_rule_for_workload(stage, workload)
+  if spec is None:
+    return {}
+  reasons = rule.not_applicable_reasons if rule is not None else spec.not_applicable_reasons
+  return {family: reason for tier, family, reason in reasons if tier in ("both", device)}
 
 
 @lru_cache(maxsize=64)

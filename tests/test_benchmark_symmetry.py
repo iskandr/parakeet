@@ -78,6 +78,60 @@ def test_benchmark_registry_source_links_resolve():
       assert url.startswith("https://github.com/iskandr/parakeet/blob/master/")
 
 
+def test_benchmark_registry_comparator_contract():
+  """Every BenchmarkSpec declares a valid category and valid comparator families."""
+  from benchmarks.registry import (
+    BENCHMARKS,
+    CATEGORIES,
+    COMPARATOR_FAMILIES,
+    classify_comparator_families,
+    not_applicable_for_workload,
+    required_comparators_for_workload,
+  )
+
+  valid_categories = set(CATEGORIES)
+  valid_families = set(COMPARATOR_FAMILIES)
+  for spec in BENCHMARKS:
+    assert spec.category in valid_categories, f"{spec.id} invalid category {spec.category!r}"
+    assert set(spec.required_gpu_comparators) <= valid_families, f"{spec.id} invalid GPU comparator"
+    assert set(spec.required_cpu_comparators) <= valid_families, f"{spec.id} invalid CPU comparator"
+    if spec.supports_gpu:
+      assert spec.required_gpu_comparators, f"{spec.id} must declare GPU comparators"
+    if spec.supports_cpu:
+      assert spec.required_cpu_comparators, f"{spec.id} must declare CPU comparators"
+    for tier, fam, reason in spec.not_applicable_reasons:
+      assert tier in ("gpu", "cpu", "both"), f"{spec.id} invalid N/A tier {tier!r}"
+      assert fam in valid_families, f"{spec.id} invalid N/A family {fam!r}"
+      assert reason.strip(), f"{spec.id} empty N/A reason"
+    for rule in spec.workload_rules:
+      assert rule.workload_prefixes, f"{spec.id} rule missing prefixes"
+      assert set(rule.required_gpu) <= valid_families
+      assert set(rule.required_cpu) <= valid_families
+      for tier, fam, reason in rule.not_applicable_reasons:
+        assert tier in ("gpu", "cpu", "both") and fam in valid_families and reason.strip()
+
+  # Workload-level overrides split numeric bio vs irregular sequence bio cleanly.
+  assert "pytorch" in required_comparators_for_workload("bio", "tanimoto_256x8192", "gpu")
+  assert "jax" in required_comparators_for_workload("bio", "tanimoto_256x8192", "gpu")
+  assert "triton_raw_gpu" in required_comparators_for_workload("bio", "gotoh_align_200x128", "gpu")
+  assert "jax" in not_applicable_for_workload("bio", "gotoh_align_200x128", "gpu")
+  assert "polars" in required_comparators_for_workload("pandas", "groupby_500k", "cpu")
+  assert "jax" in required_comparators_for_workload("pandas", "gc_content_10m", "gpu")
+
+  # Classifier maps arm labels cleanly and ignores Parakeet arms.
+  assert classify_comparator_families("Parakeet (par.parfor)") == set()
+  assert classify_comparator_families("torch.compile (CUDA)") == {"pytorch", "torch_compile"}
+  assert classify_comparator_families("PyTorch eager") == {"pytorch"}
+  assert classify_comparator_families("JAX jit (blocked GEMM)") == {"jax"}
+  assert classify_comparator_families("Numba (parallel)") == {"numba"}
+  assert classify_comparator_families("Numba-CUDA kernel") == {"triton_raw_gpu"}
+  assert classify_comparator_families("Triton (fused scan)") == {"triton_raw_gpu"}
+  assert classify_comparator_families("Polars (lazy)") == {"polars"}
+  assert classify_comparator_families("DuckDB (SQL)") == {"duckdb"}
+  assert classify_comparator_families("cuDF (GPU)") == {"cudf"}
+  assert classify_comparator_families("CatBoost (CUDA)") == {"domain"}
+
+
 def test_no_legacy_pk_env_vars_or_method_ids():
   """User-facing benchmark configs, docs, and remote launchers use PARAKEET_ / parakeet- names."""
   checked_files = [

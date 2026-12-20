@@ -48,6 +48,64 @@ def time_first_call(fn: Callable[[], Any], sync: Callable[[Any], None] | None = 
   return out, first_call_s, compilation
 
 
+def _cpu_model_name() -> str:
+  """Best-effort CPU model string for cross-machine provenance."""
+  try:
+    with open("/proc/cpuinfo", encoding="utf-8") as fh:
+      for line in fh:
+        if line.startswith("model name"):
+          return line.split(":", 1)[1].strip()
+  except OSError:
+    pass
+  if platform.system() == "Darwin":
+    try:
+      out = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+      if out:
+        return out
+    except Exception:  # noqa: BLE001
+      pass
+  return platform.processor() or platform.machine()
+
+
+def _detect_physical_cores() -> int | None:
+  """Return physical core count when reliably detectable, else ``None``."""
+  if platform.system() == "Darwin":
+    try:
+      val = int(subprocess.check_output(["sysctl", "-n", "hw.physicalcpu"], text=True).strip())
+      if val > 0:
+        return val
+    except Exception:  # noqa: BLE001
+      return None
+  try:
+    pairs: set[tuple[str, str]] = set()
+    phys_id = core_id = None
+    with open("/proc/cpuinfo", encoding="utf-8") as fh:
+      for line in fh:
+        if line.startswith("physical id"):
+          phys_id = line.split(":", 1)[1].strip()
+        elif line.startswith("core id"):
+          core_id = line.split(":", 1)[1].strip()
+        elif not line.strip():
+          if phys_id is not None and core_id is not None:
+            pairs.add((phys_id, core_id))
+          phys_id = core_id = None
+    if phys_id is not None and core_id is not None:
+      pairs.add((phys_id, core_id))
+    if pairs:
+      return len(pairs)
+  except OSError:
+    pass
+  return None
+
+
+def make_scale_config(scale: str, table: dict[str, dict[str, Any]]) -> dict[str, Any]:
+  """Select a validated scale preset (typically ``default`` or ``suite``)."""
+  if scale not in table:
+    valid = ", ".join(sorted(table))
+    raise ValueError(f"Unknown benchmark scale {scale!r}. Valid choices: {valid}")
+  return dict(table[scale])
+
+
 def time_callable(
   fn: Callable[[], Any],
   *,
@@ -55,8 +113,15 @@ def time_callable(
   warmup: int = 2,
   sync: Callable[[], None] | None = None,
   check: Callable[[Any], None] | None = None,
+  min_window_s: float = 0.0,
+  max_repeats: int = 100,
 ) -> dict[str, Any]:
-  """Measure first-call (compile + run) time, verify accuracy, and record warmed replicates."""
+  """Measure first-call (compile + run) time, verify accuracy, and record warmed replicates.
+
+  When ``min_window_s > 0``, sub-millisecond workloads automatically collect
+  additional samples (up to ``max_repeats``) until the cumulative timed window
+  reaches ``min_window_s`` so medians and IQRs remain stable.
+  """
   out, first_call_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
   if check is not None:
     check(out)
@@ -65,12 +130,16 @@ def time_callable(
     if sync is not None:
       sync()
   samples_ms: list[float] = []
-  for _ in range(repeats):
+  elapsed_s = 0.0
+  limit = max(repeats, max_repeats) if min_window_s > 0.0 else repeats
+  while len(samples_ms) < repeats or (min_window_s > 0.0 and elapsed_s < min_window_s and len(samples_ms) < limit):
     t1 = time.perf_counter()
     fn()
     if sync is not None:
       sync()
-    samples_ms.append(round((time.perf_counter() - t1) * 1e3, 4))
+    dt = time.perf_counter() - t1
+    elapsed_s += dt
+    samples_ms.append(round(dt * 1e3, 4))
   med, iqr = median_iqr(samples_ms)
   return {
     "first_call_s": round(first_call_s, 4),
@@ -95,27 +164,43 @@ def system_provenance(device: str = "cpu") -> dict[str, Any]:
     "scipy",
     "pandas",
     "pyarrow",
+    "polars",
+    "duckdb",
+    "cudf",
+    "triton",
+    "xarray",
     "faiss",
     "pykeops",
     "sklearn",
     "xgboost",
     "lightgbm",
+    "catboost",
+    "biotite",
+    "rdkit",
+    "rapidfuzz",
+    "edlib",
+    "parasail",
   ):
     try:
       mod = __import__(mod_name)
       pkgs[mod_name] = str(getattr(mod, "__version__", "installed"))
     except Exception:  # noqa: BLE001
       pass
-  return {
+  info: dict[str, Any] = {
     "device": device,
     "git_sha": git_sha(),
     "timestamp_utc": datetime.now(UTC).isoformat(),
     "platform": platform.platform(),
     "machine": platform.machine(),
+    "cpu_model": _cpu_model_name(),
     "python": platform.python_version(),
     "cpu_count": os.cpu_count() or 1,
     "packages": pkgs,
   }
+  phys = _detect_physical_cores()
+  if phys is not None:
+    info["physical_cores"] = phys
+  return info
 
 
 def write_json(path: str | Path, payload: dict[str, Any]) -> Path:
