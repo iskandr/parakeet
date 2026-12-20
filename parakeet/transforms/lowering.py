@@ -132,6 +132,7 @@ class Loops:
     block_resident=None,
     chained_scan=None,
     single_thread_blas: bool = False,
+    split_slice_rows: int = 0,
   ):
     """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
     if nchunks is None:
@@ -163,6 +164,7 @@ class Loops:
         block_resident=block_resident,
         chained_scan=chained_scan,
         single_thread_blas=single_thread_blas,
+        split_slice_rows=split_slice_rows,
       )
     )
     return nchunks
@@ -526,7 +528,7 @@ def lower_map(
     total,
     lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
     loc=s.loc, work=est, heavy=heavy, warp_reduce=s.warp_reduce, column_reduce=s.column_reduce,
-    block_resident=s.block_resident,
+    block_resident=s.block_resident, split_slice_rows=s.split_slice_rows,
   )  # fmt: skip
 
 

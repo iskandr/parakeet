@@ -52,9 +52,24 @@ cost an extra 432 ms and each later call saved 17.21 ms, giving 26 warm calls.
 Apply the calculation separately whenever a new dtype, rank or other
 specialization requires a fresh compilation.
 
+## Choosing a logistic regression implementation
+
+For [50 steps on 250,000 rows with 256 features](release-benchmarks.md#l2-regularized-logistic-regression),
+the [fused CUDA implementation](backends.md#cooperative-slice-reductions)
+computes each row's score and gradient together. The closed-form
+implementation uses separate matrix operations.
+
+In the [v1.54.2 paired A100 runs](https://github.com/iskandr/parakeet/releases/tag/v1.54.2),
+the first fused fit took 1.046 s, compared with 0.729 s for the closed-form
+fit. Each additional fit using the same specialization took 30.4 ms versus
+81.6 ms. At those medians, the closed-form implementation finishes sooner
+for up to seven fits. The fused version saves time from the eighth fit
+onward. The paired runs alternated versions on a single A100. The release
+table reports the independent full-suite run.
+
 ## Profiling a nanoGPT step on CUDA
 
-Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/nanogpt_profile.py#L100)
+Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v1.54.2/benchmarks/nanogpt_profile.py#L100)
 from a checkout with CUDA builds of JAX, PyTorch and CuPy. PyTorch records
 a separate step with CUPTI, which requires GPU profiling access.
 
@@ -74,26 +89,26 @@ combined device time.
 
 ## CPU microbenchmarks
 
-The v1.54.1 CPU run uses float64 inputs. Native backends report the best of
+The v1.54.2 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.2/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) |
 |---|---:|---:|---:|
-| tanh_rescale | 18.59 | 48.74 | 4.36 |
-| euclidean_norm | 13.60 | 4.82 | 0.91 |
-| arc_distance | 255.10 | 305.81 | 10.64 |
-| rosenbrock_derivative | 61.75 | 4.95 | 0.83 |
-| harris | 103.53 | 5.03 | 0.86 |
-| diffuse (20 steps) | 111.69 | 31.85 | 14.45 |
-| allpairs_distances | 345.60 | 13.57 | 0.91 |
-| convolution_3x3 | 95.74 | 21.38 | 1.23 |
-| julia set | 884.20 | 64.90 | 2.50 |
-| matmult 300x300 | 0.22 | 0.17 | 0.23 |
-| sum_loop | — | 2.46 | 0.59 |
-| growcut 64x64 | — | 3.14 | 0.30 |
+| tanh_rescale | 16.61 | 50.00 | 3.33 |
+| euclidean_norm | 12.42 | 4.54 | 0.89 |
+| arc_distance | 248.67 | 305.59 | 10.27 |
+| rosenbrock_derivative | 56.15 | 4.50 | 0.74 |
+| harris | 91.73 | 4.56 | 0.75 |
+| diffuse (20 steps) | 94.26 | 31.61 | 13.33 |
+| allpairs_distances | 329.86 | 13.37 | 0.79 |
+| convolution_3x3 | 74.66 | 21.30 | 1.13 |
+| julia set | 684.19 | 64.85 | 2.48 |
+| matmult 300x300 | 0.18 | 0.17 | 0.17 |
+| sum_loop | — | 2.13 | 0.54 |
+| growcut 64x64 | — | 3.13 | 0.28 |
 
 <!-- end CPU microbenchmarks -->
 
@@ -103,17 +118,17 @@ These float32 workloads compare the same Python source on an A100 and a
 separate 32-core CPU worker. The GPU and multicore columns report the best
 of two warmed calls. NumPy and single-core C use one timed call. A100 timings
 include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.1/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.54.2/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | A100 (ms) |
 |---|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 379.79 | 1,048.03 | 33.57 | 66.30 |
-| Julia set · 4096 x 4096 | — | 1,112.07 | 37.67 | 27.87 |
-| n-body forces · 16,384 bodies | — | 306.98 | 11.09 | 5.07 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,655.28 | 2,303.63 | 69.49 | 68.19 |
-| heat equation · 2048², 200 steps | 4,486.13 | 770.94 | 161.05 | 31.57 |
+| Black-Scholes · 20,000,000 options | 358.58 | 1,051.12 | 32.92 | 67.16 |
+| Julia set · 4096 x 4096 | — | 1,118.67 | 37.66 | 28.03 |
+| n-body forces · 16,384 bodies | — | 284.17 | 9.85 | 5.17 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,565.14 | 2,254.86 | 64.47 | 68.27 |
+| heat equation · 2048², 200 steps | 3,773.40 | 557.89 | 149.17 | 32.31 |
 
 <!-- end GPU showcase -->
 
@@ -131,9 +146,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 317.73 | 13.94 |
-| Tiled | 97.97 | 4.16 |
-| NumPy BLAS | — | 1.87 |
+| Untiled | 307.04 | 13.73 |
+| Tiled | 95.25 | 3.92 |
+| NumPy BLAS | — | 1.81 |
 
 <!-- end CPU tiling -->
 

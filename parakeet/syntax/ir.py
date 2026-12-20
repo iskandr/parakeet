@@ -380,6 +380,7 @@ class ParLoop(Stmt):
   block_resident: BlockResidentPlan | None = None  # optional GPU 1-CTA-per-lane SMEM-resident cooperative plan
   chained_scan: ChainedScanPlan | None = None  # optional GPU single-pass decoupled look-back scan plan
   single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
+  split_slice_rows: int = 0  # independent slices with a common subrange grid
 
 
 # ---- operators -------------------------------------------------------------
@@ -462,6 +463,7 @@ class IndexMap(Stmt):
   column_reduce: ColumnReducePlan | None = None
   block_resident: BlockResidentPlan | None = None
   schedule_hint: object | None = None
+  split_slice_rows: int = 0  # independent slices with a common subrange grid
 
 
 @dataclass(eq=False, slots=True)
