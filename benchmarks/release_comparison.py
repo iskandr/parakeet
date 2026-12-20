@@ -307,6 +307,89 @@ def _numba_cpu_adapter(task: str, args, num_threads: int):
       ("numba", lambda: nb_split(ids, grads, hess)),
     ]
 
+  if task == "causal":
+    nb_causal = _NUMBA_CPU_KERNELS.get("causal")
+    if nb_causal is None:
+
+      @numba.njit(parallel=True, fastmath=False)
+      def nb_causal(q, k, v):
+        bsz, n_heads, seq_len, dim = q.shape
+        out = np.empty_like(q)
+        scale = np.float32(1.0 / 8.0)
+        total_rows = bsz * n_heads * seq_len
+        for flat in numba.prange(total_rows):
+          b = flat // (n_heads * seq_len)
+          rem = flat - b * (n_heads * seq_len)
+          h = rem // seq_len
+          t = rem - h * seq_len
+          max_s = np.float32(-np.inf)
+          denom = np.float32(0.0)
+          acc = np.zeros(dim, dtype=np.float32)
+          for j in range(t + 1):
+            dot = np.float32(0.0)
+            for d in range(dim):
+              dot += q[b, h, t, d] * k[b, h, j, d]
+            s = dot * scale
+            if s > max_s:
+              sc = np.float32(np.exp(max_s - s)) if max_s > -np.inf else np.float32(0.0)
+              denom = denom * sc + np.float32(1.0)
+              for d in range(dim):
+                acc[d] = acc[d] * sc + v[b, h, j, d]
+              max_s = s
+            else:
+              w = np.float32(np.exp(s - max_s))
+              denom += w
+              for d in range(dim):
+                acc[d] += w * v[b, h, j, d]
+          inv_d = np.float32(1.0) / denom
+          for d in range(dim):
+            out[b, h, t, d] = acc[d] * inv_d
+        return out
+
+      _NUMBA_CPU_KERNELS["causal"] = nb_causal
+
+    q, k, v = args
+    return "numba-parallel", lambda: nb_causal(q, k, v)
+
+  if task == "cce":
+    nb_cce_tile = _NUMBA_CPU_KERNELS.get("cce_tile")
+    if nb_cce_tile is None:
+
+      @numba.njit(parallel=True, fastmath=False)
+      def nb_cce_tile(logits, targets):
+        n_rows, vocab = logits.shape
+        row_losses = np.empty(n_rows, dtype=np.float64)
+        for i in numba.prange(n_rows):
+          mx = logits[i, 0]
+          for j in range(1, vocab):
+            val = logits[i, j]
+            if val > mx:
+              mx = val
+          se = 0.0
+          for j in range(vocab):
+            se += np.exp(np.float64(logits[i, j] - mx))
+          row_losses[i] = np.log(se) - np.float64(logits[i, targets[i]] - mx)
+        total = 0.0
+        for i in range(n_rows):
+          total += row_losses[i]
+        return total
+
+      _NUMBA_CPU_KERNELS["cce_tile"] = nb_cce_tile
+
+    h, w, targets = args
+
+    def _run_nb_cce():
+      m = h.shape[0]
+      blk = 256
+      total = 0.0
+      for lo in range(0, m, blk):
+        hi = min(m, lo + blk)
+        logits = h[lo:hi] @ w
+        total += nb_cce_tile(logits, targets[lo:hi])
+      return np.float32(total / float(m))
+
+    return "numba-parallel", _run_nb_cce
+
   return None
 
 
@@ -462,22 +545,54 @@ def cpu_adapters(task: str, args, num_threads: int, *, include_loops: bool = Tru
 
     torch.set_num_threads(num_threads)
     targs = tuple(torch.from_numpy(a) for a in args)
+
+    def _torch_blocked_row_step(q_blk, y_mat, v_mat=None):
+      d = torch.cdist(q_blk, y_mat)
+      if v_mat is None:
+        return d.argmin(dim=1)
+      return torch.softmax(-d.square(), dim=1) @ v_mat
+
+    def _torch_blocked_eval(x_mat, y_mat, v_mat, step_fn, block_rows: int = 256):
+      outs = []
+      for lo in range(0, x_mat.shape[0], block_rows):
+        hi = min(x_mat.shape[0], lo + block_rows)
+        outs.append(step_fn(x_mat[lo:hi], y_mat) if v_mat is None else step_fn(x_mat[lo:hi], y_mat, v_mat))
+      return torch.cat(outs, dim=0).numpy()
+
     if task == "nn":
       if x.shape[0] * y.shape[0] * 4 <= 4_000_000_000:
-        yield "torch-cdist", lambda: torch.cdist(targs[0], targs[1]).argmin(dim=1).numpy()
+        fn_nn = lambda a, b: torch.cdist(a, b).argmin(dim=1)  # noqa: E731
+        yield "torch-cdist", lambda: fn_nn(targs[0], targs[1]).numpy()
+        torch.compiler.reset()
+        compiled_nn = torch.compile(fn_nn, fullgraph=True)
+        yield "torch-compile", lambda: compiled_nn(targs[0], targs[1]).numpy()
+      else:
+        yield "torch-blocked-gemm", lambda: _torch_blocked_eval(targs[0], targs[1], None, _torch_blocked_row_step)
+        torch.compiler.reset()
+        compiled_blk = torch.compile(lambda q, y_m: torch.cdist(q, y_m).argmin(dim=1), fullgraph=True)
+        yield "torch-compile-blocked", lambda: _torch_blocked_eval(targs[0], targs[1], None, compiled_blk)
     elif task == "rbf":
       if x.shape[0] * y.shape[0] * 4 <= 4_000_000_000:
 
-        def _torch_rbf():
-          d2 = torch.cdist(targs[0], targs[1]).pow(2)
-          w = torch.softmax(-d2, dim=1)
-          return (w @ targs[2]).numpy()
+        def _torch_rbf(a, b, val):
+          d2 = torch.cdist(a, b).square()
+          return torch.softmax(-d2, dim=1) @ val
 
-        yield "torch-cdist", _torch_rbf
+        yield "torch-cdist", lambda: _torch_rbf(*targs).numpy()
+        torch.compiler.reset()
+        compiled_rbf = torch.compile(_torch_rbf, fullgraph=True)
+        yield "torch-compile", lambda: compiled_rbf(*targs).numpy()
+      else:
+        yield "torch-blocked-gemm", lambda: _torch_blocked_eval(targs[0], targs[1], targs[2], _torch_blocked_row_step)
+        torch.compiler.reset()
+        compiled_blk = torch.compile(
+          lambda q, y_m, v_m: torch.softmax(-torch.cdist(q, y_m).square(), dim=1) @ v_m,
+          fullgraph=True,
+        )
+        yield "torch-compile-blocked", lambda: _torch_blocked_eval(targs[0], targs[1], targs[2], compiled_blk)
     elif task == "split":
 
-      def _torch_split():
-        ids_t, g_t, h_t = targs
+      def _torch_split_fn(ids_t, g_t, h_t):
         gh = torch.zeros(256, dtype=torch.float32).scatter_add_(0, ids_t, g_t)
         hh = torch.zeros(256, dtype=torch.float32).scatter_add_(0, ids_t, h_t)
         gl = gh.cumsum(0)
@@ -485,17 +600,31 @@ def cpu_adapters(task: str, args, num_threads: int, *, include_loops: bool = Tru
         gt, ht = gl[-1], hl[-1]
         gr, hr = gt - gl, ht - hl
         gain = (gl * gl) / (hl + 1.0) + (gr * gr) / (hr + 1.0)
-        best = int(gain.argmax().item())
-        return np.array([float(best), float(gain[best].item())], dtype=np.float32)
+        idx = gain.argmax()
+        return torch.stack((idx.to(torch.float32), gain.gather(0, idx.reshape(1))[0]))
 
-      yield "torch-scatter", _torch_split
+      yield "torch-scatter", lambda: _torch_split_fn(*targs).numpy()
+      torch.compiler.reset()
+      compiled_sp = torch.compile(_torch_split_fn, fullgraph=True)
+      yield "torch-compile", lambda: compiled_sp(*targs).numpy()
     elif task == "causal":
-      yield (
-        "torch-sdpa",
-        lambda: torch.nn.functional.scaled_dot_product_attention(*targs, is_causal=True).numpy(),
-      )
+
+      def _torch_sdpa_fn(q_t, k_t, v_t):
+        return torch.nn.functional.scaled_dot_product_attention(q_t, k_t, v_t, is_causal=True)
+
+      yield "torch-sdpa", lambda: _torch_sdpa_fn(*targs).numpy()
+      torch.compiler.reset()
+      compiled_sdpa = torch.compile(_torch_sdpa_fn, fullgraph=True)
+      yield "torch-compile", lambda: compiled_sdpa(*targs).numpy()
     elif task == "cce":
-      yield "torch-cross-entropy", lambda: torch.nn.functional.cross_entropy(targs[0] @ targs[1], targs[2]).numpy()
+
+      def _torch_cce_fn(h_t, w_t, tgt_t):
+        return torch.nn.functional.cross_entropy(h_t @ w_t, tgt_t)
+
+      yield "torch-cross-entropy", lambda: _torch_cce_fn(*targs).numpy()
+      torch.compiler.reset()
+      compiled_cce = torch.compile(_torch_cce_fn, fullgraph=True)
+      yield "torch-compile", lambda: compiled_cce(*targs).numpy()
   except ImportError:
     pass
 
@@ -729,6 +858,17 @@ def adapters(
     yield "torch-compile", lambda: compiled(*targs), _torch_sync, _torch_to_cpu
 
     if task in ("nn", "rbf"):
+
+      def _blocked_gpu(a, b, *val):
+        block_rows = 512
+        outs = []
+        for lo in range(0, a.shape[0], block_rows):
+          hi = min(a.shape[0], lo + block_rows)
+          d = torch.cdist(a[lo:hi], b)
+          outs.append(d.argmin(dim=1) if task == "nn" else torch.softmax(-d.square(), dim=-1) @ val[0])
+        return torch.cat(outs, dim=0)
+
+      yield "torch-blocked-gemm", lambda: _blocked_gpu(*targs), _torch_sync, _torch_to_cpu
 
       def formula(a, b, *val):
         d = ((a[:, None, :] - b[None, :, :]) ** 2).sum(-1)

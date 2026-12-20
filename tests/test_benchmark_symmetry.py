@@ -29,6 +29,41 @@ def test_scientific_suite_unified_cpu_gpu_runner():
     assert token in src, f"scientific_suite._run_suite missing {token}"
 
 
+def test_array_diverse_graph_baseline_coverage():
+  """release_comparison, diverse_suite, and graph_sequence_gpu wire full cross-framework arms."""
+  from benchmarks import graph_sequence_gpu, release_comparison
+
+  nb_src = inspect.getsource(release_comparison._numba_cpu_adapter)
+  for task in ('"nn"', '"rbf"', '"split"', '"causal"', '"cce"'):
+    assert task in nb_src, f"_numba_cpu_adapter missing {task}"
+  cpu_src = inspect.getsource(release_comparison.cpu_adapters)
+  for token in ("torch-blocked-gemm", "torch-compile-blocked", "torch-compile"):
+    assert token in cpu_src, f"cpu_adapters missing {token}"
+
+  for fn in (
+    diverse_suite.bench_bilateral,
+    diverse_suite.bench_sinkhorn,
+    diverse_suite.bench_logreg,
+    diverse_suite.bench_dtw,
+    diverse_suite.bench_viterbi,
+    diverse_suite.bench_lorenz,
+  ):
+    assert "PyTorch (torch.compile)" in inspect.getsource(fn), f"{fn.__name__} missing CPU torch.compile"
+  gpu_div_src = inspect.getsource(diverse_suite.run_gpu_suite)
+  assert gpu_div_src.count("PyTorch (CUDA torch.compile)") >= 4, "run_gpu_suite missing GPU torch.compile arms"
+
+  gs_src = inspect.getsource(graph_sequence_gpu.run_graph_sequence)
+  for token in (
+    "Parakeet (comprehension)",
+    "CuPy (CSR SpMV)",
+    "PyTorch (CUDA sparse CSR mm)",
+    "PyTorch (CUDA anti-diagonals)",
+    "PyTorch (CUDA batched vectorized)",
+    "PyTorch (CUDA torch.compile)",
+  ):
+    assert token in gs_src, f"graph_sequence_gpu missing {token}"
+
+
 def test_diverse_suite_shared_parakeet_variants():
   """CPU and GPU runners in diverse_suite share one PARAKEET_VARIANTS registry."""
   expected_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}

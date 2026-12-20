@@ -449,7 +449,12 @@ def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
     inv_2sr2 = -0.5 / (sigma_r * sigma_r)
     inv_2ss2 = -0.5 / (sigma_s * sigma_s)
 
-    def _torch_bf():
+    def _torch_bf_accum(wsum, vsum, nb, im, sp: float):
+      df = nb - im
+      wt = sp * torch.exp(df * df * inv_2sr2)
+      return wsum + wt, vsum + wt * nb
+
+    def _torch_bf(accum_fn):
       h, w = t_img.shape
       pad = F.pad(t_img.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
       wsum = torch.zeros_like(t_img)
@@ -458,13 +463,13 @@ def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
         for d_x in range(-radius, radius + 1):
           sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
           nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
-          df = nb - t_img
-          wt = sp * torch.exp(df * df * inv_2sr2)
-          wsum = wsum + wt
-          vsum = vsum + wt * nb
+          wsum, vsum = accum_fn(wsum, vsum, nb, t_img, sp)
       return (vsum / wsum).numpy()
 
-    _record(arms, "PyTorch (shifted stencil)", _torch_bf, repeats, _verify)
+    _record(arms, "PyTorch (shifted stencil)", lambda: _torch_bf(_torch_bf_accum), repeats, _verify)
+    torch.compiler.reset()
+    _tc_bf_accum = torch.compile(_torch_bf_accum)
+    _record(arms, "PyTorch (torch.compile)", lambda: _torch_bf(_tc_bf_accum), repeats, _verify)
 
   jax = _try_import("jax")
   if jax is not None:
@@ -598,7 +603,12 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
     tx = torch.from_numpy(x)
     ty = torch.from_numpy(y)
 
-    def _torch_sinkhorn():
+    def _torch_sk_step(c_mat, c_t, la, lb, f, g):
+      f = eps * (la - torch.logsumexp(c_mat + g.unsqueeze(0), dim=1))
+      g = eps * (lb - torch.logsumexp(c_t + f.unsqueeze(0), dim=1))
+      return f, g
+
+    def _torch_sinkhorn(step_fn):
       c_mat = torch.cdist(tx, ty).square() * (-1.0 / eps)
       c_t = c_mat.T.contiguous()
       la = torch.full((n,), -np.log(float(n)), dtype=torch.float32)
@@ -606,11 +616,13 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
       f = torch.zeros(n, dtype=torch.float32)
       g = torch.zeros(m, dtype=torch.float32)
       for _ in range(n_iters):
-        f = eps * (la - torch.logsumexp(c_mat + g.unsqueeze(0), dim=1))
-        g = eps * (lb - torch.logsumexp(c_t + f.unsqueeze(0), dim=1))
+        f, g = step_fn(c_mat, c_t, la, lb, f, g)
       return f.numpy(), g.numpy()
 
-    _record(arms, "PyTorch (cdist + logsumexp)", _torch_sinkhorn, repeats, _verify)
+    _record(arms, "PyTorch (cdist + logsumexp)", lambda: _torch_sinkhorn(_torch_sk_step), repeats, _verify)
+    torch.compiler.reset()
+    _tc_sk_step = torch.compile(_torch_sk_step)
+    _record(arms, "PyTorch (torch.compile)", lambda: _torch_sinkhorn(_tc_sk_step), repeats, _verify)
 
   jax = _try_import("jax")
   if jax is not None:
@@ -752,6 +764,28 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
 
     _record(arms, "PyTorch (autograd GD)", _torch_logreg, repeats, _verify)
 
+    def _torch_lr_loss(w, b, Xm, ym):
+      z = Xm @ w + b
+      return torch.nn.functional.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam * (w * w).sum()
+
+    _torch_lr_grad = torch.func.grad(_torch_lr_loss, argnums=(0, 1))
+
+    def _torch_lr_step(w, b, Xm, ym):
+      gw, gb = _torch_lr_grad(w, b, Xm, ym)
+      return w - lr * gw, b - lr * gb
+
+    torch.compiler.reset()
+    _tc_lr_step = torch.compile(_torch_lr_step)
+
+    def _torch_logreg_compiled():
+      w = torch.zeros(d, dtype=torch.float64)
+      b = torch.zeros((), dtype=torch.float64)
+      for _ in range(n_steps):
+        w, b = _tc_lr_step(w, b, tX, ty)
+      return w.numpy(), float(b.item())
+
+    _record(arms, "PyTorch (torch.compile)", _torch_logreg_compiled, repeats, _verify)
+
   jax = _try_import("jax")
   if jax is not None:
     import jax.numpy as jnp
@@ -877,6 +911,33 @@ def bench_dtw(repeats: int) -> dict:
 
     _record(arms, "PyTorch (anti-diagonal batched)", _torch_dtw, repeats, _verify)
 
+    t_i_idx = torch.arange(t_len + 1, dtype=torch.int64)
+
+    def _torch_dtw_diag_step(old, prev, x_t, y_t, d_idx):
+      j = d_idx - t_i_idx
+      west = prev
+      north = torch.roll(prev, 1, dims=1)
+      nw = torch.roll(old, 1, dims=1)
+      cost = (x_t[:, (t_i_idx - 1).clamp(0, t_len - 1)] - y_t[:, (j - 1).clamp(0, t_len - 1)]).square()
+      best = torch.minimum(west, torch.minimum(north, nw))
+      mask = (t_i_idx > 0) & (j > 0) & (j <= t_len)
+      nxt = torch.where(mask, cost + best, torch.full_like(prev, float("inf")))
+      return prev, nxt
+
+    torch.compiler.reset()
+    _tc_dtw_step = torch.compile(_torch_dtw_diag_step)
+
+    def _torch_dtw_compiled():
+      empty = torch.full((b_size, t_len + 1), float("inf"), dtype=torch.float64)
+      start = empty.clone()
+      start[:, 0] = 0.0
+      old, prev = start, empty
+      for d_idx in range(2, 2 * t_len + 1):
+        old, prev = _tc_dtw_step(old, prev, txs, tys, d_idx)
+      return torch.sqrt(prev[:, -1]).numpy()
+
+    _record(arms, "PyTorch (torch.compile)", _torch_dtw_compiled, repeats, _verify)
+
   jax = _try_import("jax")
   if jax is not None:
     import jax.numpy as jnp
@@ -987,15 +1048,18 @@ def bench_viterbi(repeats: int) -> dict:
     t_le = torch.from_numpy(log_emit)
     t_ar = torch.arange(b_size)
 
-    def _torch_viterbi():
+    def _torch_vit_step(dp, lt, emit_t):
+      sc = dp.unsqueeze(2) + lt.unsqueeze(0)
+      mx, arg = sc.max(dim=1)
+      return mx + emit_t, arg
+
+    def _torch_viterbi(step_fn):
       dp = t_li.unsqueeze(0) + t_le[:, 0, :]
       bp = torch.empty((b_size, t_len, k), dtype=torch.int64)
       bp[:, 0, :] = 0
       for t in range(1, t_len):
-        sc = dp.unsqueeze(2) + t_lt.unsqueeze(0)
-        mx, arg = sc.max(dim=1)
+        dp, arg = step_fn(dp, t_lt, t_le[:, t, :])
         bp[:, t, :] = arg
-        dp = mx + t_le[:, t, :]
       scores, last = dp.max(dim=1)
       paths = torch.empty((b_size, t_len), dtype=torch.int64)
       paths[:, -1] = last
@@ -1003,7 +1067,10 @@ def bench_viterbi(repeats: int) -> dict:
         paths[:, t - 1] = bp[t_ar, t, paths[:, t]]
       return paths.numpy(), scores.numpy()
 
-    _record(arms, "PyTorch (batched vectorized)", _torch_viterbi, repeats, _verify)
+    _record(arms, "PyTorch (batched vectorized)", lambda: _torch_viterbi(_torch_vit_step), repeats, _verify)
+    torch.compiler.reset()
+    _tc_vit_step = torch.compile(_torch_vit_step)
+    _record(arms, "PyTorch (torch.compile)", lambda: _torch_viterbi(_tc_vit_step), repeats, _verify)
 
   jax = _try_import("jax")
   if jax is not None:
@@ -1115,23 +1182,32 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
   if torch is not None:
     txyz = torch.from_numpy(init_xyz)
 
-    def _torch_lorenz():
+    hdt_c, sdt_c = 0.5 * dt, dt / 6.0
+
+    def _torch_lor_step(x, y, z):
+      k1x, k1y, k1z = sigma * (y - x), x * (rho - z) - y, x * y - beta * z
+      x2, y2, z2 = x + hdt_c * k1x, y + hdt_c * k1y, z + hdt_c * k1z
+      k2x, k2y, k2z = sigma * (y2 - x2), x2 * (rho - z2) - y2, x2 * y2 - beta * z2
+      x3, y3, z3 = x + hdt_c * k2x, y + hdt_c * k2y, z + hdt_c * k2z
+      k3x, k3y, k3z = sigma * (y3 - x3), x3 * (rho - z3) - y3, x3 * y3 - beta * z3
+      x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
+      k4x, k4y, k4z = sigma * (y4 - x4), x4 * (rho - z4) - y4, x4 * y4 - beta * z4
+      return (
+        x + sdt_c * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
+        y + sdt_c * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
+        z + sdt_c * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
+      )
+
+    def _torch_lorenz(step_fn):
       x, y, z = txyz[:, 0].clone(), txyz[:, 1].clone(), txyz[:, 2].clone()
-      hdt, sdt = 0.5 * dt, dt / 6.0
       for _ in range(n_steps):
-        k1x, k1y, k1z = sigma * (y - x), x * (rho - z) - y, x * y - beta * z
-        x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
-        k2x, k2y, k2z = sigma * (y2 - x2), x2 * (rho - z2) - y2, x2 * y2 - beta * z2
-        x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
-        k3x, k3y, k3z = sigma * (y3 - x3), x3 * (rho - z3) - y3, x3 * y3 - beta * z3
-        x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-        k4x, k4y, k4z = sigma * (y4 - x4), x4 * (rho - z4) - y4, x4 * y4 - beta * z4
-        x = x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
-        y = y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
-        z = z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+        x, y, z = step_fn(x, y, z)
       return torch.stack([x, y, z], dim=1).numpy()
 
-    _record(arms, "PyTorch (vectorized RK4)", _torch_lorenz, repeats, _verify)
+    _record(arms, "PyTorch (vectorized RK4)", lambda: _torch_lorenz(_torch_lor_step), repeats, _verify)
+    torch.compiler.reset()
+    _tc_lor_step = torch.compile(_torch_lor_step)
+    _record(arms, "PyTorch (torch.compile)", lambda: _torch_lorenz(_tc_lor_step), repeats, _verify)
 
   jax = _try_import("jax")
   if jax is not None:
@@ -1432,26 +1508,44 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     t_xyz = torch.from_numpy(xyz_lor).cuda()
     sg, rh, bt = 10.0, 28.0, 8.0 / 3.0
 
-    def _torch_lor_gpu(xyz):
+    hdt_g, sdt_g = 0.5 * dt, dt / 6.0
+
+    def _torch_lor_gpu_step(x, y, z):
+      k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
+      x2, y2, z2 = x + hdt_g * k1x, y + hdt_g * k1y, z + hdt_g * k1z
+      k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
+      x3, y3, z3 = x + hdt_g * k2x, y + hdt_g * k2y, z + hdt_g * k2z
+      k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
+      x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
+      k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
+      return (
+        x + sdt_g * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
+        y + sdt_g * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
+        z + sdt_g * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
+      )
+
+    def _torch_lor_gpu(xyz, step_fn):
       x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
-      hdt, sdt = 0.5 * dt, dt / 6.0
       for _ in range(steps_lor):
-        k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
-        x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
-        k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
-        x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
-        k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
-        x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-        k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
-        x = x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
-        y = y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
-        z = z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+        x, y, z = step_fn(x, y, z)
       return torch.stack([x, y, z], dim=1)
 
     _record(
       arms_lor,
       "PyTorch (CUDA eager)",
-      lambda: _torch_lor_gpu(t_xyz),
+      lambda: _torch_lor_gpu(t_xyz, _torch_lor_gpu_step),
+      repeats,
+      verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_lor, atol=1e-6, rtol=1e-6))
+      if ref_lor is not None
+      else None,
+      sync=_sync_cuda,
+    )
+    torch.compiler.reset()
+    _tc_lor_gpu_step = torch.compile(_torch_lor_gpu_step)
+    _record(
+      arms_lor,
+      "PyTorch (CUDA torch.compile)",
+      lambda: _torch_lor_gpu(t_xyz, _tc_lor_gpu_step),
       repeats,
       verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_lor, atol=1e-6, rtol=1e-6))
       if ref_lor is not None
@@ -1546,6 +1640,37 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
       arms_lr,
       "PyTorch (CUDA autograd)",
       _torch_lr_gpu,
+      repeats,
+      verify=(lambda out: _verify_lr_pair(out[0].detach().cpu().numpy(), out[1].detach().item()))
+      if ref_w_np is not None
+      else None,
+      sync=_sync_cuda,
+    )
+
+    def _torch_lr_gpu_loss(w, b, Xm, ym):
+      z = Xm @ w + b
+      return F.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam_v * (w * w).sum()
+
+    _torch_lr_gpu_grad = torch.func.grad(_torch_lr_gpu_loss, argnums=(0, 1))
+
+    def _torch_lr_gpu_step(w, b, Xm, ym):
+      gw, gb = _torch_lr_gpu_grad(w, b, Xm, ym)
+      return w - lr_v * gw, b - lr_v * gb
+
+    torch.compiler.reset()
+    _tc_lr_gpu_step = torch.compile(_torch_lr_gpu_step)
+
+    def _torch_lr_gpu_compiled():
+      w = torch.zeros(d_lr, dtype=torch.float64, device="cuda")
+      b = torch.zeros((), dtype=torch.float64, device="cuda")
+      for _ in range(st_lr):
+        w, b = _tc_lr_gpu_step(w, b, tX_lr, ty_lr)
+      return w, b
+
+    _record(
+      arms_lr,
+      "PyTorch (CUDA torch.compile)",
+      _torch_lr_gpu_compiled,
       repeats,
       verify=(lambda out: _verify_lr_pair(out[0].detach().cpu().numpy(), out[1].detach().item()))
       if ref_w_np is not None
