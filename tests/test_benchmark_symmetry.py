@@ -12,6 +12,23 @@ from tools import gen_benchmark_figures
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def test_scientific_suite_unified_cpu_gpu_runner():
+  """scientific_suite routes both run_all and run_gpu through one shared _run_suite."""
+  from benchmarks import scientific_suite
+
+  assert "_run_suite" in inspect.getsource(scientific_suite.run_all)
+  assert "_run_suite" in inspect.getsource(scientific_suite.run_gpu)
+  src = inspect.getsource(scientific_suite._run_suite)
+  for token in (
+    "PyTorch (torch.compile)",
+    "JAX (jit)",
+    "JAX (associative_scan)",
+    "Numba (parallel)",
+    "_build_torch_ema_fn",
+  ):
+    assert token in src, f"scientific_suite._run_suite missing {token}"
+
+
 def test_diverse_suite_shared_parakeet_variants():
   """CPU and GPU runners in diverse_suite share one PARAKEET_VARIANTS registry."""
   expected_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}
