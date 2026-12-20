@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.54.0</title>
+        <title>Changelog - Parakeet v1.54.1</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.54.0" class="md-header__button md-logo" aria-label="Parakeet v1.54.0" data-md-component="logo">
+    <a href=".." title="Parakeet v1.54.1" class="md-header__button md-logo" aria-label="Parakeet v1.54.1" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.54.0
+            Parakeet v1.54.1
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.54.0" class="md-nav__button md-logo" aria-label="Parakeet v1.54.0" data-md-component="logo">
+    <a href=".." title="Parakeet v1.54.1" class="md-nav__button md-logo" aria-label="Parakeet v1.54.1" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.54.0
+    Parakeet v1.54.1
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1541" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.54.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1540" class="md-nav__link">
@@ -3821,6 +3832,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1541" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.54.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1540" class="md-nav__link">
@@ -6012,6 +6034,10 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1541">1.54.1<a class="headerlink" href="#1541" title="Permanent link">&para;</a></h2>
+<ul>
+<li>CUDA attention reuses data across independent outputs. Long FP32 contractions can split work across more blocks when writing separate output buffers, including nanoGPT projection gradients. The new nanoGPT profiler compares GPU activity and first-step updates against JAX (<a href="https://github.com/iskandr/parakeet/pull/632">#632</a>).</li>
+</ul>
 <h2 id="1540">1.54.0<a class="headerlink" href="#1540" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Measure specialization and deferred CUDA preparation with <a href="https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation"><code>par.measure_compilation</code></a>. The release report separates both costs and shows cache reuse. Cached PTX kernels now retain the correct launch settings (<a href="https://github.com/iskandr/parakeet/pull/631">#631</a>).</li>
