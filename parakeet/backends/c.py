@@ -754,6 +754,8 @@ class HostEmitter(CFamilyEmitter):
         cost_c = f"-((({w}) > INT64_C(0)) ? ({w}) : INT64_C(1))"
       elif heavy:
         cost_c = "INT64_C(0)"
+      elif isinstance(work_expr, ir.Const) and work_expr.value > 1:
+        cost_c = self.expr(work_expr)
       else:
         cost_c = "INT64_C(1)"
       out.append(
@@ -2281,7 +2283,7 @@ class HostEmitter(CFamilyEmitter):
       for s in ir.walk_stmts(blk):
         if isinstance(s, ir.ParLoop) and isinstance(s.nchunks, ir.Var):
           on_device = self.device is not None and self.device.eligible(s)
-          self.loop_info[s.nchunks.uid] = (s.heavy, on_device, s.work if s.heavy else None)
+          self.loop_info[s.nchunks.uid] = (s.heavy, on_device, s.work)
 
     for sub_idx, sub in enumerate(fn.subfunctions):
       self._emit_subfunction(sub_idx, sub)

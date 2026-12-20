@@ -996,6 +996,9 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
     }
   } else {
     int64_t grain = rt->grain > 0 ? rt->grain : 1;
+    /* A positive cost weights flat maps. Keep the same maximum number
+       of workers and round up without multiplying the iteration count. */
+    grain = 1 + (grain - 1) / cost;
     want = rt->nthreads <= 1 ? 1 : rt->nthreads;
     if (want > total / grain) want = total / grain;
   }
