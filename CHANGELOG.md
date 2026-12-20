@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.54.2
+
+- CUDA can distribute each independent slice reduction across a warp, including the fused logistic regression example. The compiler keeps the general schedule when the combination or its initial value makes reordering unsafe ([#633](https://github.com/iskandr/parakeet/pull/633)).
+
 ## 1.54.1
 
 - CUDA attention reuses data across independent outputs. Long FP32 contractions can split work across more blocks when writing separate output buffers, including nanoGPT projection gradients. The new nanoGPT profiler compares GPU activity and first-step updates against JAX ([#632](https://github.com/iskandr/parakeet/pull/632)).
