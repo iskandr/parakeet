@@ -309,3 +309,23 @@ def test_pandas_suite_direct_real_pandas_objects():
   np.testing.assert_allclose(ema.values, ps.ewm(alpha=0.1, adjust=False).mean().to_numpy(), rtol=1e-7, atol=1e-12)
   np.testing.assert_allclose(ret.values, ps.pct_change(1).to_numpy(), equal_nan=True, rtol=1e-9, atol=1e-12)
   np.testing.assert_array_equal(flag.values, ps.isin([100.0, 105.0, 110.0]).to_numpy())
+
+
+def test_scientific_suite_tiny_runner_and_comparator_parity():
+  from benchmarks import scientific_suite
+
+  report = scientific_suite.run_all(threads=2, repeats=1, scale="tiny")
+  assert report["scale"] == "tiny"
+  assert set(report["workloads"]) == {
+    "black_scholes_2m",
+    "mandelbrot_1024",
+    "nbody_4096",
+    "jacobi_2d_1024",
+    "ema_scan_10m",
+    "kmeans_200k",
+  }
+  for wkey, w in report["workloads"].items():
+    for arm_name, arm in w["arms"].items():
+      assert "error" not in arm, f"{wkey} / {arm_name} failed: {arm.get('error')}"
+      assert arm.get("samples_ms"), f"{wkey} / {arm_name} missing samples"
+    assert any(a.startswith("Parakeet") for a in w["arms"]), f"{wkey} missing Parakeet arm"
