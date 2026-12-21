@@ -21,7 +21,7 @@ import platform
 import numpy as np
 
 import parakeet as par
-from benchmarks.harness import make_scale_config, time_callable
+from benchmarks.harness import make_scale_config, parakeet_only_mode, time_callable
 from examples.cudatree_gbdt import fit_cudatree_gbdt, fit_gbdt_bfs
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
@@ -205,9 +205,13 @@ def run_benchmark(
     "repeats": reps,
     "datasets": {},
   }
+  parakeet_only = parakeet_only_mode()
   for label, skewed in (("balanced", False), ("skewed", True)):
     X_bin, y, grads, hess = make_dataset(n_samples, n_features, n_bins, skewed=skewed)
     arms = _parakeet_arms(X_bin, y, grads, hess, n_bins, max_depth, reps, device)
+    if parakeet_only:
+      report["datasets"][label] = arms
+      continue
     if device == "cuda":
       try:
         arms["XGBoost (CUDA hist, 1 tree)"] = _cuda_xgboost(X_bin, y, n_bins, max_depth, reps)
@@ -305,7 +309,7 @@ def run_benchmark(
 if __name__ == "__main__":
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--json", default=None)
-  ap.add_argument("--repeats", type=int, default=9)
+  ap.add_argument("--repeats", type=int, default=5)
   ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
   ap.add_argument("--scale", choices=tuple(SCALE_CONFIGS), default=None)
   ap.add_argument("--threads", type=int, default=None)

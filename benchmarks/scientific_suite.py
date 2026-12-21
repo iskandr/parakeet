@@ -470,7 +470,10 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   return time_callable(fn, repeats=repeats, warmup=warmup, sync=sync, check=check)
 
 
-def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, scale: str = "default") -> dict:
+def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scale: str = "default") -> dict:
+  from benchmarks.harness import parakeet_only_mode
+
+  parakeet_only = parakeet_only_mode()
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   cuda = device == "cuda"
   parakeet_backend = "cuda" if cuda else "multicore"
@@ -490,6 +493,8 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
     machine = f"{platform.machine()} / {platform.system()} ({os.cpu_count()} cores)"
 
   def _try_arm(arms: dict, name: str, fn, *, sync=None, check=None, arm_repeats: int | None = None, warmup: int = 2):
+    if parakeet_only and not name.lower().startswith("parakeet"):
+      return
     try:
       arms[name] = time_callable(
         fn,
@@ -506,7 +511,7 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
     return par.to_device(arr, backend="cuda") if cuda else arr
 
   numba = None
-  if not cuda:
+  if not cuda and not parakeet_only:
     try:
       import numba as _numba
 
@@ -517,32 +522,34 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
 
   torch = None
   torch_sync = None
-  try:
-    import torch as _torch
+  if not parakeet_only:
+    try:
+      import torch as _torch
 
-    if not cuda:
-      _torch.set_num_threads(threads)
-      torch = _torch
-    elif _torch.cuda.is_available():
-      torch = _torch
-      torch_sync = _torch.cuda.synchronize
-  except ImportError:
-    pass
+      if not cuda:
+        _torch.set_num_threads(threads)
+        torch = _torch
+      elif _torch.cuda.is_available():
+        torch = _torch
+        torch_sync = _torch.cuda.synchronize
+    except ImportError:
+      pass
 
   jax = None
   jnp = None
   jax_dev = None
-  try:
-    import jax as _jax
-    import jax.numpy as _jnp
+  if not parakeet_only:
+    try:
+      import jax as _jax
+      import jax.numpy as _jnp
 
-    _jax.config.update("jax_enable_x64", True)
-    platform_name = "gpu" if cuda else "cpu"
-    devs = [d for d in _jax.devices() if d.platform == platform_name]
-    if devs:
-      jax, jnp, jax_dev = _jax, _jnp, devs[0]
-  except Exception:  # noqa: BLE001
-    pass
+      _jax.config.update("jax_enable_x64", True)
+      platform_name = "gpu" if cuda else "cpu"
+      devs = [d for d in _jax.devices() if d.platform == platform_name]
+      if devs:
+        jax, jnp, jax_dev = _jax, _jnp, devs[0]
+    except Exception:  # noqa: BLE001
+      pass
 
   def _to_host_torch(t):
     return t.detach().cpu().numpy()

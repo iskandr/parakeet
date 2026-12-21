@@ -54,27 +54,26 @@ DEFAULT_RATES: dict[str, dict[str, float]] = {
 # Approximate single-pass wall-clock weights (minutes) for balanced shard packing.
 SUITE_WEIGHTS: dict[str, dict[str, float]] = {
   "cpu": {
-    "array": 7.0,
-    "diverse": 8.0,
-    "nanogpt": 8.0,
-    "bio": 6.0,
-    "scientific": 4.0,
-    "pandas": 3.0,
-    "trees": 2.0,
-    "isovar": 1.0,
-    "_extras": 5.0,
+    "array": 3.0,
+    "diverse": 3.0,
+    "nanogpt": 3.0,
+    "bio": 2.5,
+    "scientific": 2.0,
+    "pandas": 1.5,
+    "trees": 1.0,
+    "isovar": 0.5,
+    "_extras": 3.0,
   },
   "gpu": {
-    "array": 6.0,
-    "diverse": 5.0,
-    "nanogpt": 5.0,
-    "bio": 4.0,
-    "scientific": 3.0,
-    "cuda_compilers": 2.0,
-    "pandas": 2.0,
-    "trees": 2.0,
-    "isovar": 1.0,
-    "_extras": 2.0,
+    "array": 3.0,
+    "diverse": 2.0,
+    "nanogpt": 4.0,
+    "bio": 2.0,
+    "scientific": 1.5,
+    "pandas": 1.5,
+    "trees": 1.0,
+    "isovar": 0.5,
+    "_extras": 1.5,
   },
 }
 
@@ -378,25 +377,28 @@ def build_remote_script(
   run_blocks: list[str] = []
   for mode_name, blas_val in modes:
     mode_dir = f'"$WORK/out_{mode_name}"'
+    parakeet_only_env = "PARAKEET_BENCH_ONLY_PARAKEET=1 " if (blas_mode == "both" and mode_name == "compiled") else ""
+    guide_baselines = "" if (blas_mode == "both" and mode_name == "compiled") else '", "--baselines'
+    showcase_baselines = "" if (blas_mode == "both" and mode_name == "compiled") else "--baselines "
     extras_block = ""
     if release_extras:
       if tier == "gpu":
         extras_block = f"""
-  PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_pairwise "$PY" -m benchmarks.gpu_pairwise_fold --output {mode_dir}/pairwise_cuda.json
-  PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_showcase "$PY" -m benchmarks.gpu_showcase --baselines --json {mode_dir}/showcase_cuda.json
+  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_pairwise "$PY" -m benchmarks.gpu_pairwise_fold --output {mode_dir}/pairwise_cuda.json
+  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_showcase "$PY" -m benchmarks.gpu_showcase {showcase_baselines}--json {mode_dir}/showcase_cuda.json
 """
       else:
         extras_block = f"""
-  PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_shape_reuse \\
+  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_shape_reuse \\
     "$PY" -m benchmarks.release_comparison cpu {mode_dir}/shape_reuse_cpu.json --scale release --threads {threads} --all-tasks
-  PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_guide \\
+  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_guide \\
     "$PY" -c '
 import json, pathlib, sys, time, numpy as np, parakeet as par
 from benchmarks import gpu_showcase, run as bench_run
 def mm(x, y):
   return x @ y
-micro = bench_run.main(["--repeat", "5", "--baselines"])
-show = gpu_showcase.main(["--repeat", "2", "--baselines"])
+micro = bench_run.main(["--repeat", "5{guide_baselines}"])
+show = gpu_showcase.main(["--repeat", "2{guide_baselines}"])
 rng = np.random.default_rng(0)
 a = rng.standard_normal((1024, 1024))
 b = rng.standard_normal((1024, 1024))
@@ -419,7 +421,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({{"microbenchmarks": micro, "til
       f"""
 mkdir -p {mode_dir}
 T0=$(date +%s.%N)
-PARAKEET_BLAS={blas_val} "$PY" -m benchmarks \\
+{parakeet_only_env}PARAKEET_BLAS={blas_val} "$PY" -m benchmarks \\
   --benchmarks "{benchmarks}" \\
   --device {device} \\
   --scale {scale} \\

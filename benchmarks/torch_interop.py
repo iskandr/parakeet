@@ -624,41 +624,44 @@ def run(device, threads, repeats, *, failure_output=None, scale: str = "default"
       raise AssertionError("tensor projection requires resident CUDA execution")
     return out
 
+  from benchmarks.harness import parakeet_only_mode
+
+  parakeet_only = parakeet_only_mode()
   with (
     torch.no_grad(),
     par.options(
       backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
     ),
   ):
-    compiled = torch.compile(projection, fullgraph=True)
+    proj_targets = [("Parakeet (native torch.Tensor)", pk)]
+    if not parakeet_only:
+      compiled = torch.compile(projection, fullgraph=True)
+      proj_targets.extend([("PyTorch eager", first_eager), ("torch.compile", lambda: compiled(*args))])
     arms = {
       label: time_callable(f, repeats=repeats, sync=sync, check=lambda value, arm=label: check(value, arm))
-      for label, f in (
-        ("Parakeet (native torch.Tensor)", pk),
-        ("PyTorch eager", first_eager),
-        ("torch.compile", lambda: compiled(*args)),
-      )
+      for label, f in proj_targets
     }
-    try:
-      import jax
-      import jax.numpy as jnp
+    if not parakeet_only:
+      try:
+        import jax
+        import jax.numpy as jnp
 
-      jdev = jax.devices("gpu" if cuda else "cpu")[0]
-      jx, jw, jb = jax.device_put((x, weight, bias), jdev)
+        jdev = jax.devices("gpu" if cuda else "cpu")[0]
+        jx, jw, jb = jax.device_put((x, weight, bias), jdev)
 
-      @jax.jit
-      def _jx_proj(xa, wa, ba):
-        return jnp.mean(jnp.tanh(jnp.matmul(xa, wa.T, precision=jax.lax.Precision.HIGHEST) + ba), axis=-1)
+        @jax.jit
+        def _jx_proj(xa, wa, ba):
+          return jnp.mean(jnp.tanh(jnp.matmul(xa, wa.T, precision=jax.lax.Precision.HIGHEST) + ba), axis=-1)
 
-      arms["JAX (jit)"] = time_callable(
-        lambda: jax.block_until_ready(_jx_proj(jx, jw, jb)),
-        repeats=repeats,
-        check=lambda out: np.testing.assert_allclose(
-          np.asarray(out), expected, rtol=_PROJECTION_RTOL, atol=_PROJECTION_ATOL
-        ),
-      )
-    except ImportError:
-      pass
+        arms["JAX (jit)"] = time_callable(
+          lambda: jax.block_until_ready(_jx_proj(jx, jw, jb)),
+          repeats=repeats,
+          check=lambda out: np.testing.assert_allclose(
+            np.asarray(out), expected, rtol=_PROJECTION_RTOL, atol=_PROJECTION_ATOL
+          ),
+        )
+      except ImportError:
+        pass
     if cuda:
       stream = torch.cuda.Stream()
       stream.wait_stream(torch.cuda.current_stream())

@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 import parakeet as par
-from benchmarks.harness import time_first_call
+from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.diverse_algorithms import (
   bilateral_filter_comp,
   bilateral_filter_par,
@@ -76,19 +76,24 @@ PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
 def _time_fn(fn, repeats: int, sync=None) -> dict:
   """Measure first-call (compile + run) time, then warmed median/IQR."""
   out, first_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
-  # Extra warmup (skip if a single slow CPU baseline already exceeded 25s)
-  if first_s <= 25.0:
+  if first_s <= 2.0:
     fn()
     if sync is not None:
       sync()
-  eff_repeats = min(repeats, 3) if first_s > 12.0 else repeats
+  eff_repeats = max(1, int(repeats))
   samples_ms: list[float] = []
-  for _ in range(eff_repeats):
+  while len(samples_ms) < eff_repeats:
     t1 = time.perf_counter()
     fn()
     if sync is not None:
       sync()
-    samples_ms.append((time.perf_counter() - t1) * 1e3)
+    dt = time.perf_counter() - t1
+    samples_ms.append(dt * 1e3)
+    if len(samples_ms) == 1:
+      if dt > 10.0:
+        eff_repeats = 1
+      elif dt > 2.0:
+        eff_repeats = min(eff_repeats, 2)
   samples_ms.sort()
   med = statistics.median(samples_ms)
   q1 = samples_ms[len(samples_ms) // 4]
@@ -108,6 +113,8 @@ def _strip_out(arm: dict) -> dict:
 
 
 def _record(arms: dict, name: str, fn, repeats: int, verify=None, sync=None):
+  if parakeet_only_mode() and not name.lower().startswith("parakeet"):
+    return None
   try:
     res = _time_fn(fn, repeats, sync=sync)
     if verify is not None:
@@ -631,7 +638,7 @@ def bench_pagerank(repeats: int) -> dict:
 
 def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
   if scale == "suite":
-    size, radius = 6144, 6
+    size, radius = 3072, 6
   else:
     size, radius = 512, 3
   win = 2 * radius + 1
@@ -774,7 +781,7 @@ def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
 
 def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
   if scale == "suite":
-    n, m, d, eps, n_iters = 4096, 4096, 16, 0.5, 60
+    n, m, d, eps, n_iters = 2048, 2048, 16, 0.5, 60
   else:
     n, m, d, eps, n_iters = 2048, 2048, 16, 0.5, 20
   print(f"\n[3/7] Log-Stabilized Sinkhorn Optimal Transport ({n:,} x {m:,}, D={d}, {n_iters} iters)")
@@ -803,7 +810,7 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
       ref_f, ref_g = out
 
   scipy_sp = _try_import("scipy.special")
-  if scipy_sp is not None:
+  if scipy_sp is not None and scale != "suite":
     from scipy.spatial.distance import cdist
     from scipy.special import logsumexp
 
@@ -912,7 +919,7 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
 
 def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
   if scale == "suite":
-    n, d, lr, lam, n_steps = 250_000, 256, 0.5, 1e-3, 50
+    n, d, lr, lam, n_steps = 100_000, 128, 0.5, 1e-3, 50
   else:
     n, d, lr, lam, n_steps = 100_000, 64, 0.5, 1e-3, 50
   print(f"\n[4/7] L2-Regularized Logistic Regression ({n:,} x {d}, {n_steps} GD steps)")
@@ -1262,7 +1269,7 @@ def bench_viterbi(repeats: int) -> dict:
 
 def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
   if scale == "suite":
-    n, dt, n_steps = 2_000_000, 0.01, 500
+    n, dt, n_steps = 1_000_000, 0.01, 500
   else:
     n, dt, n_steps = 100_000, 0.01, 500
   print(f"\n[7/7] Batched RK4 Lorenz Chaotic ODE Ensemble ({n:,} trajectories x {n_steps} steps)")
@@ -1315,7 +1322,8 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
       z += sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
     return np.stack([x, y, z], axis=1)
 
-  _record(arms, "NumPy (vectorized RK4)", _np_lorenz, repeats, _verify)
+  if scale != "suite":
+    _record(arms, "NumPy (vectorized RK4)", _np_lorenz, repeats, _verify)
 
   numba = _try_import("numba")
   if numba is not None:
@@ -1405,7 +1413,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
 
   with par.options(backend="cuda"):
     # 1. Bilateral
-    bf_size, radius = (6144, 6) if scale == "suite" else (1024, 3)
+    bf_size, radius = (3072, 6) if scale == "suite" else (1024, 3)
     bf_win = 2 * radius + 1
     print(f"\n[GPU 1/4] 2D Bilateral Image Filter ({bf_size:,} x {bf_size:,}, {bf_win}x{bf_win})")
     rng = np.random.default_rng(1)
@@ -1480,7 +1488,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     }
 
     # 2. Sinkhorn
-    n_sk, d_sk, eps, it_sk = (4096, 16, 0.5, 60) if scale == "suite" else (4096, 16, 0.5, 20)
+    n_sk, d_sk, eps, it_sk = (2048, 16, 0.5, 60) if scale == "suite" else (2048, 16, 0.5, 20)
     print(f"\n[GPU 2/4] Sinkhorn Optimal Transport ({n_sk:,} x {n_sk:,}, D={d_sk}, {it_sk} iters)")
     x_sk = rng.standard_normal((n_sk, d_sk)).astype(np.float32)
     y_sk = rng.standard_normal((n_sk, d_sk)).astype(np.float32)
@@ -1554,7 +1562,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     }
 
     # 3. Lorenz RK4
-    n_lor, dt, steps_lor = (2_000_000, 0.01, 500) if scale == "suite" else (250_000, 0.01, 500)
+    n_lor, dt, steps_lor = (1_000_000, 0.01, 500) if scale == "suite" else (250_000, 0.01, 500)
     print(f"\n[GPU 3/4] Batched RK4 Lorenz ODE Ensemble ({n_lor:,} trajectories x {steps_lor} steps)")
     xyz_lor = rng.uniform(-10.0, 10.0, size=(n_lor, 3))
     d_xyz = par.to_device(xyz_lor, backend="cuda")
@@ -1618,7 +1626,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     workloads[lor_key] = {"label": f"Batched RK4 Lorenz ODE ({n_lor:,} × {steps_lor}, GPU)", "arms": arms_lor}
 
     # 4. Logistic Regression
-    n_lr, d_lr, lr_v, lam_v, st_lr = (250_000, 256, 0.5, 1e-3, 50) if scale == "suite" else (200_000, 64, 0.5, 1e-3, 50)
+    n_lr, d_lr, lr_v, lam_v, st_lr = (100_000, 128, 0.5, 1e-3, 50) if scale == "suite" else (200_000, 64, 0.5, 1e-3, 50)
     print(f"\n[GPU 4/4] L2-Regularized Logistic Regression ({n_lr:,} x {d_lr}, {st_lr} GD steps)")
     X_lr = rng.standard_normal((n_lr, d_lr))
     w_t = rng.standard_normal(d_lr) * 0.4
@@ -1709,7 +1717,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
 
 def main() -> None:
   ap = argparse.ArgumentParser(description="Run diverse algorithm head-to-head benchmarks")
-  ap.add_argument("--repeats", type=int, default=7)
+  ap.add_argument("--repeats", type=int, default=5)
   ap.add_argument("--gpu", action="store_true", help="Run GPU subset on CUDA (A100)")
   ap.add_argument("--scale", choices=("default", "suite"), default="default")
   ap.add_argument("--json", type=str, default=None, help="Output JSON path")

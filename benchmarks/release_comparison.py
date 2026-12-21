@@ -39,29 +39,40 @@ def cases(scale: str = "release"):
   rng = np.random.default_rng(123)
   if scale in ("large", "suite"):
     if scale == "suite":
-      n, m, d = 24576, 98304, 32
-      attn_shape = (3, 8, 16, 4096, 64)
-      cce_m, cce_k, cce_v = 16384, 512, 65536
-      split_n = 40_000_000
+      n_nn, m_nn, d = 12288, 49152, 32
+      n_rbf, m_rbf = 8192, 32768
+      attn_shape = (3, 8, 16, 2048, 64)
+      cce_m, cce_k, cce_v = 8192, 512, 32768
+      split_n = 16_000_000
     else:
-      n, m, d = 16384, 65536, 32
+      n_nn, m_nn, d = 16384, 65536, 32
+      n_rbf, m_rbf = n_nn, m_nn
       attn_shape = (3, 4, 16, 4096, 64)
       cce_m, cce_k, cce_v = 4096, 512, 65536
       split_n = 10_000_000
 
-    x = rng.standard_normal((n, d), dtype=np.float32)
-    y = rng.standard_normal((m, d), dtype=np.float32)
-    v = rng.standard_normal((m, 4), dtype=np.float32)
-    sample_idx = np.linspace(0, n - 1, 64, dtype=np.int64)
-    y64, v64 = y.astype("d"), v.astype("d")
-    nn_ref, rbf_ref = [], []
-    for q_row in x[sample_idx]:
-      dist = np.square(y64 - q_row).sum(1)
-      nn_ref.append(dist.argmin())
+    x_nn = rng.standard_normal((n_nn, d), dtype=np.float32)
+    y_nn = rng.standard_normal((m_nn, d), dtype=np.float32)
+    sample_nn = np.linspace(0, n_nn - 1, 64, dtype=np.int64)
+    y_nn64 = y_nn.astype("d")
+    nn_ref = [np.square(y_nn64 - q_row).sum(1).argmin() for q_row in x_nn[sample_nn]]
+    yield "nn", (x_nn, y_nn), (sample_nn, np.asarray(nn_ref))
+
+    if (n_rbf, m_rbf) == (n_nn, m_nn):
+      x_rbf, y_rbf, sample_rbf, y_rbf64 = x_nn, y_nn, sample_nn, y_nn64
+    else:
+      x_rbf = rng.standard_normal((n_rbf, d), dtype=np.float32)
+      y_rbf = rng.standard_normal((m_rbf, d), dtype=np.float32)
+      sample_rbf = np.linspace(0, n_rbf - 1, 64, dtype=np.int64)
+      y_rbf64 = y_rbf.astype("d")
+    v_rbf = rng.standard_normal((m_rbf, 4), dtype=np.float32)
+    v64 = v_rbf.astype("d")
+    rbf_ref = []
+    for q_row in x_rbf[sample_rbf]:
+      dist = np.square(y_rbf64 - q_row).sum(1)
       p = np.exp(dist.min() - dist)
       rbf_ref.append((p @ v64) / p.sum())
-    yield "nn", (x, y), (sample_idx, np.asarray(nn_ref))
-    yield "rbf", (x, y, v), (sample_idx, np.asarray(rbf_ref))
+    yield "rbf", (x_rbf, y_rbf, v_rbf), (sample_rbf, np.asarray(rbf_ref))
 
     q, k, va = rng.standard_normal(attn_shape, dtype=np.float32) * np.float32(0.2)
     t_len = attn_shape[3]
@@ -473,6 +484,11 @@ def cpu_adapters(task: str, args, num_threads: int, *, include_loops: bool = Tru
     for name, fn in _parakeet_implementations(task, include_loops=include_loops):
       yield name, (lambda f=fn, a=args, ex=extra: f(*a, *ex))
 
+  from benchmarks.harness import parakeet_only_mode
+
+  if parakeet_only_mode():
+    return
+
   try:
     nb = _numba_cpu_adapter(task, args, num_threads)
     if isinstance(nb, list):
@@ -747,6 +763,10 @@ def adapters(
   if provider == "cpu":
     for name, fn in cpu_adapters(task, host, num_threads, include_loops=include_loops):
       yield name, fn, _noop_sync, np.asarray
+    from benchmarks.harness import parakeet_only_mode
+
+    if parakeet_only_mode():
+      return
     try:
       import torch  # noqa: F401
 
@@ -781,6 +801,10 @@ def adapters(
       for name, fn in _parakeet_implementations(task, include_loops=False):
         yield name, (lambda f=fn, a=dargs, ex=extra: f(*a, *ex)), sync, pk.to_host
 
+    from benchmarks.harness import parakeet_only_mode
+
+    if parakeet_only_mode():
+      return
     cp_args = tuple(cp.asarray(a) for a in host)
     yield "cupy", lambda: broadcast(cp, task, cp_args), sync, cp.asnumpy
     return
@@ -943,8 +967,7 @@ def run(
             np.testing.assert_allclose(actual_cmp, ref_vals, atol=atol, rtol=rtol)
           item["max_abs_error"] = float(np.abs(actual_cmp - ref_vals).max())
 
-          is_slow_cpu = provider == "cpu" and item["first_call_s"] > 10.0
-          n_warm = 0 if is_slow_cpu else (1 if (provider == "cpu" and scale in ("large", "suite")) else 3)
+          n_warm = 0 if item["first_call_s"] > 2.0 else 1
           for _ in range(n_warm):
             sync(call())
 
@@ -956,18 +979,18 @@ def run(
             device = CudaDevice.get()
             counters = (device.launches, device.uploads, device.downloads)
 
-          n_samples = (
-            repeats
-            if repeats is not None
-            else (5 if (provider == "cpu" and scale in ("large", "suite")) else (11 if provider == "cpu" else 21))
-          )
-          if is_slow_cpu:
-            n_samples = min(n_samples, 3)
+          n_samples = repeats if repeats is not None else 5
           samples = []
-          for _ in range(n_samples):
+          while len(samples) < n_samples:
             t0 = time.perf_counter_ns()
             sync(call())
-            samples.append((time.perf_counter_ns() - t0) / 1e6)
+            dt_ms = (time.perf_counter_ns() - t0) / 1e6
+            samples.append(dt_ms)
+            if len(samples) == 1:
+              if dt_ms > 10_000.0:
+                n_samples = 1
+              elif dt_ms > 2_000.0:
+                n_samples = min(n_samples, 2)
 
           if device is not None:
             after = (device.launches, device.uploads, device.downloads)

@@ -18,7 +18,7 @@ from benchmarks.diverse_suite import (
   torch_viterbi_step,
   viterbi_inputs,
 )
-from benchmarks.harness import time_callable
+from benchmarks.harness import parakeet_only_mode, time_callable
 from examples.diverse_algorithms import (
   dtw_batch_par,
   make_pagerank_graph,
@@ -92,12 +92,13 @@ def run_graph_sequence(repeats):
         if pk["launches_per_call"] < 1:
           raise AssertionError(f"{key} ({pk_label}) did not launch CUDA kernels")
         arms[pk_label] = pk
-    j_inputs = jax.block_until_ready(jax.device_put(alt_args, target))
-    comp = jax.jit(alternative)
-    arms[alt_name] = time_callable(lambda: jax.block_until_ready(comp(*j_inputs)), repeats=repeats, check=check)
-    if extra_arms:
-      for arm_name, arm_fn, arm_sync in extra_arms:
-        _try(arms, arm_name, arm_fn, check=check, arm_sync=arm_sync)
+    if not parakeet_only_mode():
+      j_inputs = jax.block_until_ready(jax.device_put(alt_args, target))
+      comp = jax.jit(alternative)
+      arms[alt_name] = time_callable(lambda: jax.block_until_ready(comp(*j_inputs)), repeats=repeats, check=check)
+      if extra_arms:
+        for arm_name, arm_fn, arm_sync in extra_arms:
+          _try(arms, arm_name, arm_fn, check=check, arm_sync=arm_sync)
     workloads[key] = {"label": label, "arms": arms}
 
   # 1. Sparse Graph PageRank

@@ -24,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 import parakeet as par
-from benchmarks.harness import time_first_call
+from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.isovar_assembly import (
   CLASS_ALT,
   CODON_LUT,
@@ -36,14 +36,20 @@ from examples.isovar_assembly import (
 
 def _time_fn(fn, repeats: int) -> dict:
   out, first_s, compilation = time_first_call(fn)
-  if first_s <= 15.0:
+  if first_s <= 2.0:
     fn()
-  eff_rep = min(repeats, 3) if first_s > 5.0 else repeats
+  eff_rep = max(1, int(repeats))
   samples: list[float] = []
-  for _ in range(eff_rep):
+  while len(samples) < eff_rep:
     t1 = time.perf_counter()
     fn()
-    samples.append((time.perf_counter() - t1) * 1e3)
+    dt = time.perf_counter() - t1
+    samples.append(dt * 1e3)
+    if len(samples) == 1:
+      if dt > 10.0:
+        eff_rep = 1
+      elif dt > 2.0:
+        eff_rep = min(eff_rep, 2)
   samples.sort()
   med = statistics.median(samples)
   q1 = samples[len(samples) // 4]
@@ -593,44 +599,53 @@ def _cpu_arms(data, cli):
   arms["Parakeet (1T)"] = res_1t
   print(f"  Parakeet (1T):                 {res_1t['median_ms']:9.3f} ms  (cold {res_1t['first_call_s']:.2f}s)")
 
-  try:
-    import numba
+  parakeet_only = parakeet_only_mode()
+  if not parakeet_only:
+    try:
+      import numba
 
-    numba.set_num_threads(cli.threads)
-    nb_fn = _build_numba_pipeline()
-    res_nb = _time_fn(lambda: nb_fn(data), cli.repeats)
-    out_nb = res_nb.pop("_out")
-    np.testing.assert_array_equal(out_nb["allele_class"], parakeet_ref["allele_class"])
-    np.testing.assert_array_equal(out_nb["n_contigs"], parakeet_ref["n_contigs"])
-    np.testing.assert_array_equal(out_nb["contig_support"], parakeet_ref["contig_support"])
-    for loc in range(cli.loci):
-      for c in range(int(parakeet_ref["n_contigs"][loc])):
-        assert decode_peptide(out_nb["peptides"][loc, c], int(out_nb["peptide_len"][loc, c])) == decode_peptide(
-          parakeet_ref["peptides"][loc, c], int(parakeet_ref["peptide_len"][loc, c])
-        )
-    arms[f"Numba (parallel, {cli.threads}T)"] = res_nb
-    print(
-      f"  Numba (parallel, {cli.threads}T):       {res_nb['median_ms']:9.3f} ms  (cold {res_nb['first_call_s']:.2f}s)"
-    )
-  except ImportError as exc:
-    arms["Numba (parallel)"] = {"skipped": str(exc)}
-    print(f"  Numba SKIPPED: {exc}")
+      numba.set_num_threads(cli.threads)
+      nb_fn = _build_numba_pipeline()
+      res_nb = _time_fn(lambda: nb_fn(data), cli.repeats)
+      out_nb = res_nb.pop("_out")
+      np.testing.assert_array_equal(out_nb["allele_class"], parakeet_ref["allele_class"])
+      np.testing.assert_array_equal(out_nb["n_contigs"], parakeet_ref["n_contigs"])
+      np.testing.assert_array_equal(out_nb["contig_support"], parakeet_ref["contig_support"])
+      for loc in range(cli.loci):
+        for c in range(int(parakeet_ref["n_contigs"][loc])):
+          assert decode_peptide(out_nb["peptides"][loc, c], int(out_nb["peptide_len"][loc, c])) == decode_peptide(
+            parakeet_ref["peptides"][loc, c], int(parakeet_ref["peptide_len"][loc, c])
+          )
+      arms[f"Numba (parallel, {cli.threads}T)"] = res_nb
+      print(
+        f"  Numba (parallel, {cli.threads}T):       {res_nb['median_ms']:9.3f} ms  (cold {res_nb['first_call_s']:.2f}s)"
+      )
+    except ImportError as exc:
+      arms["Numba (parallel)"] = {"skipped": str(exc)}
+      print(f"  Numba SKIPPED: {exc}")
 
-  try:
-    iso_fn = _build_real_isovar_bench(data, parakeet_ref)
-    res_iso = _time_fn(iso_fn, min(cli.repeats, 5))
-    n_iso = res_iso.pop("_out")
-    res_iso["assembled_contigs"] = int(n_iso)
-    arms["isovar (openvax Python)"] = res_iso
-    print(
-      f"  isovar (openvax Python):       {res_iso['median_ms']:9.3f} ms  "
-      f"(cold {res_iso['first_call_s']:.2f}s, {n_iso} contigs)"
-    )
-  except ImportError as exc:
-    arms["isovar (openvax Python)"] = {"skipped": str(exc)}
-    print(f"  isovar SKIPPED: {exc}")
+    try:
+      iso_fn = _build_real_isovar_bench(data, parakeet_ref)
+      res_iso = _time_fn(iso_fn, min(cli.repeats, 5))
+      n_iso = res_iso.pop("_out")
+      res_iso["assembled_contigs"] = int(n_iso)
+      arms["isovar (openvax Python)"] = res_iso
+      print(
+        f"  isovar (openvax Python):       {res_iso['median_ms']:9.3f} ms  "
+        f"(cold {res_iso['first_call_s']:.2f}s, {n_iso} contigs)"
+      )
+    except ImportError as exc:
+      arms["isovar (openvax Python)"] = {"skipped": str(exc)}
+      print(f"  isovar SKIPPED: {exc}")
 
   from examples.isovar_assembly import run_isovar_python
+
+  if parakeet_only:
+    out_py = run_isovar_python(data)
+    np.testing.assert_array_equal(out_py["n_contigs"], parakeet_ref["n_contigs"])
+    _check_python_result(parakeet_ref, out_py)
+    arms["Parakeet (joint pipeline)"] = _joint_arm(data, cli, out_py)
+    return arms
 
   res_py = _time_fn(lambda: run_isovar_python(data), min(cli.repeats, 3))
   out_py = res_py.pop("_out")
@@ -650,7 +665,7 @@ def main(argv=None):
   parser.add_argument("--read-len", type=int, default=75)
   parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
   parser.add_argument("--threads", type=int, default=os.cpu_count() or 8)
-  parser.add_argument("--repeats", type=int, default=11)
+  parser.add_argument("--repeats", type=int, default=5)
   parser.add_argument("--json", type=Path, default=None)
   cli = parser.parse_args(argv)
 
@@ -675,16 +690,17 @@ def main(argv=None):
 
     reference = run_isovar_python(data)
     arms = {"Parakeet (joint pipeline)": _joint_arm(data, cli, reference)}
-    try:
-      cp_isovar = build_isovar_cuda(CODON_LUT)
-      arms["CuPy RawKernel (partition + assemble + translate)"] = time_callable(
-        lambda: cp_isovar(data),
-        repeats=cli.repeats,
-        sync=cp.cuda.Stream.null.synchronize,
-        check=lambda out: _check_python_result(out, reference),
-      )
-    except Exception as exc:  # noqa: BLE001
-      arms["CuPy RawKernel (partition + assemble + translate)"] = {"error": f"{type(exc).__name__}: {exc}"}
+    if not parakeet_only_mode():
+      try:
+        cp_isovar = build_isovar_cuda(CODON_LUT)
+        arms["CuPy RawKernel (partition + assemble + translate)"] = time_callable(
+          lambda: cp_isovar(data),
+          repeats=cli.repeats,
+          sync=cp.cuda.Stream.null.synchronize,
+          check=lambda out: _check_python_result(out, reference),
+        )
+      except Exception as exc:  # noqa: BLE001
+        arms["CuPy RawKernel (partition + assemble + translate)"] = {"error": f"{type(exc).__name__}: {exc}"}
   else:
     arms = _cpu_arms(data, cli)
   payload = {

@@ -12,10 +12,12 @@ from typing import Any
 
 import numpy as np
 
-from benchmarks.harness import time_callable
+from benchmarks.harness import parakeet_only_mode, time_callable
 
 
 def _try_arm(arms: dict[str, dict], name: str, fn, *, repeats: int, sync=None, check=None):
+  if parakeet_only_mode():
+    return
   try:
     arms[name] = time_callable(fn, repeats=repeats, sync=sync, check=check)
   except Exception as exc:  # noqa: BLE001

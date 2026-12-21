@@ -849,12 +849,20 @@ def run_benchmark(
   config_names: list[str],
   *,
   device: str = "cuda",
-  steps: int = 20,
+  steps: int = 5,
   include_host_adam: bool = True,
   include_mapped: bool = True,
   compare_cuda_compilers: bool = False,
   paired_training: bool = False,
+  reuse_comparators_from: Path | None = None,
 ) -> dict:
+  from benchmarks.harness import parakeet_only_mode
+
+  parakeet_only = parakeet_only_mode()
+  reused_configs: dict = {}
+  if reuse_comparators_from is not None and reuse_comparators_from.is_file():
+    reused_configs = json.loads(reuse_comparators_from.read_text(encoding="utf-8")).get("configs", {})
+
   parakeet_backend = "cuda" if device == "cuda" else "multicore"
   prof = str(par.target_profile(parakeet_backend))
   print(f"Parakeet TargetProfile ({parakeet_backend}): {prof}", flush=True)
@@ -955,56 +963,59 @@ def run_benchmark(
           )
         )
 
-    runners.extend(
-      [
-        (
-          "torch_eager_fp32",
-          lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
-            c, ini, tk, tg, cs, device_name=device, compiled=False, tf32=False, steps=steps
-          ),
+    reused_row = reused_configs.get(cfg.name, {}) if compare_cuda_compilers else {}
+    skip_external = parakeet_only or bool(reused_row)
+    runners.append(
+      (
+        "torch_eager_fp32",
+        lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal, st=(1 if skip_external else steps): bench_torch(
+          c, ini, tk, tg, cs, device_name=device, compiled=False, tf32=False, steps=st
         ),
+      )
+    )
+    if not skip_external:
+      runners.append(
         (
           "torch_compile_fp32",
           lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
             c, ini, tk, tg, cs, device_name=device, compiled=True, tf32=False, steps=steps
           ),
-        ),
-      ]
-    )
-    if device == "cuda":
-      runners.extend(
-        [
-          (
-            "torch_compile_tf32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
-              c, ini, tk, tg, cs, device_name="cuda", compiled=True, tf32=True, steps=steps
-            ),
-          ),
-          (
-            "torch_sdpa_compile_tf32",
-            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
-              c, ini, tk, tg, cs, device_name="cuda", compiled=True, tf32=True, use_sdpa=True, steps=steps
-            ),
-          ),
-        ]
+        )
       )
-    runners.append(
-      (
-        "jax_jit_fp32",
-        lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_jax(
-          c, ini, tk, tg, cs, tf32=False, steps=steps
-        ),
-      )
-    )
-    if device == "cuda":
+      if device == "cuda":
+        runners.extend(
+          [
+            (
+              "torch_compile_tf32",
+              lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
+                c, ini, tk, tg, cs, device_name="cuda", compiled=True, tf32=True, steps=steps
+              ),
+            ),
+            (
+              "torch_sdpa_compile_tf32",
+              lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_torch(
+                c, ini, tk, tg, cs, device_name="cuda", compiled=True, tf32=True, use_sdpa=True, steps=steps
+              ),
+            ),
+          ]
+        )
       runners.append(
         (
-          "jax_jit_tf32",
+          "jax_jit_fp32",
           lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_jax(
-            c, ini, tk, tg, cs, tf32=True, steps=steps
+            c, ini, tk, tg, cs, tf32=False, steps=steps
           ),
         )
       )
+      if device == "cuda":
+        runners.append(
+          (
+            "jax_jit_tf32",
+            lambda c=cfg, ini=initial, tk=tokens, tg=targets, cs=causal: bench_jax(
+              c, ini, tk, tg, cs, tf32=True, steps=steps
+            ),
+          )
+        )
 
     print(f"\n=== {cfg.name} ===", flush=True)
     row = {}
@@ -1046,6 +1057,12 @@ def run_benchmark(
       except Exception as exc:
         row[label] = {"error": f"{type(exc).__name__}: {exc}"}
         print(f"  {label:26s}: ERROR {type(exc).__name__}: {exc}", flush=True)
+    if reused_row:
+      for r_label, r_data in reused_row.items():
+        if r_label.startswith(("torch_", "jax_")) and r_label not in row:
+          row[r_label] = r_data
+    elif parakeet_only:
+      row.pop("torch_eager_fp32", None)
     results["configs"][cfg.name] = row
 
   return results
@@ -1083,13 +1100,19 @@ def main(argv=None):
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
   parser.add_argument("--configs", nargs="+", choices=tuple(DEFAULT_CONFIGS), default=["small", "medium"])
-  parser.add_argument("--steps", type=int, help="Timed steps (default 20, or the published count for --training-gate)")
+  parser.add_argument("--steps", type=int, help="Timed steps (default 5, or the published count for --training-gate)")
   parser.add_argument("--no-mapped", action="store_true", help="Skip the per-sequence par.map variant")
   parser.add_argument("--no-host-adam", action="store_true", help="Skip the plain-Python Adam variant")
   parser.add_argument(
     "--compare-cuda-compilers",
     action="store_true",
     help="Benchmark Parakeet TF32 across direct PTX, NVRTC, and nvcc with fresh caches",
+  )
+  parser.add_argument(
+    "--reuse-comparators-from",
+    type=Path,
+    default=None,
+    help="With --compare-cuda-compilers, reuse PyTorch/JAX comparator rows from an existing nanogpt JSON",
   )
   parser.add_argument(
     "--training-gate",
@@ -1107,11 +1130,12 @@ def main(argv=None):
   results = run_benchmark(
     list(DEFAULT_CONFIGS) if baseline is not None else args.configs,
     device=args.device,
-    steps=args.steps if args.steps is not None else (baseline["steps"] if baseline is not None else 20),
+    steps=args.steps if args.steps is not None else (baseline["steps"] if baseline is not None else 5),
     include_mapped=not args.no_mapped,
     include_host_adam=not args.no_host_adam,
     compare_cuda_compilers=args.compare_cuda_compilers,
     paired_training=baseline is not None,
+    reuse_comparators_from=args.reuse_comparators_from,
   )
   if baseline is not None:
     results["training_failures"] = training_failures(results, baseline)
