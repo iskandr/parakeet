@@ -165,7 +165,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
   ref_ed_box: list[np.ndarray] = []
   ed_arms: dict[str, dict] = {}
-  ed_arms["Parakeet (Myers, multicore)"] = _bench(
+  ed_arms["Parakeet (Myers 64-bit)"] = _bench(
     lambda: _batched_myers(pats, txts, _backend="multicore"), repeats, check=lambda out: ref_ed_box.append(out)
   )
   ref_ed = ref_ed_box[0]
@@ -281,7 +281,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
   ref_gotoh_box: list[np.ndarray] = []
   gotoh_arms: dict[str, dict] = {}
-  gotoh_arms["Parakeet (score-only, multicore)"] = _bench(
+  gotoh_arms["Parakeet (score-only)"] = _bench(
     lambda: _batched_gotoh_naive(sa, sb, _backend="multicore"), repeats, check=lambda out: ref_gotoh_box.append(out)
   )
   ref_gotoh = ref_gotoh_box[0]
@@ -414,7 +414,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   nwords = q_fp.shape[1]
   ref_tan_box: list[np.ndarray] = []
   tan_arms: dict[str, dict] = {}
-  tan_arms["Parakeet (tiled, multicore)"] = _bench(
+  tan_arms["Parakeet (tiled)"] = _bench(
     lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore"), repeats, check=lambda out: ref_tan_box.append(out)
   )
   ref_tan = ref_tan_box[0]
@@ -501,6 +501,52 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
+  try:
+    import torch
+
+    q_f32 = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(np.float32)
+    l_f32 = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(np.float32)
+    tq, tl = torch.from_numpy(q_f32), torch.from_numpy(l_f32)
+
+    def _tc_tan_cpu(qb, lb):
+      inter = qb @ lb.T
+      qa = qb.sum(dim=1, keepdim=True)
+      la = lb.sum(dim=1).unsqueeze(0)
+      return (inter / (qa + la - inter).clamp(min=1.0)).argmax(dim=1)
+
+    tan_arms["PyTorch (float32)"] = _bench(
+      lambda: _tc_tan_cpu(tq, tl).numpy(), repeats, check=lambda out: np.testing.assert_array_equal(ref_tan, out)
+    )
+    torch.compiler.reset()
+    _tc_tan_cpu_c = torch.compile(_tc_tan_cpu)
+    tan_arms["PyTorch (torch.compile float32)"] = _bench(
+      lambda: _tc_tan_cpu_c(tq, tl).numpy(), repeats, check=lambda out: np.testing.assert_array_equal(ref_tan, out)
+    )
+  except ImportError:
+    pass
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    q_f32 = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(np.float32)
+    l_f32 = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(np.float32)
+    jdev = jax.devices("cpu")[0]
+    jq, jl = jax.device_put(q_f32, jdev), jax.device_put(l_f32, jdev)
+
+    @jax.jit
+    def _jx_tan_cpu(qb, lb):
+      inter = qb @ lb.T
+      qa = jnp.sum(qb, axis=1, keepdims=True)
+      la = jnp.sum(lb, axis=1)[None, :]
+      return jnp.argmax(inter / jnp.maximum(qa + la - inter, 1.0), axis=1)
+
+    tan_arms["JAX (jit float32)"] = _bench(
+      lambda: np.asarray(_jx_tan_cpu(jq, jl).block_until_ready()),
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_tan, out),
+    )
+  except ImportError:
+    pass
   results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
 
   # 4. Batched Kabsch 3D protein superposition & RMSD (2,000 structures x 128 residues)
@@ -524,10 +570,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   ref_rmsd = _np_kabsch_batch()
   _chk_rmsd = lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-10, atol=1e-10)  # noqa: E731
   kabsch_arms: dict[str, dict] = {
-    "Parakeet (par.map, multicore)": _bench(
+    "Parakeet (par.map)": _bench(
       lambda: batched_kabsch_rmsd(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
     ),
-    "Parakeet (comprehension, multicore)": _bench(
+    "Parakeet (comprehension)": _bench(
       lambda: batched_kabsch_rmsd_comp(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
     ),
     "Parakeet (naive loop, 1T)": _bench(
@@ -571,8 +617,105 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     kabsch_arms["PyTorch (batched SVD)"] = _bench(_torch_kabsch, repeats, check=_chk_rmsd)
   except ImportError:
     pass
+  try:
+    import numba
+
+    @numba.njit(parallel=True)
+    def _nb_kabsch(p_batch, q_ref):
+      bsz, n_at, _ = p_batch.shape
+      out = np.empty(bsz, dtype=np.float64)
+      mq = np.zeros(3, dtype=np.float64)
+      for i in range(n_at):
+        for c in range(3):
+          mq[c] += q_ref[i, c]
+      for c in range(3):
+        mq[c] /= float(n_at)
+      qc = np.empty((n_at, 3), dtype=np.float64)
+      q_sq = 0.0
+      for i in range(n_at):
+        for c in range(3):
+          v = q_ref[i, c] - mq[c]
+          qc[i, c] = v
+          q_sq += v * v
+      for b in numba.prange(bsz):
+        mp0 = 0.0
+        mp1 = 0.0
+        mp2 = 0.0
+        for i in range(n_at):
+          mp0 += p_batch[b, i, 0]
+          mp1 += p_batch[b, i, 1]
+          mp2 += p_batch[b, i, 2]
+        inv_n = 1.0 / float(n_at)
+        mp0 *= inv_n
+        mp1 *= inv_n
+        mp2 *= inv_n
+        h_mat = np.zeros((3, 3), dtype=np.float64)
+        p_sq = 0.0
+        for i in range(n_at):
+          px = p_batch[b, i, 0] - mp0
+          py = p_batch[b, i, 1] - mp1
+          pz = p_batch[b, i, 2] - mp2
+          p_sq += px * px + py * py + pz * pz
+          qx = qc[i, 0]
+          qy = qc[i, 1]
+          qz = qc[i, 2]
+          h_mat[0, 0] += px * qx
+          h_mat[0, 1] += px * qy
+          h_mat[0, 2] += px * qz
+          h_mat[1, 0] += py * qx
+          h_mat[1, 1] += py * qy
+          h_mat[1, 2] += py * qz
+          h_mat[2, 0] += pz * qx
+          h_mat[2, 1] += pz * qy
+          h_mat[2, 2] += pz * qz
+        u, s, vt = np.linalg.svd(h_mat)
+        # det(vt.T @ u.T) == det(u) * det(vt)
+        r_mat = vt.T @ u.T
+        det = (
+          r_mat[0, 0] * (r_mat[1, 1] * r_mat[2, 2] - r_mat[1, 2] * r_mat[2, 1])
+          - r_mat[0, 1] * (r_mat[1, 0] * r_mat[2, 2] - r_mat[1, 2] * r_mat[2, 0])
+          + r_mat[0, 2] * (r_mat[1, 0] * r_mat[2, 1] - r_mat[1, 1] * r_mat[2, 0])
+        )
+        s_sum = s[0] + s[1] + (s[2] if det >= 0.0 else -s[2])
+        msd = (p_sq + q_sq - 2.0 * s_sum) * inv_n
+        out[b] = np.sqrt(msd) if msd > 0.0 else 0.0
+      return out
+
+    kabsch_arms["Numba (parallel)"] = _bench(
+      lambda: _nb_kabsch(P_batch, Q_ref),
+      repeats,
+      check=lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-7, atol=1e-7),
+    )
+  except ImportError:
+    pass
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    jdev = jax.devices("cpu")[0]
+    jp_b, jq_r = jax.device_put(P_batch, jdev), jax.device_put(Q_ref, jdev)
+
+    @jax.jit
+    def _jx_kabsch(pb, qr):
+      pc = pb - jnp.mean(pb, axis=1, keepdims=True)
+      qc = qr - jnp.mean(qr, axis=0, keepdims=True)
+      h = jnp.einsum("bni,nj->bij", pc, qc)
+      u, s, vh = jnp.linalg.svd(h, full_matrices=False)
+      d = jnp.sign(jnp.linalg.det(jnp.matmul(jnp.swapaxes(vh, 1, 2), jnp.swapaxes(u, 1, 2))))
+      s_adj = s.at[:, -1].multiply(d)
+      msd = (jnp.sum(pc * pc, axis=(1, 2)) + jnp.sum(qc * qc) - 2.0 * jnp.sum(s_adj, axis=1)) / pb.shape[1]
+      return jnp.sqrt(jnp.maximum(msd, 0.0))
+
+    kabsch_arms["JAX (jit batched SVD)"] = _bench(
+      lambda: np.asarray(_jx_kabsch(jp_b, jq_r).block_until_ready()),
+      repeats,
+      check=lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-6, atol=1e-6),
+    )
+  except ImportError:
+    pass
   stack, reference = inputs.structure(P_batch), inputs.structure(Q_ref)
-  kabsch_arms["Parakeet (Biotite structures to result)"] = _bench(
+  kabsch_arms["Parakeet (Biotite atoms to result)"] = _bench(
     lambda: inputs.structure_rmsd(stack, reference, _backend="multicore"), repeats, check=_chk_rmsd
   )
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
@@ -595,7 +738,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   _chk_pile_tup = lambda out: np.testing.assert_array_equal(ref_pile_check, np.stack(out, axis=0))  # noqa: E731
   _chk_pile_arr = lambda out: np.testing.assert_array_equal(ref_pile_check, out)  # noqa: E731
   pile_arms = {
-    "Parakeet (scatter, multicore)": _bench(
+    "Parakeet (scatter_add)": _bench(
       lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"),
       repeats,
       check=_chk_pile_tup,
@@ -668,7 +811,30 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       out[5].scatter_add_(0, pos_t, rv_t)
       return out.numpy()
 
-    pile_arms["PyTorch (scatter)"] = _bench(_torch_pileup, repeats, check=_chk_pile_arr)
+    pile_arms["PyTorch (scatter_add)"] = _bench(_torch_pileup, repeats, check=_chk_pile_arr)
+  except ImportError:
+    pass
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    jdev = jax.devices("cpu")[0]
+    jp_pos, jp_b, jp_ph, jp_rv = (jax.device_put(a, jdev) for a in (pos, bases, phred, is_rev))
+
+    @jax.jit
+    def _jx_pileup(rp, bc, pq, rv):
+      out = jnp.zeros((6, contig_len), dtype=jnp.int64)
+      out = out.at[bc, rp].add(1)
+      out = out.at[4, rp].add(pq)
+      out = out.at[5, rp].add(rv)
+      return out
+
+    pile_arms["JAX (jit scatter)"] = _bench(
+      lambda: np.asarray(_jx_pileup(jp_pos, jp_b, jp_ph, jp_rv).block_until_ready()),
+      repeats,
+      check=_chk_pile_arr,
+    )
   except ImportError:
     pass
   results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
@@ -693,7 +859,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
   symbols = np.frombuffer(b"ACGT", np.uint8)
   text_reads = [bytes(symbols[row]).decode("ascii") for row in reads_rag]
   patro_arms = {
-    "Parakeet (packed, multicore)": _bench(lambda: run_patro(reads_rag, "multicore"), repeats, check=check_map),
+    "Parakeet (packed input to result)": _bench(lambda: run_patro(reads_rag, "multicore"), repeats, check=check_map),
     "Parakeet (packed, 1T)": _bench(lambda: run_patro(reads_rag, "c"), repeats, check=check_map),
     "Parakeet (list[str] to result)": _bench(
       lambda: run_patro(ascii_to_two_bit(text_reads), "multicore"), repeats, check=check_map
@@ -831,10 +997,56 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       ).numpy()
 
     dih_arms["PyTorch (vectorized)"] = _bench(_torch_dih, repeats, check=_chk_dih)
+    torch.compiler.reset()
+
+    def _torch_dih_tensor(n_a, ca_a, c_a):
+      def _d(p0, p1, p2, p3):
+        b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+        n1 = torch.linalg.cross(b1, b2, dim=-1)
+        n2 = torch.linalg.cross(b2, b3, dim=-1)
+        u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
+        m1 = torch.linalg.cross(u2, n1, dim=-1)
+        return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
+
+      return _d(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:]), _d(
+        n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:]
+      )
+
+    _tc_dih_c = torch.compile(_torch_dih_tensor)
+    dih_arms["PyTorch (torch.compile)"] = _bench(
+      lambda: tuple(t.numpy() for t in _tc_dih_c(Nt, CAt, Ct)), repeats, check=_chk_dih
+    )
+  except ImportError:
+    pass
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    jdev = jax.devices("cpu")[0]
+    jN, jCA, jC = (jax.device_put(a, jdev) for a in (bb_N, bb_CA, bb_C))
+
+    def _jx_dih_one(p0, p1, p2, p3):
+      b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+      n1 = jnp.cross(b1, b2, axis=-1)
+      n2 = jnp.cross(b2, b3, axis=-1)
+      u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
+      m1 = jnp.cross(u2, n1, axis=-1)
+      return jnp.arctan2(jnp.sum(m1 * n2, axis=-1), jnp.sum(n1 * n2, axis=-1))
+
+    @jax.jit
+    def _jx_rama_cpu(n_a, ca_a, c_a):
+      return _jx_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:]), _jx_dih_one(
+        n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:]
+      )
+
+    dih_arms["JAX (jit)"] = _bench(
+      lambda: tuple(np.asarray(a.block_until_ready()) for a in _jx_rama_cpu(jN, jCA, jC)), repeats, check=_chk_dih
+    )
   except ImportError:
     pass
   backbone = inputs.structure(np.stack((bb_N, bb_CA, bb_C), axis=2).reshape(len(bb_N), -1, 3))
-  dih_arms["Parakeet (Biotite backbone to result)"] = _bench(
+  dih_arms["Parakeet (Biotite atoms to result)"] = _bench(
     lambda: inputs.angles_atoms(backbone, _backend="multicore"), repeats, check=_chk_dih
   )
   results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
@@ -859,12 +1071,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
       repeats,
       check=lambda out: ref_src_box.append(out),
     ),
-    "Parakeet (filtered comprehension)": _bench(
+    "Parakeet (comprehension)": _bench(
       lambda: contact_map_comp(ca_coords, 8.0, _backend="multicore"),
       repeats,
       check=_chk_contacts,
     ),
-    "Parakeet (par.filter_pairs)": _bench(
+    "Parakeet (filter_pairs)": _bench(
       lambda: contact_map_filter_pairs(ca_coords, 8.0, _backend="multicore"),
       repeats,
       check=lambda out: _assert_eq(len(out.values), 2 * len(ref_src_box[0][0])),
@@ -947,6 +1159,41 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     cm_arms["SciPy (cdist full matrix)"] = _bench(
       lambda: np.nonzero(np.triu(_sp_cdist(ca_coords, ca_coords, metric="sqeuclidean") < 64.0, k=1)),
       max(3, repeats // 3),
+      warmup=1,
+      check=_chk_contacts,
+    )
+  except ImportError:
+    pass
+  try:
+    import torch
+
+    tc_ca = torch.from_numpy(ca_coords)
+
+    def _tc_cm_cpu():
+      d = torch.cdist(tc_ca, tc_ca)
+      mask = torch.triu(d < 8.0, diagonal=1)
+      si, sj = torch.nonzero(mask, as_tuple=True)
+      return si.numpy(), sj.numpy()
+
+    cm_arms["PyTorch (cdist + nonzero)"] = _bench(_tc_cm_cpu, max(5, repeats // 2), warmup=1, check=_chk_contacts)
+  except ImportError:
+    pass
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    jdev = jax.devices("cpu")[0]
+    jc_ca = jax.device_put(ca_coords, jdev)
+
+    @jax.jit
+    def _jx_cm_mask(pts):
+      d2 = jnp.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
+      return jnp.triu(d2 < 64.0, k=1)
+
+    cm_arms["JAX (jit pairwise + nonzero)"] = _bench(
+      lambda: np.nonzero(np.asarray(_jx_cm_mask(jc_ca).block_until_ready())),
+      max(5, repeats // 2),
       warmup=1,
       check=_chk_contacts,
     )
@@ -1089,7 +1336,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     assert r >= min_r, f"EM Pearson r={r:.4f} < {min_r}"
 
   quant_arms: dict[str, dict] = {
-    "Parakeet (rolling EC + EM, multicore)": _bench(
+    "Parakeet (rolling EC + EM)": _bench(
       lambda: rnaseq_quant_kmer_em_rolling(
         sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="multicore"
       ),
@@ -1542,14 +1789,35 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     ed_arms, "pandas Arrow strings to result", lambda: inputs.edit_series(series_a, series_b, _backend="cuda"), ref_ed
   )
 
+  from benchmarks import bio_gpu_kernels
+
+  cp_pats, cp_txts = cp.asarray(pats, dtype=cp.uint8), cp.asarray(txts, dtype=cp.uint8)
+  _cp_myers = bio_gpu_kernels.build_myers_cuda()
+  _try_arm(
+    ed_arms,
+    "CuPy RawKernel (Myers 64-bit)",
+    lambda: _cp_myers(cp_pats, cp_txts),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(out.get(), ref_ed),
+  )
+
   sa, sb = inputs.paired_sequences(200, 128, 0.12, 260)
   da, db = gpu((sa, sb))
   native_a, native_b = ([NucleotideSequence(v) for v in texts(group)] for group in (sa, sb))
   scores = _batched_gotoh_naive(sa, sb, _backend="multicore")
   gotoh = {}
-  native_arm(gotoh, "score-only, CUDA", lambda: _batched_gotoh_naive(da, db, _backend="cuda"), scores)
+  native_arm(gotoh, "score-only", lambda: _batched_gotoh_naive(da, db, _backend="cuda"), scores)
   native_arm(
     gotoh, "Biotite sequences to score", lambda: inputs.gotoh_symbols(native_a, native_b, _backend="cuda"), scores
+  )
+  cp_sa, cp_sb = cp.asarray(sa, dtype=cp.uint8), cp.asarray(sb, dtype=cp.uint8)
+  _cp_gotoh = bio_gpu_kernels.build_gotoh_cuda()
+  _try_arm(
+    gotoh,
+    "CuPy RawKernel (Gotoh affine DP)",
+    lambda: _cp_gotoh(cp_sa, cp_sb),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(out.get(), scores),
   )
   results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh}
   results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
@@ -1578,6 +1846,13 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       sim = inter / (qa + la - inter).clamp(min=1.0)
       return sim.argmax(dim=1)
 
+    _try_arm(
+      tan_arms,
+      "PyTorch (float32)",
+      lambda: _tc_tan(tq, tl),
+      sync=torch.cuda.synchronize,
+      check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_tan_idx),
+    )
     _tc_tan_c = torch.compile(_tc_tan)
     _try_arm(
       tan_arms,
@@ -1585,6 +1860,25 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       lambda: _tc_tan_c(tq, tl),
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_tan_idx),
+    )
+  if jax is not None:
+    q_bits_j = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(np.float32)
+    l_bits_j = np.unpackbits(lib_fp.view(np.uint8), axis=1).astype(np.float32)
+    jq_fp, jl_fp = jnp.asarray(q_bits_j), jnp.asarray(l_bits_j)
+
+    @jax.jit
+    def _jx_tan_gpu(qb, lb):
+      inter = qb @ lb.T
+      qa = jnp.sum(qb, axis=1, keepdims=True)
+      la = jnp.sum(lb, axis=1)[None, :]
+      return jnp.argmax(inter / jnp.maximum(qa + la - inter, 1.0), axis=1)
+
+    _try_arm(
+      tan_arms,
+      "JAX (jit float32)",
+      lambda: _jx_tan_gpu(jq_fp, jl_fp).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_tan_idx),
     )
   results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
 
@@ -1629,6 +1923,27 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_kabsch, atol=1e-5, rtol=1e-5),
     )
+  if jax is not None:
+    jp_g, jq_g = jnp.asarray(p_batch), jnp.asarray(q_ref)
+
+    @jax.jit
+    def _jx_kabsch_gpu(pb, qr):
+      pc = pb - jnp.mean(pb, axis=1, keepdims=True)
+      qc = qr - jnp.mean(qr, axis=0, keepdims=True)
+      h = jnp.einsum("bni,nj->bij", pc, qc)
+      u, s, vh = jnp.linalg.svd(h, full_matrices=False)
+      d = jnp.sign(jnp.linalg.det(jnp.matmul(jnp.swapaxes(vh, 1, 2), jnp.swapaxes(u, 1, 2))))
+      s_adj = s.at[:, -1].multiply(d)
+      msd = (jnp.sum(pc * pc, axis=(1, 2)) + jnp.sum(qc * qc) - 2.0 * jnp.sum(s_adj, axis=1)) / pb.shape[1]
+      return jnp.sqrt(jnp.maximum(msd, 0.0))
+
+    _try_arm(
+      kabsch_arms,
+      "JAX (jit batched SVD)",
+      lambda: _jx_kabsch_gpu(jp_g, jq_g).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_kabsch, atol=1e-5, rtol=1e-5),
+    )
   results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
 
   # 4. 6-channel BAM pileup (2,000,000 alignments)
@@ -1663,6 +1978,24 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       _tc_pile,
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_pile),
+    )
+  if jax is not None:
+    jrp, jbc, jpq, jrev = (jnp.asarray(x) for x in (ref_pos, base_code, phred_q, is_rev))
+
+    @jax.jit
+    def _jx_pile_gpu(rp, bc, pq, rv):
+      out = jnp.zeros((6, contig_len), dtype=jnp.int64)
+      out = out.at[bc, rp].add(1)
+      out = out.at[4, rp].add(pq)
+      out = out.at[5, rp].add(rv)
+      return out
+
+    _try_arm(
+      pile_arms,
+      "JAX (jit scatter)",
+      lambda: _jx_pile_gpu(jrp, jbc, jpq, jrev).block_until_ready(),
+      sync=lambda: None,
+      check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_pile),
     )
   results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
 
@@ -1710,6 +2043,16 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       psi = _tc_dih_one(n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
       return phi, psi
 
+    _try_arm(
+      dih_arms,
+      "PyTorch (vectorized)",
+      lambda: _tc_rama(tN, tCA, tC),
+      sync=torch.cuda.synchronize,
+      check=lambda out: (
+        np.testing.assert_allclose(out[0].cpu().numpy(), ref_phi, atol=1e-6, rtol=1e-6),
+        np.testing.assert_allclose(out[1].cpu().numpy(), ref_psi, atol=1e-6, rtol=1e-6),
+      ),
+    )
     _tc_rama_c = torch.compile(_tc_rama)
     _try_arm(
       dih_arms,
@@ -1795,6 +2138,21 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
       sync=torch.cuda.synchronize,
       check=lambda out: assert_contact_edges((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_edges, len(coords)),
     )
+  if jax is not None:
+    jc_g = jnp.asarray(coords)
+
+    @jax.jit
+    def _jx_cm_gpu(pts):
+      d2 = jnp.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
+      return jnp.triu(d2 < (cutoff * cutoff), k=1)
+
+    _try_arm(
+      cm_arms,
+      "JAX (jit pairwise + nonzero)",
+      lambda: tuple(a.block_until_ready() for a in jnp.nonzero(_jx_cm_gpu(jc_g))),
+      sync=lambda: None,
+      check=lambda out: assert_contact_edges((np.asarray(out[0]), np.asarray(out[1])), ref_edges, len(coords)),
+    )
   results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
 
   reads, quals = inputs.fastq_dataset()
@@ -1810,6 +2168,19 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     expected,
   )
   native_arm(fastq, "FASTQ text pairs to result", lambda: inputs.fastq_pairs(pairs, "cuda"), expected)
+  cp_fq_v, cp_fq_o, cp_fq_q = (
+    cp.asarray(reads.values, dtype=cp.uint8),
+    cp.asarray(reads.offsets, dtype=cp.int64),
+    cp.asarray(quals.values, dtype=cp.uint8),
+  )
+  _cp_fastq = bio_gpu_kernels.build_fastq_kmers_cuda()
+  _try_arm(
+    fastq,
+    "CuPy RawKernel (rolling 21-mer)",
+    lambda: _cp_fastq(cp_fq_v, cp_fq_o, cp_fq_q, 25.0, 21),
+    sync=cp_sync,
+    check=lambda out: _assert_eq(out, expected),
+  )
   results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fastq}
 
   idx, long_reads, ds_name = longread_dataset(fasta_path)
@@ -1837,6 +2208,14 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     sync=cp_sync,
     check=check_long,
   )
+  _cp_patro = bio_gpu_kernels.build_patro_cuda(idx)
+  _try_arm(
+    long_arms,
+    "CuPy RawKernel (unitig scoring)",
+    lambda: _cp_patro(long_reads),
+    sync=cp_sync,
+    check=check_long,
+  )
   results["patro_longread_rna"] = {"label": "SSHash + delta-map long-read RNA", "dataset": ds_name, "arms": long_arms}
 
   tx, sr, truth = make_rnaseq_dataset(n_genes=40, isoforms_per_gene=3, n_reads=100_000, read_len=100, seed=7)
@@ -1848,7 +2227,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   quant = {}
   native_arm(
     quant,
-    "packed input to abundance",
+    "rolling EC + EM",
     lambda: rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="cuda"),
     abundances,
   )
@@ -1857,6 +2236,14 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     "list[str] to abundance",
     lambda: inputs.quant_rows(seq_text, sr.shape[1], *quant_args, _backend="cuda"),
     abundances,
+  )
+  _cp_quant = bio_gpu_kernels.build_rnaseq_em_cuda(kidx)
+  _try_arm(
+    quant,
+    "CuPy RawKernel (rolling EC + EM)",
+    lambda: _cp_quant(sr),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_allclose(np.asarray(out), abundances, rtol=1e-7, atol=1e-8),
   )
   results["rnaseq_quant_100k"] = {
     "label": "RNA-seq transcript quantification (100k reads × 120 isoforms)",
