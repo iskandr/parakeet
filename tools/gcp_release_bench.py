@@ -445,6 +445,11 @@ cd "$REPO"
 
 {verify_hw}
 
+if ! getent hosts pypi.org >/dev/null 2>&1; then
+  sudo rm -f /etc/resolv.conf
+  printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' | sudo tee /etc/resolv.conf >/dev/null
+fi
+
 if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   export PATH="$HOME/.local/bin:$PATH"
