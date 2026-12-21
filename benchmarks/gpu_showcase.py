@@ -120,15 +120,184 @@ def best(fn, args, repeat):
   return out * 1e3
 
 
+def _showcase_baselines(name: str, args, want, repeat: int, gpu: str | None) -> dict[str, float | None]:
+  """Optionally measure Numba (CPU) and PyTorch (CPU or CUDA) on showcase workloads."""
+  out: dict[str, float | None] = {}
+  if gpu is None:
+    try:
+      import numba
+
+      numba.set_num_threads(parakeet.config.num_threads)
+      nb_fn = None
+      if name == "Black-Scholes":
+
+        @numba.njit(parallel=True)
+        def _nb_bs(price, strike, years, rate, vol):
+          n = len(price)
+          res = np.empty(n, dtype=np.float32)
+          for i in numba.prange(n):
+            root = vol * np.sqrt(years[i])
+            d1 = (np.log(price[i] / strike[i]) + (rate + F(0.5) * vol * vol) * years[i]) / root
+            d2 = d1 - root
+            cdf1 = F(0.5) * (F(1.0) + np.tanh(F(0.8) * d1))
+            cdf2 = F(0.5) * (F(1.0) + np.tanh(F(0.8) * d2))
+            res[i] = price[i] * cdf1 - strike[i] * np.exp(-rate * years[i]) * cdf2
+          return res
+
+        nb_fn = _nb_bs
+      elif name == "Julia set":
+
+        @numba.njit(parallel=True)
+        def _nb_julia(cr, ci, n):
+          bound, lim, cutoff = 1.5, 1000.0, 100
+          step = 2.0 * bound / n
+          res = np.empty((n, n), dtype=np.int64)
+          for i in numba.prange(n):
+            x0 = -bound + i * step
+            for j in range(n):
+              x, y = x0, -bound + j * step
+              cnt = 0
+              while cnt < cutoff and x * x + y * y < lim:
+                x, y = x * x - y * y + cr, 2.0 * x * y + ci
+                cnt += 1
+              res[i, j] = cnt
+          return res
+
+        nb_fn = _nb_julia
+      elif name == "n-body forces":
+
+        @numba.njit(parallel=True)
+        def _nb_nbody(pos, mass):
+          n = len(mass)
+          res = np.empty((n, 3), dtype=np.float32)
+          for i in numba.prange(n):
+            px, py, pz = pos[i, 0], pos[i, 1], pos[i, 2]
+            ax = ay = az = F(0.0)
+            for j in range(n):
+              dx, dy, dz = pos[j, 0] - px, pos[j, 1] - py, pos[j, 2] - pz
+              r2 = dx * dx + dy * dy + dz * dz + F(1e-3)
+              w = mass[j] / (r2 * np.sqrt(r2))
+              ax += dx * w
+              ay += dy * w
+              az += dz * w
+            res[i, 0], res[i, 1], res[i, 2] = ax, ay, az
+          return res
+
+        nb_fn = _nb_nbody
+      elif name == "k-means assignment":
+
+        @numba.njit(parallel=True)
+        def _nb_km(x_arr, c_arr):
+          n_p, d = x_arr.shape
+          n_c = c_arr.shape[0]
+          res = np.empty(n_p, dtype=np.int32)
+          for i in numba.prange(n_p):
+            best_d = F(np.inf)
+            best_c = np.int32(0)
+            for c in range(n_c):
+              s = F(0.0)
+              for k in range(d):
+                t = x_arr[i, k] - c_arr[c, k]
+                s += t * t
+              if s < best_d:
+                best_d = s
+                best_c = np.int32(c)
+            res[i] = best_c
+          return res
+
+        nb_fn = _nb_km
+      elif name == "heat equation":
+
+        @numba.njit(parallel=True)
+        def _nb_heat(u_in, steps):
+          h, w = u_in.shape
+          a = u_in.copy()
+          b = u_in.copy()
+          for _ in range(steps):
+            for i in numba.prange(1, h - 1):
+              for j in range(1, w - 1):
+                b[i, j] = a[i, j] + F(0.2) * (a[i + 1, j] + a[i - 1, j] + a[i, j + 1] + a[i, j - 1] - F(4.0) * a[i, j])
+            a, b = b, a
+          return a
+
+        nb_fn = _nb_heat
+
+      if nb_fn is not None:
+        got = nb_fn(*args)
+        np.testing.assert_allclose(got, want, rtol=5e-3, atol=5e-3)
+        out["numba"] = best(nb_fn, args, repeat)
+    except Exception:  # noqa: BLE001
+      out["numba"] = None
+
+  try:
+    import torch
+
+    dev = "cuda" if gpu == "cuda" and torch.cuda.is_available() else "cpu"
+    if dev == "cpu":
+      torch.set_num_threads(parakeet.config.num_threads)
+    sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
+
+    def _run_torch():
+      if name == "Black-Scholes":
+        p, k, y, r, v = (torch.as_tensor(a, device=dev) if isinstance(a, np.ndarray) else float(a) for a in args)
+        root = v * torch.sqrt(y)
+        d1 = (torch.log(p / k) + (r + 0.5 * v * v) * y) / root
+        d2 = d1 - root
+        c1 = 0.5 * (1.0 + torch.tanh(0.8 * d1))
+        c2 = 0.5 * (1.0 + torch.tanh(0.8 * d2))
+        res = p * c1 - k * torch.exp(-r * y) * c2
+        return res.cpu().numpy() if dev == "cuda" else res.numpy()
+      if name == "k-means assignment":
+        x_t = torch.as_tensor(args[0], device=dev)
+        c_t = torch.as_tensor(args[1], device=dev)
+        c2 = (c_t * c_t).sum(dim=1)
+        res = torch.argmin(c2.unsqueeze(0) - 2.0 * (x_t @ c_t.T), dim=1).to(torch.int32)
+        return res.cpu().numpy() if dev == "cuda" else res.numpy()
+      if name == "heat equation":
+        u_t = torch.as_tensor(args[0], device=dev).clone()
+        steps = int(args[1])
+        for _ in range(steps):
+          v_t = u_t.clone()
+          v_t[1:-1, 1:-1] = u_t[1:-1, 1:-1] + 0.2 * (
+            u_t[2:, 1:-1] + u_t[:-2, 1:-1] + u_t[1:-1, 2:] + u_t[1:-1, :-2] - 4.0 * u_t[1:-1, 1:-1]
+          )
+          u_t = v_t
+        return u_t.cpu().numpy() if dev == "cuda" else u_t.numpy()
+      return None
+
+    got = _run_torch()
+    if got is not None:
+      sync()
+      np.testing.assert_allclose(got, want, rtol=5e-3, atol=5e-3)
+      t_best = float("inf")
+      for _ in range(repeat):
+        t0 = time.perf_counter()
+        _run_torch()
+        sync()
+        t_best = min(t_best, time.perf_counter() - t0)
+      out["torch"] = t_best * 1e3
+  except Exception:  # noqa: BLE001
+    out["torch"] = None
+
+  return out
+
+
 def main(argv=None):
   p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   p.add_argument("--scale", type=float, default=1.0)
   p.add_argument("--repeat", type=int, default=2)
   p.add_argument("--json", default="")
   p.add_argument("-k", "--filter", default="")
+  p.add_argument("--baselines", action="store_true", help="also time Numba and PyTorch comparators where installed")
   opts = p.parse_args(argv)
-  available = parakeet.available_backends()
-  gpu = next((b for b in ("cuda", "metal") if available.get(b) == "ok"), None)
+  gpu = None
+  for candidate in ("cuda", "metal"):
+    try:
+      parakeet.api.get_backend(candidate).runtime()
+      gpu = candidate
+      break
+    except Exception:  # noqa: BLE001
+      pass
   backends = ["c", "multicore"] + ([gpu] if gpu else [])
   print(f"# {platform.platform()} / {parakeet.config.num_threads} threads / gpu backend: {gpu} / float32")
   print(f"{'kernel':20s} {'size':>22s} {'numpy':>10s} " + " ".join(f"{b:>11s}" for b in backends) + "   gpu vs cores")
@@ -150,6 +319,8 @@ def main(argv=None):
           raise AssertionError(f"{name}: backend {backend} disagrees with {backends[0]}")
         row[backend] = best(compiled, args, 1 if backend == "c" else opts.repeat)
       cells.append(f"{row[backend]:9.1f}ms")
+    if opts.baselines:
+      row.update(_showcase_baselines(name, args, want, opts.repeat, gpu))
     ratio = row["multicore"] / row[gpu] if gpu else float("nan")
     row["gpu_speedup"] = ratio
     rows.append(row)

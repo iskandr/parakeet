@@ -102,8 +102,13 @@ def collect(bundles):
         title = w["label"].replace(", GPU)", ")")
         row = workload(group, key, title)
         row.arms[device].update(w["arms"])
-    for key, arms in stages.get("trees", {}).get("datasets", {}).items():
-      row = workload("trees", key, f"Single-tree training on {key} data", "50,000 rows × 16 features, maximum depth 6")
+    trees_stage = stages.get("trees", {})
+    trees_sub = (
+      f"{trees_stage.get('n_samples', 50_000):,} rows × "
+      f"{trees_stage.get('n_features', 16)} features, maximum depth {trees_stage.get('max_depth', 6)}"
+    )
+    for key, arms in trees_stage.get("datasets", {}).items():
+      row = workload("trees", key, f"Single-tree training on {key} data", trees_sub)
       row.arms[device].update(arms)
     for stage in ("nanogpt", "cuda_compilers"):
       for config, arms in stages.get(stage, {}).get("configs", {}).items():
@@ -403,22 +408,54 @@ def render_guide(bundles, *, check=False):
     _, after = rest.split(closing)
     text = before + opening + "\n\n" + "\n".join(body) + "\n\n" + closing + after
 
+  micro_rows = cpu["microbenchmarks"]
+  micro_has_nb = any(r.get("numba") is not None for r in micro_rows)
+  micro_has_tc = any(r.get("torch") is not None for r in micro_rows)
+  micro_cols = ["Workload", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"]
+  if micro_has_nb:
+    micro_cols.append("Numba (ms)")
+  if micro_has_tc:
+    micro_cols.append("PyTorch (ms)")
   table(
     "CPU microbenchmarks",
-    ["Workload", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"],
-    [(r["name"], r["numpy"], r["c"], r["multicore"]) for r in cpu["microbenchmarks"]],
+    micro_cols,
+    [
+      (
+        r["name"],
+        r["numpy"],
+        r["c"],
+        r["multicore"],
+        *([r.get("numba")] if micro_has_nb else []),
+        *([r.get("torch")] if micro_has_tc else []),
+      )
+      for r in micro_rows
+    ],
   )
   gpu_rows = {r["kernel"]: r for r in gpu["showcase"]}
+  show_has_nb = any(r.get("numba") is not None for r in cpu["showcase"])
+  show_has_tc_cpu = any(r.get("torch") is not None for r in cpu["showcase"])
+  show_has_tc_gpu = any(r.get("torch") is not None for r in gpu["showcase"])
+  show_cols = ["Kernel and size", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"]
+  if show_has_nb:
+    show_cols.append("Numba 32c (ms)")
+  if show_has_tc_cpu:
+    show_cols.append("PyTorch 32c (ms)")
+  show_cols.append("A100 (ms)")
+  if show_has_tc_gpu:
+    show_cols.append("PyTorch A100 (ms)")
   table(
     "GPU showcase",
-    ["Kernel and size", "NumPy (ms)", "1 core (ms)", "32 cores (ms)", "A100 (ms)"],
+    show_cols,
     [
       (
         r["kernel"] + " · " + r.get("size", gpu_rows[r["kernel"]].get("size", "")),
         r.get("numpy"),
         r.get("c"),
         r.get("multicore"),
+        *([r.get("numba")] if show_has_nb else []),
+        *([r.get("torch")] if show_has_tc_cpu else []),
         gpu_rows[r["kernel"]].get("cuda"),
+        *([gpu_rows[r["kernel"]].get("torch")] if show_has_tc_gpu else []),
       )
       for r in cpu["showcase"]
     ],

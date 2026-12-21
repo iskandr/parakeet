@@ -325,3 +325,162 @@ def test_time_callable_adaptive_min_window_and_scale_config():
 
   prov = system_provenance("cpu")
   assert "cpu_model" in prov and prov["cpu_model"]
+
+
+def test_time_callable_reads_env_min_window(monkeypatch):
+  from benchmarks.harness import time_callable
+
+  monkeypatch.setenv("PARAKEET_BENCH_MIN_WINDOW_S", "0.005")
+  stats = time_callable(lambda: 1, repeats=2, warmup=1, max_repeats=20)
+  assert len(stats["samples_ms"]) >= 2
+  assert len(stats["samples_ms"]) <= 20
+
+
+def test_runner_propagates_scale_and_paired_blas_mode(tmp_path, monkeypatch):
+  monkeypatch.setattr(runner, "system_provenance", lambda _: {})
+  seen: list[tuple[list[str], str | None, str | None]] = []
+
+  def child(cmd, *, env=None, **kwargs):
+    seen.append((cmd, (env or {}).get("PARAKEET_BLAS"), (env or {}).get("PARAKEET_BENCH_MIN_WINDOW_S")))
+    out = Path(cmd[cmd.index("--json") + 1])
+    if "benchmarks.tree_models" in cmd:
+      out.write_text(
+        json.dumps({"datasets": {"reg": {"Parakeet": {"median_ms": 10.0, "first_call_s": 0.5, "samples_ms": [10.0]}}}})
+      )
+    else:
+      out.write_text(
+        json.dumps(
+          {
+            "workloads": {
+              "wl": {
+                "arms": {
+                  "Parakeet": {
+                    "median_ms": 8.0 if (env or {}).get("PARAKEET_BLAS") == "1" else 9.0,
+                    "first_call_s": 0.4,
+                    "first_call_compilation": {"combined_compile_ms": 100.0},
+                    "samples_ms": [8.0],
+                  }
+                }
+              }
+            }
+          }
+        )
+      )
+
+  monkeypatch.setattr(subprocess, "run", child)
+  rc = runner.main(
+    [
+      "--benchmarks",
+      "scientific,trees,pandas,index_networks",
+      "--scale",
+      "suite",
+      "--min-window-s",
+      "0.05",
+      "--blas-mode",
+      "both",
+      "--out-dir",
+      str(tmp_path),
+    ]
+  )
+  assert rc == 0
+  assert len(seen) == 8  # 4 suites x 2 BLAS modes
+  for cmd, blas_val, win_val in seen:
+    assert "--scale" in cmd and cmd[cmd.index("--scale") + 1] == "suite"
+    assert blas_val in ("0", "1")
+    assert win_val == "0.05"
+  comp = json.loads((tmp_path / "blas_comparison_cpu.json").read_text())
+  assert comp["matched_arms"] == 4
+  assert set(comp["timings_s"]) == {"default", "compiled"}
+
+
+def test_compare_ab_payback_and_regression():
+  from benchmarks.compare_ab import compare_bundles, format_markdown, payback_warm_calls
+
+  assert payback_warm_calls(0.3755, 16.70) == 23
+  assert payback_warm_calls(-0.1, 5.0) == 0
+  assert payback_warm_calls(0.2, -1.0) is None
+
+  base = {
+    "stages": {
+      "diverse": {
+        "workloads": {
+          "logreg": {
+            "arms": {
+              "Parakeet (fused)": {
+                "median_ms": 20.0,
+                "first_call_s": 0.5,
+                "first_call_compilation": {"combined_compile_ms": 200.0},
+              },
+              "Parakeet (slow)": {
+                "median_ms": 10.0,
+                "first_call_s": 0.3,
+                "first_call_compilation": {"combined_compile_ms": 100.0},
+              },
+            }
+          }
+        }
+      }
+    }
+  }
+  cand = {
+    "stages": {
+      "diverse": {
+        "workloads": {
+          "logreg": {
+            "arms": {
+              "Parakeet (fused)": {
+                "median_ms": 10.0,
+                "first_call_s": 0.6,
+                "first_call_compilation": {"combined_compile_ms": 250.0},
+              },
+              "Parakeet (slow)": {
+                "median_ms": 12.0,
+                "first_call_s": 0.3,
+                "first_call_compilation": {"combined_compile_ms": 100.0},
+              },
+            }
+          }
+        }
+      }
+    }
+  }
+  rep = compare_bundles(base, cand, regression_pct=5.0)
+  assert rep["matched_arms"] == 2
+  assert rep["warm_regression_count"] == 1
+  by_arm = {r["arm"]: r for r in rep["rows"]}
+  assert by_arm["Parakeet (fused)"]["payback_warm_calls"] == 10
+  assert by_arm["Parakeet (slow)"]["warm_delta_pct"] == 20.0
+  assert rep["suite_compile"]["delta_ms"] == 50.0
+  md = format_markdown(rep)
+  assert "Parakeet (fused)" in md and "Total suite compile" in md
+
+
+def test_gcp_release_bench_dry_run_and_stamp():
+  from tools import gcp_release_bench
+
+  cmd = gcp_release_bench.build_create_command(
+    gcloud="gcloud",
+    name="parakeet-bench-cpu-test",
+    tier="cpu",
+    zone="us-central1-a",
+    machine_type="n2-standard-64",
+    provisioning="standard",
+    disk_gib=100,
+    max_run_duration="4h",
+  )
+  assert "--threads-per-core" in cmd and "1" in cmd
+  assert "--max-run-duration" in cmd and "4h" in cmd
+
+  stamped = gcp_release_bench.stamp_release_bundle(
+    {"mode": "cpu", "scale": "suite", "provenance": {"device": "cpu"}, "stages": {"array": {}}},
+    release="v1.55.0",
+    revision="a" * 40,
+    machine_type="n2-standard-64",
+    zone="us-central1-a",
+    provisioning="standard",
+    physical_cores=32,
+  )
+  assert stamped["release"] == "v1.55.0"
+  assert stamped["provenance"]["physical_cores"] == 32
+  assert stamped["provenance"]["gcp"]["machine_type"] == "n2-standard-64"
+  assert stamped["runs"]["array"]["revision"] == "a" * 40
