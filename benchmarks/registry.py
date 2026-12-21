@@ -716,6 +716,12 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
         required_cpu=("pandas", "polars"),
         not_applicable_reasons=(("cpu", "duckdb", "pandas Series index alignment is a DataFrame-library operation"),),
       ),
+      WorkloadComparatorRule(
+        workload_prefixes=("timeseries", "ewm_expanding"),
+        required_gpu=("cudf",),
+        required_cpu=("pandas", "polars"),
+        not_applicable_reasons=(("cpu", "duckdb", "SQL lacks a native exponential moving average window function"),),
+      ),
     ),
     parakeet_sources=(SourceRef("parakeet.pandas compiler adapter", "parakeet/pandas.py", None),),
     comparator_sources=(
