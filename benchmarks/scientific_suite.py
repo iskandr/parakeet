@@ -473,7 +473,7 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
 def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, scale: str = "default") -> dict:
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   cuda = device == "cuda"
-  parakeet_backend = "cuda" if cuda else "threads"
+  parakeet_backend = "cuda" if cuda else "multicore"
   rng = np.random.default_rng(42)
   workloads: dict[str, dict] = {}
 
@@ -702,7 +702,7 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
       z = np.where(active, z * z + c, z)
     return out
 
-  with par.options(backend="threads", num_threads=threads):
+  with par.options(backend="multicore", num_threads=threads):
     ref_mb = mandelbrot_par(xs, ys, max_iter)
   _chk_mb = lambda out: np.testing.assert_array_equal(np.asarray(out), ref_mb)  # noqa: E731
 
@@ -868,7 +868,7 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
       out[lo:hi] = np.sum(d * inv_r3[:, :, None], axis=1)
     return out
 
-  with par.options(backend="threads", num_threads=threads):
+  with par.options(backend="multicore", num_threads=threads):
     ref_nb = nbody_par(pos, mass, eps2)
   _chk_nb = lambda out: np.testing.assert_allclose(np.asarray(out), ref_nb, rtol=1e-3, atol=1e-3)  # noqa: E731
 
@@ -1098,7 +1098,7 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
   x_ema = rng.standard_normal(n_ema).astype(np.float32)
   alpha = np.float32(0.05)
 
-  with par.options(backend="threads", num_threads=threads):
+  with par.options(backend="multicore", num_threads=threads):
     ref_ema = ema_scan(x_ema, alpha)
   _chk_ema = lambda out: np.testing.assert_allclose(np.asarray(out), ref_ema, rtol=1e-4, atol=1e-4)  # noqa: E731
 
