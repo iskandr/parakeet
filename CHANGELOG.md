@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.55.0
+
+- Added symmetric CPU and GPU PyTorch (`eager` and `torch.compile`) and JAX (`jit`) comparators—sharing the same device-agnostic source across backends—along with Numba CPU, CuPy RawKernel GPU, CatBoost CPU/CUDA, and modern tabular (Polars, DuckDB, PyArrow, cuDF) baselines across all benchmark suites ([#634](https://github.com/iskandr/parakeet/pull/634), [#635](https://github.com/iskandr/parakeet/pull/635), [#636](https://github.com/iskandr/parakeet/pull/636), [#637](https://github.com/iskandr/parakeet/pull/637), [#638](https://github.com/iskandr/parakeet/pull/638), [#639](https://github.com/iskandr/parakeet/pull/639), [#641](https://github.com/iskandr/parakeet/pull/641)).
+- Added automated comparator coverage auditing (`--audit-bundles` / `--audit-strict`), paired default vs. `PARAKEET_BLAS=0` benchmarking (`--blas-mode both`, with Parakeet-only execution on the compiled pass), warm/compile A/B payback reporting (`benchmarks/compare_ab.py`), and sharded Google Cloud Compute Engine release orchestration (`tools/gcp_release_bench.py`) ([#634](https://github.com/iskandr/parakeet/pull/634), [#640](https://github.com/iskandr/parakeet/pull/640), [#641](https://github.com/iskandr/parakeet/pull/641)).
+- Calibrated oversized `suite`-scale workloads toward ~5 ms best A100 runtime while keeping identical shapes across CPU and GPU, standardized on 5 warmed calls with slow-arm capping, skipped pathological >50–100× slow stragglers at `suite` scale, and selected `nvrtc` as the default CUDA compiler for routine release runs ([#643](https://github.com/iskandr/parakeet/pull/643)).
+
 ## 1.54.2
 
 - CUDA can distribute each independent slice reduction across a warp, including the fused logistic regression example. The compiler keeps the general schedule when the combination or its initial value makes reordering unsafe ([#633](https://github.com/iskandr/parakeet/pull/633)).

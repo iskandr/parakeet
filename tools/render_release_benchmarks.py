@@ -374,9 +374,17 @@ def render_hardware(bundles):
     hardware = ", ".join(sorted({m["gpu"].split(",")[0] for m in runs.values() if "gpu" in m}))
     if device == "32-core CPU":
       cores = bundle["provenance"].get("physical_cores")
-      hardware = f"{cores} physical cores" if cores else f"{bundle['provenance']['cpu_count']} logical CPUs per worker"
+      colab = bundle["provenance"].get("colab")
+      if cores:
+        hardware = f"{cores} physical cores"
+      elif colab and colab.get("threads"):
+        hardware = f"{colab['threads']} threads ({bundle['provenance']['cpu_count']} logical CPUs)"
+      else:
+        hardware = f"{bundle['provenance']['cpu_count']} logical CPUs per worker"
     if gcp := bundle["provenance"].get("gcp"):
       hardware += f" · GCP `{gcp['machine_type']}` in `{gcp['zone']}`"
+    elif colab := bundle["provenance"].get("colab"):
+      hardware += f" · Google Colab ({colab.get('accelerator', 'runtime')})"
     blocks.append("| " + " | ".join([device, hardware, *versions]) + " |")
     links = [f"[{key.replace(',', ', ')}]({m['run_url']})" for key, m in runs.items() if m.get("run_url")]
     if links:
@@ -511,8 +519,11 @@ def validate_release(bundles, version, changelog):
       sha = prov.get("git_sha", "")
       if (prov.get("gcp") or sha != "unknown") and (len(sha) < 7 or not revision.startswith(sha)):
         raise ValueError(f"Measured {device} checkout does not match {revision} in {name}")
-      if device == "cpu" and prov.get("physical_cores", prov.get("cpu_count")) != 32:
-        raise ValueError(f"Expected a 32-core CPU allocation in {name}")
+      if device == "cpu":
+        colab = prov.get("colab") or {}
+        eff_cores = colab.get("threads") if colab else prov.get("physical_cores", prov.get("cpu_count"))
+        if eff_cores != 32:
+          raise ValueError(f"Expected a 32-core CPU allocation in {name}")
     if device == "cuda" and any("A100" not in run.get("gpu", "") for run in bundle["runs"].values()):
       raise ValueError("Expected an A100 for every CUDA stage")
     supported = {

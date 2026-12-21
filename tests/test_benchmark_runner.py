@@ -545,6 +545,23 @@ def test_gcp_release_bench_dry_run_and_stamp():
   assert "python3-dev" in script and "g++" in script
   assert "torch>=2.15" in script and "jax[cuda13]" in script and "cupy-cuda13x" in script and "cudf-cu13" in script
   assert "PARAKEET_BENCH_ONLY_PARAKEET=1" in script
+  assert 'for mode_name in ["default", "compiled"]:' in script
+  cpu_script = gcp_release_bench.build_remote_script(
+    tier="cpu",
+    benchmarks="array",
+    scale="suite",
+    threads=32,
+    blas_mode="both",
+    release_extras=True,
+    min_window_s=0.05,
+    revision="a" * 40,
+    release="v1.55.0",
+    machine_type="n2-standard-64",
+    zone="us-east1-b",
+    provisioning="standard",
+  )
+  assert "from benchmarks.suite import matmult" in cpu_script
+  assert 'for mode_name in ["default", "compiled"]:' in cpu_script
 
   shards_gpu = gcp_release_bench.partition_suites("all", 3, tier="gpu", release_extras=True)
   assert len(shards_gpu) == 3

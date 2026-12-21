@@ -450,15 +450,23 @@ def add_merge_asof_baselines(
     if con is not None:
       import pyarrow as pa
 
-      con.register("tr_tbl", pa.table({"ts": t_ts, "trade_px": t_px}))
+      con.register("tr_tbl", pa.table({"idx": np.arange(len(t_ts), dtype=np.int64), "ts": t_ts, "trade_px": t_px}))
       con.register("qt_tbl", pa.table({"ts": q_ts, "quote_px": q_px}))
 
       def _duck_asof():
         return con.execute(
-          "SELECT (t.trade_px - q.quote_px) AS slippage FROM tr_tbl t ASOF LEFT JOIN qt_tbl q ON t.ts >= q.ts"
+          "SELECT (t.trade_px - q.quote_px) AS slippage "
+          "FROM tr_tbl t ASOF LEFT JOIN qt_tbl q ON t.ts >= q.ts "
+          "ORDER BY t.idx"
         ).fetchnumpy()
 
-      _try_arm(arms, "DuckDB", _duck_asof, repeats=repeats, check=lambda res: _chk(res["slippage"]))
+      _try_arm(
+        arms,
+        "DuckDB",
+        _duck_asof,
+        repeats=repeats,
+        check=lambda res: _chk(np.ma.filled(res["slippage"], np.nan)),
+      )
       con.close()
   else:
     cudf, sync = _setup_cudf(device)
@@ -639,10 +647,21 @@ def add_ewm_expanding_baselines(
 
       gs = cudf.Series(px, name="px")
       g_denom = cudf.Series(cp.arange(1, len(px) + 1, dtype=cp.float64))
+      alpha = 2.0 / 20.0
+      one_m = 1.0 - alpha
+      idx_cp = cp.arange(len(px), dtype=cp.float64)
+      r_p = cp.power(one_m * one_m, idx_cp)
+      s2_cp = r_p + (alpha * alpha) * (1.0 - r_p) / (1.0 - one_m * one_m)
+      ewm_var_denom = cudf.Series(cp.where(idx_cp == 0, cp.nan, 1.0 - s2_cp))
+      x0 = float(px[0])
 
       def _cudf_ee():
-        ewm = gs.ewm(span=19, adjust=False)
-        return ewm.mean(), ewm.std(bias=False), gs.cumsum() / g_denom, gs.cummax()
+        dx = gs - x0
+        m1 = dx.ewm(span=19, adjust=False).mean()
+        m2 = (dx * dx).ewm(span=19, adjust=False).mean()
+        em = m1 + x0
+        es = ((m2 - m1 * m1).clip(lower=0.0) / ewm_var_denom) ** 0.5
+        return em, es, gs.cumsum() / g_denom, gs.cummax()
 
       _try_arm(
         arms,
@@ -731,18 +750,18 @@ def add_string_ops_baselines(
         return con.execute(
           "SELECT length(code) AS l, starts_with(code, 'dept_') AS sw, "
           "contains(code, '04') AS ct, upper(code) AS up FROM str_tbl"
-        ).fetch_arrow_table()
+        ).fetchnumpy()
 
       _try_arm(
         arms,
         "DuckDB",
         _duck_str,
         repeats=repeats,
-        check=lambda tbl: _chk(
-          tbl["l"].to_numpy(zero_copy_only=False),
-          tbl["sw"].to_numpy(zero_copy_only=False),
-          tbl["ct"].to_numpy(zero_copy_only=False),
-          tbl["up"].slice(0, len(expected_up)).to_pylist(),
+        check=lambda res: _chk(
+          res["l"],
+          res["sw"],
+          res["ct"],
+          res["up"][: len(expected_up)].tolist(),
         ),
       )
       con.close()
