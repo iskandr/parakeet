@@ -1,4 +1,6 @@
-"""One PyTorch projection function under eager, torch.compile and Parakeet."""
+"""One PyTorch projection function under eager, torch.compile, JAX, and Parakeet."""
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -8,7 +10,40 @@ import numpy as np
 import torch
 
 import parakeet as par
-from benchmarks.harness import time_callable, write_json
+from benchmarks.harness import make_scale_config, time_callable, write_json
+
+SCALE_CONFIGS: dict[str, dict[str, int]] = {
+  "default": {
+    "proj_m": 1024,
+    "proj_k": 128,
+    "proj_n": 256,
+    "dense_m": 512,
+    "dense_k": 384,
+    "dense_n": 256,
+    "batch_b": 16,
+    "batch_m": 64,
+    "batch_k": 128,
+    "batch_n": 96,
+    "vjp_vocab": 4096,
+    "vjp_rows": 8192,
+    "vjp_feat": 32,
+  },
+  "suite": {
+    "proj_m": 4096,
+    "proj_k": 512,
+    "proj_n": 512,
+    "dense_m": 1024,
+    "dense_k": 1024,
+    "dense_n": 1024,
+    "batch_b": 32,
+    "batch_m": 128,
+    "batch_k": 256,
+    "batch_n": 128,
+    "vjp_vocab": 16384,
+    "vjp_rows": 32768,
+    "vjp_feat": 64,
+  },
+}
 
 # Verified across IEEE-754 float32 GEMM summation orders (PyTorch eager, NumPy
 # BLAS, forward/reverse K, 4/8-way split-K, random K): per-element linear error
@@ -141,8 +176,10 @@ def _strided_view(x):
   return x.T
 
 
-def hybrid_training(device, repeats):
+def hybrid_training(device, repeats, *, cfg=None):
   """Differentiate indexed features with duplicate rows using a PyTorch outer loss."""
+  cfg = cfg or SCALE_CONFIGS["default"]
+  vocab, n_rows, n_feat = cfg["vjp_vocab"], cfg["vjp_rows"], cfg["vjp_feat"]
 
   @par.torch_op
   def indexed_gate(x, ids, w):
@@ -152,10 +189,10 @@ def hybrid_training(device, repeats):
     return torch.tanh(x[ids] * w)
 
   gen = torch.Generator().manual_seed(151)
-  x = torch.randn((4096, 32), generator=gen).to(device).requires_grad_()
-  ids = torch.randint(4096, (8192,), generator=gen).to(device)
-  w = torch.randn(32, generator=gen).to(device).requires_grad_()
-  dy = torch.randn((8192, 32), generator=gen).to(device)
+  x = torch.randn((vocab, n_feat), generator=gen).to(device).requires_grad_()
+  ids = torch.randint(vocab, (n_rows,), generator=gen).to(device)
+  w = torch.randn(n_feat, generator=gen).to(device).requires_grad_()
+  dy = torch.randn((n_rows, n_feat), generator=gen).to(device)
 
   def step(op):
     y = op(x, ids, w)
@@ -190,17 +227,45 @@ def hybrid_training(device, repeats):
     ("torch.compile", torch.compile(eager, fullgraph=True)),
   ):
     arms[label] = time_callable(
-      lambda: step(op), repeats=repeats, sync=torch.cuda.synchronize if cuda else None, check=check
+      lambda op=op: step(op), repeats=repeats, sync=torch.cuda.synchronize if cuda else None, check=check
     )
-  return {"label": "Indexed tanh forward and gradients (8,192 rows × 32 features)", "arms": arms}
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jdev = jax.devices("gpu" if cuda else "cpu")[0]
+    jx, jids, jw, jdy = jax.device_put(
+      (x.detach().cpu().numpy(), ids.detach().cpu().numpy(), w.detach().cpu().numpy(), dy.detach().cpu().numpy()),
+      jdev,
+    )
+
+    @jax.jit
+    def _jx_vjp(xa, idsa, wa, dya):
+      y_val, vjp_fn = jax.vjp(lambda xx, ww: jnp.tanh(xx[idsa] * ww), xa, wa)
+      gx, gw = vjp_fn(dya)
+      return y_val, gx, gw
+
+    expected_np = tuple(ref.detach().cpu().numpy() for ref in expected)
+
+    def check_jax(row):
+      for got, ref in zip(row, expected_np, strict=True):
+        np.testing.assert_allclose(np.asarray(got), ref, rtol=5e-5, atol=5e-4)
+
+    arms["JAX (jit value_and_grad)"] = time_callable(
+      lambda: jax.block_until_ready(_jx_vjp(jx, jids, jw, jdy)), repeats=repeats, check=check_jax
+    )
+  except ImportError:
+    pass
+  return {"label": f"Indexed tanh forward and gradients ({n_rows:,} rows × {n_feat} features)", "arms": arms}
 
 
 def native_transformer(device, repeats):
-  """Differentiate the same native nanoGPT module in all three frameworks' arms."""
-  from benchmarks.nanogpt_bench import DEFAULT_CONFIGS, init_gpt, torch_model
+  """Differentiate the same native nanoGPT module across Parakeet, PyTorch, and JAX."""
+  from benchmarks.nanogpt_bench import DEFAULT_CONFIGS, _model_to_pytree, init_gpt, torch_model
 
   cfg = DEFAULT_CONFIGS["small"]
-  model = torch_model(cfg, init_gpt(cfg), torch.device(device), use_sdpa=True)
+  initial = init_gpt(cfg)
+  model = torch_model(cfg, initial, torch.device(device), use_sdpa=True)
   rng = torch.Generator().manual_seed(603)
   tokens, targets = (torch.randint(cfg.vocab, (cfg.batch, cfg.context), generator=rng).to(device) for _ in range(2))
   mask = torch.ones(cfg.context, cfg.context, device=device, dtype=torch.bool).tril()
@@ -253,6 +318,96 @@ def native_transformer(device, repeats):
       ("torch.compile", lambda: step(inductor)),
     )
   }
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jdev = jax.devices("gpu" if device == "cuda" else "cpu")[0]
+    head_dim = cfg.width // cfg.heads
+    scale = jnp.float32(head_dim**-0.5)
+    prec = jax.lax.Precision.HIGHEST
+
+    def _ln(x_in, p):
+      mu = jnp.mean(x_in, axis=2, keepdims=True)
+      var = jnp.mean((x_in - mu) ** 2, axis=2, keepdims=True)
+      return (x_in - mu) / jnp.sqrt(var + jnp.float32(1e-5)) * p["gain"] + p["bias"]
+
+    def _jx_loss(params, tok, tgt, msk):
+      x_in = params["wte"][tok] + params["wpe"]
+      for b in params["blocks"]:
+        nx = _ln(x_in, b["ln1"])
+        q = (
+          jnp.matmul(nx, b["wq"], precision=prec)
+          .reshape(cfg.batch, cfg.context, cfg.heads, head_dim)
+          .transpose(0, 2, 1, 3)
+        )
+        k = (
+          jnp.matmul(nx, b["wk"], precision=prec)
+          .reshape(cfg.batch, cfg.context, cfg.heads, head_dim)
+          .transpose(0, 2, 1, 3)
+        )
+        v = (
+          jnp.matmul(nx, b["wv"], precision=prec)
+          .reshape(cfg.batch, cfg.context, cfg.heads, head_dim)
+          .transpose(0, 2, 1, 3)
+        )
+        scores = jnp.where(msk, jnp.matmul(q, k.transpose(0, 1, 3, 2), precision=prec) * scale, jnp.float32(-1e9))
+        w_attn = jax.nn.softmax(scores, axis=-1)
+        ctx = jnp.matmul(w_attn, v, precision=prec).transpose(0, 2, 1, 3).reshape(cfg.batch, cfg.context, cfg.width)
+        x_in = x_in + jnp.matmul(ctx, b["wo"], precision=prec)
+        h = jnp.tanh(jnp.matmul(_ln(x_in, b["ln2"]), b["w1"], precision=prec) + b["b1"])
+        x_in = x_in + jnp.matmul(h, b["w2"], precision=prec) + b["b2"]
+      logits = jnp.matmul(_ln(x_in, params["ln_f"]), params["head"], precision=prec).reshape(-1, cfg.vocab)
+      shifted = logits - jnp.max(logits, axis=1, keepdims=True)
+      lse = jnp.log(jnp.sum(jnp.exp(shifted), axis=1))
+      picked = shifted[jnp.arange(logits.shape[0]), tgt.reshape(-1)]
+      return -jnp.mean(picked - lse)
+
+    _jx_vg = jax.jit(jax.value_and_grad(_jx_loss))
+    j_params = jax.device_put(_model_to_pytree(initial), jdev)
+    j_tok = jax.device_put(tokens.detach().cpu().numpy(), jdev)
+    j_tgt = jax.device_put(targets.detach().cpu().numpy(), jdev)
+    j_msk = jax.device_put(mask.detach().cpu().numpy(), jdev)
+    expected_by_name = {"loss": expected[0].detach().cpu().numpy()}
+    for (pname, _), gref in zip(model.named_parameters(), expected[1:], strict=True):
+      expected_by_name[pname] = gref.detach().cpu().numpy()
+
+    def _unpack_jax(out):
+      lv, g = out
+      mapped = {
+        "loss": lv,
+        "wte": g["wte"],
+        "wpe": g["wpe"],
+        "head": g["head"],
+        "ln_f.gain": g["ln_f"]["gain"],
+        "ln_f.bias": g["ln_f"]["bias"],
+      }
+      for idx, b in enumerate(g["blocks"]):
+        mapped[f"blocks.{idx}.ln1.gain"] = b["ln1"]["gain"]
+        mapped[f"blocks.{idx}.ln1.bias"] = b["ln1"]["bias"]
+        mapped[f"blocks.{idx}.wq"] = b["wq"]
+        mapped[f"blocks.{idx}.wk"] = b["wk"]
+        mapped[f"blocks.{idx}.wv"] = b["wv"]
+        mapped[f"blocks.{idx}.wo"] = b["wo"]
+        mapped[f"blocks.{idx}.ln2.gain"] = b["ln2"]["gain"]
+        mapped[f"blocks.{idx}.ln2.bias"] = b["ln2"]["bias"]
+        mapped[f"blocks.{idx}.w1"] = b["w1"]
+        mapped[f"blocks.{idx}.b1"] = b["b1"]
+        mapped[f"blocks.{idx}.w2"] = b["w2"]
+        mapped[f"blocks.{idx}.b2"] = b["b2"]
+      return mapped
+
+    def check_jax(out):
+      got_map = _unpack_jax(out)
+      assert set(got_map) == set(expected_by_name)
+      for name, ref in expected_by_name.items():
+        np.testing.assert_allclose(np.asarray(got_map[name]), ref, rtol=1e-4, atol=3e-6, err_msg=f"grad {name}")
+
+    arms["JAX (jit value_and_grad)"] = time_callable(
+      lambda: jax.block_until_ready(_jx_vg(j_params, j_tok, j_tgt, j_msk)), repeats=repeats, check=check_jax
+    )
+  except ImportError:
+    pass
   if residency:
     arms["Parakeet (native module)"]["device_activity"] = residency
   return {"label": "Native PyTorch nanoGPT loss and gradients (16 × 64, width 128, 2 blocks)", "arms": arms}
@@ -262,17 +417,22 @@ def _product(a, b):
   return a @ b
 
 
-def half_contractions(device, repeats):
+def half_contractions(device, repeats, *, cfg=None):
   """Verify the native storage, accumulator and dispatch of dense and batched products."""
   from parakeet.torch import from_torch, to_torch
 
+  cfg = cfg or SCALE_CONFIGS["default"]
   generator = torch.Generator().manual_seed(152)
   optimized = par.jit(_product)
   results = {}
   for dtype in (torch.float16, torch.bfloat16):
     for label, left, right in (
-      ("dense", (512, 384), (384, 256)),
-      ("batched", (16, 64, 128), (16, 128, 96)),
+      ("dense", (cfg["dense_m"], cfg["dense_k"]), (cfg["dense_k"], cfg["dense_n"])),
+      (
+        "batched",
+        (cfg["batch_b"], cfg["batch_m"], cfg["batch_k"]),
+        (cfg["batch_b"], cfg["batch_k"], cfg["batch_n"]),
+      ),
     ):
       # Dyadic inputs make the FP32 sums exact, including across reduction orders.
       a, b = (torch.randint(-16, 17, shape, generator=generator).to(dtype) / 32 for shape in (left, right))
@@ -288,7 +448,7 @@ def half_contractions(device, repeats):
 
         dev = CudaDevice.get()
 
-      def native():
+      def native(a=a, b=b, label=label, dtype=dtype):
         if cuda:
           before = dev.lt_calls, dev.uploads, dev.downloads, dev.launches
         product = optimized(a, b)
@@ -314,28 +474,62 @@ def half_contractions(device, repeats):
           )
         return product
 
+      torch.compiler.reset()
+      compiled_prod = torch.compile(_product, fullgraph=True)
       arms = {
         name: time_callable(
           fn,
           repeats=repeats,
           sync=torch.cuda.synchronize if cuda else None,
-          check=lambda out: torch.testing.assert_close(out, expected, rtol=0, atol=0),
+          check=lambda out, exp=expected: torch.testing.assert_close(out, exp, rtol=0, atol=0),
         )
-        for name, fn in (("Parakeet", native), ("PyTorch matmul", lambda: a @ b))
+        for name, fn in (
+          ("Parakeet", native),
+          ("PyTorch matmul", lambda a=a, b=b: a @ b),
+          ("torch.compile", lambda a=a, b=b, c=compiled_prod: c(a, b)),
+        )
       }
+      try:
+        import jax
+        import jax.numpy as jnp
+
+        jdev = jax.devices("gpu" if cuda else "cpu")[0]
+        jdtype = jnp.float16 if dtype == torch.float16 else jnp.bfloat16
+        ja = jax.device_put(jnp.asarray(a.float().cpu().numpy(), dtype=jdtype), jdev)
+        jb = jax.device_put(jnp.asarray(b.float().cpu().numpy(), dtype=jdtype), jdev)
+        expected_f32 = expected.float().cpu().numpy()
+
+        @jax.jit
+        def _jx_prod(lhs, rhs, out_dtype=jdtype):
+          return jnp.matmul(lhs, rhs, precision=jax.lax.Precision.HIGHEST, preferred_element_type=jnp.float32).astype(
+            out_dtype
+          )
+
+        arms["JAX (jit)"] = time_callable(
+          lambda fn=_jx_prod, lhs=ja, rhs=jb: jax.block_until_ready(fn(lhs, rhs)),
+          repeats=repeats,
+          check=lambda out, exp=expected_f32: np.testing.assert_allclose(
+            np.asarray(out.astype(jnp.float32)), exp, rtol=0, atol=0
+          ),
+        )
+      except ImportError:
+        pass
       fmt = str(dtype).split(".")[-1]
       geometry = " × ".join(map(str, (*left, right[-1])))
       results[f"{label}_{fmt}"] = {"label": f"{fmt} {label} product ({geometry})", "arms": arms}
   return results
 
 
-def run(device, threads, repeats, *, failure_output=None):
+def run(device, threads, repeats, *, failure_output=None, scale: str = "default"):
+  cfg = make_scale_config(scale, SCALE_CONFIGS)
   torch.set_num_threads(threads)
   torch.set_float32_matmul_precision("highest")
   rng = np.random.default_rng(146)
-  x = rng.standard_normal((1024, 128), dtype=np.float32)
-  weight = rng.standard_normal((256, 128), dtype=np.float32) / np.float32(12)
-  bias = rng.standard_normal(256, dtype=np.float32)
+  pm, pk_dim, pn = cfg["proj_m"], cfg["proj_k"], cfg["proj_n"]
+  denom = np.float32(12) if scale == "default" else np.float32(np.sqrt(pk_dim))
+  x = rng.standard_normal((pm, pk_dim), dtype=np.float32)
+  weight = rng.standard_normal((pn, pk_dim), dtype=np.float32) / denom
+  bias = rng.standard_normal(pn, dtype=np.float32)
   expected = np.tanh(x.astype("d") @ weight.T + bias).mean(axis=-1)
   args = tuple(torch.from_numpy(a).to(device) for a in (x, weight, bias))
   cuda = device == "cuda"
@@ -445,6 +639,26 @@ def run(device, threads, repeats, *, failure_output=None):
         ("torch.compile", lambda: compiled(*args)),
       )
     }
+    try:
+      import jax
+      import jax.numpy as jnp
+
+      jdev = jax.devices("gpu" if cuda else "cpu")[0]
+      jx, jw, jb = jax.device_put((x, weight, bias), jdev)
+
+      @jax.jit
+      def _jx_proj(xa, wa, ba):
+        return jnp.mean(jnp.tanh(jnp.matmul(xa, wa.T, precision=jax.lax.Precision.HIGHEST) + ba), axis=-1)
+
+      arms["JAX (jit)"] = time_callable(
+        lambda: jax.block_until_ready(_jx_proj(jx, jw, jb)),
+        repeats=repeats,
+        check=lambda out: np.testing.assert_allclose(
+          np.asarray(out), expected, rtol=_PROJECTION_RTOL, atol=_PROJECTION_ATOL
+        ),
+      )
+    except ImportError:
+      pass
     if cuda:
       stream = torch.cuda.Stream()
       stream.wait_stream(torch.cuda.current_stream())
@@ -457,15 +671,15 @@ def run(device, threads, repeats, *, failure_output=None):
   with par.options(
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
   ):
-    half = half_contractions(device, repeats)
-    gradients = hybrid_training(device, repeats)
+    half = half_contractions(device, repeats, cfg=cfg)
+    gradients = hybrid_training(device, repeats, cfg=cfg)
     transformer = native_transformer(device, repeats)
   return {
     "workloads": {
       **half,
       "indexed_vjp": gradients,
       "native_nanogpt": transformer,
-      "projection": {"label": "PyTorch linear, tanh and mean (1,024 × 128 × 256)", "arms": arms},
+      "projection": {"label": f"PyTorch linear, tanh and mean ({pm:,} × {pk_dim} × {pn})", "arms": arms},
     }
   }
 
@@ -473,8 +687,9 @@ def run(device, threads, repeats, *, failure_output=None):
 if __name__ == "__main__":
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--device", choices=("cpu", "cuda"), required=True)
+  parser.add_argument("--scale", choices=tuple(SCALE_CONFIGS), default="default")
   parser.add_argument("--threads", type=int, required=True)
   parser.add_argument("--repeats", type=int, required=True)
   parser.add_argument("--json", type=Path, required=True)
   args = parser.parse_args()
-  write_json(args.json, run(args.device, args.threads, args.repeats, failure_output=args.json))
+  write_json(args.json, run(args.device, args.threads, args.repeats, failure_output=args.json, scale=args.scale))

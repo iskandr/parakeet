@@ -8,7 +8,32 @@ from pathlib import Path
 import numpy as np
 
 import parakeet as par
-from benchmarks.harness import time_callable, write_json
+from benchmarks.harness import make_scale_config, time_callable, write_json
+
+SCALE_CONFIGS: dict[str, dict[str, int]] = {
+  "default": {
+    "chain_w": 1024,
+    "path_d0": 512,
+    "path_d1": 256,
+    "path_d2": 384,
+    "proj_rows": 4096,
+    "proj_in": 256,
+    "pm_0": 31,
+    "pm_1": 127,
+    "pm_2": 129,
+  },
+  "suite": {
+    "chain_w": 2048,
+    "path_d0": 1024,
+    "path_d1": 512,
+    "path_d2": 768,
+    "proj_rows": 16384,
+    "proj_in": 512,
+    "pm_0": 128,
+    "pm_1": 256,
+    "pm_2": 256,
+  },
+}
 
 
 @par.jit
@@ -31,29 +56,39 @@ def projections(x, a, b, c):
   return x @ a, x @ b, x @ c
 
 
-def cases():
+def cases(scale: str = "default"):
+  cfg = make_scale_config(scale, SCALE_CONFIGS)
   rng = np.random.default_rng(173)
-  matrices = tuple(rng.normal(0, 1 / 32, size=(1024, 1024)).astype("f") for _ in range(4))
-  v = rng.standard_normal(1024).astype("f")
+  cw = cfg["chain_w"]
+  matrices = tuple(rng.normal(0, 1 / np.sqrt(cw), size=(cw, cw)).astype("f") for _ in range(4))
+  v = rng.standard_normal(cw).astype("f")
   expected = v.astype("d")
   for a in reversed(matrices):
     expected = a.astype("d") @ expected
-  yield chain, "Four matrix factors and one vector (width 1,024)", (*matrices, v), expected
-  dims = 512, 256, 384
+  yield chain, f"Four matrix factors and one vector (width {cw:,})", (*matrices, v), expected
+  dims = cfg["path_d0"], cfg["path_d1"], cfg["path_d2"]
   a, b, z = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:], dims[2]))
-  yield reachable, "Boolean reachability (512 × 256 × 384)", (a, b, z), np.any(a & np.any(b & z, axis=1), axis=1)
+  yield (
+    reachable,
+    f"Boolean reachability ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
+    (a, b, z),
+    np.any(a & np.any(b & z, axis=1), axis=1),
+  )
   a, b, z = (rng.integers(-1024, 1024, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
   yield (
     bottleneck,
-    "Minimum bottleneck cost (512 × 256 × 384)",
+    f"Minimum bottleneck cost ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
     (a, b, z),
     np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, z), axis=1)), axis=1),
   )
-  weights = tuple(rng.normal(0, 1 / 16, size=(256, n)).astype("f") for n in (256, 193, 128))
-  x = rng.normal(size=(4096, 256)).astype("f")
+  p_in = cfg["proj_in"]
+  p_rows = cfg["proj_rows"]
+  widths = (p_in, (p_in * 3) // 4 + 1, p_in // 2)
+  weights = tuple(rng.normal(0, 1 / np.sqrt(p_in), size=(p_in, n)).astype("f") for n in widths)
+  x = rng.normal(size=(p_rows, p_in)).astype("f")
   yield (
     projections,
-    "Shared input projections (4,096 rows, widths 256 / 193 / 128)",
+    f"Shared input projections ({p_rows:,} rows, widths {widths[0]} / {widths[1]} / {widths[2]})",
     (x, *weights),
     tuple(x @ w for w in weights),
   )
@@ -64,18 +99,29 @@ def projected_moments(a, b):
   return (a * b).sum(axis=(0, 1)), (b * b).sum(axis=(0, 1))
 
 
-def measure_projected_moments(device, threads, repeats):
+def _check_all(out, expected, *, exact: bool = False):
+  pairs = zip(out, expected, strict=True) if isinstance(expected, tuple) else [(out, expected)]
+  for got, ref in pairs:
+    arr = got.detach().cpu().numpy() if hasattr(got, "detach") else np.asarray(got)
+    if exact:
+      np.testing.assert_array_equal(arr, ref)
+    else:
+      np.testing.assert_allclose(arr, ref, rtol=2e-4, atol=2e-5)
+
+
+def measure_projected_moments(device, threads, repeats, *, scale: str = "default"):
   import jax
 
+  cfg = make_scale_config(scale, SCALE_CONFIGS)
   cuda = device == "cuda"
+  shape = (cfg["pm_0"], cfg["pm_1"], cfg["pm_2"])
   rng = np.random.default_rng(104)
-  host = tuple(rng.integers(-8, 9, (31, 127, 129)).astype(np.float32) / 16 for _ in range(2))
+  host = tuple(rng.integers(-8, 9, shape).astype(np.float32) / 16 for _ in range(2))
   a, b = (x.astype(np.float64) for x in host)
   expected = ((a * b).sum(axis=(0, 1)), (b * b).sum(axis=(0, 1)))
 
   def check(out):
-    for observed, reference in zip(out, expected, strict=True):
-      np.testing.assert_array_equal(np.asarray(observed), reference)
+    _check_all(out, expected, exact=True)
 
   sync = None
   if cuda:
@@ -128,10 +174,53 @@ def measure_projected_moments(device, threads, repeats):
   args = jax.device_put(host, target)
   alternative = jax.jit(projected_moments.fn)
   arms["JAX jit"] = time_callable(lambda: jax.block_until_ready(alternative(*args)), repeats=repeats, check=check)
-  return {"label": "Two projected moments (31 × 127 × 129)", "arms": arms}
+  try:
+    import torch
+
+    if not cuda:
+      torch.set_num_threads(threads)
+    t_sync = torch.cuda.synchronize if cuda else None
+    targs = tuple(torch.as_tensor(x, device=device) for x in host)
+
+    def _tc_pm(x, y):
+      return (x * y).sum(dim=(0, 1)), (y * y).sum(dim=(0, 1))
+
+    arms["PyTorch (eager)"] = time_callable(lambda: _tc_pm(*targs), repeats=repeats, sync=t_sync, check=check)
+    torch.compiler.reset()
+    _tc_pm_c = torch.compile(_tc_pm)
+    arms["PyTorch (torch.compile)"] = time_callable(lambda: _tc_pm_c(*targs), repeats=repeats, sync=t_sync, check=check)
+  except ImportError:
+    pass
+  if not cuda:
+    try:
+      import numba
+
+      numba.set_num_threads(threads)
+
+      @numba.njit(parallel=True)
+      def _nb_pm(xa, xb):
+        d0, d1, d2 = xa.shape
+        out_ab = np.zeros(d2, dtype=np.float32)
+        out_bb = np.zeros(d2, dtype=np.float32)
+        for k in numba.prange(d2):
+          sab = np.float32(0.0)
+          sbb = np.float32(0.0)
+          for i in range(d0):
+            for j in range(d1):
+              bv = xb[i, j, k]
+              sab += xa[i, j, k] * bv
+              sbb += bv * bv
+          out_ab[k] = sab
+          out_bb[k] = sbb
+        return out_ab, out_bb
+
+      arms["Numba (parallel)"] = time_callable(lambda: _nb_pm(*host), repeats=repeats, check=check)
+    except ImportError:
+      pass
+  return {"label": f"Two projected moments ({shape[0]} × {shape[1]} × {shape[2]})", "arms": arms}
 
 
-def run(device, threads, repeats):
+def run(device, threads, repeats, *, scale: str = "default"):
   import jax
   import jax.numpy as jnp
 
@@ -144,15 +233,38 @@ def run(device, threads, repeats):
 
     sync = cupy.cuda.runtime.deviceSynchronize
   target = jax.devices("gpu" if cuda else "cpu")[0]
+  torch = None
+  t_sync = None
+  try:
+    import torch as _torch
+
+    if not cuda:
+      _torch.set_num_threads(threads)
+      torch = _torch
+    elif _torch.cuda.is_available():
+      _torch.set_float32_matmul_precision("highest")
+      _torch.backends.cuda.matmul.allow_tf32 = False
+      torch = _torch
+      t_sync = _torch.cuda.synchronize
+  except ImportError:
+    pass
+  numba = None
+  if not cuda:
+    try:
+      import numba as _numba
+
+      _numba.set_num_threads(threads)
+      numba = _numba
+    except ImportError:
+      pass
+
   workloads = {}
-  for fn, title, host, expected in cases():
+  for fn, title, host, expected in cases(scale=scale):
     inputs = tuple(par.to_device(a, backend="cuda") for a in host) if cuda else host
     arms = {}
 
-    def check(out):
-      pairs = zip(out, expected, strict=True) if isinstance(expected, tuple) else [(out, expected)]
-      for got, ref in pairs:
-        np.testing.assert_allclose(np.asarray(got), ref, rtol=2e-4, atol=2e-5)
+    def check(out, exp=expected):
+      _check_all(out, exp)
 
     for planned in (True, False):
       label = "Parakeet (planned)" if planned else "Parakeet (source order)"
@@ -169,7 +281,7 @@ def run(device, threads, repeats):
           else ("index network planning", "contraction reassociation", "shared-factor tiling"),
         ):
           before = CudaDevice.get().launches if cuda else 0
-          result = time_callable(lambda: fn(*inputs), repeats=repeats, sync=sync, check=check)
+          result = time_callable(lambda f=fn, inp=inputs: f(*inp), repeats=repeats, sync=sync, check=check)
           if cuda:
             count = CudaDevice.get().launches - before
             if count == 0:
@@ -194,18 +306,115 @@ def run(device, threads, repeats):
       run_jax = jax.jit(lambda a, b, z: jnp.min(jnp.maximum(a, jnp.min(jnp.maximum(b, z), axis=1)), axis=1))
     with jax.default_matmul_precision("highest"):
       arms["JAX jit (factored)"] = time_callable(
-        lambda: jax.block_until_ready(run_jax(*args)), repeats=repeats, check=check
+        lambda rf=run_jax, a=args: jax.block_until_ready(rf(*a)), repeats=repeats, check=check
       )
+
+    if torch is not None:
+      targs = tuple(torch.as_tensor(a, device=device) for a in host)
+      if fn is chain:
+
+        def run_tc(a, b, c, d, v):
+          return a @ (b @ (c @ (d @ v)))
+      elif fn is projections:
+        split_sizes = (host[1].shape[1], host[2].shape[1], host[3].shape[1])
+
+        def run_tc(x, a, b, c, ss=split_sizes):
+          return torch.split(x @ torch.cat((a, b, c), dim=1), ss, dim=1)
+      elif fn is reachable:
+
+        def run_tc(a, b, z):
+          return torch.any(a & torch.any(b & z, dim=1), dim=1)
+      else:
+
+        def run_tc(a, b, z):
+          return torch.amin(torch.maximum(a, torch.amin(torch.maximum(b, z), dim=1)), dim=1)
+
+      arms["PyTorch (factored)"] = time_callable(
+        lambda rf=run_tc, ta=targs: rf(*ta), repeats=repeats, sync=t_sync, check=check
+      )
+      torch.compiler.reset()
+      tc_comp = torch.compile(run_tc)
+      arms["PyTorch (torch.compile)"] = time_callable(
+        lambda rf=tc_comp, ta=targs: rf(*ta), repeats=repeats, sync=t_sync, check=check
+      )
+
+    if numba is not None:
+      if fn is chain:
+
+        @numba.njit
+        def _nb_chain(m0, m1, m2, m3, vec):
+          return m0 @ (m1 @ (m2 @ (m3 @ vec)))
+
+        arms["Numba (factored)"] = time_callable(lambda h=host: _nb_chain(*h), repeats=repeats, check=check)
+      elif fn is projections:
+
+        @numba.njit
+        def _nb_proj(x, a, b, c):
+          return x @ a, x @ b, x @ c
+
+        arms["Numba (factored)"] = time_callable(lambda h=host: _nb_proj(*h), repeats=repeats, check=check)
+      elif fn is reachable:
+
+        @numba.njit(parallel=True)
+        def _nb_reach(a, b, z):
+          d0, d1 = a.shape
+          d2 = z.shape[0]
+          mid = np.zeros(d1, dtype=np.bool_)
+          for j in numba.prange(d1):
+            hit = False
+            for k in range(d2):
+              if b[j, k] and z[k]:
+                hit = True
+                break
+            mid[j] = hit
+          out = np.zeros(d0, dtype=np.bool_)
+          for i in numba.prange(d0):
+            hit = False
+            for j in range(d1):
+              if a[i, j] and mid[j]:
+                hit = True
+                break
+            out[i] = hit
+          return out
+
+        arms["Numba (parallel)"] = time_callable(lambda h=host: _nb_reach(*h), repeats=repeats, check=check)
+      else:
+
+        @numba.njit(parallel=True)
+        def _nb_bottle(a, b, z):
+          d0, d1 = a.shape
+          d2 = z.shape[0]
+          mid = np.empty(d1, dtype=np.int32)
+          for j in numba.prange(d1):
+            best = np.int32(2147483647)
+            for k in range(d2):
+              v = b[j, k] if b[j, k] > z[k] else z[k]
+              if v < best:
+                best = v
+            mid[j] = best
+          out = np.empty(d0, dtype=np.int32)
+          for i in numba.prange(d0):
+            best = np.int32(2147483647)
+            for j in range(d1):
+              v = a[i, j] if a[i, j] > mid[j] else mid[j]
+              if v < best:
+                best = v
+            out[i] = best
+          return out
+
+        arms["Numba (parallel)"] = time_callable(lambda h=host: _nb_bottle(*h), repeats=repeats, check=check)
+
     workloads[fn.fn.__name__] = {"label": title, "arms": arms}
-  workloads["projected_moments"] = measure_projected_moments(device, threads, repeats)
+  workloads["projected_moments"] = measure_projected_moments(device, threads, repeats, scale=scale)
   return {"workloads": workloads}
 
 
 if __name__ == "__main__":
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--device", choices=("cuda", "cpu"), required=True)
+  ap.add_argument("--scale", choices=tuple(SCALE_CONFIGS), default="default")
   ap.add_argument("--threads", type=int, required=True)
   ap.add_argument("--repeats", type=int, required=True)
   ap.add_argument("--json", type=Path, required=True)
   args = ap.parse_args()
-  write_json(args.json, run(args.device, args.threads, args.repeats))
+  write_json(args.json, run(args.device, args.threads, args.repeats, scale=args.scale))
