@@ -460,7 +460,7 @@ def add_merge_asof_baselines(
       con.close()
   else:
     cudf, sync = _setup_cudf(device)
-    if cudf is not None:
+    if cudf is not None and hasattr(cudf, "merge_asof"):
       g_t = cudf.DataFrame({"ts": t_ts, "trade_px": t_px})
       g_q = cudf.DataFrame({"ts": q_ts, "quote_px": q_px})
 
@@ -633,12 +633,14 @@ def add_ewm_expanding_baselines(
   else:
     cudf, sync = _setup_cudf(device)
     if cudf is not None:
+      import cupy as cp
+
       gs = cudf.Series(px, name="px")
+      g_denom = cudf.Series(cp.arange(1, len(px) + 1, dtype=cp.float64))
 
       def _cudf_ee():
         ewm = gs.ewm(span=19, adjust=False)
-        exp = gs.expanding()
-        return ewm.mean(), ewm.std(bias=False), exp.mean(), exp.max()
+        return ewm.mean(), ewm.std(bias=False), gs.cumsum() / g_denom, gs.cummax()
 
       _try_arm(
         arms,
@@ -914,12 +916,18 @@ def add_cut_groupby_baselines(
   else:
     cudf, sync = _setup_cudf(device)
     if cudf is not None:
+      import cupy as cp
+
       gdf = cudf.DataFrame({"score": score, "salary": salary})
-      e_list = edges.tolist()
+      g_inner = cp.asarray(edges[1:-1], dtype=cp.float64)
+      g_lo, g_hi = float(edges[0]), float(edges[-1])
 
       def _cudf_cut():
-        b = cudf.cut(gdf["score"], e_list, labels=False)
-        return gdf.groupby(b)["salary"].agg(["mean", "count"]).sort_index()
+        sc = gdf["score"].values
+        bins = cp.searchsorted(g_inner, sc, side="left")
+        mask = (sc > g_lo) & (sc <= g_hi)
+        sub = cudf.DataFrame({"bin": bins[mask], "salary": gdf["salary"].values[mask]})
+        return sub.groupby("bin")["salary"].agg(["mean", "count"]).sort_index()
 
       _try_arm(
         arms,
@@ -1243,10 +1251,15 @@ def add_alignment_query_indicator_baselines(
         check=lambda out: np.testing.assert_allclose(out.fillna(np.nan).to_numpy(), expected_range, equal_nan=True),
       )
       g_qdf = cudf.DataFrame({"salary": salary, "dept": dept, "active": active})
+
+      def _cudf_query():
+        sub = g_qdf[(g_qdf["salary"] >= float(minimum)) & g_qdf["active"]]
+        return sub["salary"] * (sub["dept"] + 1)
+
       _try_arm(
         workloads["query_eval"]["arms"],
         "cuDF (GPU)",
-        lambda: g_qdf.query(f"salary >= {minimum} and active").eval("salary * (dept + 1)"),
+        _cudf_query,
         repeats=repeats,
         sync=sync,
         check=lambda out: np.testing.assert_allclose(out.to_numpy(), expected_query),

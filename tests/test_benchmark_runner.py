@@ -467,12 +467,40 @@ def test_gcp_release_bench_dry_run_and_stamp():
     provisioning="standard",
     disk_gib=100,
     max_run_duration="4h",
+    subnet="custom-subnet",
+    no_address=True,
   )
   assert "--threads-per-core" in cmd and "1" in cmd
   assert "--max-run-duration" in cmd and "4h" in cmd
+  assert "--subnet" in cmd and "custom-subnet" in cmd
+  assert "--no-address" in cmd
 
-  stamped = gcp_release_bench.stamp_release_bundle(
-    {"mode": "cpu", "scale": "suite", "provenance": {"device": "cpu"}, "stages": {"array": {}}},
+  script = gcp_release_bench.build_remote_script(
+    tier="gpu",
+    benchmarks="array,diverse",
+    scale="suite",
+    threads=8,
+    blas_mode="both",
+    release_extras=True,
+    min_window_s=0.05,
+    revision="a" * 40,
+    release="v1.55.0",
+    machine_type="a2-highgpu-1g",
+    zone="us-east1-b",
+    provisioning="flex-start",
+  )
+  assert "python3-dev" in script and "g++" in script
+  assert "torch>=2.15" in script and "jax[cuda13]" in script and "cupy-cuda13x" in script and "cudf-cu13" in script
+
+  shards_gpu = gcp_release_bench.partition_suites("all", 3, tier="gpu", release_extras=True)
+  assert len(shards_gpu) == 3
+  assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all"))
+  shards_cpu = gcp_release_bench.partition_suites("all", 3, tier="cpu", release_extras=True)
+  assert len(shards_cpu) == 3
+  assert all("cuda_compilers" not in s for s in shards_cpu)
+
+  b0 = gcp_release_bench.stamp_release_bundle(
+    {"mode": "cpu", "scale": "suite", "provenance": {"device": "cpu"}, "stages": {"array": {"rows": []}}},
     release="v1.55.0",
     revision="a" * 40,
     machine_type="n2-standard-64",
@@ -480,7 +508,19 @@ def test_gcp_release_bench_dry_run_and_stamp():
     provisioning="standard",
     physical_cores=32,
   )
-  assert stamped["release"] == "v1.55.0"
-  assert stamped["provenance"]["physical_cores"] == 32
-  assert stamped["provenance"]["gcp"]["machine_type"] == "n2-standard-64"
-  assert stamped["runs"]["array"]["revision"] == "a" * 40
+  b1 = gcp_release_bench.stamp_release_bundle(
+    {"mode": "cpu", "scale": "suite", "provenance": {"device": "cpu"}, "stages": {"diverse": {"workloads": {}}}},
+    release="v1.55.0",
+    revision="a" * 40,
+    machine_type="n2-standard-64",
+    zone="us-central1-a",
+    provisioning="standard",
+    physical_cores=32,
+  )
+  assert b0["release"] == "v1.55.0"
+  assert b0["provenance"]["physical_cores"] == 32
+  assert b0["provenance"]["gcp"]["machine_type"] == "n2-standard-64"
+  assert b0["runs"]["array"]["revision"] == "a" * 40
+  merged = gcp_release_bench.merge_shard_bundles([b0, b1])
+  assert set(merged["stages"]) == {"array", "diverse"}
+  assert set(merged["runs"]) == {"array", "diverse"}

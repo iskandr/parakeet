@@ -120,8 +120,150 @@ def best(fn, args, repeat):
   return out * 1e3
 
 
+def _torch_showcase_run(torch, name: str, args, dev: str):
+  """Device-agnostic PyTorch implementations for all 5 showcase kernels (CPU or CUDA)."""
+  if name == "Black-Scholes":
+    p, k, y, r, v = (torch.as_tensor(a, device=dev) if isinstance(a, np.ndarray) else float(a) for a in args)
+    root = v * torch.sqrt(y)
+    d1 = (torch.log(p / k) + (r + 0.5 * v * v) * y) / root
+    d2 = d1 - root
+    c1 = 0.5 * (1.0 + torch.tanh(0.8 * d1))
+    c2 = 0.5 * (1.0 + torch.tanh(0.8 * d2))
+    res = p * c1 - k * torch.exp(-r * y) * c2
+    return res.cpu().numpy() if dev == "cuda" else res.numpy()
+  if name == "Julia set":
+    cr, ci, n = float(args[0]), float(args[1]), int(args[2])
+    bound, lim, cutoff = 1.5, 1000.0, 100
+    grid = -bound + torch.arange(n, device=dev, dtype=torch.float64) * (2.0 * bound / n)
+    x = grid[:, None].expand(n, n).clone()
+    y = grid[None, :].expand(n, n).clone()
+    count = torch.zeros((n, n), device=dev, dtype=torch.int64)
+    for _ in range(cutoff):
+      active = (x * x + y * y) < lim
+      count += active.to(torch.int64)
+      nx = x * x - y * y + cr
+      ny = 2.0 * x * y + ci
+      x = torch.where(active, nx, x)
+      y = torch.where(active, ny, y)
+    return count.cpu().numpy() if dev == "cuda" else count.numpy()
+  if name == "n-body forces":
+    pos = torch.as_tensor(args[0], device=dev)
+    mass = torch.as_tensor(args[1], device=dev)
+    n = pos.shape[0]
+    out = torch.empty_like(pos)
+    chunk = min(1024, n)
+    for start in range(0, n, chunk):
+      end = min(start + chunk, n)
+      d = pos[None, :, :] - pos[start:end, None, :]
+      r2 = (d * d).sum(dim=-1) + 1e-3
+      w = mass[None, :] / (r2 * torch.sqrt(r2))
+      out[start:end] = (d * w.unsqueeze(-1)).sum(dim=1)
+    return out.cpu().numpy() if dev == "cuda" else out.numpy()
+  if name == "k-means assignment":
+    x_t = torch.as_tensor(args[0], device=dev)
+    c_t = torch.as_tensor(args[1], device=dev)
+    c2 = (c_t * c_t).sum(dim=1)
+    n = x_t.shape[0]
+    chunk = min(262_144, n)
+    out = torch.empty(n, dtype=torch.int32, device=dev)
+    for start in range(0, n, chunk):
+      end = min(start + chunk, n)
+      out[start:end] = torch.argmin(c2.unsqueeze(0) - 2.0 * (x_t[start:end] @ c_t.T), dim=1).to(torch.int32)
+    return out.cpu().numpy() if dev == "cuda" else out.numpy()
+  if name == "heat equation":
+    u_t = torch.as_tensor(args[0], device=dev).clone()
+    steps = int(args[1])
+    for _ in range(steps):
+      v_t = u_t.clone()
+      v_t[1:-1, 1:-1] = u_t[1:-1, 1:-1] + 0.2 * (
+        u_t[2:, 1:-1] + u_t[:-2, 1:-1] + u_t[1:-1, 2:] + u_t[1:-1, :-2] - 4.0 * u_t[1:-1, 1:-1]
+      )
+      u_t = v_t
+    return u_t.cpu().numpy() if dev == "cuda" else u_t.numpy()
+  return None
+
+
+def _build_jax_showcase_fn(jax, jnp, name: str):
+  """Device-agnostic JAX (jit) implementations for all 5 showcase kernels (CPU or GPU)."""
+  if name == "Black-Scholes":
+
+    @jax.jit
+    def _jx_bs(p, k, y, r, v):
+      root = v * jnp.sqrt(y)
+      d1 = (jnp.log(p / k) + (r + jnp.float32(0.5) * v * v) * y) / root
+      d2 = d1 - root
+      c1 = jnp.float32(0.5) * (jnp.float32(1.0) + jnp.tanh(jnp.float32(0.8) * d1))
+      c2 = jnp.float32(0.5) * (jnp.float32(1.0) + jnp.tanh(jnp.float32(0.8) * d2))
+      return p * c1 - k * jnp.exp(-r * y) * c2
+
+    return _jx_bs
+  if name == "Julia set":
+
+    def _jx_julia(cr, ci, n):
+      bound, lim, cutoff = 1.5, 1000.0, 100
+      grid = -bound + jnp.arange(n, dtype=jnp.float64) * (2.0 * bound / n)
+      x0 = jnp.broadcast_to(grid[:, None], (n, n))
+      y0 = jnp.broadcast_to(grid[None, :], (n, n))
+      c0 = jnp.zeros((n, n), dtype=jnp.int64)
+
+      def _step(_, carry):
+        x, y, cnt = carry
+        active = (x * x + y * y) < lim
+        nx = jnp.where(active, x * x - y * y + cr, x)
+        ny = jnp.where(active, 2.0 * x * y + ci, y)
+        return nx, ny, cnt + active.astype(jnp.int64)
+
+      _, _, count = jax.lax.fori_loop(0, cutoff, _step, (x0, y0, c0))
+      return count
+
+    return jax.jit(_jx_julia, static_argnums=(2,))
+  if name == "n-body forces":
+
+    @jax.jit
+    def _jx_nbody_chunk(pos_i, pos_all, mass_all):
+      d = pos_all[None, :, :] - pos_i[:, None, :]
+      r2 = jnp.sum(d * d, axis=-1) + jnp.float32(1e-3)
+      w = mass_all[None, :] / (r2 * jnp.sqrt(r2))
+      return jnp.sum(d * w[:, :, None], axis=1)
+
+    def _jx_nbody(pos, mass):
+      n = pos.shape[0]
+      chunk = min(1024, n)
+      parts = [_jx_nbody_chunk(pos[s : min(s + chunk, n)], pos, mass) for s in range(0, n, chunk)]
+      return jnp.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+
+    return _jx_nbody
+  if name == "k-means assignment":
+
+    @jax.jit
+    def _jx_km_chunk(x_part, c_t, c2):
+      return jnp.argmin(c2[None, :] - jnp.float32(2.0) * (x_part @ c_t.T), axis=1).astype(jnp.int32)
+
+    def _jx_km(x_t, c_t):
+      c2 = jnp.sum(c_t * c_t, axis=1)
+      n = x_t.shape[0]
+      chunk = min(262_144, n)
+      parts = [_jx_km_chunk(x_t[s : min(s + chunk, n)], c_t, c2) for s in range(0, n, chunk)]
+      return jnp.concatenate(parts, axis=0) if len(parts) > 1 else parts[0]
+
+    return _jx_km
+  if name == "heat equation":
+
+    def _jx_heat(u_in, steps):
+      def _step(_, u):
+        upd = u[1:-1, 1:-1] + jnp.float32(0.2) * (
+          u[2:, 1:-1] + u[:-2, 1:-1] + u[1:-1, 2:] + u[1:-1, :-2] - jnp.float32(4.0) * u[1:-1, 1:-1]
+        )
+        return u.at[1:-1, 1:-1].set(upd)
+
+      return jax.lax.fori_loop(0, steps, _step, u_in)
+
+    return jax.jit(_jx_heat, static_argnums=(1,))
+  return None
+
+
 def _showcase_baselines(name: str, args, want, repeat: int, gpu: str | None) -> dict[str, float | None]:
-  """Optionally measure Numba (CPU) and PyTorch (CPU or CUDA) on showcase workloads."""
+  """Optionally measure Numba (CPU), PyTorch (CPU or CUDA), and JAX (CPU or GPU) on showcase workloads."""
   out: dict[str, float | None] = {}
   if gpu is None:
     try:
@@ -229,6 +371,13 @@ def _showcase_baselines(name: str, args, want, repeat: int, gpu: str | None) -> 
     except Exception:  # noqa: BLE001
       out["numba"] = None
 
+  def _check_showcase(got_arr):
+    if name == "Julia set":
+      diff = np.abs(np.asarray(got_arr, dtype=np.int64) - np.asarray(want, dtype=np.int64))
+      assert int(diff.max()) <= 1 and int(np.count_nonzero(diff)) <= max(4, diff.size // 10_000)
+    else:
+      np.testing.assert_allclose(got_arr, want, rtol=5e-3, atol=5e-3)
+
   try:
     import torch
 
@@ -237,47 +386,55 @@ def _showcase_baselines(name: str, args, want, repeat: int, gpu: str | None) -> 
       torch.set_num_threads(parakeet.config.num_threads)
     sync = torch.cuda.synchronize if dev == "cuda" else (lambda: None)
 
-    def _run_torch():
-      if name == "Black-Scholes":
-        p, k, y, r, v = (torch.as_tensor(a, device=dev) if isinstance(a, np.ndarray) else float(a) for a in args)
-        root = v * torch.sqrt(y)
-        d1 = (torch.log(p / k) + (r + 0.5 * v * v) * y) / root
-        d2 = d1 - root
-        c1 = 0.5 * (1.0 + torch.tanh(0.8 * d1))
-        c2 = 0.5 * (1.0 + torch.tanh(0.8 * d2))
-        res = p * c1 - k * torch.exp(-r * y) * c2
-        return res.cpu().numpy() if dev == "cuda" else res.numpy()
-      if name == "k-means assignment":
-        x_t = torch.as_tensor(args[0], device=dev)
-        c_t = torch.as_tensor(args[1], device=dev)
-        c2 = (c_t * c_t).sum(dim=1)
-        res = torch.argmin(c2.unsqueeze(0) - 2.0 * (x_t @ c_t.T), dim=1).to(torch.int32)
-        return res.cpu().numpy() if dev == "cuda" else res.numpy()
-      if name == "heat equation":
-        u_t = torch.as_tensor(args[0], device=dev).clone()
-        steps = int(args[1])
-        for _ in range(steps):
-          v_t = u_t.clone()
-          v_t[1:-1, 1:-1] = u_t[1:-1, 1:-1] + 0.2 * (
-            u_t[2:, 1:-1] + u_t[:-2, 1:-1] + u_t[1:-1, 2:] + u_t[1:-1, :-2] - 4.0 * u_t[1:-1, 1:-1]
-          )
-          u_t = v_t
-        return u_t.cpu().numpy() if dev == "cuda" else u_t.numpy()
-      return None
-
-    got = _run_torch()
+    got = _torch_showcase_run(torch, name, args, dev)
     if got is not None:
       sync()
-      np.testing.assert_allclose(got, want, rtol=5e-3, atol=5e-3)
+      _check_showcase(got)
       t_best = float("inf")
       for _ in range(repeat):
         t0 = time.perf_counter()
-        _run_torch()
+        _torch_showcase_run(torch, name, args, dev)
         sync()
         t_best = min(t_best, time.perf_counter() - t0)
       out["torch"] = t_best * 1e3
   except Exception:  # noqa: BLE001
     out["torch"] = None
+
+  try:
+    import jax
+    import jax.numpy as jnp
+
+    jax.config.update("jax_enable_x64", True)
+    plat = "gpu" if gpu == "cuda" else "cpu"
+    devs = [d for d in jax.devices() if d.platform == plat]
+    if devs:
+      jdev = devs[0]
+      j_fn = _build_jax_showcase_fn(jax, jnp, name)
+      if j_fn is not None:
+
+        def _run_jax():
+          j_args = tuple(
+            jax.device_put(a, jdev)
+            if isinstance(a, np.ndarray)
+            else (
+              jnp.float64(a)
+              if (name == "Julia set" and isinstance(a, (float, np.floating)))
+              else (jnp.float32(a) if isinstance(a, (float, np.floating)) else int(a))
+            )
+            for a in args
+          )
+          return np.asarray(j_fn(*j_args).block_until_ready())
+
+        got = _run_jax()
+        _check_showcase(got)
+        j_best = float("inf")
+        for _ in range(repeat):
+          t0 = time.perf_counter()
+          _run_jax()
+          j_best = min(j_best, time.perf_counter() - t0)
+        out["jax"] = j_best * 1e3
+  except Exception:  # noqa: BLE001
+    out["jax"] = None
 
   return out
 
@@ -288,7 +445,9 @@ def main(argv=None):
   p.add_argument("--repeat", type=int, default=2)
   p.add_argument("--json", default="")
   p.add_argument("-k", "--filter", default="")
-  p.add_argument("--baselines", action="store_true", help="also time Numba and PyTorch comparators where installed")
+  p.add_argument(
+    "--baselines", action="store_true", help="also time Numba, PyTorch, and JAX comparators where installed"
+  )
   opts = p.parse_args(argv)
   gpu = None
   for candidate in ("cuda", "metal"):

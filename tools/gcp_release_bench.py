@@ -3,18 +3,20 @@
 Provisions matched 32-physical-core CPU (``n2-standard-64 --threads-per-core=1``)
 and NVIDIA A100 GPU (``a2-highgpu-1g``) VMs at a specific Git commit, executes
 both default and ``PARAKEET_BLAS=0`` suites sequentially on the same VM in fresh
-output/cache directories, stamps full release provenance, estimates USD via
-:mod:`tools.gcp_benchmark_cost`, and deletes all temporary VMs and disks.
+output/cache directories (optionally sharded across ``--shards N`` parallel VMs),
+stamps full release provenance, estimates USD via :mod:`tools.gcp_benchmark_cost`,
+and deletes all temporary VMs and disks.
 
 Usage::
 
-    python -m tools.gcp_release_bench --tier both --benchmarks all --release-extras --out-dir /tmp/gcp-v1.55.0
+    python -m tools.gcp_release_bench --tier both --benchmarks all --shards 3 --release-extras --out-dir /tmp/gcp-v1.55.0
     python -m tools.gcp_release_bench --tier cpu --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import runpy
@@ -25,6 +27,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from benchmarks.__main__ import _expand_requested
 from tools.gcp_benchmark_cost import estimate as estimate_gcp_cost
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,6 +48,33 @@ DEFAULT_RATES: dict[str, dict[str, float]] = {
     "vm_usd_hour_flex-start": 2.40000,
     "disk_gib": 200.0,
     "disk_usd_gib_hour": 0.10 / 730.0,
+  },
+}
+
+# Approximate single-pass wall-clock weights (minutes) for balanced shard packing.
+SUITE_WEIGHTS: dict[str, dict[str, float]] = {
+  "cpu": {
+    "array": 7.0,
+    "diverse": 8.0,
+    "nanogpt": 8.0,
+    "bio": 6.0,
+    "scientific": 4.0,
+    "pandas": 3.0,
+    "trees": 2.0,
+    "isovar": 1.0,
+    "_extras": 5.0,
+  },
+  "gpu": {
+    "array": 6.0,
+    "diverse": 5.0,
+    "nanogpt": 5.0,
+    "bio": 4.0,
+    "scientific": 3.0,
+    "cuda_compilers": 2.0,
+    "pandas": 2.0,
+    "trees": 2.0,
+    "isovar": 1.0,
+    "_extras": 2.0,
   },
 }
 
@@ -77,7 +107,7 @@ CPU_PACKAGES: tuple[str, ...] = (
 
 GPU_PACKAGES: tuple[str, ...] = (
   "numpy>=2.2",
-  "cupy-cuda12x",
+  "cupy-cuda13x",
   "numba",
   "scipy",
   "pandas",
@@ -89,8 +119,8 @@ GPU_PACKAGES: tuple[str, ...] = (
   "faiss-gpu-cu12",
   "xarray",
   "pykeops",
-  "torch",
-  "jax[cuda12]",
+  "torch>=2.15",
+  "jax[cuda13]",
   "lightgbm",
   "xgboost",
   "catboost",
@@ -125,6 +155,61 @@ def _git_head() -> str:
   return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
 
 
+def partition_suites(benchmarks: str, shards: int, *, tier: str, release_extras: bool = False) -> list[list[str]]:
+  """Split selected benchmark suites into ``shards`` load-balanced buckets.
+
+  Shard 0 is pre-weighted with ``release_extras`` when enabled so wall-clock
+  runtime stays balanced across workers.
+  """
+  selected = _expand_requested(benchmarks)
+  if tier == "cpu":
+    selected = [s for s in selected if s != "cuda_compilers"]
+  if shards <= 1 or len(selected) <= 1:
+    return [selected]
+  n_shards = min(shards, len(selected))
+  weights = SUITE_WEIGHTS[tier]
+  bins: list[list[str]] = [[] for _ in range(n_shards)]
+  loads: list[float] = [weights.get("_extras", 2.0) if (i == 0 and release_extras) else 0.0 for i in range(n_shards)]
+  for suite in sorted(selected, key=lambda s: (-weights.get(s, 0.75), s)):
+    idx = min(range(n_shards), key=lambda i: (loads[i], len(bins[i]), i))
+    bins[idx].append(suite)
+    loads[idx] += weights.get(suite, 0.75)
+  # Preserve original registry order inside each shard for readable logs.
+  order = {s: i for i, s in enumerate(selected)}
+  return [sorted(b, key=lambda s: order[s]) for b in bins if b]
+
+
+def merge_shard_bundles(bundles: list[dict[str, Any]]) -> dict[str, Any]:
+  """Merge multiple stamped shard bundles from the same release/revision/tier into one."""
+  if not bundles:
+    raise ValueError("Cannot merge empty shard bundle list")
+  first = bundles[0]
+  merged_stages: dict[str, Any] = {}
+  merged_failures: dict[str, Any] = {}
+  merged_runs: dict[str, Any] = {}
+  for idx, b in enumerate(bundles):
+    for field in ("release", "revision", "mode", "scale"):
+      if b.get(field) != first.get(field):
+        raise ValueError(f"Shard {idx} mismatch on {field}: {b.get(field)!r} != {first.get(field)!r}")
+    for stage, data in (b.get("stages") or {}).items():
+      if stage in merged_stages:
+        raise ValueError(f"Duplicate stage {stage!r} across shards")
+      merged_stages[stage] = data
+    merged_failures.update(b.get("failures") or {})
+    for stage, rec in (b.get("runs") or {}).items():
+      merged_runs[stage] = rec
+  return {
+    "release": first["release"],
+    "revision": first["revision"],
+    "mode": first.get("mode"),
+    "scale": first.get("scale"),
+    "provenance": first.get("provenance", {}),
+    "stages": merged_stages,
+    "failures": merged_failures,
+    "runs": dict(sorted(merged_runs.items())),
+  }
+
+
 def build_create_command(
   *,
   gcloud: str,
@@ -136,6 +221,8 @@ def build_create_command(
   disk_gib: int,
   max_run_duration: str,
   project: str | None = None,
+  subnet: str | None = None,
+  no_address: bool = False,
   image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> list[str]:
@@ -161,6 +248,10 @@ def build_create_command(
   ]
   if project:
     cmd.extend(["--project", project])
+  if subnet:
+    cmd.extend(["--subnet", subnet])
+  if no_address:
+    cmd.append("--no-address")
   if provisioning == "spot":
     cmd.extend(["--provisioning-model", "SPOT"])
   elif provisioning == "flex-start":
@@ -261,9 +352,19 @@ def build_remote_script(
     else [(blas_mode, "0" if blas_mode == "compiled" else "1")]
   )
   extra_cudf = (
-    'uv pip install --python "$VENV/bin/python" --extra-index-url=https://pypi.nvidia.com cudf-cu12 || true'
+    'uv pip install --python "$VENV/bin/python" --extra-index-url=https://pypi.nvidia.com cudf-cu13 || true'
     if tier == "gpu"
     else "true"
+  )
+  preflight = (
+    '"$PY" -c "import torch, jax, cupy, cudf, faiss, pykeops; '
+    "print('PREFLIGHT:', 'torch', torch.__version__, 'cuda', torch.cuda.is_available(), "
+    "'jax', jax.__version__, [d.platform for d in jax.devices()], "
+    "'cupy', cupy.__version__, 'cudf', cudf.__version__)\""
+    if tier == "gpu"
+    else '"$PY" -c "import torch, jax, numba, polars, duckdb, pyarrow, pykeops, faiss; '
+    "print('PREFLIGHT:', 'torch', torch.__version__, 'jax', jax.__version__, "
+    "'numba', numba.__version__, 'polars', polars.__version__)\""
   )
   verify_hw = (
     'nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader | tee "$WORK/hardware.txt"\n'
@@ -348,14 +449,13 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-if ! command -v gcc >/dev/null 2>&1; then
-  sudo apt-get update -qq && sudo apt-get install -y -qq gcc g++ zlib1g-dev libgomp1
-fi
+sudo apt-get update -qq && sudo apt-get install -y -qq gcc g++ zlib1g-dev libgomp1 python3-dev
 
 uv venv --python 3.12 "$VENV"
 PY="$VENV/bin/python"
 uv pip install --python "$PY" {pkgs}
 {extra_cudf}
+{preflight}
 
 export PYTHONPATH="$REPO"
 {"".join(run_blocks)}
@@ -439,17 +539,22 @@ def run_tier(
   disk_usd_gib_hour: float | None,
   dry_run: bool,
   keep_vm: bool,
+  subnet: str | None = None,
+  no_address: bool = False,
+  tunnel_through_iap: bool = False,
+  vm_name_override: str | None = None,
   image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> dict[str, Any]:
   """Create one GCP worker, run benchmarks, download bundles, delete VM, and return cost summary."""
   stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-  vm_name = f"parakeet-bench-{tier}-{stamp}"
+  vm_name = vm_name_override or f"parakeet-bench-{tier}-{stamp}"
   revision = _git_head()
   release = f"v{_package_version()}"
   rates = DEFAULT_RATES[tier]
   eff_vm_rate = vm_usd_hour if vm_usd_hour is not None else rates[f"vm_usd_hour_{provisioning}"]
   eff_disk_rate = disk_usd_gib_hour if disk_usd_gib_hour is not None else rates["disk_usd_gib_hour"]
+  use_iap = tunnel_through_iap or no_address
 
   create_cmd = build_create_command(
     gcloud=gcloud,
@@ -461,6 +566,8 @@ def run_tier(
     disk_gib=disk_gib,
     max_run_duration=max_run_duration,
     project=project,
+    subnet=subnet,
+    no_address=no_address,
     image_family_gpu=image_family_gpu,
     image_project_gpu=image_project_gpu,
   )
@@ -483,6 +590,8 @@ def run_tier(
     return {
       "tier": tier,
       "vm_name": vm_name,
+      "benchmarks": benchmarks,
+      "release_extras": release_extras,
       "revision": revision,
       "release": release,
       "create_command": create_cmd,
@@ -494,19 +603,34 @@ def run_tier(
 
   out_dir.mkdir(parents=True, exist_ok=True)
   proj_args = ["--project", project] if project else []
-  tarball = out_dir / f".src-{tier}.tar.gz"
-  script_path = out_dir / f".run-{tier}.sh"
+  iap_args = ["--tunnel-through-iap"] if use_iap else []
+  tarball = out_dir / f".src-{vm_name}.tar.gz"
+  script_path = out_dir / f".run-{vm_name}.sh"
   subprocess.run(["git", "archive", "--format=tar.gz", "-o", str(tarball), "HEAD"], cwd=REPO_ROOT, check=True)
   script_path.write_text(remote_script, encoding="utf-8")
 
   t_vm_start = time.perf_counter()
+  created_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
   timings: dict[str, float] = {}
+  created = False
   try:
     subprocess.run(create_cmd, check=True)
+    created = True
     # Wait for SSH readiness
-    for _ in range(30):
+    for _ in range(36):
       probe = subprocess.run(
-        [gcloud, "compute", "ssh", vm_name, "--zone", zone, *proj_args, "--command", "mkdir -p ~/parakeet-bench"],
+        [
+          gcloud,
+          "compute",
+          "ssh",
+          vm_name,
+          "--zone",
+          zone,
+          *proj_args,
+          *iap_args,
+          "--command",
+          "mkdir -p ~/parakeet-bench",
+        ],
         capture_output=True,
         text=True,
       )
@@ -524,17 +648,39 @@ def run_tier(
         "--zone",
         zone,
         *proj_args,
+        *iap_args,
         str(tarball),
         f"{vm_name}:~/parakeet-bench/parakeet-src.tar.gz",
       ],
       check=True,
     )
     subprocess.run(
-      [gcloud, "compute", "scp", "--zone", zone, *proj_args, str(script_path), f"{vm_name}:~/parakeet-bench/run.sh"],
+      [
+        gcloud,
+        "compute",
+        "scp",
+        "--zone",
+        zone,
+        *proj_args,
+        *iap_args,
+        str(script_path),
+        f"{vm_name}:~/parakeet-bench/run.sh",
+      ],
       check=True,
     )
     subprocess.run(
-      [gcloud, "compute", "ssh", vm_name, "--zone", zone, *proj_args, "--command", "bash ~/parakeet-bench/run.sh"],
+      [
+        gcloud,
+        "compute",
+        "ssh",
+        vm_name,
+        "--zone",
+        zone,
+        *proj_args,
+        *iap_args,
+        "--command",
+        "bash ~/parakeet-bench/run.sh",
+      ],
       check=True,
     )
     for fname in ("timings.json", "hardware.txt"):
@@ -546,6 +692,7 @@ def run_tier(
           "--zone",
           zone,
           *proj_args,
+          *iap_args,
           f"{vm_name}:~/parakeet-bench/{fname}",
           str(out_dir / f"{tier}_{fname}"),
         ],
@@ -562,6 +709,7 @@ def run_tier(
           "--zone",
           zone,
           *proj_args,
+          *iap_args,
           f"{vm_name}:~/parakeet-bench/{remote_file}",
           str(out_dir / remote_file),
         ],
@@ -571,15 +719,16 @@ def run_tier(
     if t_path.is_file():
       timings = json.loads(t_path.read_text(encoding="utf-8"))
   finally:
-    if not keep_vm:
+    if created and not keep_vm:
       subprocess.run(
         [gcloud, "compute", "instances", "delete", vm_name, "--zone", zone, *proj_args, "--quiet"],
         check=False,
       )
+    deleted_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     vm_seconds = round(time.perf_counter() - t_vm_start, 2)
     tarball.unlink(missing_ok=True)
     script_path.unlink(missing_ok=True)
-    if not keep_vm:
+    if created and not keep_vm:
       _verify_cleanup(gcloud, vm_name, project)
 
   if not timings:
@@ -595,9 +744,13 @@ def run_tier(
   cost.update(
     tier=tier,
     vm_name=vm_name,
+    benchmarks=benchmarks,
+    release_extras=release_extras,
     machine_type=machine_type,
     zone=zone,
     provisioning_model=provisioning,
+    created_utc=created_utc,
+    deleted_utc=deleted_utc,
     revision=revision,
     release=release,
     pricing_type="estimated",
@@ -606,16 +759,91 @@ def run_tier(
   return cost
 
 
+def run_tier_sharded(*, shards: int, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+  """Run a tier across ``shards`` parallel GCP VMs, merge bundles, and aggregate USD costs."""
+  tier = kwargs["tier"]
+  buckets = partition_suites(kwargs["benchmarks"], shards, tier=tier, release_extras=bool(kwargs.get("release_extras")))
+  if len(buckets) <= 1:
+    return run_tier(out_dir=out_dir, **kwargs)
+
+  stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+  prefix = f"parakeet-bench-{tier}-{stamp}"
+  dry_run = bool(kwargs.get("dry_run"))
+
+  def _run_one(idx: int, suites: list[str]) -> dict[str, Any]:
+    shard_kwargs = dict(kwargs)
+    shard_kwargs["benchmarks"] = ",".join(suites)
+    shard_kwargs["release_extras"] = bool(kwargs.get("release_extras")) and idx == 0
+    shard_kwargs["vm_name_override"] = f"{prefix}-s{idx}"
+    return run_tier(out_dir=out_dir / f"{tier}_shard_{idx}", **shard_kwargs)
+
+  if dry_run:
+    shard_plans = [_run_one(i, b) for i, b in enumerate(buckets)]
+    return {"tier": tier, "shards": shard_plans}
+
+  out_dir.mkdir(parents=True, exist_ok=True)
+  shard_costs: list[dict[str, Any]] = []
+  with concurrent.futures.ThreadPoolExecutor(max_workers=len(buckets)) as pool:
+    futs = [pool.submit(_run_one, i, b) for i, b in enumerate(buckets)]
+    for fut in futs:
+      shard_costs.append(fut.result())
+
+  if not kwargs.get("keep_vm"):
+    _verify_cleanup(kwargs["gcloud"], prefix, kwargs.get("project"))
+
+  base_name = "suite-a100" if tier == "gpu" else "suite-cpu32"
+  for suffix in ("", "-compiled"):
+    fname = f"{base_name}{suffix}.json"
+    shard_bundles = []
+    for idx in range(len(buckets)):
+      p = out_dir / f"{tier}_shard_{idx}" / fname
+      if p.is_file():
+        shard_bundles.append(json.loads(p.read_text(encoding="utf-8")))
+    if shard_bundles:
+      merged = merge_shard_bundles(shard_bundles)
+      (out_dir / fname).write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+
+  runs_agg: dict[str, dict[str, float]] = {}
+  for sc in shard_costs:
+    for rname, rinfo in (sc.get("runs") or {}).items():
+      acc = runs_agg.setdefault(rname, {"seconds_sum": 0.0, "active_vm_usd": 0.0, "estimated_usd": 0.0})
+      acc["seconds_sum"] = round(acc["seconds_sum"] + float(rinfo.get("seconds", 0.0)), 3)
+      acc["active_vm_usd"] = round(acc["active_vm_usd"] + float(rinfo.get("active_vm_usd", 0.0)), 4)
+      acc["estimated_usd"] = round(acc["estimated_usd"] + float(rinfo.get("estimated_usd", 0.0)), 4)
+
+  summary = {
+    "tier": tier,
+    "shard_count": len(shard_costs),
+    "machine_type": kwargs["machine_type"],
+    "zone": kwargs["zone"],
+    "provisioning_model": kwargs["provisioning"],
+    "revision": shard_costs[0]["revision"],
+    "release": shard_costs[0]["release"],
+    "pricing_type": "estimated",
+    "compute_usd": round(sum(float(s["compute_usd"]) for s in shard_costs), 4),
+    "disk_usd": round(sum(float(s["disk_usd"]) for s in shard_costs), 4),
+    "estimated_total_usd": round(sum(float(s["estimated_total_usd"]) for s in shard_costs), 4),
+    "runs": runs_agg,
+    "shards": shard_costs,
+  }
+  (out_dir / f"gcp_cost_{tier}.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+  return summary
+
+
 def main(argv: list[str] | None = None) -> int:
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--tier", choices=("cpu", "gpu", "both"), default="both")
   ap.add_argument("--benchmarks", default="all")
+  ap.add_argument("--shards", type=int, default=1, help="Parallel VMs per tier (1..4) for faster wall-clock completion")
   ap.add_argument("--scale", choices=("default", "suite"), default="suite")
   ap.add_argument("--blas-mode", choices=("default", "compiled", "both"), default="both")
   ap.add_argument("--release-extras", action="store_true")
   ap.add_argument("--min-window-s", type=float, default=0.05)
   ap.add_argument("--threads", type=int, default=32)
   ap.add_argument("--project", default=os.environ.get("CLOUDSDK_CORE_PROJECT"))
+  ap.add_argument("--subnet", default=None, help="Optional VPC subnet name (when project has no default network)")
+  ap.add_argument("--no-address", action="store_true", help="Provision without external IP and tunnel SSH/SCP via IAP")
+  ap.add_argument("--tunnel-through-iap", action="store_true", help="Use --tunnel-through-iap for SSH and SCP")
   ap.add_argument("--zone-cpu", default="us-east1-b")
   ap.add_argument("--zone-gpu", default="us-east1-b")
   ap.add_argument("--machine-cpu", default="n2-standard-64")
@@ -636,7 +864,8 @@ def main(argv: list[str] | None = None) -> int:
   tiers = ("cpu", "gpu") if args.tier == "both" else (args.tier,)
   results = {}
   for tier in tiers:
-    results[tier] = run_tier(
+    results[tier] = run_tier_sharded(
+      shards=max(1, args.shards),
       gcloud=gcloud,
       tier=tier,
       zone=args.zone_cpu if tier == "cpu" else args.zone_gpu,
@@ -652,6 +881,9 @@ def main(argv: list[str] | None = None) -> int:
       min_window_s=args.min_window_s,
       out_dir=args.out_dir,
       project=args.project,
+      subnet=args.subnet,
+      no_address=args.no_address,
+      tunnel_through_iap=args.tunnel_through_iap,
       vm_usd_hour=args.vm_usd_hour_cpu if tier == "cpu" else args.vm_usd_hour_gpu,
       disk_usd_gib_hour=args.disk_usd_gib_hour,
       dry_run=args.dry_run,

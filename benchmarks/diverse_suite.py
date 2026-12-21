@@ -129,6 +129,322 @@ def _try_import(mod: str):
 
 
 # ---------------------------------------------------------------------------
+# Shared device-agnostic PyTorch & JAX implementations (exact same code on CPU & GPU)
+# ---------------------------------------------------------------------------
+
+
+def torch_pagerank_run(t_mat, t_dang, n_nodes: int, n_iters: int = 25, damping: float = 0.85):
+  import torch
+
+  inv_n = 1.0 / float(n_nodes)
+  base = (1.0 - damping) * inv_n
+  r = torch.full((n_nodes, 1), inv_n, dtype=torch.float64, device=t_dang.device)
+  for _ in range(n_iters):
+    d_sum = r[t_dang].sum()
+    r = base + damping * (d_sum * inv_n + torch.sparse.mm(t_mat, r))
+  return r.squeeze(1)
+
+
+def jax_pagerank_fn(dst_i, src_i, wts, d_idx, *, n_nodes: int, n_iters: int = 25, damping: float = 0.85):
+  import jax
+  import jax.numpy as jnp
+
+  inv_n = 1.0 / float(n_nodes)
+  base_v = (1.0 - damping) * inv_n
+  r0 = jnp.full(n_nodes, inv_n, dtype=jnp.float64)
+
+  def _step(_, cur):
+    ds = jnp.sum(cur[d_idx])
+    acc = jax.ops.segment_sum(wts * cur[src_i], dst_i, num_segments=n_nodes, indices_are_sorted=True)
+    return base_v + damping * (ds * inv_n + acc)
+
+  return jax.lax.fori_loop(0, n_iters, _step, r0)
+
+
+def torch_bilateral_accum(wsum, vsum, nb, im, sp: float, inv_2sr2: float):
+  import torch
+
+  df = nb - im
+  wt = sp * torch.exp(df * df * inv_2sr2)
+  return wsum + wt, vsum + wt * nb
+
+
+def torch_bilateral_run(im, radius: int, sigma_s: float, sigma_r: float, accum_fn):
+  import torch
+  import torch.nn.functional as F
+
+  h, w = im.shape
+  inv_2sr2 = -0.5 / (sigma_r * sigma_r)
+  inv_2ss2 = -0.5 / (sigma_s * sigma_s)
+  pad = F.pad(im.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
+  wsum = torch.zeros_like(im)
+  vsum = torch.zeros_like(im)
+  for d_y in range(-radius, radius + 1):
+    for d_x in range(-radius, radius + 1):
+      sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
+      nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
+      wsum, vsum = accum_fn(wsum, vsum, nb, im, sp, inv_2sr2)
+  return vsum / wsum
+
+
+def jax_bilateral_fn(im, *, radius: int, sigma_s: float, sigma_r: float):
+  import jax.numpy as jnp
+
+  h, w = im.shape
+  inv_2sr2 = jnp.float32(-0.5 / (sigma_r * sigma_r))
+  inv_2ss2 = jnp.float32(-0.5 / (sigma_s * sigma_s))
+  pad = jnp.pad(im, radius, mode="edge")
+  wsum = jnp.zeros_like(im)
+  vsum = jnp.zeros_like(im)
+  for d_y in range(-radius, radius + 1):
+    for d_x in range(-radius, radius + 1):
+      sp = jnp.exp(jnp.float32(d_y * d_y + d_x * d_x) * inv_2ss2)
+      nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
+      df = nb - im
+      wt = sp * jnp.exp(df * df * inv_2sr2)
+      wsum = wsum + wt
+      vsum = vsum + wt * nb
+  return vsum / wsum
+
+
+def torch_sinkhorn_step(c_mat, c_t, la, lb, f, g, eps: float):
+  import torch
+
+  f = eps * (la - torch.logsumexp(c_mat + g.unsqueeze(0), dim=1))
+  g = eps * (lb - torch.logsumexp(c_t + f.unsqueeze(0), dim=1))
+  return f, g
+
+
+def torch_sinkhorn_run(xa, ya, eps: float, n_iters: int, step_fn):
+  import torch
+
+  n, m = xa.shape[0], ya.shape[0]
+  c_mat = torch.cdist(xa, ya).square() * (-1.0 / eps)
+  c_t = c_mat.T.contiguous()
+  la = torch.full((n,), -np.log(float(n)), dtype=torch.float32, device=xa.device)
+  lb = torch.full((m,), -np.log(float(m)), dtype=torch.float32, device=xa.device)
+  f = torch.zeros(n, dtype=torch.float32, device=xa.device)
+  g = torch.zeros(m, dtype=torch.float32, device=xa.device)
+  for _ in range(n_iters):
+    f, g = step_fn(c_mat, c_t, la, lb, f, g, eps)
+  return f, g
+
+
+def jax_sinkhorn_fn(xa, ya, *, eps: float, n_iters: int):
+  import jax
+  import jax.numpy as jnp
+  from jax.scipy.special import logsumexp as j_lse
+
+  n, m = xa.shape[0], ya.shape[0]
+  c_mat = jnp.sum((xa[:, None, :] - ya[None, :, :]) ** 2, axis=-1) * jnp.float32(-1.0 / eps)
+  c_t = c_mat.T
+  la = jnp.full((n,), jnp.float32(-np.log(float(n))), dtype=jnp.float32)
+  lb = jnp.full((m,), jnp.float32(-np.log(float(m))), dtype=jnp.float32)
+  f0 = jnp.zeros(n, dtype=jnp.float32)
+  g0 = jnp.zeros(m, dtype=jnp.float32)
+
+  def _step(_, fg):
+    f, g = fg
+    f = jnp.float32(eps) * (la - j_lse(c_mat + g[None, :], axis=1))
+    g = jnp.float32(eps) * (lb - j_lse(c_t + f[None, :], axis=1))
+    return (f, g)
+
+  return jax.lax.fori_loop(0, n_iters, _step, (f0, g0))
+
+
+def torch_lorenz_step(x, y, z, dt: float):
+  sg, rh, bt = 10.0, 28.0, 8.0 / 3.0
+  hdt, sdt = 0.5 * dt, dt / 6.0
+  k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
+  x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
+  k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
+  x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
+  k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
+  x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
+  k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
+  return (
+    x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
+    y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
+    z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
+  )
+
+
+def torch_lorenz_run(xyz, dt: float, n_steps: int, step_fn):
+  import torch
+
+  x, y, z = xyz[:, 0].clone(), xyz[:, 1].clone(), xyz[:, 2].clone()
+  for _ in range(n_steps):
+    x, y, z = step_fn(x, y, z, dt)
+  return torch.stack([x, y, z], dim=1)
+
+
+def jax_lorenz_fn(xyz, *, dt: float, n_steps: int):
+  import jax
+  import jax.numpy as jnp
+
+  sg, rh, bt = 10.0, 28.0, 8.0 / 3.0
+  hdt, sdt = 0.5 * dt, dt / 6.0
+
+  def _step(_, st):
+    x, y, z = st
+    k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
+    x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
+    k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
+    x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
+    k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
+    x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
+    k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
+    return (
+      x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
+      y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
+      z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
+    )
+
+  xf, yf, zf = jax.lax.fori_loop(0, n_steps, _step, (xyz[:, 0], xyz[:, 1], xyz[:, 2]))
+  return jnp.stack([xf, yf, zf], axis=1)
+
+
+def torch_logreg_autograd_run(Xm, ym, lr: float, lam: float, n_steps: int):
+  import torch
+  import torch.nn.functional as F
+
+  d = Xm.shape[1]
+  w = torch.zeros(d, dtype=torch.float64, device=Xm.device, requires_grad=True)
+  b = torch.zeros((), dtype=torch.float64, device=Xm.device, requires_grad=True)
+  for _ in range(n_steps):
+    z = Xm @ w + b
+    loss = F.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam * (w * w).sum()
+    gw, gb = torch.autograd.grad(loss, (w, b))
+    w = (w - lr * gw).detach().requires_grad_(True)
+    b = (b - lr * gb).detach().requires_grad_(True)
+  return w.detach(), b.detach()
+
+
+def make_torch_logreg_step(lr: float, lam: float):
+  import torch
+  import torch.nn.functional as F
+
+  def _loss(w, b, Xm, ym):
+    z = Xm @ w + b
+    return F.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam * (w * w).sum()
+
+  _grad = torch.func.grad(_loss, argnums=(0, 1))
+
+  def _step(w, b, Xm, ym):
+    gw, gb = _grad(w, b, Xm, ym)
+    return w - lr * gw, b - lr * gb
+
+  return _step
+
+
+def torch_logreg_step_run(Xm, ym, n_steps: int, step_fn):
+  import torch
+
+  w = torch.zeros(Xm.shape[1], dtype=torch.float64, device=Xm.device)
+  b = torch.zeros((), dtype=torch.float64, device=Xm.device)
+  for _ in range(n_steps):
+    w, b = step_fn(w, b, Xm, ym)
+  return w, b
+
+
+def jax_logreg_fn(Xm, ym, *, lr: float, lam: float, n_steps: int):
+  import jax
+  import jax.numpy as jnp
+
+  d = Xm.shape[1]
+
+  def _loss(wb, x_in, y_in):
+    w, b = wb
+    z = x_in @ w + b
+    return jnp.mean(jnp.logaddexp(0.0, z) - y_in * z) + 0.5 * lam * jnp.sum(w * w)
+
+  _vg = jax.value_and_grad(_loss)
+  wb0 = (jnp.zeros(d, dtype=jnp.float64), jnp.float64(0.0))
+
+  def _step(_, wb):
+    _, (gw, gb) = _vg(wb, Xm, ym)
+    return (wb[0] - lr * gw, wb[1] - lr * gb)
+
+  return jax.lax.fori_loop(0, n_steps, _step, wb0)
+
+
+def torch_dtw_step(old, prev, x_t, y_t, i_idx, d_idx: int, steps: int):
+  import torch
+
+  j = d_idx - i_idx
+  west = prev
+  north = torch.roll(prev, 1, dims=1)
+  nw = torch.roll(old, 1, dims=1)
+  cost = (x_t[:, (i_idx - 1).clamp(0, steps - 1)] - y_t[:, (j - 1).clamp(0, steps - 1)]).square()
+  best = torch.minimum(west, torch.minimum(north, nw))
+  mask = (i_idx > 0) & (j > 0) & (j <= steps)
+  nxt = torch.where(mask, cost + best, torch.full_like(prev, float("inf")))
+  return prev, nxt
+
+
+def torch_dtw_run(x_t, y_t, step_fn):
+  import torch
+
+  batch, steps = x_t.shape
+  i_idx = torch.arange(steps + 1, device=x_t.device, dtype=torch.int64)
+  empty = torch.full((batch, steps + 1), float("inf"), dtype=x_t.dtype, device=x_t.device)
+  start = empty.clone()
+  start[:, 0] = 0.0
+  old, prev = start, empty
+  for d_idx in range(2, 2 * steps + 1):
+    old, prev = step_fn(old, prev, x_t, y_t, i_idx, d_idx, steps)
+  return torch.sqrt(prev[:, -1])
+
+
+def jax_dtw_diagonals(x, y):
+  import jax
+  import jax.numpy as jnp
+
+  batch, steps = x.shape
+  i = jnp.arange(steps + 1)
+  empty = jnp.full((batch, steps + 1), jnp.inf)
+  start = empty.at[:, 0].set(0.0)
+
+  def diagonal(d, state):
+    old, prev = state
+    j = d - i
+    west = prev
+    north = jnp.roll(prev, 1, axis=1)
+    nw = jnp.roll(old, 1, axis=1)
+    cost = (x[:, jnp.clip(i - 1, 0, steps - 1)] - y[:, jnp.clip(j - 1, 0, steps - 1)]) ** 2
+    best = jnp.minimum(west, jnp.minimum(north, nw))
+    return prev, jnp.where((i > 0) & (j > 0) & (j <= steps), cost + best, jnp.inf)
+
+  _, last = jax.lax.fori_loop(2, 2 * steps + 1, diagonal, (start, empty))
+  return jnp.sqrt(last[:, -1])
+
+
+def torch_viterbi_step(dp, lt, emit_t):
+  sc = dp.unsqueeze(2) + lt.unsqueeze(0)
+  mx, arg = sc.max(dim=1)
+  return mx + emit_t, arg
+
+
+def torch_viterbi_run(t_li, t_lt, t_le, step_fn):
+  import torch
+
+  b_size, t_len, k = t_le.shape
+  t_ar = torch.arange(b_size, device=t_le.device)
+  dp = t_li.unsqueeze(0) + t_le[:, 0, :]
+  bp = torch.empty((b_size, t_len, k), dtype=torch.int64, device=t_le.device)
+  bp[:, 0, :] = 0
+  for t in range(1, t_len):
+    dp, arg = step_fn(dp, t_lt, t_le[:, t, :])
+    bp[:, t, :] = arg
+  scores, last = dp.max(dim=1)
+  paths = torch.empty((b_size, t_len), dtype=torch.int64, device=t_le.device)
+  paths[:, -1] = last
+  for t in range(t_len - 1, 0, -1):
+    paths[:, t - 1] = bp[t_ar, t, paths[:, t]]
+  return paths, scores
+
+
+# ---------------------------------------------------------------------------
 # CPU Benchmarks
 # ---------------------------------------------------------------------------
 
@@ -277,22 +593,17 @@ def bench_pagerank(repeats: int) -> dict:
 
   torch = _try_import("torch")
   if torch is not None:
-    t_crow = torch.from_numpy(in_offs)
-    t_col = torch.from_numpy(in_src)
-    t_val = torch.from_numpy(in_w)
-    t_mat = torch.sparse_csr_tensor(t_crow, t_col, t_val, size=(n_nodes, n_nodes))
+    t_mat = torch.sparse_csr_tensor(
+      torch.from_numpy(in_offs), torch.from_numpy(in_src), torch.from_numpy(in_w), size=(n_nodes, n_nodes)
+    )
     t_dang = torch.from_numpy(dang)
-    inv_n = 1.0 / float(n_nodes)
-    base = (1.0 - damping) * inv_n
-
-    def _torch_pr():
-      r = torch.full((n_nodes, 1), inv_n, dtype=torch.float64)
-      for _ in range(n_iters):
-        d_sum = r[t_dang].sum()
-        r = base + damping * (d_sum * inv_n + torch.sparse.mm(t_mat, r))
-      return r.squeeze(1).numpy()
-
-    _record(arms, "PyTorch (sparse CSR mm)", _torch_pr, repeats, _verify)
+    _record(
+      arms,
+      "PyTorch (sparse CSR mm)",
+      lambda: torch_pagerank_run(t_mat, t_dang, n_nodes, n_iters, damping).numpy(),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
@@ -304,20 +615,9 @@ def bench_pagerank(repeats: int) -> dict:
     src_j = jnp.asarray(in_src.astype(np.int32))
     w_j = jnp.asarray(in_w)
     dang_j = jnp.asarray(dang)
-
-    @jax.jit
-    def _jax_pr(dst_i, src_i, wts, d_idx):
-      inv_n = 1.0 / float(n_nodes)
-      base_v = (1.0 - damping) * inv_n
-      r = jnp.full(n_nodes, inv_n, dtype=jnp.float64)
-
-      def _step(_, cur):
-        ds = jnp.sum(cur[d_idx])
-        acc = jax.ops.segment_sum(wts * cur[src_i], dst_i, num_segments=n_nodes, indices_are_sorted=True)
-        return base_v + damping * (ds * inv_n + acc)
-
-      return jax.lax.fori_loop(0, n_iters, _step, r)
-
+    _jax_pr = jax.jit(
+      lambda d_a, s_a, wt, dg: jax_pagerank_fn(d_a, s_a, wt, dg, n_nodes=n_nodes, n_iters=n_iters, damping=damping)
+    )
     _record(
       arms,
       "JAX (jit segment_sum)",
@@ -443,58 +743,30 @@ def bench_bilateral(repeats: int, *, scale: str = "default") -> dict:
 
   torch = _try_import("torch")
   if torch is not None:
-    import torch.nn.functional as F
-
     t_img = torch.from_numpy(img)
-    inv_2sr2 = -0.5 / (sigma_r * sigma_r)
-    inv_2ss2 = -0.5 / (sigma_s * sigma_s)
-
-    def _torch_bf_accum(wsum, vsum, nb, im, sp: float):
-      df = nb - im
-      wt = sp * torch.exp(df * df * inv_2sr2)
-      return wsum + wt, vsum + wt * nb
-
-    def _torch_bf(accum_fn):
-      h, w = t_img.shape
-      pad = F.pad(t_img.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
-      wsum = torch.zeros_like(t_img)
-      vsum = torch.zeros_like(t_img)
-      for d_y in range(-radius, radius + 1):
-        for d_x in range(-radius, radius + 1):
-          sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
-          nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
-          wsum, vsum = accum_fn(wsum, vsum, nb, t_img, sp)
-      return (vsum / wsum).numpy()
-
-    _record(arms, "PyTorch (shifted stencil)", lambda: _torch_bf(_torch_bf_accum), repeats, _verify)
+    _record(
+      arms,
+      "PyTorch (shifted stencil)",
+      lambda: torch_bilateral_run(t_img, radius, sigma_s, sigma_r, torch_bilateral_accum).numpy(),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_bf_accum = torch.compile(_torch_bf_accum)
-    _record(arms, "PyTorch (torch.compile)", lambda: _torch_bf(_tc_bf_accum), repeats, _verify)
+    _tc_bf_accum = torch.compile(torch_bilateral_accum)
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: torch_bilateral_run(t_img, radius, sigma_s, sigma_r, _tc_bf_accum).numpy(),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
     import jax.numpy as jnp
 
     j_img = jnp.asarray(img)
-    inv_2sr2 = jnp.float32(-0.5 / (sigma_r * sigma_r))
-    inv_2ss2 = jnp.float32(-0.5 / (sigma_s * sigma_s))
-
-    @jax.jit
-    def _jax_bf(im):
-      h, w = im.shape
-      pad = jnp.pad(im, radius, mode="edge")
-      wsum = jnp.zeros_like(im)
-      vsum = jnp.zeros_like(im)
-      for dy in range(-radius, radius + 1):
-        for dx in range(-radius, radius + 1):
-          sp = jnp.exp(jnp.float32(dy * dy + dx * dx) * inv_2ss2)
-          nb = pad[radius + dy : radius + dy + h, radius + dx : radius + dx + w]
-          df = nb - im
-          wt = sp * jnp.exp(df * df * inv_2sr2)
-          wsum = wsum + wt
-          vsum = vsum + wt * nb
-      return vsum / wsum
-
+    _jax_bf = jax.jit(lambda im: jax_bilateral_fn(im, radius=radius, sigma_s=sigma_s, sigma_r=sigma_r))
     _record(arms, "JAX (jit shifted stencil)", lambda: np.asarray(_jax_bf(j_img).block_until_ready()), repeats, _verify)
 
   return {"label": f"2D Bilateral Image Filter ({size:,} × {size:,}, {win}×{win})", "arms": arms}
@@ -602,52 +874,30 @@ def bench_sinkhorn(repeats: int, *, scale: str = "default") -> dict:
   if torch is not None:
     tx = torch.from_numpy(x)
     ty = torch.from_numpy(y)
-
-    def _torch_sk_step(c_mat, c_t, la, lb, f, g):
-      f = eps * (la - torch.logsumexp(c_mat + g.unsqueeze(0), dim=1))
-      g = eps * (lb - torch.logsumexp(c_t + f.unsqueeze(0), dim=1))
-      return f, g
-
-    def _torch_sinkhorn(step_fn):
-      c_mat = torch.cdist(tx, ty).square() * (-1.0 / eps)
-      c_t = c_mat.T.contiguous()
-      la = torch.full((n,), -np.log(float(n)), dtype=torch.float32)
-      lb = torch.full((m,), -np.log(float(m)), dtype=torch.float32)
-      f = torch.zeros(n, dtype=torch.float32)
-      g = torch.zeros(m, dtype=torch.float32)
-      for _ in range(n_iters):
-        f, g = step_fn(c_mat, c_t, la, lb, f, g)
-      return f.numpy(), g.numpy()
-
-    _record(arms, "PyTorch (cdist + logsumexp)", lambda: _torch_sinkhorn(_torch_sk_step), repeats, _verify)
+    _record(
+      arms,
+      "PyTorch (cdist + logsumexp)",
+      lambda: tuple(a.numpy() for a in torch_sinkhorn_run(tx, ty, eps, n_iters, torch_sinkhorn_step)),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_sk_step = torch.compile(_torch_sk_step)
-    _record(arms, "PyTorch (torch.compile)", lambda: _torch_sinkhorn(_tc_sk_step), repeats, _verify)
+    _tc_sk_step = torch.compile(torch_sinkhorn_step)
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: tuple(a.numpy() for a in torch_sinkhorn_run(tx, ty, eps, n_iters, _tc_sk_step)),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
     import jax.numpy as jnp
-    from jax.scipy.special import logsumexp as j_lse
 
     jx = jnp.asarray(x)
     jy = jnp.asarray(y)
-
-    @jax.jit
-    def _jax_sinkhorn(xa, ya):
-      c_mat = jnp.sum((xa[:, None, :] - ya[None, :, :]) ** 2, axis=-1) * jnp.float32(-1.0 / eps)
-      c_t = c_mat.T
-      la = jnp.full((n,), jnp.float32(-np.log(float(n))), dtype=jnp.float32)
-      lb = jnp.full((m,), jnp.float32(-np.log(float(m))), dtype=jnp.float32)
-      f0 = jnp.zeros(n, dtype=jnp.float32)
-      g0 = jnp.zeros(m, dtype=jnp.float32)
-
-      def _step(_, fg):
-        f, g = fg
-        f = jnp.float32(eps) * (la - j_lse(c_mat + g[None, :], axis=1))
-        g = jnp.float32(eps) * (lb - j_lse(c_t + f[None, :], axis=1))
-        return (f, g)
-
-      return jax.lax.fori_loop(0, n_iters, _step, (f0, g0))
+    _jax_sinkhorn = jax.jit(lambda xa, ya: jax_sinkhorn_fn(xa, ya, eps=eps, n_iters=n_iters))
 
     def _run_jax_sk():
       f, g = _jax_sinkhorn(jx, jy)
@@ -750,41 +1000,22 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
   if torch is not None:
     tX = torch.from_numpy(X)
     ty = torch.from_numpy(y)
-
-    def _torch_logreg():
-      w = torch.zeros(d, dtype=torch.float64, requires_grad=True)
-      b = torch.zeros((), dtype=torch.float64, requires_grad=True)
-      for _ in range(n_steps):
-        z = tX @ w + b
-        loss = torch.nn.functional.binary_cross_entropy_with_logits(z, ty) + 0.5 * lam * (w * w).sum()
-        gw, gb = torch.autograd.grad(loss, (w, b))
-        w = (w - lr * gw).detach().requires_grad_(True)
-        b = (b - lr * gb).detach().requires_grad_(True)
-      return w.detach().numpy(), float(b.detach().item())
-
-    _record(arms, "PyTorch (autograd GD)", _torch_logreg, repeats, _verify)
-
-    def _torch_lr_loss(w, b, Xm, ym):
-      z = Xm @ w + b
-      return torch.nn.functional.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam * (w * w).sum()
-
-    _torch_lr_grad = torch.func.grad(_torch_lr_loss, argnums=(0, 1))
-
-    def _torch_lr_step(w, b, Xm, ym):
-      gw, gb = _torch_lr_grad(w, b, Xm, ym)
-      return w - lr * gw, b - lr * gb
-
+    _record(
+      arms,
+      "PyTorch (autograd GD)",
+      lambda: (lambda wb: (wb[0].numpy(), float(wb[1].item())))(torch_logreg_autograd_run(tX, ty, lr, lam, n_steps)),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_lr_step = torch.compile(_torch_lr_step)
-
-    def _torch_logreg_compiled():
-      w = torch.zeros(d, dtype=torch.float64)
-      b = torch.zeros((), dtype=torch.float64)
-      for _ in range(n_steps):
-        w, b = _tc_lr_step(w, b, tX, ty)
-      return w.numpy(), float(b.item())
-
-    _record(arms, "PyTorch (torch.compile)", _torch_logreg_compiled, repeats, _verify)
+    _tc_lr_step = torch.compile(make_torch_logreg_step(lr, lam))
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: (lambda wb: (wb[0].numpy(), float(wb[1].item())))(torch_logreg_step_run(tX, ty, n_steps, _tc_lr_step)),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
@@ -793,23 +1024,7 @@ def bench_logreg(repeats: int, *, scale: str = "default") -> dict:
     jax.config.update("jax_enable_x64", True)
     jX = jnp.asarray(X)
     jy = jnp.asarray(y)
-
-    def _j_loss(wb, Xm, ym):
-      w, b = wb
-      z = Xm @ w + b
-      return jnp.mean(jnp.logaddexp(0.0, z) - ym * z) + 0.5 * lam * jnp.sum(w * w)
-
-    _j_vg = jax.value_and_grad(_j_loss)
-
-    @jax.jit
-    def _jax_logreg(Xm, ym):
-      wb0 = (jnp.zeros(d, dtype=jnp.float64), jnp.float64(0.0))
-
-      def _step(_, wb):
-        _, (gw, gb) = _j_vg(wb, Xm, ym)
-        return (wb[0] - lr * gw, wb[1] - lr * gb)
-
-      return jax.lax.fori_loop(0, n_steps, _step, wb0)
+    _jax_logreg = jax.jit(lambda xm, ym: jax_logreg_fn(xm, ym, lr=lr, lam=lam, n_steps=n_steps))
 
     def _run_jax_lr():
       w, b = _jax_logreg(jX, jy)
@@ -897,46 +1112,22 @@ def bench_dtw(repeats: int) -> dict:
   if torch is not None:
     txs = torch.from_numpy(xs)
     tys = torch.from_numpy(ys)
-    diags = [(torch.arange(max(1, d_idx - t_len), min(t_len, d_idx - 1) + 1)) for d_idx in range(2, 2 * t_len + 1)]
-    diags_j = [d_idx - ii for d_idx, ii in zip(range(2, 2 * t_len + 1), diags)]
-
-    def _torch_dtw():
-      dp = torch.full((b_size, t_len + 1, t_len + 1), 1e30, dtype=torch.float64)
-      dp[:, 0, 0] = 0.0
-      cost = (txs.unsqueeze(2) - tys.unsqueeze(1)).square()
-      for ii, jj in zip(diags, diags_j):
-        c = torch.minimum(dp[:, ii - 1, jj], torch.minimum(dp[:, ii, jj - 1], dp[:, ii - 1, jj - 1]))
-        dp[:, ii, jj] = cost[:, ii - 1, jj - 1] + c
-      return torch.sqrt(dp[:, t_len, t_len]).numpy()
-
-    _record(arms, "PyTorch (anti-diagonal batched)", _torch_dtw, repeats, _verify)
-
-    t_i_idx = torch.arange(t_len + 1, dtype=torch.int64)
-
-    def _torch_dtw_diag_step(old, prev, x_t, y_t, d_idx):
-      j = d_idx - t_i_idx
-      west = prev
-      north = torch.roll(prev, 1, dims=1)
-      nw = torch.roll(old, 1, dims=1)
-      cost = (x_t[:, (t_i_idx - 1).clamp(0, t_len - 1)] - y_t[:, (j - 1).clamp(0, t_len - 1)]).square()
-      best = torch.minimum(west, torch.minimum(north, nw))
-      mask = (t_i_idx > 0) & (j > 0) & (j <= t_len)
-      nxt = torch.where(mask, cost + best, torch.full_like(prev, float("inf")))
-      return prev, nxt
-
+    _record(
+      arms,
+      "PyTorch (anti-diagonal batched)",
+      lambda: torch_dtw_run(txs, tys, torch_dtw_step).numpy(),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_dtw_step = torch.compile(_torch_dtw_diag_step)
-
-    def _torch_dtw_compiled():
-      empty = torch.full((b_size, t_len + 1), float("inf"), dtype=torch.float64)
-      start = empty.clone()
-      start[:, 0] = 0.0
-      old, prev = start, empty
-      for d_idx in range(2, 2 * t_len + 1):
-        old, prev = _tc_dtw_step(old, prev, txs, tys, d_idx)
-      return torch.sqrt(prev[:, -1]).numpy()
-
-    _record(arms, "PyTorch (torch.compile)", _torch_dtw_compiled, repeats, _verify)
+    _tc_dtw_step = torch.compile(torch_dtw_step)
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: torch_dtw_run(txs, tys, _tc_dtw_step).numpy(),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
@@ -945,30 +1136,14 @@ def bench_dtw(repeats: int) -> dict:
     jax.config.update("jax_enable_x64", True)
     jxs = jnp.asarray(xs)
     jys = jnp.asarray(ys)
-
-    @jax.jit
-    def _jax_dtw(xa, ya):
-      # vmap over batch; nested lax.scan over (i, j) on padded 2-row DP
-      def _one(x_seq, y_seq):
-        prev0 = jnp.full(t_len + 1, 1e30, dtype=jnp.float64).at[0].set(0.0)
-
-        def _row_step(prev, xi):
-          def _col_step(left, pair):
-            yj, up, diag = pair
-            best = jnp.minimum(left, jnp.minimum(up, diag))
-            val = (xi - yj) ** 2 + best
-            return val, val
-
-          _, vals = jax.lax.scan(_col_step, jnp.float64(1e30), (y_seq, prev[1:], prev[:-1]))
-          nxt = jnp.concatenate([jnp.array([1e30]), vals])
-          return nxt, None
-
-        final_row, _ = jax.lax.scan(_row_step, prev0, x_seq)
-        return jnp.sqrt(final_row[t_len])
-
-      return jax.vmap(_one)(xa, ya)
-
-    _record(arms, "JAX (vmap + lax.scan)", lambda: np.asarray(_jax_dtw(jxs, jys).block_until_ready()), repeats, _verify)
+    _jax_dtw = jax.jit(jax_dtw_diagonals)
+    _record(
+      arms,
+      "JAX (batched anti-diagonals)",
+      lambda: np.asarray(_jax_dtw(jxs, jys).block_until_ready()),
+      repeats,
+      _verify,
+    )
 
   return {"label": "Batched Dynamic Time Warping (1,000 × 128)", "arms": arms}
 
@@ -1046,31 +1221,22 @@ def bench_viterbi(repeats: int) -> dict:
     t_li = torch.from_numpy(log_init)
     t_lt = torch.from_numpy(log_trans)
     t_le = torch.from_numpy(log_emit)
-    t_ar = torch.arange(b_size)
-
-    def _torch_vit_step(dp, lt, emit_t):
-      sc = dp.unsqueeze(2) + lt.unsqueeze(0)
-      mx, arg = sc.max(dim=1)
-      return mx + emit_t, arg
-
-    def _torch_viterbi(step_fn):
-      dp = t_li.unsqueeze(0) + t_le[:, 0, :]
-      bp = torch.empty((b_size, t_len, k), dtype=torch.int64)
-      bp[:, 0, :] = 0
-      for t in range(1, t_len):
-        dp, arg = step_fn(dp, t_lt, t_le[:, t, :])
-        bp[:, t, :] = arg
-      scores, last = dp.max(dim=1)
-      paths = torch.empty((b_size, t_len), dtype=torch.int64)
-      paths[:, -1] = last
-      for t in range(t_len - 1, 0, -1):
-        paths[:, t - 1] = bp[t_ar, t, paths[:, t]]
-      return paths.numpy(), scores.numpy()
-
-    _record(arms, "PyTorch (batched vectorized)", lambda: _torch_viterbi(_torch_vit_step), repeats, _verify)
+    _record(
+      arms,
+      "PyTorch (batched vectorized)",
+      lambda: tuple(a.numpy() for a in torch_viterbi_run(t_li, t_lt, t_le, torch_viterbi_step)),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_vit_step = torch.compile(_torch_vit_step)
-    _record(arms, "PyTorch (torch.compile)", lambda: _torch_viterbi(_tc_vit_step), repeats, _verify)
+    _tc_vit_step = torch.compile(torch_viterbi_step)
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: tuple(a.numpy() for a in torch_viterbi_run(t_li, t_lt, t_le, _tc_vit_step)),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
@@ -1181,33 +1347,22 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
   torch = _try_import("torch")
   if torch is not None:
     txyz = torch.from_numpy(init_xyz)
-
-    hdt_c, sdt_c = 0.5 * dt, dt / 6.0
-
-    def _torch_lor_step(x, y, z):
-      k1x, k1y, k1z = sigma * (y - x), x * (rho - z) - y, x * y - beta * z
-      x2, y2, z2 = x + hdt_c * k1x, y + hdt_c * k1y, z + hdt_c * k1z
-      k2x, k2y, k2z = sigma * (y2 - x2), x2 * (rho - z2) - y2, x2 * y2 - beta * z2
-      x3, y3, z3 = x + hdt_c * k2x, y + hdt_c * k2y, z + hdt_c * k2z
-      k3x, k3y, k3z = sigma * (y3 - x3), x3 * (rho - z3) - y3, x3 * y3 - beta * z3
-      x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-      k4x, k4y, k4z = sigma * (y4 - x4), x4 * (rho - z4) - y4, x4 * y4 - beta * z4
-      return (
-        x + sdt_c * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
-        y + sdt_c * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
-        z + sdt_c * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
-      )
-
-    def _torch_lorenz(step_fn):
-      x, y, z = txyz[:, 0].clone(), txyz[:, 1].clone(), txyz[:, 2].clone()
-      for _ in range(n_steps):
-        x, y, z = step_fn(x, y, z)
-      return torch.stack([x, y, z], dim=1).numpy()
-
-    _record(arms, "PyTorch (vectorized RK4)", lambda: _torch_lorenz(_torch_lor_step), repeats, _verify)
+    _record(
+      arms,
+      "PyTorch (vectorized RK4)",
+      lambda: torch_lorenz_run(txyz, dt, n_steps, torch_lorenz_step).numpy(),
+      repeats,
+      _verify,
+    )
     torch.compiler.reset()
-    _tc_lor_step = torch.compile(_torch_lor_step)
-    _record(arms, "PyTorch (torch.compile)", lambda: _torch_lorenz(_tc_lor_step), repeats, _verify)
+    _tc_lor_step = torch.compile(torch_lorenz_step)
+    _record(
+      arms,
+      "PyTorch (torch.compile)",
+      lambda: torch_lorenz_run(txyz, dt, n_steps, _tc_lor_step).numpy(),
+      repeats,
+      _verify,
+    )
 
   jax = _try_import("jax")
   if jax is not None:
@@ -1215,29 +1370,7 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
 
     jax.config.update("jax_enable_x64", True)
     jxyz = jnp.asarray(init_xyz)
-
-    @jax.jit
-    def _jax_lorenz(xyz):
-      hdt, sdt = 0.5 * dt, dt / 6.0
-
-      def _step(_, st):
-        x, y, z = st
-        k1x, k1y, k1z = sigma * (y - x), x * (rho - z) - y, x * y - beta * z
-        x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
-        k2x, k2y, k2z = sigma * (y2 - x2), x2 * (rho - z2) - y2, x2 * y2 - beta * z2
-        x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
-        k3x, k3y, k3z = sigma * (y3 - x3), x3 * (rho - z3) - y3, x3 * y3 - beta * z3
-        x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-        k4x, k4y, k4z = sigma * (y4 - x4), x4 * (rho - z4) - y4, x4 * y4 - beta * z4
-        return (
-          x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
-          y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
-          z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
-        )
-
-      xf, yf, zf = jax.lax.fori_loop(0, n_steps, _step, (xyz[:, 0], xyz[:, 1], xyz[:, 2]))
-      return jnp.stack([xf, yf, zf], axis=1)
-
+    _jax_lorenz = jax.jit(lambda xyz: jax_lorenz_fn(xyz, dt=dt, n_steps=n_steps))
     _record(
       arms,
       "JAX (jit + fori_loop)",
@@ -1257,7 +1390,6 @@ def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
 def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
   """Run GPU-parallel subset (Sinkhorn, Bilateral, LogReg AD, Lorenz RK4) on CUDA."""
   import torch
-  import torch.nn.functional as F
 
   assert torch.cuda.is_available(), "CUDA GPU required for --gpu"
   gpu_name = torch.cuda.get_device_name(0)
@@ -1304,39 +1436,22 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
       if ref_bf is None and out_v is not None:
         ref_bf = np.asarray(par.to_host(out_v))
     t_img = torch.from_numpy(img).cuda()
-    inv_2sr2 = -0.5 / (sr * sr)
-    inv_2ss2 = -0.5 / (ss * ss)
-
-    def _torch_bf_gpu(im):
-      h, w = im.shape
-      pad = F.pad(im.unsqueeze(0).unsqueeze(0), (radius, radius, radius, radius), mode="replicate")[0, 0]
-      wsum = torch.zeros_like(im)
-      vsum = torch.zeros_like(im)
-      for d_y in range(-radius, radius + 1):
-        for d_x in range(-radius, radius + 1):
-          sp = float(np.exp((d_y * d_y + d_x * d_x) * inv_2ss2))
-          nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
-          df = nb - im
-          wt = sp * torch.exp(df * df * inv_2sr2)
-          wsum = wsum + wt
-          vsum = vsum + wt * nb
-      return vsum / wsum
-
     _record(
       arms_bf,
       "PyTorch (CUDA eager)",
-      lambda: _torch_bf_gpu(t_img),
+      lambda: torch_bilateral_run(t_img, radius, ss, sr, torch_bilateral_accum),
       repeats,
       verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_bf, atol=2e-3, rtol=2e-3))
       if ref_bf is not None
       else None,
       sync=_sync_cuda,
     )
-    _tc_bf = torch.compile(_torch_bf_gpu)
+    torch.compiler.reset()
+    _tc_bf_accum = torch.compile(torch_bilateral_accum)
     _record(
       arms_bf,
       "PyTorch (CUDA torch.compile)",
-      lambda: _tc_bf(t_img),
+      lambda: torch_bilateral_run(t_img, radius, ss, sr, _tc_bf_accum),
       repeats,
       verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_bf, atol=2e-3, rtol=2e-3))
       if ref_bf is not None
@@ -1348,23 +1463,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
       import jax.numpy as jnp
 
       j_im = jnp.asarray(img)
-
-      @jax.jit
-      def _jax_bf_gpu(im):
-        h, w = im.shape
-        pad = jnp.pad(im, radius, mode="edge")
-        wsum = jnp.zeros_like(im)
-        vsum = jnp.zeros_like(im)
-        for d_y in range(-radius, radius + 1):
-          for d_x in range(-radius, radius + 1):
-            sp = jnp.exp(jnp.float32(d_y * d_y + d_x * d_x) * jnp.float32(inv_2ss2))
-            nb = pad[radius + d_y : radius + d_y + h, radius + d_x : radius + d_x + w]
-            df = nb - im
-            wt = sp * jnp.exp(df * df * jnp.float32(inv_2sr2))
-            wsum = wsum + wt
-            vsum = vsum + wt * nb
-        return vsum / wsum
-
+      _jax_bf_gpu = jax.jit(lambda im: jax_bilateral_fn(im, radius=radius, sigma_s=ss, sigma_r=sr))
       _record(
         arms_bf,
         "JAX (CUDA jit)",
@@ -1413,53 +1512,27 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
         ref_sf = np.asarray(par.to_host(out_sk[0]))
         ref_sg = np.asarray(par.to_host(out_sk[1]))
     tx_sk, ty_sk = torch.from_numpy(x_sk).cuda(), torch.from_numpy(y_sk).cuda()
-
-    def _torch_sk_gpu(xa, ya):
-      c_mat = torch.cdist(xa, ya).square() * (-1.0 / eps)
-      c_t = c_mat.T.contiguous()
-      la = torch.full((n_sk,), -np.log(float(n_sk)), dtype=torch.float32, device=xa.device)
-      f = torch.zeros(n_sk, dtype=torch.float32, device=xa.device)
-      g = torch.zeros(n_sk, dtype=torch.float32, device=xa.device)
-      for _ in range(it_sk):
-        f = eps * (la - torch.logsumexp(c_mat + g.unsqueeze(0), dim=1))
-        g = eps * (la - torch.logsumexp(c_t + f.unsqueeze(0), dim=1))
-      return f, g
-
     _record(
       arms_sk,
       "PyTorch (CUDA eager)",
-      lambda: _torch_sk_gpu(tx_sk, ty_sk),
+      lambda: torch_sinkhorn_run(tx_sk, ty_sk, eps, it_sk, torch_sinkhorn_step),
       repeats,
       verify=(lambda out: _verify_sk_pair(out[0].cpu().numpy(), out[1].cpu().numpy())) if ref_sf is not None else None,
       sync=_sync_cuda,
     )
-    _tc_sk = torch.compile(_torch_sk_gpu)
+    torch.compiler.reset()
+    _tc_sk_step = torch.compile(torch_sinkhorn_step)
     _record(
       arms_sk,
       "PyTorch (CUDA torch.compile)",
-      lambda: _tc_sk(tx_sk, ty_sk),
+      lambda: torch_sinkhorn_run(tx_sk, ty_sk, eps, it_sk, _tc_sk_step),
       repeats,
       verify=(lambda out: _verify_sk_pair(out[0].cpu().numpy(), out[1].cpu().numpy())) if ref_sf is not None else None,
       sync=_sync_cuda,
     )
     if jax is not None:
-      from jax.scipy.special import logsumexp as j_lse
-
       jx_sk, jy_sk = jnp.asarray(x_sk), jnp.asarray(y_sk)
-
-      @jax.jit
-      def _jax_sk_gpu(xa, ya):
-        c_mat = jnp.sum((xa[:, None, :] - ya[None, :, :]) ** 2, axis=-1) * jnp.float32(-1.0 / eps)
-        c_t = c_mat.T
-        la = jnp.full((n_sk,), jnp.float32(-np.log(float(n_sk))), dtype=jnp.float32)
-
-        def _st(_, fg):
-          f, g = fg
-          f = jnp.float32(eps) * (la - j_lse(c_mat + g[None, :], axis=1))
-          g = jnp.float32(eps) * (la - j_lse(c_t + f[None, :], axis=1))
-          return (f, g)
-
-        return jax.lax.fori_loop(0, it_sk, _st, (jnp.zeros(n_sk, jnp.float32), jnp.zeros(n_sk, jnp.float32)))
+      _jax_sk_gpu = jax.jit(lambda xa, ya: jax_sinkhorn_fn(xa, ya, eps=eps, n_iters=it_sk))
 
       def _run_jsk():
         f, g = _jax_sk_gpu(jx_sk, jy_sk)
@@ -1506,34 +1579,10 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
       if ref_lor is None and out_lor is not None:
         ref_lor = np.asarray(par.to_host(out_lor))
     t_xyz = torch.from_numpy(xyz_lor).cuda()
-    sg, rh, bt = 10.0, 28.0, 8.0 / 3.0
-
-    hdt_g, sdt_g = 0.5 * dt, dt / 6.0
-
-    def _torch_lor_gpu_step(x, y, z):
-      k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
-      x2, y2, z2 = x + hdt_g * k1x, y + hdt_g * k1y, z + hdt_g * k1z
-      k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
-      x3, y3, z3 = x + hdt_g * k2x, y + hdt_g * k2y, z + hdt_g * k2z
-      k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
-      x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-      k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
-      return (
-        x + sdt_g * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
-        y + sdt_g * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
-        z + sdt_g * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
-      )
-
-    def _torch_lor_gpu(xyz, step_fn):
-      x, y, z = xyz[:, 0], xyz[:, 1], xyz[:, 2]
-      for _ in range(steps_lor):
-        x, y, z = step_fn(x, y, z)
-      return torch.stack([x, y, z], dim=1)
-
     _record(
       arms_lor,
       "PyTorch (CUDA eager)",
-      lambda: _torch_lor_gpu(t_xyz, _torch_lor_gpu_step),
+      lambda: torch_lorenz_run(t_xyz, dt, steps_lor, torch_lorenz_step),
       repeats,
       verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_lor, atol=1e-6, rtol=1e-6))
       if ref_lor is not None
@@ -1541,11 +1590,11 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
       sync=_sync_cuda,
     )
     torch.compiler.reset()
-    _tc_lor_gpu_step = torch.compile(_torch_lor_gpu_step)
+    _tc_lor_gpu_step = torch.compile(torch_lorenz_step)
     _record(
       arms_lor,
       "PyTorch (CUDA torch.compile)",
-      lambda: _torch_lor_gpu(t_xyz, _tc_lor_gpu_step),
+      lambda: torch_lorenz_run(t_xyz, dt, steps_lor, _tc_lor_gpu_step),
       repeats,
       verify=(lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_lor, atol=1e-6, rtol=1e-6))
       if ref_lor is not None
@@ -1555,29 +1604,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     if jax is not None:
       jax.config.update("jax_enable_x64", True)
       j_xyz = jnp.asarray(xyz_lor)
-
-      @jax.jit
-      def _jax_lor_gpu(xyz):
-        hdt, sdt = 0.5 * dt, dt / 6.0
-
-        def _st(_, s):
-          x, y, z = s
-          k1x, k1y, k1z = sg * (y - x), x * (rh - z) - y, x * y - bt * z
-          x2, y2, z2 = x + hdt * k1x, y + hdt * k1y, z + hdt * k1z
-          k2x, k2y, k2z = sg * (y2 - x2), x2 * (rh - z2) - y2, x2 * y2 - bt * z2
-          x3, y3, z3 = x + hdt * k2x, y + hdt * k2y, z + hdt * k2z
-          k3x, k3y, k3z = sg * (y3 - x3), x3 * (rh - z3) - y3, x3 * y3 - bt * z3
-          x4, y4, z4 = x + dt * k3x, y + dt * k3y, z + dt * k3z
-          k4x, k4y, k4z = sg * (y4 - x4), x4 * (rh - z4) - y4, x4 * y4 - bt * z4
-          return (
-            x + sdt * (k1x + 2.0 * k2x + 2.0 * k3x + k4x),
-            y + sdt * (k1y + 2.0 * k2y + 2.0 * k3y + k4y),
-            z + sdt * (k1z + 2.0 * k2z + 2.0 * k3z + k4z),
-          )
-
-        xf, yf, zf = jax.lax.fori_loop(0, steps_lor, _st, (xyz[:, 0], xyz[:, 1], xyz[:, 2]))
-        return jnp.stack([xf, yf, zf], axis=1)
-
+      _jax_lor_gpu = jax.jit(lambda xyz: jax_lorenz_fn(xyz, dt=dt, n_steps=steps_lor))
       _record(
         arms_lor,
         "JAX (CUDA jit)",
@@ -1624,53 +1651,22 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
         ref_w_np = np.asarray(par.to_host(out_lr[0]))
         ref_b_np = float(par.to_host(out_lr[1]))
     tX_lr, ty_lr = torch.from_numpy(X_lr).cuda(), torch.from_numpy(y_lr).cuda()
-
-    def _torch_lr_gpu():
-      w = torch.zeros(d_lr, dtype=torch.float64, device="cuda", requires_grad=True)
-      b = torch.zeros((), dtype=torch.float64, device="cuda", requires_grad=True)
-      for _ in range(st_lr):
-        z = tX_lr @ w + b
-        loss = F.binary_cross_entropy_with_logits(z, ty_lr) + 0.5 * lam_v * (w * w).sum()
-        gw, gb = torch.autograd.grad(loss, (w, b))
-        w = (w - lr_v * gw).detach().requires_grad_(True)
-        b = (b - lr_v * gb).detach().requires_grad_(True)
-      return w, b
-
     _record(
       arms_lr,
       "PyTorch (CUDA autograd)",
-      _torch_lr_gpu,
+      lambda: torch_logreg_autograd_run(tX_lr, ty_lr, lr_v, lam_v, st_lr),
       repeats,
       verify=(lambda out: _verify_lr_pair(out[0].detach().cpu().numpy(), out[1].detach().item()))
       if ref_w_np is not None
       else None,
       sync=_sync_cuda,
     )
-
-    def _torch_lr_gpu_loss(w, b, Xm, ym):
-      z = Xm @ w + b
-      return F.binary_cross_entropy_with_logits(z, ym) + 0.5 * lam_v * (w * w).sum()
-
-    _torch_lr_gpu_grad = torch.func.grad(_torch_lr_gpu_loss, argnums=(0, 1))
-
-    def _torch_lr_gpu_step(w, b, Xm, ym):
-      gw, gb = _torch_lr_gpu_grad(w, b, Xm, ym)
-      return w - lr_v * gw, b - lr_v * gb
-
     torch.compiler.reset()
-    _tc_lr_gpu_step = torch.compile(_torch_lr_gpu_step)
-
-    def _torch_lr_gpu_compiled():
-      w = torch.zeros(d_lr, dtype=torch.float64, device="cuda")
-      b = torch.zeros((), dtype=torch.float64, device="cuda")
-      for _ in range(st_lr):
-        w, b = _tc_lr_gpu_step(w, b, tX_lr, ty_lr)
-      return w, b
-
+    _tc_lr_gpu_step = torch.compile(make_torch_logreg_step(lr_v, lam_v))
     _record(
       arms_lr,
       "PyTorch (CUDA torch.compile)",
-      _torch_lr_gpu_compiled,
+      lambda: torch_logreg_step_run(tX_lr, ty_lr, st_lr, _tc_lr_gpu_step),
       repeats,
       verify=(lambda out: _verify_lr_pair(out[0].detach().cpu().numpy(), out[1].detach().item()))
       if ref_w_np is not None
@@ -1680,21 +1676,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
     if jax is not None:
       jax.config.update("jax_enable_x64", True)
       jX_lr, jy_lr = jnp.asarray(X_lr), jnp.asarray(y_lr)
-
-      def _jl(wb, Xm, ym):
-        w, b = wb
-        z = Xm @ w + b
-        return jnp.mean(jnp.logaddexp(0.0, z) - ym * z) + 0.5 * lam_v * jnp.sum(w * w)
-
-      _jvg = jax.value_and_grad(_jl)
-
-      @jax.jit
-      def _jax_lr_gpu(Xm, ym):
-        def _st(_, wb):
-          _, (gw, gb) = _jvg(wb, Xm, ym)
-          return (wb[0] - lr_v * gw, wb[1] - lr_v * gb)
-
-        return jax.lax.fori_loop(0, st_lr, _st, (jnp.zeros(d_lr, jnp.float64), jnp.float64(0.0)))
+      _jax_lr_gpu = jax.jit(lambda xm, ym: jax_logreg_fn(xm, ym, lr=lr_v, lam=lam_v, n_steps=st_lr))
 
       def _run_jlr():
         w, b = _jax_lr_gpu(jX_lr, jy_lr)
