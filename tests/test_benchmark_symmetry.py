@@ -108,6 +108,40 @@ def test_bio_trees_isovar_baseline_coverage():
   assert "CuPy RawKernel (partition + assemble + translate)" in inspect.getsource(isovar_bench.main)
 
 
+def test_specialized_domain_suites_baseline_coverage():
+  """Specialized domain suites (Sections 17-27) expose SCALE_CONFIGS and full comparator arms."""
+  import ast
+
+  expected_tokens = {
+    "index_networks": ("PyTorch (factored)", "PyTorch (torch.compile)", "Numba (parallel)", "JAX jit (factored)"),
+    "segmented_normalization": ("PyTorch (scatter_reduce + autograd)", "Numba (parallel)", "JAX jit"),
+    "wavefront_stencils": ("PyTorch (rolling hyperplanes)", "Numba (parallel wavefront)", "JAX jit"),
+    "dictionary_columns": ("Polars (Categorical)", "PyArrow (compute)", "cuDF (GPU Categorical)", "Numba (parallel)"),
+    "packed_sequences": ("PyTorch (packed gather)", "PyTorch (torch.compile)", "Numba (parallel)", "JAX jit"),
+    "torch_interop": ("torch.compile", "JAX (jit)", "JAX (jit value_and_grad)"),
+    "labeled_arrays": ("JAX (jit)", "PyTorch (eager)", "PyTorch (torch.compile)", "Numba (parallel)"),
+    "columnar_inputs": ("PyTorch (sparse CSR)", "JAX (jit segment_sum)", "JAX (jit)", "Numba (parallel)"),
+    "local_containers": ("PyTorch (unique + bincount)", "JAX (jit sort + segment_sum)", "Numba (parallel)"),
+    "atomistic_inputs": ("PyTorch (autograd)", "JAX (jit value_and_grad)", "JAX (jit popcount)", "Numba (parallel)"),
+    "ragged_inputs": ("PyTorch (grouped matmul)", "PyTorch (torch.compile)", "JAX (jit)", "Numba (parallel)"),
+  }
+  for mod_name, tokens in expected_tokens.items():
+    path = ROOT / "benchmarks" / f"{mod_name}.py"
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(path))
+    scales = None
+    for node in tree.body:
+      targets = (
+        node.targets if isinstance(node, ast.Assign) else ([node.target] if isinstance(node, ast.AnnAssign) else [])
+      )
+      if any(isinstance(t, ast.Name) and t.id == "SCALE_CONFIGS" for t in targets) and isinstance(node.value, ast.Dict):
+        scales = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+        break
+    assert scales is not None and scales >= {"default", "suite"}, f"{mod_name} missing default/suite SCALE_CONFIGS"
+    for tok in tokens:
+      assert tok in src, f"benchmarks.{mod_name} missing {tok!r}"
+
+
 def test_pandas_suite_modern_tabular_baselines():
   """pandas_suite wires Polars, DuckDB, PyArrow, Numba, PyTorch, JAX, and cuDF baselines."""
   from benchmarks import pandas_suite, tabular_baselines
