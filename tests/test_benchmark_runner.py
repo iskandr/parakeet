@@ -596,3 +596,11 @@ def test_gcp_release_bench_dry_run_and_stamp():
   merged = gcp_release_bench.merge_shard_bundles([b0, b1])
   assert set(merged["stages"]) == {"array", "diverse"}
   assert set(merged["runs"]) == {"array", "diverse"}
+
+
+def test_benchmark_fairness_and_jax_showcase_precision():
+  pandas_src = Path("benchmarks/pandas_suite.py").read_text(encoding="utf-8")
+  assert 'par.to_device(obj, backend="cuda")' in pandas_src
+  assert "out_host = par.to_host(out)" in pandas_src
+  showcase_src = Path("benchmarks/gpu_showcase.py").read_text(encoding="utf-8")
+  assert "jax.lax.Precision.HIGHEST" in showcase_src

@@ -339,15 +339,18 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     gpu = CudaDevice.get()
 
+  def _stage(obj):
+    return par.to_device(obj, backend="cuda") if cuda else obj
+
   def _bench(fn, repeats, *, check=None):
     # Eager pandas, Python, and NumPy comparators belong to the CPU measurements.
     return None if cuda else time_callable(fn, repeats=repeats, check=check)
 
-  def _pk_bench(fn, repeats, *, check=None):
+  def _pk_bench(fn, repeats, *, check=None, ref_fn=None):
     if not cuda:
       return time_callable(fn, repeats=repeats, check=check)
     with par.options(backend="multicore"):
-      reference = fn()
+      reference = (ref_fn or fn)()
       if check is not None:
         check(reference)
     launches = []
@@ -361,7 +364,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       return out
 
     def verify(out):
-      for value, expected in zip(par.tree_leaves(out), par.tree_leaves(reference), strict=True):
+      out_host = par.to_host(out)
+      for value, expected in zip(par.tree_leaves(out_host), par.tree_leaves(reference), strict=True):
         if isinstance(expected, (str, bytes)) or expected is None:
           assert value == expected
         elif np.asarray(expected).dtype.kind in "fc":
@@ -369,7 +373,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
         else:
           np.testing.assert_array_equal(np.asarray(value), np.asarray(expected))
       if check is not None:
-        check(out)
+        check(out_host)
 
     try:
       stats = time_callable(run, repeats=repeats, sync=cp.cuda.Stream.null.synchronize, check=verify)
@@ -405,6 +409,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   salary = rng.uniform(40_000.0, 200_000.0, size=n_gb)
   active = rng.random(n_gb) > 0.25
   parakeet_df = ppd.DataFrame.from_dict({"dept": dept, "salary": salary, "active": active})
+  dept_d, salary_d, active_d = _stage((dept, salary, active))
+  parakeet_df_d = _stage(parakeet_df)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_gb_box: list[tuple] = []
@@ -423,24 +429,28 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     gb_arms = {
       "Parakeet (NumPy + scatter)": _pk_bench(
-        lambda: groupby_agg_numpy(dept, salary, active),
+        lambda: groupby_agg_numpy(dept_d, salary_d, active_d),
         repeats,
         check=lambda out: ref_gb_box.append(out),
+        ref_fn=lambda: groupby_agg_numpy(dept, salary, active),
       ),
       "Parakeet (pandas, dense keys)": _pk_bench(
-        lambda: groupby_agg_pandas(parakeet_df),
+        lambda: groupby_agg_pandas(parakeet_df_d),
         repeats,
         check=_chk_pk_gb,
+        ref_fn=lambda: groupby_agg_pandas(parakeet_df),
       ),
       "Parakeet (SeriesGroupBy .agg)": _pk_bench(
-        lambda: groupby_series_agg_pandas(parakeet_df),
+        lambda: groupby_series_agg_pandas(parakeet_df_d),
         repeats,
         check=_chk_pk_sgb,
+        ref_fn=lambda: groupby_series_agg_pandas(parakeet_df),
       ),
       "Parakeet (pandas, dynamic keys)": _pk_bench(
-        lambda: groupby_agg_pandas_dynamic(parakeet_df),
+        lambda: groupby_agg_pandas_dynamic(parakeet_df_d),
         repeats,
         check=_chk_pk_gb,
+        ref_fn=lambda: groupby_agg_pandas_dynamic(parakeet_df),
       ),
     }
     if has_pandas:
@@ -469,6 +479,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
   # 2. Multi-Key GroupBy (500,000 rows, 64 x 8 = 512 groups)
   parakeet_mk = ppd.DataFrame.from_dict({"dept": dept, "region": region, "salary": salary})
+  parakeet_mk_d = _stage(parakeet_mk)
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_mk_box: list = []
 
@@ -485,9 +496,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     mk_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: multikey_groupby_pandas(parakeet_mk),
+        lambda: multikey_groupby_pandas(parakeet_mk_d),
         repeats,
         check=_chk_mk_ref,
+        ref_fn=lambda: multikey_groupby_pandas(parakeet_mk),
       ),
     }
     if has_pandas:
@@ -523,6 +535,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   dim_labels = par.RaggedArray.from_sequences([np.frombuffer(f"dept_{i:04d}".encode(), np.uint8) for i in range(1024)])
   parakeet_ord = ppd.DataFrame.from_dict({"dept": ord_dept, "salary": ord_sal})
   parakeet_dim = ppd.DataFrame.from_dict({"dept": dim_dept, "bonus": dim_bonus, "label": dim_labels})
+  parakeet_ord_d = _stage(parakeet_ord)
+  parakeet_dim_d = _stage(parakeet_dim)
 
   def _decode_labels(col) -> list[str]:
     v = col.values
@@ -548,9 +562,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     join_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: join_sort_topk_pandas(parakeet_ord, parakeet_dim),
+        lambda: join_sort_topk_pandas(parakeet_ord_d, parakeet_dim_d),
         repeats,
         check=_chk_join_ref,
+        ref_fn=lambda: join_sort_topk_pandas(parakeet_ord, parakeet_dim),
       ),
     }
     if has_pandas:
@@ -598,6 +613,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   t_px = 100.0 + np.cumsum(rng.standard_normal(n_asof) * 0.05)
   parakeet_trades = ppd.DataFrame.from_dict({"ts": t_ts, "trade_px": t_px})
   parakeet_quotes = ppd.DataFrame.from_dict({"ts": q_ts, "quote_px": q_px})
+  parakeet_trades_d = _stage(parakeet_trades)
+  parakeet_quotes_d = _stage(parakeet_quotes)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_asof_box: list = []
@@ -612,9 +629,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     asof_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: merge_asof_pandas(parakeet_trades, parakeet_quotes),
+        lambda: merge_asof_pandas(parakeet_trades_d, parakeet_quotes_d),
         repeats,
         check=_chk_asof_ref,
+        ref_fn=lambda: merge_asof_pandas(parakeet_trades, parakeet_quotes),
       ),
     }
     if has_pandas:
@@ -657,6 +675,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   px[1::1000] = 105.0
   px[2::1000] = 110.0
   parakeet_s = ppd.Series(px, name="px")
+  parakeet_s_d = _stage(parakeet_s)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_ts_box: list = []
@@ -673,9 +692,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     ts_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: timeseries_features_pandas(parakeet_s),
+        lambda: timeseries_features_pandas(parakeet_s_d),
         repeats,
         check=_chk_ts_ref,
+        ref_fn=lambda: timeseries_features_pandas(parakeet_s),
       ),
     }
     if has_pandas:
@@ -717,9 +737,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     ee_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: ewm_expanding_pandas(parakeet_s),
+        lambda: ewm_expanding_pandas(parakeet_s_d),
         repeats,
         check=_chk_ee_ref,
+        ref_fn=lambda: ewm_expanding_pandas(parakeet_s),
       ),
     }
     if has_pandas:
@@ -755,6 +776,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   np.cumsum(flat_len, out=str_offs[1:])
   str_buf = np.frombuffer(b"".join(vocab_bytes[i] for i in str_idx), dtype=np.uint8).copy()
   parakeet_str = ppd.Series(par.RaggedArray(str_buf, str_offs), name="code")
+  parakeet_str_d = _stage(parakeet_str)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_str_box: list = []
@@ -771,9 +793,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     str_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: string_ops_pandas(parakeet_str),
+        lambda: string_ops_pandas(parakeet_str_d),
         repeats,
         check=_chk_str_ref,
+        ref_fn=lambda: string_ops_pandas(parakeet_str),
       ),
     }
     if has_pandas:
@@ -810,6 +833,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   cln_valid = rng.random(n_cln) > 0.10
   cln_valid[0] = False  # exercise leading null -> fillna(0.0)
   parakeet_cln = ppd.Series(pa_pk.MaskedArray(cln_raw, cln_valid), name="sig")
+  parakeet_cln_d = _stage(parakeet_cln)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_cln_box: list = []
@@ -824,9 +848,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     cln_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: clean_rank_pandas(parakeet_cln),
+        lambda: clean_rank_pandas(parakeet_cln_d),
         repeats,
         check=_chk_cln_ref,
+        ref_fn=lambda: clean_rank_pandas(parakeet_cln),
       ),
     }
     if has_pandas:
@@ -863,6 +888,8 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   score = rng.uniform(0.0, 100.0, size=n_gb)
   edges = np.linspace(0.0, 100.0, 11)
   parakeet_cut_df = ppd.DataFrame.from_dict({"score": score, "salary": salary})
+  parakeet_cut_df_d = _stage(parakeet_cut_df)
+  edges_d = _stage(edges)
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     ref_cut_box: list = []
@@ -876,9 +903,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
 
     cut_arms = {
       "Parakeet (parakeet.pandas)": _pk_bench(
-        lambda: cut_groupby_pandas(parakeet_cut_df, edges),
+        lambda: cut_groupby_pandas(parakeet_cut_df_d, edges_d),
         repeats,
         check=_chk_cut_ref,
+        ref_fn=lambda: cut_groupby_pandas(parakeet_cut_df, edges),
       ),
     }
     if has_pandas:
@@ -907,6 +935,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   shares = rng.uniform(-500.0, 500.0, size=n_gb)
   entry_px = rng.uniform(10.0, 400.0, size=n_gb)
   live_px = entry_px * rng.uniform(0.92, 1.08, size=n_gb)
+  shares_d, entry_px_d, live_px_d = _stage((shares, entry_px, live_px))
   ref_port = portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05)
 
   def _chk_port(out):
@@ -916,9 +945,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     port_arms = {
       "Parakeet (@par.record class)": _pk_bench(
-        lambda: portfolio_eval_record(shares, entry_px, live_px, 0.0005, 1.05),
+        lambda: portfolio_eval_record(shares_d, entry_px_d, live_px_d, 0.0005, 1.05),
         repeats,
         check=_chk_port,
+        ref_fn=lambda: portfolio_eval_record(shares, entry_px, live_px, 0.0005, 1.05),
       ),
       "Python class + NumPy (eager)": _bench(
         lambda: portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05),
@@ -935,14 +965,21 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   n_dna = cfg["n_dna"]
   bases = np.frombuffer(b"ACGT", dtype=np.uint8)
   seq = bases[rng.integers(0, 4, size=n_dna)]
+  seq_d = _stage(seq)
   ref_gc = float(np.mean((seq == ord("G")) | (seq == ord("C"))))
   _chk_gc = lambda v: np.testing.assert_allclose(v, ref_gc, rtol=1e-9)  # noqa: E731
 
   with par.options(backend=backend, num_threads=threads, device_threshold=1, device_fallback="error"):
     gc_arms = {
-      "Parakeet (set comprehension)": _pk_bench(lambda: gc_content_set(seq), repeats, check=_chk_gc),
-      "Parakeet (Alphabet LUT)": _pk_bench(lambda: gc_content_alphabet(seq), repeats, check=_chk_gc),
-      "Parakeet (loop, 1T)": _pk_bench(lambda: gc_content_loop(seq), repeats, check=_chk_gc),
+      "Parakeet (set comprehension)": _pk_bench(
+        lambda: gc_content_set(seq_d), repeats, check=_chk_gc, ref_fn=lambda: gc_content_set(seq)
+      ),
+      "Parakeet (Alphabet LUT)": _pk_bench(
+        lambda: gc_content_alphabet(seq_d), repeats, check=_chk_gc, ref_fn=lambda: gc_content_alphabet(seq)
+      ),
+      "Parakeet (loop)": _pk_bench(
+        lambda: gc_content_loop(seq_d), repeats, check=_chk_gc, ref_fn=lambda: gc_content_loop(seq)
+      ),
       "NumPy (broadcast)": _bench(lambda: float(np.mean((seq == ord("G")) | (seq == ord("C")))), repeats),
     }
   tbase.add_gc_content_baselines(gc_arms, seq, ref_gc, device=device, threads=threads, repeats=repeats)
@@ -983,9 +1020,19 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
         np.testing.assert_array_equal(actual[0], aligned.index)
         np.testing.assert_allclose(actual[1], aligned.values, equal_nan=True)
 
+      left_ppd = ppd.from_pandas(left)
+      right_ppd = ppd.from_pandas(right)
+      left_ppd_d = _stage(left_ppd)
+      right_ppd_d = _stage(right_ppd)
       workloads["index_alignment"] = {
         "label": f"Outer alignment of shuffled Series ({cfg['n_align']:,} rows per side)",
         "arms": {
+          "Parakeet (parakeet.pandas)": _pk_bench(
+            lambda: aligned_difference(left_ppd_d, right_ppd_d),
+            repeats,
+            check=check_aligned,
+            ref_fn=lambda: aligned_difference(left_ppd, right_ppd),
+          ),
           "Parakeet (native pandas inputs)": _pk_bench(
             lambda: aligned_difference(left, right), repeats, check=check_aligned
           ),
@@ -1001,18 +1048,36 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       def check_ranges(actual):
         np.testing.assert_allclose(actual, expected_range, equal_nan=True)
 
+      short_ppd = ppd.from_pandas(short)
+      long_ppd = ppd.from_pandas(long)
+      short_ppd_d = _stage(short_ppd)
+      long_ppd_d = _stage(long_ppd)
       workloads["range_alignment"] = {
         "label": f"Outer alignment of default ranges ({cfg['n_short']:,} and {cfg['n_long']:,} rows)",
         "arms": {
+          "Parakeet (parakeet.pandas)": _pk_bench(
+            lambda: range_difference(short_ppd_d, long_ppd_d),
+            repeats,
+            check=check_ranges,
+            ref_fn=lambda: range_difference(short_ppd, long_ppd),
+          ),
           "Parakeet (native pandas inputs)": _pk_bench(
             lambda: range_difference(short, long), repeats, check=check_ranges
           ),
           "pandas (eager)": _bench(lambda: short - long, repeats),
         },
       }
+      frame_ppd = ppd.from_pandas(frame)
+      frame_ppd_d = _stage(frame_ppd)
       workloads["query_eval"] = {
         "label": f"Static query and column arithmetic ({n_gb:,} rows)",
         "arms": {
+          "Parakeet (parakeet.pandas)": _pk_bench(
+            lambda: query_and_evaluate(frame_ppd_d, minimum),
+            repeats,
+            check=lambda out: np.testing.assert_allclose(out, expected),
+            ref_fn=lambda: query_and_evaluate(frame_ppd, minimum),
+          ),
           "Parakeet (native pandas input)": _pk_bench(
             lambda: query_and_evaluate(frame, minimum),
             repeats,
@@ -1021,9 +1086,17 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
           "pandas (eager)": _bench(native_query, repeats),
         },
       }
+      frame_labels_ppd = ppd.from_pandas(frame_labels)
+      frame_labels_ppd_d = _stage(frame_labels_ppd)
       workloads["indicator_columns"] = {
         "label": f"Dictionary-encoded indicator columns ({n_gb:,} rows)",
         "arms": {
+          "Parakeet (parakeet.pandas)": _pk_bench(
+            lambda: indicator_frame(frame_labels_ppd_d),
+            repeats,
+            check=lambda out: np.testing.assert_array_equal(out, indicators),
+            ref_fn=lambda: indicator_frame(frame_labels_ppd),
+          ),
           "Parakeet (native categorical input)": _pk_bench(
             lambda: indicator_frame(frame_labels),
             repeats,
@@ -1056,9 +1129,6 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
     )
   for workload in workloads.values():
     workload["arms"] = {name: arm for name, arm in workload["arms"].items() if arm is not None}
-  if cuda:
-    arms = workloads["gc_content_10m"]["arms"]
-    arms["Parakeet (loop)"] = arms.pop("Parakeet (loop, 1T)")
   return {
     "device": device,
     "machine": cp.cuda.runtime.getDeviceProperties(0)["name"].decode()

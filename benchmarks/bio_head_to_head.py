@@ -1251,7 +1251,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
       repeats,
       check=lambda out: ref_fq_box.append(out),
     ),
-    "Parakeet (read comprehension)": _bench(
+    "Parakeet (read comprehension, multicore)": _bench(
       lambda: fastq_kmers_comp(reads_fq, quals_fq, 25.0, 21, _backend="multicore"),
       repeats,
       check=lambda out: _assert_eq(out, ref_fq_box[0]),

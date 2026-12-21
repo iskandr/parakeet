@@ -24,6 +24,32 @@ def climate_blocks(temperature):
   return temperature.sel(time=slice("2021-01-02", "2021-01-07")).coarsen(lat=4, lon=3).mean()
 
 
+@par.jit
+def tendency_raw(temperature, adjustment):
+  return np.mean(np.diff(temperature * adjustment.T[None, :, :], axis=0), axis=1)
+
+
+@par.jit
+def climate_blocks_raw(temperature, lo_t, hi_t):
+  sub = temperature[lo_t:hi_t]
+  nt = hi_t - lo_t
+  ola = sub.shape[1] // 4
+  olo = sub.shape[2] // 3
+
+  def block_mean(ti, la, lo):
+    acc = np.float32(0.0)
+    cnt = np.int32(0)
+    for dla in range(4):
+      for dlo in range(3):
+        v = sub[ti, la * 4 + dla, lo * 3 + dlo]
+        if v == v:
+          acc += v
+          cnt += np.int32(1)
+    return acc / np.float32(cnt) if cnt > np.int32(0) else np.float32(np.nan)
+
+  return par.imap(block_mean, (nt, ola, olo))
+
+
 def run(device, threads, repeats, *, scale: str = "default"):
   import xarray as xr
 
@@ -66,15 +92,29 @@ def run(device, threads, repeats, *, scale: str = "default"):
     return got
 
   sync = xp.cuda.get_current_stream().synchronize if cuda else None
+  raw_x, raw_w = par.to_device((x, weights_np), backend="cuda") if cuda else (x, weights_np)
+
+  def raw_tendency():
+    if not cuda:
+      return tendency_raw(raw_x, raw_w)
+    dev = CudaDevice.get()
+    before = dev.launches, dev.uploads, dev.downloads
+    got = tendency_raw(raw_x, raw_w)
+    if dev.launches <= before[0] or (dev.uploads, dev.downloads) != before[1:]:
+      raise AssertionError("resident CUDA tendency kernel lost residency")
+    return got
+
   with par.options(
     backend="cuda" if cuda else "multicore", device_threshold=1, num_threads=threads, device_fallback="error"
   ):
     arms = {
-      name: time_callable(f, check=check, sync=sync, repeats=repeats)
-      for name, f in (
-        ("Parakeet (native xarray)", pk),
-        ("xarray with CuPy" if cuda else "xarray with NumPy", lambda: tendency(field, weights)),
-      )
+      "Parakeet (native xarray)": time_callable(pk, check=check, sync=sync, repeats=repeats),
+      "Parakeet (resident arrays)": time_callable(
+        raw_tendency, check=lambda v: check_arr(par.to_host(v)), sync=sync, repeats=repeats
+      ),
+      "xarray with CuPy" if cuda else "xarray with NumPy": time_callable(
+        lambda: tendency(field, weights), check=check, sync=sync, repeats=repeats
+      ),
     }
 
     t2, lat2, lon2 = cfg["t2"], cfg["lat2"], cfg["lon2"]
@@ -105,12 +145,23 @@ def run(device, threads, repeats, *, scale: str = "default"):
       arr = value.detach().cpu().numpy() if hasattr(value, "detach") else np.asarray(value)
       np.testing.assert_allclose(arr, expected, rtol=1e-5, atol=2e-7)
 
+    raw_x2 = par.to_device(x2, backend="cuda") if cuda else x2
+
+    def blocks_raw():
+      before = CudaDevice.get().launches if cuda else 0
+      result = climate_blocks_raw(raw_x2, sel_lo, sel_hi)
+      if cuda and CudaDevice.get().launches <= before:
+        raise AssertionError("resident coarsening did not launch a CUDA kernel")
+      return result
+
     block_arms = {
-      name: time_callable(fn, check=check_blocks, sync=sync, repeats=repeats)
-      for name, fn in (
-        ("Parakeet (native xarray)", blocks),
-        ("xarray with CuPy" if cuda else "xarray with NumPy", lambda: climate_blocks(field2)),
-      )
+      "Parakeet (native xarray)": time_callable(blocks, check=check_blocks, sync=sync, repeats=repeats),
+      "Parakeet (resident arrays)": time_callable(
+        blocks_raw, check=lambda v: check_blocks_arr(par.to_host(v)), sync=sync, repeats=repeats
+      ),
+      "xarray with CuPy" if cuda else "xarray with NumPy": time_callable(
+        lambda: climate_blocks(field2), check=check_blocks, sync=sync, repeats=repeats
+      ),
     }
 
   try:
