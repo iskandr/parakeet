@@ -102,8 +102,13 @@ def collect(bundles):
         title = w["label"].replace(", GPU)", ")")
         row = workload(group, key, title)
         row.arms[device].update(w["arms"])
-    for key, arms in stages.get("trees", {}).get("datasets", {}).items():
-      row = workload("trees", key, f"Single-tree training on {key} data", "50,000 rows × 16 features, maximum depth 6")
+    trees_stage = stages.get("trees", {})
+    trees_sub = (
+      f"{trees_stage.get('n_samples', 50_000):,} rows × "
+      f"{trees_stage.get('n_features', 16)} features, maximum depth {trees_stage.get('max_depth', 6)}"
+    )
+    for key, arms in trees_stage.get("datasets", {}).items():
+      row = workload("trees", key, f"Single-tree training on {key} data", trees_sub)
       row.arms[device].update(arms)
     for stage in ("nanogpt", "cuda_compilers"):
       for config, arms in stages.get(stage, {}).get("configs", {}).items():
