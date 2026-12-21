@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.55.2
+
+- Added pure-compiled CUDA parallel 4-bit warp-ballot LSD radix `argsort` (with active-nibble `diff_mask` skipping, multi-level warp-shuffle prefix scans, and full GPU residency without host downloads or vendor library dependencies) alongside upgraded CPU parallel radix `argsort` using slab-pooled scratch buffers, parallel key extraction, zero-copy direct output landing, and active-byte pass skipping ([#649](https://github.com/iskandr/parakeet/issues/649), [#650](https://github.com/iskandr/parakeet/issues/650)).
+- Replaced four redundant sort passes in `defaultdict(set)` posting-index construction (`parakeet/frontend/local_groups.py`) with a single bit-packed `uint64` composite sort (with automatic 2-pass fallback on >64-bit spans) and lazy insertion-order permutation construction ([#649](https://github.com/iskandr/parakeet/issues/649)).
+- Vectorized `parakeet.pandas.Series.rank()` via data-parallel tie-group detection, `np.cumsum`, and `scatter_reduce` so ranking executes end-to-end on GPU and in parallel across CPU cores ([#650](https://github.com/iskandr/parakeet/issues/650)).
+
 ## 1.55.1
 
 - Pre-staged GPU-resident `parakeet.pandas` and raw-array inputs via `par.to_device(..., backend="cuda")` across `benchmarks/pandas_suite.py` and `benchmarks/labeled_arrays.py` (alongside native pandas/xarray host-input arms), switched JAX `k-means assignment` in `benchmarks/gpu_showcase.py` to `jax.lax.Precision.HIGHEST`, and filtered single-tier diagnostic arms out of `cross_backend_audit` ([#645](https://github.com/iskandr/parakeet/issues/645)).

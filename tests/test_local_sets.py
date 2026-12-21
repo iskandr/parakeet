@@ -260,3 +260,133 @@ def test_hash_collisions_compare_all_bytes():
   locate = par.jit(_locate)
   for key, expected in [(arena[:2], 0), (arena[2:], 1), (np.array([1, 4], dtype=np.uint8), 2)]:
     assert locate(slots, hashes, offsets, arena, key, np.uint64(4)) == expected
+
+
+def test_defaultdict_set_composite_and_overflow_preserves_insertion_order():
+  @par.jit
+  def collect_order_and_sums(ks, vs):
+    d = defaultdict(set)
+    for i in range(len(ks)):
+      d[ks[i]].add(vs[i])
+    out_k = np.empty(len(d), dtype=ks.dtype)
+    out_s = np.empty(len(d), dtype=np.int64)
+    pos = 0
+    for k, bucket in d.items():
+      out_k[pos] = k
+      out_s[pos] = np.sum(bucket)
+      pos = pos + 1
+    return out_k, out_s
+
+  @par.jit
+  def collect_keys_only(ks, vs):
+    d = defaultdict(set)
+    for i in range(len(ks)):
+      d[ks[i]].add(vs[i])
+    out_k = np.empty(len(d), dtype=ks.dtype)
+    pos = 0
+    for k in d.keys():
+      out_k[pos] = k
+      pos = pos + 1
+    return out_k
+
+  @par.jit
+  def lookup_without_permutation(ks, vs, qs):
+    d = defaultdict(set)
+    for i in range(len(ks)):
+      d[ks[i]].add(vs[i])
+    return len(d), par.map(lambda q: np.sum(d.get(q, ())), qs)
+
+  # Key 10 is inserted first with val=5, then key 20 with val=1, then key 10 again with smaller val=2.
+  # Insertion order must remain [10, 20, 5] despite (10, 2) sorting before (10, 5).
+  k_ord = np.array([10, 20, 10, 20, 5, 10], dtype=np.int64)
+  v_ord = np.array([5, 1, 2, 1, 9, 5], dtype=np.int64)
+  got_k, got_s = collect_order_and_sums(k_ord, v_ord)
+  np.testing.assert_array_equal(got_k, np.array([10, 20, 5], dtype=np.int64))
+  np.testing.assert_array_equal(got_s, np.array([7, 1, 9], dtype=np.int64))
+  np.testing.assert_array_equal(collect_keys_only(k_ord, v_ord), np.array([10, 20, 5], dtype=np.int64))
+
+  # Lookup-only path does not require computing insertion-order permutation.
+  n_keys, q_sums = lookup_without_permutation(k_ord, v_ord, np.array([20, 99, 10, 5], dtype=np.int64))
+  assert int(n_keys) == 3
+  np.testing.assert_array_equal(q_sums, np.array([1, 0, 7, 9], dtype=np.int64))
+
+  # Empty 0-trip loop.
+  e_k = np.empty(0, dtype=np.int64)
+  e_v = np.empty(0, dtype=np.int64)
+  ek, es = collect_order_and_sums(e_k, e_v)
+  assert len(ek) == 0 and len(es) == 0
+  n_empty, q_empty = lookup_without_permutation(e_k, e_v, np.array([1, 2], dtype=np.int64))
+  assert int(n_empty) == 0
+  np.testing.assert_array_equal(q_empty, np.array([0, 0], dtype=np.int64))
+
+  # Composite overflow fallback (k_bits + v_bits > 64) and v_bits == 64 guard.
+  k_ov = np.array([10, (1 << 50) + 10, 10, 5], dtype=np.int64)
+  v_ov = np.array([(1 << 40) + 3, 2, 1, (1 << 40) + 5], dtype=np.int64)
+  ov_k, ov_s = collect_order_and_sums(k_ov, v_ov)
+  np.testing.assert_array_equal(ov_k, np.array([10, (1 << 50) + 10, 5], dtype=np.int64))
+  np.testing.assert_array_equal(ov_s, np.array([(1 << 40) + 4, 2, (1 << 40) + 5], dtype=np.int64))
+
+  k_u64 = np.array([3, 1, 3, 2], dtype=np.uint64)
+  v_u64 = np.array([np.uint64(0), np.uint64((1 << 64) - 1), np.uint64(5), np.uint64(0)], dtype=np.uint64)
+  np.testing.assert_array_equal(collect_keys_only(k_u64, v_u64), np.array([3, 1, 2], dtype=np.uint64))
+
+  # Constant values (v_bits == 0) and signed narrow integer types.
+  k_i8 = np.array([-128, 127, -128, 0, -1], dtype=np.int8)
+  v_i16 = np.array([-5, 10, 7, 3, -2], dtype=np.int16)
+  i8_k, i8_s = collect_order_and_sums(k_i8, v_i16)
+  np.testing.assert_array_equal(i8_k, np.array([-128, 127, 0, -1], dtype=np.int8))
+  np.testing.assert_array_equal(i8_s, np.array([2, 10, 3, -2], dtype=np.int64))
+
+
+def test_series_rank_vectorized_all_methods():
+  import parakeet.pandas as ppd
+
+  def ref_rank(raw, valid, method, ascending):
+    n = len(raw)
+    out = np.full(n, np.nan, dtype=np.float64)
+    idxs = [i for i in range(n) if (valid is None or valid[i]) and not (raw.dtype.kind == "f" and np.isnan(raw[i]))]
+    idxs.sort(key=lambda i: -raw[i] if not ascending else raw[i])
+    if method == "first":
+      for pos, i in enumerate(idxs):
+        out[i] = float(pos + 1)
+      return out
+    i = 0
+    while i < len(idxs):
+      j = i + 1
+      while j < len(idxs) and raw[idxs[j]] == raw[idxs[i]]:
+        j += 1
+      r = 0.5 * (i + j + 1) if method == "average" else (float(i + 1) if method == "min" else float(j))
+      for k in range(i, j):
+        out[idxs[k]] = r
+      i = j
+    return out
+
+  @par.jit
+  def run_rank(s, method, ascending):
+    return s.rank(method=method, ascending=ascending).values
+
+  arr = np.array([3.0, np.nan, 1.0, 2.0, 2.0, 2.0, np.nan, 1.0, -5.0], dtype=np.float64)
+  iarr = np.array([10, 5, 10, 5, 20, -1], dtype=np.int64)
+  mval = np.array([1.0, 2.0, 2.0, 5.0, 1.0], dtype=np.float64)
+  mmsk = np.array([True, False, True, True, True], dtype=np.bool_)
+
+  for method in ("average", "min", "max", "first"):
+    for ascending in (True, False):
+      np.testing.assert_allclose(
+        np.asarray(run_rank(ppd.Series(arr), method, ascending)),
+        ref_rank(arr, None, method, ascending),
+        rtol=0,
+        atol=0,
+        equal_nan=True,
+      )
+      np.testing.assert_allclose(
+        np.asarray(run_rank(ppd.Series(iarr), method, ascending)),
+        ref_rank(iarr, None, method, ascending),
+        rtol=0,
+        atol=0,
+      )
+      mgot = run_rank(ppd.Series(par.MaskedArray(mval, mmsk)), method, ascending)
+      np.testing.assert_allclose(
+        np.asarray(mgot.data), ref_rank(mval, mmsk, method, ascending), rtol=0, atol=0, equal_nan=True
+      )
+      assert len(np.asarray(run_rank(ppd.Series(np.empty(0, dtype=np.float64)), method, ascending))) == 0

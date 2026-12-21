@@ -1458,189 +1458,6 @@ PARAKEET_OUTLINE int64_t parakeet_mat_all_finite(parakeet_call* rt, int64_t dbl,
 
 PARAKEET_INLINE int64_t parakeet_num_threads(parakeet_call* rt) { return rt->nthreads > 1 && rt->parfor ? rt->nthreads : 1; }
 
-/* ---- stable parallel 8-bit LSD radix argsort ----------------------------- */
-
-/* dtype tag: 0=bool, 1=i8, 2=u8, 3=i16, 4=u16, 5=i32, 6=u32, 7=i64, 8=u64, 9=f32, 10=f64, 11=f16, 12=bf16 */
-PARAKEET_INLINE uint64_t parakeet_radix_key(const void* base, int64_t idx, int64_t dtype) {
-  switch (dtype) {
-    case 0: return (uint64_t)((const uint8_t*)base)[idx] ? 1u : 0u;
-    case 1: return (uint64_t)((uint8_t)(((const uint8_t*)base)[idx] ^ 0x80u));
-    case 2: return (uint64_t)((const uint8_t*)base)[idx];
-    case 3: return (uint64_t)((uint16_t)(((const uint16_t*)base)[idx] ^ 0x8000u));
-    case 4: return (uint64_t)((const uint16_t*)base)[idx];
-    case 5: return (uint64_t)(((const uint32_t*)base)[idx] ^ 0x80000000u);
-    case 6: return (uint64_t)((const uint32_t*)base)[idx];
-    case 7: return ((const uint64_t*)base)[idx] ^ UINT64_C(0x8000000000000000);
-    case 8: return ((const uint64_t*)base)[idx];
-    case 9: {
-      uint32_t u = ((const uint32_t*)base)[idx];
-      if (u == 0x80000000u) u = 0u;
-      if ((u & 0x7fffffffu) > 0x7f800000u) return UINT64_C(0xffffffff);
-      return (uint64_t)(u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u));
-    }
-    case 11: {
-      uint16_t u = ((const uint16_t*)base)[idx];
-      if (u == 0x8000u) u = 0u;
-      if ((u & 0x7fffu) > 0x7c00u) return UINT64_C(0xffff);
-      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
-    }
-    case 12: {
-      uint16_t u = ((const uint16_t*)base)[idx];
-      if (u == 0x8000u) u = 0u;
-      if ((u & 0x7fffu) > 0x7f80u) return UINT64_C(0xffff);
-      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
-    }
-    default: {
-      uint64_t u = ((const uint64_t*)base)[idx];
-      if (u == UINT64_C(0x8000000000000000)) u = 0u;
-      if ((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return UINT64_C(0xffffffffffffffff);
-      return u ^ ((u & UINT64_C(0x8000000000000000)) ? UINT64_C(0xffffffffffffffff) : UINT64_C(0x8000000000000000));
-    }
-  }
-}
-
-PARAKEET_INLINE int parakeet_radix_bytes(int64_t dtype) {
-  if (dtype <= 2) return 1;
-  if (dtype <= 4 || dtype == 11 || dtype == 12) return 2;
-  if (dtype <= 6 || dtype == 9) return 4;
-  return 8;
-}
-
-typedef struct parakeet_radix_ctx {
-  const uint64_t* keys_in;
-  uint64_t* keys_out;
-  const int64_t* idx_in;
-  int64_t* idx_out;
-  int64_t* hists;
-  int64_t n;
-  int64_t nchunks;
-  int shift;
-} parakeet_radix_ctx;
-
-static void parakeet_radix_hist_fn(void* raw, int64_t c) {
-  parakeet_radix_ctx* ctx = (parakeet_radix_ctx*)raw;
-  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
-  int64_t st = c * size, sp = st + size;
-  if (sp > ctx->n) sp = ctx->n;
-  int64_t* h = ctx->hists + c * 256;
-  memset(h, 0, 256 * sizeof(int64_t));
-  int sh = ctx->shift;
-  for (int64_t i = st; i < sp; i++) h[(ctx->keys_in[i] >> sh) & 255u]++;
-}
-
-static void parakeet_radix_scatter_fn(void* raw, int64_t c) {
-  parakeet_radix_ctx* ctx = (parakeet_radix_ctx*)raw;
-  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
-  int64_t st = c * size, sp = st + size;
-  if (sp > ctx->n) sp = ctx->n;
-  int64_t* h = ctx->hists + c * 256;
-  int sh = ctx->shift;
-  for (int64_t i = st; i < sp; i++) {
-    uint64_t k = ctx->keys_in[i];
-    int64_t pos = h[(k >> sh) & 255u]++;
-    ctx->keys_out[pos] = k;
-    ctx->idx_out[pos] = ctx->idx_in[i];
-  }
-}
-
-PARAKEET_OUTLINE int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_buf* data_b, int64_t data_off,
-                              int64_t data_stride, parakeet_buf* out_b, int64_t out_off) {
-  parakeet_ensure_zero(data_b);
-  parakeet_ensure_zero(out_b);
-  if (n <= 0) return 1;
-  int64_t* out = (int64_t*)out_b->data + out_off;
-  if (n == 1) { out[0] = 0; return 1; }
-  int item = parakeet_radix_bytes(dtype);
-  const char* base = (const char*)data_b->data + data_off * item;
-  if (n <= 64) {
-    /* Stable insertion sort for tiny arrays (zero heap allocations) */
-    uint64_t ks[64];
-    for (int64_t i = 0; i < n; i++) {
-      ks[i] = parakeet_radix_key(base, i * data_stride, dtype);
-      out[i] = i;
-    }
-    for (int64_t i = 1; i < n; i++) {
-      uint64_t kv = ks[i];
-      int64_t iv = out[i];
-      int64_t j = i - 1;
-      while (j >= 0 && ks[j] > kv) {
-        ks[j + 1] = ks[j];
-        out[j + 1] = out[j];
-        j--;
-      }
-      ks[j + 1] = kv;
-      out[j + 1] = iv;
-    }
-    return 1;
-  }
-  uint64_t* ka = (uint64_t*)malloc((size_t)n * sizeof(uint64_t));
-  uint64_t* kb = (uint64_t*)malloc((size_t)n * sizeof(uint64_t));
-  int64_t* ia = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-  int64_t* ib = (int64_t*)malloc((size_t)n * sizeof(int64_t));
-  if (!ka || !kb || !ia || !ib) {
-    free(ka); free(kb); free(ia); free(ib);
-    parakeet_fail(rt, PARAKEET_ERR_MEMORY, n, 16, 0, 0);
-    return 0;
-  }
-  for (int64_t i = 0; i < n; i++) {
-    ka[i] = parakeet_radix_key(base, i * data_stride, dtype);
-    ia[i] = i;
-  }
-  int nbytes = parakeet_radix_bytes(dtype);
-  int64_t nchunks = (n >= 16384 && rt->nthreads > 1 && rt->parfor) ? (rt->nthreads > 64 ? 64 : rt->nthreads) : 1;
-  int64_t* hists = (int64_t*)malloc((size_t)(nchunks * 256) * sizeof(int64_t));
-  if (!hists) {
-    free(ka); free(kb); free(ia); free(ib);
-    parakeet_fail(rt, PARAKEET_ERR_MEMORY, nchunks * 256, 8, 0, 0);
-    return 0;
-  }
-  uint64_t* ksrc = ka; uint64_t* kdst = kb;
-  int64_t* isrc = ia; int64_t* idst = ib;
-  for (int pass = 0; pass < nbytes; pass++) {
-    int sh = pass * 8;
-    if (nchunks == 1) {
-      int64_t* h = hists;
-      memset(h, 0, 256 * sizeof(int64_t));
-      for (int64_t i = 0; i < n; i++) h[(ksrc[i] >> sh) & 255u]++;
-      int skip = 0;
-      for (int b = 0; b < 256; b++) { if (h[b] == n) { skip = 1; break; } }
-      if (skip) continue;
-      int64_t sum = 0;
-      for (int b = 0; b < 256; b++) { int64_t t = h[b]; h[b] = sum; sum += t; }
-      for (int64_t i = 0; i < n; i++) {
-        uint64_t k = ksrc[i];
-        int64_t pos = h[(k >> sh) & 255u]++;
-        kdst[pos] = k;
-        idst[pos] = isrc[i];
-      }
-    } else {
-      parakeet_radix_ctx ctx = { ksrc, kdst, isrc, idst, hists, n, nchunks, sh };
-      ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_hist_fn, &ctx, nchunks, rt->nthreads);
-      int skip = 0;
-      for (int b = 0; b < 256; b++) {
-        int64_t tot = 0;
-        for (int64_t c = 0; c < nchunks; c++) tot += hists[c * 256 + b];
-        if (tot == n) { skip = 1; break; }
-      }
-      if (skip) continue;
-      int64_t sum = 0;
-      for (int b = 0; b < 256; b++) {
-        for (int64_t c = 0; c < nchunks; c++) {
-          int64_t t = hists[c * 256 + b];
-          hists[c * 256 + b] = sum;
-          sum += t;
-        }
-      }
-      ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_scatter_fn, &ctx, nchunks, rt->nthreads);
-    }
-    uint64_t* tk = ksrc; ksrc = kdst; kdst = tk;
-    int64_t* ti = isrc; isrc = idst; idst = ti;
-  }
-  memcpy(out, isrc, (size_t)n * sizeof(int64_t));
-  free(hists); free(ka); free(kb); free(ia); free(ib);
-  return 1;
-}
-
 /* A loop goes to the device when the work in it is worth the launch: its
    size times the inner iterations each element is estimated to need. */
 PARAKEET_INLINE int64_t parakeet_device_min(parakeet_call* rt, int64_t work) {
@@ -1693,6 +1510,345 @@ PARAKEET_OUTLINE void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, 
 #define PARAKEET_DEV_SYNC(rt) do { if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_flush(rt); } while (0)
 #define PARAKEET_DEV_SYNC_READ(rt, b) do { if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b); if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_sync_buf(rt, b, 0); if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b); } while (0)
 #define PARAKEET_DEV_SYNC_WRITE(rt, b) do { if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b); if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_sync_buf(rt, b, 1); if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b); } while (0)
+
+/* ---- stable parallel 8-bit LSD radix argsort (CPU + GPU -8 hook) --------- */
+
+typedef struct parakeet_argsort_dev_req {
+  parakeet_buf* data_b;
+  parakeet_buf* out_b;
+  int64_t data_off;
+  int64_t data_stride;
+  int64_t out_off;
+} parakeet_argsort_dev_req;
+
+/* dtype tag: 0=bool, 1=i8, 2=u8, 3=i16, 4=u16, 5=i32, 6=u32, 7=i64, 8=u64, 9=f32, 10=f64, 11=f16, 12=bf16 */
+PARAKEET_INLINE uint64_t parakeet_radix_key(const void* base, int64_t idx, int64_t dtype) {
+  switch (dtype) {
+    case 0: return (uint64_t)((const uint8_t*)base)[idx] ? 1u : 0u;
+    case 1: return (uint64_t)((uint8_t)(((const uint8_t*)base)[idx] ^ 0x80u));
+    case 2: return (uint64_t)((const uint8_t*)base)[idx];
+    case 3: return (uint64_t)((uint16_t)(((const uint16_t*)base)[idx] ^ 0x8000u));
+    case 4: return (uint64_t)((const uint16_t*)base)[idx];
+    case 5: return (uint64_t)(((const uint32_t*)base)[idx] ^ 0x80000000u);
+    case 6: return (uint64_t)((const uint32_t*)base)[idx];
+    case 7: return ((const uint64_t*)base)[idx] ^ UINT64_C(0x8000000000000000);
+    case 8: return ((const uint64_t*)base)[idx];
+    case 9: {
+      uint32_t u = ((const uint32_t*)base)[idx];
+      if (u == 0x80000000u) u = 0u;
+      if ((u & 0x7fffffffu) > 0x7f800000u) return UINT64_C(0xffffffff);
+      return (uint64_t)(u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u));
+    }
+    case 11: {
+      uint16_t u = ((const uint16_t*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7c00u) return UINT64_C(0xffff);
+      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
+    case 12: {
+      uint16_t u = ((const uint16_t*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7f80u) return UINT64_C(0xffff);
+      return (uint64_t)(uint16_t)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
+    default: {
+      uint64_t u = ((const uint64_t*)base)[idx];
+      if (u == UINT64_C(0x8000000000000000)) u = 0u;
+      if ((u & UINT64_C(0x7fffffffffffffff)) > UINT64_C(0x7ff0000000000000)) return UINT64_C(0xffffffffffffffff);
+      return u ^ ((u & UINT64_C(0x8000000000000000)) ? UINT64_C(0xffffffffffffffff) : UINT64_C(0x8000000000000000));
+    }
+  }
+}
+
+PARAKEET_INLINE int parakeet_radix_bytes(int64_t dtype) {
+  if (dtype <= 2) return 1;
+  if (dtype <= 4 || dtype == 11 || dtype == 12) return 2;
+  if (dtype <= 6 || dtype == 9) return 4;
+  return 8;
+}
+
+typedef struct parakeet_radix_init_ctx {
+  const char* base;
+  int64_t data_stride;
+  int64_t dtype;
+  uint64_t* keys_out;
+  uint64_t ref;
+  uint64_t* chunk_diffs;
+  int64_t n;
+  int64_t nchunks;
+} parakeet_radix_init_ctx;
+
+static void parakeet_radix_init_fn(void* raw, int64_t c) {
+  parakeet_radix_init_ctx* ctx = (parakeet_radix_init_ctx*)raw;
+  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
+  int64_t st = c * size, sp = st + size;
+  if (sp > ctx->n) sp = ctx->n;
+  uint64_t ref = ctx->ref;
+  uint64_t diff = 0;
+  const char* base = ctx->base;
+  int64_t stride = ctx->data_stride;
+  int64_t dtype = ctx->dtype;
+  uint64_t* out = ctx->keys_out;
+  if (stride == 1) {
+    if (dtype == 8) {
+      const uint64_t* src = (const uint64_t*)base;
+      for (int64_t i = st; i < sp; i++) { uint64_t k = src[i]; out[i] = k; diff |= (k ^ ref); }
+    } else if (dtype == 7) {
+      const uint64_t* src = (const uint64_t*)base;
+      for (int64_t i = st; i < sp; i++) { uint64_t k = src[i] ^ UINT64_C(0x8000000000000000); out[i] = k; diff |= (k ^ ref); }
+    } else if (dtype == 6) {
+      const uint32_t* src = (const uint32_t*)base;
+      for (int64_t i = st; i < sp; i++) { uint64_t k = (uint64_t)src[i]; out[i] = k; diff |= (k ^ ref); }
+    } else if (dtype == 5) {
+      const uint32_t* src = (const uint32_t*)base;
+      for (int64_t i = st; i < sp; i++) { uint64_t k = (uint64_t)(src[i] ^ 0x80000000u); out[i] = k; diff |= (k ^ ref); }
+    } else {
+      for (int64_t i = st; i < sp; i++) { uint64_t k = parakeet_radix_key(base, i, dtype); out[i] = k; diff |= (k ^ ref); }
+    }
+  } else {
+    for (int64_t i = st; i < sp; i++) {
+      uint64_t k = parakeet_radix_key(base, i * stride, dtype);
+      out[i] = k;
+      diff |= (k ^ ref);
+    }
+  }
+  ctx->chunk_diffs[c] = diff;
+}
+
+typedef struct parakeet_radix_iota_ctx {
+  int64_t* out;
+  int64_t n;
+  int64_t nchunks;
+} parakeet_radix_iota_ctx;
+
+static void parakeet_radix_iota_fn(void* raw, int64_t c) {
+  parakeet_radix_iota_ctx* ctx = (parakeet_radix_iota_ctx*)raw;
+  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
+  int64_t st = c * size, sp = st + size;
+  if (sp > ctx->n) sp = ctx->n;
+  int64_t* out = ctx->out;
+  for (int64_t i = st; i < sp; i++) out[i] = i;
+}
+
+typedef struct parakeet_radix_ctx {
+  const uint64_t* keys_in;
+  uint64_t* keys_out;
+  const int64_t* idx_in;
+  int64_t* idx_out;
+  int64_t* hists;
+  int64_t n;
+  int64_t nchunks;
+  int shift;
+  int is_first;
+  int is_last;
+} parakeet_radix_ctx;
+
+static void parakeet_radix_hist_fn(void* raw, int64_t c) {
+  parakeet_radix_ctx* ctx = (parakeet_radix_ctx*)raw;
+  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
+  int64_t st = c * size, sp = st + size;
+  if (sp > ctx->n) sp = ctx->n;
+  int64_t* h = ctx->hists + c * 256;
+  memset(h, 0, 256 * sizeof(int64_t));
+  int sh = ctx->shift;
+  const uint64_t* kin = ctx->keys_in;
+  for (int64_t i = st; i < sp; i++) h[(kin[i] >> sh) & 255u]++;
+}
+
+static void parakeet_radix_scatter_fn(void* raw, int64_t c) {
+  parakeet_radix_ctx* ctx = (parakeet_radix_ctx*)raw;
+  int64_t size = (ctx->n + ctx->nchunks - 1) / ctx->nchunks;
+  int64_t st = c * size, sp = st + size;
+  if (sp > ctx->n) sp = ctx->n;
+  int64_t* h = ctx->hists + c * 256;
+  int sh = ctx->shift;
+  const uint64_t* kin = ctx->keys_in;
+  int64_t* iout = ctx->idx_out;
+  if (ctx->is_first && ctx->is_last) {
+    for (int64_t i = st; i < sp; i++) {
+      int64_t pos = h[(kin[i] >> sh) & 255u]++;
+      iout[pos] = i;
+    }
+  } else if (ctx->is_first) {
+    uint64_t* kout = ctx->keys_out;
+    for (int64_t i = st; i < sp; i++) {
+      uint64_t k = kin[i];
+      int64_t pos = h[(k >> sh) & 255u]++;
+      kout[pos] = k;
+      iout[pos] = i;
+    }
+  } else if (ctx->is_last) {
+    const int64_t* iin = ctx->idx_in;
+    for (int64_t i = st; i < sp; i++) {
+      int64_t pos = h[(kin[i] >> sh) & 255u]++;
+      iout[pos] = iin[i];
+    }
+  } else {
+    uint64_t* kout = ctx->keys_out;
+    const int64_t* iin = ctx->idx_in;
+    for (int64_t i = st; i < sp; i++) {
+      uint64_t k = kin[i];
+      int64_t pos = h[(k >> sh) & 255u]++;
+      kout[pos] = k;
+      iout[pos] = iin[i];
+    }
+  }
+}
+
+PARAKEET_OUTLINE int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_buf* data_b, int64_t data_off,
+                              int64_t data_stride, parakeet_buf* out_b, int64_t out_off) {
+  if (n <= 0) return 1;
+  if (rt->device) {
+    parakeet_argsort_dev_req req = { data_b, out_b, data_off, data_stride, out_off };
+    if (((parakeet_device_fn)rt->device)(-8, &req, n, dtype) == 0) {
+      rt->dev_live = 1;
+      out_b->flags &= ~(PARAKEET_UNTOUCHED | PARAKEET_LAZY_ZERO);
+      return 1;
+    }
+    if (n > 1) { PARAKEET_DEV_SYNC_READ(rt, data_b); }
+    PARAKEET_DEV_SYNC_WRITE(rt, out_b);
+    out_b->flags &= ~PARAKEET_UNTOUCHED;
+  } else {
+    parakeet_ensure_zero(data_b);
+    parakeet_ensure_zero(out_b);
+  }
+  int64_t* out = (int64_t*)out_b->data + out_off;
+  if (n == 1) { out[0] = 0; return 1; }
+  int item = parakeet_radix_bytes(dtype);
+  const char* base = (const char*)data_b->data + data_off * item;
+  if (n <= 64) {
+    /* Stable insertion sort for tiny arrays (zero heap allocations) */
+    uint64_t ks[64];
+    for (int64_t i = 0; i < n; i++) {
+      ks[i] = parakeet_radix_key(base, i * data_stride, dtype);
+      out[i] = i;
+    }
+    for (int64_t i = 1; i < n; i++) {
+      uint64_t kv = ks[i];
+      int64_t iv = out[i];
+      int64_t j = i - 1;
+      while (j >= 0 && ks[j] > kv) {
+        ks[j + 1] = ks[j];
+        out[j + 1] = out[j];
+        j--;
+      }
+      ks[j + 1] = kv;
+      out[j + 1] = iv;
+    }
+    return 1;
+  }
+  size_t k_bytes = (size_t)n * sizeof(uint64_t);
+  size_t k_align = k_bytes >= PARAKEET_PAGE ? PARAKEET_PAGE : 64;
+  if (k_bytes >= PARAKEET_PAGE) {
+    k_bytes = (k_bytes + PARAKEET_PAGE - 1) & ~(size_t)(PARAKEET_PAGE - 1);
+  } else {
+    k_bytes = (k_bytes + 63) & ~(size_t)63;
+  }
+  uint64_t* ka = (uint64_t*)parakeet_cpu_pool_alloc(k_align, k_bytes);
+  if (!ka) {
+    parakeet_fail(rt, PARAKEET_ERR_MEMORY, n, 8, 0, 0);
+    return 0;
+  }
+  int64_t max_c = n / 8192;
+  if (max_c > rt->nthreads) max_c = rt->nthreads;
+  if (max_c > 64) max_c = 64;
+  int64_t nchunks = (n >= 16384 && rt->nthreads > 1 && rt->parfor && max_c > 1) ? max_c : 1;
+  uint64_t chunk_diffs[64];
+  uint64_t ref = parakeet_radix_key(base, 0, dtype);
+  parakeet_radix_init_ctx ictx = { base, data_stride, dtype, ka, ref, chunk_diffs, n, nchunks };
+  if (nchunks == 1) {
+    parakeet_radix_init_fn(&ictx, 0);
+  } else {
+    ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_init_fn, &ictx, nchunks, rt->nthreads);
+  }
+  uint64_t diff_mask = 0;
+  for (int64_t c = 0; c < nchunks; c++) diff_mask |= chunk_diffs[c];
+  int nbytes = parakeet_radix_bytes(dtype);
+  int active_passes[8];
+  int n_active = 0;
+  for (int pass = 0; pass < nbytes; pass++) {
+    if ((diff_mask >> (pass * 8)) & UINT64_C(255)) {
+      active_passes[n_active++] = pass;
+    }
+  }
+  if (n_active == 0) {
+    parakeet_radix_iota_ctx zctx = { out, n, nchunks };
+    if (nchunks == 1) {
+      parakeet_radix_iota_fn(&zctx, 0);
+    } else {
+      ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_iota_fn, &zctx, nchunks, rt->nthreads);
+    }
+    parakeet_cpu_pool_free(ka, k_bytes);
+    return 1;
+  }
+  uint64_t* kb = NULL;
+  int64_t* tmp_idx = NULL;
+  if (n_active >= 2) {
+    kb = (uint64_t*)parakeet_cpu_pool_alloc(k_align, k_bytes);
+    tmp_idx = (int64_t*)parakeet_cpu_pool_alloc(k_align, k_bytes);
+    if (!kb || !tmp_idx) {
+      parakeet_cpu_pool_free(ka, k_bytes);
+      parakeet_cpu_pool_free(kb, k_bytes);
+      parakeet_cpu_pool_free(tmp_idx, k_bytes);
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, n, 16, 0, 0);
+      return 0;
+    }
+  }
+  int64_t stack_hists[256];
+  size_t h_bytes = 0;
+  int64_t* hists = stack_hists;
+  if (nchunks > 1) {
+    h_bytes = (size_t)(nchunks * 256) * sizeof(int64_t);
+    size_t h_align = h_bytes >= PARAKEET_PAGE ? PARAKEET_PAGE : 64;
+    if (h_bytes >= PARAKEET_PAGE) {
+      h_bytes = (h_bytes + PARAKEET_PAGE - 1) & ~(size_t)(PARAKEET_PAGE - 1);
+    } else {
+      h_bytes = (h_bytes + 63) & ~(size_t)63;
+    }
+    hists = (int64_t*)parakeet_cpu_pool_alloc(h_align, h_bytes);
+    if (!hists) {
+      parakeet_cpu_pool_free(ka, k_bytes);
+      parakeet_cpu_pool_free(kb, k_bytes);
+      parakeet_cpu_pool_free(tmp_idx, k_bytes);
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, nchunks * 256, 8, 0, 0);
+      return 0;
+    }
+  }
+  uint64_t* ksrc = ka;
+  uint64_t* kdst = kb;
+  int64_t* isrc = (n_active & 1) ? tmp_idx : out;
+  int64_t* idst = (n_active & 1) ? out : tmp_idx;
+  for (int ap = 0; ap < n_active; ap++) {
+    int sh = active_passes[ap] * 8;
+    int is_first = (ap == 0);
+    int is_last = (ap == n_active - 1);
+    parakeet_radix_ctx ctx = { ksrc, kdst, isrc, idst, hists, n, nchunks, sh, is_first, is_last };
+    if (nchunks == 1) {
+      parakeet_radix_hist_fn(&ctx, 0);
+      int64_t sum = 0;
+      for (int b = 0; b < 256; b++) { int64_t t = hists[b]; hists[b] = sum; sum += t; }
+      parakeet_radix_scatter_fn(&ctx, 0);
+    } else {
+      ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_hist_fn, &ctx, nchunks, rt->nthreads);
+      int64_t sum = 0;
+      for (int b = 0; b < 256; b++) {
+        for (int64_t c = 0; c < nchunks; c++) {
+          int64_t t = hists[c * 256 + b];
+          hists[c * 256 + b] = sum;
+          sum += t;
+        }
+      }
+      ((void (*)(parakeet_body_fn, void*, int64_t, int64_t))rt->parfor)(parakeet_radix_scatter_fn, &ctx, nchunks, rt->nthreads);
+    }
+    uint64_t* tk = ksrc; ksrc = kdst; kdst = tk;
+    int64_t* ti = isrc; isrc = idst; idst = ti;
+  }
+  if (h_bytes > 0) parakeet_cpu_pool_free(hists, h_bytes);
+  parakeet_cpu_pool_free(ka, k_bytes);
+  if (kb) parakeet_cpu_pool_free(kb, k_bytes);
+  if (tmp_idx) parakeet_cpu_pool_free(tmp_idx, k_bytes);
+  return 1;
+}
 
 PARAKEET_OUTLINE void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;

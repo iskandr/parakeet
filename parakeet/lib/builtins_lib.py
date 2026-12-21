@@ -46,7 +46,7 @@ UF = prims.UFUNCS
 @register(len)
 def _len(el, x):
   if isinstance(x, local_groups.GroupMap):
-    return local_groups.freeze(el, x).permutation.shape[0]
+    return local_groups.freeze(el, x).keys[0].shape[0]
   if isinstance(x, local_sets.LocalSet):
     return local_sets.length(el, x)
   if isinstance(x, byte_keys.ByteRows):
