@@ -23,6 +23,7 @@ from benchmarks.harness import system_provenance, write_json
 from benchmarks.registry import (
   BENCHMARKS,
   BENCHMARKS_BY_ID,
+  DEFAULT_SUITES,
   SUITES,
   classify_comparator_families,
   not_applicable_for_workload,
@@ -290,7 +291,7 @@ def _print_audit(paths: list[Path], *, strict: bool = False) -> int:
 def _expand_requested(raw: str) -> list[str]:
   items = [s.strip() for s in raw.split(",") if s.strip()]
   if not items or "all" in items:
-    return list(SUITES)
+    return list(DEFAULT_SUITES)
   expanded: list[str] = []
   for item in items:
     if item in SUITES:
@@ -360,6 +361,11 @@ def main(argv: list[str] | None = None) -> int:
     default="default",
     help="Run with default BLAS settings, pure compiled (PARAKEET_BLAS=0), or both sequentially on this host",
   )
+  ap.add_argument(
+    "--parakeet-only",
+    action="store_true",
+    help="Skip external comparators (automatically enabled on the compiled pass of --blas-mode both)",
+  )
   ap.add_argument("--threads", type=int, default=int(os.environ.get("PARAKEET_CPU_THREADS", str(os.cpu_count() or 8))))
   ap.add_argument(
     "--training-baseline",
@@ -402,7 +408,14 @@ def main(argv: list[str] | None = None) -> int:
       sub_out.mkdir(parents=True, exist_ok=True)
       t0 = time.perf_counter()
       with tempfile.TemporaryDirectory(dir=sub_out, prefix=".bench-") as tmp:
-        sub_rc = _run_suites(args, selected, Path(tmp), sub_out, blas_override=blas_val)
+        sub_rc = _run_suites(
+          args,
+          selected,
+          Path(tmp),
+          sub_out,
+          blas_override=blas_val,
+          parakeet_only=args.parakeet_only or (mode_name == "compiled"),
+        )
       timings[mode_name] = round(time.perf_counter() - t0, 3)
       rc = rc or sub_rc
       bpath = sub_out / f"suite_{args.device}.json"
@@ -416,17 +429,35 @@ def main(argv: list[str] | None = None) -> int:
 
   blas_override = "0" if args.blas_mode == "compiled" else None
   with tempfile.TemporaryDirectory(dir=out, prefix=".bench-") as tmp:
-    return _run_suites(args, selected, Path(tmp), out, blas_override=blas_override)
+    return _run_suites(
+      args,
+      selected,
+      Path(tmp),
+      out,
+      blas_override=blas_override,
+      parakeet_only=args.parakeet_only,
+    )
 
 
-def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: str | None = None) -> int:
+def _run_suites(
+  args,
+  selected,
+  out: Path,
+  destination: Path,
+  *,
+  blas_override: str | None = None,
+  parakeet_only: bool = False,
+) -> int:
   py = sys.executable
   is_gpu = args.device == "cuda"
-  rep = args.repeats if args.repeats is not None else (11 if is_gpu else 7)
+  rep = args.repeats if args.repeats is not None else 5
 
   base_env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
   if blas_override is not None:
     base_env["PARAKEET_BLAS"] = blas_override
+  if parakeet_only or os.environ.get("PARAKEET_BENCH_ONLY_PARAKEET", "").strip().lower() in ("1", "true", "yes"):
+    base_env["PARAKEET_BENCH_ONLY_PARAKEET"] = "1"
+    parakeet_only = True
   if getattr(args, "min_window_s", 0.0) > 0.0:
     base_env["PARAKEET_BENCH_MIN_WINDOW_S"] = str(args.min_window_s)
   if is_gpu:
@@ -482,7 +513,8 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
   if "array" in selected:
     if is_gpu:
       providers = {}
-      for prov in ("array", "torch", "jax", "faiss", "keops"):
+      gpu_providers = ("array",) if parakeet_only else ("array", "torch", "jax", "faiss", "keops")
+      for prov in gpu_providers:
         pf = out / f"gpu_array_{prov}.json"
         result = run_step(
           [
@@ -543,7 +575,7 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
       "--scale",
       args.scale,
       "--repeats",
-      str(args.repeats if args.repeats is not None else (7 if is_gpu else 5)),
+      str(rep),
       "--json",
       str(div_out),
     ]
@@ -555,7 +587,7 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
 
   if "nanogpt" in selected:
     ng_out = out / f"nanogpt_{args.device}.json"
-    steps = "15" if is_gpu else "5"
+    steps = str(rep)
     result = run_step(
       [
         py,
@@ -595,21 +627,25 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
   if "cuda_compilers" in selected:
     if is_gpu:
       cc_out = out / "cuda_compilers.json"
+      cc_cmd = [
+        py,
+        "-m",
+        "benchmarks.nanogpt_bench",
+        "--device",
+        "cuda",
+        "--compare-cuda-compilers",
+        "--configs",
+        "medium",
+        "--steps",
+        str(rep),
+        "--output",
+        str(cc_out),
+      ]
+      existing_ng = destination / "nanogpt_cuda.json"
+      if existing_ng.is_file():
+        cc_cmd.extend(["--reuse-comparators-from", str(existing_ng)])
       result = run_step(
-        [
-          py,
-          "-m",
-          "benchmarks.nanogpt_bench",
-          "--device",
-          "cuda",
-          "--compare-cuda-compilers",
-          "--configs",
-          "medium",
-          "--steps",
-          "15",
-          "--output",
-          str(cc_out),
-        ],
+        cc_cmd,
         cc_out,
         section="configs",
         env=_stage_env("cuda_compilers"),
@@ -634,7 +670,7 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
         "--threads",
         str(args.threads),
         "--repeats",
-        str(args.repeats if args.repeats is not None else 11),
+        str(rep),
         "--json",
         str(sci_out),
       ],
@@ -656,8 +692,10 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
         *([] if is_gpu else ["--threads", str(args.threads)]),
         "--device",
         args.device,
+        "--scale",
+        args.scale,
         "--repeats",
-        str(args.repeats if args.repeats is not None else 11),
+        str(rep),
         "--json",
         str(bio_out),
       ],
@@ -683,7 +721,7 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
         "--threads",
         str(args.threads),
         "--repeats",
-        str(args.repeats if args.repeats is not None else 9),
+        str(rep),
         "--json",
         str(tr_out),
       ],
@@ -709,7 +747,7 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
         "--threads",
         str(args.threads),
         "--repeats",
-        str(args.repeats if args.repeats is not None else 11),
+        str(rep),
         "--json",
         str(pd_out),
       ],
@@ -732,6 +770,8 @@ def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: 
         args.device,
         "--threads",
         str(args.threads),
+        "--repeats",
+        str(rep),
         "--json",
         str(iso_out),
       ],

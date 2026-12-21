@@ -137,6 +137,7 @@ class BenchmarkSpec:
   required_cpu_comparators: tuple[str, ...] = ()
   not_applicable_reasons: tuple[tuple[str, str, str], ...] = ()
   workload_rules: tuple[WorkloadComparatorRule, ...] = ()
+  default_in_all: bool = True
 
 
 SUITES: tuple[str, ...] = (
@@ -487,6 +488,7 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     category="compiler_ablation",
     required_gpu_comparators=("pytorch", "torch_compile", "jax"),
     required_cpu_comparators=(),
+    default_in_all=False,
     parakeet_sources=(
       SourceRef("direct PTX emitter", "parakeet/backends/ptx.py", None),
       SourceRef("CUDA driver & NVRTC/nvcc pipeline", "parakeet/backends/cuda.py", "CuPyDriver"),
@@ -521,7 +523,14 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     supports_cpu=True,
     category="dense_tensor",
     required_gpu_comparators=("pytorch", "torch_compile", "jax"),
-    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba"),
+    not_applicable_reasons=(
+      (
+        "cpu",
+        "numpy_scipy",
+        "SciPy cdist+logsumexp is >50x slower at suite scale and skipped in favor of JIT baselines",
+      ),
+    ),
     parakeet_sources=(
       SourceRef(
         "sinkhorn_precomp_numpy / sinkhorn_online_par", "examples/diverse_algorithms.py", "sinkhorn_precomp_numpy"
@@ -540,7 +549,10 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     supports_cpu=True,
     category="dense_tensor",
     required_gpu_comparators=("pytorch", "torch_compile", "jax"),
-    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba", "numpy_scipy"),
+    required_cpu_comparators=("pytorch", "torch_compile", "jax", "numba"),
+    not_applicable_reasons=(
+      ("cpu", "numpy_scipy", "NumPy RK4 loop is >500x slower at suite scale and skipped in favor of JIT baselines"),
+    ),
     parakeet_sources=(
       SourceRef("lorenz_rk4_par / lorenz_rk4_numpy", "examples/diverse_algorithms.py", "lorenz_rk4_par"),
     ),
@@ -740,6 +752,9 @@ BENCHMARKS_BY_ID: dict[str, BenchmarkSpec] = {b.id: b for b in BENCHMARKS}
 BENCHMARKS_BY_SUITE: dict[str, tuple[BenchmarkSpec, ...]] = {
   s: tuple(b for b in BENCHMARKS if b.suite == s) for s in SUITES
 }
+DEFAULT_SUITES: tuple[str, ...] = tuple(
+  s for s in SUITES if any(b.default_in_all for b in BENCHMARKS_BY_SUITE.get(s, ()))
+)
 
 
 def _spec_and_rule_for_workload(

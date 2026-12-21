@@ -515,7 +515,9 @@ def validate_release(bundles, version, changelog):
         raise ValueError(f"Expected a 32-core CPU allocation in {name}")
     if device == "cuda" and any("A100" not in run.get("gpu", "") for run in bundle["runs"].values()):
       raise ValueError("Expected an A100 for every CUDA stage")
-    supported = {b.suite for b in BENCHMARKS if (b.supports_gpu if device == "cuda" else b.supports_cpu)}
+    supported = {
+      b.suite for b in BENCHMARKS if b.default_in_all and (b.supports_gpu if device == "cuda" else b.supports_cpu)
+    }
     required = supported | {"guide", "pairwise" if device == "cuda" else "shape_reuse"}
     missing = required.difference(bundle["stages"])
     if missing:

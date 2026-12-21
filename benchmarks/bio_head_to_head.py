@@ -25,7 +25,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks import bio_inputs as inputs
-from benchmarks.harness import time_first_call
+from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
@@ -219,17 +219,25 @@ def _bio_jax_contact_mask(jnp_mod, pts, cutoff):
   return jnp_mod.triu(d2 < (cutoff * cutoff), k=1)
 
 
-def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
+def _bench(fn, repeats: int = 5, warmup: int = 2, *, check=None) -> dict:
   first_out, first_call_s, compilation = time_first_call(fn)
   if check is not None:
     check(first_out)
-  for _ in range(max(0, warmup - 1)):
-    fn()
+  if first_call_s <= 2.0:
+    for _ in range(max(0, warmup - 1)):
+      fn()
+  eff_repeats = max(1, int(repeats))
   samples = []
-  for _ in range(repeats):
+  while len(samples) < eff_repeats:
     t0 = time.perf_counter()
     fn()
-    samples.append((time.perf_counter() - t0) * 1e3)
+    dt = time.perf_counter() - t0
+    samples.append(dt * 1e3)
+    if len(samples) == 1:
+      if dt > 10.0:
+        eff_repeats = 1
+      elif dt > 2.0:
+        eff_repeats = min(eff_repeats, 2)
   arr = np.asarray(samples, dtype=np.float64)
   q25, med, q75 = np.percentile(arr, [25, 50, 75])
   return {
@@ -253,7 +261,8 @@ def longread_dataset(fasta_path):
   return idx, reads_rag, ds_name
 
 
-def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
+def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "default") -> dict:
+  parakeet_only = parakeet_only_mode()
   results: dict[str, dict] = {}
 
   # 1. Myers bit-vector edit distance (1,000 pairs x 256 bp)
@@ -278,84 +287,85 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     repeats,
     check=lambda out: np.testing.assert_array_equal(ref_ed, out),
   )
-  try:
-    import edlib
+  if not parakeet_only:
+    try:
+      import edlib
 
-    ed_arms["edlib (C++ Myers)"] = _bench(
-      lambda: [edlib.align(p, t)["editDistance"] for p, t in zip(pat_strs, txt_strs)],
-      repeats,
-      check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
-    )
-  except ImportError:
-    pass
-  try:
-    from rapidfuzz.distance import Levenshtein
+      ed_arms["edlib (C++ Myers)"] = _bench(
+        lambda: [edlib.align(p, t)["editDistance"] for p, t in zip(pat_strs, txt_strs)],
+        repeats,
+        check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
+      )
+    except ImportError:
+      pass
+    try:
+      from rapidfuzz.distance import Levenshtein
 
-    ed_arms["rapidfuzz (C++ SIMD)"] = _bench(
-      lambda: [Levenshtein.distance(p, t) for p, t in zip(pat_strs, txt_strs)],
-      repeats,
-      check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
-    )
-  except ImportError:
-    pass
-  try:
-    import numba
+      ed_arms["rapidfuzz (C++ SIMD)"] = _bench(
+        lambda: [Levenshtein.distance(p, t) for p, t in zip(pat_strs, txt_strs)],
+        repeats,
+        check=lambda out: np.testing.assert_array_equal(ref_ed, np.array(out, dtype=np.int64)),
+      )
+    except ImportError:
+      pass
+    try:
+      import numba
 
-    @numba.njit(parallel=True)
-    def _nb_myers_batch(ps, ts):
-      n, L = ps.shape
-      out = np.empty(n, dtype=np.int64)
-      nwords = (L + 63) // 64
-      for idx in numba.prange(n):
-        p = ps[idx]
-        t = ts[idx]
-        # 4-base ACGT bit-vector Myers (exact for DNA alphabet)
-        peq = np.zeros((256, nwords), dtype=np.uint64)
-        for i in range(L):
-          peq[p[i], i >> 6] |= np.uint64(1) << np.uint64(i & 63)
-        pv = np.full(nwords, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
-        mv = np.zeros(nwords, dtype=np.uint64)
-        score = L
-        last_bit = np.uint64(1) << np.uint64((L - 1) & 63)
-        for j in range(L):
-          ch = t[j]
-          pcarry = np.uint64(1)
-          mcarry = np.uint64(0)
-          eq_carry = np.uint64(0)
-          for w in range(nwords):
-            eq = peq[ch, w]
-            xv = eq | mv[w]
-            eq_m = eq | mcarry
-            a = eq_m & pv[w]
-            s1 = a + pv[w]
-            c1 = np.uint64(1) if s1 < a else np.uint64(0)
-            s2 = s1 + eq_carry
-            c2 = np.uint64(1) if s2 < s1 else np.uint64(0)
-            eq_carry = c1 | c2
-            xh = (s2 ^ pv[w]) | eq_m
-            ph = mv[w] | ~(xh | pv[w])
-            mh = pv[w] & xh
-            if w == nwords - 1:
-              if ph & last_bit:
-                score += 1
-              elif mh & last_bit:
-                score -= 1
-            ph_out = (ph >> np.uint64(63)) & np.uint64(1)
-            mh_out = (mh >> np.uint64(63)) & np.uint64(1)
-            ph = (ph << np.uint64(1)) | pcarry
-            mh = (mh << np.uint64(1)) | mcarry
-            pv[w] = mh | ~(xv | ph)
-            mv[w] = ph & xv
-            pcarry = ph_out
-            mcarry = mh_out
-        out[idx] = score
-      return out
+      @numba.njit(parallel=True)
+      def _nb_myers_batch(ps, ts):
+        n, L = ps.shape
+        out = np.empty(n, dtype=np.int64)
+        nwords = (L + 63) // 64
+        for idx in numba.prange(n):
+          p = ps[idx]
+          t = ts[idx]
+          # 4-base ACGT bit-vector Myers (exact for DNA alphabet)
+          peq = np.zeros((256, nwords), dtype=np.uint64)
+          for i in range(L):
+            peq[p[i], i >> 6] |= np.uint64(1) << np.uint64(i & 63)
+          pv = np.full(nwords, np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
+          mv = np.zeros(nwords, dtype=np.uint64)
+          score = L
+          last_bit = np.uint64(1) << np.uint64((L - 1) & 63)
+          for j in range(L):
+            ch = t[j]
+            pcarry = np.uint64(1)
+            mcarry = np.uint64(0)
+            eq_carry = np.uint64(0)
+            for w in range(nwords):
+              eq = peq[ch, w]
+              xv = eq | mv[w]
+              eq_m = eq | mcarry
+              a = eq_m & pv[w]
+              s1 = a + pv[w]
+              c1 = np.uint64(1) if s1 < a else np.uint64(0)
+              s2 = s1 + eq_carry
+              c2 = np.uint64(1) if s2 < s1 else np.uint64(0)
+              eq_carry = c1 | c2
+              xh = (s2 ^ pv[w]) | eq_m
+              ph = mv[w] | ~(xh | pv[w])
+              mh = pv[w] & xh
+              if w == nwords - 1:
+                if ph & last_bit:
+                  score += 1
+                elif mh & last_bit:
+                  score -= 1
+              ph_out = (ph >> np.uint64(63)) & np.uint64(1)
+              mh_out = (mh >> np.uint64(63)) & np.uint64(1)
+              ph = (ph << np.uint64(1)) | pcarry
+              mh = (mh << np.uint64(1)) | mcarry
+              pv[w] = mh | ~(xv | ph)
+              mv[w] = ph & xv
+              pcarry = ph_out
+              mcarry = mh_out
+          out[idx] = score
+        return out
 
-    ed_arms["Numba (parallel)"] = _bench(
-      lambda: _nb_myers_batch(pats, txts), repeats, check=lambda out: np.testing.assert_array_equal(ref_ed, out)
-    )
-  except ImportError:
-    pass
+      ed_arms["Numba (parallel)"] = _bench(
+        lambda: _nb_myers_batch(pats, txts), repeats, check=lambda out: np.testing.assert_array_equal(ref_ed, out)
+      )
+    except ImportError:
+      pass
   import pandas as pd
 
   ps, ts = (pd.Series(v, dtype="string[pyarrow]") for v in (pat_strs, txt_strs))
@@ -587,19 +597,20 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
-  try:
-    from scipy.spatial.distance import cdist
+  if not parakeet_only and scale != "suite":
+    try:
+      from scipy.spatial.distance import cdist
 
-    q_bits = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(bool)
-    l_bits = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(bool)
-    tan_arms["SciPy (cdist jaccard)"] = _bench(
-      lambda: np.argmin(cdist(q_bits, l_bits, metric="jaccard"), axis=1),
-      max(3, repeats // 3),
-      warmup=1,
-      check=lambda out: np.testing.assert_array_equal(ref_tan, out),
-    )
-  except ImportError:
-    pass
+      q_bits = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(bool)
+      l_bits = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(bool)
+      tan_arms["SciPy (cdist jaccard)"] = _bench(
+        lambda: np.argmin(cdist(q_bits, l_bits, metric="jaccard"), axis=1),
+        max(3, repeats // 3),
+        warmup=1,
+        check=lambda out: np.testing.assert_array_equal(ref_tan, out),
+      )
+    except ImportError:
+      pass
   try:
     import torch
 
@@ -1309,43 +1320,47 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     )
   except ImportError:
     pass
-  try:
-    import biotite.sequence as bseq
-    from biotite.sequence.align import KmerAlphabet
+  if not parakeet_only and scale != "suite":
+    try:
+      import biotite.sequence as bseq
+      from biotite.sequence.align import KmerAlphabet
 
-    _b_alph = bseq.NucleotideSequence.alphabet_unambiguous
-    _ka21 = KmerAlphabet(_b_alph, 21)
-    # Build sequences once outside timer
-    _fq_bseqs = [
-      bseq.NucleotideSequence(bytes(fq_bases[fq_offs[i] : fq_offs[i + 1]]).decode("ascii")) for i in range(n_fq)
-    ]
+      _b_alph = bseq.NucleotideSequence.alphabet_unambiguous
+      _ka21 = KmerAlphabet(_b_alph, 21)
+      # Build sequences once outside timer
+      _fq_bseqs = [
+        bseq.NucleotideSequence(bytes(fq_bases[fq_offs[i] : fq_offs[i + 1]]).decode("ascii")) for i in range(n_fq)
+      ]
 
-    def _biotite_kmers():
-      all_k = []
-      qmeans = np.add.reduceat(fq_quals, fq_offs[:-1], dtype=np.int64) / np.diff(fq_offs)
-      for i in range(n_fq):
-        if qmeans[i] >= 25.0:
-          s = _fq_bseqs[i]
-          f = _ka21.create_kmers(s.code)
-          r = _ka21.create_kmers(s.reverse().complement().code)[::-1]
-          all_k.append(np.minimum(f, r))
-      flat = np.concatenate(all_k)
-      return len(flat), len(np.unique(flat))
+      def _biotite_kmers():
+        all_k = []
+        qmeans = np.add.reduceat(fq_quals, fq_offs[:-1], dtype=np.int64) / np.diff(fq_offs)
+        for i in range(n_fq):
+          if qmeans[i] >= 25.0:
+            s = _fq_bseqs[i]
+            f = _ka21.create_kmers(s.code)
+            r = _ka21.create_kmers(s.reverse().complement().code)[::-1]
+            all_k.append(np.minimum(f, r))
+        flat = np.concatenate(all_k)
+        return len(flat), len(np.unique(flat))
 
-    fq_arms["Biotite (KmerAlphabet)"] = _bench(
-      _biotite_kmers,
-      3,
-      warmup=1,
-      check=lambda out: _assert_eq(out, ref_fq_box[0]),
-    )
-  except Exception as exc:
-    fq_arms["Biotite (KmerAlphabet)"] = {"error": f"{type(exc).__name__}: {exc}"}
+      fq_arms["Biotite (KmerAlphabet)"] = _bench(
+        _biotite_kmers,
+        3,
+        warmup=1,
+        check=lambda out: _assert_eq(out, ref_fq_box[0]),
+      )
+    except Exception as exc:
+      fq_arms["Biotite (KmerAlphabet)"] = {"error": f"{type(exc).__name__}: {exc}"}
   text_pairs = inputs.fastq_text(reads_fq, quals_fq)
   fq_arms["Parakeet (FASTQ text pairs to result)"] = _bench(
     lambda: inputs.fastq_pairs(text_pairs), repeats, check=lambda out: _assert_eq(out, ref_fq_box[0])
   )
-  results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fq_arms}
-  print("  finished fastq_kmers_50k", flush=True)
+  results["fastq_kmers_10k"] = {
+    "label": f"FASTQ Q25 filter + canonical 21-mers ({n_fq // 1000}k reads)",
+    "arms": fq_arms,
+  }
+  print("  finished fastq_kmers_10k", flush=True)
 
   # 10. RNA-seq transcript quantification (pseudoalignment + EM, 100k reads x 120 isoforms)
   tx_seqs, sr_reads, true_counts = make_rnaseq_dataset(
@@ -1692,20 +1707,28 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   svg_path.write_text("\n".join(lines) + "\n")
 
 
-def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> dict:
+def _bench_gpu(fn, repeats: int = 5, warmup: int = 2, *, sync, check=None) -> dict:
   """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
   out, first_s, compilation = time_first_call(fn, lambda _: sync())
   if check is not None:
     check(out)
-  for _ in range(max(0, warmup - 1)):
-    fn()
-    sync()
+  if first_s <= 2.0:
+    for _ in range(max(0, warmup - 1)):
+      fn()
+      sync()
+  eff_repeats = max(1, int(repeats))
   samples = []
-  for _ in range(repeats):
+  while len(samples) < eff_repeats:
     t1 = time.perf_counter()
     fn()
     sync()
-    samples.append((time.perf_counter() - t1) * 1e3)
+    dt = time.perf_counter() - t1
+    samples.append(dt * 1e3)
+    if len(samples) == 1:
+      if dt > 10.0:
+        eff_repeats = 1
+      elif dt > 2.0:
+        eff_repeats = min(eff_repeats, 2)
   samples.sort()
   med = float(np.median(samples))
   q25, q75 = float(np.percentile(samples, 25)), float(np.percentile(samples, 75))
@@ -1718,10 +1741,11 @@ def _bench_gpu(fn, repeats: int = 11, warmup: int = 3, *, sync, check=None) -> d
   }
 
 
-def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
+def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dict:
   """Run GPU-natural data-parallel bioinformatics workloads on NVIDIA CUDA at exact CPU-matched shapes."""
   import cupy as cp
 
+  parakeet_only = parakeet_only_mode()
   par.config.device_fallback = "error"
   par.config.device_threshold = 1
   par.config.tensor_cores = True
@@ -1729,6 +1753,8 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   results: dict[str, dict] = {}
 
   def _try_arm(arms: dict, name: str, fn, *, sync, check=None):
+    if parakeet_only and not name.startswith("Parakeet"):
+      return
     try:
       if name.startswith("Parakeet"):
         from parakeet.backends.cuda import CudaDevice
@@ -2120,7 +2146,10 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     sync=cp_sync,
     check=lambda out: _assert_eq(out, expected),
   )
-  results["fastq_kmers_50k"] = {"label": "FASTQ Q25 filter + canonical 21-mers (50k reads)", "arms": fastq}
+  results["fastq_kmers_10k"] = {
+    "label": f"FASTQ Q25 filter + canonical 21-mers ({len(reads) // 1000}k reads)",
+    "arms": fastq,
+  }
 
   idx, long_reads, ds_name = longread_dataset(fasta_path)
   args = inputs.longread_arguments(idx)
@@ -2219,8 +2248,9 @@ def assert_contact_edges(out, reference, n_atoms: int) -> None:
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+  ap.add_argument("--scale", choices=("default", "suite"), default="default")
   ap.add_argument("--fasta", default="/tmp/real_human_isoforms.fa")
-  ap.add_argument("--repeats", type=int, default=11)
+  ap.add_argument("--repeats", type=int, default=5)
   ap.add_argument("--threads", type=int, default=None)
   ap.add_argument("--json", default=None)
   ap.add_argument("--svg", default=None)
@@ -2243,9 +2273,9 @@ def main():
       pass
 
   report = (
-    run_gpu(repeats=args.repeats, fasta_path=args.fasta)
+    run_gpu(repeats=args.repeats, fasta_path=args.fasta, scale=args.scale)
     if args.device == "cuda"
-    else run_all(args.fasta, repeats=args.repeats)
+    else run_all(args.fasta, repeats=args.repeats, scale=args.scale)
   )
   print(
     f"\nMachine: {report['machine']} | device={args.device} | Python {report['python']} | Parakeet {report['parakeet']}\n"

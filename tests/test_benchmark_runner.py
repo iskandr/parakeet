@@ -338,10 +338,17 @@ def test_time_callable_reads_env_min_window(monkeypatch):
 
 def test_runner_propagates_scale_and_paired_blas_mode(tmp_path, monkeypatch):
   monkeypatch.setattr(runner, "system_provenance", lambda _: {})
-  seen: list[tuple[list[str], str | None, str | None]] = []
+  seen: list[tuple[list[str], str | None, str | None, str | None]] = []
 
   def child(cmd, *, env=None, **kwargs):
-    seen.append((cmd, (env or {}).get("PARAKEET_BLAS"), (env or {}).get("PARAKEET_BENCH_MIN_WINDOW_S")))
+    seen.append(
+      (
+        cmd,
+        (env or {}).get("PARAKEET_BLAS"),
+        (env or {}).get("PARAKEET_BENCH_MIN_WINDOW_S"),
+        (env or {}).get("PARAKEET_BENCH_ONLY_PARAKEET"),
+      )
+    )
     out = Path(cmd[cmd.index("--json") + 1])
     if "benchmarks.tree_models" in cmd:
       out.write_text(
@@ -384,13 +391,59 @@ def test_runner_propagates_scale_and_paired_blas_mode(tmp_path, monkeypatch):
   )
   assert rc == 0
   assert len(seen) == 8  # 4 suites x 2 BLAS modes
-  for cmd, blas_val, win_val in seen:
+  for cmd, blas_val, win_val, parakeet_only in seen:
     assert "--scale" in cmd and cmd[cmd.index("--scale") + 1] == "suite"
+    assert "--repeats" in cmd and cmd[cmd.index("--repeats") + 1] == "5"
     assert blas_val in ("0", "1")
     assert win_val == "0.05"
+    if blas_val == "0":
+      assert parakeet_only == "1"
+    else:
+      assert parakeet_only is None
   comp = json.loads((tmp_path / "blas_comparison_cpu.json").read_text())
   assert comp["matched_arms"] == 4
   assert set(comp["timings_s"]) == {"default", "compiled"}
+
+
+def test_time_callable_caps_slow_arms(monkeypatch):
+  from benchmarks import harness
+
+  t = [0.0]
+
+  def fake_perf_counter():
+    return t[0]
+
+  monkeypatch.setattr(harness.time, "perf_counter", fake_perf_counter)
+
+  def slow_3s():
+    t[0] += 3.0
+    return 1
+
+  res_3s = harness.time_callable(slow_3s, repeats=5, warmup=2, min_window_s=0.05)
+  assert len(res_3s["samples_ms"]) == 2  # 1 cold + 2 timed, 0 extra warmup
+
+  def slow_12s():
+    t[0] += 12.0
+    return 1
+
+  res_12s = harness.time_callable(slow_12s, repeats=5, warmup=2, min_window_s=0.05)
+  assert len(res_12s["samples_ms"]) == 1  # 1 cold + 1 timed, 0 extra warmup
+
+
+def test_default_all_skips_cuda_compilers_and_parakeet_only_gpu_array(tmp_path, monkeypatch):
+  assert "cuda_compilers" not in runner._expand_requested("all")
+  assert runner._expand_requested("cuda_compilers") == ["cuda_compilers"]
+  monkeypatch.setattr(runner, "system_provenance", lambda _: {})
+  seen_providers: list[str] = []
+
+  def child(cmd, **kwargs):
+    seen_providers.append(cmd[3])
+    Path(cmd[4]).write_text(json.dumps({"rows": [{"method": "parakeet-numpy", "task": "nn", "samples_ms": [5.0]}]}))
+
+  monkeypatch.setattr(subprocess, "run", child)
+  rc = runner.main(["--device", "cuda", "--benchmarks", "array", "--parakeet-only", "--out-dir", str(tmp_path)])
+  assert rc == 0
+  assert seen_providers == ["array"]
 
 
 def test_compare_ab_payback_and_regression():
@@ -491,10 +544,12 @@ def test_gcp_release_bench_dry_run_and_stamp():
   )
   assert "python3-dev" in script and "g++" in script
   assert "torch>=2.15" in script and "jax[cuda13]" in script and "cupy-cuda13x" in script and "cudf-cu13" in script
+  assert "PARAKEET_BENCH_ONLY_PARAKEET=1" in script
 
   shards_gpu = gcp_release_bench.partition_suites("all", 3, tier="gpu", release_extras=True)
   assert len(shards_gpu) == 3
   assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all"))
+  assert all("cuda_compilers" not in s for s in shards_gpu)
   shards_cpu = gcp_release_bench.partition_suites("all", 3, tier="cpu", release_extras=True)
   assert len(shards_cpu) == 3
   assert all("cuda_compilers" not in s for s in shards_cpu)

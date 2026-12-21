@@ -190,10 +190,10 @@ def quant_rows(rows, width, ht, post_offsets, post_tx, eff_lens, n_tx):
   )
 
 
-def fastq_dataset():
+def fastq_dataset(n_reads: int = 10_000):
   rng = np.random.default_rng(904)
   alph = np.frombuffer(b"ACGT", np.uint8)
-  n_fq = 50_000
+  n_fq = int(n_reads)
   fq_lens = rng.integers(100, 201, size=n_fq, dtype=np.int64)
   fq_offs = np.zeros(n_fq + 1, dtype=np.int64)
   fq_offs[1:] = np.cumsum(fq_lens)

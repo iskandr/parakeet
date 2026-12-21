@@ -98,6 +98,11 @@ def _detect_physical_cores() -> int | None:
   return None
 
 
+def parakeet_only_mode() -> bool:
+  """Return True when external comparators should be skipped (e.g. ``PARAKEET_BLAS=0`` pass)."""
+  return os.environ.get("PARAKEET_BENCH_ONLY_PARAKEET", "").strip().lower() in ("1", "true", "yes")
+
+
 def make_scale_config(scale: str, table: dict[str, dict[str, Any]]) -> dict[str, Any]:
   """Select a validated scale preset (typically ``default`` or ``suite``)."""
   if scale not in table:
@@ -109,7 +114,7 @@ def make_scale_config(scale: str, table: dict[str, dict[str, Any]]) -> dict[str,
 def time_callable(
   fn: Callable[[], Any],
   *,
-  repeats: int = 11,
+  repeats: int = 5,
   warmup: int = 2,
   sync: Callable[[], None] | None = None,
   check: Callable[[Any], None] | None = None,
@@ -118,17 +123,20 @@ def time_callable(
 ) -> dict[str, Any]:
   """Measure first-call (compile + run) time, verify accuracy, and record warmed replicates.
 
-  When ``min_window_s > 0``, sub-millisecond workloads automatically collect
-  additional samples (up to ``max_repeats``) until the cumulative timed window
-  reaches ``min_window_s`` so medians and IQRs remain stable.
+  Standardizes on 5 warmed calls for normal workloads. When the first call
+  exceeds 2 s, extra untimed warmups are skipped; when the first warmed call
+  exceeds 2 s (or 10 s), timed calls are capped at 2 (or 1) so slow straggler
+  baselines do not stall the suite. When ``min_window_s > 0``, sub-millisecond
+  workloads automatically collect additional samples up to ``max_repeats``.
   """
   out, first_call_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
   if check is not None:
     check(out)
-  for _ in range(max(0, warmup - 1)):
-    fn()
-    if sync is not None:
-      sync()
+  if first_call_s <= 2.0:
+    for _ in range(max(0, warmup - 1)):
+      fn()
+      if sync is not None:
+        sync()
   samples_ms: list[float] = []
   elapsed_s = 0.0
   eff_window_s = float(min_window_s)
@@ -139,8 +147,9 @@ def time_callable(
         eff_window_s = max(0.0, float(env_win))
       except ValueError:
         eff_window_s = 0.0
-  limit = max(repeats, max_repeats) if eff_window_s > 0.0 else repeats
-  while len(samples_ms) < repeats or (eff_window_s > 0.0 and elapsed_s < eff_window_s and len(samples_ms) < limit):
+  eff_repeats = max(1, int(repeats))
+  limit = max(eff_repeats, max_repeats) if eff_window_s > 0.0 else eff_repeats
+  while len(samples_ms) < eff_repeats or (eff_window_s > 0.0 and elapsed_s < eff_window_s and len(samples_ms) < limit):
     t1 = time.perf_counter()
     fn()
     if sync is not None:
@@ -148,6 +157,13 @@ def time_callable(
     dt = time.perf_counter() - t1
     elapsed_s += dt
     samples_ms.append(round(dt * 1e3, 4))
+    if len(samples_ms) == 1:
+      if dt > 10.0:
+        eff_repeats = 1
+        eff_window_s = 0.0
+      elif dt > 2.0:
+        eff_repeats = min(eff_repeats, 2)
+        eff_window_s = 0.0
   med, iqr = median_iqr(samples_ms)
   return {
     "first_call_s": round(first_call_s, 4),
