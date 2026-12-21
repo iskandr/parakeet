@@ -94,7 +94,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
   sync = xp.cuda.get_current_stream().synchronize if cuda else None
   raw_x, raw_w = par.to_device((x, weights_np), backend="cuda") if cuda else (x, weights_np)
 
-  def pk_raw():
+  def raw_tendency():
     if not cuda:
       return tendency_raw(raw_x, raw_w)
     dev = CudaDevice.get()
@@ -110,7 +110,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
     arms = {
       "Parakeet (native xarray)": time_callable(pk, check=check, sync=sync, repeats=repeats),
       "Parakeet (resident arrays)": time_callable(
-        pk_raw, check=lambda v: check_arr(par.to_host(v)), sync=sync, repeats=repeats
+        raw_tendency, check=lambda v: check_arr(par.to_host(v)), sync=sync, repeats=repeats
       ),
       "xarray with CuPy" if cuda else "xarray with NumPy": time_callable(
         lambda: tendency(field, weights), check=check, sync=sync, repeats=repeats
