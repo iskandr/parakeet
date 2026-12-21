@@ -395,8 +395,7 @@ def build_remote_script(
     "$PY" -c '
 import json, pathlib, sys, time, numpy as np, parakeet as par
 from benchmarks import gpu_showcase, run as bench_run
-def mm(x, y):
-  return x @ y
+from benchmarks.suite import matmult
 micro = bench_run.main(["--repeat", "5{guide_baselines}"])
 show = gpu_showcase.main(["--repeat", "2{guide_baselines}"])
 rng = np.random.default_rng(0)
@@ -412,7 +411,7 @@ tiling = {{"NumPy BLAS": best(lambda: a @ b)}}
 for tiled, label in ((False, "untiled"), (True, "tiled")):
   for bk in ("c", "multicore"):
     with par.options(tiling=tiled, blas=False):
-      jf = par.jit(mm, backend=bk)
+      jf = par.jit(matmult, backend=bk)
       tiling[f"{{label}} {{bk}}"] = best(lambda f=jf: f(a, b))
 pathlib.Path(sys.argv[1]).write_text(json.dumps({{"microbenchmarks": micro, "tiling": tiling, "showcase": show}}, indent=2))
 ' {mode_dir}/guide_cpu.json
@@ -470,7 +469,7 @@ gpu_name = None
 if "{tier}" == "gpu":
   hw = (work / "hardware.txt").read_text().strip().splitlines()
   gpu_name = hw[0].split(",")[0].strip() if hw else "NVIDIA A100"
-for mode_name in {[m for m, _ in modes]!r}:
+for mode_name in {json.dumps([m for m, _ in modes])}:
   mdir = work / f"out_{{mode_name}}"
   bpath = mdir / "suite_{device}.json"
   if not bpath.exists():

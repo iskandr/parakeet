@@ -375,6 +375,15 @@ def _showcase_baselines(name: str, args, want, repeat: int, gpu: str | None) -> 
     if name == "Julia set":
       diff = np.abs(np.asarray(got_arr, dtype=np.int64) - np.asarray(want, dtype=np.int64))
       assert int(diff.max()) <= 1 and int(np.count_nonzero(diff)) <= max(4, diff.size // 10_000)
+    elif name == "k-means assignment":
+      got_i = np.asarray(got_arr, dtype=np.int64)
+      want_i = np.asarray(want, dtype=np.int64)
+      mismatch = np.flatnonzero(got_i != want_i)
+      if len(mismatch):
+        x_pts, c_pts = args[0][mismatch].astype(np.float64), args[1].astype(np.float64)
+        d_got = np.sum((x_pts - c_pts[got_i[mismatch]]) ** 2, axis=1)
+        d_want = np.sum((x_pts - c_pts[want_i[mismatch]]) ** 2, axis=1)
+        np.testing.assert_allclose(d_got, d_want, rtol=1e-4, atol=1e-4)
     else:
       np.testing.assert_allclose(got_arr, want, rtol=5e-3, atol=5e-3)
 
