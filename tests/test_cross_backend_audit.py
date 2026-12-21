@@ -90,3 +90,63 @@ def test_cross_backend_audit_surfaces_cpu_vs_gpu_gaps_and_errors():
   md = render_failure_summary([gpu, cpu])
   assert "BackendUnavailable" in md
   assert "Parakeet (traceback)" in md
+
+
+def test_cross_backend_audit_ignores_single_tier_stages_and_diagnostic_arms():
+  gpu = {
+    "mode": "gpu",
+    "stages": {
+      "nanogpt": {
+        "configs": {
+          "small": {
+            "parakeet_batched_fp32": {"samples_ms": [2.0], "median_ms": 2.0},
+            "parakeet_batched_tf32": {"samples_ms": [1.8], "median_ms": 1.8},
+          }
+        }
+      },
+      "bio": {
+        "workloads": {
+          "bam_pileup_2m": {
+            "arms": {"Parakeet (scatter_add)": {"samples_ms": [0.5], "median_ms": 0.5}},
+          }
+        }
+      },
+    },
+  }
+  cpu = {
+    "mode": "cpu",
+    "stages": {
+      "nanogpt": {
+        "configs": {
+          "small": {
+            "parakeet_batched_fp32": {"samples_ms": [20.0], "median_ms": 20.0},
+          }
+        }
+      },
+      "bio": {
+        "workloads": {
+          "bam_pileup_2m": {
+            "arms": {
+              "Parakeet (scatter_add)": {"samples_ms": [3.0], "median_ms": 3.0},
+              "Parakeet (naive loop, 1T)": {"samples_ms": [50.0], "median_ms": 50.0},
+              "Parakeet (cell list, multicore)": {"samples_ms": [4.0], "median_ms": 4.0},
+            },
+          }
+        }
+      },
+      "shape_reuse": {
+        "rows": [{"task": "nn", "method": "parakeet-numpy", "samples_ms": [1.0], "median_ms": 1.0}],
+      },
+    },
+  }
+
+  audit = cross_backend_audit({"A100": gpu, "32-core CPU": cpu})
+  assert audit["arm_failures"] == []
+  assert audit["cross_backend_gaps"] == []
+
+  # A real workload missing all Parakeet arms on GPU MUST still be surfaced even for 1T arms.
+  cpu["stages"]["bio"]["workloads"]["only_cpu"] = {
+    "arms": {"Parakeet (naive loop, 1T)": {"samples_ms": [10.0], "median_ms": 10.0}},
+  }
+  audit2 = cross_backend_audit({"A100": gpu, "32-core CPU": cpu})
+  assert any(g["workload"] == "only_cpu" and g["failed_or_missing_on"] == "A100" for g in audit2["cross_backend_gaps"])

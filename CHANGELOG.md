@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.55.1
+
+- Pre-staged GPU-resident `parakeet.pandas` and raw-array inputs via `par.to_device(..., backend="cuda")` across `benchmarks/pandas_suite.py` and `benchmarks/labeled_arrays.py` (alongside native pandas/xarray host-input arms), switched JAX `k-means assignment` in `benchmarks/gpu_showcase.py` to `jax.lax.Precision.HIGHEST`, and filtered single-tier diagnostic arms out of `cross_backend_audit` ([#645](https://github.com/iskandr/parakeet/issues/645)).
+
 ## 1.55.0
 
 - Added symmetric CPU and GPU PyTorch (`eager` and `torch.compile`) and JAX (`jit`) comparators—sharing the same device-agnostic source across backends—along with Numba CPU, CuPy RawKernel GPU, CatBoost CPU/CUDA, and modern tabular (Polars, DuckDB, PyArrow, cuDF) baselines across all benchmark suites ([#634](https://github.com/iskandr/parakeet/pull/634), [#635](https://github.com/iskandr/parakeet/pull/635), [#636](https://github.com/iskandr/parakeet/pull/636), [#637](https://github.com/iskandr/parakeet/pull/637), [#638](https://github.com/iskandr/parakeet/pull/638), [#639](https://github.com/iskandr/parakeet/pull/639), [#641](https://github.com/iskandr/parakeet/pull/641)).

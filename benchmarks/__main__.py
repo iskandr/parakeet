@@ -79,6 +79,16 @@ def _row_failures(value, path=()):
       yield from _row_failures(child, (*path, key))
 
 
+def _is_tier_specific_arm(arm_label: str, missing_tier: str) -> bool:
+  """Return True when ``arm_label`` is an intentionally single-tier diagnostic variant."""
+  low = arm_label.lower()
+  if missing_tier == "gpu":
+    return any(tok in low for tok in (", 1t)", "(1t)", ", 32t)", ", multicore)", "(cpu)"))
+  if missing_tier == "cpu":
+    return any(tok in low for tok in ("_tf32", "(nvrtc)", "(ptx)", "(cuda)"))
+  return False
+
+
 def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
   """Compare benchmark bundles across devices (e.g. ``{"A100": ..., "32-core CPU": ...}``).
 
@@ -86,13 +96,18 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
     - ``arm_failures``: every non-OOM arm error on any backend (always including
       every Parakeet ``BackendUnavailable`` / error).
     - ``cross_backend_gaps``: every Parakeet workload/arm that succeeded on at
-      least one backend while failing, raising ``BackendUnavailable``, or not
-      running on another backend.
+      least one backend while failing, raising ``BackendUnavailable``, or
+      missing on another backend that runs that stage (excluding explicitly
+      single-tier diagnostic arms such as CPU ``1T`` / ``multicore`` or GPU
+      ``tf32`` / ``NVRTC`` / ``PTX`` variants).
   """
   devices = list(bundles_by_device)
+  device_tiers = {d: _bundle_device_tier(d, b) for d, b in bundles_by_device.items()}
   arm_failures = []
   # Map (stage, workload_key, arm_label) -> {device: status_dict}
   parakeet_matrix: dict[tuple[str, str, str], dict[str, dict]] = {}
+  # Track whether a workload has at least one passing Parakeet arm on each device
+  workload_passed: dict[tuple[str, str], set[str]] = {}
 
   for device, bundle in bundles_by_device.items():
     stages = bundle.get("stages", {})
@@ -108,8 +123,11 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           method = str(row.get("method", ""))
           if not method.lower().startswith("parakeet"):
             continue
-          key = (stage_name, str(row.get("task", "")), method)
+          wkey = str(row.get("task", ""))
+          key = (stage_name, wkey, method)
           parakeet_matrix.setdefault(key, {})[device] = row
+          if row.get("samples_ms") and not row.get("error"):
+            workload_passed.setdefault((stage_name, wkey), set()).add(device)
       elif "workloads" in stage_data:
         for raw_wkey, w in stage_data["workloads"].items():
           if not isinstance(w, dict):
@@ -120,6 +138,8 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
               continue
             key = (stage_name, wkey, str(arm_label))
             parakeet_matrix.setdefault(key, {})[device] = row
+            if row.get("samples_ms") and not row.get("error"):
+              workload_passed.setdefault((stage_name, wkey), set()).add(device)
       elif "configs" in stage_data:
         for cname, arms in stage_data["configs"].items():
           if not isinstance(arms, dict):
@@ -127,8 +147,11 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           for arm_label, row in arms.items():
             if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
               continue
-            key = (stage_name, str(cname), str(arm_label))
+            wkey = str(cname)
+            key = (stage_name, wkey, str(arm_label))
             parakeet_matrix.setdefault(key, {})[device] = row
+            if row.get("samples_ms") and not row.get("error"):
+              workload_passed.setdefault((stage_name, wkey), set()).add(device)
 
   cross_backend_gaps = []
   if len(devices) > 1:
@@ -143,6 +166,10 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           continue
         row = dev_rows.get(d)
         if row is None:
+          if stage_name not in bundles_by_device[d].get("stages", {}):
+            continue
+          if d in workload_passed.get((stage_name, wkey), set()) and _is_tier_specific_arm(arm_label, device_tiers[d]):
+            continue
           reason = "not run / missing on this backend"
         elif row.get("error"):
           reason = str(row["error"]).splitlines()[0]

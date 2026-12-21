@@ -237,7 +237,8 @@ def _build_jax_showcase_fn(jax, jnp, name: str):
 
     @jax.jit
     def _jx_km_chunk(x_part, c_t, c2):
-      return jnp.argmin(c2[None, :] - jnp.float32(2.0) * (x_part @ c_t.T), axis=1).astype(jnp.int32)
+      dots = jnp.matmul(x_part, c_t.T, precision=jax.lax.Precision.HIGHEST)
+      return jnp.argmin(c2[None, :] - jnp.float32(2.0) * dots, axis=1).astype(jnp.int32)
 
     def _jx_km(x_t, c_t):
       c2 = jnp.sum(c_t * c_t, axis=1)
