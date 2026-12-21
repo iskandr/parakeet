@@ -29,18 +29,20 @@ from tools.gcp_benchmark_cost import estimate as estimate_gcp_cost
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Dated on-demand Compute Engine us-central1 list rates (2026-12) for cost estimates.
-# Override with --vm-usd-hour-* / --disk-usd-gib-hour when using another zone or Spot pricing.
+# Dated Compute Engine us-east1 list rates (2026-12) for cost estimates.
+# Override with --vm-usd-hour-* / --disk-usd-gib-hour when using another zone or pricing tier.
 DEFAULT_RATES: dict[str, dict[str, float]] = {
   "cpu": {
-    "vm_usd_hour_standard": 3.10784,  # n2-standard-64 (64 vCPU, 256 GiB) us-central1
-    "vm_usd_hour_spot": 0.62157,
+    "vm_usd_hour_standard": 3.10784,  # n2-standard-64 (64 vCPU, 256 GiB) us-east1
+    "vm_usd_hour_spot": 1.86420,
+    "vm_usd_hour_flex-start": 1.86470,
     "disk_gib": 100.0,
     "disk_usd_gib_hour": 0.10 / 730.0,  # pd-balanced ~$0.10/GiB-month
   },
   "gpu": {
-    "vm_usd_hour_standard": 3.67340,  # a2-highgpu-1g (1x A100 40GB, 12 vCPU, 85 GiB) us-central1
+    "vm_usd_hour_standard": 3.67340,  # a2-highgpu-1g (1x A100 40GB, 12 vCPU, 85 GiB) us-east1
     "vm_usd_hour_spot": 1.10202,
+    "vm_usd_hour_flex-start": 2.40000,
     "disk_gib": 200.0,
     "disk_usd_gib_hour": 0.10 / 730.0,
   },
@@ -134,7 +136,7 @@ def build_create_command(
   disk_gib: int,
   max_run_duration: str,
   project: str | None = None,
-  image_family_gpu: str = "pytorch-2-7-cu128-ubuntu-2204-nvidia-570",
+  image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> list[str]:
   """Build the ``gcloud compute instances create`` command for a CPU or A100 worker."""
@@ -161,6 +163,8 @@ def build_create_command(
     cmd.extend(["--project", project])
   if provisioning == "spot":
     cmd.extend(["--provisioning-model", "SPOT"])
+  elif provisioning == "flex-start":
+    cmd.extend(["--provisioning-model", "FLEX_START", "--reservation-affinity", "none"])
   if tier == "cpu":
     cmd.extend(
       [
@@ -435,7 +439,7 @@ def run_tier(
   disk_usd_gib_hour: float | None,
   dry_run: bool,
   keep_vm: bool,
-  image_family_gpu: str = "pytorch-2-7-cu128-ubuntu-2204-nvidia-570",
+  image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> dict[str, Any]:
   """Create one GCP worker, run benchmarks, download bundles, delete VM, and return cost summary."""
@@ -612,13 +616,13 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--min-window-s", type=float, default=0.05)
   ap.add_argument("--threads", type=int, default=32)
   ap.add_argument("--project", default=os.environ.get("CLOUDSDK_CORE_PROJECT"))
-  ap.add_argument("--zone-cpu", default="us-central1-a")
-  ap.add_argument("--zone-gpu", default="us-central1-a")
+  ap.add_argument("--zone-cpu", default="us-east1-b")
+  ap.add_argument("--zone-gpu", default="us-east1-b")
   ap.add_argument("--machine-cpu", default="n2-standard-64")
   ap.add_argument("--machine-gpu", default="a2-highgpu-1g")
-  ap.add_argument("--image-family-gpu", default="pytorch-2-7-cu128-ubuntu-2204-nvidia-570")
+  ap.add_argument("--image-family-gpu", default="common-cu129-ubuntu-2404-nvidia-580")
   ap.add_argument("--image-project-gpu", default="deeplearning-platform-release")
-  ap.add_argument("--provisioning", choices=("standard", "spot"), default="standard")
+  ap.add_argument("--provisioning", choices=("standard", "spot", "flex-start"), default="standard")
   ap.add_argument("--max-run-duration", default="4h")
   ap.add_argument("--vm-usd-hour-cpu", type=float, default=None)
   ap.add_argument("--vm-usd-hour-gpu", type=float, default=None)
