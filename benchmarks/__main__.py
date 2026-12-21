@@ -16,6 +16,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from benchmarks.harness import system_provenance, write_json
@@ -256,7 +257,7 @@ def comparator_coverage_audit(bundles_by_device: dict[str, dict]) -> dict:
   return {"summary": summary, "missing_comparators": missing_comparators}
 
 
-def _print_audit(paths: list[Path]) -> int:
+def _print_audit(paths: list[Path], *, strict: bool = False) -> int:
   bundles: dict[str, dict] = {}
   for p in paths:
     data = json.loads(p.read_text(encoding="utf-8"))
@@ -281,6 +282,8 @@ def _print_audit(paths: list[Path]) -> int:
       f"  [{item['device']}] {item['stage']}.{item['workload']}: "
       f"missing={item['missing_families']} (present={item['present_families']})"
     )
+  if strict and (parity["arm_failures"] or parity["cross_backend_gaps"] or comp["missing_comparators"]):
+    return 1
   return 0
 
 
@@ -333,6 +336,11 @@ def main(argv: list[str] | None = None) -> int:
     help="Audit one or more benchmark JSON bundles for parity and comparator coverage and exit",
   )
   ap.add_argument(
+    "--audit-strict",
+    action="store_true",
+    help="With --audit-bundles, exit nonzero on any arm failure, parity gap, or missing comparator",
+  )
+  ap.add_argument(
     "--benchmarks",
     default=os.environ.get("PARAKEET_BENCHMARKS", "array,diverse,nanogpt"),
     help="Comma-separated suites or workload IDs, or 'all' (default: array,diverse,nanogpt)",
@@ -340,6 +348,18 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
   ap.add_argument("--scale", choices=("default", "suite"), default="suite")
   ap.add_argument("--repeats", type=int, default=None, help="Override timed replicate count")
+  ap.add_argument(
+    "--min-window-s",
+    type=float,
+    default=0.0,
+    help="Optional minimum cumulative timed window (seconds) per arm for adaptive sub-ms sampling",
+  )
+  ap.add_argument(
+    "--blas-mode",
+    choices=("default", "compiled", "both"),
+    default="default",
+    help="Run with default BLAS settings, pure compiled (PARAKEET_BLAS=0), or both sequentially on this host",
+  )
   ap.add_argument("--threads", type=int, default=int(os.environ.get("PARAKEET_CPU_THREADS", str(os.cpu_count() or 8))))
   ap.add_argument(
     "--training-baseline",
@@ -357,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
   if args.audit_bundles:
-    return _print_audit(args.audit_bundles)
+    return _print_audit(args.audit_bundles, strict=args.audit_strict)
 
   selected = _expand_requested(args.benchmarks)
   if args.training_baseline:
@@ -371,16 +391,44 @@ def main(argv: list[str] | None = None) -> int:
       ap.error(f"invalid training baseline: {exc}")
   out = Path(args.out_dir).resolve()
   out.mkdir(parents=True, exist_ok=True)
+  if args.blas_mode == "both":
+    from benchmarks.compare_ab import compare_bundles
+
+    timings: dict[str, float] = {}
+    bundles: dict[str, dict] = {}
+    rc = 0
+    for mode_name, blas_val in (("default", "1"), ("compiled", "0")):
+      sub_out = out / mode_name
+      sub_out.mkdir(parents=True, exist_ok=True)
+      t0 = time.perf_counter()
+      with tempfile.TemporaryDirectory(dir=sub_out, prefix=".bench-") as tmp:
+        sub_rc = _run_suites(args, selected, Path(tmp), sub_out, blas_override=blas_val)
+      timings[mode_name] = round(time.perf_counter() - t0, 3)
+      rc = rc or sub_rc
+      bpath = sub_out / f"suite_{args.device}.json"
+      if bpath.is_file():
+        bundles[mode_name] = json.loads(bpath.read_text(encoding="utf-8"))
+    if "default" in bundles and "compiled" in bundles:
+      comp = compare_bundles(bundles["default"], bundles["compiled"], parakeet_only=True)
+      comp["timings_s"] = timings
+      write_json(out / f"blas_comparison_{args.device}.json", comp)
+    return rc
+
+  blas_override = "0" if args.blas_mode == "compiled" else None
   with tempfile.TemporaryDirectory(dir=out, prefix=".bench-") as tmp:
-    return _run_suites(args, selected, Path(tmp), out)
+    return _run_suites(args, selected, Path(tmp), out, blas_override=blas_override)
 
 
-def _run_suites(args, selected, out: Path, destination: Path) -> int:
+def _run_suites(args, selected, out: Path, destination: Path, *, blas_override: str | None = None) -> int:
   py = sys.executable
   is_gpu = args.device == "cuda"
-  rep = args.repeats if args.repeats is not None else (11 if is_gpu else 3)
+  rep = args.repeats if args.repeats is not None else (11 if is_gpu else 7)
 
   base_env = dict(os.environ, PYTHONPATH=str(REPO_ROOT))
+  if blas_override is not None:
+    base_env["PARAKEET_BLAS"] = blas_override
+  if getattr(args, "min_window_s", 0.0) > 0.0:
+    base_env["PARAKEET_BENCH_MIN_WINDOW_S"] = str(args.min_window_s)
   if is_gpu:
     base_env["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     base_env["OPENBLAS_NUM_THREADS"] = "1"
@@ -495,7 +543,7 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
       "--scale",
       args.scale,
       "--repeats",
-      str(args.repeats if args.repeats is not None else (7 if is_gpu else 3)),
+      str(args.repeats if args.repeats is not None else (7 if is_gpu else 5)),
       "--json",
       str(div_out),
     ]
@@ -581,6 +629,8 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
         "benchmarks.scientific_suite",
         "--device",
         args.device,
+        "--scale",
+        args.scale,
         "--threads",
         str(args.threads),
         "--repeats",
@@ -628,10 +678,12 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
         "benchmarks.tree_models",
         "--device",
         args.device,
+        "--scale",
+        args.scale,
         "--threads",
         str(args.threads),
         "--repeats",
-        "9",
+        str(args.repeats if args.repeats is not None else 9),
         "--json",
         str(tr_out),
       ],
@@ -652,10 +704,12 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
         "benchmarks.pandas_suite",
         "--device",
         args.device,
+        "--scale",
+        args.scale,
         "--threads",
         str(args.threads),
         "--repeats",
-        "11",
+        str(args.repeats if args.repeats is not None else 11),
         "--json",
         str(pd_out),
       ],
@@ -712,6 +766,8 @@ def _run_suites(args, selected, out: Path, destination: Path) -> int:
         f"benchmarks.{suite}",
         "--device",
         args.device,
+        "--scale",
+        args.scale,
         "--threads",
         str(args.threads),
         "--repeats",

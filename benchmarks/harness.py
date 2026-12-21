@@ -131,8 +131,16 @@ def time_callable(
       sync()
   samples_ms: list[float] = []
   elapsed_s = 0.0
-  limit = max(repeats, max_repeats) if min_window_s > 0.0 else repeats
-  while len(samples_ms) < repeats or (min_window_s > 0.0 and elapsed_s < min_window_s and len(samples_ms) < limit):
+  eff_window_s = float(min_window_s)
+  if eff_window_s <= 0.0:
+    env_win = os.environ.get("PARAKEET_BENCH_MIN_WINDOW_S", "").strip()
+    if env_win:
+      try:
+        eff_window_s = max(0.0, float(env_win))
+      except ValueError:
+        eff_window_s = 0.0
+  limit = max(repeats, max_repeats) if eff_window_s > 0.0 else repeats
+  while len(samples_ms) < repeats or (eff_window_s > 0.0 and elapsed_s < eff_window_s and len(samples_ms) < limit):
     t1 = time.perf_counter()
     fn()
     if sync is not None:
