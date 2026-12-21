@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.0</title>
+        <title>Changelog - Parakeet v1.55.1</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.0" class="md-header__button md-logo" aria-label="Parakeet v1.55.0" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.1" class="md-header__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.0
+            Parakeet v1.55.1
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.0" class="md-nav__button md-logo" aria-label="Parakeet v1.55.0" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.1" class="md-nav__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.0
+    Parakeet v1.55.1
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1551" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1550" class="md-nav__link">
@@ -3854,6 +3865,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1551" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.1
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1550" class="md-nav__link">
@@ -6078,6 +6100,10 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1551">1.55.1<a class="headerlink" href="#1551" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Pre-staged GPU-resident <code>parakeet.pandas</code> and raw-array inputs via <code>par.to_device(..., backend="cuda")</code> across <code>benchmarks/pandas_suite.py</code> and <code>benchmarks/labeled_arrays.py</code> (alongside native pandas/xarray host-input arms), switched JAX <code>k-means assignment</code> in <code>benchmarks/gpu_showcase.py</code> to <code>jax.lax.Precision.HIGHEST</code>, and filtered single-tier diagnostic arms out of <code>cross_backend_audit</code> (<a href="https://github.com/iskandr/parakeet/issues/645">#645</a>).</li>
+</ul>
 <h2 id="1550">1.55.0<a class="headerlink" href="#1550" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added symmetric CPU and GPU PyTorch (<code>eager</code> and <code>torch.compile</code>) and JAX (<code>jit</code>) comparators—sharing the same device-agnostic source across backends—along with Numba CPU, CuPy RawKernel GPU, CatBoost CPU/CUDA, and modern tabular (Polars, DuckDB, PyArrow, cuDF) baselines across all benchmark suites (<a href="https://github.com/iskandr/parakeet/pull/634">#634</a>, <a href="https://github.com/iskandr/parakeet/pull/635">#635</a>, <a href="https://github.com/iskandr/parakeet/pull/636">#636</a>, <a href="https://github.com/iskandr/parakeet/pull/637">#637</a>, <a href="https://github.com/iskandr/parakeet/pull/638">#638</a>, <a href="https://github.com/iskandr/parakeet/pull/639">#639</a>, <a href="https://github.com/iskandr/parakeet/pull/641">#641</a>).</li>
