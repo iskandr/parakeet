@@ -411,11 +411,14 @@ def render_guide(bundles, *, check=False):
   micro_rows = cpu["microbenchmarks"]
   micro_has_nb = any(r.get("numba") is not None for r in micro_rows)
   micro_has_tc = any(r.get("torch") is not None for r in micro_rows)
+  micro_has_jx = any(r.get("jax") is not None for r in micro_rows)
   micro_cols = ["Workload", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"]
   if micro_has_nb:
     micro_cols.append("Numba (ms)")
   if micro_has_tc:
     micro_cols.append("PyTorch (ms)")
+  if micro_has_jx:
+    micro_cols.append("JAX (ms)")
   table(
     "CPU microbenchmarks",
     micro_cols,
@@ -427,6 +430,7 @@ def render_guide(bundles, *, check=False):
         r["multicore"],
         *([r.get("numba")] if micro_has_nb else []),
         *([r.get("torch")] if micro_has_tc else []),
+        *([r.get("jax")] if micro_has_jx else []),
       )
       for r in micro_rows
     ],
@@ -434,15 +438,21 @@ def render_guide(bundles, *, check=False):
   gpu_rows = {r["kernel"]: r for r in gpu["showcase"]}
   show_has_nb = any(r.get("numba") is not None for r in cpu["showcase"])
   show_has_tc_cpu = any(r.get("torch") is not None for r in cpu["showcase"])
+  show_has_jx_cpu = any(r.get("jax") is not None for r in cpu["showcase"])
   show_has_tc_gpu = any(r.get("torch") is not None for r in gpu["showcase"])
+  show_has_jx_gpu = any(r.get("jax") is not None for r in gpu["showcase"])
   show_cols = ["Kernel and size", "NumPy (ms)", "1 core (ms)", "32 cores (ms)"]
   if show_has_nb:
     show_cols.append("Numba 32c (ms)")
   if show_has_tc_cpu:
     show_cols.append("PyTorch 32c (ms)")
+  if show_has_jx_cpu:
+    show_cols.append("JAX 32c (ms)")
   show_cols.append("A100 (ms)")
   if show_has_tc_gpu:
     show_cols.append("PyTorch A100 (ms)")
+  if show_has_jx_gpu:
+    show_cols.append("JAX A100 (ms)")
   table(
     "GPU showcase",
     show_cols,
@@ -454,8 +464,10 @@ def render_guide(bundles, *, check=False):
         r.get("multicore"),
         *([r.get("numba")] if show_has_nb else []),
         *([r.get("torch")] if show_has_tc_cpu else []),
+        *([r.get("jax")] if show_has_jx_cpu else []),
         gpu_rows[r["kernel"]].get("cuda"),
         *([gpu_rows[r["kernel"]].get("torch")] if show_has_tc_gpu else []),
+        *([gpu_rows[r["kernel"]].get("jax")] if show_has_jx_gpu else []),
       )
       for r in cpu["showcase"]
     ],

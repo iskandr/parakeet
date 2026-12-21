@@ -36,9 +36,29 @@ def test_array_diverse_graph_baseline_coverage():
   nb_src = inspect.getsource(release_comparison._numba_cpu_adapter)
   for task in ('"nn"', '"rbf"', '"split"', '"causal"', '"cce"'):
     assert task in nb_src, f"_numba_cpu_adapter missing {task}"
-  cpu_src = inspect.getsource(release_comparison.cpu_adapters)
+  adapters_src = inspect.getsource(release_comparison.adapters)
+  torch_src = inspect.getsource(release_comparison._torch_comparisons)
+  assert adapters_src.count("_torch_comparisons(") >= 2 and adapters_src.count("_jax_comparisons(") >= 2
   for token in ("torch-blocked-gemm", "torch-compile-blocked", "torch-compile"):
-    assert token in cpu_src, f"cpu_adapters missing {token}"
+    assert token in torch_src, f"_torch_comparisons missing {token}"
+
+  for shared_name in (
+    "torch_pagerank_run",
+    "jax_pagerank_fn",
+    "torch_bilateral_run",
+    "jax_bilateral_fn",
+    "torch_sinkhorn_step",
+    "jax_sinkhorn_fn",
+    "torch_lorenz_step",
+    "jax_lorenz_fn",
+    "torch_logreg_step_run",
+    "jax_logreg_fn",
+    "torch_dtw_step",
+    "jax_dtw_diagonals",
+    "torch_viterbi_step",
+    "jax_viterbi",
+  ):
+    assert callable(getattr(diverse_suite, shared_name)), f"diverse_suite missing shared {shared_name}"
 
   for fn in (
     diverse_suite.bench_bilateral,
@@ -60,6 +80,9 @@ def test_array_diverse_graph_baseline_coverage():
     "PyTorch (CUDA anti-diagonals)",
     "PyTorch (CUDA batched vectorized)",
     "PyTorch (CUDA torch.compile)",
+    "torch_pagerank_run",
+    "torch_dtw_step",
+    "torch_viterbi_step",
   ):
     assert token in gs_src, f"graph_sequence_gpu missing {token}"
 
@@ -80,6 +103,20 @@ def test_bio_trees_isovar_baseline_coverage():
 
   cpu_bio = inspect.getsource(bio_head_to_head.run_all)
   gpu_bio = inspect.getsource(bio_head_to_head.run_gpu)
+  for shared_bio in (
+    "_bio_torch_tanimoto",
+    "_bio_jax_tanimoto",
+    "_bio_torch_kabsch",
+    "_bio_jax_kabsch",
+    "_bio_torch_pileup",
+    "_bio_jax_pileup",
+    "_bio_torch_ramachandran",
+    "_bio_jax_ramachandran",
+    "_bio_torch_contact_map",
+    "_bio_jax_contact_mask",
+  ):
+    assert callable(getattr(bio_head_to_head, shared_bio)), f"bio_head_to_head missing {shared_bio}"
+    assert shared_bio in cpu_bio and shared_bio in gpu_bio, f"{shared_bio} not shared by CPU & GPU bio runners"
   for token in (
     "JAX (jit float32)",
     "JAX (jit batched SVD)",
@@ -92,6 +129,11 @@ def test_bio_trees_isovar_baseline_coverage():
   ):
     assert token in cpu_bio, f"bio run_all missing {token}"
     assert token in gpu_bio, f"bio run_gpu missing {token}"
+
+  from benchmarks import gpu_showcase, run as bench_run
+
+  assert callable(bench_run._torch_micro_fn) and callable(bench_run._jax_micro_fn)
+  assert callable(gpu_showcase._torch_showcase_run) and callable(gpu_showcase._build_jax_showcase_fn)
   assert "Numba (parallel)" in cpu_bio and "_nb_kabsch" in cpu_bio
   for token in (
     "CuPy RawKernel (Myers 64-bit)",

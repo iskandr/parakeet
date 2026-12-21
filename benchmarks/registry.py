@@ -722,6 +722,12 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
         required_cpu=("pandas", "polars"),
         not_applicable_reasons=(("cpu", "duckdb", "SQL lacks a native exponential moving average window function"),),
       ),
+      WorkloadComparatorRule(
+        workload_prefixes=("merge_asof",),
+        required_gpu=(),
+        required_cpu=("pandas", "polars", "duckdb"),
+        not_applicable_reasons=(("gpu", "cudf", "cuDF does not implement merge_asof"),),
+      ),
     ),
     parakeet_sources=(SourceRef("parakeet.pandas compiler adapter", "parakeet/pandas.py", None),),
     comparator_sources=(

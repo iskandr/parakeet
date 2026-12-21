@@ -120,6 +120,105 @@ def _assert_eq(a, b) -> None:
   assert a == b, f"mismatch: {a!r} != {b!r}"
 
 
+# Shared device-agnostic PyTorch and JAX kernels used identically on CPU and GPU.
+def _bio_torch_tanimoto(qb, lb):
+  inter = qb @ lb.T
+  qa = qb.sum(dim=1, keepdim=True)
+  la = lb.sum(dim=1).unsqueeze(0)
+  return (inter / (qa + la - inter).clamp(min=1.0)).argmax(dim=1)
+
+
+def _bio_jax_tanimoto(jnp_mod, qb, lb):
+  inter = qb @ lb.T
+  qa = jnp_mod.sum(qb, axis=1, keepdims=True)
+  la = jnp_mod.sum(lb, axis=1)[None, :]
+  return jnp_mod.argmax(inter / jnp_mod.maximum(qa + la - inter, 1.0), axis=1)
+
+
+def _bio_torch_kabsch(torch_mod, p_batch, q_ref):
+  pc = p_batch - p_batch.mean(dim=1, keepdim=True)
+  qc = q_ref - q_ref.mean(dim=0, keepdim=True)
+  h = torch_mod.einsum("bni,nj->bij", pc, qc)
+  u, _, vh = torch_mod.linalg.svd(h)
+  det = torch_mod.linalg.det(vh.transpose(1, 2) @ u.transpose(1, 2))
+  sign = torch_mod.where(det < 0, -1.0, 1.0)
+  vh_adj = vh.clone()
+  vh_adj[:, 2, :] = vh_adj[:, 2, :] * sign.unsqueeze(1)
+  r = vh_adj.transpose(1, 2) @ u.transpose(1, 2)
+  diff = pc @ r.transpose(1, 2) - qc.unsqueeze(0)
+  return torch_mod.sqrt((diff * diff).sum(dim=2).mean(dim=1))
+
+
+def _bio_jax_kabsch(jnp_mod, p_batch, q_ref):
+  pc = p_batch - jnp_mod.mean(p_batch, axis=1, keepdims=True)
+  qc = q_ref - jnp_mod.mean(q_ref, axis=0, keepdims=True)
+  h = jnp_mod.einsum("bni,nj->bij", pc, qc)
+  u, _, vh = jnp_mod.linalg.svd(h, full_matrices=False)
+  det = jnp_mod.linalg.det(jnp_mod.matmul(jnp_mod.swapaxes(vh, 1, 2), jnp_mod.swapaxes(u, 1, 2)))
+  sign = jnp_mod.where(det < 0, -1.0, 1.0)
+  vh_adj = vh.at[:, 2, :].multiply(sign[:, None])
+  r = jnp_mod.matmul(jnp_mod.swapaxes(vh_adj, 1, 2), jnp_mod.swapaxes(u, 1, 2))
+  diff = jnp_mod.matmul(pc, jnp_mod.swapaxes(r, 1, 2)) - qc[None, :, :]
+  return jnp_mod.sqrt(jnp_mod.mean(jnp_mod.sum(diff * diff, axis=2), axis=1))
+
+
+def _bio_torch_pileup(torch_mod, rp, bc, pq, rv, ones, contig_len):
+  out = torch_mod.zeros((6, contig_len), dtype=torch_mod.int64, device=rp.device)
+  out.view(-1).scatter_add_(0, bc * contig_len + rp, ones)
+  out[4].scatter_add_(0, rp, pq)
+  out[5].scatter_add_(0, rp, rv)
+  return out
+
+
+def _bio_jax_pileup(jnp_mod, rp, bc, pq, rv, contig_len):
+  out = jnp_mod.zeros((6, contig_len), dtype=jnp_mod.int64)
+  out = out.at[bc, rp].add(1)
+  out = out.at[4, rp].add(pq)
+  out = out.at[5, rp].add(rv)
+  return out
+
+
+def _bio_torch_dihedral(torch_mod, p0, p1, p2, p3):
+  b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+  n1 = torch_mod.linalg.cross(b1, b2, dim=-1)
+  n2 = torch_mod.linalg.cross(b2, b3, dim=-1)
+  u2 = b2 / torch_mod.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
+  m1 = torch_mod.linalg.cross(u2, n1, dim=-1)
+  return torch_mod.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
+
+
+def _bio_torch_ramachandran(torch_mod, n_a, ca_a, c_a):
+  phi = _bio_torch_dihedral(torch_mod, c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
+  psi = _bio_torch_dihedral(torch_mod, n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
+  return phi, psi
+
+
+def _bio_jax_dihedral(jnp_mod, p0, p1, p2, p3):
+  b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
+  n1 = jnp_mod.cross(b1, b2, axis=-1)
+  n2 = jnp_mod.cross(b2, b3, axis=-1)
+  u2 = b2 / jnp_mod.sqrt(jnp_mod.sum(b2 * b2, axis=-1, keepdims=True))
+  m1 = jnp_mod.cross(u2, n1, axis=-1)
+  return jnp_mod.arctan2(jnp_mod.sum(m1 * n2, axis=-1), jnp_mod.sum(n1 * n2, axis=-1))
+
+
+def _bio_jax_ramachandran(jnp_mod, n_a, ca_a, c_a):
+  phi = _bio_jax_dihedral(jnp_mod, c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
+  psi = _bio_jax_dihedral(jnp_mod, n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
+  return phi, psi
+
+
+def _bio_torch_contact_map(torch_mod, pts, cutoff):
+  d = torch_mod.cdist(pts, pts)
+  mask = torch_mod.triu(d < cutoff, diagonal=1)
+  return torch_mod.nonzero(mask, as_tuple=True)
+
+
+def _bio_jax_contact_mask(jnp_mod, pts, cutoff):
+  d2 = jnp_mod.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
+  return jnp_mod.triu(d2 < (cutoff * cutoff), k=1)
+
+
 def _bench(fn, repeats: int = 11, warmup: int = 2, *, check=None) -> dict:
   first_out, first_call_s, compilation = time_first_call(fn)
   if check is not None:
@@ -508,17 +607,13 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     l_f32 = np.unpackbits(l_fp.view(np.uint8), axis=1).astype(np.float32)
     tq, tl = torch.from_numpy(q_f32), torch.from_numpy(l_f32)
 
-    def _tc_tan_cpu(qb, lb):
-      inter = qb @ lb.T
-      qa = qb.sum(dim=1, keepdim=True)
-      la = lb.sum(dim=1).unsqueeze(0)
-      return (inter / (qa + la - inter).clamp(min=1.0)).argmax(dim=1)
-
     tan_arms["PyTorch (float32)"] = _bench(
-      lambda: _tc_tan_cpu(tq, tl).numpy(), repeats, check=lambda out: np.testing.assert_array_equal(ref_tan, out)
+      lambda: _bio_torch_tanimoto(tq, tl).numpy(),
+      repeats,
+      check=lambda out: np.testing.assert_array_equal(ref_tan, out),
     )
     torch.compiler.reset()
-    _tc_tan_cpu_c = torch.compile(_tc_tan_cpu)
+    _tc_tan_cpu_c = torch.compile(_bio_torch_tanimoto)
     tan_arms["PyTorch (torch.compile float32)"] = _bench(
       lambda: _tc_tan_cpu_c(tq, tl).numpy(), repeats, check=lambda out: np.testing.assert_array_equal(ref_tan, out)
     )
@@ -533,12 +628,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     jdev = jax.devices("cpu")[0]
     jq, jl = jax.device_put(q_f32, jdev), jax.device_put(l_f32, jdev)
 
-    @jax.jit
-    def _jx_tan_cpu(qb, lb):
-      inter = qb @ lb.T
-      qa = jnp.sum(qb, axis=1, keepdims=True)
-      la = jnp.sum(lb, axis=1)[None, :]
-      return jnp.argmax(inter / jnp.maximum(qa + la - inter, 1.0), axis=1)
+    _jx_tan_cpu = jax.jit(lambda qb, lb: _bio_jax_tanimoto(jnp, qb, lb))
 
     tan_arms["JAX (jit float32)"] = _bench(
       lambda: np.asarray(_jx_tan_cpu(jq, jl).block_until_ready()),
@@ -600,21 +690,9 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     Q_t = torch.from_numpy(Q_ref)
     P_t = torch.from_numpy(P_batch)
 
-    def _torch_kabsch():
-      Qc = Q_t - Q_t.mean(dim=0)
-      Pc = P_t - P_t.mean(dim=1, keepdim=True)
-      H = torch.einsum("bni,nj->bij", Pc, Qc)
-      U, _, Vh = torch.linalg.svd(H)
-      R = Vh.transpose(1, 2) @ U.transpose(1, 2)
-      neg = torch.linalg.det(R) < 0
-      if neg.any():
-        Vh = Vh.clone()
-        Vh[neg, 2, :] *= -1.0
-        R = Vh.transpose(1, 2) @ U.transpose(1, 2)
-      diff = Pc @ R.transpose(1, 2) - Qc.unsqueeze(0)
-      return torch.sqrt((diff * diff).sum(dim=2).mean(dim=1)).numpy()
-
-    kabsch_arms["PyTorch (batched SVD)"] = _bench(_torch_kabsch, repeats, check=_chk_rmsd)
+    kabsch_arms["PyTorch (batched SVD)"] = _bench(
+      lambda: _bio_torch_kabsch(torch, P_t, Q_t).numpy(), repeats, check=_chk_rmsd
+    )
   except ImportError:
     pass
   try:
@@ -696,21 +774,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     jdev = jax.devices("cpu")[0]
     jp_b, jq_r = jax.device_put(P_batch, jdev), jax.device_put(Q_ref, jdev)
 
-    @jax.jit
-    def _jx_kabsch(pb, qr):
-      pc = pb - jnp.mean(pb, axis=1, keepdims=True)
-      qc = qr - jnp.mean(qr, axis=0, keepdims=True)
-      h = jnp.einsum("bni,nj->bij", pc, qc)
-      u, s, vh = jnp.linalg.svd(h, full_matrices=False)
-      d = jnp.sign(jnp.linalg.det(jnp.matmul(jnp.swapaxes(vh, 1, 2), jnp.swapaxes(u, 1, 2))))
-      s_adj = s.at[:, -1].multiply(d)
-      msd = (jnp.sum(pc * pc, axis=(1, 2)) + jnp.sum(qc * qc) - 2.0 * jnp.sum(s_adj, axis=1)) / pb.shape[1]
-      return jnp.sqrt(jnp.maximum(msd, 0.0))
+    _jx_kabsch = jax.jit(lambda pb, qr: _bio_jax_kabsch(jnp, pb, qr))
 
     kabsch_arms["JAX (jit batched SVD)"] = _bench(
       lambda: np.asarray(_jx_kabsch(jp_b, jq_r).block_until_ready()),
       repeats,
-      check=lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-6, atol=1e-6),
+      check=_chk_rmsd,
     )
   except ImportError:
     pass
@@ -804,14 +873,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     rv_t = torch.from_numpy(is_rev)
     ones_t = torch.ones_like(pos_t)
 
-    def _torch_pileup():
-      out = torch.zeros((6, contig_len), dtype=torch.int64)
-      out.view(-1).scatter_add_(0, b_t * contig_len + pos_t, ones_t)
-      out[4].scatter_add_(0, pos_t, ph_t)
-      out[5].scatter_add_(0, pos_t, rv_t)
-      return out.numpy()
-
-    pile_arms["PyTorch (scatter_add)"] = _bench(_torch_pileup, repeats, check=_chk_pile_arr)
+    pile_arms["PyTorch (scatter_add)"] = _bench(
+      lambda: _bio_torch_pileup(torch, pos_t, b_t, ph_t, rv_t, ones_t, contig_len).numpy(),
+      repeats,
+      check=_chk_pile_arr,
+    )
   except ImportError:
     pass
   try:
@@ -822,13 +888,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     jdev = jax.devices("cpu")[0]
     jp_pos, jp_b, jp_ph, jp_rv = (jax.device_put(a, jdev) for a in (pos, bases, phred, is_rev))
 
-    @jax.jit
-    def _jx_pileup(rp, bc, pq, rv):
-      out = jnp.zeros((6, contig_len), dtype=jnp.int64)
-      out = out.at[bc, rp].add(1)
-      out = out.at[4, rp].add(pq)
-      out = out.at[5, rp].add(rv)
-      return out
+    _jx_pileup = jax.jit(lambda rp, bc, pq, rv: _bio_jax_pileup(jnp, rp, bc, pq, rv, contig_len))
 
     pile_arms["JAX (jit scatter)"] = _bench(
       lambda: np.asarray(_jx_pileup(jp_pos, jp_b, jp_ph, jp_rv).block_until_ready()),
@@ -983,35 +1043,13 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     Nt, CAt, Ct = torch.from_numpy(bb_N), torch.from_numpy(bb_CA), torch.from_numpy(bb_C)
 
-    def _torch_dih():
-      def _d(p0, p1, p2, p3):
-        b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
-        n1 = torch.linalg.cross(b1, b2, dim=-1)
-        n2 = torch.linalg.cross(b2, b3, dim=-1)
-        u2 = b2 / torch.linalg.norm(b2, dim=-1, keepdim=True)
-        m1 = torch.linalg.cross(u2, n1, dim=-1)
-        return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
-
-      return _d(Ct[:, :-1], Nt[:, 1:], CAt[:, 1:], Ct[:, 1:]).numpy(), _d(
-        Nt[:, :-1], CAt[:, :-1], Ct[:, :-1], Nt[:, 1:]
-      ).numpy()
-
-    dih_arms["PyTorch (vectorized)"] = _bench(_torch_dih, repeats, check=_chk_dih)
-    torch.compiler.reset()
-
     def _torch_dih_tensor(n_a, ca_a, c_a):
-      def _d(p0, p1, p2, p3):
-        b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
-        n1 = torch.linalg.cross(b1, b2, dim=-1)
-        n2 = torch.linalg.cross(b2, b3, dim=-1)
-        u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
-        m1 = torch.linalg.cross(u2, n1, dim=-1)
-        return torch.atan2((m1 * n2).sum(dim=-1), (n1 * n2).sum(dim=-1))
+      return _bio_torch_ramachandran(torch, n_a, ca_a, c_a)
 
-      return _d(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:]), _d(
-        n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:]
-      )
-
+    dih_arms["PyTorch (vectorized)"] = _bench(
+      lambda: tuple(t.numpy() for t in _torch_dih_tensor(Nt, CAt, Ct)), repeats, check=_chk_dih
+    )
+    torch.compiler.reset()
     _tc_dih_c = torch.compile(_torch_dih_tensor)
     dih_arms["PyTorch (torch.compile)"] = _bench(
       lambda: tuple(t.numpy() for t in _tc_dih_c(Nt, CAt, Ct)), repeats, check=_chk_dih
@@ -1026,19 +1064,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     jdev = jax.devices("cpu")[0]
     jN, jCA, jC = (jax.device_put(a, jdev) for a in (bb_N, bb_CA, bb_C))
 
-    def _jx_dih_one(p0, p1, p2, p3):
-      b1, b2, b3 = p1 - p0, p2 - p1, p3 - p2
-      n1 = jnp.cross(b1, b2, axis=-1)
-      n2 = jnp.cross(b2, b3, axis=-1)
-      u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
-      m1 = jnp.cross(u2, n1, axis=-1)
-      return jnp.arctan2(jnp.sum(m1 * n2, axis=-1), jnp.sum(n1 * n2, axis=-1))
-
-    @jax.jit
-    def _jx_rama_cpu(n_a, ca_a, c_a):
-      return _jx_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:]), _jx_dih_one(
-        n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:]
-      )
+    _jx_rama_cpu = jax.jit(lambda n_a, ca_a, c_a: _bio_jax_ramachandran(jnp, n_a, ca_a, c_a))
 
     dih_arms["JAX (jit)"] = _bench(
       lambda: tuple(np.asarray(a.block_until_ready()) for a in _jx_rama_cpu(jN, jCA, jC)), repeats, check=_chk_dih
@@ -1169,13 +1195,12 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
 
     tc_ca = torch.from_numpy(ca_coords)
 
-    def _tc_cm_cpu():
-      d = torch.cdist(tc_ca, tc_ca)
-      mask = torch.triu(d < 8.0, diagonal=1)
-      si, sj = torch.nonzero(mask, as_tuple=True)
-      return si.numpy(), sj.numpy()
-
-    cm_arms["PyTorch (cdist + nonzero)"] = _bench(_tc_cm_cpu, max(5, repeats // 2), warmup=1, check=_chk_contacts)
+    cm_arms["PyTorch (cdist + nonzero)"] = _bench(
+      lambda: tuple(t.numpy() for t in _bio_torch_contact_map(torch, tc_ca, 8.0)),
+      max(5, repeats // 2),
+      warmup=1,
+      check=_chk_contacts,
+    )
   except ImportError:
     pass
   try:
@@ -1186,13 +1211,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 11) -> dict:
     jdev = jax.devices("cpu")[0]
     jc_ca = jax.device_put(ca_coords, jdev)
 
-    @jax.jit
-    def _jx_cm_mask(pts):
-      d2 = jnp.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
-      return jnp.triu(d2 < 64.0, k=1)
+    _jx_cm_mask = jax.jit(lambda pts: _bio_jax_contact_mask(jnp, pts, 8.0))
 
     cm_arms["JAX (jit pairwise + nonzero)"] = _bench(
-      lambda: np.nonzero(np.asarray(_jx_cm_mask(jc_ca).block_until_ready())),
+      lambda: tuple(np.asarray(a.block_until_ready()) for a in jnp.nonzero(_jx_cm_mask(jc_ca))),
       max(5, repeats // 2),
       warmup=1,
       check=_chk_contacts,
@@ -1839,21 +1861,15 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     l_bits = np.unpackbits(lib_fp.view(np.uint8), axis=1).astype(np.float32)
     tq, tl = torch.as_tensor(q_bits, device="cuda"), torch.as_tensor(l_bits, device="cuda")
 
-    def _tc_tan(qb, lb):
-      inter = qb @ lb.T
-      qa = qb.sum(dim=1, keepdim=True)
-      la = lb.sum(dim=1).unsqueeze(0)
-      sim = inter / (qa + la - inter).clamp(min=1.0)
-      return sim.argmax(dim=1)
-
     _try_arm(
       tan_arms,
       "PyTorch (float32)",
-      lambda: _tc_tan(tq, tl),
+      lambda: _bio_torch_tanimoto(tq, tl),
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_tan_idx),
     )
-    _tc_tan_c = torch.compile(_tc_tan)
+    torch.compiler.reset()
+    _tc_tan_c = torch.compile(_bio_torch_tanimoto)
     _try_arm(
       tan_arms,
       "PyTorch (torch.compile float32)",
@@ -1866,12 +1882,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
     l_bits_j = np.unpackbits(lib_fp.view(np.uint8), axis=1).astype(np.float32)
     jq_fp, jl_fp = jnp.asarray(q_bits_j), jnp.asarray(l_bits_j)
 
-    @jax.jit
-    def _jx_tan_gpu(qb, lb):
-      inter = qb @ lb.T
-      qa = jnp.sum(qb, axis=1, keepdims=True)
-      la = jnp.sum(lb, axis=1)[None, :]
-      return jnp.argmax(inter / jnp.maximum(qa + la - inter, 1.0), axis=1)
+    _jx_tan_gpu = jax.jit(lambda qb, lb: _bio_jax_tanimoto(jnp, qb, lb))
 
     _try_arm(
       tan_arms,
@@ -1905,37 +1916,17 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   if torch is not None:
     tp, tq = torch.as_tensor(p_batch, device="cuda"), torch.as_tensor(q_ref, device="cuda")
 
-    def _tc_kabsch():
-      pc = tp - tp.mean(dim=1, keepdim=True)
-      qc = tq - tq.mean(dim=0, keepdim=True)
-      h = torch.einsum("bni,nj->bij", pc, qc)
-      u, s, vh = torch.linalg.svd(h)
-      d = torch.sign(torch.linalg.det(torch.bmm(vh.transpose(1, 2), u.transpose(1, 2))))
-      s_adj = s.clone()
-      s_adj[:, -1] *= d
-      msd = ((pc * pc).sum(dim=(1, 2)) + (qc * qc).sum() - 2.0 * s_adj.sum(dim=1)) / tp.shape[1]
-      return torch.sqrt(msd.clamp(min=0.0))
-
     _try_arm(
       kabsch_arms,
       "PyTorch (batched SVD)",
-      _tc_kabsch,
+      lambda: _bio_torch_kabsch(torch, tp, tq),
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_allclose(out.cpu().numpy(), ref_kabsch, atol=1e-5, rtol=1e-5),
     )
   if jax is not None:
     jp_g, jq_g = jnp.asarray(p_batch), jnp.asarray(q_ref)
 
-    @jax.jit
-    def _jx_kabsch_gpu(pb, qr):
-      pc = pb - jnp.mean(pb, axis=1, keepdims=True)
-      qc = qr - jnp.mean(qr, axis=0, keepdims=True)
-      h = jnp.einsum("bni,nj->bij", pc, qc)
-      u, s, vh = jnp.linalg.svd(h, full_matrices=False)
-      d = jnp.sign(jnp.linalg.det(jnp.matmul(jnp.swapaxes(vh, 1, 2), jnp.swapaxes(u, 1, 2))))
-      s_adj = s.at[:, -1].multiply(d)
-      msd = (jnp.sum(pc * pc, axis=(1, 2)) + jnp.sum(qc * qc) - 2.0 * jnp.sum(s_adj, axis=1)) / pb.shape[1]
-      return jnp.sqrt(jnp.maximum(msd, 0.0))
+    _jx_kabsch_gpu = jax.jit(lambda pb, qr: _bio_jax_kabsch(jnp, pb, qr))
 
     _try_arm(
       kabsch_arms,
@@ -1961,34 +1952,19 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   )
   if torch is not None:
     trp, tbc, tpq, trev = (torch.as_tensor(x, device="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
-
-    def _tc_pile():
-      out = torch.zeros((6, contig_len), dtype=torch.int64, device="cuda")
-      ones = torch.ones_like(trp)
-      for c in range(4):
-        m = tbc == c
-        out[c].scatter_add_(0, trp[m], ones[m])
-      out[4].scatter_add_(0, trp, tpq)
-      out[5].scatter_add_(0, trp, trev)
-      return out
+    tones = torch.ones_like(trp)
 
     _try_arm(
       pile_arms,
       "PyTorch (scatter_add)",
-      _tc_pile,
+      lambda: _bio_torch_pileup(torch, trp, tbc, tpq, trev, tones, contig_len),
       sync=torch.cuda.synchronize,
       check=lambda out: np.testing.assert_array_equal(out.cpu().numpy(), ref_pile),
     )
   if jax is not None:
     jrp, jbc, jpq, jrev = (jnp.asarray(x) for x in (ref_pos, base_code, phred_q, is_rev))
 
-    @jax.jit
-    def _jx_pile_gpu(rp, bc, pq, rv):
-      out = jnp.zeros((6, contig_len), dtype=jnp.int64)
-      out = out.at[bc, rp].add(1)
-      out = out.at[4, rp].add(pq)
-      out = out.at[5, rp].add(rv)
-      return out
+    _jx_pile_gpu = jax.jit(lambda rp, bc, pq, rv: _bio_jax_pileup(jnp, rp, bc, pq, rv, contig_len))
 
     _try_arm(
       pile_arms,
@@ -2026,22 +2002,8 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   if torch is not None:
     tN, tCA, tC = (torch.as_tensor(x, device="cuda") for x in (bb_N, bb_CA, bb_C))
 
-    def _tc_dih_one(p0, p1, p2, p3):
-      b1 = p1 - p0
-      b2 = p2 - p1
-      b3 = p3 - p2
-      n1 = torch.linalg.cross(b1, b2, dim=-1)
-      n2 = torch.linalg.cross(b2, b3, dim=-1)
-      u2 = b2 / torch.sqrt((b2 * b2).sum(dim=-1, keepdim=True))
-      m1 = torch.linalg.cross(u2, n1, dim=-1)
-      x = (n1 * n2).sum(dim=-1)
-      y = (m1 * n2).sum(dim=-1)
-      return torch.atan2(y, x)
-
     def _tc_rama(n_a, ca_a, c_a):
-      phi = _tc_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
-      psi = _tc_dih_one(n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
-      return phi, psi
+      return _bio_torch_ramachandran(torch, n_a, ca_a, c_a)
 
     _try_arm(
       dih_arms,
@@ -2053,6 +2015,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
         np.testing.assert_allclose(out[1].cpu().numpy(), ref_psi, atol=1e-6, rtol=1e-6),
       ),
     )
+    torch.compiler.reset()
     _tc_rama_c = torch.compile(_tc_rama)
     _try_arm(
       dih_arms,
@@ -2067,23 +2030,7 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   if jax is not None:
     jN, jCA, jC = (jnp.asarray(x) for x in (bb_N, bb_CA, bb_C))
 
-    def _jx_dih_one(p0, p1, p2, p3):
-      b1 = p1 - p0
-      b2 = p2 - p1
-      b3 = p3 - p2
-      n1 = jnp.cross(b1, b2, axis=-1)
-      n2 = jnp.cross(b2, b3, axis=-1)
-      u2 = b2 / jnp.sqrt(jnp.sum(b2 * b2, axis=-1, keepdims=True))
-      m1 = jnp.cross(u2, n1, axis=-1)
-      x = jnp.sum(n1 * n2, axis=-1)
-      y = jnp.sum(m1 * n2, axis=-1)
-      return jnp.arctan2(y, x)
-
-    @jax.jit
-    def _jx_rama(n_a, ca_a, c_a):
-      phi = _jx_dih_one(c_a[:, :-1], n_a[:, 1:], ca_a[:, 1:], c_a[:, 1:])
-      psi = _jx_dih_one(n_a[:, :-1], ca_a[:, :-1], c_a[:, :-1], n_a[:, 1:])
-      return phi, psi
+    _jx_rama = jax.jit(lambda n_a, ca_a, c_a: _bio_jax_ramachandran(jnp, n_a, ca_a, c_a))
 
     _try_arm(
       dih_arms,
@@ -2126,25 +2073,17 @@ def run_gpu(repeats: int = 11, fasta_path=None) -> dict:
   if torch is not None:
     tc = torch.as_tensor(coords, device="cuda")
 
-    def _tc_cm():
-      d = torch.cdist(tc, tc)
-      mask = torch.triu(d < cutoff, diagonal=1)
-      return torch.nonzero(mask, as_tuple=True)
-
     _try_arm(
       cm_arms,
       "PyTorch (cdist + nonzero)",
-      _tc_cm,
+      lambda: _bio_torch_contact_map(torch, tc, cutoff),
       sync=torch.cuda.synchronize,
       check=lambda out: assert_contact_edges((out[0].cpu().numpy(), out[1].cpu().numpy()), ref_edges, len(coords)),
     )
   if jax is not None:
     jc_g = jnp.asarray(coords)
 
-    @jax.jit
-    def _jx_cm_gpu(pts):
-      d2 = jnp.sum((pts[:, None, :] - pts[None, :, :]) ** 2, axis=-1)
-      return jnp.triu(d2 < (cutoff * cutoff), k=1)
+    _jx_cm_gpu = jax.jit(lambda pts: _bio_jax_contact_mask(jnp, pts, cutoff))
 
     _try_arm(
       cm_arms,

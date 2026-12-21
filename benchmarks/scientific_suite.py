@@ -704,7 +704,17 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 11, sca
 
   with par.options(backend="multicore", num_threads=threads):
     ref_mb = mandelbrot_par(xs, ys, max_iter)
-  _chk_mb = lambda out: np.testing.assert_array_equal(np.asarray(out), ref_mb)  # noqa: E731
+
+  def _chk_mb(out):
+    arr = np.asarray(out)
+    assert arr.shape == ref_mb.shape, f"Mandelbrot shape mismatch {arr.shape} vs {ref_mb.shape}"
+    diff = np.abs(arr.astype(np.int64) - ref_mb.astype(np.int64))
+    max_diff = int(diff.max())
+    n_bad = int(np.count_nonzero(diff))
+    # Float32 FMA rounding (e.g. Triton vs scalar CUDA) can flip at most 1 iteration on escape-boundary pixels.
+    assert max_diff <= 1 and n_bad <= max(4, arr.size // 100_000), (
+      f"Mandelbrot mismatch: {n_bad}/{arr.size} pixels differ (max_diff={max_diff})"
+    )
 
   d_xs, d_ys = _stage_pk(xs), _stage_pk(ys)
   mb_arms: dict[str, dict] = {}
