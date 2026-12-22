@@ -296,15 +296,22 @@ def _partition_span(loop: ForRange, defs: dict[int, Expr], inner: set[int], axis
   return mean if extra is None else iadd(mean, extra)
 
 
-def _scalar_op_weight(stmts: list) -> int:
-  """Approximate compute weight of expensive scalar ops (transcendentals) in straight-line statements."""
+def _scalar_op_weight(stmts: list, *, non_simd_loop: bool = False) -> int:
+  """Approximate compute weight of expensive scalar ops (transcendentals, and checked
+  or scattered non-SIMD inner-loop memory updates) in straight-line statements."""
   from .analysis import _EXPENSIVE_PRIMS
 
   weight = 0
   for s in stmts:
+    if isinstance(s, ir.Check):
+      if non_simd_loop:
+        weight += 2
+      continue
     if isinstance(s, Assign):
       exprs: tuple[Expr, ...] = (s.value,)
     elif isinstance(s, Store):
+      if non_simd_loop:
+        weight += 4
       exprs = (s.value,)
     else:
       continue
@@ -385,24 +392,26 @@ def _work_info(
     tile_caps: dict[int, Expr] | None = None,
     cur_defs: dict[int, Expr] = base_defs,
     cur_inner: set[int] = inner,
+    non_simd_loop: bool = False,
   ) -> Expr:
     nonlocal uniform
     caps = tile_caps or {}
     total: Expr = ZERO
-    scalar_w = _scalar_op_weight(stmts)
+    scalar_w = _scalar_op_weight(stmts, non_simd_loop=non_simd_loop)
     if scalar_w > 0:
       total = Const(scalar_w, I)
     for s in stmts:
       if isinstance(s, ForRange):
         span = isub(s.stop, s.start)
         step_v = s.step.value if isinstance(s.step, Const) and not isinstance(s.step.value, bool) else 1
+        body_non_simd = not s.simd
         if step_v > 1:
           outer_span = outer_expr(cur_defs, span, cur_inner)
           n_tiles = known(idiv(iadd(span, Const(step_v - 1, I)), s.step), cur_defs, cur_inner)
           inner_caps = dict(caps)
           if outer_span is not None:
             inner_caps[step_v] = imin(Const(step_v, I), outer_span)
-          w = imul(n_tiles, _nonneg_max(cost(s.body, inner_caps, cur_defs, cur_inner), ONE))
+          w = imul(n_tiles, _nonneg_max(cost(s.body, inner_caps, cur_defs, cur_inner, body_non_simd), ONE))
         else:
           k_span = outer_expr(cur_defs, span, cur_inner)
           if k_span is None and caps:
@@ -416,7 +425,7 @@ def _work_info(
           if k_span is None and partition_count is not None and len(bound) == 1:
             k_span = _partition_span(s, cur_defs, cur_inner, bound[0], partition_count)
           span_est = imax(k_span, ONE) if k_span is not None else known(span, cur_defs, cur_inner)
-          body_c = cost(s.body, caps, cur_defs, cur_inner)
+          body_c = cost(s.body, caps, cur_defs, cur_inner, body_non_simd)
           w = (
             span_est
             if (body_c is ZERO or (isinstance(body_c, Const) and body_c.value <= 1))

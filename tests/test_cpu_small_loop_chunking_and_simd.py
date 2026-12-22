@@ -242,6 +242,19 @@ def test_irregular_and_expensive_scalar_work_estimation():
     r2 = np.sum(disp * disp, axis=1)
     return np.exp(-r2) / np.sqrt(r2)
 
+  @par.jit
+  def hist_per_feature(X_bin, vals, n_bins):
+    n_rows, n_feat = X_bin.shape
+    out = np.zeros((n_feat, n_bins), dtype=np.float32)
+
+    def _feat(f):
+      for i in range(n_rows):
+        b = X_bin[i, f]
+        out[f, b] = out[f, b] + vals[i]
+
+    par.parfor(_feat, n_feat)
+    return out
+
   rng = np.random.default_rng(41)
   offs = np.array([0, 2, 5, 6, 10], dtype=np.int64)
   cols = rng.integers(0, 4, size=10, dtype=np.int64)
@@ -249,6 +262,8 @@ def test_irregular_and_expensive_scalar_work_estimation():
   x = rng.normal(size=4)
   X = rng.normal(size=(256, 8))
   disp = rng.normal(size=(512, 3)) + 2.0
+  X_bin = rng.integers(0, 16, size=(200, 32), dtype=np.int32)
+  h_vals = rng.normal(size=200).astype(np.float32)
 
   with par.options(backend="multicore", num_threads=4):
     sp_csr = csr_spmv.specialize(offs, cols, vals, x)
@@ -261,9 +276,19 @@ def test_irregular_and_expensive_scalar_work_estimation():
     # Scalar exp/sqrt weight (24) is added to inner axis dim (3) without penalizing plain divisions
     assert "INT64_C(24) +" in sp_rad.source
 
+    sp_hist = hist_per_feature.specialize(X_bin, h_vals, 16)
+    # Checked non-SIMD histogram update multiplies inner trip count so mid-size features stay parallel
+    entry_hist = sp_hist.source[sp_hist.source.index("parakeet_entry(") :]
+    assert "* INT64_C(" in entry_hist
+
     np.testing.assert_allclose(np.asarray(chunked_parfor(X)).sum(), X.sum(), rtol=1e-12)
     r2_ref = np.sum(disp * disp, axis=1)
     np.testing.assert_allclose(np.asarray(radial_weight(disp)), np.exp(-r2_ref) / np.sqrt(r2_ref), rtol=1e-12)
+    got_h = np.asarray(hist_per_feature(X_bin, h_vals, 16))
+    ref_h = np.zeros((32, 16), dtype=np.float32)
+    for f in range(32):
+      np.add.at(ref_h[f], X_bin[:, f], h_vals)
+    np.testing.assert_allclose(got_h, ref_h, rtol=1e-5, atol=1e-5)
 
 
 def test_tiny_gemm_inline_avoids_blas_thread_churn(monkeypatch):
