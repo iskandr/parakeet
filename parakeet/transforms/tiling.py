@@ -2264,7 +2264,7 @@ def _column_reduce_plan(s: IndexMap, target=None) -> ir.ColumnReducePlan | None:
         return None
       if not supports_f64 and t.name == "float64":
         return None
-  if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
+  if not all(isinstance(t, (Assign, ir.Check, ir.Comment)) for t in (*before, *red.body)):
     return None
   if not all(isinstance(t, (Assign, Store, ir.Comment)) for t in after):
     return None
@@ -2352,6 +2352,8 @@ def _store_fold_input(plan, point_map, facts, mutable):
     return False
   rf, mf = facts.fork(), facts.fork()
   rp = [*plan.before, *red.body]
+  if any(isinstance(t, ir.Check) for t in rp):
+    return False
   for inner, stmts in ((rf, rp), (mf, body[:-1])):
     for stmt in stmts:
       _record_address(inner, stmt, mutable)

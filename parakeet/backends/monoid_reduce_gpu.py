@@ -463,59 +463,82 @@ def generate_column_reduce_cuda_kernel_general(
     acc_vars.append(f_accs)
     sh_names.append(f_sh)
 
+  has_checks = any(isinstance(t, ir.Check) for t in (*plan.before, *red.body))
   if has_unseeded:
     lines.append("  int parakeet_has = 0;")
     lines.append(f"  __shared__ int parakeet_sh_has[{threads}];")
+  if has_checks:
+    lines.extend(
+      (
+        "  bool parakeet_col_failed = false;",
+        "  __shared__ int parakeet_blk_fail;",
+        "  if (tid == 0) parakeet_blk_fail = 0;",
+        "  __syncthreads();",
+      )
+    )
 
   lines.append("  if (live) {")
-  em.block(plan.before, lines, 2)
-  if plan.partitions > 1:
-    dims = [em.expr(size) for size in red.shape]
-    count = " * ".join(f"({size})" for size in dims)
-    group = threads // cols
-    lines.append(
-      f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
-      f"flat < {count}; flat += {group * plan.partitions}) {{"
-    )
-    _emit_c_unravel_coords(em, "flat", red.index, red.shape, lines, "      ")
-    indent = 3
-  else:
-    for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
-      inner = axis == len(red.index) - 1
-      begin = f"tid / {cols}" if inner else "0"
-      step = threads // cols if inner else 1
-      pad_l = "  " * (2 + axis)
+  prev_goto = getattr(em, "_check_goto", None)
+  prev_flag = getattr(em, "_check_fail_flag", None)
+  if has_checks:
+    em._check_goto = "parakeet_col_fail"
+    em._check_fail_flag = "parakeet_col_failed"
+  try:
+    em.block(plan.before, lines, 2)
+    if plan.partitions > 1:
+      dims = [em.expr(size) for size in red.shape]
+      count = " * ".join(f"({size})" for size in dims)
+      group = threads // cols
       lines.append(
-        f"{pad_l}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+        f"    for (long long flat = (blockIdx.x % {plan.partitions}) * {group} + tid / {cols}; "
+        f"flat < {count}; flat += {group * plan.partitions}) {{"
       )
-    indent = 2 + len(red.index)
-  pad = "  " * indent
-  emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
-  em.block(red.body, lines, indent)
-
-  for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
-    st_exprs = [f.value, *(cy.value for cy in f.carries)]
-    f_accs = acc_vars[fi]
-    rhs_vars: list[ir.Var] = []
-    for si, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
-      ct = em.ctype(av.type)
-      rv = ir.Var(f"parakeet_cv_{fi}_{si}", av.type)
-      lines.append(f"{pad}const {ct} {rv.name} = ({ct})({em.expr(se)});")
-      rhs_vars.append(rv)
-    if not has_unseeded or info.has_safe_identity:
-      _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad)
+      _emit_c_unravel_coords(em, "flat", red.index, red.shape, lines, "      ")
+      indent = 3
     else:
-      lines.append(f"{pad}if (!parakeet_has) {{")
-      for av, rv in zip(f_accs, rhs_vars, strict=True):
-        lines.append(f"{pad}  {av.name} = {rv.name};")
-      lines.append(f"{pad}}} else {{")
-      _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad + "  ")
-      lines.append(f"{pad}}}")
-  if has_unseeded:
-    lines.append(f"{pad}parakeet_has = 1;")
+      for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+        inner = axis == len(red.index) - 1
+        begin = f"tid / {cols}" if inner else "0"
+        step = threads // cols if inner else 1
+        pad_l = "  " * (2 + axis)
+        lines.append(
+          f"{pad_l}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+        )
+      indent = 2 + len(red.index)
+    pad = "  " * indent
+    emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
+    em.block(red.body, lines, indent)
 
-  for depth in reversed(range(1, indent)):
-    lines.append("  " * depth + "}")
+    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+      st_exprs = [f.value, *(cy.value for cy in f.carries)]
+      f_accs = acc_vars[fi]
+      rhs_vars: list[ir.Var] = []
+      for si, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+        ct = em.ctype(av.type)
+        rv = ir.Var(f"parakeet_cv_{fi}_{si}", av.type)
+        lines.append(f"{pad}const {ct} {rv.name} = ({ct})({em.expr(se)});")
+        rhs_vars.append(rv)
+      if not has_unseeded or info.has_safe_identity:
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad)
+      else:
+        lines.append(f"{pad}if (!parakeet_has) {{")
+        for av, rv in zip(f_accs, rhs_vars, strict=True):
+          lines.append(f"{pad}  {av.name} = {rv.name};")
+        lines.append(f"{pad}}} else {{")
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, pad + "  ")
+        lines.append(f"{pad}}}")
+    if has_unseeded:
+      lines.append(f"{pad}parakeet_has = 1;")
+
+    for depth in reversed(range(1, indent)):
+      lines.append("  " * depth + "}")
+  finally:
+    if has_checks:
+      em._check_goto = prev_goto
+      em._check_fail_flag = prev_flag
+  if has_checks:
+    lines.append("parakeet_col_fail:;")
+    lines.append("  if (parakeet_col_failed) parakeet_blk_fail = 1;")
 
   for fi, f_accs in enumerate(acc_vars):
     for si, av in enumerate(f_accs):
@@ -568,7 +591,8 @@ def generate_column_reduce_cuda_kernel_general(
       _emit_c_fold_combine(em, f, info, f_accs, o_vars, lines, "      ")
       for si, av in enumerate(f_accs):
         lines.append(f"      {sh_names[fi][si]}[tid] = {av.name};")
-  lines.extend(("    }", "    __syncthreads();", "  }", f"  if (tid < {cols} && live) {{"))
+  epilogue_cond = f"tid < {cols} && live && !parakeet_blk_fail" if has_checks else f"tid < {cols} && live"
+  lines.extend(("    }", "    __syncthreads();", "  }", f"  if ({epilogue_cond}) {{"))
 
   for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
     f_accs = acc_vars[fi]

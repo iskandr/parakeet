@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.55.4
+
+- Enabled safe, deadlock-free `ir.Check` lowering inside GPU `ColumnReducePlan` kernels (both fast-path and general monoid CUDA C++ emitters, routing check failures through a shared block failure flag before `__syncthreads()` and skipping stores on failure) so checked gathered column reductions such as `indexed_vjp` execute across partitioned multi-SM tiles instead of a single block ([#646](https://github.com/iskandr/parakeet/issues/646)).
+- Eliminated per-call `cublasLt` child-graph recapture overhead in the CUDA native runtime (`parakeet/backends/cuda_rt.py`) by tracking dynamic child-graph updates separately and bypassing graph replay (while keeping the pre-packed GPU scratch arena) whenever child-graph recaptures dominate the call graph, accelerating `torch_interop` half-precision contractions, fused projections, and native PyTorch module training ([#646](https://github.com/iskandr/parakeet/issues/646)).
+- Widened CPU pairwise BLAS dot-product score tiles (`bn = 256`) in `_tile_pairwise_cpu` to cut BLAS dispatch and re-packing overhead 4× on fused matrix-product reductions, and passed internal split-VJP saved buffers directly between `torch_op` forward and backward without redundant DLPack round-trips ([#646](https://github.com/iskandr/parakeet/issues/646)).
+
 ## 1.55.3
 
 - Replaced binary `1` vs. `4 × nthreads` chunking in `parakeet_num_chunks` with smooth work-proportional thread scaling for uniform statically-bounded nested CPU loops (keeping `4 × nthreads` dynamic oversubscription for irregular, unknown-bound, skewed, or large nested loops), added transcendental and checked/scattered non-SIMD inner-loop op weighting to inner work estimation, and passed channel-weighted inner work counts on `IndexScatter` combine loops and reduction-interchange loops ([#652](https://github.com/iskandr/parakeet/issues/652)).

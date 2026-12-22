@@ -2031,11 +2031,11 @@ def torch_op(fn):
           ctx.saved_scalars = saved_scalars
           ctx.multiple = split.multiple
           outputs = tuple(to_torch(y) for y in raw_out) if split.multiple else (to_torch(raw_out),)
-          res_tensors = tuple(to_torch(b) for b in saved_bufs)
+          ctx._saved_res = saved_bufs
           out_saved = [outputs[idx] for kind, idx in split.res_sources if kind == "out"]
           ctx.out_save_map = tuple((kind, idx) for kind, idx in split.res_sources)
           ctx.out_meta = tuple((tuple(y.shape), y.dtype, y.device) for y in outputs)
-          ctx.save_for_backward(*primals, *res_tensors, *out_saved)
+          ctx.save_for_backward(*primals, *out_saved)
           deps = split.out_input_deps
           non_diff = tuple(
             y
@@ -2065,15 +2065,15 @@ def torch_op(fn):
         if split is not None:
           saved = ctx.saved_tensors
           n_p = ctx.n_primals
-          n_r = split.n_saved_bufs
           primal_tensors = saved[:n_p]
-          res_tensors = saved[n_p : n_p + n_r]
-          out_tensors = saved[n_p + n_r :]
+          out_tensors = saved[n_p:]
+          saved_res = ctx._saved_res
+          ctx._saved_res = None
           bwd_leaves = [from_torch(x.detach()).values for x in primal_tensors]
           out_pos = 0
           for kind, idx in split.res_sources:
             if kind == "res":
-              bwd_leaves.append(from_torch(res_tensors[idx].detach()).values)
+              bwd_leaves.append(saved_res[idx])
             else:
               bwd_leaves.append(from_torch(out_tensors[out_pos].detach()).values)
               out_pos += 1
