@@ -630,6 +630,7 @@ def interchanged(
       nchunks=nchunks,
       loc=s.loc,
       heavy=True,
+      work=imul(acc_stride, total_k),
     )
     for buf in acc_bufs:
       dst_lp.emit(ir.Release(buf))
@@ -673,7 +674,7 @@ def interchanged(
 
       loop(inner, ZERO, n_tiles, one_strip, name="ptile")
 
-    dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True)
+    dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True, work=ncols)
 
     # Merge the ``nchunks_k`` partition strips (applying ``f.init`` once if seeded)
     # and execute the original epilogue.

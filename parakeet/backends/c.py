@@ -170,6 +170,8 @@ class HostEmitter(CFamilyEmitter):
     self._simd_depth: int = 0
     self._simd_ind_vars: set[int] = set()
     self._simd_body_defs: set[int] = set()
+    self._simd_red_accs: set[int] = set()
+    self._bool_u8_mode: bool = False
     self._lane_var_exprs: dict[int, str] = {}
     self._var_read_counts: dict[int, int] = {}
     self._strip_counter: int = 0
@@ -214,20 +216,23 @@ class HostEmitter(CFamilyEmitter):
     return False, False
 
   @staticmethod
-  def _lhs_guards_load(e: ir.Expr, ind_vars: set[int]) -> bool:
+  def _lhs_guards_load(e: ir.Expr, ind_vars: set[int], red_accs: set[int] = ()) -> bool:
     """Conservatively return True if ``e`` may be a bounds or validity guard
     (e.g. a comparison mentioning an active induction variable outside a ``Load``
-    index, or a bare ``Bool`` variable like ``in_bounds`` / ``nonempty``)."""
+    index, or a bare ``Bool`` variable like ``in_bounds`` / ``nonempty``).
+    Reduction accumulators (``acc = acc || rhs``) are never bounds guards."""
     if isinstance(e, ir.Load):
       return False
     if isinstance(e, ir.Var):
+      if e.uid in red_accs:
+        return False
       return e.type.kind == "b" or e.uid in ind_vars
     if isinstance(e, ir.Prim):
       if e.op in HostEmitter._CMP_OPS:
         return any(HostEmitter._expr_mentions_ind_outside_load(a, ind_vars) for a in e.args)
-      return any(HostEmitter._lhs_guards_load(a, ind_vars) for a in e.args)
+      return any(HostEmitter._lhs_guards_load(a, ind_vars, red_accs) for a in e.args)
     if isinstance(e, ir.Cast):
-      return HostEmitter._lhs_guards_load(e.arg, ind_vars)
+      return HostEmitter._lhs_guards_load(e.arg, ind_vars, red_accs)
     return False
 
   @staticmethod
@@ -259,7 +264,7 @@ class HostEmitter(CFamilyEmitter):
         ok, uses_ind = self._is_affine_loop_index(x.index, self._simd_ind_vars, self._simd_body_defs)
         if not ok or not uses_ind:
           return False
-    if has_load and self._lhs_guards_load(lhs, self._simd_ind_vars):
+    if has_load and self._lhs_guards_load(lhs, self._simd_ind_vars, self._simd_red_accs):
       return False
     return True
 
@@ -269,6 +274,8 @@ class HostEmitter(CFamilyEmitter):
       if self._can_bitwise_simd_bool(lhs, rhs):
         args = [self.unpack(self.expr(a), a.type) for a in e.args]
         sym = "&" if e.op == "and" else "|"
+        if self._bool_u8_mode:
+          return f"((uint8_t)({args[0]}) {sym} (uint8_t)({args[1]}))"
         return f"((bool)((uint8_t)({args[0]}) {sym} (uint8_t)({args[1]})))"
     return super().prim(e)
 
@@ -700,7 +707,97 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}  }}")
     out.append(f"{pad}}}")
 
+  def _emit_bool_simd_reduction(self, s: ir.ForRange, out: list[str], indent: int) -> bool:
+    """Emit a ``uint8_t`` bitwise accumulator loop for pure boolean ``or``/``and``
+    reductions so GCC/Clang auto-vectorize them at full byte width (16-64 lanes)
+    instead of bailing on C99 ``bool`` (``i1``) normalization cycles."""
+    red = s.reduction
+    if not s.simd or red is None or self._lane_var_exprs:
+      return False
+    op, acc_raw = red
+    if op not in ("or", "and"):
+      return False
+    if not (isinstance(s.step, ir.Const) and not isinstance(s.step.value, bool) and s.step.value == 1):
+      return False
+    accs = list(acc_raw) if isinstance(acc_raw, (list, tuple)) else [acc_raw]
+    if not accs or any(a.type.kind != "b" for a in accs):
+      return False
+    acc_uids = {a.uid for a in accs}
+    updates: dict[int, ir.Expr] = {}
+    other_stmts: list[ir.Stmt] = []
+    for st in s.body:
+      if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
+        continue
+      if not isinstance(st, ir.Assign):
+        return False
+      if st.var.uid in acc_uids:
+        if st.var.uid in updates:
+          return False
+        v = st.value
+        if not (isinstance(v, ir.Prim) and v.op == op and len(v.args) == 2 and v.type.kind == "b"):
+          return False
+        lhs, rhs = v.args
+        if isinstance(lhs, ir.Var) and lhs.uid == st.var.uid:
+          rhs_e = rhs
+        elif isinstance(rhs, ir.Var) and rhs.uid == st.var.uid:
+          rhs_e = lhs
+        else:
+          return False
+        if any(isinstance(x, ir.Var) and x.uid in acc_uids for x in ir.walk_expr(rhs_e)):
+          return False
+        updates[st.var.uid] = rhs_e
+      else:
+        if any(isinstance(x, ir.Var) and x.uid in acc_uids for x in ir.walk_expr(st.value)):
+          return False
+        other_stmts.append(st)
+    if len(updates) != len(accs):
+      return False
+
+    saved_depth = self._simd_depth
+    saved_ind = self._simd_ind_vars
+    saved_defs = self._simd_body_defs
+    saved_reds = self._simd_red_accs
+    saved_u8 = self._bool_u8_mode
+    try:
+      self._simd_ind_vars = saved_ind | {s.var.uid}
+      self._simd_depth = saved_depth + 1
+      body_defs = set(defined_vars(s.body, into_parloops=False))
+      self._simd_body_defs = (saved_defs | body_defs) - self._simd_ind_vars
+      self._simd_red_accs = saved_reds | acc_uids
+      for a in accs:
+        if not self._can_bitwise_simd_bool(a, updates[a.uid]):
+          return False
+      pad = "  " * indent
+      ipad = "  " * (indent + 1)
+      bpad = "  " * (indent + 2)
+      i_name = s.var.name
+      start, stop = self.expr(s.start), self.expr(s.stop)
+      bit_op = "|=" if op == "or" else "&="
+      out.append(f"{pad}{{")
+      for a in accs:
+        out.append(f"{ipad}uint8_t {a.name}_u = (uint8_t)({a.name});")
+      out.append(f"{ipad}for ({i_name} = {start}; {i_name} < {stop}; ++{i_name}) {{")
+      self._bool_u8_mode = True
+      for st in other_stmts:
+        self.stmt(st, out, indent + 2)
+      for a in accs:
+        rhs_c = self.expr(updates[a.uid])
+        out.append(f"{bpad}{a.name}_u {bit_op} (uint8_t)({rhs_c});")
+      out.append(f"{ipad}}}")
+      for a in accs:
+        out.append(f"{ipad}{a.name} = ({a.name}_u != 0);")
+      out.append(f"{pad}}}")
+      return True
+    finally:
+      self._simd_depth = saved_depth
+      self._simd_ind_vars = saved_ind
+      self._simd_body_defs = saved_defs
+      self._simd_red_accs = saved_reds
+      self._bool_u8_mode = saved_u8
+
   def for_range(self, s: ir.ForRange, out: list[str], indent: int) -> None:
+    if self._emit_bool_simd_reduction(s, out, indent):
+      return
     if (
       not self._lane_var_exprs
       and s.simd
@@ -719,19 +816,26 @@ class HostEmitter(CFamilyEmitter):
     saved_depth = self._simd_depth
     saved_ind = self._simd_ind_vars
     saved_defs = self._simd_body_defs
+    saved_reds = self._simd_red_accs
     try:
       self._simd_ind_vars = saved_ind | {s.var.uid}
       if s.simd:
         self._simd_depth = saved_depth + 1
-        body_defs = set(defined_vars(s.body, into_parloops=False)) - {s.var.uid}
-        self._simd_body_defs = saved_defs | body_defs
+        body_defs = set(defined_vars(s.body, into_parloops=False))
+        # Active loop induction variables (including nested loops) are never body-local defs.
+        self._simd_body_defs = (saved_defs | body_defs) - self._simd_ind_vars
+        if s.reduction is not None:
+          accs = s.reduction[1] if isinstance(s.reduction[1], (list, tuple)) else [s.reduction[1]]
+          self._simd_red_accs = saved_reds | {a.uid for a in accs}
       else:
         self._simd_depth = 0
+        self._simd_red_accs = set()
       super().for_range_body(s, out, indent)
     finally:
       self._simd_depth = saved_depth
       self._simd_ind_vars = saved_ind
       self._simd_body_defs = saved_defs
+      self._simd_red_accs = saved_reds
 
   # ---- statements ----------------------------------------------------------
 

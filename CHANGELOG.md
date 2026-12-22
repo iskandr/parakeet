@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.55.3
+
+- Replaced binary `1` vs. `4 × nthreads` chunking in `parakeet_num_chunks` with smooth work-proportional thread scaling for uniform statically-bounded nested CPU loops (keeping `4 × nthreads` dynamic oversubscription for irregular, unknown-bound, skewed, or large nested loops), added transcendental and checked/scattered non-SIMD inner-loop op weighting to inner work estimation, and passed channel-weighted inner work counts on `IndexScatter` combine loops and reduction-interchange loops ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Fixed nested SIMD induction-variable tracking in `HostEmitter` and added `uint8_t` bitwise reduction lowering for pure boolean `any`/`all` (`or`/`and`) reductions, unlocking full byte-width SIMD vectorization on boolean index networks ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Added an inline tiny-GEMM register-blocked microkernel fast path (`flops <= 16384`) and bandwidth-aware matrix-vector panel sizing inside `parakeet_gemm` so small coordinate/cell transforms execute without BLAS mutex or thread-pool reconfiguration overhead ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Materialized expensive pointwise delayed expressions before expanding broadcasts (with matching quotient-only `floordiv` amplification guards in `ssa_fuse_vertical`) and unflattened reshaped N-D `scatter_reduce` / `scatter_add` inputs back into N-D `IndexScatter` loops to eliminate per-element `floordiv` arithmetic and redundant gather-check loops ([#652](https://github.com/iskandr/parakeet/issues/652)).
+
 ## 1.55.2
 
 - Added pure-compiled CUDA parallel 4-bit warp-ballot LSD radix `argsort` (with active-nibble `diff_mask` skipping, multi-level warp-shuffle prefix scans, and full GPU residency without host downloads or vendor library dependencies) alongside upgraded CPU parallel radix `argsort` using slab-pooled scratch buffers, parallel key extraction, zero-copy direct output landing, and active-byte pass skipping ([#649](https://github.com/iskandr/parakeet/issues/649), [#650](https://github.com/iskandr/parakeet/issues/650)).

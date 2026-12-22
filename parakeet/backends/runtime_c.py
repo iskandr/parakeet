@@ -988,10 +988,33 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
   } else if (cost <= 0) {
     int64_t grain = rt->grain > 0 ? rt->grain : 1;
     int64_t inner = -cost;
-    if (grain >= 1024 && inner > 0 && total <= (grain * 4) / inner) {
+    if (rt->nthreads <= 1) {
       want = 1;
+    } else if (grain >= 1024 && inner > 0) {
+      int64_t serial_grain = grain * 4;
+      int64_t thread_grain = grain * 8;
+      if (total <= serial_grain / inner) {
+        want = 1;
+      } else if (inner >= thread_grain) {
+        /* Heavy per-iteration work (e.g. Mandelbrot rows, sequence alignment):
+           oversubscribe 4x for dynamic load balancing across skewed iterations. */
+        want = rt->nthreads * 4;
+      } else {
+        int64_t per_thread = thread_grain / inner;
+        int64_t tw = total / per_thread;
+        if (tw <= 1) {
+          want = 1;
+        } else if (tw <= rt->nthreads) {
+          want = tw;
+        } else if (tw >= rt->nthreads * 4) {
+          want = rt->nthreads * 4;
+        } else {
+          want = rt->nthreads;
+        }
+      }
+      if (want > total) want = total;
     } else {
-      want = rt->nthreads <= 1 ? 1 : rt->nthreads * 4;
+      want = rt->nthreads * 4;
       if (want > total) want = total;
     }
   } else {
@@ -1093,6 +1116,11 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
+PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                           parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                           parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                           int64_t m, int64_t n, int64_t k);
+
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
 #ifdef PARAKEET_POOL_GEMM
 __attribute__((visibility("hidden")))
@@ -1117,6 +1145,14 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
   if (ldb < b_cols) ldb = b_cols;
   const char* ap = (const char*)a->data + a_off * item;
   const char* bp = (const char*)b->data + b_off * item;
+  double flops = (double)m * (double)n * (double)k;
+  /* Tiny GEMMs (e.g. 3x3 cell transforms or small coordinate projections):
+     run the compiled register-blocked micro-kernel inline without BLAS
+     dispatch or thread-pool lock overhead. */
+  if (cp != ap && cp != bp && flops <= 16384.0 &&
+      ((m <= 64 && n <= 64 && k <= 64) || n <= 4 || k <= 4 || m <= 4)) {
+    return parakeet_micro_gemm_acc(rt, dbl, c, c_off, n, 0, a, a_off, lda, ta, b, b_off, ldb, tb, m, n, k);
+  }
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (ctrl && ctrl[0] && ctrl[1] && rt->nthreads > 1 && rt->parfor) {
     /* For a standalone product, use an existing pool of the requested size.
@@ -1134,8 +1170,7 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
     /* Drive single-threaded BLAS microkernels from Parakeet's own thread pool to eliminate
        OpenBLAS/OpenMP pool thrashing and oversubscription on small/medium GEMMs. */
     parakeet_blas_single_thread_enter(rt);
-    double flops = (double)m * (double)n * (double)k;
-    double unit = dbl ? 250000.0 : 500000.0;
+    double unit = (n == 1 || m == 1) ? (dbl ? 65536.0 : 131072.0) : (dbl ? 250000.0 : 500000.0);
     int64_t want = (flops < unit * 2.0) ? 1 : (int64_t)(flops / unit);
     if (want > rt->nthreads) want = rt->nthreads;
     int64_t best_tm = 1, best_tn = 1;

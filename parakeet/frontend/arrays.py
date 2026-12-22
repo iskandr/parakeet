@@ -1101,6 +1101,7 @@ class ArrayMixin:
       )
     mapping = []
     identity = lead == 0
+    expanded = any(not (isinstance(shape[k], Const) and shape[k].value == 1) for k in range(lead))
     for k, d in enumerate(arr.shape):
       r = shape[k + lead]
       if self.dim_equal(d, r):
@@ -1108,6 +1109,8 @@ class ArrayMixin:
         continue
       identity = False
       if isinstance(d, Const) and d.value == 1:
+        if not (isinstance(r, Const) and r.value == 1):
+          expanded = True
         mapping.append((None, ZERO, ZERO))
         continue
       if check:
@@ -1128,6 +1131,17 @@ class ArrayMixin:
         mapping.append((k + lead, ZERO, mult))
     if identity:
       return arr
+    # Materialize expensive delayed expressions (e.g. transcendental chains like
+    # ``exp(-r2) / sqrt(r2)``) before expanding them across a broadcast axis so
+    # each element is evaluated once instead of once per broadcast slice (and
+    # reverse-mode AD can reuse the materialized value without recomputing it).
+    if expanded and arr.buf is None and 4 <= arr.cost < INF_COST and self.journal is None and self.par_depth == 0:
+      if not consumed:
+        self.consume(arr)
+      mat = self.alloc_array(arr.elt, arr.shape, label="bcast")
+      self.fill(mat, arr)
+      arr = mat
+      consumed = True
     return self.remap(arr, shape, mapping, consumed=consumed)
 
   def elementwise(self, args: Sequence[Any], fn: Callable[..., Expr], elt: ScalarType, cost: int = 1) -> ArrayVal:
@@ -1149,8 +1163,8 @@ class ArrayMixin:
         self.consume(a)
         b = self.broadcast_to(a, shape, consumed=True)
         adapted.append(b)
-        total_cost += a.cost
-        roots = self.union_roots(roots, self.get_roots(a))
+        total_cost += b.cost
+        roots = self.union_roots(roots, self.get_roots(b))
         if reads is not None:
           if b.buf is not None:
             reads.append(b)

@@ -1494,6 +1494,64 @@ def flatnonzero(el, a):
   return el.nonzero1d(el.cast_array(el.flat_view(a) if a.rank != 1 else a, Bool))
 
 
+def _scatter_unflatten_nd(el, idx: ArrayVal, values: ArrayVal | None, where: ArrayVal | None):
+  """Recover a common N-D iteration shape when 1-d scatter inputs were produced by
+  flattening N-D arrays (e.g. ``offsets.reshape(-1)``, ``vals.reshape(-1)``).
+
+  Emitting :class:`IndexScatter` over the original N-D shape removes per-element
+  ``floordiv``/``mod`` index arithmetic, hoists outer-axis gathers and bounds
+  checks out of the inner contiguous channel loop, and preserves direct loop-var
+  matching for gather-check elision."""
+
+  def _parent_nd(a: ArrayVal) -> ArrayVal | None:
+    if a.rank != 1:
+      return None
+    p = (
+      a.delayed_view_parent
+      if a.buf is None
+      else (a.view_parent if a.view_spec and a.view_spec[0] == "reshape" else None)
+    )
+    if p is None or p.rank < 2:
+      return None
+    if p.buf is not None and not p.contig:
+      return None
+    return p
+
+  idx_p = _parent_nd(idx)
+  if idx_p is None:
+    return None
+  nd_shape = idx_p.shape
+
+  def _match_arg(a: ArrayVal | None) -> ArrayVal | None:
+    if a is None:
+      return None
+    p = _parent_nd(a)
+    if p is not None and p.rank == len(nd_shape):
+      if all(el.dim_equal(x, y) for x, y in zip(p.shape, nd_shape)):
+        return p
+      # When all leading axes match and flattened 1-d sizes are already equal
+      # (e.g. (E, 3) vs (E, pos_n1) with E * 3 == E * pos_n1), either the leading
+      # product is 0 (0 iterations) or the trailing axes are equal at runtime.
+      if all(el.dim_equal(x, y) for x, y in zip(p.shape[:-1], nd_shape[:-1])):
+        el.check(
+          ops.lor(cmp("eq", ops.iprod(nd_shape[:-1]), ZERO), cmp("eq", p.shape[-1], nd_shape[-1])),
+          "ValueError",
+          "scatter_reduce() reshaped operand dimensions differ",
+        )
+        return p
+    if a.buf is not None and a.contig:
+      return el.reshape(a, nd_shape, checked=True)
+    return None
+
+  val_p = _match_arg(values)
+  if values is not None and val_p is None:
+    return None
+  where_p = _match_arg(where)
+  if where is not None and where_p is None:
+    return None
+  return nd_shape, idx_p, val_p, where_p
+
+
 def _scatter_reduce(
   el,
   n: Expr,
@@ -1526,16 +1584,22 @@ def _scatter_reduce(
       TypeInferenceError,
       f"scatter_reduce({op!r}) does not support boolean values; cast to an integer dtype first",
     )
-  idx = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
-  if values is not None and values.buf is None and values.cost > CHEAP_COST:
-    values = el.as_concrete(values)
-  if where is not None and where.buf is None and where.cost > CHEAP_COST:
-    where = el.as_concrete(where)
-  el.consume(idx)
-  if values is not None:
-    el.consume(values)
-  if where is not None:
-    el.consume(where)
+  unflat = _scatter_unflatten_nd(el, idx, values, where)
+  if unflat is not None:
+    nd_shape, idx_use, val_use, where_use = unflat
+  else:
+    nd_shape = (idx.shape[0],)
+    idx_use, val_use, where_use = idx, values, where
+  idx_use = el.as_concrete(idx_use) if idx_use.buf is None and idx_use.cost > CHEAP_COST else idx_use
+  if val_use is not None and val_use.buf is None and val_use.cost > CHEAP_COST:
+    val_use = el.as_concrete(val_use)
+  if where_use is not None and where_use.buf is None and where_use.cost > CHEAP_COST:
+    where_use = el.as_concrete(where_use)
+  el.consume(idx_use)
+  if val_use is not None:
+    el.consume(val_use)
+  if where_use is not None:
+    el.consume(where_use)
 
   if init is not None:
     init_e = cast(init, out_elt)
@@ -1555,19 +1619,20 @@ def _scatter_reduce(
   out = el.alloc_array(out_elt, (n,), zero=is_zero_init, label="scatter")
   if not is_zero_init:
     el.store_array(out, init_e)
-  iv = Var("i", I)
+  ivs = tuple(Var("i" if len(nd_shape) == 1 else f"i{k}", I) for k in range(len(nd_shape)))
   sc = Scope("scatter")
   body: list = []
   updates: list[ScatterUpdate] = []
   where_expr: Expr | None = None
-  el.nonneg.add(iv.uid)
-  el.upper[iv.uid] = idx.shape[0]
+  for iv, dim in zip(ivs, nd_shape):
+    el.nonneg.add(iv.uid)
+    el.upper[iv.uid] = dim
   can_par = el.par_depth == 0 and associative and commutative and op != "assign"
-  with el.in_block(body, sc, loop=True, par=can_par, full_axes=((iv, idx.shape[0]),)):
-    raw = cast(el.tmp(el.elem(idx, (iv,)), "idx"), I)
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=tuple(zip(ivs, nd_shape))):
+    raw = cast(el.tmp(el.elem(idx_use, ivs), "idx"), I)
     cond: Expr | None = None
-    if where is not None:
-      cond = cast(el.tmp(el.elem(where, (iv,)), "cond"), Bool)
+    if where_use is not None:
+      cond = cast(el.tmp(el.elem(where_use, ivs), "cond"), Bool)
     if ignore_oob:
       in_bounds = el.tmp(ops.prim("and", (cmp("ge", raw, ZERO), cmp("lt", raw, n)), Bool), "inb")
       cond = in_bounds if cond is None else el.tmp(ops.prim("and", (cond, in_bounds), Bool), "keep")
@@ -1600,7 +1665,7 @@ def _scatter_reduce(
     else:
       pos = raw
       where_expr = cond
-    val = cast(el.tmp(el.elem(values, (iv,)), "val"), out_elt) if values is not None else Const(1, out_elt)
+    val = cast(el.tmp(el.elem(val_use, ivs), "val"), out_elt) if val_use is not None else Const(1, out_elt)
     updates.append(
       ScatterUpdate(
         out.buf,
@@ -1611,7 +1676,7 @@ def _scatter_reduce(
         commutative=commutative and op != "assign",
       )
     )
-  el.emit(IndexScatter((idx.shape[0],), (iv,), body, n, pos, updates, sc, can_par, el.loc(), where=where_expr))
+  el.emit(IndexScatter(nd_shape, ivs, body, n, pos, updates, sc, can_par, el.loc(), where=where_expr))
   el.record_store(out)
   return out
 
