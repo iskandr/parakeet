@@ -270,23 +270,53 @@ def _partition_span(loop: ForRange, defs: dict[int, Expr], inner: set[int], axis
   return idiv(limit, imax(count, ONE))
 
 
-def work(
+def _scalar_op_weight(stmts: list) -> int:
+  """Approximate compute weight of expensive scalar ops (transcendentals, divs) in straight-line statements."""
+  from .analysis import _EXPENSIVE_PRIMS
+
+  weight = 0
+  for s in stmts:
+    if isinstance(s, Assign):
+      exprs: tuple[Expr, ...] = (s.value,)
+    elif isinstance(s, Store):
+      exprs = (s.value,)
+    else:
+      continue
+    for e in exprs:
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Prim):
+          if x.op in _EXPENSIVE_PRIMS:
+            weight += 12
+          elif x.op in ("div", "mod", "cmod", "floordiv", "ipow"):
+            weight += 4
+  return weight
+
+
+def _work_info(
   defs: dict[int, Expr],
   block: list,
   bound: tuple[Var, ...] = (),
   extent_bounds: dict[int, Expr] | None = None,
   *,
   partition_count: Expr | None = None,
-) -> Expr:
-  """Roughly how many inner iterations one run of ``block`` costs, as an
-  expression that can be evaluated before the block's loop starts (so not in
-  terms of ``bound``, the loop's own variables, or anything the block defines)."""
+) -> tuple[Expr, bool]:
+  """Return ``(est, uniform_known)`` for one iteration of ``block``.
+
+  ``est`` is a pre-loop estimate expression (not referencing ``bound`` or anything
+  defined inside ``block``). ``uniform_known`` is ``True`` only when every nested
+  loop inside ``block`` has statically bounded, non-skewed trip counts (no ``While``,
+  data-dependent CSR/ragged spans, triangular bounds, or conditional loops); when
+  ``False``, CPU chunking uses dynamic ``nthreads * 4`` scheduling instead of
+  work-proportional static chunking.
+  """
   base_defs = {**defs, **extent_bounds} if extent_bounds else defs
   inner = {v.uid for s in ir.walk_stmts(block) for v in ir.stmt_defs(s)} | {v.uid for v in bound}
   if extent_bounds:
     inner |= extent_bounds.keys()
+  uniform = True
 
   def known(e: Expr, cur_defs: dict[int, Expr], cur_inner: set[int]) -> Expr:
+    nonlocal uniform
     out = outer_expr(cur_defs, e, cur_inner)
     if out is not None:
       return imax(out, 1)
@@ -310,6 +340,7 @@ def work(
       out_lhs = outer_expr(cur_defs, tri.args[0], cur_inner)
       if out_lhs is not None:
         return imax(idiv(out_lhs, Const(2, I)), ONE)
+    uniform = False
     return Const(8, I)
 
   def _nonneg_max(a: Expr, b: Expr) -> Expr:
@@ -332,8 +363,12 @@ def work(
     cur_defs: dict[int, Expr] = base_defs,
     cur_inner: set[int] = inner,
   ) -> Expr:
+    nonlocal uniform
     caps = tile_caps or {}
     total: Expr = ZERO
+    scalar_w = _scalar_op_weight(stmts)
+    if scalar_w > 0:
+      total = Const(scalar_w, I)
     for s in stmts:
       if isinstance(s, ForRange):
         span = isub(s.stop, s.start)
@@ -357,6 +392,9 @@ def work(
                   break
           if k_span is None and partition_count is not None and len(bound) == 1:
             k_span = _partition_span(s, cur_defs, cur_inner, bound[0], partition_count)
+            if k_span is not None:
+              # Variable-length CSR/ragged rows skew across outer iterations.
+              uniform = False
           span_est = imax(k_span, ONE) if k_span is not None else known(span, cur_defs, cur_inner)
           body_c = cost(s.body, caps, cur_defs, cur_inner)
           w = (
@@ -365,8 +403,11 @@ def work(
             else imul(span_est, body_c)
           )
       elif isinstance(s, While):
+        uniform = False
         w = imul(Const(8, I), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, If):
+        if depth(s.then) > 0 or depth(s.orelse) > 0:
+          uniform = False
         w = _nonneg_max(cost(s.then, caps, cur_defs, cur_inner), cost(s.orelse, caps, cur_defs, cur_inner))
       elif isinstance(s, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
         w = imul(known(iprod(s.shape), cur_defs, cur_inner), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
@@ -392,6 +433,7 @@ def work(
       elif isinstance(s, (ir.IndexFilter, ir.IndexScan)):
         w = imul(known(s.n, cur_defs, cur_inner), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, ir.IndexExpand):
+        uniform = False
         w = imul(
           known(s.n, cur_defs, cur_inner),
           _nonneg_max(
@@ -410,7 +452,21 @@ def work(
       total = _add_cost(total, w)
     return total
 
-  return imax(cost(block), 1)
+  return imax(cost(block), 1), uniform
+
+
+def work(
+  defs: dict[int, Expr],
+  block: list,
+  bound: tuple[Var, ...] = (),
+  extent_bounds: dict[int, Expr] | None = None,
+  *,
+  partition_count: Expr | None = None,
+) -> Expr:
+  """Roughly how many inner iterations one run of ``block`` costs, as an
+  expression that can be evaluated before the block's loop starts (so not in
+  terms of ``bound``, the loop's own variables, or anything the block defines)."""
+  return _work_info(defs, block, bound, extent_bounds, partition_count=partition_count)[0]
 
 
 def pure_defs(fn_body: list) -> dict[int, Expr]:
@@ -473,7 +529,13 @@ def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_fl
 
 
 def lower_map(
-  lp: Loops, s: ir.IndexMap, *, target=None, in_seq_loop: bool = False, inner_work: Expr | None = None
+  lp: Loops,
+  s: ir.IndexMap,
+  *,
+  target=None,
+  in_seq_loop: bool = False,
+  inner_work: Expr | None = None,
+  inner_work_uniform: bool = True,
 ) -> None:
   shape = tuple(lp.tmp(d, "n") for d in s.shape)
   if s.ordered or not _is_parallel(s):
@@ -488,12 +550,15 @@ def lower_map(
   nesting = depth(s.body)
   heavy = nesting > 0
   is_cpu = target is None or not target.is_gpu
+  uniform_work = inner_work_uniform
   if heavy and inner_work is None:
     count = total if is_cpu and nesting > 1 else None
-    inner_work = work(lp.defs, s.body, s.index, partition_count=count)
-  est = lp.tmp(inner_work, "work") if heavy and inner_work is not None else None
-  if is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24:
-    guard = _cpu_par_guard(lp, total, heavy, est, PAR_NESTED_MAP_MIN_WORK)
+    inner_work, uniform_work = _work_info(lp.defs, s.body, s.index, partition_count=count)
+  need_guard = is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24
+  est_guard = lp.tmp(inner_work, "work") if heavy and inner_work is not None and (uniform_work or need_guard) else None
+  est = est_guard if uniform_work else None
+  if need_guard:
+    guard = _cpu_par_guard(lp, total, heavy, est_guard, PAR_NESTED_MAP_MIN_WORK)
     if isinstance(guard, Const) and not guard.value:
       lp.nest(shape, s.index, s.body, s.scope, simd=True)
       return
@@ -1209,8 +1274,8 @@ def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
     ]
     lp.emit(ForRange(ci, ONE, n1, ONE, sblk, Scope("loop")))
   else:
-    w_count = work(lp.defs, s.count_body, (s.index,))
-    lp.parallel(n, lambda inner, _c, st, sp: count_range(inner, st, sp), loc=s.loc, work=w_count)
+    w_count, u_count = _work_info(lp.defs, s.count_body, (s.index,))
+    lp.parallel(n, lambda inner, _c, st, sp: count_range(inner, st, sp), loc=s.loc, work=w_count if u_count else None)
 
     # Parallel in-place inclusive scan on offsets[1..n]
     is_gpu = target is not None and target.is_gpu
@@ -1289,8 +1354,8 @@ def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
   if not _is_parallel(s):
     emit_range(lp, ZERO, n)
   else:
-    w_emit = imul(Const(4, I), work(lp.defs, s.emit_body, (s.index, s.emit_index)))
-    lp.parallel(n, lambda inner, _c, st, sp: emit_range(inner, st, sp), loc=s.loc, heavy=True, work=w_emit)
+    # Variable-length ragged emit: use dynamic scheduling (cost = 0) to balance skewed rows.
+    lp.parallel(n, lambda inner, _c, st, sp: emit_range(inner, st, sp), loc=s.loc, heavy=True, work=None)
 
 
 # ---------------------------------------------------------------------------
@@ -4510,7 +4575,11 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
       extent_bounds[e.uid] = ONE
     else:
       extent_bounds[e.uid] = imin(b, d)
-  est = lp.tmp(work(defs, s.body, s.origin, extent_bounds), "work") if heavy else None
+  if heavy:
+    w_tile, u_tile = _work_info(defs, s.body, s.origin, extent_bounds)
+    est = lp.tmp(w_tile, "work") if u_tile else None
+  else:
+    est = None
 
   def chunk_body(inner: Loops, _chunk, start: Expr, stop: Expr) -> None:
     flat = Var("tile", I)
@@ -4693,7 +4762,11 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     indices = tuple(cl.var(v) for v in s.index)
     body = iteration(cl, dests, atomic=True)
     heavy = depth(s.body) > 0
-    est = lp.tmp(work(lp.defs, s.body, s.index), "work") if heavy else None
+    if heavy:
+      w_sc, u_sc = _work_info(lp.defs, s.body, s.index)
+      est = lp.tmp(w_sc, "work") if u_sc else None
+    else:
+      est = None
     lp.parallel(
       total,
       lambda sub, ch, a, b: sub.chunk(shape, indices, a, b, body, cl.scope(s.scope), simd=False),
@@ -4981,7 +5054,8 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     ]
     inner.emit(ForRange(c, ZERO, nchunks, ONE, c_body, Scope("loop"), simd=False))
 
-  sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc, work=nchunks)
+  combine_work = imul(nchunks, Const(max(len(s.updates), 1), I))
+  sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc, work=combine_work)
   par.extend(ir.Release(buf) for buf in private)
   # Buffer setup and cleanup grow with the owning scope. In small functions
   # the entry itself stays optimized, so an extra worker just adds build cost.
@@ -6674,17 +6748,25 @@ def lower_block(
       # row fragments. Preserve the shape product before the generic loop
       # estimator loses both extents and can serialize an expensive map.
       inner_work = None
+      inner_work_uniform = True
       if (
         (target is None or not target.is_gpu)
         and _is_parallel(s)
         and not s.ordered
         and any(isinstance(t, ir.IndexReduce) and len(t.shape) > 1 for t in s.body)
       ):
-        inner_work = work(defs, s.body, s.index)
+        inner_work, inner_work_uniform = _work_info(defs, s.body, s.index)
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
       )
-      lower_map(Loops(out, defs, owner), s, target=target, in_seq_loop=in_seq_loop, inner_work=inner_work)
+      lower_map(
+        Loops(out, defs, owner),
+        s,
+        target=target,
+        in_seq_loop=in_seq_loop,
+        inner_work=inner_work,
+        inner_work_uniform=inner_work_uniform,
+      )
       continue
     if isinstance(s, ir.IndexFilter):
       s.body[:] = lower_block(

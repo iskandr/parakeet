@@ -32,41 +32,40 @@ PARAKEET_EXPORT int64_t test_chunks(int64_t nthreads, int64_t grain, int64_t tot
   fn.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int64]
   fn.restype = ctypes.c_int64
 
-  # Small nested loops serialize cleanly instead of exploding to nthreads * 4
-  assert fn(32, 8192, 18000, 0, -3) == 1
+  # Small nested loops (total * inner <= grain * 4) serialize cleanly
+  assert fn(32, 8192, 10000, 0, -3) == 1
   assert fn(32, 8192, 3000, 0, -6) == 1
   assert fn(32, 8192, 3, 1, -3) == 1
 
   # Medium nested loops scale smoothly <= nthreads (avoiding dynamic queue & false sharing)
   c_bottleneck_0 = fn(32, 8192, 512, 0, -767)
   c_bottleneck_1 = fn(32, 8192, 1024, 0, -511)
-  assert 2 <= c_bottleneck_0 <= 12
-  assert 2 <= c_bottleneck_1 <= 16
+  assert 16 <= c_bottleneck_0 <= 32
+  assert 16 <= c_bottleneck_1 <= 32
 
-  # Uniform medium-large nested loops (e.g. 2048x2048 GEMV) take 1 static chunk per core
-  assert fn(32, 8192, 2048, 0, -2048) == 32
+  # Saturated medium nested loops (e.g. 18000 x 31 exp/sqrt) take 1 static chunk per core
+  assert fn(32, 8192, 18000, 0, -31) == 32
 
-  # Heavy per-iteration skewed loops (e.g. Mandelbrot rows, periodic neighbors) keep 4x dynamic balancing
+  # Heavy per-iteration or large total nested loops (tw >= nthreads * 2) keep 4x dynamic balancing
   # (want=128 -> size=ceil(1000/128)=8 -> ceil(1000/8)=125 chunks)
   assert fn(32, 8192, 1000, 0, -100000) == 125
-
-  # Huge total nested work (tw >= nthreads * 8) keeps 4x dynamic balancing
+  assert fn(32, 8192, 2048, 0, -2048) == 128
   assert fn(32, 8192, 65536, 0, -512) == 128
 
   # Unknown heavy loops (cost == 0) preserve full parallelism bounded by total
   assert fn(32, 8192, 16, 0, 0) == 16
+  assert fn(32, 8192, 64, 0, 0) == 64
   assert fn(32, 8192, 1000, 0, 0) == 125
 
   # Explicit small grain (< 1024) preserves fine-grained multi-chunk test behavior
   assert fn(4, 1, 64, 0, -2) == 16
   assert fn(4, 1, 64, 0, 1) == 4
 
-  # Flat maps (cost > 0): tiny L2-resident loops stay serial, large arrays saturate all cores
-  assert fn(32, 8192, 18000, 0, 1) == 1
-  assert fn(32, 8192, 54000, 0, 1) == 1
-  assert fn(32, 8192, 1048576, 0, 1) == 32
-  # Costly flat maps (e.g. exp/trig) parallelize at smaller sizes
-  assert fn(32, 8192, 32768, 0, 4) >= 4
+  # Flat maps (cost > 0) keep exact grain scaling so 200k-500k loops saturate 32 cores
+  assert fn(32, 8192, 4096, 0, 1) == 1
+  assert fn(32, 8192, 54000, 0, 1) == 6
+  assert fn(32, 8192, 500000, 0, 1) == 32
+  assert fn(32, 8192, 32768, 0, 4) >= 16
 
 
 def test_nested_bool_reduction_emits_uint8_simd():
@@ -198,8 +197,75 @@ def test_scatter_unflattens_reshaped_nd_inputs_and_edge_cases():
       msg_pass(h0, np.array([99], dtype=np.int64), np.array([0], dtype=np.int64))
 
 
-def test_compiled_gemv_and_tiny_gemm_avoid_blas_thread_churn(monkeypatch):
-  """Contiguous row-major GEMV and tiny GEMMs execute inline without toggling BLAS thread pools."""
+def test_irregular_and_expensive_scalar_work_estimation():
+  """Irregular/unknown-bound nested loops keep dynamic cost=0, while uniform loops weight exp/sqrt."""
+
+  @par.jit
+  def csr_spmv(offs, cols, vals, x):
+    n = len(offs) - 1
+    out = np.empty(n, dtype=np.float64)
+
+    def _row(i):
+      s = 0.0
+      for e in range(offs[i], offs[i + 1]):
+        s += vals[e] * x[cols[e]]
+      out[i] = s
+
+    par.parfor(_row, n)
+    return out
+
+  @par.jit
+  def chunked_parfor(X):
+    n, d = X.shape
+    n_chunks = 64
+    chunk = (n + n_chunks - 1) // n_chunks
+    out = np.zeros(n_chunks, dtype=np.float64)
+
+    def _c(c):
+      lo = c * chunk
+      hi = lo + chunk
+      if hi > n:
+        hi = n
+      s = 0.0
+      for i in range(lo, hi):
+        for j in range(d):
+          s += X[i, j]
+      out[c] = s
+
+    par.parfor(_c, n_chunks)
+    return out
+
+  @par.jit
+  def radial_weight(disp):
+    r2 = np.sum(disp * disp, axis=1)
+    return np.exp(-r2) / np.sqrt(r2)
+
+  rng = np.random.default_rng(41)
+  offs = np.array([0, 2, 5, 6, 10], dtype=np.int64)
+  cols = rng.integers(0, 4, size=10, dtype=np.int64)
+  vals = rng.normal(size=10)
+  x = rng.normal(size=4)
+  X = rng.normal(size=(256, 8))
+  disp = rng.normal(size=(512, 3)) + 2.0
+
+  with par.options(backend="multicore", num_threads=4):
+    sp_csr = csr_spmv.specialize(offs, cols, vals, x)
+    assert ", 0, INT64_C(0), 0);" in sp_csr.source
+
+    sp_chk = chunked_parfor.specialize(X)
+    assert "parakeet_num_chunks(rt, INT64_C(64), 0, INT64_C(0), 0);" in sp_chk.source
+
+    sp_rad = radial_weight.specialize(disp)
+    # Scalar exp/sqrt/div weight (28) is added to inner axis dim (3)
+    assert "INT64_C(28) +" in sp_rad.source
+
+    np.testing.assert_allclose(np.asarray(chunked_parfor(X)).sum(), X.sum(), rtol=1e-12)
+    r2_ref = np.sum(disp * disp, axis=1)
+    np.testing.assert_allclose(np.asarray(radial_weight(disp)), np.exp(-r2_ref) / np.sqrt(r2_ref), rtol=1e-12)
+
+
+def test_tiny_gemm_inline_avoids_blas_thread_churn(monkeypatch):
+  """Tiny GEMMs (flops <= 16384) execute inline without toggling BLAS thread pools."""
   if blas.find() is None:
     pytest.skip("CPU BLAS unavailable")
 
@@ -225,20 +291,12 @@ def test_compiled_gemv_and_tiny_gemm_avoid_blas_thread_churn(monkeypatch):
   monkeypatch.setattr(blas, "thread_ctrl", lambda: ctypes.addressof(ctrl))
 
   @par.jit
-  def matvec(a, v):
-    return a @ v
-
-  @par.jit
   def tiny_mm(a, b):
     return a @ b
 
   rng = np.random.default_rng(31)
   with par.options(backend="multicore", num_threads=4, blas=True, verify=True):
     for dt, tol in ((np.float32, 1e-4), (np.float64, 1e-11)):
-      for m, k in ((0, 17), (13, 0), (19, 31), (513, 257), (1024, 512)):
-        a = rng.normal(size=(m, k)).astype(dt)
-        v = rng.normal(size=(k,)).astype(dt)
-        np.testing.assert_allclose(np.asarray(matvec(a, v)), a @ v, rtol=tol, atol=tol)
       for m, k, n in ((3, 3, 3), (1000, 3, 3), (16, 16, 16)):
         a = rng.normal(size=(m, k)).astype(dt)
         b = rng.normal(size=(k, n)).astype(dt)

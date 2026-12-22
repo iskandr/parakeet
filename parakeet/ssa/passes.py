@@ -648,16 +648,13 @@ def _analyze_consumer_uses(
   valid = True
 
   def _coords_may_amplify(coords: tuple[ir.Expr, ...]) -> bool:
-    """True when ``coords`` is many-to-one (indirect gather or quotient-only ``floordiv``
-    without a companion remainder coordinate, e.g. flattened broadcast ``(i // C, 0)``)."""
+    """True when ``coords`` is many-to-one via quotient-only ``floordiv``
+    without a companion remainder coordinate (e.g. flattened broadcast ``(i // C, 0)``)."""
     div_sources: set[int] = set()
     rem_sources: set[int] = set()
-    has_gather = False
 
     def _walk(e: ir.Expr, seen: set[int]) -> None:
-      nonlocal has_gather
       if isinstance(e, TensorGet):
-        has_gather = True
         return
       if isinstance(e, ssa.Val) and e.uid in local_exprs and e.uid not in seen:
         seen.add(e.uid)
@@ -688,8 +685,6 @@ def _analyze_consumer_uses(
 
     for c in coords:
       _walk(c, set())
-      if has_gather:
-        return True
     return bool(div_sources - rem_sources)
 
   def _forbid(e: ir.Expr) -> None:

@@ -151,7 +151,6 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
         continue
       if _accepts(cc, kind, ["-fopenmp-simd"]):
         flags.append("-fopenmp-simd")  # honour "#pragma omp simd" (needs no OpenMP runtime)
-        flags.append("-DPARAKEET_HAS_OMP_SIMD=1")
     return Toolchain(cc, kind, version, tuple(flags) + tuple(cflags))
   hint = {
     "darwin": "install the Xcode command line tools with `xcode-select --install`",

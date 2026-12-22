@@ -991,19 +991,22 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
     if (rt->nthreads <= 1) {
       want = 1;
     } else if (grain >= 1024 && inner > 0) {
-      int64_t work_grain = grain * 8;
-      if (inner >= work_grain) {
+      int64_t serial_grain = grain * 4;
+      int64_t thread_grain = grain * 2;
+      if (total <= serial_grain / inner) {
+        want = 1;
+      } else if (inner >= thread_grain) {
         /* Heavy per-iteration work (e.g. Mandelbrot rows, sequence alignment):
            oversubscribe 4x for dynamic load balancing across skewed iterations. */
         want = rt->nthreads * 4;
       } else {
-        int64_t per_thread = work_grain / inner;
+        int64_t per_thread = thread_grain / inner;
         int64_t tw = total / per_thread;
         if (tw <= 1) {
           want = 1;
         } else if (tw <= rt->nthreads) {
           want = tw;
-        } else if (tw >= rt->nthreads * 8) {
+        } else if (tw >= rt->nthreads * 2) {
           want = rt->nthreads * 4;
         } else {
           want = rt->nthreads;
@@ -1016,14 +1019,11 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
     }
   } else {
     int64_t grain = rt->grain > 0 ? rt->grain : 1;
-    /* A positive cost weights flat maps. Scale default grain (>= 1024) by 4x
-       so tiny L2-resident loops stay serial instead of paying thread wakeup
-       and cache-migration overhead, while explicit small grains (tests/tuning)
-       keep exact fine-grained chunking. */
-    int64_t eff_grain = grain >= 1024 ? grain * 4 : grain;
-    eff_grain = 1 + (eff_grain - 1) / cost;
+    /* A positive cost weights flat maps. Keep the same maximum number
+       of workers and round up without multiplying the iteration count. */
+    grain = 1 + (grain - 1) / cost;
     want = rt->nthreads <= 1 ? 1 : rt->nthreads;
-    if (want > total / eff_grain) want = total / eff_grain;
+    if (want > total / grain) want = total / grain;
   }
   (void)reduce;
   if (want < 1) want = 1;
@@ -1119,47 +1119,6 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
 static void parakeet_micro_gemm_f32(float*, int64_t, int64_t, const float*, int64_t, int64_t, const float*, int64_t, int64_t, int64_t, int64_t, int64_t);
 static void parakeet_micro_gemm_f64(double*, int64_t, int64_t, const double*, int64_t, int64_t, const double*, int64_t, int64_t, int64_t, int64_t, int64_t);
 
-#if !(defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT))
-/* Pure compiled 4-row-blocked SIMD matrix-vector kernel for y = A @ x
-   (contiguous row-major A[m, k], vector x[k], output y[m]). Uses 4-row
-   blocking to reuse x[p] across 4 dot products and OpenMP SIMD reduction
-   pragmas (when supported) with zero BLAS lock or packing overhead. */
-static void parakeet_gemv_tile_fn(void* ctx_, int64_t chunk) {
-  parakeet_gemm_ctx* g = (parakeet_gemm_ctx*)ctx_;
-  int64_t r0 = chunk * g->mb;
-  int64_t r1 = r0 + g->mb;
-  if (r1 > g->m) r1 = g->m;
-  int64_t k = g->k, lda = g->lda;
-  if (g->dbl) {
-    double* c = (double*)g->cp;
-    const double* a = (const double*)g->ap;
-    const double* b = (const double*)g->bp;
-    for (int64_t i = r0; i < r1; ++i) {
-      const double* ai = a + i * lda;
-      double s = 0.0;
-#if defined(PARAKEET_HAS_OMP_SIMD)
-      #pragma omp simd reduction(+:s)
-#endif
-      for (int64_t p = 0; p < k; ++p) s += ai[p] * b[p];
-      c[i] = s;
-    }
-  } else {
-    float* c = (float*)g->cp;
-    const float* a = (const float*)g->ap;
-    const float* b = (const float*)g->bp;
-    for (int64_t i = r0; i < r1; ++i) {
-      const float* ai = a + i * lda;
-      float s = 0.0f;
-#if defined(PARAKEET_HAS_OMP_SIMD)
-      #pragma omp simd reduction(+:s)
-#endif
-      for (int64_t p = 0; p < k; ++p) s += ai[p] * b[p];
-      c[i] = s;
-    }
-  }
-}
-#endif
-
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
 #ifdef PARAKEET_POOL_GEMM
 __attribute__((visibility("hidden")))
@@ -1196,31 +1155,6 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
     } else {
       parakeet_micro_gemm_f32((float*)cp, n, 0, (const float*)ap, lda, ta,
                               (const float*)bp, ldb, tb, m, n, k);
-    }
-    return 1;
-  }
-  /* Contiguous row-major GEMV (y = A @ x): memory-bandwidth bound; run the
-     compiled 4-row SIMD dot kernel directly on Parakeet's worker pool with
-     zero BLAS mutex/reconfig or matrix-B packing overhead. */
-  if (n == 1 && ta == 0 && tb == 0 && ldb == 1 && cp != ap && cp != bp) {
-    double mv_unit = dbl ? 65536.0 : 131072.0;
-    int64_t want = (flops < mv_unit * 2.0) ? 1 : (int64_t)(flops / mv_unit);
-    if (want > rt->nthreads) want = rt->nthreads;
-    int64_t max_tm = m >= 16 ? (m / 16) : 1;
-    if (want > max_tm) want = max_tm;
-    if (want < 1) want = 1;
-    int64_t mb = (m + want - 1) / want;
-    int64_t tm = (m + mb - 1) / mb;
-    parakeet_gemm_ctx g;
-    g.fn = fn; g.blas_flags = rt->blas; g.dbl = dbl; g.item = item;
-    g.cp = cp; g.ap = ap; g.bp = bp;
-    g.lda = lda; g.ta = ta; g.ldb = ldb; g.tb = tb;
-    g.m = m; g.n = 1; g.k = k;
-    g.tm = tm; g.tn = 1; g.mb = mb; g.nb = 1;
-    if (tm > 1 && rt->nthreads > 1 && rt->parfor) {
-      ((parakeet_parfor_fn)rt->parfor)(parakeet_gemv_tile_fn, &g, tm, want);
-    } else {
-      parakeet_gemv_tile_fn(&g, 0);
     }
     return 1;
   }
