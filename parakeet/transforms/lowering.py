@@ -156,7 +156,7 @@ class Loops:
         kind,
         loc,
         heavy,
-        work if kind == "map" else None,
+        work if (kind == "map" or heavy) else None,
         shared_tile=shared_tile,
         monoidal_tile=monoidal_tile,
         warp_reduce=warp_reduce,
@@ -605,7 +605,13 @@ def hint(s: ir.IndexReduce, accs: list[Var]):
   if s.where is not None:
     return None
   op = s.folds[0].op
-  if op in ("add", "mul") and all(f.op == op and not f.combine and not f.carries for f in s.folds):
+  if not all(f.op == op and not f.combine and not f.carries for f in s.folds):
+    return None
+  if op in ("add", "mul"):
+    return (op, list(accs))
+  if op in ("or", "and", "bor", "band", "bxor") and all(f.a.type.kind in "biu" for f in s.folds):
+    return (op, list(accs))
+  if op in ("min", "max") and all(f.a.type.kind in "iu" for f in s.folds):
     return (op, list(accs))
   return None
 
@@ -4531,7 +4537,7 @@ PRIVATIZE_MAX = 65536  # legacy export: small-dest threshold per single update
 _OUTLINE_MIN_BUFFERS = 16
 PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 PRIVATIZE_MAX_BYTES = 24 * 1024 * 1024  # total L2/L3-friendly scratch budget across private thread copies
-PRIVATIZE_MIN_OPS_PER_BIN = 1  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
+PRIVATIZE_MIN_OPS_PER_BIN = 4  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
 
 
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
@@ -4975,7 +4981,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     ]
     inner.emit(ForRange(c, ZERO, nchunks, ONE, c_body, Scope("loop"), simd=False))
 
-  sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc)
+  sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc, work=nchunks)
   par.extend(ir.Release(buf) for buf in private)
   # Buffer setup and cleanup grow with the owning scope. In small functions
   # the entry itself stays optimized, so an extra worker just adds build cost.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.55.3
+
+- Replaced binary `1` vs. `4 × nthreads` chunking in `parakeet_num_chunks` with smooth work-proportional thread scaling for small and medium nested CPU loops (preserving 4× dynamic oversubscription for heavy or skewed per-iteration workloads), raised default flat-map effective grain so L2-resident loops avoid thread-wakeup overhead, added a static 1-chunk-per-thread OpenMP dispatch fast path in `parakeet_rt_parallel_for` eliminating `schedule(dynamic, 1)` queue contention, and passed explicit inner work counts on `IndexScatter` combine loops and reduction-interchange loops alongside a `4×` privatization amortization threshold ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Fixed nested SIMD induction-variable tracking in `HostEmitter` and added `uint8_t` bitwise reduction lowering for pure boolean `any`/`all` (`or`/`and`) reductions, unlocking full byte-width SIMD vectorization on boolean index networks ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Added a pure-compiled SIMD row-major matrix-vector (`GEMV`) fast path and tiny-GEMM inline microkernel dispatch inside `parakeet_gemm` so memory-bandwidth-bound matrix-vector products scale across all CPU cores without BLAS mutex or thread-pool reconfiguration overhead ([#652](https://github.com/iskandr/parakeet/issues/652)).
+- Materialized expensive pointwise delayed expressions before expanding broadcasts (with matching many-to-one amplification guards in `ssa_fuse_vertical`) and unflattened reshaped N-D `scatter_reduce` / `scatter_add` inputs back into N-D `IndexScatter` loops to eliminate per-element `floordiv` arithmetic and redundant gather-check loops ([#652](https://github.com/iskandr/parakeet/issues/652)).
+
 ## 1.55.2
 
 - Added pure-compiled CUDA parallel 4-bit warp-ballot LSD radix `argsort` (with active-nibble `diff_mask` skipping, multi-level warp-shuffle prefix scans, and full GPU residency without host downloads or vendor library dependencies) alongside upgraded CPU parallel radix `argsort` using slab-pooled scratch buffers, parallel key extraction, zero-copy direct output landing, and active-byte pass skipping ([#649](https://github.com/iskandr/parakeet/issues/649), [#650](https://github.com/iskandr/parakeet/issues/650)).

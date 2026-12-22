@@ -644,7 +644,53 @@ def _analyze_consumer_uses(
   res_uids = set(res_index)
   prod_rank = len(prod.shape)
   sites: list[_VerticalUseInfo] = []
+  local_exprs: dict[int, ir.Expr] = {}
   valid = True
+
+  def _coords_may_amplify(coords: tuple[ir.Expr, ...]) -> bool:
+    """True when ``coords`` is many-to-one (indirect gather or quotient-only ``floordiv``
+    without a companion remainder coordinate, e.g. flattened broadcast ``(i // C, 0)``)."""
+    div_sources: set[int] = set()
+    rem_sources: set[int] = set()
+    has_gather = False
+
+    def _walk(e: ir.Expr, seen: set[int]) -> None:
+      nonlocal has_gather
+      if isinstance(e, TensorGet):
+        has_gather = True
+        return
+      if isinstance(e, ssa.Val) and e.uid in local_exprs and e.uid not in seen:
+        seen.add(e.uid)
+        _walk(local_exprs[e.uid], seen)
+        return
+      if isinstance(e, ir.Prim):
+        if e.op == "floordiv" and len(e.args) == 2 and _const_int(e.args[1]) != 1:
+          if isinstance(e.args[0], ir.Var):
+            div_sources.add(e.args[0].uid)
+          else:
+            div_sources.add(-1)
+        elif e.op == "mod" and len(e.args) == 2 and _const_int(e.args[1]) != 1:
+          if isinstance(e.args[0], ir.Var):
+            rem_sources.add(e.args[0].uid)
+          else:
+            rem_sources.add(-1)
+        elif e.op == "sub" and len(e.args) == 2 and isinstance(e.args[0], ir.Var):
+          # Standard unravel remainder: `i - (i // d) * d`
+          rhs = e.args[1]
+          if isinstance(rhs, ssa.Val) and rhs.uid in local_exprs:
+            rhs = local_exprs[rhs.uid]
+          if isinstance(rhs, ir.Prim) and rhs.op == "mul":
+            rem_sources.add(e.args[0].uid)
+        for a in e.args:
+          _walk(a, seen)
+      elif isinstance(e, ir.Cast):
+        _walk(e.arg, seen)
+
+    for c in coords:
+      _walk(c, set())
+      if has_gather:
+        return True
+    return bool(div_sources - rem_sources)
 
   def _forbid(e: ir.Expr) -> None:
     nonlocal valid
@@ -684,7 +730,7 @@ def _analyze_consumer_uses(
         coord_vars: set[int] = set()
         for c in e.coords:
           coord_vars.update(_dep_vars(c, local_deps))
-        amplified = any(u not in coord_vars for u in loop_vars)
+        amplified = any(u not in coord_vars for u in loop_vars) or _coords_may_amplify(e.coords)
         sites.append(
           _VerticalUseInfo(
             tensor_uid=e.tensor.uid,
@@ -739,6 +785,7 @@ def _analyze_consumer_uses(
         return
       if isinstance(st, ssa.Const):
         _scan_expr(st.value, loop_vars, in_reduce, in_scatter_guarded, in_expand_emit, top_straight, local_deps)
+        local_exprs[st.result.uid] = st.value
         deps = _dep_vars(st.value, local_deps)
         if deps:
           local_deps[st.result.uid] = deps
