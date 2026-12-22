@@ -166,9 +166,10 @@ class CudaDLPackBuffer(DeviceArray):
     *,
     owner,
     device_id: int | None = None,
+    check_device: bool = True,
   ):
     """Borrow a CUDA tensor directly from ``data_ptr()`` without DLPack or CuPy overhead."""
-    if device_id is not None:
+    if device_id is not None and check_device:
       cp = getattr(getattr(device, "driver", None), "cp", None)
       if cp is None:
         import cupy as cp

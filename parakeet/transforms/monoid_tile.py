@@ -8629,8 +8629,6 @@ def _tile_pairwise_cpu(
     else None
   )
   choose_direct = None
-  if pw_plan is not None and pw_plan.score_op == "dot" and cpu_blas:
-    pw_plan = replace(pw_plan, aux_exprs={**pw_plan.aux_exprs, "_bn": Const(256, I)})
   if pw_plan is not None and pw_plan.score_op == "sqdist" and not pw_plan.stages:
     direct_rows = ROWS
     if not cpu_blas:
@@ -8648,7 +8646,7 @@ def _tile_pairwise_cpu(
         # once outside the parallel loops when the interval spans both.
         choose_direct = cmp("lt", pw_plan.k_dim, Const(CPU_DISTANCE_BLAS_MIN_K, I))
   bm_rows = 32 if pw_plan is not None else direct_rows
-  bn_cols = int(pw_plan.aux_exprs["_bn"].value) if pw_plan is not None else COLUMNS
+  bn_cols = 64 if pw_plan is not None else COLUMNS
 
   body = list(checks)
   if len(refs.shape) == 1:

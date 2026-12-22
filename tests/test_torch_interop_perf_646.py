@@ -1,7 +1,7 @@
 """Tests for #646 torch_interop performance fixes:
 1. Safe deadlock-free ir.Check support inside GPU ColumnReducePlan (fast-path & general monoid).
 2. CUDA Graph cuBLASLt child-graph recapture bypass (preserving period-2 ping-pong & arena).
-3. Wider CPU pairwise BLAS dot-product score tiles (bn=256)."""
+3. Native torch.Tensor MRU fast path, split-VJP MRU caching, and borrow_ptr check_device=False."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 import parakeet as par
-from parakeet.backends import blas
 from parakeet.backends.ptx import emit_ptx_entry_body
 from parakeet.syntax import ir
 
@@ -412,24 +411,102 @@ def test_cuda_graph_cublaslt_child_recapture_bypasses_graph(monkeypatch):
     lib.parakeet_cu_release_cached(1)
 
 
-def test_cpu_pairwise_dot_tile_widens_bn_256():
-  """CPU pairwise BLAS dot-product reductions use bn=256 tiles and handle arbitrary tail widths."""
-  if blas.find() is None:
-    pytest.skip("CPU BLAS unavailable")
+def test_torch_cuda_buffer_borrow_ptr_check_device_flag():
+  """TorchCudaBuffer.borrow_ptr skips redundant getDevice() when check_device=False."""
+  from parakeet.dlpack import CudaDLPackBuffer
+
+  calls = []
+
+  class FakeRuntime:
+    @staticmethod
+    def getDevice():
+      calls.append(1)
+      return 0
+
+  class FakeCuda:
+    runtime = FakeRuntime
+
+  class FakeCp:
+    cuda = FakeCuda
+
+  class FakeDriver:
+    cp = FakeCp
+
+  class FakeDevice:
+    driver = FakeDriver()
+
+  owner = object()
+  b1 = CudaDLPackBuffer.borrow_ptr(
+    0x1000, (4, 8), (32, 4), np.dtype(np.float32), FakeDevice(), owner=owner, device_id=0, check_device=True
+  )
+  assert len(calls) == 1 and b1._dev_buf._device_id == 0
+  b2 = CudaDLPackBuffer.borrow_ptr(
+    0x2000, (4, 8), (32, 4), np.dtype(np.float32), FakeDevice(), owner=owner, device_id=0, check_device=False
+  )
+  assert len(calls) == 1 and b2._dev_buf._device_id == 0
+
+
+def test_torch_tensor_mru_and_torch_op_split_mru():
+  """Native torch.Tensor calls install and hit JitFunction MRU across shapes, dtypes, and guards."""
+  torch = pytest.importorskip("torch")
+  from parakeet.errors import UnsupportedError
 
   @par.jit
-  def fused_proj(x, w, b):
-    return np.tanh(x @ w.T + b).mean(axis=-1)
+  def matmul_fn(a, b):
+    return a @ b
 
-  rng = np.random.default_rng(647)
-  with par.options(backend="multicore", num_threads=2, blas=True, verify=True):
-    for m, k, n in ((64, 128, 512), (45, 96, 100), (70, 64, 260)):
-      x = rng.standard_normal((m, k), dtype=np.float32)
-      w = rng.standard_normal((n, k), dtype=np.float32)
-      b = rng.standard_normal(n, dtype=np.float32)
-      spec = fused_proj.specialize(x, w, b)
-      if n >= 256:
-        assert "INT64_C(256)" in spec.source
-      got = np.asarray(fused_proj(x, w, b))
-      ref = np.tanh(x.astype(np.float64) @ w.astype(np.float64).T + b.astype(np.float64)).mean(axis=-1)
-      np.testing.assert_allclose(got, ref, rtol=5e-5, atol=5e-5)
+  @par.torch_op
+  def gated_op(x, ids, w):
+    return np.tanh(x[ids] * w)
+
+  gen = torch.Generator().manual_seed(646)
+  a = torch.randn((32, 16), generator=gen, dtype=torch.float32)
+  b = torch.randn((16, 24), generator=gen, dtype=torch.float32)
+  out1 = matmul_fn(a, b)
+  assert matmul_fn._mru is not None, "expected torch.Tensor call to install MRU fast path"
+  mru_entry = matmul_fn._mru
+  out2 = matmul_fn(a, b)
+  assert matmul_fn._mru is mru_entry
+  torch.testing.assert_close(out1, a @ b, rtol=1e-5, atol=1e-5)
+  torch.testing.assert_close(out2, a @ b, rtol=1e-5, atol=1e-5)
+
+  # Dynamic shape change still hits MRU without reinstalling
+  a2 = torch.randn((48, 16), generator=gen, dtype=torch.float32)
+  out3 = matmul_fn(a2, b)
+  assert matmul_fn._mru is mru_entry
+  torch.testing.assert_close(out3, a2 @ b, rtol=1e-5, atol=1e-5)
+
+  # requires_grad=True under grad-enabled must still raise UnsupportedError
+  a_grad = a.clone().requires_grad_(True)
+  with pytest.raises(UnsupportedError):
+    matmul_fn(a_grad, b)
+  with torch.no_grad():
+    out_ng = matmul_fn(a_grad, b)
+    torch.testing.assert_close(out_ng, a @ b, rtol=1e-5, atol=1e-5)
+
+  # Non-contiguous transpose view falls back cleanly and produces exact result
+  out_t = matmul_fn(a, b.T.T)
+  torch.testing.assert_close(out_t, a @ b, rtol=1e-5, atol=1e-5)
+
+  # bfloat16 MRU hit
+  a_bf = (torch.randint(-8, 9, (16, 16), generator=gen).to(torch.bfloat16)) / 8
+  b_bf = (torch.randint(-8, 9, (16, 16), generator=gen).to(torch.bfloat16)) / 8
+  out_bf1 = matmul_fn(a_bf, b_bf)
+  assert matmul_fn._mru is not None
+  out_bf2 = matmul_fn(a_bf, b_bf)
+  torch.testing.assert_close(out_bf1, (a_bf.double() @ b_bf.double()).to(torch.bfloat16), rtol=0, atol=0)
+  torch.testing.assert_close(out_bf2, (a_bf.double() @ b_bf.double()).to(torch.bfloat16), rtol=0, atol=0)
+
+  # torch_op repeated forward+backward hits split_mru cleanly
+  x = torch.randn((64, 16), generator=gen, requires_grad=True)
+  ids = torch.randint(0, 64, (128,), generator=gen)
+  w = torch.randn(16, generator=gen, requires_grad=True)
+  dy = torch.randn((128, 16), generator=gen)
+  for _ in range(3):
+    y = gated_op(x, ids, w)
+    gx, gw = torch.autograd.grad(y, (x, w), dy)
+    y_ref = torch.tanh(x[ids] * w)
+    gx_ref, gw_ref = torch.autograd.grad(y_ref, (x, w), dy)
+    torch.testing.assert_close(y, y_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gx, gx_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(gw, gw_ref, rtol=1e-5, atol=1e-5)

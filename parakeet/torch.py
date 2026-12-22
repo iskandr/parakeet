@@ -70,7 +70,21 @@ def _torch_to_np_dtype(dtype):
   return _TORCH_DTYPE_TO_NP.get(dtype)
 
 
-def from_torch(value):
+def _current_cuda_device_id() -> int:
+  global _CUDA_DEVICE_CLS
+  cuda_cls = _CUDA_DEVICE_CLS
+  if cuda_cls is None:
+    from .backends.cuda import CudaDevice
+
+    cuda_cls = _CUDA_DEVICE_CLS = CudaDevice
+  dev = cuda_cls.get()
+  cp = getattr(getattr(dev, "driver", None), "cp", None)
+  if cp is None:
+    import cupy as cp
+  return int(cp.cuda.runtime.getDevice())
+
+
+def from_torch(value, *, _cuda_device_id: int | None = None):
   """Borrow a dense tensor directly via NumPy (CPU) or ``data_ptr()`` (CUDA)."""
   global _BF16_NP_DTYPE, _CUDA_DEVICE_CLS
   if _TORCH is None:
@@ -104,6 +118,8 @@ def from_torch(value):
     return Tensor(array)
   if dev_type != "cuda":
     raise UnsupportedError(f"unsupported tensor device {dev_type!r}")
+  if _cuda_device_id is not None and dev.index != _cuda_device_id:
+    raise UnsupportedError("CUDA tensor must belong to the current device")
   cuda_cls = _CUDA_DEVICE_CLS
   if cuda_cls is None:
     from .backends.cuda import CudaDevice
@@ -121,6 +137,7 @@ def from_torch(value):
       cuda_cls.get(),
       owner=value,
       device_id=dev.index,
+      check_device=_cuda_device_id is None,
     )
   )
 
@@ -1954,13 +1971,26 @@ def torch_op(fn):
   forward = fn if isinstance(fn, jit) else jit(primal)
   split_cache: dict[tuple, list] = {}
   split_failed: set[tuple] = set()
+  split_mru: list[Any] = [None]
 
   @jit
   def pullback(inputs, cotangent):
     _, grads = _vjp_apply_staged(primal, inputs, cotangent)
     return grads
 
+  def _array_sig(a):
+    if isinstance(a, DeviceArray):
+      return (type(a), a.dtype, a.shape, a.strides, a._device, bool(a.on_device))
+    return (type(a), a.dtype, a.shape, a.strides, bool(a.flags.aligned), bool(a.flags.c_contiguous))
+
   def _lookup_split(arrays, backend):
+    cfg_gen = config.__dict__.get("_gen", 0)
+    mru = split_mru[0]
+    if mru is not None:
+      m_gen, m_be, m_sigs, m_split = mru
+      if cfg_gen == m_gen and backend == m_be and len(arrays) == len(m_sigs):
+        if all(_array_sig(a) == s for a, s in zip(arrays, m_sigs)):
+          return m_split, list(arrays)
     leaves: list = []
     fixups: list = []
     try:
@@ -1969,7 +1999,6 @@ def torch_op(fn):
       return None, None
     if fixups:
       return None, None
-    cfg_gen = config.__dict__.get("_gen", 0)
     key = (cfg_gen, backend, arg_keys)
     if key in split_failed:
       return None, None
@@ -1990,6 +2019,13 @@ def torch_op(fn):
                   break
             if not ok:
               continue
+          if (
+            len(passed) == len(arrays)
+            and all(p is a for p, a in zip(passed, arrays))
+            and not split.fwd_spec.alias_sensitive
+            and not split.fwd_spec.function.order_guards
+          ):
+            split_mru[0] = (cfg_gen, backend, tuple(_array_sig(a) for a in arrays), split)
           return split, passed
     built = compile_split_vjp(forward, arrays, backend)
     if built is None:
@@ -1997,6 +2033,13 @@ def torch_op(fn):
       return None, None
     split, passed = built
     split_cache.setdefault(key, []).insert(0, split)
+    if (
+      len(passed) == len(arrays)
+      and all(p is a for p, a in zip(passed, arrays))
+      and not split.fwd_spec.alias_sensitive
+      and not split.fwd_spec.function.order_guards
+    ):
+      split_mru[0] = (cfg_gen, backend, tuple(_array_sig(a) for a in arrays), split)
     return split, passed
 
   def _run_nograd(inputs):
@@ -2005,7 +2048,8 @@ def torch_op(fn):
     primals = tuple(x.float() if x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs) if amp else inputs
     backend = "cuda" if dev_type == "cuda" else "multicore"
     with torch_stream() if dev_type == "cuda" else nullcontext():
-      arrays = tuple(from_torch(x).values for x in primals)
+      cu_id = _current_cuda_device_id() if dev_type == "cuda" else None
+      arrays = tuple(from_torch(x, _cuda_device_id=cu_id).values for x in primals)
       spec, leaves, _ = forward._prepare(arrays, {}, backend)
       if spec._has_writes:
         raise UnsupportedError("torch_op requires a function with read-only inputs")
@@ -2022,7 +2066,8 @@ def torch_op(fn):
       primals = tuple(x.float() if x.dtype in (torch.float16, torch.bfloat16) else x for x in inputs) if amp else inputs
       ctx.backend = "cuda" if dev_type == "cuda" else "multicore"
       with torch_stream() if dev_type == "cuda" else nullcontext():
-        arrays = tuple(from_torch(x.detach() if x.requires_grad else x).values for x in primals)
+        cu_id = _current_cuda_device_id() if dev_type == "cuda" else None
+        arrays = tuple(from_torch(x.detach() if x.requires_grad else x, _cuda_device_id=cu_id).values for x in primals)
         split, passed = _lookup_split(arrays, ctx.backend)
         if split is not None:
           raw_out, saved_bufs, saved_scalars = split.fwd_spec.run(passed)
@@ -2061,6 +2106,7 @@ def torch_op(fn):
     @once_differentiable
     def backward(ctx, *cotangents):
       with torch_stream() if ctx.backend == "cuda" else nullcontext():
+        cu_id = _current_cuda_device_id() if ctx.backend == "cuda" else None
         split = ctx.split
         if split is not None:
           saved = ctx.saved_tensors
@@ -2069,13 +2115,13 @@ def torch_op(fn):
           out_tensors = saved[n_p:]
           saved_res = ctx._saved_res
           ctx._saved_res = None
-          bwd_leaves = [from_torch(x.detach()).values for x in primal_tensors]
+          bwd_leaves = [from_torch(x.detach(), _cuda_device_id=cu_id).values for x in primal_tensors]
           out_pos = 0
           for kind, idx in split.res_sources:
             if kind == "res":
               bwd_leaves.append(saved_res[idx])
             else:
-              bwd_leaves.append(from_torch(out_tensors[out_pos].detach()).values)
+              bwd_leaves.append(from_torch(out_tensors[out_pos].detach(), _cuda_device_id=cu_id).values)
               out_pos += 1
           bwd_leaves.extend(ctx.saved_scalars)
           for out_i in split.ct_out_indices:
@@ -2085,12 +2131,12 @@ def torch_op(fn):
               ct = torch.zeros(sh, dtype=dt, device=dev)
             elif not ct.is_contiguous():
               ct = ct.contiguous()
-            bwd_leaves.append(from_torch(ct.detach()).values)
+            bwd_leaves.append(from_torch(ct.detach(), _cuda_device_id=cu_id).values)
           grads = split.bwd_spec.run(bwd_leaves)
           return tuple(to_torch(g) if need else None for g, need in zip(grads, ctx.needs_input_grad))
 
-        arrays = tuple(from_torch(x.detach()).values for x in ctx.saved_tensors)
-        cts = tuple(from_torch(x.detach()).values for x in cotangents)
+        arrays = tuple(from_torch(x.detach(), _cuda_device_id=cu_id).values for x in ctx.saved_tensors)
+        cts = tuple(from_torch(x.detach(), _cuda_device_id=cu_id).values for x in cotangents)
         grads = pullback(arrays, cts if ctx.multiple else cts[0], _backend=ctx.backend)
         return tuple(to_torch(g) if need else None for g, need in zip(grads, ctx.needs_input_grad))
 

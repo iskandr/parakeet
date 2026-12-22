@@ -616,7 +616,8 @@ def run_tier(
   script_path.write_text(remote_script, encoding="utf-8")
 
   t_vm_start = time.perf_counter()
-  created_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+  t_utc_start = datetime.now(UTC)
+  created_utc = t_utc_start.strftime("%Y-%m-%dT%H:%M:%SZ")
   timings: dict[str, float] = {}
   created = False
   try:
@@ -730,8 +731,9 @@ def run_tier(
         [gcloud, "compute", "instances", "delete", vm_name, "--zone", zone, *proj_args, "--quiet"],
         check=False,
       )
-    deleted_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    vm_seconds = round(time.perf_counter() - t_vm_start, 2)
+    t_utc_end = datetime.now(UTC)
+    deleted_utc = t_utc_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+    vm_seconds = round(max(time.perf_counter() - t_vm_start, (t_utc_end - t_utc_start).total_seconds()), 2)
     tarball.unlink(missing_ok=True)
     script_path.unlink(missing_ok=True)
     if created and not keep_vm:

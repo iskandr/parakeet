@@ -2804,7 +2804,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
                stream launch; switch immediately to direct stream dispatch (keeping the
                pre-packed scratch arena) when recaptures dominate the graph, otherwise
                probe immediately without waiting for 3 slow replays. */
-            if (total_nodes <= 4 || rt->graph_lt_updates * 16 >= total_nodes) {
+            if (total_nodes <= 4 || rt->graph_lt_updates * 32 >= total_nodes) {
               ap->graph_probe_state = 4; /* decided_stream */
             } else {
               ap->graph_probe_state = 1;
