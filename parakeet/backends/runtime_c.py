@@ -992,7 +992,7 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
       want = 1;
     } else if (grain >= 1024 && inner > 0) {
       int64_t serial_grain = grain * 4;
-      int64_t thread_grain = grain * 2;
+      int64_t thread_grain = grain * 8;
       if (total <= serial_grain / inner) {
         want = 1;
       } else if (inner >= thread_grain) {
@@ -1006,7 +1006,7 @@ PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, i
           want = 1;
         } else if (tw <= rt->nthreads) {
           want = tw;
-        } else if (tw >= rt->nthreads * 2) {
+        } else if (tw >= rt->nthreads * 4) {
           want = rt->nthreads * 4;
         } else {
           want = rt->nthreads;
@@ -1116,8 +1116,10 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
-static void parakeet_micro_gemm_f32(float*, int64_t, int64_t, const float*, int64_t, int64_t, const float*, int64_t, int64_t, int64_t, int64_t, int64_t);
-static void parakeet_micro_gemm_f64(double*, int64_t, int64_t, const double*, int64_t, int64_t, const double*, int64_t, int64_t, int64_t, int64_t, int64_t);
+PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                           parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                           parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                           int64_t m, int64_t n, int64_t k);
 
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
 #ifdef PARAKEET_POOL_GEMM
@@ -1149,14 +1151,7 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
      dispatch or thread-pool lock overhead. */
   if (cp != ap && cp != bp && flops <= 16384.0 &&
       ((m <= 64 && n <= 64 && k <= 64) || n <= 4 || k <= 4 || m <= 4)) {
-    if (dbl) {
-      parakeet_micro_gemm_f64((double*)cp, n, 0, (const double*)ap, lda, ta,
-                              (const double*)bp, ldb, tb, m, n, k);
-    } else {
-      parakeet_micro_gemm_f32((float*)cp, n, 0, (const float*)ap, lda, ta,
-                              (const float*)bp, ldb, tb, m, n, k);
-    }
-    return 1;
+    return parakeet_micro_gemm_acc(rt, dbl, c, c_off, n, 0, a, a_off, lda, ta, b, b_off, ldb, tb, m, n, k);
   }
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (ctrl && ctrl[0] && ctrl[1] && rt->nthreads > 1 && rt->parfor) {
@@ -1940,15 +1935,6 @@ PARAKEET_EXPORT void parakeet_rt_parallel_for(parakeet_body_fn fn, void* ctx, in
   long long c;
   int nt = (int)(nthreads < nchunks ? nthreads : nchunks);
   if (nchunks <= 1 || nt <= 1 || omp_in_parallel()) { parakeet_serial(fn, ctx, nchunks); return; }
-  if (nchunks <= nt) {
-    #pragma omp parallel num_threads(nt)
-    {
-      int64_t tid = (int64_t)omp_get_thread_num();
-      int64_t actual = (int64_t)omp_get_num_threads();
-      for (int64_t i = tid; i < nchunks; i += actual) fn(ctx, i);
-    }
-    return;
-  }
   #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
   for (c = 0; c < nchunks; c++) fn(ctx, (int64_t)c);
 }

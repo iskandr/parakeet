@@ -37,19 +37,21 @@ PARAKEET_EXPORT int64_t test_chunks(int64_t nthreads, int64_t grain, int64_t tot
   assert fn(32, 8192, 3000, 0, -6) == 1
   assert fn(32, 8192, 3, 1, -3) == 1
 
-  # Medium nested loops scale smoothly <= nthreads (avoiding dynamic queue & false sharing)
+  # Medium nested loops scale smoothly <= nthreads (staying within 1 NUMA socket)
   c_bottleneck_0 = fn(32, 8192, 512, 0, -767)
   c_bottleneck_1 = fn(32, 8192, 1024, 0, -511)
-  assert 16 <= c_bottleneck_0 <= 32
-  assert 16 <= c_bottleneck_1 <= 32
+  assert 2 <= c_bottleneck_0 <= 12
+  assert 2 <= c_bottleneck_1 <= 16
 
-  # Saturated medium nested loops (e.g. 18000 x 31 exp/sqrt) take 1 static chunk per core
-  assert fn(32, 8192, 18000, 0, -31) == 32
+  # Medium transcendentals (e.g. 18000 x 27 exp/sqrt) scale within 1 socket instead of serializing
+  c_moments = fn(32, 8192, 18000, 0, -27)
+  assert 4 <= c_moments <= 16
 
-  # Heavy per-iteration or large total nested loops (tw >= nthreads * 2) keep 4x dynamic balancing
-  # (want=128 -> size=ceil(1000/128)=8 -> ceil(1000/8)=125 chunks)
+  # Saturated medium nested loops (2048 x 2048 = 4.2M, tw=64) take 1 chunk per core;
+  # large or heavy-per-iteration loops (tw >= nthreads * 4) keep 4x dynamic balancing
   assert fn(32, 8192, 1000, 0, -100000) == 125
-  assert fn(32, 8192, 2048, 0, -2048) == 128
+  assert fn(32, 8192, 2048, 0, -2048) == 32
+  assert fn(32, 8192, 4096, 0, -2048) == 128
   assert fn(32, 8192, 65536, 0, -512) == 128
 
   # Unknown heavy loops (cost == 0) preserve full parallelism bounded by total
@@ -256,8 +258,8 @@ def test_irregular_and_expensive_scalar_work_estimation():
     assert "parakeet_num_chunks(rt, INT64_C(64), 0, INT64_C(0), 0);" in sp_chk.source
 
     sp_rad = radial_weight.specialize(disp)
-    # Scalar exp/sqrt/div weight (28) is added to inner axis dim (3)
-    assert "INT64_C(28) +" in sp_rad.source
+    # Scalar exp/sqrt weight (24) is added to inner axis dim (3) without penalizing plain divisions
+    assert "INT64_C(24) +" in sp_rad.source
 
     np.testing.assert_allclose(np.asarray(chunked_parfor(X)).sum(), X.sum(), rtol=1e-12)
     r2_ref = np.sum(disp * disp, axis=1)

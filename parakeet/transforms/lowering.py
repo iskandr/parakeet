@@ -227,17 +227,42 @@ def _partition_span(loop: ForRange, defs: dict[int, Expr], inner: set[int], axis
   def zero(e: Expr) -> bool:
     return isinstance(e, Const) and e.value == 0
 
-  # Both range(n) and range(k, n + k) visit n elements.
+  # Both range(n) and range(k, n + k) visit n elements; range(0, n + c) visits n + c.
   size = definition(loop.stop)
-  if not zero(loop.start):
+  extra: Expr | None = None
+  if zero(loop.start):
+    if isinstance(size, ir.Prim) and size.op == "add":
+      a0, a1 = size.args
+      if isinstance(a1, Const) and not isinstance(a1.value, bool) and a1.value >= 0:
+        size, extra = definition(a0), a1
+      elif isinstance(a0, Const) and not isinstance(a0.value, bool) and a0.value >= 0:
+        size, extra = definition(a1), a0
+  else:
     if not (isinstance(size, ir.Prim) and size.op == "add" and isinstance(loop.start, Const)):
       return None
     n, k = size.args
     if not isinstance(k, Const) or k.value != loop.start.value:
       return None
     size = definition(n)
-  if isinstance(size, ir.Prim) and size.op == "max" and zero(size.args[1]):
+  while isinstance(size, ir.Prim) and size.op == "max" and zero(size.args[1]):
     size = definition(size.args[0])
+  if (
+    isinstance(size, ir.Prim)
+    and size.op == "sub"
+    and isinstance(size.args[1], Const)
+    and not isinstance(size.args[1].value, bool)
+  ):
+    lhs = definition(size.args[0])
+    if (
+      isinstance(lhs, ir.Prim)
+      and lhs.op == "add"
+      and isinstance(lhs.args[1], Const)
+      and not isinstance(lhs.args[1].value, bool)
+      and lhs.args[1].value == size.args[1].value
+    ):
+      size = definition(lhs.args[0])
+      while isinstance(size, ir.Prim) and size.op == "max" and zero(size.args[1]):
+        size = definition(size.args[0])
   if not (isinstance(size, ir.Prim) and size.op == "sub" and size.type == I):
     return None
   end, start = size.args
@@ -267,11 +292,12 @@ def _partition_span(loop: ForRange, defs: dict[int, Expr], inner: set[int], axis
   stride = facts.stride_of(a.index, axis)
   if stride is None or not facts.same_expr(stride, ONE) or not facts.same_expr(b.index, iadd(a.index, ONE)):
     return None
-  return idiv(limit, imax(count, ONE))
+  mean = idiv(limit, imax(count, ONE))
+  return mean if extra is None else iadd(mean, extra)
 
 
 def _scalar_op_weight(stmts: list) -> int:
-  """Approximate compute weight of expensive scalar ops (transcendentals, divs) in straight-line statements."""
+  """Approximate compute weight of expensive scalar ops (transcendentals) in straight-line statements."""
   from .analysis import _EXPENSIVE_PRIMS
 
   weight = 0
@@ -284,11 +310,8 @@ def _scalar_op_weight(stmts: list) -> int:
       continue
     for e in exprs:
       for x in ir.walk_expr(e):
-        if isinstance(x, ir.Prim):
-          if x.op in _EXPENSIVE_PRIMS:
-            weight += 12
-          elif x.op in ("div", "mod", "cmod", "floordiv", "ipow"):
-            weight += 4
+        if isinstance(x, ir.Prim) and x.op in _EXPENSIVE_PRIMS:
+          weight += 12
   return weight
 
 
@@ -392,9 +415,6 @@ def _work_info(
                   break
           if k_span is None and partition_count is not None and len(bound) == 1:
             k_span = _partition_span(s, cur_defs, cur_inner, bound[0], partition_count)
-            if k_span is not None:
-              # Variable-length CSR/ragged rows skew across outer iterations.
-              uniform = False
           span_est = imax(k_span, ONE) if k_span is not None else known(span, cur_defs, cur_inner)
           body_c = cost(s.body, caps, cur_defs, cur_inner)
           w = (
@@ -406,8 +426,6 @@ def _work_info(
         uniform = False
         w = imul(Const(8, I), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
       elif isinstance(s, If):
-        if depth(s.then) > 0 or depth(s.orelse) > 0:
-          uniform = False
         w = _nonneg_max(cost(s.then, caps, cur_defs, cur_inner), cost(s.orelse, caps, cur_defs, cur_inner))
       elif isinstance(s, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
         w = imul(known(iprod(s.shape), cur_defs, cur_inner), _nonneg_max(cost(s.body, caps, cur_defs, cur_inner), ONE))
@@ -4606,7 +4624,7 @@ PRIVATIZE_MAX = 65536  # legacy export: small-dest threshold per single update
 _OUTLINE_MIN_BUFFERS = 16
 PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 PRIVATIZE_MAX_BYTES = 24 * 1024 * 1024  # total L2/L3-friendly scratch budget across private thread copies
-PRIVATIZE_MIN_OPS_PER_BIN = 4  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
+PRIVATIZE_MIN_OPS_PER_BIN = 1  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
 
 
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
