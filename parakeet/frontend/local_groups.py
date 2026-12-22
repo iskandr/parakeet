@@ -5,9 +5,12 @@ import ast
 import numpy as np
 
 from ..errors import TypeInferenceError, UnsupportedError
+from ..ndtypes import UInt64
 from ..syntax import ir, ops
 from ..syntax.ops import ONE, ZERO, I
 from . import byte_keys, local_sets
+
+_SIGN_BIT_U64 = ir.Const(1 << 63, UInt64)
 
 
 class GroupMap:
@@ -34,12 +37,19 @@ class BucketWriter:
 
 
 class Entries:
-  def __init__(self, keys, offsets, values, permutation, slots, tuple_keys):
+  def __init__(self, keys, offsets, values, permutation, slots, tuple_keys, *, perm_builder=None):
     self.keys, self.offsets, self.values, self.permutation, self.slots = keys, offsets, values, permutation, slots
     self.tuple_keys = tuple_keys
+    self._perm_builder = perm_builder
+
+  def get_permutation(self, el):
+    if self.permutation is not None:
+      return self.permutation
+    return self._perm_builder(el)
 
   def key_at(self, el, i):
-    row = el.elem(self.permutation, (i,))
+    perm = self.get_permutation(el)
+    row = el.elem(perm, (i,))
     cols = tuple(el.elem(col, (row,)) for col in self.keys)
     if self.tuple_keys == "bytes":
       offset = self.byte_offsets
@@ -128,7 +138,44 @@ def _find(columns, slots, words):
   return -1
 
 
-def _layout(el, g):
+def _bit_width_u64(x):
+  w = 0
+  v = x
+  while v > np.uint64(0):
+    v = v >> np.uint64(1)
+    w = w + 1
+  return w
+
+
+def _set_order_single(ku, vu, kcol, vcol):
+  n = len(ku)
+  if n == 0:
+    return np.empty(0, dtype=np.int64)
+  ku_min = np.min(ku)
+  ku_max = np.max(ku)
+  vu_min = np.min(vu)
+  vu_max = np.max(vu)
+  k_bits = _bit_width_u64(ku_max - ku_min)
+  v_bits = _bit_width_u64(vu_max - vu_min)
+  if v_bits < 64 and (k_bits + v_bits) <= 64:
+    v_shift = np.uint64(v_bits)
+    comp = ((ku - ku_min) << v_shift) | (vu - vu_min)
+    return np.argsort(comp, kind="mergesort")
+  order0 = np.argsort(vcol, kind="mergesort")
+  return order0[np.argsort(kcol[order0], kind="mergesort")]
+
+
+def _ordered_u64_arr(el, arr):
+  if arr.elt.kind == "i":
+    return el.delayed(
+      UInt64,
+      arr.shape,
+      lambda ix: ops.prim("bitxor", (ops.cast(ops.cast(el.elem(arr, ix), I), UInt64), _SIGN_BIT_U64), UInt64),
+    )
+  return el.delayed(UInt64, arr.shape, lambda ix: ops.cast(el.elem(arr, ix), UInt64))
+
+
+def _layout(el, g, perm_block, perm_scope, perm_par_depth):
   from ..lib import numpy_lib as npimpl
   from ..lib.index_lib import _argsort_1d
 
@@ -145,34 +192,31 @@ def _layout(el, g):
     )
   keys = tuple(el.vec_to_array(v) for v in g.key_columns)
   vals = el.vec_to_array(g.values)
-  n = vals.shape[0]
-  order = npimpl.arange(el, n)
 
   def reorder(order, col):
+    if order is None:
+      return _argsort_1d(el, col)
     return el.as_concrete(el.getitem(order, _argsort_1d(el, el.as_concrete(el.getitem(col, order)))))
 
-  for col in reversed(keys):
-    order = reorder(order, col)
-
-  def groups_for(order):
-    ordered = tuple(el.as_concrete(el.getitem(col, order)) for col in keys)
-
+  def starts_for(ordered_cols):
     def boundary(ix):
       prev = (ops.imax(ops.isub(ix[0], ONE), ZERO),)
       fresh = ops.cmp("eq", ix[0], ZERO)
-      for col in ordered:
+      for col in ordered_cols:
         fresh = ops.lor(fresh, ops.prim("ne", (el.elem(col, ix), el.elem(col, prev)), ops.Bool))
       return fresh
 
-    return ordered, el.nonzero1d(el.delayed(ops.Bool, order.shape, boundary))
+    return el.nonzero1d(el.delayed(ops.Bool, ordered_cols[0].shape, boundary))
 
-  ordered, starts = groups_for(order)
-  unique = tuple(el.as_concrete(el.getitem(col, starts)) for col in ordered)
-  permutation = _argsort_1d(el, el.as_concrete(el.getitem(order, starts)))
   if g.factory is set:
-    order = reorder(npimpl.arange(el, n), vals)
-    for col in reversed(keys):
-      order = reorder(order, col)
+    if len(keys) == 1:
+      ku = _ordered_u64_arr(el, keys[0])
+      vu = _ordered_u64_arr(el, vals)
+      order = local_sets._call(el, _set_order_single, ku, vu, keys[0], vals)
+    else:
+      order = _argsort_1d(el, vals)
+      for col in reversed(keys):
+        order = reorder(order, col)
     allcols = tuple(el.as_concrete(el.getitem(col, order)) for col in (*keys, vals))
 
     def different(ix):
@@ -183,20 +227,67 @@ def _layout(el, g):
       return result
 
     keep = el.nonzero1d(el.delayed(ops.Bool, order.shape, different))
-    order = el.as_concrete(el.getitem(order, keep))
-    _, starts = groups_for(order)
-  end = el.alloc_array(I, (ONE,), label="postings_end")
-  el.emit(ir.Store(end.buf, ZERO, order.shape[0]))
-  offsets = npimpl.concatenate(el, (starts, end))
-  values = el.as_concrete(el.getitem(vals, order))
-  if g.factory in (int, float):
-    from ..lib.ragged_lib import segmented_reduce
-    from ..ragged import RaggedArray
+    ordered = tuple(el.as_concrete(el.getitem(col, keep)) for col in allcols[:-1])
+    values = el.as_concrete(el.getitem(allcols[-1], keep))
+    starts = starts_for(ordered)
+    unique = tuple(el.as_concrete(el.getitem(col, starts)) for col in ordered)
+    end = el.alloc_array(I, (ONE,), label="postings_end")
+    el.emit(ir.Store(end.buf, ZERO, values.shape[0]))
+    offsets = npimpl.concatenate(el, (starts, end))
+    perm_mode = "set_min"
+    perm_order = order
+    perm_keep = keep
+    perm_starts = None
+  else:
+    order = None
+    for col in reversed(keys):
+      order = reorder(order, col)
+    ordered = tuple(el.as_concrete(el.getitem(col, order)) for col in keys)
+    starts = starts_for(ordered)
+    unique = tuple(el.as_concrete(el.getitem(col, starts)) for col in ordered)
+    end = el.alloc_array(I, (ONE,), label="postings_end")
+    el.emit(ir.Store(end.buf, ZERO, order.shape[0]))
+    offsets = npimpl.concatenate(el, (starts, end))
+    values = el.as_concrete(el.getitem(vals, order))
+    if g.factory in (int, float):
+      from ..lib.ragged_lib import segmented_reduce
+      from ..ragged import RaggedArray
 
-    values = el.call(segmented_reduce, ["add", RaggedArray(values, offsets)], {})
-    offsets = None
+      values = el.call(segmented_reduce, ["add", RaggedArray(values, offsets)], {})
+      offsets = None
+    perm_mode = "starts"
+    perm_order = order
+    perm_keep = None
+    perm_starts = starts
   slots = local_sets._call(el, _index, unique)
-  return Entries(unique, offsets, values, permutation, slots, g.schema[0])
+  perm_offsets = offsets
+
+  def _build_perm(cur_el):
+    from ..lib.index_lib import _argsort_1d as _argsort
+    from ..lib.ragged_lib import segmented_reduce as _seg_reduce
+    from ..ragged import RaggedArray as _Ragged
+
+    def _emit_perm():
+      if perm_mode == "starts":
+        first_seen = cur_el.as_concrete(cur_el.getitem(perm_order, perm_starts))
+      else:
+        ord_d = cur_el.as_concrete(cur_el.getitem(perm_order, perm_keep))
+        first_seen = cur_el.call(_seg_reduce, ["min", _Ragged(ord_d, perm_offsets)], {})
+      return _argsort(cur_el, first_seen)
+
+    if perm_block is cur_el.block or id(perm_block) in cur_el._enclosing_blocks:
+      saved_par = cur_el.par_depth
+      cur_el.par_depth = perm_par_depth
+      try:
+        with cur_el.in_block(perm_block, perm_scope):
+          entries.permutation = _emit_perm()
+      finally:
+        cur_el.par_depth = saved_par
+      return entries.permutation
+    return _emit_perm()
+
+  entries = Entries(unique, offsets, values, None, slots, g.schema[0], perm_builder=_build_perm)
+  return entries
 
 
 def freeze(el, g):
@@ -209,19 +300,25 @@ def freeze(el, g):
   # Hoist a read-only index out of repeated lookups. Cache only within
   # the same control-flow block so conditional work cannot escape its branch.
   if not g.write_conditions.intersection(el.node_stack):
-    block, scope = g.block, g.scope
+    block, scope, perm_par_depth = g.block, g.scope, g.parallel_depth
   else:
     block, scope = (loops[0].pre_block, loops[0].home) if loops else (el.block, el.scope)
+    perm_par_depth = el.par_depth
   for b, entries in g.snapshots:
     if block is b:
       return entries
-  with el.in_block(block, scope):
-    entries = _layout(el, g)
-    if entries.offsets is not None:
-      el.frozen_posting_roots.update(el.get_roots(entries.values) or ())
-    if g.bytes is not None:
-      entries.byte_arena = el.vec_to_array(g.bytes.arena)
-      entries.byte_offsets = el.vec_to_array(g.bytes.ends)
+  saved_par = el.par_depth
+  el.par_depth = perm_par_depth
+  try:
+    with el.in_block(block, scope):
+      entries = _layout(el, g, block, scope, perm_par_depth)
+      if entries.offsets is not None:
+        el.frozen_posting_roots.update(el.get_roots(entries.values) or ())
+      if g.bytes is not None:
+        entries.byte_arena = el.vec_to_array(g.bytes.arena)
+        entries.byte_offsets = el.vec_to_array(g.bytes.ends)
+  finally:
+    el.par_depth = saved_par
   g.snapshots.append((block, entries))
   return entries
 

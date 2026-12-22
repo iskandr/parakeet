@@ -208,7 +208,7 @@ where Parakeet leads and where other tools are faster.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v1.55.1 release report includes warmed timings, first-call costs, and individual
+The v1.55.2 release report includes warmed timings, first-call costs, and individual
 measurements across all 82 workloads on matched NVIDIA A100 and 32-core CPU
 tiers, with symmetric device-agnostic PyTorch and JAX comparators alongside
 Numba, CuPy, cuDF, Polars, DuckDB, and domain-specific libraries.

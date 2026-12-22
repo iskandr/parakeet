@@ -164,6 +164,7 @@ class HostEmitter(CFamilyEmitter):
     self._total_dev_slots: int = 0
     self._in_subfunction: bool = False
     self.graph_safe: bool = False
+    self.has_argsort: bool = False
     self.ctrl_ia_slots: tuple[int, ...] = ()
     self.ctrl_fa_slots: tuple[int, ...] = ()
     self._simd_depth: int = 0
@@ -857,6 +858,9 @@ class HostEmitter(CFamilyEmitter):
           if isinstance(x, ir.Load) and x.buf.uid not in local_defs:
             reads[x.buf.uid] = x.buf
           elif isinstance(x, ir.RtCall) and not x.pure:
+            if x.name == "argsort":
+              self.has_argsort = True
+              continue
             # An opaque host operation can read or modify its buffer arguments.
             # A full flush can discard unrelated device-only temporaries.
             for arg in x.args:
@@ -919,6 +923,8 @@ class HostEmitter(CFamilyEmitter):
   _PARAKEET_RTCALLS = frozenset({"gemm_acc", "micro_gemm_acc", "mat_all_finite"})
 
   def rtcall(self, e: ir.RtCall) -> str:
+    if e.name == "argsort":
+      self.has_argsort = True
     if self.device is None and e.name == "gemm":
       self.uses_gemm = True
     if e.name in ("block_max_f32", "block_max_f64"):
@@ -1872,6 +1878,10 @@ class HostEmitter(CFamilyEmitter):
               if isinstance(x, ir.Load):
                 excl.add(x.buf.uid)
               elif isinstance(x, ir.RtCall) and not x.pure:
+                if x.name == "argsort":
+                  self.has_argsort = True
+                  if self.device is not None and getattr(self.device, "supports_device_argsort", False):
+                    continue
                 for a in x.args:
                   if isinstance(a, ir.Var) and isinstance(a.type, BufType):
                     excl.add(a.uid)
@@ -1931,6 +1941,7 @@ class HostEmitter(CFamilyEmitter):
         uid = r.uid
         res_buf_counts[uid] = res_buf_counts.get(uid, 0) + 1
     res_buf_uids = {uid for uid in res_buf_ok if res_buf_counts.get(uid, 0) == 1}
+    dev_argsort = self.device is not None and getattr(self.device, "supports_device_argsort", False)
     gpu_written_uids: set[int] = set()
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.ParLoop) and self.device.eligible(s):
@@ -1940,6 +1951,13 @@ class HostEmitter(CFamilyEmitter):
         if s.monoidal_tile is not None:
           for ob in s.monoidal_tile.out_bufs.values():
             gpu_written_uids.add(ob.uid)
+      elif dev_argsort:
+        for e in ir.stmt_exprs(s):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.RtCall) and x.name == "argsort" and len(x.args) >= 6:
+              out_arg = x.args[5]
+              if isinstance(out_arg, ir.Var) and isinstance(out_arg.type, BufType):
+                gpu_written_uids.add(out_arg.uid)
 
     # Determine which subfunction result indices remain device-only across every CallSub site in fn
     sub_res_excluded: list[set[int]] = [set() for _ in fn.subfunctions]
@@ -2562,6 +2580,7 @@ class CModule:
     self.kernels = emitter.kernels
     self.device = device
     self.graph_safe = emitter.graph_safe
+    self.has_argsort = emitter.has_argsort
     self.ctrl_ia_slots = emitter.ctrl_ia_slots
     self.ctrl_fa_slots = emitter.ctrl_fa_slots
     self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)

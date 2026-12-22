@@ -2217,33 +2217,34 @@ class Series:
       order = np.argsort(raw, kind="mergesort")
     else:
       order = np.argsort(-raw, kind="mergesort")
-    ranks = np.empty(n, dtype=np.float64)
-    if method == "first":
-      for pos in range(n):
-        ranks[order[pos]] = float(pos + 1)
+    if n == 0:
+      ranks = np.empty(0, dtype=np.float64)
+    elif method == "first":
+      ranks = scatter_reduce(n, order, np.arange(1, n + 1, dtype=np.float64), op="add")
     else:
       sorted_vals = raw[order]
       sorted_valid = valid[order] if valid is not None else None
-      i = 0
-      while i < n:
-        j = i + 1
-        if valid is not None:
-          while j < n and sorted_valid[i] and sorted_valid[j] and sorted_vals[j] == sorted_vals[i]:
-            j = j + 1
-        else:
-          while j < n and sorted_vals[j] == sorted_vals[i]:
-            j = j + 1
-        if method == "average":
-          r = 0.5 * float(i + j + 1)
-        elif method == "min":
-          r = float(i + 1)
-        elif method == "max":
-          r = float(j)
-        else:
-          raise ValueError(f"unsupported rank method {method!r}")
-        for k in range(i, j):
-          ranks[order[k]] = r
-        i = j
+      idx = np.arange(n, dtype=np.int64)
+      prev = np.maximum(idx - 1, 0)
+      if sorted_valid is not None:
+        is_start = (idx == 0) | (~sorted_valid) | (~sorted_valid[prev]) | (sorted_vals != sorted_vals[prev])
+      else:
+        is_start = (idx == 0) | (sorted_vals != sorted_vals[prev])
+      starts = np.nonzero(is_start)[0]
+      g = len(starts)
+      g_idx = np.arange(g, dtype=np.int64)
+      next_g = np.minimum(g_idx + 1, g - 1)
+      g_end = np.where(g_idx + 1 < g, starts[next_g], n)
+      if method == "average":
+        grp_rank = 0.5 * (starts + g_end + 1).astype(np.float64)
+      elif method == "min":
+        grp_rank = (starts + 1).astype(np.float64)
+      elif method == "max":
+        grp_rank = g_end.astype(np.float64)
+      else:
+        raise ValueError(f"unsupported rank method {method!r}")
+      grp_id = np.cumsum(is_start.astype(np.int64)) - 1
+      ranks = scatter_reduce(n, order, grp_rank[grp_id], op="add")
     if is_masked:
       return Series(MaskedArray(np.where(valid, ranks, np.nan), valid), self.name, self.index)
     if valid is not None:

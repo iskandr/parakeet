@@ -158,6 +158,10 @@ class DevicePlanner:
   def generate(self, loop: ir.ParLoop, free: list[ir.Var]) -> KernelPlan:  # pragma: no cover
     raise NotImplementedError
 
+  @property
+  def supports_device_argsort(self) -> bool:
+    return False
+
   @staticmethod
   def free_vars(loop: ir.ParLoop) -> list[ir.Var]:
     defined = defined_vars(loop.body, into_parloops=True)
@@ -862,6 +866,8 @@ class DeviceBase:
           self.sync_buf(ctx_addr or 0, total, write=True)
         elif kernel == -5:
           self.rekey_host(ctx_addr or 0, total, nchunks)
+        elif kernel == -8:
+          return 1
       except BaseException as e:  # noqa: BLE001 - must not propagate through C frames
         self._state.cache.clear()
         if stack:

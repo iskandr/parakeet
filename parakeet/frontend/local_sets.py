@@ -233,9 +233,12 @@ def rows(el, s, reverse=False):
       )
       for i, t in enumerate(s.schema[1])
     )
-  order = numpy_lib.arange(el, cols[0].shape[0])
+  order = None
   for col in reversed(cols):
-    order = el.as_concrete(el.getitem(order, _argsort_1d(el, el.as_concrete(el.getitem(col, order)))))
+    if order is None:
+      order = _argsort_1d(el, col)
+    else:
+      order = el.as_concrete(el.getitem(order, _argsort_1d(el, el.as_concrete(el.getitem(col, order)))))
   cols = tuple(el.as_concrete(el.getitem(col, order)) for col in cols)
   if s.table is None:
 

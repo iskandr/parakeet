@@ -1776,7 +1776,8 @@ class Elaborator(ArrayMixin):
           return local_groups.Items(local_groups.freeze(self, fn.obj))
         if fn.name == "keys" and not args and not kwargs:
           entries = local_groups.freeze(self, fn.obj)
-          cols = tuple(self.as_concrete(self.getitem(col, entries.permutation)) for col in entries.keys)
+          perm = entries.get_permutation(self)
+          cols = tuple(self.as_concrete(self.getitem(col, perm)) for col in entries.keys)
           if entries.tuple_keys == "bytes":
             return byte_keys.ByteRows(cols[0], entries.byte_arena, entries.byte_offsets)
           return local_sets.SortedRows(cols, entries.tuple_keys)
@@ -3450,9 +3451,10 @@ class Elaborator(ArrayMixin):
     """``(length, getter)`` for a value being iterated at run time."""
     if isinstance(v, (local_groups.GroupMap, local_groups.Items)):
       en = local_groups.freeze(self, v) if isinstance(v, local_groups.GroupMap) else v.entries
+      perm = en.get_permutation(self)
       if isinstance(v, local_groups.Items):
-        return en.permutation.shape[0], lambda i: (en.key_at(self, i), en.bucket(self, self.elem(en.permutation, (i,))))
-      return en.permutation.shape[0], lambda i: en.key_at(self, i)
+        return perm.shape[0], lambda i: (en.key_at(self, i), en.bucket(self, self.elem(perm, (i,))))
+      return perm.shape[0], lambda i: en.key_at(self, i)
     if isinstance(v, local_sets.LocalSet):
       v = local_sets.sorted_rows(self, v)
     if isinstance(v, byte_keys.ByteRows):

@@ -324,3 +324,68 @@ def test_sort_argsort_unique_float16_and_bfloat16():
     np.testing.assert_array_equal(idx_bf, ref_idx_bf)
     np.testing.assert_array_equal(inv_bf, ref_inv_bf)
     np.testing.assert_array_equal(cnt_bf, ref_cnt_bf)
+
+
+def test_parallel_radix_argsort_active_passes_and_pool_reuse():
+  @pk.jit
+  def sort_indices(x):
+    return np.argsort(x, kind="mergesort")
+
+  rng = np.random.default_rng(913)
+  with pk.options(backend="multicore", num_threads=2):
+    # Exercise 0, 1, 2, 3, and 8 active byte passes across both single-chunk and multi-chunk sizes.
+    for n in (65, 2049, 20000):
+      eq = np.full(n, 777, dtype=np.int64)
+      np.testing.assert_array_equal(sort_indices(eq), np.arange(n, dtype=np.int64))
+      for nbits in (6, 12, 17, 62):
+        arr = rng.integers(0, 1 << nbits, size=n, dtype=np.uint64)
+        expected = np.argsort(arr, kind="stable")
+        for _ in range(2):  # repeat to exercise slab pool reuse
+          np.testing.assert_array_equal(sort_indices(arr), expected)
+
+    # Non-unit and negative strides + float32 ties, -0.0, inf, NaN.
+    raw = rng.standard_normal(18000).astype(np.float32)
+    raw[:8] = np.array([np.nan, -0.0, 0.0, np.inf, -np.inf, np.nan, -0.0, 0.0], dtype=np.float32)
+    for view in (raw, raw[::-1], raw[::3], raw[17000:50:-2]):
+      np.testing.assert_array_equal(sort_indices(view), np.argsort(view, kind="stable"))
+
+
+def test_cuda_argsort_device_resident():
+  if not os.environ.get("PARAKEET_CUDA_SIMULATE") and pk.available_backends().get("cuda") != "ok":
+    pytest.skip("CUDA not available")
+
+  @pk.jit(backend="cuda")
+  def gpu_sort_indices(x):
+    return np.argsort(x, kind="mergesort")
+
+  @pk.jit(backend="cuda")
+  def gpu_rank_and_sort(x):
+    y = x * np.float32(2.0) - np.float32(1.0)
+    order = np.argsort(y, kind="mergesort")
+    return y[order], order
+
+  rng = np.random.default_rng(2026)
+  with pk.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    for n in (0, 1, 17, 257, 2049, 20000):
+      arr = rng.standard_normal(n).astype(np.float32)
+      if n >= 6:
+        arr[0], arr[1], arr[2], arr[3], arr[4], arr[5] = np.nan, -0.0, 0.0, np.inf, -np.inf, np.nan
+      d_arr = pk.to_device(arr, backend="cuda")
+      got = pk.to_host(gpu_sort_indices(d_arr))
+      np.testing.assert_array_equal(got, np.argsort(arr, kind="stable"))
+      if n > 0:
+        eq = np.full(n, 3.25, dtype=np.float32)
+        np.testing.assert_array_equal(pk.to_host(gpu_sort_indices(pk.to_device(eq, backend="cuda"))), np.arange(n))
+
+    # End-to-end GPU-resident map -> argsort -> gather with DeviceArray input & output.
+    vals = rng.standard_normal(20000).astype(np.float32)
+    d_vals = pk.to_device(vals, backend="cuda")
+    s_out, o_out = gpu_rank_and_sort(d_vals)
+    y_ref = vals * np.float32(2.0) - np.float32(1.0)
+    o_ref = np.argsort(y_ref, kind="stable")
+    np.testing.assert_array_equal(pk.to_host(o_out), o_ref)
+    np.testing.assert_array_equal(pk.to_host(s_out), y_ref[o_ref])
+
+    # Negative-stride view on CUDA argsort.
+    rev_in = rng.integers(-1000, 1000, size=5000, dtype=np.int64)[::-2]
+    np.testing.assert_array_equal(pk.to_host(gpu_sort_indices(rev_in)), np.argsort(rev_in, kind="stable"))

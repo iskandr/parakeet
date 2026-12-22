@@ -68,6 +68,239 @@ _SPLITK_REDUCE_CUDA = (
   "}\n"
 )
 
+_RADIX_ARGSORT_CUDA = r"""
+__device__ __forceinline__ unsigned long long parakeet_cu_radix_key(
+    const unsigned char* base, long long idx, int dtype) {
+  switch (dtype) {
+    case 0: return base[idx] ? 1ULL : 0ULL;
+    case 1: return (unsigned long long)((unsigned char)(base[idx] ^ 0x80u));
+    case 2: return (unsigned long long)base[idx];
+    case 3: return (unsigned long long)((unsigned short)(((const unsigned short*)base)[idx] ^ 0x8000u));
+    case 4: return (unsigned long long)((const unsigned short*)base)[idx];
+    case 5: return (unsigned long long)(((const unsigned int*)base)[idx] ^ 0x80000000u);
+    case 6: return (unsigned long long)((const unsigned int*)base)[idx];
+    case 7: return ((const unsigned long long*)base)[idx] ^ 0x8000000000000000ULL;
+    case 8: return ((const unsigned long long*)base)[idx];
+    case 9: {
+      unsigned int u = ((const unsigned int*)base)[idx];
+      if (u == 0x80000000u) u = 0u;
+      if ((u & 0x7fffffffu) > 0x7f800000u) return 0xffffffffULL;
+      return (unsigned long long)(u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u));
+    }
+    case 11: {
+      unsigned short u = ((const unsigned short*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7c00u) return 0xffffULL;
+      return (unsigned long long)(unsigned short)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
+    case 12: {
+      unsigned short u = ((const unsigned short*)base)[idx];
+      if (u == 0x8000u) u = 0u;
+      if ((u & 0x7fffu) > 0x7f80u) return 0xffffULL;
+      return (unsigned long long)(unsigned short)(u ^ ((u & 0x8000u) ? 0xffffu : 0x8000u));
+    }
+    default: {
+      unsigned long long u = ((const unsigned long long*)base)[idx];
+      if (u == 0x8000000000000000ULL) u = 0ULL;
+      if ((u & 0x7fffffffffffffffULL) > 0x7ff0000000000000ULL) return 0xffffffffffffffffULL;
+      return u ^ ((u & 0x8000000000000000ULL) ? 0xffffffffffffffffULL : 0x8000000000000000ULL);
+    }
+  }
+}
+
+extern "C" __global__ void parakeet_cu_radix_init(
+    const unsigned char* __restrict__ data,
+    long long data_off,
+    long long data_stride,
+    int dtype,
+    unsigned int n,
+    unsigned long long* __restrict__ keys_out,
+    unsigned long long* __restrict__ diff_out) {
+  __shared__ unsigned long long s_ref;
+  __shared__ unsigned long long s_warp[8];
+  unsigned int tid = threadIdx.x;
+  if (tid == 0u) {
+    s_ref = parakeet_cu_radix_key(data, data_off, dtype);
+  }
+  __syncthreads();
+  unsigned long long ref = s_ref;
+  unsigned int i = blockIdx.x * 256u + tid;
+  unsigned long long d = 0ULL;
+  if (i < n) {
+    unsigned long long k = parakeet_cu_radix_key(data, data_off + (long long)i * data_stride, dtype);
+    keys_out[i] = k;
+    d = k ^ ref;
+  }
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    d |= __shfl_down_sync(0xffffffffu, d, off);
+  }
+  if ((tid & 31u) == 0u) s_warp[tid >> 5] = d;
+  __syncthreads();
+  if (tid < 8u) {
+    unsigned long long wd = s_warp[tid];
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      wd |= __shfl_down_sync(0xffu, wd, off);
+    }
+    if (tid == 0u && wd != 0ULL) atomicOr(diff_out, wd);
+  }
+}
+
+extern "C" __global__ void parakeet_cu_radix_iota(long long* __restrict__ out, unsigned int n) {
+  unsigned int i = blockIdx.x * 256u + threadIdx.x;
+  if (i < n) out[i] = (long long)i;
+}
+
+extern "C" __global__ void parakeet_cu_radix_hist4(
+    const unsigned long long* __restrict__ keys_in,
+    unsigned int n,
+    unsigned int shift,
+    unsigned int nblocks,
+    unsigned int* __restrict__ hist_out) {
+  __shared__ unsigned int s_warp_cnt[8][16];
+  unsigned int tid = threadIdx.x;
+  unsigned int warp = tid >> 5;
+  unsigned int lane = tid & 31u;
+  unsigned int i = blockIdx.x * 256u + tid;
+  unsigned int valid = (i < n) ? 1u : 0u;
+  unsigned int d = valid ? (unsigned int)((keys_in[i] >> shift) & 15u) : 16u;
+  unsigned int active_mask = __ballot_sync(0xffffffffu, valid);
+  unsigned int b0 = __ballot_sync(0xffffffffu, (d & 1u) != 0u);
+  unsigned int b1 = __ballot_sync(0xffffffffu, (d & 2u) != 0u);
+  unsigned int b2 = __ballot_sync(0xffffffffu, (d & 4u) != 0u);
+  unsigned int b3 = __ballot_sync(0xffffffffu, (d & 8u) != 0u);
+  if (lane < 16u) {
+    unsigned int m = active_mask
+      & ((lane & 1u) ? b0 : ~b0)
+      & ((lane & 2u) ? b1 : ~b1)
+      & ((lane & 4u) ? b2 : ~b2)
+      & ((lane & 8u) ? b3 : ~b3);
+    s_warp_cnt[warp][lane] = (unsigned int)__popc(m);
+  }
+  __syncthreads();
+  if (tid < 16u) {
+    unsigned int tot = 0u;
+    #pragma unroll
+    for (unsigned int w = 0u; w < 8u; ++w) tot += s_warp_cnt[w][tid];
+    hist_out[tid * nblocks + blockIdx.x] = tot;
+  }
+}
+
+extern "C" __global__ void parakeet_cu_scan_blk(
+    unsigned int* __restrict__ data,
+    unsigned int len,
+    unsigned int* __restrict__ block_sums) {
+  __shared__ unsigned int s_warp[32];
+  unsigned int tid = threadIdx.x;
+  unsigned int warp = tid >> 5;
+  unsigned int lane = tid & 31u;
+  unsigned int i = blockIdx.x * 1024u + tid;
+  unsigned int val = (i < len) ? data[i] : 0u;
+  unsigned int x = val;
+  #pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    unsigned int y = __shfl_up_sync(0xffffffffu, x, off);
+    if (lane >= (unsigned int)off) x += y;
+  }
+  if (lane == 31u) s_warp[warp] = x;
+  __syncthreads();
+  if (warp == 0u) {
+    unsigned int w_orig = s_warp[lane];
+    unsigned int w = w_orig;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      unsigned int y = __shfl_up_sync(0xffffffffu, w, off);
+      if (lane >= (unsigned int)off) w += y;
+    }
+    if (lane == 31u && block_sums != 0) block_sums[blockIdx.x] = w;
+    s_warp[lane] = w - w_orig;
+  }
+  __syncthreads();
+  if (i < len) data[i] = (x - val) + s_warp[warp];
+}
+
+extern "C" __global__ void parakeet_cu_scan_add(
+    unsigned int* __restrict__ data,
+    unsigned int len,
+    const unsigned int* __restrict__ block_offsets) {
+  unsigned int i = blockIdx.x * 1024u + threadIdx.x;
+  if (i < len) data[i] += block_offsets[blockIdx.x];
+}
+
+extern "C" __global__ void parakeet_cu_radix_scatter4(
+    const unsigned long long* __restrict__ keys_in,
+    unsigned long long* __restrict__ keys_out,
+    const unsigned int* __restrict__ idx_in,
+    unsigned int* __restrict__ idx_out,
+    long long* __restrict__ final_out,
+    const unsigned int* __restrict__ hist_offsets,
+    unsigned int n,
+    unsigned int shift,
+    unsigned int nblocks,
+    int is_first,
+    int is_last) {
+  __shared__ unsigned int s_warp_cnt[8][16];
+  unsigned int tid = threadIdx.x;
+  unsigned int warp = tid >> 5;
+  unsigned int lane = tid & 31u;
+  unsigned int i = blockIdx.x * 256u + tid;
+  unsigned int valid = (i < n) ? 1u : 0u;
+  unsigned long long k = valid ? keys_in[i] : 0ULL;
+  unsigned int d = valid ? (unsigned int)((k >> shift) & 15u) : 16u;
+  unsigned int active_mask = __ballot_sync(0xffffffffu, valid);
+  unsigned int b0 = __ballot_sync(0xffffffffu, (d & 1u) != 0u);
+  unsigned int b1 = __ballot_sync(0xffffffffu, (d & 2u) != 0u);
+  unsigned int b2 = __ballot_sync(0xffffffffu, (d & 4u) != 0u);
+  unsigned int b3 = __ballot_sync(0xffffffffu, (d & 8u) != 0u);
+  if (lane < 16u) {
+    unsigned int m = active_mask
+      & ((lane & 1u) ? b0 : ~b0)
+      & ((lane & 2u) ? b1 : ~b1)
+      & ((lane & 4u) ? b2 : ~b2)
+      & ((lane & 8u) ? b3 : ~b3);
+    s_warp_cnt[warp][lane] = (unsigned int)__popc(m);
+  }
+  unsigned int peer_mask = active_mask
+    & ((d & 1u) ? b0 : ~b0)
+    & ((d & 2u) ? b1 : ~b1)
+    & ((d & 4u) ? b2 : ~b2)
+    & ((d & 8u) ? b3 : ~b3);
+  unsigned int lower_mask = (1u << lane) - 1u;
+  unsigned int lane_rank = (unsigned int)__popc(peer_mask & lower_mask);
+  __syncthreads();
+  if (tid < 16u) {
+    unsigned int acc = hist_offsets[tid * nblocks + blockIdx.x];
+    #pragma unroll
+    for (unsigned int w = 0u; w < 8u; ++w) {
+      unsigned int c = s_warp_cnt[w][tid];
+      s_warp_cnt[w][tid] = acc;
+      acc += c;
+    }
+  }
+  __syncthreads();
+  if (valid) {
+    unsigned int dst = s_warp_cnt[warp][d] + lane_rank;
+    unsigned int orig_i = is_first ? i : idx_in[i];
+    if (is_last) {
+      final_out[dst] = (long long)orig_i;
+    } else {
+      keys_out[dst] = k;
+      idx_out[dst] = orig_i;
+    }
+  }
+}
+"""
+
+_RADIX_ARGSORT_FN_NAMES = (
+  "parakeet_cu_radix_init",
+  "parakeet_cu_radix_iota",
+  "parakeet_cu_radix_hist4",
+  "parakeet_cu_scan_blk",
+  "parakeet_cu_scan_add",
+  "parakeet_cu_radix_scatter4",
+)
+
 
 def _cu_fn_ptr(fn) -> int:
   if fn is None:
@@ -887,6 +1120,10 @@ def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> Kernel
 class CudaPlanner(DevicePlanner):
   name = "CUDA"
 
+  @property
+  def supports_device_argsort(self) -> bool:
+    return getattr(self.device, "_native", None) is not None and not getattr(self.device, "simulated", True)
+
   def generate(self, loop: ir.ParLoop, free: list[ir.Var]) -> KernelPlan:
     approx_math = bool(self.profile and self.profile.tensor_cores)
     em = CudaEmitter(approx_math=approx_math)
@@ -1166,6 +1403,29 @@ class CuPyDriver:
     self.last_ptx_error: str | None = None
     self.last_nvcc_error: str | None = None
     self._splitk_reduce_pair: tuple[object, int] | None = None
+    self._radix_argsort_fns: tuple[dict[str, object], tuple[int, ...]] | None = None
+
+  def get_radix_argsort_fns(self, spec=None) -> tuple[dict[str, object], tuple[int, ...]]:
+    """Compile (once) and return the 6 pure-CUDA radix argsort kernels and their CUfunction handles."""
+    cached = self._radix_argsort_fns
+    if cached is not None:
+      return cached
+    with cuda_preparation(spec):
+      binary = self._compile_nvrtc_binary(_RADIX_ARGSORT_CUDA)
+      if binary is not None:
+        mod = self._load_binary_module(binary)
+      else:
+        mod = self.cp.RawModule(code=_RADIX_ARGSORT_CUDA)
+        mod.compile()
+        with self._cache_lock:
+          self._loaded_modules.append(mod)
+      fns = {name: mod.get_function(name) for name in _RADIX_ARGSORT_FN_NAMES}
+      ptrs = tuple(_cu_fn_ptr(fns[name]) for name in _RADIX_ARGSORT_FN_NAMES)
+      pair = (fns, ptrs)
+      with self._cache_lock:
+        if self._radix_argsort_fns is None:
+          self._radix_argsort_fns = pair
+        return self._radix_argsort_fns
 
   def get_splitk_reduce_fn(self, spec=None) -> tuple[object | None, int]:
     """Compile (once) and return the shared lock-free Split-K reduction kernel."""
@@ -1961,6 +2221,8 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
   kernels = spec.module.kernels
   n = len(kernels)
   if n == 0:
+    if getattr(spec.module, "has_argsort", False):
+      return (ParakeetCuKDesc * 1)(), 0
     return None
   for k in kernels:
     p = k.device
@@ -2245,7 +2507,124 @@ class CudaDevice(DeviceBase):
       self._state.err_bufs = bufs
     return bufs
 
+  def _ensure_radix_argsort_fns(self) -> bool:
+    if self._native is None or self.simulated:
+      return False
+    try:
+      spec = self._state.stack[-1].spec if self._state.stack else None
+      _, ptrs = self.driver.get_radix_argsort_fns(spec)
+      if all(ptrs):
+        self._native.lib.parakeet_cu_set_argsort_fns(*ptrs)
+        return True
+    except Exception:  # noqa: BLE001
+      pass
+    self._native.lib.parakeet_cu_set_argsort_fns(0, 0, 0, 0, 0, 0)
+    return False
+
+  def _run_py_radix_argsort(self, req_addr: int, n: int, dtype: int) -> int:
+    if self.simulated or n < 1 or n > 2_000_000_000:
+      return 1
+    data_ptr, out_ptr, data_off, data_stride, out_off = struct.unpack_from(
+      "<QQqqq", (ctypes.c_char * 40).from_address(req_addr)
+    )
+    if not data_ptr or not out_ptr or out_off < 0:
+      return 1
+    data_pk = _PkBuf.from_address(data_ptr)
+    out_pk = _PkBuf.from_address(out_ptr)
+    if not data_pk.data or data_pk.nbytes <= 0 or not out_pk.data or out_pk.nbytes < (out_off + n) * 8:
+      return 1
+    item = 1 if dtype <= 2 else (2 if dtype <= 4 or dtype in (11, 12) else (4 if dtype <= 6 or dtype == 9 else 8))
+    max_elems = data_pk.nbytes // item
+    end_idx = data_off + (n - 1) * data_stride
+    if data_off < 0 or data_off >= max_elems or end_idx < 0 or end_idx >= max_elems:
+      return 1
+    in_addr, out_addr = int(data_pk.data), int(out_pk.data)
+    if in_addr == out_addr:
+      return 1
+    cp = self.driver.cp
+    spec = self._state.stack[-1].spec if self._state.stack else None
+    fns, _ = self.driver.get_radix_argsort_fns(spec)
+    pks = [data_pk, out_pk]
+    regions, where = merge_regions([(in_addr, data_pk.nbytes), (out_addr, out_pk.nbytes)])
+    devs = self.acquire(regions, {where[1][0]}, [False] * len(regions), untouched_regions(pks, where, len(regions)))
+    if data_pk.flags & 14:
+      ctypes.c_int64.from_address(data_ptr + 24).value = data_pk.flags & ~14
+    if out_pk.flags & 14:
+      ctypes.c_int64.from_address(out_ptr + 24).value = out_pk.flags & ~14
+    in_dev = devs[where[0][0]][where[0][1] :] if where[0][1] else devs[where[0][0]]
+    out_dev = devs[where[1][0]][where[1][1] :] if where[1][1] else devs[where[1][0]]
+    out_eff = out_dev[out_off * 8 :] if out_off else out_dev
+    if n == 1:
+      out_eff[:8].fill(0)
+      self.launches += 1
+      return 0
+    nblocks = (n + 255) // 256
+    hist_len = 16 * nblocks
+    g1 = (hist_len + 1023) // 1024
+    g2 = (g1 + 1023) // 1024 if g1 > 1 else 0
+    if g2 > 1024:
+      return 1
+    d_ka = cp.empty(n, dtype=cp.uint64)
+    d_diff = cp.zeros(1, dtype=cp.uint64)
+    fns["parakeet_cu_radix_init"](
+      (nblocks,),
+      (256,),
+      (in_dev, np.int64(data_off), np.int64(data_stride), np.int32(dtype), np.uint32(n), d_ka, d_diff),
+    )
+    diff_mask = int(d_diff.get()[0])
+    active = [p for p in range(item * 2) if (diff_mask >> (p * 4)) & 0xF]
+    if not active:
+      fns["parakeet_cu_radix_iota"]((nblocks,), (256,), (out_eff, np.uint32(n)))
+      self.launches += 1
+      return 0
+    d_hist = cp.empty(hist_len, dtype=cp.uint32)
+    d_s1 = cp.empty(g1, dtype=cp.uint32) if g1 > 1 else None
+    d_s2 = cp.empty(g2, dtype=cp.uint32) if g2 > 1 else None
+    d_kb = cp.empty(n, dtype=cp.uint64) if len(active) >= 2 else d_ka
+    d_ia = cp.empty(n, dtype=cp.uint32) if len(active) >= 2 else cp.empty(1, dtype=cp.uint32)
+    d_ib = cp.empty(n, dtype=cp.uint32) if len(active) >= 3 else d_ia
+    ksrc, kdst = d_ka, d_kb
+    isrc, idst = d_ib, d_ia
+    null_ptr = np.uint64(0)
+    for ap, nib in enumerate(active):
+      shift = np.uint32(nib * 4)
+      is_first = np.int32(1 if ap == 0 else 0)
+      is_last = np.int32(1 if ap == len(active) - 1 else 0)
+      fns["parakeet_cu_radix_hist4"]((nblocks,), (256,), (ksrc, np.uint32(n), shift, np.uint32(nblocks), d_hist))
+      if g1 <= 1:
+        fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_hist, np.uint32(hist_len), null_ptr))
+      else:
+        fns["parakeet_cu_scan_blk"]((g1,), (1024,), (d_hist, np.uint32(hist_len), d_s1))
+        if g2 <= 1:
+          fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_s1, np.uint32(g1), null_ptr))
+        else:
+          fns["parakeet_cu_scan_blk"]((g2,), (1024,), (d_s1, np.uint32(g1), d_s2))
+          fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_s2, np.uint32(g2), null_ptr))
+          fns["parakeet_cu_scan_add"]((g2,), (1024,), (d_s1, np.uint32(g1), d_s2))
+        fns["parakeet_cu_scan_add"]((g1,), (1024,), (d_hist, np.uint32(hist_len), d_s1))
+      fns["parakeet_cu_radix_scatter4"](
+        (nblocks,),
+        (256,),
+        (ksrc, kdst, isrc, idst, out_eff, d_hist, np.uint32(n), shift, np.uint32(nblocks), is_first, is_last),
+      )
+      ksrc, kdst = kdst, ksrc
+      isrc, idst = idst, isrc
+    self.launches += 1
+    return 0
+
   def _launch(self, kernel, ctx_addr, total, nchunks):
+    if kernel == -8:
+      if ctx_addr == 0:
+        self._ensure_radix_argsort_fns()
+        return 0
+      if not self.simulated and self._native is not None:
+        try:
+          return self._run_py_radix_argsort(ctx_addr, total, nchunks)
+        except BaseException as exc:  # noqa: BLE001
+          if self._state.stack:
+            self._state.stack[-1].pending = self._state.stack[-1].pending or exc
+          return 1
+      return 1
     if kernel != -6:
       return super()._launch(kernel, ctx_addr, total, nchunks)
     # The native dispatcher is handing off a live, possibly arena-backed
@@ -2295,7 +2674,10 @@ class CudaDevice(DeviceBase):
     budget_mode = self._is_budget_mode()
     if self._native is not None and not self._state.stack and getattr(spec.module, "_cu_descs", None) is None:
       plans = [k.device for k in spec.module.kernels if k.device is not None]
-      if any(p.compiled is None and (budget_mode or "gemm_storage" in p.extra.get("tiled", {})) for p in plans):
+      has_argsort = getattr(spec.module, "has_argsort", False)
+      if any(
+        p.compiled is None and (budget_mode or has_argsort or "gemm_storage" in p.extra.get("tiled", {})) for p in plans
+      ):
         # The native dispatcher needs compiled descriptors on the first call too
         # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
