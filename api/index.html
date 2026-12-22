@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet v1.55.1</title>
+        <title>API - Parakeet v1.55.2</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.1" class="md-header__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.2" class="md-header__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.1
+            Parakeet v1.55.2
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.1" class="md-nav__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.2" class="md-nav__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.1
+    Parakeet v1.55.2
   </label>
   
     <div class="md-nav__source">
@@ -10796,7 +10796,7 @@ and includes the time spent waiting for the compiler's parallel workers.</p>
 
     </div>
 
-</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v1.55.1/parakeet/compilation.py#L53">context manager</a>
+</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v1.55.2/parakeet/compilation.py#L53">context manager</a>
 to measure how much compilation a call triggers. For a compiled function
 <code>f</code>, the first block can include specialization and device preparation.
 Calling it again with the same input types usually reuses both.</p>
@@ -11059,15 +11059,15 @@ Use <code>combined_compile_ms</code> for the total across the lifetime of that s
 For a single call or a group of calls, use
 <a href="#parakeet.measure_compilation"><code>par.measure_compilation</code></a>.</p>
 <p>Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.55.1/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
+work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.55.2/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
 while keeping each module's buffers, locks and counters separate.
-The CPU backend can also <a href="https://github.com/iskandr/parakeet/blob/v1.55.1/parakeet/backends/toolchain.py#L351">reuse matrix multiplication support</a>
+The CPU backend can also <a href="https://github.com/iskandr/parakeet/blob/v1.55.2/parakeet/backends/toolchain.py#L351">reuse matrix multiplication support</a>
 across specializations that use the same compiler, flags and runtime code.
 Each call still reads its own thread settings. To measure a cold build, start a new process with an empty <code>PARAKEET_CACHE_DIR</code> before
 importing Parakeet.</p>
 <p>If a loop indexes several arrays formed by earlier expressions, the
 compiler can discover them together before it restarts elaboration.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.1/parakeet/frontend/arrays.py#L297">This optimization</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.2/parakeet/frontend/arrays.py#L297">This optimization</a>
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.</p>
 <hr />
@@ -13620,7 +13620,7 @@ if the current backend is a CPU backend).</p>
             <code>parakeet.DeviceArray</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L338" title="View source on GitHub: parakeet/backends/device.py#L338" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L342" title="View source on GitHub: parakeet/backends/device.py#L342" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13665,7 +13665,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.sync_host" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">sync_host</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L484" title="View source on GitHub: parakeet/backends/device.py#L484" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.sync_host" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L488" title="View source on GitHub: parakeet/backends/device.py#L488" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.sync_host" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13683,7 +13683,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.ensure_device" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">ensure_device</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L506" title="View source on GitHub: parakeet/backends/device.py#L506" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.ensure_device" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L510" title="View source on GitHub: parakeet/backends/device.py#L510" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.ensure_device" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13701,7 +13701,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.numpy" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">numpy</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L520" title="View source on GitHub: parakeet/backends/device.py#L520" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.numpy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L524" title="View source on GitHub: parakeet/backends/device.py#L524" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.numpy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13719,7 +13719,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.copy" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">copy</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L524" title="View source on GitHub: parakeet/backends/device.py#L524" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.copy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L528" title="View source on GitHub: parakeet/backends/device.py#L528" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.copy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -16036,7 +16036,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
 offsets. For example, <code>["AC", "", "T"]</code> yields the bytes <code>b"ACT"</code> and
 offsets <code>[0, 2, 2, 3]</code>. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.55.1/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
+the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.55.2/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -17641,7 +17641,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
             <code>DataFrame</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2936" title="View source on GitHub: parakeet/pandas.py#L2936" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2937" title="View source on GitHub: parakeet/pandas.py#L2937" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17677,7 +17677,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.apply" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">apply</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3063" title="View source on GitHub: parakeet/pandas.py#L3063" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.apply" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3064" title="View source on GitHub: parakeet/pandas.py#L3064" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.apply" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17695,7 +17695,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.describe" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">describe</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3109" title="View source on GitHub: parakeet/pandas.py#L3109" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.describe" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3110" title="View source on GitHub: parakeet/pandas.py#L3110" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.describe" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17713,7 +17713,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.corr" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">corr</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3133" title="View source on GitHub: parakeet/pandas.py#L3133" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.corr" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3134" title="View source on GitHub: parakeet/pandas.py#L3134" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.corr" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17731,7 +17731,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.query" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">query</span><span class="p">(</span><span class="n">expr</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3148" title="View source on GitHub: parakeet/pandas.py#L3148" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.query" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3149" title="View source on GitHub: parakeet/pandas.py#L3149" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.query" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17749,7 +17749,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.eval" class="doc doc-heading">
             <code class="highlight language-python"><span class="nb">eval</span><span class="p">(</span><span class="n">expr</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3152" title="View source on GitHub: parakeet/pandas.py#L3152" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.eval" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3153" title="View source on GitHub: parakeet/pandas.py#L3153" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.eval" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17767,7 +17767,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.drop_duplicates" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">drop_duplicates</span><span class="p">(</span><span class="n">subset</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3195" title="View source on GitHub: parakeet/pandas.py#L3195" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.drop_duplicates" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3196" title="View source on GitHub: parakeet/pandas.py#L3196" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.drop_duplicates" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17785,7 +17785,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 <h5 id="parakeet.pandas.DataFrame.join_lookup" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">join_lookup</span><span class="p">(</span><span class="n">key_col</span><span class="p">,</span> <span class="n">index</span><span class="p">,</span> <span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3240" title="View source on GitHub: parakeet/pandas.py#L3240" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.join_lookup" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3241" title="View source on GitHub: parakeet/pandas.py#L3241" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.join_lookup" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17806,7 +17806,7 @@ than looking up the masked payload value.</p>
 <h5 id="parakeet.pandas.DataFrame.merge" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">merge</span><span class="p">(</span><span class="n">right</span><span class="p">,</span> <span class="n">on</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s1">'left'</span><span class="p">,</span> <span class="n">suffixes</span><span class="o">=</span><span class="p">(</span><span class="s1">'_x'</span><span class="p">,</span> <span class="s1">'_y'</span><span class="p">))</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3253" title="View source on GitHub: parakeet/pandas.py#L3253" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.merge" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3254" title="View source on GitHub: parakeet/pandas.py#L3254" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.DataFrame.merge" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17841,7 +17841,7 @@ a stable sort and binary search. Null keys never match.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2525" title="View source on GitHub: parakeet/pandas.py#L2525" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2526" title="View source on GitHub: parakeet/pandas.py#L2526" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17877,7 +17877,7 @@ a stable sort and binary search. Null keys never match.</p>
 <h5 id="parakeet.pandas.GroupBy.apply" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">apply</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2753" title="View source on GitHub: parakeet/pandas.py#L2753" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.apply" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2754" title="View source on GitHub: parakeet/pandas.py#L2754" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.apply" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17895,7 +17895,7 @@ a stable sort and binary search. Null keys never match.</p>
 <h5 id="parakeet.pandas.GroupBy.agg" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">agg</span><span class="p">(</span><span class="n">spec</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2860" title="View source on GitHub: parakeet/pandas.py#L2860" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.agg" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2861" title="View source on GitHub: parakeet/pandas.py#L2861" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.agg" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17916,7 +17916,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 <h5 id="parakeet.pandas.GroupBy.transform" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">transform</span><span class="p">(</span><span class="n">col_name</span><span class="p">,</span> <span class="n">op</span><span class="o">=</span><span class="s1">'mean'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2885" title="View source on GitHub: parakeet/pandas.py#L2885" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.transform" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2886" title="View source on GitHub: parakeet/pandas.py#L2886" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.GroupBy.transform" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -17948,7 +17948,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2440" title="View source on GitHub: parakeet/pandas.py#L2440" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.SeriesGroupBy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2441" title="View source on GitHub: parakeet/pandas.py#L2441" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.SeriesGroupBy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17984,7 +17984,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 <h5 id="parakeet.pandas.SeriesGroupBy.agg" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">agg</span><span class="p">(</span><span class="n">ops</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2500" title="View source on GitHub: parakeet/pandas.py#L2500" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.SeriesGroupBy.agg" class="headerlink" title="Permanent link">&para;</a></h5>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L2501" title="View source on GitHub: parakeet/pandas.py#L2501" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.SeriesGroupBy.agg" class="headerlink" title="Permanent link">&para;</a></h5>
 
 
     <div class="doc doc-contents ">
@@ -18300,7 +18300,7 @@ that triggers Parakeet's chunkwise parallel affine prefix scan across CPU cores.
 <h4 id="parakeet.pandas.merge" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">merge</span><span class="p">(</span><span class="n">left</span><span class="p">,</span> <span class="n">right</span><span class="p">,</span> <span class="n">on</span><span class="p">,</span> <span class="n">how</span><span class="o">=</span><span class="s1">'inner'</span><span class="p">,</span> <span class="n">suffixes</span><span class="o">=</span><span class="p">(</span><span class="s1">'_x'</span><span class="p">,</span> <span class="s1">'_y'</span><span class="p">))</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3432" title="View source on GitHub: parakeet/pandas.py#L3432" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.merge" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3433" title="View source on GitHub: parakeet/pandas.py#L3433" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.merge" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18318,7 +18318,7 @@ that triggers Parakeet's chunkwise parallel affine prefix scan across CPU cores.
 <h4 id="parakeet.pandas.merge_asof" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">merge_asof</span><span class="p">(</span><span class="n">left</span><span class="p">,</span> <span class="n">right</span><span class="p">,</span> <span class="n">on</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">direction</span><span class="o">=</span><span class="s1">'backward'</span><span class="p">,</span> <span class="n">suffixes</span><span class="o">=</span><span class="p">(</span><span class="s1">'_x'</span><span class="p">,</span> <span class="s1">'_y'</span><span class="p">))</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3331" title="View source on GitHub: parakeet/pandas.py#L3331" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.merge_asof" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3332" title="View source on GitHub: parakeet/pandas.py#L3332" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.merge_asof" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18339,7 +18339,7 @@ payload columns.</p>
 <h4 id="parakeet.pandas.cut" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">cut</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">bins</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">right</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">labels</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3565" title="View source on GitHub: parakeet/pandas.py#L3565" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.cut" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3566" title="View source on GitHub: parakeet/pandas.py#L3566" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.cut" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18360,7 +18360,7 @@ become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 <h4 id="parakeet.pandas.qcut" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">qcut</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">q</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3617" title="View source on GitHub: parakeet/pandas.py#L3617" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.qcut" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3618" title="View source on GitHub: parakeet/pandas.py#L3618" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.qcut" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18378,7 +18378,7 @@ become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 <h4 id="parakeet.pandas.concat" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">concat</span><span class="p">(</span><span class="n">objs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3812" title="View source on GitHub: parakeet/pandas.py#L3812" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.concat" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3813" title="View source on GitHub: parakeet/pandas.py#L3813" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.concat" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18396,7 +18396,7 @@ become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 <h4 id="parakeet.pandas.pivot_table" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">pivot_table</span><span class="p">(</span><span class="n">data</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">index</span><span class="p">,</span> <span class="n">columns</span><span class="p">,</span> <span class="n">aggfunc</span><span class="o">=</span><span class="s1">'mean'</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">categories</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3502" title="View source on GitHub: parakeet/pandas.py#L3502" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.pivot_table" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3503" title="View source on GitHub: parakeet/pandas.py#L3503" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.pivot_table" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18414,7 +18414,7 @@ become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 <h4 id="parakeet.pandas.from_pandas" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">from_pandas</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3993" title="View source on GitHub: parakeet/pandas.py#L3993" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.from_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L3994" title="View source on GitHub: parakeet/pandas.py#L3994" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.from_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18433,7 +18433,7 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 <h4 id="parakeet.pandas.to_pandas" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">to_pandas</span><span class="p">(</span><span class="n">obj</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L4086" title="View source on GitHub: parakeet/pandas.py#L4086" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.to_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L4087" title="View source on GitHub: parakeet/pandas.py#L4087" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.to_pandas" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18452,7 +18452,7 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 <h4 id="parakeet.pandas.update_inplace" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">update_inplace</span><span class="p">(</span><span class="n">target</span><span class="p">,</span> <span class="n">result</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L4119" title="View source on GitHub: parakeet/pandas.py#L4119" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.update_inplace" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/pandas.py#L4120" title="View source on GitHub: parakeet/pandas.py#L4120" target="_blank" rel="noopener">source</a> <a href="#parakeet.pandas.update_inplace" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">

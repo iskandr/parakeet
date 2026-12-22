@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.1</title>
+        <title>Changelog - Parakeet v1.55.2</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.1" class="md-header__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.2" class="md-header__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.1
+            Parakeet v1.55.2
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.1" class="md-nav__button md-logo" aria-label="Parakeet v1.55.1" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.2" class="md-nav__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.1
+    Parakeet v1.55.2
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1552" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.2
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1551" class="md-nav__link">
@@ -3865,6 +3876,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1552" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.2
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1551" class="md-nav__link">
@@ -6100,6 +6122,12 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1552">1.55.2<a class="headerlink" href="#1552" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Added pure-compiled CUDA parallel 4-bit warp-ballot LSD radix <code>argsort</code> (with active-nibble <code>diff_mask</code> skipping, multi-level warp-shuffle prefix scans, and full GPU residency without host downloads or vendor library dependencies) alongside upgraded CPU parallel radix <code>argsort</code> using slab-pooled scratch buffers, parallel key extraction, zero-copy direct output landing, and active-byte pass skipping (<a href="https://github.com/iskandr/parakeet/issues/649">#649</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+<li>Replaced four redundant sort passes in <code>defaultdict(set)</code> posting-index construction (<code>parakeet/frontend/local_groups.py</code>) with a single bit-packed <code>uint64</code> composite sort (with automatic 2-pass fallback on &gt;64-bit spans) and lazy insertion-order permutation construction (<a href="https://github.com/iskandr/parakeet/issues/649">#649</a>).</li>
+<li>Vectorized <code>parakeet.pandas.Series.rank()</code> via data-parallel tie-group detection, <code>np.cumsum</code>, and <code>scatter_reduce</code> so ranking executes end-to-end on GPU and in parallel across CPU cores (<a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+</ul>
 <h2 id="1551">1.55.1<a class="headerlink" href="#1551" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Pre-staged GPU-resident <code>parakeet.pandas</code> and raw-array inputs via <code>par.to_device(..., backend="cuda")</code> across <code>benchmarks/pandas_suite.py</code> and <code>benchmarks/labeled_arrays.py</code> (alongside native pandas/xarray host-input arms), switched JAX <code>k-means assignment</code> in <code>benchmarks/gpu_showcase.py</code> to <code>jax.lax.Precision.HIGHEST</code>, and filtered single-tier diagnostic arms out of <code>cross_backend_audit</code> (<a href="https://github.com/iskandr/parakeet/issues/645">#645</a>).</li>
