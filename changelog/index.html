@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.2</title>
+        <title>Changelog - Parakeet v1.55.3</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.2" class="md-header__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.3" class="md-header__button md-logo" aria-label="Parakeet v1.55.3" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.2
+            Parakeet v1.55.3
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.2" class="md-nav__button md-logo" aria-label="Parakeet v1.55.2" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.3" class="md-nav__button md-logo" aria-label="Parakeet v1.55.3" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.2
+    Parakeet v1.55.3
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1553" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.3
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1552" class="md-nav__link">
@@ -3876,6 +3887,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1553" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.3
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1552" class="md-nav__link">
@@ -6122,6 +6144,13 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1553">1.55.3<a class="headerlink" href="#1553" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Replaced binary <code>1</code> vs. <code>4 × nthreads</code> chunking in <code>parakeet_num_chunks</code> with smooth work-proportional thread scaling for uniform statically-bounded nested CPU loops (keeping <code>4 × nthreads</code> dynamic oversubscription for irregular, unknown-bound, skewed, or large nested loops), added transcendental and checked/scattered non-SIMD inner-loop op weighting to inner work estimation, and passed channel-weighted inner work counts on <code>IndexScatter</code> combine loops and reduction-interchange loops (<a href="https://github.com/iskandr/parakeet/issues/652">#652</a>).</li>
+<li>Fixed nested SIMD induction-variable tracking in <code>HostEmitter</code> and added <code>uint8_t</code> bitwise reduction lowering for pure boolean <code>any</code>/<code>all</code> (<code>or</code>/<code>and</code>) reductions, unlocking full byte-width SIMD vectorization on boolean index networks (<a href="https://github.com/iskandr/parakeet/issues/652">#652</a>).</li>
+<li>Added an inline tiny-GEMM register-blocked microkernel fast path (<code>flops &lt;= 16384</code>) and bandwidth-aware matrix-vector panel sizing inside <code>parakeet_gemm</code> so small coordinate/cell transforms execute without BLAS mutex or thread-pool reconfiguration overhead (<a href="https://github.com/iskandr/parakeet/issues/652">#652</a>).</li>
+<li>Materialized expensive pointwise delayed expressions before expanding broadcasts (with matching quotient-only <code>floordiv</code> amplification guards in <code>ssa_fuse_vertical</code>) and unflattened reshaped N-D <code>scatter_reduce</code> / <code>scatter_add</code> inputs back into N-D <code>IndexScatter</code> loops to eliminate per-element <code>floordiv</code> arithmetic and redundant gather-check loops (<a href="https://github.com/iskandr/parakeet/issues/652">#652</a>).</li>
+</ul>
 <h2 id="1552">1.55.2<a class="headerlink" href="#1552" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added pure-compiled CUDA parallel 4-bit warp-ballot LSD radix <code>argsort</code> (with active-nibble <code>diff_mask</code> skipping, multi-level warp-shuffle prefix scans, and full GPU residency without host downloads or vendor library dependencies) alongside upgraded CPU parallel radix <code>argsort</code> using slab-pooled scratch buffers, parallel key extraction, zero-copy direct output landing, and active-byte pass skipping (<a href="https://github.com/iskandr/parakeet/issues/649">#649</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
