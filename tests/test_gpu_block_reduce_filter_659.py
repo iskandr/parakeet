@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import os
+import sys
 
 import numpy as np
 import pytest
 
 import parakeet as par
 import parakeet.pandas as ppd
-from parakeet.backends.cuda import CudaDevice
-from parakeet.errors import BackendUnavailable
+
+_SKIP_WIN32_SIM = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator requires a POSIX C++ toolchain")
 
 
 def _cuda_opts():
@@ -20,9 +20,6 @@ def _cuda_opts():
 @pytest.fixture(autouse=True)
 def _enable_cuda_sim(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
-  CudaDevice._instance = None
-  yield
-  CudaDevice._instance = None
 
 
 def _all_cuda_kernels(jfn):
@@ -150,6 +147,7 @@ def _checked_gather_sum(data, idx):
   return total
 
 
+@_SKIP_WIN32_SIM
 @pytest.mark.parametrize("n", [0, 1, 17, 255, 256, 257, 1025])
 def test_block_reduce_builtins_sizes(n):
   rng = np.random.default_rng(100 + n)
@@ -177,6 +175,7 @@ def test_block_reduce_builtins_sizes(n):
     assert bool(_all_1d(b)) == bool(np.all(b))
 
 
+@_SKIP_WIN32_SIM
 @pytest.mark.parametrize(
   "dtype",
   [
@@ -217,6 +216,7 @@ def test_block_reduce_all_dtypes(dtype):
         assert int(got) == int(exp)
 
 
+@_SKIP_WIN32_SIM
 def test_block_reduce_argmin_argmax_ties_and_nans():
   x = np.full(2049, 5.0, dtype=np.float64)
   # Ties across distinct blocks and lanes: earliest index MUST win!
@@ -239,6 +239,7 @@ def test_block_reduce_argmin_argmax_ties_and_nans():
     assert int(_argmax_1d(x_nan)) == 513
 
 
+@_SKIP_WIN32_SIM
 def test_block_reduce_multi_fold_and_2d():
   rng = np.random.default_rng(7)
   a = rng.standard_normal(1025)
@@ -255,6 +256,7 @@ def test_block_reduce_multi_fold_and_2d():
     assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_sum_2d))
 
 
+@_SKIP_WIN32_SIM
 def test_block_reduce_custom_commutative_and_noncommutative_monoids():
   rng = np.random.default_rng(19)
   # Commutative multi-field Welford monoid
@@ -291,6 +293,7 @@ def test_block_reduce_custom_commutative_and_noncommutative_monoids():
     assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_last_elem_reduce))
 
 
+@_SKIP_WIN32_SIM
 def test_block_reduce_filtered_and_deadlock_free_check():
   rng = np.random.default_rng(23)
   x = rng.standard_normal(1025)
@@ -345,6 +348,7 @@ def _series_rank(s):
   return s.rank()
 
 
+@_SKIP_WIN32_SIM
 @pytest.mark.parametrize("n", [0, 1, 17, 255, 256, 257, 2047, 2048, 2049, 4500])
 def test_block_filter_sizes_and_densities(n):
   rng = np.random.default_rng(300 + n)
@@ -372,6 +376,7 @@ def test_block_filter_sizes_and_densities(n):
     assert any(k.loop.block_filter is not None and k.loop.block_filter.mode == "write" for k in kernels)
 
 
+@_SKIP_WIN32_SIM
 def test_block_filter_values_rank_and_deadlock_free_check():
   rng = np.random.default_rng(42)
   x = rng.standard_normal(4500)
@@ -452,15 +457,16 @@ def test_unsigned_lut_bounds_check_elimination_cpu_and_cuda():
       assert "parakeet_fail(" not in fn_part
       assert "#pragma omp simd" in fn_part
 
-    with _cuda_opts():
-      got_cuda = float(jfn(seq))
-    assert np.isclose(got_cuda, 0.5)
-    kernels = _all_cuda_kernels(jfn)
-    assert any(k.loop.block_reduce is not None for k in kernels)
-    for k in kernels:
-      if k.loop.block_reduce is not None:
-        assert "parakeet_blk_fail" not in k.source
-        assert "< 0LL ?" not in k.source
+    if sys.platform != "win32":
+      with _cuda_opts():
+        got_cuda = float(jfn(seq))
+      assert np.isclose(got_cuda, 0.5)
+      kernels = _all_cuda_kernels(jfn)
+      assert any(k.loop.block_reduce is not None for k in kernels)
+      for k in kernels:
+        if k.loop.block_reduce is not None:
+          assert "parakeet_blk_fail" not in k.source
+          assert "< 0LL ?" not in k.source
 
 
 def test_unsigned_lut_soundness_dynamic_and_rebind():
@@ -497,6 +503,7 @@ def test_unsigned_lut_soundness_dynamic_and_rebind():
     _DYNAMIC_GLOBAL_LUT = orig
 
 
+@_SKIP_WIN32_SIM
 def test_block_reduce_direct_ptx_and_fallback():
   from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
 
@@ -574,3 +581,22 @@ def test_block_reduce_direct_ptx_and_fallback():
     br_plans = [k for k in _all_cuda_kernels(jfn) if k.loop.block_reduce is not None]
     assert br_plans
     assert all(emit_ptx_kernel(p, arch="sm_80") is None for p in br_plans)
+
+  # Direct PTX for BlockFilterPlan (both count and write modes), with NVRTC fallback on checks
+  @par.jit
+  def ptx_nonzero(m):
+    return np.nonzero(m)[0]
+
+  mask = rng.integers(0, 2, size=5000).astype(np.bool_)
+  with _cuda_opts():
+    ptx_nonzero(mask)
+    _checked_filter(np.arange(16, dtype=np.float64), np.arange(2500, dtype=np.int64) % 16, 5.0)
+  bf_plans = [k for k in _all_cuda_kernels(ptx_nonzero) if k.loop.block_filter is not None]
+  assert len(bf_plans) == 2
+  for p in bf_plans:
+    ptx = emit_ptx_kernel(p, arch="sm_80")
+    assert ptx is not None
+    verify_ptx(ptx)
+  chk_bf = [k for k in _all_cuda_kernels(_checked_filter) if k.loop.block_filter is not None]
+  assert chk_bf
+  assert all(emit_ptx_kernel(p, arch="sm_80") is None for p in chk_bf)

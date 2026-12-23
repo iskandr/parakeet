@@ -86,6 +86,13 @@ subrange. A zero leaves scheduling unchanged.
 
 ::: parakeet.syntax.ir.IndexReduce
 
+On CUDA targets, associative 1-D and N-D scalar or multi-fold reductions lower
+to a [`BlockReducePlan`](#parakeet.syntax.ir.BlockReducePlan) executed by
+coalesced 256-thread blocks with warp-shuffle and shared-memory trees (or
+order-preserving contiguous slices for non-commutative associative monoids),
+with Direct PTX emission for checked-free commutative and witnessed-argument
+reductions.
+
 ::: parakeet.syntax.ir.Fold
 
 ::: parakeet.syntax.ir.Carry
@@ -102,6 +109,11 @@ order, so the combiner need not commute. See the
 ::: parakeet.syntax.ir.IndexWavefront
 
 ::: parakeet.syntax.ir.IndexFilter
+
+On CUDA targets, parallel filters (`np.nonzero`, boolean masking, `np.unique`,
+tie-group compaction) lower to a two-pass
+[`BlockFilterPlan`](#parakeet.syntax.ir.BlockFilterPlan) using 256-thread
+warp-ballot compaction over 2048-element tiles.
 
 ::: parakeet.syntax.ir.IndexExpand
 
@@ -225,6 +237,10 @@ index depends on a partial sum, the original schedule is preserved.
 ::: parakeet.syntax.ir.BlockResidentPlan
 
 ::: parakeet.syntax.ir.ChainedScanPlan
+
+::: parakeet.syntax.ir.BlockReducePlan
+
+::: parakeet.syntax.ir.BlockFilterPlan
 
 ::: parakeet.syntax.ir.WarpRowReducePlan
 

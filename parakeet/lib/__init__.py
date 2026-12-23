@@ -60,9 +60,9 @@ def contains(el, container, item):
     if isinstance(item, str):
       return ir.Const(item in container, WeakBool)
     if el._is_byte_value(item) and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container):
-      lut = el._char_dict_lut({k: 1 for k in container}, item, default=0)
+      lut = el._char_dict_lut({k: True for k in container}, item, default=False)
       if lut is not None:
-        return el.compare(_NE, lut, ir.Const(0, lut.elt if isinstance(lut, ArrayVal) else lut.type))
+        return lut
     raise el.error(
       TypeInferenceError,
       f"'in <dict>' requires a compile-time string key (or ASCII byte for single-char dicts), got {describe(item)}",
@@ -77,9 +77,9 @@ def contains(el, container, item):
       and container
       and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container)
     ):
-      lut = el._char_dict_lut({k: 1 for k in container}, item, default=0)
+      lut = el._char_dict_lut({k: True for k in container}, item, default=False)
       if lut is not None:
-        return el.compare(_NE, lut, ir.Const(0, lut.elt if isinstance(lut, ArrayVal) else lut.type))
+        return lut
     acc = ops.FALSE
     for x in sorted(container, key=lambda v: (type(v).__name__, str(v))):
       acc = ops.lor(acc, el.truth(el.compare(_EQ, item, el.lift(x))))

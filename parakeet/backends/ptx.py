@@ -5676,6 +5676,336 @@ def _emit_block_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "
   return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch_decls)
 
 
+def _emit_block_filter_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
+  """Emit Direct PTX for ``BlockFilterPlan`` (coalesced 256-thread warp-ballot stream compaction)."""
+  bf = plan.loop.block_filter
+  if bf is None or not isinstance(bf.n, (ir.Const, ir.Var)):
+    raise PtxUnsupported("missing block_filter plan")
+  threads = bf.threads
+  tile_items = bf.tile_items
+  if threads <= 0 or threads > 256 or (threads & 31) != 0 or tile_items % threads != 0:
+    raise PtxUnsupported("unsupported block_filter geometry")
+  ipt = tile_items // threads
+  num_warps = threads // 32
+  if num_warps < 1 or num_warps > 8 or ipt < 1:
+    raise PtxUnsupported("unsupported block_filter warp/tile geometry")
+  body_stmts = [t for t in bf.body if not isinstance(t, ir.ReleaseScope)]
+  if any(isinstance(st, ir.Check) for st in ir.walk_stmts(body_stmts)):
+    raise PtxUnsupported("check inside block_filter")
+  if bf.mode not in ("count", "write") or (bf.mode == "write" and bf.out is None):
+    raise PtxUnsupported(f"unsupported block_filter mode {bf.mode}")
+
+  ro_bufs = (
+    frozenset(v.uid for v in plan.bufs if v.uid not in plan.written) if plan.extra.get("disjoint_ro") else frozenset()
+  )
+  em = PtxEmitter(arch=arch, ro_bufs=ro_bufs, approx_math=bool(plan.extra.get("approx_math", False)))
+  params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
+
+  r_cta, r_tid = em.new_b32(), em.new_b32()
+  warp32_r, lane32_r = em.new_b32(), em.new_b32()
+  blk64_r, tid64_r, tile_base_r = em.new_b64(), em.new_b64(), em.new_b64()
+  em.emit(f"mov.u32 {r_cta}, %ctaid.x;", defs=(r_cta,))
+  em.emit(f"mov.u32 {r_tid}, %tid.x;", defs=(r_tid,))
+  em.emit(f"shr.u32 {warp32_r}, {r_tid}, 5;", defs=(warp32_r,), uses=(r_tid,))
+  em.emit(f"and.b32 {lane32_r}, {r_tid}, 31;", defs=(lane32_r,), uses=(r_tid,))
+  em.emit(f"cvt.u64.u32 {blk64_r}, {r_cta};", defs=(blk64_r,), uses=(r_cta,))
+  em.emit(f"cvt.u64.u32 {tid64_r}, {r_tid};", defs=(tid64_r,), uses=(r_tid,))
+  em.emit(f"mul.wide.u32 {tile_base_r}, {r_cta}, {tile_items};", defs=(tile_base_r,), uses=(r_cta,))
+  n_r = em._to_i64(em.expr(bf.n), bf.n.type)
+
+  declared_uids: set[int] = {v.uid for v in (*plan.scalars, *plan.bufs, bf.index)}
+  for uid, v in sorted(defined_vars(body_stmts, into_parloops=True).items()):
+    if uid in declared_uids:
+      continue
+    if isinstance(v.type, BufType):
+      raise PtxUnsupported("local buffer in block_filter")
+    r = em.ensure_var_reg(v)
+    em.emit_zero_reg(r, v.type)
+    declared_uids.add(uid)
+
+  idx_r = em.ensure_var_reg(bf.index)
+  j_r = em.new_b32()
+  em.emit(f"mov.u32 {j_r}, 0;", defs=(j_r,))
+  scratch_decls: list[str] = []
+  blk_var = ir.Var("_bf_blk", ops.I)
+  em.var_regs[blk_var.uid] = blk64_r
+
+  if bf.mode == "count":
+    scratch_decls.append(f".shared .align 4 .b8 bf_sh_cnt[{num_warps * 4}];")
+    sh_base = em.new_b64()
+    em.emit(f"mov.u64 {sh_base}, bf_sh_cnt;", defs=(sh_base,))
+    cnt_r = em.new_b32()
+    em.emit(f"mov.u32 {cnt_r}, 0;", defs=(cnt_r,))
+    outer_cse = dict(em._cse)
+
+    l_head = em.new_label("L_bfc_head")
+    l_end = em.new_label("L_bfc_end")
+    em.emit_label(l_head)
+    p_jdone = em.new_pred()
+    em.emit(f"setp.ge.u32 {p_jdone}, {j_r}, {ipt};", defs=(p_jdone,), uses=(j_r,))
+    em.emit(f"@{p_jdone} bra {l_end};", uses=(p_jdone,), side_effect=True)
+    em._cse.clear()
+
+    j_off = em.new_b64()
+    base_j = em.new_b64()
+    em.emit(f"mul.wide.u32 {j_off}, {j_r}, {threads};", defs=(j_off,), uses=(j_r,))
+    em.emit(f"add.s64 {base_j}, {tile_base_r}, {j_off};", defs=(base_j,), uses=(tile_base_r, j_off))
+    em.emit(f"add.s64 {idx_r}, {base_j}, {tid64_r};", defs=(idx_r,), uses=(base_j, tid64_r))
+
+    p_oob = em.new_pred()
+    l_next = em.new_label("L_bfc_next")
+    em.emit(f"setp.ge.s64 {p_oob}, {idx_r}, {n_r};", defs=(p_oob,), uses=(idx_r, n_r))
+    em.emit(f"@{p_oob} bra {l_next};", uses=(p_oob,), side_effect=True)
+    if body_stmts:
+      em.block(body_stmts)
+    keep_r = em.expr(bf.keep)
+    if bf.keep.type.name != "bool":
+      keep_r = em._emit_cast_reg(keep_r, bf.keep.type, ScalarType("bool"))
+    inc_r = em.new_b32()
+    em.emit(f"selp.u32 {inc_r}, 1, 0, {keep_r};", defs=(inc_r,), uses=(keep_r,))
+    em.emit(f"add.u32 {cnt_r}, {cnt_r}, {inc_r};", defs=(cnt_r,), uses=(cnt_r, inc_r))
+    em.emit_label(l_next)
+    em.emit(f"add.u32 {j_r}, {j_r}, 1;", defs=(j_r,), uses=(j_r,))
+    em.emit(f"bra {l_head};", side_effect=True)
+    em.emit_label(l_end)
+    em._cse = outer_cse
+
+    for off in (16, 8, 4, 2, 1):
+      oc = em.new_b32()
+      em.emit(
+        f"shfl.sync.down.b32 {oc}, {cnt_r}, {off}, 31, 0xffffffff;",
+        defs=(oc,),
+        uses=(cnt_r,),
+        side_effect=True,
+      )
+      em.emit(f"add.u32 {cnt_r}, {cnt_r}, {oc};", defs=(cnt_r,), uses=(cnt_r, oc))
+
+    p_not_l0 = em.new_pred()
+    l_skip_st = em.new_label("L_bfc_skip_st")
+    em.emit(f"setp.ne.u32 {p_not_l0}, {lane32_r}, 0;", defs=(p_not_l0,), uses=(lane32_r,))
+    em.emit(f"@{p_not_l0} bra {l_skip_st};", uses=(p_not_l0,), side_effect=True)
+    w_idx64 = em.new_b64()
+    w_off = em.new_b64()
+    w_addr = em.new_b64()
+    em.emit(f"cvt.u64.u32 {w_idx64}, {warp32_r};", defs=(w_idx64,), uses=(warp32_r,))
+    em.emit(f"shl.b64 {w_off}, {w_idx64}, 2;", defs=(w_off,), uses=(w_idx64,))
+    em.emit(f"add.u64 {w_addr}, {sh_base}, {w_off};", defs=(w_addr,), uses=(sh_base, w_off))
+    em.emit(f"st.shared.u32 [{w_addr}], {cnt_r};", uses=(w_addr, cnt_r), side_effect=True)
+    em.emit_label(l_skip_st)
+    em.emit("bar.sync 0;", side_effect=True)
+
+    p_not_w0 = em.new_pred()
+    l_ret = em.new_label("L_bfc_ret")
+    em.emit(f"setp.ne.u32 {p_not_w0}, {warp32_r}, 0;", defs=(p_not_w0,), uses=(warp32_r,))
+    em.emit(f"@{p_not_w0} bra {l_ret};", uses=(p_not_w0,), side_effect=True)
+
+    w_val = em.new_b32()
+    em.emit(f"mov.u32 {w_val}, 0;", defs=(w_val,))
+    p_in_w = em.new_pred()
+    l_ld_skip = em.new_label("L_bfc_ld_skip")
+    em.emit(f"setp.ge.u32 {p_in_w}, {lane32_r}, {num_warps};", defs=(p_in_w,), uses=(lane32_r,))
+    em.emit(f"@{p_in_w} bra {l_ld_skip};", uses=(p_in_w,), side_effect=True)
+    l_idx64 = em.new_b64()
+    l_off = em.new_b64()
+    l_addr = em.new_b64()
+    em.emit(f"cvt.u64.u32 {l_idx64}, {lane32_r};", defs=(l_idx64,), uses=(lane32_r,))
+    em.emit(f"shl.b64 {l_off}, {l_idx64}, 2;", defs=(l_off,), uses=(l_idx64,))
+    em.emit(f"add.u64 {l_addr}, {sh_base}, {l_off};", defs=(l_addr,), uses=(sh_base, l_off))
+    em.emit(f"ld.shared.u32 {w_val}, [{l_addr}];", defs=(w_val,), uses=(l_addr,))
+    em.emit_label(l_ld_skip)
+
+    for off in (4, 2, 1):
+      if off < num_warps:
+        ow = em.new_b32()
+        em.emit(
+          f"shfl.sync.down.b32 {ow}, {w_val}, {off}, 31, 0xffffffff;",
+          defs=(ow,),
+          uses=(w_val,),
+          side_effect=True,
+        )
+        em.emit(f"add.u32 {w_val}, {w_val}, {ow};", defs=(w_val,), uses=(w_val, ow))
+
+    p_not_l0_2 = em.new_pred()
+    em.emit(f"setp.ne.u32 {p_not_l0_2}, {lane32_r}, 0;", defs=(p_not_l0_2,), uses=(lane32_r,))
+    em.emit(f"@{p_not_l0_2} bra {l_ret};", uses=(p_not_l0_2,), side_effect=True)
+    tot64 = em.new_b64()
+    em.emit(f"cvt.u64.u32 {tot64}, {w_val};", defs=(tot64,), uses=(w_val,))
+    tv = ir.Var("_bf_tot", ops.I)
+    em.var_regs[tv.uid] = tot64
+    em._emit_store(ir.Store(bf.starts, blk_var, tv))
+    em.emit_label(l_ret)
+    em.emit("ret;", side_effect=True)
+    if em.errors != plan.errors:
+      raise PtxUnsupported("error ID mismatch with CUDA plan")
+    return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch_decls)
+
+  # mode == "write"
+  assert bf.out is not None
+  scratch_decls.append(".shared .align 8 .b8 bf_blk_off[8];")
+  scratch_decls.append(f".shared .align 4 .b8 bf_sh_wcnt[{num_warps * 4}];")
+  scratch_decls.append(".shared .align 4 .b8 bf_step_tot[4];")
+  boff_base = em.new_b64()
+  wcnt_base = em.new_b64()
+  stot_base = em.new_b64()
+  em.emit(f"mov.u64 {boff_base}, bf_blk_off;", defs=(boff_base,))
+  em.emit(f"mov.u64 {wcnt_base}, bf_sh_wcnt;", defs=(wcnt_base,))
+  em.emit(f"mov.u64 {stot_base}, bf_step_tot;", defs=(stot_base,))
+
+  p_not_t0 = em.new_pred()
+  l_init_done = em.new_label("L_bfw_init_done")
+  em.emit(f"setp.ne.u32 {p_not_t0}, {r_tid}, 0;", defs=(p_not_t0,), uses=(r_tid,))
+  em.emit(f"@{p_not_t0} bra {l_init_done};", uses=(p_not_t0,), side_effect=True)
+  init_off_r = em.expr(ir.Load(bf.starts, blk_var))
+  em.emit_shared_store(boff_base, init_off_r, ops.I)
+  em.emit_label(l_init_done)
+  em.emit("bar.sync 0;", side_effect=True)
+
+  # Precompute lane low-bit mask: (1u << lane) - 1u (exact for all lanes 0..31)
+  one32_r, bit_r, lo_mask_r = em.new_b32(), em.new_b32(), em.new_b32()
+  em.emit(f"mov.u32 {one32_r}, 1;", defs=(one32_r,))
+  em.emit(f"shl.b32 {bit_r}, {one32_r}, {lane32_r};", defs=(bit_r,), uses=(one32_r, lane32_r))
+  em.emit(f"sub.u32 {lo_mask_r}, {bit_r}, 1;", defs=(lo_mask_r,), uses=(bit_r,))
+  w_idx64 = em.new_b64()
+  w_off = em.new_b64()
+  w_addr = em.new_b64()
+  em.emit(f"cvt.u64.u32 {w_idx64}, {warp32_r};", defs=(w_idx64,), uses=(warp32_r,))
+  em.emit(f"shl.b64 {w_off}, {w_idx64}, 2;", defs=(w_off,), uses=(w_idx64,))
+  em.emit(f"add.u64 {w_addr}, {wcnt_base}, {w_off};", defs=(w_addr,), uses=(wcnt_base, w_off))
+  outer_cse = dict(em._cse)
+
+  l_head = em.new_label("L_bfw_head")
+  l_end = em.new_label("L_bfw_end")
+  em.emit_label(l_head)
+  p_jdone = em.new_pred()
+  em.emit(f"setp.ge.u32 {p_jdone}, {j_r}, {ipt};", defs=(p_jdone,), uses=(j_r,))
+  em.emit(f"@{p_jdone} bra {l_end};", uses=(p_jdone,), side_effect=True)
+  em._cse.clear()
+
+  j_off = em.new_b64()
+  base_j = em.new_b64()
+  em.emit(f"mul.wide.u32 {j_off}, {j_r}, {threads};", defs=(j_off,), uses=(j_r,))
+  em.emit(f"add.s64 {base_j}, {tile_base_r}, {j_off};", defs=(base_j,), uses=(tile_base_r, j_off))
+  em.emit(f"add.s64 {idx_r}, {base_j}, {tid64_r};", defs=(idx_r,), uses=(base_j, tid64_r))
+
+  keep_p = em.new_pred()
+  em.emit_zero_reg(keep_p, ScalarType("bool"))
+  p_oob = em.new_pred()
+  l_kdone = em.new_label("L_bfw_kdone")
+  em.emit(f"setp.ge.s64 {p_oob}, {idx_r}, {n_r};", defs=(p_oob,), uses=(idx_r, n_r))
+  em.emit(f"@{p_oob} bra {l_kdone};", uses=(p_oob,), side_effect=True)
+  if body_stmts:
+    em.block(body_stmts)
+  kv_r = em.expr(bf.keep)
+  if bf.keep.type.name != "bool":
+    kv_r = em._emit_cast_reg(kv_r, bf.keep.type, ScalarType("bool"))
+  em.emit_mov(keep_p, kv_r, ScalarType("bool"))
+  em.emit_label(l_kdone)
+
+  mask_r = em.new_b32()
+  masked_r = em.new_b32()
+  loff_r = em.new_b32()
+  em.emit(f"vote.sync.ballot.b32 {mask_r}, {keep_p}, 0xffffffff;", defs=(mask_r,), uses=(keep_p,), side_effect=True)
+  em.emit(f"and.b32 {masked_r}, {mask_r}, {lo_mask_r};", defs=(masked_r,), uses=(mask_r, lo_mask_r))
+  em.emit(f"popc.b32 {loff_r}, {masked_r};", defs=(loff_r,), uses=(masked_r,))
+
+  p_not_l0 = em.new_pred()
+  l_skip_wc = em.new_label("L_bfw_skip_wc")
+  em.emit(f"setp.ne.u32 {p_not_l0}, {lane32_r}, 0;", defs=(p_not_l0,), uses=(lane32_r,))
+  em.emit(f"@{p_not_l0} bra {l_skip_wc};", uses=(p_not_l0,), side_effect=True)
+  wpop_r = em.new_b32()
+  em.emit(f"popc.b32 {wpop_r}, {mask_r};", defs=(wpop_r,), uses=(mask_r,))
+  em.emit(f"st.shared.u32 [{w_addr}], {wpop_r};", uses=(w_addr, wpop_r), side_effect=True)
+  em.emit_label(l_skip_wc)
+  em.emit("bar.sync 0;", side_effect=True)
+
+  p_not_w0 = em.new_pred()
+  l_skip_scan = em.new_label("L_bfw_skip_scan")
+  em.emit(f"setp.ne.u32 {p_not_w0}, {warp32_r}, 0;", defs=(p_not_w0,), uses=(warp32_r,))
+  em.emit(f"@{p_not_w0} bra {l_skip_scan};", uses=(p_not_w0,), side_effect=True)
+  wo_r = em.new_b32()
+  em.emit(f"mov.u32 {wo_r}, 0;", defs=(wo_r,))
+  p_in_w = em.new_pred()
+  l_ld_s = em.new_label("L_bfw_ld_s")
+  l_idx64 = em.new_b64()
+  l_off = em.new_b64()
+  l_addr = em.new_b64()
+  em.emit(f"cvt.u64.u32 {l_idx64}, {lane32_r};", defs=(l_idx64,), uses=(lane32_r,))
+  em.emit(f"shl.b64 {l_off}, {l_idx64}, 2;", defs=(l_off,), uses=(l_idx64,))
+  em.emit(f"add.u64 {l_addr}, {wcnt_base}, {l_off};", defs=(l_addr,), uses=(wcnt_base, l_off))
+  em.emit(f"setp.ge.u32 {p_in_w}, {lane32_r}, {num_warps};", defs=(p_in_w,), uses=(lane32_r,))
+  em.emit(f"@{p_in_w} bra {l_ld_s};", uses=(p_in_w,), side_effect=True)
+  em.emit(f"ld.shared.u32 {wo_r}, [{l_addr}];", defs=(wo_r,), uses=(l_addr,))
+  em.emit_label(l_ld_s)
+
+  wx_r = em.new_b32()
+  em.emit(f"mov.b32 {wx_r}, {wo_r};", defs=(wx_r,), uses=(wo_r,))
+  for off in (1, 2, 4):
+    if off < num_warps:
+      wy_r = em.new_b32()
+      sum_w = em.new_b32()
+      p_ge = em.new_pred()
+      em.emit(f"shfl.sync.up.b32 {wy_r}, {wx_r}, {off}, 0, 0xffffffff;", defs=(wy_r,), uses=(wx_r,), side_effect=True)
+      em.emit(f"setp.ge.u32 {p_ge}, {lane32_r}, {off};", defs=(p_ge,), uses=(lane32_r,))
+      em.emit(f"add.u32 {sum_w}, {wx_r}, {wy_r};", defs=(sum_w,), uses=(wx_r, wy_r))
+      em.emit(f"selp.u32 {wx_r}, {sum_w}, {wx_r}, {p_ge};", defs=(wx_r,), uses=(sum_w, wx_r, p_ge))
+  p_not_last_w = em.new_pred()
+  l_skip_stot = em.new_label("L_bfw_skip_stot")
+  em.emit(f"setp.ne.u32 {p_not_last_w}, {lane32_r}, {num_warps - 1};", defs=(p_not_last_w,), uses=(lane32_r,))
+  em.emit(f"@{p_not_last_w} bra {l_skip_stot};", uses=(p_not_last_w,), side_effect=True)
+  em.emit(f"st.shared.u32 [{stot_base}], {wx_r};", uses=(stot_base, wx_r), side_effect=True)
+  em.emit_label(l_skip_stot)
+  l_st_ex = em.new_label("L_bfw_st_ex")
+  em.emit(f"@{p_in_w} bra {l_st_ex};", uses=(p_in_w,), side_effect=True)
+  excl_r = em.new_b32()
+  em.emit(f"sub.u32 {excl_r}, {wx_r}, {wo_r};", defs=(excl_r,), uses=(wx_r, wo_r))
+  em.emit(f"st.shared.u32 [{l_addr}], {excl_r};", uses=(l_addr, excl_r), side_effect=True)
+  em.emit_label(l_st_ex)
+  em.emit_label(l_skip_scan)
+  em.emit("bar.sync 0;", side_effect=True)
+
+  l_skip_wr = em.new_label("L_bfw_skip_wr")
+  em.emit(f"@!{keep_p} bra {l_skip_wr};", uses=(keep_p,), side_effect=True)
+  boff_r = em.emit_shared_load(boff_base, ops.I)
+  wbase_r = em.new_b32()
+  rel32_r = em.new_b32()
+  rel64_r = em.new_b64()
+  dst_r = em.new_b64()
+  em.emit(f"ld.shared.u32 {wbase_r}, [{w_addr}];", defs=(wbase_r,), uses=(w_addr,))
+  em.emit(f"add.u32 {rel32_r}, {wbase_r}, {loff_r};", defs=(rel32_r,), uses=(wbase_r, loff_r))
+  em.emit(f"cvt.u64.u32 {rel64_r}, {rel32_r};", defs=(rel64_r,), uses=(rel32_r,))
+  em.emit(f"add.s64 {dst_r}, {boff_r}, {rel64_r};", defs=(dst_r,), uses=(boff_r, rel64_r))
+  dst_v = ir.Var("_bf_dst", ops.I)
+  em.var_regs[dst_v.uid] = dst_r
+  out_val = bf.index if bf.out.type.elt.name == bf.index.type.name else ir.Cast(bf.index, bf.out.type.elt)
+  em._emit_store(ir.Store(bf.out, dst_v, out_val))
+  em.emit_label(l_skip_wr)
+  em.emit("bar.sync 0;", side_effect=True)
+
+  p_not_t0_2 = em.new_pred()
+  l_skip_adv = em.new_label("L_bfw_skip_adv")
+  em.emit(f"setp.ne.u32 {p_not_t0_2}, {r_tid}, 0;", defs=(p_not_t0_2,), uses=(r_tid,))
+  em.emit(f"@{p_not_t0_2} bra {l_skip_adv};", uses=(p_not_t0_2,), side_effect=True)
+  boff2_r = em.emit_shared_load(boff_base, ops.I)
+  stot32_r = em.new_b32()
+  stot64_r = em.new_b64()
+  boff3_r = em.new_b64()
+  em.emit(f"ld.shared.u32 {stot32_r}, [{stot_base}];", defs=(stot32_r,), uses=(stot_base,))
+  em.emit(f"cvt.u64.u32 {stot64_r}, {stot32_r};", defs=(stot64_r,), uses=(stot32_r,))
+  em.emit(f"add.s64 {boff3_r}, {boff2_r}, {stot64_r};", defs=(boff3_r,), uses=(boff2_r, stot64_r))
+  em.emit_shared_store(boff_base, boff3_r, ops.I)
+  em.emit_label(l_skip_adv)
+  em.emit("bar.sync 0;", side_effect=True)
+
+  em.emit(f"add.u32 {j_r}, {j_r}, 1;", defs=(j_r,), uses=(j_r,))
+  em.emit(f"bra {l_head};", side_effect=True)
+  em.emit_label(l_end)
+  em._cse = outer_cse
+  em.emit("ret;", side_effect=True)
+  if em.errors != plan.errors:
+    raise PtxUnsupported("error ID mismatch with CUDA plan")
+  return PtxEntry(entry_name, params, em.reg_types, em.insts, scratch_decls)
+
+
 def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   try:
@@ -5685,13 +6015,14 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", a
       entry = _emit_warp_reduce_entry(plan, entry_name, arch=arch)
     elif plan.loop.block_reduce is not None:
       entry = _emit_block_reduce_entry(plan, entry_name, arch=arch)
+    elif plan.loop.block_filter is not None:
+      entry = _emit_block_filter_entry(plan, entry_name, arch=arch)
     elif plan.loop.shared_tile is not None:
       entry = _emit_shared_tile_entry(plan, entry_name, arch=arch)
     elif (
       plan.loop.monoidal_tile is None
       and plan.loop.block_resident is None
       and plan.loop.chained_scan is None
-      and plan.loop.block_filter is None
       and plan.extra.get("tiled") is None
     ):
       entry = _emit_plain_parloop_entry(plan, entry_name, arch=arch)

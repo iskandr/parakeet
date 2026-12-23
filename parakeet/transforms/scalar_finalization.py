@@ -683,6 +683,12 @@ def _is_small_host_alloc(alloc: ir.Alloc, pure_assigns: dict[int, ir.Expr]) -> b
     rhs = pure_assigns.get(c.uid)
     if isinstance(rhs, ir.RtCall) and rhs.name in ("num_chunks", "num_threads"):
       return True
+    if (
+      isinstance(rhs, ir.Prim)
+      and rhs.op == "min"
+      and any(isinstance(a, ir.Const) and isinstance(a.value, int) and a.value <= 4096 for a in rhs.args)
+    ):
+      return True
   return False
 
 

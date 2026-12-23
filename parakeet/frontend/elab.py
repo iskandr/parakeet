@@ -5142,29 +5142,40 @@ class Elaborator(ArrayMixin):
       return None
     if not all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in mapping):
       return None
-    pairs: list[tuple[int, int | float]] = []
+    pairs: list[tuple[int, int | float | bool]] = []
     has_float = False
+    all_bool = True
     for k, raw_v in mapping.items():
       v = self.require_static(raw_v, "character lookup table value")
-      if isinstance(v, (float, np.floating)):
+      if isinstance(v, (bool, np.bool_)):
+        pairs.append((ord(k), bool(v)))
+      elif isinstance(v, (float, np.floating)):
         has_float = True
+        all_bool = False
         pairs.append((ord(k), float(v)))
-      elif isinstance(v, (bool, int, np.integer)):
+      elif isinstance(v, (int, np.integer)):
+        all_bool = False
         pairs.append((ord(k), int(v)))
       else:
         return None
     if default is None:
-      fill: int | float = 0.0 if has_float else 0
+      fill: int | float | bool = False if all_bool else (0.0 if has_float else 0)
     else:
       dv = self.require_static(default, "character lookup table default")
-      if isinstance(dv, (float, np.floating)):
+      if isinstance(dv, (bool, np.bool_)):
+        fill = bool(dv)
+      elif isinstance(dv, (float, np.floating)):
         has_float = True
+        all_bool = False
         fill = float(dv)
-      elif isinstance(dv, (bool, int, np.integer)):
+      elif isinstance(dv, (int, np.integer)):
+        all_bool = False
         fill = int(dv)
       else:
         return None
-    if has_float:
+    if all_bool:
+      dt = np.dtype(np.bool_)
+    elif has_float:
       dt = np.dtype(np.float64)
     else:
       all_ints = [int(fill), *(int(v) for _, v in pairs)]

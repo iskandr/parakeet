@@ -182,6 +182,30 @@ def _try_lift_check(
         max_ext = facts.lift_outside(max_e, inner_defs)
         bound_ext = facts.lift_outside(atom.args[1], inner_defs)
         if max_ext is not None and bound_ext is not None:
+          # Prove floordiv(a, K) < floordiv(b, K) directly when K > 0 and b - a >= K
+          # (e.g. (dim - 1) // 64 < (dim + 63) // 64 holds for every integer dim).
+          me_u = _strip_lossless_int_cast(max_ext)
+          be_u = _strip_lossless_int_cast(facts.resolve(bound_ext))
+          if (
+            isinstance(me_u, ir.Prim)
+            and me_u.op == "floordiv"
+            and len(me_u.args) == 2
+            and isinstance(me_u.args[1], Const)
+            and not isinstance(me_u.args[1].value, bool)
+            and isinstance(me_u.args[1].value, int)
+            and me_u.args[1].value > 0
+            and isinstance(be_u, ir.Prim)
+            and be_u.op == "floordiv"
+            and len(be_u.args) == 2
+            and isinstance(be_u.args[1], Const)
+            and not isinstance(be_u.args[1].value, bool)
+            and isinstance(be_u.args[1].value, int)
+            and int(be_u.args[1].value) == int(me_u.args[1].value)
+          ):
+            k_c = int(me_u.args[1].value)
+            gap = _affine_lower_bound_uncond(isub(be_u.args[0], iadd(me_u.args[0], Const(k_c, I))), facts, None)
+            if gap is not None and gap >= 0:
+              return True, None, {}
           expr_arg_repl[facts.expr_key(atom.args[0])] = max_ext
           return True, cmp("lt", max_ext, bound_ext), {}
     return False, None, {}
@@ -2757,33 +2781,40 @@ def _proven_in_range_inner(
   ):
     k_val = int(e.args[1].value)
     num = _strip_lossless_int_cast(e.args[0])
-    if isinstance(num, Var) and num.uid in range_bounds:
-      lo, hi = range_bounds[num.uid]
-      lo_lb = _affine_lower_bound_uncond(lo, facts, nonneg_uids)
-      if (lo_lb is not None and lo_lb >= 0) or (nonneg_uids and _is_nonneg_uncond(lo, local_defs, facts, nonneg_uids)):
-        hi_eff = _unwrap_loop_hi_max0(hi, local_defs, facts)
-        n_u = _strip_lossless_int_cast(_inline_pure_expr(n_expr, local_defs))
-        seen_n: set[int] = set()
-        while isinstance(n_u, Var) and n_u.uid not in seen_n:
-          seen_n.add(n_u.uid)
-          d = local_defs.get(n_u.uid, facts.defs.get(n_u.uid))
-          if d is None:
-            break
-          n_u = _strip_lossless_int_cast(d)
-        if (
-          isinstance(n_u, ir.Prim)
-          and n_u.op == "floordiv"
-          and len(n_u.args) == 2
-          and isinstance(n_u.args[1], Const)
-          and not isinstance(n_u.args[1].value, bool)
-          and isinstance(n_u.args[1].value, int)
-          and int(n_u.args[1].value) == k_val
+    n_u = _strip_lossless_int_cast(_inline_pure_expr(n_expr, local_defs))
+    seen_n: set[int] = set()
+    while isinstance(n_u, Var) and n_u.uid not in seen_n:
+      seen_n.add(n_u.uid)
+      d = local_defs.get(n_u.uid, facts.defs.get(n_u.uid))
+      if d is None:
+        break
+      n_u = _strip_lossless_int_cast(d)
+    if (
+      isinstance(n_u, ir.Prim)
+      and n_u.op == "floordiv"
+      and len(n_u.args) == 2
+      and isinstance(n_u.args[1], Const)
+      and not isinstance(n_u.args[1].value, bool)
+      and isinstance(n_u.args[1].value, int)
+      and int(n_u.args[1].value) == k_val
+    ):
+      if isinstance(num, Var) and num.uid in range_bounds:
+        lo, hi = range_bounds[num.uid]
+        lo_lb = _affine_lower_bound_uncond(lo, facts, nonneg_uids)
+        if (lo_lb is not None and lo_lb >= 0) or (
+          nonneg_uids and _is_nonneg_uncond(lo, local_defs, facts, nonneg_uids)
         ):
+          hi_eff = _unwrap_loop_hi_max0(hi, local_defs, facts)
           ceil_gap = _affine_lower_bound_uncond(
             isub(n_u.args[0], iadd(hi_eff, Const(k_val - 1, I))), facts, nonneg_uids
           )
           if ceil_gap is not None and ceil_gap >= 0:
             return True
+      num_nn = _is_expr_nonneg_sym(num, facts) or ((_affine_lower_bound_uncond(num, facts, nonneg_uids) or -1) >= 0)
+      if num_nn:
+        direct_gap = _affine_lower_bound_uncond(isub(n_u.args[0], iadd(num, Const(k_val, I))), facts, nonneg_uids)
+        if direct_gap is not None and direct_gap >= 0:
+          return True
   # 4. Affine shift of a bounded loop variable: v + off or off - v where lo <= v < hi
   #    Try each linear bounded loop variable (supports nested triangular loops like j = (i + 1) + k).
   aff = facts.affine(e)
