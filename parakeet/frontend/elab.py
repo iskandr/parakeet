@@ -1135,7 +1135,11 @@ class Elaborator(ArrayMixin):
     except Unsupported:
       self.implicit_cache[key] = obj
       return obj
-    static = frozenset(i for kk, i in self.state.static_implicit if kk == key)
+    static_set = {i for kk, i in self.state.static_implicit if kk == key}
+    for li, lf in enumerate(leaves):
+      if isinstance(lf, np.ndarray) and lf.ndim == 1 and not lf.flags.writeable and 1 <= lf.shape[0] <= 65536:
+        static_set.add((li, 0))
+    static = frozenset(static_set)
     k2 = with_static_leaves(k, leaves, static)
     self.implicits.append(Implicit(key, getter, k2, static))
     value = self.value_from_key(k2, ("imp", key), [0], key[-1] if isinstance(key[-1], str) else "g")
@@ -5168,6 +5172,7 @@ class Elaborator(ArrayMixin):
     lut = np.full(256, fill, dtype=dt)
     for byte_val, val in pairs:
       lut[byte_val] = val
+    lut.flags.writeable = False
     cache_key = (dt.name, fill, tuple(sorted(pairs)))
     lut_arr = self.implicit_value(("char_lut", cache_key), lambda a=lut: a, lut)
     return self.getitem(lut_arr, index)

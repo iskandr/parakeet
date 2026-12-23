@@ -1329,6 +1329,71 @@ class HostEmitter(CFamilyEmitter):
         for u in list(defined):
           if u not in saved_def:
             defined.pop(u, None)
+    block_reduce_key = None
+    if s.block_reduce is not None:
+      bred = s.block_reduce
+      saved_def = set(defined)
+      try:
+        for v in bred.index:
+          defined[v.uid] = v
+        for f in bred.folds:
+          for v in (f.a, f.b, f.result, *(cv for cy in f.carries for cv in (cy.a, cy.b, cy.result))):
+            defined[v.uid] = v
+        for blk in (bred.pre, bred.body, *(f.combine for f in bred.folds)):
+          for v_uid, v in defined_vars(blk, into_parloops=True).items():
+            defined[v_uid] = v
+        block_reduce_key = (
+          tuple(expr_key(d) for d in bred.shape),
+          expr_key(bred.total),
+          expr_key(bred.nblocks),
+          bred.threads,
+          block_key(bred.pre),
+          None if bred.where is None else expr_key(bred.where),
+          block_key(bred.body),
+          tuple(
+            (
+              f.op,
+              expr_key(f.value),
+              None if f.init is None else expr_key(f.init),
+              block_key(f.combine),
+              expr_key(f.combined),
+              tuple(
+                (expr_key(cy.value), None if cy.init is None else expr_key(cy.init), expr_key(cy.combined))
+                for cy in f.carries
+              ),
+            )
+            for f in bred.folds
+          ),
+          tuple(var_key(b) for b in bred.partials),
+          tuple(tuple(var_key(pb) for pb in pbs) for pbs in bred.p_partials),
+          None if bred.has_partials is None else var_key(bred.has_partials),
+        )
+      finally:
+        for u in list(defined):
+          if u not in saved_def:
+            defined.pop(u, None)
+    block_filter_key = None
+    if s.block_filter is not None:
+      bflt = s.block_filter
+      saved_def = set(defined)
+      try:
+        defined[bflt.index.uid] = bflt.index
+        for v_uid, v in defined_vars(bflt.body, into_parloops=True).items():
+          defined[v_uid] = v
+        block_filter_key = (
+          bflt.mode,
+          expr_key(bflt.n),
+          bflt.tile_items,
+          bflt.threads,
+          block_key(bflt.body),
+          expr_key(bflt.keep),
+          var_key(bflt.starts),
+          None if bflt.out is None else var_key(bflt.out),
+        )
+      finally:
+        for u in list(defined):
+          if u not in saved_def:
+            defined.pop(u, None)
     free_types = tuple(v.type for v in free)
     return (
       s.kind,
@@ -1341,6 +1406,8 @@ class HostEmitter(CFamilyEmitter):
       column_key,
       br_key,
       chained_key,
+      block_reduce_key,
+      block_filter_key,
     ), free
 
   def _analyze_parloop_scratch_hoist(
@@ -1731,6 +1798,8 @@ class HostEmitter(CFamilyEmitter):
         or s.column_reduce is not None
         or s.block_resident is not None
         or s.chained_scan is not None
+        or s.block_reduce is not None
+        or s.block_filter is not None
       )
       min_fn = "parakeet_device_min_coop" if coop_gpu else "parakeet_device_min"
       out.append(

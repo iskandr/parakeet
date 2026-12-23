@@ -350,14 +350,16 @@ def _emit_c_fold_combine(
     for si, (av, oe) in enumerate(zip(acc_vars, out_exprs, strict=True)):
       ct = em.ctype(av.type)
       tn = f"parakeet_nxt_{si}"
-      lines.append(f"{inner_pad}const {ct} {tn} = ({ct})({em.expr(oe)});")
+      ce = oe if oe.type == av.type else ir.Cast(oe, av.type)
+      lines.append(f"{inner_pad}const {ct} {tn} = {em.expr(ce)};")
       tmp_names.append(tn)
     for av, tn in zip(acc_vars, tmp_names, strict=True):
       lines.append(f"{inner_pad}{av.name} = {tn};")
   else:
     av = acc_vars[0]
-    ct = em.ctype(av.type)
-    lines.append(f"{inner_pad}{av.name} = ({ct})({em.expr(out_exprs[0])});")
+    oe = out_exprs[0]
+    ce = oe if oe.type == av.type else ir.Cast(oe, av.type)
+    lines.append(f"{inner_pad}{av.name} = {em.expr(ce)};")
   lines.append(f"{pad}}}")
 
 
@@ -2156,6 +2158,505 @@ def generate_chained_scan_cuda_kernel(
   )
 
 
+# ---------------------------------------------------------------------------
+# Coalesced grid-stride 1-D GPU block reduction (general associative Fold+Carry)
+# ---------------------------------------------------------------------------
+
+
+def generate_block_reduce_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+) -> KernelPlan | None:
+  """Emit a coalesced grid-stride multi-block CUDA reduction kernel for any
+  ``analyze_combiner_ir``-certified associative ``IndexReduce`` (scalar or
+  multi-fold / multi-field ``Fold``+``Carry``, filtered ``where``, and
+  deadlock-free ``ir.Check``)."""
+  plan = loop.block_reduce
+  if plan is None:
+    return None
+  threads = plan.threads
+  if threads <= 0 or threads > 256 or (threads & 31) != 0:
+    return None
+  num_warps = threads // 32
+  folds = plan.folds
+  if not folds or not isinstance(plan.nblocks, (ir.Const, ir.Var)):
+    return None
+  infos = [analyze_fold_monoid(f, red_indices=plan.index, red_shape=plan.shape, red_body=plan.body) for f in folds]
+  if not all(info.associative for info in infos):
+    return None
+  all_grid_stride = all(info.commutative or info.is_witnessed_arg for info in infos)
+  use_identity = (
+    plan.where is None
+    and plan.has_partials is None
+    and all(
+      info.has_safe_identity and info.primitive_op is not None and not f.combine and not f.carries
+      for f, info in zip(folds, infos, strict=True)
+    )
+  )
+  for f in folds:
+    for t in (f.a.type, f.a.type.strong, *(t2 for cy in f.carries for t2 in (cy.a.type, cy.a.type.strong))):
+      if isinstance(t, BufType) or t.itemsize > 8:
+        return None
+    if any(isinstance(st, ir.Check) for st in ir.walk_stmts(f.combine)):
+      return None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+
+  has_checks = any(isinstance(st, ir.Check) for st in ir.walk_stmts([*plan.pre, *plan.body]))
+
+  lines: list[str] = [
+    prelude,
+    f'extern "C" __global__ PARAKEET_LAUNCH_BOUNDS({threads}, 2) void parakeet_kernel('
+    + ",\n    ".join(params)
+    + ") {",
+    "  const int parakeet_tid = (int)threadIdx.x;",
+    "  const int parakeet_warp = parakeet_tid >> 5;",
+    "  const int parakeet_lane = parakeet_tid & 31;",
+    f"  const long long parakeet_n = (long long)({em.expr(plan.total)});",
+  ]
+  if not use_identity:
+    lines.append(f"  __shared__ int parakeet_sh_has[{num_warps}];")
+  if has_checks:
+    lines.extend(
+      (
+        "  __shared__ int parakeet_blk_fail;",
+        "  int parakeet_br_failed = 0;",
+        "  if (parakeet_tid == 0) parakeet_blk_fail = 0;",
+        "  __syncthreads();",
+      )
+    )
+
+  acc_vars: list[list[ir.Var]] = []
+  sh_names: list[list[str]] = []
+  zeros: list[list[str]] = []
+  for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+    f_types = [f.a.type, *(cy.a.type for cy in f.carries)]
+    f_accs: list[ir.Var] = []
+    f_sh: list[str] = []
+    f_z: list[str] = []
+    for si, t in enumerate(f_types):
+      ct = em.ctype(t)
+      z = (
+        _c_identity_literal(em, info.primitive_op, t)
+        if (use_identity and si == 0 and info.primitive_op)
+        else _c_zero_literal(em, t)
+      )
+      av = ir.Var(f"parakeet_br_acc_{fi}_{si}", t)
+      sh = f"parakeet_sh_br_{fi}_{si}"
+      lines.append(f"  __shared__ {ct} {sh}[{num_warps}];")
+      lines.append(f"  {ct} {av.name} = {z};")
+      f_accs.append(av)
+      f_sh.append(sh)
+      f_z.append(z)
+    acc_vars.append(f_accs)
+    sh_names.append(f_sh)
+    zeros.append(f_z)
+
+  if not use_identity:
+    lines.append("  int parakeet_has = 0;")
+  if all_grid_stride:
+    lines.append(f"  const long long parakeet_gstride = (long long)gridDim.x * {threads}LL;")
+    lines.append(
+      f"  for (long long parakeet_flat = (long long)blockIdx.x * {threads}LL + (long long)parakeet_tid; "
+      "parakeet_flat < parakeet_n; parakeet_flat += parakeet_gstride) {"
+    )
+  else:
+    lines.extend(
+      (
+        "  const long long parakeet_nb = (long long)gridDim.x;",
+        "  const long long parakeet_bq = parakeet_n / parakeet_nb;",
+        "  const long long parakeet_br = parakeet_n % parakeet_nb;",
+        "  const long long parakeet_bid = (long long)blockIdx.x;",
+        "  const long long parakeet_bst = parakeet_bid * parakeet_bq + (parakeet_bid < parakeet_br ? parakeet_bid : parakeet_br);",
+        "  const long long parakeet_blen = parakeet_bq + (parakeet_bid < parakeet_br ? 1LL : 0LL);",
+        f"  const long long parakeet_tq = parakeet_blen / {threads}LL;",
+        f"  const long long parakeet_tr = parakeet_blen % {threads}LL;",
+        "  const long long parakeet_tl = (long long)parakeet_tid;",
+        "  const long long parakeet_tst = parakeet_bst + parakeet_tl * parakeet_tq + (parakeet_tl < parakeet_tr ? parakeet_tl : parakeet_tr);",
+        "  const long long parakeet_tsp = parakeet_tst + parakeet_tq + (parakeet_tl < parakeet_tr ? 1LL : 0LL);",
+        "  for (long long parakeet_flat = parakeet_tst; parakeet_flat < parakeet_tsp; ++parakeet_flat) {",
+      )
+    )
+
+  declared = {v.uid for v in (*scalars, *bufs)}
+  for f_accs in acc_vars:
+    declared.update(av.uid for av in f_accs)
+
+  prev_goto = getattr(em, "_check_goto", None)
+  prev_flag = getattr(em, "_check_fail_flag", None)
+  if has_checks:
+    em._check_goto = "parakeet_br_fail"
+    em._check_fail_flag = "parakeet_br_failed"
+  try:
+    if len(plan.index) == 1:
+      lines.append(f"    const long long {plan.index[0].name} = parakeet_flat;")
+    else:
+      _emit_c_unravel_coords(em, "parakeet_flat", plan.index, plan.shape, lines, "    ")
+    idx_uids = {v.uid for v in plan.index}
+    pre_stmts = [t for t in plan.pre if not isinstance(t, ir.ReleaseScope)]
+    body_stmts = [t for t in plan.body if not isinstance(t, ir.ReleaseScope)]
+    if pre_stmts:
+      _emit_c_decl_locals_simple(em, pre_stmts, declared | idx_uids, lines, "    ")
+      em.block(pre_stmts, lines, 2)
+    pre_defs = defined_vars(pre_stmts, into_parloops=True)
+    body_pad = "      " if plan.where is not None else "    "
+    body_indent = 3 if plan.where is not None else 2
+    if plan.where is not None:
+      lines.append(f"    if ({em.expr(plan.where)}) {{")
+    _emit_c_decl_locals_simple(em, body_stmts, declared | idx_uids | set(pre_defs), lines, body_pad)
+    em.block(body_stmts, lines, body_indent)
+
+    rhs_all: list[list[ir.Var]] = []
+    for fi, f in enumerate(folds):
+      st_exprs = [f.value, *(cy.value for cy in f.carries)]
+      r_list: list[ir.Var] = []
+      for si, (av, se) in enumerate(zip(acc_vars[fi], st_exprs, strict=True)):
+        ct = em.ctype(av.type)
+        rv = ir.Var(f"parakeet_br_v_{fi}_{si}", av.type)
+        cast_se = se if se.type == av.type else ir.Cast(se, av.type)
+        lines.append(f"{body_pad}const {ct} {rv.name} = {em.expr(cast_se)};")
+        r_list.append(rv)
+      rhs_all.append(r_list)
+
+    if use_identity:
+      for f, info, f_accs, r_list in zip(folds, infos, acc_vars, rhs_all, strict=True):
+        _emit_c_fold_combine(em, f, info, f_accs, r_list, lines, body_pad)
+    else:
+      lines.append(f"{body_pad}if (!parakeet_has) {{")
+      for f_accs, r_list in zip(acc_vars, rhs_all, strict=True):
+        for av, rv in zip(f_accs, r_list, strict=True):
+          lines.append(f"{body_pad}  {av.name} = {rv.name};")
+      lines.append(f"{body_pad}  parakeet_has = 1;")
+      lines.append(f"{body_pad}}} else {{")
+      for f, info, f_accs, r_list in zip(folds, infos, acc_vars, rhs_all, strict=True):
+        _emit_c_fold_combine(
+          em, f, info, f_accs, r_list, lines, body_pad + "  ", index_tiebreak=all_grid_stride and info.is_witnessed_arg
+        )
+      lines.append(f"{body_pad}}}")
+    if plan.where is not None:
+      lines.append("    }")
+    lines.append("  }")
+  finally:
+    if has_checks:
+      em._check_goto = prev_goto
+      em._check_fail_flag = prev_flag
+
+  if has_checks:
+    lines.append("parakeet_br_fail:;")
+    lines.append("  if (parakeet_br_failed) atomicExch(&parakeet_blk_fail, 1);")
+
+  def emit_shfl_reduce(offsets: tuple[int, ...], limit: int, pad_s: str, tag: str) -> None:
+    for off in offsets:
+      pair_mask = (off << 1) - 1
+      lines.append(f"{pad_s}{{")
+      if not use_identity:
+        lines.append(f"{pad_s}  const int parakeet_oh = parakeet_shfl_down(parakeet_has, {off});")
+      other_all: list[list[ir.Var]] = []
+      for fi, f_accs in enumerate(acc_vars):
+        o_list: list[ir.Var] = []
+        for si, av in enumerate(f_accs):
+          ct = em.ctype(av.type)
+          ov = ir.Var(f"parakeet_br_{tag}_{off}_{fi}_{si}", av.type)
+          lines.append(f"{pad_s}  const {ct} {ov.name} = parakeet_shfl_down({av.name}, {off});")
+          o_list.append(ov)
+        other_all.append(o_list)
+      if use_identity:
+        lines.append(f"{pad_s}  if ((parakeet_lane & {pair_mask}) == 0 && parakeet_lane + {off} < {limit}) {{")
+        for f, info, f_accs, o_list in zip(folds, infos, acc_vars, other_all, strict=True):
+          _emit_c_fold_combine(em, f, info, f_accs, o_list, lines, pad_s + "    ")
+        lines.append(f"{pad_s}  }}")
+      else:
+        lines.append(
+          f"{pad_s}  if ((parakeet_lane & {pair_mask}) == 0 && parakeet_lane + {off} < {limit} && parakeet_oh) {{"
+        )
+        lines.append(f"{pad_s}    if (!parakeet_has) {{")
+        for f_accs, o_list in zip(acc_vars, other_all, strict=True):
+          for av, ov in zip(f_accs, o_list, strict=True):
+            lines.append(f"{pad_s}      {av.name} = {ov.name};")
+        lines.append(f"{pad_s}      parakeet_has = 1;")
+        lines.append(f"{pad_s}    }} else {{")
+        for f, info, f_accs, o_list in zip(folds, infos, acc_vars, other_all, strict=True):
+          _emit_c_fold_combine(
+            em,
+            f,
+            info,
+            f_accs,
+            o_list,
+            lines,
+            pad_s + "      ",
+            index_tiebreak=all_grid_stride and info.is_witnessed_arg,
+          )
+        lines.append(f"{pad_s}    }}")
+        lines.append(f"{pad_s}  }}")
+      lines.append(f"{pad_s}}}")
+
+  emit_shfl_reduce((1, 2, 4, 8, 16), 32, "  ", "w")
+  lines.append("  if (parakeet_lane == 0) {")
+  if not use_identity:
+    lines.append("    parakeet_sh_has[parakeet_warp] = parakeet_has;")
+  for f_accs, f_sh in zip(acc_vars, sh_names, strict=True):
+    for av, sh in zip(f_accs, f_sh, strict=True):
+      lines.append(f"    {sh}[parakeet_warp] = {av.name};")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  lines.append("  if (parakeet_warp == 0) {")
+  if not use_identity:
+    lines.append(f"    parakeet_has = (parakeet_lane < {num_warps}) ? parakeet_sh_has[parakeet_lane] : 0;")
+  for f_accs, f_sh, f_z in zip(acc_vars, sh_names, zeros, strict=True):
+    for av, sh, z in zip(f_accs, f_sh, f_z, strict=True):
+      lines.append(f"    {av.name} = (parakeet_lane < {num_warps}) ? {sh}[parakeet_lane] : {z};")
+  w_offs = tuple(o for o in (1, 2, 4) if o < num_warps)
+  if w_offs:
+    emit_shfl_reduce(w_offs, num_warps, "    ", "b")
+  lines.append("    if (parakeet_lane == 0) {")
+  if has_checks:
+    lines.append("      if (!parakeet_blk_fail) {")
+    sp = "        "
+  else:
+    sp = "      "
+  if plan.has_partials is not None:
+    lines.append(f"{sp}{plan.has_partials.name}_d[blockIdx.x] = (parakeet_has != 0);")
+  for pbuf, pbufs, f_accs in zip(plan.partials, plan.p_partials, acc_vars, strict=True):
+    out0 = f_accs[0] if f_accs[0].type == pbuf.type.elt else ir.Cast(f_accs[0], pbuf.type.elt)
+    lines.append(f"{sp}{pbuf.name}_d[blockIdx.x] = {em.expr(out0)};")
+    for ci, pb in enumerate(pbufs):
+      outc = f_accs[1 + ci] if f_accs[1 + ci].type == pb.type.elt else ir.Cast(f_accs[1 + ci], pb.type.elt)
+      lines.append(f"{sp}{pb.name}_d[blockIdx.x] = {em.expr(outc)};")
+  if has_checks:
+    lines.append("      }")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("}")
+
+  dim = ("c", int(plan.nblocks.value)) if isinstance(plan.nblocks, ir.Const) else ("v", plan.nblocks.name)
+  meta = {
+    "bm": 1,
+    "bn": 1,
+    "bk": 1,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", 1), dim],
+  }
+  written = {b.uid for b in plan.partials}
+  for pbs in plan.p_partials:
+    written.update(pb.uid for pb in pbs)
+  if plan.has_partials is not None:
+    written.add(plan.has_partials.uid)
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": meta},
+  )
+
+
+# ---------------------------------------------------------------------------
+# Coalesced multi-block warp-ballot GPU stream compaction (IndexFilter)
+# ---------------------------------------------------------------------------
+
+
+def generate_block_filter_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+) -> KernelPlan | None:
+  """Emit a coalesced multi-block warp-ballot CUDA count or write kernel for ``IndexFilter``."""
+  plan = loop.block_filter
+  if plan is None or not isinstance(plan.n, (ir.Const, ir.Var)):
+    return None
+  threads = plan.threads
+  tile_items = plan.tile_items
+  if threads <= 0 or threads > 256 or (threads & 31) != 0 or tile_items % threads != 0:
+    return None
+  ipt = tile_items // threads
+  num_warps = threads // 32
+  if num_warps < 1 or num_warps > 8:
+    return None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+
+  body_stmts = [t for t in plan.body if not isinstance(t, ir.ReleaseScope)]
+  has_checks = any(isinstance(st, ir.Check) for st in ir.walk_stmts(body_stmts))
+  declared = {v.uid for v in (*scalars, *bufs, plan.index)}
+
+  lines: list[str] = [
+    prelude,
+    f'extern "C" __global__ PARAKEET_LAUNCH_BOUNDS({threads}, 2) void parakeet_kernel('
+    + ",\n    ".join(params)
+    + ") {",
+    "  const int parakeet_tid = (int)threadIdx.x;",
+    "  const int parakeet_warp = parakeet_tid >> 5;",
+    "  const unsigned int parakeet_lane = (unsigned int)(parakeet_tid & 31);",
+    f"  const long long parakeet_n = (long long)({em.expr(plan.n)});",
+    f"  const long long parakeet_tile_base = (long long)blockIdx.x * {tile_items}LL;",
+  ]
+  if has_checks:
+    lines.extend(
+      (
+        "  __shared__ int parakeet_blk_fail;",
+        "  int parakeet_bf_failed = 0;",
+        "  if (parakeet_tid == 0) parakeet_blk_fail = 0;",
+        "  __syncthreads();",
+      )
+    )
+
+  prev_goto = getattr(em, "_check_goto", None)
+  prev_flag = getattr(em, "_check_fail_flag", None)
+
+  if plan.mode == "count":
+    lines.append(f"  __shared__ unsigned int parakeet_sh_cnt[{num_warps}];")
+    lines.append("  unsigned int parakeet_cnt = 0u;")
+    lines.append(f"  for (int parakeet_j = 0; parakeet_j < {ipt}; ++parakeet_j) {{")
+    lines.append(
+      f"    const long long {plan.index.name} = parakeet_tile_base + (long long)parakeet_j * {threads}LL + (long long)parakeet_tid;"
+    )
+    lines.append(f"    if ({plan.index.name} < parakeet_n) {{")
+    if has_checks:
+      em._check_goto = "parakeet_bf_fail"
+      em._check_fail_flag = "parakeet_bf_failed"
+    try:
+      _emit_c_decl_locals_simple(em, body_stmts, declared, lines, "      ")
+      em.block(body_stmts, lines, 3)
+      lines.append(f"      if ({em.expr(plan.keep)}) parakeet_cnt += 1u;")
+    finally:
+      if has_checks:
+        em._check_goto = prev_goto
+        em._check_fail_flag = prev_flag
+    lines.append("    }")
+    lines.append("  }")
+    if has_checks:
+      lines.append("parakeet_bf_fail:;")
+      lines.append("  if (parakeet_bf_failed) atomicExch(&parakeet_blk_fail, 1);")
+    lines.append("  #pragma unroll")
+    lines.append("  for (int parakeet_off = 16; parakeet_off > 0; parakeet_off >>= 1) {")
+    lines.append("    parakeet_cnt += parakeet_shfl_down(parakeet_cnt, parakeet_off);")
+    lines.append("  }")
+    lines.append("  if (parakeet_lane == 0u) parakeet_sh_cnt[parakeet_warp] = parakeet_cnt;")
+    lines.append("  __syncthreads();")
+    lines.append("  if (parakeet_warp == 0) {")
+    lines.append(f"    unsigned int parakeet_w = (parakeet_lane < {num_warps}u) ? parakeet_sh_cnt[parakeet_lane] : 0u;")
+    for off in (4, 2, 1):
+      if off < num_warps:
+        lines.append(f"    parakeet_w += parakeet_shfl_down(parakeet_w, {off});")
+    if has_checks:
+      lines.append(
+        f"    if (parakeet_lane == 0u && !parakeet_blk_fail) {plan.starts.name}_d[blockIdx.x] = (long long)parakeet_w;"
+      )
+    else:
+      lines.append(f"    if (parakeet_lane == 0u) {plan.starts.name}_d[blockIdx.x] = (long long)parakeet_w;")
+    lines.append("  }")
+    lines.append("}")
+    written = {plan.starts.uid}
+  elif plan.mode == "write" and plan.out is not None:
+    out_ct = em.ctype(plan.out.type.elt)
+    lines.extend(
+      (
+        "  __shared__ long long parakeet_blk_off;",
+        f"  __shared__ unsigned int parakeet_sh_wcnt[{num_warps}];",
+        "  __shared__ unsigned int parakeet_step_tot;",
+        f"  if (parakeet_tid == 0) parakeet_blk_off = {plan.starts.name}_d[blockIdx.x];",
+        "  __syncthreads();",
+      )
+    )
+    lines.append(f"  for (int parakeet_j = 0; parakeet_j < {ipt}; ++parakeet_j) {{")
+    lines.append(
+      f"    const long long {plan.index.name} = parakeet_tile_base + (long long)parakeet_j * {threads}LL + (long long)parakeet_tid;"
+    )
+    lines.append("    bool parakeet_keep = false;")
+    guard = (
+      f"{plan.index.name} < parakeet_n && !parakeet_bf_failed" if has_checks else f"{plan.index.name} < parakeet_n"
+    )
+    lines.append(f"    if ({guard}) {{")
+    if has_checks:
+      em._check_goto = "parakeet_bf_step_fail"
+      em._check_fail_flag = "parakeet_bf_failed"
+    try:
+      _emit_c_decl_locals_simple(em, body_stmts, declared, lines, "      ")
+      em.block(body_stmts, lines, 3)
+      lines.append(f"      parakeet_keep = (bool)({em.expr(plan.keep)});")
+    finally:
+      if has_checks:
+        em._check_goto = prev_goto
+        em._check_fail_flag = prev_flag
+    lines.append("    }")
+    if has_checks:
+      lines.append("parakeet_bf_step_fail:;")
+      lines.append("    if (parakeet_bf_failed) { atomicExch(&parakeet_blk_fail, 1); parakeet_keep = false; }")
+    lines.extend(
+      (
+        "    const unsigned int parakeet_mask = parakeet_ballot_sync(parakeet_keep ? 1 : 0);",
+        "    const unsigned int parakeet_lo_mask = (parakeet_lane == 0u) ? 0u : ((1u << parakeet_lane) - 1u);",
+        "    const unsigned int parakeet_loff = parakeet_popc32(parakeet_mask & parakeet_lo_mask);",
+        "    if (parakeet_lane == 0u) parakeet_sh_wcnt[parakeet_warp] = parakeet_popc32(parakeet_mask);",
+        "    __syncthreads();",
+        "    if (parakeet_warp == 0) {",
+        f"      unsigned int parakeet_wo = (parakeet_lane < {num_warps}u) ? parakeet_sh_wcnt[parakeet_lane] : 0u;",
+        "      unsigned int parakeet_wx = parakeet_wo;",
+      )
+    )
+    for off in (1, 2, 4):
+      if off < num_warps:
+        lines.append(f"      unsigned int parakeet_wy_{off} = parakeet_shfl_up(parakeet_wx, {off});")
+        lines.append(f"      if (parakeet_lane >= {off}u) parakeet_wx += parakeet_wy_{off};")
+    lines.extend(
+      (
+        f"      if (parakeet_lane == {num_warps - 1}u) parakeet_step_tot = parakeet_wx;",
+        f"      if (parakeet_lane < {num_warps}u) parakeet_sh_wcnt[parakeet_lane] = parakeet_wx - parakeet_wo;",
+        "    }",
+        "    __syncthreads();",
+        f"    if (parakeet_keep{(' && !parakeet_blk_fail' if has_checks else '')}) {{",
+        f"      {plan.out.name}_d[parakeet_blk_off + (long long)(parakeet_sh_wcnt[parakeet_warp] + parakeet_loff)] = ({out_ct}){plan.index.name};",
+        "    }",
+        "    __syncthreads();",
+        "    if (parakeet_tid == 0) parakeet_blk_off += (long long)parakeet_step_tot;",
+        "    __syncthreads();",
+        "  }",
+        "}",
+      )
+    )
+    written = {plan.out.uid}
+  else:
+    return None
+
+  dim = ("c", int(plan.n.value)) if isinstance(plan.n, ir.Const) else ("v", plan.n.name)
+  meta = {
+    "bm": 1,
+    "bn": tile_items,
+    "bk": 1,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", 1), dim],
+  }
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": meta},
+  )
+
+
 __all__ = [
   "CUDA_ATOMIC_CAS_TYPES",
   "CUDA_ATOMIC_INT_TYPES",
@@ -2163,6 +2664,8 @@ __all__ = [
   "canonical_atomic_op",
   "emit_cuda_atomic_cas_monoid",
   "emit_cuda_atomic_store",
+  "generate_block_filter_cuda_kernel",
+  "generate_block_reduce_cuda_kernel",
   "generate_chained_scan_cuda_kernel",
   "generate_column_reduce_cuda_kernel_general",
   "generate_row_scatter_cuda_kernel",

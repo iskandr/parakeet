@@ -431,6 +431,8 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
   tot_val = _eval_int_expr(s.total, env)
   if tot_val is None:
     return None
+  if s.block_filter is not None and s.block_filter.mode == "count":
+    return s.block_filter.starts.uid, s.nchunks.uid, max(tot_val, 0)
   zero_uids: set[int] = set()
   bounded_counts: set[int] = set()
   proven_store_buf: int | None = None

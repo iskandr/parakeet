@@ -658,7 +658,16 @@ def _hoist_block(
       )
       out.append(s)
     elif isinstance(s, ParLoop):
-      if s.shared_tile is None and s.monoidal_tile is None and s.warp_reduce is None and s.column_reduce is None:
+      if (
+        s.shared_tile is None
+        and s.monoidal_tile is None
+        and s.warp_reduce is None
+        and s.column_reduce is None
+        and s.block_resident is None
+        and s.chained_scan is None
+        and s.block_reduce is None
+        and s.block_filter is None
+      ):
         # On GPU, preserve outer grid-stride map ForRange shape so match_grid_stride_map still fires.
         keep_outer = is_gpu and s.kind == "map"
         s.body[:] = _hoist_block(

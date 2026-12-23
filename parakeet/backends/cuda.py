@@ -514,6 +514,24 @@ template <typename T>
 __device__ __forceinline__ T parakeet_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
 }
+__device__ __forceinline__ bool parakeet_shfl_down(bool v, int delta) {
+  return __shfl_down_sync(0xffffffffu, (int)v, delta) != 0;
+}
+__device__ __forceinline__ int8_t parakeet_shfl_down(int8_t v, int delta) {
+  return (int8_t)__shfl_down_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ uint8_t parakeet_shfl_down(uint8_t v, int delta) {
+  return (uint8_t)__shfl_down_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ int16_t parakeet_shfl_down(int16_t v, int delta) {
+  return (int16_t)__shfl_down_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ uint16_t parakeet_shfl_down(uint16_t v, int delta) {
+  return (uint16_t)__shfl_down_sync(0xffffffffu, (int)v, delta);
+}
+__device__ __forceinline__ unsigned int parakeet_popc32(unsigned int x) {
+  return (unsigned int)__popc(x);
+}
 template <typename T>
 __device__ __forceinline__ T parakeet_shfl_up(T v, int delta) {
   return __shfl_up_sync(0xffffffffu, v, delta);
@@ -865,6 +883,11 @@ static inline unsigned int parakeet_ballot_sync(int pred) {
   for (int i = 0; i < 32; ++i) mask |= parakeet_ballot_buf[w][i];
   __syncwarp();
   return mask;
+}
+static inline unsigned int parakeet_popc32(unsigned int x) {
+  x = x - ((x >> 1) & 0x55555555u);
+  x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+  return (((x + (x >> 4)) & 0x0F0F0F0Fu) * 0x01010101u) >> 24;
 }
 static inline int parakeet_syncthreads_or(int pred) {
   static int parakeet_or_val;
@@ -1280,6 +1303,18 @@ class CudaPlanner(DevicePlanner):
       cs_plan = generate_chained_scan_cuda_kernel(loop, free, em, PRELUDE)
       if cs_plan is not None:
         return _finish(cs_plan)
+    if loop.block_reduce is not None:
+      from .monoid_reduce_gpu import generate_block_reduce_cuda_kernel
+
+      bred_plan = generate_block_reduce_cuda_kernel(loop, free, em, PRELUDE)
+      if bred_plan is not None:
+        return _finish(bred_plan)
+    if loop.block_filter is not None:
+      from .monoid_reduce_gpu import generate_block_filter_cuda_kernel
+
+      bflt_plan = generate_block_filter_cuda_kernel(loop, free, em, PRELUDE)
+      if bflt_plan is not None:
+        return _finish(bflt_plan)
     if loop.warp_reduce is not None:
       wr_plan = generate_warp_reduce_cuda_kernel(loop, free, em, PRELUDE)
       if wr_plan is not None:

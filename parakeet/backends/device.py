@@ -232,6 +232,59 @@ class DevicePlanner:
             used[v_uid] = v
       for b in (cs.status_buf, *cs.agg_bufs, *cs.prefix_bufs):
         used[b.uid] = b
+    if loop.block_reduce is not None:
+      bred = loop.block_reduce
+      bred_bound: set[int] = {v.uid for v in bred.index}
+      for f in bred.folds:
+        bred_bound.update((f.a.uid, f.b.uid, f.result.uid))
+        for cy in f.carries:
+          bred_bound.update((cy.a.uid, cy.b.uid, cy.result.uid))
+      bred_def = defined_vars(bred.pre, into_parloops=True)
+      bred_def.update(defined_vars(bred.body, into_parloops=True))
+      for f in bred.folds:
+        bred_def.update(defined_vars(f.combine, into_parloops=True))
+      for u in bred_bound:
+        bred_def[u] = bred.index[0]
+      bred_exprs: list[ir.Expr] = [bred.total, bred.nblocks, *bred.shape]
+      if bred.where is not None:
+        bred_exprs.append(bred.where)
+      for f in bred.folds:
+        bred_exprs.extend((f.value, f.combined))
+        if f.init is not None:
+          bred_exprs.append(f.init)
+        for cy in f.carries:
+          bred_exprs.extend((cy.value, cy.combined))
+          if cy.init is not None:
+            bred_exprs.append(cy.init)
+      for e in bred_exprs:
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid not in bred_def:
+            used[x.uid] = x
+      for blk in (bred.pre, bred.body, *(f.combine for f in bred.folds)):
+        for v_uid, v in used_vars(blk).items():
+          if v_uid not in bred_def:
+            used[v_uid] = v
+      for b in bred.partials:
+        used[b.uid] = b
+      for pbs in bred.p_partials:
+        for pb in pbs:
+          used[pb.uid] = pb
+      if bred.has_partials is not None:
+        used[bred.has_partials.uid] = bred.has_partials
+    if loop.block_filter is not None:
+      bflt = loop.block_filter
+      bflt_def = defined_vars(bflt.body, into_parloops=True)
+      bflt_def[bflt.index.uid] = bflt.index
+      for e in (bflt.n, bflt.keep):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid not in bflt_def:
+            used[x.uid] = x
+      for v_uid, v in used_vars(bflt.body).items():
+        if v_uid not in bflt_def:
+          used[v_uid] = v
+      used[bflt.starts.uid] = bflt.starts
+      if bflt.out is not None:
+        used[bflt.out.uid] = bflt.out
     if loop.monoidal_tile is not None:
       mp = loop.monoidal_tile
       mp_bound: set[int] = {v.uid for v in mp.batch_index}
