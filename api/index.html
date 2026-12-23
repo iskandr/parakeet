@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet v1.55.5</title>
+        <title>API - Parakeet v1.55.6</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.5" class="md-header__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.6" class="md-header__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.5
+            Parakeet v1.55.6
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.5" class="md-nav__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.6" class="md-nav__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.5
+    Parakeet v1.55.6
   </label>
   
     <div class="md-nav__source">
@@ -10796,7 +10796,7 @@ and includes the time spent waiting for the compiler's parallel workers.</p>
 
     </div>
 
-</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/compilation.py#L53">context manager</a>
+</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/compilation.py#L53">context manager</a>
 to measure how much compilation a call triggers. For a compiled function
 <code>f</code>, the first block can include specialization and device preparation.
 Calling it again with the same input types usually reuses both.</p>
@@ -11059,15 +11059,15 @@ Use <code>combined_compile_ms</code> for the total across the lifetime of that s
 For a single call or a group of calls, use
 <a href="#parakeet.measure_compilation"><code>par.measure_compilation</code></a>.</p>
 <p>Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
+work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/backends/toolchain.py#L253">reuse compiled allocator code</a>
 while keeping each module's buffers, locks and counters separate.
-The CPU backend can also <a href="https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/backends/toolchain.py#L351">reuse matrix multiplication support</a>
+The CPU backend can also <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/backends/toolchain.py#L351">reuse matrix multiplication support</a>
 across specializations that use the same compiler, flags and runtime code.
 Each call still reads its own thread settings. To measure a cold build, start a new process with an empty <code>PARAKEET_CACHE_DIR</code> before
 importing Parakeet.</p>
 <p>If a loop indexes several arrays formed by earlier expressions, the
 compiler can discover them together before it restarts elaboration.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/frontend/arrays.py#L297">This optimization</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/frontend/arrays.py#L297">This optimization</a>
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.</p>
 <hr />
@@ -13620,7 +13620,7 @@ if the current backend is a CPU backend).</p>
             <code>parakeet.DeviceArray</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L342" title="View source on GitHub: parakeet/backends/device.py#L342" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L395" title="View source on GitHub: parakeet/backends/device.py#L395" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13665,7 +13665,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.sync_host" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">sync_host</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L488" title="View source on GitHub: parakeet/backends/device.py#L488" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.sync_host" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L541" title="View source on GitHub: parakeet/backends/device.py#L541" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.sync_host" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13683,7 +13683,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.ensure_device" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">ensure_device</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L510" title="View source on GitHub: parakeet/backends/device.py#L510" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.ensure_device" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L563" title="View source on GitHub: parakeet/backends/device.py#L563" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.ensure_device" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13701,7 +13701,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.numpy" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">numpy</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L524" title="View source on GitHub: parakeet/backends/device.py#L524" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.numpy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L577" title="View source on GitHub: parakeet/backends/device.py#L577" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.numpy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13719,7 +13719,7 @@ bring the contents back to host memory.</p>
 <h4 id="parakeet.DeviceArray.copy" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">copy</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L528" title="View source on GitHub: parakeet/backends/device.py#L528" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.copy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/device.py#L581" title="View source on GitHub: parakeet/backends/device.py#L581" target="_blank" rel="noopener">source</a> <a href="#parakeet.DeviceArray.copy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13763,7 +13763,7 @@ bring the contents back to host memory.</p>
 <h3 id="parakeet.estimate_memory_footprint" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">estimate_memory_footprint</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/memory_budget.py#L1303" title="View source on GitHub: parakeet/transforms/memory_budget.py#L1303" target="_blank" rel="noopener">source</a> <a href="#parakeet.estimate_memory_footprint" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/memory_budget.py#L1305" title="View source on GitHub: parakeet/transforms/memory_budget.py#L1305" target="_blank" rel="noopener">source</a> <a href="#parakeet.estimate_memory_footprint" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15638,7 +15638,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L85" title="View source on GitHub: parakeet/vocab.py#L85" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.mask" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L86" title="View source on GitHub: parakeet/vocab.py#L86" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.mask" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15656,7 +15656,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 <h4 id="parakeet.Alphabet.code" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">code</span><span class="p">(</span><span class="n">ch</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L96" title="View source on GitHub: parakeet/vocab.py#L96" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.code" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L97" title="View source on GitHub: parakeet/vocab.py#L97" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.code" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15674,7 +15674,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 <h4 id="parakeet.Alphabet.__getitem__" class="doc doc-heading">
             <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L103" title="View source on GitHub: parakeet/vocab.py#L103" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L104" title="View source on GitHub: parakeet/vocab.py#L104" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15692,7 +15692,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 <h4 id="parakeet.Alphabet.encode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">seq</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L107" title="View source on GitHub: parakeet/vocab.py#L107" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L108" title="View source on GitHub: parakeet/vocab.py#L108" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.encode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15710,7 +15710,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 <h4 id="parakeet.Alphabet.tag" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">tag</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L120" title="View source on GitHub: parakeet/vocab.py#L120" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.tag" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L121" title="View source on GitHub: parakeet/vocab.py#L121" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.tag" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15728,7 +15728,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 <h4 id="parakeet.Alphabet.decode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">codes</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">unknown_char</span><span class="o">=</span><span class="s1">'?'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L128" title="View source on GitHub: parakeet/vocab.py#L128" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L129" title="View source on GitHub: parakeet/vocab.py#L129" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.decode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15756,7 +15756,7 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
             <code>parakeet.Vocab</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L136" title="View source on GitHub: parakeet/vocab.py#L136" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L137" title="View source on GitHub: parakeet/vocab.py#L137" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15801,7 +15801,7 @@ vocab.decode(ids[:32])
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L156" title="View source on GitHub: parakeet/vocab.py#L156" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.from_text" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L158" title="View source on GitHub: parakeet/vocab.py#L158" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.from_text" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15819,7 +15819,7 @@ vocab.decode(ids[:32])
 <h4 id="parakeet.Vocab.__getitem__" class="doc doc-heading">
             <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L167" title="View source on GitHub: parakeet/vocab.py#L167" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L169" title="View source on GitHub: parakeet/vocab.py#L169" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15837,7 +15837,7 @@ vocab.decode(ids[:32])
 <h4 id="parakeet.Vocab.encode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L171" title="View source on GitHub: parakeet/vocab.py#L171" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L173" title="View source on GitHub: parakeet/vocab.py#L173" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.encode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -15855,7 +15855,7 @@ vocab.decode(ids[:32])
 <h4 id="parakeet.Vocab.decode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L190" title="View source on GitHub: parakeet/vocab.py#L190" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L192" title="View source on GitHub: parakeet/vocab.py#L192" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.decode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -16036,7 +16036,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
 offsets. For example, <code>["AC", "", "T"]</code> yields the bytes <code>b"ACT"</code> and
 offsets <code>[0, 2, 2, 3]</code>. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
+the offending row. <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/frontend/signature.py#L565">Input conversion</a>.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -19310,7 +19310,7 @@ violation.</p>
             <code>parakeet.LoweringLevel</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L910" title="View source on GitHub: parakeet/transforms/verify.py#L910" target="_blank" rel="noopener">source</a> <a href="#parakeet.LoweringLevel" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L932" title="View source on GitHub: parakeet/transforms/verify.py#L932" target="_blank" rel="noopener">source</a> <a href="#parakeet.LoweringLevel" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -19363,7 +19363,7 @@ violation.</p>
 <h3 id="parakeet.verify_level" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify_level</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">level</span><span class="p">,</span> <span class="n">phase</span><span class="o">=</span><span class="s1">''</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">target</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">allow_legacy</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">verify_subs</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L927" title="View source on GitHub: parakeet/transforms/verify.py#L927" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_level" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L949" title="View source on GitHub: parakeet/transforms/verify.py#L949" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_level" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -19384,7 +19384,7 @@ semantic hull is exceeded under <code>device_fallback="error"</code>).</p>
 <h3 id="parakeet.check_target_hull" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">check_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L867" title="View source on GitHub: parakeet/transforms/verify.py#L867" target="_blank" rel="noopener">source</a> <a href="#parakeet.check_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L889" title="View source on GitHub: parakeet/transforms/verify.py#L889" target="_blank" rel="noopener">source</a> <a href="#parakeet.check_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -19406,7 +19406,7 @@ deterministically at compile time.</p>
 <h3 id="parakeet.verify_target_hull" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">verify_target_hull</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">target</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">fallback</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L891" title="View source on GitHub: parakeet/transforms/verify.py#L891" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/transforms/verify.py#L913" title="View source on GitHub: parakeet/transforms/verify.py#L913" target="_blank" rel="noopener">source</a> <a href="#parakeet.verify_target_hull" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">

@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.5</title>
+        <title>Changelog - Parakeet v1.55.6</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.5" class="md-header__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.6" class="md-header__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.5
+            Parakeet v1.55.6
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.5" class="md-nav__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.6" class="md-nav__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.5
+    Parakeet v1.55.6
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1556" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.6
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1555" class="md-nav__link">
@@ -3909,6 +3920,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1556" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.6
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1555" class="md-nav__link">
@@ -6188,6 +6210,13 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1556">1.55.6<a class="headerlink" href="#1556" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Added general coalesced multi-block CUDA <code>BlockReducePlan</code> lowering (<code>parakeet/transforms/lowering.py</code>, <code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/backends/ptx.py</code>) for 1-D and N-D scalar/multi-fold <code>IndexReduce</code> workloads, replacing the ~244-thread uncoalesced fallback with 256-thread coalesced grid-stride (or order-preserving contiguous slice for non-commutative associative monoids) warp-shuffle + SMEM reductions, Direct PTX emission for checked-free commutative/witnessed reductions, identity-seeded branchless accumulation when proven safe by <code>analyze_fold_monoid</code>, small-buffer host-read sinking for CUDA Graph capture, and deadlock-free <code>ir.Check</code> handling (<a href="https://github.com/iskandr/parakeet/issues/659">#659</a>).</li>
+<li>Added general coalesced multi-block warp-ballot CUDA <code>BlockFilterPlan</code> stream compaction (<code>TILE = 2048</code>, <code>256</code> threads × <code>8</code> items/thread, exact order-preserving two-pass count/write with empty-match Pass 2 skip, Direct PTX emission for checked-free filters, and deadlock-free <code>ir.Check</code>) for <code>IndexFilter</code> (<code>np.nonzero</code>, boolean masking, <code>np.unique</code>, <code>Series.rank</code>, <code>query_eval</code>, <code>groupby</code>, <code>fastq_kmers</code>, <code>grouped_queries</code>, and <code>join_topk</code>) (<a href="https://github.com/iskandr/parakeet/issues/659">#659</a>, <a href="https://github.com/iskandr/parakeet/issues/648">#648</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+<li>Eliminated per-element bounds checks and negative-index wraps for unsigned (<code>uint8</code>/<code>uint16</code>/<code>bool</code>) gathers into read-only static-length lookup tables (<code>Alphabet</code>, <code>Vocab</code>, <code>_char_dict_lut</code>, and user read-only 1-D arrays via <code>Implicit</code> static shapes, <code>normalize_index</code>, and <code>index_simplify</code>), switched single-character membership LUTs to <code>np.bool_</code> directly, and generalized <code>floordiv</code> upper-bound gap elimination in <code>normalize.py</code>, unlocking <code>#pragma omp simd</code> reductions on CPU and check-free coalesced <code>BlockReduce</code> kernels on CUDA (<a href="https://github.com/iskandr/parakeet/issues/659">#659</a>).</li>
+<li>Matched A100 wins (<code>v1.55.5 → v1.55.6</code>): <code>pandas.gc_content_10m</code> <code>2.169 → 0.186 ms</code> (<code>-91.4%</code>, <code>11.7×</code>, tying <code>torch.compile</code> and beating JAX), set comprehension <code>4.197 → 0.369 ms</code> (<code>-91.2%</code>), Alphabet LUT <code>4.432 → 0.409 ms</code> (<code>-90.8%</code>), <code>pandas.record_portfolio_500k</code> <code>1.156 → 0.213 ms</code> (<code>-81.6%</code>, beating JAX), <code>pandas.query_eval</code> <code>1.874 → 0.410 ms</code> (<code>-78.1%</code>, <code>10×</code> faster than cuDF), <code>pandas.groupby_500k</code> <code>-14.1%</code> to <code>-27.4%</code> (all arms faster than cuDF), <code>pandas.string_ops_200k</code> <code>-23.6%</code>, <code>pandas.multikey_groupby_500k</code> <code>-10.0%</code> (same gains under <code>PARAKEET_BLAS=0</code>; A100 suite compile <code>+5.08%</code> default / <code>+3.39%</code> <code>BLAS=0</code> with <code>0–180</code> payback calls on affected workloads). Matched 32-core CPU wins: <code>pandas.gc_content_10m</code> set comprehension <code>9.437 → 2.106 ms</code> (<code>-77.7%</code>, <code>4.5×</code>), Alphabet LUT <code>2.175 → 1.319 ms</code> (<code>-39.4%</code>), loop <code>0.741 → 0.578 ms</code> (<code>-21.9%</code>), all beating Numba, <code>torch.compile</code>, JAX, and NumPy (CPU suite compile <code>-1.05%</code> default / <code>+0.03%</code> <code>BLAS=0</code>).</li>
+</ul>
 <h2 id="1555">1.55.5<a class="headerlink" href="#1555" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Upgraded the pure-compiled CUDA radix <code>argsort</code> kernels (<code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>) from 4-bit global-scatter (up to 16 uncoalesced passes) to an 8-bit shared-memory-coalesced block radix sort (<code>TILE = 2048</code>, <code>256</code> threads × <code>8</code> items/thread, 2×4-bit stable in-SMEM rank with bank-conflict-reduced 4-way histograms, active-byte <code>diff_mask</code> pass skipping, and coalesced global loads and stores), cutting pass counts in half and coalescing scatter traffic for <code>bio.fastq_kmers_10k</code>, <code>pandas.clean_rank_200k</code>, <code>local_containers.postings</code>, and all GPU <code>np.sort</code> / <code>np.argsort</code> / <code>np.unique</code> workloads (<a href="https://github.com/iskandr/parakeet/issues/648">#648</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
