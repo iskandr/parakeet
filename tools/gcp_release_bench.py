@@ -22,6 +22,7 @@ import os
 import runpy
 import shutil
 import subprocess
+import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -675,6 +676,17 @@ def run_tier(
       ],
       check=True,
     )
+    ssh_keepalive = [
+      "--ssh-flag=-oServerAliveInterval=30",
+      "--ssh-flag=-oServerAliveCountMax=10",
+      "--ssh-flag=-oTCPKeepAlive=yes",
+    ]
+    # Run detached on the VM so a transient IAP/Wi-Fi blip never kills a 20+ min benchmark.
+    launch_cmd = (
+      "rm -f ~/parakeet-bench/run.rc ~/parakeet-bench/run.log && "
+      "nohup bash -c 'bash ~/parakeet-bench/run.sh > ~/parakeet-bench/run.log 2>&1; "
+      "echo $? > ~/parakeet-bench/run.rc' >/dev/null 2>&1 < /dev/null &"
+    )
     subprocess.run(
       [
         gcloud,
@@ -685,11 +697,47 @@ def run_tier(
         zone,
         *proj_args,
         *iap_args,
+        *ssh_keepalive,
         "--command",
-        "bash ~/parakeet-bench/run.sh",
+        launch_cmd,
       ],
       check=True,
     )
+    wait_cmd = (
+      "n=0; while [ ! -f ~/parakeet-bench/run.rc ]; do "
+      "sleep 5; n=$((n+1)); "
+      "if [ $((n % 6)) -eq 0 ]; then tail -n 1 ~/parakeet-bench/run.log 2>/dev/null || true; fi; "
+      "done; "
+      "tail -n 80 ~/parakeet-bench/run.log; "
+      "exit $(cat ~/parakeet-bench/run.rc)"
+    )
+    for attempt in range(1, 21):
+      proc = subprocess.run(
+        [
+          gcloud,
+          "compute",
+          "ssh",
+          vm_name,
+          "--zone",
+          zone,
+          *proj_args,
+          *iap_args,
+          *ssh_keepalive,
+          "--command",
+          wait_cmd,
+        ],
+        check=False,
+      )
+      if proc.returncode == 0:
+        break
+      if proc.returncode == 255 and attempt < 20:
+        print(
+          f"[gcp_release_bench] SSH tunnel disconnected on {vm_name} (attempt {attempt}/20); reconnecting...",
+          flush=True,
+        )
+        time.sleep(10)
+        continue
+      raise subprocess.CalledProcessError(proc.returncode, proc.args)
     for fname in ("timings.json", "hardware.txt"):
       subprocess.run(
         [
@@ -869,36 +917,46 @@ def main(argv: list[str] | None = None) -> int:
   args = ap.parse_args(argv)
 
   gcloud = _find_gcloud()
+  caffeinate_proc = None
+  if not args.dry_run and sys.platform == "darwin" and shutil.which("caffeinate"):
+    try:
+      caffeinate_proc = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+    except OSError:
+      caffeinate_proc = None
   tiers = ("cpu", "gpu") if args.tier == "both" else (args.tier,)
   results = {}
-  for tier in tiers:
-    results[tier] = run_tier_sharded(
-      shards=max(1, args.shards),
-      gcloud=gcloud,
-      tier=tier,
-      zone=args.zone_cpu if tier == "cpu" else args.zone_gpu,
-      machine_type=args.machine_cpu if tier == "cpu" else args.machine_gpu,
-      provisioning=args.provisioning,
-      disk_gib=int(DEFAULT_RATES[tier]["disk_gib"]),
-      max_run_duration=args.max_run_duration,
-      benchmarks=args.benchmarks,
-      scale=args.scale,
-      threads=args.threads if tier == "cpu" else 8,
-      blas_mode=args.blas_mode,
-      release_extras=args.release_extras,
-      min_window_s=args.min_window_s,
-      out_dir=args.out_dir,
-      project=args.project,
-      subnet=args.subnet,
-      no_address=args.no_address,
-      tunnel_through_iap=args.tunnel_through_iap,
-      vm_usd_hour=args.vm_usd_hour_cpu if tier == "cpu" else args.vm_usd_hour_gpu,
-      disk_usd_gib_hour=args.disk_usd_gib_hour,
-      dry_run=args.dry_run,
-      keep_vm=args.keep_vm,
-      image_family_gpu=args.image_family_gpu,
-      image_project_gpu=args.image_project_gpu,
-    )
+  try:
+    for tier in tiers:
+      results[tier] = run_tier_sharded(
+        shards=max(1, args.shards),
+        gcloud=gcloud,
+        tier=tier,
+        zone=args.zone_cpu if tier == "cpu" else args.zone_gpu,
+        machine_type=args.machine_cpu if tier == "cpu" else args.machine_gpu,
+        provisioning=args.provisioning,
+        disk_gib=int(DEFAULT_RATES[tier]["disk_gib"]),
+        max_run_duration=args.max_run_duration,
+        benchmarks=args.benchmarks,
+        scale=args.scale,
+        threads=args.threads if tier == "cpu" else 8,
+        blas_mode=args.blas_mode,
+        release_extras=args.release_extras,
+        min_window_s=args.min_window_s,
+        out_dir=args.out_dir,
+        project=args.project,
+        subnet=args.subnet,
+        no_address=args.no_address,
+        tunnel_through_iap=args.tunnel_through_iap,
+        vm_usd_hour=args.vm_usd_hour_cpu if tier == "cpu" else args.vm_usd_hour_gpu,
+        disk_usd_gib_hour=args.disk_usd_gib_hour,
+        dry_run=args.dry_run,
+        keep_vm=args.keep_vm,
+        image_family_gpu=args.image_family_gpu,
+        image_project_gpu=args.image_project_gpu,
+      )
+  finally:
+    if caffeinate_proc is not None and caffeinate_proc.poll() is None:
+      caffeinate_proc.terminate()
   print(json.dumps(results, indent=2))
   return 0
 
