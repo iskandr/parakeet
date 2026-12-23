@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.4</title>
+        <title>Changelog - Parakeet v1.55.5</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.4" class="md-header__button md-logo" aria-label="Parakeet v1.55.4" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.5" class="md-header__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.4
+            Parakeet v1.55.5
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.4" class="md-nav__button md-logo" aria-label="Parakeet v1.55.4" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.5" class="md-nav__button md-logo" aria-label="Parakeet v1.55.5" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.4
+    Parakeet v1.55.5
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1555" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.5
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1554" class="md-nav__link">
@@ -3898,6 +3909,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1555" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.5
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1554" class="md-nav__link">
@@ -6166,6 +6188,11 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1555">1.55.5<a class="headerlink" href="#1555" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Upgraded the pure-compiled CUDA radix <code>argsort</code> kernels (<code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>) from 4-bit global-scatter (up to 16 uncoalesced passes) to an 8-bit shared-memory-coalesced block radix sort (<code>TILE = 2048</code>, <code>256</code> threads × <code>8</code> items/thread, 2×4-bit stable in-SMEM rank with bank-conflict-reduced 4-way histograms, active-byte <code>diff_mask</code> pass skipping, and coalesced global loads and stores), cutting pass counts in half and coalescing scatter traffic for <code>bio.fastq_kmers_10k</code>, <code>pandas.clean_rank_200k</code>, <code>local_containers.postings</code>, and all GPU <code>np.sort</code> / <code>np.argsort</code> / <code>np.unique</code> workloads (<a href="https://github.com/iskandr/parakeet/issues/648">#648</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+<li>Replaced sequential per-element loops in <code>parakeet.pandas.Series.ffill()</code>, <code>Series.bfill()</code>, <code>Series.interpolate()</code>, and duplicate-label verification (<code>_align_labels</code>) with data-parallel associative prefix-max index scans (<code>par.scan(np.maximum, ...)</code>) and vectorized adjacent comparisons so cleaning, filling, and ranking pipelines execute end-to-end in parallel across both CUDA GPUs and multi-core CPUs (<a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+</ul>
 <h2 id="1554">1.55.4<a class="headerlink" href="#1554" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Enabled safe, deadlock-free <code>ir.Check</code> lowering inside GPU <code>ColumnReducePlan</code> kernels (both fast-path and general monoid CUDA C++ emitters, routing check failures through a shared block failure flag before <code>__syncthreads()</code> and skipping stores on failure) so checked gathered column reductions such as <code>indexed_vjp</code> execute across partitioned multi-SM tiles instead of a single block (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>).</li>
