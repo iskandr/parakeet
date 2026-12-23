@@ -1405,15 +1405,15 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       counter[0] += 1
       return f"{prefix}{counter[0]}"
 
-    def emit_node(expr: str, val) -> bool:
+    def emit_node(expr: str, val, _leaves) -> bool:
       t = type(val)
       if (t.__name__ == "Tensor" and t.__module__ == "torch") or (
         t.__name__ == "Parameter" and t.__module__ == "torch.nn.parameter"
       ):
         li = leaf_idx[0]
-        if li >= len(leaves):
+        if li >= len(_leaves):
           return False
-        leaf_val = leaves[li]
+        leaf_val = _leaves[li]
         is_cuda_torch = getattr(leaf_val, "__parakeet_torch_cuda__", False)
         is_cpu_torch = type(leaf_val) is np.ndarray
         if not (is_cuda_torch or is_cpu_torch):
@@ -1674,7 +1674,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           else:
             body.append(f"  ({', '.join(subs)},) = {expr}")
           for sv, item in zip(subs, val, strict=True):
-            if not emit_node(sv, item):
+            if not emit_node(sv, item, _leaves):
               return False
         return True
 
@@ -1690,7 +1690,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           for name in names:
             sv = fresh("v")
             body.append(f"  {sv} = {expr}[{name!r}]")
-            if not emit_node(sv, val[name]):
+            if not emit_node(sv, val[name], _leaves):
               return False
           return True
         cn = fresh("_cls")
@@ -1704,7 +1704,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             else:
               body.append(f"  ({', '.join(subs)},) = {expr}")
             for sv, item in zip(subs, val, strict=True):
-              if not emit_node(sv, item):
+              if not emit_node(sv, item, _leaves):
                 return False
           return True
         # Dataclass or plain record (including par.nn.Module and SimpleNamespace)
@@ -1721,7 +1721,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           for name in names:
             sv = fresh("v")
             body.append(f"  {sv} = {expr}.{name}")
-            if not emit_node(sv, getattr(val, name)):
+            if not emit_node(sv, getattr(val, name), _leaves):
               return False
           return True
         # Plain non-slotted record (e.g. par.nn.Module, SimpleNamespace, user class)
@@ -1734,14 +1734,14 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         for name in names:
           sv = fresh("v")
           body.append(f"  {sv} = {dv}[{name!r}]")
-          if not emit_node(sv, val.__dict__[name]):
+          if not emit_node(sv, val.__dict__[name], _leaves):
             return False
         return True
 
       return False
 
     for i, arg in enumerate(args):
-      if not emit_node(f"a{i}", arg):
+      if not emit_node(f"a{i}", arg, leaves):
         return
 
     n_arg_leaves = leaf_idx[0]
