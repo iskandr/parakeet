@@ -855,6 +855,21 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
     check_expr(bflt.n)
     check_block(bflt.body)
     check_expr(bflt.keep)
+  elif loop.block_scatter is not None and not metal:
+    bsc = loop.block_scatter
+    for e in (*bsc.shape, bsc.total, bsc.nblocks, bsc.dest_size, bsc.target):
+      check_expr(e)
+    if bsc.where is not None:
+      check_expr(bsc.where)
+    check_block(bsc.body)
+    for u, ident in zip(bsc.updates, bsc.identities, strict=True):
+      check_expr(u.value)
+      check_expr(ident)
+      if u.fold is not None:
+        check_block(u.fold.combine)
+        for e in (u.fold.value, u.fold.combined, u.fold.init):
+          if e is not None:
+            check_expr(e)
   elif wp is not None and wp.stages and not metal:
     for e in (*wp.shape, wp.k_dim):
       check_expr(e)

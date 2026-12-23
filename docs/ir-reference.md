@@ -119,6 +119,12 @@ warp-ballot compaction over 2048-element tiles.
 
 ::: parakeet.syntax.ir.IndexScatter
 
+On CUDA targets, associative and commutative scatters (both built-in atomic
+operations and user-defined scalar `Fold` combiners) lower to
+[`BlockScatterPlan`](#parakeet.syntax.ir.BlockScatterPlan), which privatizes
+small histograms in shared memory and falls back to grid-stride global atomics
+within the same kernel when `dest_size` exceeds the shared-memory budget.
+
 ::: parakeet.syntax.ir.ScatterUpdate
 
 ::: parakeet.syntax.ir.IndexTile
@@ -241,6 +247,8 @@ index depends on a partial sum, the original schedule is preserved.
 ::: parakeet.syntax.ir.BlockReducePlan
 
 ::: parakeet.syntax.ir.BlockFilterPlan
+
+::: parakeet.syntax.ir.BlockScatterPlan
 
 ::: parakeet.syntax.ir.WarpRowReducePlan
 

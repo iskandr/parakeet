@@ -285,6 +285,35 @@ class DevicePlanner:
       used[bflt.starts.uid] = bflt.starts
       if bflt.out is not None:
         used[bflt.out.uid] = bflt.out
+    if loop.block_scatter is not None:
+      bsc = loop.block_scatter
+      bsc_def = defined_vars(bsc.body, into_parloops=True)
+      for v in bsc.index:
+        bsc_def[v.uid] = v
+      for u in bsc.updates:
+        if u.fold is not None:
+          bsc_def[u.fold.a.uid] = u.fold.a
+          bsc_def[u.fold.b.uid] = u.fold.b
+          bsc_def[u.fold.result.uid] = u.fold.result
+          bsc_def.update(defined_vars(u.fold.combine, into_parloops=True))
+      bsc_exprs: list[ir.Expr] = [*bsc.shape, bsc.total, bsc.nblocks, bsc.dest_size, bsc.target, *bsc.identities]
+      if bsc.where is not None:
+        bsc_exprs.append(bsc.where)
+      for u in bsc.updates:
+        bsc_exprs.append(u.value)
+        used[u.buf.uid] = u.buf
+        if u.fold is not None:
+          bsc_exprs.extend((u.fold.value, u.fold.combined))
+          if u.fold.init is not None:
+            bsc_exprs.append(u.fold.init)
+      for e in bsc_exprs:
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid not in bsc_def:
+            used[x.uid] = x
+      for blk in (bsc.body, *(u.fold.combine for u in bsc.updates if u.fold is not None)):
+        for v_uid, v in used_vars(blk).items():
+          if v_uid not in bsc_def:
+            used[v_uid] = v
     if loop.monoidal_tile is not None:
       mp = loop.monoidal_tile
       mp_bound: set[int] = {v.uid for v in mp.batch_index}

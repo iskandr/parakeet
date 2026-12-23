@@ -885,6 +885,7 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
         and s.column_reduce is None
         and s.block_reduce is None
         and s.block_filter is None
+        and s.block_scatter is None
       ):
         inner = env.copy()
         inner.invalidate(_mutated_in_stmts(s.body))
