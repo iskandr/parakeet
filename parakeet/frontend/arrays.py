@@ -20,6 +20,7 @@ from ..syntax.ir import (
   Alloc,
   Assign,
   Break,
+  Cast,
   Check,
   Const,
   ErrorInfo,
@@ -1204,6 +1205,14 @@ class ArrayMixin:
         TypeInferenceError,
         f"only integers, slices, `...`, None and integer or boolean arrays are valid indices (got {describe(i)})",
       )
+    src = i.arg if (isinstance(i, Cast) and i.type is I and isinstance(i.arg.type, ScalarType)) else i
+    st = src.type
+    if isinstance(st, ScalarType) and st.kind == "b":
+      unsigned_upper: int | None = 1
+    elif isinstance(st, ScalarType) and st.kind == "u" and st.bits < 64:
+      unsigned_upper = (1 << st.bits) - 1
+    else:
+      unsigned_upper = None
     i = ops.cast(i, I)
     exc, msg = self.index_error(axis)
     if isinstance(i, Const):
@@ -1222,8 +1231,13 @@ class ArrayMixin:
         self.check(cmp("lt", i, dim), exc, msg, i, dim)
       return i
     i = self.tmp(i, "i")
+    if unsigned_upper is not None and isinstance(i, Var):
+      self.nonneg.add(i.uid)
     if self.is_nonneg(i):
-      if self.options.bounds_check and not self.proven_less(i, dim):
+      in_bounds = (unsigned_upper is not None and isinstance(dim, Const) and dim.value > unsigned_upper) or (
+        self.proven_less(i, dim)
+      )
+      if self.options.bounds_check and not in_bounds:
         self.check(cmp("lt", i, dim), exc, msg, i, dim)
       return i
     wrapped = self.tmp(ops.select(cmp("lt", i, 0), iadd(i, dim), i), "i")

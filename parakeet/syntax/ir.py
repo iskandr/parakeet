@@ -379,6 +379,8 @@ class ParLoop(Stmt):
   column_reduce: ColumnReducePlan | None = None
   block_resident: BlockResidentPlan | None = None  # optional GPU 1-CTA-per-lane SMEM-resident cooperative plan
   chained_scan: ChainedScanPlan | None = None  # optional GPU single-pass decoupled look-back scan plan
+  block_reduce: BlockReducePlan | None = None  # optional GPU coalesced grid-stride block-reduction plan
+  block_filter: BlockFilterPlan | None = None  # optional GPU coalesced multi-block warp-ballot compaction plan
   single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
   split_slice_rows: int = 0  # independent slices with a common subrange grid
 
@@ -818,6 +820,49 @@ class ChainedScanPlan:
   prefix_bufs: tuple[Var, ...]  # one per state field (fold + carries), length num_tiles
   tile_items: int = 1024  # elements processed per CTA (threads * items_per_thread)
   threads: int = 256  # CTA thread count (<= 256)
+
+
+@dataclass(eq=False)
+class BlockReducePlan:
+  """Coalesced grid-stride GPU block reduction plan for any associative :class:`IndexReduce`.
+
+  Supports arbitrary ``analyze_combiner_ir``-certified associative scalar or
+  multi-field ``Fold``+``Carry`` combiners, filtered ``where`` predicates,
+  and deadlock-free ``ir.Check`` statements.
+  """
+
+  shape: tuple[Expr, ...]
+  total: Expr
+  nblocks: Expr
+  index: tuple[Var, ...]
+  pre: list[Stmt]
+  where: Expr | None
+  body: list[Stmt]
+  folds: tuple[Fold, ...]
+  partials: tuple[Var, ...]
+  p_partials: tuple[tuple[Var, ...], ...]
+  has_partials: Var | None = None
+  threads: int = 256
+
+
+@dataclass(eq=False)
+class BlockFilterPlan:
+  """Coalesced multi-block warp-ballot GPU stream compaction plan for :class:`IndexFilter`.
+
+  Two passes (``mode="count"`` then ``mode="write"``) over ``tile_items = 2048``
+  elements per CTA (``256`` threads × ``8`` items/thread), preserving exact
+  sequential output index order with coalesced global reads and writes.
+  """
+
+  mode: str  # "count" or "write"
+  n: Expr
+  index: Var
+  body: list[Stmt]
+  keep: Expr
+  starts: Var
+  out: Var | None = None
+  tile_items: int = 2048
+  threads: int = 256
 
 
 @dataclass(eq=False)

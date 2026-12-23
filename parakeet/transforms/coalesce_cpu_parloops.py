@@ -93,6 +93,10 @@ def _analyze_map_parloop(
     or pl.monoidal_tile is not None
     or pl.warp_reduce is not None
     or pl.column_reduce is not None
+    or pl.block_resident is not None
+    or pl.chained_scan is not None
+    or pl.block_reduce is not None
+    or pl.block_filter is not None
     or pl.single_thread_blas
   ):
     return None

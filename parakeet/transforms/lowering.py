@@ -131,6 +131,8 @@ class Loops:
     column_reduce=None,
     block_resident=None,
     chained_scan=None,
+    block_reduce=None,
+    block_filter=None,
     single_thread_blas: bool = False,
     split_slice_rows: int = 0,
   ):
@@ -163,6 +165,8 @@ class Loops:
         column_reduce=column_reduce,
         block_resident=block_resident,
         chained_scan=chained_scan,
+        block_reduce=block_reduce,
+        block_filter=block_filter,
         single_thread_blas=single_thread_blas,
         split_slice_rows=split_slice_rows,
       )
@@ -1002,11 +1006,67 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       return None
     return identity(f.op, f.a.type)
 
+  def _can_gpu_block_reduce() -> bool:
+    if target is None or getattr(target, "kind", None) != "cuda":
+      return False
+    if any(
+      isinstance(
+        st,
+        (
+          ParLoop,
+          Alloc,
+          Store,
+          ir.IndexMap,
+          ir.IndexReduce,
+          ir.IndexScan,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScatter,
+        ),
+      )
+      for st in ir.walk_stmts([*s.pre, *body])
+    ):
+      return False
+    for f in folds:
+      if any(
+        isinstance(
+          st,
+          (
+            ParLoop,
+            Alloc,
+            Store,
+            ir.Check,
+            ir.IndexMap,
+            ir.IndexReduce,
+            ir.IndexScan,
+            ir.IndexFilter,
+            ir.IndexExpand,
+            ir.IndexScatter,
+          ),
+        )
+        for st in ir.walk_stmts(f.combine)
+      ):
+        return False
+      for t in (f.a.type.strong, *(cy.a.type.strong for cy in f.carries)):
+        if isinstance(t, BufType) or t.itemsize > 8:
+          return False
+    return True
+
+  use_gpu_block_reduce = _can_gpu_block_reduce()
   where_id_consts = [_where_identity_const(f) for f in folds] if (s.where is not None and seeded) else []
-  use_has_partials = s.where is not None and (not seeded or any(c is None for c in where_id_consts))
+  use_has_partials = s.where is not None and (
+    use_gpu_block_reduce or not seeded or any(c is None for c in where_id_consts)
+  )
 
   def emit_parallel(dst_lp: Loops, heavy_flag: bool, check_empty: bool) -> None:
-    nchunks = dst_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
+    if use_gpu_block_reduce:
+      total_pos = dst_lp.tmp(imax(total, ZERO), "br_tot")
+      nchunks = dst_lp.tmp(
+        imin(Const(256, I), ops.prim("floordiv", (iadd(total_pos, Const(255, I)), Const(256, I)), I)),
+        "br_nblocks",
+      )
+    else:
+      nchunks = dst_lp.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     partials = []
     p_partials: list[list[Var]] = []
     for f in folds:
@@ -1026,6 +1086,29 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
       has_partials = Var("has_partials", BufType(Bool))
       dst_lp.emit(Alloc(has_partials, nchunks))
       lp.owner.owned.append(has_partials)
+
+    block_reduce_plan: ir.BlockReducePlan | None = None
+    if use_gpu_block_reduce:
+      br_cl = Cloner(home=lp.owner)
+      br_idx = tuple(br_cl.var(v) for v in s.index)
+      br_pre = br_cl.block(s.pre)
+      br_where = None if s.where is None else br_cl.expr(s.where)
+      br_body = br_cl.block(body)
+      br_folds = tuple(br_cl.fold(f) for f in folds)
+      block_reduce_plan = ir.BlockReducePlan(
+        shape=shape,
+        total=total,
+        nblocks=nchunks,
+        index=br_idx,
+        pre=br_pre,
+        where=br_where,
+        body=br_body,
+        folds=br_folds,
+        partials=tuple(partials),
+        p_partials=tuple(tuple(pbs) for pbs in p_partials),
+        has_partials=has_partials,
+        threads=256,
+      )
 
     def chunk_body(inner: Loops, chunk, start, stop):
       local = [Var("acc", f.a.type) for f in folds]
@@ -1084,7 +1167,9 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
         for cy, pbuf, pa in zip(f.carries, pbufs, pas):
           inner.emit(Store(pbuf, chunk, cast(pa, cy.a.type.strong)))
 
-    dst_lp.parallel(total, chunk_body, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=heavy_flag)
+    dst_lp.parallel(
+      total, chunk_body, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=heavy_flag, block_reduce=block_reduce_plan
+    )
 
     def combine_partials(c: Expr) -> list:
       blk: list = []
@@ -1209,7 +1294,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
 # ---------------------------------------------------------------------------
 
 
-def lower_filter(lp: Loops, s: ir.IndexFilter) -> None:
+def lower_filter(lp: Loops, s: ir.IndexFilter, target=None) -> None:
   """Compaction: count, allocate, write.  In parallel: count the survivors
   of every chunk, turn the counts into where each chunk writes, then let
   every chunk write."""
@@ -1239,18 +1324,68 @@ def lower_filter(lp: Loops, s: ir.IndexFilter) -> None:
     lp.emit(Assign(pos, ZERO))
     writing(lp, ZERO, n, pos)
     return
-  nchunks = lp.tmp(RtCall("num_chunks", (n, Const(True, Bool)), I), "nchunks")
+
+  use_gpu_block_filter = (
+    target is not None
+    and getattr(target, "kind", None) == "cuda"
+    and not any(
+      isinstance(
+        st,
+        (
+          ParLoop,
+          Alloc,
+          Store,
+          ir.IndexMap,
+          ir.IndexReduce,
+          ir.IndexScan,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScatter,
+        ),
+      )
+      for st in ir.walk_stmts(s.body)
+    )
+  )
+  bf_tile = 2048
+  if use_gpu_block_filter:
+    n_pos = lp.tmp(imax(n, ZERO), "bf_n")
+    nchunks = lp.tmp(ops.prim("floordiv", (iadd(n_pos, Const(bf_tile - 1, I)), Const(bf_tile, I)), I), "nchunks")
+  else:
+    nchunks = lp.tmp(RtCall("num_chunks", (n, Const(True, Bool)), I), "nchunks")
   starts = Var("starts", BufType(I))
   lp.emit(Alloc(starts, nchunks))
   lp.owner.owned.append(starts)  # for the error path; released below
 
   def count_chunk(inner: Loops, chunk, start, stop):
     count = Var("count", I)
-    counting(inner, start, stop, count)
+    if use_gpu_block_filter:
+      bst = inner.tmp(imul(chunk, Const(bf_tile, I)), "bf_st")
+      bsp = inner.tmp(imin(iadd(bst, Const(bf_tile, I)), n), "bf_sp")
+      counting(inner, bst, bsp, count)
+    else:
+      counting(inner, start, stop, count)
     inner.emit(Store(starts, chunk, count))
 
+  count_bf_plan: ir.BlockFilterPlan | None = None
+  if use_gpu_block_filter:
+    cf_cl = Cloner(home=lp.owner)
+    cf_idx = cf_cl.var(s.index)
+    cf_body = cf_cl.block(s.body)
+    cf_keep = cf_cl.expr(s.keep)
+    count_bf_plan = ir.BlockFilterPlan(
+      mode="count",
+      n=n_pos,
+      index=cf_idx,
+      body=cf_body,
+      keep=cf_keep,
+      starts=starts,
+      out=None,
+      tile_items=bf_tile,
+      threads=256,
+    )
+
   # neither loop is a map as far as backends are concerned: a chunk is a unit
-  lp.parallel(n, count_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
+  lp.parallel(n, count_chunk, kind="reduce", nchunks=nchunks, loc=s.loc, block_filter=count_bf_plan)
   running, c, here = Var("nnz", I), Var("c", I), Var("count", I)
   lp.emit(Assign(running, ZERO))
   shift = [Assign(here, Load(starts, c)), Store(starts, c, running), Assign(running, iadd(running, here))]
@@ -1261,9 +1396,34 @@ def lower_filter(lp: Loops, s: ir.IndexFilter) -> None:
   def write_chunk(inner: Loops, chunk, start, stop):
     pos = Var("pos", I)
     inner.emit(Assign(pos, Load(starts, chunk)))
-    writing(inner, start, stop, pos)
+    if use_gpu_block_filter:
+      bst = inner.tmp(imul(chunk, Const(bf_tile, I)), "bf_wst")
+      bsp = inner.tmp(imin(iadd(bst, Const(bf_tile, I)), n), "bf_wsp")
+      writing(inner, bst, bsp, pos)
+    else:
+      writing(inner, start, stop, pos)
 
-  lp.parallel(n, write_chunk, kind="reduce", nchunks=nchunks, loc=s.loc)
+  write_bf_plan: ir.BlockFilterPlan | None = None
+  if use_gpu_block_filter:
+    wf_cl = Cloner(home=lp.owner)
+    wf_idx = wf_cl.var(s.index)
+    wf_body = wf_cl.block(s.body)
+    wf_keep = wf_cl.expr(s.keep)
+    write_bf_plan = ir.BlockFilterPlan(
+      mode="write",
+      n=n_pos,
+      index=wf_idx,
+      body=wf_body,
+      keep=wf_keep,
+      starts=starts,
+      out=s.out,
+      tile_items=bf_tile,
+      threads=256,
+    )
+
+  write_blk: list = []
+  lp.sub(write_blk).parallel(n, write_chunk, kind="reduce", nchunks=nchunks, loc=s.loc, block_filter=write_bf_plan)
+  lp.emit(If(cmp("gt", s.count, ZERO), write_blk, []))
   lp.emit(ir.Release(starts))
 
 
@@ -6799,7 +6959,7 @@ def lower_block(
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
       )
-      lower_filter(Loops(out, defs, owner), s)
+      lower_filter(Loops(out, defs, owner), s, target=target)
       continue
     if isinstance(s, ir.IndexExpand):
       child_ctx = par_ctx if _is_parallel(s) else blas_ctx
@@ -7025,6 +7185,8 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
           and nxt.column_reduce is None
           and nxt.block_resident is None
           and nxt.chained_scan is None
+          and nxt.block_reduce is None
+          and nxt.block_filter is None
         ):
           hdr_uses = sum(
             1

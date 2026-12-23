@@ -143,9 +143,19 @@ class _IndexEnv:
 
   def record_assign(self, var: Var, val: Expr) -> None:
     self.invalidate({var.uid})
-    if not _is_int64(var) or not _is_pure_scalar_expr(val):
+    if not _is_int64(var):
       return
     v_clean = _strip_i64_cast(val)
+    if isinstance(v_clean, Cast) and not isinstance(v_clean.arg.type, BufType):
+      at = v_clean.arg.type
+      if at.kind == "b":
+        self.nonneg.add(var.uid)
+        self.const_bounds[var.uid] = (0, 1)
+      elif at.kind == "u" and at.bits < 64:
+        self.nonneg.add(var.uid)
+        self.const_bounds[var.uid] = (0, (1 << at.bits) - 1)
+    if not _is_pure_scalar_expr(val):
+      return
     vs = _expr_vars(v_clean)
     if var.uid in vs:
       return
@@ -217,6 +227,10 @@ def _is_nonneg_expr(e: Expr, env: _IndexEnv) -> bool:
     return isinstance(e.value, int) and e.value >= 0
   if isinstance(e, Var):
     return e.uid in env.nonneg
+  if isinstance(e, Cast) and not isinstance(e.arg.type, BufType):
+    at = e.arg.type
+    if at.kind == "b" or (at.kind == "u" and at.bits < 64):
+      return True
   return False
 
 
@@ -232,6 +246,12 @@ def _expr_const_bounds(e: Expr, env: _IndexEnv) -> tuple[int, int] | None:
   if isinstance(e, Const) and isinstance(e.value, int):
     iv = int(e.value)
     return (iv, iv)
+  if isinstance(e, Cast) and not isinstance(e.arg.type, BufType):
+    at = e.arg.type
+    if at.kind == "b":
+      return (0, 1)
+    if at.kind == "u" and at.bits < 64:
+      return (0, (1 << at.bits) - 1)
   if isinstance(e, Var):
     if e.uid in env.const_bounds:
       return env.const_bounds[e.uid]
@@ -858,7 +878,14 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
     elif isinstance(s, ParLoop):
       s.total = _simplify_expr(s.total, env)
       s.nchunks = _simplify_expr(s.nchunks, env)
-      if s.shared_tile is None and s.monoidal_tile is None and s.warp_reduce is None and s.column_reduce is None:
+      if (
+        s.shared_tile is None
+        and s.monoidal_tile is None
+        and s.warp_reduce is None
+        and s.column_reduce is None
+        and s.block_reduce is None
+        and s.block_filter is None
+      ):
         inner = env.copy()
         inner.invalidate(_mutated_in_stmts(s.body))
         inner.nonneg.add(s.chunk.uid)

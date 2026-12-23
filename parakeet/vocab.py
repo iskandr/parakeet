@@ -77,6 +77,7 @@ class Alphabet:
         if ignore_case:
           lut[ord(ch.lower())] = idx
           lut[ord(ch.upper())] = idx
+    lut.flags.writeable = False
     self.lut = lut
     self.symbols = symbols
     self.unknown = int(unknown)
@@ -151,6 +152,7 @@ class Vocab:
     for i, ch in enumerate(self.chars):
       if ord(ch) < 256:
         lut[ord(ch)] = i
+    lut.flags.writeable = False
     self.lut = lut
 
   @classmethod
