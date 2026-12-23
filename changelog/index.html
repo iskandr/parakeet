@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.3</title>
+        <title>Changelog - Parakeet v1.55.4</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.3" class="md-header__button md-logo" aria-label="Parakeet v1.55.3" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.4" class="md-header__button md-logo" aria-label="Parakeet v1.55.4" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.3
+            Parakeet v1.55.4
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.3" class="md-nav__button md-logo" aria-label="Parakeet v1.55.3" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.4" class="md-nav__button md-logo" aria-label="Parakeet v1.55.4" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.3
+    Parakeet v1.55.4
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1554" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.4
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1553" class="md-nav__link">
@@ -3887,6 +3898,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1554" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.4
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1553" class="md-nav__link">
@@ -6144,6 +6166,12 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1554">1.55.4<a class="headerlink" href="#1554" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Enabled safe, deadlock-free <code>ir.Check</code> lowering inside GPU <code>ColumnReducePlan</code> kernels (both fast-path and general monoid CUDA C++ emitters, routing check failures through a shared block failure flag before <code>__syncthreads()</code> and skipping stores on failure) so checked gathered column reductions such as <code>indexed_vjp</code> execute across partitioned multi-SM tiles instead of a single block (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>).</li>
+<li>Added native <code>torch.Tensor</code> / <code>torch.nn.Parameter</code> MRU fast-path dispatch in <code>JitFunction._install_mru</code> (<code>parakeet/api.py</code>), split-VJP MRU caching and batched CUDA device-ID validation in <code>torch_op</code> (<code>parakeet/torch.py</code>), direct non-DLPack passing of internal split-VJP saved buffers, and cached CuPy driver lookup in <code>DeviceArray._dlpack_view</code>, eliminating ~400 µs of per-call Python dispatch overhead on <code>torch.Tensor</code> contractions, projections, and native PyTorch modules (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>).</li>
+<li>Eliminated per-call <code>cublasLt</code> child-graph recapture overhead in the CUDA native runtime (<code>parakeet/backends/cuda_rt.py</code>) by tracking dynamic child-graph updates separately and bypassing graph replay (while keeping the pre-packed GPU scratch arena) whenever child-graph recaptures dominate the call graph, preserving period-2 ping-pong graph caching (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>).</li>
+</ul>
 <h2 id="1553">1.55.3<a class="headerlink" href="#1553" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Replaced binary <code>1</code> vs. <code>4 × nthreads</code> chunking in <code>parakeet_num_chunks</code> with smooth work-proportional thread scaling for uniform statically-bounded nested CPU loops (keeping <code>4 × nthreads</code> dynamic oversubscription for irregular, unknown-bound, skewed, or large nested loops), added transcendental and checked/scattered non-SIMD inner-loop op weighting to inner work estimation, and passed channel-weighted inner work counts on <code>IndexScatter</code> combine loops and reduction-interchange loops (<a href="https://github.com/iskandr/parakeet/issues/652">#652</a>).</li>
