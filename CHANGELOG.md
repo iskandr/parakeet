@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.55.5
+
+- Upgraded the pure-compiled CUDA radix `argsort` kernels (`parakeet/backends/cuda.py`, `parakeet/backends/cuda_rt.py`) from 4-bit global-scatter (up to 16 uncoalesced passes) to an 8-bit shared-memory-coalesced block radix sort (`TILE = 2048`, `256` threads × `8` items/thread, 2×4-bit stable in-SMEM rank with bank-conflict-reduced 4-way histograms, active-byte `diff_mask` pass skipping, and coalesced global loads and stores), cutting pass counts in half and coalescing scatter traffic for `bio.fastq_kmers_10k`, `pandas.clean_rank_200k`, `local_containers.postings`, and all GPU `np.sort` / `np.argsort` / `np.unique` workloads ([#648](https://github.com/iskandr/parakeet/issues/648), [#650](https://github.com/iskandr/parakeet/issues/650)).
+- Replaced sequential per-element loops in `parakeet.pandas.Series.ffill()`, `Series.bfill()`, `Series.interpolate()`, and duplicate-label verification (`_align_labels`) with data-parallel associative prefix-max index scans (`par.scan(np.maximum, ...)`) and vectorized adjacent comparisons so cleaning, filling, and ranking pipelines execute end-to-end in parallel across both CUDA GPUs and multi-core CPUs ([#650](https://github.com/iskandr/parakeet/issues/650)).
+
 ## 1.55.4
 
 - Enabled safe, deadlock-free `ir.Check` lowering inside GPU `ColumnReducePlan` kernels (both fast-path and general monoid CUDA C++ emitters, routing check failures through a shared block failure flag before `__syncthreads()` and skipping stores on failure) so checked gathered column reductions such as `indexed_vjp` execute across partitioned multi-SM tiles instead of a single block ([#646](https://github.com/iskandr/parakeet/issues/646)).

@@ -193,10 +193,10 @@ typedef struct parakeet_argsort_dev_req {
 typedef struct {
   CUfunction init_fn;
   CUfunction iota_fn;
-  CUfunction hist4_fn;
+  CUfunction hist8_fn;
   CUfunction scan_blk_fn;
   CUfunction scan_add_fn;
-  CUfunction scatter4_fn;
+  CUfunction scatter8_fn;
   int32_t ready; /* 0=uninitialized, 1=ready, -1=unavailable */
 } parakeet_argsort_fns;
 
@@ -3295,23 +3295,23 @@ static int parakeet_cu_scan_u32(
   CUdeviceptr null_ptr = 0;
   if (g1 <= 1u) {
     void* a1[3] = { &d_data, &len, &null_ptr };
-    return g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a1, NULL) == 0;
+    return g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, stream, a1, NULL) == 0;
   }
   void* a1[3] = { &d_data, &len, &d_sums1 };
-  if (g_drv.launch(g_argsort.scan_blk_fn, g1, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a1, NULL) != 0) return 0;
+  if (g_drv.launch(g_argsort.scan_blk_fn, g1, 1u, 1u, 256u, 1u, 1u, 0u, stream, a1, NULL) != 0) return 0;
   if (g2 <= 1u) {
     void* a2[3] = { &d_sums1, &g1, &null_ptr };
-    if (g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a2, NULL) != 0) return 0;
+    if (g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, stream, a2, NULL) != 0) return 0;
   } else {
     void* a2[3] = { &d_sums1, &g1, &d_sums2 };
-    if (g_drv.launch(g_argsort.scan_blk_fn, g2, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a2, NULL) != 0) return 0;
+    if (g_drv.launch(g_argsort.scan_blk_fn, g2, 1u, 1u, 256u, 1u, 1u, 0u, stream, a2, NULL) != 0) return 0;
     void* a3[3] = { &d_sums2, &g2, &null_ptr };
-    if (g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a3, NULL) != 0) return 0;
+    if (g_drv.launch(g_argsort.scan_blk_fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, stream, a3, NULL) != 0) return 0;
     void* a4[3] = { &d_sums1, &g1, &d_sums2 };
-    if (g_drv.launch(g_argsort.scan_add_fn, g2, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a4, NULL) != 0) return 0;
+    if (g_drv.launch(g_argsort.scan_add_fn, g2, 1u, 1u, 256u, 1u, 1u, 0u, stream, a4, NULL) != 0) return 0;
   }
   void* a5[3] = { &d_data, &len, &d_sums1 };
-  return g_drv.launch(g_argsort.scan_add_fn, g1, 1u, 1u, 1024u, 1u, 1u, 0u, stream, a5, NULL) == 0;
+  return g_drv.launch(g_argsort.scan_add_fn, g1, 1u, 1u, 256u, 1u, 1u, 0u, stream, a5, NULL) == 0;
 }
 
 static int32_t parakeet_cu_run_argsort(
@@ -3433,8 +3433,8 @@ static int32_t parakeet_cu_run_argsort(
   if (out_fl & 14) out_b->flags = out_fl & ~14;
 
   uint32_t un = (uint32_t)n;
-  uint32_t nblocks = (un + 255u) / 256u;
-  uint32_t hist_len = 16u * nblocks;
+  uint32_t nblocks = (un + 2047u) / 2048u;
+  uint32_t hist_len = 256u * nblocks;
   uint32_t g1 = (hist_len + 1023u) / 1024u;
   uint32_t g2 = (g1 > 1u) ? ((g1 + 1023u) / 1024u) : 0u;
   if (g2 > 1024u) return 1;
@@ -3458,11 +3458,10 @@ static int32_t parakeet_cu_run_argsort(
   uint64_t diff_mask = 0;
   parakeet_sync_and_dtoh(rt, &diff_mask, d_diff, 8);
 
-  int active[16];
+  int active[8];
   int n_active = 0;
-  int max_nib = item * 2;
-  for (int p = 0; p < max_nib; ++p) {
-    if ((diff_mask >> (p * 4)) & UINT64_C(0xF)) active[n_active++] = p;
+  for (int b = 0; b < item; ++b) {
+    if ((diff_mask >> (b * 8)) & UINT64_C(0xFF)) active[n_active++] = b;
   }
   if (n_active == 0) {
     void* zargs[2] = { &out_dptr_eff, &un };
@@ -3495,17 +3494,17 @@ static int32_t parakeet_cu_run_argsort(
     CUdeviceptr ksrc = d_ka, kdst = d_kb;
     CUdeviceptr isrc = d_ib, idst = d_ia;
     for (int ap = 0; ap < n_active; ++ap) {
-      uint32_t shift = (uint32_t)(active[ap] * 4);
+      uint32_t shift = (uint32_t)(active[ap] * 8);
       int32_t is_first = (ap == 0) ? 1 : 0;
       int32_t is_last = (ap == n_active - 1) ? 1 : 0;
       void* hargs[5] = { &ksrc, &un, &shift, &nblocks, &d_hist };
-      if (g_drv.launch(g_argsort.hist4_fn, nblocks, 1u, 1u, 256u, 1u, 1u, 0u, stream, hargs, NULL) != 0) goto cleanup;
+      if (g_drv.launch(g_argsort.hist8_fn, nblocks, 1u, 1u, 256u, 1u, 1u, 0u, stream, hargs, NULL) != 0) goto cleanup;
       if (!parakeet_cu_scan_u32(stream, d_hist, hist_len, d_s1, g1, d_s2, g2)) goto cleanup;
       void* sargs[11] = {
         &ksrc, &kdst, &isrc, &idst, &out_dptr_eff, &d_hist,
         &un, &shift, &nblocks, &is_first, &is_last
       };
-      if (g_drv.launch(g_argsort.scatter4_fn, nblocks, 1u, 1u, 256u, 1u, 1u, 0u, stream, sargs, NULL) != 0) goto cleanup;
+      if (g_drv.launch(g_argsort.scatter8_fn, nblocks, 1u, 1u, 256u, 1u, 1u, 0u, stream, sargs, NULL) != 0) goto cleanup;
       CUdeviceptr tk = ksrc; ksrc = kdst; kdst = tk;
       CUdeviceptr ti = isrc; isrc = idst; idst = ti;
     }
@@ -3530,16 +3529,16 @@ cleanup:
 }
 
 PARAKEET_EXPORT void parakeet_cu_set_argsort_fns(
-    void* init_fn, void* iota_fn, void* hist4_fn,
-    void* scan_blk_fn, void* scan_add_fn, void* scatter4_fn) {
+    void* init_fn, void* iota_fn, void* hist8_fn,
+    void* scan_blk_fn, void* scan_add_fn, void* scatter8_fn) {
   pthread_mutex_lock(&g_init_mu);
-  if (init_fn && iota_fn && hist4_fn && scan_blk_fn && scan_add_fn && scatter4_fn) {
+  if (init_fn && iota_fn && hist8_fn && scan_blk_fn && scan_add_fn && scatter8_fn) {
     g_argsort.init_fn = init_fn;
     g_argsort.iota_fn = iota_fn;
-    g_argsort.hist4_fn = hist4_fn;
+    g_argsort.hist8_fn = hist8_fn;
     g_argsort.scan_blk_fn = scan_blk_fn;
     g_argsort.scan_add_fn = scan_add_fn;
-    g_argsort.scatter4_fn = scatter4_fn;
+    g_argsort.scatter8_fn = scatter8_fn;
     g_argsort.ready = 1;
   } else {
     g_argsort.ready = -1;

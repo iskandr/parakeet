@@ -552,13 +552,8 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
     return gather_numeric(src_vals, np.zeros(target_len, dtype=np.int64))
   r_ord = np.argsort(rhs, kind="mergesort")
   rs = rhs[r_ord]
-  if nr > 1:
-    has_dup = False
-    for k in range(1, nr):
-      if rs[k] == rs[k - 1]:
-        has_dup = True
-    if has_dup:
-      raise ValueError("cannot reindex on an axis with duplicate labels")
+  if nr > 1 and np.any(rs[1:] == rs[:-1]):
+    raise ValueError("cannot reindex on an axis with duplicate labels")
   pos = np.searchsorted(rs, lhs)
   safe_pos = np.minimum(pos, nr - 1)
   matched = (pos < nr) & (rs[safe_pos] == lhs)
@@ -1998,32 +1993,27 @@ class Series:
       valid = ~np.isnan(raw)
     if n == 0:
       return Series(raw, self.name, self.index)
-    out = np.empty(n, dtype=np.float64)
-    prev_val = np.empty(n, dtype=np.float64)
-    prev_idx = np.empty(n, dtype=np.int64)
-    last_i = np.int64(-1)
-    last_v = 0.0
-    for i in range(n):
-      if valid[i]:
-        last_i = np.int64(i)
-        last_v = raw[i]
-      prev_idx[i] = last_i
-      prev_val[i] = last_v
-    next_i = np.int64(-1)
-    next_v = 0.0
-    for k in range(n):
-      i = n - 1 - k
-      if valid[i]:
-        next_i = np.int64(i)
-        next_v = raw[i]
-        out[i] = raw[i]
-      elif prev_idx[i] >= 0 and next_i >= 0:
-        t = float(i - prev_idx[i]) / float(next_i - prev_idx[i])
-        out[i] = prev_val[i] + t * (next_v - prev_val[i])
-      elif prev_idx[i] >= 0:
-        out[i] = prev_val[i]
-      else:
-        out[i] = np.nan
+    idx = np.arange(n, dtype=np.int64)
+    prev_idx = _pscan(np.maximum, np.where(valid, idx, np.int64(-1)))
+    rev_valid = valid[::-1]
+    rev_last = _pscan(np.maximum, np.where(rev_valid, idx, np.int64(-1)))
+    rev_back = rev_last[::-1]
+    next_idx = np.where(rev_back >= 0, np.int64(n - 1) - rev_back, np.int64(-1))
+    safe_prev = np.maximum(prev_idx, np.int64(0))
+    safe_next = np.maximum(next_idx, np.int64(0))
+    prev_val = raw[safe_prev].astype(np.float64)
+    next_val = raw[safe_next].astype(np.float64)
+    span = np.where((prev_idx >= 0) & (next_idx > prev_idx), next_idx - prev_idx, np.int64(1))
+    interp = prev_val + ((idx - prev_idx).astype(np.float64) / span.astype(np.float64)) * (next_val - prev_val)
+    out = np.where(
+      valid,
+      raw.astype(np.float64),
+      np.where(
+        (prev_idx >= 0) & (next_idx >= 0),
+        interp,
+        np.where(prev_idx >= 0, prev_val, np.nan),
+      ),
+    )
     return Series(out, self.name, self.index)
 
   def corr(self, other):
@@ -2134,29 +2124,21 @@ class Series:
       x = vals.data
       valid = vals.valid
       n = len(x)
-      out = np.empty(n, dtype=x.dtype)
-      out_v = np.empty(n, dtype=np.bool_)
-      has = False
-      last = _zero_for(x)
-      for i in range(n):
-        if valid[i]:
-          last = x[i]
-          has = True
-        out[i] = last
-        out_v[i] = has
+      if n == 0:
+        return Series(MaskedArray(np.empty(0, dtype=x.dtype), np.empty(0, dtype=np.bool_)), self.name, self.index)
+      idx = np.arange(n, dtype=np.int64)
+      last_valid = _pscan(np.maximum, np.where(valid, idx, np.int64(-1)))
+      out_v = last_valid >= 0
+      out = np.where(out_v, x[np.maximum(last_valid, np.int64(0))], _zero_for(x))
       return Series(MaskedArray(out, out_v), self.name, self.index)
     x = vals
     n = len(x)
-    out = np.empty(n, dtype=x.dtype)
     if n == 0:
-      return Series(out, self.name, self.index)
+      return Series(np.empty(0, dtype=x.dtype), self.name, self.index)
     if x.dtype.kind == "f":
-      last = np.nan
-      for i in range(n):
-        v = x[i]
-        if not np.isnan(v):
-          last = v
-        out[i] = last
+      idx = np.arange(n, dtype=np.int64)
+      last_valid = _pscan(np.maximum, np.where(~np.isnan(x), idx, np.int64(-1)))
+      out = np.where(last_valid >= 0, x[np.maximum(last_valid, np.int64(0))], np.nan)
       return Series(out, self.name, self.index)
     return Series(x.copy(), self.name, self.index)
 
@@ -2167,31 +2149,25 @@ class Series:
       x = vals.data
       valid = vals.valid
       n = len(x)
-      out = np.empty(n, dtype=x.dtype)
-      out_v = np.empty(n, dtype=np.bool_)
-      has = False
-      nxt = _zero_for(x)
-      for k in range(n):
-        i = n - 1 - k
-        if valid[i]:
-          nxt = x[i]
-          has = True
-        out[i] = nxt
-        out_v[i] = has
+      if n == 0:
+        return Series(MaskedArray(np.empty(0, dtype=x.dtype), np.empty(0, dtype=np.bool_)), self.name, self.index)
+      idx = np.arange(n, dtype=np.int64)
+      rev_last = _pscan(np.maximum, np.where(valid[::-1], idx, np.int64(-1)))
+      rev_back = rev_last[::-1]
+      next_valid = np.where(rev_back >= 0, np.int64(n - 1) - rev_back, np.int64(-1))
+      out_v = next_valid >= 0
+      out = np.where(out_v, x[np.maximum(next_valid, np.int64(0))], _zero_for(x))
       return Series(MaskedArray(out, out_v), self.name, self.index)
     x = vals
     n = len(x)
-    out = np.empty(n, dtype=x.dtype)
     if n == 0:
-      return Series(out, self.name, self.index)
+      return Series(np.empty(0, dtype=x.dtype), self.name, self.index)
     if x.dtype.kind == "f":
-      nxt = np.nan
-      for k in range(n):
-        i = n - 1 - k
-        v = x[i]
-        if not np.isnan(v):
-          nxt = v
-        out[i] = nxt
+      idx = np.arange(n, dtype=np.int64)
+      rev_last = _pscan(np.maximum, np.where(~np.isnan(x[::-1]), idx, np.int64(-1)))
+      rev_back = rev_last[::-1]
+      next_valid = np.where(rev_back >= 0, np.int64(n - 1) - rev_back, np.int64(-1))
+      out = np.where(next_valid >= 0, x[np.maximum(next_valid, np.int64(0))], np.nan)
       return Series(out, self.name, self.index)
     return Series(x.copy(), self.name, self.index)
 

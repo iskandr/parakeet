@@ -47,7 +47,7 @@ for backend and autodiff boundaries).
 A tuple of types passed to `isinstance` can contain a union. For example,
 `isinstance(x, (str, int | float))` accepts a string, integer or float
 when the input type is known during specialization.
-[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.4/parakeet/lib/builtins_lib.py#L541)
+[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.5/parakeet/lib/builtins_lib.py#L541)
 checks nested alternatives from left to right.
 
 Parakeet separates **static type/layout structure** (which enters the
