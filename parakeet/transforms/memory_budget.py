@@ -6183,6 +6183,9 @@ def _record_auto_peak(spec, args: tuple, peak_bytes: int, plan: Any = None) -> N
     plan_cache[cache_key] = plan
 
 
+_DIRECT_PLAN_DEPS = None
+
+
 def _record_cached_direct_plan(
   spec: Any,
   leaf_key: tuple | None,
@@ -6193,9 +6196,21 @@ def _record_cached_direct_plan(
   total_vram: int,
 ) -> None:
   """Refresh ``ExecutionEngine.last_plan`` in O(1) on a warm direct cache hit."""
-  from dataclasses import replace as _dc_replace
+  global _DIRECT_PLAN_DEPS
+  deps = _DIRECT_PLAN_DEPS
+  if deps is None:
+    from dataclasses import replace as _dc_replace
 
-  from ..runtime.engine import ExecutionMode, ExecutionPlan, get_execution_engine, normalize_vendor_backend
+    from ..runtime.engine import ExecutionMode, ExecutionPlan, get_execution_engine, normalize_vendor_backend
+
+    deps = _DIRECT_PLAN_DEPS = (
+      _dc_replace,
+      ExecutionMode,
+      ExecutionPlan,
+      get_execution_engine,
+      normalize_vendor_backend,
+    )
+  _dc_replace, ExecutionMode, ExecutionPlan, get_execution_engine, normalize_vendor_backend = deps
 
   engine = get_execution_engine()
   engine.record_overlap_stats(None)

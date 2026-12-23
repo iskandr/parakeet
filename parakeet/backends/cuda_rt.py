@@ -526,6 +526,7 @@ typedef struct {
   int64_t arena_hits;
   int64_t graph_launches;
   int64_t graph_param_updates;
+  int64_t graph_lt_updates;
   int64_t graph_dag_parallel_nodes;
   int64_t splitk_lockfree_launches;
   int64_t vendor_calls, lt_calls;
@@ -2268,6 +2269,7 @@ static int parakeet_cu_emit_lt_calls(
       memcpy(gn->last_sizes, dep_sizes, (size_t)n_dep_bufs * sizeof(int64_t));
     }
     rt->graph_param_updates++;
+    rt->graph_lt_updates++;
   }
   rt->cur_node_idx++;
   rt->lt_calls += n_calls;
@@ -2606,6 +2608,7 @@ PARAKEET_EXPORT void parakeet_cu_begin_call(
   rt->graph_launches = 0;
   rt->graph_dag_parallel_nodes = 0;
   rt->graph_param_updates = 0;
+  rt->graph_lt_updates = 0;
   rt->splitk_lockfree_launches = 0;
   rt->vendor_calls = rt->lt_calls = 0;
   rt->g_abort_site = 0;
@@ -2785,7 +2788,32 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
     if (rt->probe_active == 0 && ap->graph_probe_state == 0) {
       if (rt->gmode == 2 && rt->graph_launches > 0) {
         ap->graph_replays++;
-        if (ap->graph_replays >= 3 && rt->graph_param_updates > 0) {
+        if (rt->graph_lt_updates > 0) {
+          /* Preserve period-2 ping-pong promotion (P_A <-> P_B has seen_miss_pos == 1
+             for Steps 3-4 before promoting on Step 5), while immediately handling
+             constant-input owned-output churn (seen_miss_pos == 0) and non-periodic
+             fresh inputs (seen_miss_pos >= 2). */
+          int non_pingpong = (!rt->gplan || rt->gplan->seen_miss_pos == 0 ||
+                              rt->gplan->seen_miss_pos >= 2 || ap->graph_replays >= 3);
+          if (non_pingpong) {
+            int64_t total_nodes = 0;
+            if (rt->gplan) {
+              for (int32_t s = 0; s < rt->gplan->n_segs; ++s) total_nodes += rt->gplan->segs[s].n_nodes;
+            }
+            /* Each cuBLASLt child-graph recapture (~300-400 us) costs ~40-60x a direct
+               stream launch; switch immediately to direct stream dispatch (keeping the
+               pre-packed scratch arena) when recaptures dominate the graph, otherwise
+               probe immediately without waiting for 3 slow replays. */
+            if (total_nodes <= 4 || rt->graph_lt_updates * 32 >= total_nodes) {
+              ap->graph_probe_state = 4; /* decided_stream */
+            } else {
+              ap->graph_probe_state = 1;
+              ap->graph_probe_samples = 0;
+              ap->graph_probe_graph_ns = 0;
+              ap->graph_probe_stream_ns = 0;
+            }
+          }
+        } else if (ap->graph_replays >= 3 && rt->graph_param_updates > 0) {
           ap->graph_probe_state = 1;
           ap->graph_probe_samples = 0;
           ap->graph_probe_graph_ns = 0;
@@ -2799,8 +2827,10 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
           exact_synced = 1;
         }
         int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
-        if (ap->graph_probe_samples == 0 && dt < INT64_C(500000)) {
-          /* Sub-0.5ms workload (or mock test): keep CUDA Graphs without further probing. */
+        int64_t min_probe_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : INT64_C(500000);
+        int64_t min_save_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : INT64_C(200000);
+        if (ap->graph_probe_samples == 0 && dt < min_probe_ns) {
+          /* Sub-threshold workload (or mock test): keep CUDA Graphs without further probing. */
           ap->graph_probe_state = 3;
         } else {
           ap->graph_probe_graph_ns += dt;
@@ -2812,7 +2842,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
             int64_t s_ns = ap->graph_probe_stream_ns;
             if (s_ns > 0 && g_ns > 0 &&
                 s_ns * 100 < g_ns * 95 &&
-                (g_ns - s_ns) >= INT64_C(200000)) {
+                (g_ns - s_ns) >= min_save_ns) {
               ap->graph_probe_state = 4; /* decided_stream */
             } else {
               ap->graph_probe_state = 3; /* decided_graph */

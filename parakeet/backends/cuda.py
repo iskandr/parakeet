@@ -938,6 +938,8 @@ class CudaEmitter(CFamilyEmitter):
   def __init__(self, *, approx_math: bool = False):
     super().__init__()
     self.approx_math = approx_math
+    self._check_goto: str | None = None
+    self._check_fail_flag: str | None = None
 
   def ctype(self, t: ScalarType) -> str:
     return _CUDA_TYPES[t.name]
@@ -970,8 +972,13 @@ class CudaEmitter(CFamilyEmitter):
     eid = self.error_id(s.err)
     args = [f"(long long)({self.expr(a)})" for a in s.args[:4]]
     args += ["0LL"] * (4 - len(args))
+    if self._check_goto is not None:
+      flag_set = f" {self._check_fail_flag} = true;" if self._check_fail_flag else ""
+      tail = f"{flag_set} goto {self._check_goto};"
+    else:
+      tail = " return;"
     out.append(
-      f"{pad}if (!({self.expr(s.cond)})) {{ parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(args)}); return; }}"
+      f"{pad}if (!({self.expr(s.cond)})) {{ parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(args)});{tail} }}"
     )
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:

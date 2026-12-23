@@ -1396,6 +1396,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     all_leaf_vars: list[str] = []
     passed_leaf_vars: list[str] = []
     needs_keyerror_guard = [False]
+    needs_cuda_dev_id = [False]
     dim_guards_by_leaf: dict[int, list[tuple[int, Any]]] = {}
     for li, ax, req in spec.dim_guards:
       dim_guards_by_leaf.setdefault(li, []).append((ax, req))
@@ -1404,8 +1405,134 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       counter[0] += 1
       return f"{prefix}{counter[0]}"
 
-    def emit_node(expr: str, val) -> bool:
+    def emit_node(expr: str, val, _leaves) -> bool:
       t = type(val)
+      if (t.__name__ == "Tensor" and t.__module__ == "torch") or (
+        t.__name__ == "Parameter" and t.__module__ == "torch.nn.parameter"
+      ):
+        li = leaf_idx[0]
+        if li >= len(_leaves):
+          return False
+        leaf_val = _leaves[li]
+        is_cuda_torch = getattr(leaf_val, "__parakeet_torch_cuda__", False)
+        is_cpu_torch = type(leaf_val) is np.ndarray
+        if not (is_cuda_torch or is_cpu_torch):
+          return False
+        if not val.is_contiguous():
+          return False
+        dt = leaf_val.dtype
+        if sig._lookup_dtype_elt(dt) is None:
+          return False
+        if is_cpu_torch and (not leaf_val.flags.aligned or not leaf_val.flags.c_contiguous):
+          return False
+        shape = leaf_val.shape
+        byte_strides = leaf_val.strides if is_cuda_torch else None
+        from . import torch as _ptorch
+
+        _ptorch._ensure_torch()
+        leaf_idx[0] += 1
+        pi = passed_idx[0]
+        passed_idx[0] += 1
+        ndim = len(shape)
+        unit_dims = None if (1 not in shape) else tuple(d == 1 for d in shape)
+        static_dims = tuple((ax, shape[ax]) for ax in range(ndim) if (li, ax) in static)
+        dguards = tuple(dim_guards_by_leaf.get(li, ()))
+        tdt = val.dtype
+        is_bf16 = tdt == _ptorch._TORCH_BFLOAT16
+
+        tn = fresh("_t")
+        tdtn = fresh("_tdt")
+        shn = fresh("_sh")
+        lv_name = fresh("_tlv")
+        ns[tn] = t
+        ns[tdtn] = tdt
+        ns[shn] = shape
+        ns["_torch_strided"] = _ptorch._TORCH_STRIDED
+        ns["_torch_is_grad"] = _ptorch._TORCH_IS_GRAD_ENABLED
+        body.append(f"  if _type({expr}) is not {tn}: return None")
+        body.append(
+          f"  if {expr}.layout != _torch_strided or {expr}.is_quantized or {expr}.is_conj() or {expr}.is_neg(): return None"
+        )
+        body.append(f"  _rq = {expr}.requires_grad")
+        body.append("  if _rq and _torch_is_grad(): return None")
+        body.append(f"  if {expr}.dtype != {tdtn}: return None")
+        body.append(f"  if not {expr}.is_contiguous(): return None")
+        body.append(f"  _dev = {expr}.device")
+        if is_cuda_torch:
+          cuda_dev = leaf_val._device
+          if getattr(cuda_dev, "simulated", False):
+            return False
+          if not needs_cuda_dev_id[0]:
+            needs_cuda_dev_id[0] = True
+            ns["_cuda_dev"] = cuda_dev
+            cp = getattr(getattr(cuda_dev, "driver", None), "cp", None)
+            if cp is None:
+              import cupy as cp
+            ns["_cu_get_dev"] = cp.cuda.runtime.getDevice
+            ns["_borrow_ptr"] = _ptorch.TorchCudaBuffer.borrow_ptr
+            body.append("  _cur_cu_dev = _cu_get_dev()")
+          body.append("  if _dev.type != 'cuda' or _dev.index != _cur_cu_dev: return None")
+          dtn = fresh("_dt")
+          bstn = fresh("_bst")
+          ns[dtn] = dt
+          ns[bstn] = byte_strides
+          isz = dt.itemsize
+          body.append(f"  _cur_sh = {expr}.shape")
+          body.append(f"  if _cur_sh == {shn}:")
+          body.append(f"    _sh_t = {shn}; _bst_t = {bstn}")
+          body.append("  else:")
+          body.append("    _same = False")
+          body.append(f"    if _len(_cur_sh) != {ndim}: return None")
+          if unit_dims is None:
+            body.append("    if 1 in _cur_sh: return None")
+          else:
+            udn = fresh("_ud")
+            ns[udn] = unit_dims
+            body.append(f"    if _tuple(_d == 1 for _d in _cur_sh) != {udn}: return None")
+          for ax, dim_val in static_dims:
+            body.append(f"    if _cur_sh[{ax}] != {dim_val}: return None")
+          for ax, req in dguards:
+            rn = fresh("_dg")
+            ns[rn] = req
+            body.append(f"    if not {rn}.matches(_int(_cur_sh[{ax}])): return None")
+          body.append("    _sh_t = _tuple(_cur_sh)")
+          body.append(f"    _bst_t = _tuple(_s * {isz} for _s in {expr}.stride())")
+          body.append(f"  _tv = {expr}.detach() if _rq else {expr}")
+          body.append(
+            f"  {lv_name} = _borrow_ptr(_int(_tv.data_ptr()), _sh_t, _bst_t, {dtn}, _cuda_dev, owner=_tv, device_id=_cur_cu_dev, check_device=False)"
+          )
+        else:
+          body.append("  if _dev.type != 'cpu': return None")
+          body.append(f"  _tv = {expr}.detach() if _rq else {expr}")
+          if is_bf16:
+            dtn = fresh("_dt")
+            ns[dtn] = dt
+            ns["_torch_u16"] = _ptorch._TORCH_UINT16
+            body.append(f"  {lv_name} = _tv.view(_torch_u16).numpy().view({dtn})")
+          else:
+            body.append(f"  {lv_name} = _tv.numpy()")
+          body.append(f"  _fl = {lv_name}.flags")
+          body.append("  if not _fl.aligned or not _fl.c_contiguous: return None")
+          body.append(f"  _cur_sh = {lv_name}.shape")
+          body.append(f"  if _cur_sh != {shn}:")
+          body.append("    _same = False")
+          body.append(f"    if _len(_cur_sh) != {ndim}: return None")
+          if unit_dims is None:
+            body.append("    if 1 in _cur_sh: return None")
+          else:
+            udn = fresh("_ud")
+            ns[udn] = unit_dims
+            body.append(f"    if _tuple(_d == 1 for _d in _cur_sh) != {udn}: return None")
+          for ax, dim_val in static_dims:
+            body.append(f"    if _cur_sh[{ax}] != {dim_val}: return None")
+          for ax, req in dguards:
+            rn = fresh("_dg")
+            ns[rn] = req
+            body.append(f"    if not {rn}.matches(_int(_cur_sh[{ax}])): return None")
+        all_leaf_vars.append(lv_name)
+        passed_leaf_vars.append(lv_name)
+        _ = pi
+        return True
       if t is np.ndarray or getattr(t, "__parakeet_device_array__", False):
         li = leaf_idx[0]
         leaf_idx[0] += 1
@@ -1547,7 +1674,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           else:
             body.append(f"  ({', '.join(subs)},) = {expr}")
           for sv, item in zip(subs, val, strict=True):
-            if not emit_node(sv, item):
+            if not emit_node(sv, item, _leaves):
               return False
         return True
 
@@ -1563,7 +1690,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           for name in names:
             sv = fresh("v")
             body.append(f"  {sv} = {expr}[{name!r}]")
-            if not emit_node(sv, val[name]):
+            if not emit_node(sv, val[name], _leaves):
               return False
           return True
         cn = fresh("_cls")
@@ -1577,7 +1704,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             else:
               body.append(f"  ({', '.join(subs)},) = {expr}")
             for sv, item in zip(subs, val, strict=True):
-              if not emit_node(sv, item):
+              if not emit_node(sv, item, _leaves):
                 return False
           return True
         # Dataclass or plain record (including par.nn.Module and SimpleNamespace)
@@ -1594,7 +1721,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           for name in names:
             sv = fresh("v")
             body.append(f"  {sv} = {expr}.{name}")
-            if not emit_node(sv, getattr(val, name)):
+            if not emit_node(sv, getattr(val, name), _leaves):
               return False
           return True
         # Plain non-slotted record (e.g. par.nn.Module, SimpleNamespace, user class)
@@ -1607,14 +1734,14 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         for name in names:
           sv = fresh("v")
           body.append(f"  {sv} = {dv}[{name!r}]")
-          if not emit_node(sv, val.__dict__[name]):
+          if not emit_node(sv, val.__dict__[name], _leaves):
             return False
         return True
 
       return False
 
     for i, arg in enumerate(args):
-      if not emit_node(f"a{i}", arg):
+      if not emit_node(f"a{i}", arg, leaves):
         return
 
     n_arg_leaves = leaf_idx[0]

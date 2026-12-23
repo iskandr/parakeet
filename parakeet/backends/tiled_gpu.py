@@ -1980,6 +1980,7 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     f"  const long long {col.name} = ((long long)blockIdx.x / {plan.partitions}) * {cols} + tid % {cols};",
     f"  const bool live = {col.name} < {em.expr(plan.columns)};",
   ]
+  has_checks = any(isinstance(t, ir.Check) for t in (*plan.before, *red.body))
   declared = {col.uid}
   _emit_decl_locals(em, plan.before, declared, lines, "  ")
   declared |= set(defined_vars(plan.before))
@@ -1987,52 +1988,74 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     ct = em.ctype(f.a.type)
     lines.append(f"  {ct} acc{i} = {0 if f.op == 'add' else 1};")
     lines.append(f"  __shared__ {ct} partial{i}[{threads}];")
-  lines.append("  if (live) {")
-  em.block(plan.before, lines, 2)
-  if plan.partitions > 1:
-    # Contiguous row chunk per partition so each CTA sweeps contiguous rows in L2.
-    dims = [em.expr(size) for size in red.shape]
-    count = " * ".join(f"({size})" for size in dims)
-    group = threads // cols
-    p_c = plan.partitions
-    lines.append(f"    const long long parakeet_col_total = {count};")
-    lines.append(
-      f"    const long long parakeet_col_chunk = (((parakeet_col_total + {p_c - 1}) / {p_c} + {group - 1}) / {group}) * {group};"
-    )
-    lines.append(f"    const long long parakeet_col_base = (blockIdx.x % {p_c}) * parakeet_col_chunk;")
-    lines.append(
-      "    const long long parakeet_col_end = (parakeet_col_base + parakeet_col_chunk < parakeet_col_total) "
-      "? (parakeet_col_base + parakeet_col_chunk) : parakeet_col_total;"
-    )
-    lines.append(
-      f"    for (long long flat = parakeet_col_base + tid / {cols}; flat < parakeet_col_end; flat += {group}) {{"
-    )
-    lines.append("      long long coord = flat;")
-    for axis in reversed(range(1, len(red.index))):
-      # A zero dimension skips the loop. Use a nonzero divisor even in dead code.
-      stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
-      lines.append(f"      const long long {red.index[axis].name} = coord % {stride};")
-      lines.append(f"      coord /= {stride};")
-    lines.append(f"      const long long {red.index[0].name} = coord;")
-    indent = 3
-  else:
-    for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
-      inner = axis == len(red.index) - 1
-      begin = f"tid / {cols}" if inner else "0"
-      step = threads // cols if inner else 1
-      pad = "  " * (2 + axis)
-      lines.append(
-        f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+  if has_checks:
+    lines.extend(
+      (
+        "  bool parakeet_col_failed = false;",
+        "  __shared__ int parakeet_blk_fail;",
+        "  if (tid == 0) parakeet_blk_fail = 0;",
+        "  __syncthreads();",
       )
-    indent = 2 + len(red.index)
-  pad = "  " * indent
-  _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
-  em.block(red.body, lines, indent)
-  for i, f in enumerate(red.folds):
-    sign = "+" if f.op == "add" else "*"
-    lines.append(f"{pad}acc{i} {sign}= {em.expr(f.value)};")
-  for depth in reversed(range(1, indent)):
-    lines.append("  " * depth + "}")
+    )
+  lines.append("  if (live) {")
+  prev_goto = getattr(em, "_check_goto", None)
+  prev_flag = getattr(em, "_check_fail_flag", None)
+  if has_checks:
+    em._check_goto = "parakeet_col_fail"
+    em._check_fail_flag = "parakeet_col_failed"
+  try:
+    em.block(plan.before, lines, 2)
+    if plan.partitions > 1:
+      # Contiguous row chunk per partition so each CTA sweeps contiguous rows in L2.
+      dims = [em.expr(size) for size in red.shape]
+      count = " * ".join(f"({size})" for size in dims)
+      group = threads // cols
+      p_c = plan.partitions
+      lines.append(f"    const long long parakeet_col_total = {count};")
+      lines.append(
+        f"    const long long parakeet_col_chunk = (((parakeet_col_total + {p_c - 1}) / {p_c} + {group - 1}) / {group}) * {group};"
+      )
+      lines.append(f"    const long long parakeet_col_base = (blockIdx.x % {p_c}) * parakeet_col_chunk;")
+      lines.append(
+        "    const long long parakeet_col_end = (parakeet_col_base + parakeet_col_chunk < parakeet_col_total) "
+        "? (parakeet_col_base + parakeet_col_chunk) : parakeet_col_total;"
+      )
+      lines.append(
+        f"    for (long long flat = parakeet_col_base + tid / {cols}; flat < parakeet_col_end; flat += {group}) {{"
+      )
+      lines.append("      long long coord = flat;")
+      for axis in reversed(range(1, len(red.index))):
+        # A zero dimension skips the loop. Use a nonzero divisor even in dead code.
+        stride = f"(({dims[axis]}) > 0 ? ({dims[axis]}) : 1LL)"
+        lines.append(f"      const long long {red.index[axis].name} = coord % {stride};")
+        lines.append(f"      coord /= {stride};")
+      lines.append(f"      const long long {red.index[0].name} = coord;")
+      indent = 3
+    else:
+      for axis, (index, size) in enumerate(zip(red.index, red.shape, strict=True)):
+        inner = axis == len(red.index) - 1
+        begin = f"tid / {cols}" if inner else "0"
+        step = threads // cols if inner else 1
+        pad = "  " * (2 + axis)
+        lines.append(
+          f"{pad}for (long long {index.name} = {begin}; {index.name} < {em.expr(size)}; {index.name} += {step}) {{"
+        )
+      indent = 2 + len(red.index)
+    pad = "  " * indent
+    _emit_decl_locals(em, red.body, declared | {v.uid for v in red.index}, lines, pad)
+    em.block(red.body, lines, indent)
+    for i, f in enumerate(red.folds):
+      sign = "+" if f.op == "add" else "*"
+      lines.append(f"{pad}acc{i} {sign}= {em.expr(f.value)};")
+    for depth in reversed(range(1, indent)):
+      lines.append("  " * depth + "}")
+  finally:
+    if has_checks:
+      em._check_goto = prev_goto
+      em._check_fail_flag = prev_flag
+  if has_checks:
+    lines.append("parakeet_col_fail:;")
+    lines.append("  if (parakeet_col_failed) parakeet_blk_fail = 1;")
   for i in range(len(red.folds)):
     lines.append(f"  partial{i}[tid] = acc{i};")
   lines.extend(
@@ -2046,7 +2069,8 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
   for i, f in enumerate(red.folds):
     sign = "+" if f.op == "add" else "*"
     lines.append(f"      partial{i}[tid] {sign}= partial{i}[tid + delta];")
-  lines.extend(("    }", "    __syncthreads();", "  }", f"  if (tid < {cols} && live) {{"))
+  epilogue_cond = f"tid < {cols} && live && !parakeet_blk_fail" if has_checks else f"tid < {cols} && live"
+  lines.extend(("    }", "    __syncthreads();", "  }", f"  if ({epilogue_cond}) {{"))
   for i, f in enumerate(red.folds):
     sign = "+" if f.op == "add" else "*"
     init = f"({em.expr(f.init)}) {sign} " if f.init is not None else ""
