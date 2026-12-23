@@ -389,3 +389,316 @@ def test_cuda_argsort_device_resident():
     # Negative-stride view on CUDA argsort.
     rev_in = rng.integers(-1000, 1000, size=5000, dtype=np.int64)[::-2]
     np.testing.assert_array_equal(pk.to_host(gpu_sort_indices(rev_in)), np.argsort(rev_in, kind="stable"))
+
+
+def test_cuda_radix8_kernels_simulated():
+  """Compile and execute the actual 8-bit SMEM-coalesced _RADIX_ARGSORT_CUDA C++ kernels
+  under multi-threaded 256-thread block simulation (SIM_SHIM_TILED) across all 13 dtypes,
+  special IEEE floats, exact tie stability, tile boundaries, multi-level scans, and strides."""
+  import ctypes
+
+  from parakeet.backends import cuda as cuda_mod
+  from parakeet.backends import toolchain
+
+  harness = r"""
+#ifdef _WIN32
+#define PARAKEET_SIM_EXPORT __declspec(dllexport)
+#else
+#define PARAKEET_SIM_EXPORT __attribute__((visibility("default")))
+#endif
+
+static void run_grid_256(unsigned int nblocks, void (*fn)(void*), void* ctx) {
+  gridDim = {nblocks, 1u, 1u};
+  blockDim = {256u, 1u, 1u};
+  parakeet_sim_barrier.init(256);
+  for (int w = 0; w < 8; ++w) parakeet_sim_warp_barriers[w].init(32);
+  std::vector<std::thread> ts;
+  ts.reserve(256);
+  for (unsigned int t = 0u; t < 256u; ++t) {
+    ts.emplace_back([t, nblocks, fn, ctx]() {
+      threadIdx = {t, 0u, 0u};
+      for (unsigned int b = 0u; b < nblocks; ++b) {
+        parakeet_sim_barrier.wait();
+        if (t == 0u) blockIdx = {b, 0u, 0u};
+        parakeet_sim_barrier.wait();
+        fn(ctx);
+        parakeet_sim_barrier.wait();
+      }
+    });
+  }
+  for (auto& th : ts) th.join();
+}
+
+static void sim_scan_u32(std::vector<unsigned int>& data) {
+  unsigned int len = (unsigned int)data.size();
+  unsigned int g1 = (len + 1023u) / 1024u;
+  if (g1 <= 1u) {
+    struct Ctx { unsigned int* d; unsigned int n; unsigned int* s; } c{data.data(), len, nullptr};
+    run_grid_256(1u, [](void* p) {
+      auto* c = (Ctx*)p;
+      parakeet_cu_scan_blk(c->d, c->n, c->s);
+    }, &c);
+    return;
+  }
+  std::vector<unsigned int> s1(g1, 0u);
+  {
+    struct Ctx { unsigned int* d; unsigned int n; unsigned int* s; } c{data.data(), len, s1.data()};
+    run_grid_256(g1, [](void* p) {
+      auto* c = (Ctx*)p;
+      parakeet_cu_scan_blk(c->d, c->n, c->s);
+    }, &c);
+  }
+  sim_scan_u32(s1);
+  {
+    struct Ctx { unsigned int* d; unsigned int n; const unsigned int* s; } c{data.data(), len, s1.data()};
+    run_grid_256(g1, [](void* p) {
+      auto* c = (Ctx*)p;
+      parakeet_cu_scan_add(c->d, c->n, c->s);
+    }, &c);
+  }
+}
+
+extern "C" PARAKEET_SIM_EXPORT int sim_run_radix8_argsort(
+    const unsigned char* data,
+    long long data_off,
+    long long data_stride,
+    int dtype,
+    unsigned int n,
+    long long* final_out,
+    int* out_active_passes) {
+  if (n == 0u) { *out_active_passes = 0; return 0; }
+  if (n == 1u) { final_out[0] = 0LL; *out_active_passes = 0; return 0; }
+  int item = (dtype <= 2) ? 1 : ((dtype <= 4 || dtype == 11 || dtype == 12) ? 2 : ((dtype <= 6 || dtype == 9) ? 4 : 8));
+  unsigned int nblocks = (n + 2047u) / 2048u;
+  std::vector<unsigned long long> ka(n, 0ULL);
+  unsigned long long diff = 0ULL;
+  {
+    struct Ctx {
+      const unsigned char* data; long long off; long long stride; int dtype; unsigned int n;
+      unsigned long long* ka; unsigned long long* diff;
+    } c{data, data_off, data_stride, dtype, n, ka.data(), &diff};
+    run_grid_256(nblocks, [](void* p) {
+      auto* c = (Ctx*)p;
+      parakeet_cu_radix_init(c->data, c->off, c->stride, c->dtype, c->n, c->ka, c->diff);
+    }, &c);
+  }
+  int active[8];
+  int n_active = 0;
+  for (int b = 0; b < item; ++b) {
+    if ((diff >> (b * 8)) & 0xFFULL) active[n_active++] = b;
+  }
+  *out_active_passes = n_active;
+  if (n_active == 0) {
+    struct Ctx { long long* out; unsigned int n; } c{final_out, n};
+    run_grid_256(nblocks, [](void* p) {
+      auto* c = (Ctx*)p;
+      parakeet_cu_radix_iota(c->out, c->n);
+    }, &c);
+    return 0;
+  }
+  std::vector<unsigned int> hist(256u * nblocks, 0u);
+  std::vector<unsigned long long> kb(n_active >= 2 ? n : 1u, 0ULL);
+  std::vector<unsigned int> ia(n_active >= 2 ? n : 1u, 0u);
+  std::vector<unsigned int> ib(n_active >= 3 ? n : 1u, 0u);
+  unsigned long long* ksrc = ka.data();
+  unsigned long long* kdst = kb.data();
+  unsigned int* isrc = ib.data();
+  unsigned int* idst = ia.data();
+  for (int ap = 0; ap < n_active; ++ap) {
+    unsigned int shift = (unsigned int)(active[ap] * 8);
+    int is_first = (ap == 0) ? 1 : 0;
+    int is_last = (ap == n_active - 1) ? 1 : 0;
+    {
+      struct Ctx {
+        const unsigned long long* k; unsigned int n; unsigned int sh; unsigned int nb; unsigned int* h;
+      } c{ksrc, n, shift, nblocks, hist.data()};
+      run_grid_256(nblocks, [](void* p) {
+        auto* c = (Ctx*)p;
+        parakeet_cu_radix_hist8(c->k, c->n, c->sh, c->nb, c->h);
+      }, &c);
+    }
+    sim_scan_u32(hist);
+    {
+      struct Ctx {
+        const unsigned long long* ks; unsigned long long* kd;
+        const unsigned int* is; unsigned int* id;
+        long long* fout; const unsigned int* h;
+        unsigned int n; unsigned int sh; unsigned int nb; int fi; int la;
+      } c{ksrc, kdst, isrc, idst, final_out, hist.data(), n, shift, nblocks, is_first, is_last};
+      run_grid_256(nblocks, [](void* p) {
+        auto* c = (Ctx*)p;
+        parakeet_cu_radix_scatter8(c->ks, c->kd, c->is, c->id, c->fout, c->h, c->n, c->sh, c->nb, c->fi, c->la);
+      }, &c);
+    }
+    std::swap(ksrc, kdst);
+    std::swap(isrc, idst);
+  }
+  return 0;
+}
+"""
+  cpp_src = cuda_mod.SIM_SHIM_TILED + "\n" + cuda_mod._RADIX_ARGSORT_CUDA + "\n" + harness
+  try:
+    sim_drv = cuda_mod.SimulatorDriver()
+  except pk.BackendUnavailable as exc:
+    pytest.skip(str(exc))
+  so_file = sim_drv._build(cpp_src, threaded=True)
+  lib = toolchain.load(so_file)
+  fn = lib.sim_run_radix8_argsort
+  fn.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_int64,
+    ctypes.c_int64,
+    ctypes.c_int32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_int32),
+  ]
+  fn.restype = ctypes.c_int32
+
+  def run_sim(
+    arr: np.ndarray, dtype_code: int, off: int = 0, stride: int = 1, n: int | None = None
+  ) -> tuple[np.ndarray, int]:
+    cnt = len(arr) if n is None else n
+    out = np.full(cnt, -999, dtype=np.int64)
+    passes = ctypes.c_int32(-1)
+    rc = fn(arr.ctypes.data, off, stride, dtype_code, cnt, out.ctypes.data, ctypes.byref(passes))
+    assert rc == 0
+    return out, int(passes.value)
+
+  rng = np.random.default_rng(1555)
+  dtype_cases = [
+    (np.bool_, 0),
+    (np.int8, 1),
+    (np.uint8, 2),
+    (np.int16, 3),
+    (np.uint16, 4),
+    (np.int32, 5),
+    (np.uint32, 6),
+    (np.int64, 7),
+    (np.uint64, 8),
+    (np.float32, 9),
+    (np.float64, 10),
+    (np.float16, 11),
+  ]
+  # 1. All 12 NumPy dtypes on multi-tile + tail inputs (n=2055), plus tile-boundary sizes on 1/2/4/8-byte dtypes.
+  boundary_dtypes = {np.uint8, np.float16, np.float32, np.float64}
+  for dt, code in dtype_cases:
+    sizes = (1, 17, 257, 2047, 2048, 2049) if dt in boundary_dtypes else (2055,)
+    for n in sizes:
+      if dt is np.bool_:
+        arr = rng.integers(0, 2, size=n).astype(dt)
+      elif np.issubdtype(dt, np.integer):
+        info = np.iinfo(dt)
+        arr = rng.integers(info.min, info.max, size=n, dtype=dt, endpoint=True)
+        if n >= 4:
+          arr[0], arr[1], arr[2], arr[3] = info.max, info.min, arr[n // 2], arr[n // 2]
+      else:
+        arr = rng.standard_normal(n).astype(dt)
+        if n >= 8:
+          arr[:8] = np.array([np.nan, -0.0, 0.0, np.inf, -np.inf, np.nan, -0.0, 0.0], dtype=dt)
+      got, _ = run_sim(arr, code)
+      np.testing.assert_array_equal(got, np.argsort(arr, kind="stable"))
+
+  # 2. bfloat16 (dtype code 12) if ml_dtypes is available.
+  try:
+    import ml_dtypes
+
+    bf = rng.standard_normal(2055).astype(ml_dtypes.bfloat16)
+    bf[:8] = np.array([np.nan, -0.0, 0.0, np.inf, -np.inf, np.nan, -1.5, -1.5], dtype=np.float32).astype(
+      ml_dtypes.bfloat16
+    )
+    got_bf, _ = run_sim(bf, 12)
+    np.testing.assert_array_equal(got_bf, np.argsort(bf.astype(np.float32), kind="stable"))
+  except ImportError:
+    pass
+
+  # 3. Exercise 0, 1, 2, 3, and 6 active byte passes + multi-level scan (n=8500 -> nblocks=5, hist_len=1280 > 1024).
+  eq = np.full(4097, 42, dtype=np.int64)
+  got_eq, p_eq = run_sim(eq, 7)
+  assert p_eq == 0
+  np.testing.assert_array_equal(got_eq, np.arange(4097, dtype=np.int64))
+
+  for nbits, exp_passes in ((6, 1), (14, 2), (22, 3), (42, 6)):
+    arr_u = rng.integers(0, 1 << nbits, size=8500, dtype=np.uint64)
+    got_u, p_u = run_sim(arr_u, 8)
+    assert p_u == exp_passes
+    np.testing.assert_array_equal(got_u, np.argsort(arr_u, kind="stable"))
+
+  # 4. Negative & non-unit stride (exercises data_off and data_stride < 0).
+  raw = rng.standard_normal(5000).astype(np.float64)
+  raw[10] = np.nan
+  raw[20] = -0.0
+  raw[30] = 0.0
+  view = raw[4999:10:-2]
+  got_s, _ = run_sim(raw, 10, off=4999, stride=-2, n=len(view))
+  np.testing.assert_array_equal(got_s, np.argsort(view, kind="stable"))
+
+
+def test_pandas_ffill_bfill_interpolate_parallel_scan():
+  import parakeet.arrow as pa_pk
+  import parakeet.pandas as ppd
+
+  @pk.jit
+  def run_fills(s_masked, s_float):
+    return (
+      s_masked.ffill(),
+      s_masked.bfill(),
+      s_float.ffill(),
+      s_float.bfill(),
+      s_masked.interpolate(),
+      s_float.interpolate(),
+    )
+
+  rng = np.random.default_rng(1555)
+  for backend in ("multicore", "cuda"):
+    if (
+      backend == "cuda" and not os.environ.get("PARAKEET_CUDA_SIMULATE") and pk.available_backends().get("cuda") != "ok"
+    ):
+      continue
+    with pk.options(backend=backend, device_threshold=1, device_fallback="error"):
+      for n in (0, 1, 16, 4097):
+        x = rng.standard_normal(n).astype(np.float64)
+        v = rng.random(n) > 0.3
+        if n >= 3:
+          v[0] = False
+          v[-1] = False
+        xf = np.where(v, x, np.nan)
+        sm = ppd.Series(pa_pk.MaskedArray(x, v), name="m")
+        sf = ppd.Series(xf, name="f")
+        if backend == "cuda":
+          sm = pk.to_device(sm, backend="cuda")
+          sf = pk.to_device(sf, backend="cuda")
+        fm, bm, ff, bf, im, ifl = pk.to_host(run_fills(sm, sf)) if backend == "cuda" else run_fills(sm, sf)
+
+        # Reference sequential ffill / bfill / interpolate
+        ref_fm = np.zeros(n, dtype=np.float64)
+        ref_fm_v = np.zeros(n, dtype=np.bool_)
+        has, last = False, 0.0
+        for i in range(n):
+          if v[i]:
+            last, has = float(x[i]), True
+          ref_fm[i], ref_fm_v[i] = last, has
+
+        ref_bm = np.zeros(n, dtype=np.float64)
+        ref_bm_v = np.zeros(n, dtype=np.bool_)
+        has, nxt = False, 0.0
+        for i in range(n - 1, -1, -1):
+          if v[i]:
+            nxt, has = float(x[i]), True
+          ref_bm[i], ref_bm_v[i] = nxt, has
+
+        np.testing.assert_array_equal(fm.values.valid, ref_fm_v)
+        np.testing.assert_allclose(fm.values.data, ref_fm, rtol=0, atol=0)
+        np.testing.assert_array_equal(bm.values.valid, ref_bm_v)
+        np.testing.assert_allclose(bm.values.data, ref_bm, rtol=0, atol=0)
+
+        ref_ff = np.where(ref_fm_v, ref_fm, np.nan)
+        ref_bf = np.where(ref_bm_v, ref_bm, np.nan)
+        np.testing.assert_allclose(ff.values, ref_ff, equal_nan=True)
+        np.testing.assert_allclose(bf.values, ref_bf, equal_nan=True)
+        np.testing.assert_allclose(im.values, ifl.values, equal_nan=True)
+        if n > 0 and np.any(v):
+          valid_pos = np.nonzero(v)[0]
+          ref_interp = np.interp(np.arange(n, dtype=np.float64), valid_pos.astype(np.float64), x[valid_pos])
+          ref_interp[: valid_pos[0]] = np.nan
+          np.testing.assert_allclose(im.values, ref_interp, rtol=1e-12, equal_nan=True)

@@ -69,6 +69,26 @@ _SPLITK_REDUCE_CUDA = (
 )
 
 _RADIX_ARGSORT_CUDA = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
+template <typename T>
+__device__ __forceinline__ T parakeet_radix_shfl_down(T v, int delta) {
+  return __shfl_down_sync(0xffffffffu, v, delta);
+}
+template <typename T>
+__device__ __forceinline__ T parakeet_radix_shfl_up(T v, int delta) {
+  return __shfl_up_sync(0xffffffffu, v, delta);
+}
+#else
+template <typename T>
+__device__ __forceinline__ T parakeet_radix_shfl_down(T v, int delta) {
+  return parakeet_shfl_down(v, delta);
+}
+template <typename T>
+__device__ __forceinline__ T parakeet_radix_shfl_up(T v, int delta) {
+  return parakeet_shfl_up(v, delta);
+}
+#endif
+
 __device__ __forceinline__ unsigned long long parakeet_cu_radix_key(
     const unsigned char* base, long long idx, int dtype) {
   switch (dtype) {
@@ -124,111 +144,132 @@ extern "C" __global__ void parakeet_cu_radix_init(
   }
   __syncthreads();
   unsigned long long ref = s_ref;
-  unsigned int i = blockIdx.x * 256u + tid;
+  unsigned int base = blockIdx.x * 2048u;
   unsigned long long d = 0ULL;
-  if (i < n) {
-    unsigned long long k = parakeet_cu_radix_key(data, data_off + (long long)i * data_stride, dtype);
-    keys_out[i] = k;
-    d = k ^ ref;
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int i = base + j * 256u + tid;
+    if (i < n) {
+      unsigned long long k = parakeet_cu_radix_key(data, data_off + (long long)i * data_stride, dtype);
+      keys_out[i] = k;
+      d |= (k ^ ref);
+    }
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    d |= __shfl_down_sync(0xffffffffu, d, off);
+    d |= parakeet_radix_shfl_down(d, off);
   }
   if ((tid & 31u) == 0u) s_warp[tid >> 5] = d;
   __syncthreads();
-  if (tid < 8u) {
-    unsigned long long wd = s_warp[tid];
+  if (tid < 32u) {
+    unsigned long long wd = (tid < 8u) ? s_warp[tid] : 0ULL;
     #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
-      wd |= __shfl_down_sync(0xffu, wd, off);
+      wd |= parakeet_radix_shfl_down(wd, off);
     }
     if (tid == 0u && wd != 0ULL) atomicOr(diff_out, wd);
   }
 }
 
 extern "C" __global__ void parakeet_cu_radix_iota(long long* __restrict__ out, unsigned int n) {
-  unsigned int i = blockIdx.x * 256u + threadIdx.x;
-  if (i < n) out[i] = (long long)i;
+  unsigned int base = blockIdx.x * 2048u;
+  unsigned int tid = threadIdx.x;
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int i = base + j * 256u + tid;
+    if (i < n) out[i] = (long long)i;
+  }
 }
 
-extern "C" __global__ void parakeet_cu_radix_hist4(
+extern "C" __global__ void parakeet_cu_radix_hist8(
     const unsigned long long* __restrict__ keys_in,
     unsigned int n,
     unsigned int shift,
     unsigned int nblocks,
     unsigned int* __restrict__ hist_out) {
-  __shared__ unsigned int s_warp_cnt[8][16];
+  __shared__ unsigned int s_hist[4][256];
   unsigned int tid = threadIdx.x;
-  unsigned int warp = tid >> 5;
-  unsigned int lane = tid & 31u;
-  unsigned int i = blockIdx.x * 256u + tid;
-  unsigned int valid = (i < n) ? 1u : 0u;
-  unsigned int d = valid ? (unsigned int)((keys_in[i] >> shift) & 15u) : 16u;
-  unsigned int active_mask = __ballot_sync(0xffffffffu, valid);
-  unsigned int b0 = __ballot_sync(0xffffffffu, (d & 1u) != 0u);
-  unsigned int b1 = __ballot_sync(0xffffffffu, (d & 2u) != 0u);
-  unsigned int b2 = __ballot_sync(0xffffffffu, (d & 4u) != 0u);
-  unsigned int b3 = __ballot_sync(0xffffffffu, (d & 8u) != 0u);
-  if (lane < 16u) {
-    unsigned int m = active_mask
-      & ((lane & 1u) ? b0 : ~b0)
-      & ((lane & 2u) ? b1 : ~b1)
-      & ((lane & 4u) ? b2 : ~b2)
-      & ((lane & 8u) ? b3 : ~b3);
-    s_warp_cnt[warp][lane] = (unsigned int)__popc(m);
+  unsigned int bank = tid & 3u;
+  s_hist[0][tid] = 0u;
+  s_hist[1][tid] = 0u;
+  s_hist[2][tid] = 0u;
+  s_hist[3][tid] = 0u;
+  __syncthreads();
+  unsigned int base = blockIdx.x * 2048u;
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int i = base + j * 256u + tid;
+    if (i < n) {
+      unsigned int d = (unsigned int)((keys_in[i] >> shift) & 255u);
+      atomicAdd(&s_hist[bank][d], 1u);
+    }
   }
   __syncthreads();
-  if (tid < 16u) {
-    unsigned int tot = 0u;
-    #pragma unroll
-    for (unsigned int w = 0u; w < 8u; ++w) tot += s_warp_cnt[w][tid];
-    hist_out[tid * nblocks + blockIdx.x] = tot;
-  }
+  unsigned int tot = s_hist[0][tid] + s_hist[1][tid] + s_hist[2][tid] + s_hist[3][tid];
+  hist_out[tid * nblocks + blockIdx.x] = tot;
 }
 
 extern "C" __global__ void parakeet_cu_scan_blk(
     unsigned int* __restrict__ data,
     unsigned int len,
     unsigned int* __restrict__ block_sums) {
-  __shared__ unsigned int s_warp[32];
+  __shared__ unsigned int s_warp[8];
   unsigned int tid = threadIdx.x;
   unsigned int warp = tid >> 5;
   unsigned int lane = tid & 31u;
-  unsigned int i = blockIdx.x * 1024u + tid;
-  unsigned int val = (i < len) ? data[i] : 0u;
-  unsigned int x = val;
+  unsigned int tbase = blockIdx.x * 1024u + tid * 4u;
+  unsigned int v0 = (tbase < len) ? data[tbase] : 0u;
+  unsigned int v1 = (tbase + 1u < len) ? data[tbase + 1u] : 0u;
+  unsigned int v2 = (tbase + 2u < len) ? data[tbase + 2u] : 0u;
+  unsigned int v3 = (tbase + 3u < len) ? data[tbase + 3u] : 0u;
+  unsigned int tot = v0 + v1 + v2 + v3;
+  unsigned int x = tot;
   #pragma unroll
   for (int off = 1; off < 32; off <<= 1) {
-    unsigned int y = __shfl_up_sync(0xffffffffu, x, off);
+    unsigned int y = parakeet_radix_shfl_up(x, off);
     if (lane >= (unsigned int)off) x += y;
   }
   if (lane == 31u) s_warp[warp] = x;
   __syncthreads();
   if (warp == 0u) {
-    unsigned int w_orig = s_warp[lane];
+    unsigned int w_orig = (lane < 8u) ? s_warp[lane] : 0u;
     unsigned int w = w_orig;
     #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-      unsigned int y = __shfl_up_sync(0xffffffffu, w, off);
+    for (int off = 1; off < 8; off <<= 1) {
+      unsigned int y = parakeet_radix_shfl_up(w, off);
       if (lane >= (unsigned int)off) w += y;
     }
-    if (lane == 31u && block_sums != 0) block_sums[blockIdx.x] = w;
-    s_warp[lane] = w - w_orig;
+    if (lane == 7u && block_sums != 0) block_sums[blockIdx.x] = w;
+    if (lane < 8u) s_warp[lane] = w - w_orig;
   }
   __syncthreads();
-  if (i < len) data[i] = (x - val) + s_warp[warp];
+  unsigned int p = (x - tot) + s_warp[warp];
+  if (tbase < len) data[tbase] = p;
+  if (tbase + 1u < len) data[tbase + 1u] = p + v0;
+  if (tbase + 2u < len) data[tbase + 2u] = p + v0 + v1;
+  if (tbase + 3u < len) data[tbase + 3u] = p + v0 + v1 + v2;
 }
 
 extern "C" __global__ void parakeet_cu_scan_add(
     unsigned int* __restrict__ data,
     unsigned int len,
     const unsigned int* __restrict__ block_offsets) {
-  unsigned int i = blockIdx.x * 1024u + threadIdx.x;
-  if (i < len) data[i] += block_offsets[blockIdx.x];
+  unsigned int off_v = block_offsets[blockIdx.x];
+  unsigned int bbase = blockIdx.x * 1024u;
+  unsigned int tid = threadIdx.x;
+  #pragma unroll
+  for (unsigned int j = 0u; j < 4u; ++j) {
+    unsigned int i = bbase + j * 256u + tid;
+    if (i < len) data[i] += off_v;
+  }
 }
 
-extern "C" __global__ void parakeet_cu_radix_scatter4(
+union ParakeetRadixAux {
+  unsigned int idx[2048];
+  unsigned short tbase[16][257];
+};
+
+extern "C" __global__ void parakeet_cu_radix_scatter8(
     const unsigned long long* __restrict__ keys_in,
     unsigned long long* __restrict__ keys_out,
     const unsigned int* __restrict__ idx_in,
@@ -240,53 +281,134 @@ extern "C" __global__ void parakeet_cu_radix_scatter4(
     unsigned int nblocks,
     int is_first,
     int is_last) {
-  __shared__ unsigned int s_warp_cnt[8][16];
+  __shared__ unsigned long long s_keys[2048];
+  __shared__ unsigned int s_packed[2048];
+  __shared__ ParakeetRadixAux u_aux;
+  __shared__ unsigned int s_nib_tot[16];
+  __shared__ unsigned int s_nib_off[16];
+  __shared__ unsigned int s_digit_start[256];
+  __shared__ unsigned int s_global_off[256];
+
   unsigned int tid = threadIdx.x;
-  unsigned int warp = tid >> 5;
-  unsigned int lane = tid & 31u;
-  unsigned int i = blockIdx.x * 256u + tid;
-  unsigned int valid = (i < n) ? 1u : 0u;
-  unsigned long long k = valid ? keys_in[i] : 0ULL;
-  unsigned int d = valid ? (unsigned int)((k >> shift) & 15u) : 16u;
-  unsigned int active_mask = __ballot_sync(0xffffffffu, valid);
-  unsigned int b0 = __ballot_sync(0xffffffffu, (d & 1u) != 0u);
-  unsigned int b1 = __ballot_sync(0xffffffffu, (d & 2u) != 0u);
-  unsigned int b2 = __ballot_sync(0xffffffffu, (d & 4u) != 0u);
-  unsigned int b3 = __ballot_sync(0xffffffffu, (d & 8u) != 0u);
-  if (lane < 16u) {
-    unsigned int m = active_mask
-      & ((lane & 1u) ? b0 : ~b0)
-      & ((lane & 2u) ? b1 : ~b1)
-      & ((lane & 4u) ? b2 : ~b2)
-      & ((lane & 8u) ? b3 : ~b3);
-    s_warp_cnt[warp][lane] = (unsigned int)__popc(m);
-  }
-  unsigned int peer_mask = active_mask
-    & ((d & 1u) ? b0 : ~b0)
-    & ((d & 2u) ? b1 : ~b1)
-    & ((d & 4u) ? b2 : ~b2)
-    & ((d & 8u) ? b3 : ~b3);
-  unsigned int lower_mask = (1u << lane) - 1u;
-  unsigned int lane_rank = (unsigned int)__popc(peer_mask & lower_mask);
-  __syncthreads();
-  if (tid < 16u) {
-    unsigned int acc = hist_offsets[tid * nblocks + blockIdx.x];
-    #pragma unroll
-    for (unsigned int w = 0u; w < 8u; ++w) {
-      unsigned int c = s_warp_cnt[w][tid];
-      s_warp_cnt[w][tid] = acc;
-      acc += c;
+  unsigned int base = blockIdx.x * 2048u;
+  unsigned int count = (base < n) ? ((n - base < 2048u) ? (n - base) : 2048u) : 0u;
+  unsigned int row = tid >> 4;
+  unsigned int lane16 = tid & 15u;
+
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int lp = j * 256u + tid;
+    if (lp < count) {
+      unsigned long long k = keys_in[base + lp];
+      unsigned int d = (unsigned int)((k >> shift) & 255u);
+      if (!is_last) s_keys[lp] = k;
+      s_packed[lp] = (d << 12) | lp;
     }
   }
   __syncthreads();
-  if (valid) {
-    unsigned int dst = s_warp_cnt[warp][d] + lane_rank;
-    unsigned int orig_i = is_first ? i : idx_in[i];
-    if (is_last) {
-      final_out[dst] = (long long)orig_i;
-    } else {
-      keys_out[dst] = k;
-      idx_out[dst] = orig_i;
+
+  #pragma unroll
+  for (int sub = 0; sub < 2; ++sub) {
+    unsigned int nib_shift = (sub == 0) ? 12u : 16u;
+    unsigned int p[8];
+    unsigned short cnt[16];
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) cnt[b] = 0u;
+    #pragma unroll
+    for (unsigned int r = 0u; r < 8u; ++r) {
+      unsigned int idx = tid * 8u + r;
+      if (idx < count) {
+        unsigned int pv = s_packed[idx];
+        p[r] = pv;
+        cnt[(pv >> nib_shift) & 15u]++;
+      } else {
+        p[r] = 0xFFFFFFFFu;
+      }
+    }
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) u_aux.tbase[b][tid] = cnt[b];
+    __syncthreads();
+
+    unsigned int sum16 = 0u;
+    unsigned int col0 = lane16 * 16u;
+    #pragma unroll
+    for (unsigned int k = 0u; k < 16u; ++k) sum16 += (unsigned int)u_aux.tbase[row][col0 + k];
+    unsigned int x16 = sum16;
+    #pragma unroll
+    for (int off = 1; off < 16; off <<= 1) {
+      unsigned int y16 = parakeet_radix_shfl_up(x16, off);
+      if (lane16 >= (unsigned int)off) x16 += y16;
+    }
+    unsigned int prefix16 = x16 - sum16;
+    if (lane16 == 15u) s_nib_tot[row] = x16;
+    __syncthreads();
+
+    if (tid < 32u) {
+      unsigned int v = (tid < 16u) ? s_nib_tot[tid] : 0u;
+      unsigned int xv = v;
+      #pragma unroll
+      for (int off = 1; off < 16; off <<= 1) {
+        unsigned int yv = parakeet_radix_shfl_up(xv, off);
+        if (tid >= (unsigned int)off) xv += yv;
+      }
+      if (tid < 16u) s_nib_off[tid] = xv - v;
+    }
+    __syncthreads();
+
+    unsigned short running = (unsigned short)(s_nib_off[row] + prefix16);
+    #pragma unroll
+    for (unsigned int k = 0u; k < 16u; ++k) {
+      unsigned short c = u_aux.tbase[row][col0 + k];
+      u_aux.tbase[row][col0 + k] = running;
+      running = (unsigned short)(running + c);
+    }
+    __syncthreads();
+
+    unsigned short base_off[16];
+    #pragma unroll
+    for (int b = 0; b < 16; ++b) base_off[b] = u_aux.tbase[b][tid];
+    #pragma unroll
+    for (unsigned int r = 0u; r < 8u; ++r) {
+      unsigned int pv = p[r];
+      if (pv != 0xFFFFFFFFu) {
+        unsigned int nib = (pv >> nib_shift) & 15u;
+        s_packed[base_off[nib]++] = pv;
+      }
+    }
+    __syncthreads();
+  }
+
+  s_global_off[tid] = hist_offsets[tid * nblocks + blockIdx.x];
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int rank = j * 256u + tid;
+    if (rank < count) {
+      unsigned int d = (s_packed[rank] >> 12) & 255u;
+      if (rank == 0u || (((s_packed[rank - 1u] >> 12) & 255u) != d)) {
+        s_digit_start[d] = rank;
+      }
+      if (!is_first) {
+        u_aux.idx[rank] = idx_in[base + rank];
+      }
+    }
+  }
+  __syncthreads();
+
+  #pragma unroll
+  for (unsigned int j = 0u; j < 8u; ++j) {
+    unsigned int rank = j * 256u + tid;
+    if (rank < count) {
+      unsigned int pv = s_packed[rank];
+      unsigned int d = (pv >> 12) & 255u;
+      unsigned int lp = pv & 2047u;
+      unsigned int dst = s_global_off[d] + (rank - s_digit_start[d]);
+      unsigned int orig_i = is_first ? (base + lp) : u_aux.idx[lp];
+      if (is_last) {
+        final_out[dst] = (long long)orig_i;
+      } else {
+        keys_out[dst] = s_keys[lp];
+        idx_out[dst] = orig_i;
+      }
     }
   }
 }
@@ -295,10 +417,10 @@ extern "C" __global__ void parakeet_cu_radix_scatter4(
 _RADIX_ARGSORT_FN_NAMES = (
   "parakeet_cu_radix_init",
   "parakeet_cu_radix_iota",
-  "parakeet_cu_radix_hist4",
+  "parakeet_cu_radix_hist8",
   "parakeet_cu_scan_blk",
   "parakeet_cu_scan_add",
-  "parakeet_cu_radix_scatter4",
+  "parakeet_cu_radix_scatter8",
 )
 
 
@@ -2565,8 +2687,8 @@ class CudaDevice(DeviceBase):
       out_eff[:8].fill(0)
       self.launches += 1
       return 0
-    nblocks = (n + 255) // 256
-    hist_len = 16 * nblocks
+    nblocks = (n + 2047) // 2048
+    hist_len = 256 * nblocks
     g1 = (hist_len + 1023) // 1024
     g2 = (g1 + 1023) // 1024 if g1 > 1 else 0
     if g2 > 1024:
@@ -2579,7 +2701,7 @@ class CudaDevice(DeviceBase):
       (in_dev, np.int64(data_off), np.int64(data_stride), np.int32(dtype), np.uint32(n), d_ka, d_diff),
     )
     diff_mask = int(d_diff.get()[0])
-    active = [p for p in range(item * 2) if (diff_mask >> (p * 4)) & 0xF]
+    active = [b for b in range(item) if (diff_mask >> (b * 8)) & 0xFF]
     if not active:
       fns["parakeet_cu_radix_iota"]((nblocks,), (256,), (out_eff, np.uint32(n)))
       self.launches += 1
@@ -2593,23 +2715,23 @@ class CudaDevice(DeviceBase):
     ksrc, kdst = d_ka, d_kb
     isrc, idst = d_ib, d_ia
     null_ptr = np.uint64(0)
-    for ap, nib in enumerate(active):
-      shift = np.uint32(nib * 4)
+    for ap, byte_idx in enumerate(active):
+      shift = np.uint32(byte_idx * 8)
       is_first = np.int32(1 if ap == 0 else 0)
       is_last = np.int32(1 if ap == len(active) - 1 else 0)
-      fns["parakeet_cu_radix_hist4"]((nblocks,), (256,), (ksrc, np.uint32(n), shift, np.uint32(nblocks), d_hist))
+      fns["parakeet_cu_radix_hist8"]((nblocks,), (256,), (ksrc, np.uint32(n), shift, np.uint32(nblocks), d_hist))
       if g1 <= 1:
-        fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_hist, np.uint32(hist_len), null_ptr))
+        fns["parakeet_cu_scan_blk"]((1,), (256,), (d_hist, np.uint32(hist_len), null_ptr))
       else:
-        fns["parakeet_cu_scan_blk"]((g1,), (1024,), (d_hist, np.uint32(hist_len), d_s1))
+        fns["parakeet_cu_scan_blk"]((g1,), (256,), (d_hist, np.uint32(hist_len), d_s1))
         if g2 <= 1:
-          fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_s1, np.uint32(g1), null_ptr))
+          fns["parakeet_cu_scan_blk"]((1,), (256,), (d_s1, np.uint32(g1), null_ptr))
         else:
-          fns["parakeet_cu_scan_blk"]((g2,), (1024,), (d_s1, np.uint32(g1), d_s2))
-          fns["parakeet_cu_scan_blk"]((1,), (1024,), (d_s2, np.uint32(g2), null_ptr))
-          fns["parakeet_cu_scan_add"]((g2,), (1024,), (d_s1, np.uint32(g1), d_s2))
-        fns["parakeet_cu_scan_add"]((g1,), (1024,), (d_hist, np.uint32(hist_len), d_s1))
-      fns["parakeet_cu_radix_scatter4"](
+          fns["parakeet_cu_scan_blk"]((g2,), (256,), (d_s1, np.uint32(g1), d_s2))
+          fns["parakeet_cu_scan_blk"]((1,), (256,), (d_s2, np.uint32(g2), null_ptr))
+          fns["parakeet_cu_scan_add"]((g2,), (256,), (d_s1, np.uint32(g1), d_s2))
+        fns["parakeet_cu_scan_add"]((g1,), (256,), (d_hist, np.uint32(hist_len), d_s1))
+      fns["parakeet_cu_radix_scatter8"](
         (nblocks,),
         (256,),
         (ksrc, kdst, isrc, idst, out_eff, d_hist, np.uint32(n), shift, np.uint32(nblocks), is_first, is_last),
