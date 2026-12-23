@@ -70,7 +70,7 @@ table reports the independent full-suite run.
 
 ## Profiling a nanoGPT step on CUDA
 
-Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v1.55.5/benchmarks/nanogpt_profile.py#L100)
+Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v1.55.6/benchmarks/nanogpt_profile.py#L100)
 from a checkout with CUDA builds of JAX, PyTorch and CuPy. PyTorch records
 a separate step with CUPTI, which requires GPU profiling access.
 
@@ -90,26 +90,26 @@ combined device time.
 
 ## CPU microbenchmarks
 
-The v1.55.5 CPU run uses float64 inputs. Native backends report the best of
+The v1.55.6 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.55.5/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.55.6/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) | Numba (ms) | PyTorch (ms) | JAX (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| tanh_rescale | 17.09 | 48.61 | 1.80 | 3.51 | 52.02 | 2.21 |
-| euclidean_norm | 10.81 | 4.63 | 0.60 | 0.54 | 5.05 | 0.43 |
-| arc_distance | 250.50 | 306.30 | 10.23 | 9.56 | 326.02 | 11.18 |
-| rosenbrock_derivative | 46.40 | 4.32 | 0.59 | 3.44 | 23.15 | 0.77 |
-| harris | 86.61 | 4.64 | 0.58 | 6.15 | 13.69 | 3.88 |
-| diffuse (20 steps) | 101.97 | 31.64 | 8.72 | 163.55 | 4.41 | 15.57 |
-| allpairs_distances | 348.70 | 13.40 | 0.74 | 2.08 | 49.19 | 0.50 |
-| convolution_3x3 | 71.44 | 21.22 | 1.22 | 2.30 | 30.73 | 9.66 |
-| julia set | 707.04 | 64.78 | 2.46 | 4.83 | 78.38 | 67.69 |
-| matmult 300x300 | 0.14 | 0.15 | 0.14 | 0.11 | 5.99 | 1.24 |
-| sum_loop | — | 2.05 | 0.37 | 5.06 | 0.02 | 0.13 |
-| growcut 64x64 | — | 3.13 | 0.24 | 0.05 | — | — |
+| tanh_rescale | 16.59 | 48.76 | 3.38 | 2.06 | 47.98 | 2.35 |
+| euclidean_norm | 11.94 | 4.62 | 0.66 | 0.52 | 5.09 | 0.45 |
+| arc_distance | 243.98 | 305.73 | 10.22 | 9.49 | 334.95 | 11.12 |
+| rosenbrock_derivative | 49.56 | 4.33 | 0.60 | 4.61 | 19.46 | 0.78 |
+| harris | 87.81 | 4.44 | 0.52 | 14.86 | 72.94 | 3.93 |
+| diffuse (20 steps) | 97.60 | 30.06 | 8.35 | 164.34 | 4.19 | 16.40 |
+| allpairs_distances | 335.22 | 13.56 | 0.74 | 1.99 | 100.53 | 0.51 |
+| convolution_3x3 | 71.59 | 21.25 | 1.00 | 2.22 | 33.84 | 9.31 |
+| julia set | 655.84 | 64.80 | 2.43 | 4.83 | 77.04 | 67.37 |
+| matmult 300x300 | 0.13 | 0.15 | 0.19 | 0.12 | 0.04 | 0.85 |
+| sum_loop | — | 2.21 | 0.37 | 5.08 | 0.03 | 0.16 |
+| growcut 64x64 | — | 3.13 | 0.25 | 0.06 | — | — |
 
 <!-- end CPU microbenchmarks -->
 
@@ -120,17 +120,17 @@ separate 32-core CPU worker alongside Numba on CPU and device-agnostic
 PyTorch and JAX on both backends. The GPU, multicore, and comparator columns
 report the best of two warmed calls. NumPy and single-core C use one timed
 call. A100 timings include transfers for host-array arguments.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.55.5/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v1.55.6/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | Numba 32c (ms) | PyTorch 32c (ms) | JAX 32c (ms) | A100 (ms) | PyTorch A100 (ms) | JAX A100 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Black-Scholes · 20,000,000 options | 363.28 | 1,074.02 | 34.18 | 38.86 | 412.10 | 135.76 | 67.46 | 114.42 | 97.39 |
-| Julia set · 4096 x 4096 | — | 1,112.12 | 37.83 | 84.44 | 13,397.40 | 1,577.27 | 27.66 | 447.94 | 165.40 |
-| n-body forces · 16,384 bodies | — | 279.62 | 11.21 | 28.89 | 2,145.15 | 5,935.12 | 5.02 | 32.53 | 7.70 |
-| k-means assignment · 2,000,000 x 256 x 16 | 1,718.53 | 2,362.98 | 71.39 | 168.22 | 499.44 | 298.34 | 65.63 | 39.05 | 41.73 |
-| heat equation · 2048², 200 steps | 3,953.44 | 495.94 | 80.44 | 14.00 | 181.52 | 491.08 | 33.52 | 63.65 | 48.49 |
+| Black-Scholes · 20,000,000 options | 366.43 | 1,069.11 | 41.44 | 38.34 | 384.90 | 131.09 | 67.30 | 116.54 | 97.40 |
+| Julia set · 4096 x 4096 | — | 1,110.20 | 37.67 | 83.46 | 12,690.70 | 1,509.12 | 27.88 | 448.19 | 165.57 |
+| n-body forces · 16,384 bodies | — | 283.99 | 10.38 | 28.84 | 2,091.02 | 5,887.37 | 5.02 | 31.77 | 7.48 |
+| k-means assignment · 2,000,000 x 256 x 16 | 1,673.86 | 2,300.68 | 70.93 | 168.27 | 487.00 | 300.35 | 59.83 | 39.16 | 41.39 |
+| heat equation · 2048², 200 steps | 3,899.38 | 493.12 | 79.28 | 14.16 | 172.36 | 483.57 | 33.60 | 64.01 | 48.22 |
 
 <!-- end GPU showcase -->
 
@@ -148,9 +148,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 317.43 | 15.89 |
-| Tiled | 95.32 | 4.05 |
-| NumPy BLAS | — | 1.54 |
+| Untiled | 335.91 | 15.53 |
+| Tiled | 96.39 | 3.98 |
+| NumPy BLAS | — | 1.52 |
 
 <!-- end CPU tiling -->
 
