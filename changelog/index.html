@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.6</title>
+        <title>Changelog - Parakeet v1.55.7</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.6" class="md-header__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.7" class="md-header__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.6
+            Parakeet v1.55.7
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.6" class="md-nav__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.7" class="md-nav__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.6
+    Parakeet v1.55.7
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1557" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.7
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1556" class="md-nav__link">
@@ -3920,6 +3931,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1557" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.7
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1556" class="md-nav__link">
@@ -6210,6 +6232,13 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1557">1.55.7<a class="headerlink" href="#1557" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Added general GPU shared-memory-privatized <code>BlockScatterPlan</code> lowering (<code>parakeet/syntax/ir.py</code>, <code>parakeet/transforms/lowering.py</code>, <code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/backends/ptx.py</code>, <code>docs/ir-reference.md</code>) for single- and multi-target associative and commutative CUDA scatters—supporting both built-in atomic operations and arbitrary user-defined scalar <code>Fold</code> combiners whose algebraic monoid identity is proven by <code>analyze_combiner_ir</code> (<code>CoupledGroupLaw.identity</code>), with Direct PTX emission (<code>atom.shared.add.{f32,u64}</code>, portable <code>atom.shared.cas.b64</code> for <code>float64</code> on <code>sm_80</code>, and <code>atom.shared.cas</code> for custom user <code>Fold</code> combiners), non-identity-only global flushing, deadlock-free <code>ir.Check</code>, and a single-kernel runtime fallback to grid-stride global atomics when <code>dest_size</code> exceeds the SMEM budget or <code>total &lt; 4 * dest_size</code> (<a href="https://github.com/iskandr/parakeet/issues/651">#651</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+<li>Added a single-tile (<code>nr &lt;= bn</code>) direct-output fast path in <code>monoid_tile.py</code> (<code>_match_pairwise_fold</code>) that writes pairwise row-fold outputs directly from registers, allocates a 1-element sentinel instead of <code>O(N * ref_tiles)</code> <code>tile_summary</code> buffers, and skips the <code>merge</code> kernel launch without duplicating tiled kernel compilation (<a href="https://github.com/iskandr/parakeet/issues/651">#651</a>).</li>
+<li>Rewrote <code>parakeet.pandas.EWM.mean()</code>, <code>EWM.var()</code>, and <code>EWM.std()</code> (for both dense arrays and <code>MaskedArray</code>) into branch-free affine recurrences with a closed-form unbiased variance denominator, and generalized <code>tile_scan.py</code> to lift constant non-negative-start affine <code>ForRange</code> loops directly into single-pass GPU <code>ChainedScanPlan</code> kernels (with live-return <code>fn.results</code> liveness checking and CUDA-only gating so Metal preserves its 3-stage parallel chunkwise scan) and multi-core CPU chunkwise scans (<a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
+<li>Matched A100 wins (<code>v1.55.6 → v1.55.7</code>, commit <code>5454350f</code>): <code>pandas.timeseries_500k</code> <code>14.713 → 0.843 ms</code> (<code>-94.3%</code>, <code>17.5×</code>, <code>11.6×</code> faster than cuDF; <code>14</code> / <code>4</code> payback calls), <code>pandas.ewm_expanding_500k</code> <code>46.016 → 3.032 ms</code> (<code>-93.4%</code>, <code>15.2×</code>, <code>6.0×</code> faster than cuDF; <code>0</code> / <code>0</code> payback calls), <code>array.split</code> <code>5.555–7.077 → 0.758–0.796 ms</code> (<code>-86.1%</code> to <code>-89.3%</code>, <code>7×</code> faster than <code>torch.compile</code>, <code>9×</code> faster than JAX; <code>1–11</code> / <code>1–2</code> payback calls), <code>scientific.kmeans_200k</code> NumPy <code>22.599 → 2.935 ms</code> (<code>-87.0%</code>, <code>7.7×</code>, <code>3</code> / <code>1</code> payback) and comprehension <code>17.700 → 2.917 ms</code> (<code>-83.5%</code>, <code>6.1×</code>, beating JAX and PyTorch eager), <code>pandas.groupby_500k</code> <code>4.894 → 0.659 ms</code> (<code>-86.5%</code>, <code>16.6×</code> faster than cuDF; dynamic keys <code>7.964 → 2.598 ms</code>, <code>-67.4%</code>), <code>pandas.cut_groupby_500k</code> <code>3.894 → 0.596 ms</code> (<code>-84.7%</code>, <code>19.6×</code> faster than cuDF), and <code>pandas.multikey_groupby_500k</code> <code>9.102 → 3.748 ms</code> (<code>-58.8%</code>, <code>2.0×</code> faster than cuDF); identical gains under <code>PARAKEET_BLAS=0</code>, with A100 suite compile <code>+1.19%</code> default / <code>+1.05%</code> <code>BLAS=0</code>. Matched 32-core CPU wins: <code>pandas.timeseries_500k</code> <code>15.485 → 4.098 ms</code> (<code>-73.5%</code>, <code>3.8×</code>, <code>24×</code> faster than Polars; <code>2</code> / <code>3</code> payback) and <code>pandas.ewm_expanding_500k</code> <code>37.972 → 12.752 ms</code> (<code>-66.4%</code>, <code>3.0×</code>, <code>5.7×</code> faster than Polars; <code>4</code> / <code>4</code> payback), with CPU suite compile <code>+3.01%</code> default / <code>+3.62%</code> <code>BLAS=0</code> (note: unrelated shard-0/1 CPU workloads saw <code>+30–50%</code> cross-VM platform variance shared identically by JAX and PyTorch on <code>n2-standard-64</code>).</li>
+</ul>
 <h2 id="1556">1.55.6<a class="headerlink" href="#1556" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added general coalesced multi-block CUDA <code>BlockReducePlan</code> lowering (<code>parakeet/transforms/lowering.py</code>, <code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/backends/ptx.py</code>) for 1-D and N-D scalar/multi-fold <code>IndexReduce</code> workloads, replacing the ~244-thread uncoalesced fallback with 256-thread coalesced grid-stride (or order-preserving contiguous slice for non-commutative associative monoids) warp-shuffle + SMEM reductions, Direct PTX emission for checked-free commutative/witnessed reductions, identity-seeded branchless accumulation when proven safe by <code>analyze_fold_monoid</code>, small-buffer host-read sinking for CUDA Graph capture, and deadlock-free <code>ir.Check</code> handling (<a href="https://github.com/iskandr/parakeet/issues/659">#659</a>).</li>

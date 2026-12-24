@@ -27,7 +27,7 @@
     
     
       
-        <title>IR reference - Parakeet v1.55.6</title>
+        <title>IR reference - Parakeet v1.55.7</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.6" class="md-header__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.7" class="md-header__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.6
+            Parakeet v1.55.7
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.6" class="md-nav__button md-logo" aria-label="Parakeet v1.55.6" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.7" class="md-nav__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.6
+    Parakeet v1.55.7
   </label>
   
     <div class="md-nav__source">
@@ -2560,6 +2560,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#parakeet.syntax.ir.BlockScatterPlan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BlockScatterPlan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.syntax.ir.WarpRowReducePlan" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4001,6 +4012,17 @@
     <span class="md-ellipsis">
       
         BlockFilterPlan
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.syntax.ir.BlockScatterPlan" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        BlockScatterPlan
       
     </span>
   </a>
@@ -5693,7 +5715,7 @@ Parakeet:</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L434" title="View source on GitHub: parakeet/syntax/ir.py#L434" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexMap" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L435" title="View source on GitHub: parakeet/syntax/ir.py#L435" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexMap" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -5885,7 +5907,7 @@ vectorize, or dispatch across CPU threads and GPU grids.</p>
     </div>
 
 </div><p>For independent slice accumulations, <code>split_slice_rows</code> records the
-number of original ranges. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/transforms/tiling.py#L3122">tiling pass</a>
+number of original ranges. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.7/parakeet/transforms/tiling.py#L3122">tiling pass</a>
 can divide each range into smaller subranges. The field survives lowering
 to <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> so CUDA can assign one warp per
 subrange. A zero leaves scheduling unchanged.</p>
@@ -5903,7 +5925,7 @@ subrange. A zero leaves scheduling unchanged.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L532" title="View source on GitHub: parakeet/syntax/ir.py#L532" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexReduce" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L533" title="View source on GitHub: parakeet/syntax/ir.py#L533" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexReduce" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6126,7 +6148,7 @@ reductions.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L497" title="View source on GitHub: parakeet/syntax/ir.py#L497" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Fold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L498" title="View source on GitHub: parakeet/syntax/ir.py#L498" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Fold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6315,7 +6337,7 @@ parallel and vectorize.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L471" title="View source on GitHub: parakeet/syntax/ir.py#L471" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Carry" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L472" title="View source on GitHub: parakeet/syntax/ir.py#L472" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Carry" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6449,7 +6471,7 @@ FlashAttention.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L648" title="View source on GitHub: parakeet/syntax/ir.py#L648" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L649" title="View source on GitHub: parakeet/syntax/ir.py#L649" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6650,7 +6672,7 @@ order, so the combiner need not commute. See the
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L688" title="View source on GitHub: parakeet/syntax/ir.py#L688" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexWavefront" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L689" title="View source on GitHub: parakeet/syntax/ir.py#L689" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexWavefront" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -6932,7 +6954,7 @@ programming, <code>par.wavefront</code>, and multi-dimensional causal stencils.<
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L570" title="View source on GitHub: parakeet/syntax/ir.py#L570" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexFilter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L571" title="View source on GitHub: parakeet/syntax/ir.py#L571" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexFilter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7130,7 +7152,7 @@ warp-ballot compaction over 2048-element tiles.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L604" title="View source on GitHub: parakeet/syntax/ir.py#L604" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexExpand" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L605" title="View source on GitHub: parakeet/syntax/ir.py#L605" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexExpand" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7375,7 +7397,7 @@ in <code>values</code> to length <code>total</code> and runs <code>emit_body</co
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1023" title="View source on GitHub: parakeet/syntax/ir.py#L1023" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1052" title="View source on GitHub: parakeet/syntax/ir.py#L1052" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7576,7 +7598,12 @@ updates execute deterministically in index order.</p>
 
     </div>
 
-</div>
+</div><p>On CUDA targets, associative and commutative scatters (both built-in atomic
+operations and user-defined scalar <code>Fold</code> combiners) lower to
+<a href="#parakeet.syntax.ir.BlockScatterPlan"><code>BlockScatterPlan</code></a>, which privatizes
+small histograms in shared memory and falls back to grid-stride global atomics
+within the same kernel when <code>dest_size</code> exceeds the shared-memory budget.</p>
+
 
 <div class="doc doc-object doc-class">
 
@@ -7590,7 +7617,7 @@ updates execute deterministically in index order.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1000" title="View source on GitHub: parakeet/syntax/ir.py#L1000" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1029" title="View source on GitHub: parakeet/syntax/ir.py#L1029" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ScatterUpdate" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7649,7 +7676,7 @@ permitted.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L969" title="View source on GitHub: parakeet/syntax/ir.py#L969" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexTile" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L998" title="View source on GitHub: parakeet/syntax/ir.py#L998" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexTile" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7711,7 +7738,7 @@ jamming, and GPU shared-memory tiling are all compositions of one operator.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L411" title="View source on GitHub: parakeet/syntax/ir.py#L411" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.OpSchedule" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L412" title="View source on GitHub: parakeet/syntax/ir.py#L412" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.OpSchedule" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7760,7 +7787,7 @@ associative fold/scan/scatter ops).</p>
             <code>parakeet.syntax.ir.AxisBinding</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L397" title="View source on GitHub: parakeet/syntax/ir.py#L397" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.AxisBinding" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L398" title="View source on GitHub: parakeet/syntax/ir.py#L398" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.AxisBinding" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7813,7 +7840,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1122" title="View source on GitHub: parakeet/syntax/ir.py#L1122" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1151" title="View source on GitHub: parakeet/syntax/ir.py#L1151" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7863,7 +7890,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1098" title="View source on GitHub: parakeet/syntax/ir.py#L1098" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1127" title="View source on GitHub: parakeet/syntax/ir.py#L1127" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7913,7 +7940,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1111" title="View source on GitHub: parakeet/syntax/ir.py#L1111" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1140" title="View source on GitHub: parakeet/syntax/ir.py#L1140" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8271,7 +8298,7 @@ they were handed to a longer-lived owner first.</p>
 
 </div><p>When an <a href="#parakeet.syntax.ir.Assign"><code>Assign</code></a> moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/transforms/simplify.py#L140">liveness analysis</a>
+elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.7/parakeet/transforms/simplify.py#L140">liveness analysis</a>
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.</p>
 
@@ -8548,7 +8575,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1067" title="View source on GitHub: parakeet/syntax/ir.py#L1067" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1096" title="View source on GitHub: parakeet/syntax/ir.py#L1096" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8650,7 +8677,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1083" title="View source on GitHub: parakeet/syntax/ir.py#L1083" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1112" title="View source on GitHub: parakeet/syntax/ir.py#L1112" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8858,7 +8885,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1076" title="View source on GitHub: parakeet/syntax/ir.py#L1076" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1105" title="View source on GitHub: parakeet/syntax/ir.py#L1105" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9088,7 +9115,7 @@ the last buffer at scope exit.</p>
     </div>
 
 </div><p>When integer minima and maxima are nested, each operand appears once in
-the <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/backends/cfamily.py#L242">generated code</a>.
+the <a href="https://github.com/iskandr/parakeet/blob/v1.55.7/parakeet/backends/cfamily.py#L242">generated code</a>.
 For example, the inner maximum in <code>min(max(i, 0), n)</code> is passed as one
 argument to the outer minimum. Source size grows linearly with the number
 of bounds in a chain.</p>
@@ -9244,7 +9271,7 @@ slice contributes both dimensions to the cost of the enclosing
 <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a>. This helps the scheduler decide how
 many workers to use even when the output is small.</p>
 <p>A flat <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> with expensive arithmetic
-can carry a constant work estimate. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/backends/runtime_c.py#L999">CPU scheduler</a>
+can carry a constant work estimate. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.7/parakeet/backends/runtime_c.py#L999">CPU scheduler</a>
 uses it to reduce the number of elements required per worker without
 exceeding the thread limit. Independent flat loops can share a parallel
 region when their weights agree.</p>
@@ -9317,7 +9344,7 @@ region when their weights agree.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L898" title="View source on GitHub: parakeet/syntax/ir.py#L898" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.SharedTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L927" title="View source on GitHub: parakeet/syntax/ir.py#L927" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.SharedTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9364,7 +9391,7 @@ different output arrays. For example, a training step can compute the
 query, key and value projection gradients together. CUDA can divide a
 long reduction among more blocks when all partial sums choose the same
 destination. On the standard float32 path, partial output tiles retain
-the original stores to limit compilation time. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.6/parakeet/backends/tiled_gpu.py#L268">store analysis</a>
+the original stores to limit compilation time. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.7/parakeet/backends/tiled_gpu.py#L268">store analysis</a>
 checks conditions and indices, including intermediate variables. If an
 index depends on a partial sum, the original schedule is preserved.</p>
 
@@ -9381,7 +9408,7 @@ index depends on a partial sum, the original schedule is preserved.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L926" title="View source on GitHub: parakeet/syntax/ir.py#L926" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.MonoidalTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L955" title="View source on GitHub: parakeet/syntax/ir.py#L955" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.MonoidalTilePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9445,7 +9472,7 @@ index depends on a partial sum, the original schedule is preserved.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L745" title="View source on GitHub: parakeet/syntax/ir.py#L745" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileStage" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L746" title="View source on GitHub: parakeet/syntax/ir.py#L746" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileStage" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9500,7 +9527,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L763" title="View source on GitHub: parakeet/syntax/ir.py#L763" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileRowFold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L764" title="View source on GitHub: parakeet/syntax/ir.py#L764" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.TileRowFold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9550,7 +9577,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L774" title="View source on GitHub: parakeet/syntax/ir.py#L774" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ColumnReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L775" title="View source on GitHub: parakeet/syntax/ir.py#L775" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ColumnReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9600,7 +9627,7 @@ memory on GPUs).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L786" title="View source on GitHub: parakeet/syntax/ir.py#L786" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockResidentPlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L787" title="View source on GitHub: parakeet/syntax/ir.py#L787" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockResidentPlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9654,7 +9681,7 @@ wavefronts), and keeps serial control flow coherent with <code>__syncthreads()</
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L805" title="View source on GitHub: parakeet/syntax/ir.py#L805" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ChainedScanPlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L806" title="View source on GitHub: parakeet/syntax/ir.py#L806" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ChainedScanPlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9706,7 +9733,7 @@ multi-field combiner (commutative or non-commutative, seeded or unseeded).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L825" title="View source on GitHub: parakeet/syntax/ir.py#L825" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L826" title="View source on GitHub: parakeet/syntax/ir.py#L826" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9759,7 +9786,7 @@ and deadlock-free <code>ir.Check</code> statements.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L848" title="View source on GitHub: parakeet/syntax/ir.py#L848" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockFilterPlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L849" title="View source on GitHub: parakeet/syntax/ir.py#L849" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockFilterPlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9804,6 +9831,63 @@ sequential output index order with coalesced global reads and writes.</p>
 
 
 
+<h3 id="parakeet.syntax.ir.BlockScatterPlan" class="doc doc-heading">
+            <code>parakeet.syntax.ir.BlockScatterPlan</code>
+
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
+  </span>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L869" title="View source on GitHub: parakeet/syntax/ir.py#L869" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.BlockScatterPlan" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+
+
+        <p>Coalesced multi-block GPU scatter plan with shared-memory privatization.</p>
+<p>Handles arbitrary single- or multi-target associative+commutative scatters
+(including built-in atomic ops and arbitrary user-defined scalar <code>Fold</code>
+combiners inferred via <code>analyze_fold_monoid</code>). When <code>dest_size</code> fits
+within <code>smem_bytes</code> (and <code>total &gt;= dest_size * 4</code>), each CTA accumulates
+into a block-private shared-memory histogram and flushes non-identity bins to
+global memory; otherwise the same kernel falls back directly to grid-stride
+global atomics with zero duplicate kernel compilation.</p>
+
+
+
+
+
+
+
+
+
+
+
+<div class="doc doc-children">
+
+
+
+
+
+
+
+
+
+
+
+
+  </div>
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-class">
+
+
+
 <h3 id="parakeet.syntax.ir.WarpRowReducePlan" class="doc doc-heading">
             <code>parakeet.syntax.ir.WarpRowReducePlan</code>
 
@@ -9812,7 +9896,7 @@ sequential output index order with coalesced global reads and writes.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L878" title="View source on GitHub: parakeet/syntax/ir.py#L878" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L907" title="View source on GitHub: parakeet/syntax/ir.py#L907" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowReducePlan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -9865,7 +9949,7 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L868" title="View source on GitHub: parakeet/syntax/ir.py#L868" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowStage" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L897" title="View source on GitHub: parakeet/syntax/ir.py#L897" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.WarpRowStage" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
