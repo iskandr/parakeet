@@ -1394,6 +1394,55 @@ class HostEmitter(CFamilyEmitter):
         for u in list(defined):
           if u not in saved_def:
             defined.pop(u, None)
+    block_scatter_key = None
+    if s.block_scatter is not None:
+      bsc = s.block_scatter
+      saved_def = set(defined)
+      try:
+        for v in bsc.index:
+          defined[v.uid] = v
+        for v_uid, v in defined_vars(bsc.body, into_parloops=True).items():
+          defined[v_uid] = v
+        for u in bsc.updates:
+          if u.fold is not None:
+            for fv in (u.fold.a, u.fold.b, u.fold.result):
+              defined[fv.uid] = fv
+            for v_uid, v in defined_vars(u.fold.combine, into_parloops=True).items():
+              defined[v_uid] = v
+        block_scatter_key = (
+          tuple(expr_key(d) for d in bsc.shape),
+          expr_key(bsc.total),
+          expr_key(bsc.nblocks),
+          expr_key(bsc.dest_size),
+          bsc.smem_bytes,
+          bsc.max_bins,
+          bsc.threads,
+          block_key(bsc.body),
+          None if bsc.where is None else expr_key(bsc.where),
+          expr_key(bsc.target),
+          tuple(
+            (
+              var_key(u.buf),
+              u.op,
+              expr_key(u.value),
+              expr_key(ident),
+              None
+              if u.fold is None
+              else (
+                u.fold.op,
+                expr_key(u.fold.value),
+                None if u.fold.init is None else expr_key(u.fold.init),
+                block_key(u.fold.combine),
+                expr_key(u.fold.combined),
+              ),
+            )
+            for u, ident in zip(bsc.updates, bsc.identities, strict=True)
+          ),
+        )
+      finally:
+        for u in list(defined):
+          if u not in saved_def:
+            defined.pop(u, None)
     free_types = tuple(v.type for v in free)
     return (
       s.kind,
@@ -1408,6 +1457,7 @@ class HostEmitter(CFamilyEmitter):
       chained_key,
       block_reduce_key,
       block_filter_key,
+      block_scatter_key,
     ), free
 
   def _analyze_parloop_scratch_hoist(
@@ -1800,6 +1850,7 @@ class HostEmitter(CFamilyEmitter):
         or s.chained_scan is not None
         or s.block_reduce is not None
         or s.block_filter is not None
+        or s.block_scatter is not None
       )
       min_fn = "parakeet_device_min_coop" if coop_gpu else "parakeet_device_min"
       out.append(

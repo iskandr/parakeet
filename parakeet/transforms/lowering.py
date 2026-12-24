@@ -133,6 +133,7 @@ class Loops:
     chained_scan=None,
     block_reduce=None,
     block_filter=None,
+    block_scatter=None,
     single_thread_blas: bool = False,
     split_slice_rows: int = 0,
   ):
@@ -167,6 +168,7 @@ class Loops:
         chained_scan=chained_scan,
         block_reduce=block_reduce,
         block_filter=block_filter,
+        block_scatter=block_scatter,
         single_thread_blas=single_thread_blas,
         split_slice_rows=split_slice_rows,
       )
@@ -4954,12 +4956,147 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       est = lp.tmp(w_sc, "work") if u_sc else None
     else:
       est = None
+
+    block_scatter_plan: ir.BlockScatterPlan | None = None
+    _bs_disallowed = (Alloc, ParLoop, ir.CallSub, ir.While, *ir.OPERATORS)
+    dest_uids = {u.buf.uid for u in s.updates}
+
+    def _bs_resolve_ident(u: ir.ScatterUpdate, pid: Expr | None) -> Expr | None:
+      if u.op == "fold":
+        if u.fold is None or u.fold.carries:
+          return None
+        from .tiling import analyze_fold_monoid
+
+        info = analyze_fold_monoid(u.fold)
+        if not (info.associative and info.commutative):
+          return None
+        elt = u.buf.type.elt
+        if info.has_safe_identity and info.primitive_op is not None:
+          return identity(info.primitive_op, elt)
+        if info.laws and len(info.laws) == 1 and info.laws[0].identity is not None and len(info.laws[0].identity) == 1:
+          id_val = info.laws[0].identity[0]
+          if isinstance(id_val, (bool, int, float)):
+            return Const(id_val, elt)
+        return None
+      return pid
+
+    def _bs_has_self_read() -> bool:
+      exprs: list[Expr] = [s.target, *(u.value for u in s.updates)]
+      if s.where is not None:
+        exprs.append(s.where)
+      for st in ir.walk_stmts(s.body):
+        exprs.extend(ir.stmt_exprs(st))
+      for u in s.updates:
+        if u.fold is not None:
+          for st in ir.walk_stmts(u.fold.combine):
+            exprs.extend(ir.stmt_exprs(st))
+      return any(isinstance(e, Load) and e.buf.uid in dest_uids for root in exprs for e in ir.walk_expr(root))
+
+    def _bs_stmts_ok() -> bool:
+      if s.scope.owned:
+        return False
+      blks = [s.body, *(u.fold.combine for u in s.updates if u.fold is not None)]
+      for blk in blks:
+        for st in ir.walk_stmts(blk):
+          if isinstance(st, _bs_disallowed):
+            return False
+          if isinstance(st, Assign) and isinstance(st.var.type, BufType):
+            return False
+      return True
+
+    bs_resolved_ids = [_bs_resolve_ident(u, pid) for u, pid in zip(s.updates, priv_ids, strict=True)]
+    if all(rid is not None for rid in bs_resolved_ids) and _bs_stmts_ok() and not _bs_has_self_read():
+      bs_smem_bytes = 0
+      bs_max_bins = 0
+      if isinstance(s.dest_size, Const):
+        dval = int(s.dest_size.value)
+        if dval > 0:
+          needed = sum(((dval * u.buf.type.elt.itemsize + 7) // 8) * 8 for u in s.updates)
+          if needed <= 16384:
+            bs_smem_bytes = needed
+            bs_max_bins = dval
+      else:
+        slot_bytes = sum(u.buf.type.elt.itemsize for u in s.updates)
+        if slot_bytes > 0:
+          mb = (12288 - 8 * len(s.updates)) // slot_bytes
+          if mb >= 1:
+            bs_smem_bytes = 12288
+            bs_max_bins = mb
+      if bs_max_bins >= 1 and bs_smem_bytes > 0:
+        bs_dsize = lp.tmp(s.dest_size, "bs_dsize")
+        bs_use_smem = lp.tmp(
+          ops.prim(
+            "and",
+            (
+              ops.prim(
+                "and",
+                (cmp("gt", bs_dsize, ZERO), cmp("le", bs_dsize, Const(bs_max_bins, I))),
+                Bool,
+              ),
+              cmp("ge", total, imul(bs_dsize, Const(4, I))),
+            ),
+            Bool,
+          ),
+          "bs_use_smem",
+        )
+        bs_step = lp.tmp(imax(Const(1024, I), imul(bs_dsize, Const(2, I))), "bs_step")
+        bs_sblk = lp.tmp(imin(Const(256, I), imax(ONE, idiv(iadd(total, isub(bs_step, ONE)), bs_step))), "bs_sblk")
+        bs_gblk = lp.tmp(
+          imin(Const(4096, I), imax(ONE, idiv(iadd(total, Const(255, I)), Const(256, I)))),
+          "bs_gblk",
+        )
+        bs_nblocks = lp.tmp(
+          ops.prim(
+            "select",
+            (cmp("gt", total, ZERO), ops.prim("select", (bs_use_smem, bs_sblk, bs_gblk), I), ZERO),
+            I,
+          ),
+          "bs_nblk",
+        )
+        bcl = Cloner()
+        bs_indices = tuple(bcl.var(v) for v in s.index)
+        bs_body = bcl.block(s.body)
+        bs_where = None if s.where is None else bcl.expr(s.where)
+        bs_target = bcl.expr(s.target)
+        bs_updates = tuple(
+          ir.ScatterUpdate(
+            buf=u.buf,
+            value=bcl.expr(u.value),
+            op=u.op,
+            fold=None if u.fold is None else bcl.fold(u.fold),
+            associative=u.associative,
+            commutative=u.commutative,
+          )
+          for u in s.updates
+        )
+        bs_idents = tuple(
+          bcl.expr(cast(rid, u.buf.type.elt))
+          for u, rid in zip(s.updates, bs_resolved_ids, strict=True)
+          if rid is not None
+        )
+        block_scatter_plan = ir.BlockScatterPlan(
+          shape=shape,
+          total=total,
+          nblocks=bs_nblocks,
+          index=bs_indices,
+          body=bs_body,
+          where=bs_where,
+          target=bs_target,
+          dest_size=bs_dsize,
+          updates=bs_updates,
+          identities=bs_idents,
+          smem_bytes=bs_smem_bytes,
+          max_bins=bs_max_bins,
+          threads=256,
+        )
+
     lp.parallel(
       total,
       lambda sub, ch, a, b: sub.chunk(shape, indices, a, b, body, cl.scope(s.scope), simd=False),
       loc=s.loc,
       work=est,
       heavy=heavy,
+      block_scatter=block_scatter_plan,
     )
     return
 
@@ -7187,6 +7324,7 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
           and nxt.chained_scan is None
           and nxt.block_reduce is None
           and nxt.block_filter is None
+          and nxt.block_scatter is None
         ):
           hdr_uses = sum(
             1

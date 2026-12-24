@@ -107,6 +107,17 @@ def _is_unit_for_range(s: Stmt) -> bool:
   )
 
 
+def _is_nonneg_const_unit_for_range(s: Stmt) -> bool:
+  """Return ``True`` for ``for t in range(start, T, 1)`` with constant ``start >= 0``."""
+  return (
+    isinstance(s, ForRange)
+    and isinstance(s.start, Const)
+    and int(s.start.value) >= 0
+    and isinstance(s.step, Const)
+    and int(s.step.value) == 1
+  )
+
+
 def _strip_cast(e: Expr) -> Expr:
   while isinstance(e, Cast):
     e = e.arg
@@ -569,8 +580,8 @@ def _extract_linear_form(expr: Expr, state_uids: set[int], elt: ScalarType) -> t
   return None
 
 
-def _hoist_upper_checks(checks: list[Check], t_var: Var, t_stop: Expr) -> list[Stmt] | None:
-  """Hoist ``check(t < bound)`` out of ``for t in range(0, T, 1)`` as ``if T > 0: check(T - 1 < bound)``.
+def _hoist_upper_checks(checks: list[Check], t_var: Var, t_stop: Expr, t_start: Expr = ZERO) -> list[Stmt] | None:
+  """Hoist ``check(t < bound)`` out of ``for t in range(start, T, 1)`` as ``if T > start: check(T - 1 < bound)``.
 
   Returns ``None`` if any check cannot safely be hoisted, or a list of hoisted statements
   (empty when ``checks`` is empty).
@@ -595,7 +606,7 @@ def _hoist_upper_checks(checks: list[Check], t_var: Var, t_stop: Expr) -> list[S
       hoisted.append(chk)
     else:
       return None
-  return [If(cmp("gt", t_stop, ZERO), hoisted, [])]
+  return [If(cmp("gt", t_stop, t_start), hoisted, [])]
 
 
 def _inline_combiner_step(
@@ -1844,7 +1855,7 @@ def _match_semiring_affine_for_range(
   loop: ForRange, outer_vars: dict[int, Var], buffers: BufferInfo, facts: IndexFacts
 ) -> _SemiringAffineMatch | None:
   """Match a single-state semiring affine ``ForRange`` (standard affine or tropical max-plus/min-plus)."""
-  if not _is_unit_for_range(loop):
+  if not _is_nonneg_const_unit_for_range(loop):
     return None
   body = [s for s in loop.body if not isinstance(s, (ir.Comment, ReleaseScope))]
   if not body or any(not isinstance(s, (Assign, Store, Check)) for s in body):
@@ -1879,7 +1890,7 @@ def _match_semiring_affine_for_range(
   loop_defs = {*val_map, state_var.uid}
   if any(_expr_uses_uids(e, loop_defs) for chk in checks for e in ir.stmt_exprs(chk)):
     return None
-  if _hoist_upper_checks(checks, loop.var, loop.stop) is None:
+  if _hoist_upper_checks(checks, loop.var, loop.stop, loop.start) is None:
     return None
 
   non_check_body = [s for s in body if not isinstance(s, Check)]
@@ -1897,6 +1908,130 @@ def _match_semiring_affine_for_range(
   )
 
 
+def _try_gpu_chained_affine_for_range(
+  loop: ForRange,
+  m: _SemiringAffineMatch,
+) -> list[Stmt] | None:
+  """Lift a 1-D semiring-affine ``ForRange`` (with dead post-loop scalar state) into a
+  single-pass 2-field associative ``IndexScan`` so CUDA lowering uses ``ChainedScanPlan``."""
+  if not m.has_stores:
+    return None
+  acc_elt = _acc_type(m.elt)
+  mul_id = _semiring_mul_identity(m.mul_op, acc_elt)
+  if mul_id is None:
+    return None
+  hoisted_checks = _hoist_upper_checks(m.checks, loop.var, loop.stop, loop.start)
+  if hoisted_checks is None:
+    return None
+
+  # Collect pure local assigns and identify SSA vars holding the post-update state value.
+  # In SSA form, `s_next = a * s + b; out[t] = f(s_next); s_tmp = s_next; s = s_tmp` places
+  # the store after `s_next` is computed and before the carried copy-back `s = s_tmp`.
+  val_map: dict[int, Expr] = {}
+  update_stmt: Assign | None = None
+  stores: list[Store] = []
+  for st in m.non_check_body:
+    if isinstance(st, Assign):
+      if st.var.uid == m.state_var.uid:
+        update_stmt = st
+      else:
+        if not is_pure_expr(st.value):
+          return None
+        val_map[st.var.uid] = st.value
+    elif isinstance(st, Store):
+      stores.append(st)
+  if update_stmt is None or not stores:
+    return None
+
+  resolved_next = _resolve_local(update_stmt.value, val_map)
+  post_state_uids: set[int] = set()
+  for uid, val in val_map.items():
+    if ir.same(_resolve_local(val, val_map), resolved_next):
+      post_state_uids.add(uid)
+
+  def _resolve_with_post_state(e: Expr, state_repl: Expr, seen_post: bool) -> Expr:
+    """Inline local assigns while replacing post-update state vars with ``state_repl``."""
+    if isinstance(e, Var):
+      if e.uid in post_state_uids or (seen_post and e.uid == m.state_var.uid):
+        return cast(state_repl, e.type) if e.type != state_repl.type else state_repl
+      if e.uid in val_map:
+        return _resolve_with_post_state(val_map[e.uid], state_repl, seen_post)
+      return e
+    if isinstance(e, Prim):
+      return Prim(e.op, tuple(_resolve_with_post_state(a, state_repl, seen_post) for a in e.args), e.type)
+    if isinstance(e, Cast):
+      return Cast(_resolve_with_post_state(e.arg, state_repl, seen_post), e.type)
+    if isinstance(e, Load):
+      return Load(e.buf, _resolve_with_post_state(e.index, state_repl, seen_post))
+    if isinstance(e, ir.RtCall):
+      return ir.RtCall(
+        e.name, tuple(_resolve_with_post_state(a, state_repl, seen_post) for a in e.args), e.type, e.pure
+      )
+    return e
+
+  start_i = int(loop.start.value) if isinstance(loop.start, Const) else 0
+  t_var = Var("cs_t", I)
+  t_orig: Expr = t_var if start_i == 0 else iadd(loop.start, t_var)
+  len_e: Expr = loop.stop if start_i == 0 else isub(loop.stop, loop.start)
+
+  cl_ab = Cloner({loop.var.uid: t_orig})
+  a_val = cast(cl_ab.expr(m.a_expr), acc_elt)
+  b_val = cast(cl_ab.expr(m.b_expr), acc_elt)
+
+  la, ra = Var("cs_la", acc_elt), Var("cs_ra", acc_elt)
+  lb, rb = Var("cs_lb", acc_elt), Var("cs_rb", acc_elt)
+  resa, resb = Var("cs_resa", acc_elt), Var("cs_resb", acc_elt)
+  fold = Fold(
+    result=resa,
+    value=a_val,
+    a=la,
+    b=ra,
+    combine=[],
+    combined=ops.prim(m.mul_op, (ra, la), acc_elt),
+    init=mul_id,
+    op="structured",
+    carries=[
+      Carry(
+        result=resb,
+        value=b_val,
+        a=lb,
+        b=rb,
+        combined=ops.prim(m.add_op, (ops.prim(m.mul_op, (ra, lb), acc_elt), rb), acc_elt),
+        init=cast(m.state_var, acc_elt),
+      )
+    ],
+  )
+
+  # Build emit stores; reject any store that depends on the pre-update state value.
+  state_repl = cast(resb, m.state_var.type)
+  seen_upd = False
+  new_emit: list[Stmt] = []
+  for st in m.non_check_body:
+    if st is update_stmt:
+      seen_upd = True
+      continue
+    if isinstance(st, Store):
+      res_idx = _resolve_with_post_state(st.index, state_repl, seen_upd)
+      res_val = _resolve_with_post_state(st.value, state_repl, seen_upd)
+      if _expr_uses_uids(res_idx, {m.state_var.uid}) or _expr_uses_uids(res_val, {m.state_var.uid}):
+        return None
+      new_emit.append(
+        Store(st.buf, subst_expr(res_idx, {loop.var.uid: t_orig}), subst_expr(res_val, {loop.var.uid: t_orig}))
+      )
+
+  lifted = IndexScan(
+    n=len_e,
+    index=t_var,
+    body=[],
+    fold=fold,
+    emit=new_emit,
+    scope=Scope("loop"),
+    parallel=True,
+    loc=None,
+  )
+  return [If(cmp("gt", loop.stop, loop.start), [*hoisted_checks, lifted], [])]
+
+
 def _rewrite_semiring_affine_loop(
   loop: ForRange,
   m: _SemiringAffineMatch,
@@ -1909,14 +2044,17 @@ def _rewrite_semiring_affine_loop(
   elt = m.elt
   acc_elt = _acc_type(elt)
   add_op, mul_op = m.add_op, m.mul_op
+  t_start = loop.start
+  start_zero = isinstance(t_start, Const) and int(t_start.value) == 0
   t_stop = loop.stop
+  t_len = t_stop if start_zero else isub(t_stop, t_start)
   t_var = loop.var
   chunk_c = Const(AFFINE_CHUNK, I)
 
-  hoisted_checks = _hoist_upper_checks(m.checks, t_var, t_stop)
+  hoisted_checks = _hoist_upper_checks(m.checks, t_var, t_stop, t_start)
   assert hoisted_checks is not None
   nc = Var("ts_nc", I)
-  nc_assign = Assign(nc, idiv(iadd(t_stop, Const(AFFINE_CHUNK - 1, I)), chunk_c))
+  nc_assign = Assign(nc, idiv(iadd(t_len, Const(AFFINE_CHUNK - 1, I)), chunk_c))
 
   chunk_shape = (*batch_shape, nc)
   chunk_count = iprod(chunk_shape)
@@ -1951,7 +2089,7 @@ def _rewrite_semiring_affine_loop(
   s1_pos = row_major_index((*s1_b, s1_c), chunk_shape)
   s1_scope = Scope("loop")
   s1_body: list[Stmt] = [
-    Assign(s1_start, imul(s1_c, chunk_c)),
+    Assign(s1_start, imul(s1_c, chunk_c) if start_zero else iadd(t_start, imul(s1_c, chunk_c))),
     Assign(s1_stop, imin(iadd(s1_start, chunk_c), t_stop)),
     Assign(s1_aa, cast(cl1_0.expr(m.a_expr), acc_elt)),
     Assign(s1_bb, cast(cl1_0.expr(m.b_expr), acc_elt)),
@@ -2036,7 +2174,7 @@ def _rewrite_semiring_affine_loop(
         shape=chunk_shape,
         index=(*s3_b, s3_c),
         body=[
-          Assign(s3_start, imul(s3_c, chunk_c)),
+          Assign(s3_start, imul(s3_c, chunk_c) if start_zero else iadd(t_start, imul(s3_c, chunk_c))),
           Assign(s3_stop, imin(iadd(s3_start, chunk_c), t_stop)),
           Assign(s3_st, cast(Load(ch_in, s3_pos), m.state_var.type)),
           ForRange(s3_t, s3_start, s3_stop, ONE, s3_loop_body, Scope("loop")),
@@ -2063,7 +2201,7 @@ def _rewrite_semiring_affine_loop(
   ]
 
   if not batch_shape:
-    return [If(cmp("gt", t_stop, chunk_c), tiled_branch, [loop])]
+    return [If(cmp("gt", t_len, chunk_c), tiled_branch, [loop])]
   return tiled_branch
 
 
@@ -4632,12 +4770,25 @@ def _tile_scan_block(
   buffers: BufferInfo,
   *,
   is_gpu: bool,
+  is_cuda: bool = False,
   changed_flag: list[bool] | None = None,
+  live_after: frozenset[int] = frozenset(),
 ) -> list[Stmt]:
   """Walk ``stmts``, lifting associative, semiring-affine, k-state, vector-gated, matrix-state & SSD scans."""
+  # Precompute suffix-used variable UIDs so GPU affine scans know when final scalar state is dead.
+  suffix_used: list[frozenset[int]] = [live_after] * (len(stmts) + 1)
+  acc_u: set[int] = set(live_after)
+  for idx in range(len(stmts) - 1, -1, -1):
+    suffix_used[idx + 1] = frozenset(acc_u)
+    for sub in ir.walk_stmts([stmts[idx]]):
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var):
+            acc_u.add(x.uid)
   out: list[Stmt] = []
   local_outer = dict(outer_vars)
-  for s in stmts:
+  for idx, s in enumerate(stmts):
+    after_uids = suffix_used[idx + 1]
     facts.record_stmt(s)
     if isinstance(s, Assign):
       local_outer[s.var.uid] = s.var
@@ -4647,9 +4798,27 @@ def _tile_scan_block(
       out.append(s)
     elif isinstance(s, If):
       sub_ch = [False]
-      new_then = _tile_scan_block(s.then, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch)
+      new_then = _tile_scan_block(
+        s.then,
+        facts.fork(),
+        local_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=after_uids,
+      )
       new_else = _tile_scan_block(
-        s.orelse, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch
+        s.orelse,
+        facts.fork(),
+        local_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=after_uids,
       )
       if sub_ch[0]:
         if changed_flag is not None:
@@ -4686,6 +4855,11 @@ def _tile_scan_block(
       if sa_m is not None:
         if changed_flag is not None:
           changed_flag[0] = True
+        if is_cuda and sa_m.state_var.uid not in after_uids:
+          gpu_lifted = _try_gpu_chained_affine_for_range(s, sa_m)
+          if gpu_lifted is not None:
+            out.extend(gpu_lifted)
+            continue
         out.extend(_rewrite_semiring_affine_loop(s, sa_m, owner))
         continue
       # 3. Coupled k-state linear/affine recurrence (complex SSM, 2nd-order IIR, Kalman)
@@ -4720,7 +4894,24 @@ def _tile_scan_block(
       inner_outer = dict(local_outer)
       inner_outer[s.var.uid] = s.var
       sub_ch = [False]
-      new_body = _tile_scan_block(s.body, facts.fork(), inner_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch)
+      loop_live = after_uids | {
+        v.uid
+        for st2 in ir.walk_stmts(s.body)
+        for e2 in ir.stmt_exprs(st2)
+        for v in ir.walk_expr(e2)
+        if isinstance(v, Var)
+      }
+      new_body = _tile_scan_block(
+        s.body,
+        facts.fork(),
+        inner_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=loop_live,
+      )
       if sub_ch[0]:
         if changed_flag is not None:
           changed_flag[0] = True
@@ -4752,18 +4943,47 @@ def _param_vars(fn: ir.Function) -> dict[int, Var]:
   return out
 
 
+def _result_var_uids(fn: ir.Function) -> frozenset[int]:
+  """Collect every variable UID referenced by ``fn.results``."""
+  uids: set[int] = set()
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      uids.add(r.buf.uid)
+      for e in (r.offset, *r.shape, *(r.strides or ())):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var):
+            uids.add(x.uid)
+    else:
+      for x in ir.walk_expr(r):
+        if isinstance(x, Var):
+          uids.add(x.uid)
+  return frozenset(uids)
+
+
 def tile_scans(fn: ir.Function, options, ctx=None) -> None:
   """Law 4 pass: generalized chunkwise parallel scan & Mamba-2 SSD / GLA state-space duality."""
   if not options.tiling:
     return
-  is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
+  target = getattr(options, "target", None)
+  is_gpu = bool(getattr(target, "is_gpu", False))
+  is_cuda = getattr(target, "kind", None) == "cuda"
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   outer_vars = _param_vars(fn)
   for v in fn.scope.owned:
     outer_vars[v.uid] = v
   buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   changed_flag = [False]
-  fn.body = _tile_scan_block(fn.body, facts, outer_vars, fn.scope, buffers, is_gpu=is_gpu, changed_flag=changed_flag)
+  fn.body = _tile_scan_block(
+    fn.body,
+    facts,
+    outer_vars,
+    fn.scope,
+    buffers,
+    is_gpu=is_gpu,
+    is_cuda=is_cuda,
+    changed_flag=changed_flag,
+    live_after=_result_var_uids(fn),
+  )
   if changed_flag[0] and ctx is not None:
     ctx.notify_block_changed()
 

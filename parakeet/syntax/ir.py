@@ -381,6 +381,7 @@ class ParLoop(Stmt):
   chained_scan: ChainedScanPlan | None = None  # optional GPU single-pass decoupled look-back scan plan
   block_reduce: BlockReducePlan | None = None  # optional GPU coalesced grid-stride block-reduction plan
   block_filter: BlockFilterPlan | None = None  # optional GPU coalesced multi-block warp-ballot compaction plan
+  block_scatter: BlockScatterPlan | None = None  # optional GPU SMEM-privatized coalesced block-scatter plan
   single_thread_blas: bool = False  # switch OpenBLAS/MKL to 1 thread around CPU ParLoop to avoid nested contention
   split_slice_rows: int = 0  # independent slices with a common subrange grid
 
@@ -862,6 +863,34 @@ class BlockFilterPlan:
   starts: Var
   out: Var | None = None
   tile_items: int = 2048
+  threads: int = 256
+
+
+@dataclass(eq=False)
+class BlockScatterPlan:
+  """Coalesced multi-block GPU scatter plan with shared-memory privatization.
+
+  Handles arbitrary single- or multi-target associative+commutative scatters
+  (including built-in atomic ops and arbitrary user-defined scalar ``Fold``
+  combiners inferred via ``analyze_fold_monoid``). When ``dest_size`` fits
+  within ``smem_bytes`` (and ``total >= dest_size * 4``), each CTA accumulates
+  into a block-private shared-memory histogram and flushes non-identity bins to
+  global memory; otherwise the same kernel falls back directly to grid-stride
+  global atomics with zero duplicate kernel compilation.
+  """
+
+  shape: tuple[Expr, ...]
+  total: Expr
+  nblocks: Expr
+  index: tuple[Var, ...]
+  body: list[Stmt]
+  where: Expr | None
+  target: Expr
+  dest_size: Expr
+  updates: tuple[ScatterUpdate, ...]
+  identities: tuple[Expr, ...]
+  smem_bytes: int
+  max_bins: int
   threads: int = 256
 
 

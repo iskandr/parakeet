@@ -554,6 +554,7 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
         or s.chained_scan is not None
         or s.block_reduce is not None
         or s.block_filter is not None
+        or s.block_scatter is not None
       ):
         # Plans attached to ParLoop may reference buffers outside stmt_exprs; keep them untouched.
         for sub in ir.walk_stmts(s.body):

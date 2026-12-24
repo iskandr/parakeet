@@ -1386,8 +1386,9 @@ class Rolling:
 class EWM:
   """Exponentially weighted moving view over a :class:`Series` (``adjust=False``).
 
-  Emits a canonical first-order affine recurrence ``s = (1 - alpha) * s + alpha * x[t]``
-  that triggers Parakeet's chunkwise parallel affine prefix scan across CPU cores.
+  Emits canonical first-order affine recurrences ``s = a_t * s + b_t`` that
+  lower to chunkwise parallel affine prefix scans across CPU cores and
+  single-pass decoupled look-back ``ChainedScan`` kernels on CUDA GPUs.
   """
 
   __parakeet_record__ = True
@@ -1402,100 +1403,113 @@ class EWM:
       valid = vals.valid
       n = len(x)
       out = np.empty(n, dtype=np.result_type(x, np.float32))
-      out_valid = np.empty(n, dtype=np.bool_)
-      a = self.alpha
+      if n == 0:
+        return Series(MaskedArray(out, np.empty(0, dtype=np.bool_)), self.series.name, self.series.index)
+      a = float(self.alpha)
       decay = 1.0 - a
-      s = np.nan
-      has_init = False
+      cnt = np.cumsum(valid.astype(np.int64))
+      s = 0.0
       for t in range(n):
-        if valid[t]:
-          if has_init:
-            s = decay * s + a * x[t]
-          else:
-            s = x[t] * 1.0
-            has_init = True
-        out[t] = s
-        out_valid[t] = has_init
+        v_t = valid[t]
+        c_t = cnt[t]
+        raw_x = x[t] * 1.0
+        is_first = c_t == 1
+        a_v = 0.0 if is_first else decay
+        a_t = a_v if v_t else 1.0
+        b_v = raw_x if is_first else a * raw_x
+        b_t = b_v if v_t else 0.0
+        s = a_t * s + b_t
+        out[t] = s if c_t > 0 else np.nan
+      out_valid = cnt > 0
       return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
     x = vals
     n = len(x)
     out = np.empty(n, dtype=np.result_type(x, np.float32))
     if n == 0:
       return Series(out, self.series.name, self.series.index)
-    a = self.alpha
+    a = float(self.alpha)
     decay = 1.0 - a
-    s = x[0] * 1.0
-    out[0] = s
-    for t in range(1, n):
-      s = decay * s + a * x[t]
+    s = 0.0
+    for t in range(n):
+      xt = x[t] * 1.0
+      b_t = xt if t == 0 else a * xt
+      s = decay * s + b_t
       out[t] = s
     return Series(out, self.series.name, self.series.index)
 
   def var(self, bias: bool = False):
-    """Exponentially weighted moving variance (``adjust=False``; compiled sequential scan)."""
+    """Exponentially weighted moving variance (``adjust=False``; data-parallel affine scan)."""
     vals = self.series.values
     x = vals.data if isinstance(vals, MaskedArray) else vals
     valid = vals.valid if isinstance(vals, MaskedArray) else None
     n = len(x)
     out = np.empty(n, dtype=np.float64)
     if n == 0:
-      return Series(MaskedArray(out, valid) if valid is not None else out, self.series.name, self.series.index)
+      return Series(
+        MaskedArray(out, np.empty(0, dtype=np.bool_)) if valid is not None else out,
+        self.series.name,
+        self.series.index,
+      )
     a = float(self.alpha)
     decay = 1.0 - a
+    da = decay * a
+    d2 = decay * decay
+    has_unbiased = a > 0.0 and decay > 0.0
+    denom_scale = (2.0 * decay / (2.0 - a)) if has_unbiased else 0.0
+    log_d2 = np.log(d2) if has_unbiased else 0.0
     if valid is None:
-      mean = x[0] * 1.0
-      v = 0.0
-      sum_w2 = 1.0
-      out[0] = 0.0 if bias else np.nan
-      for t in range(1, n):
+      mean = np.empty(n, dtype=np.float64)
+      m_s = 0.0
+      for t in range(n):
         xt = x[t] * 1.0
-        diff = xt - mean
-        mean = mean + a * diff
-        v = decay * (v + a * diff * diff)
-        sum_w2 = decay * decay * sum_w2 + a * a
+        b_m = xt if t == 0 else a * xt
+        m_s = decay * m_s + b_m
+        mean[t] = m_s
+      diff_sq = _pimap(lambda t: 0.0 if t == 0 else (x[t] * 1.0 - mean[t - 1]) * (x[t] * 1.0 - mean[t - 1]), n)
+      v = 0.0
+      for t in range(n):
+        v = decay * v + da * diff_sq[t]
         if bias:
           out[t] = v
         else:
-          denom = 1.0 - sum_w2
+          denom = denom_scale * (1.0 - np.exp(float(t) * log_d2)) if (t > 0 and has_unbiased) else 0.0
           out[t] = v / denom if denom > 0.0 else np.nan
       return Series(out, self.series.name, self.series.index)
-    out_valid = np.empty(n, dtype=np.bool_)
-    mean = 0.0
-    v = 0.0
-    sum_w2 = 1.0
-    count = 0
-    cur_var = np.nan
-    has_var = False
+    cnt = np.cumsum(valid.astype(np.int64))
+    mean = np.empty(n, dtype=np.float64)
+    m_s = 0.0
     for t in range(n):
-      if valid[t]:
-        xt = x[t] * 1.0
-        if count == 0:
-          mean = xt
-          v = 0.0
-          sum_w2 = 1.0
-          count = 1
-          if bias:
-            cur_var = 0.0
-            has_var = True
-        else:
-          diff = xt - mean
-          mean = mean + a * diff
-          v = decay * (v + a * diff * diff)
-          sum_w2 = decay * decay * sum_w2 + a * a
-          count += 1
-          if bias:
-            cur_var = v
-            has_var = True
-          else:
-            denom = 1.0 - sum_w2
-            if denom > 0.0:
-              cur_var = v / denom
-              has_var = True
-            else:
-              cur_var = np.nan
-              has_var = False
-      out[t] = cur_var
-      out_valid[t] = has_var
+      v_t = valid[t]
+      c_t = cnt[t]
+      raw_x = x[t] * 1.0
+      is_first = c_t == 1
+      a_m0 = 0.0 if is_first else decay
+      a_m = a_m0 if v_t else 1.0
+      b_m0 = raw_x if is_first else a * raw_x
+      b_m = b_m0 if v_t else 0.0
+      m_s = a_m * m_s + b_m
+      mean[t] = m_s
+    diff_sq = _pimap(
+      lambda t: ((x[t] * 1.0 - mean[t - 1]) * (x[t] * 1.0 - mean[t - 1])) if (valid[t] and cnt[t] >= 2) else 0.0,
+      n,
+    )
+    v = 0.0
+    for t in range(n):
+      v_t = valid[t]
+      c_t = cnt[t]
+      is_step = v_t & (c_t >= 2)
+      is_first = v_t & (c_t == 1)
+      a_v0 = 0.0 if is_first else 1.0
+      a_v = decay if is_step else a_v0
+      b_v = da * diff_sq[t] if is_step else 0.0
+      v = a_v * v + b_v
+      if bias:
+        out[t] = v if c_t >= 1 else np.nan
+      else:
+        c_pos = (c_t >= 2) & has_unbiased
+        denom = denom_scale * (1.0 - np.exp(float(c_t - 1) * log_d2)) if c_pos else 0.0
+        out[t] = v / denom if denom > 0.0 else np.nan
+    out_valid = (cnt >= 1) if bias else ((cnt >= 2) & has_unbiased)
     return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
 
   def std(self, bias: bool = False):

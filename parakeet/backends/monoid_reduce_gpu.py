@@ -2657,6 +2657,205 @@ def generate_block_filter_cuda_kernel(
   )
 
 
+# ---------------------------------------------------------------------------
+# Coalesced multi-block SMEM-privatized GPU scatter (IndexScatter)
+# ---------------------------------------------------------------------------
+
+
+def generate_block_scatter_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+) -> KernelPlan | None:
+  """Generate a coalesced multi-block CUDA scatter kernel with SMEM privatization.
+
+  Supports arbitrary single- or multi-target associative+commutative scatters
+  (including built-in atomic ops and arbitrary user-defined scalar ``Fold``
+  combiners via ``atomicCAS``), ``where`` predicates, N-D iteration spaces,
+  and deadlock-free ``ir.Check`` handling.  When ``dest_size <= max_bins`` and
+  ``total >= dest_size * 4``, each CTA privatizes the histogram in shared memory
+  and flushes only non-identity bins to global memory; otherwise the same kernel
+  falls back directly to grid-stride global atomics with zero duplicate compilation.
+  """
+  plan = loop.block_scatter
+  if plan is None or not plan.updates:
+    return None
+  threads = plan.threads
+  smem_words = max(1, (plan.smem_bytes + 7) // 8)
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  body_stmts = [t for t in plan.body if not isinstance(t, ir.ReleaseScope)]
+  has_checks = any(isinstance(t, ir.Check) for t in ir.walk_stmts(body_stmts))
+
+  params = ["long long parakeet_total", "long long parakeet_csize"]
+  params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
+  params += ["int* parakeet_flag", "long long* parakeet_info"]
+  params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+
+  lines = [
+    prelude,
+    'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {",
+    "  const int parakeet_tid = (int)threadIdx.x;",
+    f"  const long long parakeet_n = (long long)({em.expr(plan.total)});",
+    f"  const long long parakeet_dsize = (long long)({em.expr(plan.dest_size)});",
+    "  if (parakeet_n <= 0) return;",
+    f"  const int parakeet_use_smem = (parakeet_dsize > 0 && parakeet_dsize <= {plan.max_bins}LL && parakeet_n >= parakeet_dsize * 4LL);",
+    f"  __shared__ unsigned long long parakeet_sh_raw[{smem_words}];",
+  ]
+  if has_checks:
+    lines.append("  __shared__ int parakeet_blk_fail;")
+    lines.append("  if (parakeet_tid == 0) parakeet_blk_fail = 0;")
+
+  sh_vars: list[ir.Var] = []
+  id_vars: list[ir.Var] = []
+  lines.append("  long long parakeet_sh_off = 0;")
+  for k, (u, ident) in enumerate(zip(plan.updates, plan.identities, strict=True)):
+    elt = u.buf.type.elt
+    ct = em.ctype(elt)
+    sh_v = ir.Var(f"parakeet_bsh_{k}", BufType(elt))
+    id_v = ir.Var(f"parakeet_bsid_{k}", elt)
+    sh_vars.append(sh_v)
+    id_vars.append(id_v)
+    lines.append(f"  {ct}* {em.data(sh_v)} = ({ct}*)((unsigned char*)parakeet_sh_raw + parakeet_sh_off);")
+    lines.append(f"  parakeet_sh_off = (parakeet_sh_off + parakeet_dsize * (long long)sizeof({ct}) + 7LL) & ~7LL;")
+    lines.append(f"  const {ct} {id_v.name} = ({ct})({em.expr(ident)});")
+
+  lines.append("  if (parakeet_use_smem) {")
+  lines.append(
+    f"    for (long long parakeet_si = parakeet_tid; parakeet_si < parakeet_dsize; parakeet_si += {threads}) {{"
+  )
+  for sh_v, id_v in zip(sh_vars, id_vars, strict=True):
+    lines.append(f"      {em.data(sh_v)}[parakeet_si] = {id_v.name};")
+  lines.append("    }")
+  lines.append("  }")
+  lines.append("  __syncthreads();")
+
+  declared: set[int] = {v.uid for v in (*scalars, *bufs, *plan.index)}
+  _emit_c_decl_locals_simple(em, body_stmts, declared, lines, "  ")
+  if has_checks:
+    lines.append("  int parakeet_bs_failed = 0;")
+  lines.append(f"  const long long parakeet_gstride = (long long)gridDim.x * (long long){threads};")
+  lines.append(
+    f"  for (long long parakeet_flat = (long long)blockIdx.x * (long long){threads} + (long long)parakeet_tid; "
+    f"parakeet_flat < parakeet_n; parakeet_flat += parakeet_gstride) {{"
+  )
+  if len(plan.index) == 1:
+    iv0 = plan.index[0]
+    lines.append(f"    const {em.ctype(iv0.type)} {iv0.name} = ({em.ctype(iv0.type)})parakeet_flat;")
+  else:
+    lines.append("    long long parakeet_rem = parakeet_flat;")
+    for ax in range(len(plan.index) - 1, 0, -1):
+      iv = plan.index[ax]
+      dim_c = em.expr(plan.shape[ax])
+      lines.append(f"    const long long parakeet_d_{ax} = (long long)({dim_c});")
+      lines.append(f"    const long long parakeet_q_{ax} = parakeet_cuda_floordiv(parakeet_rem, parakeet_d_{ax});")
+      lines.append(
+        f"    const {em.ctype(iv.type)} {iv.name} = ({em.ctype(iv.type)})(parakeet_rem - parakeet_q_{ax} * parakeet_d_{ax});"
+      )
+      lines.append(f"    parakeet_rem = parakeet_q_{ax};")
+    iv0 = plan.index[0]
+    lines.append(f"    const {em.ctype(iv0.type)} {iv0.name} = ({em.ctype(iv0.type)})parakeet_rem;")
+
+  prev_goto = em._check_goto
+  prev_flag = em._check_fail_flag
+  if has_checks:
+    em._check_goto = "parakeet_bs_fail"
+    em._check_fail_flag = "parakeet_bs_failed"
+    lines.append("    {")
+  try:
+    em.block(body_stmts, lines, 2)
+    pos_v = ir.Var("parakeet_bs_pos", Int64)
+    val_vars = [ir.Var(f"parakeet_bs_v_{k}", u.buf.type.elt) for k, u in enumerate(plan.updates)]
+    if plan.where is not None:
+      lines.append(f"    if ({em.expr(plan.where)}) {{")
+      pad = "      "
+    else:
+      pad = "    "
+    lines.append(f"{pad}const long long {pos_v.name} = (long long)({em.expr(plan.target)});")
+    for u, vv in zip(plan.updates, val_vars, strict=True):
+      ct = em.ctype(u.buf.type.elt)
+      lines.append(f"{pad}const {ct} {vv.name} = ({ct})({em.expr(u.value)});")
+    lines.append(f"{pad}if (parakeet_use_smem) {{")
+    for u, sh_v, vv in zip(plan.updates, sh_vars, val_vars, strict=True):
+      ct = em.ctype(u.buf.type.elt)
+      st_sh = ir.Store(sh_v, pos_v, vv, atomic=u.op, atomic_fold=u.fold)
+      if not emit_cuda_atomic_store(em, st_sh, ct, vv.name, lines, pad + "  "):
+        return None
+    lines.append(f"{pad}}} else {{")
+    for u, vv in zip(plan.updates, val_vars, strict=True):
+      ct = em.ctype(u.buf.type.elt)
+      st_gl = ir.Store(u.buf, pos_v, vv, atomic=u.op, atomic_fold=u.fold)
+      if not emit_cuda_atomic_store(em, st_gl, ct, vv.name, lines, pad + "  "):
+        return None
+    lines.append(f"{pad}}}")
+    if plan.where is not None:
+      lines.append("    }")
+  finally:
+    if has_checks:
+      em._check_goto = prev_goto
+      em._check_fail_flag = prev_flag
+  if has_checks:
+    lines.append("    }")
+    lines.append("parakeet_bs_fail:;")
+    lines.append("    if (parakeet_bs_failed) { atomicExch(&parakeet_blk_fail, 1); break; }")
+  lines.append("  }")
+
+  # Flush SMEM histograms to global destination buffers (non-identity bins only)
+  lines.append("  if (parakeet_use_smem) {")
+  lines.append("    __syncthreads();")
+  fpad = "    "
+  if has_checks:
+    lines.append("    if (!parakeet_blk_fail) {")
+    fpad = "      "
+  bi_v = ir.Var("parakeet_bi", Int64)
+  lines.append(
+    f"{fpad}for (long long {bi_v.name} = parakeet_tid; {bi_v.name} < parakeet_dsize; {bi_v.name} += {threads}) {{"
+  )
+  for k, (u, sh_v, id_v) in enumerate(zip(plan.updates, sh_vars, id_vars, strict=True)):
+    elt = u.buf.type.elt
+    ct = em.ctype(elt)
+    bv_v = ir.Var(f"parakeet_bv_{k}", elt)
+    lines.append(f"{fpad}  const {ct} {bv_v.name} = {em.data(sh_v)}[{bi_v.name}];")
+    if u.op == "fold" and elt.is_float:
+      bits_ty = "unsigned int" if elt.itemsize == 4 else "unsigned long long"
+      lines.append(f"{fpad}  union {{ {ct} v; {bits_ty} b; }} parakeet_fu_v_{k}, parakeet_fu_i_{k};")
+      lines.append(f"{fpad}  parakeet_fu_v_{k}.v = {bv_v.name}; parakeet_fu_i_{k}.v = {id_v.name};")
+      lines.append(f"{fpad}  if (parakeet_fu_v_{k}.b != parakeet_fu_i_{k}.b) {{")
+    else:
+      lines.append(f"{fpad}  if ({bv_v.name} != {id_v.name}) {{")
+    st_fl = ir.Store(u.buf, bi_v, bv_v, atomic=u.op, atomic_fold=u.fold)
+    if not emit_cuda_atomic_store(em, st_fl, ct, bv_v.name, lines, fpad + "    "):
+      return None
+    lines.append(f"{fpad}  }}")
+  lines.append(f"{fpad}}}")
+  if has_checks:
+    lines.append("    }")
+  lines.append("  }")
+  lines.append("}")
+
+  dim = ("c", int(plan.nblocks.value)) if isinstance(plan.nblocks, ir.Const) else ("v", plan.nblocks.name)
+  meta = {
+    "bm": 1,
+    "bn": 1,
+    "bk": 1,
+    "tm": 1,
+    "tn": 1,
+    "threads": threads,
+    "shape": [("c", 1), dim],
+  }
+  written = {u.buf.uid for u in plan.updates}
+  return KernelPlan(
+    loop=loop,
+    source="\n".join(lines),
+    scalars=scalars,
+    bufs=bufs,
+    errors=em.errors,
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": meta, "block_scatter": True},
+  )
+
+
 __all__ = [
   "CUDA_ATOMIC_CAS_TYPES",
   "CUDA_ATOMIC_INT_TYPES",
@@ -2666,6 +2865,7 @@ __all__ = [
   "emit_cuda_atomic_store",
   "generate_block_filter_cuda_kernel",
   "generate_block_reduce_cuda_kernel",
+  "generate_block_scatter_cuda_kernel",
   "generate_chained_scan_cuda_kernel",
   "generate_column_reduce_cuda_kernel_general",
   "generate_row_scatter_cuda_kernel",

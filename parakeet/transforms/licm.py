@@ -667,6 +667,7 @@ def _hoist_block(
         and s.chained_scan is None
         and s.block_reduce is None
         and s.block_filter is None
+        and s.block_scatter is None
       ):
         # On GPU, preserve outer grid-stride map ForRange shape so match_grid_stride_map still fires.
         keep_outer = is_gpu and s.kind == "map"

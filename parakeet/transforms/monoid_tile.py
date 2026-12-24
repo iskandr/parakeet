@@ -8810,7 +8810,10 @@ def _tile_pairwise_gpu(
   states: list[Var] = []
   state_counts: list[Expr] = []
   buf_for_type: dict = {}
-  count = lp.tmp(imul(nq, blocks), "summary_count")
+  direct_ok = (not seeded) and bool(outputs) and all(isinstance(st, (Assign, Store)) for st in outputs)
+  single_tile = cmp("le", nr, Const(bn, I))
+  raw_count = lp.tmp(imul(nq, blocks), "summary_count")
+  count = lp.tmp(ops.prim("select", (single_tile, ONE, raw_count), I), "summary_count") if direct_ok else raw_count
   for t, grp in dtype_groups.items():
     buf = Var("tile_summary", BufType(t))
     states.append(buf)
@@ -8851,9 +8854,20 @@ def _tile_pairwise_gpu(
     cy.init = None
   row_body.append(IndexReduce((width,), (j,), lift, [local], Scope("loop"), tile_scope))
   dest = iadd(imul(q, blocks), idiv(j0, bn))
+  summary_stores: list[Stmt] = []
   for (buf, gsize, slot), f in zip(field_slots, (local, *local.carries)):
     idx_e = dest if gsize == 1 else iadd(imul(dest, gsize), slot)
-    row_body.append(Store(buf, idx_e, f.result))
+    summary_stores.append(Store(buf, idx_e, f.result))
+  if direct_ok:
+    direct_map = dict(row_copy.m)
+    direct_map[fold.result.uid] = local.result
+    for cy, lcy in zip(fold.carries, local.carries, strict=True):
+      direct_map[cy.result.uid] = lcy.result
+    direct_copy = Cloner(direct_map, home=tile_scope)
+    direct_outputs = direct_copy.block(outputs)
+    row_body.append(If(single_tile, direct_outputs, summary_stores))
+  else:
+    row_body.extend(summary_stores)
   partial_rows = IndexMap((height,), (r,), row_body, Scope("loop"), parallel=False)
   plan.row_fold = ir.TileRowFold(scores, (q0, j0), width, partial_rows, cfg)
   tile = IndexTile(
@@ -8881,7 +8895,8 @@ def _tile_pairwise_gpu(
   merge_body.append(IndexReduce((blocks,), (tile_id,), [], [final], Scope("loop"), rows.scope))
   merge_body.extend(merge_copy.block(outputs))
   merge = IndexMap((nq,), (row,), merge_body, rows.scope, loc=rows.loc)
-  return [*prefix, tile, merge, *(ir.Release(buf) for buf in states)]
+  merge_stmt: Stmt = If(cmp("gt", nr, Const(bn, I)), [merge], []) if direct_ok else merge
+  return [*prefix, tile, merge_stmt, *(ir.Release(buf) for buf in states)]
 
 
 def _try_fuse_pairwise_producer(
