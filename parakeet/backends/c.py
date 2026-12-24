@@ -117,37 +117,64 @@ def _entry_has_cpu_loops(
   return False
 
 
-def _analyze_parloop_distinct_bufs(fn: ir.Function) -> dict[int, frozenset[tuple[int, int]]]:
-  """Forward dataflow analysis returning, for each ``ParLoop`` (by ``id``), the
-  unordered ``(min_uid, max_uid)`` pairs of buffer variables statically proven to
-  point to non-overlapping memory allocations at that program point.
+_EXT_BUF_SENTINEL = -1
 
-  Handles fresh ``Alloc``s (disjoint from all previously live buffers and external
-  parameters) as well as ping-pong buffer swaps across loops (e.g. ``tmp = a;
-  a = b; b = tmp`` preserves ``distinct(a, b)`` at loop fixed point).
+
+def _compute_fresh_bufs(fn: ir.Function) -> frozenset[int]:
+  """Return UIDs of ``Alloc``-defined buffers that never participate in a buffer-to-buffer
+  ``Assign`` or ``CallSub`` output (thus statically disjoint from every other buffer)."""
+  alloc_uids: set[int] = set()
+  aliased_bufs: set[int] = set()
+  for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
+    for t in ir.walk_stmts(blk):
+      if isinstance(t, ir.Alloc):
+        alloc_uids.add(t.var.uid)
+      elif isinstance(t, ir.Assign) and isinstance(t.var.type, BufType):
+        aliased_bufs.add(t.var.uid)
+        for ex in ir.walk_expr(t.value):
+          if isinstance(ex, ir.Var) and isinstance(ex.type, BufType):
+            aliased_bufs.add(ex.uid)
+      elif isinstance(t, ir.CallSub):
+        for o in t.outs:
+          if isinstance(o.type, BufType):
+            aliased_bufs.add(o.uid)
+  return frozenset(alloc_uids - aliased_bufs)
+
+
+def _analyze_parloop_distinct_bufs(
+  fn: ir.Function, fresh_bufs: frozenset[int]
+) -> tuple[dict[int, frozenset[tuple[int, int]]], frozenset[int]]:
+  """Fast O(N) forward dataflow analysis for non-fresh buffer variables only.
+
+  Fresh ``Alloc`` buffers (``fresh_bufs``) are already statically disjoint from every
+  other buffer in O(1) without quadratic pair tracking. Only the small set of buffers
+  that participate in ``Assign(BufType)`` (e.g. Jacobi ping-pong swaps) are tracked as
+  pairs, with all external parameter buffers collapsed to ``_EXT_BUF_SENTINEL = -1``.
   """
   result: dict[int, frozenset[tuple[int, int]]] = {}
+  all_tracked_aliased: set[int] = set()
 
   def _pair(a: int, b: int) -> tuple[int, int]:
     return (a, b) if a < b else (b, a)
 
   def _analyze_fn(params, body: list[ir.Stmt]) -> None:
-    all_bufs: set[int] = set()
-    for p in params:
-      if isinstance(p, ir.ArrayParam):
-        all_bufs.add(p.buf.uid)
-      elif isinstance(p, ir.Var) and isinstance(p.type, BufType):
-        all_bufs.add(p.uid)
+    aliased: set[int] = set()
     for st in ir.walk_stmts(body):
-      for v in ir.stmt_defs(st):
-        if isinstance(v.type, BufType):
-          all_bufs.add(v.uid)
-      for e in ir.stmt_exprs(st):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var) and isinstance(x.type, BufType):
-            all_bufs.add(x.uid)
-      if isinstance(st, ir.Store):
-        all_bufs.add(st.buf.uid)
+      if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+        aliased.add(st.var.uid)
+        if isinstance(st.value, ir.Var) and isinstance(st.value.type, BufType):
+          aliased.add(st.value.uid)
+      elif isinstance(st, ir.CallSub):
+        for o in st.outs:
+          if isinstance(o.type, BufType):
+            aliased.add(o.uid)
+    aliased -= fresh_bufs
+    # Fast path: functions with no buffer-to-buffer assignments need zero pair tracking,
+    # and functions with huge numbers of aliased buffers stay O(1) by relying on fresh_bufs.
+    if not aliased or len(aliased) > 48:
+      return
+    all_tracked_aliased.update(aliased)
+    tracked = aliased | {_EXT_BUF_SENTINEL}
 
     def _drop(d: set[tuple[int, int]], uid: int) -> set[tuple[int, int]]:
       return {p for p in d if uid not in p}
@@ -166,25 +193,35 @@ def _analyze_parloop_distinct_bufs(fn: ir.Function) -> dict[int, frozenset[tuple
           break
         if isinstance(st, ir.Alloc):
           uid = st.var.uid
-          cur = set(cur)
-          for other in all_bufs:
-            if other != uid:
-              cur.add(_pair(uid, other))
+          if uid in aliased:
+            cur = set(cur)
+            for other in tracked:
+              if other != uid:
+                cur.add(_pair(uid, other))
         elif isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
           uid = st.var.uid
-          if isinstance(st.value, ir.Var):
-            src = st.value.uid
-            if src != uid:
-              nxt = _drop(cur, uid)
-              for other in all_bufs:
-                if other != uid and other != src and _pair(src, other) in cur:
-                  nxt.add(_pair(uid, other))
-              cur = nxt
-          else:
-            cur = _drop(cur, uid)
+          if uid in aliased:
+            if isinstance(st.value, ir.Var):
+              raw_src = st.value.uid
+              if raw_src != uid:
+                nxt = _drop(cur, uid)
+                if raw_src in fresh_bufs:
+                  # Copying a fresh_buf cannot happen since RHS vars are in aliased,
+                  # but handle soundly just in case.
+                  for other in tracked:
+                    if other != uid:
+                      nxt.add(_pair(uid, other))
+                else:
+                  src = raw_src if raw_src in aliased else _EXT_BUF_SENTINEL
+                  for other in tracked:
+                    if other != uid and other != src and _pair(src, other) in cur:
+                      nxt.add(_pair(uid, other))
+                cur = nxt
+            else:
+              cur = _drop(cur, uid)
         elif isinstance(st, ir.CallSub):
           for o in st.outs:
-            if isinstance(o.type, BufType):
+            if isinstance(o.type, BufType) and o.uid in aliased:
               cur = _drop(cur, o.uid)
         elif isinstance(st, ir.Break):
           if breaks is not None:
@@ -239,7 +276,7 @@ def _analyze_parloop_distinct_bufs(fn: ir.Function) -> dict[int, frozenset[tuple
   _analyze_fn(fn.params, fn.body)
   for sub in fn.subfunctions:
     _analyze_fn(sub.params, sub.body)
-  return result
+  return result, frozenset(all_tracked_aliased)
 
 
 class HostEmitter(CFamilyEmitter):
@@ -247,23 +284,10 @@ class HostEmitter(CFamilyEmitter):
     super().__init__()
     self.fn = fn
     self.device = device
-    self._parloop_distinct = _analyze_parloop_distinct_bufs(fn)
+    self.fresh_bufs = _compute_fresh_bufs(fn)
     if device is not None:
-      alloc_uids = {
-        t.var.uid
-        for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
-        for t in ir.walk_stmts(blk)
-        if isinstance(t, ir.Alloc)
-      }
-      aliased_bufs: set[int] = set()
-      for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
-        for t in ir.walk_stmts(blk):
-          if isinstance(t, ir.Assign) and isinstance(t.var.type, BufType):
-            aliased_bufs.add(t.var.uid)
-            for ex in ir.walk_expr(t.value):
-              if isinstance(ex, ir.Var) and isinstance(ex.type, BufType):
-                aliased_bufs.add(ex.uid)
-      device.fresh_bufs = frozenset(alloc_uids - aliased_bufs)
+      device.fresh_bufs = self.fresh_bufs
+    self._parloop_distinct, self._tracked_aliased_bufs = _analyze_parloop_distinct_bufs(fn, self.fresh_bufs)
     self.functions: list[str] = []
     self.uses_gemm = False
     self.worker_parts: list[tuple[str, str, str]] = []
@@ -1885,15 +1909,27 @@ class HostEmitter(CFamilyEmitter):
                   rtcall_bufs.add(a.uid)
       written_free = {v.uid for v in free_bufs if v.uid in written_bufs}
       distinct = self._parloop_distinct.get(id(s), frozenset())
+      fresh = self.fresh_bufs
+      tracked_aliased = self._tracked_aliased_bufs
+
+      def _bufs_disjoint(u: int, w: int) -> bool:
+        if u in fresh or w in fresh:
+          return True
+        mu = u if u in tracked_aliased else _EXT_BUF_SENTINEL
+        mw = w if w in tracked_aliased else _EXT_BUF_SENTINEL
+        if mu == mw:
+          return False
+        return ((mu, mw) if mu < mw else (mw, mu)) in distinct
+
       for v in free_bufs:
         uid = v.uid
         if uid in rtcall_bufs:
           continue
         if uid in written_free:
-          if all(((uid, b.uid) if uid < b.uid else (b.uid, uid)) in distinct for b in free_bufs if b.uid != uid):
+          if all(_bufs_disjoint(uid, b.uid) for b in free_bufs if b.uid != uid):
             restrict_uids.add(uid)
         else:
-          if all(((uid, w) if uid < w else (w, uid)) in distinct for w in written_free):
+          if all(_bufs_disjoint(uid, w) for w in written_free):
             restrict_uids.add(uid)
     restrict_mask = tuple(v.uid in restrict_uids for v in free)
     cpu_ir_key = (*ir_key, restrict_mask)
