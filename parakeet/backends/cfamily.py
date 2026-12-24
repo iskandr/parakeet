@@ -193,6 +193,16 @@ class CFamilyEmitter:
       return self.float_prim(op, args, t)
     if t.kind == "b":
       raise InternalError(f"primitive {op} on booleans")
+    if (
+      op in ("rshift", "lshift")
+      and t.kind == "u"
+      and len(e.args) == 2
+      and isinstance(e.args[1], ir.Const)
+      and not isinstance(e.args[1].value, bool)
+      and 0 <= int(e.args[1].value) < t.bits
+    ):
+      shift_op = ">>" if op == "rshift" else "<<"
+      return f"(({ct})(({ct})({args[0]}) {shift_op} {int(e.args[1].value)}))"
     return self.int_prim(op, args, t, ct)
 
   def predicate(self, op: str, x: str, t: ScalarType) -> str:

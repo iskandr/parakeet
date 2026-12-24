@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 
 from .errors import UnsupportedError
-from .lib.adverbs import imap, scatter_add
+from .lib.adverbs import imap, parfor, scatter_add
 from .lib.ragged_lib import segment_ids
 
 
@@ -129,8 +129,34 @@ def normalize_rows(matrix, target=1.0):
   """Scale CSR row sums to a common target. A zero-total row keeps its data."""
   if matrix.format != "csr" or matrix.data.dtype.kind != "f":
     raise ValueError("normalize_rows needs floating CSR data")
-  rows = segment_ids(matrix.indptr, len(matrix.data))
-  sums = scatter_add(matrix.shape[0], rows, matrix.data)
-  denom = sums[rows]
-  scaled = np.where(denom == 0, matrix.data, matrix.data * (target / np.where(denom == 0, 1, denom)))
-  return CompressedMatrix(scaled.astype(matrix.data.dtype), matrix.indices, matrix.indptr, matrix.shape, matrix.format)
+  data = matrix.data
+  indptr = matrix.indptr
+  n = matrix.shape[0]
+  nnz = len(data)
+  if len(indptr) < n + 1 or indptr[0] != 0 or indptr[n] > nnz:
+    raise ValueError("invalid CSR matrix pointers")
+  out = np.empty(nnz, dtype=data.dtype)
+  tgt = data.dtype.type(target)
+  zero = data.dtype.type(0)
+
+  def _row(i):
+    lo = np.int64(indptr[i])
+    hi = np.int64(indptr[i + 1])
+    if lo < 0 or hi > nnz:
+      raise IndexError("CSR indptr out of range")
+    row_data = data[lo:hi]
+    s = np.sum(row_data)
+    if s == zero:
+      out[lo:hi] = row_data
+    else:
+      out[lo:hi] = row_data * (tgt / s)
+
+  parfor(_row, n)
+  tail_start = indptr[n]
+  if tail_start < nnz:
+
+    def _tail(k):
+      out[tail_start + k] = data[tail_start + k]
+
+    parfor(_tail, nnz - tail_start)
+  return CompressedMatrix(out, matrix.indices, indptr, matrix.shape, matrix.format)
