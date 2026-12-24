@@ -27,7 +27,7 @@ for backend and autodiff boundaries).
 | **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), [`par.*` operators](operators.md) |
 | **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` (including filtered comprehensions and short-circuit `if`/`while`) |
 | **Functions & scope** | Nested `def`, `lambda`, closures, live globals, `*args` / `**kwargs`, `functools.partial`, `operator.*` |
-| **Comprehensions & builtins** | Array/ragged/dict/set comprehensions, `range`, `zip`, `enumerate`, `itertools`, `sorted(..., reverse=...)`, `assert`, `raise` (literal message), compile-time `str` / f-strings |
+| **Comprehensions & builtins** | Array/ragged/dict/set comprehensions (including mutated list comprehensions), starred unpacking (`a, *mid, b = seq`), `range`, `zip`, `enumerate`, `itertools`, `sorted(..., key=..., reverse=...)`, `min`/`max(..., key=..., default=...)`, 3-arg `pow(a, b, mod)`, `assert`, `raise` (literal message), compile-time `str` / f-strings |
 | **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, mutable local `[]` / `set()` / `{}` / `dict()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) |
 
 ### Not supported (`UnsupportedError` / `TypeError`)
@@ -47,7 +47,7 @@ for backend and autodiff boundaries).
 A tuple of types passed to `isinstance` can contain a union. For example,
 `isinstance(x, (str, int | float))` accepts a string, integer or float
 when the input type is known during specialization.
-[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.9/parakeet/lib/builtins_lib.py#L547)
+[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/lib/builtins_lib.py#L731)
 checks nested alternatives from left to right.
 
 Parakeet separates **static type/layout structure** (which enters the
