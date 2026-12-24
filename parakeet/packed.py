@@ -43,20 +43,35 @@ class BitPackedArray:
     return self.n_items
 
   def __getitem__(self, i):
-    if i < 0:
-      i += self.n_items
-    if i < 0 or i >= self.n_items:
+    idx = np.int64(i)
+    if idx < 0:
+      idx += self.n_items
+    if idx < 0 or idx >= self.n_items:
       raise IndexError("packed index out of range")
-    return self._read(i + self.item_offset)
+    return self._read(idx + self.item_offset)
 
   def _read(self, pos):
     width = self.bit_width
     per_word = self.words.dtype.itemsize * 8 // width
-    slot = pos % per_word
+    if per_word == 2:
+      shift = 1
+    elif per_word == 4:
+      shift = 2
+    elif per_word == 8:
+      shift = 3
+    elif per_word == 16:
+      shift = 4
+    elif per_word == 32:
+      shift = 5
+    else:
+      shift = 6
+    pos_u = np.uint64(pos)
+    slot = pos_u & np.uint64(per_word - 1)
     if self.order == "msb":
-      slot = per_word - 1 - slot
-    word = np.uint64(self.words[pos // per_word])
-    return np.uint8((word >> np.uint64(slot * width)) & np.uint64((1 << width) - 1))
+      slot = np.uint64(per_word - 1) - slot
+    word_idx = np.int64(pos_u >> np.uint64(shift))
+    word = np.uint64(self.words[word_idx])
+    return np.uint8((word >> (slot * np.uint64(width))) & np.uint64((1 << width) - 1))
 
   @property
   def shape(self):

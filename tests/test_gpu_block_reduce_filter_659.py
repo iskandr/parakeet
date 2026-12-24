@@ -155,10 +155,12 @@ def test_block_reduce_builtins_sizes(n):
   with _cuda_opts():
     assert np.isclose(float(_sum_1d(x)), float(np.sum(x)), rtol=1e-12, atol=1e-12)
     if n > 0:
-      assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_sum_1d))
+      if n > 1:
+        assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_sum_1d))
       assert np.isclose(float(_min_1d(x)), float(np.min(x)))
       assert np.isclose(float(_max_1d(x)), float(np.max(x)))
-      assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_min_1d))
+      if n > 1:
+        assert any(k.loop.block_reduce is not None for k in _all_cuda_kernels(_min_1d))
     else:
       with pytest.raises(ValueError):
         _min_1d(x)

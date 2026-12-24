@@ -561,6 +561,336 @@ def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_fl
   return ops.land(cmp("gt", total, ONE), cmp("ge", scaled, cap))
 
 
+def _try_cpu_row_outer_reduce_map(
+  lp: Loops,
+  s: ir.IndexMap,
+  *,
+  target=None,
+) -> bool:
+  """Interchange a 2-D CPU parallel ``IndexMap((N, K), (i, j))`` containing an inner
+  1-D ``IndexReduce`` whose bounds and prefix loads/checks are ``j``-invariant while its
+  inner loads stride contiguously along ``j`` (e.g. CSR SpMM, GNN message passing, and
+  arbitrary user-defined fold combiners over sparse/ragged neighbor lists).
+
+  For each row ``i`` and L1-resident column tile ``[j0, j0 + JB)``, hoists ``j``-invariant
+  loads and bounds checks out of the ``j`` loop and executes ``p`` outside ``j`` into a
+  stack-allocated tile buffer ``acc[JB]``. Preserves exact per-lane ``p`` evaluation order
+  (bit-for-bit identical floating-point results for arbitrary non-associative combiners)
+  while exposing unit-stride SIMD over ``j`` and leaving GPU lowering untouched.
+  """
+  is_cpu = target is None or not target.is_gpu
+  if (
+    not is_cpu
+    or s.ordered
+    or not _is_parallel(s)
+    or len(s.shape) != 2
+    or s.warp_reduce is not None
+    or s.column_reduce is not None
+    or s.block_resident is not None
+    or s.scope.owned
+  ):
+    return False
+
+  i_var, j_var = s.index
+  j_uid = j_var.uid
+
+  # Split s.body into pre_stmts, one 1-D IndexReduce, and post_stmts.
+  pre_stmts: list = []
+  post_stmts: list = []
+  red: ir.IndexReduce | None = None
+  for st in s.body:
+    if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
+      continue
+    if isinstance(st, ir.IndexReduce):
+      if red is not None:
+        return False
+      red = st
+    elif red is None:
+      pre_stmts.append(st)
+    else:
+      post_stmts.append(st)
+
+  if (
+    red is None
+    or len(red.shape) != 1
+    or red.where is not None
+    or red.pre
+    or red.scope.owned
+    or red.parallel
+    or not red.folds
+  ):
+    return False
+
+  def _mentions_any(e: Expr, uids: set[int]) -> bool:
+    return any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(e))
+
+  def _stmt_mentions_any(st, uids: set[int]) -> bool:
+    return any(_mentions_any(e, uids) for e in ir.stmt_exprs(st))
+
+  # Reject nested adverbs, loops, allocations, or side effects in pre_stmts / fold combiners.
+  for st in pre_stmts:
+    if not isinstance(st, (Assign, ir.Check)):
+      return False
+    if isinstance(st, Assign) and isinstance(st.var.type, BufType):
+      return False
+    if _stmt_mentions_any(st, {j_uid}):
+      return False
+
+  if _mentions_any(red.shape[0], {j_uid}):
+    return False
+
+  for f in red.folds:
+    if f.init is None or f.empty is not None or isinstance(f.a.type, BufType) or _mentions_any(f.init, {j_uid}):
+      return False
+    for cy in f.carries:
+      if cy.init is None or isinstance(cy.a.type, BufType) or _mentions_any(cy.init, {j_uid}):
+        return False
+    for cst in ir.walk_stmts(f.combine):
+      if isinstance(
+        cst,
+        (
+          Alloc,
+          Store,
+          ParLoop,
+          ir.IndexMap,
+          ir.IndexReduce,
+          ir.IndexScatter,
+          ir.IndexTile,
+          ir.IndexFilter,
+          ir.IndexExpand,
+          ir.IndexScan,
+          ir.IndexWavefront,
+          ir.CallSub,
+        ),
+      ):
+        return False
+      if _stmt_mentions_any(cst, {j_uid, red.index[0].uid}):
+        return False
+    if _mentions_any(f.combined, {j_uid, red.index[0].uid}):
+      return False
+    for cy in f.carries:
+      if _mentions_any(cy.combined, {j_uid, red.index[0].uid}):
+        return False
+
+  # Partition red.body into j-invariant prefix statements (hoisted outside j) and
+  # j-varying pure statements (run inside SIMD j loop).
+  j_dep: set[int] = {j_uid}
+  inv_body: list = []
+  var_body: list = []
+  inv_has_load_or_check = False
+  for st in red.body:
+    if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
+      continue
+    if _stmt_mentions_any(st, j_dep):
+      if not isinstance(st, Assign) or isinstance(st.var.type, BufType):
+        return False
+      if any(isinstance(x, RtCall) and not x.pure for x in ir.walk_expr(st.value)):
+        return False
+      j_dep.add(st.var.uid)
+      var_body.append(st)
+    else:
+      if not isinstance(st, (Assign, ir.Check)):
+        return False
+      if isinstance(st, Assign):
+        if isinstance(st.var.type, BufType) or st.var.uid in j_dep:
+          return False
+        if any(isinstance(x, Load) for x in ir.walk_expr(st.value)):
+          inv_has_load_or_check = True
+      else:
+        inv_has_load_or_check = True
+      inv_body.append(st)
+
+  if not inv_has_load_or_check:
+    return False
+
+  # Verify inner j-varying loads use unit-stride +1 in j (contiguous SIMD) and not strided j * stride.
+  def _is_nonunit_j_mul(e: Expr) -> bool:
+    if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+      a, b = e.args
+      a_j = _mentions_any(a, j_dep)
+      b_j = _mentions_any(b, j_dep)
+      if a_j and not (isinstance(b, Const) and not isinstance(b.value, bool) and b.value in (1, -1)):
+        return True
+      if b_j and not (isinstance(a, Const) and not isinstance(a.value, bool) and a.value in (1, -1)):
+        return True
+    return False
+
+  has_unit_j_load = False
+  for expr in (
+    *(st.value for st in var_body),
+    *(f.value for f in red.folds),
+    *(cy.value for f in red.folds for cy in f.carries),
+  ):
+    for x in ir.walk_expr(expr):
+      if isinstance(x, Load) and _mentions_any(x.index, j_dep):
+        if any(_is_nonunit_j_mul(y) for y in ir.walk_expr(x.index)):
+          return False
+        has_unit_j_load = True
+  if not has_unit_j_load:
+    return False
+
+  # Validate post_stmts and verify written buffers are disjoint from read buffers.
+  post_write_bufs: set[int] = set()
+  for st in post_stmts:
+    if isinstance(st, Assign):
+      if isinstance(st.var.type, BufType):
+        return False
+    elif isinstance(st, Store):
+      if st.atomic is not None or st.atomic_fold is not None:
+        return False
+      post_write_bufs.add(st.buf.uid)
+    elif isinstance(st, ir.Check):
+      pass
+    else:
+      return False
+  if not post_write_bufs:
+    return False
+
+  read_bufs: set[int] = set()
+  for blk in (pre_stmts, red.body, post_stmts):
+    for st in blk:
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Load):
+            read_bufs.add(x.buf.uid)
+  for f in red.folds:
+    for e in (f.init, f.value, f.combined, *(cy.init for cy in f.carries), *(cy.value for cy in f.carries)):
+      if e is not None:
+        for x in ir.walk_expr(e):
+          if isinstance(x, Load):
+            read_bufs.add(x.buf.uid)
+  if post_write_bufs & read_bufs:
+    return False
+
+  # Emit L1-tiled row-outer parallel loop: parallelize across (N, n_jtiles).
+  n_dim = lp.tmp(s.shape[0], "n")
+  k_dim = lp.tmp(s.shape[1], "k")
+  max_bits = max((t.bits for f in red.folds for t in (f.a.type, *(cy.a.type for cy in f.carries))), default=32)
+  jb = 64 if max_bits > 32 else 128
+  jb_c = Const(jb, I)
+  raw_njt = idiv(iadd(k_dim, Const(jb - 1, I)), jb_c)
+  n_jtiles = lp.tmp(ops.select(cmp("gt", k_dim, ZERO), raw_njt, ZERO), "njt")
+  total_tiles = lp.tmp(imul(n_dim, n_jtiles), "ntiles")
+
+  def _emit_chunk(inner: Loops, chunk: Var, start: Var, stop: Var) -> None:
+    acc_bufs: list[tuple[Var, list[Var]]] = []
+    for fi, f in enumerate(red.folds):
+      ab = Var(f"ro_acc{fi}", BufType(f.a.type.strong))
+      inner.emit(Alloc(ab, jb_c, zero=False, stack=True))
+      pbs: list[Var] = []
+      for ci, cy in enumerate(f.carries):
+        pb = Var(f"ro_pacc{fi}_{ci}", BufType(cy.a.type.strong))
+        inner.emit(Alloc(pb, jb_c, zero=False, stack=True))
+        pbs.append(pb)
+      acc_bufs.append((ab, pbs))
+
+    tile_v = Var("ro_tile", I)
+    tile_blk: list = []
+    tlp = inner.sub(tile_blk)
+    row = Var("ro_i", I)
+    j0 = Var("ro_j0", I)
+    jlen = Var("ro_jlen", I)
+    one_tile_blk = [
+      Assign(row, tile_v),
+      Assign(j0, ZERO),
+      Assign(jlen, k_dim),
+    ]
+    multi_tile_blk: list = []
+    mlp = tlp.sub(multi_tile_blk)
+    r_m = mlp.tmp(idiv(tile_v, n_jtiles), "ro_rm")
+    jt_m = mlp.tmp(isub(tile_v, imul(r_m, n_jtiles)), "ro_jt")
+    j0_m = mlp.tmp(imul(jt_m, jb_c), "ro_j0m")
+    mlp.emit(Assign(row, r_m))
+    mlp.emit(Assign(j0, j0_m))
+    mlp.emit(Assign(jlen, imin(jb_c, isub(k_dim, j0_m))))
+    tlp.emit(If(cmp("eq", n_jtiles, ONE), one_tile_blk, multi_tile_blk))
+
+    pre_c = Cloner({i_var.uid: row}, home=inner.owner)
+    tile_blk.extend(pre_c.block(pre_stmts))
+    red_n = tlp.tmp(pre_c.expr(red.shape[0]), "ro_n")
+
+    # 1. Initialize stack tile accumulators to fold initial values.
+    l_init = Var("ro_li", I)
+    init_blk: list = []
+    for f, (ab, pbs) in zip(red.folds, acc_bufs):
+      assert f.init is not None
+      init_blk.append(Store(ab, l_init, cast(pre_c.expr(f.init), f.a.type.strong)))
+      for cy, pb in zip(f.carries, pbs):
+        assert cy.init is not None
+        init_blk.append(Store(pb, l_init, cast(pre_c.expr(cy.init), cy.a.type.strong)))
+    tlp.emit(ForRange(l_init, ZERO, jlen, ONE, init_blk, Scope("loop"), simd=True))
+
+    # 2. Reduction loop p outside contiguous SIMD column loop l in [0, jlen).
+    p_var = Var(red.index[0].name, I)
+    p_blk: list = []
+    plp = tlp.sub(p_blk)
+    inv_c = Cloner({**pre_c.m, red.index[0].uid: p_var}, home=inner.owner)
+    p_blk.extend(inv_c.block(inv_body))
+
+    l_var = Var("ro_l", I)
+    simd_blk: list = []
+    slp = plp.sub(simd_blk)
+    j_cur = slp.tmp(iadd(j0, l_var), "ro_j")
+    var_c = Cloner({**inv_c.m, j_var.uid: j_cur}, home=inner.owner)
+    simd_blk.extend(var_c.block(var_body))
+    for f, (ab, pbs) in zip(red.folds, acc_bufs):
+      cur_acc = Var("ro_a", f.a.type)
+      slp.emit(Assign(cur_acc, cast(Load(ab, l_var), f.a.type)))
+      cur_paccs: list[Var] = []
+      for cy, pb in zip(f.carries, pbs):
+        pa = Var("ro_pa", cy.a.type)
+        slp.emit(Assign(pa, cast(Load(pb, l_var), cy.a.type)))
+        cur_paccs.append(pa)
+      cur_val = cast(var_c.expr(f.value), f.a.type)
+      cur_pxs = [cast(var_c.expr(cy.value), cy.a.type) for cy in f.carries]
+      # Substitute pre_c bindings into f.combine/f.combined if any were captured.
+      subst: dict[int, Expr] = {
+        **pre_c.m,
+        f.a.uid: cur_acc,
+        f.b.uid: cur_val if not f.combine else slp.tmp(cur_val, "x"),
+      }
+      for cy, pa, px in zip(f.carries, cur_paccs, cur_pxs):
+        subst[cy.a.uid] = pa
+        subst[cy.b.uid] = px if not f.combine else slp.tmp(px, "px")
+      fc = Cloner(subst, home=inner.owner)
+      simd_blk.extend(fc.block(f.combine))
+      dests = [cur_acc, *cur_paccs]
+      vals = [fc.expr(f.combined), *(fc.expr(cy.combined) for cy in f.carries)]
+      if f.carries:
+        saved = [Var("ro_nxt", v.type) for v in vals]
+        simd_blk.extend(Assign(tmp, v) for tmp, v in zip(saved, vals))
+        vals = saved
+      simd_blk.extend(Assign(dst, val) for dst, val in zip(dests, vals))
+      slp.emit(Store(ab, l_var, cast(cur_acc, f.a.type.strong)))
+      for cy, pb, pa in zip(f.carries, pbs, cur_paccs):
+        slp.emit(Store(pb, l_var, cast(pa, cy.a.type.strong)))
+    plp.emit(ForRange(l_var, ZERO, jlen, ONE, simd_blk, Scope("loop"), simd=True))
+    tlp.emit(ForRange(p_var, ZERO, red_n, ONE, p_blk, Scope("loop"), simd=False))
+
+    # 3. Epilogue loop over [0, jlen) writing final outputs.
+    l_post = Var("ro_lp", I)
+    post_blk: list = []
+    polp = tlp.sub(post_blk)
+    j_post = polp.tmp(iadd(j0, l_post), "ro_jp")
+    res_map: dict[int, Expr] = {}
+    for f, (ab, pbs) in zip(red.folds, acc_bufs):
+      rv = Var("ro_res", f.result.type)
+      polp.emit(Assign(rv, cast(Load(ab, l_post), f.result.type)))
+      res_map[f.result.uid] = rv
+      for cy, pb in zip(f.carries, pbs):
+        prv = Var("ro_pres", cy.result.type)
+        polp.emit(Assign(prv, cast(Load(pb, l_post), cy.result.type)))
+        res_map[cy.result.uid] = prv
+    post_c = Cloner({**pre_c.m, j_var.uid: j_post, **res_map}, home=inner.owner)
+    post_blk.extend(post_c.block(post_stmts))
+    tlp.emit(ForRange(l_post, ZERO, jlen, ONE, post_blk, Scope("loop"), simd=True))
+
+    inner.emit(ForRange(tile_v, start, stop, ONE, tile_blk, Scope("loop"), simd=False))
+
+  lp.parallel(total_tiles, _emit_chunk, loc=s.loc, heavy=True, work=None)
+  return True
+
+
 def lower_map(
   lp: Loops,
   s: ir.IndexMap,
@@ -7068,6 +7398,8 @@ def lower_block(
 
           _emit_cpu_blas_gemm(Loops(out, defs, owner), spec, blas_ctx, _fb_map, fused_rp=fused_rp)
           continue
+      if _try_cpu_row_outer_reduce_map(Loops(out, defs, owner), s, target=target):
+        continue
       # A flattened multidimensional reduction becomes a while loop over
       # row fragments. Preserve the shape product before the generic loop
       # estimator loses both extents and can serialize an expensive map.

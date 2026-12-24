@@ -210,6 +210,20 @@ def merge_shard_bundles(bundles: list[dict[str, Any]]) -> dict[str, Any]:
   }
 
 
+def resolve_min_cpu_platform(tier: str, machine_type: str, zone: str, explicit: str | None = None) -> str | None:
+  """Resolve the ``--min-cpu-platform`` value for a GCP benchmark worker.
+
+  Pins ``n2-*`` CPU workers in ``us-east1-b`` to ``"Intel Ice Lake"`` by default so
+  sharded and cross-release runs never mix Cascade Lake and Ice Lake hosts. Pass an
+  empty string ``""`` explicitly to disable CPU platform pinning.
+  """
+  if explicit is not None:
+    return explicit or None
+  if tier == "cpu" and machine_type.startswith("n2-") and zone == "us-east1-b":
+    return "Intel Ice Lake"
+  return None
+
+
 def build_create_command(
   *,
   gcloud: str,
@@ -223,6 +237,7 @@ def build_create_command(
   project: str | None = None,
   subnet: str | None = None,
   no_address: bool = False,
+  min_cpu_platform: str | None = None,
   image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> list[str]:
@@ -267,6 +282,8 @@ def build_create_command(
         "ubuntu-os-cloud",
       ]
     )
+    if min_cpu_platform:
+      cmd.extend(["--min-cpu-platform", min_cpu_platform])
   else:
     cmd.extend(
       [
@@ -550,6 +567,7 @@ def run_tier(
   no_address: bool = False,
   tunnel_through_iap: bool = False,
   vm_name_override: str | None = None,
+  min_cpu_platform: str | None = None,
   image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
 ) -> dict[str, Any]:
@@ -562,6 +580,7 @@ def run_tier(
   eff_vm_rate = vm_usd_hour if vm_usd_hour is not None else rates[f"vm_usd_hour_{provisioning}"]
   eff_disk_rate = disk_usd_gib_hour if disk_usd_gib_hour is not None else rates["disk_usd_gib_hour"]
   use_iap = tunnel_through_iap or no_address
+  eff_cpu_platform = resolve_min_cpu_platform(tier, machine_type, zone, min_cpu_platform)
 
   create_cmd = build_create_command(
     gcloud=gcloud,
@@ -575,6 +594,7 @@ def run_tier(
     project=project,
     subnet=subnet,
     no_address=no_address,
+    min_cpu_platform=eff_cpu_platform,
     image_family_gpu=image_family_gpu,
     image_project_gpu=image_project_gpu,
   )
@@ -805,6 +825,7 @@ def run_tier(
     machine_type=machine_type,
     zone=zone,
     provisioning_model=provisioning,
+    min_cpu_platform=eff_cpu_platform,
     created_utc=created_utc,
     deleted_utc=deleted_utc,
     revision=revision,
@@ -873,6 +894,9 @@ def run_tier_sharded(*, shards: int, out_dir: Path, **kwargs: Any) -> dict[str, 
     "machine_type": kwargs["machine_type"],
     "zone": kwargs["zone"],
     "provisioning_model": kwargs["provisioning"],
+    "min_cpu_platform": resolve_min_cpu_platform(
+      tier, kwargs["machine_type"], kwargs["zone"], kwargs.get("min_cpu_platform")
+    ),
     "revision": shard_costs[0]["revision"],
     "release": shard_costs[0]["release"],
     "pricing_type": "estimated",
@@ -904,6 +928,11 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--zone-gpu", default="us-east1-b")
   ap.add_argument("--machine-cpu", default="n2-standard-64")
   ap.add_argument("--machine-gpu", default="a2-highgpu-1g")
+  ap.add_argument(
+    "--min-cpu-platform",
+    default=None,
+    help='Minimum GCP CPU platform for CPU tier (defaults to "Intel Ice Lake" on n2-* in us-east1-b; pass "" to disable)',
+  )
   ap.add_argument("--image-family-gpu", default="common-cu129-ubuntu-2404-nvidia-580")
   ap.add_argument("--image-project-gpu", default="deeplearning-platform-release")
   ap.add_argument("--provisioning", choices=("standard", "spot", "flex-start"), default="standard")
@@ -951,6 +980,7 @@ def main(argv: list[str] | None = None) -> int:
         disk_usd_gib_hour=args.disk_usd_gib_hour,
         dry_run=args.dry_run,
         keep_vm=args.keep_vm,
+        min_cpu_platform=args.min_cpu_platform if tier == "cpu" else None,
         image_family_gpu=args.image_family_gpu,
         image_project_gpu=args.image_project_gpu,
       )

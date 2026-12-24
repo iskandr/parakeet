@@ -117,33 +117,184 @@ def _entry_has_cpu_loops(
   return False
 
 
+_EXT_BUF_SENTINEL = -1
+
+
+def _compute_fresh_bufs(fn: ir.Function) -> frozenset[int]:
+  """Return UIDs of ``Alloc``-defined buffers that never participate in a buffer-to-buffer
+  ``Assign`` or ``CallSub`` output (thus statically disjoint from every other buffer)."""
+  alloc_uids: set[int] = set()
+  aliased_bufs: set[int] = set()
+  for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
+    for t in ir.walk_stmts(blk):
+      if isinstance(t, ir.Alloc):
+        alloc_uids.add(t.var.uid)
+      elif isinstance(t, ir.Assign) and isinstance(t.var.type, BufType):
+        aliased_bufs.add(t.var.uid)
+        for ex in ir.walk_expr(t.value):
+          if isinstance(ex, ir.Var) and isinstance(ex.type, BufType):
+            aliased_bufs.add(ex.uid)
+      elif isinstance(t, ir.CallSub):
+        for o in t.outs:
+          if isinstance(o.type, BufType):
+            aliased_bufs.add(o.uid)
+  return frozenset(alloc_uids - aliased_bufs)
+
+
+def _analyze_parloop_distinct_bufs(
+  fn: ir.Function, fresh_bufs: frozenset[int]
+) -> tuple[dict[int, frozenset[tuple[int, int]]], frozenset[int]]:
+  """Fast O(N) forward dataflow analysis for non-fresh buffer variables only.
+
+  Fresh ``Alloc`` buffers (``fresh_bufs``) are already statically disjoint from every
+  other buffer in O(1) without quadratic pair tracking. Only the small set of buffers
+  that participate in ``Assign(BufType)`` (e.g. Jacobi ping-pong swaps) are tracked as
+  pairs, with all external parameter buffers collapsed to ``_EXT_BUF_SENTINEL = -1``.
+  """
+  result: dict[int, frozenset[tuple[int, int]]] = {}
+  all_tracked_aliased: set[int] = set()
+
+  def _pair(a: int, b: int) -> tuple[int, int]:
+    return (a, b) if a < b else (b, a)
+
+  def _analyze_fn(params, body: list[ir.Stmt]) -> None:
+    aliased: set[int] = set()
+    for st in ir.walk_stmts(body):
+      if isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+        aliased.add(st.var.uid)
+        if isinstance(st.value, ir.Var) and isinstance(st.value.type, BufType):
+          aliased.add(st.value.uid)
+      elif isinstance(st, ir.CallSub):
+        for o in st.outs:
+          if isinstance(o.type, BufType):
+            aliased.add(o.uid)
+    aliased -= fresh_bufs
+    # Fast path: functions with no buffer-to-buffer assignments need zero pair tracking,
+    # and functions with huge numbers of aliased buffers stay O(1) by relying on fresh_bufs.
+    if not aliased or len(aliased) > 48:
+      return
+    all_tracked_aliased.update(aliased)
+    tracked = aliased | {_EXT_BUF_SENTINEL}
+
+    def _drop(d: set[tuple[int, int]], uid: int) -> set[tuple[int, int]]:
+      return {p for p in d if uid not in p}
+
+    def _run(
+      stmts: list[ir.Stmt],
+      dist: set[tuple[int, int]],
+      *,
+      record: bool,
+      breaks: list[set[tuple[int, int]]] | None,
+      conts: list[set[tuple[int, int]]] | None,
+    ) -> set[tuple[int, int]] | None:
+      cur: set[tuple[int, int]] | None = dist
+      for st in stmts:
+        if cur is None:
+          break
+        if isinstance(st, ir.Alloc):
+          uid = st.var.uid
+          if uid in aliased:
+            cur = set(cur)
+            for other in tracked:
+              if other != uid:
+                cur.add(_pair(uid, other))
+        elif isinstance(st, ir.Assign) and isinstance(st.var.type, BufType):
+          uid = st.var.uid
+          if uid in aliased:
+            if isinstance(st.value, ir.Var):
+              raw_src = st.value.uid
+              if raw_src != uid:
+                nxt = _drop(cur, uid)
+                if raw_src in fresh_bufs:
+                  # Copying a fresh_buf cannot happen since RHS vars are in aliased,
+                  # but handle soundly just in case.
+                  for other in tracked:
+                    if other != uid:
+                      nxt.add(_pair(uid, other))
+                else:
+                  src = raw_src if raw_src in aliased else _EXT_BUF_SENTINEL
+                  for other in tracked:
+                    if other != uid and other != src and _pair(src, other) in cur:
+                      nxt.add(_pair(uid, other))
+                cur = nxt
+            else:
+              cur = _drop(cur, uid)
+        elif isinstance(st, ir.CallSub):
+          for o in st.outs:
+            if isinstance(o.type, BufType) and o.uid in aliased:
+              cur = _drop(cur, o.uid)
+        elif isinstance(st, ir.Break):
+          if breaks is not None:
+            breaks.append(cur)
+          cur = None
+        elif isinstance(st, ir.Continue):
+          if conts is not None:
+            conts.append(cur)
+          cur = None
+        elif isinstance(st, ir.If):
+          dt = _run(st.then, set(cur), record=record, breaks=breaks, conts=conts)
+          de = _run(st.orelse, set(cur), record=record, breaks=breaks, conts=conts)
+          if dt is None and de is None:
+            cur = None
+          elif dt is None:
+            cur = de
+          elif de is None:
+            cur = dt
+          else:
+            cur = dt & de
+        elif isinstance(st, (ir.ForRange, ir.While)):
+          inv = set(cur)
+          while True:
+            l_breaks: list[set[tuple[int, int]]] = []
+            l_conts: list[set[tuple[int, int]]] = []
+            end_d = _run(st.body, set(inv), record=False, breaks=l_breaks, conts=l_conts)
+            next_inv = set(inv)
+            if end_d is not None:
+              next_inv &= end_d
+            for cs in l_conts:
+              next_inv &= cs
+            if next_inv == inv:
+              break
+            inv = next_inv
+          final_breaks: list[set[tuple[int, int]]] = []
+          final_conts: list[set[tuple[int, int]]] = []
+          _run(st.body, set(inv), record=record, breaks=final_breaks, conts=final_conts)
+          out_d = set(inv)
+          for bs in final_breaks:
+            out_d &= bs
+          cur = out_d
+        elif isinstance(st, ir.ParLoop):
+          if record:
+            pid = id(st)
+            prev = result.get(pid)
+            result[pid] = frozenset(cur) if prev is None else (prev & frozenset(cur))
+          _run(st.body, set(cur), record=record, breaks=None, conts=None)
+      return cur
+
+    _run(body, set(), record=True, breaks=None, conts=None)
+
+  _analyze_fn(fn.params, fn.body)
+  for sub in fn.subfunctions:
+    _analyze_fn(sub.params, sub.body)
+  return result, frozenset(all_tracked_aliased)
+
+
 class HostEmitter(CFamilyEmitter):
   def __init__(self, fn: ir.Function, device=None):
     super().__init__()
     self.fn = fn
     self.device = device
+    self.fresh_bufs = _compute_fresh_bufs(fn)
     if device is not None:
-      alloc_uids = {
-        t.var.uid
-        for blk in (fn.body, *(sub.body for sub in fn.subfunctions))
-        for t in ir.walk_stmts(blk)
-        if isinstance(t, ir.Alloc)
-      }
-      aliased_bufs: set[int] = set()
-      for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
-        for t in ir.walk_stmts(blk):
-          if isinstance(t, ir.Assign) and isinstance(t.var.type, BufType):
-            aliased_bufs.add(t.var.uid)
-            for ex in ir.walk_expr(t.value):
-              if isinstance(ex, ir.Var) and isinstance(ex.type, BufType):
-                aliased_bufs.add(ex.uid)
-      device.fresh_bufs = frozenset(alloc_uids - aliased_bufs)
+      device.fresh_bufs = self.fresh_bufs
+    self._parloop_distinct, self._tracked_aliased_bufs = _analyze_parloop_distinct_bufs(fn, self.fresh_bufs)
     self.functions: list[str] = []
     self.uses_gemm = False
     self.worker_parts: list[tuple[str, str, str]] = []
     self.build_units: tuple[str, str] | None = None
     self.kernels: list[KernelInfo] = []
     self.bodies: dict[tuple, int] = {}  # structural IR key of an outlined loop body -> the kernel that owns it
+    self.device_bodies: dict[tuple, int] = {}  # structural IR key (ignoring CPU restrict) -> GPU kernel owner
     self.nesting = 0  # > 0 while printing the body of an outlined loop
     self._host_sync_suppressed = False
     self.loop_info: dict[int, tuple[bool, bool, ir.Expr | None]] = {}
@@ -300,6 +451,8 @@ class HostEmitter(CFamilyEmitter):
 
     read_bufs: dict[int, ir.Var] = {}
     write_bufs: dict[int, ir.Var] = {}
+    inner_stores: list[ir.Store] = []
+    inner_store_buf_counts: dict[int, int] = {}
     all_defs: dict[int, ir.Var] = {s.var.uid: s.var}
     has_store = False
 
@@ -319,8 +472,11 @@ class HostEmitter(CFamilyEmitter):
           all_defs[st.var.uid] = st.var
           continue
         if isinstance(st, ir.Store):
-          if depth != 0 or st.atomic is not None or st.atomic_fold is not None:
+          if st.atomic is not None or st.atomic_fold is not None:
             return False
+          if depth != 0:
+            inner_stores.append(st)
+            inner_store_buf_counts[st.buf.uid] = inner_store_buf_counts.get(st.buf.uid, 0) + 1
           for ex in (st.index, st.value):
             for x in ir.walk_expr(ex):
               if isinstance(x, ir.RtCall):
@@ -370,6 +526,30 @@ class HostEmitter(CFamilyEmitter):
             changed = True
     if len(varying) <= 1:
       return None
+
+    # Any Store inside a nested loop must write strictly distinct addresses across the
+    # strip-mined outer lanes (unit-stride +1 in s.var, at most one inner store per buffer).
+    if inner_stores:
+      if any(cnt > 1 for cnt in inner_store_buf_counts.values()):
+        return None
+
+      def _is_uniform_v(e: ir.Expr) -> bool:
+        return not any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(e))
+
+      def _is_unit_stride_outer(e: ir.Expr) -> bool:
+        if isinstance(e, ir.Var):
+          return e.uid == s.var.uid
+        if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+          a, b = e.args
+          return (_is_uniform_v(a) and _is_unit_stride_outer(b)) or (_is_uniform_v(b) and _is_unit_stride_outer(a))
+        if isinstance(e, ir.Prim) and e.op == "sub" and len(e.args) == 2:
+          a, b = e.args
+          return _is_uniform_v(b) and _is_unit_stride_outer(a)
+        return False
+
+      for ist in inner_stores:
+        if not _is_unit_stride_outer(ist.index):
+          return None
 
     # Every nested ForRange bound and induction var must be uniform across lanes.
     # Also reject nested loops whose loads gather at non-unit varying strides or call
@@ -501,6 +681,9 @@ class HostEmitter(CFamilyEmitter):
     start_expr = self.expr(s.start)
     stop_expr = self.expr(s.stop)
     alias_checks = [f"((void*){self.data(w)} != (void*){self.data(r)})" for w in write_bufs for r in read_bufs]
+    for i_w in range(len(write_bufs)):
+      for j_w in range(i_w + 1, len(write_bufs)):
+        alias_checks.append(f"((void*){self.data(write_bufs[i_w])} != (void*){self.data(write_bufs[j_w])})")
     guard = " && ".join([f"({x0} < {stop_v})", *alias_checks])
 
     out.append(f"{pad}{{")
@@ -1698,9 +1881,62 @@ class HostEmitter(CFamilyEmitter):
       else:
         info.fields.append((v.name, "scalar", v.type))
 
-    # Loops with the same IR structure share one compiled body (no C-text
-    # canonicalization or duplicate codegen)
-    shared = self.bodies.setdefault(ir_key, k)
+    # Determine which free buffer pointers can soundly be marked PARAKEET_RESTRICT
+    # under C99 §6.7.3.1: every written buffer must be proven disjoint from every
+    # other free buffer; every read-only buffer must be proven disjoint from every
+    # written buffer (read-only buffers may legally alias each other). Exclude any
+    # buffer passed via its parakeet_buf* handle to an RtCall or CallSub.
+    free_bufs = [v for v in free if isinstance(v.type, BufType)]
+    restrict_uids: set[int] = set()
+    if free_bufs:
+      written_bufs: set[int] = set()
+      rtcall_bufs: set[int] = set()
+      for st in ir.walk_stmts(s.body):
+        if isinstance(st, ir.Store):
+          written_bufs.add(st.buf.uid)
+        elif isinstance(st, ir.CallSub):
+          for a in st.args:
+            if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+              rtcall_bufs.add(a.uid)
+          for o in st.outs:
+            if isinstance(o.type, BufType):
+              rtcall_bufs.add(o.uid)
+        for e in ir.stmt_exprs(st):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.RtCall):
+              for a in x.args:
+                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                  rtcall_bufs.add(a.uid)
+      written_free = {v.uid for v in free_bufs if v.uid in written_bufs}
+      distinct = self._parloop_distinct.get(id(s), frozenset())
+      fresh = self.fresh_bufs
+      tracked_aliased = self._tracked_aliased_bufs
+
+      def _bufs_disjoint(u: int, w: int) -> bool:
+        if u in fresh or w in fresh:
+          return True
+        mu = u if u in tracked_aliased else _EXT_BUF_SENTINEL
+        mw = w if w in tracked_aliased else _EXT_BUF_SENTINEL
+        if mu == mw:
+          return False
+        return ((mu, mw) if mu < mw else (mw, mu)) in distinct
+
+      for v in free_bufs:
+        uid = v.uid
+        if uid in rtcall_bufs:
+          continue
+        if uid in written_free:
+          if all(_bufs_disjoint(uid, b.uid) for b in free_bufs if b.uid != uid):
+            restrict_uids.add(uid)
+        else:
+          if all(_bufs_disjoint(uid, w) for w in written_free):
+            restrict_uids.add(uid)
+    restrict_mask = tuple(v.uid in restrict_uids for v in free)
+    cpu_ir_key = (*ir_key, restrict_mask)
+
+    # Loops with the same IR structure and restrict provenance share one compiled body
+    # (no C-text canonicalization or duplicate codegen)
+    shared = self.bodies.setdefault(cpu_ir_key, k)
     if shared == k:
       lines = ["typedef struct {", "  parakeet_call* rt;", "  int64_t total;", "  int64_t csize;"]
       for v in free:
@@ -1719,7 +1955,8 @@ class HostEmitter(CFamilyEmitter):
       for v in free:
         if isinstance(v.type, BufType):
           ct = self.ctype(v.type.elt)
-          lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}* const {v.name}_d = ctx->{v.name}_d;")
+          rq = " PARAKEET_RESTRICT" if v.uid in restrict_uids else ""
+          lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}*{rq} const {v.name}_d = ctx->{v.name}_d;")
         else:
           lines.append(f"  const {self.ctype(v.type)} {v.name} = ctx->{v.name};")
       for _uid, v in sorted(defined.items()):
@@ -1786,11 +2023,13 @@ class HostEmitter(CFamilyEmitter):
     # device kernel (shared across structurally identical loops so repeated
     # transformer layers compile one GPU kernel instead of L copies!)
     on_device = False
+    dev_shared = shared
     if self.device is not None and not self.nesting:
-      if shared == k:
+      dev_shared = self.device_bodies.setdefault(ir_key, k)
+      if dev_shared == k:
         on_device = self.device.add_kernel(info, self)
       else:
-        info.device = self.kernels[shared].device
+        info.device = self.kernels[dev_shared].device
         on_device = info.device is not None
 
     # launch site
@@ -1855,7 +2094,7 @@ class HostEmitter(CFamilyEmitter):
       min_fn = "parakeet_device_min_coop" if coop_gpu else "parakeet_device_min"
       out.append(
         f"{pad}  if (rt->device && c.total >= {min_fn}(rt, {self.expr(s.work) if s.work is not None else 1}) && "
-        f"((parakeet_device_fn)rt->device)({shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
+        f"((parakeet_device_fn)rt->device)({dev_shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
       )
       out.append(f"{pad}  else {{ {host_prep}{sync}{launch} }}")
     else:
