@@ -435,3 +435,24 @@ def test_nonzero_start_affine_for_range_gpu_chained_scan(monkeypatch):
     np.testing.assert_allclose(custom_ema(x), ref, rtol=1e-11, atol=1e-11)
   with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     np.testing.assert_allclose(custom_ema(x), ref, rtol=1e-11, atol=1e-11)
+
+  # Returning final scalar state must preserve exact final value (not leave it at init)
+  @par.jit
+  def custom_ema_with_final(arr, init_s):
+    n = len(arr)
+    out = np.empty(n, dtype=np.float64)
+    s = init_s
+    for t in range(n):
+      s = 0.85 * s + 0.15 * arr[t]
+      out[t] = s
+    return out, s
+
+  ref2 = np.empty_like(x)
+  s_ref = 0.5
+  for t in range(len(x)):
+    s_ref = 0.85 * s_ref + 0.15 * x[t]
+    ref2[t] = s_ref
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    out2, fin2 = custom_ema_with_final(x, np.float64(0.5))
+  np.testing.assert_allclose(out2, ref2, rtol=1e-11, atol=1e-11)
+  np.testing.assert_allclose(fin2, s_ref, rtol=1e-11, atol=1e-11)

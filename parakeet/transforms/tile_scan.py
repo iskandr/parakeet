@@ -4770,6 +4770,7 @@ def _tile_scan_block(
   buffers: BufferInfo,
   *,
   is_gpu: bool,
+  is_cuda: bool = False,
   changed_flag: list[bool] | None = None,
   live_after: frozenset[int] = frozenset(),
 ) -> list[Stmt]:
@@ -4798,10 +4799,26 @@ def _tile_scan_block(
     elif isinstance(s, If):
       sub_ch = [False]
       new_then = _tile_scan_block(
-        s.then, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch, live_after=after_uids
+        s.then,
+        facts.fork(),
+        local_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=after_uids,
       )
       new_else = _tile_scan_block(
-        s.orelse, facts.fork(), local_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch, live_after=after_uids
+        s.orelse,
+        facts.fork(),
+        local_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=after_uids,
       )
       if sub_ch[0]:
         if changed_flag is not None:
@@ -4838,7 +4855,7 @@ def _tile_scan_block(
       if sa_m is not None:
         if changed_flag is not None:
           changed_flag[0] = True
-        if is_gpu and sa_m.state_var.uid not in after_uids:
+        if is_cuda and sa_m.state_var.uid not in after_uids:
           gpu_lifted = _try_gpu_chained_affine_for_range(s, sa_m)
           if gpu_lifted is not None:
             out.extend(gpu_lifted)
@@ -4885,7 +4902,15 @@ def _tile_scan_block(
         if isinstance(v, Var)
       }
       new_body = _tile_scan_block(
-        s.body, facts.fork(), inner_outer, owner, buffers, is_gpu=is_gpu, changed_flag=sub_ch, live_after=loop_live
+        s.body,
+        facts.fork(),
+        inner_outer,
+        owner,
+        buffers,
+        is_gpu=is_gpu,
+        is_cuda=is_cuda,
+        changed_flag=sub_ch,
+        live_after=loop_live,
       )
       if sub_ch[0]:
         if changed_flag is not None:
@@ -4918,18 +4943,47 @@ def _param_vars(fn: ir.Function) -> dict[int, Var]:
   return out
 
 
+def _result_var_uids(fn: ir.Function) -> frozenset[int]:
+  """Collect every variable UID referenced by ``fn.results``."""
+  uids: set[int] = set()
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      uids.add(r.buf.uid)
+      for e in (r.offset, *r.shape, *(r.strides or ())):
+        for x in ir.walk_expr(e):
+          if isinstance(x, Var):
+            uids.add(x.uid)
+    else:
+      for x in ir.walk_expr(r):
+        if isinstance(x, Var):
+          uids.add(x.uid)
+  return frozenset(uids)
+
+
 def tile_scans(fn: ir.Function, options, ctx=None) -> None:
   """Law 4 pass: generalized chunkwise parallel scan & Mamba-2 SSD / GLA state-space duality."""
   if not options.tiling:
     return
-  is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
+  target = getattr(options, "target", None)
+  is_gpu = bool(getattr(target, "is_gpu", False))
+  is_cuda = getattr(target, "kind", None) == "cuda"
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   outer_vars = _param_vars(fn)
   for v in fn.scope.owned:
     outer_vars[v.uid] = v
   buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   changed_flag = [False]
-  fn.body = _tile_scan_block(fn.body, facts, outer_vars, fn.scope, buffers, is_gpu=is_gpu, changed_flag=changed_flag)
+  fn.body = _tile_scan_block(
+    fn.body,
+    facts,
+    outer_vars,
+    fn.scope,
+    buffers,
+    is_gpu=is_gpu,
+    is_cuda=is_cuda,
+    changed_flag=changed_flag,
+    live_after=_result_var_uids(fn),
+  )
   if changed_flag[0] and ctx is not None:
     ctx.notify_block_changed()
 
