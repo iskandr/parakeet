@@ -15,7 +15,7 @@ import numpy as np
 
 from .. import prims
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
-from ..frontend import byte_keys, local_groups, local_sets
+from ..frontend import byte_keys, local_dicts, local_groups, local_sets
 from ..index import FrozenHashTable, SortedIndex
 from ..ndtypes import Bool, WeakBool, WeakFloat, WeakInt
 from ..ragged import RaggedArray
@@ -49,6 +49,8 @@ def _len(el, x):
     return local_groups.freeze(el, x).keys[0].shape[0]
   if isinstance(x, local_sets.LocalSet):
     return local_sets.length(el, x)
+  if isinstance(x, local_dicts.LocalDict):
+    return local_dicts.length(el, x)
   if isinstance(x, byte_keys.ByteRows):
     return x.ids.shape[0]
   if isinstance(x, local_sets.SortedRows):
@@ -521,6 +523,10 @@ def _sorted(el, x, *, reverse=False):
   rev = reverse if isinstance(reverse, bool) else el.static_bool(reverse, "reverse")
   if isinstance(x, local_sets.LocalSet):
     return local_sets.sorted_rows(el, x, rev)
+  if isinstance(x, local_dicts.LocalDict):
+    return local_dicts.sorted_keys(el, x, rev)
+  if isinstance(x, SortedIndex):
+    return npl.flip(el, x.keys, 0) if rev else x.keys
   if isinstance(x, dict):
     return ListVal(builtins.sorted(x.keys(), reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
   if isinstance(x, (set, frozenset)):

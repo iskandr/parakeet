@@ -354,3 +354,12 @@ def _index_range(el, obj, lo, hi):
   if isinstance(obj, SortedIndex):
     return _sorted_index_range(el, obj, lo, hi)
   raise el.error(TypeInferenceError, f"{describe(obj)} has no method 'range'")
+
+
+@method("items")
+def _index_items(el, obj):
+  from ..syntax.values import ZipVal
+
+  if isinstance(obj, SortedIndex):
+    return ZipVal((obj.keys, obj.values), ops.FALSE)
+  raise el.error(TypeInferenceError, f"{describe(obj)} has no method 'items'")

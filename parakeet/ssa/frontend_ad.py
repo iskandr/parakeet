@@ -632,6 +632,8 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
           continue
         if map_local_uids is not None:
           if isinstance(st, (ssa.ForRange, ssa.While)):
+            if not any(c.iter_arg.dtype.kind == "f" or c.result.dtype.kind == "f" for c in st.carries):
+              continue
             return True
           if isinstance(st, ssa.Reduce) and any(
             isinstance(n, ssa.Val) and n.uid in map_local_uids for d in st.shape for n in ssa.walk_ssa_expr(d)

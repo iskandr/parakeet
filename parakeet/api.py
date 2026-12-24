@@ -804,6 +804,11 @@ class Specialization:
       cols = self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das)
       cols = tuple(np.asarray(c) for c in cols)
       return list(zip(*cols, strict=True)) if spec[1] else list(cols[0])
+    if tag == "local_dict":
+      ks, vs = self._decode(spec[1], results, io, fo, arrays, promote_dev, input_das)
+      ks_seq = ks if isinstance(ks, list) else np.asarray(ks).tolist()
+      vs_seq = np.asarray(vs).tolist()
+      return dict(zip(ks_seq, vs_seq, strict=True))
     if tag == "rec":
       record = spec[1].build(self._decode(spec[2], results, io, fo, arrays, promote_dev, input_das))
       unwrap = getattr(type(record), "__parakeet_result__", None)

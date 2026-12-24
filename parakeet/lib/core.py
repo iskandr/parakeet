@@ -299,6 +299,8 @@ def convert(el, type: ScalarType, x=None):
   """``float(x)``, ``np.float32(x)``, ``int(x)``... for scalars and arrays."""
   if x is None:
     return Const(0, type)
+  if type.weak and type.kind == "b":
+    return cast(el.truth(x), type)
   if isinstance(x, tuple):
     x = el.as_array(x)
   if isinstance(x, RangeVal):

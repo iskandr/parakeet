@@ -5514,7 +5514,7 @@ class _VJPBuilder:
       elif isinstance(st, ssa.Check):
         continue
       elif isinstance(st, (ssa.While, ssa.ForRange)) and not any(
-        _is_float_val(v) for sub in walk_ssa_stmts([st]) for v in ssa_stmt_defs(sub)
+        _is_float_val(c.iter_arg) or _is_float_val(c.result) for c in st.carries
       ):
         continue
       else:
@@ -6645,7 +6645,7 @@ class _VJPBuilder:
     for st_in in s.body:
       if isinstance(st_in, (ssa.Map, ssa.Recur, ssa.Expand, ssa.Scatter, ssa.ForRange, ssa.While)):
         if isinstance(st_in, (ssa.ForRange, ssa.While)) and not any(
-          _is_float_val(v) for sub in walk_ssa_stmts([st_in]) for v in ssa_stmt_defs(sub)
+          _is_float_val(c.iter_arg) or _is_float_val(c.result) for c in st_in.carries
         ):
           continue
         raise UnsupportedError(f"SSA VJP does not support nested {type(st_in).__name__} inside ssa.Map")
