@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.8</title>
+        <title>Changelog - Parakeet v1.55.9</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.8" class="md-header__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.9" class="md-header__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.8
+            Parakeet v1.55.9
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.8" class="md-nav__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.9" class="md-nav__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.8
+    Parakeet v1.55.9
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1559" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.9
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1558" class="md-nav__link">
@@ -3942,6 +3953,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1559" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.9
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1558" class="md-nav__link">
@@ -6254,6 +6276,15 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1559">1.55.9<a class="headerlink" href="#1559" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Fixed conditional and view array alias mutation soundness in direct SSA lowering (<code>parakeet/frontend/ssa_emit.py</code>): added <code>O(N)</code> buffer mutation and last-observation analysis (<code>_analyze_buf_mutation_and_obs</code>), <code>O(1)</code> aliased-origin tracking (<code>_DirectBufState.origins</code>), view-target mutation bailouts, partial-initialization <code>if</code>-branch bailouts (<code>if_partial_buf_init</code>), loop-end origin checks preserving pure SSA on ping-pong buffer swaps, and bidirectional <code>legacy_buf_aliases</code> synchronization across legacy fallback statements (<a href="https://github.com/iskandr/parakeet/issues/670">#670</a>).</li>
+<li>Fixed reverse-mode (<code>par.grad</code>, <code>par.value_and_grad</code>) and forward-mode (<code>par.jvp</code>) differentiation through <code>np.searchsorted</code> (<code>parakeet/ssa/autodiff.py</code>, <code>parakeet/ssa/frontend_ad.py</code>) by classifying <code>ssa.While</code> and <code>ssa.ForRange</code> loop differentiability via floating-point loop carries rather than rejecting internal read-only floating-point temporaries (covering scalar, vectorized, <code>side="left"/"right"</code>, and <code>sorter=</code> calls on CPU and CUDA) (<a href="https://github.com/iskandr/parakeet/issues/661">#661</a>).</li>
+<li>Fixed walrus (<code>:=</code>) bindings inside filtered comprehensions (including runtime comprehensions) and short-circuit <code>and</code>/<code>or</code>/<code>not</code> expressions in <code>if</code> and <code>while</code> conditions (<code>parakeet/frontend/elab.py</code>), materializing guaranteed bindings across branches while preserving compile-time <code>CompileError</code> diagnostics on untaken paths (<a href="https://github.com/iskandr/parakeet/issues/662">#662</a>).</li>
+<li>Added <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, <code>iter(...)</code>, <code>sorted(...)</code>, and <code>bool(...)</code> support on <a href="https://rubinsteyn.com/parakeet/api/#parakeet.SortedIndex"><code>SortedIndex</code></a> and runtime dict comprehensions (<code>parakeet/frontend/elab.py</code>, <code>parakeet/lib/index_lib.py</code>, <code>parakeet/lib/builtins_lib.py</code>, <code>parakeet/lib/core.py</code>) while retaining backward-compatible <code>.keys</code>/<code>.values</code> attribute access (<a href="https://github.com/iskandr/parakeet/issues/663">#663</a>).</li>
+<li>Added compiled mutable runtime local dictionaries (<code>parakeet/frontend/local_dicts.py</code>, <code>parakeet/frontend/elab.py</code>, <code>parakeet/api.py</code>) for empty <code>{}</code> / <code>dict()</code> and homogeneous non-string-keyed literals (scalar, tuple, and byte keys) with dynamic 2× open-addressing resizing, automatic key/value type widening, <code>d[k]</code>, <code>d[k] = v</code>, augmented assignment, <code>get</code>, <code>in</code>, <code>pop</code>, <code>del</code>, <code>clear</code>, <code>len</code>, <code>bool</code>, <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, iteration, <code>sorted</code>, and Python <code>dict</code> return decoding, while keeping compile-time string-keyed dicts as zero-overhead records (<a href="https://github.com/iskandr/parakeet/issues/671">#671</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.8 → v1.55.9</code>, commit <code>d91337bc</code>, frontend/AD bug-fix release with zero backend codegen changes; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps): A100 (<code>a2-highgpu-1g</code>, Flex-start) showed neutral warm performance across all 161 arms (<code>6</code> arms <code>&lt;-5%</code>, <code>5</code> minor <code>+5–11%</code> jitter under default; <code>12</code> arms <code>&lt;-5%</code>, <code>4</code> <code>+5–7%</code> jitter under <code>PARAKEET_BLAS=0</code>), with A100 suite compile <code>+0.96%</code> default (<code>+2.21 s</code>) and <code>-4.17%</code> <code>BLAS=0</code> (<code>-7.17 s</code>). Matched 32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>) recorded median warm delta <code>+1.09%</code> default and <code>+1.27%</code> <code>BLAS=0</code> across all 205 arms, with CPU suite compile <code>+0.13%</code> default (<code>+0.20 s</code>) and <code>+1.22%</code> <code>BLAS=0</code> (<code>+1.86 s</code>) after repeating an initial CPU attempt where multi-tenant GCE host contention on two shards slowed external comparators (<code>Numba</code> <code>+3,204%</code>, <code>torch.compile</code> <code>+2,754%</code>) and <code>BLAS=0</code> shard-2 arms (<code>+19.6%</code> despite identical generated C, flipping to <code>-2.40%</code> on the clean repeat).</li>
+</ul>
 <h2 id="1558">1.55.8<a class="headerlink" href="#1558" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added <code>O(N)</code> static buffer-distinctness analysis (<code>_compute_fresh_bufs</code> and <code>_analyze_parloop_distinct_bufs</code> in <code>parakeet/backends/c.py</code>) emitting <code>PARAKEET_RESTRICT</code> (<code>__restrict__</code> / <code>__restrict</code> in <code>parakeet/backends/runtime_c.py</code>) on CPU <code>ParLoop</code> buffer pointers proven non-overlapping under C99 §6.7.3.1, unlocking aggressive C compiler auto-vectorization and loop-invariant load hoisting on multi-buffer kernels such as 2-D ping-pong stencils, Sinkhorn iterations, and sparse/ragged pipelines without regressing compile time on large multi-layer graphs (<a href="https://github.com/iskandr/parakeet/issues/653">#653</a>).</li>

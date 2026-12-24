@@ -27,7 +27,7 @@
     
     
       
-        <title>Language & types - Parakeet v1.55.8</title>
+        <title>Language & types - Parakeet v1.55.9</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.8" class="md-header__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.9" class="md-header__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.8
+            Parakeet v1.55.9
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.8" class="md-nav__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.9" class="md-nav__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.8
+    Parakeet v1.55.9
   </label>
   
     <div class="md-nav__source">
@@ -2036,7 +2036,7 @@ for backend and autodiff boundaries).</p>
 </tr>
 <tr>
 <td><strong>Control flow</strong></td>
-<td><code>if</code> / <code>elif</code> / <code>else</code>, scalar <code>match</code> / <code>case</code>, chained comparisons, <code>for</code>, <code>while</code>, loop <code>else</code>, <code>break</code>, <code>continue</code>, early <code>return</code>, <code>:=</code></td>
+<td><code>if</code> / <code>elif</code> / <code>else</code>, scalar <code>match</code> / <code>case</code>, chained comparisons, <code>for</code>, <code>while</code>, loop <code>else</code>, <code>break</code>, <code>continue</code>, early <code>return</code>, <code>:=</code> (including filtered comprehensions and short-circuit <code>if</code>/<code>while</code>)</td>
 </tr>
 <tr>
 <td><strong>Functions &amp; scope</strong></td>
@@ -2048,7 +2048,7 @@ for backend and autodiff boundaries).</p>
 </tr>
 <tr>
 <td><strong>Compile-time structs &amp; containers</strong></td>
-<td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, local <code>[]</code> / <code>set()</code> / <code>defaultdict</code> (homogeneous keys), <a href="../api/#parakeet.FrozenHashTable"><code>FrozenHashTable</code></a>, <a href="../api/#parakeet.SortedIndex"><code>SortedIndex</code></a></td>
+<td><code>@dataclass</code>, <code>NamedTuple</code>, plain Python classes, <code>par.nn.Module</code>, fixed string-key <code>dict</code>, <code>tuple</code>, mutable local <code>[]</code> / <code>set()</code> / <code>{}</code> / <code>dict()</code> / <code>defaultdict</code> (homogeneous keys), <a href="../api/#parakeet.FrozenHashTable"><code>FrozenHashTable</code></a>, <a href="../api/#parakeet.SortedIndex"><code>SortedIndex</code></a></td>
 </tr>
 </tbody>
 </table>
@@ -2088,7 +2088,7 @@ for backend and autodiff boundaries).</p>
 <p>A tuple of types passed to <code>isinstance</code> can contain a union. For example,
 <code>isinstance(x, (str, int | float))</code> accepts a string, integer or float
 when the input type is known during specialization.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.8/parakeet/lib/builtins_lib.py#L541">Type matching</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.9/parakeet/lib/builtins_lib.py#L547">Type matching</a>
 checks nested alternatives from left to right.</p>
 <p>Parakeet separates <strong>static type/layout structure</strong> (which enters the
 specialization cache key) from <strong>dynamic runtime extents</strong> (so one compiled
@@ -2214,7 +2214,12 @@ away during elaboration rather than allocating copies.</p>
 <tr>
 <td><code>par.FrozenHashTable</code> / <code>par.SortedIndex</code></td>
 <td>Compiled open-addressing hash table / sorted key lookup</td>
-<td>Compiled joins, membership queries, and runtime dict comprehensions</td>
+<td>Compiled joins, membership queries, and runtime dict comprehensions (<code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, <code>iter</code>, <code>sorted</code>, <code>bool</code>)</td>
+</tr>
+<tr>
+<td>Mutable local <code>{}</code> / <code>dict()</code></td>
+<td>Compiled dynamic open-addressing hash table + parallel value buffer</td>
+<td>Homogeneous scalar, tuple, or byte keys; supports <code>d[k] = v</code>, <code>+=</code>, <code>get</code>, <code>in</code>, <code>pop</code>, <code>del</code>, <code>clear</code>, <code>len</code>, <code>bool</code>, <code>.keys()</code>, <code>.values()</code>, <code>.items()</code>, <code>iter</code>, <code>sorted</code>, and Python <code>dict</code> return</td>
 </tr>
 <tr>
 <td>Numeric lists &amp; local <code>[]</code></td>
