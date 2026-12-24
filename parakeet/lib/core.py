@@ -630,7 +630,16 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     el.loop_depth -= 1
 
   if is_tuple:
-    mapped_vals = _tuple_map(el, shape, lambda idx: _extract_map_leaves(el, fn(idx), out_tree), tuple_specs, what)
+    ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None
+    blk_has_callsub = ssa_ad_on and any(isinstance(st, CallSub) for st in walk_stmts(blk))
+    mapped_vals = _tuple_map(
+      el,
+      shape,
+      lambda idx: _extract_map_leaves(el, fn(idx), out_tree),
+      tuple_specs,
+      what,
+      use_for_nest=blk_has_callsub,
+    )
     return _rebuild_map_tree(out_tree, mapped_vals)
 
   if isinstance(r, Expr):
@@ -760,7 +769,7 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
   return target
 
 
-def _tuple_map(el, shape, fn, specs, what):
+def _tuple_map(el, shape, fn, specs, what, *, use_for_nest: bool = False):
   """Stack tuple outputs, using the first lane once to discover dependent dimensions."""
 
   def allocate(first=None):
@@ -797,7 +806,24 @@ def _tuple_map(el, shape, fn, specs, what):
 
   if all(spec[0] == "s" or all(dim is not None for dim in spec[2]) for spec in specs):
     outs = allocate()
-    el.loop_nest(shape, lambda idx: store(outs, idx, fn(tuple(idx))))
+    if use_for_nest:
+
+      def _emit_for_nest(ax_i: int, cur_idx: tuple):
+        if ax_i == len(shape):
+          store(outs, cur_idx, fn(cur_idx))
+          return
+        v = Var("mi", I)
+        el.nonneg.add(v.uid)
+        el.upper[v.uid] = shape[ax_i]
+        sc = el.new_scope("loop")
+        fb: list = []
+        with el.in_block(fb, sc, loop=True):
+          _emit_for_nest(ax_i + 1, cur_idx + (v,))
+        el.emit(ForRange(v, ZERO, shape[ax_i], ONE, fb, sc))
+
+      _emit_for_nest(0, ())
+    else:
+      el.loop_nest(shape, lambda idx: store(outs, idx, fn(tuple(idx))))
     return outs
 
   from ..syntax.ir import If
@@ -818,7 +844,18 @@ def _tuple_map(el, shape, fn, specs, what):
       idx = el.unravel(ops.iadd(flat[0], 1), shape)
       store(outs, idx, fn(idx))
 
-    el.index_map((el.tmp(ops.isub(total, 1), "rest"),), rest, ordered=not el.can_parallel(shape))
+    rest_n = el.tmp(ops.isub(total, 1), "rest")
+    if use_for_nest:
+      fv = Var("mf", I)
+      el.nonneg.add(fv.uid)
+      el.upper[fv.uid] = rest_n
+      fsc = el.new_scope("loop")
+      fblk: list = []
+      with el.in_block(fblk, fsc, loop=True):
+        rest((fv,))
+      el.emit(ForRange(fv, ZERO, rest_n, ONE, fblk, fsc))
+    else:
+      el.index_map((rest_n,), rest, ordered=not el.can_parallel(shape))
     for target, out in zip(targets, outs):
       el.assign_target(target, out)
   with el.in_block(none):

@@ -224,11 +224,15 @@ def _qr_2d(a, mode="reduced"):
   return Q[:, :k], R[:k, :]
 
 
+def _qr_3d(a, mode="reduced"):
+  return _adverbs.map(lambda mat: _qr_2d(mat, mode), a)
+
+
 @source(np.linalg.qr)
 def qr(a, mode="reduced"):
   """Householder QR factorization ``a == Q @ R`` (2-d or batched 3-d)."""
   if a.ndim == 3:
-    return _adverbs.map(lambda mat: _qr_2d(mat, mode), a)
+    return _qr_3d(a, mode)
   return _qr_2d(a, mode)
 
 
@@ -667,3 +671,120 @@ def _svd_2d_vjp(a, full_matrices=True, compute_uv=True):
     return dA, None, None
 
   return (U, S, Vt), pullback
+
+
+def _sym_upper(M):
+  """Symmetric matrix copying upper triangle (including diagonal) of ``M`` to lower triangle."""
+  n = M.shape[0]
+  idx = np.arange(n)
+  upper = idx[:, None] <= idx[None, :]
+  return np.where(upper, M, M.T)
+
+
+def _skew_lower(M):
+  """Skew-symmetric matrix ``tril(M, -1) - tril(M, -1).T``."""
+  n = M.shape[0]
+  idx = np.arange(n)
+  lower = idx[:, None] > idx[None, :]
+  L = np.where(lower, M, M.dtype.type(0.0))
+  return L - L.T
+
+
+def _qr_2d_pullback(af, Q, R, dQ, dR, mode="reduced"):
+  m, n = af.shape[0], af.shape[1]
+  if m >= n:
+    Q_k = Q[:, :n]
+    R_k = R[:n, :]
+    dQ_eff = dQ[:, :n]
+    dR_k = dR[:n, :]
+    if mode == "complete" and m > n:
+      Q_2 = Q[:, n:]
+      dQ_2 = dQ[:, n:]
+      dQ_eff = dQ_eff - Q_2 @ (dQ_2.T @ Q_k)
+    M = dR_k @ R_k.T - Q_k.T @ dQ_eff
+    rhs = dQ_eff + Q_k @ _sym_upper(M)
+    return _solve_2d(R_k, rhs.T).T
+  R_1 = R[:, :m]
+  dR_1 = dR[:, :m]
+  dR_2 = dR[:, m:]
+  A_2 = af[:, m:]
+  dA_2 = Q @ dR_2
+  dQ_eff = dQ + A_2 @ dR_2.T
+  M = dR_1 @ R_1.T - Q.T @ dQ_eff
+  rhs = dQ_eff + Q @ _sym_upper(M)
+  dA_1 = _solve_2d(R_1, rhs.T).T
+  return np.concatenate((dA_1, dA_2), axis=1)
+
+
+@_adverbs.vjp_for(_qr_2d)
+def _qr_2d_vjp(a, mode="reduced"):
+  Q, R = _qr_2d(a, mode)
+  af = _as_float_mat(a)
+
+  def pullback(g):
+    dQ, dR = g
+    return _qr_2d_pullback(af, Q, R, dQ, dR, mode), None
+
+  return (Q, R), pullback
+
+
+@_adverbs.vjp_for(_qr_3d)
+def _qr_3d_vjp(a, mode="reduced"):
+  Q, R = _qr_3d(a, mode)
+  af = a.copy() if a.dtype == np.float32 else a.astype(np.float64)
+
+  def pullback(g):
+    dQ, dR = g
+    dA = _adverbs.map(lambda ai, qi, ri, dqi, dri: _qr_2d_pullback(ai, qi, ri, dqi, dri, mode), af, Q, R, dQ, dR)
+    return dA, None
+
+  return (Q, R), pullback
+
+
+def _qr_2d_jvp_one(a, da, mode="reduced"):
+  Q, R = _qr_2d(a, mode)
+  af = _as_float_mat(a)
+  m, n = af.shape[0], af.shape[1]
+  dt = Q.dtype
+  daf = da.astype(dt)
+  if m >= n:
+    Q_k = Q[:, :n]
+    R_k = R[:n, :]
+    X = _solve_2d(R_k.T, daf.T).T
+    B = Q_k.T @ X
+    omega = _skew_lower(B)
+    idx = np.arange(n)
+    dR_k = np.where(idx[:, None] <= idx[None, :], (B - omega) @ R_k, dt.type(0.0))
+    dQ_k = X - Q_k @ (B - omega)
+    if mode == "complete" and m > n:
+      Q_2 = Q[:, n:]
+      dQ_2 = -Q_k @ (dQ_k.T @ Q_2)
+      dQ_full = np.concatenate((dQ_k, dQ_2), axis=1)
+      dR_full = np.concatenate((dR_k, np.zeros((m - n, n), dtype=dt)), axis=0)
+      return Q, R, dQ_full, dR_full
+    return Q, R, dQ_k, dR_k
+  R_1 = R[:, :m]
+  A_2 = af[:, m:]
+  da_1 = daf[:, :m]
+  da_2 = daf[:, m:]
+  X = _solve_2d(R_1.T, da_1.T).T
+  B = Q.T @ X
+  omega = _skew_lower(B)
+  idx = np.arange(m)
+  dR_1 = np.where(idx[:, None] <= idx[None, :], (B - omega) @ R_1, dt.type(0.0))
+  dQ = X - Q @ (B - omega)
+  dR_2 = dQ.T @ A_2 + Q.T @ da_2
+  dR = np.concatenate((dR_1, dR_2), axis=1)
+  return Q, R, dQ, dR
+
+
+@_adverbs.jvp_for(_qr_2d)
+def _qr_2d_jvp(a, mode, da, _dmode):
+  Q, R, dQ, dR = _qr_2d_jvp_one(a, da, mode)
+  return (Q, R), (dQ, dR)
+
+
+@_adverbs.jvp_for(_qr_3d)
+def _qr_3d_jvp(a, mode, da, _dmode):
+  Q, R, dQ, dR = _adverbs.map(lambda ai, dai: _qr_2d_jvp_one(ai, dai, mode), a, da)
+  return (Q, R), (dQ, dR)

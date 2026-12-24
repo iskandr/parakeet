@@ -1210,12 +1210,45 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
   finally:
     el._ssa_ad_ctx = ctx
   with el.in_block(sub_block, sub_scope):
-    out_results, out_call_vars, outer_out = _pack_callsub_outputs(el, raw_out, param_buf_uids)
+    sub_def_uids = {v.uid for st in ir.walk_stmts(sub_block) for v in ir.stmt_defs(st)}
+    exported_dims: dict[int, Var] = {}
+    dim_results: list[Expr | ArrayResult] = []
+    dim_call_vars: list[Var] = []
+    out_results, out_call_vars, outer_out = _pack_callsub_outputs(
+      el, raw_out, param_buf_uids, sub_def_uids, exported_dims, dim_results, dim_call_vars
+    )
     out_leaves, out_spec = flatten_tree(outer_out)
     n_outputs = len(out_call_vars)
 
-  _capture_sub_free_vars(sub_block, out_results, sub_params, call_args)
-  sub_fn = Function(f"cjvp_{getattr(fn, 'name', 'fn')}", sub_params, sub_block, out_results, sub_scope, loc=el.loc())
+  # Map each exported dynamic output dimension back to the (stmt_out_pos, axis) that owns it
+  arr_out_by_pos: dict[int, ArrayVal] = {}
+  _pos = 0
+  for ol in out_leaves:
+    if isinstance(ol, ArrayVal):
+      arr_out_by_pos[_pos] = ol
+      _pos += 1
+    elif isinstance(ol, Expr):
+      _pos += 1
+  dim_var_to_src: list[tuple[int, int]] = []
+  for dv in dim_call_vars:
+    src_pair: tuple[int, int] | None = None
+    for op_i, oa in arr_out_by_pos.items():
+      for ax_i, d in enumerate(oa.shape):
+        if isinstance(d, Var) and d.uid == dv.uid:
+          src_pair = (op_i, ax_i)
+          break
+      if src_pair is not None:
+        break
+    assert src_pair is not None
+    dim_var_to_src.append(src_pair)
+
+  all_sub_results = [*out_results, *dim_results]
+  all_call_outs = [*out_call_vars, *dim_call_vars]
+  n_dim_res = len(dim_call_vars)
+  _capture_sub_free_vars(sub_block, all_sub_results, sub_params, call_args)
+  sub_fn = Function(
+    f"cjvp_{getattr(fn, 'name', 'fn')}", sub_params, sub_block, all_sub_results, sub_scope, loc=el.loc()
+  )
 
   def _ssa_jvp_rule(jvp_builder, stmt: ssa.CustomAD, out_block: list[ssa.Stmt]) -> None:
     j_params: list[Var | ArrayParam] = []
@@ -1317,6 +1350,27 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
                 j_ir_results.append(te)
               out_pairs_idx.append((stmt_out_pos, p_idx, t_idx))
               stmt_out_pos += 1
+          # Export dynamic output dimensions matching EVERY residual in stmt.residuals
+          # (both dim_call_vars from _pack_callsub_outputs and extra_res_vals from ssa_emit._export_dim)
+          p_idx_by_out_pos = {op_i: p_i for op_i, p_i, _ in out_pairs_idx}
+          res_uid_to_src: dict[int, tuple[int, int]] = {}
+          for op_i, orig_o in enumerate(stmt.outputs):
+            if orig_o.is_tensor and isinstance(orig_o.ty, TensorType):
+              for ax_i, d in enumerate(orig_o.ty.shape):
+                if isinstance(d, ssa.Val) and d.uid not in res_uid_to_src:
+                  res_uid_to_src[d.uid] = (op_i, ax_i)
+          dim_res_pairs: list[tuple[ssa.Val, int]] = []
+          for r_k, r_val in enumerate(stmt.residuals):
+            src_pair = res_uid_to_src.get(r_val.uid)
+            if src_pair is None and r_k < len(dim_var_to_src):
+              src_pair = dim_var_to_src[r_k]
+            if src_pair is not None:
+              op_i, ax_i = src_pair
+              pr = j_ir_results[p_idx_by_out_pos[op_i]]
+              assert isinstance(pr, ArrayResult)
+              d_idx = len(j_ir_results)
+              j_ir_results.append(pr.shape[ax_i])
+              dim_res_pairs.append((r_val, d_idx))
     finally:
       el._ssa_ad_ctx = saved_ssa_ctx
 
@@ -1379,23 +1433,28 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
             spliced_results.append(rv)
         else:
           spliced_results.append(subst_ssa_expr(r, vm, sm))
-      wrap_outs_list: list[ssa.Val] = [None] * len(spliced_results)  # type: ignore[list-item]
+      wrap_outs_list: list[ssa.Val] = []
+      wrap_yields_list: list[ir.Expr] = []
       for out_pos, p_idx, t_idx in out_pairs_idx:
         orig_o = stmt.outputs[out_pos]
-        wrap_outs_list[p_idx] = orig_o
+        wrap_outs_list.append(orig_o)
+        wrap_yields_list.append(spliced_results[p_idx])
         if t_idx is not None:
           do = ssa.Val(f"d_{orig_o.name}", orig_o.ty)
-          wrap_outs_list[t_idx] = do
+          wrap_outs_list.append(do)
+          wrap_yields_list.append(spliced_results[t_idx])
           jvp_builder.tang_ssa[orig_o.uid] = do
+      res_vals = tuple(r_val for r_val, _ in dim_res_pairs)
+      res_yields = tuple(spliced_results[d_idx] for _, d_idx in dim_res_pairs)
       out_block.append(
         ssa.CustomAD(
           name=f"{stmt.name}_jvp",
           inputs=tuple(a for a in j_ssa_actuals if isinstance(a, ir.Expr)),
           outputs=tuple(wrap_outs_list),
           primal_body=[*pre_bridges, *spliced],
-          primal_yields=tuple(spliced_results),
-          residuals=(),
-          residual_yields=(),
+          primal_yields=tuple(wrap_yields_list),
+          residuals=res_vals,
+          residual_yields=res_yields,
           vjp_rule=None,
           jvp_rule=None,
         )
@@ -1413,9 +1472,12 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
       spliced = _clone_ssa_block(j_ssa_fn.body, vm, sm, suffix="_cjr")
       spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in j_ssa_fn.results]
 
-      # Bind stmt.outputs to spliced primals via Checkpoint (so original ssa.Val uids remain defined!)
+      # Bind exported dims first, then stmt.outputs & tangents via Checkpoint
       ck_results: list[ssa.Val] = []
       ck_yields: list[ssa.Val | ir.Expr] = []
+      for r_val, d_idx in dim_res_pairs:
+        ck_results.append(r_val)
+        ck_yields.append(spliced_results[d_idx])
       for out_pos, p_idx, t_idx in out_pairs_idx:
         orig_o = stmt.outputs[out_pos]
         ck_results.append(orig_o)
@@ -1433,11 +1495,11 @@ def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_ar
     "custom_ad",
     getattr(fn, "name", getattr(fn, "__name__", "custom_jvp")),
     n_outputs,
-    0,
+    n_dim_res,
     None,
     _ssa_jvp_rule,
   )
-  el.emit(ir.CallSub(sub_idx, tuple(call_args), tuple(out_call_vars)))
+  el.emit(ir.CallSub(sub_idx, tuple(call_args), tuple(all_call_outs)))
   return outer_out
 
 

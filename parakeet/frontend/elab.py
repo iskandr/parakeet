@@ -43,7 +43,7 @@ from ..errors import (
   TypeInferenceError,
   UnsupportedError,
 )
-from ..ndtypes import Bool, BufType, Float32, Float64, ScalarType, WeakBool, WeakFloat, WeakInt, join
+from ..ndtypes import Bool, BufType, Float32, Float64, Int64, ScalarType, UInt64, WeakBool, WeakFloat, WeakInt, join
 from ..ragged import RaggedArray
 from ..syntax import ops
 from ..syntax.ir import (
@@ -2125,8 +2125,22 @@ class Elaborator(ArrayMixin):
     if isinstance(target, ast.Name):
       self.bind(target.id, v)
     elif isinstance(target, (ast.Tuple, ast.List)):
-      if any(isinstance(e, ast.Starred) for e in target.elts):
-        raise self.error(UnsupportedError, "starred assignment targets are not supported", target)
+      star_positions = [i for i, e in enumerate(target.elts) if isinstance(e, ast.Starred)]
+      if star_positions:
+        if len(star_positions) > 1:
+          raise self.error(StaticValueError, "multiple starred expressions in assignment", target)
+        star_idx = star_positions[0]
+        pre = target.elts[:star_idx]
+        star_node = target.elts[star_idx]
+        assert isinstance(star_node, ast.Starred)
+        post = target.elts[star_idx + 1 :]
+        pre_vals, mid_val, post_vals = self.unpack_starred(v, len(pre), len(post), target)
+        for t, x in zip(pre, pre_vals):
+          self.assign(t, x)
+        self.assign(star_node.value, mid_val)
+        for t, x in zip(post, post_vals):
+          self.assign(t, x)
+        return
       parts = self.unpack(v, len(target.elts), target)
       for t, x in zip(target.elts, parts):
         self.assign(t, x)
@@ -2263,6 +2277,14 @@ class Elaborator(ArrayMixin):
     self.bind(root_name, _rebuild(root_val, attrs, v))
 
   def unpack(self, v, n: int, node=None) -> list:
+    if isinstance(v, ListVal):
+      v = tuple(v.items)
+    elif isinstance(v, VecVal):
+      v = self.vec_to_array(v)
+    elif isinstance(v, FixedListVal):
+      v = self.fixed_list_to_array(v)
+    elif isinstance(v, RangeVal):
+      v = self.range_array(v)
     if isinstance(v, tuple):
       if len(v) != n:
         raise self.error(
@@ -2281,10 +2303,57 @@ class Elaborator(ArrayMixin):
       return [self.getitem(v, Const(k, I)) for k in range(n)]
     raise self.error(TypeInferenceError, f"cannot unpack {describe(v)}", node)
 
+  def unpack_starred(self, v, n_pre: int, n_post: int, node=None) -> tuple[list, Any, list]:
+    """Unpack ``a, *mid, b = v`` for tuples, static lists, ranges, vecs, and arrays."""
+    min_len = n_pre + n_post
+    if isinstance(v, ListVal):
+      v = tuple(v.items)
+    elif isinstance(v, VecVal):
+      v = self.vec_to_array(v)
+    elif isinstance(v, FixedListVal):
+      v = self.fixed_list_to_array(v)
+    elif isinstance(v, RangeVal):
+      v = self.range_array(v)
+    if isinstance(v, tuple):
+      if len(v) < min_len:
+        raise self.error(
+          StaticValueError,
+          f"not enough values to unpack (expected at least {min_len}, got {len(v)})",
+          node,
+        )
+      end = len(v) - n_post
+      pre_vals = list(v[:n_pre])
+      mid_items = list(v[n_pre:end])
+      post_vals = list(v[end:])
+      mid_val = ListVal(mid_items, loop_depth=self.loop_depth, branch_depth=len(self.if_stack))
+      return pre_vals, mid_val, post_vals
+    if isinstance(v, ArrayVal) and v.rank >= 1:
+      dim = v.shape[0]
+      if isinstance(dim, Const):
+        if dim.value < min_len:
+          raise self.error(
+            StaticValueError,
+            f"not enough values to unpack (expected at least {min_len}, got {dim.value})",
+            node,
+          )
+      elif min_len > 0:
+        self.check(
+          cmp("ge", dim, Const(min_len, I)),
+          "ValueError",
+          f"not enough values to unpack (expected at least {min_len}, got {{0}})",
+          dim,
+        )
+      pre_vals = [self.getitem(v, Const(k, I)) for k in range(n_pre)]
+      mid_end = None if n_post == 0 else isub(dim, Const(n_post, I))
+      mid_val = self.getitem(v, slice(Const(n_pre, I), mid_end, None))
+      post_vals = [self.getitem(v, isub(dim, Const(n_post - k, I))) for k in range(n_post)]
+      return pre_vals, mid_val, post_vals
+    raise self.error(TypeInferenceError, f"cannot unpack {describe(v)}", node)
+
   def exec_Assign(self, node: ast.Assign) -> bool:
     prev_force = self._force_list_node
     if (
-      isinstance(node.value, ast.List)
+      isinstance(node.value, (ast.List, ast.ListComp))
       and len(node.targets) == 1
       and isinstance(node.targets[0], ast.Name)
       and node.targets[0].id in self.frame.src.mutated_list_names()
@@ -4355,6 +4424,39 @@ class Elaborator(ArrayMixin):
     self.emit(Assign(length, Const(len(init_items), I)))
     return VecVal(buf, length, cap, elt, slot, self.scope)
 
+  def _alloc_vec_from_array(self, arr: ArrayVal, elt: ScalarType, hint_key=None) -> VecVal:
+    """Materialize a 1-d :class:`ArrayVal` into a growable :class:`VecVal`."""
+    elt = elt.strong
+    if hint_key is not None and hint_key not in self.state.hints:
+      self.state.hints[hint_key] = elt
+    src = self.as_concrete(arr) if arr.buf is None and arr.cost > 4 else arr
+    self.consume(src)
+    n = self.tmp(src.shape[0], "vec_n")
+    init_cap = self.tmp(ops.imax(Const(8, I), n), "vec_icap")
+    buf = Var("vec_buf", BufType(elt))
+    slot = Var("vec_keep", BufType(elt))
+    length = Var("vec_len", I)
+    cap = Var("vec_cap", I)
+    for v in (buf, slot, length, cap):
+      self.mutables.add(v.uid)
+    self.nonneg.add(length.uid)
+    self.nonneg.add(cap.uid)
+    self.scope.owned.append(slot)
+    self.emit(Alloc(buf, init_cap, zero=False))
+    self.emit(Assign(slot, buf))
+    self.emit(Assign(cap, init_cap))
+    ci = Var("vi", I)
+    self.nonneg.add(ci.uid)
+    self.upper[ci.uid] = n
+    cp_scope = Scope("loop")
+    cp_body: list = []
+    with self.in_block(cp_body, cp_scope, loop=True):
+      self.emit(Store(buf, ci, cast(self.elem(src, (ci,)), elt)))
+      self.emit(ReleaseScope(cp_scope))
+    self.emit(ForRange(ci, ZERO, n, ONE, cp_body, cp_scope, simd=True))
+    self.emit(Assign(length, n))
+    return VecVal(buf, length, cap, elt, slot, self.scope)
+
   def list_append(self, lst: ListVal, value) -> None:
     if self.loop_depth > lst.loop_depth or len(self.if_stack) > lst.branch_depth:
       sv = self.as_scalar(value, "list.append() element")
@@ -5185,6 +5287,28 @@ class Elaborator(ArrayMixin):
         types = (WeakFloat, WeakFloat)
     try:
       ins, out = prims.resolve(uf, types, python)
+      if dtype is None and uf.kind == "cmp" and not all_weak and len(vals) == 2:
+        # Preserve NumPy 2 exact value-range comparisons when a weak Python int
+        # (int64?) is compared against a strong integer whose range may not hold
+        # the runtime or out-of-range constant value (e.g. uint8 < -1, uint64 == -1).
+        # Keep narrow (st, st) comparisons when the weak operand is an in-range
+        # constant so byte-width SIMD codegen stays unchanged.
+        t0, t1 = types
+        if (t0.weak and t0.kind == "i" and not t1.weak and t1.kind in "iu") or (
+          t1.weak and t1.kind == "i" and not t0.weak and t0.kind in "iu"
+        ):
+          w_idx, s_idx = (0, 1) if t0.weak else (1, 0)
+          w_val = vals[w_idx]
+          st = types[s_idx]
+          ii = np.iinfo(st.dtype)
+          in_range_const = (
+            isinstance(w_val, Const) and not isinstance(w_val.value, bool) and ii.min <= int(w_val.value) <= ii.max
+          )
+          if not in_range_const:
+            if st.kind == "u" and st.bits == 64:
+              ins = (Int64, UInt64) if w_idx == 0 else (UInt64, Int64)
+            else:
+              ins = (Int64, Int64)
       if dtype is not None and out.strong != dtype:
         ins, out = prims.resolve(uf, (dtype,) * len(types), False)
         for idx_i, (orig_t, target_t) in enumerate(zip(types, ins)):
@@ -6442,7 +6566,13 @@ class Elaborator(ArrayMixin):
     return bind_and(keep)(item)
 
   def eval_ListComp(self, node: ast.ListComp):
-    return self._comprehension(node, node.elt)
+    hint_key = (self.frame.path, id(node), "vec_elt")
+    vec_elt = self.hint_get(hint_key)
+    arr = self._comprehension(node, node.elt)
+    if vec_elt is not None or self._force_list_node is node:
+      if isinstance(arr, ArrayVal) and arr.rank == 1:
+        return self._alloc_vec_from_array(arr, vec_elt or arr.elt, hint_key=hint_key)
+    return arr
 
   def eval_GeneratorExp(self, node: ast.GeneratorExp):
     return self._comprehension(node, node.elt)

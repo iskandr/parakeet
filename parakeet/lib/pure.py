@@ -120,16 +120,28 @@ def cross(a, b):
 
 
 @source(np.convolve)
-def convolve(a, v):
-  """Full discrete convolution of two 1-d arrays."""
+def convolve(a, v, mode="full"):
+  """Discrete linear convolution of two 1-d arrays (``mode`` in ``'full'``, ``'same'``, ``'valid'``)."""
   n = len(a)
   m = len(v)
   if n == 0:
     raise ValueError("a cannot be empty")
   if m == 0:
     raise ValueError("v cannot be empty")
+  if mode == "full":
+    out_len = n + m - 1
+    offset = 0
+  elif mode == "same":
+    out_len = max(n, m)
+    offset = (min(n, m) - 1) // 2
+  elif mode == "valid":
+    out_len = max(n, m) - min(n, m) + 1
+    offset = min(n, m) - 1
+  else:
+    raise ValueError("mode must be 'full', 'same', or 'valid'")
 
-  def at(k):
+  def at(r):
+    k = r + offset
     lo = max(0, k - m + 1)
     hi = min(k + 1, n)
     total = a[0] * v[0] * 0
@@ -137,7 +149,67 @@ def convolve(a, v):
       total += a[i] * v[k - i]
     return total
 
-  return imap(at, n + m - 1)
+  return imap(at, out_len)
+
+
+@source()
+def _mul_mod(a, b, m):
+  """Overflow-safe ``(a * b) % m`` for positive 64-bit ``m``."""
+  if m <= 3037000499:
+    return (a * b) % m
+  res = 0
+  x = a % m
+  y = b % m
+  while y > 0:
+    if (y & 1) != 0:
+      res += x
+      if res >= m:
+        res -= m
+    x += x
+    if x >= m:
+      x -= m
+    y >>= 1
+  return res
+
+
+@source()
+def _pow_mod(base, exp, mod):
+  """Three-argument modular exponentiation ``pow(base, exp, mod)`` matching Python semantics."""
+  if mod == 0:
+    raise ValueError("pow() 3rd argument cannot be 0")
+  neg_mod = mod < 0
+  m = -mod if neg_mod else mod
+  if m == 1:
+    return 0
+  b = base % m
+  e = exp
+  if e < 0:
+    # Extended Euclidean algorithm for modular inverse of b mod m
+    old_r = m
+    r = b
+    old_t = 0
+    t = 1
+    while r != 0:
+      q = old_r // r
+      nxt_r = old_r - q * r
+      old_r = r
+      r = nxt_r
+      nxt_t = old_t - q * t
+      old_t = t
+      t = nxt_t
+    if old_r != 1:
+      raise ValueError("base is not invertible for the given modulus")
+    b = old_t % m
+    e = -e
+  res = 1 % m
+  while e > 0:
+    if (e & 1) != 0:
+      res = _mul_mod(res, b, m)
+    b = _mul_mod(b, b, m)
+    e >>= 1
+  if neg_mod and res != 0:
+    return res - m
+  return res
 
 
 @source(np.histogram)
