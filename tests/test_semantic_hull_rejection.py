@@ -193,9 +193,9 @@ def _fn_mutual_b(n):
   return _fn_mutual_a(n - 1)
 
 
-def _fn_int_dict(x):
-  d = {1: 2.0}
-  return x + d[1]
+def _fn_float_dict(x):
+  d = {1.5: 2.0}
+  return x + d[1.5]
 
 
 def _fn_dynamic_dict_key(i):
@@ -268,7 +268,7 @@ def _fn_identity(x):
     (_fn_class_stmt, (np.ones(4),), UnsupportedError),
     (_fn_direct_recursion, (5,), UnsupportedError),
     (_fn_mutual_a, (5,), UnsupportedError),
-    (_fn_int_dict, (np.ones(4),), StaticValueError),
+    (_fn_float_dict, (np.ones(4),), UnsupportedError),
     (_fn_dynamic_dict_key, (0,), StaticValueError),
     (_fn_hetero_list_runtime_index, (np.zeros(4, dtype=np.int64),), CompileError),
     (_fn_branch_array_vs_none, (True, np.ones(4)), CompileError),

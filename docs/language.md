@@ -25,10 +25,10 @@ for backend and autodiff boundaries).
 | Area | Supported features |
 |---|---|
 | **Arrays & math** | `np.ndarray`, views/slices/broadcasts, ufuncs, `np.einsum`, `np.linalg`, `np.random`, [`RaggedArray`](api.md#parakeet.RaggedArray), [`MaskedArray`](api.md#parakeet.arrow.MaskedArray), [`EncodedArray`](api.md#parakeet.EncodedArray), [`BitPackedArray`](api.md#parakeet.BitPackedArray), [`par.*` operators](operators.md) |
-| **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` |
+| **Control flow** | `if` / `elif` / `else`, scalar `match` / `case`, chained comparisons, `for`, `while`, loop `else`, `break`, `continue`, early `return`, `:=` (including filtered comprehensions and short-circuit `if`/`while`) |
 | **Functions & scope** | Nested `def`, `lambda`, closures, live globals, `*args` / `**kwargs`, `functools.partial`, `operator.*` |
 | **Comprehensions & builtins** | Array/ragged/dict/set comprehensions, `range`, `zip`, `enumerate`, `itertools`, `sorted(..., reverse=...)`, `assert`, `raise` (literal message), compile-time `str` / f-strings |
-| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, local `[]` / `set()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) |
+| **Compile-time structs & containers** | `@dataclass`, `NamedTuple`, plain Python classes, `par.nn.Module`, fixed string-key `dict`, `tuple`, mutable local `[]` / `set()` / `{}` / `dict()` / `defaultdict` (homogeneous keys), [`FrozenHashTable`](api.md#parakeet.FrozenHashTable), [`SortedIndex`](api.md#parakeet.SortedIndex) |
 
 ### Not supported (`UnsupportedError` / `TypeError`)
 
@@ -47,7 +47,7 @@ for backend and autodiff boundaries).
 A tuple of types passed to `isinstance` can contain a union. For example,
 `isinstance(x, (str, int | float))` accepts a string, integer or float
 when the input type is known during specialization.
-[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.8/parakeet/lib/builtins_lib.py#L541)
+[Type matching](https://github.com/iskandr/parakeet/blob/v1.55.9/parakeet/lib/builtins_lib.py#L547)
 checks nested alternatives from left to right.
 
 Parakeet separates **static type/layout structure** (which enters the
@@ -113,7 +113,8 @@ away during elaboration rather than allocating copies.
 | `par.EncodedArray` | Integer `codes` + `domain` + optional `valid` | Dictionary-encoded Arrow arrays & pandas `Categorical` (`col == "label"`, `.static_strings()`) |
 | `par.BitPackedArray` / `PackedRows` | Packed 1-, 2-, or 4-bit word views | `packed_hamming`, `packed_tanimoto`, `rolling_codes`, `reverse_complement_words` |
 | `par.Alphabet` / `par.Vocab` | 256-entry L1-resident categorical LUT | Fast sequence and token encoding (`DNA[seq]`, `vocab.encode(text)`) |
-| `par.FrozenHashTable` / `par.SortedIndex` | Compiled open-addressing hash table / sorted key lookup | Compiled joins, membership queries, and runtime dict comprehensions |
+| `par.FrozenHashTable` / `par.SortedIndex` | Compiled open-addressing hash table / sorted key lookup | Compiled joins, membership queries, and runtime dict comprehensions (`.keys()`, `.values()`, `.items()`, `iter`, `sorted`, `bool`) |
+| Mutable local `{}` / `dict()` | Compiled dynamic open-addressing hash table + parallel value buffer | Homogeneous scalar, tuple, or byte keys; supports `d[k] = v`, `+=`, `get`, `in`, `pop`, `del`, `clear`, `len`, `bool`, `.keys()`, `.values()`, `.items()`, `iter`, `sorted`, and Python `dict` return |
 | Numeric lists & local `[]` | Numeric literals/comprehensions build arrays; local `[]` unbox at compile time or promote to growable CPU buffers | Use `par.fixed_list(cap, dtype)` inside parallel CPU/GPU bodies |
 | Constant `set` / `frozenset` & local `set()` | Constant ASCII char sets lower to 256-byte LUTs; local `set()` compiles for homogeneous scalar/tuple/byte keys | Supports `add`, `update`, `discard`, `in`, `len`, `sorted` |
 | `collections.defaultdict(list\|set\|int\|float)` | Compiled build-then-freeze posting index | Write phase (`append`/`add`/`+=`) freezes on first read (`d.items()`, `d.get(k, ())`) |

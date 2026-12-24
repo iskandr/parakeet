@@ -28,6 +28,8 @@ def test_cow_snapshot_shares_unmodified_and_isolates_mutations():
   b.legacy_bufs = set()
   b.legacy_stmt_counts = {}
   b.materialized_bufs = set()
+  b._aliased_origins = set()
+  b.legacy_buf_aliases = {}
 
   ty = ssa.TensorType(Float32, (ops.const(4),))
   v0 = ssa.Val("v0", ty)
