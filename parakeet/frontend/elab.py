@@ -107,7 +107,7 @@ from ..syntax.values import (
   describe,
 )
 from ..target import TargetProfile
-from . import byte_keys, local_groups, local_sets
+from . import byte_keys, local_dicts, local_groups, local_sets
 from .arrays import ArrayMixin, LiveRoots, Restart
 from .signature import CODE_FUNCTIONS, STAGED, Key, Ref, Unsupported, classify, type_value, with_static_leaves
 from .source import FunctionSource, assigned_names, get_source
@@ -491,6 +491,7 @@ class Elaborator(ArrayMixin):
     self.journal: list | None = None
     self._write_journal: list | None = None
     self.targets: dict[int, TargetInfo] = {}
+    self._dict_origins: dict[int, tuple] = {}
     self._keep: list = []
     self.results: list = []
     self.pure_defs: dict[int, Expr] = {}
@@ -799,6 +800,12 @@ class Elaborator(ArrayMixin):
 
   # ================================================================ targets
 
+  def _preserve_dict_origin(self, src, dst):
+    if type(src) is dict and id(src) in self._dict_origins:
+      self._dict_origins[id(dst)] = self._dict_origins[id(src)]
+      self._keep.append(dst)
+    return dst
+
   def make_target(
     self,
     vt,
@@ -841,7 +848,10 @@ class Elaborator(ArrayMixin):
       return arr
     if tag == "rec":
       record = vt[1]
-      return record.build(self.make_target(vt[2], record.values(like), name, home, hint_key, init_block, unknown_roots))
+      built = record.build(
+        self.make_target(vt[2], record.values(like), name, home, hint_key, init_block, unknown_roots)
+      )
+      return self._preserve_dict_origin(like, built)
     if tag in ("t", "sl"):
       likes = like if isinstance(like, tuple) else (like.start, like.stop, like.step)
       parts = tuple(
@@ -946,7 +956,7 @@ class Elaborator(ArrayMixin):
       self.ssa_emitter.record_target_assign(snap_assign, sn, v)
       return sn
     if record := record_type(v):
-      return record.build(self.snapshot(x) for x in record.values(v))
+      return self._preserve_dict_origin(v, record.build(self.snapshot(x) for x in record.values(v)))
     if isinstance(v, tuple):
       return tuple(self.snapshot(x) for x in v)
     return v
@@ -1371,6 +1381,11 @@ class Elaborator(ArrayMixin):
       raise self.error(
         UnsupportedError, "returning a mutable set is unsupported; return sorted(s) or np.array(sorted(s))"
       )
+    if isinstance(v, local_dicts.LocalDict):
+      keep = local_dicts._active_slots(self, v)
+      ks = local_dicts.keys_view(self, v, keep=keep)
+      vs = local_dicts.values_view(self, v, keep=keep)
+      return ("local_dict", self.export((ks, vs)))
     if isinstance(v, byte_keys.ByteRows):
       return ("byte_rows", self.export((v.ids, v.arena, v.offsets)))
     if isinstance(v, local_sets.SortedRows):
@@ -1679,6 +1694,28 @@ class Elaborator(ArrayMixin):
       if args:
         local_sets.mutate(self, value, "update", args[0])
       return value
+    if fn is dict:
+      origin = (self.frame.path, id(node))
+      if args or kwargs:
+        if len(args) == 1 and not kwargs and isinstance(args[0], dict):
+          d_out = dict(args[0])
+          self._dict_origins[id(d_out)] = origin
+          self._keep.append(d_out)
+          return d_out
+        if not args and kwargs:
+          d_out = dict(kwargs)
+          self._dict_origins[id(d_out)] = origin
+          self._keep.append(d_out)
+          return d_out
+        raise self.error(
+          UnsupportedError, "dict() with non-keyword iterable arguments is unsupported; use a dict comprehension", node
+        )
+      if self.hint_get((*origin, "dict_schema")) is not None:
+        return local_dicts.new(self, origin)
+      d_out = {}
+      self._dict_origins[id(d_out)] = origin
+      self._keep.append(d_out)
+      return d_out
     if fn is RaggedArray:
       if len(args) + len(kwargs) != 2:
         raise self.error(TypeInferenceError, "RaggedArray() expects (values, offsets)", node)
@@ -1806,6 +1843,30 @@ class Elaborator(ArrayMixin):
           raise self.error(TypeInferenceError, f"set.{fn.name} expects one argument", node)
         local_sets.mutate(self, fn.obj, fn.name, args[0])
         return None
+      if isinstance(fn.obj, local_dicts.LocalDict):
+        if fn.name == "get":
+          if not 1 <= len(args) <= 2 or kwargs:
+            raise self.error(TypeInferenceError, "dict.get() takes 1 or 2 positional arguments", node)
+          return local_dicts.get(self, fn.obj, args[0], args[1] if len(args) == 2 else None)
+        if fn.name == "pop":
+          if not 1 <= len(args) <= 2 or kwargs:
+            raise self.error(TypeInferenceError, "dict.pop() takes 1 or 2 positional arguments", node)
+          if len(args) == 2:
+            return local_dicts.pop(self, fn.obj, args[0], args[1])
+          return local_dicts.pop(self, fn.obj, args[0])
+        if fn.name == "clear":
+          if args or kwargs:
+            raise self.error(TypeInferenceError, "dict.clear() takes no arguments", node)
+          local_dicts.clear(self, fn.obj)
+          return None
+        if fn.name in ("keys", "values", "items"):
+          if args or kwargs:
+            raise self.error(TypeInferenceError, f"dict.{fn.name}() takes no arguments", node)
+          if fn.name == "keys":
+            return local_dicts.keys_view(self, fn.obj)
+          if fn.name == "values":
+            return local_dicts.values_view(self, fn.obj)
+          return local_dicts.items_view(self, fn.obj)
       if isinstance(fn.obj, str):
         _s_args = []
         for a in args:
@@ -1840,6 +1901,8 @@ class Elaborator(ArrayMixin):
           lut = self._char_dict_lut(fn.obj, key_arg, default=default_arg, node=node)
           if lut is not None:
             return lut
+          if not fn.obj and id(fn.obj) in self._dict_origins:
+            local_dicts.promote_from_static(self, fn.obj, key_arg, default=default_arg)
           raise self.error(StaticValueError, "dictionary lookup requires a known string key", node)
         if fn.name in ("keys", "values", "items"):
           if args or kwargs:
@@ -2050,7 +2113,7 @@ class Elaborator(ArrayMixin):
     if isinstance(v, Expr) and not is_trivial(v):
       return self.tmp(v, _sanitize(name))
     if record := record_type(v):
-      return record.build(self.bindable(x, name) for x in record.values(v))
+      return self._preserve_dict_origin(v, record.build(self.bindable(x, name) for x in record.values(v)))
     if isinstance(v, tuple):
       return tuple(self.bindable(x, name) for x in v)
     return v
@@ -2085,6 +2148,10 @@ class Elaborator(ArrayMixin):
         self.vec_setitem(obj, index, v, target)
       elif isinstance(obj, FixedListVal):
         self.fixed_list_setitem(obj, index, v, target)
+      elif isinstance(obj, local_dicts.LocalDict):
+        local_dicts.setitem(self, obj, index, v)
+      elif type(obj) is dict and not obj and not isinstance(index, str) and id(obj) in self._dict_origins:
+        local_dicts.promote_from_static(self, obj, index, value=v)
       elif (rec := record_type(obj)) is not None and isinstance(target.value, ast.Name):
         if target.value.id not in self.frame.env:
           raise self.error(
@@ -2311,6 +2378,18 @@ class Elaborator(ArrayMixin):
         value = cast(value, Float64 if obj.factory is float else value.type.strong)
         local_groups.add(self, obj, key, value)
         return False
+      if isinstance(obj, local_dicts.LocalDict):
+        key = self.bindable(self.eval_index(target.slice), "dkey")
+        cur = local_dicts.getitem(self, obj, key)
+        rhs = self.eval(node.value)
+        new = self.matmul(cur, rhs) if op is None else self.binop(op, cur, rhs)
+        local_dicts.setitem(self, obj, key, new)
+        return False
+      if type(obj) is dict and not obj and id(obj) in self._dict_origins:
+        key = self.eval_index(target.slice)
+        if not isinstance(key, str):
+          rhs = self.eval(node.value)
+          local_dicts.promote_from_static(self, obj, key, value=rhs)
       if isinstance(obj, ComplexArray):
         from ..lib import complex_lib
 
@@ -2434,14 +2513,115 @@ class Elaborator(ArrayMixin):
 
   def exec_Delete(self, node: ast.Delete) -> bool:
     for t in node.targets:
+      if isinstance(t, ast.Subscript):
+        obj = self.eval(t.value)
+        if isinstance(obj, local_dicts.LocalDict):
+          local_dicts.delete(self, obj, self.eval_index(t.slice))
+          continue
+        raise self.error(UnsupportedError, f"del {describe(obj)}[...] is not supported", t)
       if not isinstance(t, ast.Name):
-        raise self.error(UnsupportedError, "only plain variables can be deleted", t)
+        raise self.error(UnsupportedError, "only plain variables and runtime dict entries can be deleted", t)
       self.frame.env[t.id] = Undefined(t.id, "was deleted")
     return False
 
   # ---- control flow ---------------------------------------------------------
 
+  @staticmethod
+  def _has_short_circuit_walrus(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+      if isinstance(sub, ast.BoolOp) and any(isinstance(n, ast.NamedExpr) for v in sub.values[1:] for n in ast.walk(v)):
+        return True
+    return False
+
+  def _eval_bool_with_envs(self, node: ast.expr) -> tuple[Expr, dict, dict]:
+    """Evaluate a boolean test, returning ``(cond, true_env, false_env)`` while preserving
+    short-circuit ``:=`` bindings on the branch guaranteed to have executed them (#662)."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and self._has_short_circuit_walrus(node.operand):
+      c, t_env, f_env = self._eval_bool_with_envs(node.operand)
+      return ops.lnot(c), f_env, t_env
+    if isinstance(node, ast.BoolOp) and self._has_short_circuit_walrus(node):
+      is_and = isinstance(node.op, ast.And)
+      cur_cond, cur_true, cur_false = self._eval_bool_with_envs(node.values[0])
+      for sub in node.values[1:]:
+        if isinstance(cur_cond, Const):
+          if bool(cur_cond.value) == is_and:
+            self.frame.env = dict(cur_true if is_and else cur_false)
+            cur_cond, cur_true, cur_false = self._eval_bool_with_envs(sub)
+            continue
+          break
+        c_tmp = self.tmp(cur_cond, "cond")
+        outer_env = dict(self.frame.env)
+        blk: list = []
+        skipped: list = []
+        self.frame.env = dict(cur_true if is_and else cur_false)
+        with self.in_block(blk):
+          sub_cond, sub_true, sub_false = self._eval_bool_with_envs(sub)
+          end_blk = self.block
+        rhs_after = dict(self.frame.env)
+        rhs_taken = dict(sub_true if is_and else sub_false)
+        # Materialize newly introduced bindings from the short-circuit branch into outer targets
+        # initialized before `If(c_tmp, ...)` so they are in-scope on the taken branch while
+        # remaining `Undefined` on the untaken/merged path.
+        promoted: dict[str, Any] = {}
+        for nm, val in list(rhs_taken.items()):
+          if isinstance(val, Undefined):
+            continue
+          prev = outer_env.get(nm, _MISSING)
+          if prev is _MISSING or isinstance(prev, Undefined):
+            vt = self.vtype(val)
+            if vt[0] in ("s", "a", "t", "sl", "rec"):
+              tgt = self.make_target(vt, val, nm, self.scope, init_block=self.block)
+              saved_b = self.block
+              self.block = end_blk
+              self.assign_target(tgt, val)
+              self.block = saved_b
+              promoted[nm] = tgt
+            else:
+              promoted[nm] = val
+        merged_env = self.merge_envs(rhs_after, end_blk, outer_env, skipped, self.block)
+        res_cond = self.make_target(("s", Bool), ops.FALSE, "bcond", self.scope)
+        self.assign_target(res_cond, ops.FALSE if is_and else ops.TRUE)
+        saved_b = self.block
+        self.block = end_blk
+        self.assign_target(res_cond, sub_cond)
+        self.block = saved_b
+        self.emit(If(c_tmp, blk, skipped) if is_and else If(c_tmp, skipped, blk))
+        self.frame.env = merged_env
+        taken_env = dict(merged_env)
+        for nm, val in promoted.items():
+          taken_env[nm] = val
+        # Also carry forward any earlier guaranteed bindings from `cur_true`/`cur_false`
+        # that weren't shadowed by `merged_env`
+        prior_taken = cur_true if is_and else cur_false
+        for nm, val in prior_taken.items():
+          if nm not in promoted and isinstance(taken_env.get(nm), Undefined) and not isinstance(val, Undefined):
+            taken_env[nm] = val
+        cur_cond = res_cond
+        if is_and:
+          cur_true, cur_false = taken_env, dict(merged_env)
+        else:
+          cur_true, cur_false = dict(merged_env), taken_env
+      return cur_cond, cur_true, cur_false
+    c = self.truth(self.eval(node), node)
+    env = dict(self.frame.env)
+    return c, env, env
+
+  def _exec_block_with_env(self, body: list[ast.stmt], env: dict) -> bool:
+    self.frame.env = dict(env)
+    return self.exec_block(body)
+
   def exec_If(self, node: ast.If) -> bool:
+    if self._has_short_circuit_walrus(node.test):
+      cond, then_env, else_env = self._eval_bool_with_envs(node.test)
+      if isinstance(cond, Const):
+        self.frame.env = dict(then_env if cond.value else else_env)
+        return self.exec_block(node.body if cond.value else node.orelse)
+      return self._branch(
+        node,
+        self.tmp(cond, "cond"),
+        lambda: self._exec_block_with_env(node.body, then_env),
+        lambda: self._exec_block_with_env(node.orelse, else_env),
+      )
     return self._conditional(node, self.truth(self.eval(node.test), node.test))
 
   def exec_Match(self, node: ast.Match) -> bool:
@@ -3237,9 +3417,15 @@ class Elaborator(ArrayMixin):
     self._track_exhaustion(ctx, node.orelse)
     blk: list = []
     with self.in_block(blk, ctx.scope, loop=True):
-      cond = self.truth(self.eval(node.test), node.test)
+      if self._has_short_circuit_walrus(node.test):
+        cond, then_env, _ = self._eval_bool_with_envs(node.test)
+      else:
+        cond = self.truth(self.eval(node.test), node.test)
+        then_env = None
       if not (isinstance(cond, Const) and cond.value):
         self.emit(If(ops.lnot(cond), [ReleaseScope(ctx.scope), Break()], []))
+      if then_env is not None:
+        self.frame.env = dict(then_env)
       if not self.exec_block(node.body):
         self.sync(ctx)
         self.emit(ReleaseScope(ctx.scope))
@@ -3247,9 +3433,13 @@ class Elaborator(ArrayMixin):
     return self._finish_loop(ctx, node, [])
 
   def exec_For(self, node: ast.For) -> bool:
+    from ..index import SortedIndex
+
     it = self.eval(node.iter)
     if isinstance(it, dict):
       it = tuple(it.keys())
+    elif isinstance(it, SortedIndex):
+      it = it.keys
     elif isinstance(it, (set, frozenset)):
       it = tuple(self.lift(v) for v in sorted(it, key=lambda item: (type(item).__name__, str(item))))
     elif (
@@ -3357,7 +3547,7 @@ class Elaborator(ArrayMixin):
 
   def _exec_for_iterable(self, node: ast.For, it) -> bool:
     def iterated_sets(source):
-      if isinstance(source, local_sets.LocalSet):
+      if isinstance(source, (local_sets.LocalSet, local_dicts.LocalDict)):
         yield source
       elif isinstance(source, (EnumerateVal, BatchedVal)):
         yield from iterated_sets(source.item)
@@ -3461,6 +3651,12 @@ class Elaborator(ArrayMixin):
       return perm.shape[0], lambda i: en.key_at(self, i)
     if isinstance(v, local_sets.LocalSet):
       v = local_sets.sorted_rows(self, v)
+    if isinstance(v, local_dicts.LocalDict):
+      v = local_dicts.keys_view(self, v)
+    from ..index import SortedIndex
+
+    if isinstance(v, SortedIndex):
+      v = v.keys
     if isinstance(v, byte_keys.ByteRows):
       return v.ids.shape[0], lambda i: v.at(self, i)
     if isinstance(v, local_sets.SortedRows):
@@ -3903,7 +4099,35 @@ class Elaborator(ArrayMixin):
     return self.call(self.lift(np.unique), [arr], {}, node)
 
   def eval_Dict(self, node: ast.Dict):
+    origin = (self.frame.path, id(node))
+    if self.hint_get((*origin, "dict_schema")) is not None:
+      d = local_dicts.new(self, origin)
+      for k_node, v_node in zip(node.keys, node.values):
+        if k_node is None:
+          mapping = self.eval(v_node)
+          if isinstance(mapping, local_dicts.LocalDict):
+            n_m, get_m = self.iter_source(local_dicts.items_view(self, mapping), v_node)
+            iv = Var("du", I)
+            sc = self.new_scope("loop")
+            blk: list = []
+            with self.in_block(blk, sc, loop=True):
+              mk, mv = get_m(iv)
+              local_dicts.setitem(self, d, mk, mv)
+              self.emit(ReleaseScope(sc))
+            self.emit(ForRange(iv, ZERO, n_m, ONE, blk, sc))
+          else:
+            raise self.error(
+              TypeInferenceError,
+              f"'**' dict unpacking into a runtime dict expects a runtime dict, got {describe(mapping)}",
+              v_node,
+            )
+        else:
+          local_dicts.setitem(self, d, self.eval(k_node), self.eval(v_node))
+      return d
+
     out: dict[str, Any] = {}
+    raw_pairs: list[tuple[Any, Any]] = []
+    has_non_str = False
     for k_node, v_node in zip(node.keys, node.values):
       if k_node is None:
         mapping = self.eval(v_node)
@@ -3913,23 +4137,38 @@ class Elaborator(ArrayMixin):
             f"'**' dict unpacking requires a compile-time dict, got {describe(mapping)}",
             v_node,
           )
-        for mk in mapping:
+        for mk, mv in mapping.items():
           if not isinstance(mk, str):
-            raise self.error(
-              StaticValueError,
-              f"dict unpacking inside @jit requires compile-time string keys, got {describe(mk)}",
-              v_node,
-            )
-        out.update(mapping)
+            has_non_str = True
+          raw_pairs.append((mk, mv))
       else:
         key = self.eval(k_node)
+        val = self.eval(v_node)
         if not isinstance(key, str):
-          raise self.error(
-            StaticValueError,
-            f"dict literals inside @jit require compile-time string keys, got {describe(key)}",
-            k_node,
-          )
-        out[key] = self.eval(v_node)
+          has_non_str = True
+        raw_pairs.append((key, val))
+
+    if has_non_str:
+      # Promote non-string-keyed dict literals (e.g. `{1: 10.0, 2: 20.0}`) directly to LocalDict
+      k_mode, k_types = local_dicts.key_schema_of(self, raw_pairs[0][0])
+      v_type = local_dicts.val_type_of(self, raw_pairs[0][1])
+      for rk, rv in raw_pairs[1:]:
+        km2, kt2 = local_dicts.key_schema_of(self, rk)
+        if km2 != k_mode or len(kt2) != len(k_types):
+          raise self.error(TypeInferenceError, "runtime dict keys must have a single uniform key structure", node)
+        k_types = tuple(join(a, b).strong for a, b in zip(k_types, kt2))
+        v_type = join(v_type, local_dicts.val_type_of(self, rv)).strong
+      schema = (k_mode, k_types, v_type)
+      self.state.hints[(*origin, "dict_schema")] = schema
+      d = local_dicts.new(self, origin, schema)
+      for rk, rv in raw_pairs:
+        local_dicts.setitem(self, d, rk, rv)
+      return d
+
+    for mk, mv in raw_pairs:
+      out[mk] = mv
+    self._dict_origins[id(out)] = origin
+    self._keep.append(out)
     return out
 
   def eval_DictComp(self, node: ast.DictComp):
@@ -4365,12 +4604,16 @@ class Elaborator(ArrayMixin):
       from ..lib.index_lib import _sorted_index_getitem
 
       return _sorted_index_getitem(self, obj, index)
+    if isinstance(obj, local_dicts.LocalDict):
+      return local_dicts.getitem(self, obj, index)
     if isinstance(obj, dict):
       if isinstance(index, str) and index in obj:
         return obj[index]
       lut = self._char_dict_lut(obj, index, default=None, node=node)
       if lut is not None:
         return lut
+      if not obj and id(obj) in self._dict_origins:
+        local_dicts.promote_from_static(self, obj, index)
       raise self.error(StaticValueError, "dictionary lookup requires a known string key", node)
     if (rec := record_type(obj)) is not None and rec.cls is not dict:
       raw_getitem = inspect.getattr_static(rec.cls, "__getitem__", None)
@@ -4563,6 +4806,10 @@ class Elaborator(ArrayMixin):
       if name in ("add", "discard", "update"):
         return BoundMethod(obj, name)
       raise self.error(UnsupportedError, f"set.{name} is unsupported in compiled code", node)
+    if isinstance(obj, local_dicts.LocalDict):
+      if name in ("get", "keys", "values", "items", "pop", "clear"):
+        return BoundMethod(obj, name)
+      raise self.error(UnsupportedError, f"dict.{name} is unsupported in compiled code", node)
     if isinstance(obj, (np.ufunc, prims.UFunc)) and name == "at":
       uf_name = obj.name if isinstance(obj, prims.UFunc) else obj.__name__
       from ..lib.adverbs import LibFunction
@@ -4683,7 +4930,7 @@ class Elaborator(ArrayMixin):
     if record is not None and issubclass(record.cls, tuple) and name == "_replace":
       return BoundMethod(obj, "_replace")
     if record is not None and record.cls.__module__ == "parakeet.index":
-      if (record.cls.__name__ == "SortedIndex" and name in ("get", "range")) or (
+      if (record.cls.__name__ == "SortedIndex" and name in ("get", "range", "items")) or (
         record.cls.__name__ == "FrozenHashTable" and name == "get"
       ):
         return BoundMethod(obj, name)
@@ -5007,8 +5254,14 @@ class Elaborator(ArrayMixin):
 
   def truth(self, v, node=None) -> Expr:
     """Python truthiness as a boolean expression."""
+    from ..index import SortedIndex
+
     if isinstance(v, local_sets.LocalSet):
       return cmp("ne", local_sets.length(self, v), ZERO)
+    if isinstance(v, local_dicts.LocalDict):
+      return cmp("ne", local_dicts.length(self, v), ZERO)
+    if isinstance(v, SortedIndex):
+      return cmp("ne", v.keys.shape[0], ZERO)
     if isinstance(v, Expr):
       if v.type.kind == "b":
         return v
@@ -5267,7 +5520,21 @@ class Elaborator(ArrayMixin):
   # ---- calls, lambdas, comprehensions ---------------------------------------------
 
   def eval_Call(self, node: ast.Call):
-    fn = self.eval(node.func)
+    if isinstance(node.func, ast.Attribute) and node.func.attr in ("keys", "values", "items"):
+      from ..index import SortedIndex
+
+      recv = self.eval(node.func.value)
+      if isinstance(recv, SortedIndex):
+        if node.args or node.keywords:
+          raise self.error(TypeInferenceError, f"SortedIndex.{node.func.attr}() takes no arguments", node)
+        if node.func.attr == "keys":
+          return recv.keys
+        if node.func.attr == "values":
+          return recv.values
+        return ZipVal((recv.keys, recv.values), ops.FALSE)
+      fn = self.getattr(recv, node.func.attr, node.func)
+    else:
+      fn = self.eval(node.func)
     # Keyed generator scatter: par.scatter_add(n, ((idx, val) for ... [if ...]))
     if (
       len(node.args) == 2
@@ -6035,13 +6302,31 @@ class Elaborator(ArrayMixin):
       return run
 
     if isinstance(source, tuple):
-      items = [
-        bind_and(lambda: self.eval(elt))(x) for x in source if not gen.ifs or self._static_filter(gen, x, bind_and)
-      ]
+      items = []
+      for x in source:
+
+        def _eval_static_item():
+          for cond in gen.ifs:
+            if not self.static_bool(self.truth(self.eval(cond), cond), "a filter over a tuple"):
+              return _MISSING
+          return self.eval(elt)
+
+        val = bind_and(_eval_static_item)(x)
+        if val is not _MISSING:
+          items.append(val)
       return lib.array_literal(self, items)
     end_checks = []
     length, getter = self.iter_source(source, gen.iter, end_checks)
-    body = bind_and(lambda: self.eval(elt))
+    if gen.ifs and any(isinstance(n, ast.NamedExpr) for cond in gen.ifs for n in ast.walk(cond)):
+
+      def _eval_elt_with_filter_binds():
+        for cond in gen.ifs:
+          self.truth(self.eval(cond), cond)
+        return self.eval(elt)
+
+      body = bind_and(_eval_elt_with_filter_binds)
+    else:
+      body = bind_and(lambda: self.eval(elt))
     if gen.ifs:
 
       def keep():

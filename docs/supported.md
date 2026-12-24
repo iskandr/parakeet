@@ -115,11 +115,11 @@ records built directly on Parakeet's core `Index*` primitives.
 | `.clip()` | `.conj()` | `.conjugate()` | `.copy()` |
 | `.cumprod()` | `.cumsum()` | `.diagonal()` | `.dot()` |
 | `.extend()` | `.fill()` | `.flatten()` | `.get()` |
-| `.item()` | `.max()` | `.mean()` | `.min()` |
-| `.nonzero()` | `.pop()` | `.prod()` | `.range()` |
-| `.ravel()` | `.reshape()` | `.round()` | `.squeeze()` |
-| `.std()` | `.sum()` | `.swapaxes()` | `.tolist()` |
-| `.trace()` | `.transpose()` | `.var()` |  |
+| `.item()` | `.items()` | `.max()` | `.mean()` |
+| `.min()` | `.nonzero()` | `.pop()` | `.prod()` |
+| `.range()` | `.ravel()` | `.reshape()` | `.round()` |
+| `.squeeze()` | `.std()` | `.sum()` | `.swapaxes()` |
+| `.tolist()` | `.trace()` | `.transpose()` | `.var()` |
 
 ## Python builtins
 

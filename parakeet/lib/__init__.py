@@ -38,7 +38,7 @@ from .numpy_lib import matmul
 def contains(el, container, item):
   """``item in container`` for tuples, lists, sets, dicts, records, strings, and arrays."""
   from ..errors import TypeInferenceError
-  from ..frontend import local_groups, local_sets
+  from ..frontend import local_dicts, local_groups, local_sets
   from ..index import FrozenHashTable, SortedIndex
   from ..ndtypes import WeakBool
   from ..syntax import ir, ops
@@ -49,6 +49,8 @@ def contains(el, container, item):
     return ops.cmp("ge", row, ops.ZERO)
   if isinstance(container, local_sets.LocalSet):
     return local_sets.contains(el, container, item)
+  if isinstance(container, local_dicts.LocalDict):
+    return local_dicts.contains(el, container, item)
   if isinstance(container, SortedIndex):
     return index_lib._sorted_index_contains(el, container, item)
   if isinstance(container, FrozenHashTable):
@@ -59,6 +61,8 @@ def contains(el, container, item):
   if isinstance(container, dict):
     if isinstance(item, str):
       return ir.Const(item in container, WeakBool)
+    if not container and id(container) in el._dict_origins:
+      return ir.Const(False, WeakBool)
     if el._is_byte_value(item) and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container):
       lut = el._char_dict_lut({k: True for k in container}, item, default=False)
       if lut is not None:

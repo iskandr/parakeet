@@ -376,7 +376,12 @@ class _DirectBufState:
   is_unit_contig: bool = True
   zero_rank_wrapped: bool = False
   alias_of: ir.Var | None = None
+  origins: frozenset[int] = frozenset()
   _gen: int = 0
+
+  def __post_init__(self) -> None:
+    if not self.origins:
+      self.origins = frozenset((self.buf_var.uid,))
 
 
 class DirectSSAEmitter:
@@ -596,6 +601,158 @@ def _find_pure_int_aliases(fn: ir.Function, by_uid: dict[int, ir.Var]) -> set[in
   return out
 
 
+def _analyze_buf_mutation_and_obs(
+  fn: ir.Function,
+  emitter: DirectSSAEmitter,
+) -> tuple[frozenset[int], dict[int, int], dict[int, int]]:
+  """Precompute:
+  - ``mutated_bufs``: buffer UIDs that are written by ``Store``, ``IndexScatter``, or ``CallSub``.
+  - ``stmt_pos``: sequential preorder index for every ``ir.Stmt`` (by ``id``).
+  - ``last_obs``: last statement position where each buffer UID is observed (loaded, stored,
+    scattered, passed to ``CallSub``/``RtCall``, or returned/param -> ``1 << 60``).
+  """
+  mutated: set[int] = set()
+  stmt_pos: dict[int, int] = {}
+  last_obs: dict[int, int] = {}
+  pos = 0
+
+  def _mark_obs(uid: int, p: int) -> None:
+    if p > last_obs.get(uid, -1):
+      last_obs[uid] = p
+
+  def _scan_expr(e: ir.Expr, p: int) -> None:
+    for n in ir.walk_expr(e):
+      if isinstance(n, ir.Load):
+        _mark_obs(n.buf.uid, p)
+      elif isinstance(n, ir.RtCall):
+        for a in n.args:
+          if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+            _mark_obs(a.uid, p)
+
+  def _walk(stmts: list[ir.Stmt], loop_end_override: int | None = None) -> None:
+    nonlocal pos
+    for st in stmts:
+      my_pos = pos
+      stmt_pos[id(st)] = my_pos
+      pos += 1
+      if isinstance(st, (ir.ForRange, ir.While)):
+        # Two-pass range: walk children first, then propagate uses inside loop to loop exit pos
+        start_pos = pos
+        loop_bufs: set[int] = set()
+
+        def _collect_loop(sub_stmts: list[ir.Stmt]) -> None:
+          nonlocal pos
+          for sub in sub_stmts:
+            sp = pos
+            stmt_pos[id(sub)] = sp
+            pos += 1
+            for ex in ir.stmt_exprs(sub):
+              for n in ir.walk_expr(ex):
+                if isinstance(n, ir.Load):
+                  loop_bufs.add(n.buf.uid)
+                elif isinstance(n, ir.RtCall):
+                  for a in n.args:
+                    if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                      loop_bufs.add(a.uid)
+            if isinstance(sub, ir.Store):
+              mutated.add(sub.buf.uid)
+              loop_bufs.add(sub.buf.uid)
+              if (sm := emitter.store_meta.get(id(sub))) is not None and sm[0].buf is not None:
+                mutated.add(sm[0].buf.uid)
+                loop_bufs.add(sm[0].buf.uid)
+            elif isinstance(sub, ir.IndexScatter):
+              for u in sub.updates:
+                mutated.add(u.buf.uid)
+                loop_bufs.add(u.buf.uid)
+              if (scm := emitter.scatter_meta.get(id(sub))) is not None:
+                for da in scm[0]:
+                  if da.buf is not None:
+                    mutated.add(da.buf.uid)
+                    loop_bufs.add(da.buf.uid)
+              _collect_loop(sub.body)
+            elif isinstance(sub, ir.CallSub):
+              for a in sub.args:
+                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                  loop_bufs.add(a.uid)
+              for ov in sub.outs:
+                if isinstance(ov.type, BufType):
+                  mutated.add(ov.uid)
+                  loop_bufs.add(ov.uid)
+            elif isinstance(sub, ir.If):
+              _collect_loop(sub.then)
+              _collect_loop(sub.orelse)
+            elif isinstance(sub, (ir.ForRange, ir.While, ir.IndexMap, ir.IndexFilter, ir.IndexWavefront)):
+              _collect_loop(sub.body)
+            elif isinstance(sub, ir.IndexReduce):
+              _collect_loop(sub.body)
+              for f in sub.folds:
+                _collect_loop(f.combine)
+            elif isinstance(sub, ir.IndexExpand):
+              _collect_loop(sub.count_body)
+              _collect_loop(sub.emit_body)
+
+        _collect_loop(st.body)
+        end_pos = loop_end_override if loop_end_override is not None else pos
+        for ex in ir.stmt_exprs(st):
+          _scan_expr(ex, end_pos)
+        for uid in loop_bufs:
+          _mark_obs(uid, end_pos)
+        _ = start_pos
+        continue
+
+      eff_p = loop_end_override if loop_end_override is not None else my_pos
+      for ex in ir.stmt_exprs(st):
+        _scan_expr(ex, eff_p)
+      if isinstance(st, ir.Store):
+        mutated.add(st.buf.uid)
+        _mark_obs(st.buf.uid, eff_p)
+        if (sm := emitter.store_meta.get(id(st))) is not None and sm[0].buf is not None:
+          mutated.add(sm[0].buf.uid)
+          _mark_obs(sm[0].buf.uid, eff_p)
+      elif isinstance(st, ir.IndexScatter):
+        for u in st.updates:
+          mutated.add(u.buf.uid)
+          _mark_obs(u.buf.uid, eff_p)
+        if (scm := emitter.scatter_meta.get(id(st))) is not None:
+          for da in scm[0]:
+            if da.buf is not None:
+              mutated.add(da.buf.uid)
+              _mark_obs(da.buf.uid, eff_p)
+        _walk(st.body, loop_end_override)
+      elif isinstance(st, ir.CallSub):
+        for a in st.args:
+          if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+            _mark_obs(a.uid, eff_p)
+        for ov in st.outs:
+          if isinstance(ov.type, BufType):
+            mutated.add(ov.uid)
+            _mark_obs(ov.uid, eff_p)
+      elif isinstance(st, ir.If):
+        _walk(st.then, loop_end_override)
+        _walk(st.orelse, loop_end_override)
+      elif isinstance(st, (ir.IndexMap, ir.IndexFilter, ir.IndexWavefront)):
+        _walk(st.body, loop_end_override)
+      elif isinstance(st, ir.IndexReduce):
+        _walk(st.body, loop_end_override)
+        for f in st.folds:
+          _walk(f.combine, loop_end_override)
+      elif isinstance(st, ir.IndexExpand):
+        _walk(st.count_body, loop_end_override)
+        _walk(st.emit_body, loop_end_override)
+
+  _walk(fn.body)
+  inf_pos = 1 << 60
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      last_obs[p.buf.uid] = inf_pos
+    elif isinstance(p, ir.Var) and isinstance(p.type, BufType):
+      last_obs[p.uid] = inf_pos
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      last_obs[r.buf.uid] = inf_pos
+  return frozenset(mutated), stmt_pos, last_obs
+
+
 class _DirectFunctionBuilder:
   def __init__(self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True) -> None:
     self.emitter = emitter
@@ -631,6 +788,33 @@ class _DirectFunctionBuilder:
     self._dim_eq_pairs: list[tuple[ir.Expr, ir.Expr]] = []
     self._const_exprs: dict[int, ir.Expr] = {}
     self._buf_cow_gen: int = 0
+    self._mutated_buf_uids, self._stmt_pos, self._buf_last_obs = _analyze_buf_mutation_and_obs(fn, emitter)
+    self._cur_stmt_pos: int = 0
+    self._aliased_origins: set[int] = set()
+    self.legacy_buf_aliases: dict[int, set[int]] = {}
+
+  def _check_aliased_mutation(
+    self, w_uid: int, w_origins: frozenset[int] | None = None, *, pos: int | None = None
+  ) -> None:
+    """Bail out of SSA when mutating a buffer variable that may alias another still-observable
+    tracked buffer variable (preventing silent COW write-loss on conditional/view aliases, #670)."""
+    if not self._aliased_origins:
+      return
+    if w_origins is None:
+      bst = self.buf_states.get(w_uid)
+      if bst is None:
+        return
+      w_origins = bst.origins
+    if not w_origins or not (w_origins & self._aliased_origins):
+      return
+    cur_p = self._cur_stmt_pos if pos is None else pos
+    for other_uid, other_st in self.buf_states.items():
+      if other_uid == w_uid or other_uid in self.gc_keep_bufs:
+        continue
+      if not (w_origins & other_st.origins):
+        continue
+      if self._buf_last_obs.get(other_uid, -1) >= cur_p:
+        raise _DirectBailout("aliased_buf_mutation")
 
   def _mut_buf(self, uid: int) -> _DirectBufState:
     """Copy-on-write accessor for mutating ``self.buf_states[uid]`` without deep-copying
@@ -649,6 +833,7 @@ class _DirectFunctionBuilder:
         is_unit_contig=st.is_unit_contig,
         zero_rank_wrapped=st.zero_rank_wrapped,
         alias_of=st.alias_of,
+        origins=st.origins,
         _gen=self._buf_cow_gen,
       )
       self.buf_states[uid] = st
@@ -691,6 +876,8 @@ class _DirectFunctionBuilder:
       set(self.legacy_bufs),
       dict(self.legacy_stmt_counts),
       set(self.materialized_bufs),
+      set(self._aliased_origins),
+      {k: set(v) for k, v in self.legacy_buf_aliases.items()},
     )
 
   def _restore(self, snap) -> None:
@@ -708,6 +895,8 @@ class _DirectFunctionBuilder:
       leg_bufs,
       leg_cnts,
       mat_bufs,
+      aliased_orig,
+      leg_aliases,
     ) = snap
     self._buf_cow_gen += 1
     self.var_to_ssa = dict(v2s)
@@ -723,6 +912,8 @@ class _DirectFunctionBuilder:
     self.legacy_bufs = set(leg_bufs)
     self.legacy_stmt_counts = dict(leg_cnts)
     self.materialized_bufs = set(mat_bufs)
+    self._aliased_origins = set(aliased_orig)
+    self.legacy_buf_aliases = {k: set(v) for k, v in leg_aliases.items()}
 
   def _sync_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
     """Ensure concrete ``ir.Var`` buffer ``uid`` holds the latest SSA tensor value."""
@@ -1472,6 +1663,7 @@ class _DirectFunctionBuilder:
           self._restore(snap)
         res_vals: list[ssa.Val] = []
         for bstate, _ in whole_targets:
+          self._check_aliased_mutation(bstate.buf_var.uid)
           cur_bst = self._mut_buf(bstate.buf_var.uid)
           rv = self._fresh_ssa(cur_bst.buf_var.name, TensorType(cur_bst.buf_var.type.elt, lifted_shape))
           res_vals.append(rv)
@@ -1553,6 +1745,7 @@ class _DirectFunctionBuilder:
               )
             )
             rhs_val = rhs_t
+          self._check_aliased_mutation(bstate.buf_var.uid)
           cur_bst = self._mut_buf(bstate.buf_var.uid)
           new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
           out.append(SetSlice(new_val, cur_bst.current_val, l_starts, l_stops, l_steps, rhs_val))
@@ -1569,6 +1762,7 @@ class _DirectFunctionBuilder:
         l_val = self._lift_expr(st.value, bound=inner_bound)
       finally:
         self._restore(snap)
+      self._check_aliased_mutation(bstate.buf_var.uid)
       cur_bst = self.buf_states[bstate.buf_var.uid]
       new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
       out.append(
@@ -1922,6 +2116,8 @@ class _DirectFunctionBuilder:
       self._restore(snap)
 
     cur_states = [self.buf_states[bst.buf_var.uid] for bst in dst_states]
+    for bst in cur_states:
+      self._check_aliased_mutation(bst.buf_var.uid)
     init_vals = tuple(bst.current_val for bst in cur_states)
     res_vals = tuple(self._fresh_ssa(bst.buf_var.name, bst.current_val.ty) for bst in cur_states)
     for bst, rv in zip(cur_states, res_vals):
@@ -1971,6 +2167,7 @@ class _DirectFunctionBuilder:
     self._emit_block(s.orelse, else_ssa, bound=bound)
     else_v2s = dict(self.var_to_ssa)
     else_buf_vals = {uid: st.current_val for uid, st in self.buf_states.items()}
+    else_bufs = dict(self.buf_states)
 
     self._restore(snap_before)
 
@@ -2000,6 +2197,7 @@ class _DirectFunctionBuilder:
       self.var_to_ssa[uid] = res
 
     # 2. Tracked buffers modified in either branch (or assigned as target in both branches)
+    if_pos = self._stmt_pos.get(id(s), self._cur_stmt_pos)
     cand_bufs = sorted(set(then_buf_vals) | set(else_buf_vals))
     for uid in cand_bufs:
       tv = then_buf_vals.get(uid)
@@ -2008,12 +2206,22 @@ class _DirectFunctionBuilder:
       if tv is pv and ev is pv:
         continue
       if tv is None or ev is None:
+        if uid in self.skipped_gc_inits and uid not in self.gc_keep_bufs:
+          raise _DirectBailout("if_partial_buf_init")
         continue
+      merged_origins = then_bufs[uid].origins | else_bufs[uid].origins
+      if len(merged_origins) > 1 or any(o != uid for o in merged_origins):
+        self._aliased_origins.update(merged_origins)
+      if uid in self._mutated_buf_uids:
+        self._check_aliased_mutation(uid, merged_origins, pos=if_pos)
       if tv is ev:
         if uid not in self.buf_states:
           self.buf_states[uid] = then_bufs[uid]
+          self._mut_buf(uid).origins = merged_origins
         else:
-          self._mut_buf(uid).current_val = tv
+          mb = self._mut_buf(uid)
+          mb.current_val = tv
+          mb.origins = merged_origins
         continue
       if not (isinstance(tv.ty, TensorType) and isinstance(ev.ty, TensorType)):
         raise _DirectBailout("if_phi_non_tensor_buf")
@@ -2025,7 +2233,9 @@ class _DirectFunctionBuilder:
       res = self._fresh_ssa(ref_st.buf_var.name, tv.ty)
       phis.append(ssa.Phi(res, tv, ev))
       if uid in self.buf_states:
-        self._mut_buf(uid).current_val = res
+        mb = self._mut_buf(uid)
+        mb.current_val = res
+        mb.origins = merged_origins
       else:
         self.buf_states[uid] = _DirectBufState(
           buf_var=ref_st.buf_var,
@@ -2037,6 +2247,7 @@ class _DirectFunctionBuilder:
           is_param=False,
           disjoint=True,
           is_unit_contig=True,
+          origins=merged_origins,
         )
 
     out.append(ssa.If(cond=cond, then=then_ssa, orelse=else_ssa, phis=tuple(phis)))
@@ -2130,12 +2341,17 @@ class _DirectFunctionBuilder:
     inner_bound = bound | {s.var.uid}
     body_ssa: list[ssa.Stmt] = []
     eq_mark = len(self._dim_eq_pairs)
+    loop_pos = self._stmt_pos.get(id(s), self._cur_stmt_pos)
+    end_origins: dict[int, frozenset[int]] = {}
     try:
       self._emit_block(s.body, body_ssa, bound=inner_bound)
       body_checks = self._dim_eq_pairs[eq_mark:]
       for uid, lc in scalar_carries:
         lc.next_val = self.var_to_ssa[uid]
       for buid, lc in buf_carries:
+        end_origins[buid] = self.buf_states[buid].origins
+        if buid in self._mutated_buf_uids:
+          self._check_aliased_mutation(buid, end_origins[buid], pos=loop_pos)
         nxt = self.buf_states[buid].current_val
         if not isinstance(nxt.ty, TensorType) or not isinstance(lc.iter_arg.ty, TensorType):
           raise _DirectBailout("for_carry_shape_changed")
@@ -2173,7 +2389,10 @@ class _DirectFunctionBuilder:
     for uid, lc in scalar_carries:
       self.var_to_ssa[uid] = lc.result
     for buid, lc in buf_carries:
-      self._mut_buf(buid).current_val = lc.result
+      mb = self._mut_buf(buid)
+      mb.current_val = lc.result
+      if buid in end_origins:
+        mb.origins = mb.origins | end_origins[buid]
 
     out.append(
       ssa.ForRange(
@@ -2269,6 +2488,8 @@ class _DirectFunctionBuilder:
     cond_ssa: list[ssa.Stmt] = []
     body_ssa: list[ssa.Stmt] = []
     eq_mark = len(self._dim_eq_pairs)
+    loop_pos = self._stmt_pos.get(id(s), self._cur_stmt_pos)
+    end_origins_w: dict[int, frozenset[int]] = {}
     try:
       self._emit_block(cond_ir_stmts, cond_ssa, bound=bound)
       l_cond = self._lift_expr(cond_expr_ir, bound=bound)
@@ -2277,6 +2498,9 @@ class _DirectFunctionBuilder:
       for uid, lc in scalar_carries:
         lc.next_val = self.var_to_ssa[uid]
       for buid, lc in buf_carries:
+        end_origins_w[buid] = self.buf_states[buid].origins
+        if buid in self._mutated_buf_uids:
+          self._check_aliased_mutation(buid, end_origins_w[buid], pos=loop_pos)
         nxt = self.buf_states[buid].current_val
         if not isinstance(nxt.ty, TensorType) or not isinstance(lc.iter_arg.ty, TensorType):
           raise _DirectBailout("while_carry_shape_changed")
@@ -2290,7 +2514,10 @@ class _DirectFunctionBuilder:
     for uid, lc in scalar_carries:
       self.var_to_ssa[uid] = lc.result
     for buid, lc in buf_carries:
-      self._mut_buf(buid).current_val = lc.result
+      mb = self._mut_buf(buid)
+      mb.current_val = lc.result
+      if buid in end_origins_w:
+        mb.origins = mb.origins | end_origins_w[buid]
 
     out.append(
       ssa.While(
@@ -3084,12 +3311,26 @@ class _DirectFunctionBuilder:
 
     pre_defined_scalars = set(self.var_to_ssa) | set(self.var_subst) | self.defined_ir_scalars
 
-    # 3. Pre-sync referenced buffers and mutated live-in scalars
+    # 3. Pre-sync referenced buffers (and any legacy-aliased buffers) and mutated live-in scalars
     sync_all_alias = self._has_aliasing_writable_params and any(bv.uid in self._non_disjoint_params for bv in ref_bufs)
     if sync_all_alias:
       for uid in self._non_disjoint_params:
         self._sync_buf(uid, out)
+    # Record any buffer-to-buffer assignments inside `s` into `legacy_buf_aliases`
+    for sub_a in ir.walk_stmts([s]):
+      if isinstance(sub_a, ir.Assign) and isinstance(sub_a.var.type, BufType) and isinstance(sub_a.value, ir.Var):
+        src_u = sub_a.value.uid
+        dst_u = sub_a.var.uid
+        if src_u != dst_u:
+          src_set = {src_u} | self.legacy_buf_aliases.get(src_u, set())
+          if src_u in self.buf_states:
+            src_set |= set(self.buf_states[src_u].origins)
+          src_set.discard(dst_u)
+          self.legacy_buf_aliases.setdefault(dst_u, set()).update(src_set)
     for bv in ref_bufs:
+      for a_uid in self.legacy_buf_aliases.get(bv.uid, ()):
+        if a_uid in self.buf_states:
+          self._sync_buf(a_uid, out)
       if bv.uid in self.skipped_gc_inits and bv.uid not in self.defined_ir_bufs:
         init_asgn, needs_incref = self.skipped_gc_inits.pop(bv.uid)
         if isinstance(init_asgn.value, ir.Var) and init_asgn.value.uid in self.buf_states:
@@ -3143,19 +3384,26 @@ class _DirectFunctionBuilder:
         self.synced_scalar_vals[v.uid] = sv
 
     mut_alias_param = False
+    rebridge_aliases: set[int] = set()
     for bv in mut_bufs:
       self.defined_ir_bufs.add(bv.uid)
       self.legacy_bufs.add(bv.uid)
       if bv.uid in reassigned_bufs:
         self.buf_states.pop(bv.uid, None)
         self.synced_buf_vals.pop(bv.uid, None)
-      elif bv.uid in self.buf_states:
-        self._rebridge_buf(bv.uid, out)
-        if self._has_aliasing_writable_params and bv.uid in self._non_disjoint_params:
-          mut_alias_param = True
+      else:
+        for a_uid in self.legacy_buf_aliases.get(bv.uid, ()):
+          if a_uid in self.buf_states and a_uid not in seen_mb:
+            rebridge_aliases.add(a_uid)
+        if bv.uid in self.buf_states:
+          self._rebridge_buf(bv.uid, out)
+          if self._has_aliasing_writable_params and bv.uid in self._non_disjoint_params:
+            mut_alias_param = True
+    for a_uid in rebridge_aliases:
+      self._rebridge_buf(a_uid, out)
     if mut_alias_param:
       for uid in self._non_disjoint_params:
-        if uid not in seen_mb and uid in self.buf_states:
+        if uid not in seen_mb and uid not in rebridge_aliases and uid in self.buf_states:
           self._rebridge_buf(uid, out)
 
   def _emit_block(
@@ -3170,6 +3418,8 @@ class _DirectFunctionBuilder:
     n = len(block)
     while i < n:
       s = block[i]
+      if (sp := self._stmt_pos.get(id(s))) is not None:
+        self._cur_stmt_pos = sp
       if allow_legacy:
         if isinstance(s, (ir.Comment, ir.ReleaseScope, ir.Release, ir.Incref)) and id(s) not in self.emitter.inline_ad:
           try:
@@ -3285,6 +3535,7 @@ class _DirectFunctionBuilder:
     # 9. Pointwise Store -> ssa.SetItem
     if isinstance(s, ir.Store):
       _, bstate, root_coords = self._resolve_store(s)
+      self._check_aliased_mutation(bstate.buf_var.uid)
       l_coords = tuple(self._lift_expr(c, bound=bound) for c in root_coords)
       l_val = self._lift_expr(s.value, bound=bound)
       new_val = self._fresh_ssa(bstate.buf_var.name, bstate.current_val.ty)
@@ -3354,6 +3605,8 @@ class _DirectFunctionBuilder:
       if (ta := self.emitter.target_assign_meta.get(id(s))) is not None:
         target_arr, src_arr = ta
         if src_arr.view_parent is not None:
+          if s.var.uid in self._mutated_buf_uids:
+            raise _DirectBailout("mutated_view_target_assign")
           if target_arr.rank == 0:
             raise _DirectBailout("zero_rank_view_target_assign")
           l_shape = tuple(self._lift_expr(d, bound=bound) for d in src_arr.shape)
@@ -3361,7 +3614,9 @@ class _DirectFunctionBuilder:
           root_arr, root_coords = _resolve_array_coords(src_arr, m_idxs, flat=False)
           if root_arr.buf is None or root_arr.buf.uid not in self.buf_states:
             raise _DirectBailout("target_assign_untracked_view_root")
-          root_val = self.buf_states[root_arr.buf.uid].current_val
+          root_st = self.buf_states[root_arr.buf.uid]
+          self._aliased_origins.update(root_st.origins)
+          root_val = root_st.current_val
           inner_bound = bound | {iv.uid for iv in m_idxs}
           l_coords = tuple(self._lift_expr(c, bound=inner_bound) for c in root_coords)
           mat_v = self._fresh_ssa(f"{s.var.name}_view", TensorType(target_arr.elt.strong, l_shape))
@@ -3379,7 +3634,9 @@ class _DirectFunctionBuilder:
           rm_strides = _row_major_strides(l_shape)
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
-            self._mut_buf(s.var.uid).current_val = mat_v
+            mb = self._mut_buf(s.var.uid)
+            mb.current_val = mat_v
+            mb.origins = root_st.origins
           else:
             self.buf_states[s.var.uid] = _DirectBufState(
               buf_var=s.var,
@@ -3391,6 +3648,7 @@ class _DirectFunctionBuilder:
               is_param=False,
               disjoint=True,
               is_unit_contig=True,
+              origins=root_st.origins,
             )
           self.materialized_bufs.add(s.var.uid)
           # Emit contiguous descriptor updates matching the materialized tensor
@@ -3411,9 +3669,12 @@ class _DirectFunctionBuilder:
           return i + 1
         if isinstance(s.value, ir.Var) and s.value.uid in self.materialized_bufs and s.value.uid in self.buf_states:
           src_st = self.buf_states[s.value.uid]
+          self._aliased_origins.update(src_st.origins)
           existing = self.buf_states.get(s.var.uid)
           if existing is not None:
-            self._mut_buf(s.var.uid).current_val = src_st.current_val
+            mb = self._mut_buf(s.var.uid)
+            mb.current_val = src_st.current_val
+            mb.origins = src_st.origins
           else:
             self.buf_states[s.var.uid] = _DirectBufState(
               buf_var=s.var,
@@ -3425,6 +3686,7 @@ class _DirectFunctionBuilder:
               is_param=False,
               disjoint=True,
               is_unit_contig=True,
+              origins=src_st.origins,
             )
           self.materialized_bufs.add(s.var.uid)
           n_desc = 1 + 2 * target_arr.rank
@@ -3450,9 +3712,12 @@ class _DirectFunctionBuilder:
         return i + 1
       if isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in self.buf_states:
         src_st = self.buf_states[s.value.uid]
+        self._aliased_origins.update(src_st.origins)
         existing = self.buf_states.get(s.var.uid)
         if existing is not None:
-          self._mut_buf(s.var.uid).current_val = src_st.current_val
+          mb = self._mut_buf(s.var.uid)
+          mb.current_val = src_st.current_val
+          mb.origins = src_st.origins
         else:
           self.buf_states[s.var.uid] = _DirectBufState(
             buf_var=s.var,
@@ -3465,6 +3730,7 @@ class _DirectFunctionBuilder:
             disjoint=src_st.disjoint,
             is_unit_contig=src_st.is_unit_contig,
             alias_of=s.value,
+            origins=src_st.origins,
           )
         return i + 1
       if isinstance(s.var.type, BufType):
