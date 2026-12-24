@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.7</title>
+        <title>Changelog - Parakeet v1.55.8</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.7" class="md-header__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.8" class="md-header__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.7
+            Parakeet v1.55.8
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.7" class="md-nav__button md-logo" aria-label="Parakeet v1.55.7" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.8" class="md-nav__button md-logo" aria-label="Parakeet v1.55.8" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.7
+    Parakeet v1.55.8
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1558" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.8
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1557" class="md-nav__link">
@@ -3931,6 +3942,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1558" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.8
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1557" class="md-nav__link">
@@ -6232,6 +6254,13 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="1558">1.55.8<a class="headerlink" href="#1558" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Added <code>O(N)</code> static buffer-distinctness analysis (<code>_compute_fresh_bufs</code> and <code>_analyze_parloop_distinct_bufs</code> in <code>parakeet/backends/c.py</code>) emitting <code>PARAKEET_RESTRICT</code> (<code>__restrict__</code> / <code>__restrict</code> in <code>parakeet/backends/runtime_c.py</code>) on CPU <code>ParLoop</code> buffer pointers proven non-overlapping under C99 §6.7.3.1, unlocking aggressive C compiler auto-vectorization and loop-invariant load hoisting on multi-buffer kernels such as 2-D ping-pong stencils, Sinkhorn iterations, and sparse/ragged pipelines without regressing compile time on large multi-layer graphs (<a href="https://github.com/iskandr/parakeet/issues/653">#653</a>).</li>
+<li>Upgraded CPU <code>ParLoop</code> scheduling (<code>parakeet/backends/runtime_c.py</code>) to NUMA-affine static scheduling (<code>schedule(static, 1)</code> on OpenMP and permanent per-worker IDs with generation-counter static dispatch on the persistent pthread pool) whenever <code>nchunks &lt;= nthreads</code>, preserving dynamic work-stealing when oversubscribed (<code>nchunks &gt; nthreads</code>) (<a href="https://github.com/iskandr/parakeet/issues/653">#653</a>).</li>
+<li>Added general CPU row-outer SIMD reduce-map interchange (<code>_try_cpu_row_outer_reduce_map</code> in <code>parakeet/transforms/lowering.py</code>) for 2-D parallel <code>IndexMap</code> wrapping 1-D <code>IndexReduce</code> over arbitrary user-defined combiners (L1-tiled stack accumulators across unit-stride inner loads, preserving per-lane reduction order), extended outer-loop vector strip-mining (<code>_analyze_outer_vector_strip</code> in <code>parakeet/backends/c.py</code>) to disjoint unit-stride inner stores, rewrote CSR <code>normalize_rows</code> (<code>parakeet/sparse.py</code>) into a single slice-based row-parallel pass, switched <code>BitPackedArray._read</code> (<code>parakeet/packed.py</code>, <code>parakeet/backends/cfamily.py</code>) to native unsigned shift/mask operations, and pinned GCP <code>n2-*</code> CPU release workers to <code>Intel Ice Lake</code> (<code>tools/gcp_release_bench.py</code>) to eliminate cross-generation silicon drift (<a href="https://github.com/iskandr/parakeet/issues/653">#653</a>, <a href="https://github.com/iskandr/parakeet/issues/654">#654</a>).</li>
+<li>Matched 32-core CPU wins (<code>v1.55.7 → v1.55.8</code>, <code>n2-standard-64</code> pinned to Intel Ice Lake 2.60 GHz vs. v1.55.7 Cascade Lake 2.80 GHz, commit <code>00f70991</code>): <code>columnar_inputs.sparse</code> <code>4.082 → 0.554 ms</code> (<code>-86.4%</code>, <code>7.4×</code>, <code>49×</code> faster than JAX and <code>79×</code> faster than SciPy sparse; <code>BLAS=0</code>: <code>4.149 → 0.550 ms</code>, <code>-86.8%</code>; <code>0</code> / <code>0</code> payback calls), <code>scientific.jacobi_2d_1024</code> <code>par.parfor</code> <code>11.655 → 7.982 ms</code> (<code>-31.5%</code>; NumPy <code>-32.5%</code>, comprehension <code>-35.8%</code>; <code>BLAS=0</code>: <code>-34.0%</code> to <code>-36.4%</code>; <code>0</code> / <code>0</code> payback), <code>diverse.sinkhorn_suite</code> NumPy <code>142.172 → 120.758 ms</code> (<code>-15.1%</code>; online <code>parfor</code> <code>225.731 → 181.570 ms</code>, <code>-19.6%</code>; <code>BLAS=0</code>: <code>-16.5%</code> / <code>-17.7%</code>; <code>0</code> / <code>0</code> payback), <code>packed_sequences.gather2</code> <code>4.129 → 3.657 ms</code> (<code>-11.4%</code> default, <code>0</code> payback; <code>BLAS=0</code>: <code>6.958 → 2.315 ms</code>, <code>-66.7%</code>, <code>1</code> payback), <code>ragged_inputs.tokens</code> <code>0.340 → 0.150 ms</code> (<code>-55.9%</code>), <code>ragged_inputs.histories</code> <code>0.497 → 0.271 ms</code> (<code>-45.5%</code>), <code>bio.tanimoto_256x8192</code> tiled <code>2.426 → 0.687 ms</code> (<code>-71.7%</code>; <code>14</code> / <code>0</code> payback), and <code>pandas.record_portfolio_500k</code> <code>0.954 → 0.453 ms</code> (<code>-52.5%</code>; <code>3</code> / <code>0</code> payback), with <strong>149 / 205</strong> CPU arms faster by <code>&gt;5%</code> and CPU suite compile time <strong>down <code>-2.31%</code> default (<code>-3.49 s</code>) and <code>-2.66%</code> <code>BLAS=0</code> (<code>-4.19 s</code>)</strong> (note: single-threaded/clock-sensitive arms such as <code>pandas.index_alignment</code> <code>3.741 → 4.428 ms</code> and <code>diverse.logreg_suite</code> <code>+4–10%</code> reflect the 2.80 GHz Cascade Lake → 2.60 GHz Ice Lake base clock change). Matched A100 wins: <code>columnar_inputs.sparse</code> <code>0.548 → 0.462 ms</code> (<code>-15.8%</code>, <code>2.31×</code> faster than JAX and <code>2.47×</code> faster than CuPy; <code>BLAS=0</code>: <code>0.558 → 0.466 ms</code>, <code>-16.6%</code>; <code>-94.4 ms</code> / <code>-42.2 ms</code> compile, <code>0</code> / <code>0</code> payback), with A100 default suite compile <strong>down <code>-0.77%</code> (<code>-1.77 s</code>)</strong> (<code>BLAS=0</code> suite compile reported <code>+6.11%</code> solely due to a <code>+9.69 s</code> baseline cache anomaly in <code>v1.55.7</code>'s <code>bio.kabsch_rmsd_2000x128</code> <code>BLAS=0</code> run; excluding those 3 arms, A100 <code>BLAS=0</code> compile changed by <code>+0.13%</code>).</li>
+</ul>
 <h2 id="1557">1.55.7<a class="headerlink" href="#1557" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added general GPU shared-memory-privatized <code>BlockScatterPlan</code> lowering (<code>parakeet/syntax/ir.py</code>, <code>parakeet/transforms/lowering.py</code>, <code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/backends/ptx.py</code>, <code>docs/ir-reference.md</code>) for single- and multi-target associative and commutative CUDA scatters—supporting both built-in atomic operations and arbitrary user-defined scalar <code>Fold</code> combiners whose algebraic monoid identity is proven by <code>analyze_combiner_ir</code> (<code>CoupledGroupLaw.identity</code>), with Direct PTX emission (<code>atom.shared.add.{f32,u64}</code>, portable <code>atom.shared.cas.b64</code> for <code>float64</code> on <code>sm_80</code>, and <code>atom.shared.cas</code> for custom user <code>Fold</code> combiners), non-identity-only global flushing, deadlock-free <code>ir.Check</code>, and a single-kernel runtime fallback to grid-stride global atomics when <code>dest_size</code> exceeds the SMEM budget or <code>total &lt; 4 * dest_size</code> (<a href="https://github.com/iskandr/parakeet/issues/651">#651</a>, <a href="https://github.com/iskandr/parakeet/issues/650">#650</a>).</li>
