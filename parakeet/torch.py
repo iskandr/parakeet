@@ -151,6 +151,8 @@ def to_torch(value):
   if isinstance(value, DeviceArray):
     dt = value.dtype
     if dt.kind == "V" and dt.name == "bfloat16":
+      if hasattr(value._dev_buf, "to_dlpack"):
+        return _TORCH_FROM_DLPACK(value)
       import cupy as cp
 
       bits = cp.ndarray(value.shape, dtype=cp.uint16, memptr=value.ensure_device().data, strides=value.strides)

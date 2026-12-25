@@ -124,6 +124,7 @@ typedef CUresult (*fn_cuMemcpyHtoDAsync)(CUdeviceptr dstDevice, const void* srcH
 typedef CUresult (*fn_cuMemcpyDtoH)(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount);
 typedef CUresult (*fn_cuStreamSynchronize)(CUstream hStream);
 typedef CUresult (*fn_cuCtxGetCurrent)(CUcontext* pctx);
+typedef CUresult (*fn_cuCtxGetDevice)(int32_t* dev);
 typedef CUresult (*fn_cuModuleLoadDataEx)(
     CUmodule* module, const void* image,
     unsigned int numOptions, int* options, void** optionValues);
@@ -405,6 +406,7 @@ typedef struct {
   fn_cuMemcpyDtoH dtoh;
   fn_cuStreamSynchronize stream_sync;
   fn_cuCtxGetCurrent ctx_get_current;
+  fn_cuCtxGetDevice ctx_get_device;
   CUresult (*ctx_push)(CUcontext);
   CUresult (*ctx_pop)(CUcontext*);
   fn_cuModuleLoadDataEx mod_load_ex;
@@ -1413,17 +1415,27 @@ static inline void parakeet_sync_and_dtoh(parakeet_cu_rt* rt, void* dst, CUdevic
   g_drv.dtoh(dst, src, nbytes);
 }
 
-static parakeet_tbl_entry* parakeet_tbl_find(parakeet_cu_rt* rt, uint64_t addr) {
+static parakeet_tbl_entry* parakeet_tbl_find(parakeet_cu_rt* rt, uint64_t addr, int64_t nbytes) {
   uint32_t h = parakeet_hash_u64(addr);
   for (int probe = 0; probe < PARAKEET_TBL_CAP; ++probe) {
     parakeet_tbl_entry* e = &rt->tbl[(h + (uint32_t)probe) & PARAKEET_TBL_MASK];
     if (e->occupied == 0) return NULL;
-    if (e->occupied == 1 && e->host_addr == addr) return e;
+    if (e->occupied == 1 && e->host_addr == addr && e->nbytes == nbytes) return e;
   }
   return NULL;
 }
 
-static parakeet_tbl_entry* parakeet_tbl_insert(parakeet_cu_rt* rt, uint64_t addr) {
+static parakeet_tbl_entry* parakeet_tbl_find_unpinned(parakeet_cu_rt* rt, uint64_t addr) {
+  uint32_t h = parakeet_hash_u64(addr);
+  for (int probe = 0; probe < PARAKEET_TBL_CAP; ++probe) {
+    parakeet_tbl_entry* e = &rt->tbl[(h + (uint32_t)probe) & PARAKEET_TBL_MASK];
+    if (e->occupied == 0) return NULL;
+    if (e->occupied == 1 && !e->pinned && e->host_addr == addr) return e;
+  }
+  return NULL;
+}
+
+static parakeet_tbl_entry* parakeet_tbl_insert(parakeet_cu_rt* rt, uint64_t addr, int64_t nbytes) {
   if (rt->n_used >= PARAKEET_TBL_CAP / 2) return NULL;
   uint32_t h = parakeet_hash_u64(addr);
   int first_tomb = -1;
@@ -1436,11 +1448,12 @@ static parakeet_tbl_entry* parakeet_tbl_insert(parakeet_cu_rt* rt, uint64_t addr
       if (e->occupied == 0) rt->used_slots[rt->n_used++] = (int32_t)slot;
       e->occupied = 1;
       e->host_addr = addr;
+      e->nbytes = nbytes;
       e->from_arena = 0;
       return e;
     }
     if (e->occupied == 2 && first_tomb < 0) first_tomb = (int)idx;
-    if (e->occupied == 1 && e->host_addr == addr) return e;
+    if (e->occupied == 1 && e->host_addr == addr && e->nbytes == nbytes) return e;
   }
   return NULL;
 }
@@ -2355,6 +2368,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init(void) {
   if (!g_drv.dtoh) g_drv.dtoh = (fn_cuMemcpyDtoH)dlsym(lib, "cuMemcpyDtoH");
   g_drv.stream_sync = (fn_cuStreamSynchronize)dlsym(lib, "cuStreamSynchronize");
   g_drv.ctx_get_current = (fn_cuCtxGetCurrent)dlsym(lib, "cuCtxGetCurrent");
+  g_drv.ctx_get_device = (fn_cuCtxGetDevice)dlsym(lib, "cuCtxGetDevice");
   g_drv.ctx_push = dlsym(lib, "cuCtxPushCurrent_v2");
   g_drv.ctx_pop = dlsym(lib, "cuCtxPopCurrent_v2");
   g_drv.mod_load_ex = (fn_cuModuleLoadDataEx)dlsym(lib, "cuModuleLoadDataEx");
@@ -2435,6 +2449,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_custom(
   g_drv.dtoh = (fn_cuMemcpyDtoH)dtoh;
   g_drv.stream_sync = (fn_cuStreamSynchronize)stream_sync;
   g_drv.ctx_get_current = NULL;
+  g_drv.ctx_get_device = NULL;
   g_drv.mod_load_ex = NULL;
   g_drv.mod_get_fn = NULL;
   g_drv.mod_unload = NULL;
@@ -2554,6 +2569,151 @@ PARAKEET_EXPORT void parakeet_cu_pool_free_block(uint64_t dptr, int64_t cap, CUc
   }
 }
 
+/* Refcounted C GPU block owner + pure-C GIL-free DLPack export (zero CuPy round-trips) */
+typedef struct {
+  int32_t refcnt;
+  int32_t device_id;
+  uint64_t dptr;
+  int64_t cap;
+  CUcontext owner_ctx;
+  uint64_t generation;
+} parakeet_cblock;
+
+typedef struct {
+  int32_t device_type;
+  int32_t device_id;
+} parakeet_dl_device;
+
+typedef struct {
+  uint8_t code;
+  uint8_t bits;
+  uint16_t lanes;
+} parakeet_dl_dtype;
+
+typedef struct {
+  void* data;
+  parakeet_dl_device device;
+  int32_t ndim;
+  parakeet_dl_dtype dtype;
+  int64_t* shape;
+  int64_t* strides;
+  uint64_t byte_offset;
+} parakeet_dl_tensor;
+
+typedef struct parakeet_dl_managed_tensor {
+  parakeet_dl_tensor dl_tensor;
+  void* manager_ctx;
+  void (*deleter)(struct parakeet_dl_managed_tensor* self);
+} parakeet_dl_managed_tensor;
+
+typedef const char* (*fn_pycapsule_get_name)(void* capsule);
+typedef void* (*fn_pycapsule_get_ptr)(void* capsule, const char* name);
+static fn_pycapsule_get_name g_pycap_get_name = NULL;
+static fn_pycapsule_get_ptr g_pycap_get_ptr = NULL;
+static const char g_dlpack_name[] = "dltensor";
+
+PARAKEET_EXPORT void parakeet_cu_set_pycapsule_api(void* get_name_fn, void* get_ptr_fn) {
+  g_pycap_get_name = (fn_pycapsule_get_name)get_name_fn;
+  g_pycap_get_ptr = (fn_pycapsule_get_ptr)get_ptr_fn;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_current_device(void) {
+  int32_t dev = 0;
+  if (g_drv.ctx_get_device && g_drv.ctx_get_device(&dev) == 0) return dev;
+  return 0;
+}
+
+PARAKEET_EXPORT void* parakeet_cu_cblock_new(
+    uint64_t dptr, int64_t cap, CUcontext owner_ctx, uint64_t generation, int32_t device_id) {
+  parakeet_cblock* b = (parakeet_cblock*)malloc(sizeof(parakeet_cblock));
+  if (!b) return NULL;
+  b->refcnt = 1;
+  b->device_id = device_id;
+  b->dptr = dptr;
+  b->cap = cap;
+  b->owner_ctx = owner_ctx;
+  b->generation = generation;
+  return (void*)b;
+}
+
+PARAKEET_EXPORT void parakeet_cu_cblock_decref(void* handle) {
+  parakeet_cblock* b = (parakeet_cblock*)handle;
+  if (!b) return;
+  if (__atomic_sub_fetch(&b->refcnt, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (b->dptr) {
+      parakeet_cu_pool_free_block(b->dptr, b->cap, b->owner_ctx, b->generation);
+      b->dptr = 0;
+    }
+    free(b);
+  }
+}
+
+static void parakeet_cu_dlpack_deleter(parakeet_dl_managed_tensor* self) {
+  if (!self) return;
+  parakeet_cblock* b = (parakeet_cblock*)self->manager_ctx;
+  self->manager_ctx = NULL;
+  if (b) parakeet_cu_cblock_decref((void*)b);
+  free(self);
+}
+
+static void parakeet_cu_dlpack_capsule_dtor(void* capsule) {
+  if (!capsule || !g_pycap_get_name || !g_pycap_get_ptr) return;
+  const char* name = g_pycap_get_name(capsule);
+  if (!name || strcmp(name, g_dlpack_name) != 0) return;
+  parakeet_dl_managed_tensor* dlm = (parakeet_dl_managed_tensor*)g_pycap_get_ptr(capsule, g_dlpack_name);
+  if (dlm && dlm->deleter) dlm->deleter(dlm);
+}
+
+PARAKEET_EXPORT void* parakeet_cu_make_dlpack(
+    void* handle, int32_t ndim, const int64_t* shape, const int64_t* strides,
+    uint8_t dtype_code, uint8_t dtype_bits, uint16_t dtype_lanes, int32_t device_type) {
+  parakeet_cblock* b = (parakeet_cblock*)handle;
+  if (!b || ndim < 0) return NULL;
+  size_t n_extra = (size_t)ndim * (strides ? 2u : 1u);
+  size_t alloc_sz = sizeof(parakeet_dl_managed_tensor) + n_extra * sizeof(int64_t);
+  parakeet_dl_managed_tensor* dlm = (parakeet_dl_managed_tensor*)malloc(alloc_sz);
+  if (!dlm) return NULL;
+  __atomic_fetch_add(&b->refcnt, 1, __ATOMIC_RELAXED);
+  int64_t* dims = (int64_t*)(dlm + 1);
+  dlm->dl_tensor.data = (void*)(uintptr_t)b->dptr;
+  dlm->dl_tensor.device.device_type = device_type;
+  dlm->dl_tensor.device.device_id = b->device_id;
+  dlm->dl_tensor.ndim = ndim;
+  dlm->dl_tensor.dtype.code = dtype_code;
+  dlm->dl_tensor.dtype.bits = dtype_bits;
+  dlm->dl_tensor.dtype.lanes = dtype_lanes;
+  dlm->dl_tensor.byte_offset = 0;
+  if (ndim > 0 && shape) {
+    memcpy(dims, shape, (size_t)ndim * sizeof(int64_t));
+    dlm->dl_tensor.shape = dims;
+    if (strides) {
+      memcpy(dims + ndim, strides, (size_t)ndim * sizeof(int64_t));
+      dlm->dl_tensor.strides = dims + ndim;
+    } else {
+      dlm->dl_tensor.strides = NULL;
+    }
+  } else {
+    dlm->dl_tensor.shape = NULL;
+    dlm->dl_tensor.strides = NULL;
+  }
+  dlm->manager_ctx = (void*)b;
+  dlm->deleter = parakeet_cu_dlpack_deleter;
+  return (void*)dlm;
+}
+
+PARAKEET_EXPORT void parakeet_cu_dlpack_free(void* dlm_ptr) {
+  parakeet_dl_managed_tensor* dlm = (parakeet_dl_managed_tensor*)dlm_ptr;
+  if (dlm && dlm->deleter) dlm->deleter(dlm);
+}
+
+PARAKEET_EXPORT void* parakeet_cu_dlpack_dtor_addr(void) {
+  return (void*)parakeet_cu_dlpack_capsule_dtor;
+}
+
+PARAKEET_EXPORT const char* parakeet_cu_dlpack_name_addr(void) {
+  return g_dlpack_name;
+}
+
 PARAKEET_EXPORT void parakeet_cu_begin_call(
     void* stream, int32_t sm_count, void* py_fallback,
     const void* descs, int32_t n_kernels,
@@ -2658,7 +2818,7 @@ PARAKEET_EXPORT void parakeet_cu_set_exact_alloc(int32_t enabled) {
 
 PARAKEET_EXPORT void parakeet_cu_add_pinned(
     uint64_t host_addr, uint64_t dptr, int64_t nbytes, int32_t pin_idx, int32_t initial_dirty) {
-  parakeet_tbl_entry* e = parakeet_tbl_insert(&t_rt, host_addr);
+  parakeet_tbl_entry* e = parakeet_tbl_insert(&t_rt, host_addr, nbytes);
   if (!e) return;
   e->dptr = dptr;
   e->logical_id = 0;
@@ -2679,6 +2839,23 @@ PARAKEET_EXPORT void parakeet_cu_add_pinned_batch(const uint64_t* fields, const 
     parakeet_cu_add_pinned(fields[0], fields[1], (int64_t)fields[2], i, dirty[i]);
 }
 
+PARAKEET_EXPORT void parakeet_cu_begin_call_fast(
+    void* stream, int32_t sm_count, void* py_fallback,
+    const void* descs, int32_t n_kernels,
+    uint64_t flag_dptr, uint64_t info_dptr,
+    uint64_t err_flags_dptr, uint64_t err_infos_dptr, int32_t err_cap,
+    uint64_t call_key, int32_t graph_enabled, void* splitk_reduce_fn,
+    int32_t exact_alloc, const uint64_t* pin_fields, const uint8_t* pin_dirty, int32_t n_pinned) {
+  parakeet_cu_begin_call(
+      stream, sm_count, py_fallback, descs, n_kernels,
+      flag_dptr, info_dptr, err_flags_dptr, err_infos_dptr, err_cap);
+  parakeet_cu_begin_call_ex(call_key, graph_enabled, splitk_reduce_fn);
+  if (exact_alloc) t_rt.exact_alloc = 1;
+  if (n_pinned > 0 && pin_fields && pin_dirty) {
+    parakeet_cu_add_pinned_batch(pin_fields, pin_dirty, n_pinned);
+  }
+}
+
 PARAKEET_EXPORT int32_t parakeet_cu_drain_pending_errs(int32_t* out_err_kernels, int32_t max_n) {
   parakeet_cu_rt* rt = &t_rt;
   int32_t n = rt->pending_err_count;
@@ -2696,7 +2873,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_take_output(
     parakeet_cu_submit_pending_graph(rt);
     rt->graph_submitted_end = 1;
   }
-  parakeet_tbl_entry* e = parakeet_tbl_find(rt, host_addr);
+  parakeet_tbl_entry* e = parakeet_tbl_find_unpinned(rt, host_addr);
   if (!e || e->pinned || e->from_arena || e->cap < 0 || e->nbytes < nbytes) return 0;
   *out_dptr = e->dptr;
   *out_cap = e->cap;
@@ -2827,8 +3004,13 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
           exact_synced = 1;
         }
         int64_t dt = parakeet_now_ns() - rt->probe_t0_ns;
-        int64_t min_probe_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : INT64_C(500000);
-        int64_t min_save_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : INT64_C(200000);
+        int64_t total_nodes = 0;
+        if (rt->gplan) {
+          for (int32_t s = 0; s < rt->gplan->n_segs; ++s) total_nodes += rt->gplan->segs[s].n_nodes;
+        }
+        int small_dyn = (rt->graph_lt_updates == 0 && total_nodes > 0 && total_nodes <= 2 && rt->graph_param_updates > 0);
+        int64_t min_probe_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : (small_dyn ? INT64_C(10000) : INT64_C(500000));
+        int64_t min_save_ns = rt->graph_lt_updates > 0 ? INT64_C(50000) : (small_dyn ? INT64_C(2000) : INT64_C(200000));
         if (ap->graph_probe_samples == 0 && dt < min_probe_ns) {
           /* Sub-threshold workload (or mock test): keep CUDA Graphs without further probing. */
           ap->graph_probe_state = 3;
@@ -2884,6 +3066,22 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
   *out_err_count = rt->pending_err_count;
   for (int i = 0; i < rt->pending_err_count; ++i) out_err_kernels[i] = rt->pending_err_kernels[i];
   rt->pending_err_count = 0;
+}
+
+PARAKEET_EXPORT void parakeet_cu_end_call_fast(
+    int32_t* out_pin_dirty, int32_t* out_pin_inval, int32_t n_pinned,
+    int64_t* out_stats16, int32_t* out_err_count, int32_t* out_err_kernels) {
+  parakeet_cu_end_call(out_pin_dirty, out_pin_inval, n_pinned, out_stats16, out_err_count, out_err_kernels);
+  parakeet_cu_rt* rt = &t_rt;
+  out_stats16[7] = rt->arena_hits;
+  out_stats16[8] = rt->graph_launches;
+  out_stats16[9] = rt->graph_param_updates;
+  out_stats16[10] = rt->splitk_lockfree_launches;
+  out_stats16[11] = rt->vendor_calls;
+  out_stats16[12] = rt->lt_calls;
+  out_stats16[13] = rt->graph_dag_parallel_nodes;
+  out_stats16[14] = rt->upload_bytes;
+  out_stats16[15] = rt->download_bytes;
 }
 
 static int parakeet_cu_check_errs_inline(parakeet_cu_rt* rt) {
@@ -3335,8 +3533,8 @@ static int32_t parakeet_cu_run_argsort(
     if (in_addr < out_addr + (uint64_t)out_b->nbytes && out_addr < in_addr + (uint64_t)data_b->nbytes) return 1;
   }
 
-  parakeet_tbl_entry* e_in = parakeet_tbl_find(rt, in_addr);
-  parakeet_tbl_entry* e_out = parakeet_tbl_find(rt, out_addr);
+  parakeet_tbl_entry* e_in = parakeet_tbl_find(rt, in_addr, data_b->nbytes);
+  parakeet_tbl_entry* e_out = parakeet_tbl_find(rt, out_addr, out_b->nbytes);
   int in_dev = (e_in != NULL) || ((in_fl & PARAKEET_DEV_ONLY_FLAG) != 0) || (in_addr >= UINT64_C(0x5000000000000000));
   int out_dev = (e_out != NULL) || ((out_fl & PARAKEET_DEV_ONLY_FLAG) != 0);
   if (!in_dev && !out_dev && n < 2048) return 1;
@@ -3374,7 +3572,7 @@ static int32_t parakeet_cu_run_argsort(
       rt->uploads++;
       rt->upload_bytes += out_b->nbytes;
     }
-    e_out = parakeet_tbl_insert(rt, out_addr);
+    e_out = parakeet_tbl_insert(rt, out_addr, out_b->nbytes);
     if (!e_out) {
       parakeet_pool_free_async_safe(rt, out_dptr, ocap);
       return 1;
@@ -3414,7 +3612,7 @@ static int32_t parakeet_cu_run_argsort(
       rt->uploads++;
       rt->upload_bytes += data_b->nbytes;
     }
-    e_in = parakeet_tbl_insert(rt, in_addr);
+    e_in = parakeet_tbl_insert(rt, in_addr, data_b->nbytes);
     if (!e_in) {
       parakeet_pool_free_async_safe(rt, in_dptr, icap);
       return 1;
@@ -3581,7 +3779,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
           rt->arena_plan->slot_forgotten[slot] = 1;
         }
       }
-      parakeet_tbl_entry* e = parakeet_tbl_find(rt, addr);
+      parakeet_tbl_entry* e = parakeet_tbl_find_unpinned(rt, addr);
       if (e && !e->pinned) {
         if (!e->from_arena) parakeet_pool_free(rt->pool, e->dptr, e->cap);
         e->dptr = 0;
@@ -3598,7 +3796,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       int64_t nbytes = nchunks;
       parakeet_cu_submit_pending_graph(rt);
       parakeet_s1_dag_barrier(rt);
-      parakeet_tbl_entry* e = parakeet_tbl_find(rt, old_synth);
+      parakeet_tbl_entry* e = parakeet_tbl_find_unpinned(rt, old_synth);
       if (e && !e->pinned) {
         if (e->dirty && e->dptr && e->nbytes > 0) {
           size_t cp = (size_t)(nbytes < e->nbytes ? nbytes : e->nbytes);
@@ -3614,7 +3812,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
           int64_t enb = e->nbytes;
           e->dptr = 0;
           e->occupied = 2;
-          parakeet_tbl_entry* ne = parakeet_tbl_insert(rt, new_host);
+          parakeet_tbl_entry* ne = parakeet_tbl_insert(rt, new_host, enb);
           if (ne) {
             ne->dptr = dptr;
             ne->logical_id = old_lid;
@@ -3717,14 +3915,16 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       for (int j = 0; j < i; ++j) {
         if (orig_flags[j] & PARAKEET_DEV_ONLY_FLAG) continue;
         if (addrs[i] < addrs[j] + (uint64_t)sizes[j] && addrs[j] < e0) {
-          disjoint = 0;
-          break;
+          if (kd->buf_written[i] || kd->buf_written[j]) {
+            disjoint = 0;
+            break;
+          }
         }
       }
       if (!disjoint) break;
     } else {
       for (int j = 0; j < i; ++j) {
-        if (addrs[i] == addrs[j]) { disjoint = 0; break; }
+        if (addrs[i] == addrs[j] && (kd->buf_written[i] || kd->buf_written[j])) { disjoint = 0; break; }
       }
       if (!disjoint) break;
     }
@@ -3737,7 +3937,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
   CUdeviceptr dptrs[PARAKEET_MAX_BUFS];
   parakeet_tbl_entry* found[PARAKEET_MAX_BUFS];
   for (int i = 0; i < n_bufs; ++i) {
-    parakeet_tbl_entry* e = parakeet_tbl_find(rt, addrs[i]);
+    parakeet_tbl_entry* e = parakeet_tbl_find(rt, addrs[i], sizes[i]);
     if (e) {
       if (e->nbytes != sizes[i] || e->invalidated) {
         return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 4, 0);
@@ -3746,6 +3946,17 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     } else {
       if (!(orig_flags[i] & (6 | PARAKEET_DEV_ONLY_FLAG)) && parakeet_tbl_has_overlap(rt, addrs[i], sizes[i])) {
         return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 5, 0);
+      }
+      if (!(orig_flags[i] & PARAKEET_DEV_ONLY_FLAG)) {
+        uint64_t e0 = addrs[i] + (uint64_t)sizes[i];
+        for (int j = 0; j < i; ++j) {
+          if (found[j] == NULL && !(orig_flags[j] & PARAKEET_DEV_ONLY_FLAG)) {
+            if (addrs[i] < addrs[j] + (uint64_t)sizes[j] && addrs[j] < e0 &&
+                (addrs[i] != addrs[j] || sizes[i] != sizes[j])) {
+              return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 3, 0);
+            }
+          }
+        }
       }
       found[i] = NULL;
     }
@@ -3785,6 +3996,10 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
 
     if (fl & 14) pks[i]->flags = fl & ~14;
     parakeet_tbl_entry* e = found[i];
+    if (!e) {
+      /* Deduplicate identical read-only unpinned inputs (e.g. f(x, x)) uploaded by an earlier operand */
+      e = parakeet_tbl_find(rt, addrs[i], sizes[i]);
+    }
     if (e) {
       if (w) e->dirty = 1;
       dptrs[i] = e->dptr;
@@ -3844,7 +4059,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         rt->uploads++;
         rt->upload_bytes += sizes[i];
       }
-      parakeet_tbl_entry* ne = parakeet_tbl_insert(rt, addrs[i]);
+      parakeet_tbl_entry* ne = parakeet_tbl_insert(rt, addrs[i], sizes[i]);
       if (!ne) {
         if (!from_arena) parakeet_pool_free(rt->pool, dptr, cap);
         return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 7, 0);
@@ -4330,22 +4545,98 @@ class ParakeetCuKDesc(ctypes.Structure):
   ]
 
 
+_DLPACK_TYPE_MAP: dict[str, tuple[int, int, int]] = {
+  "int8": (0, 8, 1),
+  "int16": (0, 16, 1),
+  "int32": (0, 32, 1),
+  "int64": (0, 64, 1),
+  "uint8": (1, 8, 1),
+  "uint16": (1, 16, 1),
+  "uint32": (1, 32, 1),
+  "uint64": (1, 64, 1),
+  "float16": (2, 16, 1),
+  "float32": (2, 32, 1),
+  "float64": (2, 64, 1),
+  "bfloat16": (4, 16, 1),
+  "complex64": (5, 64, 1),
+  "complex128": (5, 128, 1),
+  "bool": (6, 8, 1),
+}
+
+_PYCAPSULE_NEW = None
+_PYCAPSULE_GET_NAME_ADDR = 0
+_PYCAPSULE_GET_PTR_ADDR = 0
+
+
+def _ensure_pycapsule_api():
+  global _PYCAPSULE_NEW, _PYCAPSULE_GET_NAME_ADDR, _PYCAPSULE_GET_PTR_ADDR
+  if _PYCAPSULE_NEW is not None:
+    return _PYCAPSULE_NEW
+  pyapi = ctypes.pythonapi
+  fn_new = pyapi.PyCapsule_New
+  fn_new.restype = ctypes.py_object
+  fn_new.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+  _PYCAPSULE_GET_NAME_ADDR = ctypes.cast(pyapi.PyCapsule_GetName, ctypes.c_void_p).value or 0
+  _PYCAPSULE_GET_PTR_ADDR = ctypes.cast(pyapi.PyCapsule_GetPointer, ctypes.c_void_p).value or 0
+  _PYCAPSULE_NEW = fn_new
+  return fn_new
+
+
 class _CBlockOwner(NativeDeviceBuffer):
-  """Lifetime owner passed to ``cupy.cuda.UnownedMemory`` for C-allocated GPU
-  outputs so freed tensors return directly to the C freelist."""
+  """Refcounted C GPU block owner supporting zero-CuPy pure-C GIL-free DLPack export
+  and direct pool recycling."""
 
-  __slots__ = ("_cap", "_ctx", "_dptr", "_free_fn", "_generation")
+  __slots__ = ("_cap", "_device_id", "_dptr", "_handle", "_rt")
 
-  def __init__(self, free_fn, dptr: int, cap: int, ctx, generation: int) -> None:
-    self._free_fn = free_fn
+  def __init__(self, rt: NativeCudaRuntime, dptr: int, cap: int, ctx, generation: int, device_id: int = 0) -> None:
+    self._rt = rt
     self._dptr = dptr
     self._cap = cap
-    self._ctx = ctx
-    self._generation = generation
+    self._device_id = device_id
+    self._handle = rt.lib.parakeet_cu_cblock_new(dptr, cap, ctx, generation, device_id)
 
   @property
   def ptr(self):
     return self._dptr
+
+  def to_dlpack(
+    self,
+    shape: tuple[int, ...],
+    strides: tuple[int, ...],
+    dtype,
+    c_contig: bool,
+    *,
+    device_type: int = 2,
+  ):
+    """Build a standard ``dltensor`` PyCapsule in pure C without CuPy or GIL-bound deleters."""
+    if not self._handle:
+      return None
+    dt_name = "bfloat16" if (dtype.kind == "V" and dtype.name == "bfloat16") else dtype.name
+    code_info = _DLPACK_TYPE_MAP.get(dt_name)
+    if code_info is None:
+      return None
+    code, bits, lanes = code_info
+    ndim = len(shape)
+    if ndim > 0:
+      sh_arr = (ctypes.c_int64 * ndim)(*shape)
+      if c_contig:
+        st_arr = None
+      else:
+        itemsize = dtype.itemsize
+        if itemsize <= 0 or any(s % itemsize != 0 for s in strides):
+          return None
+        st_arr = (ctypes.c_int64 * ndim)(*(s // itemsize for s in strides))
+    else:
+      sh_arr = None
+      st_arr = None
+    dlm = self._rt.lib.parakeet_cu_make_dlpack(self._handle, ndim, sh_arr, st_arr, code, bits, lanes, device_type)
+    if not dlm:
+      return None
+    try:
+      return self._rt._pycapsule_new(dlm, self._rt._dlpack_name_addr, self._rt._dlpack_dtor_addr)
+    except Exception:
+      self._rt.lib.parakeet_cu_dlpack_free(dlm)
+      raise
 
   def materialize(self, device, nbytes):
     cp = device.driver.cp
@@ -4353,11 +4644,12 @@ class _CBlockOwner(NativeDeviceBuffer):
     return cp.ndarray((nbytes,), dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(mem, 0))
 
   def __del__(self) -> None:
-    dptr = self._dptr
-    if dptr:
+    h = self._handle
+    if h:
+      self._handle = 0
       self._dptr = 0
       try:
-        self._free_fn(dptr, self._cap, self._ctx, self._generation)
+        self._rt.lib.parakeet_cu_cblock_decref(h)
       except Exception:  # noqa: BLE001 - interpreter shutdown
         pass
 
@@ -4414,6 +4706,41 @@ class NativeCudaRuntime:
     lib.parakeet_cu_set_argsort_fns.argtypes = [ctypes.c_void_p] * 6
     lib.parakeet_cu_pool_free_block.restype = None
     lib.parakeet_cu_pool_free_block.argtypes = [ctypes.c_uint64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_uint64]
+    lib.parakeet_cu_set_pycapsule_api.restype = None
+    lib.parakeet_cu_set_pycapsule_api.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.parakeet_cu_current_device.restype = ctypes.c_int32
+    lib.parakeet_cu_current_device.argtypes = []
+    lib.parakeet_cu_cblock_new.restype = ctypes.c_void_p
+    lib.parakeet_cu_cblock_new.argtypes = [
+      ctypes.c_uint64,
+      ctypes.c_int64,
+      ctypes.c_void_p,
+      ctypes.c_uint64,
+      ctypes.c_int32,
+    ]
+    lib.parakeet_cu_cblock_decref.restype = None
+    lib.parakeet_cu_cblock_decref.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_make_dlpack.restype = ctypes.c_void_p
+    lib.parakeet_cu_make_dlpack.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.POINTER(ctypes.c_int64),
+      ctypes.POINTER(ctypes.c_int64),
+      ctypes.c_uint8,
+      ctypes.c_uint8,
+      ctypes.c_uint16,
+      ctypes.c_int32,
+    ]
+    lib.parakeet_cu_dlpack_free.restype = None
+    lib.parakeet_cu_dlpack_free.argtypes = [ctypes.c_void_p]
+    lib.parakeet_cu_dlpack_dtor_addr.restype = ctypes.c_void_p
+    lib.parakeet_cu_dlpack_dtor_addr.argtypes = []
+    lib.parakeet_cu_dlpack_name_addr.restype = ctypes.c_void_p
+    lib.parakeet_cu_dlpack_name_addr.argtypes = []
+    self._pycapsule_new = _ensure_pycapsule_api()
+    lib.parakeet_cu_set_pycapsule_api(_PYCAPSULE_GET_NAME_ADDR, _PYCAPSULE_GET_PTR_ADDR)
+    self._dlpack_dtor_addr = lib.parakeet_cu_dlpack_dtor_addr()
+    self._dlpack_name_addr = lib.parakeet_cu_dlpack_name_addr()
     lib.parakeet_cu_begin_call.restype = None
     lib.parakeet_cu_begin_call.argtypes = [
       ctypes.c_void_p,
@@ -4429,6 +4756,26 @@ class NativeCudaRuntime:
     ]
     lib.parakeet_cu_begin_call_ex.restype = None
     lib.parakeet_cu_begin_call_ex.argtypes = [ctypes.c_uint64, ctypes.c_int32, ctypes.c_void_p]
+    lib.parakeet_cu_begin_call_fast.restype = None
+    lib.parakeet_cu_begin_call_fast.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.c_void_p,
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.c_uint64,
+      ctypes.c_uint64,
+      ctypes.c_uint64,
+      ctypes.c_uint64,
+      ctypes.c_int32,
+      ctypes.c_uint64,
+      ctypes.c_int32,
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.POINTER(ctypes.c_uint64),
+      ctypes.c_char_p,
+      ctypes.c_int32,
+    ]
     lib.parakeet_cu_set_exact_alloc.restype = None
     lib.parakeet_cu_set_exact_alloc.argtypes = [ctypes.c_int32]
     lib.parakeet_cu_add_pinned.restype = None
@@ -4473,6 +4820,15 @@ class NativeCudaRuntime:
     lib.parakeet_cu_pool_stats.argtypes = [ctypes.POINTER(ctypes.c_int64)]
     lib.parakeet_cu_end_call.restype = None
     lib.parakeet_cu_end_call.argtypes = [
+      ctypes.POINTER(ctypes.c_int32),
+      ctypes.POINTER(ctypes.c_int32),
+      ctypes.c_int32,
+      ctypes.POINTER(ctypes.c_int64),
+      ctypes.POINTER(ctypes.c_int32),
+      ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.parakeet_cu_end_call_fast.restype = None
+    lib.parakeet_cu_end_call_fast.argtypes = [
       ctypes.POINTER(ctypes.c_int32),
       ctypes.POINTER(ctypes.c_int32),
       ctypes.c_int32,
@@ -4536,8 +4892,9 @@ class NativeCudaRuntime:
     self.lib = lib
     self.dispatch_address = ctypes.cast(lib.parakeet_cu_dispatch, ctypes.c_void_p).value or 0
 
-  def make_owner(self, dptr: int, cap: int, ctx, generation: int) -> _CBlockOwner:
-    return _CBlockOwner(self.lib.parakeet_cu_pool_free_block, dptr, cap, ctx, generation)
+  def make_owner(self, dptr: int, cap: int, ctx, generation: int, device_id: int | None = None) -> _CBlockOwner:
+    dev = self.lib.parakeet_cu_current_device() if device_id is None else device_id
+    return _CBlockOwner(self, dptr, cap, ctx, generation, dev)
 
   def overlap_available(self) -> bool:
     """Return True if native 2-stream overlap driver symbols are loaded."""

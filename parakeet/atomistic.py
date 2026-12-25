@@ -187,9 +187,9 @@ class Neighbors:
   shifts: Any
 
 
-def _neighbors_of(pos, cell, frac, radii, pbc, cutoff2, i, offset, target, shifts, write):
+def _neighbors_of_range(pos, cell, frac, radii, pbc, cutoff2, i, j_start, j_stop, offset, target, shifts, write):
   count = 0
-  for j in range(len(pos)):
+  for j in range(j_start, j_stop):
     dx = frac[j, 0] - frac[i, 0]
     dy = frac[j, 1] - frac[i, 1]
     dz = frac[j, 2] - frac[i, 2]
@@ -231,25 +231,55 @@ def periodic_neighbors(pos, cell, inverse, pbc, cutoff):
     raise ValueError("expected three-dimensional positions, cell and periodic axes")
   if not np.all(np.abs(cell @ inverse - np.eye(3)) < 1e-6):
     raise ValueError("inverse does not match the periodic cell")
+  n = len(pos)
   frac = pos @ inverse
   radii = np.sqrt(np.sum(inverse * inverse, axis=0)) * cutoff
+  cutoff2 = cutoff * cutoff
   empty = np.empty(0, dtype=np.int64)
   shifts0 = np.empty((0, 3), dtype=np.int64)
-  counts = imap(
-    lambda ix: _neighbors_of(pos, cell, frac, radii, pbc, cutoff * cutoff, ix[0], 0, empty, shifts0, False), (len(pos),)
+  block = 32
+  n_blocks = (n + block - 1) // block
+  if n == 0:
+    return Neighbors(np.zeros(1, dtype=np.int64), empty, np.empty(0, dtype=np.int64), shifts0)
+  counts_2d = imap(
+    lambda ix: _neighbors_of_range(
+      pos,
+      cell,
+      frac,
+      radii,
+      pbc,
+      cutoff2,
+      ix[0],
+      ix[1] * block,
+      min((ix[1] + 1) * block, n),
+      0,
+      empty,
+      shifts0,
+      False,
+    ),
+    (n, n_blocks),
   )
-  ptr = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(counts)))
+  flat_counts = counts_2d.reshape(-1)
+  flat_ends = np.cumsum(flat_counts)
+  tile_starts = flat_ends - flat_counts
+  ptr = np.concatenate((np.zeros(1, dtype=np.int64), flat_ends[n_blocks - 1 :: n_blocks]))
   end = ptr[-1]
   dest = np.empty(end, dtype=np.int64)
   shift = np.empty((end, 3), dtype=np.int64)
   source = np.empty(end, dtype=np.int64)
 
-  def fill(i):
-    _neighbors_of(pos, cell, frac, radii, pbc, cutoff * cutoff, i, ptr[i], dest, shift, True)
-    for row in range(ptr[i], ptr[i + 1]):
+  def fill(tile):
+    i = tile // n_blocks
+    b = tile - i * n_blocks
+    j0 = b * block
+    j1 = min(j0 + block, n)
+    st = tile_starts[tile]
+    en = flat_ends[tile]
+    _neighbors_of_range(pos, cell, frac, radii, pbc, cutoff2, i, j0, j1, st, dest, shift, True)
+    for row in range(st, en):
       source[row] = i
 
-  parfor(fill, len(pos))
+  parfor(fill, n * n_blocks)
   return Neighbors(ptr, source, dest, shift)
 
 

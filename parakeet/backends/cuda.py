@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 
@@ -1344,7 +1345,13 @@ class CudaPlanner(DevicePlanner):
     from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
 
     rs_plan = generate_row_scatter_cuda_kernel(
-      loop, free, em, PRELUDE, disjoint_ro=disjoint_ro, written_set=written_set
+      loop,
+      free,
+      em,
+      PRELUDE,
+      disjoint_ro=disjoint_ro,
+      written_set=written_set,
+      sm_count=self.profile.num_compute_units,
     )
     if rs_plan is not None:
       return _finish(rs_plan)
@@ -2876,11 +2883,51 @@ class CudaDevice(DeviceBase):
           spec.module._cu_descs = descs
       if descs is not None:
         descs_arr, n_kernels = descs
-        cp = self.driver.cp
-        stream_ptr = int(cp.cuda.get_current_stream().ptr)
+        torch_mod = sys.modules.get("parakeet.torch")
+        if torch_mod is not None and getattr(torch_mod._STREAM_STATE, "depth", 0) > 0:
+          stream_ptr = torch_mod._STREAM_STATE.ptr
+        else:
+          stream_ptr = int(self.driver.cp.cuda.get_current_stream().ptr)
         flag_buf, info_buf, err_flags, err_infos = self._err_bufs()
         lib = self._native.lib
-        lib.parakeet_cu_begin_call(
+        graph_enabled = (
+          1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
+        )
+        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn(spec)
+        pin_das = []
+        pin_fields = None
+        pin_dirty = None
+        n_pin_batch = 0
+        if isinstance(pinned, BoundPins) and pinned:
+          pin_das = pinned.arrays
+          pin_fields = pinned.native_addresses()
+          pin_dirty = bytes(da._dirty for da in pin_das)
+          n_pin_batch = len(pin_das)
+        elif pinned:
+          n_p = len(pinned)
+          st = self._state
+          pbuf = getattr(st, "pin_batch_buf", None)
+          if pbuf is None or pbuf[0] < n_p:
+            cap = max(n_p, 64)
+            pbuf = (cap, (ctypes.c_uint64 * (cap * 3))())
+            st.pin_batch_buf = pbuf
+          fields = pbuf[1]
+          dirty_b = bytearray(n_p)
+          off = 0
+          for pin_idx, (da, _writes) in enumerate(pinned):
+            buf = da._dev_buf
+            ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
+            fields[off] = da._addr
+            fields[off + 1] = ptr
+            fields[off + 2] = da._nbytes
+            off += 3
+            if da._dirty:
+              dirty_b[pin_idx] = 1
+            pin_das.append(da)
+          pin_fields = fields
+          pin_dirty = bytes(dirty_b)
+          n_pin_batch = n_p
+        lib.parakeet_cu_begin_call_fast(
           stream_ptr,
           int(self.profile.num_compute_units),
           self._py_callback_addr,
@@ -2891,47 +2938,14 @@ class CudaDevice(DeviceBase):
           int(err_flags.data.ptr),
           int(err_infos.data.ptr),
           self._err_cap,
+          call_key,
+          graph_enabled,
+          sk_fn_ptr or 0,
+          1 if budget_mode else 0,
+          pin_fields,
+          pin_dirty,
+          n_pin_batch,
         )
-        graph_enabled = (
-          1 if (not budget_mode and self._cuda_graphs_enabled and getattr(spec.module, "graph_safe", False)) else 0
-        )
-        _, sk_fn_ptr = self.driver.get_splitk_reduce_fn(spec)
-        lib.parakeet_cu_begin_call_ex(call_key, graph_enabled, sk_fn_ptr or 0)
-        if budget_mode:
-          lib.parakeet_cu_set_exact_alloc(1)
-        pin_das = []
-        if isinstance(pinned, BoundPins) and pinned:
-          pin_das = pinned.arrays
-          lib.parakeet_cu_add_pinned_batch(pinned.native_addresses(), bytes(da._dirty for da in pin_das), len(pin_das))
-        elif pinned:
-          n_p = len(pinned)
-          if n_p >= 4:
-            st = self._state
-            pbuf = getattr(st, "pin_batch_buf", None)
-            if pbuf is None or pbuf[0] < n_p:
-              cap = max(n_p, 64)
-              pbuf = (cap, (ctypes.c_uint64 * (cap * 3))())
-              st.pin_batch_buf = pbuf
-            fields = pbuf[1]
-            dirty_b = bytearray(n_p)
-            off = 0
-            for pin_idx, (da, _writes) in enumerate(pinned):
-              buf = da._dev_buf
-              ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
-              fields[off] = da._addr
-              fields[off + 1] = ptr
-              fields[off + 2] = da._nbytes
-              off += 3
-              if da._dirty:
-                dirty_b[pin_idx] = 1
-              pin_das.append(da)
-            lib.parakeet_cu_add_pinned_batch(fields, bytes(dirty_b), n_p)
-          else:
-            for pin_idx, (da, _writes) in enumerate(pinned):
-              buf = da._dev_buf
-              ptr = buf.ptr if isinstance(buf, NativeDeviceBuffer) else int(da.ensure_device().data.ptr)
-              lib.parakeet_cu_add_pinned(da._addr, ptr, da._nbytes, pin_idx, 1 if da._dirty else 0)
-              pin_das.append(da)
         self._state.native_token = token
         self._state.native_pinned = pin_das
         self._state.native_descs = descs_arr
@@ -2980,7 +2994,7 @@ class CudaDevice(DeviceBase):
       cap = max(need, 64)
       out_dirty = (ctypes.c_int32 * cap)()
       out_inval = (ctypes.c_int32 * cap)()
-      out_stats = (ctypes.c_int64 * 7)()
+      out_stats = (ctypes.c_int64 * 16)()
       p1_stats = (ctypes.c_int64 * 4)()
       out_err_count = ctypes.c_int32(0)
       out_err_count_ref = ctypes.byref(out_err_count)
@@ -3002,21 +3016,26 @@ class CudaDevice(DeviceBase):
       self._state.native_pinned = ()
       self._state.native_descs = None
       n_pin = len(pin_das)
-      _, out_dirty, out_inval, out_stats, p1_stats, out_err_count, out_err_count_ref, out_err_kernels = (
+      _, out_dirty, out_inval, out_stats, _p1_stats, out_err_count, out_err_count_ref, out_err_kernels = (
         self._end_call_bufs(n_pin)
       )
-      self._native.lib.parakeet_cu_end_call(out_dirty, out_inval, n_pin, out_stats, out_err_count_ref, out_err_kernels)
-      self._native.lib.parakeet_cu_get_phase1_stats(p1_stats)
-      self.vendor_calls += self._native.lib.parakeet_cu_vendor_calls()
-      self.lt_calls += self._native.lib.parakeet_cu_lt_calls()
-      dag_par = int(self._native.lib.parakeet_cu_dag_parallel_nodes())
+      self._native.lib.parakeet_cu_end_call_fast(
+        out_dirty, out_inval, n_pin, out_stats, out_err_count_ref, out_err_kernels
+      )
+      a_hits = int(out_stats[7])
+      g_lnch = int(out_stats[8])
+      g_pupd = int(out_stats[9])
+      sk_lf = int(out_stats[10])
+      dag_par = int(out_stats[13])
+      self.vendor_calls += int(out_stats[11])
+      self.lt_calls += int(out_stats[12])
       self.dag_parallel_nodes += dag_par
       self._last_dag_parallel_nodes = dag_par
-      self.arena_hits += int(p1_stats[0])
-      self.graph_launches += int(p1_stats[1])
-      self.graph_param_updates += int(p1_stats[2])
-      self.splitk_lockfree_launches += int(p1_stats[3])
-      self._last_phase1_stats = (int(p1_stats[0]), int(p1_stats[1]), int(p1_stats[2]), int(p1_stats[3]))
+      self.arena_hits += a_hits
+      self.graph_launches += g_lnch
+      self.graph_param_updates += g_pupd
+      self.splitk_lockfree_launches += sk_lf
+      self._last_phase1_stats = (a_hits, g_lnch, g_pupd, sk_lf)
       py_used = bool(out_stats[3])
       self._last_native_fallback = (int(out_stats[4]), int(out_stats[5]), int(out_stats[6]))
       for i, da in enumerate(pin_das):
@@ -3030,8 +3049,8 @@ class CudaDevice(DeviceBase):
       self.launches += int(out_stats[0])
       self.uploads += int(out_stats[1])
       self.downloads += int(out_stats[2])
-      self.upload_bytes += int(self._native.lib.parakeet_cu_upload_bytes())
-      self.download_bytes += int(self._native.lib.parakeet_cu_download_bytes())
+      self.upload_bytes += int(out_stats[14])
+      self.download_bytes += int(out_stats[15])
       n_err = int(out_err_count.value)
       if n_err > 0:
         ks = token.spec.module.kernels
@@ -3301,8 +3320,8 @@ class CudaDevice(DeviceBase):
         w = written_mask[i]
         if flags & 14:
           ctypes.c_int64.from_address(parakeet_ptrs[i] + 24).value = flags & ~14
-        da = pinned.get(addr)
-        if da is not None and da._nbytes == nbytes:
+        da = pinned.get((addr, nbytes))
+        if da is not None:
           dev_buf = da.ensure_device()
           if w:
             da._dirty = True

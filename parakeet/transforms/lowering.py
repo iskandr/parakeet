@@ -5126,7 +5126,7 @@ PRIVATIZE_MAX = 65536  # legacy export: small-dest threshold per single update
 _OUTLINE_MIN_BUFFERS = 16
 PRIVATIZE_MIN_WORK = 4096  # minimum scatter iterations before parallelizing
 PRIVATIZE_MAX_BYTES = 24 * 1024 * 1024  # total L2/L3-friendly scratch budget across private thread copies
-PRIVATIZE_MIN_OPS_PER_BIN = 1  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
+PRIVATIZE_MIN_OPS_PER_BIN = 4  # require total >= nchunks * dsize * MIN_OPS_PER_BIN to amortize zero+merge
 
 
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
