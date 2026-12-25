@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.11</title>
+        <title>Changelog - Parakeet v1.55.12</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.11" class="md-header__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.12" class="md-header__button md-logo" aria-label="Parakeet v1.55.12" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.11
+            Parakeet v1.55.12
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.11" class="md-nav__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.12" class="md-nav__button md-logo" aria-label="Parakeet v1.55.12" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.11
+    Parakeet v1.55.12
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15512" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.12
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15511" class="md-nav__link">
@@ -3975,6 +3986,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15512" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.12
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15511" class="md-nav__link">
@@ -6320,6 +6342,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15512">1.55.12<a class="headerlink" href="#15512" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Accelerated CUDA kernel emission and NVRTC/NVCC compilation (<code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/tiled_gpu.py</code>): added transitive feature-gated CUDA prelude trimming (<code>_trim_cuda_prelude</code>, expanding <code>##</code> token-pasted helper macros and replacing <code>parakeet_ctz_u64</code> in <code>parakeet_cuda_floordiv</code> with native <code>__ffsll</code> so typical kernels parse <code>~3–5 KB</code> instead of <code>~30 KB</code>, with untrimmed NVRTC safety fallback), generalized alpha-canonicalization, <code>__restrict__</code>, and parallel NVRTC chunk batching for <code>PARAKEET_LAUNCH_BOUNDS</code> / <code>__launch_bounds__</code> kernels, generated non-primary WMMA variant sources lazily (<code>_cuda_wmma_variant_meta</code>), and deferred eager compilation of <code>cuBLASLt</code>-eligible dense GEMM plans and multi-variant WMMA plans to on-demand runtime hook <code>-10</code> (compiling only the single runtime-selected winning variant with CUBIN disk caching) (<a href="https://github.com/iskandr/parakeet/issues/600">#600</a>).</li>
+<li>Accelerated CUDA host compilation while preserving <code>-O3</code> for host-executed loops (<code>parakeet/backends/c.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/cuda.py</code>): omitted dead eager <code>parakeet_body_*</code> CPU fallback bodies for GPU-eligible loops from CUDA host C modules (halving large host C modules such as <code>nanogpt.large</code> from <code>1,378 KB</code> to <code>717 KB</code>) and added on-demand <code>-O3</code> fallback compilation via control hook <code>-9</code> only if CPU fallback actually runs, while preserving full host <code>-O3</code> optimization whenever a CUDA module contains real host CPU loops (<code>has_host_loops</code>) (<a href="https://github.com/iskandr/parakeet/issues/601">#601</a>).</li>
+<li>Accelerated multi-core CPU compilation via parallel alpha-canonical worker caching and precompiled <code>-O3</code> runtime support (<code>parakeet/backends/c.py</code>, <code>parakeet/backends/toolchain.py</code>, <code>parakeet/backends/runtime_c.py</code>, <code>parakeet/transforms/tiling.py</code>): split multi-worker CPU modules into a cold orchestration unit (<code>-O0</code>/<code>-O1</code> when loop-free, <code>-O3</code> when host loops exist) plus alpha-canonical, content-addressed per-worker <code>.o</code> objects compiled in parallel at full <code>-O3 -march=native</code> and reused across shapes and depths, emitted split-K column-reduction merges as single-chunk <code>-O3</code> <code>ParLoop</code> workers so entry functions remain loop-free, unified PCH support for single-unit and GEMM modules, and moved <code>parakeet_argsort</code> (plus its four parallel radix workers), <code>parakeet_mat_all_finite</code>, <code>parakeet_micro_gemm_acc</code>, and <code>parakeet_gemm_acc</code> into the precompiled <code>-O3 -march=native</code> hidden-symbol support objects (<code>pool.o</code> / <code>gemm.o</code>) (<a href="https://github.com/iskandr/parakeet/issues/601">#601</a>).</li>
+<li>Enabled reverse-mode (<code>par.grad</code>, <code>par.value_and_grad</code>) and forward-mode (<code>par.jvp</code>) differentiation through pure-integer <code>for ... range</code> loops with <code>break</code> and <code>continue</code> (<code>parakeet/frontend/ssa_emit.py</code>) by generalizing <code>_desugar_while_breaks</code> (covering nested <code>If</code>, <code>Break</code>, and <code>Continue</code>, also lifting mid-loop <code>while ... break</code> cleanly to pure Value-SSA) and desugaring zero-float-carry <code>ForRange</code> loops with jumps into pure Value-SSA <code>ssa.While</code> while continuing to raise <code>UnsupportedError</code> on <code>break</code>/<code>continue</code> over differentiated floating-point state (<a href="https://github.com/iskandr/parakeet/issues/680">#680</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.11 → v1.55.12</code>, commit <code>1cbf56aa</code>; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>):</strong> total suite compile dropped <strong><code>-34.45%</code> default (<code>147.10 → 96.43 s</code>, <code>-50.67 s</code>)</strong> and <strong><code>-39.84%</code> <code>PARAKEET_BLAS=0</code> (<code>153.28 → 92.22 s</code>, <code>-61.06 s</code>)</strong>, led by <code>nanogpt</code> (<code>-66.9%</code> default <code>63.96 → 21.18 s</code>, e.g., <code>nanogpt.large</code> <code>nn_module_fp32</code> compile <code>15,004 → 4,173 ms</code>, <code>-72.2%</code>, first call <code>15.51 → 4.71 s</code>, <code>-69.6%</code>, warm <code>422.26 → 405.45 ms</code>, <code>-4.0%</code>, beating PyTorch eager <code>428.67 ms</code> and JAX <code>514.28 ms</code>; <code>BLAS=0</code>: compile <code>15,623 → 4,130 ms</code>, <code>-73.6%</code>, first call <code>18.01 → 6.53 s</code>, <code>-63.8%</code>, warm <code>-2.3%</code>), <code>shape_reuse</code> (<code>-44.2%</code>), <code>pandas</code> (<code>-30.5%</code>, e.g., <code>clean_rank_200k</code> compile <code>625 → 200 ms</code>, <code>-68.0%</code>, first call <code>0.66 → 0.25 s</code>, <code>-62.6%</code>), <code>array</code> (<code>-25.2%</code>), and <code>bio</code> (<code>-10.8%</code>). Overall CPU median warm delta across all 205 arms was <code>+0.33%</code> default (<code>External: +0.60%</code>) and <code>+0.07%</code> <code>BLAS=0</code> (<code>External: -0.31%</code>); <code>diverse.logreg_suite</code> saw <code>+28.5%</code> to <code>+32.3%</code> on shard 2 alongside JAX <code>+26.9%</code> and NumPy <code>+17.3%</code> with identical generated worker code.</li>
+<li><strong>A100 (<code>a2-highgpu-1g</code>, Flex-start):</strong> total suite compile dropped <strong><code>-18.76%</code> default (<code>226.69 → 184.16 s</code>, <code>-42.52 s</code>)</strong> and <strong><code>-0.05%</code> <code>PARAKEET_BLAS=0</code> (<code>163.32 → 163.25 s</code>)</strong>, led by <code>torch_interop</code> (<code>-71.2%</code> default <code>13.95 → 4.02 s</code>; <code>native_nanogpt</code> compile <code>2,391 → 999 ms</code>, <code>-58.2%</code>, first call <code>10.62 → 6.88 s</code>, <code>-35.2%</code>), <code>nanogpt</code> (<code>-24.3%</code> default <code>90.64 → 68.59 s</code>; <code>small_batched_tf32</code> compile <code>9,918 → 4,787 ms</code>, <code>-51.7%</code>, first call <code>10.11 → 4.98 s</code>, <code>-50.7%</code>; <code>large_batched_tf32</code> warm <code>16.55 → 15.57 ms</code>, <code>-5.9%</code>), <code>index_networks</code> (<code>-34.5%</code>), <code>wavefront_stencils</code> (<code>-24.2%</code> compile, <code>-13.2%</code> warm), <code>pandas</code> (<code>-18.9%</code> default / <code>-14.7%</code> <code>BLAS=0</code>; <code>clean_rank_200k</code> <code>-41.0%</code>/<code>-55.1%</code> compile and <code>-2.1%</code>/<code>-3.2%</code> warm), and <code>bio</code> (<code>-16.7%</code> default / <code>-31.3%</code> <code>BLAS=0</code>). Under <code>#601</code> host-loop <code>-O3</code> preservation on CUDA, <code>local_containers.postings</code> improved <strong><code>-30.5%</code> warm (<code>11.97 → 8.32 ms</code>, <code>131</code> payback calls; <code>BLAS=0</code>: <code>-33.5%</code>, <code>124</code> payback calls)</strong> and <code>trees.balanced</code> improved <strong><code>-6.1%</code> / <code>-5.4%</code> warm (<code>672.37 → 631.69 ms</code>, <code>13</code>–<code>27</code> payback calls)</strong>. Overall A100 median warm delta across all 161 arms was <code>+0.13%</code> default (<code>External: +0.34%</code>) and <code>+0.02%</code> <code>BLAS=0</code> (<code>External: +0.11%</code>); under <code>PARAKEET_BLAS=0</code>, <code>nanogpt.large</code> TF32 compiled newly selected large WMMA tiles serially on demand (<code>4,737 → 10,709 ms</code>), offsetting the <code>-10.8 s</code> <code>BLAS=0</code> compile reductions across <code>bio</code>, <code>pandas</code>, <code>array</code>, and <code>diverse</code> (tracked for parallel winning-variant precompilation in the next release).</li>
+</ul>
 <h2 id="15511">1.55.11<a class="headerlink" href="#15511" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Fixed CUDA native dispatch falling back to Python/CuPy (<code>reason=3</code>) and re-uploading resident device buffers whenever a compiled function receives overlapping read-only buffers such as <code>f(x, x)</code> or <code>similarity(w, w[0])</code> (<code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/cuda.py</code>): keyed <code>parakeet_tbl</code> and pinned lookup tables by <code>(host_addr, nbytes)</code>, allowed overlapping read-only buffer pairs (<code>!buf_written[i] &amp;&amp; !buf_written[j]</code>) in <code>parakeet_cu_dispatch</code>, deduplicated identical unpinned read-only operands into a single host-to-device upload, and preserved safe fallback for written or partial-size unpinned overlaps (<a href="https://github.com/iskandr/parakeet/issues/679">#679</a>).</li>
