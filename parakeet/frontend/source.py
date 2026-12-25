@@ -22,35 +22,16 @@ class FunctionSource:
   qualname: str = ""
   _outside_loads: dict[int, frozenset[str]] | None = None
   _mutated_lists: frozenset[str] | None = None
-  _eager_hints: (
-    tuple[
-      frozenset[tuple[int, int]],
-      frozenset[tuple[int, int]],
-      frozenset[tuple[int, int]],
-      frozenset[str],
-      frozenset[str],
-      frozenset[str],
-    ]
-    | None
-  ) = None
+  _eager_hints: tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]] | None = None
 
-  def eager_hints(
-    self,
-  ) -> tuple[
-    frozenset[tuple[int, int]],
-    frozenset[tuple[int, int]],
-    frozenset[tuple[int, int]],
-    frozenset[str],
-    frozenset[str],
-    frozenset[str],
-  ]:
-    """Return ``(multi2_assigns, multi3_assigns, loop_assigns, multi2_params, multi3_params, loop_params)``.
+  def eager_hints(self) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]]:
+    """Return ``(multi2_assigns, loop_assigns, multi2_params)``.
 
     Each assign entry is ``(id(stmt), slot)`` where ``slot == -1`` for a simple ``x = rhs``
     target and ``slot >= 0`` for a tuple-unpack target ``x0, x1 = rhs``. Uses a conservative
     backward dataflow pass over ``self.node`` so delayed arrays guaranteed to be read
-    ``>= 2`` or ``>= 3`` times (or read inside an unconditional runtime loop) materialize
-    on Pass 1 without a restart.
+    ``>= 2`` times (when expensive) or local arrays read inside an unconditional runtime loop
+    materialize on Pass 1 without a restart. Parameters mutated in-place are excluded.
     """
     if self._eager_hints is None:
       self._eager_hints = _analyze_eager_hints(self.node)
@@ -270,32 +251,54 @@ def _collect_loop_body_reads_and_writes(stmts: list[ast.stmt], excluded: set[str
   return reads, writes
 
 
+def _collect_mutated_bases(node: ast.AST) -> set[str]:
+  """Collect variable names mutated in-place via subscript/attribute stores or augassign."""
+  mutated: set[str] = set()
+
+  def _root_name(expr: ast.expr) -> str | None:
+    while isinstance(expr, (ast.Subscript, ast.Attribute)):
+      expr = expr.value
+    return expr.id if type(expr) is ast.Name else None
+
+  for sub in ast.walk(node):
+    if type(sub) is ast.Assign:
+      for tgt in sub.targets:
+        if isinstance(tgt, (ast.Subscript, ast.Attribute)):
+          if (nm := _root_name(tgt)) is not None:
+            mutated.add(nm)
+    elif type(sub) is ast.AugAssign:
+      if (nm := _root_name(sub.target)) is not None:
+        mutated.add(nm)
+    elif type(sub) is ast.Delete:
+      for tgt in sub.targets:
+        if isinstance(tgt, (ast.Subscript, ast.Attribute)):
+          if (nm := _root_name(tgt)) is not None:
+            mutated.add(nm)
+    elif type(sub) is ast.Expr and type(sub.value) is ast.Call:
+      # Bare call statements (e.g. np.random.shuffle(x), x.sort()) exist for side effects.
+      call = sub.value
+      if isinstance(call.func, ast.Attribute) and (nm := _root_name(call.func.value)) is not None:
+        mutated.add(nm)
+      for a in call.args:
+        if (nm := _root_name(a)) is not None:
+          mutated.add(nm)
+      for kw in call.keywords:
+        if (nm := _root_name(kw.value)) is not None:
+          mutated.add(nm)
+  return mutated
+
+
 def _analyze_eager_hints(
   fnode: FuncNode,
-) -> tuple[
-  frozenset[tuple[int, int]],
-  frozenset[tuple[int, int]],
-  frozenset[tuple[int, int]],
-  frozenset[str],
-  frozenset[str],
-  frozenset[str],
-]:
+) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]]:
   multi2_assigns: set[tuple[int, int]] = set()
-  multi3_assigns: set[tuple[int, int]] = set()
   loop_assigns: set[tuple[int, int]] = set()
   params = set(_arg_names(fnode.args))
 
   if isinstance(fnode, ast.Lambda):
     loads: dict[str, int] = {}
     _collect_expr_loads(fnode.body, loads)
-    return (
-      frozenset(),
-      frozenset(),
-      frozenset(),
-      frozenset(p for p in params if loads.get(p, 0) >= 2),
-      frozenset(p for p in params if loads.get(p, 0) >= 3),
-      frozenset(),
-    )
+    return frozenset(), frozenset(), frozenset(p for p in params if loads.get(p, 0) >= 2)
 
   def _walk_block(
     stmts: list[ast.stmt], after_loads: dict[str, int], after_loops: set[str]
@@ -324,8 +327,6 @@ def _analyze_eager_hints(
           cnt = cur_loads.get(nm, 0)
           if cnt >= 2:
             multi2_assigns.add((id(st), -1))
-            if cnt >= 3:
-              multi3_assigns.add((id(st), -1))
           if nm in cur_loops:
             loop_assigns.add((id(st), -1))
           cur_loads.pop(nm, None)
@@ -336,8 +337,6 @@ def _analyze_eager_hints(
             cnt = cur_loads.get(nm, 0)
             if cnt >= 2:
               multi2_assigns.add((id(st), slot))
-              if cnt >= 3:
-                multi3_assigns.add((id(st), slot))
             if nm in cur_loops:
               loop_assigns.add((id(st), slot))
             cur_loads.pop(nm, None)
@@ -360,8 +359,6 @@ def _analyze_eager_hints(
             cnt = cur_loads.get(nm, 0)
             if cnt >= 2:
               multi2_assigns.add((id(st), -1))
-              if cnt >= 3:
-                multi3_assigns.add((id(st), -1))
             if nm in cur_loops:
               loop_assigns.add((id(st), -1))
             cur_loads.pop(nm, None)
@@ -417,18 +414,10 @@ def _analyze_eager_hints(
         cur_loops.clear()
     return cur_loads, cur_loops
 
-  entry_loads, entry_loops = _walk_block(fnode.body, {}, set())
-  multi2_params = frozenset(p for p in params if entry_loads.get(p, 0) >= 2)
-  multi3_params = frozenset(p for p in params if entry_loads.get(p, 0) >= 3)
-  loop_params = frozenset(p for p in params if p in entry_loops)
-  return (
-    frozenset(multi2_assigns),
-    frozenset(multi3_assigns),
-    frozenset(loop_assigns),
-    multi2_params,
-    multi3_params,
-    loop_params,
-  )
+  entry_loads, _ = _walk_block(fnode.body, {}, set())
+  mutated = _collect_mutated_bases(fnode) if params else set()
+  multi2_params = frozenset(p for p in params if p not in mutated and entry_loads.get(p, 0) >= 2)
+  return frozenset(multi2_assigns), frozenset(loop_assigns), multi2_params
 
 
 _module_cache: dict[str, tuple[tuple, _FunctionIndex]] = {}

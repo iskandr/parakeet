@@ -1515,9 +1515,8 @@ class Elaborator(ArrayMixin):
       env = {k: self.bindable(v, k) for k, v in env.items()}
     sub_src = src if src.node is fnode else FunctionSource(fnode, src.filename, name)
     if self.journal is None and self._deferred_restart is None:
-      _, _, _, multi2_params, multi3_params, loop_params = sub_src.eager_hints()
-      if multi2_params or loop_params:
-        in_ad = getattr(self, "_ssa_ad_ctx", None) is not None
+      _, _, multi2_params = sub_src.eager_hints()
+      if multi2_params:
         for pname in multi2_params:
           val = env.get(pname)
           if (
@@ -1525,22 +1524,7 @@ class Elaborator(ArrayMixin):
             and val.buf is None
             and val.depth == self.loop_depth
             and val.epoch == len(self.stores)
-            and (
-              self._is_expensive_delayed(val)
-              or (
-                val.cost >= 1
-                and (pname in multi3_params or (in_ad and isinstance(val.roots, frozenset) and len(val.roots) >= 2))
-              )
-            )
-          ):
-            env[pname] = self.as_concrete(val)
-        for pname in loop_params:
-          val = env.get(pname)
-          if (
-            isinstance(val, ArrayVal)
-            and val.buf is None
-            and val.depth == self.loop_depth
-            and val.epoch == len(self.stores)
+            and self._is_expensive_delayed(val)
           ):
             env[pname] = self.as_concrete(val)
     sig = tuple(self.vtype(v) for v in env.values())
@@ -2384,7 +2368,6 @@ class Elaborator(ArrayMixin):
     v,
     key: tuple[int, int],
     multi2_assigns: frozenset[tuple[int, int]],
-    multi3_assigns: frozenset[tuple[int, int]],
     loop_assigns: frozenset[tuple[int, int]],
   ):
     if (
@@ -2392,26 +2375,7 @@ class Elaborator(ArrayMixin):
       and v.buf is None
       and v.depth == self.loop_depth
       and v.epoch == len(self.stores)
-      and (
-        key in loop_assigns
-        or (
-          key in multi2_assigns
-          and (
-            self._is_expensive_delayed(v)
-            or (
-              v.cost >= 1
-              and (
-                key in multi3_assigns
-                or (
-                  getattr(self, "_ssa_ad_ctx", None) is not None
-                  and isinstance(v.roots, frozenset)
-                  and len(v.roots) >= 2
-                )
-              )
-            )
-          )
-        )
-      )
+      and (key in loop_assigns or (key in multi2_assigns and self._is_expensive_delayed(v)))
     ):
       return self.as_concrete(v)
     return v
@@ -2433,13 +2397,13 @@ class Elaborator(ArrayMixin):
       t0 = node.targets[0]
       if type(t0) is ast.Name:
         if isinstance(v, ArrayVal) and v.buf is None:
-          m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
-          v = self._maybe_eager_assign(v, (id(node), -1), m2, m3, lp)
+          m2, lp, _ = self.frame.src.eager_hints()
+          v = self._maybe_eager_assign(v, (id(node), -1), m2, lp)
       elif type(t0) is ast.Tuple and isinstance(v, tuple) and len(v) == len(t0.elts):
         if any(isinstance(x, ArrayVal) and x.buf is None for x in v):
-          m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
+          m2, lp, _ = self.frame.src.eager_hints()
           nid = id(node)
-          v = tuple(self._maybe_eager_assign(x, (nid, i), m2, m3, lp) for i, x in enumerate(v))
+          v = tuple(self._maybe_eager_assign(x, (nid, i), m2, lp) for i, x in enumerate(v))
     if len(node.targets) > 1:
       v = self.bindable(v, "t")
     for target in node.targets:
@@ -2456,8 +2420,8 @@ class Elaborator(ArrayMixin):
         and v.buf is None
         and type(node.target) is ast.Name
       ):
-        m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
-        v = self._maybe_eager_assign(v, (id(node), -1), m2, m3, lp)
+        m2, lp, _ = self.frame.src.eager_hints()
+        v = self._maybe_eager_assign(v, (id(node), -1), m2, lp)
       self.assign(node.target, v)
     return False
 
