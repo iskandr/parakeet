@@ -1513,11 +1513,40 @@ class Elaborator(ArrayMixin):
       env = self.bind_arguments(fnval, fnode, name, args, kwargs, node)
     else:
       env = {k: self.bindable(v, k) for k, v in env.items()}
+    sub_src = src if src.node is fnode else FunctionSource(fnode, src.filename, name)
+    if self.journal is None and self._deferred_restart is None:
+      _, _, _, multi2_params, multi3_params, loop_params = sub_src.eager_hints()
+      if multi2_params or loop_params:
+        in_ad = getattr(self, "_ssa_ad_ctx", None) is not None
+        for pname in multi2_params:
+          val = env.get(pname)
+          if (
+            isinstance(val, ArrayVal)
+            and val.buf is None
+            and val.depth == self.loop_depth
+            and val.epoch == len(self.stores)
+            and (
+              self._is_expensive_delayed(val)
+              or (
+                val.cost >= 1
+                and (pname in multi3_params or (in_ad and isinstance(val.roots, frozenset) and len(val.roots) >= 2))
+              )
+            )
+          ):
+            env[pname] = self.as_concrete(val)
+        for pname in loop_params:
+          val = env.get(pname)
+          if (
+            isinstance(val, ArrayVal)
+            and val.buf is None
+            and val.depth == self.loop_depth
+            and val.epoch == len(self.stores)
+          ):
+            env[pname] = self.as_concrete(val)
     sig = tuple(self.vtype(v) for v in env.values())
     parent_path = self.frame.path if self.frames else ()
     path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
     local_names = _local_names(fnode)
-    sub_src = src if src.node is fnode else FunctionSource(fnode, src.filename, name)
     return_self_name: str | None = None
     if return_self_param:
       all_pos = [*fnode.args.posonlyargs, *fnode.args.args]
@@ -2350,6 +2379,43 @@ class Elaborator(ArrayMixin):
       return pre_vals, mid_val, post_vals
     raise self.error(TypeInferenceError, f"cannot unpack {describe(v)}", node)
 
+  def _maybe_eager_assign(
+    self,
+    v,
+    key: tuple[int, int],
+    multi2_assigns: frozenset[tuple[int, int]],
+    multi3_assigns: frozenset[tuple[int, int]],
+    loop_assigns: frozenset[tuple[int, int]],
+  ):
+    if (
+      isinstance(v, ArrayVal)
+      and v.buf is None
+      and v.depth == self.loop_depth
+      and v.epoch == len(self.stores)
+      and (
+        key in loop_assigns
+        or (
+          key in multi2_assigns
+          and (
+            self._is_expensive_delayed(v)
+            or (
+              v.cost >= 1
+              and (
+                key in multi3_assigns
+                or (
+                  getattr(self, "_ssa_ad_ctx", None) is not None
+                  and isinstance(v.roots, frozenset)
+                  and len(v.roots) >= 2
+                )
+              )
+            )
+          )
+        )
+      )
+    ):
+      return self.as_concrete(v)
+    return v
+
   def exec_Assign(self, node: ast.Assign) -> bool:
     prev_force = self._force_list_node
     if (
@@ -2363,6 +2429,17 @@ class Elaborator(ArrayMixin):
       v = self.eval(node.value)
     finally:
       self._force_list_node = prev_force
+    if self.journal is None and self._deferred_restart is None and len(node.targets) == 1:
+      t0 = node.targets[0]
+      if type(t0) is ast.Name:
+        if isinstance(v, ArrayVal) and v.buf is None:
+          m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
+          v = self._maybe_eager_assign(v, (id(node), -1), m2, m3, lp)
+      elif type(t0) is ast.Tuple and isinstance(v, tuple) and len(v) == len(t0.elts):
+        if any(isinstance(x, ArrayVal) and x.buf is None for x in v):
+          m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
+          nid = id(node)
+          v = tuple(self._maybe_eager_assign(x, (nid, i), m2, m3, lp) for i, x in enumerate(v))
     if len(node.targets) > 1:
       v = self.bindable(v, "t")
     for target in node.targets:
@@ -2371,7 +2448,17 @@ class Elaborator(ArrayMixin):
 
   def exec_AnnAssign(self, node: ast.AnnAssign) -> bool:
     if node.value is not None:
-      self.assign(node.target, self.eval(node.value))
+      v = self.eval(node.value)
+      if (
+        self.journal is None
+        and self._deferred_restart is None
+        and isinstance(v, ArrayVal)
+        and v.buf is None
+        and type(node.target) is ast.Name
+      ):
+        m2, m3, lp, _, _, _ = self.frame.src.eager_hints()
+        v = self._maybe_eager_assign(v, (id(node), -1), m2, m3, lp)
+      self.assign(node.target, v)
     return False
 
   def exec_AugAssign(self, node: ast.AugAssign) -> bool:

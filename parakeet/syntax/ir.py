@@ -155,9 +155,48 @@ def children(e: Expr) -> tuple[Expr, ...]:
 
 def walk_expr(e: Expr) -> Iterator[Expr]:
   t = type(e)
-  if t is Const or t is Var or t is Null:
+  if t is Var or t is Const or t is Null:
     yield e
     return
+  if t is Load:
+    yield e
+    b = e.buf  # type: ignore[union-attr]
+    idx = e.index  # type: ignore[union-attr]
+    if type(b) is Var:
+      yield b
+    else:
+      yield from walk_expr(b)
+    ti = type(idx)
+    if ti is Var or ti is Const:
+      yield idx
+    else:
+      yield from walk_expr(idx)
+    return
+  if t is Prim:
+    args = e.args  # type: ignore[union-attr]
+    n = len(args)
+    if n == 2:
+      a0, a1 = args
+      t0, t1 = type(a0), type(a1)
+      if (t0 is Var or t0 is Const) and (t1 is Var or t1 is Const):
+        yield e
+        yield a1
+        yield a0
+        return
+    elif n == 1:
+      a0 = args[0]
+      t0 = type(a0)
+      if t0 is Var or t0 is Const:
+        yield e
+        yield a0
+        return
+  elif t is Cast:
+    a0 = e.arg  # type: ignore[union-attr]
+    t0 = type(a0)
+    if t0 is Var or t0 is Const:
+      yield e
+      yield a0
+      return
   stack = [e]
   pop = stack.pop
   append = stack.append
@@ -1371,30 +1410,53 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
 
 def stmt_defs(s: Stmt) -> tuple[Var, ...]:
   """Variables written directly by ``s``."""
-  if isinstance(s, Assign):
-    return (s.var,)
-  if isinstance(s, ForRange):
-    return (s.var,)
-  if isinstance(s, Alloc):
-    return (s.var,)
-  if isinstance(s, Release):
-    return (s.var,)
-  if isinstance(s, CallSub):
-    return s.outs
-  if isinstance(s, ParLoop):
-    return (s.chunk, s.start, s.stop)
-  if isinstance(s, IndexMap):
-    return s.index
-  if isinstance(s, IndexScatter):
-    defs = list(s.index)
-    for u in s.updates:
+  t = type(s)
+  if t is Assign or t is Alloc or t is Release or t is ForRange:
+    return (s.var,)  # type: ignore[union-attr]
+  if (
+    t is Store
+    or t is Check
+    or t is Incref
+    or t is ReleaseScope
+    or t is If
+    or t is While
+    or t is Comment
+    or t is Break
+    or t is Continue
+  ):
+    return ()
+  if t is IndexMap:
+    return s.index  # type: ignore[union-attr]
+  if t is ParLoop:
+    return (s.chunk, s.start, s.stop)  # type: ignore[union-attr]
+  if t is CallSub:
+    return s.outs  # type: ignore[union-attr]
+  if t is IndexReduce:
+    defs = list(s.index)  # type: ignore[union-attr]
+    for f in s.folds:  # type: ignore[union-attr]
+      defs.extend((f.result, f.a, f.b))
+      for c in f.carries:
+        defs.extend((c.result, c.a, c.b))
+    return tuple(defs)
+  if t is IndexScatter:
+    defs = list(s.index)  # type: ignore[union-attr]
+    for u in s.updates:  # type: ignore[union-attr]
       if u.fold is not None:
         defs.extend((u.fold.result, u.fold.a, u.fold.b))
         for c in u.fold.carries:
           defs.extend((c.result, c.a, c.b))
     return tuple(defs)
-  if isinstance(s, IndexTile):
-    defs: list[Var] = [*s.origin, *s.extent]
+  if t is IndexFilter:
+    return (s.index, s.out, s.count)  # type: ignore[union-attr]
+  if t is IndexScan:
+    defs = [s.index, s.fold.result, s.fold.a, s.fold.b]  # type: ignore[union-attr]
+    for c in s.fold.carries:  # type: ignore[union-attr]
+      defs.extend((c.result, c.a, c.b))
+    return tuple(defs)
+  if t is IndexExpand:
+    return (s.index, s.emit_index, s.offsets, s.total, *(buf for buf, _ in s.values))  # type: ignore[union-attr]
+  if t is IndexTile:
+    defs: list[Var] = [*s.origin, *s.extent]  # type: ignore[union-attr]
     seen_uids = {v.uid for v in defs}
 
     def _add_def(v: Var) -> None:
@@ -1402,11 +1464,11 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
         seen_uids.add(v.uid)
         defs.append(v)
 
-    for st in s.stages:
+    for st in s.stages:  # type: ignore[union-attr]
       _add_def(st.buf)
       for v in st.index:
         _add_def(v)
-    mp = s.monoidal_tile
+    mp = s.monoidal_tile  # type: ignore[union-attr]
     if mp is not None:
       for v in mp.batch_index:
         _add_def(v)
@@ -1421,30 +1483,16 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
         for v in st.index:
           _add_def(v)
     return tuple(defs)
-  if isinstance(s, IndexFilter):
-    return (s.index, s.out, s.count)
-  if isinstance(s, IndexExpand):
-    return (s.index, s.emit_index, s.offsets, s.total, *(buf for buf, _ in s.values))
-  if isinstance(s, IndexScan):
-    defs = [s.index, s.fold.result, s.fold.a, s.fold.b]
-    for c in s.fold.carries:
-      defs.extend((c.result, c.a, c.b))
-    return tuple(defs)
-  if isinstance(s, IndexWavefront):
-    extra = (s.max_val, s.best_i, s.best_j) if s.track_max and s.max_val is not None else ()
+  if t is IndexWavefront:
+    extra = (s.max_val, s.best_i, s.best_j) if s.track_max and s.max_val is not None else ()  # type: ignore[union-attr]
     return (
-      *s.coords,
-      *(v for fields in s.predecessors for v in fields),
-      *s.results,
+      *s.coords,  # type: ignore[union-attr]
+      *(v for fields in s.predecessors for v in fields),  # type: ignore[union-attr]
+      *s.results,  # type: ignore[union-attr]
       *(v for v in extra if v is not None),
     )
-  if isinstance(s, IndexReduce):
-    defs = list(s.index)
-    for f in s.folds:
-      defs.extend((f.result, f.a, f.b))
-      for c in f.carries:
-        defs.extend((c.result, c.a, c.b))
-    return tuple(defs)
+  if isinstance(s, (Assign, ForRange, Alloc, Release)):
+    return (s.var,)
   return ()
 
 

@@ -444,7 +444,14 @@ class IndexFacts:
     """Record a proven equality ``a == b`` (oriented acyclic: higher uid -> lower uid or Const)."""
     ra = self.resolve(a)
     rb = self.resolve(b)
-    if isinstance(ra, Var) and isinstance(rb, Const) and not isinstance(ra.type, ir.BufType) and ra.type.kind in "iu":
+    if ra is rb:
+      return
+    tra, trb = type(ra), type(rb)
+    if tra is Var and trb is Var and ra.uid == rb.uid:  # type: ignore[union-attr]
+      return
+    if tra is Const and trb is Const and ra.value == rb.value:  # type: ignore[union-attr]
+      return
+    if tra is Var and trb is Const and type(ra.type) is not ir.BufType and ra.type.kind in "iu":  # type: ignore[union-attr]
       if ra.uid not in self.defs:
         self._mut_defs()[ra.uid] = rb
         self.vars_by_uid[ra.uid] = ra
@@ -619,68 +626,92 @@ class IndexFacts:
 
   def resolve(self, e: Expr, budget: int = 20) -> Expr:
     """Substitute single-assignment integer definitions and fold trivial identities."""
-    if isinstance(e, Var):
-      self.vars_by_uid[e.uid] = e
-      d = self.defs.get(e.uid)
+    t = type(e)
+    if t is Const or t is Load or t is ir.Null:
+      return e
+    if t is Var:
+      uid = e.uid  # type: ignore[union-attr]
+      self.vars_by_uid[uid] = e  # type: ignore[assignment]
+      d = self.defs.get(uid)
       return e if d is None or budget <= 0 else self.resolve(d, budget - 1)
-    if isinstance(e, Prim):
-      args = tuple(self.resolve(a, budget - 1) for a in e.args)
-      if len(args) == 2:
-        a, b = args
-        if e.op == "add":
-          if isinstance(a, Const) and a.value == 0:
+    if t is Prim:
+      raw_args = e.args  # type: ignore[union-attr]
+      n = len(raw_args)
+      if n == 2:
+        a = self.resolve(raw_args[0], budget - 1)
+        b = self.resolve(raw_args[1], budget - 1)
+        ta, tb = type(a), type(b)
+        op = e.op  # type: ignore[union-attr]
+        if op == "add":
+          if ta is Const and a.value == 0:  # type: ignore[union-attr]
             return b
-          if isinstance(b, Const) and b.value == 0:
+          if tb is Const and b.value == 0:  # type: ignore[union-attr]
             return a
-          if isinstance(a, Const) and isinstance(b, Const):
-            return Const(a.value + b.value, e.type)
-        elif e.op == "sub":
-          if isinstance(b, Const) and b.value == 0:
+          if ta is Const and tb is Const:
+            return Const(a.value + b.value, e.type)  # type: ignore[union-attr]
+        elif op == "sub":
+          if tb is Const and b.value == 0:  # type: ignore[union-attr]
             return a
-          if isinstance(a, Const) and isinstance(b, Const):
-            return Const(a.value - b.value, e.type)
-        elif e.op == "mul":
-          if isinstance(a, Const) and a.value == 1:
+          if ta is Const and tb is Const:
+            return Const(a.value - b.value, e.type)  # type: ignore[union-attr]
+        elif op == "mul":
+          if ta is Const and a.value == 1:  # type: ignore[union-attr]
             return b
-          if isinstance(b, Const) and b.value == 1:
+          if tb is Const and b.value == 1:  # type: ignore[union-attr]
             return a
-          if (isinstance(a, Const) and a.value == 0) or (isinstance(b, Const) and b.value == 0):
+          if (ta is Const and a.value == 0) or (tb is Const and b.value == 0):  # type: ignore[union-attr]
             return Const(0, e.type)
-          if isinstance(a, Const) and isinstance(b, Const):
-            return Const(a.value * b.value, e.type)
-      return Prim(e.op, args, e.type)
-    if isinstance(e, ir.Cast):
-      inner = self.resolve(e.arg, budget - 1)
-      return inner if inner.type is e.type else ir.Cast(inner, e.type)
+          if ta is Const and tb is Const:
+            return Const(a.value * b.value, e.type)  # type: ignore[union-attr]
+        if a is raw_args[0] and b is raw_args[1]:
+          return e
+        return Prim(op, (a, b), e.type)
+      args = tuple(self.resolve(x, budget - 1) for x in raw_args)
+      if all(x is y for x, y in zip(args, raw_args)):
+        return e
+      return Prim(e.op, args, e.type)  # type: ignore[union-attr]
+    if t is ir.Cast:
+      inner = self.resolve(e.arg, budget - 1)  # type: ignore[union-attr]
+      if inner.type is e.type:
+        return inner
+      return e if inner is e.arg else ir.Cast(inner, e.type)  # type: ignore[union-attr]
     return e
 
   def affine(self, e: Expr, budget: int = 20) -> AffineExpr:
     """Normalize integer expression ``e`` to canonical :class:`AffineExpr`."""
-    if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
-      return AffineExpr.const(int(e.value))
-    if isinstance(e, Var):
-      self.vars_by_uid[e.uid] = e
-      cached = self._poly_cache.get(e.uid)
+    t = type(e)
+    if t is Const:
+      v = e.value  # type: ignore[union-attr]
+      if type(v) is int:
+        return AffineExpr.const(v)
+      return AffineExpr.factor(("o", self._struct_key(e, budget)))
+    if t is Var:
+      uid = e.uid  # type: ignore[union-attr]
+      self.vars_by_uid[uid] = e  # type: ignore[assignment]
+      cached = self._poly_cache.get(uid)
       if cached is not None:
         return cached
-      d = self.defs.get(e.uid)
+      d = self.defs.get(uid)
       if d is not None and budget > 0:
         res = self.affine(d, budget - 1)
         if not (self._cow & _COW_POLY):
-          self._poly_cache[e.uid] = res
+          self._poly_cache[uid] = res
         return res
-      return AffineExpr.factor(("v", e.uid))
-    if isinstance(e, ir.Cast) and is_lossless_int_cast(e.arg.type, e.type):
-      return self.affine(e.arg, budget - 1)
-    if isinstance(e, Prim) and budget > 0:
-      if e.op == "add" and len(e.args) == 2:
-        return self.affine(e.args[0], budget - 1).add(self.affine(e.args[1], budget - 1), 1)
-      if e.op == "sub" and len(e.args) == 2:
-        return self.affine(e.args[0], budget - 1).add(self.affine(e.args[1], budget - 1), -1)
-      if e.op == "neg" and len(e.args) == 1:
-        return self.affine(e.args[0], budget - 1).neg()
-      if e.op == "mul" and len(e.args) == 2:
-        return self.affine(e.args[0], budget - 1).mul(self.affine(e.args[1], budget - 1))
+      return AffineExpr.factor(("v", uid))
+    if t is Prim and budget > 0:
+      op = e.op  # type: ignore[union-attr]
+      args = e.args  # type: ignore[union-attr]
+      if len(args) == 2:
+        if op == "add":
+          return self.affine(args[0], budget - 1).add(self.affine(args[1], budget - 1), 1)
+        if op == "sub":
+          return self.affine(args[0], budget - 1).add(self.affine(args[1], budget - 1), -1)
+        if op == "mul":
+          return self.affine(args[0], budget - 1).mul(self.affine(args[1], budget - 1))
+      elif op == "neg" and len(args) == 1:
+        return self.affine(args[0], budget - 1).neg()
+    elif t is ir.Cast and is_lossless_int_cast(e.arg.type, e.type):  # type: ignore[union-attr]
+      return self.affine(e.arg, budget - 1)  # type: ignore[union-attr]
     return AffineExpr.factor(("o", self._struct_key(e, budget)))
 
   def axis_stride(self, index: Expr, axis: Var) -> int | None:
@@ -697,20 +728,25 @@ class IndexFacts:
     return coefficient
 
   def _struct_key(self, e: Expr, budget: int = 20) -> object:
-    if isinstance(e, Var):
-      self.vars_by_uid[e.uid] = e
-      d = self.defs.get(e.uid)
-      return ("v", e.uid) if d is None or budget <= 0 else self._struct_key(d, budget - 1)
-    if isinstance(e, Const):
-      return ("c", e.value, e.type)
-    if isinstance(e, Prim):
-      return ("p", e.op, tuple(self._struct_key(a, budget - 1) for a in e.args))
-    if isinstance(e, ir.Cast):
-      return ("t", e.type, self._struct_key(e.arg, budget - 1))
-    if isinstance(e, Load):
-      return ("l", e.buf.uid, self._struct_key(e.index, budget - 1))
-    if isinstance(e, ir.RtCall):
-      return ("r", e.name, e.type, tuple(self._struct_key(a, budget - 1) for a in e.args))
+    t = type(e)
+    if t is Var:
+      uid = e.uid  # type: ignore[union-attr]
+      self.vars_by_uid[uid] = e  # type: ignore[assignment]
+      d = self.defs.get(uid)
+      return ("v", uid) if d is None or budget <= 0 else self._struct_key(d, budget - 1)
+    if t is Const:
+      return ("c", e.value, e.type)  # type: ignore[union-attr]
+    if t is Prim:
+      args = e.args  # type: ignore[union-attr]
+      if len(args) == 2:
+        return ("p", e.op, (self._struct_key(args[0], budget - 1), self._struct_key(args[1], budget - 1)))  # type: ignore[union-attr]
+      return ("p", e.op, tuple(self._struct_key(a, budget - 1) for a in args))  # type: ignore[union-attr]
+    if t is ir.Cast:
+      return ("t", e.type, self._struct_key(e.arg, budget - 1))  # type: ignore[union-attr]
+    if t is Load:
+      return ("l", e.buf.uid, self._struct_key(e.index, budget - 1))  # type: ignore[union-attr]
+    if t is ir.RtCall:
+      return ("r", e.name, e.type, tuple(self._struct_key(a, budget - 1) for a in e.args))  # type: ignore[union-attr]
     return ("?", id(e))
 
   def expr_key(self, e: Expr) -> object:

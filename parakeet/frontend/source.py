@@ -22,6 +22,39 @@ class FunctionSource:
   qualname: str = ""
   _outside_loads: dict[int, frozenset[str]] | None = None
   _mutated_lists: frozenset[str] | None = None
+  _eager_hints: (
+    tuple[
+      frozenset[tuple[int, int]],
+      frozenset[tuple[int, int]],
+      frozenset[tuple[int, int]],
+      frozenset[str],
+      frozenset[str],
+      frozenset[str],
+    ]
+    | None
+  ) = None
+
+  def eager_hints(
+    self,
+  ) -> tuple[
+    frozenset[tuple[int, int]],
+    frozenset[tuple[int, int]],
+    frozenset[tuple[int, int]],
+    frozenset[str],
+    frozenset[str],
+    frozenset[str],
+  ]:
+    """Return ``(multi2_assigns, multi3_assigns, loop_assigns, multi2_params, multi3_params, loop_params)``.
+
+    Each assign entry is ``(id(stmt), slot)`` where ``slot == -1`` for a simple ``x = rhs``
+    target and ``slot >= 0`` for a tuple-unpack target ``x0, x1 = rhs``. Uses a conservative
+    backward dataflow pass over ``self.node`` so delayed arrays guaranteed to be read
+    ``>= 2`` or ``>= 3`` times (or read inside an unconditional runtime loop) materialize
+    on Pass 1 without a restart.
+    """
+    if self._eager_hints is None:
+      self._eager_hints = _analyze_eager_hints(self.node)
+    return self._eager_hints
 
   def mutated_list_names(self) -> frozenset[str]:
     """Local variable names on which list-mutating methods are called."""
@@ -64,6 +97,340 @@ class FunctionSource:
 
 
 _FunctionIndex = dict[tuple[int, str], list[FuncNode]]
+
+_META_ATTRS = frozenset({"shape", "ndim", "size", "dtype", "itemsize", "nbytes", "strides"})
+
+
+def _is_runtime_range_call(node: ast.AST) -> bool:
+  if not isinstance(node, ast.Call):
+    return False
+  f = node.func
+  if isinstance(f, ast.Name) and f.id in ("range", "prange"):
+    return True
+  return isinstance(f, ast.Attribute) and f.attr == "prange"
+
+
+def _collect_store_names(node: ast.AST, out: set[str]) -> None:
+  if isinstance(node, ast.Name):
+    if isinstance(node.ctx, ast.Store):
+      out.add(node.id)
+  elif isinstance(node, (ast.Tuple, ast.List)):
+    for elt in node.elts:
+      _collect_store_names(elt, out)
+  elif isinstance(node, ast.Starred):
+    _collect_store_names(node.value, out)
+
+
+def _collect_expr_loads(node: ast.AST, loads: dict[str, int], *, union_branches: bool = False) -> None:
+  """Count element-evaluating loads of local names in ``node`` (capped at 3).
+
+  When ``union_branches=False`` (default), only loads guaranteed along every branch are
+  counted (for multi-use detection). When ``union_branches=True`` (for loop-body reads),
+  both sides of ``IfExp`` and all operands of ``BoolOp`` are included because the
+  elaborator evaluates both branches at ``loop_depth > arr.depth``.
+  """
+  t = type(node)
+  if t is ast.Name:
+    if isinstance(node.ctx, ast.Load):  # type: ignore[attr-defined]
+      k = node.id  # type: ignore[attr-defined]
+      prev = loads.get(k, 0)
+      if prev < 3:
+        loads[k] = prev + 1
+    return
+  if t is ast.Attribute:
+    val = node.value  # type: ignore[attr-defined]
+    if type(val) is ast.Name and node.attr in _META_ATTRS:  # type: ignore[attr-defined]
+      return
+    _collect_expr_loads(val, loads, union_branches=union_branches)
+    return
+  if t is ast.Call:
+    fn = node.func  # type: ignore[attr-defined]
+    args = node.args  # type: ignore[attr-defined]
+    kws = node.keywords  # type: ignore[attr-defined]
+    if type(fn) is ast.Name and fn.id == "len" and len(args) == 1 and not kws and type(args[0]) is ast.Name:
+      return
+    _collect_expr_loads(fn, loads, union_branches=union_branches)
+    for a in args:
+      _collect_expr_loads(a, loads, union_branches=union_branches)
+    for kw in kws:
+      _collect_expr_loads(kw.value, loads, union_branches=union_branches)
+    return
+  if t is ast.IfExp:
+    _collect_expr_loads(node.test, loads, union_branches=union_branches)  # type: ignore[attr-defined]
+    if union_branches:
+      _collect_expr_loads(node.body, loads, union_branches=True)  # type: ignore[attr-defined]
+      _collect_expr_loads(node.orelse, loads, union_branches=True)  # type: ignore[attr-defined]
+      return
+    bl: dict[str, int] = {}
+    ol: dict[str, int] = {}
+    _collect_expr_loads(node.body, bl)  # type: ignore[attr-defined]
+    _collect_expr_loads(node.orelse, ol)  # type: ignore[attr-defined]
+    for k in bl.keys() & ol.keys():
+      loads[k] = min(3, loads.get(k, 0) + min(bl[k], ol[k]))
+    return
+  if t is ast.BoolOp:
+    vals = node.values  # type: ignore[attr-defined]
+    if union_branches:
+      for val in vals:
+        _collect_expr_loads(val, loads, union_branches=True)
+    elif vals:
+      _collect_expr_loads(vals[0], loads)
+    return
+  if t is ast.Lambda:
+    return
+  if t is ast.ListComp or t is ast.SetComp or t is ast.DictComp or t is ast.GeneratorExp:
+    gens = node.generators  # type: ignore[attr-defined]
+    if gens:
+      _collect_expr_loads(gens[0].iter, loads, union_branches=union_branches)
+    return
+  if t is ast.Constant:
+    return
+  for child in ast.iter_child_nodes(node):
+    _collect_expr_loads(child, loads, union_branches=union_branches)
+
+
+def _collect_loop_body_reads_and_writes(stmts: list[ast.stmt], excluded: set[str]) -> tuple[set[str], set[str]]:
+  """Collect names element-read before being written in ``stmts``, plus all names written in ``stmts``."""
+  reads: set[str] = set()
+  writes: set[str] = set()
+  killed = set(excluded)
+
+  def _scan_expr(e: ast.AST) -> None:
+    el: dict[str, int] = {}
+    _collect_expr_loads(e, el, union_branches=True)
+    for k in el:
+      if k not in killed:
+        reads.add(k)
+
+  def _scan_block(blk: list[ast.stmt], *, unconditional: bool) -> None:
+    for st in blk:
+      t = type(st)
+      if t is ast.FunctionDef or t is ast.AsyncFunctionDef or t is ast.ClassDef:
+        writes.add(st.name)  # type: ignore[attr-defined]
+        if unconditional:
+          killed.add(st.name)  # type: ignore[attr-defined]
+        continue
+      if t is ast.Assign:
+        _scan_expr(st.value)  # type: ignore[attr-defined]
+        for tgt in st.targets:  # type: ignore[attr-defined]
+          if type(tgt) is not ast.Name:
+            _scan_expr(tgt)
+          ns: set[str] = set()
+          _collect_store_names(tgt, ns)
+          writes.update(ns)
+          if unconditional:
+            killed.update(ns)
+      elif t is ast.AnnAssign:
+        if st.value is not None:  # type: ignore[attr-defined]
+          _scan_expr(st.value)  # type: ignore[attr-defined]
+          ns = set()
+          _collect_store_names(st.target, ns)  # type: ignore[attr-defined]
+          writes.update(ns)
+          if unconditional:
+            killed.update(ns)
+      elif t is ast.AugAssign:
+        _scan_expr(st.value)  # type: ignore[attr-defined]
+        if type(st.target) is ast.Name:  # type: ignore[attr-defined]
+          nm = st.target.id  # type: ignore[attr-defined]
+          if nm not in killed:
+            reads.add(nm)
+          writes.add(nm)
+        else:
+          _scan_expr(st.target)  # type: ignore[attr-defined]
+      elif t is ast.Expr:
+        _scan_expr(st.value)  # type: ignore[attr-defined]
+      elif t is ast.Return:
+        if st.value is not None:  # type: ignore[attr-defined]
+          _scan_expr(st.value)  # type: ignore[attr-defined]
+      elif t is ast.If:
+        _scan_expr(st.test)  # type: ignore[attr-defined]
+        _scan_block(st.body, unconditional=False)  # type: ignore[attr-defined]
+        _scan_block(st.orelse, unconditional=False)  # type: ignore[attr-defined]
+      elif t is ast.For:
+        _scan_expr(st.iter)  # type: ignore[attr-defined]
+        ns = set()
+        _collect_store_names(st.target, ns)  # type: ignore[attr-defined]
+        writes.update(ns)
+        saved = killed.copy()
+        killed.update(ns)
+        _scan_block(st.body, unconditional=False)  # type: ignore[attr-defined]
+        killed.clear()
+        killed.update(saved)
+        _scan_block(st.orelse, unconditional=False)  # type: ignore[attr-defined]
+      elif t is ast.While:
+        _scan_expr(st.test)  # type: ignore[attr-defined]
+        _scan_block(st.body, unconditional=False)  # type: ignore[attr-defined]
+        _scan_block(st.orelse, unconditional=False)  # type: ignore[attr-defined]
+      else:
+        for child in ast.iter_child_nodes(st):
+          if isinstance(child, ast.expr):
+            _scan_expr(child)
+
+  _scan_block(stmts, unconditional=True)
+  return reads, writes
+
+
+def _analyze_eager_hints(
+  fnode: FuncNode,
+) -> tuple[
+  frozenset[tuple[int, int]],
+  frozenset[tuple[int, int]],
+  frozenset[tuple[int, int]],
+  frozenset[str],
+  frozenset[str],
+  frozenset[str],
+]:
+  multi2_assigns: set[tuple[int, int]] = set()
+  multi3_assigns: set[tuple[int, int]] = set()
+  loop_assigns: set[tuple[int, int]] = set()
+  params = set(_arg_names(fnode.args))
+
+  if isinstance(fnode, ast.Lambda):
+    loads: dict[str, int] = {}
+    _collect_expr_loads(fnode.body, loads)
+    return (
+      frozenset(),
+      frozenset(),
+      frozenset(),
+      frozenset(p for p in params if loads.get(p, 0) >= 2),
+      frozenset(p for p in params if loads.get(p, 0) >= 3),
+      frozenset(),
+    )
+
+  def _walk_block(
+    stmts: list[ast.stmt], after_loads: dict[str, int], after_loops: set[str]
+  ) -> tuple[dict[str, int], set[str]]:
+    cur_loads = dict(after_loads)
+    cur_loops = set(after_loops)
+    for st in reversed(stmts):
+      t = type(st)
+      if t is ast.Return:
+        cur_loads.clear()
+        cur_loops.clear()
+        if st.value is not None:  # type: ignore[attr-defined]
+          _collect_expr_loads(st.value, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.Raise:
+        cur_loads.clear()
+        cur_loops.clear()
+        if st.exc is not None:  # type: ignore[attr-defined]
+          _collect_expr_loads(st.exc, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.Break or t is ast.Continue:
+        cur_loads.clear()
+        cur_loops.clear()
+      elif t is ast.Assign:
+        targets = st.targets  # type: ignore[attr-defined]
+        if len(targets) == 1 and type(targets[0]) is ast.Name:
+          nm = targets[0].id
+          cnt = cur_loads.get(nm, 0)
+          if cnt >= 2:
+            multi2_assigns.add((id(st), -1))
+            if cnt >= 3:
+              multi3_assigns.add((id(st), -1))
+          if nm in cur_loops:
+            loop_assigns.add((id(st), -1))
+          cur_loads.pop(nm, None)
+          cur_loops.discard(nm)
+        elif len(targets) == 1 and type(targets[0]) is ast.Tuple and all(type(e) is ast.Name for e in targets[0].elts):
+          for slot, elt in enumerate(targets[0].elts):
+            nm = elt.id  # type: ignore[attr-defined]
+            cnt = cur_loads.get(nm, 0)
+            if cnt >= 2:
+              multi2_assigns.add((id(st), slot))
+              if cnt >= 3:
+                multi3_assigns.add((id(st), slot))
+            if nm in cur_loops:
+              loop_assigns.add((id(st), slot))
+            cur_loads.pop(nm, None)
+            cur_loops.discard(nm)
+        else:
+          written: set[str] = set()
+          for tgt in targets:
+            _collect_store_names(tgt, written)
+            if type(tgt) is not ast.Name:
+              _collect_expr_loads(tgt, cur_loads)
+          for nm in written:
+            cur_loads.pop(nm, None)
+            cur_loops.discard(nm)
+        _collect_expr_loads(st.value, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.AnnAssign:
+        if st.value is not None:  # type: ignore[attr-defined]
+          tgt = st.target  # type: ignore[attr-defined]
+          if type(tgt) is ast.Name:
+            nm = tgt.id
+            cnt = cur_loads.get(nm, 0)
+            if cnt >= 2:
+              multi2_assigns.add((id(st), -1))
+              if cnt >= 3:
+                multi3_assigns.add((id(st), -1))
+            if nm in cur_loops:
+              loop_assigns.add((id(st), -1))
+            cur_loads.pop(nm, None)
+            cur_loops.discard(nm)
+          else:
+            _collect_expr_loads(tgt, cur_loads)
+          _collect_expr_loads(st.value, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.AugAssign:
+        tgt = st.target  # type: ignore[attr-defined]
+        if type(tgt) is ast.Name:
+          nm = tgt.id
+          cur_loads[nm] = min(3, cur_loads.get(nm, 0) + 1)
+        else:
+          _collect_expr_loads(tgt, cur_loads)
+        _collect_expr_loads(st.value, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.Expr:
+        _collect_expr_loads(st.value, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.If:
+        tl, tr = _walk_block(st.body, cur_loads, cur_loops)  # type: ignore[attr-defined]
+        el, er = _walk_block(st.orelse, cur_loads, cur_loops)  # type: ignore[attr-defined]
+        cur_loads = {k: min(tl[k], el[k]) for k in tl.keys() & el.keys()}
+        cur_loops = tr & er
+        _collect_expr_loads(st.test, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.For:
+        tgt_names: set[str] = set()
+        _collect_store_names(st.target, tgt_names)  # type: ignore[attr-defined]
+        _walk_block(st.body, {}, set())  # type: ignore[attr-defined]
+        if st.orelse:  # type: ignore[attr-defined]
+          _walk_block(st.orelse, cur_loads, cur_loops)  # type: ignore[attr-defined]
+        body_reads, body_writes = _collect_loop_body_reads_and_writes(st.body, tgt_names)  # type: ignore[attr-defined]
+        for nm in body_writes | tgt_names:
+          cur_loads.pop(nm, None)
+          cur_loops.discard(nm)
+        if _is_runtime_range_call(st.iter):  # type: ignore[attr-defined]
+          cur_loops.update(body_reads)
+        _collect_expr_loads(st.iter, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.While:
+        _walk_block(st.body, {}, set())  # type: ignore[attr-defined]
+        if st.orelse:  # type: ignore[attr-defined]
+          _walk_block(st.orelse, cur_loads, cur_loops)  # type: ignore[attr-defined]
+        body_reads, body_writes = _collect_loop_body_reads_and_writes(st.body, set())  # type: ignore[attr-defined]
+        for nm in body_writes:
+          cur_loads.pop(nm, None)
+          cur_loops.discard(nm)
+        cur_loops.update(body_reads)
+        _collect_expr_loads(st.test, cur_loads)  # type: ignore[attr-defined]
+      elif t is ast.FunctionDef or t is ast.AsyncFunctionDef or t is ast.ClassDef:
+        cur_loads.pop(st.name, None)  # type: ignore[attr-defined]
+        cur_loops.discard(st.name)  # type: ignore[attr-defined]
+      else:
+        # Conservative fallback for match/with/try/assert/delete: clear guarantees
+        cur_loads.clear()
+        cur_loops.clear()
+    return cur_loads, cur_loops
+
+  entry_loads, entry_loops = _walk_block(fnode.body, {}, set())
+  multi2_params = frozenset(p for p in params if entry_loads.get(p, 0) >= 2)
+  multi3_params = frozenset(p for p in params if entry_loads.get(p, 0) >= 3)
+  loop_params = frozenset(p for p in params if p in entry_loops)
+  return (
+    frozenset(multi2_assigns),
+    frozenset(multi3_assigns),
+    frozenset(loop_assigns),
+    multi2_params,
+    multi3_params,
+    loop_params,
+  )
+
+
 _module_cache: dict[str, tuple[tuple, _FunctionIndex]] = {}
 _source_cache: dict[pytypes.CodeType, FunctionSource] = {}
 

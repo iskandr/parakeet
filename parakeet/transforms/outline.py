@@ -127,55 +127,60 @@ def _slice_safe(stmts: list[ir.Stmt]) -> bool:
   return True
 
 
-def _compute_last_uses(fn: ir.Function) -> tuple[dict[int, int], dict[int, int]]:
-  """Single O(N) pass returning ``(last_use, last_non_incref_use)``.
+_LEAF_STMT_TYPES = (
+  ir.Assign,
+  ir.Store,
+  ir.Alloc,
+  ir.Check,
+  ir.ReleaseScope,
+  ir.Comment,
+  ir.Incref,
+  ir.Release,
+  ir.CallSub,
+  ir.Break,
+  ir.Continue,
+)
 
-  ``last_use`` maps each variable uid to the largest top-level statement index that
-  reads it (with ``fn.results`` receiving ``len(fn.body)``). ``last_non_incref_use``
-  records the largest top-level index of a non-``Incref`` statement reading it so
-  downstream non-``Incref`` liveness queries run in O(1).
-  """
+
+def _mark_expr_vars(e: ir.Expr, idx: int, last_use: dict[int, int], last_non_incref: dict[int, int] | None) -> None:
+  t = type(e)
+  if t is ir.Var:
+    u = e.uid  # type: ignore[union-attr]
+    last_use[u] = idx
+    if last_non_incref is not None:
+      last_non_incref[u] = idx
+    return
+  if t is ir.Const or t is ir.Null:
+    return
+  stack = [e]
+  pop = stack.pop
+  append = stack.append
+  extend = stack.extend
+  while stack:
+    cur = pop()
+    tc = type(cur)
+    if tc is ir.Var:
+      u = cur.uid  # type: ignore[union-attr]
+      last_use[u] = idx
+      if last_non_incref is not None:
+        last_non_incref[u] = idx
+    elif tc is ir.Prim or tc is ir.RtCall:
+      extend(cur.args)  # type: ignore[union-attr]
+    elif tc is ir.Load:
+      append(cur.buf)  # type: ignore[union-attr]
+      append(cur.index)  # type: ignore[union-attr]
+    elif tc is ir.Cast:
+      append(cur.arg)  # type: ignore[union-attr]
+    elif tc is not ir.Const and tc is not ir.Null:
+      ch = ir.children(cur)
+      if ch:
+        extend(ch)
+
+
+def _compute_liveness(fn: ir.Function) -> tuple[dict[int, int], dict[int, int], dict[int, int]]:
+  """Single O(N) pass returning ``(last_use, last_non_incref_use, first_def)``."""
   last_use: dict[int, int] = {}
   last_non_incref: dict[int, int] = {}
-  for idx, top_stmt in enumerate(fn.body):
-    is_incref = isinstance(top_stmt, ir.Incref)
-    for s in ir.walk_stmts([top_stmt]):
-      if isinstance(s, ir.Release):
-        u = s.var.uid
-        last_use[u] = idx
-        if not is_incref:
-          last_non_incref[u] = idx
-      for e in ir.stmt_exprs(s):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var):
-            u = x.uid
-            last_use[u] = idx
-            if not is_incref:
-              last_non_incref[u] = idx
-  n = len(fn.body)
-  for r in fn.results:
-    if isinstance(r, ir.Expr):
-      for x in ir.walk_expr(r):
-        if isinstance(x, ir.Var):
-          last_use[x.uid] = n
-    elif isinstance(r, ir.ArrayResult):
-      for e in (r.buf, r.offset, *r.shape, *r.strides):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var):
-            last_use[x.uid] = n
-  return last_use, last_non_incref
-
-
-def _compute_last_use(fn: ir.Function) -> dict[int, int]:
-  """Single O(N) pass mapping each variable uid to the largest top-level statement index that reads it.
-
-  Variables referenced in ``fn.results`` receive index ``len(fn.body)``.
-  """
-  return _compute_last_uses(fn)[0]
-
-
-def _compute_first_def(fn: ir.Function) -> dict[int, int]:
-  """Single O(N) pass mapping each variable uid to its first defining statement index (-1 for params)."""
   first_def: dict[int, int] = {}
   for p in fn.params:
     if isinstance(p, ir.ArrayParam):
@@ -183,11 +188,80 @@ def _compute_first_def(fn: ir.Function) -> dict[int, int]:
         first_def.setdefault(v.uid, -1)
     elif isinstance(p, ir.Var):
       first_def.setdefault(p.uid, -1)
+
   for idx, top_stmt in enumerate(fn.body):
+    ts = type(top_stmt)
+    if ts is ir.Incref:
+      u = top_stmt.buf.uid  # type: ignore[union-attr]
+      last_use[u] = idx
+      continue
+    if ts is ir.Release:
+      u = top_stmt.var.uid  # type: ignore[union-attr]
+      last_use[u] = idx
+      last_non_incref[u] = idx
+      first_def.setdefault(u, idx)
+      continue
+    if ts is ir.Assign:
+      first_def.setdefault(top_stmt.var.uid, idx)  # type: ignore[union-attr]
+      _mark_expr_vars(top_stmt.value, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      continue
+    if ts is ir.Store:
+      _mark_expr_vars(top_stmt.buf, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      _mark_expr_vars(top_stmt.index, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      _mark_expr_vars(top_stmt.value, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      continue
+    if ts is ir.Alloc:
+      first_def.setdefault(top_stmt.var.uid, idx)  # type: ignore[union-attr]
+      _mark_expr_vars(top_stmt.count, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      continue
+    if ts is ir.CallSub:
+      for v in top_stmt.outs:  # type: ignore[union-attr]
+        first_def.setdefault(v.uid, idx)
+      for a in top_stmt.args:  # type: ignore[union-attr]
+        _mark_expr_vars(a, idx, last_use, last_non_incref)
+      continue
+    if ts is ir.Check:
+      _mark_expr_vars(top_stmt.cond, idx, last_use, last_non_incref)  # type: ignore[union-attr]
+      for a in top_stmt.args:  # type: ignore[union-attr]
+        _mark_expr_vars(a, idx, last_use, last_non_incref)
+      continue
+    if ts is ir.ReleaseScope or ts is ir.Comment or ts is ir.Break or ts is ir.Continue:
+      continue
+
     for s in ir.walk_stmts([top_stmt]):
       for v in ir.stmt_defs(s):
         first_def.setdefault(v.uid, idx)
-  return first_def
+      if type(s) is ir.Release:
+        u = s.var.uid  # type: ignore[union-attr]
+        last_use[u] = idx
+        last_non_incref[u] = idx
+      for e in ir.stmt_exprs(s):
+        _mark_expr_vars(e, idx, last_use, last_non_incref)
+
+  n = len(fn.body)
+  for r in fn.results:
+    if isinstance(r, ir.Expr):
+      _mark_expr_vars(r, n, last_use, None)
+    elif isinstance(r, ir.ArrayResult):
+      for e in (r.buf, r.offset, *r.shape, *r.strides):
+        _mark_expr_vars(e, n, last_use, None)
+  return last_use, last_non_incref, first_def
+
+
+def _compute_last_uses(fn: ir.Function) -> tuple[dict[int, int], dict[int, int]]:
+  """Single O(N) pass returning ``(last_use, last_non_incref_use)``."""
+  lu, lni, _ = _compute_liveness(fn)
+  return lu, lni
+
+
+def _compute_last_use(fn: ir.Function) -> dict[int, int]:
+  """Single O(N) pass mapping each variable uid to the largest top-level statement index that reads it."""
+  return _compute_liveness(fn)[0]
+
+
+def _compute_first_def(fn: ir.Function) -> dict[int, int]:
+  """Single O(N) pass mapping each variable uid to its first defining statement index (-1 for params)."""
+  return _compute_liveness(fn)[2]
 
 
 def _slice_live_io(
@@ -287,23 +361,30 @@ def _canonical_slice(
     return ("F", slot, v.type)
 
   def ekey(e: ir.Expr) -> tuple:
-    if isinstance(e, ir.Var):
-      return vkey(e)
-    if isinstance(e, ir.Const):
-      val = e.value
-      if isinstance(val, float):
+    t = type(e)
+    if t is ir.Var:
+      return vkey(e)  # type: ignore[arg-type]
+    if t is ir.Const:
+      val = e.value  # type: ignore[union-attr]
+      if type(val) is float:
         tag = ("nan",) if math.isnan(val) else (val, math.copysign(1.0, val))
         return ("C", e.type, tag)
       return ("C", e.type, type(val), val)
-    if isinstance(e, ir.Prim):
-      return ("P", e.op, e.type, tuple(ekey(a) for a in e.args))
-    if isinstance(e, ir.Cast):
-      return ("K", e.type, ekey(e.arg))
-    if isinstance(e, ir.Load):
-      return ("Ld", vkey(e.buf), ekey(e.index))
-    if isinstance(e, ir.RtCall):
-      return ("Rt", e.name, e.pure, e.type, tuple(ekey(a) for a in e.args))
-    if isinstance(e, ir.Null):
+    if t is ir.Prim:
+      args = e.args  # type: ignore[union-attr]
+      n = len(args)
+      if n == 2:
+        return ("P", e.op, e.type, (ekey(args[0]), ekey(args[1])))  # type: ignore[union-attr]
+      if n == 1:
+        return ("P", e.op, e.type, (ekey(args[0]),))  # type: ignore[union-attr]
+      return ("P", e.op, e.type, tuple(ekey(a) for a in args))  # type: ignore[union-attr]
+    if t is ir.Load:
+      return ("Ld", vkey(e.buf), ekey(e.index))  # type: ignore[union-attr]
+    if t is ir.Cast:
+      return ("K", e.type, ekey(e.arg))  # type: ignore[union-attr]
+    if t is ir.RtCall:
+      return ("Rt", e.name, e.pure, e.type, tuple(ekey(a) for a in e.args))  # type: ignore[union-attr]
+    if t is ir.Null:
       return ("Null", e.type)
     return ("?", id(e))
 
@@ -1523,6 +1604,14 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
   _sink_exported_increfs(fn)
   changed = False
 
+  from .analysis import BufferInfo, IndexFacts
+
+  # Outlining replaces spans with CallSub reusing existing variable/buffer UIDs without
+  # mutating scalar SSA defs or creating new aliases, so lazy fn_facts and fn_binfo
+  # remain sound across all rounds and both outlining stages (computed at most once).
+  shared_facts: IndexFacts | None = None
+  shared_binfo: BufferInfo | None = None
+
   def _outline_pass(
     *,
     rounds: int,
@@ -1532,13 +1621,14 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
     min_occ: int,
     require_leaf_outputs: bool,
   ) -> bool:
+    nonlocal shared_facts, shared_binfo
     pass_changed = False
     # Untouched statements keep their identity across rounds while outlined slices
     # are replaced by fresh CallSub objects, so read/write caches stay valid across rounds.
     write_cache: dict[int, tuple[frozenset[int], bool]] = {}
     read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] = {}
     for _ in range(rounds):
-      last_use, last_non_incref = _compute_last_uses(fn)
+      last_use, last_non_incref, first_def = _compute_liveness(fn)
       cand_groups = _find_candidate_span_groups(
         fn.body,
         min_len=min_len,
@@ -1553,7 +1643,6 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
         break
 
       fn_owned = {v.uid for v in fn.scope.owned}
-      first_def = _compute_first_def(fn)
       best_group = None
       best_gain = 0
 
@@ -1615,9 +1704,6 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
 
       # Propagate consistent dim_samples and dim_facts (including derived integer params
       # like `dim = B * T` or `head_dim = C // H`) to sub_fn params for optimal tiling/scheduling
-      from .analysis import BufferInfo, IndexFacts
-
-      fn_facts: IndexFacts | None = None
       sub_dim_samples: dict[int, int] = {}
       sub_dim_facts: dict[int, tuple] = {}
       for p_idx, p in enumerate(sub_params):
@@ -1645,13 +1731,13 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
             if len(infos) == 1 and all_guards:
               sub_dim_facts[p.uid] = (next(iter(infos)), tuple(sorted(all_guards, key=lambda g: (g[0], g[1]))))
         elif fn.dim_facts and not isinstance(p.type, BufType) and p.type.kind in "iu":
-          if fn_facts is None:
-            fn_facts = IndexFacts.from_function(fn)
+          if shared_facts is None:
+            shared_facts = IndexFacts.from_function(fn)
           derived_infos: set = set()
           derived_guards: set[tuple] = set()
           all_known = True
           for occ in best_group:
-            d_info, d_deps = fn_facts.dim_info(occ[2][p_idx])
+            d_info, d_deps = shared_facts.dim_info(occ[2][p_idx])
             if d_info.is_top:
               all_known = False
               break
@@ -1672,7 +1758,8 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
       if len(buf_param_indices) == 1:
         sub_disjoint_var_params.add(sub_params[buf_param_indices[0]].uid)
       elif len(buf_param_indices) >= 2:
-        fn_binfo = BufferInfo.analyze(fn)
+        if shared_binfo is None:
+          shared_binfo = BufferInfo.analyze(fn)
         for p_idx in buf_param_indices:
           all_disjoint = True
           for occ in best_group:
@@ -1681,7 +1768,7 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
               if o_idx == p_idx:
                 continue
               other_v = occ[2][o_idx]
-              if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
+              if caller_v.uid == other_v.uid or shared_binfo.may_alias({caller_v.uid}, {other_v.uid}):
                 all_disjoint = False
                 break
             if not all_disjoint:
