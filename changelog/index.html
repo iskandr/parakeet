@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.13</title>
+        <title>Changelog - Parakeet v1.55.14</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.13" class="md-header__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.14" class="md-header__button md-logo" aria-label="Parakeet v1.55.14" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.13
+            Parakeet v1.55.14
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.13" class="md-nav__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.14" class="md-nav__button md-logo" aria-label="Parakeet v1.55.14" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.13
+    Parakeet v1.55.14
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15514" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.14
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15513" class="md-nav__link">
@@ -3997,6 +4008,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15514" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.14
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15513" class="md-nav__link">
@@ -6364,6 +6386,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15514">1.55.14<a class="headerlink" href="#15514" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Eliminated non-GEMM PCH/pool static helper bloat and upgraded C toolchain caching &amp; parallel CPU worker compilation (<code>parakeet/backends/runtime_c.py</code>, <code>parakeet/backends/toolchain.py</code>, <code>parakeet/backends/c.py</code>): moved all 21 <code>PARAKEET_OUTLINE</code> runtime helpers (<code>parakeet_alloc</code>, <code>parakeet_alloc_dev_slot</code>, <code>parakeet_alloc_dev_heap</code>, <code>parakeet_alloc_dev_out</code>, <code>parakeet_drop</code>, <code>parakeet_release</code>, <code>parakeet_dev_release</code>, <code>parakeet_release_n</code>, <code>parakeet_dev_release_n</code>, <code>parakeet_parallel_for</code>, etc.) to <code>PARAKEET_SUPPORT_FN</code> prototypes in <code>PARAKEET_WORKER_UNIT</code> PCH and compiled them once at <code>-O3 -march=native</code> in <code>parakeet_pool.o</code> / <code>parakeet_gemm.o</code>, excluded the 400-line dense/register-blocked AVX micro-GEMM section from non-GEMM PCH headers and <code>parakeet_pool.o</code> (eliminating GCC <code>-O0</code> dead-static-function codegen across GPU and non-GEMM CPU modules), cached compiler capability probing across optimization-level/flag switches (<code>_probe_compiler</code>), unified loop-free CPU and GPU wrappers onto a shared <code>-O0</code> PCH, added cost- and cache-aware CPU split selection (<code>has_cached_worker</code>), and batched <code>&gt;= 12</code> small (<code>&lt; 6 KiB</code>) cache-missed CPU workers into multi-worker translation units (<code>parakeet_wb_*.o</code>) while keeping heavy workers individually cached in LPT order (<a href="https://github.com/iskandr/parakeet/pull/684">#684</a>).</li>
+<li>Added lazy CUDA WMMA kernel source emission (<code>parakeet/backends/device.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/cuda.py</code>): added a <code>_LazySource</code> descriptor on <code>@dataclass(eq=False) class KernelPlan</code> (preserving <code>dataclasses.replace</code> compatibility), constructed primary CUDA WMMA metadata (<code>tiled_info</code>, <code>split_k</code>, <code>dense_gemm</code>, <code>variants</code>) directly from IR without generating CUDA C++ strings unless a fallback kernel is actually compiled, preserved laziness through <code>_apply_cuda_restrict</code>, and skipped <code>p.source</code> materialization in <code>CuPyDriver.compile_module(defer_cublas=True)</code> when <code>not p.has_source</code>.</li>
+<li>Eliminated redundant IR analyses and hot AST walks across middle-end passes and outlining (<code>parakeet/transforms/outline.py</code>, <code>parakeet/transforms/simplify.py</code>, <code>parakeet/transforms/schedule.py</code>, <code>parakeet/transforms/lowering.py</code>, <code>parakeet/transforms/pipeline.py</code>, <code>parakeet/transforms/scalar_finalization.py</code>, <code>parakeet/transforms/tiling.py</code>, <code>parakeet/transforms/shared_factors.py</code>, <code>parakeet/transforms/analysis.py</code>, <code>parakeet/syntax/clone.py</code>, <code>parakeet/ssa/ir.py</code>): replaced <code>K×</code> full <code>IndexFacts.from_function</code> rebuilds in <code>_optimize_subfunction_params</code> with a single incremental <code>O(N)</code> pass, added <code>O(1)</code> <code>last_non_incref</code> tracking and cross-round read/write cache persistence in outlining, reused the active <code>AnalysisContext</code> inside <code>schedule_ops</code>, <code>elide_dead_zero_allocs</code>, and <code>lowering.lower</code> without changing public pass signatures, added candidate fast-skips in <code>elide_dead_zero_allocs</code>, <code>attach_mask_tile_cls</code>, <code>sink_gpu_scalar_loads</code>, <code>sink_deferred_host_reads</code>, <code>tile_projected_reductions</code>, and <code>_fuse_summed_contractions</code>, and switched <code>BufferInfo.note_expr</code>, <code>subst_expr</code>, and <code>subst_ssa_expr</code> to exact-type dispatch.</li>
+<li>Compacted CUDA and host C codegen (<code>parakeet/backends/c.py</code>, <code>parakeet/backends/runtime_c.py</code>): omitted unused local <code>&lt;buf&gt;_d</code> pointers for device-only buffers (<code>_compute_need_data_ptr</code>), unified device/host fallback allocation helpers (<code>parakeet_alloc_dev_slot</code>, <code>parakeet_alloc_dev_heap</code>), collapsed <code>parakeet_dev_forget</code> + <code>parakeet_release</code> into <code>parakeet_dev_release</code>, and batched <code>&gt;= 6</code> consecutive releases via <code>parakeet_release_n</code> / <code>parakeet_dev_release_n</code> (shrinking CUDA <code>nanogpt.large</code> host C from <code>564 KB</code> to <code>370 KB</code>).</li>
+<li>Matched release benchmarks (<code>v1.55.13 → v1.55.14</code>, commit <code>6f0035ca</code>; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>A100 (<code>a2-highgpu-1g</code>, Flex-start):</strong> total suite compile dropped <strong><code>-10.02%</code> default (<code>167.81 → 150.99 s</code>, <code>-16.82 s</code>)</strong> and <strong><code>-16.32%</code> <code>PARAKEET_BLAS=0</code> (<code>139.20 → 116.47 s</code>, <code>-22.72 s</code>)</strong> (cumulative <code>-33.4%</code> default and <code>-28.7%</code> <code>BLAS=0</code> since <code>v1.55.11</code>), improving every major stage simultaneously under both modes: <code>nanogpt</code> (<code>-7.7%</code> default <code>64.85 → 59.88 s</code>, e.g., <code>med_nn_module_fp32</code> <code>5,423 → 4,288 ms</code> <code>-20.9%</code>, <code>large_nn_module_fp32</code> <code>6,054 → 5,198 ms</code> <code>-14.1%</code>, <code>large_batched_fp32</code> <code>5,906 → 5,104 ms</code> <code>-13.6%</code>; <code>BLAS=0</code> <code>-5.4%</code> <code>60.41 → 57.16 s</code>), <code>pandas</code> (<code>-26.8%</code> default <code>16.87 → 12.35 s</code> / <code>-34.9%</code> <code>BLAS=0</code> <code>13.94 → 9.08 s</code>; <code>multikey_groupby_500k</code> <code>-34.0%</code> to <code>-41.1%</code>, <code>index_alignment</code> <code>-30.6%</code> / <code>-34.1%</code>), <code>bio</code> (<code>-10.5%</code> default <code>22.57 → 20.21 s</code> / <code>-48.8%</code> <code>BLAS=0</code> <code>19.08 → 9.76 s</code>; <code>kabsch_rmsd</code> <code>BLAS=0</code> <code>-67.6%</code> to <code>-77.8%</code>), <code>array</code> (<code>-8.4%</code> / <code>-24.6%</code>), <code>scientific</code> (<code>-11.9%</code> / <code>-21.4%</code>), <code>diverse</code> (<code>-11.0%</code> / <code>-12.3%</code>), <code>trees</code> (<code>-8.3%</code> / <code>-17.2%</code>), <code>atomistic_inputs</code> (<code>-8.9%</code> / <code>-11.2%</code>), and <code>index_networks</code> (<code>-9.9%</code> / <code>-10.0%</code>). Overall A100 median warm delta across all 161 arms was <code>-0.07%</code> default (<code>External: -0.07%</code>) and <code>+0.10%</code> <code>BLAS=0</code> (<code>External: -0.21%</code>) with <code>0</code> payback calls.</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>):</strong> total suite compile dropped <strong><code>-8.23%</code> default (<code>90.84 → 83.37 s</code>, <code>-7.47 s</code>)</strong> and <strong><code>-7.55%</code> <code>PARAKEET_BLAS=0</code> (<code>84.72 → 78.32 s</code>, <code>-6.39 s</code>)</strong> (cumulative <code>-43.3%</code> default and <code>-48.9%</code> <code>BLAS=0</code> since <code>v1.55.11</code>), improving <code>bio</code> (<code>-12.4%</code> default <code>18.84 → 16.50 s</code> / <code>-10.8%</code> <code>BLAS=0</code> <code>17.63 → 15.73 s</code>; <code>ramachandran</code> <code>-33.7%</code> compile, <code>-33.4%</code> warm), <code>nanogpt</code> (<code>-7.4%</code> default <code>19.05 → 17.64 s</code> / <code>-5.6%</code> <code>BLAS=0</code> <code>19.31 → 18.22 s</code>; <code>large_nn_module_fp32</code> <code>4,096 → 3,319 ms</code> <code>-19.0%</code>, warm <code>-2.4%</code> default / <code>-7.0%</code> <code>BLAS=0</code>), <code>pandas</code> (<code>-10.2%</code> / <code>-10.6%</code>), <code>array</code> (<code>-11.9%</code> / <code>-8.5%</code>; <code>cce</code> <code>-74.8%</code>), <code>shape_reuse</code> (<code>-20.5%</code> / <code>-16.4%</code>; <code>cce</code> <code>-74.9%</code>), <code>scientific</code> (<code>-11.7%</code> / <code>-13.9%</code>), <code>diverse</code> (<code>-7.9%</code> / <code>-7.9%</code>; <code>dtw</code> <code>-65.1%</code>), and <code>index_networks</code> (<code>-1.7%</code> / <code>-12.4%</code>; <code>projections</code> <code>-70.6%</code> <code>BLAS=0</code>). Overall CPU median warm delta across all 205 arms was <code>-4.72%</code> default (<code>External: -1.80%</code>) and <code>-3.04%</code> <code>BLAS=0</code> (<code>External: -3.70%</code>) with <code>0</code> payback calls; isolated shard-0 GEMM variance on <code>index_networks.projections</code> (<code>5.94 → 7.85 ms</code> default, <code>15.23 → 17.70 ms</code> <code>BLAS=0</code>) verified flat (<code>3.294 vs 3.301 ms</code>, <code>0.2%</code>) in matched same-machine repeats.</li>
+</ul>
 <h2 id="15513">1.55.13<a class="headerlink" href="#15513" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Eliminated duplicate SVD code generation and tiny-axis CPU tiling/pairwise bloat (<code>parakeet/lib/linalg_lib.py</code>, <code>parakeet/transforms/tiling.py</code>, <code>parakeet/transforms/monoid_tile.py</code>, <code>parakeet/transforms/fusion.py</code>): rewrote <code>_svd_2d</code> (and batched 3-D <code>svd</code>) to normalize <code>m &lt; n</code> into a single <code>_svd_tall_inplace</code> call with loop-invariant <code>wm</code>/<code>wn</code> extents (halving generated SVD kernels on CPU and CUDA without introducing dynamic workspace reductions), skipped dead CPU <code>IndexTile</code> and nested <code>score_tile</code> pairwise wrappers on statically small contractions (<code>m_hi &lt; UNROLL_I</code>, <code>n_hi &lt; UNROLL_J</code>, or nested <code>m_hi * n_hi &lt;= 64</code> / <code>ref_hi &lt;= 8</code>, committing the exact contributing dimension guards), and fixed a multi-store buffer-dropping scope bug in <code>_commit_row_stores</code> (<code>binfo.store_counts.get(uid, 0) == 1</code>).</li>

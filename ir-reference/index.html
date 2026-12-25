@@ -27,7 +27,7 @@
     
     
       
-        <title>IR reference - Parakeet v1.55.13</title>
+        <title>IR reference - Parakeet v1.55.14</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.13" class="md-header__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.14" class="md-header__button md-logo" aria-label="Parakeet v1.55.14" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.13
+            Parakeet v1.55.14
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.13" class="md-nav__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.14" class="md-nav__button md-logo" aria-label="Parakeet v1.55.14" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.13
+    Parakeet v1.55.14
   </label>
   
     <div class="md-nav__source">
@@ -5907,7 +5907,7 @@ vectorize, or dispatch across CPU threads and GPU grids.</p>
     </div>
 
 </div><p>For independent slice accumulations, <code>split_slice_rows</code> records the
-number of original ranges. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/tiling.py#L3601">tiling pass</a>
+number of original ranges. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/tiling.py#L3601">tiling pass</a>
 can divide each range into smaller subranges. The field survives lowering
 to <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> so CUDA can assign one warp per
 subrange. A zero leaves scheduling unchanged.</p>
@@ -6657,7 +6657,7 @@ When the compiler proves the combiner associative, CUDA can use a
 <a href="#parakeet.syntax.ir.ChainedScanPlan"><code>ChainedScanPlan</code></a> to compute these
 prefixes in one kernel. A block reads earlier tiles’ partial results in
 order, so the combiner need not commute. See the
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/lowering.py#L2053">lowering conditions</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/lowering.py#L2053">lowering conditions</a>.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -8298,7 +8298,7 @@ they were handed to a longer-lived owner first.</p>
 
 </div><p>When an <a href="#parakeet.syntax.ir.Assign"><code>Assign</code></a> moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/simplify.py#L140">liveness analysis</a>
+elements. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/simplify.py#L140">liveness analysis</a>
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.</p>
 
@@ -9115,7 +9115,7 @@ the last buffer at scope exit.</p>
     </div>
 
 </div><p>When integer minima and maxima are nested, each operand appears once in
-the <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cfamily.py#L242">generated code</a>.
+the <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/cfamily.py#L242">generated code</a>.
 For example, the inner maximum in <code>min(max(i, 0), n)</code> is passed as one
 argument to the outer minimum. Source size grows linearly with the number
 of bounds in a chain.</p>
@@ -9271,12 +9271,12 @@ slice contributes both dimensions to the cost of the enclosing
 <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a>. This helps the scheduler decide how
 many workers to use even when the output is small.</p>
 <p>A flat <a href="#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> with expensive arithmetic
-can carry a constant work estimate. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/runtime_c.py#L984">CPU scheduler</a>
+can carry a constant work estimate. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/runtime_c.py#L1019">CPU scheduler</a>
 uses it to reduce the number of elements required per worker without
 exceeding the thread limit. Independent flat loops can share a parallel
 region when their weights agree. When <code>nchunks &lt;= nthreads</code>, CPU parallel
 regions use NUMA-affine static chunk-to-worker assignment, and buffer pointers
-proven non-overlapping by <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/c.py#L126"><code>_compute_fresh_bufs</code></a>
+proven non-overlapping by <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/c.py#L126"><code>_compute_fresh_bufs</code></a>
 carry <code>PARAKEET_RESTRICT</code> qualifiers.</p>
 
 
@@ -9394,7 +9394,7 @@ different output arrays. For example, a training step can compute the
 query, key and value projection gradients together. CUDA can divide a
 long reduction among more blocks when all partial sums choose the same
 destination. On the standard float32 path, partial output tiles retain
-the original stores to limit compilation time. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/tiled_gpu.py#L268">store analysis</a>
+the original stores to limit compilation time. The <a href="https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/tiled_gpu.py#L268">store analysis</a>
 checks conditions and indices, including intermediate variables. If an
 index depends on a partial sum, the original schedule is preserved.</p>
 
