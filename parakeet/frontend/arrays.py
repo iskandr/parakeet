@@ -322,21 +322,25 @@ class ArrayMixin:
         return
     self.conflict(arr, why, defer=False)
 
+  @staticmethod
+  def _is_expensive_delayed(arr: ArrayVal) -> bool:
+    return arr.buf is None and (
+      arr.cost > CHEAP_COST
+      or (arr.reads is not None and len(arr.reads) > 3)
+      or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
+    )
+
   def consume(self, arr: ArrayVal) -> None:
     """Note that the whole of ``arr`` is about to be evaluated once."""
     if arr.buf is not None:
       return
     self.check_fresh(arr)
     if self.loop_depth > arr.depth:
-      self.conflict(arr, "evaluated inside a loop")
+      self._defer_multiuse_conflict(arr, "evaluated inside a loop")
     if self.journal is not None:
       self.journal.append((arr, arr.uses))
     arr.uses += 1
-    if arr.uses > 1 and (
-      arr.cost > CHEAP_COST
-      or (arr.reads is not None and len(arr.reads) > 3)
-      or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
-    ):
+    if arr.uses > 1 and self._is_expensive_delayed(arr):
       self._defer_multiuse_conflict(arr, "evaluated more than once")
 
   def as_concrete(self, arr: ArrayVal) -> ArrayVal:
@@ -765,15 +769,13 @@ class ArrayMixin:
     if not consumed:
       self.check_fresh(arr)
       if self.loop_depth > arr.depth:
-        self.conflict(arr, "sliced inside a loop")
+        self._defer_multiuse_conflict(arr, "sliced inside a loop")
+        if arr.buf is not None:
+          return self.remap(arr, shape, mapping, consumed=True)
       if self.journal is not None:
         self.journal.append((arr, arr.uses))
       arr.uses += 1
-      if arr.uses > 1 and (
-        arr.cost > CHEAP_COST
-        or (arr.reads is not None and len(arr.reads) > 3)
-        or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
-      ):
+      if arr.uses > 1 and self._is_expensive_delayed(arr):
         self._defer_multiuse_conflict(arr, "used more than once")
         if arr.buf is not None:
           return self.remap(arr, shape, mapping, consumed=True)
@@ -919,6 +921,27 @@ class ArrayMixin:
   ) -> ArrayVal:
     shape = list(shape)
     arr = self.settle(arr)
+    # A delayed array with cost >= INF_COST embeds an un-evaluated inner reduction.
+    # Merging or splitting non-unit axes wraps its indices in flat div/mod arithmetic,
+    # hiding axis-invariance from reduction hoisting (turning O(N*C) into O(N*C^2)).
+    # Materializing before reshape preserves reduction hoisting and yields a zero-copy view.
+    if (
+      arr.buf is None
+      and arr.cost >= INF_COST
+      and not require_view
+      and self.journal is None
+      and self._deferred_restart is None
+      and arr.depth == self.loop_depth
+      and arr.epoch == len(self.stores)
+    ):
+      old_nu = [d for d in arr.shape if not is_one(d)]
+      new_nu = [d for d in shape if not is_one(d)]
+      if (
+        len(old_nu) != len(new_nu)
+        or any(isinstance(d, Const) and d.value == -1 for d in new_nu)
+        or not all(self.dim_equal(a, b) for a, b in zip(old_nu, new_nu))
+      ):
+        arr = self.as_concrete(arr)
     unknown = [k for k, d in enumerate(shape) if isinstance(d, Const) and d.value == -1]
     size = self.tmp(iprod(arr.shape), "size")
     if len(unknown) > 1:
