@@ -1458,7 +1458,9 @@ class _DirectFunctionBuilder:
     *,
     bound: frozenset[int],
   ) -> int | None:
-    """Match ``Alloc+ [pure scalar Assign*] IndexScan`` storing each fold/carry output at ``sc.index``."""
+    """Match ``Alloc+ [pure scalar Assign*] IndexScan`` (1-D) or
+    ``Alloc+ [pure scalar Assign*] IndexMap(lead) { [Assign*] IndexScan }`` (N-D axis scan)
+    storing each fold/carry output into the allocated result buffers."""
     allocs: list[ir.Alloc] = []
     setup: list[ir.Assign] = []
     j = idx
@@ -1478,9 +1480,28 @@ class _DirectFunctionBuilder:
         j += 1
       else:
         break
-    if not allocs or j >= len(block) or not isinstance(block[j], ir.IndexScan):
+    if not allocs or j >= len(block):
       return None
-    sc = block[j]
+
+    mp: ir.IndexMap | None = None
+    lane_setup: list[ir.Assign] = []
+    if isinstance(block[j], ir.IndexScan):
+      sc = block[j]
+    elif isinstance(block[j], ir.IndexMap):
+      mp = block[j]
+      if mp.ordered:
+        return None
+      eff_mp = _strip_empty_release_scope(mp.body)
+      if not eff_mp or not isinstance(eff_mp[-1], ir.IndexScan):
+        return None
+      for st in eff_mp[:-1]:
+        if not isinstance(st, ir.Assign) or isinstance(st.var.type, BufType) or _expr_has_impure_rtcall(st.value):
+          return None
+        lane_setup.append(st)
+      sc = eff_mp[-1]
+    else:
+      return None
+
     expected_vars = [sc.fold.result, *(c.result for c in sc.fold.carries)]
     if len(allocs) != len(expected_vars):
       return None
@@ -1489,12 +1510,34 @@ class _DirectFunctionBuilder:
       return None
     alloc_by_uid = {a.var.uid: a for a in allocs}
     ordered_allocs: list[ir.Alloc | None] = [None] * len(expected_vars)
+    scan_ax: int | None = None
+    rank = 1 if mp is None else len(mp.index) + 1
     for st in eff_emit:
       assert isinstance(st, ir.Store)
       if st.atomic is not None or st.buf.uid not in alloc_by_uid:
         return None
-      if not (isinstance(st.index, ir.Var) and st.index.uid == sc.index.uid):
-        return None
+      if mp is None:
+        if not (isinstance(st.index, ir.Var) and st.index.uid == sc.index.uid):
+          return None
+        scan_ax = 0
+      else:
+        meta = self.emitter.store_meta.get(id(st))
+        if meta is None:
+          return None
+        dest_arr, coords = meta
+        if dest_arr.view_parent is not None or len(coords) != rank:
+          return None
+        ax_hits = [d for d, c in enumerate(coords) if isinstance(c, ir.Var) and c.uid == sc.index.uid]
+        if len(ax_hits) != 1:
+          return None
+        ax_k = ax_hits[0]
+        if scan_ax is None:
+          scan_ax = ax_k
+        elif scan_ax != ax_k:
+          return None
+        lead_coords = (*coords[:ax_k], *coords[ax_k + 1 :])
+        if not all(isinstance(c, ir.Var) and c.uid == iv.uid for c, iv in zip(lead_coords, mp.index, strict=True)):
+          return None
       val_v = st.value.arg if isinstance(st.value, ir.Cast) else st.value
       if not isinstance(val_v, ir.Var):
         return None
@@ -1506,7 +1549,7 @@ class _DirectFunctionBuilder:
       if matched < 0:
         return None
       ordered_allocs[matched] = alloc_by_uid[st.buf.uid]
-    if any(x is None for x in ordered_allocs):
+    if any(x is None for x in ordered_allocs) or scan_ax is None:
       return None
 
     outer_snap = self._snapshot()
@@ -1519,18 +1562,29 @@ class _DirectFunctionBuilder:
           self._emit_const(s_asgn.var, self._lift_expr(s_asgn.value, bound=bound), out)
 
       n_expr = self._lift_expr(sc.n, bound=bound)
+      if mp is None:
+        full_shape: tuple[ir.Expr, ...] = (n_expr,)
+        full_indices: tuple[ir.Var, ...] = (sc.index,)
+      else:
+        lead_shape = tuple(self._lift_expr(d, bound=bound) for d in mp.shape)
+        full_shape = (*lead_shape[:scan_ax], n_expr, *lead_shape[scan_ax:])
+        full_indices = (*mp.index[:scan_ax], sc.index, *mp.index[scan_ax:])
+
       for a in ordered_allocs:
         assert a is not None
         am = self.emitter.alloc_meta.get(a.var.uid)
         if am is not None:
-          if len(am[1]) != 1 or not _same_dim_expr(self._lift_expr(am[1][0], bound=bound), n_expr):
+          alloc_shape = tuple(self._lift_expr(d, bound=bound) for d in am[1])
+          if len(alloc_shape) != rank or not all(_same_dim_expr(da, df) for da, df in zip(alloc_shape, full_shape)):
             raise _DirectBailout("alloc_scan_shape_mismatch")
-        elif not _same_dim_expr(self._lift_expr(a.count, bound=bound), n_expr):
+        elif rank != 1 or not _same_dim_expr(self._lift_expr(a.count, bound=bound), n_expr):
           raise _DirectBailout("alloc_scan_count_mismatch")
-      inner_bound = bound | {sc.index.uid}
+      inner_bound = bound | {v.uid for v in full_indices}
       snap = self._snapshot()
       step_body: list[ssa.Stmt] = []
       try:
+        if lane_setup:
+          self._emit_block(lane_setup, step_body, bound=inner_bound)
         self._emit_block(sc.body, step_body, bound=inner_bound)
         lifted_fold = self._lift_fold(sc.fold, bound=inner_bound)
       finally:
@@ -1548,30 +1602,33 @@ class _DirectFunctionBuilder:
       ]
     )
     preds = ((lifted_fold.a, *(c.a for c in lifted_fold.carries)),)
+    res_strides = _row_major_strides(full_shape)
     res_vals: list[ssa.Val] = []
     for a, _ft in zip(ordered_allocs, fields):
       assert a is not None
-      rv = self._fresh_ssa(a.var.name, TensorType(a.var.type.elt, (n_expr,)))
+      rv = self._fresh_ssa(a.var.name, TensorType(a.var.type.elt, full_shape))
       res_vals.append(rv)
       self.val_to_ir_var[rv.uid] = a.var
       if (arr_m := self.emitter.array_meta.get(a.var.uid)) is not None:
         arr_m.ssa_val = rv
       self.buf_states[a.var.uid] = _DirectBufState(
         buf_var=a.var,
-        shape=(n_expr,),
+        shape=full_shape,
         offset=ops.ZERO,
-        strides=(ops.ONE,),
+        strides=res_strides,
         current_val=rv,
         writable=True,
         is_param=False,
         disjoint=True,
         is_unit_contig=True,
       )
+    offset_vec = tuple(-1 if d == scan_ax else 0 for d in range(rank))
+    normal_vec = None if rank == 1 else tuple(1 if d == scan_ax else 0 for d in range(rank))
     out.append(
       ssa.Recur(
-        shape=(n_expr,),
-        indices=(sc.index,),
-        offsets=((-1,),),
+        shape=full_shape,
+        indices=full_indices,
+        offsets=(offset_vec,),
         fields=fields,
         init_regions=(RecurInitRegion(inits),),
         step_body=step_body,
@@ -1579,9 +1636,10 @@ class _DirectFunctionBuilder:
         predecessors=preds,
         next_vals=(),
         initial=inits,
+        normal=normal_vec,
         scan_fold=lifted_fold,
         scan_emit=[],
-        parallel=sc.parallel,
+        parallel=sc.parallel if mp is None else mp.parallel,
         loc=sc.loc,
       )
     )

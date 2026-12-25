@@ -2510,6 +2510,38 @@ class _Bufferizer:
       abs_cur = ops.imax(diff_cur, ops.isub(ops.ZERO, diff_cur))
       valid = ops.land(valid, ops.cmp("le", abs_cur, band))
 
+    # Single-axis recurrence (rank >= 2, unbanded): all non-pivot axes have zero
+    # normal weight and zero offset across every dependency, so every lane along
+    # ``others`` is completely independent — hoist IndexMap(others) OUTSIDE the
+    # sequential scan loop along ``pivot`` for a single parallel launch.
+    if (
+      rank >= 2
+      and band is None
+      and abs(normal[pivot]) == 1
+      and all(normal[i_ax] == 0 for i_ax in others)
+      and all(delta[i_ax] == 0 for delta in s.offsets for i_ax in others)
+    ):
+      lane_scope = ir.Scope("map", parent=scope)
+      scan_loop_scope = ir.Scope("loop", parent=lane_scope)
+      first_var = s.indices[pivot]
+      coord_expr: ir.Expr = plane if normal[pivot] == 1 else ops.isub(ops.isub(shape[pivot], ops.ONE), plane)
+      step_stmts = [ir.Assign(first_var, coord_expr), *cell_blk, ir.ReleaseScope(scan_loop_scope)]
+      lane_body: list[ir.Stmt] = [
+        ir.ForRange(plane, ops.ZERO, shape[pivot], ops.ONE, step_stmts, scan_loop_scope),
+        ir.ReleaseScope(lane_scope),
+      ]
+      tail_shape = tuple(shape[i_ax] for i_ax in others)
+      tail_axes = tuple(s.indices[i_ax] for i_ax in others)
+      live_blk = [ir.IndexMap(tail_shape, tail_axes, lane_body, lane_scope, ordered=False, parallel=True, loc=s.loc)]
+      if any(rv is not None for rv in scalar_res_vars):
+        corner = tuple(ops.isub(d, ops.ONE) for d in shape)
+        corner_flat = _flat_index(ops.ZERO, corner, strides)
+        for rv, buf in zip(scalar_res_vars, field_bufs):
+          if rv is not None:
+            live_blk.append(ir.Assign(rv, _cast_if_needed(ir.Load(buf, corner_flat), rv.type)))
+      out.append(ir.If(nonempty, live_blk, []))
+      return
+
     step_body: list[ir.Stmt] = [ir.Assign(first_var, first_expr), ir.If(valid, cell_blk, [])]
     if rank == 1:
       loop_body = step_body
@@ -2660,6 +2692,56 @@ class _Bufferizer:
         sv = self._scalar_var(r)
         out.append(ir.Assign(sv, ir.Load(cell, ops.ZERO)))
       return
+
+    if s.scan_fold is not None and len(shape) >= 2 and len(s.offsets) == 1:
+      ax_hits = [d for d, o in enumerate(s.offsets[0]) if o == -1]
+      if len(ax_hits) == 1 and all(o == 0 for d, o in enumerate(s.offsets[0]) if d != ax_hits[0]):
+        scan_ax = ax_hits[0]
+        strides = _row_major_strides(shape)
+        total_elems = _flat_size(shape)
+        map_scope = ir.Scope("map", parent=scope)
+        sc_scope = ir.Scope("scan", parent=map_scope)
+        body = self._lower_block(s.step_body, sc_scope, top_level=False)
+        fold = self._lower_fold(s.scan_fold)
+        fold_res_vars = [fold.result, *(c.result for c in fold.carries)]
+        full_flat = _flat_index(ops.ZERO, s.indices, strides)
+        emit_stmts: list[ir.Stmt] = []
+        for r, rv in zip(s.results, fold_res_vars):
+          if r.is_tensor:
+            buf = self._alloc_buf_var(r)
+            out.append(ir.Alloc(buf, total_elems, zero=False))
+            self._own_buf(scope, buf)
+            self.tensor_bindings[r.uid] = _BufferBinding(buf, ops.ZERO, shape, strides, writable=True)
+            emit_stmts.append(ir.Store(buf, full_flat, _cast_if_needed(rv, buf.type.elt)))
+          else:
+            self.scalar_vars[r.uid] = rv
+        lead_axes = [d for d in range(len(shape)) if d != scan_ax]
+        lead_shape = tuple(shape[d] for d in lead_axes)
+        lead_vars = tuple(s.indices[d] for d in lead_axes)
+        sc_stmt = ir.IndexScan(
+          shape[scan_ax],
+          s.indices[scan_ax],
+          body,
+          fold,
+          emit_stmts,
+          sc_scope,
+          parallel=False,
+          loc=s.loc,
+          schedule=s.op_schedule,
+          schedule_hint=self._lower_tile_hint(s.schedule_hint),
+        )
+        out.append(
+          ir.IndexMap(
+            lead_shape,
+            lead_vars,
+            [sc_stmt, ir.ReleaseScope(map_scope)],
+            map_scope,
+            ordered=False,
+            parallel=s.parallel,
+            loc=s.loc,
+          )
+        )
+        return
 
     # Tensor-returning, 1D non-standard, or non-legacy banded ssa.Recur -> hyperplane sweep
     normal = s.normal if s.normal is not None else tuple(1 for _ in shape)
