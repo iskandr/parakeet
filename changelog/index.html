@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.9</title>
+        <title>Changelog - Parakeet v1.55.10</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.9" class="md-header__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.10" class="md-header__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.9
+            Parakeet v1.55.10
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.9" class="md-nav__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.10" class="md-nav__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.9
+    Parakeet v1.55.10
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15510" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.10
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1559" class="md-nav__link">
@@ -3953,6 +3964,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15510" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.10
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#1559" class="md-nav__link">
@@ -6276,6 +6298,14 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15510">1.55.10<a class="headerlink" href="#15510" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Fixed silent miscompilation on mixed signed/unsigned integer comparisons (<code>parakeet/prims.py</code>, <code>parakeet/frontend/elab.py</code>): replaced direct integer comparison lowering with branchless sign-guarded comparisons across CPU, CUDA, Direct PTX, and Metal so <code>(uint64, int{8,16,32,64})</code> and weak-<code>int</code> vs strong-integer comparisons (e.g., <code>uint8 &lt; -1</code>, <code>uint8 &lt; 300</code>, <code>int8 &lt; 200</code>, <code>uint64 == -1</code>) evaluate with exact mathematical semantics while preserving narrow byte-width SIMD comparisons for in-range constants (<a href="https://github.com/iskandr/parakeet/issues/676">#676</a>).</li>
+<li>Added analytical reverse-mode (<code>par.grad</code>, <code>par.value_and_grad</code>) and forward-mode (<code>par.jvp</code>) differentiation through <code>np.linalg.qr</code> (<code>parakeet/lib/linalg_lib.py</code>) covering <code>m &gt;= n</code> (<code>mode="reduced"</code> and <code>mode="complete"</code>, including the orthogonal-projection nullspace term), <code>m &lt; n</code>, <code>float32</code>/<code>float64</code>, and parallel batched 3-D inputs. Also fixed three latent compiler bugs surfaced during verification: <code>IndexTile</code> register-jamming reduction-extent materialization (<code>parakeet/transforms/lowering.py</code>), dynamic output-dimension and auto-exported residual binding in <code>trace_custom_jvp_call</code> / <code>_ssa_jvp_rule</code> (<code>parakeet/ssa/frontend_ad.py</code>), and structured <code>ForRange</code> lowering in <code>_tuple_map</code> for tuple-returning <code>par.map</code> over <code>CustomAD</code> (<code>parakeet/lib/core.py</code>) (<a href="https://github.com/iskandr/parakeet/issues/674">#674</a>).</li>
+<li>Fixed mutated list comprehensions (<code>xs = [i for i in range(n)]; xs.append(...)</code>) (<code>parakeet/frontend/elab.py</code>) by routing mutated comprehensions through growable <code>VecVal</code> backing buffers with automatic element-type widening on restart, including filtered comprehensions (<a href="https://github.com/iskandr/parakeet/issues/675">#675</a>).</li>
+<li>Expanded idiomatic Python and NumPy coverage (<code>parakeet/frontend/elab.py</code>, <code>parakeet/lib/builtins_lib.py</code>, <code>parakeet/lib/numpy_lib.py</code>, <code>parakeet/lib/pure.py</code>): starred unpacking (<code>a, *mid, b = seq</code>, including nested targets across tuples, lists, arrays, ranges, and vecs), Python-stable <code>sorted(xs, key=fn, reverse=...)</code>, <code>min</code>/<code>max(*args, key=fn, default=...)</code>, 3-argument modular <code>pow(a, b, mod)</code> (overflow-safe 62-bit arithmetic with negative-exponent extended GCD and negative moduli), <code>np.roll</code>, <code>np.pad</code> (<code>constant</code>/<code>edge</code>/<code>reflect</code>/<code>symmetric</code>/<code>wrap</code>), <code>np.take</code> (<code>raise</code>/<code>wrap</code>/<code>clip</code>), <code>np.digitize</code> (increasing and decreasing bins), <code>np.quantile</code>, <code>np.percentile</code> (differentiable via <code>sort</code> AD), <code>np.convolve</code> (<code>full</code>/<code>same</code>/<code>valid</code>), NaN-aware reductions (<code>np.nansum</code>, <code>np.nanmean</code>, <code>np.nanmin</code>, <code>np.nanmax</code>, <code>np.nanvar</code>, <code>np.nanstd</code>), <code>np.split</code>/<code>np.array_split</code>/<code>np.hsplit</code>/<code>np.vsplit</code>, <code>np.interp</code> (differentiable), <code>np.isin</code>, <code>np.select</code>, <code>np.meshgrid</code>, and <code>np.logspace</code> (<a href="https://github.com/iskandr/parakeet/issues/664">#664</a>, <a href="https://github.com/iskandr/parakeet/issues/672">#672</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.9 → v1.55.10</code>, commit <code>40c28b4e</code>, frontend/AD/language release with zero backend runtime changes; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps): A100 (<code>a2-highgpu-1g</code>, Flex-start) recorded median warm delta <code>-0.28%</code> default and <code>-0.28%</code> <code>PARAKEET_BLAS=0</code> across all 161 arms (individual arms within normal A100 SM boost-clock jitter, e.g., <code>array.nn parakeet-numpy</code> <code>+18.0%</code> default vs <code>-13.6%</code> <code>BLAS=0</code> on identical kernels), with A100 suite compile <code>-0.32%</code> default (<code>-0.74 s</code>) and <code>+4.94%</code> <code>BLAS=0</code> (<code>+8.14 s</code>, driven entirely by <code>+9.56 s</code> cold-cache variance across the 3 <code>bio.kabsch_rmsd_2000x128</code> arms; the other 158 arms were <code>-1.42 s</code>, <code>-0.89%</code>). Matched 32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>) recorded median warm delta <code>-2.94%</code> default (<code>88</code> arms <code>&lt;-5%</code>) and <code>-2.72%</code> <code>BLAS=0</code> (<code>82</code> arms <code>&lt;-5%</code>) across all 205 arms, with CPU suite compile <code>-0.87%</code> default (<code>-1.29 s</code>) and <code>-1.78%</code> <code>BLAS=0</code> (<code>-2.75 s</code>).</li>
+</ul>
 <h2 id="1559">1.55.9<a class="headerlink" href="#1559" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Fixed conditional and view array alias mutation soundness in direct SSA lowering (<code>parakeet/frontend/ssa_emit.py</code>): added <code>O(N)</code> buffer mutation and last-observation analysis (<code>_analyze_buf_mutation_and_obs</code>), <code>O(1)</code> aliased-origin tracking (<code>_DirectBufState.origins</code>), view-target mutation bailouts, partial-initialization <code>if</code>-branch bailouts (<code>if_partial_buf_init</code>), loop-end origin checks preserving pure SSA on ping-pong buffer swaps, and bidirectional <code>legacy_buf_aliases</code> synchronization across legacy fallback statements (<a href="https://github.com/iskandr/parakeet/issues/670">#670</a>).</li>

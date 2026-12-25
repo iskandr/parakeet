@@ -27,7 +27,7 @@
     
     
       
-        <title>Language & types - Parakeet v1.55.9</title>
+        <title>Language & types - Parakeet v1.55.10</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.9" class="md-header__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.10" class="md-header__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.9
+            Parakeet v1.55.10
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.9" class="md-nav__button md-logo" aria-label="Parakeet v1.55.9" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.10" class="md-nav__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.9
+    Parakeet v1.55.10
   </label>
   
     <div class="md-nav__source">
@@ -2044,7 +2044,7 @@ for backend and autodiff boundaries).</p>
 </tr>
 <tr>
 <td><strong>Comprehensions &amp; builtins</strong></td>
-<td>Array/ragged/dict/set comprehensions, <code>range</code>, <code>zip</code>, <code>enumerate</code>, <code>itertools</code>, <code>sorted(..., reverse=...)</code>, <code>assert</code>, <code>raise</code> (literal message), compile-time <code>str</code> / f-strings</td>
+<td>Array/ragged/dict/set comprehensions (including mutated list comprehensions), starred unpacking (<code>a, *mid, b = seq</code>), <code>range</code>, <code>zip</code>, <code>enumerate</code>, <code>itertools</code>, <code>sorted(..., key=..., reverse=...)</code>, <code>min</code>/<code>max(..., key=..., default=...)</code>, 3-arg <code>pow(a, b, mod)</code>, <code>assert</code>, <code>raise</code> (literal message), compile-time <code>str</code> / f-strings</td>
 </tr>
 <tr>
 <td><strong>Compile-time structs &amp; containers</strong></td>
@@ -2088,7 +2088,7 @@ for backend and autodiff boundaries).</p>
 <p>A tuple of types passed to <code>isinstance</code> can contain a union. For example,
 <code>isinstance(x, (str, int | float))</code> accepts a string, integer or float
 when the input type is known during specialization.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.9/parakeet/lib/builtins_lib.py#L547">Type matching</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/lib/builtins_lib.py#L731">Type matching</a>
 checks nested alternatives from left to right.</p>
 <p>Parakeet separates <strong>static type/layout structure</strong> (which enters the
 specialization cache key) from <strong>dynamic runtime extents</strong> (so one compiled
