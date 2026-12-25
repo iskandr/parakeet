@@ -95,9 +95,10 @@ def _identify(cc: str) -> tuple[str, str] | None:
   return None
 
 
-def _candidates() -> list[str]:
-  if config.cc:
-    return [config.cc]
+def _candidates(cc_setting: str | None = None) -> list[str]:
+  setting = config.cc if cc_setting is None else cc_setting
+  if setting:
+    return [setting]
   names = ["cc", "gcc", "clang"]
   if os.name == "nt":
     names = ["gcc", "clang", "cl"]
@@ -119,10 +120,15 @@ def _accepts(cc: tuple[str, ...], kind: str, flags: list[str]) -> bool:
       return False
 
 
-@functools.lru_cache(maxsize=4)
-def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: tuple[str, ...]) -> Toolchain:
+@functools.lru_cache(maxsize=8)
+def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, str | None, bool]:
+  """Discover and probe compiler binary capabilities once per compiler setting.
+
+  Avoids re-spawning ``--version`` and flag-probe subprocesses whenever
+  ``opt_level``, ``fast_math``, or ``cflags`` vary within the same process.
+  """
   tried = []
-  for name in _candidates():
+  for name in _candidates(cc_setting):
     path = shutil.which(name) or (name if os.path.exists(name) else None)
     if path is None:
       tried.append(f"{name}: not found")
@@ -134,24 +140,20 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
     kind, version = ident
     cc = (path,)
     if kind == "msvc":
-      flags = [f"/O{min(max(opt_level, 0), 2)}", "/LD", "/nologo", "/fp:precise" if not fast_math else "/fp:fast"]
+      return cc, kind, version, None, False
+    base_flags = ["-O0", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-w"]
+    if os.name != "nt":
+      base_flags.append("-fPIC")
     else:
-      flags = [f"-O{opt_level}", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-w"]
-      if os.name != "nt":
-        flags.append("-fPIC")
-      else:
-        # MinGW: do not depend on compiler runtime DLLs that Python cannot find
-        flags += ["-static-libgcc", "-static"]
-      flags.append("-ffast-math" if fast_math else "-ffp-contract=off")
-      native = "-mcpu=native" if platform.machine().lower() in ("arm64", "aarch64") else "-march=native"
-      if _accepts(cc, kind, [native]):
-        flags.append(native)
-      if not _accepts(cc, kind, [f for f in flags if f != native]):
-        tried.append(f"{name}: failed to compile a trivial program")
-        continue
-      if _accepts(cc, kind, ["-fopenmp-simd"]):
-        flags.append("-fopenmp-simd")  # honour "#pragma omp simd" (needs no OpenMP runtime)
-    return Toolchain(cc, kind, version, tuple(flags) + tuple(cflags))
+      base_flags += ["-static-libgcc", "-static"]
+    base_flags.append("-ffp-contract=off")
+    if not _accepts(cc, kind, base_flags):
+      tried.append(f"{name}: failed to compile a trivial program")
+      continue
+    native = "-mcpu=native" if platform.machine().lower() in ("arm64", "aarch64") else "-march=native"
+    native_flag = native if _accepts(cc, kind, [native]) else None
+    has_simd = _accepts(cc, kind, ["-fopenmp-simd"])
+    return cc, kind, version, native_flag, has_simd
   hint = {
     "darwin": "install the Xcode command line tools with `xcode-select --install`",
     "win32": "install MinGW-w64 gcc or LLVM clang and make sure it is on PATH "
@@ -164,6 +166,26 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
     "parakeet.config.cc or the PARAKEET_CC environment variable, or use backend='python' "
     "to run without compiling."
   )
+
+
+@functools.lru_cache(maxsize=16)
+def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: tuple[str, ...]) -> Toolchain:
+  cc, kind, version, native_flag, has_simd = _probe_compiler(cc_setting)
+  if kind == "msvc":
+    flags = [f"/O{min(max(opt_level, 0), 2)}", "/LD", "/nologo", "/fp:precise" if not fast_math else "/fp:fast"]
+  else:
+    flags = [f"-O{opt_level}", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-w"]
+    if os.name != "nt":
+      flags.append("-fPIC")
+    else:
+      # MinGW: do not depend on compiler runtime DLLs that Python cannot find
+      flags += ["-static-libgcc", "-static"]
+    flags.append("-ffast-math" if fast_math else "-ffp-contract=off")
+    if native_flag is not None:
+      flags.append(native_flag)
+    if has_simd:
+      flags.append("-fopenmp-simd")  # honour "#pragma omp simd" (needs no OpenMP runtime)
+  return Toolchain(cc, kind, version, tuple(flags) + tuple(cflags))
 
 
 def get_toolchain() -> Toolchain:
@@ -351,7 +373,8 @@ def _compile_split_workers(
 ) -> bool:
   """Compile ``entry_src`` (at ``entry_opt_level`` when cold) and all cache-missed
   alpha-canonical CPU workers (at full ``tc`` optimization) in parallel using shared
-  precompiled headers, caching every worker ``.o`` by content hash on disk."""
+  precompiled headers, caching heavy workers individually and batching small misses
+  into multi-worker translation units to minimize compiler process spawns."""
   from concurrent.futures import ThreadPoolExecutor
 
   worker_pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm)
@@ -404,6 +427,22 @@ def _compile_split_workers(
     _publish_file(tmp, dst)
     return dst if dst.is_file() else tmp
 
+  def compile_worker_batch(batch: list[tuple[str, str, Path]], dst: Path) -> Path | None:
+    try:
+      if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    except OSError:
+      pass
+    combined = "\n".join(wsrc.replace("parakeet_wctx", f"{sym}_ctx") for sym, wsrc, _ in batch)
+    src = out.parent / f"{dst.stem}.c"
+    tmp = out.parent / dst.name
+    src.write_text(combined)
+    proc = _run([*tc.cc, *tc.flags, *worker_pre, "-c", str(src), "-o", str(tmp)], 600)
+    if proc.returncode != 0 or not tmp.is_file():
+      return None
+    _publish_file(tmp, dst)
+    return dst if dst.is_file() else tmp
+
   try:
     resolved: dict[str, Path] = {}
     misses: list[tuple[str, str, Path]] = []
@@ -412,26 +451,64 @@ def _compile_split_workers(
         resolved[w[0]] = w[2]
       else:
         misses.append(w)
+
     max_w = max(2, min(8, os.cpu_count() or 2))
-    n_jobs = 1 + len(misses)
+    heavy_threshold = 6_000
+    heavy_misses = sorted([w for w in misses if len(w[1]) >= heavy_threshold], key=lambda w: -len(w[1]))
+    small_misses = sorted([w for w in misses if len(w[1]) < heavy_threshold], key=lambda w: w[0])
+
+    # Keep heavy workers individually compiled/cached (LPT order). Small misses
+    # up to one parallel wave stay individually cached (maximizing cross-module
+    # parakeet_w_*.o reuse); >= 12 small misses batch into multi-worker units so
+    # large models finish in a single parallel wave instead of dozens of cc spawns.
+    single_jobs: list[tuple[str, str, Path]] = list(heavy_misses)
+    batch_jobs: list[tuple[list[tuple[str, str, Path]], Path]] = []
+    if len(small_misses) >= 12:
+      n_batches = min(max(1, max_w - 1), max(1, (len(small_misses) + 7) // 8))
+      chunk_sz = (len(small_misses) + n_batches - 1) // n_batches
+      for off in range(0, len(small_misses), chunk_sz):
+        batch = small_misses[off : off + chunk_sz]
+        if len(batch) == 1:
+          single_jobs.append(batch[0])
+          continue
+        bkey = hashlib.sha256(",".join(sym for sym, _, _ in batch).encode()).hexdigest()[:16]
+        bdst = cdir / f"parakeet_wb_{bkey}_{w_tc_key}.o"
+        if bdst.is_file() and bdst.stat().st_size > 0:
+          for sym, _, _ in batch:
+            resolved[sym] = bdst
+        else:
+          batch_jobs.append((batch, bdst))
+    else:
+      single_jobs.extend(small_misses)
+
+    n_jobs = 1 + len(single_jobs) + len(batch_jobs)
     if n_jobs == 1:
       entry_obj = compile_entry()
       ok_workers = True
     else:
       with ThreadPoolExecutor(max_workers=min(n_jobs, max_w)) as pool:
         entry_fut = pool.submit(compile_entry)
-        miss_futs = [(w[0], pool.submit(compile_worker, w)) for w in misses]
+        single_futs = [(w[0], pool.submit(compile_worker, w)) for w in single_jobs]
+        batch_futs = [([w[0] for w in b], pool.submit(compile_worker_batch, b, d)) for b, d in batch_jobs]
         entry_obj = entry_fut.result()
         ok_workers = True
-        for sym, f in miss_futs:
+        for sym, f in single_futs:
           res = f.result()
           if res is None:
             ok_workers = False
           else:
             resolved[sym] = res
+        for syms, f in batch_futs:
+          res = f.result()
+          if res is None:
+            ok_workers = False
+          else:
+            for sym in syms:
+              resolved[sym] = res
     if entry_obj is None or not ok_workers:
       return False
-    link_inputs = [str(resolved[w[0]]) for w in unique_workers] + list(support)
+    link_objs = list(dict.fromkeys(str(resolved[w[0]]) for w in unique_workers))
+    link_inputs = link_objs + list(support)
     cmd = _link_cmd(tc, entry_obj, out, tuple(link_inputs))
     return _run(cmd, 600).returncode == 0 and out.exists()
   except (OSError, RuntimeError, subprocess.TimeoutExpired):

@@ -874,35 +874,80 @@ def subst_ssa_expr(
   ssa_map: dict[int, ir.Expr] | None = None,
 ) -> ir.Expr:
   """Substitute ``ir.Var`` (via ``var_map``) and ``Val`` (via ``ssa_map``) in an SSA expression."""
-  vm = var_map or {}
-  sm = ssa_map or {}
-  if isinstance(e, Val):
-    return sm.get(e.uid, e)
-  if isinstance(e, ir.Var):
-    return vm.get(e.uid, e)
-  if isinstance(e, (ir.Const, ir.Null)):
+  if not var_map and not ssa_map:
     return e
-  if isinstance(e, TensorGet):
-    nt = sm.get(e.tensor.uid, e.tensor)
-    nc = tuple(subst_ssa_expr(c, vm, sm) for c in e.coords)
-    if nt is e.tensor and all(x is y for x, y in zip(nc, e.coords)):
-      return e
-    assert isinstance(nt, Val), f"TensorGet base must remain Val, got {type(nt).__name__}"
-    return TensorGet(nt, nc)
-  if isinstance(e, ir.Prim):
-    args = tuple(subst_ssa_expr(a, vm, sm) for a in e.args)
-    return e if all(x is y for x, y in zip(args, e.args)) else ir.Prim(e.op, args, e.type)
-  if isinstance(e, ir.Cast):
-    arg = subst_ssa_expr(e.arg, vm, sm)
-    return e if arg is e.arg else ir.Cast(arg, e.type)
-  if isinstance(e, ir.Load):
-    buf = subst_ssa_expr(e.buf, vm, sm)
-    idx = subst_ssa_expr(e.index, vm, sm)
-    return e if buf is e.buf and idx is e.index else ir.Load(buf, idx)  # type: ignore[arg-type]
-  if isinstance(e, ir.RtCall):
-    args = tuple(subst_ssa_expr(a, vm, sm) for a in e.args)
-    return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
-  return e
+  vm = var_map
+  sm = ssa_map
+
+  def _sub(cur: ir.Expr) -> ir.Expr:
+    t = type(cur)
+    if t is Val:
+      return sm.get(cur.uid, cur) if sm else cur  # type: ignore[union-attr]
+    if t is _IR_VAR:
+      return vm.get(cur.uid, cur) if vm else cur  # type: ignore[union-attr]
+    if t is _IR_CONST or t is _IR_NULL:
+      return cur
+    if t is TensorGet:
+      bt = cur.tensor  # type: ignore[union-attr]
+      nt = sm.get(bt.uid, bt) if sm else bt
+      old_c = cur.coords  # type: ignore[union-attr]
+      nc = tuple(_sub(c) for c in old_c)
+      if nt is bt and all(x is y for x, y in zip(nc, old_c)):
+        return cur
+      assert isinstance(nt, Val), f"TensorGet base must remain Val, got {type(nt).__name__}"
+      return TensorGet(nt, nc)
+    if t is _IR_PRIM:
+      old = cur.args  # type: ignore[union-attr]
+      n = len(old)
+      if n == 2:
+        a0 = _sub(old[0])
+        a1 = _sub(old[1])
+        return cur if (a0 is old[0] and a1 is old[1]) else _IR_PRIM(cur.op, (a0, a1), cur.type)  # type: ignore[union-attr]
+      if n == 1:
+        a0 = _sub(old[0])
+        return cur if a0 is old[0] else _IR_PRIM(cur.op, (a0,), cur.type)  # type: ignore[union-attr]
+      args = tuple(_sub(a) for a in old)
+      return cur if all(x is y for x, y in zip(args, old)) else _IR_PRIM(cur.op, args, cur.type)  # type: ignore[union-attr]
+    if t is _IR_CAST:
+      arg = _sub(cur.arg)  # type: ignore[union-attr]
+      return cur if arg is cur.arg else _IR_CAST(arg, cur.type)  # type: ignore[union-attr]
+    if t is _IR_LOAD:
+      buf = _sub(cur.buf)  # type: ignore[union-attr]
+      idx = _sub(cur.index)  # type: ignore[union-attr]
+      return cur if buf is cur.buf and idx is cur.index else _IR_LOAD(buf, idx)  # type: ignore[arg-type,union-attr]
+    if t is _IR_RTCALL:
+      old = cur.args  # type: ignore[union-attr]
+      args = tuple(_sub(a) for a in old)
+      return cur if all(x is y for x, y in zip(args, old)) else _IR_RTCALL(cur.name, args, cur.type, cur.pure)  # type: ignore[union-attr]
+    if isinstance(cur, Val):
+      return sm.get(cur.uid, cur) if sm else cur
+    if isinstance(cur, _IR_VAR):
+      return vm.get(cur.uid, cur) if vm else cur
+    if isinstance(cur, (_IR_CONST, _IR_NULL)):
+      return cur
+    if isinstance(cur, TensorGet):
+      nt = sm.get(cur.tensor.uid, cur.tensor) if sm else cur.tensor
+      nc = tuple(_sub(c) for c in cur.coords)
+      if nt is cur.tensor and all(x is y for x, y in zip(nc, cur.coords)):
+        return cur
+      assert isinstance(nt, Val), f"TensorGet base must remain Val, got {type(nt).__name__}"
+      return TensorGet(nt, nc)
+    if isinstance(cur, _IR_PRIM):
+      args = tuple(_sub(a) for a in cur.args)
+      return cur if all(x is y for x, y in zip(args, cur.args)) else _IR_PRIM(cur.op, args, cur.type)
+    if isinstance(cur, _IR_CAST):
+      arg = _sub(cur.arg)
+      return cur if arg is cur.arg else _IR_CAST(arg, cur.type)
+    if isinstance(cur, _IR_LOAD):
+      buf = _sub(cur.buf)
+      idx = _sub(cur.index)
+      return cur if buf is cur.buf and idx is cur.index else _IR_LOAD(buf, idx)  # type: ignore[arg-type]
+    if isinstance(cur, _IR_RTCALL):
+      args = tuple(_sub(a) for a in cur.args)
+      return cur if all(x is y for x, y in zip(args, cur.args)) else _IR_RTCALL(cur.name, args, cur.type, cur.pure)
+    return cur
+
+  return _sub(e)
 
 
 def ssa_sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:

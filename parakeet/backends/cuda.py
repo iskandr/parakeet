@@ -1423,7 +1423,11 @@ def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> Kernel
       hdr = hdr.replace(old, new)
     return src[:pos] + hdr + src[end:]
 
-  plan.source = _patch_src(plan.source)
+  if plan.has_source:
+    plan.source = _patch_src(plan.source)
+  elif plan._source_fn is not None:
+    orig_pfn = plan._source_fn
+    plan._source_fn = lambda _f=orig_pfn, _p=_patch_src: _p(_f())
   tiled_meta = plan.extra.get("tiled")
   if isinstance(tiled_meta, dict):
     for v in tiled_meta.get("variants") or ():
@@ -2140,7 +2144,7 @@ class CuPyDriver:
       am = 1 if am_flag else 0
 
       if is_cublas:
-        if p.compiled is None:
+        if p.compiled is None and p.has_source:
           canon = _canonicalize_cuda_kernel(p.source)
           ckey = f"{mode}:{am}:{canon}"
           cached = self._cached_kernel(ckey, p)

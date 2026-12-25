@@ -705,7 +705,7 @@ def sink_deferred_host_reads(fn: ir.Function) -> bool:
   synchronization barrier with identical semantics.
   """
   body = fn.body
-  if not any(_stmt_has_gpu_launch(s) for s in body):
+  if not any(_stmt_has_gpu_launch(s) for s in body) or not any(_pure_host_read_info(s) is not None for s in body):
     return False
 
   from .analysis import BufferInfo

@@ -840,13 +840,13 @@ def _schedule_block(
         upper.pop(v.uid, None)
 
 
-def schedule_ops(fn: ir.Function, options=None, target=None) -> None:
+def schedule_ops(fn: ir.Function, options=None, target=None, ctx=None) -> None:
   """Attach a target-aware :class:`OpSchedule` to every operator in ``fn``."""
   if target is None and options is not None:
     target = getattr(options, "target", None)
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   allow_parallel = bool(getattr(options, "parallel", True)) if options is not None else True
-  facts = IndexFacts.from_function(fn)
+  facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   mutable_uids = _collect_mutable_uids(fn)
   _schedule_block(
     fn.body,

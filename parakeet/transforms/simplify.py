@@ -997,7 +997,11 @@ def _elide_dead_zero_in_block(block: list[ir.Stmt], facts) -> int:
   return elided
 
 
-def elide_dead_zero_allocs(fn: ir.Function) -> int:
+def _has_zero_alloc(block: list[ir.Stmt]) -> bool:
+  return any(isinstance(s, ir.Alloc) and s.zero for s in ir.walk_stmts(block))
+
+
+def elide_dead_zero_allocs(fn: ir.Function, ctx=None) -> int:
   """Set ``Alloc.zero = False`` whenever a freshly zero-allocated buffer is guaranteed to be
   totally overwritten on every element ``[0, count)`` before any read, alias, or atomic update.
 
@@ -1006,9 +1010,13 @@ def elide_dead_zero_allocs(fn: ir.Function) -> int:
   non-accumulating FlashAttention backward tiles)."""
   from .analysis import IndexFacts
 
-  total = _elide_dead_zero_in_block(fn.body, IndexFacts.from_function(fn))
+  total = 0
+  if _has_zero_alloc(fn.body):
+    facts = ctx.index_facts if ctx is not None else IndexFacts.from_function(fn)
+    total += _elide_dead_zero_in_block(fn.body, facts)
   for sf in getattr(fn, "subfunctions", ()) or ():
-    total += _elide_dead_zero_in_block(sf.body, IndexFacts.from_function(sf))
+    if _has_zero_alloc(sf.body):
+      total += _elide_dead_zero_in_block(sf.body, IndexFacts.from_function(sf))
   return total
 
 

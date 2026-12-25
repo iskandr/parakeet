@@ -384,10 +384,16 @@ def _rewrite_summed_loads_block(
         _rewrite_summed_loads_block(blk, keep_buf, group_uids, facts, dry_run=dry_run, matched_counts=matched_counts)
 
 
-def _fuse_summed_contractions(fn: ir.Function) -> None:
+def _fuse_summed_contractions(
+  fn: ir.Function, *, facts: IndexFacts | None = None, binfo: BufferInfo | None = None
+) -> None:
   """Combine ``C_0 = A_0 @ B_0; C_1 = A_1 @ B_1; ...`` when only read as ``C_0[idx] + C_1[idx] + ...``."""
-  facts = IndexFacts.from_function(fn)
-  binfo = BufferInfo.analyze(fn)
+  if sum(1 for s in fn.body if isinstance(s, ir.IndexMap)) < 2:
+    return
+  if facts is None:
+    facts = IndexFacts.from_function(fn)
+  if binfo is None:
+    binfo = BufferInfo.analyze(fn)
   assignments = Counter(s.var.uid for s in ir.walk_stmts(fn.body) if isinstance(s, ir.Assign))
 
   # Collect top-level add-mul contraction candidates that are local, non-escaping, single-write.
@@ -739,9 +745,10 @@ def fuse_shared_factors(fn, options, ctx=None):
       pending.append(_PendingGroup.from_candidate(candidate))
 
   flush_all()
+  body_changed = len(out) != len(fn.body) or any(a is not b for a, b in zip(out, fn.body))
   fn.body = out
   if aggressive_multi:
-    _fuse_summed_contractions(fn)
+    _fuse_summed_contractions(fn, facts=None if body_changed else facts, binfo=None if body_changed else binfo)
   _collapse_in_map_summed_reduces(fn)
   if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
     ctx.notify_block_changed()

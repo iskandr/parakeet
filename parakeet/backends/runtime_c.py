@@ -833,46 +833,52 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, 
   return b;
 }
 
-PARAKEET_OUTLINE int parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id) {
-  if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
-    parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
-    return 0;
+PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
+  if (allow_dev && rt->device) {
+    if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    int64_t nbytes = count * itemsize;
+    size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+    if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
+    else { size = (size + 63) / 64 * 64; }
+    uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+    uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
+    b->data = (void*)(uintptr_t)synth;
+    b->nbytes = (int64_t)size;
+    b->refcount = 1;
+    b->flags = PARAKEET_DEV_ONLY | PARAKEET_STACK_HDR | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
+    return b;
   }
-  int64_t nbytes = count * itemsize;
-  size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
-  if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
-  else { size = (size + 63) / 64 * 64; }
-  uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
-  uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
-  b->data = (void*)(uintptr_t)synth;
-  b->nbytes = (int64_t)size;
-  b->refcount = 1;
-  b->flags = PARAKEET_DEV_ONLY | PARAKEET_STACK_HDR | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
-  return 1;
+  return parakeet_alloc(rt, count, itemsize, zero);
 }
 
-PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id) {
-  if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
-  if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
-    parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
-    return NULL;
+PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
+  if (allow_dev && rt->device) {
+    if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
+    if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    int64_t nbytes = count * itemsize;
+    size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
+    if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
+    else { size = (size + 63) / 64 * 64; }
+    parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
+    if (!b) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
+      return NULL;
+    }
+    uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
+    uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
+    b->data = (void*)(uintptr_t)synth;
+    b->nbytes = (int64_t)size;
+    b->refcount = 1;
+    b->flags = PARAKEET_DEV_ONLY | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
+    return b;
   }
-  int64_t nbytes = count * itemsize;
-  size_t size = (size_t)(nbytes > 0 ? nbytes : 1);
-  if (size >= PARAKEET_PAGE) { size = (size + PARAKEET_PAGE - 1) / PARAKEET_PAGE * PARAKEET_PAGE; }
-  else { size = (size + 63) / 64 * 64; }
-  parakeet_buf* b = (parakeet_buf*)malloc(sizeof(parakeet_buf));
-  if (!b) {
-    parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
-    return NULL;
-  }
-  uint64_t seq = (uint64_t)(++rt->dev_seq) & UINT64_C(0xFFFFFF);
-  uint64_t synth = UINT64_C(0xD000000000000000) | ((uint64_t)(uint32_t)slot_id << 24) | seq;
-  b->data = (void*)(uintptr_t)synth;
-  b->nbytes = (int64_t)size;
-  b->refcount = 1;
-  b->flags = PARAKEET_DEV_ONLY | (zero ? (PARAKEET_ZEROED | PARAKEET_LAZY_ZERO) : PARAKEET_FRESH);
-  return b;
+  return parakeet_alloc(rt, count, itemsize, zero);
 }
 
 PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
@@ -1565,6 +1571,20 @@ PARAKEET_OUTLINE void parakeet_dev_flush(parakeet_call* rt) {
 }
 PARAKEET_OUTLINE void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b) {
   if (b && b->refcount == 1 && !(b->flags & PARAKEET_EXTERNAL) && rt->device) ((parakeet_device_fn)rt->device)(-2, b->data, 0, 0);
+}
+PARAKEET_OUTLINE void parakeet_dev_release(parakeet_call* rt, parakeet_buf** pb) {
+  parakeet_buf* b = *pb;
+  if (b) {
+    if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_forget(rt, b);
+    *pb = NULL;
+    parakeet_drop(b);
+  }
+}
+PARAKEET_OUTLINE void parakeet_release_n(parakeet_buf*** pbs, int n) {
+  for (int i = 0; i < n; ++i) parakeet_release(pbs[i]);
+}
+PARAKEET_OUTLINE void parakeet_dev_release_n(parakeet_call* rt, parakeet_buf*** pbs, int n) {
+  for (int i = 0; i < n; ++i) parakeet_dev_release(rt, pbs[i]);
 }
 PARAKEET_OUTLINE void parakeet_dev_submit(parakeet_call* rt) {
   if (rt->device) ((parakeet_device_fn)rt->device)(-7, NULL, 0, 0);
