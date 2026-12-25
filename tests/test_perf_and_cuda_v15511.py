@@ -460,15 +460,22 @@ def test_gpu_row_scatter_and_column_reduce_sm_scaling():
   w = rng.standard_normal((64,), dtype=np.float32)
   dy = rng.standard_normal((256, 64), dtype=np.float32)
 
-  prev = CudaDevice._instance
+  import os
+  from dataclasses import replace
+  from parakeet.api import _backends, get_backend
+
+  prev_inst = CudaDevice._instance
+  prev_backend = _backends.get("cuda")
+  prev_backend_dev = prev_backend._device if prev_backend is not None else None
+  prev_sim = os.environ.get("PARAKEET_CUDA_SIMULATE")
+  backend = None
+  dev = None
+  old_profile = None
   try:
-    import os
-
     os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
-    CudaDevice._instance = None
-    from dataclasses import replace
-
-    dev = CudaDevice.get()
+    backend = get_backend("cuda")
+    dev = backend.device()
+    old_profile = dev.profile
     dev.profile = replace(dev.profile, num_compute_units=108)
     with par.options(backend="cuda", device_threshold=1):
       spec = vg.specialize(x, ids, w, dy)
@@ -478,6 +485,13 @@ def test_gpu_row_scatter_and_column_reduce_sm_scaling():
     sources = [k.device.source for k in spec.module.kernels if k.device]
     assert any("blockIdx.x / 64" in src for src in sources), "Expected 64 column-reduce partitions on 108-SM GPU"
   finally:
-    os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
-    CudaDevice._instance = prev
+    if dev is not None and old_profile is not None:
+      dev.profile = old_profile
+    if prev_sim is None:
+      os.environ.pop("PARAKEET_CUDA_SIMULATE", None)
+    else:
+      os.environ["PARAKEET_CUDA_SIMULATE"] = prev_sim
+    if backend is not None:
+      backend._device = prev_backend_dev
+    CudaDevice._instance = prev_inst
   assert callable(generate_row_scatter_cuda_kernel)

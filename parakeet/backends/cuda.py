@@ -1351,7 +1351,7 @@ class CudaPlanner(DevicePlanner):
       PRELUDE,
       disjoint_ro=disjoint_ro,
       written_set=written_set,
-      sm_count=self.profile.num_compute_units,
+      sm_count=0 if self.profile is None else self.profile.num_compute_units,
     )
     if rs_plan is not None:
       return _finish(rs_plan)

@@ -261,7 +261,6 @@ def periodic_neighbors(pos, cell, inverse, pbc, cutoff):
   )
   flat_counts = counts_2d.reshape(-1)
   flat_ends = np.cumsum(flat_counts)
-  tile_starts = flat_ends - flat_counts
   ptr = np.concatenate((np.zeros(1, dtype=np.int64), flat_ends[n_blocks - 1 :: n_blocks]))
   end = ptr[-1]
   dest = np.empty(end, dtype=np.int64)
@@ -269,15 +268,17 @@ def periodic_neighbors(pos, cell, inverse, pbc, cutoff):
   source = np.empty(end, dtype=np.int64)
 
   def fill(tile):
-    i = tile // n_blocks
-    b = tile - i * n_blocks
-    j0 = b * block
-    j1 = min(j0 + block, n)
-    st = tile_starts[tile]
-    en = flat_ends[tile]
-    _neighbors_of_range(pos, cell, frac, radii, pbc, cutoff2, i, j0, j1, st, dest, shift, True)
-    for row in range(st, en):
-      source[row] = i
+    cnt = flat_counts[tile]
+    if cnt > 0:
+      i = tile // n_blocks
+      b = tile - i * n_blocks
+      j0 = b * block
+      j1 = min(j0 + block, n)
+      en = flat_ends[tile]
+      st = en - cnt
+      _neighbors_of_range(pos, cell, frac, radii, pbc, cutoff2, i, j0, j1, st, dest, shift, True)
+      for row in range(st, en):
+        source[row] = i
 
   parfor(fill, n * n_blocks)
   return Neighbors(ptr, source, dest, shift)
