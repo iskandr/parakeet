@@ -112,16 +112,14 @@ def _apply_domain_matches(codes, matches, valid, null_mode=""):
     hits = codes == t0
     return hits if valid is None else hits & valid
   if hit_count == 2:
-    ok0 = h0 <= max_c
-    ok1 = h1 <= max_c
-    if ok0 and ok1:
-      hits = (codes == _cast_code(codes, h0)) | (codes == _cast_code(codes, h1))
-    elif ok0:
-      hits = codes == _cast_code(codes, h0)
-    elif ok1:
-      hits = codes == _cast_code(codes, h1)
-    else:
+    # Monotonic domain scan guarantees 0 <= h0 < h1: if h0 exceeds max_c, h1 cannot fit either.
+    if h0 > max_c:
       return np.zeros(codes.shape, dtype=np.bool_)
+    t0 = _cast_code(codes, h0)
+    if h1 <= max_c:
+      hits = (codes == t0) | (codes == _cast_code(codes, h1))
+    else:
+      hits = codes == t0
     return hits if valid is None else hits & valid
   if valid is not None:
     index = np.where(valid, codes, 0)
