@@ -125,33 +125,53 @@ def _strip_empty_release_scope(stmts: list[ir.Stmt]) -> list[ir.Stmt]:
   return [s for s in stmts if not (isinstance(s, ir.ReleaseScope) and not s.scope.owned)]
 
 
-def _desugar_while_breaks(stmts: list[ir.Stmt], cont_var: ir.Var) -> list[ir.Stmt] | None:
-  """Rewrite top-level guarded ``Break`` statements inside a pure-scalar ``While`` into nested ``If``s."""
-  res: list[ir.Stmt] = []
-  for st in reversed(stmts):
-    if isinstance(st, ir.ReleaseScope) and not st.scope.owned:
-      continue
-    if isinstance(st, ir.If):
-      then_core = [x for x in st.then if not (isinstance(x, ir.ReleaseScope) and not x.scope.owned)]
-      else_core = [x for x in st.orelse if not (isinstance(x, ir.ReleaseScope) and not x.scope.owned)]
-      then_has_br = any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(then_core))
-      else_has_br = any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(else_core))
-      if then_core and isinstance(then_core[-1], ir.Break) and not else_core:
-        if any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(then_core[:-1])):
-          return None
-        res = [ir.If(st.cond, [*then_core[:-1], ir.Assign(cont_var, ir.Const(False, Bool))], res)]
-        continue
-      if else_core and isinstance(else_core[-1], ir.Break) and not then_core:
-        if any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts(else_core[:-1])):
-          return None
-        res = [ir.If(st.cond, res, [*else_core[:-1], ir.Assign(cont_var, ir.Const(False, Bool))])]
-        continue
-      if then_has_br or else_has_br:
-        return None
-    elif any(isinstance(x, (ir.Break, ir.Continue)) for x in ir.walk_stmts([st])):
+def _desugar_while_breaks(
+  stmts: list[ir.Stmt], cont_var: ir.Var, *, allow_continue: bool = False
+) -> list[ir.Stmt] | None:
+  """Rewrite guarded ``Break`` (and optionally ``Continue``) statements inside a loop
+  into structured nested ``If``s controlled by ``cont_var``."""
+
+  def _has_own_jump(block: list[ir.Stmt]) -> bool:
+    for x in block:
+      if isinstance(x, (ir.Break, ir.Continue)):
+        return True
+      if isinstance(x, ir.If) and (_has_own_jump(x.then) or _has_own_jump(x.orelse)):
+        return True
+    return False
+
+  def _rewrite(block: list[ir.Stmt], after: list[ir.Stmt], budget: int) -> list[ir.Stmt] | None:
+    if budget <= 0:
       return None
-    res = [st, *res]
-  return res
+    tail = list(after)
+    for st in reversed(block):
+      if isinstance(st, ir.ReleaseScope) and not st.scope.owned:
+        continue
+      if isinstance(st, ir.Break):
+        tail = [ir.Assign(cont_var, ir.Const(False, Bool))]
+        continue
+      if isinstance(st, ir.Continue):
+        if not allow_continue:
+          return None
+        tail = []
+        continue
+      if isinstance(st, ir.If):
+        if not _has_own_jump(st.then) and not _has_own_jump(st.orelse):
+          tail = [st, *tail]
+          continue
+        t_new = _rewrite(st.then, tail, budget - 1)
+        if t_new is None:
+          return None
+        e_new = _rewrite(st.orelse, tail, budget - 1)
+        if e_new is None:
+          return None
+        tail = [ir.If(st.cond, t_new, e_new)]
+        continue
+      if not isinstance(st, (ir.ForRange, ir.While)) and _has_own_jump([st]):
+        return None
+      tail = [st, *tail]
+    return tail
+
+  return _rewrite(stmts, [], 16)
 
 
 def _has_direct_loop_jump(stmts: list[ir.Stmt]) -> bool:
@@ -2307,7 +2327,115 @@ class _DirectFunctionBuilder:
 
   def _emit_for_range(self, s: ir.ForRange, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
     if _has_direct_loop_jump(s.body):
-      raise _DirectBailout("for_with_loop_jump")
+      mod_scalars_j, mod_bufs_j = self._find_modified_state(s.body)
+      has_float_carry = any(v.type.kind == "f" for v in mod_scalars_j) or any(
+        self.buf_states[buid].buf_var.type.elt.kind == "f" for buid in mod_bufs_j
+      )
+      if has_float_carry:
+        raise _DirectBailout("for_with_loop_jump")
+      if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs_j):
+        raise _DirectBailout("aliasing_writable_params_for")
+      cont_var = ir.Var("_fcont", Bool)
+      desugared = _desugar_while_breaks(s.body, cont_var, allow_continue=True)
+      if desugared is None:
+        raise _DirectBailout("for_with_loop_jump")
+      start_l = self._lift_expr(s.start, bound=bound)
+      stop_l = self._lift_expr(s.stop, bound=bound)
+      step_l = self._lift_expr(s.step, bound=bound)
+      # Build condition: cont and ((step > 0 and iv < stop) or (step < 0 and iv > stop))
+      iv_var = s.var
+      if isinstance(s.step, ir.Const) and isinstance(s.step.value, int):
+        cmp_op = "lt" if s.step.value > 0 else "gt"
+        in_bounds = ops.cmp(cmp_op, iv_var, s.stop)
+      else:
+        pos_b = ops.land(ops.cmp("gt", s.step, ir.Const(0, Int64)), ops.cmp("lt", iv_var, s.stop))
+        neg_b = ops.land(ops.cmp("lt", s.step, ir.Const(0, Int64)), ops.cmp("gt", iv_var, s.stop))
+        in_bounds = ops.lor(pos_b, neg_b)
+      step_body = [*desugared, ir.If(cont_var, [ir.Assign(iv_var, ops.iadd(iv_var, s.step))], [])]
+
+      carries_j: list[ssa.LoopCarry] = []
+      scalar_carries_j: list[tuple[int, ssa.LoopCarry]] = []
+      buf_carries_j: list[tuple[int, ssa.LoopCarry]] = []
+      snap_j = self._snapshot()
+      # Carry 0: cont flag
+      ia_c = self._fresh_ssa("_fcont_iter", Bool)
+      res_c = self._fresh_ssa("_fcont_out", Bool)
+      lc_c = ssa.LoopCarry(init=ir.Const(True, Bool), iter_arg=ia_c, next_val=ia_c, result=res_c)
+      carries_j.append(lc_c)
+      scalar_carries_j.append((cont_var.uid, lc_c))
+      self.var_to_ssa[cont_var.uid] = ia_c
+      self.var_by_uid[cont_var.uid] = cont_var
+      # Carry 1: loop induction variable
+      ia_i = self._fresh_ssa(f"{iv_var.name}_iter", iv_var.type)
+      res_i = self._fresh_ssa(f"{iv_var.name}_out", iv_var.type)
+      lc_i = ssa.LoopCarry(init=start_l, iter_arg=ia_i, next_val=ia_i, result=res_i)
+      carries_j.append(lc_i)
+      scalar_carries_j.append((iv_var.uid, lc_i))
+      self.var_to_ssa[iv_var.uid] = ia_i
+      self.var_by_uid[iv_var.uid] = iv_var
+      for v in mod_scalars_j:
+        if v.uid in (cont_var.uid, iv_var.uid):
+          continue
+        init_v = self.var_to_ssa[v.uid]
+        ia = self._fresh_ssa(f"{v.name}_iter", v.type)
+        res = self._fresh_ssa(f"{v.name}_out", v.type)
+        lc = ssa.LoopCarry(init=init_v, iter_arg=ia, next_val=ia, result=res)
+        carries_j.append(lc)
+        scalar_carries_j.append((v.uid, lc))
+        self.var_to_ssa[v.uid] = ia
+      for buid in mod_bufs_j:
+        bst = self.buf_states[buid]
+        init_t = bst.current_val
+        ia = self._fresh_ssa(f"{bst.buf_var.name}_iter", init_t.ty)
+        res = self._fresh_ssa(f"{bst.buf_var.name}_out", init_t.ty)
+        lc = ssa.LoopCarry(init=init_t, iter_arg=ia, next_val=ia, result=res)
+        carries_j.append(lc)
+        buf_carries_j.append((buid, lc))
+        self._mut_buf(buid).current_val = ia
+
+      body_ssa_j: list[ssa.Stmt] = []
+      eq_mark_j = len(self._dim_eq_pairs)
+      loop_pos_j = self._stmt_pos.get(id(s), self._cur_stmt_pos)
+      end_origins_j: dict[int, frozenset[int]] = {}
+      try:
+        l_cond_j = self._lift_expr(ops.land(cont_var, in_bounds), bound=bound)
+        self._emit_block(step_body, body_ssa_j, bound=bound)
+        body_checks_j = self._dim_eq_pairs[eq_mark_j:]
+        for uid, lc in scalar_carries_j:
+          lc.next_val = self.var_to_ssa[uid]
+        for buid, lc in buf_carries_j:
+          end_origins_j[buid] = self.buf_states[buid].origins
+          if buid in self._mutated_buf_uids:
+            self._check_aliased_mutation(buid, end_origins_j[buid], pos=loop_pos_j)
+          nxt = self.buf_states[buid].current_val
+          if not isinstance(nxt.ty, TensorType) or not isinstance(lc.iter_arg.ty, TensorType):
+            raise _DirectBailout("for_carry_shape_changed")
+          if not self._carry_shapes_equiv(nxt.ty, lc.iter_arg.ty, scalar_carries_j, body_checks_j, body_ssa_j):
+            raise _DirectBailout("for_carry_shape_changed")
+          lc.next_val = nxt
+      except _DirectBailout:
+        self._restore(snap_j)
+        raise
+
+      self._restore(snap_j)
+      for uid, lc in scalar_carries_j:
+        if uid != cont_var.uid:
+          self.var_to_ssa[uid] = lc.result
+      for buid, lc in buf_carries_j:
+        bst = self._mut_buf(buid)
+        bst.current_val = lc.result
+        bst.origins = end_origins_j[buid]
+      _ = stop_l, step_l
+      out.append(
+        ssa.While(
+          cond_body=[],
+          cond=l_cond_j,
+          body=body_ssa_j,
+          carries=tuple(carries_j),
+          scope=None,
+        )
+      )
+      return
     start = self._lift_expr(s.start, bound=bound)
     stop = self._lift_expr(s.stop, bound=bound)
     step = self._lift_expr(s.step, bound=bound)

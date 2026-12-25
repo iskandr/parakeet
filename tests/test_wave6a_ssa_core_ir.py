@@ -1148,7 +1148,7 @@ def test_lift_stats_and_strict_allow_legacy_false():
   w_stats = getattr(ssa_w, "_ssa_lift_stats", None)
   assert isinstance(w_stats, dict) and w_stats["legacy_stmts"] == {}
 
-  # Strict allow_legacy=False rejects any function containing a LegacyStmt (e.g. mid-loop break)
+  # Mid-loop while break now lifts cleanly to pure Value-SSA with zero LegacyStmt (#680)
   def has_mid_break(a):
     total = 0.0
     i = 0
@@ -1160,11 +1160,20 @@ def test_lift_stats_and_strict_allow_legacy_false():
     return total
 
   ssa_b = _capture_direct_ssa(has_mid_break, x)
-  verify_ssa(ssa_b, "permissive", allow_legacy=True)
+  verify_ssa(ssa_b, "strict mid-break while", allow_legacy=False)
   b_stats = getattr(ssa_b, "_ssa_lift_stats", None)
-  assert isinstance(b_stats, dict) and sum(b_stats["legacy_stmts"].values()) >= 1
+  assert isinstance(b_stats, dict) and b_stats["legacy_stmts"] == {}
+
+  # Strict allow_legacy=False still rejects any function containing an ssa.LegacyStmt
+  legacy_fn = ssa.Function(
+    name="has_legacy",
+    params=(),
+    body=[ssa.LegacyStmt(ir.Comment("synthetic legacy"))],
+    results=(),
+  )
+  verify_ssa(legacy_fn, "permissive", allow_legacy=True)
   with pytest.raises(InternalError, match="allow_legacy=False"):
-    verify_ssa(ssa_b, "strict", allow_legacy=False)
+    verify_ssa(legacy_fn, "strict", allow_legacy=False)
 
 
 def test_stage1_nested_sync_rtcall_and_partial_alloc_regressions():

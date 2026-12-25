@@ -214,6 +214,7 @@ typedef struct {
 
 typedef struct {
   void* cu_fn;
+  void* cpu_fallback_fn;
   int32_t cpu_only;
   int32_t is_map;
   int32_t is_tiled;
@@ -3119,7 +3120,8 @@ static int32_t parakeet_cu_fallback_with_flush(
 static void parakeet_select_tiled_variant(
     const parakeet_cu_kdesc* kd, int32_t sm_count, int64_t batch, int64_t M, int64_t N, int64_t K,
     int64_t out_nbytes, int64_t out_flags, int has_lockfree_reduce,
-    void** out_fn, int32_t* out_block, int32_t* out_smem, int64_t* out_grid, int64_t* out_sk, int* out_lockfree) {
+    void** out_fn, int32_t* out_block, int32_t* out_smem, int64_t* out_grid, int64_t* out_sk,
+    int* out_lockfree, int* out_var_idx) {
   int nv = kd->n_variants > 0 ? kd->n_variants : 1;
   double best_score = -1.0;
   void* best_fn = kd->cu_fn;
@@ -3128,6 +3130,7 @@ static void parakeet_select_tiled_variant(
   int64_t best_grid = 1;
   int64_t best_sk = 1;
   int best_lf = 0;
+  int best_v = -1;
   int64_t exact_bytes = batch * M * N * 4;
   int sk_buf_ok = (kd->split_k_enabled && (kd->split_k_out_buf >= 0 || kd->split_k_out_buf == -2) &&
                    ((out_flags & 6) || out_nbytes == exact_bytes));
@@ -3136,7 +3139,6 @@ static void parakeet_select_tiled_variant(
 
   for (int v = 0; v < nv; ++v) {
     void* vfn = (kd->n_variants > 0) ? kd->var_fn[v] : kd->cu_fn;
-    if (!vfn) continue;
     int32_t bm = (kd->n_variants > 0) ? kd->var_bm[v] : kd->bm;
     int32_t bn = (kd->n_variants > 0) ? kd->var_bn[v] : kd->bn;
     int32_t bk = (kd->n_variants > 0) ? kd->var_bk[v] : 16;
@@ -3189,6 +3191,7 @@ static void parakeet_select_tiled_variant(
       best_grid = eff;
       best_sk = sk;
       best_lf = lf;
+      best_v = (kd->n_variants > 0) ? v : -1;
     }
   }
   *out_fn = best_fn;
@@ -3197,6 +3200,7 @@ static void parakeet_select_tiled_variant(
   *out_grid = best_grid;
   *out_sk = best_sk;
   *out_lockfree = best_lf;
+  if (out_var_idx) *out_var_idx = best_v;
 }
 
 PARAKEET_EXPORT int64_t parakeet_cu_lt_calls(void) { return t_rt.lt_calls; }
@@ -3751,8 +3755,15 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     return fb ? fb(kernel, ctx, total, nchunks) : 1;
   }
 
-  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host, -7 submit pending graph, -8 GPU radix argsort */
+  /* Control messages: -1 flush, -2 forget, -3 sync read, -4 sync write, -5 rekey dev-only to host, -7 submit pending graph, -8 GPU radix argsort, -9 lazy CPU fallback */
   if (kernel < 0) {
+    if (kernel == -9) {
+      int32_t sk = (int32_t)total;
+      if (sk >= 0 && sk < rt->n_kernels && rt->descs && rt->descs[sk].cpu_fallback_fn) {
+        return ((int32_t (*)(void*, int64_t))rt->descs[sk].cpu_fallback_fn)(ctx, nchunks);
+      }
+      return rt->py_fallback ? rt->py_fallback(kernel, ctx, total, nchunks) : 1;
+    }
     if (kernel == -8) {
       if (g_argsort.ready == 0 && rt->py_fallback) {
         rt->py_fallback(-8, NULL, 0, 0);
@@ -3887,7 +3898,9 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
   if (kernel < rt->n_kernels && rt->descs && rt->descs[kernel].cpu_only) {
     return 1;
   }
-  if (kernel >= rt->n_kernels || !rt->descs || !rt->descs[kernel].cu_fn || rt->py_cache_nonempty) {
+  if (kernel >= rt->n_kernels || !rt->descs ||
+      (!rt->descs[kernel].cu_fn && !rt->descs[kernel].dense_gemm && rt->descs[kernel].n_variants <= 0) ||
+      rt->py_cache_nonempty) {
     return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, rt->py_cache_nonempty ? 1 : 2, 0);
   }
 
@@ -4142,11 +4155,24 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
 
     int64_t sk = 1;
     int lf = 0;
+    int best_v = -1;
     parakeet_select_tiled_variant(
         kd, rt->sm_count, batch, M, N, K, ob_nbytes, ob_flags,
         (rt->splitk_reduce_fn != NULL && rt->pool != NULL) ? 1 : 0,
-        &launch_fn, &block, &smem_bytes, &grid, &sk, &lf);
+        &launch_fn, &block, &smem_bytes, &grid, &sk, &lf, &best_v);
     if (grid <= 0) return 0;
+    if (!launch_fn) {
+      if (rt->gmode == 1) parakeet_cu_abort_graph(rt);
+      if (rt->py_fallback && rt->py_fallback(-10, (void*)(uintptr_t)kernel, (int64_t)best_v, 0) == 0) {
+        const parakeet_cu_kdesc* kd_ref = &rt->descs[kernel];
+        launch_fn = (kd_ref->n_variants > 0 && best_v >= 0 && best_v < kd_ref->n_variants)
+                        ? kd_ref->var_fn[best_v]
+                        : kd_ref->cu_fn;
+      }
+      if (!launch_fn) {
+        return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 2, 0);
+      }
+    }
 
     if (sk > 1 && ob >= 0 && ob < n_bufs) {
       int64_t ws_need = sk * batch * M * N * 4;
@@ -4495,6 +4521,7 @@ class ParakeetMultiGemmSub(ctypes.Structure):
 class ParakeetCuKDesc(ctypes.Structure):
   _fields_ = [
     ("cu_fn", ctypes.c_void_p),
+    ("cpu_fallback_fn", ctypes.c_void_p),
     ("cpu_only", ctypes.c_int32),
     ("is_map", ctypes.c_int32),
     ("is_tiled", ctypes.c_int32),

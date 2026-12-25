@@ -1118,7 +1118,12 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
-PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+#ifdef PARAKEET_POOL_GEMM
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
                                            parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                            parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                            int64_t m, int64_t n, int64_t k);
@@ -1229,6 +1234,12 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
 
 /* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
    Used when BLAS is disabled (blas=False) or unavailable inside tiled CPU kernels. */
+#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
+__attribute__((visibility("hidden"))) int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                     parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                     parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                     int64_t m, int64_t n, int64_t k);
+#else
 #define PARAKEET_DEF_MICRO_GEMM(T, SFX) \
 static void parakeet_micro_gemm_##SFX( \
     T* c, int64_t ldc, int64_t beta_one, \
@@ -1359,7 +1370,12 @@ static void parakeet_micro_gemm_##SFX( \
 PARAKEET_DEF_MICRO_GEMM(float, f32)
 PARAKEET_DEF_MICRO_GEMM(double, f64)
 
-PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+#ifdef PARAKEET_POOL_GEMM
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
                                            parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                            parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                            int64_t m, int64_t n, int64_t k) {
@@ -1397,7 +1413,12 @@ PARAKEET_OUTLINE int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl,
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before parakeet_parallel_for. */
-PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+#ifdef PARAKEET_POOL_GEMM
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k) {
@@ -1439,9 +1460,19 @@ PARAKEET_OUTLINE int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parak
   }
   return 1;
 }
+#endif
 
 /* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
-PARAKEET_OUTLINE int64_t parakeet_mat_all_finite(parakeet_call* rt, int64_t dbl, parakeet_buf* b, int64_t off, int64_t ld,
+#if defined(PARAKEET_WORKER_UNIT)
+__attribute__((visibility("hidden"))) int64_t parakeet_mat_all_finite(parakeet_call* rt, int64_t dbl, parakeet_buf* b, int64_t off, int64_t ld,
+                                           int64_t trans, int64_t m, int64_t n);
+#else
+#if defined(PARAKEET_ENTRY_UNIT)
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_mat_all_finite(parakeet_call* rt, int64_t dbl, parakeet_buf* b, int64_t off, int64_t ld,
                                            int64_t trans, int64_t m, int64_t n) {
   (void)rt;
   int64_t rows = trans ? n : m, cols = trans ? m : n;
@@ -1492,6 +1523,7 @@ PARAKEET_OUTLINE int64_t parakeet_mat_all_finite(parakeet_call* rt, int64_t dbl,
     return bad == 0 ? 1 : 0;
   }
 }
+#endif
 
 PARAKEET_INLINE int64_t parakeet_num_threads(parakeet_call* rt) { return rt->nthreads > 1 && rt->parfor ? rt->nthreads : 1; }
 
@@ -1558,6 +1590,10 @@ typedef struct parakeet_argsort_dev_req {
   int64_t out_off;
 } parakeet_argsort_dev_req;
 
+#if defined(PARAKEET_WORKER_UNIT)
+__attribute__((visibility("hidden"))) int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_buf* data_b, int64_t data_off,
+                              int64_t data_stride, parakeet_buf* out_b, int64_t out_off);
+#else
 /* dtype tag: 0=bool, 1=i8, 2=u8, 3=i16, 4=u16, 5=i32, 6=u32, 7=i64, 8=u64, 9=f32, 10=f64, 11=f16, 12=bf16 */
 PARAKEET_INLINE uint64_t parakeet_radix_key(const void* base, int64_t idx, int64_t dtype) {
   switch (dtype) {
@@ -1732,7 +1768,12 @@ static void parakeet_radix_scatter_fn(void* raw, int64_t c) {
   }
 }
 
-PARAKEET_OUTLINE int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_buf* data_b, int64_t data_off,
+#if defined(PARAKEET_ENTRY_UNIT)
+__attribute__((visibility("hidden")))
+#else
+PARAKEET_OUTLINE
+#endif
+int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_buf* data_b, int64_t data_off,
                               int64_t data_stride, parakeet_buf* out_b, int64_t out_off) {
   if (n <= 0) return 1;
   if (rt->device) {
@@ -1886,6 +1927,7 @@ PARAKEET_OUTLINE int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int6
   if (tmp_idx) parakeet_cpu_pool_free(tmp_idx, k_bytes);
   return 1;
 }
+#endif
 
 PARAKEET_OUTLINE void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;

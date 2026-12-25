@@ -127,7 +127,7 @@ def test_failed_dense_support_build_uses_standalone_fallback(tmp_path, monkeypat
   attempted = []
 
   def fail_support(cmd, timeout):
-    if "-c" in cmd and any(str(arg).endswith("/workers.c") for arg in cmd):
+    if "-c" in cmd and any(str(arg).endswith(("/pool.c", "/workers.c")) for arg in cmd):
       attempted.append(True)
       raise OSError("support object unavailable")
     return run(cmd, timeout)
@@ -482,13 +482,13 @@ def test_parallel_cpu_build_reuses_pool_and_cached_library(tmp_path, monkeypatch
     body.append(ir.ParLoop(ops.ONE, ops.ONE, chunk, start, stop, work, inner))
   fn = ir.Function("workers", [], body, [ir.Load(buf, ops.ZERO)], scope)
   builds = []
-  compile_units = toolchain._compile_units
+  compile_split = toolchain._compile_split_workers
 
-  def track(*args):
-    builds.append(compile_units(*args))
+  def track(*args, **kwargs):
+    builds.append(compile_split(*args, **kwargs))
     return builds[-1]
 
-  monkeypatch.setattr(toolchain, "_compile_units", track)
+  monkeypatch.setattr(toolchain, "_compile_split_workers", track)
   with par.options(num_threads=2, opt_level=3):
     mod = c_backend.CModule(fn)
     assert c_backend.CModule(fn).path == mod.path

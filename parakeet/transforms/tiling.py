@@ -701,38 +701,44 @@ def interchanged(
     dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True, work=ncols)
 
     # Merge the ``nchunks_k`` partition strips (applying ``f.init`` once if seeded)
-    # and execute the original epilogue.
-    j_m = Var("jm", I)
-    merge_body: list = []
-    merge_lp = dst_lp.sub(merge_body)
-    acc_vars: list[Var] = []
-    for f, pbuf in zip(folds, part_bufs):
-      av = Var("macc", f.a.type)
-      if seeded:
-        merge_lp.emit(Assign(av, cast(f.init, f.a.type)))
-      else:
-        merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
-      acc_vars.append(av)
-    p_idx = Var("pi", I)
-    p_body: list = []
-    p_lp = merge_lp.sub(p_body)
-    p_off = p_lp.tmp(iadd(imul(p_idx, padded), j_m), "poff")
-    for f, pbuf, av in zip(folds, part_bufs, acc_vars):
-      pv = cast(Load(pbuf, p_off), f.a.type)
-      p_lp.emit(Assign(av, _combine_fold(p_lp, f, av, pv)))
-    merge_lp.emit(ForRange(p_idx, ZERO if seeded else ONE, nchunks_k, ONE, p_body, Scope("loop")))
+    # and execute the original epilogue. Emitting the merge as a single-chunk
+    # ParLoop keeps it at full -O3 -march=native (and deduplicated across
+    # layers/shapes via canonical worker caching) while leaving the host entry
+    # function loop-free for fast -O0/-O1 orchestration compilation.
+    def run_merge(inner: Loops, _chunk: Var, j_start: Var, j_stop: Var) -> None:
+      j_m = Var("jm", I)
+      merge_body: list = []
+      merge_lp = inner.sub(merge_body)
+      acc_vars: list[Var] = []
+      for f, pbuf in zip(folds, part_bufs):
+        av = Var("macc", f.a.type)
+        if seeded:
+          merge_lp.emit(Assign(av, cast(f.init, f.a.type)))
+        else:
+          merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
+        acc_vars.append(av)
+      p_idx = Var("pi", I)
+      p_body: list = []
+      p_lp = merge_lp.sub(p_body)
+      p_off = p_lp.tmp(iadd(imul(p_idx, padded), j_m), "poff")
+      for f, pbuf, av in zip(folds, part_bufs, acc_vars):
+        pv = cast(Load(pbuf, p_off), f.a.type)
+        p_lp.emit(Assign(av, _combine_fold(p_lp, f, av, pv)))
+      merge_lp.emit(ForRange(p_idx, ZERO if seeded else ONE, nchunks_k, ONE, p_body, Scope("loop")))
 
-    ep_cloner = Cloner({s.index[-1].uid: j_m})
-    if before_defs.keys() & after_uses:
-      for v in before_defs.values():
+      ep_cloner = Cloner({s.index[-1].uid: j_m})
+      if before_defs.keys() & after_uses:
+        for v in before_defs.values():
+          ep_cloner.var(v)
+        merge_body.extend(ep_cloner.stmt(st) for st in m.before)
+      for v in defined(m.after).values():
         ep_cloner.var(v)
-      merge_body.extend(ep_cloner.stmt(st) for st in m.before)
-    for v in defined(m.after).values():
-      ep_cloner.var(v)
-    for f, av in zip(folds, acc_vars):
-      merge_body.append(Assign(ep_cloner.var(f.result), cast(av, f.result.type)))
-    merge_body.extend(ep_cloner.stmt(st) for st in m.after)
-    dst_lp.emit(ForRange(j_m, ZERO, ncols, ONE, merge_body, Scope("loop")))
+      for f, av in zip(folds, acc_vars):
+        merge_body.append(Assign(ep_cloner.var(f.result), cast(av, f.result.type)))
+      merge_body.extend(ep_cloner.stmt(st) for st in m.after)
+      inner.emit(ForRange(j_m, j_start, j_stop, ONE, merge_body, Scope("loop")))
+
+    dst_lp.parallel(ncols, run_merge, kind="map", nchunks=ONE, loc=s.loc, work=nchunks_k)
     for pbuf in part_bufs:
       dst_lp.emit(ir.Release(pbuf))
 

@@ -74,13 +74,13 @@ def test_mixed_entries_keep_batches_and_cache_bindings(mode):
     (6, True),
   ]
   assert variant["compiled"] == (3, False)
-  assert (bounded, True) in calls and (helper, False) in calls
-  assert len(calls) == 4
+  assert (helper, False) in calls
+  assert any(fast and "PARAKEET_LAUNCH_BOUNDS(256, 2) void parakeet_k" in src for src, fast in calls)
+  assert len(calls) == 3
   assert sorted((fast, src.count("void parakeet_k")) for src, fast in calls) == [
     (False, 1),
     (False, 3),
-    (True, 1),
-    (True, 2),
+    (True, 3),
   ]
   assert driver.nvrtc_compiled_count == 7
 
@@ -90,7 +90,7 @@ def test_mixed_entries_keep_batches_and_cache_bindings(mode):
   driver.compile_module(cached)
   assert [p.compiled for p in cached] == [p.compiled for p in plans]
   assert cached_variant["compiled"] is variant["compiled"]
-  assert len(calls) == 4
+  assert len(calls) == 3
 
 
 @pytest.mark.parametrize("ptx_loaded", [False, True])
@@ -102,7 +102,8 @@ def test_mixed_modules_partition_after_ptx_selection(monkeypatch, ptx_loaded):
   monkeypatch.setattr(cuda, "emit_ptx_entry_body", lambda p, **kw: "ptx" if p is first else None)
   driver._load_ptx_entries = lambda bodies, names: ["loaded"] if ptx_loaded else None
   driver.compile_module(plans)
-  assert len(calls) == 2
+  assert len(calls) == 1
+  assert "PARAKEET_LAUNCH_BOUNDS(256, 2) void parakeet_k" in calls[0][0]
   assert first.compiled == ("loaded" if ptx_loaded else (1, False))
   assert duplicate.compiled is first.compiled
   assert [p.compiled for p in plans[1:4]] == [(2, False), (3, False), (4, False)]
@@ -120,8 +121,8 @@ def test_mixed_modules_partition_after_ptx_selection(monkeypatch, ptx_loaded):
 
 def test_only_standalone_entries_bind_variants_and_duplicates():
   driver, calls = _driver()
-  variant = {"source": _source(2, bounds=True)}
-  parent = _plan(_source(1, bounds=True), tiled={"variants": [variant]})
+  variant = {"source": _source(2, bounds=True, prefix="#define LOCAL_VAR 2\n")}
+  parent = _plan(_source(1, bounds=True, prefix="#define LOCAL_PARENT 1\n"), tiled={"variants": [variant]})
   duplicate = _plan(parent.source)
   driver.compile_module([parent, duplicate])
   assert len(calls) == 2

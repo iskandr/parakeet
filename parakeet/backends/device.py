@@ -966,6 +966,13 @@ class DeviceBase:
           self.rekey_host(ctx_addr or 0, total, nchunks)
         elif kernel == -8:
           return 1
+        elif kernel == -9:
+          if not stack:
+            return 1
+          fn = stack[-1].spec.module.get_lazy_fallback(int(total))
+          if fn is None:
+            return 1
+          return int(fn(ctx_addr or 0, int(nchunks)))
       except BaseException as e:  # noqa: BLE001 - must not propagate through C frames
         self._state.cache.clear()
         if stack:

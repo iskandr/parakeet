@@ -238,26 +238,33 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
   return None
 
 
-def _module_support(tc: Toolchain, prelude: str) -> tuple[Path | None, tuple[str, ...]]:
-  """Compile allocator code once, linking private storage into each module."""
+def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> tuple[Path | None, tuple[str, ...]]:
+  """Compile allocator (and optional dense GEMM dispatcher) once, linking private
+  storage into each module alongside a matching precompiled header."""
   if os.name == "nt" or tc.kind not in ("gcc", "clang") or prelude != runtime_c.PRELUDE:
     return _get_prelude_pch(tc, prelude), ()
 
-  # The split CPU build already defines a hidden ABI for the allocator. Use
-  # that ABI for single-unit builds too, retaining the per-module destructor.
-  definitions = "#define PARAKEET_ENTRY_UNIT\n" + prelude
-  declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
+  # The split CPU build already defines a hidden ABI for the allocator, parallel
+  # radix argsort, finite-check, and (when PARAKEET_POOL_GEMM is set) dense/micro
+  # GEMM dispatchers. Always compile the support object at full host optimization
+  # (get_toolchain()) so hot runtime helpers run at -O3 -march=native even when
+  # entry orchestration or CUDA host wrappers compile at -O0/-O1.
+  support_tc = get_toolchain() if config.opt_level > 0 else tc
+  prefix = "#define PARAKEET_POOL_GEMM\n" if uses_gemm else ""
+  definitions = prefix + "#define PARAKEET_ENTRY_UNIT\n" + prelude
+  declarations = prefix + "#define PARAKEET_WORKER_UNIT\n" + prelude
   digest = hashlib.sha256(
-    "\0".join([definitions, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
+    "\0".join([definitions, support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]).encode()
   ).hexdigest()[:24]
-  obj = cache_dir() / f"parakeet_pool_{digest}.o"
+  stem = "parakeet_gemm" if uses_gemm else "parakeet_pool"
+  obj = cache_dir() / f"{stem}_{digest}.o"
 
   def build_pool() -> bool:
-    with tempfile.TemporaryDirectory(prefix="parakeet_pool_", dir=obj.parent) as d:
+    with tempfile.TemporaryDirectory(prefix=f"{stem}_", dir=obj.parent) as d:
       src = Path(d) / "pool.c"
       tmp = Path(d) / obj.name
       src.write_text(definitions)
-      proc = _run([*tc.cc, *tc.flags, "-c", str(src), "-o", str(tmp)], 60)
+      proc = _run([*support_tc.cc, *support_tc.flags, "-c", str(src), "-o", str(tmp)], 60)
       if proc.returncode != 0 or not tmp.is_file():
         return False
       _publish_file(tmp, obj)
@@ -332,6 +339,105 @@ def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path, support: Pa
     return False
 
 
+def _compile_split_workers(
+  tc: Toolchain,
+  entry_src: str,
+  worker_specs: list[tuple[str, str]],
+  out: Path,
+  *,
+  entry_opt_level: int | None,
+  prelude: str,
+  uses_gemm: bool,
+) -> bool:
+  """Compile ``entry_src`` (at ``entry_opt_level`` when cold) and all cache-missed
+  alpha-canonical CPU workers (at full ``tc`` optimization) in parallel using shared
+  precompiled headers, caching every worker ``.o`` by content hash on disk."""
+  from concurrent.futures import ThreadPoolExecutor
+
+  worker_pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm)
+  if worker_pch is None or not support:
+    return False
+  entry_tc = (
+    tc if entry_opt_level is None else _toolchain(config.cc, entry_opt_level, config.fast_math, tuple(config.cflags))
+  )
+  prefix = "#define PARAKEET_POOL_GEMM\n" if uses_gemm else ""
+  declarations = prefix + "#define PARAKEET_WORKER_UNIT\n" + prelude
+  entry_pch = worker_pch if entry_tc == tc else _get_prelude_pch(entry_tc, declarations)
+  if entry_pch is None:
+    return False
+
+  cdir = cache_dir()
+  w_tc_key = hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags, "1" if uses_gemm else "0"]).encode()).hexdigest()[
+    :12
+  ]
+  worker_pre = _pch_flags(tc, worker_pch)
+  entry_pre = _pch_flags(entry_tc, entry_pch)
+
+  unique_workers: list[tuple[str, str, Path]] = []
+  seen_syms: set[str] = set()
+  for sym, wsrc in worker_specs:
+    if sym in seen_syms:
+      continue
+    seen_syms.add(sym)
+    unique_workers.append((sym, wsrc, cdir / f"{sym}_{w_tc_key}.o"))
+
+  def compile_entry() -> Path | None:
+    src = out.parent / "entry.c"
+    obj = out.parent / "entry.o"
+    src.write_text(entry_src)
+    proc = _run([*entry_tc.cc, *entry_tc.flags, *entry_pre, "-c", str(src), "-o", str(obj)], 600)
+    return obj if proc.returncode == 0 and obj.is_file() else None
+
+  def compile_worker(item: tuple[str, str, Path]) -> Path | None:
+    sym, wsrc, dst = item
+    try:
+      if dst.is_file() and dst.stat().st_size > 0:
+        return dst
+    except OSError:
+      pass
+    src = out.parent / f"{sym}.c"
+    tmp = out.parent / f"{sym}.o"
+    src.write_text(wsrc)
+    proc = _run([*tc.cc, *tc.flags, *worker_pre, "-c", str(src), "-o", str(tmp)], 600)
+    if proc.returncode != 0 or not tmp.is_file():
+      return None
+    _publish_file(tmp, dst)
+    return dst if dst.is_file() else tmp
+
+  try:
+    resolved: dict[str, Path] = {}
+    misses: list[tuple[str, str, Path]] = []
+    for w in unique_workers:
+      if w[2].is_file() and w[2].stat().st_size > 0:
+        resolved[w[0]] = w[2]
+      else:
+        misses.append(w)
+    max_w = max(2, min(8, os.cpu_count() or 2))
+    n_jobs = 1 + len(misses)
+    if n_jobs == 1:
+      entry_obj = compile_entry()
+      ok_workers = True
+    else:
+      with ThreadPoolExecutor(max_workers=min(n_jobs, max_w)) as pool:
+        entry_fut = pool.submit(compile_entry)
+        miss_futs = [(w[0], pool.submit(compile_worker, w)) for w in misses]
+        entry_obj = entry_fut.result()
+        ok_workers = True
+        for sym, f in miss_futs:
+          res = f.result()
+          if res is None:
+            ok_workers = False
+          else:
+            resolved[sym] = res
+    if entry_obj is None or not ok_workers:
+      return False
+    link_inputs = [str(resolved[w[0]]) for w in unique_workers] + list(support)
+    cmd = _link_cmd(tc, entry_obj, out, tuple(link_inputs))
+    return _run(cmd, 600).returncode == 0 and out.exists()
+  except (OSError, RuntimeError, subprocess.TimeoutExpired):
+    return False
+
+
 def compile_shared(
   source: str,
   extra_flags: tuple[str, ...] = (),
@@ -340,6 +446,9 @@ def compile_shared(
   prelude: str | None = None,
   units: tuple[str, str] | None = None,
   uses_gemm: bool = False,
+  entry_unit: str | None = None,
+  worker_specs: list[tuple[str, str]] | None = None,
+  entry_opt_level: int | None = None,
 ) -> Path:
   """Compile ``source`` into a shared library; returns the (cached) path."""
   tc = (
@@ -348,17 +457,21 @@ def compile_shared(
   support_obj = None
   if tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags:
     units = None
-  elif uses_gemm and units is None and prelude == runtime_c.PRELUDE and prelude in source:
-    # Compile the generic dense dispatcher and allocator alongside the first
-    # caller. Subsequent specializations link the same object, with private
-    # storage and thread controls supplied by the calling module.
-    prefix = "#define PARAKEET_POOL_GEMM\n"
-    definitions = prefix + "#define PARAKEET_ENTRY_UNIT\n" + prelude
-    units = (prefix + "#define PARAKEET_WORKER_UNIT\n" + source, definitions)
-    key = hashlib.sha256("\0".join([definitions, tc.version, *tc.cc, *tc.flags]).encode()).hexdigest()[:24]
-    support_obj = cache_dir() / f"parakeet_gemm_{key}.o"
+    entry_unit = None
+    worker_specs = None
   digest = hashlib.sha256(
-    "\0".join([source, *(units or ()), tc.version, " ".join(tc.cc), " ".join(tc.flags), " ".join(extra_flags)]).encode()
+    "\0".join(
+      [
+        source,
+        *(units or ()),
+        str(entry_opt_level),
+        "1" if (entry_unit is not None and worker_specs) else "0",
+        tc.version,
+        " ".join(tc.cc),
+        " ".join(tc.flags),
+        " ".join(extra_flags),
+      ]
+    ).encode()
   ).hexdigest()[:24]
   cdir = cache_dir()
   out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"
@@ -367,6 +480,20 @@ def compile_shared(
   with _lock:
     if out.exists() and out.stat().st_size > 0:
       return out
+    if entry_unit is not None and worker_specs and prelude == runtime_c.PRELUDE:
+      with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
+        tmp_out = Path(d) / out.name
+        if _compile_split_workers(
+          tc,
+          entry_unit,
+          worker_specs,
+          tmp_out,
+          entry_opt_level=entry_opt_level,
+          prelude=prelude,
+          uses_gemm=uses_gemm,
+        ):
+          _publish_file(tmp_out, out)
+          return out
     if units is not None:
       with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
         tmp_out = Path(d) / out.name
@@ -377,7 +504,7 @@ def compile_shared(
     pch: Path | None = None
     support = ()
     if prelude is not None and not extra_flags and prelude in source:
-      pch, support = _module_support(tc, prelude)
+      pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm)
     with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
       src = Path(d) / f"parakeet_{tag}_{digest}.c"
       tmp_out = Path(d) / out.name
