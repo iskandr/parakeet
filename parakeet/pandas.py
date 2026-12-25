@@ -2933,7 +2933,11 @@ class DataFrame:
     self.index = index
     if isinstance(table, dict):
       norm = {
-        k: (v.values if isinstance(v, Series) else (v if isinstance(v, (MaskedArray, RaggedArray)) else np.asarray(v)))
+        k: (
+          v.values
+          if isinstance(v, Series)
+          else (v if isinstance(v, (MaskedArray, RaggedArray, EncodedArray)) else np.asarray(v))
+        )
         for k, v in table.items()
       }
       self.table = Table(norm)
@@ -2946,7 +2950,11 @@ class DataFrame:
   @classmethod
   def from_dict(cls, columns: dict[str, Any]) -> DataFrame:
     norm = {
-      k: (v.values if isinstance(v, Series) else (v if isinstance(v, (MaskedArray, RaggedArray)) else np.asarray(v)))
+      k: (
+        v.values
+        if isinstance(v, Series)
+        else (v if isinstance(v, (MaskedArray, RaggedArray, EncodedArray)) else np.asarray(v))
+      )
       for k, v in columns.items()
     }
     return cls(Table(norm))

@@ -40,6 +40,7 @@ from .core import (
 UF = prims.UFUNCS
 # NumPy 2.x has shipped both Python int and np.intp for the no-axis fast path.
 _COUNT_RETURNS_PYTHON_INT = type(np.count_nonzero(np.empty(0))) is int
+_NO_VALUE = getattr(np, "_NoValue", object())
 
 
 def _arr(el, v, what: str = "argument") -> ArrayVal:
@@ -1480,12 +1481,63 @@ def where(el, condition, x=None, y=None):
 @method("nonzero")
 def nonzero(el, a):
   a = _arr(el, a)
-  if a.rank != 1:
+  if a.rank == 0:
     raise el.error(
-            UnsupportedError, "nonzero() / one-argument where() is only supported for 1-d arrays",
-            hint="use boolean-mask indexing (x[mask]) or np.where(cond, a, b)",
-        )  # fmt: skip
-  return (el.nonzero1d(el.cast_array(a, Bool)),)
+      StaticValueError,
+      "Calling nonzero on 0d arrays is not allowed. Use np.atleast_1d(scalar).nonzero() instead.",
+    )
+  if a.rank == 1:
+    return (el.nonzero1d(el.cast_array(a, Bool)),)
+  flat_idx = el.nonzero1d(el.cast_array(el.flat_view(a), Bool))
+  strides: list[Expr] = [ONE] * a.rank
+  for d in range(a.rank - 2, -1, -1):
+    strides[d] = el.tmp(imul(strides[d + 1], a.shape[d + 1]), "st")
+  out = []
+  for d in range(a.rank):
+    sd = ops.imax(strides[d], ONE)
+    dim_d = ops.imax(a.shape[d], ONE)
+
+    def _coord(idx, _d=d, _sd=sd, _dim=dim_d, _rank=a.rank):
+      f = el.elem(flat_idx, idx)
+      q = f if _d == _rank - 1 else ops.idiv(f, _sd)
+      return q if _d == 0 else ops.imod(q, _dim)
+
+    out.append(el.materialize(el.delayed(Int64, flat_idx.shape, _coord, cost=2), f"nz{d}"))
+  return tuple(out)
+
+
+@register(np.argwhere)
+def argwhere(el, a):
+  a = _arr(el, a)
+  if a.rank == 0:
+    nz = el.truth(el.as_scalar(a))
+    rows = el.tmp(ops.select(nz, ONE, ZERO), "n")
+    return el.alloc_array(Int64, (rows, ZERO), label="argwhere")
+  if a.rank == 1:
+    flat_idx = el.nonzero1d(el.cast_array(a, Bool))
+    return el.reshape(flat_idx, (flat_idx.shape[0], ONE), checked=True)
+  flat_idx = el.nonzero1d(el.cast_array(el.flat_view(a), Bool))
+  k = flat_idx.shape[0]
+  r = a.rank
+  out = el.alloc_array(Int64, (k, Const(r, I)), label="argwhere")
+  strides: list[Expr] = [ONE] * r
+  for d in range(r - 2, -1, -1):
+    strides[d] = el.tmp(imul(strides[d + 1], a.shape[d + 1]), "st")
+  safe_strides = [ops.imax(s, ONE) for s in strides]
+  safe_dims = [ops.imax(dim, ONE) for dim in a.shape]
+
+  def body(idx):
+    i = idx[0]
+    f = el.tmp(el.elem(flat_idx, (i,)), "fi")
+    base = el.tmp(imul(i, Const(r, I)), "row")
+    for d in range(r):
+      q = f if d == r - 1 else ops.idiv(f, safe_strides[d])
+      c = q if d == 0 else ops.imod(q, safe_dims[d])
+      el.emit(Store(out.buf, iadd(base, Const(d, I)), c))
+
+  el.index_map((k,), body)
+  el.record_store(out)
+  return out
 
 
 @register(np.flatnonzero)
@@ -2057,7 +2109,7 @@ def array_equal(el, a1, a2, equal_nan=False):
 
 
 @register(np.diff)
-def diff(el, a, n=1, axis=-1):
+def diff(el, a, n=1, axis=-1, prepend=_NO_VALUE, append=_NO_VALUE):
   a = _arr(el, a)
   if a.rank == 0:
     raise el.error(TypeInferenceError, "diff requires input that is at least one dimensional")
@@ -2065,6 +2117,34 @@ def diff(el, a, n=1, axis=-1):
   count = el.static_int(n, "n") if not isinstance(n, int) else n
   if count < 0:
     raise el.error(StaticValueError, f"order must be non-negative but got {count}")
+  if count == 0:
+    return a
+
+  def _edge_arr(val, label: str) -> ArrayVal | None:
+    if val is _NO_VALUE or val is None:
+      return None
+    v = _arr(el, val, label)
+    if v.rank == 0:
+      edge_shape = a.shape[:k] + (ONE,) + a.shape[k + 1 :]
+      return el.broadcast_to(v, edge_shape)
+    if v.rank != a.rank:
+      raise el.error(
+        StaticValueError,
+        f"diff() {label} must be a scalar or have the same ndim as input ({a.rank}, got {v.rank})",
+      )
+    return v
+
+  parts: list[ArrayVal] = []
+  pre_arr = _edge_arr(prepend, "prepend")
+  if pre_arr is not None:
+    parts.append(pre_arr)
+  parts.append(a)
+  app_arr = _edge_arr(append, "append")
+  if app_arr is not None:
+    parts.append(app_arr)
+  if len(parts) > 1:
+    a = concatenate(el, tuple(parts), axis=k)
+
   for _ in range(count):
     if a.buf is None and a.cost > 4:
       a = el.as_concrete(a)
@@ -3592,6 +3672,410 @@ def logspace(el, start, stop, num=50, endpoint=True, base=10.0, dtype=None, axis
   if dtype is not None:
     res = el.cast_array(res, el.as_dtype(dtype))
   return res
+
+
+_TRAP_TARGETS = tuple(fn for fn in (getattr(np, "trapezoid", None), getattr(np, "trapz", None)) if fn is not None)
+
+
+@register(*_TRAP_TARGETS)
+def trapezoid(el, y, x=None, dx=1.0, axis=-1):
+  """Integrate along the given axis using the composite trapezoidal rule."""
+  y = _arr(el, y, "trapezoid")
+  if y.rank == 0:
+    raise el.error(TypeInferenceError, "trapezoid() requires an array of at least 1 dimension")
+  k = norm_axis(el, axis, y.rank)
+  out_elt = _float_type(y.elt)
+  if x is not None:
+    x_arr = _arr(el, x, "x")
+    out_elt = join(out_elt, _float_type(x_arr.elt)).strong
+  elif isinstance(dx, ArrayVal):
+    out_elt = join(out_elt, _float_type(dx.elt)).strong
+  elif isinstance(dx, Expr) and not dx.type.weak:
+    out_elt = join(out_elt, _float_type(dx.type)).strong
+
+  y_f = el.cast_array(y, out_elt)
+  hi = el.getitem(y_f, tuple(slice(ONE, None) if d == k else slice(None) for d in range(y_f.rank)))
+  lo = el.getitem(y_f, tuple(slice(None, Const(-1, I)) if d == k else slice(None) for d in range(y_f.rank)))
+  half = Const(0.5, out_elt)
+  if x is None:
+    dx_s = el.as_scalar(dx, "dx")
+    scale = el.tmp(ops.prim("mul", (cast(dx_s, out_elt), half), out_elt), "hdx")
+    terms = el.apply_ufunc(UF["mul"], [el.apply_ufunc(UF["add"], [hi, lo]), scale])
+  else:
+    x_f = el.cast_array(_arr(el, x, "x"), out_elt)
+    if x_f.rank == 1:
+      if not el.dim_equal(x_f.shape[0], y_f.shape[k]):
+        el.check(
+          cmp("eq", x_f.shape[0], y_f.shape[k]),
+          "ValueError",
+          "trapezoid() x length ({0}) must match y axis length ({1})",
+          x_f.shape[0],
+          y_f.shape[k],
+        )
+      d_1d = diff(el, x_f, n=1, axis=0)
+      missing = [d for d in range(y_f.rank) if d != k]
+      d_arr = el.expand_dims(d_1d, missing) if missing else d_1d
+    elif x_f.rank == y_f.rank:
+      d_arr = diff(el, x_f, n=1, axis=k)
+    else:
+      raise el.error(
+        StaticValueError,
+        f"trapezoid() x must be 1-d or match y ndim ({y_f.rank}), got {x_f.rank}-d",
+      )
+    terms = el.apply_ufunc(UF["mul"], [el.apply_ufunc(UF["mul"], [el.apply_ufunc(UF["add"], [hi, lo]), d_arr]), half])
+  return sum_(el, terms, axis=k)
+
+
+@register(np.gradient)
+def gradient(el, f, *varargs, axis=None, edge_order=1):
+  """Return the numerical gradient of an N-dimensional array."""
+  f = _arr(el, f, "gradient")
+  if f.rank == 0:
+    raise el.error(TypeInferenceError, "gradient() requires an array of at least 1 dimension")
+  eo = el.static_int(edge_order, "edge_order") if not isinstance(edge_order, int) else edge_order
+  if eo not in (1, 2):
+    raise el.error(StaticValueError, f"edge_order must be 1 or 2, got {eo}")
+
+  if axis is None:
+    axes = tuple(range(f.rank))
+  elif isinstance(axis, (tuple, list)):
+    axes = tuple(norm_axis(el, a, f.rank) for a in axis)
+    if len(set(axes)) != len(axes):
+      raise el.error(StaticValueError, "duplicate value in 'gradient' axis")
+  else:
+    axes = (norm_axis(el, axis, f.rank),)
+
+  if len(varargs) == 0:
+    spacings: list = [Const(1.0, Float64)] * len(axes)
+  elif len(varargs) == 1:
+    spacings = [varargs[0]] * len(axes)
+  elif len(varargs) == len(axes):
+    spacings = list(varargs)
+  else:
+    raise el.error(
+      TypeInferenceError,
+      f"Invalid number of arguments for gradient(): expected 0, 1, or {len(axes)}, got {len(varargs)}",
+    )
+
+  f_concrete = _use(el, f)
+  base_elt = _float_type(f_concrete.elt)
+  results: list[ArrayVal] = []
+
+  for ax, sp in zip(axes, spacings, strict=True):
+    n = f_concrete.shape[ax]
+    el.check(
+      cmp("ge", n, Const(eo + 1, I)),
+      "ValueError",
+      f"Shape of array too small to calculate a numerical gradient, at least {eo + 1} elements are required (got {{0}})",
+      n,
+    )
+    sp_arr = sp if isinstance(sp, ArrayVal) else None
+    if sp_arr is not None and sp_arr.rank == 0:
+      sp = el.as_scalar(sp_arr)
+      sp_arr = None
+
+    if sp_arr is not None:
+      if sp_arr.rank != 1:
+        raise el.error(StaticValueError, f"gradient() coordinate array must be 1-d, got {sp_arr.rank}-d")
+      if not el.dim_equal(sp_arr.shape[0], n):
+        el.check(
+          cmp("eq", sp_arr.shape[0], n),
+          "ValueError",
+          "Shape of coordinate array ({0}) must match gradient axis length ({1})",
+          sp_arr.shape[0],
+          n,
+        )
+      calc_elt = join(base_elt, _float_type(sp_arr.elt)).strong
+      x_c = _use(el, el.cast_array(sp_arr, calc_elt))
+      f_c = el.cast_array(f_concrete, calc_elt)
+      last = el.tmp(isub(n, ONE), "last")
+
+      def _at_nonuniform(idx, _ax=ax, _f=f_c, _x=x_c, _last=last, _eo=eo, _elt=calc_elt, _out_elt=base_elt):
+        i = idx[_ax]
+        im1 = ops.imax(isub(i, ONE), ZERO)
+        ip1 = ops.imin(iadd(i, ONE), _last)
+        idx_m1 = idx[:_ax] + (im1,) + idx[_ax + 1 :]
+        idx_p1 = idx[:_ax] + (ip1,) + idx[_ax + 1 :]
+        f_cur = el.elem(_f, idx)
+        f_m1 = el.elem(_f, idx_m1)
+        f_p1 = el.elem(_f, idx_p1)
+        x_cur = el.elem(_x, (i,))
+        x_m1 = el.elem(_x, (im1,))
+        x_p1 = el.elem(_x, (ip1,))
+        hs = ops.prim("sub", (x_cur, x_m1), _elt)
+        hd = ops.prim("sub", (x_p1, x_cur), _elt)
+        hs2 = ops.prim("mul", (hs, hs), _elt)
+        hd2 = ops.prim("mul", (hd, hd), _elt)
+        h_sum = ops.prim("add", (hs, hd), _elt)
+        # Guard denominator at boundaries (where hs or hd is 0) so select never divides by 0
+        denom_int = ops.select(
+          ops.land(cmp("gt", i, ZERO), cmp("lt", i, _last)),
+          ops.prim("mul", (ops.prim("mul", (hs, hd), _elt), h_sum), _elt),
+          Const(1.0, _elt),
+        )
+        num_int = ops.prim(
+          "sub",
+          (
+            ops.prim(
+              "add",
+              (
+                ops.prim("mul", (hs2, f_p1), _elt),
+                ops.prim("mul", (ops.prim("sub", (hd2, hs2), _elt), f_cur), _elt),
+              ),
+              _elt,
+            ),
+            ops.prim("mul", (hd2, f_m1), _elt),
+          ),
+          _elt,
+        )
+        mid_val = ops.prim("div", (num_int, denom_int), _elt)
+
+        if _eo == 1:
+          lo_val = ops.prim(
+            "div",
+            (
+              ops.prim(
+                "sub",
+                (el.elem(_f, idx[:_ax] + (ONE,) + idx[_ax + 1 :]), el.elem(_f, idx[:_ax] + (ZERO,) + idx[_ax + 1 :])),
+                _elt,
+              ),
+              ops.prim("sub", (el.elem(_x, (ONE,)), el.elem(_x, (ZERO,))), _elt),
+            ),
+            _elt,
+          )
+          lm1 = ops.imax(isub(_last, ONE), ZERO)
+          hi_val = ops.prim(
+            "div",
+            (
+              ops.prim(
+                "sub",
+                (el.elem(_f, idx[:_ax] + (_last,) + idx[_ax + 1 :]), el.elem(_f, idx[:_ax] + (lm1,) + idx[_ax + 1 :])),
+                _elt,
+              ),
+              ops.prim("sub", (el.elem(_x, (_last,)), el.elem(_x, (lm1,))), _elt),
+            ),
+            _elt,
+          )
+        else:
+          two = Const(2.0, _elt)
+          i2 = ops.imin(Const(2, I), _last)
+          dx1_lo = ops.prim("sub", (el.elem(_x, (ONE,)), el.elem(_x, (ZERO,))), _elt)
+          dx2_lo = ops.prim("sub", (el.elem(_x, (i2,)), el.elem(_x, (ONE,))), _elt)
+          s_lo = ops.prim("add", (dx1_lo, dx2_lo), _elt)
+          a_lo = ops.prim(
+            "div",
+            (
+              ops.prim("neg", (ops.prim("add", (ops.prim("mul", (two, dx1_lo), _elt), dx2_lo), _elt),), _elt),
+              ops.prim("mul", (dx1_lo, s_lo), _elt),
+            ),
+            _elt,
+          )
+          b_lo = ops.prim("div", (s_lo, ops.prim("mul", (dx1_lo, dx2_lo), _elt)), _elt)
+          c_lo = ops.prim("div", (ops.prim("neg", (dx1_lo,), _elt), ops.prim("mul", (dx2_lo, s_lo), _elt)), _elt)
+          lo_val = ops.prim(
+            "add",
+            (
+              ops.prim(
+                "add",
+                (
+                  ops.prim("mul", (a_lo, el.elem(_f, idx[:_ax] + (ZERO,) + idx[_ax + 1 :])), _elt),
+                  ops.prim("mul", (b_lo, el.elem(_f, idx[:_ax] + (ONE,) + idx[_ax + 1 :])), _elt),
+                ),
+                _elt,
+              ),
+              ops.prim("mul", (c_lo, el.elem(_f, idx[:_ax] + (i2,) + idx[_ax + 1 :])), _elt),
+            ),
+            _elt,
+          )
+
+          lm1 = ops.imax(isub(_last, ONE), ZERO)
+          lm2 = ops.imax(isub(_last, Const(2, I)), ZERO)
+          dx1_hi = ops.prim("sub", (el.elem(_x, (lm1,)), el.elem(_x, (lm2,))), _elt)
+          dx2_hi = ops.prim("sub", (el.elem(_x, (_last,)), el.elem(_x, (lm1,))), _elt)
+          s_hi = ops.prim("add", (dx1_hi, dx2_hi), _elt)
+          a_hi = ops.prim("div", (dx2_hi, ops.prim("mul", (dx1_hi, s_hi), _elt)), _elt)
+          b_hi = ops.prim("div", (ops.prim("neg", (s_hi,), _elt), ops.prim("mul", (dx1_hi, dx2_hi), _elt)), _elt)
+          c_hi = ops.prim(
+            "div",
+            (
+              ops.prim("add", (dx1_hi, ops.prim("mul", (two, dx2_hi), _elt)), _elt),
+              ops.prim("mul", (dx2_hi, s_hi), _elt),
+            ),
+            _elt,
+          )
+          hi_val = ops.prim(
+            "add",
+            (
+              ops.prim(
+                "add",
+                (
+                  ops.prim("mul", (a_hi, el.elem(_f, idx[:_ax] + (lm2,) + idx[_ax + 1 :])), _elt),
+                  ops.prim("mul", (b_hi, el.elem(_f, idx[:_ax] + (lm1,) + idx[_ax + 1 :])), _elt),
+                ),
+                _elt,
+              ),
+              ops.prim("mul", (c_hi, el.elem(_f, idx[:_ax] + (_last,) + idx[_ax + 1 :])), _elt),
+            ),
+            _elt,
+          )
+        res = ops.select(cmp("eq", i, ZERO), lo_val, ops.select(cmp("eq", i, _last), hi_val, mid_val))
+        return cast(res, _out_elt)
+
+      results.append(el.materialize(el.delayed(base_elt, f_concrete.shape, _at_nonuniform, cost=12), "grad"))
+    else:
+      sp_s = el.as_scalar(sp, "dx")
+      calc_elt = base_elt if sp_s.type.weak else join(base_elt, _float_type(sp_s.type)).strong
+      dx_v = el.tmp(cast(sp_s, calc_elt), "dx")
+      inv_dx = el.tmp(ops.prim("div", (Const(1.0, calc_elt), dx_v), calc_elt), "idx")
+      inv_2dx = el.tmp(ops.prim("mul", (Const(0.5, calc_elt), inv_dx), calc_elt), "i2dx")
+      f_c = el.cast_array(f_concrete, calc_elt)
+      last = el.tmp(isub(n, ONE), "last")
+
+      def _at_uniform(
+        idx, _ax=ax, _f=f_c, _last=last, _inv=inv_dx, _inv2=inv_2dx, _eo=eo, _elt=calc_elt, _out_elt=base_elt
+      ):
+        i = idx[_ax]
+        im1 = ops.imax(isub(i, ONE), ZERO)
+        ip1 = ops.imin(iadd(i, ONE), _last)
+        f_m1 = el.elem(_f, idx[:_ax] + (im1,) + idx[_ax + 1 :])
+        f_p1 = el.elem(_f, idx[:_ax] + (ip1,) + idx[_ax + 1 :])
+        mid_val = ops.prim("mul", (ops.prim("sub", (f_p1, f_m1), _elt), _inv2), _elt)
+        if _eo == 1:
+          f_cur = el.elem(_f, idx)
+          lo_val = ops.prim("mul", (ops.prim("sub", (f_p1, f_cur), _elt), _inv), _elt)
+          hi_val = ops.prim("mul", (ops.prim("sub", (f_cur, f_m1), _elt), _inv), _elt)
+        else:
+          f_cur = el.elem(_f, idx)
+          ip2 = ops.imin(iadd(i, Const(2, I)), _last)
+          im2 = ops.imax(isub(i, Const(2, I)), ZERO)
+          f_p2 = el.elem(_f, idx[:_ax] + (ip2,) + idx[_ax + 1 :])
+          f_m2 = el.elem(_f, idx[:_ax] + (im2,) + idx[_ax + 1 :])
+          lo_num = ops.prim(
+            "sub",
+            (
+              ops.prim(
+                "add",
+                (ops.prim("mul", (Const(-1.5, _elt), f_cur), _elt), ops.prim("mul", (Const(2.0, _elt), f_p1), _elt)),
+                _elt,
+              ),
+              ops.prim("mul", (Const(0.5, _elt), f_p2), _elt),
+            ),
+            _elt,
+          )
+          hi_num = ops.prim(
+            "add",
+            (
+              ops.prim(
+                "sub",
+                (ops.prim("mul", (Const(0.5, _elt), f_m2), _elt), ops.prim("mul", (Const(2.0, _elt), f_m1), _elt)),
+                _elt,
+              ),
+              ops.prim("mul", (Const(1.5, _elt), f_cur), _elt),
+            ),
+            _elt,
+          )
+          lo_val = ops.prim("mul", (lo_num, _inv), _elt)
+          hi_val = ops.prim("mul", (hi_num, _inv), _elt)
+        res = ops.select(cmp("eq", i, ZERO), lo_val, ops.select(cmp("eq", i, _last), hi_val, mid_val))
+        return cast(res, _out_elt)
+
+      results.append(el.materialize(el.delayed(base_elt, f_concrete.shape, _at_uniform, cost=6), "grad"))
+
+  return results[0] if len(results) == 1 else tuple(results)
+
+
+@register(np.cov)
+def cov(el, m, y=None, rowvar=True, bias=False, ddof=None, fweights=None, aweights=None, dtype=None):
+  """Estimate a covariance matrix, given data and optional frequency/analytic weights."""
+  rowvar_b = rowvar if isinstance(rowvar, bool) else el.static_bool(rowvar, "rowvar")
+  bias_b = bias if isinstance(bias, bool) else el.static_bool(bias, "bias")
+  if ddof is not None:
+    ddof_e = el.as_index(ddof, "ddof")
+  else:
+    ddof_e = ZERO if bias_b else ONE
+
+  out_elt = Float64 if dtype is None else _float_type(el.as_dtype(dtype))
+  X = el.cast_array(_arr(el, m, "m"), out_elt)
+  if X.rank > 2:
+    raise el.error(StaticValueError, f"m has more than 2 dimensions ({X.rank})")
+  single_1d = X.rank <= 1 and y is None
+  if X.rank == 0:
+    X = el.reshape(X, (ONE, ONE), checked=True)
+  elif X.rank == 1:
+    X = el.reshape(X, (ONE, X.shape[0]), checked=True)
+  elif not rowvar_b:
+    X = el.transpose(X)
+
+  if y is not None:
+    Y = el.cast_array(_arr(el, y, "y"), out_elt)
+    if Y.rank > 2:
+      raise el.error(StaticValueError, f"y has more than 2 dimensions ({Y.rank})")
+    if Y.rank == 0:
+      Y = el.reshape(Y, (ONE, ONE), checked=True)
+    elif Y.rank == 1:
+      Y = el.reshape(Y, (ONE, Y.shape[0]), checked=True)
+    elif not rowvar_b:
+      Y = el.transpose(Y)
+    X = concatenate(el, (X, Y), axis=0)
+
+  n_obs = X.shape[1]
+  w: ArrayVal | None = None
+  w_sum: Expr | None = None
+  if fweights is not None:
+    fw = el.cast_array(_arr(el, fweights, "fweights"), out_elt)
+    if fw.rank != 1:
+      raise el.error(StaticValueError, "cannot handle multidimensional fweights")
+    if not el.dim_equal(fw.shape[0], n_obs):
+      el.check(cmp("eq", fw.shape[0], n_obs), "ValueError", "incompatible numbers of samples and fweights")
+    w = fw
+  if aweights is not None:
+    aw = el.cast_array(_arr(el, aweights, "aweights"), out_elt)
+    if aw.rank != 1:
+      raise el.error(StaticValueError, "cannot handle multidimensional aweights")
+    if not el.dim_equal(aw.shape[0], n_obs):
+      el.check(cmp("eq", aw.shape[0], n_obs), "ValueError", "incompatible numbers of samples and aweights")
+    w = aw if w is None else el.apply_ufunc(UF["mul"], [w, aw])
+
+  if w is None:
+    avg = mean(el, X, axis=1, keepdims=True)
+    Xc = el.as_concrete(el.apply_ufunc(UF["sub"], [X, avg]))
+    fact = ops.prim("sub", (cast(n_obs, out_elt), cast(ddof_e, out_elt)), out_elt)
+    c = matmul(el, Xc, el.transpose(Xc))
+  else:
+    w = el.as_concrete(w)
+    w_sum = el.as_scalar(sum_(el, w))
+    w_row = el.expand_dims(w, [0])
+    avg = el.apply_ufunc(UF["div"], [sum_(el, el.apply_ufunc(UF["mul"], [X, w_row]), axis=1, keepdims=True), w_sum])
+    Xc = el.as_concrete(el.apply_ufunc(UF["sub"], [X, avg]))
+    if aweights is None:
+      fact = ops.prim("sub", (w_sum, cast(ddof_e, out_elt)), out_elt)
+    else:
+      aw_f = el.cast_array(_arr(el, aweights, "aweights"), out_elt)
+      w_sq_sum = el.as_scalar(sum_(el, el.apply_ufunc(UF["mul"], [w, aw_f])))
+      ddof_f = cast(ddof_e, out_elt)
+      fact = ops.prim(
+        "sub", (w_sum, ops.prim("div", (ops.prim("mul", (ddof_f, w_sq_sum), out_elt), w_sum), out_elt)), out_elt
+      )
+    Xw = el.as_concrete(el.apply_ufunc(UF["mul"], [Xc, w_row]))
+    c = matmul(el, Xw, el.transpose(Xc))
+
+  c_out = el.apply_ufunc(UF["div"], [c, fact])
+  if single_1d:
+    return el.reshape(el.as_concrete(c_out), (), checked=True)
+  return c_out
+
+
+@register(np.corrcoef)
+def corrcoef(el, x, y=None, rowvar=True, dtype=None):
+  """Return Pearson product-moment correlation coefficients."""
+  c = cov(el, x, y=y, rowvar=rowvar, dtype=dtype)
+  if c.rank == 0:
+    return el.apply_ufunc(UF["div"], [c, c])
+  c = el.as_concrete(c)
+  d = el.apply_ufunc(UF["sqrt"], [diag(el, c)])
+  r = el.apply_ufunc(UF["div"], [c, el.expand_dims(d, [1])])
+  r = el.apply_ufunc(UF["div"], [r, el.expand_dims(d, [0])])
+  return clip(el, r, Const(-1.0, c.elt), Const(1.0, c.elt))
 
 
 _ = (Float32, Store, build_map)
