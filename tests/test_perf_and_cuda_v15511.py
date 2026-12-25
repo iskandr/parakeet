@@ -1,4 +1,4 @@
-"""Regression and correctness tests for v1.55.11 (#678, #660, #646)."""
+"""Regression and correctness tests for v1.55.11 (#679, #660, #646)."""
 
 from __future__ import annotations
 
@@ -442,6 +442,7 @@ def test_periodic_neighbors_2d_chunked_bit_exact():
   np.testing.assert_array_equal(got.shifts, np.array(ref_sh, dtype=np.int64).reshape(-1, 3))
 
 
+@pytest.mark.skipif(not _LINUX_OR_MAC, reason="CUDA simulator requires POSIX")
 def test_gpu_row_scatter_and_column_reduce_sm_scaling():
   """#646: large-SM GPUs scale row-scatter stripes and dynamic column-reduce partitions to 64."""
   from parakeet.backends.cuda import CudaDevice
