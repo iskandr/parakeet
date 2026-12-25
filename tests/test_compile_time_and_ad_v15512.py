@@ -103,21 +103,62 @@ def test_trim_cuda_prelude_prunes_unused_sections_transitively():
   assert "parakeet_shfl_down" not in trimmed_simple
   assert "parakeet_fail(" in trimmed_simple
 
-  # Transitive dependency: parakeet_cuda_floordiv -> parakeet_ctz_u64 (HELPERS_BITOPS) + parakeet_floordiv_int64 (HELPERS_INT)
+  # Transitive dependency: parakeet_cuda_floordiv -> parakeet_floordiv_int64 (HELPERS_INT, via ## macro)
+  # without pulling in 10 KB HELPERS_BITOPS or MMA helpers.
   fdiv = (
     cuda.PRELUDE
     + '\nextern "C" __global__ void parakeet_kernel(int64_t* x) { x[0] = parakeet_cuda_floordiv(x[0], 3); }\n'
   )
   trimmed_fdiv = cuda._trim_cuda_prelude(fdiv)
   assert "parakeet_cuda_floordiv(" in trimmed_fdiv
-  assert "parakeet_ctz_u64(" in trimmed_fdiv
-  assert "parakeet_floordiv_int64(" in trimmed_fdiv
+  assert "PARAKEET_DEF_SIGNED(int64_t, int64" in trimmed_fdiv
+  assert "parakeet_bf16_to_f32" not in trimmed_fdiv
   assert "parakeet_mma_m16n8k8_tf32" not in trimmed_fdiv
+
+  # Token-pasted float helpers (PARAKEET_DEF_FLOAT -> HELPERS_FLOAT_DEF + HELPERS_F32 / HELPERS_F64)
+  f32_max = (
+    cuda.PRELUDE
+    + '\nextern "C" __global__ void parakeet_kernel(float* x) { x[0] = parakeet_max_float32(x[0], 0.0f); }\n'
+  )
+  trimmed_f32 = cuda._trim_cuda_prelude(f32_max)
+  assert "#define PARAKEET_DEF_FLOAT(" in trimmed_f32
+  assert "PARAKEET_DEF_FLOAT(float, float32" in trimmed_f32
+  assert "PARAKEET_DEF_FLOAT(double, float64" not in trimmed_f32
 
   # MMA dependency retains cp_async + mma helpers
   mma = cuda.PRELUDE + '\nextern "C" __global__ void parakeet_kernel(float* x) { parakeet_cp_async_wait(); }\n'
   trimmed_mma = cuda._trim_cuda_prelude(mma)
   assert "parakeet_cp_async_wait(" in trimmed_mma
+
+  # Verify real C compiler syntax-check passes on trimmed preludes for all major helper families
+  from parakeet.backends import toolchain
+
+  tc = toolchain.get_toolchain()
+  if tc.kind in ("clang", "gcc"):
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    stub = (
+      "#define PARAKEET_CUDA_SIMULATE 1\n#include <math.h>\n#include <string.h>\n"
+      "#define __device__\n#define __forceinline__ inline\n"
+      "static inline int atomicCAS(int* p, int c, int v) { return *p; }\n"
+    )
+    bodies = [
+      "long long f(long long a, long long b) { return parakeet_cuda_floordiv(a, b) + parakeet_cuda_mod(a, b); }",
+      "float f(float a, float b) { return parakeet_max_float32(parakeet_min_float32(a, b), parakeet_floordiv_float32(a, b)); }",
+      "double f(double a, double b) { return parakeet_max_float64(parakeet_min_float64(a, b), parakeet_mod_float64(a, b)); }",
+      "int64_t f(int64_t a, int64_t b) { return parakeet_min_int64(parakeet_max_int64(a, b), parakeet_ipow_int64(a, b)); }",
+      "int32_t f(int64_t a, uint16_t h) { return parakeet_popcount_int64(a) + parakeet_ctz_int64(a) + (int32_t)parakeet_bf16_to_f32(h); }",
+      "double f(uint64_t k) { return parakeet_rand_f64(k, 1) + (double)parakeet_rand_f32(k, 2); }",
+      "float f(float x) { return parakeet_tanhf(x); }",
+    ]
+    with tempfile.TemporaryDirectory() as td:
+      for idx, body in enumerate(bodies):
+        p = Path(td) / f"trim_{idx}.c"
+        p.write_text(stub + cuda._trim_cuda_prelude(cuda.PRELUDE + "\n" + body + "\n"))
+        proc = subprocess.run([*tc.cc, "-fsyntax-only", "-std=gnu11", "-w", str(p)], capture_output=True, text=True)
+        assert proc.returncode == 0, f"trimmed prelude syntax error for body {idx}: {proc.stderr}"
 
 
 def test_canonicalize_cuda_kernel_handles_launch_bounds():

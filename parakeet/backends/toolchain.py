@@ -244,14 +244,17 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
   if os.name == "nt" or tc.kind not in ("gcc", "clang") or prelude != runtime_c.PRELUDE:
     return _get_prelude_pch(tc, prelude), ()
 
-  # The split CPU build already defines a hidden ABI for the allocator (and
-  # dense GEMM dispatcher when PARAKEET_POOL_GEMM is set). Use that ABI for
-  # both single-unit and multi-worker builds, retaining the per-module destructor.
+  # The split CPU build already defines a hidden ABI for the allocator, parallel
+  # radix argsort, finite-check, and (when PARAKEET_POOL_GEMM is set) dense/micro
+  # GEMM dispatchers. Always compile the support object at full host optimization
+  # (get_toolchain()) so hot runtime helpers run at -O3 -march=native even when
+  # entry orchestration or CUDA host wrappers compile at -O0/-O1.
+  support_tc = get_toolchain() if config.opt_level > 0 else tc
   prefix = "#define PARAKEET_POOL_GEMM\n" if uses_gemm else ""
   definitions = prefix + "#define PARAKEET_ENTRY_UNIT\n" + prelude
   declarations = prefix + "#define PARAKEET_WORKER_UNIT\n" + prelude
   digest = hashlib.sha256(
-    "\0".join([definitions, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
+    "\0".join([definitions, support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]).encode()
   ).hexdigest()[:24]
   stem = "parakeet_gemm" if uses_gemm else "parakeet_pool"
   obj = cache_dir() / f"{stem}_{digest}.o"
@@ -261,7 +264,7 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
       src = Path(d) / "pool.c"
       tmp = Path(d) / obj.name
       src.write_text(definitions)
-      proc = _run([*tc.cc, *tc.flags, "-c", str(src), "-o", str(tmp)], 60)
+      proc = _run([*support_tc.cc, *support_tc.flags, "-c", str(src), "-o", str(tmp)], 60)
       if proc.returncode != 0 or not tmp.is_file():
         return False
       _publish_file(tmp, obj)

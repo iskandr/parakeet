@@ -473,7 +473,13 @@ _CUDA_PRELUDE_FLOORDIV = r"""
 PARAKEET_INLINE int64_t parakeet_cuda_floordiv(int64_t a, int64_t b) {
   if (b > 0) {
     uint64_t d = (uint64_t)b;
-    if ((d & (d - 1)) == 0) return a >> parakeet_ctz_u64(d);
+#ifdef __CUDA_ARCH__
+    if ((d & (d - 1)) == 0) return a >> (__ffsll((long long)d) - 1);
+#elif defined(_MSC_VER) && !defined(__clang__)
+    if ((d & (d - 1)) == 0) { int s = 0; uint64_t t = d; while ((t & 1u) == 0u) { t >>= 1; s++; } return a >> s; }
+#else
+    if ((d & (d - 1)) == 0) return a >> __builtin_ctzll((unsigned long long)d);
+#endif
     if (((uint64_t)a | d) <= 0xffffffffULL) return (uint32_t)a / (uint32_t)d;
   }
   return parakeet_floordiv_int64(a, b);
@@ -735,16 +741,77 @@ PRELUDE = (
 )
 
 _PK_IDENT_RE = re.compile(r"\b(?:parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b")
-_SECTION_DEFS: tuple[frozenset[str], ...] = tuple(
-  frozenset(
-    re.findall(
-      r"(?:(?:PARAKEET_INLINE|__device__[^\n]*|static[^\n]*)\s+\S+\s+|#define\s+|struct\s+|typedef[^\n]*\s+)(parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b",
-      sec,
-    )
-    + re.findall(r"\b(parakeet_[a-zA-Z0-9_]+)\s*\(", sec)
-  )
-  for sec in _CUDA_PRELUDE_SECTIONS
-)
+
+
+def _extract_cuda_section_defs(sections: tuple[str, ...]) -> tuple[frozenset[str], ...]:
+  """Collect every symbol defined (directly or via ``##`` token-pasting macros)
+  in each optional section of ``PRELUDE``."""
+  macro_defs: dict[str, tuple[list[str], str]] = {}
+  for sec in sections:
+    lines = sec.splitlines()
+    i = 0
+    while i < len(lines):
+      m = re.match(r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)(.*)$", lines[i])
+      if m:
+        mparams = [p.strip() for p in m.group(2).split(",") if p.strip()]
+        parts = [m.group(3)]
+        while parts[-1].rstrip().endswith("\\") and i + 1 < len(lines):
+          parts[-1] = parts[-1].rstrip()[:-1]
+          i += 1
+          parts.append(lines[i])
+        macro_defs[m.group(1)] = (mparams, "\n".join(parts))
+      i += 1
+
+  def _expand_macro(mname: str, args: list[str], depth: int = 0) -> str:
+    if depth > 4 or mname not in macro_defs:
+      return ""
+    params, body = macro_defs[mname]
+    if len(params) != len(args):
+      return ""
+    expanded = body
+    for p, a in zip(params, args):
+      expanded = re.sub(rf"##\s*\b{re.escape(p)}\b", a, expanded)
+      expanded = re.sub(rf"\b{re.escape(p)}\b\s*##", a, expanded)
+      expanded = re.sub(rf"\b{re.escape(p)}\b", a, expanded)
+    nested = [expanded]
+    for nm, nargs_s in re.findall(r"\b(PARAKEET_DEF_[A-Z0-9_]+)\(([^)]*)\)", expanded):
+      nested.append(_expand_macro(nm, [a.strip() for a in nargs_s.split(",")], depth + 1))
+    return "\n".join(nested)
+
+  def _find_defs(text: str) -> set[str]:
+    out: set[str] = set()
+    for m in re.finditer(r"^\s*#define\s+(parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b", text, re.M):
+      out.add(m.group(1))
+    for m in re.finditer(r"\b(?:struct|typedef[^\n;]*)\s+(parakeet_[a-zA-Z0-9_]+)\b", text):
+      out.add(m.group(1))
+    for m in re.finditer(
+      r"(?:PARAKEET_INLINE|__device__|static)[^\n;]*\b(parakeet_[a-zA-Z0-9_]+)\s*\(",
+      text,
+    ):
+      out.add(m.group(1))
+    return out
+
+  result: list[frozenset[str]] = []
+  for sec in sections:
+    defs = _find_defs(sec)
+    non_def_lines: list[str] = []
+    in_def = False
+    for line in sec.splitlines():
+      if not in_def and line.lstrip().startswith("#define"):
+        in_def = line.rstrip().endswith("\\")
+        continue
+      if in_def:
+        in_def = line.rstrip().endswith("\\")
+        continue
+      non_def_lines.append(line)
+    non_define = "\n".join(non_def_lines)
+    for mname, args_s in re.findall(r"\b(PARAKEET_DEF_[A-Z0-9_]+)\(([^)]*)\)", non_define):
+      defs |= _find_defs(_expand_macro(mname, [a.strip() for a in args_s.split(",")]))
+    result.append(frozenset(defs))
+  return tuple(result)
+
+
+_SECTION_DEFS: tuple[frozenset[str], ...] = _extract_cuda_section_defs(_CUDA_PRELUDE_SECTIONS)
 _SECTION_TOKENS: tuple[frozenset[str], ...] = tuple(
   frozenset(_PK_IDENT_RE.findall(sec)) for sec in _CUDA_PRELUDE_SECTIONS
 )
@@ -1817,31 +1884,40 @@ class CuPyDriver:
       arch_sm = f"sm_{maj}{minor}" if maj > 0 else None
       arch_compute = f"compute_{maj}{minor}" if maj > 0 else None
       trimmed = _trim_cuda_prelude(code)
-      prog = nvrtc.createProgram(trimmed, "parakeet_kernel.cu", [], [])
-      try:
-        use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
-        extra_math = ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"] if approx_math else []
-        opts = (
-          [f"--gpu-architecture={arch_sm}", *extra_math]
-          if use_cubin
-          else ([f"--gpu-architecture={arch_compute}", *extra_math] if arch_compute else list(extra_math))
-        )
+      extra_math = ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"] if approx_math else []
+      candidates = (trimmed, code) if trimmed != code else (code,)
+      binary = None
+      for cand_src in candidates:
+        prog = nvrtc.createProgram(cand_src, "parakeet_kernel.cu", [], [])
         try:
-          nvrtc.compileProgram(prog, opts)
-        except Exception:
-          if use_cubin and arch_compute is not None:
-            # Older NVRTC that only accepts compute_XX -> compile to PTX instead
-            nvrtc.destroyProgram(prog)
-            prog = nvrtc.createProgram(trimmed, "parakeet_kernel.cu", [], [])
-            use_cubin = False
-            nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}", *extra_math])
-          else:
-            raise
-        binary = nvrtc.getCUBIN(prog) if use_cubin else nvrtc.getPTX(prog)
-        if isinstance(binary, str):
-          binary = binary.encode("utf-8")
-      finally:
-        nvrtc.destroyProgram(prog)
+          use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
+          opts = (
+            [f"--gpu-architecture={arch_sm}", *extra_math]
+            if use_cubin
+            else ([f"--gpu-architecture={arch_compute}", *extra_math] if arch_compute else list(extra_math))
+          )
+          try:
+            nvrtc.compileProgram(prog, opts)
+          except Exception:
+            if use_cubin and arch_compute is not None:
+              # Older NVRTC that only accepts compute_XX -> compile to PTX instead
+              nvrtc.destroyProgram(prog)
+              prog = nvrtc.createProgram(cand_src, "parakeet_kernel.cu", [], [])
+              use_cubin = False
+              nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}", *extra_math])
+            else:
+              raise
+          binary = nvrtc.getCUBIN(prog) if use_cubin else nvrtc.getPTX(prog)
+          if isinstance(binary, str):
+            binary = binary.encode("utf-8")
+          break
+        except Exception:  # noqa: BLE001
+          if cand_src is candidates[-1]:
+            return None
+        finally:
+          nvrtc.destroyProgram(prog)
+      if binary is None:
+        return None
       self._binary_cache.put(key, binary)
       return binary
     except Exception as e:  # noqa: BLE001

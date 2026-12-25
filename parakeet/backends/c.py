@@ -1252,7 +1252,7 @@ class HostEmitter(CFamilyEmitter):
   def rtcall(self, e: ir.RtCall) -> str:
     if e.name == "argsort":
       self.has_argsort = True
-    if self.device is None and e.name == "gemm":
+    if e.name in ("gemm", "gemm_acc", "micro_gemm_acc"):
       self.uses_gemm = True
     if e.name in ("block_max_f32", "block_max_f64"):
       return f"parakeet_{e.name}({self.data(e.args[0])}, {self.expr(e.args[1])})"
