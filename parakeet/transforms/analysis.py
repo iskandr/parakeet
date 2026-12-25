@@ -1095,6 +1095,8 @@ def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
         if u.op != "assign":
           add_r(u.buf.uid)
         _scan_expr_all(u.value)
+        if u.target is not None:
+          _scan_expr_all(u.target)
       for d in s.shape:  # type: ignore[union-attr]
         _scan_expr_all(d)
       _scan_expr_all(s.dest_size)  # type: ignore[union-attr]
@@ -1229,6 +1231,7 @@ class BufferInfo:
           s.dest_size,
           s.target,
           *(u.value for u in s.updates),
+          *(u.target for u in s.updates if u.target is not None),
           *(() if s.where is None else (s.where,)),
         ):
           note_expr(e)

@@ -314,6 +314,7 @@ class Cloner:
             None if u.fold is None else self.fold(u.fold),
             u.associative,
             u.commutative,
+            None if u.target is None else x(u.target),
           )
           for u in s.updates
         ],

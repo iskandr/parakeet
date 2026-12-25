@@ -1472,6 +1472,8 @@ def promote_bijective_scatter(
         if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(ex_f)):
           return None
   for u in s.updates:
+    if u.target is not None:
+      return None
     if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(u.value)):
       return None
   if any(isinstance(x, Load) and x.buf.uid in dst_uids for x in ir.walk_expr(s.target)):
@@ -3493,6 +3495,11 @@ def _strip_unit_bmul_stmts(
         if cv:
           u.value = nv
           changed = True
+        if u.target is not None:
+          nut, cut = _strip_unit_bmul_expr(u.target, ib, ldefs, facts)
+          if cut:
+            u.target = nut
+            changed = True
   return changed
 
 
@@ -3580,6 +3587,11 @@ def canonicalize_slice_lengths_and_broadcasts(
         if cv:
           u.value = nv
           changed = True
+        if u.target is not None:
+          nut, cut = _strip_unit_bmul_expr(u.target, bdims, cur_defs, local)
+          if cut:
+            u.target = nut
+            changed = True
 
     if not (isinstance(st, Assign) and (fn_def_counts.get(st.var.uid, 0) != 1 or st.var.uid in mut)):
       local.record_stmt(st)
@@ -3863,6 +3875,8 @@ def _subst_buf_vars_in_stmts(stmts: list[ir.Stmt], repl: dict[int, Expr]) -> Non
       for u in s.updates:
         u.buf = sx(u.buf, repl)  # type: ignore[assignment]
         u.value = sx(u.value, repl)
+        if u.target is not None:
+          u.target = sx(u.target, repl)
         if u.fold is not None:
           _subst_fold_in_place(u.fold, repl)
       _subst_buf_vars_in_stmts(s.body, repl)

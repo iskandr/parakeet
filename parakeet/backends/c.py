@@ -1735,6 +1735,7 @@ class HostEmitter(CFamilyEmitter):
               var_key(u.buf),
               u.op,
               expr_key(u.value),
+              None if u.target is None else expr_key(u.target),
               expr_key(ident),
               None
               if u.fold is None

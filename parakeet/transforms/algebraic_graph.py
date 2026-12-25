@@ -902,10 +902,14 @@ def _lift_top_stmt(
       elif isinstance(s, ir.IndexScatter):
         trans, _ = _block_sources(s.body)
         t_src, _ = _expr_sources(s.target)
+        t_src = set(t_src)
         v_src = set(trans)
         for u in s.updates:
           ut, _ = _expr_sources(u.value)
           v_src.update(ut)
+          if u.target is not None:
+            utt, _ = _expr_sources(u.target)
+            t_src.update(utt)
         out_uid = s.updates[0].buf.uid if s.updates and isinstance(s.updates[0].buf, ir.Var) else None
         nid = fresh_id("scatter", out_uid)
         set_node(

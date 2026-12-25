@@ -487,7 +487,15 @@ def _canonical_slice(
             None if s.where is None else ekey(s.where),
             bkey(s.body),
             tuple(
-              (vkey(u.buf), u.op, ekey(u.value), None if u.fold is None else fkey(u.fold), u.associative, u.commutative)
+              (
+                vkey(u.buf),
+                u.op,
+                ekey(u.value),
+                None if u.fold is None else fkey(u.fold),
+                u.associative,
+                u.commutative,
+                None if u.target is None else ekey(u.target),
+              )
               for u in s.updates
             ),
           )

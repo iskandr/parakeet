@@ -368,8 +368,10 @@ def _rewrite_summed_loads_block(
         s.target, s.where = nt, nw
       for u in s.updates:
         nv = rw_e(u.value)
+        nut = None if u.target is None else rw_e(u.target)
         if not dry_run:
           u.value = nv
+          u.target = nut
     elif isinstance(s, (ir.ForRange, ir.While)):
       for blk in ir.sub_blocks(s):
         _rewrite_summed_loads_block(blk, keep_buf, group_uids, facts, dry_run=dry_run, matched_counts=matched_counts)
