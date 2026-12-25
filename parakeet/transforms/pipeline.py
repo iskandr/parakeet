@@ -356,14 +356,14 @@ def run(fn: ir.Function, options, trace=None) -> None:
           _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
-    schedule.schedule_ops(fn, options, ctx=ctx)
+    schedule.schedule_ops(fn, options)
     if check:
       verify_level(fn, LoweringLevel.SCHEDULED_OPS, "after schedule", verify_subs=False)
     if trace is not None:
       trace("schedule", fn)
     pre_lower_folds = collect_operator_folds(fn)
     fn._op_folds = pre_lower_folds if len(pre_lower_folds) >= len(pre_tile_folds) else pre_tile_folds
-    simplify.elide_dead_zero_allocs(fn, ctx=ctx)
+    simplify.elide_dead_zero_allocs(fn)
     t_low0 = time.perf_counter()
     middle_end_ms = round((t_low0 - t_mid0) * 1e3, 3)
     target = getattr(options, "target", None)
@@ -372,7 +372,6 @@ def run(fn: ir.Function, options, trace=None) -> None:
       target=target,
       tiling=bool(getattr(options, "tiling", True)),
       coalesce_parloops=bool(getattr(options, "fusion", True)) and "sibling fusion" not in off,
-      ctx=ctx,
     )
   if check:
     verify_level(fn, LoweringLevel.LOWERED_LOOPS, "after lowering", target=target)

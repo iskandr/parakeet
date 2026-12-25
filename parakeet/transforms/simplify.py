@@ -1009,7 +1009,12 @@ def elide_dead_zero_allocs(fn: ir.Function, ctx=None) -> int:
   subfunctions (e.g. AD gradient outputs overwritten by promoted bijective maps, GEMMs, or
   non-accumulating FlashAttention backward tiles)."""
   from .analysis import IndexFacts
+  from .analysis_context import current_analysis_context
 
+  if ctx is None:
+    active = current_analysis_context()
+    if active is not None and active.fn is fn:
+      ctx = active
   total = 0
   if _has_zero_alloc(fn.body):
     facts = ctx.index_facts if ctx is not None else IndexFacts.from_function(fn)

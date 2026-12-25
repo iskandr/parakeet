@@ -92,7 +92,7 @@ def test_batched_small_cpu_workers_reduce_cc_spawns_and_run_correctly(tmp_path, 
 
 
 def test_small_cpu_module_stays_single_unit_without_split(tmp_path, monkeypatch):
-  """Tiny <= 4 worker CPU modules (< 16 KiB) stay single-unit PCH builds."""
+  """Tiny cold CPU modules (< 4 KiB workers, no cached workers) stay single-unit PCH builds."""
   monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
   scope = ir.Scope("function")
   buf = ir.Var("out", BufType(Float32))
@@ -112,6 +112,86 @@ def test_small_cpu_module_stays_single_unit_without_split(tmp_path, monkeypatch)
     em.module()
     assert em.worker_specs is None
     assert em.entry_unit is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="split CPU builds use hidden ELF or Mach-O symbols")
+def test_cost_and_cache_aware_cpu_split_rule(tmp_path, monkeypatch):
+  """CPU split activates when workers are non-trivial (>= 4 KiB) or already cached on disk."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+
+  def make_fn(name: str, n_workers: int, stmts_per_worker: int) -> ir.Function:
+    scope = ir.Scope("function")
+    buf = ir.Var("out", BufType(Float32))
+    scope.owned.append(buf)
+    body: list[ir.Stmt] = [ir.Alloc(buf, ops.const(max(8, stmts_per_worker)))]
+    for i in range(n_workers):
+      inner = ir.Scope("loop", parent=scope)
+      chunk, start, stop = (ir.Var(v, Int64) for v in ("chunk", "start", "stop"))
+      work = [ir.Store(buf, ops.const(j), ir.Const(float(i + j), Float32)) for j in range(stmts_per_worker)]
+      body.append(ir.ParLoop(ops.ONE, ops.ONE, chunk, start, stop, work, inner))
+    return ir.Function(
+      name,
+      [],
+      body,
+      [ir.ArrayResult(buf, ops.ZERO, (ops.const(max(8, stmts_per_worker)),), (ops.ONE,), Float32)],
+      scope,
+    )
+
+  # 2-worker module with >= 4 KiB worker code splits even on a cold cache.
+  fn_medium = make_fn("medium2", n_workers=2, stmts_per_worker=120)
+  with par.options(num_threads=4, opt_level=3):
+    em_med = c_backend.HostEmitter(fn_medium)
+    em_med.module()
+    assert em_med.worker_specs is not None and len(em_med.worker_specs) == 2
+
+  # 2-worker tiny module stays single-unit cold, then splits once a canonical worker .o is cached.
+  fn_tiny = make_fn("tiny2", n_workers=2, stmts_per_worker=1)
+  with par.options(num_threads=4, opt_level=3):
+    em_cold = c_backend.HostEmitter(fn_tiny)
+    em_cold.module()
+    assert em_cold.worker_specs is None
+    assert len(em_cold.worker_parts) == 2
+    tc = toolchain.get_toolchain()
+    w_tc_key = toolchain._worker_tc_key(tc, uses_gemm=False)
+    sym, _ = c_backend._canonicalize_cpu_worker(*em_cold.worker_parts[0])
+    (tmp_path / f"{sym}_{w_tc_key}.o").write_bytes(b"cached-obj")
+
+    em_warm = c_backend.HostEmitter(fn_tiny)
+    em_warm.module()
+    assert em_warm.worker_specs is not None and len(em_warm.worker_specs) == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="support object/PCH split uses hidden ELF or Mach-O symbols")
+def test_non_gemm_pch_and_pool_omit_micro_gemm_and_outline_bodies(tmp_path):
+  """Non-GEMM PCH emits prototypes (not static helper bodies) and omits AVX micro-GEMM kernels."""
+  tc = toolchain.get_toolchain()
+  if tc.kind not in ("gcc", "clang"):
+    pytest.skip("requires gcc or clang")
+
+  def preprocess(prefix: str, name: str) -> str:
+    src = tmp_path / f"{name}.c"
+    src.write_text(prefix + c_backend.PRELUDE)
+    proc = toolchain._run([*tc.cc, "-E", "-P", str(src)], 30)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout
+
+  worker_no_gemm = preprocess("#define PARAKEET_WORKER_UNIT\n", "worker_no_gemm")
+  assert "parakeet_alloc(" in worker_no_gemm
+  assert "parakeet_cpu_pool_alloc(align, size)" not in worker_no_gemm
+  assert "parakeet_micro_gemm_f32" not in worker_no_gemm
+  assert "parakeet_dev_release_n(" in worker_no_gemm
+
+  entry_no_gemm = preprocess("#define PARAKEET_ENTRY_UNIT\n", "entry_no_gemm")
+  assert "parakeet_cpu_pool_alloc(align, size)" in entry_no_gemm
+  assert "parakeet_micro_gemm_f32" not in entry_no_gemm
+
+  entry_gemm = preprocess("#define PARAKEET_POOL_GEMM\n#define PARAKEET_ENTRY_UNIT\n", "entry_gemm")
+  assert "parakeet_micro_gemm_f32" in entry_gemm
+  assert "parakeet_gemm_acc(" in entry_gemm
+
+  standalone = preprocess("", "standalone")
+  assert "parakeet_cpu_pool_alloc(align, size)" in standalone
+  assert "parakeet_micro_gemm_f32" in standalone
 
 
 def test_lazy_kernel_plan_source_and_dataclass_replace():
@@ -139,6 +219,7 @@ def test_lazy_kernel_plan_source_and_dataclass_replace():
   assert p2.source == s1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator is POSIX-only")
 def test_cuda_wmma_cublas_plan_stays_lazy_under_defer_cublas(monkeypatch):
   """Dense CUDA WMMA GEMM plans must not materialize C++ source when cuBLASLt handles them."""
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
@@ -273,6 +354,7 @@ def test_outline_incremental_index_facts_and_last_non_incref(monkeypatch):
   assert opt_calls <= 1
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulator is POSIX-only")
 def test_compact_cuda_host_emitter_elides_dead_data_ptrs_and_batches_releases(monkeypatch):
   """CUDA HostEmitter omits unused _d locals, uses unified dev alloc helpers, and matches CPU."""
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")

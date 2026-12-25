@@ -624,12 +624,22 @@ typedef struct parakeet_call {
 
 #define PARAKEET_ERR_MEMORY (-1)
 
-PARAKEET_OUTLINE void parakeet_fail(parakeet_call* rt, int32_t id, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
+#if defined(PARAKEET_ENTRY_UNIT) || defined(PARAKEET_WORKER_UNIT)
+#define PARAKEET_SUPPORT_FN __attribute__((visibility("hidden")))
+#else
+#define PARAKEET_SUPPORT_FN PARAKEET_OUTLINE
+#endif
+
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN void parakeet_fail(parakeet_call* rt, int32_t id, int64_t a0, int64_t a1, int64_t a2, int64_t a3);
+#else
+PARAKEET_SUPPORT_FN void parakeet_fail(parakeet_call* rt, int32_t id, int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
   if (parakeet_atomic_cas(&rt->err_code, 0, 1)) {
     rt->err_id = id;
     rt->err_args[0] = a0; rt->err_args[1] = a1; rt->err_args[2] = a2; rt->err_args[3] = a3;
   }
 }
+#endif
 
 /* A split CPU build still has just one pool, lock and destructor per module. */
 #if defined(PARAKEET_WORKER_UNIT)
@@ -807,7 +817,22 @@ PARAKEET_POOL_LINKAGE void parakeet_cpu_pool_free(void* p, size_t size) {
 }
 #endif
 
-PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero);
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev);
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev);
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero);
+PARAKEET_SUPPORT_FN void parakeet_ensure_zero(parakeet_buf* b);
+PARAKEET_INLINE void parakeet_incref(parakeet_buf* b) {
+  if (b) parakeet_atomic_add(&b->refcount, 1);
+}
+PARAKEET_SUPPORT_FN void parakeet_drop(parakeet_buf* b);
+PARAKEET_SUPPORT_FN void parakeet_release(parakeet_buf** pb);
+typedef int32_t (*parakeet_device_fn_early)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
+PARAKEET_SUPPORT_FN int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b);
+PARAKEET_SUPPORT_FN void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io);
+#else
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
   if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
@@ -833,7 +858,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, 
   return b;
 }
 
-PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_slot(parakeet_call* rt, parakeet_buf* b, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
   if (allow_dev && rt->device) {
     if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
       parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
@@ -854,7 +879,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_slot(parakeet_call* rt, parake
   return parakeet_alloc(rt, count, itemsize, zero);
 }
 
-PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_t count, int64_t itemsize, int zero, int32_t slot_id, int allow_dev) {
   if (allow_dev && rt->device) {
     if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
     if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
@@ -881,7 +906,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_heap(parakeet_call* rt, int64_
   return parakeet_alloc(rt, count, itemsize, zero);
 }
 
-PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (rt->device && rt->dev_out_ok && count > 0) {
     if (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize) {
       parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
@@ -909,7 +934,7 @@ PARAKEET_OUTLINE parakeet_buf* parakeet_alloc_dev_out(parakeet_call* rt, int64_t
   return parakeet_alloc(rt, count, itemsize, zero);
 }
 
-PARAKEET_OUTLINE void parakeet_ensure_zero(parakeet_buf* b) {
+PARAKEET_SUPPORT_FN void parakeet_ensure_zero(parakeet_buf* b) {
   if (b && (b->flags & PARAKEET_LAZY_ZERO)) {
     if (b->data && !(b->flags & PARAKEET_DEV_ONLY) && b->nbytes > 0) memset(b->data, 0, (size_t)b->nbytes);
     b->flags &= ~PARAKEET_LAZY_ZERO;
@@ -920,26 +945,24 @@ PARAKEET_INLINE void parakeet_incref(parakeet_buf* b) {
   if (b) parakeet_atomic_add(&b->refcount, 1);
 }
 
-PARAKEET_OUTLINE void parakeet_drop(parakeet_buf* b) {
+PARAKEET_SUPPORT_FN void parakeet_drop(parakeet_buf* b) {
   if (b && parakeet_atomic_add(&b->refcount, -1) == 0 && !(b->flags & PARAKEET_EXTERNAL)) {
     if (!(b->flags & PARAKEET_DEV_ONLY)) parakeet_cpu_pool_free(b->data, (size_t)(b->nbytes > 0 ? b->nbytes : 0));
     if (!(b->flags & PARAKEET_STACK_HDR)) free(b);
   }
 }
 
-PARAKEET_OUTLINE void parakeet_release(parakeet_buf** pb) {
+PARAKEET_SUPPORT_FN void parakeet_release(parakeet_buf** pb) {
   parakeet_buf* b = *pb;
   if (b) { *pb = NULL; parakeet_drop(b); }
 }
 
-#ifndef PARAKEET_WORKER_UNIT
 /* Called from Python when the last NumPy view of a result goes away. */
 PARAKEET_EXPORT void parakeet_decref(void* b) { parakeet_drop((parakeet_buf*)b); }
-#endif
 
 typedef int32_t (*parakeet_device_fn_early)(int32_t kernel, void* ctx, int64_t total, int64_t nchunks);
 
-PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
+PARAKEET_SUPPORT_FN int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
   if (!b || !(b->flags & PARAKEET_DEV_ONLY)) return 1;
   size_t size = (size_t)(b->nbytes > 0 ? b->nbytes : 1);
   size_t align = size >= PARAKEET_PAGE ? PARAKEET_PAGE : 64;
@@ -958,7 +981,7 @@ PARAKEET_OUTLINE int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b) {
   return 1;
 }
 
-PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io) {
+PARAKEET_SUPPORT_FN void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io) {
   int k;
   if (!b) b = parakeet_alloc(rt, 0, 1, 0);
   if (PARAKEET_UNLIKELY(b && (b->flags & PARAKEET_DEV_ONLY))) {
@@ -978,6 +1001,7 @@ PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parake
   io[1] = (int64_t)(intptr_t)b;
   io[2] = b ? (int64_t)(intptr_t)b->data : 0;
 }
+#endif
 
 /* ---- scalar helpers ----------------------------------------------------- */
 @@HELPERS@@
@@ -987,7 +1011,12 @@ PARAKEET_OUTLINE void parakeet_export(parakeet_call* rt, parakeet_buf* b, parake
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
 
-PARAKEET_OUTLINE int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device) {
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device);
+PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_enter(parakeet_call* rt);
+PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_exit(parakeet_call* rt);
+#else
+PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device) {
   int64_t want, size;
   if (total <= 0) return 0;
   if (on_device && rt->device && total >= rt->gpu_min) {
@@ -1044,7 +1073,7 @@ typedef int (*parakeet_blas_get_nt_fn)(void);
 typedef void (*parakeet_blas_set_nt_fn)(int);
 
 /* Refcounted process-wide single-thread BLAS scope (ctrl = {get_fn, set_fn, lock, depth, saved_nt}). */
-PARAKEET_OUTLINE void parakeet_blas_single_thread_enter(parakeet_call* rt) {
+PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_enter(parakeet_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (!ctrl || !ctrl[0] || !ctrl[1]) return;
   volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
@@ -1058,7 +1087,7 @@ PARAKEET_OUTLINE void parakeet_blas_single_thread_enter(parakeet_call* rt) {
   parakeet_atomic_cas(lk, 1, 0);
 }
 
-PARAKEET_OUTLINE void parakeet_blas_single_thread_exit(parakeet_call* rt) {
+PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_exit(parakeet_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
   if (!ctrl || !ctrl[0] || !ctrl[1]) return;
   volatile int32_t* lk = (volatile int32_t*)&ctrl[2];
@@ -1071,7 +1100,24 @@ PARAKEET_OUTLINE void parakeet_blas_single_thread_exit(parakeet_call* rt) {
   }
   parakeet_atomic_cas(lk, 1, 0);
 }
+#endif
 
+/* Only include dense/micro GEMM helpers when building standalone or a GEMM module;
+   non-GEMM modules and GPU host wrappers skip compiling 400 lines of AVX micro-kernels. */
+#if defined(PARAKEET_POOL_GEMM) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
+#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
+__attribute__((visibility("hidden"))) int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                           parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                           parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                           int64_t m, int64_t n, int64_t k);
+__attribute__((visibility("hidden"))) int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
+                           int64_t lda, int64_t ta, parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                           int64_t m, int64_t n, int64_t k);
+__attribute__((visibility("hidden"))) int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
+                                     parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
+                                     parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
+                                     int64_t m, int64_t n, int64_t k);
+#else
 /* C = op(A) op(B) through the BLAS found at run time: C is m x n and
    contiguous, A and B are row-major with leading dimensions lda and ldb,
    taken transposed when ta / tb are set. */
@@ -1143,9 +1189,6 @@ PARAKEET_OUTLINE
 int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, parakeet_buf* a, int64_t a_off,
                            int64_t lda, int64_t ta, parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                            int64_t m, int64_t n, int64_t k)
-#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
-;
-#else
 {
   parakeet_ensure_zero(c); parakeet_ensure_zero(a); parakeet_ensure_zero(b);
   int64_t item = dbl ? 8 : 4;
@@ -1236,16 +1279,9 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
   parakeet_gemm_call(fn, rt->blas, dbl, cp, n, ap, lda, ta, bp, ldb, tb, m, n, k);
   return 1;
 }
-#endif
 
 /* Pure compiled register-blocked micro-GEMM fallback for C = op(A) op(B) + beta * C.
    Used when BLAS is disabled (blas=False) or unavailable inside tiled CPU kernels. */
-#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
-__attribute__((visibility("hidden"))) int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
-                                     parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
-                                     parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
-                                     int64_t m, int64_t n, int64_t k);
-#else
 #define PARAKEET_DEF_MICRO_GEMM(T, SFX) \
 static void parakeet_micro_gemm_##SFX( \
     T* c, int64_t ldc, int64_t beta_one, \
@@ -1467,6 +1503,7 @@ int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64
   return 1;
 }
 #endif
+#endif
 
 /* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
 #if defined(PARAKEET_WORKER_UNIT)
@@ -1563,16 +1600,25 @@ typedef int32_t (*parakeet_device_fn)(int32_t kernel, void* ctx, int64_t total, 
 /* Arrays stay on the device between the loops of one call.  Before host code
    reads or writes array memory it brings the host copies up to date; before
    it frees a buffer it tells the device to drop its copy. */
-PARAKEET_OUTLINE void parakeet_dev_flush(parakeet_call* rt) {
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN void parakeet_dev_flush(parakeet_call* rt);
+PARAKEET_SUPPORT_FN void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b);
+PARAKEET_SUPPORT_FN void parakeet_dev_release(parakeet_call* rt, parakeet_buf** pb);
+PARAKEET_SUPPORT_FN void parakeet_release_n(parakeet_buf*** pbs, int n);
+PARAKEET_SUPPORT_FN void parakeet_dev_release_n(parakeet_call* rt, parakeet_buf*** pbs, int n);
+PARAKEET_SUPPORT_FN void parakeet_dev_submit(parakeet_call* rt);
+PARAKEET_SUPPORT_FN void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write);
+#else
+PARAKEET_SUPPORT_FN void parakeet_dev_flush(parakeet_call* rt) {
   rt->dev_live = 0;
   if (rt->device && ((parakeet_device_fn)rt->device)(-1, rt, 0, 0) != 0) {
     if (!rt->err_code) { rt->err_id = -2; rt->err_code = 1; }
   }
 }
-PARAKEET_OUTLINE void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b) {
+PARAKEET_SUPPORT_FN void parakeet_dev_forget(parakeet_call* rt, parakeet_buf* b) {
   if (b && b->refcount == 1 && !(b->flags & PARAKEET_EXTERNAL) && rt->device) ((parakeet_device_fn)rt->device)(-2, b->data, 0, 0);
 }
-PARAKEET_OUTLINE void parakeet_dev_release(parakeet_call* rt, parakeet_buf** pb) {
+PARAKEET_SUPPORT_FN void parakeet_dev_release(parakeet_call* rt, parakeet_buf** pb) {
   parakeet_buf* b = *pb;
   if (b) {
     if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_forget(rt, b);
@@ -1580,22 +1626,23 @@ PARAKEET_OUTLINE void parakeet_dev_release(parakeet_call* rt, parakeet_buf** pb)
     parakeet_drop(b);
   }
 }
-PARAKEET_OUTLINE void parakeet_release_n(parakeet_buf*** pbs, int n) {
+PARAKEET_SUPPORT_FN void parakeet_release_n(parakeet_buf*** pbs, int n) {
   for (int i = 0; i < n; ++i) parakeet_release(pbs[i]);
 }
-PARAKEET_OUTLINE void parakeet_dev_release_n(parakeet_call* rt, parakeet_buf*** pbs, int n) {
+PARAKEET_SUPPORT_FN void parakeet_dev_release_n(parakeet_call* rt, parakeet_buf*** pbs, int n) {
   for (int i = 0; i < n; ++i) parakeet_dev_release(rt, pbs[i]);
 }
-PARAKEET_OUTLINE void parakeet_dev_submit(parakeet_call* rt) {
+PARAKEET_SUPPORT_FN void parakeet_dev_submit(parakeet_call* rt) {
   if (rt->device) ((parakeet_device_fn)rt->device)(-7, NULL, 0, 0);
 }
-PARAKEET_OUTLINE void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write) {
+PARAKEET_SUPPORT_FN void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write) {
   if (b && b->data && b->nbytes > 0 && rt->device) {
     if (((parakeet_device_fn)rt->device)(write ? -4 : -3, b->data, b->nbytes, 0) != 0) {
       if (!rt->err_code) { rt->err_id = -2; rt->err_code = 1; }
     }
   }
 }
+#endif
 #define PARAKEET_DEV_SYNC(rt) do { if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_flush(rt); } while (0)
 #define PARAKEET_DEV_SYNC_READ(rt, b) do { if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b); if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_sync_buf(rt, b, 0); if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b); } while (0)
 #define PARAKEET_DEV_SYNC_WRITE(rt, b) do { if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, b); if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_sync_buf(rt, b, 1); if (PARAKEET_UNLIKELY((b) && ((b)->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(b); } while (0)
@@ -1949,7 +1996,10 @@ int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_b
 }
 #endif
 
-PARAKEET_OUTLINE void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks) {
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks);
+#else
+PARAKEET_SUPPORT_FN void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;
   if (PARAKEET_UNLIKELY(rt->err_code)) return;
   if (nchunks > 1 && rt->nthreads > 1 && rt->parfor) {
@@ -1958,6 +2008,7 @@ PARAKEET_OUTLINE void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn 
   }
   for (c = 0; c < nchunks; c++) fn(ctx, c);
 }
+#endif
 """
 
 PRELUDE = _PRELUDE_TEMPLATE.replace(

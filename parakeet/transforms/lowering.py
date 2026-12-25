@@ -8208,7 +8208,12 @@ def lower(
   blas_ctx: _BlasCtx | None = None
   if _cpu_blas_enabled(fn, target, blas):
     from .analysis import BufferInfo, IndexFacts
+    from .analysis_context import current_analysis_context
 
+    if ctx is None:
+      active = current_analysis_context()
+      if active is not None and active.fn is fn:
+        ctx = active
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.index_facts if ctx is not None else IndexFacts.from_function(fn)
     blas_ctx = _BlasCtx(True, binfo, facts, profile=target)

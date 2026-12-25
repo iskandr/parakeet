@@ -842,6 +842,12 @@ def _schedule_block(
 
 def schedule_ops(fn: ir.Function, options=None, target=None, ctx=None) -> None:
   """Attach a target-aware :class:`OpSchedule` to every operator in ``fn``."""
+  from .analysis_context import current_analysis_context
+
+  if ctx is None:
+    active = current_analysis_context()
+    if active is not None and active.fn is fn:
+      ctx = active
   if target is None and options is not None:
     target = getattr(options, "target", None)
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))

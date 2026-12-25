@@ -361,6 +361,32 @@ def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path, support: Pa
     return False
 
 
+def _worker_tc_key(tc: Toolchain, uses_gemm: bool) -> str:
+  return hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags, "1" if uses_gemm else "0"]).encode()).hexdigest()[:12]
+
+
+def has_cached_worker(syms: list[str], *, uses_gemm: bool = False) -> bool:
+  """Return True if at least one canonical CPU worker ``.o`` in ``syms`` is already on disk."""
+  if not syms or os.name == "nt":
+    return False
+  try:
+    tc = get_toolchain()
+  except BackendUnavailable:
+    return False
+  if tc.kind not in ("gcc", "clang"):
+    return False
+  cdir = cache_dir()
+  w_tc_key = _worker_tc_key(tc, uses_gemm)
+  for sym in syms:
+    p = cdir / f"{sym}_{w_tc_key}.o"
+    try:
+      if p.is_file() and p.stat().st_size > 0:
+        return True
+    except OSError:
+      pass
+  return False
+
+
 def _compile_split_workers(
   tc: Toolchain,
   entry_src: str,
@@ -390,9 +416,7 @@ def _compile_split_workers(
     return False
 
   cdir = cache_dir()
-  w_tc_key = hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags, "1" if uses_gemm else "0"]).encode()).hexdigest()[
-    :12
-  ]
+  w_tc_key = _worker_tc_key(tc, uses_gemm)
   worker_pre = _pch_flags(tc, worker_pch)
   entry_pre = _pch_flags(entry_tc, entry_pch)
 
