@@ -1299,6 +1299,59 @@ class Rolling:
 
   series: Series
   window: Any
+  min_periods: Any = None
+
+  def _apply_min_periods(self, x, valid, w, mp, agg_kind: str, ddof: int):
+    n = len(x)
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+      lo = i + 1 - w if i + 1 > w else 0
+      cnt = 0
+      if agg_kind == "sum" or agg_kind == "mean":
+        acc = 0.0
+        for j in range(lo, i + 1):
+          xj = x[j]
+          ok = (valid[j] if valid is not None else True) and np.isfinite(xj)
+          if ok:
+            acc += xj
+            cnt += 1
+        if cnt < mp:
+          out[i] = np.nan
+        elif agg_kind == "sum":
+          out[i] = acc
+        else:
+          out[i] = acc / float(cnt) if cnt > 0 else np.nan
+      elif agg_kind == "min" or agg_kind == "max":
+        best = np.inf if agg_kind == "min" else -np.inf
+        for j in range(lo, i + 1):
+          xj = x[j]
+          ok = (valid[j] if valid is not None else True) and np.isfinite(xj)
+          if ok:
+            if agg_kind == "min":
+              if xj < best:
+                best = xj
+            else:
+              if xj > best:
+                best = xj
+            cnt += 1
+        out[i] = best if cnt >= mp and cnt > 0 else np.nan
+      else:
+        mean_v = 0.0
+        m2 = 0.0
+        for j in range(lo, i + 1):
+          xj = x[j]
+          ok = (valid[j] if valid is not None else True) and np.isfinite(xj)
+          if ok:
+            cnt += 1
+            delta = xj - mean_v
+            mean_v += delta / float(cnt)
+            m2 += delta * (xj - mean_v)
+        if cnt < mp or cnt <= ddof:
+          out[i] = np.nan
+        else:
+          vv = m2 / float(cnt - ddof)
+          out[i] = np.sqrt(vv) if agg_kind == "std" else vv
+    return out
 
   def _apply(self, agg_kind: str, ddof: int = 1):
     w = self.window
@@ -1308,6 +1361,20 @@ class Rolling:
     n = len(vals)
     is_masked = isinstance(vals, MaskedArray)
     data = vals.data if is_masked else vals
+    if self.min_periods is not None:
+      mp = int(self.min_periods)
+      if mp < 0:
+        raise ValueError("min_periods must be >= 0")
+      if isinstance(w, (int, np.integer)) and mp > int(w):
+        raise ValueError(f"min_periods {mp} must be <= window {int(w)}")
+      x_raw = data.astype(np.float64)
+      x = np.where(np.isfinite(x_raw), x_raw, np.nan) if data.dtype.kind == "f" else x_raw
+      valid = vals.valid if is_masked else None
+      out_d = self._apply_min_periods(x, valid, w, mp, agg_kind, ddof)
+      if is_masked:
+        out_v = ~np.isnan(out_d)
+        return Series(MaskedArray(out_d, out_v), self.series.name, self.series.index)
+      return Series(out_d, self.series.name, self.series.index)
     if isinstance(w, (int, np.integer)) and int(w) == 0:
       fill = 0.0 if agg_kind == "sum" else np.nan
       out_d = _pimap(lambda i: fill, n)
@@ -1384,7 +1451,7 @@ class Rolling:
 
 @dataclass(frozen=True)
 class EWM:
-  """Exponentially weighted moving view over a :class:`Series` (``adjust=False``).
+  """Exponentially weighted moving view over a :class:`Series` (``adjust=False`` or ``adjust=True``).
 
   Emits canonical first-order affine recurrences ``s = a_t * s + b_t`` that
   lower to chunkwise parallel affine prefix scans across CPU cores and
@@ -1395,10 +1462,39 @@ class EWM:
 
   series: Series
   alpha: Any
+  adjust: bool = False
+  min_periods: int = 0
 
   def mean(self):
     vals = self.series.values
-    if isinstance(vals, MaskedArray):
+    is_masked = isinstance(vals, MaskedArray)
+    req = self.min_periods if self.min_periods > 1 else 1
+    if self.adjust:
+      x = vals.data if is_masked else vals
+      n = len(x)
+      out = np.empty(n, dtype=np.result_type(x, np.float32))
+      if n == 0:
+        if is_masked:
+          return Series(MaskedArray(out, np.empty(0, dtype=np.bool_)), self.series.name, self.series.index)
+        return Series(out, self.series.name, self.series.index)
+      valid = vals.valid if is_masked else (~np.isnan(x) if x.dtype.kind == "f" else np.ones(n, dtype=np.bool_))
+      a = float(self.alpha)
+      decay = 1.0 - a
+      cnt = np.cumsum(valid.astype(np.int64))
+      num = 0.0
+      den = 0.0
+      for t in range(n):
+        v_t = valid[t]
+        raw_x = x[t] * 1.0 if v_t else 0.0
+        num = decay * num + raw_x
+        den = decay * den + (1.0 if v_t else 0.0)
+        out[t] = (num / den) if (cnt[t] >= req and den > 0.0) else np.nan
+      if is_masked:
+        out_valid = cnt >= req
+        return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
+      return Series(out, self.series.name, self.series.index)
+
+    if is_masked:
       x = vals.data
       valid = vals.valid
       n = len(x)
@@ -1419,8 +1515,8 @@ class EWM:
         b_v = raw_x if is_first else a * raw_x
         b_t = b_v if v_t else 0.0
         s = a_t * s + b_t
-        out[t] = s if c_t > 0 else np.nan
-      out_valid = cnt > 0
+        out[t] = s if c_t >= req else np.nan
+      out_valid = cnt >= req
       return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
     x = vals
     n = len(x)
@@ -1434,7 +1530,7 @@ class EWM:
       xt = x[t] * 1.0
       b_t = xt if t == 0 else a * xt
       s = decay * s + b_t
-      out[t] = s
+      out[t] = s if (t + 1) >= req else np.nan
     return Series(out, self.series.name, self.series.index)
 
   def var(self, bias: bool = False):
@@ -2062,13 +2158,13 @@ class Series:
     col_name = self.name if self.name else "value"
     return DataFrame(Table({"index": np.arange(len(self.values), dtype=np.int64), col_name: self.values}))
 
-  def rolling(self, window):
-    return Rolling(self, window)
+  def rolling(self, window, min_periods=None):
+    return Rolling(self, window, min_periods=min_periods)
 
   def expanding(self, min_periods=1):
     return Expanding(self, min_periods)
 
-  def ewm(self, alpha=None, *, span=None, halflife=None, com=None):
+  def ewm(self, alpha=None, *, span=None, halflife=None, com=None, adjust: bool = False, min_periods: int = 0):
     n_spec = (alpha is not None) + (span is not None) + (halflife is not None) + (com is not None)
     if n_spec > 1:
       raise ValueError("ewm() accepts at most one of alpha, span, halflife, or com")
@@ -2082,7 +2178,7 @@ class Series:
       a = 1.0 - np.exp(-np.log(2.0) / halflife)
     else:
       a = 0.5
-    return EWM(self, a)
+    return EWM(self, a, adjust=adjust, min_periods=min_periods)
 
   def between(self, left, right, inclusive: str = "both"):
     if inclusive == "both":

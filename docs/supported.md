@@ -59,20 +59,20 @@ or `import parakeet.numpy as pnp`).
 | `np.isin` | `np.isscalar` | `np.linspace` | `np.logspace` |
 | `np.matmul` | `np.matrix_transpose` | `np.max` | `np.mean` |
 | `np.median` | `np.meshgrid` | `np.min` | `np.mod` |
-| `np.moveaxis` | `np.nanmax` | `np.nanmean` | `np.nanmin` |
-| `np.nanstd` | `np.nansum` | `np.nanvar` | `np.ndim` |
-| `np.nonzero` | `np.ones` | `np.ones_like` | `np.outer` |
-| `np.pad` | `np.percentile` | `np.permute_dims` | `np.pow` |
-| `np.prod` | `np.promote_types` | `np.quantile` | `np.ravel` |
-| `np.real` | `np.repeat` | `np.reshape` | `np.result_type` |
-| `np.roll` | `np.round` | `np.searchsorted` | `np.select` |
-| `np.shape` | `np.size` | `np.sort` | `np.split` |
-| `np.squeeze` | `np.stack` | `np.std` | `np.sum` |
-| `np.swapaxes` | `np.take` | `np.tensordot` | `np.tile` |
-| `np.trace` | `np.transpose` | `np.tril` | `np.triu` |
-| `np.true_divide` | `np.unique` | `np.var` | `np.vdot` |
-| `np.vsplit` | `np.vstack` | `np.where` | `np.zeros` |
-| `np.zeros_like` |  |  |  |
+| `np.moveaxis` | `np.nanmax` | `np.nanmean` | `np.nanmedian` |
+| `np.nanmin` | `np.nanprod` | `np.nanstd` | `np.nansum` |
+| `np.nanvar` | `np.ndim` | `np.nonzero` | `np.ones` |
+| `np.ones_like` | `np.outer` | `np.pad` | `np.percentile` |
+| `np.permute_dims` | `np.pow` | `np.prod` | `np.promote_types` |
+| `np.quantile` | `np.ravel` | `np.real` | `np.repeat` |
+| `np.reshape` | `np.result_type` | `np.roll` | `np.round` |
+| `np.searchsorted` | `np.select` | `np.shape` | `np.size` |
+| `np.sort` | `np.split` | `np.squeeze` | `np.stack` |
+| `np.std` | `np.sum` | `np.swapaxes` | `np.take` |
+| `np.tensordot` | `np.tile` | `np.trace` | `np.transpose` |
+| `np.tril` | `np.triu` | `np.true_divide` | `np.unique` |
+| `np.var` | `np.vdot` | `np.vsplit` | `np.vstack` |
+| `np.where` | `np.zeros` | `np.zeros_like` |  |
 
 ## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)
 
@@ -80,10 +80,11 @@ or `import parakeet.numpy as pnp`).
 |---|---|---|---|
 | `np.linalg.cholesky` | `np.linalg.det` | `np.linalg.eigh` | `np.linalg.eigvalsh` |
 | `np.linalg.inv` | `np.linalg.lstsq` | `np.linalg.norm` | `np.linalg.pinv` |
-| `np.linalg.qr` | `np.linalg.solve` | `np.linalg.svd` | `np.random.normal` |
-| `np.random.permutation` | `np.random.rand` | `np.random.randint` | `np.random.randn` |
-| `np.random.random` | `np.random.random_sample` | `np.random.ranf` | `np.random.sample` |
-| `np.random.seed` | `np.random.shuffle` | `np.random.standard_normal` | `np.random.uniform` |
+| `np.linalg.qr` | `np.linalg.slogdet` | `np.linalg.solve` | `np.linalg.svd` |
+| `np.random.normal` | `np.random.permutation` | `np.random.rand` | `np.random.randint` |
+| `np.random.randn` | `np.random.random` | `np.random.random_sample` | `np.random.ranf` |
+| `np.random.sample` | `np.random.seed` | `np.random.shuffle` | `np.random.standard_normal` |
+| `np.random.uniform` |  |  |  |
 
 ## SciPy wrapper (`parakeet.scipy`)
 
