@@ -101,7 +101,7 @@ def test_loop_indexing_discovers_independent_delayed_arrays_together(monkeypatch
   from parakeet.frontend.elab import Elaborator
 
   @par.jit
-  def indexed(a, indices):
+  def indexed_direct(a, indices):
     b = a + 1
     c = a * 2
     d = a - 3
@@ -110,6 +110,15 @@ def test_loop_indexing_discovers_independent_delayed_arrays_together(monkeypatch
     for i in range(len(indices)):
       j = indices[i]
       out[i] = b[j] + c[j] - d[j] + e[j]
+    return out
+
+  @par.jit
+  def indexed_indirect(a, indices):
+    arrs = (a + 1, a * 2, a - 3, a * a)
+    out = np.empty_like(indices)
+    for i in range(len(indices)):
+      j = indices[i]
+      out[i] = arrs[0][j] + arrs[1][j] - arrs[2][j] + arrs[3][j]
     return out
 
   attempts = []
@@ -123,10 +132,17 @@ def test_loop_indexing_discovers_independent_delayed_arrays_together(monkeypatch
   a = np.arange(32, dtype=np.int64)
   indices = np.array([3, -1, 2, 1, 3])
   with par.options(backend="c", bounds_check=True):
-    np.testing.assert_array_equal(indexed(a, indices), indexed.fn(a, indices))
+    # Direct local loop-read arrays are materialized proactively on Pass 1 (0 restarts).
+    np.testing.assert_array_equal(indexed_direct(a, indices), indexed_direct.fn(a, indices))
+    assert attempts == [0]
+    with pytest.raises(IndexError):
+      indexed_direct(a, indices + 32)
+    # Dynamically discovered delayed arrays inside a container still batch all 4 in 1 restart.
+    attempts.clear()
+    np.testing.assert_array_equal(indexed_indirect(a, indices), indexed_indirect.fn(a, indices))
     assert attempts == [0, 4]
     with pytest.raises(IndexError):
-      indexed(a, indices + 32)
+      indexed_indirect(a, indices + 32)
 
 
 def test_index_discovery_preserves_snapshot_and_early_return():
