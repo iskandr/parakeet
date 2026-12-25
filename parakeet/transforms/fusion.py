@@ -1869,6 +1869,48 @@ def fuse_filters(fn: ir.Function, options, ctx=None) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _combiner_struct_expr(e: Expr, vmap: dict[int, object]) -> object:
+  if isinstance(e, Var):
+    return vmap.get(e.uid, ("F", e.uid, e.type.strong.name))
+  if isinstance(e, Const):
+    val = e.value
+    if isinstance(val, float) and math.isnan(val):
+      return ("C", "nan", e.type.strong.name)
+    return ("C", val, e.type.strong.name)
+  if isinstance(e, ir.Cast):
+    return ("Cast", e.type.strong.name, _combiner_struct_expr(e.arg, vmap))
+  if isinstance(e, ir.Prim):
+    return ("P", e.op, e.type.strong.name, tuple(_combiner_struct_expr(a, vmap) for a in e.args))
+  return ("O", type(e).__name__, id(e))
+
+
+def _combiner_struct_block(stmts: list[ir.Stmt], vmap: dict[int, object], nxt: list[int]) -> tuple:
+  items: list[object] = []
+  for st in stmts:
+    if isinstance(st, Assign):
+      rhs = _combiner_struct_expr(st.value, vmap)
+      slot = vmap.get(st.var.uid)
+      if slot is None:
+        slot = ("T", nxt[0], st.var.type.strong.name)
+        nxt[0] += 1
+        vmap[st.var.uid] = slot
+      items.append(("A", slot, rhs))
+    elif isinstance(st, ir.If):
+      items.append(
+        (
+          "I",
+          _combiner_struct_expr(st.cond, vmap),
+          _combiner_struct_block(st.then, vmap, nxt),
+          _combiner_struct_block(st.orelse, vmap, nxt),
+        )
+      )
+    elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
+      continue
+    else:
+      items.append(("X", type(st).__name__))
+  return tuple(items)
+
+
 def _combiner_struct_key(
   block: list[ir.Stmt],
   left_vars: list[Var],
@@ -1881,41 +1923,11 @@ def _combiner_struct_key(
   for i, v in enumerate(right_vars):
     vmap[v.uid] = ("R", i, v.type.strong.name)
   nxt = [0]
-
-  def _ek(e: Expr) -> object:
-    if isinstance(e, Var):
-      return vmap.get(e.uid, ("F", e.uid, e.type.strong.name))
-    if isinstance(e, Const):
-      val = e.value
-      if isinstance(val, float) and math.isnan(val):
-        return ("C", "nan", e.type.strong.name)
-      return ("C", val, e.type.strong.name)
-    if isinstance(e, ir.Cast):
-      return ("Cast", e.type.strong.name, _ek(e.arg))
-    if isinstance(e, ir.Prim):
-      return ("P", e.op, e.type.strong.name, tuple(_ek(a) for a in e.args))
-    return ("O", type(e).__name__, id(e))
-
-  def _bk(stmts: list[ir.Stmt]) -> tuple:
-    items: list[object] = []
-    for st in stmts:
-      if isinstance(st, Assign):
-        rhs = _ek(st.value)
-        slot = vmap.get(st.var.uid)
-        if slot is None:
-          slot = ("T", nxt[0], st.var.type.strong.name)
-          nxt[0] += 1
-          vmap[st.var.uid] = slot
-        items.append(("A", slot, rhs))
-      elif isinstance(st, ir.If):
-        items.append(("I", _ek(st.cond), _bk(st.then), _bk(st.orelse)))
-      elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
-        continue
-      else:
-        items.append(("X", type(st).__name__))
-    return tuple(items)
-
-  return (tuple(v.type.strong.name for v in left_vars), _bk(block), tuple(_ek(e) for e in out_exprs))
+  return (
+    tuple(v.type.strong.name for v in left_vars),
+    _combiner_struct_block(block, vmap, nxt),
+    tuple(_combiner_struct_expr(e, vmap) for e in out_exprs),
+  )
 
 
 def _analyze_combiner_cached(
@@ -4067,7 +4079,7 @@ def _commit_row_stores(
       remaining = binfo.readers.get(uid, 0) - repl_counts.get(uid, 0)
       if remaining > 0 or uid in binfo.escapes:
         out.append(ir.Store(t.buf, t.index, v))
-      else:
+      elif binfo.store_counts.get(uid, 0) == 1:
         gone.add(uid)
     elif isinstance(t, ir.Store) and t.buf.uid in overwritten_uids:
       continue

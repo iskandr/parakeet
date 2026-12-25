@@ -9046,6 +9046,12 @@ def _try_fuse_pairwise_producer(
       if any(isinstance(t, IndexReduce) for t in refs_cand.body):
         match = _match_pairwise_fold(s_cur, info, only_uncarried=only_uncarried)
         if match is not None:
+          if not s_cur.parallel:
+            ref_info, ref_deps = local_f.dim_info(match[0].shape[0])
+            if ref_info.hi is not None and ref_info.hi <= 8:
+              if ref_deps:
+                local_f.commit_dim_guards(ref_deps)
+              return absorbed_indices, absorbed_bufs, [s_cur]
           if not options.target.is_gpu:
             return (
               absorbed_indices,
@@ -9081,6 +9087,12 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
     for s in block:
       local_f.record_stmt(s)
       match = _match_pairwise_fold(s, info, only_uncarried=only_uncarried) if isinstance(s, IndexMap) else None
+      if match is not None and not s.parallel:
+        ref_info, ref_deps = local_f.dim_info(match[0].shape[0])
+        if ref_info.hi is not None and ref_info.hi <= 8:
+          if ref_deps:
+            local_f.commit_dim_guards(ref_deps)
+          match = None
       if match is not None:
         if not options.target.is_gpu:
           out.append(_tile_pairwise_cpu(s, *match, facts=local_f, cpu_blas=cpu_blas, cpu_tiled=cpu_tiled))

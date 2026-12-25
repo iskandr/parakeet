@@ -466,6 +466,139 @@ def _rewrite_with_existing_hoisted(e: Expr, hoisted_map: dict[tuple, Var]) -> Ex
   return e
 
 
+def _walk_and_hoist_loop(
+  stmts: list,
+  *,
+  conditional: bool,
+  variant_vars: set[int],
+  written_bufs: set[int],
+  has_opaque_call: bool,
+  local_allocs: set[int],
+  disjoint_params: set[int],
+  alloc_counts: dict[int, tuple],
+  uncond_loads: set[tuple[int, tuple]],
+  uncond_size_indices: set[tuple[tuple, tuple]],
+  hoisted_map: dict[tuple, Var],
+  hoisted_stmts: list[Assign],
+  state: list[bool],
+) -> None:
+  cond_now = conditional
+  for st in stmts:
+    if isinstance(st, Assign):
+      st.value = _hoist_in_expr(
+        st.value,
+        conditional=cond_now,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+    elif isinstance(st, Store):
+      st.index = _hoist_in_expr(
+        st.index,
+        conditional=cond_now,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+      st.value = _hoist_in_expr(
+        st.value,
+        conditional=cond_now,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+    elif isinstance(st, If):
+      st.cond = _hoist_in_expr(
+        st.cond,
+        conditional=cond_now,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+      _walk_and_hoist_loop(
+        st.then,
+        conditional=True,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+      _walk_and_hoist_loop(
+        st.orelse,
+        conditional=True,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+      cond_now = True
+    elif isinstance(st, (Check, ir.Break)):
+      cond_now = True
+    elif isinstance(st, (ForRange, While)):
+      _walk_and_hoist_loop(
+        st.body,
+        conditional=True,
+        variant_vars=variant_vars,
+        written_bufs=written_bufs,
+        has_opaque_call=has_opaque_call,
+        local_allocs=local_allocs,
+        disjoint_params=disjoint_params,
+        alloc_counts=alloc_counts,
+        uncond_loads=uncond_loads,
+        uncond_size_indices=uncond_size_indices,
+        hoisted_map=hoisted_map,
+        hoisted_stmts=hoisted_stmts,
+        state=state,
+      )
+      cond_now = True
+
+
 def _hoist_for_range(
   loop: ForRange,
   local_allocs: set[int],
@@ -499,82 +632,21 @@ def _hoist_for_range(
   hoisted_stmts: list[Assign] = []
   state = [False]
 
-  def _walk_and_hoist(stmts: list, *, conditional: bool) -> None:
-    cond_now = conditional
-    for st in stmts:
-      if isinstance(st, Assign):
-        st.value = _hoist_in_expr(
-          st.value,
-          conditional=cond_now,
-          variant_vars=variant_vars,
-          written_bufs=written_bufs,
-          has_opaque_call=has_opaque_call,
-          local_allocs=local_allocs,
-          disjoint_params=disjoint_params,
-          alloc_counts=alloc_counts,
-          uncond_loads=uncond_loads,
-          uncond_size_indices=uncond_size_indices,
-          hoisted_map=hoisted_map,
-          hoisted_stmts=hoisted_stmts,
-          state=state,
-        )
-      elif isinstance(st, Store):
-        st.index = _hoist_in_expr(
-          st.index,
-          conditional=cond_now,
-          variant_vars=variant_vars,
-          written_bufs=written_bufs,
-          has_opaque_call=has_opaque_call,
-          local_allocs=local_allocs,
-          disjoint_params=disjoint_params,
-          alloc_counts=alloc_counts,
-          uncond_loads=uncond_loads,
-          uncond_size_indices=uncond_size_indices,
-          hoisted_map=hoisted_map,
-          hoisted_stmts=hoisted_stmts,
-          state=state,
-        )
-        st.value = _hoist_in_expr(
-          st.value,
-          conditional=cond_now,
-          variant_vars=variant_vars,
-          written_bufs=written_bufs,
-          has_opaque_call=has_opaque_call,
-          local_allocs=local_allocs,
-          disjoint_params=disjoint_params,
-          alloc_counts=alloc_counts,
-          uncond_loads=uncond_loads,
-          uncond_size_indices=uncond_size_indices,
-          hoisted_map=hoisted_map,
-          hoisted_stmts=hoisted_stmts,
-          state=state,
-        )
-      elif isinstance(st, If):
-        st.cond = _hoist_in_expr(
-          st.cond,
-          conditional=cond_now,
-          variant_vars=variant_vars,
-          written_bufs=written_bufs,
-          has_opaque_call=has_opaque_call,
-          local_allocs=local_allocs,
-          disjoint_params=disjoint_params,
-          alloc_counts=alloc_counts,
-          uncond_loads=uncond_loads,
-          uncond_size_indices=uncond_size_indices,
-          hoisted_map=hoisted_map,
-          hoisted_stmts=hoisted_stmts,
-          state=state,
-        )
-        _walk_and_hoist(st.then, conditional=True)
-        _walk_and_hoist(st.orelse, conditional=True)
-        cond_now = True
-      elif isinstance(st, (Check, ir.Break)):
-        cond_now = True
-      elif isinstance(st, (ForRange, While)):
-        _walk_and_hoist(st.body, conditional=True)
-        cond_now = True
-
-  _walk_and_hoist(loop.body, conditional=False)
+  _walk_and_hoist_loop(
+    loop.body,
+    conditional=False,
+    variant_vars=variant_vars,
+    written_bufs=written_bufs,
+    has_opaque_call=has_opaque_call,
+    local_allocs=local_allocs,
+    disjoint_params=disjoint_params,
+    alloc_counts=alloc_counts,
+    uncond_loads=uncond_loads,
+    uncond_size_indices=uncond_size_indices,
+    hoisted_map=hoisted_map,
+    hoisted_stmts=hoisted_stmts,
+    state=state,
+  )
 
   if not hoisted_stmts:
     return [loop]

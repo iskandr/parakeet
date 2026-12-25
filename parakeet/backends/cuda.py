@@ -2104,6 +2104,8 @@ class CuPyDriver:
     *,
     defer_cublas: bool = False,
     defer_variants: bool = False,
+    shape_hints: dict[str, int] | None = None,
+    sm_count: int = 0,
   ) -> None:
     """Compile all alpha-unique uncompiled CUDA kernels of a module.
 
@@ -2117,43 +2119,80 @@ class CuPyDriver:
     When ``defer_cublas`` is True, dense GEMM plans eligible for ``cuBLASLt``
     skip eager compilation (compiling lazily on demand only if ``cuBLASLt``
     declines a runtime shape/alignment). When ``defer_variants`` is True,
-    multi-variant WMMA plans defer variant compilation until runtime wave
-    selection chooses the single winning tile configuration.
+    non-``cuBLASLt`` multi-variant plans precompile only their single predicted
+    winning tile configuration in parallel across the thread pool, keeping all
+    other tile configurations deferred until runtime wave selection needs them.
     """
     import hashlib
 
     mode = self._effective_compiler()
-    todo: list[tuple[KernelPlan | None, str, str]] = []
+    # Each todo entry is (plan_or_none, canonical_src, cache_key, approx_math)
+    todo: list[tuple[KernelPlan | None, str, str, bool]] = []
     seen_keys: set[str] = set()
     plan_keys: list[tuple[KernelPlan, str]] = []
     var_keys: list[tuple[dict, str]] = []
     for p in plans:
       tiled_meta = p.extra.get("tiled")
+      variants = (tiled_meta.get("variants") or ()) if isinstance(tiled_meta, dict) else ()
       is_cublas = bool(defer_cublas and isinstance(tiled_meta, dict) and "gemm_storage" in tiled_meta)
-      has_multi_vars = bool(
-        defer_variants and isinstance(tiled_meta, dict) and len(tiled_meta.get("variants") or ()) >= 2
-      )
+      has_multi_vars = bool(defer_variants and len(variants) >= 2)
+      am_flag = bool(p.extra.get("approx_math"))
+      am = 1 if am_flag else 0
+
+      if is_cublas:
+        if p.compiled is None:
+          canon = _canonicalize_cuda_kernel(p.source)
+          ckey = f"{mode}:{am}:{canon}"
+          cached = self._cached_kernel(ckey, p)
+          if cached is not None:
+            record_cache_event("kernel_hit")
+            p.compiled = cached
+        continue
+
+      if has_multi_vars:
+        # Predict and precompile ONLY the single winning variant in parallel;
+        # leave all other tile configs untouched/lazy (compiled via -10 if ever chosen).
+        best_idx = _predict_winning_variant(p, shape_hints, sm_count)
+        v = variants[best_idx]
+        if v.get("compiled") is None:
+          vsrc = _materialize_variant_source(v)
+          vcanon = _canonicalize_cuda_kernel(vsrc)
+          vkey = f"{mode}:{am}:{vcanon}"
+          var_keys.append((v, vkey))
+          if best_idx == 0 and p.compiled is None:
+            plan_keys.append((p, vkey))
+          vcached = self._cached_kernel(vkey)
+          if vcached is not None:
+            record_cache_event("kernel_hit")
+            v["compiled"] = vcached
+            if best_idx == 0 and p.compiled is None:
+              p.compiled = vcached
+          elif vkey not in seen_keys:
+            seen_keys.add(vkey)
+            todo.append((None, vcanon, vkey, am_flag))
+        elif best_idx == 0 and p.compiled is None:
+          p.compiled = v["compiled"]
+        continue
+
       if p.compiled is None:
         canon = _canonicalize_cuda_kernel(p.source)
-        am = 1 if p.extra.get("approx_math") else 0
         ckey = f"{mode}:{am}:{canon}"
         cached = self._cached_kernel(ckey, p)
         if cached is not None:
           record_cache_event("kernel_hit")
           p.compiled = cached
-        elif not (is_cublas or has_multi_vars):
+        else:
           plan_keys.append((p, ckey))
           if ckey not in seen_keys:
             seen_keys.add(ckey)
-            todo.append((p, canon, ckey))
-      if tiled_meta is not None and not (is_cublas or has_multi_vars):
-        am_v = 1 if p.extra.get("approx_math") else 0
-        for v in tiled_meta.get("variants", ()):
+            todo.append((p, canon, ckey, am_flag))
+      if tiled_meta is not None:
+        for v in variants:
           if v.get("compiled") is not None:
             continue
           vsrc = _materialize_variant_source(v)
           vcanon = _canonicalize_cuda_kernel(vsrc)
-          vkey = f"{mode}:{am_v}:{vcanon}"
+          vkey = f"{mode}:{am}:{vcanon}"
           var_keys.append((v, vkey))
           vcached = self._cached_kernel(vkey)
           if vcached is not None:
@@ -2161,7 +2200,7 @@ class CuPyDriver:
             v["compiled"] = vcached
           elif vkey not in seen_keys:
             seen_keys.add(vkey)
-            todo.append((None, vcanon, vkey))
+            todo.append((None, vcanon, vkey, am_flag))
 
     def _assign_all() -> None:
       for p, ckey in plan_keys:
@@ -2176,32 +2215,39 @@ class CuPyDriver:
       return
 
     # 1. Direct PTX batch for all PTX-eligible kernels (single driver JIT load)
-    ptx_todo: list[tuple[KernelPlan, str, str, str, str]] = []
-    c_todo: list[tuple[KernelPlan | None, str, str]] = []
+    ptx_todo: list[tuple[KernelPlan, str, str, bool, str, str]] = []
+    c_todo: list[tuple[KernelPlan | None, str, str, bool]] = []
     if mode == "ptx":
-      for idx, (p, canon, ckey) in enumerate(todo):
+      for idx, (p, canon, ckey, am_flag) in enumerate(todo):
         if p is not None:
           ename = f"parakeet_ptx_{idx}"
           body = emit_ptx_entry_body(p, entry_name=ename, arch=self._ptx_arch)
           if body is not None:
-            ptx_todo.append((p, canon, ckey, ename, body))
+            ptx_todo.append((p, canon, ckey, am_flag, ename, body))
             continue
-        c_todo.append((p, canon, ckey))
+        c_todo.append((p, canon, ckey, am_flag))
     else:
       c_todo = list(todo)
 
     if ptx_todo:
-      loaded = self._load_ptx_entries([b for _, _, _, _, b in ptx_todo], [n for _, _, _, n, _ in ptx_todo])
+      loaded = self._load_ptx_entries([b for _, _, _, _, _, b in ptx_todo], [n for _, _, _, _, n, _ in ptx_todo])
       if loaded is not None:
         with self._cache_lock:
-          for (p_ptx, _, ckey, _, _), fn in zip(ptx_todo, loaded):
+          for (p_ptx, _, ckey, _, _, _), fn in zip(ptx_todo, loaded):
             p_ptx.extra["compiled_by_ptx"] = True
             self._compiled_cache[ckey] = (fn, True)
           self.ptx_compiled_count += len(ptx_todo)
       else:
-        c_todo.extend((p, canon, ckey) for p, canon, ckey, _, _ in ptx_todo)
+        c_todo.extend((p, canon, ckey, am_flag) for p, canon, ckey, am_flag, _, _ in ptx_todo)
 
-    def _compile_single_source(canon: str, ckey: str, *, approx_math: bool = False) -> object:
+    if not c_todo:
+      _assign_all()
+      return
+
+    def _body_len(canon: str) -> int:
+      return len(canon) - (len(PRELUDE) if canon.startswith(PRELUDE) else 0)
+
+    def _compile_single_pair(canon: str, ckey: str, *, approx_math: bool) -> tuple[str, list[tuple[str, object]]]:
       binary = None
       used_kind = "nvrtc"
       if mode == "nvcc":
@@ -2216,59 +2262,16 @@ class CuPyDriver:
       else:
         fn = self.cp.RawKernel(canon, "parakeet_kernel")
         fn.compile()
-      with self._cache_lock:
-        self._compiled_cache[ckey] = (fn, False)
-        if used_kind == "nvcc":
-          self.nvcc_compiled_count += 1
-        else:
-          self.nvrtc_compiled_count += 1
-      return fn
-
-    # Chunks share one prelude and rename each entry (preserving per-entry
-    # PARAKEET_LAUNCH_BOUNDS / __launch_bounds__ attributes). Entries with
-    # source-specific declarations before the kernel compile in parallel
-    # without forcing the rest of the module down the standalone path.
-    batchable = []
-    standalone = []
-    for item in c_todo:
-      p, canon, ckey = item
-      start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
-      m_ent = _KERNEL_ENTRY_RE.search(canon, start)
-      if len(c_todo) > 1 and m_ent is not None and not canon[start : m_ent.start()].strip():
-        batchable.append(item)
-      else:
-        standalone.append(item)
-
-    if len(standalone) == 1:
-      p0, canon0, ckey0 = standalone[0]
-      if p0 is not None:
-        p0.compiled = self.compile(p0, allow_ptx=False)
-      else:
-        _compile_single_source(canon0, ckey0)
-    elif len(standalone) > 1:
-      from concurrent.futures import ThreadPoolExecutor
-
-      dev_id_st = int(self.cp.cuda.runtime.getDevice())
-
-      def _standalone_worker(item):
-        p_s, canon_s, ckey_s = item
-        with self.cp.cuda.Device(dev_id_st):
-          if p_s is not None:
-            p_s.compiled = self.compile(p_s, allow_ptx=False)
-          else:
-            _compile_single_source(canon_s, ckey_s)
-
-      with ThreadPoolExecutor(
-        max_workers=min(len(standalone), min(os.cpu_count() or 1, 8)),
-        initializer=cache_worker_initializer(),
-      ) as pool:
-        list(pool.map(_standalone_worker, standalone))
+      return used_kind, [(ckey, fn)]
 
     def _build_chunk(
-      chunk: list[tuple[KernelPlan | None, str, str]], approx_math: bool
+      chunk: list[tuple[KernelPlan | None, str, str, bool]], approx_math: bool
     ) -> tuple[str, list[tuple[str, object]]]:
+      if len(chunk) == 1:
+        _, canon, ckey, _ = chunk[0]
+        return _compile_single_pair(canon, ckey, approx_math=approx_math)
       parts: list[str] = [PRELUDE]
-      for idx, (_, canon, _) in enumerate(chunk):
+      for idx, (_, canon, _, _) in enumerate(chunk):
         start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
         m_ent = _KERNEL_ENTRY_RE.search(canon, start)
         assert m_ent is not None
@@ -2288,33 +2291,51 @@ class CuPyDriver:
       else:
         mod = self.cp.RawModule(code=code)
         mod.compile()
-      return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey) in enumerate(chunk)]
+      return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey, _) in enumerate(chunk)]
 
-    # Group by approx_math so fast div/sqrt flags apply only to approx_math=True chunks,
-    # then sort canonically for deterministic chunk CUBIN disk caching across runs.
+    # Partition into single-kernel tasks (standalone sources with top-level helper
+    # declarations or heavy >=10 KiB kernels like FlashAttention / WMMA / SVD) and
+    # batched small-kernel chunks. Isolating heavy kernels avoids serializing two
+    # slow NVRTC compiles in one chunk and preserves per-kernel CUBIN cache keys.
     max_workers = min(os.cpu_count() or 1, 8)
-    chunk_specs: list[tuple[list[tuple[KernelPlan | None, str, str]], bool]] = []
+    heavy_threshold = 10_000
+    chunk_specs: list[tuple[int, list[tuple[KernelPlan | None, str, str, bool]], bool]] = []
+    light_by_am: dict[bool, list[tuple[KernelPlan | None, str, str, bool]]] = {False: [], True: []}
+    for item in c_todo:
+      _, canon, _, am_flag = item
+      start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
+      m_ent = _KERNEL_ENTRY_RE.search(canon, start)
+      blen = len(canon) - start
+      can_batch = len(c_todo) > 1 and m_ent is not None and not canon[start : m_ent.start()].strip()
+      if not can_batch or blen >= heavy_threshold:
+        chunk_specs.append((blen, [item], am_flag))
+      else:
+        light_by_am[am_flag].append(item)
+
     for am_flag in (False, True):
-      group = [item for item in batchable if bool(item[0] is not None and item[0].extra.get("approx_math")) is am_flag]
+      group = light_by_am[am_flag]
       if not group:
         continue
       sorted_grp = sorted(group, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
-      n_w = min(max(1, len(sorted_grp) // 4), max_workers) if len(sorted_grp) >= 8 else 1
+      n_w = min(max(1, (len(sorted_grp) + 5) // 6), max_workers)
       for i in range(n_w):
         c = sorted_grp[i::n_w]
         if c:
-          chunk_specs.append((c, am_flag))
+          chunk_specs.append((sum(_body_len(it[1]) for it in c), c, am_flag))
+
+    # LPT order: start the heaviest NVRTC jobs first so light chunks complete in their shadow.
+    chunk_specs.sort(key=lambda spec: -spec[0])
 
     if len(chunk_specs) <= 1:
-      chunk_outs = [_build_chunk(*chunk_specs[0])] if chunk_specs else []
+      chunk_outs = [_build_chunk(chunk_specs[0][1], chunk_specs[0][2])] if chunk_specs else []
     else:
       from concurrent.futures import ThreadPoolExecutor
 
       dev_id = int(self.cp.cuda.runtime.getDevice())
 
-      def _worker(spec: tuple[list[tuple[KernelPlan | None, str, str]], bool]):
+      def _worker(spec: tuple[int, list[tuple[KernelPlan | None, str, str, bool]], bool]):
         with self.cp.cuda.Device(dev_id):
-          return _build_chunk(*spec)
+          return _build_chunk(spec[1], spec[2])
 
       with ThreadPoolExecutor(
         max_workers=min(len(chunk_specs), max_workers), initializer=cache_worker_initializer()
@@ -2668,6 +2689,168 @@ def _build_fast_meta(plan: KernelPlan):
       )
     tiled_spec = (tiled_meta["bm"], tiled_meta["bn"], tuple(dims), sk_spec)
   return (ctx_size, tuple(scalars), buf_offsets, written_mask, tiled_spec, plan.loop.kind == "map")
+
+
+def _resolve_spec_shape_hints(spec, arrays=()) -> dict[str, int]:
+  """Resolve SSA integer variable names to concrete dimension sizes for ``spec``.
+
+  Combines actual runtime ``arrays`` shapes (when provided) with specialization
+  ``dim_samples`` and propagates pure integer expressions across ``fn.body`` and
+  outlined ``fn.subfunctions`` so ``compile_module`` can predict the single
+  winning WMMA tile variant before launch.
+  """
+  fn = getattr(spec, "function", None)
+  if fn is None:
+    return {}
+  vals: dict[str, int] = {}
+
+  root_uids: dict[int, int] = {uid: int(v) for uid, v in getattr(fn, "dim_samples", {}).items()}
+  if arrays:
+    arr_params = [entry[-1] for entry in getattr(spec, "plan", ()) if entry and entry[0] != "s"]
+    if len(arr_params) == len(arrays):
+      for ap, arr in zip(arr_params, arrays):
+        sh = getattr(arr, "shape", None)
+        if sh is not None and len(sh) == len(ap.shape):
+          for v, dim_sz in zip(ap.shape, sh):
+            root_uids[v.uid] = int(dim_sz)
+
+  def _eval_int(e: ir.Expr, uids: dict[int, int]) -> int | None:
+    if isinstance(e, ir.Const) and isinstance(e.value, (int, np.integer)) and not isinstance(e.value, bool):
+      return int(e.value)
+    if isinstance(e, ir.Var):
+      v = uids.get(e.uid)
+      return v if v is not None else vals.get(e.name)
+    if isinstance(e, ir.Cast):
+      return _eval_int(e.arg, uids)
+    if isinstance(e, ir.Prim):
+      xs = [_eval_int(a, uids) for a in e.args]
+      if any(x is None for x in xs):
+        return None
+      op = e.op
+      if op == "mul":
+        return xs[0] * xs[1]  # type: ignore[operator]
+      if op == "add":
+        return xs[0] + xs[1]  # type: ignore[operator]
+      if op == "sub":
+        return xs[0] - xs[1]  # type: ignore[operator]
+      if op == "floordiv" and xs[1]:
+        return xs[0] // xs[1]  # type: ignore[operator]
+      if op == "mod" and xs[1]:
+        return xs[0] % xs[1]  # type: ignore[operator]
+      if op == "max":
+        return max(xs[0], xs[1])  # type: ignore[type-var]
+      if op == "min":
+        return min(xs[0], xs[1])  # type: ignore[type-var]
+    return None
+
+  sub_uids: list[dict[int, int]] = [
+    {uid: int(v) for uid, v in getattr(sf, "dim_samples", {}).items()} for sf in getattr(fn, "subfunctions", ())
+  ]
+
+  def _walk_fn(cur_fn: ir.Function, uids: dict[int, int]) -> None:
+    for p in cur_fn.params:
+      if isinstance(p, ir.ArrayParam):
+        for v in p.shape:
+          if v.uid in uids:
+            vals[v.name] = uids[v.uid]
+      elif isinstance(p, ir.Var) and p.uid in uids:
+        vals[p.name] = uids[p.uid]
+    for st in cur_fn.body:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType) and st.var.type.kind in "iu":
+        v = _eval_int(st.value, uids)
+        if v is not None:
+          uids[st.var.uid] = v
+          vals[st.var.name] = v
+      elif isinstance(st, ir.CallSub) and 0 <= st.sub_idx < len(sub_uids):
+        sf = fn.subfunctions[st.sub_idx]
+        sf_u = sub_uids[st.sub_idx]
+        for sp_p, arg in zip(sf.params, st.args):
+          if isinstance(sp_p, ir.Var) and not isinstance(sp_p.type, BufType):
+            av = _eval_int(arg, uids)
+            if av is not None:
+              sf_u.setdefault(sp_p.uid, av)
+              vals.setdefault(sp_p.name, av)
+
+  _walk_fn(fn, root_uids)
+  for sf, sf_u in zip(getattr(fn, "subfunctions", ()), sub_uids):
+    _walk_fn(sf, sf_u)
+  return vals
+
+
+def _predict_winning_variant(
+  plan: KernelPlan,
+  shape_hints: dict[str, int] | None,
+  sm_count: int,
+  *,
+  has_lockfree_reduce: bool = True,
+) -> int:
+  """Predict the winning tiled variant index matching ``parakeet_select_tiled_variant``."""
+  tiled_meta = plan.extra.get("tiled")
+  if not isinstance(tiled_meta, dict):
+    return 0
+  variants = tiled_meta.get("variants") or ()
+  if len(variants) <= 1 or not shape_hints:
+    return 0
+  shape_meta = tiled_meta.get("shape") or ()
+  if len(shape_meta) < 2:
+    return 0
+  dims: list[int] = []
+  for kind, val in shape_meta:
+    d = int(val) if kind == "c" else shape_hints.get(val)
+    if d is None or d <= 0:
+      return 0
+    dims.append(d)
+  batch = math.prod(dims[:-2]) if len(dims) > 2 else 1
+  m_dim, n_dim = dims[-2], dims[-1]
+  k_dim = 0
+  sk_meta = tiled_meta.get("split_k") or tiled_meta.get("simt_split_k")
+  sk_buf_ok = False
+  lf_buf_ok = False
+  if isinstance(sk_meta, dict) and "k_dim" in sk_meta:
+    kk, kv = sk_meta["k_dim"]
+    k_val = int(kv) if kk == "c" else shape_hints.get(kv)
+    if k_val is not None and k_val > 0:
+      k_dim = k_val
+      ob = int(sk_meta.get("out_buf_idx", -1))
+      sk_buf_ok = ob >= 0 or ob == -2
+      lf_buf_ok = ob >= 0 and has_lockfree_reduce
+
+  exact_bytes = batch * m_dim * n_dim * 4
+  best_score = -1.0
+  best_idx = 0
+  for idx, v in enumerate(variants):
+    vbm, vbn, vbk = int(v["bm"]), int(v["bn"]), int(v.get("bk", 16))
+    b_m = (m_dim + vbm - 1) // vbm
+    b_n = (n_dim + vbn - 1) // vbn
+    base = batch * b_m * b_n
+    if base <= 0:
+      continue
+    sk = 1
+    lf = False
+    if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
+      target_blocks = sm_count * 2
+      want_sk = (target_blocks + base - 1) // base
+      min_k_per_split = max(64, vbk * 4)
+      want_sk = min(64, want_sk, k_dim // min_k_per_split)
+      if want_sk > 1:
+        ws_bytes = want_sk * exact_bytes
+        if lf_buf_ok and 0 < ws_bytes <= (32 << 20):
+          sk = want_sk
+          lf = True
+        elif k_dim >= 512 and base * 2 <= sm_count:
+          sk = min(16, want_sk)
+          lf = False
+    eff = base * sk
+    sm_eff = eff / (((eff + sm_count - 1) // sm_count) * sm_count) if sm_count > 0 else 1.0
+    pad_eff = (m_dim * n_dim) / ((b_m * vbm) * (b_n * vbn))
+    reuse = (vbm * vbn) / (vbm + vbn)
+    sk_pen = 1.0 if sk == 1 else (0.94 if lf else 0.86)
+    bk_bonus = 1.05 if vbk >= 32 else 1.0
+    score = sm_eff * pad_eff * (0.65 + 0.35 * (reuse / 64.0)) * sk_pen * bk_bonus
+    if score > best_score:
+      best_score = score
+      best_idx = idx
+  return best_idx
 
 
 def _is_deferrable_plan(p: KernelPlan) -> bool:
@@ -3199,7 +3382,13 @@ class CudaDevice(DeviceBase):
         # Prepare before pinning to keep the call stack intact on compiler errors.
         with cuda_preparation(spec):
           if isinstance(self.driver, CuPyDriver):
-            self.driver.compile_module(plans, defer_cublas=bool(config.blas), defer_variants=True)
+            self.driver.compile_module(
+              plans,
+              defer_cublas=bool(config.blas),
+              defer_variants=True,
+              shape_hints=_resolve_spec_shape_hints(spec, arrays),
+              sm_count=int(self.profile.num_compute_units),
+            )
           else:
             self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
@@ -3466,7 +3655,13 @@ class CudaDevice(DeviceBase):
         if hasattr(drv, "compile_module") and spec is not None:
           mod_plans = [k.device for k in spec.module.kernels if k.device is not None]
           if isinstance(drv, CuPyDriver):
-            drv.compile_module(mod_plans, defer_cublas=False, defer_variants=True)
+            drv.compile_module(
+              mod_plans,
+              defer_cublas=False,
+              defer_variants=True,
+              shape_hints=_resolve_spec_shape_hints(spec),
+              sm_count=int(self.profile.num_compute_units),
+            )
           else:
             drv.compile_module(mod_plans)
         if plan.compiled is None:

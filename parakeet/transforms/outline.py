@@ -510,8 +510,15 @@ def _canonical_slice(
   return (body_key, esc_key, own_key), free
 
 
-def _stmt_written_bufs(s: ir.Stmt) -> tuple[set[int], bool]:
+def _stmt_written_bufs(
+  s: ir.Stmt,
+  cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+) -> tuple[frozenset[int], bool]:
   """Return ``(written_buf_uids, has_reduction)`` for a top-level operator statement."""
+  if cache is not None:
+    hit = cache.get(id(s))
+    if hit is not None:
+      return hit
   writes: set[int] = set()
   has_red = False
   for sub in ir.walk_stmts([s]):
@@ -523,11 +530,21 @@ def _stmt_written_bufs(s: ir.Stmt) -> tuple[set[int], bool]:
       writes.update(u.buf.uid for u in sub.updates)
     elif isinstance(sub, ir.IndexTile) and sub.monoidal_tile is not None:
       writes.update(v.uid for v in sub.monoidal_tile.out_bufs.values())
-  return writes, has_red
+  res = (frozenset(writes), has_red)
+  if cache is not None:
+    cache[id(s)] = res
+  return res
 
 
-def _stmt_read_bufs(s: ir.Stmt) -> tuple[set[int], set[str]]:
+def _stmt_read_bufs(
+  s: ir.Stmt,
+  cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+) -> tuple[frozenset[int], frozenset[str]]:
   """Return ``(read_buf_uids, fold_ops)`` for a top-level operator statement."""
+  if cache is not None:
+    hit = cache.get(id(s))
+    if hit is not None:
+      return hit
   reads: set[int] = set()
   ops_seen: set[str] = set()
   for sub in ir.walk_stmts([s]):
@@ -539,7 +556,10 @@ def _stmt_read_bufs(s: ir.Stmt) -> tuple[set[int], set[str]]:
       for x in ir.walk_expr(e):
         if isinstance(x, ir.Load):
           reads.add(x.buf.uid)
-  return reads, ops_seen
+  res = (frozenset(reads), frozenset(ops_seen))
+  if cache is not None:
+    cache[id(s)] = res
+  return res
 
 
 def _cut_penalty(
@@ -547,6 +567,8 @@ def _cut_penalty(
   cut: int,
   next_end: int,
   last_use: dict[int, int],
+  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
 ) -> int:
   """Score how cleanly ``cut`` respects producer->consumer fusion boundaries (0 = ideal)."""
   n = len(stmts)
@@ -558,7 +580,7 @@ def _cut_penalty(
   if pre_allocs:
     for j in range(cut, win_after_hi):
       if _is_heavy(stmts[j]):
-        w_after, _ = _stmt_written_bufs(stmts[j])
+        w_after, _ = _stmt_written_bufs(stmts[j], write_cache)
         if pre_allocs & w_after:
           penalty += 200
 
@@ -568,7 +590,7 @@ def _cut_penalty(
   pre_writes: dict[int, bool] = {}  # buf_uid -> is_contraction
   for i in range(win_lo, cut):
     if _is_heavy(stmts[i]):
-      ws, has_red = _stmt_written_bufs(stmts[i])
+      ws, has_red = _stmt_written_bufs(stmts[i], write_cache)
       for b in ws:
         pre_writes[b] = pre_writes.get(b, False) or has_red
   if pre_writes:
@@ -576,7 +598,7 @@ def _cut_penalty(
     post_red_reads: set[int] = set()
     for j in range(cut, min(n, win_hi)):
       if _is_heavy(stmts[j]):
-        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        rs, fold_ops = _stmt_read_bufs(stmts[j], read_cache)
         post_reads.update(rs)
         if fold_ops & {"max", "add"}:
           post_red_reads.update(rs)
@@ -598,17 +620,17 @@ def _cut_penalty(
   pre_red_inputs: set[int] = set()
   for i in range(win_lo, cut):
     if _is_heavy(stmts[i]):
-      _, has_red = _stmt_written_bufs(stmts[i])
+      _, has_red = _stmt_written_bufs(stmts[i], write_cache)
       if has_red:
-        rs_i, _ = _stmt_read_bufs(stmts[i])
+        rs_i, _ = _stmt_read_bufs(stmts[i], read_cache)
         pre_red_inputs.update(rs_i)
   if pre_red_inputs:
     post_red_inputs: set[int] = set()
     for j in range(cut, min(n, win_hi)):
       if _is_heavy(stmts[j]):
-        _, has_red = _stmt_written_bufs(stmts[j])
+        _, has_red = _stmt_written_bufs(stmts[j], write_cache)
         if has_red:
-          rs_j, _ = _stmt_read_bufs(stmts[j])
+          rs_j, _ = _stmt_read_bufs(stmts[j], read_cache)
           post_red_inputs.update(rs_j)
     shared_sib = pre_red_inputs & post_red_inputs
     if shared_sib:
@@ -621,6 +643,8 @@ def _severs_monoid_chain(
   start: int,
   end: int,
   last_use: dict[int, int],
+  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
 ) -> bool:
   """True if ``start`` or ``end`` cuts between a contraction (e.g. Q@K^T) and its downstream softmax/reduction."""
   n = len(stmts)
@@ -628,26 +652,26 @@ def _severs_monoid_chain(
   pre_contraction_bufs: set[int] = set()
   for i in range(max(0, start - 20), start):
     if isinstance(stmts[i], ir.IndexMap):
-      ws, has_red = _stmt_written_bufs(stmts[i])
+      ws, has_red = _stmt_written_bufs(stmts[i], write_cache)
       if has_red:
         pre_contraction_bufs.update(ws)
   if pre_contraction_bufs:
     for j in range(start, min(end, start + 24)):
       if isinstance(stmts[j], ir.IndexMap):
-        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        rs, fold_ops = _stmt_read_bufs(stmts[j], read_cache)
         if (fold_ops & {"max", "add"}) and any(b in pre_contraction_bufs and last_use.get(b, n) < end for b in rs):
           return True
   # Check cut at ``end``: contraction inside ``[start:end)``, max/add reduction after ``end``
   in_contraction_bufs: set[int] = set()
   for i in range(max(start, end - 20), end):
     if isinstance(stmts[i], ir.IndexMap):
-      ws, has_red = _stmt_written_bufs(stmts[i])
+      ws, has_red = _stmt_written_bufs(stmts[i], write_cache)
       if has_red:
         in_contraction_bufs.update(ws)
   if in_contraction_bufs:
     for j in range(end, min(n, end + 24)):
       if isinstance(stmts[j], ir.IndexMap):
-        rs, fold_ops = _stmt_read_bufs(stmts[j])
+        rs, fold_ops = _stmt_read_bufs(stmts[j], read_cache)
         if (fold_ops & {"max", "add"}) and any(b in in_contraction_bufs for b in rs):
           return True
   return False
@@ -659,6 +683,8 @@ def _align_contiguous_spans(
   tags: list[tuple],
   safe_top: list[bool],
   last_use: dict[int, int],
+  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
 ) -> list[tuple[int, int]]:
   """For contiguous periodic repeated spans, shift the phase to avoid splitting fusion boundaries."""
   if len(spans) < 2:
@@ -686,13 +712,13 @@ def _align_contiguous_spans(
 
   base_s, base_e = spans[0]
   best_delta = 0
-  best_pen = _cut_penalty(stmts, base_s, base_e, last_use)
+  best_pen = _cut_penalty(stmts, base_s, base_e, last_use, write_cache, read_cache)
   if best_pen == 0:
     return spans
   # Evaluate candidate cut points right after each heavy operator in the shift window (plus small deltas)
   cand_deltas = [delta for delta in range(1, max_shift + 1) if delta <= 16 or _is_heavy(stmts[base_s + delta - 1])]
   for delta in cand_deltas:
-    pen = _cut_penalty(stmts, base_s + delta, base_e + delta, last_use)
+    pen = _cut_penalty(stmts, base_s + delta, base_e + delta, last_use, write_cache, read_cache)
     if pen < best_pen:
       best_pen = pen
       best_delta = delta
@@ -802,11 +828,19 @@ def _find_candidate_span_groups(
   min_len: int = 24,
   anchor: int = 16,
   last_use: dict[int, int] | None = None,
+  min_heavy: int = 2,
+  min_occ: int = 2,
+  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
 ) -> list[list[tuple[int, int]]]:
   """Return non-overlapping repeated coarse-tag span groups ranked by statement savings."""
   n = len(stmts)
-  if n < min_len * 2:
+  if n < min_len * min_occ:
     return []
+  if write_cache is None:
+    write_cache = {}
+  if read_cache is None:
+    read_cache = {}
   tags = [_coarse_tag(s) for s in stmts]
   heavy = [_is_heavy(s) for s in stmts]
   safe_top = [not isinstance(s, (ir.Break, ir.Continue, ir.CallSub, ir.Incref, ir.ReleaseScope)) for s in stmts]
@@ -831,7 +865,7 @@ def _find_candidate_span_groups(
 
   # Inspect deduplicated anchors across ALL frequency tiers (so high-frequency small sub-blocks
   # like LayerNorm cannot starve lower-frequency full-layer Transformer blocks).
-  candidates = [(pos, len(pos)) for pos in by_anchor.values() if len(pos) >= 2]
+  candidates = [(pos, len(pos)) for pos in by_anchor.values() if len(pos) >= min_occ]
   candidates.sort(key=lambda item: (-item[1], item[0][0]))
   for raw_positions, _ in candidates:
     if expansions >= 64:
@@ -842,7 +876,7 @@ def _find_candidate_span_groups(
       if not positions or p >= positions[-1] + min_len:
         positions.append(p)
     k = len(positions)
-    if k < 2:
+    if k < min_occ:
       continue
     p0 = positions[0]
     if any(s0 <= p0 < e0 for s0, e0 in covered_by_k[k]):
@@ -851,26 +885,30 @@ def _find_candidate_span_groups(
 
     expanded_list = _expand_positions(positions, tags, safe_top, anchor, n)
     for spans in expanded_list:
+      if len(spans) < min_occ:
+        continue
       s0, e0 = spans[0]
       covered_by_k[len(spans)].append((s0, e0))
       span_len = e0 - s0
       if span_len < min_len:
         continue
       if last_use is not None:
-        spans = _align_contiguous_spans(stmts, spans, tags, safe_top, last_use)
+        spans = _align_contiguous_spans(stmts, spans, tags, safe_top, last_use, write_cache, read_cache)
         s0, e0 = spans[0]
         span_len = e0 - s0
-      # Require >= 2 heavy operators in the block
-      if h_pref[e0] - h_pref[s0] < 2:
+      # Require >= min_heavy heavy operators in the block
+      if h_pref[e0] - h_pref[s0] < min_heavy:
         continue
       # Never outline a span that severs a contraction -> softmax/reduction chain (FlashAttention / CCE)
-      if last_use is not None and any(_severs_monoid_chain(stmts, s, e, last_use) for s, e in spans):
+      if last_use is not None and any(
+        _severs_monoid_chain(stmts, s, e, last_use, write_cache, read_cache) for s, e in spans
+      ):
         continue
       sig = tuple(s for s, _ in spans)
       if sig in seen_groups:
         continue
       seen_groups.add(sig)
-      cut_pen = _cut_penalty(stmts, s0, e0, last_use) if last_use is not None else 0
+      cut_pen = _cut_penalty(stmts, s0, e0, last_use, write_cache, read_cache) if last_use is not None else 0
       score = span_len * (len(spans) - 1) - min(cut_pen // 2, span_len)
       scored.append((score, spans))
 
@@ -1298,7 +1336,105 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
     sub_fn._outline_summary = _build_outline_summary(sub_fn)  # type: ignore[attr-defined]
 
 
-def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
+def _sink_exported_increfs(fn: ir.Function) -> bool:
+  """Sink top-level ``Incref(buf)`` statements for returned/unreleased buffers to the end
+  of ``fn.body`` (right before any trailing ``ReleaseScope``).
+
+  Tree-mapped updates (e.g. ``par.tree_map`` AdamW leaf updates) emit an ``Incref``
+  immediately after each leaf's ``IndexMap`` when returning from the leaf callable.
+  Those interleaved ``Incref``s fragment identical layer-level update blocks into tiny
+  3-4 statement pieces; sinking provably unreleased exported-result ``Incref``s exposes
+  the full repeated layer structure to ``outline_repeated_blocks`` without changing
+  refcount semantics (and avoids leaking returned buffers if a later ``Check`` fails).
+  """
+  body = fn.body
+  if not any(isinstance(s, ir.Incref) for s in body):
+    return False
+
+  # Collect buffers that are directly exported in fn.results
+  result_bufs: set[int] = set()
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      result_bufs.add(r.buf.uid)
+    elif isinstance(r, ir.Var) and isinstance(r.type, BufType):
+      result_bufs.add(r.uid)
+  if not result_bufs:
+    return False
+
+  # Any buffer explicitly Released or involved in a BufType Assign (e.g. `keep_*` transfers)
+  # or defined inside nested control flow is left untouched in place.
+  unsafe_bufs: set[int] = set()
+  top_defined: set[int] = set()
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      top_defined.add(p.buf.uid)
+    elif isinstance(p, ir.Var) and isinstance(p.type, BufType):
+      top_defined.add(p.uid)
+  for s in body:
+    if isinstance(s, ir.Alloc):
+      if s.var.uid in top_defined:
+        unsafe_bufs.add(s.var.uid)
+      top_defined.add(s.var.uid)
+    elif isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      unsafe_bufs.add(s.var.uid)
+      for x in ir.walk_expr(s.value):
+        if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+          unsafe_bufs.add(x.uid)
+    for sub in ir.walk_stmts([s]):
+      if isinstance(sub, ir.Release):
+        unsafe_bufs.add(sub.var.uid)
+      elif isinstance(sub, ir.Assign) and isinstance(sub.var.type, BufType):
+        unsafe_bufs.add(sub.var.uid)
+        for x in ir.walk_expr(sub.value):
+          if isinstance(x, ir.Var) and isinstance(x.type, BufType):
+            unsafe_bufs.add(x.uid)
+
+  # Find insertion point right before any trailing ReleaseScope statements
+  tail_start = len(body)
+  while tail_start > 0 and isinstance(body[tail_start - 1], ir.ReleaseScope):
+    tail_start -= 1
+  # If a non-trailing top-level ReleaseScope exists, do not sink across it
+  if any(isinstance(s, ir.ReleaseScope) for s in body[:tail_start]):
+    return False
+
+  kept: list[ir.Stmt] = []
+  sunk: list[ir.Stmt] = []
+  for s in body[:tail_start]:
+    if (
+      isinstance(s, ir.Incref)
+      and isinstance(s.buf, ir.Var)
+      and s.buf.uid in result_bufs
+      and s.buf.uid in top_defined
+      and s.buf.uid not in unsafe_bufs
+    ):
+      sunk.append(s)
+    else:
+      kept.append(s)
+  if not sunk:
+    return False
+  new_body = kept + sunk + body[tail_start:]
+  if new_body == body:
+    return False
+  fn.body = new_body
+  return True
+
+
+def _buf_has_non_incref_downstream_use(fn: ir.Function, uid: int, end: int) -> bool:
+  """True if buffer ``uid`` is read by any non-``Incref`` statement at index ``>= end``."""
+  for st in fn.body[end:]:
+    if isinstance(st, ir.Incref):
+      continue
+    for sub in ir.walk_stmts([st]):
+      if isinstance(sub, ir.Release) and sub.var.uid == uid:
+        return True
+      for e in ir.stmt_exprs(sub):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and x.uid == uid:
+            return True
+  return False
+
+
+def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
   """Outline homogeneous repeated top-level blocks into ``fn.subfunctions``.
 
   Returns True if at least one repeated block was outlined.
@@ -1306,166 +1442,217 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 6) -> bool:
   if getattr(fn, "_is_subfunction", False) or len(fn.body) < 80:
     return False
 
+  _sink_exported_increfs(fn)
   changed = False
-  for _ in range(max_rounds):
-    last_use = _compute_last_use(fn)
-    cand_groups = _find_candidate_span_groups(fn.body, last_use=last_use)
-    if not cand_groups:
-      break
 
-    fn_owned = {v.uid for v in fn.scope.owned}
-    first_def = _compute_first_def(fn)
-    best_group = None
-    best_gain = 0
-
-    for spans in cand_groups[:12]:
-      if len(spans) < 2:
-        continue
-      groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
-      for start, end in spans:
-        io = _slice_live_io(fn, start, end, fn_owned, last_use, first_def)
-        if io is None:
-          continue
-        escaping, local_owned, defined_uids, _ = io
-        canon = _canonical_slice(fn.body[start:end], defined_uids, escaping, local_owned)
-        if canon is None:
-          continue
-        key, free_vars = canon
-        groups[key].append((start, end, free_vars, escaping, local_owned))
-
-      for occs in groups.values():
-        if len(occs) >= 2:
-          if len(occs) == 2:
-            # Skip outlining tiny 2-call fragments (<= 3 heavy ops) whose escaping
-            # buffers are consumed downstream in the caller: outlining saves negligible
-            # compile time while severing vertical/sibling fusion across CallSub.
-            s0_c, e0_c, _, esc0_c, _ = occs[0]
-            n_heavy = sum(1 for st in fn.body[s0_c:e0_c] if _is_heavy(st))
-            if n_heavy <= 3 and any(
-              isinstance(v.type, BufType) and last_use.get(v.uid, len(fn.body)) < len(fn.body) for v in esc0_c
-            ):
-              continue
-          gain = (occs[0][1] - occs[0][0]) * (len(occs) - 1)
-          if gain > best_gain:
-            best_gain = gain
-            best_group = occs
-      if best_group is not None:
+  def _outline_pass(
+    *,
+    rounds: int,
+    min_len: int,
+    anchor: int,
+    min_heavy: int,
+    min_occ: int,
+    require_leaf_outputs: bool,
+  ) -> bool:
+    pass_changed = False
+    for _ in range(rounds):
+      last_use = _compute_last_use(fn)
+      write_cache: dict[int, tuple[frozenset[int], bool]] = {}
+      read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] = {}
+      cand_groups = _find_candidate_span_groups(
+        fn.body,
+        min_len=min_len,
+        anchor=anchor,
+        last_use=last_use,
+        min_heavy=min_heavy,
+        min_occ=min_occ,
+        write_cache=write_cache,
+        read_cache=read_cache,
+      )
+      if not cand_groups:
         break
 
-    if best_group is None:
-      break
+      fn_owned = {v.uid for v in fn.scope.owned}
+      first_def = _compute_first_def(fn)
+      best_group = None
+      best_gain = 0
 
-    best_group.sort(key=lambda o: o[0])
-
-    # Build one canonical sub-function from the first occurrence
-    s0, e0, free0, esc0, own0 = best_group[0]
-    sub_idx = len(fn.subfunctions)
-    sub_scope = ir.Scope("function")
-    sub_params = [ir.Var(v.name.rsplit("_", 1)[0], v.type) for v in free0]
-    subst: dict[int, ir.Expr] = {v.uid: p for v, p in zip(free0, sub_params, strict=True)}
-    cloner = clone.Cloner(subst=subst, home=None)
-    sub_body = cloner.block(fn.body[s0:e0])
-    _reparent_sub_scopes(sub_body, cloner, fn.scope, sub_scope)
-
-    sub_results = [cloner.var(v) for v in esc0]
-    sub_scope.owned = [cloner.var(v) for v in own0]
-
-    # Propagate consistent dim_samples and dim_facts (including derived integer params
-    # like `dim = B * T` or `head_dim = C // H`) to sub_fn params for optimal tiling/scheduling
-    from .analysis import BufferInfo, IndexFacts
-
-    fn_facts = IndexFacts.from_function(fn) if fn.dim_facts else None
-    sub_dim_samples: dict[int, int] = {}
-    sub_dim_facts: dict[int, tuple] = {}
-    for p_idx, p in enumerate(sub_params):
-      samples = {fn.dim_samples.get(occ[2][p_idx].uid) for occ in best_group}
-      if len(samples) == 1:
-        val = next(iter(samples))
-        if val is not None:
-          sub_dim_samples[p.uid] = val
-      raw_entries = [fn.dim_facts.get(occ[2][p_idx].uid) for occ in best_group]
-      if all(e is not None for e in raw_entries):
-        uniq_entries = set(raw_entries)
-        if len(uniq_entries) == 1:
-          sub_dim_facts[p.uid] = raw_entries[0]  # type: ignore[assignment]
-        else:
-          all_guards: set[tuple] = set()
-          infos: set = set()
-          for e in raw_entries:
-            assert e is not None
-            if len(e) == 2:
-              infos.add(e[0])
-              all_guards.update(e[1])
-            else:
-              infos.add(e[2])
-              all_guards.add(e)
-          if len(infos) == 1 and all_guards:
-            sub_dim_facts[p.uid] = (next(iter(infos)), tuple(sorted(all_guards, key=lambda g: (g[0], g[1]))))
-      elif fn_facts is not None and not isinstance(p.type, BufType) and p.type.kind in "iu":
-        derived_infos: set = set()
-        derived_guards: set[tuple] = set()
-        all_known = True
-        for occ in best_group:
-          d_info, d_deps = fn_facts.dim_info(occ[2][p_idx])
-          if d_info.is_top:
-            all_known = False
-            break
-          derived_infos.add(d_info)
-          derived_guards.update(d_deps)
-        if all_known and len(derived_infos) == 1:
-          sub_dim_facts[p.uid] = (next(iter(derived_infos)), tuple(sorted(derived_guards, key=lambda g: (g[0], g[1]))))
-
-    # Propagate proven buffer disjointness for BufType subfunction params when every
-    # CallSub site passes a buffer provably non-aliasing every other BufType arg at that site.
-    fn_binfo = BufferInfo.analyze(fn)
-    sub_disjoint_var_params: set[int] = set()
-    buf_param_indices = [
-      idx for idx, p in enumerate(sub_params) if isinstance(p, ir.Var) and isinstance(p.type, BufType)
-    ]
-    for p_idx in buf_param_indices:
-      all_disjoint = True
-      for occ in best_group:
-        caller_v = occ[2][p_idx]
-        for o_idx in buf_param_indices:
-          if o_idx == p_idx:
+      for spans in cand_groups[:12]:
+        if len(spans) < min_occ:
+          continue
+        groups: dict[tuple, list[tuple[int, int, list[ir.Var], list[ir.Var], list[ir.Var]]]] = defaultdict(list)
+        for start, end in spans:
+          io = _slice_live_io(fn, start, end, fn_owned, last_use, first_def)
+          if io is None:
             continue
-          other_v = occ[2][o_idx]
-          if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
-            all_disjoint = False
-            break
-        if not all_disjoint:
+          escaping, local_owned, defined_uids, _ = io
+          if require_leaf_outputs and any(
+            isinstance(v.type, BufType) and _buf_has_non_incref_downstream_use(fn, v.uid, end) for v in escaping
+          ):
+            continue
+          canon = _canonical_slice(fn.body[start:end], defined_uids, escaping, local_owned)
+          if canon is None:
+            continue
+          key, free_vars = canon
+          groups[key].append((start, end, free_vars, escaping, local_owned))
+
+        for occs in groups.values():
+          if len(occs) >= min_occ:
+            if len(occs) == 2:
+              # Skip outlining tiny 2-call fragments (<= 3 heavy ops) whose escaping
+              # buffers are consumed downstream in the caller: outlining saves negligible
+              # compile time while severing vertical/sibling fusion across CallSub.
+              s0_c, e0_c, _, esc0_c, _ = occs[0]
+              n_heavy = sum(1 for st in fn.body[s0_c:e0_c] if _is_heavy(st))
+              if n_heavy <= 3 and any(
+                isinstance(v.type, BufType) and last_use.get(v.uid, len(fn.body)) < len(fn.body) for v in esc0_c
+              ):
+                continue
+            gain = (occs[0][1] - occs[0][0]) * (len(occs) - 1)
+            if gain > best_gain:
+              best_gain = gain
+              best_group = occs
+        if best_group is not None:
           break
-      if all_disjoint:
-        sub_disjoint_var_params.add(sub_params[p_idx].uid)
 
-    sub_fn = ir.Function(
-      name=f"{fn.name}_block_{sub_idx}",
-      params=sub_params,
-      body=sub_body,
-      results=sub_results,
-      scope=sub_scope,
-      loc=fn.loc,
-      dim_facts=sub_dim_facts,
-      dim_samples=sub_dim_samples,
-      dim_guards=fn.dim_guards,
-      disjoint_var_params=sub_disjoint_var_params,
-    )
-    sub_fn._is_subfunction = True  # type: ignore[attr-defined]
-    fn.subfunctions.append(sub_fn)
+      if best_group is None:
+        break
 
-    # Replace every occurrence in fn.body with CallSub and remove moved non-escaping temps from fn.scope.owned
-    removed_owned_uids: set[int] = set()
-    new_body: list[ir.Stmt] = []
-    cursor = 0
-    for start, end, free_vars, escaping, local_owned in best_group:
-      new_body.extend(fn.body[cursor:start])
-      new_body.append(ir.CallSub(sub_idx, tuple(free_vars), tuple(escaping)))
-      removed_owned_uids.update(v.uid for v in local_owned)
-      cursor = end
-    new_body.extend(fn.body[cursor:])
-    fn.body = new_body
-    fn.scope.owned = [v for v in fn.scope.owned if v.uid not in removed_owned_uids]
-    changed = True
+      best_group.sort(key=lambda o: o[0])
+
+      # Build one canonical sub-function from the first occurrence
+      s0, e0, free0, esc0, own0 = best_group[0]
+      sub_idx = len(fn.subfunctions)
+      sub_scope = ir.Scope("function")
+      sub_params = [ir.Var(v.name.rsplit("_", 1)[0], v.type) for v in free0]
+      subst: dict[int, ir.Expr] = {v.uid: p for v, p in zip(free0, sub_params, strict=True)}
+      cloner = clone.Cloner(subst=subst, home=None)
+      sub_body = cloner.block(fn.body[s0:e0])
+      _reparent_sub_scopes(sub_body, cloner, fn.scope, sub_scope)
+
+      sub_results = [cloner.var(v) for v in esc0]
+      sub_scope.owned = [cloner.var(v) for v in own0]
+
+      # Propagate consistent dim_samples and dim_facts (including derived integer params
+      # like `dim = B * T` or `head_dim = C // H`) to sub_fn params for optimal tiling/scheduling
+      from .analysis import BufferInfo, IndexFacts
+
+      fn_facts = IndexFacts.from_function(fn) if fn.dim_facts else None
+      sub_dim_samples: dict[int, int] = {}
+      sub_dim_facts: dict[int, tuple] = {}
+      for p_idx, p in enumerate(sub_params):
+        samples = {fn.dim_samples.get(occ[2][p_idx].uid) for occ in best_group}
+        if len(samples) == 1:
+          val = next(iter(samples))
+          if val is not None:
+            sub_dim_samples[p.uid] = val
+        raw_entries = [fn.dim_facts.get(occ[2][p_idx].uid) for occ in best_group]
+        if all(e is not None for e in raw_entries):
+          uniq_entries = set(raw_entries)
+          if len(uniq_entries) == 1:
+            sub_dim_facts[p.uid] = raw_entries[0]  # type: ignore[assignment]
+          else:
+            all_guards: set[tuple] = set()
+            infos: set = set()
+            for e in raw_entries:
+              assert e is not None
+              if len(e) == 2:
+                infos.add(e[0])
+                all_guards.update(e[1])
+              else:
+                infos.add(e[2])
+                all_guards.add(e)
+            if len(infos) == 1 and all_guards:
+              sub_dim_facts[p.uid] = (next(iter(infos)), tuple(sorted(all_guards, key=lambda g: (g[0], g[1]))))
+        elif fn_facts is not None and not isinstance(p.type, BufType) and p.type.kind in "iu":
+          derived_infos: set = set()
+          derived_guards: set[tuple] = set()
+          all_known = True
+          for occ in best_group:
+            d_info, d_deps = fn_facts.dim_info(occ[2][p_idx])
+            if d_info.is_top:
+              all_known = False
+              break
+            derived_infos.add(d_info)
+            derived_guards.update(d_deps)
+          if all_known and len(derived_infos) == 1:
+            sub_dim_facts[p.uid] = (
+              next(iter(derived_infos)),
+              tuple(sorted(derived_guards, key=lambda g: (g[0], g[1]))),
+            )
+
+      # Propagate proven buffer disjointness for BufType subfunction params when every
+      # CallSub site passes a buffer provably non-aliasing every other BufType arg at that site.
+      fn_binfo = BufferInfo.analyze(fn)
+      sub_disjoint_var_params: set[int] = set()
+      buf_param_indices = [
+        idx for idx, p in enumerate(sub_params) if isinstance(p, ir.Var) and isinstance(p.type, BufType)
+      ]
+      for p_idx in buf_param_indices:
+        all_disjoint = True
+        for occ in best_group:
+          caller_v = occ[2][p_idx]
+          for o_idx in buf_param_indices:
+            if o_idx == p_idx:
+              continue
+            other_v = occ[2][o_idx]
+            if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
+              all_disjoint = False
+              break
+          if not all_disjoint:
+            break
+        if all_disjoint:
+          sub_disjoint_var_params.add(sub_params[p_idx].uid)
+
+      sub_fn = ir.Function(
+        name=f"{fn.name}_block_{sub_idx}",
+        params=sub_params,
+        body=sub_body,
+        results=sub_results,
+        scope=sub_scope,
+        loc=fn.loc,
+        dim_facts=sub_dim_facts,
+        dim_samples=sub_dim_samples,
+        dim_guards=fn.dim_guards,
+        disjoint_var_params=sub_disjoint_var_params,
+      )
+      sub_fn._is_subfunction = True  # type: ignore[attr-defined]
+      fn.subfunctions.append(sub_fn)
+
+      # Replace every occurrence in fn.body with CallSub and remove moved non-escaping temps from fn.scope.owned
+      removed_owned_uids: set[int] = set()
+      new_body: list[ir.Stmt] = []
+      cursor = 0
+      for start, end, free_vars, escaping, local_owned in best_group:
+        new_body.extend(fn.body[cursor:start])
+        new_body.append(ir.CallSub(sub_idx, tuple(free_vars), tuple(escaping)))
+        removed_owned_uids.update(v.uid for v in local_owned)
+        cursor = end
+      new_body.extend(fn.body[cursor:])
+      fn.body = new_body
+      fn.scope.owned = [v for v in fn.scope.owned if v.uid not in removed_owned_uids]
+      pass_changed = True
+    return pass_changed
+
+  # Stage 1: Full-layer / medium repeated blocks (Transformer fwd/bwd, multi-leaf AdamW blocks)
+  changed |= _outline_pass(
+    rounds=max_rounds,
+    min_len=24,
+    anchor=16,
+    min_heavy=2,
+    min_occ=2,
+    require_leaf_outputs=False,
+  )
+  # Stage 2: High-frequency short leaf blocks (e.g. par.tree_map AdamW leaf updates whose
+  # escaping buffers are only Incref'd/returned, so outlining never severs fusion).
+  changed |= _outline_pass(
+    rounds=4,
+    min_len=2,
+    anchor=2,
+    min_heavy=1,
+    min_occ=6,
+    require_leaf_outputs=True,
+  )
 
   if changed:
     _optimize_subfunction_params(fn)
