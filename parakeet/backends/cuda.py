@@ -445,8 +445,7 @@ _CUDA_TYPES = {
     "float16": "unsigned short", "bfloat16": "unsigned short",
 }  # fmt: skip
 
-PRELUDE = (
-  r"""
+_CUDA_PRELUDE_HEAD = r"""
 #define int8_t signed char
 #define int16_t short
 #define int32_t int
@@ -467,14 +466,8 @@ PRELUDE = (
 #define NAN (INFINITY - INFINITY)
 #define PARAKEET_INLINE __device__ __forceinline__
 """
-  + runtime_c.HELPERS_INT
-  + runtime_c.HELPERS_BITOPS
-  + runtime_c.HELPERS_FLOAT_DEF
-  + runtime_c.HELPERS_F32
-  + runtime_c.HELPERS_F64
-  + runtime_c.HELPERS_RNG
-  + runtime_c.HELPERS_RNG_F64
-  + r"""
+
+_CUDA_PRELUDE_FLOORDIV = r"""
 /* Dynamic extents commonly fit in 32 bits. Keep signed Python floor
    semantics for negative values and the entire 64-bit domain. */
 PARAKEET_INLINE int64_t parakeet_cuda_floordiv(int64_t a, int64_t b) {
@@ -502,7 +495,9 @@ PARAKEET_INLINE float parakeet_tanhf(float x) {
 #else
 PARAKEET_INLINE float parakeet_tanhf(float x) { return tanhf(x); }
 #endif
+"""
 
+_CUDA_PRELUDE_FAIL_AND_MACROS = r"""
 __device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, long long a1, long long a2, long long a3) {
   if (atomicCAS(flag, 0, id + 1) == 0) {
     info[0] = a0; info[1] = a1; info[2] = a2; info[3] = a3;
@@ -511,6 +506,11 @@ __device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, 
 #ifndef PARAKEET_CUDA_SIMULATE
 #define PARAKEET_EXTERN_SMEM(name) extern __shared__ float name[]
 #define PARAKEET_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
+#endif
+"""
+
+_CUDA_PRELUDE_SHFL_ATOMIC = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
 template <typename T>
 __device__ __forceinline__ T parakeet_shfl_down(T v, int delta) {
   return __shfl_down_sync(0xffffffffu, v, delta);
@@ -612,6 +612,11 @@ __device__ __forceinline__ float parakeet_exp2_approx_f32(float x) {
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
   return r;
 }
+#endif
+"""
+
+_CUDA_PRELUDE_MMA_CPASYNC = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void parakeet_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
   unsigned int s;
@@ -700,7 +705,82 @@ __device__ __forceinline__ void parakeet_mma_16x16x8_store(float*, const float[8
 #endif
 #endif
 """
+
+_CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
+  runtime_c.HELPERS_INT,
+  runtime_c.HELPERS_BITOPS,
+  runtime_c.HELPERS_FLOAT_DEF,
+  runtime_c.HELPERS_F32,
+  runtime_c.HELPERS_F64,
+  runtime_c.HELPERS_RNG,
+  runtime_c.HELPERS_RNG_F64,
+  _CUDA_PRELUDE_FLOORDIV,
+  _CUDA_PRELUDE_SHFL_ATOMIC,
+  _CUDA_PRELUDE_MMA_CPASYNC,
 )
+
+PRELUDE = (
+  _CUDA_PRELUDE_HEAD
+  + runtime_c.HELPERS_INT
+  + runtime_c.HELPERS_BITOPS
+  + runtime_c.HELPERS_FLOAT_DEF
+  + runtime_c.HELPERS_F32
+  + runtime_c.HELPERS_F64
+  + runtime_c.HELPERS_RNG
+  + runtime_c.HELPERS_RNG_F64
+  + _CUDA_PRELUDE_FLOORDIV
+  + _CUDA_PRELUDE_FAIL_AND_MACROS
+  + _CUDA_PRELUDE_SHFL_ATOMIC
+  + _CUDA_PRELUDE_MMA_CPASYNC
+)
+
+_PK_IDENT_RE = re.compile(r"\b(?:parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b")
+_SECTION_DEFS: tuple[frozenset[str], ...] = tuple(
+  frozenset(
+    re.findall(
+      r"(?:(?:PARAKEET_INLINE|__device__[^\n]*|static[^\n]*)\s+\S+\s+|#define\s+|struct\s+|typedef[^\n]*\s+)(parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b",
+      sec,
+    )
+    + re.findall(r"\b(parakeet_[a-zA-Z0-9_]+)\s*\(", sec)
+  )
+  for sec in _CUDA_PRELUDE_SECTIONS
+)
+_SECTION_TOKENS: tuple[frozenset[str], ...] = tuple(
+  frozenset(_PK_IDENT_RE.findall(sec)) for sec in _CUDA_PRELUDE_SECTIONS
+)
+_DEF_TO_SECTIONS: dict[str, list[int]] = {}
+for _si, _sdefs in enumerate(_SECTION_DEFS):
+  for _sym in _sdefs:
+    _DEF_TO_SECTIONS.setdefault(_sym, []).append(_si)
+
+
+def _trim_cuda_prelude(code: str) -> str:
+  """Drop unreferenced optional sections of ``PRELUDE`` right before NVRTC/NVCC
+  compilation using exact transitive identifier dependencies."""
+  if not code.startswith(PRELUDE):
+    return code
+  body = code[len(PRELUDE) :]
+  needed: set[int] = set()
+  queue = list(set(_PK_IDENT_RE.findall(body)))
+  seen_syms = set(queue)
+  while queue:
+    sym = queue.pop()
+    for si in _DEF_TO_SECTIONS.get(sym, ()):
+      if si not in needed:
+        needed.add(si)
+        for tok in _SECTION_TOKENS[si]:
+          if tok not in seen_syms:
+            seen_syms.add(tok)
+            queue.append(tok)
+  parts = [_CUDA_PRELUDE_HEAD]
+  for si, sec in enumerate(_CUDA_PRELUDE_SECTIONS):
+    if si == 8:
+      parts.append(_CUDA_PRELUDE_FAIL_AND_MACROS)
+    if si in needed:
+      parts.append(sec)
+  parts.append(body)
+  return "".join(parts)
+
 
 # Stand-ins for the CUDA runtime so a kernel can be compiled as ordinary C++.
 _SIM_LOCK = threading.Lock()
@@ -1053,22 +1133,37 @@ static inline void parakeet_mma_16x16x8_store(float* dst, const float c[8], int 
 
 
 _KERNEL_MARKER = 'extern "C" __global__ void parakeet_kernel('
+_KERNEL_ENTRY_RE = re.compile(
+  r'(extern\s+"C"\s+__global__\s+(?:(?:PARAKEET_LAUNCH_BOUNDS|__launch_bounds__)\s*\([^)]*\)\s+)?void\s+)parakeet_kernel\s*\('
+)
 _PRELUDE_IDENTIFIERS = frozenset(re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", PRELUDE))
 _UID_TOKEN_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*_\d+(?:_d)?\b")
+
+
+def _materialize_variant_source(v: dict) -> str:
+  src = v.get("source")
+  if src is None:
+    fn = v.get("source_fn")
+    if fn is not None:
+      src = fn()
+      v["source"] = src
+      v.pop("source_fn", None)
+  return src or ""
 
 
 def _canonicalize_cuda_kernel(source: str) -> str:
   """Alpha-canonicalize IR variable UIDs inside a CUDA kernel body so structurally
   identical kernels across layers or tensors share one compiled NVRTC binary."""
-  pos = source.find(_KERNEL_MARKER)
-  if pos < 0:
+  m = _KERNEL_ENTRY_RE.search(source)
+  if m is None:
     return source
+  pos = m.start()
   head = source[:pos]
   body = source[pos:]
   mapping: dict[str, str] = {}
 
-  def _repl(m: re.Match[str]) -> str:
-    tok = m.group(0)
+  def _repl(mt: re.Match[str]) -> str:
+    tok = mt.group(0)
     if tok in _PRELUDE_IDENTIFIERS:
       return tok
     out = mapping.get(tok)
@@ -1249,9 +1344,10 @@ def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> Kernel
   ]
 
   def _patch_src(src: str) -> str:
-    pos = src.find(_KERNEL_MARKER)
-    if pos < 0:
+    m = _KERNEL_ENTRY_RE.search(src)
+    if m is None:
       return src
+    pos = m.start()
     end = src.find(") {", pos)
     if end < 0:
       return src
@@ -1264,8 +1360,12 @@ def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> Kernel
   tiled_meta = plan.extra.get("tiled")
   if isinstance(tiled_meta, dict):
     for v in tiled_meta.get("variants") or ():
-      if isinstance(v, dict) and isinstance(v.get("source"), str):
-        v["source"] = _patch_src(v["source"])
+      if isinstance(v, dict):
+        if isinstance(v.get("source"), str):
+          v["source"] = _patch_src(v["source"])
+        elif callable(v.get("source_fn")):
+          orig_fn = v["source_fn"]
+          v["source_fn"] = lambda _f=orig_fn, _p=_patch_src: _p(_f())
   plan.extra["disjoint_ro"] = True
   return plan
 
@@ -1667,7 +1767,7 @@ class CuPyDriver:
       with tempfile.TemporaryDirectory(prefix="parakeet_nvcc_") as td:
         src = Path(td) / "parakeet_kernel.cu"
         out = Path(td) / "parakeet_kernel.cubin"
-        src.write_text(code, encoding="utf-8")
+        src.write_text(_trim_cuda_prelude(code), encoding="utf-8")
         proc = subprocess.run(
           [self._nvcc_path, "--cubin", "-O3", f"-arch={arch}", "-w", str(src), "-o", str(out)],
           capture_output=True,
@@ -1716,7 +1816,8 @@ class CuPyDriver:
       maj, minor = self.profile.compute_capability
       arch_sm = f"sm_{maj}{minor}" if maj > 0 else None
       arch_compute = f"compute_{maj}{minor}" if maj > 0 else None
-      prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
+      trimmed = _trim_cuda_prelude(code)
+      prog = nvrtc.createProgram(trimmed, "parakeet_kernel.cu", [], [])
       try:
         use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
         extra_math = ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"] if approx_math else []
@@ -1731,7 +1832,7 @@ class CuPyDriver:
           if use_cubin and arch_compute is not None:
             # Older NVRTC that only accepts compute_XX -> compile to PTX instead
             nvrtc.destroyProgram(prog)
-            prog = nvrtc.createProgram(code, "parakeet_kernel.cu", [], [])
+            prog = nvrtc.createProgram(trimmed, "parakeet_kernel.cu", [], [])
             use_cubin = False
             nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}", *extra_math])
           else:
@@ -1865,7 +1966,69 @@ class CuPyDriver:
       self.nvrtc_compiled_count += 1
     return kernel
 
-  def compile_module(self, plans: list[KernelPlan]) -> None:
+  def compile_variant(self, plan: KernelPlan, var_idx: int):
+    """Compile a single deferred tiled variant (or ``plan`` itself when ``var_idx < 0``)
+    on demand, reusing the alpha-canonical memory and disk binary cache."""
+    mode = self._effective_compiler()
+    if var_idx < 0:
+      if plan.compiled is None:
+        plan.compiled = self.compile(plan)
+      return plan.compiled
+    tiled_meta = plan.extra.get("tiled") or {}
+    variants = tiled_meta.get("variants") or ()
+    if var_idx >= len(variants):
+      if plan.compiled is None:
+        plan.compiled = self.compile(plan)
+      return plan.compiled
+    v = variants[var_idx]
+    if v.get("compiled") is not None:
+      if var_idx == 0 and plan.compiled is None:
+        plan.compiled = v["compiled"]
+      return v["compiled"]
+    vsrc = _materialize_variant_source(v)
+    am = bool(plan.extra.get("approx_math"))
+    vcanon = _canonicalize_cuda_kernel(vsrc)
+    vkey = f"{mode}:{int(am)}:{vcanon}"
+    with self._cache_lock:
+      cached = self._cached_kernel(vkey)
+    if cached is not None:
+      record_cache_event("kernel_hit")
+      v["compiled"] = cached
+      if var_idx == 0 and plan.compiled is None:
+        plan.compiled = cached
+      return cached
+    binary = None
+    used_kind = "nvrtc"
+    if mode == "nvcc":
+      binary = self._compile_nvcc_binary(vcanon)
+      if binary is not None:
+        used_kind = "nvcc"
+    if binary is None:
+      binary = self._compile_nvrtc_binary(vcanon, approx_math=am)
+    if binary is not None:
+      mod = self._load_binary_module(binary)
+      fn = mod.get_function("parakeet_kernel")
+    else:
+      fn = self.cp.RawKernel(vcanon, "parakeet_kernel")
+      fn.compile()
+    with self._cache_lock:
+      self._compiled_cache[vkey] = (fn, False)
+      if used_kind == "nvcc":
+        self.nvcc_compiled_count += 1
+      else:
+        self.nvrtc_compiled_count += 1
+    v["compiled"] = fn
+    if var_idx == 0 and plan.compiled is None:
+      plan.compiled = fn
+    return fn
+
+  def compile_module(
+    self,
+    plans: list[KernelPlan],
+    *,
+    defer_cublas: bool = False,
+    defer_variants: bool = False,
+  ) -> None:
     """Compile all alpha-unique uncompiled CUDA kernels of a module.
 
     Depending on ``config.cuda_compiler`` (``"ptx"``, ``"nvrtc"``, ``"nvcc"``):
@@ -1874,6 +2037,12 @@ class CuPyDriver:
     - ``"nvrtc"``: compiles all chunks via headerless NVRTC + CUBIN disk cache.
     - ``"nvcc"``: compiles chunks via ``nvcc --cubin -O3`` + CUBIN disk cache
       (falling back to NVRTC if ``nvcc`` is unavailable).
+
+    When ``defer_cublas`` is True, dense GEMM plans eligible for ``cuBLASLt``
+    skip eager compilation (compiling lazily on demand only if ``cuBLASLt``
+    declines a runtime shape/alignment). When ``defer_variants`` is True,
+    multi-variant WMMA plans defer variant compilation until runtime wave
+    selection chooses the single winning tile configuration.
     """
     import hashlib
 
@@ -1883,25 +2052,32 @@ class CuPyDriver:
     plan_keys: list[tuple[KernelPlan, str]] = []
     var_keys: list[tuple[dict, str]] = []
     for p in plans:
+      tiled_meta = p.extra.get("tiled")
+      is_cublas = bool(defer_cublas and isinstance(tiled_meta, dict) and "gemm_storage" in tiled_meta)
+      has_multi_vars = bool(
+        defer_variants and isinstance(tiled_meta, dict) and len(tiled_meta.get("variants") or ()) >= 2
+      )
       if p.compiled is None:
         canon = _canonicalize_cuda_kernel(p.source)
         am = 1 if p.extra.get("approx_math") else 0
         ckey = f"{mode}:{am}:{canon}"
-        plan_keys.append((p, ckey))
         cached = self._cached_kernel(ckey, p)
         if cached is not None:
           record_cache_event("kernel_hit")
           p.compiled = cached
-        elif ckey not in seen_keys:
-          seen_keys.add(ckey)
-          todo.append((p, canon, ckey))
-      tiled_meta = p.extra.get("tiled")
-      if tiled_meta is not None:
+        elif not (is_cublas or has_multi_vars):
+          plan_keys.append((p, ckey))
+          if ckey not in seen_keys:
+            seen_keys.add(ckey)
+            todo.append((p, canon, ckey))
+      if tiled_meta is not None and not (is_cublas or has_multi_vars):
+        am_v = 1 if p.extra.get("approx_math") else 0
         for v in tiled_meta.get("variants", ()):
           if v.get("compiled") is not None:
             continue
-          vcanon = _canonicalize_cuda_kernel(v["source"])
-          vkey = f"{mode}:{vcanon}"
+          vsrc = _materialize_variant_source(v)
+          vcanon = _canonicalize_cuda_kernel(vsrc)
+          vkey = f"{mode}:{am_v}:{vcanon}"
           var_keys.append((v, vkey))
           vcached = self._cached_kernel(vkey)
           if vcached is not None:
@@ -1972,29 +2148,56 @@ class CuPyDriver:
           self.nvrtc_compiled_count += 1
       return fn
 
-    # Chunks share one prelude and rename each entry. Keep launch attributes
-    # and source-specific declarations intact by compiling only those entries
-    # separately, without forcing the rest of the module down the same path.
-    marker = _KERNEL_MARKER
+    # Chunks share one prelude and rename each entry (preserving per-entry
+    # PARAKEET_LAUNCH_BOUNDS / __launch_bounds__ attributes). Entries with
+    # source-specific declarations before the kernel compile in parallel
+    # without forcing the rest of the module down the standalone path.
     batchable = []
+    standalone = []
     for item in c_todo:
       p, canon, ckey = item
       start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
-      pos = canon.find(marker, start)
-      if len(c_todo) > 1 and pos >= 0 and not canon[start:pos].strip():
+      m_ent = _KERNEL_ENTRY_RE.search(canon, start)
+      if len(c_todo) > 1 and m_ent is not None and not canon[start : m_ent.start()].strip():
         batchable.append(item)
-      elif p is not None:
-        p.compiled = self.compile(p, allow_ptx=False)
       else:
-        _compile_single_source(canon, ckey)
+        standalone.append(item)
+
+    if len(standalone) == 1:
+      p0, canon0, ckey0 = standalone[0]
+      if p0 is not None:
+        p0.compiled = self.compile(p0, allow_ptx=False)
+      else:
+        _compile_single_source(canon0, ckey0)
+    elif len(standalone) > 1:
+      from concurrent.futures import ThreadPoolExecutor
+
+      dev_id_st = int(self.cp.cuda.runtime.getDevice())
+
+      def _standalone_worker(item):
+        p_s, canon_s, ckey_s = item
+        with self.cp.cuda.Device(dev_id_st):
+          if p_s is not None:
+            p_s.compiled = self.compile(p_s, allow_ptx=False)
+          else:
+            _compile_single_source(canon_s, ckey_s)
+
+      with ThreadPoolExecutor(
+        max_workers=min(len(standalone), min(os.cpu_count() or 1, 8)),
+        initializer=cache_worker_initializer(),
+      ) as pool:
+        list(pool.map(_standalone_worker, standalone))
 
     def _build_chunk(
       chunk: list[tuple[KernelPlan | None, str, str]], approx_math: bool
     ) -> tuple[str, list[tuple[str, object]]]:
       parts: list[str] = [PRELUDE]
       for idx, (_, canon, _) in enumerate(chunk):
-        pos = canon.find(marker)
-        parts.append(canon[pos:].replace(marker, f'extern "C" __global__ void parakeet_k{idx}(', 1))
+        start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
+        m_ent = _KERNEL_ENTRY_RE.search(canon, start)
+        assert m_ent is not None
+        tail = canon[m_ent.start() :]
+        parts.append(_KERNEL_ENTRY_RE.sub(rf"\1parakeet_k{idx}(", tail, count=1))
       code = "\n".join(parts)
       used_kind = "nvrtc"
       binary = None
@@ -2391,10 +2594,18 @@ def _build_fast_meta(plan: KernelPlan):
   return (ctx_size, tuple(scalars), buf_offsets, written_mask, tiled_spec, plan.loop.kind == "map")
 
 
+def _is_deferrable_plan(p: KernelPlan) -> bool:
+  tiled_meta = p.extra.get("tiled")
+  if not isinstance(tiled_meta, dict):
+    return False
+  return "gemm_storage" in tiled_meta or len(tiled_meta.get("variants") or ()) >= 2
+
+
 def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
   """Build a C ``ParakeetCuKDesc[]`` array for every kernel of ``spec.module`` once
-  all device kernels have been compiled.  Returns ``None`` if any kernel is not
-  yet compiled."""
+  all eager device kernels have been compiled.  Deferred ``cuBLASLt`` GEMM and
+  multi-variant WMMA entries are populated with ``cu_fn = 0`` / ``var_fn = 0``
+  and compiled lazily on first actual selection via control hook ``-10``."""
   kernels = spec.module.kernels
   n = len(kernels)
   if n == 0:
@@ -2403,14 +2614,8 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
     return None
   for k in kernels:
     p = k.device
-    if p is not None and p.compiled is None:
+    if p is not None and p.compiled is None and not _is_deferrable_plan(p):
       return None
-    if p is not None:
-      tiled_meta = p.extra.get("tiled")
-      if tiled_meta is not None:
-        for v in tiled_meta.get("variants", ()):
-          if v.get("compiled") is None:
-            return None
   arr = (ParakeetCuKDesc * n)()
   for idx, k in enumerate(kernels):
     p = k.device
@@ -2418,15 +2623,17 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
     if p is None or p.failed:
       d.cpu_only = 1
       continue
-    if p.compiled is None or p.host_struct is None:
+    if p.host_struct is None:
+      continue
+    if p.compiled is None and not _is_deferrable_plan(p):
       continue
     if len(p.scalars) > MAX_SCALARS or len(p.bufs) > MAX_BUFS:
       continue
-    fn_ptr = _cu_fn_ptr(p.compiled)
-    if not fn_ptr:
+    fn_ptr = _cu_fn_ptr(p.compiled) if p.compiled is not None else 0
+    if not fn_ptr and not _is_deferrable_plan(p):
       continue
     cls = p.host_struct
-    d.cu_fn = int(fn_ptr)
+    d.cu_fn = int(fn_ptr or 0)
     d.is_map = 2 if p.extra.get("grid_stride") else (1 if p.loop.kind == "map" else 0)
     d.has_errors = 1 if p.errors else 0
     tiled_meta = p.extra.get("tiled")
@@ -2542,10 +2749,8 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       variants = tiled_meta.get("variants", ())
       nv = 0
       for v in variants[:MAX_VARIANTS]:
-        vptr = _cu_fn_ptr(v.get("compiled"))
-        if not vptr:
-          continue
-        d.var_fn[nv] = vptr
+        vptr = _cu_fn_ptr(v.get("compiled")) if v.get("compiled") is not None else 0
+        d.var_fn[nv] = int(vptr or 0)
         d.var_bm[nv] = int(v["bm"])
         d.var_bn[nv] = int(v["bn"])
         d.var_bk[nv] = int(v.get("bk", 16))
@@ -2790,6 +2995,57 @@ class CudaDevice(DeviceBase):
     return 0
 
   def _launch(self, kernel, ctx_addr, total, nchunks):
+    if kernel == -10:
+      # On-demand compilation of a single winning WMMA tile variant (or cuBLASLt fallback kernel)
+      try:
+        if not self._state.stack:
+          return 1
+        spec = self._state.stack[-1].spec
+        target_k = int(ctx_addr or 0)
+        var_idx = int(total)
+        kernels = spec.module.kernels
+        if target_k < 0 or target_k >= len(kernels):
+          return 1
+        plan = kernels[target_k].device
+        if plan is None:
+          return 1
+        with cuda_preparation(spec):
+          fn = self.driver.compile_variant(plan, var_idx)
+        fn_ptr = _cu_fn_ptr(fn)
+        if not fn_ptr:
+          return 1
+        descs_pair = getattr(spec.module, "_cu_descs", None)
+        if descs_pair is not None:
+          descs_arr, n_k = descs_pair
+          set_smem = self._native.lib.parakeet_cu_set_func_max_smem if self._native is not None else None
+          for ki in range(n_k):
+            if kernels[ki].device is plan:
+              kd = descs_arr[ki]
+              if var_idx >= 0 and var_idx < kd.n_variants:
+                kd.var_fn[var_idx] = int(fn_ptr)
+                if var_idx == 0 and not kd.cu_fn:
+                  kd.cu_fn = int(fn_ptr)
+                if set_smem is not None and kd.var_smem[var_idx] > 0:
+                  set_smem(int(fn_ptr), int(kd.var_smem[var_idx]))
+              else:
+                kd.cu_fn = int(fn_ptr)
+                if set_smem is not None and kd.dynamic_smem_bytes > 0:
+                  set_smem(int(fn_ptr), int(kd.dynamic_smem_bytes))
+        return 0
+      except BaseException as exc:  # noqa: BLE001
+        if self._state.stack:
+          self._state.stack[-1].pending = self._state.stack[-1].pending or exc
+        return 1
+    if kernel == -9:
+      rc = super()._launch(kernel, ctx_addr, total, nchunks)
+      if rc == 0 and self._state.stack:
+        spec = self._state.stack[-1].spec
+        descs_pair = getattr(spec.module, "_cu_descs", None)
+        ptrs = getattr(spec.module, "_lazy_fallback_ptrs", None)
+        sk = int(total)
+        if descs_pair is not None and ptrs is not None and sk in ptrs and 0 <= sk < descs_pair[1]:
+          descs_pair[0][sk].cpu_fallback_fn = int(ptrs[sk])
+      return rc
     if kernel == -8:
       if ctx_addr == 0:
         self._ensure_radix_argsort_fns()
@@ -2853,13 +3109,23 @@ class CudaDevice(DeviceBase):
       plans = [k.device for k in spec.module.kernels if k.device is not None]
       has_argsort = getattr(spec.module, "has_argsort", False)
       if any(
-        p.compiled is None and (budget_mode or has_argsort or "gemm_storage" in p.extra.get("tiled", {})) for p in plans
+        p.compiled is None
+        and (
+          budget_mode
+          or has_argsort
+          or "gemm_storage" in p.extra.get("tiled", {})
+          or len(p.extra.get("tiled", {}).get("variants") or ()) >= 2
+        )
+        for p in plans
       ):
         # The native dispatcher needs compiled descriptors on the first call too
         # (and under vram_budget_bytes > 0 this avoids a cold-start CuPy pool spill on chunk 0).
         # Prepare before pinning to keep the call stack intact on compiler errors.
         with cuda_preparation(spec):
-          self.driver.compile_module(plans)
+          if isinstance(self.driver, CuPyDriver):
+            self.driver.compile_module(plans, defer_cublas=bool(config.blas), defer_variants=True)
+          else:
+            self.driver.compile_module(plans)
     token = super().begin_call(spec, arrays, pinned, ctrl_scalars)
     if len(self._state.stack) == 1 and (self._native is not None or self.simulated):
       call_key = self._call_key(spec, arrays, pinned, ctrl_scalars)
@@ -3118,12 +3384,15 @@ class CudaDevice(DeviceBase):
 
   def run(self, plan: KernelPlan, ctx_addr: int, total: int, nchunks: int) -> None:
     drv = self.driver
-    if plan.compiled is None:
+    if plan.compiled is None and not _is_deferrable_plan(plan):
       spec = self._state.stack[-1].spec if self._state.stack else None
       with cuda_preparation(spec):
         if hasattr(drv, "compile_module") and spec is not None:
           mod_plans = [k.device for k in spec.module.kernels if k.device is not None]
-          drv.compile_module(mod_plans)
+          if isinstance(drv, CuPyDriver):
+            drv.compile_module(mod_plans, defer_cublas=False, defer_variants=True)
+          else:
+            drv.compile_module(mod_plans)
         if plan.compiled is None:
           plan.compiled = drv.compile(plan)
     fast = plan.extra.get("_fast")
@@ -3221,6 +3490,7 @@ class CudaDevice(DeviceBase):
             "bk": 16,
             "threads": int(tiled_meta.get("threads", BLOCK_THREADS)),
             "dynamic_smem_bytes": int(tiled_meta.get("dynamic_smem_bytes", 0)),
+            "source": plan.source,
             "compiled": plan.compiled,
           },
         )
@@ -3269,11 +3539,14 @@ class CudaDevice(DeviceBase):
       if best_v is None or best_grid <= 0:
         return
       if best_v.get("compiled") is None:
-        if best_v.get("source") == plan.source:
+        vsrc = _materialize_variant_source(best_v) or plan.source
+        if vsrc == plan.source and plan.compiled is not None:
           best_v["compiled"] = plan.compiled
         else:
           with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
-            best_v["compiled"] = drv.compile(plan, source=best_v["source"])
+            best_v["compiled"] = drv.compile(plan, source=vsrc)
+            if vsrc == plan.source and plan.compiled is None:
+              plan.compiled = best_v["compiled"]
       launch_kernel = best_v["compiled"]
       launch_threads = int(best_v["threads"])
       launch_smem = int(best_v.get("dynamic_smem_bytes", 0))

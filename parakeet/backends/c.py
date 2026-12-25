@@ -7,7 +7,10 @@ here and divert eligible parallel loops to a device.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
+import re
+import threading
 from dataclasses import dataclass, field
 
 from ..config import config
@@ -279,6 +282,35 @@ def _analyze_parloop_distinct_bufs(
   return result, frozenset(all_tracked_aliased)
 
 
+_CPU_PRELUDE_IDENTIFIERS = frozenset(re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]*\b", PRELUDE))
+_CPU_UID_TOKEN_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*_\d+(?:_d)?\b")
+
+
+def _canonicalize_cpu_worker(k: int, context: str, signature: str, definition: str) -> tuple[str, str]:
+  """Alpha-canonicalize a CPU ``ParLoop`` worker so structurally identical kernels
+  across depths, shapes, or specializations share one content-addressed ``.o`` file."""
+  raw = f'{context}\n__attribute__((visibility("hidden"))) {signature} {definition}'
+  raw = re.sub(rf"\bparakeet_ctx_{k}\b", "parakeet_wctx", raw)
+  raw = re.sub(rf"\bparakeet_body_{k}\b", "PARAKEET_WORKER_SYM", raw)
+  raw = re.sub(r"\bparakeet_fail_\d+\b", "parakeet_wfail", raw)
+  mapping: dict[str, str] = {}
+
+  def _repl(m: re.Match[str]) -> str:
+    tok = m.group(0)
+    if tok.startswith(("parakeet_", "PARAKEET_")) or tok in _CPU_PRELUDE_IDENTIFIERS:
+      return tok
+    out = mapping.get(tok)
+    if out is None:
+      out = f"w{len(mapping)}"
+      mapping[tok] = out
+    return out
+
+  canon = _CPU_UID_TOKEN_RE.sub(_repl, raw)
+  digest = hashlib.sha256(canon.encode()).hexdigest()[:16]
+  sym = f"parakeet_w_{digest}"
+  return sym, canon.replace("PARAKEET_WORKER_SYM", sym)
+
+
 class HostEmitter(CFamilyEmitter):
   def __init__(self, fn: ir.Function, device=None):
     super().__init__()
@@ -289,9 +321,17 @@ class HostEmitter(CFamilyEmitter):
       device.fresh_bufs = self.fresh_bufs
     self._parloop_distinct, self._tracked_aliased_bufs = _analyze_parloop_distinct_bufs(fn, self.fresh_bufs)
     self.functions: list[str] = []
+    self.sub_functions: list[str] = []
     self.uses_gemm = False
-    self.worker_parts: list[tuple[str, str, str]] = []
+    self.worker_parts: list[tuple[int, str, str, str]] = []
+    self.lazy_fallbacks: dict[int, tuple[ir.ParLoop, list[ir.Var], set[int], str, bool]] = {}
+    self._emitted_cpu_bodies: set[int] = set()
+    self._has_nested_parloop = False
     self.build_units: tuple[str, str] | None = None
+    self.entry_unit: str | None = None
+    self.worker_specs: list[tuple[str, str]] | None = None
+    self.entry_opt_level: int | None = None
+    self.has_host_loops: bool = False
     self.kernels: list[KernelInfo] = []
     self.bodies: dict[tuple, int] = {}  # structural IR key of an outlined loop body -> the kernel that owns it
     self.device_bodies: dict[tuple, int] = {}  # structural IR key (ignoring CPU restrict) -> GPU kernel owner
@@ -1933,97 +1973,13 @@ class HostEmitter(CFamilyEmitter):
             restrict_uids.add(uid)
     restrict_mask = tuple(v.uid in restrict_uids for v in free)
     cpu_ir_key = (*ir_key, restrict_mask)
-
-    # Loops with the same IR structure and restrict provenance share one compiled body
-    # (no C-text canonicalization or duplicate codegen)
-    shared = self.bodies.setdefault(cpu_ir_key, k)
-    if shared == k:
-      lines = ["typedef struct {", "  parakeet_call* rt;", "  int64_t total;", "  int64_t csize;"]
-      for v in free:
-        if isinstance(v.type, BufType):
-          lines.append(f"  parakeet_buf* {v.name}; {self.ctype(v.type.elt)}* {v.name}_d;")
-        else:
-          lines.append(f"  {self.ctype(v.type)} {v.name};")
-      lines.append(f"}} parakeet_ctx_{k};")
-      lines.append("")
-
-      context = "\n".join(lines)
-      signature = f"void parakeet_body_{k}(void* ctx_, int64_t {s.chunk.name})"
-      lines = ["{"]
-      lines.append(f"  parakeet_ctx_{k}* ctx = (parakeet_ctx_{k}*)ctx_;")
-      lines.append("  parakeet_call* rt = ctx->rt;")
-      for v in free:
-        if isinstance(v.type, BufType):
-          ct = self.ctype(v.type.elt)
-          rq = " PARAKEET_RESTRICT" if v.uid in restrict_uids else ""
-          lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}*{rq} const {v.name}_d = ctx->{v.name}_d;")
-        else:
-          lines.append(f"  const {self.ctype(v.type)} {v.name} = ctx->{v.name};")
-      for _uid, v in sorted(defined.items()):
-        if v is not s.chunk:
-          self.declare(v, lines)
-      saved = (self.fail_label, self.label_used)
-      self.n_labels += 1
-      self.fail_label, self.label_used = f"parakeet_fail_{self.n_labels}", False
-      lines.append("  if (rt->err_code) return;")
-      lines.append(f"  {s.start.name} = {s.chunk.name} * ctx->csize;")
-      lines.append(f"  {s.stop.name} = {s.start.name} + ctx->csize;")
-      lines.append(f"  if ({s.stop.name} > ctx->total) {s.stop.name} = ctx->total;")
-      self.nesting += 1
-      hoisted_scratch = self._analyze_parloop_scratch_hoist(s, free)
-      try:
-        if hoisted_scratch:
-          self.label_used = True
-          lines.append(f"  if ({s.start.name} < {s.stop.name}) {{")
-          idx_h = 0
-          while idx_h < len(hoisted_scratch):
-            g_conds = hoisted_scratch[idx_h][0]
-            group: list[tuple[ir.Alloc, str]] = []
-            while idx_h < len(hoisted_scratch) and hoisted_scratch[idx_h][0] == g_conds:
-              group.append((hoisted_scratch[idx_h][1], hoisted_scratch[idx_h][2]))
-              idx_h += 1
-            hpad = "      " if g_conds else "    "
-            if g_conds:
-              lines.append(f"    if ({' && '.join(g_conds)}) {{")
-            for a_st, cnt_c in group:
-              aname = a_st.var.name
-              act = self.ctype(a_st.var.type.elt)
-              lines.append(f"{hpad}{aname} = parakeet_alloc(rt, {cnt_c}, sizeof({act}), 0);")
-              lines.append(f"{hpad}if (PARAKEET_UNLIKELY(!{aname})) goto {self.fail_label};")
-              lines.append(f"{hpad}{aname}_d = ({act}*){aname}->data;")
-            if g_conds:
-              lines.append("    }")
-          saved_hoist = self._hoisted_scratch
-          self._hoisted_scratch = {a_st.var.uid: (a_st, cnt_c) for _, a_st, cnt_c in hoisted_scratch}
-          try:
-            self.block(s.body, lines, 2)
-          finally:
-            self._hoisted_scratch = saved_hoist
-          for _, a_st, _ in hoisted_scratch:
-            lines.append(f"    parakeet_release(&{a_st.var.name});")
-          lines.append("  }")
-        else:
-          self.block(s.body, lines, 1)
-      finally:
-        self.nesting -= 1
-      lines.append("  return;")
-      if self.label_used:
-        lines.append(f"{self.fail_label}:")
-        for v in owned_vars(s.body, s.scope):
-          lines.append(f"  parakeet_release(&{v.name});")
-        lines.append("  return;")
-      lines.append("}")
-      lines.append("")
-      self.fail_label, self.label_used = saved
-      definition = "\n".join(lines)
-      self.worker_parts.append((context, signature, definition))
-      self.functions.append(f"{context}\nstatic {signature} {definition}")
-    fields = [v.name for v in self.kernels[shared].free]
+    if self.nesting > 0:
+      self._has_nested_parloop = True
 
     # device kernel (shared across structurally identical loops so repeated
     # transformer layers compile one GPU kernel instead of L copies!)
     on_device = False
-    dev_shared = shared
+    dev_shared = k
     if self.device is not None and not self.nesting:
       dev_shared = self.device_bodies.setdefault(ir_key, k)
       if dev_shared == k:
@@ -2031,6 +1987,46 @@ class HostEmitter(CFamilyEmitter):
       else:
         info.device = self.kernels[dev_shared].device
         on_device = info.device is not None
+
+    needs_st_blas = s.single_thread_blas or any(
+      isinstance(e, ir.RtCall) and e.name in ("gemm", "gemm_acc")
+      for st in ir.walk_stmts(s.body)
+      for e in ir.stmt_exprs(st)
+    )
+
+    # Loops with the same IR structure and restrict provenance share one compiled body
+    # (no C-text canonicalization or duplicate codegen). For GPU-eligible loops, defer
+    # CPU fallback body emission and compilation until (and unless) runtime fallback fires.
+    shared = self.bodies.setdefault(cpu_ir_key, k)
+    if shared == k:
+      ctx_lines = ["typedef struct {", "  parakeet_call* rt;", "  int64_t total;", "  int64_t csize;"]
+      for v in free:
+        if isinstance(v.type, BufType):
+          ctx_lines.append(f"  parakeet_buf* {v.name}; {self.ctype(v.type.elt)}* {v.name}_d;")
+        else:
+          ctx_lines.append(f"  {self.ctype(v.type)} {v.name};")
+      ctx_lines.append(f"}} parakeet_ctx_{k};")
+      ctx_lines.append("")
+      context = "\n".join(ctx_lines)
+      if on_device:
+        self.functions.append(context)
+        self.lazy_fallbacks[k] = (s, list(free), set(restrict_uids), context, needs_st_blas)
+      else:
+        signature, definition = self._emit_cpu_worker_body(k, s, free, defined, restrict_uids)
+        self._emitted_cpu_bodies.add(k)
+        self.worker_parts.append((k, context, signature, definition))
+        self.functions.append(f"{context}\nstatic {signature} {definition}")
+    elif not on_device and shared not in self._emitted_cpu_bodies:
+      # Shared struct was originally created for a GPU-eligible loop; emit CPU body now.
+      orig_s, orig_free, orig_restrict, orig_ctx, _ = self.lazy_fallbacks[shared]
+      orig_def = defined_vars(orig_s.body, into_parloops=True)
+      for v in (orig_s.chunk, orig_s.start, orig_s.stop):
+        orig_def[v.uid] = v
+      signature, definition = self._emit_cpu_worker_body(shared, orig_s, orig_free, orig_def, orig_restrict)
+      self._emitted_cpu_bodies.add(shared)
+      self.worker_parts.append((shared, orig_ctx, signature, definition))
+      self.functions.append(f"static {signature} {definition}")
+    fields = [v.name for v in self.kernels[shared].free]
 
     # launch site
     total, nchunks = self.expr(s.total), self.expr(s.nchunks)
@@ -2043,43 +2039,7 @@ class HostEmitter(CFamilyEmitter):
         out.append(f"{pad}  c.{name} = {v.name}; c.{name}_d = {v.name}_d;")
       else:
         out.append(f"{pad}  c.{name} = {v.name};")
-    launch = f"parakeet_parallel_for(rt, parakeet_body_{shared}, &c, {nchunks});"
-    needs_st_blas = s.single_thread_blas or any(
-      isinstance(e, ir.RtCall) and e.name in ("gemm", "gemm_acc")
-      for st in ir.walk_stmts(s.body)
-      for e in ir.stmt_exprs(st)
-    )
-    if needs_st_blas:
-      launch = (
-        f"int parakeet_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
-        f"if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt); "
-        f"{launch} "
-        f"if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);"
-      )
-    sync = ""
-    if self.device is not None and not self.nesting:
-      # run on the CPU: sync only the specific buffers this loop touches
-      inner_stmts = list(ir.walk_stmts(s.body))
-      local_defs = set(defined_vars(s.body, into_parloops=True)) - {v.uid for v in free}
-      prep = []
-      self._emit_host_sync(inner_stmts, prep, "", local_defs)
-      sync = " ".join(prep)
-    elif not self.nesting:
-      # Materialize any lazy-zero buffers before worker threads access them concurrently.
-      lazy_prep = [
-        f"if (PARAKEET_UNLIKELY({v.name} && ({v.name}->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero({v.name});"
-        for v in free
-        if isinstance(v.type, BufType)
-      ]
-      if lazy_prep:
-        sync = " ".join(lazy_prep) + " "
     if on_device:
-      host_prep = "".join(
-        f"if ({v.name}) {{ if (PARAKEET_UNLIKELY({v.name}->flags & PARAKEET_DEV_ONLY)) parakeet_ensure_host(rt, {v.name}); "
-        f"c.{name}_d = {v.name}_d = ({self.ctype(v.type.elt)}*){v.name}->data; }} "
-        for name, v in zip(fields, free)
-        if isinstance(v.type, BufType)
-      )
       coop_gpu = (
         s.shared_tile is not None
         or s.monoidal_tile is not None
@@ -2096,12 +2056,115 @@ class HostEmitter(CFamilyEmitter):
         f"{pad}  if (rt->device && c.total >= {min_fn}(rt, {self.expr(s.work) if s.work is not None else 1}) && "
         f"((parakeet_device_fn)rt->device)({dev_shared}, &c, c.total, {nchunks}) == 0) rt->dev_live = 1;"
       )
-      out.append(f"{pad}  else {{ {host_prep}{sync}{launch} }}")
+      out.append(f"{pad}  else if (rt->device) {{ ((parakeet_device_fn)rt->device)(-9, &c, {shared}, {nchunks}); }}")
+      out.append(f"{pad}  else {{ parakeet_fail(rt, -2, 0, 0, 0, 0); }}")
     else:
+      launch = f"parakeet_parallel_for(rt, parakeet_body_{shared}, &c, {nchunks});"
+      if needs_st_blas:
+        launch = (
+          f"int parakeet_st_blas = (({nchunks}) > 1 && rt->nthreads > 1 && rt->parfor); "
+          f"if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt); "
+          f"{launch} "
+          f"if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);"
+        )
+      sync = ""
+      if self.device is not None and not self.nesting:
+        # run on the CPU: sync only the specific buffers this loop touches
+        inner_stmts = list(ir.walk_stmts(s.body))
+        local_defs = set(defined_vars(s.body, into_parloops=True)) - {v.uid for v in free}
+        prep = []
+        self._emit_host_sync(inner_stmts, prep, "", local_defs)
+        sync = " ".join(prep)
+      elif not self.nesting:
+        # Materialize any lazy-zero buffers before worker threads access them concurrently.
+        lazy_prep = [
+          f"if (PARAKEET_UNLIKELY({v.name} && ({v.name}->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero({v.name});"
+          for v in free
+          if isinstance(v.type, BufType)
+        ]
+        if lazy_prep:
+          sync = " ".join(lazy_prep) + " "
       out.append(f"{pad}  {sync}{launch}")
     out.append(f"{pad}}}")
     self.label_used = True
     out.append(f"{pad}if (PARAKEET_UNLIKELY(rt->err_code)) goto {self.fail_label};")
+
+  def _emit_cpu_worker_body(
+    self,
+    k: int,
+    s: ir.ParLoop,
+    free: list[ir.Var],
+    defined: dict[int, ir.Var],
+    restrict_uids: set[int],
+  ) -> tuple[str, str]:
+    signature = f"void parakeet_body_{k}(void* ctx_, int64_t {s.chunk.name})"
+    lines = ["{"]
+    lines.append(f"  parakeet_ctx_{k}* ctx = (parakeet_ctx_{k}*)ctx_;")
+    lines.append("  parakeet_call* rt = ctx->rt;")
+    for v in free:
+      if isinstance(v.type, BufType):
+        ct = self.ctype(v.type.elt)
+        rq = " PARAKEET_RESTRICT" if v.uid in restrict_uids else ""
+        lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}*{rq} const {v.name}_d = ctx->{v.name}_d;")
+      else:
+        lines.append(f"  const {self.ctype(v.type)} {v.name} = ctx->{v.name};")
+    for _uid, v in sorted(defined.items()):
+      if v is not s.chunk:
+        self.declare(v, lines)
+    saved = (self.fail_label, self.label_used)
+    self.n_labels += 1
+    self.fail_label, self.label_used = f"parakeet_fail_{self.n_labels}", False
+    lines.append("  if (rt->err_code) return;")
+    lines.append(f"  {s.start.name} = {s.chunk.name} * ctx->csize;")
+    lines.append(f"  {s.stop.name} = {s.start.name} + ctx->csize;")
+    lines.append(f"  if ({s.stop.name} > ctx->total) {s.stop.name} = ctx->total;")
+    self.nesting += 1
+    hoisted_scratch = self._analyze_parloop_scratch_hoist(s, free)
+    try:
+      if hoisted_scratch:
+        self.label_used = True
+        lines.append(f"  if ({s.start.name} < {s.stop.name}) {{")
+        idx_h = 0
+        while idx_h < len(hoisted_scratch):
+          g_conds = hoisted_scratch[idx_h][0]
+          group: list[tuple[ir.Alloc, str]] = []
+          while idx_h < len(hoisted_scratch) and hoisted_scratch[idx_h][0] == g_conds:
+            group.append((hoisted_scratch[idx_h][1], hoisted_scratch[idx_h][2]))
+            idx_h += 1
+          hpad = "      " if g_conds else "    "
+          if g_conds:
+            lines.append(f"    if ({' && '.join(g_conds)}) {{")
+          for a_st, cnt_c in group:
+            aname = a_st.var.name
+            act = self.ctype(a_st.var.type.elt)
+            lines.append(f"{hpad}{aname} = parakeet_alloc(rt, {cnt_c}, sizeof({act}), 0);")
+            lines.append(f"{hpad}if (PARAKEET_UNLIKELY(!{aname})) goto {self.fail_label};")
+            lines.append(f"{hpad}{aname}_d = ({act}*){aname}->data;")
+          if g_conds:
+            lines.append("    }")
+        saved_hoist = self._hoisted_scratch
+        self._hoisted_scratch = {a_st.var.uid: (a_st, cnt_c) for _, a_st, cnt_c in hoisted_scratch}
+        try:
+          self.block(s.body, lines, 2)
+        finally:
+          self._hoisted_scratch = saved_hoist
+        for _, a_st, _ in hoisted_scratch:
+          lines.append(f"    parakeet_release(&{a_st.var.name});")
+        lines.append("  }")
+      else:
+        self.block(s.body, lines, 1)
+    finally:
+      self.nesting -= 1
+    lines.append("  return;")
+    if self.label_used:
+      lines.append(f"{self.fail_label}:")
+      for v in owned_vars(s.body, s.scope):
+        lines.append(f"  parakeet_release(&{v.name});")
+      lines.append("  return;")
+    lines.append("}")
+    lines.append("")
+    self.fail_label, self.label_used = saved
+    return signature, "\n".join(lines)
 
   # ---- whole module --------------------------------------------------------
 
@@ -2642,7 +2705,7 @@ class HostEmitter(CFamilyEmitter):
         *tail,
         "}",
       ]
-      self.functions.append("\n".join(fn_src))
+      self.sub_functions.append("\n".join(fn_src))
     finally:
       self.fail_label = saved_fail
       self._in_subfunction = saved_in_sub
@@ -2787,10 +2850,11 @@ class HostEmitter(CFamilyEmitter):
     # register allocation/GVN in the C compiler; skip optimizing parakeet_entry
     # itself when it has no direct CPU inner loops (all heavy loops live in GPU
     # kernels, outlined parakeet_sub_* functions, or separate parakeet_body_* workers).
+    main_has_loops = _entry_has_cpu_loops(fn.body, self.loop_info)
     entry_noopt = (
       config.opt_level > 0
       and ((len(fn.subfunctions) > 0 and len(fn.params) > 48) or len(body) > 500)
-      and (self.device is not None or not _entry_has_cpu_loops(fn.body, self.loop_info))
+      and not main_has_loops
     )
     if entry_noopt:
       head.append("#if defined(__clang__)")
@@ -2984,26 +3048,119 @@ class HostEmitter(CFamilyEmitter):
       finish_fn.append("}")
 
     loc = fn.loc.short() if fn.loc else fn.name
-    entry = [*head, *body, *tail, *finish_fn, ""]
-    # Large CPU programs spend substantial time optimizing independent worker
-    # loops. Compile those alongside the entry with the same optimization flags.
-    # Subfunctions can call back into the module, so keep them in one unit.
+    entry = [*self.sub_functions, *head, *body, *tail, *finish_fn, ""]
+    entry_has_loops = main_has_loops or any(_entry_has_cpu_loops(sub.body, self.loop_info) for sub in fn.subfunctions)
+    self.has_host_loops = entry_has_loops or any(k.device is None for k in self.kernels)
+    # Split CPU modules into a cold (-O0/-O1) or hot (-O3) entry/subfunction unit plus
+    # alpha-canonical, content-addressed per-worker .o objects compiled in parallel
+    # at full -O3 -march=native. Keeps every hot CPU worker loop fully optimized
+    # while eliminating redundant compilation across model depths and BLAS modes.
+    entry_bytes = sum(len(x) for x in body) + sum(len(s) for s in self.sub_functions)
     if (
       self.device is None
-      and not fn.subfunctions
-      and len(self.worker_parts) >= 16
+      and not self._has_nested_parloop
       and config.opt_level > 0
+      and (
+        len(self.worker_parts) >= 3 or (not entry_has_loops and len(self.worker_parts) >= 1 and entry_bytes > 32 * 1024)
+      )
       and config.num_threads > 1
     ):
-      declarations = ["#define PARAKEET_ENTRY_UNIT", PRELUDE]
-      workers = ["#define PARAKEET_WORKER_UNIT", PRELUDE]
-      for context, signature, definition in self.worker_parts:
-        hidden = f'__attribute__((visibility("hidden"))) {signature}'
-        declarations.extend((context, hidden + ";"))
-        workers.extend((context, f"{hidden} {definition}"))
-      self.build_units = "\n".join([*declarations, *entry]), "\n".join(workers)
+      entry_decls: list[str] = []
+      worker_specs: list[tuple[str, str]] = []
+      for wk, context, signature, definition in self.worker_parts:
+        sym, wsrc = _canonicalize_cpu_worker(wk, context, signature, definition)
+        entry_decls.append(context)
+        entry_decls.append(f'extern void {sym}(void*, int64_t) __attribute__((visibility("hidden")));')
+        entry_decls.append(f"#define parakeet_body_{wk} {sym}")
+        worker_specs.append((sym, wsrc))
+      self.entry_unit = "\n".join([*entry_decls, *entry])
+      self.worker_specs = worker_specs
+      if not entry_has_loops and config.opt_level > 1:
+        self.entry_opt_level = (
+          0 if (entry_bytes > 128 * 1024 or (len(fn.subfunctions) > 0 and len(fn.params) > 48)) else 1
+        )
+      else:
+        self.entry_opt_level = None
     parts = [f"/* Generated by Parakeet from {loc} */", PRELUDE, *self.functions, *entry]
     return "\n".join(parts)
+
+
+def _compile_lazy_cpu_fallback_worker(
+  shared_idx: int,
+  recipe: tuple[ir.ParLoop, list[ir.Var], set[int], str, bool],
+  errors_list: list,
+  stack_bufs: dict[int, int],
+) -> tuple[ctypes.CDLL, object, int]:
+  """Compile a single deferred CPU fallback worker for GPU-eligible loop ``shared_idx``
+  at full host optimization (only invoked if runtime actually falls back to CPU)."""
+  s, free, restrict_uids, context, needs_st_blas = recipe
+  dummy_fn = ir.Function(f"fallback_{shared_idx}", [], [], [], ir.Scope("function"))
+  em = HostEmitter(dummy_fn, device=None)
+  em.errors = errors_list  # append any ir.Check error IDs directly into the parent CModule's error table
+  em.stack_bufs = dict(stack_bufs)
+  em._var_read_counts = {}
+  em._count_stmt_var_reads(s.body, em._var_read_counts)
+  defined = defined_vars(s.body, into_parloops=True)
+  for v in (s.chunk, s.start, s.stop):
+    defined[v.uid] = v
+  signature, definition = em._emit_cpu_worker_body(shared_idx, s, free, defined, restrict_uids)
+
+  # Build host_prep (materialize PARAKEET_DEV_ONLY + refresh _d pointers from buf->data) + per-buffer sync
+  inner_stmts = list(ir.walk_stmts(s.body))
+  local_defs = set(defined) - {v.uid for v in free}
+  writes: dict[int, ir.Var] = {}
+  reads: dict[int, ir.Var] = {}
+  for st in inner_stmts:
+    if isinstance(st, ir.Store) and st.buf.uid not in local_defs:
+      writes[st.buf.uid] = st.buf
+    for e in ir.stmt_exprs(st):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.Load) and x.buf.uid not in local_defs:
+          reads[x.buf.uid] = x.buf
+        elif isinstance(x, ir.RtCall) and not x.pure and x.name != "argsort":
+          for arg in x.args:
+            if isinstance(arg, ir.Var) and isinstance(arg.type, BufType) and arg.uid not in local_defs:
+              writes[arg.uid] = arg
+
+  exec_lines = [
+    "PARAKEET_EXPORT int32_t parakeet_fallback_exec(void* ctx_, int64_t nchunks) {",
+    f"  parakeet_ctx_{shared_idx}* c = (parakeet_ctx_{shared_idx}*)ctx_;",
+    "  parakeet_call* rt = c->rt;",
+  ]
+  for v in free:
+    if isinstance(v.type, BufType):
+      ct = em.ctype(v.type.elt)
+      exec_lines.append(
+        f"  if (c->{v.name}) {{ "
+        f"if (PARAKEET_UNLIKELY(c->{v.name}->flags & PARAKEET_DEV_ONLY)) parakeet_ensure_host(rt, c->{v.name}); "
+        f"c->{v.name}_d = ({ct}*)c->{v.name}->data; }}"
+      )
+  for uid, b in reads.items():
+    if uid not in writes:
+      exec_lines.append(f"  PARAKEET_DEV_SYNC_READ(rt, c->{b.name});")
+  for b in writes.values():
+    exec_lines.append(f"  PARAKEET_DEV_SYNC_WRITE(rt, c->{b.name});")
+    exec_lines.append(f"  if (c->{b.name}) c->{b.name}->flags &= ~PARAKEET_UNTOUCHED;")
+  for v in free:
+    if isinstance(v.type, BufType):
+      ct = em.ctype(v.type.elt)
+      exec_lines.append(f"  if (c->{v.name}) c->{v.name}_d = ({ct}*)c->{v.name}->data;")
+  if needs_st_blas:
+    exec_lines.append("  int parakeet_st_blas = (nchunks > 1 && rt->nthreads > 1 && rt->parfor);")
+    exec_lines.append("  if (parakeet_st_blas) parakeet_blas_single_thread_enter(rt);")
+  exec_lines.append(f"  parakeet_parallel_for(rt, parakeet_body_{shared_idx}, c, nchunks);")
+  if needs_st_blas:
+    exec_lines.append("  if (parakeet_st_blas) parakeet_blas_single_thread_exit(rt);")
+  exec_lines.append("  return rt->err_code ? 1 : 0;")
+  exec_lines.append("}")
+  src = "\n".join([PRELUDE, context, f"static {signature} {definition}", *exec_lines, ""])
+  path = toolchain.compile_shared(src, tag="fb", prelude=PRELUDE, uses_gemm=em.uses_gemm)
+  lib = toolchain.load(path)
+  fn = lib.parakeet_fallback_exec
+  fn.restype = ctypes.c_int32
+  fn.argtypes = [ctypes.c_void_p, ctypes.c_int64]
+  fn_addr = ctypes.cast(fn, ctypes.c_void_p).value or 0
+  return lib, fn, fn_addr
 
 
 class CModule:
@@ -3014,13 +3171,25 @@ class CModule:
     self.source = emitter.module()
     if config.print_code:
       print(self.source)
-    gpu_opt = (
-      (0 if (len(self.source) > 256 * 1024 or (len(fn.subfunctions) > 0 and len(fn.params) > 48)) else 1)
-      if (device is not None and config.opt_level > 0)
-      else None
-    )
+    if device is not None and config.opt_level > 0:
+      if emitter.has_host_loops:
+        # Preserve full host optimization when real CPU loops execute on the host (#601).
+        gpu_opt = None
+      elif len(self.source) > 128 * 1024 or (len(fn.subfunctions) > 0 and len(fn.params) > 48):
+        gpu_opt = 0
+      else:
+        gpu_opt = 1
+    else:
+      gpu_opt = None
     self.path = toolchain.compile_shared(
-      self.source, opt_level=gpu_opt, prelude=PRELUDE, units=emitter.build_units, uses_gemm=emitter.uses_gemm
+      self.source,
+      opt_level=gpu_opt,
+      prelude=PRELUDE,
+      units=emitter.build_units,
+      uses_gemm=emitter.uses_gemm,
+      entry_unit=emitter.entry_unit,
+      worker_specs=emitter.worker_specs,
+      entry_opt_level=emitter.entry_opt_level,
     )
     self.lib = toolchain.load(self.path)
     self.entry = self.lib.parakeet_entry
@@ -3048,3 +3217,26 @@ class CModule:
     self.ctrl_fa_slots = emitter.ctrl_fa_slots
     self.n_dev_slots = emitter._total_dev_slots or len(emitter.dev_only_bufs)
     self.host_param_indices = frozenset(emitter.host_param_indices)
+    self._lazy_fallbacks = emitter.lazy_fallbacks
+    self._lazy_stack_bufs = emitter.stack_bufs
+    self._lazy_fallback_lock = threading.Lock()
+    self._lazy_fallback_libs: list[ctypes.CDLL] = []
+    self._lazy_fallback_fns: dict[int, object] = {}
+    self._lazy_fallback_ptrs: dict[int, int] = {}
+
+  def get_lazy_fallback(self, shared_idx: int):
+    fn = self._lazy_fallback_fns.get(shared_idx)
+    if fn is not None:
+      return fn
+    with self._lazy_fallback_lock:
+      fn = self._lazy_fallback_fns.get(shared_idx)
+      if fn is not None:
+        return fn
+      recipe = self._lazy_fallbacks.get(shared_idx)
+      if recipe is None:
+        return None
+      lib, fn, fn_addr = _compile_lazy_cpu_fallback_worker(shared_idx, recipe, self.errors, self._lazy_stack_bufs)
+      self._lazy_fallback_libs.append(lib)
+      self._lazy_fallback_fns[shared_idx] = fn
+      self._lazy_fallback_ptrs[shared_idx] = fn_addr
+      return fn

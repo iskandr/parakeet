@@ -3548,6 +3548,50 @@ def _generate_shared_tile_kernel(
   )
 
 
+def _cuda_wmma_variant_meta(
+  plan: ir.SharedTilePlan,
+  row_idx: int,
+  col_idx: int,
+  vcfg: tuple[int, int, int, int, int, int, int, int],
+  *,
+  mma_dtype: str,
+  max_shared_mem_bytes: int,
+) -> tuple[int, int, int, int, int]:
+  """Compute ``(bm, bn, bk, threads, dynamic_smem_bytes)`` for a CUDA WMMA variant
+  without emitting its full CUDA C++ source string."""
+  is_half_mma = mma_dtype in ("float16", "bfloat16")
+  st_row = plan.stages[row_idx]
+  st_col = plan.stages[col_idx]
+  a_col_major = _stage_prefers_dim0_fast(st_row)
+  b_col_major = not _stage_prefers_dim0_fast(st_col)
+  bm, bn, bk, _wm, _wn, _rm, _rn, threads = vcfg
+  elem_bytes = 2 if is_half_mma else 4
+
+  def _pick_stride(fast_dim: int) -> int:
+    if is_half_mma:
+      if (fast_dim >= 64 and fast_dim % 64 == 0) or fast_dim == 32:
+        return fast_dim
+      return fast_dim + 8
+    if fast_dim >= 32 and fast_dim % 32 == 0:
+      return fast_dim
+    return fast_dim + 4
+
+  a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
+  b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
+  a_size = a_slow * _pick_stride(a_fast)
+  b_size = b_slow * _pick_stride(b_fast)
+  need_3stage = 3 * (a_size + b_size) * elem_bytes
+  need_2stage = 2 * (a_size + b_size) * elem_bytes
+  if need_3stage <= max_shared_mem_bytes:
+    dynamic_smem_bytes = need_3stage if (not is_half_mma or need_3stage > 48 * 1024) else 0
+  elif need_2stage <= max_shared_mem_bytes:
+    dynamic_smem_bytes = need_2stage if need_2stage > 48 * 1024 else 0
+  else:
+    bk = 32 if is_half_mma else 16
+    dynamic_smem_bytes = 0
+  return bm, bn, bk, threads, dynamic_smem_bytes
+
+
 def generate_tiled_gpu_kernel(
   loop: ir.ParLoop,
   free: list[ir.Var],
@@ -3629,32 +3673,40 @@ def generate_tiled_gpu_kernel(
           for vcfg in _select_cuda_wmma_variants(plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem)[
             1:
           ]:
-            v_em = type(em)()
-            v_kp = _generate_matrix_unit_kernel(
-              loop,
-              plan,
-              free,
-              target,
-              v_em,
-              prelude,
-              row_idx,
-              col_idx,
-              fold,
-              init_val,
-              max_buffers=max_buffers,
-              wmma_cfg=vcfg,
-              max_shared_mem_bytes=max_smem,
-              mma_dtype=mma_dtype,
-              allow_blas=allow_blas,
+            vbm, vbn, vbk, vthr, vsmem = _cuda_wmma_variant_meta(
+              plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem
             )
+
+            def _make_variant_source(_vcfg=vcfg):
+              v_em = type(em)()
+              v_kp = _generate_matrix_unit_kernel(
+                loop,
+                plan,
+                free,
+                target,
+                v_em,
+                prelude,
+                row_idx,
+                col_idx,
+                fold,
+                init_val,
+                max_buffers=max_buffers,
+                wmma_cfg=_vcfg,
+                max_shared_mem_bytes=max_smem,
+                mma_dtype=mma_dtype,
+                allow_blas=allow_blas,
+              )
+              return v_kp.source
+
             variants.append(
               {
-                "bm": int(v_kp.extra["tiled"]["bm"]),
-                "bn": int(v_kp.extra["tiled"]["bn"]),
-                "bk": int(v_kp.extra["tiled"]["bk"]),
-                "threads": int(v_kp.extra["tiled"]["threads"]),
-                "dynamic_smem_bytes": int(v_kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                "source": v_kp.source,
+                "bm": int(vbm),
+                "bn": int(vbn),
+                "bk": int(vbk),
+                "threads": int(vthr),
+                "dynamic_smem_bytes": int(vsmem),
+                "source": None,
+                "source_fn": _make_variant_source,
                 "compiled": None,
               }
             )
