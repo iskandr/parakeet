@@ -27,7 +27,7 @@
     
     
       
-        <title>Backends & GPUs - Parakeet v1.55.10</title>
+        <title>Backends & GPUs - Parakeet v1.55.11</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.10" class="md-header__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.11" class="md-header__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.10
+            Parakeet v1.55.11
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.10" class="md-nav__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.11" class="md-nav__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.10
+    Parakeet v1.55.11
   </label>
   
     <div class="md-nav__source">
@@ -2080,7 +2080,7 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   when loop length reaches <code>2 * config.parallel_grain</code> (default <code>8,192</code> per
   chunk). Inner loops emit vectorizable SIMD pragmas (<code>#pragma omp simd</code>).</li>
 <li>For nested loops over variable-length rows, the CPU scheduler can
-  <a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/transforms/lowering.py#L215">estimate work from the mean row length</a>
+  <a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/transforms/lowering.py#L221">estimate work from the mean row length</a>
   when adjacent offsets describe each row. This lets a small batch of long
   rows use multiple cores. Actual row lengths and bounds checks still use
   the offsets for each row, including empty rows.</li>
@@ -2097,10 +2097,10 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   thread count matches the requested worker count. For a different pool size,
   Parakeet can split the product into panels and run single-threaded BLAS
   calls on its own workers. This avoids nesting two sets of parallel workers.
-  See the <a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/runtime_c.py#L1941">CPU scheduling code</a>.</li>
+  See the <a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/runtime_c.py#L1941">CPU scheduling code</a>.</li>
 <li><strong>Restrict aliasing, NUMA-affine static dispatch &amp; row-outer SIMD interchange:</strong>
   An <code>O(N)</code> static buffer-distinctness analysis
-  (<a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/c.py#L123"><code>_compute_fresh_bufs</code></a>)
+  (<a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/c.py#L123"><code>_compute_fresh_bufs</code></a>)
   marks proven non-overlapping CPU <a href="../ir-reference/#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a>
   buffer pointers with <code>PARAKEET_RESTRICT</code> (<code>__restrict__</code> / <code>__restrict</code>) so the
   host C compiler auto-vectorizes and hoists loads across multi-buffer loops.
@@ -2109,13 +2109,13 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   oversubscribed). For 2-D parallel <a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a>
   loops wrapping a 1-D <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a>
   over arbitrary user-defined combiners, CPU lowering can
-  <a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/transforms/lowering.py#L564">interchange and L1-tile the inner reduction</a>
+  <a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/transforms/lowering.py#L564">interchange and L1-tile the inner reduction</a>
   for unit-stride SIMD accumulation while preserving per-lane evaluation order.</li>
 <li>For a nearest-neighbor search with unmodified squared Euclidean distance,
   the CPU can compute differences directly for short vectors. For wide
   vectors it can switch to a tiled product when BLAS is available. A cached
   specialization that spans both regimes checks the feature width at runtime.
-  In the <a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/transforms/monoid_tile.py#L8611">direct CPU path</a>,
+  In the <a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/transforms/monoid_tile.py#L8611">direct CPU path</a>,
   each block of 128 references serves up to 16 float32 queries or 8 float64
   queries. Both layouts fit within 8 KiB for scores. Wider inputs can limit
   the number of queries even with narrow scores. For example, packed 64-bit
@@ -2164,7 +2164,7 @@ complex, and integers).</p>
 <ul>
 <li><strong><code>"nvrtc"</code> (default):</strong> compiles zero-header CUDA C++ via NVRTC and caches
   compiled CUBIN binaries persistently under <code>config.cache_dir</code>.
-  The compiler <a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/cuda.py#L1538">groups compatible kernels</a>
+  The compiler <a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/cuda.py#L1868">groups compatible kernels</a>
   so they can share a compilation. A kernel with its own declarations or
   launch attributes can compile separately while the remaining kernels stay
   in the group.</li>
@@ -2180,11 +2180,11 @@ complex, and integers).</p>
 <p><a href="../api/#parakeet.measure_compilation">Compilation timing</a> includes the time
 spent waiting for parallel compiler workers. Loading a cached CUDA binary
 still takes time. A kernel that is already loaded can skip that work.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/cuda.py#L1378">Cached functions</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/cuda.py#L1815">Cached functions</a>
 retain the launch settings of the compiler that produced them.</p>
 <h3 id="cooperative-slice-reductions">Cooperative slice reductions<a class="headerlink" href="#cooperative-slice-reductions" title="Permanent link">&para;</a></h3>
 <p>For a <a href="../ir-reference/#parakeet.syntax.ir.IndexMap">split slice</a>, a
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/slice_cuda.py#L49">CUDA warp</a>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/slice_cuda.py#L49">CUDA warp</a>
 can process 32 columns together. In fused logistic regression, each lane
 computes part of a row's dot product and updates its own gradient columns.
 The lanes share the row score before computing the gradient. The compiler
@@ -2226,7 +2226,7 @@ replay and direct launches on the same workload. It keeps direct launches
 when they are consistently faster and reuses the device scratch space in
 either case. Set <code>PARAKEET_CUDA_GRAPHS_AUTO=0</code> to disable this comparison
 while keeping graph capture enabled. See the
-<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/cuda_rt.py#L2758">dispatch decision</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/cuda_rt.py#L2965">dispatch decision</a>.</p>
 <p>Within each captured graph segment, Parakeet performs <strong>buffer-level RAW / WAR /
 WAW hazard analysis with transitive reduction</strong> to construct a minimal
 <strong>concurrent CUDA Graph DAG</strong> rather than a serial launch chain: independent

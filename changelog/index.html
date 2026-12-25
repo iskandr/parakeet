@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.10</title>
+        <title>Changelog - Parakeet v1.55.11</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.10" class="md-header__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.11" class="md-header__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.10
+            Parakeet v1.55.11
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.10" class="md-nav__button md-logo" aria-label="Parakeet v1.55.10" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.11" class="md-nav__button md-logo" aria-label="Parakeet v1.55.11" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.10
+    Parakeet v1.55.11
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15511" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.11
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15510" class="md-nav__link">
@@ -3964,6 +3975,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15511" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.11
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15510" class="md-nav__link">
@@ -6298,6 +6320,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15511">1.55.11<a class="headerlink" href="#15511" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Fixed CUDA native dispatch falling back to Python/CuPy (<code>reason=3</code>) and re-uploading resident device buffers whenever a compiled function receives overlapping read-only buffers such as <code>f(x, x)</code> or <code>similarity(w, w[0])</code> (<code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/cuda.py</code>): keyed <code>parakeet_tbl</code> and pinned lookup tables by <code>(host_addr, nbytes)</code>, allowed overlapping read-only buffer pairs (<code>!buf_written[i] &amp;&amp; !buf_written[j]</code>) in <code>parakeet_cu_dispatch</code>, deduplicated identical unpinned read-only operands into a single host-to-device upload, and preserved safe fallback for written or partial-size unpinned overlaps (<a href="https://github.com/iskandr/parakeet/issues/679">#679</a>).</li>
+<li>Added a pure-C GIL-free DLPack exporter and consolidated native CUDA call lifecycle (<code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/torch.py</code>): introduced refcounted <code>parakeet_cblock</code> device ownership (<code>parakeet_cu_make_dlpack</code>, native <code>kDLBfloat = 4</code> <code>bfloat16</code> support, zero CuPy round-trips on <code>to_torch</code> / <code>__dlpack__</code>), consolidated <code>parakeet_cu_begin_call_fast</code> and <code>parakeet_cu_end_call_fast</code> (replacing 10–11 per-call ctypes crossings with 2), read active <code>torch_stream()</code> pointers without importing <code>parakeet.torch</code> or calling CuPy, and lowered auto-probe graph thresholds (<code>10 µs</code> / <code>2 µs</code>) for short dynamic-pointer call graphs (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>, <a href="https://github.com/iskandr/parakeet/issues/660">#660</a>).</li>
+<li>Improved multi-SM GPU saturation and 2-D periodic neighbor-list construction (<code>parakeet/backends/monoid_reduce_gpu.py</code>, <code>parakeet/transforms/tiling.py</code>, <code>parakeet/atomistic.py</code>): scaled 2-D row-scatter stripes and dynamic <code>ColumnReducePlan</code> partitions from <code>32</code> to <code>64</code> on <code>sm_count &gt;= 64</code> GPUs, and parallelized <code>periodic_neighbors</code> across 2-D <code>(N, n_blocks)</code> chunks with an empty-tile skip in the fill pass (<code>if cnt &gt; 0</code>) and zero intermediate <code>tile_starts</code> array while preserving exact <code>(i, j, a, b, c)</code> CSR ordering (<a href="https://github.com/iskandr/parakeet/issues/646">#646</a>, <a href="https://github.com/iskandr/parakeet/issues/660">#660</a>).</li>
+<li>Improved CPU reduction interchange and scatter privatization sizing (<code>parakeet/transforms/tiling.py</code>, <code>parakeet/transforms/lowering.py</code>): generalized <code>should_interchange</code> to interchange non-contraction reductions whose distinct unit-stride map-axis strided-reduction loads strictly outnumber unit-stride reduction loads (unlocking contiguous inner-axis sweeps in <code>labeled_arrays.tendency</code>), and raised <code>PRIVATIZE_MIN_OPS_PER_BIN</code> from <code>1</code> to <code>4</code> (<a href="https://github.com/iskandr/parakeet/issues/660">#660</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.10 → v1.55.11</code>, commit <code>23ba50ae</code>; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>A100 (<code>a2-highgpu-1g</code>, Flex-start):</strong> <code>atomistic_inputs.resident</code> <code>0.355 → 0.103 ms</code> (<code>-71.0%</code>, <code>3.45×</code>, <code>0</code> payback calls; <code>BLAS=0</code>: <code>0.348 → 0.103 ms</code>, <code>-70.4%</code>, <code>18</code> payback; ties JAX <code>0.100 ms</code> and beats RDKit <code>0.141 ms</code>), <code>pandas.join_topk_200k</code> (<code>parakeet.pandas</code>) <code>33.821 → 10.661 ms</code> (<code>-68.5%</code>, <code>3.17×</code>, <code>0</code> payback; <code>1.72×</code> faster than cuDF <code>18.336 ms</code>; direct <code>pd.DataFrame</code> <code>50.911 → 20.321 ms</code>, <code>-60.1%</code>, <code>0</code> payback; <code>BLAS=0</code>: <code>-68.1%</code> / <code>-60.8%</code>), <code>atomistic_inputs.neighbors</code> <code>4.292 → 2.437 ms</code> (<code>-43.2%</code>, <code>1.76×</code>, <code>101</code> payback; <code>2.93×</code> faster than JAX <code>7.147 ms</code>; <code>BLAS=0</code>: <code>4.106 → 2.429 ms</code>, <code>-40.8%</code>, <code>89</code> payback), <code>index_networks.projected_moments</code> <code>0.207 → 0.163 ms</code> (<code>-21.5%</code> NVRTC, <code>-17.8%</code> PTX, <code>0</code> payback; <code>BLAS=0</code>: <code>-22.5%</code> / <code>-20.8%</code>), and <code>torch_interop.indexed_vjp</code> <code>1.844 → 1.606 ms</code> (<code>-12.9%</code>, <code>0</code> payback; <code>BLAS=0</code>: <code>-9.7%</code>). Overall A100 median delta across all 161 arms was <code>-0.00%</code> default (<code>External: -0.18%</code>) and <code>-0.03%</code> <code>BLAS=0</code>, with A100 suite compile <strong>down <code>-1.46%</code> default (<code>230.04 → 226.69 s</code>) and <code>-5.60%</code> <code>BLAS=0</code> (<code>173.00 → 163.32 s</code>)</strong>.</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>):</strong> <code>labeled_arrays.tendency</code> resident <code>5.612 → 1.214 ms</code> (<code>-78.4%</code>, <code>4.62×</code>, <code>0</code> payback; <code>2.3×</code> faster than Numba <code>2.791 ms</code>, <code>7.4×</code> faster than <code>torch.compile</code> <code>8.985 ms</code>, <code>31.1×</code> faster than JAX <code>37.723 ms</code>, <code>59.0×</code> faster than xarray/NumPy <code>71.603 ms</code>; native xarray <code>6.008 → 1.537 ms</code>, <code>-74.4%</code>, <code>0</code> payback; <code>BLAS=0</code>: <code>-78.0%</code> / <code>-73.2%</code>), <code>atomistic_inputs.neighbors</code> <code>1.209 → 1.093 ms</code> (<code>-9.6%</code> default; <code>-1.1%</code> <code>BLAS=0</code>), and <code>torch_interop.indexed_vjp</code> <code>3.524 → 3.374 ms</code> (<code>-4.2%</code>, <code>0</code> payback; <code>BLAS=0</code>: <code>-3.5%</code>). CPU suite compile was flat (<code>+0.43%</code> default, <code>146.47 → 147.10 s</code>; <code>+0.71%</code> <code>BLAS=0</code>, <code>152.21 → 153.28 s</code>), with cross-VM host drift (<code>+3.57%</code> external median across shards, <code>+7.28%</code> on shard 1) accounting for unrelated small variations.</li>
+</ul>
 <h2 id="15510">1.55.10<a class="headerlink" href="#15510" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Fixed silent miscompilation on mixed signed/unsigned integer comparisons (<code>parakeet/prims.py</code>, <code>parakeet/frontend/elab.py</code>): replaced direct integer comparison lowering with branchless sign-guarded comparisons across CPU, CUDA, Direct PTX, and Metal so <code>(uint64, int{8,16,32,64})</code> and weak-<code>int</code> vs strong-integer comparisons (e.g., <code>uint8 &lt; -1</code>, <code>uint8 &lt; 300</code>, <code>int8 &lt; 200</code>, <code>uint64 == -1</code>) evaluate with exact mathematical semantics while preserving narrow byte-width SIMD comparisons for in-range constants (<a href="https://github.com/iskandr/parakeet/issues/676">#676</a>).</li>
