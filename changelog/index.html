@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.12</title>
+        <title>Changelog - Parakeet v1.55.13</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.12" class="md-header__button md-logo" aria-label="Parakeet v1.55.12" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.13" class="md-header__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.12
+            Parakeet v1.55.13
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.12" class="md-nav__button md-logo" aria-label="Parakeet v1.55.12" data-md-component="logo">
+    <a href=".." title="Parakeet v1.55.13" class="md-nav__button md-logo" aria-label="Parakeet v1.55.13" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.12
+    Parakeet v1.55.13
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15513" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.13
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15512" class="md-nav__link">
@@ -3986,6 +3997,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#15513" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1.55.13
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15512" class="md-nav__link">
@@ -6342,6 +6364,16 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="15513">1.55.13<a class="headerlink" href="#15513" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Eliminated duplicate SVD code generation and tiny-axis CPU tiling/pairwise bloat (<code>parakeet/lib/linalg_lib.py</code>, <code>parakeet/transforms/tiling.py</code>, <code>parakeet/transforms/monoid_tile.py</code>, <code>parakeet/transforms/fusion.py</code>): rewrote <code>_svd_2d</code> (and batched 3-D <code>svd</code>) to normalize <code>m &lt; n</code> into a single <code>_svd_tall_inplace</code> call with loop-invariant <code>wm</code>/<code>wn</code> extents (halving generated SVD kernels on CPU and CUDA without introducing dynamic workspace reductions), skipped dead CPU <code>IndexTile</code> and nested <code>score_tile</code> pairwise wrappers on statically small contractions (<code>m_hi &lt; UNROLL_I</code>, <code>n_hi &lt; UNROLL_J</code>, or nested <code>m_hi * n_hi &lt;= 64</code> / <code>ref_hi &lt;= 8</code>, committing the exact contributing dimension guards), and fixed a multi-store buffer-dropping scope bug in <code>_commit_row_stores</code> (<code>binfo.store_counts.get(uid, 0) == 1</code>).</li>
+<li>Expanded repeated-block outlining and sped up outlining analysis (<code>parakeet/transforms/outline.py</code>): added <code>_sink_exported_increfs</code> to sink provably unreleased exported-result <code>Incref</code> statements to the tail of <code>fn.body</code> so interleaved <code>par.tree_map</code> leaf updates (such as AdamW parameter updates) outline across layers without changing refcount semantics, added a second-stage high-frequency short-block outlining pass (<code>min_len=2, anchor=2, min_occ=6</code>) guarded strictly to non-fusion-severing leaf outputs, and memoized <code>_stmt_read_bufs</code> / <code>_stmt_written_bufs</code> per outlining round.</li>
+<li>Added runtime shape-hint variant prediction, parallel winning-variant precompilation, and LPT heavy-kernel isolation for CUDA (<code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>): added <code>_resolve_spec_shape_hints</code> and <code>_predict_winning_variant</code> (matching <code>parakeet_select_tiled_variant</code>), precompiled only the single predicted winning tile variant in parallel inside <code>CuPyDriver.compile_module</code> for non-<code>cuBLASLt</code> multi-variant plans while keeping <code>cuBLASLt</code> plans and unchosen variants deferred, isolated heavy (<code>&gt;= 10 KiB</code>) kernels into dedicated single-kernel chunks scheduled largest-first (LPT) with unified CUBIN cache keys alongside batched light chunks, and made CUDA Graph capture retryable (<code>gplan-&gt;ready = 0</code>) if a dynamic shape later triggers lazy variant compilation (<code>-10</code>).</li>
+<li>Reduced compiler cyclic garbage by lifting the top six recursive nested compiler closures (<code>combiner_canonical_key</code>, <code>_combiner_struct_key</code>, <code>_dce_stmt_list</code>, <code>_hoist_for_range</code>, <code>defined_vars</code>, <code>owned_vars</code>) to module-level/iterative helpers (<code>parakeet/transforms/algebraic_properties.py</code>, <code>parakeet/transforms/fusion.py</code>, <code>parakeet/transforms/index_simplify.py</code>, <code>parakeet/transforms/licm.py</code>, <code>parakeet/backends/cfamily.py</code>), cutting unreachable cyclic compiler objects by ~44% (<a href="https://github.com/iskandr/parakeet/issues/599">#599</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.12 → v1.55.13</code>, commit <code>28b66651</code>; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>A100 (<code>a2-highgpu-1g</code>, Flex-start):</strong> total suite compile dropped <strong><code>-8.88%</code> default (<code>184.16 → 167.81 s</code>, <code>-16.35 s</code>)</strong> and <strong><code>-14.73%</code> <code>PARAKEET_BLAS=0</code> (<code>163.25 → 139.20 s</code>, <code>-24.05 s</code>)</strong> (cumulative <code>-26.0%</code> default and <code>-19.5%</code> <code>BLAS=0</code> since <code>v1.55.11</code>), led under default by <code>array</code> (<code>-25.8%</code>, <code>19.63 → 14.56 s</code>; <code>causal</code> <code>parakeet-numpy</code> <code>4,200 → 2,226 ms</code>, <code>-47.0%</code>, warm <code>-0.4%</code>; <code>causal</code> <code>parakeet-par</code> <code>4,086 → 2,257 ms</code>, <code>-44.8%</code>; <code>rbf</code> <code>parakeet-numpy</code> <code>1,741 → 928 ms</code>, <code>-46.7%</code>), <code>bio</code> (<code>-16.8%</code>, <code>27.13 → 22.57 s</code>; <code>kabsch_rmsd_2000x128</code> <code>-26.9%</code> to <code>-37.1%</code>, e.g., Biotite <code>4,760 → 2,994 ms</code>), <code>atomistic_inputs</code> (<code>-10.8%</code>), <code>diverse</code> (<code>-8.4%</code>), <code>torch_interop</code> (<code>-8.0%</code>), and <code>nanogpt</code> (<code>-5.5%</code>, <code>68.59 → 64.85 s</code>; <code>med_batched_fp32</code> compile <code>7,105 → 5,719 ms</code>, <code>-19.5%</code>, warm <code>12.55 → 11.71 ms</code>, <code>-6.6%</code>). Under <code>PARAKEET_BLAS=0</code>, <code>nanogpt</code> compile dropped <strong><code>-32.6%</code> (<code>89.68 → 60.41 s</code>, <code>-29.27 s</code>; first call <code>93.25 → 64.30 s</code>)</strong>, led by <code>med_batched_tf32</code> (<code>10,050 → 4,294 ms</code>, <code>-57.3%</code>), <code>small_batched_tf32</code> (<code>8,821 → 4,013 ms</code>, <code>-54.5%</code>), <code>large_batched_tf32</code> (<code>10,709 → 5,326 ms</code>, <code>-50.3%</code>), and <code>torch_interop.native_nanogpt</code> (<code>2,172 → 783 ms</code>, <code>-63.9%</code>; first call <code>12.86 → 8.13 s</code>, <code>-36.8%</code>). Overall A100 median warm delta across all 161 arms was <code>+0.26%</code> default (<code>External: +0.11%</code>) and <code>+0.36%</code> <code>BLAS=0</code> (<code>External: +0.45%</code>); all targeted workloads improved compile/first-call with <code>0</code> payback calls.</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64</code>, <code>us-east1-b</code>):</strong> total suite compile dropped <strong><code>-5.79%</code> default (<code>96.43 → 90.84 s</code>, <code>-5.58 s</code>)</strong> and <strong><code>-8.13%</code> <code>PARAKEET_BLAS=0</code> (<code>92.22 → 84.72 s</code>, <code>-7.50 s</code>)</strong> (cumulative <code>-38.2%</code> default and <code>-44.7%</code> <code>BLAS=0</code> since <code>v1.55.11</code>), led by <code>bio</code> (<code>-13.6%</code> default / <code>-23.2%</code> <code>BLAS=0</code>; <code>kabsch_rmsd_2000x128</code> <code>par.map</code> compile <code>3,468 → 1,353 ms</code>, <code>-61.0%</code>, warm <code>0.52 → 0.45 ms</code>, <code>-12.3%</code>, <code>BLAS=0</code> compile <code>-61.3%</code> and warm <code>0.58 → 0.38 ms</code>, <code>-34.1%</code>; <code>comprehension</code> compile <code>-42.1%</code> and warm <code>0.65 → 0.43 ms</code>, <code>-33.1%</code>; Biotite compile <code>-43.0%</code> and warm <code>-9.3%</code>) and <code>nanogpt</code> (<code>-10.1%</code> default <code>21.18 → 19.05 s</code>, <code>-9.3%</code> <code>BLAS=0</code> <code>21.29 → 19.31 s</code>; <code>large_batched_fp32</code> compile <code>-10.8%</code> and warm <code>419.74 → 398.71 ms</code>, <code>-5.0%</code>). Overall CPU median warm delta across all 205 arms was <code>-0.06%</code> default (<code>External: -0.58%</code>) and <code>-0.46%</code> <code>BLAS=0</code> (<code>External: -0.27%</code>); shard-0 <code>nanogpt.small</code> saw cross-VM host drift (<code>+17.1%</code>–<code>+18.7%</code> alongside PyTorch eager <code>+23.0%</code> and <code>torch.compile</code> <code>+27.4%</code> on the same VM, with same-machine local A/B flat within <code>1%</code>).</li>
+</ul>
 <h2 id="15512">1.55.12<a class="headerlink" href="#15512" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Accelerated CUDA kernel emission and NVRTC/NVCC compilation (<code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/tiled_gpu.py</code>): added transitive feature-gated CUDA prelude trimming (<code>_trim_cuda_prelude</code>, expanding <code>##</code> token-pasted helper macros and replacing <code>parakeet_ctz_u64</code> in <code>parakeet_cuda_floordiv</code> with native <code>__ffsll</code> so typical kernels parse <code>~3–5 KB</code> instead of <code>~30 KB</code>, with untrimmed NVRTC safety fallback), generalized alpha-canonicalization, <code>__restrict__</code>, and parallel NVRTC chunk batching for <code>PARAKEET_LAUNCH_BOUNDS</code> / <code>__launch_bounds__</code> kernels, generated non-primary WMMA variant sources lazily (<code>_cuda_wmma_variant_meta</code>), and deferred eager compilation of <code>cuBLASLt</code>-eligible dense GEMM plans and multi-variant WMMA plans to on-demand runtime hook <code>-10</code> (compiling only the single runtime-selected winning variant with CUBIN disk caching) (<a href="https://github.com/iskandr/parakeet/issues/600">#600</a>).</li>
