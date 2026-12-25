@@ -469,19 +469,43 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
     if isinstance(t, Assign) and not isinstance(t.var.type, BufType) and t.var.type.kind in "iu":
       local_defs[t.var.uid] = t.value
   map_inner, reduce_inner = s.index[-1], red.index[-1]
-  unit_map_strided_reduce = False
+  outer_uids = {v.uid for v in s.index[:-1]}
+  outer_dep_uids: set[int] = set(outer_uids)
+  j_dep_uids: set[int] = {map_inner.uid}
+  for t in m.before + red.body:
+    if isinstance(t, Assign):
+      t_uids = {x.uid for x in ir.walk_expr(t.value) if isinstance(x, Var)}
+      if t_uids & outer_dep_uids:
+        outer_dep_uids.add(t.var.uid)
+      if t_uids & j_dep_uids:
+        j_dep_uids.add(t.var.uid)
   allow_bcast_red_load = len(s.shape) == 1 and len(red.index) >= 2
   scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
+  unit_map_strided_keys: set[tuple[int, str]] = set()
+  unit_red_keys: set[tuple[int, str]] = set()
+  has_outer_only_load = False
   for e in scan_exprs:
     for x in ir.walk_expr(e):
       if isinstance(x, Load):
         reduce_stride = linear_stride(x.index, reduce_inner, local_defs)
         map_stride = linear_stride(x.index, map_inner, local_defs)
+        idx_uids = {u.uid for u in ir.walk_expr(x.index) if isinstance(u, Var)}
+        if (idx_uids & outer_dep_uids) and not (idx_uids & j_dep_uids):
+          has_outer_only_load = True
+        load_key = (x.buf.uid, repr(x.index))
         if is_const(reduce_stride, 1) and not (allow_bcast_red_load and is_const(map_stride, 0)):
-          return False  # already contiguous along the reduction axis
+          unit_red_keys.add(load_key)
         if is_const(map_stride, 1) and reduce_stride is not None and not is_const(reduce_stride, 0):
-          unit_map_strided_reduce = True
-  return unit_map_strided_reduce
+          unit_map_strided_keys.add(load_key)
+  if not unit_map_strided_keys:
+    return False
+  if not unit_red_keys:
+    return True
+  # When a non-contraction reduction has strictly more unit-stride map-axis loads (strided
+  # along the reduction axis) than unit-stride reduction loads — e.g. 3-D finite-difference
+  # reductions against a transposed 2-D weight table — interchanging vectorizes the dominant
+  # DRAM streams while exposing (outer * column-strip) parallelism across all CPU cores.
+  return not has_outer_only_load and len(unit_map_strided_keys) > len(unit_red_keys)
 
 
 def interchanged(
@@ -2445,7 +2469,7 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
             stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
             if stores and all(t.index is plan.column_index for t, _ in stores):
               sm_count = max(1, target.num_compute_units)
-              plan.partitions = 32 if sm_count >= 64 else (16 if sm_count >= 16 else 8)
+              plan.partitions = 64 if sm_count >= 64 else (16 if sm_count >= 16 else 8)
               if isinstance(plan.columns, Const) and all(isinstance(d, Const) for d in plan.reduce.shape):
                 # Eight warps cover 32 adjacent columns. Keep several blocks
                 # per SM available, with enough rows per block to amortize the atomic.

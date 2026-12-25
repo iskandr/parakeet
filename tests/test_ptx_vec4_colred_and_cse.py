@@ -232,7 +232,7 @@ def test_tiling_is_i64_type_and_sm_proportional_partitions():
     skip: tuple[str, ...] = ()
     target: _FakeTarget = None  # type: ignore[assignment]
 
-  for sm_count, expected_parts in ((108, 32), (32, 16), (8, 8)):
+  for sm_count, expected_parts in ((108, 64), (32, 16), (8, 8)):
     f32 = ScalarType("float32")
     n_rows = ir.Var("M", ops.I)
     n_cols = ir.Var("N", ops.I)

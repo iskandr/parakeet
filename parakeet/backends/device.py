@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import ctypes
 import math
+import sys
 import threading
 from dataclasses import dataclass, field
 from typing import Any
@@ -643,6 +644,19 @@ class DeviceArray:
     return (2, int(cp_mod.cuda.runtime.getDevice()))
 
   def __dlpack__(self, stream=None, **kwargs):
+    buf = self._dev_buf
+    to_dl = getattr(buf, "to_dlpack", None)
+    if to_dl is not None and not kwargs.get("copy") and not kwargs.get("max_version") and self.device == "cuda":
+      same_stream = stream in (None, 1, 2, -1)
+      if not same_stream:
+        torch_mod = sys.modules.get("parakeet.torch")
+        if torch_mod is not None:
+          st = torch_mod._STREAM_STATE
+          same_stream = getattr(st, "depth", 0) > 0 and getattr(st, "ptr", 0) == stream
+      if same_stream:
+        cap = to_dl(self._shape, self._strides, self._dtype, self._c_contig)
+        if cap is not None:
+          return cap
     return self._dlpack_view().__dlpack__(stream=stream, **kwargs)
 
   def __array__(self, dtype=None, copy=None):
@@ -660,8 +674,8 @@ class _CallState(threading.local):
   def __init__(self) -> None:
     self.stack: list = []
     self.cache: dict[int, _Resident] = {}
-    self.pinned: dict[int, DeviceArray] = {}
-    self.writable_pinned: set[int] = set()
+    self.pinned: dict[tuple[int, int], DeviceArray] = {}
+    self.writable_pinned: set[tuple[int, int]] = set()
     self.pending_checks: list[tuple[int, KernelPlan]] = []
 
 
@@ -750,10 +764,10 @@ class DeviceBase:
     self._state.stack.append(token)
     if pinned:
       for da, writes in pinned:
-        addr = da._host_addr
-        self._state.pinned[addr] = da
+        key = (da._host_addr, da._nbytes)
+        self._state.pinned[key] = da
         if writes:
-          self._state.writable_pinned.add(addr)
+          self._state.writable_pinned.add(key)
     return token
 
   def end_call(self, token) -> BaseException | None:
@@ -797,8 +811,8 @@ class DeviceBase:
       if nbytes <= 0:
         out.append(self.upload(addr, 0, external[r]))
         continue
-      da = pinned.get(addr)
-      if da is not None and da._nbytes == nbytes:
+      da = pinned.get((addr, nbytes))
+      if da is not None:
         dev_buf = da.ensure_device()
         if r in written:
           da._dirty = True
@@ -878,7 +892,7 @@ class DeviceBase:
       for da in self._state.pinned.values():
         if da._dirty and da._dev_buf is not None:
           da.sync_host()
-        if da._host_addr in self._state.writable_pinned:
+        if (da._host_addr, da._nbytes) in self._state.writable_pinned:
           # Host code may mutate this writable input before the next GPU kernel
           da._dev_buf = None
 

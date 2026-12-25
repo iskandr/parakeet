@@ -2,7 +2,7 @@
 
 <a id="overview"></a>
 
-Parakeet v1.55.10 was measured on a physical NVIDIA A100 and a 32-core CPU allocation as recorded in the [hardware report](#hardware-methodology-and-raw-data). The two hardware tiers use matched inputs for the cross-device comparisons. Bars show median warmed latency and dots show individual measurements. Tables also give the first-call time when recorded. [Release](https://github.com/iskandr/parakeet/tree/v1.55.10) · [A100 measurements](assets/suite-a100.json) · [32-core measurements](assets/suite-cpu32.json)
+Parakeet v1.55.11 was measured on a physical NVIDIA A100 and a 32-core CPU allocation as recorded in the [hardware report](#hardware-methodology-and-raw-data). The two hardware tiers use matched inputs for the cross-device comparisons. Bars show median warmed latency and dots show individual measurements. Tables also give the first-call time when recorded. [Release](https://github.com/iskandr/parakeet/tree/v1.55.11) · [A100 measurements](assets/suite-a100.json) · [32-core measurements](assets/suite-cpu32.json)
 
 ## Contents
 
@@ -21,7 +21,7 @@ Parakeet v1.55.10 was measured on a physical NVIDIA A100 and a 32-core CPU alloc
 
 Each query returns the index of its nearest reference by squared Euclidean distance. Materializing all pairwise feature differences at the suite shape would require 77.3 GB. Faiss uses an exact flat L2 index. The blocked JAX comparison computes the distance scores in query blocks of 128 using a matrix product and reference norms. The shared-expression JAX comparison compiles the broadcasted distance formula.
 
-*Source:* Parakeet [`nearest_numpy` / `comp` / `par` / `exact_1nn`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/algebraic_gallery.py#L44) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/release_comparison.py#L611)
+*Source:* Parakeet [`nearest_numpy` / `comp` / `par` / `exact_1nn`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/algebraic_gallery.py#L44) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/release_comparison.py#L611)
 
 <!-- measurements nn -->
 
@@ -31,24 +31,24 @@ Each query returns the index of its nearest reference by squared Euclidean dista
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy broadcast) | 10.006 | 105.945 | 1.378 | 0.701 |
-| Parakeet (comprehension) | 9.992 | 105.751 | 0.346 | 0.398 |
-| Parakeet (par.* combinators) | 10.028 | 109.385 | 1.000 | 0.405 |
-| Parakeet (par.map) | 9.999 | 109.135 | 0.345 | 0.402 |
+| Parakeet (NumPy broadcast) | 9.998 | 109.078 | 1.343 | 0.719 |
+| Parakeet (comprehension) | 10.004 | 110.036 | 0.341 | 0.407 |
+| Parakeet (par.* combinators) | 10.012 | 110.946 | 0.986 | 0.417 |
+| Parakeet (par.map) | 10.006 | 113.215 | 0.341 | 0.413 |
 | CuPy | Memory limit | — | — | — |
-| PyTorch (cdist) | 11.973 | 395.574 | 0.195 | 0.441 |
-| torch.compile | 5.830 | 271.661 | 8.869 | 14.547 |
-| PyTorch (blocked GEMM) | 14.553 | 3,963.982 | 0.016 | 4.147 |
-| torch.compile (broadcast) | 18.560 | — | 4.493 | — |
-| JAX jit | 32.714 | — | 4.810 | — |
-| JAX jit (blocked GEMM) | 8.217 | 145.857 | 2.214 | 0.327 |
-| Faiss (IndexFlatL2) | 5.181 | 82.774 | 0.078 | 0.153 |
-| PyKeOps | 15.865 | 327.630 | 0.141 | 7.460 |
-| Numba (parallel) | — | 477.006 | — | 1.673 |
-| SciPy (cKDTree) | — | 997.631 | — | 1.049 |
-| scikit-learn (brute) | — | 1,588.950 | — | 1.631 |
+| PyTorch (cdist) | 11.990 | 429.332 | 0.190 | 0.422 |
+| torch.compile | 4.873 | 224.718 | 8.738 | 15.223 |
+| PyTorch (blocked GEMM) | 14.471 | 4,731.486 | 0.015 | 4.779 |
+| torch.compile (broadcast) | 18.641 | — | 4.492 | — |
+| JAX jit | 32.725 | — | 4.794 | — |
+| JAX jit (blocked GEMM) | 8.235 | 165.407 | 2.084 | 0.336 |
+| Faiss (IndexFlatL2) | 5.015 | 79.998 | 0.077 | 0.189 |
+| PyKeOps | 14.599 | 330.785 | 0.147 | 7.787 |
+| Numba (parallel) | — | 477.111 | — | 1.876 |
+| SciPy (cKDTree) | — | 846.327 | — | 0.792 |
+| scikit-learn (brute) | — | 1,783.005 | — | 1.801 |
 | NumPy | — | Memory limit | — | — |
-| torch.compile (blocked GEMM) | — | 294.095 | — | 2.273 |
+| torch.compile (blocked GEMM) | — | 379.010 | — | 1.275 |
 
 ??? note "Compilation during the first call"
 
@@ -57,14 +57,14 @@ Each query returns the index of its nearest reference by squared Euclidean dista
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | A100 | 671.122 | 667.286 | 1,338.408 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 329.853 | 1.292 | 331.145 | 4 | 0 |
-    | Parakeet (par.* combinators) | A100 | 328.876 | 655.761 | 984.638 | 0 | 0 |
-    | Parakeet (par.map) | A100 | 328.447 | 1.323 | 329.770 | 4 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 480.435 | 0.000 | 480.435 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 291.019 | 0.000 | 291.019 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 297.393 | 0.000 | 297.393 | 0 | 0 |
-    | Parakeet (par.map) | 32-core CPU | 292.082 | 0.000 | 292.082 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | A100 | 646.533 | 658.727 | 1,305.260 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 324.886 | 1.294 | 326.180 | 4 | 0 |
+    | Parakeet (par.* combinators) | A100 | 319.715 | 651.300 | 971.014 | 0 | 0 |
+    | Parakeet (par.map) | A100 | 324.781 | 1.297 | 326.078 | 4 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 492.482 | 0.000 | 492.482 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 297.380 | 0.000 | 297.380 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 305.738 | 0.000 | 305.738 | 0 | 0 |
+    | Parakeet (par.map) | 32-core CPU | 295.974 | 0.000 | 295.974 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -82,10 +82,10 @@ The scaling sweep keeps queries and feature width fixed and verifies the exact n
 
 | Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 7.547 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 0.649 | — | 192.0 | 16.0 |
-| Parakeet (combinators) · untiled | 7.724 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 0.713 | — | 192.0 | 16.0 |
+| Parakeet (NumPy style) · untiled | 7.533 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 0.637 | — | 192.0 | 16.0 |
+| Parakeet (combinators) · untiled | 7.590 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 0.704 | — | 192.0 | 16.0 |
 
 #### Exact 1-NN · 4,096 reference points
 
@@ -95,10 +95,10 @@ The scaling sweep keeps queries and feature width fixed and verifies the exact n
 
 | Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 28.347 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 0.699 | — | 792.0 | 16.0 |
-| Parakeet (combinators) · untiled | 28.433 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 0.742 | — | 792.0 | 16.0 |
+| Parakeet (NumPy style) · untiled | 28.405 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 0.677 | — | 792.0 | 16.0 |
+| Parakeet (combinators) · untiled | 28.366 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 0.731 | — | 792.0 | 16.0 |
 
 #### Exact 1-NN · 16,384 reference points
 
@@ -108,10 +108,10 @@ The scaling sweep keeps queries and feature width fixed and verifies the exact n
 
 | Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 110.934 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 0.907 | — | 3,168.0 | 16.0 |
-| Parakeet (combinators) · untiled | 111.558 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 0.934 | — | 3,168.0 | 16.0 |
+| Parakeet (NumPy style) · untiled | 111.145 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 0.887 | — | 3,168.0 | 16.0 |
+| Parakeet (combinators) · untiled | 111.513 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 0.918 | — | 3,168.0 | 16.0 |
 
 <!-- end measurements -->
 
@@ -119,7 +119,7 @@ The scaling sweep keeps queries and feature width fixed and verifies the exact n
 
 Each query returns a weighted average over the training targets. The CUDA implementation can stream the normalized weights, including when the input program constructs the scores in a comprehension. At the suite shape the comprehension launched one CUDA kernel per call. Its maximum absolute error on the checked outputs was `1.03e-5`.
 
-*Source:* Parakeet [`rbf_regression_numpy` / `helpers` / `comp` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/algebraic_gallery.py#L201) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/release_comparison.py#L611)
+*Source:* Parakeet [`rbf_regression_numpy` / `helpers` / `comp` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/algebraic_gallery.py#L201) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/release_comparison.py#L611)
 
 <!-- measurements rbf -->
 
@@ -129,22 +129,22 @@ Each query returns a weighted average over the training targets. The CUDA implem
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy broadcast) | 12.363 | 91.691 | 1.944 | 0.887 |
-| Parakeet (par.nn helpers) | 12.367 | 91.708 | 0.386 | 0.719 |
-| Parakeet (comprehension) | 11.419 | 89.812 | 0.977 | 0.822 |
-| Parakeet (par.* combinators) | 11.426 | 91.849 | 0.382 | 0.798 |
+| Parakeet (NumPy broadcast) | 12.353 | 92.764 | 1.919 | 0.896 |
+| Parakeet (par.nn helpers) | 11.561 | 92.518 | 0.378 | 0.728 |
+| Parakeet (comprehension) | 11.568 | 90.692 | 0.960 | 0.830 |
+| Parakeet (par.* combinators) | 11.636 | 94.467 | 0.374 | 0.803 |
 | CuPy | Memory limit | — | — | — |
-| PyTorch (cdist) | 11.444 | 393.683 | 0.032 | 0.448 |
-| torch.compile | 3.817 | 166.623 | 4.674 | 1.281 |
-| PyTorch (blocked GEMM) | 13.102 | 2,611.872 | 0.024 | 2.696 |
-| torch.compile (broadcast) | 9.859 | — | 5.307 | — |
-| JAX jit | 20.725 | — | 1.715 | — |
-| JAX jit (blocked GEMM) | 6.109 | 178.159 | 2.524 | 0.259 |
-| PyKeOps | 11.047 | 281.691 | 0.122 | 5.617 |
-| Numba (parallel) | — | 321.143 | — | 1.485 |
-| SciPy (cdist) | — | 4,786.953 | — | 5.045 |
+| PyTorch (cdist) | 11.433 | 444.626 | 0.032 | 0.469 |
+| torch.compile | 3.814 | 179.555 | 4.618 | 1.282 |
+| PyTorch (blocked GEMM) | 13.067 | 3,111.120 | 0.024 | 3.004 |
+| torch.compile (broadcast) | 9.841 | — | 5.269 | — |
+| JAX jit | 20.713 | — | 1.817 | — |
+| JAX jit (blocked GEMM) | 6.082 | 245.844 | 2.538 | 0.348 |
+| PyKeOps | 12.201 | 282.572 | 0.117 | 5.892 |
+| Numba (parallel) | — | 322.253 | — | 1.499 |
+| SciPy (cdist) | — | 4,636.446 | — | 4.856 |
 | NumPy | — | Memory limit | — | — |
-| torch.compile (blocked GEMM) | — | 257.368 | — | 1.292 |
+| torch.compile (blocked GEMM) | — | 316.372 | — | 2.302 |
 
 ??? note "Compilation during the first call"
 
@@ -153,14 +153,14 @@ Each query returns a weighted average over the training targets. The CUDA implem
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | A100 | 359.541 | 1,567.654 | 1,927.194 | 0 | 0 |
-    | Parakeet (par.nn helpers) | A100 | 368.071 | 1.100 | 369.172 | 3 | 0 |
-    | Parakeet (comprehension) | A100 | 248.406 | 713.309 | 961.715 | 0 | 0 |
-    | Parakeet (par.* combinators) | A100 | 365.084 | 1.165 | 366.249 | 3 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 789.282 | 0.000 | 789.282 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 624.670 | 0.000 | 624.670 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 730.822 | 0.000 | 730.822 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 703.721 | 0.000 | 703.721 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | A100 | 356.962 | 1,544.963 | 1,901.925 | 0 | 0 |
+    | Parakeet (par.nn helpers) | A100 | 361.598 | 1.088 | 362.686 | 3 | 0 |
+    | Parakeet (comprehension) | A100 | 239.843 | 705.294 | 945.136 | 0 | 0 |
+    | Parakeet (par.* combinators) | A100 | 357.353 | 1.093 | 358.447 | 3 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 800.613 | 0.000 | 800.613 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 633.794 | 0.000 | 633.794 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 737.012 | 0.000 | 737.012 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 708.859 | 0.000 | 708.859 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -168,7 +168,7 @@ Each query returns a weighted average over the training targets. The CUDA implem
 
 Each position attends to the current and earlier positions within its head. The nested-map and NumPy implementations use the same online softmax reduction on CUDA. The nested-map implementation launched three kernels per call. Its maximum absolute error on the checked outputs was `1.22e-4`.
 
-*Source:* Parakeet [`causal_attention_numpy` / `helpers` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/algebraic_gallery.py#L483) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/release_comparison.py#L611)
+*Source:* Parakeet [`causal_attention_numpy` / `helpers` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/algebraic_gallery.py#L483) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/release_comparison.py#L611)
 
 <!-- measurements causal -->
 
@@ -178,16 +178,16 @@ Each position attends to the current and earlier positions within its head. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy broadcast) | 5.477 | 102.422 | 4.350 | 0.725 |
-| Parakeet (par.nn helpers) | 5.457 | 102.595 | 0.287 | 0.719 |
-| Parakeet (par.* combinators) | 5.432 | 102.602 | 4.199 | 0.874 |
-| CuPy | 35.520 | — | 1.113 | — |
-| PyTorch SDPA | 3.372 | 6,924.078 | 0.013 | 7.362 |
-| torch.compile | 3.433 | 5,901.723 | 0.132 | 6.192 |
-| JAX jit | 6.659 | — | 2.574 | — |
-| JAX jit (causal SDPA) | 6.578 | 538.154 | 0.658 | 0.476 |
-| Numba (parallel) | — | 533.498 | — | 1.753 |
-| NumPy | — | 3,666.308 | — | 3.959 |
+| Parakeet (NumPy broadcast) | 5.491 | 104.375 | 4.178 | 0.742 |
+| Parakeet (par.nn helpers) | 5.472 | 104.661 | 0.286 | 0.730 |
+| Parakeet (par.* combinators) | 5.432 | 104.374 | 4.163 | 0.898 |
+| CuPy | 40.054 | — | 1.092 | — |
+| PyTorch SDPA | 3.360 | 7,440.639 | 0.013 | 8.677 |
+| torch.compile | 3.426 | 7,545.233 | 0.130 | 7.422 |
+| JAX jit | 6.551 | — | 2.657 | — |
+| JAX jit (causal SDPA) | 6.569 | 590.199 | 0.668 | 0.506 |
+| Numba (parallel) | — | 550.077 | — | 2.051 |
+| NumPy | — | 3,648.448 | — | 3.975 |
 
 ??? note "Compilation during the first call"
 
@@ -196,12 +196,12 @@ Each position attends to the current and earlier positions within its head. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | A100 | 273.383 | 4,065.969 | 4,339.352 | 0 | 0 |
-    | Parakeet (par.nn helpers) | A100 | 273.372 | 3.539 | 276.912 | 3 | 0 |
-    | Parakeet (par.* combinators) | A100 | 359.706 | 3,828.527 | 4,188.233 | 1 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 616.040 | 0.000 | 616.040 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 613.783 | 0.000 | 613.783 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 768.303 | 0.000 | 768.303 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | A100 | 269.790 | 3,897.440 | 4,167.230 | 0 | 0 |
+    | Parakeet (par.nn helpers) | A100 | 271.802 | 3.465 | 275.267 | 3 | 0 |
+    | Parakeet (par.* combinators) | A100 | 355.491 | 3,797.067 | 4,152.558 | 1 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 627.221 | 0.000 | 627.221 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 621.244 | 0.000 | 621.244 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 780.863 | 0.000 | 780.863 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -209,7 +209,7 @@ Each position attends to the current and earlier positions within its head. The 
 
 The histogram test bins gradients and Hessians, scans the bins and selects a split. Both devices train a depth-six tree on balanced and skewed inputs. The Parakeet builders start with host arrays of integer bins and return a tree to the host. XGBoost starts with a prepared training matrix on the selected device. An independent traversal verifies the fitted weight at each Parakeet leaf against the sum of the targets assigned to it. Each library tree must improve mean squared error over a constant predictor.
 
-*Source:* Parakeet [`gbdt_split_numpy` / `comp` / `par` / `loop`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/algebraic_gallery.py#L293) and [`fit_cudatree_gbdt`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/cudatree_gbdt.py#L311) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/release_comparison.py#L611) and [`benchmarks/tree_models.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/tree_models.py#L137)
+*Source:* Parakeet [`gbdt_split_numpy` / `comp` / `par` / `loop`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/algebraic_gallery.py#L293) and [`fit_cudatree_gbdt`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/cudatree_gbdt.py#L311) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/release_comparison.py#L611) and [`benchmarks/tree_models.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/tree_models.py#L137)
 
 <!-- measurements split,trees -->
 
@@ -219,18 +219,18 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.* combinators) | 0.681 | 1.803 | 0.733 | 0.259 |
-| Parakeet (comprehension) | 0.764 | 1.761 | 0.594 | 0.243 |
-| Parakeet (NumPy broadcast) | 0.801 | 1.801 | 0.368 | 0.252 |
-| Parakeet (for loop) | 0.800 | 1.754 | 0.467 | 0.247 |
-| CuPy | 13.489 | — | 1.115 | — |
-| PyTorch (scatter_add) | 10.631 | 36.091 | 0.069 | 0.037 |
-| torch.compile | 5.384 | 36.491 | 0.812 | 0.908 |
-| JAX jit | 6.819 | — | 0.493 | — |
-| JAX jit (segment sum) | 8.637 | 37.623 | 0.480 | 0.090 |
-| Numba (parallel) | — | 2.918 | — | 1.295 |
-| Numba (serial) | — | 19.579 | — | 0.310 |
-| NumPy | — | 54.929 | — | 0.055 |
+| Parakeet (par.* combinators) | 0.680 | 2.212 | 0.723 | 0.266 |
+| Parakeet (comprehension) | 0.760 | 2.309 | 0.580 | 0.253 |
+| Parakeet (NumPy broadcast) | 0.800 | 2.149 | 0.356 | 0.258 |
+| Parakeet (for loop) | 0.778 | 2.196 | 0.457 | 0.255 |
+| CuPy | 13.469 | — | 1.086 | — |
+| PyTorch (scatter_add) | 10.653 | 37.842 | 0.068 | 0.039 |
+| torch.compile | 5.397 | 37.841 | 0.802 | 0.944 |
+| JAX jit | 6.744 | — | 0.422 | — |
+| JAX jit (segment sum) | 8.515 | 43.662 | 0.495 | 0.099 |
+| Numba (parallel) | — | 5.990 | — | 1.357 |
+| Numba (serial) | — | 20.234 | — | 0.328 |
+| NumPy | — | 60.110 | — | 0.059 |
 
 ??? note "Compilation during the first call"
 
@@ -239,14 +239,14 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.* combinators) | A100 | 305.990 | 420.217 | 726.207 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 291.110 | 297.636 | 588.746 | 0 | 0 |
-    | Parakeet (NumPy broadcast) | A100 | 302.845 | 59.382 | 362.227 | 2 | 0 |
-    | Parakeet (for loop) | A100 | 289.837 | 170.844 | 460.681 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 254.537 | 0.000 | 254.537 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 239.823 | 0.000 | 239.823 | 0 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 248.212 | 0.000 | 248.212 | 0 | 0 |
-    | Parakeet (for loop) | 32-core CPU | 243.481 | 0.000 | 243.481 | 0 | 0 |
+    | Parakeet (par.* combinators) | A100 | 303.172 | 413.542 | 716.713 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 285.558 | 288.620 | 574.179 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | A100 | 292.641 | 57.430 | 350.070 | 2 | 0 |
+    | Parakeet (for loop) | A100 | 280.681 | 170.285 | 450.966 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 259.778 | 0.000 | 259.778 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 248.138 | 0.000 | 248.138 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 253.416 | 0.000 | 253.416 | 0 | 0 |
+    | Parakeet (for loop) | 32-core CPU | 250.774 | 0.000 | 250.774 | 0 | 0 |
 
 ### Single-tree training on balanced data
 
@@ -256,16 +256,16 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (pure BFS) | 675.073 | 37.628 | 2.540 | 0.979 |
-| Parakeet (BFS->DFS) | 675.455 | 37.147 | 2.478 | 1.176 |
-| XGBoost (CUDA hist, 1 tree) | 7.725 | — | 0.054 | — |
-| CatBoost (CUDA, 1 tree) | 1,215.212 | — | 0.363 | — |
-| Parakeet (pure BFS, 1T) | Not run on this backend | 169.302 | — | 0.904 |
-| Parakeet (BFS->DFS, 1T) | Not run on this backend | 198.453 | — | 1.014 |
-| CatBoost (CPU, 1 tree) | — | 135.161 | — | 0.203 |
-| scikit-learn (HistGB) | — | 378.934 | — | 0.445 |
-| LightGBM (1 tree) | — | 7.969 | — | 0.788 |
-| XGBoost (hist, 1 tree) | — | 2.935 | — | 0.390 |
+| Parakeet (pure BFS) | 664.467 | 45.758 | 2.489 | 1.013 |
+| Parakeet (BFS->DFS) | 672.374 | 45.116 | 2.483 | 1.199 |
+| XGBoost (CUDA hist, 1 tree) | 8.109 | — | 0.055 | — |
+| CatBoost (CUDA, 1 tree) | 1,216.024 | — | 0.356 | — |
+| Parakeet (pure BFS, 1T) | Not run on this backend | 197.619 | — | 0.952 |
+| Parakeet (BFS->DFS, 1T) | Not run on this backend | 216.834 | — | 1.047 |
+| CatBoost (CPU, 1 tree) | — | 142.147 | — | 0.201 |
+| scikit-learn (HistGB) | — | 387.703 | — | 0.438 |
+| LightGBM (1 tree) | — | 10.631 | — | 0.836 |
+| XGBoost (hist, 1 tree) | — | 3.895 | — | 0.382 |
 
 ??? note "Compilation during the first call"
 
@@ -274,12 +274,12 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (pure BFS) | A100 | 886.861 | 326.171 | 1,213.033 | 0 | 0 |
-    | Parakeet (BFS->DFS) | A100 | 1,023.699 | 392.263 | 1,415.963 | 6 | 0 |
-    | Parakeet (pure BFS, 1T) | 32-core CPU | 725.076 | 0.000 | 725.076 | 0 | 0 |
-    | Parakeet (pure BFS) | 32-core CPU | 870.028 | 0.000 | 870.028 | 0 | 0 |
-    | Parakeet (BFS->DFS, 1T) | 32-core CPU | 806.149 | 0.000 | 806.149 | 0 | 0 |
-    | Parakeet (BFS->DFS) | 32-core CPU | 1,134.230 | 0.000 | 1,134.230 | 0 | 0 |
+    | Parakeet (pure BFS) | A100 | 884.892 | 327.685 | 1,212.577 | 0 | 0 |
+    | Parakeet (BFS->DFS) | A100 | 1,019.766 | 390.495 | 1,410.261 | 6 | 0 |
+    | Parakeet (pure BFS, 1T) | 32-core CPU | 741.262 | 0.000 | 741.262 | 0 | 0 |
+    | Parakeet (pure BFS) | 32-core CPU | 890.474 | 0.000 | 890.474 | 0 | 0 |
+    | Parakeet (BFS->DFS, 1T) | 32-core CPU | 814.278 | 0.000 | 814.278 | 0 | 0 |
+    | Parakeet (BFS->DFS) | 32-core CPU | 1,149.057 | 0.000 | 1,149.057 | 0 | 0 |
 
 ### Single-tree training on skewed data
 
@@ -289,16 +289,16 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (pure BFS) | 382.189 | 18.660 | 0.442 | 0.023 |
-| Parakeet (BFS->DFS) | 376.232 | 18.392 | 0.401 | 0.024 |
-| XGBoost (CUDA hist, 1 tree) | 7.185 | — | 0.010 | — |
-| CatBoost (CUDA, 1 tree) | 1,210.306 | — | 0.292 | — |
-| Parakeet (pure BFS, 1T) | Not run on this backend | 94.986 | — | 0.101 |
-| Parakeet (BFS->DFS, 1T) | Not run on this backend | 97.395 | — | 0.099 |
-| CatBoost (CPU, 1 tree) | — | 132.891 | — | 0.146 |
-| scikit-learn (HistGB) | — | 375.874 | — | 0.381 |
-| LightGBM (1 tree) | — | 19.978 | — | 0.127 |
-| XGBoost (hist, 1 tree) | — | 2.570 | — | 0.034 |
+| Parakeet (pure BFS) | 376.324 | 22.024 | 0.434 | 0.025 |
+| Parakeet (BFS->DFS) | 371.291 | 20.710 | 0.390 | 0.022 |
+| XGBoost (CUDA hist, 1 tree) | 7.997 | — | 0.009 | — |
+| CatBoost (CUDA, 1 tree) | 1,208.836 | — | 0.292 | — |
+| Parakeet (pure BFS, 1T) | Not run on this backend | 96.972 | — | 0.102 |
+| Parakeet (BFS->DFS, 1T) | Not run on this backend | 104.271 | — | 0.105 |
+| CatBoost (CPU, 1 tree) | — | 137.650 | — | 0.154 |
+| scikit-learn (HistGB) | — | 316.156 | — | 0.269 |
+| LightGBM (1 tree) | — | 24.441 | — | 0.143 |
+| XGBoost (hist, 1 tree) | — | 3.280 | — | 0.049 |
 
 ??? note "Compilation during the first call"
 
@@ -320,7 +320,7 @@ The histogram test bins gradients and Hessians, scans the bins and selects a spl
 
 The loss combines a linear projection, log-sum-exp reduction and target-class lookup. A dense float32 logit matrix at this shape occupies 1.07 GB. The mapped form tiles its private row workspace on CUDA and checks the gathered class indices inside each tile.
 
-*Source:* Parakeet [`cross_entropy_numpy` / `helpers` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/algebraic_gallery.py#L617) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/release_comparison.py#L611)
+*Source:* Parakeet [`cross_entropy_numpy` / `helpers` / `par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/algebraic_gallery.py#L617) · Comparators [`benchmarks/release_comparison.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/release_comparison.py#L611)
 
 <!-- measurements cce -->
 
@@ -330,16 +330,16 @@ The loss combines a linear projection, log-sum-exp reduction and target-class lo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy broadcast) | 15.554 | 178.881 | 2.964 | 0.580 |
-| Parakeet (par.nn helpers) | 13.512 | 179.158 | 0.248 | 0.576 |
-| Parakeet (par.* combinators) | 13.129 | 179.514 | 0.741 | 0.692 |
-| CuPy | 19.286 | — | 0.936 | — |
-| PyTorch (cross_entropy) | 6.014 | 204.581 | 0.008 | 0.257 |
-| torch.compile | 3.249 | 144.214 | 2.064 | 1.225 |
-| JAX jit | 4.381 | — | 2.314 | — |
-| JAX jit (blocked logsumexp) | 7.513 | 108.627 | 1.654 | 0.186 |
-| Numba (parallel) | — | 871.234 | — | 1.492 |
-| NumPy | — | 900.056 | — | 0.963 |
+| Parakeet (NumPy broadcast) | 15.572 | 176.733 | 2.876 | 0.585 |
+| Parakeet (par.nn helpers) | 13.574 | 177.762 | 0.247 | 0.584 |
+| Parakeet (par.* combinators) | 12.102 | 178.024 | 0.722 | 0.698 |
+| CuPy | 19.265 | — | 0.896 | — |
+| PyTorch (cross_entropy) | 6.021 | 213.516 | 0.007 | 0.285 |
+| torch.compile | 3.902 | 145.096 | 2.044 | 1.287 |
+| JAX jit | 4.354 | — | 2.269 | — |
+| JAX jit (blocked logsumexp) | 7.509 | 125.408 | 1.665 | 0.204 |
+| Numba (parallel) | — | 741.677 | — | 1.347 |
+| NumPy | — | 884.311 | — | 0.853 |
 
 ??? note "Compilation during the first call"
 
@@ -348,12 +348,12 @@ The loss combines a linear projection, log-sum-exp reduction and target-class lo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | A100 | 2,464.983 | 480.069 | 2,945.052 | 0 | 0 |
-    | Parakeet (par.nn helpers) | A100 | 230.285 | 0.785 | 231.070 | 2 | 0 |
-    | Parakeet (par.* combinators) | A100 | 276.350 | 447.473 | 723.822 | 0 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 398.660 | 0.000 | 398.660 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 395.203 | 0.000 | 395.203 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 510.233 | 0.000 | 510.233 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | A100 | 2,379.898 | 476.481 | 2,856.380 | 0 | 0 |
+    | Parakeet (par.nn helpers) | A100 | 228.620 | 0.757 | 229.377 | 2 | 0 |
+    | Parakeet (par.* combinators) | A100 | 268.029 | 437.588 | 705.618 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 401.233 | 0.000 | 401.233 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 401.233 | 0.000 | 401.233 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 517.120 | 0.000 | 517.120 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -363,7 +363,7 @@ Each timed step includes the forward pass, backward pass, and Adam update on mat
 
 Every parameter gradient and applied update is checked on the first minibatch against eager PyTorch FP32 using a whole-model RMS bound propagated through Adam; later losses are recorded separately. The Parakeet launch count includes both generated kernels and vendor kernels observed by the CUDA profiler. The PyTorch compiled comparisons reset the compiler between arms and require a full forward graph.
 
-*Source:* Parakeet [`examples/nanogpt.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/nanogpt.py#L47) and [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/nanogpt_bench.py#L352) · Comparators [`bench_torch` / `bench_jax`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/nanogpt_bench.py#L610)
+*Source:* Parakeet [`examples/nanogpt.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/nanogpt.py#L47) and [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/nanogpt_bench.py#L352) · Comparators [`bench_torch` / `bench_jax`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/nanogpt_bench.py#L610)
 
 <!-- measurements nanogpt -->
 
@@ -373,16 +373,16 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) | A100 update RMS | 32-core CPU update RMS | A100 launches/step |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| PyTorch eager FP32 | 9.440 | 12.677 | 0.527 | 0.052 | 0 | 0 | — |
-| Parakeet NumPy functional FP32 | 2.158 | 17.918 | 9.483 | 7.030 | 7.2e-08 | 5.9e-08 | 107 |
-| Parakeet par.nn.Module FP32 | 2.557 | 16.178 | 6.790 | 7.225 | 5.8e-08 | 6.7e-08 | 111 |
-| Parakeet NumPy functional TF32 | 2.461 | Not run on this backend | 10.721 | — | 7.6e-05 | — | 107 |
-| Parakeet par.nn.Module TF32 | 2.599 | Not run on this backend | 8.150 | — | 7.7e-05 | — | 111 |
-| torch.compile FP32 | 4.440 | 9.298 | 16.679 | 20.016 | 6.1e-08 | 5.8e-08 | — |
-| torch.compile TF32 | 4.320 | — | 6.117 | — | 7.2e-05 | — | — |
-| torch.compile SDPA TF32 | 4.647 | — | 10.511 | — | 7e-05 | — | — |
-| JAX jit FP32 | 2.392 | 14.041 | 59.211 | 0.561 | 1e-07 | 1e-07 | — |
-| JAX jit TF32 | 1.821 | — | 18.571 | — | 7.3e-05 | — | — |
+| PyTorch eager FP32 | 8.909 | 15.652 | 0.520 | 0.046 | 0 | 0 | — |
+| Parakeet NumPy functional FP32 | 2.215 | 18.231 | 9.209 | 7.155 | 7.2e-08 | 5.9e-08 | 107 |
+| Parakeet par.nn.Module FP32 | 2.589 | 21.280 | 6.906 | 7.060 | 5.8e-08 | 6.6e-08 | 111 |
+| Parakeet NumPy functional TF32 | 2.505 | Not run on this backend | 10.110 | — | 7.6e-05 | — | 107 |
+| Parakeet par.nn.Module TF32 | 2.654 | Not run on this backend | 7.691 | — | 7.7e-05 | — | 111 |
+| torch.compile FP32 | 4.198 | 10.918 | 16.551 | 19.809 | 4.3e-08 | 5.8e-08 | — |
+| torch.compile TF32 | 4.294 | — | 6.057 | — | 7.2e-05 | — | — |
+| torch.compile SDPA TF32 | 4.379 | — | 10.326 | — | 6.9e-05 | — | — |
+| JAX jit FP32 | 2.444 | 19.633 | 58.597 | 0.543 | 9.7e-08 | 1e-07 | — |
+| JAX jit TF32 | 1.968 | — | 18.258 | — | 7.3e-05 | — | — |
 
 ??? note "Compilation during the first call"
 
@@ -391,12 +391,12 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet NumPy functional FP32 | A100 | 5,331.287 | 3,815.926 | 9,147.213 | 0 | 0 |
-    | Parakeet par.nn.Module FP32 | A100 | 4,686.698 | 1,928.015 | 6,614.713 | 19 | 0 |
-    | Parakeet NumPy functional TF32 | A100 | 2,328.165 | 8,199.458 | 10,527.624 | 0 | 0 |
-    | Parakeet par.nn.Module TF32 | A100 | 2,603.859 | 5,375.351 | 7,979.210 | 49 | 0 |
-    | Parakeet NumPy functional FP32 | 32-core CPU | 6,985.193 | 0.000 | 6,985.193 | 0 | 0 |
-    | Parakeet par.nn.Module FP32 | 32-core CPU | 7,178.380 | 0.000 | 7,178.380 | 0 | 0 |
+    | Parakeet NumPy functional FP32 | A100 | 5,249.187 | 3,624.949 | 8,874.136 | 0 | 0 |
+    | Parakeet par.nn.Module FP32 | A100 | 4,636.015 | 2,094.782 | 6,730.797 | 19 | 0 |
+    | Parakeet NumPy functional TF32 | A100 | 2,281.313 | 7,636.431 | 9,917.744 | 0 | 0 |
+    | Parakeet par.nn.Module TF32 | A100 | 2,554.757 | 4,968.153 | 7,522.910 | 49 | 0 |
+    | Parakeet NumPy functional FP32 | 32-core CPU | 7,107.464 | 0.000 | 7,107.464 | 0 | 0 |
+    | Parakeet par.nn.Module FP32 | 32-core CPU | 7,007.967 | 0.000 | 7,007.967 | 0 | 0 |
 
 ### nanoGPT training · med B32 T128 C256 L4
 
@@ -404,16 +404,16 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) | A100 update RMS | 32-core CPU update RMS | A100 launches/step |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| PyTorch eager FP32 | 23.578 | 73.195 | 0.037 | 0.109 | 0 | 0 | — |
-| Parakeet NumPy functional FP32 | 11.794 | 87.722 | 9.162 | 10.351 | 1.5e-07 | 1.8e-07 | 184 |
-| Parakeet par.nn.Module FP32 | 12.347 | 99.820 | 8.157 | 11.058 | 1.6e-07 | 1.8e-07 | 193 |
-| Parakeet NumPy functional TF32 | 5.605 | Not run on this backend | 9.921 | — | 7.8e-05 | — | 192 |
-| Parakeet par.nn.Module TF32 | 6.231 | Not run on this backend | 5.879 | — | 7.8e-05 | — | 201 |
-| torch.compile FP32 | 8.588 | 48.271 | 13.100 | 8.551 | 1.6e-07 | 1.2e-07 | — |
-| torch.compile TF32 | 7.217 | — | 10.169 | — | 7.7e-05 (1 outlier leaf) | — | — |
-| torch.compile SDPA TF32 | 7.473 | — | 10.804 | — | 7.4e-05 | — | — |
-| JAX jit FP32 | 11.673 | 119.312 | 89.917 | 0.813 | 1.8e-07 | 2.1e-07 | — |
-| JAX jit TF32 | 5.804 | — | 27.638 | — | 7.8e-05 | — | — |
+| PyTorch eager FP32 | 20.732 | 70.963 | 0.034 | 0.101 | 0 | 0 | — |
+| Parakeet NumPy functional FP32 | 12.474 | 102.976 | 8.927 | 10.411 | 1.5e-07 | 1.8e-07 | 184 |
+| Parakeet par.nn.Module FP32 | 12.887 | 102.641 | 7.888 | 11.183 | 1.5e-07 | 1.8e-07 | 193 |
+| Parakeet NumPy functional TF32 | 5.583 | Not run on this backend | 9.747 | — | 7.8e-05 | — | 192 |
+| Parakeet par.nn.Module TF32 | 5.712 | Not run on this backend | 5.737 | — | 7.8e-05 | — | 201 |
+| torch.compile FP32 | 10.609 | 48.512 | 12.910 | 7.756 | 1.6e-07 | 1.2e-07 | — |
+| torch.compile TF32 | 6.972 | — | 9.833 | — | 7.7e-05 (1 outlier leaf) | — | — |
+| torch.compile SDPA TF32 | 7.190 | — | 10.310 | — | 7.4e-05 | — | — |
+| JAX jit FP32 | 11.554 | 137.338 | 85.869 | 0.841 | 1.8e-07 | 2.1e-07 | — |
+| JAX jit TF32 | 5.736 | — | 26.677 | — | 7.8e-05 | — | — |
 
 ??? note "Compilation during the first call"
 
@@ -422,12 +422,12 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet NumPy functional FP32 | A100 | 6,323.072 | 2,494.983 | 8,818.056 | 37 | 0 |
-    | Parakeet par.nn.Module FP32 | A100 | 6,819.250 | 1,028.485 | 7,847.735 | 47 | 0 |
-    | Parakeet NumPy functional TF32 | A100 | 3,894.347 | 5,706.894 | 9,601.240 | 102 | 0 |
-    | Parakeet par.nn.Module TF32 | A100 | 3,838.454 | 1,747.000 | 5,585.453 | 127 | 0 |
-    | Parakeet NumPy functional FP32 | 32-core CPU | 10,211.559 | 0.000 | 10,211.559 | 0 | 0 |
-    | Parakeet par.nn.Module FP32 | 32-core CPU | 10,887.426 | 0.000 | 10,887.426 | 0 | 0 |
+    | Parakeet NumPy functional FP32 | A100 | 6,151.664 | 2,439.133 | 8,590.797 | 37 | 0 |
+    | Parakeet par.nn.Module FP32 | A100 | 6,567.298 | 1,013.711 | 7,581.009 | 47 | 0 |
+    | Parakeet NumPy functional TF32 | A100 | 3,789.803 | 5,651.659 | 9,441.462 | 102 | 0 |
+    | Parakeet par.nn.Module TF32 | A100 | 3,721.288 | 1,729.903 | 5,451.191 | 127 | 0 |
+    | Parakeet NumPy functional FP32 | 32-core CPU | 10,263.227 | 0.000 | 10,263.227 | 0 | 0 |
+    | Parakeet par.nn.Module FP32 | 32-core CPU | 11,021.800 | 0.000 | 11,021.800 | 0 | 0 |
 
 ### nanoGPT training · large B32 T256 C384 L6
 
@@ -435,16 +435,16 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) | A100 update RMS | 32-core CPU update RMS | A100 launches/step |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| PyTorch eager FP32 | 54.190 | 458.053 | 0.070 | 0.527 | 0 | 0 | — |
-| Parakeet NumPy functional FP32 | 46.031 | 380.003 | 9.042 | 13.892 | 1.8e-07 | 1.4e-07 | 272 |
-| Parakeet par.nn.Module FP32 | 46.149 | 382.104 | 8.935 | 15.308 | 1.8e-07 | 1.4e-07 | 286 |
-| Parakeet NumPy functional TF32 | 17.009 | Not run on this backend | 5.652 | — | 8.2e-05 (4 outlier leaves) | — | 266 |
-| Parakeet par.nn.Module TF32 | 19.564 | Not run on this backend | 5.641 | — | 8.2e-05 (6 outlier leaves) | — | 280 |
-| torch.compile FP32 | 45.676 | 259.898 | 17.728 | 10.379 | 1.8e-07 | 1.3e-07 | — |
-| torch.compile TF32 | 15.830 | — | 15.759 | — | 8.2e-05 (5 outlier leaves) | — | — |
-| torch.compile SDPA TF32 | 14.664 | — | 12.334 | — | 8e-05 (4 outlier leaves) | — | — |
-| JAX jit FP32 | 49.395 | 509.186 | 80.170 | 1.432 | 1.9e-07 | 1.5e-07 | — |
-| JAX jit TF32 | 19.504 | — | 28.554 | — | 8.1e-05 (5 outlier leaves) | — | — |
+| PyTorch eager FP32 | 54.066 | 383.063 | 0.069 | 0.515 | 0 | 0 | — |
+| Parakeet NumPy functional FP32 | 45.228 | 412.065 | 8.776 | 14.109 | 1.7e-07 | 1.4e-07 | 248 |
+| Parakeet par.nn.Module FP32 | 45.803 | 422.263 | 8.707 | 15.511 | 1.7e-07 | 1.4e-07 | 262 |
+| Parakeet NumPy functional TF32 | 16.550 | Not run on this backend | 5.532 | — | 8.2e-05 (4 outlier leaves) | — | 266 |
+| Parakeet par.nn.Module TF32 | 19.188 | Not run on this backend | 5.476 | — | 8.2e-05 (6 outlier leaves) | — | 280 |
+| torch.compile FP32 | 45.410 | 245.885 | 17.325 | 11.012 | 1.8e-07 | 1.3e-07 | — |
+| torch.compile TF32 | 15.850 | — | 15.396 | — | 8.2e-05 (5 outlier leaves) | — | — |
+| torch.compile SDPA TF32 | 17.213 | — | 12.164 | — | 8e-05 (4 outlier leaves) | — | — |
+| JAX jit FP32 | 44.523 | 562.827 | 79.209 | 1.458 | 1.8e-07 | 1.5e-07 | — |
+| JAX jit TF32 | 19.463 | — | 29.166 | — | 8.1e-05 (5 outlier leaves) | — | — |
 
 ??? note "Compilation during the first call"
 
@@ -453,18 +453,18 @@ Every parameter gradient and applied update is checked on the first minibatch ag
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet NumPy functional FP32 | A100 | 8,003.314 | 404.867 | 8,408.182 | 49 | 0 |
-    | Parakeet par.nn.Module FP32 | A100 | 7,979.337 | 480.185 | 8,459.522 | 50 | 0 |
-    | Parakeet NumPy functional TF32 | A100 | 4,893.281 | 284.124 | 5,177.405 | 134 | 0 |
-    | Parakeet par.nn.Module TF32 | A100 | 4,920.476 | 293.252 | 5,213.728 | 135 | 0 |
-    | Parakeet NumPy functional FP32 | 32-core CPU | 13,400.015 | 0.000 | 13,400.015 | 0 | 0 |
-    | Parakeet par.nn.Module FP32 | 32-core CPU | 14,833.628 | 0.000 | 14,833.628 | 0 | 0 |
+    | Parakeet NumPy functional FP32 | A100 | 7,763.835 | 401.285 | 8,165.119 | 49 | 0 |
+    | Parakeet par.nn.Module FP32 | A100 | 7,767.926 | 474.014 | 8,241.940 | 50 | 0 |
+    | Parakeet NumPy functional TF32 | A100 | 4,786.799 | 278.082 | 5,064.881 | 134 | 0 |
+    | Parakeet par.nn.Module TF32 | A100 | 4,769.592 | 293.095 | 5,062.687 | 135 | 0 |
+    | Parakeet NumPy functional FP32 | 32-core CPU | 13,558.469 | 0.000 | 13,558.469 | 0 | 0 |
+    | Parakeet par.nn.Module FP32 | 32-core CPU | 15,003.517 | 0.000 | 15,003.517 | 0 | 0 |
 
 <!-- end measurements -->
 
 ### CUDA compiler backends {#cuda-compiler-backends-nvrtc-vs-nvcc-o3-vs-direct-ptx}
 
-*Source:* Parakeet [`parakeet/backends/ptx.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/ptx.py) and [`CuPyDriver`](https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/backends/cuda.py#L1128) · Runner [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/nanogpt_bench.py#L848)
+*Source:* Parakeet [`parakeet/backends/ptx.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/ptx.py) and [`CuPyDriver`](https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/backends/cuda.py#L1128) · Runner [`benchmarks/nanogpt_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/nanogpt_bench.py#L848)
 
 Routine releases run with **NVRTC** (`parakeet.config.cuda_compiler = "nvrtc"`), which combines the fastest cold CUDA compilation with matched warmed throughput and full kernel generality. The three-way backend sweep (`nvrtc`, `nvcc`, and direct `ptx`) remains available on demand via `python -m benchmarks --device cuda --benchmarks cuda_compilers --reuse-comparators-from <nanogpt.json>`.
 
@@ -474,7 +474,7 @@ Routine releases run with **NVRTC** (`parakeet.config.cuda_compiler = "nvrtc"`),
 
 Each output pixel combines a spatial neighborhood with intensity-dependent weights.
 
-*Source:* Parakeet [`bilateral_filter_par` / `comp`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L139) · Comparators [`bench_bilateral`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/diverse_suite.py#L332)
+*Source:* Parakeet [`bilateral_filter_par` / `comp`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L139) · Comparators [`bench_bilateral`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/diverse_suite.py#L332)
 
 <!-- measurements bilateral -->
 
@@ -484,15 +484,15 @@ Each output pixel combines a spatial neighborhood with intensity-dependent weigh
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 5.120 | 379.139 | 0.666 | 2.053 |
-| Parakeet (2D comprehension) | 5.247 | 371.549 | 0.429 | 0.657 |
-| PyTorch (CUDA eager) | 98.889 | — | 0.150 | — |
-| PyTorch (CUDA torch.compile) | 28.525 | — | 3.820 | — |
-| JAX (CUDA jit) | 13.286 | — | 11.749 | — |
-| Numba (parallel) | — | 306.089 | — | 1.169 |
-| PyTorch (shifted stencil) | — | 3,912.304 | — | 3.802 |
-| PyTorch (torch.compile) | — | 1,243.632 | — | 15.572 |
-| JAX (jit shifted stencil) | — | 917.072 | — | 1.256 |
+| Parakeet (par.parfor) | 5.141 | 384.045 | 0.658 | 2.081 |
+| Parakeet (2D comprehension) | 5.251 | 368.351 | 0.425 | 0.595 |
+| PyTorch (CUDA eager) | 98.818 | — | 0.149 | — |
+| PyTorch (CUDA torch.compile) | 28.407 | — | 3.759 | — |
+| JAX (CUDA jit) | 13.141 | — | 11.719 | — |
+| Numba (parallel) | — | 312.090 | — | 1.152 |
+| PyTorch (shifted stencil) | — | 4,317.724 | — | 4.898 |
+| PyTorch (torch.compile) | — | 1,253.673 | — | 15.786 |
+| JAX (jit shifted stencil) | — | 930.615 | — | 1.268 |
 
 ??? note "Compilation during the first call"
 
@@ -501,10 +501,10 @@ Each output pixel combines a spatial neighborhood with intensity-dependent weigh
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 477.343 | 170.080 | 647.423 | 0 | 0 |
-    | Parakeet (2D comprehension) | A100 | 255.600 | 164.815 | 420.415 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 1,674.214 | 0.000 | 1,674.214 | 0 | 0 |
-    | Parakeet (2D comprehension) | 32-core CPU | 292.129 | 0.000 | 292.129 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 465.837 | 173.451 | 639.288 | 0 | 0 |
+    | Parakeet (2D comprehension) | A100 | 253.000 | 164.182 | 417.182 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 1,686.095 | 0.000 | 1,686.095 | 0 | 0 |
+    | Parakeet (2D comprehension) | 32-core CPU | 222.416 | 0.000 | 222.416 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -512,7 +512,7 @@ Each output pixel combines a spatial neighborhood with intensity-dependent weigh
 
 The precomputed variants reuse a cost matrix across iterations. Online variants recompute costs during the marginal reductions.
 
-*Source:* Parakeet [`sinkhorn_precomp_numpy` / `sinkhorn_online_par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L221) · Comparators [`bench_sinkhorn`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/diverse_suite.py#L498)
+*Source:* Parakeet [`sinkhorn_precomp_numpy` / `sinkhorn_online_par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L221) · Comparators [`bench_sinkhorn`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/diverse_suite.py#L498)
 
 <!-- measurements sinkhorn -->
 
@@ -522,15 +522,15 @@ The precomputed variants reuse a cost matrix across iterations. Online variants 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy precomputed C) | 6.676 | 118.527 | 2.771 | 0.978 |
-| Parakeet (online parfor, O(N) mem) | 423.733 | 184.264 | 1.323 | 0.981 |
-| PyTorch (CUDA eager) | 16.304 | — | 0.222 | — |
-| PyTorch (CUDA torch.compile) | 3.399 | — | 0.702 | — |
-| JAX (CUDA jit) | 5.129 | — | 0.422 | — |
-| Numba (parallel online) | — | 301.830 | — | 1.629 |
-| PyTorch (cdist + logsumexp) | — | 142.777 | — | 1.095 |
-| PyTorch (torch.compile) | — | 54.880 | — | 1.046 |
-| JAX (jit + logsumexp) | — | 74.144 | — | 0.443 |
+| Parakeet (NumPy precomputed C) | 6.620 | 127.050 | 2.751 | 0.985 |
+| Parakeet (online parfor, O(N) mem) | 423.908 | 191.154 | 1.282 | 0.992 |
+| PyTorch (CUDA eager) | 16.128 | — | 0.219 | — |
+| PyTorch (CUDA torch.compile) | 3.391 | — | 0.686 | — |
+| JAX (CUDA jit) | 5.123 | — | 0.434 | — |
+| Numba (parallel online) | — | 307.240 | — | 1.646 |
+| PyTorch (cdist + logsumexp) | — | 149.659 | — | 0.152 |
+| PyTorch (torch.compile) | — | 56.309 | — | 1.051 |
+| JAX (jit + logsumexp) | — | 75.990 | — | 0.452 |
 
 ??? note "Compilation during the first call"
 
@@ -539,10 +539,10 @@ The precomputed variants reuse a cost matrix across iterations. Online variants 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy precomputed C) | A100 | 1,602.502 | 1,151.571 | 2,754.073 | 0 | 0 |
-    | Parakeet (online parfor, O(N) mem) | A100 | 621.767 | 209.422 | 831.189 | 0 | 0 |
-    | Parakeet (NumPy precomputed C) | 32-core CPU | 857.545 | 0.000 | 857.545 | 0 | 0 |
-    | Parakeet (online parfor, O(N) mem) | 32-core CPU | 797.903 | 0.000 | 797.903 | 0 | 0 |
+    | Parakeet (NumPy precomputed C) | A100 | 1,586.374 | 1,146.523 | 2,732.897 | 0 | 0 |
+    | Parakeet (online parfor, O(N) mem) | A100 | 614.144 | 212.669 | 826.814 | 0 | 0 |
+    | Parakeet (NumPy precomputed C) | 32-core CPU | 857.860 | 0.000 | 857.860 | 0 | 0 |
+    | Parakeet (online parfor, O(N) mem) | 32-core CPU | 799.344 | 0.000 | 799.344 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -550,7 +550,7 @@ The precomputed variants reuse a cost matrix across iterations. Online variants 
 
 This benchmark integrates 1 million trajectories for 500 fourth-order Runge–Kutta steps. Parakeet moves the time loop inside the independent trajectory map so each lane carries its own state in registers, so the NumPy expression and explicit parallel loop compile to virtually identical kernels on both devices.
 
-*Source:* Parakeet [`lorenz_rk4_par` / `lorenz_rk4_numpy`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L548) · Comparators [`bench_lorenz`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/diverse_suite.py#L1030)
+*Source:* Parakeet [`lorenz_rk4_par` / `lorenz_rk4_numpy`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L548) · Comparators [`bench_lorenz`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/diverse_suite.py#L1030)
 
 <!-- measurements lorenz -->
 
@@ -560,15 +560,15 @@ This benchmark integrates 1 million trajectories for 500 fourth-order Runge–Ku
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 5.321 | 61.463 | 0.293 | 0.243 |
-| Parakeet (NumPy vectorized) | 6.627 | 61.231 | 0.508 | 0.359 |
-| PyTorch (CUDA eager) | 454.354 | — | 0.467 | — |
-| PyTorch (CUDA torch.compile) | 21.071 | — | 1.248 | — |
-| JAX (CUDA jit) | 11.123 | — | 0.255 | — |
-| Numba (parallel) | — | 363.496 | — | 0.808 |
-| PyTorch (vectorized RK4) | — | 4,324.394 | — | 4.404 |
-| PyTorch (torch.compile) | — | 72.798 | — | 1.579 |
-| JAX (jit + fori_loop) | — | 496.798 | — | 0.506 |
+| Parakeet (par.parfor) | 5.204 | 75.896 | 0.292 | 0.256 |
+| Parakeet (NumPy vectorized) | 6.731 | 63.267 | 0.502 | 0.363 |
+| PyTorch (CUDA eager) | 449.165 | — | 0.467 | — |
+| PyTorch (CUDA torch.compile) | 21.261 | — | 1.227 | — |
+| JAX (CUDA jit) | 10.868 | — | 0.234 | — |
+| Numba (parallel) | — | 366.449 | — | 0.809 |
+| PyTorch (vectorized RK4) | — | 4,575.915 | — | 4.632 |
+| PyTorch (torch.compile) | — | 68.137 | — | 1.589 |
+| JAX (jit + fori_loop) | — | 426.152 | — | 0.489 |
 
 ??? note "Compilation during the first call"
 
@@ -577,10 +577,10 @@ This benchmark integrates 1 million trajectories for 500 fourth-order Runge–Ku
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 187.813 | 97.346 | 285.159 | 0 | 0 |
-    | Parakeet (NumPy vectorized) | A100 | 335.167 | 161.190 | 496.357 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 179.843 | 0.000 | 179.843 | 0 | 0 |
-    | Parakeet (NumPy vectorized) | 32-core CPU | 296.017 | 0.000 | 296.017 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 186.134 | 97.286 | 283.419 | 0 | 0 |
+    | Parakeet (NumPy vectorized) | A100 | 331.548 | 159.291 | 490.839 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 178.249 | 0.000 | 178.249 | 0 | 0 |
+    | Parakeet (NumPy vectorized) | 32-core CPU | 298.212 | 0.000 | 298.212 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -588,7 +588,7 @@ This benchmark integrates 1 million trajectories for 500 fourth-order Runge–Ku
 
 Gradient-descent implementations run 50 full-batch steps. The scikit-learn comparator fits the model with L-BFGS to its convergence criterion.
 
-*Source:* Parakeet [`logreg_train_fused_par` / `manual` / `grad`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L372) · Comparators [`bench_logreg`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/diverse_suite.py#L651)
+*Source:* Parakeet [`logreg_train_fused_par` / `manual` / `grad`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L372) · Comparators [`bench_logreg`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/diverse_suite.py#L651)
 
 <!-- measurements logreg -->
 
@@ -598,18 +598,18 @@ Gradient-descent implementations run 50 full-batch steps. The scikit-learn compa
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (fused 1-pass parfor) | 7.865 | 35.744 | 0.853 | 0.473 |
-| Parakeet (par.value_and_grad) | 30.903 | 36.577 | 0.761 | 0.837 |
-| Parakeet (closed-form grad) | 27.564 | 35.621 | 0.602 | 0.412 |
-| PyTorch (CUDA autograd) | 39.175 | — | 0.109 | — |
-| PyTorch (CUDA torch.compile) | 13.272 | — | 3.406 | — |
-| JAX (CUDA jit + value_and_grad) | 8.356 | — | 1.054 | — |
-| NumPy (vectorized GD) | — | 174.768 | — | 0.165 |
-| Numba (parallel) | — | 34.490 | — | 1.059 |
-| PyTorch (autograd GD) | — | 86.090 | — | 0.092 |
-| PyTorch (torch.compile) | — | 56.552 | — | 1.542 |
-| JAX (jit + value_and_grad) | — | 342.964 | — | 0.449 |
-| scikit-learn (L-BFGS solver) | — | 90.056 | — | 0.094 |
+| Parakeet (fused 1-pass parfor) | 7.852 | 44.415 | 0.848 | 0.395 |
+| Parakeet (par.value_and_grad) | 30.356 | 44.890 | 0.761 | 0.846 |
+| Parakeet (closed-form grad) | 27.246 | 43.659 | 0.593 | 0.422 |
+| PyTorch (CUDA autograd) | 37.405 | — | 0.108 | — |
+| PyTorch (CUDA torch.compile) | 13.176 | — | 3.329 | — |
+| JAX (CUDA jit + value_and_grad) | 8.599 | — | 1.018 | — |
+| NumPy (vectorized GD) | — | 183.694 | — | 0.174 |
+| Numba (parallel) | — | 37.598 | — | 1.061 |
+| PyTorch (autograd GD) | — | 90.529 | — | 0.095 |
+| PyTorch (torch.compile) | — | 64.018 | — | 1.536 |
+| JAX (jit + value_and_grad) | — | 359.159 | — | 0.449 |
+| scikit-learn (L-BFGS solver) | — | 99.062 | — | 0.097 |
 
 ??? note "Compilation during the first call"
 
@@ -618,12 +618,12 @@ Gradient-descent implementations run 50 full-batch steps. The scikit-learn compa
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (fused 1-pass parfor) | A100 | 397.900 | 432.041 | 829.940 | 0 | 0 |
-    | Parakeet (par.value_and_grad) | A100 | 402.848 | 319.605 | 722.453 | 0 | 0 |
-    | Parakeet (closed-form grad) | A100 | 352.738 | 214.586 | 567.324 | 1 | 0 |
-    | Parakeet (fused 1-pass parfor) | 32-core CPU | 435.768 | 0.000 | 435.768 | 0 | 0 |
-    | Parakeet (par.value_and_grad) | 32-core CPU | 798.635 | 0.000 | 798.635 | 0 | 0 |
-    | Parakeet (closed-form grad) | 32-core CPU | 374.166 | 0.000 | 374.166 | 0 | 0 |
+    | Parakeet (fused 1-pass parfor) | A100 | 397.202 | 426.829 | 824.031 | 0 | 0 |
+    | Parakeet (par.value_and_grad) | A100 | 403.556 | 319.117 | 722.673 | 0 | 0 |
+    | Parakeet (closed-form grad) | A100 | 344.844 | 212.814 | 557.659 | 1 | 0 |
+    | Parakeet (fused 1-pass parfor) | 32-core CPU | 349.072 | 0.000 | 349.072 | 0 | 0 |
+    | Parakeet (par.value_and_grad) | 32-core CPU | 797.557 | 0.000 | 797.557 | 0 | 0 |
+    | Parakeet (closed-form grad) | 32-core CPU | 378.029 | 0.000 | 378.029 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -631,7 +631,7 @@ Gradient-descent implementations run 50 full-batch steps. The scikit-learn compa
 
 Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterbi decoding on the same inputs. CUDA timings include the complete computation. The Viterbi check compares every traceback state and the final scores. The A100 JAX comparators use sorted segment sums, batched anti-diagonals and forward/reverse scans, respectively.
 
-*Source:* Parakeet [`pagerank_csr_par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L61) · [`dtw_batch_par` / `viterbi_batch_par`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/diverse_algorithms.py#L422) · Comparators [CPU suite](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/diverse_suite.py#L200) and [GPU suite](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/graph_sequence_gpu.py)
+*Source:* Parakeet [`pagerank_csr_par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L61) · [`dtw_batch_par` / `viterbi_batch_par`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/diverse_algorithms.py#L422) · Comparators [CPU suite](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/diverse_suite.py#L200) and [GPU suite](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/graph_sequence_gpu.py)
 
 <!-- measurements pagerank,dtw,viterbi -->
 
@@ -641,16 +641,16 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 3.854 | 6.777 | 0.429 | 0.534 |
-| Parakeet (comprehension) | 4.061 | 7.385 | 0.422 | 0.217 |
-| JAX (sorted segment sum) | 7.967 | — | 0.226 | — |
-| CuPy (CSR SpMV) | 6.621 | — | 9.658 | — |
-| PyTorch (CUDA sparse CSR mm) | 3.353 | — | 0.012 | — |
-| Parakeet (loop, 1T) | Not run on this backend | 6.699 | — | 0.229 |
-| SciPy (scipy.sparse CSR) | — | 52.517 | — | 0.054 |
-| Numba (parallel) | — | 4.491 | — | 1.213 |
-| PyTorch (sparse CSR mm) | — | 9.289 | — | 0.012 |
-| JAX (jit segment_sum) | — | 82.542 | — | 0.144 |
+| Parakeet (par.parfor) | 3.744 | 6.940 | 0.417 | 0.539 |
+| Parakeet (comprehension) | 4.066 | 8.058 | 0.410 | 0.216 |
+| JAX (sorted segment sum) | 7.810 | — | 0.208 | — |
+| CuPy (CSR SpMV) | 6.538 | — | 9.600 | — |
+| PyTorch (CUDA sparse CSR mm) | 3.310 | — | 0.011 | — |
+| Parakeet (loop, 1T) | Not run on this backend | 6.876 | — | 0.231 |
+| SciPy (scipy.sparse CSR) | — | 53.509 | — | 0.056 |
+| Numba (parallel) | — | 128.374 | — | 1.214 |
+| PyTorch (sparse CSR mm) | — | 11.136 | — | 0.107 |
+| JAX (jit segment_sum) | — | 83.984 | — | 0.144 |
 
 ??? note "Compilation during the first call"
 
@@ -659,11 +659,11 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 264.217 | 152.316 | 416.533 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 265.909 | 142.580 | 408.489 | 1 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 415.424 | 0.000 | 415.424 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 207.530 | 0.000 | 207.530 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 220.187 | 0.000 | 220.187 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 257.939 | 146.761 | 404.700 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 257.110 | 139.617 | 396.726 | 1 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 418.408 | 0.000 | 418.408 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 206.156 | 0.000 | 206.156 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 221.729 | 0.000 | 221.729 | 0 | 0 |
 
 ### Batched Dynamic Time Warping (1,000 × 128)
 
@@ -671,15 +671,15 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 0.641 | 2.207 | 0.610 | 0.203 |
-| JAX (batched anti-diagonals) | 4.771 | 60.324 | 0.136 | 0.135 |
-| PyTorch (CUDA anti-diagonals) | 80.232 | — | 0.106 | — |
-| PyTorch (CUDA torch.compile) | 10.459 | — | 1.801 | — |
-| Parakeet (loop, 1T) | Not run on this backend | 53.622 | — | 0.227 |
-| Numba (parallel) | — | 6.000 | — | 0.722 |
-| NumPy (anti-diagonal batched) | — | 551.290 | — | 0.527 |
-| PyTorch (anti-diagonal batched) | — | 120.848 | — | 0.154 |
-| PyTorch (torch.compile) | — | 12.722 | — | 2.487 |
+| Parakeet (par.parfor) | 0.641 | 1.859 | 0.606 | 0.185 |
+| JAX (batched anti-diagonals) | 4.577 | 61.603 | 0.143 | 0.139 |
+| PyTorch (CUDA anti-diagonals) | 78.747 | — | 0.105 | — |
+| PyTorch (CUDA torch.compile) | 10.412 | — | 1.784 | — |
+| Parakeet (loop, 1T) | Not run on this backend | 53.432 | — | 0.228 |
+| Numba (parallel) | — | 6.990 | — | 0.728 |
+| NumPy (anti-diagonal batched) | — | 534.708 | — | 0.534 |
+| PyTorch (anti-diagonal batched) | — | 121.289 | — | 0.223 |
+| PyTorch (torch.compile) | — | 12.884 | — | 2.476 |
 
 ??? note "Compilation during the first call"
 
@@ -688,9 +688,9 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 319.325 | 285.542 | 604.867 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 199.368 | 0.000 | 199.368 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 171.731 | 0.000 | 171.731 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 316.876 | 283.886 | 600.762 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 181.363 | 0.000 | 181.363 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 173.107 | 0.000 | 173.107 | 0 | 0 |
 
 ### Batched HMM Viterbi (2,000 × 128 × 16)
 
@@ -698,14 +698,14 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 1.186 | 0.659 | 0.775 | 0.255 |
-| JAX (jit + lax.scan) | 3.720 | 25.907 | 0.303 | 0.428 |
-| PyTorch (CUDA batched vectorized) | 15.432 | — | 0.016 | — |
-| PyTorch (CUDA torch.compile) | 16.511 | — | 1.302 | — |
-| NumPy (batched vectorized) | — | 467.287 | — | 0.486 |
-| Numba (parallel) | — | 1.571 | — | 1.062 |
-| PyTorch (batched vectorized) | — | 37.675 | — | 0.037 |
-| PyTorch (torch.compile) | — | 22.644 | — | 0.821 |
+| Parakeet (par.parfor) | 1.180 | 0.653 | 0.770 | 0.257 |
+| JAX (jit + lax.scan) | 3.659 | 27.762 | 0.308 | 0.431 |
+| PyTorch (CUDA batched vectorized) | 15.352 | — | 0.016 | — |
+| PyTorch (CUDA torch.compile) | 16.567 | — | 1.293 | — |
+| NumPy (batched vectorized) | — | 458.300 | — | 0.476 |
+| Numba (parallel) | — | 1.638 | — | 1.069 |
+| PyTorch (batched vectorized) | — | 40.469 | — | 0.040 |
+| PyTorch (torch.compile) | — | 24.303 | — | 0.832 |
 
 ??? note "Compilation during the first call"
 
@@ -714,8 +714,8 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 366.175 | 401.954 | 768.129 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 251.825 | 0.000 | 251.825 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 366.596 | 396.796 | 763.392 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 253.688 | 0.000 | 253.688 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -723,7 +723,7 @@ Both hardware tiers run sparse PageRank, batched dynamic time warping and Viterb
 
 The six workloads cover elementwise pricing, escape-time iteration, all-pairs forces, a stencil, an associative scan and centroid assignment.
 
-*Source:* Parakeet [`black_scholes` / `mandelbrot` / `nbody` / `jacobi` / `ema` / `kmeans`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/scientific_suite.py#L56) · Comparators [`benchmarks/scientific_suite.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/scientific_suite.py#L384)
+*Source:* Parakeet [`black_scholes` / `mandelbrot` / `nbody` / `jacobi` / `ema` / `kmeans`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/scientific_suite.py#L56) · Comparators [`benchmarks/scientific_suite.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/scientific_suite.py#L384)
 
 <!-- measurements scientific -->
 
@@ -733,16 +733,16 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy) | 0.942 | 40.688 | 1.411 | 1.094 |
-| Parakeet (comprehension) | 0.931 | 40.665 | 0.277 | 0.158 |
-| Parakeet (par.map) | 0.933 | 40.825 | 0.278 | 0.160 |
-| PyTorch (eager) | 7.523 | 581.224 | 0.079 | 0.606 |
-| PyTorch (torch.compile) | 1.005 | 26.251 | 3.618 | 2.151 |
-| JAX (jit) | 1.186 | 46.265 | 0.220 | 0.109 |
-| Parakeet (loop, 1T) | Not run on this backend | 40.796 | — | 0.159 |
-| NumPy (broadcast) | — | 1,769.696 | — | 1.795 |
-| Numba (parallel) | — | 49.178 | — | 0.822 |
-| Numba (1T) | — | 906.093 | — | 1.108 |
+| Parakeet (NumPy) | 0.939 | 41.360 | 1.399 | 1.074 |
+| Parakeet (comprehension) | 0.932 | 41.532 | 0.275 | 0.158 |
+| Parakeet (par.map) | 0.934 | 41.609 | 0.278 | 0.161 |
+| PyTorch (eager) | 7.538 | 567.936 | 0.078 | 0.601 |
+| PyTorch (torch.compile) | 1.008 | 24.191 | 3.604 | 2.156 |
+| JAX (jit) | 1.153 | 46.406 | 0.232 | 0.113 |
+| Parakeet (loop, 1T) | Not run on this backend | 42.011 | — | 0.161 |
+| NumPy (broadcast) | — | 1,829.271 | — | 1.804 |
+| Numba (parallel) | — | 47.495 | — | 0.830 |
+| Numba (1T) | — | 904.852 | — | 1.104 |
 
 ??? note "Compilation during the first call"
 
@@ -751,13 +751,13 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy) | A100 | 1,278.323 | 119.406 | 1,397.729 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 165.526 | 106.421 | 271.947 | 0 | 0 |
-    | Parakeet (par.map) | A100 | 168.916 | 105.175 | 274.091 | 0 | 0 |
-    | Parakeet (NumPy) | 32-core CPU | 922.976 | 0.000 | 922.976 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 123.450 | 0.000 | 123.450 | 0 | 0 |
-    | Parakeet (par.map) | 32-core CPU | 125.532 | 0.000 | 125.532 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 124.785 | 0.000 | 124.785 | 0 | 0 |
+    | Parakeet (NumPy) | A100 | 1,273.348 | 111.559 | 1,384.908 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 165.814 | 104.358 | 270.172 | 0 | 0 |
+    | Parakeet (par.map) | A100 | 169.423 | 104.605 | 274.029 | 0 | 0 |
+    | Parakeet (NumPy) | 32-core CPU | 915.482 | 0.000 | 915.482 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 122.886 | 0.000 | 122.886 | 0 | 0 |
+    | Parakeet (par.map) | 32-core CPU | 126.373 | 0.000 | 126.373 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 125.394 | 0.000 | 125.394 | 0 | 0 |
 
 ### Mandelbrot Set (4,096 × 4,096, 100 iters)
 
@@ -765,15 +765,15 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.allpairs) | 1.246 | 54.301 | 0.247 | 0.056 |
-| Parakeet (comprehension) | 1.379 | 54.104 | 0.276 | 0.176 |
-| PyTorch (eager) | 344.989 | 14,006.130 | 0.378 | 14.106 |
-| PyTorch (torch.compile) | 58.947 | 3,586.716 | 0.729 | 4.378 |
-| JAX (jit) | 61.780 | 1,597.374 | 0.162 | 1.617 |
-| Parakeet (loop, 1T) | Not run on this backend | 1,714.623 | — | 1.823 |
-| NumPy (vectorized) | — | 29,636.598 | — | 28.722 |
-| Numba (parallel) | — | 126.870 | — | 0.837 |
-| Numba (1T) | — | 1,655.592 | — | 1.820 |
+| Parakeet (par.allpairs) | 1.245 | 54.581 | 0.246 | 0.056 |
+| Parakeet (comprehension) | 1.386 | 54.397 | 0.276 | 0.178 |
+| PyTorch (eager) | 345.230 | 15,022.829 | 0.378 | 15.021 |
+| PyTorch (torch.compile) | 58.957 | 3,761.656 | 0.725 | 4.518 |
+| JAX (jit) | 61.800 | 1,590.592 | 0.159 | 1.608 |
+| Parakeet (loop, 1T) | Not run on this backend | 1,701.579 | — | 1.825 |
+| NumPy (vectorized) | — | 29,443.047 | — | 29.553 |
+| Numba (parallel) | — | 128.488 | — | 0.839 |
+| Numba (1T) | — | 1,658.273 | — | 1.823 |
 
 ??? note "Compilation during the first call"
 
@@ -782,11 +782,11 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.allpairs) | A100 | 150.816 | 91.917 | 242.733 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 182.183 | 88.680 | 270.863 | 0 | 0 |
+    | Parakeet (par.allpairs) | A100 | 151.444 | 89.823 | 241.267 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 183.058 | 88.367 | 271.425 | 0 | 0 |
     | Parakeet (par.allpairs) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 119.389 | 0.000 | 119.389 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 94.859 | 0.000 | 94.859 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 120.617 | 0.000 | 120.617 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 95.742 | 0.000 | 95.742 | 0 | 0 |
 
 ### Direct N-Body Force (12,288 Bodies, 151.0M Pairs)
 
@@ -794,15 +794,15 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.parfor) | 0.366 | 2.280 | 0.451 | 0.003 |
-| Parakeet (NumPy) | 0.381 | 5.505 | 0.424 | 0.163 |
-| Parakeet (comprehension) | 0.525 | 5.493 | 0.519 | 0.174 |
-| PyTorch (eager) | 18.424 | 2,174.920 | 0.033 | 2.157 |
-| PyTorch (torch.compile) | 2.075 | 70.763 | 7.323 | 3.751 |
-| JAX (jit) | 2.076 | 4,001.837 | 0.248 | 4.070 |
-| Parakeet (loop, 1T) | Not run on this backend | 161.321 | — | 0.373 |
-| NumPy (broadcast) | — | 7,463.979 | — | 7.498 |
-| Numba (parallel) | — | 15.660 | — | 0.429 |
+| Parakeet (par.parfor) | 0.367 | 2.312 | 0.448 | 0.003 |
+| Parakeet (NumPy) | 0.383 | 6.073 | 0.423 | 0.165 |
+| Parakeet (comprehension) | 0.428 | 6.093 | 0.514 | 0.175 |
+| PyTorch (eager) | 18.396 | 2,282.065 | 0.033 | 2.266 |
+| PyTorch (torch.compile) | 2.138 | 43.178 | 7.261 | 3.702 |
+| JAX (jit) | 2.071 | 4,027.064 | 0.226 | 4.076 |
+| Parakeet (loop, 1T) | Not run on this backend | 164.207 | — | 0.373 |
+| NumPy (broadcast) | — | 7,567.507 | — | 7.553 |
+| Numba (parallel) | — | 16.486 | — | 0.431 |
 
 ??? note "Compilation during the first call"
 
@@ -811,13 +811,13 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.parfor) | A100 | 223.910 | 222.571 | 446.481 | 0 | 0 |
-    | Parakeet (NumPy) | A100 | 204.745 | 215.436 | 420.181 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 315.135 | 199.616 | 514.751 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 223.859 | 219.911 | 443.770 | 0 | 0 |
+    | Parakeet (NumPy) | A100 | 204.067 | 214.250 | 418.317 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 312.734 | 197.098 | 509.832 | 0 | 0 |
     | Parakeet (par.parfor) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (NumPy) | 32-core CPU | 155.946 | 0.000 | 155.946 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 167.446 | 0.000 | 167.446 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 209.826 | 0.000 | 209.826 | 0 | 0 |
+    | Parakeet (NumPy) | 32-core CPU | 157.959 | 0.000 | 157.959 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 168.441 | 0.000 | 168.441 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 210.638 | 0.000 | 210.638 | 0 | 0 |
 
 ### 2D 5-Point Jacobi Stencil (2,048 × 2,048, 50 steps)
 
@@ -825,15 +825,15 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy) | 1.954 | 6.976 | 0.413 | 0.233 |
-| Parakeet (par.parfor) | 2.117 | 6.863 | 0.365 | 0.216 |
-| Parakeet (comprehension) | 2.164 | 6.926 | 0.380 | 0.225 |
-| PyTorch (eager) | 8.262 | 245.107 | 0.009 | 0.245 |
-| PyTorch (torch.compile) | 1.720 | 3.494 | 0.704 | 0.746 |
-| JAX (jit) | 8.946 | 313.233 | 0.100 | 0.356 |
-| Parakeet (loop, 1T) | Not run on this backend | 62.511 | — | 0.270 |
-| NumPy (slicing) | — | 471.245 | — | 0.563 |
-| Numba (parallel) | — | 5.217 | — | 0.430 |
+| Parakeet (NumPy) | 1.958 | 7.104 | 0.411 | 0.235 |
+| Parakeet (par.parfor) | 2.115 | 7.079 | 0.363 | 0.220 |
+| Parakeet (comprehension) | 2.164 | 6.910 | 0.385 | 0.228 |
+| PyTorch (eager) | 8.269 | 258.068 | 0.009 | 0.260 |
+| PyTorch (torch.compile) | 1.635 | 5.163 | 0.692 | 0.758 |
+| JAX (jit) | 8.930 | 328.239 | 0.105 | 0.369 |
+| Parakeet (loop, 1T) | Not run on this backend | 65.282 | — | 0.272 |
+| NumPy (slicing) | — | 515.937 | — | 0.564 |
+| Numba (parallel) | — | 5.097 | — | 0.428 |
 
 ??? note "Compilation during the first call"
 
@@ -842,13 +842,13 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy) | A100 | 208.435 | 198.213 | 406.648 | 0 | 0 |
-    | Parakeet (par.parfor) | A100 | 198.670 | 160.508 | 359.178 | 1 | 0 |
-    | Parakeet (comprehension) | A100 | 207.543 | 166.616 | 374.160 | 1 | 0 |
-    | Parakeet (NumPy) | 32-core CPU | 222.807 | 0.000 | 222.807 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 207.403 | 0.000 | 207.403 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 216.074 | 0.000 | 216.074 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 202.959 | 0.000 | 202.959 | 0 | 0 |
+    | Parakeet (NumPy) | A100 | 207.653 | 196.481 | 404.134 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 198.169 | 158.636 | 356.805 | 1 | 0 |
+    | Parakeet (comprehension) | A100 | 212.981 | 165.035 | 378.016 | 1 | 0 |
+    | Parakeet (NumPy) | 32-core CPU | 225.390 | 0.000 | 225.390 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 210.675 | 0.000 | 210.675 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 217.807 | 0.000 | 217.807 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 201.790 | 0.000 | 201.790 | 0 | 0 |
 
 ### Exponential Moving Average Scan (40,000,000 float32)
 
@@ -856,15 +856,15 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.scan) | 2.165 | 14.611 | 0.366 | 0.007 |
-| Parakeet (SciPy lfilter) | 64.081 | 16.265 | 0.449 | 0.154 |
-| PyTorch (parallel scan) | 2.104 | 43.505 | 0.081 | 0.037 |
-| PyTorch (torch.compile) | 1.493 | 20.239 | 1.612 | 1.487 |
-| JAX (associative_scan) | 3.819 | 86.476 | 2.068 | 0.638 |
-| Parakeet (1T) | Not run on this backend | 168.468 | — | 0.282 |
-| SciPy (lfilter) | — | 220.074 | — | 0.220 |
-| Numba (1T) | — | 151.013 | — | 0.264 |
-| Numba (parallel) | — | 100.924 | — | 0.989 |
+| Parakeet (par.scan) | 2.147 | 15.780 | 0.358 | 0.008 |
+| Parakeet (SciPy lfilter) | 63.737 | 17.206 | 0.441 | 0.153 |
+| PyTorch (parallel scan) | 2.108 | 46.772 | 0.079 | 0.038 |
+| PyTorch (torch.compile) | 1.496 | 49.163 | 1.827 | 1.520 |
+| JAX (associative_scan) | 3.769 | 89.291 | 1.800 | 0.623 |
+| Parakeet (1T) | Not run on this backend | 170.832 | — | 0.284 |
+| SciPy (lfilter) | — | 222.043 | — | 0.221 |
+| Numba (1T) | — | 153.131 | — | 0.266 |
+| Numba (parallel) | — | 103.584 | — | 1.034 |
 
 ??? note "Compilation during the first call"
 
@@ -873,11 +873,11 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.scan) | A100 | 155.247 | 205.307 | 360.554 | 0 | 0 |
-    | Parakeet (SciPy lfilter) | A100 | 164.365 | 204.928 | 369.293 | 0 | 0 |
+    | Parakeet (par.scan) | A100 | 151.932 | 201.649 | 353.581 | 0 | 0 |
+    | Parakeet (SciPy lfilter) | A100 | 160.080 | 202.027 | 362.107 | 0 | 0 |
     | Parakeet (par.scan) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (SciPy lfilter) | 32-core CPU | 143.250 | 0.000 | 143.250 | 0 | 0 |
-    | Parakeet (1T) | 32-core CPU | 112.996 | 0.000 | 112.996 | 0 | 0 |
+    | Parakeet (SciPy lfilter) | 32-core CPU | 142.360 | 0.000 | 142.360 | 0 | 0 |
+    | Parakeet (1T) | 32-core CPU | 114.190 | 0.000 | 114.190 | 0 | 0 |
 
 ### K-Means Lloyd Step (1,000,000 × 32, K = 64)
 
@@ -885,15 +885,15 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy) | 2.899 | 30.236 | 1.102 | 0.471 |
-| Parakeet (comprehension) | 2.893 | 30.076 | 0.933 | 0.467 |
-| PyTorch (cdist + scatter) | 4.913 | 183.479 | 0.029 | 0.199 |
-| PyTorch (torch.compile) | 2.063 | 129.574 | 1.944 | 1.689 |
-| JAX (jit) | 4.940 | 40.951 | 0.618 | 0.092 |
-| Parakeet (loop, 1T) | Not run on this backend | 419.132 | — | 0.671 |
-| NumPy (matmul + add.at) | — | 679.830 | — | 0.683 |
-| Numba (parallel) | — | 47.925 | — | 2.271 |
-| scikit-learn (KMeans, 1 iter) | — | 151.938 | — | 0.174 |
+| Parakeet (NumPy) | 2.930 | 33.664 | 1.084 | 0.488 |
+| Parakeet (comprehension) | 2.905 | 34.615 | 0.923 | 0.473 |
+| PyTorch (cdist + scatter) | 4.894 | 161.182 | 0.028 | 0.192 |
+| PyTorch (torch.compile) | 2.073 | 130.384 | 1.994 | 1.733 |
+| JAX (jit) | 4.920 | 42.717 | 0.630 | 0.088 |
+| Parakeet (loop, 1T) | Not run on this backend | 409.048 | — | 0.659 |
+| NumPy (matmul + add.at) | — | 688.822 | — | 0.688 |
+| Numba (parallel) | — | 90.588 | — | 2.314 |
+| scikit-learn (KMeans, 1 iter) | — | 154.731 | — | 0.172 |
 
 ??? note "Compilation during the first call"
 
@@ -902,11 +902,11 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy) | A100 | 482.237 | 610.059 | 1,092.296 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 464.192 | 458.309 | 922.501 | 7 | 0 |
-    | Parakeet (NumPy) | 32-core CPU | 439.758 | 0.000 | 439.758 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 436.284 | 0.000 | 436.284 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 249.395 | 0.000 | 249.395 | 0 | 0 |
+    | Parakeet (NumPy) | A100 | 474.901 | 598.678 | 1,073.579 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 466.576 | 447.339 | 913.914 | 7 | 0 |
+    | Parakeet (NumPy) | 32-core CPU | 441.369 | 0.000 | 441.369 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 439.673 | 0.000 | 439.673 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 250.991 | 0.000 | 250.991 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -914,7 +914,7 @@ The six workloads cover elementwise pricing, escape-time iteration, all-pairs fo
 
 The native-input arms include conversion from the input named in the table. The prepacked arms start with the corresponding arrays. Both devices run the same long-read unitig scoring algorithm against a parallel Numba implementation and check all six outputs. RNA quantification includes a matched equivalence-class and EM comparison. Salmon's independent estimate includes CLI startup and file I/O. Backbone dihedrals preserve the sign of the Biotite reference. The Isovar joint pipeline starts with the same host read arrays and returns results to the host on both machines. A separate scalar reference checks every locus, including read classification, support counts and translated peptides. The OpenVax timing covers exhaustive contig branching from preconstructed reads.
 
-*Source:* Parakeet [`myers` / `gotoh` / `kabsch_rmsd`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/bio_algorithms.py#L192) · [`tanimoto` / `single_pass_pileup`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/bio_gallery.py#L152) · [`dihedral_backbone` / `contact_map` / `fastq_kmers` / `rnaseq_quant`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/bio_extended.py#L85) · [`stream_map_long_reads`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/patro_longread_rna.py#L329) · [`run_isovar_parakeet`](https://github.com/iskandr/parakeet/blob/v1.55.10/examples/isovar_assembly.py#L698) · Comparators [`benchmarks/bio_head_to_head.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/bio_head_to_head.py#L157) and [`benchmarks/isovar_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/isovar_bench.py)
+*Source:* Parakeet [`myers` / `gotoh` / `kabsch_rmsd`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/bio_algorithms.py#L192) · [`tanimoto` / `single_pass_pileup`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/bio_gallery.py#L152) · [`dihedral_backbone` / `contact_map` / `fastq_kmers` / `rnaseq_quant`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/bio_extended.py#L85) · [`stream_map_long_reads`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/patro_longread_rna.py#L329) · [`run_isovar_parakeet`](https://github.com/iskandr/parakeet/blob/v1.55.11/examples/isovar_assembly.py#L698) · Comparators [`benchmarks/bio_head_to_head.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/bio_head_to_head.py#L157) and [`benchmarks/isovar_bench.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/isovar_bench.py)
 
 <!-- measurements bio,isovar -->
 
@@ -924,15 +924,15 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (score-only) | 9.607 | 0.440 | 0.553 | 0.279 |
-| Parakeet (Biotite sequences to score) | 13.948 | 2.339 | 0.815 | 0.388 |
-| CuPy RawKernel (Gotoh affine DP) | 6.297 | — | 0.108 | — |
-| Parakeet (traceback, multicore) | Not run on this backend | 0.891 | — | 0.586 |
-| Parakeet (traceback, 1T) | Not run on this backend | 17.757 | — | 0.692 |
-| Biopython (C PairwiseAligner) | — | 13.191 | — | 0.014 |
-| Biotite (Cython align_optimal) | — | 22.306 | — | 0.022 |
-| parasail (C SIMD) | — | 9.819 | — | 0.010 |
-| Numba (parallel) | — | 0.329 | — | 1.114 |
+| Parakeet (score-only) | 9.684 | 0.450 | 0.550 | 0.282 |
+| Parakeet (Biotite sequences to score) | 14.044 | 2.358 | 0.806 | 0.393 |
+| CuPy RawKernel (Gotoh affine DP) | 6.328 | — | 0.105 | — |
+| Parakeet (traceback, multicore) | Not run on this backend | 0.907 | — | 0.591 |
+| Parakeet (traceback, 1T) | Not run on this backend | 17.903 | — | 0.713 |
+| Biopython (C PairwiseAligner) | — | 13.260 | — | 0.014 |
+| Biotite (Cython align_optimal) | — | 22.410 | — | 0.023 |
+| parasail (C SIMD) | — | 9.762 | — | 0.010 |
+| Numba (parallel) | — | 0.333 | — | 1.159 |
 
 ??? note "Compilation during the first call"
 
@@ -941,12 +941,12 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (score-only) | A100 | 350.806 | 186.843 | 537.649 | 0 | 0 |
-    | Parakeet (Biotite sequences to score) | A100 | 485.298 | 308.724 | 794.022 | 0 | 0 |
-    | Parakeet (score-only) | 32-core CPU | 276.840 | 0.000 | 276.840 | 0 | 0 |
-    | Parakeet (traceback, multicore) | 32-core CPU | 583.757 | 0.000 | 583.757 | 0 | 0 |
-    | Parakeet (traceback, 1T) | 32-core CPU | 673.321 | 0.000 | 673.321 | 0 | 0 |
-    | Parakeet (Biotite sequences to score) | 32-core CPU | 383.816 | 0.000 | 383.816 | 0 | 0 |
+    | Parakeet (score-only) | A100 | 351.876 | 183.543 | 535.419 | 0 | 0 |
+    | Parakeet (Biotite sequences to score) | A100 | 487.496 | 297.310 | 784.806 | 0 | 0 |
+    | Parakeet (score-only) | 32-core CPU | 279.696 | 0.000 | 279.696 | 0 | 0 |
+    | Parakeet (traceback, multicore) | 32-core CPU | 588.449 | 0.000 | 588.449 | 0 | 0 |
+    | Parakeet (traceback, 1T) | 32-core CPU | 693.598 | 0.000 | 693.598 | 0 | 0 |
+    | Parakeet (Biotite sequences to score) | 32-core CPU | 388.675 | 0.000 | 388.675 | 0 | 0 |
 
 ### Edit distance (1,000 × 256 bp)
 
@@ -954,15 +954,15 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (Myers 64-bit) | 0.564 | 0.271 | 0.646 | 0.431 |
-| Parakeet (list[str] to result) | 2.254 | 0.654 | 0.742 | 0.211 |
-| Parakeet (pandas Arrow strings to result) | 2.239 | 0.722 | 0.559 | 0.211 |
-| CuPy RawKernel (Myers 64-bit) | 0.259 | — | 0.158 | — |
-| Parakeet (Myers, 1T) | Not run on this backend | 4.657 | — | 0.168 |
-| Parakeet (naive DP, multicore) | Not run on this backend | 2.707 | — | 0.173 |
-| edlib (C++ Myers) | — | 6.250 | — | 0.006 |
-| rapidfuzz (C++ SIMD) | — | 4.784 | — | 0.005 |
-| Numba (parallel) | — | 5.995 | — | 1.534 |
+| Parakeet (Myers 64-bit) | 0.573 | 0.294 | 0.643 | 0.441 |
+| Parakeet (list[str] to result) | 2.263 | 0.756 | 0.735 | 0.214 |
+| Parakeet (pandas Arrow strings to result) | 2.248 | 0.762 | 0.554 | 0.213 |
+| CuPy RawKernel (Myers 64-bit) | 0.260 | — | 0.155 | — |
+| Parakeet (Myers, 1T) | Not run on this backend | 4.641 | — | 0.171 |
+| Parakeet (naive DP, multicore) | Not run on this backend | 2.739 | — | 0.169 |
+| edlib (C++ Myers) | — | 6.351 | — | 0.006 |
+| rapidfuzz (C++ SIMD) | — | 4.790 | — | 0.005 |
+| Numba (parallel) | — | 0.141 | — | 1.587 |
 
 ??? note "Compilation during the first call"
 
@@ -971,14 +971,14 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (Myers 64-bit) | A100 | 444.671 | 189.328 | 633.998 | 0 | 0 |
-    | Parakeet (list[str] to result) | A100 | 384.928 | 348.497 | 733.425 | 0 | 0 |
-    | Parakeet (pandas Arrow strings to result) | A100 | 519.840 | 30.780 | 550.619 | 1 | 0 |
-    | Parakeet (Myers 64-bit) | 32-core CPU | 329.247 | 0.000 | 329.247 | 0 | 0 |
-    | Parakeet (Myers, 1T) | 32-core CPU | 162.253 | 0.000 | 162.253 | 0 | 0 |
-    | Parakeet (naive DP, multicore) | 32-core CPU | 168.369 | 0.000 | 168.369 | 0 | 0 |
-    | Parakeet (list[str] to result) | 32-core CPU | 208.930 | 0.000 | 208.930 | 0 | 0 |
-    | Parakeet (pandas Arrow strings to result) | 32-core CPU | 208.776 | 0.000 | 208.776 | 0 | 0 |
+    | Parakeet (Myers 64-bit) | A100 | 441.023 | 189.803 | 630.826 | 0 | 0 |
+    | Parakeet (list[str] to result) | A100 | 384.753 | 341.123 | 725.876 | 0 | 0 |
+    | Parakeet (pandas Arrow strings to result) | A100 | 514.579 | 30.669 | 545.248 | 1 | 0 |
+    | Parakeet (Myers 64-bit) | 32-core CPU | 334.754 | 0.000 | 334.754 | 0 | 0 |
+    | Parakeet (Myers, 1T) | 32-core CPU | 164.761 | 0.000 | 164.761 | 0 | 0 |
+    | Parakeet (naive DP, multicore) | 32-core CPU | 164.555 | 0.000 | 164.555 | 0 | 0 |
+    | Parakeet (list[str] to result) | 32-core CPU | 211.714 | 0.000 | 211.714 | 0 | 0 |
+    | Parakeet (pandas Arrow strings to result) | 32-core CPU | 210.103 | 0.000 | 210.103 | 0 | 0 |
 
 ### 2048-bit Tanimoto 1-NN (256 × 8,192)
 
@@ -986,14 +986,14 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (tiled) | 0.218 | 1.119 | 1.103 | 0.917 |
-| PyTorch (float32) | 0.886 | 6.580 | 0.135 | 0.006 |
-| PyTorch (torch.compile float32) | 0.833 | 3.027 | 3.096 | 2.025 |
-| JAX (jit float32) | 0.372 | 12.760 | 1.530 | 0.072 |
-| Parakeet (tiled, 1T) | Not run on this backend | 13.091 | — | 0.338 |
-| Parakeet (naive loop, 1T) | Not run on this backend | 24.956 | — | 0.143 |
-| RDKit (C++ BulkTanimoto) | — | 286.288 | — | 0.290 |
-| Numba (parallel) | — | 0.871 | — | 0.674 |
+| Parakeet (tiled) | 0.211 | 1.397 | 1.096 | 0.927 |
+| PyTorch (float32) | 0.884 | 54.150 | 0.135 | 0.053 |
+| PyTorch (torch.compile float32) | 0.828 | 24.984 | 3.077 | 2.104 |
+| JAX (jit float32) | 0.395 | 11.342 | 1.557 | 0.074 |
+| Parakeet (tiled, 1T) | Not run on this backend | 13.147 | — | 0.342 |
+| Parakeet (naive loop, 1T) | Not run on this backend | 23.945 | — | 0.144 |
+| RDKit (C++ BulkTanimoto) | — | 288.537 | — | 0.290 |
+| Numba (parallel) | — | 5.996 | — | 0.688 |
 
 ??? note "Compilation during the first call"
 
@@ -1002,10 +1002,10 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (tiled) | A100 | 384.029 | 712.283 | 1,096.312 | 0 | 0 |
-    | Parakeet (tiled) | 32-core CPU | 914.340 | 0.000 | 914.340 | 0 | 0 |
-    | Parakeet (tiled, 1T) | 32-core CPU | 323.238 | 0.000 | 323.238 | 0 | 0 |
-    | Parakeet (naive loop, 1T) | 32-core CPU | 116.900 | 0.000 | 116.900 | 0 | 0 |
+    | Parakeet (tiled) | A100 | 380.731 | 709.517 | 1,090.248 | 0 | 0 |
+    | Parakeet (tiled) | 32-core CPU | 924.222 | 0.000 | 924.222 | 0 | 0 |
+    | Parakeet (tiled, 1T) | 32-core CPU | 327.414 | 0.000 | 327.414 | 0 | 0 |
+    | Parakeet (naive loop, 1T) | 32-core CPU | 119.126 | 0.000 | 119.126 | 0 | 0 |
 
 ### Batched Kabsch 3D RMSD (2,000 × 128 CA)
 
@@ -1013,15 +1013,15 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (par.map) | 0.612 | 0.427 | 5.012 | 2.346 |
-| Parakeet (comprehension) | 0.651 | 0.460 | 5.083 | 2.258 |
-| Parakeet (Biotite atoms to result) | 2.334 | 1.215 | 5.396 | 2.377 |
-| PyTorch (batched SVD) | 2.417 | 7.507 | 0.888 | 0.009 |
-| JAX (jit batched SVD) | 1.437 | 3.253 | 0.847 | 0.131 |
-| Parakeet (naive loop, 1T) | Not run on this backend | 12.946 | — | 1.664 |
-| NumPy (batched SVD) | — | 24.615 | — | 0.027 |
-| Biotite (batched f32) | — | 23.146 | — | 0.024 |
-| Numba (parallel) | — | 12.019 | — | 3.270 |
+| Parakeet (par.map) | 0.600 | 0.442 | 4.997 | 2.366 |
+| Parakeet (comprehension) | 0.677 | 0.575 | 5.072 | 2.268 |
+| Parakeet (Biotite atoms to result) | 2.303 | 1.283 | 5.397 | 2.398 |
+| PyTorch (batched SVD) | 2.372 | 7.599 | 0.884 | 0.067 |
+| JAX (jit batched SVD) | 1.431 | 3.706 | 0.835 | 0.136 |
+| Parakeet (naive loop, 1T) | Not run on this backend | 13.271 | — | 1.666 |
+| NumPy (batched SVD) | — | 25.081 | — | 0.027 |
+| Biotite (batched f32) | — | 23.902 | — | 0.026 |
+| Numba (parallel) | — | 0.609 | — | 3.326 |
 
 ??? note "Compilation during the first call"
 
@@ -1030,13 +1030,13 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.map) | A100 | 1,731.216 | 3,260.770 | 4,991.987 | 0 | 0 |
-    | Parakeet (comprehension) | A100 | 1,791.031 | 3,272.462 | 5,063.493 | 0 | 0 |
-    | Parakeet (Biotite atoms to result) | A100 | 2,161.234 | 3,207.089 | 5,368.323 | 0 | 0 |
-    | Parakeet (par.map) | 32-core CPU | 2,344.484 | 0.000 | 2,344.484 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 2,255.531 | 0.000 | 2,255.531 | 0 | 0 |
-    | Parakeet (naive loop, 1T) | 32-core CPU | 1,649.227 | 0.000 | 1,649.227 | 0 | 0 |
-    | Parakeet (Biotite atoms to result) | 32-core CPU | 2,371.815 | 0.000 | 2,371.815 | 0 | 0 |
+    | Parakeet (par.map) | A100 | 1,733.548 | 3,243.298 | 4,976.846 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 1,787.150 | 3,264.539 | 5,051.689 | 0 | 0 |
+    | Parakeet (Biotite atoms to result) | A100 | 2,146.007 | 3,223.074 | 5,369.080 | 0 | 0 |
+    | Parakeet (par.map) | 32-core CPU | 2,364.204 | 0.000 | 2,364.204 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 2,266.368 | 0.000 | 2,266.368 | 0 | 0 |
+    | Parakeet (naive loop, 1T) | 32-core CPU | 1,651.407 | 0.000 | 1,651.407 | 0 | 0 |
+    | Parakeet (Biotite atoms to result) | 32-core CPU | 2,393.159 | 0.000 | 2,393.159 | 0 | 0 |
 
 ### 6-channel BAM pileup (2M reads)
 
@@ -1044,14 +1044,14 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (scatter_add) | 0.446 | 3.738 | 0.452 | 0.217 |
-| PyTorch (scatter_add) | 0.289 | 18.033 | 0.006 | 0.016 |
-| JAX (jit scatter) | 0.438 | 25.319 | 0.065 | 0.061 |
-| Parakeet (scatter, 1T) | Not run on this backend | 36.900 | — | 0.174 |
-| Parakeet (naive loop, 1T) | Not run on this backend | 24.262 | — | 0.157 |
-| NumPy (6× bincount) | — | 43.003 | — | 0.049 |
-| Numba (1T) | — | 18.114 | — | 0.214 |
-| Numba (parallel) | — | 11.616 | — | 1.741 |
+| Parakeet (scatter_add) | 0.453 | 4.256 | 0.450 | 0.221 |
+| PyTorch (scatter_add) | 0.295 | 19.804 | 0.006 | 0.018 |
+| JAX (jit scatter) | 0.419 | 30.618 | 0.064 | 0.067 |
+| Parakeet (scatter, 1T) | Not run on this backend | 41.264 | — | 0.181 |
+| Parakeet (naive loop, 1T) | Not run on this backend | 25.516 | — | 0.160 |
+| NumPy (6× bincount) | — | 47.111 | — | 0.053 |
+| Numba (1T) | — | 20.445 | — | 0.223 |
+| Numba (parallel) | — | 13.390 | — | 1.782 |
 
 ??? note "Compilation during the first call"
 
@@ -1060,10 +1060,10 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (scatter_add) | A100 | 240.765 | 205.856 | 446.621 | 0 | 0 |
-    | Parakeet (scatter_add) | 32-core CPU | 208.814 | 0.000 | 208.814 | 0 | 0 |
-    | Parakeet (scatter, 1T) | 32-core CPU | 133.116 | 0.000 | 133.116 | 0 | 0 |
-    | Parakeet (naive loop, 1T) | 32-core CPU | 129.681 | 0.000 | 129.681 | 0 | 0 |
+    | Parakeet (scatter_add) | A100 | 240.340 | 203.836 | 444.177 | 0 | 0 |
+    | Parakeet (scatter_add) | 32-core CPU | 211.355 | 0.000 | 211.355 | 0 | 0 |
+    | Parakeet (scatter, 1T) | 32-core CPU | 133.291 | 0.000 | 133.291 | 0 | 0 |
+    | Parakeet (naive loop, 1T) | 32-core CPU | 131.789 | 0.000 | 131.789 | 0 | 0 |
 
 ### Backbone Ramachandran dihedrals (500 × 256)
 
@@ -1071,17 +1071,17 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (comprehension) | 0.136 | 0.573 | 0.537 | 0.274 |
-| Parakeet (par.parfor) | 0.139 | 0.414 | 0.395 | 0.207 |
-| Parakeet (NumPy) | 0.316 | 0.941 | 1.707 | 0.852 |
-| Parakeet (Biotite atoms to result) | 2.808 | 1.464 | 2.336 | 1.184 |
-| PyTorch (vectorized) | 0.487 | 221.999 | 0.007 | 0.163 |
-| PyTorch (torch.compile) | 0.124 | 17.996 | 1.935 | 1.599 |
-| JAX (jit) | 0.267 | 1.897 | 0.439 | 0.553 |
-| Parakeet (loop, 1T) | Not run on this backend | 11.136 | — | 0.207 |
-| NumPy (broadcast) | — | 34.843 | — | 0.044 |
-| Biotite (dihedral) | — | 36.686 | — | 0.038 |
-| Numba (parallel) | — | 0.355 | — | 0.774 |
+| Parakeet (comprehension) | 0.152 | 0.599 | 0.535 | 0.277 |
+| Parakeet (par.parfor) | 0.154 | 0.431 | 0.393 | 0.211 |
+| Parakeet (NumPy) | 0.317 | 1.011 | 1.694 | 0.856 |
+| Parakeet (Biotite atoms to result) | 2.757 | 1.628 | 2.318 | 1.190 |
+| PyTorch (vectorized) | 0.483 | 250.791 | 0.006 | 0.224 |
+| PyTorch (torch.compile) | 0.123 | 0.448 | 1.924 | 1.630 |
+| JAX (jit) | 0.220 | 2.693 | 0.432 | 0.533 |
+| Parakeet (loop, 1T) | Not run on this backend | 11.161 | — | 0.209 |
+| NumPy (broadcast) | — | 39.671 | — | 0.047 |
+| Biotite (dihedral) | — | 37.888 | — | 0.040 |
+| Numba (parallel) | — | 0.385 | — | 0.795 |
 
 ??? note "Compilation during the first call"
 
@@ -1090,15 +1090,15 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (comprehension) | A100 | 367.252 | 163.048 | 530.300 | 0 | 0 |
-    | Parakeet (par.parfor) | A100 | 258.039 | 130.844 | 388.883 | 0 | 0 |
-    | Parakeet (NumPy) | A100 | 1,151.412 | 541.159 | 1,692.572 | 0 | 0 |
-    | Parakeet (Biotite atoms to result) | A100 | 1,597.774 | 719.849 | 2,317.623 | 0 | 0 |
-    | Parakeet (par.parfor) | 32-core CPU | 205.108 | 0.000 | 205.108 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 271.756 | 0.000 | 271.756 | 0 | 0 |
-    | Parakeet (NumPy) | 32-core CPU | 848.211 | 0.000 | 848.211 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 194.072 | 0.000 | 194.072 | 0 | 0 |
-    | Parakeet (Biotite atoms to result) | 32-core CPU | 1,179.932 | 0.000 | 1,179.932 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 365.641 | 162.219 | 527.860 | 0 | 0 |
+    | Parakeet (par.parfor) | A100 | 257.580 | 129.868 | 387.448 | 0 | 0 |
+    | Parakeet (NumPy) | A100 | 1,147.974 | 531.810 | 1,679.784 | 0 | 0 |
+    | Parakeet (Biotite atoms to result) | A100 | 1,593.177 | 706.745 | 2,299.923 | 0 | 0 |
+    | Parakeet (par.parfor) | 32-core CPU | 209.208 | 0.000 | 209.208 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 274.079 | 0.000 | 274.079 | 0 | 0 |
+    | Parakeet (NumPy) | 32-core CPU | 852.499 | 0.000 | 852.499 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 196.211 | 0.000 | 196.211 | 0 | 0 |
+    | Parakeet (Biotite atoms to result) | 32-core CPU | 1,185.179 | 0.000 | 1,185.179 | 0 | 0 |
 
 ### C-alpha contact map (4,096 atoms, d < 8 Å)
 
@@ -1106,17 +1106,17 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (comprehension) | 1.976 | 0.966 | 0.594 | 0.224 |
-| Parakeet (filter_pairs) | 1.906 | 1.738 | 0.615 | 0.208 |
-| Parakeet (Biotite atoms to result) | 4.079 | 2.096 | 0.515 | 0.270 |
-| PyTorch (cdist + nonzero) | 1.085 | 71.953 | 0.045 | 0.082 |
-| JAX (jit pairwise + nonzero) | 6.769 | 196.899 | 1.253 | 0.527 |
-| Parakeet (cell list, multicore) | Not run on this backend | 0.582 | — | 0.971 |
-| Parakeet (loop, 1T) | Not run on this backend | 18.421 | — | 0.205 |
-| SciPy (cKDTree.query_pairs) | — | 5.347 | — | 0.006 |
-| Biotite (CellList) | — | 6.489 | — | 0.011 |
-| Numba (parallel O(N^2)) | — | 4.165 | — | 0.996 |
-| SciPy (cdist full matrix) | — | 105.342 | — | 0.107 |
+| Parakeet (comprehension) | 1.954 | 0.981 | 0.590 | 0.223 |
+| Parakeet (filter_pairs) | 1.910 | 2.115 | 0.615 | 0.214 |
+| Parakeet (Biotite atoms to result) | 4.184 | 2.350 | 0.511 | 0.308 |
+| PyTorch (cdist + nonzero) | 1.099 | 96.967 | 0.044 | 0.095 |
+| JAX (jit pairwise + nonzero) | 6.748 | 228.970 | 1.234 | 0.553 |
+| Parakeet (cell list, multicore) | Not run on this backend | 0.656 | — | 0.986 |
+| Parakeet (loop, 1T) | Not run on this backend | 18.329 | — | 0.209 |
+| SciPy (cKDTree.query_pairs) | — | 5.362 | — | 0.006 |
+| Biotite (CellList) | — | 6.695 | — | 0.011 |
+| Numba (parallel O(N^2)) | — | 4.339 | — | 0.989 |
+| SciPy (cdist full matrix) | — | 108.378 | — | 0.111 |
 
 ??? note "Compilation during the first call"
 
@@ -1125,14 +1125,14 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (comprehension) | A100 | 271.518 | 316.073 | 587.591 | 0 | 0 |
-    | Parakeet (filter_pairs) | A100 | 322.981 | 285.787 | 608.768 | 1 | 0 |
-    | Parakeet (Biotite atoms to result) | A100 | 314.848 | 189.963 | 504.811 | 1 | 0 |
-    | Parakeet (cell list, multicore) | 32-core CPU | 968.766 | 0.000 | 968.766 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 221.778 | 0.000 | 221.778 | 0 | 0 |
-    | Parakeet (filter_pairs) | 32-core CPU | 205.464 | 0.000 | 205.464 | 0 | 0 |
-    | Parakeet (loop, 1T) | 32-core CPU | 185.701 | 0.000 | 185.701 | 0 | 0 |
-    | Parakeet (Biotite atoms to result) | 32-core CPU | 264.494 | 0.000 | 264.494 | 0 | 0 |
+    | Parakeet (comprehension) | A100 | 272.308 | 311.550 | 583.858 | 0 | 0 |
+    | Parakeet (filter_pairs) | A100 | 321.887 | 286.213 | 608.100 | 1 | 0 |
+    | Parakeet (Biotite atoms to result) | A100 | 312.252 | 189.141 | 501.393 | 1 | 0 |
+    | Parakeet (cell list, multicore) | 32-core CPU | 984.279 | 0.000 | 984.279 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 220.555 | 0.000 | 220.555 | 0 | 0 |
+    | Parakeet (filter_pairs) | 32-core CPU | 208.046 | 0.000 | 208.046 | 0 | 0 |
+    | Parakeet (loop, 1T) | 32-core CPU | 189.245 | 0.000 | 189.245 | 0 | 0 |
+    | Parakeet (Biotite atoms to result) | 32-core CPU | 302.223 | 0.000 | 302.223 | 0 | 0 |
 
 ### FASTQ Q25 filter + canonical 21-mers (10k reads)
 
@@ -1140,12 +1140,12 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (rolling parfor) | 14.067 | 3.503 | 0.905 | 0.566 |
-| Parakeet (FASTQ text pairs to result) | 20.727 | 7.861 | 0.763 | 0.565 |
-| CuPy RawKernel (rolling 21-mer) | 0.677 | — | 1.202 | — |
-| Parakeet (read comprehension, multicore) | Not run on this backend | 4.575 | — | 0.637 |
-| Parakeet (rolling loop, 1T) | Not run on this backend | 36.957 | — | 0.566 |
-| Numba (parallel rolling) | — | 89.839 | — | 2.722 |
+| Parakeet (rolling parfor) | 12.330 | 5.128 | 0.898 | 0.569 |
+| Parakeet (FASTQ text pairs to result) | 21.175 | 9.378 | 0.762 | 0.571 |
+| CuPy RawKernel (rolling 21-mer) | 0.683 | — | 1.200 | — |
+| Parakeet (read comprehension, multicore) | Not run on this backend | 5.802 | — | 0.647 |
+| Parakeet (rolling loop, 1T) | Not run on this backend | 44.026 | — | 0.566 |
+| Numba (parallel rolling) | — | 90.698 | — | 2.800 |
 
 ??? note "Compilation during the first call"
 
@@ -1154,12 +1154,12 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (rolling parfor) | A100 | 504.785 | 378.005 | 882.789 | 0 | 0 |
-    | Parakeet (FASTQ text pairs to result) | A100 | 516.402 | 217.171 | 733.573 | 2 | 0 |
-    | Parakeet (rolling parfor) | 32-core CPU | 558.263 | 0.000 | 558.263 | 0 | 0 |
-    | Parakeet (read comprehension, multicore) | 32-core CPU | 630.057 | 0.000 | 630.057 | 0 | 0 |
-    | Parakeet (rolling loop, 1T) | 32-core CPU | 511.073 | 0.000 | 511.073 | 0 | 0 |
-    | Parakeet (FASTQ text pairs to result) | 32-core CPU | 553.868 | 0.000 | 553.868 | 0 | 0 |
+    | Parakeet (rolling parfor) | A100 | 502.047 | 375.781 | 877.828 | 0 | 0 |
+    | Parakeet (FASTQ text pairs to result) | A100 | 513.711 | 217.330 | 731.040 | 2 | 0 |
+    | Parakeet (rolling parfor) | 32-core CPU | 561.384 | 0.000 | 561.384 | 0 | 0 |
+    | Parakeet (read comprehension, multicore) | 32-core CPU | 637.686 | 0.000 | 637.686 | 0 | 0 |
+    | Parakeet (rolling loop, 1T) | 32-core CPU | 508.742 | 0.000 | 508.742 | 0 | 0 |
+    | Parakeet (FASTQ text pairs to result) | 32-core CPU | 558.263 | 0.000 | 558.263 | 0 | 0 |
 
 ### SSHash + delta-map long-read RNA
 
@@ -1167,11 +1167,11 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (packed input to result) | 6.427 | 0.525 | 1.135 | 0.485 |
-| Parakeet (list[str] to result) | 8.369 | 1.447 | 0.374 | 0.184 |
-| CuPy RawKernel (unitig scoring) | 3.298 | — | 0.223 | — |
-| Parakeet (packed, 1T) | Not run on this backend | 10.844 | — | 0.414 |
-| Numba (same unitig scoring, parallel) | — | 0.432 | — | 0.001 |
+| Parakeet (packed input to result) | 6.432 | 0.610 | 1.131 | 0.490 |
+| Parakeet (list[str] to result) | 8.189 | 1.636 | 0.377 | 0.186 |
+| CuPy RawKernel (unitig scoring) | 3.303 | — | 0.222 | — |
+| Parakeet (packed, 1T) | Not run on this backend | 10.850 | — | 0.418 |
+| Numba (same unitig scoring, parallel) | — | 0.598 | — | 0.001 |
 
 ??? note "Compilation during the first call"
 
@@ -1180,11 +1180,11 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (packed input to result) | A100 | 666.673 | 447.286 | 1,113.959 | 0 | 0 |
-    | Parakeet (list[str] to result) | A100 | 183.410 | 178.833 | 362.243 | 0 | 0 |
-    | Parakeet (packed input to result) | 32-core CPU | 480.764 | 0.000 | 480.764 | 0 | 0 |
-    | Parakeet (packed, 1T) | 32-core CPU | 399.550 | 0.000 | 399.550 | 0 | 0 |
-    | Parakeet (list[str] to result) | 32-core CPU | 180.145 | 0.000 | 180.145 | 0 | 0 |
+    | Parakeet (packed input to result) | A100 | 665.168 | 445.824 | 1,110.992 | 0 | 0 |
+    | Parakeet (list[str] to result) | A100 | 185.068 | 179.796 | 364.864 | 0 | 0 |
+    | Parakeet (packed input to result) | 32-core CPU | 485.538 | 0.000 | 485.538 | 0 | 0 |
+    | Parakeet (packed, 1T) | 32-core CPU | 403.575 | 0.000 | 403.575 | 0 | 0 |
+    | Parakeet (list[str] to result) | 32-core CPU | 181.618 | 0.000 | 181.618 | 0 | 0 |
 
 ### RNA-seq transcript quantification (100k reads × 120 isoforms)
 
@@ -1192,12 +1192,12 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (rolling EC + EM) | 10.801 | 5.004 | 1.572 | 0.837 |
-| Parakeet (list[str] to abundance) | 28.751 | 16.643 | 1.266 | 0.922 |
-| CuPy RawKernel (rolling EC + EM) | 5.077 | — | 1.153 | — |
-| Parakeet (k-mer + EM, multicore) | Not run on this backend | 53.643 | — | 0.581 |
-| Parakeet (rolling EC + EM, 1T) | Not run on this backend | 72.691 | — | 0.757 |
-| Numba (parallel EC + EM) | — | 9.182 | — | 3.773 |
+| Parakeet (rolling EC + EM) | 10.755 | 5.846 | 1.553 | 0.843 |
+| Parakeet (list[str] to abundance) | 27.776 | 18.648 | 1.258 | 0.932 |
+| CuPy RawKernel (rolling EC + EM) | 4.907 | — | 1.138 | — |
+| Parakeet (k-mer + EM, multicore) | Not run on this backend | 67.374 | — | 0.602 |
+| Parakeet (rolling EC + EM, 1T) | Not run on this backend | 73.981 | — | 0.762 |
+| Numba (parallel EC + EM) | — | 9.833 | — | 3.933 |
 
 ??? note "Compilation during the first call"
 
@@ -1206,12 +1206,12 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (rolling EC + EM) | A100 | 883.000 | 664.657 | 1,547.657 | 1 | 0 |
-    | Parakeet (list[str] to abundance) | A100 | 854.429 | 359.581 | 1,214.009 | 7 | 0 |
-    | Parakeet (rolling EC + EM) | 32-core CPU | 828.407 | 0.000 | 828.407 | 0 | 0 |
-    | Parakeet (k-mer + EM, multicore) | 32-core CPU | 520.499 | 0.000 | 520.499 | 0 | 0 |
-    | Parakeet (rolling EC + EM, 1T) | 32-core CPU | 676.490 | 0.000 | 676.490 | 0 | 0 |
-    | Parakeet (list[str] to abundance) | 32-core CPU | 898.264 | 0.000 | 898.264 | 0 | 0 |
+    | Parakeet (rolling EC + EM) | A100 | 871.156 | 658.351 | 1,529.507 | 1 | 0 |
+    | Parakeet (list[str] to abundance) | A100 | 849.635 | 357.562 | 1,207.197 | 7 | 0 |
+    | Parakeet (rolling EC + EM) | 32-core CPU | 834.111 | 0.000 | 834.111 | 0 | 0 |
+    | Parakeet (k-mer + EM, multicore) | 32-core CPU | 528.864 | 0.000 | 528.864 | 0 | 0 |
+    | Parakeet (rolling EC + EM, 1T) | 32-core CPU | 681.458 | 0.000 | 681.458 | 0 | 0 |
+    | Parakeet (list[str] to abundance) | 32-core CPU | 906.991 | 0.000 | 906.991 | 0 | 0 |
 
 ### Isovar RNA-seq Variant Assembly & Translation (2,000 loci, 100,000 reads)
 
@@ -1219,13 +1219,13 @@ The native-input arms include conversion from the input named in the table. The 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (joint pipeline) | 21.204 | 1.395 | 2.801 | 1.040 |
-| CuPy RawKernel (partition + assemble + translate) | 8.736 | — | 0.423 | — |
-| Parakeet (par.parfor, 32T) | Not run on this backend | 1.446 | — | 1.438 |
-| Parakeet (1T) | Not run on this backend | 22.068 | — | 0.025 |
-| Numba (parallel, 32T) | — | 41.929 | — | 9.620 |
+| Parakeet (joint pipeline) | 23.137 | 1.446 | 2.787 | 1.049 |
+| CuPy RawKernel (partition + assemble + translate) | 9.076 | — | 0.422 | — |
+| Parakeet (par.parfor, 32T) | Not run on this backend | 1.742 | — | 1.452 |
+| Parakeet (1T) | Not run on this backend | 22.067 | — | 0.025 |
+| Numba (parallel, 32T) | — | 41.994 | — | 9.932 |
 | isovar (openvax Python) | — | Failed (No module named 'isovar') | — | — |
-| Python (pure reference) | — | 1,892.942 | — | 1.897 |
+| Python (pure reference) | — | 1,883.024 | — | 1.893 |
 
 ??? note "Compilation during the first call"
 
@@ -1234,10 +1234,10 @@ The native-input arms include conversion from the input named in the table. The 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (joint pipeline) | A100 | 1,723.633 | 669.237 | 2,392.870 | 0 | 0 |
-    | Parakeet (par.parfor, 32T) | 32-core CPU | 1,324.060 | 0.000 | 1,324.060 | 0 | 0 |
+    | Parakeet (joint pipeline) | A100 | 1,713.127 | 663.100 | 2,376.226 | 0 | 0 |
+    | Parakeet (par.parfor, 32T) | 32-core CPU | 1,336.350 | 0.000 | 1,336.350 | 0 | 0 |
     | Parakeet (1T) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (joint pipeline) | 32-core CPU | 1,032.928 | 0.000 | 1,032.928 | 0 | 0 |
+    | Parakeet (joint pipeline) | 32-core CPU | 1,042.922 | 0.000 | 1,042.922 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -1245,7 +1245,7 @@ The native-input arms include conversion from the input named in the table. The 
 
 Direct pandas inputs include conversion and host-to-device transfer at the JIT boundary. The prepacked `parakeet.pandas`, `@par.record`, and `Alphabet` variants start with converted arrays pre-staged on the selected device via `par.to_device`, matching the GPU-resident cuDF, PyTorch, and JAX comparators. The A100 arms synchronize each call, check that it launched a CUDA kernel and compare the first result against the CPU implementation. Static queries, column arithmetic, indicator columns and outer alignment also have eager pandas references. The alignment workload starts with native Series carrying shuffled indexes and checks every output key and aligned value, including unmatched rows.
 
-*Source:* Parakeet [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/parakeet/pandas.py) · Comparators [`benchmarks/pandas_suite.py`](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/pandas_suite.py#L288)
+*Source:* Parakeet [`parakeet/pandas.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/parakeet/pandas.py) · Comparators [`benchmarks/pandas_suite.py`](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/pandas_suite.py#L288)
 
 The default-range workload subtracts a 768,000-row Series from a 512,000-row Series. The reference checks all 256,000 unmatched rows. An earlier candidate also produced a nullable result when two columns came from the same filtered frame. Both hardware runs rejected that candidate. The compiler now recognizes their shared index levels and keeps the dense arithmetic result.
 
@@ -1257,16 +1257,16 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (NumPy + scatter) | 0.709 | 2.331 | 0.957 | 0.523 |
-| Parakeet (pandas, dense keys) | 0.773 | 2.948 | 0.761 | 0.496 |
-| Parakeet (SeriesGroupBy .agg) | 0.757 | 2.908 | 0.388 | 0.386 |
-| Parakeet (pandas, dynamic keys) | 2.595 | 5.069 | 1.847 | 0.737 |
-| Parakeet (direct pd.DataFrame) | 21.970 | 5.695 | 1.042 | 0.694 |
-| cuDF (GPU) | 9.786 | — | 0.120 | — |
-| pandas (eager) | — | 141.993 | — | 0.149 |
-| Polars | — | 18.829 | — | 0.040 |
-| DuckDB | — | 6.209 | — | 0.010 |
-| Numba (parallel) | — | 18.986 | — | 1.797 |
+| Parakeet (NumPy + scatter) | 0.713 | 2.533 | 0.968 | 0.527 |
+| Parakeet (pandas, dense keys) | 0.763 | 3.022 | 0.766 | 0.490 |
+| Parakeet (SeriesGroupBy .agg) | 0.755 | 3.081 | 0.393 | 0.386 |
+| Parakeet (pandas, dynamic keys) | 2.677 | 5.190 | 1.873 | 0.749 |
+| Parakeet (direct pd.DataFrame) | 22.247 | 5.618 | 1.065 | 0.694 |
+| cuDF (GPU) | 10.001 | — | 0.121 | — |
+| pandas (eager) | — | 145.402 | — | 0.149 |
+| Polars | — | 19.417 | — | 0.040 |
+| DuckDB | — | 6.443 | — | 0.010 |
+| Numba (parallel) | — | 18.990 | — | 1.800 |
 
 ??? note "Compilation during the first call"
 
@@ -1275,16 +1275,16 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy + scatter) | A100 | 520.897 | 420.712 | 941.609 | 0 | 0 |
-    | Parakeet (pandas, dense keys) | A100 | 380.082 | 373.035 | 753.117 | 0 | 0 |
-    | Parakeet (SeriesGroupBy .agg) | A100 | 379.839 | 1.073 | 380.912 | 7 | 0 |
-    | Parakeet (pandas, dynamic keys) | A100 | 697.273 | 1,133.240 | 1,830.513 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | A100 | 705.266 | 300.347 | 1,005.613 | 14 | 0 |
-    | Parakeet (NumPy + scatter) | 32-core CPU | 415.134 | 0.000 | 415.134 | 0 | 0 |
-    | Parakeet (pandas, dense keys) | 32-core CPU | 489.581 | 0.000 | 489.581 | 0 | 0 |
-    | Parakeet (SeriesGroupBy .agg) | 32-core CPU | 379.268 | 0.000 | 379.268 | 0 | 0 |
-    | Parakeet (pandas, dynamic keys) | 32-core CPU | 727.726 | 0.000 | 727.726 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | 32-core CPU | 684.232 | 0.000 | 684.232 | 0 | 0 |
+    | Parakeet (NumPy + scatter) | A100 | 530.031 | 422.961 | 952.992 | 0 | 0 |
+    | Parakeet (pandas, dense keys) | A100 | 383.448 | 374.747 | 758.195 | 0 | 0 |
+    | Parakeet (SeriesGroupBy .agg) | A100 | 385.031 | 1.042 | 386.074 | 7 | 0 |
+    | Parakeet (pandas, dynamic keys) | A100 | 709.037 | 1,147.251 | 1,856.288 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | A100 | 719.486 | 309.734 | 1,029.220 | 14 | 0 |
+    | Parakeet (NumPy + scatter) | 32-core CPU | 418.247 | 0.000 | 418.247 | 0 | 0 |
+    | Parakeet (pandas, dense keys) | 32-core CPU | 483.296 | 0.000 | 483.296 | 0 | 0 |
+    | Parakeet (SeriesGroupBy .agg) | 32-core CPU | 379.811 | 0.000 | 379.811 | 0 | 0 |
+    | Parakeet (pandas, dynamic keys) | 32-core CPU | 739.950 | 0.000 | 739.950 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | 32-core CPU | 682.259 | 0.000 | 682.259 | 0 | 0 |
 
 ### Multi-Key GroupBy (5,000,000 rows, 512 groups)
 
@@ -1292,12 +1292,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 3.733 | 7.755 | 2.329 | 1.827 |
-| Parakeet (direct pd.DataFrame) | 30.281 | 8.333 | 1.359 | 1.157 |
-| cuDF (GPU) | 7.770 | — | 0.016 | — |
-| pandas (eager) | — | 197.059 | — | 0.202 |
-| Polars | — | 22.102 | — | 0.028 |
-| DuckDB | — | 5.942 | — | 0.010 |
+| Parakeet (parakeet.pandas) | 3.800 | 8.158 | 2.362 | 1.849 |
+| Parakeet (direct pd.DataFrame) | 30.489 | 9.220 | 1.372 | 1.175 |
+| cuDF (GPU) | 8.108 | — | 0.016 | — |
+| pandas (eager) | — | 200.913 | — | 0.218 |
+| Polars | — | 22.996 | — | 0.023 |
+| DuckDB | — | 5.939 | — | 0.008 |
 
 ??? note "Compilation during the first call"
 
@@ -1306,10 +1306,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 1,135.702 | 1,164.171 | 2,299.872 | 6 | 0 |
-    | Parakeet (direct pd.DataFrame) | A100 | 903.559 | 399.844 | 1,303.404 | 21 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 1,809.967 | 0.000 | 1,809.967 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | 32-core CPU | 1,141.292 | 0.000 | 1,141.292 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 1,157.357 | 1,176.244 | 2,333.602 | 6 | 0 |
+    | Parakeet (direct pd.DataFrame) | A100 | 915.657 | 400.173 | 1,315.830 | 21 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 1,830.388 | 0.000 | 1,830.388 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | 32-core CPU | 1,159.677 | 0.000 | 1,159.677 | 0 | 0 |
 
 ### Left Join + Sort + Top-50 (2,000,000 rows, string col)
 
@@ -1317,12 +1317,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 33.821 | 5.177 | 1.378 | 0.735 |
-| Parakeet (direct pd.DataFrame) | 50.911 | 7.160 | 1.033 | 0.733 |
-| cuDF (GPU) | 17.528 | — | 0.053 | — |
-| pandas (eager) | — | 58.792 | — | 0.068 |
-| Polars | — | 19.778 | — | 0.045 |
-| DuckDB | — | 6.231 | — | 0.008 |
+| Parakeet (parakeet.pandas) | 10.661 | 5.559 | 1.326 | 0.738 |
+| Parakeet (direct pd.DataFrame) | 20.321 | 7.301 | 0.977 | 0.734 |
+| cuDF (GPU) | 18.336 | — | 0.053 | — |
+| pandas (eager) | — | 62.363 | — | 0.069 |
+| Polars | — | 22.234 | — | 0.047 |
+| DuckDB | — | 6.205 | — | 0.005 |
 
 ??? note "Compilation during the first call"
 
@@ -1331,10 +1331,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 824.356 | 447.907 | 1,272.262 | 2 | 0 |
-    | Parakeet (direct pd.DataFrame) | A100 | 819.494 | 92.773 | 912.267 | 22 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 720.461 | 0.000 | 720.461 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | 32-core CPU | 716.300 | 0.000 | 716.300 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 829.202 | 453.443 | 1,282.645 | 2 | 0 |
+    | Parakeet (direct pd.DataFrame) | A100 | 829.703 | 93.828 | 923.531 | 22 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 721.546 | 0.000 | 721.546 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | 32-core CPU | 717.605 | 0.000 | 717.605 | 0 | 0 |
 
 ### merge_asof Backward Join (2,000,000 × 2,000,000)
 
@@ -1342,11 +1342,11 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.507 | 9.596 | 0.308 | 0.177 |
-| Parakeet (direct pd.DataFrame) | 22.173 | 10.207 | 0.258 | 0.176 |
-| pandas (eager) | — | 40.464 | — | 0.049 |
-| Polars | — | 20.114 | — | 0.029 |
-| DuckDB | — | 33.476 | — | 0.064 |
+| Parakeet (parakeet.pandas) | 0.467 | 10.015 | 0.308 | 0.178 |
+| Parakeet (direct pd.DataFrame) | 22.245 | 10.649 | 0.257 | 0.175 |
+| pandas (eager) | — | 40.370 | — | 0.047 |
+| Polars | — | 20.381 | — | 0.028 |
+| DuckDB | — | 34.483 | — | 0.057 |
 
 ??? note "Compilation during the first call"
 
@@ -1355,10 +1355,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 207.383 | 93.474 | 300.856 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | A100 | 209.124 | 0.354 | 209.478 | 2 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 163.864 | 0.000 | 163.864 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | 32-core CPU | 161.118 | 0.000 | 161.118 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 206.794 | 94.471 | 301.266 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | A100 | 208.620 | 0.367 | 208.987 | 2 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 162.670 | 0.000 | 162.670 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | 32-core CPU | 162.223 | 0.000 | 162.223 | 0 | 0 |
 
 ### Time-Series Rolling + EWM + Returns (5,000,000 rows)
 
@@ -1366,11 +1366,11 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.839 | 3.577 | 1.220 | 0.508 |
-| Parakeet (direct pd.Series) | 35.067 | 3.821 | 0.649 | 0.500 |
-| cuDF (GPU) | 10.072 | — | 0.074 | — |
-| pandas (eager) | — | 203.032 | — | 0.203 |
-| Polars | — | 96.271 | — | 0.135 |
+| Parakeet (parakeet.pandas) | 0.842 | 3.507 | 1.220 | 0.508 |
+| Parakeet (direct pd.Series) | 34.351 | 3.732 | 0.644 | 0.502 |
+| cuDF (GPU) | 9.788 | — | 0.074 | — |
+| pandas (eager) | — | 210.288 | — | 0.208 |
+| Polars | — | 98.734 | — | 0.138 |
 
 ??? note "Compilation during the first call"
 
@@ -1379,10 +1379,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 447.680 | 763.781 | 1,211.462 | 0 | 0 |
-    | Parakeet (direct pd.Series) | A100 | 451.686 | 87.643 | 539.329 | 4 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 499.349 | 0.000 | 499.349 | 0 | 0 |
-    | Parakeet (direct pd.Series) | 32-core CPU | 492.534 | 0.000 | 492.534 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 449.963 | 762.137 | 1,212.100 | 0 | 0 |
+    | Parakeet (direct pd.Series) | A100 | 450.600 | 86.734 | 537.334 | 4 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 495.544 | 0.000 | 495.544 | 0 | 0 |
+    | Parakeet (direct pd.Series) | 32-core CPU | 493.924 | 0.000 | 493.924 | 0 | 0 |
 
 ### EWM(span=19) Mean/Std + Expanding (5,000,000 rows)
 
@@ -1390,12 +1390,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 3.014 | 10.893 | 1.187 | 0.425 |
-| Parakeet (direct pd.Series) | 43.848 | 11.128 | 0.623 | 0.422 |
-| cuDF (GPU) | 18.237 | — | 4.395 | — |
-| pandas (eager) | — | 338.978 | — | 0.338 |
-| Polars | — | 67.583 | — | 0.078 |
-| Numba (1T) | — | 77.307 | — | 0.272 |
+| Parakeet (parakeet.pandas) | 3.007 | 10.915 | 1.172 | 0.428 |
+| Parakeet (direct pd.Series) | 43.353 | 10.917 | 0.620 | 0.423 |
+| cuDF (GPU) | 18.584 | — | 4.396 | — |
+| pandas (eager) | — | 343.970 | — | 0.341 |
+| Polars | — | 68.596 | — | 0.078 |
+| Numba (1T) | — | 79.393 | — | 0.266 |
 
 ??? note "Compilation during the first call"
 
@@ -1404,10 +1404,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 335.972 | 836.387 | 1,172.359 | 0 | 0 |
-    | Parakeet (direct pd.Series) | A100 | 335.908 | 143.108 | 479.017 | 1 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 407.218 | 0.000 | 407.218 | 0 | 0 |
-    | Parakeet (direct pd.Series) | 32-core CPU | 404.348 | 0.000 | 404.348 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 332.120 | 824.901 | 1,157.021 | 0 | 0 |
+    | Parakeet (direct pd.Series) | A100 | 335.763 | 140.369 | 476.131 | 1 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 409.236 | 0.000 | 409.236 | 0 | 0 |
+    | Parakeet (direct pd.Series) | 32-core CPU | 404.355 | 0.000 | 404.355 | 0 | 0 |
 
 ### String .str Pipeline (1,000,000 rows, 4 ops)
 
@@ -1415,14 +1415,14 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.409 | 1.398 | 0.375 | 0.206 |
-| Parakeet (direct pd.Series Arrow) | 10.974 | 1.607 | 0.263 | 0.211 |
-| cuDF (GPU) | 2.434 | — | 0.014 | — |
-| pandas (eager, object str) | — | 87.029 | — | 0.092 |
-| pandas (eager, pyarrow str) | — | 89.947 | — | 0.099 |
-| Polars | — | 101.576 | — | 0.113 |
-| PyArrow (compute) | — | 83.214 | — | 0.086 |
-| DuckDB | — | 79.428 | — | 0.080 |
+| Parakeet (parakeet.pandas) | 0.414 | 1.504 | 0.362 | 0.207 |
+| Parakeet (direct pd.Series Arrow) | 10.273 | 1.639 | 0.257 | 0.206 |
+| cuDF (GPU) | 2.429 | — | 0.014 | — |
+| pandas (eager, object str) | — | 87.864 | — | 0.093 |
+| pandas (eager, pyarrow str) | — | 90.620 | — | 0.099 |
+| Polars | — | 102.721 | — | 0.112 |
+| PyArrow (compute) | — | 84.619 | — | 0.087 |
+| DuckDB | — | 82.672 | — | 0.083 |
 
 ??? note "Compilation during the first call"
 
@@ -1431,10 +1431,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 235.373 | 133.881 | 369.254 | 0 | 0 |
-    | Parakeet (direct pd.Series Arrow) | A100 | 245.180 | 0.424 | 245.605 | 3 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 202.076 | 0.000 | 202.076 | 0 | 0 |
-    | Parakeet (direct pd.Series Arrow) | 32-core CPU | 206.651 | 0.000 | 206.651 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 232.962 | 123.569 | 356.530 | 0 | 0 |
+    | Parakeet (direct pd.Series Arrow) | A100 | 239.925 | 0.441 | 240.366 | 3 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 203.003 | 0.000 | 203.003 | 0 | 0 |
+    | Parakeet (direct pd.Series Arrow) | 32-core CPU | 201.787 | 0.000 | 201.787 | 0 | 0 |
 
 ### Clean + Clip + Between + Rank (2,000,000 rows, 10% nulls)
 
@@ -1442,12 +1442,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 41.981 | 26.607 | 1.134 | 0.636 |
-| Parakeet (direct pd.Series Float64) | 59.663 | 29.934 | 0.817 | 0.796 |
-| cuDF (GPU) | 8.520 | — | 0.020 | — |
-| pandas (eager) | — | 294.025 | — | 0.299 |
-| Polars | — | 63.663 | — | 0.082 |
-| DuckDB | — | 107.107 | — | 0.155 |
+| Parakeet (parakeet.pandas) | 38.884 | 27.430 | 1.122 | 0.663 |
+| Parakeet (direct pd.Series Float64) | 57.312 | 31.822 | 0.804 | 0.642 |
+| cuDF (GPU) | 8.730 | — | 0.020 | — |
+| pandas (eager) | — | 310.561 | — | 0.308 |
+| Polars | — | 67.864 | — | 0.087 |
+| DuckDB | — | 111.628 | — | 0.157 |
 
 ??? note "Compilation during the first call"
 
@@ -1456,10 +1456,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 610.051 | 457.476 | 1,067.528 | 0 | 0 |
-    | Parakeet (direct pd.Series Float64) | A100 | 609.178 | 107.125 | 716.302 | 8 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 603.254 | 0.000 | 603.254 | 0 | 0 |
-    | Parakeet (direct pd.Series Float64) | 32-core CPU | 758.744 | 0.000 | 758.744 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 602.814 | 455.761 | 1,058.575 | 0 | 0 |
+    | Parakeet (direct pd.Series Float64) | A100 | 599.632 | 106.633 | 706.265 | 8 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 625.075 | 0.000 | 625.075 | 0 | 0 |
+    | Parakeet (direct pd.Series Float64) | 32-core CPU | 604.840 | 0.000 | 604.840 | 0 | 0 |
 
 ### cut Binning + GroupBy (5,000,000 rows, 10 bins)
 
@@ -1467,12 +1467,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.595 | 7.523 | 0.408 | 0.225 |
-| Parakeet (direct pd.DataFrame) | 18.746 | 8.085 | 0.265 | 0.219 |
-| cuDF (GPU) | 12.075 | — | 0.609 | — |
-| pandas (eager) | — | 218.409 | — | 0.226 |
-| Polars | — | 270.006 | — | 0.279 |
-| DuckDB | — | 9.337 | — | 0.013 |
+| Parakeet (parakeet.pandas) | 0.596 | 7.635 | 0.400 | 0.223 |
+| Parakeet (direct pd.DataFrame) | 18.257 | 8.307 | 0.257 | 0.373 |
+| cuDF (GPU) | 11.913 | — | 0.588 | — |
+| pandas (eager) | — | 222.190 | — | 0.228 |
+| Polars | — | 259.269 | — | 0.281 |
+| DuckDB | — | 11.896 | — | 0.013 |
 
 ??? note "Compilation during the first call"
 
@@ -1481,10 +1481,10 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 235.465 | 166.788 | 402.253 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | A100 | 238.783 | 0.504 | 239.286 | 3 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 213.327 | 0.000 | 213.327 | 0 | 0 |
-    | Parakeet (direct pd.DataFrame) | 32-core CPU | 209.184 | 0.000 | 209.184 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 231.639 | 161.834 | 393.472 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | A100 | 230.292 | 0.519 | 230.811 | 3 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 212.526 | 0.000 | 212.526 | 0 | 0 |
+    | Parakeet (direct pd.DataFrame) | 32-core CPU | 362.175 | 0.000 | 362.175 | 0 | 0 |
 
 ### @par.record Portfolio Class (5,000,000 positions)
 
@@ -1492,12 +1492,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (@par.record class) | 0.217 | 0.636 | 0.253 | 0.137 |
-| PyTorch (eager) | 0.754 | 26.182 | 0.047 | 0.049 |
-| PyTorch (torch.compile) | 0.140 | 8.981 | 3.438 | 2.294 |
-| JAX (jit) | 0.222 | 1.770 | 0.276 | 0.037 |
-| Python class + NumPy (eager) | — | 78.596 | — | 0.082 |
-| Numba (parallel) | — | 5.992 | — | 0.369 |
+| Parakeet (@par.record class) | 0.219 | 0.626 | 0.251 | 0.139 |
+| PyTorch (eager) | 0.753 | 37.068 | 0.046 | 0.074 |
+| PyTorch (torch.compile) | 0.141 | 0.572 | 3.426 | 2.077 |
+| JAX (jit) | 0.244 | 1.581 | 0.285 | 0.039 |
+| Python class + NumPy (eager) | — | 78.170 | — | 0.079 |
+| Numba (parallel) | — | 6.008 | — | 0.378 |
 
 ??? note "Compilation during the first call"
 
@@ -1506,8 +1506,8 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (@par.record class) | A100 | 149.669 | 99.370 | 249.039 | 0 | 0 |
-    | Parakeet (@par.record class) | 32-core CPU | 133.816 | 0.000 | 133.816 | 0 | 0 |
+    | Parakeet (@par.record class) | A100 | 148.082 | 99.406 | 247.488 | 0 | 0 |
+    | Parakeet (@par.record class) | 32-core CPU | 135.634 | 0.000 | 135.634 | 0 | 0 |
 
 ### Idiomatic GC-Content (50,000,000 DNA bases)
 
@@ -1515,14 +1515,14 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (set comprehension) | 0.375 | 2.085 | 0.216 | 0.109 |
-| Parakeet (Alphabet LUT) | 0.410 | 0.997 | 0.225 | 0.142 |
-| Parakeet (loop) | 0.189 | 0.422 | 0.220 | 0.148 |
-| PyTorch (eager) | 0.985 | 43.475 | 0.059 | 0.044 |
-| PyTorch (torch.compile) | 0.185 | 8.959 | 0.420 | 0.735 |
-| JAX (jit) | 0.168 | 47.854 | 0.167 | 0.061 |
-| NumPy (broadcast) | — | 54.316 | — | 0.054 |
-| Numba (parallel) | — | 0.183 | — | 0.349 |
+| Parakeet (set comprehension) | 0.367 | 2.186 | 0.214 | 0.106 |
+| Parakeet (Alphabet LUT) | 0.407 | 1.438 | 0.222 | 0.143 |
+| Parakeet (loop) | 0.189 | 0.559 | 0.220 | 0.148 |
+| PyTorch (eager) | 0.983 | 46.121 | 0.058 | 0.047 |
+| PyTorch (torch.compile) | 0.187 | 9.518 | 0.417 | 0.757 |
+| JAX (jit) | 0.184 | 50.098 | 0.172 | 0.064 |
+| NumPy (broadcast) | — | 56.838 | — | 0.057 |
+| Numba (parallel) | — | 0.189 | — | 0.352 |
 
 ??? note "Compilation during the first call"
 
@@ -1531,12 +1531,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (set comprehension) | A100 | 124.058 | 89.230 | 213.289 | 0 | 0 |
-    | Parakeet (Alphabet LUT) | A100 | 140.397 | 81.146 | 221.543 | 0 | 0 |
-    | Parakeet (loop) | A100 | 122.829 | 93.862 | 216.691 | 0 | 0 |
-    | Parakeet (set comprehension) | 32-core CPU | 104.258 | 0.000 | 104.258 | 0 | 0 |
-    | Parakeet (Alphabet LUT) | 32-core CPU | 139.551 | 0.000 | 139.551 | 0 | 0 |
-    | Parakeet (loop) | 32-core CPU | 146.352 | 0.000 | 146.352 | 0 | 0 |
+    | Parakeet (set comprehension) | A100 | 123.550 | 87.123 | 210.673 | 0 | 0 |
+    | Parakeet (Alphabet LUT) | A100 | 137.950 | 81.018 | 218.968 | 0 | 0 |
+    | Parakeet (loop) | A100 | 122.451 | 94.790 | 217.242 | 0 | 0 |
+    | Parakeet (set comprehension) | 32-core CPU | 103.020 | 0.000 | 103.020 | 0 | 0 |
+    | Parakeet (Alphabet LUT) | 32-core CPU | 140.714 | 0.000 | 140.714 | 0 | 0 |
+    | Parakeet (loop) | 32-core CPU | 146.567 | 0.000 | 146.567 | 0 | 0 |
 
 ### Outer alignment of shuffled Series (65,536 rows per side)
 
@@ -1544,11 +1544,11 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 5.046 | 3.241 | 1.926 | 1.135 |
-| Parakeet (native pandas inputs) | 6.386 | 3.446 | 0.008 | 0.004 |
-| cuDF (GPU) | 22.738 | — | 0.027 | — |
-| pandas (eager) | — | 3.072 | — | 0.004 |
-| Polars | — | 6.618 | — | 0.010 |
+| Parakeet (parakeet.pandas) | 5.279 | 3.965 | 1.917 | 1.157 |
+| Parakeet (native pandas inputs) | 6.438 | 3.668 | 0.008 | 0.004 |
+| cuDF (GPU) | 22.334 | — | 0.026 | — |
+| pandas (eager) | — | 3.059 | — | 0.004 |
+| Polars | — | 7.056 | — | 0.010 |
 
 ??? note "Compilation during the first call"
 
@@ -1557,9 +1557,9 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 1,066.641 | 825.531 | 1,892.172 | 9 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 1,061.582 | 820.954 | 1,882.535 | 9 | 0 |
     | Parakeet (native pandas inputs) | A100 | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 1,128.943 | 0.000 | 1,128.943 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 1,147.478 | 0.000 | 1,147.478 | 0 | 0 |
     | Parakeet (native pandas inputs) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 ### Outer alignment of default ranges (512,000 and 768,000 rows)
@@ -1568,11 +1568,11 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 5.138 | 0.344 | 0.277 | 0.157 |
-| Parakeet (native pandas inputs) | 9.136 | 0.513 | 0.011 | 0.001 |
-| cuDF (GPU) | 26.604 | — | 0.027 | — |
-| pandas (eager) | — | 8.940 | — | 0.012 |
-| Polars | — | 1.189 | — | 0.005 |
+| Parakeet (parakeet.pandas) | 5.223 | 0.656 | 0.276 | 0.158 |
+| Parakeet (native pandas inputs) | 9.298 | 0.888 | 0.011 | 0.001 |
+| cuDF (GPU) | 26.973 | — | 0.027 | — |
+| pandas (eager) | — | 11.069 | — | 0.015 |
+| Polars | — | 1.308 | — | 0.005 |
 
 ??? note "Compilation during the first call"
 
@@ -1581,9 +1581,9 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 205.103 | 60.104 | 265.207 | 1 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 203.470 | 60.329 | 263.799 | 1 | 0 |
     | Parakeet (native pandas inputs) | A100 | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 155.011 | 0.000 | 155.011 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 155.334 | 0.000 | 155.334 | 0 | 0 |
     | Parakeet (native pandas inputs) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 ### Static query and column arithmetic (5,000,000 rows)
@@ -1592,12 +1592,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.410 | 1.988 | 0.472 | 0.161 |
-| Parakeet (native pandas input) | 22.482 | 2.591 | 0.033 | 0.003 |
-| cuDF (GPU) | 4.243 | — | 0.006 | — |
-| pandas (eager) | — | 58.441 | — | 0.088 |
-| Polars | — | 3.260 | — | 0.006 |
-| DuckDB | — | 11.425 | — | 0.014 |
+| Parakeet (parakeet.pandas) | 0.411 | 2.299 | 0.468 | 0.163 |
+| Parakeet (native pandas input) | 22.438 | 3.142 | 0.033 | 0.003 |
+| cuDF (GPU) | 4.281 | — | 0.006 | — |
+| pandas (eager) | — | 62.489 | — | 0.101 |
+| Polars | — | 3.539 | — | 0.005 |
+| DuckDB | — | 12.860 | — | 0.014 |
 
 ??? note "Compilation during the first call"
 
@@ -1606,9 +1606,9 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 217.270 | 248.550 | 465.820 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 215.690 | 245.975 | 461.665 | 0 | 0 |
     | Parakeet (native pandas input) | A100 | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 155.371 | 0.000 | 155.371 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 157.469 | 0.000 | 157.469 | 0 | 0 |
     | Parakeet (native pandas input) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 ### Dictionary-encoded indicator columns (5,000,000 rows)
@@ -1617,12 +1617,12 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (parakeet.pandas) | 0.583 | 0.385 | 0.576 | 0.412 |
-| Parakeet (native categorical input) | 5.315 | 0.623 | 0.021 | 0.001 |
-| cuDF (GPU) | 5.401 | — | 0.009 | — |
-| pandas (eager) | — | 33.008 | — | 0.038 |
-| Polars | — | 0.745 | — | 0.002 |
-| DuckDB | — | 18.532 | — | 0.021 |
+| Parakeet (parakeet.pandas) | 0.597 | 0.596 | 0.571 | 0.412 |
+| Parakeet (native categorical input) | 5.233 | 0.656 | 0.021 | 0.001 |
+| cuDF (GPU) | 5.501 | — | 0.010 | — |
+| pandas (eager) | — | 34.106 | — | 0.039 |
+| Polars | — | 1.031 | — | 0.002 |
+| DuckDB | — | 21.093 | — | 0.022 |
 
 ??? note "Compilation during the first call"
 
@@ -1631,9 +1631,9 @@ The default-range workload subtracts a 768,000-row Series from a 512,000-row Ser
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (parakeet.pandas) | A100 | 415.580 | 139.150 | 554.730 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | A100 | 411.694 | 138.166 | 549.860 | 0 | 0 |
     | Parakeet (native categorical input) | A100 | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (parakeet.pandas) | 32-core CPU | 408.616 | 0.000 | 408.616 | 0 | 0 |
+    | Parakeet (parakeet.pandas) | 32-core CPU | 409.334 | 0.000 | 409.334 | 0 | 0 |
     | Parakeet (native categorical input) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 <!-- end measurements -->
@@ -1660,22 +1660,22 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 0.216 | 0.511 |
-| Parakeet (comprehension) | 0.199 | 0.293 |
-| Parakeet (par.* combinators) | 0.193 | 0.298 |
-| Parakeet (par.map) | 0.205 | 0.293 |
-| Parakeet (for loop) | 0.181 | 0.298 |
-| Numba (parallel) | 0.049 | 0.728 |
-| Faiss (IndexFlatL2) | 0.049 | 0.001 |
-| SciPy (cKDTree) | 2.108 | 0.003 |
-| scikit-learn (brute) | 2.786 | 0.011 |
-| PyKeOps | 0.068 | 5.351 |
-| NumPy | 7.069 | 0.009 |
-| PyTorch (cdist) | 62.037 | 0.049 |
-| torch.compile | 0.079 | 3.048 |
-| PyTorch (blocked GEMM) | 56.000 | 0.049 |
-| torch.compile (blocked GEMM) | 0.214 | 0.120 |
-| JAX jit (blocked GEMM) | 0.360 | 0.072 |
+| Parakeet (NumPy broadcast) | 0.305 | 0.526 |
+| Parakeet (comprehension) | 0.232 | 0.299 |
+| Parakeet (par.* combinators) | 0.223 | 0.302 |
+| Parakeet (par.map) | 0.227 | 0.298 |
+| Parakeet (for loop) | 0.237 | 0.305 |
+| Numba (parallel) | 0.083 | 0.747 |
+| Faiss (IndexFlatL2) | 0.052 | 0.001 |
+| SciPy (cKDTree) | 2.183 | 0.004 |
+| scikit-learn (brute) | 3.298 | 0.011 |
+| PyKeOps | 0.078 | 5.457 |
+| NumPy | 7.212 | 0.009 |
+| PyTorch (cdist) | 67.733 | 0.062 |
+| torch.compile | 14.748 | 3.066 |
+| PyTorch (blocked GEMM) | 64.973 | 0.049 |
+| torch.compile (blocked GEMM) | 14.996 | 0.120 |
+| JAX jit (blocked GEMM) | 0.342 | 0.076 |
 
 ??? note "Compilation during the first call"
 
@@ -1684,11 +1684,11 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | 32-core CPU | 408.915 | 0.000 | 408.915 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 290.860 | 0.000 | 290.860 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 296.692 | 0.000 | 296.692 | 0 | 0 |
-    | Parakeet (par.map) | 32-core CPU | 291.713 | 0.000 | 291.713 | 0 | 0 |
-    | Parakeet (for loop) | 32-core CPU | 296.534 | 0.000 | 296.534 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 416.581 | 0.000 | 416.581 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 297.234 | 0.000 | 297.234 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 300.680 | 0.000 | 300.680 | 0 | 0 |
+    | Parakeet (par.map) | 32-core CPU | 296.250 | 0.000 | 296.250 | 0 | 0 |
+    | Parakeet (for loop) | 32-core CPU | 303.219 | 0.000 | 303.219 | 0 | 0 |
 
 ### Gaussian RBF kernel regression
 
@@ -1698,20 +1698,20 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 0.904 | 0.712 |
-| Parakeet (par.nn helpers) | 0.910 | 0.631 |
-| Parakeet (comprehension) | 0.874 | 0.737 |
-| Parakeet (par.* combinators) | 0.876 | 0.700 |
-| Parakeet (for loop) | 0.447 | 0.209 |
-| Numba (parallel) | 5.992 | 1.172 |
-| PyKeOps | 5.997 | 5.395 |
-| SciPy (cdist) | 1.265 | 0.003 |
-| NumPy | 7.725 | 0.008 |
-| PyTorch (cdist) | 75.996 | 0.089 |
-| torch.compile | 0.101 | 0.974 |
-| PyTorch (blocked GEMM) | 65.045 | 0.065 |
-| torch.compile (blocked GEMM) | 0.130 | 0.132 |
-| JAX jit (blocked GEMM) | 0.640 | 0.055 |
+| Parakeet (NumPy broadcast) | 0.975 | 0.709 |
+| Parakeet (par.nn helpers) | 0.927 | 0.634 |
+| Parakeet (comprehension) | 1.274 | 0.744 |
+| Parakeet (par.* combinators) | 1.057 | 0.713 |
+| Parakeet (for loop) | 0.576 | 0.212 |
+| Numba (parallel) | 5.948 | 1.181 |
+| PyKeOps | 0.190 | 5.494 |
+| SciPy (cdist) | 1.253 | 0.004 |
+| NumPy | 7.727 | 0.008 |
+| PyTorch (cdist) | 70.745 | 0.098 |
+| torch.compile | 0.117 | 1.029 |
+| PyTorch (blocked GEMM) | 83.003 | 0.070 |
+| torch.compile (blocked GEMM) | 0.122 | 0.147 |
+| JAX jit (blocked GEMM) | 0.874 | 0.056 |
 
 ??? note "Compilation during the first call"
 
@@ -1720,11 +1720,11 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | 32-core CPU | 708.996 | 0.000 | 708.996 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 628.804 | 0.000 | 628.804 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 734.330 | 0.000 | 734.330 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 696.676 | 0.000 | 696.676 | 0 | 0 |
-    | Parakeet (for loop) | 32-core CPU | 207.010 | 0.000 | 207.010 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 706.040 | 0.000 | 706.040 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 631.267 | 0.000 | 631.267 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 741.125 | 0.000 | 741.125 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 710.399 | 0.000 | 710.399 | 0 | 0 |
+    | Parakeet (for loop) | 32-core CPU | 209.573 | 0.000 | 209.573 | 0 | 0 |
 
 ### Exact 1-NN search
 
@@ -1734,22 +1734,22 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 0.974 | 0.033 |
-| Parakeet (comprehension) | 0.960 | 0.002 |
-| Parakeet (par.* combinators) | 0.895 | 0.002 |
-| Parakeet (par.map) | 0.937 | 0.001 |
-| Parakeet (for loop) | 0.873 | 0.002 |
-| Numba (parallel) | 3.499 | 0.003 |
-| Faiss (IndexFlatL2) | 0.688 | 0.004 |
-| SciPy (cKDTree) | 10.212 | 0.009 |
-| scikit-learn (brute) | 108.966 | 0.103 |
-| PyKeOps | 2.437 | 5.350 |
-| NumPy | 307.872 | 0.313 |
-| PyTorch (cdist) | 83.444 | 0.079 |
-| torch.compile | 0.461 | 0.853 |
-| PyTorch (blocked GEMM) | 275.687 | 0.271 |
-| torch.compile (blocked GEMM) | 0.926 | 0.829 |
-| JAX jit (blocked GEMM) | 2.957 | 0.059 |
+| Parakeet (NumPy broadcast) | 0.881 | 0.033 |
+| Parakeet (comprehension) | 0.985 | 0.002 |
+| Parakeet (par.* combinators) | 0.883 | 0.002 |
+| Parakeet (par.map) | 0.960 | 0.001 |
+| Parakeet (for loop) | 0.877 | 0.002 |
+| Numba (parallel) | 3.421 | 0.003 |
+| Faiss (IndexFlatL2) | 0.639 | 0.007 |
+| SciPy (cKDTree) | 10.130 | 0.014 |
+| scikit-learn (brute) | 127.903 | 0.150 |
+| PyKeOps | 2.351 | 5.465 |
+| NumPy | 309.593 | 0.313 |
+| PyTorch (cdist) | 86.040 | 0.058 |
+| torch.compile | 38.994 | 0.896 |
+| PyTorch (blocked GEMM) | 294.937 | 0.312 |
+| torch.compile (blocked GEMM) | 1.074 | 0.959 |
+| JAX jit (blocked GEMM) | 3.412 | 0.061 |
 
 ??? note "Compilation during the first call"
 
@@ -1758,7 +1758,7 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | 32-core CPU | 30.226 | 0.000 | 30.226 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 30.078 | 0.000 | 30.078 | 0 | 0 |
     | Parakeet (comprehension) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
     | Parakeet (par.* combinators) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
     | Parakeet (par.map) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
@@ -1772,20 +1772,20 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 3.126 | 0.004 |
-| Parakeet (par.nn helpers) | 3.049 | 0.004 |
-| Parakeet (comprehension) | 2.974 | 0.004 |
-| Parakeet (par.* combinators) | 3.371 | 0.004 |
-| Parakeet (for loop) | 3.671 | 0.004 |
-| Numba (parallel) | 14.020 | 0.010 |
-| PyKeOps | 12.985 | 5.425 |
-| SciPy (cdist) | 71.313 | 0.072 |
-| NumPy | 327.639 | 0.327 |
-| PyTorch (cdist) | 96.032 | 0.150 |
-| torch.compile | 3.450 | 1.013 |
-| PyTorch (blocked GEMM) | 323.268 | 0.347 |
-| torch.compile (blocked GEMM) | 1.178 | 1.054 |
-| JAX jit (blocked GEMM) | 4.090 | 0.065 |
+| Parakeet (NumPy broadcast) | 3.501 | 0.004 |
+| Parakeet (par.nn helpers) | 3.583 | 0.004 |
+| Parakeet (comprehension) | 3.101 | 0.004 |
+| Parakeet (par.* combinators) | 3.352 | 0.004 |
+| Parakeet (for loop) | 3.293 | 0.004 |
+| Numba (parallel) | 4.864 | 0.005 |
+| PyKeOps | 4.599 | 5.414 |
+| SciPy (cdist) | 76.151 | 0.084 |
+| NumPy | 324.793 | 0.325 |
+| PyTorch (cdist) | 95.102 | 0.158 |
+| torch.compile | 3.994 | 1.013 |
+| PyTorch (blocked GEMM) | 340.010 | 0.330 |
+| torch.compile (blocked GEMM) | 1.360 | 1.060 |
+| JAX jit (blocked GEMM) | 3.976 | 0.067 |
 
 ??? note "Compilation during the first call"
 
@@ -1808,14 +1808,14 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 0.851 | 0.598 |
-| Parakeet (par.nn helpers) | 0.915 | 0.912 |
-| Parakeet (par.* combinators) | 0.996 | 0.750 |
-| Numba (parallel) | 1.951 | 0.950 |
-| NumPy | 5.468 | 0.010 |
-| PyTorch SDPA | 135.568 | 0.389 |
-| torch.compile | 170.955 | 0.248 |
-| JAX jit (causal SDPA) | 1.053 | 0.071 |
+| Parakeet (NumPy broadcast) | 1.463 | 0.606 |
+| Parakeet (par.nn helpers) | 0.698 | 0.897 |
+| Parakeet (par.* combinators) | 1.160 | 0.751 |
+| Numba (parallel) | 1.930 | 0.928 |
+| NumPy | 5.652 | 0.009 |
+| PyTorch SDPA | 176.426 | 0.405 |
+| torch.compile | 141.459 | 0.257 |
+| JAX jit (causal SDPA) | 1.044 | 0.070 |
 
 ??? note "Compilation during the first call"
 
@@ -1824,9 +1824,9 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | 32-core CPU | 595.038 | 0.000 | 595.038 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 909.299 | 0.000 | 909.299 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 747.052 | 0.000 | 747.052 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 603.307 | 0.000 | 603.307 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 893.982 | 0.000 | 893.982 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 748.171 | 0.000 | 748.171 | 0 | 0 |
 
 ### Linear cross-entropy
 
@@ -1836,14 +1836,14 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (NumPy broadcast) | 1.484 | 0.406 |
-| Parakeet (par.nn helpers) | 1.473 | 0.403 |
-| Parakeet (par.* combinators) | 1.487 | 0.518 |
-| Numba (parallel) | 39.039 | 0.592 |
-| NumPy | 2.128 | 0.017 |
-| PyTorch (cross_entropy) | 11.996 | 0.027 |
-| torch.compile | 20.998 | 1.053 |
-| JAX jit (blocked logsumexp) | 1.747 | 0.077 |
+| Parakeet (NumPy broadcast) | 1.637 | 0.402 |
+| Parakeet (par.nn helpers) | 1.558 | 0.402 |
+| Parakeet (par.* combinators) | 1.589 | 0.516 |
+| Numba (parallel) | 37.020 | 0.588 |
+| NumPy | 3.749 | 0.012 |
+| PyTorch (cross_entropy) | 11.997 | 0.030 |
+| torch.compile | 0.182 | 1.039 |
+| JAX jit (blocked logsumexp) | 2.170 | 0.078 |
 
 ??? note "Compilation during the first call"
 
@@ -1852,9 +1852,9 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (NumPy broadcast) | 32-core CPU | 403.098 | 0.000 | 403.098 | 0 | 0 |
-    | Parakeet (par.nn helpers) | 32-core CPU | 399.693 | 0.000 | 399.693 | 0 | 0 |
-    | Parakeet (par.* combinators) | 32-core CPU | 514.986 | 0.000 | 514.986 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 398.914 | 0.000 | 398.914 | 0 | 0 |
+    | Parakeet (par.nn helpers) | 32-core CPU | 398.904 | 0.000 | 398.904 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 512.322 | 0.000 | 512.322 | 0 | 0 |
 
 ### GBDT histogram split
 
@@ -1864,16 +1864,16 @@ to measure your own workload.
 
 | Implementation | 32-core CPU median (ms) | 32-core CPU first call (s) |
 |---|---:|---:|
-| Parakeet (par.* combinators) | 0.161 | 0.258 |
-| Parakeet (comprehension) | 0.150 | 0.243 |
-| Parakeet (NumPy broadcast) | 0.148 | 0.250 |
-| Parakeet (for loop) | 0.157 | 0.243 |
-| Numba (parallel) | 17.997 | 1.324 |
-| Numba (serial) | 0.278 | 0.303 |
-| NumPy | 0.746 | 0.001 |
-| PyTorch (scatter_add) | 0.631 | 0.001 |
-| torch.compile | 0.640 | 0.892 |
-| JAX jit (segment sum) | 0.451 | 0.058 |
+| Parakeet (par.* combinators) | 0.205 | 0.261 |
+| Parakeet (comprehension) | 0.163 | 0.246 |
+| Parakeet (NumPy broadcast) | 0.170 | 0.254 |
+| Parakeet (for loop) | 0.172 | 0.247 |
+| Numba (parallel) | 0.150 | 1.292 |
+| Numba (serial) | 0.283 | 0.296 |
+| NumPy | 0.745 | 0.001 |
+| PyTorch (scatter_add) | 0.629 | 0.001 |
+| torch.compile | 0.630 | 0.880 |
+| JAX jit (segment sum) | 0.428 | 0.056 |
 
 ??? note "Compilation during the first call"
 
@@ -1882,17 +1882,17 @@ to measure your own workload.
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (par.* combinators) | 32-core CPU | 255.675 | 0.000 | 255.675 | 0 | 0 |
-    | Parakeet (comprehension) | 32-core CPU | 241.045 | 0.000 | 241.045 | 0 | 0 |
-    | Parakeet (NumPy broadcast) | 32-core CPU | 248.540 | 0.000 | 248.540 | 0 | 0 |
-    | Parakeet (for loop) | 32-core CPU | 241.444 | 0.000 | 241.444 | 0 | 0 |
+    | Parakeet (par.* combinators) | 32-core CPU | 258.275 | 0.000 | 258.275 | 0 | 0 |
+    | Parakeet (comprehension) | 32-core CPU | 244.118 | 0.000 | 244.118 | 0 | 0 |
+    | Parakeet (NumPy broadcast) | 32-core CPU | 252.603 | 0.000 | 252.603 | 0 | 0 |
+    | Parakeet (for loop) | 32-core CPU | 245.437 | 0.000 | 245.437 | 0 | 0 |
 
 <!-- end measurements -->
 
 ## 16. Unified suite, methodology, and raw data {#hardware-methodology-and-raw-data}
 
 
-Each worker checked out the measured v1.55.10 candidate commit listed below. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. Every suite bundle was checked for failed jobs and numerical mismatches. A memory limit or failure appears in both its chart and table row. An em dash means the harness did not report that measurement.
+Each worker checked out the measured v1.55.11 candidate commit listed below. GPU timings use hardware CUDA with synchronized measurements. The raw bundles include per-stage hardware and software provenance, input shapes and the observations for each implementation. Every suite bundle was checked for failed jobs and numerical mismatches. A memory limit or failure appears in both its chart and table row. An em dash means the harness did not report that measurement.
 
 The Google Cloud workers used one hardware thread per physical CPU core on
 the N2 machines and one A100 per GPU machine, sharded across three workers
@@ -1910,12 +1910,12 @@ toward ~5 ms best A100 latency while scientific, tree, tabular, and domain
 suites were scaled up to `--scale suite` so both devices run realistic shapes.
 All A100 stages run in a single unified CUDA 13 environment (`torch 2.16.0+cu132`,
 `jax 0.12.2`, `cupy 14.3.0`, `cudf 26.12.00`).
-See the [comparison setup](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/README.md#reproducing-the-a100-comparisons)
+See the [comparison setup](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/README.md#reproducing-the-a100-comparisons)
 for the toolkit paths and numerical checks.
 
 <!-- hardware records -->
 
-Measured commit [`40c28b4eb973`](https://github.com/iskandr/parakeet/commit/40c28b4eb97350ab01661dc45c6ac7e4656f9683).
+Measured commit [`23ba50ae36f8`](https://github.com/iskandr/parakeet/commit/23ba50ae36f8a1d075fa130841ea56ce7ecc841d).
 
 | Tier | Hardware allocation | Python | NumPy | PyTorch | JAX |
 |---|---|---|---|---|---|
@@ -1935,7 +1935,7 @@ Cross-backend Parakeet parity gaps (succeeded on one backend, failed/missing on 
 - [NVIDIA A100 results](assets/suite-a100.json)
 - [32-core CPU results](assets/suite-cpu32.json)
 - [Earlier hardware baselines](benchmarks-archive.md)
-- [Implementation and benchmark registry](https://github.com/iskandr/parakeet/tree/v1.55.10/benchmarks)
+- [Implementation and benchmark registry](https://github.com/iskandr/parakeet/tree/v1.55.11/benchmarks)
 
 Run the registered suites on the indicated hardware with the following commands.
 
@@ -1966,12 +1966,12 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (planned) | 0.163 | 0.602 | 0.875 | 0.890 |
-| Parakeet (source order) | 0.168 | 0.603 | 0.355 | 0.128 |
-| JAX jit (factored) | 0.244 | 1.505 | 0.174 | 0.050 |
-| PyTorch (factored) | 0.103 | 0.220 | 0.069 | 0.002 |
-| PyTorch (torch.compile) | 0.108 | 0.230 | 2.989 | 2.096 |
-| Numba (factored) | — | 0.202 | — | 1.000 |
+| Parakeet (planned) | 0.164 | 0.492 | 0.874 | 0.886 |
+| Parakeet (source order) | 0.166 | 0.502 | 0.352 | 0.129 |
+| JAX jit (factored) | 0.256 | 1.582 | 0.206 | 0.049 |
+| PyTorch (factored) | 0.102 | 0.193 | 0.069 | 0.025 |
+| PyTorch (torch.compile) | 0.106 | 0.197 | 2.964 | 2.155 |
+| Numba (factored) | — | 11.974 | — | 1.034 |
 
 ??? note "Compilation during the first call"
 
@@ -1980,10 +1980,10 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (planned) | A100 | 547.804 | 312.821 | 860.625 | 0 | 0 |
-    | Parakeet (source order) | A100 | 348.452 | 0.496 | 348.947 | 4 | 0 |
-    | Parakeet (planned) | 32-core CPU | 775.264 | 0.000 | 775.264 | 0 | 0 |
-    | Parakeet (source order) | 32-core CPU | 125.013 | 0.000 | 125.013 | 0 | 0 |
+    | Parakeet (planned) | A100 | 545.653 | 314.364 | 860.017 | 0 | 0 |
+    | Parakeet (source order) | A100 | 346.044 | 0.460 | 346.503 | 4 | 0 |
+    | Parakeet (planned) | 32-core CPU | 772.090 | 0.000 | 772.090 | 0 | 0 |
+    | Parakeet (source order) | 32-core CPU | 126.206 | 0.000 | 126.206 | 0 | 0 |
 
 ### Boolean reachability (1,024 × 512 × 768)
 
@@ -1991,12 +1991,12 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (planned) | 0.109 | 0.078 | 0.644 | 0.275 |
-| Parakeet (source order) | 3.440 | 0.160 | 0.507 | 0.116 |
-| JAX jit (factored) | 0.116 | 0.194 | 0.166 | 0.035 |
-| PyTorch (factored) | 0.068 | 0.057 | 0.029 | 0.001 |
-| PyTorch (torch.compile) | 0.068 | 0.092 | 0.529 | 0.832 |
-| Numba (parallel) | — | 0.032 | — | 0.594 |
+| Parakeet (planned) | 0.109 | 0.092 | 0.642 | 0.240 |
+| Parakeet (source order) | 3.441 | 0.189 | 0.501 | 0.117 |
+| JAX jit (factored) | 0.101 | 0.219 | 0.151 | 0.037 |
+| PyTorch (factored) | 0.069 | 0.092 | 0.028 | 0.002 |
+| PyTorch (torch.compile) | 0.068 | 0.098 | 0.526 | 0.834 |
+| Numba (parallel) | — | 0.039 | — | 0.606 |
 
 ??? note "Compilation during the first call"
 
@@ -2005,10 +2005,10 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (planned) | A100 | 291.455 | 347.361 | 638.817 | 0 | 0 |
-    | Parakeet (source order) | A100 | 224.443 | 275.153 | 499.595 | 1 | 0 |
-    | Parakeet (planned) | 32-core CPU | 273.088 | 0.000 | 273.088 | 0 | 0 |
-    | Parakeet (source order) | 32-core CPU | 113.603 | 0.000 | 113.603 | 0 | 0 |
+    | Parakeet (planned) | A100 | 289.796 | 347.110 | 636.906 | 0 | 0 |
+    | Parakeet (source order) | A100 | 221.666 | 272.367 | 494.033 | 1 | 0 |
+    | Parakeet (planned) | 32-core CPU | 238.316 | 0.000 | 238.316 | 0 | 0 |
+    | Parakeet (source order) | 32-core CPU | 114.729 | 0.000 | 114.729 | 0 | 0 |
 
 ### Minimum bottleneck cost (1,024 × 512 × 768)
 
@@ -2016,12 +2016,12 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (planned) | 0.110 | 0.214 | 1.607 | 1.573 |
-| Parakeet (source order) | 5.691 | 2.319 | 0.558 | 0.135 |
-| JAX jit (factored) | 0.108 | 0.564 | 0.134 | 0.039 |
-| PyTorch (factored) | 0.066 | 0.063 | 0.036 | 0.001 |
-| PyTorch (torch.compile) | 0.069 | 0.032 | 0.406 | 0.683 |
-| Numba (parallel) | — | 0.022 | — | 0.789 |
+| Parakeet (planned) | 0.111 | 0.251 | 1.598 | 1.582 |
+| Parakeet (source order) | 5.698 | 2.117 | 0.561 | 0.137 |
+| JAX jit (factored) | 0.127 | 0.714 | 0.147 | 0.041 |
+| PyTorch (factored) | 0.065 | 0.108 | 0.036 | 0.001 |
+| PyTorch (torch.compile) | 0.069 | 0.034 | 0.412 | 0.692 |
+| Numba (parallel) | — | 0.027 | — | 0.799 |
 
 ??? note "Compilation during the first call"
 
@@ -2030,10 +2030,10 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (planned) | A100 | 1,255.850 | 346.396 | 1,602.246 | 0 | 0 |
-    | Parakeet (source order) | A100 | 232.220 | 316.148 | 548.368 | 1 | 0 |
-    | Parakeet (planned) | 32-core CPU | 1,571.296 | 0.000 | 1,571.296 | 0 | 0 |
-    | Parakeet (source order) | 32-core CPU | 131.471 | 0.000 | 131.471 | 0 | 0 |
+    | Parakeet (planned) | A100 | 1,243.624 | 349.243 | 1,592.867 | 0 | 0 |
+    | Parakeet (source order) | A100 | 233.165 | 318.903 | 552.068 | 1 | 0 |
+    | Parakeet (planned) | 32-core CPU | 1,580.024 | 0.000 | 1,580.024 | 0 | 0 |
+    | Parakeet (source order) | 32-core CPU | 133.115 | 0.000 | 133.115 | 0 | 0 |
 
 ### Shared input projections (16,384 rows, widths 512 / 385 / 256)
 
@@ -2041,12 +2041,12 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (shared tile) | 1.564 | 7.331 | 1.323 | 0.390 |
-| Parakeet (separate projections) | 1.564 | 6.947 | 1.860 | 0.133 |
-| JAX jit (factored) | 1.606 | 20.280 | 6.978 | 0.085 |
-| PyTorch (factored) | 1.293 | 11.825 | 0.004 | 0.009 |
-| PyTorch (torch.compile) | 1.341 | 12.013 | 0.660 | 0.721 |
-| Numba (factored) | — | 11.543 | — | 0.453 |
+| Parakeet (shared tile) | 1.562 | 6.008 | 1.316 | 0.377 |
+| Parakeet (separate projections) | 1.565 | 6.019 | 1.855 | 0.135 |
+| JAX jit (factored) | 1.549 | 22.486 | 6.661 | 0.089 |
+| PyTorch (factored) | 1.291 | 12.219 | 0.004 | 0.008 |
+| PyTorch (torch.compile) | 1.330 | 12.282 | 0.652 | 0.716 |
+| Numba (factored) | — | 23.010 | — | 0.471 |
 
 ??? note "Compilation during the first call"
 
@@ -2055,10 +2055,10 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (shared tile) | A100 | 380.394 | 803.360 | 1,183.754 | 0 | 0 |
-    | Parakeet (separate projections) | A100 | 429.462 | 1,417.432 | 1,846.895 | 0 | 0 |
-    | Parakeet (shared tile) | 32-core CPU | 379.539 | 0.000 | 379.539 | 0 | 0 |
-    | Parakeet (separate projections) | 32-core CPU | 123.166 | 0.000 | 123.166 | 0 | 0 |
+    | Parakeet (shared tile) | A100 | 378.759 | 799.857 | 1,178.616 | 0 | 0 |
+    | Parakeet (separate projections) | A100 | 431.538 | 1,410.839 | 1,842.378 | 0 | 0 |
+    | Parakeet (shared tile) | 32-core CPU | 365.746 | 0.000 | 365.746 | 0 | 0 |
+    | Parakeet (separate projections) | 32-core CPU | 123.171 | 0.000 | 123.171 | 0 | 0 |
 
 ### Two projected moments (128 × 256 × 256)
 
@@ -2066,13 +2066,13 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (PTX) | 0.198 | Not run on this backend | 0.354 | — |
-| Parakeet (NVRTC) | 0.207 | Not run on this backend | 0.116 | — |
-| JAX jit | 0.262 | 0.468 | 0.149 | 0.014 |
-| PyTorch (eager) | 0.291 | 6.310 | 0.013 | 0.006 |
-| PyTorch (torch.compile) | 0.106 | 0.531 | 0.556 | 0.753 |
-| Parakeet (CPU) | Not run on this backend | 0.434 | — | 0.259 |
-| Numba (parallel) | — | 3.459 | — | 0.596 |
+| Parakeet (PTX) | 0.163 | Not run on this backend | 0.344 | — |
+| Parakeet (NVRTC) | 0.163 | Not run on this backend | 0.116 | — |
+| JAX jit | 0.245 | 0.465 | 0.137 | 0.015 |
+| PyTorch (eager) | 0.291 | 7.289 | 0.013 | 0.008 |
+| PyTorch (torch.compile) | 0.105 | 0.493 | 0.548 | 0.750 |
+| Parakeet (CPU) | Not run on this backend | 0.532 | — | 0.260 |
+| Numba (parallel) | — | 5.889 | — | 0.609 |
 
 ??? note "Compilation during the first call"
 
@@ -2081,9 +2081,9 @@ The typed recurrent projection runs one shape-checked graph through native Parak
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (PTX) | A100 | 196.343 | 155.069 | 351.411 | 0 | 0 |
-    | Parakeet (NVRTC) | A100 | 15.852 | 97.379 | 113.231 | 0 | 0 |
-    | Parakeet (CPU) | 32-core CPU | 256.907 | 0.000 | 256.907 | 0 | 0 |
+    | Parakeet (PTX) | A100 | 191.018 | 149.853 | 340.870 | 0 | 0 |
+    | Parakeet (NVRTC) | A100 | 15.721 | 97.640 | 113.361 | 0 | 0 |
+    | Parakeet (CPU) | 32-core CPU | 257.609 | 0.000 | 257.609 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2099,10 +2099,10 @@ Both implementations take the same two offset arrays and packed scores. The time
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.989 | 18.124 | 1.073 | 0.695 |
-| JAX jit (sorted segment reductions) | 1.228 | 33.268 | 0.398 | 0.261 |
-| PyTorch (scatter_reduce + autograd) | 1.667 | 36.361 | 0.138 | 0.046 |
-| Numba (parallel) | — | 7.017 | — | 1.531 |
+| Parakeet | 0.948 | 18.798 | 1.065 | 0.696 |
+| JAX jit (sorted segment reductions) | 1.198 | 33.706 | 0.402 | 0.268 |
+| PyTorch (scatter_reduce + autograd) | 1.659 | 36.482 | 0.134 | 0.049 |
+| Numba (parallel) | — | 7.010 | — | 1.574 |
 
 ??? note "Compilation during the first call"
 
@@ -2111,8 +2111,8 @@ Both implementations take the same two offset arrays and packed scores. The time
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 645.071 | 412.104 | 1,057.175 | 0 | 0 |
-    | Parakeet | 32-core CPU | 526.528 | 0.000 | 526.528 | 0 | 0 |
+    | Parakeet | A100 | 640.219 | 409.410 | 1,049.629 | 0 | 0 |
+    | Parakeet | 32-core CPU | 529.839 | 0.000 | 529.839 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2129,10 +2129,10 @@ The same scalar recurrence runs on a three-dimensional grid with three predecess
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 7.400 | 4.086 | 0.391 | 0.005 |
-| JAX jit (rolling hyperplane JVP) | 4.938 | 34.648 | 0.162 | 0.127 |
-| PyTorch (rolling hyperplane JVP) | 241.947 | 179.660 | 0.244 | 0.181 |
-| Numba (parallel wavefront JVP) | — | 6.990 | — | 0.007 |
+| Parakeet | 7.373 | 4.303 | 0.388 | 0.005 |
+| JAX jit (rolling hyperplane JVP) | 4.946 | 53.438 | 0.152 | 0.158 |
+| PyTorch (rolling hyperplane JVP) | 238.706 | 191.072 | 0.239 | 0.190 |
+| Numba (parallel wavefront JVP) | — | 11.871 | — | 0.012 |
 
 ??? note "Compilation during the first call"
 
@@ -2141,7 +2141,7 @@ The same scalar recurrence runs on a three-dimensional grid with three predecess
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 218.342 | 159.856 | 378.198 | 0 | 0 |
+    | Parakeet | A100 | 215.995 | 158.682 | 374.677 | 0 | 0 |
     | Parakeet | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 ### 3D causal stencil (96 × 128 × 128)
@@ -2150,10 +2150,10 @@ The same scalar recurrence runs on a three-dimensional grid with three predecess
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 4.088 | 2.827 | 0.587 | 0.003 |
-| JAX jit (rolling hyperplanes) | 5.801 | 10.796 | 0.173 | 0.116 |
-| PyTorch (rolling hyperplanes) | 123.085 | 88.918 | 0.222 | 0.094 |
-| Numba (parallel wavefront) | — | 3.467 | — | 0.975 |
+| Parakeet | 4.092 | 3.005 | 0.581 | 0.003 |
+| JAX jit (rolling hyperplanes) | 5.681 | 16.035 | 0.161 | 0.127 |
+| PyTorch (rolling hyperplanes) | 119.620 | 93.906 | 0.217 | 0.100 |
+| Numba (parallel wavefront) | — | 5.911 | — | 0.998 |
 
 ??? note "Compilation during the first call"
 
@@ -2162,7 +2162,7 @@ The same scalar recurrence runs on a three-dimensional grid with three predecess
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 369.106 | 201.233 | 570.339 | 0 | 0 |
+    | Parakeet | A100 | 366.355 | 197.929 | 564.284 | 0 | 0 |
     | Parakeet | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 <!-- end measurements -->
@@ -2179,12 +2179,12 @@ Native-input timings include the pandas or Arrow adapter and any host-to-device 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (pandas Categorical input) | 6.998 | 0.245 | 0.626 | 0.429 |
-| Parakeet (Arrow input) | 20.533 | 6.493 | 0.466 | 0.275 |
-| cuDF (GPU Categorical) | 4.116 | — | 0.037 | — |
-| pandas Categorical | — | 1.056 | — | 0.002 |
-| PyArrow (compute) | — | 372.318 | — | 0.386 |
-| Polars (Categorical) | — | 5.404 | — | 0.012 |
+| Parakeet (pandas Categorical input) | 7.083 | 0.323 | 0.628 | 0.442 |
+| Parakeet (Arrow input) | 19.101 | 7.420 | 0.464 | 0.276 |
+| cuDF (GPU Categorical) | 4.103 | — | 0.036 | — |
+| pandas Categorical | — | 1.564 | — | 0.004 |
+| PyArrow (compute) | — | 373.418 | — | 0.388 |
+| Polars (Categorical) | — | 6.833 | — | 0.012 |
 
 ??? note "Compilation during the first call"
 
@@ -2193,10 +2193,10 @@ Native-input timings include the pandas or Arrow adapter and any host-to-device 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (pandas Categorical input) | A100 | 464.849 | 126.720 | 591.569 | 0 | 0 |
-    | Parakeet (Arrow input) | A100 | 306.769 | 124.349 | 431.118 | 2 | 0 |
-    | Parakeet (pandas Categorical input) | 32-core CPU | 326.472 | 0.000 | 326.472 | 0 | 0 |
-    | Parakeet (Arrow input) | 32-core CPU | 261.717 | 0.000 | 261.717 | 0 | 0 |
+    | Parakeet (pandas Categorical input) | A100 | 462.242 | 125.414 | 587.657 | 0 | 0 |
+    | Parakeet (Arrow input) | A100 | 303.590 | 125.439 | 429.030 | 2 | 0 |
+    | Parakeet (pandas Categorical input) | 32-core CPU | 336.562 | 0.000 | 336.562 | 0 | 0 |
+    | Parakeet (Arrow input) | 32-core CPU | 262.261 | 0.000 | 262.261 | 0 | 0 |
 
 ### Dictionary equality from resident integer codes (16M rows)
 
@@ -2204,11 +2204,11 @@ Native-input timings include the pandas or Arrow adapter and any host-to-device 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (static dictionary) | 0.133 | 0.439 | 0.209 | 0.105 |
-| JAX jit (static dictionary) | 0.197 | 0.450 | 0.079 | 0.043 |
-| PyTorch (static dictionary) | 0.085 | 2.685 | 0.036 | 0.004 |
-| PyTorch (torch.compile) | 0.079 | 5.029 | 2.887 | 2.113 |
-| Numba (parallel) | — | 0.081 | — | 0.496 |
+| Parakeet (static dictionary) | 0.139 | 0.474 | 0.209 | 0.105 |
+| JAX jit (static dictionary) | 0.157 | 0.463 | 0.085 | 0.044 |
+| PyTorch (static dictionary) | 0.086 | 2.607 | 0.035 | 0.004 |
+| PyTorch (torch.compile) | 0.078 | 5.163 | 2.889 | 2.123 |
+| Numba (parallel) | — | 0.073 | — | 0.491 |
 
 ??? note "Compilation during the first call"
 
@@ -2217,8 +2217,8 @@ Native-input timings include the pandas or Arrow adapter and any host-to-device 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (static dictionary) | A100 | 136.615 | 69.218 | 205.833 | 0 | 0 |
-    | Parakeet (static dictionary) | 32-core CPU | 102.228 | 0.000 | 102.228 | 0 | 0 |
+    | Parakeet (static dictionary) | A100 | 136.297 | 69.241 | 205.538 | 0 | 0 |
+    | Parakeet (static dictionary) | 32-core CPU | 102.966 | 0.000 | 102.966 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2234,11 +2234,11 @@ Both implementations gather from the same packed byte buffer with a three-item o
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.354 | 3.542 | 0.427 | 0.320 |
-| JAX jit (packed gather) | 0.370 | 6.378 | 0.103 | 0.061 |
-| PyTorch (packed gather) | 1.629 | 91.825 | 0.089 | 0.089 |
-| PyTorch (torch.compile) | 0.276 | 2.430 | 3.146 | 2.029 |
-| Numba (parallel) | — | 1.977 | — | 0.683 |
+| Parakeet | 0.375 | 2.117 | 0.418 | 0.330 |
+| JAX jit (packed gather) | 0.384 | 8.773 | 0.101 | 0.070 |
+| PyTorch (packed gather) | 1.631 | 88.754 | 0.090 | 0.087 |
+| PyTorch (torch.compile) | 0.278 | 2.011 | 3.154 | 2.033 |
+| Numba (parallel) | — | 1.903 | — | 0.677 |
 
 ??? note "Compilation during the first call"
 
@@ -2247,8 +2247,8 @@ Both implementations gather from the same packed byte buffer with a three-item o
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 349.328 | 65.553 | 414.881 | 0 | 0 |
-    | Parakeet | 32-core CPU | 211.958 | 0.000 | 211.958 | 0 | 0 |
+    | Parakeet | A100 | 338.466 | 65.246 | 403.712 | 0 | 0 |
+    | Parakeet | 32-core CPU | 217.095 | 0.000 | 217.095 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2268,10 +2268,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.315 | 1.999 | 2.538 | 0.746 |
-| PyTorch matmul | 0.056 | 3,138.855 | 0.157 | 3.152 |
-| torch.compile | 0.128 | 3,040.184 | 0.133 | 3.265 |
-| JAX (jit) | 0.149 | 1.485 | 1.292 | 0.028 |
+| Parakeet | 0.319 | 2.221 | 2.522 | 0.753 |
+| PyTorch matmul | 0.055 | 3,303.324 | 0.156 | 3.147 |
+| torch.compile | 0.138 | 3,422.227 | 0.131 | 3.542 |
+| JAX (jit) | 0.130 | 1.766 | 1.305 | 0.030 |
 
 ??? note "Compilation during the first call"
 
@@ -2280,8 +2280,8 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 597.732 | 1,749.355 | 2,347.087 | 0 | 0 |
-    | Parakeet | 32-core CPU | 741.370 | 0.000 | 741.370 | 0 | 0 |
+    | Parakeet | A100 | 591.753 | 1,741.009 | 2,332.762 | 0 | 0 |
+    | Parakeet | 32-core CPU | 748.067 | 0.000 | 748.067 | 0 | 0 |
 
 ### float16 batched product (32 × 128 × 256 × 128)
 
@@ -2289,10 +2289,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.331 | 0.730 | 2.381 | 0.563 |
-| PyTorch matmul | 0.094 | 112.667 | 0.001 | 0.112 |
-| torch.compile | 0.110 | 110.598 | 0.161 | 0.222 |
-| JAX (jit) | 0.116 | 0.611 | 1.201 | 0.025 |
+| Parakeet | 0.325 | 0.592 | 2.381 | 0.566 |
+| PyTorch matmul | 0.095 | 111.009 | 0.001 | 0.111 |
+| torch.compile | 0.111 | 111.859 | 0.157 | 0.218 |
+| JAX (jit) | 0.095 | 0.861 | 0.978 | 0.027 |
 
 ??? note "Compilation during the first call"
 
@@ -2301,8 +2301,8 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 619.356 | 1,745.699 | 2,365.055 | 0 | 0 |
-    | Parakeet | 32-core CPU | 559.607 | 0.000 | 559.607 | 0 | 0 |
+    | Parakeet | A100 | 618.592 | 1,746.624 | 2,365.216 | 0 | 0 |
+    | Parakeet | 32-core CPU | 562.878 | 0.000 | 562.878 | 0 | 0 |
 
 ### bfloat16 dense product (1024 × 1024 × 1024)
 
@@ -2310,10 +2310,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.322 | 2.656 | 2.456 | 0.214 |
-| PyTorch matmul | 0.050 | 2.703 | 0.131 | 0.010 |
-| torch.compile | 0.102 | 2.846 | 0.123 | 0.088 |
-| JAX (jit) | 0.145 | 1.029 | 1.346 | 0.021 |
+| Parakeet | 0.316 | 2.283 | 2.433 | 0.213 |
+| PyTorch matmul | 0.050 | 2.670 | 0.130 | 0.010 |
+| torch.compile | 0.102 | 2.886 | 0.122 | 0.088 |
+| JAX (jit) | 0.131 | 1.117 | 1.360 | 0.021 |
 
 ??? note "Compilation during the first call"
 
@@ -2322,8 +2322,8 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 313.087 | 1,995.128 | 2,308.215 | 0 | 0 |
-    | Parakeet | 32-core CPU | 210.319 | 0.000 | 210.319 | 0 | 0 |
+    | Parakeet | A100 | 311.228 | 1,975.800 | 2,287.029 | 0 | 0 |
+    | Parakeet | 32-core CPU | 208.943 | 0.000 | 208.943 | 0 | 0 |
 
 ### bfloat16 batched product (32 × 128 × 256 × 128)
 
@@ -2331,10 +2331,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.335 | 0.559 | 2.341 | 0.405 |
-| PyTorch matmul | 0.092 | 0.311 | 0.001 | 0.002 |
-| torch.compile | 0.106 | 0.373 | 0.151 | 0.107 |
-| JAX (jit) | 0.116 | 0.362 | 1.244 | 0.020 |
+| Parakeet | 0.330 | 0.527 | 2.345 | 0.409 |
+| PyTorch matmul | 0.096 | 0.319 | 0.001 | 0.001 |
+| torch.compile | 0.109 | 0.354 | 0.151 | 0.103 |
+| JAX (jit) | 0.112 | 0.516 | 1.255 | 0.020 |
 
 ??? note "Compilation during the first call"
 
@@ -2343,8 +2343,8 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 340.657 | 1,990.844 | 2,331.501 | 0 | 0 |
-    | Parakeet | 32-core CPU | 402.617 | 0.000 | 402.617 | 0 | 0 |
+    | Parakeet | A100 | 341.015 | 1,994.973 | 2,335.988 | 0 | 0 |
+    | Parakeet | 32-core CPU | 406.030 | 0.000 | 406.030 | 0 | 0 |
 
 ### Indexed tanh forward and gradients (32,768 rows × 64 features)
 
@@ -2352,10 +2352,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (compiled VJP) | 1.844 | 3.524 | 0.003 | 0.372 |
-| PyTorch eager | 0.505 | 5.228 | 0.001 | 0.005 |
-| torch.compile | 0.452 | 1.435 | 1.361 | 1.585 |
-| JAX (jit value_and_grad) | 0.228 | 1.960 | 0.203 | 0.068 |
+| Parakeet (compiled VJP) | 1.606 | 3.374 | 0.003 | 0.367 |
+| PyTorch eager | 0.489 | 5.691 | 0.001 | 0.004 |
+| torch.compile | 0.436 | 1.385 | 1.342 | 1.611 |
+| JAX (jit value_and_grad) | 0.198 | 2.563 | 0.202 | 0.071 |
 
 ??? note "Compilation during the first call"
 
@@ -2373,10 +2373,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (native module) | 6.900 | 15.989 | 10.590 | 5.093 |
-| PyTorch eager | 6.849 | 8.520 | 0.008 | 0.009 |
-| torch.compile | 2.899 | 3.499 | 5.372 | 3.533 |
-| JAX (jit value_and_grad) | 1.199 | 15.183 | 60.729 | 0.622 |
+| Parakeet (native module) | 6.841 | 17.814 | 10.617 | 5.136 |
+| PyTorch eager | 6.747 | 9.832 | 0.008 | 0.011 |
+| torch.compile | 2.879 | 4.171 | 5.290 | 3.587 |
+| JAX (jit value_and_grad) | 1.219 | 19.109 | 59.668 | 0.671 |
 
 ??? note "Compilation during the first call"
 
@@ -2385,7 +2385,7 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (native module) | A100 | 0.000 | 2,330.460 | 2,330.460 | 0 | 0 |
+    | Parakeet (native module) | A100 | 0.000 | 2,391.277 | 2,391.277 | 0 | 0 |
     | Parakeet (native module) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 ### PyTorch linear, tanh and mean (4,096 × 512 × 512)
@@ -2394,10 +2394,10 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (native torch.Tensor) | 0.505 | 2.196 | 2.314 | 0.725 |
-| PyTorch eager | 0.250 | 0.660 | 0.082 | 0.004 |
-| torch.compile | 0.276 | 0.855 | 4.046 | 2.891 |
-| JAX (jit) | 0.382 | 0.763 | 8.559 | 0.034 |
+| Parakeet (native torch.Tensor) | 0.498 | 2.395 | 2.339 | 0.739 |
+| PyTorch eager | 0.247 | 0.738 | 0.082 | 0.005 |
+| torch.compile | 0.273 | 0.863 | 4.070 | 2.948 |
+| JAX (jit) | 0.386 | 0.887 | 8.921 | 0.035 |
 
 ??? note "Compilation during the first call"
 
@@ -2406,8 +2406,8 @@ The A100 module comparison checks every parameter gradient with zero host upload
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (native torch.Tensor) | A100 | 1,591.551 | 622.268 | 2,213.819 | 0 | 0 |
-    | Parakeet (native torch.Tensor) | 32-core CPU | 618.527 | 0.000 | 618.527 | 0 | 0 |
+    | Parakeet (native torch.Tensor) | A100 | 1,618.197 | 618.979 | 2,237.177 | 0 | 0 |
+    | Parakeet (native torch.Tensor) | 32-core CPU | 628.655 | 0.000 | 628.655 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2423,14 +2423,14 @@ The native xarray and compiled arms multiply fields with reversed spatial dimens
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (native xarray) | 0.668 | 6.008 | 0.826 | 0.605 |
-| Parakeet (resident arrays) | 0.282 | 5.612 | 0.256 | 0.357 |
-| xarray with CuPy | 0.769 | — | 0.297 | — |
-| JAX (jit) | 0.192 | 33.325 | 0.434 | 0.082 |
-| PyTorch (eager) | 0.481 | 12.992 | 0.042 | 0.017 |
-| PyTorch (torch.compile) | 0.151 | 0.940 | 3.867 | 2.271 |
-| xarray with NumPy | — | 68.503 | — | 0.071 |
-| Numba (parallel) | — | 4.036 | — | 0.894 |
+| Parakeet (native xarray) | 0.665 | 1.537 | 0.833 | 0.412 |
+| Parakeet (resident arrays) | 0.288 | 1.214 | 0.256 | 0.182 |
+| xarray with CuPy | 0.772 | — | 0.297 | — |
+| JAX (jit) | 0.257 | 37.723 | 0.447 | 0.092 |
+| PyTorch (eager) | 0.484 | 14.763 | 0.041 | 0.019 |
+| PyTorch (torch.compile) | 0.126 | 8.985 | 3.902 | 2.364 |
+| xarray with NumPy | — | 71.603 | — | 0.070 |
+| Numba (parallel) | — | 2.791 | — | 0.867 |
 
 ??? note "Compilation during the first call"
 
@@ -2439,10 +2439,10 @@ The native xarray and compiled arms multiply fields with reversed spatial dimens
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (native xarray) | A100 | 465.567 | 331.031 | 796.598 | 0 | 0 |
-    | Parakeet (resident arrays) | A100 | 252.018 | 0.419 | 252.437 | 3 | 0 |
-    | Parakeet (native xarray) | 32-core CPU | 486.855 | 0.000 | 486.855 | 0 | 0 |
-    | Parakeet (resident arrays) | 32-core CPU | 350.133 | 0.000 | 350.133 | 0 | 0 |
+    | Parakeet (native xarray) | A100 | 473.478 | 329.734 | 803.212 | 0 | 0 |
+    | Parakeet (resident arrays) | A100 | 251.914 | 0.415 | 252.329 | 3 | 0 |
+    | Parakeet (native xarray) | 32-core CPU | 291.911 | 0.000 | 291.911 | 0 | 0 |
+    | Parakeet (resident arrays) | 32-core CPU | 179.260 | 0.000 | 179.260 | 0 | 0 |
 
 ### Datetime range and 4 × 3 spatial means (192 × 256 × 192)
 
@@ -2450,14 +2450,14 @@ The native xarray and compiled arms multiply fields with reversed spatial dimens
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (native xarray) | 1.857 | 2.040 | 0.912 | 0.569 |
-| Parakeet (resident arrays) | 0.184 | 0.149 | 0.337 | 0.206 |
-| xarray with CuPy | 1.379 | — | 0.160 | — |
-| JAX (jit) | 0.100 | 1.229 | 0.278 | 0.038 |
-| PyTorch (eager) | 0.147 | 0.668 | 0.076 | 0.002 |
-| PyTorch (torch.compile) | 0.058 | 0.853 | 1.211 | 0.810 |
-| xarray with NumPy | — | 28.227 | — | 0.042 |
-| Numba (parallel) | — | 0.022 | — | 0.571 |
+| Parakeet (native xarray) | 1.892 | 2.070 | 0.910 | 0.570 |
+| Parakeet (resident arrays) | 0.200 | 0.176 | 0.338 | 0.211 |
+| xarray with CuPy | 1.377 | — | 0.159 | — |
+| JAX (jit) | 0.127 | 1.726 | 0.275 | 0.041 |
+| PyTorch (eager) | 0.147 | 0.736 | 0.077 | 0.004 |
+| PyTorch (torch.compile) | 0.058 | 0.859 | 1.227 | 0.839 |
+| xarray with NumPy | — | 29.839 | — | 0.043 |
+| Numba (parallel) | — | 0.024 | — | 0.576 |
 
 ??? note "Compilation during the first call"
 
@@ -2466,10 +2466,10 @@ The native xarray and compiled arms multiply fields with reversed spatial dimens
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (native xarray) | A100 | 392.144 | 509.954 | 902.098 | 0 | 0 |
-    | Parakeet (resident arrays) | A100 | 186.129 | 146.964 | 333.093 | 0 | 0 |
-    | Parakeet (native xarray) | 32-core CPU | 562.729 | 0.000 | 562.729 | 0 | 0 |
-    | Parakeet (resident arrays) | 32-core CPU | 204.655 | 0.000 | 204.655 | 0 | 0 |
+    | Parakeet (native xarray) | A100 | 392.708 | 508.356 | 901.064 | 0 | 0 |
+    | Parakeet (resident arrays) | A100 | 187.591 | 147.156 | 334.747 | 0 | 0 |
+    | Parakeet (native xarray) | 32-core CPU | 566.244 | 0.000 | 566.244 | 0 | 0 |
+    | Parakeet (resident arrays) | 32-core CPU | 209.689 | 0.000 | 209.689 | 0 | 0 |
 
 <!-- end measurements -->
 
@@ -2485,12 +2485,12 @@ The sparse workload normalizes the rows of a CSR matrix and applies it to 16 den
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (resident CSR) | 0.459 | 0.548 | 0.449 | 0.269 |
-| CuPy sparse | 1.114 | — | 0.902 | — |
-| PyTorch (sparse CSR) | 0.326 | 0.450 | 0.080 | 0.004 |
-| JAX (jit segment_sum) | 1.044 | 28.560 | 0.138 | 0.089 |
-| SciPy sparse | — | 43.704 | — | 0.045 |
-| Numba (parallel) | — | 0.324 | — | 1.091 |
+| Parakeet (resident CSR) | 0.463 | 0.618 | 0.455 | 0.277 |
+| CuPy sparse | 1.117 | — | 0.897 | — |
+| PyTorch (sparse CSR) | 0.327 | 0.439 | 0.079 | 0.004 |
+| JAX (jit segment_sum) | 1.052 | 34.787 | 0.120 | 0.098 |
+| SciPy sparse | — | 45.266 | — | 0.045 |
+| Numba (parallel) | — | 0.351 | — | 1.111 |
 
 ??? note "Compilation during the first call"
 
@@ -2499,8 +2499,8 @@ The sparse workload normalizes the rows of a CSR matrix and applies it to 16 den
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (resident CSR) | A100 | 293.283 | 148.437 | 441.720 | 0 | 0 |
-    | Parakeet (resident CSR) | 32-core CPU | 266.212 | 0.000 | 266.212 | 0 | 0 |
+    | Parakeet (resident CSR) | A100 | 295.993 | 149.328 | 445.321 | 0 | 0 |
+    | Parakeet (resident CSR) | 32-core CPU | 272.930 | 0.000 | 272.930 | 0 | 0 |
 
 ### Aligned-base coverage (65,536 records × 131,072 positions)
 
@@ -2508,13 +2508,13 @@ The sparse workload normalizes the rows of a CSR matrix and applies it to 16 den
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (resident columns) | 0.593 | 1.460 | 0.611 | 0.331 |
-| CuPy | 2.217 | — | 1.826 | — |
-| Parakeet (Arrow batch to result) | 6.574 | 4.497 | 0.010 | 0.005 |
-| PyTorch (eager) | 1.133 | 2.083 | 0.116 | 0.005 |
-| JAX (jit) | 0.252 | 2.151 | 0.389 | 0.156 |
-| NumPy | — | 4.422 | — | 0.008 |
-| Numba (parallel) | — | 3.100 | — | 1.365 |
+| Parakeet (resident columns) | 0.558 | 1.768 | 0.614 | 0.336 |
+| CuPy | 2.275 | — | 1.807 | — |
+| Parakeet (Arrow batch to result) | 6.497 | 4.818 | 0.009 | 0.009 |
+| PyTorch (eager) | 1.139 | 2.720 | 0.117 | 0.006 |
+| JAX (jit) | 0.250 | 3.086 | 0.387 | 0.164 |
+| NumPy | — | 4.540 | — | 0.009 |
+| Numba (parallel) | — | 4.173 | — | 1.405 |
 
 ??? note "Compilation during the first call"
 
@@ -2523,16 +2523,16 @@ The sparse workload normalizes the rows of a CSR matrix and applies it to 16 den
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (resident columns) | A100 | 337.363 | 264.481 | 601.843 | 1 | 0 |
+    | Parakeet (resident columns) | A100 | 339.075 | 265.297 | 604.373 | 1 | 0 |
     | Parakeet (Arrow batch to result) | A100 | 0.000 | 0.000 | 0.000 | 0 | 0 |
-    | Parakeet (resident columns) | 32-core CPU | 324.848 | 0.000 | 324.848 | 0 | 0 |
+    | Parakeet (resident columns) | 32-core CPU | 329.504 | 0.000 | 329.504 | 0 | 0 |
     | Parakeet (Arrow batch to result) | 32-core CPU | 0.000 | 0.000 | 0.000 | 0 | 0 |
 
 <!-- end measurements -->
 
 ## 25. Typed posting indexes
 
-Each arm builds a deduplicated index over 262,144 key-value pairs, answers 131,072 queries, and returns the sums to the host. The CUDA measurements include transfers. A separate Python dictionary of sets verifies every answer. [Workload and vectorized comparison](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/local_containers.py)
+Each arm builds a deduplicated index over 262,144 key-value pairs, answers 131,072 queries, and returns the sums to the host. The CUDA measurements include transfers. A separate Python dictionary of sets verifies every answer. [Workload and vectorized comparison](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/local_containers.py)
 
 <!-- measurements local_containers -->
 
@@ -2542,12 +2542,12 @@ Each arm builds a deduplicated index over 262,144 key-value pairs, answers 131,0
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet (typed postings) | 12.219 | 3.551 | 4.680 | 1.002 |
-| CuPy | 1.922 | — | 0.927 | — |
-| PyTorch (unique + bincount) | 2.335 | 4.068 | 0.141 | 0.008 |
-| JAX (jit sort + segment_sum) | 1.592 | 8.066 | 0.142 | 0.086 |
-| NumPy | — | 35.339 | — | 0.039 |
-| Numba (parallel) | — | 0.237 | — | 2.097 |
+| Parakeet (typed postings) | 11.967 | 4.247 | 4.710 | 1.010 |
+| CuPy | 1.926 | — | 0.906 | — |
+| PyTorch (unique + bincount) | 2.330 | 4.106 | 0.140 | 0.009 |
+| JAX (jit sort + segment_sum) | 1.615 | 8.122 | 0.148 | 0.092 |
+| NumPy | — | 35.057 | — | 0.040 |
+| Numba (parallel) | — | 0.245 | — | 2.122 |
 
 ??? note "Compilation during the first call"
 
@@ -2556,14 +2556,14 @@ Each arm builds a deduplicated index over 262,144 key-value pairs, answers 131,0
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet (typed postings) | A100 | 774.193 | 571.691 | 1,345.884 | 0 | 0 |
-    | Parakeet (typed postings) | 32-core CPU | 892.504 | 0.000 | 892.504 | 0 | 0 |
+    | Parakeet (typed postings) | A100 | 770.302 | 566.035 | 1,336.337 | 0 | 0 |
+    | Parakeet (typed postings) | 32-core CPU | 899.057 | 0.000 | 899.057 | 0 | 0 |
 
 <!-- end measurements -->
 
 ## 26. Periodic atomistic and molecular workloads
 
-Both devices construct the directed periodic neighbor list of a perturbed argon lattice. The comparison uses the minimum image for this cubic benchmark cell and cutoff. Focal correctness tests also compare every image against ASE in a skewed cell. Force measurements include the energy and its coordinate gradient on a fixed neighbor list. Fingerprint measurements include separate resident and SMILES-to-similarity timings. [Implementation and reference arms](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/atomistic_inputs.py)
+Both devices construct the directed periodic neighbor list of a perturbed argon lattice. The comparison uses the minimum image for this cubic benchmark cell and cutoff. Focal correctness tests also compare every image against ASE in a skewed cell. Force measurements include the energy and its coordinate gradient on a fixed neighbor list. Fingerprint measurements include separate resident and SMILES-to-similarity timings. [Implementation and reference arms](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/atomistic_inputs.py)
 
 <!-- measurements atomistic_inputs -->
 
@@ -2573,12 +2573,12 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 4.292 | 1.209 | 2.214 | 1.040 |
-| CuPy | 1.060 | — | 1.736 | — |
-| PyTorch (eager) | 0.682 | 17.735 | 0.185 | 0.106 |
-| JAX (jit) | 9.024 | 14.428 | 1.744 | 0.625 |
-| NumPy | — | 62.571 | — | 0.061 |
-| Numba (parallel) | — | 0.359 | — | 1.633 |
+| Parakeet | 2.437 | 1.093 | 2.401 | 1.100 |
+| CuPy | 1.084 | — | 1.719 | — |
+| PyTorch (eager) | 0.668 | 19.417 | 0.186 | 0.019 |
+| JAX (jit) | 7.147 | 13.894 | 1.746 | 0.667 |
+| NumPy | — | 61.125 | — | 0.061 |
+| Numba (parallel) | — | 0.373 | — | 1.672 |
 
 ??? note "Compilation during the first call"
 
@@ -2587,8 +2587,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 1,138.105 | 1,053.809 | 2,191.914 | 0 | 0 |
-    | Parakeet | 32-core CPU | 936.353 | 0.000 | 936.353 | 0 | 0 |
+    | Parakeet | A100 | 1,260.799 | 1,117.578 | 2,378.377 | 0 | 0 |
+    | Parakeet | 32-core CPU | 994.068 | 0.000 | 994.068 | 0 | 0 |
 
 ### Pair energy and coordinate gradient
 
@@ -2596,12 +2596,12 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.369 | 1.050 | 0.940 | 0.687 |
-| CuPy | 0.552 | — | 1.064 | — |
-| PyTorch (autograd) | 1.064 | 1.011 | 0.109 | 0.004 |
-| JAX (jit value_and_grad) | 0.222 | 0.478 | 0.229 | 0.070 |
-| NumPy | — | 2.941 | — | 0.003 |
-| Numba (parallel) | — | 0.047 | — | 1.329 |
+| Parakeet | 0.371 | 1.201 | 0.962 | 0.690 |
+| CuPy | 0.555 | — | 1.050 | — |
+| PyTorch (autograd) | 1.068 | 1.113 | 0.109 | 0.007 |
+| JAX (jit value_and_grad) | 0.163 | 0.486 | 0.253 | 0.072 |
+| NumPy | — | 2.959 | — | 0.003 |
+| Numba (parallel) | — | 0.061 | — | 1.362 |
 
 ??? note "Compilation during the first call"
 
@@ -2610,8 +2610,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 465.812 | 466.569 | 932.380 | 0 | 0 |
-    | Parakeet | 32-core CPU | 682.770 | 0.000 | 682.770 | 0 | 0 |
+    | Parakeet | A100 | 489.560 | 465.576 | 955.136 | 0 | 0 |
+    | Parakeet | 32-core CPU | 686.281 | 0.000 | 686.281 | 0 | 0 |
 
 ### Gaussian-weighted direction sums
 
@@ -2619,13 +2619,13 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.216 | 0.563 | 1.572 | 0.486 |
-| CuPy | 0.330 | — | 0.335 | — |
-| PyTorch (eager) | 0.234 | 0.518 | 0.013 | 0.001 |
-| PyTorch (torch.compile) | 0.074 | 11.996 | 4.003 | 2.273 |
-| JAX (jit) | 0.194 | 0.408 | 0.092 | 0.047 |
-| NumPy | — | 1.902 | — | 0.002 |
-| Numba (parallel) | — | 0.035 | — | 0.627 |
+| Parakeet | 0.217 | 0.722 | 1.541 | 0.490 |
+| CuPy | 0.331 | — | 0.332 | — |
+| PyTorch (eager) | 0.239 | 0.539 | 0.014 | 0.001 |
+| PyTorch (torch.compile) | 0.074 | 11.995 | 3.720 | 2.301 |
+| JAX (jit) | 0.109 | 0.426 | 0.095 | 0.046 |
+| NumPy | — | 1.909 | — | 0.002 |
+| Numba (parallel) | — | 0.040 | — | 0.629 |
 
 ??? note "Compilation during the first call"
 
@@ -2634,8 +2634,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 1,404.588 | 161.331 | 1,565.919 | 2 | 0 |
-    | Parakeet | 32-core CPU | 484.051 | 0.000 | 484.051 | 0 | 0 |
+    | Parakeet | A100 | 1,375.105 | 159.827 | 1,534.932 | 2 | 0 |
+    | Parakeet | 32-core CPU | 487.357 | 0.000 | 487.357 | 0 | 0 |
 
 ### Angular energy and coordinate gradient
 
@@ -2643,12 +2643,12 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.397 | 1.583 | 1.011 | 0.731 |
-| CuPy | 0.972 | — | 0.002 | — |
-| PyTorch (autograd) | 1.318 | 1.660 | 0.002 | 0.120 |
-| JAX (jit value_and_grad) | 0.185 | 0.980 | 0.153 | 0.079 |
-| NumPy | — | 5.506 | — | 0.006 |
-| Numba (parallel) | — | 0.068 | — | 1.115 |
+| Parakeet | 0.398 | 1.605 | 1.007 | 0.742 |
+| CuPy | 0.957 | — | 0.002 | — |
+| PyTorch (autograd) | 1.310 | 1.858 | 0.002 | 0.120 |
+| JAX (jit value_and_grad) | 0.172 | 0.999 | 0.173 | 0.081 |
+| NumPy | — | 5.436 | — | 0.006 |
+| Numba (parallel) | — | 0.083 | — | 1.121 |
 
 ??? note "Compilation during the first call"
 
@@ -2657,8 +2657,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 623.061 | 380.175 | 1,003.236 | 5 | 0 |
-    | Parakeet | 32-core CPU | 727.353 | 0.000 | 727.353 | 0 | 0 |
+    | Parakeet | A100 | 621.548 | 377.377 | 998.925 | 5 | 0 |
+    | Parakeet | 32-core CPU | 738.835 | 0.000 | 738.835 | 0 | 0 |
 
 ### Graph message passing (16 features)
 
@@ -2666,13 +2666,13 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.213 | 0.343 | 1.150 | 0.226 |
-| CuPy | 0.130 | — | 0.354 | — |
-| PyTorch (eager) | 0.103 | 0.215 | 0.002 | 0.001 |
-| PyTorch (torch.compile) | 0.106 | 0.068 | 0.712 | 0.702 |
-| JAX (jit) | 0.129 | 0.131 | 0.390 | 0.034 |
-| NumPy | — | 1.573 | — | 0.002 |
-| Numba (parallel) | — | 23.985 | — | 2.548 |
+| Parakeet | 0.218 | 0.362 | 1.143 | 0.226 |
+| CuPy | 0.137 | — | 0.349 | — |
+| PyTorch (eager) | 0.107 | 0.289 | 0.002 | 0.001 |
+| PyTorch (torch.compile) | 0.106 | 0.077 | 0.711 | 0.704 |
+| JAX (jit) | 0.105 | 0.132 | 0.409 | 0.035 |
+| NumPy | — | 1.576 | — | 0.002 |
+| Numba (parallel) | — | 23.996 | — | 2.569 |
 
 ??? note "Compilation during the first call"
 
@@ -2681,8 +2681,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 334.338 | 726.832 | 1,061.170 | 0 | 0 |
-    | Parakeet | 32-core CPU | 222.967 | 0.000 | 222.967 | 0 | 0 |
+    | Parakeet | A100 | 332.592 | 722.837 | 1,055.429 | 0 | 0 |
+    | Parakeet | 32-core CPU | 223.819 | 0.000 | 223.819 | 0 | 0 |
 
 ### Resident fingerprint query (1,024 molecules)
 
@@ -2690,12 +2690,12 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.355 | 0.026 | 0.252 | 0.135 |
-| RDKit bulk (CPU) | 0.140 | 0.093 | 0.000 | 0.000 |
-| PyTorch (LUT popcount) | 0.309 | 0.291 | 0.033 | 0.001 |
-| PyTorch (torch.compile) | 0.059 | 0.071 | 0.811 | 0.938 |
-| JAX (jit popcount) | 0.122 | 0.031 | 0.073 | 0.049 |
-| Numba (parallel) | — | 0.011 | — | 0.518 |
+| Parakeet | 0.103 | 0.028 | 0.249 | 0.138 |
+| RDKit bulk (CPU) | 0.141 | 0.092 | 0.000 | 0.000 |
+| PyTorch (LUT popcount) | 0.307 | 0.517 | 0.032 | 0.001 |
+| PyTorch (torch.compile) | 0.057 | 0.077 | 0.803 | 0.941 |
+| JAX (jit popcount) | 0.100 | 0.031 | 0.072 | 0.051 |
+| Numba (parallel) | — | 0.014 | — | 0.518 |
 
 ??? note "Compilation during the first call"
 
@@ -2704,8 +2704,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 170.334 | 78.741 | 249.076 | 0 | 0 |
-    | Parakeet | 32-core CPU | 134.051 | 0.000 | 134.051 | 0 | 0 |
+    | Parakeet | A100 | 167.883 | 78.272 | 246.155 | 0 | 0 |
+    | Parakeet | 32-core CPU | 136.418 | 0.000 | 136.418 | 0 | 0 |
 
 ### SMILES to fingerprint similarities
 
@@ -2713,8 +2713,8 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 47.561 | 29.994 | 0.049 | 0.033 |
-| RDKit parse and bulk (CPU) | 30.264 | 19.315 | 0.031 | 0.022 |
+| Parakeet | 47.218 | 29.792 | 0.096 | 0.031 |
+| RDKit parse and bulk (CPU) | 30.103 | 19.083 | 0.030 | 0.019 |
 
 ??? note "Compilation during the first call"
 
@@ -2730,7 +2730,7 @@ Both devices construct the directed periodic neighbor list of a perturbed argon 
 
 ## 27. Irregular histories, token counts and grouped products
 
-Each implementation sums events with a matching code in the last 50 ticks of each history and counts non-padding tokens in each row of a separate packed batch. The timed inputs are resident and include empty rows. A row-by-row host calculation checks each reduction. The grouped product uses 64 variable-height matrices (`256 × 128` weights), including empty groups and one 512-row group. Every output is checked against a per-group float64 reference. Native JAX ragged_dot and Parakeet receive resident packed rows and per-group weights. [Workloads and references](https://github.com/iskandr/parakeet/blob/v1.55.10/benchmarks/ragged_inputs.py)
+Each implementation sums events with a matching code in the last 50 ticks of each history and counts non-padding tokens in each row of a separate packed batch. The timed inputs are resident and include empty rows. A row-by-row host calculation checks each reduction. The grouped product uses 64 variable-height matrices (`256 × 128` weights), including empty groups and one 512-row group. Every output is checked against a per-group float64 reference. Native JAX ragged_dot and Parakeet receive resident packed rows and per-group weights. [Workloads and references](https://github.com/iskandr/parakeet/blob/v1.55.11/benchmarks/ragged_inputs.py)
 
 <!-- measurements ragged_inputs -->
 
@@ -2740,10 +2740,10 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.237 | 1.940 | 0.592 | 0.405 |
-| JAX ragged_dot | 1.109 | 31.908 | 7.125 | 0.082 |
-| PyTorch (grouped matmul) | 1.893 | 2.189 | 0.032 | 0.011 |
-| Numba (parallel) | — | 2.814 | — | 0.770 |
+| Parakeet | 0.249 | 1.990 | 0.594 | 0.420 |
+| JAX ragged_dot | 1.073 | 35.063 | 7.025 | 0.089 |
+| PyTorch (grouped matmul) | 1.858 | 2.628 | 0.032 | 0.016 |
+| Numba (parallel) | — | 2.838 | — | 0.808 |
 
 ??? note "Compilation during the first call"
 
@@ -2752,8 +2752,8 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 429.452 | 150.007 | 579.458 | 0 | 0 |
-    | Parakeet | 32-core CPU | 286.257 | 0.000 | 286.257 | 0 | 0 |
+    | Parakeet | A100 | 429.223 | 151.519 | 580.742 | 0 | 0 |
+    | Parakeet | 32-core CPU | 293.071 | 0.000 | 293.071 | 0 | 0 |
 
 ### Windowed event sums (65,536 histories)
 
@@ -2761,13 +2761,13 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.203 | 0.269 | 0.262 | 0.155 |
-| CuPy | 0.582 | — | 0.643 | — |
-| PyTorch (eager) | 0.452 | 8.662 | 0.110 | 0.009 |
-| PyTorch (torch.compile) | 0.330 | 5.693 | 3.440 | 2.415 |
-| JAX (jit) | 0.340 | 4.734 | 0.128 | 0.059 |
-| NumPy | — | 13.842 | — | 0.016 |
-| Numba (parallel) | — | 0.125 | — | 0.590 |
+| Parakeet | 0.203 | 0.291 | 0.254 | 0.159 |
+| CuPy | 0.578 | — | 0.634 | — |
+| PyTorch (eager) | 0.456 | 9.396 | 0.110 | 0.011 |
+| PyTorch (torch.compile) | 0.331 | 5.784 | 3.382 | 2.526 |
+| JAX (jit) | 0.286 | 5.101 | 0.132 | 0.062 |
+| NumPy | — | 18.711 | — | 0.023 |
+| Numba (parallel) | — | 0.131 | — | 0.610 |
 
 ??? note "Compilation during the first call"
 
@@ -2776,8 +2776,8 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 184.476 | 72.508 | 256.983 | 0 | 0 |
-    | Parakeet | 32-core CPU | 152.548 | 0.000 | 152.548 | 0 | 0 |
+    | Parakeet | A100 | 182.409 | 67.025 | 249.435 | 0 | 0 |
+    | Parakeet | 32-core CPU | 155.596 | 0.000 | 155.596 | 0 | 0 |
 
 ### Non-padding token counts (65,536 rows)
 
@@ -2785,13 +2785,13 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
 | Implementation | A100 median (ms) | 32-core CPU median (ms) | A100 first call (s) | 32-core CPU first call (s) |
 |---|---:|---:|---:|---:|
-| Parakeet | 0.190 | 0.148 | 0.226 | 0.121 |
-| CuPy | 0.390 | — | 0.213 | — |
-| PyTorch (eager) | 0.283 | 5.236 | 0.014 | 0.005 |
-| PyTorch (torch.compile) | 0.316 | 5.319 | 0.295 | 0.666 |
-| JAX (jit) | 0.301 | 3.674 | 0.046 | 0.043 |
-| NumPy | — | 6.134 | — | 0.007 |
-| Numba (parallel) | — | 0.153 | — | 0.337 |
+| Parakeet | 0.193 | 0.182 | 0.225 | 0.123 |
+| CuPy | 0.391 | — | 0.212 | — |
+| PyTorch (eager) | 0.285 | 5.419 | 0.014 | 0.006 |
+| PyTorch (torch.compile) | 0.319 | 5.431 | 0.290 | 0.696 |
+| JAX (jit) | 0.246 | 3.855 | 0.045 | 0.045 |
+| NumPy | — | 6.619 | — | 0.008 |
+| Numba (parallel) | — | 0.159 | — | 0.342 |
 
 ??? note "Compilation during the first call"
 
@@ -2800,7 +2800,7 @@ Each implementation sums events with a matching code in the last 50 ticks of eac
 
     | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |
     |---|---|---:|---:|---:|---:|---:|
-    | Parakeet | A100 | 152.311 | 69.910 | 222.221 | 0 | 0 |
-    | Parakeet | 32-core CPU | 119.405 | 0.000 | 119.405 | 0 | 0 |
+    | Parakeet | A100 | 151.894 | 69.480 | 221.374 | 0 | 0 |
+    | Parakeet | 32-core CPU | 121.143 | 0.000 | 121.143 | 0 | 0 |
 
 <!-- end measurements -->

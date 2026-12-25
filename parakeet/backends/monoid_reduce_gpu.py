@@ -1387,6 +1387,7 @@ def generate_row_scatter_cuda_kernel(
   *,
   disjoint_ro: bool = False,
   written_set: set[int] | None = None,
+  sm_count: int = 0,
 ) -> KernelPlan | None:
   """Generate an SMEM-privatized column-tiled CUDA kernel for row-indexed 2D atomic scatters.
 
@@ -1623,7 +1624,7 @@ def generate_row_scatter_cuda_kernel(
   ct = em.ctype(elt)
   ident_c = em.expr(ident_expr)
   max_smem_v = 256
-  row_stripes = 16
+  row_stripes = 64 if sm_count >= 64 else 16
   rows_per_cta = 8
   threads = 32 * rows_per_cta  # 256
 
