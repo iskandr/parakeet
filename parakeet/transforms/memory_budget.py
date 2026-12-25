@@ -1680,6 +1680,8 @@ def _uses_axis_extent_or_coord_as_value(
         for u in s.updates:
           if _expr_uses_tainted_value(u.value, inner_tainted):
             return True
+          if u.target is not None and _expr_uses_tainted_value(u.target, inner_tainted):
+            return True
       elif isinstance(s, ir.IndexFilter):
         inner_tainted = set(cur_tainted)
         if _expr_uses_tainted_value(s.n, cur_tainted):
@@ -4226,7 +4228,12 @@ def _analyze_streamable_scatter(
                   return None
               elif x.buf.uid in param_info:
                 read_non_copy_params.add(param_info[x.buf.uid][0])
-      for e in (s.target, s.where, *(u.value for u in s.updates)):
+      for e in (
+        s.target,
+        s.where,
+        *(u.value for u in s.updates),
+        *(u.target for u in s.updates if u.target is not None),
+      ):
         if e is None:
           continue
         for x in ir.walk_expr(e):
