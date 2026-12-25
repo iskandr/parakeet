@@ -3592,6 +3592,196 @@ def _cuda_wmma_variant_meta(
   return bm, bn, bk, threads, dynamic_smem_bytes
 
 
+def _can_defer_cuda_wmma_source(plan: ir.SharedTilePlan, row_idx: int, col_idx: int) -> bool:
+  """Return True when the primary CUDA WMMA kernel has no checks or unsupported-raising
+  statements inside its stages/epilogue, so its C++ source can be emitted lazily on demand."""
+  if plan.pre_checks:
+    return False
+  st_row = plan.stages[row_idx]
+  st_col = plan.stages[col_idx]
+  for blk in (plan.before, plan.after, st_row.body, st_col.body):
+    for st in ir.walk_stmts(blk):
+      if isinstance(st, (ir.Check, ir.Alloc, ir.ParLoop, ir.Incref, ir.Release)):
+        return False
+      if isinstance(st, ir.Store) and st.atomic is not None:
+        return False
+      for ex in ir.stmt_exprs(st):
+        for x in ir.walk_expr(ex):
+          if isinstance(x, ir.RtCall):
+            return False
+  return True
+
+
+def _build_lazy_cuda_wmma_plan(
+  loop: ir.ParLoop,
+  plan: ir.SharedTilePlan,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  row_idx: int,
+  col_idx: int,
+  fold: ir.Fold,
+  init_val: float,
+  *,
+  max_buffers: int | None,
+  primary_cfg: tuple[int, int, int, int, int, int, int, int],
+  max_shared_mem_bytes: int,
+  mma_dtype: str,
+  allow_blas: bool,
+  profile: TargetProfile | None,
+) -> KernelPlan:
+  """Construct the primary CUDA WMMA :class:`KernelPlan` metadata directly from IR,
+  deferring ~25-30 KiB of CUDA C++ template string generation until (and unless)
+  the primary variant is actually selected for compilation."""
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  if max_buffers is not None and len(bufs) > max_buffers:
+    raise Unsupported(f"it uses {len(bufs)} arrays (cuda kernels are limited to {max_buffers})")
+  for t in _plan_types(plan):
+    em.ctype(t)
+  for v in free:
+    em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
+
+  bm, bn, bk, threads, dynamic_smem_bytes = _cuda_wmma_variant_meta(
+    plan, row_idx, col_idx, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_shared_mem_bytes
+  )
+  st_row = plan.stages[row_idx]
+  st_col = plan.stages[col_idx]
+  a_col_major = _stage_prefers_dim0_fast(st_row)
+  b_col_major = not _stage_prefers_dim0_fast(st_col)
+  expected_elt = Float16 if mma_dtype == "float16" else (BFloat16 if mma_dtype == "bfloat16" else Float32)
+  a_unit = _extract_unit_stride_load(
+    st_row, st_row.index[0] if a_col_major else st_row.index[1], expected_elt=expected_elt
+  )
+  b_unit = _extract_unit_stride_load(
+    st_col, st_col.index[1] if b_col_major else st_col.index[0], expected_elt=expected_elt
+  )
+
+  pure_ep = _match_pure_store_epilogue(plan, fold) if init_val == 0.0 else None
+  piecewise_ep = _match_piecewise_pure_store_epilogue(plan, fold) if (init_val == 0.0 and pure_ep is None) else None
+  split_k_out_buf = -1
+  split_k_out_mask = 0
+  if pure_ep is not None:
+    out_uid = pure_ep[1].buf.uid
+    for b_i, bv in enumerate(bufs):
+      if bv.uid == out_uid:
+        split_k_out_buf = b_i
+        break
+  elif piecewise_ep is not None:
+    split_k_out_mask = _split_k_output_mask(bufs, piecewise_ep[2])
+    if split_k_out_mask:
+      split_k_out_buf = -2
+  split_k_enabled = split_k_out_buf >= 0 or split_k_out_buf == -2
+
+  written = {s.buf.uid for s in ir.walk_stmts(plan.after) if isinstance(s, ir.Store)}
+  shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in plan.shape]
+  tiled_info: dict = {
+    "bm": bm,
+    "bn": bn,
+    "bk": bk,
+    "tm": 4,
+    "tn": 4,
+    "threads": threads,
+    "dynamic_smem_bytes": dynamic_smem_bytes,
+    "matrix_unit": "wmma",
+    "mma_dtype": mma_dtype,
+    "shape": shape_meta,
+  }
+  if split_k_enabled:
+    kd = plan.reduce.shape[0]
+    sk_dict: dict = {
+      "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
+      "out_buf_idx": split_k_out_buf,
+    }
+    if split_k_out_mask:
+      sk_dict["out_buf_mask"] = split_k_out_mask
+    tiled_info["split_k"] = sk_dict
+  if allow_blas and mma_dtype == "float32" and pure_ep is not None and len(plan.index) <= 8 and a_unit and b_unit:
+    from .dense_layout import matrix_layout
+    from .vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
+
+    preparations, output = pure_ep
+    layouts = [
+      matrix_layout(indices, address, assigns, scalars)
+      for indices, address, assigns in (
+        ((*plan.index[:-2], *st_row.index), a_unit[2], a_unit[1]),
+        ((*plan.index[:-2], *st_col.index[::-1]), b_unit[2], b_unit[1]),
+        (plan.index, output.index, preparations),
+      )
+    ]
+    if all(layouts):
+      m_const = int(plan.shape[-2].value) if isinstance(plan.shape[-2], ir.Const) else None
+      n_const = int(plan.shape[-1].value) if isinstance(plan.shape[-1], ir.Const) else None
+      k_dim = plan.reduce.shape[0]
+      k_const = int(k_dim.value) if isinstance(k_dim, ir.Const) else None
+      batch_dims = plan.shape[:-2]
+      if not batch_dims:
+        batch_const: int | None = 1
+      elif all(isinstance(d, ir.Const) for d in batch_dims):
+        batch_const = 1
+        for d in batch_dims:
+          assert isinstance(d, ir.Const)
+          batch_const *= int(d.value)
+      else:
+        batch_const = None
+      decision = VendorLibRegistry.default().decide(
+        "cuda",
+        VendorCandidate(
+          kind=VendorOpKind.BATCHED_GEMM if batch_dims else VendorOpKind.GEMM,
+          dtype="float32",
+          m=m_const,
+          n=n_const,
+          k=k_const,
+          batch=batch_const,
+        ),
+        profile=profile,
+        enabled=allow_blas,
+      )
+      if decision.use_vendor:
+        tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
+        tiled_info["gemm_epilogue"] = "none"
+        tiled_info["vendor_decision"] = decision
+
+  em_cls = type(em)
+  approx_flag = bool(getattr(em, "approx_math", False))
+  cached_src: list[str] = []
+
+  def _make_primary_source() -> str:
+    if not cached_src:
+      p_em = em_cls(approx_math=approx_flag) if approx_flag else em_cls()
+      p_kp = _generate_matrix_unit_kernel(
+        loop,
+        plan,
+        free,
+        "cuda",
+        p_em,
+        prelude,
+        row_idx,
+        col_idx,
+        fold,
+        init_val,
+        max_buffers=max_buffers,
+        wmma_cfg=primary_cfg,
+        max_shared_mem_bytes=max_shared_mem_bytes,
+        mma_dtype=mma_dtype,
+        allow_blas=allow_blas,
+        profile=profile,
+      )
+      cached_src.append(p_kp.source)
+    return cached_src[0]
+
+  return KernelPlan(
+    loop=loop,
+    source=None,
+    source_fn=_make_primary_source,
+    scalars=scalars,
+    bufs=bufs,
+    errors=[],
+    written={v.uid for v in bufs if v.uid in written},
+    extra={"tiled": tiled_info},
+  )
+
+
 def generate_tiled_gpu_kernel(
   loop: ir.ParLoop,
   free: list[ir.Var],
@@ -3641,26 +3831,54 @@ def generate_tiled_gpu_kernel(
             int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
           )
           primary_cfg = _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
-          kp = _generate_matrix_unit_kernel(
-            loop,
-            plan,
-            free,
-            target,
-            em,
-            prelude,
-            row_idx,
-            col_idx,
-            fold,
-            init_val,
-            max_buffers=max_buffers,
-            wmma_cfg=primary_cfg,
-            max_shared_mem_bytes=max_smem,
-            mma_dtype=mma_dtype,
-            allow_blas=allow_blas,
-            profile=profile,
-          )
-          variants: list[dict] = [
-            {
+          if _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
+            kp = _build_lazy_cuda_wmma_plan(
+              loop,
+              plan,
+              free,
+              em,
+              prelude,
+              row_idx,
+              col_idx,
+              fold,
+              init_val,
+              max_buffers=max_buffers,
+              primary_cfg=primary_cfg,
+              max_shared_mem_bytes=max_smem,
+              mma_dtype=mma_dtype,
+              allow_blas=allow_blas,
+              profile=profile,
+            )
+            primary_var: dict = {
+              "bm": int(kp.extra["tiled"]["bm"]),
+              "bn": int(kp.extra["tiled"]["bn"]),
+              "bk": int(kp.extra["tiled"]["bk"]),
+              "threads": int(kp.extra["tiled"]["threads"]),
+              "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+              "source": None,
+              "source_fn": kp._source_fn,
+              "compiled": None,
+            }
+          else:
+            kp = _generate_matrix_unit_kernel(
+              loop,
+              plan,
+              free,
+              target,
+              em,
+              prelude,
+              row_idx,
+              col_idx,
+              fold,
+              init_val,
+              max_buffers=max_buffers,
+              wmma_cfg=primary_cfg,
+              max_shared_mem_bytes=max_smem,
+              mma_dtype=mma_dtype,
+              allow_blas=allow_blas,
+              profile=profile,
+            )
+            primary_var = {
               "bm": int(kp.extra["tiled"]["bm"]),
               "bn": int(kp.extra["tiled"]["bn"]),
               "bk": int(kp.extra["tiled"]["bk"]),
@@ -3669,7 +3887,7 @@ def generate_tiled_gpu_kernel(
               "source": kp.source,
               "compiled": None,
             }
-          ]
+          variants: list[dict] = [primary_var]
           for vcfg in _select_cuda_wmma_variants(plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem)[
             1:
           ]:

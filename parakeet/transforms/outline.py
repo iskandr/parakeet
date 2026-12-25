@@ -127,20 +127,31 @@ def _slice_safe(stmts: list[ir.Stmt]) -> bool:
   return True
 
 
-def _compute_last_use(fn: ir.Function) -> dict[int, int]:
-  """Single O(N) pass mapping each variable uid to the largest top-level statement index that reads it.
+def _compute_last_uses(fn: ir.Function) -> tuple[dict[int, int], dict[int, int]]:
+  """Single O(N) pass returning ``(last_use, last_non_incref_use)``.
 
-  Variables referenced in ``fn.results`` receive index ``len(fn.body)``.
+  ``last_use`` maps each variable uid to the largest top-level statement index that
+  reads it (with ``fn.results`` receiving ``len(fn.body)``). ``last_non_incref_use``
+  records the largest top-level index of a non-``Incref`` statement reading it so
+  downstream non-``Incref`` liveness queries run in O(1).
   """
   last_use: dict[int, int] = {}
+  last_non_incref: dict[int, int] = {}
   for idx, top_stmt in enumerate(fn.body):
+    is_incref = isinstance(top_stmt, ir.Incref)
     for s in ir.walk_stmts([top_stmt]):
       if isinstance(s, ir.Release):
-        last_use[s.var.uid] = idx
+        u = s.var.uid
+        last_use[u] = idx
+        if not is_incref:
+          last_non_incref[u] = idx
       for e in ir.stmt_exprs(s):
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
-            last_use[x.uid] = idx
+            u = x.uid
+            last_use[u] = idx
+            if not is_incref:
+              last_non_incref[u] = idx
   n = len(fn.body)
   for r in fn.results:
     if isinstance(r, ir.Expr):
@@ -152,7 +163,15 @@ def _compute_last_use(fn: ir.Function) -> dict[int, int]:
         for x in ir.walk_expr(e):
           if isinstance(x, ir.Var):
             last_use[x.uid] = n
-  return last_use
+  return last_use, last_non_incref
+
+
+def _compute_last_use(fn: ir.Function) -> dict[int, int]:
+  """Single O(N) pass mapping each variable uid to the largest top-level statement index that reads it.
+
+  Variables referenced in ``fn.results`` receive index ``len(fn.body)``.
+  """
+  return _compute_last_uses(fn)[0]
 
 
 def _compute_first_def(fn: ir.Function) -> dict[int, int]:
@@ -1085,24 +1104,83 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
     if isinstance(st, ir.CallSub):
       call_sites[st.sub_idx].append(idx)
 
-  # Process subfunctions in topological/execution order (earliest call site first)
+  # Process subfunctions in topological/execution order (earliest call site first),
+  # advancing a single incremental IndexFacts over fn.body in O(N) instead of rebuilding
+  # IndexFacts from scratch for each subfunction in O(K * N).
   order = sorted(call_sites, key=lambda si: call_sites[si][0])
+  seed_fn = ir.Function(
+    name=fn.name,
+    params=fn.params,
+    body=[],
+    results=[],
+    scope=fn.scope,
+    dim_facts=fn.dim_facts,
+    dim_guards=fn.dim_guards,
+    subfunctions=fn.subfunctions,
+  )
+  inc_facts = IndexFacts.from_function(seed_fn)
+  inc_counts: dict[int, int] = {}
+  inc_cursor = 0
+
+  def _advance_facts_to(limit: int) -> None:
+    nonlocal inc_cursor
+    if limit <= inc_cursor:
+      return
+    chunk = fn.body[inc_cursor:limit]
+    defs_changed = False
+    defs_mut = inc_facts._mut_defs()
+    vmap = inc_facts.vars_by_uid
+    for top_s in chunk:
+      for s in ir.walk_stmts([top_s]):
+        for v in ir.stmt_defs(s):
+          vmap[v.uid] = v
+        if isinstance(s, ir.Assign) and not isinstance(s.var.type, BufType) and s.var.type.kind in "iu":
+          uid = s.var.uid
+          c_new = inc_counts.get(uid, 0) + 1
+          inc_counts[uid] = c_new
+          if c_new == 1 and is_pure_expr(s.value):
+            defs_mut[uid] = s.value
+            defs_changed = True
+          elif c_new > 1 and uid in defs_mut:
+            del defs_mut[uid]
+            defs_changed = True
+        elif isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(fn.subfunctions):
+          sub = fn.subfunctions[s.sub_idx]
+          summary = getattr(sub, "_outline_summary", None)
+          if summary is not None and summary.out_exprs:
+            amap = {p.uid: a for p, a in zip(sub.params, s.args) if isinstance(p, ir.Var)}
+            for out_v, oe in zip(s.outs, summary.out_exprs):
+              if oe is not None and not isinstance(out_v.type, BufType) and out_v.type.kind in "iu":
+                uid = out_v.uid
+                c_new = inc_counts.get(uid, 0) + 1
+                inc_counts[uid] = c_new
+                val = clone.subst_expr(oe, amap)
+                if c_new == 1 and is_pure_expr(val):
+                  defs_mut[uid] = val
+                  defs_changed = True
+                elif c_new > 1 and uid in defs_mut:
+                  del defs_mut[uid]
+                  defs_changed = True
+    if defs_changed:
+      inc_facts._clear_poly()
+    for s in chunk:
+      inc_facts.record_stmt(s)
+      if isinstance(s, ir.CallSub) and 0 <= s.sub_idx < len(fn.subfunctions):
+        sub = fn.subfunctions[s.sub_idx]
+        summary = getattr(sub, "_outline_summary", None)
+        if summary is not None and summary.check_conds:
+          amap = {p.uid: a for p, a in zip(sub.params, s.args) if isinstance(p, ir.Var)}
+          for cond in summary.check_conds:
+            inc_facts.record_stmt(ir.Check(clone.subst_expr(cond, amap), ir.ErrorInfo("ValueError", ""), ()))
+    inc_cursor = limit
+
   for sub_idx in order:
     sub_fn = fn.subfunctions[sub_idx]
     sites = call_sites[sub_idx]
     earliest = sites[0]
     calls = [fn.body[i] for i in sites]
-    pre_fn = ir.Function(
-      name=fn.name,
-      params=fn.params,
-      body=fn.body[:earliest],
-      results=[],
-      scope=fn.scope,
-      dim_facts=fn.dim_facts,
-      dim_guards=fn.dim_guards,
-      subfunctions=fn.subfunctions,
-    )
-    fn_facts_pre = IndexFacts.from_function(pre_fn)
+    _advance_facts_to(earliest)
+    fn_facts_pre = inc_facts
 
     n_params = len(sub_fn.params)
     canon_map: dict[int, int] = {}
@@ -1455,10 +1533,12 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
     require_leaf_outputs: bool,
   ) -> bool:
     pass_changed = False
+    # Untouched statements keep their identity across rounds while outlined slices
+    # are replaced by fresh CallSub objects, so read/write caches stay valid across rounds.
+    write_cache: dict[int, tuple[frozenset[int], bool]] = {}
+    read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] = {}
     for _ in range(rounds):
-      last_use = _compute_last_use(fn)
-      write_cache: dict[int, tuple[frozenset[int], bool]] = {}
-      read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] = {}
+      last_use, last_non_incref = _compute_last_uses(fn)
       cand_groups = _find_candidate_span_groups(
         fn.body,
         min_len=min_len,
@@ -1487,7 +1567,7 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
             continue
           escaping, local_owned, defined_uids, _ = io
           if require_leaf_outputs and any(
-            isinstance(v.type, BufType) and _buf_has_non_incref_downstream_use(fn, v.uid, end) for v in escaping
+            isinstance(v.type, BufType) and last_non_incref.get(v.uid, -1) >= end for v in escaping
           ):
             continue
           canon = _canonical_slice(fn.body[start:end], defined_uids, escaping, local_owned)
@@ -1537,7 +1617,7 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
       # like `dim = B * T` or `head_dim = C // H`) to sub_fn params for optimal tiling/scheduling
       from .analysis import BufferInfo, IndexFacts
 
-      fn_facts = IndexFacts.from_function(fn) if fn.dim_facts else None
+      fn_facts: IndexFacts | None = None
       sub_dim_samples: dict[int, int] = {}
       sub_dim_facts: dict[int, tuple] = {}
       for p_idx, p in enumerate(sub_params):
@@ -1564,7 +1644,9 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
                 all_guards.add(e)
             if len(infos) == 1 and all_guards:
               sub_dim_facts[p.uid] = (next(iter(infos)), tuple(sorted(all_guards, key=lambda g: (g[0], g[1]))))
-        elif fn_facts is not None and not isinstance(p.type, BufType) and p.type.kind in "iu":
+        elif fn.dim_facts and not isinstance(p.type, BufType) and p.type.kind in "iu":
+          if fn_facts is None:
+            fn_facts = IndexFacts.from_function(fn)
           derived_infos: set = set()
           derived_guards: set[tuple] = set()
           all_known = True
@@ -1583,26 +1665,29 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
 
       # Propagate proven buffer disjointness for BufType subfunction params when every
       # CallSub site passes a buffer provably non-aliasing every other BufType arg at that site.
-      fn_binfo = BufferInfo.analyze(fn)
       sub_disjoint_var_params: set[int] = set()
       buf_param_indices = [
         idx for idx, p in enumerate(sub_params) if isinstance(p, ir.Var) and isinstance(p.type, BufType)
       ]
-      for p_idx in buf_param_indices:
-        all_disjoint = True
-        for occ in best_group:
-          caller_v = occ[2][p_idx]
-          for o_idx in buf_param_indices:
-            if o_idx == p_idx:
-              continue
-            other_v = occ[2][o_idx]
-            if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
-              all_disjoint = False
+      if len(buf_param_indices) == 1:
+        sub_disjoint_var_params.add(sub_params[buf_param_indices[0]].uid)
+      elif len(buf_param_indices) >= 2:
+        fn_binfo = BufferInfo.analyze(fn)
+        for p_idx in buf_param_indices:
+          all_disjoint = True
+          for occ in best_group:
+            caller_v = occ[2][p_idx]
+            for o_idx in buf_param_indices:
+              if o_idx == p_idx:
+                continue
+              other_v = occ[2][o_idx]
+              if caller_v.uid == other_v.uid or fn_binfo.may_alias({caller_v.uid}, {other_v.uid}):
+                all_disjoint = False
+                break
+            if not all_disjoint:
               break
-          if not all_disjoint:
-            break
-        if all_disjoint:
-          sub_disjoint_var_params.add(sub_params[p_idx].uid)
+          if all_disjoint:
+            sub_disjoint_var_params.add(sub_params[p_idx].uid)
 
       sub_fn = ir.Function(
         name=f"{fn.name}_block_{sub_idx}",

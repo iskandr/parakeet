@@ -1150,14 +1150,61 @@ class BufferInfo:
       if isinstance(p, ir.ArrayParam) and not p.writes:
         info.readonly_params.add(p.buf.uid)
 
+    readers = info.readers
+    _var_t = Var
+    _const_t = Const
+    _null_t = ir.Null
+    _prim_t = Prim
+    _load_t = Load
+    _cast_t = ir.Cast
+    _rtcall_t = ir.RtCall
+    stack: list[Expr] = []
+    pop = stack.pop
+    append = stack.append
+    extend = stack.extend
+
     def note_expr(e) -> None:
-      if isinstance(e, Expr):
-        for x in ir.walk_expr(e):
-          if isinstance(x, Var):
-            info.readers[x.uid] = info.readers.get(x.uid, 0) + 1
-      elif isinstance(e, (tuple, list)):
-        for x in e:
-          note_expr(x)
+      t = type(e)
+      if t is _var_t:
+        u = e.uid
+        readers[u] = readers.get(u, 0) + 1
+        return
+      if t is _const_t or t is _null_t:
+        return
+      if t is tuple or t is list:
+        for item in e:
+          note_expr(item)
+        return
+      if t is _prim_t or t is _rtcall_t:
+        extend(e.args)
+      elif t is _load_t:
+        append(e.buf)
+        append(e.index)
+      elif t is _cast_t:
+        append(e.arg)
+      elif isinstance(e, Expr):
+        append(e)
+      else:
+        return
+      while stack:
+        cur = pop()
+        ct = type(cur)
+        if ct is _var_t:
+          u = cur.uid
+          readers[u] = readers.get(u, 0) + 1
+        elif ct is _const_t or ct is _null_t:
+          continue
+        elif ct is _prim_t or ct is _rtcall_t:
+          extend(cur.args)
+        elif ct is _load_t:
+          append(cur.buf)
+          append(cur.index)
+        elif ct is _cast_t:
+          append(cur.arg)
+        else:
+          ch = ir.children(cur)
+          if ch:
+            extend(ch)
 
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.Alloc):

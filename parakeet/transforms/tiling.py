@@ -2403,10 +2403,13 @@ def _store_fold_input(plan, point_map, facts, mutable):
   return False
 
 
-def _share_projected_traversals(fn):
+def _share_projected_traversals(fn, info: BufferInfo | None = None):
   # Only fresh allocations and pure SSA size calculations may separate the
   # two maps. Every written buffer must be local and disjoint from peer reads.
-  info = BufferInfo.analyze(fn)
+  if not any(isinstance(s, IndexMap) and s.column_reduce is not None for s in fn.body):
+    return
+  if info is None:
+    info = BufferInfo.analyze(fn)
   facts = IndexFacts()
   counts = Counter(v.uid for s in ir.walk_stmts(fn.body) for v in ir.stmt_defs(s))
   mutable = {uid for uid, count in counts.items() if count > 1}
@@ -2463,13 +2466,17 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
   info = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   defs = pure_defs(fn.body)
 
+  has_col_reduce = False
+
   def visit(block):
+    nonlocal has_col_reduce
     allocs = {stmt.var.uid: stmt for stmt in block if isinstance(stmt, Alloc)}
     for stmt in block:
       if isinstance(stmt, IndexMap):
         plan = _column_reduce_plan(stmt, target=target)
         stmt.column_reduce = plan
         if plan is not None:
+          has_col_reduce = True
           m = match(stmt, defs, min_rank=1)
           if m is not None:
             stores = _match_atomic_add_after(m, plan.reduce.folds, allocs, info.store_counts)
@@ -2489,7 +2496,8 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
         visit(nested)
 
   visit(fn.body)
-  _share_projected_traversals(fn)
+  if has_col_reduce:
+    _share_projected_traversals(fn, info=info)
   if ctx is not None and tuple(id(s) for s in ir.walk_stmts(fn.body)) != before:
     ctx.notify_block_changed()
 

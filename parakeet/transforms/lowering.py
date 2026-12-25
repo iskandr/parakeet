@@ -7561,6 +7561,30 @@ def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
   ``g_tot = g_left[nbins - 1]`` or ``x - x[-1]``."""
   from .analysis import BufferInfo
 
+  # Fast-skip when no block has both a host scalar Load and a plain (non-coop) ParLoop.
+  has_scalar_load = False
+  has_plain_parloop = False
+  for st in ir.walk_stmts(fn.body):
+    if isinstance(st, Assign) and isinstance(st.value, Load) and not isinstance(st.var.type, BufType):
+      has_scalar_load = True
+    elif (
+      isinstance(st, ParLoop)
+      and st.shared_tile is None
+      and st.monoidal_tile is None
+      and st.warp_reduce is None
+      and st.column_reduce is None
+      and st.block_resident is None
+      and st.chained_scan is None
+      and st.block_reduce is None
+      and st.block_filter is None
+      and st.block_scatter is None
+    ):
+      has_plain_parloop = True
+    if has_scalar_load and has_plain_parloop:
+      break
+  if not (has_scalar_load and has_plain_parloop):
+    return
+
   binfo = BufferInfo.analyze(fn)
   max_bufs = 28 if (target is not None and getattr(target, "name", None) == "metal") else None
   def_count: dict[int, int] = {}
@@ -7894,6 +7918,13 @@ def attach_mask_tile_cls(fn: ir.Function, target=None) -> bool:
       out.append(plan)
     return out
 
+  # Fast-skip when neither fn nor any outlined subfunction has an eligible masked MonoidalTilePlan.
+  has_any_eligible = any(
+    _find_eligible_plans(st) for blk in (fn.body, *(sub.body for sub in fn.subfunctions)) for st in ir.walk_stmts(blk)
+  )
+  if not has_any_eligible:
+    return False
+
   # Pre-scan subfunctions for written param indices and hoistable read-only mask plans.
   sub_written_params: list[set[int] | None] = []
   # Per subfunction: list of (mask_buf_pidx, mask_index_template, mask_index_vars, m_dim_template, n_dim_template)
@@ -7986,7 +8017,6 @@ def _attach_local_mask_tile_cls(
 ) -> bool:
   from .analysis import BufferInfo
 
-  binfo = BufferInfo.analyze(fn)
   changed = False
 
   def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
@@ -8013,6 +8043,12 @@ def _attach_local_mask_tile_cls(
         continue
       out.append(plan)
     return out
+
+  has_hoisted = bool(sub_hoisted_reqs and any(sub_hoisted_reqs))
+  if not has_hoisted and not any(_find_eligible_plans(st) for st in ir.walk_stmts(fn.body)):
+    return False
+
+  binfo = BufferInfo.analyze(fn)
 
   def _stmt_writes_and_defs(stmt: ir.Stmt) -> tuple[set[int] | None, set[int]]:
     writes: set[int] = set()
@@ -8153,7 +8189,13 @@ def _attach_local_mask_tile_cls(
 
 
 def lower(
-  fn: ir.Function, target=None, *, tiling: bool = True, blas: bool | None = None, coalesce_parloops: bool = True
+  fn: ir.Function,
+  target=None,
+  *,
+  tiling: bool = True,
+  blas: bool | None = None,
+  coalesce_parloops: bool = True,
+  ctx=None,
 ) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results, promote_gpu_loop_scalars
@@ -8166,8 +8208,15 @@ def lower(
   blas_ctx: _BlasCtx | None = None
   if _cpu_blas_enabled(fn, target, blas):
     from .analysis import BufferInfo, IndexFacts
+    from .analysis_context import current_analysis_context
 
-    blas_ctx = _BlasCtx(True, BufferInfo.analyze(fn), IndexFacts.from_function(fn), profile=target)
+    if ctx is None:
+      active = current_analysis_context()
+      if active is not None and active.fn is fn:
+        ctx = active
+    binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
+    facts = ctx.index_facts if ctx is not None else IndexFacts.from_function(fn)
+    blas_ctx = _BlasCtx(True, binfo, facts, profile=target)
   fn.body[:] = lower_block(fn.body, pure_defs(fn.body), fn.scope, target, sinks, tiling=tiling, blas_ctx=blas_ctx)
   if target is not None and target.is_gpu:
     if not getattr(fn, "_is_subfunction", False):

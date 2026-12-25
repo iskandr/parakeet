@@ -14,6 +14,36 @@ from .ir import Cast, Const, Expr, Load, Null, Prim, RtCall, Var
 
 def subst_expr(e: Expr, m: dict[int, Expr]) -> Expr:
   """``e`` with variables replaced according to ``m`` (uid -> expression)."""
+  if not m:
+    return e
+  t = type(e)
+  if t is Var:
+    return m.get(e.uid, e)  # type: ignore[union-attr]
+  if t is Const or t is Null:
+    return e
+  if t is Prim:
+    old = e.args  # type: ignore[union-attr]
+    n = len(old)
+    if n == 2:
+      a0 = subst_expr(old[0], m)
+      a1 = subst_expr(old[1], m)
+      return e if (a0 is old[0] and a1 is old[1]) else Prim(e.op, (a0, a1), e.type)  # type: ignore[union-attr]
+    if n == 1:
+      a0 = subst_expr(old[0], m)
+      return e if a0 is old[0] else Prim(e.op, (a0,), e.type)  # type: ignore[union-attr]
+    args = tuple(subst_expr(a, m) for a in old)
+    return e if all(x is y for x, y in zip(args, old)) else Prim(e.op, args, e.type)  # type: ignore[union-attr]
+  if t is Cast:
+    arg = subst_expr(e.arg, m)  # type: ignore[union-attr]
+    return e if arg is e.arg else Cast(arg, e.type)  # type: ignore[union-attr]
+  if t is Load:
+    buf = subst_expr(e.buf, m)  # type: ignore[union-attr]
+    index = subst_expr(e.index, m)  # type: ignore[union-attr]
+    return e if buf is e.buf and index is e.index else Load(buf, index)  # type: ignore[arg-type,union-attr]
+  if t is RtCall:
+    old = e.args  # type: ignore[union-attr]
+    args = tuple(subst_expr(a, m) for a in old)
+    return e if all(x is y for x, y in zip(args, old)) else RtCall(e.name, args, e.type, e.pure)  # type: ignore[union-attr]
   if isinstance(e, Var):
     return m.get(e.uid, e)
   if isinstance(e, (Const, Null)):

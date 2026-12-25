@@ -12,6 +12,7 @@ import ctypes
 import math
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -125,19 +126,58 @@ def make_runtime_error(info: ir.ErrorInfo, args: list[int]) -> BaseException:
   return exc
 
 
+class _LazySource:
+  """Descriptor backing ``KernelPlan.source`` so kernel C++ strings can be emitted lazily."""
+
+  def __get__(self, obj, objtype=None):
+    if obj is None:
+      return ""
+    src = getattr(obj, "_source", None)
+    if src is None:
+      fn = getattr(obj, "_source_fn", None)
+      if fn is not None:
+        obj._source_fn = None
+        src = obj._source = fn()
+    return "" if src is None else src
+
+  def __set__(self, obj, value) -> None:
+    obj._source = value
+    if value is not None:
+      obj._source_fn = None
+
+
 @dataclass(eq=False)
 class KernelPlan:
+  """Backend-independent compiled kernel plan with optional lazy source emission."""
+
   loop: ir.ParLoop
-  source: str
-  scalars: list[ir.Var]
-  bufs: list[ir.Var]
-  errors: list[ir.ErrorInfo]
-  written: set[int]
+  source: str = _LazySource()  # type: ignore[assignment]
+  scalars: list[ir.Var] = field(default_factory=list)
+  bufs: list[ir.Var] = field(default_factory=list)
+  errors: list[ir.ErrorInfo] = field(default_factory=list)
+  written: set[int] = field(default_factory=set)
   compiled: Any = None
   host_struct: Any = None
   arg_struct: Any = None
   failed: bool = False
   extra: dict = field(default_factory=dict)
+  source_fn: Callable[[], str] | None = field(default=None, repr=False)
+
+  def __post_init__(self) -> None:
+    if self.source_fn is not None and self._source is None:
+      self._source_fn = self.source_fn
+    elif not hasattr(self, "_source_fn"):
+      self._source_fn = None
+    self.source_fn = None
+
+  @property
+  def has_source(self) -> bool:
+    return getattr(self, "_source", None) is not None
+
+  def __repr__(self) -> str:
+    src = getattr(self, "_source", None)
+    src_info = f"{len(src)} chars" if src is not None else "lazy"
+    return f"KernelPlan(source={src_info}, scalars={len(self.scalars)}, bufs={len(self.bufs)})"
 
 
 class _PkCall(ctypes.Structure):

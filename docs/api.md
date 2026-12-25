@@ -30,7 +30,7 @@ For conceptual guides and runnable examples, see [Operators](operators.md),
 
 ::: parakeet.measure_compilation
 
-Use this [context manager](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/compilation.py#L53)
+Use this [context manager](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/compilation.py#L53)
 to measure how much compilation a call triggers. For a compiled function
 `f`, the first block can include specialization and device preparation.
 Calling it again with the same input types usually reuses both.
@@ -71,19 +71,19 @@ For a single call or a group of calls, use
 [`par.measure_compilation`](#parakeet.measure_compilation).
 
 Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can [reuse compiled `-O3` runtime support](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/toolchain.py#L241)
-(slab allocator, parallel radix `argsort`, finite checks, and dense/micro GEMM
-dispatchers) while keeping each module's buffers, locks and counters separate.
-Multi-worker CPU specializations also split into a cold orchestration unit plus
-[alpha-canonical per-worker `.o` objects](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/toolchain.py#L342)
-compiled in parallel at full `-O3 -march=native` and reused across shapes and
+work. With GCC or Clang, the CPU backend can [reuse compiled `-O3` runtime support](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/toolchain.py#L263)
+(slab allocator, runtime allocation/release helpers, parallel radix `argsort`, finite checks, and optional dense/micro GEMM
+dispatchers omitted from non-GEMM precompiled headers) while keeping each module's buffers, locks and counters separate.
+Multi-worker CPU specializations also split (when non-trivial or reusing cached workers) into a cold orchestration unit plus
+[alpha-canonical per-worker `.o` objects](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/toolchain.py#L390)
+compiled in parallel at full `-O3 -march=native` (batching large sets of small cache-missed workers) and reused across shapes and
 model depths that share the same compiler, flags and runtime code.
 Each call still reads its own thread settings. To measure a cold build, start a new process with an empty `PARAKEET_CACHE_DIR` before
 importing Parakeet.
 
 If a loop indexes several arrays formed by earlier expressions, the
 compiler can discover them together before it restarts elaboration.
-[This optimization](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/frontend/arrays.py#L297)
+[This optimization](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/frontend/arrays.py#L297)
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.
 
@@ -403,7 +403,7 @@ A nonempty list of ASCII strings is packed into writable bytes and row
 offsets. For example, `["AC", "", "T"]` yields the bytes `b"ACT"` and
 offsets `[0, 2, 2, 3]`. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/frontend/signature.py#L565).
+the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/frontend/signature.py#L565).
 
 ::: parakeet.EncodedArray
 
