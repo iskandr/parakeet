@@ -174,11 +174,13 @@ def gated_gather(table, row_ids, weight):
 
 ## Fail-loud guarantees
 
-Parakeet never silently drops gradients. In-place overwrites of tensors still
-required by an earlier backward rule, unsupported ops (`np.cumprod`,
-`np.convolve`, arbitrary indexed overwrites `out[idx] = v`), or `break`/`continue`
-over differentiated state raise a source-located `UnsupportedError` at compile
-time.
+Parakeet never silently drops gradients. Pure-integer `for ... range` loops
+with `break` or `continue` (no differentiated floating-point loop carries)
+differentiate cleanly through `par.grad`, `par.value_and_grad`, and `par.jvp`.
+In-place overwrites of tensors still required by an earlier backward rule,
+unsupported ops (`np.cumprod`, `np.convolve`, arbitrary indexed overwrites
+`out[idx] = v`), or `break`/`continue` over differentiated state raise a
+source-located `UnsupportedError` at compile time.
 
 ---
 
