@@ -8,7 +8,7 @@ from .. import prims
 from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..ndtypes import Bool, Float32, Float64, Int64, ScalarType, UInt64, WeakBool, join, weak_of_kind
 from ..syntax import ops
-from ..syntax.ir import Assign, Const, Expr, If, IndexScatter, ScatterUpdate, Scope, Store, Var
+from ..syntax.ir import Assign, Const, Expr, ForRange, If, IndexScatter, ReleaseScope, ScatterUpdate, Scope, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul, isub
 from ..syntax.values import (
   CHEAP_COST,
@@ -3158,6 +3158,113 @@ def percentile(el, a, q, axis=None, out=None, keepdims=False, method="linear"):
   return _quantile_impl(el, a, q, axis, keepdims, method, 100.0, "percentile")
 
 
+def _median_1d_sorted(el, s: ArrayVal, out_elt: ScalarType, ignore_nan: bool) -> Expr:
+  n = s.shape[0]
+  nan_c = Const(float("nan"), out_elt)
+  half_c = Const(0.5, out_elt)
+  if ignore_nan and s.elt.kind == "f":
+    # NaNs sort to the tail of ``s``; count non-NaN elements in ``[0, n)``
+    cnt_v = Var("nm_cnt", I)
+    el.mutables.add(cnt_v.uid)
+    el.emit(Assign(cnt_v, ZERO))
+    ci = Var("ci", I)
+    el.nonneg.add(ci.uid)
+    el.upper[ci.uid] = n
+    c_scope = el.new_scope("loop")
+    c_body: list = []
+    with el.in_block(c_body, c_scope, loop=True):
+      not_nan = ops.lnot(ops.prim("isnan", (el.elem(s, (ci,)),), Bool))
+      c_body.append(Assign(cnt_v, ops.select(not_nan, iadd(cnt_v, ONE), cnt_v)))
+      c_body.append(ReleaseScope(c_scope))
+    el.emit(ForRange(ci, ZERO, n, ONE, c_body, c_scope))
+    cnt = cnt_v
+  else:
+    cnt = n
+
+  out_v = Var("med", out_elt)
+  el.mutables.add(out_v.uid)
+  el.emit(Assign(out_v, nan_c))
+  nz_blk: list = []
+  with el.in_block(nz_blk):
+    lo_i = el.tmp(ops.idiv(isub(cnt, ONE), Const(2, I)), "mlo")
+    hi_i = el.tmp(ops.idiv(cnt, Const(2, I)), "mhi")
+    s_lo = el.tmp(cast(el.elem(s, (lo_i,)), out_elt), "mslo")
+    s_hi = el.tmp(cast(el.elem(s, (hi_i,)), out_elt), "mshi")
+    avg = ops.prim("add", (ops.prim("mul", (s_lo, half_c), out_elt), ops.prim("mul", (s_hi, half_c), out_elt)), out_elt)
+    val = ops.select(cmp("eq", lo_i, hi_i), s_lo, avg)
+    if not ignore_nan and s.elt.kind == "f":
+      has_nan = ops.prim("isnan", (el.elem(s, (isub(n, ONE),)),), Bool)
+      val = ops.select(has_nan, nan_c, val)
+    el.emit(Assign(out_v, val))
+  el.emit(If(cmp("gt", cnt, ZERO), nz_blk, []))
+  return out_v
+
+
+def _median_impl(el, a, axis, out, keepdims, ignore_nan: bool, name: str):
+  _check_no_out(el, out, name)
+  a = _arr(el, a, name)
+  out_elt = a.elt if a.elt.kind == "f" else Float64
+  axes = _axes(el, axis, a.rank)
+  keep = keepdims if isinstance(keepdims, bool) else el.static_bool(keepdims, "keepdims")
+  if a.rank == 0:
+    return _keepdims(el, cast(el.as_scalar(a), out_elt), a, None, keep)
+  if axes is None or len(axes) == a.rank:
+    s = el.as_concrete(sort(el, el.flat_view(a) if a.rank != 1 else a, axis=0))
+    val = _median_1d_sorted(el, s, out_elt, ignore_nan)
+    return _keepdims(el, val, a, None, keep)
+  kept = [k for k in range(a.rank) if k not in axes]
+  perm = kept + axes
+  arr_t = el.transpose(a, perm)
+  if arr_t.buf is None and arr_t.cost > CHEAP_COST:
+    arr_t = el.as_concrete(arr_t)
+  kept_shape = tuple(a.shape[k] for k in kept)
+  red_len = el.tmp(ops.iprod([a.shape[k] for k in axes]), "mred")
+  flat_2d = el.reshape(arr_t, kept_shape + (red_len,))
+  sorted_nd = el.as_concrete(sort(el, flat_2d, axis=-1))
+  from .core import sub_view
+
+  res = build_map(
+    el,
+    kept_shape,
+    lambda idx: _median_1d_sorted(el, sub_view(el, sorted_nd, idx), out_elt, ignore_nan),
+    name,
+  )
+  return _keepdims(el, res, a, axes, keep)
+
+
+@register(np.median, compat_defaults={"overwrite_input": (False,)})
+def median(el, a, axis=None, out=None, overwrite_input=False, keepdims=False):
+  """Compute the median along the specified axis."""
+  _ = overwrite_input
+  return _median_impl(el, a, axis, out, keepdims, False, "median")
+
+
+@register(np.nanmedian, compat_defaults={"overwrite_input": (False,)})
+def nanmedian(el, a, axis=None, out=None, overwrite_input=False, keepdims=False):
+  """Compute the median along the specified axis, while ignoring NaNs."""
+  _ = overwrite_input
+  return _median_impl(el, a, axis, out, keepdims, True, "nanmedian")
+
+
+@register(np.nanprod)
+def nanprod(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  """Return the product of array elements over a given axis treating NaNs as ones."""
+  _check_no_out(el, out, "nanprod")
+  a = _arr(el, a, "nanprod")
+  if a.elt.kind != "f":
+    return prod(el, a, axis=axis, dtype=dtype, keepdims=keepdims, initial=initial)
+  a = _use(el, a)
+  one_v = Const(1.0, a.elt)
+  clean = el.delayed(
+    a.elt,
+    a.shape,
+    lambda idx: (lambda v: ops.select(ops.prim("isnan", (v,), Bool), one_v, v))(el.tmp(el.elem(a, idx), "nv")),
+    roots=el.get_roots(a),
+    cost=a.cost + 2,
+  )
+  return prod(el, clean, axis=axis, dtype=dtype, keepdims=keepdims, initial=initial)
+
+
 # ---------------------------------------------------------------------------
 # NaN-aware reductions: nansum, nanmean, nanmin, nanmax, nanvar, nanstd
 # ---------------------------------------------------------------------------
@@ -3379,11 +3486,156 @@ def vsplit(el, ary, indices_or_sections):
 # ---------------------------------------------------------------------------
 
 
+@register(np.histogram)
+def histogram(el, a, bins=10, range=None, density=None, weights=None):  # noqa: A002
+  """Compute the histogram of a dataset (integer bin count or 1-D edge array, optional weights and density)."""
+  from . import index_lib
+
+  a_arr = _arr(el, a, "histogram")
+  x_flat = _use(el, el.flat_view(a_arr) if a_arr.rank != 1 else a_arr)
+  n_x = x_flat.shape[0]
+
+  dens = False if density is None else (density if isinstance(density, bool) else el.static_bool(density, "density"))
+  w_flat: ArrayVal | None = None
+  if weights is not None:
+    w_arr = _arr(el, weights, "weights")
+    if w_arr.rank != a_arr.rank:
+      raise el.error(StaticValueError, "weights should have the same shape as a.")
+    for da, dw in zip(a_arr.shape, w_arr.shape, strict=True):
+      if not el.dim_equal(da, dw):
+        el.check(cmp("eq", da, dw), "ValueError", "weights should have the same shape as a.")
+    w_flat = _use(el, el.flat_view(w_arr) if w_arr.rank != 1 else w_arr)
+
+  bins_is_arr = isinstance(bins, ArrayVal) and bins.rank >= 1
+  if isinstance(bins, (list, tuple)):
+    bins = array(el, bins)
+    bins_is_arr = isinstance(bins, ArrayVal) and bins.rank >= 1
+
+  count_elt = Float64 if dens else (w_flat.elt if w_flat is not None else Int64)
+
+  if bins_is_arr:
+    assert isinstance(bins, ArrayVal)
+    if bins.rank != 1:
+      raise el.error(StaticValueError, "`bins` must be 1d, when an array")
+    edges = _use(el, bins)
+    n_edges = edges.shape[0]
+    el.check(cmp("ge", n_edges, ONE), "ValueError", "`bins` must contain at least one edge")
+    nbins = el.tmp(isub(n_edges, ONE), "nbins")
+    # Validate monotonic non-decreasing bin edges
+    mi = Var("mi", I)
+    el.nonneg.add(mi.uid)
+    el.upper[mi.uid] = nbins
+    m_scope = el.new_scope("loop")
+    m_body: list = []
+    with el.in_block(m_body, m_scope, loop=True):
+      el.check(
+        el.apply_ufunc(UF["le"], [el.elem(edges, (mi,)), el.elem(edges, (iadd(mi, ONE),))]),
+        "ValueError",
+        "`bins` must increase monotonically, when an array",
+      )
+      m_body.append(ReleaseScope(m_scope))
+    el.emit(ForRange(mi, ZERO, nbins, ONE, m_body, m_scope))
+
+    counts = el.alloc_array(count_elt, (nbins,), zero=True, label="hist")
+    edges_f = _use(el, el.cast_array(edges, Float64)) if edges.elt is not Float64 else edges
+    loop_blk: list = []
+    with el.in_block(loop_blk):
+      e_lo = el.tmp(el.elem(edges_f, (ZERO,)), "elo")
+      e_hi = el.tmp(el.elem(edges_f, (nbins,)), "ehi")
+      hi = Var("hi", I)
+      el.nonneg.add(hi.uid)
+      el.upper[hi.uid] = n_x
+      h_scope = el.new_scope("loop")
+      h_body: list = []
+      with el.in_block(h_body, h_scope, loop=True):
+        xv = el.tmp(cast(el.elem(x_flat, (hi,)), Float64), "hx")
+        in_rng = ops.land(ops.prim("ge", (xv, e_lo), Bool), ops.prim("le", (xv, e_hi), Bool))
+        hit_blk: list = []
+        with el.in_block(hit_blk):
+          pos = cast(index_lib._searchsorted_scalar(el, edges_f, xv, right=True), I)
+          bi = el.tmp(ops.imin(ops.imax(isub(pos, ONE), ZERO), isub(nbins, ONE)), "bi")
+          inc = cast(el.elem(w_flat, (hi,)), count_elt) if w_flat is not None else Const(1, count_elt)
+          old_c = el.elem(counts, (bi,))
+          el.emit(Store(counts.buf, bi, ops.prim("add", (old_c, inc), count_elt)))
+        h_body.append(If(in_rng, hit_blk, []))
+        h_body.append(ReleaseScope(h_scope))
+      el.emit(ForRange(hi, ZERO, n_x, ONE, h_body, h_scope))
+    el.emit(If(cmp("gt", nbins, ZERO), loop_blk, []))
+    el.record_store(counts)
+  else:
+    nbins = el.tmp(el.as_index(bins, "bins"), "nbins")
+    el.check(cmp("gt", nbins, ZERO), "ValueError", "`bins` must be positive, when an integer")
+    if range is None:
+      lo_v = Var("hlo", Float64)
+      hi_v = Var("hhi", Float64)
+      el.mutables.add(lo_v.uid)
+      el.mutables.add(hi_v.uid)
+      el.emit(Assign(lo_v, Const(0.0, Float64)))
+      el.emit(Assign(hi_v, Const(1.0, Float64)))
+      ne_blk: list = []
+      with el.in_block(ne_blk):
+        el.emit(Assign(lo_v, cast(el.as_scalar(amin(el, x_flat)), Float64)))
+        el.emit(Assign(hi_v, cast(el.as_scalar(amax(el, x_flat)), Float64)))
+      el.emit(If(cmp("gt", n_x, ZERO), ne_blk, []))
+      lo_e: Expr = lo_v
+      hi_e: Expr = hi_v
+    else:
+      r0 = el.getitem(range, ZERO) if isinstance(range, ArrayVal) else range[0]
+      r1 = el.getitem(range, ONE) if isinstance(range, ArrayVal) else range[1]
+      lo_e = el.tmp(cast(el.as_scalar(r0, "range[0]"), Float64), "hlo")
+      hi_e = el.tmp(cast(el.as_scalar(r1, "range[1]"), Float64), "hhi")
+      el.check(ops.prim("le", (lo_e, hi_e), Bool), "ValueError", "max must be larger than min in range parameter.")
+
+    same_lh = ops.prim("eq", (lo_e, hi_e), Bool)
+    lo_adj = el.tmp(ops.select(same_lh, ops.prim("sub", (lo_e, Const(0.5, Float64)), Float64), lo_e), "hloa")
+    hi_adj = el.tmp(ops.select(same_lh, ops.prim("add", (hi_e, Const(0.5, Float64)), Float64), hi_e), "hhia")
+    scale = el.tmp(
+      ops.prim("div", (cast(nbins, Float64), ops.prim("sub", (hi_adj, lo_adj), Float64)), Float64), "hscale"
+    )
+    counts = el.alloc_array(count_elt, (nbins,), zero=True, label="hist")
+    hi_idx = Var("hi", I)
+    el.nonneg.add(hi_idx.uid)
+    el.upper[hi_idx.uid] = n_x
+    h_scope = el.new_scope("loop")
+    h_body = []
+    with el.in_block(h_body, h_scope, loop=True):
+      xv = el.tmp(cast(el.elem(x_flat, (hi_idx,)), Float64), "hx")
+      in_rng = ops.land(ops.prim("ge", (xv, lo_adj), Bool), ops.prim("le", (xv, hi_adj), Bool))
+      hit_blk = []
+      with el.in_block(hit_blk):
+        raw_k = cast(ops.prim("mul", (ops.prim("sub", (xv, lo_adj), Float64), scale), Float64), I)
+        bi = el.tmp(ops.imin(ops.imax(raw_k, ZERO), isub(nbins, ONE)), "bi")
+        inc = cast(el.elem(w_flat, (hi_idx,)), count_elt) if w_flat is not None else Const(1, count_elt)
+        old_c = el.elem(counts, (bi,))
+        el.emit(Store(counts.buf, bi, ops.prim("add", (old_c, inc), count_elt)))
+      h_body.append(If(in_rng, hit_blk, []))
+      h_body.append(ReleaseScope(h_scope))
+    el.emit(ForRange(hi_idx, ZERO, n_x, ONE, h_body, h_scope))
+    el.record_store(counts)
+    step = el.tmp(ops.prim("div", (ops.prim("sub", (hi_adj, lo_adj), Float64), cast(nbins, Float64)), Float64), "hstep")
+    edges = el.as_concrete(
+      el.delayed(
+        Float64,
+        (iadd(nbins, ONE),),
+        lambda idx, _lo=lo_adj, _hi=hi_adj, _st=step, _nb=nbins: ops.select(
+          cmp("eq", idx[0], _nb),
+          _hi,
+          ops.prim("add", (_lo, ops.prim("mul", (cast(idx[0], Float64), _st), Float64)), Float64),
+        ),
+        cost=3,
+      )
+    )
+
+  if dens:
+    db = el.cast_array(diff(el, edges, n=1, axis=0), Float64)
+    total_c = el.as_scalar(sum_(el, counts))
+    counts = el.apply_ufunc(UF["div"], [counts, el.apply_ufunc(UF["mul"], [db, total_c])])
+  return counts, edges
+
+
 @register(np.interp)
 def interp(el, x, xp, fp, left=None, right=None, period=None):
-  """One-dimensional piecewise linear interpolation."""
-  if period is not None:
-    raise el.error(UnsupportedError, "interp(period=...) is not supported")
+  """One-dimensional piecewise linear interpolation (including optional cyclic ``period``)."""
   from . import index_lib
 
   xp_arr = _use(el, el.cast_array(_arr(el, xp, "xp"), Float64))
@@ -3393,6 +3645,38 @@ def interp(el, x, xp, fp, left=None, right=None, period=None):
   n = xp_arr.shape[0]
   el.check(cmp("gt", n, ZERO), "ValueError", "array of sample points is empty")
   el.check(cmp("eq", n, fp_arr.shape[0]), "ValueError", "fp and xp are not of the same length")
+
+  period_v: Expr | None = None
+  if period is not None:
+    p_raw = el.tmp(cast(el.as_scalar(period, "period"), Float64), "iper_raw")
+    el.check(ops.prim("ne", (p_raw, Const(0.0, Float64)), Bool), "ValueError", "period must be a non-zero value")
+    period_v = el.tmp(ops.prim("abs", (p_raw,), Float64), "iper")
+
+    def _wrap_mod(val: Expr, _p=period_v) -> Expr:
+      q = ops.prim("floor", (ops.prim("div", (val, _p), Float64),), Float64)
+      w = ops.prim("sub", (val, ops.prim("mul", (q, _p), Float64)), Float64)
+      w = ops.select(ops.prim("ge", (w, _p), Bool), Const(0.0, Float64), w)
+      return ops.select(ops.prim("lt", (w, Const(0.0, Float64)), Bool), ops.prim("add", (w, _p), Float64), w)
+
+    xp_wrapped = el.as_concrete(el.delayed(Float64, (n,), lambda idx: _wrap_mod(el.elem(xp_arr, idx)), cost=6))
+    order = index_lib._argsort_1d(el, xp_wrapped)
+    xp_sorted = el.as_concrete(el.getitem(xp_wrapped, order))
+    fp_sorted = el.as_concrete(el.getitem(fp_arr, order))
+    last_i = isub(n, ONE)
+    x_pre = el.as_concrete(
+      el.delayed(Float64, (ONE,), lambda _: ops.prim("sub", (el.elem(xp_sorted, (last_i,)), period_v), Float64), cost=2)
+    )
+    x_post = el.as_concrete(
+      el.delayed(Float64, (ONE,), lambda _: ops.prim("add", (el.elem(xp_sorted, (ZERO,)), period_v), Float64), cost=2)
+    )
+    f_pre = el.as_concrete(el.delayed(Float64, (ONE,), lambda _: el.elem(fp_sorted, (last_i,)), cost=1))
+    f_post = el.as_concrete(el.delayed(Float64, (ONE,), lambda _: el.elem(fp_sorted, (ZERO,)), cost=1))
+    xp_arr = _use(el, concatenate(el, (x_pre, xp_sorted, x_post), axis=0))
+    fp_arr = _use(el, concatenate(el, (f_pre, fp_sorted, f_post), axis=0))
+    n = xp_arr.shape[0]
+    left = None
+    right = None
+
   x_first = el.tmp(el.elem(xp_arr, (ZERO,)), "xp0")
   x_last = el.tmp(el.elem(xp_arr, (isub(n, ONE),)), "xpn")
   f_first = el.tmp(el.elem(fp_arr, (ZERO,)), "fp0")
@@ -3401,7 +3685,15 @@ def interp(el, x, xp, fp, left=None, right=None, period=None):
   right_v = f_last if right is None else el.tmp(cast(el.as_scalar(right, "right"), Float64), "iright")
 
   def _one(val: Expr) -> Expr:
-    xv = el.tmp(cast(val, Float64), "ix")
+    xv_raw = el.tmp(cast(val, Float64), "ix")
+    if period_v is not None:
+      q = ops.prim("floor", (ops.prim("div", (xv_raw, period_v), Float64),), Float64)
+      w = ops.prim("sub", (xv_raw, ops.prim("mul", (q, period_v), Float64)), Float64)
+      w = ops.select(ops.prim("ge", (w, period_v), Bool), Const(0.0, Float64), w)
+      w = ops.select(ops.prim("lt", (w, Const(0.0, Float64)), Bool), ops.prim("add", (w, period_v), Float64), w)
+      xv = el.tmp(ops.select(ops.prim("isnan", (xv_raw,), Bool), xv_raw, w), "ixw")
+    else:
+      xv = xv_raw
     pos = cast(index_lib._searchsorted_scalar(el, xp_arr, xv, right=True), I)
     i1 = el.tmp(ops.imin(ops.imax(pos, ONE), ops.imax(isub(n, ONE), ZERO)), "ii1")
     i0 = el.tmp(ops.imax(isub(i1, ONE), ZERO), "ii0")
