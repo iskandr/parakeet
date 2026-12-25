@@ -152,8 +152,34 @@ _register("fmax", 2, np.fmax, "minmax", _fminmax("max"), cost=2)
 
 # ---- comparisons ------------------------------------------------------------
 
+_FLIP_CMP = {"eq": "eq", "ne": "ne", "lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}
+
+
+def _compare_emit(op: str):
+  def emit(xs, out):
+    a, b = xs
+    ak, bk = a.type.kind, b.type.kind
+    if (ak == "u" and bk == "i") or (ak == "i" and bk == "u"):
+      if ak == "u":
+        u, s, cmp_op = a, b, op
+      else:
+        u, s, cmp_op = b, a, _FLIP_CMP[op]
+      # Exact signed-vs-unsigned comparison without C usual-arithmetic-conversion
+      # wraparound or float64 precision loss: any unsigned value is >= 0.
+      u_t = u.type if u.type.bits >= s.type.bits else ScalarType(f"uint{s.type.bits}")
+      u_w = cast(u, u_t)
+      s_neg = prim("lt", (s, Const(0, s.type)), Bool)
+      u_cmp = prim(cmp_op, (u_w, cast(s, u_t)), Bool)
+      if cmp_op in ("eq", "lt", "le"):
+        return prim("and", (prim("not", (s_neg,), Bool), u_cmp), out)
+      return prim("or", (s_neg, u_cmp), out)
+    return prim(op, xs, out)
+
+  return emit
+
+
 for _name, _npf in ops.COMPARE.items():
-  _register(_name, 2, _npf, "cmp", _direct(_name))
+  _register(_name, 2, _npf, "cmp", _compare_emit(_name))
 
 # ---- logical / bitwise ------------------------------------------------------
 

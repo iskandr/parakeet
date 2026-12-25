@@ -41,32 +41,38 @@ or `import parakeet.numpy as pnp`).
 | `np.allclose` | `np.amax` | `np.amin` | `np.angle` |
 | `np.any` | `np.arange` | `np.argmax` | `np.argmin` |
 | `np.argsort` | `np.around` | `np.array` | `np.array_equal` |
-| `np.asanyarray` | `np.asarray` | `np.ascontiguousarray` | `np.asin` |
-| `np.asinh` | `np.atan` | `np.atan2` | `np.atanh` |
-| `np.atleast_1d` | `np.atleast_2d` | `np.bincount` | `np.bitwise_invert` |
-| `np.bitwise_left_shift` | `np.bitwise_not` | `np.bitwise_right_shift` | `np.broadcast_to` |
-| `np.cdouble` | `np.clip` | `np.column_stack` | `np.complex128` |
-| `np.complex64` | `np.concat` | `np.concatenate` | `np.conj` |
-| `np.conjugate` | `np.convolve` | `np.copy` | `np.count_nonzero` |
-| `np.cross` | `np.csingle` | `np.cumprod` | `np.cumsum` |
-| `np.cumulative_prod` | `np.cumulative_sum` | `np.diag` | `np.diagonal` |
-| `np.diff` | `np.dot` | `np.dtype` | `np.einsum` |
-| `np.empty` | `np.empty_like` | `np.expand_dims` | `np.eye` |
-| `np.flatnonzero` | `np.flip` | `np.fliplr` | `np.flipud` |
-| `np.full` | `np.full_like` | `np.histogram` | `np.hstack` |
-| `np.identity` | `np.imag` | `np.inner` | `np.isclose` |
-| `np.isscalar` | `np.linspace` | `np.matmul` | `np.matrix_transpose` |
-| `np.max` | `np.mean` | `np.median` | `np.min` |
-| `np.mod` | `np.moveaxis` | `np.ndim` | `np.nonzero` |
-| `np.ones` | `np.ones_like` | `np.outer` | `np.permute_dims` |
-| `np.pow` | `np.prod` | `np.promote_types` | `np.ravel` |
+| `np.array_split` | `np.asanyarray` | `np.asarray` | `np.ascontiguousarray` |
+| `np.asin` | `np.asinh` | `np.atan` | `np.atan2` |
+| `np.atanh` | `np.atleast_1d` | `np.atleast_2d` | `np.bincount` |
+| `np.bitwise_invert` | `np.bitwise_left_shift` | `np.bitwise_not` | `np.bitwise_right_shift` |
+| `np.broadcast_to` | `np.cdouble` | `np.clip` | `np.column_stack` |
+| `np.complex128` | `np.complex64` | `np.concat` | `np.concatenate` |
+| `np.conj` | `np.conjugate` | `np.convolve` | `np.copy` |
+| `np.count_nonzero` | `np.cross` | `np.csingle` | `np.cumprod` |
+| `np.cumsum` | `np.cumulative_prod` | `np.cumulative_sum` | `np.diag` |
+| `np.diagonal` | `np.diff` | `np.digitize` | `np.dot` |
+| `np.dtype` | `np.einsum` | `np.empty` | `np.empty_like` |
+| `np.expand_dims` | `np.eye` | `np.flatnonzero` | `np.flip` |
+| `np.fliplr` | `np.flipud` | `np.full` | `np.full_like` |
+| `np.histogram` | `np.hsplit` | `np.hstack` | `np.identity` |
+| `np.imag` | `np.inner` | `np.interp` | `np.isclose` |
+| `np.isin` | `np.isscalar` | `np.linspace` | `np.logspace` |
+| `np.matmul` | `np.matrix_transpose` | `np.max` | `np.mean` |
+| `np.median` | `np.meshgrid` | `np.min` | `np.mod` |
+| `np.moveaxis` | `np.nanmax` | `np.nanmean` | `np.nanmin` |
+| `np.nanstd` | `np.nansum` | `np.nanvar` | `np.ndim` |
+| `np.nonzero` | `np.ones` | `np.ones_like` | `np.outer` |
+| `np.pad` | `np.percentile` | `np.permute_dims` | `np.pow` |
+| `np.prod` | `np.promote_types` | `np.quantile` | `np.ravel` |
 | `np.real` | `np.repeat` | `np.reshape` | `np.result_type` |
-| `np.round` | `np.searchsorted` | `np.shape` | `np.size` |
-| `np.sort` | `np.squeeze` | `np.stack` | `np.std` |
-| `np.sum` | `np.swapaxes` | `np.tensordot` | `np.tile` |
+| `np.roll` | `np.round` | `np.searchsorted` | `np.select` |
+| `np.shape` | `np.size` | `np.sort` | `np.split` |
+| `np.squeeze` | `np.stack` | `np.std` | `np.sum` |
+| `np.swapaxes` | `np.take` | `np.tensordot` | `np.tile` |
 | `np.trace` | `np.transpose` | `np.tril` | `np.triu` |
 | `np.true_divide` | `np.unique` | `np.var` | `np.vdot` |
-| `np.vstack` | `np.where` | `np.zeros` | `np.zeros_like` |
+| `np.vsplit` | `np.vstack` | `np.where` | `np.zeros` |
+| `np.zeros_like` |  |  |  |
 
 ## `np.linalg` and `np.random` (`parakeet.numpy.linalg`, `parakeet.numpy.random`)
 
@@ -119,7 +125,8 @@ records built directly on Parakeet's core `Index*` primitives.
 | `.min()` | `.nonzero()` | `.pop()` | `.prod()` |
 | `.range()` | `.ravel()` | `.reshape()` | `.round()` |
 | `.squeeze()` | `.std()` | `.sum()` | `.swapaxes()` |
-| `.tolist()` | `.trace()` | `.transpose()` | `.var()` |
+| `.take()` | `.tolist()` | `.trace()` | `.transpose()` |
+| `.var()` |  |  |  |
 
 ## Python builtins
 

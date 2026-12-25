@@ -2714,4 +2714,884 @@ def norm(el, x, ord=None, axis=None, keepdims=False):  # noqa: A002
   raise el.error(StaticValueError, f"invalid norm order {o!r}")
 
 
+# ---------------------------------------------------------------------------
+# Array manipulation & indexing: roll, pad, take, split, meshgrid, select
+# ---------------------------------------------------------------------------
+
+
+def _seq_items(v) -> list | None:
+  if isinstance(v, ListVal):
+    return list(v.items)
+  if isinstance(v, (tuple, list)):
+    return list(v)
+  return None
+
+
+@register(np.roll)
+def roll(el, a, shift, axis=None):
+  """Roll array elements along a given axis (or flattened when ``axis=None``)."""
+  a = _arr(el, a, "roll")
+  if axis is None:
+    sh_seq = _seq_items(shift)
+    if sh_seq is not None:
+      if len(sh_seq) != 1:
+        raise el.error(StaticValueError, "roll() with axis=None expects a scalar shift")
+      sh_e = el.as_index(sh_seq[0], "shift")
+    else:
+      sh_e = el.as_index(shift, "shift")
+    if a.rank == 0:
+      return a
+    flat = _use(el, el.flat_view(a))
+    n = flat.shape[0]
+    sh_t = el.tmp(sh_e, "sh")
+    safe_n = el.tmp(ops.imax(n, ONE), "sn")
+    rolled = el.delayed(
+      flat.elt,
+      (n,),
+      lambda idx: el.elem(flat, (ops.prim("mod", (isub(idx[0], sh_t), safe_n), I),)),
+      roots=el.get_roots(flat),
+      cost=flat.cost + 2,
+    )
+    return el.reshape(rolled, a.shape)
+
+  ax_seq = _seq_items(axis)
+  raw_axes = [norm_axis(el, ax, a.rank) for ax in ax_seq] if ax_seq is not None else [norm_axis(el, axis, a.rank)]
+  sh_seq = _seq_items(shift)
+  if sh_seq is not None:
+    raw_shifts = [el.as_index(s, "shift") for s in sh_seq]
+  else:
+    raw_shifts = [el.as_index(shift, "shift")]
+  if len(raw_shifts) == 1 and len(raw_axes) > 1:
+    raw_shifts = raw_shifts * len(raw_axes)
+  elif len(raw_axes) == 1 and len(raw_shifts) > 1:
+    raw_axes = raw_axes * len(raw_shifts)
+  elif len(raw_axes) != len(raw_shifts):
+    raise el.error(StaticValueError, "roll() shift and axis must have the same length")
+
+  # Accumulate repeated axes into one net shift per axis
+  net_shifts: dict[int, Expr] = {}
+  for ax, sh in zip(raw_axes, raw_shifts):
+    net_shifts[ax] = el.tmp(iadd(net_shifts[ax], sh), "sh") if ax in net_shifts else el.tmp(sh, "sh")
+  a = _use(el, a)
+  safe_dims = {ax: el.tmp(ops.imax(a.shape[ax], ONE), "sd") for ax in net_shifts}
+
+  def _at(idx):
+    src = []
+    for k, i in enumerate(idx):
+      if k in net_shifts:
+        src.append(ops.prim("mod", (isub(i, net_shifts[k]), safe_dims[k]), I))
+      else:
+        src.append(i)
+    return el.elem(a, tuple(src))
+
+  return el.delayed(a.elt, a.shape, _at, roots=el.get_roots(a), cost=a.cost + 2)
+
+
+def _normalize_pad_pairs(el, spec, rank: int, what: str, *, as_index: bool, elt: ScalarType | None = None):
+  """Normalize ``pad_width`` or ``constant_values`` to a ``rank``-length list of ``(before, after)`` pairs."""
+
+  def _coerce(v):
+    if as_index:
+      return el.tmp(el.as_index(v, what), "pw")
+    sv = el.as_scalar(v, what)
+    assert elt is not None
+    return el.tmp(cast(sv, elt), "cv")
+
+  seq = _seq_items(spec)
+  if seq is None and isinstance(spec, ArrayVal) and spec.rank == 1 and isinstance(spec.shape[0], Const):
+    seq = [el.getitem(spec, Const(k, I)) for k in range(spec.shape[0].value)]
+  if seq is None:
+    val = _coerce(spec)
+    return [(val, val)] * rank
+  if len(seq) == 1:
+    sub = _seq_items(seq[0])
+    if sub is None:
+      val = _coerce(seq[0])
+      return [(val, val)] * rank
+    if len(sub) == 1:
+      val = _coerce(sub[0])
+      return [(val, val)] * rank
+    if len(sub) == 2:
+      p = (_coerce(sub[0]), _coerce(sub[1]))
+      return [p] * rank
+  # Check if flat 2-tuple of scalars: (before, after) broadcast to every axis
+  if len(seq) == 2 and all(_seq_items(x) is None and not (isinstance(x, ArrayVal) and x.rank >= 1) for x in seq):
+    p = (_coerce(seq[0]), _coerce(seq[1]))
+    return [p] * rank
+  if len(seq) != rank:
+    raise el.error(StaticValueError, f"pad() {what} length {len(seq)} does not match array rank {rank}")
+  pairs = []
+  for item in seq:
+    sub = _seq_items(item)
+    if sub is None and isinstance(item, ArrayVal) and item.rank == 1 and isinstance(item.shape[0], Const):
+      sub = [el.getitem(item, Const(k, I)) for k in range(item.shape[0].value)]
+    if sub is None:
+      val = _coerce(item)
+      pairs.append((val, val))
+    elif len(sub) == 1:
+      val = _coerce(sub[0])
+      pairs.append((val, val))
+    elif len(sub) == 2:
+      pairs.append((_coerce(sub[0]), _coerce(sub[1])))
+    else:
+      raise el.error(StaticValueError, f"pad() {what} entries must be scalars or (before, after) pairs")
+  return pairs
+
+
+@register(np.pad)
+def pad(el, array, pad_width, mode="constant", *, constant_values=0, reflect_type="even"):
+  """Pad an array (``mode`` in ``'constant'``, ``'edge'``, ``'reflect'``, ``'symmetric'``, ``'wrap'``)."""
+  a = _use(el, _arr(el, array, "pad"))
+  mode_s = el.require_static(mode, "pad() mode")
+  if mode_s not in ("constant", "edge", "reflect", "symmetric", "wrap"):
+    raise el.error(
+      UnsupportedError,
+      f"pad(mode={mode_s!r}) is not supported; supported modes: 'constant', 'edge', 'reflect', 'symmetric', 'wrap'",
+    )
+  if mode_s in ("reflect", "symmetric"):
+    rt = el.require_static(reflect_type, "pad() reflect_type")
+    if rt != "even":
+      raise el.error(UnsupportedError, f"pad(reflect_type={rt!r}) is not supported; only 'even' is supported")
+  if a.rank == 0:
+    return a
+  pairs = _normalize_pad_pairs(el, pad_width, a.rank, "pad_width", as_index=True)
+  for lo, hi in pairs:
+    el.check(ops.land(cmp("ge", lo, ZERO), cmp("ge", hi, ZERO)), "ValueError", "pad_width cannot be negative")
+  out_shape = tuple(el.tmp(iadd(iadd(lo, a.shape[k]), hi), "pdim") for k, (lo, hi) in enumerate(pairs))
+  if mode_s != "constant":
+    for k, (lo, hi) in enumerate(pairs):
+      has_pad = ops.lor(cmp("gt", lo, ZERO), cmp("gt", hi, ZERO))
+      el.check(
+        ops.lor(ops.lnot(has_pad), cmp("gt", a.shape[k], ZERO)),
+        "ValueError",
+        f"can't extend empty axis {k} using mode '{mode_s}'",
+      )
+  if mode_s == "constant":
+    cvals = _normalize_pad_pairs(el, constant_values, a.rank, "constant_values", as_index=False, elt=a.elt)
+    nonempty_all = ops.TRUE
+    for d in a.shape:
+      nonempty_all = ops.land(nonempty_all, cmp("gt", d, ZERO))
+    nonempty_all = el.tmp(nonempty_all, "pne")
+
+    def _at_const(idx):
+      src = []
+      in_b: Expr = nonempty_all
+      for k in range(a.rank):
+        rel = isub(idx[k], pairs[k][0])
+        in_b = ops.land(in_b, ops.land(cmp("ge", rel, ZERO), cmp("lt", rel, a.shape[k])))
+        src.append(rel)
+      val_v = Var("pval", a.elt)
+      el.mutables.add(val_v.uid)
+      el.emit(Assign(val_v, Const(0, a.elt)))
+      iblk: list = []
+      with el.in_block(iblk):
+        el.emit(Assign(val_v, el.elem(a, tuple(src))))
+      el.emit(If(in_b, iblk, []))
+      val: Expr = val_v
+      # Apply axis-by-axis so later axes override earlier axes in corners (matching NumPy).
+      for k in range(a.rank):
+        lo_p = pairs[k][0]
+        rel = isub(idx[k], lo_p)
+        val = ops.select(cmp("lt", rel, ZERO), cvals[k][0], val)
+        val = ops.select(cmp("ge", rel, a.shape[k]), cvals[k][1], val)
+      return val
+
+    return el.delayed(a.elt, out_shape, _at_const, roots=el.get_roots(a), cost=a.cost + 3 * a.rank)
+
+  def _map_coord(rel: Expr, n: Expr) -> Expr:
+    if mode_s == "edge":
+      return ops.imin(ops.imax(rel, ZERO), ops.imax(isub(n, ONE), ZERO))
+    if mode_s == "wrap":
+      return ops.prim("mod", (rel, ops.imax(n, ONE)), I)
+    if mode_s == "reflect":
+      period = ops.imax(imul(Const(2, I), isub(n, ONE)), ONE)
+      r = ops.prim("mod", (rel, period), I)
+      mapped = ops.select(cmp("lt", r, n), r, isub(period, r))
+      return ops.select(cmp("le", n, ONE), ZERO, mapped)
+    # symmetric
+    period = ops.imax(imul(Const(2, I), n), ONE)
+    r = ops.prim("mod", (rel, period), I)
+    return ops.select(cmp("lt", r, n), r, isub(isub(period, ONE), r))
+
+  def _at_mode(idx):
+    src = tuple(_map_coord(isub(idx[k], pairs[k][0]), a.shape[k]) for k in range(a.rank))
+    return el.elem(a, src)
+
+  return el.delayed(a.elt, out_shape, _at_mode, roots=el.get_roots(a), cost=a.cost + 4 * a.rank)
+
+
+@register(np.take)
+@method("take")
+def take(el, a, indices, axis=None, out=None, mode="raise"):
+  """Take elements from ``a`` along an axis (or flattened when ``axis=None``)."""
+  _check_no_out(el, out, "take")
+  a = _arr(el, a, "take")
+  mode_s = el.require_static(mode, "take() mode")
+  if mode_s not in ("raise", "wrap", "clip"):
+    raise el.error(StaticValueError, f"take() mode must be 'raise', 'wrap', or 'clip', got {mode_s!r}")
+
+  if axis is None:
+    a = el.flat_view(a) if a.rank != 1 else a
+    ax = 0
+  else:
+    ax = norm_axis(el, axis, a.rank)
+  a = _use(el, a)
+  dim = a.shape[ax]
+
+  def _norm_idx(raw_i: Expr) -> Expr:
+    i = cast(raw_i, I)
+    if mode_s == "raise":
+      return el.normalize_index(i, dim)
+    if mode_s == "wrap":
+      el.check(cmp("gt", dim, ZERO), "ValueError", "cannot do a non-empty take from an empty axes")
+      return ops.prim("mod", (i, dim), I)
+    # clip
+    el.check(cmp("gt", dim, ZERO), "ValueError", "cannot do a non-empty take from an empty axes")
+    return ops.imin(ops.imax(i, ZERO), isub(dim, ONE))
+
+  if isinstance(indices, Expr) or (isinstance(indices, ArrayVal) and indices.rank == 0):
+    pos = el.tmp(_norm_idx(el.as_index(indices, "indices")), "tpos")
+    if a.rank == 1:
+      return el.tmp(el.elem(a, (pos,)), "tval")
+    out_shape = a.shape[:ax] + a.shape[ax + 1 :]
+    return el.delayed(
+      a.elt,
+      out_shape,
+      lambda idx: el.elem(a, idx[:ax] + (pos,) + idx[ax:]),
+      roots=el.get_roots(a),
+      cost=a.cost + 1,
+    )
+
+  idx_arr = _use(el, _arr(el, indices, "indices"))
+  if idx_arr.elt.kind not in "iu":
+    raise el.error(TypeInferenceError, f"take() indices must be integers, got {idx_arr.elt.name}")
+  irank = idx_arr.rank
+  out_shape = a.shape[:ax] + idx_arr.shape + a.shape[ax + 1 :]
+  if mode_s != "raise":
+    # Only fail on empty dim if indices is non-empty
+    idx_size = ops.iprod(idx_arr.shape)
+    el.check(
+      ops.lor(cmp("eq", idx_size, ZERO), cmp("gt", dim, ZERO)),
+      "ValueError",
+      "cannot do a non-empty take from an empty axes",
+    )
+
+  def _at(idx):
+    raw_i = cast(el.elem(idx_arr, idx[ax : ax + irank]), I)
+    if mode_s == "raise":
+      pos = el.normalize_index(raw_i, dim)
+    elif mode_s == "wrap":
+      pos = ops.prim("mod", (raw_i, ops.imax(dim, ONE)), I)
+    else:
+      pos = ops.imin(ops.imax(raw_i, ZERO), ops.imax(isub(dim, ONE), ZERO))
+    return el.elem(a, idx[:ax] + (pos,) + idx[ax + irank :])
+
+  return el.delayed(
+    a.elt, out_shape, _at, roots=el.union_roots(el.get_roots(a), el.get_roots(idx_arr)), cost=a.cost + 2
+  )
+
+
+@register(np.digitize)
+def digitize(el, x, bins, right=False):
+  """Return the indices of the bins to which each value in ``x`` belongs."""
+  from . import index_lib
+
+  b = _use(el, _arr(el, bins, "bins"))
+  if b.rank != 1:
+    raise el.error(TypeInferenceError, f"digitize() bins must be 1-dimensional, got {b.rank}-D")
+  r_flag = right if isinstance(right, bool) else el.static_bool(right, "right")
+  nb = b.shape[0]
+  el.check(cmp("gt", nb, ZERO), "ValueError", "bins must be non-empty")
+  # Detect increasing vs decreasing bins at runtime (matching NumPy)
+  b_first = el.tmp(el.elem(b, (ZERO,)), "bf")
+  b_last = el.tmp(el.elem(b, (isub(nb, ONE),)), "bl")
+  is_inc = el.tmp(ops.lor(cmp("le", nb, ONE), ops.prim("le", (b_first, b_last), Bool)), "binc")
+  rev_b = flip(el, b, 0)
+
+  def _one(val: Expr) -> Expr:
+    inc_idx = index_lib._searchsorted_scalar(el, b, val, right=not r_flag)
+    dec_idx = isub(cast(nb, Int64), index_lib._searchsorted_scalar(el, rev_b, val, right=not r_flag))
+    return ops.select(is_inc, inc_idx, dec_idx)
+
+  if isinstance(x, Expr) or (isinstance(x, ArrayVal) and x.rank == 0):
+    return el.tmp(_one(el.as_scalar(x, "x")), "dig")
+  x_arr = _use(el, _arr(el, x, "x"))
+  return el.delayed(Int64, x_arr.shape, lambda idx: _one(el.elem(x_arr, idx)), cost=20)
+
+
+_QUANTILE_METHODS = frozenset({"linear", "lower", "higher", "midpoint", "nearest"})
+
+
+def _quantile_1d_sorted(el, s: ArrayVal, q_expr: Expr, out_elt: ScalarType, method_s: str) -> Expr:
+  n = s.shape[0]
+  el.check(cmp("gt", n, ZERO), "ValueError", "cannot compute quantile of an empty array")
+  qf = el.tmp(cast(q_expr, Float64), "qf")
+  el.check(
+    ops.land(ops.prim("ge", (qf, Const(0.0, Float64)), Bool), ops.prim("le", (qf, Const(1.0, Float64)), Bool)),
+    "ValueError",
+    "Quantiles must be in the range [0, 1]",
+  )
+  nm1 = cast(isub(n, ONE), Float64)
+  v = el.tmp(ops.prim("mul", (qf, nm1), Float64), "qv")
+  lo_f = el.tmp(ops.prim("floor", (v,), Float64), "qlo_f")
+  hi_f = el.tmp(ops.prim("ceil", (v,), Float64), "qhi_f")
+  lo_i = el.tmp(ops.imin(ops.imax(cast(lo_f, I), ZERO), isub(n, ONE)), "qlo")
+  hi_i = el.tmp(ops.imin(ops.imax(cast(hi_f, I), ZERO), isub(n, ONE)), "qhi")
+  s_lo = el.tmp(cast(el.elem(s, (lo_i,)), out_elt), "slo")
+  s_hi = el.tmp(cast(el.elem(s, (hi_i,)), out_elt), "shi")
+  if method_s == "lower":
+    res = s_lo
+  elif method_s == "higher":
+    res = s_hi
+  elif method_s == "midpoint":
+    res = ops.prim("mul", (Const(0.5, out_elt), ops.prim("add", (s_lo, s_hi), out_elt)), out_elt)
+  elif method_s == "nearest":
+    near_i = el.tmp(ops.imin(ops.imax(cast(ops.prim("rint", (v,), Float64), I), ZERO), isub(n, ONE)), "qnear")
+    res = cast(el.elem(s, (near_i,)), out_elt)
+  else:
+    # linear
+    frac = cast(ops.prim("sub", (v, lo_f), Float64), out_elt)
+    interp = ops.prim("add", (s_lo, ops.prim("mul", (frac, ops.prim("sub", (s_hi, s_lo), out_elt)), out_elt)), out_elt)
+    res = ops.select(cmp("eq", lo_i, hi_i), s_lo, interp)
+  if s.elt.kind == "f":
+    # NaNs sort to the end of sorted array `s`
+    last_v = el.elem(s, (isub(n, ONE),))
+    has_nan = ops.prim("isnan", (last_v,), Bool)
+    res = ops.select(has_nan, Const(float("nan"), out_elt), res)
+  return res
+
+
+def _quantile_impl(el, a, q, axis, keepdims, method, scale: float, name: str):
+  method_s = el.require_static(method, f"{name}() method")
+  if method_s not in _QUANTILE_METHODS:
+    raise el.error(
+      UnsupportedError,
+      f"{name}(method={method_s!r}) is not supported; supported methods: {sorted(_QUANTILE_METHODS)}",
+    )
+  a = _arr(el, a, name)
+  out_elt = a.elt if a.elt.kind == "f" else Float64
+  q_scalar = isinstance(q, Expr) or (isinstance(q, ArrayVal) and q.rank == 0)
+  if q_scalar:
+    q_expr = el.as_scalar(q, "q")
+    if scale != 1.0:
+      q_expr = ops.prim("div", (cast(q_expr, Float64), Const(scale, Float64)), Float64)
+    q_arr = None
+  else:
+    q_raw = _arr(el, q, "q")
+    q_arr = (
+      el.apply_ufunc(UF["div"], [el.cast_array(q_raw, Float64), Const(scale, Float64)])
+      if scale != 1.0
+      else el.cast_array(q_raw, Float64)
+    )
+    q_arr = _use(el, q_arr)
+    q_expr = None
+
+  axes = _axes(el, axis, a.rank)
+  keep = keepdims if isinstance(keepdims, bool) else el.static_bool(keepdims, "keepdims")
+
+  if axes is None or len(axes) == a.rank:
+    s = el.as_concrete(sort(el, el.flat_view(a) if a.rank != 1 else a, axis=0))
+    if q_scalar:
+      assert q_expr is not None
+      val = _quantile_1d_sorted(el, s, q_expr, out_elt, method_s)
+      return _keepdims(el, val, a, None, keep)
+    assert q_arr is not None
+    res = el.delayed(
+      out_elt,
+      q_arr.shape,
+      lambda idx: _quantile_1d_sorted(el, s, el.elem(q_arr, idx), out_elt, method_s),
+      cost=8,
+    )
+    if keep:
+      res = el.expand_dims(res, list(range(q_arr.rank, q_arr.rank + a.rank)))
+    return res
+
+  # Move reduced axes to the end and flatten them into one trailing axis
+  kept = [k for k in range(a.rank) if k not in axes]
+  perm = kept + axes
+  arr_t = el.transpose(a, perm)
+  if arr_t.buf is None and arr_t.cost > CHEAP_COST:
+    arr_t = el.as_concrete(arr_t)
+  kept_shape = tuple(a.shape[k] for k in kept)
+  red_len = el.tmp(ops.iprod([a.shape[k] for k in axes]), "qred")
+  flat_2d = el.reshape(arr_t, kept_shape + (red_len,))
+  sorted_nd = el.as_concrete(sort(el, flat_2d, axis=-1))
+  from .core import sub_view
+
+  if q_scalar:
+    assert q_expr is not None
+    res = build_map(
+      el,
+      kept_shape,
+      lambda idx: _quantile_1d_sorted(el, sub_view(el, sorted_nd, idx), q_expr, out_elt, method_s),
+      name,
+    )
+    return _keepdims(el, res, a, axes, keep)
+
+  assert q_arr is not None
+  qrank = q_arr.rank
+  out_shape = q_arr.shape + kept_shape
+  res = build_map(
+    el,
+    out_shape,
+    lambda idx: _quantile_1d_sorted(
+      el, sub_view(el, sorted_nd, idx[qrank:]), el.elem(q_arr, idx[:qrank]), out_elt, method_s
+    ),
+    name,
+  )
+  if keep:
+    res = el.expand_dims(res, [qrank + ax for ax in axes])
+  return res
+
+
+@register(np.quantile, compat_defaults={"overwrite_input": (False,), "weights": (None,)})
+def quantile(el, a, q, axis=None, out=None, keepdims=False, method="linear"):
+  """Compute the ``q``-th quantile(s) of ``a`` along ``axis``."""
+  _check_no_out(el, out, "quantile")
+  return _quantile_impl(el, a, q, axis, keepdims, method, 1.0, "quantile")
+
+
+@register(np.percentile, compat_defaults={"overwrite_input": (False,), "weights": (None,)})
+def percentile(el, a, q, axis=None, out=None, keepdims=False, method="linear"):
+  """Compute the ``q``-th percentile(s) (0–100) of ``a`` along ``axis``."""
+  _check_no_out(el, out, "percentile")
+  return _quantile_impl(el, a, q, axis, keepdims, method, 100.0, "percentile")
+
+
+# ---------------------------------------------------------------------------
+# NaN-aware reductions: nansum, nanmean, nanmin, nanmax, nanvar, nanstd
+# ---------------------------------------------------------------------------
+
+
+@register(np.nansum)
+def nansum(el, a, axis=None, dtype=None, out=None, keepdims=False, initial=None):
+  _check_no_out(el, out, "nansum")
+  a = _arr(el, a, "nansum")
+  if a.elt.kind != "f":
+    return sum_(el, a, axis=axis, dtype=dtype, keepdims=keepdims, initial=initial)
+  a = _use(el, a)
+  zero_v = Const(0.0, a.elt)
+  clean = el.delayed(
+    a.elt,
+    a.shape,
+    lambda idx: (lambda v: ops.select(ops.prim("isnan", (v,), Bool), zero_v, v))(el.tmp(el.elem(a, idx), "nv")),
+    roots=el.get_roots(a),
+    cost=a.cost + 2,
+  )
+  return sum_(el, clean, axis=axis, dtype=dtype, keepdims=keepdims, initial=initial)
+
+
+def _nan_extreme(el, a, axis, out, keepdims, initial, op: str, name: str):
+  _check_no_out(el, out, name)
+  a = _arr(el, a, name)
+  if a.elt.kind != "f":
+    return (
+      amin(el, a, axis=axis, keepdims=keepdims, initial=initial)
+      if op == "min"
+      else amax(el, a, axis=axis, keepdims=keepdims, initial=initial)
+    )
+  a = _use(el, a)
+  sentinel = Const(float("inf") if op == "min" else float("-inf"), a.elt)
+  clean = el.delayed(
+    a.elt,
+    a.shape,
+    lambda idx: (lambda v: ops.select(ops.prim("isnan", (v,), Bool), sentinel, v))(el.tmp(el.elem(a, idx), "nv")),
+    roots=el.get_roots(a),
+    cost=a.cost + 2,
+  )
+  init_e = sentinel if initial is None else cast(el.as_scalar(initial, "initial"), a.elt)
+  reduced = _reduce_prim(el, op, clean, axis, init_e, name, keepdims)
+  if initial is not None:
+    return reduced
+  valid = el.delayed(
+    Int64,
+    a.shape,
+    lambda idx: cast(ops.lnot(ops.prim("isnan", (el.elem(a, idx),), Bool)), Int64),
+    roots=el.get_roots(a),
+    cost=a.cost + 1,
+  )
+  cnt = _reduce_prim(el, "add", valid, axis, Const(0, Int64), f"{name}_cnt", keepdims)
+  nan_c = Const(float("nan"), a.elt)
+  has_valid = el.apply_ufunc(UF["gt"], [cnt, Const(0, Int64)])
+  return where(el, has_valid, reduced, nan_c)
+
+
+@register(np.nanmin)
+def nanmin(el, a, axis=None, out=None, keepdims=False, initial=None):
+  return _nan_extreme(el, a, axis, out, keepdims, initial, "min", "nanmin")
+
+
+@register(np.nanmax)
+def nanmax(el, a, axis=None, out=None, keepdims=False, initial=None):
+  return _nan_extreme(el, a, axis, out, keepdims, initial, "max", "nanmax")
+
+
+@register(np.nanmean)
+def nanmean(el, a, axis=None, dtype=None, out=None, keepdims=False):
+  _check_no_out(el, out, "nanmean")
+  a = _arr(el, a, "nanmean")
+  if a.elt.kind != "f":
+    return mean(el, a, axis=axis, dtype=dtype, keepdims=keepdims)
+  ft = el.as_dtype(dtype) if dtype is not None else _float_type(a.elt)
+  if a.rank == 0:
+    return cast(el.as_scalar(a), ft)
+  a = _use(el, a)
+  total = nansum(el, a, axis=axis, dtype=TypeVal(ft), keepdims=keepdims)
+  valid = el.delayed(
+    ft,
+    a.shape,
+    lambda idx: cast(ops.lnot(ops.prim("isnan", (el.elem(a, idx),), Bool)), ft),
+    roots=el.get_roots(a),
+    cost=a.cost + 1,
+  )
+  cnt = _reduce_prim(el, "add", valid, axis, Const(0, ft), "nanmean_cnt", keepdims)
+  return el.apply_ufunc(UF["div"], [total, cnt])
+
+
+def _nanvar(el, a, axis, dtype, out, ddof, keepdims, sqrt: bool, name: str):
+  _check_no_out(el, out, name)
+  a = _arr(el, a, name)
+  if a.elt.kind != "f":
+    return _var(el, a, axis, ddof, keepdims, sqrt, dtype)
+  ft = el.as_dtype(dtype) if dtype is not None else _float_type(a.elt)
+  ddof_i = el.as_index(ddof, "ddof")
+  if a.rank == 0:
+    v = cast(el.as_scalar(a), ft)
+    is_bad = ops.lor(ops.prim("isnan", (v,), Bool), cmp("ge", ddof_i, ONE))
+    return ops.select(is_bad, Const(float("nan"), ft), Const(0.0, ft))
+  af = _use(el, el.cast_array(a, ft))
+  mu = nanmean(el, af, axis=axis, dtype=TypeVal(ft), keepdims=True)
+  mu = el.as_concrete(mu) if isinstance(mu, ArrayVal) and mu.buf is None else mu
+  dev = el.apply_ufunc(UF["sub"], [af, mu])
+  sq = el.apply_ufunc(UF["mul"], [dev, dev])
+  ss = nansum(el, sq, axis=axis, dtype=TypeVal(ft), keepdims=keepdims)
+  valid = el.delayed(
+    Int64,
+    af.shape,
+    lambda idx: cast(ops.lnot(ops.prim("isnan", (el.elem(af, idx),), Bool)), Int64),
+    roots=el.get_roots(af),
+    cost=af.cost + 1,
+  )
+  cnt = _reduce_prim(el, "add", valid, axis, Const(0, Int64), f"{name}_cnt", keepdims)
+  rem = el.apply_ufunc(UF["sub"], [cnt, ddof_i])
+  denom = el.apply_ufunc(UF["max"], [rem, Const(0, Int64)])
+  denom_f = el.cast_array(denom, ft) if isinstance(denom, ArrayVal) else cast(denom, ft)
+  raw_var = el.apply_ufunc(UF["div"], [ss, denom_f])
+  ok = el.apply_ufunc(UF["gt"], [cnt, ddof_i])
+  res = where(el, ok, raw_var, Const(float("nan"), ft))
+  if sqrt:
+    return el.apply_ufunc(UF["sqrt"], [res])
+  return res
+
+
+@register(np.nanvar, aliases={"correction": "ddof"})
+def nanvar(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  return _nanvar(el, a, axis, dtype, out, ddof, keepdims, False, "nanvar")
+
+
+@register(np.nanstd, aliases={"correction": "ddof"})
+def nanstd(el, a, axis=None, dtype=None, out=None, ddof=0, keepdims=False):
+  return _nanvar(el, a, axis, dtype, out, ddof, keepdims, True, "nanstd")
+
+
+# ---------------------------------------------------------------------------
+# Splitting: split, array_split, hsplit, vsplit
+# ---------------------------------------------------------------------------
+
+
+def _slice_axis(el, a: ArrayVal, ax: int, start: Expr | None, stop: Expr | None) -> ArrayVal:
+  idx = tuple(slice(start, stop, None) if k == ax else slice(None) for k in range(a.rank))
+  return el.getitem(a, idx[0] if a.rank == 1 else idx)
+
+
+def _split_impl(el, ary, indices_or_sections, axis: int, equal: bool, name: str):
+  a = _arr(el, ary, name)
+  ax = norm_axis(el, axis, a.rank)
+  dim = a.shape[ax]
+  seq = _seq_items(indices_or_sections)
+  if seq is None and isinstance(indices_or_sections, ArrayVal) and indices_or_sections.rank == 1:
+    if isinstance(indices_or_sections.shape[0], Const):
+      seq = [el.getitem(indices_or_sections, Const(k, I)) for k in range(indices_or_sections.shape[0].value)]
+    else:
+      raise el.error(StaticValueError, f"{name}() requires a compile-time-known number of split points")
+  if seq is not None:
+    pts = [el.tmp(el.as_index(p, "split index"), "sp") for p in seq]
+    out = []
+    prev: Expr | None = None
+    for p in pts:
+      out.append(_slice_axis(el, a, ax, prev, p))
+      prev = p
+    out.append(_slice_axis(el, a, ax, prev, None))
+    return tuple(out)
+
+  k = el.static_int(indices_or_sections, f"{name}() sections")
+  if k <= 0:
+    raise el.error(StaticValueError, "number sections must be larger than 0.")
+  k_c = Const(k, I)
+  if equal:
+    el.check(
+      cmp("eq", ops.prim("mod", (dim, k_c), I), ZERO),
+      "ValueError",
+      "array split does not result in an equal division",
+    )
+    step = el.tmp(ops.prim("floordiv", (dim, k_c), I), "sstep")
+    return tuple(_slice_axis(el, a, ax, imul(Const(j, I), step), imul(Const(j + 1, I), step)) for j in range(k))
+  q = el.tmp(ops.prim("floordiv", (dim, k_c), I), "sq")
+  rem = el.tmp(ops.prim("mod", (dim, k_c), I), "srem")
+  out = []
+  for j in range(k):
+    j_c = Const(j, I)
+    j1_c = Const(j + 1, I)
+    s0 = el.tmp(iadd(imul(j_c, q), ops.imin(j_c, rem)), "sp0")
+    s1 = el.tmp(iadd(imul(j1_c, q), ops.imin(j1_c, rem)), "sp1")
+    out.append(_slice_axis(el, a, ax, s0, s1))
+  return tuple(out)
+
+
+@register(np.split)
+def split(el, ary, indices_or_sections, axis=0):
+  return _split_impl(el, ary, indices_or_sections, axis, equal=True, name="split")
+
+
+@register(np.array_split)
+def array_split(el, ary, indices_or_sections, axis=0):
+  return _split_impl(el, ary, indices_or_sections, axis, equal=False, name="array_split")
+
+
+@register(np.hsplit)
+def hsplit(el, ary, indices_or_sections):
+  a = _arr(el, ary, "hsplit")
+  if a.rank == 0:
+    raise el.error(StaticValueError, "hsplit only works on arrays of 1 or more dimensions")
+  return _split_impl(el, a, indices_or_sections, 0 if a.rank == 1 else 1, equal=True, name="hsplit")
+
+
+@register(np.vsplit)
+def vsplit(el, ary, indices_or_sections):
+  a = _arr(el, ary, "vsplit")
+  if a.rank < 2:
+    raise el.error(StaticValueError, "vsplit only works on arrays of 2 or more dimensions")
+  return _split_impl(el, a, indices_or_sections, 0, equal=True, name="vsplit")
+
+
+# ---------------------------------------------------------------------------
+# Lookup, interpolation, multi-way select, grids, logspace
+# ---------------------------------------------------------------------------
+
+
+@register(np.interp)
+def interp(el, x, xp, fp, left=None, right=None, period=None):
+  """One-dimensional piecewise linear interpolation."""
+  if period is not None:
+    raise el.error(UnsupportedError, "interp(period=...) is not supported")
+  from . import index_lib
+
+  xp_arr = _use(el, el.cast_array(_arr(el, xp, "xp"), Float64))
+  fp_arr = _use(el, el.cast_array(_arr(el, fp, "fp"), Float64))
+  if xp_arr.rank != 1 or fp_arr.rank != 1:
+    raise el.error(TypeInferenceError, "interp() xp and fp must be 1-D sequences")
+  n = xp_arr.shape[0]
+  el.check(cmp("gt", n, ZERO), "ValueError", "array of sample points is empty")
+  el.check(cmp("eq", n, fp_arr.shape[0]), "ValueError", "fp and xp are not of the same length")
+  x_first = el.tmp(el.elem(xp_arr, (ZERO,)), "xp0")
+  x_last = el.tmp(el.elem(xp_arr, (isub(n, ONE),)), "xpn")
+  f_first = el.tmp(el.elem(fp_arr, (ZERO,)), "fp0")
+  f_last = el.tmp(el.elem(fp_arr, (isub(n, ONE),)), "fpn")
+  left_v = f_first if left is None else el.tmp(cast(el.as_scalar(left, "left"), Float64), "ileft")
+  right_v = f_last if right is None else el.tmp(cast(el.as_scalar(right, "right"), Float64), "iright")
+
+  def _one(val: Expr) -> Expr:
+    xv = el.tmp(cast(val, Float64), "ix")
+    pos = cast(index_lib._searchsorted_scalar(el, xp_arr, xv, right=True), I)
+    i1 = el.tmp(ops.imin(ops.imax(pos, ONE), ops.imax(isub(n, ONE), ZERO)), "ii1")
+    i0 = el.tmp(ops.imax(isub(i1, ONE), ZERO), "ii0")
+    x0 = el.tmp(el.elem(xp_arr, (i0,)), "ix0")
+    x1 = el.tmp(el.elem(xp_arr, (i1,)), "ix1")
+    y0 = el.tmp(el.elem(fp_arr, (i0,)), "iy0")
+    y1 = el.tmp(el.elem(fp_arr, (i1,)), "iy1")
+    dx = el.tmp(ops.prim("sub", (x1, x0), Float64), "idx")
+    safe_dx = ops.select(ops.prim("eq", (dx, Const(0.0, Float64)), Bool), Const(1.0, Float64), dx)
+    t = ops.prim("div", (ops.prim("sub", (xv, x0), Float64), safe_dx), Float64)
+    lin = ops.prim("add", (y0, ops.prim("mul", (t, ops.prim("sub", (y1, y0), Float64)), Float64)), Float64)
+    mid = ops.select(
+      ops.prim("eq", (xv, x0), Bool), y0, ops.select(ops.prim("eq", (dx, Const(0.0, Float64)), Bool), y1, lin)
+    )
+    res = ops.select(ops.prim("lt", (xv, x_first), Bool), left_v, mid)
+    res = ops.select(ops.prim("gt", (xv, x_last), Bool), right_v, res)
+    res = ops.select(ops.prim("eq", (xv, x_last), Bool), f_last, res)
+    return ops.select(ops.prim("isnan", (xv,), Bool), xv, res)
+
+  if isinstance(x, Expr) or (isinstance(x, ArrayVal) and x.rank == 0):
+    return el.tmp(_one(el.as_scalar(x, "x")), "interp")
+  x_arr = _use(el, _arr(el, x, "x"))
+  return el.delayed(Float64, x_arr.shape, lambda idx: _one(el.elem(x_arr, idx)), cost=24)
+
+
+@register(np.isin)
+def isin(el, element, test_elements, assume_unique=False, invert=False, kind=None):
+  """Test whether each element of ``element`` is also present in ``test_elements``."""
+  _ = assume_unique
+  if kind is not None:
+    k = el.require_static(kind, "isin() kind")
+    if k not in ("sort", "table"):
+      raise el.error(StaticValueError, f"isin() kind must be None, 'sort', or 'table', got {k!r}")
+  inv = invert if isinstance(invert, bool) else el.static_bool(invert, "invert")
+  from . import index_lib
+
+  el_arr = _use(el, _arr(el, element, "element"))
+  test_arr = _arr(el, test_elements, "test_elements")
+  test_sorted = index_lib._sort_1d(el, el.flat_view(test_arr) if test_arr.rank != 1 else test_arr)
+  m = test_sorted.shape[0]
+  el.consume(test_sorted)
+
+  def _hit(idx):
+    v = el.tmp(el.elem(el_arr, idx), "iv")
+    pos = el.tmp(cast(index_lib._searchsorted_scalar(el, test_sorted, v, right=False), I), "ipos")
+    in_b = cmp("lt", pos, m)
+    hit_v = Var("ihit", Bool)
+    el.mutables.add(hit_v.uid)
+    el.emit(Assign(hit_v, Const(False, Bool)))
+    tblk: list = []
+    with el.in_block(tblk):
+      eq = el.apply_ufunc(UF["eq"], [el.elem(test_sorted, (pos,)), v])
+      el.emit(Assign(hit_v, eq))
+    el.emit(If(in_b, tblk, []))
+    return ops.lnot(hit_v) if inv else hit_v
+
+  return el.delayed(Bool, el_arr.shape, _hit, cost=20)
+
+
+def _select_seq(el, v, what: str) -> list | None:
+  seq = _seq_items(v)
+  if seq is not None:
+    return seq
+  if isinstance(v, ArrayVal) and v.rank >= 1 and isinstance(v.shape[0], Const):
+    return [el.getitem(v, Const(k, I)) for k in range(v.shape[0].value)]
+  return None
+
+
+@register(np.select)
+def select_(el, condlist, choicelist, default=0):
+  """Return an array drawn from elements in ``choicelist`` depending on conditions."""
+  conds = _select_seq(el, condlist, "condlist")
+  choices = _select_seq(el, choicelist, "choicelist")
+  if conds is None or choices is None:
+    # Support dynamic leading-axis arrays for condlist and choicelist
+    if (
+      isinstance(condlist, ArrayVal)
+      and isinstance(choicelist, ArrayVal)
+      and condlist.rank >= 1
+      and choicelist.rank >= 1
+    ):
+      from ..syntax.ir import ForRange, ReleaseScope
+
+      c_arr = _use(el, el.cast_array(condlist, Bool))
+      v_arr = _arr(el, choicelist, "choicelist")
+      def_arr = _arr(el, default, "default")
+      out_elt = join(v_arr.elt, def_arr.elt).strong
+      v_arr = _use(el, el.cast_array(v_arr, out_elt))
+      def_arr = _use(el, el.cast_array(def_arr, out_elt))
+      m = c_arr.shape[0]
+      el.check(cmp("eq", m, v_arr.shape[0]), "ValueError", "list of cases must be same length as list of conditions")
+      el.check(cmp("gt", m, ZERO), "ValueError", "select with an empty condition list is not possible")
+      out_shape = el.broadcast_shapes([c_arr.shape[1:], v_arr.shape[1:], def_arr.shape], "select")
+      bc = _use(el, el.broadcast_to(c_arr, (m,) + out_shape))
+      bv = _use(el, el.broadcast_to(v_arr, (m,) + out_shape))
+      bd = _use(el, el.broadcast_to(def_arr, out_shape))
+
+      def _at_dyn(idx):
+        acc = Var("sacc", out_elt)
+        el.mutables.add(acc.uid)
+        el.emit(Assign(acc, el.elem(bd, idx)))
+        j = Var("sj", I)
+        sc = Scope("loop")
+        blk: list = []
+        with el.in_block(blk, sc, loop=True):
+          k = isub(isub(m, ONE), j)
+          el.emit(Assign(acc, ops.select(el.elem(bc, (k,) + idx), el.elem(bv, (k,) + idx), acc)))
+          el.emit(ReleaseScope(sc))
+        el.emit(ForRange(j, ZERO, m, ONE, blk, sc))
+        return acc
+
+      return el.delayed(out_elt, out_shape, _at_dyn, cost=8)
+    raise el.error(TypeInferenceError, "select() expects tuple, list, or array sequences for condlist and choicelist")
+  if len(conds) != len(choices):
+    raise el.error(StaticValueError, "list of cases must be same length as list of conditions")
+  if not conds:
+    raise el.error(StaticValueError, "select with an empty condition list is not possible")
+
+  cond_arrs = [el.cast_array(_arr(el, c, "condition"), Bool) for c in conds]
+  choice_arrs = [_arr(el, v, "choice") for v in choices]
+  def_arr = _arr(el, default, "default")
+  out_elt = def_arr.elt
+  for v in choice_arrs:
+    out_elt = join(out_elt, v.elt).strong
+  raw_all = cond_arrs + [el.cast_array(v, out_elt) for v in choice_arrs] + [el.cast_array(def_arr, out_elt)]
+  out_shape = el.broadcast_shapes([a.shape for a in raw_all], "select")
+  all_arrs = [el.broadcast_to(a, out_shape) for a in raw_all]
+  k = len(conds)
+  b_conds = [_use(el, a) for a in all_arrs[:k]]
+  b_choices = [_use(el, a) for a in all_arrs[k : 2 * k]]
+  b_def = _use(el, all_arrs[2 * k])
+  roots = el.get_roots(b_def)
+  for a in b_conds + b_choices:
+    roots = el.union_roots(roots, el.get_roots(a))
+
+  def _at(idx):
+    acc = el.elem(b_def, idx)
+    for c_a, v_a in zip(reversed(b_conds), reversed(b_choices)):
+      acc = ops.select(el.elem(c_a, idx), el.elem(v_a, idx), acc)
+    return acc
+
+  return el.delayed(out_elt, b_def.shape, _at, roots=roots, cost=2 * k + 1)
+
+
+@register(np.meshgrid)
+def meshgrid(el, *xi, copy=True, sparse=False, indexing="xy"):
+  """Return coordinate matrices from coordinate vectors."""
+  idx_mode = el.require_static(indexing, "meshgrid() indexing")
+  if idx_mode not in ("xy", "ij"):
+    raise el.error(StaticValueError, f"Valid values for `indexing` are 'xy' and 'ij', got {idx_mode!r}")
+  do_copy = copy if isinstance(copy, bool) else el.static_bool(copy, "copy")
+  do_sparse = sparse if isinstance(sparse, bool) else el.static_bool(sparse, "sparse")
+  n = len(xi)
+  if n == 0:
+    return ()
+  arrs = [el.flat_view(_arr(el, x, "meshgrid")) for x in xi]
+  axes = list(range(n))
+  if idx_mode == "xy" and n >= 2:
+    axes[0], axes[1] = 1, 0
+  full_shape: list[Expr] = [ONE] * n
+  for k, a in enumerate(arrs):
+    full_shape[axes[k]] = a.shape[0]
+  target_shape = tuple(full_shape)
+  outs = []
+  for k, a in enumerate(arrs):
+    ax = axes[k]
+    missing = [j for j in range(n) if j != ax]
+    view = el.expand_dims(a, missing) if missing else a
+    if not do_sparse:
+      view = el.broadcast_to(view, target_shape)
+    if do_copy:
+      view = el.materialize(view, "mg")
+    outs.append(view)
+  return tuple(outs)
+
+
+@register(np.logspace)
+def logspace(el, start, stop, num=50, endpoint=True, base=10.0, dtype=None, axis=0):
+  """Return numbers spaced evenly on a log scale."""
+  ax = el.static_int(axis, "logspace() axis")
+  if ax != 0:
+    raise el.error(UnsupportedError, "logspace() with axis != 0 is not supported")
+  from . import pure
+
+  y = pure.linspace.__parakeet_impl__(el, start, stop, num, endpoint)
+  b = el.as_scalar(base, "base") if not isinstance(base, ArrayVal) else base
+  res = el.apply_ufunc(UF["pow"], [b, y])
+  if dtype is not None:
+    res = el.cast_array(res, el.as_dtype(dtype))
+  return res
+
+
 _ = (Float32, Store, build_map)

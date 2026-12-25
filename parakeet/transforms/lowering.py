@@ -2489,10 +2489,13 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
   if any(isinstance(t, ir.Store) for t in before):
     return False
 
-  # Reduction extent must not depend on the jammed element coordinates
+  # Reduction extent must not depend on the jammed element coordinates; hoist
+  # the rewritten outer expression so it never references vars defined in `before`.
   elem_vars = {v.uid for v in (*s.origin, *s.extent, *imap.index)} | set(defined(before))
-  if any(outer_expr(defs, d, elem_vars) is None for d in red.shape):
+  outer_red_raw = [outer_expr(defs, d, elem_vars) for d in red.shape]
+  if any(d is None for d in outer_red_raw):
     return False
+  outer_red_shape = tuple(lp.tmp(d, "rnk") for d in outer_red_raw)  # type: ignore[arg-type]
 
   shape = tuple(lp.tmp(d, "rn") for d in s.shape)
 
@@ -2531,9 +2534,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
       r_folds.extend(cl.fold(f) for f in red.folds)
       r_scope.owned.extend(cl.scope(red.scope).owned)
       tails.append([cl.stmt(t) for t in after])
-    c0 = Cloner({o.uid: bc for o, bc in zip(s.origin, base_coords)})
-    r_extent = tuple(c0.expr(d) for d in red.shape)
-    fused = ir.IndexReduce(r_extent, k_index, r_body, r_folds, r_scope, red.home, False, red.loc)
+    fused = ir.IndexReduce(outer_red_shape, k_index, r_body, r_folds, r_scope, red.home, False, red.loc)
     inner.block.extend(lower_block([fused], defs, owner, target))
     for tail in tails:
       inner.block.extend(lower_block(tail, defs, owner, target))

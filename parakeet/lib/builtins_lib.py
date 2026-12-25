@@ -359,8 +359,25 @@ def _abs(el, x):
 
 
 @register(pow)
-def _pow(el, x, y):
-  return el.binop("pow", x, y)
+def _pow(el, x, y, mod=None):
+  if mod is None:
+    return el.binop("pow", x, y)
+  from ..ndtypes import Int64, join
+  from . import pure
+
+  xs = el.as_scalar(x, "pow() base")
+  ys = el.as_scalar(y, "pow() exponent")
+  ms = el.as_scalar(mod, "pow() modulus")
+  for sv, label in ((xs, "base"), (ys, "exponent"), (ms, "modulus")):
+    if sv.type.kind not in "iub":
+      raise el.error(
+        TypeInferenceError,
+        f"pow() 3rd argument not allowed unless all arguments are integers (got {describe(sv)} for {label})",
+      )
+  all_weak = xs.type.weak and ys.type.weak and ms.type.weak
+  out_t = WeakInt if all_weak else join(join(xs.type, ys.type), ms.type).strong
+  res = pure._pow_mod.__parakeet_impl__(el, cast(xs, Int64), cast(ys, Int64), cast(ms, Int64))
+  return cast(res, out_t)
 
 
 @register(divmod)
@@ -390,32 +407,125 @@ def _fold(el, name: str, values, python: bool = True):
   return acc
 
 
+_UNSET = object()
+
+
+def _select_value(el, cond: Expr, a, b, label: str = "sel"):
+  """Select ``a`` when ``cond`` is true else ``b``, supporting scalars, arrays, tuples, and records."""
+  cond = el.truth(cond)
+  if isinstance(cond, Const):
+    return a if cond.value else b
+  if isinstance(a, Expr) and isinstance(b, Expr):
+    from ..ndtypes import join
+
+    t = join(a.type, b.type)
+    return ops.select(cond, cast(a, t), cast(b, t))
+  from ..syntax.ir import If
+
+  cond = el.tmp(cond, "cond")
+  a_blk: list = []
+  b_blk: list = []
+  merged = el.merge_values(label, a, a_blk, b, b_blk)
+  if type(merged).__name__ == "Undefined":
+    raise el.error(TypeInferenceError, f"incompatible types in selection: {describe(a)} and {describe(b)}")
+  el.emit(If(cond, a_blk, b_blk))
+  return merged
+
+
+def _fold_key(el, name: str, values, key):
+  cmp_op = UF["lt" if name == "min" else "gt"]
+  best = values[0]
+  best_k = el.as_scalar(el.call(key, [best]), f"{name}() key")
+  for v in values[1:]:
+    vk = el.as_scalar(el.call(key, [v]), f"{name}() key")
+    better = el.apply_ufunc(cmp_op, [vk, best_k], python=True)
+    if isinstance(better, Const):
+      if better.value:
+        best, best_k = v, vk
+    else:
+      better = el.tmp(el.truth(better), "better")
+      best = _select_value(el, better, v, best, name)
+      best_k = _select_value(el, better, vk, best_k, f"{name}_k")
+  return best
+
+
 def _minmax(el, name: str, args, key, default):
-  if key is not None or default is not None:
-    raise el.error(UnsupportedError, f"the 'key' and 'default' arguments of {name}() are not supported")
   if len(args) == 0:
     raise el.error(TypeInferenceError, f"{name} expected at least 1 argument, got 0")
   if len(args) > 1:
+    if default is not _UNSET:
+      raise el.error(TypeInferenceError, f"Cannot specify a default for {name}() with multiple positional arguments")
+    if key is not None:
+      return _fold_key(el, name, list(args), key)
     return _fold(el, name, list(args))
   (x,) = args
+  if isinstance(x, ListVal):
+    x = tuple(x.items)
+  elif isinstance(x, VecVal):
+    x = el.vec_to_array(x)
+  elif isinstance(x, FixedListVal):
+    x = el.fixed_list_to_array(x)
   if isinstance(x, tuple):
     if not x:
+      if default is not _UNSET:
+        return default
       raise el.error(StaticValueError, f"{name}() arg is an empty sequence")
+    if key is not None:
+      return _fold_key(el, name, list(x), key)
     return _fold(el, name, list(x))
   if isinstance(x, RangeVal):
     x = el.range_array(x)
   if isinstance(x, ArrayVal):
-    return npl.amin(el, x) if name == "min" else npl.amax(el, x)
+    if x.rank == 0:
+      raise el.error(TypeInferenceError, "iteration over a 0-d array")
+    n = x.shape[0]
+    if isinstance(n, Const) and n.value == 0:
+      if default is not _UNSET:
+        return default
+      raise el.error(StaticValueError, f"{name}() iterable argument is empty")
+
+    def _compute_nonempty():
+      if key is None:
+        return npl.amin(el, x) if name == "min" else npl.amax(el, x)
+      from .core import build_map
+
+      keys = build_map(
+        el,
+        (n,),
+        lambda idx: el.as_scalar(el.call(key, [el.getitem(x, idx[0])]), f"{name}() key"),
+        f"{name}_key",
+      )
+      best_i = npl.argmin(el, keys) if name == "min" else npl.argmax(el, keys)
+      return el.getitem(x, best_i)
+
+    if default is _UNSET or (isinstance(n, Const) and n.value > 0):
+      return _compute_nonempty()
+    from ..syntax.ir import If
+
+    nonempty = el.tmp(cmp("gt", n, ops.ZERO), "nonempty")
+    t_blk: list = []
+    e_blk: list = []
+    with el.in_block(t_blk):
+      t_val = _compute_nonempty()
+      t_end = el.block
+    merged = el.merge_values(name, t_val, t_end, default, e_blk)
+    if type(merged).__name__ == "Undefined":
+      raise el.error(
+        TypeInferenceError,
+        f"{name}() default type {describe(default)} is incompatible with sequence element type {describe(t_val)}",
+      )
+    el.emit(If(nonempty, t_blk, e_blk))
+    return merged
   raise el.error(TypeInferenceError, f"{describe(x)} is not iterable")
 
 
 @register(min)
-def _min(el, *args, key=None, default=None):
+def _min(el, *args, key=None, default=_UNSET):
   return _minmax(el, "min", args, key, default)
 
 
 @register(max)
-def _max(el, *args, key=None, default=None):
+def _max(el, *args, key=None, default=_UNSET):
   return _minmax(el, "max", args, key, default)
 
 
@@ -518,30 +628,104 @@ def _all(el, x):
   return _anyall(el, x, "all")
 
 
-@register(sorted)
-def _sorted(el, x, *, reverse=False):
-  rev = reverse if isinstance(reverse, bool) else el.static_bool(reverse, "reverse")
-  if isinstance(x, local_sets.LocalSet):
-    return local_sets.sorted_rows(el, x, rev)
-  if isinstance(x, local_dicts.LocalDict):
-    return local_dicts.sorted_keys(el, x, rev)
-  if isinstance(x, SortedIndex):
-    return npl.flip(el, x.keys, 0) if rev else x.keys
-  if isinstance(x, dict):
-    return ListVal(builtins.sorted(x.keys(), reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
-  if isinstance(x, (set, frozenset)):
-    ordered = builtins.sorted(x, reverse=rev)
-    if builtins.all(isinstance(v, str) for v in ordered):
-      return ListVal(ordered, loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
-    return ListVal([el.lift(v) for v in ordered], loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
-  if isinstance(x, (tuple, ListVal)):
-    seq = x.items if isinstance(x, ListVal) else x
-    if builtins.all(isinstance(v, str) for v in seq):
-      return ListVal(builtins.sorted(seq, reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
-  from . import index_lib
+def _static_sort_key(v):
+  """Extract a compile-time Python sort key if ``v`` is fully static, else ``None``."""
+  if isinstance(v, Const):
+    return v.value
+  if isinstance(v, (str, bool, int, float)):
+    return v
+  if isinstance(v, tuple):
+    parts = [_static_sort_key(x) for x in v]
+    if builtins.all(p is not None for p in parts):
+      return tuple(parts)
+  return None
 
-  out = index_lib._sort_1d(el, el.as_array(x))
-  return npl.flip(el, out, 0) if rev else out
+
+@register(sorted)
+def _sorted(el, x, *, key=None, reverse=False):
+  rev = reverse if isinstance(reverse, bool) else el.static_bool(reverse, "reverse")
+  if key is None:
+    if isinstance(x, local_sets.LocalSet):
+      return local_sets.sorted_rows(el, x, rev)
+    if isinstance(x, local_dicts.LocalDict):
+      return local_dicts.sorted_keys(el, x, rev)
+    if isinstance(x, SortedIndex):
+      return npl.flip(el, x.keys, 0) if rev else x.keys
+    if isinstance(x, dict):
+      return ListVal(builtins.sorted(x.keys(), reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    if isinstance(x, (set, frozenset)):
+      ordered = builtins.sorted(x, reverse=rev)
+      if builtins.all(isinstance(v, str) for v in ordered):
+        return ListVal(ordered, loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+      return ListVal([el.lift(v) for v in ordered], loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    if isinstance(x, (tuple, ListVal)):
+      seq = x.items if isinstance(x, ListVal) else x
+      if builtins.all(isinstance(v, str) for v in seq):
+        return ListVal(builtins.sorted(seq, reverse=rev), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    from . import index_lib
+
+    out = index_lib._sort_1d(el, el.as_array(x))
+    return npl.flip(el, out, 0) if rev else out
+
+  # sorted(..., key=fn, reverse=...)
+  if isinstance(x, dict):
+    seq_static = list(x.keys())
+  elif isinstance(x, (set, frozenset)):
+    seq_static = [el.lift(v) if not isinstance(v, str) else v for v in x]
+  elif isinstance(x, (tuple, ListVal)):
+    seq_static = list(x.items if isinstance(x, ListVal) else x)
+  else:
+    seq_static = None
+
+  if seq_static is not None:
+    if not seq_static:
+      return ListVal([], loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    kvals = [el.call(key, [item]) for item in seq_static]
+    static_ks = [_static_sort_key(kv) for kv in kvals]
+    if builtins.all(sk is not None for sk in static_ks):
+      order_py = builtins.sorted(builtins.range(len(seq_static)), key=lambda i: static_ks[i], reverse=rev)
+      ordered_items = [seq_static[i] for i in order_py]
+      return ListVal(ordered_items, loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
+    # Runtime keys over a compile-time tuple/list: lower via stable argsort
+    arr = el.as_array(tuple(seq_static))
+  else:
+    if isinstance(x, local_dicts.LocalDict):
+      arr = local_dicts.keys_view(el, x)
+    elif isinstance(x, SortedIndex):
+      arr = x.keys
+    elif isinstance(x, RangeVal):
+      arr = el.range_array(x)
+    else:
+      arr = el.as_array(x)
+
+  if arr.rank == 0:
+    raise el.error(TypeInferenceError, "iteration over a 0-d array")
+  from . import index_lib
+  from .core import build_map
+
+  n = arr.shape[0]
+  key_arr = build_map(
+    el,
+    (n,),
+    lambda idx: el.as_scalar(el.call(key, [el.getitem(arr, idx[0])]), "sorted() key"),
+    "sorted_key",
+  )
+  if rev:
+    # Preserve Python stability on ties under reverse=True: reverse input keys,
+    # stably argsort ascending, flip order, and map indices back via (n - 1 - idx).
+    rev_keys = npl.flip(el, key_arr, 0)
+    ord_rev = index_lib._argsort_1d(el, rev_keys)
+    flipped_ord = npl.flip(el, ord_rev, 0)
+    n_minus_1 = el.tmp(ops.isub(n, ops.ONE), "nm1")
+    order = el.delayed(
+      ord_rev.elt,
+      (n,),
+      lambda idx: ops.isub(n_minus_1, el.elem(flipped_ord, idx)),
+      cost=2,
+    )
+  else:
+    order = index_lib._argsort_1d(el, key_arr)
+  return el.as_concrete(el.getitem(arr, order))
 
 
 def _matches_type(el, x, t) -> bool:
