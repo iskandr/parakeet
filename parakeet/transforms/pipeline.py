@@ -25,6 +25,7 @@ from . import (
   loop_lift,
   lowering,
   map_distribution,
+  memoize_gather,
   monoid_tile,
   normalize,
   outline,
@@ -108,6 +109,8 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
     return bool(options.fusion) and feats.has_filters
   if name == "sibling fusion":
     return bool(options.fusion) and (feats.has_maps or feats.has_reduces or feats.has_scatters)
+  if name == "memoize gather":
+    return bool(options.fusion) and feats.has_maps and (feats.has_reduces or feats.has_loops)
   if name in ("contraction reassociation", "monoidal tiling", "row pipeline fusion"):
     return bool(options.fusion) and feats.has_reduces
   if name == "chunkwise scan":
@@ -130,6 +133,7 @@ _REFRESH_AFTER = frozenset(
     "private workspace tiling",
     "index network planning",
     "sibling fusion",
+    "memoize gather",
     "chunkwise scan",
   }
 )
@@ -161,6 +165,7 @@ PASSES: list[tuple[str, object]] = [
   ("map distribution", _distribute_maps),
   ("private workspace tiling", map_distribution.private_workspace),
   *FUSION_PASSES,
+  ("memoize gather", memoize_gather.memoize_gather),
   ("projected reduction tiling", tiling.tile_projected_reductions),
   ("reduction interchange", tiling.interchange),
   ("shared-factor tiling", shared_factors.fuse_shared_factors),

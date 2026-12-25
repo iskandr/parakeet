@@ -1201,6 +1201,30 @@ class PtxEmitter:
       else:
         self.emit(f"cvt.{ty}.u32 {dst}, {pop32};", defs=(dst,), uses=(pop32,))
       return dst
+    if op in ("clz", "ctz"):
+      a = self.expr(args[0])
+      at = args[0].type
+      dst = self.new_reg(t)
+      cnt32 = self.new_b32()
+      if at.itemsize == 4:
+        src = a
+        if op == "ctz":
+          src = self.new_b32()
+          self.emit(f"brev.b32 {src}, {a};", defs=(src,), uses=(a,))
+        self.emit(f"clz.b32 {cnt32}, {src};", defs=(cnt32,), uses=(src,))
+      elif at.itemsize == 8:
+        src = a
+        if op == "ctz":
+          src = self.new_b64()
+          self.emit(f"brev.b64 {src}, {a};", defs=(src,), uses=(a,))
+        self.emit(f"clz.b64 {cnt32}, {src};", defs=(cnt32,), uses=(src,))
+      else:
+        raise PtxUnsupported(f"{op} on {at.name}")
+      if t.itemsize == 4:
+        self.emit(f"mov.b32 {dst}, {cnt32};", defs=(dst,), uses=(cnt32,))
+      else:
+        self.emit(f"cvt.{ty}.u32 {dst}, {cnt32};", defs=(dst,), uses=(cnt32,))
+      return dst
 
     raise PtxUnsupported(f"integer op {op} falls back to NVRTC")
 
