@@ -1588,9 +1588,12 @@ def _scan_axis_structured(el, x: ArrayVal, k: int, combine, init):
       op=assoc_op if associative else None,
       carries=carries,
     )
-    emit_stmts = [
-      Store(arr.buf, el.index_expr(arr, full(index)), rv) for arr, rv in zip(out_arrays, res_vars, strict=True)
-    ]
+    emit_stmts = []
+    full_idx = full(index)
+    for arr, rv in zip(out_arrays, res_vars, strict=True):
+      st = Store(arr.buf, el.index_expr(arr, full_idx), rv)
+      el.ssa_emitter.record_store(st, arr, full_idx)
+      emit_stmts.append(st)
     el.emit(IndexScan(n, index, body, fold, emit_stmts, scope, False, el.loc()))
 
   el.loop_nest(lead, lane)
@@ -1646,7 +1649,10 @@ def scan_axis(el, x: ArrayVal, k: int, combine, init=None):
     fold = Fold(
       result, value, a, b, combine_block, combined, None if init is None else ops.cast(init, acc_type), op=assoc_op
     )
-    emit = [Store(out.buf, el.index_expr(out, full(index)), ops.cast(result, acc_type.strong))]
+    full_idx = full(index)
+    st = Store(out.buf, el.index_expr(out, full_idx), ops.cast(result, acc_type.strong))
+    el.ssa_emitter.record_store(st, out, full_idx)
+    emit = [st]
     el.emit(IndexScan(n, index, body, fold, emit, scope, False, el.loc()))
 
   el.loop_nest(lead, lane)
