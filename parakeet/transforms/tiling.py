@@ -2749,6 +2749,7 @@ def tiled(
   tile_bytes: int,
   target=None,
   facts: IndexFacts | None = None,
+  in_parallel: bool = False,
 ) -> list:
   """Rewrite a matmul-shaped ``IndexMap`` into nested :class:`IndexTile`
   operators: an outer L2 ``level="cache"`` tile over rows and columns wrapping
@@ -2773,10 +2774,35 @@ def tiled(
         s.warp_reduce = wp
       return [s]
   m_ax, n_ax = _choose_cpu_tile_axes(s, m) if shared_plan is None else (rank - 2, rank - 1)
-  if (target is None or not target.is_gpu) and not _has_2d_contraction_reuse(s, m, m_ax, n_ax):
-    # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
-    # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
-    return [s]
+  if target is None or not target.is_gpu:
+    if not _has_2d_contraction_reuse(s, m, m_ax, n_ax):
+      # Pure row reduction over (B, T, C) with zero cross-(B, T) spatial reuse: keep as a
+      # clean contiguous row-wise IndexMap so CPU lowers it to SIMD L1-resident row loops.
+      return [s]
+    # Skip CPU cache/register tiling when a statically bounded contraction dimension
+    # cannot execute even a single UNROLL_I x UNROLL_J micro-tile (or is a tiny
+    # sequential inner matmul inside an already-parallel map, e.g. 3x3 Kabsch SVD).
+    m_dim_e, n_dim_e = s.shape[m_ax], s.shape[n_ax]
+    if facts is not None:
+      m_info, m_deps = facts.dim_info(m_dim_e)
+      n_info, n_deps = facts.dim_info(n_dim_e)
+      m_hi, n_hi = m_info.hi, n_info.hi
+    else:
+      m_hi = int(m_dim_e.value) if isinstance(m_dim_e, Const) else None
+      n_hi = int(n_dim_e.value) if isinstance(n_dim_e, Const) else None
+      m_deps = n_deps = frozenset()
+    if m_hi is not None and m_hi < UNROLL_I:
+      if facts is not None and m_deps:
+        facts.commit_dim_guards(m_deps)
+      return [s]
+    if n_hi is not None and n_hi < UNROLL_J:
+      if facts is not None and n_deps:
+        facts.commit_dim_guards(n_deps)
+      return [s]
+    if in_parallel and not s.parallel and m_hi is not None and n_hi is not None and m_hi * n_hi <= 64:
+      if facts is not None and (m_deps or n_deps):
+        facts.commit_dim_guards(m_deps | n_deps)
+      return [s]
   col_tile = tile_size(
     lp,
     length,
@@ -3580,6 +3606,7 @@ def tile_block(
   target=None,
   facts: IndexFacts | None = None,
   allow_epilogue_split: bool = True,
+  in_parallel: bool = False,
 ) -> list:
   out: list = []
   # A root copied into a differently named pointer may be read indirectly.
@@ -3592,12 +3619,18 @@ def tile_block(
   allocations = {t.var.uid for t in block if isinstance(t, Alloc)} - aliases
   for s in block:
     if isinstance(s, If):
-      s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts, allow_epilogue_split)
-      s.orelse[:] = tile_block(s.orelse, defs, owner, tile_bytes, target, facts, allow_epilogue_split)
+      s.then[:] = tile_block(s.then, defs, owner, tile_bytes, target, facts, allow_epilogue_split, in_parallel)
+      s.orelse[:] = tile_block(s.orelse, defs, owner, tile_bytes, target, facts, allow_epilogue_split, in_parallel)
     elif isinstance(s, IndexReduce):
-      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split)
-    elif isinstance(s, (IndexMap, ForRange, ir.While, ir.ParLoop)):
-      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split)
+      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split, in_parallel)
+    elif isinstance(s, IndexMap):
+      s.body[:] = tile_block(
+        s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split, in_parallel or s.parallel
+      )
+    elif isinstance(s, ir.ParLoop):
+      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split, True)
+    elif isinstance(s, (ForRange, ir.While)):
+      s.body[:] = tile_block(s.body, defs, s.scope, tile_bytes, target, facts, allow_epilogue_split, in_parallel)
     if isinstance(s, IndexMap) and s.column_reduce is not None:
       out.append(s)
       continue
@@ -3617,7 +3650,11 @@ def tile_block(
       separate = None
       if allow_epilogue_split and target is not None and target.kind == "cuda":
         separate = split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocations)
-      out.extend(separate if separate is not None else tiled(s, m, defs, owner, tile_bytes, target, facts=facts))  # type: ignore[arg-type]
+      out.extend(
+        separate
+        if separate is not None
+        else tiled(s, m, defs, owner, tile_bytes, target, facts=facts, in_parallel=in_parallel)  # type: ignore[arg-type]
+      )
   return out
 
 

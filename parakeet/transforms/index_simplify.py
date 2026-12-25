@@ -916,6 +916,25 @@ def _simplify_block(stmts: list, env: _IndexEnv) -> None:
           _dce_stmt_list(st.after)
 
 
+def _prune_dead_assigns(blk: list, used: set[int]) -> bool:
+  ch = False
+  out: list = []
+  for s in blk:
+    if (
+      isinstance(s, Assign)
+      and s.var.uid not in used
+      and not isinstance(s.var.type, BufType)
+      and _is_pure_scalar_expr(s.value)
+    ):
+      ch = True
+      continue
+    for sub in ir.sub_blocks(s):
+      ch |= _prune_dead_assigns(sub, used)
+    out.append(s)
+  blk[:] = out
+  return ch
+
+
 def _dce_stmt_list(stmts: list) -> None:
   """Drop dead pure local scalar assigns inside a closed statement list."""
   local_assigned: set[int] = set()
@@ -934,25 +953,7 @@ def _dce_stmt_list(stmts: list) -> None:
         for e in ir.stmt_exprs(s):
           used.update(_expr_vars(e))
 
-    def _prune(blk: list) -> bool:
-      ch = False
-      out: list = []
-      for s in blk:
-        if (
-          isinstance(s, Assign)
-          and s.var.uid not in used
-          and not isinstance(s.var.type, BufType)
-          and _is_pure_scalar_expr(s.value)
-        ):
-          ch = True
-          continue
-        for sub in ir.sub_blocks(s):
-          ch |= _prune(sub)
-        out.append(s)
-      blk[:] = out
-      return ch
-
-    if not _prune(stmts):
+    if not _prune_dead_assigns(stmts, used):
       break
 
 

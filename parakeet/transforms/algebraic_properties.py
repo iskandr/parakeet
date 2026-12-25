@@ -5333,6 +5333,86 @@ def _type_canon_key(tp: Any) -> str:
   return str(tp)
 
 
+def _combiner_canon_expr(
+  e: ir.Expr,
+  vmap: dict[int, tuple],
+  next_free: list[int],
+) -> tuple:
+  if isinstance(e, ir.Var):
+    slot = vmap.get(e.uid)
+    if slot is None:
+      slot = ("F", next_free[0], _type_canon_key(e.type))
+      next_free[0] += 1
+      vmap[e.uid] = slot
+    return slot
+  if isinstance(e, ir.Const):
+    v = e.value
+    tname = _type_canon_key(e.type)
+    if isinstance(v, bool):
+      return ("C", "bool", v, tname)
+    if isinstance(v, float):
+      if math.isnan(v):
+        return ("C", "float", "nan", tname)
+      if v == 0.0:
+        return ("C", "float", "-0.0" if math.copysign(1.0, v) < 0 else "0.0", tname)
+      return ("C", "float", v, tname)
+    return ("C", type(v).__name__, v, tname)
+  if isinstance(e, ir.Cast):
+    return ("Cast", _type_canon_key(e.type), _combiner_canon_expr(e.arg, vmap, next_free))
+  if isinstance(e, ir.Prim):
+    return ("P", e.op, _type_canon_key(e.type), tuple(_combiner_canon_expr(a, vmap, next_free) for a in e.args))
+  if isinstance(e, ir.Load):
+    return (
+      "Load",
+      _type_canon_key(e.type),
+      _combiner_canon_expr(e.buf, vmap, next_free),
+      _combiner_canon_expr(e.index, vmap, next_free),
+    )
+  if isinstance(e, ir.RtCall):
+    return (
+      "Rt",
+      e.name,
+      e.pure,
+      _type_canon_key(e.type),
+      tuple(_combiner_canon_expr(a, vmap, next_free) for a in e.args),
+    )
+  if isinstance(e, ir.Null):
+    return ("Null", _type_canon_key(e.type))
+  return ("O", type(e).__name__, id(e))
+
+
+def _combiner_canon_block(
+  stmts: list[ir.Stmt],
+  vmap: dict[int, tuple],
+  next_local: list[int],
+  next_free: list[int],
+) -> tuple:
+  items: list[tuple] = []
+  for st in stmts:
+    if isinstance(st, ir.Assign):
+      rhs = _combiner_canon_expr(st.value, vmap, next_free)
+      slot = vmap.get(st.var.uid)
+      if slot is None:
+        slot = ("T", next_local[0], _type_canon_key(st.var.type))
+        next_local[0] += 1
+        vmap[st.var.uid] = slot
+      items.append(("A", slot, rhs))
+    elif isinstance(st, ir.If):
+      items.append(
+        (
+          "I",
+          _combiner_canon_expr(st.cond, vmap, next_free),
+          _combiner_canon_block(st.then, vmap, next_local, next_free),
+          _combiner_canon_block(st.orelse, vmap, next_local, next_free),
+        )
+      )
+    elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
+      continue
+    else:
+      items.append(("X", type(st).__name__))
+  return tuple(items)
+
+
 def combiner_canonical_key(
   block: list[ir.Stmt],
   left_vars: list[ir.Var],
@@ -5353,63 +5433,11 @@ def combiner_canonical_key(
     vmap[v.uid] = ("R", i, _type_canon_key(v.type))
   next_local = [0]
   next_free = [0]
-
-  def _ek(e: ir.Expr) -> tuple:
-    if isinstance(e, ir.Var):
-      slot = vmap.get(e.uid)
-      if slot is None:
-        slot = ("F", next_free[0], _type_canon_key(e.type))
-        next_free[0] += 1
-        vmap[e.uid] = slot
-      return slot
-    if isinstance(e, ir.Const):
-      v = e.value
-      tname = _type_canon_key(e.type)
-      if isinstance(v, bool):
-        return ("C", "bool", v, tname)
-      if isinstance(v, float):
-        if math.isnan(v):
-          return ("C", "float", "nan", tname)
-        if v == 0.0:
-          return ("C", "float", "-0.0" if math.copysign(1.0, v) < 0 else "0.0", tname)
-        return ("C", "float", v, tname)
-      return ("C", type(v).__name__, v, tname)
-    if isinstance(e, ir.Cast):
-      return ("Cast", _type_canon_key(e.type), _ek(e.arg))
-    if isinstance(e, ir.Prim):
-      return ("P", e.op, _type_canon_key(e.type), tuple(_ek(a) for a in e.args))
-    if isinstance(e, ir.Load):
-      return ("Load", _type_canon_key(e.type), _ek(e.buf), _ek(e.index))
-    if isinstance(e, ir.RtCall):
-      return ("Rt", e.name, e.pure, _type_canon_key(e.type), tuple(_ek(a) for a in e.args))
-    if isinstance(e, ir.Null):
-      return ("Null", _type_canon_key(e.type))
-    return ("O", type(e).__name__, id(e))
-
-  def _bk(stmts: list[ir.Stmt]) -> tuple:
-    items: list[tuple] = []
-    for st in stmts:
-      if isinstance(st, ir.Assign):
-        rhs = _ek(st.value)
-        slot = vmap.get(st.var.uid)
-        if slot is None:
-          slot = ("T", next_local[0], _type_canon_key(st.var.type))
-          next_local[0] += 1
-          vmap[st.var.uid] = slot
-        items.append(("A", slot, rhs))
-      elif isinstance(st, ir.If):
-        items.append(("I", _ek(st.cond), _bk(st.then), _bk(st.orelse)))
-      elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
-        continue
-      else:
-        items.append(("X", type(st).__name__))
-    return tuple(items)
-
   return (
     tuple(_type_canon_key(v.type) for v in left_vars),
     tuple(_type_canon_key(v.type) for v in right_vars),
-    _bk(block),
-    tuple(_ek(e) for e in out_exprs),
+    _combiner_canon_block(block, vmap, next_local, next_free),
+    tuple(_combiner_canon_expr(e, vmap, next_free) for e in out_exprs),
   )
 
 

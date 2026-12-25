@@ -329,11 +329,10 @@ def eigvalsh(a, UPLO="L"):
   return w
 
 
-def _svd_tall(af, full_matrices):
-  """One-sided Hestenes Jacobi SVD for ``m >= n``; returns ``(U, S, Vt)``."""
-  m, n = af.shape[0], af.shape[1]
-  dt = af.dtype
-  B = af.copy()
+def _svd_tall_inplace(B, full_matrices):
+  """One-sided Hestenes Jacobi SVD mutating ``B`` (``m >= n``) in place; returns ``(U, S, Vt)``."""
+  m, n = B.shape[0], B.shape[1]
+  dt = B.dtype
   V = np.eye(n, dtype=dt)
   eps = dt.type(1e-6) if dt == np.float32 else dt.type(1e-14)
   for _ in range(60):
@@ -450,34 +449,50 @@ def _svd_tall(af, full_matrices):
 def _svd_2d(a, full_matrices=True, compute_uv=True):
   af = _as_float_mat(a)
   m, n = af.shape[0], af.shape[1]
-  if m >= n:
-    U, S, Vt = _svd_tall(af, full_matrices)
-    if compute_uv:
-      return U, S, Vt
+  transposed = m < n
+  wm = n if transposed else m
+  wn = m if transposed else n
+  dt = af.dtype
+  work = np.empty((wm, wn), dtype=dt)
+  if transposed:
+    for i in range(wm):
+      for j in range(wn):
+        work[i, j] = af[j, i]
+  else:
+    for i in range(wm):
+      for j in range(wn):
+        work[i, j] = af[i, j]
+  U_w, S, Vt_w = _svd_tall_inplace(work, full_matrices)
+  if not compute_uv:
     return S
-  U_t, S, Vt_t = _svd_tall(af.T.copy(), full_matrices)
-  if compute_uv:
-    return Vt_t.T.copy(), S, U_t.T.copy()
-  return S
+  u_cols = m if full_matrices else wn
+  vt_rows = n if full_matrices else wn
+  U = np.empty((m, u_cols), dtype=dt)
+  Vt = np.empty((vt_rows, n), dtype=dt)
+  if transposed:
+    for i in range(m):
+      for j in range(u_cols):
+        U[i, j] = Vt_w[j, i]
+    for i in range(vt_rows):
+      for j in range(n):
+        Vt[i, j] = U_w[j, i]
+  else:
+    for i in range(m):
+      for j in range(u_cols):
+        U[i, j] = U_w[i, j]
+    for i in range(vt_rows):
+      for j in range(n):
+        Vt[i, j] = Vt_w[i, j]
+  return U, S, Vt
 
 
 @source(np.linalg.svd)
 def svd(a, full_matrices=True, compute_uv=True):
   """Singular value decomposition ``a == U @ diag(S) @ Vt`` (2-d or batched 3-d)."""
   if a.ndim == 3:
-    m, n = a.shape[1], a.shape[2]
-    if m >= n:
-      if compute_uv:
-        return _adverbs.map(lambda mat: _svd_tall(_as_float_mat(mat), full_matrices), a)
-      return _adverbs.map(lambda mat: _svd_tall(_as_float_mat(mat), full_matrices)[1], a)
     if compute_uv:
-
-      def _wide_uv(mat):
-        U_t, S, Vt_t = _svd_tall(_as_float_mat(mat).T.copy(), full_matrices)
-        return Vt_t.T.copy(), S, U_t.T.copy()
-
-      return _adverbs.map(_wide_uv, a)
-    return _adverbs.map(lambda mat: _svd_tall(_as_float_mat(mat).T.copy(), full_matrices)[1], a)
+      return _adverbs.map(lambda mat: _svd_2d(mat, full_matrices, True), a)
+    return _adverbs.map(lambda mat: _svd_2d(mat, full_matrices, False), a)
   return _svd_2d(a, full_matrices, compute_uv)
 
 

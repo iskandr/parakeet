@@ -4162,7 +4162,10 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         &launch_fn, &block, &smem_bytes, &grid, &sk, &lf, &best_v);
     if (grid <= 0) return 0;
     if (!launch_fn) {
-      if (rt->gmode == 1) parakeet_cu_abort_graph(rt);
+      if (rt->gmode == 1) {
+        parakeet_cu_abort_graph(rt);
+        if (rt->gplan) rt->gplan->ready = 0; /* retry graph capture once lazy variant is compiled */
+      }
       if (rt->py_fallback && rt->py_fallback(-10, (void*)(uintptr_t)kernel, (int64_t)best_v, 0) == 0) {
         const parakeet_cu_kdesc* kd_ref = &rt->descs[kernel];
         launch_fn = (kd_ref->n_variants > 0 && best_v >= 0 && best_v < kd_ref->n_variants)

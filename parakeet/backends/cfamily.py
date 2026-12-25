@@ -402,23 +402,21 @@ class CFamilyEmitter:
 def defined_vars(block: list[ir.Stmt], into_parloops: bool = False) -> dict[int, ir.Var]:
   """Variables assigned in ``block`` (not descending into ParLoop bodies)."""
   out: dict[int, ir.Var] = {}
-
-  def walk(stmts):
-    for s in stmts:
+  stack: list[list[ir.Stmt]] = [block]
+  while stack:
+    for s in stack.pop():
       for v in ir.stmt_defs(s):
         out[v.uid] = v
       if isinstance(s, ir.ParLoop):
         if into_parloops:
-          walk(s.body)
+          stack.append(s.body)
         else:
           # chunk/start/stop belong to the outlined body
           for v in (s.chunk, s.start, s.stop):
             out.pop(v.uid, None)
         continue
       for b in ir.sub_blocks(s):
-        walk(b)
-
-  walk(block)
+        stack.append(b)
   return out
 
 
@@ -438,17 +436,15 @@ def used_vars(block: list[ir.Stmt]) -> dict[int, ir.Var]:
 def owned_vars(block: list[ir.Stmt], scope: ir.Scope) -> list[ir.Var]:
   """Buffer variables owning a reference inside one C function."""
   out = list(scope.owned)
-
-  def walk(stmts):
-    for s in stmts:
+  stack: list[list[ir.Stmt]] = [block]
+  while stack:
+    for s in stack.pop():
       if isinstance(s, ir.ParLoop):
         continue
       if isinstance(s, (ir.ForRange, ir.While)):
         out.extend(s.scope.owned)
       for b in ir.sub_blocks(s):
-        walk(b)
-
-  walk(block)
+        stack.append(b)
   seen: set[int] = set()
   uniq = []
   for v in out:

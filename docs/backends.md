@@ -38,7 +38,7 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   when loop length reaches `2 * config.parallel_grain` (default `8,192` per
   chunk). Inner loops emit vectorizable SIMD pragmas (`#pragma omp simd`).
 * For nested loops over variable-length rows, the CPU scheduler can
-  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/transforms/lowering.py#L221)
+  [estimate work from the mean row length](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/lowering.py#L221)
   when adjacent offsets describe each row. This lets a small batch of long
   rows use multiple cores. Actual row lengths and bounds checks still use
   the offsets for each row, including empty rows.
@@ -55,10 +55,10 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   thread count matches the requested worker count. For a different pool size,
   Parakeet can split the product into panels and run single-threaded BLAS
   calls on its own workers. This avoids nesting two sets of parallel workers.
-  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/runtime_c.py#L1978).
+  See the [CPU scheduling code](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/runtime_c.py#L1978).
 * **Restrict aliasing, NUMA-affine static dispatch & row-outer SIMD interchange:**
   An `O(N)` static buffer-distinctness analysis
-  ([`_compute_fresh_bufs`](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/c.py#L126))
+  ([`_compute_fresh_bufs`](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/c.py#L126))
   marks proven non-overlapping CPU [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop)
   buffer pointers with `PARAKEET_RESTRICT` (`__restrict__` / `__restrict`) so the
   host C compiler auto-vectorizes and hoists loads across multi-buffer loops.
@@ -67,13 +67,13 @@ Backend selection follows strict precedence: **per-call `_backend=`** >
   oversubscribed). For 2-D parallel [`IndexMap`](ir-reference.md#parakeet.syntax.ir.IndexMap)
   loops wrapping a 1-D [`IndexReduce`](ir-reference.md#parakeet.syntax.ir.IndexReduce)
   over arbitrary user-defined combiners, CPU lowering can
-  [interchange and L1-tile the inner reduction](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/transforms/lowering.py#L564)
+  [interchange and L1-tile the inner reduction](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/lowering.py#L564)
   for unit-stride SIMD accumulation while preserving per-lane evaluation order.
 * For a nearest-neighbor search with unmodified squared Euclidean distance,
   the CPU can compute differences directly for short vectors. For wide
   vectors it can switch to a tiled product when BLAS is available. A cached
   specialization that spans both regimes checks the feature width at runtime.
-  In the [direct CPU path](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/transforms/monoid_tile.py#L8611),
+  In the [direct CPU path](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/transforms/monoid_tile.py#L8584),
   each block of 128 references serves up to 16 float32 queries or 8 float64
   queries. Both layouts fit within 8 KiB for scores. Wider inputs can limit
   the number of queries even with narrow scores. For example, packed 64-bit
@@ -131,17 +131,18 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 `PARAKEET_CUDA_COMPILER`:
 
 * **`"nvrtc"` (default):** compiles zero-header CUDA C++ via NVRTC with
-  [transitive prelude trimming](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/cuda.py#L824)
+  [transitive prelude trimming](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cuda.py#L824)
   and caches compiled CUBIN binaries persistently under `config.cache_dir`.
-  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/cuda.py#L2101)
-  (including `PARAKEET_LAUNCH_BOUNDS` entries) so they share parallel NVRTC
-  compilation chunks, omits dead eager CPU fallback loops from GPU host C
-  modules (lazily compiling a `-O3` host fallback only if invoked while keeping
-  real host CPU loops at `-O3`), and defers `cuBLASLt`-eligible GEMM and
-  multi-variant WMMA kernels until runtime wave selection picks a single
-  winning tile configuration. A kernel with its own pre-entry declarations
-  compiles in parallel on the standalone path while remaining kernels stay
-  in the batch.
+  The compiler [groups compatible kernels](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cuda.py#L2101)
+  (including `PARAKEET_LAUNCH_BOUNDS` entries) using largest-first (LPT)
+  scheduling that isolates heavy (`>= 10 KiB`) kernels into dedicated
+  single-kernel chunks while batching light kernels, omits dead eager CPU
+  fallback loops from GPU host C modules (lazily compiling a `-O3` host
+  fallback only if invoked while keeping real host CPU loops at `-O3`),
+  defers `cuBLASLt`-eligible GEMM kernels, and [predicts and precompiles](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cuda.py#L2780)
+  only the single winning tile variant in parallel for non-`cuBLASLt`
+  multi-variant WMMA kernels (leaving other tile variants deferred to on-demand
+  hook `-10` with retryable CUDA Graph capture).
 * **`"ptx"`:** emits PTX 7.8 directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
   inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
@@ -154,13 +155,13 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
 [Compilation timing](api.md#parakeet.measure_compilation) includes the time
 spent waiting for parallel compiler workers. Loading a cached CUDA binary
 still takes time. A kernel that is already loaded can skip that work.
-[Cached functions](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/cuda.py#L1992)
+[Cached functions](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cuda.py#L1992)
 retain the launch settings of the compiler that produced them.
 
 ### Cooperative slice reductions
 
 For a [split slice](ir-reference.md#parakeet.syntax.ir.IndexMap), a
-[CUDA warp](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/slice_cuda.py#L49)
+[CUDA warp](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/slice_cuda.py#L49)
 can process 32 columns together. In fused logistic regression, each lane
 computes part of a row's dot product and updates its own gradient columns.
 The lanes share the row score before computing the gradient. The compiler
@@ -205,7 +206,7 @@ replay and direct launches on the same workload. It keeps direct launches
 when they are consistently faster and reuses the device scratch space in
 either case. Set `PARAKEET_CUDA_GRAPHS_AUTO=0` to disable this comparison
 while keeping graph capture enabled. See the
-[dispatch decision](https://github.com/iskandr/parakeet/blob/v1.55.12/parakeet/backends/cuda_rt.py#L2965).
+[dispatch decision](https://github.com/iskandr/parakeet/blob/v1.55.13/parakeet/backends/cuda_rt.py#L2965).
 
 Within each captured graph segment, Parakeet performs **buffer-level RAW / WAR /
 WAW hazard analysis with transitive reduction** to construct a minimal
