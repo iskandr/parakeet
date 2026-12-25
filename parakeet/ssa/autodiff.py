@@ -4536,7 +4536,7 @@ def _lower_combine_ir_to_ssa(
 
 
 def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
-  """Normalize a 1D ``ssa.Recur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
+  """Normalize a 1-D or N-D axis-aligned ``ssa.Recur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
   assert s.scan_fold is not None
   f = s.scan_fold
   fields: list[ScalarType] = [f.a.type.strong, *(c.a.type.strong for c in f.carries)]
@@ -4553,7 +4553,8 @@ def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
   _lower_combine_ir_to_ssa(f.combine, bvm, {}, step_body)
   comb_main = subst_ssa_expr(f.combined, bvm)
   comb_carries = [subst_ssa_expr(c.combined, bvm) for c in f.carries]
-  is_first = ops.cmp("eq", s.indices[0], ops.ZERO)
+  scan_ax = next((d for d, o in enumerate(s.offsets[0]) if o != 0), 0) if s.offsets else 0
+  is_first = ops.cmp("eq", s.indices[scan_ax], ops.ZERO)
   if f.init is None:
     comb_main = ops.select(is_first, _cast_scalar(f.value, f.a.type.strong), _cast_scalar(comb_main, f.a.type.strong))
   final_carries: list[ir.Expr] = []

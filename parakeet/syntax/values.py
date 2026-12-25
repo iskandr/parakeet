@@ -115,6 +115,8 @@ class PyFunc:
 
   fn: Any  # the function object (any instance sharing the code object)
   cells: dict[str, Any] | None = None  # closure variables as compile-time values
+  defaults: tuple[Any, ...] | None = None  # classified positional defaults for closures
+  kw_defaults: dict[str, Any] | None = None  # classified keyword-only defaults for closures
 
 
 @dataclass(eq=False, slots=True)

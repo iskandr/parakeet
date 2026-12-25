@@ -1096,7 +1096,11 @@ class Elaborator(ArrayMixin):
           cell_values[cname] = Undefined(cname, "is a closure variable that has not been assigned yet")
         else:
           cell_values[cname] = self.value_from_key(ckey, source, pos, cname)
-      return PyFunc(fn, cell_values)
+      def_values = (
+        tuple(self.value_from_key(dk, source, pos, f"def{i}") for i, dk in enumerate(key[4])) if len(key) > 4 else None
+      )
+      kwdef_values = {k: self.value_from_key(vk, source, pos, k) for k, vk in key[5]} if len(key) > 5 else None
+      return PyFunc(fn, cell_values, def_values, kwdef_values)
     if tag == "bm":
       fn_val = self.value_from_key(key[1], source, pos, f"{name}_fn")
       self_val = self.value_from_key(key[2], source, pos, f"{name}_self")
@@ -1622,14 +1626,25 @@ class Elaborator(ArrayMixin):
     # defaults
     if isinstance(fnval, PyFunc):
       fn = fnval.fn
-      n_def = len(fn.__defaults__ or ())
-      first = len(positional) - n_def
-      for i, pname in enumerate(positional):
-        if pname not in env and i >= first:
-          env[pname] = self._default(fn, i - first, None)
-      for pname in kwonly:
-        if pname not in env and fn.__kwdefaults__ and pname in fn.__kwdefaults__:
-          env[pname] = self._default(fn, None, pname)
+      if fnval.defaults is not None:
+        first = len(positional) - len(fnval.defaults)
+        for i, pname in enumerate(positional):
+          if pname not in env and i >= first:
+            env[pname] = fnval.defaults[i - first]
+      else:
+        n_def = len(fn.__defaults__ or ())
+        first = len(positional) - n_def
+        for i, pname in enumerate(positional):
+          if pname not in env and i >= first:
+            env[pname] = self._default(fn, i - first, None)
+      if fnval.kw_defaults is not None:
+        for pname in kwonly:
+          if pname not in env and pname in fnval.kw_defaults:
+            env[pname] = fnval.kw_defaults[pname]
+      else:
+        for pname in kwonly:
+          if pname not in env and fn.__kwdefaults__ and pname in fn.__kwdefaults__:
+            env[pname] = self._default(fn, None, pname)
     else:
       first = len(positional) - len(fnval.defaults)
       for i, pname in enumerate(positional):
@@ -1653,14 +1668,14 @@ class Elaborator(ArrayMixin):
   def _default(self, fn, index, kwname):
     if index is not None:
       obj = fn.__defaults__[index]
-      key = ("default", id(fn.__code__), index)
+      key = ("default", id(fn), index)
 
       def getter(fn=fn, index=index):
         return fn.__defaults__[index]
 
     else:
       obj = fn.__kwdefaults__[kwname]
-      key = ("kwdefault", id(fn.__code__), kwname)
+      key = ("kwdefault", id(fn), kwname)
 
       def getter(fn=fn, kwname=kwname):
         return fn.__kwdefaults__[kwname]

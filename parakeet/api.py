@@ -1147,6 +1147,11 @@ def _passed_leaves(key, leaves: list, pos: list[int], out: list) -> None:
   elif tag == "fn" and isinstance(key[3], tuple):
     for _, k in key[3]:
       _passed_leaves(k, leaves, pos, out)
+    if len(key) > 4:
+      for k in key[4]:
+        _passed_leaves(k, leaves, pos, out)
+      for _, k in key[5]:
+        _passed_leaves(k, leaves, pos, out)
 
 
 class jit:  # noqa: N801 - decorator, lower-case by convention
