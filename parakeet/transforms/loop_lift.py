@@ -56,6 +56,7 @@ from ..syntax.ir import (
   IndexWavefront,
   Load,
   Prim,
+  Release,
   ReleaseScope,
   RtCall,
   ScatterUpdate,
@@ -2801,6 +2802,313 @@ def _try_lift_wavefront(
 
 
 # ---------------------------------------------------------------------------
+# Pre-sizing & lifting unconditional counted ``Vec.append`` loops
+# ---------------------------------------------------------------------------
+
+
+def _match_vec_append_triple(
+  s0: Stmt,
+  s1: Stmt,
+  s2: Stmt,
+) -> tuple[Var, Var, Var, Var, Expr] | None:
+  """Match the exact 3-statement ``vec_append`` sequence emitted by ``elab.vec_append``:
+
+      if vec_len >= vec_cap:
+          ncap = vec_cap * 2
+          nbuf = alloc(T, ncap)
+          for vi in range(0, vec_len, 1):
+              nbuf[vi] = vec_buf[vi]
+          release(vec_keep)
+          vec_keep = nbuf
+          vec_buf = nbuf
+          vec_cap = ncap
+      vec_buf[vec_len] = val
+      vec_len = vec_len + 1
+
+  Returns ``(vec_buf, vec_keep, vec_len, vec_cap, val)`` or ``None``.
+  """
+  if not (isinstance(s0, If) and not s0.orelse and isinstance(s1, Store) and isinstance(s2, Assign)):
+    return None
+  if s1.atomic is not None or s1.atomic_fold is not None:
+    return None
+  if not (isinstance(s0.cond, Prim) and s0.cond.op == "ge" and len(s0.cond.args) == 2):
+    return None
+  vec_len, vec_cap = s0.cond.args
+  if not (isinstance(vec_len, Var) and isinstance(vec_cap, Var)):
+    return None
+  if not (isinstance(s1.index, Var) and s1.index.uid == vec_len.uid):
+    return None
+  vec_buf = s1.buf
+  if not (
+    s2.var.uid == vec_len.uid
+    and isinstance(s2.value, Prim)
+    and s2.value.op == "add"
+    and len(s2.value.args) == 2
+    and isinstance(s2.value.args[0], Var)
+    and s2.value.args[0].uid == vec_len.uid
+    and _is_const_int(s2.value.args[1], 1)
+  ):
+    return None
+  tb = [t for t in s0.then if not isinstance(t, (Comment, ReleaseScope))]
+  if len(tb) != 7:
+    return None
+  t_ncap, t_alloc, t_copy, t_rel, t_keep, t_buf, t_cap = tb
+  if not (
+    isinstance(t_ncap, Assign)
+    and isinstance(t_ncap.value, Prim)
+    and t_ncap.value.op == "mul"
+    and len(t_ncap.value.args) == 2
+    and isinstance(t_ncap.value.args[0], Var)
+    and t_ncap.value.args[0].uid == vec_cap.uid
+    and _is_const_int(t_ncap.value.args[1], 2)
+  ):
+    return None
+  ncap = t_ncap.var
+  if not (isinstance(t_alloc, Alloc) and isinstance(t_alloc.count, Var) and t_alloc.count.uid == ncap.uid):
+    return None
+  nbuf = t_alloc.var
+  if nbuf.type != vec_buf.type:
+    return None
+  if not (
+    isinstance(t_copy, ForRange)
+    and _is_const_int(t_copy.start, 0)
+    and isinstance(t_copy.stop, Var)
+    and t_copy.stop.uid == vec_len.uid
+    and _is_const_int(t_copy.step, 1)
+  ):
+    return None
+  cbody = [t for t in t_copy.body if not isinstance(t, (Comment, ReleaseScope))]
+  if not (
+    len(cbody) == 1
+    and isinstance(cbody[0], Store)
+    and cbody[0].buf.uid == nbuf.uid
+    and isinstance(cbody[0].index, Var)
+    and cbody[0].index.uid == t_copy.var.uid
+    and isinstance(cbody[0].value, Load)
+    and cbody[0].value.buf.uid == vec_buf.uid
+    and isinstance(cbody[0].value.index, Var)
+    and cbody[0].value.index.uid == t_copy.var.uid
+  ):
+    return None
+  if not isinstance(t_rel, Release):
+    return None
+  vec_keep = t_rel.var
+  if not (
+    isinstance(t_keep, Assign)
+    and t_keep.var.uid == vec_keep.uid
+    and isinstance(t_keep.value, Var)
+    and t_keep.value.uid == nbuf.uid
+    and isinstance(t_buf, Assign)
+    and t_buf.var.uid == vec_buf.uid
+    and isinstance(t_buf.value, Var)
+    and t_buf.value.uid == nbuf.uid
+    and isinstance(t_cap, Assign)
+    and t_cap.var.uid == vec_cap.uid
+    and isinstance(t_cap.value, Var)
+    and t_cap.value.uid == ncap.uid
+  ):
+    return None
+  return vec_buf, vec_keep, vec_len, vec_cap, s1.value
+
+
+def _find_fresh_vec_init(
+  out: list[Stmt],
+  vec_buf: Var,
+  vec_keep: Var,
+  vec_len: Var,
+  vec_cap: Var,
+) -> tuple[int, int, int, int] | None:
+  """If ``(vec_buf, vec_keep, vec_len, vec_cap)`` were freshly allocated in ``out``
+  with ``len == 0`` and never referenced since, return their statement indices in ``out``."""
+  # Track single-def constant aliases (e.g. SSA bufferization's ``vec_cap_13_387 = 8; vec_cap_13 = vec_cap_13_387``).
+  const_defs: dict[int, int | None] = {}
+  for st in out:
+    if isinstance(st, Assign) and not isinstance(st.var.type, BufType):
+      uid = st.var.uid
+      if uid in const_defs:
+        const_defs[uid] = None
+      elif isinstance(st.value, Const) and not isinstance(st.value.value, bool):
+        try:
+          const_defs[uid] = int(st.value.value)
+        except (TypeError, ValueError):
+          const_defs[uid] = None
+      else:
+        const_defs[uid] = None
+
+  def _resolves_const(expr: Expr, val: int) -> bool:
+    if _is_const_int(expr, val):
+      return True
+    return isinstance(expr, Var) and const_defs.get(expr.uid) == val
+
+  v_uids = {vec_buf.uid, vec_keep.uid, vec_len.uid, vec_cap.uid}
+  idx_alloc = idx_keep = idx_cap = idx_len = -1
+  for i in range(len(out) - 1, -1, -1):
+    st = out[i]
+    if isinstance(st, Alloc) and st.var.uid == vec_buf.uid and _resolves_const(st.count, 8):
+      idx_alloc = i
+      break
+    if (
+      isinstance(st, Assign)
+      and st.var.uid == vec_keep.uid
+      and isinstance(st.value, Var)
+      and st.value.uid == vec_buf.uid
+      and idx_keep < 0
+    ):
+      idx_keep = i
+      continue
+    if isinstance(st, Assign) and st.var.uid == vec_cap.uid and _resolves_const(st.value, 8) and idx_cap < 0:
+      idx_cap = i
+      continue
+    if isinstance(st, Assign) and st.var.uid == vec_len.uid and _resolves_const(st.value, 0) and idx_len < 0:
+      idx_len = i
+      continue
+    # Any other reference to the vector's state disqualifies fresh-init hoisting.
+    if _used_var_uids_stmts([st]) & v_uids:
+      return None
+    for sub in ir.walk_stmts([st]):
+      if isinstance(sub, Assign) and sub.var.uid in v_uids:
+        return None
+      if isinstance(sub, Store) and sub.buf.uid in v_uids:
+        return None
+      if isinstance(sub, (Alloc, Release)) and sub.var.uid in v_uids:
+        return None
+  if idx_alloc < 0 or idx_keep < 0 or idx_cap < 0 or idx_len < 0:
+    return None
+  if not (idx_alloc < idx_keep and idx_alloc < idx_cap and idx_alloc < idx_len):
+    return None
+  return idx_alloc, idx_keep, idx_cap, idx_len
+
+
+def _try_presize_vec_appends(
+  out: list[Stmt],
+  loop: ForRange,
+  cur_vars: dict[int, Var],
+  alloc_map: dict[int, Alloc],
+) -> tuple[list[Stmt], list[Stmt]] | None:
+  """Hoist capacity reservation out of a counted ``ForRange`` whose body performs
+  unconditional ``vec_append``s, eliminating per-iteration doubling reallocations
+  and turning the loop into a pure DOALL ``IndexMap`` candidate.
+
+  Mutates ``out`` (only when removing fresh 8-element inits that are moved to
+  ``pre_stmts``) and ``loop.body`` in place; returns ``(pre_stmts, post_stmts)``
+  or ``None`` if no eligible ``vec_append`` triples were found.
+  """
+  if not _is_const_int(loop.step, 1):
+    return None
+  raw_body = [s for s in loop.body if not isinstance(s, (Comment, ReleaseScope))]
+  if len(raw_body) < 3 or _has_forbidden_control(raw_body):
+    return None
+  # Scan top-level body for vec_append triples.
+  matches: list[tuple[int, Var, Var, Var, Var, Expr]] = []
+  seen_bufs: set[int] = set()
+  i = 0
+  while i + 2 < len(raw_body):
+    m = _match_vec_append_triple(raw_body[i], raw_body[i + 1], raw_body[i + 2])
+    if m is not None:
+      vb, vk, vl, vc, val = m
+      if vb.uid in seen_bufs:
+        return None  # multiple appends to same vec in one iteration
+      seen_bufs.add(vb.uid)
+      matches.append((i, vb, vk, vl, vc, val))
+      i += 3
+      continue
+    i += 1
+  if not matches:
+    return None
+
+  matched_pos = {p for pos, *_ in matches for p in (pos, pos + 1, pos + 2)}
+  all_vec_uids = {u for _, vb, vk, vl, vc, _ in matches for u in (vb.uid, vk.uid, vl.uid, vc.uid)}
+  # Ensure none of the matched vector variables are referenced anywhere outside their triple.
+  for idx, st in enumerate(raw_body):
+    if idx in matched_pos:
+      continue
+    if _used_var_uids_stmts([st]) & all_vec_uids:
+      return None
+    for sub in ir.walk_stmts([st]):
+      if isinstance(sub, Assign) and sub.var.uid in all_vec_uids:
+        return None
+      if isinstance(sub, Store) and sub.buf.uid in all_vec_uids:
+        return None
+      if isinstance(sub, (Alloc, Release)) and sub.var.uid in all_vec_uids:
+        return None
+  for _, _, _, _, _, val in matches:
+    if _used_var_uids_expr(val) & all_vec_uids:
+      return None
+
+  is_zero_start = _is_const_int(loop.start, 0)
+  n_iter = Var("vec_n", I)
+  n_expr = imax(loop.stop, ZERO) if is_zero_start else imax(isub(loop.stop, loop.start), ZERO)
+  pre_stmts: list[Stmt] = [Assign(n_iter, n_expr)]
+  post_stmts: list[Stmt] = []
+  drop_out_indices: set[int] = set()
+  store_by_pos: dict[int, Store] = {}
+  iv_off: Expr = loop.var if is_zero_start else isub(loop.var, loop.start)
+
+  for pos, vb, vk, vl, vc, val in matches:
+    fresh = _find_fresh_vec_init(out, vb, vk, vl, vc)
+    if fresh is not None:
+      drop_out_indices.update(fresh)
+      cap_v = Var("vec_icap", I)
+      new_alloc = Alloc(vb, cap_v, zero=False)
+      alloc_map[vb.uid] = new_alloc
+      pre_stmts.extend(
+        [
+          Assign(cap_v, imax(n_iter, Const(8, I))),
+          new_alloc,
+          Assign(vk, vb),
+          Assign(vc, cap_v),
+        ]
+      )
+      store_by_pos[pos] = Store(vb, iv_off, val)
+      post_stmts.append(Assign(vl, n_iter))
+    else:
+      base_v = Var("vec_base", I)
+      need_v = Var("vec_need", I)
+      ncap_v = Var("vec_ncap", I)
+      nbuf_v = Var("vec_nbuf", vb.type)
+      vi = Var("vi", I)
+      cp_sc = Scope("loop")
+      grow_blk: list[Stmt] = [
+        Assign(ncap_v, imax(need_v, imul(vc, Const(2, I)))),
+        Alloc(nbuf_v, ncap_v, zero=False),
+        ForRange(vi, ZERO, base_v, ONE, [Store(nbuf_v, vi, Load(vb, vi)), ReleaseScope(cp_sc)], cp_sc, simd=True),
+        Release(vk),
+        Assign(vk, nbuf_v),
+        Assign(vb, nbuf_v),
+        Assign(vc, ncap_v),
+      ]
+      pre_stmts.extend(
+        [
+          Assign(base_v, vl),
+          Assign(need_v, iadd(base_v, n_iter)),
+          If(cmp("gt", need_v, vc), grow_blk, []),
+        ]
+      )
+      store_by_pos[pos] = Store(vb, iadd(base_v, iv_off), val)
+      post_stmts.append(Assign(vl, need_v))
+
+  if drop_out_indices:
+    out[:] = [st for idx, st in enumerate(out) if idx not in drop_out_indices]
+
+  new_body: list[Stmt] = []
+  idx = 0
+  while idx < len(raw_body):
+    if idx in store_by_pos:
+      new_body.append(store_by_pos[idx])
+      idx += 3
+    else:
+      new_body.append(raw_body[idx])
+      idx += 1
+  if loop.scope.owned:
+    new_body.append(ReleaseScope(loop.scope))
+  else:
+    new_body.append(ReleaseScope(loop.scope))
+  loop.body = new_body
+  cur_vars.update(_assigned_vars(pre_stmts))
+  return pre_stmts, post_stmts
+
+
+# ---------------------------------------------------------------------------
 # Bottom-up block driver
 # ---------------------------------------------------------------------------
 
@@ -2870,6 +3178,16 @@ def _lift_block(
         s.body, fn, s.scope, sub_vars, loop_live, buffers, alloc_map, facts.fork(), in_parallel, changed_flag
       )
 
+      # 0. Pre-size unconditional counted Vec.append loops so DOALL can lift them to IndexMap
+      vec_pre_post = _try_presize_vec_appends(out, s, cur_vars, alloc_map)
+      vec_post: list[Stmt] = []
+      if vec_pre_post is not None:
+        if changed_flag is not None:
+          changed_flag[0] = True
+        v_pre, vec_post = vec_pre_post
+        out.extend(v_pre)
+        cur_vars.update(_assigned_vars(v_pre))
+
       # Now try lifting this ForRange:
       # 1. Indexed associative scatter (h[idx[i]] += val[i])
       lifted = _try_lift_scatter(s, fn, owner, cur_vars, live_after, buffers, alloc_map, facts, in_parallel)
@@ -2877,7 +3195,9 @@ def _lift_block(
         if changed_flag is not None:
           changed_flag[0] = True
         out.extend(lifted)
+        out.extend(vec_post)
         cur_vars.update(_assigned_vars(lifted))
+        cur_vars.update(_assigned_vars(vec_post))
         continue
 
       # 2. Associative scalar / multi / argmin-argmax reduction
@@ -2888,7 +3208,9 @@ def _lift_block(
         keep_n, repl = red_res
         out = out[:keep_n]
         out.extend(repl)
+        out.extend(vec_post)
         cur_vars.update(_assigned_vars(repl))
+        cur_vars.update(_assigned_vars(vec_post))
         continue
 
       # 3. DOALL independent parallel loop
@@ -2901,7 +3223,9 @@ def _lift_block(
           if collapsed is not None:
             doall = [*doall[:-1], *collapsed]
         out.extend(doall)
+        out.extend(vec_post)
         cur_vars.update(_assigned_vars(doall))
+        cur_vars.update(_assigned_vars(vec_post))
         continue
 
       # 4. Canonical N-D single- or multi-buffer causal DP nest -> IndexWavefront
@@ -2917,11 +3241,14 @@ def _lift_block(
           del out[d_idx]
         stmts[k + 1 :] = post_slice
         out.extend(repl)
+        out.extend(vec_post)
         cur_vars.update(_assigned_vars(repl))
+        cur_vars.update(_assigned_vars(vec_post))
         continue
 
       out.append(s)
-      cur_vars.update(_assigned_vars([s]))
+      out.extend(vec_post)
+      cur_vars.update(_assigned_vars([s, *vec_post]))
       continue
 
     out.append(s)
