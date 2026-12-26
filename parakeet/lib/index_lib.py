@@ -110,7 +110,7 @@ def _argsort_1d(el, lane: ArrayVal) -> ArrayVal:
   if lane.rank == 0:
     out = el.alloc_array(Int64, (ONE,), zero=True, label="order")
     if hasattr(el, "_perm_upper"):
-      el._perm_upper[out.buf.uid] = (ONE, el.get_roots(out))
+      el._perm_upper[out.buf.uid] = (ONE, el.get_roots(out), el.loop_depth)
     return out
   if lane.rank != 1:
     lane = el.flat_view(lane)
@@ -133,7 +133,65 @@ def _argsort_1d(el, lane: ArrayVal) -> ArrayVal:
   )
   el.record_store(out)
   if hasattr(el, "_perm_upper"):
-    el._perm_upper[out.buf.uid] = (n, el.get_roots(out))
+    el._perm_upper[out.buf.uid] = (n, el.get_roots(out), el.loop_depth)
+  return out
+
+
+def scatter_permutation(order, values):
+  """Write ``values[k]`` into ``out[order[k]]`` where ``order`` is a permutation of ``0..n-1``."""
+  ord_arr = np.asarray(order, dtype=np.intp)
+  val_arr = np.asarray(values)
+  if ord_arr.ndim != 1 or val_arr.ndim != 1:
+    raise ValueError("scatter_permutation() requires 1-D order and values arrays")
+  if ord_arr.shape[0] != val_arr.shape[0]:
+    raise ValueError("scatter_permutation() requires order and values to have the same length")
+  if ord_arr.size and (int(ord_arr.min()) < 0 or int(ord_arr.max()) >= ord_arr.shape[0]):
+    raise IndexError("scatter_permutation() index out of bounds")
+  out = np.empty(val_arr.shape[0], dtype=val_arr.dtype)
+  out[ord_arr] = val_arr
+  return out
+
+
+@register(scatter_permutation)
+def _scatter_permutation_staged(el, order, values):
+  ord_arr = el.as_array(order, "order")
+  val_arr = el.as_array(values, "values")
+  if ord_arr.rank != 1 or val_arr.rank != 1:
+    raise el.error(TypeInferenceError, "scatter_permutation() requires 1-D order and values arrays")
+  if ord_arr.elt.kind not in "iu":
+    raise el.error(TypeInferenceError, "scatter_permutation() order must be an integer array")
+  n = val_arr.shape[0]
+  if not el.dim_equal(ord_arr.shape[0], n):
+    el.check(
+      cmp("eq", ord_arr.shape[0], n),
+      "ValueError",
+      "scatter_permutation() requires order and values to have the same length",
+    )
+  if ord_arr.buf is None and ord_arr.cost > 24:
+    ord_arr = el.as_concrete(ord_arr)
+  el.consume(ord_arr)
+  el.consume(val_arr)
+  out = el.alloc_array(val_arr.elt, (n,), label="perm_out")
+  perm_upper = getattr(el, "_perm_upper", {})
+  proven_perm = False
+  if ord_arr.buf is not None and ord_arr.buf.uid in perm_upper:
+    p_n, _, p_depth = perm_upper[ord_arr.buf.uid]
+    if p_depth == el.loop_depth and el.dim_equal(p_n, n):
+      proven_perm = True
+  check_bounds = el.options.bounds_check and not proven_perm
+
+  def _body(idx):
+    k = idx[0]
+    dst = cast(el.elem(ord_arr, (k,)), I)
+    if check_bounds:
+      el.check(
+        ops.land(cmp("ge", dst, ZERO), cmp("lt", dst, n)),
+        "IndexError",
+        "scatter_permutation() index out of bounds",
+      )
+    el.emit(Store(out.buf, dst, el.elem(val_arr, (k,))))
+
+  el.index_map((n,), _body, ordered=False)
   return out
 
 
