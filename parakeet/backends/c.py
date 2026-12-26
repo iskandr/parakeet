@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass, field
 
 from ..config import config
-from ..ndtypes import BufType, ScalarType
+from ..ndtypes import Bool, BufType, ScalarType
 from ..syntax import ir
 from ..syntax.clone import subst_expr
 from . import toolchain
@@ -1094,13 +1094,18 @@ class HostEmitter(CFamilyEmitter):
       return
     super().assign(s, out, pad)
 
+  def buf_ctype(self, t: ScalarType) -> str:
+    """Use ``uint8_t*`` for host ``Bool`` buffers (ABI-identical to NumPy ``bool_``
+    with 1-byte 0/1 elements, avoiding C99 ``_Bool*`` GCC auto-vectorization stalls)."""
+    return "uint8_t" if t is Bool else self.ctype(t)
+
   def _needs_d(self, uid: int) -> bool:
     return self.nesting > 0 or self._need_data_ptr is None or uid in self._need_data_ptr
 
   def data(self, buf: ir.Var) -> str:
     if self._needs_d(buf.uid):
       return f"{buf.name}_d"
-    ct = self.ctype(buf.type.elt)
+    ct = self.buf_ctype(buf.type.elt)
     return f"(({ct}*)({buf.name} ? {buf.name}->data : NULL))"
 
   def _compute_need_data_ptr(self, stmts: list[ir.Stmt]) -> set[int]:
@@ -1167,7 +1172,7 @@ class HostEmitter(CFamilyEmitter):
 
   def alloc(self, s: ir.Alloc, out: list[str], pad: str) -> None:
     name = s.var.name
-    ct = self.ctype(s.var.type.elt)
+    ct = self.buf_ctype(s.var.type.elt)
     need_d = self._needs_d(s.var.uid)
     hoist = self._hoisted_scratch.get(s.var.uid)
     if hoist is not None:
@@ -1212,6 +1217,17 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}if (PARAKEET_UNLIKELY(!{name})) goto {self.fail_label};")
     if need_d:
       out.append(f"{pad}{name}_d = ({ct}*){name}->data;")
+
+  def store(self, s: ir.Store, out: list[str], pad: str) -> None:
+    if s.buf.type.elt is Bool and self._simd_depth > 0 and s.atomic is None:
+      saved = self._bool_u8_mode
+      self._bool_u8_mode = True
+      try:
+        super().store(s, out, pad)
+      finally:
+        self._bool_u8_mode = saved
+      return
+    super().store(s, out, pad)
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
     from .monoid_reduce_gpu import emit_host_atomic_store
@@ -1350,18 +1366,17 @@ class HostEmitter(CFamilyEmitter):
     t = v.type
     if isinstance(t, BufType):
       need_d = self._needs_d(v.uid)
+      bct = self.buf_ctype(t.elt)
       if v.uid in self.stack_bufs:
-        out.append(f"{pad}{self.ctype(t.elt)} {v.name}_d[{self.stack_bufs[v.uid]}];")
+        out.append(f"{pad}{bct} {v.name}_d[{self.stack_bufs[v.uid]}];")
       elif v.uid in self.dev_only_bufs and not self.nesting:
         if need_d:
-          out.append(
-            f"{pad}parakeet_buf {v.name}_s; parakeet_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;"
-          )
+          out.append(f"{pad}parakeet_buf {v.name}_s; parakeet_buf* {v.name} = NULL; {bct}* {v.name}_d = NULL;")
         else:
           out.append(f"{pad}parakeet_buf {v.name}_s; parakeet_buf* {v.name} = NULL;")
       else:
         if need_d:
-          out.append(f"{pad}parakeet_buf* {v.name} = NULL; {self.ctype(t.elt)}* {v.name}_d = NULL;")
+          out.append(f"{pad}parakeet_buf* {v.name} = NULL; {bct}* {v.name}_d = NULL;")
         else:
           out.append(f"{pad}parakeet_buf* {v.name} = NULL;")
     elif t.kind == "b":
@@ -2089,7 +2104,7 @@ class HostEmitter(CFamilyEmitter):
       ctx_lines = ["typedef struct {", "  parakeet_call* rt;", "  int64_t total;", "  int64_t csize;"]
       for v in free:
         if isinstance(v.type, BufType):
-          ctx_lines.append(f"  parakeet_buf* {v.name}; {self.ctype(v.type.elt)}* {v.name}_d;")
+          ctx_lines.append(f"  parakeet_buf* {v.name}; {self.buf_ctype(v.type.elt)}* {v.name}_d;")
         else:
           ctx_lines.append(f"  {self.ctype(v.type)} {v.name};")
       ctx_lines.append(f"}} parakeet_ctx_{k};")
@@ -2128,7 +2143,7 @@ class HostEmitter(CFamilyEmitter):
         elif self._needs_d(v.uid):
           out.append(f"{pad}  c.{name} = {v.name}; c.{name}_d = {v.name}_d;")
         else:
-          ct = self.ctype(v.type.elt)
+          ct = self.buf_ctype(v.type.elt)
           out.append(f"{pad}  c.{name} = {v.name}; c.{name}_d = ({ct}*)({v.name} ? {v.name}->data : NULL);")
       else:
         out.append(f"{pad}  c.{name} = {v.name};")
@@ -2196,7 +2211,7 @@ class HostEmitter(CFamilyEmitter):
     lines.append("  parakeet_call* rt = ctx->rt;")
     for v in free:
       if isinstance(v.type, BufType):
-        ct = self.ctype(v.type.elt)
+        ct = self.buf_ctype(v.type.elt)
         rq = " PARAKEET_RESTRICT" if v.uid in restrict_uids else ""
         lines.append(f"  parakeet_buf* const {v.name} = ctx->{v.name}; {ct}*{rq} const {v.name}_d = ctx->{v.name}_d;")
       else:
@@ -2231,7 +2246,7 @@ class HostEmitter(CFamilyEmitter):
             lines.append(f"    if ({' && '.join(g_conds)}) {{")
           for a_st, cnt_c in group:
             aname = a_st.var.name
-            act = self.ctype(a_st.var.type.elt)
+            act = self.buf_ctype(a_st.var.type.elt)
             lines.append(f"{hpad}{aname} = parakeet_alloc(rt, {cnt_c}, sizeof({act}), 0);")
             lines.append(f"{hpad}if (PARAKEET_UNLIKELY(!{aname})) goto {self.fail_label};")
             lines.append(f"{hpad}{aname}_d = ({act}*){aname}->data;")
@@ -2737,7 +2752,7 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}if (PARAKEET_UNLIKELY(parakeet_sub_{s.sub_idx}({', '.join(args)}))) goto {self.fail_label};")
     for v in s.outs:
       if isinstance(v.type, BufType) and self._needs_d(v.uid):
-        ct = self.ctype(v.type.elt)
+        ct = self.buf_ctype(v.type.elt)
         out.append(f"{pad}{v.name}_d = ({ct}*)({v.name} ? {v.name}->data : NULL);")
 
   def _emit_subfunction(self, sub_idx: int, sub: ir.Function) -> None:
@@ -2759,7 +2774,7 @@ class HostEmitter(CFamilyEmitter):
         assert isinstance(p, ir.Var)
         param_uids.add(p.uid)
         if isinstance(p.type, BufType):
-          ct = self.ctype(p.type.elt)
+          ct = self.buf_ctype(p.type.elt)
           sig_params.append(f"parakeet_buf* {p.name}")
           if self._needs_d(p.uid):
             head.append(f"  {ct}* {p.name}_d = ({ct}*)({p.name} ? {p.name}->data : NULL);")
@@ -3009,7 +3024,7 @@ class HostEmitter(CFamilyEmitter):
     for p in fn.params:
       if isinstance(p, ir.ArrayParam):
         elt = p.buf.type.elt
-        ct = self.ctype(elt)
+        ct = self.buf_ctype(elt)
         name = p.buf.name
         head.append(
           f"  parakeet_buf {name}_ext = {{ (void*)(intptr_t)ia[{i_pos}], ia[{i_pos + 1}], 1, PARAKEET_EXTERNAL }};"
@@ -3137,7 +3152,7 @@ class HostEmitter(CFamilyEmitter):
       finish_fn.append(f"  rt->dev_live = (int)io[{dev_live_slot}]; rt->blas_ctrl = (void*)(intptr_t)ia[11];")
       for v, kind, slot in post_save_slots:
         if isinstance(v.type, BufType):
-          ct = self.ctype(v.type.elt)
+          ct = self.buf_ctype(v.type.elt)
           finish_fn.append(f"  parakeet_buf* {v.name} = (parakeet_buf*)(intptr_t)io[{slot}];")
           finish_fn.append(f"  {ct}* {v.name}_d = {v.name} ? ({ct}*){v.name}->data : NULL;")
         elif kind == "f":
@@ -3246,7 +3261,7 @@ def _compile_lazy_cpu_fallback_worker(
   ]
   for v in free:
     if isinstance(v.type, BufType):
-      ct = em.ctype(v.type.elt)
+      ct = em.buf_ctype(v.type.elt)
       exec_lines.append(
         f"  if (c->{v.name}) {{ "
         f"if (PARAKEET_UNLIKELY(c->{v.name}->flags & PARAKEET_DEV_ONLY)) parakeet_ensure_host(rt, c->{v.name}); "
@@ -3260,7 +3275,7 @@ def _compile_lazy_cpu_fallback_worker(
     exec_lines.append(f"  if (c->{b.name}) c->{b.name}->flags &= ~PARAKEET_UNTOUCHED;")
   for v in free:
     if isinstance(v.type, BufType):
-      ct = em.ctype(v.type.elt)
+      ct = em.buf_ctype(v.type.elt)
       exec_lines.append(f"  if (c->{v.name}) c->{v.name}_d = ({ct}*)c->{v.name}->data;")
   if needs_st_blas:
     exec_lines.append("  int parakeet_st_blas = (nchunks > 1 && rt->nthreads > 1 && rt->parfor);")
