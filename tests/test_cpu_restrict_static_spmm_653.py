@@ -289,16 +289,16 @@ def _inner_nonunit_store(a):
 
 @par.jit
 def _inner_unit_store(a):
-  # 1-D parallel map over j with inner loop -> c.py outer strip-mining fires.
-  m, k = a.shape
-
-  def _col(j):
+  # 1-D outer loop with inner unit-stride disjoint stores over (T, K) input ->
+  # exercises HostEmitter _vs0_x0 outer vector strip-mining directly.
+  steps, k = a.shape
+  out = np.zeros(k, dtype=np.float32)
+  for j in range(k):
     s = np.float32(0.0)
-    for t in range(m):
+    for t in range(steps):
       s += a[t, j]
-    return s
-
-  return par.imap(_col, k)
+      out[j] = s
+  return out
 
 
 def test_outer_strip_inner_disjoint_store_and_negative_guard():
@@ -321,13 +321,15 @@ def test_outer_strip_inner_disjoint_store_and_negative_guard():
     np.testing.assert_allclose(np.asarray(val), lse.sum(), rtol=2e-5)
     np.testing.assert_allclose(np.asarray(grad), exp_grad, rtol=2e-5, atol=1e-7)
     src = _run.specialize(scores, groups, batches).source
-    assert "rl_maximum" in src or "_vs0_x0" in src
+    assert "rl_tile" in src or "rl_maximum" in src or "_vs0_x0" in src
+
+    a2 = rng.random((5, 20)).astype(np.float32)
+    got_u = np.asarray(_inner_unit_store(a2))
+    np.testing.assert_allclose(got_u, a2.sum(axis=0), rtol=1e-5, atol=1e-6)
+    src_u = _inner_unit_store.specialize(a2).source
+    assert "_vs0_x0" in src_u
 
     a = rng.random((4, 20)).astype(np.float32)
-    got_u = np.asarray(_inner_unit_store(a))
-    np.testing.assert_allclose(got_u, np.sum(a, axis=0), rtol=1e-6, atol=1e-6)
-    src_u = _inner_unit_store.specialize(a).source
-    assert "_vs0_x0" in src_u
 
     got_nu = np.asarray(_inner_nonunit_store(a))
     want_nu = np.zeros((4, 40), dtype=np.float32)

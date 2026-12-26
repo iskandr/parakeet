@@ -593,29 +593,55 @@ def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_fl
   return ops.land(cmp("gt", total, ONE), cmp("ge", scaled, cap))
 
 
+def _decode_row_outer_coords(
+  tlp: Loops,
+  row: Var,
+  outer_dims: tuple[Var, ...],
+  outer_vars: tuple[Var, ...],
+) -> dict[int, Expr]:
+  """Map ``row`` in ``[0, prod(outer_dims))`` to ``outer_vars`` with zero div/mod in the 2-D case.
+
+  Soundness: the enclosing tile loop only executes when ``prod(outer_dims) > 0``, so every
+  ``outer_dims[m]`` is strictly positive whenever division runs.
+  """
+  if len(outer_vars) == 1:
+    return {outer_vars[0].uid: row}
+  rem: Expr = row
+  decoded: list[Expr | None] = [None] * len(outer_vars)
+  for m in range(len(outer_vars) - 1, 0, -1):
+    dm = outer_dims[m]
+    q = tlp.tmp(idiv(rem, dm), f"ro_q{m}")
+    r = tlp.tmp(isub(rem, imul(q, dm)), f"ro_r{m}")
+    decoded[m] = r
+    rem = q
+  decoded[0] = rem
+  return {v.uid: d for v, d in zip(outer_vars, decoded) if d is not None}
+
+
 def _try_cpu_row_outer_reduce_map(
   lp: Loops,
   s: ir.IndexMap,
   *,
   target=None,
 ) -> bool:
-  """Interchange a 2-D CPU parallel ``IndexMap((N, K), (i, j))`` containing an inner
-  1-D ``IndexReduce`` whose bounds and prefix loads/checks are ``j``-invariant while its
-  inner loads stride contiguously along ``j`` (e.g. CSR SpMM, GNN message passing, and
-  arbitrary user-defined fold combiners over sparse/ragged neighbor lists).
+  """Interchange an N-D (rank >= 2) CPU parallel ``IndexMap((*outer, K), (*outer_idx, j))``
+  containing an inner 1-D ``IndexReduce`` whose bounds and prefix loads/checks are
+  ``j``-invariant while its inner loads stride contiguously along ``j`` (e.g. 2-D/batched
+  CSR SpMM, GNN message passing, and arbitrary user-defined fold combiners over sparse/ragged
+  neighbor lists).
 
-  For each row ``i`` and L1-resident column tile ``[j0, j0 + JB)``, hoists ``j``-invariant
-  loads and bounds checks out of the ``j`` loop and executes ``p`` outside ``j`` into a
-  stack-allocated tile buffer ``acc[JB]``. Preserves exact per-lane ``p`` evaluation order
-  (bit-for-bit identical floating-point results for arbitrary non-associative combiners)
-  while exposing unit-stride SIMD over ``j`` and leaving GPU lowering untouched.
+  For each flattened outer coordinate and L1-resident column tile ``[j0, j0 + JB)``, hoists
+  ``j``-invariant loads and bounds checks out of the ``j`` loop and executes ``p`` outside
+  ``j`` into a stack-allocated tile buffer ``acc[JB]``. Preserves exact per-lane ``p``
+  evaluation order (bit-for-bit identical floating-point results for arbitrary non-associative
+  combiners) while exposing unit-stride SIMD over ``j`` and leaving GPU lowering untouched.
   """
   is_cpu = target is None or not target.is_gpu
   if (
     not is_cpu
     or s.ordered
     or not _is_parallel(s)
-    or len(s.shape) != 2
+    or len(s.shape) < 2
     or s.warp_reduce is not None
     or s.column_reduce is not None
     or s.block_resident is not None
@@ -623,7 +649,8 @@ def _try_cpu_row_outer_reduce_map(
   ):
     return False
 
-  i_var, j_var = s.index
+  outer_vars = s.index[:-1]
+  j_var = s.index[-1]
   j_uid = j_var.uid
 
   # Split s.body into pre_stmts, one 1-D IndexReduce, and post_stmts.
@@ -794,9 +821,10 @@ def _try_cpu_row_outer_reduce_map(
   if post_write_bufs & read_bufs:
     return False
 
-  # Emit L1-tiled row-outer parallel loop: parallelize across (N, n_jtiles).
-  n_dim = lp.tmp(s.shape[0], "n")
-  k_dim = lp.tmp(s.shape[1], "k")
+  # Emit L1-tiled row-outer parallel loop: parallelize across (prod(outer), n_jtiles).
+  outer_dims = tuple(lp.tmp(d, f"od{m}") for m, d in enumerate(s.shape[:-1]))
+  n_dim = outer_dims[0] if len(outer_dims) == 1 else lp.tmp(iprod(outer_dims), "on")
+  k_dim = lp.tmp(s.shape[-1], "k")
   max_bits = max((t.bits for f in red.folds for t in (f.a.type, *(cy.a.type for cy in f.carries))), default=32)
   jb = 64 if max_bits > 32 else 128
   jb_c = Const(jb, I)
@@ -837,7 +865,8 @@ def _try_cpu_row_outer_reduce_map(
     mlp.emit(Assign(jlen, imin(jb_c, isub(k_dim, j0_m))))
     tlp.emit(If(cmp("eq", n_jtiles, ONE), one_tile_blk, multi_tile_blk))
 
-    pre_c = Cloner({i_var.uid: row}, home=inner.owner)
+    outer_subst = _decode_row_outer_coords(tlp, row, outer_dims, outer_vars)
+    pre_c = Cloner(outer_subst, home=inner.owner)
     tile_blk.extend(pre_c.block(pre_stmts))
     red_n = tlp.tmp(pre_c.expr(red.shape[0]), "ro_n")
 
@@ -929,14 +958,14 @@ def _try_cpu_row_outer_loop_map(
   *,
   target=None,
 ) -> bool:
-  """Interchange a 2-D CPU parallel ``IndexMap((N, K), (i, j))`` containing one or more
-  sequential ``ForRange`` loops (and optional ``j``-invariant ``If`` guards) whose bounds
-  are ``j``-invariant while inner loads/stores stride contiguously along ``j``.
+  """Interchange an N-D (rank >= 2) CPU parallel ``IndexMap((*outer, K), (*outer_idx, j))``
+  containing one or more sequential ``ForRange`` / 1-D ``IndexMap`` loops (and optional
+  ``j``-invariant ``If`` / ``Check`` statements) whose bounds are ``j``-invariant while inner
+  loads/stores stride contiguously along ``j``.
 
-  Applies generally to segmented normalization (``segmented_logsumexp``,
-  ``nested_segmented_logsumexp``, ``segmented_softmax``, ``segmented_log_softmax``),
-  ``segmented_scan``, ``segmented_reduce``, and arbitrary user-defined ``par.imap`` kernels
-  with row-wise inner loops: hoists ``j``-invariant setup outside ``j`` and strip-mines ``j``
+  Applies generally to 2-D and higher-rank segmented normalization, ``segmented_scan``,
+  ``segmented_reduce``, batched ragged kernels, and arbitrary user-defined ``par.imap``
+  nests: hoists ``j``-invariant setup and bounds checks outside ``j`` and strip-mines ``j``
   into L1-resident stack tiles ``[j0, j0 + JB)`` with unit-stride SIMD inner loops while
   leaving GPU lowering untouched.
   """
@@ -945,7 +974,7 @@ def _try_cpu_row_outer_loop_map(
     not is_cpu
     or s.ordered
     or not _is_parallel(s)
-    or len(s.shape) != 2
+    or len(s.shape) < 2
     or s.warp_reduce is not None
     or s.column_reduce is not None
     or s.block_resident is not None
@@ -953,7 +982,8 @@ def _try_cpu_row_outer_loop_map(
   ):
     return False
 
-  i_var, j_var = s.index
+  outer_vars = s.index[:-1]
+  j_var = s.index[-1]
   j_uid = j_var.uid
 
   def _mentions_any(e: Expr, uids: set[int]) -> bool:
@@ -974,8 +1004,7 @@ def _try_cpu_row_outer_loop_map(
     return False
 
   # 1. Split leading j-invariant prelude from main statements.
-  # Never move a variable that is reassigned later (e.g. loop accumulator `maximum = -inf`)
-  # into `pre_stmts`: it must remain in `main_stmts` so its stack tile is initialized per tile.
+  # Never move a reassigned variable (e.g. loop accumulator `acc = init`) into pre_stmts.
   cleaned_body = [
     st for st in s.body if not (isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned))
   ]
@@ -1065,8 +1094,6 @@ def _try_cpu_row_outer_loop_map(
   if not _validate_stmts(main_stmts) or not has_for or not written_bufs:
     return False
 
-  # Fixed-point for j-dependent variables (any var assigned from j, another j-dep var,
-  # or mutated multiple times where one assignment is j-dependent).
   j_dep: set[int] = {j_uid}
   changed = True
   while changed:
@@ -1076,14 +1103,64 @@ def _try_cpu_row_outer_loop_map(
         j_dep.add(ast.var.uid)
         changed = True
 
-  # Reject mutable j-invariant scalars inside main_stmts (e.g. loop-carried scalar counters)
-  # so non-j_dep assigns stay strictly single-assignment SSA when emitted outside j loops.
+  # Reject mutable j-invariant scalars inside main_stmts so non-j_dep assigns stay SSA.
   if any(ast.var.uid not in j_dep and body_assign_counts.get(ast.var.uid, 0) > 1 for ast in all_assigns):
     return False
 
-  # Also mark any variable assigned inside a ForRange that is assigned alongside a j-dep update
-  # (already caught by fixed-point since `acc = op(acc, x_j)` marks `acc` in j_dep!).
-  # Now verify all control-flow bounds/conditions are strictly j-invariant, and check unit-stride j access.
+  ssa_assign_defs: dict[int, Expr] = {
+    ast.var.uid: ast.value for ast in all_assigns if body_assign_counts.get(ast.var.uid, 0) == 1
+  }
+
+  def _j_affine_coeff(e: Expr, depth: int = 0) -> int | None:
+    """If ``e`` is a pure load-free affine function ``c * j + j_inv`` with ``c in (-1, 0, 1)``,
+    return ``c``; otherwise return ``None``. Expands single-def SSA index temporaries."""
+    if depth > 8:
+      return None
+    if isinstance(e, Const):
+      return 0
+    if isinstance(e, Var):
+      if e.uid == j_uid:
+        return 1
+      if e.uid not in j_dep:
+        return 0
+      rhs = ssa_assign_defs.get(e.uid)
+      if rhs is None:
+        return None
+      return _j_affine_coeff(rhs, depth + 1)
+    if isinstance(e, ir.Cast):
+      return _j_affine_coeff(e.arg, depth + 1)
+    if isinstance(e, ir.Prim):
+      if e.op == "neg" and len(e.args) == 1:
+        c = _j_affine_coeff(e.args[0], depth + 1)
+        return None if c is None else -c
+      if e.op == "add" and len(e.args) == 2:
+        ca = _j_affine_coeff(e.args[0], depth + 1)
+        cb = _j_affine_coeff(e.args[1], depth + 1)
+        if ca is None or cb is None or abs(ca + cb) > 1:
+          return None
+        return ca + cb
+      if e.op == "sub" and len(e.args) == 2:
+        ca = _j_affine_coeff(e.args[0], depth + 1)
+        cb = _j_affine_coeff(e.args[1], depth + 1)
+        if ca is None or cb is None or abs(ca - cb) > 1:
+          return None
+        return ca - cb
+      if e.op == "mul" and len(e.args) == 2:
+        a, b = e.args
+        ca = _j_affine_coeff(a, depth + 1)
+        cb = _j_affine_coeff(b, depth + 1)
+        if ca == 0 and cb == 0:
+          return 0
+        if ca in (1, -1) and isinstance(b, Const) and not isinstance(b.value, bool) and b.value in (1, -1):
+          return ca * int(b.value)
+        if cb in (1, -1) and isinstance(a, Const) and not isinstance(a.value, bool) and a.value in (1, -1):
+          return cb * int(a.value)
+        return None
+    # Any other expression (Load, div, mod, select, etc.): valid only if completely j-invariant & load-free
+    if not _mentions_any(e, j_dep) and not any(isinstance(y, Load) for y in ir.walk_expr(e)):
+      return 0
+    return None
+
   has_unit_j_in_for = False
 
   def _check_invariants_and_strides(stmts: list, in_for: bool) -> bool:
@@ -1098,29 +1175,25 @@ def _try_cpu_row_outer_loop_map(
             if is_inv_assign:
               inv_read_bufs.add(x.buf.uid)
             elif _mentions_any(x.index, j_dep):
-              if any(_is_nonunit_j_mul(y, j_dep) for y in ir.walk_expr(x.index)):
+              if _j_affine_coeff(x.index) not in (1, -1) and any(
+                _is_nonunit_j_mul(y, j_dep) for y in ir.walk_expr(x.index)
+              ):
                 return False
               if in_for:
                 has_unit_j_in_for = True
             elif x.buf.uid in written_bufs:
               return False
       elif isinstance(st, Store):
-        # Every Store must address disjoint j lanes with unit stride in j and no indirect Load.
-        if not _mentions_any(st.index, {j_uid}):
-          return False
-        if any(isinstance(y, Load) for y in ir.walk_expr(st.index)):
-          return False
-        if any(_is_nonunit_j_mul(y, j_dep) for y in ir.walk_expr(st.index)):
-          return False
-        # Disallow non-j_uid j_dep vars inside Store.index (keep address affine in j_var).
-        if _mentions_any(st.index, j_dep - {j_uid}):
+        if _j_affine_coeff(st.index) not in (1, -1):
           return False
         if in_for:
           has_unit_j_in_for = True
         for x in ir.walk_expr(st.value):
           if isinstance(x, Load):
             if _mentions_any(x.index, j_dep):
-              if any(_is_nonunit_j_mul(y, j_dep) for y in ir.walk_expr(x.index)):
+              if _j_affine_coeff(x.index) not in (1, -1) and any(
+                _is_nonunit_j_mul(y, j_dep) for y in ir.walk_expr(x.index)
+              ):
                 return False
               if in_for:
                 has_unit_j_in_for = True
@@ -1168,8 +1241,7 @@ def _try_cpu_row_outer_loop_map(
   if written_bufs & inv_read_bufs:
     return False
 
-  # 3. Determine which j-dependent scalar variables cross a ForRange/If segment boundary
-  #    or are loop-carried, and therefore require a stack-allocated tile buffer buf[JB].
+  # 3. Identify cross-segment / loop-carried j-dependent variables needing stack tile buffers.
   seg_counter = 0
   def_segs: dict[int, set[int]] = {}
   use_segs: dict[int, set[int]] = {}
@@ -1194,6 +1266,8 @@ def _try_cpu_row_outer_loop_map(
           _analyze_liveness(st.orelse, in_for)
       else:
         if isinstance(st, ir.Check) or (isinstance(st, Assign) and st.var.uid not in j_dep):
+          cur_seg = None
+          seen_def_in_cur = set()
           continue
         if cur_seg is None:
           seg_counter += 1
@@ -1223,9 +1297,10 @@ def _try_cpu_row_outer_loop_map(
     return False
   expanded_set = set(expanded_uids)
 
-  # 4. Emit L1-tiled row-outer parallel loop: parallelize across (N, n_jtiles).
-  n_dim = lp.tmp(s.shape[0], "n")
-  k_dim = lp.tmp(s.shape[1], "k")
+  # 4. Emit L1-tiled row-outer parallel loop: parallelize across (prod(outer), n_jtiles).
+  outer_dims = tuple(lp.tmp(d, f"od{m}") for m, d in enumerate(s.shape[:-1]))
+  n_dim = outer_dims[0] if len(outer_dims) == 1 else lp.tmp(iprod(outer_dims), "on")
+  k_dim = lp.tmp(s.shape[-1], "k")
   max_bits = max((var_types[uid].bits for uid in expanded_uids), default=32)
   jb = 64 if max_bits <= 32 else 32
   jb_c = Const(jb, I)
@@ -1261,13 +1336,13 @@ def _try_cpu_row_outer_loop_map(
     mlp.emit(Assign(jlen, imin(jb_c, isub(k_dim, j0_m))))
     tlp.emit(If(cmp("eq", n_jtiles, ONE), one_tile_blk, multi_tile_blk))
 
-    pre_c = Cloner({i_var.uid: row}, home=inner.owner)
+    outer_subst = _decode_row_outer_coords(tlp, row, outer_dims, outer_vars)
+    pre_c = Cloner(outer_subst, home=inner.owner)
     tile_blk.extend(pre_c.block(pre_stmts))
 
     def _emit_segment(dst_blk: list, run: list, inv_subst: dict[int, Expr]) -> None:
       if not run:
         return
-      # Identify expanded vars read before first write and expanded vars written in `run`.
       need_load: list[int] = []
       need_load_set: set[int] = set()
       written_in_run: list[int] = []
