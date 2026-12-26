@@ -330,3 +330,90 @@ def test_all_passes_contract_and_pass_toggle_differential():
       got_bins, got_sum = _multi_pass_workload(x, w, idx)
       np.testing.assert_allclose(np.asarray(got_bins), ref_bins, rtol=1e-4, atol=1e-5, err_msg=f"skip={skip_pass}")
       np.testing.assert_allclose(float(got_sum), ref_sum, rtol=1e-4, atol=1e-5, err_msg=f"skip={skip_pass}")
+
+
+# ---------------------------------------------------------------------------
+# 6. Real compiler bugs caught by the all-pass contract sweep
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def _coupled_scatter_unused_carry_field(idx, x, y):
+  # Second output channel is unused after scatter_reduce, yet its initial value (10.0)
+  # is read inside the coupled combiner to compute the live first output channel!
+  o0, _ = par.scatter_reduce(
+    3,
+    idx,
+    (x, y),
+    init=(0.0, 10.0),
+    op=lambda a, b: (a[0] + a[1] * b[0], a[1] + b[1]),
+  )
+  return o0
+
+
+def test_dead_code_preserves_coupled_scatter_carry_init_and_drops_fully_dead_scatter():
+  """Regression test for real silent-data-corruption bug caught by PARAKEET_VERIFY_CONTRACTS=1:
+  ``simplify.buffer_liveness`` previously dropped the initialization of unused coupled
+  ``IndexScatter`` carry buffers while the surviving scatter still read them."""
+  idx = np.array([0, 1, 0, 2, 1], dtype=np.int64)
+  x = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+  y = np.array([0.5, 1.5, 2.5, 3.5, 4.5], dtype=np.float64)
+  ref = np.zeros(3, dtype=np.float64)
+  st1 = np.full(3, 10.0, dtype=np.float64)
+  for k in range(len(idx)):
+    b = int(idx[k])
+    ref[b] = ref[b] + st1[b] * x[k]
+    st1[b] = st1[b] + y[k]
+
+  with par.options(backend="c", verify_contracts=True):
+    got = np.asarray(_coupled_scatter_unused_carry_field(idx, x, y))
+    np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
+
+  # Pure fully-dead IndexScatter (all update channels unused, no checks/effects in body)
+  # must still be eliminated by dead_code along with its temp allocation.
+  from parakeet.transforms.simplify import dead_code
+
+  sc = ir.Scope("fn")
+  n = ir.Var("n", Int64)
+  src = ir.Var("src", BufType(Float32))
+  dead_buf = ir.Var("dead_buf", BufType(Float32))
+  i = ir.Var("i", Int64)
+  s_sc = ir.Scope("sc", sc)
+  sc.owned.append(dead_buf)
+  sct = ir.IndexScatter(
+    (n,), (i,), [ir.ReleaseScope(s_sc)], n, i, [ir.ScatterUpdate(dead_buf, ir.Load(src, i), "add")], s_sc
+  )
+  fn_dead = ir.Function(
+    name="drop_dead_scatter",
+    params=[ir.ArrayParam(src, ir.Var("off", Int64), (n,), None, writes=False)],
+    results=[ops.ZERO],
+    body=[ir.Alloc(dead_buf, n, zero=True), sct, ir.ReleaseScope(sc)],
+    scope=sc,
+  )
+  before = abstract_interpret_ir(fn_dead)
+  dead_code(fn_dead, None)
+  after = abstract_interpret_ir(fn_dead)
+  check_ir_contract(IR_PASS_CONTRACTS["dead code"], before, after, fn_dead)
+  assert not any(isinstance(st, (ir.IndexScatter, ir.Alloc)) for st in ir.walk_stmts(fn_dead.body))
+
+
+def test_unravel_zero_emits_no_division_and_signed_interval_mul_quadrants():
+  """Regression test for ``Loops.unravel(ZERO, shape)`` emitting unguarded ``0 // shape[k]``
+  and 4-quadrant exact one-sided ``SignedInterval.mul``."""
+  from parakeet.transforms.contracts import SignedInterval
+  from parakeet.transforms.lowering import Loops
+
+  m, n = ir.Var("M", Int64), ir.Var("N", Int64)
+  blk: list[ir.Stmt] = []
+  lp = Loops(blk, {}, ir.Scope("fn"))
+  coords = lp.unravel(ops.ZERO, (m, n))
+  assert len(coords) == 2 and all(isinstance(c, ir.Const) and c.value == 0 for c in coords)
+  assert blk == [], f"Expected zero emitted statements for unravel(0, (M, N)), got: {blk}"
+
+  # Exact 4-quadrant SignedInterval.mul: -2 * [0, +inf) == (-inf, 0]
+  neg2 = SignedInterval(-2, -2)
+  nonneg = SignedInterval(0, None)
+  nonpos = SignedInterval(None, 0)
+  assert neg2.mul(nonneg) == SignedInterval(None, 0)
+  assert nonneg.mul(neg2) == SignedInterval(None, 0)
+  assert neg2.mul(nonpos) == SignedInterval(0, None)

@@ -63,6 +63,13 @@ class Loops:
 
   def unravel(self, flat: Expr, shape, into=None) -> tuple[Expr, ...]:
     """Index tuple of flat position ``flat``; with ``into``, assigned to those variables."""
+    if isinstance(flat, Const) and not isinstance(flat.value, bool) and flat.value == 0:
+      out: tuple[Expr, ...] = (ZERO,) * len(shape)
+      if into is None:
+        return out
+      for v, e in zip(into, out):
+        self.emit(Assign(v, e))
+      return tuple(into)
     idx: list[Expr] = []
     rest = flat
     for k in range(len(shape) - 1, 0, -1):

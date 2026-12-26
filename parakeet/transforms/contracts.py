@@ -47,7 +47,9 @@ from .verify import LoweringLevel
 _LIBRARY_RTCALLS = frozenset(
   {"gemm", "gemm_acc", "micro_gemm", "micro_gemm_acc", "argsort", "fft", "rfft", "ifft", "irfft", "sort"}
 )
-_RUNTIME_QUERY_RTCALLS = frozenset({"num_chunks", "nthreads", "mat_all_finite", "block_max_f32", "block_max_f64"})
+_RUNTIME_QUERY_RTCALLS = frozenset(
+  {"num_chunks", "num_threads", "nthreads", "mat_all_finite", "block_max_f32", "block_max_f64"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,10 +361,14 @@ class SignedInterval:
     if self.lo is not None and self.hi is not None and other.lo is not None and other.hi is not None:
       prods = (self.lo * other.lo, self.lo * other.hi, self.hi * other.lo, self.hi * other.hi)
       return SignedInterval(min(prods), max(prods))
-    if self.is_pos and other.is_pos:
-      return SignedInterval(self.lo * other.lo, None)  # type: ignore[operator]
     if self.is_nonneg and other.is_nonneg:
       return SignedInterval(self.lo * other.lo, None)  # type: ignore[operator]
+    if self.hi is not None and self.hi <= 0 and other.is_nonneg:
+      return SignedInterval(None, self.hi * other.lo)  # type: ignore[operator]
+    if self.is_nonneg and other.hi is not None and other.hi <= 0:
+      return SignedInterval(None, self.lo * other.hi)  # type: ignore[operator]
+    if self.hi is not None and self.hi <= 0 and other.hi is not None and other.hi <= 0:
+      return SignedInterval(self.hi * other.hi, None)
     return SIGNED_TOP
 
   def imin(self, other: SignedInterval) -> SignedInterval:
@@ -418,6 +424,7 @@ class IRAbstractState:
   unguarded_zero_divs: int
   ordered_violations: tuple[str, ...]
   dim_guards: frozenset[tuple]
+  unguarded_zero_divisors: frozenset[str] = frozenset()
 
 
 class _IRAbstractInterpreter:
@@ -439,7 +446,9 @@ class _IRAbstractInterpreter:
     self.library_calls: Counter[str] = Counter()
     self.check_exc_types: set[str] = set()
     self.unguarded_zero_divs: int = 0
+    self.unguarded_zero_divisors: set[str] = set()
     self.ordered_violations: list[str] = []
+    self._sub_cache: dict[int, IRAbstractState] = {}
 
   def _root(self, uid: int) -> int:
     r = uid
@@ -785,6 +794,9 @@ class _IRAbstractInterpreter:
       ):
         if not self._is_nonzero(e.args[1], env, nz):
           self.unguarded_zero_divs += 1
+          denom = e.args[1]
+          dkey = f"{denom.name}#{denom.uid}" if isinstance(denom, ir.Var) else ir.fmt_expr(denom)
+          self.unguarded_zero_divisors.add(dkey)
 
   def _walk_block(
     self,
@@ -835,12 +847,31 @@ class _IRAbstractInterpreter:
         self._narrow_cond(s.cond, True, env, nz)
       elif isinstance(s, ir.If):
         self._scan_expr(s.cond, env, nz, loop_guarded_written=lgw)
+        pre_uninit = self.uninit_reads
         t_env, t_nz = dict(env), set(nz)
         self._narrow_cond(s.cond, True, t_env, t_nz)
+        self.uninit_reads = []
         self._walk_block(s.then, t_env, t_nz, loop_written=loop_written, in_if=True)
+        then_uninit = self.uninit_reads
         e_env, e_nz = dict(env), set(nz)
         self._narrow_cond(s.cond, False, e_env, e_nz)
+        self.uninit_reads = []
         self._walk_block(s.orelse, e_env, e_nz, loop_written=loop_written, in_if=True)
+        else_uninit = self.uninit_reads
+        # Path-wise max across mutually exclusive branches (prevents doubling pre-existing
+        # np.empty reads when a pass clones a body into fast/slow branches).
+        self.uninit_reads = pre_uninit
+        if then_uninit or else_uninit:
+          t_by_k: dict[str, list[tuple[str, str]]] = {}
+          e_by_k: dict[str, list[tuple[str, str]]] = {}
+          for item in then_uninit:
+            t_by_k.setdefault(item[1], []).append(item)
+          for item in else_uninit:
+            e_by_k.setdefault(item[1], []).append(item)
+          for kind in sorted(set(t_by_k) | set(e_by_k)):
+            tl = t_by_k.get(kind, [])
+            el = e_by_k.get(kind, [])
+            self.uninit_reads.extend(tl if len(tl) >= len(el) else el)
         # If ``if (cond) break;`` terminates the then-branch, narrow ``not cond`` for following stmts!
         if s.then and isinstance(s.then[-1], ir.Break) and not s.orelse:
           self._narrow_cond(s.cond, False, env, nz)
@@ -979,15 +1010,26 @@ class _IRAbstractInterpreter:
         if isinstance(s, ir.IndexTile) and s.monoidal_tile is not None:
           for ob in s.monoidal_tile.out_bufs.values():
             self._mark_write(ob.uid)
-        for e in ir.stmt_exprs(s):
+        shape_exprs = getattr(s, "shape", ())
+        tile_exprs = tuple(d for d in getattr(s, "tile_shape", ()) if d is not None)
+        outer_expr_ids = {id(e) for e in (*shape_exprs, *tile_exprs)}
+        for e in (*shape_exprs, *tile_exprs):
           self._scan_expr(e, env, nz)
         b_env, b_nz = dict(env), set(nz)
-        for d in getattr(s, "shape", ()):
+        for d in shape_exprs:
           self._narrow_positive_product(d, b_env, b_nz)
         raw_idx = getattr(s, "index", ())
         idx_vars = raw_idx if isinstance(raw_idx, tuple) else ((raw_idx,) if isinstance(raw_idx, ir.Var) else ())
         for iv in idx_vars:
           b_env[iv.uid] = SignedInterval(0, None)
+        for iv in getattr(s, "origin", ()):
+          b_env[iv.uid] = SignedInterval(0, None)
+        for iv in getattr(s, "extent", ()):
+          b_env[iv.uid] = SignedInterval(1, None)
+          b_nz.add(iv.uid)
+        for e in ir.stmt_exprs(s):
+          if id(e) not in outer_expr_ids:
+            self._scan_expr(e, b_env, b_nz)
         for b in ir.sub_blocks(s):
           self._walk_block(b, dict(b_env), set(b_nz))
         for attr in ("out", "offsets_out"):
@@ -1002,10 +1044,38 @@ class _IRAbstractInterpreter:
           self._scan_expr(a, env, nz)
           if isinstance(a, ir.Var) and isinstance(a.type, BufType):
             self._mark_write(a.uid)
+        if 0 <= s.sub_idx < len(self.fn.subfunctions):
+          sub_state = self._sub_cache.get(s.sub_idx)
+          if sub_state is None:
+            sub_state = abstract_interpret_ir(self.fn.subfunctions[s.sub_idx])
+            self._sub_cache[s.sub_idx] = sub_state
+          for name, cnt in sub_state.impure_calls:
+            self.impure_calls[name] += cnt
+          for name, cnt in sub_state.library_calls:
+            self.library_calls[name] += cnt
+          self.check_exc_types.update(sub_state.check_exc_types)
         for ov in s.outs:
           if isinstance(ov.type, BufType):
             self.parent[ov.uid] = ov.uid
             self.buf_state[ov.uid] = BufState.WRITTEN
+
+  def _apply_committed_dim_guard(self, uid: int) -> None:
+    """Seed interval/non-zero bounds from runtime-committed ``fn.dim_guards``."""
+    entry = self.fn.dim_facts.get(uid)
+    if entry is None:
+      return
+    if len(entry) == 2:
+      info, guards = entry
+      guard_set = frozenset(guards)
+    else:
+      info = entry[2]
+      guard_set = frozenset({entry})
+    if guard_set <= self.fn.dim_guards:
+      cur = self.intervals.get(uid, SIGNED_TOP)
+      bound = SignedInterval(info.lo, info.hi)
+      self.intervals[uid] = cur.meet(bound)
+      if info.lo is not None and info.lo >= 1:
+        self.nonzero.add(uid)
 
   def run(self) -> IRAbstractState:
     param_sig: list[tuple[str, bool]] = []
@@ -1016,6 +1086,7 @@ class _IRAbstractInterpreter:
         self.param_bufs.add(p.buf.uid)
         for d in p.shape:
           self.intervals[d.uid] = SignedInterval(0, None)
+          self._apply_committed_dim_guard(d.uid)
         param_sig.append((f"array[{p.buf.type.elt.name},{len(p.shape)}d]", bool(p.writes)))
       else:
         if isinstance(p.type, BufType):
@@ -1026,6 +1097,10 @@ class _IRAbstractInterpreter:
         else:
           if isinstance(p.type, ScalarType) and p.type.kind == "u":
             self.intervals[p.uid] = SignedInterval(0, (1 << p.type.bits) - 1)
+          elif p.uid in self.fn.dim_samples:
+            # Outlined subfunction dimension parameters carry array-shape extents (>= 0).
+            self.intervals[p.uid] = SignedInterval(0, None)
+          self._apply_committed_dim_guard(p.uid)
           param_sig.append((p.type.name, False))
 
     self._walk_block(self.fn.body, self.intervals, self.nonzero)
@@ -1065,6 +1140,7 @@ class _IRAbstractInterpreter:
       unguarded_zero_divs=self.unguarded_zero_divs,
       ordered_violations=tuple(self.ordered_violations),
       dim_guards=frozenset(self.fn.dim_guards),
+      unguarded_zero_divisors=frozenset(self.unguarded_zero_divisors),
     )
 
 
@@ -1099,11 +1175,12 @@ def check_ir_contract(
       violations.append(f"writable input param buffer(s) {sorted(dropped_pw)} silently lost writes")
 
   if contract.preserves_uninit_safety:
-    before_set = Counter(before.uninit_reads)
-    after_set = Counter(after.uninit_reads)
-    new_uninit = list((after_set - before_set).elements())
-    if new_uninit:
-      violations.append(f"introduced read/accumulation of uninitialized buffer(s): {new_uninit[:4]}")
+    before_kinds = Counter(k for _, k in before.uninit_reads)
+    after_kinds = Counter(k for _, k in after.uninit_reads)
+    extra_kinds = after_kinds - before_kinds
+    if extra_kinds:
+      sample = [item for item in after.uninit_reads if extra_kinds[item[1]] > 0]
+      violations.append(f"introduced read/accumulation of uninitialized buffer(s): {sample[:4]}")
 
   if contract.preserves_impure_calls:
     if dict(before.impure_calls) != dict(after.impure_calls):
@@ -1123,10 +1200,10 @@ def check_ir_contract(
     if added_exc:
       violations.append(f"introduced new Check exception class(es): {sorted(added_exc)}")
 
-  if contract.preserves_div_safety and after.unguarded_zero_divs > before.unguarded_zero_divs:
-    violations.append(
-      f"increased unguarded potentially-zero integer div/mod count: {before.unguarded_zero_divs} -> {after.unguarded_zero_divs}"
-    )
+  if contract.preserves_div_safety:
+    new_divs = after.unguarded_zero_divisors - before.unguarded_zero_divisors
+    if new_divs:
+      violations.append(f"introduced unguarded potentially-zero integer div/mod divisor(s): {sorted(new_divs)[:4]}")
 
   if contract.preserves_ordered_ops and after.ordered_violations:
     violations.append(f"ordering/parallelism violation(s): {after.ordered_violations[:3]}")
