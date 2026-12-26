@@ -3153,6 +3153,7 @@ def fuse_block(
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  block_allocs = {st.var.uid for st in block if isinstance(st, ir.Alloc)}
   # Per-block immutable statement caches (invalidated for ``s`` whenever ``s`` mutates).
   uses_cache: dict[int, frozenset[int]] = {}
   defs_cache: dict[int, frozenset[int]] = {}
@@ -3420,6 +3421,8 @@ def fuse_block(
               allow_reduce_write_through
               and s_has_red
               and not nxt_has_red
+              and nxt_w
+              and nxt_w <= block_allocs
               and s.ordered == nxt.ordered
               and s.parallel == nxt.parallel
               and len(s.shape) == len(nxt.shape)

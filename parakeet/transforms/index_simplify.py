@@ -1040,12 +1040,96 @@ def _rewrite_stmts_flat(blk: list, row_uid: int, inner_key: tuple, j_uid: int, f
   return out
 
 
+def _collapse_cpu_fast_chunk(body: list, i: int) -> bool:
+  """Collapse ``if start < stop and inner > 0: row = start // inner; j0 = start - row * inner; rem = stop - start; while ...``
+  (emitted by ``Loops.chunk(..., cpu_fast=True)``) into ``for flat_i in [start, stop): body'``
+  whenever only ``row * inner + j`` survives in ``body``."""
+  st_if = body[i]
+  if not (isinstance(st_if, If) and not st_if.orelse and len(st_if.then) == 4):
+    return False
+  if not (isinstance(st_if.cond, Prim) and st_if.cond.op == "and" and len(st_if.cond.args) == 2):
+    return False
+  c_lt, c_gt = st_if.cond.args
+  if not (isinstance(c_lt, Prim) and c_lt.op == "lt" and isinstance(c_gt, Prim) and c_gt.op == "gt"):
+    return False
+  start_e, stop_e = c_lt.args[0], c_lt.args[1]
+  if not (isinstance(c_gt.args[1], Const) and c_gt.args[1].value == 0):
+    return False
+  st_row, st_j0, st_rem, st_while = st_if.then
+  if not (
+    isinstance(st_row, Assign)
+    and isinstance(st_j0, Assign)
+    and isinstance(st_rem, Assign)
+    and isinstance(st_while, While)
+  ):
+    return False
+  if not (
+    isinstance(st_row.value, Prim)
+    and st_row.value.op == "floordiv"
+    and _ekey(_strip_i64_cast(st_row.value.args[0])) == _ekey(_strip_i64_cast(start_e))
+  ):
+    return False
+  row_v, j0_v, rem_v = st_row.var, st_j0.var, st_rem.var
+  inner_e = _strip_i64_cast(st_row.value.args[1])
+  inner_key = _ekey(inner_e)
+  if _ekey(_strip_i64_cast(c_gt.args[0])) != inner_key:
+    return False
+  wbody = st_while.body
+  if len(wbody) != 6:
+    return False
+  st_brk, st_j1, st_for, st_adv_rem, st_adv_row, st_rst_j0 = wbody
+  if not (
+    isinstance(st_brk, If)
+    and not st_brk.orelse
+    and len(st_brk.then) == 1
+    and isinstance(st_brk.then[0], Break)
+    and isinstance(st_brk.cond, Prim)
+    and st_brk.cond.op == "le"
+    and st_brk.cond.args[0] is rem_v
+  ):
+    return False
+  if not (isinstance(st_j1, Assign) and isinstance(st_for, ForRange)):
+    return False
+  j1_v = st_j1.var
+  if not (st_for.start is j0_v and st_for.stop is j1_v and isinstance(st_for.step, Const) and st_for.step.value == 1):
+    return False
+  if not (
+    isinstance(st_adv_rem, Assign)
+    and st_adv_rem.var is rem_v
+    and isinstance(st_adv_row, Assign)
+    and st_adv_row.var is row_v
+    and isinstance(st_rst_j0, Assign)
+    and st_rst_j0.var is j0_v
+  ):
+    return False
+  j_v = st_for.var
+  flat_i = Var("flat_i", Int64)
+  rewritten = _rewrite_stmts_flat(st_for.body, row_v.uid, inner_key, j_v.uid, flat_i)
+  dead_uids = {row_v.uid, j0_v.uid, rem_v.uid, j1_v.uid, j_v.uid}
+  for s in ir.walk_stmts(rewritten):
+    for e in ir.stmt_exprs(s):
+      if _expr_vars(e) & dead_uids:
+        return False
+  for tail_s in ir.walk_stmts(body[i + 1 :]):
+    for e in ir.stmt_exprs(tail_s):
+      if _expr_vars(e) & dead_uids:
+        return False
+  body[i : i + 1] = [ForRange(flat_i, start_e, stop_e, ONE, rewritten, st_for.scope, st_for.simd, st_for.reduction)]
+  return True
+
+
 def _collapse_chunk_while(pl: ParLoop) -> None:
   """Collapse ``flat = start_e; while flat < stop: row = flat // W; j0 = ...; j1 = ...; for j in [j0, j1): body``
+  (or the division-free CPU ``if start < stop and W > 0: ... while ...`` form)
   into ``for flat_i in [start_e, stop): body'`` whenever only ``row * W + j`` survives in ``body``."""
   body = pl.body
   i = 0
-  while i + 1 < len(body):
+  while i < len(body):
+    if _collapse_cpu_fast_chunk(body, i):
+      i += 1
+      continue
+    if i + 1 >= len(body):
+      break
     s0, s1 = body[i], body[i + 1]
     if not (isinstance(s0, Assign) and isinstance(s1, While)):
       i += 1

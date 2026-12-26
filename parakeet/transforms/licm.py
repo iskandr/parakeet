@@ -641,7 +641,7 @@ def _hoist_prefix_invariants(
   def_counts = _count_loop_var_defs(loop.body)
   cur_variant = set(variant_vars)
   prefix: list = []
-  worth = False
+  has_check = False
   needs_guard = False
   # Track loads proved in-bounds by earlier hoisted statements in the prefix.
   seen_uncond: set[tuple[int, tuple]] = set()
@@ -672,8 +672,6 @@ def _hoist_prefix_invariants(
       prefix.append(st)
       consumed += 1
       cur_variant.discard(st.var.uid)
-      if st_worth:
-        worth = True
       if st_ld:
         needs_guard = True
         _collect_uncond_loads(st.value, seen_uncond)
@@ -706,14 +704,14 @@ def _hoist_prefix_invariants(
         break
       prefix.append(st)
       consumed += 1
-      worth = True
+      has_check = True
       needs_guard = True
       if chk_ld:
         for e in (st.cond, *st.args):
           _collect_uncond_loads(e, seen_uncond)
       continue
     break
-  if not worth or consumed == 0:
+  if not has_check or consumed == 0:
     return [], variant_vars, False
   del loop.body[:consumed]
   return prefix, cur_variant, needs_guard
@@ -906,6 +904,9 @@ def _expr_is_pure_cse(e: Expr) -> bool:
   return True
 
 
+_CSE_FLOAT_OPS = _EXPENSIVE_FLOAT_OPS - frozenset({"div"})
+
+
 def _cse_expensive_in_expr(
   e: Expr,
   avail: dict[tuple, tuple[Var, set[int], bool]],
@@ -944,7 +945,7 @@ def _cse_expensive_in_expr(
       not conditional
       and isinstance(cur.type, ScalarType)
       and cur.type.is_float
-      and cur.op in _EXPENSIVE_FLOAT_OPS
+      and cur.op in _CSE_FLOAT_OPS
       and seen_counts.get(ck, 0) >= 2
       and _expr_is_pure_cse(cur)
     ):
@@ -959,7 +960,7 @@ def _cse_expensive_in_expr(
 
 def _count_expensive_subexprs(e: Expr, counts: dict[tuple, int], *, conditional: bool) -> None:
   if isinstance(e, Prim):
-    if not conditional and isinstance(e.type, ScalarType) and e.type.is_float and e.op in _EXPENSIVE_FLOAT_OPS:
+    if not conditional and isinstance(e.type, ScalarType) and e.type.is_float and e.op in _CSE_FLOAT_OPS:
       k = _ekey(e)
       counts[k] = counts.get(k, 0) + 1
     for idx_a, a in enumerate(e.args):
@@ -1006,7 +1007,7 @@ def _cse_straight_line_block(stmts: list) -> list:
         isinstance(ns.var.type, ScalarType)
         and ns.var.type.is_float
         and isinstance(ns.value, Prim)
-        and ns.value.op in _EXPENSIVE_FLOAT_OPS
+        and ns.value.op in _CSE_FLOAT_OPS
         and _expr_is_pure_cse(ns.value)
         and ns.var.uid not in _expr_var_uids(ns.value)
       ):
