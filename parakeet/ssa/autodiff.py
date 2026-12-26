@@ -4783,6 +4783,7 @@ class _VJPBuilder:
   # ---- Cotangent accumulation ---------------------------------------------
 
   def _add_scalar_adj(self, target: ssa.Val, contrib: ir.Expr) -> None:
+    target = self.remat_to_orig.get(target.uid, target)
     if target.uid in self.non_wrt_param_uids or not _is_float_val(target):
       return
     self.val_by_uid.setdefault(target.uid, target)
@@ -5304,6 +5305,175 @@ class _VJPBuilder:
       self.bwd_body.append(ssa.Reduce(domain_shape, r_idx, (fold,), cloned_local, (red_v,), where=w_e, parallel=True))
       self._add_scalar_adj(sv, red_v)
 
+  @staticmethod
+  def _shape_depends_on_outer(
+    inner_shape: tuple[ir.Expr, ...],
+    outer_indices: tuple[ir.Var, ...],
+    outer_pre: list[ssa.Stmt],
+  ) -> bool:
+    """Return True if any inner-dimension expression references ``outer_indices`` or ``outer_pre`` defs."""
+    if not outer_indices and not outer_pre:
+      return False
+    outer_var_uids = {v.uid for v in outer_indices}
+    outer_ssa_uids = {v.uid for sub in walk_ssa_stmts(outer_pre) for v in ssa_stmt_defs(sub)}
+    for dim in inner_shape:
+      for node in walk_ssa_expr(dim):
+        if isinstance(node, ir.Var) and node.uid in outer_var_uids:
+          return True
+        if isinstance(node, ssa.Val) and node.uid in outer_ssa_uids:
+          return True
+    return False
+
+  def _emit_dependent_domain_pullback(
+    self,
+    outer_shape: tuple[ir.Expr, ...],
+    outer_indices: tuple[ir.Var, ...],
+    outer_pre: list[ssa.Stmt],
+    inner_shape_raw: tuple[ir.Expr, ...],
+    red_indices: tuple[ir.Var, ...],
+    local_stmts: list[ssa.Stmt],
+    pb: _DomainPullback,
+    *,
+    where: ir.Expr | None = None,
+    inner_pre_ids: set[int] | None = None,
+  ) -> None:
+    """Emit pullback when an inner ``ssa.Reduce`` shape depends on ``outer_indices`` / ``outer_pre``
+    (e.g. ``RaggedArray`` segments, CSR sparse rows, or variable-bound triangular reductions).
+
+    Tensor contributions are lowered as nested ``ssa.ForRange`` loops over ``outer_shape``
+    carrying target adjoint buffers, with an inner ``ssa.Scatter`` over the per-row ``inner_shape``.
+    Outer scalar contributions are lowered as nested parallel ``ssa.Reduce`` statements.
+    """
+    if not pb.tensor_contribs and not pb.scalar_contribs:
+      return
+
+    inner_local = local_stmts[len(outer_pre) :]
+
+    # 1. Group tensor contributions by (canonical target uid, coords key)
+    grouped_tensors: list[tuple[ssa.Val, tuple[ir.Expr, ...], list[ir.Expr]]] = []
+    group_map: dict[tuple, int] = {}
+    targets_order: list[ssa.Val] = []
+    seen_tgt_uids: set[int] = set()
+    for raw_tgt, coords, dval in pb.tensor_contribs:
+      tgt = self.remat_to_orig.get(raw_tgt.uid, raw_tgt)
+      if tgt.uid in self.non_wrt_param_uids or not _is_float_val(tgt):
+        continue
+      if tgt.uid not in seen_tgt_uids:
+        seen_tgt_uids.add(tgt.uid)
+        targets_order.append(tgt)
+      key = (tgt.uid, tuple(_dim_key(c) for c in coords))
+      pos = group_map.get(key)
+      if pos is None:
+        group_map[key] = len(grouped_tensors)
+        grouped_tensors.append((tgt, coords, [dval]))
+      else:
+        grouped_tensors[pos][2].append(dval)
+
+    if targets_order:
+      init_adjs = [self._ensure_tensor_adj(t) for t in targets_order]
+
+      def _build_nested_outer(
+        dim: int,
+        loop_vars: list[ir.Var],
+        cur_inits: list[ssa.Val],
+        target_block: list[ssa.Stmt],
+      ) -> list[ssa.Val]:
+        if dim == len(outer_shape):
+          vm_o: dict[int, ir.Expr] = {ov.uid: lv for ov, lv in zip(outer_indices, loop_vars)}
+          sm_o: dict[int, ir.Expr] = {}
+          emitted_outer = _clone_ssa_block(outer_pre, vm_o, sm_o, suffix="_dpo")
+          target_block.extend(emitted_outer)
+          inner_shape = tuple(subst_ssa_expr(d, vm_o, sm_o) for d in inner_shape_raw)
+          cur_by_uid: dict[int, ssa.Val] = {t.uid: v for t, v in zip(targets_order, cur_inits)}
+          for tgt, coords, dvals in grouped_tensors:
+            assert isinstance(tgt.ty, TensorType)
+            t = tgt.dtype
+            summed_dval = dvals[0]
+            for dv in dvals[1:]:
+              summed_dval = _fop("add", t, summed_dval, dv)
+            sc_idx = tuple(ir.Var(f"dsi{k}", Int64) for k in range(len(red_indices)))
+            vm_i = dict(vm_o)
+            for ov, nv in zip(red_indices, sc_idx):
+              vm_i[ov.uid] = nv
+            sm_i = dict(sm_o)
+            pruned_in = self._prune_local_stmts(inner_local, (summed_dval, *coords, where))
+            cloned_in = _clone_ssa_block(pruned_in, vm_i, sm_i, suffix="_dps")
+            val_e = _cast_scalar(subst_ssa_expr(summed_dval, vm_i, sm_i), t)
+            dests_e = tuple(subst_ssa_expr(c, vm_i, sm_i) for c in coords)
+            w_e = None if where is None else subst_ssa_expr(where, vm_i, sm_i)
+            out_t = ssa.Val(f"g_{tgt.name}", tgt.ty)
+            target_block.append(
+              ssa.Scatter(
+                shape=inner_shape,
+                indices=sc_idx,
+                updates=(ssa.ScatterUpdate(val_e, "add"),),
+                dests=dests_e,
+                init_tensor=cur_by_uid[tgt.uid],
+                result=out_t,
+                where=w_e,
+                ordered=False,
+                body=cloned_in,
+              )
+            )
+            cur_by_uid[tgt.uid] = out_t
+          return [cur_by_uid[t.uid] for t in targets_order]
+
+        lv = ir.Var(f"dpo_i{dim}", Int64)
+        iter_args = [ssa.Val(f"dp_gi{dim}_{k}", v.ty) for k, v in enumerate(cur_inits)]
+        res_args = [ssa.Val(f"dp_gr{dim}_{k}", v.ty) for k, v in enumerate(cur_inits)]
+        body_stmts: list[ssa.Stmt] = []
+        next_args = _build_nested_outer(dim + 1, [*loop_vars, lv], iter_args, body_stmts)
+        carries = tuple(
+          ssa.LoopCarry(init_v, ia, nx, rs) for init_v, ia, nx, rs in zip(cur_inits, iter_args, next_args, res_args)
+        )
+        target_block.append(ssa.ForRange(lv, ops.ZERO, outer_shape[dim], ops.ONE, body_stmts, carries=carries))
+        return res_args
+
+      final_adjs = _build_nested_outer(0, [], init_adjs, self.bwd_body)
+      for tgt, fv in zip(targets_order, final_adjs):
+        self.adj[tgt.uid] = fv
+
+    # 2. Outer scalar contributions -> nested parallel ssa.Reduce
+    for _, (raw_sv, dvals) in pb.scalar_contribs.items():
+      sv = self.remat_to_orig.get(raw_sv.uid, raw_sv)
+      if sv.uid in self.non_wrt_param_uids or not _is_float_val(sv):
+        continue
+      t = sv.dtype
+      summed = dvals[0]
+      for dv in dvals[1:]:
+        summed = _fop("add", t, summed, dv)
+      o_idx = tuple(ir.Var(f"dso{k}", Int64) for k in range(len(outer_shape)))
+      r_idx = tuple(ir.Var(f"dsr{k}", Int64) for k in range(len(red_indices)))
+      vm_o = {ov.uid: nv for ov, nv in zip(outer_indices, o_idx)}
+      sm_o: dict[int, ir.Expr] = {}
+      cloned_o = _clone_ssa_block(outer_pre, vm_o, sm_o, suffix="_dso")
+      inner_shape = tuple(subst_ssa_expr(d, vm_o, sm_o) for d in inner_shape_raw)
+      vm_i = dict(vm_o)
+      for ov, nv in zip(red_indices, r_idx):
+        vm_i[ov.uid] = nv
+      sm_i = dict(sm_o)
+      pruned_in = self._prune_local_stmts(inner_local, (summed, where))
+      if where is not None and inner_pre_ids is not None:
+        cloned_in_pre = _clone_ssa_block([st for st in pruned_in if id(st) in inner_pre_ids], vm_i, sm_i, suffix="_dsr")
+        w_e = subst_ssa_expr(where, vm_i, sm_i)
+        cloned_in_body = _clone_ssa_block(
+          [st for st in pruned_in if id(st) not in inner_pre_ids], vm_i, sm_i, suffix="_dsr"
+        )
+      else:
+        cloned_in_pre = []
+        cloned_in_body = _clone_ssa_block(pruned_in, vm_i, sm_i, suffix="_dsr")
+        w_e = None if where is None else subst_ssa_expr(where, vm_i, sm_i)
+      val_e = _cast_scalar(subst_ssa_expr(summed, vm_i, sm_i), t)
+      in_fold = _make_simple_fold("add", val_e, t, _zero_const(t), "dsin")
+      in_v = ssa.Val(f"gsi_{sv.name}", t)
+      in_red = ssa.Reduce(
+        inner_shape, r_idx, (in_fold,), cloned_in_body, (in_v,), where=w_e, pre=cloned_in_pre, parallel=False
+      )
+      out_fold = _make_simple_fold("add", in_v, t, _zero_const(t), "dsout")
+      out_v = ssa.Val(f"gs_{sv.name}", t)
+      self.bwd_body.append(ssa.Reduce(outer_shape, o_idx, (out_fold,), [*cloned_o, in_red], (out_v,), parallel=True))
+      self._add_scalar_adj(sv, out_v)
+
   # ---- Local scalar-block backpropagation ---------------------------------
 
   def _backprop_local_stmts(
@@ -5580,8 +5750,11 @@ class _VJPBuilder:
         ops.iadd(st, iv if _is_const_val(step, 1) else ops.imul(iv, step))
         for st, step, iv in zip(s.starts, s.steps, idx)
       )
-      init_b = self._ensure_tensor_adj(s.base)
-      out_b = ssa.Val(f"g_{s.base.name}", s.base.ty)
+      base_orig = self.remat_to_orig.get(s.base.uid, s.base)
+      if base_orig.uid in self.non_wrt_param_uids or not _is_float_val(base_orig):
+        return
+      init_b = self._ensure_tensor_adj(base_orig)
+      out_b = ssa.Val(f"g_{base_orig.name}", base_orig.ty)
       self.bwd_body.append(
         ssa.Scatter(
           shape=s.result.ty.shape,
@@ -5593,7 +5766,7 @@ class _VJPBuilder:
           ordered=False,
         )
       )
-      self.adj[s.base.uid] = out_b
+      self.adj[base_orig.uid] = out_b
       return
 
     if isinstance(s, SetItem):
@@ -5749,9 +5922,11 @@ class _VJPBuilder:
 
     def _visit_expr(e: ir.Expr) -> None:
       for n in walk_ssa_expr(e):
-        if isinstance(n, ssa.Val) and n.uid not in local_defs and n.uid not in seen and _is_float_val(n):
-          seen.add(n.uid)
-          outer.append(n)
+        if isinstance(n, ssa.Val) and n.uid not in local_defs and _is_float_val(n):
+          canon = self.remat_to_orig.get(n.uid, n)
+          if canon.uid not in local_defs and canon.uid not in seen:
+            seen.add(canon.uid)
+            outer.append(canon)
 
     for sub in walk_ssa_stmts(body):
       for ex in ssa_stmt_reads(sub):
@@ -7056,6 +7231,19 @@ class _VJPBuilder:
     self._backprop_local_stmts(cloned_body, local_adj, local_out, pb, internal_uids)
     self._backprop_local_stmts(cloned_pre, local_adj, local_out, pb, internal_uids)
     self._backprop_local_stmts(outer_pre, local_adj, local_out, pb, internal_uids)
+    if outer_shape and self._shape_depends_on_outer(s.shape, outer_indices, outer_pre):
+      self._emit_dependent_domain_pullback(
+        outer_shape,
+        outer_indices,
+        outer_pre,
+        s.shape,
+        red_indices,
+        local_out,
+        pb,
+        where=where_c,
+        inner_pre_ids={id(st) for st in cloned_pre} if where_c is not None else None,
+      )
+      return
     pre_local = [*outer_pre, *cloned_pre]
     self._emit_domain_pullback(
       comb_shape, comb_indices, local_out, pb, where=where_c, pre_stmts=pre_local if where_c is not None else None
@@ -7195,8 +7383,15 @@ class _VJPBuilder:
         init_c = _cast_scalar(subst_ssa_expr(f.init, cvm, csm), t)
         init_cnt = ops.select(ops.cmp("eq", init_c, p_out_m), one, z)
       cnt_s = ssa.Val(f"ties_s_{p_res.name}", t)
+      red_shape_m = tuple(subst_ssa_expr(d, cvm, csm) for d in s.shape)
       red_cnt = ssa.Reduce(
-        s.shape, c_idx, (_make_simple_fold("add", hit_c, t, init_cnt, "ties"),), cbody, (cnt_s,), where=cwhere, pre=cpre
+        red_shape_m,
+        c_idx,
+        (_make_simple_fold("add", hit_c, t, init_cnt, "ties"),),
+        cbody,
+        (cnt_s,),
+        where=cwhere,
+        pre=cpre,
       )
       ties_t = ssa.Val(f"ties_{p_res.name}", TensorType(t, outer_shape))
       self.bwd_body.append(ssa.Map(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
@@ -7299,8 +7494,9 @@ class _VJPBuilder:
       safe_init = ops.select(init_is_z, one, init_e)
       r_nz_s = ssa.Val(f"nzs_{p_res.name}", t)
       r_np_s = ssa.Val(f"nps_{p_res.name}", t)
+      red_shape_p = tuple(subst_ssa_expr(d, cvm, csm) for d in s.shape)
       red_p = ssa.Reduce(
-        s.shape,
+        red_shape_p,
         c_idx,
         (
           _make_simple_fold("add", ops.select(is_z, one, z), t, ops.select(init_is_z, one, z), "nz"),
@@ -7419,8 +7615,9 @@ class _VJPBuilder:
       cval = _cast_scalar(subst_ssa_expr(f.value, cvm, csm), t)
       hit_c = ops.select(ops.cmp("eq", cval, m_out_m), one, z)
       cnt_s = ssa.Val(f"lties_s_{m_res.name}", t)
+      red_shape_l = tuple(subst_ssa_expr(d, cvm, csm) for d in s.shape)
       red_cnt = ssa.Reduce(
-        s.shape, c_idx, (_make_simple_fold("add", hit_c, t, z, "lties"),), cbody, (cnt_s,), where=cwhere, pre=cpre
+        red_shape_l, c_idx, (_make_simple_fold("add", hit_c, t, z, "lties"),), cbody, (cnt_s,), where=cwhere, pre=cpre
       )
       ties_t = ssa.Val(f"lties_{m_res.name}", TensorType(t, outer_shape))
       self.bwd_body.append(ssa.Map(outer_shape, m_idx, [*m_pre, red_cnt], (ties_t,), (_fop("max", t, cnt_s, one),)))
@@ -7463,6 +7660,100 @@ class _VJPBuilder:
   ) -> None:
     """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (1D, multi-axis, or nested in ``ssa.Map``)
     via ``ssa.Recur`` over ``(*outer_shape, prod(s.shape))`` with causal offset ``(0, ..., 0, -1)``."""
+    # When s.shape depends on outer_indices or outer_pre (e.g. custom fold over RaggedArray),
+    # iterate over outer_shape via nested ssa.ForRange so each slice's 1-D Recur shape is in scope.
+    if outer_shape and self._shape_depends_on_outer(s.shape, outer_indices, outer_pre):
+      fold_idx = next(idx_f for idx_f, fl in enumerate(s.folds) if fl is f)
+      local_defs: set[int] = {v.uid for sub in walk_ssa_stmts([*outer_pre, s]) for v in ssa_stmt_defs(sub)}
+      outer_reads: list[ssa.Val] = []
+      seen_o: set[int] = set()
+
+      def _collect_o(e: ir.Expr | None) -> None:
+        if e is None:
+          return
+        for n in walk_ssa_expr(e):
+          if isinstance(n, ssa.Val) and n.uid not in local_defs and _is_float_val(n):
+            canon = self.remat_to_orig.get(n.uid, n)
+            if canon.uid not in local_defs and canon.uid not in seen_o and canon.uid not in self.non_wrt_param_uids:
+              seen_o.add(canon.uid)
+              outer_reads.append(canon)
+
+      for sub in walk_ssa_stmts([*outer_pre, s]):
+        for ex in ssa_stmt_reads(sub):
+          _collect_o(ex)
+      _collect_o(d_p)
+      for dc in d_cs:
+        _collect_o(dc)
+      if not outer_reads:
+        return
+
+      init_adjs: list[ssa.Val] = []
+      for ov in outer_reads:
+        if ov.is_tensor:
+          init_adjs.append(self._ensure_tensor_adj(ov))
+        else:
+          cur = self.adj.get(ov.uid)
+          if cur is None:
+            init_adjs.append(_emit_const(self.bwd_body, _zero_const(ov.dtype), f"gz_{ov.name}"))
+          elif isinstance(cur, ssa.Val):
+            init_adjs.append(cur)
+          else:
+            init_adjs.append(_emit_const(self.bwd_body, _cast_scalar(cur, ov.dtype), f"g_{ov.name}"))
+
+      def _build_gen_outer(
+        dim: int,
+        loop_vars: list[ir.Var],
+        cur_inits: list[ssa.Val],
+        target_block: list[ssa.Stmt],
+      ) -> list[ssa.Val]:
+        if dim == len(outer_shape):
+          vm_o: dict[int, ir.Expr] = {ov.uid: lv for ov, lv in zip(outer_indices, loop_vars)}
+          sm_o: dict[int, ir.Expr] = dict(remat_sm)
+          emitted_outer = _clone_ssa_block(outer_pre, vm_o, sm_o, suffix="_dgo")
+          cloned_s = _clone_ssa_stmt(s, vm_o, sm_o, suffix="_dgs")
+          assert isinstance(cloned_s, ssa.Reduce)
+          d_p_i = None if d_p is None else subst_ssa_expr(d_p, vm_o, sm_o)
+          d_cs_i = tuple(None if dc is None else subst_ssa_expr(dc, vm_o, sm_o) for dc in d_cs)
+          target_block.extend(emitted_outer)
+          for sub in walk_ssa_stmts(emitted_outer):
+            for dv in ssa_stmt_defs(sub):
+              self.val_by_uid[dv.uid] = dv
+          saved_bwd = self.bwd_body
+          saved_adj = self.adj
+          try:
+            self.bwd_body = target_block
+            self.adj = {ov.uid: cur for ov, cur in zip(outer_reads, cur_inits)}
+            self._vjp_reduce_general_via_recur(cloned_s, cloned_s.folds[fold_idx], d_p_i, d_cs_i, (), (), [], {})
+            for st_o in reversed(emitted_outer):
+              self._vjp_stmt(st_o)
+            next_vals: list[ssa.Val] = []
+            for ov, cur in zip(outer_reads, cur_inits):
+              nv = self.adj.get(ov.uid, cur)
+              if isinstance(nv, ssa.Val):
+                next_vals.append(nv)
+              else:
+                next_vals.append(_emit_const(target_block, _cast_scalar(nv, ov.dtype), f"g_{ov.name}"))
+            return next_vals
+          finally:
+            self.bwd_body = saved_bwd
+            self.adj = saved_adj
+
+        lv = ir.Var(f"dgo_i{dim}", Int64)
+        iter_args = [ssa.Val(f"dg_gi{dim}_{k}", v.ty) for k, v in enumerate(cur_inits)]
+        res_args = [ssa.Val(f"dg_gr{dim}_{k}", v.ty) for k, v in enumerate(cur_inits)]
+        body_stmts: list[ssa.Stmt] = []
+        next_args = _build_gen_outer(dim + 1, [*loop_vars, lv], iter_args, body_stmts)
+        carries = tuple(
+          ssa.LoopCarry(init_v, ia, nx, rs) for init_v, ia, nx, rs in zip(cur_inits, iter_args, next_args, res_args)
+        )
+        target_block.append(ssa.ForRange(lv, ops.ZERO, outer_shape[dim], ops.ONE, body_stmts, carries=carries))
+        return res_args
+
+      final_adjs = _build_gen_outer(0, [], init_adjs, self.bwd_body)
+      for ov, fv in zip(outer_reads, final_adjs):
+        self.adj[ov.uid] = fv
+      return
+
     # Flatten multi-axis reduction shape into a single linear reduction extent total_red
     if len(s.shape) == 1:
       total_red: ir.Expr = s.shape[0]
