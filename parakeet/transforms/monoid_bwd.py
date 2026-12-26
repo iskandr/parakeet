@@ -2476,17 +2476,25 @@ def fuse_cce_bwd(
         ):
           break
         st = block[idx]
+        out_written = {b.uid for b in (dh_buf, dw_buf) if b is not None}
         if isinstance(st, (Alloc, Release, Assign, Check, ir.Comment)):
+          if isinstance(st, (Assign, Check)) and (
+            _stmt_reads_any_buf(st, dead_uids) or (out_written and _stmt_reads_any_buf(st, out_written))
+          ):
+            failed = True
+            break
+          if isinstance(st, Release) and st.var.uid in out_written:
+            failed = True
+            break
           wf.record_stmt(st)
           hoist.append(st)
           end_idx = idx
           idx += 1
           continue
-        out_written = {b.uid for b in (dh_buf, dw_buf) if b is not None}
+        if out_written and (_stmt_reads_any_buf(st, out_written) or _stmt_writes_any_buf(st, out_written)):
+          failed = True
+          break
         if not _stmt_reads_any_buf(st, dead_uids) and not _stmt_writes_any_buf(st, dead_uids):
-          if out_written and (_stmt_reads_any_buf(st, out_written) or _stmt_writes_any_buf(st, out_written)):
-            failed = True
-            break
           wf.record_stmt(st)
           hoist.append(st)
           end_idx = idx
@@ -3402,7 +3410,17 @@ def fuse_ephemeral_pairwise_bwd(
         if consumers and all(binfo.readers.get(u, 0) == cur_reads[u] for u in dead_uids):
           break
         st = block[idx]
+        cons_out_uids = {c.out_buf.uid for c in consumers if c.out_buf is not None}
+        cons_sc_uids = {c.scalar_result.uid for c in consumers if c.scalar_result is not None}
         if isinstance(st, (Alloc, Release, Assign, Check, ir.Comment)):
+          if isinstance(st, (Assign, Check)) and (
+            _stmt_reads_any_buf(st, dead_uids) or (cons_out_uids and _stmt_reads_any_buf(st, cons_out_uids))
+          ):
+            failed = True
+            break
+          if isinstance(st, Release) and st.var.uid in cons_out_uids:
+            failed = True
+            break
           wf.record_stmt(st)
           hoist.append(st)
           end_idx = idx
@@ -3412,8 +3430,6 @@ def fuse_ephemeral_pairwise_bwd(
         known_eph_uids = dead_uids | set(cand_nodes)
         reads_dead = _stmt_reads_any_buf(st, dead_uids)
         reads_cand = _stmt_reads_any_buf(st, set(cand_nodes))
-        cons_out_uids = {c.out_buf.uid for c in consumers if c.out_buf is not None}
-        cons_sc_uids = {c.scalar_result.uid for c in consumers if c.scalar_result is not None}
         touches_cons_out = (
           bool(cons_out_uids) and (_stmt_reads_any_buf(st, cons_out_uids) or _stmt_writes_any_buf(st, cons_out_uids))
         ) or (
@@ -3426,12 +3442,15 @@ def fuse_ephemeral_pairwise_bwd(
           )
         )
 
+        if touches_cons_out:
+          # Statement reads or writes an output produced by an earlier matched
+          # consumer (e.g. a row-reduction consumer read by a subsequent (*B, M, N)
+          # map): neither hoisting above the tile nor fusing into the same inner
+          # loop preserves the dependency on the completed consumer output.
+          failed = True
+          break
+
         if not reads_dead and not reads_cand and not _stmt_writes_any_buf(st, known_eph_uids):
-          if touches_cons_out:
-            # Statement depends on an output written by an already-matched consumer in `consumers`:
-            # cannot hoist above the fused tile!
-            failed = True
-            break
           # Check if this independent stmt is itself a (*B, M, N) candidate ephemeral map (e.g. mat_red)
           cand = _match_ephemeral_map(st, full_shape, wf, binfo, set())
           if cand is not None:

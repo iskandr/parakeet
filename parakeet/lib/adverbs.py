@@ -13,7 +13,7 @@ import functools
 import numpy as np
 
 from .. import prims
-from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
+from ..errors import CompileError, StaticValueError, TypeInferenceError, UnsupportedError
 from ..ndtypes import Int64
 from ..syntax import ops
 from ..syntax.ir import Const, Expr, Var
@@ -1277,24 +1277,360 @@ def fold(el, lift, merge, x, init=None, *, axis=None, indexed=False, emit=None):
 
 @libfunction("reduce")
 def reduce(el, f, *xs, init=None, axis=None, map=None):  # noqa: A001, A002
-  """Fold ``f`` over the elements of an array (all of them, or slices along ``axis``).
+  """Fold ``f`` over the elements of an array or structured tuple/record of arrays.
 
   With ``map=g`` and several arrays, the fold is over ``g(x1[i], ..., xn[i])``:
   ``reduce(add, x, y, map=multiply)`` is a dot product, and no array of
-  products is ever built.
-
-  ``f`` should be associative: recognised primitives (add, multiply, min,
-  max, logical/bitwise and/or) are reduced in parallel."""
+  products is ever built. Passing a tuple or record of equal-shape arrays
+  ``reduce(comb, (a, b))`` folds multi-field states directly and lowers
+  associative combiners proven by IR analysis to parallel reductions."""
   x, init, fold_axis = _zipped(el, xs, init, map, axis, "reduce")
+  if not isinstance(x, ArrayVal):
+    structured = _reduce_structured(el, f, x, init, fold_axis, "reduce")
+    if structured is not None:
+      return structured
   return _reduce(el, f, x, init, fold_axis, "reduce")
 
 
 @core.register(functools.reduce)
 def _functools_reduce(el, f, x, initial=None):  # noqa: D401
+  if not isinstance(x, ArrayVal):
+    structured = _reduce_structured(el, f, x, initial, 0, "reduce")
+    if structured is not None:
+      return structured
   x = _arrayish(el, x)
   if isinstance(x, ArrayVal):
     return _reduce(el, f, x, initial, 0, "reduce")
   raise el.error(TypeInferenceError, f"reduce() expects an array or tuple, got {describe(x)}")
+
+
+def _flatten_structured_reduce_input(el, x):
+  """Flatten a tuple or record of equal-shape arrays (rank >= 1) into ``(schema_tree, arrays, shape)``.
+
+  Returns ``None`` if ``x`` is not a structured container of arrays.
+  """
+  from ..syntax.records import record_type
+
+  if isinstance(x, ArrayVal):
+    return None
+  if not ((isinstance(x, tuple) and x) or record_type(x) is not None):
+    return None
+  arrays: list[ArrayVal] = []
+
+  def walk(node):
+    if isinstance(node, ArrayVal) and node.rank >= 1:
+      idx = len(arrays)
+      arrays.append(_prepare(el, node))
+      return ("leaf", idx, node.elt.strong)
+    if isinstance(node, tuple) and node:
+      rec = record_type(node)
+      return ("tuple", rec, type(node), tuple(walk(item) for item in node))
+    if (rec := record_type(node)) is not None:
+      return ("tuple", rec, rec.cls, tuple(walk(item) for item in rec.values(node)))
+    return None
+
+  def _ok(t) -> bool:
+    if t is None:
+      return False
+    if t[0] == "leaf":
+      return True
+    return all(_ok(ch) for ch in t[3])
+
+  tree = walk(x)
+  if not arrays or not _ok(tree):
+    return None
+  rank = arrays[0].rank
+  if any(arr.rank != rank for arr in arrays[1:]):
+    raise el.error(TypeInferenceError, "structured reduce fields must all have the same rank")
+  shape = tuple(el.tmp(d, "n") for d in arrays[0].shape)
+  for arr in arrays[1:]:
+    for d0, d1 in zip(shape, arr.shape, strict=True):
+      if not el.dim_equal(d0, d1):
+        el.check(
+          cmp("eq", d0, d1),
+          "ValueError",
+          "structured reduce fields have different shapes ({0} and {1})",
+          d0,
+          d1,
+        )
+  return tree, arrays, shape
+
+
+def _reduce_structured(el, f, x, init, axis, what: str):
+  """Structured reduction over a tuple or record of equal-shape arrays.
+
+  Supports homogeneous state combiners ``(a, b) -> state`` via :class:`~parakeet.syntax.ir.IndexReduce`
+  with full algebraic-property analysis (:func:`analyze_combiner_ir`), as well as
+  heterogeneous ``init`` states (e.g. scalar or differing-arity accumulator) via a
+  structured sequential fold, across ``axis=None``, single ``axis=k``, or tuple ``axis``.
+  """
+  from ..ndtypes import join
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
+
+  parsed = _flatten_structured_reduce_input(el, x)
+  if parsed is None:
+    return None
+  in_tree, in_arrays, shape = parsed
+  rank = len(shape)
+  if isinstance(init, ArrayVal) and init.rank == 0:
+    init = el.as_scalar(init)
+
+  f = _as_combiner_ufunc(f)
+  ax = _axis_arg(el, axis)
+  if ax is None:
+    red_axes = tuple(range(rank))
+  elif isinstance(ax, tuple):
+    red_axes = tuple(norm_axis(el, a, rank) for a in ax)
+    if len(set(red_axes)) != len(red_axes):
+      raise el.error(StaticValueError, f"duplicate value in '{what}' axis")
+    if not red_axes:
+      return x
+  else:
+    red_axes = (norm_axis(el, ax, rank),)
+
+  keep_axes = tuple(d for d in range(rank) if d not in red_axes)
+  red_shape = tuple(shape[d] for d in red_axes)
+  lead_shape = tuple(shape[d] for d in keep_axes)
+
+  def full_coords(oidx: tuple[Expr, ...], ridx: tuple[Expr, ...]) -> tuple[Expr, ...]:
+    if not keep_axes:
+      return ridx
+    full: list[Expr | None] = [None] * rank
+    for p, v in zip(keep_axes, oidx, strict=True):
+      full[p] = v
+    for p, v in zip(red_axes, ridx, strict=True):
+      full[p] = v
+    return tuple(full)  # type: ignore[arg-type]
+
+  # Determine whether init (if supplied) matches the input field structure or defines a distinct accumulator state.
+  homogeneous = True
+  init_tree = None
+  init_flat: list[Expr] | None = None
+  if init is not None:
+    if isinstance(init, Expr):
+      homogeneous = False
+      init_tree = ("scalar", init.type.strong)
+      init_flat = [init]
+    else:
+      try:
+        init_tree, init_flat = _flatten_fold_state(el, init, what, expected_tree=in_tree)
+      except CompileError:
+        init_tree, init_flat = _flatten_fold_state(el, init, what)
+      homogeneous = len(init_flat) == len(in_arrays) and _same_structured_scan_tree(init_tree, in_tree)
+
+  if homogeneous:
+    # Fixpoint accumulator element types across combine(left, right)
+    acc_types = [arr.elt.strong for arr in in_arrays]
+    if init_flat is not None:
+      acc_types = [join(t, iv.type).strong for t, iv in zip(acc_types, init_flat, strict=True)]
+    for _ in range(6):
+      probe_l = [Var("rl", t) for t in acc_types]
+      probe_r = [Var("rr", t) for t in acc_types]
+      el.loop_depth += 1
+      try:
+        with el.trial():
+          merged_p = el.call(
+            f,
+            [
+              _rebuild_structured_scan_tree(in_tree, probe_l),
+              _rebuild_structured_scan_tree(in_tree, probe_r),
+            ],
+          )
+          m_tree, m_flat = _flatten_fold_state(el, merged_p, what, expected_tree=in_tree)
+          if len(m_flat) != len(acc_types) or not _same_structured_scan_tree(m_tree, in_tree):
+            raise el.error(TypeInferenceError, f"{what}() combiner must preserve the state structure")
+          next_types = [join(t, mv.type).strong for t, mv in zip(acc_types, m_flat, strict=True)]
+      finally:
+        el.loop_depth -= 1
+      if next_types == acc_types:
+        break
+      acc_types = next_types
+
+    def build_lane(oidx: tuple[Expr, ...], home_scope, allow_par: bool):
+      r_coords = tuple(Var("i", I) for _ in red_shape)
+      for v, d in zip(r_coords, red_shape, strict=True):
+        el.nonneg.add(v.uid)
+        el.upper[v.uid] = d
+      scope = el.new_scope("loop")
+      body: list = []
+      with el.in_block(body, scope, loop=True):
+        fc = full_coords(oidx, r_coords)
+        elem_vals = [el.tmp(el.elem(arr, fc), "rx") for arr in in_arrays]
+      left_vars = [Var("racc", t) for t in acc_types]
+      right_vars = [Var("rx", t) for t in acc_types]
+      combine_block: list = []
+      with el.in_block(combine_block, loop=True):
+        left_obj = _rebuild_structured_scan_tree(in_tree, left_vars)
+        right_obj = _rebuild_structured_scan_tree(in_tree, right_vars)
+        merged_raw = el.call(f, [left_obj, right_obj])
+        m_tree, merged_flat = _flatten_fold_state(el, merged_raw, what, expected_tree=in_tree)
+        if len(merged_flat) != len(acc_types) or not _same_structured_scan_tree(m_tree, in_tree):
+          raise el.error(TypeInferenceError, f"{what}() combiner must preserve the state structure")
+        merged_cast = [cast(v, t) for v, t in zip(merged_flat, acc_types, strict=True)]
+
+      pos_f, nn_f = infer_fold_sign_fields(elem_vals, body, init_flat or (), outer_stmts=el.block)
+      laws = analyze_combiner_ir(
+        combine_block, left_vars, right_vars, merged_cast, positive_fields=pos_f, nonneg_fields=nn_f
+      )
+      assoc = bool(laws) and all(law.associative for law in laws)
+      assoc_op = "structured" if assoc else None
+      threads = bool(assoc and allow_par and el.can_parallel(red_shape))
+
+      res_vars = [Var("red", t) for t in acc_types]
+      init_cast = None if init_flat is None else [cast(iv, t) for iv, t in zip(init_flat, acc_types, strict=True)]
+      carries = [
+        ir.Carry(
+          res_vars[k],
+          cast(elem_vals[k], acc_types[k]),
+          left_vars[k],
+          right_vars[k],
+          merged_cast[k],
+          None if init_cast is None else init_cast[k],
+        )
+        for k in range(1, len(acc_types))
+      ]
+      empty = (
+        None
+        if init_cast is not None
+        else ir.ErrorInfo("ValueError", f"cannot {what} an empty array without an initial value", el.loc())
+      )
+      fold = ir.Fold(
+        res_vars[0],
+        cast(elem_vals[0], acc_types[0]),
+        left_vars[0],
+        right_vars[0],
+        combine_block,
+        merged_cast[0],
+        None if init_cast is None else init_cast[0],
+        op=assoc_op,
+        empty=empty,
+        carries=carries,
+      )
+      el.emit(ir.IndexReduce(red_shape, r_coords, body, [fold], scope, home_scope, threads, el.loc()))
+      return _rebuild_structured_scan_tree(in_tree, res_vars), res_vars
+
+    total_red = el.tmp(ops.iprod(red_shape), "total")
+    if not keep_axes:
+      if init_flat is None:
+        res_obj, _ = build_lane((), el.scope, True)
+        return res_obj
+      nonempty, empty_blk = [], []
+      with el.in_block(nonempty):
+        a_obj, _ = build_lane((), el.scope, True)
+      with el.in_block(empty_blk):
+        init_cast = [cast(iv, t) for iv, t in zip(init_flat, acc_types, strict=True)]
+        b_obj = _rebuild_structured_scan_tree(in_tree, init_cast)
+      result = el.merge_values(what, a_obj, nonempty, b_obj, empty_blk)
+      el.emit(ir.If(cmp("gt", total_red, ZERO), nonempty, empty_blk))
+      return result
+
+    # Multi-lane structured reduction along axis/axes: return structured tree of lead_shape arrays
+    out_arrays = [el.alloc_array(t, lead_shape, label="red") for t in acc_types]
+
+    def store_vals(oidx, vals):
+      for arr, v in zip(out_arrays, vals, strict=True):
+        el.emit(ir.Store(arr.buf, el.index_expr(arr, oidx), cast(v, arr.elt)))
+
+    def run_nonempty():
+      def lane(oidx):
+        _, vals = build_lane(oidx, el.scope, False)
+        store_vals(oidx, vals)
+
+      el.index_map(lead_shape, lane, ordered=False)
+
+    if init_flat is None:
+      el.check(
+        ops.lor(cmp("eq", ops.iprod(lead_shape), ZERO), cmp("gt", total_red, ZERO)),
+        "ValueError",
+        f"cannot {what} an empty array without an initial value",
+      )
+      run_nonempty()
+    else:
+      nonempty, empty_blk = [], []
+      with el.in_block(nonempty):
+        run_nonempty()
+      with el.in_block(empty_blk):
+        init_cast = [cast(iv, t) for iv, t in zip(init_flat, acc_types, strict=True)]
+        el.index_map(lead_shape, lambda oidx: store_vals(oidx, init_cast), ordered=False)
+      el.emit(ir.If(cmp("gt", total_red, ZERO), nonempty, empty_blk))
+    for arr in out_arrays:
+      el.record_store(arr)
+    return _rebuild_structured_scan_tree(in_tree, out_arrays)
+
+  # Heterogeneous init: accumulator structure differs from element tuple/record (sequential left-fold).
+  assert init_tree is not None and init_flat is not None
+  acc_types = [iv.type.strong for iv in init_flat]
+  in_types = [arr.elt.strong for arr in in_arrays]
+  for _ in range(6):
+    probe_acc = [Var("ha", t) for t in acc_types]
+    probe_item = [Var("hx", t) for t in in_types]
+    el.loop_depth += 1
+    try:
+      with el.trial():
+        acc_obj = probe_acc[0] if init_tree[0] == "scalar" else _unflatten_fold_state(el, init_tree, probe_acc)
+        item_obj = _rebuild_structured_scan_tree(in_tree, probe_item)
+        res_p = el.call(f, [acc_obj, item_obj])
+        if init_tree[0] == "scalar":
+          next_types = [join(acc_types[0], el.as_scalar(res_p, what).type).strong]
+        else:
+          r_tree, r_flat = _flatten_fold_state(el, res_p, what, expected_tree=init_tree)
+          if not _same_fold_schema(r_tree, init_tree):
+            raise el.error(TypeInferenceError, f"{what}() combiner must preserve the accumulator structure")
+          next_types = [join(t, rv.type).strong for t, rv in zip(acc_types, r_flat, strict=True)]
+    finally:
+      el.loop_depth -= 1
+    if next_types == acc_types:
+      break
+    acc_types = next_types
+
+  total_red = el.tmp(ops.iprod(red_shape), "total")
+
+  def run_hetero_lane(oidx: tuple[Expr, ...]) -> list[Expr]:
+    acc_vars = [Var(f"hacc{m}", t) for m, t in enumerate(acc_types)]
+    for av, iv, t in zip(acc_vars, init_flat, acc_types, strict=True):
+      el.mutables.add(av.uid)
+      el.emit(ir.Assign(av, cast(iv, t)))
+    k_var = Var("i", I)
+    el.nonneg.add(k_var.uid)
+    el.upper[k_var.uid] = total_red
+    loop_scope = el.new_scope("loop")
+    loop_body: list = []
+    with el.in_block(loop_body, loop_scope, loop=True):
+      ridx = (k_var,) if len(red_shape) == 1 else el.unravel(k_var, red_shape)
+      fc = full_coords(oidx, ridx)
+      elem_vals = [el.tmp(el.elem(arr, fc), "rx") for arr in in_arrays]
+      acc_obj = acc_vars[0] if init_tree[0] == "scalar" else _unflatten_fold_state(el, init_tree, acc_vars)
+      item_obj = _rebuild_structured_scan_tree(in_tree, elem_vals)
+      nxt = el.call(f, [acc_obj, item_obj])
+      if init_tree[0] == "scalar":
+        nxt_flat = [el.as_scalar(nxt, what)]
+      else:
+        _, nxt_flat = _flatten_fold_state(el, nxt, what, expected_tree=init_tree)
+      tmp_nxt = [el.tmp(cast(v, t), "hnxt") for v, t in zip(nxt_flat, acc_types, strict=True)]
+      for av, nv in zip(acc_vars, tmp_nxt, strict=True):
+        el.emit(ir.Assign(av, nv))
+      el.emit(ir.ReleaseScope(loop_scope))
+    el.emit(ir.ForRange(k_var, ZERO, total_red, ops.ONE, loop_body, loop_scope))
+    return acc_vars
+
+  if not keep_axes:
+    res_vars = run_hetero_lane(())
+    return res_vars[0] if init_tree[0] == "scalar" else _unflatten_fold_state(el, init_tree, res_vars)
+
+  out_arrays = [el.alloc_array(t, lead_shape, label="red") for t in acc_types]
+
+  def hetero_lane(oidx):
+    vals = run_hetero_lane(oidx)
+    for arr, v in zip(out_arrays, vals, strict=True):
+      el.emit(ir.Store(arr.buf, el.index_expr(arr, oidx), cast(v, arr.elt)))
+
+  el.index_map(lead_shape, hetero_lane, ordered=False)
+  for arr in out_arrays:
+    el.record_store(arr)
+  if init_tree[0] == "scalar":
+    return out_arrays[0]
+  return _unflatten_fold_state(el, init_tree, out_arrays)
 
 
 def _flatten_structured_scan_input(el, x):
