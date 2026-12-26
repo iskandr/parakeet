@@ -14,6 +14,7 @@ import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import IntEnum
 from typing import Any
 
 import numpy as np
@@ -22,6 +23,27 @@ from ..errors import SourceLocation
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from .cfamily import Unsupported, defined_vars, used_vars
+
+
+class DeviceHook(IntEnum):
+  """Canonical negative callback IDs for the C runtime <-> device dispatcher protocol.
+
+  Centralizing all hook numbers here prevents silent ID collisions between
+  ``device.py``, ``cuda.py``, ``cuda_rt.py``, and ``runtime_c.py``.
+  """
+
+  FLUSH = -1
+  FORGET = -2
+  SYNC_READ = -3
+  SYNC_WRITE = -4
+  REKEY_HOST = -5
+  HANDOFF_TEMP = -6
+  SUBMIT_GRAPH = -7
+  RADIX_ARGSORT = -8
+  LAZY_FALLBACK = -9
+  SELECT_VARIANT = -10
+  READ_ELEM = -11
+
 
 SYNTHETIC_BASE = 0xD000000000000000
 _LAZY_DEV_ADDR_BASE = 0x5000000000000000
@@ -994,19 +1016,19 @@ class DeviceBase:
     stack = self._state.stack
     if kernel < 0:
       try:
-        if kernel == -1:
+        if kernel == DeviceHook.FLUSH:
           self.flush()
-        elif kernel == -2:
+        elif kernel == DeviceHook.FORGET:
           self.forget(ctx_addr or 0)
-        elif kernel == -3:
+        elif kernel == DeviceHook.SYNC_READ:
           self.sync_buf(ctx_addr or 0, total, write=False)
-        elif kernel == -4:
+        elif kernel == DeviceHook.SYNC_WRITE:
           self.sync_buf(ctx_addr or 0, total, write=True)
-        elif kernel == -5:
+        elif kernel == DeviceHook.REKEY_HOST:
           self.rekey_host(ctx_addr or 0, total, nchunks)
-        elif kernel == -8:
+        elif kernel == DeviceHook.RADIX_ARGSORT:
           return 1
-        elif kernel == -9:
+        elif kernel == DeviceHook.LAZY_FALLBACK:
           if not stack:
             return 1
           fn = stack[-1].spec.module.get_lazy_fallback(int(total))

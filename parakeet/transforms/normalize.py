@@ -106,10 +106,10 @@ def _try_lift_check(
   def _is_positive_ext(e: Expr) -> bool:
     if isinstance(e, Const) and isinstance(e.value, int) and e.value > 0:
       return True
-    if facts.dim_info(e)[0].lo >= 1:
+    if facts.is_proven_positive(e):
       return True
-    # Any non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
-    if facts.dim_info(e)[0].lo >= 0:
+    # Any provably non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
+    if facts.is_proven_nonneg(e):
       ke = facts.expr_key(e)
       for d in bound_dims.values():
         if facts.expr_key(d) == ke:
@@ -1939,7 +1939,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return True
     if loc.expr_key(e) in pos_keys:
       return True
-    return loc.dim_info(e)[0].lo >= 1
+    return loc.is_proven_positive(e)
 
   upper_bound: dict[int, Expr] = {v.uid: d for v, d in zip(s.index, s.shape)}
   local_defs: dict[int, Expr] = {}
@@ -1957,7 +1957,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return _is_nonneg(e.args[0]) and _is_nonneg(e.args[1])
     if isinstance(e, ir.Prim) and e.op == "floordiv" and len(e.args) == 2:
       return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
-    return loc.dim_info(e)[0].lo >= 0
+    return loc.is_proven_nonneg(e, extra_nonneg=set(upper_bound))
 
   def _strictly_below(rem: Expr, d: Expr) -> bool:
     if isinstance(rem, Const) and isinstance(rem.value, int) and rem.value == 0:
@@ -2615,16 +2615,14 @@ def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None
     return c >= 0
   if nonneg_uids and isinstance(e, Var) and e.uid in nonneg_uids:
     return True
-  info, deps = facts.dim_info(e)
-  return not deps and info.lo >= 0
+  return facts.is_proven_nonneg(e, extra_nonneg=nonneg_uids, commit_guards=False)
 
 
 def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) -> bool:
   c = _affine_const_val(e, facts)
   if c is not None:
     return c > 0
-  info, deps = facts.dim_info(e)
-  if not deps and info.lo >= 1:
+  if facts.is_proven_positive(e):
     return True
   ke = facts.expr_key(e)
   for d in bound_dims.values():

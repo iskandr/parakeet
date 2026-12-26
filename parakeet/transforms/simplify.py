@@ -548,7 +548,7 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
       if (
         s.shared_tile is not None
         or s.monoidal_tile is not None
-        or s.row_pipeline is not None
+        or s.warp_reduce is not None
         or s.column_reduce is not None
         or s.block_resident is not None
         or s.chained_scan is not None

@@ -6069,11 +6069,15 @@ def _alloc_relevant_scalar_indices(spec: Any) -> frozenset[int] | None:
             if written:
               if_guards.append((bound_uids, written))
       elif isinstance(st, ir.IndexTile):
-        for d in st.plan.shape:
+        for d in st.shape:
           relevant.update(_expr_scalar_uids(d))
-        if hasattr(st.plan, "reduce") and st.plan.reduce is not None:
-          for d in st.plan.reduce.shape:
-            relevant.update(_expr_scalar_uids(d))
+        for td in st.tile_shape:
+          if td is not None:
+            relevant.update(_expr_scalar_uids(td))
+        if st.monoidal_tile is not None:
+          for d in (st.monoidal_tile.m_dim, st.monoidal_tile.n_dim, st.monoidal_tile.k_dim):
+            if d is not None:
+              relevant.update(_expr_scalar_uids(d))
       elif isinstance(
         st,
         (ir.IndexMap, ir.IndexReduce, ir.IndexScan, ir.IndexFilter, ir.IndexExpand, ir.IndexScatter, ir.IndexWavefront),

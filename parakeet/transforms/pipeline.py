@@ -197,16 +197,38 @@ def _verify_analysis_enabled(options) -> bool:
   return env.strip().lower() not in ("", "0", "false", "no", "off")
 
 
+def _verify_contracts_enabled(options) -> bool:
+  if bool(getattr(options, "verify_contracts", False)) or config.verify_contracts:
+    return True
+  env = os.environ.get("PARAKEET_VERIFY_CONTRACTS")
+  if env is None:
+    return False
+  return env.strip().lower() not in ("", "0", "false", "no", "off")
+
+
 def run(fn: ir.Function, options, trace=None) -> None:
   """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
   t_mid0 = time.perf_counter()
   ir_stmts_before = sum(1 for _ in ir.walk_stmts(fn.body))
   check = config.verify
   verify_analysis = _verify_analysis_enabled(options)
+  verify_contracts = _verify_contracts_enabled(options)
+  if verify_contracts:
+    from .contracts import (
+      ALL_PASS_CONTRACTS,
+      SSA_PASS_CONTRACTS,
+      abstract_interpret_ir,
+      abstract_interpret_ssa,
+      check_ir_contract,
+      check_ssa_contract,
+    )
   off = set(getattr(options, "skip", ()))
   outlined = False
   if "block outlining" not in off and not getattr(fn, "_is_subfunction", False):
+    pre_outline = abstract_interpret_ir(fn) if verify_contracts else None
     outlined = outline.outline_repeated_blocks(fn)
+    if verify_contracts and outlined and pre_outline is not None:
+      check_ir_contract(ALL_PASS_CONTRACTS["block outlining"], pre_outline, abstract_interpret_ir(fn), fn)
   if check:
     verify(fn, "after block outlining" if outlined else "before passes")
   if not hasattr(fn, "_pre_lower_impure_rtcall"):
@@ -225,6 +247,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
 
     def _run_pass(name: str, apply: object) -> None:
       nonlocal feats
+      pre_state = abstract_interpret_ir(fn) if verify_contracts else None
       epoch_before = ctx.mutation_epoch
       body_ids_before = tuple(id(s) for s in fn.body)
       if _accepts_ctx(apply):
@@ -243,6 +266,10 @@ def run(fn: ir.Function, options, trace=None) -> None:
         ctx.verify_against_fresh(fn, after_pass=name)
       if check and (mutated or verify_analysis):
         verify(fn, f"after {name}", verify_subs=False)
+      if verify_contracts and pre_state is not None:
+        contract = ALL_PASS_CONTRACTS.get(name)
+        if contract is not None:
+          check_ir_contract(contract, pre_state, abstract_interpret_ir(fn), fn)
 
     feats = IRFeatures.scan(fn)
     post_ssa_passes = PASSES
@@ -287,9 +314,14 @@ def run(fn: ir.Function, options, trace=None) -> None:
       ssa_fn = direct_ssa
       has_legacy = bool((getattr(ssa_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
       if "loop lift" not in off:
+        pre_ssa_lift = abstract_interpret_ssa(ssa_fn) if verify_contracts else None
         if lift_ssa_loops(ssa_fn):
           if check:
             verify_ssa(ssa_fn, "after lift_ssa_loops", allow_legacy=has_legacy)
+          if verify_contracts and pre_ssa_lift is not None:
+            check_ssa_contract(
+              SSA_PASS_CONTRACTS["lift_ssa_loops"], pre_ssa_lift, abstract_interpret_ssa(ssa_fn), ssa_fn
+            )
           stats = getattr(ssa_fn, "_ssa_lift_stats", None)
           if isinstance(stats, dict):
             from ..ssa import Expand, Map, Recur, Reduce, Scatter, walk_ssa_stmts
@@ -307,6 +339,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
               elif isinstance(st, Scatter):
                 op_counts["Scatter"] += 1
             stats["lifted_ops"] = op_counts
+      pre_ssa_simp = abstract_interpret_ssa(ssa_fn) if verify_contracts else None
       ssa_algebraic_simplify(
         ssa_fn,
         fuse_filters=do_filt,
@@ -318,6 +351,11 @@ def run(fn: ir.Function, options, trace=None) -> None:
       )
       if check and getattr(ssa_fn, "_simplify_changed", True):
         verify_ssa(ssa_fn, "after ssa_algebraic_simplify", allow_legacy=has_legacy)
+      if verify_contracts and pre_ssa_simp is not None:
+        check_ssa_contract(
+          SSA_PASS_CONTRACTS["ssa_algebraic_simplify"], pre_ssa_simp, abstract_interpret_ssa(ssa_fn), ssa_fn
+        )
+      pre_ssa_sched = abstract_interpret_ssa(ssa_fn) if verify_contracts else None
       ssa_attach_schedules(
         ssa_fn,
         target=getattr(options, "target", None),
@@ -326,6 +364,10 @@ def run(fn: ir.Function, options, trace=None) -> None:
       )
       if check:
         verify_ssa(ssa_fn, "after ssa_attach_schedules", allow_legacy=has_legacy)
+      if verify_contracts and pre_ssa_sched is not None:
+        check_ssa_contract(
+          SSA_PASS_CONTRACTS["ssa_attach_schedules"], pre_ssa_sched, abstract_interpret_ssa(ssa_fn), ssa_fn
+        )
       fn._ssa_direct_emitted = True
       fn._ssa_direct_bailout_reason = None
       buf_fn = bufferize_ssa_to_ir(ssa_fn)
@@ -356,23 +398,32 @@ def run(fn: ir.Function, options, trace=None) -> None:
           _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
+    pre_sched = abstract_interpret_ir(fn) if verify_contracts else None
     schedule.schedule_ops(fn, options)
     if check:
       verify_level(fn, LoweringLevel.SCHEDULED_OPS, "after schedule", verify_subs=False)
+    if verify_contracts and pre_sched is not None:
+      check_ir_contract(ALL_PASS_CONTRACTS["schedule"], pre_sched, abstract_interpret_ir(fn), fn)
     if trace is not None:
       trace("schedule", fn)
     pre_lower_folds = collect_operator_folds(fn)
     fn._op_folds = pre_lower_folds if len(pre_lower_folds) >= len(pre_tile_folds) else pre_tile_folds
+    pre_zero = abstract_interpret_ir(fn) if verify_contracts else None
     simplify.elide_dead_zero_allocs(fn)
+    if verify_contracts and pre_zero is not None:
+      check_ir_contract(ALL_PASS_CONTRACTS["elide dead zero allocs"], pre_zero, abstract_interpret_ir(fn), fn)
     t_low0 = time.perf_counter()
     middle_end_ms = round((t_low0 - t_mid0) * 1e3, 3)
     target = getattr(options, "target", None)
+    pre_low = abstract_interpret_ir(fn) if verify_contracts else None
     lowering.lower(
       fn,
       target=target,
       tiling=bool(getattr(options, "tiling", True)),
       coalesce_parloops=bool(getattr(options, "fusion", True)) and "sibling fusion" not in off,
     )
+    if verify_contracts and pre_low is not None:
+      check_ir_contract(ALL_PASS_CONTRACTS["lowering"], pre_low, abstract_interpret_ir(fn), fn)
   if check:
     verify_level(fn, LoweringLevel.LOWERED_LOOPS, "after lowering", target=target)
   else:
