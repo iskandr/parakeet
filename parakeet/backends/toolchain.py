@@ -141,7 +141,7 @@ def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, 
     cc = (path,)
     if kind == "msvc":
       return cc, kind, version, None, False
-    base_flags = ["-O0", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-w"]
+    base_flags = ["-O0", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fno-trapping-math", "-w"]
     if os.name != "nt":
       base_flags.append("-fPIC")
     else:
@@ -174,7 +174,15 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
   if kind == "msvc":
     flags = [f"/O{min(max(opt_level, 0), 2)}", "/LD", "/nologo", "/fp:precise" if not fast_math else "/fp:fast"]
   else:
-    flags = [f"-O{opt_level}", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-w"]
+    flags = [
+      f"-O{opt_level}",
+      "-std=gnu11",
+      "-fwrapv",
+      "-fno-strict-aliasing",
+      "-fno-math-errno",
+      "-fno-trapping-math",
+      "-w",
+    ]
     if os.name != "nt":
       flags.append("-fPIC")
     else:

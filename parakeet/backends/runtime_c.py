@@ -2048,13 +2048,18 @@ static void parakeet_serial(parakeet_body_fn fn, void* ctx, int64_t nchunks) {
 #include <omp.h>
 PARAKEET_EXPORT void parakeet_rt_parallel_for(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads) {
   long long c;
-  int nt = (int)(nthreads < nchunks ? nthreads : nchunks);
-  if (nchunks <= 1 || nt <= 1 || omp_in_parallel()) { parakeet_serial(fn, ctx, nchunks); return; }
-  if (nchunks <= nt) {
-    #pragma omp parallel for schedule(static, 1) num_threads(nt)
-    for (c = 0; c < nchunks; c++) fn(ctx, (int64_t)c);
+  int team = nthreads > 1000000 ? 1000000 : (int)nthreads;
+  if (nchunks <= 1 || team <= 1 || omp_in_parallel()) { parakeet_serial(fn, ctx, nchunks); return; }
+  if (nchunks <= (int64_t)team) {
+    #pragma omp parallel num_threads(team)
+    {
+      int64_t tid = (int64_t)omp_get_thread_num();
+      int64_t nt_actual = (int64_t)omp_get_num_threads();
+      int64_t cc;
+      for (cc = tid; cc < nchunks; cc += nt_actual) fn(ctx, cc);
+    }
   } else {
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(team)
     for (c = 0; c < nchunks; c++) fn(ctx, (int64_t)c);
   }
 }
@@ -2078,6 +2083,21 @@ PARAKEET_EXPORT const char* parakeet_rt_name(void) { return "gcd"; }
 #elif PARAKEET_PAR == 3  /* ---------------- persistent pthread pool ---------------- */
 #include <pthread.h>
 #define PARAKEET_MAX_THREADS 512
+#if defined(__aarch64__) || defined(__arm__)
+  #define PARAKEET_POOL_SPIN 200000
+#else
+  #define PARAKEET_POOL_SPIN 8000
+#endif
+
+static inline void parakeet_cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+  __asm__ __volatile__("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+  __asm__ __volatile__("yield" ::: "memory");
+#else
+  __asm__ __volatile__("" ::: "memory");
+#endif
+}
 
 typedef struct {
   parakeet_body_fn fn;
@@ -2092,13 +2112,16 @@ static pthread_mutex_t pool_owner = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pool_wake = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t pool_idle = PTHREAD_COND_INITIALIZER;
 static parakeet_job* pool_job = NULL;
-static uint64_t pool_gen = 0;
-static int pool_active = 0, pool_running = 0, pool_threads = 0, pool_atfork = 0;
+static uint64_t pool_state = 0; /* (gen << 16) | active_helpers */
+static uint64_t pool_gen_host = 0;
+static uint64_t pool_init_gen[PARAKEET_MAX_THREADS + 1];
+static int pool_running = 0, pool_sleepers = 0, pool_main_sleeping = 0;
+static int pool_threads = 0, pool_atfork = 0;
 static __thread int parakeet_in_worker = 0;
 
 static void parakeet_run_chunks(parakeet_job* job) {
   for (;;) {
-    int64_t c = __sync_add_and_fetch(&job->next, 1) - 1;
+    int64_t c = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
     if (c >= job->nchunks) break;
     job->fn(job->ctx, c);
   }
@@ -2106,22 +2129,55 @@ static void parakeet_run_chunks(parakeet_job* job) {
 
 static void* parakeet_worker(void* arg) {
   int wid = (int)(intptr_t)arg;
-  uint64_t seen = 0;
+  uint64_t seen = pool_init_gen[wid];
   parakeet_in_worker = 1;
-  pthread_mutex_lock(&pool_mu);
   for (;;) {
-    parakeet_job* job;
-    while (pool_gen == seen || wid > pool_active) pthread_cond_wait(&pool_wake, &pool_mu);
-    seen = pool_gen;
-    job = pool_job;
-    pthread_mutex_unlock(&pool_mu);
-    if (job->static_mode) {
-      if (wid < job->nchunks) job->fn(job->ctx, (int64_t)wid);
-    } else {
-      parakeet_run_chunks(job);
+    uint64_t g = seen;
+    int have_job = 0;
+    int spins = 0;
+    for (;;) {
+      uint64_t st = __atomic_load_n(&pool_state, __ATOMIC_ACQUIRE);
+      g = st >> 16;
+      if (g != seen) {
+        int act = (int)(st & 0xFFFFu);
+        if (wid <= act) { have_job = 1; break; }
+        seen = g;
+      }
+      if (++spins >= PARAKEET_POOL_SPIN) break;
+      parakeet_cpu_relax();
     }
-    pthread_mutex_lock(&pool_mu);
-    if (--pool_running == 0) pthread_cond_broadcast(&pool_idle);
+    if (!have_job) {
+      pthread_mutex_lock(&pool_mu);
+      __atomic_add_fetch(&pool_sleepers, 1, __ATOMIC_SEQ_CST);
+      for (;;) {
+        uint64_t st = __atomic_load_n(&pool_state, __ATOMIC_SEQ_CST);
+        g = st >> 16;
+        if (g != seen) {
+          int act = (int)(st & 0xFFFFu);
+          if (wid <= act) break;
+          seen = g;
+        }
+        pthread_cond_wait(&pool_wake, &pool_mu);
+      }
+      __atomic_sub_fetch(&pool_sleepers, 1, __ATOMIC_RELAXED);
+      pthread_mutex_unlock(&pool_mu);
+    }
+    seen = g;
+    {
+      parakeet_job* job = __atomic_load_n(&pool_job, __ATOMIC_RELAXED);
+      if (job->static_mode) {
+        if (wid < job->nchunks) job->fn(job->ctx, (int64_t)wid);
+      } else {
+        parakeet_run_chunks(job);
+      }
+    }
+    if (__atomic_sub_fetch(&pool_running, 1, __ATOMIC_SEQ_CST) == 0) {
+      if (__atomic_load_n(&pool_main_sleeping, __ATOMIC_SEQ_CST) != 0) {
+        pthread_mutex_lock(&pool_mu);
+        pthread_cond_broadcast(&pool_idle);
+        pthread_mutex_unlock(&pool_mu);
+      }
+    }
   }
   return NULL;
 }
@@ -2135,8 +2191,9 @@ static void parakeet_after_fork_child(void) {
   memcpy(&pool_wake, &cv, sizeof(cv));
   memcpy(&pool_idle, &cv, sizeof(cv));
   pool_job = NULL;
-  pool_gen = 0;
-  pool_active = pool_running = pool_threads = 0;
+  pool_state = 0;
+  pool_gen_host = 0;
+  pool_running = pool_sleepers = pool_main_sleeping = pool_threads = 0;
   parakeet_in_worker = 0;
 }
 
@@ -2150,26 +2207,35 @@ PARAKEET_EXPORT void parakeet_rt_parallel_for(parakeet_body_fn fn, void* ctx, in
   job.fn = fn; job.ctx = ctx; job.next = 0; job.nchunks = nchunks;
   helpers = (int)((nthreads < nchunks ? nthreads : nchunks) - 1);
   if (helpers > PARAKEET_MAX_THREADS) helpers = PARAKEET_MAX_THREADS;
-  pthread_mutex_lock(&pool_mu);
-  if (!pool_atfork) { pool_atfork = 1; pthread_atfork(NULL, NULL, parakeet_after_fork_child); }
-  while (pool_threads < helpers) {
-    pthread_t t;
-    pthread_attr_t attr;
-    int wid = pool_threads + 1;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&t, &attr, parakeet_worker, (void*)(intptr_t)wid) != 0) { pthread_attr_destroy(&attr); break; }
-    pthread_attr_destroy(&attr);
-    pool_threads++;
+  if (!pool_atfork || pool_threads < helpers) {
+    pthread_mutex_lock(&pool_mu);
+    if (!pool_atfork) { pool_atfork = 1; pthread_atfork(NULL, NULL, parakeet_after_fork_child); }
+    while (pool_threads < helpers) {
+      pthread_t t;
+      pthread_attr_t attr;
+      int wid = pool_threads + 1;
+      pool_init_gen[wid] = pool_gen_host;
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      if (pthread_create(&t, &attr, parakeet_worker, (void*)(intptr_t)wid) != 0) { pthread_attr_destroy(&attr); break; }
+      pthread_attr_destroy(&attr);
+      pool_threads++;
+    }
+    pthread_mutex_unlock(&pool_mu);
   }
   if (helpers > pool_threads) helpers = pool_threads;
   job.static_mode = (nchunks <= (int64_t)helpers + 1);
-  pool_job = &job;
-  pool_active = helpers;
-  pool_running = helpers;
-  pool_gen++;
-  if (helpers > 0) pthread_cond_broadcast(&pool_wake);
-  pthread_mutex_unlock(&pool_mu);
+  if (helpers > 0) {
+    __atomic_store_n(&pool_job, &job, __ATOMIC_RELAXED);
+    __atomic_store_n(&pool_running, helpers, __ATOMIC_RELAXED);
+    pool_gen_host++;
+    __atomic_store_n(&pool_state, (pool_gen_host << 16) | (uint64_t)(uint16_t)helpers, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&pool_sleepers, __ATOMIC_SEQ_CST) > 0) {
+      pthread_mutex_lock(&pool_mu);
+      pthread_cond_broadcast(&pool_wake);
+      pthread_mutex_unlock(&pool_mu);
+    }
+  }
 
   if (job.static_mode) {
     job.fn(job.ctx, 0);
@@ -2177,11 +2243,22 @@ PARAKEET_EXPORT void parakeet_rt_parallel_for(parakeet_body_fn fn, void* ctx, in
     parakeet_run_chunks(&job);
   }
 
-  pthread_mutex_lock(&pool_mu);
-  while (pool_running > 0) pthread_cond_wait(&pool_idle, &pool_mu);
-  pool_active = 0;
-  pool_job = NULL;
-  pthread_mutex_unlock(&pool_mu);
+  if (helpers > 0) {
+    int spins = 0;
+    while (__atomic_load_n(&pool_running, __ATOMIC_ACQUIRE) > 0) {
+      if (++spins >= PARAKEET_POOL_SPIN) {
+        pthread_mutex_lock(&pool_mu);
+        __atomic_store_n(&pool_main_sleeping, 1, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&pool_running, __ATOMIC_SEQ_CST) > 0) {
+          pthread_cond_wait(&pool_idle, &pool_mu);
+        }
+        __atomic_store_n(&pool_main_sleeping, 0, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&pool_mu);
+        break;
+      }
+      parakeet_cpu_relax();
+    }
+  }
   pthread_mutex_unlock(&pool_owner);
 }
 PARAKEET_EXPORT const char* parakeet_rt_name(void) { return "threads"; }
