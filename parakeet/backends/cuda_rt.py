@@ -3846,6 +3846,43 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       if (rt->py_cache_nonempty) return rt->py_fallback(kernel, ctx, total, nchunks);
       return 0;
     }
+    if (kernel == -11) {
+      /* Scalar element read [byte_off, byte_off + nbytes) without full-buffer D2H or host materialization. */
+      typedef struct { void* buf_data; int64_t byte_off; void* dst; int64_t nbytes; } parakeet_read_elem_req_;
+      const parakeet_read_elem_req_* req = (const parakeet_read_elem_req_*)ctx;
+      if (!req || !req->buf_data || !req->dst || req->byte_off < 0 || req->nbytes <= 0) return 1;
+      parakeet_cu_submit_pending_graph(rt);
+      parakeet_s1_dag_barrier(rt);
+      if (rt->pending_err_count > 0 && parakeet_cu_check_errs_inline(rt)) {
+        return rt->py_fallback(-1, ctx, 0, 0);
+      }
+      uint64_t base_addr = (uint64_t)(uintptr_t)req->buf_data;
+      uint64_t req_addr = base_addr + (uint64_t)req->byte_off;
+      uint64_t req_end = req_addr + (uint64_t)req->nbytes;
+      for (int k = 0; k < rt->n_used; ++k) {
+        parakeet_tbl_entry* e = &rt->tbl[rt->used_slots[k]];
+        if (e->occupied != 1 || e->invalidated || !e->dptr || e->nbytes <= 0) continue;
+        if (e->host_addr <= req_addr && req_end <= e->host_addr + (uint64_t)e->nbytes) {
+          if (e->dirty || e->host_addr >= PARAKEET_SYNTH_BASE) {
+            uint64_t dev_off = req_addr - e->host_addr;
+            parakeet_sync_and_dtoh(rt, req->dst, e->dptr + (CUdeviceptr)dev_off, (size_t)req->nbytes);
+            rt->downloads++;
+            rt->download_bytes += req->nbytes;
+            return 0;
+          }
+          memcpy(req->dst, (const void*)(uintptr_t)req_addr, (size_t)req->nbytes);
+          return 0;
+        }
+      }
+      if (rt->py_cache_nonempty) {
+        return rt->py_fallback(kernel, ctx, total, nchunks);
+      }
+      if (base_addr < PARAKEET_SYNTH_BASE) {
+        memcpy(req->dst, (const void*)(uintptr_t)req_addr, (size_t)req->nbytes);
+        return 0;
+      }
+      return 1;
+    }
     if (kernel == -3 || kernel == -4) {
       /* Segment boundary: submit pending CUDA graph before reading/invalidating on host */
       parakeet_cu_submit_pending_graph(rt);

@@ -324,7 +324,11 @@ PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
 /* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
    full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
 PARAKEET_INLINE float parakeet_simd_expf(float x) {
-  float xc = x < -104.0f ? -104.0f : (x > 89.0f ? 89.0f : x);
+  /* Clamp via ordered >=/<= so NaN maps to -104.0f (strictly UB-free for (int32_t)
+     across all 2^32 float32 bit patterns) without duplicating (x == x) and blocking GCC
+     auto-vectorization; the final (x == x) select preserves exact NaN propagation. */
+  float xc = (x >= -104.0f) ? x : -104.0f;
+  xc = (xc <= 89.0f) ? xc : 89.0f;
   float z = xc * 1.44269504088896341f;
   int32_t k = (int32_t)(z + (z >= 0.0f ? 0.5f : -0.5f));
   float kf = (float)k;
@@ -362,7 +366,7 @@ PARAKEET_INLINE float parakeet_simd_tanhf(float x) {
   return (x == x) ? copysignf(y, x) : x;
 }
 PARAKEET_INLINE float parakeet_simd_logf(float x) {
-  int sub = (x > 0.0f && x < 1.1754943508222875e-38f);
+  int sub = ((x > 0.0f) & (x < 1.1754943508222875e-38f));
   float xs = sub ? (x * 16777216.0f) : x;
   uint32_t u;
   memcpy(&u, &xs, 4);
@@ -832,6 +836,16 @@ typedef int32_t (*parakeet_device_fn_early)(int32_t kernel, void* ctx, int64_t t
 PARAKEET_SUPPORT_FN int parakeet_ensure_host(parakeet_call* rt, parakeet_buf* b);
 PARAKEET_SUPPORT_FN void parakeet_export(parakeet_call* rt, parakeet_buf* b, parakeet_buf** exts, int n_ext, int64_t* io);
 #else
+typedef struct { char* ptr; size_t size; size_t csize; } parakeet_zero_ctx;
+static void parakeet_zero_body(void* ctx_, int64_t chunk) {
+  parakeet_zero_ctx* ctx = (parakeet_zero_ctx*)ctx_;
+  size_t start = (size_t)chunk * ctx->csize;
+  if (start >= ctx->size) return;
+  size_t stop = start + ctx->csize;
+  if (stop > ctx->size) stop = ctx->size;
+  memset(ctx->ptr + start, 0, stop - start);
+}
+
 PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t count, int64_t itemsize, int zero) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
   if (count < 0 || (itemsize > 0 && count > INT64_C(0x7fffffffffff) / itemsize)) {
@@ -850,7 +864,21 @@ PARAKEET_SUPPORT_FN parakeet_buf* parakeet_alloc(parakeet_call* rt, int64_t coun
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, count, itemsize, 0, 0);
     return NULL;
   }
-  if (zero && !rt->device) memset(data, 0, size);
+  if (zero && !rt->device) {
+    if (size >= (size_t)(2u << 20) && rt->nthreads > 1 && rt->parfor) {
+      int64_t nchunks = (int64_t)(size / (size_t)(256u << 10));
+      if (nchunks > rt->nthreads) nchunks = rt->nthreads;
+      if (nchunks > 1) {
+        size_t csize = (((size + (size_t)nchunks - 1u) / (size_t)nchunks) + 63u) & ~(size_t)63u;
+        parakeet_zero_ctx zc = { (char*)data, size, csize };
+        ((void (*)(void (*)(void*, int64_t), void*, int64_t, int64_t))rt->parfor)(parakeet_zero_body, &zc, nchunks, rt->nthreads);
+      } else {
+        memset(data, 0, size);
+      }
+    } else {
+      memset(data, 0, size);
+    }
+  }
   b->data = data;
   b->nbytes = (int64_t)size;
   b->refcount = 1;
@@ -1608,7 +1636,15 @@ PARAKEET_SUPPORT_FN void parakeet_release_n(parakeet_buf*** pbs, int n);
 PARAKEET_SUPPORT_FN void parakeet_dev_release_n(parakeet_call* rt, parakeet_buf*** pbs, int n);
 PARAKEET_SUPPORT_FN void parakeet_dev_submit(parakeet_call* rt);
 PARAKEET_SUPPORT_FN void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* b, int write);
+PARAKEET_SUPPORT_FN int parakeet_dev_read_elem(parakeet_call* rt, parakeet_buf* b, int64_t byte_off, void* dst, int64_t nbytes);
 #else
+typedef struct {
+  void* buf_data;
+  int64_t byte_off;
+  void* dst;
+  int64_t nbytes;
+} parakeet_read_elem_req;
+
 PARAKEET_SUPPORT_FN void parakeet_dev_flush(parakeet_call* rt) {
   rt->dev_live = 0;
   if (rt->device && ((parakeet_device_fn)rt->device)(-1, rt, 0, 0) != 0) {
@@ -1641,6 +1677,22 @@ PARAKEET_SUPPORT_FN void parakeet_dev_sync_buf(parakeet_call* rt, parakeet_buf* 
       if (!rt->err_code) { rt->err_id = -2; rt->err_code = 1; }
     }
   }
+}
+PARAKEET_SUPPORT_FN int parakeet_dev_read_elem(parakeet_call* rt, parakeet_buf* b, int64_t byte_off, void* dst, int64_t nbytes) {
+  if (PARAKEET_UNLIKELY(!b || !b->data || byte_off < 0 || nbytes <= 0 || byte_off + nbytes > b->nbytes)) return 1;
+  if (PARAKEET_UNLIKELY(rt->dev_live || (b->flags & PARAKEET_DEV_ONLY))) {
+    if (rt->device) {
+      parakeet_read_elem_req req = { b->data, byte_off, dst, nbytes };
+      if (((parakeet_device_fn)rt->device)(-11, &req, byte_off, nbytes) == 0) return 0;
+    }
+    return 1;
+  }
+  if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) {
+    memset(dst, 0, (size_t)nbytes);
+    return 0;
+  }
+  memcpy(dst, (const char*)b->data + byte_off, (size_t)nbytes);
+  return 0;
 }
 #endif
 #define PARAKEET_DEV_SYNC(rt) do { if (PARAKEET_UNLIKELY((rt)->dev_live)) parakeet_dev_flush(rt); } while (0)

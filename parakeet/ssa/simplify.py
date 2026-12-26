@@ -1057,18 +1057,211 @@ def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
   return any_changed
 
 
-def _dce_pure_ssa(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
+def _lit_const_value(ld: ssa.LiteralTensor | None) -> tuple[bool, object]:
+  """If ``ld`` fills uniformly with a compile-time constant, return ``(True, value)``."""
+  if ld is None:
+    return False, None
+  if ld.zero and ld.fill_value is None:
+    return True, False if ld.result.dtype.kind == "b" else 0
+  if isinstance(ld.fill_value, ir.Const):
+    return True, ld.fill_value.value
+  return False, None
+
+
+def _matches_identity(fill_val: object, id_val: object, dtype: ScalarType) -> bool:
+  import math
+
+  if dtype.kind == "b":
+    return bool(fill_val) == bool(id_val)
+  if dtype.kind in ("i", "u"):
+    return not isinstance(fill_val, bool) and not isinstance(id_val, bool) and int(fill_val) == int(id_val)
+  if dtype.kind == "f":
+    try:
+      fa = float(fill_val)  # type: ignore[arg-type]
+      fb = float(id_val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+      return False
+    return not math.isnan(fa) and not math.isnan(fb) and fa == fb
+  return False
+
+
+def _rewrite_identity_scatter_to_map(
+  block: list[ssa.Stmt],
+  lit_defs: dict[int, ssa.LiteralTensor] | None = None,
+  *,
+  fast_math: bool = False,
+) -> bool:
+  """Rewrite bijective identity ``ssa.Scatter`` statements (``where is None``, ``dests == indices``,
+  ``shape == init_tensor.shape``) into pure ``ssa.Map`` statements for any update combiner
+  (``assign``, primitive binary ops via ``PRIMITIVE_AXIOMS``, or user-defined ``Fold`` / carries).
+
+  Because each destination coordinate is visited exactly once, combining ``init[idx]`` with the
+  contributed value in a ``Map`` is semantically identical while eliminating scatter atomics,
+  privatization, redundant identity-initialized ``LiteralTensor``s, and unlocking Map fusion.
+  """
+  from ..syntax import ops
+  from ..transforms.algebraic_properties import lookup_primitive_axiom
+
+  if lit_defs is None:
+    lit_defs = {}
+  changed = False
+  for i, s in enumerate(block):
+    if isinstance(s, ssa.LiteralTensor):
+      lit_defs[s.result.uid] = s
+      continue
+    if isinstance(s, ssa.Scatter) and s.where is None and s.updates:
+      init_ts = s.init_tensor if isinstance(s.init_tensor, tuple) else (s.init_tensor,)
+      res_ts = s.result if isinstance(s.result, tuple) else (s.result,)
+      if (
+        len(init_ts) == len(res_ts) == len(s.updates)
+        and len(s.indices) == len(s.dests) == len(s.shape)
+        and all(isinstance(d, ir.Var) and d.uid == iv.uid for d, iv in zip(s.dests, s.indices))
+        and all(
+          isinstance(it, ssa.Val)
+          and it.is_tensor
+          and isinstance(it.ty, TensorType)
+          and isinstance(rt, ssa.Val)
+          and rt.is_tensor
+          and isinstance(rt.ty, TensorType)
+          and it.dtype == rt.dtype
+          and len(it.ty.shape) == len(s.shape)
+          and all(_same_val_or_expr(d1, d2) for d1, d2 in zip(s.shape, it.ty.shape))
+          for it, rt in zip(init_ts, res_ts)
+        )
+      ):
+        new_body: list[ssa.Stmt] = list(s.body)
+        yields: list[ir.Expr] = []
+        ok = True
+        idx = 0
+        while idx < len(s.updates):
+          upd = s.updates[idx]
+          init_t = init_ts[idx]
+          res_t = res_ts[idx]
+          if upd.op == "assign":
+            yields.append(ops.cast(upd.value, res_t.dtype))
+            idx += 1
+          elif upd.op == "fold" and upd.fold is not None:
+            fld = upd.fold
+            n_carries = len(fld.carries)
+            if (
+              idx + 1 + n_carries > len(s.updates)
+              or any(s.updates[idx + 1 + k].op != "fold_carry" for k in range(n_carries))
+              or not all(isinstance(st, ir.Assign) for st in fld.combine)
+            ):
+              ok = False
+              break
+            cur_vals: list[ssa.Val] = []
+            rhs_vals: list[ssa.Val] = []
+            for k in range(1 + n_carries):
+              uk = s.updates[idx + k]
+              ik = init_ts[idx + k]
+              rk = res_ts[idx + k]
+              cv = ssa.Val(f"idsc_cur_{idx}_{k}", rk.dtype)
+              rv = ssa.Val(f"idsc_rhs_{idx}_{k}", rk.dtype)
+              new_body.append(ssa.Const(cv, TensorGet(ik, s.indices)))
+              new_body.append(ssa.Const(rv, ops.cast(uk.value, rk.dtype)))
+              cur_vals.append(cv)
+              rhs_vals.append(rv)
+            vm: dict[int, ir.Expr] = {fld.a.uid: cur_vals[0], fld.b.uid: rhs_vals[0]}
+            for k, ck in enumerate(fld.carries):
+              vm[ck.a.uid] = cur_vals[k + 1]
+              vm[ck.b.uid] = rhs_vals[k + 1]
+            for st_i, st in enumerate(fld.combine):
+              assert isinstance(st, ir.Assign)
+              nv = ssa.Val(f"idsc_{st.var.name}_{idx}_{st_i}", st.var.type)
+              new_body.append(ssa.Const(nv, subst_ssa_expr(st.value, vm, {})))
+              vm[st.var.uid] = nv
+            comb_exprs = (fld.combined, *(ck.combined for ck in fld.carries))
+            for k, ce in enumerate(comb_exprs):
+              rk = res_ts[idx + k]
+              yields.append(ops.cast(subst_ssa_expr(ce, vm, {}), rk.dtype))
+            idx += 1 + n_carries
+          elif upd.op == "fold_carry" or upd.fold is not None:
+            ok = False
+            break
+          else:
+            ax = lookup_primitive_axiom(upd.op, res_t.dtype, fast_math=fast_math)
+            if ax is None or ax.arity != 2:
+              ok = False
+              break
+            val_e = ops.cast(upd.value, res_t.dtype)
+            has_const, fill_val = _lit_const_value(lit_defs.get(init_t.uid))
+            can_elide_id = (
+              has_const
+              and ax.identity is not None
+              and (ax.identity.exactness == "exact" or ax.identity.caveats == ("signed-zero",) or fast_math)
+              and _matches_identity(fill_val, ax.identity.value, res_t.dtype)
+            )
+            if can_elide_id:
+              yields.append(val_e)
+            else:
+              prim_op = ("ne" if res_t.dtype.kind == "b" else "bitxor") if upd.op == "xor" else upd.op
+              yields.append(ops.prim(prim_op, (TensorGet(init_t, s.indices), val_e), res_t.dtype))
+            idx += 1
+        if ok:
+          block[i] = ssa.Map(
+            shape=s.shape,
+            indices=s.indices,
+            body=new_body,
+            results=res_ts,
+            yields=tuple(yields),
+            ordered=s.ordered,
+            parallel=s.parallel,
+            loc=s.loc,
+          )
+          changed = True
+          continue
+    for sub in ssa_sub_blocks(s):
+      if _rewrite_identity_scatter_to_map(sub, dict(lit_defs), fast_math=fast_math):
+        changed = True
+  return changed
+
+
+def _collect_protected_backing_bufs(fn: ssa.Function) -> set[int]:
+  """Collect ``ir.Var`` UIDs that may still be referenced outside pure SSA (e.g. legacy statements or results)."""
+  protected: set[int] = set(fn.legacy_bufs)
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      protected.add(r.buf.uid)
+    elif isinstance(r, ir.Var):
+      protected.add(r.uid)
+  for s in walk_ssa_stmts(fn.body):
+    if isinstance(s, ssa.LegacyStmt):
+      for sub in ir.walk_stmts([s.stmt]):
+        if isinstance(sub, ir.Store):
+          protected.add(sub.buf.uid)
+        for e in ir.stmt_exprs(sub):
+          for x in ir.walk_expr(e):
+            if isinstance(x, ir.Var):
+              protected.add(x.uid)
+            elif isinstance(x, ir.Load):
+              protected.add(x.buf.uid)
+  return protected
+
+
+def _dce_pure_ssa(
+  block: list[ssa.Stmt],
+  use_counts: dict[int, int],
+  protected_bufs: set[int] | None = None,
+) -> bool:
   changed = False
   out: list[ssa.Stmt] = []
   for s in block:
     if isinstance(s, SliceView) and use_counts.get(s.result.uid, 0) == 0:
       changed = True
       continue
+    if (
+      isinstance(s, ssa.LiteralTensor)
+      and use_counts.get(s.result.uid, 0) == 0
+      and (s.backing_buf is None or protected_bufs is None or s.backing_buf.uid not in protected_bufs)
+    ):
+      changed = True
+      continue
     if isinstance(s, ssa.Map) and ssa_map_is_pure(s) and all(use_counts.get(r.uid, 0) == 0 for r in s.results):
       changed = True
       continue
     for sub in ssa_sub_blocks(s):
-      if _dce_pure_ssa(sub, use_counts):
+      if _dce_pure_ssa(sub, use_counts, protected_bufs):
         changed = True
     out.append(s)
   if changed:
@@ -1089,16 +1282,18 @@ def ssa_algebraic_simplify(
   """Run Value-Level SSA fusion, algebraic reassociation, rematerialization, and DCE in place."""
   any_changed = False
   while True:
+    c_scat = _rewrite_identity_scatter_to_map(fn.body, fast_math=fast_math)
     use_counts = count_ssa_uses(fn)
     c_filt = _fuse_expand_reduce_in_block(fn.body, use_counts) if fuse_filters else False
     c_reassoc = ssa_algebraic_reassociate(fn, fast_math=fast_math) if algebraic_reassociate else False
     c_vert = ssa_fuse_vertical(fn) if fuse_vertical else False
     c_remat = ssa_rematerialize_expanding_maps(fn) if rematerialize_maps else False
     c_sib = ssa_fuse_siblings(fn) if fuse_siblings else False
-    if c_filt or c_reassoc or c_vert or c_remat or c_sib:
+    if c_scat or c_filt or c_reassoc or c_vert or c_remat or c_sib:
       use_counts = count_ssa_uses(fn)
-    c_dce = _dce_pure_ssa(fn.body, use_counts)
-    if not (c_filt or c_reassoc or c_vert or c_remat or c_sib or c_dce):
+    protected_bufs = _collect_protected_backing_bufs(fn)
+    c_dce = _dce_pure_ssa(fn.body, use_counts, protected_bufs)
+    if not (c_scat or c_filt or c_reassoc or c_vert or c_remat or c_sib or c_dce):
       break
     any_changed = True
   fn._simplify_changed = any_changed

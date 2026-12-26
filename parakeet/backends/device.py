@@ -10,6 +10,7 @@ from __future__ import annotations
 import builtins
 import ctypes
 import math
+import struct
 import sys
 import threading
 from collections.abc import Callable
@@ -986,11 +987,57 @@ class DeviceBase:
         entry.dirty = False
       cache[new_host] = entry
 
+  def download_slice(self, dev, dev_off: int, dst_addr: int, nbytes: int) -> bool:
+    """Copy ``[dev_off, dev_off + nbytes)`` bytes from ``dev`` into host address ``dst_addr``.
+
+    Backends override this to support O(1) scalar element reads without downloading an entire
+    resident tensor.  Returning ``False`` triggers the standard ``PARAKEET_DEV_SYNC_READ`` fallback.
+    """
+    return False
+
+  def read_elem(self, ctx_addr: int) -> bool:
+    """Handle kernel -11: read a single scalar element without full-buffer D2H or clearing ``dirty``."""
+    if not ctx_addr:
+      return False
+    buf_data, byte_off, dst_addr, nbytes = struct.unpack_from("<QqQq", (ctypes.c_char * 32).from_address(ctx_addr))
+    if buf_data == 0 or dst_addr == 0 or byte_off < 0 or nbytes <= 0:
+      return False
+    req_addr = buf_data + byte_off
+    req_end = req_addr + nbytes
+    for entry in self._state.cache.values():
+      if entry.addr <= req_addr and req_end <= entry.addr + entry.nbytes:
+        if entry.dirty or entry.addr >= SYNTHETIC_BASE:
+          if self.download_slice(entry.dev, req_addr - entry.addr, dst_addr, nbytes):
+            self.downloads += 1
+            self.download_bytes += nbytes
+            return True
+          return False
+        ctypes.memmove(dst_addr, req_addr, nbytes)
+        return True
+    for da in self._state.pinned.values():
+      paddr = da._addr
+      if paddr <= req_addr and req_end <= paddr + da._nbytes:
+        if da._dev_buf is not None and (da._dirty or da._host_buf is None or paddr >= SYNTHETIC_BASE):
+          if self.download_slice(da._dev_buf, req_addr - paddr, dst_addr, nbytes):
+            self.downloads += 1
+            self.download_bytes += nbytes
+            return True
+          return False
+        if paddr < SYNTHETIC_BASE:
+          ctypes.memmove(dst_addr, req_addr, nbytes)
+          return True
+        return False
+    if buf_data < SYNTHETIC_BASE:
+      ctypes.memmove(dst_addr, req_addr, nbytes)
+      return True
+    return False
+
   def _launch(self, kernel: int, ctx_addr: int, total: int, nchunks: int) -> int:
     """Returns 0 if the loop ran (or failed for good); 1 to run it on the CPU.
     Kernel -1 flushes all buffers, -2 forgets ``ctx_addr``, -3 syncs a single
     buffer for host read, -4 syncs+invalidates a single buffer for host write,
-    and -5 rekeys a ``PARAKEET_DEV_ONLY`` synthetic address to real host memory."""
+    -5 rekeys a ``PARAKEET_DEV_ONLY`` synthetic address to real host memory,
+    and -11 reads a single scalar element without full-buffer D2H."""
     stack = self._state.stack
     if kernel < 0:
       try:
@@ -1013,6 +1060,8 @@ class DeviceBase:
           if fn is None:
             return 1
           return int(fn(ctx_addr or 0, int(nchunks)))
+        elif kernel == -11:
+          return 0 if self.read_elem(ctx_addr or 0) else 1
       except BaseException as e:  # noqa: BLE001 - must not propagate through C frames
         self._state.cache.clear()
         if stack:

@@ -10470,6 +10470,27 @@ class _VJPBuilder:
           elif self._dims_equal(ca_c.args[0], cb_c.args[0]):
             self._dim_union(ca_c.args[1], cb_c.args[1])
 
+    # Unify duplicate scalar dim exports yielding the same expression inside ssa.CustomAD / ssa.Checkpoint
+    for st in walk_ssa_stmts(cloned_body):
+      if isinstance(st, ssa.CustomAD):
+        yield_to_res: dict[int, ssa.Val] = {}
+        for rv, ry in zip((*st.outputs, *st.residuals), (*st.primal_yields, *st.residual_yields)):
+          if not rv.is_tensor and isinstance(ry, (ir.Var, ssa.Val)):
+            prev_rv = yield_to_res.get(ry.uid)
+            if prev_rv is None:
+              yield_to_res[ry.uid] = rv
+            else:
+              self._dim_union(prev_rv, rv)
+      elif isinstance(st, ssa.Checkpoint):
+        yield_to_res_ck: dict[int, ssa.Val] = {}
+        for rv, ry in zip(st.results, st.yields):
+          if not rv.is_tensor and isinstance(ry, (ir.Var, ssa.Val)):
+            prev_rv = yield_to_res_ck.get(ry.uid)
+            if prev_rv is None:
+              yield_to_res_ck[ry.uid] = rv
+            else:
+              self._dim_union(prev_rv, rv)
+
     # Forward section
     self.fwd_body = list(cloned_body)
 

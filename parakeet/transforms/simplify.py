@@ -860,22 +860,37 @@ def _stmt_mentions_buf(st: ir.Stmt, buf_uid: int) -> bool:
   return False
 
 
-def _is_total_overwrite_map(m: IndexMap, buf_uid: int, count: Expr, facts) -> bool:
-  """True iff ``m`` unconditionally writes every element ``0..count-1`` of ``buf_uid`` without reading it."""
+def _is_total_overwrite_map(
+  m: IndexMap,
+  buf_uids: set[int],
+  count: Expr,
+  facts,
+  *,
+  outer_shape: tuple[Expr, ...] = (),
+  outer_idx: tuple[Var, ...] = (),
+  depth: int = 0,
+) -> bool:
+  """True iff ``m`` unconditionally writes every element ``0..count-1`` of ``buf_uids`` without reading them."""
   from ..syntax.ops import iprod
 
   if (
-    m.ordered
+    depth > 4
+    or m.ordered
     or not m.shape
     or (m.column_reduce is not None and m.column_reduce.partitions > 1)
-    or _buf_read_in_stmt(m, buf_uid)
+    or any(_buf_read_in_stmt(m, u) for u in buf_uids)
   ):
     return False
-  if not facts.same_expr(iprod(m.shape), count):
-    return False
+  if outer_idx:
+    outer_uids = {v.uid for v in outer_idx}
+    if any(isinstance(x, Var) and x.uid in outer_uids for d in m.shape for x in ir.walk_expr(d)):
+      return False
+  full_shape = (*outer_shape, *m.shape)
+  full_idx = (*outer_idx, *m.index)
+  matches_count = facts.same_expr(iprod(full_shape), count)
   loc = facts.fork()
   loc.activate_nonempty(m.shape)
-  expected_idx = _row_major_expr(m.index, m.shape)
+  expected_idx = _row_major_expr(full_idx, full_shape) if matches_count else None
   for t in m.body:
     if isinstance(t, (ir.Comment, ir.ReleaseScope)):
       continue
@@ -885,23 +900,44 @@ def _is_total_overwrite_map(m: IndexMap, buf_uid: int, count: Expr, facts) -> bo
     if isinstance(t, ir.IndexReduce):
       continue
     if isinstance(t, ir.Store):
-      if t.buf.uid == buf_uid and t.atomic is None and t.atomic_fold is None and loc.same_expr(t.index, expected_idx):
+      if (
+        expected_idx is not None
+        and t.buf.uid in buf_uids
+        and t.atomic is None
+        and t.atomic_fold is None
+        and loc.same_expr(t.index, expected_idx)
+      ):
         return True
+      continue
+    if isinstance(t, IndexMap):
+      if _is_total_overwrite_map(
+        t,
+        buf_uids,
+        count,
+        loc,
+        outer_shape=full_shape,
+        outer_idx=full_idx,
+        depth=depth + 1,
+      ):
+        return True
+      # Unmatched inner IndexMap may write/depend on control flow; stop only if it touches buf_uids
+      if any(_stmt_mentions_buf(t, u) for u in buf_uids):
+        return False
       continue
     # Any Check, If, loop, or other control flow may skip or abort before storing
     return False
   return False
 
 
-def _is_total_overwrite_tile(t: ir.IndexTile, buf_uid: int, count: Expr, facts) -> bool:
-  """True iff ``IndexTile`` ``t`` unconditionally overwrites ``0..count-1`` of ``buf_uid`` without reading it."""
+def _is_total_overwrite_tile(t: ir.IndexTile, buf_uids: set[int], count: Expr, facts) -> bool:
+  """True iff ``IndexTile`` ``t`` unconditionally overwrites ``0..count-1`` of ``buf_uids`` without reading them."""
   from ..syntax.ops import iadd, iprod
 
-  if t.level != "cache" or not t.shape or _buf_read_in_stmt(t, buf_uid):
+  if t.level != "cache" or not t.shape or any(_buf_read_in_stmt(t, u) for u in buf_uids):
     return False
   if t.monoidal_tile is not None:
     mp = t.monoidal_tile
-    matched_keys = [k for k, bv in mp.out_bufs.items() if bv.uid == buf_uid]
+    matched_keys = [k for k, bv in mp.out_bufs.items() if bv.uid in buf_uids]
     if len(matched_keys) != 1:
       return False
     k = matched_keys[0]
@@ -946,7 +982,7 @@ def _is_total_overwrite_tile(t: ir.IndexTile, buf_uid: int, count: Expr, facts) 
       continue
     if isinstance(sub, ir.Store):
       if (
-        sub.buf.uid == buf_uid
+        sub.buf.uid in buf_uids
         and sub.atomic is None
         and sub.atomic_fold is None
         and loc.same_expr(sub.index, expected_idx)
@@ -958,6 +994,7 @@ def _is_total_overwrite_tile(t: ir.IndexTile, buf_uid: int, count: Expr, facts) 
 
 
 def _elide_dead_zero_in_block(block: list[ir.Stmt], facts) -> int:
+  from ..ndtypes import BufType
   from ..syntax.ops import ONE, ZERO
 
   loc = facts.fork()
@@ -968,28 +1005,37 @@ def _elide_dead_zero_in_block(block: list[ir.Stmt], facts) -> int:
       elided += _elide_dead_zero_in_block(b, loc)
     if not (isinstance(s, ir.Alloc) and s.zero):
       continue
-    buf_uid = s.var.uid
+    aliases: set[int] = {s.var.uid}
     count = s.count
     scan_facts = loc.fork()
     for nxt in block[i + 1 :]:
-      if not _stmt_mentions_buf(nxt, buf_uid):
+      if (
+        isinstance(nxt, ir.Assign)
+        and isinstance(nxt.var.type, BufType)
+        and isinstance(nxt.value, Var)
+        and nxt.value.uid in aliases
+      ):
+        aliases.add(nxt.var.uid)
         scan_facts.record_stmt(nxt)
         continue
-      # First statement referencing buf_uid: elide zero-init iff guaranteed total non-reading overwrite!
-      if isinstance(nxt, IndexMap) and _is_total_overwrite_map(nxt, buf_uid, count, scan_facts):
+      if not any(_stmt_mentions_buf(nxt, u) for u in aliases):
+        scan_facts.record_stmt(nxt)
+        continue
+      # First statement referencing buf (or an alias): elide zero-init iff guaranteed total non-reading overwrite!
+      if isinstance(nxt, IndexMap) and _is_total_overwrite_map(nxt, aliases, count, scan_facts):
         s.zero = False
         elided += 1
-      elif isinstance(nxt, ir.IndexTile) and _is_total_overwrite_tile(nxt, buf_uid, count, scan_facts):
+      elif isinstance(nxt, ir.IndexTile) and _is_total_overwrite_tile(nxt, aliases, count, scan_facts):
         s.zero = False
         elided += 1
       elif (
         isinstance(nxt, ir.Store)
-        and nxt.buf.uid == buf_uid
+        and nxt.buf.uid in aliases
         and nxt.atomic is None
         and nxt.atomic_fold is None
         and scan_facts.same_expr(count, ONE)
         and scan_facts.same_expr(nxt.index, ZERO)
-        and not _buf_read_in_stmt(nxt, buf_uid)
+        and not any(_buf_read_in_stmt(nxt, u) for u in aliases)
       ):
         s.zero = False
         elided += 1
