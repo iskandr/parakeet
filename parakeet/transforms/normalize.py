@@ -108,7 +108,8 @@ def _try_lift_check(
       return True
     if isinstance(e, Var):
       df = facts.dim_facts.get(e.uid)
-      if df is not None and not df[1] and df[0].lo >= 1:
+      if df is not None and df[0].lo >= 1:
+        facts.commit_dim_guards(df[1])
         return True
     # Any provably non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
     if _is_expr_nonneg_sym(e, facts):
@@ -1943,7 +1944,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return True
     if isinstance(e, Var):
       df = loc.dim_facts.get(e.uid)
-      if df is not None and not df[1] and df[0].lo >= 1:
+      if df is not None and df[0].lo >= 1:
+        loc.commit_dim_guards(df[1])
         return True
     return False
 
@@ -2627,7 +2629,7 @@ def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None
     return True
   if isinstance(e, Var):
     df = facts.dim_facts.get(e.uid)
-    if df is not None and not df[1] and df[0].lo >= 0:
+    if df is not None and df[0].lo >= 0:
       return True
     d = facts.defs.get(e.uid)
     if d is not None:
@@ -2638,6 +2640,8 @@ def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None
       return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) and _is_expr_nonneg_sym(
         e.args[1], facts, nonneg_uids, _depth + 1
       )
+    if e.op == "floordiv":
+      return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) and _is_positive_sym(e.args[1], {}, facts)
     if e.op == "max":
       return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) or _is_expr_nonneg_sym(
         e.args[1], facts, nonneg_uids, _depth + 1
@@ -2656,7 +2660,8 @@ def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) ->
     return c > 0
   if isinstance(e, Var):
     df = facts.dim_facts.get(e.uid)
-    if df is not None and not df[1] and df[0].lo >= 1:
+    if df is not None and df[0].lo >= 1:
+      facts.commit_dim_guards(df[1])
       return True
   ke = facts.expr_key(e)
   for d in bound_dims.values():

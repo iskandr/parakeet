@@ -568,14 +568,14 @@ class IndexFacts:
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "ne" and len(s.cond.args) == 2:
-      # For a non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
+      # For a provably non-negative integer variable (e.g. array shape dim in dim_facts), ``x != 0`` implies ``x >= 1``.
       v_nz, z_c = s.cond.args
-      if isinstance(z_c, Const) and z_c.value == 0 and isinstance(v_nz, Var):
-        cur_info, cur_deps = self.dim_info(v_nz)
+      if isinstance(z_c, Const) and z_c.value == 0 and isinstance(v_nz, Var) and v_nz.uid in self.dim_facts:
+        cur_info, cur_deps = self.dim_facts[v_nz.uid]
         if cur_info.lo == 0:
           self._mut_dims()[v_nz.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
-      elif isinstance(v_nz, Const) and v_nz.value == 0 and isinstance(z_c, Var):
-        cur_info, cur_deps = self.dim_info(z_c)
+      elif isinstance(v_nz, Const) and v_nz.value == 0 and isinstance(z_c, Var) and z_c.uid in self.dim_facts:
+        cur_info, cur_deps = self.dim_facts[z_c.uid]
         if cur_info.lo == 0:
           self._mut_dims()[z_c.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
