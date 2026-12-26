@@ -2346,6 +2346,7 @@ def generate_warp_reduce_cuda_kernel(
   use_recip_hoist = bool(config.tensor_cores or config.fast_math)
   if (plan.epilogue is not None and len(plan.epilogue.index) > 1) or any(
     len(st.reduce.index) > 1
+    or any(isinstance(b, ir.ForRange) for b in st.reduce.body)
     or any(
       f.op not in ("add", "mul", "max", "min")
       or f.combine

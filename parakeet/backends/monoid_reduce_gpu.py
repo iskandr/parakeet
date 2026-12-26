@@ -310,6 +310,7 @@ def _emit_c_fold_combine(
   pad: str,
   *,
   index_tiebreak: bool = False,
+  unit_rhs: bool = False,
 ) -> None:
   """Emit C++/Metal code updating ``acc_vars`` with ``combine(acc_vars, rhs_vars)``."""
   if info.primitive_op is not None and not f.combine and not f.carries:
@@ -332,6 +333,58 @@ def _emit_c_fold_combine(
       cond = f"({bv.name} {cmp_sym} {av.name} || ({bv.name} == {av.name} && {bi.name} < {ai.name}))"
     lines.append(f"{pad}if ({cond}) {{ {av.name} = {bv.name}; {ai.name} = {bi.name}; }}")
     return
+
+  # Exact branchless 1-exp lowering for any fold symbolically proven to be online_lse:
+  # halves transcendental SFU ops from 2 exp() calls per step to 1 with zero warp divergence
+  # and bit-identical IEEE-754 handling of finite, -inf, +inf, and NaN values.
+  if (
+    len(acc_vars) == 2
+    and len(rhs_vars) == 2
+    and len(f.carries) == 1
+    and f.a.type.name in ("float32", "float64")
+    and f.carries[0].a.type.name == f.a.type.name
+    and f.op in ("online_lse", "structured", None)
+  ):
+    from ..ssa.autodiff import _fold_mentions_inf, _is_online_lse_fold
+
+    if _is_online_lse_fold(f):
+      t = f.a.type.strong
+      ct = em.ctype(t)
+      am_v, al_v = acc_vars[0], acc_vars[1]
+      bm_v, bl_v = rhs_vars[0], rhs_vars[1]
+      guarded = _fold_mentions_inf(f, f.carries[0])
+      mnew_v = ir.Var("parakeet_lse_m", t)
+      diff_v = ir.Var("parakeet_lse_d", t)
+      max_e = em.expr(ir.Prim("max", (am_v, bm_v), t))
+      exp_e = em.expr(ir.Prim("exp", (diff_v,), t))
+      zero_e = em.expr(ir.Const(0.0, t))
+      one_e = em.expr(ir.Const(1.0, t))
+      neginf_e = em.expr(ir.Const(float("-inf"), t))
+      lines.append(f"{pad}{{")
+      ip = pad + "  "
+      lines.append(f"{ip}const {ct} {mnew_v.name} = {max_e};")
+      lines.append(f"{ip}const bool parakeet_lse_gt = ({bm_v.name} > {am_v.name});")
+      lines.append(f"{ip}const {ct} parakeet_lse_lo = parakeet_lse_gt ? {am_v.name} : {bm_v.name};")
+      raw_diff = f"((parakeet_lse_lo - {mnew_v.name}) + ({mnew_v.name} - {mnew_v.name}))"
+      if guarded:
+        lines.append(f"{ip}const bool parakeet_lse_ext = ({mnew_v.name} == {neginf_e});")
+        lines.append(f"{ip}const {ct} {diff_v.name} = parakeet_lse_ext ? {neginf_e} : {raw_diff};")
+      else:
+        lines.append(f"{ip}const {ct} {diff_v.name} = {raw_diff};")
+      lines.append(f"{ip}const {ct} parakeet_lse_e = {exp_e};")
+      if unit_rhs:
+        comb_e = f"(parakeet_lse_gt ? ({al_v.name} * parakeet_lse_e + {one_e}) : ({al_v.name} + parakeet_lse_e))"
+        z_e = f"({al_v.name} * {zero_e})"
+      else:
+        comb_e = f"(parakeet_lse_gt ? ({al_v.name} * parakeet_lse_e + {bl_v.name}) : ({al_v.name} + {bl_v.name} * parakeet_lse_e))"
+        z_e = f"({al_v.name} * {zero_e} + {bl_v.name} * {zero_e})"
+      if guarded:
+        lines.append(f"{ip}{al_v.name} = parakeet_lse_ext ? {z_e} : {comb_e};")
+      else:
+        lines.append(f"{ip}{al_v.name} = {comb_e};")
+      lines.append(f"{ip}{am_v.name} = {mnew_v.name};")
+      lines.append(f"{pad}}}")
+      return
 
   subst: dict[int, ir.Expr] = {f.a.uid: acc_vars[0], f.b.uid: rhs_vars[0]}
   for ci, cy in enumerate(f.carries):
@@ -768,62 +821,115 @@ def generate_warp_reduce_cuda_kernel_general(
     if has_unseeded:
       lines.append(f"  int {has_name} = 0;")
 
-    # Inner reduction loop (coalesced stride-32 for commutative/argmin/argmax, contiguous chunks for ordered)
-    if is_ordered:
-      lines.append(f"  const long long parakeet_ch_{si} = (parakeet_K + 31LL) / 32LL;")
-      lines.append(f"  const long long parakeet_ks_{si} = (long long)parakeet_lane * parakeet_ch_{si};")
+    # Inner reduction loop (coalesced stride-32 for commutative/argmin/argmax, contiguous chunks for ordered).
+    # For the standard coalesced unseeded 1-D path, peel element `lane` so the hot loop runs
+    # without an `if (!has_0)` branch on every element.
+    peel_first = not is_ordered and not multi_axis and k_unroll_iters == 0 and has_unseeded
+    unit_rhs_flags = [
+      len(f.carries) == 1
+      and isinstance(f.carries[0].value, ir.Const)
+      and not isinstance(f.carries[0].value.value, bool)
+      and float(f.carries[0].value.value) == 1.0
+      for f in folds
+    ]
+    if peel_first:
+      k_var = red.index[0]
+      lines.append("  if ((long long)parakeet_lane < parakeet_K) {")
+      lines.append(f"    const long long {k_var.name} = (long long)parakeet_lane;")
+      emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
+      em.block(red.body, lines, 2)
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        f_accs = acc_vars[fi]
+        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        rhs_vars: list[ir.Var] = []
+        for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+          ct = em.ctype(av.type)
+          rv = ir.Var(f"parakeet_val0_{si}_{fi}_{ci}", av.type)
+          lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
+          rhs_vars.append(rv)
+        if info.has_safe_identity:
+          _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ", unit_rhs=unit_rhs_flags[fi])
+        else:
+          for av, rv in zip(f_accs, rhs_vars, strict=True):
+            lines.append(f"    {av.name} = {rv.name};")
+      lines.append(f"    {has_name} = 1;")
+      lines.append("  }")
+      has_inner_loop = any(isinstance(st, ir.ForRange) for st in ir.walk_stmts(red.body))
+      if not has_inner_loop:
+        lines.append("  #pragma unroll 4")
       lines.append(
-        f"  const long long parakeet_ke_{si} = (parakeet_ks_{si} + parakeet_ch_{si}) < parakeet_K ? (parakeet_ks_{si} + parakeet_ch_{si}) : parakeet_K;"
+        f"  for (long long {k_var.name} = (long long)parakeet_lane + 32LL; {k_var.name} < parakeet_K; {k_var.name} += 32LL) {{"
       )
-      if multi_axis:
+      emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
+      em.block(red.body, lines, 2)
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        f_accs = acc_vars[fi]
+        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        rhs_vars = []
+        for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+          ct = em.ctype(av.type)
+          rv = ir.Var(f"parakeet_val_{si}_{fi}_{ci}", av.type)
+          lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
+          rhs_vars.append(rv)
+        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ", unit_rhs=unit_rhs_flags[fi])
+      lines.append("  }")
+    else:
+      if is_ordered:
+        lines.append(f"  const long long parakeet_ch_{si} = (parakeet_K + 31LL) / 32LL;")
+        lines.append(f"  const long long parakeet_ks_{si} = (long long)parakeet_lane * parakeet_ch_{si};")
         lines.append(
-          f"  for (long long parakeet_flat = parakeet_ks_{si}; parakeet_flat < parakeet_ke_{si}; ++parakeet_flat) {{"
+          f"  const long long parakeet_ke_{si} = (parakeet_ks_{si} + parakeet_ch_{si}) < parakeet_K ? (parakeet_ks_{si} + parakeet_ch_{si}) : parakeet_K;"
+        )
+        if multi_axis:
+          lines.append(
+            f"  for (long long parakeet_flat = parakeet_ks_{si}; parakeet_flat < parakeet_ke_{si}; ++parakeet_flat) {{"
+          )
+          _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
+        else:
+          k_var = red.index[0]
+          lines.append(
+            f"  for (long long {k_var.name} = parakeet_ks_{si}; {k_var.name} < parakeet_ke_{si}; ++{k_var.name}) {{"
+          )
+      elif not multi_axis and k_unroll_iters > 0:
+        k_var = red.index[0]
+        if not any(isinstance(st, ir.ForRange) for st in ir.walk_stmts(red.body)):
+          lines.append("  #pragma unroll")
+        lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
+        lines.append(f"    const long long {k_var.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
+      elif multi_axis:
+        lines.append(
+          "  for (long long parakeet_flat = (long long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32LL) {"
         )
         _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
       else:
         k_var = red.index[0]
         lines.append(
-          f"  for (long long {k_var.name} = parakeet_ks_{si}; {k_var.name} < parakeet_ke_{si}; ++{k_var.name}) {{"
+          f"  for (long long {k_var.name} = (long long)parakeet_lane; {k_var.name} < parakeet_K; {k_var.name} += 32LL) {{"
         )
-    elif not multi_axis and k_unroll_iters > 0:
-      k_var = red.index[0]
-      lines.append("  #pragma unroll")
-      lines.append(f"  for (int parakeet_ki = 0; parakeet_ki < {k_unroll_iters}; ++parakeet_ki) {{")
-      lines.append(f"    const long long {k_var.name} = (long long)parakeet_ki * 32LL + (long long)parakeet_lane;")
-    elif multi_axis:
-      lines.append(
-        "  for (long long parakeet_flat = (long long)parakeet_lane; parakeet_flat < parakeet_K; parakeet_flat += 32LL) {"
-      )
-      _emit_c_unravel_coords(em, "parakeet_flat", red.index, red.shape, lines, "    ")
-    else:
-      k_var = red.index[0]
-      lines.append(
-        f"  for (long long {k_var.name} = (long long)parakeet_lane; {k_var.name} < parakeet_K; {k_var.name} += 32LL) {{"
-      )
 
-    emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
-    em.block(red.body, lines, 2)
-    for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
-      f_accs = acc_vars[fi]
-      st_exprs = [f.value, *(cy.value for cy in f.carries)]
-      rhs_vars: list[ir.Var] = []
-      for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
-        ct = em.ctype(av.type)
-        rv = ir.Var(f"parakeet_val_{si}_{fi}_{ci}", av.type)
-        lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
-        rhs_vars.append(rv)
-      if not has_unseeded or info.has_safe_identity:
-        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ")
-      else:
-        lines.append(f"    if (!{has_name}) {{")
-        for av, rv in zip(f_accs, rhs_vars, strict=True):
-          lines.append(f"      {av.name} = {rv.name};")
-        lines.append("    } else {")
-        _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "      ")
-        lines.append("    }")
-    if has_unseeded:
-      lines.append(f"    {has_name} = 1;")
-    lines.append("  }")
+      emit_decl_locals(em, red.body, declared_uids | {v.uid for v in red.index}, lines, "    ")
+      em.block(red.body, lines, 2)
+      for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
+        f_accs = acc_vars[fi]
+        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        rhs_vars = []
+        for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
+          ct = em.ctype(av.type)
+          rv = ir.Var(f"parakeet_val_{si}_{fi}_{ci}", av.type)
+          lines.append(f"    const {ct} {rv.name} = ({ct})({em.expr(se)});")
+          rhs_vars.append(rv)
+        if not has_unseeded or info.has_safe_identity:
+          _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "    ", unit_rhs=unit_rhs_flags[fi])
+        else:
+          lines.append(f"    if (!{has_name}) {{")
+          for av, rv in zip(f_accs, rhs_vars, strict=True):
+            lines.append(f"      {av.name} = {rv.name};")
+          lines.append("    } else {")
+          _emit_c_fold_combine(em, f, info, f_accs, rhs_vars, lines, "      ", unit_rhs=unit_rhs_flags[fi])
+          lines.append("    }")
+      if has_unseeded:
+        lines.append(f"    {has_name} = 1;")
+      lines.append("  }")
 
     # 5-step warp shuffle reduction (all shfl_down execute warp-uniformly outside branches!)
     lines.append("  #pragma unroll")
