@@ -170,6 +170,7 @@ def test_passes_can_be_skipped_by_name():
     "row pipeline fusion",
     "chunkwise scan",
     "pairwise fold tiling",
+    "memoize gather",
     "projected reduction tiling",
     "reduction interchange",
     "shared-factor tiling",
