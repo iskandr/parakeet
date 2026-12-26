@@ -47,27 +47,35 @@ def check_ragged_offsets(el, offsets: ArrayVal, total_len: Expr | None = None) -
   n_off = offsets.shape[0]
   if el.options.bounds_check:
     el.check(cmp("ge", n_off, ONE), "ValueError", "RaggedArray offsets must have length >= 1, got {0}", n_off)
-    first = el.tmp(cast(el.elem(offsets, (ZERO,)), I), "off0")
-    el.check(cmp("eq", first, ZERO), "ValueError", "RaggedArray offsets[0] must be 0, got {0}", first)
     n_seg = el.tmp(isub(n_off, ONE), "nseg")
-    if total_len is not None:
-      last = el.tmp(cast(el.elem(offsets, (n_seg,)), I), "off_last")
-      el.check(
-        cmp("le", last, total_len),
-        "ValueError",
-        "RaggedArray offsets[-1] ({0}) exceeds len(values) ({1})",
-        last,
-        total_len,
-      )
 
-    # Check monotonicity across all segments
-    def _check_mono(idx):
+    # Validate offsets[0] == 0, monotonicity, and offsets[-1] <= total_len inside one
+    # parallel IndexMap so GPU-resident offsets never trigger host D2H syncs.
+    def _check_all(idx):
       b = idx[0]
-      s = cast(el.elem(offsets, (b,)), I)
-      e = cast(el.elem(offsets, (iadd(b, ONE),)), I)
-      el.check(cmp("le", s, e), "ValueError", "RaggedArray offsets must be non-decreasing ({0} > {1})", s, e)
+      s = el.tmp(cast(el.elem(offsets, (b,)), I), "off_s")
+      first_blk: list = []
+      with el.in_block(first_blk):
+        el.check(cmp("eq", s, ZERO), "ValueError", "RaggedArray offsets[0] must be 0, got {0}", s)
+      el.emit(If(cmp("eq", b, ZERO), first_blk, []))
+      mono_blk: list = []
+      with el.in_block(mono_blk):
+        e = el.tmp(cast(el.elem(offsets, (iadd(b, ONE),)), I), "off_e")
+        el.check(cmp("le", s, e), "ValueError", "RaggedArray offsets must be non-decreasing ({0} > {1})", s, e)
+      el.emit(If(cmp("lt", b, n_seg), mono_blk, []))
+      if total_len is not None:
+        last_blk: list = []
+        with el.in_block(last_blk):
+          el.check(
+            cmp("le", s, total_len),
+            "ValueError",
+            "RaggedArray offsets[-1] ({0}) exceeds len(values) ({1})",
+            s,
+            total_len,
+          )
+        el.emit(If(cmp("eq", b, n_seg), last_blk, []))
 
-    el.index_map((n_seg,), _check_mono, ordered=False)
+    el.index_map((n_off,), _check_all, ordered=False)
   return offsets
 
 
@@ -588,18 +596,34 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
   elt = vals.elt
   trailing = vals.shape[1:]
   dense = el.alloc_array(elt, (n_seg, *trailing), label="seg_lse") if mode == "lse" else None
-  logp = el.alloc_array(elt, vals.shape, zero=True, label="seg_logp") if mode == "log_softmax" else None
-  weights = el.alloc_array(elt, vals.shape, zero=True, label="seg_p") if with_weights or mode == "softmax" else None
+  logp = el.alloc_array(elt, vals.shape, zero=False, label="seg_logp") if mode == "log_softmax" else None
+  weights = el.alloc_array(elt, vals.shape, zero=False, label="seg_p") if with_weights or mode == "softmax" else None
   zero, one = Const(0.0, elt), Const(1.0, elt)
   neg_inf = Const(-math.inf, elt)
+  if weights is not None or logp is not None:
+    empty_blk: list = []
+    with el.in_block(empty_blk):
+
+      def zero_all(idx):
+        if weights is not None:
+          el.emit(Store(weights.buf, el.index_expr(weights, idx), zero))
+        if logp is not None:
+          el.emit(Store(logp.buf, el.index_expr(logp, idx), zero))
+
+      el.index_map(vals.shape, zero_all, ordered=False)
+    el.emit(If(cmp("eq", n_seg, ZERO), empty_blk, []))
 
   def mass(x, maximum):
     # Equal infinities form tied maxima. Negative infinity is a masked entry.
+    # Evaluate exp(x - maximum) unconditionally so branchless SIMD vectorizes on both GCC and Clang.
+    raw_e = el.tmp(ops.prim("exp", (ops.prim("sub", (x, maximum), elt),), elt), "raw_e")
     return ops.select(
       cmp("eq", x, neg_inf),
       zero,
-      ops.select(cmp("eq", x, maximum), one, ops.prim("exp", (ops.prim("sub", (x, maximum), elt),), elt)),
+      ops.select(cmp("eq", x, maximum), one, raw_e),
     )
+
+  last_seg_idx = el.tmp(isub(n_seg, ONE), "last_seg")
 
   def run(idx):
     start, stop = _segment_bounds(el, offsets, idx[0], inner)
@@ -607,32 +631,58 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
     maximum, total = Var("maximum", elt), Var("mass", elt)
     el.mutables.update((maximum.uid, total.uid))
     el.emit(Assign(maximum, neg_inf))
+
+    def find_max(k):
+      x = el.tmp(el.elem(vals, (k, *tail)), "score")
+      el.emit(Assign(maximum, ops.prim("max", (maximum, x), elt)))
+
+    el.for_range(start, stop, find_max)
     el.emit(Assign(total, zero))
 
     def accumulate(k):
-      x = el.tmp(el.elem(vals, (k, *tail)), "score")
-      new = el.tmp(ops.prim("max", (maximum, x), elt), "new_max")
-      el.emit(Assign(total, ops.prim("add", (ops.prim("mul", (total, mass(maximum, new)), elt), mass(x, new)), elt)))
-      el.emit(Assign(maximum, new))
+      at = (k, *tail)
+      x = el.tmp(el.elem(vals, at), "score")
+      e = el.tmp(mass(x, maximum), "mass_e")
+      if weights is not None:
+        el.emit(Store(weights.buf, el.index_expr(weights, at), e))
+      el.emit(Assign(total, ops.prim("add", (total, e), elt)))
 
     el.for_range(start, stop, accumulate)
     log_mass = el.tmp(ops.prim("log", (total,), elt), "log_mass") if dense is not None or logp is not None else None
     if dense is not None:
       el.emit(Store(dense.buf, el.index_expr(dense, idx), ops.prim("add", (maximum, log_mass), elt)))
     if weights is not None or logp is not None:
+      inv_total = (
+        el.tmp(ops.select(cmp("eq", total, zero), zero, ops.prim("div", (one, total), elt)), "inv_mass")
+        if weights is not None
+        else None
+      )
 
       def normalize(k):
         at = (k, *tail)
-        x = el.tmp(el.elem(vals, at), "score")
         if weights is not None:
-          val = ops.select(cmp("eq", total, zero), zero, ops.prim("div", (mass(x, maximum), total), elt))
-          el.emit(Store(weights.buf, el.index_expr(weights, at), val))
+          assert inv_total is not None
+          w_cur = el.elem(weights, at)
+          el.emit(Store(weights.buf, el.index_expr(weights, at), ops.prim("mul", (w_cur, inv_total), elt)))
         if logp is not None:
+          x = el.tmp(el.elem(vals, at), "score")
           shift = ops.select(cmp("eq", x, maximum), zero, ops.prim("sub", (x, maximum), elt))
           val = ops.select(cmp("eq", total, zero), neg_inf, ops.prim("sub", (shift, log_mass), elt))
           el.emit(Store(logp.buf, el.index_expr(logp, at), val))
 
       el.for_range(start, stop, normalize)
+      tail_blk: list = []
+      with el.in_block(tail_blk):
+
+        def zero_tail(k):
+          at = (k, *tail)
+          if weights is not None:
+            el.emit(Store(weights.buf, el.index_expr(weights, at), zero))
+          if logp is not None:
+            el.emit(Store(logp.buf, el.index_expr(logp, at), zero))
+
+        el.for_range(stop, vals.shape[0], zero_tail)
+      el.emit(If(cmp("eq", idx[0], last_seg_idx), tail_blk, []))
 
   el.index_map((n_seg, *trailing), run, ordered=False)
   return dense, weights, logp
@@ -680,21 +730,38 @@ def nested_segmented_logsumexp(el, values, inner_offsets, outer_offsets):
 
 
 def _segmented_log_bwd(el, vals: ArrayVal, offsets: ArrayVal, inner, p: ArrayVal, mode: str, g: ArrayVal) -> ArrayVal:
+  if mode == "lse":
+    unif = getattr(g.fn, "_uniform_scalar", None) if g.buf is None and g.fn is not None else None
+    if unif is not None:
+      if isinstance(unif, Const) and float(unif.value) == 1.0:
+        return p
+      return el.as_concrete(el.apply_ufunc(prims.multiply, [p, cast(unif, vals.elt)]))
   g = el.as_concrete(g)
   elt = vals.elt
-  out = el.alloc_array(elt, vals.shape, zero=True, label="d_seg_log")
+  n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
+  last_seg_idx = el.tmp(isub(n_seg, ONE), "last_seg")
+  zero = Const(0.0, elt)
+  out = el.alloc_array(elt, vals.shape, zero=False, label="d_seg_log")
+  empty_blk: list = []
+  with el.in_block(empty_blk):
+
+    def zero_all(idx):
+      el.emit(Store(out.buf, el.index_expr(out, idx), zero))
+
+    el.index_map(vals.shape, zero_all, ordered=False)
+  el.emit(If(cmp("eq", n_seg, ZERO), empty_blk, []))
 
   def backward(idx):
     start, stop = _segment_bounds(el, offsets, idx[0], inner)
     if mode == "log_softmax":
       total = Var("sum_g", elt)
       el.mutables.add(total.uid)
-      el.emit(Assign(total, Const(0.0, elt)))
+      el.emit(Assign(total, zero))
 
       def add(k):
         at = (k, *idx[1:])
         masked = cmp("eq", el.elem(vals, at), Const(-math.inf, elt))
-        v = ops.select(masked, Const(0.0, elt), cast(el.elem(g, at), elt))
+        v = ops.select(masked, zero, cast(el.elem(g, at), elt))
         el.emit(Assign(total, ops.prim("add", (total, v), elt)))
 
       el.for_range(start, stop, add)
@@ -704,14 +771,22 @@ def _segmented_log_bwd(el, vals: ArrayVal, offsets: ArrayVal, inner, p: ArrayVal
       weight = el.elem(p, at)
       if mode == "log_softmax":
         diff = ops.prim("sub", (cast(el.elem(g, at), elt), ops.prim("mul", (weight, total), elt)), elt)
-        grad = ops.select(cmp("eq", el.elem(vals, at), Const(-math.inf, elt)), Const(0.0, elt), diff)
+        grad = ops.select(cmp("eq", el.elem(vals, at), Const(-math.inf, elt)), zero, diff)
       else:
         grad = ops.prim("mul", (weight, cast(el.elem(g, idx), elt)), elt)
       el.emit(Store(out.buf, el.index_expr(out, at), grad))
 
     el.for_range(start, stop, scatter)
+    tail_blk: list = []
+    with el.in_block(tail_blk):
 
-  el.index_map((isub(offsets.shape[0], ONE), *vals.shape[1:]), backward, ordered=False)
+      def zero_tail(k):
+        el.emit(Store(out.buf, el.index_expr(out, (k, *idx[1:])), zero))
+
+      el.for_range(stop, vals.shape[0], zero_tail)
+    el.emit(If(cmp("eq", idx[0], last_seg_idx), tail_blk, []))
+
+  el.index_map((n_seg, *vals.shape[1:]), backward, ordered=False)
   return out
 
 

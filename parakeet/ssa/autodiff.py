@@ -4653,6 +4653,7 @@ class _VJPBuilder:
     remat_uids: set[int] | None,
     return_primals: bool,
     name: str,
+    unit_cotangent: bool = False,
   ) -> None:
     self.fn = fn
     self.wrt_indices = wrt_indices
@@ -4660,6 +4661,8 @@ class _VJPBuilder:
     self.explicit_remat_uids = remat_uids
     self.return_primals = return_primals
     self.name = name
+    self.unit_cotangent = unit_cotangent
+    self.unit_cot_uids: set[int] = set()
 
     # Populated during build()
     self.fwd_body: list[ssa.Stmt] = []
@@ -10470,6 +10473,18 @@ class _VJPBuilder:
           elif self._dims_equal(ca_c.args[0], cb_c.args[0]):
             self._dim_union(ca_c.args[1], cb_c.args[1])
 
+    # Unify duplicate scalar dim exports yielding the same expression inside ssa.CustomAD
+    for st in walk_ssa_stmts(cloned_body):
+      if isinstance(st, ssa.CustomAD):
+        yield_to_res: dict[int, ssa.Val] = {}
+        for rv, ry in zip((*st.outputs, *st.residuals), (*st.primal_yields, *st.residual_yields)):
+          if not rv.is_tensor and isinstance(ry, (ir.Var, ssa.Val)):
+            prev_rv = yield_to_res.get(ry.uid)
+            if prev_rv is None:
+              yield_to_res[ry.uid] = rv
+            else:
+              self._dim_union(prev_rv, rv)
+
     # Forward section
     self.fwd_body = list(cloned_body)
 
@@ -10482,6 +10497,8 @@ class _VJPBuilder:
       if isinstance(r, ssa.Val):
         cp = ssa.Val(f"cot_{r.name}", r.ty)
         cot_params.append(cp)
+        if self.unit_cotangent and not r.is_tensor and _is_float_val(r):
+          self.unit_cot_uids.add(cp.uid)
         if _is_float_val(r):
           if r.is_tensor:
             self._add_tensor_adj(r, cp)
@@ -10492,6 +10509,8 @@ class _VJPBuilder:
         assert isinstance(ty, ScalarType)
         cp = ssa.Val(f"cot_out{idx_r}", ty.strong)
         cot_params.append(cp)
+        if self.unit_cotangent and is_float(r):
+          self.unit_cot_uids.add(cp.uid)
         if is_float(r):
           self._backprop_top_level(self._resolve_expr_remat(r), cp)
       else:
@@ -10635,6 +10654,7 @@ def ssa_vjp(
   remat_uids: set[int] | None = None,
   return_primals: bool = True,
   name: str | None = None,
+  unit_cotangent: bool = False,
 ) -> ssa.Function:
   """Structural reverse-mode AD (VJP) directly on a 5-op :class:`~parakeet.ssa.ir.Function`
   with general size-based rematerialization (zero domain-specific matchers).
@@ -10673,6 +10693,7 @@ def ssa_vjp(
     remat_uids=remat_uids,
     return_primals=return_primals,
     name=name or f"{fn.name}_vjp",
+    unit_cotangent=unit_cotangent,
   ).build()
 
 
