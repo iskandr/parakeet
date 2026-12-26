@@ -575,7 +575,7 @@ def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ss
   """Emit 5-op SSA directly via ``el.ssa_emitter`` (and run SSA loop lifting when requested)."""
   if el is None or not hasattr(el, "ssa_emitter"):
     raise _SSAAdFallback("direct_ssa_unavailable")
-  direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True)
+  direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True, for_ad=True)
   if direct_fn is None:
     raise _SSAAdFallback(bailout or "direct_ssa_failed")
   if run_loop_lift and not ir_fn.subfunctions:

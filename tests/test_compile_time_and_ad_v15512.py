@@ -73,8 +73,8 @@ def test_grad_pure_integer_for_break_and_continue():
   assert float(dy_jvp) == pytest.approx(9.0)
 
 
-def test_grad_float_carry_for_break_still_rejected():
-  """Loops with floating-point carries and break still raise UnsupportedError."""
+def test_grad_float_carry_for_break_differentiates():
+  """Loops with floating-point carries and break differentiate via desugared ssa.While."""
 
   @par.jit
   def f_float_break(x):
@@ -85,8 +85,9 @@ def test_grad_float_carry_for_break_still_rejected():
       s = s * 1.5
     return s
 
-  with pytest.raises(UnsupportedError, match="break/continue"):
-    par.grad(f_float_break)(np.ones(4, dtype=np.float64))
+  x = np.ones(4, dtype=np.float64)
+  g = par.grad(f_float_break)(x)
+  np.testing.assert_allclose(g, np.full(4, 1.5**3, dtype=np.float64), rtol=1e-10)
 
 
 # ---------------------------------------------------------------------------
