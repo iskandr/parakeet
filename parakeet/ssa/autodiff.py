@@ -5485,9 +5485,25 @@ class _VJPBuilder:
           z = _zero_const(t)
           t_e = _sum_branch_exprs(tg[2], t, bwd_then, f"lt_{tgt.name}") if tg is not None else z
           e_e = _sum_branch_exprs(eg[2], t, bwd_else, f"lt_{tgt.name}") if eg is not None else z
+          # Phi-merge any coordinate expression referencing a branch-local SSA value so
+          # downstream ssa.Scatter / ssa.Map dests remain strictly in SSA scope.
+          t_coords = tg[1] if tg is not None else None
+          e_coords = eg[1] if eg is not None else None
+          merged_coords: list[ir.Expr] = []
+          for ax, c in enumerate(coords):
+            uses_local = any(isinstance(n, ssa.Val) and n.uid in br_local_uids for n in walk_ssa_expr(c))
+            if uses_local:
+              c_ty = c.type.strong
+              ct_e = t_coords[ax] if t_coords is not None else ir.Const(0, c_ty)
+              ce_e = e_coords[ax] if e_coords is not None else ir.Const(0, c_ty)
+              mc = ssa.Val(f"lc_if_{tgt.name}_{ax}", c_ty)
+              bwd_phis.append(ssa.Phi(mc, ct_e, ce_e))
+              merged_coords.append(mc)
+            else:
+              merged_coords.append(c)
           mv = ssa.Val(f"lt_if_{tgt.name}", t)
           bwd_phis.append(ssa.Phi(mv, t_e, e_e))
-          outer_tensor_updates.append((tgt, coords, mv))
+          outer_tensor_updates.append((tgt, tuple(merged_coords), mv))
 
         if bwd_phis:
           local_out.append(ssa.If(st.cond, bwd_then, bwd_else, tuple(bwd_phis)))

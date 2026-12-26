@@ -12,6 +12,7 @@ from .core import source
 __parakeet_lib__ = True
 
 imap = adverbs.imap
+ireduce = adverbs.ireduce
 
 
 @source(np.linspace)
@@ -140,16 +141,29 @@ def convolve(a, v, mode="full"):
   else:
     raise ValueError("mode must be 'full', 'same', or 'valid'")
 
-  def at(r):
-    k = r + offset
-    lo = max(0, k - m + 1)
-    hi = min(k + 1, n)
-    total = a[0] * v[0] * 0
-    for i in range(lo, hi):
-      total += a[i] * v[k - i]
-    return total
+  # Iterate over the shorter operand with a branchless rectangular ireduce so convolution
+  # vectorizes cleanly on CPU/GPU and differentiates directly in VJP, JVP, and higher-order AD.
+  def _conv_short(long_arr, short_arr):
+    nl = len(long_arr)
+    ns = len(short_arr)
+    zero = long_arr[0] * short_arr[0] * 0
 
-  return imap(at, out_len)
+    def at(r):
+      k = r + offset
+
+      def term(j):
+        idx = k - j
+        in_b = (idx >= 0) & (idx < nl)
+        safe_idx = np.where(in_b, idx, 0)
+        return np.where(in_b, long_arr[safe_idx] * short_arr[j], zero)
+
+      return ireduce(term, ns, init=zero)
+
+    return imap(at, out_len)
+
+  if m <= n:
+    return _conv_short(a, v)
+  return _conv_short(v, a)
 
 
 @source()

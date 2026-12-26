@@ -460,7 +460,7 @@ full adapter tables and version compatibility details.
 
 ::: parakeet.scipy
     options:
-      members: [erf, erfc, gamma, gammaln, expit, logit, ndtr, xlogy, logsumexp, softmax, cholesky, det, eigh, eigvalsh, inv, lstsq, norm, pinv, qr, solve, svd, cdist, pdist, lfilter]
+      members: [digamma, erf, erfc, gamma, gammaln, expit, logit, ndtr, xlogy, logsumexp, softmax, cholesky, det, eigh, eigvalsh, inv, lstsq, norm, pinv, qr, solve, svd, cdist, pdist, lfilter]
 
 ::: parakeet.xarray
     options:

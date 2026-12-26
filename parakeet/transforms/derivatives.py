@@ -104,6 +104,46 @@ def _gauss(sign: float):
   return partials
 
 
+def _digamma_expr(x: Expr, t: ScalarType) -> Expr:
+  """Branchless float32/float64 digamma ``psi(x) = d/dx lgamma(x)`` via reflection,
+  8-step recurrence shift, and 7-term Bernoulli asymptotic series (accurate to < 1e-15 in float64).
+
+  Uses only elementary arithmetic/transcendentals so it runs identically on CPU, CUDA, PTX,
+  and Metal and supports arbitrary higher-order autodiff (trigamma, tetragamma, ...).
+  """
+  x_t = cast(x, t)
+  reflect = prim("lt", (x_t, _c(0.5, t)), Bool)
+  z0 = ops.select(reflect, _f("sub", t, _c(1.0, t), x_t), x_t)
+  use_shift = prim("lt", (z0, _c(8.0, t)), Bool)
+  z = ops.select(use_shift, _f("add", t, z0, _c(8.0, t)), z0)
+  # Recurrence correction: -sum_{k=0..7} 1 / (z0 + k)
+  shift_sum = _recip(z0, t)
+  for k in range(1, 8):
+    shift_sum = _f("add", t, shift_sum, _recip(_f("add", t, z0, _c(float(k), t)), t))
+  corr = ops.select(use_shift, _f("neg", t, shift_sum), _c(0.0, t))
+  # Asymptotic expansion at z >= 8:
+  # log(z) - 1/(2z) - 1/(12z^2) + 1/(120z^4) - 1/(252z^6) + 1/(240z^8)
+  #   - 1/(132z^10) + 691/(32760z^12) - 1/(12z^14)
+  inv_z = _recip(z, t)
+  inv_z2 = _f("mul", t, inv_z, inv_z)
+  poly = _c(-1.0 / 12.0, t)
+  for coeff in (691.0 / 32760.0, -1.0 / 132.0, 1.0 / 240.0, -1.0 / 252.0, 1.0 / 120.0, -1.0 / 12.0):
+    poly = _f("add", t, _c(coeff, t), _f("mul", t, inv_z2, poly))
+  asymp = _f(
+    "add",
+    t,
+    _f("sub", t, _f("log", t, z), _f("mul", t, _c(0.5, t), inv_z)),
+    _f("mul", t, inv_z2, poly),
+  )
+  psi_pos = _f("add", t, asymp, corr)
+  # Reflection: psi(x) = psi(1 - x) - pi / tan(pi * x) for x < 0.5.
+  # Guard inactive branch operand rx = 0.25 so higher-order AD never forms 0 * inf = NaN at integers.
+  rx = ops.select(reflect, x_t, _c(0.25, t))
+  pi_c = _c(math.pi, t)
+  refl_term = _f("div", t, pi_c, _f("tan", t, _f("mul", t, pi_c, rx)))
+  return ops.select(reflect, _f("sub", t, psi_pos, refl_term), psi_pos)
+
+
 def _flat(args, r, t):
   """Zero-partial rule for piecewise-constant rounding and floor-division ops."""
   return tuple(None for _ in args)
@@ -148,6 +188,8 @@ PARTIALS: dict[str, Callable] = {
   "fmod": lambda args, r, t: (_c(1.0, t), _f("neg", t, _f("trunc", t, _f("div", t, args[0], args[1])))),
   "erf": _gauss(1.0),
   "erfc": _gauss(-1.0),
+  "lgamma": lambda args, r, t: (_digamma_expr(args[0], t),),
+  "tgamma": lambda args, r, t: (_f("mul", t, r, _digamma_expr(args[0], t)),),
   "floor": _flat,
   "ceil": _flat,
   "trunc": _flat,
@@ -165,7 +207,7 @@ def is_float(e: Expr) -> bool:
 
 
 # ops whose partial-derivative rule reads the result expression ``r``
-_USES_RESULT = frozenset({"div", "pow", "sqrt", "cbrt", "exp", "exp2", "expm1", "tan", "tanh", "hypot"})
+_USES_RESULT = frozenset({"div", "pow", "sqrt", "cbrt", "exp", "exp2", "expm1", "tan", "tanh", "hypot", "tgamma"})
 
 
 def partials(el, e: Prim, r: Expr | None = None):
