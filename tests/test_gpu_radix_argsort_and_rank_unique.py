@@ -343,3 +343,30 @@ def test_scatter_permutation_and_bounds_soundness():
   assert "check " not in str(spec_nb.ir)
   with pytest.raises(IndexError):
     _oob_neighbor(arr)
+
+
+@par.jit
+def _oob_fixed_local_buf(n_arr):
+  buf = np.zeros(8, dtype=np.int64)
+  n = n_arr[0]
+  return par.imap(lambda i: buf[i], n)
+
+
+@par.jit
+def _oob_fixed_local_reduce(n_arr):
+  buf = np.arange(8, dtype=np.int64)
+  n = n_arr[0]
+  acc = np.int64(0)
+  for i in range(n):
+    acc = acc + buf[i]
+  return acc
+
+
+def test_dim_top_never_elides_oob_bounds_check_706():
+  """Regression test for #706: DIM_TOP.lo == 0 must not prove `8 - n >= 0`."""
+  np.testing.assert_array_equal(_oob_fixed_local_buf(np.array([8], dtype=np.int64)), np.zeros(8, dtype=np.int64))
+  assert _oob_fixed_local_reduce(np.array([8], dtype=np.int64)) == 28
+  with pytest.raises(IndexError):
+    _oob_fixed_local_buf(np.array([12], dtype=np.int64))
+  with pytest.raises(IndexError):
+    _oob_fixed_local_reduce(np.array([12], dtype=np.int64))

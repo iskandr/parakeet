@@ -104,12 +104,14 @@ def _try_lift_check(
   c = _inline_pure_expr(chk.cond, local_defs)
 
   def _is_positive_ext(e: Expr) -> bool:
-    if isinstance(e, Const) and isinstance(e.value, int) and e.value > 0:
+    if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value > 0:
       return True
-    if facts.dim_info(e)[0].lo >= 1:
-      return True
-    # Any non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
-    if facts.dim_info(e)[0].lo >= 0:
+    if isinstance(e, Var):
+      df = facts.dim_facts.get(e.uid)
+      if df is not None and not df[1] and df[0].lo >= 1:
+        return True
+    # Any provably non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
+    if _is_expr_nonneg_sym(e, facts):
       ke = facts.expr_key(e)
       for d in bound_dims.values():
         if facts.expr_key(d) == ke:
@@ -1935,11 +1937,15 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       pos_keys.add(loc.expr_key(f))
 
   def _is_pos(e: Expr) -> bool:
-    if isinstance(e, Const) and isinstance(e.value, int) and e.value > 0:
+    if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value > 0:
       return True
     if loc.expr_key(e) in pos_keys:
       return True
-    return loc.dim_info(e)[0].lo >= 1
+    if isinstance(e, Var):
+      df = loc.dim_facts.get(e.uid)
+      if df is not None and not df[1] and df[0].lo >= 1:
+        return True
+    return False
 
   upper_bound: dict[int, Expr] = {v.uid: d for v, d in zip(s.index, s.shape)}
   local_defs: dict[int, Expr] = {}
@@ -1949,7 +1955,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
   new_body: list[ir.Stmt] = []
 
   def _is_nonneg(e: Expr) -> bool:
-    if isinstance(e, Const) and isinstance(e.value, int) and e.value >= 0:
+    if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value >= 0:
       return True
     if isinstance(e, Var) and e.uid in upper_bound:
       return True
@@ -1957,7 +1963,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return _is_nonneg(e.args[0]) and _is_nonneg(e.args[1])
     if isinstance(e, ir.Prim) and e.op == "floordiv" and len(e.args) == 2:
       return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
-    return loc.dim_info(e)[0].lo >= 0
+    return _is_expr_nonneg_sym(e, loc)
 
   def _strictly_below(rem: Expr, d: Expr) -> bool:
     if isinstance(rem, Const) and isinstance(rem.value, int) and rem.value == 0:
@@ -2609,23 +2615,49 @@ def _affine_const_val(e: Expr, facts: IndexFacts) -> int | None:
   return None
 
 
-def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None = None) -> bool:
+def _is_expr_nonneg_sym(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None = None, _depth: int = 0) -> bool:
+  """Return True only when ``e >= 0`` is unconditionally proven (never trusting ``DIM_TOP.lo == 0``)."""
+  if _depth > 8:
+    return False
+  e = _strip_lossless_int_cast(e)
   c = _affine_const_val(e, facts)
   if c is not None:
     return c >= 0
   if nonneg_uids and isinstance(e, Var) and e.uid in nonneg_uids:
     return True
-  info, deps = facts.dim_info(e)
-  return not deps and info.lo >= 0
+  if isinstance(e, Var):
+    df = facts.dim_facts.get(e.uid)
+    if df is not None and not df[1] and df[0].lo >= 0:
+      return True
+    d = facts.defs.get(e.uid)
+    if d is not None:
+      return _is_expr_nonneg_sym(d, facts, nonneg_uids, _depth + 1)
+    return False
+  if isinstance(e, ir.Prim) and len(e.args) == 2:
+    if e.op in ("add", "mul"):
+      return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) and _is_expr_nonneg_sym(
+        e.args[1], facts, nonneg_uids, _depth + 1
+      )
+    if e.op == "max":
+      return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) or _is_expr_nonneg_sym(
+        e.args[1], facts, nonneg_uids, _depth + 1
+      )
+    if e.op == "min":
+      return _is_expr_nonneg_sym(e.args[0], facts, nonneg_uids, _depth + 1) and _is_expr_nonneg_sym(
+        e.args[1], facts, nonneg_uids, _depth + 1
+      )
+  lb = _affine_lower_bound_uncond(e, facts, nonneg_uids)
+  return lb is not None and lb >= 0
 
 
 def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) -> bool:
   c = _affine_const_val(e, facts)
   if c is not None:
     return c > 0
-  info, deps = facts.dim_info(e)
-  if not deps and info.lo >= 1:
-    return True
+  if isinstance(e, Var):
+    df = facts.dim_facts.get(e.uid)
+    if df is not None and not df[1] and df[0].lo >= 1:
+      return True
   ke = facts.expr_key(e)
   for d in bound_dims.values():
     if facts.expr_key(d) == ke:
