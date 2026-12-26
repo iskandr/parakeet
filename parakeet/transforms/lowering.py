@@ -1129,10 +1129,26 @@ def _try_cpu_row_outer_loop_map(
       return 0
     return None
 
+  load_dep_vars: set[int] = set()
+  inv_assigns = [st for st in pre_stmts if isinstance(st, Assign)] + [
+    ast for ast in all_assigns if ast.var.uid not in j_dep
+  ]
+  changed = True
+  while changed:
+    changed = False
+    for ast in inv_assigns:
+      if ast.var.uid not in load_dep_vars and (
+        any(isinstance(x, Load) for x in ir.walk_expr(ast.value)) or _mentions_any(ast.value, load_dep_vars)
+      ):
+        load_dep_vars.add(ast.var.uid)
+        changed = True
+
   has_unit_j_in_for = False
+  has_inner_store = False
+  has_load_dep_bounds = False
 
   def _check_invariants_and_strides(stmts: list, in_for: bool) -> bool:
-    nonlocal has_unit_j_in_for
+    nonlocal has_unit_j_in_for, has_inner_store, has_load_dep_bounds
     for st in stmts:
       if isinstance(st, ir.Comment) or (isinstance(st, ir.ReleaseScope) and not st.scope.owned):
         continue
@@ -1156,6 +1172,7 @@ def _try_cpu_row_outer_loop_map(
           return False
         if in_for:
           has_unit_j_in_for = True
+          has_inner_store = True
         for x in ir.walk_expr(st.value):
           if isinstance(x, Load):
             if _mentions_any(x.index, j_dep):
@@ -1171,18 +1188,24 @@ def _try_cpu_row_outer_loop_map(
         for bnd in (st.start, st.stop, st.step):
           if _mentions_any(bnd, j_dep):
             return False
+          if _mentions_any(bnd, load_dep_vars):
+            has_load_dep_bounds = True
           for x in ir.walk_expr(bnd):
             if isinstance(x, Load):
               inv_read_bufs.add(x.buf.uid)
+              has_load_dep_bounds = True
         if not _check_invariants_and_strides(st.body, True):
           return False
       elif isinstance(st, ir.IndexMap):
         ext = st.shape[0]
         if _mentions_any(ext, j_dep):
           return False
+        if _mentions_any(ext, load_dep_vars):
+          has_load_dep_bounds = True
         for x in ir.walk_expr(ext):
           if isinstance(x, Load):
             inv_read_bufs.add(x.buf.uid)
+            has_load_dep_bounds = True
         if not _check_invariants_and_strides(st.body, True):
           return False
       elif isinstance(st, If):
@@ -1205,6 +1228,10 @@ def _try_cpu_row_outer_loop_map(
     return True
 
   if not _check_invariants_and_strides(main_stmts, False) or not has_unit_j_in_for:
+    return False
+  # Defer fixed-radius stencils (no inner Store and no data-dependent/ragged loop bounds
+  # such as segment offsets) to HostEmitter's clamp-splitting outer vector strip-mining.
+  if not has_inner_store and not has_load_dep_bounds:
     return False
   if written_bufs & inv_read_bufs:
     return False
