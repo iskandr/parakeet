@@ -1184,7 +1184,7 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
   t = type(s)
   if t is Store:
     af = s.atomic_fold  # type: ignore[union-attr]
-    return (af.combine,) if af is not None else ()
+    return (af.combine,) if isinstance(af, Fold) else ()
   if (
     t is Assign
     or t is Alloc
@@ -1217,7 +1217,7 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
   if t is IndexExpand:
     return (s.count_body, s.emit_body)  # type: ignore[union-attr]
   if isinstance(s, Store):
-    return (s.atomic_fold.combine,) if s.atomic_fold is not None else ()
+    return (s.atomic_fold.combine,) if isinstance(s.atomic_fold, Fold) else ()
   if isinstance(s, If):
     return (s.then, s.orelse)
   if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexWavefront)):
@@ -1246,7 +1246,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     return (s.value,)  # type: ignore[union-attr]
   if t is Store:
     af = s.atomic_fold  # type: ignore[union-attr]
-    if af is None:
+    if not isinstance(af, Fold):
       return (s.buf, s.index, s.value)  # type: ignore[union-attr]
     out_st: list[Expr] = [s.buf, s.index, s.value, af.combined]  # type: ignore[union-attr]
     if af.init is not None:
@@ -1293,7 +1293,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
     return (s.value,)
   if isinstance(s, Store):
     af = s.atomic_fold
-    if af is None:
+    if not isinstance(af, Fold):
       return (s.buf, s.index, s.value)
     out_st = [s.buf, s.index, s.value, af.combined]
     if af.init is not None:
@@ -1399,7 +1399,7 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
     return (s.var,)
   if isinstance(s, Store):
     af = s.atomic_fold
-    if af is None:
+    if not isinstance(af, Fold):
       return ()
     defs_st = [af.result, af.a, af.b]
     for c in af.carries:
@@ -1486,7 +1486,7 @@ def walk_stmts(block: list[Stmt]) -> Iterator[Stmt]:
     t = type(s)
     if t is Store:
       af = s.atomic_fold  # type: ignore[union-attr]
-      if af is not None and af.combine:
+      if isinstance(af, Fold) and af.combine:
         yield from walk_stmts(af.combine)
       continue
     if (

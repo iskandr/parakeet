@@ -803,7 +803,20 @@ class _IRAbstractInterpreter:
         if not self._is_nonzero(e.args[1], env, nz):
           self.unguarded_zero_divs += 1
           denom = e.args[1]
-          dkey = f"{denom.name}#{denom.uid}" if isinstance(denom, ir.Var) else ir.fmt_expr(denom)
+          while (
+            isinstance(denom, ir.Cast)
+            and isinstance(denom.arg.type, ScalarType)
+            and denom.arg.type.kind in "iub"
+            and isinstance(denom.type, ScalarType)
+            and denom.type.bits >= denom.arg.type.bits
+          ):
+            denom = denom.arg
+          if isinstance(denom, ir.Var):
+            dkey = f"var:{denom.name.rsplit('_', 1)[0]}"
+          elif isinstance(denom, ir.Load):
+            dkey = f"load:{denom.buf.name.rsplit('_', 1)[0]}"
+          else:
+            dkey = ir.fmt_expr(denom)
           self.unguarded_zero_divisors.add(dkey)
 
   def _walk_block(

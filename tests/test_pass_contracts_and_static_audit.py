@@ -463,3 +463,32 @@ def test_imap_external_side_effects_preserved_under_fusion():
       got_out, got_yy = _imap_side_effect_double_consumed(x)
       np.testing.assert_allclose(np.asarray(got_out), x, rtol=1e-6, atol=1e-6)
       np.testing.assert_allclose(np.asarray(got_yy), x * np.float32(2.0), rtol=1e-6, atol=1e-6)
+
+
+def test_dynamic_index_tile_ntiles_guarded_against_zero_tile_size():
+  """Regression test for real divide-by-zero bug caught by CI-wide PARAKEET_VERIFY_CONTRACTS=1:
+  ``IndexTile`` with a dynamic ``tile_shape`` expression (e.g. ``(1, N)``) must guard ``ntiles``
+  against ``tile_size == 0`` rather than emitting an unguarded ``((N + N) - 1) // N``."""
+  from parakeet.target import TargetProfile
+  from parakeet.transforms import lowering
+
+  sc = ir.Scope("fn")
+  n = ir.Var("n", Int64)
+  b = ir.Var("b", Int64)
+  t_sc = ir.Scope("tile", sc)
+  tile = ir.IndexTile(
+    shape=(n,),
+    tile_shape=(b,),
+    origin=(ir.Var("o", Int64),),
+    extent=(ir.Var("e", Int64),),
+    stages=[],
+    body=[ir.ReleaseScope(t_sc)],
+    scope=t_sc,
+    parallel=False,
+  )
+  fn = ir.Function("dyn_tile", [n, b], [tile, ir.ReleaseScope(sc)], [ops.ZERO], sc)
+  pre = abstract_interpret_ir(fn)
+  lowering.lower(fn, TargetProfile(kind="cpu"))
+  post = abstract_interpret_ir(fn)
+  check_ir_contract(ALL_PASS_CONTRACTS["lowering"], pre, post, fn)
+  assert post.unguarded_zero_divisors == frozenset()

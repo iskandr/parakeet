@@ -4836,12 +4836,18 @@ def _lower_cpu_tiled_pairwise_gemm(lp: Loops, s: ir.IndexTile, defs: dict[int, E
   tiled_axes = [k for k, b in enumerate(tile_sizes) if b is not None]
   if not tiled_axes:
     return False
-  ntiles = tuple(
-    shape[k]
-    if (isinstance(tile_sizes[k], Const) and tile_sizes[k].value == 1)
-    else lp.tmp(idiv(isub(iadd(shape[k], tile_sizes[k]), 1), tile_sizes[k]), "ntiles")  # type: ignore[arg-type]
-    for k in tiled_axes
-  )
+
+  def _emit_tile_count(dim: Expr, b: Expr) -> Expr:
+    if isinstance(b, Const) and not isinstance(b.value, bool):
+      if b.value == 1:
+        return dim
+      if b.value > 1:
+        return lp.tmp(idiv(isub(iadd(dim, b), ONE), b), "ntiles")
+    if isinstance(b, Var) and isinstance(dim, Var) and b.uid == dim.uid:
+      return lp.tmp(ops.select(cmp("gt", dim, ZERO), ONE, ZERO), "ntiles")
+    return lp.tmp(ops.select(cmp("gt", b, ZERO), idiv(isub(iadd(dim, b), ONE), b), ZERO), "ntiles")
+
+  ntiles = tuple(_emit_tile_count(shape[k], tile_sizes[k]) for k in tiled_axes)  # type: ignore[arg-type]
 
   b_origins = s.origin[:-1]
   base_v = s.origin[-1]
@@ -5077,12 +5083,17 @@ def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, 
     emit_tile_body(lp, (), owner)
     return
 
-  ntiles = tuple(
-    shape[k]
-    if (isinstance(tile_sizes[k], Const) and tile_sizes[k].value == 1)
-    else lp.tmp(idiv(isub(iadd(shape[k], tile_sizes[k]), 1), tile_sizes[k]), "ntiles")  # type: ignore[arg-type]
-    for k in tiled_axes
-  )
+  def _emit_tile_count(dim: Expr, b: Expr) -> Expr:
+    if isinstance(b, Const) and not isinstance(b.value, bool):
+      if b.value == 1:
+        return dim
+      if b.value > 1:
+        return lp.tmp(idiv(isub(iadd(dim, b), ONE), b), "ntiles")
+    if isinstance(b, Var) and isinstance(dim, Var) and b.uid == dim.uid:
+      return lp.tmp(ops.select(cmp("gt", dim, ZERO), ONE, ZERO), "ntiles")
+    return lp.tmp(ops.select(cmp("gt", b, ZERO), idiv(isub(iadd(dim, b), ONE), b), ZERO), "ntiles")
+
+  ntiles = tuple(_emit_tile_count(shape[k], tile_sizes[k]) for k in tiled_axes)  # type: ignore[arg-type]
 
   if not _is_parallel(s):
     # Sequential N-D loop nest over tiles

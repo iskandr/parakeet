@@ -160,7 +160,7 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
       stored_bufs.add(s.buf.uid)
       _note_exprs(s.index, read_bufs)
       _note_exprs(s.value, read_bufs)
-      if s.atomic_fold is not None:
+      if isinstance(s.atomic_fold, ir.Fold):
         _note_exprs(s.atomic_fold.combined, read_bufs)
         if s.atomic_fold.init is not None:
           _note_exprs(s.atomic_fold.init, read_bufs)
@@ -837,7 +837,7 @@ def _buf_read_in_stmt(st: ir.Stmt, buf_uid: int) -> bool:
       if sub.buf.uid == buf_uid and (sub.atomic is not None or sub.atomic_fold is not None):
         return True
       store_exprs: list[Expr] = [sub.index, sub.value]
-      if sub.atomic_fold is not None:
+      if isinstance(sub.atomic_fold, ir.Fold):
         store_exprs.append(sub.atomic_fold.combined)
         if sub.atomic_fold.init is not None:
           store_exprs.append(sub.atomic_fold.init)
