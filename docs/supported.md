@@ -94,9 +94,10 @@ Works with zero SciPy installation (and registers matching real `scipy.*` callab
 | `par.scipy.linalg.cholesky` | `par.scipy.linalg.det` | `par.scipy.linalg.eigh` | `par.scipy.linalg.eigvalsh` |
 | `par.scipy.linalg.inv` | `par.scipy.linalg.lstsq` | `par.scipy.linalg.norm` | `par.scipy.linalg.pinv` |
 | `par.scipy.linalg.qr` | `par.scipy.linalg.solve` | `par.scipy.linalg.svd` | `par.scipy.signal.lfilter` |
-| `par.scipy.spatial.distance.cdist` | `par.scipy.spatial.distance.pdist` | `par.scipy.special.erf` | `par.scipy.special.erfc` |
-| `par.scipy.special.expit` | `par.scipy.special.gamma` | `par.scipy.special.gammaln` | `par.scipy.special.logit` |
-| `par.scipy.special.logsumexp` | `par.scipy.special.ndtr` | `par.scipy.special.softmax` | `par.scipy.special.xlogy` |
+| `par.scipy.spatial.distance.cdist` | `par.scipy.spatial.distance.pdist` | `par.scipy.special.digamma` | `par.scipy.special.erf` |
+| `par.scipy.special.erfc` | `par.scipy.special.expit` | `par.scipy.special.gamma` | `par.scipy.special.gammaln` |
+| `par.scipy.special.logit` | `par.scipy.special.logsumexp` | `par.scipy.special.ndtr` | `par.scipy.special.softmax` |
+| `par.scipy.special.xlogy` |  |  |  |
 
 ## Apache Arrow & pandas wrappers (`parakeet.arrow`, `parakeet.pandas`)
 

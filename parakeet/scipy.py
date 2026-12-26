@@ -4,8 +4,8 @@ Provides compiled SciPy-compatible routines organized into SciPy's standard
 submodule hierarchy, lowering directly onto Parakeet's core primitives and
 algebraic optimizations:
 
-* :data:`special`: ``erf``, ``erfc``, ``gamma``, ``gammaln``, ``expit``,
-  ``logit``, ``logsumexp``, ``softmax``, ``ndtr``, ``xlogy``
+* :data:`special`: ``digamma``, ``erf``, ``erfc``, ``gamma``, ``gammaln``,
+  ``expit``, ``logit``, ``logsumexp``, ``softmax``, ``ndtr``, ``xlogy``
 * :data:`linalg`: ``cholesky``, ``det``, ``eigh``, ``eigvalsh``, ``inv``,
   ``lstsq``, ``norm``, ``pinv``, ``qr``, ``solve``, ``svd``
 * :data:`spatial` (``spatial.distance``): ``cdist``, ``pdist`` (compile via
@@ -129,6 +129,44 @@ def logit(p):
 def ndtr(x):
   """Standard normal cumulative distribution function ``0.5 * erfc(-x / sqrt(2))``."""
   return 0.5 * erfc(-x * 0.7071067811865475)
+
+
+def digamma(x):
+  """Digamma (psi) function ``d/dx lgamma(x)`` (preserves ``float32``; differentiable to all orders)."""
+  x_arr = _np.float64(x) if _np.ndim(x) == 0 else x
+  reflect = x_arr < 0.5
+  z0 = _np.where(reflect, 1.0 - x_arr, x_arr)
+  use_shift = z0 < 8.0
+  z = _np.where(use_shift, z0 + 8.0, z0)
+  shift_sum = (
+    1.0 / z0
+    + 1.0 / (z0 + 1.0)
+    + 1.0 / (z0 + 2.0)
+    + 1.0 / (z0 + 3.0)
+    + 1.0 / (z0 + 4.0)
+    + 1.0 / (z0 + 5.0)
+    + 1.0 / (z0 + 6.0)
+    + 1.0 / (z0 + 7.0)
+  )
+  corr = _np.where(use_shift, -shift_sum, 0.0)
+  inv_z = 1.0 / z
+  inv_z2 = inv_z * inv_z
+  poly = -1.0 / 12.0 + inv_z2 * (
+    1.0 / 120.0
+    + inv_z2
+    * (
+      -1.0 / 252.0
+      + inv_z2 * (1.0 / 240.0 + inv_z2 * (-1.0 / 132.0 + inv_z2 * (691.0 / 32760.0 + inv_z2 * (-1.0 / 12.0))))
+    )
+  )
+  psi_pos = _np.log(z) - 0.5 * inv_z + inv_z2 * poly + corr
+  rx = _np.where(reflect, x_arr, 0.25)
+  pi_c = 3.141592653589793
+  refl = pi_c / _np.tan(pi_c * rx)
+  res = _np.where(reflect, psi_pos - refl, psi_pos)
+  if _np.ndim(x) == 0 and isinstance(x, _np.floating) and x.dtype == _np.float32:
+    return _np.float32(res)
+  return res
 
 
 def xlogy(x, y):
@@ -302,6 +340,7 @@ def lfilter(b, a, x):
 special = _types.ModuleType("parakeet.scipy.special")
 special.__doc__ = "Supported subset of ``scipy.special`` compiled by Parakeet."
 _SPECIAL_FUNCS = {
+  "digamma": digamma,
   "erf": erf,
   "erfc": erfc,
   "gamma": gamma,

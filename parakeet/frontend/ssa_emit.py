@@ -506,6 +506,7 @@ class DirectSSAEmitter:
     *,
     lift_control_flow: bool = True,
     verify: bool = False,
+    for_ad: bool = False,
   ) -> tuple[ssa.Function | None, str | None]:
     """Build a verified pure 5-op :class:`~parakeet.ssa.ir.Function` directly from ``fn``.
 
@@ -514,7 +515,7 @@ class DirectSSAEmitter:
     """
     if self.bailout_hint is not None:
       return None, self.bailout_hint
-    builder = _DirectFunctionBuilder(self, fn, lift_control_flow=lift_control_flow)
+    builder = _DirectFunctionBuilder(self, fn, lift_control_flow=lift_control_flow, for_ad=for_ad)
     try:
       ssa_fn = builder.run()
     except _DirectBailout as exc:
@@ -774,10 +775,13 @@ def _analyze_buf_mutation_and_obs(
 
 
 class _DirectFunctionBuilder:
-  def __init__(self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True) -> None:
+  def __init__(
+    self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True, for_ad: bool = False
+  ) -> None:
     self.emitter = emitter
     self.fn = fn
     self.lift_control_flow = lift_control_flow
+    self.for_ad = for_ad
     self.def_counts, self.var_by_uid = _count_var_defs(fn)
     self.gc_keep_bufs = _find_gc_keep_bufs(fn)
     self.pure_int_aliases = _find_pure_int_aliases(fn, self.var_by_uid)
@@ -1624,6 +1628,15 @@ class _DirectFunctionBuilder:
           )
         )
         return
+      # For AD, lift outer IndexMaps whose body writes slices via nested loops/scans/maps
+      # (e.g. par.map(lambda row: par.scan(...), M)) into nested ssa.ForRange loops carrying
+      # the mutated outer buffers so write-only ForRange AD differentiates them in a single pass.
+      if self.for_ad and self.lift_control_flow and mp.shape:
+        nested_body: list[ir.Stmt] = list(eff_body)
+        for iv, dim in reversed(list(zip(mp.index, mp.shape))):
+          nested_body = [ir.ForRange(iv, ops.ZERO, dim, ops.ONE, nested_body, mp.scope)]
+        self._emit_for_range(nested_body[0], out, bound=bound)
+        return
       raise _DirectBailout("map_without_trailing_stores")
     head = eff_body[:-tail_count]
     stores = eff_body[-tail_count:]
@@ -2331,7 +2344,7 @@ class _DirectFunctionBuilder:
       has_float_carry = any(v.type.kind == "f" for v in mod_scalars_j) or any(
         self.buf_states[buid].buf_var.type.elt.kind == "f" for buid in mod_bufs_j
       )
-      if has_float_carry:
+      if has_float_carry and not self.for_ad:
         raise _DirectBailout("for_with_loop_jump")
       if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs_j):
         raise _DirectBailout("aliasing_writable_params_for")
@@ -2567,7 +2580,7 @@ class _DirectFunctionBuilder:
       if _has_direct_loop_jump(cond_ir_stmts):
         raise _DirectBailout("while_inner_loop_jump")
       cand_cont = ir.Var("_wcont", Bool)
-      desugared_body = _desugar_while_breaks(eff, cand_cont)
+      desugared_body = _desugar_while_breaks(eff, cand_cont, allow_continue=self.for_ad)
       if desugared_body is None:
         raise _DirectBailout("while_inner_loop_jump")
       cont_var = cand_cont
