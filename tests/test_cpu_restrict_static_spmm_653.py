@@ -77,8 +77,8 @@ def test_cpu_restrict_provenance_and_aliasing_soundness():
 
 
 def test_openmp_runtime_source_uses_static_when_nchunks_le_nt():
-  assert "if (nchunks <= nt)" in runtime_c.RUNTIME
-  assert "schedule(static, 1)" in runtime_c.RUNTIME
+  assert "if (nchunks <= (int64_t)team)" in runtime_c.RUNTIME
+  assert "for (cc = tid; cc < nchunks; cc += nt_actual)" in runtime_c.RUNTIME
   assert "schedule(dynamic, 1)" in runtime_c.RUNTIME
 
 
