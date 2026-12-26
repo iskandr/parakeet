@@ -729,6 +729,287 @@ def _pack_callsub_args(
   return arg_tree
 
 
+@dataclass(slots=True)
+class _ResInputRef:
+  """Zero-copy residual reference aliasing a read-only CallSub input."""
+
+  inp_idx: int
+
+
+@dataclass(slots=True)
+class _ResOutputRef:
+  """Zero-copy residual reference aliasing an already-packed CallSub primal output."""
+
+  out_idx: int
+
+
+def _expr_same_ref(a: Expr, b: Expr) -> bool:
+  if a is b:
+    return True
+  if isinstance(a, Var) and isinstance(b, Var):
+    return a.uid == b.uid
+  if isinstance(a, Const) and isinstance(b, Const):
+    return a.type == b.type and a.value == b.value
+  return False
+
+
+def _array_matches_ref(leaf: ArrayVal, ref: ArrayVal) -> bool:
+  if leaf.buf is None or ref.buf is None or leaf.buf.uid != ref.buf.uid:
+    return False
+  if leaf.elt != ref.elt or not leaf.contig or not ref.contig or len(leaf.shape) != len(ref.shape):
+    return False
+  if leaf.offset is None or ref.offset is None or not _expr_same_ref(leaf.offset, ref.offset):
+    return False
+  return all(_expr_same_ref(d1, d2) for d1, d2 in zip(leaf.shape, ref.shape))
+
+
+def _collect_written_bufs_and_vars(stmts: list[Stmt]) -> tuple[set[int], set[int]]:
+  """Collect buffer and scalar variable UIDs mutated anywhere inside ``stmts``."""
+  written_bufs: set[int] = set()
+  written_vars: set[int] = set()
+  for st in ir.walk_stmts(stmts):
+    if isinstance(st, Store):
+      written_bufs.add(st.buf.uid)
+    elif isinstance(st, ir.IndexScatter):
+      for u in st.updates:
+        written_bufs.add(u.buf.uid)
+    elif isinstance(st, ir.IndexTile) and st.monoidal_tile is not None:
+      for v in st.monoidal_tile.out_bufs.values():
+        written_bufs.add(v.uid)
+    elif isinstance(st, ir.CallSub):
+      for a in st.args:
+        if isinstance(a, Var) and isinstance(a.type, BufType):
+          written_bufs.add(a.uid)
+    elif isinstance(st, Assign):
+      written_vars.add(st.var.uid)
+    for e in ir.stmt_exprs(st):
+      for n in ir.walk_expr(e):
+        if isinstance(n, RtCall) and not n.pure:
+          for a in n.args:
+            if isinstance(a, Var) and isinstance(a.type, BufType):
+              written_bufs.add(a.uid)
+  return written_bufs, written_vars
+
+
+def _build_res_alias_maps(
+  bound_inputs: list[Any],
+  sub_params: list[Var | ArrayParam],
+  out_results: list[Expr | ArrayResult],
+  sub_block: list[Stmt],
+) -> tuple[dict[int, tuple[int, ArrayVal | None]], dict[int, tuple[int, ArrayVal]]]:
+  """Build zero-copy lookup maps for residuals aliasing read-only inputs or primal outputs."""
+  written_bufs, written_vars = _collect_written_bufs_and_vars(sub_block)
+  param_buf_to_inp: dict[int, int] = {}
+  param_var_to_inp: dict[int, int] = {}
+  for inp_i, sp in enumerate(sub_params):
+    if isinstance(sp, ArrayParam) and sp.buf.uid not in written_bufs:
+      param_buf_to_inp[sp.buf.uid] = inp_i
+    elif isinstance(sp, Var) and sp.uid not in written_vars:
+      param_var_to_inp[sp.uid] = inp_i
+
+  res_input_map: dict[int, tuple[int, ArrayVal | None]] = {}
+  for arg in bound_inputs:
+    for leaf in flatten_tree(arg)[0]:
+      if isinstance(leaf, ArrayVal) and leaf.buf is not None and leaf.buf.uid in param_buf_to_inp:
+        res_input_map[leaf.buf.uid] = (param_buf_to_inp[leaf.buf.uid], leaf)
+      elif isinstance(leaf, Var) and leaf.uid in param_var_to_inp:
+        res_input_map[leaf.uid] = (param_var_to_inp[leaf.uid], None)
+
+  res_output_map: dict[int, tuple[int, ArrayVal]] = {}
+  for out_i, r in enumerate(out_results):
+    if isinstance(r, ArrayResult) and isinstance(r.buf, Var) and r.buf.uid not in res_input_map:
+      res_output_map[r.buf.uid] = (
+        out_i,
+        ArrayVal(r.elt, r.shape, buf=r.buf, offset=r.offset, strides=r.strides, contig=True),
+      )
+  return res_input_map, res_output_map
+
+
+def _bind_res_ssa_val(
+  r_ssa: ssa.Val | Expr,
+  label: str,
+  bwd_params: list[Var | ArrayParam],
+  bwd_ssa_actuals: list[ssa.Val | ir.Expr],
+  bound_cache: dict[int, Any] | None = None,
+) -> Any:
+  """Bind an SSA residual/input value as a backward IR parameter (deduplicating repeated refs)."""
+  if bound_cache is not None and isinstance(r_ssa, ssa.Val) and r_ssa.uid in bound_cache:
+    return bound_cache[r_ssa.uid]
+  if isinstance(r_ssa, ssa.Val) and r_ssa.is_tensor:
+    av, ap = _make_ssa_array_val_from_val(r_ssa, label)
+    bwd_params.append(ap)
+    bwd_ssa_actuals.append(r_ssa)
+    res: Any = av
+  elif isinstance(r_ssa, ssa.Val):
+    rv = Var(label, r_ssa.dtype)
+    bwd_params.append(rv)
+    bwd_ssa_actuals.append(r_ssa)
+    res = rv
+  else:
+    rv = Var(label, r_ssa.type.strong)
+    bwd_params.append(rv)
+    bwd_ssa_actuals.append(r_ssa)
+    res = rv
+  if bound_cache is not None and isinstance(r_ssa, ssa.Val):
+    bound_cache[r_ssa.uid] = res
+  return res
+
+
+def _extract_uniform_scalar_adj(vjp_builder, adj_val: ssa.Val) -> tuple[bool, ssa.Val | Expr | None]:
+  """If ``adj_val`` is a pure loop-invariant broadcast tensor, return ``(True, scalar_expr)``."""
+  if not isinstance(adj_val, ssa.Val) or not adj_val.is_tensor:
+    return False, None
+  def_map: dict[int, ssa.Stmt] = {}
+  for st in vjp_builder.bwd_body:
+    for d in ssa.ssa_stmt_defs(st):
+      def_map[d.uid] = st
+
+  memo: dict[int, tuple[bool, ssa.Val | Expr | None]] = {}
+
+  def _resolve_expr(e: Expr, idx_uids: set[int], local_defs: dict[int, Expr]) -> tuple[bool, Expr | None]:
+    if isinstance(e, Const):
+      return True, e
+    if isinstance(e, ssa.TensorGet):
+      ok_t, inner_s = _resolve_tensor(e.tensor)
+      if not ok_t or inner_s is None:
+        return False, None
+      return True, inner_s
+    if isinstance(e, ssa.Val):
+      if e.uid in local_defs:
+        return _resolve_expr(local_defs[e.uid], idx_uids, local_defs)
+      if e.uid in getattr(vjp_builder, "unit_cot_uids", ()):
+        return True, Const(1.0, e.dtype)
+      st = def_map.get(e.uid)
+      if isinstance(st, ssa.Const):
+        return _resolve_expr(st.value, idx_uids, local_defs)
+      if e.is_tensor:
+        return False, None
+      return True, e
+    if isinstance(e, Var):
+      if e.uid in idx_uids:
+        return False, None
+      if e.uid in local_defs:
+        return _resolve_expr(local_defs[e.uid], idx_uids, local_defs)
+      return True, e
+    if isinstance(e, ir.Cast):
+      ok_v, v = _resolve_expr(e.arg, idx_uids, local_defs)
+      if not ok_v or v is None:
+        return False, None
+      if isinstance(v, Const):
+        return True, cast(v, e.type.strong)
+      if v.type.strong == e.type.strong:
+        return True, v
+      return False, None
+    if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+      ok_a, a = _resolve_expr(e.args[0], idx_uids, local_defs)
+      ok_b, b = _resolve_expr(e.args[1], idx_uids, local_defs)
+      if not (ok_a and ok_b and a is not None and b is not None):
+        return False, None
+      if isinstance(a, Const) and float(a.value) == 0.0:
+        return True, b
+      if isinstance(b, Const) and float(b.value) == 0.0:
+        return True, a
+      if isinstance(a, Const) and isinstance(b, Const):
+        return True, Const(float(a.value) + float(b.value), e.type.strong)
+      return False, None
+    if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+      ok_a, a = _resolve_expr(e.args[0], idx_uids, local_defs)
+      ok_b, b = _resolve_expr(e.args[1], idx_uids, local_defs)
+      if not (ok_a and ok_b and a is not None and b is not None):
+        return False, None
+      if isinstance(a, Const) and float(a.value) == 1.0:
+        return True, b
+      if isinstance(b, Const) and float(b.value) == 1.0:
+        return True, a
+      if isinstance(a, Const) and isinstance(b, Const):
+        return True, Const(float(a.value) * float(b.value), e.type.strong)
+      return False, None
+    return False, None
+
+  def _resolve_tensor(tv: ssa.Val) -> tuple[bool, ssa.Val | Expr | None]:
+    if tv.uid in memo:
+      return memo[tv.uid]
+    memo[tv.uid] = (False, None)
+    def_st = def_map.get(tv.uid)
+    if isinstance(def_st, ssa.LiteralTensor):
+      if def_st.fill_value is not None:
+        ok, s_val = _resolve_expr(def_st.fill_value, set(), {})
+        if ok and isinstance(s_val, (Const, ssa.Val, Var)):
+          memo[tv.uid] = (True, s_val)
+          return True, s_val
+      elif def_st.zero:
+        z = _zero_const(tv.dtype)
+        memo[tv.uid] = (True, z)
+        return True, z
+      return False, None
+    if isinstance(def_st, ssa.Scatter) and def_st.where is None and len(def_st.updates) == 1:
+      upd = def_st.updates[0]
+      if upd.op not in ("add", "assign"):
+        return False, None
+      assert isinstance(tv.ty, TensorType)
+      if (
+        len(def_st.indices) == len(def_st.dests) == len(def_st.shape) == len(tv.ty.shape)
+        and all(isinstance(d, Var) and d.uid == iv.uid for d, iv in zip(def_st.dests, def_st.indices))
+        and all(
+          _expr_same_ref(d1, d2) or (hasattr(vjp_builder, "_dims_equal") and vjp_builder._dims_equal(d1, d2))
+          for d1, d2 in zip(def_st.shape, tv.ty.shape)
+        )
+      ):
+        idx_uids = {v.uid for v in def_st.indices}
+        local_defs: dict[int, Expr] = {}
+        for bst in def_st.body:
+          if isinstance(bst, ssa.Const):
+            local_defs[bst.result.uid] = bst.value
+          elif isinstance(bst, ir.Assign):
+            local_defs[bst.var.uid] = bst.value
+          else:
+            return False, None
+        ok_u, u_val = _resolve_expr(upd.value, idx_uids, local_defs)
+        if not (ok_u and isinstance(u_val, (Const, ssa.Val, Var))):
+          return False, None
+        if upd.op == "assign":
+          memo[tv.uid] = (True, u_val)
+          return True, u_val
+        init_t = def_st.init_tensor[0] if isinstance(def_st.init_tensor, tuple) else def_st.init_tensor
+        ok_i, i_val = _resolve_tensor(init_t)
+        if ok_i and isinstance(i_val, Const) and float(i_val.value) == 0.0:
+          memo[tv.uid] = (True, u_val)
+          return True, u_val
+        if ok_i and isinstance(i_val, Const) and isinstance(u_val, Const):
+          c = Const(float(i_val.value) + float(u_val.value), tv.dtype)
+          memo[tv.uid] = (True, c)
+          return True, c
+      return False, None
+    if not (isinstance(def_st, ssa.Map) and len(def_st.results) == 1 and len(def_st.yields) == 1):
+      return False, None
+    idx_uids = {v.uid for v in def_st.indices}
+    local_defs: dict[int, Expr] = {}
+    for bst in def_st.body:
+      if isinstance(bst, ssa.Const):
+        local_defs[bst.result.uid] = bst.value
+      elif isinstance(bst, ir.Assign):
+        local_defs[bst.var.uid] = bst.value
+      else:
+        return False, None
+    ok, scalar_e = _resolve_expr(def_st.yields[0], idx_uids, local_defs)
+    if ok and isinstance(scalar_e, (Const, ssa.Val, Var)):
+      memo[tv.uid] = (True, scalar_e)
+      return True, scalar_e
+    return False, None
+
+  return _resolve_tensor(adj_val)
+
+
+def _make_uniform_scalar_array(dtype: ScalarType, shape: tuple[Expr, ...], scalar: Expr) -> ArrayVal:
+  """Create a zero-cost delayed ``ArrayVal`` representing a uniform broadcast of ``scalar``."""
+
+  def _fn(_idx: tuple[Expr, ...], _s: Expr = scalar) -> Expr:
+    return _s
+
+  _fn._uniform_scalar = scalar  # type: ignore[attr-defined]
+  return ArrayVal(dtype, shape, fn=_fn, cost=0, reads=())
+
+
 def _pack_callsub_outputs(
   el,
   raw_out: Any,
@@ -737,6 +1018,9 @@ def _pack_callsub_outputs(
   exported_dims: dict[int, Var] | None = None,
   extra_dim_results: list[Expr | ArrayResult] | None = None,
   extra_dim_outs: list[Var] | None = None,
+  *,
+  res_input_map: dict[int, tuple[int, ArrayVal | None]] | None = None,
+  res_output_map: dict[int, tuple[int, ArrayVal]] | None = None,
 ) -> tuple[list[Expr | ArrayResult], list[Var], Any]:
   """Materialize outputs of a subfunction and create matching outer CallSub ``outs`` vars & pytree."""
   leaves, spec = flatten_tree(raw_out)
@@ -763,6 +1047,16 @@ def _pack_callsub_outputs(
 
   for leaf in leaves:
     if isinstance(leaf, ArrayVal):
+      if res_input_map is not None and leaf.buf is not None and leaf.buf.uid in res_input_map:
+        inp_i, orig_av = res_input_map[leaf.buf.uid]
+        if orig_av is not None and _array_matches_ref(leaf, orig_av):
+          outer_leaves.append(_ResInputRef(inp_i))
+          continue
+      if res_output_map is not None and leaf.buf is not None and leaf.buf.uid in res_output_map:
+        out_i, out_av = res_output_map[leaf.buf.uid]
+        if _array_matches_ref(leaf, out_av):
+          outer_leaves.append(_ResOutputRef(out_i))
+          continue
       if leaf.buf is None or not leaf.contig or leaf.buf.uid in param_buf_uids:
         leaf = el.materialize(leaf, "co")
       sub_results.append(ArrayResult(leaf.buf, leaf.offset, leaf.shape, leaf.strides, leaf.elt))
@@ -773,6 +1067,11 @@ def _pack_callsub_outputs(
         ArrayVal(leaf.elt, oshp, buf=obuf, offset=ZERO, strides=_row_major_strides(oshp), contig=True)
       )
     elif isinstance(leaf, Expr):
+      if res_input_map is not None and isinstance(leaf, Var) and leaf.uid in res_input_map:
+        inp_i, orig_av = res_input_map[leaf.uid]
+        if orig_av is None:
+          outer_leaves.append(_ResInputRef(inp_i))
+          continue
       sub_results.append(leaf)
       ov = Var(f"co{len(call_outs)}", leaf.type.strong)
       call_outs.append(ov)
@@ -879,9 +1178,18 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
 
     closure_inp_refs: dict[str, int] = {}
     closure_res_keys: list[str] = []
+    res_input_map, res_output_map = _build_res_alias_maps(bound_args, sub_params, out_results, sub_block)
     if bwd is not None:
       res_results, res_call_vars, outer_res = _pack_callsub_outputs(
-        el, second, param_buf_uids, sub_def_uids, exported_dims, dim_results, dim_call_vars
+        el,
+        second,
+        param_buf_uids,
+        sub_def_uids,
+        exported_dims,
+        dim_results,
+        dim_call_vars,
+        res_input_map=res_input_map,
+        res_output_map=res_output_map,
       )
       res_leaves, res_spec = flatten_tree(outer_res)
       n_residuals = len(res_call_vars)
@@ -959,20 +1267,22 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
       if res_spec is not None:
         r_leaves: list[Any] = []
         res_val_pos = 0
+        bound_res_cache: dict[int, Any] = {}
         for rl in res_leaves:
-          if isinstance(rl, (ArrayVal, Expr)):
+          if isinstance(rl, _ResInputRef):
+            in_ssa = stmt.inputs[rl.inp_idx]
+            r_leaves.append(
+              _bind_res_ssa_val(in_ssa, f"res_in{rl.inp_idx}", bwd_params, bwd_ssa_actuals, bound_res_cache)
+            )
+          elif isinstance(rl, _ResOutputRef):
+            o_ssa = stmt.outputs[rl.out_idx]
+            r_leaves.append(
+              _bind_res_ssa_val(o_ssa, f"res_out{rl.out_idx}", bwd_params, bwd_ssa_actuals, bound_res_cache)
+            )
+          elif isinstance(rl, (ArrayVal, Expr)):
             r_ssa = stmt.residuals[res_val_pos]
             res_val_pos += 1
-            if r_ssa.is_tensor:
-              av, ap = _make_ssa_array_val_from_val(r_ssa, f"res_{r_ssa.name}")
-              bwd_params.append(ap)
-              bwd_ssa_actuals.append(r_ssa)
-              r_leaves.append(av)
-            else:
-              rv = Var(f"res_{r_ssa.name}", r_ssa.dtype)
-              bwd_params.append(rv)
-              bwd_ssa_actuals.append(r_ssa)
-              r_leaves.append(rv)
+            r_leaves.append(_bind_res_ssa_val(r_ssa, f"res_{r_ssa.name}", bwd_params, bwd_ssa_actuals, bound_res_cache))
           else:
             r_leaves.append(rl)
         res_tree = unflatten_tree(r_leaves, res_spec)
@@ -1553,8 +1863,17 @@ def trace_builtin_custom_ad(
     out_leaves, out_spec = flatten_tree(outer_out)
     n_outputs = len(out_call_vars)
     if raw_res is not None:
+      res_input_map, res_output_map = _build_res_alias_maps(bound_inputs, sub_params, out_results, sub_block)
       res_results, res_call_vars, outer_res = _pack_callsub_outputs(
-        el, raw_res, param_buf_uids, sub_def_uids, exported_dims, dim_results, dim_call_vars
+        el,
+        raw_res,
+        param_buf_uids,
+        sub_def_uids,
+        exported_dims,
+        dim_results,
+        dim_call_vars,
+        res_input_map=res_input_map,
+        res_output_map=res_output_map,
       )
       res_leaves, res_spec = flatten_tree(outer_res)
       n_residuals = len(res_call_vars)
@@ -1582,11 +1901,24 @@ def trace_builtin_custom_ad(
         if o_ssa.is_tensor:
           assert isinstance(o_ssa.ty, TensorType)
           if adj_o is None:
-            adj_o = _emit_zero_tensor(vjp_builder.bwd_body, o_ssa.ty, f"gz_{o_ssa.name}")
-          av, ap = _make_ssa_array_val_from_val(o_ssa, f"g_{o_ssa.name}")
-          bwd_params.append(ap)
-          bwd_ssa_actuals.append(adj_o)
-          g_leaves.append(av)
+            g_leaves.append(_make_uniform_scalar_array(o_ssa.dtype, tuple(o_ssa.ty.shape), _zero_const(o_ssa.dtype)))
+          else:
+            is_unif, unif_s = _extract_uniform_scalar_adj(vjp_builder, adj_o)
+            if is_unif and unif_s is not None:
+              if isinstance(unif_s, Const):
+                g_leaves.append(
+                  _make_uniform_scalar_array(o_ssa.dtype, tuple(o_ssa.ty.shape), cast(unif_s, o_ssa.dtype))
+                )
+              else:
+                gs = Var(f"gs_{o_ssa.name}", o_ssa.dtype)
+                bwd_params.append(gs)
+                bwd_ssa_actuals.append(unif_s)
+                g_leaves.append(_make_uniform_scalar_array(o_ssa.dtype, tuple(o_ssa.ty.shape), gs))
+            else:
+              av, ap = _make_ssa_array_val_from_val(o_ssa, f"g_{o_ssa.name}")
+              bwd_params.append(ap)
+              bwd_ssa_actuals.append(adj_o)
+              g_leaves.append(av)
         else:
           gv = Var(f"g_{o_ssa.name}", o_ssa.dtype)
           bwd_params.append(gv)
@@ -1600,20 +1932,22 @@ def trace_builtin_custom_ad(
     if res_spec is not None:
       r_leaves: list[Any] = []
       res_val_pos = 0
+      bound_res_cache: dict[int, Any] = {}
       for rl in res_leaves:
-        if isinstance(rl, (ArrayVal, Expr)):
+        if isinstance(rl, _ResInputRef):
+          in_ssa = stmt.inputs[rl.inp_idx]
+          r_leaves.append(
+            _bind_res_ssa_val(in_ssa, f"res_in{rl.inp_idx}", bwd_params, bwd_ssa_actuals, bound_res_cache)
+          )
+        elif isinstance(rl, _ResOutputRef):
+          o_ssa = stmt.outputs[rl.out_idx]
+          r_leaves.append(
+            _bind_res_ssa_val(o_ssa, f"res_out{rl.out_idx}", bwd_params, bwd_ssa_actuals, bound_res_cache)
+          )
+        elif isinstance(rl, (ArrayVal, Expr)):
           r_ssa = stmt.residuals[res_val_pos]
           res_val_pos += 1
-          if r_ssa.is_tensor:
-            av, ap = _make_ssa_array_val_from_val(r_ssa, f"res_{r_ssa.name}")
-            bwd_params.append(ap)
-            bwd_ssa_actuals.append(r_ssa)
-            r_leaves.append(av)
-          else:
-            rv = Var(f"res_{r_ssa.name}", r_ssa.dtype)
-            bwd_params.append(rv)
-            bwd_ssa_actuals.append(r_ssa)
-            r_leaves.append(rv)
+          r_leaves.append(_bind_res_ssa_val(r_ssa, f"res_{r_ssa.name}", bwd_params, bwd_ssa_actuals, bound_res_cache))
         else:
           r_leaves.append(rl)
       res_tree = unflatten_tree(r_leaves, res_spec)
@@ -1621,8 +1955,13 @@ def trace_builtin_custom_ad(
     b_block: list[Stmt] = []
     b_scope = Scope(f"bad_bwd_{name}")
     b_param_bufs = {p.buf.uid for p in bwd_params if isinstance(p, ArrayParam)}
+    b_param_buf_to_ssa: dict[int, tuple[ArrayParam, ssa.Val]] = {}
+    for bp, act in zip(bwd_params, bwd_ssa_actuals):
+      if isinstance(bp, ArrayParam) and isinstance(act, ssa.Val) and act.is_tensor:
+        b_param_buf_to_ssa[bp.buf.uid] = (bp, act)
     b_ir_results: list[Expr | ArrayResult] = []
     b_out_to_inp: list[tuple[int, int]] = []
+    b_direct_passthru: list[tuple[int, ssa.Val]] = []
     b_subfuncs: list[Function] = []
     b_hooks: dict[int, tuple] = {}
     saved_ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
@@ -1633,6 +1972,7 @@ def trace_builtin_custom_ad(
           ct_tuple = vjp_fn(el, res_tree, g_tree)
           if not isinstance(ct_tuple, tuple):
             ct_tuple = (ct_tuple,)
+          b_written_bufs, _ = _collect_written_bufs_and_vars(b_block)
           inp_cursor = 0
           for arg_i, (a_leaves, _a_spec) in enumerate(arg_leaves_per_arg):
             ct_arg = ct_tuple[arg_i] if arg_i < len(ct_tuple) else None
@@ -1646,6 +1986,23 @@ def trace_builtin_custom_ad(
                 continue
               if isinstance(al, ArrayVal) and al.elt.kind == "f":
                 ca = el.cast_array(el.as_array(cl), al.elt)
+                if (
+                  ca.buf is not None
+                  and ca.contig
+                  and ca.buf.uid in b_param_buf_to_ssa
+                  and ca.buf.uid not in b_written_bufs
+                ):
+                  ap_ref, act_ssa = b_param_buf_to_ssa[ca.buf.uid]
+                  assert isinstance(act_ssa.ty, TensorType)
+                  if (
+                    ca.elt == act_ssa.dtype
+                    and ca.offset is not None
+                    and _expr_same_ref(ca.offset, ap_ref.offset)
+                    and len(ca.shape) == len(ap_ref.shape)
+                    and all(_expr_same_ref(d1, d2) for d1, d2 in zip(ca.shape, ap_ref.shape))
+                  ):
+                    b_direct_passthru.append((cur_inp_idx, act_ssa))
+                    continue
                 if ca.buf is None or not ca.contig or ca.buf.uid in b_param_bufs:
                   ca = el.materialize(ca, "bad_ct")
                 b_out_to_inp.append((len(b_ir_results), cur_inp_idx))
@@ -1657,112 +2014,127 @@ def trace_builtin_custom_ad(
     finally:
       el._ssa_ad_ctx = saved_ssa_ctx
 
-    free_s, free_b = _collect_free_vars(b_block, b_ir_results, b_subfuncs, bwd_params)
-    if free_b:
-      raise _SSAAdFallback(f"builtin_custom_ad '{name}' backward captured an outer buffer directly")
-    for fv in free_s:
-      bwd_params.append(fv)
-      bwd_ssa_actuals.append(fv)
-
-    bwd_ir_fn = Function(
-      f"bad_bwd_{name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
+    has_bwd_side_effects = any(
+      isinstance(st, (ir.Check, Store, ir.IndexScatter, ir.CallSub))
+      or any(isinstance(n, RtCall) and not n.pure for e in ir.stmt_exprs(st) for n in ir.walk_expr(e))
+      for st in ir.walk_stmts(b_block)
     )
-    bwd_ir_fn._ssa_ad_hooks = b_hooks
-    bwd_raw_ssa = _emit_or_lift_ssa(el, bwd_ir_fn)
-    bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
+    if b_ir_results or has_bwd_side_effects:
+      free_s, free_b = _collect_free_vars(b_block, b_ir_results, b_subfuncs, bwd_params)
+      if free_b:
+        raise _SSAAdFallback(f"builtin_custom_ad '{name}' backward captured an outer buffer directly")
+      for fv in free_s:
+        bwd_params.append(fv)
+        bwd_ssa_actuals.append(fv)
 
-    vm: dict[int, ir.Expr] = {}
-    sm: dict[int, ir.Expr] = {}
-    if bwd_has_legacy:
-      pre_bridges: list[ssa.Stmt] = []
-      entry_buf_uids: set[int] = set()
-      for ir_p, act in zip(bwd_ir_fn.params, bwd_ssa_actuals):
-        if isinstance(ir_p, ArrayParam):
-          entry_buf_uids.add(ir_p.buf.uid)
-          pt = bwd_raw_ssa.param_tensors.get(ir_p.buf.uid)
-          if pt is not None and isinstance(act, ssa.Val):
-            sm[pt.uid] = act
-          if isinstance(act, ssa.Val):
-            pre_bridges.append(ssa.BridgeToBuf(act, ir_p.buf, define_buf=True))
-        elif isinstance(ir_p, Var):
-          vm[ir_p.uid] = act  # type: ignore[assignment]
-      raw_body_filtered = [
-        st for st in bwd_raw_ssa.body if not (isinstance(st, ssa.BridgeFromBuf) and st.buf.uid in entry_buf_uids)
-      ]
-      spliced = _clone_ssa_block(raw_body_filtered, vm, sm, suffix="_bbw")
-      buf_latest: dict[int, ssa.Val] = {}
-      for st in spliced:
-        if isinstance(st, ssa.BridgeToBuf):
-          buf_latest[st.buf.uid] = st.tensor
-        elif isinstance(st, ssa.BridgeFromBuf):
-          buf_latest[st.buf.uid] = st.result
-      for orig_uid, mapped in sm.items():
-        if isinstance(mapped, ssa.Val):
-          ir_v = bwd_raw_ssa.val_to_ir_var.get(orig_uid)
-          if ir_v is not None and isinstance(ir_v.type, BufType):
-            buf_latest.setdefault(ir_v.uid, mapped)
-      spliced_results: list[ir.Expr] = []
-      for r in bwd_raw_ssa.results:
-        if isinstance(r, ArrayResult):
-          if isinstance(r.buf, ssa.Val):
-            spliced_results.append(subst_ssa_expr(r.buf, vm, sm))
-          elif isinstance(r.buf, Var) and r.buf.uid in buf_latest:
-            spliced_results.append(buf_latest[r.buf.uid])
-          else:
-            assert isinstance(r.buf, Var)
-            r_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r.shape)
-            rv = ssa.Val(f"{r.buf.name}_out", TensorType(r.elt, r_shp))
-            spliced.append(ssa.BridgeFromBuf(rv, r.buf, offset=subst_ssa_expr(r.offset, vm, sm), writable=False))
-            spliced_results.append(rv)
-        else:
-          spliced_results.append(subst_ssa_expr(r, vm, sm))
-      wrap_outs_list: list[ssa.Val] = []
-      for k, (r_spliced, r_ir) in enumerate(zip(spliced_results, b_ir_results)):
-        if isinstance(r_ir, ArrayResult):
-          true_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r_ir.shape)
-          wrap_outs_list.append(ssa.Val(f"bbw_{k}", TensorType(r_ir.elt, true_shp)))
-        else:
-          ty_k = r_spliced.ty if isinstance(r_spliced, ssa.Val) else r_spliced.type.strong
-          wrap_outs_list.append(ssa.Val(f"bbw_{k}", ty_k))
-      wrap_outs = tuple(wrap_outs_list)
-      vjp_builder.bwd_body.append(
-        ssa.CustomAD(
-          name=f"{name}_bwd",
-          inputs=tuple(a for a in bwd_ssa_actuals if isinstance(a, ir.Expr)),
-          outputs=wrap_outs,
-          primal_body=[*pre_bridges, *spliced],
-          primal_yields=tuple(spliced_results),
-          residuals=(),
-          residual_yields=(),
-          vjp_rule=None,
-          jvp_rule=None,
-        )
+      bwd_ir_fn = Function(
+        f"bad_bwd_{name}", bwd_params, b_block, b_ir_results, b_scope, loc=el.loc(), subfunctions=b_subfuncs
       )
-      for v in wrap_outs:
-        vjp_builder.val_by_uid[v.uid] = v
-      spliced_results = list(wrap_outs)
-    else:
-      bwd_ssa_fn = pre_ad_simplify_ssa(_normalize_ssa_for_ad(bwd_raw_ssa))
-      for bp, act in zip(bwd_ssa_fn.params, bwd_ssa_actuals):
-        if isinstance(bp, ssa.Val):
-          if isinstance(act, ssa.Val):
-            sm[bp.uid] = act
-          else:
-            sm[bp.uid] = _emit_const(vjp_builder.bwd_body, act, f"bb_{bp.name}")
-        elif isinstance(bp, ir.Var):
-          vm[bp.uid] = act  # type: ignore[assignment]
-      spliced = _clone_ssa_block(bwd_ssa_fn.body, vm, sm, suffix="_bbw")
-      vjp_builder.bwd_body.extend(spliced)
-      for st in walk_ssa_stmts(spliced):
-        for v in ssa.ssa_stmt_defs(st):
-          vjp_builder.val_by_uid[v.uid] = v
-      spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in bwd_ssa_fn.results]
+      bwd_ir_fn._ssa_ad_hooks = b_hooks
+      bwd_raw_ssa = _emit_or_lift_ssa(el, bwd_ir_fn)
+      bwd_has_legacy = any(isinstance(st, ssa.LegacyStmt) for st in walk_ssa_stmts(bwd_raw_ssa.body))
 
-    for b_res_idx, inp_idx in b_out_to_inp:
-      ct_val = spliced_results[b_res_idx]
+      vm: dict[int, ir.Expr] = {}
+      sm: dict[int, ir.Expr] = {}
+      if bwd_has_legacy:
+        pre_bridges: list[ssa.Stmt] = []
+        entry_buf_uids: set[int] = set()
+        for ir_p, act in zip(bwd_ir_fn.params, bwd_ssa_actuals):
+          if isinstance(ir_p, ArrayParam):
+            entry_buf_uids.add(ir_p.buf.uid)
+            pt = bwd_raw_ssa.param_tensors.get(ir_p.buf.uid)
+            if pt is not None and isinstance(act, ssa.Val):
+              sm[pt.uid] = act
+            if isinstance(act, ssa.Val):
+              pre_bridges.append(ssa.BridgeToBuf(act, ir_p.buf, define_buf=True))
+          elif isinstance(ir_p, Var):
+            vm[ir_p.uid] = act  # type: ignore[assignment]
+        raw_body_filtered = [
+          st for st in bwd_raw_ssa.body if not (isinstance(st, ssa.BridgeFromBuf) and st.buf.uid in entry_buf_uids)
+        ]
+        spliced = _clone_ssa_block(raw_body_filtered, vm, sm, suffix="_bbw")
+        buf_latest: dict[int, ssa.Val] = {}
+        for st in spliced:
+          if isinstance(st, ssa.BridgeToBuf):
+            buf_latest[st.buf.uid] = st.tensor
+          elif isinstance(st, ssa.BridgeFromBuf):
+            buf_latest[st.buf.uid] = st.result
+        for orig_uid, mapped in sm.items():
+          if isinstance(mapped, ssa.Val):
+            ir_v = bwd_raw_ssa.val_to_ir_var.get(orig_uid)
+            if ir_v is not None and isinstance(ir_v.type, BufType):
+              buf_latest.setdefault(ir_v.uid, mapped)
+        spliced_results: list[ir.Expr] = []
+        for r in bwd_raw_ssa.results:
+          if isinstance(r, ArrayResult):
+            if isinstance(r.buf, ssa.Val):
+              spliced_results.append(subst_ssa_expr(r.buf, vm, sm))
+            elif isinstance(r.buf, Var) and r.buf.uid in buf_latest:
+              spliced_results.append(buf_latest[r.buf.uid])
+            else:
+              assert isinstance(r.buf, Var)
+              r_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r.shape)
+              rv = ssa.Val(f"{r.buf.name}_out", TensorType(r.elt, r_shp))
+              spliced.append(ssa.BridgeFromBuf(rv, r.buf, offset=subst_ssa_expr(r.offset, vm, sm), writable=False))
+              spliced_results.append(rv)
+          else:
+            spliced_results.append(subst_ssa_expr(r, vm, sm))
+        wrap_outs_list: list[ssa.Val] = []
+        for k, (r_spliced, r_ir) in enumerate(zip(spliced_results, b_ir_results)):
+          if isinstance(r_ir, ArrayResult):
+            true_shp = tuple(subst_ssa_expr(d, vm, sm) for d in r_ir.shape)
+            wrap_outs_list.append(ssa.Val(f"bbw_{k}", TensorType(r_ir.elt, true_shp)))
+          else:
+            ty_k = r_spliced.ty if isinstance(r_spliced, ssa.Val) else r_spliced.type.strong
+            wrap_outs_list.append(ssa.Val(f"bbw_{k}", ty_k))
+        wrap_outs = tuple(wrap_outs_list)
+        vjp_builder.bwd_body.append(
+          ssa.CustomAD(
+            name=f"{name}_bwd",
+            inputs=tuple(a for a in bwd_ssa_actuals if isinstance(a, ir.Expr)),
+            outputs=wrap_outs,
+            primal_body=[*pre_bridges, *spliced],
+            primal_yields=tuple(spliced_results),
+            residuals=(),
+            residual_yields=(),
+            vjp_rule=None,
+            jvp_rule=None,
+          )
+        )
+        for v in wrap_outs:
+          vjp_builder.val_by_uid[v.uid] = v
+        spliced_results = list(wrap_outs)
+      else:
+        bwd_ssa_fn = pre_ad_simplify_ssa(_normalize_ssa_for_ad(bwd_raw_ssa))
+        for bp, act in zip(bwd_ssa_fn.params, bwd_ssa_actuals):
+          if isinstance(bp, ssa.Val):
+            if isinstance(act, ssa.Val):
+              sm[bp.uid] = act
+            else:
+              sm[bp.uid] = _emit_const(vjp_builder.bwd_body, act, f"bb_{bp.name}")
+          elif isinstance(bp, ir.Var):
+            vm[bp.uid] = act  # type: ignore[assignment]
+        spliced = _clone_ssa_block(bwd_ssa_fn.body, vm, sm, suffix="_bbw")
+        vjp_builder.bwd_body.extend(spliced)
+        for st in walk_ssa_stmts(spliced):
+          for v in ssa.ssa_stmt_defs(st):
+            vjp_builder.val_by_uid[v.uid] = v
+        spliced_results = [subst_ssa_expr(r, vm, sm) if isinstance(r, ir.Expr) else r for r in bwd_ssa_fn.results]
+
+      for b_res_idx, inp_idx in b_out_to_inp:
+        ct_val = spliced_results[b_res_idx]
+        inp_expr = stmt.inputs[inp_idx]
+        if isinstance(inp_expr, ssa.Val) and inp_expr.is_tensor:
+          assert isinstance(ct_val, ssa.Val) and ct_val.is_tensor
+          vjp_builder._add_tensor_adj(inp_expr, ct_val)
+        elif isinstance(inp_expr, ssa.Val):
+          vjp_builder._add_scalar_adj(inp_expr, ct_val)
+        elif isinstance(inp_expr, ir.Expr):
+          vjp_builder._backprop_top_level(inp_expr, ct_val)
+
+    for inp_idx, ct_val in b_direct_passthru:
       inp_expr = stmt.inputs[inp_idx]
       if isinstance(inp_expr, ssa.Val) and inp_expr.is_tensor:
-        assert isinstance(ct_val, ssa.Val) and ct_val.is_tensor
         vjp_builder._add_tensor_adj(inp_expr, ct_val)
       elif isinstance(inp_expr, ssa.Val):
         vjp_builder._add_scalar_adj(inp_expr, ct_val)
@@ -2279,6 +2651,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       rematerialize=True,
       return_primals=with_value,
       name=f"{primal_fn.name}_vjp",
+      unit_cotangent=True,
     )
     ad_stats.last_vjp_meta = getattr(ad_ssa_fn, "_ssa_ad_meta", None)
     if _cfg.config.verify:

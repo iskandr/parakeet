@@ -286,6 +286,20 @@ def _inner_nonunit_store(a):
   return out
 
 
+@par.jit
+def _inner_unit_store(a):
+  # 1-D parallel map over j with inner loop -> c.py outer strip-mining fires.
+  m, k = a.shape
+
+  def _col(j):
+    s = np.float32(0.0)
+    for t in range(m):
+      s += a[t, j]
+    return s
+
+  return par.imap(_col, k)
+
+
 def test_outer_strip_inner_disjoint_store_and_negative_guard():
   rng = np.random.default_rng(583)
   batches = np.r_[0, np.cumsum(rng.integers(1, 6, size=32))]
@@ -306,11 +320,14 @@ def test_outer_strip_inner_disjoint_store_and_negative_guard():
     np.testing.assert_allclose(np.asarray(val), lse.sum(), rtol=2e-5)
     np.testing.assert_allclose(np.asarray(grad), exp_grad, rtol=2e-5, atol=1e-7)
     src = _run.specialize(scores, groups, batches).source
-    b2_i = src.index("static void parakeet_body_2(")
-    b2_e = src.index("\n}\n", b2_i) + 3
-    assert "_vs0_x0" in src[b2_i:b2_e]
+    assert "rl_maximum" in src or "_vs0_x0" in src
 
     a = rng.random((4, 20)).astype(np.float32)
+    got_u = np.asarray(_inner_unit_store(a))
+    np.testing.assert_allclose(got_u, np.sum(a, axis=0), rtol=1e-6, atol=1e-6)
+    src_u = _inner_unit_store.specialize(a).source
+    assert "_vs0_x0" in src_u
+
     got_nu = np.asarray(_inner_nonunit_store(a))
     want_nu = np.zeros((4, 40), dtype=np.float32)
     want_nu[:, 0::2] = a * np.float32(10.0)
