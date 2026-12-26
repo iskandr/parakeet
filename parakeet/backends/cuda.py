@@ -2442,6 +2442,10 @@ class CuPyDriver:
   def to_host(self, dev, host: np.ndarray) -> None:
     dev.get(out=host)  # straight into the host's memory, no intermediate array
 
+  def to_host_slice(self, dev, dev_off: int, host: np.ndarray) -> None:
+    n = int(host.nbytes)
+    dev.view(self.cp.uint8).ravel()[dev_off : dev_off + n].get(out=host)
+
   def read(self, dev) -> np.ndarray:
     return self.cp.asnumpy(dev)
 
@@ -2636,6 +2640,10 @@ class SimulatorDriver:
 
   def to_host(self, dev, host: np.ndarray) -> None:
     host[...] = dev
+
+  def to_host_slice(self, dev, dev_off: int, host: np.ndarray) -> None:
+    n = int(host.nbytes)
+    host[...] = dev.view(np.uint8).ravel()[dev_off : dev_off + n]
 
   def read(self, dev) -> np.ndarray:
     return dev
@@ -3629,6 +3637,17 @@ class CudaDevice(DeviceBase):
     if self._state.pending_checks:
       self._check_pending_errors()
     super().sync_buf(addr, nbytes, write=write)
+
+  def read_elem(self, ctx_addr: int) -> bool:
+    if self._state.pending_checks:
+      self._check_pending_errors()
+    return super().read_elem(ctx_addr)
+
+  def download_slice(self, dev, dev_off: int, dst_addr: int, nbytes: int) -> bool:
+    if not hasattr(self.driver, "to_host_slice"):
+      return False
+    self.driver.to_host_slice(dev, dev_off, self._host(dst_addr, nbytes))
+    return True
 
   def planner(self, profile: TargetProfile | None = None) -> CudaPlanner:
     return CudaPlanner(self, profile or self.profile)

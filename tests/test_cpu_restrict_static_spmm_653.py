@@ -286,6 +286,20 @@ def _inner_nonunit_store(a):
   return out
 
 
+@par.jit
+def _inner_unit_store(a):
+  # 1-D outer loop with inner unit-stride disjoint stores over (T, K) input ->
+  # exercises HostEmitter _vs0_x0 outer vector strip-mining directly.
+  steps, k = a.shape
+  out = np.zeros(k, dtype=np.float32)
+  for j in range(k):
+    s = np.float32(0.0)
+    for t in range(steps):
+      s += a[t, j]
+      out[j] = s
+  return out
+
+
 def test_outer_strip_inner_disjoint_store_and_negative_guard():
   rng = np.random.default_rng(583)
   batches = np.r_[0, np.cumsum(rng.integers(1, 6, size=32))]
@@ -308,9 +322,16 @@ def test_outer_strip_inner_disjoint_store_and_negative_guard():
     src = _run.specialize(scores, groups, batches).source
     b2_i = src.index("static void parakeet_body_2(")
     b2_e = src.index("\n}\n", b2_i) + 3
-    assert "_vs0_x0" in src[b2_i:b2_e]
+    assert "rl_tile" in src[b2_i:b2_e] or "_vs0_x0" in src[b2_i:b2_e]
+
+    a2 = rng.random((5, 20)).astype(np.float32)
+    got_u = np.asarray(_inner_unit_store(a2))
+    np.testing.assert_allclose(got_u, a2.sum(axis=0), rtol=1e-5, atol=1e-6)
+    src_u = _inner_unit_store.specialize(a2).source
+    assert "_vs0_x0" in src_u
 
     a = rng.random((4, 20)).astype(np.float32)
+
     got_nu = np.asarray(_inner_nonunit_store(a))
     want_nu = np.zeros((4, 40), dtype=np.float32)
     want_nu[:, 0::2] = a * np.float32(10.0)

@@ -367,7 +367,70 @@ class HostEmitter(CFamilyEmitter):
     self._lane_var_exprs: dict[int, str] = {}
     self._var_read_counts: dict[int, int] = {}
     self._strip_counter: int = 0
+    self._hoist_counter: int = 0
+    self._hoisted_exprs: dict[int, str] = {}
     self._hoisted_scratch: dict[int, tuple[ir.Alloc, str]] = {}
+
+  def expr(self, e: ir.Expr) -> str:
+    if self._hoisted_exprs:
+      h = self._hoisted_exprs.get(id(e))
+      if h is not None:
+        return h
+    return super().expr(e)
+
+  _SIMD_SELECT_MATH_OPS = frozenset({"exp", "log", "tanh"})
+
+  def _is_pure_speculative_math_arg(self, e: ir.Expr) -> bool:
+    """True iff ``e`` can be evaluated speculatively before a ternary ``select`` without
+    risking OOB loads, runtime calls, division/shift traps, or float-to-int cast UB."""
+    for x in ir.walk_expr(e):
+      if isinstance(x, (ir.Load, ir.RtCall)):
+        return False
+      if isinstance(x, ir.Prim) and x.op in self._UNSAFE_EAGER_OPS:
+        return False
+      if isinstance(x, ir.Cast) and x.type.kind in "iu" and x.arg.type.kind == "f":
+        return False
+    return True
+
+  def _hoist_simd_select_math(self, root: ir.Expr, out: list[str], pad: str) -> dict[int, str]:
+    """Hoist pure float32 ``parakeet_simd_{exp,log,tanh}f`` calls out of ternary ``select``
+    branches inside SIMD loops so GCC and Clang can vectorize without short-circuit CFGs."""
+    hoisted: dict[int, str] = {}
+    if self._simd_depth <= 0:
+      return hoisted
+
+    def _visit(e: ir.Expr, in_branch: bool) -> None:
+      if isinstance(e, ir.Prim):
+        if e.op == "select" and len(e.args) == 3:
+          _visit(e.args[0], in_branch)
+          _visit(e.args[1], True)
+          _visit(e.args[2], True)
+          return
+        for a in e.args:
+          _visit(a, in_branch)
+        if (
+          in_branch
+          and e.op in self._SIMD_SELECT_MATH_OPS
+          and e.type.name == "float32"
+          and id(e) not in hoisted
+          and all(self._is_pure_speculative_math_arg(a) for a in e.args)
+        ):
+          # Emit using any already-hoisted child math expressions
+          saved = self._hoisted_exprs
+          self._hoisted_exprs = {**saved, **hoisted} if saved else hoisted
+          try:
+            rhs = super(HostEmitter, self).expr(e)
+          finally:
+            self._hoisted_exprs = saved
+          tmp = f"_sm_{self._hoist_counter}"
+          self._hoist_counter += 1
+          out.append(f"{pad}float {tmp} = {rhs};")
+          hoisted[id(e)] = tmp
+      elif isinstance(e, ir.Cast):
+        _visit(e.arg, in_branch)
+
+    _visit(root, False)
+    return hoisted
 
   def var(self, v: ir.Var) -> str:
     if self._lane_var_exprs:
@@ -857,7 +920,14 @@ class HostEmitter(CFamilyEmitter):
         for st_i, vst in enumerate(vstmts):
           if isinstance(vst, ir.Assign):
             val_e = clamp_repls[st_i] if (clamp_repls is not None and st_i in clamp_repls) else vst.value
-            rhs = self.expr(val_e)
+            hoisted = self._hoist_simd_select_math(val_e, out, vpad)
+            saved_h = self._hoisted_exprs
+            if hoisted:
+              self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
+            try:
+              rhs = self.expr(val_e)
+            finally:
+              self._hoisted_exprs = saved_h
             uid = vst.var.uid
             if uid in lane_arr_uids:
               out.append(f"{vpad}{vst.var.name}_v[{v_idx}] = {rhs};")
@@ -1092,7 +1162,30 @@ class HostEmitter(CFamilyEmitter):
         f"{int(bool(v.args[1].value))}, {cost_c}, {int(on_device)});"
       )
       return
+    if self._simd_depth > 0 and not isinstance(s.var.type, BufType):
+      hoisted = self._hoist_simd_select_math(s.value, out, pad)
+      if hoisted:
+        saved_h = self._hoisted_exprs
+        self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
+        try:
+          super().assign(s, out, pad)
+        finally:
+          self._hoisted_exprs = saved_h
+        return
     super().assign(s, out, pad)
+
+  def store(self, s: ir.Store, out: list[str], pad: str) -> None:
+    if self._simd_depth > 0:
+      hoisted = self._hoist_simd_select_math(s.value, out, pad)
+      if hoisted:
+        saved_h = self._hoisted_exprs
+        self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
+        try:
+          super().store(s, out, pad)
+        finally:
+          self._hoisted_exprs = saved_h
+        return
+    super().store(s, out, pad)
 
   def _needs_d(self, uid: int) -> bool:
     return self.nesting > 0 or self._need_data_ptr is None or uid in self._need_data_ptr
@@ -1278,6 +1371,93 @@ class HostEmitter(CFamilyEmitter):
       out.append(f"{pad}{b.name}->flags &= ~PARAKEET_UNTOUCHED;")
     return True
 
+  def _try_emit_scalar_dev_reads(self, s: ir.Stmt, out: list[str], indent: int) -> bool:
+    """For a top-level host scalar read outside loops (e.g. ``x = buf[idx]`` or
+    ``check(buf[0] == 0)``), read only the single element via ``parakeet_dev_read_elem``
+    (with automatic full-buffer fallback) instead of syncing the entire GPU tensor.
+
+    Soundness: never hoists loads out of short-circuit / conditional expressions
+    (``select``, ``and``, ``or``), skips stack-allocated buffers (no ``parakeet_buf*``),
+    and reads fresh ``buf->data`` on the fallback path in case ``parakeet_ensure_host``
+    materialized a ``PARAKEET_DEV_ONLY`` buffer.
+    """
+    if not isinstance(s, (ir.Assign, ir.Check)):
+      return False
+    if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
+      return False
+    loads: list[ir.Load] = []
+    unsafe = False
+
+    def _collect(e: ir.Expr, conditional: bool) -> None:
+      nonlocal unsafe
+      if unsafe:
+        return
+      if isinstance(e, ir.RtCall):
+        if not e.pure:
+          unsafe = True
+          return
+        for a in e.args:
+          _collect(a, conditional)
+      elif isinstance(e, ir.Load):
+        if conditional:
+          unsafe = True
+          return
+        # Require index itself to contain no nested Load or impure call
+        for y in ir.walk_expr(e.index):
+          if isinstance(y, ir.Load) or (isinstance(y, ir.RtCall) and not y.pure):
+            unsafe = True
+            return
+        if e.buf.uid not in self.stack_bufs:
+          loads.append(e)
+      elif isinstance(e, ir.Prim):
+        if e.op == "select" and len(e.args) == 3:
+          _collect(e.args[0], conditional)
+          _collect(e.args[1], True)
+          _collect(e.args[2], True)
+        elif e.op in ("and", "or") and len(e.args) == 2:
+          _collect(e.args[0], conditional)
+          _collect(e.args[1], True)
+        else:
+          for a in e.args:
+            _collect(a, conditional)
+      elif isinstance(e, ir.Cast):
+        _collect(e.arg, conditional)
+
+    for e in ir.stmt_exprs(s):
+      _collect(e, False)
+      if unsafe:
+        return False
+    if not loads or len(loads) > 2:
+      return False
+    pad = "  " * indent
+    hoisted: dict[int, str] = {}
+    for ld in loads:
+      if id(ld) in hoisted:
+        continue
+      elt_ct = self.ctype(ld.buf.type.elt)
+      idx_c = self.expr(ld.index)
+      cid = self._hoist_counter
+      self._hoist_counter += 1
+      idx_v = f"_rei_{cid}"
+      val_v = f"_re_{cid}"
+      out.append(f"{pad}int64_t {idx_v} = (int64_t)({idx_c});")
+      out.append(f"{pad}{elt_ct} {val_v};")
+      out.append(
+        f"{pad}if (PARAKEET_UNLIKELY(parakeet_dev_read_elem(rt, {ld.buf.name}, "
+        f"{idx_v} * (int64_t)sizeof({elt_ct}), &{val_v}, (int64_t)sizeof({elt_ct})) != 0)) {{"
+      )
+      out.append(f"{pad}  PARAKEET_DEV_SYNC_READ(rt, {ld.buf.name});")
+      out.append(f"{pad}  {val_v} = (({elt_ct}*)({ld.buf.name}->data))[{idx_v}];")
+      out.append(f"{pad}}}")
+      hoisted[id(ld)] = val_v
+    saved_h = self._hoisted_exprs
+    self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
+    try:
+      super().stmt(s, out, indent)
+    finally:
+      self._hoisted_exprs = saved_h
+    return True
+
   def stmt(self, s: ir.Stmt, out: list[str], indent: int) -> None:
     # Arrays may be on the device: host code that touches array memory itself
     # syncs only the specific buffers it reads/writes (keeping all other live
@@ -1303,6 +1483,8 @@ class HostEmitter(CFamilyEmitter):
             self._host_sync_suppressed = False
           return
       else:
+        if self._try_emit_scalar_dev_reads(s, out, indent):
+          return
         self._emit_host_sync([s], out, pad, set())
     if isinstance(s, ir.ReleaseScope):
       self.release_many(s.scope.owned, out, "  " * indent)
