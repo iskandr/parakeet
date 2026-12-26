@@ -892,7 +892,7 @@ def _extract_uniform_scalar_adj(vjp_builder, adj_val: ssa.Val) -> tuple[bool, ss
         return _resolve_expr(local_defs[e.uid], idx_uids, local_defs)
       return True, e
     if isinstance(e, ir.Cast):
-      ok_v, v = _resolve_expr(e.value, idx_uids, local_defs)
+      ok_v, v = _resolve_expr(e.arg, idx_uids, local_defs)
       if not ok_v or v is None:
         return False, None
       if isinstance(v, Const):
