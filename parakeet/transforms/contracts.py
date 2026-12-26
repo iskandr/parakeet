@@ -250,6 +250,13 @@ IR_PASS_CONTRACTS: dict[str, PassContract] = {
     may_mutate_dim_guards=True,
     description="Fuse and tile reductions sharing common broadcast/factor operands.",
   ),
+  "memoize gather": PassContract(
+    name="memoize gather",
+    stage="ir",
+    preserves_check_exc_types=True,
+    may_mutate_dim_guards=False,
+    description="Precompute pure indexed-bucket suffixes over small unique domains when query count dominates.",
+  ),
   "tiling": PassContract(
     name="tiling",
     stage="ir",
