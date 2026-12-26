@@ -42,6 +42,7 @@ from .lib.adverbs import imap as _pimap
 from .lib.adverbs import map as _pmap
 from .lib.adverbs import scan as _pscan
 from .lib.adverbs import scatter_reduce
+from .lib.index_lib import scatter_permutation as _scatter_perm
 from .lib.table_expressions import register_expressions
 from .ragged import RaggedArray
 from .table_index import (
@@ -456,7 +457,7 @@ def _factorize_composite_columns(cols, *, keep_null_group: bool):
     np.concatenate((np.ones(1, dtype=np.bool_), sc[1:] != sc[:-1]), axis=0) if n > 1 else np.ones(1, dtype=np.bool_)
   )
   grp_sorted = np.cumsum(is_new.astype(np.int64)) - np.int64(1)
-  inv = scatter_reduce(n, order, grp_sorted, op="add")
+  inv = _scatter_perm(order, grp_sorted)
   first_pos = order[is_new]
   return inv, len(first_pos), first_pos, key_valid
 
@@ -2197,11 +2198,11 @@ class Series:
     else:
       valid = None
     n = len(raw)
-    if valid is not None:
+    if is_masked:
       if is_float:
-        key = np.where(valid, raw if ascending else -raw, np.inf)
+        key = np.where(self.values.valid, raw if ascending else -raw, np.nan)
       else:
-        key = np.where(valid, raw if ascending else -raw, _max_sentinel(raw))
+        key = np.where(self.values.valid, raw if ascending else -raw, _max_sentinel(raw))
       order = np.argsort(key, kind="mergesort")
     elif ascending:
       order = np.argsort(raw, kind="mergesort")
@@ -2210,35 +2211,45 @@ class Series:
     if n == 0:
       ranks = np.empty(0, dtype=np.float64)
     elif method == "first":
-      ranks = scatter_reduce(n, order, np.arange(1, n + 1, dtype=np.float64), op="add")
+      first_rank = np.arange(1, n + 1, dtype=np.float64)
+      if valid is not None:
+        first_rank = np.where(valid[order], first_rank, np.nan)
+      ranks = _scatter_perm(order, first_rank)
     else:
       sorted_vals = raw[order]
-      sorted_valid = valid[order] if valid is not None else None
+      if is_masked:
+        sorted_valid = valid[order]
+      elif is_float:
+        sorted_valid = ~np.isnan(sorted_vals)
+      else:
+        sorted_valid = None
       idx = np.arange(n, dtype=np.int64)
       prev = np.maximum(idx - 1, 0)
       if sorted_valid is not None:
         is_start = (idx == 0) | (~sorted_valid) | (~sorted_valid[prev]) | (sorted_vals != sorted_vals[prev])
       else:
         is_start = (idx == 0) | (sorted_vals != sorted_vals[prev])
-      starts = np.nonzero(is_start)[0]
-      g = len(starts)
-      g_idx = np.arange(g, dtype=np.int64)
-      next_g = np.minimum(g_idx + 1, g - 1)
-      g_end = np.where(g_idx + 1 < g, starts[next_g], n)
-      if method == "average":
-        grp_rank = 0.5 * (starts + g_end + 1).astype(np.float64)
-      elif method == "min":
-        grp_rank = (starts + 1).astype(np.float64)
+      if method == "min":
+        g_start = _pscan(np.maximum, np.where(is_start, idx, np.int64(0)))
+        sorted_rank = (g_start + 1).astype(np.float64)
       elif method == "max":
-        grp_rank = g_end.astype(np.float64)
+        nxt = np.minimum(idx + 1, n - 1)
+        is_end = (idx == n - 1) | is_start[nxt]
+        g_end = _pscan(np.minimum, np.where(is_end[::-1], n - idx, n))[::-1]
+        sorted_rank = g_end.astype(np.float64)
+      elif method == "average":
+        g_start = _pscan(np.maximum, np.where(is_start, idx, np.int64(0)))
+        nxt = np.minimum(idx + 1, n - 1)
+        is_end = (idx == n - 1) | is_start[nxt]
+        g_end = _pscan(np.minimum, np.where(is_end[::-1], n - idx, n))[::-1]
+        sorted_rank = 0.5 * (g_start + g_end + 1).astype(np.float64)
       else:
         raise ValueError(f"unsupported rank method {method!r}")
-      grp_id = np.cumsum(is_start.astype(np.int64)) - 1
-      ranks = scatter_reduce(n, order, grp_rank[grp_id], op="add")
+      if sorted_valid is not None:
+        sorted_rank = np.where(sorted_valid, sorted_rank, np.nan)
+      ranks = _scatter_perm(order, sorted_rank)
     if is_masked:
-      return Series(MaskedArray(np.where(valid, ranks, np.nan), valid), self.name, self.index)
-    if valid is not None:
-      return Series(np.where(valid, ranks, np.nan), self.name, self.index)
+      return Series(MaskedArray(ranks, valid), self.name, self.index)
     return Series(ranks, self.name, self.index)
 
   def _arithmetic_inputs(self, other):

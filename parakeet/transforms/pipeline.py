@@ -125,6 +125,7 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
 _REFRESH_AFTER = frozenset(
   {
     "loop lift",
+    "dead code",
     "algebraic graph rewrites",
     "map distribution",
     "private workspace tiling",

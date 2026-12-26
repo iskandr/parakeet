@@ -293,6 +293,42 @@ def sweep(
           removed.append(s)
         changed = True
         continue
+      if s.out.uid not in live and s.count.uid in live and not s.scope.owned and not has_effects(s.body):
+        # The filtered index buffer is never read; only the match count is live
+        # (e.g. ``len(np.unique(x))`` or ``len(np.flatnonzero(cond))``). Replace the
+        # two-pass IndexFilter (host sync + output allocation) with a single-pass count reduction.
+        gone.add(s.out.uid)
+        a_v = Var("acc", s.count.type)
+        b_v = Var("x", s.count.type)
+        fold = ir.Fold(
+          s.count,
+          ops.cast(s.keep, s.count.type),
+          a_v,
+          b_v,
+          [],
+          ops.prim("add", (a_v, b_v), s.count.type),
+          ir.Const(0, s.count.type),
+          "add",
+          None,
+        )
+        s.scope.kind = "reduce"
+        red = IndexReduce(
+          (s.n,),
+          (s.index,),
+          list(s.body),
+          [fold],
+          s.scope,
+          s.scope.parent,
+          parallel=s.parallel,
+          loc=s.loc,
+        )
+        if removed is not None:
+          removed.append(s)
+        if modified is not None:
+          modified.append(red)
+        out.append(red)
+        changed = True
+        continue
     elif isinstance(s, IndexExpand):
       live_vals = [(buf, val) for buf, val in s.values if buf.uid in live]
       dead_val_bufs = [buf for buf, _ in s.values if buf.uid not in live]
@@ -767,7 +803,7 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
       drop_buffers(fn, gone, removed=removed_stmts if ctx is not None else None)
       gone.clear()
     if (changed or had_gone) and ctx is not None:
-      if removed_stmts or modified_stmts:
+      if (removed_stmts or modified_stmts) and not any(isinstance(st, IndexReduce) for st in modified_stmts):
         ctx.notify_block_changed(removed=removed_stmts, modified=modified_stmts)
       else:
         ctx.notify_block_changed()
