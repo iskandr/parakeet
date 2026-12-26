@@ -87,6 +87,8 @@ class Loops:
     scope: Scope,
     reduction=None,
     simd: bool = True,
+    *,
+    cpu_fast: bool = False,
   ):
     """Run ``body`` for the flat positions ``[start, stop)`` in order, with
     ``index`` bound to each position's index."""
@@ -94,9 +96,32 @@ class Loops:
       self.emit(ForRange(index[0], start, stop, ONE, body, scope, simd, reduction))
       return
     inner = shape[-1]
+    if cpu_fast:
+      # Compute initial (row, j0) with a single integer division per chunk
+      # instead of dividing on every row inside the while loop.
+      row = Var("row", I)
+      j0 = Var("j0", I)
+      rem = Var("rem", I)
+      blk: list = []
+      lp = self.sub(blk)
+      lp.emit(If(cmp("le", rem, ZERO), [Break()], []))
+      j1 = lp.tmp(imin(inner, iadd(j0, rem)), "j1")
+      lp.unravel(row, shape[:-1], into=index[:-1])
+      lp.emit(ForRange(index[-1], j0, j1, ONE, body, scope, simd, reduction))
+      lp.emit(Assign(rem, isub(rem, isub(j1, j0))))
+      lp.emit(Assign(row, iadd(row, ONE)))
+      lp.emit(Assign(j0, ZERO))
+      guard_blk: list = [
+        Assign(row, idiv(start, inner)),
+        Assign(j0, isub(start, imul(row, inner))),
+        Assign(rem, isub(stop, start)),
+        While(blk, Scope("loop")),
+      ]
+      self.emit(If(ops.land(cmp("lt", start, stop), cmp("gt", inner, ZERO)), guard_blk, []))
+      return
     flat = Var("flat", I)
     self.emit(Assign(flat, start))
-    blk: list = []
+    blk = []
     lp = self.sub(blk)
     lp.emit(If(cmp("ge", flat, stop), [Break()], []))
     row = lp.tmp(idiv(flat, inner), "row")
@@ -920,6 +945,34 @@ def lower_map(
   need_guard = is_cpu and in_seq_loop and s.warp_reduce is None and s.column_reduce is None and len(s.body) <= 24
   est_guard = lp.tmp(inner_work, "work") if heavy and inner_work is not None and (uniform_work or need_guard) else None
   est = est_guard if uniform_work else None
+  cpu_row_chunk = (
+    is_cpu
+    and len(shape) == 2
+    and isinstance(shape[1], Const)
+    and not isinstance(shape[1].value, bool)
+    and 1 <= int(shape[1].value) <= 16
+    and s.warp_reduce is None
+    and s.column_reduce is None
+    and s.block_resident is None
+    and s.split_slice_rows == 0
+  )
+
+  def _emit_map_chunk(inner, chunk, start, stop):
+    if cpu_row_chunk:
+      inner.emit(
+        ForRange(
+          s.index[0],
+          start,
+          stop,
+          ONE,
+          [ForRange(s.index[1], ZERO, shape[1], ONE, s.body, s.scope, simd=True)],
+          Scope("loop"),
+          simd=False,
+        )
+      )
+    else:
+      inner.chunk(shape, s.index, start, stop, s.body, s.scope, cpu_fast=is_cpu)
+
   if need_guard:
     guard = _cpu_par_guard(lp, total, heavy, est_guard, PAR_NESTED_MAP_MIN_WORK)
     if isinstance(guard, Const) and not guard.value:
@@ -928,9 +981,14 @@ def lower_map(
     if guard is not None:
       par_blk: list = []
       seq_blk: list = []
-      lp.sub(par_blk).parallel(
-        total,
-        lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
+      par_sub = lp.sub(par_blk)
+      par_nchunks = (
+        par_sub.tmp(RtCall("num_chunks", (total, Const(False, Bool)), I), "nchunks") if cpu_row_chunk else None
+      )
+      par_sub.parallel(
+        shape[0] if cpu_row_chunk else total,
+        _emit_map_chunk,
+        nchunks=par_nchunks,
         loc=s.loc,
         work=est,
         heavy=heavy,
@@ -952,9 +1010,11 @@ def lower_map(
     scalar_cost = op_cost(s.body)
     if 8 * 12 <= scalar_cost < LOOP_COST:
       est = Const(8, I)
+  map_nchunks = lp.tmp(RtCall("num_chunks", (total, Const(False, Bool)), I), "nchunks") if cpu_row_chunk else None
   lp.parallel(
-    total,
-    lambda inner, chunk, start, stop: inner.chunk(shape, s.index, start, stop, s.body, s.scope),
+    shape[0] if cpu_row_chunk else total,
+    _emit_map_chunk,
+    nchunks=map_nchunks,
     loc=s.loc, work=est, heavy=heavy, warp_reduce=s.warp_reduce, column_reduce=s.column_reduce,
     block_resident=s.block_resident, split_slice_rows=s.split_slice_rows,
   )  # fmt: skip
@@ -5145,7 +5205,6 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   order-dependent ``assign`` updates execute deterministically in index order."""
   shape = tuple(lp.tmp(d, "sn") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
-  dests = [u.buf for u in s.updates]
 
   def _scatter_priv_identities() -> list[Expr | None]:
     out_ids: list[Expr | None] = []
@@ -5171,25 +5230,60 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
 
   priv_ids = _scatter_priv_identities()
 
-  def iteration(cl, dests, base=ZERO, atomic=False, aos_buf: Var | None = None):
+  # Deduplicate private destination slots when multiple associative/commutative
+  # updates accumulate into the same destination buffer (e.g. fused multi-target
+  # edge source/target scatters). Coupled fold+fold_carry groups keep distinct slots.
+  slot_of_upd: list[int] = []
+  unique_slot_indices: list[int] = []
+  buf_to_slot: dict[int, int] = {}
+  u_i = 0
+  while u_i < len(s.updates):
+    u = s.updates[u_i]
+    if u.op == "fold" and u.fold is not None and u.fold.carries:
+      n_grp = 1 + len(u.fold.carries)
+      for k_g in range(n_grp):
+        slot_of_upd.append(len(unique_slot_indices))
+        unique_slot_indices.append(u_i + k_g)
+      u_i += n_grp
+      continue
+    si = buf_to_slot.get(u.buf.uid)
+    if si is None:
+      si = len(unique_slot_indices)
+      buf_to_slot[u.buf.uid] = si
+      unique_slot_indices.append(u_i)
+    slot_of_upd.append(si)
+    u_i += 1
+  unique_dests = [s.updates[ri].buf for ri in unique_slot_indices]
+  unique_priv_ids = [priv_ids[ri] for ri in unique_slot_indices]
+  unique_updates = [s.updates[ri] for ri in unique_slot_indices]
+  has_custom_targets = any(u.target is not None for u in s.updates)
+
+  def iteration(cl, slot_dests, base=ZERO, atomic=False, aos_buf: Var | None = None):
     body = cl.block(s.body)
-    pos = cl.expr(s.target)
-    pos_eff = pos if base is ZERO else iadd(base, pos)
+    shared_pos = cl.expr(s.target) if any(u.target is None for u in s.updates) else None
+    shared_pos_eff = None if shared_pos is None else (shared_pos if base is ZERO else iadd(base, shared_pos))
     aos_stride = Const(len(s.updates), I) if aos_buf is not None else None
     aos_row: Var | None = None
     if aos_buf is not None:
-      assert aos_stride is not None
+      assert aos_stride is not None and shared_pos_eff is not None
       aos_row = Var("sc_row", I)
     stores = []
     if aos_row is not None:
-      assert aos_stride is not None
-      stores.append(Assign(aos_row, imul(pos_eff, aos_stride)))
+      assert aos_stride is not None and shared_pos_eff is not None
+      stores.append(Assign(aos_row, imul(shared_pos_eff, aos_stride)))
 
-    def _slot_buf_pos(slot_idx: int) -> tuple[Var, Expr]:
+    def _slot_buf_pos(upd_idx: int) -> tuple[Var, Expr]:
       if aos_buf is not None:
         assert aos_row is not None
-        return aos_buf, (aos_row if slot_idx == 0 else iadd(aos_row, Const(slot_idx, I)))
-      return dests[slot_idx], pos_eff
+        return aos_buf, (aos_row if upd_idx == 0 else iadd(aos_row, Const(upd_idx, I)))
+      upd = s.updates[upd_idx]
+      if upd.target is None:
+        assert shared_pos_eff is not None
+        upos = shared_pos_eff
+      else:
+        raw_t = cl.expr(upd.target)
+        upos = raw_t if base is ZERO else iadd(base, raw_t)
+      return slot_dests[slot_of_upd[upd_idx]], upos
 
     idx = 0
     while idx < len(s.updates):
@@ -5280,7 +5374,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   ):
     cl = Cloner()
     indices = tuple(cl.var(v) for v in s.index)
-    body = iteration(cl, dests, atomic=True)
+    body = iteration(cl, unique_dests, atomic=True)
     heavy = depth(s.body) > 0
     if heavy:
       w_sc, u_sc = _work_info(lp.defs, s.body, s.index)
@@ -5312,7 +5406,11 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       return pid
 
     def _bs_has_self_read() -> bool:
-      exprs: list[Expr] = [s.target, *(u.value for u in s.updates)]
+      exprs: list[Expr] = [
+        s.target,
+        *(u.value for u in s.updates),
+        *(u.target for u in s.updates if u.target is not None),
+      ]
       if s.where is not None:
         exprs.append(s.where)
       for st in ir.walk_stmts(s.body):
@@ -5342,14 +5440,14 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       if isinstance(s.dest_size, Const):
         dval = int(s.dest_size.value)
         if dval > 0:
-          needed = sum(((dval * u.buf.type.elt.itemsize + 7) // 8) * 8 for u in s.updates)
+          needed = sum(((dval * u.buf.type.elt.itemsize + 7) // 8) * 8 for u in unique_updates)
           if needed <= 16384:
             bs_smem_bytes = needed
             bs_max_bins = dval
       else:
-        slot_bytes = sum(u.buf.type.elt.itemsize for u in s.updates)
+        slot_bytes = sum(u.buf.type.elt.itemsize for u in unique_updates)
         if slot_bytes > 0:
-          mb = (12288 - 8 * len(s.updates)) // slot_bytes
+          mb = (12288 - 8 * len(unique_updates)) // slot_bytes
           if mb >= 1:
             bs_smem_bytes = 12288
             bs_max_bins = mb
@@ -5397,6 +5495,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
             fold=None if u.fold is None else bcl.fold(u.fold),
             associative=u.associative,
             commutative=u.commutative,
+            target=None if u.target is None else bcl.expr(u.target),
           )
           for u in s.updates
         )
@@ -5434,7 +5533,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   seq = []
   cl = Cloner()
   indices = tuple(cl.var(v) for v in s.index)
-  lp.sub(seq).nest(shape, indices, iteration(cl, dests), cl.scope(s.scope), simd=False)
+  lp.sub(seq).nest(shape, indices, iteration(cl, unique_dests), cl.scope(s.scope), simd=False)
   if not _is_parallel(s) or any(
     (not (u.associative and u.commutative)) or pid is None for u, pid in zip(s.updates, priv_ids, strict=True)
   ):
@@ -5448,14 +5547,14 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     # GPU thread owns one destination bin without host fallback.
     can_priv = ops.land(
       cmp("ge", total, Const(PRIVATIZE_MIN_WORK, I)),
-      ops.land(cmp("gt", dsize, ZERO), cmp("le", dsize, Const(PRIVATIZE_MAX // len(dests), I))),
+      ops.land(cmp("gt", dsize, ZERO), cmp("le", dsize, Const(PRIVATIZE_MAX // len(unique_dests), I))),
     )
     par = []
     sub = lp.sub(par)
     nchunks = sub.tmp(RtCall("num_chunks", (total, Const(True, Bool)), I), "nchunks")
     size = sub.tmp(imul(nchunks, dsize), "priv_n")
-    private = [Var("priv", dst.type) for dst in dests]
-    for _u, buf, priv_id in zip(s.updates, private, priv_ids, strict=True):
+    private = [Var("priv", dst.type) for dst in unique_dests]
+    for _u, buf, priv_id in zip(unique_updates, private, unique_priv_ids, strict=True):
       assert priv_id is not None
       is_zero_id = isinstance(priv_id, Const) and priv_id.value == 0 and not isinstance(priv_id.value, bool)
       sub.emit(Alloc(buf, size, zero=is_zero_id))
@@ -5479,8 +5578,8 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       j, c = Var("j", I), Var("c", I)
       init_s, steps, stores = [], [], []
       idx = 0
-      while idx < len(s.updates):
-        u = s.updates[idx]
+      while idx < len(unique_updates):
+        u = unique_updates[idx]
         buf = private[idx]
         if u.op == "fold":
           assert u.fold is not None
@@ -5495,7 +5594,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
             steps.append(Assign(acc, cast(ccl.expr(u.fold.combined), acc.type)))
             stores.append(Store(u.buf, j, acc))
           else:
-            grp_u = s.updates[idx : idx + 1 + n_carries]
+            grp_u = unique_updates[idx : idx + 1 + n_carries]
             grp_buf = private[idx : idx + 1 + n_carries]
             acc_vars = [Var(f"acc_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
             rhs_vars = [Var(f"sc_priv_{k}", pb.type.elt) for k, pb in enumerate(grp_buf)]
@@ -5534,7 +5633,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     lp.emit(If(can_priv, par, seq))
     return
 
-  row_bytes = max(sum(dst.type.elt.itemsize for dst in dests), 1)
+  row_bytes = max(sum(dst.type.elt.itemsize for dst in unique_dests), 1)
   max_elems_budget = max(PRIVATIZE_MAX_BYTES // row_bytes, 1)
   # Cap parallel private copies by both memory budget (PRIVATIZE_MAX_BYTES) and
   # amortization ratio (total >= nchunks * dsize) so large-dest scatters parallelize
@@ -5550,29 +5649,40 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   )
   par = []
   sub = lp.sub(par)
-  # When scattering multiple updates of the same dtype to the same target index,
+  # When scattering multiple distinct channels of the same dtype to the same target index,
   # pack per-thread private copies in interleaved AoS layout ``priv[(chunk * dsize + pos) * K + k]``
   # so all K channel updates at ``pos`` touch a single cache line instead of K independent misses.
-  n_upd = len(dests)
+  n_upd = len(unique_dests)
   use_aos = (
-    n_upd >= 2 and all(dst.type.elt == dests[0].type.elt for dst in dests) and n_upd * dests[0].type.elt.itemsize <= 128
+    not has_custom_targets
+    and len(unique_dests) == len(s.updates)
+    and n_upd >= 2
+    and all(dst.type.elt == unique_dests[0].type.elt for dst in unique_dests)
+    and n_upd * unique_dests[0].type.elt.itemsize <= 128
   )
   aos_buf: Var | None = None
   if use_aos:
     k_const = Const(n_upd, I)
     aos_size = sub.tmp(imul(imul(nchunks, dsize), k_const), "priv_n")
-    aos_buf = Var("priv_aos", dests[0].type)
+    aos_buf = Var("priv_aos", unique_dests[0].type)
     sub.emit(Alloc(aos_buf, aos_size, zero=False))
     lp.owner.owned.append(aos_buf)
     private = [aos_buf]
   else:
     size = sub.tmp(imul(nchunks, dsize), "priv_n")
-    private = [Var("priv", dst.type) for dst in dests]
+    private = [Var("priv", dst.type) for dst in unique_dests]
     for buf in private:
       # Parallel first-touch initialization happens inside each worker's scatter_chunk,
       # keeping pages NUMA-local, L2-warm, and avoiding a single-threaded memset bottleneck.
       sub.emit(Alloc(buf, size, zero=False))
       lp.owner.owned.append(buf)
+
+  cpu_sc_row_chunk = (
+    len(shape) == 2
+    and isinstance(shape[1], Const)
+    and not isinstance(shape[1].value, bool)
+    and 1 <= int(shape[1].value) <= 16
+  )
 
   def scatter_chunk(inner, chunk, start, stop):
     cl_c = Cloner()
@@ -5594,9 +5704,9 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
           )
         return a.value == b.value
 
-      same_const_id = all(_same_const(pid, priv_ids[0]) for pid in priv_ids)
+      same_const_id = all(_same_const(pid, unique_priv_ids[0]) for pid in unique_priv_ids)
       if same_const_id:
-        assert priv_ids[0] is not None
+        assert unique_priv_ids[0] is not None
         a_lo = inner.tmp(imul(base, k_c), "alo")
         a_hi = inner.tmp(iadd(a_lo, imul(dsize, k_c)), "ahi")
         j_init = Var("j_init", I)
@@ -5606,7 +5716,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
             a_lo,
             a_hi,
             ONE,
-            [Store(aos_buf, j_init, cast(priv_ids[0], aos_buf.type.elt))],
+            [Store(aos_buf, j_init, cast(unique_priv_ids[0], aos_buf.type.elt))],
             Scope("loop"),
             simd=True,
           )
@@ -5616,17 +5726,15 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
         j_init = Var("j_init", I)
         row_i = Var("row_i", I)
         init_stmts: list = [Assign(row_i, imul(j_init, k_c))]
-        for k_i, pid in enumerate(priv_ids):
+        for k_i, pid in enumerate(unique_priv_ids):
           assert pid is not None
           slot = row_i if k_i == 0 else iadd(row_i, Const(k_i, I))
           init_stmts.append(Store(aos_buf, slot, cast(pid, aos_buf.type.elt)))
         inner.emit(ForRange(j_init, base, end, ONE, init_stmts, Scope("loop"), simd=True))
-      inner.chunk(
-        shape, indices_c, start, stop, iteration(cl_c, dests, base, aos_buf=aos_buf), cl_c.scope(s.scope), simd=False
-      )
+      sc_body = iteration(cl_c, unique_dests, base, aos_buf=aos_buf)
     else:
       end = inner.tmp(iadd(base, dsize), "pend")
-      for buf, priv_id in zip(private, priv_ids, strict=True):
+      for buf, priv_id in zip(private, unique_priv_ids, strict=True):
         assert priv_id is not None
         j_init = Var("j_init", I)
         inner.emit(
@@ -5640,9 +5748,30 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
             simd=True,
           )
         )
-      inner.chunk(shape, indices_c, start, stop, iteration(cl_c, private, base), cl_c.scope(s.scope), simd=False)
+      sc_body = iteration(cl_c, private, base)
+    if cpu_sc_row_chunk:
+      inner.emit(
+        ForRange(
+          indices_c[0],
+          start,
+          stop,
+          ONE,
+          [ForRange(indices_c[1], ZERO, shape[1], ONE, sc_body, cl_c.scope(s.scope), simd=False)],
+          Scope("loop"),
+          simd=False,
+        )
+      )
+    else:
+      inner.chunk(shape, indices_c, start, stop, sc_body, cl_c.scope(s.scope), simd=False, cpu_fast=True)
 
-  sub.parallel(total, scatter_chunk, kind="reduce", nchunks=nchunks, loc=s.loc, heavy=depth(s.body) > 0)
+  sub.parallel(
+    shape[0] if cpu_sc_row_chunk else total,
+    scatter_chunk,
+    kind="reduce",
+    nchunks=nchunks,
+    loc=s.loc,
+    heavy=depth(s.body) > 0,
+  )
 
   def combine_chunk(inner, chunk, start, stop):
     j, c = Var("j", I), Var("c", I)
@@ -5663,8 +5792,8 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
       j_body.append(Assign(row_v, imul(iadd(c_base, j), k_c)))
       row_off = row_v
     idx = 0
-    while idx < len(s.updates):
-      u = s.updates[idx]
+    while idx < len(unique_updates):
+      u = unique_updates[idx]
       elt = u.buf.type.elt
       if u.op == "fold":
         assert u.fold is not None
@@ -5678,7 +5807,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
           j_body.extend(ccl.block(u.fold.combine))
           j_body.append(Store(u.buf, j, cast(ccl.expr(u.fold.combined), elt)))
         else:
-          grp_u = s.updates[idx : idx + 1 + n_carries]
+          grp_u = unique_updates[idx : idx + 1 + n_carries]
           acc_vars = [Var(f"acc_{k}", uk.buf.type.elt) for k, uk in enumerate(grp_u)]
           rhs_vars = [Var(f"sc_priv_{k}", uk.buf.type.elt) for k, uk in enumerate(grp_u)]
           for uk, av in zip(grp_u, acc_vars, strict=True):
@@ -5709,7 +5838,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
     ]
     inner.emit(ForRange(c, ZERO, nchunks, ONE, c_body, Scope("loop"), simd=False))
 
-  combine_work = imul(nchunks, Const(max(len(s.updates), 1), I))
+  combine_work = imul(nchunks, Const(max(len(unique_updates), 1), I))
   sub.parallel(dsize, combine_chunk, kind="map", loc=s.loc, work=combine_work)
   par.extend(ir.Release(buf) for buf in private)
   # Buffer setup and cleanup grow with the owning scope. In small functions

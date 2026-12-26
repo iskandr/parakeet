@@ -500,11 +500,23 @@ class _ScratchCloner(Cloner):
       trailing_release = body.pop()
 
     stores = []
-    pos_v = ir.Var("sc_idx", ops.I)
-    stores.append(ir.Assign(pos_v, self.expr(s.target)))
+    shared_pos_v: ir.Var | None = None
+    if any(u.target is None for u in s.updates):
+      shared_pos_v = ir.Var("sc_idx", ops.I)
+      stores.append(ir.Assign(shared_pos_v, self.expr(s.target)))
+
+    def _u_pos(upd: ir.ScatterUpdate) -> ir.Var:
+      if upd.target is None:
+        assert shared_pos_v is not None
+        return shared_pos_v
+      pv = ir.Var("sc_idx", ops.I)
+      stores.append(ir.Assign(pv, self.expr(upd.target)))
+      return pv
+
     idx = 0
     while idx < len(s.updates):
       u = s.updates[idx]
+      pos_u = _u_pos(u)
       if u.op == "fold":
         if u.fold is None:
           raise _CannotLift
@@ -516,7 +528,7 @@ class _ScratchCloner(Cloner):
           addr_v = ir.Var("sc_addr", ops.I)
           cur_v = ir.Var("sc_cur", elt)
           rhs_v = ir.Var("sc_rhs", elt)
-          stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
+          stores.append(ir.Assign(addr_v, self.address(u.buf, pos_u)))
           stores.append(ir.Assign(cur_v, ir.Load(dst, addr_v)))
           stores.append(ir.Assign(rhs_v, ops.cast(self.expr(u.value), elt)))
           ccl = Cloner({f.a.uid: cur_v, f.b.uid: rhs_v}, home=inner_scope)
@@ -535,7 +547,7 @@ class _ScratchCloner(Cloner):
             av = ir.Var(f"sc_addr_{k}", ops.I)
             cv = ir.Var(f"sc_cur_{k}", kelt)
             rv = ir.Var(f"sc_rhs_{k}", kelt)
-            stores.append(ir.Assign(av, self.address(uk.buf, pos_v)))
+            stores.append(ir.Assign(av, self.address(uk.buf, pos_u)))
             stores.append(ir.Assign(cv, ir.Load(kdst, av)))
             stores.append(ir.Assign(rv, ops.cast(self.expr(uk.value), kelt)))
             addr_vars.append(av)
@@ -563,7 +575,7 @@ class _ScratchCloner(Cloner):
       dst = self.buffers[elt]
       addr_v = ir.Var("sc_addr", ops.I)
       val = ops.cast(self.expr(u.value), elt)
-      stores.append(ir.Assign(addr_v, self.address(u.buf, pos_v)))
+      stores.append(ir.Assign(addr_v, self.address(u.buf, pos_u)))
       if u.op == "assign":
         stores.append(ir.Store(dst, addr_v, val))
       elif u.op in ops.ALL_OPS:

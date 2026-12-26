@@ -342,6 +342,8 @@ class DevicePlanner:
         bsc_exprs.append(bsc.where)
       for u in bsc.updates:
         bsc_exprs.append(u.value)
+        if u.target is not None:
+          bsc_exprs.append(u.target)
         used[u.buf.uid] = u.buf
         if u.fold is not None:
           bsc_exprs.extend((u.fold.value, u.fold.combined))

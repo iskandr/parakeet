@@ -166,6 +166,7 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
         s.dest_size,
         s.target,
         *(u.value for u in s.updates),
+        *(u.target for u in s.updates if u.target is not None),
         *(() if s.where is None else (s.where,)),
       ):
         _note_exprs(e, read_bufs)
@@ -514,6 +515,8 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
       for u in s.updates:
         disqualified.add(u.buf.uid)
         _scan_expr_for_non_load_bufs(u.value, disqualified)
+        if u.target is not None:
+          _scan_expr_for_non_load_bufs(u.target, disqualified)
         if u.fold is not None:
           for e in (
             u.fold.combined,
@@ -725,6 +728,9 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
       for u in s.updates:
         u.value, c = _rewrite_zero_loads_expr(u.value, repl)
         c5 |= c
+        if u.target is not None:
+          u.target, ct = _rewrite_zero_loads_expr(u.target, repl)
+          c5 |= ct
         if u.fold is not None:
           c5 |= _rewrite_fold_zero_loads(u.fold, repl)
       stmt_changed = c1 or c2 or c3 or c4 or c5

@@ -6095,12 +6095,24 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     em.emit(f"st.shared.u32 [{sh_fail_r}], {z32};", uses=(sh_fail_r, z32), side_effect=True)
     em.emit_label(l_finit_skip)
 
-  # Compute 8-byte aligned SMEM base pointer and identity register per update
+  # Deduplicate SMEM histograms per unique destination buffer
+  unique_slots: list[tuple[ir.ScatterUpdate, ir.Expr]] = []
+  slot_of_upd: list[int] = []
+  buf_to_slot: dict[int, int] = {}
+  for u, ident in zip(bs.updates, bs.identities, strict=True):
+    si = buf_to_slot.get(u.buf.uid)
+    if si is None:
+      si = len(unique_slots)
+      buf_to_slot[u.buf.uid] = si
+      unique_slots.append((u, ident))
+    slot_of_upd.append(si)
+
+  # Compute 8-byte aligned SMEM base pointer and identity register per unique destination buffer
   sh_base_regs: list[str] = []
   id_regs: list[str] = []
   sh_off_r = em.new_b64()
   em.emit(f"mov.s64 {sh_off_r}, 0;", defs=(sh_off_r,))
-  for u, ident in zip(bs.updates, bs.identities, strict=True):
+  for u, ident in unique_slots:
     elt = u.buf.type.elt
     base_k = em.new_b64()
     em.emit(f"add.u64 {base_k}, {sh_pool_r}, {sh_off_r};", defs=(base_k,), uses=(sh_pool_r, sh_off_r))
@@ -6127,7 +6139,7 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   p_si_done = em.new_pred()
   em.emit(f"setp.ge.s64 {p_si_done}, {si_r}, {dsize_r};", defs=(p_si_done,), uses=(si_r, dsize_r))
   em.emit(f"@{p_si_done} bra {l_init_done};", uses=(p_si_done,), side_effect=True)
-  for u, base_k, id_v in zip(bs.updates, sh_base_regs, id_regs, strict=True):
+  for (u, _ident), base_k, id_v in zip(unique_slots, sh_base_regs, id_regs, strict=True):
     elt = u.buf.type.elt
     sz_shift = elt.itemsize.bit_length() - 1
     boff_r, addr_r = em.new_b64(), em.new_b64()
@@ -6178,7 +6190,13 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
     if bs.where is not None:
       cond_r = em.expr(bs.where)
       em.emit(f"@!{cond_r} bra {l_step};", uses=(cond_r,), side_effect=True)
-    pos_r = em._to_i64(em.expr(bs.target), bs.target.type)
+    shared_pos_r = em._to_i64(em.expr(bs.target), bs.target.type) if any(u.target is None for u in bs.updates) else ""
+    upd_pos_regs: list[str] = []
+    for u in bs.updates:
+      if u.target is None:
+        upd_pos_regs.append(shared_pos_r)
+      else:
+        upd_pos_regs.append(em._to_i64(em.expr(u.target), u.target.type))
     val_regs: list[str] = []
     for u in bs.updates:
       elt = u.buf.type.elt
@@ -6188,20 +6206,21 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
       val_regs.append(vr)
     l_glob = em.new_label("L_bs_glob")
     em.emit(f"@!{p_smem} bra {l_glob};", uses=(p_smem,), side_effect=True)
-    for u, base_k, vr in zip(bs.updates, sh_base_regs, val_regs, strict=True):
+    for k, (u, upos_r, vr) in enumerate(zip(bs.updates, upd_pos_regs, val_regs, strict=True)):
       elt = u.buf.type.elt
       sz_shift = elt.itemsize.bit_length() - 1
       boff_r, saddr_r = em.new_b64(), em.new_b64()
-      em.emit(f"shl.b64 {boff_r}, {pos_r}, {sz_shift};", defs=(boff_r,), uses=(pos_r,))
+      base_k = sh_base_regs[slot_of_upd[k]]
+      em.emit(f"shl.b64 {boff_r}, {upos_r}, {sz_shift};", defs=(boff_r,), uses=(upos_r,))
       em.emit(f"add.u64 {saddr_r}, {base_k}, {boff_r};", defs=(saddr_r,), uses=(base_k, boff_r))
       em.emit_atomic_at(saddr_r, vr, elt, u.op, u.fold, space="shared")
     em.emit(f"bra {l_step};", side_effect=True)
     em.emit_label(l_glob)
-    for u, vr in zip(bs.updates, val_regs, strict=True):
+    for u, upos_r, vr in zip(bs.updates, upd_pos_regs, val_regs, strict=True):
       elt = u.buf.type.elt
       sz_shift = elt.itemsize.bit_length() - 1
       boff_r, gaddr_r = em.new_b64(), em.new_b64()
-      em.emit(f"shl.b64 {boff_r}, {pos_r}, {sz_shift};", defs=(boff_r,), uses=(pos_r,))
+      em.emit(f"shl.b64 {boff_r}, {upos_r}, {sz_shift};", defs=(boff_r,), uses=(upos_r,))
       gbase = em.buf_regs[u.buf.uid]
       em.emit(f"add.u64 {gaddr_r}, {gbase}, {boff_r};", defs=(gaddr_r,), uses=(gbase, boff_r))
       em.emit_atomic_at(gaddr_r, vr, elt, u.op, u.fold, space="global")
@@ -6239,7 +6258,7 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
   em.emit(f"setp.ge.s64 {p_fl_done}, {bi_r}, {dsize_r};", defs=(p_fl_done,), uses=(bi_r, dsize_r))
   em.emit(f"@{p_fl_done} bra {l_ret};", uses=(p_fl_done,), side_effect=True)
   em._cse.clear()
-  for u, base_k, id_v in zip(bs.updates, sh_base_regs, id_regs, strict=True):
+  for (u, _ident), base_k, id_v in zip(unique_slots, sh_base_regs, id_regs, strict=True):
     elt = u.buf.type.elt
     sz_shift = elt.itemsize.bit_length() - 1
     boff_r, saddr_r = em.new_b64(), em.new_b64()

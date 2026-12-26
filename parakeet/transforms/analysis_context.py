@@ -131,6 +131,7 @@ def _stmt_buffer_readers(s: ir.Stmt) -> dict[int, int]:
       s.dest_size,
       s.target,
       *(u.value for u in s.updates),
+      *(u.target for u in s.updates if u.target is not None),
       *(() if s.where is None else (s.where,)),
     ):
       _count_expr_vars(e, counts)

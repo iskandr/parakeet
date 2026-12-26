@@ -1028,7 +1028,7 @@ class IndexTile(Stmt):
 
 @dataclass(eq=False, slots=True)
 class ScatterUpdate:
-  """One destination channel ``(buf, value, op, fold)`` updated by an :class:`IndexScatter`.
+  """One destination channel ``(buf, value, op, fold[, target])`` updated by an :class:`IndexScatter`.
 
   ``op`` may be a primitive hardware-accelerated op (``"add"``, ``"mul"``,
   ``"min"``, ``"max"``, bitwise ops), ``"fold"`` with an arbitrary user-defined
@@ -1039,6 +1039,10 @@ class ScatterUpdate:
   :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir` and
   govern whether thread-privatized parallel merge or lock-free GPU atomics are
   permitted.
+  When ``target`` is ``None`` (the default), the update writes to the enclosing
+  :class:`IndexScatter`'s shared ``target`` index; when set, it overrides the
+  flat destination index for this update (e.g. fused multi-target scatters such
+  as edge ``source`` and ``target`` gradient accumulations into one buffer).
   """
 
   buf: Var
@@ -1047,6 +1051,7 @@ class ScatterUpdate:
   fold: Fold | None = None
   associative: bool = True
   commutative: bool = True
+  target: Expr | None = None
 
 
 @dataclass(eq=False, slots=True)
@@ -1300,7 +1305,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
       *s.shape,
       s.dest_size,
       s.target,
-      *(e for u in s.updates for e in (u.buf, u.value)),
+      *(e for u in s.updates for e in ((u.buf, u.value) if u.target is None else (u.buf, u.value, u.target))),
       *(() if s.where is None else (s.where,)),
     ]
     for u in s.updates:
@@ -1675,7 +1680,8 @@ def fmt_block(block: list[Stmt], indent: int = 1) -> list[str]:
       out += fmt_block(s.body, indent + 1)
       guard = "" if s.where is None else f" if {fmt_expr(s.where)}"
       for u in s.updates:
-        out.append(f"{pad}    {u.buf.name}[{fmt_expr(s.target)}] {u.op}= {fmt_expr(u.value)}{guard}")
+        tgt_expr = s.target if u.target is None else u.target
+        out.append(f"{pad}    {u.buf.name}[{fmt_expr(tgt_expr)}] {u.op}= {fmt_expr(u.value)}{guard}")
     elif isinstance(s, Check):
       out.append(f"{pad}check {fmt_expr(s.cond)}  # else {s.err.exc}: {s.err.fmt}")
     elif isinstance(s, CallSub):
