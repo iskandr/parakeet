@@ -349,6 +349,10 @@ def _emit_fold_combine(
   if info.primitive_op is not None and not f.combine and not f.carries:
     lp.emit(Assign(acc, cast(ops.prim(info.primitive_op, (acc, val), f.a.type), f.a.type)))
     return
+  from .lowering import emit_online_lse_1exp_step
+
+  if emit_online_lse_1exp_step(lp, f, acc, val, c_accs, c_vals):
+    return
   subst: dict[int, Expr] = {f.a.uid: acc, f.b.uid: lp.tmp(val, "x")}
   for cy, ca, cv in zip(f.carries, c_accs, c_vals, strict=True):
     subst[cy.a.uid] = ca
@@ -2570,7 +2574,21 @@ def extract_warp_row_pipeline_plan(
     before = body[prev_end:pos] if idx_pos == 0 else []
     after = body[pos + 1 : nxt_pos]
     prev_end = nxt_pos
-    if not all(isinstance(t, (Assign, ir.Comment)) for t in (*before, *red.body)):
+    if not all(isinstance(t, (Assign, ir.Comment)) for t in before):
+      return None
+
+    def _is_pure_inner_reduce(st: ir.Stmt) -> bool:
+      if not isinstance(st, IndexReduce):
+        return False
+      if st.scope.owned or st.pre or st.where is not None or not st.folds:
+        return False
+      if any(f.empty is not None for f in st.folds):
+        return False
+      if not all(isinstance(b, (Assign, ir.Comment)) for b in st.body):
+        return False
+      return not any(isinstance(sub, (ir.Store, ir.Check, ir.Alloc, ir.IndexScatter)) for sub in ir.walk_stmts(st.body))
+
+    if not all(isinstance(t, (Assign, ir.Comment)) or _is_pure_inner_reduce(t) for t in red.body):
       return None
     if any(isinstance(t, (IndexMap, IndexReduce, ir.Check, ir.ForRange, ir.While)) for t in ir.walk_stmts(after)):
       return None

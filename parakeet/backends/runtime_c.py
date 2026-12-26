@@ -349,6 +349,29 @@ PARAKEET_INLINE float parakeet_simd_expf(float x) {
   res = (x >= 88.72283935546875f) ? (float)INFINITY : res;
   return (x == x) ? res : x;
 }
+/* Non-positive float32 exp for shifted log-sum-exp (x <= 0, block sum >= 1.0):
+   single-scale 2^k reconstruction (1 ULP max error on [-87, 0], exact 0 below -87). */
+PARAKEET_INLINE float parakeet_simd_expf_nonpos(float x) {
+  float xc = x < -87.0f ? -87.0f : x;
+  float z = xc * 1.44269504088896341f;
+  int32_t k = (int32_t)(z - 0.5f);
+  float kf = (float)k;
+  float r = PARAKEET_FMAF(kf, -1.4286068203094172e-6f, PARAKEET_FMAF(kf, -0.693145751953125f, xc));
+  float p = 0.0001984127f;
+  p = PARAKEET_FMAF(p, r, 0.0013888889f);
+  p = PARAKEET_FMAF(p, r, 0.0083333338f);
+  p = PARAKEET_FMAF(p, r, 0.0416666679f);
+  p = PARAKEET_FMAF(p, r, 0.1666666716f);
+  p = PARAKEET_FMAF(p, r, 0.5f);
+  p = PARAKEET_FMAF(p, r, 1.0f);
+  p = PARAKEET_FMAF(p, r, 1.0f);
+  uint32_t u = (uint32_t)(k + 127) << 23;
+  float s;
+  memcpy(&s, &u, 4);
+  float res = p * s;
+  res = (x <= -87.0f) ? 0.0f : res;
+  return (x == x) ? res : x;
+}
 PARAKEET_INLINE float parakeet_simd_tanhf(float x) {
   float ax = fabsf(x);
   float ac = ax > 9.010913848876953f ? 9.010913848876953f : ax;
@@ -389,6 +412,17 @@ PARAKEET_INLINE float parakeet_simd_logf(float x) {
   return (x == x) ? res : x;
 }
 PARAKEET_INLINE float parakeet_block_max_f32(const float* x, int64_t n) {
+#if defined(__GNUC__) && !defined(__clang__)
+  float res = (float)-INFINITY;
+  uint32_t any_nan = 0;
+  #pragma omp simd reduction(max:res) reduction(|:any_nan)
+  for (int64_t i = 0; i < n; ++i) {
+    float v = x[i];
+    res = (v > res) ? v : res;
+    any_nan |= (uint32_t)(v != v);
+  }
+  return any_nan ? (float)NAN : res;
+#else
   float m[8] = {
     (float)-INFINITY, (float)-INFINITY, (float)-INFINITY, (float)-INFINITY,
     (float)-INFINITY, (float)-INFINITY, (float)-INFINITY, (float)-INFINITY
@@ -414,6 +448,7 @@ PARAKEET_INLINE float parakeet_block_max_f32(const float* x, int64_t n) {
     any_nan |= (uint32_t)(v != v);
   }
   return any_nan ? (float)NAN : res;
+#endif
 }
 #endif
 """
@@ -428,6 +463,17 @@ PARAKEET_INLINE uint64_t parakeet_f2u64(double x) {
 }
 #if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
 PARAKEET_INLINE double parakeet_block_max_f64(const double* x, int64_t n) {
+#if defined(__GNUC__) && !defined(__clang__)
+  double res = (double)-INFINITY;
+  uint64_t any_nan = 0;
+  #pragma omp simd reduction(max:res) reduction(|:any_nan)
+  for (int64_t i = 0; i < n; ++i) {
+    double v = x[i];
+    res = (v > res) ? v : res;
+    any_nan |= (uint64_t)(v != v);
+  }
+  return any_nan ? (double)NAN : res;
+#else
   double m[4] = {(double)-INFINITY, (double)-INFINITY, (double)-INFINITY, (double)-INFINITY};
   uint64_t nanv[4] = {0, 0, 0, 0};
   int64_t i = 0;
@@ -450,6 +496,7 @@ PARAKEET_INLINE double parakeet_block_max_f64(const double* x, int64_t n) {
     any_nan |= (uint64_t)(v != v);
   }
   return any_nan ? (double)NAN : res;
+#endif
 }
 #endif
 """

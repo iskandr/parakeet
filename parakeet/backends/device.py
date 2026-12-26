@@ -195,6 +195,8 @@ class DevicePlanner:
     self.plans: dict[int, KernelPlan | None] = {}
     self.fallbacks: list[tuple[SourceLocation | None, str]] = []
     self.fresh_bufs: frozenset[int] = frozenset()
+    self.parloop_distinct: dict[int, frozenset[tuple[int, int]]] = {}
+    self.tracked_aliased_bufs: frozenset[int] = frozenset()
 
   def generate(self, loop: ir.ParLoop, free: list[ir.Var]) -> KernelPlan:  # pragma: no cover
     raise NotImplementedError

@@ -965,6 +965,87 @@ def lower_map(
 # ---------------------------------------------------------------------------
 
 
+def emit_online_lse_1exp_step(
+  lp: Loops,
+  f: ir.Fold,
+  acc: Var,
+  x: Expr,
+  p_accs: list[Var],
+  p_xs: list[Expr],
+) -> bool:
+  """Emit an exact branchless 1-exp combine step when ``f`` is symbolically proven to be
+  ``online_lse``. Returns True if emitted, False otherwise."""
+  if not (
+    len(f.carries) == 1
+    and len(p_accs) == 1
+    and len(p_xs) == 1
+    and f.a.type.name in ("float32", "float64")
+    and f.carries[0].a.type.name == f.a.type.name
+    and f.op in ("online_lse", "structured", None)
+  ):
+    return False
+  from ..ssa.autodiff import _fold_mentions_inf, _is_online_lse_fold
+
+  if not _is_online_lse_fold(f):
+    return False
+  t = f.a.type.strong
+  cy = f.carries[0]
+  guarded = _fold_mentions_inf(f, cy)
+  bx = lp.tmp(cast(x, t), "lse_bx")
+  raw_px = p_xs[0]
+  if isinstance(raw_px, ir.Cast) and isinstance(raw_px.arg, Const):
+    raw_px = raw_px.arg
+  unit_bs = isinstance(raw_px, Const) and not isinstance(raw_px.value, bool) and float(raw_px.value) == 1.0
+  bs = Const(1.0, t) if unit_bs else lp.tmp(cast(p_xs[0], t), "lse_bs")
+  mnew = lp.tmp(ops.prim("max", (acc, bx), t), "mnew")
+  gt = lp.tmp(ops.prim("gt", (bx, acc), Bool), "lse_gt")
+  mlo = lp.tmp(ops.select(gt, acc, bx), "lse_mlo")
+  raw_diff = ops.prim("add", (ops.prim("sub", (mlo, mnew), t), ops.prim("sub", (mnew, mnew), t)), t)
+  if guarded:
+    neginf = Const(float("-inf"), t)
+    mext = lp.tmp(ops.prim("eq", (mnew, neginf), Bool), "mext")
+    e = lp.tmp(ops.prim("exp", (ops.select(mext, neginf, raw_diff),), t), "lse_e")
+    zero_t = Const(0.0, t)
+    comb = (
+      ops.select(
+        gt,
+        ops.prim("add", (ops.prim("mul", (p_accs[0], e), t), Const(1.0, t)), t),
+        ops.prim("add", (p_accs[0], e), t),
+      )
+      if unit_bs
+      else ops.select(
+        gt,
+        ops.prim("add", (ops.prim("mul", (p_accs[0], e), t), bs), t),
+        ops.prim("add", (p_accs[0], ops.prim("mul", (bs, e), t)), t),
+      )
+    )
+    z_guard = (
+      ops.prim("mul", (p_accs[0], zero_t), t)
+      if unit_bs
+      else ops.prim("add", (ops.prim("mul", (p_accs[0], zero_t), t), ops.prim("mul", (bs, zero_t), t)), t)
+    )
+    snew = lp.tmp(ops.select(mext, z_guard, comb), "lse_sn")
+  else:
+    e = lp.tmp(ops.prim("exp", (raw_diff,), t), "lse_e")
+    snew = lp.tmp(
+      ops.select(
+        gt,
+        ops.prim("add", (ops.prim("mul", (p_accs[0], e), t), Const(1.0, t)), t),
+        ops.prim("add", (p_accs[0], e), t),
+      )
+      if unit_bs
+      else ops.select(
+        gt,
+        ops.prim("add", (ops.prim("mul", (p_accs[0], e), t), bs), t),
+        ops.prim("add", (p_accs[0], ops.prim("mul", (bs, e), t)), t),
+      ),
+      "lse_sn",
+    )
+  lp.emit(Assign(acc, mnew))
+  lp.emit(Assign(p_accs[0], snew))
+  return True
+
+
 def step(
   lp: Loops,
   f: ir.Fold,
@@ -975,6 +1056,8 @@ def step(
   p_xs: list[Expr] = (),  # type: ignore[assignment]
 ) -> None:
   """Fold ``x`` (and any carried states ``p_xs``) into ``acc`` (and ``p_accs``)."""
+  if emit_online_lse_1exp_step(lp, f, acc, x, p_accs, p_xs):
+    return
   subst: dict[int, Expr] = {f.a.uid: acc, f.b.uid: x if not f.combine else lp.tmp(x, "x")}
   for c, pa, px in zip(f.carries, p_accs, p_xs):
     subst[c.a.uid] = pa
@@ -1153,7 +1236,11 @@ def _emit_cpu_chunked_online_lse(
   s_blk = Var("lse_s", ct)
   k2 = Var("lse_k2", I)
   x_ld = cast(Load(x_buf, k2), t)
-  exp_term = cast(ops.prim("exp", (ops.prim("sub", (x_ld, m_blk), t),), t), ct)
+  shifted = ops.prim("sub", (x_ld, m_blk), t)
+  if w_buf is None and t.name == "float32":
+    exp_term: Expr = cast(RtCall("simd_expf_nonpos", (shifted,), t, pure=True), ct)
+  else:
+    exp_term = cast(ops.prim("exp", (shifted,), t), ct)
   add_term = ops.prim("mul", (cast(Load(w_buf, k2), ct), exp_term), ct) if w_buf is not None else exp_term
   p2_loop = ForRange(
     k2,
@@ -7413,6 +7500,14 @@ def lower_block(
         and any(isinstance(t, ir.IndexReduce) and len(t.shape) > 1 for t in s.body)
       ):
         inner_work, inner_work_uniform = _work_info(defs, s.body, s.index)
+      if s.warp_reduce is not None:
+        for stg in s.warp_reduce.stages:
+          if any(isinstance(b, ir.IndexReduce) for b in stg.reduce.body):
+            ser_body = [replace(b, parallel=False) if isinstance(b, ir.IndexReduce) else b for b in stg.reduce.body]
+            stg.reduce = replace(
+              stg.reduce,
+              body=lower_block(ser_body, defs, stg.reduce.scope, target, tiling=False, blas_ctx=None),
+            )
       s.body[:] = lower_block(
         s.body, defs, s.scope, target, tiling=tiling, blas_ctx=par_ctx if _is_parallel(s) else blas_ctx
       )
