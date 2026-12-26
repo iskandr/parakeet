@@ -3962,15 +3962,6 @@ def normalize_block(
         changed = True
         continue
     if isinstance(s, IndexReduce):
-      if (
-        s.where is None
-        and s.shape
-        and any(f.empty is not None for f in s.folds)
-        and all(_is_dom_pos(d) for d in s.shape)
-      ):
-        for f in s.folds:
-          f.empty = None
-        changed = True
       squeezed_r = squeeze_unit_reduce(s)
       if squeezed_r is not None:
         s = squeezed_r
@@ -4458,8 +4449,85 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
       break
 
 
+def elim_dominating_pos_checks(fn: ir.Function) -> bool:
+  """Eliminate post-lowering ``Check(x > 0)`` / ``Check(x >= 1)`` statements (such as
+  unseeded reduction non-empty checks emitted during lowering) that are strictly
+  dominated by an earlier ``Check(x > 0)`` or ``If(x > 0)`` guard."""
+  if not any(isinstance(st, Check) for st in ir.walk_stmts(fn.body)):
+    return False
+  facts = IndexFacts.from_function(fn)
+  def_counts: dict[int, int] = {}
+  for p in fn.params:
+    if isinstance(p, Var):
+      def_counts[p.uid] = 1
+    else:
+      def_counts[p.buf.uid] = 1
+      def_counts[p.offset.uid] = 1
+      for d in p.shape:
+        def_counts[d.uid] = 1
+      if p.strides:
+        for st_v in p.strides:
+          def_counts[st_v.uid] = 1
+  mut_uids: set[int] = set()
+  for st in ir.walk_stmts(fn.body):
+    for v in ir.stmt_defs(st):
+      def_counts[v.uid] = def_counts.get(v.uid, 0) + 1
+    if isinstance(st, ir.ForRange):
+      mut_uids.add(st.var.uid)
+  mut_uids.update(u for u, c in def_counts.items() if c > 1)
+  changed = False
+
+  def _walk(block: list[ir.Stmt], local: IndexFacts, pos_exprs: list[Expr]) -> list[ir.Stmt]:
+    nonlocal changed
+    loc = local.fork()
+    cur_pos = list(pos_exprs)
+
+    def _can_track(e: Expr) -> bool:
+      return is_pure_expr(e) and not _expr_uses_uids_norm(e, mut_uids)
+
+    def _is_dom_pos(e: Expr, depth: int = 4) -> bool:
+      c = _affine_const_val(e, loc)
+      if c is not None:
+        return c > 0
+      if any(loc.same_expr(e, pe) for pe in cur_pos):
+        return True
+      if depth > 0:
+        r = _strip_lossless_int_cast(loc.resolve(e))
+        if isinstance(r, ir.Prim) and r.op == "mul" and len(r.args) == 2:
+          return _is_dom_pos(r.args[0], depth - 1) and _is_dom_pos(r.args[1], depth - 1)
+      return False
+
+    out: list[ir.Stmt] = []
+    for st in block:
+      loc.record_stmt(st)
+      if isinstance(st, Check):
+        px = _extract_pos_expr(st.cond)
+        if px is not None and _can_track(px):
+          if _is_dom_pos(px):
+            changed = True
+            continue
+          cur_pos.append(px)
+        out.append(st)
+        continue
+      if isinstance(st, If):
+        px = _extract_pos_expr(st.cond)
+        then_pos = [*cur_pos, px] if (px is not None and _can_track(px) and not _is_dom_pos(px)) else cur_pos
+        st.then[:] = _walk(st.then, loc, then_pos)
+        st.orelse[:] = _walk(st.orelse, loc, cur_pos)
+        out.append(st)
+        continue
+      for sb in ir.sub_blocks(st):
+        sb[:] = _walk(sb, loc, cur_pos)
+      out.append(st)
+    return out
+
+  fn.body[:] = _walk(fn.body, facts, [])
+  return changed
+
+
 __all__ = [
   "elide_identity_copies",
+  "elim_dominating_pos_checks",
   "hoist_checks_from_op",
   "hoist_invariant_checks",
   "normalize",
