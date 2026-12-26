@@ -2059,6 +2059,12 @@ class _Bufferizer:
           else_lu = None
         then_b = self._lower_block(s.then, scope, top_level=False, block_last_use=then_lu, block_exit_live=then_exit)
         else_b = self._lower_block(s.orelse, scope, top_level=False, block_last_use=else_lu, block_exit_live=else_exit)
+        # Lower scalar Phis first so dynamic-shape tensor Phis can reference shape Phis from the same If.
+        for phi in s.phis:
+          if not isinstance(phi.result.ty, TensorType):
+            pv = self._scalar_var(phi.result)
+            then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
+            else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
         for phi in s.phis:
           if isinstance(phi.result.ty, TensorType):
             assert isinstance(phi.then_val, ssa.Val) and isinstance(phi.else_val, ssa.Val)
@@ -2066,16 +2072,21 @@ class _Bufferizer:
             eb = self.tensor_bindings[phi.else_val.uid]
             shape = tuple(self._lower_expr(d) for d in phi.result.ty.shape)
             strides = _row_major_strides(shape)
-            same_contig = (
+            tb_rm = _row_major_strides(tb.shape)
+            eb_rm = _row_major_strides(eb.shape)
+            tb_contig = (
               _is_const(tb.offset, 0)
-              and _is_const(eb.offset, 0)
               and tb.buf_var.type.elt == phi.result.dtype
-              and eb.buf_var.type.elt == phi.result.dtype
-              and len(tb.strides) == len(strides)
-              and len(eb.strides) == len(strides)
-              and all(_expr_eq(ts, st) and _expr_eq(es, st) for ts, es, st in zip(tb.strides, eb.strides, strides))
+              and len(tb.strides) == len(tb_rm)
+              and all(_expr_eq(ts, st) for ts, st in zip(tb.strides, tb_rm))
             )
-            if same_contig and tb.buf_var.uid == eb.buf_var.uid and _expr_eq(tb.offset, eb.offset):
+            eb_contig = (
+              _is_const(eb.offset, 0)
+              and eb.buf_var.type.elt == phi.result.dtype
+              and len(eb.strides) == len(eb_rm)
+              and all(_expr_eq(es, st) for es, st in zip(eb.strides, eb_rm))
+            )
+            if tb_contig and eb_contig and tb.buf_var.uid == eb.buf_var.uid and _expr_eq(tb.offset, eb.offset):
               self.tensor_bindings[phi.result.uid] = _BufferBinding(
                 tb.buf_var,
                 tb.offset,
@@ -2085,20 +2096,23 @@ class _Bufferizer:
               )
             else:
               phi_buf = self._alloc_buf_var(phi.result)
-              if same_contig:
+              if tb_contig:
                 then_b.append(ir.Assign(phi_buf, tb.buf_var))
-                else_b.append(ir.Assign(phi_buf, eb.buf_var))
-                self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
               else:
-                out.append(ir.Alloc(phi_buf, _flat_size(shape), zero=False))
-                self._own_buf(scope, phi_buf)
-                self._emit_copy_tensor(tb, phi_buf, ops.ZERO, strides, scope, then_b)
-                self._emit_copy_tensor(eb, phi_buf, ops.ZERO, strides, scope, else_b)
-                self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=True)
-          else:
-            pv = self._scalar_var(phi.result)
-            then_b.append(ir.Assign(pv, self._lower_expr(phi.then_val)))
-            else_b.append(ir.Assign(pv, self._lower_expr(phi.else_val)))
+                t_tmp = ir.Var(f"{phi_buf.name}_t", phi_buf.type)
+                then_b.append(ir.Alloc(t_tmp, _flat_size(tb.shape), zero=False))
+                self._own_buf(scope, t_tmp)
+                self._emit_copy_tensor(tb, t_tmp, ops.ZERO, tb_rm, scope, then_b)
+                then_b.append(ir.Assign(phi_buf, t_tmp))
+              if eb_contig:
+                else_b.append(ir.Assign(phi_buf, eb.buf_var))
+              else:
+                e_tmp = ir.Var(f"{phi_buf.name}_e", phi_buf.type)
+                else_b.append(ir.Alloc(e_tmp, _flat_size(eb.shape), zero=False))
+                self._own_buf(scope, e_tmp)
+                self._emit_copy_tensor(eb, e_tmp, ops.ZERO, eb_rm, scope, else_b)
+                else_b.append(ir.Assign(phi_buf, e_tmp))
+              self.tensor_bindings[phi.result.uid] = _BufferBinding(phi_buf, ops.ZERO, shape, strides, writable=False)
         out.append(ir.If(self._lower_expr(s.cond), then_b, else_b))
 
       elif isinstance(s, ssa.ForRange):
