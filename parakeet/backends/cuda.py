@@ -1395,9 +1395,42 @@ def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None,
   return None
 
 
-def _apply_cuda_restrict(plan: KernelPlan, fresh_bufs: frozenset[int]) -> KernelPlan:
-  """Add ``__restrict__`` to buffer pointer params when all written buffers are provably fresh allocations."""
-  if not plan.written or not plan.written.issubset(fresh_bufs):
+def _all_written_disjoint(
+  bufs: list[ir.Var],
+  written: set[int] | frozenset[int],
+  fresh_bufs: frozenset[int],
+  distinct: frozenset[tuple[int, int]] = frozenset(),
+  tracked_aliased: frozenset[int] = frozenset(),
+) -> bool:
+  """Return True if every written buffer in ``bufs`` is provably disjoint from every other buffer in ``bufs``."""
+  if not written:
+    return False
+  if written.issubset(fresh_bufs):
+    return True
+  buf_uids = [v.uid for v in bufs]
+  for w in written:
+    if w in fresh_bufs:
+      continue
+    mw = w if w in tracked_aliased else -1
+    for u in buf_uids:
+      if u == w or u in fresh_bufs:
+        continue
+      mu = u if u in tracked_aliased else -1
+      if mu == mw:
+        return False
+      if ((mu, mw) if mu < mw else (mw, mu)) not in distinct:
+        return False
+  return True
+
+
+def _apply_cuda_restrict(
+  plan: KernelPlan,
+  fresh_bufs: frozenset[int],
+  distinct: frozenset[tuple[int, int]] = frozenset(),
+  tracked_aliased: frozenset[int] = frozenset(),
+) -> KernelPlan:
+  """Add ``__restrict__`` to buffer pointer params when all written buffers are provably disjoint."""
+  if not _all_written_disjoint(plan.bufs, plan.written, fresh_bufs, distinct, tracked_aliased):
     return plan
   em = CudaEmitter()
   repls = [
@@ -1452,10 +1485,13 @@ class CudaPlanner(DevicePlanner):
     approx_math = bool(self.profile and self.profile.tensor_cores)
     em = CudaEmitter(approx_math=approx_math)
 
+    distinct = self.parloop_distinct.get(id(loop), frozenset())
+    tracked_aliased = self.tracked_aliased_bufs
+
     def _finish(plan: KernelPlan) -> KernelPlan:
       if approx_math:
         plan.extra["approx_math"] = True
-      return _apply_cuda_restrict(plan, self.fresh_bufs)
+      return _apply_cuda_restrict(plan, self.fresh_bufs, distinct, tracked_aliased)
 
     if loop.monoidal_tile is not None:
       mon_plan = generate_monoidal_gpu_kernel(loop, free, "cuda", em, PRELUDE, profile=self.profile)
@@ -1512,7 +1548,7 @@ class CudaPlanner(DevicePlanner):
     bufs = [v for v in free if isinstance(v.type, BufType)]
     written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
     written_set = {v.uid for v in bufs if v.uid in written}
-    disjoint_ro = bool(written_set) and written_set.issubset(self.fresh_bufs)
+    disjoint_ro = _all_written_disjoint(bufs, written_set, self.fresh_bufs, distinct, tracked_aliased)
     from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
 
     rs_plan = generate_row_scatter_cuda_kernel(

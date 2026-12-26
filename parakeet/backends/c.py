@@ -317,9 +317,11 @@ class HostEmitter(CFamilyEmitter):
     self.fn = fn
     self.device = device
     self.fresh_bufs = _compute_fresh_bufs(fn)
+    self._parloop_distinct, self._tracked_aliased_bufs = _analyze_parloop_distinct_bufs(fn, self.fresh_bufs)
     if device is not None:
       device.fresh_bufs = self.fresh_bufs
-    self._parloop_distinct, self._tracked_aliased_bufs = _analyze_parloop_distinct_bufs(fn, self.fresh_bufs)
+      device.parloop_distinct = self._parloop_distinct
+      device.tracked_aliased_bufs = self._tracked_aliased_bufs
     self.functions: list[str] = []
     self.sub_functions: list[str] = []
     self.uses_gemm = False
