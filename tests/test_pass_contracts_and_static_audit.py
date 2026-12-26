@@ -265,6 +265,7 @@ def _zero_cost_probe(x):
 def test_zero_overhead_when_verify_contracts_disabled(monkeypatch):
   """When verify_contracts is False (the default), abstract_interpret_ir/ssa are never invoked."""
   monkeypatch.delenv("PARAKEET_VERIFY_CONTRACTS", raising=False)
+  monkeypatch.setattr(par.config, "verify_contracts", False)
   called = [0]
 
   def _boom(*_args, **_kwargs):
@@ -417,3 +418,48 @@ def test_unravel_zero_emits_no_division_and_signed_interval_mul_quadrants():
   assert neg2.mul(nonneg) == SignedInterval(None, 0)
   assert nonneg.mul(neg2) == SignedInterval(None, 0)
   assert neg2.mul(nonpos) == SignedInterval(0, None)
+
+
+# ---------------------------------------------------------------------------
+# 7. Issue #708: side-effecting par.imap must materialize eagerly under fusion=True
+# ---------------------------------------------------------------------------
+
+
+@par.jit
+def _imap_discarded_side_effect(x):
+  out = np.zeros_like(x)
+
+  def _cell(i):
+    out[i] = x[i] * np.float32(2.0) + np.float32(1.0)
+    return out[i]
+
+  par.imap(_cell, x.shape[0])  # return value discarded (#708)
+  return out
+
+
+@par.jit
+def _imap_side_effect_double_consumed(x):
+  out = np.zeros_like(x)
+
+  def _cell(i):
+    out[i] = out[i] + x[i]
+    return x[i]
+
+  y = par.imap(_cell, x.shape[0])
+  # Consuming y twice must NOT execute the in-place write to out twice!
+  return out, y + y
+
+
+def test_imap_external_side_effects_preserved_under_fusion():
+  """Regression test for #708: side-effecting par.imap must not silently drop writes when
+  its return value is unused under fusion=True, nor duplicate writes when consumed twice."""
+  x = np.array([1.5, -2.0, 3.25, 4.0, -0.5, 6.0], dtype=np.float32)
+  want_discard = x * np.float32(2.0) + np.float32(1.0)
+
+  for fusion in (False, True):
+    with par.options(backend="multicore", num_threads=2, fusion=fusion, verify_contracts=True):
+      got_d = np.asarray(_imap_discarded_side_effect(x))
+      np.testing.assert_allclose(got_d, want_discard, rtol=1e-6, atol=1e-6)
+      got_out, got_yy = _imap_side_effect_double_consumed(x)
+      np.testing.assert_allclose(np.asarray(got_out), x, rtol=1e-6, atol=1e-6)
+      np.testing.assert_allclose(np.asarray(got_yy), x * np.float32(2.0), rtol=1e-6, atol=1e-6)

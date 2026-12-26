@@ -641,9 +641,17 @@ class _IRAbstractInterpreter:
             elif x0_ex is not None and 0 <= x0_ex < k_val and self._eval_iv(x1, env, nz).is_nonneg:
               self._narrow_positive_product(x1, env, nz, depth + 1)
       elif e.op == "sub":
-        if self._eval_iv(b, env, nz).exact == 0:
+        b_iv = self._eval_iv(b, env, nz)
+        if b_iv.exact == 0:
           self._narrow_positive_product(a, env, nz, depth + 1)
         else:
+          # ``a - b > 0`` implies ``a >= b.lo + 1`` whenever ``b`` has a finite lower bound
+          # (e.g. ``max(x - 1, 0) > 0 ==> x - 1 > 0 ==> x >= 2``).
+          if isinstance(a, ir.Var) and b_iv.lo is not None:
+            cur = env.get(a.uid, SIGNED_TOP)
+            env[a.uid] = cur.meet(SignedInterval(b_iv.lo + 1, None))
+            if b_iv.lo + 1 >= 1:
+              nz.add(a.uid)
           # ``sub(min(stop, off_k), off_prev) > 0`` where ``off_k = off_prev + total_k``
           # implies ``min(stop, off_k) > off_prev``, hence ``off_k > off_prev``, hence ``total_k > 0``.
           a_resolved = self.defs.get(a.uid, a) if isinstance(a, ir.Var) else a
@@ -941,10 +949,10 @@ class _IRAbstractInterpreter:
         )
         self._walk_block(s.body, w_env, w_nz, loop_written=loop_written | plain_writes, in_if=in_if)
       elif isinstance(s, ir.ParLoop):
-        self._scan_expr(s.total, env, nz)
-        self._scan_expr(s.nchunks, env, nz)
+        self._scan_expr(s.total, env, nz, loop_guarded_written=lgw)
+        self._scan_expr(s.nchunks, env, nz, loop_guarded_written=lgw)
         if s.work is not None:
-          self._scan_expr(s.work, env, nz)
+          self._scan_expr(s.work, env, nz, loop_guarded_written=lgw)
         if s.monoidal_tile is not None:
           for ob in s.monoidal_tile.out_bufs.values():
             self._mark_write(ob.uid)
@@ -954,39 +962,39 @@ class _IRAbstractInterpreter:
         b_env[s.chunk.uid] = SignedInterval(0, None)
         b_env[s.start.uid] = SignedInterval(0, None)
         b_env[s.stop.uid] = SignedInterval(0, None)
-        self._walk_block(s.body, b_env, b_nz, loop_written=loop_written, in_if=False)
+        self._walk_block(s.body, b_env, b_nz, loop_written=loop_written, in_if=in_if)
       elif isinstance(s, ir.IndexMap):
         if s.ordered and s.parallel:
           self.ordered_violations.append("IndexMap(ordered=True, parallel=True)")
         b_env, b_nz = dict(env), set(nz)
         for d, iv in zip(s.shape, s.index):
-          self._scan_expr(d, env, nz)
+          self._scan_expr(d, env, nz, loop_guarded_written=lgw)
           self._narrow_positive_product(d, b_env, b_nz)
           d_iv = self._eval_iv(d, b_env, b_nz)
           b_env[iv.uid] = SignedInterval(0, None if d_iv.hi is None else d_iv.hi - 1)
-        self._walk_block(s.body, b_env, b_nz)
+        self._walk_block(s.body, b_env, b_nz, loop_written=loop_written, in_if=in_if)
       elif isinstance(s, ir.IndexReduce):
         b_env, b_nz = dict(env), set(nz)
         for d, iv in zip(s.shape, s.index):
-          self._scan_expr(d, env, nz)
+          self._scan_expr(d, env, nz, loop_guarded_written=lgw)
           self._narrow_positive_product(d, b_env, b_nz)
           d_iv = self._eval_iv(d, b_env, b_nz)
           b_env[iv.uid] = SignedInterval(0, None if d_iv.hi is None else d_iv.hi - 1)
-        self._walk_block(s.pre, b_env, b_nz)
+        self._walk_block(s.pre, b_env, b_nz, loop_written=loop_written, in_if=in_if)
         if s.where is not None:
-          self._scan_expr(s.where, b_env, b_nz)
+          self._scan_expr(s.where, b_env, b_nz, loop_guarded_written=lgw)
           self._narrow_cond(s.where, True, b_env, b_nz)
-        self._walk_block(s.body, b_env, b_nz)
+        self._walk_block(s.body, b_env, b_nz, loop_written=loop_written, in_if=in_if)
         for f in s.folds:
           if f.init is not None:
-            self._scan_expr(f.init, env, nz)
-          self._scan_expr(f.value, b_env, b_nz)
+            self._scan_expr(f.init, env, nz, loop_guarded_written=lgw)
+          self._scan_expr(f.value, b_env, b_nz, loop_guarded_written=lgw)
           if f.empty is not None:
             self.check_exc_types.add(f.empty.exc)
           for cy in f.carries:
             if cy.init is not None:
-              self._scan_expr(cy.init, env, nz)
-            self._scan_expr(cy.value, b_env, b_nz)
+              self._scan_expr(cy.init, env, nz, loop_guarded_written=lgw)
+            self._scan_expr(cy.value, b_env, b_nz, loop_guarded_written=lgw)
       elif isinstance(s, ir.IndexScatter):
         if s.parallel and any(u.op == "assign" or not (u.associative and u.commutative) for u in s.updates):
           self.ordered_violations.append("IndexScatter(parallel=True) with assign/non-assoc-comm update")
@@ -1397,12 +1405,14 @@ def audit_ir_attribute_accesses(root_dir: Path | None = None) -> list[str]:
     all_attrs[name] = ir_attrs.get(name, frozenset()) | ssa_attrs.get(name, frozenset())
 
   errors: list[str] = []
-  for sub in ("transforms", "ssa", "frontend", "backends"):
+  for sub in ("transforms", "ssa", "frontend", "backends", "lib"):
     sub_dir = pkg_root / sub
     if not sub_dir.is_dir():
       continue
     for py_file in sorted(sub_dir.glob("*.py")):
       src = py_file.read_text(encoding="utf-8")
+      if "isinstance" not in src and ":" not in src:
+        continue
       tree = ast.parse(src, filename=str(py_file))
 
       def _check_block(stmts: list[ast.stmt], env: dict[str, set[str]], rel: str) -> None:
@@ -1483,6 +1493,8 @@ def audit_dim_info_hygiene(root_dir: Path | None = None) -> list[str]:
       continue
     for py_file in sorted(sub_dir.glob("*.py")):
       src = py_file.read_text(encoding="utf-8")
+      if "dim_info" not in src:
+        continue
       tree = ast.parse(src, filename=str(py_file))
       rel = str(py_file.relative_to(pkg_root))
       # Track variables assigned from ``x, _ = *.dim_info(...)`` or ``x = *.dim_info(...)[0]``
@@ -1563,6 +1575,298 @@ def audit_device_hooks() -> list[str]:
   return errors
 
 
+def audit_ir_visitor_completeness() -> list[str]:
+  """Fast (<50 ms) reflection-driven synthetic probe suite verifying that every ``ir.Stmt``
+  visitor (``stmt_exprs``, ``sub_blocks``, ``stmt_defs``, ``Cloner``, ``buffer_liveness``,
+  ``_buf_read_in_stmt``, ``dead_code``, ``Loops.unravel``, and ``IndexFacts`` signed-vs-shape
+  lattice) covers every expression, block, and buffer field without silent omissions."""
+  import dataclasses
+
+  from ..ndtypes import Bool as _Bool
+  from ..ndtypes import Float32 as _F32
+  from ..ndtypes import Int64 as _I64
+  from ..shape_lattice import DimInfo
+  from ..syntax import ops
+  from ..syntax.clone import Cloner
+  from .analysis import IndexFacts
+  from .lowering import Loops
+  from .simplify import _buf_read_in_stmt, buffer_liveness, dead_code
+
+  errors: list[str] = []
+
+  def _mk_probe(name: str) -> tuple[ir.Var, ir.Load]:
+    buf = ir.Var(name, BufType(_F32))
+    return buf, ir.Load(buf, ops.ZERO)
+
+  def _expr_has_uid(exprs, uid: int) -> bool:
+    return any(isinstance(x, ir.Var) and x.uid == uid for e in exprs for x in ir.walk_expr(e))
+
+  def _stmt_all_exprs(stmt: ir.Stmt) -> list[ir.Expr]:
+    out: list[ir.Expr] = []
+    for sub in ir.walk_stmts([stmt]):
+      out.extend(ir.stmt_exprs(sub))
+    return out
+
+  def _check_probe(label: str, stmt: ir.Stmt, probe_buf: ir.Var, *, check_liveness: bool = True) -> None:
+    all_e = _stmt_all_exprs(stmt)
+    if not _expr_has_uid(all_e, probe_buf.uid):
+      errors.append(f"ir.walk_stmts/stmt_exprs missed probe buffer in {label}")
+    # Verify Cloner substitutes every reference to probe_buf
+    repl_buf = ir.Var(f"{probe_buf.name}_cloned", probe_buf.type)
+    cloned = Cloner({probe_buf.uid: repl_buf}).stmt(stmt)
+    cloned_e = _stmt_all_exprs(cloned)
+    if _expr_has_uid(cloned_e, probe_buf.uid):
+      errors.append(f"Cloner left stale Var reference in {label}")
+    if not _expr_has_uid(cloned_e, repl_buf.uid):
+      errors.append(f"Cloner dropped substituted Var in {label}")
+    if check_liveness:
+      sc = ir.Scope("fn")
+      fn = ir.Function("probe", [], [stmt, ir.ReleaseScope(sc)], [ops.ZERO], sc)
+      _, read_bufs, _ = buffer_liveness(fn)
+      if probe_buf.uid not in read_bufs:
+        errors.append(f"simplify.buffer_liveness missed read buffer in {label}")
+      if not _buf_read_in_stmt(stmt, probe_buf.uid):
+        errors.append(f"simplify._buf_read_in_stmt missed read buffer in {label}")
+
+  # 1. Verify every ir.Stmt concrete dataclass is explicitly known to the probe registry.
+  known_stmts = {
+    "Alloc",
+    "Assign",
+    "Break",
+    "CallSub",
+    "Check",
+    "Comment",
+    "Continue",
+    "ForRange",
+    "If",
+    "Incref",
+    "IndexExpand",
+    "IndexFilter",
+    "IndexMap",
+    "IndexReduce",
+    "IndexScan",
+    "IndexScatter",
+    "IndexTile",
+    "IndexWavefront",
+    "ParLoop",
+    "Release",
+    "ReleaseScope",
+    "Store",
+    "While",
+  }
+  actual_stmts = {
+    name
+    for name, obj in vars(ir).items()
+    if isinstance(obj, type) and issubclass(obj, ir.Stmt) and obj is not ir.Stmt and dataclasses.is_dataclass(obj)
+  }
+  unknown = sorted(actual_stmts - known_stmts)
+  if unknown:
+    errors.append(f"New ir.Stmt subclass(es) {unknown} missing from audit_ir_visitor_completeness() probes")
+
+  # 2. Store with atomic_fold (combine block, combined expr, carry combined)
+  dst_s = ir.Var("dst_s", BufType(_F32))
+  p_comb_b, ld_comb_b = _mk_probe("p_af_combine")
+  p_comb_e, ld_comb_e = _mk_probe("p_af_combined")
+  t_af = ir.Var("t_af", _F32)
+  af = ir.Fold(
+    ir.Var("af_r", _F32),
+    ops.const(1.0, _F32),
+    ir.Var("af_a", _F32),
+    ir.Var("af_b", _F32),
+    [ir.Assign(t_af, ld_comb_b)],
+    ops.prim("add", (t_af, ld_comb_e), _F32),
+    ops.const(0.0, _F32),
+  )
+  st_af = ir.Store(dst_s, ops.ZERO, ops.const(1.0, _F32), atomic="fold", atomic_fold=af)
+  _check_probe("Store.atomic_fold.combine", st_af, p_comb_b)
+  _check_probe("Store.atomic_fold.combined", st_af, p_comb_e)
+  if af.a not in ir.stmt_defs(st_af) or af.b not in ir.stmt_defs(st_af):
+    errors.append("ir.stmt_defs(Store) missed atomic_fold.a / atomic_fold.b")
+
+  # 3. ParLoop.work expression
+  p_work, ld_work = _mk_probe("p_pl_work")
+  pl = ir.ParLoop(
+    ops.ONE,
+    ops.ONE,
+    ir.Var("ch", _I64),
+    ir.Var("s0", _I64),
+    ir.Var("s1", _I64),
+    [],
+    ir.Scope("par"),
+    work=ops.cast(ld_work, _I64),
+  )
+  _check_probe("ParLoop.work", pl, p_work)
+
+  # 4. IndexScatter with coupled fold + fold_carry + fold.combine + fold.combined + carry.combined + where
+  sc_fn = ir.Scope("fn")
+  sc_s = ir.Scope("sc", sc_fn)
+  b0 = ir.Var("sc_b0", BufType(_F32))
+  b1 = ir.Var("sc_b1", BufType(_F32))
+  p_sc_cb, ld_sc_cb = _mk_probe("p_sc_combine")
+  p_sc_ce, ld_sc_ce = _mk_probe("p_sc_combined")
+  p_sc_cy, ld_sc_cy = _mk_probe("p_sc_carry_comb")
+  p_sc_w, ld_sc_w = _mk_probe("p_sc_where")
+  t_sc = ir.Var("t_sc", _F32)
+  cy_f = ir.Carry(
+    ir.Var("cy_r", _F32),
+    ops.const(1.0, _F32),
+    ir.Var("cy_a", _F32),
+    ir.Var("cy_b", _F32),
+    ops.prim("add", (ir.Var("cy_a2", _F32), ld_sc_cy), _F32),
+    ops.const(10.0, _F32),
+  )
+  f_sc = ir.Fold(
+    ir.Var("f_r", _F32),
+    ops.const(1.0, _F32),
+    ir.Var("f_a", _F32),
+    ir.Var("f_b", _F32),
+    [ir.Assign(t_sc, ld_sc_cb)],
+    ops.prim("add", (t_sc, ld_sc_ce), _F32),
+    ops.const(0.0, _F32),
+    carries=[cy_f],
+  )
+  sct = ir.IndexScatter(
+    (ops.ONE,),
+    (ir.Var("si", _I64),),
+    [ir.ReleaseScope(sc_s)],
+    ops.ONE,
+    ops.ZERO,
+    [
+      ir.ScatterUpdate(b0, ops.const(1.0, _F32), "fold", fold=f_sc, associative=False, commutative=False),
+      ir.ScatterUpdate(b1, ops.const(2.0, _F32), "fold_carry", associative=False, commutative=False),
+    ],
+    sc_s,
+    where=ops.cmp("gt", ld_sc_w, ops.const(0.0, _F32)),
+  )
+  _check_probe("IndexScatter.fold.combine", sct, p_sc_cb)
+  _check_probe("IndexScatter.fold.combined", sct, p_sc_ce)
+  _check_probe("IndexScatter.fold.carries.combined", sct, p_sc_cy)
+  _check_probe("IndexScatter.where", sct, p_sc_w)
+
+  # Coupled carry buffer b1 must NOT have its initializer dropped by dead_code when b0 is live!
+  sc_fn.owned.extend([b0, b1])
+  init_m_sc = ir.Scope("map", sc_fn)
+  init_i = ir.Var("ii", _I64)
+  init_map = ir.IndexMap(
+    (ops.ONE,), (init_i,), [ir.Store(b1, init_i, ops.const(10.0, _F32)), ir.ReleaseScope(init_m_sc)], init_m_sc
+  )
+  fn_coupled = ir.Function(
+    "probe_coupled_scatter",
+    [],
+    [ir.Alloc(b0, ops.ONE, zero=True), ir.Alloc(b1, ops.ONE, zero=False), init_map, sct, ir.ReleaseScope(sc_fn)],
+    [ir.ArrayResult(b0, ops.ZERO, (ops.ONE,), (ops.ONE,), _F32)],
+    sc_fn,
+  )
+  dead_code(fn_coupled, None)
+  if not any(isinstance(st, ir.IndexMap) for st in fn_coupled.body):
+    errors.append("simplify.dead_code dropped initializer of live coupled IndexScatter carry buffer")
+
+  # 5. IndexReduce (pre, where, fold.combine, fold.combined, carry.combined)
+  p_r_pre, ld_r_pre = _mk_probe("p_red_pre")
+  p_r_wh, ld_r_wh = _mk_probe("p_red_where")
+  p_r_cb, ld_r_cb = _mk_probe("p_red_comb")
+  sc_r = ir.Scope("red")
+  t_rp = ir.Var("t_rp", _F32)
+  f_r = ir.Fold(
+    ir.Var("rr", _F32),
+    t_rp,
+    ir.Var("ra", _F32),
+    ir.Var("rb", _F32),
+    [],
+    ops.prim("add", (ir.Var("ra2", _F32), ld_r_cb), _F32),
+    ops.const(0.0, _F32),
+  )
+  red = ir.IndexReduce(
+    (ops.ONE,),
+    (ir.Var("ri", _I64),),
+    [ir.ReleaseScope(sc_r)],
+    [f_r],
+    sc_r,
+    sc_r,
+    pre=[ir.Assign(t_rp, ld_r_pre)],
+    where=ops.cmp("gt", ld_r_wh, ops.const(0.0, _F32)),
+  )
+  _check_probe("IndexReduce.pre", red, p_r_pre)
+  _check_probe("IndexReduce.where", red, p_r_wh)
+  _check_probe("IndexReduce.fold.combined", red, p_r_cb)
+
+  # 6. IndexScan (body, fold.combine, emit)
+  p_sn_e, ld_sn_e = _mk_probe("p_scan_emit")
+  sc_sn = ir.Scope("scan")
+  dst_sn = ir.Var("dst_sn", BufType(_F32))
+  sn = ir.IndexScan(
+    ops.ONE,
+    ir.Var("sni", _I64),
+    [],
+    ir.Fold(
+      ir.Var("snr", _F32),
+      ops.const(1.0, _F32),
+      ir.Var("sna", _F32),
+      ir.Var("snb", _F32),
+      [],
+      ops.const(1.0, _F32),
+      ops.const(0.0, _F32),
+    ),
+    [ir.Store(dst_sn, ops.ZERO, ld_sn_e)],
+    sc_sn,
+  )
+  _check_probe("IndexScan.emit", sn, p_sn_e)
+
+  # 7. IndexWavefront (boundaries, initial, next_vals, band)
+  p_wf_b, ld_wf_b = _mk_probe("p_wf_bound")
+  p_wf_n, ld_wf_n = _mk_probe("p_wf_next")
+  sc_wf = ir.Scope("wf")
+  wf = ir.IndexWavefront(
+    (ops.ONE,),
+    (ir.Var("wfc", _I64),),
+    ((-1,),),
+    ((ir.Var("wfp", _F32),),),
+    ((ld_wf_b,),),
+    (ops.const(0.0, _F32),),
+    [],
+    (ld_wf_n,),
+    (ir.Var("wfr", _F32),),
+    sc_wf,
+    (1,),
+  )
+  _check_probe("IndexWavefront.boundaries", wf, p_wf_b)
+  _check_probe("IndexWavefront.next_vals", wf, p_wf_n)
+
+  # 8. IndexTile (TileStage.value + body)
+  p_tl_v, ld_tl_v = _mk_probe("p_tile_stage")
+  sc_tl = ir.Scope("tile")
+  st_tl = ir.TileStage(
+    ir.Var("tsb", BufType(_F32)), (ops.ONE,), (ir.Var("tsi", _I64),), [], ld_tl_v, ir.Scope("stage", sc_tl)
+  )
+  tl = ir.IndexTile((ops.ONE,), (ops.ONE,), (ir.Var("to", _I64),), (ir.Var("te", _I64),), [st_tl], [], sc_tl)
+  _check_probe("IndexTile.stages.value", tl, p_tl_v)
+
+  # 9. Loops.unravel(ZERO, shape) must emit zero divisions
+  m_v, n_v, k_v = ir.Var("m_u", _I64), ir.Var("n_u", _I64), ir.Var("k_u", _I64)
+  u_blk: list[ir.Stmt] = []
+  u_coords = Loops(u_blk, {}, ir.Scope("fn")).unravel(ops.ZERO, (m_v, n_v, k_v))
+  if u_blk or len(u_coords) != 3 or any(not (isinstance(c, ir.Const) and c.value == 0) for c in u_coords):
+    errors.append(f"Loops.unravel(ZERO, shape) emitted unexpected stmts/coords: blk={u_blk} coords={u_coords}")
+
+  # 10. Signed-vs-shape IndexFacts lattice soundness
+  facts = IndexFacts()
+  x_s = ir.Var("x_signed_probe", _I64)
+  n_s = ir.Var("n_shape_probe", _I64)
+  facts.dim_facts[n_s.uid] = (DimInfo(0, None, 1), frozenset())
+  if facts.is_proven_nonneg(x_s) or facts.is_proven_positive(ops.iadd(x_s, ops.ONE)):
+    errors.append("IndexFacts falsely proved arbitrary signed int nonneg/positive")
+  if facts.dim_info(ops.isub(ops.const(2, _I64), ops.const(5, _I64)))[0].exact == 0:
+    errors.append("IndexFacts.dim_info(2 - 5) folded to exact 0")
+  facts.record_stmt(ir.Check(ops.cmp("ne", x_s, ops.ZERO), ir.ErrorInfo("ValueError", "nz"), ()))
+  if facts.is_proven_nonneg(x_s) or facts.is_proven_positive(x_s):
+    errors.append("IndexFacts.Check(signed_x != 0) falsely upgraded signed int to >= 1")
+  if not facts.is_proven_nonneg(n_s):
+    errors.append("IndexFacts failed to prove known shape dim nonneg")
+  _ = _Bool
+
+  return errors
+
+
 def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
   """Run all zero-runtime-cost static compiler invariant audits and return any violations."""
   return [
@@ -1570,6 +1874,7 @@ def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
     *audit_device_hooks(),
     *audit_dim_info_hygiene(root_dir),
     *audit_ir_attribute_accesses(root_dir),
+    *audit_ir_visitor_completeness(),
   ]
 
 
@@ -1589,6 +1894,7 @@ __all__ = [
   "audit_device_hooks",
   "audit_dim_info_hygiene",
   "audit_ir_attribute_accesses",
+  "audit_ir_visitor_completeness",
   "audit_pass_contract_coverage",
   "check_ir_contract",
   "check_ssa_contract",

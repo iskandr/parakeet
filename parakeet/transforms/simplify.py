@@ -160,6 +160,14 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
       stored_bufs.add(s.buf.uid)
       _note_exprs(s.index, read_bufs)
       _note_exprs(s.value, read_bufs)
+      if s.atomic_fold is not None:
+        _note_exprs(s.atomic_fold.combined, read_bufs)
+        if s.atomic_fold.init is not None:
+          _note_exprs(s.atomic_fold.init, read_bufs)
+        for c in s.atomic_fold.carries:
+          _note_exprs(c.combined, read_bufs)
+          if c.init is not None:
+            _note_exprs(c.init, read_bufs)
     elif isinstance(s, IndexScatter):
       scatters.append(s)
       stored_bufs.update(u.buf.uid for u in s.updates)
@@ -828,7 +836,16 @@ def _buf_read_in_stmt(st: ir.Stmt, buf_uid: int) -> bool:
     if isinstance(sub, ir.Store):
       if sub.buf.uid == buf_uid and (sub.atomic is not None or sub.atomic_fold is not None):
         return True
-      for e in (sub.index, sub.value):
+      store_exprs: list[Expr] = [sub.index, sub.value]
+      if sub.atomic_fold is not None:
+        store_exprs.append(sub.atomic_fold.combined)
+        if sub.atomic_fold.init is not None:
+          store_exprs.append(sub.atomic_fold.init)
+        for c in sub.atomic_fold.carries:
+          store_exprs.append(c.combined)
+          if c.init is not None:
+            store_exprs.append(c.init)
+      for e in store_exprs:
         for x in ir.walk_expr(e):
           if isinstance(x, Var) and x.uid == buf_uid:
             return True
