@@ -3161,8 +3161,8 @@ class CudaDevice(DeviceBase):
       if all(ptrs):
         self._native.lib.parakeet_cu_set_argsort_fns(*ptrs)
         return True
-    except Exception:  # noqa: BLE001
-      pass
+    except Exception as exc:  # noqa: BLE001
+      self._last_argsort_error = exc
     self._native.lib.parakeet_cu_set_argsort_fns(0, 0, 0, 0, 0, 0)
     return False
 
@@ -3310,10 +3310,10 @@ class CudaDevice(DeviceBase):
           descs_pair[0][sk].cpu_fallback_fn = int(ptrs[sk])
       return rc
     if kernel == -8:
-      if ctx_addr == 0:
+      if not ctx_addr:
         self._ensure_radix_argsort_fns()
         return 0
-      if not self.simulated and self._native is not None:
+      if not self.simulated:
         try:
           return self._run_py_radix_argsort(ctx_addr, total, nchunks)
         except BaseException as exc:  # noqa: BLE001

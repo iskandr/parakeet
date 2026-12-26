@@ -2686,8 +2686,12 @@ def _proven_nonneg_inner(
   range_bounds: dict[int, tuple[Expr, Expr]],
   facts: IndexFacts,
   nonneg_uids: set[int] | None = None,
+  bound_dims: dict[int, Expr] | None = None,
+  _depth: int = 0,
 ) -> bool:
   """Return True if ``expr >= 0`` is provably satisfied under enclosing loop bounds."""
+  if _depth > 8:
+    return False
   e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
   if _unsigned_widening_bits(e) is not None:
     return True
@@ -2696,6 +2700,26 @@ def _proven_nonneg_inner(
     return True
   if nonneg_uids and _is_nonneg_uncond(e, local_defs, facts, nonneg_uids):
     return True
+  if bound_dims:
+    seen_d: set[int] = set()
+    for d in bound_dims.values():
+      dk = id(d)
+      if dk in seen_d:
+        continue
+      seen_d.add(dk)
+      # Inside a loop over [0, d), d >= 1 holds, so d - 1 >= 0.
+      lb_d = _affine_lower_bound_uncond(isub(e, isub(d, ONE)), facts, nonneg_uids)
+      if lb_d is not None and lb_d >= 0:
+        return True
+  if isinstance(e, ir.Prim) and len(e.args) == 2:
+    if e.op == "max":
+      return _proven_nonneg_inner(
+        e.args[0], local_defs, range_bounds, facts, nonneg_uids, bound_dims, _depth + 1
+      ) or _proven_nonneg_inner(e.args[1], local_defs, range_bounds, facts, nonneg_uids, bound_dims, _depth + 1)
+    if e.op == "min":
+      return _proven_nonneg_inner(
+        e.args[0], local_defs, range_bounds, facts, nonneg_uids, bound_dims, _depth + 1
+      ) and _proven_nonneg_inner(e.args[1], local_defs, range_bounds, facts, nonneg_uids, bound_dims, _depth + 1)
   aff = facts.affine(e)
   v_hit: tuple[int, int] | None = None
   for term, coeff in aff.terms:
@@ -2724,6 +2748,75 @@ def _proven_nonneg_inner(
         min_val = iadd(isub(off, hi_eff), ONE)
         lb_s = _affine_lower_bound_uncond(min_val, facts, nonneg_uids)
         if lb_s is not None and lb_s >= 0:
+          return True
+  return False
+
+
+def _proven_lt_bound_inner(
+  expr: Expr,
+  n_expr: Expr,
+  local_defs: dict[int, Expr],
+  bound_dims: dict[int, Expr],
+  range_bounds: dict[int, tuple[Expr, Expr]],
+  facts: IndexFacts,
+  nonneg_uids: set[int] | None = None,
+  _depth: int = 0,
+) -> bool:
+  """Return True if ``expr < n_expr`` is provably satisfied under enclosing loop bounds."""
+  if _depth > 8:
+    return False
+  e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
+  gap = _affine_lower_bound_uncond(isub(n_expr, iadd(e, ONE)), facts, nonneg_uids)
+  if gap is not None and gap >= 0:
+    return True
+  if (
+    isinstance(e, Const)
+    and not isinstance(e.value, bool)
+    and isinstance(e.value, int)
+    and e.value <= 0
+    and _is_positive_sym(n_expr, bound_dims, facts)
+  ):
+    return True
+  if isinstance(e, ir.Prim) and len(e.args) == 2:
+    if e.op == "min":
+      return _proven_lt_bound_inner(
+        e.args[0], n_expr, local_defs, bound_dims, range_bounds, facts, nonneg_uids, _depth + 1
+      ) or _proven_lt_bound_inner(
+        e.args[1], n_expr, local_defs, bound_dims, range_bounds, facts, nonneg_uids, _depth + 1
+      )
+    if e.op == "max":
+      return _proven_lt_bound_inner(
+        e.args[0], n_expr, local_defs, bound_dims, range_bounds, facts, nonneg_uids, _depth + 1
+      ) and _proven_lt_bound_inner(
+        e.args[1], n_expr, local_defs, bound_dims, range_bounds, facts, nonneg_uids, _depth + 1
+      )
+  aff = facts.affine(e)
+  v_hit: tuple[int, int] | None = None
+  for term, coeff in aff.terms:
+    if len(term) == 1 and term[0][0] == "v" and term[0][1] in range_bounds:
+      if v_hit is not None or coeff not in (1, -1):
+        v_hit = None
+        break
+      v_hit = (term[0][1], coeff)
+    elif any(k == "v" and uid in range_bounds for k, uid in term):
+      v_hit = None
+      break
+  if v_hit is not None:
+    v_uid, coeff = v_hit
+    lo, hi = range_bounds[v_uid]
+    v_var = facts.vars_by_uid.get(v_uid)
+    if v_var is not None:
+      hi_eff = _unwrap_loop_hi_max0(hi, local_defs, facts) if _is_expr_nonneg_sym(lo, facts) else hi
+      if coeff == 1:
+        hi_shifted = iadd(hi_eff, isub(e, v_var))
+        ub_gap = _affine_lower_bound_uncond(isub(n_expr, hi_shifted), facts, nonneg_uids)
+        if ub_gap is not None and ub_gap >= 0:
+          return True
+      else:
+        off = iadd(e, v_var)
+        max_val = isub(off, lo)
+        ub_gap = _affine_lower_bound_uncond(isub(n_expr, iadd(max_val, ONE)), facts, nonneg_uids)
+        if ub_gap is not None and ub_gap >= 0:
           return True
   return False
 
@@ -2762,6 +2855,15 @@ def _proven_in_range_inner(
       e = _strip_lossless_int_cast(raw)
   # 1. Clamped expression: clamp(x, 0, N - 1) with N > 0
   if _is_positive_sym(n_expr, bound_dims, facts) and _match_clamp_0_n(e, n_expr, facts):
+    return True
+  # 1.5. General min/max interval bounds (e.g. max(i - 1, 0), min(i + 1, N - 1), min(N - j, N - 1))
+  if (
+    isinstance(e, ir.Prim)
+    and e.op in ("min", "max")
+    and len(e.args) == 2
+    and _proven_nonneg_inner(e, local_defs, range_bounds, facts, nonneg_uids, bound_dims)
+    and _proven_lt_bound_inner(e, n_expr, local_defs, bound_dims, range_bounds, facts, nonneg_uids)
+  ):
     return True
   # 2. Unsigned widening cast: uint8/uint16/uint32 -> int64 satisfies 0 <= e < (1 << bits)
   ubits = _unsigned_widening_bits(e)
@@ -2914,7 +3016,7 @@ def _elim_inner_bounds_block(
             if mut_counts.get(st.var.uid, 0) == 1:
               pin[st.var.uid] = n_expr
             changed = True
-          elif _proven_nonneg_inner(raw, ldefs, range_bounds, facts, nonneg_uids):
+          elif _proven_nonneg_inner(raw, ldefs, range_bounds, facts, nonneg_uids, bound_dims):
             st = Assign(st.var, raw)
             changed = True
       if mut_counts.get(st.var.uid, 0) == 1 and is_pure_expr(st.value):
@@ -2963,7 +3065,7 @@ def _elim_inner_bounds_block(
           elif isinstance(conj, ir.Prim) and conj.op == "lt" and len(conj.args) == 2:
             lt_pair_s = (conj.args[0], conj.args[1])
         if ge_var_s is not None and lt_pair_s is not None and facts.same_expr(ge_var_s, lt_pair_s[0]):
-          if _proven_nonneg_inner(lt_pair_s[0], ldefs, range_bounds, facts, nonneg_uids):
+          if _proven_nonneg_inner(lt_pair_s[0], ldefs, range_bounds, facts, nonneg_uids, bound_dims):
             st = Check(cmp("lt", lt_pair_s[0], lt_pair_s[1]), st.err, st.args)
             changed = True
       out.append(st)
@@ -3684,7 +3786,34 @@ def normalize_block(
             out.append(t)
         changed = True
         continue
+    if isinstance(s, (IndexFilter, ir.IndexScan)):
+      local.note_var(s.index)
+      sbdims = {s.index.uid: s.n}
+      srbounds = {s.index.uid: (ZERO, s.n)}
+      snn = set(nonneg_uids or ()) | {s.index.uid}
+      if _elim_inner_bounds_block(s.body, sbdims, srbounds, local, nonneg_uids=snn):
+        changed = True
+      if isinstance(s, ir.IndexScan) and s.emit:
+        if _elim_inner_bounds_block(s.emit, sbdims, srbounds, local, nonneg_uids=snn):
+          changed = True
+    if isinstance(s, IndexScatter):
+      sc_bdims = {v.uid: d for v, d in zip(s.index, s.shape, strict=True)}
+      sc_rbounds = {v.uid: (ZERO, d) for v, d in zip(s.index, s.shape, strict=True)}
+      sc_nn = set(nonneg_uids or ()) | {v.uid for v in s.index}
+      for v in s.index:
+        local.note_var(v)
+      if _elim_inner_bounds_block(s.body, sc_bdims, sc_rbounds, local, nonneg_uids=sc_nn):
+        changed = True
     if isinstance(s, IndexReduce):
+      rbdims = {v.uid: d for v, d in zip(s.index, s.shape, strict=True)}
+      rrbounds = {v.uid: (ZERO, d) for v, d in zip(s.index, s.shape, strict=True)}
+      rnn = set(nonneg_uids or ()) | {v.uid for v in s.index}
+      for v in s.index:
+        local.note_var(v)
+      if s.pre and _elim_inner_bounds_block(s.pre, rbdims, rrbounds, local, nonneg_uids=rnn):
+        changed = True
+      if _elim_inner_bounds_block(s.body, rbdims, rrbounds, local, nonneg_uids=rnn):
+        changed = True
       squeezed_r = squeeze_unit_reduce(s)
       if squeezed_r is not None:
         s = squeezed_r
@@ -3695,6 +3824,9 @@ def normalize_block(
       hoisted, h = hoist_checks_from_op(s, local)
       if isinstance(s, IndexMap):
         _dce_local_pure_assigns(s.body)
+        if not s.scope.owned and all(isinstance(b, ir.ReleaseScope) and b.scope is s.scope for b in s.body):
+          hoisted = [st for st in hoisted if st is not s]
+          changed = True
       out.extend(hoisted)
       changed |= h
       continue
