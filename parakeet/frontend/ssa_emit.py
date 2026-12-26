@@ -1041,14 +1041,14 @@ class _DirectFunctionBuilder:
         if r1 != r2:
           parent[r1] = r2
 
-    for st in body_stmts:
+    for st in walk_ssa_stmts(body_stmts):
       if isinstance(st, ssa.Const):
         _union(st.result, st.value)
     for e1, e2 in (*self._dim_eq_pairs, *body_checks):
       _union(e1, e2)
     # Also recognize broadcast-output dims `select(eq(a, 1), b, a)` where `a` or `b` matches `iter_arg`
     bcast_base: dict[tuple, list[ir.Expr]] = {}
-    for st in body_stmts:
+    for st in walk_ssa_stmts(body_stmts):
       if (
         isinstance(st, ssa.Const)
         and isinstance(st.value, ir.Prim)
@@ -1062,22 +1062,6 @@ class _DirectFunctionBuilder:
             if kr is not None:
               bcast_base.setdefault(kr, []).extend((then_s, else_s))
               bcast_base.setdefault(_find(kr), []).extend((then_s, else_s))
-    for _, lc in scalar_carries:
-      if isinstance(lc.next_val, ir.Expr):
-        if ir.same(lc.next_val, lc.iter_arg):
-          _union(lc.iter_arg, lc.init)
-        elif (k1 := _key(lc.iter_arg)) is not None and (k2 := _key(lc.next_val)) is not None and _find(k1) == _find(k2):
-          _union(lc.iter_arg, lc.init)
-          _union(lc.next_val, lc.init)
-        elif (
-          (k1 := _key(lc.iter_arg)) is not None
-          and (k2 := _key(lc.next_val)) is not None
-          and (k2 in bcast_base or _find(k2) in bcast_base)
-        ):
-          cands = bcast_base.get(k2) or bcast_base.get(_find(k2), ())
-          if any((kb := _key(cand)) is not None and _find(kb) == _find(k1) for cand in cands):
-            _union(lc.iter_arg, lc.init)
-            _union(lc.next_val, lc.init)
 
     def _canon_dim(e: ir.Expr, depth: int = 0) -> tuple:
       if depth > 6:
@@ -1099,6 +1083,37 @@ class _DirectFunctionBuilder:
       if isinstance(e, ir.Cast):
         return ("cast", e.type.name, _canon_dim(e.arg, depth + 1))
       return ("other", id(e))
+
+    # Propagate scalar Phi equivalences across ssa.If branches (e.g. identical broadcast dims in both arms)
+    for st in walk_ssa_stmts(body_stmts):
+      if isinstance(st, ssa.If):
+        for p in st.phis:
+          if not p.result.is_tensor:
+            if _canon_dim(p.then_val) == _canon_dim(p.else_val):
+              _union(p.result, p.then_val)
+              kt = _key(p.then_val)
+              kr = _key(p.result)
+              if kt is not None and kr is not None:
+                cands_t = bcast_base.get(kt) or bcast_base.get(_find(kt))
+                if cands_t:
+                  bcast_base.setdefault(kr, []).extend(cands_t)
+                  bcast_base.setdefault(_find(kr), []).extend(cands_t)
+    for _, lc in scalar_carries:
+      if isinstance(lc.next_val, ir.Expr):
+        if ir.same(lc.next_val, lc.iter_arg):
+          _union(lc.iter_arg, lc.init)
+        elif (k1 := _key(lc.iter_arg)) is not None and (k2 := _key(lc.next_val)) is not None and _find(k1) == _find(k2):
+          _union(lc.iter_arg, lc.init)
+          _union(lc.next_val, lc.init)
+        elif (
+          (k1 := _key(lc.iter_arg)) is not None
+          and (k2 := _key(lc.next_val)) is not None
+          and (k2 in bcast_base or _find(k2) in bcast_base)
+        ):
+          cands = bcast_base.get(k2) or bcast_base.get(_find(k2), ())
+          if any((kb := _key(cand)) is not None and _find(kb) == _find(k1) for cand in cands):
+            _union(lc.iter_arg, lc.init)
+            _union(lc.next_val, lc.init)
 
     for d1, d2 in zip(ty_a.shape, ty_b.shape):
       if ir.same(d1, d2):
@@ -2191,7 +2206,7 @@ class _DirectFunctionBuilder:
 
     self._restore(snap_before)
 
-    phis: list[ssa.Phi] = []
+    scalar_phis: list[ssa.Phi] = []
     # 1. Scalar vars defined before If (or in both branches) that differ across branches
     cand_scalars = sorted(set(then_v2s) | set(else_v2s))
     for uid in cand_scalars:
@@ -2213,10 +2228,11 @@ class _DirectFunctionBuilder:
       if isinstance(ty, BufType):
         continue
       res = self._fresh_ssa(v.name if v is not None else "phi", ty)
-      phis.append(ssa.Phi(res, tv, ev))
+      scalar_phis.append(ssa.Phi(res, tv, ev))
       self.var_to_ssa[uid] = res
 
     # 2. Tracked buffers modified in either branch (or assigned as target in both branches)
+    tensor_phis: list[ssa.Phi] = []
     if_pos = self._stmt_pos.get(id(s), self._cur_stmt_pos)
     cand_bufs = sorted(set(then_buf_vals) | set(else_buf_vals))
     for uid in cand_bufs:
@@ -2247,21 +2263,40 @@ class _DirectFunctionBuilder:
         raise _DirectBailout("if_phi_non_tensor_buf")
       if tv.ty.dtype is not ev.ty.dtype or tv.ty.ndim != ev.ty.ndim:
         raise _DirectBailout("if_phi_shape_rank_mismatch")
-      if not all(ir.same(a, b) for a, b in zip(tv.ty.shape, ev.ty.shape)):
-        raise _DirectBailout("if_phi_dynamic_shape")
+      merged_dims: list[ir.Expr] = []
+      for da, db in zip(tv.ty.shape, ev.ty.shape):
+        if ir.same(da, db):
+          merged_dims.append(da)
+        else:
+          reuse = next(
+            (p.result for p in scalar_phis if ir.same(p.then_val, da) and ir.same(p.else_val, db)),
+            None,
+          )
+          if reuse is not None:
+            merged_dims.append(reuse)
+          else:
+            dp = self._fresh_ssa("if_dim", Int64)
+            scalar_phis.append(ssa.Phi(dp, da, db))
+            merged_dims.append(dp)
+      merged_shape = tuple(merged_dims)
+      merged_ty = TensorType(tv.ty.dtype, merged_shape)
       ref_st = self.buf_states.get(uid) or then_bufs[uid]
-      res = self._fresh_ssa(ref_st.buf_var.name, tv.ty)
-      phis.append(ssa.Phi(res, tv, ev))
+      res = self._fresh_ssa(ref_st.buf_var.name, merged_ty)
+      tensor_phis.append(ssa.Phi(res, tv, ev))
       if uid in self.buf_states:
         mb = self._mut_buf(uid)
         mb.current_val = res
+        mb.shape = merged_shape
+        mb.offset = ops.ZERO
+        mb.strides = _row_major_strides(merged_shape)
+        mb.is_unit_contig = True
         mb.origins = merged_origins
       else:
         self.buf_states[uid] = _DirectBufState(
           buf_var=ref_st.buf_var,
-          shape=tv.ty.shape,
+          shape=merged_shape,
           offset=ops.ZERO,
-          strides=_row_major_strides(tv.ty.shape),
+          strides=_row_major_strides(merged_shape),
           current_val=res,
           writable=True,
           is_param=False,
@@ -2270,7 +2305,7 @@ class _DirectFunctionBuilder:
           origins=merged_origins,
         )
 
-    out.append(ssa.If(cond=cond, then=then_ssa, orelse=else_ssa, phis=tuple(phis)))
+    out.append(ssa.If(cond=cond, then=then_ssa, orelse=else_ssa, phis=tuple((*scalar_phis, *tensor_phis))))
 
   def _find_modified_state(self, stmts: list[ir.Stmt]) -> tuple[list[ir.Var], list[int]]:
     """Find scalar vars and tracked buffers defined outside ``stmts`` and modified inside ``stmts``."""

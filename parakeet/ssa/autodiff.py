@@ -3438,10 +3438,11 @@ class _JVPBuilder:
         dt_then_t = then_tang.get(p.then_val.uid)
         dt_else_t = else_tang.get(p.else_val.uid)
         if dt_then_t is not None or dt_else_t is not None:
+          assert isinstance(p.then_val.ty, TensorType) and isinstance(p.else_val.ty, TensorType)
           if dt_then_t is None:
-            dt_then_t = _emit_zero_tensor(then_out, p.result.ty, f"dz_{p.result.name}")
+            dt_then_t = _emit_zero_tensor(then_out, p.then_val.ty, f"dz_{p.result.name}")
           if dt_else_t is None:
-            dt_else_t = _emit_zero_tensor(else_out, p.result.ty, f"dz_{p.result.name}")
+            dt_else_t = _emit_zero_tensor(else_out, p.else_val.ty, f"dz_{p.result.name}")
           dr = ssa.Val(f"d_{p.result.name}", p.result.ty)
           new_phis.append(ssa.Phi(dr, dt_then_t, dt_else_t))
           saved_ssa[p.result.uid] = dr
@@ -6537,7 +6538,23 @@ class _VJPBuilder:
         branch_results.append(branch_val)
         if p.result.is_tensor:
           assert isinstance(branch_val, ssa.Val) and isinstance(adj_p, ssa.Val)
-          self._add_tensor_adj(branch_val, adj_p)
+          assert isinstance(branch_val.ty, TensorType) and isinstance(adj_p.ty, TensorType)
+          if not all(ir.same(a, b) for a, b in zip(branch_val.ty.shape, adj_p.ty.shape)):
+            adj_br = ssa.Val(f"adj_{p.result.name}{suffix}", branch_val.ty)
+            rank_p = branch_val.ty.ndim
+            branch_body.append(
+              SliceView(
+                adj_br,
+                adj_p,
+                starts=(ops.ZERO,) * rank_p,
+                stops=branch_val.ty.shape,
+                steps=(ops.ONE,) * rank_p,
+                view_of=adj_p,
+              )
+            )
+            self._add_tensor_adj(branch_val, adj_br)
+          else:
+            self._add_tensor_adj(branch_val, adj_p)
         else:
           self._backprop_top_level(self._resolve_expr_remat(branch_val), adj_p)
 
