@@ -38,6 +38,7 @@ from .device import (
   BoundPins,
   DeviceArray,
   DeviceBase,
+  DeviceHook,
   DevicePlanner,
   KernelPlan,
   NativeDeviceBuffer,
@@ -3258,7 +3259,7 @@ class CudaDevice(DeviceBase):
     return 0
 
   def _launch(self, kernel, ctx_addr, total, nchunks):
-    if kernel == -10:
+    if kernel == DeviceHook.SELECT_VARIANT:
       # On-demand compilation of a single winning WMMA tile variant (or cuBLASLt fallback kernel)
       try:
         if not self._state.stack:
@@ -3299,7 +3300,7 @@ class CudaDevice(DeviceBase):
         if self._state.stack:
           self._state.stack[-1].pending = self._state.stack[-1].pending or exc
         return 1
-    if kernel == -9:
+    if kernel == DeviceHook.LAZY_FALLBACK:
       rc = super()._launch(kernel, ctx_addr, total, nchunks)
       if rc == 0 and self._state.stack:
         spec = self._state.stack[-1].spec
@@ -3309,7 +3310,7 @@ class CudaDevice(DeviceBase):
         if descs_pair is not None and ptrs is not None and sk in ptrs and 0 <= sk < descs_pair[1]:
           descs_pair[0][sk].cpu_fallback_fn = int(ptrs[sk])
       return rc
-    if kernel == -8:
+    if kernel == DeviceHook.RADIX_ARGSORT:
       if ctx_addr == 0:
         self._ensure_radix_argsort_fns()
         return 0
@@ -3321,7 +3322,7 @@ class CudaDevice(DeviceBase):
             self._state.stack[-1].pending = self._state.stack[-1].pending or exc
           return 1
       return 1
-    if kernel != -6:
+    if kernel != DeviceHook.HANDOFF_TEMP:
       return super()._launch(kernel, ctx_addr, total, nchunks)
     # The native dispatcher is handing off a live, possibly arena-backed
     # temporary. Take an independent device copy before native pool reuse.

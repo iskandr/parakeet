@@ -201,6 +201,7 @@ class Cloner:
       return ir.ParLoop(
         x(s.total), x(s.nchunks), self.var(s.chunk), self.var(s.start), self.var(s.stop), b(s.body),
         sc, s.kind, s.loc, s.heavy, None if s.work is None else x(s.work),
+        monoidal_tile=None if s.monoidal_tile is None else self.monoidal_tile_plan(s.monoidal_tile),
         single_thread_blas=s.single_thread_blas, split_slice_rows=s.split_slice_rows,
       )  # fmt: skip
     if isinstance(s, ir.IndexMap):

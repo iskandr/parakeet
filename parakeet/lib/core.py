@@ -31,6 +31,8 @@ from ..syntax.ir import (
   Expr,
   ForRange,
   IndexMap,
+  IndexScatter,
+  RtCall,
   Store,
   Var,
   walk_expr,
@@ -581,6 +583,28 @@ def _rebuild_map_tree(tree: tuple, flat_outs: tuple):
   return build(tree)
 
 
+def _block_has_external_side_effects(blk: list) -> bool:
+  """True iff ``blk`` writes to a buffer not locally allocated inside ``blk`` or invokes
+  an impure ``RtCall`` / ``CallSub``.
+
+  A ``par.map`` / ``par.imap`` body with external side effects must materialize eagerly
+  rather than returning a lazy ``el.delayed`` view; otherwise discarding the return value
+  silently drops writes under ``fusion=True`` (#708), consuming it twice duplicates writes,
+  and reading the mutated buffer before consuming the result reorders memory effects.
+  """
+  local_allocs = {st.var.uid for st in walk_stmts(blk) if isinstance(st, Alloc)}
+  for st in walk_stmts(blk):
+    if isinstance(st, Store) and st.buf.uid not in local_allocs:
+      return True
+    if isinstance(st, IndexScatter) and any(u.buf.uid not in local_allocs for u in st.updates):
+      return True
+    if isinstance(st, CallSub):
+      return True
+    if isinstance(st, Assign) and any(isinstance(x, RtCall) and not x.pure for x in walk_expr(st.value)):
+      return True
+  return False
+
+
 def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> ArrayVal:
   shape = tuple(el.tmp(d, "n") for d in shape)
   probe = tuple(Var("i", I) for _ in shape)
@@ -685,7 +709,10 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
         v = fn(tuple(idx))
       return cast(el.as_scalar(v, f"result of {what}"), r_type)
 
-    return el.delayed(r_type, shape, at, roots=None, cost=min(weight + 1, INF_COST))
+    arr = el.delayed(r_type, shape, at, roots=None, cost=min(weight + 1, INF_COST))
+    if _block_has_external_side_effects(blk):
+      return el.as_concrete(arr)
+    return arr
 
   lead = len(shape)
   if all(d is not None for d in inner_shape):
@@ -693,7 +720,9 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
     full = shape + inner_shape
     ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None
     blk_has_callsub = ssa_ad_on and any(isinstance(st, CallSub) for st in walk_stmts(blk))
-    if weight + r_cost <= CHEAP_COST or (ssa_ad_on and not r_concrete and not blk_has_callsub):
+    if not _block_has_external_side_effects(blk) and (
+      weight + r_cost <= CHEAP_COST or (ssa_ad_on and not r_concrete and not blk_has_callsub)
+    ):
       # pure and cheap (or pure delayed under SSA AD): stay fully delayed -> flat single IndexMap
       def at(idx):
         sub = fn(tuple(idx[:lead]))

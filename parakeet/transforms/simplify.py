@@ -146,6 +146,7 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
   allocs: set[int] = set()
   read_bufs: set[int] = set()
   stored_bufs: set[int] = set()
+  scatters: list[IndexScatter] = []
   for s in ir.walk_stmts(fn.body):
     if isinstance(s, ir.Alloc):
       allocs.add(s.var.uid)
@@ -159,7 +160,16 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
       stored_bufs.add(s.buf.uid)
       _note_exprs(s.index, read_bufs)
       _note_exprs(s.value, read_bufs)
+      if isinstance(s.atomic_fold, ir.Fold):
+        _note_exprs(s.atomic_fold.combined, read_bufs)
+        if s.atomic_fold.init is not None:
+          _note_exprs(s.atomic_fold.init, read_bufs)
+        for c in s.atomic_fold.carries:
+          _note_exprs(c.combined, read_bufs)
+          if c.init is not None:
+            _note_exprs(c.init, read_bufs)
     elif isinstance(s, IndexScatter):
+      scatters.append(s)
       stored_bufs.update(u.buf.uid for u in s.updates)
       for e in (
         *s.shape,
@@ -169,6 +179,15 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
         *(() if s.where is None else (s.where,)),
       ):
         _note_exprs(e, read_bufs)
+      for u in s.updates:
+        if u.fold is not None:
+          _note_exprs(u.fold.combined, read_bufs)
+          if u.fold.init is not None:
+            _note_exprs(u.fold.init, read_bufs)
+          for c in u.fold.carries:
+            _note_exprs(c.combined, read_bufs)
+            if c.init is not None:
+              _note_exprs(c.init, read_bufs)
     else:
       _note_exprs(ir.stmt_exprs(s), read_bufs)
   for r in fn.results:
@@ -177,6 +196,26 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
     else:
       for name in getattr(type(r), "__dataclass_fields__", ()):
         _note_exprs(getattr(r, name), read_bufs)
+  # Any surviving read-modify-write IndexScatter (e.g. a coupled multi-field fold/fold_carry
+  # where one output channel is live and another carry channel is only read inside the fold)
+  # reads its pre-existing destination buffers; keep their initializers alive.
+  if scatters:
+    changed = True
+    while changed:
+      changed = False
+      dead_now = allocs - read_bufs
+      for s in scatters:
+        survives = (
+          bool(s.scope.owned)
+          or any(u.buf.uid in read_bufs for u in s.updates)
+          or not pure_writes_only(s.body, dead_now)
+          or any(u.fold is not None and has_effects(u.fold.combine) for u in s.updates)
+        )
+        if survives:
+          for u in s.updates:
+            if u.op != "assign" and u.buf.uid not in read_bufs:
+              read_bufs.add(u.buf.uid)
+              changed = True
   return allocs, read_bufs, stored_bufs
 
 
@@ -344,7 +383,12 @@ def sweep(
         changed = True
         continue
     elif isinstance(s, IndexScatter):
-      if not s.scope.owned and all(u.buf.uid in dead_bufs for u in s.updates) and pure_writes_only(s.body, dead_bufs):
+      if (
+        not s.scope.owned
+        and all(u.buf.uid in dead_bufs for u in s.updates)
+        and pure_writes_only(s.body, dead_bufs)
+        and all(u.fold is None or not has_effects(u.fold.combine) for u in s.updates)
+      ):
         if removed is not None:
           removed.append(s)
         changed = True
@@ -548,7 +592,7 @@ def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
       if (
         s.shared_tile is not None
         or s.monoidal_tile is not None
-        or s.row_pipeline is not None
+        or s.warp_reduce is not None
         or s.column_reduce is not None
         or s.block_resident is not None
         or s.chained_scan is not None
@@ -792,7 +836,16 @@ def _buf_read_in_stmt(st: ir.Stmt, buf_uid: int) -> bool:
     if isinstance(sub, ir.Store):
       if sub.buf.uid == buf_uid and (sub.atomic is not None or sub.atomic_fold is not None):
         return True
-      for e in (sub.index, sub.value):
+      store_exprs: list[Expr] = [sub.index, sub.value]
+      if isinstance(sub.atomic_fold, ir.Fold):
+        store_exprs.append(sub.atomic_fold.combined)
+        if sub.atomic_fold.init is not None:
+          store_exprs.append(sub.atomic_fold.init)
+        for c in sub.atomic_fold.carries:
+          store_exprs.append(c.combined)
+          if c.init is not None:
+            store_exprs.append(c.init)
+      for e in store_exprs:
         for x in ir.walk_expr(e):
           if isinstance(x, Var) and x.uid == buf_uid:
             return True

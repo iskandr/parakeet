@@ -133,6 +133,7 @@ class Options:
   shape_specialization: bool = True  # demand-driven shape-bucket & divisibility guards
   fast_math: bool = False  # allow FP_RESCALED algebraic rewrites such as prod(exp(x)) -> exp(sum(x))
   verify: bool = False  # verify incremental AnalysisContext against fresh rebuild after every pass
+  verify_contracts: bool = False  # check declarative pass contracts & abstract invariants (zero cost when off)
 
   def key(self) -> tuple:
     return (

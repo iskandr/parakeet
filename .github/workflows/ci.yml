@@ -42,7 +42,20 @@ jobs:
         run: python -m pip install -e ".[metal]"
       - name: Backends on this runner
         run: python -c "import parakeet, pprint; pprint.pprint(parakeet.available_backends())"
+      - name: Fast compiler self-check (static audits + visitor probes)
+        if: matrix.os != 'ubuntu-latest' || matrix.python != '3.12'
+        run: python tools/self_check.py --static-only
+      - name: Full compiler self-check (static audits + differential contract oracle)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: python tools/self_check.py
+      - name: Test (with full pass-contract verification)
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        env:
+          PARAKEET_VERIFY_CONTRACTS: "1"
+          PARAKEET_VERIFY_ANALYSIS: "1"
+        run: python -m pytest -n auto
       - name: Test
+        if: matrix.os != 'ubuntu-latest' || matrix.python != '3.12'
         run: python -m pytest -n auto
 
   interop:

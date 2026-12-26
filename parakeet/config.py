@@ -178,6 +178,9 @@ class Config:
   verify: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY", True))
   #: Run incremental-vs-fresh AnalysisContext verification after every rewriting pass.
   verify_analysis: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY_ANALYSIS", False))
+  #: Run declarative pass contracts and lightweight abstract-interpretation checks
+  #: before/after every SSA and middle-end pass (zero cost when disabled).
+  verify_contracts: bool = field(default_factory=lambda: _env_bool("PARAKEET_VERIFY_CONTRACTS", False))
 
   def __getattr__(self, name: str):
     # only reached for names that are not settings: the option names of Parakeet 0.x
