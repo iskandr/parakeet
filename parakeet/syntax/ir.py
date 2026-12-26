@@ -1182,9 +1182,11 @@ class Function:
 
 def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
   t = type(s)
+  if t is Store:
+    af = s.atomic_fold  # type: ignore[union-attr]
+    return (af.combine,) if isinstance(af, Fold) else ()
   if (
     t is Assign
-    or t is Store
     or t is Alloc
     or t is Check
     or t is ReleaseScope
@@ -1214,6 +1216,8 @@ def sub_blocks(s: Stmt) -> tuple[list[Stmt], ...]:
     return (s.body, s.fold.combine, s.emit)  # type: ignore[union-attr]
   if t is IndexExpand:
     return (s.count_body, s.emit_body)  # type: ignore[union-attr]
+  if isinstance(s, Store):
+    return (s.atomic_fold.combine,) if isinstance(s.atomic_fold, Fold) else ()
   if isinstance(s, If):
     return (s.then, s.orelse)
   if isinstance(s, (ForRange, While, ParLoop, IndexMap, IndexFilter, IndexWavefront)):
@@ -1241,7 +1245,17 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
   if t is Assign:
     return (s.value,)  # type: ignore[union-attr]
   if t is Store:
-    return (s.buf, s.index, s.value)  # type: ignore[union-attr]
+    af = s.atomic_fold  # type: ignore[union-attr]
+    if not isinstance(af, Fold):
+      return (s.buf, s.index, s.value)  # type: ignore[union-attr]
+    out_st: list[Expr] = [s.buf, s.index, s.value, af.combined]  # type: ignore[union-attr]
+    if af.init is not None:
+      out_st.append(af.init)
+    for c in af.carries:
+      out_st.append(c.combined)
+      if c.init is not None:
+        out_st.append(c.init)
+    return tuple(out_st)
   if t is Alloc:
     return (s.count,)  # type: ignore[union-attr]
   if t is IndexMap:
@@ -1272,13 +1286,23 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
   if t is CallSub:
     return s.args  # type: ignore[union-attr]
   if t is ParLoop:
-    return (s.total, s.nchunks)  # type: ignore[union-attr]
+    return (s.total, s.nchunks) if s.work is None else (s.total, s.nchunks, s.work)  # type: ignore[union-attr]
   if t is Incref:
     return (s.buf,)  # type: ignore[union-attr]
   if isinstance(s, Assign):
     return (s.value,)
   if isinstance(s, Store):
-    return (s.buf, s.index, s.value)
+    af = s.atomic_fold
+    if not isinstance(af, Fold):
+      return (s.buf, s.index, s.value)
+    out_st = [s.buf, s.index, s.value, af.combined]
+    if af.init is not None:
+      out_st.append(af.init)
+    for c in af.carries:
+      out_st.append(c.combined)
+      if c.init is not None:
+        out_st.append(c.init)
+    return tuple(out_st)
   if isinstance(s, If):
     return (s.cond,)
   if isinstance(s, ForRange):
@@ -1288,7 +1312,7 @@ def stmt_exprs(s: Stmt) -> tuple[Expr, ...]:
   if isinstance(s, Incref):
     return (s.buf,)
   if isinstance(s, ParLoop):
-    return (s.total, s.nchunks)
+    return (s.total, s.nchunks) if s.work is None else (s.total, s.nchunks, s.work)
   if isinstance(s, Check):
     return (s.cond, *s.args)
   if isinstance(s, CallSub):
@@ -1373,6 +1397,14 @@ def stmt_defs(s: Stmt) -> tuple[Var, ...]:
   """Variables written directly by ``s``."""
   if isinstance(s, Assign):
     return (s.var,)
+  if isinstance(s, Store):
+    af = s.atomic_fold
+    if not isinstance(af, Fold):
+      return ()
+    defs_st = [af.result, af.a, af.b]
+    for c in af.carries:
+      defs_st.extend((c.result, c.a, c.b))
+    return tuple(defs_st)
   if isinstance(s, ForRange):
     return (s.var,)
   if isinstance(s, Alloc):
@@ -1452,9 +1484,13 @@ def walk_stmts(block: list[Stmt]) -> Iterator[Stmt]:
   for s in block:
     yield s
     t = type(s)
+    if t is Store:
+      af = s.atomic_fold  # type: ignore[union-attr]
+      if isinstance(af, Fold) and af.combine:
+        yield from walk_stmts(af.combine)
+      continue
     if (
       t is Assign
-      or t is Store
       or t is Alloc
       or t is Check
       or t is ReleaseScope

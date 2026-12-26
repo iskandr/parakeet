@@ -20,8 +20,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..ndtypes import ScalarType
+from ..shape_lattice import MAX_ALIGN, DimInfo, _combine_align_gcd, pow2_align
 from ..shape_lattice import TOP as DIM_TOP
-from ..shape_lattice import DimInfo
 from ..syntax import ir, ops
 from ..syntax.ir import Assign, Const, Expr, Load, Prim, Var
 
@@ -330,6 +331,91 @@ class IndexFacts:
   def has_dim_facts(self) -> bool:
     return bool(self.dim_facts)
 
+  def _dim_info_checked(
+    self,
+    e: Expr,
+    extra: dict[int, DimInfo] | None = None,
+    extra_defs: dict[int, Expr] | None = None,
+    budget: int = 24,
+  ) -> tuple[DimInfo, frozenset[tuple], bool]:
+    """Soundly evaluate ``e`` in the :class:`DimInfo` shape/divisibility domain,
+    returning ``(info, guard_deps, known_nonneg)`` without committing guards yet.
+
+    ``known_nonneg`` is ``True`` only when ``e`` is provably ``>= 0`` (never for
+    unconstrained signed integers, preventing ``DIM_TOP.lo == 0`` from leaking into
+    lower-bound proofs on signed arithmetic such as ``x + 1`` or ``a - b``).
+    """
+    if budget <= 0:
+      return DIM_TOP, frozenset(), False
+    if isinstance(e, Const):
+      if not isinstance(e.value, bool) and isinstance(e.value, int):
+        v = int(e.value)
+        if v >= 0:
+          return DimInfo.from_const(v), frozenset(), True
+        return DimInfo(0, None, pow2_align(v)), frozenset(), False
+      return DIM_TOP, frozenset(), False
+    if isinstance(e, Var):
+      if extra is not None and e.uid in extra:
+        return extra[e.uid], frozenset(), True
+      u_nonneg = isinstance(e.type, ScalarType) and e.type.kind == "u"
+      in_bounds = e.uid in self.bounds
+      direct = self.dim_facts.get(e.uid)
+      d = extra_defs.get(e.uid) if (extra_defs is not None and e.uid in extra_defs) else self.defs.get(e.uid)
+      if d is not None:
+        d_info, d_deps, d_nn = self._dim_info_checked(d, extra, extra_defs, budget - 1)
+        if direct is not None:
+          if d_nn:
+            return direct[0].meet(d_info), direct[1] | d_deps, True
+          return direct[0], direct[1], True
+        return d_info, d_deps, d_nn or in_bounds or u_nonneg
+      if direct is not None:
+        return direct[0], direct[1], True
+      if in_bounds or u_nonneg:
+        return DIM_TOP, frozenset(), True
+      return DIM_TOP, frozenset(), False
+    if isinstance(e, ir.Cast):
+      if is_lossless_int_cast(e.arg.type, e.type):
+        return self._dim_info_checked(e.arg, extra, extra_defs, budget - 1)
+      if isinstance(e.type, ScalarType) and e.type.kind == "u":
+        return DIM_TOP, frozenset(), True
+      return DIM_TOP, frozenset(), False
+    if isinstance(e, Prim):
+      if len(e.args) == 2:
+        a_info, a_deps, a_nn = self._dim_info_checked(e.args[0], extra, extra_defs, budget - 1)
+        b_info, b_deps, b_nn = self._dim_info_checked(e.args[1], extra, extra_defs, budget - 1)
+        deps = a_deps | b_deps
+        if e.op == "add":
+          if a_nn and b_nn:
+            return a_info.add(b_info), deps, True
+          return DimInfo(0, None, _combine_align_gcd(a_info.align, b_info.align)), deps, False
+        if e.op == "sub":
+          if a_nn and b_nn and b_info.hi is not None and a_info.lo >= b_info.hi:
+            return a_info.sub(b_info), deps, True
+          return DimInfo(0, None, _combine_align_gcd(a_info.align, b_info.align)), deps, False
+        if e.op == "mul":
+          if a_nn and b_nn:
+            return a_info.mul(b_info), deps, True
+          al = 0 if (a_info.align == 0 or b_info.align == 0) else min(MAX_ALIGN, a_info.align * b_info.align)
+          return DimInfo(0, None, al), deps, False
+        if e.op == "floordiv":
+          k = b_info.exact
+          if a_nn and b_nn and k is not None and k > 0:
+            return a_info.floordiv_const(k), deps, True
+          return DIM_TOP, frozenset(), False
+        if e.op == "min":
+          if a_nn and b_nn:
+            return a_info.imin(b_info), deps, True
+          return DIM_TOP, frozenset(), False
+        if e.op == "max":
+          if a_nn and b_nn:
+            return a_info.imax(b_info), deps, True
+          if a_nn:
+            return DimInfo(a_info.lo, None, 1), a_deps, True
+          if b_nn:
+            return DimInfo(b_info.lo, None, 1), b_deps, True
+          return DIM_TOP, frozenset(), False
+    return DIM_TOP, frozenset(), False
+
   def dim_info(
     self,
     e: Expr,
@@ -339,50 +425,38 @@ class IndexFacts:
   ) -> tuple[DimInfo, frozenset[tuple]]:
     """Soundly evaluate ``e`` in the :class:`DimInfo` shape/divisibility domain,
     returning ``(info, guard_deps)`` without committing guards yet."""
-    if budget <= 0:
-      return DIM_TOP, frozenset()
-    if isinstance(e, Const):
-      if not isinstance(e.value, bool) and isinstance(e.value, int) and e.value >= 0:
-        return DimInfo.from_const(int(e.value)), frozenset()
-      return DIM_TOP, frozenset()
-    if isinstance(e, Var):
-      if extra is not None and e.uid in extra:
-        return extra[e.uid], frozenset()
-      direct = self.dim_facts.get(e.uid)
-      d = extra_defs.get(e.uid) if (extra_defs is not None and e.uid in extra_defs) else self.defs.get(e.uid)
-      if d is not None:
-        d_info, d_deps = self.dim_info(d, extra, extra_defs, budget - 1)
-        if direct is not None:
-          return direct[0].meet(d_info), direct[1] | d_deps
-        return d_info, d_deps
-      if direct is not None:
-        return direct
-      return DIM_TOP, frozenset()
-    if isinstance(e, ir.Cast):
-      if is_lossless_int_cast(e.arg.type, e.type):
-        return self.dim_info(e.arg, extra, extra_defs, budget - 1)
-      return DIM_TOP, frozenset()
-    if isinstance(e, Prim):
-      if len(e.args) == 2:
-        a_info, a_deps = self.dim_info(e.args[0], extra, extra_defs, budget - 1)
-        b_info, b_deps = self.dim_info(e.args[1], extra, extra_defs, budget - 1)
-        deps = a_deps | b_deps
-        if e.op == "add":
-          return a_info.add(b_info), deps
-        if e.op == "sub":
-          return a_info.sub(b_info), deps
-        if e.op == "mul":
-          return a_info.mul(b_info), deps
-        if e.op == "floordiv":
-          k = b_info.exact
-          if k is not None and k > 0:
-            return a_info.floordiv_const(k), deps
-          return DIM_TOP, frozenset()
-        if e.op == "min":
-          return a_info.imin(b_info), deps
-        if e.op == "max":
-          return a_info.imax(b_info), deps
-    return DIM_TOP, frozenset()
+    info, deps, _ = self._dim_info_checked(e, extra, extra_defs, budget)
+    return info, deps
+
+  def is_proven_nonneg(
+    self,
+    e: Expr,
+    *,
+    extra_nonneg: set[int] | None = None,
+    commit_guards: bool = True,
+  ) -> bool:
+    """Return True iff ``e`` is soundly proven ``>= 0`` (never True for unknown signed ints)."""
+    extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
+    info, deps, nn = self._dim_info_checked(e, extra=extra)
+    if nn and commit_guards and info.lo > 0:
+      self.commit_dim_guards(deps)
+    return nn
+
+  def is_proven_positive(
+    self,
+    e: Expr,
+    *,
+    extra_nonneg: set[int] | None = None,
+    commit_guards: bool = True,
+  ) -> bool:
+    """Return True iff ``e`` is soundly proven ``>= 1`` (committing any dim guards used)."""
+    extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
+    info, deps, nn = self._dim_info_checked(e, extra=extra)
+    if nn and info.lo >= 1:
+      if commit_guards:
+        self.commit_dim_guards(deps)
+      return True
+    return False
 
   def commit_dim_guards(self, deps: frozenset[tuple]) -> None:
     if deps:
@@ -568,15 +642,15 @@ class IndexFacts:
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "ne" and len(s.cond.args) == 2:
-      # For a non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
+      # For a provably non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
       v_nz, z_c = s.cond.args
       if isinstance(z_c, Const) and z_c.value == 0 and isinstance(v_nz, Var):
-        cur_info, cur_deps = self.dim_info(v_nz)
-        if cur_info.lo == 0:
+        cur_info, cur_deps, cur_nn = self._dim_info_checked(v_nz)
+        if cur_nn and cur_info.lo == 0:
           self._mut_dims()[v_nz.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
       elif isinstance(v_nz, Const) and v_nz.value == 0 and isinstance(z_c, Var):
-        cur_info, cur_deps = self.dim_info(z_c)
-        if cur_info.lo == 0:
+        cur_info, cur_deps, cur_nn = self._dim_info_checked(z_c)
+        if cur_nn and cur_info.lo == 0:
           self._mut_dims()[z_c.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
       # Guarded hoisted check: ``if prod(dims) > 0: check (a == b)``

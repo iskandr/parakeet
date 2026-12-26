@@ -357,9 +357,14 @@ def _rewrite_summed_loads_block(
         s.keep = nk
     elif isinstance(s, ir.IndexScan):
       _rewrite_summed_loads_block(s.body, keep_buf, group_uids, facts, dry_run=dry_run, matched_counts=matched_counts)
-      nv = rw_e(s.value)
+      nv = rw_e(s.fold.value)
       if not dry_run:
-        s.value = nv
+        s.fold.value = nv
+      for cy in s.fold.carries:
+        ncv = rw_e(cy.value)
+        if not dry_run:
+          cy.value = ncv
+      _rewrite_summed_loads_block(s.emit, keep_buf, group_uids, facts, dry_run=dry_run, matched_counts=matched_counts)
     elif isinstance(s, ir.IndexScatter):
       _rewrite_summed_loads_block(s.body, keep_buf, group_uids, facts, dry_run=dry_run, matched_counts=matched_counts)
       nt = rw_e(s.target)
