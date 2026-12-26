@@ -8228,8 +8228,10 @@ def lower(
   from .coalesce_cpu_parloops import coalesce_cpu_parloops
   from .index_simplify import simplify_lowered_indices
   from .licm import hoist_for_range_invariants
+  from .normalize import elim_dominating_pos_checks
 
   simplify_lowered_indices(fn)
+  elim_dominating_pos_checks(fn)
   hoist_for_range_invariants(fn, target=target)
   if coalesce_parloops:
     coalesce_cpu_parloops(fn, target=target)

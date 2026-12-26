@@ -338,7 +338,7 @@ def hoist_checks_from_op(
   if not hoisted:
     return [s], True
   # Only run hoisted checks when the operator actually has >= 1 iteration
-  if all(isinstance(d, Const) and d.value > 0 for d in shape):
+  if all(_is_const_true_cmp(cmp("gt", d, ZERO), facts) for d in shape):
     return [*hoisted, s], True
   total = iprod(shape)
   return [If(cmp("gt", total, ZERO), list(hoisted), []), s], True
@@ -1869,18 +1869,23 @@ def _div_exact_term(
 ) -> Expr | None:
   """If ``divisor`` divides ``term`` symbolically, return the exact quotient expression."""
 
-  # Expand multiplicative factors, including Var -> product equalities from ``prod_eqs``
+  # Expand multiplicative factors, including Var aliases and product equalities from ``prod_eqs``
   def _factors(e: Expr) -> list[Expr]:
     res: list[Expr] = []
     stk: list[tuple[Expr, int]] = [(e, 8)]
     while stk:
       cur, rem_d = stk.pop()
       if rem_d > 0 and isinstance(cur, Var):
-        if cur.uid in local_defs and isinstance(local_defs[cur.uid], ir.Prim) and local_defs[cur.uid].op == "mul":
-          stk.append((local_defs[cur.uid], rem_d - 1))
+        ld = local_defs.get(cur.uid)
+        if ld is not None and (isinstance(ld, Var) or (isinstance(ld, ir.Prim) and ld.op == "mul")):
+          stk.append((ld, rem_d - 1))
           continue
         if cur.uid in prod_eqs:
           stk.append((prod_eqs[cur.uid], rem_d - 1))
+          continue
+        gd = loc.defs.get(cur.uid)
+        if gd is not None and (isinstance(gd, Var) or (isinstance(gd, ir.Prim) and gd.op == "mul")):
+          stk.append((gd, rem_d - 1))
           continue
       if isinstance(cur, ir.Prim) and cur.op == "mul" and len(cur.args) == 2:
         stk.append((cur.args[1], rem_d))
@@ -1908,10 +1913,12 @@ def _div_exact_term(
 
 
 def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
-  """Simplify mixed-radix ``floordiv``/remainder chains inside an ``IndexMap`` using loop bounds
-  and active non-empty shape product equalities (e.g. ``reshape`` over a slice/gather)."""
+  """Simplify mixed-radix ``floordiv``/remainder chains inside an ``IndexMap`` (and its
+  nested ``IndexReduce`` / ``IndexMap`` / ``ForRange`` blocks) using loop bounds and active
+  non-empty shape product equalities (e.g. ``reshape`` over a slice/gather)."""
   if not s.shape or not any(
-    isinstance(st, Assign) and isinstance(st.value, ir.Prim) and st.value.op == "floordiv" for st in s.body
+    isinstance(st, Assign) and isinstance(st.value, ir.Prim) and st.value.op == "floordiv"
+    for st in ir.walk_stmts(s.body)
   ):
     return False
   loc = facts.fork()
@@ -1929,50 +1936,10 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       elif isinstance(gb, Var) and isinstance(ga, ir.Prim) and ga.op == "mul":
         prod_eqs[gb.uid] = ga
 
-  pos_keys: set[object] = set(shape_keys)
+  base_pos_keys: set[object] = set(shape_keys)
   for rhs in prod_eqs.values():
     for f in _mul_factors(rhs):
-      pos_keys.add(loc.expr_key(f))
-
-  def _is_pos(e: Expr) -> bool:
-    if isinstance(e, Const) and isinstance(e.value, int) and e.value > 0:
-      return True
-    if loc.expr_key(e) in pos_keys:
-      return True
-    return loc.dim_info(e)[0].lo >= 1
-
-  upper_bound: dict[int, Expr] = {v.uid: d for v, d in zip(s.index, s.shape)}
-  local_defs: dict[int, Expr] = {}
-  # Map q.uid -> (orig_X, divisor, rem_expr_after_simplification)
-  simplified_div: dict[int, tuple[Expr, Expr, Expr]] = {}
-  changed = False
-  new_body: list[ir.Stmt] = []
-
-  def _is_nonneg(e: Expr) -> bool:
-    if isinstance(e, Const) and isinstance(e.value, int) and e.value >= 0:
-      return True
-    if isinstance(e, Var) and e.uid in upper_bound:
-      return True
-    if isinstance(e, ir.Prim) and e.op in ("add", "mul") and len(e.args) == 2:
-      return _is_nonneg(e.args[0]) and _is_nonneg(e.args[1])
-    if isinstance(e, ir.Prim) and e.op == "floordiv" and len(e.args) == 2:
-      return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
-    return loc.dim_info(e)[0].lo >= 0
-
-  def _strictly_below(rem: Expr, d: Expr) -> bool:
-    if isinstance(rem, Const) and isinstance(rem.value, int) and rem.value == 0:
-      return _is_pos(d)
-    if isinstance(rem, Var) and rem.uid in upper_bound:
-      ub = upper_bound[rem.uid]
-      if loc.same_expr(ub, d):
-        return True
-    if isinstance(rem, ir.Prim) and rem.op == "floordiv" and len(rem.args) == 2:
-      num, den = rem.args
-      if isinstance(num, Var) and num.uid in upper_bound:
-        q_ub = _div_exact_term(upper_bound[num.uid], den, local_defs, loc, prod_eqs)
-        if q_ub is not None and loc.same_expr(q_ub, d):
-          return True
-    return False
+      base_pos_keys.add(loc.expr_key(f))
 
   def _sum_exprs(es: list[Expr]) -> Expr:
     if not es:
@@ -1982,195 +1949,320 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       acc = iadd(acc, x)
     return acc
 
-  for st in s.body:
-    if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and st.var.type.kind in "iu":
-      val = st.value
-      # Simplify remainder ``X - q * D`` or ``mod(X, D)`` whose ``q`` was simplified
-      if isinstance(val, ir.Prim) and val.op == "sub" and len(val.args) == 2:
-        x_e, sub_r = val.args
-        if isinstance(sub_r, ir.Prim) and sub_r.op == "mul" and len(sub_r.args) == 2:
-          a0, a1 = sub_r.args
-          for q_c, d_c in ((a0, a1), (a1, a0)):
-            if isinstance(q_c, Var) and q_c.uid in simplified_div:
-              ox, od, new_rem = simplified_div[q_c.uid]
-              if loc.same_expr(x_e, ox) and loc.same_expr(d_c, od):
-                st = Assign(st.var, new_rem)
-                val = new_rem
-                changed = True
-                if isinstance(new_rem, Var) and new_rem.uid in upper_bound:
-                  upper_bound[st.var.uid] = upper_bound[new_rem.uid]
-                elif _is_pos(od):
-                  upper_bound[st.var.uid] = od
-                break
-      elif isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
-        x_e, d_e = val.args
-        if _is_pos(d_e):
-          terms = _split_add_terms(x_e, local_defs)
-          q_terms: list[Expr] = []
-          r_terms: list[Expr] = []
-          for t in terms:
-            qt = _div_exact_term(t, d_e, local_defs, loc, prod_eqs)
-            if qt is not None:
-              q_terms.append(qt)
-            else:
-              r_terms.append(t)
-          if q_terms:
-            rem_e = _sum_exprs(r_terms)
-            if _is_nonneg(rem_e):
-              q_sum = _sum_exprs(q_terms)
-              if _strictly_below(rem_e, d_e):
-                # Exact Euclidean division: (Q * D + R) // D == Q, remainder == R
-                st = Assign(st.var, q_sum)
-                val = q_sum
-                simplified_div[st.var.uid] = (x_e, d_e, rem_e)
-                if isinstance(q_sum, Var) and q_sum.uid in upper_bound:
-                  upper_bound[st.var.uid] = upper_bound[q_sum.uid]
-                changed = True
-              else:
-                # Partial split: (Q * D + R) // D == Q + (R // D), remainder == R - (R // D) * D
-                q_rem_v = Var("qrem", st.var.type)
-                q_rem_e = ir.Prim("floordiv", (rem_e, d_e), st.var.type)
-                q_rem_st = Assign(q_rem_v, q_rem_e)
-                new_body.append(q_rem_st)
-                local_defs[q_rem_v.uid] = q_rem_e
-                loc.record_stmt(q_rem_st)
-                if isinstance(rem_e, Var) and rem_e.uid in upper_bound:
-                  ub_qrem = _div_exact_term(upper_bound[rem_e.uid], d_e, local_defs, loc, prod_eqs)
-                  if ub_qrem is not None:
-                    upper_bound[q_rem_v.uid] = ub_qrem
-                val = iadd(q_sum, q_rem_v)
-                st = Assign(st.var, val)
-                rem_after = ir.Prim("sub", (rem_e, imul(q_rem_v, d_e)), st.var.type)
-                simplified_div[st.var.uid] = (x_e, d_e, rem_after)
-                changed = True
-      local_defs[st.var.uid] = val
-      if isinstance(val, Var) and val.uid in upper_bound:
-        upper_bound[st.var.uid] = upper_bound[val.uid]
-      elif isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
-        num, den = val.args
+  def _simplify_block(
+    stmts: list[ir.Stmt],
+    upper_bound: dict[int, Expr],
+    pos_keys: set[object],
+    local_defs: dict[int, Expr],
+    simplified_div: dict[int, tuple[Expr, Expr, Expr]],
+  ) -> tuple[list[ir.Stmt], bool]:
+    def _is_pos(e: Expr, depth: int = 6) -> bool:
+      if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value > 0:
+        return True
+      if loc.expr_key(e) in pos_keys:
+        return True
+      if loc.dim_info(e)[0].lo >= 1:
+        return True
+      if depth > 0:
+        if isinstance(e, Var):
+          rhs_p = local_defs.get(e.uid, prod_eqs.get(e.uid, loc.defs.get(e.uid)))
+          if rhs_p is not None and rhs_p is not e:
+            return _is_pos(rhs_p, depth - 1)
+        elif isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
+          return _is_pos(e.args[0], depth - 1) and _is_pos(e.args[1], depth - 1)
+      return False
+
+    def _is_nonneg(e: Expr) -> bool:
+      if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int) and e.value >= 0:
+        return True
+      if isinstance(e, Var) and e.uid in upper_bound:
+        return True
+      if isinstance(e, ir.Prim) and e.op in ("add", "mul") and len(e.args) == 2:
+        return _is_nonneg(e.args[0]) and _is_nonneg(e.args[1])
+      if isinstance(e, ir.Prim) and e.op == "floordiv" and len(e.args) == 2:
+        return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
+      return loc.dim_info(e)[0].lo >= 0
+
+    def _mixed_radix_ub(e: Expr, depth: int = 4) -> Expr | None:
+      """Return a provable strict upper bound ``B`` such that ``0 <= e < B``, supporting
+      mixed-radix sums ``q * B_r + r`` where ``0 <= q < U_q`` and ``0 <= r < B_r``."""
+      if isinstance(e, Var):
+        if e.uid in upper_bound:
+          return upper_bound[e.uid]
+        if depth > 0 and e.uid in local_defs:
+          return _mixed_radix_ub(local_defs[e.uid], depth - 1)
+        return None
+      if isinstance(e, ir.Prim) and e.op == "floordiv" and len(e.args) == 2:
+        num, den = e.args
         if isinstance(num, Var) and num.uid in upper_bound:
-          ub_q = _div_exact_term(upper_bound[num.uid], den, local_defs, loc, prod_eqs)
-          if ub_q is not None:
-            upper_bound[st.var.uid] = ub_q
-      loc.record_stmt(st)
-    new_body.append(st)
+          return _div_exact_term(upper_bound[num.uid], den, local_defs, loc, prod_eqs)
+        return None
+      if depth > 0 and isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
+        terms = _split_add_terms(e, local_defs)
+        if len(terms) >= 2:
+          for idx_r, r_t in enumerate(terms):
+            b_r = _mixed_radix_ub(r_t, depth - 1)
+            if b_r is None or not _is_pos(b_r):
+              continue
+            q_list: list[Expr] = []
+            all_div = True
+            for idx_o, o_t in enumerate(terms):
+              if idx_o == idx_r:
+                continue
+              qt = _div_exact_term(o_t, b_r, local_defs, loc, prod_eqs)
+              if qt is None:
+                all_div = False
+                break
+              q_list.append(qt)
+            if all_div and q_list:
+              q_ub = _mixed_radix_ub(_sum_exprs(q_list), depth - 1)
+              if q_ub is not None:
+                return imul(q_ub, b_r)
+      return None
 
-  def _resolve_local(e: Expr, hops: int = 8) -> Expr:
-    cur = e
-    while hops > 0:
-      if isinstance(cur, ir.Cast) and cur.type.kind == cur.arg.type.kind == "i" and cur.type.bits == cur.arg.type.bits:
-        cur = cur.arg
-        hops -= 1
-        continue
-      if isinstance(cur, Var) and cur.uid in local_defs:
-        cur = local_defs[cur.uid]
-        hops -= 1
-        continue
-      break
-    return cur
+    def _strictly_below(rem: Expr, d: Expr) -> bool:
+      if isinstance(rem, Const) and not isinstance(rem.value, bool) and isinstance(rem.value, int) and rem.value == 0:
+        return _is_pos(d)
+      ub = _mixed_radix_ub(rem)
+      if ub is not None:
+        if loc.same_expr(ub, d):
+          return True
+        q_eq = _div_exact_term(ub, d, local_defs, loc, prod_eqs)
+        if isinstance(q_eq, Const) and not isinstance(q_eq.value, bool) and q_eq.value == 1:
+          # Confirm symmetric divisibility so factor multisets are exact matches.
+          q_rev = _div_exact_term(d, ub, local_defs, loc, prod_eqs)
+          if isinstance(q_rev, Const) and not isinstance(q_rev.value, bool) and q_rev.value == 1:
+            return True
+      return False
 
-  def _cancel_divmod_addr(expr: Expr) -> Expr:
-    """Cancel ``(a + q) * d + (r - q * d) -> a * d + r`` in integer address expressions."""
-    if isinstance(expr, Load):
-      return Load(expr.buf, _cancel_divmod_addr(expr.index))
-    if isinstance(expr, ir.Cast):
-      return ir.Cast(_cancel_divmod_addr(expr.arg), expr.type)
-    if isinstance(expr, ir.Prim):
-      if expr.op == "add" and len(expr.args) == 2:
-        lhs = _cancel_divmod_addr(expr.args[0])
-        rhs = _cancel_divmod_addr(expr.args[1])
-        rhs_in = _resolve_local(rhs)
-        if isinstance(rhs_in, ir.Prim) and rhs_in.op == "sub" and len(rhs_in.args) == 2:
-          r_part, sub_mul = rhs_in.args
-          if isinstance(sub_mul, ir.Prim) and sub_mul.op == "mul" and len(sub_mul.args) == 2:
-            q_s, d_s = sub_mul.args
-            q_s_r = _resolve_local(q_s)
-
-            def _try_strip_qd(node: Expr) -> Expr | None:
-              if isinstance(node, ir.Prim) and node.op == "add" and len(node.args) == 2:
-                s0 = _try_strip_qd(node.args[0])
-                if s0 is not None:
-                  return iadd(s0, node.args[1])
-                s1 = _try_strip_qd(node.args[1])
-                if s1 is not None:
-                  return iadd(node.args[0], s1)
-                return None
-              if isinstance(node, ir.Prim) and node.op == "mul" and len(node.args) == 2:
-                for m0, m1 in ((node.args[0], node.args[1]), (node.args[1], node.args[0])):
-                  if loc.same_expr(m1, d_s):
-                    m0_r = _resolve_local(m0)
-                    if loc.same_expr(m0_r, q_s_r):
-                      return ZERO
-                    if isinstance(m0_r, ir.Prim) and m0_r.op == "add" and len(m0_r.args) == 2:
-                      a0_r, a1_r = _resolve_local(m0_r.args[0]), _resolve_local(m0_r.args[1])
-                      if loc.same_expr(a1_r, q_s_r):
-                        return imul(a0_r, m1)
-                      if loc.same_expr(a0_r, q_s_r):
-                        return imul(a1_r, m1)
-              return None
-
-            stripped = _try_strip_qd(lhs)
-            if stripped is not None:
-              return iadd(stripped, r_part)
-        return ir.Prim("add", (lhs, rhs), expr.type)
-      return ir.Prim(expr.op, tuple(_cancel_divmod_addr(a) for a in expr.args), expr.type)
-    return expr
-
-  if changed:
-    # Cancel any remaining ``(a + q) * d + (r - q * d) -> a * d + r`` in Store/Assign Loads
-    final_body: list[ir.Stmt] = []
-    for st in new_body:
-      if isinstance(st, ir.Store):
-        final_body.append(
-          ir.Store(
-            st.buf,
-            _cancel_divmod_addr(st.index),
-            _cancel_divmod_addr(st.value),
-            st.atomic,
-            st.atomic_fold,
-          )
-        )
-      elif isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType):
-        final_body.append(Assign(st.var, _cancel_divmod_addr(st.value)))
-      else:
-        final_body.append(st)
-    # Substitute ONLY single-assignment integer Var -> Var aliases (e.g. q_36 = i_28)
-    # so mutable loop-carried variables (like ForRange accumulators) are never aliased.
-    assign_counts: dict[int, int] = {}
-    for sub in ir.walk_stmts(final_body):
-      if isinstance(sub, Assign) and not isinstance(sub.var.type, ir.BufType):
-        assign_counts[sub.var.uid] = assign_counts.get(sub.var.uid, 0) + 1
-    alias_map: dict[int, Expr] = {}
-    for st in final_body:
-      if (
-        isinstance(st, Assign)
-        and isinstance(st.value, Var)
-        and not isinstance(st.var.type, ir.BufType)
-        and st.var.type.kind in "iu"
-        and assign_counts.get(st.var.uid, 0) == 1
-        and assign_counts.get(st.value.uid, 0) <= 1
+    blk_changed = False
+    new_body: list[ir.Stmt] = []
+    for st in stmts:
+      if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and st.var.type.kind in "iu":
+        val = st.value
+        # Simplify remainder ``X - q * D`` or ``mod(X, D)`` whose ``q`` was simplified
+        if isinstance(val, ir.Prim) and val.op == "sub" and len(val.args) == 2:
+          x_e, sub_r = val.args
+          if isinstance(sub_r, ir.Prim) and sub_r.op == "mul" and len(sub_r.args) == 2:
+            a0, a1 = sub_r.args
+            for q_c, d_c in ((a0, a1), (a1, a0)):
+              if isinstance(q_c, Var) and q_c.uid in simplified_div:
+                ox, od, new_rem = simplified_div[q_c.uid]
+                if loc.same_expr(x_e, ox) and loc.same_expr(d_c, od):
+                  st = Assign(st.var, new_rem)
+                  val = new_rem
+                  blk_changed = True
+                  if isinstance(new_rem, Var) and new_rem.uid in upper_bound:
+                    upper_bound[st.var.uid] = upper_bound[new_rem.uid]
+                  elif _is_pos(od):
+                    upper_bound[st.var.uid] = od
+                  break
+        elif isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
+          x_e, d_e = val.args
+          if _is_pos(d_e):
+            terms = _split_add_terms(x_e, local_defs)
+            q_terms: list[Expr] = []
+            r_terms: list[Expr] = []
+            for t in terms:
+              qt = _div_exact_term(t, d_e, local_defs, loc, prod_eqs)
+              if qt is not None:
+                q_terms.append(qt)
+              else:
+                r_terms.append(t)
+            if q_terms:
+              rem_e = _sum_exprs(r_terms)
+              if _is_nonneg(rem_e):
+                q_sum = _sum_exprs(q_terms)
+                if _strictly_below(rem_e, d_e):
+                  # Exact Euclidean division: (Q * D + R) // D == Q, remainder == R
+                  st = Assign(st.var, q_sum)
+                  val = q_sum
+                  simplified_div[st.var.uid] = (x_e, d_e, rem_e)
+                  if isinstance(q_sum, Var) and q_sum.uid in upper_bound:
+                    upper_bound[st.var.uid] = upper_bound[q_sum.uid]
+                  blk_changed = True
+                else:
+                  # Partial split: (Q * D + R) // D == Q + (R // D), remainder == R - (R // D) * D
+                  q_rem_v = Var("qrem", st.var.type)
+                  q_rem_e = ir.Prim("floordiv", (rem_e, d_e), st.var.type)
+                  q_rem_st = Assign(q_rem_v, q_rem_e)
+                  new_body.append(q_rem_st)
+                  local_defs[q_rem_v.uid] = q_rem_e
+                  loc.record_stmt(q_rem_st)
+                  if isinstance(rem_e, Var) and rem_e.uid in upper_bound:
+                    ub_qrem = _div_exact_term(upper_bound[rem_e.uid], d_e, local_defs, loc, prod_eqs)
+                    if ub_qrem is not None:
+                      upper_bound[q_rem_v.uid] = ub_qrem
+                  val = iadd(q_sum, q_rem_v)
+                  st = Assign(st.var, val)
+                  rem_after = ir.Prim("sub", (rem_e, imul(q_rem_v, d_e)), st.var.type)
+                  simplified_div[st.var.uid] = (x_e, d_e, rem_after)
+                  blk_changed = True
+        local_defs[st.var.uid] = val
+        if isinstance(val, Var) and val.uid in upper_bound:
+          upper_bound[st.var.uid] = upper_bound[val.uid]
+        elif isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
+          num, den = val.args
+          if isinstance(num, Var) and num.uid in upper_bound:
+            ub_q = _div_exact_term(upper_bound[num.uid], den, local_defs, loc, prod_eqs)
+            if ub_q is not None:
+              upper_bound[st.var.uid] = ub_q
+        loc.record_stmt(st)
+      elif isinstance(st, IndexReduce):
+        sub_ub = dict(upper_bound)
+        sub_pk = set(pos_keys)
+        for v_i, d_i in zip(st.index, st.shape):
+          sub_ub[v_i.uid] = d_i
+          sub_pk.add(loc.expr_key(d_i))
+        st.body[:], sub_ch = _simplify_block(st.body, sub_ub, sub_pk, dict(local_defs), dict(simplified_div))
+        blk_changed |= sub_ch
+      elif isinstance(st, IndexMap):
+        sub_ub = dict(upper_bound)
+        sub_pk = set(pos_keys)
+        for v_i, d_i in zip(st.index, st.shape):
+          sub_ub[v_i.uid] = d_i
+          sub_pk.add(loc.expr_key(d_i))
+        st.body[:], sub_ch = _simplify_block(st.body, sub_ub, sub_pk, dict(local_defs), dict(simplified_div))
+        blk_changed |= sub_ch
+      elif (
+        isinstance(st, ir.ForRange)
+        and isinstance(st.step, Const)
+        and not isinstance(st.step.value, bool)
+        and st.step.value == 1
+        and _is_zero_const_expr(st.start)
       ):
-        alias_map[st.var.uid] = alias_map.get(st.value.uid, st.value)
-    if alias_map:
-      for idx_st, st in enumerate(final_body):
+        sub_ub = dict(upper_bound)
+        sub_pk = set(pos_keys)
+        sub_ub[st.var.uid] = st.stop
+        sub_pk.add(loc.expr_key(st.stop))
+        st.body[:], sub_ch = _simplify_block(st.body, sub_ub, sub_pk, dict(local_defs), dict(simplified_div))
+        blk_changed |= sub_ch
+      new_body.append(st)
+
+    def _resolve_local(e: Expr, hops: int = 8) -> Expr:
+      cur = e
+      while hops > 0:
+        if (
+          isinstance(cur, ir.Cast) and cur.type.kind == cur.arg.type.kind == "i" and cur.type.bits == cur.arg.type.bits
+        ):
+          cur = cur.arg
+          hops -= 1
+          continue
+        if isinstance(cur, Var) and cur.uid in local_defs:
+          cur = local_defs[cur.uid]
+          hops -= 1
+          continue
+        break
+      return cur
+
+    def _cancel_divmod_addr(expr: Expr) -> Expr:
+      """Cancel ``(a + q) * d + (r - q * d) -> a * d + r`` in integer address expressions."""
+      if isinstance(expr, Load):
+        return Load(expr.buf, _cancel_divmod_addr(expr.index))
+      if isinstance(expr, ir.Cast):
+        return ir.Cast(_cancel_divmod_addr(expr.arg), expr.type)
+      if isinstance(expr, ir.Prim):
+        if expr.op == "add" and len(expr.args) == 2:
+          lhs = _cancel_divmod_addr(expr.args[0])
+          rhs = _cancel_divmod_addr(expr.args[1])
+          rhs_in = _resolve_local(rhs)
+          if isinstance(rhs_in, ir.Prim) and rhs_in.op == "sub" and len(rhs_in.args) == 2:
+            r_part, sub_mul = rhs_in.args
+            if isinstance(sub_mul, ir.Prim) and sub_mul.op == "mul" and len(sub_mul.args) == 2:
+              q_s, d_s = sub_mul.args
+              q_s_r = _resolve_local(q_s)
+
+              def _try_strip_qd(node: Expr) -> Expr | None:
+                if isinstance(node, ir.Prim) and node.op == "add" and len(node.args) == 2:
+                  s0 = _try_strip_qd(node.args[0])
+                  if s0 is not None:
+                    return iadd(s0, node.args[1])
+                  s1 = _try_strip_qd(node.args[1])
+                  if s1 is not None:
+                    return iadd(node.args[0], s1)
+                  return None
+                if isinstance(node, ir.Prim) and node.op == "mul" and len(node.args) == 2:
+                  for m0, m1 in ((node.args[0], node.args[1]), (node.args[1], node.args[0])):
+                    if loc.same_expr(m1, d_s):
+                      m0_r = _resolve_local(m0)
+                      if loc.same_expr(m0_r, q_s_r):
+                        return ZERO
+                      if isinstance(m0_r, ir.Prim) and m0_r.op == "add" and len(m0_r.args) == 2:
+                        a0_r, a1_r = _resolve_local(m0_r.args[0]), _resolve_local(m0_r.args[1])
+                        if loc.same_expr(a1_r, q_s_r):
+                          return imul(a0_r, m1)
+                        if loc.same_expr(a0_r, q_s_r):
+                          return imul(a1_r, m1)
+                return None
+
+              stripped = _try_strip_qd(lhs)
+              if stripped is not None:
+                return iadd(stripped, r_part)
+          return ir.Prim("add", (lhs, rhs), expr.type)
+        return ir.Prim(expr.op, tuple(_cancel_divmod_addr(a) for a in expr.args), expr.type)
+      return expr
+
+    if blk_changed:
+      # Cancel any remaining ``(a + q) * d + (r - q * d) -> a * d + r`` in Store/Assign Loads
+      final_body: list[ir.Stmt] = []
+      for st in new_body:
         if isinstance(st, ir.Store):
-          final_body[idx_st] = ir.Store(
-            st.buf,
-            subst_expr(st.index, alias_map),
-            subst_expr(st.value, alias_map),
-            st.atomic,
-            st.atomic_fold,
+          final_body.append(
+            ir.Store(
+              st.buf,
+              _cancel_divmod_addr(st.index),
+              _cancel_divmod_addr(st.value),
+              st.atomic,
+              st.atomic_fold,
+            )
           )
         elif isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType):
-          final_body[idx_st] = Assign(st.var, subst_expr(st.value, alias_map))
-        elif isinstance(st, Check):
-          final_body[idx_st] = Check(
-            subst_expr(st.cond, alias_map),
-            st.err,
-            tuple(subst_expr(a, alias_map) for a in st.args),
-          )
-    s.body[:] = final_body
-  return changed
+          final_body.append(Assign(st.var, _cancel_divmod_addr(st.value)))
+        else:
+          final_body.append(st)
+      # Substitute ONLY single-assignment integer Var -> Var aliases (e.g. q_36 = i_28)
+      # so mutable loop-carried variables (like ForRange accumulators) are never aliased.
+      assign_counts: dict[int, int] = {}
+      for sub in ir.walk_stmts(final_body):
+        if isinstance(sub, Assign) and not isinstance(sub.var.type, ir.BufType):
+          assign_counts[sub.var.uid] = assign_counts.get(sub.var.uid, 0) + 1
+      alias_map: dict[int, Expr] = {}
+      for st in final_body:
+        if (
+          isinstance(st, Assign)
+          and isinstance(st.value, Var)
+          and not isinstance(st.var.type, ir.BufType)
+          and st.var.type.kind in "iu"
+          and assign_counts.get(st.var.uid, 0) == 1
+          and assign_counts.get(st.value.uid, 0) <= 1
+        ):
+          alias_map[st.var.uid] = alias_map.get(st.value.uid, st.value)
+      if alias_map:
+        for idx_st, st in enumerate(final_body):
+          if isinstance(st, ir.Store):
+            final_body[idx_st] = ir.Store(
+              st.buf,
+              subst_expr(st.index, alias_map),
+              subst_expr(st.value, alias_map),
+              st.atomic,
+              st.atomic_fold,
+            )
+          elif isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType):
+            final_body[idx_st] = Assign(st.var, subst_expr(st.value, alias_map))
+          elif isinstance(st, Check):
+            final_body[idx_st] = Check(
+              subst_expr(st.cond, alias_map),
+              st.err,
+              tuple(subst_expr(a, alias_map) for a in st.args),
+            )
+      return final_body, True
+    return new_body, False
+
+  root_ub: dict[int, Expr] = {v.uid: d for v, d in zip(s.index, s.shape)}
+  final_root, root_changed = _simplify_block(s.body, root_ub, base_pos_keys, {}, {})
+  if root_changed:
+    s.body[:] = final_root
+  return root_changed
 
 
 def _strip_lossless_int_cast(e: Expr) -> Expr:
@@ -2728,6 +2820,45 @@ def _proven_nonneg_inner(
   return False
 
 
+def _is_const_true_cmp(cond: Expr, facts: IndexFacts) -> bool:
+  """Return True if ``cond`` is a comparison between integer expressions whose difference
+  is a compile-time constant satisfying the operator (e.g. ``0 < 4`` or ``n_red > 0`` for ``n_red = 3``)."""
+  c = _strip_lossless_int_cast(cond)
+  if not (isinstance(c, ir.Prim) and len(c.args) == 2 and c.op in ("lt", "le", "gt", "ge", "eq", "ne")):
+    return False
+  diff = _affine_const_val(isub(c.args[0], c.args[1]), facts)
+  if diff is None:
+    return False
+  if c.op == "lt":
+    return diff < 0
+  if c.op == "le":
+    return diff <= 0
+  if c.op == "gt":
+    return diff > 0
+  if c.op == "ge":
+    return diff >= 0
+  if c.op == "eq":
+    return diff == 0
+  return diff != 0
+
+
+def _extract_pos_expr(cond: Expr) -> Expr | None:
+  """If ``cond`` asserts ``x > 0`` or ``x >= 1``, return ``x``."""
+  c = _strip_lossless_int_cast(cond)
+  if not (isinstance(c, ir.Prim) and len(c.args) == 2):
+    return None
+  a, b = c.args
+  if c.op == "gt" and _is_zero_const_expr(b):
+    return a
+  if c.op == "lt" and _is_zero_const_expr(a):
+    return b
+  if c.op == "ge" and isinstance(b, Const) and not isinstance(b.value, bool) and b.value == 1:
+    return a
+  if c.op == "le" and isinstance(a, Const) and not isinstance(a.value, bool) and a.value == 1:
+    return b
+  return None
+
+
 def _proven_in_range_inner(
   expr: Expr,
   n_expr: Expr,
@@ -2736,6 +2867,7 @@ def _proven_in_range_inner(
   range_bounds: dict[int, tuple[Expr, Expr]],
   facts: IndexFacts,
   nonneg_uids: set[int] | None = None,
+  depth: int = 2,
 ) -> bool:
   """Return True if ``0 <= expr < n_expr`` is provably satisfied under enclosing loop bounds."""
   e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
@@ -2815,28 +2947,97 @@ def _proven_in_range_inner(
         direct_gap = _affine_lower_bound_uncond(isub(n_u.args[0], iadd(num, Const(k_val, I))), facts, nonneg_uids)
         if direct_gap is not None and direct_gap >= 0:
           return True
-  # 4. Affine shift of a bounded loop variable: v + off or off - v where lo <= v < hi
-  #    Try each linear bounded loop variable (supports nested triangular loops like j = (i + 1) + k).
+  # 3.5. Strided-block index: c * v_outer + rest < N where c >= 2, 0 <= v_outer < M // c_div
+  #      with c_div >= c, M <= N, and 0 <= rest < c.
   aff = facts.affine(e)
   v_candidates: list[tuple[int, int]] = []
+  strided_candidates: list[tuple[int, int]] = []
   has_nonlinear_rb = False
   for term, coeff in aff.terms:
     if len(term) == 1 and term[0][0] == "v" and term[0][1] in range_bounds:
       if coeff in (1, -1):
         v_candidates.append((term[0][1], coeff))
+      elif coeff >= 2:
+        strided_candidates.append((term[0][1], int(coeff)))
     elif any(k == "v" and uid in range_bounds for k, uid in term):
       has_nonlinear_rb = True
       break
+  if not has_nonlinear_rb and depth > 0 and strided_candidates:
+    for v_uid, c_stride in strided_candidates:
+      lo_o, hi_o = range_bounds[v_uid]
+      v_var = facts.vars_by_uid.get(v_uid)
+      if v_var is None:
+        continue
+      lo_in = _inline_pure_expr(lo_o, local_defs)
+      lo_ok = (
+        _is_expr_nonneg_sym(lo_in, facts, nonneg_uids)
+        or ((_affine_lower_bound_uncond(lo_in, facts, nonneg_uids) or -1) >= 0)
+        or bool(nonneg_uids and _is_nonneg_uncond(lo_in, local_defs, facts, nonneg_uids))
+      )
+      if not lo_ok:
+        continue
+      hi_u = _strip_lossless_int_cast(_unwrap_loop_hi_max0(hi_o, local_defs, facts))
+      seen_h: set[int] = set()
+      while isinstance(hi_u, Var) and hi_u.uid not in seen_h:
+        seen_h.add(hi_u.uid)
+        d = local_defs.get(hi_u.uid, facts.defs.get(hi_u.uid))
+        if d is None:
+          break
+        hi_u = _strip_lossless_int_cast(d)
+      # Allow hi_u == floordiv(M, c_div) or floordiv(M, c_div) - k (k >= 0)
+      if (
+        isinstance(hi_u, ir.Prim)
+        and hi_u.op == "sub"
+        and len(hi_u.args) == 2
+        and isinstance(hi_u.args[1], Const)
+        and not isinstance(hi_u.args[1].value, bool)
+        and isinstance(hi_u.args[1].value, int)
+        and hi_u.args[1].value >= 0
+      ):
+        hi_u = _strip_lossless_int_cast(_inline_pure_expr(hi_u.args[0], local_defs))
+        seen_h2: set[int] = set()
+        while isinstance(hi_u, Var) and hi_u.uid not in seen_h2:
+          seen_h2.add(hi_u.uid)
+          d = local_defs.get(hi_u.uid, facts.defs.get(hi_u.uid))
+          if d is None:
+            break
+          hi_u = _strip_lossless_int_cast(d)
+      if (
+        isinstance(hi_u, ir.Prim)
+        and hi_u.op == "floordiv"
+        and len(hi_u.args) == 2
+        and isinstance(hi_u.args[1], Const)
+        and not isinstance(hi_u.args[1].value, bool)
+        and isinstance(hi_u.args[1].value, int)
+        and int(hi_u.args[1].value) >= c_stride
+      ):
+        m_expr = hi_u.args[0]
+        m_gap = isub(n_expr, m_expr)
+        m_ok = _is_expr_nonneg_sym(m_gap, facts, nonneg_uids) or (
+          (_affine_lower_bound_uncond(m_gap, facts, nonneg_uids) or -1) >= 0
+        )
+        if m_ok:
+          rest = isub(e, imul(Const(c_stride, I), v_var))
+          if _proven_in_range_inner(
+            rest, Const(c_stride, I), local_defs, bound_dims, range_bounds, facts, nonneg_uids, depth=depth - 1
+          ):
+            return True
+  # 4. Affine shift of a bounded loop variable: v + off or off - v where lo <= v < hi
+  #    Try each linear bounded loop variable (supports nested triangular loops like j = (i + 1) + k).
   if not has_nonlinear_rb:
     for v_uid, coeff in v_candidates:
       lo, hi = range_bounds[v_uid]
       v_var = facts.vars_by_uid.get(v_uid)
       if v_var is None:
         continue
-      hi_eff = _unwrap_loop_hi_max0(hi, local_defs, facts) if _is_expr_nonneg_sym(lo, facts) else hi
+      lo_in = _inline_pure_expr(lo, local_defs)
+      hi_eff = _inline_pure_expr(
+        _unwrap_loop_hi_max0(hi, local_defs, facts) if _is_expr_nonneg_sym(lo_in, facts) else hi,
+        local_defs,
+      )
       if coeff == 1:
         off = isub(e, v_var)
-        lo_shifted = iadd(lo, off)
+        lo_shifted = iadd(lo_in, off)
         hi_shifted = iadd(hi_eff, off)
         lo_ok = _is_expr_nonneg_sym(lo_shifted, facts) or (
           (_affine_lower_bound_uncond(lo_shifted, facts, nonneg_uids) or -1) >= 0
@@ -2850,7 +3051,7 @@ def _proven_in_range_inner(
       else:
         off = iadd(e, v_var)
         min_e = iadd(isub(off, hi_eff), ONE)
-        max_gap = isub(isub(n_expr, isub(off, lo)), ONE)
+        max_gap = isub(isub(n_expr, isub(off, lo_in)), ONE)
         min_lb = _affine_lower_bound_uncond(min_e, facts, nonneg_uids)
         max_lb = _affine_lower_bound_uncond(max_gap, facts, nonneg_uids)
         if min_lb is not None and min_lb >= 0 and max_lb is not None and max_lb >= 0:
@@ -3135,6 +3336,8 @@ def hoist_checks_from_for(s: ir.ForRange, facts: IndexFacts) -> tuple[list[ir.St
           lifted_sub.append(ns)
       if not lifted_sub:
         return True, None
+      if _is_const_true_cmp(inv_cond, facts) and len(lifted_sub) == 1:
+        return True, lifted_sub[0]
       return True, If(inv_cond, lifted_sub, [])
     return False, None
 
@@ -3178,6 +3381,8 @@ def hoist_checks_from_for(s: ir.ForRange, facts: IndexFacts) -> tuple[list[ir.St
   s.body[:] = kept
   if not hoisted:
     return [s], True
+  if _is_const_true_cmp(cmp("lt", s.start, s.stop), facts):
+    return [*hoisted, s], True
   return [If(cmp("lt", s.start, s.stop), hoisted, []), s], True
 
 
@@ -3500,6 +3705,35 @@ def _expr_uses_uids_norm(e: Expr, uids: set[int]) -> bool:
   return any(isinstance(x, Var) and x.uid in uids for x in ir.walk_expr(e))
 
 
+def _extract_floordiv_mul_min(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int]) -> Expr | None:
+  """Simplify ``min((N // K) * K, N)`` or ``min(N, (N // K) * K)`` to ``(N // K) * K``
+  for unconditionally non-negative ``N >= 0`` and positive constant ``K > 0``."""
+  e = _strip_lossless_int_cast(e)
+  if not (isinstance(e, ir.Prim) and e.op == "min" and len(e.args) == 2):
+    return None
+  a, b = e.args
+  for mul_cand, n_cand in ((a, b), (b, a)):
+    if not _is_nonneg_uncond(n_cand, ldefs, facts, nonneg_uids):
+      continue
+    mc = _strip_lossless_int_cast(_inline_by_defs(mul_cand, ldefs))
+    if isinstance(mc, ir.Prim) and mc.op == "mul" and len(mc.args) == 2:
+      m0, m1 = mc.args
+      for fd_cand, k_cand in ((m0, m1), (m1, m0)):
+        k_val = _const_nonneg_int(k_cand, ldefs, facts)
+        if k_val is None or k_val <= 0:
+          continue
+        fd = _strip_lossless_int_cast(_inline_by_defs(fd_cand, ldefs))
+        if (
+          isinstance(fd, ir.Prim)
+          and fd.op == "floordiv"
+          and len(fd.args) == 2
+          and _const_nonneg_int(fd.args[1], ldefs, facts) == k_val
+          and _same_by_defs(fd.args[0], n_cand, ldefs)
+        ):
+          return mul_cand
+  return None
+
+
 def canonicalize_slice_lengths_and_broadcasts(
   block: list[ir.Stmt],
   facts: IndexFacts,
@@ -3509,9 +3743,9 @@ def canonicalize_slice_lengths_and_broadcasts(
   mut_uids: set[int] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
   """Canonicalize non-negative slice length expressions (``max(N - min(k, N), 0)`` and
-  ``max(max(N - a, 0) - min(b, N), 0)`` -> ``max(N - (a + b), 0)``), drop provably-true
-  same-dimension broadcast checks, fold ``select(A == 1, A, A) -> A``, and strip unit
-  broadcast multipliers ``idx * select(dim == 1, 0, 1) -> idx`` for ``0 <= idx < dim``."""
+  ``max(max(N - a, 0) - min(b, N), 0)`` -> ``max(N - (a + b), 0)``, ``min((N // K) * K, N)``
+  -> ``(N // K) * K``), drop provably-true same-dimension broadcast checks, fold
+  ``select(A == 1, A, A) -> A``, and strip unit broadcast multipliers."""
   changed = False
   cur_defs = {} if ldefs is None else dict(ldefs)
   mut = set() if mut_uids is None else set(mut_uids)
@@ -3526,6 +3760,9 @@ def canonicalize_slice_lengths_and_broadcasts(
           canon: Expr = base if k == 0 else ir.Prim("max", (isub(base, Const(k, I)), ZERO), I)
           st = Assign(st.var, canon)
           changed = True
+      elif (fd_min := _extract_floordiv_mul_min(st.value, cur_defs, local, nonneg_uids)) is not None:
+        st = Assign(st.var, fd_min)
+        changed = True
       elif (
         isinstance(st.value, ir.Prim)
         and st.value.op == "select"
@@ -3617,6 +3854,8 @@ def normalize_block(
   facts: IndexFacts,
   binfo: BufferInfo | None = None,
   nonneg_uids: set[int] | None = None,
+  proven_pos: tuple[Expr, ...] = (),
+  mut_uids: set[int] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
   """Recursively normalize every operator in ``block``."""
   changed = False
@@ -3624,11 +3863,49 @@ def normalize_block(
   changed |= reused
   zero_alloc_uids = {s.var.uid for s in block if isinstance(s, ir.Alloc) and s.zero}
   local = facts.fork()
+  pos_exprs: list[Expr] = list(proven_pos)
+
+  def _is_dom_pos(e: Expr) -> bool:
+    c = _affine_const_val(e, local)
+    if c is not None:
+      return c > 0
+    return any(local.same_expr(e, pe) for pe in pos_exprs)
+
+  def _can_track_pos(e: Expr) -> bool:
+    if mut_uids is None or not is_pure_expr(e):
+      return False
+    return not _expr_uses_uids_norm(e, mut_uids)
+
   out: list[ir.Stmt] = []
   for s in block:
     local.record_stmt(s)
+    if isinstance(s, Check):
+      px = _extract_pos_expr(s.cond)
+      if px is not None and _can_track_pos(px):
+        if _is_dom_pos(px):
+          changed = True
+          continue
+        pos_exprs.append(px)
+      out.append(s)
+      continue
+    if isinstance(s, If):
+      px = _extract_pos_expr(s.cond)
+      then_pos = (
+        (*pos_exprs, px) if (px is not None and _can_track_pos(px) and not _is_dom_pos(px)) else tuple(pos_exprs)
+      )
+      s.then[:], ch_t = normalize_block(s.then, local, binfo, nonneg_uids, then_pos, mut_uids)
+      s.orelse[:], ch_e = normalize_block(s.orelse, local, binfo, nonneg_uids, tuple(pos_exprs), mut_uids)
+      changed |= ch_t or ch_e
+      out.append(s)
+      continue
+    sub_pos = list(pos_exprs)
+    if isinstance(s, (IndexMap, IndexReduce, IndexScatter)):
+      for d in s.shape:
+        if _can_track_pos(d) and not any(local.same_expr(d, pe) for pe in sub_pos):
+          sub_pos.append(d)
+    sub_pos_t = tuple(sub_pos)
     for b in ir.sub_blocks(s):
-      b[:], inner = normalize_block(b, local, binfo, nonneg_uids)
+      b[:], inner = normalize_block(b, local, binfo, nonneg_uids, sub_pos_t, mut_uids)
       changed |= inner
     if isinstance(s, ir.ForRange):
       hoisted_f, hf = hoist_checks_from_for(s, local)
@@ -4149,6 +4426,10 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
       for v_w in ir.stmt_defs(st_w):
         fn_def_counts[v_w.uid] = fn_def_counts.get(v_w.uid, 0) + 1
     safe_nonneg = {u for u in nonneg_uids if fn_def_counts.get(u, 0) == 1}
+    mut_uids = {u for u, c in fn_def_counts.items() if c > 1}
+    for st_w in ir.walk_stmts(fn.body):
+      if isinstance(st_w, ir.ForRange):
+        mut_uids.add(st_w.var.uid)
     fn.body[:], canon_ch = canonicalize_slice_lengths_and_broadcasts(fn.body, facts, safe_nonneg, fn_def_counts)
     if canon_ch:
       if ctx is not None:
@@ -4161,15 +4442,92 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
         ctx.notify_block_changed()
       facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
       binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
-    fn.body[:], changed = normalize_block(fn.body, facts, binfo, safe_nonneg)
+    fn.body[:], changed = normalize_block(fn.body, facts, binfo, safe_nonneg, mut_uids=mut_uids)
     if changed and ctx is not None:
       ctx.notify_block_changed()
     if not (phi_elided or canon_ch or elided or changed):
       break
 
 
+def elim_dominating_pos_checks(fn: ir.Function) -> bool:
+  """Eliminate post-lowering ``Check(x > 0)`` / ``Check(x >= 1)`` statements (such as
+  unseeded reduction non-empty checks emitted during lowering) that are strictly
+  dominated by an earlier ``Check(x > 0)`` or ``If(x > 0)`` guard."""
+  if not any(isinstance(st, Check) for st in ir.walk_stmts(fn.body)):
+    return False
+  facts = IndexFacts.from_function(fn)
+  def_counts: dict[int, int] = {}
+  for p in fn.params:
+    if isinstance(p, Var):
+      def_counts[p.uid] = 1
+    else:
+      def_counts[p.buf.uid] = 1
+      def_counts[p.offset.uid] = 1
+      for d in p.shape:
+        def_counts[d.uid] = 1
+      if p.strides:
+        for st_v in p.strides:
+          def_counts[st_v.uid] = 1
+  mut_uids: set[int] = set()
+  for st in ir.walk_stmts(fn.body):
+    for v in ir.stmt_defs(st):
+      def_counts[v.uid] = def_counts.get(v.uid, 0) + 1
+    if isinstance(st, ir.ForRange):
+      mut_uids.add(st.var.uid)
+  mut_uids.update(u for u, c in def_counts.items() if c > 1)
+  changed = False
+
+  def _walk(block: list[ir.Stmt], local: IndexFacts, pos_exprs: list[Expr]) -> list[ir.Stmt]:
+    nonlocal changed
+    loc = local.fork()
+    cur_pos = list(pos_exprs)
+
+    def _can_track(e: Expr) -> bool:
+      return is_pure_expr(e) and not _expr_uses_uids_norm(e, mut_uids)
+
+    def _is_dom_pos(e: Expr, depth: int = 4) -> bool:
+      c = _affine_const_val(e, loc)
+      if c is not None:
+        return c > 0
+      if any(loc.same_expr(e, pe) for pe in cur_pos):
+        return True
+      if depth > 0:
+        r = _strip_lossless_int_cast(loc.resolve(e))
+        if isinstance(r, ir.Prim) and r.op == "mul" and len(r.args) == 2:
+          return _is_dom_pos(r.args[0], depth - 1) and _is_dom_pos(r.args[1], depth - 1)
+      return False
+
+    out: list[ir.Stmt] = []
+    for st in block:
+      loc.record_stmt(st)
+      if isinstance(st, Check):
+        px = _extract_pos_expr(st.cond)
+        if px is not None and _can_track(px):
+          if _is_dom_pos(px):
+            changed = True
+            continue
+          cur_pos.append(px)
+        out.append(st)
+        continue
+      if isinstance(st, If):
+        px = _extract_pos_expr(st.cond)
+        then_pos = [*cur_pos, px] if (px is not None and _can_track(px) and not _is_dom_pos(px)) else cur_pos
+        st.then[:] = _walk(st.then, loc, then_pos)
+        st.orelse[:] = _walk(st.orelse, loc, cur_pos)
+        out.append(st)
+        continue
+      for sb in ir.sub_blocks(st):
+        sb[:] = _walk(sb, loc, cur_pos)
+      out.append(st)
+    return out
+
+  fn.body[:] = _walk(fn.body, facts, [])
+  return changed
+
+
 __all__ = [
   "elide_identity_copies",
+  "elim_dominating_pos_checks",
   "hoist_checks_from_op",
   "hoist_invariant_checks",
   "normalize",
