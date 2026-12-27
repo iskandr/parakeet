@@ -846,11 +846,11 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
             continue
           if u.op == "fold_carry":
             _fail(fn, phase, "ssa.Scatter op='fold_carry' must immediately follow an owning op='fold' update")
-          if u.op == "assign" and not s.ordered:
+          if u.op == "assign" and not s.ordered and not s.injective:
             _fail(
               fn,
               phase,
-              "ssa.Scatter with op='assign' MUST set ordered=True (assign is never a commutative parallel fold)",
+              "ssa.Scatter with op='assign' MUST set ordered=True (unless injective=True proves disjoint destinations)",
             )
           if u.op == "fold":
             if u.fold is None or not isinstance(u.fold, ir.Fold):
@@ -876,9 +876,13 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
           "ordered ssa.Scatter"
           if s.ordered
           else (
-            "non-commutative ssa.Scatter"
-            if any(u.op == "assign" or not (u.associative and u.commutative) for u in s.updates)
-            else None
+            None
+            if s.injective
+            else (
+              "non-commutative ssa.Scatter"
+              if any(u.op == "assign" or not (u.associative and u.commutative) for u in s.updates)
+              else None
+            )
           )
         )
         child_in_par = check_schedule_annotations(

@@ -3120,6 +3120,35 @@ class _Bufferizer:
         return
 
     sc_par = s.op_schedule.is_parallel if s.op_schedule is not None else is_parallel
+    if s.injective and not s.ordered and where is None and all(u.op == "assign" for u in ir_updates):
+      sc_scope.kind = "map"
+      for k_u, (u, db) in enumerate(zip(ir_updates, dst_bindings)):
+        u_tgt = (
+          target
+          if k_u == 0
+          else (
+            dests[0]
+            if len(dests) == 1 and _is_const(db.offset, 0) and _is_const(db.strides[0], 1)
+            else _flat_index(db.offset, dests, db.strides, shape=db.shape, defs=self.const_defs)
+          )
+        )
+        body.append(ir.Store(db.buf_var, u_tgt, u.value))
+      if sc_scope.owned:
+        body.append(ir.ReleaseScope(sc_scope))
+      out.append(
+        ir.IndexMap(
+          shape=shape,
+          index=s.indices,
+          body=body,
+          scope=sc_scope,
+          ordered=False,
+          parallel=s.op_schedule.is_parallel if s.op_schedule is not None else s.parallel,
+          loc=s.loc,
+          schedule=s.op_schedule,
+          schedule_hint=self._lower_tile_hint(s.schedule_hint),
+        )
+      )
+      return
     out.append(
       ir.IndexScatter(
         shape=shape,

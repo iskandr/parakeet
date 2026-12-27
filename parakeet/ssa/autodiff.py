@@ -1043,6 +1043,7 @@ def _clone_ssa_stmt(
       body=body,
       dest_size=dest_size,
       parallel=s.parallel,
+      injective=s.injective,
       schedule_hint=s.schedule_hint,
       loc=s.loc,
     )

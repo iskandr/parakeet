@@ -464,6 +464,7 @@ def clone_ssa_stmt(
       body=new_body,
       dest_size=new_dest_size,
       parallel=s.parallel,
+      injective=s.injective,
       schedule_hint=_clone_tile_hint(s.schedule_hint, vm, sm),
       op_schedule=s.op_schedule,
       loc=s.loc,

@@ -1302,7 +1302,8 @@ def abstract_interpret_ssa(fn: ssa.Function) -> SSAAbstractState:
       ord_viols.append("ssa.Map(ordered=True, parallel=True)")
     elif isinstance(st, ssa.Scatter):
       if st.parallel and (
-        st.ordered or any(u.op == "assign" or not (u.associative and u.commutative) for u in st.updates)
+        st.ordered
+        or (not st.injective and any(u.op == "assign" or not (u.associative and u.commutative) for u in st.updates))
       ):
         ord_viols.append("ssa.Scatter(parallel=True) with ordered/assign/non-assoc-comm update")
     elif isinstance(st, ssa.LegacyStmt):
