@@ -39,7 +39,6 @@ from ..ndtypes import Bool, BufType, Int64
 from ..syntax import ir
 from ..syntax.ir import (
   Alloc,
-  ArrayParam,
   Assign,
   Check,
   Comment,
@@ -60,6 +59,7 @@ from ..syntax.ir import (
   While,
 )
 from ..syntax.ops import ZERO, iadd, imax, imin, isub
+from .analysis import BufferInfo
 
 MAX_COALESCED_LOOPS = 16
 MAX_COALESCED_BUFS = 80
@@ -81,8 +81,7 @@ def _is_pure_hoistable_assign(s: Assign) -> bool:
 
 def _analyze_map_parloop(
   pl: ParLoop,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
 ) -> tuple[set[int], set[int], set[int], set[int]] | None:
   """Return ``(read_bufs, write_bufs, defined_var_uids, used_var_uids)`` if ``pl``
   is eligible for CPU horizontal coalescing, else ``None``."""
@@ -133,10 +132,11 @@ def _analyze_map_parloop(
 
   if not write_bufs:
     return None
-  # Strict non-aliasing guard: every written buffer must be a fresh local Alloc
-  # or an explicitly disjoint ArrayParam.
+  # Strict non-aliasing guard: every written buffer's possible storage roots must
+  # all be fresh local Allocs or explicitly disjoint ArrayParams.
+  allowed_roots = binfo.local_allocs | binfo.disjoint_params
   for w_uid in write_bufs:
-    if w_uid not in local_allocs and w_uid not in disjoint_params:
+    if not binfo.roots_of(w_uid) <= allowed_roots:
       return None
 
   return read_bufs, write_bufs, defined_uids, used_uids
@@ -211,18 +211,15 @@ def _build_coalesced_parloop(batch: list[ParLoop]) -> list:
 
 def _coalesce_block(
   stmts: list,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
 ) -> list:
-  # First recurse into nested control-flow blocks (keeping local_allocs scoped).
+  # First recurse into nested control-flow blocks.
   for s in stmts:
-    if isinstance(s, Alloc):
-      local_allocs.add(s.var.uid)
-    elif isinstance(s, If):
-      s.then[:] = _coalesce_block(s.then, set(local_allocs), disjoint_params)
-      s.orelse[:] = _coalesce_block(s.orelse, set(local_allocs), disjoint_params)
+    if isinstance(s, If):
+      s.then[:] = _coalesce_block(s.then, binfo)
+      s.orelse[:] = _coalesce_block(s.orelse, binfo)
     elif isinstance(s, (ForRange, While)):
-      s.body[:] = _coalesce_block(s.body, set(local_allocs), disjoint_params)
+      s.body[:] = _coalesce_block(s.body, binfo)
 
   out: list = []
   n = len(stmts)
@@ -234,7 +231,7 @@ def _coalesce_block(
       i += 1
       continue
 
-    info0 = _analyze_map_parloop(s, local_allocs, disjoint_params)
+    info0 = _analyze_map_parloop(s, binfo)
     if info0 is None:
       out.append(s)
       i += 1
@@ -268,16 +265,16 @@ def _coalesce_block(
         continue
       if isinstance(cand, Release):
         # Can sink Release after the batch unless it frees a buffer allocated in pending_pre
-        # or written by the batch.
-        if cand.var.uid in pending_allocs or cand.var.uid in batch_writes:
+        # or potentially aliased to any write in the batch.
+        if binfo.may_alias(pending_allocs | batch_writes, {cand.var.uid}):
           break
         pending_post.append(cand)
         pending_released.add(cand.var.uid)
         j += 1
         continue
       if isinstance(cand, Incref):
-        # Can sink Incref after the batch unless the buffer was already queued for Release.
-        if cand.buf.uid in released_uids or cand.buf.uid in pending_released:
+        # Can sink Incref after the batch unless the buffer (or an alias) was queued for Release.
+        if binfo.may_alias(released_uids | pending_released, {cand.buf.uid}):
           break
         pending_post.append(cand)
         j += 1
@@ -309,14 +306,15 @@ def _coalesce_block(
         # work even when the batch contains many more cheap iterations.
         if cand.heavy != s.heavy or (not s.heavy and _flat_weight(cand) != _flat_weight(s)):
           break
-        c_info = _analyze_map_parloop(cand, local_allocs | pending_allocs, disjoint_params)
+        c_info = _analyze_map_parloop(cand, binfo)
         if c_info is None:
           break
         cr, cw, cdef, cuse = c_info
-        # Check strict independence (no RAW, WAR, WAW) and no var-UID collision or released-buf use.
-        if (batch_writes & cr) or (batch_writes & cw) or (batch_reads & cw):
+        # Check strict storage independence (no RAW, WAR, WAW across all possible alias roots)
+        # and no var-UID collision or released-buffer overlap.
+        if binfo.may_alias(batch_writes, cr) or binfo.may_alias(batch_writes, cw) or binfo.may_alias(batch_reads, cw):
           break
-        if (cr | cw) & (released_uids | pending_released):
+        if binfo.may_alias(cr | cw, released_uids | pending_released):
           break
         if cdef & batch_defs:
           break
@@ -361,11 +359,7 @@ def coalesce_cpu_parloops(fn: ir.Function, target=None) -> None:
   """Coalesce adjacent independent CPU map ``ParLoop``s into shared thread-pool launches."""
   if target is not None and getattr(target, "is_gpu", False):
     return
-  local_allocs: set[int] = set()
-  disjoint_params: set[int] = set()
-  for p in fn.params:
-    if isinstance(p, ArrayParam) and p.disjoint:
-      disjoint_params.add(p.buf.uid)
-  fn.body[:] = _coalesce_block(fn.body, local_allocs, disjoint_params)
+  binfo = BufferInfo.analyze(fn)
+  fn.body[:] = _coalesce_block(fn.body, binfo)
   for sub in fn.subfunctions:
     coalesce_cpu_parloops(sub, target=target)

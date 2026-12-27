@@ -151,7 +151,8 @@ _COW_GUARDED = 4
 _COW_EXPRS = 8
 _COW_DIMS = 16
 _COW_POLY = 32
-_COW_ALL = 63
+_COW_MUTABLE = 64
+_COW_ALL = 127
 
 
 class IndexFacts:
@@ -170,6 +171,7 @@ class IndexFacts:
     "expr_eqs",
     "dim_facts",
     "used_guards",
+    "mutable",
     "_poly_cache",
     "_eq_rep",
     "_cow",
@@ -184,6 +186,7 @@ class IndexFacts:
     expr_eqs: set[tuple[object, object]] | None = None,
     dim_facts: dict[int, tuple[DimInfo, frozenset[tuple]]] | None = None,
     used_guards: set[tuple] | None = None,
+    mutable: set[int] | None = None,
   ) -> None:
     self.defs: dict[int, Expr] = {} if defs is None else dict(defs)
     self.vars_by_uid: dict[int, Var] = {} if vars_by_uid is None else dict(vars_by_uid)
@@ -192,9 +195,16 @@ class IndexFacts:
     self.expr_eqs: set[tuple[object, object]] = set() if expr_eqs is None else set(expr_eqs)
     self.dim_facts: dict[int, tuple[DimInfo, frozenset[tuple]]] = {} if dim_facts is None else dict(dim_facts)
     self.used_guards: set[tuple] = set() if used_guards is None else used_guards
+    self.mutable: set[int] = set() if mutable is None else set(mutable)
     self._poly_cache: dict[int, AffineExpr] = {}
     self._eq_rep: dict[object, object] | None = None
     self._cow: int = 0
+
+  def _mut_mutable(self) -> set[int]:
+    if self._cow & _COW_MUTABLE:
+      self.mutable = set(self.mutable)
+      self._cow &= ~_COW_MUTABLE
+    return self.mutable
 
   def _mut_defs(self) -> dict[int, Expr]:
     if self._cow & _COW_DEFS:
@@ -274,6 +284,8 @@ class IndexFacts:
       for v in ir.stmt_defs(s):
         vmap[v.uid] = v
       if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
+        if isinstance(s.value, Var) and s.value.uid == s.var.uid:
+          continue
         uid = s.var.uid
         counts[uid] = counts.get(uid, 0) + 1
         values[uid] = s.value
@@ -289,13 +301,21 @@ class IndexFacts:
               uid = out_v.uid
               counts[uid] = counts.get(uid, 0) + 1
               values[uid] = subst_expr(oe, amap)
-    pure = {u: values[u] for u, c in counts.items() if c == 1 and is_pure_expr(values[u])}
+    mutable = {u for u, c in counts.items() if c > 1}
+    # Never treat a definition that reads a mutable integer as a function-wide invariant.
+    pure = {
+      u: values[u]
+      for u, c in counts.items()
+      if c == 1
+      and is_pure_expr(values[u])
+      and not any(isinstance(x, Var) and x.uid in mutable for x in ir.walk_expr(values[u]))
+    }
     param_defs = getattr(fn, "_param_defs", None)
     if param_defs:
       for u, expr in param_defs.items():
         if u not in counts and is_pure_expr(expr):
           pure[u] = expr
-    facts = cls(pure, vmap, dim_facts=dfacts, used_guards=fn.dim_guards)
+    facts = cls(pure, vmap, dim_facts=dfacts, used_guards=fn.dim_guards, mutable=mutable)
     param_eqs = getattr(fn, "_param_eqs", None)
     if param_eqs:
       for lhs, rhs in param_eqs:
@@ -322,6 +342,7 @@ class IndexFacts:
     child.expr_eqs = self.expr_eqs
     child.dim_facts = self.dim_facts
     child.used_guards = self.used_guards
+    child.mutable = self.mutable
     child._poly_cache = self._poly_cache
     child._eq_rep = self._eq_rep
     self._cow = _COW_ALL
@@ -631,18 +652,53 @@ class IndexFacts:
         out.append(cur)
     return out
 
+  def _invalidate_var_refs(self, uid: int) -> None:
+    """Drop cached checked equalities and dependent local defs mentioning ``uid`` when a mutable scalar is reassigned."""
+    vkey = ("v", uid)
+
+    def _mentions(k: object) -> bool:
+      if k == vkey:
+        return True
+      if isinstance(k, tuple):
+        return any(_mentions(item) for item in k)
+      return False
+
+    if self.defs:
+      stale = [
+        k
+        for k, rhs in self.defs.items()
+        if k == uid or any(isinstance(x, Var) and x.uid == uid for x in ir.walk_expr(rhs))
+      ]
+      if stale:
+        d = self._mut_defs()
+        for k in stale:
+          d.pop(k, None)
+        self._clear_poly()
+    if self.expr_eqs:
+      keep = {(a, b) for a, b in self.expr_eqs if not (_mentions(a) or _mentions(b))}
+      if len(keep) != len(self.expr_eqs):
+        self.expr_eqs = keep
+        self._cow &= ~_COW_EXPRS
+        self._eq_rep = None
+
   def record_stmt(self, s: ir.Stmt) -> None:
     """Absorb integer definitions and checked equalities from ``s``."""
-    if (
-      isinstance(s, Assign)
-      and not isinstance(s.var.type, ir.BufType)
-      and s.var.type.kind in "iu"
-      and is_pure_expr(s.value)
-    ):
+    if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
+      if isinstance(s.value, Var) and s.value.uid == s.var.uid:
+        return
       uid = s.var.uid
       was_seen = uid in self.vars_by_uid
       self.vars_by_uid[uid] = s.var
-      if uid not in self.defs:
+      if uid in self.mutable:
+        self._invalidate_var_refs(uid)
+        return
+      if uid in self.defs:
+        # Reassignment after a prior recorded definition: mark mutable and drop stale def/refs.
+        if self.defs[uid] is not s.value:
+          self._mut_mutable().add(uid)
+          self._invalidate_var_refs(uid)
+        return
+      if is_pure_expr(s.value):
         self._mut_defs()[uid] = s.value
         if was_seen:
           self._clear_poly()
@@ -1237,30 +1293,46 @@ def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
 
 @dataclass
 class BufferInfo:
-  """Single-pass summary of buffer allocations, roots, escapes, stores, and reads."""
+  """Single-pass summary of buffer allocations, possible alias roots, escapes, stores, and reads."""
 
   local_allocs: set[int] = field(default_factory=set)
   root_alloc: dict[int, int] = field(default_factory=dict)
+  possible_roots: dict[int, frozenset[int]] = field(default_factory=dict)
+  same_point_disjoint: frozenset[tuple[int, int]] = field(default_factory=frozenset)
   readonly_params: set[int] = field(default_factory=set)
   disjoint_params: set[int] = field(default_factory=set)
   escapes: set[int] = field(default_factory=set)
   store_counts: dict[int, int] = field(default_factory=dict)
   readers: dict[int, int] = field(default_factory=dict)
-  _alias_roots: dict[int, int] = field(default_factory=dict, repr=False, compare=False)
+  _alias_roots: dict[int, frozenset[int]] = field(default_factory=dict, repr=False, compare=False)
   _local_or_disjoint: set[int] = field(default_factory=set, repr=False, compare=False)
 
   def __post_init__(self) -> None:
-    if self.root_alloc and not self._alias_roots:
-      self._alias_roots = {u: r for u, r in self.root_alloc.items() if r != u}
+    if self.possible_roots and not self._alias_roots:
+      self._alias_roots = {u: rs for u, rs in self.possible_roots.items() if rs != frozenset({u})}
+    elif self.root_alloc and not self._alias_roots:
+      self._alias_roots = {u: frozenset({r}) for u, r in self.root_alloc.items() if r != u}
+      if not self.possible_roots:
+        self.possible_roots = {u: frozenset({r}) for u, r in self.root_alloc.items()}
     if not self._local_or_disjoint and (self.local_allocs or self.disjoint_params):
       self._local_or_disjoint = self.local_allocs | self.disjoint_params
+
+  def roots_of(self, uid: int) -> frozenset[int]:
+    """Return the set of all possible underlying root buffer UIDs for ``uid``."""
+    return self._alias_roots.get(uid) or frozenset({uid})
 
   @classmethod
   def analyze(cls, fn: ir.Function) -> BufferInfo:
     info = cls(disjoint_params=fn.disjoint_params)
+    root_sets: dict[int, set[int]] = {}
+    copy_edges: list[tuple[int, int]] = []
     for p in fn.params:
-      if isinstance(p, ir.ArrayParam) and not p.writes:
-        info.readonly_params.add(p.buf.uid)
+      if isinstance(p, ir.ArrayParam):
+        root_sets[p.buf.uid] = {p.buf.uid}
+        if not p.writes:
+          info.readonly_params.add(p.buf.uid)
+      elif isinstance(p.type, ir.BufType):
+        root_sets[p.uid] = {p.uid}
 
     readers = info.readers
     _var_t = Var
@@ -1318,16 +1390,28 @@ class BufferInfo:
           if ch:
             extend(ch)
 
+    def _collect_buf_srcs(e: Expr, out_srcs: list[int]) -> bool:
+      """Extract all Var buffer sources flowing into ``e``; return False if opaque."""
+      if isinstance(e, Var):
+        out_srcs.append(e.uid)
+        return True
+      if isinstance(e, ir.Null):
+        return True
+      if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3:
+        return _collect_buf_srcs(e.args[1], out_srcs) and _collect_buf_srcs(e.args[2], out_srcs)
+      return False
+
     for s in ir.walk_stmts(fn.body):
       if isinstance(s, ir.Alloc):
         info.local_allocs.add(s.var.uid)
-        info.root_alloc[s.var.uid] = s.var.uid
-      elif isinstance(s, Assign) and isinstance(s.var.type, ir.BufType) and isinstance(s.value, Var):
-        root = info.root_alloc.get(s.value.uid)
-        if root is not None:
-          info.root_alloc[s.var.uid] = root
-          if root != s.var.uid:
-            info._alias_roots[s.var.uid] = root
+        root_sets.setdefault(s.var.uid, set()).add(s.var.uid)
+      elif isinstance(s, Assign) and isinstance(s.var.type, ir.BufType):
+        srcs: list[int] = []
+        if _collect_buf_srcs(s.value, srcs):
+          for su in srcs:
+            copy_edges.append((s.var.uid, su))
+        else:
+          root_sets.setdefault(s.var.uid, set()).add(s.var.uid)
       elif isinstance(s, ir.Store):
         info.store_counts[s.buf.uid] = info.store_counts.get(s.buf.uid, 0) + 1
         note_expr(s.index)
@@ -1348,11 +1432,11 @@ class BufferInfo:
         continue
       elif isinstance(s, ir.IndexExpand):
         info.local_allocs.add(s.offsets.uid)
-        info.root_alloc[s.offsets.uid] = s.offsets.uid
+        root_sets.setdefault(s.offsets.uid, set()).add(s.offsets.uid)
         info.store_counts[s.offsets.uid] = info.store_counts.get(s.offsets.uid, 0) + 1
         for buf, val in s.values:
           info.local_allocs.add(buf.uid)
-          info.root_alloc[buf.uid] = buf.uid
+          root_sets.setdefault(buf.uid, set()).add(buf.uid)
           info.store_counts[buf.uid] = info.store_counts.get(buf.uid, 0) + 1
           note_expr(val)
         note_expr(s.n)
@@ -1368,15 +1452,11 @@ class BufferInfo:
             if summary is not None and out_i in summary.passthru_outs:
               src_arg = s.args[summary.passthru_outs[out_i]]
               if isinstance(src_arg, Var):
-                root = info.root_alloc.get(src_arg.uid)
-                if root is not None:
-                  info.root_alloc[v.uid] = root
-                  if root != v.uid:
-                    info._alias_roots[v.uid] = root
+                copy_edges.append((v.uid, src_arg.uid))
               info.escapes.add(v.uid)
             else:
               info.local_allocs.add(v.uid)
-              info.root_alloc[v.uid] = v.uid
+              root_sets.setdefault(v.uid, set()).add(v.uid)
               info.store_counts[v.uid] = info.store_counts.get(v.uid, 0) + 1
               if summary is None:
                 info.escapes.add(v.uid)
@@ -1391,6 +1471,41 @@ class BufferInfo:
         continue
       note_expr(ir.stmt_exprs(s))
 
+    # Propagate sets of possible allocation/parameter roots through buffer copies across
+    # branches and loop backedges to a fixed point.
+    if copy_edges:
+      copy_dsts = {d for d, _ in copy_edges}
+      changed = True
+      while changed:
+        changed = False
+        for dst_u, src_u in copy_edges:
+          src_set = root_sets.get(src_u)
+          if not src_set:
+            if src_u in copy_dsts:
+              continue
+            src_set = {src_u}
+          dst_set = root_sets.setdefault(dst_u, set())
+          before_n = len(dst_set)
+          dst_set.update(src_set)
+          if len(dst_set) != before_n:
+            changed = True
+      for d in copy_dsts:
+        if not root_sets.get(d):
+          root_sets[d] = {d}
+
+    for u, rset in root_sets.items():
+      if not rset:
+        continue
+      fs = frozenset(rset)
+      info.possible_roots[u] = fs
+      if len(fs) == 1:
+        r_only = next(iter(fs))
+        info.root_alloc[u] = r_only
+        if r_only != u:
+          info._alias_roots[u] = fs
+      else:
+        info._alias_roots[u] = fs
+
     for r in fn.results:
       if isinstance(r, Expr):
         note_expr(r)
@@ -1403,13 +1518,133 @@ class BufferInfo:
         if isinstance(r, ir.ArrayResult) and isinstance(r.buf, Var):
           info.escapes.add(r.buf.uid)
     info._local_or_disjoint = info.local_allocs | info.disjoint_params if info.disjoint_params else info.local_allocs
+    info.same_point_disjoint = cls._detect_ping_pong_disjoint_pairs(fn, info)
     return info
 
-  def may_alias(self, first: set[int], second: set[int]) -> bool:
+  @staticmethod
+  def _detect_ping_pong_disjoint_pairs(fn: ir.Function, info: BufferInfo) -> frozenset[tuple[int, int]]:
+    """Detect pairs of buffer variables ``(a, b)`` initialized to disjoint fresh local
+    allocations outside a loop and updated exclusively by a simultaneous swap at the
+    tail of the loop body (e.g. ``u, nxt = nxt, u`` in Jacobi/stencil loops).
+
+    By induction on iteration count, ``a`` and ``b`` never refer to the same allocation
+    at any single program point inside the loop body (``same_point=True``), even though
+    they share possible roots across different iterations (``same_point=False``)."""
+    pairs: set[tuple[int, int]] = set()
+    # Map top-level (outside loops) single-assignment buffer roots: uid -> root_uid (must be local_alloc)
+    outer_defs: dict[int, list[int]] = {}
+    loop_stmts: list[ir.Stmt] = []
+    for s in fn.body:
+      if isinstance(s, ir.Alloc):
+        outer_defs.setdefault(s.var.uid, []).append(s.var.uid)
+      elif isinstance(s, Assign) and isinstance(s.var.type, ir.BufType) and isinstance(s.value, Var):
+        outer_defs.setdefault(s.var.uid, []).append(s.value.uid)
+      elif isinstance(s, (ir.ForRange, ir.While)):
+        loop_stmts.append(s)
+
+    def _outer_unique_local_root(uid: int) -> int | None:
+      seen: set[int] = set()
+      cur = uid
+      while cur not in seen:
+        seen.add(cur)
+        defs_u = outer_defs.get(cur)
+        if not defs_u or len(defs_u) != 1:
+          return cur if cur in info.local_allocs else None
+        nxt = defs_u[0]
+        if nxt == cur:
+          return cur if cur in info.local_allocs else None
+        cur = nxt
+      return None
+
+    # Count all buffer assignments across the function to ensure (a, b) aren't mutated outside the swap
+    all_buf_assigns: dict[int, int] = {}
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, Assign) and isinstance(s.var.type, ir.BufType):
+        all_buf_assigns[s.var.uid] = all_buf_assigns.get(s.var.uid, 0) + 1
+
+    for lp in loop_stmts:
+      body = lp.body
+      # Collect all buffer assignments inside the loop (must be top-level straight-line only, none in If/nested loops)
+      nested_buf_assigns: set[int] = set()
+      for st in body:
+        for b in ir.sub_blocks(st):
+          for sub in ir.walk_stmts(b):
+            if isinstance(sub, Assign) and isinstance(sub.var.type, ir.BufType):
+              nested_buf_assigns.add(sub.var.uid)
+      top_buf_assigns: list[tuple[int, int, int]] = []  # (stmt_idx, dst_uid, src_uid)
+      for idx_s, st in enumerate(body):
+        if isinstance(st, Assign) and isinstance(st.var.type, ir.BufType):
+          if isinstance(st.value, Var):
+            top_buf_assigns.append((idx_s, st.var.uid, st.value.uid))
+          else:
+            nested_buf_assigns.add(st.var.uid)
+      # Simulate straight-line symbolic buffer state from the first assignment to any swapped var
+      # to recognize both 3-assign swaps (t=a; a=b; b=t) and 4-assign snapshot swaps (s1=a; s2=b; b=s1; a=s2).
+      assign_counts_in_loop: dict[int, int] = {}
+      for _, d, _ in top_buf_assigns:
+        assign_counts_in_loop[d] = assign_counts_in_loop.get(d, 0) + 1
+      # Symbolic state: cur_val[uid] = initial uid flowing into uid at end of loop body
+      cur_val: dict[int, int] = {}
+      first_write_idx: dict[int, int] = {}
+      for idx_s, d, src in top_buf_assigns:
+        if d in nested_buf_assigns:
+          continue
+        first_write_idx.setdefault(d, idx_s)
+        cur_val[d] = cur_val.get(src, src)
+      # Find 2-cycles: cur_val[a] == b and cur_val[b] == a
+      for a, dst_of_a in cur_val.items():
+        b = dst_of_a
+        if a >= b or cur_val.get(b) != a:
+          continue
+        if a in nested_buf_assigns or b in nested_buf_assigns:
+          continue
+        if assign_counts_in_loop.get(a, 0) != 1 or assign_counts_in_loop.get(b, 0) != 1:
+          continue
+        # Ensure neither a nor b is read or written AFTER the swap starts in the loop body
+        swap_start = min(first_write_idx[a], first_write_idx[b])
+        if any(
+          isinstance(st_after, (ir.Store, ir.IndexMap, ir.IndexReduce, ir.IndexScatter, ir.ForRange, ir.While, ir.If))
+          for st_after in body[swap_start:]
+        ):
+          continue
+        # Ensure outside the loop, a and b are initialized at most once each to disjoint local Allocs
+        if all_buf_assigns.get(a, 0) > 2 or all_buf_assigns.get(b, 0) > 2:
+          continue
+        ra = _outer_unique_local_root(a)
+        rb = _outer_unique_local_root(b)
+        if ra is not None and rb is not None and ra != rb:
+          pairs.add((a, b))
+    return frozenset(pairs)
+
+  def _pair_may_alias(self, u: int, v: int, *, same_point: bool) -> bool:
+    if u == v:
+      return True
+    if same_point and self.same_point_disjoint:
+      key = (u, v) if u < v else (v, u)
+      if key in self.same_point_disjoint:
+        return False
+    alias_roots = self._alias_roots
+    r1 = alias_roots.get(u, frozenset({u}))
+    r2 = alias_roots.get(v, frozenset({v}))
+    if not r1.isdisjoint(r2):
+      return True
+    local_allocs = self.local_allocs
+    if r1 <= local_allocs or r2 <= local_allocs:
+      return False
+    if not self.disjoint_params:
+      return True
+    local_or_disjoint = self._local_or_disjoint
+    return not (r1 <= local_or_disjoint and r2 <= local_or_disjoint)
+
+  def may_alias(self, first: set[int], second: set[int], *, same_point: bool = True) -> bool:
     """True if any buffer in ``first`` could alias a buffer in ``second``.
 
     Distinct local ``Alloc`` roots never alias each other or any external
-    parameter; non-local parameters conservatively may alias each other."""
+    parameter; branch/loop-merged aliases carry their full set of possible roots;
+    non-local parameters conservatively may alias each other. When ``same_point=True``
+    (default), ping-pong loop-swapped pairs initialized to disjoint local allocations
+    are proven disjoint at any single program point; set ``same_point=False`` for
+    cross-iteration queries (such as hoisting a load out of an enclosing loop)."""
     if not first or not second:
       return False
     if not first.isdisjoint(second):
@@ -1426,8 +1661,10 @@ class BufferInfo:
         return True
       local_or_disjoint = self._local_or_disjoint
       return not (first <= local_or_disjoint and second <= local_or_disjoint)
-    r1 = first if first.isdisjoint(alias_roots) else {alias_roots.get(u, u) for u in first}
-    r2 = second if second.isdisjoint(alias_roots) else {alias_roots.get(u, u) for u in second}
+    if same_point and self.same_point_disjoint:
+      return any(self._pair_may_alias(u, v, same_point=True) for u in first for v in second)
+    r1 = first if first.isdisjoint(alias_roots) else {r for u in first for r in alias_roots.get(u, (u,))}
+    r2 = second if second.isdisjoint(alias_roots) else {r for u in second for r in alias_roots.get(u, (u,))}
     if not r1.isdisjoint(r2):
       return True
     if r1 <= local_allocs or r2 <= local_allocs:

@@ -1985,7 +1985,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
         return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
       return loc.is_proven_nonneg(e, extra_nonneg=set(upper_bound))
 
-    def _mixed_radix_ub(e: Expr, depth: int = 4) -> Expr | None:
+    def _mixed_radix_ub(e: Expr, depth: int = 10) -> Expr | None:
       """Return a provable strict upper bound ``B`` such that ``0 <= e < B``, supporting
       mixed-radix sums ``q * B_r + r`` where ``0 <= q < U_q`` and ``0 <= r < B_r``."""
       if isinstance(e, Var):
@@ -2037,6 +2037,107 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
             return True
       return False
 
+    def _is_int64_ty(ty) -> bool:
+      return not isinstance(ty, ir.BufType) and ty.kind == "i" and ty.bits == 64
+
+    def _const_interval_no_wrap(e: Expr, ty_lo: int, ty_hi: int, depth: int = 8) -> tuple[int, int] | None:
+      """Return concrete integer interval ``(lo, hi)`` proving ``e`` and every intermediate
+      operation inside ``e`` fit in ``[ty_lo, ty_hi]`` without fixed-width wrapping."""
+      if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
+        v = int(e.value)
+        return (v, v) if ty_lo <= v <= ty_hi else None
+      if isinstance(e, Var):
+        ub = upper_bound.get(e.uid)
+        if isinstance(ub, Const) and not isinstance(ub.value, bool) and isinstance(ub.value, int) and ub.value >= 1:
+          hi_v = int(ub.value) - 1
+          return (0, hi_v) if ty_lo <= 0 and hi_v <= ty_hi else None
+        if depth > 0 and e.uid in local_defs:
+          rhs = local_defs[e.uid]
+          if rhs is not e:
+            return _const_interval_no_wrap(rhs, ty_lo, ty_hi, depth - 1)
+        if loc.is_proven_nonneg(e):
+          di, _ = loc.dim_info(e)
+          if di.hi is not None and ty_lo <= di.lo and di.hi <= ty_hi:
+            return (int(di.lo), int(di.hi))
+        return None
+      if isinstance(e, ir.Cast):
+        if depth <= 0 or isinstance(e.arg.type, ir.BufType) or e.arg.type.kind not in "iu":
+          return None
+        iv = _const_interval_no_wrap(e.arg, ty_lo, ty_hi, depth - 1)
+        if iv is None:
+          return None
+        a_bits = e.arg.type.bits
+        a_lo, a_hi = (
+          (-(1 << (a_bits - 1)), (1 << (a_bits - 1)) - 1) if e.arg.type.kind == "i" else (0, (1 << a_bits) - 1)
+        )
+        return iv if (a_lo <= iv[0] and iv[1] <= a_hi and ty_lo <= iv[0] and iv[1] <= ty_hi) else None
+      if depth > 0 and isinstance(e, ir.Prim) and len(e.args) == 2:
+        a_iv = _const_interval_no_wrap(e.args[0], ty_lo, ty_hi, depth - 1)
+        b_iv = _const_interval_no_wrap(e.args[1], ty_lo, ty_hi, depth - 1)
+        if a_iv is None or b_iv is None:
+          return None
+        a0, a1 = a_iv
+        b0, b1 = b_iv
+        if e.op == "add":
+          lo_v, hi_v = a0 + b0, a1 + b1
+        elif e.op == "sub":
+          lo_v, hi_v = a0 - b1, a1 - b0
+        elif e.op == "mul":
+          prods = (a0 * b0, a0 * b1, a1 * b0, a1 * b1)
+          lo_v, hi_v = min(prods), max(prods)
+        elif e.op == "floordiv" and b0 >= 1:
+          lo_v, hi_v = a0 // b1, a1 // b0
+        else:
+          return None
+        return (lo_v, hi_v) if ty_lo <= lo_v and hi_v <= ty_hi else None
+      return None
+
+    def _is_int64_index_expr(e: Expr, depth: int = 8) -> bool:
+      """True when ``e`` and every intermediate arithmetic op in ``e`` is ``int64``."""
+      if not _is_int64_ty(e.type):
+        return False
+      if isinstance(e, Const):
+        return True
+      if isinstance(e, Var):
+        if depth > 0 and e.uid in local_defs and local_defs[e.uid] is not e:
+          return _is_int64_index_expr(local_defs[e.uid], depth - 1)
+        return True
+      if isinstance(e, ir.Cast):
+        return (
+          depth > 0
+          and not isinstance(e.arg.type, ir.BufType)
+          and e.arg.type.kind in "iu"
+          and e.arg.type.bits <= 64
+          and _is_int64_index_expr(e.arg, depth - 1)
+        )
+      if depth > 0 and isinstance(e, ir.Prim):
+        return all(_is_int64_index_expr(a, depth - 1) for a in e.args)
+      return False
+
+    def _numerator_no_overflow(x_e: Expr, d_e: Expr, target_ty) -> bool:
+      """Prove fixed-width numerator ``x_e`` cannot wrap at ``target_ty`` width before
+      applying mathematical Euclidean divmod identities ``(Q * D + R) // D == Q + R // D``."""
+      bits = target_ty.bits
+      if target_ty.kind == "i":
+        ty_lo, ty_hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+      else:
+        ty_lo, ty_hi = 0, (1 << bits) - 1
+      # 1. Exact concrete interval proof (works for any fixed integer width: int8..uint64).
+      if _const_interval_no_wrap(x_e, ty_lo, ty_hi) is not None:
+        return True
+      # 2. Row-major Int64 mixed-radix index proof (bounds derived from active shape/loop extents).
+      if _is_int64_ty(target_ty) and _is_int64_index_expr(x_e):
+        if _mixed_radix_ub(x_e) is not None:
+          return True
+        # Also allow pure shape-stride products ``q * d`` (zero remainder) where ``q`` is a
+        # bounded index and ``d`` is an active positive shape extent.
+        x_terms = _split_add_terms(x_e, local_defs)
+        if len(x_terms) == 1:
+          qt = _div_exact_term(x_terms[0], d_e, local_defs, loc, prod_eqs)
+          if qt is not None and _mixed_radix_ub(qt) is not None and loc.expr_key(d_e) in pos_keys:
+            return True
+      return False
+
     blk_changed = False
     new_body: list[ir.Stmt] = []
     for st in stmts:
@@ -2061,7 +2162,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
                   break
         elif isinstance(val, ir.Prim) and val.op == "floordiv" and len(val.args) == 2:
           x_e, d_e = val.args
-          if _is_pos(d_e):
+          if _is_pos(d_e) and _numerator_no_overflow(x_e, d_e, st.var.type):
             terms = _split_add_terms(x_e, local_defs)
             q_terms: list[Expr] = []
             r_terms: list[Expr] = []
@@ -2077,8 +2178,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
                 q_sum = _sum_exprs(q_terms)
                 if _strictly_below(rem_e, d_e):
                   # Exact Euclidean division: (Q * D + R) // D == Q, remainder == R
-                  st = Assign(st.var, q_sum)
-                  val = q_sum
+                  st = Assign(st.var, q_sum if q_sum.type == st.var.type else ir.Cast(q_sum, st.var.type))
+                  val = st.value
                   simplified_div[st.var.uid] = (x_e, d_e, rem_e)
                   if isinstance(q_sum, Var) and q_sum.uid in upper_bound:
                     upper_bound[st.var.uid] = upper_bound[q_sum.uid]
@@ -2086,7 +2187,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
                 else:
                   # Partial split: (Q * D + R) // D == Q + (R // D), remainder == R - (R // D) * D
                   q_rem_v = Var("qrem", st.var.type)
-                  q_rem_e = ir.Prim("floordiv", (rem_e, d_e), st.var.type)
+                  rem_typed = rem_e if rem_e.type == st.var.type else ir.Cast(rem_e, st.var.type)
+                  q_rem_e = ir.Prim("floordiv", (rem_typed, d_e), st.var.type)
                   q_rem_st = Assign(q_rem_v, q_rem_e)
                   new_body.append(q_rem_st)
                   local_defs[q_rem_v.uid] = q_rem_e
@@ -2095,9 +2197,10 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
                     ub_qrem = _div_exact_term(upper_bound[rem_e.uid], d_e, local_defs, loc, prod_eqs)
                     if ub_qrem is not None:
                       upper_bound[q_rem_v.uid] = ub_qrem
-                  val = iadd(q_sum, q_rem_v)
+                  q_sum_typed = q_sum if q_sum.type == st.var.type else ir.Cast(q_sum, st.var.type)
+                  val = ir.Prim("add", (q_sum_typed, q_rem_v), st.var.type)
                   st = Assign(st.var, val)
-                  rem_after = ir.Prim("sub", (rem_e, imul(q_rem_v, d_e)), st.var.type)
+                  rem_after = ir.Prim("sub", (rem_typed, ir.Prim("mul", (q_rem_v, d_e), st.var.type)), st.var.type)
                   simplified_div[st.var.uid] = (x_e, d_e, rem_after)
                   blk_changed = True
         local_defs[st.var.uid] = val
@@ -4664,11 +4767,11 @@ def elide_identity_copies(fn: ir.Function, facts: IndexFacts, binfo: BufferInfo)
       continue
     if any(binfo.may_alias(stmt_writes[j], {src.uid}) for j in range(i + 1, last_use_idx + 1)):
       continue
-    # Check Release lifetime of src (and its root allocation, if any)
-    src_root = binfo.root_alloc.get(src.uid, src.uid)
+    # Check Release lifetime of src (and all its possible root allocations, if any)
     src_rels = list(rel_pos.get(src.uid, ()))
-    if src_root != src.uid:
-      src_rels.extend(rel_pos.get(src_root, ()))
+    for src_root in binfo.roots_of(src.uid):
+      if src_root != src.uid:
+        src_rels.extend(rel_pos.get(src_root, ()))
     if any(r < 0 or r <= i for r in src_rels):
       continue
     for r in src_rels:
