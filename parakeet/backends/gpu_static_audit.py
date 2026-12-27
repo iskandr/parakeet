@@ -372,10 +372,27 @@ def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
       "target.cuda_arch_capabilities((12, 0)) misclassified consumer Blackwell sm_120 with Hopper/datacenter-Blackwell features"
     )
 
-  # 8. Direct-PTX ptx_check baseline sanity (version/arch gating)
+  # 8. Direct-PTX ptx_check baseline sanity (version/arch gating + module-scope .extern .shared)
   bad_ptx = ".version 7.8\n.target sm_100a\n.address_size 64\n.visible .entry k() { ret; }\n"
   if not ptx_mod.ptx_check(bad_ptx):
     errors.append("ptx.ptx_check failed to reject .version 7.8 with .target sm_100a")
+  bad_entry_extern = (
+    ".version 7.8\n.target sm_80\n.address_size 64\n"
+    ".visible .entry k()\n{\n  .extern .shared .align 16 .b8 parakeet_dyn_smem[];\n  ret;\n}\n"
+  )
+  if not ptx_mod.ptx_check(bad_entry_extern):
+    errors.append("ptx.ptx_check failed to reject .extern .shared declared inside .entry (must be module scope)")
+  bad_wgmma_100a = (
+    ".version 8.7\n.target sm_100a\n.address_size 64\n.visible .entry k()\n{\n  wgmma.fence.sync.aligned;\n  ret;\n}\n"
+  )
+  if not ptx_mod.ptx_check(bad_wgmma_100a):
+    errors.append("ptx.ptx_check failed to reject Hopper-only wgmma on sm_100a")
+  bad_tcgen_120a = (
+    ".version 8.7\n.target sm_120a\n.address_size 64\n"
+    ".visible .entry k()\n{\n  .reg .b32 %r0;\n  mov.b32 %r0, 0;\n  tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r0, 128;\n  ret;\n}\n"
+  )
+  if not ptx_mod.ptx_check(bad_tcgen_120a):
+    errors.append("ptx.ptx_check failed to reject datacenter-Blackwell-only tcgen05 on sm_120a")
 
   return errors
 

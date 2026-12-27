@@ -2281,6 +2281,9 @@ class CuPyDriver:
       cached = self._cached_kernel(cache_key, plan if source is None else None)
     if cached is not None:
       record_cache_event("kernel_hit")
+      smem = int((plan.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+      if smem > 0:
+        self._set_func_max_smem(cached, smem)
       return cached
     if mode == "ptx" and allow_ptx and source is None:
       with self._cache_lock:
@@ -2291,6 +2294,9 @@ class CuPyDriver:
         if loaded is not None:
           kernel = loaded[0]
           plan.extra["compiled_by_ptx"] = True
+          smem = int((plan.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+          if smem > 0:
+            self._set_func_max_smem(kernel, smem)
           with self._cache_lock:
             self._compiled_cache[cache_key] = (kernel, True)
             self.ptx_compiled_count += 1
@@ -2523,6 +2529,10 @@ class CuPyDriver:
     if ptx_todo:
       loaded = self._load_ptx_entries([b for _, _, _, _, _, _, b in ptx_todo], [n for _, _, _, _, _, n, _ in ptx_todo])
       if loaded is not None:
+        for (p_ptx, _, _, _, _, _, _), fn in zip(ptx_todo, loaded):
+          smem = int((p_ptx.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+          if smem > 0:
+            self._set_func_max_smem(fn, smem)
         with self._cache_lock:
           for (p_ptx, _, ckey, _, _, _, _), fn in zip(ptx_todo, loaded):
             p_ptx.extra["compiled_by_ptx"] = True
@@ -2693,12 +2703,22 @@ class CuPyDriver:
     if smem <= 0:
       return
     fn_ptr = _cu_fn_ptr(kernel)
-    cfg = getattr(self, "_smem_configured", None)
-    if cfg is None:
-      cfg = {}
-      self._smem_configured = cfg
-    if fn_ptr and cfg.get(fn_ptr, 0) >= smem:
-      return
+    lock = getattr(self, "_cache_lock", None)
+    if lock is not None:
+      with lock:
+        cfg = getattr(self, "_smem_configured", None)
+        if cfg is None:
+          cfg = {}
+          self._smem_configured = cfg
+        if fn_ptr and cfg.get(fn_ptr, 0) >= smem:
+          return
+    else:
+      cfg = getattr(self, "_smem_configured", None)
+      if cfg is None:
+        cfg = {}
+        self._smem_configured = cfg
+      if fn_ptr and cfg.get(fn_ptr, 0) >= smem:
+        return
     ok = False
     if fn_ptr:
       # 1. CuPy driver API directly (works on cupy.cuda.function.Function & RawKernel)
@@ -2725,7 +2745,11 @@ class CuPyDriver:
       kernel.max_dynamic_shared_size_bytes = int(smem)
       ok = True
     if ok and fn_ptr:
-      cfg[fn_ptr] = int(smem)
+      if lock is not None:
+        with lock:
+          cfg[fn_ptr] = int(smem)
+      else:
+        cfg[fn_ptr] = int(smem)
 
   def launch(
     self,
@@ -3693,8 +3717,8 @@ class CudaDevice(DeviceBase):
         and (
           budget_mode
           or has_argsort
-          or "gemm_storage" in p.extra.get("tiled", {})
-          or len(p.extra.get("tiled", {}).get("variants") or ()) >= 2
+          or "gemm_storage" in (p.extra.get("tiled") or {})
+          or len((p.extra.get("tiled") or {}).get("variants") or ()) >= 2
         )
         for p in plans
       ):

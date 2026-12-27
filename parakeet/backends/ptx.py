@@ -41,6 +41,7 @@ from .tiled_gpu import (
   NTX,
   NTY,
   _collect_epilogue_before,
+  _extract_unit_stride_load,
   _stage_prefers_dim0_fast,
   column_reduce_geometry,
   hoist_warp_reduce_plan,
@@ -229,7 +230,7 @@ class PtxEntry:
 
 
 class PtxEmitter:
-  """Lowers Parakeet loop IR into virtual-register PTX 7.8 instructions."""
+  """Lowers Parakeet loop IR into virtual-register PTX (7.8 / 8.4 / 8.7) instructions."""
 
   def __init__(self, *, arch: str = "sm_80", ro_bufs: frozenset[int] = frozenset(), approx_math: bool = False) -> None:
     self.arch = arch
@@ -237,7 +238,7 @@ class PtxEmitter:
     self._has_bf16_cvt = _arch_supports_bf16_cvt(arch)
     self._has_tanh_approx = approx_math and _arch_supports_tanh_approx(arch)
     self.ro_bufs = ro_bufs
-    self._counters: dict[str, int] = {"%p": 0, "%h": 0, "%r": 0, "%rd": 0, "%f": 0, "%fd": 0}
+    self._counters: dict[str, int] = {"%p": 0, "%h": 0, "%r": 0, "%rd": 0, "%f": 0, "%fd": 0, "%rq": 0}
     self._label_id = 0
     self.reg_types: dict[str, str] = {}
     self.insts: list[PtxInst] = []
@@ -286,6 +287,9 @@ class PtxEmitter:
 
   def new_f64(self) -> str:
     return self._new_reg_raw(".f64", "%fd")
+
+  def new_b128(self) -> str:
+    return self._new_reg_raw(".b128", "%rq")
 
   def new_label(self, prefix: str = "L") -> str:
     idx = self._label_id
@@ -2064,6 +2068,308 @@ class PtxEmitter:
     dst = self.new_reg(elt)
     self.emit(f"ld.shared.{ptx_ty} {dst}, [{addr_expr}];", defs=(dst,), uses=(addr,))
     return dst
+
+  # ---- modern SM80 / SM90a / SM100a PTX instruction helpers ----------------
+
+  def _to_shared_u32(self, sh_addr_r: str) -> str:
+    """Narrow a 64-bit ``.shared`` state-space register to 32-bit ``.b32`` if needed."""
+    if self.reg_types.get(sh_addr_r) == ".b64":
+      sh32 = self.new_b32()
+      self.emit(f"cvt.u32.u64 {sh32}, {sh_addr_r};", defs=(sh32,), uses=(sh_addr_r,))
+      return sh32
+    return sh_addr_r
+
+  def emit_cvta_to_shared(self, generic_addr_r: str) -> str:
+    """Convert a generic 64-bit pointer into a 32-bit ``.shared`` state-space address."""
+    sh64 = self.new_b64()
+    sh32 = self.new_b32()
+    self.emit(f"cvta.to.shared.u64 {sh64}, {generic_addr_r};", defs=(sh64,), uses=(generic_addr_r,))
+    self.emit(f"cvt.u32.u64 {sh32}, {sh64};", defs=(sh32,), uses=(sh64,))
+    return sh32
+
+  def emit_cp_async(self, dst_sh_r: str, src_g_r: str, nbytes: int, *, cache_op: str = "ca") -> None:
+    """Emit ``cp.async.{ca,cg}.shared.global [dst], [src], nbytes;`` (``sm_80+``)."""
+    if cache_op not in ("ca", "cg"):
+      raise ValueError(f"cp.async cache_op must be 'ca' or 'cg', got {cache_op!r}")
+    if cache_op == "cg" and nbytes != 16:
+      raise ValueError(f"cp.async.cg requires nbytes == 16, got {nbytes}")
+    if cache_op == "ca" and nbytes not in (4, 8, 16):
+      raise ValueError(f"cp.async.ca requires nbytes in (4, 8, 16), got {nbytes}")
+    sh_op = self._to_shared_u32(dst_sh_r)
+    self.emit(
+      f"cp.async.{cache_op}.shared.global [{sh_op}], [{src_g_r}], {nbytes};",
+      uses=(sh_op, src_g_r),
+      side_effect=True,
+    )
+
+  def emit_cp_async_commit(self) -> None:
+    """Emit ``cp.async.commit_group;`` (``sm_80+``)."""
+    self.emit("cp.async.commit_group;", side_effect=True)
+
+  def emit_cp_async_wait(self, n: int = 0) -> None:
+    """Emit ``cp.async.wait_group n;`` (``sm_80+``)."""
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+      raise ValueError(f"cp.async.wait_group requires non-negative integer, got {n!r}")
+    self.emit(f"cp.async.wait_group {n};", side_effect=True)
+
+  def emit_ldmatrix_x4(
+    self, dst_regs: tuple[str, str, str, str] | list[str], sh_addr_r: str, *, trans: bool = False
+  ) -> None:
+    """Emit ``ldmatrix.sync.aligned.m8n8.x4{.trans}.shared.b16 {r0..r3}, [addr];`` (``sm_75+``)."""
+    if len(dst_regs) != 4:
+      raise ValueError(f"ldmatrix.x4 requires 4 destination registers, got {len(dst_regs)}")
+    sh_op = self._to_shared_u32(sh_addr_r)
+    op = "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16" if trans else "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
+    r0, r1, r2, r3 = dst_regs
+    self.emit(f"{op} {{{r0}, {r1}, {r2}, {r3}}}, [{sh_op}];", defs=(r0, r1, r2, r3), uses=(sh_op,), side_effect=True)
+
+  def emit_stmatrix_x4(
+    self, sh_addr_r: str, src_regs: tuple[str, str, str, str] | list[str], *, trans: bool = False
+  ) -> None:
+    """Emit ``stmatrix.sync.aligned.m8n8.x4{.trans}.shared::cta.b16 [addr], {r0..r3};`` (``sm_90a+``)."""
+    if len(src_regs) != 4:
+      raise ValueError(f"stmatrix.x4 requires 4 source registers, got {len(src_regs)}")
+    sh_op = self._to_shared_u32(sh_addr_r)
+    op = (
+      "stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16"
+      if trans
+      else "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16"
+    )
+    r0, r1, r2, r3 = src_regs
+    self.emit(f"{op} [{sh_op}], {{{r0}, {r1}, {r2}, {r3}}};", uses=(sh_op, r0, r1, r2, r3), side_effect=True)
+
+  def emit_mma_sync_m16n8k8_tf32(
+    self,
+    d_regs: tuple[str, str, str, str] | list[str],
+    a_regs: tuple[str, str, str, str] | list[str],
+    b_regs: tuple[str, str] | list[str],
+    c_regs: tuple[str, str, str, str] | list[str],
+  ) -> None:
+    """Emit ``mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`` (``sm_80+``)."""
+    if len(d_regs) != 4 or len(a_regs) != 4 or len(b_regs) != 2 or len(c_regs) != 4:
+      raise ValueError("mma.sync.m16n8k8.tf32 requires 4 d, 4 a, 2 b, 4 c registers")
+    d0, d1, d2, d3 = d_regs
+    a0, a1, a2, a3 = a_regs
+    b0, b1 = b_regs
+    c0, c1, c2, c3 = c_regs
+    self.emit(
+      f"mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+      f"{{{d0}, {d1}, {d2}, {d3}}}, {{{a0}, {a1}, {a2}, {a3}}}, {{{b0}, {b1}}}, {{{c0}, {c1}, {c2}, {c3}}};",
+      defs=(d0, d1, d2, d3),
+      uses=(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3),
+      side_effect=True,
+    )
+
+  def emit_mma_sync_m16n8k16(
+    self,
+    d_regs: tuple[str, str, str, str] | list[str],
+    a_regs: tuple[str, str, str, str] | list[str],
+    b_regs: tuple[str, str] | list[str],
+    c_regs: tuple[str, str, str, str] | list[str],
+    *,
+    ab_type: str = "f16",
+    cd_type: str = "f32",
+  ) -> None:
+    """Emit ``mma.sync.aligned.m16n8k16.row.col.{cd}.{ab}.{ab}.{cd}`` (``sm_80+``)."""
+    if len(d_regs) != 4 or len(a_regs) != 4 or len(b_regs) != 2 or len(c_regs) != 4:
+      raise ValueError("mma.sync.m16n8k16 requires 4 d, 4 a, 2 b, 4 c registers")
+    if ab_type not in ("f16", "bf16"):
+      raise ValueError(f"mma.sync.m16n8k16 ab_type must be 'f16' or 'bf16', got {ab_type!r}")
+    if cd_type not in ("f32", "f16") or (ab_type == "bf16" and cd_type != "f32"):
+      raise ValueError(f"invalid mma.sync.m16n8k16 type pair ab={ab_type!r}, cd={cd_type!r}")
+    d0, d1, d2, d3 = d_regs
+    a0, a1, a2, a3 = a_regs
+    b0, b1 = b_regs
+    c0, c1, c2, c3 = c_regs
+    self.emit(
+      f"mma.sync.aligned.m16n8k16.row.col.{cd_type}.{ab_type}.{ab_type}.{cd_type} "
+      f"{{{d0}, {d1}, {d2}, {d3}}}, {{{a0}, {a1}, {a2}, {a3}}}, {{{b0}, {b1}}}, {{{c0}, {c1}, {c2}, {c3}}};",
+      defs=(d0, d1, d2, d3),
+      uses=(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3),
+      side_effect=True,
+    )
+
+  def emit_mbarrier_init(self, mbar_r: str, count_r: str | int) -> None:
+    """Emit ``mbarrier.init.shared.b64 [mbar], count;`` (``sm_80+``)."""
+    sh_op = self._to_shared_u32(mbar_r)
+    uses = (sh_op, count_r) if isinstance(count_r, str) else (sh_op,)
+    self.emit(f"mbarrier.init.shared.b64 [{sh_op}], {count_r};", uses=uses, side_effect=True)
+
+  def emit_mbarrier_arrive_expect_tx(self, mbar_r: str, tx_bytes_r: str | int, *, state_r: str | None = None) -> None:
+    """Emit ``mbarrier.arrive.expect_tx.shared::cta.b64 dst, [mbar], tx_bytes;`` (``sm_90+``)."""
+    sh_op = self._to_shared_u32(mbar_r)
+    dst = state_r if state_r is not None else "_"
+    defs = (state_r,) if state_r is not None else ()
+    uses = (sh_op, tx_bytes_r) if isinstance(tx_bytes_r, str) else (sh_op,)
+    self.emit(
+      f"mbarrier.arrive.expect_tx.shared::cta.b64 {dst}, [{sh_op}], {tx_bytes_r};",
+      defs=defs,
+      uses=uses,
+      side_effect=True,
+    )
+
+  def emit_mbarrier_test_wait_parity(self, pred_r: str, mbar_r: str, parity_r: str | int) -> None:
+    """Emit ``mbarrier.test_wait.parity.shared.b64 pred, [mbar], parity;`` (``sm_80+``)."""
+    sh_op = self._to_shared_u32(mbar_r)
+    uses = (sh_op, parity_r) if isinstance(parity_r, str) else (sh_op,)
+    self.emit(
+      f"mbarrier.test_wait.parity.shared.b64 {pred_r}, [{sh_op}], {parity_r};",
+      defs=(pred_r,),
+      uses=uses,
+      side_effect=True,
+    )
+
+  def emit_mbarrier_try_wait_parity(self, pred_r: str, mbar_r: str, parity_r: str | int) -> None:
+    """Emit ``mbarrier.try_wait.parity.shared.b64 pred, [mbar], parity;`` (``sm_90+``, PTX 7.8+)."""
+    sh_op = self._to_shared_u32(mbar_r)
+    uses = (sh_op, parity_r) if isinstance(parity_r, str) else (sh_op,)
+    self.emit(
+      f"mbarrier.try_wait.parity.shared.b64 {pred_r}, [{sh_op}], {parity_r};",
+      defs=(pred_r,),
+      uses=uses,
+      side_effect=True,
+    )
+
+  def emit_mbarrier_wait_parity(self, mbar_r: str, parity_r: str | int) -> None:
+    """Emit an arch-appropriate mbarrier parity polling loop.
+
+    Uses ``mbarrier.try_wait.parity.shared.b64`` on ``sm_90+`` (PTX ISA §9.7.15.16.19)
+    and ``mbarrier.test_wait.parity.shared.b64`` on Ampere/Ada (``sm_80``/``sm_89``).
+    """
+    sm = _parse_sm_number(self.arch)
+    lbl = self.new_label("mbar_wait")
+    p_done = self.new_pred()
+    self.emit(f"{lbl}:", side_effect=True)
+    if sm is not None and sm >= 90:
+      self.emit_mbarrier_try_wait_parity(p_done, mbar_r, parity_r)
+    else:
+      self.emit_mbarrier_test_wait_parity(p_done, mbar_r, parity_r)
+    self.emit(f"@!{p_done} bra {lbl};", uses=(p_done,), side_effect=True)
+
+  def emit_fence_proxy_async_shared(self) -> None:
+    """Emit ``fence.proxy.async.shared::cta;`` (``sm_90+``)."""
+    self.emit("fence.proxy.async.shared::cta;", side_effect=True)
+
+  def emit_tma_load_2d(self, dst_sh_r: str, desc_r: str, mbar_r: str, coord0_r: str, coord1_r: str) -> None:
+    """Emit 2D TMA tensor load ``cp.async.bulk.tensor.2d.shared::cluster.global...`` (``sm_90+``)."""
+    sh_op = self._to_shared_u32(dst_sh_r)
+    mbar_op = self._to_shared_u32(mbar_r)
+    self.emit(
+      f"cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+      f"[{sh_op}], [{desc_r}, {{{coord0_r}, {coord1_r}}}], [{mbar_op}];",
+      uses=(sh_op, desc_r, coord0_r, coord1_r, mbar_op),
+      side_effect=True,
+    )
+
+  def emit_tma_store_2d(self, desc_r: str, src_sh_r: str, coord0_r: str, coord1_r: str) -> None:
+    """Emit 2D TMA tensor store ``cp.async.bulk.tensor.2d.global.shared::cta.bulk_group`` (``sm_90+``)."""
+    sh_op = self._to_shared_u32(src_sh_r)
+    self.emit(
+      f"cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [{desc_r}, {{{coord0_r}, {coord1_r}}}], [{sh_op}];",
+      uses=(desc_r, coord0_r, coord1_r, sh_op),
+      side_effect=True,
+    )
+
+  def emit_setmaxnreg(self, nregs: int, *, dec: bool = True) -> None:
+    """Emit ``setmaxnreg.{dec,inc}.sync.aligned.u32 nregs;`` (``sm_90a+``)."""
+    if not isinstance(nregs, int) or isinstance(nregs, bool) or nregs < 24 or nregs > 256 or nregs % 8 != 0:
+      raise ValueError(f"setmaxnreg requires register count divisible by 8 in [24, 256], got {nregs!r}")
+    direction = "dec" if dec else "inc"
+    self.emit(f"setmaxnreg.{direction}.sync.aligned.u32 {nregs};", side_effect=True)
+
+  def emit_wgmma_fence(self) -> None:
+    """Emit ``wgmma.fence.sync.aligned;`` (``sm_90a+``)."""
+    self.emit("wgmma.fence.sync.aligned;", side_effect=True)
+
+  def emit_wgmma_commit_group(self) -> None:
+    """Emit ``wgmma.commit_group.sync.aligned;`` (``sm_90a+``)."""
+    self.emit("wgmma.commit_group.sync.aligned;", side_effect=True)
+
+  def emit_wgmma_wait_group(self, n: int = 0) -> None:
+    """Emit ``wgmma.wait_group.sync.aligned n;`` (``sm_90a+``)."""
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+      raise ValueError(f"wgmma.wait_group requires non-negative integer, got {n!r}")
+    self.emit(f"wgmma.wait_group.sync.aligned {n};", side_effect=True)
+
+  def emit_tcgen05_alloc(self, dst_sh_r: str, n_cols: int | str, *, cta_group: int = 1) -> None:
+    """Emit ``tcgen05.alloc.cta_group::{1,2}.sync.aligned.shared::cta.b32 [dst], n_cols;`` (``sm_100a+``)."""
+    if cta_group not in (1, 2):
+      raise ValueError(f"tcgen05.alloc cta_group must be 1 or 2, got {cta_group!r}")
+    if isinstance(n_cols, int) and (
+      isinstance(n_cols, bool) or n_cols < 32 or n_cols > 512 or (n_cols & (n_cols - 1)) != 0
+    ):
+      raise ValueError(f"tcgen05.alloc n_cols must be power-of-two in [32, 512], got {n_cols!r}")
+    sh_op = self._to_shared_u32(dst_sh_r)
+    uses = (sh_op, n_cols) if isinstance(n_cols, str) else (sh_op,)
+    self.emit(
+      f"tcgen05.alloc.cta_group::{cta_group}.sync.aligned.shared::cta.b32 [{sh_op}], {n_cols};",
+      uses=uses,
+      side_effect=True,
+    )
+
+  def emit_tcgen05_dealloc(self, taddr_r: str, n_cols: int | str, *, cta_group: int = 1) -> None:
+    """Emit ``tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32 taddr, n_cols;`` (``sm_100a+``)."""
+    if cta_group not in (1, 2):
+      raise ValueError(f"tcgen05.dealloc cta_group must be 1 or 2, got {cta_group!r}")
+    if isinstance(n_cols, int) and (
+      isinstance(n_cols, bool) or n_cols < 32 or n_cols > 512 or (n_cols & (n_cols - 1)) != 0
+    ):
+      raise ValueError(f"tcgen05.dealloc n_cols must be power-of-two in [32, 512], got {n_cols!r}")
+    uses = (taddr_r, n_cols) if isinstance(n_cols, str) else (taddr_r,)
+    self.emit(
+      f"tcgen05.dealloc.cta_group::{cta_group}.sync.aligned.b32 {taddr_r}, {n_cols};",
+      uses=uses,
+      side_effect=True,
+    )
+
+  def emit_tcgen05_commit(self, mbar_r: str, *, cta_group: int = 1, multicast_mask_r: str | None = None) -> None:
+    """Emit ``tcgen05.commit.cta_group::{1,2}.mbarrier::arrive::one.shared::cluster...`` (``sm_100a+``)."""
+    if cta_group not in (1, 2):
+      raise ValueError(f"tcgen05.commit cta_group must be 1 or 2, got {cta_group!r}")
+    mbar_op = self._to_shared_u32(mbar_r)
+    if multicast_mask_r is not None:
+      self.emit(
+        f"tcgen05.commit.cta_group::{cta_group}.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 "
+        f"[{mbar_op}], {multicast_mask_r};",
+        uses=(mbar_op, multicast_mask_r),
+        side_effect=True,
+      )
+    else:
+      self.emit(
+        f"tcgen05.commit.cta_group::{cta_group}.mbarrier::arrive::one.shared::cluster.b64 [{mbar_op}];",
+        uses=(mbar_op,),
+        side_effect=True,
+      )
+
+  def emit_clc_try_cancel(self, dst_sh_r: str, mbar_r: str, *, multicast: bool = False) -> None:
+    """Emit ``clusterlaunchcontrol.try_cancel.async...`` (``sm_100a+``)."""
+    sh_op = self._to_shared_u32(dst_sh_r)
+    mbar_op = self._to_shared_u32(mbar_r)
+    mc = ".multicast::cluster::all" if multicast else ""
+    self.emit(
+      f"clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes{mc}.b128 [{sh_op}], [{mbar_op}];",
+      uses=(sh_op, mbar_op),
+      side_effect=True,
+    )
+
+  def emit_clc_query_cancel(self, dst_r: str, response_r: str | tuple[str, str], *, query: str = "is_canceled") -> None:
+    """Emit ``clusterlaunchcontrol.query_cancel.{is_canceled,get_first_ctaid::{x,y,z}}`` (``sm_100a+``)."""
+    if isinstance(response_r, tuple):
+      if len(response_r) != 2:
+        raise ValueError(f"response_r tuple must have 2 .b64 registers, got {len(response_r)}")
+      resp_b128 = self.new_b128()
+      self.emit(f"mov.b128 {resp_b128}, {{{response_r[0]}, {response_r[1]}}};", defs=(resp_b128,), uses=response_r)
+    else:
+      resp_b128 = response_r
+    if query == "is_canceled":
+      op = "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128"
+    elif query in ("x", "y", "z"):
+      op = f"clusterlaunchcontrol.query_cancel.get_first_ctaid::{query}.b32.b128"
+    elif query in ("get_first_ctaid::x", "get_first_ctaid::y", "get_first_ctaid::z"):
+      op = f"clusterlaunchcontrol.query_cancel.{query}.b32.b128"
+    else:
+      raise ValueError(f"unsupported clusterlaunchcontrol.query_cancel query {query!r}")
+    self.emit(f"{op} {dst_r}, {resp_b128};", defs=(dst_r,), uses=(resp_b128,), side_effect=True)
 
 
 # ---------------------------------------------------------------------------
@@ -4660,22 +4966,225 @@ def _emit_shared_tile_fold_step(
     _emit_combine_body()
 
 
+def _pick_ptx_simt_swizzle(
+  fast_dim: int,
+  itemsize: int,
+  *,
+  side: str,
+  nat_t: bool,
+) -> tuple[str, int]:
+  """Choose bank-conflict-free XOR swizzle mode and row stride for a 2D SIMT SMEM tile.
+
+  Applies XOR swizzling for power-of-two ``fast_dim >= 32`` on 16-bit and 32-bit
+  stages (eliminating padding while maintaining zero SMEM bank conflicts). Returns
+  ``("", 0)`` when ``fast_dim < 32`` or non-eligible so the caller uses padded stride.
+  """
+  if fast_dim < 32 or (fast_dim & (fast_dim - 1)) != 0 or itemsize not in (2, 4):
+    return "", 0
+  if itemsize == 4:
+    if nat_t or side == "row":
+      return "xor32_vec4", fast_dim
+    return "xor32_elem", fast_dim
+  # itemsize == 2 (float16 / bfloat16)
+  if nat_t or side == "row":
+    return ("xor16_64", fast_dim) if fast_dim >= 64 else ("xor16_32", fast_dim)
+  return ("xor16_elem64", fast_dim) if fast_dim >= 64 else ("xor16_elem32", fast_dim)
+
+
+def _swizzle_mask_const(row: int, swiz_mode: str) -> int:
+  if swiz_mode == "xor32_vec4":
+    return (row & 7) << 2
+  if swiz_mode == "xor32_elem":
+    return row & 31
+  if swiz_mode == "xor16_64":
+    return (row & 7) << 3
+  if swiz_mode == "xor16_32":
+    return ((row >> 1) & 3) << 3
+  if swiz_mode == "xor16_elem64":
+    return (row & 31) << 1
+  if swiz_mode == "xor16_elem32":
+    return (row & 15) << 1
+  return 0
+
+
+def _emit_ptx_swizzle_mask(em: PtxEmitter, row_r: str, swiz_mode: str) -> str:
+  """Emit PTX ``and.b64`` / ``shl.b64`` instructions for the row-dependent XOR swizzle mask."""
+  if swiz_mode == "xor32_vec4":
+    t0, t1 = em.new_b64(), em.new_b64()
+    em.emit(f"and.b64 {t0}, {row_r}, 7;", defs=(t0,), uses=(row_r,))
+    em.emit(f"shl.b64 {t1}, {t0}, 2;", defs=(t1,), uses=(t0,))
+    return t1
+  if swiz_mode == "xor32_elem":
+    t0 = em.new_b64()
+    em.emit(f"and.b64 {t0}, {row_r}, 31;", defs=(t0,), uses=(row_r,))
+    return t0
+  if swiz_mode == "xor16_64":
+    t0, t1 = em.new_b64(), em.new_b64()
+    em.emit(f"and.b64 {t0}, {row_r}, 7;", defs=(t0,), uses=(row_r,))
+    em.emit(f"shl.b64 {t1}, {t0}, 3;", defs=(t1,), uses=(t0,))
+    return t1
+  if swiz_mode == "xor16_32":
+    t0, t1, t2 = em.new_b64(), em.new_b64(), em.new_b64()
+    em.emit(f"shr.u64 {t0}, {row_r}, 1;", defs=(t0,), uses=(row_r,))
+    em.emit(f"and.b64 {t1}, {t0}, 3;", defs=(t1,), uses=(t0,))
+    em.emit(f"shl.b64 {t2}, {t1}, 3;", defs=(t2,), uses=(t1,))
+    return t2
+  if swiz_mode == "xor16_elem64":
+    t0, t1 = em.new_b64(), em.new_b64()
+    em.emit(f"and.b64 {t0}, {row_r}, 31;", defs=(t0,), uses=(row_r,))
+    em.emit(f"shl.b64 {t1}, {t0}, 1;", defs=(t1,), uses=(t0,))
+    return t1
+  if swiz_mode == "xor16_elem32":
+    t0, t1 = em.new_b64(), em.new_b64()
+    em.emit(f"and.b64 {t0}, {row_r}, 15;", defs=(t0,), uses=(row_r,))
+    em.emit(f"shl.b64 {t1}, {t0}, 1;", defs=(t1,), uses=(t0,))
+    return t1
+  raise ValueError(f"unknown swizzle mode {swiz_mode!r}")
+
+
+def _emit_ptx_swizzle_col(em: PtxEmitter, row_r: str, col_r: str, swiz_mode: str) -> str:
+  """Return swizzled column register ``col_r ^ mask(row_r)`` (or ``col_r`` when unswizzled)."""
+  if not swiz_mode:
+    return col_r
+  mask_r = _emit_ptx_swizzle_mask(em, row_r, swiz_mode)
+  out_r = em.new_b64()
+  em.emit(f"xor.b64 {out_r}, {col_r}, {mask_r};", defs=(out_r,), uses=(col_r, mask_r))
+  return out_r
+
+
+def _plan_ptx_simt_stages(
+  stplan: ir.SharedTilePlan,
+  bm: int,
+  bn: int,
+  bk: int,
+  *,
+  arch_has_cp_async: bool,
+) -> tuple[list[dict], int]:
+  """Plan per-stage SMEM orientation, XOR swizzle / padding, ``cp.async`` width,
+  and 16-byte-aligned byte offsets for one pipeline slot."""
+  layouts: list[dict] = []
+  rel_off = 0
+  for s_idx, (st, side) in enumerate(zip(stplan.stages, stplan.stage_sides, strict=True)):
+    elt = st.buf.type.elt
+    info = _SCALAR_REG_CLASS.get(elt.name)
+    if info is None:
+      raise PtxUnsupported(f"unsupported stage element type {elt.name}")
+    itemsize = info[2]
+    item_shift = itemsize.bit_length() - 1
+    if side == "k":
+      if len(st.index) != 1 or st.index[0].type.name != "int64":
+        raise PtxUnsupported("invalid k stage index")
+      layouts.append(
+        {
+          "s_idx": s_idx,
+          "side": "k",
+          "elt": elt,
+          "itemsize": itemsize,
+          "item_shift": item_shift,
+          "d0_fast": False,
+          "nat_t": False,
+          "slow_dim": 1,
+          "fast_dim": bk,
+          "stride": bk,
+          "size": bk,
+          "swiz_mode": "",
+          "unit_load": None,
+          "cp_mode": 0,
+          "rel_off": rel_off,
+        }
+      )
+      rel_off = (rel_off + bk * itemsize + 15) & ~15
+      continue
+    if side not in ("row", "col"):
+      raise PtxUnsupported(f"unsupported stage side {side!r}")
+    if len(st.index) != 2 or any(v.type.name != "int64" for v in st.index):
+      raise PtxUnsupported(f"invalid {side} stage indices")
+    dim_mn = bm if side == "row" else bn
+    d0_fast = _stage_prefers_dim0_fast(st)
+    fast_var = st.index[0] if d0_fast else st.index[1]
+    unit_load = _extract_unit_stride_load(st, fast_var, expected_elt=elt) if arch_has_cp_async else None
+    nat_t = d0_fast
+    slow_dim, fast_dim = (bk, dim_mn) if nat_t else (dim_mn, bk)
+    swiz_mode, swiz_stride = _pick_ptx_simt_swizzle(fast_dim, itemsize, side=side, nat_t=nat_t)
+    vec_elts = (16 // itemsize) if itemsize in (2, 4, 8) else 0
+    can_cg_16 = (
+      unit_load is not None
+      and vec_elts > 0
+      and fast_dim % vec_elts == 0
+      and ((fast_dim // vec_elts) & ((fast_dim // vec_elts) - 1)) == 0
+    )
+    if swiz_mode:
+      stride = swiz_stride
+      if swiz_mode in ("xor32_vec4", "xor16_64", "xor16_32") and can_cg_16:
+        cp_mode = 16
+      elif unit_load is not None and itemsize in (4, 8):
+        cp_mode = itemsize
+      else:
+        cp_mode = 0
+    elif nat_t:
+      stride = fast_dim
+      if can_cg_16:
+        cp_mode = 16
+      elif unit_load is not None and itemsize in (4, 8):
+        cp_mode = itemsize
+      else:
+        cp_mode = 0
+    elif side == "row":
+      if can_cg_16:
+        stride = bk + vec_elts
+        cp_mode = 16
+      else:
+        stride = bk + 1
+        cp_mode = itemsize if (unit_load is not None and itemsize in (4, 8)) else 0
+    else:
+      stride = bk + 1
+      cp_mode = itemsize if (unit_load is not None and itemsize in (4, 8)) else 0
+    size = slow_dim * stride
+    layouts.append(
+      {
+        "s_idx": s_idx,
+        "side": side,
+        "elt": elt,
+        "itemsize": itemsize,
+        "item_shift": item_shift,
+        "d0_fast": d0_fast,
+        "nat_t": nat_t,
+        "slow_dim": slow_dim,
+        "fast_dim": fast_dim,
+        "stride": stride,
+        "size": size,
+        "swiz_mode": swiz_mode,
+        "unit_load": unit_load,
+        "cp_mode": cp_mode,
+        "rel_off": rel_off,
+      }
+    )
+    rel_off = (rel_off + size * itemsize + 15) & ~15
+  return layouts, rel_off
+
+
 def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Emit direct PTX 7.8 for a SIMT ``SharedTilePlan`` block-tiled contraction kernel."""
+  """Emit direct PTX for a general SIMT ``SharedTilePlan`` block-tiled contraction kernel.
+
+  Supports arbitrary user-defined ``TileStage`` prologues, ``mixed_body`` / ``mixed_folds``
+  (including custom semirings and multi-carry folds), arbitrary epilogues, dynamic
+  ``.extern .shared`` memory, 2/3-stage ``cp.async.{cg,ca}`` circular pipelining on
+  ``sm_80+`` (with clean 1-stage synchronous fallback on ``sm_75`` and per-stage
+  synchronous fallback for fused prologues), bank-conflict-free XOR swizzling, L2
+  boustrophedon (snake) CTA swizzling, and ``8x8`` (``128x128x16``) micro-tiling.
+  """
   stplan = plan.loop.shared_tile
   tiled_meta = plan.extra.get("tiled")
   if stplan is None or tiled_meta is None:
     raise PtxUnsupported("missing shared_tile plan or tiled launch metadata")
 
-  # Cleanly decline features that belong on NVRTC (WMMA, split-K, row_fold, pre_checks, dynamic SMEM)
+  # Cleanly decline features that belong on NVRTC (WMMA, split-K, row_fold, pre_checks)
   if tiled_meta.get("matrix_unit") is not None:
     raise PtxUnsupported("WMMA/matrix-unit tiled plan uses NVRTC")
   if tiled_meta.get("split_k") is not None:
     raise PtxUnsupported("split-K tiled plan uses NVRTC")
   if tiled_meta.get("variants"):
     raise PtxUnsupported("multi-variant tiled plan uses NVRTC")
-  if int(tiled_meta.get("dynamic_smem_bytes", 0)) > 0:
-    raise PtxUnsupported("dynamic shared memory uses NVRTC")
   if stplan.row_fold is not None:
     raise PtxUnsupported("row_fold tiled plan uses NVRTC")
   if stplan.pre_checks:
@@ -4719,36 +5228,44 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   if any(isinstance(s, ir.Check) for s in ir.walk_stmts(pre_barrier_stmts)):
     raise PtxUnsupported("a failing check before bar.sync could deadlock")
 
-  # Compute 16-byte-aligned static shared-memory layout for parakeet_smem
-  pad_k = bk + 1
-  stage_layout: list[tuple[int, int, int, ScalarType]] = []  # (byte_offset, itemsize, shift, elt)
-  smem_offset = 0
-  for st, side in zip(stplan.stages, stplan.stage_sides, strict=True):
-    if side in ("row", "col"):
-      if len(st.index) != 2 or any(v.type.name != "int64" for v in st.index):
-        raise PtxUnsupported(f"invalid {side} stage indices")
-      num_elts = (bm if side == "row" else bn) * pad_k
-    elif side == "k":
-      if len(st.index) != 1 or st.index[0].type.name != "int64":
-        raise PtxUnsupported("invalid k stage index")
-      num_elts = bk
-    else:
-      raise PtxUnsupported(f"unsupported stage side {side!r}")
-    elt = st.buf.type.elt
-    info = _SCALAR_REG_CLASS.get(elt.name)
-    if info is None:
-      raise PtxUnsupported(f"unsupported stage element type {elt.name}")
-    itemsize = info[2]
-    shift = itemsize.bit_length() - 1
-    stage_layout.append((smem_offset, itemsize, shift, elt))
-    smem_offset = (smem_offset + num_elts * itemsize + 15) & ~15
+  sm_num = _parse_sm_number(arch)
+  arch_has_cp_async = sm_num is not None and sm_num >= 80
 
-  if smem_offset > _MAX_STATIC_SMEM_BYTES:
-    raise PtxUnsupported(f"shared memory {smem_offset} bytes exceeds static limit {_MAX_STATIC_SMEM_BYTES}")
+  stage_layouts, slot_bytes = _plan_ptx_simt_stages(stplan, bm, bn, bk, arch_has_cp_async=arch_has_cp_async)
+  has_async_stage = any(lay["cp_mode"] > 0 for lay in stage_layouts)
+  req_dyn_smem = int(tiled_meta.get("dynamic_smem_bytes", 0))
+
+  if req_dyn_smem > 0:
+    if slot_bytes > req_dyn_smem:
+      raise PtxUnsupported(f"shared memory {slot_bytes} bytes exceeds dynamic_smem_bytes {req_dyn_smem}")
+    if arch_has_cp_async and has_async_stage and slot_bytes > 0:
+      if 3 * slot_bytes <= req_dyn_smem:
+        n_pipe = 3
+      elif 2 * slot_bytes <= req_dyn_smem:
+        n_pipe = 2
+      else:
+        n_pipe = 1
+    else:
+      n_pipe = 1
+    total_smem = n_pipe * slot_bytes
+    use_dyn_smem = total_smem > 0
+  else:
+    if slot_bytes > _MAX_STATIC_SMEM_BYTES:
+      raise PtxUnsupported(f"shared memory {slot_bytes} bytes exceeds static limit {_MAX_STATIC_SMEM_BYTES}")
+    if arch_has_cp_async and has_async_stage and slot_bytes > 0:
+      if 3 * slot_bytes <= 36 * 1024:
+        n_pipe = 3
+      elif 2 * slot_bytes <= _MAX_STATIC_SMEM_BYTES:
+        n_pipe = 2
+      else:
+        n_pipe = 1
+    else:
+      n_pipe = 1
+    total_smem = n_pipe * slot_bytes
+    use_dyn_smem = False
 
   bm_shift = bm.bit_length() - 1
   bn_shift = bn.bit_length() - 1
-  bk_shift = bk.bit_length() - 1
 
   em = PtxEmitter(arch=arch, approx_math=bool(plan.extra.get("approx_math", False)))
   params, _total_r, _csize_r = em.load_params(plan.scalars, plan.bufs)
@@ -4764,25 +5281,25 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   em.emit(f"and.b64 {tx_r}, {tid_r}, {NTX - 1};", defs=(tx_r,), uses=(tid_r,))
   em.emit(f"shr.u64 {ty_r}, {tid_r}, 4;", defs=(ty_r,), uses=(tid_r,))
 
-  # Shape dimensions & block unraveling (arbitrary batch rank >= 0)
+  # Shape dimensions & L2 boustrophedon (snake) CTA swizzling (batch-first when rank > 2)
   m_r = em._to_i64(em.expr(stplan.shape[-2]), stplan.shape[-2].type)
   n_r = em._to_i64(em.expr(stplan.shape[-1]), stplan.shape[-1].type)
   k_r = em._to_i64(em.expr(stplan.reduce.shape[0]), stplan.reduce.shape[0].type)
 
   n_pad, nb_n = em.new_b64(), em.new_b64()
   m_pad, nb_m = em.new_b64(), em.new_b64()
-  blk_n, rem0, blk_m = em.new_b64(), em.new_b64(), em.new_b64()
   em.emit(f"add.s64 {n_pad}, {n_r}, {bn - 1};", defs=(n_pad,), uses=(n_r,))
   em.emit(f"shr.s64 {nb_n}, {n_pad}, {bn_shift};", defs=(nb_n,), uses=(n_pad,))
   em.emit(f"add.s64 {m_pad}, {m_r}, {bm - 1};", defs=(m_pad,), uses=(m_r,))
   em.emit(f"shr.s64 {nb_m}, {m_pad}, {bm_shift};", defs=(nb_m,), uses=(m_pad,))
-  em.emit(f"rem.s64 {blk_n}, {blk_r}, {nb_n};", defs=(blk_n,), uses=(blk_r, nb_n))
-  em.emit(f"div.s64 {rem0}, {blk_r}, {nb_n};", defs=(rem0,), uses=(blk_r, nb_n))
-  em.emit(f"rem.s64 {blk_m}, {rem0}, {nb_m};", defs=(blk_m,), uses=(rem0, nb_m))
 
   if len(stplan.shape) > 2:
+    tiles_per_b = em.new_b64()
     bflat = em.new_b64()
-    em.emit(f"div.s64 {bflat}, {rem0}, {nb_m};", defs=(bflat,), uses=(rem0, nb_m))
+    tile_id_r = em.new_b64()
+    em.emit(f"mul.lo.s64 {tiles_per_b}, {nb_m}, {nb_n};", defs=(tiles_per_b,), uses=(nb_m, nb_n))
+    em.emit(f"div.s64 {bflat}, {blk_r}, {tiles_per_b};", defs=(bflat,), uses=(blk_r, tiles_per_b))
+    em.emit(f"rem.s64 {tile_id_r}, {blk_r}, {tiles_per_b};", defs=(tile_id_r,), uses=(blk_r, tiles_per_b))
     batch_dims = stplan.shape[:-2]
     batch_vars = stplan.index[:-2]
     for b_idx in range(len(batch_dims) - 1, 0, -1):
@@ -4794,6 +5311,43 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       bflat = next_bflat
     bv0_r = em.ensure_var_reg(batch_vars[0])
     em.emit(f"mov.b64 {bv0_r}, {bflat};", defs=(bv0_r,), uses=(bflat,))
+  else:
+    tile_id_r = blk_r
+
+  if "swizzle_group" in tiled_meta:
+    swizzle_group = int(tiled_meta["swizzle_group"])
+  else:
+    m_est = int(stplan.shape[-2].value) if isinstance(stplan.shape[-2], ir.Const) else None
+    n_est = int(stplan.shape[-1].value) if isinstance(stplan.shape[-1], ir.Const) else None
+    if m_est is not None and n_est is not None and (m_est // bm) >= 16 and (n_est // bn) >= 16:
+      swizzle_group = 8
+    else:
+      swizzle_group = 4
+
+  blk_m, blk_n = em.new_b64(), em.new_b64()
+  if swizzle_group > 1:
+    grp_sz, grp_id, in_grp = em.new_b64(), em.new_b64(), em.new_b64()
+    first_m, rem_m, cur_gm = em.new_b64(), em.new_b64(), em.new_b64()
+    bn_raw, loc_m = em.new_b64(), em.new_b64()
+    g_odd, nb_n_m1, bn_rev = em.new_b64(), em.new_b64(), em.new_b64()
+    p_odd = em.new_pred()
+    em.emit(f"mul.lo.s64 {grp_sz}, {nb_n}, {swizzle_group};", defs=(grp_sz,), uses=(nb_n,))
+    em.emit(f"div.s64 {grp_id}, {tile_id_r}, {grp_sz};", defs=(grp_id,), uses=(tile_id_r, grp_sz))
+    em.emit(f"rem.s64 {in_grp}, {tile_id_r}, {grp_sz};", defs=(in_grp,), uses=(tile_id_r, grp_sz))
+    em.emit(f"mul.lo.s64 {first_m}, {grp_id}, {swizzle_group};", defs=(first_m,), uses=(grp_id,))
+    em.emit(f"sub.s64 {rem_m}, {nb_m}, {first_m};", defs=(rem_m,), uses=(nb_m, first_m))
+    em.emit(f"min.s64 {cur_gm}, {rem_m}, {swizzle_group};", defs=(cur_gm,), uses=(rem_m,))
+    em.emit(f"div.s64 {bn_raw}, {in_grp}, {cur_gm};", defs=(bn_raw,), uses=(in_grp, cur_gm))
+    em.emit(f"rem.s64 {loc_m}, {in_grp}, {cur_gm};", defs=(loc_m,), uses=(in_grp, cur_gm))
+    em.emit(f"add.s64 {blk_m}, {first_m}, {loc_m};", defs=(blk_m,), uses=(first_m, loc_m))
+    em.emit(f"and.b64 {g_odd}, {grp_id}, 1;", defs=(g_odd,), uses=(grp_id,))
+    em.emit(f"setp.ne.s64 {p_odd}, {g_odd}, 0;", defs=(p_odd,), uses=(g_odd,))
+    em.emit(f"sub.s64 {nb_n_m1}, {nb_n}, 1;", defs=(nb_n_m1,), uses=(nb_n,))
+    em.emit(f"sub.s64 {bn_rev}, {nb_n_m1}, {bn_raw};", defs=(bn_rev,), uses=(nb_n_m1, bn_raw))
+    em.emit(f"selp.s64 {blk_n}, {bn_rev}, {bn_raw}, {p_odd};", defs=(blk_n,), uses=(bn_rev, bn_raw, p_odd))
+  else:
+    em.emit(f"div.s64 {blk_m}, {tile_id_r}, {nb_n};", defs=(blk_m,), uses=(tile_id_r, nb_n))
+    em.emit(f"rem.s64 {blk_n}, {tile_id_r}, {nb_n};", defs=(blk_n,), uses=(tile_id_r, nb_n))
 
   i0_r, j0_r = em.new_b64(), em.new_b64()
   em.emit(f"shl.b64 {i0_r}, {blk_m}, {bm_shift};", defs=(i0_r,), uses=(blk_m,))
@@ -4819,49 +5373,35 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     em._emit_fail_body(eid, [], l_empty_ret)
     em.emit_label(l_k_ok)
 
-  # Shared-memory base addresses and loop-invariant row/col tile base pointers
-  sh_bases: list[str] = []
-  sh_row_bases: dict[int, list[str]] = {}
-  sh_col_bases: dict[int, list[str]] = {}
-  if smem_offset > 0:
+  # Base shared-memory pointer (static parakeet_smem or dynamic parakeet_dyn_smem)
+  smem_sym = "parakeet_dyn_smem" if use_dyn_smem else "parakeet_smem"
+  smem_base: str | None = None
+  if total_smem > 0:
     smem_base = em.new_b64()
-    em.emit(f"mov.u64 {smem_base}, parakeet_smem;", defs=(smem_base,))
-    for s_idx, ((s_off, itemsize, _shift, _elt), side) in enumerate(zip(stage_layout, stplan.stage_sides, strict=True)):
-      if s_off == 0:
-        base_r = smem_base
-      else:
-        base_r = em.new_b64()
-        em.emit(f"add.u64 {base_r}, {smem_base}, {s_off};", defs=(base_r,), uses=(smem_base,))
-      sh_bases.append(base_r)
-      row_stride_bytes = pad_k * itemsize
-      if side == "row":
-        bases_m: list[str] = []
-        for mi in range(tm):
-          if mi == 0:
-            row_r = ty_r
-          else:
-            row_r = em.new_b64()
-            em.emit(f"add.s64 {row_r}, {ty_r}, {mi * NTY};", defs=(row_r,), uses=(ty_r,))
-          off_r = em.new_b64()
-          addr_r = em.new_b64()
-          em.emit(f"mul.lo.s64 {off_r}, {row_r}, {row_stride_bytes};", defs=(off_r,), uses=(row_r,))
-          em.emit(f"add.u64 {addr_r}, {base_r}, {off_r};", defs=(addr_r,), uses=(base_r, off_r))
-          bases_m.append(addr_r)
-        sh_row_bases[s_idx] = bases_m
-      elif side == "col":
-        bases_n: list[str] = []
-        for nj in range(tn):
-          if nj == 0:
-            col_r = tx_r
-          else:
-            col_r = em.new_b64()
-            em.emit(f"add.s64 {col_r}, {tx_r}, {nj * NTX};", defs=(col_r,), uses=(tx_r,))
-          off_r = em.new_b64()
-          addr_r = em.new_b64()
-          em.emit(f"mul.lo.s64 {off_r}, {col_r}, {row_stride_bytes};", defs=(off_r,), uses=(col_r,))
-          em.emit(f"add.u64 {addr_r}, {base_r}, {off_r};", defs=(addr_r,), uses=(base_r, off_r))
-          bases_n.append(addr_r)
-        sh_col_bases[s_idx] = bases_n
+    em.emit(f"mov.u64 {smem_base}, {smem_sym};", defs=(smem_base,))
+
+  # Loop-invariant per-stage Phase 2 row byte offsets & XOR swizzle masks
+  stage_row0_off: dict[int, str] = {}  # s_idx -> byte offset of (ty or tx) row from stage base (nat_t == False)
+  stage_swiz_masks: dict[int, tuple[str, ...]] = {}  # s_idx -> 1 or 2 loop-invariant swizzle mask regs (nat_t == False)
+  for lay in stage_layouts:
+    s_idx = lay["s_idx"]
+    side = lay["side"]
+    if side == "k" or lay["nat_t"]:
+      continue
+    mn0_r = ty_r if side == "row" else tx_r
+    row_stride_bytes = lay["stride"] * lay["itemsize"]
+    off0 = em.new_b64()
+    em.emit(f"mul.lo.s64 {off0}, {mn0_r}, {row_stride_bytes};", defs=(off0,), uses=(mn0_r,))
+    stage_row0_off[s_idx] = off0
+    swiz_mode = lay["swiz_mode"]
+    if swiz_mode in ("xor32_vec4", "xor16_64", "xor16_32", "xor16_elem32"):
+      stage_swiz_masks[s_idx] = (_emit_ptx_swizzle_mask(em, mn0_r, swiz_mode),)
+    elif swiz_mode in ("xor32_elem", "xor16_elem64"):
+      m_even = _emit_ptx_swizzle_mask(em, mn0_r, swiz_mode)
+      mn1_r = em.new_b64()
+      em.emit(f"add.s64 {mn1_r}, {mn0_r}, {NTY if side == 'row' else NTX};", defs=(mn1_r,), uses=(mn0_r,))
+      m_odd = _emit_ptx_swizzle_mask(em, mn1_r, swiz_mode)
+      stage_swiz_masks[s_idx] = (m_even, m_odd)
 
   # Register accumulators for TM x TN micro-tile across all folds (and any carries)
   acc_regs: list[list[list[str]]] = []
@@ -4919,139 +5459,69 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   fma_pair = _match_fma_stage_mul(stplan)
   has_unseeded = any(f.init is None for f in stplan.mixed_folds)
 
-  # Precompute thread's micro-tile (i, j) coordinates once (reused in mixed_body and epilogue)
-  i_tile_regs: list[str] = []
-  for mi in range(tm):
-    ir_reg = em.new_b64()
-    if mi == 0:
-      em.emit(f"add.s64 {ir_reg}, {i0_r}, {ty_r};", defs=(ir_reg,), uses=(i0_r, ty_r))
+  def _build_tile_coords(base_r: str, t_r: str, count: int, step: int) -> list[str]:
+    out: list[str] = []
+    for idx_t in range(count):
+      c_reg = em.new_b64()
+      if idx_t == 0:
+        em.emit(f"add.s64 {c_reg}, {base_r}, {t_r};", defs=(c_reg,), uses=(base_r, t_r))
+      else:
+        t = em.new_b64()
+        em.emit(f"add.s64 {t}, {t_r}, {idx_t * step};", defs=(t,), uses=(t_r,))
+        em.emit(f"add.s64 {c_reg}, {base_r}, {t};", defs=(c_reg,), uses=(base_r, t))
+      out.append(c_reg)
+    return out
+
+  # Only keep i_tile_regs / j_tile_regs live across K-loop if mixed_body actually reads them
+  # (saves 32 32-bit registers across the inner K-loop for 8x8 register micro-tiling).
+  i_tile_regs: list[str] = _build_tile_coords(i0_r, ty_r, tm, NTY) if (stplan.has_mixed_loads or mixed_uses_i) else []
+  j_tile_regs: list[str] = _build_tile_coords(j0_r, tx_r, tn, NTX) if (stplan.has_mixed_loads or mixed_uses_j) else []
+
+  # ---- Phase 1 helper: cooperative load of all stages into a pipeline slot ----
+
+  def _emit_zero_raw_16b(sh_addr: str) -> None:
+    z64 = em.new_b64()
+    em.emit(f"mov.b64 {z64}, 0;", defs=(z64,))
+    em.emit(f"st.shared.u64 [{sh_addr}], {z64};", uses=(sh_addr, z64), side_effect=True)
+    em.emit(f"st.shared.u64 [{sh_addr}+8], {z64};", uses=(sh_addr, z64), side_effect=True)
+
+  def _emit_raw_copy_elem(sh_addr: str, g_addr: str, itemsize: int, byte_off: int) -> None:
+    raw_ty = {2: "u16", 4: "u32", 8: "u64"}[itemsize]
+    tmp = em.new_b16() if itemsize == 2 else (em.new_b32() if itemsize == 4 else em.new_b64())
+    g_expr = f"{g_addr}+{byte_off}" if byte_off > 0 else g_addr
+    s_expr = f"{sh_addr}+{byte_off}" if byte_off > 0 else sh_addr
+    em.emit(f"ld.global.{raw_ty} {tmp}, [{g_expr}];", defs=(tmp,), uses=(g_addr,))
+    em.emit(f"st.shared.{raw_ty} [{s_expr}], {tmp};", uses=(sh_addr, tmp), side_effect=True)
+
+  def _emit_raw_zero_elem(sh_addr: str, itemsize: int, byte_off: int) -> None:
+    raw_ty = {2: "u16", 4: "u32", 8: "u64"}[itemsize]
+    b_ty = {2: "b16", 4: "b32", 8: "b64"}[itemsize]
+    z = em.new_b16() if itemsize == 2 else (em.new_b32() if itemsize == 4 else em.new_b64())
+    s_expr = f"{sh_addr}+{byte_off}" if byte_off > 0 else sh_addr
+    em.emit(f"mov.{b_ty} {z}, 0;", defs=(z,))
+    em.emit(f"st.shared.{raw_ty} [{s_expr}], {z};", uses=(sh_addr, z), side_effect=True)
+
+  def _emit_stage_load(lay: dict, slot_base: str, k_base_r: str) -> None:
+    s_idx = lay["s_idx"]
+    st = stplan.stages[s_idx]
+    side = lay["side"]
+    elt = lay["elt"]
+    itemsize = lay["itemsize"]
+    item_shift = lay["item_shift"]
+    rel_off = lay["rel_off"]
+    if rel_off == 0:
+      sh_base = slot_base
     else:
-      t = em.new_b64()
-      em.emit(f"add.s64 {t}, {ty_r}, {mi * NTY};", defs=(t,), uses=(ty_r,))
-      em.emit(f"add.s64 {ir_reg}, {i0_r}, {t};", defs=(ir_reg,), uses=(i0_r, t))
-    i_tile_regs.append(ir_reg)
+      sh_base = em.new_b64()
+      em.emit(f"add.u64 {sh_base}, {slot_base}, {rel_off};", defs=(sh_base,), uses=(slot_base,))
 
-  j_tile_regs: list[str] = []
-  for nj in range(tn):
-    jr_reg = em.new_b64()
-    if nj == 0:
-      em.emit(f"add.s64 {jr_reg}, {j0_r}, {tx_r};", defs=(jr_reg,), uses=(j0_r, tx_r))
-    else:
-      t = em.new_b64()
-      em.emit(f"add.s64 {t}, {tx_r}, {nj * NTX};", defs=(t,), uses=(tx_r,))
-      em.emit(f"add.s64 {jr_reg}, {j0_r}, {t};", defs=(jr_reg,), uses=(j0_r, t))
-    j_tile_regs.append(jr_reg)
-
-  # Main K-tile loop: for (parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += bk)
-  k0_r = em.new_b64()
-  em.emit(f"mov.s64 {k0_r}, 0;", defs=(k0_r,))
-  l_k0_head = em.new_label("L_k0_head")
-  l_k0_end = em.new_label("L_k0_end")
-  em.emit_label(l_k0_head)
-  p_k0_done = em.new_pred()
-  em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
-  em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
-
-  # Phase 1: cooperative load of all staged operands / prologues into parakeet_smem
-  for s_idx, (st, side) in enumerate(zip(stplan.stages, stplan.stage_sides, strict=True)):
-    _s_off, itemsize, item_shift, elt = stage_layout[s_idx]
-    sh_base = sh_bases[s_idx]
-    if side in ("row", "col"):
-      dim_mn = bm if side == "row" else bn
-      dim_shift = bm_shift if side == "row" else bn_shift
-      base_mn = i0_r if side == "row" else j0_r
-      lim_mn = m_r if side == "row" else n_r
-      mn_full = m_div_bm if side == "row" else n_div_bn
-      total_elts = dim_mn * bk
-      d0_fast = _stage_prefers_dim0_fast(st)
-
-      use_loop = total_elts != BLOCK_THREADS
-      if use_loop:
-        idx_r = em.new_b64()
-        em.emit(f"mov.b64 {idx_r}, {tid_r};", defs=(idx_r,), uses=(tid_r,))
-        l_st_h = em.new_label("L_st_head")
-        l_st_e = em.new_label("L_st_end")
-        em.emit_label(l_st_h)
-        p_st_done = em.new_pred()
-        em.emit(f"setp.ge.s64 {p_st_done}, {idx_r}, {total_elts};", defs=(p_st_done,), uses=(idx_r,))
-        em.emit(f"@{p_st_done} bra {l_st_e};", uses=(p_st_done,), side_effect=True)
-      else:
-        idx_r = tid_r
-
-      tmn_r, tk_loc_r = em.new_b64(), em.new_b64()
-      if d0_fast:
-        em.emit(f"shr.s64 {tk_loc_r}, {idx_r}, {dim_shift};", defs=(tk_loc_r,), uses=(idx_r,))
-        em.emit(f"and.b64 {tmn_r}, {idx_r}, {dim_mn - 1};", defs=(tmn_r,), uses=(idx_r,))
-      else:
-        em.emit(f"shr.s64 {tmn_r}, {idx_r}, {bk_shift};", defs=(tmn_r,), uses=(idx_r,))
-        em.emit(f"and.b64 {tk_loc_r}, {idx_r}, {bk - 1};", defs=(tk_loc_r,), uses=(idx_r,))
-
-      v_mn_r, v_k_r = em.new_b64(), em.new_b64()
-      em.emit(f"add.s64 {v_mn_r}, {base_mn}, {tmn_r};", defs=(v_mn_r,), uses=(base_mn, tmn_r))
-      em.emit(f"add.s64 {v_k_r}, {k0_r}, {tk_loc_r};", defs=(v_k_r,), uses=(k0_r, tk_loc_r))
-      em.var_regs[st.index[0].uid] = v_mn_r
-      em.var_regs[st.index[1].uid] = v_k_r
-
-      sh_row_off = em.new_b64()
-      sh_eidx = em.new_b64()
-      em.emit(f"mul.lo.s64 {sh_row_off}, {tmn_r}, {pad_k};", defs=(sh_row_off,), uses=(tmn_r,))
-      em.emit(f"add.s64 {sh_eidx}, {sh_row_off}, {tk_loc_r};", defs=(sh_eidx,), uses=(sh_row_off, tk_loc_r))
-      if itemsize > 1:
-        sh_boff = em.new_b64()
-        em.emit(f"shl.b64 {sh_boff}, {sh_eidx}, {item_shift};", defs=(sh_boff,), uses=(sh_eidx,))
-      else:
-        sh_boff = sh_eidx
-      sh_addr = em.new_b64()
-      em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
-
-      st_skip = base_skip | {st.index[0].uid, st.index[1].uid}
-      if mn_full and k_div_bk:
-        _prepare_scoped_locals(em, st.body, st_skip)
-        em.block(st.body)
-        val_r = em.expr(st.value)
-        if st.value.type.name != elt.name:
-          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
-        em.emit_shared_store(sh_addr, val_r, elt)
-      else:
-        if not mn_full and not k_div_bk:
-          p_mn, p_k, p_in = em.new_pred(), em.new_pred(), em.new_pred()
-          em.emit(f"setp.lt.s64 {p_mn}, {v_mn_r}, {lim_mn};", defs=(p_mn,), uses=(v_mn_r, lim_mn))
-          em.emit(f"setp.lt.s64 {p_k}, {v_k_r}, {k_r};", defs=(p_k,), uses=(v_k_r, k_r))
-          em.emit(f"and.pred {p_in}, {p_mn}, {p_k};", defs=(p_in,), uses=(p_mn, p_k))
-        elif not mn_full:
-          p_in = em.new_pred()
-          em.emit(f"setp.lt.s64 {p_in}, {v_mn_r}, {lim_mn};", defs=(p_in,), uses=(v_mn_r, lim_mn))
-        else:
-          p_in = em.new_pred()
-          em.emit(f"setp.lt.s64 {p_in}, {v_k_r}, {k_r};", defs=(p_in,), uses=(v_k_r, k_r))
-        l_oob = em.new_label("L_st_oob")
-        l_done = em.new_label("L_st_done")
-        em.emit(f"@!{p_in} bra {l_oob};", uses=(p_in,), side_effect=True)
-        _prepare_scoped_locals(em, st.body, st_skip)
-        em.block(st.body)
-        val_r = em.expr(st.value)
-        if st.value.type.name != elt.name:
-          val_r = em._emit_cast_reg(val_r, st.value.type, elt)
-        em.emit_shared_store(sh_addr, val_r, elt)
-        em.emit(f"bra {l_done};", side_effect=True)
-        em.emit_label(l_oob)
-        z_r = em.new_reg(elt)
-        em.emit_zero_reg(z_r, elt)
-        em.emit_shared_store(sh_addr, z_r, elt)
-        em.emit_label(l_done)
-
-      if use_loop:
-        em.emit(f"add.s64 {idx_r}, {idx_r}, {BLOCK_THREADS};", defs=(idx_r,), uses=(idx_r,))
-        em.emit(f"bra {l_st_h};", side_effect=True)
-        em.emit_label(l_st_e)
-    else:
-      # side == "k": 1D stage of length bk loaded by threads tid < bk
+    if side == "k":
       p_tlt = em.new_pred()
       l_ks_done = em.new_label("L_ks_done")
       em.emit(f"setp.lt.s64 {p_tlt}, {tid_r}, {bk};", defs=(p_tlt,), uses=(tid_r,))
       em.emit(f"@!{p_tlt} bra {l_ks_done};", uses=(p_tlt,), side_effect=True)
       v_k_r = em.new_b64()
-      em.emit(f"add.s64 {v_k_r}, {k0_r}, {tid_r};", defs=(v_k_r,), uses=(k0_r, tid_r))
+      em.emit(f"add.s64 {v_k_r}, {k_base_r}, {tid_r};", defs=(v_k_r,), uses=(k_base_r, tid_r))
       em.var_regs[st.index[0].uid] = v_k_r
       if itemsize > 1:
         sh_boff = em.new_b64()
@@ -5087,203 +5557,783 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
         em.emit_shared_store(sh_addr, z_r, elt)
         em.emit_label(l_fin)
       em.emit_label(l_ks_done)
-
-  em.emit("bar.sync 0;", side_effect=True)
-
-  # Phase 2: register-blocked TM x TN micro-tile compute over staged BK tile
-  def _emit_tk_step(tk_const: int | None, tk_reg: str | None) -> None:
-    row_vals: dict[int, list[str]] = {}
-    col_vals: dict[int, list[str]] = {}
-    k_vals: dict[int, str] = {}
-
-    if tk_const is not None:
-      for s_idx, ((_off, itemsize, _shift, elt), side) in enumerate(zip(stage_layout, stplan.stage_sides, strict=True)):
-        boff = tk_const * itemsize
-        if side == "row":
-          row_vals[s_idx] = [em.emit_shared_load(sh_row_bases[s_idx][mi], elt, offset=boff) for mi in range(tm)]
-        elif side == "col":
-          col_vals[s_idx] = [em.emit_shared_load(sh_col_bases[s_idx][nj], elt, offset=boff) for nj in range(tn)]
-        else:
-          k_vals[s_idx] = em.emit_shared_load(sh_bases[s_idx], elt, offset=boff)
-    else:
-      assert tk_reg is not None
-      tk_bytes_by_shift: dict[int, str] = {}
-      for s_idx, ((_off, itemsize, item_shift, elt), side) in enumerate(
-        zip(stage_layout, stplan.stage_sides, strict=True)
-      ):
-        if itemsize == 1:
-          tk_boff = tk_reg
-        else:
-          tk_boff = tk_bytes_by_shift.get(item_shift)
-          if tk_boff is None:
-            tk_boff = em.new_b64()
-            em.emit(f"shl.b64 {tk_boff}, {tk_reg}, {item_shift};", defs=(tk_boff,), uses=(tk_reg,))
-            tk_bytes_by_shift[item_shift] = tk_boff
-        if side == "row":
-          vals_m: list[str] = []
-          for mi in range(tm):
-            addr_r = em.new_b64()
-            em.emit(
-              f"add.u64 {addr_r}, {sh_row_bases[s_idx][mi]}, {tk_boff};",
-              defs=(addr_r,),
-              uses=(sh_row_bases[s_idx][mi], tk_boff),
-            )
-            vals_m.append(em.emit_shared_load(addr_r, elt))
-          row_vals[s_idx] = vals_m
-        elif side == "col":
-          vals_n: list[str] = []
-          for nj in range(tn):
-            addr_r = em.new_b64()
-            em.emit(
-              f"add.u64 {addr_r}, {sh_col_bases[s_idx][nj]}, {tk_boff};",
-              defs=(addr_r,),
-              uses=(sh_col_bases[s_idx][nj], tk_boff),
-            )
-            vals_n.append(em.emit_shared_load(addr_r, elt))
-          col_vals[s_idx] = vals_n
-        else:
-          addr_r = em.new_b64()
-          em.emit(f"add.u64 {addr_r}, {sh_bases[s_idx]}, {tk_boff};", defs=(addr_r,), uses=(sh_bases[s_idx], tk_boff))
-          k_vals[s_idx] = em.emit_shared_load(addr_r, elt)
-
-    def _stage_val(s_idx: int, mi: int, nj: int) -> str:
-      side = stplan.stage_sides[s_idx]
-      if side == "row":
-        return row_vals[s_idx][mi]
-      if side == "col":
-        return col_vals[s_idx][nj]
-      return k_vals[s_idx]
-
-    if fma_pair is not None:
-      idx_a, idx_b = fma_pair
-      fma_ty = _PTX_ARITH_TYPE[stplan.mixed_folds[0].a.type.name]
-      for mi in range(tm):
-        for nj in range(tn):
-          ra = _stage_val(idx_a, mi, nj)
-          rb = _stage_val(idx_b, mi, nj)
-          acc = acc_regs[0][mi][nj]
-          em.emit(f"fma.rn.{fma_ty} {acc}, {ra}, {rb}, {acc};", defs=(acc,), uses=(ra, rb, acc))
       return
 
-    # General mixed_body + mixed_folds path
-    if mixed_uses_k:
-      kv_r = em.new_b64()
-      if tk_const is not None:
-        if tk_const == 0:
-          em.emit(f"mov.b64 {kv_r}, {k0_r};", defs=(kv_r,), uses=(k0_r,))
-        else:
-          em.emit(f"add.s64 {kv_r}, {k0_r}, {tk_const};", defs=(kv_r,), uses=(k0_r,))
-      else:
-        assert tk_reg is not None
-        em.emit(f"add.s64 {kv_r}, {k0_r}, {tk_reg};", defs=(kv_r,), uses=(k0_r, tk_reg))
-      em.var_regs[k_var.uid] = kv_r
+    d0_fast = lay["d0_fast"]
+    nat_t = lay["nat_t"]
+    slow_dim = lay["slow_dim"]
+    fast_dim = lay["fast_dim"]
+    stride = lay["stride"]
+    swiz_mode = lay["swiz_mode"]
+    cp_mode = lay["cp_mode"]
+    unit_load = lay["unit_load"]
+    mn_base = i0_r if side == "row" else j0_r
+    mn_lim = m_r if side == "row" else n_r
+    mn_full = m_div_bm if side == "row" else n_div_bn
 
-    p_first_k: str | None = None
-    if has_unseeded:
-      p_k0z = em.new_pred()
-      em.emit(f"setp.eq.s64 {p_k0z}, {k0_r}, 0;", defs=(p_k0z,), uses=(k0_r,))
-      if tk_const is not None:
-        if tk_const == 0:
-          p_first_k = p_k0z
-        else:
-          p_first_k = None
-      else:
-        assert tk_reg is not None
-        p_tkz = em.new_pred()
-        p_first_k = em.new_pred()
-        em.emit(f"setp.eq.s64 {p_tkz}, {tk_reg}, 0;", defs=(p_tkz,), uses=(tk_reg,))
-        em.emit(f"and.pred {p_first_k}, {p_k0z}, {p_tkz};", defs=(p_first_k,), uses=(p_k0z, p_tkz))
-
-    mx_skip = base_skip | stage_var_uids | {i_var.uid, j_var.uid, k_var.uid}
-    for mi in range(tm):
-      for nj in range(tn):
-        if stplan.has_mixed_loads or mixed_uses_i:
-          em.var_regs[i_var.uid] = i_tile_regs[mi]
-        if stplan.has_mixed_loads or mixed_uses_j:
-          em.var_regs[j_var.uid] = j_tile_regs[nj]
-        l_mx_skip: str | None = None
-        if stplan.has_mixed_loads:
-          p_mi, p_nj, p_mn = em.new_pred(), em.new_pred(), em.new_pred()
-          em.emit(f"setp.lt.s64 {p_mi}, {i_tile_regs[mi]}, {m_r};", defs=(p_mi,), uses=(i_tile_regs[mi], m_r))
-          em.emit(f"setp.lt.s64 {p_nj}, {j_tile_regs[nj]}, {n_r};", defs=(p_nj,), uses=(j_tile_regs[nj], n_r))
-          em.emit(f"and.pred {p_mn}, {p_mi}, {p_nj};", defs=(p_mn,), uses=(p_mi, p_nj))
-          l_mx_skip = em.new_label("L_mx_skip")
-          em.emit(f"@!{p_mn} bra {l_mx_skip};", uses=(p_mn,), side_effect=True)
-        for s_idx, sv in enumerate(stplan.stage_vars):
-          em.var_regs[sv.uid] = _stage_val(s_idx, mi, nj)
-        _prepare_scoped_locals(em, stplan.mixed_body, mx_skip)
-        em.block(stplan.mixed_body)
-        for f_idx, f in enumerate(stplan.mixed_folds):
-          acc_r = acc_regs[f_idx][mi][nj]
-          if (
-            f.op == "add"
-            and not f.combine
-            and not f.carries
-            and f.init is not None
-            and f.a.type.name in ("float32", "float64")
-            and isinstance(f.value, ir.Prim)
-            and f.value.op == "mul"
-            and len(f.value.args) == 2
-            and f.value.type == f.a.type
-          ):
-            ra = em.expr(f.value.args[0])
-            rb = em.expr(f.value.args[1])
-            fma_ty = _PTX_ARITH_TYPE[f.a.type.name]
-            em.emit(f"fma.rn.{fma_ty} {acc_r}, {ra}, {rb}, {acc_r};", defs=(acc_r,), uses=(ra, rb, acc_r))
-            continue
-          val_r = em.expr(f.value)
-          if f.value.type.name != f.a.type.name:
-            val_r = em._emit_cast_reg(val_r, f.value.type, f.a.type)
-          pval_rs = []
-          for c in f.carries:
-            pv = em.expr(c.value)
-            if c.value.type.name != c.a.type.name:
-              pv = em._emit_cast_reg(pv, c.value.type, c.a.type)
-            pval_rs.append(pv)
-          _emit_shared_tile_fold_step(
-            em,
-            f,
-            acc_r,
-            pacc_regs[f_idx][mi][nj],
-            val_r,
-            pval_rs,
-            p_first_k if f.init is None else None,
-            base_skip,
-          )
-        if l_mx_skip is not None:
-          em.emit_label(l_mx_skip)
-
-  if k_div_bk and fma_pair is not None and bk <= 32:
-    for tk_const in range(bk):
-      _emit_tk_step(tk_const, None)
-  else:
-    if k_div_bk:
-      klim_r = em.new_b64()
-      em.emit(f"mov.s64 {klim_r}, {bk};", defs=(klim_r,))
+    if nat_t:
+      slow_var, fast_var = st.index[1], st.index[0]
+      slow_base, fast_base = k_base_r, mn_base
+      slow_lim, fast_lim = k_r, mn_lim
+      slow_full, fast_full = k_div_bk, mn_full
     else:
-      rem_k = em.new_b64()
-      klim_r = em.new_b64()
-      em.emit(f"sub.s64 {rem_k}, {k_r}, {k0_r};", defs=(rem_k,), uses=(k_r, k0_r))
-      em.emit(f"min.s64 {klim_r}, {rem_k}, {bk};", defs=(klim_r,), uses=(rem_k,))
-    tk_r = em.new_b64()
-    em.emit(f"mov.s64 {tk_r}, 0;", defs=(tk_r,))
-    l_tk_head = em.new_label("L_tk_head")
-    l_tk_end = em.new_label("L_tk_end")
-    em.emit_label(l_tk_head)
-    p_tk_done = em.new_pred()
-    em.emit(f"setp.ge.s64 {p_tk_done}, {tk_r}, {klim_r};", defs=(p_tk_done,), uses=(tk_r, klim_r))
-    em.emit(f"@{p_tk_done} bra {l_tk_end};", uses=(p_tk_done,), side_effect=True)
-    _emit_tk_step(None, tk_r)
-    em.emit(f"add.s64 {tk_r}, {tk_r}, 1;", defs=(tk_r,), uses=(tk_r,))
-    em.emit(f"bra {l_tk_head};", side_effect=True)
-    em.emit_label(l_tk_end)
+      slow_var, fast_var = st.index[0], st.index[1]
+      slow_base, fast_base = mn_base, k_base_r
+      slow_lim, fast_lim = mn_lim, k_r
+      slow_full, fast_full = mn_full, k_div_bk
 
-  em.emit("bar.sync 0;", side_effect=True)
-  em.emit(f"add.s64 {k0_r}, {k0_r}, {bk};", defs=(k0_r,), uses=(k0_r,))
-  em.emit(f"bra {l_k0_head};", side_effect=True)
-  em.emit_label(l_k0_end)
+    st_skip = base_skip | {st.index[0].uid, st.index[1].uid}
 
-  # Epilogue: bind fold results + needed setup from stplan.before, run stplan.after
+    if cp_mode == 16 and unit_load is not None:
+      u_buf, u_prep, u_idx = unit_load
+      g_base = em.buf_regs.get(u_buf.uid)
+      if g_base is None:
+        raise PtxUnsupported(f"unmapped buffer {u_buf.name}")
+      vec_elts = 16 // itemsize
+      vec_shift = vec_elts.bit_length() - 1
+      chunks_per_row = fast_dim // vec_elts
+      chunks_shift = chunks_per_row.bit_length() - 1
+      total_chunks = slow_dim * chunks_per_row
+      align_idx = 0 if d0_fast else 1
+      aligned_16 = itemsize >= 4 and s_idx < len(stplan.stage_align4) and bool(stplan.stage_align4[s_idx][align_idx])
+
+      use_loop = total_chunks > BLOCK_THREADS
+      l_end = em.new_label("L_cpg_end")
+      if use_loop:
+        c_r = em.new_b64()
+        em.emit(f"mov.b64 {c_r}, {tid_r};", defs=(c_r,), uses=(tid_r,))
+        l_head = em.new_label("L_cpg_head")
+        em.emit_label(l_head)
+        p_done = em.new_pred()
+        em.emit(f"setp.ge.s64 {p_done}, {c_r}, {total_chunks};", defs=(p_done,), uses=(c_r,))
+        em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      elif total_chunks < BLOCK_THREADS:
+        c_r = tid_r
+        p_done = em.new_pred()
+        em.emit(f"setp.ge.s64 {p_done}, {c_r}, {total_chunks};", defs=(p_done,), uses=(c_r,))
+        em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      else:
+        c_r = tid_r
+
+      ts_r, tf_chk, tf_r = em.new_b64(), em.new_b64(), em.new_b64()
+      em.emit(f"shr.s64 {ts_r}, {c_r}, {chunks_shift};", defs=(ts_r,), uses=(c_r,))
+      em.emit(f"and.b64 {tf_chk}, {c_r}, {chunks_per_row - 1};", defs=(tf_chk,), uses=(c_r,))
+      em.emit(f"shl.b64 {tf_r}, {tf_chk}, {vec_shift};", defs=(tf_r,), uses=(tf_chk,))
+      v_slow_r, v_fast_r = em.new_b64(), em.new_b64()
+      em.emit(f"add.s64 {v_slow_r}, {slow_base}, {ts_r};", defs=(v_slow_r,), uses=(slow_base, ts_r))
+      em.emit(f"add.s64 {v_fast_r}, {fast_base}, {tf_r};", defs=(v_fast_r,), uses=(fast_base, tf_r))
+      em.var_regs[slow_var.uid] = v_slow_r
+      em.var_regs[fast_var.uid] = v_fast_r
+
+      tf_swiz = _emit_ptx_swizzle_col(em, ts_r, tf_r, swiz_mode)
+      sh_row_off, sh_eidx, sh_boff, sh_addr = em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64()
+      em.emit(f"mul.lo.s64 {sh_row_off}, {ts_r}, {stride};", defs=(sh_row_off,), uses=(ts_r,))
+      em.emit(f"add.s64 {sh_eidx}, {sh_row_off}, {tf_swiz};", defs=(sh_eidx,), uses=(sh_row_off, tf_swiz))
+      em.emit(f"shl.b64 {sh_boff}, {sh_eidx}, {item_shift};", defs=(sh_boff,), uses=(sh_eidx,))
+      em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
+
+      def _emit_cg_copy(gaddr_r: str) -> None:
+        if aligned_16:
+          em.emit_cp_async(sh_addr, gaddr_r, 16, cache_op="cg")
+        else:
+          aln_r = em.new_b64()
+          p_aln = em.new_pred()
+          l_unaln = em.new_label("L_cpg_unaln")
+          l_cdone = em.new_label("L_cpg_done")
+          em.emit(f"and.b64 {aln_r}, {gaddr_r}, 15;", defs=(aln_r,), uses=(gaddr_r,))
+          em.emit(f"setp.eq.u64 {p_aln}, {aln_r}, 0;", defs=(p_aln,), uses=(aln_r,))
+          em.emit(f"@!{p_aln} bra {l_unaln};", uses=(p_aln,), side_effect=True)
+          em.emit_cp_async(sh_addr, gaddr_r, 16, cache_op="cg")
+          em.emit(f"bra {l_cdone};", side_effect=True)
+          em.emit_label(l_unaln)
+          for v_i in range(vec_elts):
+            _emit_raw_copy_elem(sh_addr, gaddr_r, itemsize, v_i * itemsize)
+          em.emit_label(l_cdone)
+
+      def _compute_gaddr() -> str:
+        _prepare_scoped_locals(em, u_prep, st_skip)
+        em.block(u_prep)
+        goff_r = em._to_i64(em.expr(u_idx), u_idx.type)
+        g_boff, gaddr_r = em.new_b64(), em.new_b64()
+        em.emit(f"shl.b64 {g_boff}, {goff_r}, {item_shift};", defs=(g_boff,), uses=(goff_r,))
+        em.emit(f"add.u64 {gaddr_r}, {g_base}, {g_boff};", defs=(gaddr_r,), uses=(g_base, g_boff))
+        return gaddr_r
+
+      if slow_full and fast_full:
+        _emit_cg_copy(_compute_gaddr())
+      else:
+        l_slow_oob = em.new_label("L_cpg_soob") if not slow_full else None
+        l_chunk_done = em.new_label("L_cpg_cdone")
+        if l_slow_oob is not None:
+          p_s = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_s}, {v_slow_r}, {slow_lim};", defs=(p_s,), uses=(v_slow_r, slow_lim))
+          em.emit(f"@!{p_s} bra {l_slow_oob};", uses=(p_s,), side_effect=True)
+        gaddr_r = _compute_gaddr()
+        if fast_full:
+          _emit_cg_copy(gaddr_r)
+        else:
+          v_fast_end = em.new_b64()
+          p_f = em.new_pred()
+          l_ftail = em.new_label("L_cpg_ftail")
+          em.emit(f"add.s64 {v_fast_end}, {v_fast_r}, {vec_elts - 1};", defs=(v_fast_end,), uses=(v_fast_r,))
+          em.emit(f"setp.lt.s64 {p_f}, {v_fast_end}, {fast_lim};", defs=(p_f,), uses=(v_fast_end, fast_lim))
+          em.emit(f"@!{p_f} bra {l_ftail};", uses=(p_f,), side_effect=True)
+          _emit_cg_copy(gaddr_r)
+          em.emit(f"bra {l_chunk_done};", side_effect=True)
+          em.emit_label(l_ftail)
+          for v_i in range(vec_elts):
+            if v_i == 0:
+              fv_i = v_fast_r
+            else:
+              fv_i = em.new_b64()
+              em.emit(f"add.s64 {fv_i}, {v_fast_r}, {v_i};", defs=(fv_i,), uses=(v_fast_r,))
+            p_vi = em.new_pred()
+            l_tz = em.new_label("L_cpg_tz")
+            l_td = em.new_label("L_cpg_td")
+            em.emit(f"setp.lt.s64 {p_vi}, {fv_i}, {fast_lim};", defs=(p_vi,), uses=(fv_i, fast_lim))
+            em.emit(f"@!{p_vi} bra {l_tz};", uses=(p_vi,), side_effect=True)
+            _emit_raw_copy_elem(sh_addr, gaddr_r, itemsize, v_i * itemsize)
+            em.emit(f"bra {l_td};", side_effect=True)
+            em.emit_label(l_tz)
+            _emit_raw_zero_elem(sh_addr, itemsize, v_i * itemsize)
+            em.emit_label(l_td)
+        if l_slow_oob is not None:
+          em.emit(f"bra {l_chunk_done};", side_effect=True)
+          em.emit_label(l_slow_oob)
+          _emit_zero_raw_16b(sh_addr)
+        em.emit_label(l_chunk_done)
+
+      if use_loop:
+        em.emit(f"add.s64 {c_r}, {c_r}, {BLOCK_THREADS};", defs=(c_r,), uses=(c_r,))
+        em.emit(f"bra {l_head};", side_effect=True)
+      if use_loop or total_chunks < BLOCK_THREADS:
+        em.emit_label(l_end)
+      return
+
+    if cp_mode in (4, 8) and unit_load is not None:
+      u_buf, u_prep, u_idx = unit_load
+      g_base = em.buf_regs.get(u_buf.uid)
+      if g_base is None:
+        raise PtxUnsupported(f"unmapped buffer {u_buf.name}")
+      total_elts = slow_dim * fast_dim
+      fast_shift = fast_dim.bit_length() - 1
+      use_loop = total_elts > BLOCK_THREADS
+      l_end = em.new_label("L_cpa_end")
+      if use_loop:
+        idx_r = em.new_b64()
+        em.emit(f"mov.b64 {idx_r}, {tid_r};", defs=(idx_r,), uses=(tid_r,))
+        l_head = em.new_label("L_cpa_head")
+        em.emit_label(l_head)
+        p_done = em.new_pred()
+        em.emit(f"setp.ge.s64 {p_done}, {idx_r}, {total_elts};", defs=(p_done,), uses=(idx_r,))
+        em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      elif total_elts < BLOCK_THREADS:
+        idx_r = tid_r
+        p_done = em.new_pred()
+        em.emit(f"setp.ge.s64 {p_done}, {idx_r}, {total_elts};", defs=(p_done,), uses=(idx_r,))
+        em.emit(f"@{p_done} bra {l_end};", uses=(p_done,), side_effect=True)
+      else:
+        idx_r = tid_r
+
+      ts_r, tf_r = em.new_b64(), em.new_b64()
+      em.emit(f"shr.s64 {ts_r}, {idx_r}, {fast_shift};", defs=(ts_r,), uses=(idx_r,))
+      em.emit(f"and.b64 {tf_r}, {idx_r}, {fast_dim - 1};", defs=(tf_r,), uses=(idx_r,))
+      v_slow_r, v_fast_r = em.new_b64(), em.new_b64()
+      em.emit(f"add.s64 {v_slow_r}, {slow_base}, {ts_r};", defs=(v_slow_r,), uses=(slow_base, ts_r))
+      em.emit(f"add.s64 {v_fast_r}, {fast_base}, {tf_r};", defs=(v_fast_r,), uses=(fast_base, tf_r))
+      em.var_regs[slow_var.uid] = v_slow_r
+      em.var_regs[fast_var.uid] = v_fast_r
+
+      tf_swiz = _emit_ptx_swizzle_col(em, ts_r, tf_r, swiz_mode)
+      sh_row_off, sh_eidx, sh_boff, sh_addr = em.new_b64(), em.new_b64(), em.new_b64(), em.new_b64()
+      em.emit(f"mul.lo.s64 {sh_row_off}, {ts_r}, {stride};", defs=(sh_row_off,), uses=(ts_r,))
+      em.emit(f"add.s64 {sh_eidx}, {sh_row_off}, {tf_swiz};", defs=(sh_eidx,), uses=(sh_row_off, tf_swiz))
+      em.emit(f"shl.b64 {sh_boff}, {sh_eidx}, {item_shift};", defs=(sh_boff,), uses=(sh_eidx,))
+      em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
+
+      def _emit_ca_load() -> None:
+        _prepare_scoped_locals(em, u_prep, st_skip)
+        em.block(u_prep)
+        goff_r = em._to_i64(em.expr(u_idx), u_idx.type)
+        g_boff, gaddr_r = em.new_b64(), em.new_b64()
+        em.emit(f"shl.b64 {g_boff}, {goff_r}, {item_shift};", defs=(g_boff,), uses=(goff_r,))
+        em.emit(f"add.u64 {gaddr_r}, {g_base}, {g_boff};", defs=(gaddr_r,), uses=(g_base, g_boff))
+        em.emit_cp_async(sh_addr, gaddr_r, cp_mode, cache_op="ca")
+
+      if slow_full and fast_full:
+        _emit_ca_load()
+      else:
+        if not slow_full and not fast_full:
+          p_s, p_f, p_in = em.new_pred(), em.new_pred(), em.new_pred()
+          em.emit(f"setp.lt.s64 {p_s}, {v_slow_r}, {slow_lim};", defs=(p_s,), uses=(v_slow_r, slow_lim))
+          em.emit(f"setp.lt.s64 {p_f}, {v_fast_r}, {fast_lim};", defs=(p_f,), uses=(v_fast_r, fast_lim))
+          em.emit(f"and.pred {p_in}, {p_s}, {p_f};", defs=(p_in,), uses=(p_s, p_f))
+        elif not slow_full:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {v_slow_r}, {slow_lim};", defs=(p_in,), uses=(v_slow_r, slow_lim))
+        else:
+          p_in = em.new_pred()
+          em.emit(f"setp.lt.s64 {p_in}, {v_fast_r}, {fast_lim};", defs=(p_in,), uses=(v_fast_r, fast_lim))
+        l_oob = em.new_label("L_cpa_oob")
+        l_done = em.new_label("L_cpa_done")
+        em.emit(f"@!{p_in} bra {l_oob};", uses=(p_in,), side_effect=True)
+        _emit_ca_load()
+        em.emit(f"bra {l_done};", side_effect=True)
+        em.emit_label(l_oob)
+        _emit_raw_zero_elem(sh_addr, itemsize, 0)
+        em.emit_label(l_done)
+
+      if use_loop:
+        em.emit(f"add.s64 {idx_r}, {idx_r}, {BLOCK_THREADS};", defs=(idx_r,), uses=(idx_r,))
+        em.emit(f"bra {l_head};", side_effect=True)
+      if use_loop or total_elts < BLOCK_THREADS:
+        em.emit_label(l_end)
+      return
+
+    # Synchronous cooperative load (fused prologues, sm_75 fallback, widening stages, bool)
+    total_elts = slow_dim * fast_dim
+    fast_shift = fast_dim.bit_length() - 1
+    use_loop = total_elts > BLOCK_THREADS
+    l_st_e = em.new_label("L_st_end")
+    if use_loop:
+      idx_r = em.new_b64()
+      em.emit(f"mov.b64 {idx_r}, {tid_r};", defs=(idx_r,), uses=(tid_r,))
+      l_st_h = em.new_label("L_st_head")
+      em.emit_label(l_st_h)
+      p_st_done = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_st_done}, {idx_r}, {total_elts};", defs=(p_st_done,), uses=(idx_r,))
+      em.emit(f"@{p_st_done} bra {l_st_e};", uses=(p_st_done,), side_effect=True)
+    elif total_elts < BLOCK_THREADS:
+      idx_r = tid_r
+      p_st_done = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_st_done}, {idx_r}, {total_elts};", defs=(p_st_done,), uses=(idx_r,))
+      em.emit(f"@{p_st_done} bra {l_st_e};", uses=(p_st_done,), side_effect=True)
+    else:
+      idx_r = tid_r
+
+    ts_r, tf_r = em.new_b64(), em.new_b64()
+    em.emit(f"shr.s64 {ts_r}, {idx_r}, {fast_shift};", defs=(ts_r,), uses=(idx_r,))
+    em.emit(f"and.b64 {tf_r}, {idx_r}, {fast_dim - 1};", defs=(tf_r,), uses=(idx_r,))
+    v_slow_r, v_fast_r = em.new_b64(), em.new_b64()
+    em.emit(f"add.s64 {v_slow_r}, {slow_base}, {ts_r};", defs=(v_slow_r,), uses=(slow_base, ts_r))
+    em.emit(f"add.s64 {v_fast_r}, {fast_base}, {tf_r};", defs=(v_fast_r,), uses=(fast_base, tf_r))
+    em.var_regs[slow_var.uid] = v_slow_r
+    em.var_regs[fast_var.uid] = v_fast_r
+
+    tf_swiz = _emit_ptx_swizzle_col(em, ts_r, tf_r, swiz_mode)
+    sh_row_off, sh_eidx = em.new_b64(), em.new_b64()
+    em.emit(f"mul.lo.s64 {sh_row_off}, {ts_r}, {stride};", defs=(sh_row_off,), uses=(ts_r,))
+    em.emit(f"add.s64 {sh_eidx}, {sh_row_off}, {tf_swiz};", defs=(sh_eidx,), uses=(sh_row_off, tf_swiz))
+    if itemsize > 1:
+      sh_boff = em.new_b64()
+      em.emit(f"shl.b64 {sh_boff}, {sh_eidx}, {item_shift};", defs=(sh_boff,), uses=(sh_eidx,))
+    else:
+      sh_boff = sh_eidx
+    sh_addr = em.new_b64()
+    em.emit(f"add.u64 {sh_addr}, {sh_base}, {sh_boff};", defs=(sh_addr,), uses=(sh_base, sh_boff))
+
+    if slow_full and fast_full:
+      _prepare_scoped_locals(em, st.body, st_skip)
+      em.block(st.body)
+      val_r = em.expr(st.value)
+      if st.value.type.name != elt.name:
+        val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+      em.emit_shared_store(sh_addr, val_r, elt)
+    else:
+      if not slow_full and not fast_full:
+        p_s, p_f, p_in = em.new_pred(), em.new_pred(), em.new_pred()
+        em.emit(f"setp.lt.s64 {p_s}, {v_slow_r}, {slow_lim};", defs=(p_s,), uses=(v_slow_r, slow_lim))
+        em.emit(f"setp.lt.s64 {p_f}, {v_fast_r}, {fast_lim};", defs=(p_f,), uses=(v_fast_r, fast_lim))
+        em.emit(f"and.pred {p_in}, {p_s}, {p_f};", defs=(p_in,), uses=(p_s, p_f))
+      elif not slow_full:
+        p_in = em.new_pred()
+        em.emit(f"setp.lt.s64 {p_in}, {v_slow_r}, {slow_lim};", defs=(p_in,), uses=(v_slow_r, slow_lim))
+      else:
+        p_in = em.new_pred()
+        em.emit(f"setp.lt.s64 {p_in}, {v_fast_r}, {fast_lim};", defs=(p_in,), uses=(v_fast_r, fast_lim))
+      l_oob = em.new_label("L_st_oob")
+      l_done = em.new_label("L_st_done")
+      em.emit(f"@!{p_in} bra {l_oob};", uses=(p_in,), side_effect=True)
+      _prepare_scoped_locals(em, st.body, st_skip)
+      em.block(st.body)
+      val_r = em.expr(st.value)
+      if st.value.type.name != elt.name:
+        val_r = em._emit_cast_reg(val_r, st.value.type, elt)
+      em.emit_shared_store(sh_addr, val_r, elt)
+      em.emit(f"bra {l_done};", side_effect=True)
+      em.emit_label(l_oob)
+      z_r = em.new_reg(elt)
+      em.emit_zero_reg(z_r, elt)
+      em.emit_shared_store(sh_addr, z_r, elt)
+      em.emit_label(l_done)
+
+    if use_loop:
+      em.emit(f"add.s64 {idx_r}, {idx_r}, {BLOCK_THREADS};", defs=(idx_r,), uses=(idx_r,))
+      em.emit(f"bra {l_st_h};", side_effect=True)
+    if use_loop or total_elts < BLOCK_THREADS:
+      em.emit_label(l_st_e)
+
+  def _emit_all_stages(slot_base: str | None, k_base_r: str) -> None:
+    if slot_base is None:
+      return
+    for lay in stage_layouts:
+      _emit_stage_load(lay, slot_base, k_base_r)
+
+  # ---- Phase 2 helper: register-blocked TM x TN micro-tile compute ----
+
+  def _emit_compute_k_tile(cur_slot_base: str | None, k0_reg: str) -> None:
+    cur_stage_bases: list[str] = []
+    cur_row0_bases: dict[int, str] = {}
+    if cur_slot_base is not None:
+      for lay in stage_layouts:
+        s_idx = lay["s_idx"]
+        rel_off = lay["rel_off"]
+        if rel_off == 0:
+          sb = cur_slot_base
+        else:
+          sb = em.new_b64()
+          em.emit(f"add.u64 {sb}, {cur_slot_base}, {rel_off};", defs=(sb,), uses=(cur_slot_base,))
+        cur_stage_bases.append(sb)
+        if s_idx in stage_row0_off:
+          r0b = em.new_b64()
+          em.emit(f"add.u64 {r0b}, {sb}, {stage_row0_off[s_idx]};", defs=(r0b,), uses=(sb, stage_row0_off[s_idx]))
+          cur_row0_bases[s_idx] = r0b
+
+    def _emit_tk_step(tk_const: int | None, tk_reg: str | None) -> None:
+      row_vals: dict[int, list[str]] = {}
+      col_vals: dict[int, list[str]] = {}
+      k_vals: dict[int, str] = {}
+
+      for lay in stage_layouts:
+        s_idx = lay["s_idx"]
+        side = lay["side"]
+        elt = lay["elt"]
+        itemsize = lay["itemsize"]
+        item_shift = lay["item_shift"]
+        stride = lay["stride"]
+        swiz_mode = lay["swiz_mode"]
+        nat_t = lay["nat_t"]
+        sb = cur_stage_bases[s_idx]
+
+        if side == "k":
+          if tk_const is not None:
+            k_vals[s_idx] = em.emit_shared_load(sb, elt, offset=tk_const * itemsize)
+          else:
+            assert tk_reg is not None
+            if itemsize > 1:
+              tk_boff = em.new_b64()
+              em.emit(f"shl.b64 {tk_boff}, {tk_reg}, {item_shift};", defs=(tk_boff,), uses=(tk_reg,))
+            else:
+              tk_boff = tk_reg
+            addr_r = em.new_b64()
+            em.emit(f"add.u64 {addr_r}, {sb}, {tk_boff};", defs=(addr_r,), uses=(sb, tk_boff))
+            k_vals[s_idx] = em.emit_shared_load(addr_r, elt)
+          continue
+
+        count = tm if side == "row" else tn
+        step = NTY if side == "row" else NTX
+        mn0_r = ty_r if side == "row" else tx_r
+        vals: list[str] = []
+
+        if nat_t:
+          # SMEM layout [bk][dim_mn]: ts = tk, tf = mn0 + idx * step
+          row_stride_bytes = stride * itemsize
+          if tk_const is not None:
+            tk_off_b = tk_const * row_stride_bytes
+            if tk_off_b == 0:
+              tk_row_base = sb
+            else:
+              tk_row_base = em.new_b64()
+              em.emit(f"add.u64 {tk_row_base}, {sb}, {tk_off_b};", defs=(tk_row_base,), uses=(sb,))
+          else:
+            assert tk_reg is not None
+            tk_row_off = em.new_b64()
+            tk_row_base = em.new_b64()
+            em.emit(f"mul.lo.s64 {tk_row_off}, {tk_reg}, {row_stride_bytes};", defs=(tk_row_off,), uses=(tk_reg,))
+            em.emit(f"add.u64 {tk_row_base}, {sb}, {tk_row_off};", defs=(tk_row_base,), uses=(sb, tk_row_off))
+
+          if not swiz_mode:
+            if itemsize > 1:
+              mn0_b = em.new_b64()
+              em.emit(f"shl.b64 {mn0_b}, {mn0_r}, {item_shift};", defs=(mn0_b,), uses=(mn0_r,))
+            else:
+              mn0_b = mn0_r
+            base0 = em.new_b64()
+            em.emit(f"add.u64 {base0}, {tk_row_base}, {mn0_b};", defs=(base0,), uses=(tk_row_base, mn0_b))
+            for idx_m in range(count):
+              vals.append(em.emit_shared_load(base0, elt, offset=idx_m * step * itemsize))
+          else:
+            if tk_const is not None:
+              mask_imm = _swizzle_mask_const(tk_const, swiz_mode)
+              mask_r = None
+            else:
+              assert tk_reg is not None
+              mask_imm = None
+              mask_r = _emit_ptx_swizzle_mask(em, tk_reg, swiz_mode)
+            for idx_m in range(count):
+              if idx_m == 0:
+                mn_r = mn0_r
+              else:
+                mn_r = em.new_b64()
+                em.emit(f"add.s64 {mn_r}, {mn0_r}, {idx_m * step};", defs=(mn_r,), uses=(mn0_r,))
+              if mask_r is not None:
+                col_sw = em.new_b64()
+                em.emit(f"xor.b64 {col_sw}, {mn_r}, {mask_r};", defs=(col_sw,), uses=(mn_r, mask_r))
+              elif mask_imm:
+                col_sw = em.new_b64()
+                em.emit(f"xor.b64 {col_sw}, {mn_r}, {mask_imm};", defs=(col_sw,), uses=(mn_r,))
+              else:
+                col_sw = mn_r
+              if itemsize > 1:
+                c_boff = em.new_b64()
+                em.emit(f"shl.b64 {c_boff}, {col_sw}, {item_shift};", defs=(c_boff,), uses=(col_sw,))
+              else:
+                c_boff = col_sw
+              addr_r = em.new_b64()
+              em.emit(f"add.u64 {addr_r}, {tk_row_base}, {c_boff};", defs=(addr_r,), uses=(tk_row_base, c_boff))
+              vals.append(em.emit_shared_load(addr_r, elt))
+        else:
+          # SMEM layout [dim_mn][stride]: ts = mn0 + idx * step, tf = tk
+          r0b = cur_row0_bases[s_idx]
+          step_bytes = step * stride * itemsize
+          if not swiz_mode:
+            if tk_const is not None:
+              tk_b = tk_const * itemsize
+              for idx_m in range(count):
+                vals.append(em.emit_shared_load(r0b, elt, offset=idx_m * step_bytes + tk_b))
+            else:
+              assert tk_reg is not None
+              if itemsize > 1:
+                tk_boff = em.new_b64()
+                em.emit(f"shl.b64 {tk_boff}, {tk_reg}, {item_shift};", defs=(tk_boff,), uses=(tk_reg,))
+              else:
+                tk_boff = tk_reg
+              base_tk = em.new_b64()
+              em.emit(f"add.u64 {base_tk}, {r0b}, {tk_boff};", defs=(base_tk,), uses=(r0b, tk_boff))
+              for idx_m in range(count):
+                vals.append(em.emit_shared_load(base_tk, elt, offset=idx_m * step_bytes))
+          else:
+            masks = stage_swiz_masks[s_idx]
+            # Precompute swizzled tk byte offset for the 1 (or 2) distinct row parity masks
+            sw_tk_boffs: list[str] = []
+            for m_r_sw in masks:
+              if tk_const is not None:
+                if tk_const == 0:
+                  col_sw = m_r_sw
+                else:
+                  col_sw = em.new_b64()
+                  em.emit(f"xor.b64 {col_sw}, {m_r_sw}, {tk_const};", defs=(col_sw,), uses=(m_r_sw,))
+              else:
+                assert tk_reg is not None
+                col_sw = em.new_b64()
+                em.emit(f"xor.b64 {col_sw}, {tk_reg}, {m_r_sw};", defs=(col_sw,), uses=(tk_reg, m_r_sw))
+              if itemsize > 1:
+                c_boff = em.new_b64()
+                em.emit(f"shl.b64 {c_boff}, {col_sw}, {item_shift};", defs=(c_boff,), uses=(col_sw,))
+              else:
+                c_boff = col_sw
+              sw_tk_boffs.append(c_boff)
+            base_by_parity: list[str] = []
+            for c_boff in sw_tk_boffs:
+              b_p = em.new_b64()
+              em.emit(f"add.u64 {b_p}, {r0b}, {c_boff};", defs=(b_p,), uses=(r0b, c_boff))
+              base_by_parity.append(b_p)
+            for idx_m in range(count):
+              bp = base_by_parity[0] if len(base_by_parity) == 1 else base_by_parity[idx_m & 1]
+              vals.append(em.emit_shared_load(bp, elt, offset=idx_m * step_bytes))
+
+        if side == "row":
+          row_vals[s_idx] = vals
+        else:
+          col_vals[s_idx] = vals
+
+      def _stage_val(s_idx: int, mi: int, nj: int) -> str:
+        side = stplan.stage_sides[s_idx]
+        if side == "row":
+          return row_vals[s_idx][mi]
+        if side == "col":
+          return col_vals[s_idx][nj]
+        return k_vals[s_idx]
+
+      if fma_pair is not None:
+        idx_a, idx_b = fma_pair
+        fma_ty = _PTX_ARITH_TYPE[stplan.mixed_folds[0].a.type.name]
+        for mi in range(tm):
+          for nj in range(tn):
+            ra = _stage_val(idx_a, mi, nj)
+            rb = _stage_val(idx_b, mi, nj)
+            acc = acc_regs[0][mi][nj]
+            em.emit(f"fma.rn.{fma_ty} {acc}, {ra}, {rb}, {acc};", defs=(acc,), uses=(ra, rb, acc))
+        return
+
+      # General mixed_body + mixed_folds path (arbitrary semirings, multi-carry folds, custom combiners)
+      if mixed_uses_k:
+        kv_r = em.new_b64()
+        if tk_const is not None:
+          if tk_const == 0:
+            em.emit(f"mov.b64 {kv_r}, {k0_reg};", defs=(kv_r,), uses=(k0_reg,))
+          else:
+            em.emit(f"add.s64 {kv_r}, {k0_reg}, {tk_const};", defs=(kv_r,), uses=(k0_reg,))
+        else:
+          assert tk_reg is not None
+          em.emit(f"add.s64 {kv_r}, {k0_reg}, {tk_reg};", defs=(kv_r,), uses=(k0_reg, tk_reg))
+        em.var_regs[k_var.uid] = kv_r
+
+      p_first_k: str | None = None
+      if has_unseeded:
+        p_k0z = em.new_pred()
+        em.emit(f"setp.eq.s64 {p_k0z}, {k0_reg}, 0;", defs=(p_k0z,), uses=(k0_reg,))
+        if tk_const is not None:
+          p_first_k = p_k0z if tk_const == 0 else None
+        else:
+          assert tk_reg is not None
+          p_tkz = em.new_pred()
+          p_first_k = em.new_pred()
+          em.emit(f"setp.eq.s64 {p_tkz}, {tk_reg}, 0;", defs=(p_tkz,), uses=(tk_reg,))
+          em.emit(f"and.pred {p_first_k}, {p_k0z}, {p_tkz};", defs=(p_first_k,), uses=(p_k0z, p_tkz))
+
+      mx_skip = base_skip | stage_var_uids | {i_var.uid, j_var.uid, k_var.uid}
+      for mi in range(tm):
+        for nj in range(tn):
+          if stplan.has_mixed_loads or mixed_uses_i:
+            em.var_regs[i_var.uid] = i_tile_regs[mi]
+          if stplan.has_mixed_loads or mixed_uses_j:
+            em.var_regs[j_var.uid] = j_tile_regs[nj]
+          l_mx_skip: str | None = None
+          if stplan.has_mixed_loads:
+            p_mi, p_nj, p_mn = em.new_pred(), em.new_pred(), em.new_pred()
+            em.emit(f"setp.lt.s64 {p_mi}, {i_tile_regs[mi]}, {m_r};", defs=(p_mi,), uses=(i_tile_regs[mi], m_r))
+            em.emit(f"setp.lt.s64 {p_nj}, {j_tile_regs[nj]}, {n_r};", defs=(p_nj,), uses=(j_tile_regs[nj], n_r))
+            em.emit(f"and.pred {p_mn}, {p_mi}, {p_nj};", defs=(p_mn,), uses=(p_mi, p_nj))
+            l_mx_skip = em.new_label("L_mx_skip")
+            em.emit(f"@!{p_mn} bra {l_mx_skip};", uses=(p_mn,), side_effect=True)
+          for s_idx, sv in enumerate(stplan.stage_vars):
+            em.var_regs[sv.uid] = _stage_val(s_idx, mi, nj)
+          _prepare_scoped_locals(em, stplan.mixed_body, mx_skip)
+          em.block(stplan.mixed_body)
+          for f_idx, f in enumerate(stplan.mixed_folds):
+            acc_r = acc_regs[f_idx][mi][nj]
+            if (
+              f.op == "add"
+              and not f.combine
+              and not f.carries
+              and f.init is not None
+              and f.a.type.name in ("float32", "float64")
+              and isinstance(f.value, ir.Prim)
+              and f.value.op == "mul"
+              and len(f.value.args) == 2
+              and f.value.type == f.a.type
+            ):
+              ra = em.expr(f.value.args[0])
+              rb = em.expr(f.value.args[1])
+              fma_ty = _PTX_ARITH_TYPE[f.a.type.name]
+              em.emit(f"fma.rn.{fma_ty} {acc_r}, {ra}, {rb}, {acc_r};", defs=(acc_r,), uses=(ra, rb, acc_r))
+              continue
+            val_r = em.expr(f.value)
+            if f.value.type.name != f.a.type.name:
+              val_r = em._emit_cast_reg(val_r, f.value.type, f.a.type)
+            pval_rs = []
+            for c in f.carries:
+              pv = em.expr(c.value)
+              if c.value.type.name != c.a.type.name:
+                pv = em._emit_cast_reg(pv, c.value.type, c.a.type)
+              pval_rs.append(pv)
+            _emit_shared_tile_fold_step(
+              em,
+              f,
+              acc_r,
+              pacc_regs[f_idx][mi][nj],
+              val_r,
+              pval_rs,
+              p_first_k if f.init is None else None,
+              base_skip,
+            )
+          if l_mx_skip is not None:
+            em.emit_label(l_mx_skip)
+
+    if k_div_bk and fma_pair is not None and bk * tm * tn <= 1024:
+      for tk_const in range(bk):
+        _emit_tk_step(tk_const, None)
+    else:
+      if k_div_bk:
+        klim_r = em.new_b64()
+        em.emit(f"mov.s64 {klim_r}, {bk};", defs=(klim_r,))
+      else:
+        rem_k = em.new_b64()
+        klim_r = em.new_b64()
+        em.emit(f"sub.s64 {rem_k}, {k_r}, {k0_reg};", defs=(rem_k,), uses=(k_r, k0_reg))
+        em.emit(f"min.s64 {klim_r}, {rem_k}, {bk};", defs=(klim_r,), uses=(rem_k,))
+      tk_r = em.new_b64()
+      em.emit(f"mov.s64 {tk_r}, 0;", defs=(tk_r,))
+      l_tk_head = em.new_label("L_tk_head")
+      l_tk_end = em.new_label("L_tk_end")
+      em.emit_label(l_tk_head)
+      p_tk_done = em.new_pred()
+      em.emit(f"setp.ge.s64 {p_tk_done}, {tk_r}, {klim_r};", defs=(p_tk_done,), uses=(tk_r, klim_r))
+      em.emit(f"@{p_tk_done} bra {l_tk_end};", uses=(p_tk_done,), side_effect=True)
+      _emit_tk_step(None, tk_r)
+      em.emit(f"add.s64 {tk_r}, {tk_r}, 1;", defs=(tk_r,), uses=(tk_r,))
+      em.emit(f"bra {l_tk_head};", side_effect=True)
+      em.emit_label(l_tk_end)
+
+  def _slot_base_for_reg(stage_reg: str) -> str:
+    assert smem_base is not None
+    off = em.new_b64()
+    ptr = em.new_b64()
+    em.emit(f"mul.lo.s64 {off}, {stage_reg}, {slot_bytes};", defs=(off,), uses=(stage_reg,))
+    em.emit(f"add.u64 {ptr}, {smem_base}, {off};", defs=(ptr,), uses=(smem_base, off))
+    return ptr
+
+  # ---- Main K-tile loop (3-stage / 2-stage cp.async pipeline or 1-stage sync) ----
+  k0_r = em.new_b64()
+  em.emit(f"mov.s64 {k0_r}, 0;", defs=(k0_r,))
+
+  if n_pipe == 3:
+    assert smem_base is not None
+    l_k_skip = em.new_label("L_k_skip")
+    p_kpos0 = em.new_pred()
+    em.emit(f"setp.le.s64 {p_kpos0}, {k_r}, 0;", defs=(p_kpos0,), uses=(k_r,))
+    em.emit(f"@{p_kpos0} bra {l_k_skip};", uses=(p_kpos0,), side_effect=True)
+
+    # Prologue: prefetch tiles 0 -> slot 0 and 1 -> slot 1, wait_group 1 + bar.sync
+    _emit_all_stages(smem_base, k0_r)
+    em.emit_cp_async_commit()
+
+    k1_r = em.new_b64()
+    em.emit(f"mov.s64 {k1_r}, {bk};", defs=(k1_r,))
+    p_k1 = em.new_pred()
+    l_pro1_skip = em.new_label("L_pro1_skip")
+    em.emit(f"setp.ge.s64 {p_k1}, {k1_r}, {k_r};", defs=(p_k1,), uses=(k1_r, k_r))
+    em.emit(f"@{p_k1} bra {l_pro1_skip};", uses=(p_k1,), side_effect=True)
+    slot1_base = em.new_b64()
+    em.emit(f"add.u64 {slot1_base}, {smem_base}, {slot_bytes};", defs=(slot1_base,), uses=(smem_base,))
+    _emit_all_stages(slot1_base, k1_r)
+    em.emit_label(l_pro1_skip)
+    em.emit_cp_async_commit()
+    em.emit_cp_async_wait(1)
+    em.emit("bar.sync 0;", side_effect=True)
+
+    stage_r = em.new_b64()
+    em.emit(f"mov.s64 {stage_r}, 0;", defs=(stage_r,))
+    l_k0_head = em.new_label("L_k0_head")
+    l_k0_end = em.new_label("L_k0_end")
+    em.emit_label(l_k0_head)
+    p_k0_done = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
+    em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
+
+    # Prefetch tile k0 + 2*bk into (stage == 0 ? 2 : stage - 1)
+    k_pref_r = em.new_b64()
+    em.emit(f"add.s64 {k_pref_r}, {k0_r}, {2 * bk};", defs=(k_pref_r,), uses=(k0_r,))
+    p_pref_skip = em.new_pred()
+    l_pref_skip = em.new_label("L_pref_skip")
+    em.emit(f"setp.ge.s64 {p_pref_skip}, {k_pref_r}, {k_r};", defs=(p_pref_skip,), uses=(k_pref_r, k_r))
+    em.emit(f"@{p_pref_skip} bra {l_pref_skip};", uses=(p_pref_skip,), side_effect=True)
+    p_st0 = em.new_pred()
+    st_m1, pref_st_r = em.new_b64(), em.new_b64()
+    em.emit(f"setp.eq.s64 {p_st0}, {stage_r}, 0;", defs=(p_st0,), uses=(stage_r,))
+    em.emit(f"sub.s64 {st_m1}, {stage_r}, 1;", defs=(st_m1,), uses=(stage_r,))
+    em.emit(f"selp.s64 {pref_st_r}, 2, {st_m1}, {p_st0};", defs=(pref_st_r,), uses=(st_m1, p_st0))
+    _emit_all_stages(_slot_base_for_reg(pref_st_r), k_pref_r)
+    em.emit_label(l_pref_skip)
+    em.emit_cp_async_commit()
+
+    # Compute on current stage
+    _emit_compute_k_tile(_slot_base_for_reg(stage_r), k0_r)
+
+    # Advance to next tile and wait for next stage
+    k_next_r = em.new_b64()
+    em.emit(f"add.s64 {k_next_r}, {k0_r}, {bk};", defs=(k_next_r,), uses=(k0_r,))
+    p_wait_skip = em.new_pred()
+    l_wait_skip = em.new_label("L_wait_skip")
+    em.emit(f"setp.ge.s64 {p_wait_skip}, {k_next_r}, {k_r};", defs=(p_wait_skip,), uses=(k_next_r, k_r))
+    em.emit(f"@{p_wait_skip} bra {l_wait_skip};", uses=(p_wait_skip,), side_effect=True)
+    em.emit_cp_async_wait(1)
+    em.emit("bar.sync 0;", side_effect=True)
+    em.emit_label(l_wait_skip)
+
+    p_st2 = em.new_pred()
+    st_p1, next_st_r = em.new_b64(), em.new_b64()
+    em.emit(f"setp.eq.s64 {p_st2}, {stage_r}, 2;", defs=(p_st2,), uses=(stage_r,))
+    em.emit(f"add.s64 {st_p1}, {stage_r}, 1;", defs=(st_p1,), uses=(stage_r,))
+    em.emit(f"selp.s64 {next_st_r}, 0, {st_p1}, {p_st2};", defs=(next_st_r,), uses=(st_p1, p_st2))
+    em.emit(f"mov.b64 {stage_r}, {next_st_r};", defs=(stage_r,), uses=(next_st_r,))
+    em.emit(f"mov.b64 {k0_r}, {k_next_r};", defs=(k0_r,), uses=(k_next_r,))
+    em.emit(f"bra {l_k0_head};", side_effect=True)
+    em.emit_label(l_k0_end)
+    em.emit_label(l_k_skip)
+  elif n_pipe == 2:
+    assert smem_base is not None
+    l_k_skip = em.new_label("L_k_skip")
+    p_kpos0 = em.new_pred()
+    em.emit(f"setp.le.s64 {p_kpos0}, {k_r}, 0;", defs=(p_kpos0,), uses=(k_r,))
+    em.emit(f"@{p_kpos0} bra {l_k_skip};", uses=(p_kpos0,), side_effect=True)
+
+    # Prologue: load tile 0 -> slot 0, commit, wait 0, bar.sync
+    _emit_all_stages(smem_base, k0_r)
+    em.emit_cp_async_commit()
+    em.emit_cp_async_wait(0)
+    em.emit("bar.sync 0;", side_effect=True)
+
+    stage_r = em.new_b64()
+    em.emit(f"mov.s64 {stage_r}, 0;", defs=(stage_r,))
+    l_k0_head = em.new_label("L_k0_head")
+    l_k0_end = em.new_label("L_k0_end")
+    em.emit_label(l_k0_head)
+    p_k0_done = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
+    em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
+
+    k_next_r = em.new_b64()
+    next_st_r = em.new_b64()
+    em.emit(f"add.s64 {k_next_r}, {k0_r}, {bk};", defs=(k_next_r,), uses=(k0_r,))
+    em.emit(f"xor.b64 {next_st_r}, {stage_r}, 1;", defs=(next_st_r,), uses=(stage_r,))
+    p_pref_skip = em.new_pred()
+    l_pref_skip = em.new_label("L_pref_skip")
+    em.emit(f"setp.ge.s64 {p_pref_skip}, {k_next_r}, {k_r};", defs=(p_pref_skip,), uses=(k_next_r, k_r))
+    em.emit(f"@{p_pref_skip} bra {l_pref_skip};", uses=(p_pref_skip,), side_effect=True)
+    _emit_all_stages(_slot_base_for_reg(next_st_r), k_next_r)
+    em.emit_cp_async_commit()
+    em.emit_label(l_pref_skip)
+
+    _emit_compute_k_tile(_slot_base_for_reg(stage_r), k0_r)
+
+    p_wait_skip = em.new_pred()
+    l_wait_skip = em.new_label("L_wait_skip")
+    em.emit(f"setp.ge.s64 {p_wait_skip}, {k_next_r}, {k_r};", defs=(p_wait_skip,), uses=(k_next_r, k_r))
+    em.emit(f"@{p_wait_skip} bra {l_wait_skip};", uses=(p_wait_skip,), side_effect=True)
+    em.emit_cp_async_wait(0)
+    em.emit("bar.sync 0;", side_effect=True)
+    em.emit_label(l_wait_skip)
+
+    em.emit(f"mov.b64 {stage_r}, {next_st_r};", defs=(stage_r,), uses=(next_st_r,))
+    em.emit(f"mov.b64 {k0_r}, {k_next_r};", defs=(k0_r,), uses=(k_next_r,))
+    em.emit(f"bra {l_k0_head};", side_effect=True)
+    em.emit_label(l_k0_end)
+    em.emit_label(l_k_skip)
+  else:
+    l_k0_head = em.new_label("L_k0_head")
+    l_k0_end = em.new_label("L_k0_end")
+    em.emit_label(l_k0_head)
+    p_k0_done = em.new_pred()
+    em.emit(f"setp.ge.s64 {p_k0_done}, {k0_r}, {k_r};", defs=(p_k0_done,), uses=(k0_r, k_r))
+    em.emit(f"@{p_k0_done} bra {l_k0_end};", uses=(p_k0_done,), side_effect=True)
+    _emit_all_stages(smem_base, k0_r)
+    if has_async_stage:
+      em.emit_cp_async_commit()
+      em.emit_cp_async_wait(0)
+    em.emit("bar.sync 0;", side_effect=True)
+    _emit_compute_k_tile(smem_base, k0_r)
+    em.emit("bar.sync 0;", side_effect=True)
+    em.emit(f"add.s64 {k0_r}, {k0_r}, {bk};", defs=(k0_r,), uses=(k0_r,))
+    em.emit(f"bra {l_k0_head};", side_effect=True)
+    em.emit_label(l_k0_end)
+
+  # Epilogue: compute (i, j) tile coordinates if deferred, bind fold results, run stplan.after
+  if not i_tile_regs:
+    i_tile_regs = _build_tile_coords(i0_r, ty_r, tm, NTY)
+  if not j_tile_regs:
+    j_tile_regs = _build_tile_coords(j0_r, tx_r, tn, NTX)
   epilogue_before = _collect_epilogue_before(stplan.before, stplan.after)
   epilogue_stmts = epilogue_before + stplan.after
   fold_result_uids = {f.result.uid for f in stplan.mixed_folds} | {
@@ -5331,7 +6381,10 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   em.emit("ret;", side_effect=True)
   if em.errors != plan.errors:
     raise PtxUnsupported("error ID mismatch with CUDA plan")
-  decls = [f".shared .align 16 .b8 parakeet_smem[{smem_offset}];"] if smem_offset > 0 else []
+  if total_smem > 0 and not use_dyn_smem:
+    decls = [f".shared .align 16 .b8 parakeet_smem[{total_smem}];"]
+  else:
+    decls = []
   return PtxEntry(name=entry_name, params=params, reg_types=em.reg_types, insts=em.insts, declarations=decls)
 
 
@@ -5380,7 +6433,7 @@ def format_ptx_entry(entry: PtxEntry) -> str:
   by_type: dict[str, list[str]] = {}
   for rname, rty in entry.reg_types.items():
     by_type.setdefault(rty, []).append(rname)
-  for rty in (".pred", ".b16", ".b32", ".b64", ".f32", ".f64"):
+  for rty in (".pred", ".b16", ".b32", ".b64", ".b128", ".f32", ".f64"):
     regs = by_type.get(rty)
     if regs:
       lines.append(f"  .reg {rty} {', '.join(regs)};")
@@ -5395,10 +6448,17 @@ def format_ptx_entry(entry: PtxEntry) -> str:
 
 
 def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str | None = None) -> str:
-  """Wrap one or more serialized ``.visible .entry`` bodies into a PTX module."""
+  """Wrap one or more serialized ``.visible .entry`` bodies into a PTX module.
+
+  PTX requires ``.extern .shared`` declarations at module scope (not inside
+  ``.entry``).  Whenever any entry body references ``parakeet_dyn_smem``, emit
+  one module-scope ``.extern .shared .align 16 .b8 parakeet_dyn_smem[];``.
+  """
   ver = version if version else default_ptx_version_for_arch(arch)
-  header = f".version {ver}\n.target {arch}\n.address_size 64\n\n"
-  return header + "\n\n".join(entry_bodies) + "\n"
+  header = f".version {ver}\n.target {arch}\n.address_size 64\n"
+  if any("parakeet_dyn_smem" in body for body in entry_bodies):
+    header += ".extern .shared .align 16 .b8 parakeet_dyn_smem[];\n"
+  return header + "\n" + "\n\n".join(entry_bodies) + "\n"
 
 
 def _emit_block_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
@@ -6392,12 +7452,39 @@ _REG_DECL_RE = re.compile(r"^\.reg\s+(\.[a-z0-9]+)\s+([^;]+);$")
 _SHARED_DECL_RE = re.compile(
   r"^\.shared\s+(?:\.align\s+(\d+)\s+)?(\.[a-z0-9]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)(?:\[(\d+)\])?;$"
 )
+_EXTERN_SHARED_DECL_RE = re.compile(
+  r"^\.extern\s+\.shared\s+(?:\.align\s+(\d+)\s+)?(\.[a-z0-9]+)\s+([a-zA-Z_][a-zA-Z0-9_]*)\[\s*\];$"
+)
 _LD_PARAM_RE = re.compile(r"ld\.param\.[a-z0-9]+\s+%[a-zA-Z0-9_]+,\s*\[([a-zA-Z_][a-zA-Z0-9_]*)\]")
 _BRA_RE = re.compile(r"\bbra\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;")
 _LABEL_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*):$")
 _ENTRY_RE = re.compile(r"^\.visible\s+\.entry\s+([a-zA-Z_][a-zA-Z0-9_]*)\(")
 _PTX_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 _PTX_TARGET_RE = re.compile(r"^sm_(\d+)([af]?)$")
+
+
+def _split_top_level_operands(operand_str: str) -> list[str]:
+  """Split a PTX operand list on commas outside ``[...]`` and ``{...}``."""
+  if not operand_str.strip():
+    return []
+  parts: list[str] = []
+  cur: list[str] = []
+  depth = 0
+  for ch in operand_str:
+    if ch in "[{":
+      depth += 1
+      cur.append(ch)
+    elif ch in "]}":
+      depth -= 1
+      cur.append(ch)
+    elif ch == "," and depth == 0:
+      parts.append("".join(cur).strip())
+      cur = []
+    else:
+      cur.append(ch)
+  if cur:
+    parts.append("".join(cur).strip())
+  return parts
 
 
 def ptx_check(ptx_source: str) -> list[str]:
@@ -6432,23 +7519,40 @@ def ptx_check(ptx_source: str) -> list[str]:
       errors.append(f"invalid .version directive: {version_str!r}")
     else:
       ptx_ver = (int(vm.group(1)), int(vm.group(2)))
+  target_sm: int | None = None
+  target_suffix = ""
   if has_tgt:
     tm = _PTX_TARGET_RE.match(target_arch.lower())
     if tm is None:
       errors.append(f"invalid .target directive: {target_arch!r}")
-    elif ptx_ver is not None:
-      min_ver_str = min_ptx_version_for_arch(target_arch)
-      min_ver = tuple(int(x) for x in min_ver_str.split("."))
-      if ptx_ver < min_ver:
-        errors.append(f".target {target_arch} requires .version {min_ver_str} or higher (got {version_str})")
+    else:
+      target_sm = int(tm.group(1))
+      target_suffix = tm.group(2)
+      if ptx_ver is not None:
+        min_ver_str = min_ptx_version_for_arch(target_arch)
+        min_ver = tuple(int(x) for x in min_ver_str.split("."))
+        if ptx_ver < min_ver:
+          errors.append(f".target {target_arch} requires .version {min_ver_str} or higher (got {version_str})")
 
   i = 0
   n = len(lines)
   n_entries = 0
+  module_extern_shared: set[str] = set()
   while i < n:
     ln = lines[i]
     m = _ENTRY_RE.match(ln)
     if not m:
+      if ln.startswith(".extern"):
+        esm = _EXTERN_SHARED_DECL_RE.match(ln)
+        if not esm:
+          errors.append(f"invalid .extern .shared declaration: {ln}")
+        else:
+          align_s, _elem_ty, sym = esm.groups()
+          if align_s is not None:
+            align = int(align_s)
+            if align <= 0 or (align & (align - 1)) != 0:
+              errors.append(f"non-power-of-two .extern .shared alignment {align}: {ln}")
+          module_extern_shared.add(sym)
       i += 1
       continue
     n_entries += 1
@@ -6496,6 +7600,13 @@ def ptx_check(ptx_source: str) -> list[str]:
             rname = rtok.strip()
             if rname:
               declared_regs[rname] = rty
+        elif body_ln.startswith(".extern"):
+          errors.append(f"{entry_name}: .extern .shared must be declared at module scope, not inside .entry: {body_ln}")
+          esm = _EXTERN_SHARED_DECL_RE.match(body_ln)
+          if esm and esm.group(1) is not None:
+            align = int(esm.group(1))
+            if align <= 0 or (align & (align - 1)) != 0:
+              errors.append(f"{entry_name}: non-power-of-two .extern .shared alignment {align}: {body_ln}")
         elif body_ln.startswith(".shared"):
           sm = _SHARED_DECL_RE.match(body_ln)
           if not sm:
@@ -6549,8 +7660,26 @@ def ptx_check(ptx_source: str) -> list[str]:
       if bm:
         used_labels.append(bm.group(1))
 
-      # Opcode sanity rules
-      op_tok = inst.split()[1] if inst.startswith("@") else inst.split()[0]
+      # Opcode & operand sanity rules + architecture/version gates
+      body_no_semi = inst.rstrip(";").strip()
+      if body_no_semi.startswith("@"):
+        pred_parts = body_no_semi.split(None, 1)
+        if len(pred_parts) < 2:
+          errors.append(f"{entry_name}: malformed predicated instruction missing opcode: {inst}")
+          continue
+        _pred_tok, body_no_semi = pred_parts
+      parts = body_no_semi.split(None, 1)
+      if not parts:
+        errors.append(f"{entry_name}: empty instruction: {inst}")
+        continue
+      op_tok = parts[0]
+      op_rest = parts[1].strip() if len(parts) > 1 else ""
+      operands = _split_top_level_operands(op_rest)
+      if "parakeet_dyn_smem" in op_rest and "parakeet_dyn_smem" not in module_extern_shared:
+        errors.append(
+          f"{entry_name}: references parakeet_dyn_smem without module-scope .extern .shared declaration: {inst}"
+        )
+
       if op_tok in ("mul.s32", "mul.u32", "mul.s64", "mul.u64"):
         errors.append(f"{entry_name}: integer mul requires .lo/.hi/.wide: {inst}")
       if op_tok in ("div.f32", "div.f64", "sqrt.f32", "sqrt.f64", "fma.f32", "fma.f64"):
@@ -6569,6 +7698,199 @@ def ptx_check(ptx_source: str) -> list[str]:
           for arg_tok in rhs[2].split(","):
             if not arg_tok.strip().startswith("%"):
               errors.append(f"{entry_name}: {op_tok} requires register operands, got {arg_tok.strip()!r}: {inst}")
+
+      # Modern SM80 / SM90 / SM90a / SM100a instruction validation
+      if op_tok.startswith("cp.async.bulk.tensor."):
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if (".shared::cluster" not in op_tok and ".shared::cta" not in op_tok) or ".global" not in op_tok:
+          errors.append(
+            f"{entry_name}: {op_tok} requires .shared::cta/.shared::cluster and .global state spaces: {inst}"
+          )
+        if len(operands) < 2 or not all(op.startswith("[") and op.endswith("]") for op in operands[:2]):
+          errors.append(f"{entry_name}: {op_tok} requires bracketed memory/tensor-map operands: {inst}")
+        if "{" not in op_rest or "}" not in op_rest:
+          errors.append(f"{entry_name}: {op_tok} requires coordinate vector {{...}} operand: {inst}")
+      elif op_tok.startswith("cp.async.cg."):
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if ".shared" not in op_tok or ".global" not in op_tok:
+          errors.append(f"{entry_name}: {op_tok} requires .shared and .global state spaces: {inst}")
+        if (
+          len(operands) < 3
+          or not (operands[0].startswith("[") and operands[0].endswith("]"))
+          or not (operands[1].startswith("[") and operands[1].endswith("]"))
+        ):
+          errors.append(f"{entry_name}: {op_tok} requires [dst_shared], [src_global], 16 operands: {inst}")
+        elif operands[2] != "16":
+          errors.append(f"{entry_name}: {op_tok} requires copy size 16 bytes (got {operands[2]!r}): {inst}")
+      elif op_tok.startswith("cp.async.ca."):
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if ".shared" not in op_tok or ".global" not in op_tok:
+          errors.append(f"{entry_name}: {op_tok} requires .shared and .global state spaces: {inst}")
+        if (
+          len(operands) < 3
+          or not (operands[0].startswith("[") and operands[0].endswith("]"))
+          or not (operands[1].startswith("[") and operands[1].endswith("]"))
+        ):
+          errors.append(f"{entry_name}: {op_tok} requires [dst_shared], [src_global], size operands: {inst}")
+        elif operands[2] not in ("4", "8", "16"):
+          errors.append(f"{entry_name}: {op_tok} requires copy size 4, 8, or 16 bytes (got {operands[2]!r}): {inst}")
+      elif op_tok == "cp.async.commit_group":
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if operands:
+          errors.append(f"{entry_name}: {op_tok} takes no operands: {inst}")
+      elif op_tok == "cp.async.wait_group":
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if len(operands) != 1 or not re.fullmatch(r"\d+", operands[0]):
+          errors.append(
+            f"{entry_name}: cp.async.wait_group requires non-negative integer immediate (got {op_rest!r}): {inst}"
+          )
+      elif op_tok == "cp.async.wait_all":
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+      elif op_tok.startswith("ldmatrix."):
+        # Original m8n8.x{1,2,4}[.trans].shared[.cta].b16 is valid on sm_75+ (PTX 6.5+);
+        # newer Blackwell sub-byte/wide forms require sm_100+ (PTX 8.6+).
+        is_sm100_ldm = any(tok in op_tok for tok in (".m8n16", ".m16n16", ".b8x16", ".b4x16", ".b6x16"))
+        req_ldm_sm = 100 if is_sm100_ldm else 75
+        if target_sm is not None and target_sm < req_ldm_sm:
+          errors.append(
+            f"{entry_name}: {op_tok} requires .target sm_{req_ldm_sm} or higher (got {target_arch}): {inst}"
+          )
+        if is_sm100_ldm and ptx_ver is not None and ptx_ver < (8, 6):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.6 or higher (got {version_str}): {inst}")
+        if ".shared" not in op_tok or (not is_sm100_ldm and ".b16" not in op_tok):
+          errors.append(f"{entry_name}: {op_tok} requires .shared and .b16 qualifiers: {inst}")
+        if (
+          len(operands) != 2
+          or not (operands[0].startswith("{") and operands[0].endswith("}"))
+          or not (operands[1].startswith("[") and operands[1].endswith("]"))
+        ):
+          errors.append(f"{entry_name}: {op_tok} requires {{dst_regs}}, [sh_addr] operands: {inst}")
+        else:
+          vec_cnt = len([t for t in operands[0][1:-1].split(",") if t.strip()])
+          for tag, exp_n in ((".x1", 1), (".x2", 2), (".x4", 4)):
+            if tag in op_tok and vec_cnt != exp_n:
+              errors.append(f"{entry_name}: {op_tok} expects {exp_n} destination registers (got {vec_cnt}): {inst}")
+      elif op_tok.startswith("stmatrix."):
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if ".shared" not in op_tok or ".b16" not in op_tok:
+          errors.append(f"{entry_name}: {op_tok} requires .shared and .b16 qualifiers: {inst}")
+        if (
+          len(operands) != 2
+          or not (operands[0].startswith("[") and operands[0].endswith("]"))
+          or not (operands[1].startswith("{") and operands[1].endswith("}"))
+        ):
+          errors.append(f"{entry_name}: {op_tok} requires [sh_addr], {{src_regs}} operands: {inst}")
+        else:
+          vec_cnt = len([t for t in operands[1][1:-1].split(",") if t.strip()])
+          for tag, exp_n in ((".x1", 1), (".x2", 2), (".x4", 4)):
+            if tag in op_tok and vec_cnt != exp_n:
+              errors.append(f"{entry_name}: {op_tok} expects {exp_n} source registers (got {vec_cnt}): {inst}")
+      elif op_tok.startswith("mma.sync."):
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if len(operands) != 4 or not all(op.startswith("{") and op.endswith("}") for op in operands):
+          errors.append(
+            f"{entry_name}: {op_tok} requires 4 brace-enclosed register vectors {{d}}, {{a}}, {{b}}, {{c}}: {inst}"
+          )
+      elif op_tok.startswith("mbarrier.arrive.expect_tx."):
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if ".shared" not in op_tok or ".b64" not in op_tok:
+          errors.append(f"{entry_name}: {op_tok} requires .shared and .b64 qualifiers: {inst}")
+        if len(operands) != 3 or not (operands[1].startswith("[") and operands[1].endswith("]")):
+          errors.append(f"{entry_name}: {op_tok} requires dst, [mbar], tx_bytes operands: {inst}")
+      elif op_tok.startswith("mbarrier.try_wait."):
+        # PTX ISA §9.7.15.16.19: mbarrier.try_wait requires sm_90+ and PTX ISA 7.8+.
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ptx_ver is not None and ptx_ver < (7, 8):
+          errors.append(f"{entry_name}: {op_tok} requires .version 7.8 or higher (got {version_str}): {inst}")
+        if ".b64" not in op_tok or not any(op.startswith("[") and op.endswith("]") for op in operands):
+          errors.append(f"{entry_name}: {op_tok} requires .b64 qualifier and [mbar] address operand: {inst}")
+      elif op_tok.startswith("mbarrier."):
+        if target_sm is not None and target_sm < 80:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_80 or higher (got {target_arch}): {inst}")
+        if ".b64" not in op_tok or not any(op.startswith("[") and op.endswith("]") for op in operands):
+          errors.append(f"{entry_name}: {op_tok} requires .b64 qualifier and [mbar] address operand: {inst}")
+      elif op_tok.startswith("fence.proxy.async"):
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+      elif op_tok.startswith("wgmma."):
+        if target_sm is not None and (target_sm != 90 or target_suffix != "a"):
+          errors.append(
+            f"{entry_name}: {op_tok} requires Hopper architecture-accelerated .target sm_90a (got {target_arch}): {inst}"
+          )
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if op_tok == "wgmma.wait_group.sync.aligned" and (len(operands) != 1 or not re.fullmatch(r"\d+", operands[0])):
+          errors.append(
+            f"{entry_name}: wgmma.wait_group.sync.aligned requires non-negative integer immediate (got {op_rest!r}): {inst}"
+          )
+      elif op_tok.startswith("setmaxnreg."):
+        if target_sm is not None and (target_sm < 90 or target_sm >= 120 or target_suffix != "a"):
+          errors.append(
+            f"{entry_name}: {op_tok} requires architecture-accelerated .target sm_90a/sm_100a (got {target_arch}): {inst}"
+          )
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if op_tok not in ("setmaxnreg.dec.sync.aligned.u32", "setmaxnreg.inc.sync.aligned.u32"):
+          errors.append(f"{entry_name}: invalid setmaxnreg opcode {op_tok}: {inst}")
+        if len(operands) != 1 or not re.fullmatch(r"\d+", operands[0]):
+          errors.append(
+            f"{entry_name}: {op_tok} requires register count divisible by 8 in [24, 256] (got {op_rest!r}): {inst}"
+          )
+        else:
+          nregs_val = int(operands[0])
+          if nregs_val < 24 or nregs_val > 256 or nregs_val % 8 != 0:
+            errors.append(
+              f"{entry_name}: {op_tok} requires register count divisible by 8 in [24, 256] (got {nregs_val}): {inst}"
+            )
+      elif op_tok.startswith("tcgen05."):
+        if target_sm is not None and (target_sm not in (100, 103) or target_suffix != "a"):
+          errors.append(
+            f"{entry_name}: {op_tok} requires datacenter Blackwell .target sm_100a/sm_103a (got {target_arch}): {inst}"
+          )
+        if ptx_ver is not None and ptx_ver < (8, 6):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.6 or higher (got {version_str}): {inst}")
+        if op_tok.startswith(("tcgen05.alloc.", "tcgen05.dealloc.")) and len(operands) >= 2:
+          if re.fullmatch(r"\d+", operands[1]):
+            ncols = int(operands[1])
+            if ncols < 32 or ncols > 512 or (ncols & (ncols - 1)) != 0:
+              errors.append(
+                f"{entry_name}: {op_tok} requires power-of-two column count in [32, 512] (got {ncols}): {inst}"
+              )
+      elif op_tok.startswith("clusterlaunchcontrol."):
+        if target_sm is not None and (target_sm < 100 or target_sm >= 120 or target_suffix != "a"):
+          errors.append(
+            f"{entry_name}: {op_tok} requires datacenter Blackwell .target sm_100a/sm_103a (got {target_arch}): {inst}"
+          )
+        if ptx_ver is not None and ptx_ver < (8, 6):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.6 or higher (got {version_str}): {inst}")
+        if op_tok.startswith("clusterlaunchcontrol.try_cancel."):
+          if (
+            len(operands) != 2
+            or not (operands[0].startswith("[") and operands[0].endswith("]"))
+            or not (operands[1].startswith("[") and operands[1].endswith("]"))
+          ):
+            errors.append(f"{entry_name}: {op_tok} requires [dst_sh], [mbar] operands: {inst}")
+        elif op_tok.startswith("clusterlaunchcontrol.query_cancel."):
+          if ".b128" not in op_tok or len(operands) != 2:
+            errors.append(f"{entry_name}: {op_tok} requires .b128 qualifier and dst, response operands: {inst}")
 
     for lbl in used_labels:
       if lbl not in defined_labels:

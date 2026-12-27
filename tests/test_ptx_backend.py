@@ -1025,6 +1025,10 @@ def _parse_ptx_entry(ptx_source: str):
   lines = [ln.strip() for ln in ptx_source.splitlines()]
   i = 0
   while i < len(lines) and not lines[i].startswith(".visible .entry"):
+    if lines[i].startswith(".extern "):
+      m = re.match(r"^\.extern\s+\.shared\s+(?:\.align\s+\d+\s+)?\.b8\s+([a-zA-Z_][a-zA-Z0-9_]*)\[\s*\];$", lines[i])
+      assert m, lines[i]
+      shared_sizes[m.group(1)] = -1
     i += 1
   assert i < len(lines), "missing .visible .entry"
   while i < len(lines):
@@ -1047,6 +1051,10 @@ def _parse_ptx_entry(ptx_source: str):
       assert m, ln
       for tok in m.group(2).split(","):
         reg_types[tok.strip()] = m.group(1)
+    elif ln.startswith(".extern "):
+      m = re.match(r"^\.extern\s+\.shared\s+(?:\.align\s+\d+\s+)?\.b8\s+([a-zA-Z_][a-zA-Z0-9_]*)\[\s*\];$", ln)
+      assert m, ln
+      shared_sizes[m.group(1)] = -1
     elif ln.startswith(".shared "):
       m = re.match(r"^\.shared\s+(?:\.align\s+\d+\s+)?\.b8\s+([a-zA-Z_][a-zA-Z0-9_]*)\[(\d+)\];$", ln)
       assert m, ln
@@ -1070,12 +1078,15 @@ def _parse_ptx_entry(ptx_source: str):
   return params, reg_types, shared_sizes, labels, insts
 
 
-def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) -> None:
-  """Execute an emitted PTX 7.8 kernel across ``grid`` CTAs x ``block`` threads.
+def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int, *, shared_mem: int = 0) -> None:
+  """Execute an emitted PTX kernel across ``grid`` CTAs x ``block`` threads.
 
-  Enforces strict byte-level bounds checking on both global buffers and static
-  shared memory, and strict lock-step CTA barrier verification on ``bar.sync 0``.
+  Enforces strict byte-level bounds checking on both global buffers and static/dynamic
+  shared memory, genuine ``cp.async`` commit/wait-group staging semantics, and strict
+  lock-step CTA barrier verification on ``bar.sync 0``.
   """
+  from collections import deque
+
   params, reg_types, shared_sizes, labels, insts = _parse_ptx_entry(ptx_source)
   assert len(params) == len(raw_args), (len(params), len(raw_args))
 
@@ -1101,9 +1112,19 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
 
   shared_bases: dict[str, int] = {}
   total_smem = 0
+  has_extern = False
   for sym, sz in shared_sizes.items():
+    if sz < 0:
+      has_extern = True
+      continue
     shared_bases[sym] = total_smem
-    total_smem += sz
+    total_smem = (total_smem + sz + 15) & ~15
+  if has_extern:
+    assert shared_mem > 0, "kernel uses .extern .shared but shared_mem=0 was passed"
+    for sym, sz in shared_sizes.items():
+      if sz < 0:
+        shared_bases[sym] = total_smem
+    total_smem += shared_mem
 
   def parse_imm(tok: str):
     if tok.startswith("0f"):
@@ -1190,6 +1211,8 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
     states: list[dict[str, object]] = [
       {"%ctaid.x": cta, "%nctaid.x": grid, "%ntid.x": block, "%tid.x": tid} for tid in range(block)
     ]
+    pending_async: list[list[tuple[int, bytes]]] = [[] for _ in range(block)]
+    committed_async: list[deque[list[tuple[int, bytes]]]] = [deque() for _ in range(block)]
 
     while True:
       stopped_at_bar = 0
@@ -1261,6 +1284,33 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
             data = store_typed(val(args[1]), ty)
             assert 0 <= addr and addr + len(data) <= len(smem), f"shared OOB write: {addr}+{len(data)} > {len(smem)}"
             smem[addr : addr + len(data)] = data
+          elif op in ("cp.async.cg.shared.global", "cp.async.ca.shared.global"):
+            sh_addr = parse_mem(args[0], regs)
+            g_addr = parse_mem(args[1], regs)
+            nbytes = int(val(args[2]))
+            if ".cg." in op:
+              assert nbytes == 16, f"cp.async.cg requires 16 bytes, got {nbytes}"
+              assert sh_addr % 16 == 0, f"unaligned cp.async.cg shared addr {sh_addr}"
+              assert (g_addr & 15) == 0, f"unaligned cp.async.cg global addr {g_addr:#x}"
+            else:
+              assert nbytes in (4, 8, 16), f"cp.async.ca invalid size {nbytes}"
+              assert sh_addr % nbytes == 0, f"unaligned cp.async.ca shared addr {sh_addr}"
+              assert (g_addr % nbytes) == 0, f"unaligned cp.async.ca global addr {g_addr:#x}"
+            assert 0 <= sh_addr and sh_addr + nbytes <= len(smem), (
+              f"cp.async shared OOB: {sh_addr}+{nbytes} > {len(smem)}"
+            )
+            pending_async[tid].append((sh_addr, g_read(g_addr, nbytes)))
+          elif op == "cp.async.commit_group":
+            committed_async[tid].append(pending_async[tid])
+            pending_async[tid] = []
+          elif op == "cp.async.wait_group":
+            keep = int(val(args[0]))
+            while len(committed_async[tid]) > keep:
+              grp = committed_async[tid].popleft()
+              for sh_a, raw_b in grp:
+                smem[sh_a : sh_a + len(raw_b)] = raw_b
+          elif op == "cvta.to.shared.u64":
+            regs[args[0]] = int(val(args[1])) & 0xFFFFFFFFFFFFFFFF
           elif op == "fma.rn.f32":
             a, b, c = float(val(args[1])), float(val(args[2])), float(val(args[3]))
             regs[args[0]] = float(np.float32(np.float64(a) * np.float64(b) + np.float64(c)))
@@ -1355,8 +1405,12 @@ def _execute_ptx_kernel(ptx_source: str, raw_args: list, grid: int, block: int) 
             regs[args[0]] = (int(val(args[1])) & 0xFFFFFFFF) >> int(val(args[2]))
           elif op == "and.b64":
             regs[args[0]] = (int(val(args[1])) & int(val(args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "xor.b64":
+            regs[args[0]] = (int(val(args[1])) ^ int(val(args[2]))) & 0xFFFFFFFFFFFFFFFF
           elif op == "and.b32":
             regs[args[0]] = (int(val(args[1])) & int(val(args[2]))) & 0xFFFFFFFF
+          elif op == "xor.b32":
+            regs[args[0]] = (int(val(args[1])) ^ int(val(args[2]))) & 0xFFFFFFFF
           elif op == "or.b32":
             regs[args[0]] = (int(val(args[1])) | int(val(args[2]))) & 0xFFFFFFFF
           elif op == "and.pred":
@@ -1476,14 +1530,17 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
       assert ptx is not None, "expected direct PTX for SIMT SharedTilePlan"
       verify_ptx(ptx)
       _assert_ptx_param_abi(ptx, plan)
-      assert ".shared .align 16 .b8 parakeet_smem[" in ptx
-      assert "st.shared." in ptx
+      assert (
+        ".shared .align 16 .b8 parakeet_smem[" in ptx or ".extern .shared .align 16 .b8 parakeet_dyn_smem[];" in ptx
+      )
+      assert "st.shared." in ptx or "cp.async." in ptx
       assert "ld.shared." in ptx
       assert "bar.sync 0;" in ptx
       assert "fma.rn.f32" in ptx or "fma.rn.f64" in ptx
       tiled_meta = plan.extra["tiled"]
       thr = int(block_threads if block_threads is not None else tiled_meta["threads"])
-      _execute_ptx_kernel(ptx, args, grid=int(n), block=thr)
+      dyn_smem = int(shared_mem if shared_mem > 0 else tiled_meta.get("dynamic_smem_bytes", 0))
+      _execute_ptx_kernel(ptx, args, grid=int(n), block=thr, shared_mem=dyn_smem)
       executed_ptx.append(ptx)
       return
     return orig_launch(self, kernel, plan, n, args, block_threads=block_threads, shared_mem=shared_mem)
