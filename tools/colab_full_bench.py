@@ -48,12 +48,18 @@ MIN_WINDOW_S = float(os.environ.get("PARAKEET_BENCH_MIN_WINDOW_S", "0.05"))
 RELEASE_EXTRAS = os.environ.get("PARAKEET_RELEASE_EXTRAS", "").strip().lower() in ("1", "true", "yes")
 RELEASE_VERSION = os.environ.get("PARAKEET_RELEASE_VERSION", "").strip()
 RELEASE_REVISION = os.environ.get("PARAKEET_RELEASE_REVISION", "").strip()
+_HIGH_MEM_ENV = os.environ.get("PARAKEET_COLAB_HIGH_MEM", "").strip().lower()
+HIGH_MEM = (
+  _HIGH_MEM_ENV in ("1", "true", "yes")
+  if _HIGH_MEM_ENV
+  else ((MODE == "gpu" and GPU == "A100") or (MODE == "cpu" and not TPU))
+)
 
 app = App(
   "parakeet-full-bench",
   colab_config=ColabConfig(
     tpu=TPU,
-    high_mem=(MODE == "gpu" and GPU == "A100"),
+    high_mem=HIGH_MEM,
     fallback_to_standard_mem=True,
     exclude=(
       ".git",
@@ -336,7 +342,7 @@ def run_suite(
   out.mkdir(parents=True, exist_ok=True)
   is_gpu = mode == "gpu"
   eff_threads = threads if threads > 0 else (8 if is_gpu else min(32, os.cpu_count() or 24))
-  env = dict(os.environ, PYTHONPATH=str(repo))
+  env = dict(os.environ, PYTHONPATH=str(repo), MPLBACKEND="Agg")
   if is_gpu:
     cuda_home = env.get("CUDA_HOME", "/usr/local/cuda")
     env["CUDA_HOME"] = cuda_home

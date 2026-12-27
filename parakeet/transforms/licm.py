@@ -101,21 +101,30 @@ _SAFE_INT_OPS = frozenset(
 )
 
 
-def _ekey(e: Expr) -> tuple:
+def _ekey(e: Expr, memo: dict[int, tuple[Expr, tuple]] | None = None) -> tuple:
+  if memo is not None:
+    hit = memo.get(id(e))
+    if hit is not None and hit[0] is e:
+      return hit[1]
   if isinstance(e, Var):
-    return ("v", e.uid)
-  if isinstance(e, Const):
-    return ("c", e.type.kind, e.type.bits, e.value)
-  if isinstance(e, Cast):
-    return ("cast", e.type.kind, e.type.bits, _ekey(e.arg))
-  if isinstance(e, Load):
-    return ("l", e.buf.uid, _ekey(e.index))
-  if isinstance(e, Prim):
+    res: tuple = ("v", e.uid)
+  elif isinstance(e, Const):
+    res = ("c", e.type.kind, e.type.bits, e.value)
+  elif isinstance(e, Cast):
+    res = ("cast", e.type.kind, e.type.bits, _ekey(e.arg, memo))
+  elif isinstance(e, Load):
+    res = ("l", e.buf.uid, _ekey(e.index, memo))
+  elif isinstance(e, Prim):
     if e.op in ("add", "mul", "min", "max", "eq", "ne") and len(e.args) == 2:
-      k0, k1 = _ekey(e.args[0]), _ekey(e.args[1])
-      return ("p", e.op, e.type.name, k0, k1) if k0 <= k1 else ("p", e.op, e.type.name, k1, k0)
-    return ("p", e.op, e.type.name, tuple(_ekey(a) for a in e.args))
-  return ("o", id(e))
+      k0, k1 = _ekey(e.args[0], memo), _ekey(e.args[1], memo)
+      res = ("p", e.op, e.type.name, k0, k1) if k0 <= k1 else ("p", e.op, e.type.name, k1, k0)
+    else:
+      res = ("p", e.op, e.type.name, tuple(_ekey(a, memo) for a in e.args))
+  else:
+    res = ("o", id(e))
+  if memo is not None:
+    memo[id(e)] = (e, res)
+  return res
 
 
 def _expr_var_uids(e: Expr) -> set[int]:
@@ -904,62 +913,67 @@ def _cse_expensive_in_expr(
   conditional: bool,
   pre_stmts: list[Assign],
   seen_counts: dict[tuple, int],
+  ekey_memo: dict[int, tuple[Expr, tuple]],
 ) -> Expr:
   if isinstance(e, (Const, Var)):
     return e
-  k = _ekey(e)
-  hit = avail.get(k)
-  if hit is not None:
-    return hit[0]
+  if avail:
+    k = _ekey(e, ekey_memo)
+    hit = avail.get(k)
+    if hit is not None:
+      return hit[0]
   if isinstance(e, Cast):
-    na = _cse_expensive_in_expr(e.arg, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts)
+    na = _cse_expensive_in_expr(
+      e.arg, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+    )
     return e if na is e.arg else Cast(na, e.type)
   if isinstance(e, Load):
-    ni = _cse_expensive_in_expr(e.index, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts)
+    ni = _cse_expensive_in_expr(
+      e.index, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+    )
     return e if ni is e.index else Load(e.buf, ni)
   if isinstance(e, Prim):
     new_args = []
     changed = False
     for idx_a, a in enumerate(e.args):
       child_cond = conditional or (e.op in ("select", "and", "or") and idx_a > 0)
-      na = _cse_expensive_in_expr(a, avail, conditional=child_cond, pre_stmts=pre_stmts, seen_counts=seen_counts)
+      na = _cse_expensive_in_expr(
+        a, avail, conditional=child_cond, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+      )
       new_args.append(na)
       if na is not a:
         changed = True
     cur = Prim(e.op, tuple(new_args), e.type) if changed else e
-    ck = _ekey(cur)
-    hit2 = avail.get(ck)
-    if hit2 is not None:
-      return hit2[0]
-    if (
-      not conditional
-      and isinstance(cur.type, ScalarType)
-      and cur.type.is_float
-      and cur.op in _CSE_FLOAT_OPS
-      and seen_counts.get(ck, 0) >= 2
-      and _expr_is_pure_cse(cur)
-    ):
-      v = Var("cse", cur.type)
-      pre_stmts.append(Assign(v, cur))
-      has_ld = any(isinstance(x, Load) for x in ir.walk_expr(cur))
-      avail[ck] = (v, _expr_var_uids(cur), has_ld)
-      return v
+    is_cand = not conditional and isinstance(cur.type, ScalarType) and cur.type.is_float and cur.op in _CSE_FLOAT_OPS
+    if avail or is_cand:
+      ck = _ekey(cur, ekey_memo)
+      hit2 = avail.get(ck)
+      if hit2 is not None:
+        return hit2[0]
+      if is_cand and seen_counts.get(ck, 0) >= 2 and _expr_is_pure_cse(cur):
+        v = Var("cse", cur.type)
+        pre_stmts.append(Assign(v, cur))
+        has_ld = any(isinstance(x, Load) for x in ir.walk_expr(cur))
+        avail[ck] = (v, _expr_var_uids(cur), has_ld)
+        return v
     return cur
   return e
 
 
-def _count_expensive_subexprs(e: Expr, counts: dict[tuple, int], *, conditional: bool) -> None:
+def _count_expensive_subexprs(
+  e: Expr, counts: dict[tuple, int], *, conditional: bool, ekey_memo: dict[int, tuple[Expr, tuple]]
+) -> None:
   if isinstance(e, Prim):
     if not conditional and isinstance(e.type, ScalarType) and e.type.is_float and e.op in _CSE_FLOAT_OPS:
-      k = _ekey(e)
+      k = _ekey(e, ekey_memo)
       counts[k] = counts.get(k, 0) + 1
     for idx_a, a in enumerate(e.args):
       child_cond = conditional or (e.op in ("select", "and", "or") and idx_a > 0)
-      _count_expensive_subexprs(a, counts, conditional=child_cond)
+      _count_expensive_subexprs(a, counts, conditional=child_cond, ekey_memo=ekey_memo)
   elif isinstance(e, Cast):
-    _count_expensive_subexprs(e.arg, counts, conditional=conditional)
+    _count_expensive_subexprs(e.arg, counts, conditional=conditional, ekey_memo=ekey_memo)
   elif isinstance(e, Load):
-    _count_expensive_subexprs(e.index, counts, conditional=conditional)
+    _count_expensive_subexprs(e.index, counts, conditional=conditional, ekey_memo=ekey_memo)
 
 
 def _cse_straight_line_block(stmts: list) -> list:
@@ -985,10 +999,17 @@ def _cse_straight_line_block(stmts: list) -> list:
 
   for s in stmts:
     if isinstance(s, Assign):
+      ekey_memo: dict[int, tuple[Expr, tuple]] = {}
       counts: dict[tuple, int] = {}
-      _count_expensive_subexprs(s.value, counts, conditional=False)
+      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo)
+      has_dup = any(c >= 2 for c in counts.values())
       pre: list[Assign] = []
-      new_val = _cse_expensive_in_expr(s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts)
+      if avail or has_dup:
+        new_val = _cse_expensive_in_expr(
+          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo
+        )
+      else:
+        new_val = s.value
       ns = s if new_val is s.value else Assign(s.var, new_val)
       out.extend(pre)
       out.append(ns)
@@ -1002,12 +1023,19 @@ def _cse_straight_line_block(stmts: list) -> list:
         and ns.var.uid not in _expr_var_uids(ns.value)
       ):
         has_ld = any(isinstance(x, Load) for x in ir.walk_expr(ns.value))
-        avail[_ekey(ns.value)] = (ns.var, _expr_var_uids(ns.value), has_ld)
+        avail[_ekey(ns.value, ekey_memo)] = (ns.var, _expr_var_uids(ns.value), has_ld)
     elif isinstance(s, Store):
+      ekey_memo = {}
       counts = {}
-      _count_expensive_subexprs(s.value, counts, conditional=False)
+      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo)
+      has_dup = any(c >= 2 for c in counts.values())
       pre = []
-      new_val = _cse_expensive_in_expr(s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts)
+      if avail or has_dup:
+        new_val = _cse_expensive_in_expr(
+          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo
+        )
+      else:
+        new_val = s.value
       ns = s if new_val is s.value else Store(s.buf, s.index, new_val, s.atomic, s.atomic_fold)
       out.extend(pre)
       out.append(ns)

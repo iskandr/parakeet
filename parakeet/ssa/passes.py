@@ -973,6 +973,31 @@ def _coords_is_index_bijection(coords: tuple[ir.Expr, ...], indices: tuple[ir.Va
   return len(seen) == len(indices)
 
 
+_VF_INLINE_NODE_LIMIT = 6
+
+
+def _ssa_expr_exceeds_nodes(e: ir.Expr, limit: int = _VF_INLINE_NODE_LIMIT) -> bool:
+  """True iff expression tree ``e`` has strictly more than ``limit`` AST nodes (bounded walk)."""
+  n = 0
+  stack = [e]
+  while stack:
+    cur = stack.pop()
+    n += 1
+    if n > limit:
+      return True
+    if isinstance(cur, ir.Prim):
+      stack.extend(cur.args)
+    elif isinstance(cur, ir.Cast):
+      stack.append(cur.arg)
+    elif isinstance(cur, TensorGet):
+      stack.extend(cur.coords)
+    elif isinstance(cur, ir.Load):
+      stack.append(cur.index)
+    elif isinstance(cur, ir.RtCall):
+      stack.extend(cur.args)
+  return False
+
+
 def _rewrite_expr_inline_map(
   e: ir.Expr,
   res_index: dict[int, int],
@@ -980,9 +1005,14 @@ def _rewrite_expr_inline_map(
   emitted: list[ssa.Stmt],
   counter: list[int],
   shared_vals: dict[int, ssa.Val] | None = None,
+  *,
+  conditional: bool = False,
 ) -> ir.Expr:
   if isinstance(e, TensorGet):
-    new_coords = tuple(_rewrite_expr_inline_map(c, res_index, prod, emitted, counter, shared_vals) for c in e.coords)
+    new_coords = tuple(
+      _rewrite_expr_inline_map(c, res_index, prod, emitted, counter, shared_vals, conditional=conditional)
+      for c in e.coords
+    )
     if e.tensor.uid in res_index:
       if shared_vals is not None and e.tensor.uid in shared_vals:
         return shared_vals[e.tensor.uid]
@@ -993,23 +1023,43 @@ def _rewrite_expr_inline_map(
       cloned_body = clone_ssa_block(prod.body, vm, sm, suffix=f"_vf{counter[0]}")
       emitted.extend(cloned_body)
       y_expr = subst_ssa_expr(prod.yields[r_idx], vm, sm)
-      return _cast_if_needed_ssa(y_expr, prod.results[r_idx].dtype)
+      r_val = prod.results[r_idx]
+      y_cast = _cast_if_needed_ssa(y_expr, r_val.dtype)
+      if not conditional and _ssa_expr_exceeds_nodes(y_cast):
+        elem_v = ssa.Val(f"{r_val.name}_vf{counter[0]}", r_val.dtype)
+        emitted.append(ssa.Const(elem_v, y_cast))
+        return elem_v
+      return y_cast
     if all(x is y for x, y in zip(new_coords, e.coords)):
       return e
     return TensorGet(e.tensor, new_coords)
   if isinstance(e, (ir.Const, ir.Var, ir.Null, ssa.Val)):
     return e
   if isinstance(e, ir.Prim):
-    args = tuple(_rewrite_expr_inline_map(a, res_index, prod, emitted, counter, shared_vals) for a in e.args)
+    if e.op in ("select", "and", "or"):
+      args = tuple(
+        _rewrite_expr_inline_map(
+          a, res_index, prod, emitted, counter, shared_vals, conditional=(conditional or idx_a > 0)
+        )
+        for idx_a, a in enumerate(e.args)
+      )
+    else:
+      args = tuple(
+        _rewrite_expr_inline_map(a, res_index, prod, emitted, counter, shared_vals, conditional=conditional)
+        for a in e.args
+      )
     return e if all(x is y for x, y in zip(args, e.args)) else ir.Prim(e.op, args, e.type)
   if isinstance(e, ir.Cast):
-    arg = _rewrite_expr_inline_map(e.arg, res_index, prod, emitted, counter, shared_vals)
+    arg = _rewrite_expr_inline_map(e.arg, res_index, prod, emitted, counter, shared_vals, conditional=conditional)
     return e if arg is e.arg else ir.Cast(arg, e.type)
   if isinstance(e, ir.Load):
-    idx = _rewrite_expr_inline_map(e.index, res_index, prod, emitted, counter, shared_vals)
+    idx = _rewrite_expr_inline_map(e.index, res_index, prod, emitted, counter, shared_vals, conditional=conditional)
     return e if idx is e.index else ir.Load(e.buf, idx)
   if isinstance(e, ir.RtCall):
-    args = tuple(_rewrite_expr_inline_map(a, res_index, prod, emitted, counter, shared_vals) for a in e.args)
+    args = tuple(
+      _rewrite_expr_inline_map(a, res_index, prod, emitted, counter, shared_vals, conditional=conditional)
+      for a in e.args
+    )
     return e if all(x is y for x, y in zip(args, e.args)) else ir.RtCall(e.name, args, e.type, e.pure)
   return e
 
