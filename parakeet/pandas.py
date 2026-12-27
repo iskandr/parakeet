@@ -1304,8 +1304,8 @@ class Rolling:
 
   def _apply_min_periods(self, x, valid, w, mp, agg_kind: str, ddof: int):
     n = len(x)
-    out = np.empty(n, dtype=np.float64)
-    for i in range(n):
+
+    def _one(i):
       lo = i + 1 - w if i + 1 > w else 0
       cnt = 0
       if agg_kind == "sum" or agg_kind == "mean":
@@ -1317,12 +1317,11 @@ class Rolling:
             acc += xj
             cnt += 1
         if cnt < mp:
-          out[i] = np.nan
-        elif agg_kind == "sum":
-          out[i] = acc
-        else:
-          out[i] = acc / float(cnt) if cnt > 0 else np.nan
-      elif agg_kind == "min" or agg_kind == "max":
+          return np.nan
+        if agg_kind == "sum":
+          return acc
+        return acc / float(cnt) if cnt > 0 else np.nan
+      if agg_kind == "min" or agg_kind == "max":
         best = np.inf if agg_kind == "min" else -np.inf
         for j in range(lo, i + 1):
           xj = x[j]
@@ -1335,24 +1334,23 @@ class Rolling:
               if xj > best:
                 best = xj
             cnt += 1
-        out[i] = best if cnt >= mp and cnt > 0 else np.nan
-      else:
-        mean_v = 0.0
-        m2 = 0.0
-        for j in range(lo, i + 1):
-          xj = x[j]
-          ok = (valid[j] if valid is not None else True) and np.isfinite(xj)
-          if ok:
-            cnt += 1
-            delta = xj - mean_v
-            mean_v += delta / float(cnt)
-            m2 += delta * (xj - mean_v)
-        if cnt < mp or cnt <= ddof:
-          out[i] = np.nan
-        else:
-          vv = m2 / float(cnt - ddof)
-          out[i] = np.sqrt(vv) if agg_kind == "std" else vv
-    return out
+        return best if cnt >= mp and cnt > 0 else np.nan
+      mean_v = 0.0
+      m2 = 0.0
+      for j in range(lo, i + 1):
+        xj = x[j]
+        ok = (valid[j] if valid is not None else True) and np.isfinite(xj)
+        if ok:
+          cnt += 1
+          delta = xj - mean_v
+          mean_v += delta / float(cnt)
+          m2 += delta * (xj - mean_v)
+      if cnt < mp or cnt <= ddof:
+        return np.nan
+      vv = m2 / float(cnt - ddof)
+      return np.sqrt(vv) if agg_kind == "std" else vv
+
+    return _pimap(_one, n)
 
   def _apply(self, agg_kind: str, ddof: int = 1):
     w = self.window
@@ -1465,6 +1463,7 @@ class EWM:
   alpha: Any
   adjust: bool = False
   min_periods: int = 0
+  ignore_na: bool = False
 
   def mean(self):
     vals = self.series.values
@@ -1482,14 +1481,20 @@ class EWM:
       a = float(self.alpha)
       decay = 1.0 - a
       cnt = np.cumsum(valid.astype(np.int64))
-      num = 0.0
-      den = 0.0
-      for t in range(n):
-        v_t = valid[t]
-        raw_x = x[t] * 1.0 if v_t else 0.0
-        num = decay * num + raw_x
-        den = decay * den + (1.0 if v_t else 0.0)
-        out[t] = (num / den) if (cnt[t] >= req and den > 0.0) else np.nan
+      if decay == 0.0:
+        idx = np.arange(n, dtype=np.int64)
+        last_v = _pscan(np.maximum, np.where(valid, idx, np.int64(-1)))
+        out = np.where((cnt >= req) & (last_v >= 0), x[np.maximum(last_v, np.int64(0))] * 1.0, np.nan).astype(out.dtype)
+      else:
+        num = 0.0
+        den = 0.0
+        for t in range(n):
+          v_t = valid[t]
+          raw_x = x[t] * 1.0 if v_t else 0.0
+          step_d = decay if (v_t or not self.ignore_na) else 1.0
+          num = step_d * num + raw_x
+          den = step_d * den + (1.0 if v_t else 0.0)
+          out[t] = (num / den) if (cnt[t] >= req and den > 0.0) else np.nan
       if is_masked:
         out_valid = cnt >= req
         return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
@@ -1526,6 +1531,37 @@ class EWM:
       return Series(out, self.series.name, self.series.index)
     a = float(self.alpha)
     decay = 1.0 - a
+    if x.dtype.kind == "f" and np.any(np.isnan(x)):
+      valid = ~np.isnan(x)
+      cnt = np.cumsum(valid.astype(np.int64))
+      idx = np.arange(n, dtype=np.int64)
+      last_v = _pscan(np.maximum, np.where(valid, idx, np.int64(-1)))
+      s = 0.0
+      for t in range(n):
+        v_t = valid[t]
+        c_t = cnt[t]
+        raw_x = x[t] * 1.0 if v_t else 0.0
+        is_first = c_t == 1
+        if v_t and not is_first:
+          if self.ignore_na:
+            a_t = decay
+            b_t = a * raw_x
+          else:
+            prev_v = last_v[t - 1] if t > 0 else np.int64(-1)
+            gap = float(t - prev_v) if prev_v >= 0 else 1.0
+            w_prev = decay**gap
+            w_tot = w_prev + a
+            a_t = w_prev / w_tot if w_tot > 0.0 else 0.0
+            b_t = (a / w_tot) * raw_x if w_tot > 0.0 else raw_x
+        elif v_t:
+          a_t = 0.0
+          b_t = raw_x
+        else:
+          a_t = 1.0
+          b_t = 0.0
+        s = a_t * s + b_t
+        out[t] = s if c_t >= req else np.nan
+      return Series(out, self.series.name, self.series.index)
     s = 0.0
     for t in range(n):
       xt = x[t] * 1.0
@@ -2165,7 +2201,17 @@ class Series:
   def expanding(self, min_periods=1):
     return Expanding(self, min_periods)
 
-  def ewm(self, alpha=None, *, span=None, halflife=None, com=None, adjust: bool = False, min_periods: int = 0):
+  def ewm(
+    self,
+    alpha=None,
+    *,
+    span=None,
+    halflife=None,
+    com=None,
+    adjust: bool = False,
+    min_periods: int = 0,
+    ignore_na: bool = False,
+  ):
     n_spec = (alpha is not None) + (span is not None) + (halflife is not None) + (com is not None)
     if n_spec > 1:
       raise ValueError("ewm() accepts at most one of alpha, span, halflife, or com")
@@ -2179,7 +2225,7 @@ class Series:
       a = 1.0 - np.exp(-np.log(2.0) / halflife)
     else:
       a = 0.5
-    return EWM(self, a, adjust=adjust, min_periods=min_periods)
+    return EWM(self, a, adjust=adjust, min_periods=min_periods, ignore_na=ignore_na)
 
   def between(self, left, right, inclusive: str = "both"):
     if inclusive == "both":

@@ -134,9 +134,110 @@ def _const_int(e: ir.Expr) -> int | None:
   return None
 
 
+_DAG_TRAPPING_INT_OPS = frozenset({"div", "floordiv", "mod", "lshift", "rshift"})
+
+
+def _dag_node_is_speculative_safe(e: ir.Expr, memo: dict[int, bool], safe_tgets: set[int]) -> bool:
+  eid = id(e)
+  hit = memo.get(eid)
+  if hit is not None:
+    return hit
+  if isinstance(e, (ir.Const, ir.Var, ir.Null, ssa.Val)):
+    ok = True
+  elif isinstance(e, TensorGet):
+    ok = eid in safe_tgets
+  elif isinstance(e, (ir.Load, ir.RtCall)):
+    ok = False
+  elif isinstance(e, ir.Cast):
+    ok = not (e.type.kind in "iu" and e.arg.type.kind == "f") and _dag_node_is_speculative_safe(e.arg, memo, safe_tgets)
+  elif isinstance(e, ir.Prim):
+    if e.op in _DAG_TRAPPING_INT_OPS and not e.type.is_float:
+      ok = False
+    else:
+      ok = all(_dag_node_is_speculative_safe(a, memo, safe_tgets) for a in e.args)
+  else:
+    ok = False
+  memo[eid] = ok
+  return ok
+
+
+def _unshare_expr_dag(block: list[ssa.Stmt], expr: ir.Expr, *, safe_tgets: set[int] | None = None) -> ir.Expr:
+  """Materialize shared ``ir.Prim`` sub-expressions (referenced >= 2 times by identity)
+  as ``ssa.Const`` bindings in ``block`` so DAG rules like ``_digamma_expr`` stay O(|V|)
+  instead of expanding exponentially into multi-kilobyte expression trees."""
+  if not isinstance(expr, (ir.Prim, ir.Cast)):
+    return expr
+  counts: dict[int, int] = {}
+  uncond: set[int] = set()
+  has_shared = False
+
+  def _count(n: ir.Expr, is_cond: bool) -> None:
+    nonlocal has_shared
+    if not isinstance(n, (ir.Prim, ir.Cast)):
+      return
+    nid = id(n)
+    if not is_cond:
+      uncond.add(nid)
+    c = counts.get(nid, 0) + 1
+    counts[nid] = c
+    if c == 2:
+      if isinstance(n, ir.Prim):
+        has_shared = True
+      return  # already traversed children on first visit
+    if isinstance(n, ir.Cast):
+      _count(n.arg, is_cond)
+    elif n.op in ("select", "and", "or"):
+      for idx_a, a in enumerate(n.args):
+        _count(a, is_cond or idx_a > 0)
+    else:
+      for a in n.args:
+        _count(a, is_cond)
+
+  _count(expr, False)
+  if not has_shared:
+    return expr
+
+  stgets = safe_tgets if safe_tgets is not None else set()
+  safe_memo: dict[int, bool] = {}
+  bound_vals: dict[int, ssa.Val] = {}
+  rebuilt_memo: dict[int, ir.Expr] = {}
+
+  def _rebuild(n: ir.Expr) -> ir.Expr:
+    nid = id(n)
+    bv = bound_vals.get(nid)
+    if bv is not None:
+      return bv
+    rm = rebuilt_memo.get(nid)
+    if rm is not None:
+      return rm
+    if isinstance(n, ir.Cast):
+      na = _rebuild(n.arg)
+      res: ir.Expr = n if na is n.arg else ir.Cast(na, n.type)
+    elif isinstance(n, ir.Prim):
+      new_args = tuple(_rebuild(a) for a in n.args)
+      res = n if all(x is y for x, y in zip(new_args, n.args)) else ir.Prim(n.op, new_args, n.type)
+      if (
+        n is not expr
+        and counts.get(nid, 0) >= 2
+        and isinstance(res.type, ScalarType)
+        and (nid in uncond or _dag_node_is_speculative_safe(res, safe_memo, stgets))
+      ):
+        v = ssa.Val("dag", res.type.strong)
+        block.append(ssa.Const(v, res))
+        bound_vals[nid] = v
+        return v
+    else:
+      res = n
+    rebuilt_memo[nid] = res
+    return res
+
+  return _rebuild(expr)
+
+
 def _emit_const(block: list[ssa.Stmt], expr: ir.Expr, name: str = "t") -> ssa.Val:
   if isinstance(expr, ssa.Val) and expr.is_scalar:
     return expr
+  expr = _unshare_expr_dag(block, expr)
   ty = expr.type
   assert isinstance(ty, ScalarType), f"expected ScalarType, got {ty}"
   v = ssa.Val(name, ty.strong)
@@ -2635,6 +2736,7 @@ def pushforward_ssa(
           for p, dt in zip(parts, tangs):
             if p is None or dt is None:
               continue
+            p = _unshare_expr_dag(block, p)
             terms.append(_guarded_mul(dt, p, t, singular))
           if terms:
             acc = terms[0]
@@ -2656,7 +2758,55 @@ def backprop_ssa(
   on_get: Callable[[TensorGet, ir.Expr], None],
   bound: ir.Expr | None = None,
 ) -> None:
-  """Reverse-mode scalar backpropagation of SSA expression ``root`` from ``seed``."""
+  """Reverse-mode scalar backpropagation of SSA expression DAG ``root`` from ``seed``."""
+  if isinstance(root, (ir.Const, ir.Null)) or not is_float(root):
+    return
+  # Fast path for direct leaf roots (common case: ssa.Val / TensorGet / ir.Var)
+  if isinstance(root, ssa.Val):
+    on_ssa(root, _cast_scalar(seed, root.dtype))
+    return
+  if isinstance(root, TensorGet):
+    on_get(root, _cast_scalar(seed, root.tensor.dtype))
+    return
+  if isinstance(root, ir.Var):
+    on_var(root, _cast_scalar(seed, root.type))
+    return
+
+  # 1. Topological post-order walk over the float Prim/Cast expression DAG so
+  #    shared sub-expressions are differentiated once (O(|V| + |E|)) rather than
+  #    re-traversed exponentially.
+  postorder: list[ir.Expr] = []
+  visited: set[int] = set()
+  in_cond: set[int] = set()
+
+  def _dfs(n: ir.Expr, cond: bool) -> None:
+    nid = id(n)
+    if cond:
+      in_cond.add(nid)
+    if nid in visited:
+      return
+    visited.add(nid)
+    if isinstance(n, ir.Cast):
+      if is_float(n.arg):
+        _dfs(n.arg, cond)
+      postorder.append(n)
+    elif isinstance(n, ir.Prim):
+      if n.op not in _FLAT_OPS:
+        if n.op == "select":
+          if is_float(n.args[1]):
+            _dfs(n.args[1], True)
+          if is_float(n.args[2]):
+            _dfs(n.args[2], True)
+        else:
+          for a in n.args:
+            if is_float(a):
+              _dfs(a, cond)
+      postorder.append(n)
+    elif isinstance(n, (ssa.Val, TensorGet, ir.Var)):
+      postorder.append(n)
+
+  _dfs(root, False)
+
   val_memo: dict[int, ir.Expr] = {}
   if bound is not None:
     val_memo[id(root)] = bound
@@ -2673,10 +2823,33 @@ def backprop_ssa(
       return v
     return e
 
-  stack: list[tuple[ir.Expr, ir.Expr]] = [(root, seed)]
-  while stack:
-    e, adj = stack.pop()
-    if isinstance(e, (ir.Const, ir.Null)) or not is_float(e):
+  # 2. Reverse-topological adjoint sweep with let-binding on merges & multi-arg nodes
+  #    so expression trees never grow beyond constant depth.
+  node_adj: dict[int, ir.Expr] = {id(root): seed}
+
+  def _accum(target: ir.Expr, contrib: ir.Expr) -> None:
+    if isinstance(target, (ir.Const, ir.Null)) or not is_float(target):
+      return
+    tid = id(target)
+    t = (
+      target.dtype
+      if isinstance(target, ssa.Val)
+      else (target.tensor.dtype if isinstance(target, TensorGet) else target.type)
+    )
+    assert isinstance(t, ScalarType)
+    c = _cast_scalar(contrib, t)
+    prev = node_adj.get(tid)
+    if prev is None:
+      if isinstance(target, ir.Prim) and isinstance(c, ir.Prim):
+        node_adj[tid] = _emit_const(block, c, "adj")
+      else:
+        node_adj[tid] = c
+    else:
+      node_adj[tid] = _emit_const(block, _fop("add", t, prev, c), "adj")
+
+  for e in reversed(postorder):
+    adj = node_adj.get(id(e))
+    if adj is None:
       continue
     if isinstance(e, ssa.Val):
       on_ssa(e, _cast_scalar(adj, e.dtype))
@@ -2686,7 +2859,7 @@ def backprop_ssa(
       on_var(e, _cast_scalar(adj, e.type))
     elif isinstance(e, ir.Cast):
       if is_float(e.arg):
-        stack.append((e.arg, _cast_scalar(adj, e.arg.type)))
+        _accum(e.arg, _cast_scalar(adj, e.arg.type))
     elif isinstance(e, ir.Prim):
       t = e.type
       assert isinstance(t, ScalarType)
@@ -2696,27 +2869,34 @@ def backprop_ssa(
         c, a, b = e.args
         z = ir.Const(0.0, t)
         adj_v = _emit_const(block, _cast_scalar(adj, t), "adj")
-        stack.append((a, ops.select(c, adj_v, z)))
-        stack.append((b, ops.select(c, z, adj_v)))
+        _accum(a, ops.select(c, adj_v, z))
+        _accum(b, ops.select(c, z, adj_v))
         continue
       if e.op in ("min", "max"):
         a, b = e.args
         first = ops.cmp("le" if e.op == "min" else "ge", a, b)
         z = ir.Const(0.0, t)
         adj_v = _emit_const(block, _cast_scalar(adj, t), "adj")
-        stack.append((a, ops.select(first, adj_v, z)))
-        stack.append((b, ops.select(first, z, adj_v)))
+        _accum(a, ops.select(first, adj_v, z))
+        _accum(b, ops.select(first, z, adj_v))
         continue
       r = eval_once(e) if e.op in _USES_RESULT else e
-      parts = _ssa_partials(e, r)
+      p_args = tuple(
+        eval_once(a) if (isinstance(a, ir.Prim) and a.op in _USES_RESULT and id(a) not in in_cond) else a
+        for a in e.args
+      )
+      e_for_partials = e if all(x is y for x, y in zip(p_args, e.args)) else ir.Prim(e.op, p_args, e.type)
+      parts = _ssa_partials(e_for_partials, r)
       singular = e.op in _SINGULAR_PARTIAL_OPS
+      safe_tgets = {id(a) for a in e.args if isinstance(a, TensorGet)} if id(e) not in in_cond else set()
       if sum(1 for p in parts if p is not None) > 1:
         adj = _emit_const(block, _cast_scalar(adj, t), "adj")
       for arg, p in zip(e.args, parts):
         if p is None or not is_float(arg) or isinstance(arg, ir.Const):
           continue
+        p = _unshare_expr_dag(block, p, safe_tgets=safe_tgets)
         contrib = _guarded_mul(adj, p, t, singular)
-        stack.append((arg, _cast_scalar(contrib, arg.type)))
+        _accum(arg, _cast_scalar(contrib, arg.type))
 
 
 # ---------------------------------------------------------------------------
