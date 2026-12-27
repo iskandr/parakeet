@@ -5919,15 +5919,47 @@ class _VJPBuilder:
     has_res_adj = any(r.uid in self.adj and _is_float_val(r) for r in s.residuals)
     if not has_out_adj and not has_res_adj:
       return
+    remaining_res: list[ssa.Val] = []
+    remaining_yields: list[ir.Expr] = []
+    if has_res_adj:
+      # Map primal yields that are plain ssa.Vals back to their corresponding CustomAD outputs,
+      # and collect locally defined ssa.Val uids in primal_body so passthrough outer-input
+      # residuals and saved-output residuals differentiate directly without re-tracing primal_body.
+      primal_out_by_uid: dict[int, ssa.Val] = {}
+      for o, py in zip(s.outputs, s.primal_yields):
+        if isinstance(py, ssa.Val) and _is_float_val(o):
+          primal_out_by_uid[py.uid] = o
+      body_defs = {v.uid for sub in walk_ssa_stmts(s.primal_body) for v in ssa_stmt_defs(sub)}
+      for r, ry in zip(s.residuals, s.residual_yields):
+        dr = self.adj.get(r.uid)
+        if dr is None or not _is_float_val(r):
+          continue
+        if isinstance(ry, ssa.Val) and s.vjp_rule is not None and ry.uid in primal_out_by_uid:
+          target_o = primal_out_by_uid[ry.uid]
+          if target_o.is_tensor:
+            assert isinstance(dr, ssa.Val)
+            self._add_tensor_adj(target_o, dr)
+          else:
+            self._add_scalar_adj(target_o, dr)
+          has_out_adj = True
+        elif isinstance(ry, ssa.Val) and ry.uid not in body_defs:
+          if ry.is_tensor:
+            assert isinstance(dr, ssa.Val)
+            self._add_tensor_adj(ry, dr)
+          else:
+            self._add_scalar_adj(ry, dr)
+        else:
+          remaining_res.append(r)
+          remaining_yields.append(ry)
     if has_out_adj:
       if s.vjp_rule is not None:
         s.vjp_rule(self, s)
       else:
         # No custom VJP rule registered (e.g. @custom_jvp-only op): differentiate primal_body normally
         self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.outputs, s.primal_yields))
-    if has_res_adj:
-      # Higher-order AD differentiating through residuals computed by primal_body
-      self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, s.residuals, s.residual_yields))
+    if remaining_res:
+      # Higher-order AD differentiating through computed non-output residuals in primal_body
+      self._vjp_checkpoint(ssa.Checkpoint(s.primal_body, tuple(remaining_res), tuple(remaining_yields)))
 
   def _collect_loop_outer_float_reads(
     self,

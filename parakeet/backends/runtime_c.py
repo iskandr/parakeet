@@ -183,6 +183,10 @@ PARAKEET_INLINE float parakeet_f16_to_f32(uint16_t h) {
   float result;
   asm("cvt.f32.f16 %0, %1;" : "=f"(result) : "h"(h));
   return result;
+#elif !defined(__cplusplus) && defined(__FLT16_MANT_DIG__) && (defined(__F16C__) || defined(__aarch64__))
+  _Float16 f16;
+  memcpy(&f16, &h, sizeof(f16));
+  return (float)f16;
 #else
   uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
   uint32_t exp = (h >> 10) & 31u, frac = h & 1023u, bits;
@@ -205,6 +209,11 @@ PARAKEET_INLINE uint16_t parakeet_f32_to_f16(float value) {
 #elif defined(__CUDA_ARCH__)
   uint16_t result;
   asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(value));
+  return result;
+#elif !defined(__cplusplus) && defined(__FLT16_MANT_DIG__) && (defined(__F16C__) || defined(__aarch64__))
+  _Float16 f16 = (_Float16)value;
+  uint16_t result;
+  memcpy(&result, &f16, sizeof(result));
   return result;
 #else
   uint32_t bits;
