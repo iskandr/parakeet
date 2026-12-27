@@ -466,7 +466,11 @@ _CUDA_PRELUDE_HEAD = r"""
 #define INFINITY (1e300 * 1e300)
 #define NAN (INFINITY - INFINITY)
 #define PARAKEET_INLINE __device__ __forceinline__
+#ifdef PARAKEET_CUDA_SIMULATE
+#define PARAKEET_LINALG_FN static
+#else
 #define PARAKEET_LINALG_FN __device__ static
+#endif
 #define PARAKEET_LINALG_PTR
 """
 
