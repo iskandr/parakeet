@@ -124,6 +124,32 @@ def det(a):
   return _det_2d(a)
 
 
+def _slogdet_2d(a):
+  lu, _, sign = _lu_factor(a)
+  n = lu.shape[0]
+  dt = lu.dtype
+  s = dt.type(sign)
+  logabs = dt.type(0.0)
+  for i in range(n):
+    d = lu[i, i]
+    if np.isnan(d):
+      return dt.type(np.nan), dt.type(np.nan)
+    if d == dt.type(0.0):
+      return dt.type(0.0), dt.type(-np.inf)
+    if d < dt.type(0.0):
+      s = -s
+    logabs = logabs + np.log(np.abs(d))
+  return s, logabs
+
+
+@source(np.linalg.slogdet)
+def slogdet(a):
+  """Sign and natural logarithm of the absolute value of the determinant (2-d or batched 3-d)."""
+  if a.ndim == 3:
+    return _adverbs.map(_slogdet_2d, a)
+  return _slogdet_2d(a)
+
+
 def _solve_2d(a, b):
   lu, piv, _ = _lu_factor(a)
   n = lu.shape[0]
@@ -568,6 +594,24 @@ def _det_2d_vjp(a):
 def _det_2d_jvp(a, da):
   d = _det_2d(a)
   return d, d * np.sum(_inv_2d(a).T * da)
+
+
+@_adverbs.vjp_for(_slogdet_2d)
+def _slogdet_2d_vjp(a):
+  s, logabs = _slogdet_2d(a)
+
+  def pullback(g):
+    _, g_logabs = g
+    return g_logabs * _inv_2d(a).T
+
+  return (s, logabs), pullback
+
+
+@_adverbs.jvp_for(_slogdet_2d)
+def _slogdet_2d_jvp(a, da):
+  s, logabs = _slogdet_2d(a)
+  dt = logabs.dtype
+  return (s, logabs), (dt.type(0.0), np.sum(_inv_2d(a).T * da))
 
 
 @_adverbs.vjp_for(_inv_2d)

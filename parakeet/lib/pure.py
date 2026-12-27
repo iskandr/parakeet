@@ -87,19 +87,6 @@ def argsort1d(a):
   return x
 
 
-@source(np.median)
-def median(a):
-  s = np.sort(np.ravel(a))
-  n = len(s)
-  if n == 0:
-    return np.nan
-  if s[n - 1] != s[n - 1]:
-    return s[n - 1] * 1.0
-  if n % 2 == 1:
-    return s[n // 2] * 1.0
-  return s[n // 2 - 1] * 0.5 + s[n // 2] * 0.5
-
-
 @source(np.searchsorted)
 def searchsorted(a, v):
   """Index of the first element of sorted 1-d ``a`` that is >= scalar ``v``."""
@@ -210,32 +197,6 @@ def _pow_mod(base, exp, mod):
   if neg_mod and res != 0:
     return res - m
   return res
-
-
-@source(np.histogram)
-def histogram(a, bins=10, range=None):  # noqa: A002
-  """Counts of a 1-d array in equal-width bins; returns ``(counts, edges)``."""
-  x = np.ravel(a)
-  if range is None:
-    lo = float(np.min(x)) if len(x) > 0 else 0.0
-    hi = float(np.max(x)) if len(x) > 0 else 1.0
-  else:
-    lo = float(range[0])
-    hi = float(range[1])
-  if lo == hi:
-    lo -= 0.5
-    hi += 0.5
-  counts = np.zeros(bins, dtype=np.int64)
-  scale = bins / (hi - lo)
-  for i in builtins_range(len(x)):
-    xi = x[i]
-    if xi >= lo and xi <= hi:
-      k = int((xi - lo) * scale)
-      if k == bins:
-        k = bins - 1
-      counts[k] += 1
-  edges = np.linspace(lo, hi, bins + 1)
-  return counts, edges
 
 
 builtins_range = __builtins__["range"] if isinstance(__builtins__, dict) else __builtins__.range
