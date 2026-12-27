@@ -1953,7 +1953,9 @@ class _DirectFunctionBuilder:
           self._sync_aliasing_params(cur_bst.buf_var.uid, out)
           return
 
-      # Case 3: Ordered fancy-index / non-monotonic overwrite -> ssa.Scatter(ordered=True, op="assign")
+      # Case 3: Fancy-index / indirect overwrite -> ssa.Scatter(op="assign").
+      # Preserve parallelism when the frontend proved destinations are disjoint/bijective
+      # (mp.ordered is False and mp.parallel is True, e.g. scatter_permutation).
       snap = self._snapshot()
       ssa_body = []
       try:
@@ -1965,6 +1967,7 @@ class _DirectFunctionBuilder:
       self._check_aliased_mutation(bstate.buf_var.uid)
       cur_bst = self.buf_states[bstate.buf_var.uid]
       new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
+      is_injective = not mp.ordered and mp.parallel
       out.append(
         ssa.Scatter(
           shape=lifted_shape,
@@ -1973,9 +1976,10 @@ class _DirectFunctionBuilder:
           dests=l_dests,
           init_tensor=cur_bst.current_val,
           result=new_val,
-          ordered=True,
+          ordered=not is_injective,
           body=ssa_body,
-          parallel=False,
+          parallel=is_injective,
+          injective=is_injective,
           loc=mp.loc,
         )
       )

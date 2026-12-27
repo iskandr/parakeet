@@ -513,6 +513,7 @@ class Scatter(Stmt):
   body: list[Stmt] = field(default_factory=list)
   dest_size: ir.Expr | None = None
   parallel: bool = True
+  injective: bool = False
   schedule_hint: IndexTileHint | None = None
   op_schedule: ir.OpSchedule | None = None
   loc: SourceLocation | None = None
