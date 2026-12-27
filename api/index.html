@@ -11920,7 +11920,7 @@ intermediate index array when <code>init</code> is given.</p>
 <h3 id="parakeet.grouped_matmul" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">grouped_matmul</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">batch</span><span class="p">,</span> <span class="n">weights</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L225" title="View source on GitHub: parakeet/lib/ragged_lib.py#L225" target="_blank" rel="noopener">source</a> <a href="#parakeet.grouped_matmul" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L274" title="View source on GitHub: parakeet/lib/ragged_lib.py#L274" target="_blank" rel="noopener">source</a> <a href="#parakeet.grouped_matmul" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -11941,7 +11941,7 @@ Empty groups are valid and keep their positions in offsets.</p>
 <h3 id="parakeet.ragged_matmul" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">ragged_matmul</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">rag</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L236" title="View source on GitHub: parakeet/lib/ragged_lib.py#L236" target="_blank" rel="noopener">source</a> <a href="#parakeet.ragged_matmul" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L285" title="View source on GitHub: parakeet/lib/ragged_lib.py#L285" target="_blank" rel="noopener">source</a> <a href="#parakeet.ragged_matmul" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -11963,7 +11963,7 @@ optional <code>bias</code>) in a packed kernel returning <code>RaggedArray(out, 
 <h3 id="parakeet.ragged_partition" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">ragged_partition</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">sample_ids</span><span class="p">,</span> <span class="n">offsets</span><span class="p">,</span> <span class="n">goes_left</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1323" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1323" target="_blank" rel="noopener">source</a> <a href="#parakeet.ragged_partition" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1378" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1378" target="_blank" rel="noopener">source</a> <a href="#parakeet.ragged_partition" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -11986,7 +11986,7 @@ and <code>out_ids[s + left_counts[b] : e]</code> holds the right elements (stabl
 <h3 id="parakeet.partition_by_size" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">partition_by_size</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">offsets</span><span class="p">,</span> <span class="n">block_thresh</span><span class="o">=</span><span class="mi">1024</span><span class="p">,</span> <span class="n">warp_thresh</span><span class="o">=</span><span class="mi">64</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1176" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1176" target="_blank" rel="noopener">source</a> <a href="#parakeet.partition_by_size" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1231" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1231" target="_blank" rel="noopener">source</a> <a href="#parakeet.partition_by_size" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12027,7 +12027,7 @@ and <code>out_ids[s + left_counts[b] : e]</code> holds the right elements (stabl
 <h3 id="parakeet.segmented_map" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_map</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">fn</span><span class="p">,</span> <span class="n">ragged</span><span class="p">,</span> <span class="o">*</span><span class="n">more</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L253" title="View source on GitHub: parakeet/lib/ragged_lib.py#L253" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_map" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L302" title="View source on GitHub: parakeet/lib/ragged_lib.py#L302" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_map" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12045,7 +12045,7 @@ and <code>out_ids[s + left_counts[b] : e]</code> holds the right elements (stabl
 <h3 id="parakeet.segmented_parfor" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_parfor</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">body</span><span class="p">,</span> <span class="n">offsets</span><span class="p">,</span> <span class="n">block_thresh</span><span class="o">=</span><span class="mi">1024</span><span class="p">,</span> <span class="n">warp_thresh</span><span class="o">=</span><span class="mi">64</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1223" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1223" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_parfor" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1278" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1278" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_parfor" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12066,7 +12066,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.segmented_reduce" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_reduce</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">op</span><span class="p">,</span> <span class="n">ragged</span><span class="p">,</span> <span class="n">init</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L313" title="View source on GitHub: parakeet/lib/ragged_lib.py#L313" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_reduce" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L362" title="View source on GitHub: parakeet/lib/ragged_lib.py#L362" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_reduce" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12084,7 +12084,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.segmented_scan" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_scan</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">op</span><span class="p">,</span> <span class="n">ragged</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">exclusive</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">init</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L459" title="View source on GitHub: parakeet/lib/ragged_lib.py#L459" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_scan" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L508" title="View source on GitHub: parakeet/lib/ragged_lib.py#L508" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_scan" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12102,7 +12102,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.segmented_softmax" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_softmax</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">ragged</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L691" title="View source on GitHub: parakeet/lib/ragged_lib.py#L691" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_softmax" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L745" title="View source on GitHub: parakeet/lib/ragged_lib.py#L745" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_softmax" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12120,7 +12120,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.segmented_logsumexp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_logsumexp</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">ragged</span><span class="p">,</span> <span class="n">beta</span><span class="o">=</span><span class="mf">1.0</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">return_weights</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L700" title="View source on GitHub: parakeet/lib/ragged_lib.py#L700" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_logsumexp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L754" title="View source on GitHub: parakeet/lib/ragged_lib.py#L754" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_logsumexp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12138,7 +12138,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.segmented_log_softmax" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_log_softmax</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">ragged</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L714" title="View source on GitHub: parakeet/lib/ragged_lib.py#L714" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_log_softmax" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L768" title="View source on GitHub: parakeet/lib/ragged_lib.py#L768" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_log_softmax" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12156,7 +12156,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.nested_segmented_logsumexp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">nested_segmented_logsumexp</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">values</span><span class="p">,</span> <span class="n">inner_offsets</span><span class="p">,</span> <span class="n">outer_offsets</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L723" title="View source on GitHub: parakeet/lib/ragged_lib.py#L723" target="_blank" rel="noopener">source</a> <a href="#parakeet.nested_segmented_logsumexp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L777" title="View source on GitHub: parakeet/lib/ragged_lib.py#L777" target="_blank" rel="noopener">source</a> <a href="#parakeet.nested_segmented_logsumexp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12174,7 +12174,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 <h3 id="parakeet.varlen_flash_attention" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">varlen_flash_attention</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">cu_seqlens</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">cu_seqlens_kv</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">causal</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">window</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L848" title="View source on GitHub: parakeet/lib/ragged_lib.py#L848" target="_blank" rel="noopener">source</a> <a href="#parakeet.varlen_flash_attention" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L903" title="View source on GitHub: parakeet/lib/ragged_lib.py#L903" target="_blank" rel="noopener">source</a> <a href="#parakeet.varlen_flash_attention" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12390,7 +12390,7 @@ Returns <code>(similarities: float32[N, k], indices: int64[N, k])</code>.</p>
 <h3 id="parakeet.segmented_histogram2d" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">segmented_histogram2d</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">node_ids</span><span class="p">,</span> <span class="n">bins</span><span class="p">,</span> <span class="n">grads</span><span class="p">,</span> <span class="n">hess</span><span class="p">,</span> <span class="n">n_nodes</span><span class="p">,</span> <span class="n">n_bins</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1249" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1249" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_histogram2d" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/ragged_lib.py#L1304" title="View source on GitHub: parakeet/lib/ragged_lib.py#L1304" target="_blank" rel="noopener">source</a> <a href="#parakeet.segmented_histogram2d" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
