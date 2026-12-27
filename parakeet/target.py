@@ -321,6 +321,9 @@ class TargetProfile:
   has_dsmem: bool = False  # distributed shared memory across cluster CTAs (SM90+)
   supports_setmaxnreg: bool = False  # dynamic warpgroup register reallocation (SM90+)
   scheduler_kind: str = "grid"  # "grid" | "persistent_atomic" | "clc"
+  scheduler_override: str | None = (
+    None  # optional override: "direct_grid" | "static_persistent" | "dynamic_atomic_persistent" | "clc" | "clc_scaffold"
+  )
   ptx_version: str = ""  # target PTX ISA version (e.g. "7.0", "7.8", "8.4", "8.7")
   ptx_target: str = ""  # target PTX architecture (e.g. "sm_70", "sm_75", "sm_80", "sm_89", "sm_90a", "sm_100a")
 

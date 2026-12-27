@@ -1,8 +1,8 @@
-"""Operator-agnostic, architecture-parameterized 2D CTA tile-order schedules.
+"""Operator-agnostic, architecture-parameterized GPU CTA tile-order and persistence schedules.
 
-Provides exact, bijective 2D threadblock traversal schedules for tiled GPU
-kernels (CUDA C++, Metal Shading Language, and direct PTX) without assuming
-any specific operator or payload:
+Provides exact, bijective 2D threadblock traversal schedules and persistent
+work-distribution schedulers for tiled GPU kernels (CUDA C++, Metal Shading
+Language, and direct PTX) without assuming any specific operator or payload:
 
 * :func:`choose_l2_swizzle_group`: analytically picks the boustrophedon (snake)
   strip width ``G in {1, 2, 4, 8}`` from :class:`~parakeet.target.TargetProfile`
@@ -15,6 +15,14 @@ any specific operator or payload:
   Hamiltonian path generator over arbitrary rectangular cluster grids, packed
   into ``int32`` lookup tables ``(cm << 16) | cn`` with a host-side device
   buffer cache so warm launches never re-upload.
+* :class:`TileSchedulerSpec`, :func:`choose_tile_scheduler`,
+  :func:`emit_c_static_persistent_loop_begin` / :func:`emit_c_static_persistent_loop_end`,
+  :func:`emit_c_dynamic_atomic_loop_begin` / :func:`emit_c_dynamic_atomic_loop_end`,
+  and :func:`emit_c_clc_persistent_scaffold`: static persistent, dynamic atomic
+  work-stealing, and SM100 Cluster Launch Control (CLC) persistent CTA schedulers.
+* :func:`compute_ctas_per_sm_py` and :func:`select_tiled_variant_py`: occupancy-
+  and L2-aware multi-tile variant selector matching ``parakeet_select_tiled_variant``
+  in ``cuda_rt.py``.
 """
 
 from __future__ import annotations
@@ -734,15 +742,615 @@ class GilbertLutCache:
       return lookup in self._entries
 
 
+VALID_SCHEDULER_KINDS: tuple[str, ...] = (
+  "direct_grid",
+  "static_persistent",
+  "dynamic_atomic_persistent",
+)
+
+VALID_SCHEDULER_OVERRIDES: tuple[str, ...] = (
+  *VALID_SCHEDULER_KINDS,
+  "clc",
+  "clc_scaffold",
+)
+
+
+def dynamic_atomic_counter_fits_u32(num_tiles: int, launch_grid: int) -> bool:
+  """Return True iff a 32-bit unsigned ``atomicAdd(..., 1u)`` work counter cannot wrap.
+
+  Each logical tile claim (``num_tiles``) plus each CTA's final terminating claim
+  (``launch_grid``) increments the 32-bit counter; require strict headroom below ``2**32``.
+  """
+  return 0 < num_tiles < (1 << 32) and 0 <= launch_grid < ((1 << 32) - num_tiles)
+
+
+@dataclass(frozen=True)
+class TileSchedulerSpec:
+  """Architecture- and workload-parameterized GPU CTA tile scheduler specification.
+
+  ``kind`` always names the active CTA loop emitted into the kernel body
+  (``"direct_grid"``, ``"static_persistent"``, or ``"dynamic_atomic_persistent"``).
+  ``clc_scaffold`` is an orthogonal flag that requests emitting the SM100
+  Cluster Launch Control (CLC) helper scaffold in the kernel prelude without
+  misrepresenting the active execution loop as hardware CLC work stealing.
+  """
+
+  kind: str = "direct_grid"
+  ctas_per_sm: int = 1
+  swizzle_group: int = 1
+  clc_stages: int = 2
+  clc_scaffold: bool = False
+
+  def __post_init__(self) -> None:
+    if self.kind not in VALID_SCHEDULER_KINDS:
+      raise ValueError(f"unsupported tile scheduler kind {self.kind!r}; expected one of {VALID_SCHEDULER_KINDS}")
+    if self.ctas_per_sm < 1:
+      raise ValueError(f"ctas_per_sm must be >= 1, got {self.ctas_per_sm}")
+    if self.swizzle_group < 1:
+      raise ValueError(f"swizzle_group must be >= 1, got {self.swizzle_group}")
+    if self.clc_stages < 1:
+      raise ValueError(f"clc_stages must be >= 1, got {self.clc_stages}")
+    if self.clc_scaffold and self.kind == "direct_grid":
+      raise ValueError("clc_scaffold requires a persistent scheduler kind")
+
+  @property
+  def persistent_mode(self) -> int:
+    """Numeric mode matching ``ParakeetCuKDesc.persistent_mode``:
+    ``0`` = direct grid, ``1`` = static persistent, ``2`` = dynamic atomic persistent."""
+    if self.kind == "dynamic_atomic_persistent":
+      return 2
+    if self.kind == "static_persistent":
+      return 1
+    return 0
+
+
+def cuda_sm_occupancy_limits(profile: TargetProfile | None) -> tuple[int, int]:
+  """Return ``(regs_per_sm, max_threads_per_sm)`` derived from ``profile`` / compute capability.
+
+  Uses explicit profile attributes when available, otherwise architecture limits:
+  * SM 7.5 (Turing / T4): 65536 regs/SM, 1024 threads/SM
+  * SM 8.6 / 8.7 / 8.9 / 12.0 (Ampere GA10x, Ada Lovelace, GeForce Blackwell): 65536 regs/SM, 1536 threads/SM
+  * SM 8.0 / 9.0 / 10.0+ (A100, H100/H200, B200/GB200): 65536 regs/SM, 2048 threads/SM
+  """
+  if profile is None:
+    return 65536, 2048
+  cc = getattr(profile, "compute_capability", (0, 0)) or (0, 0)
+  prof_regs = int(getattr(profile, "regs_per_sm", 0) or getattr(profile, "max_registers_per_sm", 0) or 0)
+  prof_thr = int(getattr(profile, "max_threads_per_sm", 0) or 0)
+  if prof_regs > 0:
+    regs_per_sm = prof_regs
+  elif cc != (0, 0) and cc < (3, 0):
+    regs_per_sm = 32768
+  else:
+    regs_per_sm = 65536
+  if prof_thr > 0:
+    max_threads_per_sm = prof_thr
+  elif cc == (7, 5):
+    max_threads_per_sm = 1024
+  elif cc in ((8, 6), (8, 7), (8, 9), (12, 0)) or (cc != (0, 0) and cc < (3, 0)):
+    max_threads_per_sm = 1536
+  else:
+    max_threads_per_sm = 2048
+  return regs_per_sm, max_threads_per_sm
+
+
+def choose_tile_scheduler(
+  profile: TargetProfile | None,
+  *,
+  has_irregular_work: bool = False,
+  allow_persistent: bool = True,
+  allow_split_k: bool = False,
+  allow_clc: bool = False,
+  ctas_per_sm: int = 1,
+  swizzle_group: int = 1,
+  clc_stages: int = 2,
+  num_tiles: int | None = None,
+  scheduler_override: str | None = None,
+) -> TileSchedulerSpec:
+  """Select a GPU CTA tile scheduler from hardware profile and workload structure.
+
+  * Selects ``"dynamic_atomic_persistent"`` for irregular / mask-pruned workloads
+    on CUDA (e.g. causal or sparse masked ``MonoidalTilePlan``).
+  * Selects ``"static_persistent"`` for multi-wave dense contractions on CUDA
+    when ``allow_persistent=True`` and not using Split-K.
+  * Sets ``clc_scaffold=True`` (while keeping ``kind`` as the actual active
+    scheduler — ``"static_persistent"`` for regular tiles or
+    ``"dynamic_atomic_persistent"`` for irregular workloads) only when
+    explicitly requested via ``scheduler_override="clc"`` / ``"clc_scaffold"``
+    (on ``profile`` or argument) or when ``allow_clc=True`` on Blackwell
+    (``compute_capability >= (10, 0)``). Active hardware CLC work stealing is
+    not wired into the CTA loop yet because CLC cancels tiles from a full
+    problem-sized launch grid (``gridDim = num_tiles``) rather than a
+    resident-CTA grid (``launch_grid = sm_count * ctas_per_sm``); emitting the
+    SM100 helper scaffold is therefore tracked explicitly via ``clc_scaffold``.
+  * Selects ``"direct_grid"`` for Metal, CPU, unknown/small grids, or Split-K fallback.
+  """
+  eff_ctas = max(1, int(ctas_per_sm))
+  eff_swiz = max(1, int(swizzle_group))
+  eff_clc = max(1, int(clc_stages))
+
+  if profile is None or profile.kind != "cuda" or not allow_persistent or allow_split_k:
+    return TileSchedulerSpec(
+      kind="direct_grid",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  req_override = scheduler_override if scheduler_override is not None else getattr(profile, "scheduler_override", None)
+  if req_override is not None and req_override not in VALID_SCHEDULER_OVERRIDES:
+    raise ValueError(f"unsupported scheduler_override {req_override!r}; expected one of {VALID_SCHEDULER_OVERRIDES}")
+  if req_override == "direct_grid":
+    return TileSchedulerSpec(
+      kind="direct_grid",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  sm_count = int(profile.num_compute_units)
+  if sm_count <= 0:
+    return TileSchedulerSpec(
+      kind="direct_grid",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  if num_tiles is not None and int(num_tiles) <= 0:
+    return TileSchedulerSpec(
+      kind="direct_grid",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  active_persistent_kind = "dynamic_atomic_persistent" if has_irregular_work else "static_persistent"
+  if req_override in ("clc", "clc_scaffold"):
+    return TileSchedulerSpec(
+      kind=active_persistent_kind,
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+      clc_scaffold=True,
+    )
+  if req_override == "dynamic_atomic_persistent":
+    return TileSchedulerSpec(
+      kind="dynamic_atomic_persistent",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+  if req_override == "static_persistent":
+    return TileSchedulerSpec(
+      kind="static_persistent",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  if num_tiles is not None and not has_irregular_work and int(num_tiles) <= sm_count * eff_ctas:
+    return TileSchedulerSpec(
+      kind="direct_grid",
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+    )
+
+  if allow_clc and profile.compute_capability >= (10, 0):
+    return TileSchedulerSpec(
+      kind=active_persistent_kind,
+      ctas_per_sm=eff_ctas,
+      swizzle_group=eff_swiz,
+      clc_stages=eff_clc,
+      clc_scaffold=True,
+    )
+
+  return TileSchedulerSpec(
+    kind=active_persistent_kind,
+    ctas_per_sm=eff_ctas,
+    swizzle_group=eff_swiz,
+    clc_stages=eff_clc,
+  )
+
+
+def emit_c_static_persistent_loop_begin(
+  num_tiles_expr: str,
+  idx_t: str,
+  lines: list[str],
+  pad: str = "  ",
+  *,
+  blk_var: str = "parakeet_blk",
+  num_tiles_var: str = "parakeet_num_tiles",
+) -> None:
+  """Emit the opening of a grid-strided static persistent CTA tile loop."""
+  lines.append(f"{pad}const {idx_t} {num_tiles_var} = ({num_tiles_expr});")
+  lines.append(
+    f"{pad}for ({idx_t} {blk_var} = ({idx_t})blockIdx.x; {blk_var} < {num_tiles_var}; {blk_var} += ({idx_t})gridDim.x) {{"
+  )
+
+
+def emit_c_static_persistent_loop_end(
+  lines: list[str],
+  pad: str = "  ",
+  *,
+  blk_var: str = "parakeet_blk",
+  num_tiles_var: str = "parakeet_num_tiles",
+  idx_t: str = "long long",
+  barrier: str = "__syncthreads();",
+  drain_cp_async: bool = False,
+) -> None:
+  """Emit the closing of a static persistent CTA tile loop with inter-tile barrier."""
+  lines.append(f"{pad}  if ({blk_var} + ({idx_t})gridDim.x < {num_tiles_var}) {{")
+  if drain_cp_async:
+    lines.append(f"{pad}    parakeet_cp_async_wait();")
+  lines.append(f"{pad}    {barrier}")
+  lines.append(f"{pad}  }}")
+  lines.append(f"{pad}}}")
+
+
+def emit_c_dynamic_atomic_loop_begin(
+  num_tiles_expr: str,
+  counter_ptr_expr: str,
+  idx_t: str,
+  lines: list[str],
+  pad: str = "  ",
+  *,
+  blk_var: str = "parakeet_blk",
+  num_tiles_var: str = "parakeet_num_tiles",
+  tid_expr: str = "parakeet_tid",
+  active_cond_expr: str | None = None,
+  barrier: str = "__syncthreads();",
+) -> None:
+  """Emit the opening of a dynamic atomic work-stealing persistent CTA loop.
+
+  Thread 0 claims the next tile via ``atomicAdd(counter_ptr, 1u)``, broadcasts
+  the claimed tile index through ``__shared__ long long parakeet_dyn_tile``
+  using ``__syncthreads()``, and exits uniformly when ``parakeet_blk >= num_tiles``.
+  When ``active_cond_expr`` evaluates to false (or ``counter_ptr`` is null),
+  seamlessly falls back to strided static persistent iteration.
+  """
+  lines.append(f"{pad}__shared__ {idx_t} parakeet_dyn_tile;")
+  lines.append(f"{pad}const {idx_t} {num_tiles_var} = ({num_tiles_expr});")
+  # Guard the 32-bit unsigned atomicAdd counter against wraparound: every logical tile
+  # plus each CTA's final terminating claim increments the counter, so fall back to the
+  # 64-bit static strided path whenever num_tiles + gridDim.x >= 2**32.
+  lines.append(
+    f"{pad}const int parakeet_work_ctr_safe = ({num_tiles_var} > 0 && "
+    f"(unsigned long long){num_tiles_var} < 0x100000000ULL && "
+    f"(unsigned long long)gridDim.x < (0x100000000ULL - (unsigned long long){num_tiles_var}));"
+  )
+  if active_cond_expr is not None:
+    lines.append(
+      f"{pad}unsigned int* parakeet_work_ctr = (({active_cond_expr}) && parakeet_work_ctr_safe) ? "
+      f"(unsigned int*)(unsigned long long)({counter_ptr_expr}) : (unsigned int*)0;"
+    )
+  else:
+    lines.append(
+      f"{pad}unsigned int* parakeet_work_ctr = parakeet_work_ctr_safe ? "
+      f"(unsigned int*)({counter_ptr_expr}) : (unsigned int*)0;"
+    )
+  lines.append(f"{pad}{idx_t} parakeet_static_blk = ({idx_t})blockIdx.x;")
+  lines.append(f"{pad}while (true) {{")
+  lines.append(f"{pad}  if (parakeet_work_ctr != (unsigned int*)0) {{")
+  lines.append(f"{pad}    if (({tid_expr}) == 0) {{")
+  lines.append(f"{pad}      parakeet_dyn_tile = ({idx_t})atomicAdd(parakeet_work_ctr, 1u);")
+  lines.append(f"{pad}    }}")
+  lines.append(f"{pad}    {barrier}")
+  lines.append(f"{pad}  }}")
+  lines.append(
+    f"{pad}  const {idx_t} {blk_var} = (parakeet_work_ctr != (unsigned int*)0) ? parakeet_dyn_tile : parakeet_static_blk;"
+  )
+  lines.append(f"{pad}  if ({blk_var} >= {num_tiles_var}) break;")
+
+
+def emit_c_dynamic_atomic_loop_end(
+  lines: list[str],
+  pad: str = "  ",
+  *,
+  idx_t: str = "long long",
+  barrier: str = "__syncthreads();",
+  drain_cp_async: bool = False,
+) -> None:
+  """Emit the closing of a dynamic atomic persistent loop with inter-tile SMEM barrier."""
+  lines.append(f"{pad}  if (parakeet_work_ctr == (unsigned int*)0) {{")
+  lines.append(f"{pad}    parakeet_static_blk += ({idx_t})gridDim.x;")
+  lines.append(f"{pad}  }}")
+  if drain_cp_async:
+    lines.append(f"{pad}  parakeet_cp_async_wait();")
+  lines.append(f"{pad}  {barrier}")
+  lines.append(f"{pad}}}")
+
+
+def emit_c_clc_persistent_scaffold(clc_stages: int = 2) -> str:
+  """Emit SM100 (Blackwell) Cluster Launch Control (CLC) query/decode/throttle
+  helpers gated under ``__CUDA_ARCH__ >= 1000``, with a clean fallback for SM80,
+  SM90, and the C++ CUDA simulator."""
+  stages = max(1, int(clc_stages))
+  return f"""
+#ifndef PARAKEET_CLC_HELPERS_DEFINED
+#define PARAKEET_CLC_HELPERS_DEFINED
+#define PARAKEET_CLC_STAGES {stages}
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__device__ __forceinline__ void parakeet_clc_mbarrier_init(unsigned long long* mbar, unsigned int arrive_count) {{
+  unsigned int smem_mbar;
+  asm("{{\\n .reg .u64 s64;\\n cvta.to.shared.u64 s64, %1;\\n cvt.u32.u64 %0, s64;\\n}}\\n"
+      : "=r"(smem_mbar) : "l"(mbar));
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\\n" :: "r"(smem_mbar), "r"(arrive_count) : "memory");
+}}
+__device__ __forceinline__ void parakeet_clc_try_cancel(uint4* resp_smem, unsigned long long* mbar) {{
+  unsigned int smem_resp, smem_mbar;
+  asm("{{\\n .reg .u64 s64;\\n cvta.to.shared.u64 s64, %1;\\n cvt.u32.u64 %0, s64;\\n}}\\n"
+      : "=r"(smem_resp) : "l"(resp_smem));
+  asm("{{\\n .reg .u64 s64;\\n cvta.to.shared.u64 s64, %1;\\n cvt.u32.u64 %0, s64;\\n}}\\n"
+      : "=r"(smem_mbar) : "l"(mbar));
+  asm volatile(
+    "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], 16;\\n"
+    "clusterlaunchcontrol.try_cancel.async.shared::cta.mbarrier::complete_tx::bytes.b128 [%1], [%0];\\n"
+    :: "r"(smem_mbar), "r"(smem_resp) : "memory");
+}}
+__device__ __forceinline__ void parakeet_clc_wait(unsigned long long* mbar, unsigned int phase) {{
+  unsigned int smem_mbar;
+  asm("{{\\n .reg .u64 s64;\\n cvta.to.shared.u64 s64, %1;\\n cvt.u32.u64 %0, s64;\\n}}\\n"
+      : "=r"(smem_mbar) : "l"(mbar));
+  asm volatile(
+    "{{\\n .reg .pred p;\\n"
+    "L_parakeet_clc_wait_%=:\\n"
+    "  mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\\n"
+    "  @!p bra L_parakeet_clc_wait_%=;\\n"
+    "}}\\n"
+    :: "r"(smem_mbar), "r"(phase) : "memory");
+}}
+__device__ __forceinline__ int parakeet_clc_query_cancel(const uint4& resp, long long& out_ctaid_x) {{
+  unsigned int ok = 0u;
+  unsigned int cx = 0u;
+  unsigned long long lo = ((unsigned long long)resp.y << 32) | (unsigned long long)resp.x;
+  unsigned long long hi = ((unsigned long long)resp.w << 32) | (unsigned long long)resp.z;
+  asm volatile(
+    "{{\\n"
+    "  .reg .b128 r128;\\n"
+    "  .reg .pred p;\\n"
+    "  mov.b128 r128, {{%2, %3}};\\n"
+    "  clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p, r128;\\n"
+    "  selp.u32 %0, 1, 0, p;\\n"
+    "  mov.u32 %1, 0;\\n"
+    "  @p clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %1, r128;\\n"
+    "}}\\n"
+    : "=r"(ok), "=r"(cx) : "l"(lo), "l"(hi));
+  out_ctaid_x = (long long)cx;
+  return (int)ok;
+}}
+#else
+__device__ __forceinline__ void parakeet_clc_mbarrier_init(unsigned long long* mbar, unsigned int arrive_count) {{
+  *mbar = (unsigned long long)arrive_count;
+}}
+__device__ __forceinline__ void parakeet_clc_try_cancel(uint4* resp_smem, unsigned long long* mbar) {{
+  (void)mbar;
+  resp_smem->x = 0u;
+  resp_smem->y = 0u;
+  resp_smem->z = 0u;
+  resp_smem->w = 0u;
+}}
+__device__ __forceinline__ void parakeet_clc_wait(unsigned long long* mbar, unsigned int phase) {{
+  (void)mbar;
+  (void)phase;
+}}
+__device__ __forceinline__ int parakeet_clc_query_cancel(const uint4& resp, long long& out_ctaid_x) {{
+  if (resp.w == 0u) {{
+    out_ctaid_x = 0LL;
+    return 0;
+  }}
+  out_ctaid_x = (long long)resp.x;
+  return 1;
+}}
+#endif
+__device__ __forceinline__ int parakeet_clc_throttle_next_stage(int stage, int n_stages) {{
+  const int next = stage + 1;
+  return (next >= n_stages) ? 0 : next;
+}}
+__device__ __forceinline__ unsigned int parakeet_clc_throttle_next_phase(unsigned int phase, int stage, int n_stages) {{
+  return (stage + 1 >= n_stages) ? (phase ^ 1u) : phase;
+}}
+#endif
+"""
+
+
+def compute_ctas_per_sm_py(
+  threads: int,
+  total_smem: int,
+  regs_per_thread: int,
+  *,
+  smem_per_sm: int = 0,
+  regs_per_sm: int = 0,
+  max_threads_per_sm: int = 0,
+  profile: TargetProfile | None = None,
+) -> int:
+  """Compute concurrent CTAs/SM matching ``parakeet_compute_ctas_per_sm`` in ``cuda_rt.py``."""
+  prof_regs, prof_thr = cuda_sm_occupancy_limits(profile)
+  prof_smem = int(profile.shared_mem_bytes) if (profile is not None and profile.shared_mem_bytes > 0) else 163840
+  eff_smem = smem_per_sm if smem_per_sm > 0 else prof_smem
+  eff_regs = regs_per_sm if regs_per_sm > 0 else prof_regs
+  eff_thr = max_threads_per_sm if max_threads_per_sm > 0 else prof_thr
+  ctas = 16
+  if threads > 0:
+    by_thr = max(1, eff_thr // threads)
+    if by_thr < ctas:
+      ctas = by_thr
+  else:
+    ctas = 1
+  if total_smem > 0:
+    by_smem = max(1, eff_smem // total_smem)
+    if by_smem < ctas:
+      ctas = by_smem
+  if regs_per_thread > 0 and threads > 0:
+    aligned_regs = (regs_per_thread + 7) & ~7
+    regs_per_cta = aligned_regs * threads
+    by_regs = max(1, eff_regs // regs_per_cta) if regs_per_cta > 0 else 1
+    if by_regs < ctas:
+      ctas = by_regs
+  return max(1, ctas)
+
+
+def select_tiled_variant_py(
+  variants: list[dict] | tuple[dict, ...],
+  *,
+  sm_count: int,
+  batch: int,
+  m_dim: int,
+  n_dim: int,
+  k_dim: int = 0,
+  sk_buf_ok: bool = False,
+  lf_buf_ok: bool = False,
+  l2_bytes: int = 0,
+  smem_per_sm: int = 0,
+  regs_per_sm: int = 0,
+  max_threads_per_sm: int = 0,
+  elem_bytes: int = 4,
+  persistent_mode: int = 0,
+  profile: TargetProfile | None = None,
+) -> tuple[int, int, int, bool, int, bool]:
+  """Occupancy- and L2-aware tiled variant selector matching ``parakeet_select_tiled_variant``.
+
+  Returns ``(best_idx, launch_grid, split_k, lockfree, ctas_per_sm, use_work_counter)``.
+  ``use_work_counter`` is True only when ``persistent_mode == 2``, ``split_k == 1``,
+  and the logical tile count plus each CTA's terminating claim fit strictly inside
+  the 32-bit unsigned work counter (``base + launch_grid < 2**32``); otherwise
+  the caller leaves the counter pointer NULL so the kernel uses its 64-bit static
+  grid-strided path without risking 32-bit wraparound.
+  """
+  if profile is not None:
+    prof_regs, prof_thr = cuda_sm_occupancy_limits(profile)
+    if l2_bytes <= 0:
+      l2_bytes = int(profile.l2_bytes)
+    if smem_per_sm <= 0:
+      smem_per_sm = int(profile.shared_mem_bytes)
+    if regs_per_sm <= 0:
+      regs_per_sm = prof_regs
+    if max_threads_per_sm <= 0:
+      max_threads_per_sm = prof_thr
+  eff_elem = elem_bytes if elem_bytes > 0 else 4
+  exact_bytes = batch * m_dim * n_dim * 4
+  best_score = -1.0
+  best_idx = 0
+  best_grid = 0
+  best_sk = 1
+  best_lf = False
+  best_ctas = 1
+  best_use_work_ctr = False
+
+  for idx, v in enumerate(variants):
+    bm = int(v["bm"])
+    bn = int(v["bn"])
+    bk = int(v.get("bk", 16))
+    thr = int(v.get("threads", 256))
+    vsmem = int(v.get("dynamic_smem_bytes", v.get("smem", 0)))
+    vstatic = int(v.get("static_smem_bytes", 0))
+    vregs = int(v.get("regs_per_thread", 0))
+    b_m = (m_dim + bm - 1) // bm
+    b_n = (n_dim + bn - 1) // bn
+    base = batch * b_m * b_n
+    if base <= 0:
+      continue
+
+    ctas_per_sm = compute_ctas_per_sm_py(
+      thr,
+      vsmem + vstatic,
+      vregs,
+      smem_per_sm=smem_per_sm,
+      regs_per_sm=regs_per_sm,
+      max_threads_per_sm=max_threads_per_sm,
+    )
+
+    sk = 1
+    lf = False
+    if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
+      target_blocks = sm_count * 2
+      want_sk = (target_blocks + base - 1) // base
+      min_k_per_split = max(64, bk * 4)
+      want_sk = min(64, want_sk, k_dim // min_k_per_split)
+      if want_sk > 1:
+        ws_bytes = want_sk * exact_bytes
+        if lf_buf_ok and 0 < ws_bytes <= (32 << 20):
+          sk = want_sk
+          lf = True
+        elif k_dim >= 512 and base * 2 <= sm_count:
+          sk = min(16, want_sk)
+          lf = False
+
+    eff = base * sk
+    conc = (sm_count * ctas_per_sm) if sm_count > 0 else eff
+
+    sm_eff = 1.0
+    occ_factor = 1.0
+    if sm_count > 0:
+      if eff <= sm_count:
+        sm_eff = eff / sm_count
+      elif eff <= conc:
+        per_sm_max = (eff + sm_count - 1) // sm_count
+        sm_eff = eff / (per_sm_max * sm_count)
+      else:
+        waves = (eff + conc - 1) // conc
+        sm_eff = eff / (waves * conc)
+      active_per_sm = min(float(ctas_per_sm), max(1.0, eff / sm_count))
+      occ_factor = 1.0 + 0.12 * (1.0 - 1.0 / active_per_sm)
+
+    l2_fit = 1.0
+    if l2_bytes > 0 and sm_count > 0:
+      active_ctas = eff if eff < conc else conc
+      k_tile = k_dim if (0 < k_dim < bk) else (bk if bk > 0 else 16)
+      wave_ws = float(active_ctas) * float(bm * k_tile + bn * k_tile) * float(eff_elem)
+      ratio = wave_ws / float(l2_bytes)
+      if ratio <= 0.75:
+        l2_fit = 1.05
+      elif ratio <= 1.0:
+        l2_fit = 1.05 - 0.20 * (ratio - 0.75)
+      else:
+        l2_fit = max(0.75, 1.0 / (1.0 + 0.15 * (ratio - 1.0)))
+
+    pad_eff = (m_dim * n_dim) / ((b_m * bm) * (b_n * bn))
+    reuse = (bm * bn) / (bm + bn)
+    sk_pen = 1.0 if sk == 1 else (0.94 if lf else 0.86)
+    bk_bonus = 1.05 if bk >= 32 else 1.0
+    score = sm_eff * occ_factor * l2_fit * pad_eff * (0.65 + 0.35 * (reuse / 64.0)) * sk_pen * bk_bonus
+    if smem_per_sm > 0 and (vsmem + vstatic) > smem_per_sm:
+      score *= 0.01
+
+    launch_grid = conc if (persistent_mode > 0 and sk == 1 and sm_count > 0 and base > conc) else eff
+    use_work_ctr = persistent_mode == 2 and sk == 1 and dynamic_atomic_counter_fits_u32(base, launch_grid)
+    if score > best_score:
+      best_score = score
+      best_idx = idx
+      best_grid = launch_grid
+      best_sk = sk
+      best_lf = lf
+      best_ctas = ctas_per_sm
+      best_use_work_ctr = use_work_ctr
+
+  return best_idx, best_grid, best_sk, best_lf, best_ctas, best_use_work_ctr
+
+
 __all__ = [
+  "VALID_SCHEDULER_KINDS",
+  "VALID_SCHEDULER_OVERRIDES",
   "GilbertLutCache",
   "GilbertLutEntry",
+  "TileSchedulerSpec",
   "choose_l2_swizzle_group",
+  "choose_tile_scheduler",
+  "compute_ctas_per_sm_py",
+  "cuda_sm_occupancy_limits",
+  "dynamic_atomic_counter_fits_u32",
+  "emit_c_clc_persistent_scaffold",
+  "emit_c_dynamic_atomic_loop_begin",
+  "emit_c_dynamic_atomic_loop_end",
   "emit_c_gilbert_tile_coords",
   "emit_c_snake_tile_coords",
+  "emit_c_static_persistent_loop_begin",
+  "emit_c_static_persistent_loop_end",
   "emit_ptx_snake_tile_coords",
   "make_gilbert_tile_order",
   "pack_gilbert_lut",
+  "select_tiled_variant_py",
   "snake_swizzle_py",
   "unpack_gilbert_entry",
 ]

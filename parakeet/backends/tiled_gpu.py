@@ -45,7 +45,14 @@ from .gpu_pipeline import (
   emit_ring_buffer_decls,
   emit_ring_buffer_loop,
 )
-from .gpu_schedule import choose_l2_swizzle_group, emit_c_snake_tile_coords
+from .gpu_schedule import (
+  choose_l2_swizzle_group,
+  choose_tile_scheduler,
+  emit_c_clc_persistent_scaffold,
+  emit_c_snake_tile_coords,
+  emit_c_static_persistent_loop_begin,
+  emit_c_static_persistent_loop_end,
+)
 from .gpu_tma import (
   ClusterPlan,
   TmaStageOperand,
@@ -118,6 +125,23 @@ def tiled_num_blocks(tiled_meta: dict, ctx) -> int:
 
 def _zero_literal(t: ScalarType) -> str:
   return "false" if t.kind == "b" else "0"
+
+
+def _has_interior_checks(plan: ir.SharedTilePlan) -> bool:
+  """Return True if ``plan`` contains ``ir.Check`` inside tile-body blocks or a
+  ``pre_check`` that references loop index variables (making persistent early
+  returns unsafe across CTA barriers)."""
+  idx_uids = {v.uid for v in plan.index}
+  for chk in plan.pre_checks:
+    for e in (chk.cond, *chk.args):
+      if any(isinstance(x, ir.Var) and x.uid in idx_uids for x in ir.walk_expr(e)):
+        return True
+  blks = [plan.before, plan.after, plan.mixed_body]
+  for st in plan.stages:
+    blks.append(st.body)
+  for f in plan.mixed_folds:
+    blks.append(f.combine)
+  return any(isinstance(s, ir.Check) for blk in blks for s in ir.walk_stmts(blk))
 
 
 def _collect_epilogue_before(before: list[ir.Stmt], after: list[ir.Stmt]) -> list[ir.Stmt]:
@@ -2321,8 +2345,22 @@ def _generate_matrix_unit_kernel(
   if not is_cuda:
     scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
 
+  mu_elem_bytes = 2 if is_half_mma else 4
+  mu_k_hint = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
+  swizzle_group = choose_l2_swizzle_group(profile, bm, bn, mu_elem_bytes, k_hint=mu_k_hint)
+  mu_sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=False,
+    allow_persistent=is_cuda and not use_ws_tma and not _has_interior_checks(plan),
+    allow_split_k=False,
+    swizzle_group=swizzle_group,
+  )
+  use_static_persistent = is_cuda and mu_sched.kind == "static_persistent"
+  mu_static_smem = 0 if (is_cuda and dynamic_smem_bytes > 0) else (n_stages * (a_size + b_size) * mu_elem_bytes)
+  mu_regs_per_thread = min(255, r_m * r_n * 8 + 48) if is_cuda else 64
+
   if is_cuda:
-    hdr = prelude
+    hdr = prelude + (emit_c_clc_persistent_scaffold(mu_sched.clc_stages) if mu_sched.clc_scaffold else "")
   else:
     hdr = prelude.replace("#include <metal_stdlib>", "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>", 1)
 
@@ -2361,7 +2399,7 @@ def _generate_matrix_unit_kernel(
       lines.append(
         f"  const {idx_t} parakeet_blk = ((({idx_t})blockIdx.z * ({idx_t})gridDim.y + ({idx_t})blockIdx.y) * ({idx_t})gridDim.x) + ({idx_t})blockIdx.x;"
       )
-    else:
+    elif not use_static_persistent:
       lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
     if use_ws_tma and tma_plan is not None:
@@ -2400,10 +2438,7 @@ def _generate_matrix_unit_kernel(
       split_k_out_buf = -2
   split_k_enabled = split_k_out_buf >= 0 or split_k_out_buf == -2
 
-  # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
-  mu_elem_bytes = 2 if is_half_mma else 4
-  mu_k_hint = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
-  swizzle_group = choose_l2_swizzle_group(profile, bm, bn, mu_elem_bytes, k_hint=mu_k_hint)
+  # Shape dimensions & uniform grid metadata (supports arbitrary batch rank >= 0 and Split-K on CUDA)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.shape[-1])});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
@@ -2414,72 +2449,77 @@ def _generate_matrix_unit_kernel(
       f"  const {idx_t} parakeet_split_k = parakeet_csize < -1 ? -parakeet_csize : (parakeet_csize > 1 ? parakeet_csize : 1);"
     )
     lines.append("  const int parakeet_sk_ws_mode = (parakeet_csize < -1);")
-    lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
-    lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
-    blk_expr = "parakeet_tile_blk"
-  else:
-    blk_expr = "parakeet_blk"
-  if is_cuda and use_ws_tma and tma_plan is not None and tma_plan[0].is_clustered:
-    lines.append(
-      f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if split_k_enabled else '1'});"
-    )
-    lines.append(
-      f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
-    )
-    lines.append(
-      f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
-    )
-    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
-    if len(plan.shape) > 2:
+  if len(plan.shape) > 2:
+    batch_dims = plan.shape[:-2]
+    batch_vars = plan.index[:-2]
+    lines.append(f"  const {idx_t} parakeet_mn_tiles = parakeet_nb_m * parakeet_nb_n;")
+    bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
+    bprod_expr = " * ".join(bprod_terms)
+    if use_static_persistent or split_k_enabled:
+      lines.append(f"  const {idx_t} parakeet_batch_prod = {bprod_expr};")
+    if split_k_enabled:
+      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_batch_prod * parakeet_M * parakeet_N;")
+  elif split_k_enabled:
+    lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
+
+  def _emit_mu_pre_checks() -> None:
+    for chk in plan.pre_checks:
+      eid = em.error_id(chk.err)
+      cargs = [f"({idx_t})({em.expr(a)})" for a in chk.args[:4]]
+      cargs += [fail_zero] * (4 - len(cargs))
+      lines.append(f"  if (!({em.expr(chk.cond)})) {{")
+      lines.append("    if (parakeet_M > 0 && parakeet_N > 0 && parakeet_tid == 0) {")
+      lines.append(f"      parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(cargs)});")
+      lines.append("    }")
+      lines.append("    return;")
+      lines.append("  }")
+
+  def _emit_mu_tile_unravel() -> None:
+    if split_k_enabled:
+      lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
+      lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
+      blk_expr = "parakeet_tile_blk"
+    else:
+      blk_expr = "parakeet_blk"
+    if is_cuda and use_ws_tma and tma_plan is not None and tma_plan[0].is_clustered:
       lines.append(
-        f"  {idx_t} parakeet_bflat = parakeet_grid_3d ? ({idx_t})blockIdx.z : (parakeet_rem0 / parakeet_nb_m);"
+        f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if split_k_enabled else '1'});"
       )
-      batch_dims = plan.shape[:-2]
-      batch_vars = plan.index[:-2]
-      if split_k_enabled:
-        bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
-        lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
+      lines.append(
+        f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
+      )
+      lines.append(
+        f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
+      )
+      lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+      if len(plan.shape) > 2:
+        lines.append(
+          f"  {idx_t} parakeet_bflat = parakeet_grid_3d ? ({idx_t})blockIdx.z : (parakeet_rem0 / parakeet_nb_m);"
+        )
+        for b_idx in range(len(batch_dims) - 1, 0, -1):
+          d_expr = em.expr(batch_dims[b_idx])
+          bv = batch_vars[b_idx]
+          lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
+          lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
+        lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
+    elif len(plan.shape) > 2:
+      lines.append(f"  {idx_t} parakeet_bflat = {blk_expr} / parakeet_mn_tiles;")
+      lines.append(f"  const {idx_t} parakeet_tile_in_batch = {blk_expr} - parakeet_bflat * parakeet_mn_tiles;")
+      emit_c_snake_tile_coords("parakeet_tile_in_batch", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
       for b_idx in range(len(batch_dims) - 1, 0, -1):
         d_expr = em.expr(batch_dims[b_idx])
         bv = batch_vars[b_idx]
         lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
         lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
       lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
-    elif split_k_enabled:
-      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
-  elif len(plan.shape) > 2:
-    lines.append(f"  const {idx_t} parakeet_mn_tiles = parakeet_nb_m * parakeet_nb_n;")
-    lines.append(f"  {idx_t} parakeet_bflat = {blk_expr} / parakeet_mn_tiles;")
-    lines.append(f"  const {idx_t} parakeet_tile_in_batch = {blk_expr} - parakeet_bflat * parakeet_mn_tiles;")
-    emit_c_snake_tile_coords("parakeet_tile_in_batch", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
-    batch_dims = plan.shape[:-2]
-    batch_vars = plan.index[:-2]
-    if split_k_enabled:
-      bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
-      lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
-    for b_idx in range(len(batch_dims) - 1, 0, -1):
-      d_expr = em.expr(batch_dims[b_idx])
-      bv = batch_vars[b_idx]
-      lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
-      lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
-    lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
-  else:
-    emit_c_snake_tile_coords(blk_expr, "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
-    if split_k_enabled:
-      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
-  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
-  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
+    else:
+      emit_c_snake_tile_coords(blk_expr, "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
+    lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
+    lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
 
-  for chk in plan.pre_checks:
-    eid = em.error_id(chk.err)
-    cargs = [f"({idx_t})({em.expr(a)})" for a in chk.args[:4]]
-    cargs += [fail_zero] * (4 - len(cargs))
-    lines.append(f"  if (!({em.expr(chk.cond)})) {{")
-    lines.append("    if (parakeet_M > 0 && parakeet_N > 0 && parakeet_tid == 0) {")
-    lines.append(f"      parakeet_fail(parakeet_flag, parakeet_info, {eid}, {', '.join(cargs)});")
-    lines.append("    }")
-    lines.append("    return;")
-    lines.append("  }")
+  if not use_static_persistent:
+    _emit_mu_tile_unravel()
+  _emit_mu_pre_checks()
 
   # Resolve epilogue strategy before SMEM declaration so dead A/B SMEM reuse
   # and SM90+ stmatrix simulator buffers are allocated with zero extra GPU SMEM.
@@ -2583,6 +2623,12 @@ def _generate_matrix_unit_kernel(
     lines.append(f"  {sh_qual} float parakeet_sh_a[{a_size}];")
     lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
 
+  if use_static_persistent:
+    tiles_base = "parakeet_batch_prod * parakeet_mn_tiles" if len(plan.shape) > 2 else "parakeet_nb_m * parakeet_nb_n"
+    num_tiles_expr = f"({tiles_base}) * parakeet_split_k" if split_k_enabled else tiles_base
+    emit_c_static_persistent_loop_begin(num_tiles_expr, idx_t, lines)
+    _emit_mu_tile_unravel()
+
   init_lit = repr(float(init_val)) + ("f" if is_cuda else "")
   n_tiles_8 = (warp_n // mma_atom.n) if is_cuda else (r_n * 2)  # each 16x16 logical tile = two 16x8 mma.sync tiles
   if is_cuda:
@@ -2609,13 +2655,17 @@ def _generate_matrix_unit_kernel(
     lines.append("    }")
     lines.append("  }")
 
+  mu_sk_guarded = is_cuda and split_k_enabled and use_static_persistent
   if is_cuda:
     if split_k_enabled:
       lines.append(f"  const {idx_t} parakeet_ktiles = (parakeet_K + {bk - 1}) / {bk};")
       lines.append(f"  const {idx_t} parakeet_kt_per = (parakeet_ktiles + parakeet_split_k - 1) / parakeet_split_k;")
       lines.append(f"  const {idx_t} parakeet_k_start = (parakeet_sk * parakeet_kt_per) * {bk};")
       lines.append(f"  const {idx_t} parakeet_k_end = min(parakeet_K, ((parakeet_sk + 1) * parakeet_kt_per) * {bk});")
-      lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
+      if mu_sk_guarded:
+        lines.append("  if (parakeet_sk_ws_mode || parakeet_split_k <= 1 || parakeet_k_start < parakeet_K) {")
+      else:
+        lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
     else:
       lines.append(f"  const {idx_t} parakeet_k_start = 0;")
       lines.append(f"  const {idx_t} parakeet_k_end = parakeet_K;")
@@ -3185,6 +3235,10 @@ def _generate_matrix_unit_kernel(
     lines.append("    simdgroup_barrier(mem_flags::mem_threadgroup);")
     lines.append("  }")
 
+  if mu_sk_guarded:
+    lines.append("  }")
+  if use_static_persistent:
+    emit_c_static_persistent_loop_end(lines, idx_t=idx_t, barrier=barrier, drain_cp_async=True)
   lines.append("}")
 
   written = {s.buf.uid for s in ir.walk_stmts(plan.after) if isinstance(s, ir.Store)}
@@ -3197,6 +3251,12 @@ def _generate_matrix_unit_kernel(
     "tn": 4,
     "threads": threads,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "static_smem_bytes": mu_static_smem,
+    "regs_per_thread": mu_regs_per_thread,
+    "elem_bytes": mu_elem_bytes,
+    "persistent_mode": 1 if use_static_persistent else 0,
+    "scheduler": "static_persistent" if use_static_persistent else "direct_grid",
+    "clc_scaffold": bool(is_cuda and mu_sched.clc_scaffold),
     "in_stages": n_stages,
     "epi_stages": pipeline_budget.epi_stages if pipeline_budget is not None else 0,
     "acc_stages": pipeline_budget.acc_stages if pipeline_budget is not None else 1,
@@ -4595,7 +4655,29 @@ def _generate_shared_tile_kernel(
   if not is_cuda:
     scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
 
-  lines: list[str] = [prelude]
+  simt_elem_bytes = max((max(st.buf.type.elt.bits // 8, 1) for st in plan.stages), default=4)
+  simt_k_hint = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
+  swizzle_group = choose_l2_swizzle_group(profile, bm, bn, simt_elem_bytes, k_hint=simt_k_hint)
+  simt_sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=False,
+    allow_persistent=is_cuda and row_fold is None and not use_simt_ws_tma and not _has_interior_checks(plan),
+    allow_split_k=False,
+    swizzle_group=swizzle_group,
+  )
+  use_static_persistent = (
+    is_cuda and row_fold is None and not use_simt_ws_tma and simt_sched.kind == "static_persistent"
+  )
+  simt_static_smem = (0 if (is_cuda and use_dyn_smem) else (n_pipe * stage_bytes)) + (
+    bm * bn * max(row_fold.scores.type.elt.bits // 8, 1) if row_fold is not None else 0
+  )
+  simt_n_accs = sum(1 + len(f.carries) for f in plan.mixed_folds)
+  simt_regs_per_thread = min(255, simt_n_accs * tm * tn + 32)
+
+  hdr = prelude + (
+    emit_c_clc_persistent_scaffold(simt_sched.clc_stages) if (is_cuda and simt_sched.clc_scaffold) else ""
+  )
+  lines: list[str] = [hdr]
   if is_cuda:
     params = ["long long parakeet_total", "long long parakeet_csize"]
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
@@ -4629,7 +4711,7 @@ def _generate_shared_tile_kernel(
       lines.append(
         f"  const {idx_t} parakeet_blk = ((({idx_t})blockIdx.z * ({idx_t})gridDim.y + ({idx_t})blockIdx.y) * ({idx_t})gridDim.x) + ({idx_t})blockIdx.x;"
       )
-    else:
+    elif not use_static_persistent:
       lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
   else:
@@ -4691,10 +4773,7 @@ def _generate_shared_tile_kernel(
           simt_split_k_out_buf = -2
   simt_split_k = simt_split_k_out_buf != -1
 
-  # Shape dimensions & block unraveling (supports arbitrary batch rank >= 0 and Split-K on CUDA)
-  simt_elem_bytes = max((max(st.buf.type.elt.bits // 8, 1) for st in plan.stages), default=4)
-  simt_k_hint = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
-  swizzle_group = choose_l2_swizzle_group(profile, bm, bn, simt_elem_bytes, k_hint=simt_k_hint)
+  # Shape dimensions & uniform grid metadata (supports arbitrary batch rank >= 0 and Split-K on CUDA)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.shape[-2])});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.shape[-1])});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.reduce.shape[0])});")
@@ -4705,61 +4784,64 @@ def _generate_shared_tile_kernel(
       f"  const {idx_t} parakeet_split_k = parakeet_csize < -1 ? -parakeet_csize : (parakeet_csize > 1 ? parakeet_csize : 1);"
     )
     lines.append("  const int parakeet_sk_ws_mode = (parakeet_csize < -1);")
-    lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
-    lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
-    blk_expr = "parakeet_tile_blk"
-  else:
-    blk_expr = "parakeet_blk"
-  if is_cuda and use_simt_ws_tma and simt_tma_plan is not None and simt_tma_plan[0].is_clustered:
-    lines.append(
-      f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if simt_split_k else '1'});"
-    )
-    lines.append(
-      f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
-    )
-    lines.append(
-      f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
-    )
-    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
-    if len(plan.shape) > 2:
+  if len(plan.shape) > 2:
+    batch_dims = plan.shape[:-2]
+    batch_vars = plan.index[:-2]
+    lines.append(f"  const {idx_t} parakeet_mn_tiles = parakeet_nb_m * parakeet_nb_n;")
+    bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
+    bprod_expr = " * ".join(bprod_terms)
+    if use_static_persistent or simt_split_k:
+      lines.append(f"  const {idx_t} parakeet_batch_prod = {bprod_expr};")
+    if simt_split_k:
+      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_batch_prod * parakeet_M * parakeet_N;")
+  elif simt_split_k:
+    lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
+
+  def _emit_simt_tile_unravel() -> None:
+    if simt_split_k:
+      lines.append(f"  const {idx_t} parakeet_sk = parakeet_blk % parakeet_split_k;")
+      lines.append(f"  const {idx_t} parakeet_tile_blk = parakeet_blk / parakeet_split_k;")
+      blk_expr = "parakeet_tile_blk"
+    else:
+      blk_expr = "parakeet_blk"
+    if is_cuda and use_simt_ws_tma and simt_tma_plan is not None and simt_tma_plan[0].is_clustered:
       lines.append(
-        f"  {idx_t} parakeet_bflat = parakeet_grid_3d ? ({idx_t})blockIdx.z : (parakeet_rem0 / parakeet_nb_m);"
+        f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if simt_split_k else '1'});"
       )
-      batch_dims = plan.shape[:-2]
-      batch_vars = plan.index[:-2]
-      if simt_split_k:
-        bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
-        lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
+      lines.append(
+        f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
+      )
+      lines.append(
+        f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
+      )
+      lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+      if len(plan.shape) > 2:
+        lines.append(
+          f"  {idx_t} parakeet_bflat = parakeet_grid_3d ? ({idx_t})blockIdx.z : (parakeet_rem0 / parakeet_nb_m);"
+        )
+        for b_idx in range(len(batch_dims) - 1, 0, -1):
+          d_expr = em.expr(batch_dims[b_idx])
+          bv = batch_vars[b_idx]
+          lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
+          lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
+        lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
+    elif len(plan.shape) > 2:
+      lines.append(f"  {idx_t} parakeet_bflat = {blk_expr} / parakeet_mn_tiles;")
+      lines.append(f"  const {idx_t} parakeet_tile_in_batch = {blk_expr} - parakeet_bflat * parakeet_mn_tiles;")
+      emit_c_snake_tile_coords("parakeet_tile_in_batch", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
       for b_idx in range(len(batch_dims) - 1, 0, -1):
         d_expr = em.expr(batch_dims[b_idx])
         bv = batch_vars[b_idx]
         lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
         lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
       lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
-    elif simt_split_k:
-      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
-  elif len(plan.shape) > 2:
-    lines.append(f"  const {idx_t} parakeet_mn_tiles = parakeet_nb_m * parakeet_nb_n;")
-    lines.append(f"  {idx_t} parakeet_bflat = {blk_expr} / parakeet_mn_tiles;")
-    lines.append(f"  const {idx_t} parakeet_tile_in_batch = {blk_expr} - parakeet_bflat * parakeet_mn_tiles;")
-    emit_c_snake_tile_coords("parakeet_tile_in_batch", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
-    batch_dims = plan.shape[:-2]
-    batch_vars = plan.index[:-2]
-    if simt_split_k:
-      bprod_terms = [f"({idx_t})({em.expr(bd)})" for bd in batch_dims]
-      lines.append(f"  const {idx_t} parakeet_batch_mn = ({' * '.join(bprod_terms)}) * parakeet_M * parakeet_N;")
-    for b_idx in range(len(batch_dims) - 1, 0, -1):
-      d_expr = em.expr(batch_dims[b_idx])
-      bv = batch_vars[b_idx]
-      lines.append(f"  const {idx_t} {bv.name} = parakeet_bflat % ({idx_t})({d_expr});")
-      lines.append(f"  parakeet_bflat = parakeet_bflat / ({idx_t})({d_expr});")
-    lines.append(f"  const {idx_t} {batch_vars[0].name} = parakeet_bflat;")
-  else:
-    emit_c_snake_tile_coords(blk_expr, "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
-    if simt_split_k:
-      lines.append(f"  const {idx_t} parakeet_batch_mn = parakeet_M * parakeet_N;")
-  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
-  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
+    else:
+      emit_c_snake_tile_coords(blk_expr, "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
+    lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_m * {bm};")
+    lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
+
+  if not use_static_persistent:
+    _emit_simt_tile_unravel()
 
   # Uniform pre-checks from m.before (e.g. broadcast dimension checks in allpairs)
   for chk in plan.pre_checks:
@@ -4831,6 +4913,12 @@ def _generate_shared_tile_kernel(
     )
     if not use_simt_ws_tma:
       emit_ring_buffer_decls(simt_rb_plan, lines, "  ")
+
+  if use_static_persistent:
+    tiles_base = "parakeet_batch_prod * parakeet_mn_tiles" if len(plan.shape) > 2 else "parakeet_nb_m * parakeet_nb_n"
+    num_tiles_expr = f"({tiles_base}) * parakeet_split_k" if simt_split_k else tiles_base
+    emit_c_static_persistent_loop_begin(num_tiles_expr, idx_t, lines)
+    _emit_simt_tile_unravel()
 
   # Register accumulators for TM x TN micro-tile across all folds (and any carries)
   for f_idx, f in enumerate(plan.mixed_folds):
@@ -4965,12 +5053,16 @@ def _generate_shared_tile_kernel(
     lines.append(f"{pad_k}}}")
 
   # Main K-tile loop (analytic multi-stage circular buffer on CUDA, or synchronous 1-stage)
+  simt_sk_guarded = simt_split_k and use_static_persistent
   if simt_split_k:
     lines.append(f"  const {idx_t} parakeet_ktiles = (parakeet_K + {bk - 1}) / {bk};")
     lines.append(f"  const {idx_t} parakeet_kt_per = (parakeet_ktiles + parakeet_split_k - 1) / parakeet_split_k;")
     lines.append(f"  const {idx_t} parakeet_k_start = (parakeet_sk * parakeet_kt_per) * {bk};")
     lines.append(f"  const {idx_t} parakeet_k_end = min(parakeet_K, ((parakeet_sk + 1) * parakeet_kt_per) * {bk});")
-    lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
+    if simt_sk_guarded:
+      lines.append("  if (parakeet_sk_ws_mode || parakeet_split_k <= 1 || parakeet_k_start < parakeet_K) {")
+    else:
+      lines.append("  if (!parakeet_sk_ws_mode && parakeet_split_k > 1 && parakeet_k_start >= parakeet_K) return;")
     k_start_expr, k_end_expr = "parakeet_k_start", "parakeet_k_end"
   else:
     k_start_expr, k_end_expr = "0LL", "parakeet_K"
@@ -5101,6 +5193,10 @@ def _generate_shared_tile_kernel(
     _emit_decl_locals(em, row_fold.rows.body, set(), lines, "    ")
     em.block(row_fold.rows.body, lines, 2)
     lines.append("  }")
+  if simt_sk_guarded:
+    lines.append("  }")
+  if use_static_persistent:
+    emit_c_static_persistent_loop_end(lines, idx_t=idx_t, barrier=barrier, drain_cp_async=(n_pipe >= 2))
   lines.append("}")
 
   stores = row_fold.rows.body if row_fold is not None else plan.after
@@ -5114,6 +5210,12 @@ def _generate_shared_tile_kernel(
     "tn": tn,
     "threads": BLOCK_THREADS,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "static_smem_bytes": simt_static_smem,
+    "regs_per_thread": simt_regs_per_thread,
+    "elem_bytes": simt_elem_bytes,
+    "persistent_mode": 1 if use_static_persistent else 0,
+    "scheduler": "static_persistent" if use_static_persistent else "direct_grid",
+    "clc_scaffold": bool(is_cuda and simt_sched.clc_scaffold),
     "in_stages": n_pipe,
     "epi_stages": simt_budget.epi_stages,
     "acc_stages": simt_budget.acc_stages,
@@ -5191,28 +5293,28 @@ def _cuda_wmma_variant_meta(
   mma_dtype: str,
   max_shared_mem_bytes: int,
   profile: TargetProfile | None = None,
-) -> tuple[int, int, int, int, int, PipelineBudget]:
-  """Compute ``(bm, bn, bk, threads, dynamic_smem_bytes, budget)`` for a CUDA
-  WMMA variant without emitting its full CUDA C++ source string."""
+) -> tuple[int, int, int, int, int, int, int, PipelineBudget]:
+  """Compute ``(bm, bn, bk, threads, dynamic_smem_bytes, static_smem_bytes, regs_per_thread, budget)``
+  for a CUDA WMMA variant without emitting its full CUDA C++ source string."""
   (
     bm,
     bn,
     bk,
     _wm,
     _wn,
-    _rm,
-    _rn,
+    r_m,
+    r_n,
     threads,
     _acm,
     _bcm,
-    _as,
+    a_slow,
     _af,
-    _bs,
+    b_slow,
     _bf,
     _asw,
-    _ast,
+    a_stride,
     _bsw,
-    _bst,
+    b_stride,
     budget,
     dynamic_smem_bytes,
   ) = _plan_cuda_wmma_pipeline(
@@ -5224,7 +5326,12 @@ def _cuda_wmma_variant_meta(
     max_shared_mem_bytes=max_shared_mem_bytes,
     profile=profile,
   )
-  return bm, bn, bk, threads, dynamic_smem_bytes, budget
+  elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
+  static_smem_bytes = (
+    0 if dynamic_smem_bytes > 0 else budget.in_stages * (a_slow * a_stride + b_slow * b_stride) * elem_bytes
+  )
+  regs_per_thread = min(255, r_m * r_n * 8 + 48)
+  return bm, bn, bk, threads, dynamic_smem_bytes, static_smem_bytes, regs_per_thread, budget
 
 
 def _can_defer_cuda_wmma_source(plan: ir.SharedTilePlan, row_idx: int, col_idx: int) -> bool:
@@ -5283,8 +5390,8 @@ def _build_lazy_cuda_wmma_plan(
     bk,
     _wm,
     wn,
-    _rm,
-    _rn,
+    r_m,
+    r_n,
     threads,
     a_col_major,
     b_col_major,
@@ -5309,6 +5416,8 @@ def _build_lazy_cuda_wmma_plan(
   )
   elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
   dead_smem_bytes = pipeline_budget.in_stages * (a_slow * a_stride + b_slow * b_stride) * elem_bytes
+  static_smem_bytes = 0 if dynamic_smem_bytes > 0 else dead_smem_bytes
+  regs_per_thread = min(255, r_m * r_n * 8 + 48)
   warp_n = bn // wn
   mma_atom = select_mma_atom("wmma", mma_dtype)
   st_row = plan.stages[row_idx]
@@ -5356,6 +5465,14 @@ def _build_lazy_cuda_wmma_plan(
   lazy_elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
   lazy_k_hint = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
   lazy_swizzle_group = choose_l2_swizzle_group(profile, bm, bn, lazy_elem_bytes, k_hint=lazy_k_hint)
+  lazy_sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=False,
+    allow_persistent=not _has_interior_checks(plan),
+    allow_split_k=False,
+    swizzle_group=lazy_swizzle_group,
+  )
+  lazy_persistent = lazy_sched.kind == "static_persistent"
   tiled_info: dict = {
     "bm": bm,
     "bn": bn,
@@ -5364,6 +5481,12 @@ def _build_lazy_cuda_wmma_plan(
     "tn": 4,
     "threads": threads,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "static_smem_bytes": static_smem_bytes,
+    "regs_per_thread": regs_per_thread,
+    "elem_bytes": lazy_elem_bytes,
+    "persistent_mode": 1 if lazy_persistent else 0,
+    "scheduler": "static_persistent" if lazy_persistent else "direct_grid",
+    "clc_scaffold": bool(lazy_sched.clc_scaffold),
     "in_stages": pipeline_budget.in_stages,
     "epi_stages": pipeline_budget.epi_stages,
     "acc_stages": pipeline_budget.acc_stages,
@@ -5656,6 +5779,8 @@ def generate_tiled_gpu_kernel(
               "bk": int(kp.extra["tiled"]["bk"]),
               "threads": int(kp.extra["tiled"]["threads"]),
               "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+              "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
+              "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
               "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
               "source": None,
               "source_fn": kp._source_fn,
@@ -5687,6 +5812,8 @@ def generate_tiled_gpu_kernel(
               "bk": int(kp.extra["tiled"]["bk"]),
               "threads": int(kp.extra["tiled"]["threads"]),
               "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+              "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
+              "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
               "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
               "source": kp.source,
               "compiled": None,
@@ -5697,7 +5824,7 @@ def generate_tiled_gpu_kernel(
             for vcfg in _select_cuda_wmma_variants(
               plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem
             )[1:]:
-              vbm, vbn, vbk, vthr, vsmem, vbudget = _cuda_wmma_variant_meta(
+              vbm, vbn, vbk, vthr, vsmem, vstatic, vregs, vbudget = _cuda_wmma_variant_meta(
                 plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem, profile=profile
               )
 
@@ -5730,6 +5857,8 @@ def generate_tiled_gpu_kernel(
                   "bk": int(vbk),
                   "threads": int(vthr),
                   "dynamic_smem_bytes": int(vsmem),
+                  "static_smem_bytes": int(vstatic),
+                  "regs_per_thread": int(vregs),
                   "in_stages": int(vbudget.in_stages),
                   "source": None,
                   "source_fn": _make_variant_source,

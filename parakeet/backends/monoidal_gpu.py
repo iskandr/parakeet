@@ -38,7 +38,14 @@ from .gpu_modern_mma import (
   select_modern_mma_kind,
 )
 from .gpu_pipeline import RingBufferPlan, emit_ring_buffer_decls, emit_ring_buffer_loop
-from .gpu_schedule import choose_l2_swizzle_group, emit_c_snake_tile_coords
+from .gpu_schedule import (
+  choose_l2_swizzle_group,
+  choose_tile_scheduler,
+  emit_c_clc_persistent_scaffold,
+  emit_c_dynamic_atomic_loop_begin,
+  emit_c_dynamic_atomic_loop_end,
+  emit_c_snake_tile_coords,
+)
 from .gpu_tma import (
   ClusterPlan,
   TmaStageOperand,
@@ -241,12 +248,16 @@ def _emit_header(
   scalars: list[Var],
   bufs: list[Var],
   need_atomic_f32: bool = False,
+  *,
+  emit_blk: bool = True,
+  extra_prelude: str = "",
+  has_work_counter: bool = False,
 ) -> tuple[list[str], str, str, str, str]:
   is_cuda = target == "cuda"
   idx_t = "long long" if is_cuda else "long"
   sh_qual = "__shared__" if is_cuda else "threadgroup"
   barrier = "__syncthreads();" if is_cuda else "threadgroup_barrier(mem_flags::mem_threadgroup);"
-  lines: list[str] = [prelude]
+  lines: list[str] = [prelude + extra_prelude]
   if not is_cuda and need_atomic_f32:
     lines.append(
       """static inline void parakeet_atomic_add_f32(device float* addr, float val) {
@@ -263,8 +274,11 @@ def _emit_header(
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
     params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+    if has_work_counter:
+      params.append("unsigned int* parakeet_work_ctr_arg")
     lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    if emit_blk:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
   else:
     lines += ["struct parakeet_args {", "  long total;", "  long csize;"]
@@ -283,11 +297,33 @@ def _emit_header(
     lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
     for v in scalars:
       lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
+    if emit_blk:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})parakeet_ltid.x;")
   lines.append(f"  const {idx_t} parakeet_r = parakeet_tid >> 2;")  # row in [0, 32)
   lines.append(f"  const {idx_t} parakeet_t = parakeet_tid & 3;")  # 4 lanes per row
   return lines, idx_t, sh_qual, barrier, "0LL" if is_cuda else "0L"
+
+
+def _has_irregular_monoidal_work(plan: MonoidalTilePlan) -> bool:
+  """Return True when Law 5 mask pruning or sparse boolean masks create uneven per-tile work."""
+  return (
+    plan.mask_cond is not None
+    or plan.tile_false_guard is not None
+    or (plan.mask_buf is not None and plan.mask_index is not None)
+  )
+
+
+def _has_monoidal_checks(plan: MonoidalTilePlan) -> bool:
+  return any(isinstance(s, ir.Check) for st in plan.stages.values() for s in ir.walk_stmts(st.body))
+
+
+def _monoidal_num_tiles_expr(em: CFamilyEmitter, plan: MonoidalTilePlan, row_dim_var: str, bm: int, idx_t: str) -> str:
+  nb_r = f"(({row_dim_var} + {bm - 1}) / {bm})"
+  if not plan.batch_shape:
+    return nb_r
+  terms = [f"({idx_t})({em.expr(d)})" for d in plan.batch_shape]
+  return f"({' * '.join(terms)}) * {nb_r}"
 
 
 def _emit_batch_unravel(
@@ -1236,6 +1272,7 @@ def _generate_flash_monoid(
   max_buffers: int | None,
   profile: TargetProfile | None = None,
   warp_specialized: bool = False,
+  allow_persistent: bool = True,
 ) -> KernelPlan:
   """Generate 1-pass SRAM-tiled FlashAttention / pairwise kernel smoothing GPU kernel.
 
@@ -1254,17 +1291,32 @@ def _generate_flash_monoid(
   fmax = _max_fn(elt, is_cuda)
   fmin = _min_fn(elt, is_cuda)
 
+  has_irregular = _has_irregular_monoidal_work(plan)
+  sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=has_irregular,
+    allow_persistent=is_cuda and allow_persistent and has_irregular and not _has_monoidal_checks(plan),
+    allow_split_k=False,
+  )
+  use_dyn_persistent = is_cuda and has_irregular and sched.kind == "dynamic_atomic_persistent"
+  extra_pre = emit_c_clc_persistent_scaffold(sched.clc_stages) if (is_cuda and sched.clc_scaffold) else ""
+
   scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
-  lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs)
+  lines, idx_t, sh_qual, barrier, _ = _emit_header(
+    em,
+    target,
+    prelude,
+    scalars,
+    bufs,
+    emit_blk=not use_dyn_persistent,
+    extra_prelude=extra_pre,
+    has_work_counter=use_dyn_persistent,
+  )
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   assert plan.d_dim is not None
   lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
-  _emit_batch_unravel(em, plan, "parakeet_M", MONOID_BM, idx_t, lines)
-  lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {MONOID_BM};")
-  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
-  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
   if plan.score_scale is not None:
     lines.append(f"  const {ct} parakeet_scale = ({ct})({em.expr(plan.score_scale)});")
   has_ipa = (
@@ -1298,6 +1350,24 @@ def _generate_flash_monoid(
     lines.append(f"  {sh_qual} int parakeet_any_mask;")
     lines.append(f"  {sh_qual} int parakeet_row_valid[{MONOID_BM}];")
     lines.append(f"  {sh_qual} int parakeet_all_valid;")
+
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_begin(
+      _monoidal_num_tiles_expr(em, plan, "parakeet_M", MONOID_BM, idx_t),
+      "parakeet_work_ctr_arg",
+      idx_t,
+      lines,
+      barrier=barrier,
+    )
+
+  _emit_batch_unravel(em, plan, "parakeet_M", MONOID_BM, idx_t, lines)
+  if use_dyn_persistent:
+    lines.append(f"  const {idx_t} parakeet_i0 = (parakeet_nb_r - 1 - parakeet_blk_r) * {MONOID_BM};")
+  else:
+    lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {MONOID_BM};")
+  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
+  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
+  if has_mask_buf:
     lines.append("  if (parakeet_tid < 32) parakeet_row_valid[parakeet_tid] = 0;")
     lines.append("  if (parakeet_tid == 0) parakeet_all_valid = 0;")
 
@@ -1507,8 +1577,24 @@ def _generate_flash_monoid(
       )
     lines.append("    }")
   lines.append("  }")
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_end(lines, idx_t=idx_t, barrier=barrier)
   lines.append("}")
-  extra_tiled: dict | None = None
+  static_smem = (
+    (MONOID_BM * q_fast_pad if has_factored_qk else 0)
+    + MONOID_BN * (q_fast_pad if has_factored_qk else k_pad)
+    + MONOID_BM * s_pad
+    + (0 if direct_weight else MONOID_BM * 7)
+  ) * elt.itemsize + (MONOID_BM * MONOID_BN if has_mask_buf else 0)
+  extra_tiled: dict = {
+    "static_smem_bytes": static_smem,
+    "regs_per_thread": 96,
+    "elem_bytes": elt.itemsize,
+    "persistent_mode": 2 if use_dyn_persistent else 0,
+    "has_work_counter": use_dyn_persistent,
+    "scheduler": "dynamic_atomic_persistent" if use_dyn_persistent else "direct_grid",
+    "clc_scaffold": bool(is_cuda and sched.clc_scaffold),
+  }
   tma_plan = None
   if (
     target == "cuda"
@@ -1559,9 +1645,23 @@ def _generate_flash_monoid(
         v_unit,
       )
       if ws_kp is not None:
-        fb_kp = _make_monoidal_kernel_plan(
-          loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim, extra_tiled=None
-        )
+        if use_dyn_persistent:
+          fb_kp = _generate_flash_monoid(
+            loop,
+            plan,
+            free,
+            target,
+            type(em)(),
+            prelude,
+            max_buffers,
+            profile=profile,
+            warp_specialized=False,
+            allow_persistent=False,
+          )
+        else:
+          fb_kp = _make_monoidal_kernel_plan(
+            loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim, extra_tiled=None
+          )
         fb_tiled = fb_kp.extra["tiled"]
         ws_kp.extra["tiled"]["non_cluster_fallback"] = {
           "source": fb_kp.source,
@@ -1575,16 +1675,13 @@ def _generate_flash_monoid(
         }
         return ws_kp
     if tma_plan is not None:
-      extra_tiled = {
-        "cluster_shape": tma_plan[0].cluster_shape,
-        "warp_roles": tma_plan[1],
-        "tma_eligible": tma_plan[2],
-        "uses_tma": False,
-      }
-  kp = _make_monoidal_kernel_plan(
+      extra_tiled["cluster_shape"] = tma_plan[0].cluster_shape
+      extra_tiled["warp_roles"] = tma_plan[1]
+      extra_tiled["tma_eligible"] = tma_plan[2]
+      extra_tiled["uses_tma"] = False
+  return _make_monoidal_kernel_plan(
     loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim, extra_tiled=extra_tiled
   )
-  return kp
 
 
 def _emit_flash_bwd_out_layout(
@@ -1638,6 +1735,7 @@ def _generate_flash_monoid_bwd(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate D_i-recomputed FlashAttention backward GPU kernel (outer KV tiles)."""
   is_cuda = target == "cuda"
@@ -1646,18 +1744,34 @@ def _generate_flash_monoid_bwd(
   zero_lit = _lit(0.0, elt, is_cuda)
   expf = _exp_fn(elt, is_cuda)
 
+  has_irregular = _has_irregular_monoidal_work(plan)
+  sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=has_irregular,
+    allow_persistent=is_cuda and has_irregular and not _has_monoidal_checks(plan),
+    allow_split_k=False,
+  )
+  use_dyn_persistent = is_cuda and has_irregular and sched.kind == "dynamic_atomic_persistent"
+  extra_pre = emit_c_clc_persistent_scaffold(sched.clc_stages) if (is_cuda and sched.clc_scaffold) else ""
+
   scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
-  lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
+  lines, idx_t, sh_qual, barrier, _ = _emit_header(
+    em,
+    target,
+    prelude,
+    scalars,
+    bufs,
+    need_atomic_f32=True,
+    emit_blk=not use_dyn_persistent,
+    extra_prelude=extra_pre,
+    has_work_counter=use_dyn_persistent,
+  )
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   assert plan.d_dim is not None
   lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
-  _emit_batch_unravel(em, plan, "parakeet_N", MONOID_BN, idx_t, lines)
-  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_r * {MONOID_BN};")
-  lines.append(f"  const {idx_t} parakeet_gj = parakeet_j0 + parakeet_r;")
-  lines.append(f"  const {idx_t} parakeet_jrow_flat = parakeet_batch_id * parakeet_N + parakeet_gj;")
   if plan.score_scale is not None:
     lines.append(f"  const {ct} parakeet_scale = ({ct})({em.expr(plan.score_scale)});")
   has_ipa = (
@@ -1673,9 +1787,6 @@ def _generate_flash_monoid_bwd(
   dq_buf = plan.out_bufs.get("dq")
   dk_buf = plan.out_bufs.get("dk")
   dv_buf = plan.out_bufs.get("dv")
-  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
-  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
-  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
   lse_buf = plan.aux_exprs.get("lse_buf")
   lse_off = plan.aux_exprs.get("lse_offset")
   m_buf = plan.aux_exprs.get("m_buf")
@@ -1720,6 +1831,23 @@ def _generate_flash_monoid_bwd(
   if has_mask_buf:
     lines.append(f"  {sh_qual} unsigned char parakeet_sh_mask[{MONOID_BN * MONOID_BM}];")
     lines.append(f"  {sh_qual} int parakeet_any_mask;")
+
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_begin(
+      _monoidal_num_tiles_expr(em, plan, "parakeet_N", MONOID_BN, idx_t),
+      "parakeet_work_ctr_arg",
+      idx_t,
+      lines,
+      barrier=barrier,
+    )
+
+  _emit_batch_unravel(em, plan, "parakeet_N", MONOID_BN, idx_t, lines)
+  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_r * {MONOID_BN};")
+  lines.append(f"  const {idx_t} parakeet_gj = parakeet_j0 + parakeet_r;")
+  lines.append(f"  const {idx_t} parakeet_jrow_flat = parakeet_batch_id * parakeet_N + parakeet_gj;")
+  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
+  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
+  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
 
   # Hoist K_tile[32 x K] into parakeet_sh_b and V_tile[32 x D] into parakeet_sh_v ONCE when K,D <= 64!
   lines.append("  const bool parakeet_kv_hoisted = (parakeet_K <= 64 && parakeet_D <= 64);")
@@ -2421,8 +2549,16 @@ def _generate_flash_monoid_bwd(
     lines.append("      }")
     lines.append("    }")
   lines.append("  }")
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_end(lines, idx_t=idx_t, barrier=barrier)
   lines.append("}")
 
+  bwd_static_smem = (
+    (MONOID_BM * kv_fast_pad * (2 if use_separate_sh_q else 1))
+    + MONOID_BN * kv_fast_pad * 2
+    + MONOID_BN * s_pad
+    + MONOID_BM * (2 if use_lse else 3)
+  ) * elt.itemsize + (MONOID_BN * MONOID_BM if has_mask_buf else 0)
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [*plan.batch_shape, plan.n_dim, ir.Const(1, ops.I)]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -2441,6 +2577,13 @@ def _generate_flash_monoid_bwd(
         "tm": 1,
         "tn": 1,
         "threads": MONOID_THREADS,
+        "static_smem_bytes": bwd_static_smem,
+        "regs_per_thread": 112,
+        "elem_bytes": elt.itemsize,
+        "persistent_mode": 2 if use_dyn_persistent else 0,
+        "has_work_counter": use_dyn_persistent,
+        "scheduler": "dynamic_atomic_persistent" if use_dyn_persistent else "direct_grid",
+        "clc_scaffold": bool(is_cuda and sched.clc_scaffold),
         "shape": shape_meta,
       }
     },
@@ -2636,7 +2779,26 @@ def _generate_monoid_lse(
       lines.append(f"    {em.data(plan.out_bufs['row_sum'])}[parakeet_row_flat] = parakeet_sh_rsum[parakeet_r];")
   lines.append("  }")
   lines.append("}")
-  return _make_monoidal_kernel_plan(loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim)
+  lse_static_smem = (
+    ((MONOID_BM + MONOID_BN) * k_pad if has_factored_hw else 0)
+    + MONOID_BM * s_pad
+    + MONOID_BM * (6 + (1 if has_row_sum else 0) + (1 if has_target else 0))
+  ) * elt.itemsize + (MONOID_BM * 8 if has_target else 0)
+  return _make_monoidal_kernel_plan(
+    loop,
+    lines,
+    scalars,
+    bufs,
+    em,
+    plan.out_bufs,
+    plan.batch_shape,
+    plan.m_dim,
+    extra_tiled={
+      "static_smem_bytes": lse_static_smem,
+      "regs_per_thread": 80,
+      "elem_bytes": elt.itemsize,
+    },
+  )
 
 
 def _generate_cce_bwd(
@@ -2937,6 +3099,9 @@ def _generate_cce_bwd(
     lines.append("  }")
   lines.append("}")
 
+  cce_bwd_static_smem = (
+    (MONOID_BM + MONOID_BN) * k_pad + MONOID_BN * s_pad + MONOID_BM * (2 if use_lse else 3)
+  ) * elt.itemsize + MONOID_BM * 8
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [plan.m_dim, plan.n_dim]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -2955,6 +3120,9 @@ def _generate_cce_bwd(
         "tm": 1,
         "tn": 1,
         "threads": MONOID_THREADS,
+        "static_smem_bytes": cce_bwd_static_smem,
+        "regs_per_thread": 112,
+        "elem_bytes": elt.itemsize,
         "swizzle_group": swizzle_group,
         "shape": shape_meta,
       }
@@ -3149,6 +3317,10 @@ def _emit_mm_header(
   scalars: list[Var],
   bufs: list[Var],
   extra_cuda_params: tuple[str, ...] = (),
+  *,
+  emit_blk: bool = True,
+  extra_prelude: str = "",
+  has_work_counter: bool = False,
 ) -> tuple[list[str], str, str, str, str]:
   """Emit kernel header for hardware matrix-unit monoidal kernels."""
   is_cuda = target == "cuda"
@@ -3157,7 +3329,7 @@ def _emit_mm_header(
   barrier = "__syncthreads();" if is_cuda else "threadgroup_barrier(mem_flags::mem_threadgroup);"
   warp_barrier = "__syncwarp();" if is_cuda else "simdgroup_barrier(mem_flags::mem_threadgroup);"
   if is_cuda:
-    hdr = prelude
+    hdr = prelude + extra_prelude
   else:
     hdr = prelude.replace("#include <metal_stdlib>", "#include <metal_stdlib>\n#include <metal_simdgroup_matrix>", 1)
   lines: list[str] = [hdr]
@@ -3166,9 +3338,12 @@ def _emit_mm_header(
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
     params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+    if has_work_counter:
+      params.append("unsigned int* parakeet_work_ctr_arg")
     params += list(extra_cuda_params)
     lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    if emit_blk:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
     lines.append(f"  const {idx_t} parakeet_sgid = parakeet_tid >> 5;")
     lines.append(f"  const {idx_t} parakeet_lane = parakeet_tid & 31;")
@@ -3194,7 +3369,8 @@ def _emit_mm_header(
     lines.append("kernel void parakeet_kernel(" + ",\n    ".join(params) + ") {")
     for v in scalars:
       lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
+    if emit_blk:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})parakeet_ltid.x;")
     lines.append(f"  const {idx_t} parakeet_sgid = ({idx_t})parakeet_sgid_u;")
     lines.append(f"  const {idx_t} parakeet_lane = ({idx_t})parakeet_lane_u;")
@@ -3216,6 +3392,7 @@ def _generate_flash_monoid_matrix_unit(
   profile: TargetProfile | None = None,
   warp_specialized: bool = False,
   allow_modern_mma: bool | None = None,
+  allow_persistent: bool = True,
 ) -> KernelPlan:
   """Generate low-register, hoisted-Q hardware matrix-unit FlashAttention kernel
   (Metal ``32x32`` ``simdgroup_matrix`` / CUDA ``64x64`` dynamic-SMEM ``mma.sync`` TF32)."""
@@ -3284,6 +3461,8 @@ def _generate_flash_monoid_matrix_unit(
           max_shared_mem_bytes=max_shared_mem_bytes,
           profile=profile,
           warp_specialized=False,
+          allow_modern_mma=allow_modern_mma,
+          allow_persistent=False,
         )
         fb_tiled = fb_kp.extra["tiled"]
         ws_kp.extra["tiled"]["non_cluster_fallback"] = {
@@ -3327,6 +3506,16 @@ def _generate_flash_monoid_matrix_unit(
   logf = "logf" if is_cuda else "log"
   fmax = "fmaxf" if is_cuda else "fmax"
 
+  has_irregular = _has_irregular_monoidal_work(plan)
+  sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=has_irregular,
+    allow_persistent=is_cuda and allow_persistent and has_irregular and not _has_monoidal_checks(plan),
+    allow_split_k=False,
+  )
+  use_dyn_persistent = is_cuda and has_irregular and sched.kind == "dynamic_atomic_persistent"
+  extra_pre = emit_c_clc_persistent_scaffold(sched.clc_stages) if (is_cuda and sched.clc_scaffold) else ""
+
   scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
   eff_prelude = prelude
@@ -3335,22 +3524,21 @@ def _generate_flash_monoid_matrix_unit(
   elif modern_kind == "tcgen05":
     eff_prelude = prelude + "\n" + emit_tcgen05_monoidal_qk_pv_helpers("float32", qk_n=64, pv_n=64) + "\n"
 
-  lines, idx_t, sh_qual, barrier, warp_barrier = _emit_mm_header(em, target, eff_prelude, scalars, bufs)
+  lines, idx_t, sh_qual, barrier, warp_barrier = _emit_mm_header(
+    em,
+    target,
+    eff_prelude,
+    scalars,
+    bufs,
+    emit_blk=not use_dyn_persistent,
+    extra_prelude=extra_pre,
+    has_work_counter=use_dyn_persistent,
+  )
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   assert plan.d_dim is not None
   lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
-  _emit_batch_unravel(em, plan, "parakeet_M", bm, idx_t, lines)
-  if is_cuda and (
-    (plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None)
-    or (plan.mask_cond is not None and plan.mask_fill is not None)
-  ):
-    lines.append("  const long long parakeet_i0 = (parakeet_nb_r - 1 - parakeet_blk_r) * " + str(bm) + ";")
-  else:
-    lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {bm};")
-  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
-  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
   if plan.score_scale is not None:
     lines.append(f"  const float parakeet_scale = (float)({em.expr(plan.score_scale)});")
   if plan.mask_fill is not None:
@@ -3421,6 +3609,27 @@ def _generate_flash_monoid_matrix_unit(
     lines.append(f"  {sh_qual} int parakeet_any_mask;")
     lines.append(f"  {sh_qual} int parakeet_row_valid[{bm}];")
     lines.append(f"  {sh_qual} int parakeet_all_valid;")
+
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_begin(
+      _monoidal_num_tiles_expr(em, plan, "parakeet_M", bm, idx_t),
+      "parakeet_work_ctr_arg",
+      idx_t,
+      lines,
+      barrier=barrier,
+    )
+
+  _emit_batch_unravel(em, plan, "parakeet_M", bm, idx_t, lines)
+  if is_cuda and (
+    (plan.mask_buf is not None and plan.mask_index is not None and plan.mask_fill is not None)
+    or (plan.mask_cond is not None and plan.mask_fill is not None)
+  ):
+    lines.append("  const long long parakeet_i0 = (parakeet_nb_r - 1 - parakeet_blk_r) * " + str(bm) + ";")
+  else:
+    lines.append(f"  const {idx_t} parakeet_i0 = parakeet_blk_r * {bm};")
+  lines.append(f"  const {idx_t} parakeet_gi = parakeet_i0 + parakeet_r;")
+  lines.append(f"  const {idx_t} parakeet_row_flat = parakeet_batch_id * parakeet_M + parakeet_gi;")
+  if has_mask_buf:
     lines.append(f"  if (parakeet_tid < {bm}) parakeet_row_valid[parakeet_tid] = 0;")
     lines.append("  if (parakeet_tid == 0) parakeet_all_valid = 0;")
 
@@ -4548,6 +4757,8 @@ def _generate_flash_monoid_matrix_unit(
       f"    {em.data(plan.out_bufs['lse'])}[parakeet_row_flat] = parakeet_sh_m[parakeet_r] + {logf}(parakeet_sh_l[parakeet_r]);"
     )
   lines.append("  }")
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_end(lines, idx_t=idx_t, barrier=barrier)
   if modern_kind == "tcgen05":
     lines.append("  __syncthreads();")
     lines.append("  if (parakeet_sgid == 0) {")
@@ -4561,6 +4772,13 @@ def _generate_flash_monoid_matrix_unit(
     lines.append("  }")
   lines.append("}")
 
+  mm_static_smem = (
+    ((bm * 3 + bm * lanes_per_row) * 4 + (bm * 12 if has_mask_buf else 0))
+    if use_bn64
+    else (
+      (a_elems + b_elems + max(v_elems, s_elems) + bm * 3 + bm * lanes_per_row) * 4 + (bm * 12 if has_mask_buf else 0)
+    )
+  )
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -4572,6 +4790,13 @@ def _generate_flash_monoid_matrix_unit(
     "tn": 1,
     "threads": MM_THREADS,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "static_smem_bytes": mm_static_smem,
+    "regs_per_thread": 128,
+    "elem_bytes": 4,
+    "persistent_mode": 2 if use_dyn_persistent else 0,
+    "has_work_counter": use_dyn_persistent,
+    "scheduler": "dynamic_atomic_persistent" if use_dyn_persistent else "direct_grid",
+    "clc_scaffold": bool(is_cuda and sched.clc_scaffold),
     "matrix_unit": modern_kind if modern_kind is not None else ("wmma" if is_cuda else "simdgroup_matrix"),
     "shape": shape_meta,
   }
@@ -5266,6 +5491,9 @@ def _generate_monoid_lse_matrix_unit(
       _emit_lse_epilogue_store("  ", "parakeet_tid")
     lines.append("}")
 
+    lse_mm_static_smem = (
+      (0 if use_dyn_smem else n_stages * (a_size + b_size) * 4) + bm * 4 * 4 + (bm * 12 if has_target else 0)
+    )
     written = {b.uid for b in plan.out_bufs.values()}
     grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
     shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -5277,6 +5505,9 @@ def _generate_monoid_lse_matrix_unit(
       "tn": 1,
       "threads": threads,
       "dynamic_smem_bytes": dynamic_smem_bytes,
+      "static_smem_bytes": lse_mm_static_smem,
+      "regs_per_thread": 112,
+      "elem_bytes": 4,
       "in_stages": n_stages,
       "epi_stages": lse_budget.epi_stages,
       "acc_stages": lse_budget.acc_stages,
@@ -5575,6 +5806,9 @@ def _generate_monoid_lse_matrix_unit(
   lines.append("  }")
   lines.append("}")
 
+  lse_fb_static_smem = (
+    bm * k_stride + (bk * b_kt_stride if is_cuda else bn * k_stride) + bm * s_stride + bm * (2 + lanes_per_row)
+  ) * 4 + (bm * 12 if has_target else 0)
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -5593,6 +5827,9 @@ def _generate_monoid_lse_matrix_unit(
         "tm": 1,
         "tn": 1,
         "threads": MM_THREADS,
+        "static_smem_bytes": lse_fb_static_smem,
+        "regs_per_thread": 96,
+        "elem_bytes": 4,
         "matrix_unit": "wmma" if is_cuda else "simdgroup_matrix",
         "shape": shape_meta,
       }
@@ -5608,6 +5845,7 @@ def _generate_flash_monoid_bwd_matrix_unit(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate CUDA TF32 ``mma.sync`` FlashAttention backward kernel (bn=64, bm=32, 4 warps).
 
@@ -5628,16 +5866,34 @@ def _generate_flash_monoid_bwd_matrix_unit(
   dynamic_smem_bytes = (k_elems + v_elems + q_elems + do_elems) * 4
   zero_lit = "0.0f"
 
+  has_irregular = _has_irregular_monoidal_work(plan)
+  sched = choose_tile_scheduler(
+    profile,
+    has_irregular_work=has_irregular,
+    allow_persistent=has_irregular and not _has_monoidal_checks(plan),
+    allow_split_k=False,
+  )
+  use_dyn_persistent = has_irregular and sched.kind == "dynamic_atomic_persistent"
+  extra_pre = emit_c_clc_persistent_scaffold(sched.clc_stages) if sched.clc_scaffold else ""
+
   scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
-  lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
+  lines, idx_t, sh_qual, barrier, _ = _emit_header(
+    em,
+    target,
+    prelude,
+    scalars,
+    bufs,
+    need_atomic_f32=True,
+    emit_blk=not use_dyn_persistent,
+    extra_prelude=extra_pre,
+    has_work_counter=use_dyn_persistent,
+  )
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   assert plan.d_dim is not None
   lines.append(f"  const {idx_t} parakeet_D = ({idx_t})({em.expr(plan.d_dim)});")
-  _emit_batch_unravel(em, plan, "parakeet_N", bn, idx_t, lines)
-  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_r * {bn};")
   lines.append("  const int parakeet_sgid = (int)(parakeet_tid >> 5);")
   lines.append("  const int parakeet_lane = (int)(parakeet_tid & 31);")
   lines.append("  const int parakeet_wm = parakeet_sgid;")
@@ -5656,9 +5912,6 @@ def _generate_flash_monoid_bwd_matrix_unit(
   dq_buf = plan.out_bufs.get("dq")
   dk_buf = plan.out_bufs.get("dk")
   dv_buf = plan.out_bufs.get("dv")
-  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
-  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
-  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
   lse_buf = plan.aux_exprs.get("lse_buf")
   lse_off = plan.aux_exprs.get("lse_offset")
   m_buf = plan.aux_exprs.get("m_buf")
@@ -5689,6 +5942,21 @@ def _generate_flash_monoid_bwd_matrix_unit(
   has_mask_cond = plan.mask_cond is not None and plan.mask_fill is not None
   if has_mask_buf:
     lines.append(f"  {sh_qual} unsigned char parakeet_sh_mask[{bn * bm}];")
+
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_begin(
+      _monoidal_num_tiles_expr(em, plan, "parakeet_N", bn, idx_t),
+      "parakeet_work_ctr_arg",
+      idx_t,
+      lines,
+      barrier=barrier,
+    )
+
+  _emit_batch_unravel(em, plan, "parakeet_N", bn, idx_t, lines)
+  lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_r * {bn};")
+  dq_idx, _ = _emit_flash_bwd_out_layout(em, plan, "dq", "parakeet_M", "parakeet_K", idx_t, lines)
+  dk_idx, dk_store_op = _emit_flash_bwd_out_layout(em, plan, "dk", "parakeet_N", "parakeet_K", idx_t, lines)
+  dv_idx, dv_store_op = _emit_flash_bwd_out_layout(em, plan, "dv", "parakeet_N", "parakeet_D", idx_t, lines)
 
   lines.append("  const bool parakeet_kv_hoisted = (parakeet_K <= 64 && parakeet_D <= 64);")
   lines.append("  float parakeet_dk_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
@@ -6477,8 +6745,11 @@ def _generate_flash_monoid_bwd_matrix_unit(
     lines.append("      }")
   lines.append("    }")
   lines.append("  }")
+  if use_dyn_persistent:
+    emit_c_dynamic_atomic_loop_end(lines, idx_t=idx_t, barrier=barrier)
   lines.append("}")
 
+  bwd_mm_static_smem = bm * 3 * 4 + (bn * bm if has_mask_buf else 0)
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [*plan.batch_shape, plan.n_dim, ir.Const(1, ops.I)]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -6498,6 +6769,13 @@ def _generate_flash_monoid_bwd_matrix_unit(
         "tn": 1,
         "threads": threads,
         "dynamic_smem_bytes": dynamic_smem_bytes,
+        "static_smem_bytes": bwd_mm_static_smem,
+        "regs_per_thread": 128,
+        "elem_bytes": 4,
+        "persistent_mode": 2 if use_dyn_persistent else 0,
+        "has_work_counter": use_dyn_persistent,
+        "scheduler": "dynamic_atomic_persistent" if use_dyn_persistent else "direct_grid",
+        "clc_scaffold": bool(sched.clc_scaffold),
         "matrix_unit": "wmma",
         "shape": shape_meta,
       }
@@ -6852,6 +7130,7 @@ def _generate_cce_bwd_matrix_unit(
   lines.append("  }")
   lines.append("}")
 
+  cce_mm_static_smem = ((bm + bn) * k_stride + bn * s_stride + bm * 2) * 4 + bm * 8
   written = {b.uid for b in plan.out_bufs.values()}
   grid_shape = [plan.m_dim, plan.n_dim]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -6870,6 +7149,9 @@ def _generate_cce_bwd_matrix_unit(
         "tm": 1,
         "tn": 1,
         "threads": threads,
+        "static_smem_bytes": cce_mm_static_smem,
+        "regs_per_thread": 128,
+        "elem_bytes": 4,
         "matrix_unit": "wmma",
         "swizzle_group": swizzle_group,
         "shape": shape_meta,
@@ -6925,8 +7207,8 @@ def generate_monoidal_gpu_kernel(
     )
   if plan.kind == "flash_monoid_bwd":
     if use_mm and target == "cuda" and not has_extra:
-      return _generate_flash_monoid_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers)
-    return _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers)
+      return _generate_flash_monoid_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+    return _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
   if plan.kind == "monoid_lse":
     if use_mm and not has_extra:
       eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0

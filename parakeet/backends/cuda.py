@@ -56,7 +56,7 @@ from .device import (
   merge_regions,
   untouched_regions,
 )
-from .gpu_schedule import GilbertLutCache, GilbertLutEntry
+from .gpu_schedule import GilbertLutCache, GilbertLutEntry, cuda_sm_occupancy_limits, select_tiled_variant_py
 from .monoidal_gpu import generate_monoidal_gpu_kernel
 from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
 from .tiled_gpu import (
@@ -2976,6 +2976,7 @@ class CuPyDriver:
     defer_variants: bool = False,
     shape_hints: dict[str, int] | None = None,
     sm_count: int = 0,
+    profile: TargetProfile | None = None,
   ) -> None:
     """Compile all alpha-unique uncompiled CUDA kernels of a module.
 
@@ -3024,8 +3025,20 @@ class CuPyDriver:
 
       if has_multi_vars:
         # Predict and precompile ONLY the single winning variant in parallel;
-        # leave all other tile configs untouched/lazy (compiled on demand if ever chosen).
-        best_idx = _predict_winning_variant(p, shape_hints, sm_count)
+        # leave all other tile configs untouched/lazy (compiled via -10 if ever chosen).
+        eff_profile = profile if profile is not None else getattr(self, "profile", None)
+        l2_bytes = int(eff_profile.l2_bytes) if eff_profile is not None else 0
+        smem_per_sm = int(eff_profile.shared_mem_bytes) if eff_profile is not None else 0
+        regs_per_sm, max_threads_per_sm = cuda_sm_occupancy_limits(eff_profile)
+        best_idx = _predict_winning_variant(
+          p,
+          shape_hints,
+          sm_count,
+          l2_bytes=l2_bytes,
+          smem_per_sm=smem_per_sm,
+          regs_per_sm=regs_per_sm,
+          max_threads_per_sm=max_threads_per_sm,
+        )
         v = variants[best_idx]
         if v.get("compiled") is None:
           vsrc = _materialize_variant_source(v)
@@ -3468,9 +3481,16 @@ class SimulatorDriver:
     for v in plan.bufs:
       casts.append(f"({em.ctype(v.type.elt)}*)a[{k}]")
       k += 1
+    tiled_m = plan.extra.get("tiled")
+    if (
+      isinstance(tiled_m, dict)
+      and source is None
+      and (tiled_m.get("has_work_counter") or tiled_m.get("persistent_mode") == 2)
+    ):
+      casts.append(f"(unsigned int*)a[{k}]")
+      k += 1
     if tma_params is None:
-      tiled_m = plan.extra.get("tiled") or {}
-      tma_params = tuple(tiled_m.get("tma_descriptor_params") or ()) if source is None else ()
+      tma_params = tuple((tiled_m or {}).get("tma_descriptor_params") or ()) if source is None else ()
     for _ in tma_params:
       casts.append(f"(const void*)a[{k}]")
       k += 1
@@ -3603,7 +3623,9 @@ class SimulatorDriver:
     keep = []
     ptrs = (ctypes.c_void_p * len(args))()
     for i, a in enumerate(args):
-      if isinstance(a, np.ndarray):
+      if a is None:
+        ptrs[i] = 0
+      elif isinstance(a, np.ndarray):
         ptrs[i] = a.ctypes.data
       elif isinstance(a, ctypes.Structure):
         keep.append(a)
@@ -3789,6 +3811,10 @@ def _predict_winning_variant(
   sm_count: int,
   *,
   has_lockfree_reduce: bool = True,
+  l2_bytes: int = 0,
+  smem_per_sm: int = 0,
+  regs_per_sm: int = 0,
+  max_threads_per_sm: int = 0,
 ) -> int:
   """Predict the winning tiled variant index matching ``parakeet_select_tiled_variant``."""
   tiled_meta = plan.extra.get("tiled")
@@ -3821,41 +3847,22 @@ def _predict_winning_variant(
       sk_buf_ok = ob >= 0 or ob == -2
       lf_buf_ok = ob >= 0 and has_lockfree_reduce
 
-  exact_bytes = batch * m_dim * n_dim * 4
-  best_score = -1.0
-  best_idx = 0
-  for idx, v in enumerate(variants):
-    vbm, vbn, vbk = int(v["bm"]), int(v["bn"]), int(v.get("bk", 16))
-    b_m = (m_dim + vbm - 1) // vbm
-    b_n = (n_dim + vbn - 1) // vbn
-    base = batch * b_m * b_n
-    if base <= 0:
-      continue
-    sk = 1
-    lf = False
-    if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
-      target_blocks = sm_count * 2
-      want_sk = (target_blocks + base - 1) // base
-      min_k_per_split = max(64, vbk * 4)
-      want_sk = min(64, want_sk, k_dim // min_k_per_split)
-      if want_sk > 1:
-        ws_bytes = want_sk * exact_bytes
-        if lf_buf_ok and 0 < ws_bytes <= (32 << 20):
-          sk = want_sk
-          lf = True
-        elif k_dim >= 512 and base * 2 <= sm_count:
-          sk = min(16, want_sk)
-          lf = False
-    eff = base * sk
-    sm_eff = eff / (((eff + sm_count - 1) // sm_count) * sm_count) if sm_count > 0 else 1.0
-    pad_eff = (m_dim * n_dim) / ((b_m * vbm) * (b_n * vbn))
-    reuse = (vbm * vbn) / (vbm + vbn)
-    sk_pen = 1.0 if sk == 1 else (0.94 if lf else 0.86)
-    bk_bonus = 1.05 if vbk >= 32 else 1.0
-    score = sm_eff * pad_eff * (0.65 + 0.35 * (reuse / 64.0)) * sk_pen * bk_bonus
-    if score > best_score:
-      best_score = score
-      best_idx = idx
+  best_idx, _, _, _, _, _ = select_tiled_variant_py(
+    variants,
+    sm_count=sm_count,
+    batch=batch,
+    m_dim=m_dim,
+    n_dim=n_dim,
+    k_dim=k_dim,
+    sk_buf_ok=sk_buf_ok,
+    lf_buf_ok=lf_buf_ok,
+    l2_bytes=l2_bytes,
+    smem_per_sm=smem_per_sm,
+    regs_per_sm=regs_per_sm,
+    max_threads_per_sm=max_threads_per_sm,
+    elem_bytes=int(tiled_meta.get("elem_bytes", 4)),
+    persistent_mode=0 if plan.extra.get("compiled_by_ptx") else int(tiled_meta.get("persistent_mode", 0)),
+  )
   return best_idx
 
 
@@ -3921,6 +3928,11 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
       d.is_tiled = 1
       d.block_threads = int(tiled_meta.get("threads", BLOCK_THREADS))
       d.dynamic_smem_bytes = _plan_dynamic_smem(p)
+      d.static_smem_bytes = int(tiled_meta.get("static_smem_bytes", 0))
+      d.regs_per_thread = int(tiled_meta.get("regs_per_thread", 0))
+      d.elem_bytes = int(tiled_meta.get("elem_bytes", 4))
+      d.persistent_mode = 0 if p.extra.get("compiled_by_ptx") else int(tiled_meta.get("persistent_mode", 0))
+      d.has_work_counter = 1 if (d.persistent_mode == 2 or tiled_meta.get("has_work_counter")) else 0
       if d.dynamic_smem_bytes > 0 and p.compiled is not None:
         try:
           p.compiled.max_dynamic_shared_size_bytes = d.dynamic_smem_bytes
@@ -3928,6 +3940,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
           pass
       d.bm = int(tiled_meta["bm"])
       d.bn = int(tiled_meta["bn"])
+      d.bk = int(tiled_meta.get("bk", 16))
       d.n_dims = len(shape)
       for di, (kind, val) in enumerate(shape):
         if kind == "c":
@@ -4033,6 +4046,8 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         d.var_threads[nv] = int(v["threads"])
         vsmem = int(v.get("dynamic_smem_bytes", 0))
         d.var_smem[nv] = vsmem
+        d.var_static_smem[nv] = int(v.get("static_smem_bytes", 0))
+        d.var_regs_per_thread[nv] = int(v.get("regs_per_thread", 0))
         if vsmem > 0 and v.get("compiled") is not None:
           try:
             v["compiled"].max_dynamic_shared_size_bytes = vsmem
@@ -4131,6 +4146,8 @@ class CudaDevice(DeviceBase):
     self.graph_param_updates = 0
     self.dag_parallel_nodes = 0
     self.splitk_lockfree_launches = 0
+    self.static_persistent_launches = 0
+    self.dynamic_atomic_launches = 0
     self.vendor_calls = 0
     self.lt_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
@@ -4273,6 +4290,27 @@ class CudaDevice(DeviceBase):
       freed += self._native.release_cached_arenas(allow_active=allow_active)
     if len(self._gilbert_luts) or self._gilbert_luts.pending_deferred_count:
       freed += self._gilbert_luts.clear(allow_active=allow_active)
+    if (allow_active or not self._state.stack) and not self._is_graph_capturing():
+      wc_bufs = getattr(self._state, "work_counter_bufs", None)
+      if wc_bufs:
+        sync_ok = True
+        if not self.simulated:
+          cp = getattr(self.driver, "cp", None)
+          if cp is not None:
+            for dev_id in {int(k[0]) for k in wc_bufs}:
+              try:
+                with cp.cuda.Device(dev_id):
+                  cp.cuda.runtime.deviceSynchronize()
+              except Exception:  # noqa: BLE001
+                sync_ok = False
+                break
+        if sync_ok and self._native is not None:
+          try:
+            self._native.lib.parakeet_cu_sync_streams()
+          except Exception:  # noqa: BLE001
+            sync_ok = False
+        if sync_ok:
+          wc_bufs.clear()
     if not self.simulated and (allow_active or not self._state.stack):
       cp = getattr(self.driver, "cp", None)
       if cp is not None:
@@ -4327,6 +4365,33 @@ class CudaDevice(DeviceBase):
       )
       self._state.err_bufs = bufs
     return bufs
+
+  def _current_stream_ptr(self) -> int:
+    if self._native is not None:
+      s = int(self._native.get_compute_stream())
+      if s:
+        return s
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        try:
+          return int(cp.cuda.get_current_stream().ptr)
+        except Exception:  # noqa: BLE001
+          pass
+    return 0
+
+  def _work_counter_buf(self):
+    """Per-host-thread, per-(device, stream) reusable 4-byte uint32 counter for dynamic atomic work-stealing."""
+    bufs = getattr(self._state, "work_counter_bufs", None)
+    if bufs is None:
+      bufs = {}
+      self._state.work_counter_bufs = bufs
+    key = (self._current_device_id(), self._current_stream_ptr())
+    buf = bufs.get(key)
+    if buf is None:
+      buf = self.driver.zeros(1, np.uint32)
+      bufs[key] = buf
+    return buf
 
   def _ensure_radix_argsort_fns(self) -> bool:
     if self._native is None or self.simulated:
@@ -4572,6 +4637,7 @@ class CudaDevice(DeviceBase):
               defer_variants=True,
               shape_hints=_resolve_spec_shape_hints(spec, arrays),
               sm_count=int(self.profile.num_compute_units),
+              profile=self.profile,
             )
           else:
             self.driver.compile_module(plans)
@@ -4660,6 +4726,13 @@ class CudaDevice(DeviceBase):
           pin_fields,
           pin_dirty,
           n_pin_batch,
+        )
+        regs_per_sm, max_threads_per_sm = cuda_sm_occupancy_limits(self.profile)
+        lib.parakeet_cu_set_hw_profile(
+          int(self.profile.l2_bytes),
+          int(self.profile.shared_mem_bytes),
+          regs_per_sm,
+          max_threads_per_sm,
         )
         self._state.native_token = token
         self._state.native_pinned = pin_das
@@ -4856,6 +4929,7 @@ class CudaDevice(DeviceBase):
               defer_variants=True,
               shape_hints=_resolve_spec_shape_hints(spec),
               sm_count=int(self.profile.num_compute_units),
+              profile=self.profile,
             )
           else:
             drv.compile_module(mod_plans)
@@ -4898,6 +4972,8 @@ class CudaDevice(DeviceBase):
     split_k_lockfree = False
     split_k_numel = 0
     split_k_exact_bytes = 0
+    persistent_mode = 0
+    tiled_meta: dict = {}
     launch_kernel = plan.compiled
     launch_threads: int | None = None
     launch_smem = 0
@@ -4938,6 +5014,7 @@ class CudaDevice(DeviceBase):
       sm_count = int(self.profile.num_compute_units)
       tiled_meta = plan.extra.get("tiled") or {}
       variants = tiled_meta.get("variants") or ()
+      persistent_mode = 0 if plan.extra.get("compiled_by_ptx") else int(tiled_meta.get("persistent_mode", 0))
       sk_buf_ok = (
         disjoint
         and sk_spec is not None
@@ -4959,54 +5036,34 @@ class CudaDevice(DeviceBase):
           {
             "bm": bm,
             "bn": bn,
-            "bk": 16,
+            "bk": int(tiled_meta.get("bk", 16)),
             "threads": int(tiled_meta.get("threads", BLOCK_THREADS)),
             "dynamic_smem_bytes": _plan_dynamic_smem(plan),
+            "static_smem_bytes": int(tiled_meta.get("static_smem_bytes", 0)),
+            "regs_per_thread": int(tiled_meta.get("regs_per_thread", 0)),
             "source": plan.source,
             "compiled": plan.compiled,
           },
         )
       )
-      best_score = -1.0
-      best_v = None
-      best_grid = 0
-      best_sk = 1
-      best_lf = False
-      for v in cand_list:
-        vbm, vbn, vbk = int(v["bm"]), int(v["bn"]), int(v.get("bk", 16))
-        b_m = (m_dim + vbm - 1) // vbm
-        b_n = (n_dim + vbn - 1) // vbn
-        base = batch * b_m * b_n
-        if base <= 0:
-          continue
-        sk = 1
-        lf = False
-        if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
-          target_blocks = sm_count * 2
-          want_sk = (target_blocks + base - 1) // base
-          min_k_per_split = max(64, vbk * 4)
-          want_sk = min(64, want_sk, k_dim // min_k_per_split)
-          if want_sk > 1:
-            ws_bytes = want_sk * exact_bytes
-            if lf_buf_ok and 0 < ws_bytes <= (32 << 20):
-              sk = want_sk
-              lf = True
-            elif k_dim >= 512 and base * 2 <= sm_count:
-              sk = min(16, want_sk)
-              lf = False
-        eff = base * sk
-        sm_eff = eff / (((eff + sm_count - 1) // sm_count) * sm_count) if sm_count > 0 else 1.0
-        pad_eff = (m_dim * n_dim) / ((b_m * vbm) * (b_n * vbn))
-        reuse = (vbm * vbn) / (vbm + vbn)
-        sk_pen = 1.0 if sk == 1 else (0.94 if lf else 0.86)
-        bk_bonus = 1.05 if vbk >= 32 else 1.0
-        score = sm_eff * pad_eff * (0.65 + 0.35 * (reuse / 64.0)) * sk_pen * bk_bonus
-        if score > best_score:
-          best_score = score
-          best_v = v
-          best_grid = eff
-          best_sk = sk
-          best_lf = lf
+      regs_per_sm, max_threads_per_sm = cuda_sm_occupancy_limits(self.profile)
+      best_idx, best_grid, best_sk, best_lf, _, best_use_work_ctr = select_tiled_variant_py(
+        cand_list,
+        sm_count=sm_count,
+        batch=batch,
+        m_dim=m_dim,
+        n_dim=n_dim,
+        k_dim=k_dim,
+        sk_buf_ok=sk_buf_ok,
+        lf_buf_ok=lf_buf_ok,
+        l2_bytes=int(self.profile.l2_bytes),
+        smem_per_sm=int(self.profile.shared_mem_bytes),
+        regs_per_sm=regs_per_sm,
+        max_threads_per_sm=max_threads_per_sm,
+        elem_bytes=int(tiled_meta.get("elem_bytes", 4)),
+        persistent_mode=persistent_mode,
+      )
+      best_v = cand_list[best_idx] if (0 <= best_idx < len(cand_list) and best_grid > 0) else None
 
       if best_v is None or best_grid <= 0:
         return
@@ -5139,10 +5196,25 @@ class CudaDevice(DeviceBase):
             args[len(args) - n_bufs + b_i].fill(0)
       args[1] = np.int64(split_k_val)
 
+    _work_ctr_keep = None
+    tiled_meta = plan.extra.get("tiled") or {}
+    has_work_ctr = bool(tiled_meta.get("has_work_counter") or persistent_mode == 2)
+    if tiled_spec is not None and has_work_ctr:
+      if persistent_mode == 2 and split_k_val == 1 and best_use_work_ctr:
+        _work_ctr_keep = self._work_counter_buf()
+        _work_ctr_keep.fill(0)
+        args.append(_work_ctr_keep)
+        self.dynamic_atomic_launches += 1
+      else:
+        args.append(None if self.simulated else np.uint64(0))
+        if split_k_val == 1 and persistent_mode > 0:
+          self.static_persistent_launches += 1
+    elif tiled_spec is not None and split_k_val == 1 and persistent_mode == 1:
+      self.static_persistent_launches += 1
+
     launch_cluster_dim: tuple[int, int, int] | None = None
     launch_grid_3d: tuple[int, int, int] | None = None
     if using_primary_tiled:
-      tiled_meta = plan.extra.get("tiled") or {}
       lc = tiled_meta.get("launch_cluster")
       cx, cy, cz = (
         (int(lc[0]), int(lc[1]), int(lc[2])) if (isinstance(lc, (tuple, list)) and len(lc) == 3) else (1, 1, 1)
@@ -5169,7 +5241,7 @@ class CudaDevice(DeviceBase):
             tma_ok = False
           else:
             scalar_idx = {v.name: 2 + si for si, v in enumerate(plan.scalars)}
-            buf_arg_base = len(args) - n_bufs
+            buf_arg_base = len(args) - n_bufs - (1 if (tiled_spec is not None and has_work_ctr) else 0)
 
             def _resolve_tma_val(spec_pair):
               knd, val = spec_pair
