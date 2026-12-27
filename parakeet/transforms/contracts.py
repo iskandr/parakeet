@@ -45,7 +45,22 @@ from .verify import LoweringLevel
 # ---------------------------------------------------------------------------
 
 _LIBRARY_RTCALLS = frozenset(
-  {"gemm", "gemm_acc", "micro_gemm", "micro_gemm_acc", "argsort", "fft", "rfft", "ifft", "irfft", "sort"}
+  {
+    "gemm",
+    "gemm_acc",
+    "micro_gemm",
+    "micro_gemm_acc",
+    "argsort",
+    "fft",
+    "rfft",
+    "ifft",
+    "irfft",
+    "sort",
+    "svd_tall_f32",
+    "svd_tall_f64",
+    "eigh_jacobi_f32",
+    "eigh_jacobi_f64",
+  }
 )
 _RUNTIME_QUERY_RTCALLS = frozenset(
   {"num_chunks", "num_threads", "nthreads", "mat_all_finite", "block_max_f32", "block_max_f64"}

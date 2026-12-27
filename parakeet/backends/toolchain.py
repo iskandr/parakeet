@@ -268,15 +268,17 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
   return None
 
 
-def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> tuple[Path | None, tuple[str, ...]]:
-  """Compile base runtime support once (and incremental dense/micro GEMM support
-  only when needed), linking private storage into each module alongside a single
-  unified precompiled header shared across GEMM and non-GEMM modules."""
+def _module_support(
+  tc: Toolchain, prelude: str, *, uses_gemm: bool = False, uses_linalg: bool = False
+) -> tuple[Path | None, tuple[str, ...]]:
+  """Compile base runtime support once (and incremental dense/micro GEMM or linalg
+  support only when needed), linking private storage into each module alongside a
+  single unified precompiled header shared across all modules."""
   if os.name == "nt" or tc.kind not in ("gcc", "clang") or prelude != runtime_c.PRELUDE:
     return _get_prelude_pch(tc, prelude), ()
 
   # Always compile support objects at full host optimization (get_toolchain()) so
-  # hot runtime helpers (allocator, parallel argsort, dense/micro GEMM/GEMV) run at
+  # hot runtime helpers (allocator, parallel argsort, GEMM/GEMV, linalg) run at
   # -O3 -march=native even when entry orchestration or loop-free wrappers use -O0.
   support_tc = get_toolchain() if config.opt_level > 0 else tc
   declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
@@ -292,6 +294,13 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
     gemm_src = "#define PARAKEET_WORKER_UNIT\n#define PARAKEET_GEMM_UNIT\n" + prelude
     gemm_digest = hashlib.sha256("\0".join([gemm_src, *tc_sig]).encode()).hexdigest()[:24]
     gemm_obj = cdir / f"parakeet_gemm_{gemm_digest}.o"
+
+  linalg_obj: Path | None = None
+  linalg_src = ""
+  if uses_linalg:
+    linalg_src = "#define PARAKEET_WORKER_UNIT\n#define PARAKEET_LINALG_UNIT\n" + prelude
+    linalg_digest = hashlib.sha256("\0".join([linalg_src, *tc_sig]).encode()).hexdigest()[:24]
+    linalg_obj = cdir / f"parakeet_linalg_{linalg_digest}.o"
 
   def build_obj(stem: str, obj: Path, text: str) -> bool:
     with tempfile.TemporaryDirectory(prefix=f"{stem}_", dir=obj.parent) as d:
@@ -310,6 +319,8 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
       tasks.append(("parakeet_pool", pool_obj, pool_src))
     if gemm_obj is not None and not (gemm_obj.is_file() and gemm_obj.stat().st_size):
       tasks.append(("parakeet_gemm", gemm_obj, gemm_src))
+    if linalg_obj is not None and not (linalg_obj.is_file() and linalg_obj.stat().st_size):
+      tasks.append(("parakeet_linalg", linalg_obj, linalg_src))
 
     if not tasks:
       pch = _get_prelude_pch(tc, declarations)
@@ -324,8 +335,12 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
           return None, ()
     if pch is None:
       return None, ()
-    objs = (str(pool_obj), str(gemm_obj)) if gemm_obj is not None else (str(pool_obj),)
-    return pch, objs
+    obj_list = [str(pool_obj)]
+    if gemm_obj is not None:
+      obj_list.append(str(gemm_obj))
+    if linalg_obj is not None:
+      obj_list.append(str(linalg_obj))
+    return pch, tuple(obj_list)
   except (OSError, RuntimeError, subprocess.TimeoutExpired):
     return None, ()
 
@@ -419,6 +434,7 @@ def _compile_split_workers(
   entry_opt_level: int | None,
   prelude: str,
   uses_gemm: bool,
+  uses_linalg: bool = False,
 ) -> bool:
   """Compile ``entry_src`` (at ``entry_opt_level`` when cold) and all cache-missed
   alpha-canonical CPU workers (at full ``tc`` optimization) in parallel using shared
@@ -426,7 +442,7 @@ def _compile_split_workers(
   into multi-worker translation units to minimize compiler process spawns."""
   from concurrent.futures import ThreadPoolExecutor
 
-  worker_pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm)
+  worker_pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm, uses_linalg=uses_linalg)
   if worker_pch is None or not support:
     return False
   entry_tc = (
@@ -569,6 +585,7 @@ def compile_shared(
   prelude: str | None = None,
   units: tuple[str, str] | None = None,
   uses_gemm: bool = False,
+  uses_linalg: bool = False,
   entry_unit: str | None = None,
   worker_specs: list[tuple[str, str]] | None = None,
   entry_opt_level: int | None = None,
@@ -614,6 +631,7 @@ def compile_shared(
           entry_opt_level=entry_opt_level,
           prelude=prelude,
           uses_gemm=uses_gemm,
+          uses_linalg=uses_linalg,
         ):
           _publish_file(tmp_out, out)
           return out
@@ -627,7 +645,7 @@ def compile_shared(
     pch: Path | None = None
     support = ()
     if prelude is not None and not extra_flags and prelude in source:
-      pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm)
+      pch, support = _module_support(tc, prelude, uses_gemm=uses_gemm, uses_linalg=uses_linalg)
     with tempfile.TemporaryDirectory(prefix="parakeet_build_", dir=cdir) as d:
       src = Path(d) / f"parakeet_{tag}_{digest}.c"
       tmp_out = Path(d) / out.name

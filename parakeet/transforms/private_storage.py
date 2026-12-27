@@ -107,6 +107,14 @@ def _expr_vars(expr):
   return {x.uid for x in ir.walk_expr(expr) if isinstance(x, ir.Var) and not isinstance(x.type, BufType)}
 
 
+_STRIDED_BUF_RTCALLS: dict[str, tuple[int, ...]] = {
+  "svd_tall_f32": (0, 3, 6, 9, 12),
+  "svd_tall_f64": (0, 3, 6, 9, 12),
+  "eigh_jacobi_f32": (0, 3, 6),
+  "eigh_jacobi_f64": (0, 3, 6),
+}
+
+
 def _outer_written_buffers(m, private_uids):
   written = set()
   has_unknown_write = False
@@ -120,6 +128,12 @@ def _outer_written_buffers(m, private_uids):
           written.add(u.buf.uid)
     elif isinstance(s, ir.CallSub):
       has_unknown_write = True
+    for e in ir.stmt_exprs(s):
+      for x in ir.walk_expr(e):
+        if isinstance(x, ir.RtCall) and not x.pure:
+          for a in x.args:
+            if isinstance(a, ir.Var) and isinstance(a.type, BufType) and a.uid not in private_uids:
+              written.add(a.uid)
   return written, has_unknown_write
 
 
@@ -473,6 +487,21 @@ class _ScratchCloner(Cloner):
     if isinstance(e, ir.Cast):
       return ops.cast(self.expr(e.arg), e.type)
     if isinstance(e, ir.RtCall):
+      buf_slots = _STRIDED_BUF_RTCALLS.get(e.name)
+      if buf_slots is not None:
+        new_args = list(e.args)
+        handled: set[int] = set()
+        for bi in buf_slots:
+          b, off, st = e.args[bi], e.args[bi + 1], e.args[bi + 2]
+          if isinstance(b, ir.Var) and b.uid in self.bases:
+            new_args[bi] = self.buffers[b.type.elt]
+            new_args[bi + 1] = self.address(b, off)
+            new_args[bi + 2] = ops.imul(self.expr(st), self.extent)
+            handled.update((bi, bi + 1, bi + 2))
+        for i, a in enumerate(e.args):
+          if i not in handled:
+            new_args[i] = self.expr(a)
+        return ir.RtCall(e.name, tuple(new_args), e.type, e.pure)
       return ir.RtCall(e.name, tuple(self.expr(a) for a in e.args), e.type, e.pure)
     return super().expr(e)
 

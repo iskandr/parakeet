@@ -21,6 +21,8 @@ from . import toolchain
 from .cfamily import CFamilyEmitter, defined_vars, owned_vars
 from .runtime_c import HEADER_SLOTS, PRELUDE
 
+_LINALG_RTCALLS = frozenset({"svd_tall_f32", "svd_tall_f64", "eigh_jacobi_f32", "eigh_jacobi_f64"})
+
 
 @dataclass
 class KernelInfo:
@@ -325,6 +327,8 @@ class HostEmitter(CFamilyEmitter):
     self.functions: list[str] = []
     self.sub_functions: list[str] = []
     self.uses_gemm = False
+    self.uses_linalg = False
+    self.entry_bytes = 0
     self.worker_parts: list[tuple[int, str, str, str]] = []
     self.lazy_fallbacks: dict[int, tuple[ir.ParLoop, list[ir.Var], set[int], str, bool]] = {}
     self._emitted_cpu_bodies: set[int] = set()
@@ -1232,6 +1236,10 @@ class HostEmitter(CFamilyEmitter):
             elif isinstance(x, ir.RtCall) and x.name in ("block_max_f32", "block_max_f64"):
               if x.args and isinstance(x.args[0], ir.Var):
                 need.add(x.args[0].uid)
+            elif isinstance(x, ir.RtCall) and x.name in _LINALG_RTCALLS:
+              for a in x.args:
+                if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                  need.add(a.uid)
         for sub_blk in ir.sub_blocks(st):
           _scan(sub_blk)
 
@@ -1380,9 +1388,15 @@ class HostEmitter(CFamilyEmitter):
     for uid, b in reads.items():
       if uid not in writes:
         out.append(f"{pad}PARAKEET_DEV_SYNC_READ(rt, {b.name});")
+        if self._needs_d(uid):
+          ct = self.buf_ctype(b.type.elt)
+          out.append(f"{pad}if ({b.name}) {b.name}_d = ({ct}*){b.name}->data;")
     for b in writes.values():
       out.append(f"{pad}PARAKEET_DEV_SYNC_WRITE(rt, {b.name});")
       out.append(f"{pad}{b.name}->flags &= ~PARAKEET_UNTOUCHED;")
+      if self._needs_d(b.uid):
+        ct = self.buf_ctype(b.type.elt)
+        out.append(f"{pad}if ({b.name}) {b.name}_d = ({ct}*){b.name}->data;")
     return True
 
   def _try_emit_scalar_dev_reads(self, s: ir.Stmt, out: list[str], indent: int) -> bool:
@@ -1530,6 +1544,12 @@ class HostEmitter(CFamilyEmitter):
       self.has_argsort = True
     if e.name in ("gemm", "gemm_acc", "micro_gemm_acc"):
       self.uses_gemm = True
+    if e.name in _LINALG_RTCALLS:
+      self.uses_linalg = True
+      largs = ", ".join(
+        self.data(a) if isinstance(a, ir.Var) and isinstance(a.type, BufType) else self.expr(a) for a in e.args
+      )
+      return f"parakeet_{e.name}({largs})"
     if e.name in ("block_max_f32", "block_max_f64"):
       return f"parakeet_{e.name}({self.data(e.args[0])}, {self.expr(e.args[1])})"
     args = ", ".join(self.expr(a) for a in e.args)
@@ -2033,7 +2053,7 @@ class HostEmitter(CFamilyEmitter):
           early_released_uids.add(v.uid)
       for e in ir.stmt_exprs(st):
         for x in ir.walk_expr(e):
-          if isinstance(x, ir.RtCall):
+          if isinstance(x, ir.RtCall) and x.name not in _LINALG_RTCALLS:
             for arg in x.args:
               if isinstance(arg, ir.Var) and isinstance(arg.type, BufType):
                 rtcall_buf_uids.add(arg.uid)
@@ -2230,6 +2250,8 @@ class HostEmitter(CFamilyEmitter):
               for a in x.args:
                 if isinstance(a, ir.Var) and isinstance(a.type, BufType):
                   rtcall_bufs.add(a.uid)
+                  if not x.pure:
+                    written_bufs.add(a.uid)
       written_free = {v.uid for v in free_bufs if v.uid in written_bufs}
       distinct = self._parloop_distinct.get(id(s), frozenset())
       fresh = self.fresh_bufs
@@ -3369,14 +3391,16 @@ class HostEmitter(CFamilyEmitter):
     # non-trivial multi-worker -O3 codegen, or reusing already-cached worker objects
     # pays back the single link step.
     entry_bytes = sum(len(x) for x in body) + sum(len(s) for s in self.sub_functions)
+    self.entry_bytes = entry_bytes
     total_worker_bytes = sum(len(defn) for _, _, _, defn in self.worker_parts)
-    cold_large_entry = not entry_has_loops and len(self.worker_parts) >= 1 and entry_bytes > 32 * 1024
+    cold_large_entry = not entry_has_loops and len(self.worker_parts) >= 1 and entry_bytes >= 8 * 1024
+    single_cached_candidate = not entry_has_loops and len(self.worker_parts) == 1 and total_worker_bytes >= 4 * 1024
     if (
       self.device is None
       and not self._has_nested_parloop
       and config.opt_level > 0
       and config.num_threads > 1
-      and (cold_large_entry or len(self.worker_parts) >= 2)
+      and (cold_large_entry or single_cached_candidate or len(self.worker_parts) >= 2)
     ):
       entry_decls: list[str] = []
       worker_specs: list[tuple[str, str]] = []
@@ -3386,11 +3410,8 @@ class HostEmitter(CFamilyEmitter):
         entry_decls.append(f'extern void {sym}(void*, int64_t) __attribute__((visibility("hidden")));')
         entry_decls.append(f"#define parakeet_body_{wk} {sym}")
         worker_specs.append((sym, wsrc))
-      if (
-        cold_large_entry
-        or total_worker_bytes >= 4 * 1024
-        or toolchain.has_cached_worker([sym for sym, _ in worker_specs], uses_gemm=self.uses_gemm)
-      ):
+      has_cached = toolchain.has_cached_worker([sym for sym, _ in worker_specs], uses_gemm=self.uses_gemm)
+      if cold_large_entry or has_cached or (len(self.worker_parts) >= 2 and total_worker_bytes >= 4 * 1024):
         self.entry_unit = "\n".join([*entry_decls, *entry])
         self.worker_specs = worker_specs
         self.entry_opt_level = 0 if (not entry_has_loops and config.opt_level > 0) else None
@@ -3467,7 +3488,7 @@ def _compile_lazy_cpu_fallback_worker(
   exec_lines.append("  return rt->err_code ? 1 : 0;")
   exec_lines.append("}")
   src = "\n".join([PRELUDE, context, f"static {signature} {definition}", *exec_lines, ""])
-  path = toolchain.compile_shared(src, tag="fb", prelude=PRELUDE, uses_gemm=em.uses_gemm)
+  path = toolchain.compile_shared(src, tag="fb", prelude=PRELUDE, uses_gemm=em.uses_gemm, uses_linalg=em.uses_linalg)
   lib = toolchain.load(path)
   fn = lib.parakeet_fallback_exec
   fn.restype = ctypes.c_int32
@@ -3487,12 +3508,18 @@ class CModule:
     if (
       config.opt_level > 0
       and not emitter.has_host_loops
-      and (device is not None or emitter.uses_gemm or emitter.has_argsort)
+      and (
+        device is not None
+        or emitter.uses_gemm
+        or emitter.has_argsort
+        or emitter.uses_linalg
+        or emitter.entry_bytes >= 8 * 1024
+      )
     ):
       # Preserve full host optimization when real CPU loops execute on the host (#601);
-      # loop-free GPU host wrappers and pure BLAS/GEMV/argsort CPU wrappers only unpack
-      # ABI slots and invoke -O3 runtime/device kernels, so compiling them at -O0 shares
-      # one single -O0 PCH across all GPU/CPU dispatch wrappers.
+      # loop-free GPU host wrappers and pure BLAS/GEMV/argsort/linalg/large dispatch
+      # CPU wrappers only unpack ABI slots and invoke -O3 runtime/device kernels, so
+      # compiling them at -O0 shares one single -O0 PCH across all dispatch wrappers.
       gpu_opt = 0
     else:
       gpu_opt = None
@@ -3502,6 +3529,7 @@ class CModule:
       prelude=PRELUDE,
       units=emitter.build_units,
       uses_gemm=emitter.uses_gemm,
+      uses_linalg=emitter.uses_linalg,
       entry_unit=emitter.entry_unit,
       worker_specs=emitter.worker_specs,
       entry_opt_level=emitter.entry_opt_level,

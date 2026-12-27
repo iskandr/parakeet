@@ -11,7 +11,7 @@ as 3x3 Kabsch protein superposition).
 import numpy as np
 
 from . import adverbs as _adverbs
-from .core import source
+from .core import register, source
 
 __parakeet_lib__ = True
 
@@ -262,79 +262,104 @@ def qr(a, mode="reduced"):
   return _qr_2d(a, mode)
 
 
+def _eigh_jacobi_core(A, V, w, n, use_upper):
+  raise NotImplementedError("staged helper for compiled np.linalg.eigh")
+
+
+@register(_eigh_jacobi_core)
+def _eigh_jacobi_core_staged(el, A, V, w, n, use_upper):
+  from ..ndtypes import Float32
+  from ..syntax.ir import Assign, Const, Expr, RtCall, Var
+  from ..syntax.ops import ONE, I, cast
+
+  A = el.as_concrete(A)
+  V = el.as_concrete(V)
+  w = el.as_concrete(w)
+  fn_name = "eigh_jacobi_f32" if A.elt == Float32 else "eigh_jacobi_f64"
+  n_e = cast(n if isinstance(n, Expr) else Const(int(n), I), I)
+  uu_e = cast(use_upper if isinstance(use_upper, Expr) else Const(int(bool(use_upper)), I), I)
+  el.emit(
+    Assign(
+      Var("eigh_ok", I),
+      RtCall(
+        fn_name,
+        (A.buf, A.offset, ONE, V.buf, V.offset, ONE, w.buf, w.offset, ONE, n_e, uu_e),
+        I,
+        pure=False,
+      ),
+    )
+  )
+  for arr in (A, V, w):
+    el.record_store(arr)
+  return None
+
+
+def _svd_tall_core(B, V, S, U, cand, m, n, u_cols, compute_uv):
+  raise NotImplementedError("staged helper for compiled np.linalg.svd")
+
+
+@register(_svd_tall_core)
+def _svd_tall_core_staged(el, B, V, S, U, cand, m, n, u_cols, compute_uv):
+  from ..ndtypes import Float32
+  from ..syntax.ir import Assign, Const, Expr, RtCall, Var
+  from ..syntax.ops import ONE, I, cast
+
+  B = el.as_concrete(B)
+  V = el.as_concrete(V)
+  S = el.as_concrete(S)
+  U = el.as_concrete(U)
+  cand = el.as_concrete(cand)
+  fn_name = "svd_tall_f32" if B.elt == Float32 else "svd_tall_f64"
+  m_e = cast(m if isinstance(m, Expr) else Const(int(m), I), I)
+  n_e = cast(n if isinstance(n, Expr) else Const(int(n), I), I)
+  uc_e = cast(u_cols if isinstance(u_cols, Expr) else Const(int(u_cols), I), I)
+  cu_e = cast(compute_uv if isinstance(compute_uv, Expr) else Const(int(bool(compute_uv)), I), I)
+  el.emit(
+    Assign(
+      Var("svd_ok", I),
+      RtCall(
+        fn_name,
+        (
+          B.buf,
+          B.offset,
+          ONE,
+          V.buf,
+          V.offset,
+          ONE,
+          S.buf,
+          S.offset,
+          ONE,
+          U.buf,
+          U.offset,
+          ONE,
+          cand.buf,
+          cand.offset,
+          ONE,
+          m_e,
+          n_e,
+          uc_e,
+          cu_e,
+        ),
+        I,
+        pure=False,
+      ),
+    )
+  )
+  for arr in (B, V, S, U, cand):
+    el.record_store(arr)
+  return None
+
+
 def _eigh_2d(a, UPLO="L"):
   if a.ndim != 2 or a.shape[0] != a.shape[1]:
     raise ValueError("eigh() expects a square 2-d matrix")
   n = a.shape[0]
-  af = _as_float_mat(a)
-  dt = af.dtype
-  A = np.empty((n, n), dtype=dt)
-  use_upper = UPLO == "U" or UPLO == "u"
-  for i in range(n):
-    A[i, i] = af[i, i]
-    for j in range(i + 1, n):
-      val = af[i, j] if use_upper else af[j, i]
-      A[i, j] = val
-      A[j, i] = val
-  V = np.eye(n, dtype=dt)
-  eps = dt.type(1e-7) if dt == np.float32 else dt.type(1e-15)
-  max_sweeps = 60
-  for _ in range(max_sweeps):
-    max_off = dt.type(0.0)
-    for p in range(n):
-      for q in range(p + 1, n):
-        apq = abs(A[p, q])
-        if apq > max_off:
-          max_off = apq
-    if max_off <= eps:
-      break
-    for p in range(n):
-      for q in range(p + 1, n):
-        apq = A[p, q]
-        if abs(apq) <= eps * dt.type(0.1):
-          continue
-        app = A[p, p]
-        aqq = A[q, q]
-        tau = (aqq - app) / (dt.type(2.0) * apq)
-        root = np.sqrt(dt.type(1.0) + tau * tau)
-        t = dt.type(1.0) / (tau + root) if tau >= 0.0 else dt.type(-1.0) / (-tau + root)
-        c = dt.type(1.0) / np.sqrt(dt.type(1.0) + t * t)
-        s = t * c
-        A[p, p] = app - t * apq
-        A[q, q] = aqq + t * apq
-        A[p, q] = dt.type(0.0)
-        A[q, p] = dt.type(0.0)
-        for r in range(n):
-          if r != p and r != q:
-            arp = A[r, p]
-            arq = A[r, q]
-            nrp = c * arp - s * arq
-            nrq = s * arp + c * arq
-            A[r, p] = nrp
-            A[p, r] = nrp
-            A[r, q] = nrq
-            A[q, r] = nrq
-        for r in range(n):
-          vrp = V[r, p]
-          vrq = V[r, q]
-          V[r, p] = c * vrp - s * vrq
-          V[r, q] = s * vrp + c * vrq
+  A = _as_float_mat(a)
+  dt = A.dtype
+  V = np.empty((n, n), dtype=dt)
   w = np.empty(n, dtype=dt)
-  for i in range(n):
-    w[i] = A[i, i]
-  for i in range(n):
-    best = i
-    for j in range(i + 1, n):
-      if w[j] < w[best]:
-        best = j
-    if best != i:
-      tw = w[i]
-      w[i] = w[best]
-      w[best] = tw
-      for r in range(n):
-        tv = V[r, i]
-        V[r, i] = V[r, best]
-        V[r, best] = tv
+  use_upper = 1 if (UPLO == "U" or UPLO == "u") else 0
+  _eigh_jacobi_core(A, V, w, n, use_upper)
   return w, V
 
 
@@ -355,140 +380,43 @@ def eigvalsh(a, UPLO="L"):
   return w
 
 
-def _svd_tall_inplace(B, full_matrices):
+def _svd_tall_inplace(B, full_matrices, compute_uv=True):
   """One-sided Hestenes Jacobi SVD mutating ``B`` (``m >= n``) in place; returns ``(U, S, Vt)``."""
   m, n = B.shape[0], B.shape[1]
   dt = B.dtype
-  V = np.eye(n, dtype=dt)
-  eps = dt.type(1e-6) if dt == np.float32 else dt.type(1e-14)
-  for _ in range(60):
-    converged = True
-    for p in range(n):
-      for q in range(p + 1, n):
-        alpha = dt.type(0.0)
-        beta = dt.type(0.0)
-        gamma = dt.type(0.0)
-        for i in range(m):
-          bp = B[i, p]
-          bq = B[i, q]
-          alpha = alpha + bp * bp
-          beta = beta + bq * bq
-          gamma = gamma + bp * bq
-        denom = np.sqrt(alpha * beta)
-        if denom == 0.0 or abs(gamma) <= eps * denom:
-          continue
-        converged = False
-        zeta = (beta - alpha) / (dt.type(2.0) * gamma)
-        root = np.sqrt(dt.type(1.0) + zeta * zeta)
-        t = dt.type(1.0) / (zeta + root) if zeta >= 0.0 else dt.type(-1.0) / (-zeta + root)
-        c = dt.type(1.0) / np.sqrt(dt.type(1.0) + t * t)
-        s = c * t
-        for i in range(m):
-          bp = B[i, p]
-          bq = B[i, q]
-          B[i, p] = c * bp - s * bq
-          B[i, q] = s * bp + c * bq
-        for i in range(n):
-          vp = V[i, p]
-          vq = V[i, q]
-          V[i, p] = c * vp - s * vq
-          V[i, q] = s * vp + c * vq
-    if converged:
-      break
-
   S = np.empty(n, dtype=dt)
-  for j in range(n):
-    nsq = dt.type(0.0)
-    for i in range(m):
-      nsq = nsq + B[i, j] * B[i, j]
-    S[j] = np.sqrt(nsq)
-
-  # Sort singular values descending
-  for i in range(n):
-    best = i
-    for j in range(i + 1, n):
-      if S[j] > S[best]:
-        best = j
-    if best != i:
-      ts = S[i]
-      S[i] = S[best]
-      S[best] = ts
-      for r in range(m):
-        tb = B[r, i]
-        B[r, i] = B[r, best]
-        B[r, best] = tb
-      for r in range(n):
-        tv = V[r, i]
-        V[r, i] = V[r, best]
-        V[r, best] = tv
-
-  u_cols = m if full_matrices else n
-  U = np.zeros((m, u_cols), dtype=dt)
-  tol = eps * (S[0] if n > 0 else dt.type(1.0))
-  n_valid = 0
-  for j in range(n):
-    if S[j] > tol:
-      inv_s = dt.type(1.0) / S[j]
-      for i in range(m):
-        U[i, j] = B[i, j] * inv_s
-      n_valid = j + 1
-  # Complete orthonormal basis for any zero singular vectors / extra full_matrices columns
-  for col in range(n_valid, u_cols):
-    best_e = 0
-    best_norm = dt.type(-1.0)
-    cand = np.zeros(m, dtype=dt)
-    for e in range(m):
-      for i in range(m):
-        cand[i] = dt.type(1.0) if i == e else dt.type(0.0)
-      for prev in range(col):
-        dot = dt.type(0.0)
-        for i in range(m):
-          dot = dot + U[i, prev] * cand[i]
-        for i in range(m):
-          cand[i] = cand[i] - dot * U[i, prev]
-      nsq = dt.type(0.0)
-      for i in range(m):
-        nsq = nsq + cand[i] * cand[i]
-      if nsq > best_norm:
-        best_norm = nsq
-        best_e = e
-    for i in range(m):
-      cand[i] = dt.type(1.0) if i == best_e else dt.type(0.0)
-    # Two-pass modified Gram-Schmidt for full orthogonality
-    for _ in range(2):
-      for prev in range(col):
-        dot = dt.type(0.0)
-        for i in range(m):
-          dot = dot + U[i, prev] * cand[i]
-        for i in range(m):
-          cand[i] = cand[i] - dot * U[i, prev]
-    nsq = dt.type(0.0)
-    for i in range(m):
-      nsq = nsq + cand[i] * cand[i]
-    inv_n = dt.type(1.0) / np.sqrt(nsq) if nsq > 0.0 else dt.type(0.0)
-    for i in range(m):
-      U[i, col] = cand[i] * inv_n
-
-  return U, S, V.T.copy()
+  if compute_uv:
+    u_cols = m if full_matrices else n
+    V = np.empty((n, n), dtype=dt)
+    U = np.empty((m, u_cols), dtype=dt)
+    cand = np.empty(m, dtype=dt)
+    _svd_tall_core(B, V, S, U, cand, m, n, u_cols, 1)
+    return U, S, V
+  V = np.empty(1, dtype=dt)
+  U = np.empty(1, dtype=dt)
+  cand = np.empty(1, dtype=dt)
+  _svd_tall_core(B, V, S, U, cand, m, n, 0, 0)
+  return U, S, V
 
 
 def _svd_2d(a, full_matrices=True, compute_uv=True):
-  af = _as_float_mat(a)
-  m, n = af.shape[0], af.shape[1]
+  if a.ndim != 2:
+    raise ValueError("linear algebra routine expects a 2-d array")
+  m, n = a.shape[0], a.shape[1]
+  dt = np.float32 if a.dtype == np.float32 else np.float64
   transposed = m < n
   wm = n if transposed else m
   wn = m if transposed else n
-  dt = af.dtype
   work = np.empty((wm, wn), dtype=dt)
   if transposed:
     for i in range(wm):
       for j in range(wn):
-        work[i, j] = af[j, i]
+        work[i, j] = dt.type(a[j, i])
   else:
     for i in range(wm):
       for j in range(wn):
-        work[i, j] = af[i, j]
-  U_w, S, Vt_w = _svd_tall_inplace(work, full_matrices)
+        work[i, j] = dt.type(a[i, j])
+  U_w, S, Vt_w = _svd_tall_inplace(work, full_matrices, compute_uv)
   if not compute_uv:
     return S
   u_cols = m if full_matrices else wn
@@ -691,6 +619,24 @@ def _eigh_2d_vjp(a, UPLO="L"):
   return (w, V), pullback
 
 
+@_adverbs.jvp_for(_eigh_2d)
+def _eigh_2d_jvp(a, UPLO, da, _duplo):
+  w, V = _eigh_2d(a, UPLO)
+  n = w.shape[0]
+  dt = w.dtype
+  daf = da.astype(dt)
+  da_sym = dt.type(0.5) * (daf + daf.T)
+  M = V.T @ da_sym @ V
+  idx = np.arange(n)
+  dw = np.sum(np.where(idx[:, None] == idx[None, :], M, dt.type(0.0)), axis=1)
+  diff = w[None, :] - w[:, None]
+  off = (idx[:, None] != idx[None, :]) & (np.abs(diff) > dt.type(1e-12))
+  safe_diff = np.where(off, diff, dt.type(1.0))
+  F = np.where(off, dt.type(1.0) / safe_diff, dt.type(0.0))
+  dV = V @ (F * M)
+  return (w, V), (dw, dV)
+
+
 @_adverbs.vjp_for(_svd_2d)
 def _svd_2d_vjp(a, full_matrices=True, compute_uv=True):
   U, S, Vt = _svd_2d(a, full_matrices, True)
@@ -730,6 +676,47 @@ def _svd_2d_vjp(a, full_matrices=True, compute_uv=True):
     return dA, None, None
 
   return (U, S, Vt), pullback
+
+
+@_adverbs.jvp_for(_svd_2d)
+def _svd_2d_jvp(a, full_matrices, compute_uv, da, _df, _dc):
+  U, S, Vt = _svd_2d(a, full_matrices, True)
+  m, n = a.shape[0], a.shape[1]
+  k = S.shape[0]
+  dt = S.dtype
+  daf = da.astype(dt)
+  U_k = U[:, :k]
+  Vt_k = Vt[:k, :]
+  P = U_k.T @ daf @ Vt_k.T
+  idx = np.arange(k)
+  dS = np.sum(np.where(idx[:, None] == idx[None, :], P, dt.type(0.0)), axis=1)
+  if not compute_uv:
+    return S, dS
+  s2 = S * S
+  diff = s2[None, :] - s2[:, None]
+  off = (idx[:, None] != idx[None, :]) & (np.abs(diff) > dt.type(1e-12))
+  safe_diff = np.where(off, diff, dt.type(1.0))
+  F = np.where(off, dt.type(1.0) / safe_diff, dt.type(0.0))
+  C_U = F * (P * S[None, :] + S[:, None] * P.T)
+  C_V = F * (S[:, None] * P + P.T * S[None, :])
+  s_inv = np.where(S > dt.type(1e-12), dt.type(1.0) / np.where(S > dt.type(1e-12), S, dt.type(1.0)), dt.type(0.0))
+  dU_perp = (daf @ Vt_k.T - U_k @ P) * s_inv[None, :]
+  dV_perp = (daf.T @ U_k - Vt_k.T @ P.T) * s_inv[None, :]
+  dU_k = U_k @ C_U + dU_perp
+  dVt_k = (Vt_k.T @ C_V + dV_perp).T
+  if full_matrices and m > k:
+    U_2 = U[:, k:]
+    dU_2 = -(U_k @ (dU_perp.T @ U_2))
+    dU = np.concatenate((dU_k, dU_2), axis=1)
+  else:
+    dU = dU_k
+  if full_matrices and n > k:
+    Vt_2 = Vt[k:, :]
+    dVt_2 = -((Vt_2 @ dV_perp) @ Vt_k)
+    dVt = np.concatenate((dVt_k, dVt_2), axis=0)
+  else:
+    dVt = dVt_k
+  return (U, S, Vt), (dU, dS, dVt)
 
 
 def _sym_upper(M):
