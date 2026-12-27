@@ -39,14 +39,35 @@ class RingBufferPlan:
   stage_var: str = "parakeet_stage"
   k_var: str = "parakeet_k0"
   drain_after_loop: bool = False
+  warp_specialized: bool = False
 
   @property
   def is_pipelined(self) -> bool:
     return self.in_stages >= 2 and self.barrier_kind in ("cp_async_group", "mbarrier")
 
   @property
+  def is_warp_specialized(self) -> bool:
+    return self.warp_specialized and self.in_stages >= 2 and self.barrier_kind == "mbarrier"
+
+  @property
   def cp_async_wait_group(self) -> int:
     return max(0, self.in_stages - 2)
+
+
+def mbarrier_smem_bytes(
+  in_stages: int,
+  *,
+  warp_specialized: bool = False,
+  acc_stages: int = 1,
+  uses_tmem: bool = False,
+) -> int:
+  """Return 16-byte-aligned SMEM metadata bytes required for ``mbarrier`` arrays."""
+  s_in = max(1, int(in_stages))
+  n_mbars = (2 * s_in) if warp_specialized else s_in
+  if warp_specialized and uses_tmem:
+    n_mbars += 2 * max(1, int(acc_stages))
+  raw = n_mbars * 8
+  return (raw + 15) & ~15
 
 
 def emit_cp_async_wait_call(wait_n: int) -> str:
@@ -262,4 +283,5 @@ __all__ = [
   "emit_ring_buffer_prefetch",
   "emit_ring_buffer_prologue",
   "emit_ring_buffer_wait_advance",
+  "mbarrier_smem_bytes",
 ]

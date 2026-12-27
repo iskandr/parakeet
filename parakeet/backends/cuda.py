@@ -32,7 +32,15 @@ from ..syntax import ir
 from ..target import TargetProfile, cuda_arch_capabilities
 from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
-from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, ParakeetCuKDesc, try_load_native_cuda_rt
+from .cuda_rt import (
+  MAX_BUFS,
+  MAX_SCALARS,
+  MAX_TILED_DIMS,
+  MAX_TMA_OPS,
+  MAX_VARIANTS,
+  ParakeetCuKDesc,
+  try_load_native_cuda_rt,
+)
 from .device import (
   SYNTHETIC_BASE,
   BoundPins,
@@ -518,6 +526,7 @@ __device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, 
 }
 #ifndef PARAKEET_CUDA_SIMULATE
 #define PARAKEET_EXTERN_SMEM(name) extern __shared__ __align__(16) float name[]
+#define PARAKEET_EXTERN_SMEM_ALIGNED(name, align_bytes) extern __shared__ __align__(align_bytes) float name[]
 #define PARAKEET_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
 #endif
 """
@@ -817,6 +826,136 @@ __device__ __forceinline__ void parakeet_mma_16x16x8_store(float*, const float[8
 #endif
 """
 
+_CUDA_PRELUDE_TMA_CLUSTER = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void parakeet_tma_prefetch_desc(const void* tmap) {
+  asm volatile("prefetch.tensormap [%0];\n" :: "l"(tmap));
+}
+__device__ __forceinline__ void parakeet_mbarrier_expect_tx(unsigned long long* mbar, unsigned int tx_bytes) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(s), "r"(tx_bytes) : "memory");
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(s) : "memory");
+}
+__device__ __forceinline__ void parakeet_fence_mbarrier_init_cluster() {
+  asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive_cluster(unsigned long long* mbar, unsigned int dst_cta_rank) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile(
+    "{\n"
+    "  .reg .u32 rem_addr;\n"
+    "  mapa.shared::cluster.u32 rem_addr, %0, %1;\n"
+    "  mbarrier.arrive.release.cluster.shared::cluster.b64 _, [rem_addr];\n"
+    "}\n"
+    :: "r"(s), "r"(dst_cta_rank) : "memory");
+}
+__device__ __forceinline__ void parakeet_tma_load_2d(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar) {
+  unsigned int dst_s, bar_s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(dst_s) : "l"(smem));
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(bar_s) : "l"(mbar));
+  asm volatile(
+    "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes "
+    "[%0], [%1, {%2, %3}], [%4];\n"
+    :: "r"(dst_s), "l"(tmap), "r"(c0), "r"(c1), "r"(bar_s) : "memory");
+}
+__device__ __forceinline__ void parakeet_tma_load_2d_mcast(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar, unsigned short cta_mask) {
+  unsigned int dst_s, bar_s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(dst_s) : "l"(smem));
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(bar_s) : "l"(mbar));
+  asm volatile(
+    "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster "
+    "[%0], [%1, {%2, %3}], [%4], %5;\n"
+    :: "r"(dst_s), "l"(tmap), "r"(c0), "r"(c1), "r"(bar_s), "h"(cta_mask) : "memory");
+}
+template <int N>
+__device__ __forceinline__ void parakeet_setmaxnreg_dec() {
+#if __CUDA_ARCH__ < 1200
+  asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" :: "n"(N));
+#endif
+}
+template <int N>
+__device__ __forceinline__ void parakeet_setmaxnreg_inc() {
+#if __CUDA_ARCH__ < 1200
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" :: "n"(N));
+#endif
+}
+__device__ __forceinline__ unsigned int parakeet_cluster_rank() {
+  unsigned int r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;\n" : "=r"(r));
+  return r;
+}
+__device__ __forceinline__ void parakeet_cluster_sync() {
+  asm volatile("barrier.cluster.arrive;\n barrier.cluster.wait;\n" ::: "memory");
+}
+__device__ __forceinline__ int parakeet_elect_one_sync() {
+  unsigned int pred = 0u;
+  asm volatile(
+    "{\n"
+    "  .reg .pred p;\n"
+    "  elect.sync _|p, 0xffffffff;\n"
+    "  selp.u32 %0, 1, 0, p;\n"
+    "}\n"
+    : "=r"(pred));
+  return (int)pred;
+}
+#else
+__device__ __forceinline__ void parakeet_tma_prefetch_desc(const void* tmap) { (void)tmap; }
+__device__ __forceinline__ void parakeet_mbarrier_expect_tx(unsigned long long* mbar, unsigned int tx_bytes) {
+  (void)mbar;
+  (void)tx_bytes;
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) { (void)mbar; }
+__device__ __forceinline__ void parakeet_fence_mbarrier_init_cluster() {}
+__device__ __forceinline__ void parakeet_mbarrier_arrive_cluster(unsigned long long* mbar, unsigned int dst_cta_rank) {
+  (void)mbar;
+  (void)dst_cta_rank;
+}
+__device__ __forceinline__ void parakeet_tma_load_2d(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar) {
+  (void)smem;
+  (void)tmap;
+  (void)c0;
+  (void)c1;
+  (void)mbar;
+}
+__device__ __forceinline__ void parakeet_tma_load_2d_mcast(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar, unsigned short cta_mask) {
+  (void)smem;
+  (void)tmap;
+  (void)c0;
+  (void)c1;
+  (void)mbar;
+  (void)cta_mask;
+}
+template <int N>
+__device__ __forceinline__ void parakeet_setmaxnreg_dec() {}
+template <int N>
+__device__ __forceinline__ void parakeet_setmaxnreg_inc() {}
+__device__ __forceinline__ unsigned int parakeet_cluster_rank() { return 0u; }
+__device__ __forceinline__ void parakeet_cluster_sync() { __syncthreads(); }
+__device__ __forceinline__ int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
+#endif
+__device__ __forceinline__ void parakeet_bar_sync(int bar_id, int count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("bar.sync %0, %1;\n" :: "r"(bar_id), "r"(count) : "memory");
+#else
+  (void)bar_id;
+  (void)count;
+  __syncthreads();
+#endif
+}
+#endif
+"""
+
 _CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
   runtime_c.HELPERS_INT,
   runtime_c.HELPERS_BITOPS,
@@ -832,6 +971,7 @@ _CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
   _CUDA_PRELUDE_FLOORDIV,
   _CUDA_PRELUDE_SHFL_ATOMIC,
   _CUDA_PRELUDE_MMA_CPASYNC,
+  _CUDA_PRELUDE_TMA_CLUSTER,
 )
 
 PRELUDE = (
@@ -851,6 +991,7 @@ PRELUDE = (
   + _CUDA_PRELUDE_FAIL_AND_MACROS
   + _CUDA_PRELUDE_SHFL_ATOMIC
   + _CUDA_PRELUDE_MMA_CPASYNC
+  + _CUDA_PRELUDE_TMA_CLUSTER
 )
 
 _PK_IDENT_RE = re.compile(r"\b(?:parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b")
@@ -1039,10 +1180,12 @@ SIM_SHIM_TILED = r"""
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __device__ static
@@ -1051,6 +1194,7 @@ using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __shared__ static
 #define __align__(n) alignas(n)
 #define PARAKEET_EXTERN_SMEM(name) alignas(16) static float name[65536]
+#define PARAKEET_EXTERN_SMEM_ALIGNED(name, align_bytes) alignas(align_bytes) static float name[65536]
 #define PARAKEET_LAUNCH_BOUNDS(t, b)
 struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
@@ -1126,17 +1270,33 @@ struct parakeet_sim_barrier_t {
       cv.wait(lk, [&] { return gen != g; });
     }
   }
+  void wait_count(long long n) {
+    if (n <= 1) return;
+    std::unique_lock<std::mutex> lk(m);
+    long long g = gen;
+    if (++count == n) {
+      count = 0;
+      ++gen;
+      cv.notify_all();
+    } else {
+      cv.wait(lk, [&] { return gen != g; });
+    }
+  }
 };
 static parakeet_sim_barrier_t parakeet_sim_barrier;
-static parakeet_sim_barrier_t parakeet_sim_warp_barriers[8];
+static parakeet_sim_barrier_t parakeet_sim_warp_barriers[32];
+static parakeet_sim_barrier_t parakeet_sim_named_barriers[16];
 static inline void __syncthreads() { parakeet_sim_barrier.wait(); }
+static inline void parakeet_bar_sync(int bar_id, int count) {
+  parakeet_sim_named_barriers[bar_id & 15].wait_count((long long)count);
+}
 static inline void __syncwarp(unsigned int mask = 0xffffffffu) {
   (void)mask;
-  parakeet_sim_warp_barriers[(threadIdx.x >> 5) & 7].wait();
+  parakeet_sim_warp_barriers[(threadIdx.x >> 5) & 31].wait();
 }
 static inline unsigned int parakeet_ballot_sync(int pred) {
-  static unsigned int parakeet_ballot_buf[8][32];
-  int w = (int)((threadIdx.x >> 5) & 7u);
+  static unsigned int parakeet_ballot_buf[32][32];
+  int w = (int)((threadIdx.x >> 5) & 31u);
   int l = (int)(threadIdx.x & 31u);
   parakeet_ballot_buf[w][l] = pred ? (1u << l) : 0u;
   __syncwarp();
@@ -1172,8 +1332,8 @@ static inline int parakeet_syncthreads_and(int pred) {
 }
 template <typename T>
 static inline T parakeet_shfl_down(T v, int delta) {
-  static T parakeet_shfl_buf[8][32];
-  int w = (int)((threadIdx.x >> 5) & 7u);
+  static T parakeet_shfl_buf[32][32];
+  int w = (int)((threadIdx.x >> 5) & 31u);
   int l = (int)(threadIdx.x & 31u);
   parakeet_shfl_buf[w][l] = v;
   __syncwarp();
@@ -1183,8 +1343,8 @@ static inline T parakeet_shfl_down(T v, int delta) {
 }
 template <typename T>
 static inline T parakeet_shfl_up(T v, int delta) {
-  static T parakeet_shfl_up_buf[8][32];
-  int w = (int)((threadIdx.x >> 5) & 7u);
+  static T parakeet_shfl_up_buf[32][32];
+  int w = (int)((threadIdx.x >> 5) & 31u);
   int l = (int)(threadIdx.x & 31u);
   parakeet_shfl_up_buf[w][l] = v;
   __syncwarp();
@@ -1215,8 +1375,8 @@ static inline T parakeet_load_coherent(const T* p) {
 }
 template <typename T>
 static inline T parakeet_shfl_xor(T v, int lane_mask) {
-  static T parakeet_shfl_buf[8][32];
-  int w = (int)((threadIdx.x >> 5) & 7u), l = (int)(threadIdx.x & 31u);
+  static T parakeet_shfl_buf[32][32];
+  int w = (int)((threadIdx.x >> 5) & 31u), l = (int)(threadIdx.x & 31u);
   __syncwarp();
   parakeet_shfl_buf[w][l] = v;
   __syncwarp();
@@ -1226,8 +1386,8 @@ static inline T parakeet_shfl_xor(T v, int lane_mask) {
 }
 template <typename T>
 static inline T parakeet_shfl_bcast(T v, int src_lane) {
-  static T parakeet_bcast_buf[8][32];
-  int w = (int)((threadIdx.x >> 5) & 7u);
+  static T parakeet_bcast_buf[32][32];
+  int w = (int)((threadIdx.x >> 5) & 31u);
   int l = (int)(threadIdx.x & 31u);
   parakeet_bcast_buf[w][l] = v;
   __syncwarp();
@@ -1243,20 +1403,131 @@ static inline void parakeet_cp_async_wait() {}
 static inline void parakeet_cp_async_wait_1() {}
 template <int N>
 static inline void parakeet_cp_async_wait_n() {}
+struct ParakeetSimMbar {
+  unsigned int init_count = 1u;
+  unsigned int pending = 1u;
+  unsigned int tx_pending = 0u;
+  unsigned int phase = 0u;
+};
+struct ParakeetSimTmaDesc {
+  const uint8_t* base;
+  int64_t dim0;
+  int64_t dim1;
+  int64_t stride1_bytes;
+  int32_t elem_bytes;
+  int32_t box0;
+  int32_t box1;
+  int32_t swizzle_enum;
+  int32_t elem_stride0;
+  int32_t elem_stride1;
+};
+static std::mutex parakeet_sim_mbar_mtx;
+static std::condition_variable parakeet_sim_mbar_cv;
+static std::unordered_map<const void*, ParakeetSimMbar> parakeet_sim_mbars;
+static inline void parakeet_sim_mbar_maybe_flip(ParakeetSimMbar& st) {
+  if (st.pending == 0u && st.tx_pending == 0u) {
+    st.phase ^= 1u;
+    st.pending = st.init_count;
+    parakeet_sim_mbar_cv.notify_all();
+  }
+}
 static inline void parakeet_mbarrier_init(unsigned long long* mbar, unsigned int count) {
-  (void)count;
-  *mbar = 0ULL;
-}
-static inline void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
-  (void)mbar;
-}
-static inline void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
-  (void)mbar;
-  (void)phase;
+  std::lock_guard<std::mutex> lk(parakeet_sim_mbar_mtx);
+  ParakeetSimMbar st;
+  st.init_count = count > 0u ? count : 1u;
+  st.pending = st.init_count;
+  st.tx_pending = 0u;
+  st.phase = 0u;
+  parakeet_sim_mbars[(const void*)mbar] = st;
+  *mbar = 1ULL;
 }
 static inline void parakeet_mbarrier_inval(unsigned long long* mbar) {
-  (void)mbar;
+  std::lock_guard<std::mutex> lk(parakeet_sim_mbar_mtx);
+  parakeet_sim_mbars.erase((const void*)mbar);
+  *mbar = 0ULL;
+  parakeet_sim_mbar_cv.notify_all();
 }
+static inline void parakeet_mbarrier_arrive(unsigned long long* mbar) {
+  std::lock_guard<std::mutex> lk(parakeet_sim_mbar_mtx);
+  auto it = parakeet_sim_mbars.find((const void*)mbar);
+  if (it != parakeet_sim_mbars.end()) {
+    if (it->second.pending > 0u) --it->second.pending;
+    parakeet_sim_mbar_maybe_flip(it->second);
+  }
+}
+static inline void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
+  parakeet_mbarrier_arrive(mbar);
+}
+static inline void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
+  std::unique_lock<std::mutex> lk(parakeet_sim_mbar_mtx);
+  parakeet_sim_mbar_cv.wait(lk, [&]() {
+    auto it = parakeet_sim_mbars.find((const void*)mbar);
+    return it == parakeet_sim_mbars.end() || it->second.phase != phase;
+  });
+}
+static inline void parakeet_tma_prefetch_desc(const void* tmap) { (void)tmap; }
+static inline void parakeet_mbarrier_expect_tx(unsigned long long* mbar, unsigned int tx_bytes) {
+  std::lock_guard<std::mutex> lk(parakeet_sim_mbar_mtx);
+  auto it = parakeet_sim_mbars.find((const void*)mbar);
+  if (it != parakeet_sim_mbars.end()) {
+    it->second.tx_pending += tx_bytes;
+    if (it->second.pending > 0u) --it->second.pending;
+    parakeet_sim_mbar_maybe_flip(it->second);
+  }
+}
+static inline void parakeet_fence_mbarrier_init_cluster() {}
+static inline void parakeet_mbarrier_arrive_cluster(unsigned long long* mbar, unsigned int dst_cta_rank) {
+  (void)mbar;
+  (void)dst_cta_rank;
+}
+static inline void parakeet_tma_load_2d(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar) {
+  if (tmap && smem) {
+    const ParakeetSimTmaDesc* d = (const ParakeetSimTmaDesc*)tmap;
+    uint8_t* dst = (uint8_t*)smem;
+    const int eb = d->elem_bytes;
+    const int b0 = d->box0;
+    const int b1 = d->box1;
+    const int row_bytes = b0 * eb;
+    const int es0 = d->elem_stride0 > 0 ? d->elem_stride0 : 1;
+    const int es1 = d->elem_stride1 > 0 ? d->elem_stride1 : 1;
+    for (int r = 0; r < b1; ++r) {
+      const int64_t gr = (int64_t)c1 + (int64_t)r * (int64_t)es1;
+      for (int c = 0; c < b0; ++c) {
+        const int64_t gc = (int64_t)c0 + (int64_t)c * (int64_t)es0;
+        int bc = c * eb;
+        if (d->swizzle_enum == 1) bc ^= (((r >> 2) & 1) << 4);
+        else if (d->swizzle_enum == 2) bc ^= (((r >> 1) & 3) << 4);
+        else if (d->swizzle_enum == 3) bc ^= ((r & 7) << 4);
+        uint8_t* out_p = dst + (size_t)r * (size_t)row_bytes + (size_t)bc;
+        if (d->base && gr >= 0 && gr < d->dim1 && gc >= 0 && gc < d->dim0) {
+          std::memcpy(out_p, d->base + gr * d->stride1_bytes + gc * eb, (size_t)eb);
+        } else {
+          std::memset(out_p, 0, (size_t)eb);
+        }
+      }
+    }
+    const unsigned int tx = (unsigned int)(row_bytes * b1);
+    std::lock_guard<std::mutex> lk(parakeet_sim_mbar_mtx);
+    auto it = parakeet_sim_mbars.find((const void*)mbar);
+    if (it != parakeet_sim_mbars.end()) {
+      it->second.tx_pending = (it->second.tx_pending >= tx) ? (it->second.tx_pending - tx) : 0u;
+      parakeet_sim_mbar_maybe_flip(it->second);
+    }
+  }
+}
+static inline void parakeet_tma_load_2d_mcast(
+    void* smem, const void* tmap, int c0, int c1, unsigned long long* mbar, unsigned short cta_mask) {
+  (void)cta_mask;
+  parakeet_tma_load_2d(smem, tmap, c0, c1, mbar);
+}
+template <int N>
+static inline void parakeet_setmaxnreg_dec() {}
+template <int N>
+static inline void parakeet_setmaxnreg_inc() {}
+static inline unsigned int parakeet_cluster_rank() { return 0u; }
+static inline void parakeet_cluster_sync() { __syncthreads(); }
+static inline int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 static inline unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int u;
@@ -1269,9 +1540,9 @@ static inline void parakeet_mma_m16n8k8_tf32(
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
     unsigned int b0, unsigned int b1,
     float c0, float c1, float c2, float c3) {
-  static float sm_a[8][16][8];
-  static float sm_b[8][8][8];
-  int w = (int)((threadIdx.x >> 5) & 7u);
+  static float sm_a[32][16][8];
+  static float sm_b[32][8][8];
+  int w = (int)((threadIdx.x >> 5) & 31u);
   int lane = (int)(threadIdx.x & 31u);
   int grp = lane >> 2;
   int tid = lane & 3;
@@ -2453,14 +2724,26 @@ class CuPyDriver:
     return kernel
 
   def compile_variant(self, plan: KernelPlan, var_idx: int):
-    """Compile a single deferred tiled variant (or ``plan`` itself when ``var_idx < 0``)
+    """Compile a single deferred tiled variant (``var_idx == -2`` compiles
+    ``non_cluster_fallback``, other ``var_idx < 0`` compiles ``plan`` itself)
     on demand, reusing the alpha-canonical memory and disk binary cache."""
     mode = self._effective_compiler()
+    tiled_meta = plan.extra.get("tiled") or {}
+    if var_idx == -2:
+      fb = tiled_meta.get("non_cluster_fallback")
+      if fb is None:
+        return None
+      if fb.get("compiled") is not None:
+        return fb["compiled"]
+      fb_src = _materialize_variant_source(fb)
+      if not fb_src:
+        return None
+      fb["compiled"] = self.compile(plan, source=fb_src, arch_accelerated=bool(fb.get("arch_accelerated", False)))
+      return fb["compiled"]
     if var_idx < 0:
       if plan.compiled is None:
         plan.compiled = self.compile(plan)
       return plan.compiled
-    tiled_meta = plan.extra.get("tiled") or {}
     variants = tiled_meta.get("variants") or ()
     if var_idx >= len(variants):
       if plan.compiled is None:
@@ -2889,6 +3172,9 @@ class CuPyDriver:
     *,
     block_threads: int | None = None,
     shared_mem: int = 0,
+    grid_3d: tuple[int, int, int] | None = None,
+    cluster_dim: tuple[int, int, int] | None = None,
+    native_rt=None,
   ) -> None:
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
@@ -2896,6 +3182,48 @@ class CuPyDriver:
       smem = int(shared_mem if shared_mem > 0 else _plan_dynamic_smem(plan))
       if smem > 0:
         self._set_func_max_smem(kernel, smem)
+      if cluster_dim is not None and any(int(c) > 1 for c in cluster_dim):
+        cx, cy, cz = (int(cluster_dim[0]), int(cluster_dim[1]), int(cluster_dim[2]))
+        gx, gy, gz = grid_3d if grid_3d is not None else (int(n), 1, 1)
+        fn_ptr = _cu_fn_ptr(kernel)
+        if native_rt is None or not native_rt.has_cluster_launch or not fn_ptr:
+          raise RuntimeError("Cluster launch requested without cuLaunchKernelEx support")
+        keep = []
+        kargs = (ctypes.c_void_p * len(args))()
+        for i, a in enumerate(args):
+          if hasattr(a, "data") and hasattr(a.data, "ptr"):
+            box = ctypes.c_uint64(int(a.data.ptr))
+            keep.append(box)
+            kargs[i] = ctypes.addressof(box)
+          elif isinstance(a, np.generic):
+            arr_box = np.array([a])
+            keep.append(arr_box)
+            kargs[i] = arr_box.ctypes.data
+          elif isinstance(a, bool):
+            box = ctypes.c_bool(a)
+            keep.append(box)
+            kargs[i] = ctypes.addressof(box)
+          elif isinstance(a, float):
+            sc_idx = i - 2
+            if 0 <= sc_idx < len(plan.scalars) and plan.scalars[sc_idx].type.bits == 32:
+              box = ctypes.c_float(a)
+            else:
+              box = ctypes.c_double(a)
+            keep.append(box)
+            kargs[i] = ctypes.addressof(box)
+          else:
+            box = ctypes.c_int64(int(a))
+            keep.append(box)
+            kargs[i] = ctypes.addressof(box)
+        stream_ptr = int(self.cp.cuda.get_current_stream().ptr)
+        rc = int(
+          native_rt.lib.parakeet_cu_launch_cluster_ex_py(
+            ctypes.c_void_p(int(fn_ptr)), gx, gy, gz, thr, smem, ctypes.c_void_p(stream_ptr), kargs, cx, cy, cz
+          )
+        )
+        if rc != 0:
+          raise RuntimeError(f"cuLaunchKernelEx cluster launch failed (rc={rc})")
+        return
       kernel((n,), (thr,), tuple(args), shared_mem=smem)
       return
     grid = (n + BLOCK - 1) // BLOCK
@@ -2956,7 +3284,7 @@ class SimulatorDriver:
         return path
     raise BackendUnavailable("the CUDA simulator needs a C++ compiler (c++, g++ or clang++) on PATH")
 
-  def compile(self, plan: KernelPlan, source: str | None = None):
+  def compile(self, plan: KernelPlan, source: str | None = None, *, tma_params: tuple[str, ...] | None = None):
     em = CudaEmitter()
     casts = ["*(long long*)a[0]", "*(long long*)a[1]"]
     k = 2
@@ -2968,6 +3296,12 @@ class SimulatorDriver:
     for v in plan.bufs:
       casts.append(f"({em.ctype(v.type.elt)}*)a[{k}]")
       k += 1
+    if tma_params is None:
+      tiled_m = plan.extra.get("tiled") or {}
+      tma_params = tuple(tiled_m.get("tma_descriptor_params") or ()) if source is None else ()
+    for _ in tma_params:
+      casts.append(f"(const void*)a[{k}]")
+      k += 1
     src_body = plan.source if source is None else source
     if plan.extra.get("tiled") is not None:
       trampoline = (
@@ -2977,7 +3311,8 @@ class SimulatorDriver:
         "  gridDim.x = (unsigned int)grid;\n"
         "  blockDim.x = (unsigned int)block;\n"
         "  parakeet_sim_barrier.init(block);\n"
-        "  for (int w = 0; w < 8; ++w) parakeet_sim_warp_barriers[w].init(block >= 32 ? 32 : block);\n"
+        "  for (int w = 0; w < 32; ++w) parakeet_sim_warp_barriers[w].init(block >= 32 ? 32 : block);\n"
+        "  for (int nb = 0; nb < 16; ++nb) parakeet_sim_named_barriers[nb].init(0);\n"
         "  std::vector<std::thread> threads;\n"
         "  threads.reserve((size_t)block);\n"
         "  for (long long t = 0; t < block; t++) {\n"
@@ -3080,8 +3415,13 @@ class SimulatorDriver:
     *,
     block_threads: int | None = None,
     shared_mem: int = 0,
+    grid_3d: tuple[int, int, int] | None = None,
+    cluster_dim: tuple[int, int, int] | None = None,
+    native_rt=None,
   ) -> None:
-    _ = shared_mem
+    _ = (shared_mem, grid_3d, native_rt)
+    if cluster_dim is not None and any(int(c) > 1 for c in cluster_dim):
+      raise RuntimeError("SimulatorDriver cannot execute multi-CTA cluster launches; select non_cluster_fallback")
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
       thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
@@ -3093,6 +3433,9 @@ class SimulatorDriver:
     for i, a in enumerate(args):
       if isinstance(a, np.ndarray):
         ptrs[i] = a.ctypes.data
+      elif isinstance(a, ctypes.Structure):
+        keep.append(a)
+        ptrs[i] = ctypes.addressof(a)
       else:
         box = np.array([a])
         keep.append(box)
@@ -3109,6 +3452,23 @@ class SimulatorDriver:
 
   def read(self, dev) -> np.ndarray:
     return dev
+
+
+class _SimTmaDesc(ctypes.Structure):
+  """Matches ``struct ParakeetSimTmaDesc`` in ``SIM_SHIM_TILED`` field-for-field."""
+
+  _fields_ = [
+    ("base", ctypes.c_void_p),
+    ("dim0", ctypes.c_int64),
+    ("dim1", ctypes.c_int64),
+    ("stride1_bytes", ctypes.c_int64),
+    ("elem_bytes", ctypes.c_int32),
+    ("box0", ctypes.c_int32),
+    ("box1", ctypes.c_int32),
+    ("swizzle_enum", ctypes.c_int32),
+    ("elem_stride0", ctypes.c_int32),
+    ("elem_stride1", ctypes.c_int32),
+  ]
 
 
 class _PkBuf(ctypes.Structure):
@@ -3382,7 +3742,8 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
     tiled_meta = p.extra.get("tiled")
     if tiled_meta is not None:
       shape = tiled_meta["shape"]
-      if len(shape) > MAX_TILED_DIMS:
+      tma_ops = tiled_meta.get("tma_operands") or ()
+      if len(shape) > MAX_TILED_DIMS or len(tma_ops) > MAX_TMA_OPS:
         d.cu_fn = 0
         continue
       d.is_tiled = 1
@@ -3507,6 +3868,43 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
             pass
         nv += 1
       d.n_variants = nv
+      launch_cluster = tiled_meta.get("launch_cluster")
+      if isinstance(launch_cluster, (tuple, list)) and len(launch_cluster) == 3:
+        d.cluster_x = int(launch_cluster[0])
+        d.cluster_y = int(launch_cluster[1])
+        d.cluster_z = int(launch_cluster[2])
+      fb_meta = tiled_meta.get("non_cluster_fallback")
+      if isinstance(fb_meta, dict):
+        fb_ptr = _cu_fn_ptr(fb_meta.get("compiled")) if fb_meta.get("compiled") is not None else 0
+        d.non_cluster_fn = int(fb_ptr or 0)
+        d.non_cluster_threads = int(fb_meta.get("threads", BLOCK_THREADS))
+        d.non_cluster_smem = int(fb_meta.get("dynamic_smem_bytes", 0))
+        d.non_cluster_bm = int(fb_meta.get("bm", d.bm))
+        d.non_cluster_bn = int(fb_meta.get("bn", d.bn))
+      d.n_tma_ops = len(tma_ops)
+      for ti, op in enumerate(tma_ops):
+        td = d.tma_ops[ti]
+        td.buf_idx = int(op["buf_idx"])
+        td.dtype_enum = int(op["dtype_enum"])
+        td.elem_bytes = int(op["elem_bytes"])
+        td.swizzle_enum = int(op["swizzle_enum"])
+        td.box0 = int(op["box0"])
+        td.box1 = int(op["box1"])
+        d0_k, d0_v = op["dim0"]
+        td.dim0_is_var = 1 if d0_k == "v" else 0
+        td.dim0_val = int(getattr(cls, d0_v).offset if d0_k == "v" else d0_v)
+        d1_k, d1_v = op["dim1"]
+        td.dim1_is_var = 1 if d1_k == "v" else 0
+        td.dim1_val = int(getattr(cls, d1_v).offset if d1_k == "v" else d1_v)
+        st_k, st_v = op["stride1"]
+        td.stride_is_var = 1 if st_k == "v" else 0
+        td.stride_val = int(getattr(cls, st_v).offset if st_k == "v" else st_v)
+        off_k, off_v = op.get("offset", ("c", 0))
+        td.offset_is_var = 1 if off_k == "v" else 0
+        td.offset_val = int(getattr(cls, off_v).offset if off_k == "v" else off_v)
+        es = op.get("elem_strides", (1, 1))
+        td.elem_stride0 = int(es[0])
+        td.elem_stride1 = int(es[1]) if len(es) > 1 else 1
     else:
       d.is_tiled = 0
       d.block_threads = BLOCK
@@ -3565,16 +3963,35 @@ class CudaDevice(DeviceBase):
     self.lt_calls = 0
     self._last_phase1_stats = (0, 0, 0, 0)
     self._last_dag_parallel_nodes = 0
+    self._tma_dev_bufs: dict = {}
     super().__init__()
     self._py_callback_addr = self.callback_address
     if self._native is not None:
       self._native.lib.parakeet_cu_set_fallback(self._py_callback_addr)
       self.callback_address = self._native.dispatch_address
 
+  @property
+  def has_cluster_launch(self) -> bool:
+    """Return True if the active native CUDA driver exposes ``cuLaunchKernelEx``."""
+    return self._native is not None and self._native.has_cluster_launch
+
+  @property
+  def has_tma(self) -> bool:
+    """Return True if the active native CUDA driver exposes ``cuTensorMapEncodeTiled``."""
+    return self._native is not None and self._native.has_tma
+
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
     """Release idle cached GPU scratch arenas, Split-K workspaces, freelist blocks,
     and CuPy memory pool blocks so subsequent workloads are not starved of VRAM."""
     freed = 0
+    tma_bufs = getattr(self, "_tma_dev_bufs", None)
+    if tma_bufs and (allow_active or not self._state.stack):
+      if not self.simulated:
+        try:
+          self.sync()
+        except Exception:  # noqa: BLE001
+          pass
+      tma_bufs.clear()
     if self._native is not None and (allow_active or not self._state.stack):
       freed += self._native.release_cached_arenas(allow_active=allow_active)
     if not self.simulated and (allow_active or not self._state.stack):
@@ -3764,7 +4181,11 @@ class CudaDevice(DeviceBase):
           for ki in range(n_k):
             if kernels[ki].device is plan:
               kd = descs_arr[ki]
-              if var_idx >= 0 and var_idx < kd.n_variants:
+              if var_idx == -2:
+                kd.non_cluster_fn = int(fn_ptr)
+                if set_smem is not None and kd.non_cluster_smem > 0:
+                  set_smem(int(fn_ptr), int(kd.non_cluster_smem))
+              elif var_idx >= 0 and var_idx < kd.n_variants:
                 kd.var_fn[var_idx] = int(fn_ptr)
                 if var_idx == 0 and not kd.cu_fn:
                   kd.cu_fn = int(fn_ptr)
@@ -4201,6 +4622,12 @@ class CudaDevice(DeviceBase):
     launch_kernel = plan.compiled
     launch_threads: int | None = None
     launch_smem = 0
+    tiled_m = 0
+    tiled_n = 0
+    tiled_batch = 1
+    tiled_nb_m = 0
+    tiled_nb_n = 0
+    using_primary_tiled = False
 
     if tiled_spec is not None:
       bm, bn, dim_specs, sk_spec = tiled_spec
@@ -4311,16 +4738,29 @@ class CudaDevice(DeviceBase):
         else:
           with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
             v_aa = bool(best_v.get("arch_accelerated") or plan.extra.get("arch_accelerated"))
-            best_v["compiled"] = (
-              drv.compile(plan, source=vsrc, arch_accelerated=True)
-              if (v_aa and isinstance(drv, CuPyDriver))
-              else drv.compile(plan, source=vsrc)
-            )
+            if isinstance(drv, SimulatorDriver):
+              is_prim_var = (not variants) or (best_v is variants[0])
+              v_tma = tuple((plan.extra.get("tiled") or {}).get("tma_descriptor_params") or ()) if is_prim_var else ()
+              best_v["compiled"] = (
+                drv.compile(plan, source=vsrc, tma_params=v_tma) if v_tma else drv.compile(plan, source=vsrc)
+              )
+            elif v_aa and isinstance(drv, CuPyDriver):
+              best_v["compiled"] = drv.compile(plan, source=vsrc, arch_accelerated=True)
+            else:
+              best_v["compiled"] = drv.compile(plan, source=vsrc)
             if vsrc == plan.source and plan.compiled is None:
               plan.compiled = best_v["compiled"]
       launch_kernel = best_v["compiled"]
       launch_threads = int(best_v["threads"])
       launch_smem = int(best_v.get("dynamic_smem_bytes", 0))
+      tiled_m = m_dim
+      tiled_n = n_dim
+      tiled_batch = batch
+      eff_bm = int(best_v["bm"])
+      eff_bn = int(best_v["bn"])
+      tiled_nb_m = (m_dim + eff_bm - 1) // eff_bm
+      tiled_nb_n = (n_dim + eff_bn - 1) // eff_bn
+      using_primary_tiled = (not variants) or (best_v is variants[0])
       n = best_grid
       csize = 1
       if best_sk > 1:
@@ -4420,7 +4860,151 @@ class CudaDevice(DeviceBase):
             args[len(args) - n_bufs + b_i].fill(0)
       args[1] = np.int64(split_k_val)
 
-    drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
+    launch_cluster_dim: tuple[int, int, int] | None = None
+    launch_grid_3d: tuple[int, int, int] | None = None
+    if using_primary_tiled:
+      tiled_meta = plan.extra.get("tiled") or {}
+      lc = tiled_meta.get("launch_cluster")
+      cx, cy, cz = (
+        (int(lc[0]), int(lc[1]), int(lc[2])) if (isinstance(lc, (tuple, list)) and len(lc) == 3) else (1, 1, 1)
+      )
+      tma_operands = tiled_meta.get("tma_operands") or ()
+      need_cluster = cx > 1 or cy > 1 or cz > 1
+      need_tma = len(tma_operands) > 0
+      if need_cluster or need_tma:
+        can_cluster = (
+          (not self.simulated)
+          and self.has_cluster_launch
+          and split_k_val == 1
+          and tiled_nb_m > 0
+          and tiled_nb_n > 0
+          and tiled_batch > 0
+          and (tiled_nb_m % cx) == 0
+          and (tiled_nb_n % cy) == 0
+          and (tiled_batch % cz) == 0
+        )
+        tma_args: list = []
+        tma_ok = True
+        if need_tma:
+          if split_k_val != 1 or (need_cluster and not can_cluster):
+            tma_ok = False
+          else:
+            scalar_idx = {v.name: 2 + si for si, v in enumerate(plan.scalars)}
+            buf_arg_base = len(args) - n_bufs
+
+            def _resolve_tma_val(spec_pair):
+              knd, val = spec_pair
+              return int(args[scalar_idx[val]]) if knd == "v" else int(val)
+
+            for op in tma_operands:
+              bi = int(op["buf_idx"])
+              if bi < 0 or bi >= n_bufs:
+                tma_ok = False
+                break
+              eb = int(op["elem_bytes"])
+              d0 = _resolve_tma_val(op["dim0"])
+              d1 = _resolve_tma_val(op["dim1"])
+              st1 = _resolve_tma_val(op["stride1"])
+              off_e = _resolve_tma_val(op.get("offset", ("c", 0)))
+              es = tuple(int(x) for x in op.get("elem_strides", (1, 1)))
+              if d0 <= 0 or d1 <= 0 or st1 <= 0 or off_e < 0 or eb <= 0:
+                tma_ok = False
+                break
+              stride_b = st1 * eb
+              if stride_b < 16 or (stride_b & 15) != 0:
+                tma_ok = False
+                break
+              buf_dev = args[buf_arg_base + bi]
+              if self.simulated:
+                base_ptr = int(buf_dev.ctypes.data) + off_e * eb
+                if base_ptr <= 0 or (base_ptr & 15) != 0:
+                  tma_ok = False
+                  break
+                tma_args.append(
+                  _SimTmaDesc(
+                    base=base_ptr,
+                    dim0=d0,
+                    dim1=d1,
+                    stride1_bytes=stride_b,
+                    elem_bytes=eb,
+                    box0=int(op["box0"]),
+                    box1=int(op["box1"]),
+                    swizzle_enum=int(op["swizzle_enum"]),
+                    elem_stride0=es[0],
+                    elem_stride1=es[1] if len(es) > 1 else 1,
+                  )
+                )
+              else:
+                if not self.has_tma or self._native is None or not hasattr(buf_dev, "data"):
+                  tma_ok = False
+                  break
+                base_ptr = int(buf_dev.data.ptr) + off_e * eb
+                desc = self._native.tensor_map_cache.get_or_encode(
+                  base_ptr,
+                  (d0, d1),
+                  (stride_b,),
+                  op["dtype"],
+                  (int(op["box0"]), int(op["box1"])),
+                  op["swizzle"],
+                  element_strides=es,
+                )
+                if desc is None:
+                  tma_ok = False
+                  break
+                dev_tmap = self._tma_dev_bufs.get(desc.key)
+                if dev_tmap is None:
+                  dev_tmap = drv.to_device(np.frombuffer(desc.to_bytes(), dtype=np.uint8).copy())
+                  if len(self._tma_dev_bufs) >= 256:
+                    self.sync()
+                    self._tma_dev_bufs.clear()
+                  self._tma_dev_bufs[desc.key] = dev_tmap
+                tma_args.append(dev_tmap)
+        if (need_cluster and not can_cluster) or (need_tma and not tma_ok):
+          fb = tiled_meta.get("non_cluster_fallback")
+          if fb is None:
+            raise RuntimeError(
+              "Cluster- or TMA-dependent CUDA kernel requires non_cluster_fallback when "
+              "cluster launch or TMA tensor-map encoding is unavailable"
+            )
+          if fb.get("compiled") is None:
+            fb_src = _materialize_variant_source(fb)
+            if not fb_src:
+              raise RuntimeError("non_cluster_fallback kernel source is empty")
+            with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
+              fb_aa = bool(fb.get("arch_accelerated", False))
+              fb["compiled"] = (
+                drv.compile(plan, source=fb_src)
+                if isinstance(drv, SimulatorDriver)
+                else drv.compile(plan, source=fb_src, arch_accelerated=fb_aa)
+              )
+          launch_kernel = fb["compiled"]
+          launch_threads = int(fb["threads"])
+          launch_smem = int(fb.get("dynamic_smem_bytes", 0))
+          fb_bm = int(fb.get("bm", tiled_meta.get("bm", 1)))
+          fb_bn = int(fb.get("bn", tiled_meta.get("bn", 1)))
+          n = tiled_batch * ((tiled_m + fb_bm - 1) // fb_bm) * ((tiled_n + fb_bn - 1) // fb_bn) * split_k_val
+          launch_cluster_dim = None
+          launch_grid_3d = None
+        else:
+          args.extend(tma_args)
+          if need_cluster:
+            launch_cluster_dim = (cx, cy, cz)
+            launch_grid_3d = (tiled_nb_m, tiled_nb_n, tiled_batch)
+
+    if launch_cluster_dim is not None:
+      drv.launch(
+        launch_kernel,
+        plan,
+        n,
+        args,
+        block_threads=launch_threads,
+        shared_mem=launch_smem,
+        grid_3d=launch_grid_3d,
+        cluster_dim=launch_cluster_dim,
+        native_rt=self._native,
+      )
+    else:
+      drv.launch(launch_kernel, plan, n, args, block_threads=launch_threads, shared_mem=launch_smem)
     if lf_orig_out is not None and lf_ws is not None:
       spec = self._state.stack[-1].spec if self._state.stack else None
       drv.splitk_reduce(lf_orig_out, lf_ws, split_k_numel, split_k_val, spec)

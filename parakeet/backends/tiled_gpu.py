@@ -37,11 +37,23 @@ from ..transforms.contraction_layout import (
   match_matrix_unit_precision,
 )
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars, expr_types, used_vars
+from .cuda_rt import MAX_TMA_OPS
 from .device import KernelPlan
 from .gpu_pipeline import (
   RingBufferPlan,
   emit_ring_buffer_decls,
   emit_ring_buffer_loop,
+)
+from .gpu_tma import (
+  ClusterPlan,
+  TmaStageOperand,
+  WarpRolePlan,
+  choose_cluster_plan,
+  choose_warp_role_plan,
+  emit_warp_specialized_tma_pipeline,
+  extract_tma_2d_operand_meta,
+  stage_supports_tma,
+  tma_swizzle_for_bytes,
 )
 
 BLOCK_THREADS = 256  # 16 x 16 threads per block / threadgroup for general SIMT tiled kernels
@@ -1150,6 +1162,54 @@ def _plan_cuda_wmma_pipeline(
   )
 
 
+def _plan_tma_cluster_for_shared_tile(
+  plan: ir.SharedTilePlan,
+  profile: TargetProfile | None,
+  bm: int,
+  bn: int,
+  threads: int,
+  stage_checks: list[tuple[ir.TileStage, tuple[ir.Var, list[ir.Stmt], ir.Expr] | None, int, int, int]],
+  *,
+  allow_tmem: bool = False,
+) -> tuple[ClusterPlan, WarpRolePlan, bool] | None:
+  """Derive ``(ClusterPlan, WarpRolePlan, uses_tma)`` for SM90+/SM100+ TMA targets.
+
+  Returns ``None`` on pre-Hopper / Metal / CPU targets so SM80 behavior is
+  untouched. When ``profile.async_copy_kind == "tma"``, validates every stage
+  via :func:`stage_supports_tma`; if any stage carries a fused prologue,
+  returns ``(ClusterPlan(1, 1), uniform_roles, False)`` for clean fallback.
+  """
+  if profile is None or profile.kind != "cuda" or profile.async_copy_kind != "tma":
+    return None
+  m_e, n_e = plan.shape[-2], plan.shape[-1]
+  tiles_m = max(1, (int(m_e.value) + bm - 1) // bm) if isinstance(m_e, ir.Const) else None
+  tiles_n = max(1, (int(n_e.value) + bn - 1) // bn) if isinstance(n_e, ir.Const) else None
+  tma_ok = (
+    bool(stage_checks)
+    and len(stage_checks) <= MAX_TMA_OPS
+    and all(
+      stage_supports_tma(
+        st,
+        uload,
+        tma_swizzle_for_bytes(fdim * ebytes),
+        box_shape=(fdim, sdim),
+        smem_elem_bytes=ebytes,
+      )
+      for st, uload, fdim, sdim, ebytes in stage_checks
+    )
+  )
+  if not tma_ok:
+    return ClusterPlan(1, 1), choose_warp_role_plan(None, default_threads=threads), False
+  cplan = choose_cluster_plan(profile, tiles_m=tiles_m, tiles_n=tiles_n, allow_2d=True)
+  wroles = choose_warp_role_plan(
+    profile,
+    default_threads=threads,
+    compute_warpgroups=max(1, (int(threads) // 32) // 4),
+    allow_tmem=allow_tmem,
+  )
+  return cplan, wroles, True
+
+
 def _generate_matrix_unit_kernel(
   loop: ir.ParLoop,
   plan: ir.SharedTilePlan,
@@ -1167,6 +1227,7 @@ def _generate_matrix_unit_kernel(
   mma_dtype: str = "float32",
   allow_blas: bool = True,
   profile: TargetProfile | None = None,
+  warp_specialized: bool = False,
 ) -> KernelPlan:
   """Generate a hardware matrix-unit block-tiled kernel:
 
@@ -1246,6 +1307,18 @@ def _generate_matrix_unit_kernel(
     b_unit = _extract_unit_stride_load(
       st_col, st_col.index[1] if b_col_major else st_col.index[0], expected_elt=expected_elt
     )
+    elem_bytes = 2 if is_half_mma else 4
+    tma_plan = _plan_tma_cluster_for_shared_tile(
+      plan,
+      profile,
+      bm,
+      bn,
+      threads,
+      [
+        (st_row, a_unit, a_fast, a_slow, elem_bytes),
+        (st_col, b_unit, b_fast, b_slow, elem_bytes),
+      ],
+    )
   else:
     bm, bn, bk = 64, 64, 16
     wm, wn, r_m, r_n, threads = 2, 2, 4, 4, MATRIX_UNIT_THREADS
@@ -1259,17 +1332,79 @@ def _generate_matrix_unit_kernel(
     warp_n = 32
     a_unit = None
     b_unit = None
+    elem_bytes = 4
+    tma_plan = None
+
+  scalars = [v for v in free if not isinstance(v.type, BufType)]
+  bufs = [v for v in free if isinstance(v.type, BufType)]
+  if max_buffers is not None and len(bufs) > max_buffers:
+    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
+
+  ws_tma_ops: tuple[dict, ...] = ()
+  use_ws_tma = False
+  if (
+    is_cuda
+    and warp_specialized
+    and len(plan.shape) == 2
+    and tma_plan is not None
+    and tma_plan[2]
+    and tma_plan[1].is_specialized
+    and a_unit is not None
+    and b_unit is not None
+  ):
+    a_tma_swiz = (
+      "128B"
+      if (is_half_mma and a_swiz_mode == 64 and a_fast * elem_bytes == 128)
+      else ("64B" if (is_half_mma and a_swiz_mode == 32 and a_fast * elem_bytes == 64) else "none")
+    )
+    b_tma_swiz = (
+      "128B"
+      if (is_half_mma and b_swiz_mode == 64 and b_fast * elem_bytes == 128)
+      else ("64B" if (is_half_mma and b_swiz_mode == 32 and b_fast * elem_bytes == 64) else "none")
+    )
+    op_a = extract_tma_2d_operand_meta(
+      st_row,
+      a_unit,
+      bufs,
+      scalars,
+      param_name="parakeet_tmap_a",
+      box_fast=a_fast,
+      box_slow=a_slow,
+      elem_dtype=mma_dtype,
+      swizzle_mode=a_tma_swiz,
+      d0_fast=a_col_major,
+    )
+    op_b = extract_tma_2d_operand_meta(
+      st_col,
+      b_unit,
+      bufs,
+      scalars,
+      param_name="parakeet_tmap_b",
+      box_fast=b_fast,
+      box_slow=b_slow,
+      elem_dtype=mma_dtype,
+      swizzle_mode=b_tma_swiz,
+      d0_fast=not b_col_major,
+    )
+    if op_a is not None and op_b is not None:
+      use_ws_tma = True
+      ws_tma_ops = (op_a, op_b)
+      if a_tma_swiz == "none":
+        a_swiz_mode = 0
+        a_stride = a_fast
+        a_size = a_slow * a_stride
+      if b_tma_swiz == "none":
+        b_swiz_mode = 0
+        b_stride = b_fast
+        b_size = b_slow * b_stride
+      if dynamic_smem_bytes > 0:
+        dynamic_smem_bytes = n_stages * (a_size + b_size) * elem_bytes
 
   bk_shift = bk.bit_length() - 1
   idx_t = "long long" if is_cuda else "long"
   sh_qual = "__shared__" if is_cuda else "threadgroup"
   barrier = "__syncthreads();" if is_cuda else "threadgroup_barrier(mem_flags::mem_threadgroup);"
   fail_zero = "0LL" if is_cuda else "0L"
-
-  scalars = [v for v in free if not isinstance(v.type, BufType)]
-  bufs = [v for v in free if isinstance(v.type, BufType)]
-  if max_buffers is not None and len(bufs) > max_buffers:
-    raise Unsupported(f"it uses {len(bufs)} arrays ({target} kernels are limited to {max_buffers})")
 
   for t in _plan_types(plan):
     em.ctype(t)
@@ -1290,6 +1425,8 @@ def _generate_matrix_unit_kernel(
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
     params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+    if use_ws_tma:
+      params += ["const void* parakeet_tmap_a", "const void* parakeet_tmap_b"]
     lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
   else:
     lines += ["struct parakeet_args {", "  long total;", "  long csize;"]
@@ -1313,9 +1450,21 @@ def _generate_matrix_unit_kernel(
 
   # Block / warp / SIMD-group coordinates (wm x wn warps, wn == 2)
   if is_cuda:
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    if use_ws_tma and tma_plan is not None and tma_plan[0].is_clustered:
+      lines.append(
+        f"  const {idx_t} parakeet_blk = ((({idx_t})blockIdx.z * ({idx_t})gridDim.y + ({idx_t})blockIdx.y) * ({idx_t})gridDim.x) + ({idx_t})blockIdx.x;"
+      )
+    else:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
-    lines.append(f"  const {idx_t} parakeet_sgid = parakeet_tid >> 5;")
+    if use_ws_tma and tma_plan is not None:
+      _ws_roles = tma_plan[1]
+      _ws_off = _ws_roles.epilogue_warp_range[0] if _ws_roles.uses_tmem else _ws_roles.compute_warp_range[0]
+      lines.append(
+        f"  const {idx_t} parakeet_sgid = ((parakeet_tid >> 5) >= {_ws_off}) ? ((parakeet_tid >> 5) - {_ws_off}) : 0;"
+      )
+    else:
+      lines.append(f"  const {idx_t} parakeet_sgid = parakeet_tid >> 5;")
     lines.append(f"  const {idx_t} parakeet_lane = parakeet_tid & 31;")
   else:
     lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
@@ -1360,9 +1509,21 @@ def _generate_matrix_unit_kernel(
     blk_expr = "parakeet_tile_blk"
   else:
     blk_expr = "parakeet_blk"
-  lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
+  if is_cuda and use_ws_tma and tma_plan is not None and tma_plan[0].is_clustered:
+    lines.append(
+      f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if split_k_enabled else '1'});"
+    )
+    lines.append(
+      f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
+    )
+    lines.append(
+      f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
+    )
+    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+  else:
+    lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
+    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+    lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
   if len(plan.shape) > 2:
     lines.append(f"  {idx_t} parakeet_bflat = parakeet_rem0 / parakeet_nb_m;")
     batch_dims = plan.shape[:-2]
@@ -1407,21 +1568,30 @@ def _generate_matrix_unit_kernel(
       idx_t=idx_t,
       barrier_stmt=barrier,
     )
+    tma_smem_align = (
+      1024 if (use_ws_tma and (a_swiz_mode in (32, 64) or b_swiz_mode in (32, 64))) else (128 if use_ws_tma else 16)
+    )
     if is_half_mma:
       if use_dyn_smem:
-        lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+        if use_ws_tma:
+          lines.append(f"  PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, {tma_smem_align});")
+        else:
+          lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
         lines.append("  unsigned short* parakeet_sh_a = (unsigned short*)parakeet_dyn_smem;")
         lines.append(f"  unsigned short* parakeet_sh_b = parakeet_sh_a + {n_stages * a_size};")
       else:
-        lines.append(f"  __align__(16) __shared__ unsigned short parakeet_sh_a[{n_stages}][{a_size}];")
-        lines.append(f"  __align__(16) __shared__ unsigned short parakeet_sh_b[{n_stages}][{b_size}];")
+        lines.append(f"  __align__({tma_smem_align}) __shared__ unsigned short parakeet_sh_a[{n_stages}][{a_size}];")
+        lines.append(f"  __align__({tma_smem_align}) __shared__ unsigned short parakeet_sh_b[{n_stages}][{b_size}];")
       lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
       lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
       lines.append("  __shared__ float parakeet_mma_a[8][16][16];")
       lines.append("  __shared__ float parakeet_mma_b[8][16][8];")
       lines.append("#endif")
     elif use_dyn_smem:
-      lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+      if use_ws_tma:
+        lines.append(f"  PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, {tma_smem_align});")
+      else:
+        lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
       lines.append("  float* parakeet_sh_a = parakeet_dyn_smem;")
       lines.append(f"  float* parakeet_sh_b = parakeet_dyn_smem + {n_stages * a_size};")
       if (not a_col_major) or b_col_major:
@@ -1429,13 +1599,14 @@ def _generate_matrix_unit_kernel(
         lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
         lines.append("#endif")
     else:
-      lines.append(f"  __align__(16) __shared__ float parakeet_sh_a[{n_stages}][{a_size}];")
-      lines.append(f"  __align__(16) __shared__ float parakeet_sh_b[{n_stages}][{b_size}];")
+      lines.append(f"  __align__({tma_smem_align}) __shared__ float parakeet_sh_a[{n_stages}][{a_size}];")
+      lines.append(f"  __align__({tma_smem_align}) __shared__ float parakeet_sh_b[{n_stages}][{b_size}];")
       if (not a_col_major) or b_col_major:
         lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
         lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
         lines.append("#endif")
-    emit_ring_buffer_decls(rb_plan, lines, "  ")
+    if not use_ws_tma:
+      emit_ring_buffer_decls(rb_plan, lines, "  ")
   else:
     lines.append(f"  {sh_qual} float parakeet_sh_a[{a_size}];")
     lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
@@ -1703,15 +1874,95 @@ def _generate_matrix_unit_kernel(
         lines.append(f"{pad_c}}}")
 
     assert rb_plan is not None
-    emit_ring_buffer_loop(
-      rb_plan,
-      _emit_ab_stage,
-      _emit_mma_compute,
-      lines,
-      pad="  ",
-      has_async_stage=(a_unit is not None or b_unit is not None),
-      single_stage_indexed=True,
-    )
+    if use_ws_tma:
+      assert tma_plan is not None and a_unit is not None and b_unit is not None and pipeline_budget is not None
+      ws_cluster, ws_roles, _ = tma_plan
+      ws_operands = (
+        TmaStageOperand(
+          name="a",
+          tmap_param="parakeet_tmap_a",
+          smem_stage_expr=(
+            (lambda stg: f"(void*)&parakeet_sh_a[({stg}) * {a_size}]")
+            if use_dyn_smem
+            else (lambda stg: f"(void*)parakeet_sh_a[{stg}]")
+          ),
+          coord0_expr=(lambda _k: "parakeet_i0") if a_col_major else (lambda k: k),
+          coord1_expr=(lambda k: k) if a_col_major else (lambda _k: "parakeet_i0"),
+          stage_bytes=a_slow * a_fast * elem_bytes,
+          side="row",
+        ),
+        TmaStageOperand(
+          name="b",
+          tmap_param="parakeet_tmap_b",
+          smem_stage_expr=(
+            (lambda stg: f"(void*)&parakeet_sh_b[({stg}) * {b_size}]")
+            if use_dyn_smem
+            else (lambda stg: f"(void*)parakeet_sh_b[{stg}]")
+          ),
+          coord0_expr=(lambda k: k) if b_col_major else (lambda _k: "parakeet_j0"),
+          coord1_expr=(lambda _k: "parakeet_j0") if b_col_major else (lambda k: k),
+          stage_bytes=b_slow * b_fast * elem_bytes,
+          side="col",
+        ),
+      )
+      ws_ep_before = _collect_epilogue_before(plan.before, plan.after)
+      ws_ep_stmts = ws_ep_before + plan.after
+      ws_i_var, ws_j_var = plan.index[-2], plan.index[-1]
+      ws_skip_ep = {fold.result.uid, ws_i_var.uid, ws_j_var.uid}
+      ws_ep_full = m_div_bm and n_div_bn
+
+      def _emit_ws_epilogue(ep_base_pad: str) -> None:
+        lines.append(f"{ep_base_pad}#pragma unroll")
+        lines.append(f"{ep_base_pad}for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
+        lines.append(f"{ep_base_pad}  #pragma unroll")
+        lines.append(f"{ep_base_pad}  for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
+        lines.append(f"{ep_base_pad}    #pragma unroll")
+        lines.append(f"{ep_base_pad}    for (int parakeet_e = 0; parakeet_e < 4; ++parakeet_e) {{")
+        lines.append(
+          f"{ep_base_pad}      const {idx_t} {ws_i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + ((parakeet_e >> 1) << 3);"
+        )
+        lines.append(
+          f"{ep_base_pad}      const {idx_t} {ws_j_var.name} = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1) + (parakeet_e & 1);"
+        )
+        inner_pad = ep_base_pad + ("      " if ws_ep_full else "        ")
+        inner_ind = len(inner_pad) // 2
+        if not ws_ep_full:
+          lines.append(f"{ep_base_pad}      if ({ws_i_var.name} < parakeet_M && {ws_j_var.name} < parakeet_N) {{")
+        lines.append(f"{inner_pad}const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_e];")
+        _emit_decl_locals(em, ws_ep_stmts, ws_skip_ep, lines, inner_pad)
+        em.block(ws_ep_stmts, lines, inner_ind)
+        if not ws_ep_full:
+          lines.append(f"{ep_base_pad}      }}")
+        lines.append(f"{ep_base_pad}    }}")
+        lines.append(f"{ep_base_pad}  }}")
+        lines.append(f"{ep_base_pad}}}")
+
+      emit_warp_specialized_tma_pipeline(
+        n_stages,
+        bk,
+        ws_roles,
+        ws_cluster,
+        ws_operands,
+        lambda stg, _kv, p: _emit_mma_compute(stg, p),
+        lines,
+        emit_epilogue=_emit_ws_epilogue,
+        acc_stages=pipeline_budget.acc_stages,
+        k_start_expr="parakeet_k_start",
+        k_end_expr="parakeet_k_end",
+        k_var="parakeet_k0",
+        idx_t=idx_t,
+        pad="  ",
+      )
+    else:
+      emit_ring_buffer_loop(
+        rb_plan,
+        _emit_ab_stage,
+        _emit_mma_compute,
+        lines,
+        pad="  ",
+        has_async_stage=(a_unit is not None or b_unit is not None),
+        single_stage_indexed=True,
+      )
   else:
     bm_shift = bm.bit_length() - 1
     bn_shift = bn.bit_length() - 1
@@ -1784,7 +2035,7 @@ def _generate_matrix_unit_kernel(
   i_var, j_var = plan.index[-2], plan.index[-1]
   skip_ep = {fold.result.uid, i_var.uid, j_var.uid}
 
-  if is_cuda:
+  if is_cuda and not use_ws_tma:
     # Register-direct epilogue: zero shared-memory bounce and zero __syncwarp()!
     # Each lane directly owns 4 elements of every 16x8 mma.sync tile:
     #   e=0: (grp,   tid4*2),   e=1: (grp,   tid4*2+1)
@@ -1961,7 +2212,7 @@ def _generate_matrix_unit_kernel(
       lines.append("      }")
       lines.append("    }")
       lines.append("  }")
-  else:
+  elif not is_cuda:
     lines.append("  threadgroup float* parakeet_ep = &parakeet_sh_a[parakeet_sgid * 256];")
     lines.append("  for (int parakeet_rm = 0; parakeet_rm < 4; ++parakeet_rm) {")
     for rn in range(4):
@@ -2004,7 +2255,50 @@ def _generate_matrix_unit_kernel(
   }
   if is_cuda and n_stages >= 2:
     tiled_info["cp_async_stages"] = n_stages
-  if split_k_enabled:
+  if tma_plan is not None:
+    ws_cluster, ws_roles, uses_tma = tma_plan
+    tiled_info["cluster_shape"] = ws_cluster.cluster_shape
+    tiled_info["warp_roles"] = ws_roles
+    tiled_info["tma_eligible"] = uses_tma
+    tiled_info["uses_tma"] = bool(use_ws_tma)
+    if use_ws_tma:
+      tiled_info["threads"] = ws_roles.total_threads
+      tiled_info["warp_specialized"] = True
+      tiled_info["tma_descriptor_params"] = ("parakeet_tmap_a", "parakeet_tmap_b")
+      tiled_info["tma_operands"] = ws_tma_ops
+      if ws_cluster.is_clustered:
+        tiled_info["launch_cluster"] = ws_cluster.cluster_dim
+      fb_plan = _generate_matrix_unit_kernel(
+        loop,
+        plan,
+        free,
+        target,
+        type(em)(),
+        prelude,
+        row_idx,
+        col_idx,
+        fold,
+        init_val,
+        max_buffers=max_buffers,
+        wmma_cfg=cfg_in,
+        max_shared_mem_bytes=max_shared_mem_bytes,
+        mma_dtype=mma_dtype,
+        allow_blas=False,
+        profile=profile,
+        warp_specialized=False,
+      )
+      fb_tiled = fb_plan.extra["tiled"]
+      tiled_info["non_cluster_fallback"] = {
+        "source": fb_plan.source,
+        "compiled": None,
+        "threads": int(fb_tiled["threads"]),
+        "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
+        "bm": int(fb_tiled["bm"]),
+        "bn": int(fb_tiled["bn"]),
+        "bk": int(fb_tiled.get("bk", bk)),
+        "arch_accelerated": bool(fb_plan.extra.get("arch_accelerated", False)),
+      }
+  if split_k_enabled and not use_ws_tma:
     kd = plan.reduce.shape[0]
     sk_dict: dict = {
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
@@ -2068,6 +2362,9 @@ def _generate_matrix_unit_kernel(
         tiled_info["dense_gemm"] = ([bufs.index(v) for v in (a_unit[0], b_unit[0], output.buf)], layouts)
         tiled_info["gemm_epilogue"] = "none"
         tiled_info["vendor_decision"] = decision
+  mu_extra: dict = {"tiled": tiled_info}
+  if use_ws_tma and profile is not None and profile.supports_arch_accelerated():
+    mu_extra["arch_accelerated"] = True
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),
@@ -2075,7 +2372,7 @@ def _generate_matrix_unit_kernel(
     bufs=bufs,
     errors=em.errors,
     written={v.uid for v in bufs if v.uid in written},
-    extra={"tiled": tiled_info},
+    extra=mu_extra,
   )
 
 
@@ -3201,6 +3498,7 @@ def _generate_shared_tile_kernel(
   prelude: str,
   max_buffers: int | None = None,
   profile: TargetProfile | None = None,
+  warp_specialized: bool = False,
 ) -> KernelPlan | None:
   """Generate the generic SIMT block-tiled contraction kernel for ``plan``.
 
@@ -3277,6 +3575,63 @@ def _generate_shared_tile_kernel(
       lay["dyn_stride_bytes"] = nb
       lay["dyn_stride_elts"] = nb // lay["itemsize"]
 
+  simt_stage_checks: list[tuple[ir.TileStage, tuple[ir.Var, list[ir.Stmt], ir.Expr] | None, int, int, int]] = []
+  if is_cuda and row_fold is None and all(lay["side"] in ("row", "col") for lay in stage_layouts):
+    for lay in stage_layouts:
+      simt_stage_checks.append(
+        (plan.stages[lay["s_idx"]], lay["unit_load"], lay["fast_dim"], lay["slow_dim"], lay["itemsize"])
+      )
+  simt_tma_plan = (
+    _plan_tma_cluster_for_shared_tile(plan, profile, bm, bn, BLOCK_THREADS, simt_stage_checks)
+    if (is_cuda and row_fold is None)
+    else None
+  )
+  simt_tma_ops: list[dict] = []
+  use_simt_ws_tma = False
+  if (
+    is_cuda
+    and row_fold is None
+    and warp_specialized
+    and len(plan.shape) == 2
+    and len(stage_layouts) <= MAX_TMA_OPS
+    and simt_tma_plan is not None
+    and simt_tma_plan[2]
+    and simt_tma_plan[1].is_specialized
+    and n_pipe >= 2
+  ):
+    cand_ops: list[dict] = []
+    for lay in stage_layouts:
+      op_meta = extract_tma_2d_operand_meta(
+        plan.stages[lay["s_idx"]],
+        lay["unit_load"],
+        bufs,
+        scalars,
+        param_name=f"parakeet_tmap_{lay['s_idx']}",
+        box_fast=lay["fast_dim"],
+        box_slow=lay["slow_dim"],
+        elem_dtype=plan.stages[lay["s_idx"]].buf.type.elt,
+        swizzle_mode="none",
+        d0_fast=bool(lay["d0_fast"]),
+      )
+      if op_meta is None:
+        cand_ops = []
+        break
+      cand_ops.append(op_meta)
+    if cand_ops:
+      use_simt_ws_tma = True
+      simt_tma_ops = cand_ops
+      # TMA 2D loads write packed [slow_dim x fast_dim] rows without +pad stride slack
+      for lay in stage_layouts:
+        lay["stride"] = lay["fast_dim"]
+        lay["size"] = lay["slow_dim"] * lay["fast_dim"]
+      stage_bytes = _simt_stage_smem_bytes(stage_layouts)
+      if use_dyn_smem:
+        dynamic_smem_bytes = n_pipe * stage_bytes
+        for lay in stage_layouts:
+          nb = (lay["size"] * lay["itemsize"] + 15) & ~15
+          lay["dyn_stride_bytes"] = nb
+          lay["dyn_stride_elts"] = nb // lay["itemsize"]
+
   # Keep uniforms largest-first on Metal (matching MetalPlanner's arg_struct layout)
   if not is_cuda:
     scalars = sorted(scalars, key=lambda v: -v.type.itemsize)
@@ -3287,6 +3642,9 @@ def _generate_shared_tile_kernel(
     params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
     params += ["int* parakeet_flag", "long long* parakeet_info"]
     params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
+    if use_simt_ws_tma:
+      for lay in stage_layouts:
+        params.append(f"const void* parakeet_tmap_{lay['s_idx']}")
     lines.append('extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {")
   else:
     lines += ["struct parakeet_args {", "  long total;", "  long csize;"]
@@ -3308,13 +3666,27 @@ def _generate_shared_tile_kernel(
 
   # Block / thread coordinates
   if is_cuda:
-    lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
+    if use_simt_ws_tma and simt_tma_plan is not None and simt_tma_plan[0].is_clustered:
+      lines.append(
+        f"  const {idx_t} parakeet_blk = ((({idx_t})blockIdx.z * ({idx_t})gridDim.y + ({idx_t})blockIdx.y) * ({idx_t})gridDim.x) + ({idx_t})blockIdx.x;"
+      )
+    else:
+      lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})blockIdx.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})threadIdx.x;")
   else:
     lines.append(f"  const {idx_t} parakeet_blk = ({idx_t})parakeet_bid.x;")
     lines.append(f"  const {idx_t} parakeet_tid = ({idx_t})parakeet_ltid.x;")
-  lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
-  lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
+  if use_simt_ws_tma and simt_tma_plan is not None:
+    _simt_roles = simt_tma_plan[1]
+    _simt_off = (
+      _simt_roles.epilogue_warp_range[0] * 32 if _simt_roles.uses_tmem else _simt_roles.compute_warp_range[0] * 32
+    )
+    lines.append(f"  const {idx_t} parakeet_ctid = (parakeet_tid >= {_simt_off}) ? (parakeet_tid - {_simt_off}) : 0;")
+    lines.append(f"  const {idx_t} parakeet_tx = parakeet_ctid & {NTX - 1};")
+    lines.append(f"  const {idx_t} parakeet_ty = (parakeet_ctid >> 4) & {NTY - 1};")
+  else:
+    lines.append(f"  const {idx_t} parakeet_tx = parakeet_tid & {NTX - 1};")
+    lines.append(f"  const {idx_t} parakeet_ty = parakeet_tid >> 4;")
 
   m_div_bm = isinstance(plan.shape[-2], ir.Const) and int(plan.shape[-2].value) % bm == 0
   n_div_bn = isinstance(plan.shape[-1], ir.Const) and int(plan.shape[-1].value) % bn == 0
@@ -3376,9 +3748,21 @@ def _generate_shared_tile_kernel(
     blk_expr = "parakeet_tile_blk"
   else:
     blk_expr = "parakeet_blk"
-  lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
+  if is_cuda and use_simt_ws_tma and simt_tma_plan is not None and simt_tma_plan[0].is_clustered:
+    lines.append(
+      f"  const int parakeet_grid_3d = (gridDim.y > 1u || gridDim.z > 1u) && ({'parakeet_split_k == 1' if simt_split_k else '1'});"
+    )
+    lines.append(
+      f"  const {idx_t} parakeet_blk_m = parakeet_grid_3d ? ({idx_t})blockIdx.x : (({blk_expr} / parakeet_nb_n) % parakeet_nb_m);"
+    )
+    lines.append(
+      f"  const {idx_t} parakeet_blk_n = parakeet_grid_3d ? ({idx_t})blockIdx.y : ({blk_expr} % parakeet_nb_n);"
+    )
+    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+  else:
+    lines.append(f"  const {idx_t} parakeet_blk_n = {blk_expr} % parakeet_nb_n;")
+    lines.append(f"  const {idx_t} parakeet_rem0 = {blk_expr} / parakeet_nb_n;")
+    lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_rem0 % parakeet_nb_m;")
   if len(plan.shape) > 2:
     lines.append(f"  {idx_t} parakeet_bflat = parakeet_rem0 / parakeet_nb_m;")
     batch_dims = plan.shape[:-2]
@@ -3423,8 +3807,12 @@ def _generate_shared_tile_kernel(
     lines.append("  }")
 
   # Shared / threadgroup memory declarations
+  simt_smem_align = 128 if use_simt_ws_tma else 16
   if is_cuda and use_dyn_smem:
-    lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+    if use_simt_ws_tma:
+      lines.append(f"  PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, {simt_smem_align});")
+    else:
+      lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
     lines.append("  unsigned char* parakeet_dyn_bytes = (unsigned char*)parakeet_dyn_smem;")
     byte_off = 0
     for lay in stage_layouts:
@@ -3439,9 +3827,9 @@ def _generate_shared_tile_kernel(
       size = lay["size"]
       if is_cuda:
         if n_pipe >= 2:
-          lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{n_pipe}][{size}];")
+          lines.append(f"  __align__({simt_smem_align}) __shared__ {ct} parakeet_sh_{s_idx}[{n_pipe}][{size}];")
         else:
-          lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{size}];")
+          lines.append(f"  __align__({simt_smem_align}) __shared__ {ct} parakeet_sh_{s_idx}[{size}];")
       else:
         lines.append(f"  {sh_qual} {ct} parakeet_sh_{s_idx}[{size}];")
 
@@ -3459,8 +3847,10 @@ def _generate_shared_tile_kernel(
       k_end_expr="parakeet_k_end" if simt_split_k else "parakeet_K",
       idx_t=idx_t,
       barrier_stmt=barrier,
+      warp_specialized=use_simt_ws_tma,
     )
-    emit_ring_buffer_decls(simt_rb_plan, lines, "  ")
+    if not use_simt_ws_tma:
+      emit_ring_buffer_decls(simt_rb_plan, lines, "  ")
 
   # Register accumulators for TM x TN micro-tile across all folds (and any carries)
   for f_idx, f in enumerate(plan.mixed_folds):
@@ -3605,7 +3995,99 @@ def _generate_shared_tile_kernel(
   else:
     k_start_expr, k_end_expr = "0LL", "parakeet_K"
 
-  if is_cuda and simt_rb_plan is not None:
+  # Epilogue helper shared by uniform and warp-specialized SIMT paths
+  epilogue_before = _collect_epilogue_before(plan.before, plan.after)
+  epilogue_stmts = epilogue_before + plan.after
+  fold_result_uids = {f.result.uid for f in plan.mixed_folds} | {
+    c.result.uid for f in plan.mixed_folds for c in f.carries
+  }
+
+  def _emit_simt_epilogue(base_pad: str) -> None:
+    base_ind = len(base_pad) // 2
+    for mi in range(tm):
+      for nj in range(tn):
+        lines.append(f"{base_pad}{{")
+        lines.append(f"{base_pad}  const {idx_t} {i_var.name} = parakeet_i0 + parakeet_ty + {mi * NTY};")
+        lines.append(f"{base_pad}  const {idx_t} {j_var.name} = parakeet_j0 + parakeet_tx + {nj * NTX};")
+        ep_pad = (base_pad + "  ") if simt_ep_full else (base_pad + "    ")
+        ep_ind = (base_ind + 1) if simt_ep_full else (base_ind + 2)
+        if not simt_ep_full:
+          lines.append(f"{base_pad}  if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
+        for f_idx, f in enumerate(plan.mixed_folds):
+          lines.append(f"{ep_pad}const {em.ctype(f.result.type)} {f.result.name} = parakeet_acc_{f_idx}_{mi}_{nj};")
+          for c_idx, c in enumerate(f.carries):
+            lines.append(
+              f"{ep_pad}const {em.ctype(c.result.type)} {c.result.name} = parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj};"
+            )
+        if simt_split_k and simt_pure_ep is not None and not use_simt_ws_tma:
+          prefix_ep, store_ep = simt_pure_ep
+          _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+          em.block(epilogue_before + prefix_ep, lines, ep_ind)
+          st_idx = em.expr(store_ep.index)
+          st_val = em.expr(store_ep.value)
+          lines.append(f"{ep_pad}if (parakeet_sk_ws_mode) {{")
+          lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[parakeet_sk * parakeet_batch_mn + ({st_idx})] = {st_val};")
+          lines.append(f"{ep_pad}}} else if (parakeet_split_k > 1) {{")
+          lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
+          lines.append(f"{ep_pad}}} else {{")
+          lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
+          lines.append(f"{ep_pad}}}")
+        elif simt_split_k and simt_piecewise_ep is not None and not use_simt_ws_tma:
+          prefix_ep, root_if, _ = simt_piecewise_ep
+          _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+          em.block(prefix_ep, lines, ep_ind)
+          lines.append(f"{ep_pad}if (parakeet_split_k > 1) {{")
+          _emit_piecewise_atomic_if(em, root_if, lines, ep_pad + "  ")
+          lines.append(f"{ep_pad}}} else {{")
+          em.block([root_if], lines, ep_ind + 1)
+          lines.append(f"{ep_pad}}}")
+        else:
+          _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
+          em.block(epilogue_stmts, lines, ep_ind)
+        if not simt_ep_full:
+          lines.append(f"{base_pad}  }}")
+        lines.append(f"{base_pad}}}")
+
+  if is_cuda and use_simt_ws_tma:
+    assert simt_tma_plan is not None
+    ws_cluster, ws_roles, _ = simt_tma_plan
+    ws_ops: list[TmaStageOperand] = []
+    for lay in stage_layouts:
+      s_idx = lay["s_idx"]
+      u_load = lay["unit_load"]
+      assert u_load is not None
+      tmap_name = f"parakeet_tmap_{s_idx}"
+      side = lay["side"]
+      d0_fast = lay["d0_fast"]
+      outer_origin = "parakeet_i0" if side == "row" else "parakeet_j0"
+      ws_ops.append(
+        TmaStageOperand(
+          name=f"s{s_idx}",
+          tmap_param=tmap_name,
+          smem_stage_expr=lambda stg, _lay=lay: f"(void*){_simt_sh_base(_lay, stg)}",
+          coord0_expr=(lambda _k, _o=outer_origin: _o) if d0_fast else (lambda k: k),
+          coord1_expr=(lambda k: k) if d0_fast else (lambda _k, _o=outer_origin: _o),
+          stage_bytes=lay["slow_dim"] * lay["fast_dim"] * lay["itemsize"],
+          side=side,
+        )
+      )
+    emit_warp_specialized_tma_pipeline(
+      n_pipe,
+      bk,
+      ws_roles,
+      ws_cluster,
+      ws_ops,
+      lambda stg, _kv, p: _emit_compute_k_tile(stg, p),
+      lines,
+      emit_epilogue=_emit_simt_epilogue,
+      acc_stages=simt_budget.acc_stages,
+      k_start_expr=k_start_expr,
+      k_end_expr=k_end_expr,
+      k_var="parakeet_k0",
+      idx_t=idx_t,
+      pad="  ",
+    )
+  elif is_cuda and simt_rb_plan is not None:
     emit_ring_buffer_loop(
       simt_rb_plan,
       _emit_all_stages,
@@ -3615,6 +4097,7 @@ def _generate_shared_tile_kernel(
       has_async_stage=has_async_stage,
       single_stage_indexed=False,
     )
+    _emit_simt_epilogue("  ")
   else:
     lines.append(f"  for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
     _emit_all_stages(None, "parakeet_k0", "    ")
@@ -3622,56 +4105,7 @@ def _generate_shared_tile_kernel(
     _emit_compute_k_tile(None, "    ")
     lines.append(f"    {barrier}")
     lines.append("  }")
-
-  # Epilogue: bind fold results + needed setup from plan.before, run plan.after
-  epilogue_before = _collect_epilogue_before(plan.before, plan.after)
-  epilogue_stmts = epilogue_before + plan.after
-  fold_result_uids = {f.result.uid for f in plan.mixed_folds} | {
-    c.result.uid for f in plan.mixed_folds for c in f.carries
-  }
-  for mi in range(tm):
-    for nj in range(tn):
-      lines.append("  {")
-      lines.append(f"    const {idx_t} {i_var.name} = parakeet_i0 + parakeet_ty + {mi * NTY};")
-      lines.append(f"    const {idx_t} {j_var.name} = parakeet_j0 + parakeet_tx + {nj * NTX};")
-      ep_pad = "    " if simt_ep_full else "      "
-      ep_ind = 2 if simt_ep_full else 3
-      if not simt_ep_full:
-        lines.append(f"    if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
-      for f_idx, f in enumerate(plan.mixed_folds):
-        lines.append(f"{ep_pad}const {em.ctype(f.result.type)} {f.result.name} = parakeet_acc_{f_idx}_{mi}_{nj};")
-        for c_idx, c in enumerate(f.carries):
-          lines.append(
-            f"{ep_pad}const {em.ctype(c.result.type)} {c.result.name} = parakeet_pacc_{f_idx}_{c_idx}_{mi}_{nj};"
-          )
-      if simt_split_k and simt_pure_ep is not None:
-        prefix_ep, store_ep = simt_pure_ep
-        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
-        em.block(epilogue_before + prefix_ep, lines, ep_ind)
-        st_idx = em.expr(store_ep.index)
-        st_val = em.expr(store_ep.value)
-        lines.append(f"{ep_pad}if (parakeet_sk_ws_mode) {{")
-        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[parakeet_sk * parakeet_batch_mn + ({st_idx})] = {st_val};")
-        lines.append(f"{ep_pad}}} else if (parakeet_split_k > 1) {{")
-        lines.append(f"{ep_pad}  atomicAdd(&{em.data(store_ep.buf)}[{st_idx}], {st_val});")
-        lines.append(f"{ep_pad}}} else {{")
-        lines.append(f"{ep_pad}  {em.data(store_ep.buf)}[{st_idx}] = {st_val};")
-        lines.append(f"{ep_pad}}}")
-      elif simt_split_k and simt_piecewise_ep is not None:
-        prefix_ep, root_if, _ = simt_piecewise_ep
-        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
-        em.block(prefix_ep, lines, ep_ind)
-        lines.append(f"{ep_pad}if (parakeet_split_k > 1) {{")
-        _emit_piecewise_atomic_if(em, root_if, lines, ep_pad + "  ")
-        lines.append(f"{ep_pad}}} else {{")
-        em.block([root_if], lines, ep_ind + 1)
-        lines.append(f"{ep_pad}}}")
-      else:
-        _emit_decl_locals(em, epilogue_stmts, fold_result_uids | {i_var.uid, j_var.uid}, lines, ep_pad)
-        em.block(epilogue_stmts, lines, ep_ind)
-      if not simt_ep_full:
-        lines.append("    }")
-      lines.append("  }")
+    _emit_simt_epilogue("  ")
 
   if row_fold is not None:
     # The score producer and row reduction share SRAM. Each row folds a
@@ -3709,7 +4143,43 @@ def _generate_shared_tile_kernel(
   }
   if is_cuda and n_pipe >= 2:
     tiled_meta["cp_async_stages"] = n_pipe
-  if simt_split_k:
+  if simt_tma_plan is not None:
+    ws_cluster, ws_roles, uses_tma = simt_tma_plan
+    tiled_meta["cluster_shape"] = ws_cluster.cluster_shape
+    tiled_meta["warp_roles"] = ws_roles
+    tiled_meta["tma_eligible"] = uses_tma
+    tiled_meta["uses_tma"] = bool(use_simt_ws_tma)
+    if use_simt_ws_tma:
+      tiled_meta["threads"] = ws_roles.total_threads
+      tiled_meta["warp_specialized"] = True
+      tiled_meta["tma_descriptor_params"] = tuple(f"parakeet_tmap_{lay['s_idx']}" for lay in stage_layouts)
+      tiled_meta["tma_operands"] = tuple(simt_tma_ops)
+      if ws_cluster.is_clustered:
+        tiled_meta["launch_cluster"] = ws_cluster.cluster_dim
+      fb_plan = _generate_shared_tile_kernel(
+        loop,
+        plan,
+        free,
+        target,
+        type(em)(),
+        prelude,
+        max_buffers=max_buffers,
+        profile=profile,
+        warp_specialized=False,
+      )
+      if fb_plan is not None:
+        fb_tiled = fb_plan.extra["tiled"]
+        tiled_meta["non_cluster_fallback"] = {
+          "source": fb_plan.source,
+          "compiled": None,
+          "threads": int(fb_tiled["threads"]),
+          "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
+          "bm": int(fb_tiled["bm"]),
+          "bn": int(fb_tiled["bn"]),
+          "bk": int(fb_tiled.get("bk", bk)),
+          "arch_accelerated": bool(fb_plan.extra.get("arch_accelerated", False)),
+        }
+  if simt_split_k and not use_simt_ws_tma:
     kd = plan.reduce.shape[0]
     tiled_meta["simt_split_k"] = {
       "k_dim": ("c", int(kd.value)) if isinstance(kd, ir.Const) else ("v", kd.name),
@@ -3717,6 +4187,9 @@ def _generate_shared_tile_kernel(
     }
     if simt_split_k_mask:
       tiled_meta["simt_split_k"]["out_buf_mask"] = simt_split_k_mask
+  simt_extra: dict = {"tiled": tiled_meta}
+  if use_simt_ws_tma and profile is not None and profile.supports_arch_accelerated():
+    simt_extra["arch_accelerated"] = True
   return KernelPlan(
     loop=loop,
     source="\n".join(lines),
@@ -3724,7 +4197,7 @@ def _generate_shared_tile_kernel(
     bufs=bufs,
     errors=em.errors,
     written={v.uid for v in bufs if v.uid in written},
-    extra={"tiled": tiled_meta},
+    extra=simt_extra,
   )
 
 
@@ -3843,6 +4316,20 @@ def _build_lazy_cuda_wmma_plan(
   b_unit = _extract_unit_stride_load(
     st_col, st_col.index[1] if b_col_major else st_col.index[0], expected_elt=expected_elt
   )
+  elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
+  a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
+  b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
+  tma_plan = _plan_tma_cluster_for_shared_tile(
+    plan,
+    profile,
+    bm,
+    bn,
+    threads,
+    [
+      (st_row, a_unit, a_fast, a_slow, elem_bytes),
+      (st_col, b_unit, b_fast, b_slow, elem_bytes),
+    ],
+  )
 
   pure_ep = _match_pure_store_epilogue(plan, fold) if init_val == 0.0 else None
   piecewise_ep = _match_piecewise_pure_store_epilogue(plan, fold) if (init_val == 0.0 and pure_ep is None) else None
@@ -3881,6 +4368,12 @@ def _build_lazy_cuda_wmma_plan(
   }
   if pipeline_budget.in_stages >= 2:
     tiled_info["cp_async_stages"] = pipeline_budget.in_stages
+  if tma_plan is not None:
+    ws_cluster, ws_roles, uses_tma = tma_plan
+    tiled_info["cluster_shape"] = ws_cluster.cluster_shape
+    tiled_info["warp_roles"] = ws_roles
+    tiled_info["tma_eligible"] = uses_tma
+    tiled_info["uses_tma"] = False
   if split_k_enabled:
     kd = plan.reduce.shape[0]
     sk_dict: dict = {
@@ -3964,6 +4457,9 @@ def _build_lazy_cuda_wmma_plan(
       cached_src.append(p_kp.source)
     return cached_src[0]
 
+  lazy_extra: dict = {"tiled": tiled_info}
+  if tma_plan is not None and tma_plan[2] and profile is not None and profile.supports_arch_accelerated():
+    lazy_extra["arch_accelerated"] = True
   return KernelPlan(
     loop=loop,
     source=None,
@@ -3972,7 +4468,7 @@ def _build_lazy_cuda_wmma_plan(
     bufs=bufs,
     errors=[],
     written={v.uid for v in bufs if v.uid in written},
-    extra={"tiled": tiled_info},
+    extra=lazy_extra,
   )
 
 
@@ -3985,6 +4481,7 @@ def generate_tiled_gpu_kernel(
   max_buffers: int | None = None,
   profile: TargetProfile | None = None,
   allow_blas: bool = True,
+  warp_specialized: bool = False,
 ) -> KernelPlan | None:
   """Generate a cooperative ``__shared__`` (``target="cuda"``) or ``threadgroup``
   (``target="metal"``) block-tiled GPU kernel for ``loop.shared_tile``.
@@ -4024,7 +4521,7 @@ def generate_tiled_gpu_kernel(
           eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
           max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
           primary_cfg = _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
-          if _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
+          if not warp_specialized and _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
             kp = _build_lazy_cuda_wmma_plan(
               loop,
               plan,
@@ -4071,6 +4568,7 @@ def generate_tiled_gpu_kernel(
               mma_dtype=mma_dtype,
               allow_blas=allow_blas,
               profile=profile,
+              warp_specialized=warp_specialized,
             )
             primary_var = {
               "bm": int(kp.extra["tiled"]["bm"]),
@@ -4083,52 +4581,64 @@ def generate_tiled_gpu_kernel(
               "compiled": None,
             }
           variants: list[dict] = [primary_var]
-          for vcfg in _select_cuda_wmma_variants(plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem)[
-            1:
-          ]:
-            vbm, vbn, vbk, vthr, vsmem, vbudget = _cuda_wmma_variant_meta(
-              plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem, profile=profile
-            )
-
-            def _make_variant_source(_vcfg=vcfg):
-              v_em = type(em)()
-              v_kp = _generate_matrix_unit_kernel(
-                loop,
-                plan,
-                free,
-                target,
-                v_em,
-                prelude,
-                row_idx,
-                col_idx,
-                fold,
-                init_val,
-                max_buffers=max_buffers,
-                wmma_cfg=_vcfg,
-                max_shared_mem_bytes=max_smem,
-                mma_dtype=mma_dtype,
-                allow_blas=allow_blas,
-                profile=profile,
+          primary_has_ws_tma = bool(kp.extra["tiled"].get("uses_tma") or kp.extra["tiled"].get("launch_cluster"))
+          if not primary_has_ws_tma:
+            for vcfg in _select_cuda_wmma_variants(
+              plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem
+            )[1:]:
+              vbm, vbn, vbk, vthr, vsmem, vbudget = _cuda_wmma_variant_meta(
+                plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem, profile=profile
               )
-              return v_kp.source
 
-            variants.append(
-              {
-                "bm": int(vbm),
-                "bn": int(vbn),
-                "bk": int(vbk),
-                "threads": int(vthr),
-                "dynamic_smem_bytes": int(vsmem),
-                "in_stages": int(vbudget.in_stages),
-                "source": None,
-                "source_fn": _make_variant_source,
-                "compiled": None,
-              }
-            )
+              def _make_variant_source(_vcfg=vcfg):
+                v_em = type(em)()
+                v_kp = _generate_matrix_unit_kernel(
+                  loop,
+                  plan,
+                  free,
+                  target,
+                  v_em,
+                  prelude,
+                  row_idx,
+                  col_idx,
+                  fold,
+                  init_val,
+                  max_buffers=max_buffers,
+                  wmma_cfg=_vcfg,
+                  max_shared_mem_bytes=max_smem,
+                  mma_dtype=mma_dtype,
+                  allow_blas=allow_blas,
+                  profile=profile,
+                )
+                return v_kp.source
+
+              variants.append(
+                {
+                  "bm": int(vbm),
+                  "bn": int(vbn),
+                  "bk": int(vbk),
+                  "threads": int(vthr),
+                  "dynamic_smem_bytes": int(vsmem),
+                  "in_stages": int(vbudget.in_stages),
+                  "source": None,
+                  "source_fn": _make_variant_source,
+                  "compiled": None,
+                }
+              )
           kp.extra["tiled"]["variants"] = variants
           return kp
 
-  return _generate_shared_tile_kernel(loop, plan, free, target, em, prelude, max_buffers=max_buffers, profile=profile)
+  return _generate_shared_tile_kernel(
+    loop,
+    plan,
+    free,
+    target,
+    em,
+    prelude,
+    max_buffers=max_buffers,
+    profile=profile,
+    warp_specialized=warp_specialized,
+  )
 
 
 __all__ = [

@@ -35,6 +35,10 @@ _RE_PRELUDE_DEF = re.compile(
 )
 _RE_STMATRIX_BAD_SPACE = re.compile(r"\bstmatrix\.sync\.aligned[^\n;\"']*\.shared\.b16\b")
 _RE_CP_ASYNC_MBAR_NO_NOINC = re.compile(r"\bcp\.async\.mbarrier\.arrive(?!\.noinc\b)[^\n;\"']*")
+_RE_MBAR_CLUSTER_NO_SCOPE = re.compile(r"\bmbarrier\.arrive\.shared::cluster\.b64\b")
+_RE_RAW_PTR_TMAP_CAST = re.compile(
+  r"\bparakeet_tmap_[A-Za-z0-9_]+\s*=\s*\(\s*const\s+void\s*\*\s*\)\s*[A-Za-z0-9_{}.()]+_d\b"
+)
 _RE_EXTERN_SMEM_UNALIGNED = re.compile(
   r"\bextern\s+__shared__\s+(?:float|double|int|unsigned\s+(?:char|int|short)|char|short)\s+[A-Za-z_][A-Za-z0-9_]*\s*\["
 )
@@ -137,32 +141,38 @@ def audit_cuda_prelude_trim() -> list[str]:
 
 
 def audit_cuda_rt_abi() -> list[str]:
-  """Verify C ``struct parakeet_cu_kdesc`` matches Python ``ParakeetCuKDesc._fields_`` exactly."""
+  """Verify C ``parakeet_cu_kdesc`` & ``parakeet_tma_op_desc`` match Python ctypes structs exactly."""
   from . import cuda_rt
 
   errors: list[str] = []
   c_src = getattr(cuda_rt, "CUDA_RT_SOURCE", "")
   if not c_src:
     return ["cuda_rt.CUDA_RT_SOURCE source string not found for ABI audit"]
-  c_fields = _extract_c_struct_fields(c_src, "parakeet_cu_kdesc")
-  if not c_fields:
-    return ["cuda_rt: failed to parse `typedef struct { ... } parakeet_cu_kdesc;`"]
-  py_fields = [(name, _ctypes_array_ndim(tp)) for name, tp in cuda_rt.ParakeetCuKDesc._fields_]
-  if len(c_fields) != len(py_fields):
-    c_names = [n for n, _ in c_fields]
-    py_names = [n for n, _ in py_fields]
-    only_c = [n for n in c_names if n not in py_names]
-    only_py = [n for n in py_names if n not in c_names]
-    errors.append(
-      f"cuda_rt ABI mismatch: C parakeet_cu_kdesc has {len(c_fields)} fields vs "
-      f"Python ParakeetCuKDesc has {len(py_fields)} fields (only_in_C={only_c}, only_in_Py={only_py})"
-    )
-    return errors
-  for idx, ((cn, cd), (pn, pd)) in enumerate(zip(c_fields, py_fields, strict=True)):
-    if cn != pn or cd != pd:
+  pairs = [("parakeet_cu_kdesc", cuda_rt.ParakeetCuKDesc)]
+  if hasattr(cuda_rt, "ParakeetTmaOpDesc"):
+    pairs.append(("parakeet_tma_op_desc", cuda_rt.ParakeetTmaOpDesc))
+  for c_name, py_cls in pairs:
+    c_fields = _extract_c_struct_fields(c_src, c_name)
+    if not c_fields:
+      errors.append(f"cuda_rt: failed to parse `typedef struct {{ ... }} {c_name};`")
+      continue
+    py_fields = [(name, _ctypes_array_ndim(tp)) for name, tp in py_cls._fields_]
+    if len(c_fields) != len(py_fields):
+      c_names = [n for n, _ in c_fields]
+      py_names = [n for n, _ in py_fields]
+      only_c = [n for n in c_names if n not in py_names]
+      only_py = [n for n in py_names if n not in c_names]
       errors.append(
-        f"cuda_rt ABI mismatch at field #{idx}: C has `{cn}` (ndim={cd}) vs Python ParakeetCuKDesc has `{pn}` (ndim={pd})"
+        f"cuda_rt ABI mismatch: C {c_name} has {len(c_fields)} fields vs "
+        f"Python {py_cls.__name__} has {len(py_fields)} fields (only_in_C={only_c}, only_in_Py={only_py})"
       )
+      continue
+    for idx, ((cn, cd), (pn, pd)) in enumerate(zip(c_fields, py_fields, strict=True)):
+      if cn != pn or cd != pd:
+        errors.append(
+          f"cuda_rt ABI mismatch in {c_name} at field #{idx}: C has `{cn}` (ndim={cd}) "
+          f"vs Python {py_cls.__name__} has `{pn}` (ndim={pd})"
+        )
   return errors
 
 
@@ -344,6 +354,14 @@ def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
         errors.extend(_check_cuda_arch_guard_window(val, r"\bwgmma\.mma_async\b", 1000, "wgmma.mma_async", rel))
       if "tcgen05." in val and "asm" in val:
         errors.extend(_check_cuda_arch_guard_window(val, r"\btcgen05\.", 1200, "tcgen05", rel))
+      if _RE_MBAR_CLUSTER_NO_SCOPE.search(val):
+        errors.append(
+          f"{rel}: `mbarrier.arrive.shared::cluster.b64` missing `.release.cluster` / `.relaxed.cluster` scope qualifier"
+        )
+      if _RE_RAW_PTR_TMAP_CAST.search(val):
+        errors.append(
+          f"{rel}: raw global buffer pointer cast to `parakeet_tmap_*` (TMA requires an encoded 128B CUtensorMap descriptor)"
+        )
 
   # 6. Cross-major CUBIN regression check on NVRTC candidates
   cands_100 = cuda_mod.CuPyDriver._nvrtc_arch_candidates("sm_100a", use_cubin=True)

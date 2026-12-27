@@ -42,6 +42,7 @@ MAX_TILED_DIMS = 8
 MAX_ERR_SLOTS = 256
 MAX_VARIANTS = 6
 MAX_MULTI_GEMM = 4
+MAX_TMA_OPS = 4
 
 CU_STREAM_NON_BLOCKING = 0x1
 CU_EVENT_DISABLE_TIMING = 0x2
@@ -63,6 +64,8 @@ CUDA_RT_SOURCE = r"""
 #define PARAKEET_MAX_ERR_SLOTS 256
 #define PARAKEET_MAX_VARIANTS 6
 #define PARAKEET_MAX_MULTI_GEMM 4
+#define PARAKEET_MAX_TMA_OPS 4
+#define PARAKEET_TMA_CACHE_CAP 64
 #define PARAKEET_NUM_BUCKETS 64
 #define PARAKEET_BUCKET_CAP 256
 #define PARAKEET_TBL_CAP 4096
@@ -74,6 +77,7 @@ CUDA_RT_SOURCE = r"""
 #define PARAKEET_MAX_SCALAR_BYTES (PARAKEET_MAX_SCALARS * 8)
 #define PARAKEET_DEV_ONLY_FLAG 16
 #define PARAKEET_SYNTH_BASE UINT64_C(0xD000000000000000)
+#define PARAKEET_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION 4
 
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
@@ -116,6 +120,55 @@ typedef CUresult (*fn_cuLaunchKernel)(
     unsigned int blockDimX, unsigned int blockDimY, unsigned int blockDimZ,
     unsigned int sharedMemBytes, CUstream hStream,
     void** kernelParams, void** extra);
+
+typedef union {
+  uint8_t pad[64];
+  uint64_t align8;
+  struct {
+    unsigned int x;
+    unsigned int y;
+    unsigned int z;
+  } clusterDim;
+} PARAKEET_CU_LAUNCH_ATTR_VAL;
+
+typedef struct {
+  int id;
+  uint8_t pad[4];
+  PARAKEET_CU_LAUNCH_ATTR_VAL value;
+} PARAKEET_CU_LAUNCH_ATTR;
+
+typedef struct {
+  unsigned int gridDimX;
+  unsigned int gridDimY;
+  unsigned int gridDimZ;
+  unsigned int blockDimX;
+  unsigned int blockDimY;
+  unsigned int blockDimZ;
+  unsigned int sharedMemBytes;
+  CUstream hStream;
+  PARAKEET_CU_LAUNCH_ATTR* attrs;
+  unsigned int numAttrs;
+} PARAKEET_CU_LAUNCH_CONFIG;
+
+typedef CUresult (*fn_cuLaunchKernelEx)(
+    const PARAKEET_CU_LAUNCH_CONFIG* config,
+    CUfunction f,
+    void** kernelParams,
+    void** extra);
+
+typedef CUresult (*fn_cuTensorMapEncodeTiled)(
+    void* tensorMap,
+    int tensorDataType,
+    uint32_t tensorRank,
+    void* globalAddress,
+    const uint64_t* globalDim,
+    const uint64_t* globalStrides,
+    const uint32_t* boxDim,
+    const uint32_t* elementStrides,
+    int interleave,
+    int swizzle,
+    int l2Promotion,
+    int oobFill);
 typedef CUresult (*fn_cuMemAlloc)(CUdeviceptr* dptr, size_t bytesize);
 typedef CUresult (*fn_cuMemFree)(CUdeviceptr dptr);
 typedef CUresult (*fn_cuMemGetInfo)(size_t* free_bytes, size_t* total_bytes);
@@ -213,6 +266,41 @@ typedef struct {
 } parakeet_multi_gemm_sub;
 
 typedef struct {
+  int32_t buf_idx;
+  int32_t dtype_enum;
+  int32_t elem_bytes;
+  int32_t swizzle_enum;
+  int32_t box0;
+  int32_t box1;
+  int32_t dim0_is_var;
+  int64_t dim0_val;
+  int32_t dim1_is_var;
+  int64_t dim1_val;
+  int32_t stride_is_var;
+  int64_t stride_val;
+  int32_t offset_is_var;
+  int64_t offset_val;
+  int32_t elem_stride0;
+  int32_t elem_stride1;
+} parakeet_tma_op_desc;
+
+typedef struct {
+  uint64_t dptr;
+  uint64_t dim0;
+  uint64_t dim1;
+  uint64_t stride_bytes;
+  int32_t dtype_enum;
+  int32_t swizzle_enum;
+  uint32_t box0;
+  uint32_t box1;
+  uint32_t elem_stride0;
+  uint32_t elem_stride1;
+  uint64_t last_used;
+  int32_t valid;
+  int32_t was_used;
+} parakeet_tma_cache_entry;
+
+typedef struct {
   void* cu_fn;
   void* cpu_fallback_fn;
   int32_t cpu_only;
@@ -260,6 +348,16 @@ typedef struct {
   int32_t var_bk[PARAKEET_MAX_VARIANTS];
   int32_t var_threads[PARAKEET_MAX_VARIANTS];
   int32_t var_smem[PARAKEET_MAX_VARIANTS];
+  int32_t cluster_x;
+  int32_t cluster_y;
+  int32_t cluster_z;
+  void* non_cluster_fn;
+  int32_t non_cluster_threads;
+  int32_t non_cluster_smem;
+  int32_t non_cluster_bm;
+  int32_t non_cluster_bn;
+  int32_t n_tma_ops;
+  parakeet_tma_op_desc tma_ops[PARAKEET_MAX_TMA_OPS];
 } parakeet_cu_kdesc;
 
 typedef struct {
@@ -444,6 +542,11 @@ typedef struct {
   parakeet_fn_cuMemHostAlloc host_alloc;
   parakeet_fn_cuMemFreeHost host_free;
   int32_t has_overlap;
+  /* Hopper+ (SM90+) cluster launch & TMA tensor map API (optional) */
+  fn_cuLaunchKernelEx launch_ex;
+  fn_cuTensorMapEncodeTiled tensor_map_encode_tiled;
+  int32_t has_cluster_launch;
+  int32_t has_tma;
   parakeet_py_fallback_fn default_fallback;
   int32_t ready;
 } parakeet_cu_drv;
@@ -467,6 +570,10 @@ typedef struct {
   int64_t arena_cap;
   CUdeviceptr sk_ws_dptr;
   int64_t sk_ws_cap;
+  CUdeviceptr tma_slab_dptr;
+  CUdeviceptr tma_slab_aligned;
+  uint64_t tma_lru_clock;
+  parakeet_tma_cache_entry tma_cache[PARAKEET_TMA_CACHE_CAP];
   int64_t evicted_bytes_total;
   int64_t eviction_count;
   parakeet_arena_plan* arena_plans[PARAKEET_MAX_PLANS];
@@ -756,6 +863,7 @@ static void parakeet_pool_destroy(void* ptr) {
     }
     if (pool->arena_dptr) g_drv.mem_free(pool->arena_dptr);
     if (pool->sk_ws_dptr) g_drv.mem_free(pool->sk_ws_dptr);
+    if (pool->tma_slab_dptr) g_drv.mem_free(pool->tma_slab_dptr);
     for (int b = 0; b < PARAKEET_NUM_BUCKETS; ++b) {
       for (int i = 0; i < pool->buckets[b].count; ++i) {
         int idx = (pool->buckets[b].head + i) & (PARAKEET_BUCKET_CAP - 1);
@@ -868,7 +976,7 @@ static int parakeet_rt_has_live_arena(const parakeet_cu_rt* rt) {
 static int64_t parakeet_pool_release_arena_and_ws(parakeet_pool* pool, int include_sk_ws) {
   if (!pool) return 0;
   int64_t freed = 0;
-  if (pool->arena_dptr || (include_sk_ws && pool->sk_ws_dptr)) {
+  if (pool->arena_dptr || (include_sk_ws && (pool->sk_ws_dptr || pool->tma_slab_dptr))) {
     parakeet_pool_sync_streams(pool);
     parakeet_pool_invalidate_graphs(pool);
   }
@@ -877,6 +985,7 @@ static int64_t parakeet_pool_release_arena_and_ws(parakeet_pool* pool, int inclu
     freed += pool->arena_cap;
     pool->arena_dptr = 0;
     pool->arena_cap = 0;
+    memset(pool->tma_cache, 0, sizeof(pool->tma_cache));
     for (int i = 0; i < pool->n_arena_plans; ++i) {
       pool->arena_plans[i]->state = 0;
     }
@@ -886,6 +995,13 @@ static int64_t parakeet_pool_release_arena_and_ws(parakeet_pool* pool, int inclu
     freed += pool->sk_ws_cap;
     pool->sk_ws_dptr = 0;
     pool->sk_ws_cap = 0;
+  }
+  if (include_sk_ws && pool->tma_slab_dptr) {
+    g_drv.mem_free(pool->tma_slab_dptr);
+    freed += (int64_t)(PARAKEET_TMA_CACHE_CAP * 128 + 128);
+    pool->tma_slab_dptr = 0;
+    pool->tma_slab_aligned = 0;
+    memset(pool->tma_cache, 0, sizeof(pool->tma_cache));
   }
   return freed;
 }
@@ -1019,8 +1135,20 @@ static CUdeviceptr parakeet_pool_alloc(parakeet_cu_rt* rt, int64_t nbytes, int64
   return dptr;
 }
 
+static void parakeet_pool_invalidate_tma_range(parakeet_pool* pool, CUdeviceptr base, int64_t nbytes) {
+  if (!pool || !base || !pool->tma_slab_dptr) return;
+  uint64_t lo = (uint64_t)base;
+  uint64_t hi = (nbytes > 0) ? (lo + (uint64_t)nbytes) : (lo + 1u);
+  for (int i = 0; i < PARAKEET_TMA_CACHE_CAP; ++i) {
+    if (pool->tma_cache[i].valid && pool->tma_cache[i].dptr >= lo && pool->tma_cache[i].dptr < hi) {
+      pool->tma_cache[i].valid = 0;
+    }
+  }
+}
+
 static void parakeet_pool_free(parakeet_pool* pool, CUdeviceptr dptr, int64_t cap) {
   if (!dptr) return;
+  if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, cap > 0 ? cap : 1);
   if (cap < 0) {
     if (pool && g_drv.stream_sync) {
       CUstream s = (t_rt.active && t_rt.compute_stream) ? t_rt.compute_stream : pool->stream;
@@ -1176,6 +1304,107 @@ static int parakeet_pool_ensure_sk_ws(parakeet_pool* pool, int64_t need_bytes) {
   pool->sk_ws_dptr = nd;
   pool->sk_ws_cap = alloc_bytes;
   return 1;
+}
+
+static CUdeviceptr parakeet_pool_get_tma_dptr(
+    parakeet_pool* pool, CUstream stream,
+    uint64_t dptr, uint64_t dim0, uint64_t dim1, uint64_t stride_bytes,
+    int32_t dtype_enum, int32_t elem_bytes, int32_t swizzle_enum,
+    uint32_t box0, uint32_t box1, uint32_t elem_stride0, uint32_t elem_stride1) {
+  if (!pool || !g_drv.tensor_map_encode_tiled || !g_drv.mem_alloc || !g_drv.htod_async) return 0;
+  if (!dptr || (dptr & 15u) != 0u) return 0;
+  if (dim0 < 1u || dim1 < 1u || dim0 > (UINT64_C(1) << 32) || dim1 > (UINT64_C(1) << 32)) return 0;
+  if (stride_bytes < 16u || (stride_bytes & 15u) != 0u || stride_bytes >= (UINT64_C(1) << 40)) return 0;
+  if (box0 < 1u || box0 > 256u || box1 < 1u || box1 > 256u) return 0;
+  if (elem_bytes <= 0) return 0;
+  uint64_t box_bytes = (uint64_t)box0 * (uint64_t)elem_bytes;
+  if (box_bytes < 16u || (box_bytes & 15u) != 0u) return 0;
+  if (swizzle_enum == 1 && box_bytes > 32u) return 0;
+  if (swizzle_enum == 2 && box_bytes > 64u) return 0;
+  if (swizzle_enum == 3 && box_bytes > 128u) return 0;
+  if (elem_stride0 < 1u || elem_stride0 > 8u || elem_stride1 < 1u || elem_stride1 > 8u) return 0;
+
+  if (!pool->tma_slab_dptr) {
+    CUdeviceptr slab = 0;
+    if (g_drv.mem_alloc(&slab, (size_t)(PARAKEET_TMA_CACHE_CAP * 128 + 128)) != 0 || !slab) return 0;
+    pool->tma_slab_dptr = slab;
+    pool->tma_slab_aligned = (CUdeviceptr)(((uint64_t)slab + 127u) & ~UINT64_C(127));
+    memset(pool->tma_cache, 0, sizeof(pool->tma_cache));
+    pool->tma_lru_clock = 0;
+  }
+
+  int fresh_slot = -1;
+  int reused_slot = -1;
+  int lru_slot = 0;
+  uint64_t lru_time = UINT64_MAX;
+  for (int i = 0; i < PARAKEET_TMA_CACHE_CAP; ++i) {
+    parakeet_tma_cache_entry* e = &pool->tma_cache[i];
+    if (e->valid) {
+      if (e->dptr == dptr && e->dim0 == dim0 && e->dim1 == dim1 &&
+          e->stride_bytes == stride_bytes && e->dtype_enum == dtype_enum &&
+          e->swizzle_enum == swizzle_enum && e->box0 == box0 && e->box1 == box1 &&
+          e->elem_stride0 == elem_stride0 && e->elem_stride1 == elem_stride1) {
+        e->last_used = ++pool->tma_lru_clock;
+        return pool->tma_slab_aligned + (CUdeviceptr)((uint64_t)i * 128u);
+      }
+      if (e->last_used < lru_time) {
+        lru_time = e->last_used;
+        lru_slot = i;
+      }
+    } else if (!e->was_used && fresh_slot < 0) {
+      fresh_slot = i;
+    } else if (reused_slot < 0) {
+      reused_slot = i;
+    }
+  }
+
+  int slot = fresh_slot;
+  if (slot < 0) {
+    /* Sync all pool streams before overwriting any previously-written or evicted TMA slot on GPU. */
+    parakeet_pool_sync_streams(pool);
+    slot = (reused_slot >= 0) ? reused_slot : lru_slot;
+  }
+
+  uint8_t raw_tmap[256];
+  memset(raw_tmap, 0, sizeof(raw_tmap));
+  void* aligned_tmap = (void*)(((uintptr_t)raw_tmap + 127u) & ~(uintptr_t)127u);
+  uint64_t gdim[2] = { dim0, dim1 };
+  uint64_t gstr[1] = { stride_bytes };
+  uint32_t bdim[2] = { box0, box1 };
+  uint32_t estr[2] = { elem_stride0, elem_stride1 };
+  CUresult erc = g_drv.tensor_map_encode_tiled(
+      aligned_tmap,
+      (int)dtype_enum,
+      2u,
+      (void*)(uintptr_t)dptr,
+      gdim,
+      gstr,
+      bdim,
+      estr,
+      0, /* CU_TENSOR_MAP_INTERLEAVE_NONE */
+      (int)swizzle_enum,
+      2, /* CU_TENSOR_MAP_L2_PROMOTION_L2_128B */
+      0  /* CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE */);
+  if (erc != 0) return 0;
+
+  CUdeviceptr slot_dptr = pool->tma_slab_aligned + (CUdeviceptr)((uint64_t)slot * 128u);
+  if (g_drv.htod_async(slot_dptr, aligned_tmap, 128u, stream) != 0) return 0;
+
+  parakeet_tma_cache_entry* dst = &pool->tma_cache[slot];
+  dst->dptr = dptr;
+  dst->dim0 = dim0;
+  dst->dim1 = dim1;
+  dst->stride_bytes = stride_bytes;
+  dst->dtype_enum = dtype_enum;
+  dst->swizzle_enum = swizzle_enum;
+  dst->box0 = box0;
+  dst->box1 = box1;
+  dst->elem_stride0 = elem_stride0;
+  dst->elem_stride1 = elem_stride1;
+  dst->last_used = ++pool->tma_lru_clock;
+  dst->valid = 1;
+  dst->was_used = 1;
+  return slot_dptr;
 }
 
 static int parakeet_cu_dag_enabled(void) {
@@ -1923,15 +2152,60 @@ static CUresult parakeet_cu_emit_memset(parakeet_cu_rt* rt, CUdeviceptr dst, siz
   return 0;
 }
 
+static CUresult parakeet_cu_launch_cluster_ex(
+    CUfunction cu_fn,
+    unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int block_x, unsigned int smem_bytes,
+    CUstream stream, void** kargs,
+    int32_t cluster_x, int32_t cluster_y, int32_t cluster_z) {
+  unsigned int cx = cluster_x > 0 ? (unsigned int)cluster_x : 1u;
+  unsigned int cy = cluster_y > 0 ? (unsigned int)cluster_y : 1u;
+  unsigned int cz = cluster_z > 0 ? (unsigned int)cluster_z : 1u;
+  if (cx > 1u || cy > 1u || cz > 1u) {
+    /* Never silently drop cluster dimensions and launch a cluster-dependent kernel via cuLaunchKernel. */
+    if (!g_drv.launch_ex || (grid_x % cx) != 0u || (grid_y % cy) != 0u || (grid_z % cz) != 0u) {
+      return 1; /* CUDA_ERROR_INVALID_VALUE */
+    }
+    PARAKEET_CU_LAUNCH_ATTR attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.id = PARAKEET_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+    attr.value.clusterDim.x = cx;
+    attr.value.clusterDim.y = cy;
+    attr.value.clusterDim.z = cz;
+    PARAKEET_CU_LAUNCH_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.gridDimX = grid_x;
+    cfg.gridDimY = grid_y;
+    cfg.gridDimZ = grid_z;
+    cfg.blockDimX = block_x;
+    cfg.blockDimY = 1u;
+    cfg.blockDimZ = 1u;
+    cfg.sharedMemBytes = smem_bytes;
+    cfg.hStream = stream;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1u;
+    return g_drv.launch_ex(&cfg, cu_fn, kargs, NULL);
+  }
+  return g_drv.launch(cu_fn, grid_x, grid_y, grid_z, block_x, 1u, 1u, smem_bytes, stream, kargs, NULL);
+}
+
 static CUresult parakeet_cu_emit_kernel(
-    parakeet_cu_rt* rt, int32_t kernel_idx, void* cu_fn, unsigned int grid_x, unsigned int block_x,
-    unsigned int smem_bytes,
+    parakeet_cu_rt* rt, int32_t kernel_idx, void* cu_fn,
+    unsigned int grid_x, unsigned int grid_y, unsigned int grid_z,
+    unsigned int block_x, unsigned int smem_bytes,
+    int32_t cluster_x, int32_t cluster_y, int32_t cluster_z,
     void** kargs, int64_t k_total, int64_t k_csize,
     CUdeviceptr flag_ptr, CUdeviceptr info_ptr, int has_errors,
     const uint8_t* scalar_buf, int32_t scalar_nbytes,
     const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs) {
   parakeet_cu_resolve_gplan(rt);
   CUstream active_stream = parakeet_active_stream(rt);
+  if ((cluster_x > 1 || cluster_y > 1 || cluster_z > 1) && g_drv.launch_ex) {
+    if (rt->gmode != 0) parakeet_cu_abort_graph(rt);
+    return parakeet_cu_launch_cluster_ex(
+        cu_fn, grid_x, grid_y, grid_z, block_x, smem_bytes, active_stream, kargs,
+        cluster_x, cluster_y, cluster_z);
+  }
   if (rt->gmode == 0 || !rt->gplan) {
     return g_drv.launch(cu_fn, grid_x, 1u, 1u, block_x, 1u, 1u, smem_bytes, active_stream, kargs, NULL);
   }
@@ -2423,8 +2697,16 @@ PARAKEET_EXPORT int32_t parakeet_cu_init(void) {
   g_drv.host_alloc = (parakeet_fn_cuMemHostAlloc)dlsym(lib, "cuMemHostAlloc");
   g_drv.host_free = (parakeet_fn_cuMemFreeHost)dlsym(lib, "cuMemFreeHost");
 
+  /* Optional Hopper+ (SM90+) cluster launch & TMA tensor map symbols (graceful if missing) */
+  g_drv.launch_ex = (fn_cuLaunchKernelEx)dlsym(lib, "cuLaunchKernelEx");
+  g_drv.tensor_map_encode_tiled = (fn_cuTensorMapEncodeTiled)dlsym(lib, "cuTensorMapEncodeTiled");
+  g_drv.has_cluster_launch = g_drv.launch_ex ? 1 : 0;
+  g_drv.has_tma = g_drv.tensor_map_encode_tiled ? 1 : 0;
+
   if (!g_drv.launch || !g_drv.mem_alloc || !g_drv.mem_free || !g_drv.memset_async || !g_drv.htod_async || !g_drv.dtoh) {
     g_drv.has_overlap = 0;
+    g_drv.has_cluster_launch = 0;
+    g_drv.has_tma = 0;
     pthread_mutex_unlock(&g_init_mu);
     return 2;
   }
@@ -2483,6 +2765,10 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_custom(
   g_drv.host_alloc = NULL;
   g_drv.host_free = NULL;
   g_drv.has_overlap = 0;
+  g_drv.launch_ex = NULL;
+  g_drv.tensor_map_encode_tiled = NULL;
+  g_drv.has_cluster_launch = 0;
+  g_drv.has_tma = 0;
   g_drv.ready = 2; /* custom/mock driver; subsequent parakeet_cu_init() restores libcuda.so */
   pthread_mutex_unlock(&g_init_mu);
   return 0;
@@ -4143,6 +4429,13 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
   int64_t lf_numel = 0;
   CUdeviceptr lf_orig_out = 0;
   int lf_ob = -1;
+  int64_t tiled_nb_m = 0;
+  int64_t tiled_nb_n = 0;
+  int64_t tiled_batch = 1;
+  int64_t tiled_sk = 1;
+  int64_t tiled_M = 0;
+  int64_t tiled_N = 0;
+  int selected_best_v = -1;
 
   if (kd->is_tiled) {
     int64_t dims[PARAKEET_MAX_DIMS];
@@ -4198,6 +4491,17 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         (rt->splitk_reduce_fn != NULL && rt->pool != NULL) ? 1 : 0,
         &launch_fn, &block, &smem_bytes, &grid, &sk, &lf, &best_v);
     if (grid <= 0) return 0;
+    {
+      int32_t eff_bm = (kd->n_variants > 0 && best_v >= 0 && best_v < kd->n_variants) ? kd->var_bm[best_v] : kd->bm;
+      int32_t eff_bn = (kd->n_variants > 0 && best_v >= 0 && best_v < kd->n_variants) ? kd->var_bn[best_v] : kd->bn;
+      tiled_nb_m = eff_bm > 0 ? ((M + eff_bm - 1) / eff_bm) : 0;
+      tiled_nb_n = eff_bn > 0 ? ((N + eff_bn - 1) / eff_bn) : 0;
+      tiled_batch = batch;
+      tiled_sk = sk;
+      tiled_M = M;
+      tiled_N = N;
+      selected_best_v = best_v;
+    }
     if (!launch_fn) {
       if (rt->gmode == 1) {
         parakeet_cu_abort_graph(rt);
@@ -4279,7 +4583,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
   }
 
   /* Pack kernelParams directly on stack & snapshot scalar bytes for exact graph param comparison */
-  void* kargs[4 + PARAKEET_MAX_SCALARS + PARAKEET_MAX_BUFS];
+  void* kargs[4 + PARAKEET_MAX_SCALARS + PARAKEET_MAX_BUFS + PARAKEET_MAX_TMA_OPS];
   uint8_t scalar_snap[PARAKEET_MAX_SCALAR_BYTES];
   int32_t scalar_nbytes = 0;
   int pos = 0;
@@ -4320,8 +4624,119 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     parakeet_s1_dag_record_op(rt, rt->op_idx - 1, s1_sat, kd->has_errors, flag_ptr, s1_refs, s1_n_refs);
   }
 
+  unsigned int grid_x_u = (unsigned int)grid;
+  unsigned int grid_y_u = 1u;
+  unsigned int grid_z_u = 1u;
+  int is_primary_variant = (!kd->is_tiled || kd->n_variants <= 0 || selected_best_v == 0) ? 1 : 0;
+  int32_t cl_x = is_primary_variant ? kd->cluster_x : 0;
+  int32_t cl_y = is_primary_variant ? kd->cluster_y : 0;
+  int32_t cl_z = is_primary_variant ? kd->cluster_z : 0;
+  int need_cluster = (cl_x > 1 || cl_y > 1 || cl_z > 1) ? 1 : 0;
+  int can_cluster = 0;
+  if (need_cluster && g_drv.launch_ex) {
+    unsigned int cx = cl_x > 0 ? (unsigned int)cl_x : 1u;
+    unsigned int cy = cl_y > 0 ? (unsigned int)cl_y : 1u;
+    unsigned int cz = cl_z > 0 ? (unsigned int)cl_z : 1u;
+    if (kd->is_tiled) {
+      /* Always map tiled cluster launches to 3D grid (nb_m, nb_n, batch) so clusterDim.x
+         pairs adjacent M tiles (for B multicast / 2-SM MMA) and clusterDim.y pairs adjacent N tiles. */
+      if (tiled_sk == 1 && tiled_nb_m > 0 && tiled_nb_n > 0 && tiled_batch > 0 &&
+          (tiled_nb_m % cx) == 0 && (tiled_nb_n % cy) == 0 && (tiled_batch % cz) == 0) {
+        grid_x_u = (unsigned int)tiled_nb_m;
+        grid_y_u = (unsigned int)tiled_nb_n;
+        grid_z_u = (unsigned int)tiled_batch;
+        can_cluster = 1;
+      }
+    } else if (cy == 1u && cz == 1u && (grid_x_u % cx) == 0u) {
+      /* Never reshape non-tiled 1D blockIdx.x kernels into 2D/3D grids. */
+      can_cluster = 1;
+    }
+  }
+
+  int32_t n_tma = is_primary_variant ? kd->n_tma_ops : 0;
+  if (n_tma < 0) n_tma = 0;
+  if (n_tma > PARAKEET_MAX_TMA_OPS) n_tma = PARAKEET_MAX_TMA_OPS;
+  if ((need_cluster || n_tma > 0) && rt->gmode != 0) {
+    /* Abort CUDA graph capture/replay BEFORE any TMA HtoD upload or fallback switch. */
+    parakeet_cu_abort_graph(rt);
+  }
+  CUdeviceptr tma_dptrs[PARAKEET_MAX_TMA_OPS];
+  int tma_ok = 1;
+  if (n_tma > 0) {
+    if (tiled_sk != 1 || (need_cluster && !can_cluster) || !g_drv.tensor_map_encode_tiled || !rt->pool) {
+      tma_ok = 0;
+    } else {
+      CUstream active_stream = parakeet_active_stream(rt);
+      for (int t = 0; t < n_tma; ++t) {
+        const parakeet_tma_op_desc* op = &kd->tma_ops[t];
+        if (op->buf_idx < 0 || op->buf_idx >= n_bufs || op->elem_bytes <= 0) {
+          tma_ok = 0;
+          break;
+        }
+        int64_t dim0 = op->dim0_is_var ? *(const int64_t*)(raw + op->dim0_val) : op->dim0_val;
+        int64_t dim1 = op->dim1_is_var ? *(const int64_t*)(raw + op->dim1_val) : op->dim1_val;
+        int64_t stride_e = op->stride_is_var ? *(const int64_t*)(raw + op->stride_val) : op->stride_val;
+        int64_t off_e = op->offset_is_var ? *(const int64_t*)(raw + op->offset_val) : op->offset_val;
+        if (dim0 <= 0 || dim1 <= 0 || stride_e <= 0 || off_e < 0) {
+          tma_ok = 0;
+          break;
+        }
+        uint64_t base_ptr = (uint64_t)dptrs[op->buf_idx] + (uint64_t)off_e * (uint64_t)op->elem_bytes;
+        uint64_t stride_b = (uint64_t)stride_e * (uint64_t)op->elem_bytes;
+        uint32_t es0 = op->elem_stride0 > 0 ? (uint32_t)op->elem_stride0 : 1u;
+        uint32_t es1 = op->elem_stride1 > 0 ? (uint32_t)op->elem_stride1 : 1u;
+        CUdeviceptr td = parakeet_pool_get_tma_dptr(
+            rt->pool, active_stream, base_ptr, (uint64_t)dim0, (uint64_t)dim1, stride_b,
+            op->dtype_enum, op->elem_bytes, op->swizzle_enum,
+            (uint32_t)op->box0, (uint32_t)op->box1, es0, es1);
+        if (!td) {
+          tma_ok = 0;
+          break;
+        }
+        tma_dptrs[t] = td;
+      }
+    }
+  }
+
+  if ((need_cluster && !can_cluster) || (n_tma > 0 && !tma_ok)) {
+    /* Select the dedicated non-cluster / non-TMA fallback kernel; NEVER launch a
+       cluster-dependent or TMA kernel without its cluster or tensor map descriptors. */
+    void* fb_fn = kd->non_cluster_fn;
+    if (!fb_fn && rt->py_fallback && rt->py_fallback(-10, (void*)(uintptr_t)kernel, -2, 0) == 0) {
+      fb_fn = rt->descs[kernel].non_cluster_fn;
+    }
+    if (!fb_fn) {
+      return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 10, 0);
+    }
+    launch_fn = fb_fn;
+    if (kd->non_cluster_threads > 0) block = kd->non_cluster_threads;
+    smem_bytes = kd->non_cluster_smem >= 0 ? kd->non_cluster_smem : 0;
+    cl_x = cl_y = cl_z = 0;
+    if (kd->is_tiled && kd->non_cluster_bm > 0 && kd->non_cluster_bn > 0 && tiled_M > 0 && tiled_N > 0) {
+      int64_t fb_nb_m = (tiled_M + kd->non_cluster_bm - 1) / kd->non_cluster_bm;
+      int64_t fb_nb_n = (tiled_N + kd->non_cluster_bn - 1) / kd->non_cluster_bn;
+      grid_x_u = (unsigned int)(tiled_batch * fb_nb_m * fb_nb_n * tiled_sk);
+    } else {
+      grid_x_u = (unsigned int)grid;
+    }
+    grid_y_u = 1u;
+    grid_z_u = 1u;
+  } else {
+    if (!need_cluster) {
+      cl_x = cl_y = cl_z = 0;
+    }
+    if (n_tma > 0) {
+      if (rt->gmode != 0) parakeet_cu_abort_graph(rt);
+      for (int t = 0; t < n_tma; ++t) {
+        kargs[pos++] = &tma_dptrs[t];
+      }
+    }
+  }
+
   CUresult rc = parakeet_cu_emit_kernel(
-      rt, kernel, launch_fn, (unsigned int)grid, (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0), kargs,
+      rt, kernel, launch_fn, grid_x_u, grid_y_u, grid_z_u,
+      (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0),
+      cl_x, cl_y, cl_z, kargs,
       k_total, k_csize, flag_ptr, info_ptr, kd->has_errors, scalar_snap, scalar_nbytes, dptrs, sizes, buf_wr, n_bufs);
   if (rc != 0) {
     return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 8, (int)rc);
@@ -4336,7 +4751,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     void* rargs[4] = { &red_dptrs[0], &red_dptrs[1], &lf_numel, &lf_sk };
     unsigned int rgrid = (unsigned int)((lf_numel + 255) / 256);
     CUresult rrc = parakeet_cu_emit_kernel(
-        rt, -1, rt->splitk_reduce_fn, rgrid, 256u, 0u, rargs, lf_numel, lf_sk, 0, 0, 0, NULL, 0,
+        rt, -1, rt->splitk_reduce_fn, rgrid, 1u, 1u, 256u, 0u, 0, 0, 0, rargs, lf_numel, lf_sk, 0, 0, 0, NULL, 0,
         red_dptrs, red_sizes, red_wr, 2);
     if (rrc != 0) {
       return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 9, (int)rrc);
@@ -4414,6 +4829,82 @@ PARAKEET_EXPORT void* parakeet_cu_get_compute_stream(void) {
 
 PARAKEET_EXPORT int32_t parakeet_cu_overlap_available(void) {
   return g_drv.has_overlap ? 1 : 0;
+}
+
+/* ---- Hopper+ (SM90+) cluster launch & TMA tensor map primitives -------- */
+
+PARAKEET_EXPORT int32_t parakeet_cu_has_cluster_launch(void) {
+  return g_drv.has_cluster_launch ? 1 : 0;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_has_tma(void) {
+  return g_drv.has_tma ? 1 : 0;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_init_hopper_custom(
+    void* launch_ex, void* tensor_map_encode_tiled) {
+  pthread_mutex_lock(&g_init_mu);
+  g_drv.launch_ex = (fn_cuLaunchKernelEx)launch_ex;
+  g_drv.tensor_map_encode_tiled = (fn_cuTensorMapEncodeTiled)tensor_map_encode_tiled;
+  g_drv.has_cluster_launch = g_drv.launch_ex ? 1 : 0;
+  g_drv.has_tma = g_drv.tensor_map_encode_tiled ? 1 : 0;
+  if (g_drv.ready == 0 && (g_drv.has_cluster_launch || g_drv.has_tma)) {
+    g_drv.ready = 2;
+  }
+  pthread_mutex_unlock(&g_init_mu);
+  return 0;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_launch_cluster_ex_py(
+    void* cu_fn,
+    uint32_t grid_x, uint32_t grid_y, uint32_t grid_z,
+    uint32_t block_x, uint32_t smem_bytes,
+    void* stream, void** kargs,
+    int32_t cluster_x, int32_t cluster_y, int32_t cluster_z) {
+  if (!cu_fn) return -1;
+  return (int32_t)parakeet_cu_launch_cluster_ex(
+      (CUfunction)cu_fn,
+      grid_x, grid_y, grid_z,
+      block_x, smem_bytes,
+      (CUstream)stream, kargs,
+      cluster_x, cluster_y, cluster_z);
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_tensor_map_encode_tiled(
+    void* tensor_map_out,
+    int32_t data_type,
+    uint32_t rank,
+    uint64_t global_addr,
+    const uint64_t* global_dim,
+    const uint64_t* global_strides,
+    const uint32_t* box_dim,
+    const uint32_t* elem_strides,
+    int32_t interleave,
+    int32_t swizzle,
+    int32_t l2_promotion,
+    int32_t oob_fill) {
+  if (!g_drv.tensor_map_encode_tiled || !tensor_map_out || !global_dim || !box_dim || !elem_strides) {
+    return -1;
+  }
+  if (rank < 1u || rank > 5u) {
+    return -1;
+  }
+  if (rank > 1u && !global_strides) {
+    return -1;
+  }
+  return (int32_t)g_drv.tensor_map_encode_tiled(
+      tensor_map_out,
+      (int)data_type,
+      rank,
+      (void*)(uintptr_t)global_addr,
+      global_dim,
+      rank > 1u ? global_strides : NULL,
+      box_dim,
+      elem_strides,
+      (int)interleave,
+      (int)swizzle,
+      (int)l2_promotion,
+      (int)oob_fill);
 }
 
 PARAKEET_EXPORT int32_t parakeet_cu_init_overlap_custom(
@@ -4558,6 +5049,27 @@ class ParakeetMultiGemmSub(ctypes.Structure):
   ]
 
 
+class ParakeetTmaOpDesc(ctypes.Structure):
+  _fields_ = [
+    ("buf_idx", ctypes.c_int32),
+    ("dtype_enum", ctypes.c_int32),
+    ("elem_bytes", ctypes.c_int32),
+    ("swizzle_enum", ctypes.c_int32),
+    ("box0", ctypes.c_int32),
+    ("box1", ctypes.c_int32),
+    ("dim0_is_var", ctypes.c_int32),
+    ("dim0_val", ctypes.c_int64),
+    ("dim1_is_var", ctypes.c_int32),
+    ("dim1_val", ctypes.c_int64),
+    ("stride_is_var", ctypes.c_int32),
+    ("stride_val", ctypes.c_int64),
+    ("offset_is_var", ctypes.c_int32),
+    ("offset_val", ctypes.c_int64),
+    ("elem_stride0", ctypes.c_int32),
+    ("elem_stride1", ctypes.c_int32),
+  ]
+
+
 class ParakeetCuKDesc(ctypes.Structure):
   _fields_ = [
     ("cu_fn", ctypes.c_void_p),
@@ -4609,6 +5121,16 @@ class ParakeetCuKDesc(ctypes.Structure):
     ("var_bk", ctypes.c_int32 * MAX_VARIANTS),
     ("var_threads", ctypes.c_int32 * MAX_VARIANTS),
     ("var_smem", ctypes.c_int32 * MAX_VARIANTS),
+    ("cluster_x", ctypes.c_int32),
+    ("cluster_y", ctypes.c_int32),
+    ("cluster_z", ctypes.c_int32),
+    ("non_cluster_fn", ctypes.c_void_p),
+    ("non_cluster_threads", ctypes.c_int32),
+    ("non_cluster_smem", ctypes.c_int32),
+    ("non_cluster_bm", ctypes.c_int32),
+    ("non_cluster_bn", ctypes.c_int32),
+    ("n_tma_ops", ctypes.c_int32),
+    ("tma_ops", ParakeetTmaOpDesc * MAX_TMA_OPS),
   ]
 
 
@@ -4926,6 +5448,41 @@ class NativeCudaRuntime:
     lib.parakeet_cu_get_compute_stream.argtypes = []
     lib.parakeet_cu_overlap_available.restype = ctypes.c_int32
     lib.parakeet_cu_overlap_available.argtypes = []
+    lib.parakeet_cu_has_cluster_launch.restype = ctypes.c_int32
+    lib.parakeet_cu_has_cluster_launch.argtypes = []
+    lib.parakeet_cu_has_tma.restype = ctypes.c_int32
+    lib.parakeet_cu_has_tma.argtypes = []
+    lib.parakeet_cu_init_hopper_custom.restype = ctypes.c_int32
+    lib.parakeet_cu_init_hopper_custom.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.parakeet_cu_launch_cluster_ex_py.restype = ctypes.c_int32
+    lib.parakeet_cu_launch_cluster_ex_py.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_uint32,
+      ctypes.c_uint32,
+      ctypes.c_uint32,
+      ctypes.c_uint32,
+      ctypes.c_uint32,
+      ctypes.c_void_p,
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.c_int32,
+      ctypes.c_int32,
+    ]
+    lib.parakeet_cu_tensor_map_encode_tiled.restype = ctypes.c_int32
+    lib.parakeet_cu_tensor_map_encode_tiled.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_int32,
+      ctypes.c_uint32,
+      ctypes.c_uint64,
+      ctypes.POINTER(ctypes.c_uint64),
+      ctypes.POINTER(ctypes.c_uint64),
+      ctypes.POINTER(ctypes.c_uint32),
+      ctypes.POINTER(ctypes.c_uint32),
+      ctypes.c_int32,
+      ctypes.c_int32,
+      ctypes.c_int32,
+      ctypes.c_int32,
+    ]
     lib.parakeet_cu_init_overlap_custom.restype = ctypes.c_int32
     lib.parakeet_cu_init_overlap_custom.argtypes = [ctypes.c_void_p] * 11
     lib.parakeet_cu_stream_create.restype = ctypes.c_int32
@@ -4957,6 +5514,7 @@ class NativeCudaRuntime:
     lib.parakeet_cu_host_free.restype = ctypes.c_int32
     lib.parakeet_cu_host_free.argtypes = [ctypes.c_void_p]
     self.lib = lib
+    self._tensor_map_cache = None
     self.dispatch_address = ctypes.cast(lib.parakeet_cu_dispatch, ctypes.c_void_p).value or 0
 
   def make_owner(self, dptr: int, cap: int, ctx, generation: int, device_id: int | None = None) -> _CBlockOwner:
@@ -4966,6 +5524,66 @@ class NativeCudaRuntime:
   def overlap_available(self) -> bool:
     """Return True if native 2-stream overlap driver symbols are loaded."""
     return bool(self.lib.parakeet_cu_overlap_available())
+
+  @property
+  def has_cluster_launch(self) -> bool:
+    """Return True if ``cuLaunchKernelEx`` (SM90+ cluster launch) is loaded."""
+    return bool(self.lib.parakeet_cu_has_cluster_launch())
+
+  @property
+  def has_tma(self) -> bool:
+    """Return True if ``cuTensorMapEncodeTiled`` (SM90+ TMA) is loaded."""
+    return bool(self.lib.parakeet_cu_has_tma())
+
+  @property
+  def tensor_map_cache(self):
+    """Host-side bounded LRU cache for 128-byte aligned TMA ``CUtensorMap`` descriptors."""
+    if self._tensor_map_cache is None:
+      from .gpu_tma import TensorMapCache
+
+      self._tensor_map_cache = TensorMapCache(encoder=self.tensor_map_encode_tiled)
+    return self._tensor_map_cache
+
+  def tensor_map_encode_tiled(
+    self,
+    out_addr: int,
+    data_type: int,
+    rank: int,
+    global_addr: int,
+    global_dim: tuple[int, ...],
+    global_strides: tuple[int, ...],
+    box_dim: tuple[int, ...],
+    element_strides: tuple[int, ...],
+    interleave: int,
+    swizzle: int,
+    l2_promotion: int,
+    oob_fill: int,
+  ) -> int:
+    """Invoke ``cuTensorMapEncodeTiled`` via the native CUDA Driver API binding."""
+    r = int(rank)
+    gdim_arr = (ctypes.c_uint64 * r)(*(int(x) for x in global_dim))
+    if r > 1:
+      gstr_arr = (ctypes.c_uint64 * (r - 1))(*(int(x) for x in global_strides))
+    else:
+      gstr_arr = None
+    bdim_arr = (ctypes.c_uint32 * r)(*(int(x) for x in box_dim))
+    estr_arr = (ctypes.c_uint32 * r)(*(int(x) for x in element_strides))
+    return int(
+      self.lib.parakeet_cu_tensor_map_encode_tiled(
+        ctypes.c_void_p(int(out_addr)),
+        int(data_type),
+        r,
+        int(global_addr),
+        gdim_arr,
+        gstr_arr,
+        bdim_arr,
+        estr_arr,
+        int(interleave),
+        int(swizzle),
+        int(l2_promotion),
+        int(oob_fill),
+      )
+    )
 
   def restore_driver(self) -> int:
     """Re-initialize the native CUDA driver table from ``libcuda.so`` after mock overrides.
@@ -5095,7 +5713,9 @@ class NativeCudaRuntime:
       raise RuntimeError(f"cuMemFreeHost failed (rc={rc})")
 
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
-    """Release idle cached GPU arenas, Split-K workspaces, and freelist blocks."""
+    """Release idle cached GPU arenas, Split-K workspaces, freelist blocks, and TMA descriptors."""
+    if self._tensor_map_cache is not None:
+      self._tensor_map_cache.clear()
     return int(self.lib.parakeet_cu_release_cached(1 if allow_active else 0))
 
   def mem_info(self) -> tuple[int, int] | None:
