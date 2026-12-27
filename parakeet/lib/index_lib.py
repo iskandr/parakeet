@@ -236,7 +236,7 @@ def unique(el, ar, return_index=False, return_inverse=False, return_counts=False
       diff = ops.prim("ne", (cur, prv), Bool)
     return ops.lor(cmp("eq", i, ZERO), diff)
 
-  mask = el.delayed(Bool, (n,), is_new, cost=4)
+  mask = el.delayed(Bool, (n,), is_new, roots=el.get_roots(sorted_v), cost=4)
   starts = el.nonzero1d(mask)
   uniq_vals = el.as_concrete(el.getitem(sorted_v, starts))
 
@@ -246,7 +246,7 @@ def unique(el, ar, return_index=False, return_inverse=False, return_counts=False
   if ret_inv:
     from .numpy_lib import cumsum as _np_cumsum
 
-    flags = el.delayed(Int64, (n,), lambda idx: cast(is_new(idx), Int64), cost=4)
+    flags = el.delayed(Int64, (n,), lambda idx: cast(is_new(idx), Int64), roots=el.get_roots(sorted_v), cost=4)
     sorted_gid = el.as_concrete(_np_cumsum(el, flags))
     inv = el.alloc_array(Int64, (n,), label="uniq_inv")
     el.consume(order)

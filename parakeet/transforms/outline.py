@@ -620,13 +620,13 @@ def _canonical_slice(
 
 def _stmt_written_bufs(
   s: ir.Stmt,
-  cache: dict[int, tuple[frozenset[int], bool]] | None = None,
+  cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
 ) -> tuple[frozenset[int], bool]:
   """Return ``(written_buf_uids, has_reduction)`` for a top-level operator statement."""
   if cache is not None:
     hit = cache.get(id(s))
-    if hit is not None:
-      return hit
+    if hit is not None and hit[0] is s:
+      return hit[1]
   writes: set[int] = set()
   has_red = False
   for sub in ir.walk_stmts([s]):
@@ -640,19 +640,19 @@ def _stmt_written_bufs(
       writes.update(v.uid for v in sub.monoidal_tile.out_bufs.values())
   res = (frozenset(writes), has_red)
   if cache is not None:
-    cache[id(s)] = res
+    cache[id(s)] = (s, res)
   return res
 
 
 def _stmt_read_bufs(
   s: ir.Stmt,
-  cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+  cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> tuple[frozenset[int], frozenset[str]]:
   """Return ``(read_buf_uids, fold_ops)`` for a top-level operator statement."""
   if cache is not None:
     hit = cache.get(id(s))
-    if hit is not None:
-      return hit
+    if hit is not None and hit[0] is s:
+      return hit[1]
   reads: set[int] = set()
   ops_seen: set[str] = set()
   for sub in ir.walk_stmts([s]):
@@ -666,7 +666,7 @@ def _stmt_read_bufs(
           reads.add(x.buf.uid)
   res = (frozenset(reads), frozenset(ops_seen))
   if cache is not None:
-    cache[id(s)] = res
+    cache[id(s)] = (s, res)
   return res
 
 
@@ -675,8 +675,8 @@ def _cut_penalty(
   cut: int,
   next_end: int,
   last_use: dict[int, int],
-  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
-  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+  write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
+  read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> int:
   """Score how cleanly ``cut`` respects producer->consumer fusion boundaries (0 = ideal)."""
   n = len(stmts)
@@ -751,8 +751,8 @@ def _severs_monoid_chain(
   start: int,
   end: int,
   last_use: dict[int, int],
-  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
-  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+  write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
+  read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> bool:
   """True if ``start`` or ``end`` cuts between a contraction (e.g. Q@K^T) and its downstream softmax/reduction."""
   n = len(stmts)
@@ -791,8 +791,8 @@ def _align_contiguous_spans(
   tags: list[tuple],
   safe_top: list[bool],
   last_use: dict[int, int],
-  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
-  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+  write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
+  read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> list[tuple[int, int]]:
   """For contiguous periodic repeated spans, shift the phase to avoid splitting fusion boundaries."""
   if len(spans) < 2:
@@ -938,8 +938,8 @@ def _find_candidate_span_groups(
   last_use: dict[int, int] | None = None,
   min_heavy: int = 2,
   min_occ: int = 2,
-  write_cache: dict[int, tuple[frozenset[int], bool]] | None = None,
-  read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] | None = None,
+  write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
+  read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> list[list[tuple[int, int]]]:
   """Return non-overlapping repeated coarse-tag span groups ranked by statement savings."""
   n = len(stmts)
@@ -1633,8 +1633,8 @@ def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
     pass_changed = False
     # Untouched statements keep their identity across rounds while outlined slices
     # are replaced by fresh CallSub objects, so read/write caches stay valid across rounds.
-    write_cache: dict[int, tuple[frozenset[int], bool]] = {}
-    read_cache: dict[int, tuple[frozenset[int], frozenset[str]]] = {}
+    write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] = {}
+    read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] = {}
     for _ in range(rounds):
       last_use, last_non_incref, first_def = _compute_liveness(fn)
       cand_groups = _find_candidate_span_groups(

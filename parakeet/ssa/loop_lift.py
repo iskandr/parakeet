@@ -1887,6 +1887,8 @@ def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
       )
     ):
       updates.append(ssa.ScatterUpdate(val_e, law.canonical_op, fold=None, associative=True, commutative=True))
+    elif comb_e is b_var:
+      updates.append(ssa.ScatterUpdate(val_e, "assign", fold=None, associative=True, commutative=False))
     elif law.associative:
       fld = ir.Fold(r_var, val_e, a_var, b_var, [], comb_e, init=None, op=None)
       updates.append(

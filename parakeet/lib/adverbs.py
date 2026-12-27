@@ -3189,7 +3189,15 @@ def tanimoto_topk(el, queries, refs, k):
       Const(0.0, Float32),
     )
 
-  scores = el.delayed(Float32, (nq, nr), pair_elem, cost=CHEAP_COST + 1)
+  scores = el.delayed(
+    Float32,
+    (nq, nr),
+    pair_elem,
+    roots=el.union_roots(
+      el.union_roots(el.get_roots(q), el.get_roots(r)), el.union_roots(el.get_roots(pop_q), el.get_roots(pop_r))
+    ),
+    cost=CHEAP_COST + 1,
+  )
   return topk_fold.impl(el, k, scores, axis=1, largest=True)
 
 

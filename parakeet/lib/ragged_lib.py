@@ -1196,17 +1196,21 @@ def partition_by_size(el, offsets, block_thresh=1024, warp_thresh=64):
   lens = el.as_concrete(el.delayed(I, (n_seg,), _seg_len, cost=2))
   ids = el.delayed(Int64, (n_seg,), lambda idx: cast(idx[0], Int64), cost=0)
 
-  heavy_mask = el.delayed(ops.Bool, (n_seg,), lambda idx: cmp("ge", el.elem(lens, idx), b_th), cost=1)
+  heavy_mask = el.delayed(
+    ops.Bool, (n_seg,), lambda idx: cmp("ge", el.elem(lens, idx), b_th), roots=el.get_roots(lens), cost=1
+  )
   med_mask = el.delayed(
     ops.Bool,
     (n_seg,),
     lambda idx: ops.land(cmp("ge", el.elem(lens, idx), w_th), cmp("lt", el.elem(lens, idx), b_th)),
+    roots=el.get_roots(lens),
     cost=2,
   )
   light_mask = el.delayed(
     ops.Bool,
     (n_seg,),
     lambda idx: ops.land(cmp("gt", el.elem(lens, idx), ZERO), cmp("lt", el.elem(lens, idx), w_th)),
+    roots=el.get_roots(lens),
     cost=2,
   )
 

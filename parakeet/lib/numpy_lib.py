@@ -3186,6 +3186,7 @@ def _quantile_impl(el, a, q, axis, keepdims, method, scale: float, name: str):
       out_elt,
       q_arr.shape,
       lambda idx: _quantile_1d_sorted(el, s, el.elem(q_arr, idx), out_elt, method_s),
+      roots=el.union_roots(el.get_roots(s), el.get_roots(q_arr)),
       cost=8,
     )
     if keep:
@@ -3898,7 +3899,13 @@ def select_(el, condlist, choicelist, default=0):
         el.emit(ForRange(j, ZERO, m, ONE, blk, sc))
         return acc
 
-      return el.delayed(out_elt, out_shape, _at_dyn, cost=8)
+      return el.delayed(
+        out_elt,
+        out_shape,
+        _at_dyn,
+        roots=el.union_roots(el.union_roots(el.get_roots(bc), el.get_roots(bv)), el.get_roots(bd)),
+        cost=CHEAP_COST + 1,
+      )
     raise el.error(TypeInferenceError, "select() expects tuple, list, or array sequences for condlist and choicelist")
   if len(conds) != len(choices):
     raise el.error(StaticValueError, "list of cases must be same length as list of conditions")

@@ -2812,6 +2812,54 @@ def _affine_interval_bounds(
       return isub(cur, diff)
     return iadd(cur, imul(Const(coeff, I), diff))
 
+  def _flatten_prim(ex: Expr, op: str) -> list[Expr]:
+    ex_in = _inline_pure_expr(ex, local_defs)
+    if isinstance(ex_in, ir.Prim) and ex_in.op == op and len(ex_in.args) == 2:
+      return [*_flatten_prim(ex_in.args[0], op), *_flatten_prim(ex_in.args[1], op)]
+    # Recognize integer min/max written as select(a < b, a, b) / select(a <= b, a, b) etc.
+    if isinstance(ex_in, ir.Prim) and ex_in.op == "select" and len(ex_in.args) == 3:
+      c_e = _inline_pure_expr(ex_in.args[0], local_defs)
+      t_e, f_e = ex_in.args[1], ex_in.args[2]
+      if isinstance(c_e, ir.Prim) and len(c_e.args) == 2:
+        ca, cb = c_e.args
+        same_tf = facts.same_expr(ca, t_e) and facts.same_expr(cb, f_e)
+        swap_tf = facts.same_expr(ca, f_e) and facts.same_expr(cb, t_e)
+        if op == "min" and ((c_e.op in ("lt", "le") and same_tf) or (c_e.op in ("gt", "ge") and swap_tf)):
+          return [*_flatten_prim(t_e, op), *_flatten_prim(f_e, op)]
+        if op == "max" and ((c_e.op in ("gt", "ge") and same_tf) or (c_e.op in ("lt", "le") and swap_tf)):
+          return [*_flatten_prim(t_e, op), *_flatten_prim(f_e, op)]
+    return [ex_in]
+
+  def _pick_canceling_branch(bound_expr: Expr, op: str, cur_aff, skip_uid: int, coeff: int) -> Expr:
+    """For an upper bound ``min(a, b)`` (or lower bound ``max(a, b)``), every branch
+    ``br`` is individually a sound bound. Prefer a branch that cancels an enclosing
+    variable already present in ``cur_aff`` (e.g. ``k < min(T, N - T*b)`` cancels ``T*b``)."""
+    branches = _flatten_prim(bound_expr, op)
+    if len(branches) <= 1:
+      return bound_expr
+    cur_vars: dict[int, int] = {}
+    for term, tc in cur_aff.terms:
+      if len(term) == 1 and term[0][0] == "v" and term[0][1] != skip_uid:
+        cur_vars[term[0][1]] = int(tc)
+    if not cur_vars:
+      return bound_expr
+    best: Expr | None = None
+    best_score = 0
+    for br in branches:
+      b_aff = facts.affine(br)
+      score = 0
+      for term, bc in b_aff.terms:
+        if len(term) == 1 and term[0][0] == "v":
+          u = term[0][1]
+          if u in cur_vars and cur_vars[u] + coeff * int(bc) == 0:
+            score += 2
+          elif u in cur_vars and (cur_vars[u] > 0) != (coeff * int(bc) > 0):
+            score += 1
+      if score > best_score:
+        best_score = score
+        best = br
+    return best if best is not None else bound_expr
+
   for v_uid in reversed(range_bounds):
     if lo_changed:
       aff_lo = facts.affine(lo_cur)
@@ -2832,12 +2880,19 @@ def _affine_interval_bounds(
       (_affine_lower_bound_uncond(lo_in, facts, nonneg_uids) or -1) >= 0
     )
     hi_eff = _inline_pure_expr(_unwrap_loop_hi_max0(hi, local_defs, facts) if lo_nn else hi, local_defs)
-    hi_incl = isub(hi_eff, ONE)
     if c_lo is not None and c_lo != 0:
-      lo_cur = _sub_var(lo_cur, v_var, lo_in if c_lo > 0 else hi_incl, c_lo)
+      if c_lo > 0:
+        b_lo = _pick_canceling_branch(lo_in, "max", aff_lo, v_uid, c_lo)
+      else:
+        b_lo = isub(_pick_canceling_branch(hi_eff, "min", aff_lo, v_uid, c_lo), ONE)
+      lo_cur = _sub_var(lo_cur, v_var, b_lo, c_lo)
       lo_changed = True
     if c_hi is not None and c_hi != 0:
-      hi_cur = _sub_var(hi_cur, v_var, hi_incl if c_hi > 0 else lo_in, c_hi)
+      if c_hi > 0:
+        b_hi = isub(_pick_canceling_branch(hi_eff, "min", aff_hi, v_uid, c_hi), ONE)
+      else:
+        b_hi = _pick_canceling_branch(lo_in, "max", aff_hi, v_uid, c_hi)
+      hi_cur = _sub_var(hi_cur, v_var, b_hi, c_hi)
       hi_changed = True
 
   if lo_cur is e and hi_cur is e:

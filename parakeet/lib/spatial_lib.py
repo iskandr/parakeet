@@ -93,6 +93,7 @@ def morton_order(el, coords):
         lambda idx, _col=col: ops.select(
           ops.prim("isfinite", (el.elem(_col, idx),), Bool), el.elem(_col, idx), pos_inf
         ),
+        roots=el.get_roots(col),
         cost=2,
       )
       safe_max = el.delayed(
@@ -101,6 +102,7 @@ def morton_order(el, coords):
         lambda idx, _col=col: ops.select(
           ops.prim("isfinite", (el.elem(_col, idx),), Bool), el.elem(_col, idx), neg_inf
         ),
+        roots=el.get_roots(col),
         cost=2,
       )
       mn = el.tmp(el.as_scalar(amin(el, safe_min, None, keepdims=False)), "mn")

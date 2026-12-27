@@ -46,8 +46,8 @@ def _split_bytes_impl(el, buf, sep=10, skip_empty=False):
 
   n = arr.shape[0]
   # Pass 1: compact all non-separator bytes (data-parallel IndexFilter)
-  is_sep = el.delayed(ops.Bool, (n,), lambda idx: cmp("eq", el.elem(arr, idx), sep_b), cost=1)
-  is_keep = el.delayed(ops.Bool, (n,), lambda idx: cmp("ne", el.elem(arr, idx), sep_b), cost=1)
+  is_sep = el.delayed(ops.Bool, (n,), lambda idx: cmp("eq", el.elem(arr, idx), sep_b), roots=el.get_roots(arr), cost=1)
+  is_keep = el.delayed(ops.Bool, (n,), lambda idx: cmp("ne", el.elem(arr, idx), sep_b), roots=el.get_roots(arr), cost=1)
   values = el.as_concrete(el.getitem(arr, is_keep))
 
   # Pass 2: collect separator positions (IndexFilter over range(n))
@@ -65,9 +65,11 @@ def _split_bytes_impl(el, buf, sep=10, skip_empty=False):
     stop = ops.select(cmp("eq", k, m), n, el.elem(sep_pos, (k,)))
     return isub(stop, start)
 
-  lengths = el.delayed(I, (n_segs_raw,), _seg_len, cost=3)
+  lengths = el.delayed(I, (n_segs_raw,), _seg_len, roots=el.get_roots(sep_pos), cost=3)
   if drop_empty:
-    non_empty = el.delayed(ops.Bool, (n_segs_raw,), lambda idx: cmp("gt", el.elem(lengths, idx), ZERO), cost=2)
+    non_empty = el.delayed(
+      ops.Bool, (n_segs_raw,), lambda idx: cmp("gt", el.elem(lengths, idx), ZERO), roots=el.get_roots(lengths), cost=2
+    )
     lengths = el.as_concrete(el.getitem(lengths, non_empty))
   else:
     lengths = el.as_concrete(lengths)
