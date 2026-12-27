@@ -1985,7 +1985,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
         return _is_nonneg(e.args[0]) and _is_pos(e.args[1])
       return loc.is_proven_nonneg(e, extra_nonneg=set(upper_bound))
 
-    def _mixed_radix_ub(e: Expr, depth: int = 4) -> Expr | None:
+    def _mixed_radix_ub(e: Expr, depth: int = 10) -> Expr | None:
       """Return a provable strict upper bound ``B`` such that ``0 <= e < B``, supporting
       mixed-radix sums ``q * B_r + r`` where ``0 <= q < U_q`` and ``0 <= r < B_r``."""
       if isinstance(e, Var):

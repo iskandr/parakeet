@@ -284,6 +284,8 @@ class IndexFacts:
       for v in ir.stmt_defs(s):
         vmap[v.uid] = v
       if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
+        if isinstance(s.value, Var) and s.value.uid == s.var.uid:
+          continue
         uid = s.var.uid
         counts[uid] = counts.get(uid, 0) + 1
         values[uid] = s.value
@@ -650,35 +652,57 @@ class IndexFacts:
         out.append(cur)
     return out
 
+  def _invalidate_var_refs(self, uid: int) -> None:
+    """Drop cached checked equalities and dependent local defs mentioning ``uid`` when a mutable scalar is reassigned."""
+    vkey = ("v", uid)
+
+    def _mentions(k: object) -> bool:
+      if k == vkey:
+        return True
+      if isinstance(k, tuple):
+        return any(_mentions(item) for item in k)
+      return False
+
+    if self.defs:
+      stale = [
+        k
+        for k, rhs in self.defs.items()
+        if k == uid or any(isinstance(x, Var) and x.uid == uid for x in ir.walk_expr(rhs))
+      ]
+      if stale:
+        d = self._mut_defs()
+        for k in stale:
+          d.pop(k, None)
+        self._clear_poly()
+    if self.expr_eqs:
+      keep = {(a, b) for a, b in self.expr_eqs if not (_mentions(a) or _mentions(b))}
+      if len(keep) != len(self.expr_eqs):
+        self.expr_eqs = keep
+        self._cow &= ~_COW_EXPRS
+        self._eq_rep = None
+
   def record_stmt(self, s: ir.Stmt) -> None:
     """Absorb integer definitions and checked equalities from ``s``."""
     if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
+      if isinstance(s.value, Var) and s.value.uid == s.var.uid:
+        return
       uid = s.var.uid
       was_seen = uid in self.vars_by_uid
       self.vars_by_uid[uid] = s.var
       if uid in self.mutable:
-        if uid in self.defs:
-          self._mut_defs().pop(uid, None)
-          self._clear_poly()
+        self._invalidate_var_refs(uid)
         return
       if uid in self.defs:
-        # Reassignment after a prior recorded definition: mark mutable and drop stale def.
+        # Reassignment after a prior recorded definition: mark mutable and drop stale def/refs.
         if self.defs[uid] is not s.value:
           self._mut_mutable().add(uid)
-          self._mut_defs().pop(uid, None)
-          self._clear_poly()
+          self._invalidate_var_refs(uid)
         return
-      if is_pure_expr(s.value) and not (
-        self.mutable and any(isinstance(x, Var) and x.uid in self.mutable for x in ir.walk_expr(s.value))
-      ):
+      if is_pure_expr(s.value):
         self._mut_defs()[uid] = s.value
         if was_seen:
           self._clear_poly()
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
-      if self.mutable and any(
-        isinstance(x, Var) and x.uid in self.mutable for a in s.cond.args for x in ir.walk_expr(a)
-      ):
-        return
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "ne" and len(s.cond.args) == 2:
       # For a provably non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
@@ -1274,6 +1298,7 @@ class BufferInfo:
   local_allocs: set[int] = field(default_factory=set)
   root_alloc: dict[int, int] = field(default_factory=dict)
   possible_roots: dict[int, frozenset[int]] = field(default_factory=dict)
+  same_point_disjoint: frozenset[tuple[int, int]] = field(default_factory=frozenset)
   readonly_params: set[int] = field(default_factory=set)
   disjoint_params: set[int] = field(default_factory=set)
   escapes: set[int] = field(default_factory=set)
@@ -1493,14 +1518,133 @@ class BufferInfo:
         if isinstance(r, ir.ArrayResult) and isinstance(r.buf, Var):
           info.escapes.add(r.buf.uid)
     info._local_or_disjoint = info.local_allocs | info.disjoint_params if info.disjoint_params else info.local_allocs
+    info.same_point_disjoint = cls._detect_ping_pong_disjoint_pairs(fn, info)
     return info
 
-  def may_alias(self, first: set[int], second: set[int]) -> bool:
+  @staticmethod
+  def _detect_ping_pong_disjoint_pairs(fn: ir.Function, info: BufferInfo) -> frozenset[tuple[int, int]]:
+    """Detect pairs of buffer variables ``(a, b)`` initialized to disjoint fresh local
+    allocations outside a loop and updated exclusively by a simultaneous swap at the
+    tail of the loop body (e.g. ``u, nxt = nxt, u`` in Jacobi/stencil loops).
+
+    By induction on iteration count, ``a`` and ``b`` never refer to the same allocation
+    at any single program point inside the loop body (``same_point=True``), even though
+    they share possible roots across different iterations (``same_point=False``)."""
+    pairs: set[tuple[int, int]] = set()
+    # Map top-level (outside loops) single-assignment buffer roots: uid -> root_uid (must be local_alloc)
+    outer_defs: dict[int, list[int]] = {}
+    loop_stmts: list[ir.Stmt] = []
+    for s in fn.body:
+      if isinstance(s, ir.Alloc):
+        outer_defs.setdefault(s.var.uid, []).append(s.var.uid)
+      elif isinstance(s, Assign) and isinstance(s.var.type, ir.BufType) and isinstance(s.value, Var):
+        outer_defs.setdefault(s.var.uid, []).append(s.value.uid)
+      elif isinstance(s, (ir.ForRange, ir.While)):
+        loop_stmts.append(s)
+
+    def _outer_unique_local_root(uid: int) -> int | None:
+      seen: set[int] = set()
+      cur = uid
+      while cur not in seen:
+        seen.add(cur)
+        defs_u = outer_defs.get(cur)
+        if not defs_u or len(defs_u) != 1:
+          return cur if cur in info.local_allocs else None
+        nxt = defs_u[0]
+        if nxt == cur:
+          return cur if cur in info.local_allocs else None
+        cur = nxt
+      return None
+
+    # Count all buffer assignments across the function to ensure (a, b) aren't mutated outside the swap
+    all_buf_assigns: dict[int, int] = {}
+    for s in ir.walk_stmts(fn.body):
+      if isinstance(s, Assign) and isinstance(s.var.type, ir.BufType):
+        all_buf_assigns[s.var.uid] = all_buf_assigns.get(s.var.uid, 0) + 1
+
+    for lp in loop_stmts:
+      body = lp.body
+      # Collect all buffer assignments inside the loop (must be top-level straight-line only, none in If/nested loops)
+      nested_buf_assigns: set[int] = set()
+      for st in body:
+        for b in ir.sub_blocks(st):
+          for sub in ir.walk_stmts(b):
+            if isinstance(sub, Assign) and isinstance(sub.var.type, ir.BufType):
+              nested_buf_assigns.add(sub.var.uid)
+      top_buf_assigns: list[tuple[int, int, int]] = []  # (stmt_idx, dst_uid, src_uid)
+      for idx_s, st in enumerate(body):
+        if isinstance(st, Assign) and isinstance(st.var.type, ir.BufType):
+          if isinstance(st.value, Var):
+            top_buf_assigns.append((idx_s, st.var.uid, st.value.uid))
+          else:
+            nested_buf_assigns.add(st.var.uid)
+      # Simulate straight-line symbolic buffer state from the first assignment to any swapped var
+      # to recognize both 3-assign swaps (t=a; a=b; b=t) and 4-assign snapshot swaps (s1=a; s2=b; b=s1; a=s2).
+      assign_counts_in_loop: dict[int, int] = {}
+      for _, d, _ in top_buf_assigns:
+        assign_counts_in_loop[d] = assign_counts_in_loop.get(d, 0) + 1
+      # Symbolic state: cur_val[uid] = initial uid flowing into uid at end of loop body
+      cur_val: dict[int, int] = {}
+      first_write_idx: dict[int, int] = {}
+      for idx_s, d, src in top_buf_assigns:
+        if d in nested_buf_assigns:
+          continue
+        first_write_idx.setdefault(d, idx_s)
+        cur_val[d] = cur_val.get(src, src)
+      # Find 2-cycles: cur_val[a] == b and cur_val[b] == a
+      for a, dst_of_a in cur_val.items():
+        b = dst_of_a
+        if a >= b or cur_val.get(b) != a:
+          continue
+        if a in nested_buf_assigns or b in nested_buf_assigns:
+          continue
+        if assign_counts_in_loop.get(a, 0) != 1 or assign_counts_in_loop.get(b, 0) != 1:
+          continue
+        # Ensure neither a nor b is read or written AFTER the swap starts in the loop body
+        swap_start = min(first_write_idx[a], first_write_idx[b])
+        if any(
+          isinstance(st_after, (ir.Store, ir.IndexMap, ir.IndexReduce, ir.IndexScatter, ir.ForRange, ir.While, ir.If))
+          for st_after in body[swap_start:]
+        ):
+          continue
+        # Ensure outside the loop, a and b are initialized at most once each to disjoint local Allocs
+        if all_buf_assigns.get(a, 0) > 2 or all_buf_assigns.get(b, 0) > 2:
+          continue
+        ra = _outer_unique_local_root(a)
+        rb = _outer_unique_local_root(b)
+        if ra is not None and rb is not None and ra != rb:
+          pairs.add((a, b))
+    return frozenset(pairs)
+
+  def _pair_may_alias(self, u: int, v: int, *, same_point: bool) -> bool:
+    if u == v:
+      return True
+    if same_point and self.same_point_disjoint:
+      key = (u, v) if u < v else (v, u)
+      if key in self.same_point_disjoint:
+        return False
+    alias_roots = self._alias_roots
+    r1 = alias_roots.get(u, frozenset({u}))
+    r2 = alias_roots.get(v, frozenset({v}))
+    if not r1.isdisjoint(r2):
+      return True
+    local_allocs = self.local_allocs
+    if r1 <= local_allocs or r2 <= local_allocs:
+      return False
+    if not self.disjoint_params:
+      return True
+    local_or_disjoint = self._local_or_disjoint
+    return not (r1 <= local_or_disjoint and r2 <= local_or_disjoint)
+
+  def may_alias(self, first: set[int], second: set[int], *, same_point: bool = True) -> bool:
     """True if any buffer in ``first`` could alias a buffer in ``second``.
 
     Distinct local ``Alloc`` roots never alias each other or any external
     parameter; branch/loop-merged aliases carry their full set of possible roots;
-    non-local parameters conservatively may alias each other."""
+    non-local parameters conservatively may alias each other. When ``same_point=True``
+    (default), ping-pong loop-swapped pairs initialized to disjoint local allocations
+    are proven disjoint at any single program point; set ``same_point=False`` for
+    cross-iteration queries (such as hoisting a load out of an enclosing loop)."""
     if not first or not second:
       return False
     if not first.isdisjoint(second):
@@ -1517,6 +1661,8 @@ class BufferInfo:
         return True
       local_or_disjoint = self._local_or_disjoint
       return not (first <= local_or_disjoint and second <= local_or_disjoint)
+    if same_point and self.same_point_disjoint:
+      return any(self._pair_may_alias(u, v, same_point=True) for u in first for v in second)
     r1 = first if first.isdisjoint(alias_roots) else {r for u in first for r in alias_roots.get(u, (u,))}
     r2 = second if second.isdisjoint(alias_roots) else {r for u in second for r in alias_roots.get(u, (u,))}
     if not r1.isdisjoint(r2):

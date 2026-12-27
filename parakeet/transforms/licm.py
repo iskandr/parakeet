@@ -227,7 +227,7 @@ def _is_buf_readonly_disjoint(
     return False
   if not written_bufs:
     return True
-  return not binfo.may_alias({buf_uid}, written_bufs)
+  return not binfo.may_alias({buf_uid}, written_bufs, same_point=False)
 
 
 def _is_load_inbounds_safe(
