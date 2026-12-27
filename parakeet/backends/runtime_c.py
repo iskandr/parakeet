@@ -318,8 +318,10 @@ PARAKEET_INLINE uint64_t parakeet_f2u64f(float x) {
 #if !defined(__CUDA_ARCH__) && !defined(__METAL_VERSION__)
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__FMA__) || defined(__aarch64__) || defined(__ARM_FEATURE_FMA))
 #define PARAKEET_FMAF(a, b, c) __builtin_fmaf((a), (b), (c))
+#define PARAKEET_FMA(a, b, c) __builtin_fma((a), (b), (c))
 #else
 #define PARAKEET_FMAF(a, b, c) ((a) * (b) + (c))
+#define PARAKEET_FMA(a, b, c) ((a) * (b) + (c))
 #endif
 /* Branchless, auto-vectorizable IEEE float32 transcendentals (<= 2 ULP over
    full float32 range including subnormals, underflow, overflow, +-inf, NaN). */
@@ -416,6 +418,92 @@ PARAKEET_INLINE float parakeet_simd_logf(float x) {
   res = (x == 0.0f) ? (float)(-INFINITY) : res;
   res = (x < 0.0f) ? (float)NAN : res;
   res = (x == (float)INFINITY) ? (float)INFINITY : res;
+  return (x == x) ? res : x;
+}
+/* Branchless, auto-vectorizable IEEE float64 transcendentals (<= 2 ULP over
+   full float64 range including subnormals, underflow, overflow, +-inf, NaN). */
+PARAKEET_INLINE double parakeet_simd_exp(double x) {
+  /* Ordered >=/<= clamp maps NaN to -745.0 so (int64_t) is strictly UB-free;
+     the final (x == x) select preserves exact NaN propagation. */
+  double xc = (x >= -745.0) ? x : -745.0;
+  xc = (xc <= 710.0) ? xc : 710.0;
+  double z = xc * 1.44269504088896340736;
+  int64_t k = (int64_t)(z + (z >= 0.0 ? 0.5 : -0.5));
+  double kd = (double)k;
+  /* LN2_HI has 42 significant bits (11 trailing zero bits), so kd * LN2_HI is exact
+     for all |k| <= 2048 even when hardware FMA is unavailable. */
+  double r = PARAKEET_FMA(kd, -1.90821492927058770002e-10, PARAKEET_FMA(kd, -0.69314718036912381649, xc));
+  double r2 = r * r;
+  double c01 = PARAKEET_FMA(r, 1.0, 1.0);
+  double c23 = PARAKEET_FMA(r, 1.66666666666666657415e-1, 0.5);
+  double c45 = PARAKEET_FMA(r, 8.33333333333333321769e-3, 4.16666666666666643537e-2);
+  double c67 = PARAKEET_FMA(r, 1.98412698412698412525e-4, 1.38888888888888894193e-3);
+  double c89 = PARAKEET_FMA(r, 2.75573192239858925107e-6, 2.48015873015873015656e-5);
+  double c1011 = PARAKEET_FMA(r, 2.50521083854417202242e-8, 2.75573192239858882745e-7);
+  double c1213 = PARAKEET_FMA(r, 1.60590438368216133405e-10, 2.08767569878681001868e-9);
+  double r4 = r2 * r2;
+  double p03 = PARAKEET_FMA(r2, c23, c01);
+  double p47 = PARAKEET_FMA(r2, c67, c45);
+  double p811 = PARAKEET_FMA(r2, c1011, c89);
+  double p813 = PARAKEET_FMA(r4, c1213, p811);
+  double p413 = PARAKEET_FMA(r4, p813, p47);
+  double p = PARAKEET_FMA(r4, p413, p03);
+  int64_t k1 = k >> 1;
+  int64_t k2 = k - k1;
+  uint64_t u1 = (uint64_t)(k1 + 1023) << 52;
+  uint64_t u2 = (uint64_t)(k2 + 1023) << 52;
+  double s1, s2;
+  memcpy(&s1, &u1, 8);
+  memcpy(&s2, &u2, 8);
+  double res = (p * s1) * s2;
+  res = (x <= -745.1332191019412) ? 0.0 : res;
+  res = (x > 709.782712893384) ? (double)INFINITY : res;
+  return (x == x) ? res : x;
+}
+PARAKEET_INLINE double parakeet_simd_tanh(double x) {
+  double ax = fabs(x);
+  double ac = (ax <= 20.0) ? ax : 20.0;
+  double z = ac * ac;
+  double num_r = PARAKEET_FMA(z, PARAKEET_FMA(z, PARAKEET_FMA(z, 44.0, 12870.0), 810810.0), 11486475.0);
+  double den_r = PARAKEET_FMA(
+    z, PARAKEET_FMA(z, PARAKEET_FMA(z, PARAKEET_FMA(z, 45.0, 13860.0), 945945.0), 16216200.0), 34459425.0);
+  double y_lo = PARAKEET_FMA(-ac * z, num_r / den_r, ac);
+  double e = parakeet_simd_exp(-2.0 * ac);
+  double y_hi = PARAKEET_FMA(-2.0, e / (1.0 + e), 1.0);
+  double y = (ax < 0.5) ? y_lo : ((ax >= 20.0) ? 1.0 : y_hi);
+  return (x == x) ? copysign(y, x) : x;
+}
+PARAKEET_INLINE double parakeet_simd_log(double x) {
+  int sub = ((x > 0.0) & (x < 2.2250738585072014e-308));
+  double xs = sub ? (x * 18014398509481984.0) : x;
+  uint64_t u;
+  memcpy(&u, &xs, 8);
+  int64_t e = (int64_t)((u >> 52) & 0x7ffu) - 1023 - (sub ? 54 : 0);
+  uint64_t mu = (u & 0x000fffffffffffffull) | 0x3ff0000000000000ull;
+  double m;
+  memcpy(&m, &mu, 8);
+  int hi = (m >= 1.4142135623730951);
+  m = hi ? (m * 0.5) : m;
+  e += hi ? 1 : 0;
+  double t = (m - 1.0) / (m + 1.0);
+  double t2 = t * t;
+  double t4 = t2 * t2;
+  double p1 = PARAKEET_FMA(t2, 0.2, 0.33333333333333333333);
+  double p2 = PARAKEET_FMA(t2, 0.11111111111111111111, 0.14285714285714285714);
+  double p3 = PARAKEET_FMA(t2, 0.07692307692307692308, 0.09090909090909090909);
+  double p4 = PARAKEET_FMA(t2, 0.05882352941176470588, 0.06666666666666666667);
+  double p5 = PARAKEET_FMA(t2, 0.04761904761904761905, 0.05263157894736842105);
+  double q1 = PARAKEET_FMA(t4, p2, p1);
+  double q2 = PARAKEET_FMA(t4, p4, p3);
+  double t8 = t4 * t4;
+  double poly = PARAKEET_FMA(t8, PARAKEET_FMA(t8, p5, q2), q1);
+  double ed = (double)e;
+  double two_t = 2.0 * t;
+  double res = PARAKEET_FMA(
+    ed, 0.69314718036912381649, two_t + PARAKEET_FMA(two_t * t2, poly, ed * 1.90821492927058770002e-10));
+  res = (x == 0.0) ? (double)(-INFINITY) : res;
+  res = (x < 0.0) ? (double)NAN : res;
+  res = (x == (double)INFINITY) ? (double)INFINITY : res;
   return (x == x) ? res : x;
 }
 PARAKEET_INLINE float parakeet_block_max_f32(const float* x, int64_t n) {

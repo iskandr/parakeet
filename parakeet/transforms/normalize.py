@@ -2772,6 +2772,79 @@ def _unwrap_loop_hi_max0(hi: Expr, local_defs: dict[int, Expr], facts: IndexFact
   return hi
 
 
+def _affine_interval_bounds(
+  e: Expr,
+  local_defs: dict[int, Expr],
+  range_bounds: dict[int, tuple[Expr, Expr]],
+  facts: IndexFacts,
+  nonneg_uids: set[int] | None = None,
+) -> tuple[Expr, Expr] | None:
+  """Compute symbolic inclusive ``(lo_bound, hi_bound)`` for ``e`` by substituting
+  enclosing bounded loop variables in reverse nesting order (innermost first), so
+  dependent inner bounds cancel cleanly with outer loop variables (e.g. triangular
+  loops and multi-axis stencils like ``i - a + 2``)."""
+  if not range_bounds:
+    return None
+  aff0 = facts.affine(e)
+  if not any(len(term) == 1 and term[0][0] == "v" and term[0][1] in range_bounds for term, _ in aff0.terms):
+    return None
+  lo_cur = e
+  hi_cur = e
+  aff_lo = aff0
+  aff_hi = aff0
+  lo_changed = False
+  hi_changed = False
+
+  def _linear_coeff(aff, uid: int) -> int | None:
+    c_hit = 0
+    for term, coeff in aff.terms:
+      if len(term) == 1 and term[0][0] == "v" and term[0][1] == uid:
+        c_hit = int(coeff)
+      elif any(k == "v" and u == uid for k, u in term):
+        return None
+    return c_hit
+
+  def _sub_var(cur: Expr, v_var: Var, bound: Expr, coeff: int) -> Expr:
+    diff = isub(bound, v_var)
+    if coeff == 1:
+      return iadd(cur, diff)
+    if coeff == -1:
+      return isub(cur, diff)
+    return iadd(cur, imul(Const(coeff, I), diff))
+
+  for v_uid in reversed(range_bounds):
+    if lo_changed:
+      aff_lo = facts.affine(lo_cur)
+      lo_changed = False
+    if hi_changed:
+      aff_hi = facts.affine(hi_cur)
+      hi_changed = False
+    c_lo = _linear_coeff(aff_lo, v_uid)
+    c_hi = _linear_coeff(aff_hi, v_uid)
+    if (c_lo is None or c_lo == 0) and (c_hi is None or c_hi == 0):
+      continue
+    v_var = facts.vars_by_uid.get(v_uid)
+    if v_var is None:
+      continue
+    lo, hi = range_bounds[v_uid]
+    lo_in = _inline_pure_expr(lo, local_defs)
+    lo_nn = _is_expr_nonneg_sym(lo_in, facts, nonneg_uids) or (
+      (_affine_lower_bound_uncond(lo_in, facts, nonneg_uids) or -1) >= 0
+    )
+    hi_eff = _inline_pure_expr(_unwrap_loop_hi_max0(hi, local_defs, facts) if lo_nn else hi, local_defs)
+    hi_incl = isub(hi_eff, ONE)
+    if c_lo is not None and c_lo != 0:
+      lo_cur = _sub_var(lo_cur, v_var, lo_in if c_lo > 0 else hi_incl, c_lo)
+      lo_changed = True
+    if c_hi is not None and c_hi != 0:
+      hi_cur = _sub_var(hi_cur, v_var, hi_incl if c_hi > 0 else lo_in, c_hi)
+      hi_changed = True
+
+  if lo_cur is e and hi_cur is e:
+    return None
+  return lo_cur, hi_cur
+
+
 def _proven_nonneg_inner(
   expr: Expr,
   local_defs: dict[int, Expr],
@@ -2841,6 +2914,13 @@ def _proven_nonneg_inner(
         lb_s = _affine_lower_bound_uncond(min_val, facts, nonneg_uids)
         if lb_s is not None and lb_s >= 0:
           return True
+  iv = _affine_interval_bounds(e, local_defs, range_bounds, facts, nonneg_uids)
+  if iv is not None:
+    lo_b, _ = iv
+    if _is_expr_nonneg_sym(lo_b, facts, nonneg_uids) or (
+      (_affine_lower_bound_uncond(lo_b, facts, nonneg_uids) or -1) >= 0
+    ):
+      return True
   return False
 
 
@@ -2949,6 +3029,14 @@ def _proven_lt_bound_inner(
         ub_gap = _affine_lower_bound_uncond(isub(n_expr, iadd(max_val, ONE)), facts, nonneg_uids)
         if ub_gap is not None and ub_gap >= 0:
           return True
+  iv = _affine_interval_bounds(e, local_defs, range_bounds, facts, nonneg_uids)
+  if iv is not None:
+    _, hi_b = iv
+    hi_gap = isub(n_expr, iadd(hi_b, ONE))
+    if _is_expr_nonneg_sym(hi_gap, facts, nonneg_uids) or (
+      (_affine_lower_bound_uncond(hi_gap, facts, nonneg_uids) or -1) >= 0
+    ):
+      return True
   return False
 
 
@@ -3157,6 +3245,22 @@ def _proven_in_range_inner(
         min_lb = _affine_lower_bound_uncond(min_e, facts, nonneg_uids)
         max_lb = _affine_lower_bound_uncond(max_gap, facts, nonneg_uids)
         if min_lb is not None and min_lb >= 0 and max_lb is not None and max_lb >= 0:
+          return True
+  # 4.5. Multi-variable linear interval bounds over all enclosing loop variables
+  #      simultaneously (e.g. 2D/3D stencils ``i - a + 2`` or strided ``2*i + a``).
+  if not has_nonlinear_rb:
+    iv = _affine_interval_bounds(e, local_defs, range_bounds, facts, nonneg_uids)
+    if iv is not None:
+      lo_b, hi_b = iv
+      lo_ok = _is_expr_nonneg_sym(lo_b, facts, nonneg_uids) or (
+        (_affine_lower_bound_uncond(lo_b, facts, nonneg_uids) or -1) >= 0
+      )
+      if lo_ok:
+        hi_gap = isub(n_expr, iadd(hi_b, ONE))
+        hi_ok = _is_expr_nonneg_sym(hi_gap, facts, nonneg_uids) or (
+          (_affine_lower_bound_uncond(hi_gap, facts, nonneg_uids) or -1) >= 0
+        )
+        if hi_ok:
           return True
   # 5. Unconditional non-negative index with strictly positive affine gap (e.g. 0 < N + 1, N < N + 1)
   e_lb = _affine_lower_bound_uncond(e, facts, nonneg_uids)
