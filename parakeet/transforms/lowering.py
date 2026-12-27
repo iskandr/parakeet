@@ -7184,6 +7184,22 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
   if not (isinstance(rhs_zero, Const) and rhs_zero.value == 0):
     return None
   work_stmts = s.then
+  # 1-D interchanged reductions also emit a split-K parallel branch ahead of the
+  # tile-parallel ``else`` branch:
+  #   [Assign(nchunks, num_chunks), Assign(nchunks_k, num_chunks), If(split_k, ..., else=[Alloc, ParLoop, Release])]
+  if (
+    len(work_stmts) == 3
+    and isinstance(work_stmts[0], Assign)
+    and isinstance(work_stmts[0].value, RtCall)
+    and work_stmts[0].value.name == "num_chunks"
+    and isinstance(work_stmts[1], Assign)
+    and isinstance(work_stmts[1].value, RtCall)
+    and work_stmts[1].value.name == "num_chunks"
+    and isinstance(work_stmts[2], If)
+  ):
+    orelse_core = [t for t in work_stmts[2].orelse if not isinstance(t, ir.ReleaseScope)]
+    if len(orelse_core) == 3:
+      work_stmts = [work_stmts[0], *orelse_core]
   # Parallel form: [Assign(nchunks, RtCall("num_chunks", ...)), Alloc(tile_acc, ...), ParLoop(...), Release(tile_acc)]
   # Sequential form: [Alloc(tile_acc, ...), ForRange(tile, ...), Release(tile_acc)]
   parallel = False

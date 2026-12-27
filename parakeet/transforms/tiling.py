@@ -483,7 +483,10 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
         outer_dep_uids.add(t.var.uid)
       if t_uids & j_dep_uids:
         j_dep_uids.add(t.var.uid)
-  allow_bcast_red_load = len(s.shape) == 1 and len(red.index) >= 2
+  # For a 1-D output reduction (no outer map axes), any load invariant to ``map_inner``
+  # (``map_stride == 0``) is a 1-D broadcast vector that LICM hoists out of the inner
+  # ``j`` SIMD tile, whereas strided ``map_stride == 1`` loads stream the entire 2-D+ array.
+  allow_bcast_red_load = len(s.shape) == 1
   scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
   unit_map_strided_keys: set[tuple[int, str]] = set()
   unit_red_keys: set[tuple[int, str]] = set()
