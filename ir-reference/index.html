@@ -7397,7 +7397,7 @@ in <code>values</code> to length <code>total</code> and runs <code>emit_body</co
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1091" title="View source on GitHub: parakeet/syntax/ir.py#L1091" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1096" title="View source on GitHub: parakeet/syntax/ir.py#L1096" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.IndexScatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7624,7 +7624,7 @@ within the same kernel when <code>dest_size</code> exceeds the shared-memory bud
 
 
 
-        <p>One destination channel <code>(buf, value, op, fold)</code> updated by an :class:<code>IndexScatter</code>.</p>
+        <p>One destination channel <code>(buf, value, op, fold[, target])</code> updated by an :class:<code>IndexScatter</code>.</p>
 <p><code>op</code> may be a primitive hardware-accelerated op (<code>"add"</code>, <code>"mul"</code>,
 <code>"min"</code>, <code>"max"</code>, bitwise ops), <code>"fold"</code> with an arbitrary user-defined
 :class:<code>Fold</code> combiner in <code>fold</code> (optionally followed immediately by
@@ -7633,7 +7633,11 @@ combiners), or <code>"assign"</code> (ordered last-write-wins).
 <code>associative</code> and <code>commutative</code> are inferred from the combiner IR via
 :func:<code>~parakeet.transforms.algebraic_properties.analyze_combiner_ir</code> and
 govern whether thread-privatized parallel merge or lock-free GPU atomics are
-permitted.</p>
+permitted.
+When <code>target</code> is <code>None</code> (the default), the update writes to the enclosing
+:class:<code>IndexScatter</code>'s shared <code>target</code> index; when set, it overrides the
+flat destination index for this update (e.g. fused multi-target scatters such
+as edge <code>source</code> and <code>target</code> gradient accumulations into one buffer).</p>
 
 
 
@@ -7840,7 +7844,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1190" title="View source on GitHub: parakeet/syntax/ir.py#L1190" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1195" title="View source on GitHub: parakeet/syntax/ir.py#L1195" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Function" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7890,7 +7894,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1166" title="View source on GitHub: parakeet/syntax/ir.py#L1166" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1171" title="View source on GitHub: parakeet/syntax/ir.py#L1171" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayParam" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -7940,7 +7944,7 @@ associative fold/scan/scatter ops).</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1179" title="View source on GitHub: parakeet/syntax/ir.py#L1179" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1184" title="View source on GitHub: parakeet/syntax/ir.py#L1184" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.ArrayResult" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8575,7 +8579,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1135" title="View source on GitHub: parakeet/syntax/ir.py#L1135" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1140" title="View source on GitHub: parakeet/syntax/ir.py#L1140" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Check" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8677,7 +8681,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1151" title="View source on GitHub: parakeet/syntax/ir.py#L1151" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1156" title="View source on GitHub: parakeet/syntax/ir.py#L1156" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.CallSub" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -8885,7 +8889,7 @@ the last buffer at scope exit.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1144" title="View source on GitHub: parakeet/syntax/ir.py#L1144" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/syntax/ir.py#L1149" title="View source on GitHub: parakeet/syntax/ir.py#L1149" target="_blank" rel="noopener">source</a> <a href="#parakeet.syntax.ir.Comment" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
