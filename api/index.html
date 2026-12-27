@@ -5151,6 +5151,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.scipy.digamma" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        digamma
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.scipy.erf" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -9656,6 +9667,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.scipy.digamma" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        digamma
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.scipy.erf" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -11490,7 +11512,7 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L205" title="View source on GitHub: parakeet/lib/pure.py#L205" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap1" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L219" title="View source on GitHub: parakeet/lib/pure.py#L219" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap1" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -11512,7 +11534,7 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L219" title="View source on GitHub: parakeet/lib/pure.py#L219" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap2" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L233" title="View source on GitHub: parakeet/lib/pure.py#L233" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap2" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -11534,7 +11556,7 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L238" title="View source on GitHub: parakeet/lib/pure.py#L238" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap2_trim" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/pure.py#L252" title="View source on GitHub: parakeet/lib/pure.py#L252" target="_blank" rel="noopener">source</a> <a href="#parakeet.pmap2_trim" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18493,8 +18515,8 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 submodule hierarchy, lowering directly onto Parakeet's core primitives and
 algebraic optimizations:</p>
 <ul>
-<li>:data:<code>special</code>: <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>, <code>expit</code>,
-  <code>logit</code>, <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code></li>
+<li>:data:<code>special</code>: <code>digamma</code>, <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>,
+  <code>expit</code>, <code>logit</code>, <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code></li>
 <li>:data:<code>linalg</code>: <code>cholesky</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>,
   <code>lstsq</code>, <code>norm</code>, <code>pinv</code>, <code>qr</code>, <code>solve</code>, <code>svd</code></li>
 <li>:data:<code>spatial</code> (<code>spatial.distance</code>): <code>cdist</code>, <code>pdist</code> (compile via
@@ -18526,6 +18548,24 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 
 
 
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.scipy.digamma" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">digamma</span><span class="p">(</span><span class="n">x</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L134" title="View source on GitHub: parakeet/scipy.py#L134" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.digamma" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Digamma (psi) function <code>d/dx lgamma(x)</code> (preserves <code>float32</code>; differentiable to all orders).</p>
+
+
+    </div>
+
+</div>
 
 <div class="doc doc-object doc-function">
 
@@ -18659,7 +18699,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.xlogy" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">xlogy</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">y</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L134" title="View source on GitHub: parakeet/scipy.py#L134" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.xlogy" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L172" title="View source on GitHub: parakeet/scipy.py#L172" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.xlogy" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18677,7 +18717,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.logsumexp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">logsumexp</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">keepdims</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L141" title="View source on GitHub: parakeet/scipy.py#L141" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.logsumexp" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L179" title="View source on GitHub: parakeet/scipy.py#L179" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.logsumexp" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18695,7 +18735,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.softmax" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">softmax</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L168" title="View source on GitHub: parakeet/scipy.py#L168" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.softmax" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L206" title="View source on GitHub: parakeet/scipy.py#L206" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.softmax" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18713,7 +18753,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.cholesky" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">cholesky</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">lower</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L180" title="View source on GitHub: parakeet/scipy.py#L180" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.cholesky" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L218" title="View source on GitHub: parakeet/scipy.py#L218" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.cholesky" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18731,7 +18771,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.lstsq" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">lstsq</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">cond</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L201" title="View source on GitHub: parakeet/scipy.py#L201" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.lstsq" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L239" title="View source on GitHub: parakeet/scipy.py#L239" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.lstsq" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18749,7 +18789,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.qr" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">qr</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s1">'full'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L189" title="View source on GitHub: parakeet/scipy.py#L189" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.qr" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L227" title="View source on GitHub: parakeet/scipy.py#L227" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.qr" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18767,7 +18807,7 @@ registered automatically for compilation inside <code>@par.jit</code>.</p>
 <h4 id="parakeet.scipy.cdist" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">cdist</span><span class="p">(</span><span class="n">XA</span><span class="p">,</span> <span class="n">XB</span><span class="p">,</span> <span class="n">metric</span><span class="o">=</span><span class="s1">'euclidean'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L214" title="View source on GitHub: parakeet/scipy.py#L214" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.cdist" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L252" title="View source on GitHub: parakeet/scipy.py#L252" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.cdist" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18789,7 +18829,7 @@ distance matrix.</p>
 <h4 id="parakeet.scipy.pdist" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">pdist</span><span class="p">(</span><span class="n">X</span><span class="p">,</span> <span class="n">metric</span><span class="o">=</span><span class="s1">'euclidean'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L242" title="View source on GitHub: parakeet/scipy.py#L242" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.pdist" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L280" title="View source on GitHub: parakeet/scipy.py#L280" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.pdist" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18807,7 +18847,7 @@ distance matrix.</p>
 <h4 id="parakeet.scipy.lfilter" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">lfilter</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">a</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L261" title="View source on GitHub: parakeet/scipy.py#L261" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.lfilter" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/scipy.py#L299" title="View source on GitHub: parakeet/scipy.py#L299" target="_blank" rel="noopener">source</a> <a href="#parakeet.scipy.lfilter" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
