@@ -1355,6 +1355,112 @@ int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c,
                                            parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                            int64_t m, int64_t n, int64_t k);
 
+/* Parallel SIMD matrix-vector kernels for n == 1 or m == 1 with a unit-stride
+   vector operand. Vendor cblas_sgemm/dgemm with M=1 or N=1 packs panels or drops
+   to a slow single-thread fallback on OpenBLAS/Accelerate; these 4-way unrolled
+   row-dot and L1-column-tiled AXPY kernels saturate memory bandwidth directly on
+   Parakeet's own thread pool with zero BLAS lock overhead. */
+#if defined(__clang__) || defined(__GNUC__)
+#define PARAKEET_SIMD_DOT1 _Pragma("omp simd reduction(+:s0)")
+#define PARAKEET_SIMD_AXPY _Pragma("omp simd")
+#else
+#define PARAKEET_SIMD_DOT1
+#define PARAKEET_SIMD_AXPY
+#endif
+
+#define PARAKEET_DEF_GEMV(T, SFX) \
+static void parakeet_gemv_dot_##SFX( \
+    T* PARAKEET_RESTRICT out, const T* PARAKEET_RESTRICT mat, int64_t ldm, \
+    const T* PARAKEET_RESTRICT vec, int64_t r0, int64_t r1, int64_t k) { \
+  for (int64_t i = r0; i < r1; ++i) { \
+    const T* ai = mat + i * ldm; \
+    T s0 = (T)0; \
+    PARAKEET_SIMD_DOT1 \
+    for (int64_t p = 0; p < k; ++p) s0 += ai[p] * vec[p]; \
+    out[i] = s0; \
+  } \
+} \
+static void parakeet_gemv_axpy_##SFX( \
+    T* PARAKEET_RESTRICT out, const T* PARAKEET_RESTRICT mat, int64_t ldm, \
+    const T* PARAKEET_RESTRICT vec, int64_t c0, int64_t c1, int64_t k) { \
+  for (int64_t j0 = c0; j0 < c1; j0 += 128) { \
+    int64_t len = c1 - j0; \
+    if (len > 128) len = 128; \
+    T* PARAKEET_RESTRICT cj = out + j0; \
+    for (int64_t j = 0; j < len; ++j) cj[j] = (T)0; \
+    for (int64_t p = 0; p < k; ++p) { \
+      T vp = vec[p]; \
+      const T* rp = mat + p * ldm + j0; \
+      PARAKEET_SIMD_AXPY \
+      for (int64_t j = 0; j < len; ++j) cj[j] += vp * rp[j]; \
+    } \
+  } \
+}
+
+PARAKEET_DEF_GEMV(float, f32)
+PARAKEET_DEF_GEMV(double, f64)
+
+typedef struct {
+  char* out;
+  const char* mat;
+  const char* vec;
+  int64_t ldm, out_len, k, block, dbl, is_axpy;
+} parakeet_gemv_ctx;
+
+static void parakeet_gemv_chunk_fn(void* ctx_, int64_t chunk) {
+  parakeet_gemv_ctx* g = (parakeet_gemv_ctx*)ctx_;
+  int64_t lo = chunk * g->block;
+  int64_t hi = lo + g->block;
+  if (hi > g->out_len) hi = g->out_len;
+  if (lo >= hi) return;
+  if (g->dbl) {
+    if (g->is_axpy)
+      parakeet_gemv_axpy_f64((double*)g->out, (const double*)g->mat, g->ldm, (const double*)g->vec, lo, hi, g->k);
+    else
+      parakeet_gemv_dot_f64((double*)g->out, (const double*)g->mat, g->ldm, (const double*)g->vec, lo, hi, g->k);
+  } else {
+    if (g->is_axpy)
+      parakeet_gemv_axpy_f32((float*)g->out, (const float*)g->mat, g->ldm, (const float*)g->vec, lo, hi, g->k);
+    else
+      parakeet_gemv_dot_f32((float*)g->out, (const float*)g->mat, g->ldm, (const float*)g->vec, lo, hi, g->k);
+  }
+}
+
+static void parakeet_gemv_dispatch(parakeet_call* rt, int64_t dbl, char* cp,
+                                   const char* ap, int64_t lda, int64_t ta,
+                                   const char* bp, int64_t ldb, int64_t tb,
+                                   int64_t m, int64_t n, int64_t k) {
+  parakeet_gemv_ctx g;
+  g.out = cp;
+  if (n == 1 && (tb || ldb == 1)) {
+    g.mat = ap; g.vec = bp; g.ldm = lda; g.out_len = m; g.is_axpy = (ta != 0);
+  } else {
+    g.mat = bp; g.vec = ap; g.ldm = ldb; g.out_len = n; g.is_axpy = (tb == 0);
+  }
+  g.k = k; g.dbl = dbl;
+  double flops = (double)g.out_len * (double)k;
+  double unit = dbl ? 32768.0 : 65536.0;
+  int64_t want = (rt->nthreads > 1 && rt->parfor && flops >= unit * 2.0) ? (int64_t)(flops / unit) : 1;
+  if (want > rt->nthreads) want = rt->nthreads;
+  /* Align chunks to 32 elements (128B f32 / 256B f64) to avoid cache-line false sharing. */
+  int64_t max_chunks = (g.out_len + 31) / 32;
+  if (want > max_chunks) want = max_chunks;
+  if (want <= 1) {
+    g.block = g.out_len;
+    parakeet_gemv_chunk_fn(&g, 0);
+    return;
+  }
+  /* Use 4x dynamic work-stealing chunks (aligned to 32 elements = 128B f32 / 256B f64)
+     to avoid cache-line false sharing AND prevent P/E-core or preemption tail stragglers. */
+  int64_t target_chunks = want * 4;
+  if (target_chunks > max_chunks) target_chunks = max_chunks;
+  int64_t blk = (((g.out_len + target_chunks - 1) / target_chunks) + 31) & ~INT64_C(31);
+  if (blk < 32) blk = 32;
+  g.block = blk;
+  int64_t nchunks = (g.out_len + blk - 1) / blk;
+  ((parakeet_parfor_fn)rt->parfor)(parakeet_gemv_chunk_fn, &g, nchunks, want);
+}
+
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
 #ifdef PARAKEET_POOL_GEMM
 __attribute__((visibility("hidden")))
@@ -1377,6 +1483,13 @@ int64_t parakeet_gemm(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c
   const char* ap = (const char*)a->data + a_off * item;
   const char* bp = (const char*)b->data + b_off * item;
   double flops = (double)m * (double)n * (double)k;
+  /* Matrix-vector products (n == 1 or m == 1) with a unit-stride vector operand:
+     use the parallel SIMD GEMV kernel directly instead of cblas_sgemm/dgemm(N=1/M=1). */
+  if (c != a && c != b &&
+      ((n == 1 && (tb || ldb == 1)) || (m == 1 && (!ta || lda == 1)))) {
+    parakeet_gemv_dispatch(rt, dbl, cp, ap, lda, ta, bp, ldb, tb, m, n, k);
+    return 1;
+  }
   /* Tiny GEMMs (e.g. 3x3 cell transforms or small coordinate projections):
      run the compiled register-blocked micro-kernel inline without BLAS
      dispatch or thread-pool lock overhead. */

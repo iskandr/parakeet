@@ -483,7 +483,10 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
         outer_dep_uids.add(t.var.uid)
       if t_uids & j_dep_uids:
         j_dep_uids.add(t.var.uid)
-  allow_bcast_red_load = len(s.shape) == 1 and len(red.index) >= 2
+  # For a 1-D output reduction (no outer map axes), any load invariant to ``map_inner``
+  # (``map_stride == 0``) is a 1-D broadcast vector that LICM hoists out of the inner
+  # ``j`` SIMD tile, whereas strided ``map_stride == 1`` loads stream the entire 2-D+ array.
+  allow_bcast_red_load = len(s.shape) == 1
   scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
   unit_map_strided_keys: set[tuple[int, str]] = set()
   unit_red_keys: set[tuple[int, str]] = set()
@@ -533,6 +536,8 @@ def interchanged(
   total_k = lp.tmp(iprod(extent), "k_total")
 
   can_simd_step = not any(isinstance(st, If) for f in folds for st in ir.walk_stmts(f.combine))
+  inner_uids = set(defined(s.body)) | {v.uid for v in s.index}
+  fold_inits = [outer_expr(defs, f.init, inner_uids) if f.init is not None else None for f in folds]
   before_defs = defined(m.before)
   after_uses = {
     x.uid for st in ir.walk_stmts(m.after) for e in ir.stmt_exprs(st) for x in ir.walk_expr(e) if isinstance(x, Var)
@@ -581,8 +586,9 @@ def interchanged(
     init_body: list = []
     t_init = Var("t", I)
     if seeded:
-      for f, buf in zip(folds, acc_bufs):
-        init_body.append(Store(buf, iadd(base, t_init), cast(f.init, f.a.type.strong)))
+      for f, init_e, buf in zip(folds, fold_inits, acc_bufs):
+        assert init_e is not None
+        init_body.append(Store(buf, iadd(base, t_init), cast(init_e, f.a.type.strong)))
     else:
       emit_tile_step(inner.sub(init_body), row_coords, j0, t_init, (ZERO,) * len(extent), base, acc_bufs, True)
     inner.emit(ForRange(t_init, ZERO, tile_len, ONE, init_body, Scope("loop"), simd=True))
@@ -714,10 +720,11 @@ def interchanged(
       merge_body: list = []
       merge_lp = inner.sub(merge_body)
       acc_vars: list[Var] = []
-      for f, pbuf in zip(folds, part_bufs):
+      for f, init_e, pbuf in zip(folds, fold_inits, part_bufs):
         av = Var("macc", f.a.type)
         if seeded:
-          merge_lp.emit(Assign(av, cast(f.init, f.a.type)))
+          assert init_e is not None
+          merge_lp.emit(Assign(av, cast(init_e, f.a.type)))
         else:
           merge_lp.emit(Assign(av, cast(Load(pbuf, j_m), f.a.type)))
         acc_vars.append(av)
