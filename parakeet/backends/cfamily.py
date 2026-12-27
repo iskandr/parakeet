@@ -47,6 +47,10 @@ class CFamilyEmitter:
   def ctype(self, t: ScalarType) -> str:
     return t.ctype
 
+  def buf_ctype(self, t: ScalarType) -> str:
+    """C element type used for buffer data pointers (``<buf>_d``)."""
+    return self.ctype(t)
+
   def unpack(self, value, t):
     if t.low_precision:
       name = "bf16" if t.name == "bfloat16" else "f16"
@@ -325,6 +329,7 @@ class CFamilyEmitter:
 
   def store(self, s: ir.Store, out: list[str], pad: str) -> None:
     ct = self.ctype(s.buf.type.elt)
+    bct = self.buf_ctype(s.buf.type.elt)
     value = self.expr(s.value)
     if s.value.type is not s.buf.type.elt and s.value.type.name != s.buf.type.elt.name:
       value = self.pack(self.unpack(value, s.value.type), s.buf.type.elt, s.value.type)
@@ -332,6 +337,8 @@ class CFamilyEmitter:
     if s.atomic is not None:
       self.atomic_store(s, ct, value, out, pad)
       return
+    if bct != ct:
+      value = f"(({bct})({value}))"
     out.append(f"{pad}{self.data(s.buf)}[{self.expr(s.index)}] = {value};")
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
