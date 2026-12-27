@@ -373,7 +373,8 @@ def test_low_precision_mma_codegen_and_canonicalization(elt_type, ptx_ty):
     assert "dense_gemm" not in tm
     assert f"mma.sync.aligned.m16n8k16.row.col.f32.{ptx_ty}.{ptx_ty}.f32" in kp.source
     assert "parakeet_cp_async_16(" in kp.source
-    assert "parakeet_cp_async_wait_1();" in kp.source
+    assert tm.get("in_stages", 0) >= 3
+    assert "parakeet_cp_async_wait_1();" in kp.source or "parakeet_cp_async_wait_n<" in kp.source
     # Orientation-specific ldmatrix (.trans when transposed in SMEM)
     if a_trans:
       assert "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16" in kp.source
@@ -725,14 +726,27 @@ def test_cuda_sim_generic_cp_async_8x8_simt_contractions(monkeypatch):
         tm = kp.extra["tiled"]
         assert (tm["bm"], tm["bn"], tm["bk"], tm["tm"], tm["tn"]) == (128, 128, 16, 8, 8), tm
         assert tm["threads"] == 256
-        assert tm.get("dynamic_smem_bytes", 0) == 0
         assert tm.get("cp_async_stages", 0) >= 2
         assert "parakeet_cp_async_commit();" in kp.source
         assert "parakeet_cp_async_16(" in kp.source or "cp.async.ca.shared.global" in kp.source
-        # Direct PTX emitter remains 100% compatible with 8x8 SIMT SharedTilePlan metadata
+        # Direct PTX emitter accepts both static-SMEM and dynamic-SMEM 8x8 tiles
         ptx = emit_ptx_kernel(kp)
         assert ptx is not None
         verify_ptx(ptx)
+        if tm.get("dynamic_smem_bytes", 0) > 0:
+          assert ".extern .shared .align 16 .b8 parakeet_dyn_smem[];" in ptx
+          kp_static = KernelPlan(
+            loop=kp.loop,
+            source=kp.source,
+            scalars=kp.scalars,
+            bufs=kp.bufs,
+            errors=kp.errors,
+            written=kp.written,
+            extra={**kp.extra, "tiled": {**tm, "dynamic_smem_bytes": 0}},
+          )
+          ptx_static = emit_ptx_kernel(kp_static)
+          assert ptx_static is not None
+          verify_ptx(ptx_static)
 
       # Verify sqdist uses BOTH 16B cp.async.cg (row) and 4B cp.async.ca (col, 0 bank conflicts)
       src_sq = simt_sqdist.specialize(A128, Y128).module.kernels[0].device.source

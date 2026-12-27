@@ -5249,6 +5249,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       n_pipe = 1
     total_smem = n_pipe * slot_bytes
     use_dyn_smem = total_smem > 0
+    tiled_meta["ptx_dynamic_smem_bytes"] = int(total_smem) if use_dyn_smem else 0
   else:
     if slot_bytes > _MAX_STATIC_SMEM_BYTES:
       raise PtxUnsupported(f"shared memory {slot_bytes} bytes exceeds static limit {_MAX_STATIC_SMEM_BYTES}")
@@ -5263,6 +5264,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
       n_pipe = 1
     total_smem = n_pipe * slot_bytes
     use_dyn_smem = False
+    tiled_meta["ptx_dynamic_smem_bytes"] = 0
 
   bm_shift = bm.bit_length() - 1
   bn_shift = bn.bit_length() - 1

@@ -645,6 +645,88 @@ __device__ __forceinline__ void parakeet_cp_async_wait() {
 __device__ __forceinline__ void parakeet_cp_async_wait_1() {
   asm volatile("cp.async.wait_group 1;\n" ::: "memory");
 }
+template <int N>
+__device__ __forceinline__ void parakeet_cp_async_wait_n() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<0>() {
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<1>() {
+  asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<2>() {
+  asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<3>() {
+  asm volatile("cp.async.wait_group 3;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<4>() {
+  asm volatile("cp.async.wait_group 4;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<5>() {
+  asm volatile("cp.async.wait_group 5;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<6>() {
+  asm volatile("cp.async.wait_group 6;\n" ::: "memory");
+}
+template <>
+__device__ __forceinline__ void parakeet_cp_async_wait_n<7>() {
+  asm volatile("cp.async.wait_group 7;\n" ::: "memory");
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void parakeet_mbarrier_init(unsigned long long* mbar, unsigned int count) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(s), "r"(count) : "memory");
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];\n" :: "r"(s) : "memory");
+}
+__device__ __forceinline__ void parakeet_mbarrier_inval(unsigned long long* mbar) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("mbarrier.inval.shared::cta.b64 [%0];\n" :: "r"(s) : "memory");
+}
+__device__ __forceinline__ void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile(
+    "{\n"
+    "  .reg .pred p;\n"
+    "  LAB_WAIT_%=:\n"
+    "  mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n"
+    "  @!p bra LAB_WAIT_%=;\n"
+    "}\n"
+    :: "r"(s), "r"(phase) : "memory");
+}
+#else
+__device__ __forceinline__ void parakeet_mbarrier_init(unsigned long long* mbar, unsigned int count) {
+  (void)count;
+  *mbar = 0ULL;
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
+  (void)mbar;
+  parakeet_cp_async_commit();
+}
+__device__ __forceinline__ void parakeet_mbarrier_inval(unsigned long long* mbar) {
+  (void)mbar;
+}
+__device__ __forceinline__ void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
+  (void)mbar;
+  (void)phase;
+  parakeet_cp_async_wait();
+}
+#endif
 __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
@@ -704,6 +786,22 @@ __device__ __forceinline__ void parakeet_cp_async_16(void* smem_ptr, const void*
 __device__ __forceinline__ void parakeet_cp_async_commit() {}
 __device__ __forceinline__ void parakeet_cp_async_wait() {}
 __device__ __forceinline__ void parakeet_cp_async_wait_1() {}
+template <int N>
+__device__ __forceinline__ void parakeet_cp_async_wait_n() {}
+__device__ __forceinline__ void parakeet_mbarrier_init(unsigned long long* mbar, unsigned int count) {
+  (void)count;
+  *mbar = 0ULL;
+}
+__device__ __forceinline__ void parakeet_mbarrier_inval(unsigned long long* mbar) {
+  (void)mbar;
+}
+__device__ __forceinline__ void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
+  (void)mbar;
+}
+__device__ __forceinline__ void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
+  (void)mbar;
+  (void)phase;
+}
 __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) { return __float_as_uint(v); }
 __device__ __forceinline__ unsigned int parakeet_u32_to_tf32(unsigned int u) { return u; }
 __device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
@@ -1143,6 +1241,22 @@ static inline void parakeet_cp_async_16(void* smem_ptr, const void* gmem_ptr) {
 static inline void parakeet_cp_async_commit() {}
 static inline void parakeet_cp_async_wait() {}
 static inline void parakeet_cp_async_wait_1() {}
+template <int N>
+static inline void parakeet_cp_async_wait_n() {}
+static inline void parakeet_mbarrier_init(unsigned long long* mbar, unsigned int count) {
+  (void)count;
+  *mbar = 0ULL;
+}
+static inline void parakeet_mbarrier_arrive_cp_async(unsigned long long* mbar) {
+  (void)mbar;
+}
+static inline void parakeet_mbarrier_wait(unsigned long long* mbar, unsigned int phase) {
+  (void)mbar;
+  (void)phase;
+}
+static inline void parakeet_mbarrier_inval(unsigned long long* mbar) {
+  (void)mbar;
+}
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 static inline unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int u;
@@ -2258,10 +2372,17 @@ class CuPyDriver:
     entry = self._compiled_cache.get(key)
     if entry is None:
       return None
-    kernel, direct_ptx = entry
+    if len(entry) >= 3:
+      kernel, direct_ptx, ptx_dyn_smem = entry[0], entry[1], entry[2]
+    else:
+      kernel, direct_ptx, ptx_dyn_smem = entry[0], entry[1], None
     if plan is not None:
       # Direct PTX uses an unsplit grid even when the CUDA source supports Split-K.
       plan.extra["compiled_by_ptx"] = direct_ptx
+      if direct_ptx and ptx_dyn_smem is not None:
+        tm = plan.extra.get("tiled")
+        if isinstance(tm, dict):
+          tm["ptx_dynamic_smem_bytes"] = int(ptx_dyn_smem)
     return kernel
 
   def compile(
@@ -2281,7 +2402,7 @@ class CuPyDriver:
       cached = self._cached_kernel(cache_key, plan if source is None else None)
     if cached is not None:
       record_cache_event("kernel_hit")
-      smem = int((plan.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+      smem = _plan_dynamic_smem(plan)
       if smem > 0:
         self._set_func_max_smem(cached, smem)
       return cached
@@ -2294,11 +2415,15 @@ class CuPyDriver:
         if loaded is not None:
           kernel = loaded[0]
           plan.extra["compiled_by_ptx"] = True
-          smem = int((plan.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+          smem = _plan_dynamic_smem(plan)
           if smem > 0:
             self._set_func_max_smem(kernel, smem)
+          tm = plan.extra.get("tiled")
+          ptx_dyn = (
+            int(tm["ptx_dynamic_smem_bytes"]) if (isinstance(tm, dict) and "ptx_dynamic_smem_bytes" in tm) else None
+          )
           with self._cache_lock:
-            self._compiled_cache[cache_key] = (kernel, True)
+            self._compiled_cache[cache_key] = (kernel, True, ptx_dyn)
             self.ptx_compiled_count += 1
           return kernel
     if mode == "nvcc":
@@ -2530,13 +2655,17 @@ class CuPyDriver:
       loaded = self._load_ptx_entries([b for _, _, _, _, _, _, b in ptx_todo], [n for _, _, _, _, _, n, _ in ptx_todo])
       if loaded is not None:
         for (p_ptx, _, _, _, _, _, _), fn in zip(ptx_todo, loaded):
-          smem = int((p_ptx.extra.get("tiled") or {}).get("dynamic_smem_bytes", 0))
+          p_ptx.extra["compiled_by_ptx"] = True
+          smem = _plan_dynamic_smem(p_ptx)
           if smem > 0:
             self._set_func_max_smem(fn, smem)
         with self._cache_lock:
           for (p_ptx, _, ckey, _, _, _, _), fn in zip(ptx_todo, loaded):
-            p_ptx.extra["compiled_by_ptx"] = True
-            self._compiled_cache[ckey] = (fn, True)
+            tm = p_ptx.extra.get("tiled")
+            ptx_dyn = (
+              int(tm["ptx_dynamic_smem_bytes"]) if (isinstance(tm, dict) and "ptx_dynamic_smem_bytes" in tm) else None
+            )
+            self._compiled_cache[ckey] = (fn, True, ptx_dyn)
           self.ptx_compiled_count += len(ptx_todo)
       else:
         c_todo.extend((p, canon, ckey, am_flag, aa_flag) for p, canon, ckey, am_flag, aa_flag, _, _ in ptx_todo)
@@ -2764,7 +2893,7 @@ class CuPyDriver:
     tiled_meta = plan.extra.get("tiled")
     if tiled_meta is not None:
       thr = int(block_threads if block_threads is not None else tiled_meta.get("threads", BLOCK_THREADS))
-      smem = int(shared_mem if shared_mem > 0 else tiled_meta.get("dynamic_smem_bytes", 0))
+      smem = int(shared_mem if shared_mem > 0 else _plan_dynamic_smem(plan))
       if smem > 0:
         self._set_func_max_smem(kernel, smem)
       kernel((n,), (thr,), tuple(args), shared_mem=smem)
@@ -3198,6 +3327,16 @@ def _predict_winning_variant(
   return best_idx
 
 
+def _plan_dynamic_smem(plan: KernelPlan) -> int:
+  """Return dynamic shared-memory bytes matching whichever backend compiled ``plan``."""
+  tm = plan.extra.get("tiled")
+  if not isinstance(tm, dict):
+    return 0
+  if plan.extra.get("compiled_by_ptx") and "ptx_dynamic_smem_bytes" in tm:
+    return int(tm["ptx_dynamic_smem_bytes"])
+  return int(tm.get("dynamic_smem_bytes", 0))
+
+
 def _is_deferrable_plan(p: KernelPlan) -> bool:
   tiled_meta = p.extra.get("tiled")
   if not isinstance(tiled_meta, dict):
@@ -3248,7 +3387,7 @@ def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
         continue
       d.is_tiled = 1
       d.block_threads = int(tiled_meta.get("threads", BLOCK_THREADS))
-      d.dynamic_smem_bytes = int(tiled_meta.get("dynamic_smem_bytes", 0))
+      d.dynamic_smem_bytes = _plan_dynamic_smem(p)
       if d.dynamic_smem_bytes > 0 and p.compiled is not None:
         try:
           p.compiled.max_dynamic_shared_size_bytes = d.dynamic_smem_bytes
@@ -4116,7 +4255,7 @@ class CudaDevice(DeviceBase):
             "bn": bn,
             "bk": 16,
             "threads": int(tiled_meta.get("threads", BLOCK_THREADS)),
-            "dynamic_smem_bytes": int(tiled_meta.get("dynamic_smem_bytes", 0)),
+            "dynamic_smem_bytes": _plan_dynamic_smem(plan),
             "source": plan.source,
             "compiled": plan.compiled,
           },

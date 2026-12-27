@@ -21,13 +21,16 @@ both ``CudaDevice`` / ``NativeCudaRuntime`` (``cuLaunchKernel``) and
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..ndtypes import BufType, Float32, ScalarType
 from ..syntax import ir, ops
 from ..syntax.ir import MonoidalTilePlan, ParLoop, TileStage, Var
-from ..target import TargetProfile
+from ..target import STATIC_CUDA_SHARED_LIMIT, TargetProfile, choose_pipeline_budget
 from ..transforms.analysis import IndexFacts, TileInterval, tile_predicate_guards
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .device import KernelPlan
+from .gpu_pipeline import RingBufferPlan, emit_ring_buffer_decls, emit_ring_buffer_loop
 from .tiled_gpu import _emit_cuda_wmma_stage_load, _extract_unit_stride_load
 
 MONOID_BM = 32
@@ -3941,29 +3944,77 @@ def _generate_monoid_lse_matrix_unit(
   prelude: str,
   max_buffers: int | None,
   max_shared_mem_bytes: int = 48 * 1024,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate low-register hardware matrix-unit Cut Cross-Entropy / LogSumExp kernel
   (Metal ``32x32x32`` ``simdgroup_matrix`` / CUDA ``64x128x32`` XOR-swizzled register-direct TF32 MMA)."""
   is_cuda = target == "cuda"
   if is_cuda:
-    # CUDA 64x128x32 (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
-    # with double-buffered 128-bit cp.async.cg DMA + 0-way XOR-swizzled SMEM
-    # (48 KiB dynamic SMEM on A100+, falling back to BK=16 static on 48 KiB GPUs).
-    use_bk32 = max_shared_mem_bytes >= 56 * 1024
-    bm, bn, bk, threads = 64, 128, (32 if use_bk32 else 16), 256
+    # CUDA 64x128x{32,16} (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
+    # with analytic multi-stage circular-buffer cp.async.cg / mbarrier DMA + 0-way XOR-swizzled SMEM.
+    if profile is None:
+      smem = max(int(max_shared_mem_bytes), STATIC_CUDA_SHARED_LIMIT)
+      eff_prof = replace(TargetProfile.for_cuda_arch((8, 0), shared_mem_bytes=smem), optin_shared_mem_bytes=smem)
+    else:
+      eff_smem = profile.effective_shared_mem_bytes(optin=True)
+      if max_shared_mem_bytes > 0 and (eff_smem <= 0 or max_shared_mem_bytes < eff_smem):
+        eff_prof = replace(
+          profile,
+          shared_mem_bytes=min(profile.shared_mem_bytes, max_shared_mem_bytes)
+          if profile.shared_mem_bytes > 0
+          else max_shared_mem_bytes,
+          optin_shared_mem_bytes=min(profile.optin_shared_mem_bytes, max_shared_mem_bytes)
+          if profile.optin_shared_mem_bytes > 0
+          else max_shared_mem_bytes,
+        )
+      else:
+        eff_prof = profile
+    eff_total_smem = eff_prof.effective_shared_mem_bytes(optin=True)
+    if eff_total_smem <= 0:
+      eff_total_smem = max(max_shared_mem_bytes, STATIC_CUDA_SHARED_LIMIT)
+
+    bm, bn, bk, threads = 64, 128, 32, 256
     a_d0_fast = _stage_prefers_dim0_fast(plan.stages["h"])
     b_d0_fast = _stage_prefers_dim0_fast(plan.stages["w"])
     a_col_major = a_d0_fast
     b_col_major = not b_d0_fast
-    a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
-    b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-    a_swizzle = a_fast >= 32 and (a_fast % 32 == 0)
-    b_swizzle = b_fast >= 32 and (b_fast % 32 == 0)
-    a_stride = a_fast if a_swizzle else (a_fast + 4)
-    b_stride = b_fast if b_swizzle else (b_fast + 4)
-    a_size = a_slow * a_stride
-    b_size = b_slow * b_stride
-    dynamic_smem_bytes = 2 * (a_size + b_size) * 4 if use_bk32 else 0
+    meta_bytes = 2048  # sh_m, sh_l, sh_red, optional sh_tgt/sh_pick, optional mbarrier
+
+    def _lse_stage_geom(cur_bk: int) -> tuple[int, int, int, int, bool, bool, int, int, int, int, int]:
+      a_s, a_f = (cur_bk, bm) if a_col_major else (bm, cur_bk)
+      b_s, b_f = (bn, cur_bk) if b_col_major else (cur_bk, bn)
+      a_sw = a_f >= 32 and (a_f % 32 == 0)
+      b_sw = b_f >= 32 and (b_f % 32 == 0)
+      a_st = a_f if a_sw else (a_f + 4)
+      b_st = b_f if b_sw else (b_f + 4)
+      a_sz = a_s * a_st
+      b_sz = b_s * b_st
+      return a_s, a_f, b_s, b_f, a_sw, b_sw, a_st, b_st, a_sz, b_sz, (a_sz + b_sz) * 4
+
+    a_slow, a_fast, b_slow, b_fast, a_swizzle, b_swizzle, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
+      _lse_stage_geom(bk)
+    )
+    if eff_total_smem < meta_bytes + 2 * in_stage_bytes:
+      bk = 16
+      a_slow, a_fast, b_slow, b_fast, a_swizzle, b_swizzle, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
+        _lse_stage_geom(bk)
+      )
+
+    k_const = int(plan.k_dim.value) if isinstance(plan.k_dim, ir.Const) else None
+    k_tiles_hint = max(1, (k_const + bk - 1) // bk) if (k_const is not None and k_const > 0) else None
+    lse_budget = choose_pipeline_budget(
+      eff_prof,
+      in_stage_bytes,
+      meta_bytes=meta_bytes,
+      k_tiles_hint=k_tiles_hint,
+      target_ctas_per_sm=2,
+      allow_dynamic_smem=True,
+    )
+    n_stages = lse_budget.in_stages
+    barrier_kind = lse_budget.barrier_kind
+    use_dyn_smem = lse_budget.use_dynamic_smem
+    dynamic_smem_bytes = (n_stages * in_stage_bytes) if use_dyn_smem else 0
+
     a_unit = _extract_unit_stride_load(
       plan.stages["h"], plan.stages["h"].index[0] if a_col_major else plan.stages["h"].index[1]
     )
@@ -3991,13 +4042,25 @@ def _generate_monoid_lse_matrix_unit(
     if plan.score_scale is not None:
       lines.append(f"  const float parakeet_scale = (float)({em.expr(plan.score_scale)});")
 
-    if use_bk32:
+    lse_rb_plan = RingBufferPlan(
+      in_stages=n_stages,
+      bk=bk,
+      barrier_kind=barrier_kind,
+      threads=threads,
+      k_start_expr="0",
+      k_end_expr="parakeet_K",
+      idx_t=idx_t,
+      barrier_stmt=barrier,
+      drain_after_loop=True,
+    )
+    if use_dyn_smem:
       lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
       lines.append("  float* parakeet_sh_a = parakeet_dyn_smem;")
-      lines.append(f"  float* parakeet_sh_b = parakeet_dyn_smem + {2 * a_size};")
+      lines.append(f"  float* parakeet_sh_b = parakeet_dyn_smem + {n_stages * a_size};")
     else:
-      lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_a[2][{a_size}];")
-      lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_b[2][{b_size}];")
+      lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_a[{n_stages}][{a_size}];")
+      lines.append(f"  alignas(16) {sh_qual} float parakeet_sh_b[{n_stages}][{b_size}];")
+    emit_ring_buffer_decls(lse_rb_plan, lines, "  ")
     lines.append(f"  {sh_qual} float parakeet_sh_m[{bm}];")
     lines.append(f"  {sh_qual} float parakeet_sh_l[{bm}];")
     lines.append(f"  {sh_qual} float parakeet_sh_red[{bm * 2}];")
@@ -4033,10 +4096,11 @@ def _generate_monoid_lse_matrix_unit(
       lines.append(f"  const {idx_t} parakeet_tgt0 = parakeet_sh_tgt[parakeet_r0];")
       lines.append(f"  const {idx_t} parakeet_tgt1 = parakeet_sh_tgt[parakeet_r1];")
 
-    a_flat_sz = a_size if use_bk32 else None
-    b_flat_sz = b_size if use_bk32 else None
+    a_flat_sz = a_size if use_dyn_smem else None
+    b_flat_sz = b_size if use_dyn_smem else None
 
-    def _emit_lse_loads(buf_expr: str, k_expr: str, pad_s: str) -> None:
+    def _emit_lse_loads(buf_expr: str | None, k_expr: str, pad_s: str) -> None:
+      buf_s = buf_expr if buf_expr is not None else "0"
       st_h = plan.stages["h"]
       st_w = plan.stages["w"]
       h_svar, h_fvar = (st_h.index[1], st_h.index[0]) if a_col_major else (st_h.index[0], st_h.index[1])
@@ -4046,7 +4110,7 @@ def _generate_monoid_lse_matrix_unit(
         em,
         st_h,
         "parakeet_sh_a",
-        buf_expr,
+        buf_s,
         a_slow,
         a_fast,
         a_stride,
@@ -4070,7 +4134,7 @@ def _generate_monoid_lse_matrix_unit(
         em,
         st_w,
         "parakeet_sh_b",
-        buf_expr,
+        buf_s,
         b_slow,
         b_fast,
         b_stride,
@@ -4104,70 +4168,62 @@ def _generate_monoid_lse_matrix_unit(
         return _lse_sh("parakeet_sh_b", stage_e, c_e, k_e, b_stride, b_swizzle, b_flat_sz)
       return _lse_sh("parakeet_sh_b", stage_e, k_e, c_e, b_stride, b_swizzle, b_flat_sz)
 
+    def _emit_lse_compute(stg_expr: str | None, pad_c: str) -> None:
+      stg_s = stg_expr if stg_expr is not None else "0"
+      lines.append(f"{pad_c}#pragma unroll")
+      lines.append(f"{pad_c}for (int parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
+      lines.append(f"{pad_c}  const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
+      lines.append(
+        f"{pad_c}  const unsigned int parakeet_a0 = parakeet_f32_to_tf32({_a_smem(stg_s, 'parakeet_ar', 'parakeet_tk + parakeet_t4')});"
+      )
+      lines.append(
+        f"{pad_c}  const unsigned int parakeet_a1 = parakeet_f32_to_tf32({_a_smem(stg_s, 'parakeet_ar + 8', 'parakeet_tk + parakeet_t4')});"
+      )
+      lines.append(
+        f"{pad_c}  const unsigned int parakeet_a2 = parakeet_f32_to_tf32({_a_smem(stg_s, 'parakeet_ar', 'parakeet_tk + parakeet_t4 + 4')});"
+      )
+      lines.append(
+        f"{pad_c}  const unsigned int parakeet_a3 = parakeet_f32_to_tf32({_a_smem(stg_s, 'parakeet_ar + 8', 'parakeet_tk + parakeet_t4 + 4')});"
+      )
+      lines.append(f"{pad_c}  #pragma unroll")
+      lines.append(f"{pad_c}  for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {{")
+      lines.append(f"{pad_c}    const int parakeet_bc = parakeet_wn * 64 + parakeet_rn * 16 + parakeet_grp;")
+      lines.append(
+        f"{pad_c}    const unsigned int parakeet_b00 = parakeet_f32_to_tf32({_b_smem(stg_s, 'parakeet_bc', 'parakeet_tk + parakeet_t4')});"
+      )
+      lines.append(
+        f"{pad_c}    const unsigned int parakeet_b01 = parakeet_f32_to_tf32({_b_smem(stg_s, 'parakeet_bc', 'parakeet_tk + parakeet_t4 + 4')});"
+      )
+      lines.append(
+        f"{pad_c}    const unsigned int parakeet_b10 = parakeet_f32_to_tf32({_b_smem(stg_s, 'parakeet_bc + 8', 'parakeet_tk + parakeet_t4')});"
+      )
+      lines.append(
+        f"{pad_c}    const unsigned int parakeet_b11 = parakeet_f32_to_tf32({_b_smem(stg_s, 'parakeet_bc + 8', 'parakeet_tk + parakeet_t4 + 4')});"
+      )
+      lines.append(
+        f"{pad_c}    parakeet_mma_m16n8k8_tf32(parakeet_s_frag[parakeet_rn][0], parakeet_s_frag[parakeet_rn][1], parakeet_s_frag[parakeet_rn][2], parakeet_s_frag[parakeet_rn][3], "
+        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
+        "parakeet_s_frag[parakeet_rn][0], parakeet_s_frag[parakeet_rn][1], parakeet_s_frag[parakeet_rn][2], parakeet_s_frag[parakeet_rn][3]);"
+      )
+      lines.append(
+        f"{pad_c}    parakeet_mma_m16n8k8_tf32(parakeet_s_frag[parakeet_rn][4], parakeet_s_frag[parakeet_rn][5], parakeet_s_frag[parakeet_rn][6], parakeet_s_frag[parakeet_rn][7], "
+        "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
+        "parakeet_s_frag[parakeet_rn][4], parakeet_s_frag[parakeet_rn][5], parakeet_s_frag[parakeet_rn][6], parakeet_s_frag[parakeet_rn][7]);"
+      )
+      lines.append(f"{pad_c}  }}")
+      lines.append(f"{pad_c}}}")
+
     lines.append(f"  for ({idx_t} parakeet_j0 = 0; parakeet_j0 < parakeet_N; parakeet_j0 += {bn}) {{")
     lines.append("    float parakeet_s_frag[4][8] = {{0.0f}, {0.0f}, {0.0f}, {0.0f}};")
-    lines.append("    if (parakeet_K > 0) {")
-    lines.append("      int parakeet_stage = 0;")
-    _emit_lse_loads("0", "0", "      ")
-    lines.append("      parakeet_cp_async_commit();")
-    lines.append("      parakeet_cp_async_wait();")
-    lines.append(f"      {barrier}")
-    lines.append(f"      for ({idx_t} parakeet_k0 = 0; parakeet_k0 < parakeet_K; parakeet_k0 += {bk}) {{")
-    lines.append(f"        const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
-    lines.append("        const int parakeet_next = parakeet_stage ^ 1;")
-    lines.append("        if (parakeet_k_next < parakeet_K) {")
-    _emit_lse_loads("parakeet_next", "parakeet_k_next", "          ")
-    lines.append("          parakeet_cp_async_commit();")
-    lines.append("        }")
-    lines.append("        #pragma unroll")
-    lines.append(f"        for (int parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
-    lines.append("          const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
-    lines.append(
-      f"          const unsigned int parakeet_a0 = parakeet_f32_to_tf32({_a_smem('parakeet_stage', 'parakeet_ar', 'parakeet_tk + parakeet_t4')});"
+    emit_ring_buffer_loop(
+      lse_rb_plan,
+      _emit_lse_loads,
+      _emit_lse_compute,
+      lines,
+      pad="    ",
+      has_async_stage=(a_unit is not None or b_unit is not None),
+      single_stage_indexed=True,
     )
-    lines.append(
-      f"          const unsigned int parakeet_a1 = parakeet_f32_to_tf32({_a_smem('parakeet_stage', 'parakeet_ar + 8', 'parakeet_tk + parakeet_t4')});"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_a2 = parakeet_f32_to_tf32({_a_smem('parakeet_stage', 'parakeet_ar', 'parakeet_tk + parakeet_t4 + 4')});"
-    )
-    lines.append(
-      f"          const unsigned int parakeet_a3 = parakeet_f32_to_tf32({_a_smem('parakeet_stage', 'parakeet_ar + 8', 'parakeet_tk + parakeet_t4 + 4')});"
-    )
-    lines.append("          #pragma unroll")
-    lines.append("          for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
-    lines.append("            const int parakeet_bc = parakeet_wn * 64 + parakeet_rn * 16 + parakeet_grp;")
-    lines.append(
-      f"            const unsigned int parakeet_b00 = parakeet_f32_to_tf32({_b_smem('parakeet_stage', 'parakeet_bc', 'parakeet_tk + parakeet_t4')});"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b01 = parakeet_f32_to_tf32({_b_smem('parakeet_stage', 'parakeet_bc', 'parakeet_tk + parakeet_t4 + 4')});"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b10 = parakeet_f32_to_tf32({_b_smem('parakeet_stage', 'parakeet_bc + 8', 'parakeet_tk + parakeet_t4')});"
-    )
-    lines.append(
-      f"            const unsigned int parakeet_b11 = parakeet_f32_to_tf32({_b_smem('parakeet_stage', 'parakeet_bc + 8', 'parakeet_tk + parakeet_t4 + 4')});"
-    )
-    lines.append(
-      "            parakeet_mma_m16n8k8_tf32(parakeet_s_frag[parakeet_rn][0], parakeet_s_frag[parakeet_rn][1], parakeet_s_frag[parakeet_rn][2], parakeet_s_frag[parakeet_rn][3], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b00, parakeet_b01, "
-      "parakeet_s_frag[parakeet_rn][0], parakeet_s_frag[parakeet_rn][1], parakeet_s_frag[parakeet_rn][2], parakeet_s_frag[parakeet_rn][3]);"
-    )
-    lines.append(
-      "            parakeet_mma_m16n8k8_tf32(parakeet_s_frag[parakeet_rn][4], parakeet_s_frag[parakeet_rn][5], parakeet_s_frag[parakeet_rn][6], parakeet_s_frag[parakeet_rn][7], "
-      "parakeet_a0, parakeet_a1, parakeet_a2, parakeet_a3, parakeet_b10, parakeet_b11, "
-      "parakeet_s_frag[parakeet_rn][4], parakeet_s_frag[parakeet_rn][5], parakeet_s_frag[parakeet_rn][6], parakeet_s_frag[parakeet_rn][7]);"
-    )
-    lines.append("          }")
-    lines.append("        }")
-    lines.append("        if (parakeet_k_next < parakeet_K) {")
-    lines.append("          parakeet_cp_async_wait();")
-    lines.append(f"          {barrier}")
-    lines.append("        }")
-    lines.append("        parakeet_stage = parakeet_next;")
-    lines.append("      }")
-    lines.append("    }")
 
     # Register-direct row max + optional target gather across the 4 MMA tiles (64 cols/warp)
     lines.append(f"    float parakeet_lm0 = {neg_inf};")
@@ -4286,6 +4342,24 @@ def _generate_monoid_lse_matrix_unit(
     written = {b.uid for b in plan.out_bufs.values()}
     grid_shape = [*plan.batch_shape, plan.m_dim, ir.Const(1, ops.I)]
     shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
+    lse_tiled_meta: dict = {
+      "bm": bm,
+      "bn": 1,
+      "bk": bk,
+      "tm": 1,
+      "tn": 1,
+      "threads": threads,
+      "dynamic_smem_bytes": dynamic_smem_bytes,
+      "in_stages": n_stages,
+      "epi_stages": lse_budget.epi_stages,
+      "acc_stages": lse_budget.acc_stages,
+      "barrier_kind": barrier_kind,
+      "ctas_per_sm": lse_budget.ctas_per_sm,
+      "matrix_unit": "wmma",
+      "shape": shape_meta,
+    }
+    if n_stages >= 2:
+      lse_tiled_meta["cp_async_stages"] = n_stages
     return KernelPlan(
       loop=loop,
       source="\n".join(lines),
@@ -4293,19 +4367,7 @@ def _generate_monoid_lse_matrix_unit(
       bufs=bufs,
       errors=em.errors,
       written={v.uid for v in bufs if v.uid in written},
-      extra={
-        "tiled": {
-          "bm": bm,
-          "bn": 1,
-          "bk": bk,
-          "tm": 1,
-          "tn": 1,
-          "threads": threads,
-          "dynamic_smem_bytes": dynamic_smem_bytes,
-          "matrix_unit": "wmma",
-          "shape": shape_meta,
-        }
-      },
+      extra={"tiled": lse_tiled_meta},
     )
 
   bm = MM_METAL_BM
@@ -5864,7 +5926,8 @@ def generate_monoidal_gpu_kernel(
   has_extra = "bias" in plan.stages or ("xq" in plan.stages and "xk" in plan.stages)
   if plan.kind == "flash_monoid":
     if use_mm and not has_extra:
-      max_smem = int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
+      eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
+      max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
       return _generate_flash_monoid_matrix_unit(
         loop, plan, free, target, em, prelude, max_buffers, max_shared_mem_bytes=max_smem
       )
@@ -5875,9 +5938,10 @@ def generate_monoidal_gpu_kernel(
     return _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "monoid_lse":
     if use_mm and not has_extra:
-      max_smem = int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
+      eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
+      max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
       return _generate_monoid_lse_matrix_unit(
-        loop, plan, free, target, em, prelude, max_buffers, max_shared_mem_bytes=max_smem
+        loop, plan, free, target, em, prelude, max_buffers, max_shared_mem_bytes=max_smem, profile=profile
       )
     return _generate_monoid_lse(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "cce_bwd":

@@ -21,7 +21,16 @@ from dataclasses import replace
 
 from ..ndtypes import BFloat16, BufType, Float16, Float32, ScalarType
 from ..syntax import ir
-from ..target import BK, DEFAULT_SHARED_BUDGET, TargetProfile, choose_tile_config
+from ..target import (
+  BK,
+  DEFAULT_SHARED_BUDGET,
+  STATIC_CUDA_SHARED_LIMIT,
+  PipelineBudget,
+  TargetProfile,
+  _resolve_async_pipeline_caps,
+  choose_pipeline_budget,
+  choose_tile_config,
+)
 from ..transforms.contraction_layout import (
   match_low_precision_stage,
   match_matrix_unit_plan,
@@ -29,6 +38,11 @@ from ..transforms.contraction_layout import (
 )
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars, expr_types, used_vars
 from .device import KernelPlan
+from .gpu_pipeline import (
+  RingBufferPlan,
+  emit_ring_buffer_decls,
+  emit_ring_buffer_loop,
+)
 
 BLOCK_THREADS = 256  # 16 x 16 threads per block / threadgroup for general SIMT tiled kernels
 MATRIX_UNIT_THREADS = 128  # 4 warps / SIMD-groups (2 x 2) for simdgroup_matrix & wmma kernels
@@ -989,6 +1003,153 @@ def _emit_cuda_mma_m16n8k16(
   lines.append("#endif")
 
 
+def _pick_cuda_wmma_swiz(fast_dim: int, is_half_mma: bool) -> tuple[int, int]:
+  if is_half_mma:
+    if fast_dim >= 64 and fast_dim % 64 == 0:
+      return 64, fast_dim
+    if fast_dim == 32:
+      return 32, fast_dim
+    return 0, fast_dim + 8
+  if fast_dim >= 32 and fast_dim % 32 == 0:
+    return 1, fast_dim
+  return 0, fast_dim + 4
+
+
+def _effective_cuda_pipeline_profile(profile: TargetProfile | None, max_shared_mem_bytes: int) -> TargetProfile:
+  """Return a CUDA :class:`TargetProfile` consistent with ``profile`` and ``max_shared_mem_bytes``."""
+  if profile is None:
+    smem = max(int(max_shared_mem_bytes), STATIC_CUDA_SHARED_LIMIT)
+    return replace(TargetProfile.for_cuda_arch((8, 0), shared_mem_bytes=smem), optin_shared_mem_bytes=smem)
+  eff_smem = profile.effective_shared_mem_bytes(optin=True)
+  if max_shared_mem_bytes > 0 and (eff_smem <= 0 or max_shared_mem_bytes < eff_smem):
+    return replace(
+      profile,
+      shared_mem_bytes=min(profile.shared_mem_bytes, max_shared_mem_bytes)
+      if profile.shared_mem_bytes > 0
+      else max_shared_mem_bytes,
+      optin_shared_mem_bytes=min(profile.optin_shared_mem_bytes, max_shared_mem_bytes)
+      if profile.optin_shared_mem_bytes > 0
+      else max_shared_mem_bytes,
+    )
+  return profile
+
+
+def _plan_cuda_wmma_pipeline(
+  plan: ir.SharedTilePlan,
+  row_idx: int,
+  col_idx: int,
+  vcfg: tuple[int, int, int, int, int, int, int, int],
+  *,
+  mma_dtype: str,
+  max_shared_mem_bytes: int,
+  profile: TargetProfile | None = None,
+) -> tuple[
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  bool,
+  bool,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  int,
+  PipelineBudget,
+  int,
+]:
+  """Analytically plan tile geometry, swizzled SMEM strides, and circular-buffer
+  stage budget for a CUDA WMMA/MMA kernel variant."""
+  is_half_mma = mma_dtype in ("float16", "bfloat16")
+  elem_bytes = 2 if is_half_mma else 4
+  st_row = plan.stages[row_idx]
+  st_col = plan.stages[col_idx]
+  a_col_major = _stage_prefers_dim0_fast(st_row)
+  b_col_major = not _stage_prefers_dim0_fast(st_col)
+  bm, bn, bk, wm, wn, r_m, r_n, threads = vcfg
+
+  eff_prof = _effective_cuda_pipeline_profile(profile, max_shared_mem_bytes)
+  eff_total_smem = eff_prof.effective_shared_mem_bytes(optin=True)
+  if eff_total_smem <= 0:
+    eff_total_smem = max(int(max_shared_mem_bytes), STATIC_CUDA_SHARED_LIMIT)
+  _, eff_barrier = _resolve_async_pipeline_caps(eff_prof)
+  mbar_meta = 64 if eff_barrier == "mbarrier" else 0
+
+  if threads >= 256 or (bm * bn) >= 128 * 128:
+    target_ctas = 1
+  elif (bm * bn) <= 32 * 64:
+    target_ctas = 4
+  elif (bm * bn) <= 64 * 64:
+    target_ctas = 3
+  else:
+    target_ctas = 2
+
+  def _stage_geom(cur_bk: int) -> tuple[int, int, int, int, int, int, int, int, int]:
+    a_s, a_f = (cur_bk, bm) if a_col_major else (bm, cur_bk)
+    b_s, b_f = (bn, cur_bk) if b_col_major else (cur_bk, bn)
+    a_sw, a_st = _pick_cuda_wmma_swiz(a_f, is_half_mma)
+    b_sw, b_st = _pick_cuda_wmma_swiz(b_f, is_half_mma)
+    a_sz = a_s * a_st
+    b_sz = b_s * b_st
+    return a_s, a_f, b_s, b_f, a_sw, a_st, b_sw, b_st, (a_sz + b_sz) * elem_bytes
+
+  a_slow, a_fast, b_slow, b_fast, a_swiz_mode, a_stride, b_swiz_mode, b_stride, in_stage_bytes = _stage_geom(bk)
+  min_bk = 32 if is_half_mma else 16
+  if eff_total_smem < mbar_meta + 2 * in_stage_bytes and bk > min_bk:
+    bk = min_bk
+    a_slow, a_fast, b_slow, b_fast, a_swiz_mode, a_stride, b_swiz_mode, b_stride, in_stage_bytes = _stage_geom(bk)
+
+  k_const = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
+  k_tiles_hint = max(1, (k_const + bk - 1) // bk) if (k_const is not None and k_const > 0) else None
+  acc_cols = bn if eff_prof.tmem_columns > 0 else 0
+
+  budget = choose_pipeline_budget(
+    eff_prof,
+    in_stage_bytes,
+    meta_bytes=mbar_meta,
+    acc_cols=acc_cols,
+    k_tiles_hint=k_tiles_hint,
+    target_ctas_per_sm=target_ctas,
+    allow_dynamic_smem=True,
+  )
+  raw_ab_bytes = budget.in_stages * in_stage_bytes
+  if budget.use_dynamic_smem or (
+    not is_half_mma and budget.in_stages >= 3 and raw_ab_bytes >= STATIC_CUDA_SHARED_LIMIT
+  ):
+    dynamic_smem_bytes = raw_ab_bytes
+  else:
+    dynamic_smem_bytes = 0
+  return (
+    bm,
+    bn,
+    bk,
+    wm,
+    wn,
+    r_m,
+    r_n,
+    threads,
+    a_col_major,
+    b_col_major,
+    a_slow,
+    a_fast,
+    b_slow,
+    b_fast,
+    a_swiz_mode,
+    a_stride,
+    b_swiz_mode,
+    b_stride,
+    budget,
+    dynamic_smem_bytes,
+  )
+
+
 def _generate_matrix_unit_kernel(
   loop: ir.ParLoop,
   plan: ir.SharedTilePlan,
@@ -1015,11 +1176,12 @@ def _generate_matrix_unit_kernel(
     - ``mma_dtype in ("float16", "bfloat16")``: NVIDIA Ampere+/Ada native
       ``mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}.{f16,bf16}.f32`` with
       ``ldmatrix.sync.aligned.m8n8.x4{.trans}.shared.b16``, 0-way bank-conflict
-      XOR-swizzled 16-bit SMEM, and 3-stage ``cp.async.cg`` pipelining (exact
-      IEEE half/bf16 multiply + f32 accumulate).
+      XOR-swizzled 16-bit SMEM, and analytic multi-stage circular-buffer
+      ``cp.async.cg`` / ``mbarrier`` pipelining (exact IEEE half/bf16 multiply +
+      f32 accumulate).
     - ``mma_dtype == "float32"``: NVIDIA Ampere+/Ada ``mma.sync.aligned.m16n8k8``
-      TF32 Tensor Cores with 3-stage ``cp.async.cg`` dynamic SMEM pipelining and
-      0-way bank-conflict XOR-swizzled SMEM.
+      TF32 Tensor Cores with analytic multi-stage circular-buffer dynamic SMEM
+      pipelining and 0-way bank-conflict XOR-swizzled SMEM.
 
   All paths support arbitrary batch rank, arbitrary fused prologue stages
   (``relu(a16) @ b16``, ``sin(a) @ cos(b)``), non-multiple-of-tile tail bounds,
@@ -1033,58 +1195,48 @@ def _generate_matrix_unit_kernel(
   row_d0_fast = _stage_prefers_dim0_fast(st_row)
   col_d0_fast = _stage_prefers_dim0_fast(st_col)
   dynamic_smem_bytes = 0
-  n_stages = 2
+  n_stages = 1
   a_swiz_mode = 0
   b_swiz_mode = 0
+  pipeline_budget: PipelineBudget | None = None
   row_low_inner = match_low_precision_stage(st_row) if is_half_mma else None
   col_low_inner = match_low_precision_stage(st_col) if is_half_mma else None
 
-  def _pick_swiz(fast_dim: int) -> tuple[int, int]:
-    if is_half_mma:
-      if fast_dim >= 64 and fast_dim % 64 == 0:
-        return 64, fast_dim
-      if fast_dim == 32:
-        return 32, fast_dim
-      return 0, fast_dim + 8
-    if fast_dim >= 32 and fast_dim % 32 == 0:
-      return 1, fast_dim
-    return 0, fast_dim + 4
-
   if is_cuda:
-    bm, bn, bk, wm, wn, r_m, r_n, threads = (
-      wmma_cfg if wmma_cfg is not None else _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
+    cfg_in = wmma_cfg if wmma_cfg is not None else _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
+    (
+      bm,
+      bn,
+      bk,
+      wm,
+      wn,
+      r_m,
+      r_n,
+      threads,
+      a_col_major,
+      b_col_major,
+      a_slow,
+      a_fast,
+      b_slow,
+      b_fast,
+      a_swiz_mode,
+      a_stride,
+      b_swiz_mode,
+      b_stride,
+      pipeline_budget,
+      dynamic_smem_bytes,
+    ) = _plan_cuda_wmma_pipeline(
+      plan,
+      row_idx,
+      col_idx,
+      cfg_in,
+      mma_dtype=mma_dtype,
+      max_shared_mem_bytes=max_shared_mem_bytes,
+      profile=profile,
     )
-    elem_bytes = 2 if is_half_mma else 4
-    # Match SMEM orientation to each operand's unit-stride axis so all four
-    # NN/NT/TN/TT GEMMs stream contiguously with 128-bit cp.async.cg DMA.
-    a_col_major = row_d0_fast
-    b_col_major = not col_d0_fast
-    a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
-    b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-    a_swiz_mode, a_stride = _pick_swiz(a_fast)
-    b_swiz_mode, b_stride = _pick_swiz(b_fast)
+    n_stages = pipeline_budget.in_stages
     a_size = a_slow * a_stride
     b_size = b_slow * b_stride
-    need_3stage = 3 * (a_size + b_size) * elem_bytes
-    need_2stage = 2 * (a_size + b_size) * elem_bytes
-    if need_3stage <= max_shared_mem_bytes:
-      n_stages = 3
-      dynamic_smem_bytes = need_3stage if (not is_half_mma or need_3stage > 48 * 1024) else 0
-    elif need_2stage <= max_shared_mem_bytes:
-      n_stages = 2
-      dynamic_smem_bytes = need_2stage if need_2stage > 48 * 1024 else 0
-    else:
-      # Fallback for 48 KiB GPUs: halve BK (64 -> 32 for half/bf16, 32 -> 16 for TF32)
-      bk = 32 if is_half_mma else 16
-      a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
-      b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-      a_swiz_mode, a_stride = _pick_swiz(a_fast)
-      b_swiz_mode, b_stride = _pick_swiz(b_fast)
-      a_size = a_slow * a_stride
-      b_size = b_slow * b_stride
-      need_3stage_fb = 3 * (a_size + b_size) * elem_bytes
-      n_stages = 3 if (is_half_mma and need_3stage_fb <= max_shared_mem_bytes) else 2
-      dynamic_smem_bytes = 0
     warp_m = bm // wm
     warp_n = bn // wn
     expected_elt = Float16 if mma_dtype == "float16" else (BFloat16 if mma_dtype == "bfloat16" else Float32)
@@ -1240,9 +1392,21 @@ def _generate_matrix_unit_kernel(
     lines.append("    return;")
     lines.append("  }")
 
-  # Shared / threadgroup tiles (dynamic SMEM enables 3-stage BK=32/64 up to 164 KiB on A100)
+  # Shared / threadgroup tiles (analytic circular-buffer SMEM budget)
   use_dyn_smem = is_cuda and dynamic_smem_bytes > 0
+  rb_plan: RingBufferPlan | None = None
   if is_cuda:
+    assert pipeline_budget is not None
+    rb_plan = RingBufferPlan(
+      in_stages=n_stages,
+      bk=bk,
+      barrier_kind=pipeline_budget.barrier_kind,
+      threads=threads,
+      k_start_expr="parakeet_k_start",
+      k_end_expr="parakeet_k_end",
+      idx_t=idx_t,
+      barrier_stmt=barrier,
+    )
     if is_half_mma:
       if use_dyn_smem:
         lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
@@ -1271,6 +1435,7 @@ def _generate_matrix_unit_kernel(
         lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
         lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
         lines.append("#endif")
+    emit_ring_buffer_decls(rb_plan, lines, "  ")
   else:
     lines.append(f"  {sh_qual} float parakeet_sh_a[{a_size}];")
     lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
@@ -1342,12 +1507,13 @@ def _generate_matrix_unit_kernel(
         return f"{name}[({stg}) * {flat_sz} + ({row_e}) * {stride} + {c_idx}]"
       return f"{name}[{stg}][({row_e}) * {stride} + {c_idx}]"
 
-    def _emit_ab_stage(stg_expr: str, k_expr: str, pad_s: str) -> None:
+    def _emit_ab_stage(stg_expr: str | None, k_expr: str, pad_s: str) -> None:
+      stg_s = stg_expr if stg_expr is not None else "0"
       _emit_cuda_wmma_stage_load(
         em,
         st_row,
         "parakeet_sh_a",
-        stg_expr,
+        stg_s,
         a_slow,
         a_fast,
         a_stride,
@@ -1373,7 +1539,7 @@ def _generate_matrix_unit_kernel(
         em,
         st_col,
         "parakeet_sh_b",
-        stg_expr,
+        stg_s,
         b_slow,
         b_fast,
         b_stride,
@@ -1396,123 +1562,22 @@ def _generate_matrix_unit_kernel(
         low_inner=col_low_inner,
       )
 
-    lines.append("  if (parakeet_k_start < parakeet_k_end) {")
-    if n_stages == 3:
-      # 3-stage software pipeline (CUTLASS-style): prefetch stages 0 & 1, then wait_group 1
-      lines.append("    {")
-      _emit_ab_stage("0", "parakeet_k_start", "      ")
-      lines.append("      parakeet_cp_async_commit();")
-      lines.append(f"      const {idx_t} parakeet_k1 = parakeet_k_start + {bk};")
-      lines.append("      if (parakeet_k1 < parakeet_k_end) {")
-      _emit_ab_stage("1", "parakeet_k1", "        ")
-      lines.append("      }")
-      lines.append("      parakeet_cp_async_commit();")
-      lines.append("      parakeet_cp_async_wait_1();")
-      lines.append(f"      {barrier}")
-      lines.append("    }")
-      lines.append("    int parakeet_stage = 0;")
-      lines.append(
-        f"    for ({idx_t} parakeet_k0 = parakeet_k_start; parakeet_k0 < parakeet_k_end; parakeet_k0 += {bk}) {{"
-      )
-      lines.append(f"      const {idx_t} parakeet_k_pref = parakeet_k0 + {2 * bk};")
-      lines.append("      const int parakeet_pref_stage = (parakeet_stage == 0) ? 2 : (parakeet_stage - 1);")
-      lines.append("      if (parakeet_k_pref < parakeet_k_end) {")
-      _emit_ab_stage("parakeet_pref_stage", "parakeet_k_pref", "        ")
-      lines.append("      }")
-      lines.append("      parakeet_cp_async_commit();")
-    else:
-      # 2-stage fallback for 48 KiB SMEM GPUs
-      lines.append("    {")
-      _emit_ab_stage("0", "parakeet_k_start", "      ")
-      lines.append("      parakeet_cp_async_commit();")
-      lines.append("      parakeet_cp_async_wait();")
-      lines.append(f"      {barrier}")
-      lines.append("    }")
-      lines.append("    int parakeet_stage = 0;")
-      lines.append(
-        f"    for ({idx_t} parakeet_k0 = parakeet_k_start; parakeet_k0 < parakeet_k_end; parakeet_k0 += {bk}) {{"
-      )
-      lines.append(f"      const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
-      lines.append("      const int parakeet_next = parakeet_stage ^ 1;")
-      lines.append("      if (parakeet_k_next < parakeet_k_end) {")
-      _emit_ab_stage("parakeet_next", "parakeet_k_next", "        ")
-      lines.append("        parakeet_cp_async_commit();")
-      lines.append("      }")
-
-    if is_half_mma:
-      lines.append("      #pragma unroll")
-      lines.append(f"      for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 16) {{")
-      lines.append(f"        unsigned int parakeet_fa[{r_m}][4];")
-      lines.append(f"        unsigned int parakeet_fb[{n_tiles_8}][2];")
-      for rm in range(r_m):
-        am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
-        if a_col_major:
-          a_r = "parakeet_tk + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
-          a_c = f"{am} + (((parakeet_lane >> 3) & 1) << 3)"
-        else:
-          a_r = f"{am} + (parakeet_lane & 15)"
-          a_c = "parakeet_tk + ((parakeet_lane >> 4) << 3)"
-        a_ptr = f"&{_sh_rd('parakeet_sh_a', 'parakeet_stage', a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
-        _emit_cuda_ldmatrix_x4(
-          lines,
-          a_ptr,
-          f"parakeet_fa[{rm}][0]",
-          f"parakeet_fa[{rm}][1]",
-          f"parakeet_fa[{rm}][2]",
-          f"parakeet_fa[{rm}][3]",
-          trans=a_col_major,
-          pad="        ",
-        )
-      # Each pair of adjacent 16x8 B tiles (16x16 total) loads in one ldmatrix.x4!
-      for rp in range(r_n):
-        bn_off = f"parakeet_sg_n * {warp_n} + {rp * 16}"
-        if b_col_major:
-          b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
-          b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 3)"
-        else:
-          b_r = "parakeet_tk + (parakeet_lane & 15)"
-          b_c = f"{bn_off} + ((parakeet_lane >> 4) << 3)"
-        b_ptr = f"&{_sh_rd('parakeet_sh_b', 'parakeet_stage', b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
-        _emit_cuda_ldmatrix_x4(
-          lines,
-          b_ptr,
-          f"parakeet_fb[{2 * rp}][0]",
-          f"parakeet_fb[{2 * rp}][1]",
-          f"parakeet_fb[{2 * rp + 1}][0]",
-          f"parakeet_fb[{2 * rp + 1}][1]",
-          trans=(not b_col_major),
-          pad="        ",
-        )
-      for rm in range(r_m):
-        for rn in range(n_tiles_8):
-          _emit_cuda_mma_m16n8k16(lines, mma_dtype, rm, rn, "        ")
-      lines.append("      }")
-    else:
-      lines.append("      #pragma unroll")
-      lines.append(f"      for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
-      lines.append(f"        unsigned int parakeet_fa[{r_m}][4];")
-      lines.append(f"        unsigned int parakeet_fb[{n_tiles_8}][2];")
-      for rm in range(r_m):
-        am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
-        if a_col_major:
-          r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
-          c0, c1 = f"{am} + parakeet_grp", f"{am} + parakeet_grp + 8"
-          lines.append(
-            f"        parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
-          )
-          lines.append(
-            f"        parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
-          )
-          lines.append(
-            f"        parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
-          )
-          lines.append(
-            f"        parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', 'parakeet_stage', r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
-          )
-        else:
-          a_r = f"{am} + (parakeet_lane & 15)"
-          a_c = "parakeet_tk + ((parakeet_lane >> 4) << 2)"
-          a_ptr = f"(const unsigned short*)&{_sh_rd('parakeet_sh_a', 'parakeet_stage', a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
+    def _emit_mma_compute(stg_expr: str | None, pad_c: str) -> None:
+      stg_s = stg_expr if stg_expr is not None else "0"
+      if is_half_mma:
+        lines.append(f"{pad_c}#pragma unroll")
+        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 16) {{")
+        lines.append(f"{pad_c}  unsigned int parakeet_fa[{r_m}][4];")
+        lines.append(f"{pad_c}  unsigned int parakeet_fb[{n_tiles_8}][2];")
+        for rm in range(r_m):
+          am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
+          if a_col_major:
+            a_r = "parakeet_tk + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
+            a_c = f"{am} + (((parakeet_lane >> 3) & 1) << 3)"
+          else:
+            a_r = f"{am} + (parakeet_lane & 15)"
+            a_c = "parakeet_tk + ((parakeet_lane >> 4) << 3)"
+          a_ptr = f"&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
           _emit_cuda_ldmatrix_x4(
             lines,
             a_ptr,
@@ -1520,21 +1585,19 @@ def _generate_matrix_unit_kernel(
             f"parakeet_fa[{rm}][1]",
             f"parakeet_fa[{rm}][2]",
             f"parakeet_fa[{rm}][3]",
-            trans=False,
-            pad="        ",
+            trans=a_col_major,
+            pad=pad_c + "  ",
           )
-          lines.append(
-            f"        parakeet_fa[{rm}][0] = parakeet_u32_to_tf32(parakeet_fa[{rm}][0]); "
-            f"parakeet_fa[{rm}][1] = parakeet_u32_to_tf32(parakeet_fa[{rm}][1]); "
-            f"parakeet_fa[{rm}][2] = parakeet_u32_to_tf32(parakeet_fa[{rm}][2]); "
-            f"parakeet_fa[{rm}][3] = parakeet_u32_to_tf32(parakeet_fa[{rm}][3]);"
-          )
-      if b_col_major:
+        # Each pair of adjacent 16x8 B tiles (16x16 total) loads in one ldmatrix.x4!
         for rp in range(r_n):
           bn_off = f"parakeet_sg_n * {warp_n} + {rp * 16}"
-          b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
-          b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 2)"
-          b_ptr = f"(const unsigned short*)&{_sh_rd('parakeet_sh_b', 'parakeet_stage', b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
+          if b_col_major:
+            b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
+            b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 3)"
+          else:
+            b_r = "parakeet_tk + (parakeet_lane & 15)"
+            b_c = f"{bn_off} + ((parakeet_lane >> 4) << 3)"
+          b_ptr = f"&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
           _emit_cuda_ldmatrix_x4(
             lines,
             b_ptr,
@@ -1542,50 +1605,113 @@ def _generate_matrix_unit_kernel(
             f"parakeet_fb[{2 * rp}][1]",
             f"parakeet_fb[{2 * rp + 1}][0]",
             f"parakeet_fb[{2 * rp + 1}][1]",
-            trans=False,
-            pad="        ",
+            trans=(not b_col_major),
+            pad=pad_c + "  ",
           )
-          lines.append(
-            f"        parakeet_fb[{2 * rp}][0] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp}][0]); "
-            f"parakeet_fb[{2 * rp}][1] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp}][1]); "
-            f"parakeet_fb[{2 * rp + 1}][0] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp + 1}][0]); "
-            f"parakeet_fb[{2 * rp + 1}][1] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp + 1}][1]);"
-          )
+        for rm in range(r_m):
+          for rn in range(n_tiles_8):
+            _emit_cuda_mma_m16n8k16(lines, mma_dtype, rm, rn, pad_c + "  ")
+        lines.append(f"{pad_c}}}")
       else:
-        for rn in range(n_tiles_8):
-          bn_off = f"parakeet_sg_n * {warp_n} + {rn * 8}"
-          r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
-          c0 = f"{bn_off} + parakeet_grp"
-          lines.append(
-            f"        parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
-          )
-          lines.append(
-            f"        parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', 'parakeet_stage', r1, c0, b_stride, b_swiz_mode, b_flat_sz)});"
-          )
-      for rm in range(r_m):
-        for rn in range(n_tiles_8):
-          lines.append(
-            f"        parakeet_mma_m16n8k8_tf32("
-            f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3], "
-            f"parakeet_fa[{rm}][0], parakeet_fa[{rm}][1], parakeet_fa[{rm}][2], parakeet_fa[{rm}][3], "
-            f"parakeet_fb[{rn}][0], parakeet_fb[{rn}][1], "
-            f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3]);"
-          )
-      lines.append("      }")
-    if n_stages == 3:
-      lines.append(f"      if (parakeet_k0 + {bk} < parakeet_k_end) {{")
-      lines.append("        parakeet_cp_async_wait_1();")
-      lines.append(f"        {barrier}")
-      lines.append("      }")
-      lines.append("      parakeet_stage = (parakeet_stage == 2) ? 0 : (parakeet_stage + 1);")
-    else:
-      lines.append("      if (parakeet_k_next < parakeet_k_end) {")
-      lines.append("        parakeet_cp_async_wait();")
-      lines.append(f"        {barrier}")
-      lines.append("      }")
-      lines.append("      parakeet_stage = parakeet_next;")
-    lines.append("    }")
-    lines.append("  }")
+        lines.append(f"{pad_c}#pragma unroll")
+        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
+        lines.append(f"{pad_c}  unsigned int parakeet_fa[{r_m}][4];")
+        lines.append(f"{pad_c}  unsigned int parakeet_fb[{n_tiles_8}][2];")
+        for rm in range(r_m):
+          am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
+          if a_col_major:
+            r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
+            c0, c1 = f"{am} + parakeet_grp", f"{am} + parakeet_grp + 8"
+            lines.append(
+              f"{pad_c}  parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+            )
+          else:
+            a_r = f"{am} + (parakeet_lane & 15)"
+            a_c = "parakeet_tk + ((parakeet_lane >> 4) << 2)"
+            a_ptr = (
+              f"(const unsigned short*)&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
+            )
+            _emit_cuda_ldmatrix_x4(
+              lines,
+              a_ptr,
+              f"parakeet_fa[{rm}][0]",
+              f"parakeet_fa[{rm}][1]",
+              f"parakeet_fa[{rm}][2]",
+              f"parakeet_fa[{rm}][3]",
+              trans=False,
+              pad=pad_c + "  ",
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fa[{rm}][0] = parakeet_u32_to_tf32(parakeet_fa[{rm}][0]); "
+              f"parakeet_fa[{rm}][1] = parakeet_u32_to_tf32(parakeet_fa[{rm}][1]); "
+              f"parakeet_fa[{rm}][2] = parakeet_u32_to_tf32(parakeet_fa[{rm}][2]); "
+              f"parakeet_fa[{rm}][3] = parakeet_u32_to_tf32(parakeet_fa[{rm}][3]);"
+            )
+        if b_col_major:
+          for rp in range(r_n):
+            bn_off = f"parakeet_sg_n * {warp_n} + {rp * 16}"
+            b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
+            b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 2)"
+            b_ptr = (
+              f"(const unsigned short*)&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
+            )
+            _emit_cuda_ldmatrix_x4(
+              lines,
+              b_ptr,
+              f"parakeet_fb[{2 * rp}][0]",
+              f"parakeet_fb[{2 * rp}][1]",
+              f"parakeet_fb[{2 * rp + 1}][0]",
+              f"parakeet_fb[{2 * rp + 1}][1]",
+              trans=False,
+              pad=pad_c + "  ",
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fb[{2 * rp}][0] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp}][0]); "
+              f"parakeet_fb[{2 * rp}][1] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp}][1]); "
+              f"parakeet_fb[{2 * rp + 1}][0] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp + 1}][0]); "
+              f"parakeet_fb[{2 * rp + 1}][1] = parakeet_u32_to_tf32(parakeet_fb[{2 * rp + 1}][1]);"
+            )
+        else:
+          for rn in range(n_tiles_8):
+            bn_off = f"parakeet_sg_n * {warp_n} + {rn * 8}"
+            r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
+            c0 = f"{bn_off} + parakeet_grp"
+            lines.append(
+              f"{pad_c}  parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+            )
+            lines.append(
+              f"{pad_c}  parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r1, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+            )
+        for rm in range(r_m):
+          for rn in range(n_tiles_8):
+            lines.append(
+              f"{pad_c}  parakeet_mma_m16n8k8_tf32("
+              f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3], "
+              f"parakeet_fa[{rm}][0], parakeet_fa[{rm}][1], parakeet_fa[{rm}][2], parakeet_fa[{rm}][3], "
+              f"parakeet_fb[{rn}][0], parakeet_fb[{rn}][1], "
+              f"parakeet_c[{rm}][{rn}][0], parakeet_c[{rm}][{rn}][1], parakeet_c[{rm}][{rn}][2], parakeet_c[{rm}][{rn}][3]);"
+            )
+        lines.append(f"{pad_c}}}")
+
+    assert rb_plan is not None
+    emit_ring_buffer_loop(
+      rb_plan,
+      _emit_ab_stage,
+      _emit_mma_compute,
+      lines,
+      pad="  ",
+      has_async_stage=(a_unit is not None or b_unit is not None),
+      single_stage_indexed=True,
+    )
   else:
     bm_shift = bm.bit_length() - 1
     bn_shift = bn.bit_length() - 1
@@ -1867,10 +1993,17 @@ def _generate_matrix_unit_kernel(
     "tn": 4,
     "threads": threads,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "in_stages": n_stages,
+    "epi_stages": pipeline_budget.epi_stages if pipeline_budget is not None else 0,
+    "acc_stages": pipeline_budget.acc_stages if pipeline_budget is not None else 1,
+    "barrier_kind": pipeline_budget.barrier_kind if pipeline_budget is not None else "bar_sync",
+    "ctas_per_sm": pipeline_budget.ctas_per_sm if pipeline_budget is not None else 1,
     "matrix_unit": "wmma" if is_cuda else "simdgroup_matrix",
     "mma_dtype": mma_dtype if is_cuda else "float32",
     "shape": shape_meta,
   }
+  if is_cuda and n_stages >= 2:
+    tiled_info["cp_async_stages"] = n_stages
   if split_k_enabled:
     kd = plan.reduce.shape[0]
     sk_dict: dict = {
@@ -2743,6 +2876,17 @@ def _simt_stage_smem_bytes(layouts: list[dict]) -> int:
   return total
 
 
+def _simt_sh_base(lay: dict, stg_expr: str | None) -> str:
+  """Return the C/CUDA array base expression for SIMT shared-memory stage ``lay``."""
+  s_idx = lay["s_idx"]
+  dyn_stride = lay.get("dyn_stride_elts")
+  if dyn_stride is not None:
+    if stg_expr is not None:
+      return f"(parakeet_sh_{s_idx} + ({stg_expr}) * {dyn_stride})"
+    return f"parakeet_sh_{s_idx}"
+  return f"parakeet_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"parakeet_sh_{s_idx}"
+
+
 def _choose_cuda_simt_tile_config(
   plan: ir.SharedTilePlan,
   profile: TargetProfile | None,
@@ -2750,10 +2894,27 @@ def _choose_cuda_simt_tile_config(
   """Select a shape-adapted CUDA SIMT ``SharedTilePlan`` tile config
   ``(BM, BN, BK, TM, TN)``, upgrading eligible large contractions (FP32 GEMM,
   ``sqdist``, tropical ``min_plus``, custom semirings) to ``8x8`` register
-  micro-tiling (``128x128x16``) when register and 2-stage SMEM budgets fit,
-  and falling back cleanly to smaller tiles on small ``M, N``."""
+  micro-tiling (``128x128x16``) when register and 2-stage SMEM budgets fit
+  (including opt-in dynamic SMEM on GPUs with >48 KiB SMEM), and falling back
+  cleanly to smaller tiles whenever actual aligned/padded stage layouts exceed
+  the target shared-memory limit."""
   if plan.row_fold is not None:
     return plan.row_fold.tile_config
+  eff_prof = _effective_cuda_pipeline_profile(profile, 0)
+  smem_cap = (
+    eff_prof.effective_shared_mem_bytes(optin=True)
+    if eff_prof.effective_shared_mem_bytes(optin=True) > 0
+    else STATIC_CUDA_SHARED_LIMIT
+  )
+  _, eff_barrier = _resolve_async_pipeline_caps(eff_prof)
+
+  def _aligned_stage_fits(bm: int, bn: int, bk: int, *, min_stages: int = 1) -> bool:
+    layouts = _plan_simt_stage_layouts(plan, bm, bn, bk, is_cuda=True, allow_async=True)
+    stage_bytes = _simt_stage_smem_bytes(layouts)
+    has_async = any(lay["cp_mode"] > 0 for lay in layouts)
+    meta_b = 64 if (has_async and eff_barrier == "mbarrier") else 0
+    return meta_b + min_stages * stage_bytes <= smem_cap
+
   n_accs = sum(1 + len(f.carries) for f in plan.mixed_folds)
   can_8x8 = (
     profile is not None
@@ -2787,13 +2948,22 @@ def _choose_cuda_simt_tile_config(
         blocks_128 = batch_prod * ((m_hi + 127) // 128) * ((n_hi + 127) // 128)
         if blocks_128 < 32:
           shape_ok = False
-    if shape_ok:
-      budget = min(profile.shared_budget() if profile is not None else 48 * 1024, 48 * 1024)
-      layouts_8x8 = _plan_simt_stage_layouts(plan, 128, 128, 16, is_cuda=True, allow_async=True)
-      # Require 2-stage double-buffered SMEM to fit inside static SMEM (48 KiB) for high occupancy.
-      if 2 * _simt_stage_smem_bytes(layouts_8x8) <= budget:
-        return (128, 128, 16, 8, 8)
-  return choose_tile_config(plan, profile=profile)
+    if shape_ok and _aligned_stage_fits(128, 128, 16, min_stages=2):
+      return (128, 128, 16, 8, 8)
+
+  candidates: list[tuple[int, int, int, int, int]] = []
+  if n_accs <= 2:
+    if profile is not None and profile.kind == "cuda" and smem_cap >= 32 * 1024:
+      candidates.append((64, 64, 32, 4, 4))
+    candidates.append((64, 64, BK, 4, 4))
+  if n_accs <= 8:
+    candidates.append((32, 32, BK, 2, 2))
+  candidates.append((16, 16, BK, 1, 1))
+
+  for bm, bn, bk, tm, tn in candidates:
+    if _aligned_stage_fits(bm, bn, bk, min_stages=1):
+      return (bm, bn, bk, tm, tn)
+  return None
 
 
 def _emit_cuda_simt_stage_load(
@@ -2819,7 +2989,7 @@ def _emit_cuda_simt_stage_load(
   side = lay["side"]
   ct = em.ctype(st.buf.type.elt)
   zero = _zero_literal(st.buf.type.elt)
-  sh_base = f"parakeet_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"parakeet_sh_{s_idx}"
+  sh_base = _simt_sh_base(lay, stg_expr)
 
   if side == "k":
     bk = lay["fast_dim"]
@@ -3066,21 +3236,46 @@ def _generate_shared_tile_kernel(
   barrier = "__syncthreads();" if is_cuda else "threadgroup_barrier(mem_flags::mem_threadgroup);"
   fail_zero = "0LL" if is_cuda else "0L"
 
-  # Plan SMEM orientation, padding, and multi-stage cp.async pipelining
+  # Plan SMEM orientation, padding, and analytic multi-stage circular-buffer pipelining
   allow_async = is_cuda and row_fold is None
   stage_layouts = _plan_simt_stage_layouts(plan, bm, bn, bk, is_cuda=is_cuda, allow_async=allow_async)
   stage_bytes = _simt_stage_smem_bytes(stage_layouts)
   has_async_stage = any(lay["cp_mode"] > 0 for lay in stage_layouts)
-  static_budget = min(profile.shared_budget() if profile is not None else 48 * 1024, 48 * 1024)
+  score_meta_bytes = bm * bn * row_fold.scores.type.elt.itemsize if row_fold is not None else 0
+  k_const = int(plan.reduce.shape[0].value) if isinstance(plan.reduce.shape[0], ir.Const) else None
+  k_tiles_hint = max(1, (k_const + bk - 1) // bk) if (k_const is not None and k_const > 0) else None
   if allow_async and has_async_stage:
-    if 3 * stage_bytes <= min(36 * 1024, static_budget):
-      n_pipe = 3
-    elif 2 * stage_bytes <= static_budget:
-      n_pipe = 2
-    else:
-      n_pipe = 1
+    eff_prof = _effective_cuda_pipeline_profile(profile, 0)
+    _, eff_barrier = _resolve_async_pipeline_caps(eff_prof)
+    mbar_meta = 64 if eff_barrier == "mbarrier" else 0
+    target_ctas = 2 if (tm * tn >= 64) else 3
+    simt_budget = choose_pipeline_budget(
+      eff_prof,
+      stage_bytes,
+      meta_bytes=mbar_meta,
+      k_tiles_hint=k_tiles_hint,
+      target_ctas_per_sm=target_ctas,
+      allow_dynamic_smem=True,
+    )
   else:
-    n_pipe = 1
+    simt_budget = choose_pipeline_budget(
+      profile,
+      stage_bytes,
+      meta_bytes=score_meta_bytes,
+      max_in_stages=1,
+      allow_dynamic_smem=is_cuda and row_fold is None,
+    )
+  if is_cuda and simt_budget.ctas_per_sm <= 0:
+    return None
+  n_pipe = simt_budget.in_stages
+  barrier_kind = simt_budget.barrier_kind
+  use_dyn_smem = is_cuda and simt_budget.use_dynamic_smem
+  dynamic_smem_bytes = (n_pipe * stage_bytes) if use_dyn_smem else 0
+  if use_dyn_smem:
+    for lay in stage_layouts:
+      nb = (lay["size"] * lay["itemsize"] + 15) & ~15
+      lay["dyn_stride_bytes"] = nb
+      lay["dyn_stride_elts"] = nb // lay["itemsize"]
 
   # Keep uniforms largest-first on Metal (matching MetalPlanner's arg_struct layout)
   if not is_cuda:
@@ -3228,20 +3423,44 @@ def _generate_shared_tile_kernel(
     lines.append("  }")
 
   # Shared / threadgroup memory declarations
-  for lay in stage_layouts:
-    s_idx = lay["s_idx"]
-    ct = em.ctype(plan.stages[s_idx].buf.type.elt)
-    size = lay["size"]
-    if is_cuda:
-      if n_pipe >= 2:
-        lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{n_pipe}][{size}];")
+  if is_cuda and use_dyn_smem:
+    lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
+    lines.append("  unsigned char* parakeet_dyn_bytes = (unsigned char*)parakeet_dyn_smem;")
+    byte_off = 0
+    for lay in stage_layouts:
+      s_idx = lay["s_idx"]
+      ct = em.ctype(plan.stages[s_idx].buf.type.elt)
+      lines.append(f"  {ct}* parakeet_sh_{s_idx} = ({ct}*)(parakeet_dyn_bytes + {byte_off});")
+      byte_off += n_pipe * lay["dyn_stride_bytes"]
+  else:
+    for lay in stage_layouts:
+      s_idx = lay["s_idx"]
+      ct = em.ctype(plan.stages[s_idx].buf.type.elt)
+      size = lay["size"]
+      if is_cuda:
+        if n_pipe >= 2:
+          lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{n_pipe}][{size}];")
+        else:
+          lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{size}];")
       else:
-        lines.append(f"  __align__(16) __shared__ {ct} parakeet_sh_{s_idx}[{size}];")
-    else:
-      lines.append(f"  {sh_qual} {ct} parakeet_sh_{s_idx}[{size}];")
+        lines.append(f"  {sh_qual} {ct} parakeet_sh_{s_idx}[{size}];")
 
   if row_fold is not None:
     lines.append(f"  {sh_qual} {em.ctype(row_fold.scores.type.elt)} {em.data(row_fold.scores)}[{bm * bn}];")
+
+  simt_rb_plan: RingBufferPlan | None = None
+  if is_cuda:
+    simt_rb_plan = RingBufferPlan(
+      in_stages=n_pipe,
+      bk=bk,
+      barrier_kind=barrier_kind,
+      threads=BLOCK_THREADS,
+      k_start_expr="parakeet_k_start" if simt_split_k else "0LL",
+      k_end_expr="parakeet_k_end" if simt_split_k else "parakeet_K",
+      idx_t=idx_t,
+      barrier_stmt=barrier,
+    )
+    emit_ring_buffer_decls(simt_rb_plan, lines, "  ")
 
   # Register accumulators for TM x TN micro-tile across all folds (and any carries)
   for f_idx, f in enumerate(plan.mixed_folds):
@@ -3342,7 +3561,7 @@ def _generate_shared_tile_kernel(
       stride = lay["stride"]
       nat_t = lay.get("natural_transposed", False)
       ct = em.ctype(plan.stages[s_idx].buf.type.elt)
-      sh_base = f"parakeet_sh_{s_idx}[{stg_expr}]" if stg_expr is not None else f"parakeet_sh_{s_idx}"
+      sh_base = _simt_sh_base(lay, stg_expr)
       if side == "row":
         for mi in range(tm):
           if nat_t:
@@ -3375,7 +3594,7 @@ def _generate_shared_tile_kernel(
       _emit_compute_grid(False, pad_tk)
     lines.append(f"{pad_k}}}")
 
-  # Main K-tile loop (3-stage / 2-stage cp.async pipelined on CUDA, or synchronous 1-stage)
+  # Main K-tile loop (analytic multi-stage circular buffer on CUDA, or synchronous 1-stage)
   if simt_split_k:
     lines.append(f"  const {idx_t} parakeet_ktiles = (parakeet_K + {bk - 1}) / {bk};")
     lines.append(f"  const {idx_t} parakeet_kt_per = (parakeet_ktiles + parakeet_split_k - 1) / parakeet_split_k;")
@@ -3386,65 +3605,19 @@ def _generate_shared_tile_kernel(
   else:
     k_start_expr, k_end_expr = "0LL", "parakeet_K"
 
-  if n_pipe == 3:
-    lines.append(f"  if ({k_start_expr} < {k_end_expr}) {{")
-    lines.append("    {")
-    _emit_all_stages("0", k_start_expr, "      ")
-    lines.append("      parakeet_cp_async_commit();")
-    lines.append(f"      const {idx_t} parakeet_k1 = {k_start_expr} + {bk};")
-    lines.append(f"      if (parakeet_k1 < {k_end_expr}) {{")
-    _emit_all_stages("1", "parakeet_k1", "        ")
-    lines.append("      }")
-    lines.append("      parakeet_cp_async_commit();")
-    lines.append("      parakeet_cp_async_wait_1();")
-    lines.append(f"      {barrier}")
-    lines.append("    }")
-    lines.append("    int parakeet_stage = 0;")
-    lines.append(f"    for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
-    lines.append(f"      const {idx_t} parakeet_k_pref = parakeet_k0 + {2 * bk};")
-    lines.append("      const int parakeet_pref_stage = (parakeet_stage == 0) ? 2 : (parakeet_stage - 1);")
-    lines.append(f"      if (parakeet_k_pref < {k_end_expr}) {{")
-    _emit_all_stages("parakeet_pref_stage", "parakeet_k_pref", "        ")
-    lines.append("      }")
-    lines.append("      parakeet_cp_async_commit();")
-    _emit_compute_k_tile("parakeet_stage", "      ")
-    lines.append(f"      if (parakeet_k0 + {bk} < {k_end_expr}) {{")
-    lines.append("        parakeet_cp_async_wait_1();")
-    lines.append(f"        {barrier}")
-    lines.append("      }")
-    lines.append("      parakeet_stage = (parakeet_stage == 2) ? 0 : (parakeet_stage + 1);")
-    lines.append("    }")
-    lines.append("  }")
-  elif n_pipe == 2:
-    lines.append(f"  if ({k_start_expr} < {k_end_expr}) {{")
-    lines.append("    {")
-    _emit_all_stages("0", k_start_expr, "      ")
-    lines.append("      parakeet_cp_async_commit();")
-    lines.append("      parakeet_cp_async_wait();")
-    lines.append(f"      {barrier}")
-    lines.append("    }")
-    lines.append("    int parakeet_stage = 0;")
-    lines.append(f"    for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
-    lines.append(f"      const {idx_t} parakeet_k_next = parakeet_k0 + {bk};")
-    lines.append("      const int parakeet_next = parakeet_stage ^ 1;")
-    lines.append(f"      if (parakeet_k_next < {k_end_expr}) {{")
-    _emit_all_stages("parakeet_next", "parakeet_k_next", "        ")
-    lines.append("        parakeet_cp_async_commit();")
-    lines.append("      }")
-    _emit_compute_k_tile("parakeet_stage", "      ")
-    lines.append(f"      if (parakeet_k_next < {k_end_expr}) {{")
-    lines.append("        parakeet_cp_async_wait();")
-    lines.append(f"        {barrier}")
-    lines.append("      }")
-    lines.append("      parakeet_stage = parakeet_next;")
-    lines.append("    }")
-    lines.append("  }")
+  if is_cuda and simt_rb_plan is not None:
+    emit_ring_buffer_loop(
+      simt_rb_plan,
+      _emit_all_stages,
+      _emit_compute_k_tile,
+      lines,
+      pad="  ",
+      has_async_stage=has_async_stage,
+      single_stage_indexed=False,
+    )
   else:
     lines.append(f"  for ({idx_t} parakeet_k0 = {k_start_expr}; parakeet_k0 < {k_end_expr}; parakeet_k0 += {bk}) {{")
     _emit_all_stages(None, "parakeet_k0", "    ")
-    if is_cuda and has_async_stage:
-      lines.append("    parakeet_cp_async_commit();")
-      lines.append("    parakeet_cp_async_wait();")
     lines.append(f"    {barrier}")
     _emit_compute_k_tile(None, "    ")
     lines.append(f"    {barrier}")
@@ -3526,6 +3699,12 @@ def _generate_shared_tile_kernel(
     "tm": tm,
     "tn": tn,
     "threads": BLOCK_THREADS,
+    "dynamic_smem_bytes": dynamic_smem_bytes,
+    "in_stages": n_pipe,
+    "epi_stages": simt_budget.epi_stages,
+    "acc_stages": simt_budget.acc_stages,
+    "barrier_kind": barrier_kind,
+    "ctas_per_sm": simt_budget.ctas_per_sm,
     "shape": shape_meta,
   }
   if is_cuda and n_pipe >= 2:
@@ -3557,40 +3736,41 @@ def _cuda_wmma_variant_meta(
   *,
   mma_dtype: str,
   max_shared_mem_bytes: int,
-) -> tuple[int, int, int, int, int]:
-  """Compute ``(bm, bn, bk, threads, dynamic_smem_bytes)`` for a CUDA WMMA variant
-  without emitting its full CUDA C++ source string."""
-  is_half_mma = mma_dtype in ("float16", "bfloat16")
-  st_row = plan.stages[row_idx]
-  st_col = plan.stages[col_idx]
-  a_col_major = _stage_prefers_dim0_fast(st_row)
-  b_col_major = not _stage_prefers_dim0_fast(st_col)
-  bm, bn, bk, _wm, _wn, _rm, _rn, threads = vcfg
-  elem_bytes = 2 if is_half_mma else 4
-
-  def _pick_stride(fast_dim: int) -> int:
-    if is_half_mma:
-      if (fast_dim >= 64 and fast_dim % 64 == 0) or fast_dim == 32:
-        return fast_dim
-      return fast_dim + 8
-    if fast_dim >= 32 and fast_dim % 32 == 0:
-      return fast_dim
-    return fast_dim + 4
-
-  a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
-  b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
-  a_size = a_slow * _pick_stride(a_fast)
-  b_size = b_slow * _pick_stride(b_fast)
-  need_3stage = 3 * (a_size + b_size) * elem_bytes
-  need_2stage = 2 * (a_size + b_size) * elem_bytes
-  if need_3stage <= max_shared_mem_bytes:
-    dynamic_smem_bytes = need_3stage if (not is_half_mma or need_3stage > 48 * 1024) else 0
-  elif need_2stage <= max_shared_mem_bytes:
-    dynamic_smem_bytes = need_2stage if need_2stage > 48 * 1024 else 0
-  else:
-    bk = 32 if is_half_mma else 16
-    dynamic_smem_bytes = 0
-  return bm, bn, bk, threads, dynamic_smem_bytes
+  profile: TargetProfile | None = None,
+) -> tuple[int, int, int, int, int, PipelineBudget]:
+  """Compute ``(bm, bn, bk, threads, dynamic_smem_bytes, budget)`` for a CUDA
+  WMMA variant without emitting its full CUDA C++ source string."""
+  (
+    bm,
+    bn,
+    bk,
+    _wm,
+    _wn,
+    _rm,
+    _rn,
+    threads,
+    _acm,
+    _bcm,
+    _as,
+    _af,
+    _bs,
+    _bf,
+    _asw,
+    _ast,
+    _bsw,
+    _bst,
+    budget,
+    dynamic_smem_bytes,
+  ) = _plan_cuda_wmma_pipeline(
+    plan,
+    row_idx,
+    col_idx,
+    vcfg,
+    mma_dtype=mma_dtype,
+    max_shared_mem_bytes=max_shared_mem_bytes,
+    profile=profile,
+  )
+  return bm, bn, bk, threads, dynamic_smem_bytes, budget
 
 
 def _can_defer_cuda_wmma_source(plan: ir.SharedTilePlan, row_idx: int, col_idx: int) -> bool:
@@ -3643,8 +3823,14 @@ def _build_lazy_cuda_wmma_plan(
   for v in free:
     em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
 
-  bm, bn, bk, threads, dynamic_smem_bytes = _cuda_wmma_variant_meta(
-    plan, row_idx, col_idx, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_shared_mem_bytes
+  bm, bn, bk, threads, dynamic_smem_bytes, pipeline_budget = _cuda_wmma_variant_meta(
+    plan,
+    row_idx,
+    col_idx,
+    primary_cfg,
+    mma_dtype=mma_dtype,
+    max_shared_mem_bytes=max_shared_mem_bytes,
+    profile=profile,
   )
   st_row = plan.stages[row_idx]
   st_col = plan.stages[col_idx]
@@ -3684,10 +3870,17 @@ def _build_lazy_cuda_wmma_plan(
     "tn": 4,
     "threads": threads,
     "dynamic_smem_bytes": dynamic_smem_bytes,
+    "in_stages": pipeline_budget.in_stages,
+    "epi_stages": pipeline_budget.epi_stages,
+    "acc_stages": pipeline_budget.acc_stages,
+    "barrier_kind": pipeline_budget.barrier_kind,
+    "ctas_per_sm": pipeline_budget.ctas_per_sm,
     "matrix_unit": "wmma",
     "mma_dtype": mma_dtype,
     "shape": shape_meta,
   }
+  if pipeline_budget.in_stages >= 2:
+    tiled_info["cp_async_stages"] = pipeline_budget.in_stages
   if split_k_enabled:
     kd = plan.reduce.shape[0]
     sk_dict: dict = {
@@ -3828,9 +4021,8 @@ def generate_tiled_gpu_kernel(
         mma_dtype = match_matrix_unit_precision(plan, row_idx, col_idx)
         use_cuda_mu = (mma_dtype in ("float16", "bfloat16")) or bool(profile.tensor_cores)
         if use_cuda_mu:
-          max_smem = (
-            int(profile.shared_mem_bytes) if profile is not None and profile.shared_mem_bytes > 0 else 48 * 1024
-          )
+          eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
+          max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
           primary_cfg = _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
           if _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
             kp = _build_lazy_cuda_wmma_plan(
@@ -3856,6 +4048,7 @@ def generate_tiled_gpu_kernel(
               "bk": int(kp.extra["tiled"]["bk"]),
               "threads": int(kp.extra["tiled"]["threads"]),
               "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+              "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
               "source": None,
               "source_fn": kp._source_fn,
               "compiled": None,
@@ -3885,6 +4078,7 @@ def generate_tiled_gpu_kernel(
               "bk": int(kp.extra["tiled"]["bk"]),
               "threads": int(kp.extra["tiled"]["threads"]),
               "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+              "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
               "source": kp.source,
               "compiled": None,
             }
@@ -3892,8 +4086,8 @@ def generate_tiled_gpu_kernel(
           for vcfg in _select_cuda_wmma_variants(plan, primary_cfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem)[
             1:
           ]:
-            vbm, vbn, vbk, vthr, vsmem = _cuda_wmma_variant_meta(
-              plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem
+            vbm, vbn, vbk, vthr, vsmem, vbudget = _cuda_wmma_variant_meta(
+              plan, row_idx, col_idx, vcfg, mma_dtype=mma_dtype, max_shared_mem_bytes=max_smem, profile=profile
             )
 
             def _make_variant_source(_vcfg=vcfg):
@@ -3914,6 +4108,7 @@ def generate_tiled_gpu_kernel(
                 max_shared_mem_bytes=max_smem,
                 mma_dtype=mma_dtype,
                 allow_blas=allow_blas,
+                profile=profile,
               )
               return v_kp.source
 
@@ -3924,6 +4119,7 @@ def generate_tiled_gpu_kernel(
                 "bk": int(vbk),
                 "threads": int(vthr),
                 "dynamic_smem_bytes": int(vsmem),
+                "in_stages": int(vbudget.in_stages),
                 "source": None,
                 "source_fn": _make_variant_source,
                 "compiled": None,

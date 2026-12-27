@@ -553,6 +553,270 @@ def query_cpu_profile(tile_bytes: int = 256 * 1024) -> TargetProfile:
 
 BK = 16
 DEFAULT_SHARED_BUDGET = 24 * 1024
+STATIC_CUDA_SHARED_LIMIT = 48 * 1024
+
+
+@dataclass(frozen=True)
+class PipelineBudget:
+  """Analytic per-CTA SRAM and circular-buffer pipeline stage budget."""
+
+  in_stages: int  # input circular-buffer stages S_in >= 1
+  epi_stages: int  # epilogue staging buffers S_epi in {0, 1, 2}
+  acc_stages: int  # accumulator pipeline stages S_acc (>= 2 when TMEM fits multiple slots)
+  smem_bytes: int  # total per-CTA SMEM footprint (meta + S_in * in_stage + S_epi * epi_stage)
+  use_dynamic_smem: bool  # True when smem_bytes > 48 KiB
+  ctas_per_sm: int  # SMEM-feasible CTAs per SM
+  barrier_kind: str  # "bar_sync" | "cp_async_group" | "mbarrier"
+
+
+@dataclass(frozen=True)
+class TmemTileChoice:
+  """Evaluated tile candidate from :func:`choose_tmem_tile_tradeoff`."""
+
+  bm: int
+  bn: int
+  bk: int
+  acc_cols: int
+  acc_stages: int
+  pipeline: PipelineBudget
+  score: float
+
+
+def _resolve_async_pipeline_caps(profile: TargetProfile | None) -> tuple[str, str]:
+  """Return ``(async_copy_kind, barrier_kind)`` for ``profile``, inferring SM80+
+  defaults for hand-constructed CUDA profiles that omit explicit v2 fields."""
+  if profile is None:
+    return "sync", "bar_sync"
+  async_kind = profile.async_copy_kind
+  barrier_kind = profile.barrier_kind
+  if (
+    profile.kind == "cuda"
+    and async_kind == "sync"
+    and barrier_kind == "bar_sync"
+    and not profile.ptx_target
+    and profile.compute_capability >= (8, 0)
+  ):
+    caps = cuda_arch_capabilities(profile.compute_capability)
+    async_kind = str(caps["async_copy_kind"])
+    barrier_kind = str(caps["barrier_kind"])
+  return async_kind, barrier_kind
+
+
+def choose_pipeline_budget(
+  profile: TargetProfile | None,
+  in_stage_bytes: int,
+  *,
+  epi_stage_bytes: int = 0,
+  meta_bytes: int = 0,
+  acc_cols: int = 0,
+  k_tiles_hint: int | None = None,
+  epi_subtiles_hint: int = 0,
+  target_ctas_per_sm: int = 1,
+  max_in_stages: int | None = None,
+  allow_dynamic_smem: bool = True,
+) -> PipelineBudget:
+  """Analytically size input, epilogue, and TMEM accumulator pipeline stages.
+
+  Divides ``profile.effective_shared_mem_bytes(optin=allow_dynamic_smem)`` by
+  ``target_ctas_per_sm`` (stepping down to 1 CTA/SM if needed to fit minimum
+  2-stage pipelining), allocates ``S_epi`` asymmetrically from epilogue staging
+  needs and load-vs-store trip ratio, allocates remaining SMEM to ``S_in`` up
+  to the architecture stage cap (clamped by ``k_tiles_hint`` when tiny), and
+  computes ``S_acc`` from ``profile.tmem_columns`` on Blackwell SM100+ targets.
+  """
+  async_kind, barrier_kind = _resolve_async_pipeline_caps(profile)
+  if profile is None:
+    total_smem = STATIC_CUDA_SHARED_LIMIT
+  else:
+    total_smem = int(profile.effective_shared_mem_bytes(optin=allow_dynamic_smem))
+    if total_smem <= 0:
+      total_smem = STATIC_CUDA_SHARED_LIMIT if profile.kind == "cuda" else DEFAULT_SHARED_BUDGET
+
+  if async_kind == "sync" or barrier_kind == "bar_sync":
+    arch_s_cap = 1
+  elif async_kind == "tma" or barrier_kind == "mbarrier":
+    arch_s_cap = 8
+  elif async_kind == "cp_async" or barrier_kind == "cp_async_group":
+    arch_s_cap = 4
+  else:
+    arch_s_cap = 1
+
+  s_cap = arch_s_cap
+  if max_in_stages is not None:
+    s_cap = max(1, min(s_cap, int(max_in_stages)))
+  if s_cap >= 2 and k_tiles_hint is not None and k_tiles_hint > 0:
+    s_cap = min(s_cap, max(2, int(k_tiles_hint)))
+
+  in_b = max(0, int(in_stage_bytes))
+  epi_b = max(0, int(epi_stage_bytes))
+  meta_b = max(0, int(meta_bytes))
+
+  # Compute TMEM accumulator stages (1 on register-file GPUs; >=2 on SM100 TMEM when multiple slots fit)
+  if profile is not None and profile.tmem_columns > 0 and acc_cols > 0:
+    min_alloc = max(1, int(profile.tmem_min_alloc_cols))
+    alloc_cols = ((int(acc_cols) + min_alloc - 1) // min_alloc) * min_alloc
+    acc_stages = max(1, int(profile.tmem_columns) // alloc_cols)
+  else:
+    acc_stages = 1
+
+  ctas = max(1, int(target_ctas_per_sm))
+  min_in_req = 2 if (s_cap >= 2 and in_b > 0) else (1 if in_b > 0 else 0)
+  min_epi_req = 1 if epi_b > 0 else 0
+  min_needed = meta_b + min_in_req * in_b + min_epi_req * epi_b
+  while ctas > 1 and min_needed > (total_smem // ctas):
+    ctas -= 1
+  smem_per_cta = total_smem // ctas
+
+  avail = max(0, smem_per_cta - meta_b)
+
+  # Asymmetric epilogue stage allocation S_epi in {0, 1, 2}
+  if epi_b <= 0:
+    epi_stages = 0
+  else:
+    if avail < in_b + epi_b:
+      epi_stages = 0
+    elif s_cap == 1 or epi_subtiles_hint == 1:
+      epi_stages = 1
+    else:
+      # Evaluate S_epi=2 vs S_epi=1: prefer S_epi=2 when active and budget keeps mainloop well-fed
+      s_in_with_2 = (
+        ((avail - 2 * epi_b) // in_b) if (in_b > 0 and avail >= 2 * epi_b) else (s_cap if avail >= 2 * epi_b else 0)
+      )
+      s_in_with_1 = ((avail - epi_b) // in_b) if (in_b > 0 and avail >= epi_b) else s_cap
+      eff_in_2 = min(s_cap, s_in_with_2)
+      eff_in_1 = min(s_cap, s_in_with_1)
+      k_heavily_dominated = (
+        k_tiles_hint is not None
+        and k_tiles_hint > 0
+        and epi_subtiles_hint > 0
+        and int(k_tiles_hint) >= 4 * int(epi_subtiles_hint)
+      )
+      if eff_in_2 >= 2 and not (k_heavily_dominated and eff_in_2 < min(s_cap, 3) and eff_in_1 > eff_in_2):
+        epi_stages = 2
+      else:
+        epi_stages = 1
+
+  rem_for_in = max(0, avail - epi_stages * epi_b)
+  if in_b > 0:
+    in_stages = max(1, min(s_cap, rem_for_in // in_b))
+  else:
+    in_stages = 1
+
+  eff_barrier = barrier_kind if in_stages >= 2 else "bar_sync"
+  smem_bytes = meta_b + in_stages * in_b + epi_stages * epi_b
+  use_dynamic_smem = bool(allow_dynamic_smem and smem_bytes > STATIC_CUDA_SHARED_LIMIT)
+  feasible_ctas = min(32, total_smem // smem_bytes) if smem_bytes > 0 else ctas
+
+  return PipelineBudget(
+    in_stages=in_stages,
+    epi_stages=epi_stages,
+    acc_stages=acc_stages,
+    smem_bytes=smem_bytes,
+    use_dynamic_smem=use_dynamic_smem,
+    ctas_per_sm=feasible_ctas,
+    barrier_kind=eff_barrier,
+  )
+
+
+def choose_tmem_tile_tradeoff(
+  profile: TargetProfile | None,
+  candidates: list | tuple,
+  *,
+  elem_bytes: int = 2,
+  acc_elem_bytes: int = 4,
+  k_tiles_hint: int | None = None,
+  epi_stage_bytes: int = 0,
+  meta_bytes: int = 0,
+) -> TmemTileChoice | None:
+  """Evaluate ``(large BN, S_acc=1)`` vs ``(medium BN, S_acc>=2)`` tile tradeoffs on TMEM targets.
+
+  Each element of ``candidates`` may be a ``(bm, bn, bk)`` or ``(bm, bn, bk, acc_cols)``
+  tuple, a dict with keys ``bm``, ``bn`` (and optional ``bk``, ``acc_cols``,
+  ``in_stage_bytes``, ``epi_stage_bytes``), or an object with matching attributes.
+  Returns the highest-scoring feasible :class:`TmemTileChoice`, or ``None`` if
+  no candidate fits hardware TMEM/SMEM constraints.
+  """
+  tmem_cols = profile.tmem_columns if profile is not None else 0
+  tmem_min = max(1, profile.tmem_min_alloc_cols) if (profile is not None and profile.tmem_min_alloc_cols > 0) else 32
+  total_smem = (
+    profile.effective_shared_mem_bytes(optin=True)
+    if profile is not None and profile.effective_shared_mem_bytes(optin=True) > 0
+    else STATIC_CUDA_SHARED_LIMIT
+  )
+  k_eff = float(k_tiles_hint) if (k_tiles_hint is not None and k_tiles_hint > 0) else 16.0
+  col_mult = max(1, (int(acc_elem_bytes) + 3) // 4)
+
+  best: TmemTileChoice | None = None
+  for cand in candidates:
+    if isinstance(cand, dict):
+      bm = int(cand["bm"])
+      bn = int(cand["bn"])
+      bk = int(cand.get("bk", 64))
+      acc_cols = int(cand.get("acc_cols", bn * col_mult))
+      in_b = int(cand.get("in_stage_bytes", (bm * bk + bn * bk) * elem_bytes))
+      epi_b = int(cand.get("epi_stage_bytes", epi_stage_bytes))
+    elif isinstance(cand, (tuple, list)):
+      if len(cand) < 2:
+        continue
+      bm = int(cand[0])
+      bn = int(cand[1])
+      bk = int(cand[2]) if len(cand) >= 3 else 64
+      acc_cols = int(cand[3]) if len(cand) >= 4 else bn * col_mult
+      in_b = (bm * bk + bn * bk) * elem_bytes
+      epi_b = epi_stage_bytes
+    else:
+      bm = int(cand.bm)
+      bn = int(cand.bn)
+      bk = int(getattr(cand, "bk", 64))
+      acc_cols = int(getattr(cand, "acc_cols", bn * col_mult))
+      in_b = int(getattr(cand, "in_stage_bytes", (bm * bk + bn * bk) * elem_bytes))
+      epi_b = int(getattr(cand, "epi_stage_bytes", epi_stage_bytes))
+
+    if bm <= 0 or bn <= 0 or bk <= 0:
+      continue
+    if tmem_cols > 0:
+      alloc_cols = ((acc_cols + tmem_min - 1) // tmem_min) * tmem_min
+      if alloc_cols > tmem_cols:
+        continue
+    if meta_bytes + in_b + epi_b > total_smem:
+      continue
+
+    budget = choose_pipeline_budget(
+      profile,
+      in_b,
+      epi_stage_bytes=epi_b,
+      meta_bytes=meta_bytes,
+      acc_cols=acc_cols,
+      k_tiles_hint=k_tiles_hint,
+      epi_subtiles_hint=2 if epi_b > 0 else 0,
+      target_ctas_per_sm=1,
+      allow_dynamic_smem=True,
+    )
+    # Arithmetic intensity / data reuse of the output tile
+    reuse = (bm * bn) / float(bm + bn)
+    # Mainloop latency hiding from multi-stage input circular buffer
+    in_overlap = 1.0 - 0.35 / float(max(1, budget.in_stages))
+    # Accumulator epilogue overlap on TMEM targets: S_acc >= 2 hides epilogue drain
+    if tmem_cols > 0:
+      if budget.acc_stages >= 2:
+        acc_overlap = 1.0 + (0.02 if budget.acc_stages >= 3 else 0.0)
+      else:
+        acc_overlap = k_eff / (k_eff + 3.0)
+    else:
+      acc_overlap = 1.0
+    score = reuse * in_overlap * acc_overlap
+    choice = TmemTileChoice(
+      bm=bm,
+      bn=bn,
+      bk=bk,
+      acc_cols=acc_cols,
+      acc_stages=budget.acc_stages,
+      pipeline=budget,
+      score=score,
+    )
+    if best is None or choice.score > best.score:
+      best = choice
+  return best
 
 
 def choose_tile_config(
@@ -598,8 +862,13 @@ __all__ = [
   "BK",
   "DEFAULT_SHARED_BUDGET",
   "MatrixUnit",
+  "PipelineBudget",
+  "STATIC_CUDA_SHARED_LIMIT",
   "TargetProfile",
+  "TmemTileChoice",
+  "choose_pipeline_budget",
   "choose_tile_config",
+  "choose_tmem_tile_tradeoff",
   "cuda_arch_capabilities",
   "query_cpu_profile",
 ]

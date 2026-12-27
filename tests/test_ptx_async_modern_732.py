@@ -76,7 +76,10 @@ def _run_ptx_shared_tile(fn, args, *, monkeypatch, arch: str = "sm_80", tiled_ov
       _assert_ptx_param_abi(ptx, p2)
       tm = p2.extra["tiled"]
       thr = int(block_threads if block_threads is not None else tm["threads"])
-      dyn_smem = int(shared_mem if shared_mem > 0 else tm.get("dynamic_smem_bytes", 0))
+      if tiled_override and "dynamic_smem_bytes" in tiled_override:
+        dyn_smem = int(tm.get("dynamic_smem_bytes", 0))
+      else:
+        dyn_smem = int(shared_mem if shared_mem > 0 else tm.get("dynamic_smem_bytes", 0))
       bm, bn = int(tm["bm"]), int(tm["bn"])
       # Recompute grid when tiled_override changes bm/bn
       if tiled_override and ("bm" in tiled_override or "bn" in tiled_override):
@@ -1047,23 +1050,37 @@ def test_cuda_driver_sets_max_dynamic_smem_for_direct_ptx():
 
   drv._load_binary_module = _fake_load
 
-  # 1. compile() compiles via direct PTX and sets attribute 8 to dyn_bytes
+  # 1. compile() compiles via direct PTX and sets attribute 8 to the PTX kernel's exact dynamic SMEM
   fn = drv.compile(plan)
   assert fn is fake_fn
   assert plan.extra.get("compiled_by_ptx") is True
   assert loaded_ptx and ".extern .shared .align 16 .b8 parakeet_dyn_smem[];" in loaded_ptx[0]
-  assert (0xCAFEBABE, 8, dyn_bytes) in attr_calls
+  expected_ptx_smem = int(plan.extra["tiled"]["ptx_dynamic_smem_bytes"])
+  assert 0 < expected_ptx_smem <= dyn_bytes
+  assert (0xCAFEBABE, 8, expected_ptx_smem) in attr_calls
 
-  # 2. launch() passes shared_mem=dyn_bytes
+  # 2. launch() passes shared_mem=expected_ptx_smem (and cache hits preserve ptx_dynamic_smem_bytes)
   drv.launch(fn, plan, 4, [])
-  assert launch_calls == [((4,), (256,), dyn_bytes)]
+  assert launch_calls == [((4,), (256,), expected_ptx_smem)]
+  plan_hit = replace(
+    plan,
+    compiled=None,
+    extra={"tiled": {k: v for k, v in plan.extra["tiled"].items() if k != "ptx_dynamic_smem_bytes"}},
+  )
+  fn_hit = drv.compile(plan_hit)
+  assert fn_hit is fake_fn
+  assert plan_hit.extra["tiled"]["ptx_dynamic_smem_bytes"] == expected_ptx_smem
 
   # 3. compile_module() also sets attribute 8 for freshly loaded batched direct-PTX entries
   attr_calls.clear()
   drv._compiled_cache.clear()
   drv._smem_configured.clear()
-  plan2 = replace(plan, compiled=None, extra={"tiled": dict(plan.extra["tiled"])})
+  plan2 = replace(
+    plan,
+    compiled=None,
+    extra={"tiled": {k: v for k, v in plan.extra["tiled"].items() if k != "ptx_dynamic_smem_bytes"}},
+  )
   drv.compile_module([plan2])
   assert plan2.compiled is fake_fn
   assert plan2.extra.get("compiled_by_ptx") is True
-  assert (0xCAFEBABE, 8, dyn_bytes) in attr_calls
+  assert (0xCAFEBABE, 8, expected_ptx_smem) in attr_calls
