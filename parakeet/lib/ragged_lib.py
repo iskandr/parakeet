@@ -8,7 +8,7 @@ import numpy as np
 
 from .. import prims
 from ..errors import StaticValueError, TypeInferenceError
-from ..ndtypes import Float32, Float64, Int64
+from ..ndtypes import Float32, Float64, Int64, join
 from ..ragged import RaggedArray
 from ..syntax import ops
 from ..syntax.ir import Assign, Const, Expr, ForRange, If, Load, Store, Var
@@ -182,6 +182,50 @@ def _add_grouped_bias(values, offsets, bias):
   return imap(element, (from_rows, width))
 
 
+def _fill_grouped_cpu(out, values, offsets, weights):
+  n_groups = offsets.shape[0] - 1
+  for g in range(n_groups):
+    lo = offsets[g]
+    hi = offsets[g + 1]
+    if hi > lo:
+      out[lo:hi] = values[lo:hi] @ weights[g]
+  return out
+
+
+def _fill_grouped_cpu_bias1d(out, values, offsets, weights, bias):
+  n_groups = offsets.shape[0] - 1
+  for g in range(n_groups):
+    lo = offsets[g]
+    hi = offsets[g + 1]
+    if hi > lo:
+      out[lo:hi] = values[lo:hi] @ weights[g] + bias
+  return out
+
+
+def _fill_grouped_cpu_bias2d(out, values, offsets, weights, bias):
+  n_groups = offsets.shape[0] - 1
+  for g in range(n_groups):
+    lo = offsets[g]
+    hi = offsets[g + 1]
+    if hi > lo:
+      out[lo:hi] = values[lo:hi] @ weights[g] + bias[g]
+  return out
+
+
+def _grouped_rows_cpu_gemm(
+  el, values: ArrayVal, offsets: ArrayVal, weights: ArrayVal, bias: ArrayVal | None
+) -> ArrayVal:
+  """Per-group tiled/BLAS GEMM lowering for 3D ``grouped_matmul`` / ``ragged_matmul`` on CPU."""
+  mm_elt = join(values.elt, weights.elt).strong
+  out_elt = mm_elt if bias is None else join(mm_elt, bias.elt).strong
+  out = el.alloc_array(out_elt, (values.shape[0], weights.shape[2]), zero=False, label="gmm")
+  if bias is None:
+    return el.call(_fill_grouped_cpu, [out, values, offsets, weights])
+  if bias.rank == 1:
+    return el.call(_fill_grouped_cpu_bias1d, [out, values, offsets, weights, bias])
+  return el.call(_fill_grouped_cpu_bias2d, [out, values, offsets, weights, bias])
+
+
 def _grouped_matmul_impl(el, batch, weights, bias, name: str):
   from .numpy_lib import matmul
 
@@ -213,7 +257,12 @@ def _grouped_matmul_impl(el, batch, weights, bias, name: str):
   else:
     el.check(cmp("eq", weights.shape[0], n_groups), "ValueError", f"{name} group counts differ")
     el.check(cmp("eq", weights.shape[1], values.shape[1]), "ValueError", f"{name} inner dimensions differ")
-    if bias is None:
+    target = getattr(el.options, "target", None)
+    is_gpu = target is not None and target.is_gpu
+    in_ad = getattr(el, "_ssa_ad_ctx", None) is not None
+    if not is_gpu and not in_ad and el.par_depth == 0:
+      result = _grouped_rows_cpu_gemm(el, values, offsets, weights, bias)
+    elif bias is None:
       result = el.call(_grouped_rows, [values, offsets, weights])
     elif bias.rank == 1:
       result = el.call(_grouped_rows_bias1d, [values, offsets, weights, bias])
@@ -561,36 +610,41 @@ def _normalize_segments(el, vals, offsets, mode, *, with_weights=False, inner=No
       b_vals, b_off = b_inps[0], b_inps[1]
       b_inn = b_inps[2] if len(b_inps) > 2 else None
       d_o, w_o, lp_o = _normalize_segments(el, b_vals, b_off, mode, with_weights=True, inner=b_inn)
-      if mode == "lse" and with_weights:
-        return (d_o, w_o), (b_vals, b_off, b_inn, w_o)
       if mode == "lse":
-        return d_o, (b_vals, b_off, b_inn, w_o)
+        return (d_o, w_o), (b_vals, b_off, b_inn, w_o)
       if mode == "log_softmax":
-        return lp_o, (b_vals, b_off, b_inn, w_o)
+        return (lp_o, w_o), (b_vals, b_off, b_inn, w_o)
       return w_o, (b_vals, b_off, b_inn, w_o)
+
+    def _is_zero_ct(g_arr) -> bool:
+      if g_arr is None:
+        return True
+      unif = getattr(g_arr.fn, "_uniform_scalar", None) if g_arr.buf is None and g_arr.fn is not None else None
+      return isinstance(unif, Const) and float(unif.value) == 0.0
 
     def _ns_vjp(el_, res, g):
       r_vals, r_off, r_inn, r_w = res
-      if mode == "lse" and with_weights:
-        g_d, g_w = g
-        dx1 = _segmented_log_bwd(el_, r_vals, r_off, r_inn, r_w, "lse", g_d)
-        dx2 = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g_w)
-        from .numpy_lib import UF
+      if mode in ("lse", "log_softmax"):
+        g_main, g_w = g
+        dx1 = _segmented_log_bwd(el_, r_vals, r_off, r_inn, r_w, mode, g_main) if not _is_zero_ct(g_main) else None
+        dx2 = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g_w, inner=r_inn) if not _is_zero_ct(g_w) else None
+        if dx1 is not None and dx2 is not None:
+          from .numpy_lib import UF
 
-        dx = el_.as_concrete(el_.apply_ufunc(UF["add"], [dx1, dx2]))
-      elif mode in ("lse", "log_softmax"):
-        dx = _segmented_log_bwd(el_, r_vals, r_off, r_inn, r_w, mode, g)
+          dx = el_.as_concrete(el_.apply_ufunc(UF["add"], [dx1, dx2]))
+        elif dx1 is not None or dx2 is not None:
+          dx = dx1 if dx1 is not None else dx2
+        else:
+          dx = el_.alloc_array(r_vals.elt, r_vals.shape, zero=True, label="d_seg_zero")
       else:
-        dx = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g)
+        dx = _segmented_softmax_bwd(el_, r_vals, r_off, r_w, g, inner=r_inn)
       return (dx, None) if inner is None else (dx, None, None)
 
     out_val = _fad.trace_builtin_custom_ad(el, f"segmented_{mode}", inps, _ns_primal, vjp_fn=_ns_vjp)
-    if mode == "lse" and with_weights:
-      return out_val[0], out_val[1], None
     if mode == "lse":
-      return out_val, None, None
+      return (out_val[0], out_val[1], None) if with_weights else (out_val[0], None, None)
     if mode == "log_softmax":
-      return None, None, out_val
+      return None, None, out_val[0]
     return None, out_val, None
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt
@@ -790,7 +844,9 @@ def _segmented_log_bwd(el, vals: ArrayVal, offsets: ArrayVal, inner, p: ArrayVal
   return out
 
 
-def _segmented_softmax_bwd(el, vals: ArrayVal, offsets: ArrayVal, p_arr: ArrayVal, g: ArrayVal) -> ArrayVal:
+def _segmented_softmax_bwd(
+  el, vals: ArrayVal, offsets: ArrayVal, p_arr: ArrayVal, g: ArrayVal, *, inner=None
+) -> ArrayVal:
   g = el.as_concrete(g)
   n_seg = el.tmp(isub(offsets.shape[0], ONE), "nseg")
   elt = vals.elt
@@ -800,8 +856,7 @@ def _segmented_softmax_bwd(el, vals: ArrayVal, offsets: ArrayVal, p_arr: ArrayVa
   def bwd_seg(idx):
     b = idx[0]
     t_idx = idx[1:]
-    s = el.tmp(cast(el.elem(offsets, (b,)), I), "s")
-    e = el.tmp(cast(el.elem(offsets, (iadd(b, ONE),)), I), "e")
+    s, e = _segment_bounds(el, offsets, b, inner)
     dot = Var("dot", elt)
     el.mutables.add(dot.uid)
     el.emit(Assign(dot, Const(0.0, elt)))

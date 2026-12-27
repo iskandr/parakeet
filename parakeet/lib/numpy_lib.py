@@ -2233,7 +2233,20 @@ def matmul(el, a, b, what: str = "matmul"):
   if a.elt.low_precision or b.elt.low_precision:
     result_type = join(a.elt, b.elt)
     acc_type = Float32 if result_type.low_precision else result_type
-    result = matmul(el, el.cast_array(a, acc_type), el.cast_array(b, acc_type), what)
+    a_w = el.cast_array(a, acc_type)
+    b_w = el.cast_array(b, acc_type)
+    # On pure-compiled CPU (blas=False), widen 2D+ low-precision operands once (O(MK + KN))
+    # instead of unpacking float16/bfloat16 O(MNK) times inside the inner contraction loop.
+    # GPU keeps delayed Cast(Load(f16/bf16), Float32) for Tensor Cores, and CPU blas=True
+    # widens inside _emit_cpu_blas_gemm.
+    target = getattr(el.options, "target", None)
+    is_gpu = target is not None and target.is_gpu
+    if not is_gpu and not el.options.blas and a.rank >= 2 and b.rank >= 2:
+      if a.elt.low_precision:
+        a_w = el.as_concrete(a_w)
+      if b.elt.low_precision:
+        b_w = el.as_concrete(b_w)
+    result = matmul(el, a_w, b_w, what)
     if isinstance(result, ArrayVal):
       return el.cast_array(result, result_type)
     return cast(result, result_type)
