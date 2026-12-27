@@ -103,7 +103,9 @@ def test_grouped_matmul_cpu_per_group_gemm(blas_flag: bool, bias_mode: str):
   np.testing.assert_allclose(np.asarray(res.values), expected, rtol=2e-5, atol=3e-5)
   # Per-group GEMM emits no binary search (mid = lo + ((hi - lo) >> 1))
   assert ">> 1" not in ir_txt
-  if blas_flag:
+  from parakeet.backends import blas as cpu_blas
+
+  if blas_flag and cpu_blas.available():
     assert "@gemm(" in ir_txt
 
 
