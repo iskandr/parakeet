@@ -212,6 +212,107 @@ def _collect_sample_kernels(
               vsrc = cuda_mod._materialize_variant_source(v)
               if vsrc and vsrc != plan.source:
                 cuda_sources.append((f"{label}_k{idx}_v{vi}", vsrc))
+
+      # Also exercise opt-in SM90a wgmma and SM100a tcgen05 + TMEM kernels (uniform, WS TMA,
+      # 2-SM cta_group::2, and non_cluster_fallback) under real NVRTC + ptxas.
+      if cc >= (9, 0):
+        prev_mm = os.environ.get("PARAKEET_CUDA_MODERN_MMA")
+        os.environ["PARAKEET_CUDA_MODERN_MMA"] = "1"
+        try:
+
+          @par.jit(backend="cuda")
+          def _gemm_modern_f16(ma, mb):
+            return ma @ mb
+
+          @par.jit(backend="cuda")
+          def _gemm_modern_nt_f16(ma, mb):
+            return ma @ mb.T
+
+          @par.jit(backend="cuda")
+          def _flash_modern(q, k, v):
+            s = q @ k.T
+            m = np.max(s, axis=1, keepdims=True)
+            e = np.exp(s - m)
+            return (e / np.sum(e, axis=1, keepdims=True)) @ v
+
+          a16 = a.astype(np.float16)
+          b16 = b.astype(np.float16)
+          for label, fn, args in (
+            ("modern_gemm_f16", _gemm_modern_f16, (a16, b16)),
+            ("modern_flash_f32", _flash_modern, (a, b, a)),
+          ):
+            spec = fn.specialize(*args)
+            for idx, k in enumerate(spec.module.kernels):
+              plan = k.device
+              if plan is not None:
+                cuda_sources.append((f"{label}_k{idx}", plan.source))
+                tm = plan.extra.get("tiled")
+                if isinstance(tm, dict):
+                  fb = tm.get("non_cluster_fallback")
+                  if isinstance(fb, dict) and fb.get("source"):
+                    cuda_sources.append((f"{label}_k{idx}_fallback", fb["source"]))
+
+          # Exercise warp-specialized TMA + clustered modern MMA paths (wgmma on sm_90a, tcgen05 on sm_100a)
+          # and Blackwell 2-SM cta_group::2 (uniform + WS TMA + fallback) under real NVRTC + ptxas.
+          from parakeet.backends.gpu_modern_mma import choose_tcgen05_config, emit_tcgen05_cuda_kernel
+          from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+          from parakeet.transforms.contraction_layout import match_matrix_unit_plan
+
+          spec_ws = _gemm_modern_nt_f16.specialize(
+            np.zeros((256, 128), dtype=np.float16), np.zeros((128, 128), dtype=np.float16)
+          )
+          for idx, k in enumerate(spec_ws.module.kernels):
+            plan = k.device
+            if plan is None or plan.loop.shared_tile is None:
+              continue
+            free_vars = list(plan.scalars) + list(plan.bufs)
+            kp_ws = generate_tiled_gpu_kernel(
+              plan.loop,
+              free_vars,
+              "cuda",
+              cuda_mod.CudaEmitter(),
+              cuda_mod.PRELUDE,
+              profile=dev.profile,
+              allow_blas=False,
+              warp_specialized=True,
+              allow_modern_mma=True,
+            )
+            if kp_ws is not None:
+              cuda_sources.append((f"modern_ws_tma_f16_k{idx}", kp_ws.source))
+              fb_ws = (kp_ws.extra.get("tiled") or {}).get("non_cluster_fallback")
+              if isinstance(fb_ws, dict) and fb_ws.get("source"):
+                cuda_sources.append((f"modern_ws_tma_f16_k{idx}_fallback", fb_ws["source"]))
+
+            if cc == (10, 0):
+              mm_2sm = match_matrix_unit_plan(plan.loop.shared_tile)
+              if mm_2sm is None:
+                continue
+              cfg_2sm = choose_tcgen05_config(dev.profile, "float16", m_hi=256, n_hi=128, k_hi=128, force_cta_group=2)
+              if cfg_2sm is None:
+                continue
+              for ws_flag, tag in ((False, "uniform"), (True, "ws_tma")):
+                kp_2sm = emit_tcgen05_cuda_kernel(
+                  plan.loop,
+                  plan.loop.shared_tile,
+                  free_vars,
+                  cuda_mod.CudaEmitter(),
+                  cuda_mod.PRELUDE,
+                  *mm_2sm,
+                  profile=dev.profile,
+                  mma_dtype="float16",
+                  allow_blas=False,
+                  warp_specialized=ws_flag,
+                  config=cfg_2sm,
+                )
+                cuda_sources.append((f"modern_tcgen05_2sm_{tag}_k{idx}", kp_2sm.source))
+                fb_2sm = (kp_2sm.extra.get("tiled") or {}).get("non_cluster_fallback")
+                if isinstance(fb_2sm, dict) and fb_2sm.get("source"):
+                  cuda_sources.append((f"modern_tcgen05_2sm_{tag}_k{idx}_fallback", fb_2sm["source"]))
+        finally:
+          if prev_mm is None:
+            os.environ.pop("PARAKEET_CUDA_MODERN_MMA", None)
+          else:
+            os.environ["PARAKEET_CUDA_MODERN_MMA"] = prev_mm
     cuda_by_arch[arch] = cuda_sources
     ptx_by_arch[arch] = ptx_plans
 

@@ -241,7 +241,7 @@ def _check_predicated_asm_outputs(text: str, rel: str) -> list[str]:
 
 
 def _extract_python_string_literals(src: str) -> list[tuple[int, str]]:
-  """Return ``(lineno, string_value)`` for every non-docstring string literal in a Python file."""
+  """Return source-ordered ``(lineno, string_value)`` for every non-docstring string / f-string in a Python file."""
   try:
     tree = ast.parse(src)
   except SyntaxError:
@@ -252,11 +252,27 @@ def _extract_python_string_literals(src: str) -> list[tuple[int, str]]:
       first = node.body[0]
       if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
         doc_ids.add(id(first.value))
-  out: list[tuple[int, str]] = []
-  for node in ast.walk(tree):
+  out: list[tuple[int, int, str]] = []
+
+  def _visit(node: ast.AST) -> None:
+    if isinstance(node, ast.JoinedStr):
+      parts: list[str] = []
+      for v in node.values:
+        if isinstance(v, ast.Constant) and isinstance(v.value, str):
+          parts.append(v.value)
+        else:
+          parts.append("{}")
+      out.append((getattr(node, "lineno", 0), getattr(node, "col_offset", 0), "".join(parts)))
+      return
     if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
-      out.append((getattr(node, "lineno", 0), node.value))
-  return out
+      out.append((getattr(node, "lineno", 0), getattr(node, "col_offset", 0), node.value))
+      return
+    for child in ast.iter_child_nodes(node):
+      _visit(child)
+
+  _visit(tree)
+  out.sort(key=lambda item: (item[0], item[1]))
+  return [(ln, val) for ln, _, val in out]
 
 
 def _check_cuda_arch_guard_window(text: str, instr_pat: str, forbid_ge: int, label: str, rel: str) -> list[str]:
@@ -348,12 +364,13 @@ def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
       if "asm" in val and "@" in val:
         errors.extend(_check_predicated_asm_outputs(val, rel))
 
-    # 5. Hopper wgmma & Blackwell tcgen05 __CUDA_ARCH__ upper-bound guards
+    # 5. Hopper wgmma & Blackwell tcgen05 __CUDA_ARCH__ upper-bound guards (across joined literals
+    #    so line-by-line lines.append(...) emitters keep their enclosing #if ... #endif context)
+    if "wgmma.mma_async" in joined_lits and "asm" in joined_lits:
+      errors.extend(_check_cuda_arch_guard_window(joined_lits, r"\bwgmma\.mma_async\b", 1000, "wgmma.mma_async", rel))
+    if "tcgen05." in joined_lits and "asm" in joined_lits:
+      errors.extend(_check_cuda_arch_guard_window(joined_lits, r"\btcgen05\.", 1200, "tcgen05", rel))
     for _, val in literals:
-      if "wgmma.mma_async" in val and "asm" in val:
-        errors.extend(_check_cuda_arch_guard_window(val, r"\bwgmma\.mma_async\b", 1000, "wgmma.mma_async", rel))
-      if "tcgen05." in val and "asm" in val:
-        errors.extend(_check_cuda_arch_guard_window(val, r"\btcgen05\.", 1200, "tcgen05", rel))
       if _RE_MBAR_CLUSTER_NO_SCOPE.search(val):
         errors.append(
           f"{rel}: `mbarrier.arrive.shared::cluster.b64` missing `.release.cluster` / `.relaxed.cluster` scope qualifier"

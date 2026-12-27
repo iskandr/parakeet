@@ -826,6 +826,32 @@ __device__ __forceinline__ void parakeet_mma_16x16x8_store(float*, const float[8
 #endif
 """
 
+_CUDA_PRELUDE_MBARRIER_SYNC = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
+  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(s) : "memory");
+}
+__device__ __forceinline__ int parakeet_elect_one_sync() {
+  unsigned int pred = 0u;
+  asm volatile(
+    "{\n"
+    "  .reg .pred p;\n"
+    "  elect.sync _|p, 0xffffffff;\n"
+    "  selp.u32 %0, 1, 0, p;\n"
+    "}\n"
+    : "=r"(pred));
+  return (int)pred;
+}
+#else
+__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) { (void)mbar; }
+__device__ __forceinline__ int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
+#endif
+#endif
+"""
+
 _CUDA_PRELUDE_TMA_CLUSTER = r"""
 #ifndef PARAKEET_CUDA_SIMULATE
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -836,11 +862,6 @@ __device__ __forceinline__ void parakeet_mbarrier_expect_tx(unsigned long long* 
   unsigned int s;
   asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" :: "r"(s), "r"(tx_bytes) : "memory");
-}
-__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) {
-  unsigned int s;
-  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(mbar));
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" :: "r"(s) : "memory");
 }
 __device__ __forceinline__ void parakeet_fence_mbarrier_init_cluster() {
   asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -896,24 +917,12 @@ __device__ __forceinline__ unsigned int parakeet_cluster_rank() {
 __device__ __forceinline__ void parakeet_cluster_sync() {
   asm volatile("barrier.cluster.arrive;\n barrier.cluster.wait;\n" ::: "memory");
 }
-__device__ __forceinline__ int parakeet_elect_one_sync() {
-  unsigned int pred = 0u;
-  asm volatile(
-    "{\n"
-    "  .reg .pred p;\n"
-    "  elect.sync _|p, 0xffffffff;\n"
-    "  selp.u32 %0, 1, 0, p;\n"
-    "}\n"
-    : "=r"(pred));
-  return (int)pred;
-}
 #else
 __device__ __forceinline__ void parakeet_tma_prefetch_desc(const void* tmap) { (void)tmap; }
 __device__ __forceinline__ void parakeet_mbarrier_expect_tx(unsigned long long* mbar, unsigned int tx_bytes) {
   (void)mbar;
   (void)tx_bytes;
 }
-__device__ __forceinline__ void parakeet_mbarrier_arrive(unsigned long long* mbar) { (void)mbar; }
 __device__ __forceinline__ void parakeet_fence_mbarrier_init_cluster() {}
 __device__ __forceinline__ void parakeet_mbarrier_arrive_cluster(unsigned long long* mbar, unsigned int dst_cta_rank) {
   (void)mbar;
@@ -942,7 +951,6 @@ template <int N>
 __device__ __forceinline__ void parakeet_setmaxnreg_inc() {}
 __device__ __forceinline__ unsigned int parakeet_cluster_rank() { return 0u; }
 __device__ __forceinline__ void parakeet_cluster_sync() { __syncthreads(); }
-__device__ __forceinline__ int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
 #endif
 __device__ __forceinline__ void parakeet_bar_sync(int bar_id, int count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
@@ -952,6 +960,37 @@ __device__ __forceinline__ void parakeet_bar_sync(int bar_id, int count) {
   (void)count;
   __syncthreads();
 #endif
+}
+#endif
+"""
+
+_CUDA_PRELUDE_MODERN_MMA = r"""
+#ifndef PARAKEET_CUDA_SIMULATE
+__device__ __forceinline__ unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n"
+      : "=r"(s) : "l"(ptr));
+  return s;
+#else
+  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);
+#endif
+}
+__device__ __forceinline__ unsigned long long parakeet_make_smem_desc(
+    unsigned int smem_addr,
+    unsigned int lbo_bytes,
+    unsigned int sbo_bytes,
+    unsigned int swizzle_mode,
+    unsigned int version = 0u,
+    unsigned int base_offset = 0u) {
+  unsigned long long d = 0ULL;
+  d |= (unsigned long long)((smem_addr >> 4) & 0x3FFFu);
+  d |= (unsigned long long)((lbo_bytes >> 4) & 0x3FFFu) << 16;
+  d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
+  d |= (unsigned long long)(version & 0x7u) << 46;
+  d |= (unsigned long long)(base_offset & 0x7u) << 49;
+  d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  return d;
 }
 #endif
 """
@@ -971,7 +1010,9 @@ _CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
   _CUDA_PRELUDE_FLOORDIV,
   _CUDA_PRELUDE_SHFL_ATOMIC,
   _CUDA_PRELUDE_MMA_CPASYNC,
+  _CUDA_PRELUDE_MBARRIER_SYNC,
   _CUDA_PRELUDE_TMA_CLUSTER,
+  _CUDA_PRELUDE_MODERN_MMA,
 )
 
 PRELUDE = (
@@ -991,7 +1032,9 @@ PRELUDE = (
   + _CUDA_PRELUDE_FAIL_AND_MACROS
   + _CUDA_PRELUDE_SHFL_ATOMIC
   + _CUDA_PRELUDE_MMA_CPASYNC
+  + _CUDA_PRELUDE_MBARRIER_SYNC
   + _CUDA_PRELUDE_TMA_CLUSTER
+  + _CUDA_PRELUDE_MODERN_MMA
 )
 
 _PK_IDENT_RE = re.compile(r"\b(?:parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b")
@@ -1528,6 +1571,25 @@ static inline void parakeet_setmaxnreg_inc() {}
 static inline unsigned int parakeet_cluster_rank() { return 0u; }
 static inline void parakeet_cluster_sync() { __syncthreads(); }
 static inline int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
+static inline unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {
+  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);
+}
+static inline unsigned long long parakeet_make_smem_desc(
+    unsigned int smem_addr,
+    unsigned int lbo_bytes,
+    unsigned int sbo_bytes,
+    unsigned int swizzle_mode,
+    unsigned int version = 0u,
+    unsigned int base_offset = 0u) {
+  unsigned long long d = 0ULL;
+  d |= (unsigned long long)((smem_addr >> 4) & 0x3FFFu);
+  d |= (unsigned long long)((lbo_bytes >> 4) & 0x3FFFu) << 16;
+  d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
+  d |= (unsigned long long)(version & 0x7u) << 46;
+  d |= (unsigned long long)(base_offset & 0x7u) << 49;
+  d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  return d;
+}
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 static inline unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int u;
@@ -2667,7 +2729,12 @@ class CuPyDriver:
     mode = self._effective_compiler()
     canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
     am = 1 if plan.extra.get("approx_math") else 0
-    aa_flag = bool(plan.extra.get("arch_accelerated") if arch_accelerated is None else arch_accelerated)
+    tiled_extra = plan.extra.get("tiled")
+    aa_flag = bool(
+      (plan.extra.get("arch_accelerated") or (isinstance(tiled_extra, dict) and tiled_extra.get("arch_accelerated")))
+      if arch_accelerated is None
+      else arch_accelerated
+    )
     cache_key = f"{mode}:{am}:{int(aa_flag)}:{canon}"
     with self._cache_lock:
       cached = self._cached_kernel(cache_key, plan if source is None else None)
@@ -2716,8 +2783,17 @@ class CuPyDriver:
       mod = self._load_binary_module(binary)
       kernel = mod.get_function("parakeet_kernel")
     else:
-      kernel = self.cp.RawKernel(canon, "parakeet_kernel")
-      kernel.compile()  # surface compilation problems here, not at first launch
+      arch_sm = self._target_arch(accelerated=True) if aa_flag else None
+      if arch_sm:
+        try:
+          kernel = self.cp.RawKernel(canon, "parakeet_kernel", options=(f"--gpu-architecture={arch_sm}",))
+          kernel.compile()
+        except Exception:  # noqa: BLE001
+          kernel = self.cp.RawKernel(canon, "parakeet_kernel")
+          kernel.compile()
+      else:
+        kernel = self.cp.RawKernel(canon, "parakeet_kernel")
+        kernel.compile()  # surface compilation problems here, not at first launch
     with self._cache_lock:
       self._compiled_cache[cache_key] = (kernel, False)
       self.nvrtc_compiled_count += 1
@@ -2756,7 +2832,9 @@ class CuPyDriver:
       return v["compiled"]
     vsrc = _materialize_variant_source(v)
     am = bool(plan.extra.get("approx_math"))
-    aa_flag = bool(v.get("arch_accelerated") or plan.extra.get("arch_accelerated"))
+    aa_flag = bool(
+      v.get("arch_accelerated") or plan.extra.get("arch_accelerated") or tiled_meta.get("arch_accelerated")
+    )
     vcanon = _canonicalize_cuda_kernel(vsrc)
     vkey = f"{mode}:{int(am)}:{int(aa_flag)}:{vcanon}"
     with self._cache_lock:
@@ -2837,7 +2915,9 @@ class CuPyDriver:
       is_cublas = bool(defer_cublas and isinstance(tiled_meta, dict) and "gemm_storage" in tiled_meta)
       has_multi_vars = bool(defer_variants and len(variants) >= 2)
       am_flag = bool(p.extra.get("approx_math"))
-      aa_flag = bool(p.extra.get("arch_accelerated"))
+      aa_flag = bool(
+        p.extra.get("arch_accelerated") or (isinstance(tiled_meta, dict) and tiled_meta.get("arch_accelerated"))
+      )
       am = 1 if am_flag else 0
 
       if is_cublas:

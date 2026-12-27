@@ -541,9 +541,13 @@ def _swizzle_col_expr(row_expr: str, col_expr: str, swiz_mode: int) -> str:
   """Return the bank-conflict-free XOR-swizzled column index expression.
 
   * ``swiz_mode == 0``: identity (no swizzle)
-  * ``swiz_mode == 1``: 32-bit TF32 swizzle for ``fast_dim >= 32`` (multiple of 32)
-  * ``swiz_mode == 32``: 16-bit fp16/bf16 swizzle for ``fast_dim == 32``
-  * ``swiz_mode == 64``: 16-bit fp16/bf16 swizzle for ``fast_dim >= 64`` (multiple of 64)
+  * ``swiz_mode == 1``: legacy SM80 32-bit TF32 swizzle for ``fast_dim >= 32``
+  * ``swiz_mode == 32``: 16-bit fp16/bf16 64B ``Swizzle<2, 4, 3>`` (``fast_dim == 32``)
+  * ``swiz_mode == 64``: 16-bit fp16/bf16 128B ``Swizzle<3, 4, 3>`` (``fast_dim >= 64``)
+  * ``swiz_mode == 128``: 32-bit tf32 128B ``Swizzle<3, 4, 3>`` (``fast_dim == 32``)
+  * ``swiz_mode == 644``: 32-bit tf32 64B ``Swizzle<2, 4, 3>`` (``fast_dim == 16``)
+  * ``swiz_mode == 322``: 16-bit fp16/bf16 32B ``Swizzle<1, 4, 3>`` (``fast_dim == 16``)
+  * ``swiz_mode == 324``: 32-bit tf32 32B ``Swizzle<1, 4, 3>`` (``fast_dim == 8``)
   """
   if swiz_mode == 1:
     return f"(({col_expr}) ^ (((({row_expr}) & 3) << 3) | (({row_expr}) & 4)))"
@@ -551,6 +555,14 @@ def _swizzle_col_expr(row_expr: str, col_expr: str, swiz_mode: int) -> str:
     return f"(({col_expr}) ^ ((({row_expr}) & 7) << 3))"
   if swiz_mode == 32:
     return f"(({col_expr}) ^ (((({row_expr}) >> 1) & 3) << 3))"
+  if swiz_mode == 128:
+    return f"(({col_expr}) ^ ((({row_expr}) & 7) << 2))"
+  if swiz_mode == 644:
+    return f"(({col_expr}) ^ (((({row_expr}) >> 1) & 3) << 2))"
+  if swiz_mode == 322:
+    return f"(({col_expr}) ^ (((({row_expr}) >> 2) & 1) << 3))"
+  if swiz_mode == 324:
+    return f"(({col_expr}) ^ (((({row_expr}) >> 2) & 1) << 2))"
   return f"({col_expr})"
 
 
@@ -4482,12 +4494,17 @@ def generate_tiled_gpu_kernel(
   profile: TargetProfile | None = None,
   allow_blas: bool = True,
   warp_specialized: bool = False,
+  allow_modern_mma: bool | None = None,
 ) -> KernelPlan | None:
   """Generate a cooperative ``__shared__`` (``target="cuda"``) or ``threadgroup``
   (``target="metal"``) block-tiled GPU kernel for ``loop.shared_tile``.
 
   When ``profile`` reports a supported hardware matrix unit:
   * Apple Silicon ``simdgroup_matrix`` (exact float32): enabled automatically.
+  * CUDA ``sm_100a`` ``tcgen05`` + multi-stage TMEM accumulator ring and CUDA
+    ``sm_90a`` ``wgmma`` warpgroup MMA: gated on ``profile.matrix_units``,
+    ``profile.compute_capability >= (9, 0)``, ``profile.supports_arch_accelerated()``,
+    and ``allow_modern_mma``.
   * CUDA ``sm_80+`` ``wmma`` with ``float16``/``bfloat16`` inputs (exact IEEE
     half/bf16 multiply + f32 accumulate via ``mma.sync.aligned.m16n8k16``):
     enabled automatically even when ``profile.tensor_cores`` is False.
@@ -4505,19 +4522,105 @@ def generate_tiled_gpu_kernel(
   if plan is None:
     return None
 
-  if plan.row_fold is None and profile is not None and profile.matrix_unit is not None:
+  if plan.row_fold is None and profile is not None and (profile.matrix_unit is not None or profile.matrix_units):
     mu = profile.matrix_unit
     mm = match_matrix_unit_plan(plan)
     if mm is not None:
       row_idx, col_idx, fold, init_val = mm
-      if target == "metal" and mu.kind == "simdgroup_matrix":
+      if target == "metal" and mu is not None and mu.kind == "simdgroup_matrix":
         return _generate_matrix_unit_kernel(
           loop, plan, free, target, em, prelude, row_idx, col_idx, fold, init_val, max_buffers=max_buffers
         )
-      if target == "cuda" and mu.kind == "wmma":
+      cc = profile.compute_capability
+      has_wmma = mu is not None and mu.kind == "wmma" and (cc == (0, 0) or cc >= (8, 0))
+      has_modern = any(u.kind in ("wgmma", "tcgen05") for u in profile.matrix_units) and cc >= (9, 0)
+      if target == "cuda" and (has_wmma or has_modern):
         mma_dtype = match_matrix_unit_precision(plan, row_idx, col_idx)
         use_cuda_mu = (mma_dtype in ("float16", "bfloat16")) or bool(profile.tensor_cores)
         if use_cuda_mu:
+          from .gpu_modern_mma import (
+            emit_tcgen05_cuda_kernel,
+            emit_wgmma_cuda_kernel,
+            modern_mma_enabled,
+            select_modern_mma_kind,
+          )
+
+          if modern_mma_enabled(allow_modern_mma):
+            modern_kind = select_modern_mma_kind(profile, mma_dtype)
+            if modern_kind == "tcgen05":
+              kp = emit_tcgen05_cuda_kernel(
+                loop,
+                plan,
+                free,
+                em,
+                prelude,
+                row_idx,
+                col_idx,
+                fold,
+                init_val,
+                profile=profile,
+                mma_dtype=mma_dtype,
+                max_buffers=max_buffers,
+                allow_blas=allow_blas,
+                warp_specialized=warp_specialized,
+              )
+              kp.extra["tiled"]["variants"] = [
+                {
+                  "bm": int(kp.extra["tiled"]["bm"]),
+                  "bn": int(kp.extra["tiled"]["bn"]),
+                  "bk": int(kp.extra["tiled"]["bk"]),
+                  "threads": int(kp.extra["tiled"]["threads"]),
+                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                  "arch_accelerated": True,
+                  "source": kp.source,
+                  "compiled": None,
+                }
+              ]
+              return kp
+            if modern_kind == "wgmma":
+              kp = emit_wgmma_cuda_kernel(
+                loop,
+                plan,
+                free,
+                em,
+                prelude,
+                row_idx,
+                col_idx,
+                fold,
+                init_val,
+                profile=profile,
+                mma_dtype=mma_dtype,
+                max_buffers=max_buffers,
+                allow_blas=allow_blas,
+                warp_specialized=warp_specialized,
+              )
+              kp.extra["tiled"]["variants"] = [
+                {
+                  "bm": int(kp.extra["tiled"]["bm"]),
+                  "bn": int(kp.extra["tiled"]["bn"]),
+                  "bk": int(kp.extra["tiled"]["bk"]),
+                  "threads": int(kp.extra["tiled"]["threads"]),
+                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                  "arch_accelerated": True,
+                  "source": kp.source,
+                  "compiled": None,
+                }
+              ]
+              return kp
+          if not has_wmma:
+            return _generate_shared_tile_kernel(
+              loop,
+              plan,
+              free,
+              target,
+              em,
+              prelude,
+              max_buffers=max_buffers,
+              profile=profile,
+              warp_specialized=warp_specialized,
+            )
           eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
           max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
           primary_cfg = _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
