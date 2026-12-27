@@ -6435,10 +6435,27 @@ def format_ptx_entry(entry: PtxEntry) -> str:
   by_type: dict[str, list[str]] = {}
   for rname, rty in entry.reg_types.items():
     by_type.setdefault(rty, []).append(rname)
-  for rty in (".pred", ".b16", ".b32", ".b64", ".b128", ".f32", ".f64"):
-    regs = by_type.get(rty)
+  ordered_types = (
+    ".pred",
+    ".b16",
+    ".u16",
+    ".s16",
+    ".b32",
+    ".u32",
+    ".s32",
+    ".b64",
+    ".u64",
+    ".s64",
+    ".b128",
+    ".f32",
+    ".f64",
+  )
+  for rty in ordered_types:
+    regs = by_type.pop(rty, None)
     if regs:
       lines.append(f"  .reg {rty} {', '.join(regs)};")
+  for rty in sorted(by_type):
+    lines.append(f"  .reg {rty} {', '.join(by_type[rty])};")
 
   for ins in entry.insts:
     if ins.is_label:
@@ -7694,6 +7711,13 @@ def ptx_check(ptx_source: str) -> list[str]:
         suffix = op_tok.split(".")[-1]
         if suffix not in ("pred", "b16", "b32", "b64"):
           errors.append(f"{entry_name}: bitwise op {op_tok} requires .pred/.b* type: {inst}")
+      if op_tok.startswith("stmatrix."):
+        if ptx_ver is not None and ptx_ver < (8, 0):
+          errors.append(f"{entry_name}: {op_tok} requires .version 8.0 or higher (got {version_str}): {inst}")
+        if target_sm is not None and target_sm < 90:
+          errors.append(f"{entry_name}: {op_tok} requires .target sm_90 or higher (got {target_arch}): {inst}")
+        if ".shared" not in op_tok:
+          errors.append(f"{entry_name}: stmatrix requires .shared or .shared::cta state space: {inst}")
       if op_tok.startswith("atom.") and ".cas." in op_tok:
         rhs = inst.rstrip(";").split(",", 2)
         if len(rhs) == 3:

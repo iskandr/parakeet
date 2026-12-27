@@ -30,6 +30,7 @@ from ..target import STATIC_CUDA_SHARED_LIMIT, TargetProfile, choose_pipeline_bu
 from ..transforms.analysis import IndexFacts, TileInterval, tile_predicate_guards
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .device import KernelPlan
+from .gpu_layout import StageLayout, SwizzleSpec, select_mma_atom
 from .gpu_modern_mma import (
   emit_tcgen05_monoidal_qk_pv_helpers,
   emit_wgmma_monoidal_qk_pv_helpers,
@@ -50,6 +51,17 @@ from .gpu_tma import (
   tma_swizzle_for_bytes,
 )
 from .tiled_gpu import _emit_cuda_wmma_stage_load, _extract_unit_stride_load
+
+_FLASH_V_SWIZZLE = SwizzleSpec(
+  bits=2,
+  base=3,
+  shift=3,
+  bank_count=32,
+  bank_width_bytes=4,
+  elem_bytes=4,
+  row_stride_elts=64,
+  mode_tag="K_SW_V",
+)
 
 MONOID_BM = 32
 MONOID_BN = 32
@@ -3017,8 +3029,8 @@ def _emit_mm_stage_load_2d(
   or ``cp.async.cg`` DMA loads on CUDA whenever the stage is row-major contiguous.
   When ``to_tf32=True`` (CUDA only), converts each float to TF32 bits in-flight before
   storing into shared memory so inner MMA loops need zero ``cvt.rna.tf32.f32``.
-  When ``swizzle_v=True`` (CUDA only), applies ``col ^ ((row & 3) << 3)`` bank-conflict-free
-  column swizzle for transposed V reads."""
+  When ``swizzle_v=True`` (CUDA only), applies ``parakeet_lc ^ ((parakeet_lr & 3) << 3)``
+  via :data:`_FLASH_V_SWIZZLE` for bank-conflict-free transposed V reads."""
   if is_cuda and not transpose and c_size % 4 == 0 and out_stride % 4 == 0:
     unit = _extract_unit_stride_load(st, st.index[1])
     if unit is not None:
@@ -3034,7 +3046,7 @@ def _emit_mm_stage_load_2d(
       lines.append(f"{pad}  const {idx_t} parakeet_lc = (parakeet_l & {chunks_per_row - 1}) << 2;")
       lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r0_expr} + parakeet_lr;")
       lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c0_expr} + parakeet_lc;")
-      lc_dst = "(parakeet_lc ^ ((parakeet_lr & 3) << 3))" if swizzle_v else "parakeet_lc"
+      lc_dst = _FLASH_V_SWIZZLE.c_col_expr("parakeet_lr", "parakeet_lc") if swizzle_v else "parakeet_lc"
       if to_tf32:
         lines.append(
           f"{pad}  unsigned int* parakeet_sp = &((unsigned int*){sh_name})[parakeet_lr * {out_stride} + {lc_dst}];"
@@ -3107,7 +3119,7 @@ def _emit_mm_stage_load_2d(
     lines.append(f"{pad}  const {idx_t} parakeet_lc = parakeet_l & {c_size - 1};")
   lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r0_expr} + parakeet_lr;")
   lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c0_expr} + parakeet_lc;")
-  lc_fb = "(parakeet_lc ^ ((parakeet_lr & 3) << 3))" if swizzle_v else "parakeet_lc"
+  lc_fb = _FLASH_V_SWIZZLE.c_col_expr("parakeet_lr", "parakeet_lc") if swizzle_v else "parakeet_lc"
   sh_idx = f"{lc_fb} * {out_stride} + parakeet_lr" if transpose else f"parakeet_lr * {out_stride} + {lc_fb}"
   lines.append(f"{pad}  if ({st.index[0].name} < {r_lim} && {st.index[1].name} < {c_lim}) {{")
   _emit_decl_locals(em, st.body, {st.index[0].uid, st.index[1].uid}, lines, pad + "    ")
@@ -4135,8 +4147,10 @@ def _generate_flash_monoid_matrix_unit(
         lines.append("          #pragma unroll")
         lines.append("          for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
         lines.append("            const int parakeet_vc = parakeet_rn * 16 + parakeet_mma_grp;")
-        lines.append("            const int parakeet_vc0_sw = parakeet_vc ^ (parakeet_pt4 << 3);")
-        lines.append("            const int parakeet_vc8_sw = (parakeet_vc + 8) ^ (parakeet_pt4 << 3);")
+        vc0_sw_expr = _FLASH_V_SWIZZLE.c_col_expr("parakeet_pt4", "parakeet_vc")
+        vc8_sw_expr = _FLASH_V_SWIZZLE.c_col_expr("parakeet_pt4", "parakeet_vc + 8")
+        lines.append(f"            const int parakeet_vc0_sw = {vc0_sw_expr};")
+        lines.append(f"            const int parakeet_vc8_sw = {vc8_sw_expr};")
         lines.append(
           "            const unsigned int parakeet_vb00 = parakeet_f32_to_tf32(parakeet_sh_v[(parakeet_tk + parakeet_pt4) * 64 + parakeet_vc0_sw]);"
         )
@@ -4600,6 +4614,7 @@ def _generate_monoid_lse_matrix_unit(
   if is_cuda:
     # CUDA 64x128x{32,16} (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
     # with analytic multi-stage circular-buffer cp.async.cg / mbarrier DMA + 0-way XOR-swizzled SMEM.
+    mma_atom = select_mma_atom("wmma", "float32")
     if profile is None:
       smem = max(int(max_shared_mem_bytes), STATIC_CUDA_SHARED_LIMIT)
       eff_prof = replace(TargetProfile.for_cuda_arch((8, 0), shared_mem_bytes=smem), optin_shared_mem_bytes=smem)
@@ -4626,25 +4641,53 @@ def _generate_monoid_lse_matrix_unit(
     b_d0_fast = _stage_prefers_dim0_fast(plan.stages["w"])
     a_col_major = a_d0_fast
     b_col_major = not b_d0_fast
+    a_unit = _extract_unit_stride_load(
+      plan.stages["h"], plan.stages["h"].index[0] if a_col_major else plan.stages["h"].index[1]
+    )
+    b_unit = _extract_unit_stride_load(
+      plan.stages["w"], plan.stages["w"].index[1] if b_col_major else plan.stages["w"].index[0]
+    )
     meta_bytes = 2048  # sh_m, sh_l, sh_red, optional sh_tgt/sh_pick, optional mbarrier
 
-    def _lse_stage_geom(cur_bk: int) -> tuple[int, int, int, int, bool, bool, int, int, int, int, int]:
+    def _lse_stage_geom(
+      cur_bk: int,
+    ) -> tuple[int, int, int, int, StageLayout, StageLayout, int, int, int, int, int]:
       a_s, a_f = (cur_bk, bm) if a_col_major else (bm, cur_bk)
       b_s, b_f = (bn, cur_bk) if b_col_major else (cur_bk, bn)
-      a_sw = a_f >= 32 and (a_f % 32 == 0)
-      b_sw = b_f >= 32 and (b_f % 32 == 0)
-      a_st = a_f if a_sw else (a_f + 4)
-      b_st = b_f if b_sw else (b_f + 4)
-      a_sz = a_s * a_st
-      b_sz = b_s * b_st
-      return a_s, a_f, b_s, b_f, a_sw, b_sw, a_st, b_st, a_sz, b_sz, (a_sz + b_sz) * 4
+      a_stg = StageLayout.for_operand(
+        a_s,
+        a_f,
+        4,
+        col_major=a_col_major,
+        copy_kind="cp_async_16" if a_unit is not None else "elementwise",
+      )
+      b_stg = StageLayout.for_operand(
+        b_s,
+        b_f,
+        4,
+        col_major=b_col_major,
+        copy_kind="cp_async_16" if b_unit is not None else "elementwise",
+      )
+      return (
+        a_s,
+        a_f,
+        b_s,
+        b_f,
+        a_stg,
+        b_stg,
+        a_stg.stride,
+        b_stg.stride,
+        a_stg.stage_elts,
+        b_stg.stage_elts,
+        a_stg.stage_bytes + b_stg.stage_bytes,
+      )
 
-    a_slow, a_fast, b_slow, b_fast, a_swizzle, b_swizzle, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
+    a_slow, a_fast, b_slow, b_fast, a_stage, b_stage, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
       _lse_stage_geom(bk)
     )
     if eff_total_smem < meta_bytes + 2 * in_stage_bytes:
       bk = 16
-      a_slow, a_fast, b_slow, b_fast, a_swizzle, b_swizzle, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
+      a_slow, a_fast, b_slow, b_fast, a_stage, b_stage, a_stride, b_stride, a_size, b_size, in_stage_bytes = (
         _lse_stage_geom(bk)
       )
 
@@ -4663,12 +4706,6 @@ def _generate_monoid_lse_matrix_unit(
     use_dyn_smem = lse_budget.use_dynamic_smem
     dynamic_smem_bytes = (n_stages * in_stage_bytes) if use_dyn_smem else 0
 
-    a_unit = _extract_unit_stride_load(
-      plan.stages["h"], plan.stages["h"].index[0] if a_col_major else plan.stages["h"].index[1]
-    )
-    b_unit = _extract_unit_stride_load(
-      plan.stages["w"], plan.stages["w"].index[1] if b_col_major else plan.stages["w"].index[0]
-    )
     lse_tma_plan = _plan_tma_cluster_for_monoidal(
       plan,
       profile,
@@ -4723,13 +4760,29 @@ def _generate_monoid_lse_matrix_unit(
       if op_h is not None and op_w is not None:
         use_lse_ws_tma = True
         lse_tma_ops = (op_h, op_w)
-        a_swizzle = False
-        b_swizzle = False
-        a_stride = a_fast
-        b_stride = b_fast
-        a_size = a_slow * a_stride
-        b_size = b_slow * b_stride
-        in_stage_bytes = (a_size + b_size) * 4
+        a_stage = StageLayout(
+          slow_dim=a_slow,
+          fast_dim=a_fast,
+          stride=a_fast,
+          elem_bytes=4,
+          swizzle=SwizzleSpec.identity(elem_bytes=4, fast_dim=a_fast),
+          col_major=a_col_major,
+          copy_kind="cp_async_16",
+        )
+        b_stage = StageLayout(
+          slow_dim=b_slow,
+          fast_dim=b_fast,
+          stride=b_fast,
+          elem_bytes=4,
+          swizzle=SwizzleSpec.identity(elem_bytes=4, fast_dim=b_fast),
+          col_major=b_col_major,
+          copy_kind="cp_async_16",
+        )
+        a_stride = a_stage.stride
+        b_stride = b_stage.stride
+        a_size = a_stage.stage_elts
+        b_size = b_stage.stage_elts
+        in_stage_bytes = a_stage.stage_bytes + b_stage.stage_bytes
         if use_dyn_smem:
           dynamic_smem_bytes = n_stages * in_stage_bytes
 
@@ -4856,7 +4909,7 @@ def _generate_monoid_lse_matrix_unit(
         a_unit,
         lines,
         pad_s,
-        swizzle=a_swizzle,
+        swiz_mode=a_stage.swizzle,
         flat_tile_size=a_flat_sz,
       )
       w_svar, w_fvar = (st_w.index[0], st_w.index[1]) if b_col_major else (st_w.index[1], st_w.index[0])
@@ -4880,31 +4933,25 @@ def _generate_monoid_lse_matrix_unit(
         b_unit,
         lines,
         pad_s,
-        swizzle=b_swizzle,
+        swiz_mode=b_stage.swizzle,
         flat_tile_size=b_flat_sz,
       )
 
-    def _lse_sh(name: str, stg: str, row_e: str, col_e: str, stride: int, swiz: bool, flat_sz: int | None) -> str:
-      c_idx = f"(({col_e}) ^ (((({row_e}) & 3) << 3) | (({row_e}) & 4)))" if swiz else f"({col_e})"
-      if flat_sz is not None:
-        return f"{name}[({stg}) * {flat_sz} + ({row_e}) * {stride} + {c_idx}]"
-      return f"{name}[{stg}][({row_e}) * {stride} + {c_idx}]"
-
     def _a_smem(stage_e: str, r_e: str, k_e: str) -> str:
       if a_col_major:
-        return _lse_sh("parakeet_sh_a", stage_e, k_e, r_e, a_stride, a_swizzle, a_flat_sz)
-      return _lse_sh("parakeet_sh_a", stage_e, r_e, k_e, a_stride, a_swizzle, a_flat_sz)
+        return a_stage.smem_offset_expr("parakeet_sh_a", stage_e, k_e, r_e, flat_tile_size=a_flat_sz)
+      return a_stage.smem_offset_expr("parakeet_sh_a", stage_e, r_e, k_e, flat_tile_size=a_flat_sz)
 
     def _b_smem(stage_e: str, c_e: str, k_e: str) -> str:
       if b_col_major:
-        return _lse_sh("parakeet_sh_b", stage_e, c_e, k_e, b_stride, b_swizzle, b_flat_sz)
-      return _lse_sh("parakeet_sh_b", stage_e, k_e, c_e, b_stride, b_swizzle, b_flat_sz)
+        return b_stage.smem_offset_expr("parakeet_sh_b", stage_e, c_e, k_e, flat_tile_size=b_flat_sz)
+      return b_stage.smem_offset_expr("parakeet_sh_b", stage_e, k_e, c_e, flat_tile_size=b_flat_sz)
 
     def _emit_lse_compute(stg_expr: str | None, pad_c: str) -> None:
       stg_s = stg_expr if stg_expr is not None else "0"
       lines.append(f"{pad_c}#pragma unroll")
-      lines.append(f"{pad_c}for (int parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
-      lines.append(f"{pad_c}  const int parakeet_ar = parakeet_wm * 16 + parakeet_grp;")
+      lines.append(f"{pad_c}for (int parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += {mma_atom.k}) {{")
+      lines.append(f"{pad_c}  const int parakeet_ar = parakeet_wm * {mma_atom.m} + parakeet_grp;")
       lines.append(
         f"{pad_c}  const unsigned int parakeet_a0 = parakeet_f32_to_tf32({_a_smem(stg_s, 'parakeet_ar', 'parakeet_tk + parakeet_t4')});"
       )

@@ -39,6 +39,7 @@ from ..transforms.contraction_layout import (
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars, expr_types, used_vars
 from .cuda_rt import MAX_TMA_OPS
 from .device import KernelPlan
+from .gpu_layout import StageLayout, SwizzleSpec, select_load_atom, select_mma_atom, select_store_atom
 from .gpu_pipeline import (
   RingBufferPlan,
   emit_ring_buffer_decls,
@@ -537,33 +538,15 @@ def _extract_unit_stride_load(
   return val.buf, prep_stmts, raw_idx
 
 
-def _swizzle_col_expr(row_expr: str, col_expr: str, swiz_mode: int) -> str:
+def _swizzle_col_expr(row_expr: str, col_expr: str, swiz_mode: int | SwizzleSpec) -> str:
   """Return the bank-conflict-free XOR-swizzled column index expression.
 
-  * ``swiz_mode == 0``: identity (no swizzle)
-  * ``swiz_mode == 1``: legacy SM80 32-bit TF32 swizzle for ``fast_dim >= 32``
-  * ``swiz_mode == 32``: 16-bit fp16/bf16 64B ``Swizzle<2, 4, 3>`` (``fast_dim == 32``)
-  * ``swiz_mode == 64``: 16-bit fp16/bf16 128B ``Swizzle<3, 4, 3>`` (``fast_dim >= 64``)
-  * ``swiz_mode == 128``: 32-bit tf32 128B ``Swizzle<3, 4, 3>`` (``fast_dim == 32``)
-  * ``swiz_mode == 644``: 32-bit tf32 64B ``Swizzle<2, 4, 3>`` (``fast_dim == 16``)
-  * ``swiz_mode == 322``: 16-bit fp16/bf16 32B ``Swizzle<1, 4, 3>`` (``fast_dim == 16``)
-  * ``swiz_mode == 324``: 32-bit tf32 32B ``Swizzle<1, 4, 3>`` (``fast_dim == 8``)
+  Accepts either a :class:`~parakeet.backends.gpu_layout.SwizzleSpec` or a
+  legacy integer mode code (``0``, ``1``, ``32``, ``64``, ``128``, ``644``,
+  ``322``, ``324``).
   """
-  if swiz_mode == 1:
-    return f"(({col_expr}) ^ (((({row_expr}) & 3) << 3) | (({row_expr}) & 4)))"
-  if swiz_mode == 64:
-    return f"(({col_expr}) ^ ((({row_expr}) & 7) << 3))"
-  if swiz_mode == 32:
-    return f"(({col_expr}) ^ (((({row_expr}) >> 1) & 3) << 3))"
-  if swiz_mode == 128:
-    return f"(({col_expr}) ^ ((({row_expr}) & 7) << 2))"
-  if swiz_mode == 644:
-    return f"(({col_expr}) ^ (((({row_expr}) >> 1) & 3) << 2))"
-  if swiz_mode == 322:
-    return f"(({col_expr}) ^ (((({row_expr}) >> 2) & 1) << 3))"
-  if swiz_mode == 324:
-    return f"(({col_expr}) ^ (((({row_expr}) >> 2) & 1) << 2))"
-  return f"({col_expr})"
+  spec = swiz_mode if isinstance(swiz_mode, SwizzleSpec) else SwizzleSpec.from_legacy_mode(swiz_mode)
+  return spec.c_col_expr(row_expr, col_expr)
 
 
 def _partitioned_load(em, stage, fast):
@@ -622,7 +605,7 @@ def _emit_cuda_wmma_stage_load(
   fast_full: bool = False,
   aligned_16: bool = False,
   swizzle: bool = False,
-  swiz_mode: int | None = None,
+  swiz_mode: int | SwizzleSpec | None = None,
   flat_tile_size: int | None = None,
   mma_dtype: str = "float32",
   low_inner: tuple[ScalarType, ir.Expr, set[int]] | None = None,
@@ -633,18 +616,28 @@ def _emit_cuda_wmma_stage_load(
   Supports both 32-bit TF32 (4 elements / 16-byte chunk) and native 16-bit
   ``float16``/``bfloat16`` (8 elements / 16-byte chunk) with 0-way bank-conflict
   XOR swizzling and clean elementwise fallback for fused prologue expressions."""
-  eff_swiz = swiz_mode if swiz_mode is not None else (1 if swizzle else 0)
   is_half = mma_dtype in ("float16", "bfloat16")
+  elem_bytes = 2 if is_half else 4
+  if isinstance(swiz_mode, SwizzleSpec):
+    eff_swiz = swiz_mode
+  elif swiz_mode is not None:
+    eff_swiz = SwizzleSpec.from_legacy_mode(swiz_mode)
+  elif swizzle:
+    eff_swiz = SwizzleSpec.from_legacy_mode(1)
+  else:
+    eff_swiz = SwizzleSpec.identity(elem_bytes=elem_bytes, fast_dim=fast_dim)
+  cp_atom = select_load_atom("cp_async_16", elem_bytes=elem_bytes)
   elem_ct = "unsigned short" if is_half else "float"
   zero_lit = "0u" if is_half else "0.0f"
-  vec_elts = 8 if is_half else 4
-  vec_shift = 3 if is_half else 2
+  vec_elts = cp_atom.elems_per_inst
+  vec_shift = vec_elts.bit_length() - 1
+  align_mask = cp_atom.align_bytes - 1
   # For 16-bit elements, stage_align4 only guarantees 8-byte alignment, so always use
   # the cheap runtime 16-byte pointer check unless explicitly proven 16-byte aligned.
   eff_aligned_16 = aligned_16 and not is_half
 
   def _sh_elem(ts_expr: str, tf_expr: str) -> str:
-    col = _swizzle_col_expr(ts_expr, tf_expr, eff_swiz)
+    col = eff_swiz.c_col_expr(ts_expr, tf_expr)
     if flat_tile_size is not None:
       return f"{sh_name}[({buf_expr}) * {flat_tile_size} + ({ts_expr}) * {sh_stride} + {col}]"
     return f"{sh_name}[{buf_expr}][({ts_expr}) * {sh_stride} + {col}]"
@@ -676,7 +669,7 @@ def _emit_cuda_wmma_stage_load(
       if eff_aligned_16:
         lines.append(f"{pad}  parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}  if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}  if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
         lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}  }} else {{")
         lines.append(f"{pad}    #pragma unroll")
@@ -695,7 +688,7 @@ def _emit_cuda_wmma_stage_load(
       if eff_aligned_16:
         lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}    if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}    if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
         lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}    }} else {{")
         lines.append(f"{pad}      #pragma unroll")
@@ -709,7 +702,7 @@ def _emit_cuda_wmma_stage_load(
       if eff_aligned_16:
         lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
       else:
-        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
         lines.append(f"{pad}        parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
         lines.append(f"{pad}      }} else {{")
         lines.append(f"{pad}        #pragma unroll")
@@ -1263,6 +1256,7 @@ def _generate_matrix_unit_kernel(
   """
   is_cuda = target == "cuda"
   is_half_mma = is_cuda and mma_dtype in ("float16", "bfloat16")
+  mma_atom = select_mma_atom("wmma" if is_cuda else "simdgroup_matrix", mma_dtype if is_cuda else "float32")
   st_row = plan.stages[row_idx]
   st_col = plan.stages[col_idx]
   row_d0_fast = _stage_prefers_dim0_fast(st_row)
@@ -1274,7 +1268,6 @@ def _generate_matrix_unit_kernel(
   pipeline_budget: PipelineBudget | None = None
   row_low_inner = match_low_precision_stage(st_row) if is_half_mma else None
   col_low_inner = match_low_precision_stage(st_col) if is_half_mma else None
-
   if is_cuda:
     cfg_in = wmma_cfg if wmma_cfg is not None else _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
     (
@@ -1320,6 +1313,34 @@ def _generate_matrix_unit_kernel(
       st_col, st_col.index[1] if b_col_major else st_col.index[0], expected_elt=expected_elt
     )
     elem_bytes = 2 if is_half_mma else 4
+    a_swiz = (
+      SwizzleSpec.from_legacy_mode(a_swiz_mode)
+      if a_swiz_mode
+      else SwizzleSpec.identity(elem_bytes=elem_bytes, fast_dim=a_fast)
+    )
+    b_swiz = (
+      SwizzleSpec.from_legacy_mode(b_swiz_mode)
+      if b_swiz_mode
+      else SwizzleSpec.identity(elem_bytes=elem_bytes, fast_dim=b_fast)
+    )
+    a_stage = StageLayout(
+      slow_dim=a_slow,
+      fast_dim=a_fast,
+      stride=a_stride,
+      elem_bytes=elem_bytes,
+      swizzle=a_swiz,
+      col_major=a_col_major,
+      copy_kind="cp_async_16" if a_unit is not None else "elementwise",
+    )
+    b_stage = StageLayout(
+      slow_dim=b_slow,
+      fast_dim=b_fast,
+      stride=b_stride,
+      elem_bytes=elem_bytes,
+      swizzle=b_swiz,
+      col_major=b_col_major,
+      copy_kind="cp_async_16" if b_unit is not None else "elementwise",
+    )
     tma_plan = _plan_tma_cluster_for_shared_tile(
       plan,
       profile,
@@ -1336,10 +1357,12 @@ def _generate_matrix_unit_kernel(
     wm, wn, r_m, r_n, threads = 2, 2, 4, 4, MATRIX_UNIT_THREADS
     a_col_major = False
     b_col_major = True
-    a_stride = bk + 4
-    b_stride = bk + 4
-    a_size = bm * a_stride
-    b_size = bn * b_stride
+    a_stage = StageLayout.for_operand(bm, bk, 4, col_major=False, copy_kind="elementwise", use_swizzle=False)
+    b_stage = StageLayout.for_operand(bn, bk, 4, col_major=True, copy_kind="elementwise", use_swizzle=False)
+    a_stride = a_stage.stride
+    b_stride = b_stage.stride
+    a_size = a_stage.stage_elts
+    b_size = b_stage.stage_elts
     warp_m = 32
     warp_n = 32
     a_unit = None
@@ -1405,10 +1428,28 @@ def _generate_matrix_unit_kernel(
         a_swiz_mode = 0
         a_stride = a_fast
         a_size = a_slow * a_stride
+        a_stage = StageLayout(
+          slow_dim=a_slow,
+          fast_dim=a_fast,
+          stride=a_stride,
+          elem_bytes=elem_bytes,
+          swizzle=SwizzleSpec.identity(elem_bytes=elem_bytes, fast_dim=a_fast),
+          col_major=a_col_major,
+          copy_kind="cp_async_16",
+        )
       if b_tma_swiz == "none":
         b_swiz_mode = 0
         b_stride = b_fast
         b_size = b_slow * b_stride
+        b_stage = StageLayout(
+          slow_dim=b_slow,
+          fast_dim=b_fast,
+          stride=b_stride,
+          elem_bytes=elem_bytes,
+          swizzle=SwizzleSpec.identity(elem_bytes=elem_bytes, fast_dim=b_fast),
+          col_major=b_col_major,
+          copy_kind="cp_async_16",
+        )
       if dynamic_smem_bytes > 0:
         dynamic_smem_bytes = n_stages * (a_size + b_size) * elem_bytes
 
@@ -1624,11 +1665,11 @@ def _generate_matrix_unit_kernel(
     lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
 
   init_lit = repr(float(init_val)) + ("f" if is_cuda else "")
-  n_tiles_8 = r_n * 2  # each 16x16 logical tile = two 16x8 mma.sync.aligned.m16n8k8 tiles
+  n_tiles_8 = (warp_n // mma_atom.n) if is_cuda else (r_n * 2)  # each 16x16 logical tile = two 16x8 mma.sync tiles
   if is_cuda:
     lines.append("  const int parakeet_grp = (int)(parakeet_lane >> 2);")
     lines.append("  const int parakeet_tid4 = (int)(parakeet_lane & 3);")
-    lines.append(f"  float parakeet_c[{r_m}][{n_tiles_8}][4];")
+    lines.append(f"  float parakeet_c[{r_m}][{n_tiles_8}][{mma_atom.acc_elems_per_thread}];")
     lines.append("  #pragma unroll")
     lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
     lines.append("    #pragma unroll")
@@ -1684,11 +1725,8 @@ def _generate_matrix_unit_kernel(
     a_flat_sz = a_size if use_dyn_smem else None
     b_flat_sz = b_size if use_dyn_smem else None
 
-    def _sh_rd(name: str, stg: str, row_e: str, col_e: str, stride: int, swiz_m: int, flat_sz: int | None) -> str:
-      c_idx = _swizzle_col_expr(row_e, col_e, swiz_m)
-      if flat_sz is not None:
-        return f"{name}[({stg}) * {flat_sz} + ({row_e}) * {stride} + {c_idx}]"
-      return f"{name}[{stg}][({row_e}) * {stride} + {c_idx}]"
+    def _sh_rd(name: str, stg: str, row_e: str, col_e: str, stage_layout: StageLayout, flat_sz: int | None) -> str:
+      return stage_layout.smem_offset_expr(name, stg, row_e, col_e, flat_tile_size=flat_sz)
 
     def _emit_ab_stage(stg_expr: str | None, k_expr: str, pad_s: str) -> None:
       stg_s = stg_expr if stg_expr is not None else "0"
@@ -1713,7 +1751,7 @@ def _generate_matrix_unit_kernel(
         slow_full=a_slow_full,
         fast_full=a_fast_full,
         aligned_16=a_aligned_16,
-        swiz_mode=a_swiz_mode,
+        swiz_mode=a_stage.swizzle,
         flat_tile_size=a_flat_sz,
         mma_dtype=mma_dtype,
         low_inner=row_low_inner,
@@ -1739,7 +1777,7 @@ def _generate_matrix_unit_kernel(
         slow_full=b_slow_full,
         fast_full=b_fast_full,
         aligned_16=b_aligned_16,
-        swiz_mode=b_swiz_mode,
+        swiz_mode=b_stage.swizzle,
         flat_tile_size=b_flat_sz,
         mma_dtype=mma_dtype,
         low_inner=col_low_inner,
@@ -1749,18 +1787,18 @@ def _generate_matrix_unit_kernel(
       stg_s = stg_expr if stg_expr is not None else "0"
       if is_half_mma:
         lines.append(f"{pad_c}#pragma unroll")
-        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 16) {{")
+        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += {mma_atom.k}) {{")
         lines.append(f"{pad_c}  unsigned int parakeet_fa[{r_m}][4];")
         lines.append(f"{pad_c}  unsigned int parakeet_fb[{n_tiles_8}][2];")
         for rm in range(r_m):
-          am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
+          am = f"parakeet_sg_m * {warp_m} + {rm * mma_atom.m}"
           if a_col_major:
             a_r = "parakeet_tk + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
             a_c = f"{am} + (((parakeet_lane >> 3) & 1) << 3)"
           else:
             a_r = f"{am} + (parakeet_lane & 15)"
             a_c = "parakeet_tk + ((parakeet_lane >> 4) << 3)"
-          a_ptr = f"&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
+          a_ptr = f"&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stage, a_flat_sz)}"
           _emit_cuda_ldmatrix_x4(
             lines,
             a_ptr,
@@ -1780,7 +1818,7 @@ def _generate_matrix_unit_kernel(
           else:
             b_r = "parakeet_tk + (parakeet_lane & 15)"
             b_c = f"{bn_off} + ((parakeet_lane >> 4) << 3)"
-          b_ptr = f"&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
+          b_ptr = f"&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stage, b_flat_sz)}"
           _emit_cuda_ldmatrix_x4(
             lines,
             b_ptr,
@@ -1797,32 +1835,30 @@ def _generate_matrix_unit_kernel(
         lines.append(f"{pad_c}}}")
       else:
         lines.append(f"{pad_c}#pragma unroll")
-        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += 8) {{")
+        lines.append(f"{pad_c}for ({idx_t} parakeet_tk = 0; parakeet_tk < {bk}; parakeet_tk += {mma_atom.k}) {{")
         lines.append(f"{pad_c}  unsigned int parakeet_fa[{r_m}][4];")
         lines.append(f"{pad_c}  unsigned int parakeet_fb[{n_tiles_8}][2];")
         for rm in range(r_m):
-          am = f"parakeet_sg_m * {warp_m} + {rm * 16}"
+          am = f"parakeet_sg_m * {warp_m} + {rm * mma_atom.m}"
           if a_col_major:
             r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
             c0, c1 = f"{am} + parakeet_grp", f"{am} + parakeet_grp + 8"
             lines.append(
-              f"{pad_c}  parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+              f"{pad_c}  parakeet_fa[{rm}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c0, a_stage, a_flat_sz)});"
             )
             lines.append(
-              f"{pad_c}  parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+              f"{pad_c}  parakeet_fa[{rm}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r0, c1, a_stage, a_flat_sz)});"
             )
             lines.append(
-              f"{pad_c}  parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c0, a_stride, a_swiz_mode, a_flat_sz)});"
+              f"{pad_c}  parakeet_fa[{rm}][2] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c0, a_stage, a_flat_sz)});"
             )
             lines.append(
-              f"{pad_c}  parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c1, a_stride, a_swiz_mode, a_flat_sz)});"
+              f"{pad_c}  parakeet_fa[{rm}][3] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_a', stg_s, r1, c1, a_stage, a_flat_sz)});"
             )
           else:
             a_r = f"{am} + (parakeet_lane & 15)"
             a_c = "parakeet_tk + ((parakeet_lane >> 4) << 2)"
-            a_ptr = (
-              f"(const unsigned short*)&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stride, a_swiz_mode, a_flat_sz)}"
-            )
+            a_ptr = f"(const unsigned short*)&{_sh_rd('parakeet_sh_a', stg_s, a_r, a_c, a_stage, a_flat_sz)}"
             _emit_cuda_ldmatrix_x4(
               lines,
               a_ptr,
@@ -1844,9 +1880,7 @@ def _generate_matrix_unit_kernel(
             bn_off = f"parakeet_sg_n * {warp_n} + {rp * 16}"
             b_r = f"{bn_off} + ((parakeet_lane >> 4) << 3) + (parakeet_lane & 7)"
             b_c = "parakeet_tk + (((parakeet_lane >> 3) & 1) << 2)"
-            b_ptr = (
-              f"(const unsigned short*)&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stride, b_swiz_mode, b_flat_sz)}"
-            )
+            b_ptr = f"(const unsigned short*)&{_sh_rd('parakeet_sh_b', stg_s, b_r, b_c, b_stage, b_flat_sz)}"
             _emit_cuda_ldmatrix_x4(
               lines,
               b_ptr,
@@ -1865,14 +1899,14 @@ def _generate_matrix_unit_kernel(
             )
         else:
           for rn in range(n_tiles_8):
-            bn_off = f"parakeet_sg_n * {warp_n} + {rn * 8}"
+            bn_off = f"parakeet_sg_n * {warp_n} + {rn * mma_atom.n}"
             r0, r1 = "parakeet_tk + parakeet_tid4", "parakeet_tk + parakeet_tid4 + 4"
             c0 = f"{bn_off} + parakeet_grp"
             lines.append(
-              f"{pad_c}  parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r0, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+              f"{pad_c}  parakeet_fb[{rn}][0] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r0, c0, b_stage, b_flat_sz)});"
             )
             lines.append(
-              f"{pad_c}  parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r1, c0, b_stride, b_swiz_mode, b_flat_sz)});"
+              f"{pad_c}  parakeet_fb[{rn}][1] = parakeet_f32_to_tf32({_sh_rd('parakeet_sh_b', stg_s, r1, c0, b_stage, b_flat_sz)});"
             )
         for rm in range(r_m):
           for rn in range(n_tiles_8):
@@ -2048,15 +2082,21 @@ def _generate_matrix_unit_kernel(
   skip_ep = {fold.result.uid, i_var.uid, j_var.uid}
 
   if is_cuda and not use_ws_tma:
-    # Register-direct epilogue: zero shared-memory bounce and zero __syncwarp()!
-    # Each lane directly owns 4 elements of every 16x8 mma.sync tile:
-    #   e=0: (grp,   tid4*2),   e=1: (grp,   tid4*2+1)
-    #   e=2: (grp+8, tid4*2),   e=3: (grp+8, tid4*2+1)
+    # Register-direct epilogue driven by MmaAtom ownership: zero shared-memory
+    # bounce and zero __syncwarp()!
     ep_full = m_div_bm and n_div_bn
     ep_pad = "        " if ep_full else "          "
     ep_ind = 4 if ep_full else 5
+    warp_m_base = f"parakeet_i0 + parakeet_sg_m * {warp_m}"
+    warp_n_base = f"parakeet_j0 + parakeet_sg_n * {warp_n}"
+    v2_store = select_store_atom("st_global_v2", elem_bytes=4)
+    v2_align_mask = v2_store.align_bytes - 1
+    ep_coords = mma_atom.c_coord_exprs(warp_m_base, warp_n_base, "parakeet_rm", "parakeet_rn", 0)
+    assert ep_coords is not None
+    ep_r0, ep_c0 = ep_coords
     can_vec2_ep = (
       ep_full
+      and mma_atom.vec2_epilogue_contiguous
       and pure_ep is not None
       and len(pure_ep[0]) == 0
       and pure_ep[1].buf.type.elt == Float32
@@ -2065,7 +2105,7 @@ def _generate_matrix_unit_kernel(
       and _expr_has_unit_stride_in(pure_ep[1].index, j_var)
     )
     fused_vec2_ep: tuple[list[ir.Stmt], ir.Store] | None = None
-    if ep_full and not can_vec2_ep and not split_k_enabled:
+    if ep_full and mma_atom.vec2_epilogue_contiguous and not can_vec2_ep and not split_k_enabled:
       non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
       if (
         non_cmt
@@ -2093,21 +2133,17 @@ def _generate_matrix_unit_kernel(
       lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
       lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
-      lines.append(
-        f"      const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1);"
-      )
+      lines.append(f"      const {idx_t} {j_var.name} = {ep_c0};")
       lines.append("      #pragma unroll")
       lines.append("      for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {")
-      lines.append(
-        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + (parakeet_er << 3);"
-      )
+      lines.append(f"        const {idx_t} {i_var.name} = {ep_r0} + (parakeet_er << 3);")
       lines.append("        const float parakeet_v0 = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2];")
       lines.append("        const float parakeet_v1 = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2 + 1];")
       lines.append(f"        const {idx_t} parakeet_ep_off = ({st_idx});")
       if split_k_enabled:
         lines.append("        if (parakeet_sk_ws_mode) {")
         lines.append(f"          float* parakeet_dp = &{st_buf}[parakeet_sk * parakeet_batch_mn + parakeet_ep_off];")
-        lines.append("          if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append(f"          if ((((unsigned long long)parakeet_dp) & {v2_align_mask}ULL) == 0ULL) {{")
         lines.append("            *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("          } else {")
         lines.append("            parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
@@ -2117,7 +2153,7 @@ def _generate_matrix_unit_kernel(
         lines.append(f"          atomicAdd(&{st_buf}[parakeet_ep_off + 1], parakeet_v1);")
         lines.append("        } else {")
         lines.append(f"          float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
-        lines.append("          if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append(f"          if ((((unsigned long long)parakeet_dp) & {v2_align_mask}ULL) == 0ULL) {{")
         lines.append("            *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("          } else {")
         lines.append("            parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
@@ -2125,7 +2161,7 @@ def _generate_matrix_unit_kernel(
         lines.append("        }")
       else:
         lines.append(f"        float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
-        lines.append("        if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+        lines.append(f"        if ((((unsigned long long)parakeet_dp) & {v2_align_mask}ULL) == 0ULL) {{")
         lines.append("          *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
         lines.append("        } else {")
         lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
@@ -2142,14 +2178,10 @@ def _generate_matrix_unit_kernel(
       lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
       lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
-      lines.append(
-        f"      const {idx_t} parakeet_jb = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1);"
-      )
+      lines.append(f"      const {idx_t} parakeet_jb = {ep_c0};")
       lines.append("      #pragma unroll")
       lines.append("      for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {")
-      lines.append(
-        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + (parakeet_er << 3);"
-      )
+      lines.append(f"        const {idx_t} {i_var.name} = {ep_r0} + (parakeet_er << 3);")
       lines.append("        float parakeet_v0, parakeet_v1;")
       lines.append(f"        {idx_t} parakeet_ep_off;")
       lines.append("        {")
@@ -2170,7 +2202,7 @@ def _generate_matrix_unit_kernel(
       lines.append(f"          parakeet_v1 = (float)({st_val});")
       lines.append("        }")
       lines.append(f"        float* parakeet_dp = &{st_buf}[parakeet_ep_off];")
-      lines.append("        if ((((unsigned long long)parakeet_dp) & 7ULL) == 0ULL) {")
+      lines.append(f"        if ((((unsigned long long)parakeet_dp) & {v2_align_mask}ULL) == 0ULL) {{")
       lines.append("          *(float2*)parakeet_dp = make_float2(parakeet_v0, parakeet_v1);")
       lines.append("        } else {")
       lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
@@ -2179,18 +2211,17 @@ def _generate_matrix_unit_kernel(
       lines.append("    }")
       lines.append("  }")
     else:
+      ep_coords_e = mma_atom.c_coord_exprs(warp_m_base, warp_n_base, "parakeet_rm", "parakeet_rn", "parakeet_e")
+      assert ep_coords_e is not None
+      ep_row, ep_col = ep_coords_e
       lines.append("  #pragma unroll")
       lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
       lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
       lines.append("      #pragma unroll")
-      lines.append("      for (int parakeet_e = 0; parakeet_e < 4; ++parakeet_e) {")
-      lines.append(
-        f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp + ((parakeet_e >> 1) << 3);"
-      )
-      lines.append(
-        f"        const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sg_n * {warp_n} + parakeet_rn * 8 + (parakeet_tid4 << 1) + (parakeet_e & 1);"
-      )
+      lines.append(f"      for (int parakeet_e = 0; parakeet_e < {mma_atom.acc_elems_per_thread}; ++parakeet_e) {{")
+      lines.append(f"        const {idx_t} {i_var.name} = {ep_row};")
+      lines.append(f"        const {idx_t} {j_var.name} = {ep_col};")
       if not ep_full:
         lines.append(f"        if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
       lines.append(f"{ep_pad}const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_e];")
