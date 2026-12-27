@@ -1181,19 +1181,6 @@ class HostEmitter(CFamilyEmitter):
     with 1-byte 0/1 elements, avoiding C99 ``_Bool*`` GCC auto-vectorization stalls)."""
     return "uint8_t" if t is Bool else self.ctype(t)
 
-  def store(self, s: ir.Store, out: list[str], pad: str) -> None:
-    if self._simd_depth > 0:
-      hoisted = self._hoist_simd_select_math(s.value, out, pad)
-      if hoisted:
-        saved_h = self._hoisted_exprs
-        self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
-        try:
-          super().store(s, out, pad)
-        finally:
-          self._hoisted_exprs = saved_h
-        return
-    super().store(s, out, pad)
-
   def _needs_d(self, uid: int) -> bool:
     return self.nesting > 0 or self._need_data_ptr is None or uid in self._need_data_ptr
 
@@ -1314,13 +1301,19 @@ class HostEmitter(CFamilyEmitter):
       out.append(f"{pad}{name}_d = ({ct}*){name}->data;")
 
   def store(self, s: ir.Store, out: list[str], pad: str) -> None:
-    if s.buf.type.elt is Bool and self._simd_depth > 0 and s.atomic is None:
-      saved = self._bool_u8_mode
-      self._bool_u8_mode = True
+    if self._simd_depth > 0:
+      hoisted = self._hoist_simd_select_math(s.value, out, pad)
+      saved_h = self._hoisted_exprs
+      saved_u8 = self._bool_u8_mode
+      if hoisted:
+        self._hoisted_exprs = {**saved_h, **hoisted} if saved_h else hoisted
+      if s.buf.type.elt is Bool and s.atomic is None:
+        self._bool_u8_mode = True
       try:
         super().store(s, out, pad)
       finally:
-        self._bool_u8_mode = saved
+        self._hoisted_exprs = saved_h
+        self._bool_u8_mode = saved_u8
       return
     super().store(s, out, pad)
 

@@ -1086,7 +1086,7 @@ class DeviceBase:
           if fn is None:
             return 1
           return int(fn(ctx_addr or 0, int(nchunks)))
-        elif kernel == -11:
+        elif kernel == DeviceHook.READ_ELEM:
           return 0 if self.read_elem(ctx_addr or 0) else 1
       except BaseException as e:  # noqa: BLE001 - must not propagate through C frames
         self._state.cache.clear()

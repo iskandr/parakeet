@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..ndtypes import Bool, Int64, ScalarType
+from ..ndtypes import Bool, BufType, Int64, ScalarType
 from ..syntax import ir
 from . import ir as ssa
 from .analysis import (
@@ -1146,7 +1146,7 @@ def _rewrite_identity_scatter_to_map(
             if (
               idx + 1 + n_carries > len(s.updates)
               or any(s.updates[idx + 1 + k].op != "fold_carry" for k in range(n_carries))
-              or not all(isinstance(st, ir.Assign) for st in fld.combine)
+              or not all(isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType) for st in fld.combine)
             ):
               ok = False
               break
@@ -1155,11 +1155,12 @@ def _rewrite_identity_scatter_to_map(
             for k in range(1 + n_carries):
               uk = s.updates[idx + k]
               ik = init_ts[idx + k]
-              rk = res_ts[idx + k]
-              cv = ssa.Val(f"idsc_cur_{idx}_{k}", rk.dtype)
-              rv = ssa.Val(f"idsc_rhs_{idx}_{k}", rk.dtype)
-              new_body.append(ssa.Const(cv, TensorGet(ik, s.indices)))
-              new_body.append(ssa.Const(rv, ops.cast(uk.value, rk.dtype)))
+              a_t = fld.a.type if k == 0 else fld.carries[k - 1].a.type
+              b_t = fld.b.type if k == 0 else fld.carries[k - 1].b.type
+              cv = ssa.Val(f"idsc_cur_{idx}_{k}", a_t)
+              rv = ssa.Val(f"idsc_rhs_{idx}_{k}", b_t)
+              new_body.append(ssa.Const(cv, ops.cast(TensorGet(ik, s.indices), a_t)))
+              new_body.append(ssa.Const(rv, ops.cast(uk.value, b_t)))
               cur_vals.append(cv)
               rhs_vals.append(rv)
             vm: dict[int, ir.Expr] = {fld.a.uid: cur_vals[0], fld.b.uid: rhs_vals[0]}
