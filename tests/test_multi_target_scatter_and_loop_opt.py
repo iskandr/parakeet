@@ -59,8 +59,32 @@ def test_multi_target_scatter_fusion_and_check_hoisting_gradient():
       in_while = False
     if in_while:
       assert "//" not in stripped, f"unexpected division inside while loop: {ln}"
-  # Write-through fusion merged r2 + q into one map.
-  assert "wt_" in ir_txt
+  # q is either eliminated completely (<= 4 main allocs: disp, r2, g_r2, g_pos) or write-through fused with r2.
+  main_allocs = [ln for ln in ir_txt.splitlines() if "= alloc(" in ln and "priv_" not in ln and "partials_" not in ln]
+  assert "wt_" in ir_txt or len(main_allocs) <= 4
+
+
+def test_reduce_write_through_fuses_saved_row_reduction_into_trailing_map():
+  """Write-through reduce-map fusion merges a saved row reduction and trailing same-shape
+  elementwise map reading it into a single parallel map (producing ``wt_``)."""
+
+  @par.jit
+  def _row_reduce_and_exp(x):
+    r2 = np.sum(x * x, axis=1)
+    q = np.exp(-r2) / np.sqrt(r2 + 1.0)
+    return r2, q
+
+  rng = np.random.default_rng(7)
+  x = rng.normal(0.0, 0.5, size=(64, 4))
+  with par.options(backend="multicore", verify=True):
+    r2_got, q_got = _row_reduce_and_exp(x)
+    sp = _row_reduce_and_exp.specialize(x)
+
+  r2_ref = np.sum(x * x, axis=1)
+  q_ref = np.exp(-r2_ref) / np.sqrt(r2_ref + 1.0)
+  np.testing.assert_allclose(np.asarray(r2_got), r2_ref, rtol=1e-12)
+  np.testing.assert_allclose(np.asarray(q_got), q_ref, rtol=1e-12)
+  assert "wt_" in sp.ir
 
 
 def test_angular_grad_multi_target_scatter_and_sqrt_cse():

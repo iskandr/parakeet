@@ -603,18 +603,8 @@ def _count_loop_var_defs(stmts: list) -> dict[int, int]:
   """Count total definitions of every variable anywhere inside ``stmts``."""
   counts: dict[int, int] = {}
   for s in ir.walk_stmts(stmts):
-    if isinstance(s, Assign):
-      counts[s.var.uid] = counts.get(s.var.uid, 0) + 1
-    elif isinstance(s, ForRange):
-      counts[s.var.uid] = counts.get(s.var.uid, 0) + 1
-    elif isinstance(s, Alloc):
-      counts[s.var.uid] = counts.get(s.var.uid, 0) + 1
-    elif isinstance(s, ParLoop):
-      for v in (s.chunk, s.start, s.stop):
-        counts[v.uid] = counts.get(v.uid, 0) + 1
-    elif isinstance(s, (ir.IndexMap, ir.IndexReduce, ir.IndexScatter)):
-      for v in s.index:
-        counts[v.uid] = counts.get(v.uid, 0) + 1
+    for v in ir.stmt_defs(s):
+      counts[v.uid] = counts.get(v.uid, 0) + 1
   return counts
 
 
