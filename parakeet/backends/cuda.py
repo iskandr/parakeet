@@ -56,6 +56,7 @@ from .device import (
   merge_regions,
   untouched_regions,
 )
+from .gpu_schedule import GilbertLutCache, GilbertLutEntry
 from .monoidal_gpu import generate_monoidal_gpu_kernel
 from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
 from .tiled_gpu import (
@@ -4135,6 +4136,14 @@ class CudaDevice(DeviceBase):
     self._last_phase1_stats = (0, 0, 0, 0)
     self._last_dag_parallel_nodes = 0
     self._tma_dev_bufs: dict = {}
+    self._gilbert_luts = GilbertLutCache(
+      upload_device_fn=self._upload_gilbert_lut_on_device,
+      device_id_fn=self._current_device_id,
+      sync_device_fn=self._sync_device_before_gilbert_free,
+      invalidate_graphs_fn=self._invalidate_graphs_for_gilbert,
+      is_capturing_fn=self._is_graph_capturing,
+      is_active_fn=self._is_device_active,
+    )
     super().__init__()
     self._py_callback_addr = self.callback_address
     if self._native is not None:
@@ -4151,6 +4160,103 @@ class CudaDevice(DeviceBase):
     """Return True if the active native CUDA driver exposes ``cuTensorMapEncodeTiled``."""
     return self._native is not None and self._native.has_tma
 
+  def _current_device_id(self) -> int:
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        try:
+          return int(cp.cuda.runtime.getDevice())
+        except Exception:  # noqa: BLE001
+          pass
+    if self._native is not None:
+      try:
+        return int(self._native.current_device())
+      except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+  def _is_device_active(self) -> bool:
+    if self._state.stack:
+      return True
+    if self._native is not None and self._native.is_active():
+      return True
+    return False
+
+  def _is_graph_capturing(self) -> bool:
+    if self._native is not None and self._native.is_capturing():
+      return True
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        try:
+          stream = cp.cuda.get_current_stream()
+          if getattr(stream, "is_capturing", False):
+            return True
+          is_cap = getattr(cp.cuda.runtime, "streamIsCapturing", None)
+          if is_cap is not None and int(is_cap(stream.ptr)) != 0:
+            return True
+        except Exception:  # noqa: BLE001
+          pass
+    return False
+
+  def _sync_device_before_gilbert_free(self, device_id: int) -> None:
+    if self._is_graph_capturing():
+      raise RuntimeError("cannot synchronize CUDA device during active graph capture")
+    if self._native is not None:
+      self._native._sync_before_gilbert_free()
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        with cp.cuda.Device(int(device_id)):
+          cp.cuda.runtime.deviceSynchronize()
+
+  def _invalidate_graphs_for_gilbert(self) -> None:
+    if self._native is not None:
+      self._native.invalidate_graphs()
+
+  def _upload_gilbert_lut(self, host_lut: np.ndarray):
+    return self._upload_gilbert_lut_on_device(host_lut, self._current_device_id())
+
+  def _upload_gilbert_lut_on_device(self, host_lut: np.ndarray, device_id: int):
+    if self._is_graph_capturing():
+      raise RuntimeError(
+        "Cannot allocate and upload a new Gilbert LUT during active CUDA graph capture; "
+        "warm the LUT cache before entering capture"
+      )
+    arr = np.ascontiguousarray(host_lut, dtype=np.int32)
+    if not self.simulated:
+      cp = getattr(self.driver, "cp", None)
+      if cp is not None:
+        with cp.cuda.Device(int(device_id)):
+          dev = self.driver.to_device(arr)
+          # Synchronize upload stream before publishing the cached pointer so
+          # any other stream on this device can safely read the LUT immediately.
+          cp.cuda.get_current_stream().synchronize()
+          return dev
+    return self.driver.to_device(arr)
+
+  def get_gilbert_lut(
+    self,
+    grid_m: int,
+    grid_n: int,
+    *,
+    cluster_m: int = 1,
+    cluster_n: int = 1,
+    device_id: int | None = None,
+  ) -> GilbertLutEntry:
+    """Return a cached packed ``int32`` Gilbert cluster LUT uploaded once per device and shape key."""
+    return self._gilbert_luts.get_or_upload(
+      grid_m, grid_n, cluster_m=cluster_m, cluster_n=cluster_n, device_id=device_id
+    )
+
+  def gilbert_lut_stats(self) -> dict[str, int]:
+    """Return cache hit/miss/upload/byte counters for Gilbert LUT device tables."""
+    return self._gilbert_luts.stats()
+
+  def clear_gilbert_luts(self, *, allow_active: bool = False, device_id: int | None = None) -> int:
+    """Clear cached Gilbert LUT device tables; return freed byte count."""
+    return self._gilbert_luts.clear(allow_active=allow_active, device_id=device_id)
+
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
     """Release idle cached GPU scratch arenas, Split-K workspaces, freelist blocks,
     and CuPy memory pool blocks so subsequent workloads are not starved of VRAM."""
@@ -4165,6 +4271,8 @@ class CudaDevice(DeviceBase):
       tma_bufs.clear()
     if self._native is not None and (allow_active or not self._state.stack):
       freed += self._native.release_cached_arenas(allow_active=allow_active)
+    if len(self._gilbert_luts) or self._gilbert_luts.pending_deferred_count:
+      freed += self._gilbert_luts.clear(allow_active=allow_active)
     if not self.simulated and (allow_active or not self._state.stack):
       cp = getattr(self.driver, "cp", None)
       if cp is not None:

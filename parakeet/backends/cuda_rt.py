@@ -33,8 +33,11 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
+
 from . import toolchain
 from .device import NativeDeviceBuffer
+from .gpu_schedule import GilbertLutCache
 
 MAX_SCALARS = 128
 MAX_BUFS = 128
@@ -176,6 +179,8 @@ typedef CUresult (*fn_cuMemsetD8Async)(CUdeviceptr dstDevice, unsigned char uc, 
 typedef CUresult (*fn_cuMemcpyHtoDAsync)(CUdeviceptr dstDevice, const void* srcHost, size_t ByteCount, CUstream hStream);
 typedef CUresult (*fn_cuMemcpyDtoH)(void* dstHost, CUdeviceptr srcDevice, size_t ByteCount);
 typedef CUresult (*fn_cuStreamSynchronize)(CUstream hStream);
+typedef CUresult (*fn_cuCtxSynchronize)(void);
+typedef CUresult (*fn_cuStreamIsCapturing)(CUstream hStream, int* captureStatus);
 typedef CUresult (*fn_cuCtxGetCurrent)(CUcontext* pctx);
 typedef CUresult (*fn_cuCtxGetDevice)(int32_t* dev);
 typedef CUresult (*fn_cuModuleLoadDataEx)(
@@ -504,6 +509,8 @@ typedef struct {
   fn_cuMemcpyHtoDAsync htod_async;
   fn_cuMemcpyDtoH dtoh;
   fn_cuStreamSynchronize stream_sync;
+  fn_cuCtxSynchronize ctx_sync;
+  fn_cuStreamIsCapturing stream_is_capturing;
   fn_cuCtxGetCurrent ctx_get_current;
   fn_cuCtxGetDevice ctx_get_device;
   CUresult (*ctx_push)(CUcontext);
@@ -2642,6 +2649,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_init(void) {
   g_drv.dtoh = (fn_cuMemcpyDtoH)dlsym(lib, "cuMemcpyDtoH_v2");
   if (!g_drv.dtoh) g_drv.dtoh = (fn_cuMemcpyDtoH)dlsym(lib, "cuMemcpyDtoH");
   g_drv.stream_sync = (fn_cuStreamSynchronize)dlsym(lib, "cuStreamSynchronize");
+  g_drv.ctx_sync = (fn_cuCtxSynchronize)dlsym(lib, "cuCtxSynchronize");
+  g_drv.stream_is_capturing = (fn_cuStreamIsCapturing)dlsym(lib, "cuStreamIsCapturing");
   g_drv.ctx_get_current = (fn_cuCtxGetCurrent)dlsym(lib, "cuCtxGetCurrent");
   g_drv.ctx_get_device = (fn_cuCtxGetDevice)dlsym(lib, "cuCtxGetDevice");
   g_drv.ctx_push = dlsym(lib, "cuCtxPushCurrent_v2");
@@ -2731,6 +2740,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_custom(
   g_drv.htod_async = (fn_cuMemcpyHtoDAsync)htod_async;
   g_drv.dtoh = (fn_cuMemcpyDtoH)dtoh;
   g_drv.stream_sync = (fn_cuStreamSynchronize)stream_sync;
+  g_drv.ctx_sync = NULL;
+  g_drv.stream_is_capturing = NULL;
   g_drv.ctx_get_current = NULL;
   g_drv.ctx_get_device = NULL;
   g_drv.mod_load_ex = NULL;
@@ -5021,6 +5032,74 @@ PARAKEET_EXPORT int32_t parakeet_cu_mem_free(uint64_t dptr) {
   return (int32_t)g_drv.mem_free((CUdeviceptr)dptr);
 }
 
+PARAKEET_EXPORT int32_t parakeet_cu_is_active(void) {
+  return t_rt.active ? 1 : 0;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_is_capturing(void) {
+  if (t_rt.gmode == 1) return 1;
+  if (g_drv.stream_is_capturing) {
+    CUstream s = parakeet_active_stream(&t_rt);
+    int status = 0;
+    if (g_drv.stream_is_capturing(s, &status) == 0 && status != 0) return 1;
+  }
+  return 0;
+}
+
+PARAKEET_EXPORT void parakeet_cu_invalidate_graphs(void) {
+  if (!pool_key_ok) return;
+  parakeet_pool* pool = pthread_getspecific(pool_key);
+  if (pool) parakeet_pool_invalidate_graphs(pool);
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_sync_streams(void) {
+  if (parakeet_cu_is_capturing()) return -2;
+  if (g_drv.stream_sync) {
+    parakeet_pool* pool = pool_key_ok ? pthread_getspecific(pool_key) : NULL;
+    CUstream pstream = pool ? pool->stream : NULL;
+    CUstream active = t_rt.compute_stream;
+    CUresult rc = 0;
+    if (active) {
+      rc = g_drv.stream_sync(active);
+      if (rc != 0) return (int32_t)rc;
+      if (pstream != active) {
+        rc = g_drv.stream_sync(pstream);
+        if (rc != 0) return (int32_t)rc;
+      }
+    } else {
+      rc = g_drv.stream_sync(pstream);
+      if (rc != 0) return (int32_t)rc;
+    }
+  }
+  if (g_drv.ctx_sync) {
+    CUresult rc = g_drv.ctx_sync();
+    if (rc != 0) return (int32_t)rc;
+  }
+  return 0;
+}
+
+PARAKEET_EXPORT int32_t parakeet_cu_free_in_ctx(uint64_t dptr, void* owner_ctx) {
+  if (!g_drv.mem_free) return -1;
+  if (!dptr) return 0;
+  CUcontext target_ctx = (CUcontext)owner_ctx;
+  CUcontext cur_ctx = NULL;
+  int pushed = 0;
+  if (target_ctx && g_drv.ctx_get_current && g_drv.ctx_push && g_drv.ctx_pop) {
+    if (g_drv.ctx_get_current(&cur_ctx) != 0 || cur_ctx != target_ctx) {
+      CUresult prc = g_drv.ctx_push(target_ctx);
+      if (prc != 0) return (int32_t)prc;
+      pushed = 1;
+      if (g_drv.ctx_sync) g_drv.ctx_sync();
+    }
+  }
+  CUresult rc = g_drv.mem_free((CUdeviceptr)dptr);
+  if (pushed) {
+    CUcontext popped;
+    g_drv.ctx_pop(&popped);
+  }
+  return (int32_t)rc;
+}
+
 PARAKEET_EXPORT int32_t parakeet_cu_host_alloc(void** out_ptr, size_t nbytes, uint32_t flags) {
   if (!g_drv.host_alloc || !out_ptr) return -1;
   void* ptr = NULL;
@@ -5509,6 +5588,16 @@ class NativeCudaRuntime:
     lib.parakeet_cu_mem_alloc.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t]
     lib.parakeet_cu_mem_free.restype = ctypes.c_int32
     lib.parakeet_cu_mem_free.argtypes = [ctypes.c_uint64]
+    lib.parakeet_cu_is_active.restype = ctypes.c_int32
+    lib.parakeet_cu_is_active.argtypes = []
+    lib.parakeet_cu_is_capturing.restype = ctypes.c_int32
+    lib.parakeet_cu_is_capturing.argtypes = []
+    lib.parakeet_cu_invalidate_graphs.restype = None
+    lib.parakeet_cu_invalidate_graphs.argtypes = []
+    lib.parakeet_cu_sync_streams.restype = ctypes.c_int32
+    lib.parakeet_cu_sync_streams.argtypes = []
+    lib.parakeet_cu_free_in_ctx.restype = ctypes.c_int32
+    lib.parakeet_cu_free_in_ctx.argtypes = [ctypes.c_uint64, ctypes.c_void_p]
     lib.parakeet_cu_host_alloc.restype = ctypes.c_int32
     lib.parakeet_cu_host_alloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint32]
     lib.parakeet_cu_host_free.restype = ctypes.c_int32
@@ -5516,6 +5605,99 @@ class NativeCudaRuntime:
     self.lib = lib
     self._tensor_map_cache = None
     self.dispatch_address = ctypes.cast(lib.parakeet_cu_dispatch, ctypes.c_void_p).value or 0
+    self._gilbert_lut_ctxs: dict[int, int] = {}
+    self._gilbert_luts = GilbertLutCache(
+      upload_device_fn=self._upload_gilbert_lut_on_device,
+      free_fn=self._free_gilbert_lut,
+      device_id_fn=self.current_device,
+      sync_fn=self._sync_before_gilbert_free,
+      invalidate_graphs_fn=self.invalidate_graphs,
+      is_capturing_fn=self.is_capturing,
+      is_active_fn=self.is_active,
+    )
+
+  def current_device(self) -> int:
+    """Return the active CUDA device ordinal (0 when no driver context is bound)."""
+    return int(self.lib.parakeet_cu_current_device())
+
+  def is_active(self) -> bool:
+    """Return True if a native CUDA dispatch call is currently active on this thread."""
+    return bool(self.lib.parakeet_cu_is_active())
+
+  def is_capturing(self) -> bool:
+    """Return True if CUDA graph recording/stream capture is currently active."""
+    return bool(self.lib.parakeet_cu_is_capturing())
+
+  def invalidate_graphs(self) -> None:
+    """Invalidate all cached CUDA graphs on the current thread's pool."""
+    self.lib.parakeet_cu_invalidate_graphs()
+
+  def _sync_before_gilbert_free(self) -> None:
+    rc = int(self.lib.parakeet_cu_sync_streams())
+    if rc != 0:
+      raise RuntimeError(f"CUDA synchronization failed before Gilbert LUT free (rc={rc})")
+
+  def _upload_gilbert_lut(self, host_lut: np.ndarray) -> int:
+    if self.is_capturing():
+      raise RuntimeError(
+        "Cannot allocate and upload a new Gilbert LUT during active CUDA graph capture; "
+        "warm the LUT cache before entering capture"
+      )
+    arr = np.ascontiguousarray(host_lut, dtype=np.int32)
+    dptr = self.mem_alloc(int(arr.nbytes))
+    try:
+      stream = self.get_compute_stream()
+      self.htod_async(dptr, int(arr.ctypes.data), int(arr.nbytes), stream)
+      # Synchronize upload stream before publishing dptr to the shared cache so other
+      # streams hitting the cache never read in-flight HtoD DMA memory.
+      rc = int(self.lib.parakeet_cu_sync_streams())
+      if rc != 0:
+        raise RuntimeError(f"CUDA stream sync failed after Gilbert LUT upload (rc={rc})")
+    except Exception:
+      self.mem_free(dptr)
+      raise
+    owner_ctx = int(self.lib.parakeet_cu_current_ctx())
+    if owner_ctx:
+      self._gilbert_lut_ctxs[dptr] = owner_ctx
+    return dptr
+
+  def _upload_gilbert_lut_on_device(self, host_lut: np.ndarray, device_id: int) -> int:
+    cur_dev = self.current_device()
+    if int(device_id) != cur_dev:
+      raise ValueError(
+        f"Gilbert LUT upload requested for device {device_id}, but active native CUDA context is on device {cur_dev}"
+      )
+    return self._upload_gilbert_lut(host_lut)
+
+  def _free_gilbert_lut(self, dptr: object) -> None:
+    if isinstance(dptr, int) and dptr:
+      owner_ctx = self._gilbert_lut_ctxs.get(dptr, 0)
+      rc = int(self.lib.parakeet_cu_free_in_ctx(int(dptr), ctypes.c_void_p(owner_ctx)))
+      if rc != 0:
+        raise RuntimeError(f"cuMemFree failed for Gilbert LUT (rc={rc})")
+      self._gilbert_lut_ctxs.pop(dptr, None)
+
+  def get_gilbert_lut(
+    self,
+    grid_m: int,
+    grid_n: int,
+    *,
+    cluster_m: int = 1,
+    cluster_n: int = 1,
+    device_id: int | None = None,
+  ) -> int:
+    """Return a cached device pointer to the packed ``int32`` Gilbert cluster LUT."""
+    return int(
+      self._gilbert_luts.get_device(grid_m, grid_n, cluster_m=cluster_m, cluster_n=cluster_n, device_id=device_id)
+    )
+
+  def gilbert_lut_stats(self) -> dict[str, int]:
+    """Return cache hit/miss/upload/byte counters for cached Gilbert LUT tables."""
+    return self._gilbert_luts.stats()
+
+  def clear_gilbert_luts(self, *, allow_active: bool = False, device_id: int | None = None) -> int:
+    """Safely free cached Gilbert LUT device tables; return freed byte count."""
+    return self._gilbert_luts.clear(allow_active=allow_active, device_id=device_id)
 
   def make_owner(self, dptr: int, cap: int, ctx, generation: int, device_id: int | None = None) -> _CBlockOwner:
     dev = self.lib.parakeet_cu_current_device() if device_id is None else device_id
@@ -5713,10 +5895,13 @@ class NativeCudaRuntime:
       raise RuntimeError(f"cuMemFreeHost failed (rc={rc})")
 
   def release_cached_arenas(self, *, allow_active: bool = False) -> int:
-    """Release idle cached GPU arenas, Split-K workspaces, freelist blocks, and TMA descriptors."""
+    """Release idle cached GPU arenas, Split-K workspaces, Gilbert LUTs, freelist blocks, and TMA descriptors."""
     if self._tensor_map_cache is not None:
       self._tensor_map_cache.clear()
-    return int(self.lib.parakeet_cu_release_cached(1 if allow_active else 0))
+    freed = int(self.lib.parakeet_cu_release_cached(1 if allow_active else 0))
+    if len(self._gilbert_luts) or self._gilbert_luts.pending_deferred_count:
+      freed += self._gilbert_luts.clear(allow_active=allow_active)
+    return freed
 
   def mem_info(self) -> tuple[int, int] | None:
     """Query live ``(free_bytes, total_bytes)`` via ``cuMemGetInfo``, or None."""

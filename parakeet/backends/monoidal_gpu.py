@@ -38,6 +38,7 @@ from .gpu_modern_mma import (
   select_modern_mma_kind,
 )
 from .gpu_pipeline import RingBufferPlan, emit_ring_buffer_decls, emit_ring_buffer_loop
+from .gpu_schedule import choose_l2_swizzle_group, emit_c_snake_tile_coords
 from .gpu_tma import (
   ClusterPlan,
   TmaStageOperand,
@@ -2646,6 +2647,7 @@ def _generate_cce_bwd(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate SRAM-recomputed Cut Cross-Entropy backward GPU kernel (outer vocab tiles)."""
   is_cuda = target == "cuda"
@@ -2659,13 +2661,16 @@ def _generate_cce_bwd(
 
   # 2D grid over (ceil(M / 128), ceil(N / 32)): saturates SMs even when V is small (e.g. V=65)!
   cce_m_chunk = 128
+  cce_elem_bytes = max(elt.bits // 8, 1)
+  cce_k_hint = int(plan.k_dim.value) if isinstance(plan.k_dim, ir.Const) else None
+  swizzle_group = choose_l2_swizzle_group(profile, cce_m_chunk, MONOID_BN, cce_elem_bytes, k_hint=cce_k_hint)
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   lines.append(f"  const {idx_t} parakeet_nb_n = (parakeet_N + {MONOID_BN - 1}) / {MONOID_BN};")
-  lines.append("  const " + idx_t + " parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
-  lines.append("  const " + idx_t + " parakeet_blk_m = parakeet_blk / parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_nb_m = (parakeet_M + {cce_m_chunk - 1}) / {cce_m_chunk};")
+  emit_c_snake_tile_coords("parakeet_blk", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
   lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {MONOID_BN};")
   lines.append(f"  const {idx_t} parakeet_m_start = parakeet_blk_m * {cce_m_chunk};")
   lines.append(
@@ -2950,6 +2955,7 @@ def _generate_cce_bwd(
         "tm": 1,
         "tn": 1,
         "threads": MONOID_THREADS,
+        "swizzle_group": swizzle_group,
         "shape": shape_meta,
       }
     },
@@ -6507,6 +6513,7 @@ def _generate_cce_bwd_matrix_unit(
   em: CFamilyEmitter,
   prelude: str,
   max_buffers: int | None,
+  profile: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generate CUDA TF32 ``mma.sync`` Cut Cross-Entropy backward kernel (32x32, 4 warps)."""
   bm, bn, bk, threads = 32, 32, 32, 128
@@ -6517,13 +6524,15 @@ def _generate_cce_bwd_matrix_unit(
 
   scalars, bufs = _prepare_kernel_args(free, target, em, max_buffers)
 
+  cce_k_hint = int(plan.k_dim.value) if isinstance(plan.k_dim, ir.Const) else None
+  swizzle_group = choose_l2_swizzle_group(profile, cce_m_chunk, bn, 4, k_hint=cce_k_hint)
   lines, idx_t, sh_qual, barrier, _ = _emit_header(em, target, prelude, scalars, bufs, need_atomic_f32=True)
   lines.append(f"  const {idx_t} parakeet_M = ({idx_t})({em.expr(plan.m_dim)});")
   lines.append(f"  const {idx_t} parakeet_N = ({idx_t})({em.expr(plan.n_dim)});")
   lines.append(f"  const {idx_t} parakeet_K = ({idx_t})({em.expr(plan.k_dim)});")
   lines.append(f"  const {idx_t} parakeet_nb_n = (parakeet_N + {bn - 1}) / {bn};")
-  lines.append(f"  const {idx_t} parakeet_blk_n = parakeet_blk % parakeet_nb_n;")
-  lines.append(f"  const {idx_t} parakeet_blk_m = parakeet_blk / parakeet_nb_n;")
+  lines.append(f"  const {idx_t} parakeet_nb_m = (parakeet_M + {cce_m_chunk - 1}) / {cce_m_chunk};")
+  emit_c_snake_tile_coords("parakeet_blk", "parakeet_nb_m", "parakeet_nb_n", idx_t, swizzle_group, lines)
   lines.append(f"  const {idx_t} parakeet_j0 = parakeet_blk_n * {bn};")
   lines.append(f"  const {idx_t} parakeet_m_start = parakeet_blk_m * {cce_m_chunk};")
   lines.append(
@@ -6862,6 +6871,7 @@ def _generate_cce_bwd_matrix_unit(
         "tn": 1,
         "threads": threads,
         "matrix_unit": "wmma",
+        "swizzle_group": swizzle_group,
         "shape": shape_meta,
       }
     },
@@ -6936,8 +6946,8 @@ def generate_monoidal_gpu_kernel(
     return _generate_monoid_lse(loop, plan, free, target, em, prelude, max_buffers)
   if plan.kind == "cce_bwd":
     if use_mm and target == "cuda":
-      return _generate_cce_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers)
-    return _generate_cce_bwd(loop, plan, free, target, em, prelude, max_buffers)
+      return _generate_cce_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+    return _generate_cce_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
   return None
 
 

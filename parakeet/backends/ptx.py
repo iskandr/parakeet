@@ -31,6 +31,7 @@ from ..transforms.lowering import identity as fold_identity
 from ..transforms.tiling import FoldMonoidInfo, analyze_fold_monoid
 from .cfamily import defined_vars, used_vars
 from .device import KernelPlan
+from .gpu_schedule import choose_l2_swizzle_group, emit_ptx_snake_tile_coords
 from .monoid_reduce_gpu import (
   CUDA_ATOMIC_CAS_TYPES,
   CUDA_ATOMIC_INT_TYPES,
@@ -5288,6 +5289,14 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   n_r = em._to_i64(em.expr(stplan.shape[-1]), stplan.shape[-1].type)
   k_r = em._to_i64(em.expr(stplan.reduce.shape[0]), stplan.reduce.shape[0].type)
 
+  swizzle_raw = tiled_meta.get("swizzle_group")
+  if swizzle_raw is not None:
+    swizzle_group = int(swizzle_raw)
+  else:
+    ptx_elem_bytes = max((int(lay["itemsize"]) for lay in stage_layouts), default=4)
+    ptx_k_hint = int(stplan.reduce.shape[0].value) if isinstance(stplan.reduce.shape[0], ir.Const) else None
+    swizzle_group = choose_l2_swizzle_group(None, bm, bn, ptx_elem_bytes, k_hint=ptx_k_hint)
+
   n_pad, nb_n = em.new_b64(), em.new_b64()
   m_pad, nb_m = em.new_b64(), em.new_b64()
   em.emit(f"add.s64 {n_pad}, {n_r}, {bn - 1};", defs=(n_pad,), uses=(n_r,))
@@ -5296,12 +5305,15 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
   em.emit(f"shr.s64 {nb_m}, {m_pad}, {bm_shift};", defs=(nb_m,), uses=(m_pad,))
 
   if len(stplan.shape) > 2:
-    tiles_per_b = em.new_b64()
+    tiles_mn = em.new_b64()
     bflat = em.new_b64()
-    tile_id_r = em.new_b64()
-    em.emit(f"mul.lo.s64 {tiles_per_b}, {nb_m}, {nb_n};", defs=(tiles_per_b,), uses=(nb_m, nb_n))
-    em.emit(f"div.s64 {bflat}, {blk_r}, {tiles_per_b};", defs=(bflat,), uses=(blk_r, tiles_per_b))
-    em.emit(f"rem.s64 {tile_id_r}, {blk_r}, {tiles_per_b};", defs=(tile_id_r,), uses=(blk_r, tiles_per_b))
+    bflat_tiles = em.new_b64()
+    tile_blk = em.new_b64()
+    em.emit(f"mul.lo.s64 {tiles_mn}, {nb_m}, {nb_n};", defs=(tiles_mn,), uses=(nb_m, nb_n))
+    em.emit(f"div.s64 {bflat}, {blk_r}, {tiles_mn};", defs=(bflat,), uses=(blk_r, tiles_mn))
+    em.emit(f"mul.lo.s64 {bflat_tiles}, {bflat}, {tiles_mn};", defs=(bflat_tiles,), uses=(bflat, tiles_mn))
+    em.emit(f"sub.s64 {tile_blk}, {blk_r}, {bflat_tiles};", defs=(tile_blk,), uses=(blk_r, bflat_tiles))
+    blk_m, blk_n = emit_ptx_snake_tile_coords(em, tile_blk, nb_m, nb_n, swizzle_group)
     batch_dims = stplan.shape[:-2]
     batch_vars = stplan.index[:-2]
     for b_idx in range(len(batch_dims) - 1, 0, -1):
@@ -5314,42 +5326,7 @@ def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "s
     bv0_r = em.ensure_var_reg(batch_vars[0])
     em.emit(f"mov.b64 {bv0_r}, {bflat};", defs=(bv0_r,), uses=(bflat,))
   else:
-    tile_id_r = blk_r
-
-  if "swizzle_group" in tiled_meta:
-    swizzle_group = int(tiled_meta["swizzle_group"])
-  else:
-    m_est = int(stplan.shape[-2].value) if isinstance(stplan.shape[-2], ir.Const) else None
-    n_est = int(stplan.shape[-1].value) if isinstance(stplan.shape[-1], ir.Const) else None
-    if m_est is not None and n_est is not None and (m_est // bm) >= 16 and (n_est // bn) >= 16:
-      swizzle_group = 8
-    else:
-      swizzle_group = 4
-
-  blk_m, blk_n = em.new_b64(), em.new_b64()
-  if swizzle_group > 1:
-    grp_sz, grp_id, in_grp = em.new_b64(), em.new_b64(), em.new_b64()
-    first_m, rem_m, cur_gm = em.new_b64(), em.new_b64(), em.new_b64()
-    bn_raw, loc_m = em.new_b64(), em.new_b64()
-    g_odd, nb_n_m1, bn_rev = em.new_b64(), em.new_b64(), em.new_b64()
-    p_odd = em.new_pred()
-    em.emit(f"mul.lo.s64 {grp_sz}, {nb_n}, {swizzle_group};", defs=(grp_sz,), uses=(nb_n,))
-    em.emit(f"div.s64 {grp_id}, {tile_id_r}, {grp_sz};", defs=(grp_id,), uses=(tile_id_r, grp_sz))
-    em.emit(f"rem.s64 {in_grp}, {tile_id_r}, {grp_sz};", defs=(in_grp,), uses=(tile_id_r, grp_sz))
-    em.emit(f"mul.lo.s64 {first_m}, {grp_id}, {swizzle_group};", defs=(first_m,), uses=(grp_id,))
-    em.emit(f"sub.s64 {rem_m}, {nb_m}, {first_m};", defs=(rem_m,), uses=(nb_m, first_m))
-    em.emit(f"min.s64 {cur_gm}, {rem_m}, {swizzle_group};", defs=(cur_gm,), uses=(rem_m,))
-    em.emit(f"div.s64 {bn_raw}, {in_grp}, {cur_gm};", defs=(bn_raw,), uses=(in_grp, cur_gm))
-    em.emit(f"rem.s64 {loc_m}, {in_grp}, {cur_gm};", defs=(loc_m,), uses=(in_grp, cur_gm))
-    em.emit(f"add.s64 {blk_m}, {first_m}, {loc_m};", defs=(blk_m,), uses=(first_m, loc_m))
-    em.emit(f"and.b64 {g_odd}, {grp_id}, 1;", defs=(g_odd,), uses=(grp_id,))
-    em.emit(f"setp.ne.s64 {p_odd}, {g_odd}, 0;", defs=(p_odd,), uses=(g_odd,))
-    em.emit(f"sub.s64 {nb_n_m1}, {nb_n}, 1;", defs=(nb_n_m1,), uses=(nb_n,))
-    em.emit(f"sub.s64 {bn_rev}, {nb_n_m1}, {bn_raw};", defs=(bn_rev,), uses=(nb_n_m1, bn_raw))
-    em.emit(f"selp.s64 {blk_n}, {bn_rev}, {bn_raw}, {p_odd};", defs=(blk_n,), uses=(bn_rev, bn_raw, p_odd))
-  else:
-    em.emit(f"div.s64 {blk_m}, {tile_id_r}, {nb_n};", defs=(blk_m,), uses=(tile_id_r, nb_n))
-    em.emit(f"rem.s64 {blk_n}, {tile_id_r}, {nb_n};", defs=(blk_n,), uses=(tile_id_r, nb_n))
+    blk_m, blk_n = emit_ptx_snake_tile_coords(em, blk_r, nb_m, nb_n, swizzle_group)
 
   i0_r, j0_r = em.new_b64(), em.new_b64()
   em.emit(f"shl.b64 {i0_r}, {blk_m}, {bm_shift};", defs=(i0_r,), uses=(blk_m,))
