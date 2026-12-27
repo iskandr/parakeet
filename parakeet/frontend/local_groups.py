@@ -5,12 +5,15 @@ import ast
 import numpy as np
 
 from ..errors import TypeInferenceError, UnsupportedError
+from ..lib.adverbs import parfor, scatter_reduce
 from ..ndtypes import UInt64
+from ..prims import ctz, popcount
 from ..syntax import ir, ops
 from ..syntax.ops import ONE, ZERO, I
 from . import byte_keys, local_sets
 
 _SIGN_BIT_U64 = ir.Const(1 << 63, UInt64)
+_DIRECT_MAX_SPAN = 262144
 
 
 class GroupMap:
@@ -37,10 +40,28 @@ class BucketWriter:
 
 
 class Entries:
-  def __init__(self, keys, offsets, values, permutation, slots, tuple_keys, *, perm_builder=None):
+  def __init__(
+    self,
+    keys,
+    offsets,
+    values,
+    permutation,
+    slots,
+    tuple_keys,
+    *,
+    perm_builder=None,
+    direct_map=None,
+    direct_min=None,
+    direct_span=None,
+    direct_signed=False,
+  ):
     self.keys, self.offsets, self.values, self.permutation, self.slots = keys, offsets, values, permutation, slots
     self.tuple_keys = tuple_keys
     self._perm_builder = perm_builder
+    self.direct_map = direct_map
+    self.direct_min = direct_min
+    self.direct_span = direct_span
+    self.direct_signed = direct_signed
 
   def get_permutation(self, el):
     if self.permutation is not None:
@@ -138,6 +159,48 @@ def _find(columns, slots, words):
   return -1
 
 
+def _find_single_signed(col, slots, direct_map, direct_min, direct_span, word):
+  if direct_span > 0:
+    u = np.uint64(np.int64(word)) ^ np.uint64(1 << 63)
+    if u >= direct_min:
+      diff = u - direct_min
+      if diff < np.uint64(direct_span):
+        return direct_map[np.int64(diff)]
+    return -1
+  return _find((col,), slots, (word,))
+
+
+def _find_single_unsigned(col, slots, direct_map, direct_min, direct_span, word):
+  if direct_span > 0:
+    u = np.uint64(word)
+    if u >= direct_min:
+      diff = u - direct_min
+      if diff < np.uint64(direct_span):
+        return direct_map[np.int64(diff)]
+    return -1
+  return _find((col,), slots, (word,))
+
+
+def _build_direct_or_hash_single(unique_u, unique_k):
+  nu = len(unique_k)
+  if nu == 0:
+    return np.empty(0, dtype=np.int64), np.uint64(0), np.int64(0), np.zeros(2, dtype=np.int64)
+  ku_min = np.min(unique_u)
+  ku_max = np.max(unique_u)
+  k_diff = ku_max - ku_min
+  limit = 4 * nu if 4 * nu > 65536 else 65536
+  if k_diff < np.uint64(262144) and (np.int64(k_diff) + 1) <= limit:
+    k_span = np.int64(k_diff) + 1
+    dmap = np.full(k_span, -1, dtype=np.int64)
+
+    def _fill_dmap(r):
+      dmap[np.int64(unique_u[r] - ku_min)] = r
+
+    parfor(_fill_dmap, nu)
+    return dmap, ku_min, k_span, np.empty(0, dtype=np.int64)
+  return np.empty(0, dtype=np.int64), np.uint64(0), np.int64(0), _index((unique_k,))
+
+
 def _bit_width_u64(x):
   w = 0
   v = x
@@ -163,6 +226,140 @@ def _set_order_single(ku, vu, kcol, vcol):
     return np.argsort(comp, kind="mergesort")
   order0 = np.argsort(vcol, kind="mergesort")
   return order0[np.argsort(kcol[order0], kind="mergesort")]
+
+
+def _build_set_single(ku, vu, kcol, vcol, k_signed, v_signed):
+  n = len(ku)
+  if n == 0:
+    empty_k = np.empty(0, dtype=kcol.dtype)
+    empty_v = np.empty(0, dtype=vcol.dtype)
+    empty_i = np.empty(0, dtype=np.int64)
+    return (
+      empty_k,
+      np.zeros(1, dtype=np.int64),
+      empty_v,
+      empty_i,
+      np.uint64(0),
+      np.int64(0),
+      np.zeros(2, dtype=np.int64),
+      False,
+      empty_i,
+      empty_i,
+    )
+  ku_min = np.min(ku)
+  ku_max = np.max(ku)
+  vu_min = np.min(vu)
+  vu_max = np.max(vu)
+  k_diff = ku_max - ku_min
+  v_diff = vu_max - vu_min
+  k_limit = n if n > 65536 else 65536
+  if k_diff < np.uint64(262144) and v_diff < np.uint64(64) and (np.int64(k_diff) + 1) <= k_limit:
+    k_span = np.int64(k_diff) + 1
+    k_offs = (ku - ku_min).astype(np.int64)
+    v_bits_arr = np.uint64(1) << (vu - vu_min)
+    masks = scatter_reduce(k_span, k_offs, v_bits_arr, op="bitor", init=np.uint64(0))
+    nonempty = np.nonzero(masks != np.uint64(0))[0]
+    nu = len(nonempty)
+    u_masks = masks[nonempty]
+    u_counts = popcount(u_masks).astype(np.int64)
+    offsets = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(u_counts)))
+    total_vals = offsets[nu]
+    unique_k = np.empty(nu, dtype=kcol.dtype)
+    values = np.empty(total_vals, dtype=vcol.dtype)
+    dmap = np.full(k_span, -1, dtype=np.int64)
+    sign_bit = np.uint64(1 << 63)
+
+    def _unpack_bucket(r):
+      k_off = nonempty[r]
+      dmap[k_off] = r
+      ku_val = ku_min + np.uint64(k_off)
+      if k_signed:
+        unique_k[r] = np.int64(ku_val ^ sign_bit)
+      else:
+        unique_k[r] = ku_val
+      m = u_masks[r]
+      pos = offsets[r]
+      while m != np.uint64(0):
+        b = np.uint64(ctz(m))
+        vu_val = vu_min + b
+        if v_signed:
+          values[pos] = np.int64(vu_val ^ sign_bit)
+        else:
+          values[pos] = vu_val
+        pos = pos + 1
+        m = m & (m - np.uint64(1))
+
+    parfor(_unpack_bucket, nu)
+    return (
+      unique_k,
+      offsets,
+      values,
+      dmap,
+      ku_min,
+      k_span,
+      np.empty(0, dtype=np.int64),
+      True,
+      nonempty,
+      np.empty(0, dtype=np.int64),
+    )
+
+  # General fallback: composite uint64 radix sort (or 2-pass sort on bit-width overflow)
+  k_bits = _bit_width_u64(k_diff)
+  v_bits = _bit_width_u64(v_diff)
+  if v_bits < 64 and (k_bits + v_bits) <= 64:
+    v_shift = np.uint64(v_bits)
+    comp = ((ku - ku_min) << v_shift) | (vu - vu_min)
+    order = np.argsort(comp, kind="mergesort")
+  else:
+    order0 = np.argsort(vcol, kind="mergesort")
+    order = order0[np.argsort(kcol[order0], kind="mergesort")]
+  s_k = kcol[order]
+  s_v = vcol[order]
+  prev_i = np.maximum(np.arange(n, dtype=np.int64) - 1, 0)
+  diff_kv = (np.arange(n, dtype=np.int64) == 0) | (s_k != s_k[prev_i]) | (s_v != s_v[prev_i])
+  keep = np.nonzero(diff_kv)[0]
+  ord_k = s_k[keep]
+  values = s_v[keep]
+  nk = len(keep)
+  prev_k = np.maximum(np.arange(nk, dtype=np.int64) - 1, 0)
+  diff_k = (np.arange(nk, dtype=np.int64) == 0) | (ord_k != ord_k[prev_k])
+  starts = np.nonzero(diff_k)[0]
+  unique_k = ord_k[starts]
+  end_arr = np.empty(1, dtype=np.int64)
+  end_arr[0] = nk
+  offsets = np.concatenate((starts, end_arr))
+  nu = len(unique_k)
+  d_limit = 4 * nu if 4 * nu > 65536 else 65536
+  if nu > 0 and k_diff < np.uint64(262144) and (np.int64(k_diff) + 1) <= d_limit:
+    k_span = np.int64(k_diff) + 1
+    dmap = np.full(k_span, -1, dtype=np.int64)
+    sign_bit = np.uint64(1 << 63)
+
+    def _fill_dmap_fb(r):
+      uk = unique_k[r]
+      uu = (np.uint64(np.int64(uk)) ^ sign_bit) if k_signed else np.uint64(uk)
+      dmap[np.int64(uu - ku_min)] = r
+
+    parfor(_fill_dmap_fb, nu)
+    slots = np.empty(0, dtype=np.int64)
+    d_min = ku_min
+    d_span = k_span
+  else:
+    dmap = np.empty(0, dtype=np.int64)
+    d_min = np.uint64(0)
+    d_span = np.int64(0)
+    slots = _index((unique_k,))
+  return unique_k, offsets, values, dmap, d_min, d_span, slots, False, order, keep
+
+
+def _bitmask_perm(ku, ku_min, nonempty, k_span):
+  n = len(ku)
+  if len(nonempty) == 0:
+    return np.empty(0, dtype=np.int64)
+  k_offs = (ku - ku_min).astype(np.int64)
+  first_at_off = scatter_reduce(k_span, k_offs, np.arange(n, dtype=np.int64), op="min", init=n)
+  first_seen = first_at_off[nonempty]
+  return np.argsort(first_seen, kind="mergesort")
 
 
 def _ordered_u64_arr(el, arr):
@@ -208,15 +405,41 @@ def _layout(el, g, perm_block, perm_scope, perm_par_depth):
 
     return el.nonzero1d(el.delayed(ops.Bool, ordered_cols[0].shape, boundary))
 
-  if g.factory is set:
-    if len(keys) == 1:
-      ku = _ordered_u64_arr(el, keys[0])
-      vu = _ordered_u64_arr(el, vals)
-      order = local_sets._call(el, _set_order_single, ku, vu, keys[0], vals)
-    else:
-      order = _argsort_1d(el, vals)
-      for col in reversed(keys):
-        order = reorder(order, col)
+  direct_map = None
+  direct_min = None
+  direct_span = None
+  direct_signed = False
+  perm_used_bitmask = None
+  perm_aux1 = None
+  perm_aux2 = None
+
+  if g.factory is set and len(keys) == 1 and g.schema[0] != "bytes":
+    ku = _ordered_u64_arr(el, keys[0])
+    vu = _ordered_u64_arr(el, vals)
+    k_signed = keys[0].elt.kind == "i"
+    v_signed = vals.elt.kind == "i"
+    (
+      unique_k,
+      offsets,
+      values,
+      direct_map,
+      direct_min,
+      direct_span,
+      slots,
+      perm_used_bitmask,
+      perm_aux1,
+      perm_aux2,
+    ) = local_sets._call(el, _build_set_single, ku, vu, keys[0], vals, el.lift(k_signed), el.lift(v_signed))
+    unique = (unique_k,)
+    direct_signed = k_signed
+    perm_mode = "set_single"
+    perm_order = None
+    perm_keep = None
+    perm_starts = None
+  elif g.factory is set:
+    order = _argsort_1d(el, vals)
+    for col in reversed(keys):
+      order = reorder(order, col)
     allcols = tuple(el.as_concrete(el.getitem(col, order)) for col in (*keys, vals))
 
     def different(ix):
@@ -234,6 +457,7 @@ def _layout(el, g, perm_block, perm_scope, perm_par_depth):
     end = el.alloc_array(I, (ONE,), label="postings_end")
     el.emit(ir.Store(end.buf, ZERO, values.shape[0]))
     offsets = npimpl.concatenate(el, (starts, end))
+    slots = local_sets._call(el, _index, unique)
     perm_mode = "set_min"
     perm_order = order
     perm_keep = keep
@@ -255,11 +479,16 @@ def _layout(el, g, perm_block, perm_scope, perm_par_depth):
 
       values = el.call(segmented_reduce, ["add", RaggedArray(values, offsets)], {})
       offsets = None
+    if len(keys) == 1 and g.schema[0] != "bytes":
+      ku_u = _ordered_u64_arr(el, unique[0])
+      direct_map, direct_min, direct_span, slots = local_sets._call(el, _build_direct_or_hash_single, ku_u, unique[0])
+      direct_signed = keys[0].elt.kind == "i"
+    else:
+      slots = local_sets._call(el, _index, unique)
     perm_mode = "starts"
     perm_order = order
     perm_keep = None
     perm_starts = starts
-  slots = local_sets._call(el, _index, unique)
   perm_offsets = offsets
 
   def _build_perm(cur_el):
@@ -270,9 +499,21 @@ def _layout(el, g, perm_block, perm_scope, perm_par_depth):
     def _emit_perm():
       if perm_mode == "starts":
         first_seen = cur_el.as_concrete(cur_el.getitem(perm_order, perm_starts))
-      else:
-        ord_d = cur_el.as_concrete(cur_el.getitem(perm_order, perm_keep))
-        first_seen = cur_el.call(_seg_reduce, ["min", _Ragged(ord_d, perm_offsets)], {})
+        return _argsort(cur_el, first_seen)
+      if perm_mode == "set_single":
+
+        def _perm_single(used_bm, aux1, aux2, ku_arr, d_min, d_span, p_offs):
+          if used_bm:
+            return _bitmask_perm(ku_arr, d_min, aux1, d_span)
+          ord_d = aux1[aux2]
+          fs = _seg_reduce("min", _Ragged(ord_d, p_offs))
+          return np.argsort(fs, kind="mergesort")
+
+        return local_sets._call(
+          cur_el, _perm_single, perm_used_bitmask, perm_aux1, perm_aux2, ku, direct_min, direct_span, perm_offsets
+        )
+      ord_d = cur_el.as_concrete(cur_el.getitem(perm_order, perm_keep))
+      first_seen = cur_el.call(_seg_reduce, ["min", _Ragged(ord_d, perm_offsets)], {})
       return _argsort(cur_el, first_seen)
 
     if perm_block is cur_el.block or id(perm_block) in cur_el._enclosing_blocks:
@@ -286,7 +527,19 @@ def _layout(el, g, perm_block, perm_scope, perm_par_depth):
       return entries.permutation
     return _emit_perm()
 
-  entries = Entries(unique, offsets, values, None, slots, g.schema[0], perm_builder=_build_perm)
+  entries = Entries(
+    unique,
+    offsets,
+    values,
+    None,
+    slots,
+    g.schema[0],
+    perm_builder=_build_perm,
+    direct_map=direct_map,
+    direct_min=direct_min,
+    direct_span=direct_span,
+    direct_signed=direct_signed,
+  )
   return entries
 
 
@@ -335,6 +588,11 @@ def lookup(el, g, key):
     raise el.error(TypeInferenceError, "defaultdict lookup needs integer keys")
   if g.schema is None:
     return entries, ir.Const(-1, I)
+  if entries.direct_map is not None and len(words) == 1:
+    finder = _find_single_signed if entries.direct_signed else _find_single_unsigned
+    return entries, local_sets._call(
+      el, finder, entries.keys[0], entries.slots, entries.direct_map, entries.direct_min, entries.direct_span, words[0]
+    )
   return entries, local_sets._call(el, _find, entries.keys, entries.slots, words)
 
 
