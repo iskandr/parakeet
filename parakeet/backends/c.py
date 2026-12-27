@@ -395,7 +395,7 @@ class HostEmitter(CFamilyEmitter):
     return True
 
   def _hoist_simd_select_math(self, root: ir.Expr, out: list[str], pad: str) -> dict[int, str]:
-    """Hoist pure float32 ``parakeet_simd_{exp,log,tanh}f`` calls out of ternary ``select``
+    """Hoist pure float32/float64 ``parakeet_simd_{exp,log,tanh}[f]`` calls out of ternary ``select``
     branches inside SIMD loops so GCC and Clang can vectorize without short-circuit CFGs."""
     hoisted: dict[int, str] = {}
     if self._simd_depth <= 0:
@@ -413,7 +413,7 @@ class HostEmitter(CFamilyEmitter):
         if (
           in_branch
           and e.op in self._SIMD_SELECT_MATH_OPS
-          and e.type.name == "float32"
+          and e.type.name in ("float32", "float64")
           and id(e) not in hoisted
           and all(self._is_pure_speculative_math_arg(a) for a in e.args)
         ):
@@ -426,7 +426,8 @@ class HostEmitter(CFamilyEmitter):
             self._hoisted_exprs = saved
           tmp = f"_sm_{self._hoist_counter}"
           self._hoist_counter += 1
-          out.append(f"{pad}float {tmp} = {rhs};")
+          ctype = "float" if e.type.name == "float32" else "double"
+          out.append(f"{pad}{ctype} {tmp} = {rhs};")
           hoisted[id(e)] = tmp
       elif isinstance(e, ir.Cast):
         _visit(e.arg, in_branch)
@@ -444,6 +445,8 @@ class HostEmitter(CFamilyEmitter):
   def math_fn(self, op: str, t: ScalarType) -> str:
     if t.name == "float32" and op in ("exp", "tanh", "log"):
       return f"parakeet_simd_{op}f"
+    if t.name == "float64" and op in ("exp", "tanh", "log"):
+      return f"parakeet_simd_{op}"
     return super().math_fn(op, t)
 
   _UNSAFE_EAGER_OPS = frozenset({"div", "floordiv", "mod", "fmod", "pow", "lshift", "rshift"})

@@ -11,7 +11,7 @@ from ..ndtypes import Bool, Int64, UInt64, join
 from ..syntax import ops
 from ..syntax.ir import Assign, Break, Const, Expr, If, RtCall, Store, Var, While
 from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, isub
-from ..syntax.values import ArrayVal, describe
+from ..syntax.values import CHEAP_COST, ArrayVal, describe
 from .core import method, register
 
 _DTYPE_TAG = {
@@ -93,11 +93,15 @@ def searchsorted(el, a, v, side="left", sorter=None):
   if v_arr.buf is None and v_arr.cost > 24:
     v_arr = el.as_concrete(v_arr)
   el.consume(v_arr)
+  roots = el.union_roots(el.get_roots(a_arr), el.get_roots(v_arr))
+  if srt is not None:
+    roots = el.union_roots(roots, el.get_roots(srt))
   return el.delayed(
     Int64,
     v_arr.shape,
     lambda idx: _searchsorted_scalar(el, a_arr, el.elem(v_arr, idx), right, srt),
-    cost=16,
+    roots=roots,
+    cost=CHEAP_COST + 1,
   )
 
 

@@ -3096,7 +3096,13 @@ def digitize(el, x, bins, right=False):
   if isinstance(x, Expr) or (isinstance(x, ArrayVal) and x.rank == 0):
     return el.tmp(_one(el.as_scalar(x, "x")), "dig")
   x_arr = _use(el, _arr(el, x, "x"))
-  return el.delayed(Int64, x_arr.shape, lambda idx: _one(el.elem(x_arr, idx)), cost=20)
+  return el.delayed(
+    Int64,
+    x_arr.shape,
+    lambda idx: _one(el.elem(x_arr, idx)),
+    roots=el.union_roots(el.get_roots(b), el.get_roots(x_arr)),
+    cost=CHEAP_COST + 1,
+  )
 
 
 _QUANTILE_METHODS = frozenset({"linear", "lower", "higher", "midpoint", "nearest"})
@@ -3796,7 +3802,8 @@ def interp(el, x, xp, fp, left=None, right=None, period=None):
   if isinstance(x, Expr) or (isinstance(x, ArrayVal) and x.rank == 0):
     return el.tmp(_one(el.as_scalar(x, "x")), "interp")
   x_arr = _use(el, _arr(el, x, "x"))
-  return el.delayed(Float64, x_arr.shape, lambda idx: _one(el.elem(x_arr, idx)), cost=24)
+  roots = el.union_roots(el.union_roots(el.get_roots(xp_arr), el.get_roots(fp_arr)), el.get_roots(x_arr))
+  return el.delayed(Float64, x_arr.shape, lambda idx: _one(el.elem(x_arr, idx)), roots=roots, cost=CHEAP_COST + 1)
 
 
 @register(np.isin)
@@ -3830,7 +3837,13 @@ def isin(el, element, test_elements, assume_unique=False, invert=False, kind=Non
     el.emit(If(in_b, tblk, []))
     return ops.lnot(hit_v) if inv else hit_v
 
-  return el.delayed(Bool, el_arr.shape, _hit, cost=20)
+  return el.delayed(
+    Bool,
+    el_arr.shape,
+    _hit,
+    roots=el.union_roots(el.get_roots(el_arr), el.get_roots(test_sorted)),
+    cost=CHEAP_COST + 1,
+  )
 
 
 def _select_seq(el, v, what: str) -> list | None:
