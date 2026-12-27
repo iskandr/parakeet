@@ -210,6 +210,21 @@ def test_for_and_while_break_continue_float_carry_ad():
   _, tan_wc = par.jvp(f_while_continue_and_break, (x,), (dx,))
   np.testing.assert_allclose(tan_wc, np.sum(g_wc * dx), rtol=1e-10)
 
+  def f_for_early_return(a):
+    acc = 0.0
+    for i in range(len(a)):
+      if a[i] < 0.0:
+        return acc + 3.0 * a[i]
+      acc = acc + a[i] * a[i]
+    return acc
+
+  g_ret = par.grad(f_for_early_return)(x)
+  # i=0(1)->+1, i=1(2)->+4, i=2(-1<0)->early return acc + 3*x[2]
+  np.testing.assert_allclose(g_ret, [2.0, 4.0, 3.0, 0.0, 0.0, 0.0], rtol=1e-10)
+  val_ret, tan_ret = par.jvp(f_for_early_return, (x,), (dx,))
+  np.testing.assert_allclose(val_ret, 1.0 + 4.0 - 3.0, rtol=1e-10)
+  np.testing.assert_allclose(tan_ret, np.sum(g_ret * dx), rtol=1e-10)
+
 
 def test_local_if_branch_local_index_grad():
   """Local ssa.If inside Map/Reduce whose branch computes a local gather index differentiates cleanly."""

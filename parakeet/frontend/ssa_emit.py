@@ -774,6 +774,98 @@ def _analyze_buf_mutation_and_obs(
   return frozenset(mutated), stmt_pos, last_obs
 
 
+def _find_cond_escaping_scalars(
+  fn: ir.Function,
+  param_scalars: set[int],
+  pure_int_aliases: set[int],
+) -> list[ir.Var]:
+  """Find non-parameter scalar variables defined only conditionally inside ``If``/``ForRange``/``While``
+  blocks and referenced outside their defining branch/loop (e.g. early-return result slots)."""
+  result_uids: set[int] = set()
+  for r in fn.results:
+    r_exprs = (r.offset, *r.shape, *(r.strides or ())) if isinstance(r, ir.ArrayResult) else (r,)
+    for re in r_exprs:
+      for x in ir.walk_expr(re):
+        if isinstance(x, ir.Var) and not isinstance(x.type, BufType):
+          result_uids.add(x.uid)
+
+  def _uses_in_stmts(stmts: list[ir.Stmt]) -> set[int]:
+    out_u: set[int] = set()
+    for st in ir.walk_stmts(stmts):
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and not isinstance(x.type, BufType):
+            out_u.add(x.uid)
+    return out_u
+
+  def _stmt_scalar_defs(st: ir.Stmt) -> set[int]:
+    return {v.uid for v in ir.stmt_defs(st) if not isinstance(v.type, BufType)}
+
+  def _cond_defs_in(stmts: list[ir.Stmt]) -> dict[int, ir.Var]:
+    defs: dict[int, ir.Var] = {}
+    for st in stmts:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+        defs.setdefault(st.var.uid, st.var)
+      elif isinstance(st, ir.If):
+        defs.update(_cond_defs_in(st.then))
+        defs.update(_cond_defs_in(st.orelse))
+      elif isinstance(st, (ir.ForRange, ir.While)):
+        defs.update(_cond_defs_in(st.body))
+    return defs
+
+  seeds: dict[int, ir.Var] = {}
+
+  def _walk(
+    block: list[ir.Stmt],
+    must_def: set[int],
+    after_uses: set[int],
+    *,
+    in_loop: bool = False,
+  ) -> set[int]:
+    n = len(block)
+    stmt_uses = [_uses_in_stmts([st]) for st in block]
+    suffix_uses: list[set[int]] = [set() for _ in range(n + 1)]
+    suffix_uses[n] = set(after_uses)
+    for idx in range(n - 1, -1, -1):
+      suffix_uses[idx] = suffix_uses[idx + 1] | stmt_uses[idx]
+    prefix_uses: set[int] = set()
+
+    cur_md = set(must_def)
+    for idx, st in enumerate(block):
+      if isinstance(st, ir.If):
+        # Statements outside this If that may execute after it (never st itself).
+        ext_after = suffix_uses[idx + 1] | (prefix_uses if in_loop else set())
+        t_uses = _uses_in_stmts(st.then)
+        e_uses = _uses_in_stmts(st.orelse)
+        t_md = _walk(st.then, cur_md, ext_after | (e_uses if in_loop else set()), in_loop=in_loop)
+        e_md = _walk(st.orelse, cur_md, ext_after | (t_uses if in_loop else set()), in_loop=in_loop)
+        both_md = t_md & e_md
+        t_esc = ext_after | (e_uses if in_loop else set())
+        e_esc = ext_after | (t_uses if in_loop else set())
+        for uid, var in _cond_defs_in(st.then).items():
+          if uid not in cur_md and uid not in both_md and uid not in pure_int_aliases and uid in t_esc:
+            seeds.setdefault(uid, var)
+        for uid, var in _cond_defs_in(st.orelse).items():
+          if uid not in cur_md and uid not in both_md and uid not in pure_int_aliases and uid in e_esc:
+            seeds.setdefault(uid, var)
+        cur_md |= both_md
+      elif isinstance(st, (ir.ForRange, ir.While)):
+        ext_after = suffix_uses[idx + 1] | (prefix_uses if in_loop else set())
+        inner_md = cur_md | ({st.var.uid} if isinstance(st, ir.ForRange) else set())
+        _walk(st.body, inner_md, ext_after, in_loop=True)
+        for uid, var in _cond_defs_in(st.body).items():
+          if uid not in inner_md and uid not in pure_int_aliases and uid in ext_after:
+            seeds.setdefault(uid, var)
+      else:
+        cur_md |= _stmt_scalar_defs(st)
+      if in_loop:
+        prefix_uses |= stmt_uses[idx]
+    return cur_md
+
+  _walk(fn.body, set(param_scalars), result_uids, in_loop=False)
+  return list(seeds.values())
+
+
 class _DirectFunctionBuilder:
   def __init__(
     self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True, for_ad: bool = False
@@ -955,6 +1047,8 @@ class _DirectFunctionBuilder:
     ):
       self._sync_buf(bst.alias_of.uid, out)
       out.append(ssa.LegacyStmt(ir.Assign(bst.buf_var, bst.alias_of)))
+      self.legacy_buf_aliases.setdefault(uid, set()).add(bst.alias_of.uid)
+      self.legacy_buf_aliases.setdefault(bst.alias_of.uid, set()).add(uid)
       self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
       self.defined_ir_bufs.add(uid)
       self.synced_buf_vals[uid] = bst.current_val
@@ -4049,6 +4143,25 @@ class _DirectFunctionBuilder:
           self.defined_ir_bufs.add(p.uid)
         else:
           self.defined_ir_scalars.add(p.uid)
+
+    # In AD mode (where early-return / break / continue loops lift to pure SSA without
+    # LegacyStmt), pre-seed scalar variables defined only conditionally inside control flow
+    # (e.g. early-return slots assigned inside for/while/if) and read outside so loop carries
+    # and ssa.If Phis keep them strictly in SSA scope.
+    if self.for_ad:
+      for v_seed in _find_cond_escaping_scalars(self.fn, self.defined_ir_scalars, self.pure_int_aliases):
+        if isinstance(v_seed.type, ScalarType):
+          z_val = (
+            ir.Const(False, v_seed.type)
+            if v_seed.type.kind == "b"
+            else ir.Const(0.0, v_seed.type)
+            if v_seed.type.kind == "f"
+            else ir.Const(0, v_seed.type)
+          )
+          sv = self._fresh_ssa(f"{v_seed.name}_init", v_seed.type)
+          body.append(ssa.Const(sv, z_val))
+          self.var_to_ssa[v_seed.uid] = sv
+          self.var_by_uid[v_seed.uid] = v_seed
 
     self._emit_block(self.fn.body, body, bound=frozenset(), allow_legacy=True)
 
