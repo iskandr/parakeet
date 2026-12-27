@@ -21,6 +21,8 @@ Soundness invariants:
 
 from __future__ import annotations
 
+import struct
+
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from ..syntax.ir import (
@@ -43,6 +45,7 @@ from ..syntax.ir import (
   While,
 )
 from ..syntax.ops import cmp
+from .analysis import BufferInfo
 
 _EXPENSIVE_FLOAT_OPS = frozenset(
   {
@@ -101,7 +104,7 @@ _SAFE_INT_OPS = frozenset(
 )
 
 
-def _ekey(e: Expr, memo: dict[int, tuple[Expr, tuple]] | None = None) -> tuple:
+def _ekey(e: Expr, memo: dict[int, tuple[Expr, tuple]] | None = None, *, fast_math: bool = False) -> tuple:
   if memo is not None:
     hit = memo.get(id(e))
     if hit is not None and hit[0] is e:
@@ -109,17 +112,28 @@ def _ekey(e: Expr, memo: dict[int, tuple[Expr, tuple]] | None = None) -> tuple:
   if isinstance(e, Var):
     res: tuple = ("v", e.uid)
   elif isinstance(e, Const):
-    res = ("c", e.type.kind, e.type.bits, e.value)
+    if e.type.is_float:
+      # IEEE-754 bit pattern distinguishes +0.0 vs -0.0 and preserves exact float width/type.
+      res = ("cf", e.type.kind, e.type.bits, struct.pack("!d", float(e.value)))
+    else:
+      res = ("c", e.type.kind, e.type.bits, type(e.value), e.value)
   elif isinstance(e, Cast):
-    res = ("cast", e.type.kind, e.type.bits, _ekey(e.arg, memo))
+    res = ("cast", e.type.kind, e.type.bits, _ekey(e.arg, memo, fast_math=fast_math))
   elif isinstance(e, Load):
-    res = ("l", e.buf.uid, _ekey(e.index, memo))
+    res = ("l", e.buf.uid, _ekey(e.index, memo, fast_math=fast_math))
   elif isinstance(e, Prim):
-    if e.op in ("add", "mul", "min", "max", "eq", "ne") and len(e.args) == 2:
-      k0, k1 = _ekey(e.args[0], memo), _ekey(e.args[1], memo)
+    is_flt = e.type.is_float or any(isinstance(a.type, ScalarType) and a.type.is_float for a in e.args)
+    can_commute = len(e.args) == 2 and (
+      (not is_flt and e.op in ("add", "mul", "min", "max", "eq", "ne", "bitand", "bitor", "bitxor"))
+      or (is_flt and e.op in ("eq", "ne"))
+      or (fast_math and is_flt and e.op in ("add", "mul"))
+    )
+    if can_commute:
+      k0 = _ekey(e.args[0], memo, fast_math=fast_math)
+      k1 = _ekey(e.args[1], memo, fast_math=fast_math)
       res = ("p", e.op, e.type.name, k0, k1) if k0 <= k1 else ("p", e.op, e.type.name, k1, k0)
     else:
-      res = ("p", e.op, e.type.name, tuple(_ekey(a, memo) for a in e.args))
+      res = ("p", e.op, e.type.name, tuple(_ekey(a, memo, fast_math=fast_math) for a in e.args))
   else:
     res = ("o", id(e))
   if memo is not None:
@@ -169,32 +183,32 @@ def _collect_loop_mutations(stmts: list) -> tuple[set[int], set[int], bool]:
   return mut_vars, written_bufs, has_opaque_call
 
 
-def _collect_uncond_loads(e: Expr, out: set[tuple[int, tuple]]) -> None:
+def _collect_uncond_loads(e: Expr, out: set[tuple[int, tuple]], *, fast_math: bool = False) -> None:
   """Collect ``(buf_uid, ekey(index))`` for loads guaranteed to execute unconditionally when ``e`` evaluates."""
   if isinstance(e, Load):
-    _collect_uncond_loads(e.index, out)
-    out.add((e.buf.uid, _ekey(e.index)))
+    _collect_uncond_loads(e.index, out, fast_math=fast_math)
+    out.add((e.buf.uid, _ekey(e.index, fast_math=fast_math)))
   elif isinstance(e, Cast):
-    _collect_uncond_loads(e.arg, out)
+    _collect_uncond_loads(e.arg, out, fast_math=fast_math)
   elif isinstance(e, Prim):
     if e.op == "select" and len(e.args) == 3:
-      _collect_uncond_loads(e.args[0], out)
+      _collect_uncond_loads(e.args[0], out, fast_math=fast_math)
     elif e.op in ("and", "or") and len(e.args) == 2:
-      _collect_uncond_loads(e.args[0], out)
+      _collect_uncond_loads(e.args[0], out, fast_math=fast_math)
     else:
       for a in e.args:
-        _collect_uncond_loads(a, out)
+        _collect_uncond_loads(a, out, fast_math=fast_math)
 
 
-def _collect_loop_uncond_loads(body: list) -> set[tuple[int, tuple]]:
+def _collect_loop_uncond_loads(body: list, *, fast_math: bool = False) -> set[tuple[int, tuple]]:
   """Collect loads that execute unconditionally on iteration 0 before any ``Check``/``If``/branch."""
   out: set[tuple[int, tuple]] = set()
   for s in body:
     if isinstance(s, Assign):
-      _collect_uncond_loads(s.value, out)
+      _collect_uncond_loads(s.value, out, fast_math=fast_math)
     elif isinstance(s, Store):
-      _collect_uncond_loads(s.index, out)
-      _collect_uncond_loads(s.value, out)
+      _collect_uncond_loads(s.index, out, fast_math=fast_math)
+      _collect_uncond_loads(s.value, out, fast_math=fast_math)
     elif isinstance(s, ir.Comment):
       continue
     else:
@@ -207,17 +221,13 @@ def _is_buf_readonly_disjoint(
   buf_uid: int,
   written_bufs: set[int],
   has_opaque_call: bool,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
 ) -> bool:
-  if has_opaque_call or buf_uid in written_bufs:
+  if has_opaque_call:
     return False
   if not written_bufs:
     return True
-  if buf_uid in local_allocs or buf_uid in disjoint_params:
-    return True
-  # If every written buffer is a fresh local Alloc, no external param can alias it.
-  return written_bufs.issubset(local_allocs)
+  return not binfo.may_alias({buf_uid}, written_bufs)
 
 
 def _is_load_inbounds_safe(
@@ -226,10 +236,12 @@ def _is_load_inbounds_safe(
   uncond_loads: set[tuple[int, tuple]],
   uncond_size_indices: set[tuple[tuple, tuple]],
   alloc_counts: dict[int, tuple],
+  *,
+  fast_math: bool = False,
 ) -> bool:
   if not conditional:
     return True
-  idx_k = _ekey(load.index)
+  idx_k = _ekey(load.index, fast_math=fast_math)
   if (load.buf.uid, idx_k) in uncond_loads:
     return True
   cnt_k = alloc_counts.get(load.buf.uid)
@@ -243,13 +255,13 @@ def _is_hoistable_expr(
   variant_vars: set[int],
   written_bufs: set[int],
   has_opaque_call: bool,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
   uncond_loads: set[tuple[int, tuple]],
   uncond_size_indices: set[tuple[tuple, tuple]],
   *,
   conditional: bool,
+  fast_math: bool = False,
 ) -> tuple[bool, bool, bool]:
   """Return ``(is_hoistable, has_worthwhile_op, has_load)`` for ``e``.
 
@@ -268,34 +280,34 @@ def _is_hoistable_expr(
       variant_vars,
       written_bufs,
       has_opaque_call,
-      local_allocs,
-      disjoint_params,
+      binfo,
       alloc_counts,
       uncond_loads,
       uncond_size_indices,
       conditional=conditional,
+      fast_math=fast_math,
     )
     return ok, worth, has_ld
   if isinstance(e, Load):
     if e.buf.uid in variant_vars:
       return False, False, False
-    if not _is_buf_readonly_disjoint(e.buf.uid, written_bufs, has_opaque_call, local_allocs, disjoint_params):
+    if not _is_buf_readonly_disjoint(e.buf.uid, written_bufs, has_opaque_call, binfo):
       return False, False, False
     idx_ok, _, idx_ld = _is_hoistable_expr(
       e.index,
       variant_vars,
       written_bufs,
       has_opaque_call,
-      local_allocs,
-      disjoint_params,
+      binfo,
       alloc_counts,
       uncond_loads,
       uncond_size_indices,
       conditional=conditional,
+      fast_math=fast_math,
     )
     if not idx_ok:
       return False, False, False
-    if not _is_load_inbounds_safe(e, conditional, uncond_loads, uncond_size_indices, alloc_counts):
+    if not _is_load_inbounds_safe(e, conditional, uncond_loads, uncond_size_indices, alloc_counts, fast_math=fast_math):
       return False, False, False
     return True, True, True or idx_ld
   if isinstance(e, Prim):
@@ -314,12 +326,12 @@ def _is_hoistable_expr(
         variant_vars,
         written_bufs,
         has_opaque_call,
-        local_allocs,
-        disjoint_params,
+        binfo,
         alloc_counts,
         uncond_loads,
         uncond_size_indices,
         conditional=conditional or (e.op in ("select", "and", "or") and a is not e.args[0]),
+        fast_math=fast_math,
       )
       if not a_ok:
         return False, False, False
@@ -336,14 +348,14 @@ def _hoist_in_expr(
   variant_vars: set[int],
   written_bufs: set[int],
   has_opaque_call: bool,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
   uncond_loads: set[tuple[int, tuple]],
   uncond_size_indices: set[tuple[tuple, tuple]],
   hoisted_map: dict[tuple, Var],
   hoisted_stmts: list[Assign],
   state: list[bool],  # [any_hoisted_load]
+  fast_math: bool = False,
 ) -> Expr:
   if isinstance(e, (Const, Var)):
     return e
@@ -352,20 +364,16 @@ def _hoist_in_expr(
     variant_vars,
     written_bufs,
     has_opaque_call,
-    local_allocs,
-    disjoint_params,
+    binfo,
     alloc_counts,
     uncond_loads,
     uncond_size_indices,
     conditional=conditional,
+    fast_math=fast_math,
   )
   if ok and worth and isinstance(e.type, ScalarType):
-    # Recursively hoist inner subexpressions first? No: hoisting maximal loop-invariant
-    # expressions keeps register count minimal, while still CSE-sharing identical
-    # expressions (e.g. `sqrt(var[row] / C + eps)` appearing both standalone and inside
-    # `1.0 / sqrt(...)` -> check if an inner subexpression is ALREADY in hoisted_map!).
-    e_sub = _rewrite_with_existing_hoisted(e, hoisted_map)
-    k = _ekey(e)
+    e_sub = _rewrite_with_existing_hoisted(e, hoisted_map, fast_math=fast_math)
+    k = _ekey(e, fast_math=fast_math)
     if k in hoisted_map:
       return hoisted_map[k]
     v = Var("licm", e.type)
@@ -383,14 +391,14 @@ def _hoist_in_expr(
       variant_vars=variant_vars,
       written_bufs=written_bufs,
       has_opaque_call=has_opaque_call,
-      local_allocs=local_allocs,
-      disjoint_params=disjoint_params,
+      binfo=binfo,
       alloc_counts=alloc_counts,
       uncond_loads=uncond_loads,
       uncond_size_indices=uncond_size_indices,
       hoisted_map=hoisted_map,
       hoisted_stmts=hoisted_stmts,
       state=state,
+      fast_math=fast_math,
     )
     return e if arg is e.arg else Cast(arg, e.type)
   if isinstance(e, Load):
@@ -400,14 +408,14 @@ def _hoist_in_expr(
       variant_vars=variant_vars,
       written_bufs=written_bufs,
       has_opaque_call=has_opaque_call,
-      local_allocs=local_allocs,
-      disjoint_params=disjoint_params,
+      binfo=binfo,
       alloc_counts=alloc_counts,
       uncond_loads=uncond_loads,
       uncond_size_indices=uncond_size_indices,
       hoisted_map=hoisted_map,
       hoisted_stmts=hoisted_stmts,
       state=state,
+      fast_math=fast_math,
     )
     return e if idx is e.index else Load(e.buf, idx)
   if isinstance(e, Prim):
@@ -421,14 +429,14 @@ def _hoist_in_expr(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       new_args.append(na)
       if na is not a:
@@ -442,14 +450,14 @@ def _hoist_in_expr(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       for a in e.args
     ]
@@ -459,18 +467,18 @@ def _hoist_in_expr(
   return e
 
 
-def _rewrite_with_existing_hoisted(e: Expr, hoisted_map: dict[tuple, Var]) -> Expr:
-  k = _ekey(e)
+def _rewrite_with_existing_hoisted(e: Expr, hoisted_map: dict[tuple, Var], *, fast_math: bool = False) -> Expr:
+  k = _ekey(e, fast_math=fast_math)
   if k in hoisted_map:
     return hoisted_map[k]
   if isinstance(e, Cast):
-    na = _rewrite_with_existing_hoisted(e.arg, hoisted_map)
+    na = _rewrite_with_existing_hoisted(e.arg, hoisted_map, fast_math=fast_math)
     return e if na is e.arg else Cast(na, e.type)
   if isinstance(e, Load):
-    ni = _rewrite_with_existing_hoisted(e.index, hoisted_map)
+    ni = _rewrite_with_existing_hoisted(e.index, hoisted_map, fast_math=fast_math)
     return e if ni is e.index else Load(e.buf, ni)
   if isinstance(e, Prim):
-    nas = tuple(_rewrite_with_existing_hoisted(a, hoisted_map) for a in e.args)
+    nas = tuple(_rewrite_with_existing_hoisted(a, hoisted_map, fast_math=fast_math) for a in e.args)
     return e if all(na is a for na, a in zip(nas, e.args, strict=True)) else Prim(e.op, nas, e.type)
   return e
 
@@ -482,14 +490,14 @@ def _walk_and_hoist_loop(
   variant_vars: set[int],
   written_bufs: set[int],
   has_opaque_call: bool,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
   uncond_loads: set[tuple[int, tuple]],
   uncond_size_indices: set[tuple[tuple, tuple]],
   hoisted_map: dict[tuple, Var],
   hoisted_stmts: list[Assign],
   state: list[bool],
+  fast_math: bool = False,
 ) -> None:
   cond_now = conditional
   for st in stmts:
@@ -500,14 +508,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
     elif isinstance(st, Store):
       st.index = _hoist_in_expr(
@@ -516,14 +524,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       st.value = _hoist_in_expr(
         st.value,
@@ -531,14 +539,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
     elif isinstance(st, If):
       st.cond = _hoist_in_expr(
@@ -547,14 +555,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       _walk_and_hoist_loop(
         st.then,
@@ -562,14 +570,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       _walk_and_hoist_loop(
         st.orelse,
@@ -577,14 +585,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       cond_now = True
     elif isinstance(st, (Check, ir.Break)):
@@ -596,14 +604,14 @@ def _walk_and_hoist_loop(
         variant_vars=variant_vars,
         written_bufs=written_bufs,
         has_opaque_call=has_opaque_call,
-        local_allocs=local_allocs,
-        disjoint_params=disjoint_params,
+        binfo=binfo,
         alloc_counts=alloc_counts,
         uncond_loads=uncond_loads,
         uncond_size_indices=uncond_size_indices,
         hoisted_map=hoisted_map,
         hoisted_stmts=hoisted_stmts,
         state=state,
+        fast_math=fast_math,
       )
       cond_now = True
 
@@ -622,9 +630,10 @@ def _hoist_prefix_invariants(
   variant_vars: set[int],
   written_bufs: set[int],
   has_opaque_call: bool,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
+  *,
+  fast_math: bool = False,
 ) -> tuple[list, set[int], bool]:
   """Hoist a leading prefix of loop-invariant ``Assign`` and ``Check`` statements
   out of ``loop.body``.
@@ -659,12 +668,12 @@ def _hoist_prefix_invariants(
         cur_variant,
         written_bufs,
         has_opaque_call,
-        local_allocs,
-        disjoint_params,
+        binfo,
         alloc_counts,
         seen_uncond,
         seen_size_indices,
         conditional=False,
+        fast_math=fast_math,
       )
       if not ok:
         break
@@ -673,7 +682,7 @@ def _hoist_prefix_invariants(
       cur_variant.discard(st.var.uid)
       if st_ld:
         needs_guard = True
-        _collect_uncond_loads(st.value, seen_uncond)
+        _collect_uncond_loads(st.value, seen_uncond, fast_math=fast_math)
         for b_uid, idx_k in seen_uncond:
           cnt_k = alloc_counts.get(b_uid)
           if cnt_k is not None:
@@ -688,12 +697,12 @@ def _hoist_prefix_invariants(
           cur_variant,
           written_bufs,
           has_opaque_call,
-          local_allocs,
-          disjoint_params,
+          binfo,
           alloc_counts,
           seen_uncond,
           seen_size_indices,
           conditional=False,
+          fast_math=fast_math,
         )
         if not e_ok:
           chk_ok = False
@@ -707,7 +716,7 @@ def _hoist_prefix_invariants(
       needs_guard = True
       if chk_ld:
         for e in (st.cond, *st.args):
-          _collect_uncond_loads(e, seen_uncond)
+          _collect_uncond_loads(e, seen_uncond, fast_math=fast_math)
       continue
     break
   if not has_check or consumed == 0:
@@ -718,17 +727,17 @@ def _hoist_prefix_invariants(
 
 def _hoist_for_range(
   loop: ForRange,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
   mutable_vars: set[int],
   *,
   is_gpu: bool = False,
+  fast_math: bool = False,
 ) -> list:
   """Attempt to hoist loop-invariant subexpressions out of ``loop``.
   Returns a replacement statement list (either ``[loop]`` or guarded preheader + ``loop``)."""
   # First recurse into nested blocks inside loop.body
-  loop.body[:] = _hoist_block(loop.body, local_allocs, disjoint_params, alloc_counts, mutable_vars, is_gpu=is_gpu)
+  loop.body[:] = _hoist_block(loop.body, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math)
 
   if not (isinstance(loop.step, Const) and isinstance(loop.step.value, int) and loop.step.value > 0):
     return [loop]
@@ -743,12 +752,12 @@ def _hoist_for_range(
     variant_vars,
     written_bufs,
     has_opaque_call,
-    local_allocs,
-    disjoint_params,
+    binfo,
     alloc_counts,
+    fast_math=fast_math,
   )
 
-  uncond_loads = _collect_loop_uncond_loads(loop.body)
+  uncond_loads = _collect_loop_uncond_loads(loop.body, fast_math=fast_math)
   uncond_size_indices: set[tuple[tuple, tuple]] = set()
   for b_uid, idx_k in uncond_loads:
     cnt_k = alloc_counts.get(b_uid)
@@ -765,14 +774,14 @@ def _hoist_for_range(
     variant_vars=variant_vars,
     written_bufs=written_bufs,
     has_opaque_call=has_opaque_call,
-    local_allocs=local_allocs,
-    disjoint_params=disjoint_params,
+    binfo=binfo,
     alloc_counts=alloc_counts,
     uncond_loads=uncond_loads,
     uncond_size_indices=uncond_size_indices,
     hoisted_map=hoisted_map,
     hoisted_stmts=hoisted_stmts,
     state=state,
+    fast_math=fast_math,
   )
 
   all_hoisted = [*prefix_stmts, *hoisted_stmts]
@@ -812,49 +821,52 @@ def _collect_mutable_vars(stmts: list, seen_defs: set[int], mutable: set[int], *
 
 def _hoist_block(
   stmts: list,
-  local_allocs: set[int],
-  disjoint_params: set[int],
+  binfo: BufferInfo,
   alloc_counts: dict[int, tuple],
   mutable_vars: set[int],
   *,
   is_gpu: bool = False,
   skip_top_for_range: bool = False,
+  fast_math: bool = False,
 ) -> list:
   out: list = []
   for s in stmts:
     if isinstance(s, Alloc):
-      local_allocs.add(s.var.uid)
-      if not s.stack and not (_expr_var_uids(s.count) & mutable_vars):
-        alloc_counts[s.var.uid] = _ekey(s.count)
+      if (
+        not s.stack
+        and not (_expr_var_uids(s.count) & mutable_vars)
+        and binfo.roots_of(s.var.uid) == frozenset({s.var.uid})
+      ):
+        alloc_counts[s.var.uid] = _ekey(s.count, fast_math=fast_math)
       out.append(s)
     elif isinstance(s, ForRange):
       if skip_top_for_range:
         # Preserve GPU grid-stride outer ForRange shape; still hoist inside nested loops.
         s.body[:] = _hoist_block(
           s.body,
-          local_allocs,
-          disjoint_params,
+          binfo,
           alloc_counts,
           mutable_vars,
           is_gpu=is_gpu,
           skip_top_for_range=False,
+          fast_math=fast_math,
         )
         out.append(s)
       else:
-        out.extend(_hoist_for_range(s, local_allocs, disjoint_params, alloc_counts, mutable_vars, is_gpu=is_gpu))
+        out.extend(_hoist_for_range(s, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math))
     elif isinstance(s, If):
-      s.then[:] = _hoist_block(s.then, local_allocs, disjoint_params, alloc_counts, mutable_vars, is_gpu=is_gpu)
-      s.orelse[:] = _hoist_block(s.orelse, local_allocs, disjoint_params, alloc_counts, mutable_vars, is_gpu=is_gpu)
+      s.then[:] = _hoist_block(s.then, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math)
+      s.orelse[:] = _hoist_block(s.orelse, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math)
       out.append(s)
     elif isinstance(s, While):
       s.body[:] = _hoist_block(
         s.body,
-        local_allocs,
-        disjoint_params,
+        binfo,
         alloc_counts,
         mutable_vars,
         is_gpu=is_gpu,
         skip_top_for_range=skip_top_for_range,
+        fast_math=fast_math,
       )
       out.append(s)
     elif isinstance(s, ParLoop):
@@ -873,12 +885,12 @@ def _hoist_block(
         keep_outer = is_gpu and s.kind == "map"
         s.body[:] = _hoist_block(
           s.body,
-          local_allocs,
-          disjoint_params,
+          binfo,
           alloc_counts,
           mutable_vars,
           is_gpu=is_gpu,
           skip_top_for_range=keep_outer,
+          fast_math=fast_math,
         )
       out.append(s)
     else:
@@ -914,22 +926,35 @@ def _cse_expensive_in_expr(
   pre_stmts: list[Assign],
   seen_counts: dict[tuple, int],
   ekey_memo: dict[int, tuple[Expr, tuple]],
+  fast_math: bool = False,
 ) -> Expr:
   if isinstance(e, (Const, Var)):
     return e
   if avail:
-    k = _ekey(e, ekey_memo)
+    k = _ekey(e, ekey_memo, fast_math=fast_math)
     hit = avail.get(k)
     if hit is not None:
       return hit[0]
   if isinstance(e, Cast):
     na = _cse_expensive_in_expr(
-      e.arg, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+      e.arg,
+      avail,
+      conditional=conditional,
+      pre_stmts=pre_stmts,
+      seen_counts=seen_counts,
+      ekey_memo=ekey_memo,
+      fast_math=fast_math,
     )
     return e if na is e.arg else Cast(na, e.type)
   if isinstance(e, Load):
     ni = _cse_expensive_in_expr(
-      e.index, avail, conditional=conditional, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+      e.index,
+      avail,
+      conditional=conditional,
+      pre_stmts=pre_stmts,
+      seen_counts=seen_counts,
+      ekey_memo=ekey_memo,
+      fast_math=fast_math,
     )
     return e if ni is e.index else Load(e.buf, ni)
   if isinstance(e, Prim):
@@ -938,7 +963,13 @@ def _cse_expensive_in_expr(
     for idx_a, a in enumerate(e.args):
       child_cond = conditional or (e.op in ("select", "and", "or") and idx_a > 0)
       na = _cse_expensive_in_expr(
-        a, avail, conditional=child_cond, pre_stmts=pre_stmts, seen_counts=seen_counts, ekey_memo=ekey_memo
+        a,
+        avail,
+        conditional=child_cond,
+        pre_stmts=pre_stmts,
+        seen_counts=seen_counts,
+        ekey_memo=ekey_memo,
+        fast_math=fast_math,
       )
       new_args.append(na)
       if na is not a:
@@ -946,7 +977,7 @@ def _cse_expensive_in_expr(
     cur = Prim(e.op, tuple(new_args), e.type) if changed else e
     is_cand = not conditional and isinstance(cur.type, ScalarType) and cur.type.is_float and cur.op in _CSE_FLOAT_OPS
     if avail or is_cand:
-      ck = _ekey(cur, ekey_memo)
+      ck = _ekey(cur, ekey_memo, fast_math=fast_math)
       hit2 = avail.get(ck)
       if hit2 is not None:
         return hit2[0]
@@ -961,22 +992,27 @@ def _cse_expensive_in_expr(
 
 
 def _count_expensive_subexprs(
-  e: Expr, counts: dict[tuple, int], *, conditional: bool, ekey_memo: dict[int, tuple[Expr, tuple]]
+  e: Expr,
+  counts: dict[tuple, int],
+  *,
+  conditional: bool,
+  ekey_memo: dict[int, tuple[Expr, tuple]],
+  fast_math: bool = False,
 ) -> None:
   if isinstance(e, Prim):
     if not conditional and isinstance(e.type, ScalarType) and e.type.is_float and e.op in _CSE_FLOAT_OPS:
-      k = _ekey(e, ekey_memo)
+      k = _ekey(e, ekey_memo, fast_math=fast_math)
       counts[k] = counts.get(k, 0) + 1
     for idx_a, a in enumerate(e.args):
       child_cond = conditional or (e.op in ("select", "and", "or") and idx_a > 0)
-      _count_expensive_subexprs(a, counts, conditional=child_cond, ekey_memo=ekey_memo)
+      _count_expensive_subexprs(a, counts, conditional=child_cond, ekey_memo=ekey_memo, fast_math=fast_math)
   elif isinstance(e, Cast):
-    _count_expensive_subexprs(e.arg, counts, conditional=conditional, ekey_memo=ekey_memo)
+    _count_expensive_subexprs(e.arg, counts, conditional=conditional, ekey_memo=ekey_memo, fast_math=fast_math)
   elif isinstance(e, Load):
-    _count_expensive_subexprs(e.index, counts, conditional=conditional, ekey_memo=ekey_memo)
+    _count_expensive_subexprs(e.index, counts, conditional=conditional, ekey_memo=ekey_memo, fast_math=fast_math)
 
 
-def _cse_straight_line_block(stmts: list) -> list:
+def _cse_straight_line_block(stmts: list, *, fast_math: bool = False) -> list:
   """Local straight-line CSE for expensive floating-point ops (``sqrt``, ``exp``,
   ``log``, ``div``, ...) within each basic block."""
   out: list = []
@@ -1001,12 +1037,12 @@ def _cse_straight_line_block(stmts: list) -> list:
     if isinstance(s, Assign):
       ekey_memo: dict[int, tuple[Expr, tuple]] = {}
       counts: dict[tuple, int] = {}
-      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo)
+      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo, fast_math=fast_math)
       has_dup = any(c >= 2 for c in counts.values())
       pre: list[Assign] = []
       if avail or has_dup:
         new_val = _cse_expensive_in_expr(
-          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo
+          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo, fast_math=fast_math
         )
       else:
         new_val = s.value
@@ -1023,16 +1059,16 @@ def _cse_straight_line_block(stmts: list) -> list:
         and ns.var.uid not in _expr_var_uids(ns.value)
       ):
         has_ld = any(isinstance(x, Load) for x in ir.walk_expr(ns.value))
-        avail[_ekey(ns.value, ekey_memo)] = (ns.var, _expr_var_uids(ns.value), has_ld)
+        avail[_ekey(ns.value, ekey_memo, fast_math=fast_math)] = (ns.var, _expr_var_uids(ns.value), has_ld)
     elif isinstance(s, Store):
       ekey_memo = {}
       counts = {}
-      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo)
+      _count_expensive_subexprs(s.value, counts, conditional=False, ekey_memo=ekey_memo, fast_math=fast_math)
       has_dup = any(c >= 2 for c in counts.values())
       pre = []
       if avail or has_dup:
         new_val = _cse_expensive_in_expr(
-          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo
+          s.value, avail, conditional=False, pre_stmts=pre, seen_counts=counts, ekey_memo=ekey_memo, fast_math=fast_math
         )
       else:
         new_val = s.value
@@ -1041,12 +1077,12 @@ def _cse_straight_line_block(stmts: list) -> list:
       out.append(ns)
       _invalidate_loads()
     elif isinstance(s, If):
-      s.then[:] = _cse_straight_line_block(s.then)
-      s.orelse[:] = _cse_straight_line_block(s.orelse)
+      s.then[:] = _cse_straight_line_block(s.then, fast_math=fast_math)
+      s.orelse[:] = _cse_straight_line_block(s.orelse, fast_math=fast_math)
       out.append(s)
       avail.clear()
     elif isinstance(s, (ForRange, While)):
-      s.body[:] = _cse_straight_line_block(s.body)
+      s.body[:] = _cse_straight_line_block(s.body, fast_math=fast_math)
       out.append(s)
       avail.clear()
     elif isinstance(s, ParLoop):
@@ -1061,7 +1097,7 @@ def _cse_straight_line_block(stmts: list) -> list:
         and s.block_filter is None
         and s.block_scatter is None
       ):
-        s.body[:] = _cse_straight_line_block(s.body)
+        s.body[:] = _cse_straight_line_block(s.body, fast_math=fast_math)
       out.append(s)
       avail.clear()
     elif isinstance(s, ir.Comment):
@@ -1072,25 +1108,22 @@ def _cse_straight_line_block(stmts: list) -> list:
   return out
 
 
-def hoist_for_range_invariants(fn: ir.Function, target=None) -> None:
+def hoist_for_range_invariants(fn: ir.Function, target=None, *, fast_math: bool = False) -> None:
   """Hoist loop-invariant float computations, safe read-only loads, and leading
   invariant Assign/Check prefixes out of ``ForRange`` loops, plus straight-line
   CSE for duplicate expensive floating-point operations."""
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
+  binfo = BufferInfo.analyze(fn)
   seen_defs: set[int] = set()
   mutable_vars: set[int] = set()
   _collect_mutable_vars(fn.body, seen_defs, mutable_vars)
-  local_allocs: set[int] = set()
-  disjoint_params: set[int] = set()
   alloc_counts: dict[int, tuple] = {}
   for p in fn.params:
     if isinstance(p, ArrayParam):
-      if p.disjoint:
-        disjoint_params.add(p.buf.uid)
       if p.shape and p.strides is None and len(p.shape) == 1:
-        if not (_expr_var_uids(p.shape[0]) & mutable_vars):
-          alloc_counts[p.buf.uid] = _ekey(p.shape[0])
-  fn.body[:] = _hoist_block(fn.body, local_allocs, disjoint_params, alloc_counts, mutable_vars, is_gpu=is_gpu)
-  fn.body[:] = _cse_straight_line_block(fn.body)
+        if not (_expr_var_uids(p.shape[0]) & mutable_vars) and binfo.roots_of(p.buf.uid) == frozenset({p.buf.uid}):
+          alloc_counts[p.buf.uid] = _ekey(p.shape[0], fast_math=fast_math)
+  fn.body[:] = _hoist_block(fn.body, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math)
+  fn.body[:] = _cse_straight_line_block(fn.body, fast_math=fast_math)
   for sub in fn.subfunctions:
-    hoist_for_range_invariants(sub, target=target)
+    hoist_for_range_invariants(sub, target=target, fast_math=fast_math)

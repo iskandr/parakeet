@@ -2448,8 +2448,7 @@ def _share_projected_traversals(fn, info: BufferInfo | None = None):
     reads, writes = buffer_accesses(point_map.body)
     if not (red_writes | writes) <= info.local_allocs:
       continue
-    roots = info.root_alloc
-    if {roots.get(r, r) for r in red_reads | red_writes} & writes or {roots.get(r, r) for r in reads} & red_writes:
+    if info.may_alias(red_reads | red_writes, writes) or info.may_alias(reads, red_writes):
       continue
     if any(isinstance(x, RtCall) for s in point_map.body for e in ir.stmt_exprs(s) for x in ir.walk_expr(e)):
       continue

@@ -1055,15 +1055,39 @@ def _is_total_overwrite_tile(t: ir.IndexTile, buf_uids: set[int], count: Expr, f
   # Standard nested cache -> register -> IndexMap contraction tile
   if not facts.same_expr(iprod(t.shape), count):
     return False
-  regs = [s for s in t.body if isinstance(s, ir.IndexTile) and s.level == "register"]
+  regs: list[ir.IndexTile] = []
+  for sub in t.body:
+    if isinstance(sub, (ir.Comment, ir.ReleaseScope, ir.Assign, ir.Alloc, ir.IndexReduce)):
+      continue
+    if isinstance(sub, ir.IndexTile) and sub.level == "register":
+      regs.append(sub)
+      continue
+    return False
   if len(regs) != 1:
     return False
   reg = regs[0]
-  maps = [s for s in reg.body if isinstance(s, IndexMap)]
+  # Register tile must cover the full cache tile extent on every axis (including edge tiles).
+  if len(reg.shape) != len(t.extent) or not all(facts.same_expr(rs, ce) for rs, ce in zip(reg.shape, t.extent)):
+    return False
+  maps: list[IndexMap] = []
+  for sub in reg.body:
+    if isinstance(sub, (ir.Comment, ir.ReleaseScope, ir.Assign, ir.Alloc, ir.IndexReduce)):
+      continue
+    if isinstance(sub, IndexMap):
+      maps.append(sub)
+      continue
+    return False
   if len(maps) != 1:
     return False
   em = maps[0]
-  if len(em.index) != len(t.shape):
+  # Inner IndexMap must unconditionally cover the full register tile extent on every axis.
+  if (
+    em.ordered
+    or (em.column_reduce is not None and em.column_reduce.partitions > 1)
+    or len(em.index) != len(t.shape)
+    or len(em.shape) != len(reg.extent)
+    or not all(facts.same_expr(ms, re) for ms, re in zip(em.shape, reg.extent))
+  ):
     return False
   full_coords = tuple(iadd(iadd(co, ro), u) for co, ro, u in zip(t.origin, reg.origin, em.index))
   expected_idx = _row_major_expr(full_coords, t.shape)

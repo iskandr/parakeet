@@ -8990,6 +8990,7 @@ def lower(
   tiling: bool = True,
   blas: bool | None = None,
   coalesce_parloops: bool = True,
+  fast_math: bool = False,
   ctx=None,
 ) -> None:
   """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
@@ -9027,7 +9028,7 @@ def lower(
 
   simplify_lowered_indices(fn)
   elim_dominating_pos_checks(fn)
-  hoist_for_range_invariants(fn, target=target)
+  hoist_for_range_invariants(fn, target=target, fast_math=fast_math)
   if coalesce_parloops:
     coalesce_cpu_parloops(fn, target=target)
 

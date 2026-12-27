@@ -485,7 +485,7 @@ def _diff_index_facts(cached: IndexFacts, fresh: IndexFacts) -> str | None:
 
 def _diff_buffer_info(cached: BufferInfo, fresh: BufferInfo) -> str | None:
   parts: list[str] = []
-  for attr in ("local_allocs", "root_alloc", "readonly_params", "disjoint_params", "escapes"):
+  for attr in ("local_allocs", "root_alloc", "possible_roots", "readonly_params", "disjoint_params", "escapes"):
     cv = getattr(cached, attr)
     fv = getattr(fresh, attr)
     if cv != fv:

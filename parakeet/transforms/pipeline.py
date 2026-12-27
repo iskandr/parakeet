@@ -427,6 +427,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       target=target,
       tiling=bool(getattr(options, "tiling", True)),
       coalesce_parloops=bool(getattr(options, "fusion", True)) and "sibling fusion" not in off,
+      fast_math=bool(getattr(options, "fast_math", False)),
     )
     if verify_contracts and pre_low is not None:
       check_ir_contract(ALL_PASS_CONTRACTS["lowering"], pre_low, abstract_interpret_ir(fn), fn)
