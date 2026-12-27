@@ -152,7 +152,17 @@ _COW_EXPRS = 8
 _COW_DIMS = 16
 _COW_POLY = 32
 _COW_MUTABLE = 64
-_COW_ALL = 127
+_COW_DEF_DEPS = 128
+_COW_ALL = 255
+
+
+def _collect_key_vars(k: object, out: set[int]) -> None:
+  if isinstance(k, tuple):
+    if len(k) == 2 and k[0] == "v" and isinstance(k[1], int):
+      out.add(k[1])
+    else:
+      for item in k:
+        _collect_key_vars(item, out)
 
 
 class IndexFacts:
@@ -172,6 +182,8 @@ class IndexFacts:
     "dim_facts",
     "used_guards",
     "mutable",
+    "_def_deps",
+    "_eq_vars",
     "_poly_cache",
     "_eq_rep",
     "_cow",
@@ -196,9 +208,52 @@ class IndexFacts:
     self.dim_facts: dict[int, tuple[DimInfo, frozenset[tuple]]] = {} if dim_facts is None else dict(dim_facts)
     self.used_guards: set[tuple] = set() if used_guards is None else used_guards
     self.mutable: set[int] = set() if mutable is None else set(mutable)
+    self._def_deps: dict[int, frozenset[int]] | None = None
+    self._eq_vars: set[int] = set()
+    if self.expr_eqs:
+      for a, b in self.expr_eqs:
+        _collect_key_vars(a, self._eq_vars)
+        _collect_key_vars(b, self._eq_vars)
     self._poly_cache: dict[int, AffineExpr] = {}
     self._eq_rep: dict[object, object] | None = None
     self._cow: int = 0
+
+  def _build_def_deps(self) -> dict[int, frozenset[int]]:
+    tmp: dict[int, set[int]] = {}
+    for k, rhs in self.defs.items():
+      for x in ir.walk_expr(rhs):
+        if isinstance(x, Var):
+          s = tmp.get(x.uid)
+          if s is None:
+            tmp[x.uid] = {k}
+          else:
+            s.add(k)
+    dd = {dep: frozenset(ks) for dep, ks in tmp.items()}
+    self._def_deps = dd
+    self._cow &= ~_COW_DEF_DEPS
+    return dd
+
+  def _mut_def_deps(self) -> dict[int, frozenset[int]]:
+    if self._def_deps is None:
+      return self._build_def_deps()
+    if self._cow & _COW_DEF_DEPS:
+      self._def_deps = dict(self._def_deps)
+      self._cow &= ~_COW_DEF_DEPS
+    return self._def_deps
+
+  def _set_def(self, uid: int, rhs: Expr) -> None:
+    self._mut_defs()[uid] = rhs
+    if self._def_deps is not None:
+      dd: dict[int, frozenset[int]] | None = None
+      for x in ir.walk_expr(rhs):
+        if isinstance(x, Var):
+          if dd is None:
+            dd = self._mut_def_deps()
+          prev = dd.get(x.uid)
+          if prev is None:
+            dd[x.uid] = frozenset((uid,))
+          elif uid not in prev:
+            dd[x.uid] = prev | frozenset((uid,))
 
   def _mut_mutable(self) -> set[int]:
     if self._cow & _COW_MUTABLE:
@@ -227,6 +282,7 @@ class IndexFacts:
   def _mut_expr_eqs(self) -> set[tuple[object, object]]:
     if self._cow & _COW_EXPRS:
       self.expr_eqs = set(self.expr_eqs)
+      self._eq_vars = set(self._eq_vars)
       self._cow &= ~_COW_EXPRS
     self._eq_rep = None
     return self.expr_eqs
@@ -316,6 +372,8 @@ class IndexFacts:
         if u not in counts and is_pure_expr(expr):
           pure[u] = expr
     facts = cls(pure, vmap, dim_facts=dfacts, used_guards=fn.dim_guards, mutable=mutable)
+    if mutable and pure:
+      facts._build_def_deps()
     param_eqs = getattr(fn, "_param_eqs", None)
     if param_eqs:
       for lhs, rhs in param_eqs:
@@ -343,6 +401,8 @@ class IndexFacts:
     child.dim_facts = self.dim_facts
     child.used_guards = self.used_guards
     child.mutable = self.mutable
+    child._def_deps = self._def_deps
+    child._eq_vars = self._eq_vars
     child._poly_cache = self._poly_cache
     child._eq_rep = self._eq_rep
     self._cow = _COW_ALL
@@ -548,12 +608,12 @@ class IndexFacts:
       return
     if tra is Var and trb is Const and type(ra.type) is not ir.BufType and ra.type.kind in "iu":  # type: ignore[union-attr]
       if ra.uid not in self.defs:
-        self._mut_defs()[ra.uid] = rb
+        self._set_def(ra.uid, rb)
         self.vars_by_uid[ra.uid] = ra
         self._clear_poly()
     elif isinstance(rb, Var) and isinstance(ra, Const) and not isinstance(rb.type, ir.BufType) and rb.type.kind in "iu":
       if rb.uid not in self.defs:
-        self._mut_defs()[rb.uid] = ra
+        self._set_def(rb.uid, ra)
         self.vars_by_uid[rb.uid] = rb
         self._clear_poly()
     elif (
@@ -567,7 +627,7 @@ class IndexFacts:
     ):
       hi, lo = (ra, rb) if ra.uid > rb.uid else (rb, ra)
       if hi.uid not in self.defs:
-        self._mut_defs()[hi.uid] = lo
+        self._set_def(hi.uid, lo)
         self.vars_by_uid[hi.uid] = hi
         self.vars_by_uid[lo.uid] = lo
         self._clear_poly()
@@ -587,7 +647,7 @@ class IndexFacts:
       and not isinstance(ra, (Var, Const))
     ):
       # A Check(a == rb) where a was previously bound to a complex expr (e.g. select) simplifies a -> rb
-      self._mut_defs()[a.uid] = rb
+      self._set_def(a.uid, rb)
       self.vars_by_uid[a.uid] = a
       if isinstance(rb, Var):
         self.vars_by_uid[rb.uid] = rb
@@ -599,7 +659,7 @@ class IndexFacts:
       and b.type.kind in "iu"
       and not isinstance(rb, (Var, Const))
     ):
-      self._mut_defs()[b.uid] = ra
+      self._set_def(b.uid, ra)
       self.vars_by_uid[b.uid] = b
       if isinstance(ra, Var):
         self.vars_by_uid[ra.uid] = ra
@@ -610,6 +670,8 @@ class IndexFacts:
         eqs = self._mut_expr_eqs()
         eqs.add((ka, kb))
         eqs.add((kb, ka))
+        _collect_key_vars(ka, self._eq_vars)
+        _collect_key_vars(kb, self._eq_vars)
       # Cancel common multiplicative factors under non-empty positivity guards:
       # ``(c_1 * ... * c_m) * A == (c_1 * ... * c_m) * B`` implies ``A == B`` whenever every c_i > 0.
       fa = self._collect_mul_factors(ra)
@@ -654,30 +716,35 @@ class IndexFacts:
 
   def _invalidate_var_refs(self, uid: int) -> None:
     """Drop cached checked equalities and dependent local defs mentioning ``uid`` when a mutable scalar is reassigned."""
-    vkey = ("v", uid)
-
-    def _mentions(k: object) -> bool:
-      if k == vkey:
-        return True
-      if isinstance(k, tuple):
-        return any(_mentions(item) for item in k)
-      return False
-
     if self.defs:
-      stale = [
-        k
-        for k, rhs in self.defs.items()
-        if k == uid or any(isinstance(x, Var) and x.uid == uid for x in ir.walk_expr(rhs))
-      ]
-      if stale:
+      dd = self._def_deps if self._def_deps is not None else self._build_def_deps()
+      dep_uids = dd.get(uid)
+      if uid in self.defs or dep_uids:
         d = self._mut_defs()
-        for k in stale:
-          d.pop(k, None)
+        d.pop(uid, None)
+        if dep_uids:
+          for k in dep_uids:
+            d.pop(k, None)
+          self._mut_def_deps().pop(uid, None)
         self._clear_poly()
-    if self.expr_eqs:
+    if self.expr_eqs and uid in self._eq_vars:
+      vkey = ("v", uid)
+
+      def _mentions(k: object) -> bool:
+        if k == vkey:
+          return True
+        if isinstance(k, tuple):
+          return any(_mentions(item) for item in k)
+        return False
+
       keep = {(a, b) for a, b in self.expr_eqs if not (_mentions(a) or _mentions(b))}
       if len(keep) != len(self.expr_eqs):
         self.expr_eqs = keep
+        new_vars: set[int] = set()
+        for a, b in keep:
+          _collect_key_vars(a, new_vars)
+          _collect_key_vars(b, new_vars)
+        self._eq_vars = new_vars
         self._cow &= ~_COW_EXPRS
         self._eq_rep = None
 
@@ -699,7 +766,7 @@ class IndexFacts:
           self._invalidate_var_refs(uid)
         return
       if is_pure_expr(s.value):
-        self._mut_defs()[uid] = s.value
+        self._set_def(uid, s.value)
         if was_seen:
           self._clear_poly()
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:

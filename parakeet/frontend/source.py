@@ -7,6 +7,7 @@ import inspect
 import linecache
 import os
 import types as pytypes
+import weakref
 from dataclasses import dataclass
 
 from ..errors import SourceLocation, UnsupportedError
@@ -20,7 +21,8 @@ class FunctionSource:
   filename: str
   name: str
   qualname: str = ""
-  _outside_loads: dict[int, frozenset[str]] | None = None
+  _outside_loads: dict[ast.AST, frozenset[str]] | None = None
+  _load_counts: dict[str, int] | None = None
   _mutated_lists: frozenset[str] | None = None
   _eager_hints: tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]] | None = None
 
@@ -65,15 +67,21 @@ class FunctionSource:
     """Names read anywhere in this function *outside* ``loop``."""
     if self._outside_loads is None:
       self._outside_loads = {}
-    cached = self._outside_loads.get(id(loop))
+    cached = self._outside_loads.get(loop)
     if cached is None:
-      inside = {id(n) for n in ast.walk(loop)}
-      cached = frozenset(
-        n.id
-        for n in ast.walk(self.node)
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in inside
-      )
-      self._outside_loads[id(loop)] = cached
+      all_counts = self._load_counts
+      if all_counts is None:
+        all_counts = {}
+        for n in ast.walk(self.node):
+          if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+            all_counts[n.id] = all_counts.get(n.id, 0) + 1
+        self._load_counts = all_counts
+      inside_counts: dict[str, int] = {}
+      for n in ast.walk(loop):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+          inside_counts[n.id] = inside_counts.get(n.id, 0) + 1
+      cached = frozenset(name for name, total in all_counts.items() if total > inside_counts.get(name, 0))
+      self._outside_loads[loop] = cached
     return cached
 
 
@@ -627,15 +635,49 @@ class _SubscriptAssignedNames(ast.NodeVisitor):
     pass
 
 
+_sub_assigned_cache: weakref.WeakKeyDictionary[ast.AST, frozenset[str]] = weakref.WeakKeyDictionary()
+_stmt_assigned_true: weakref.WeakKeyDictionary[ast.AST, frozenset[str]] = weakref.WeakKeyDictionary()
+_stmt_assigned_false: weakref.WeakKeyDictionary[ast.AST, frozenset[str]] = weakref.WeakKeyDictionary()
+
+
+def _subscript_assigned_one(node: ast.AST) -> frozenset[str]:
+  hit = _sub_assigned_cache.get(node)
+  if hit is not None:
+    return hit
+  visitor = _SubscriptAssignedNames()
+  visitor.visit(node)
+  result = frozenset(visitor.names)
+  _sub_assigned_cache[node] = result
+  return result
+
+
 def subscript_assigned_names(nodes: list[ast.stmt] | ast.AST) -> frozenset[str]:
   """Root variable names targeted by ``name[...] = ...``, excluding nested function bodies."""
-  visitor = _SubscriptAssignedNames()
-  for n in nodes if isinstance(nodes, list) else [nodes]:
-    visitor.visit(n)
-  return frozenset(visitor.names)
+  if not isinstance(nodes, list):
+    return _subscript_assigned_one(nodes)
+  if not nodes:
+    return frozenset()
+  if len(nodes) == 1:
+    return _subscript_assigned_one(nodes[0])
+  names: set[str] = set()
+  for n in nodes:
+    names.update(_subscript_assigned_one(n))
+  return frozenset(names)
 
 
 _assigned_cache: dict[tuple[int, bool], tuple[ast.AST, frozenset[str]]] = {}
+
+
+def _assigned_one(node: ast.AST, *, include_field_updates: bool) -> frozenset[str]:
+  cache = _stmt_assigned_true if include_field_updates else _stmt_assigned_false
+  hit = cache.get(node)
+  if hit is not None:
+    return hit
+  visitor = _AssignedNames(include_field_updates=include_field_updates)
+  visitor.visit(node)
+  result = frozenset(visitor.names)
+  cache[node] = result
+  return result
 
 
 def assigned_names(
@@ -646,10 +688,17 @@ def assigned_names(
     hit = _assigned_cache.get((id(cache_key), include_field_updates))
     if hit is not None and hit[0] is cache_key:
       return hit[1]
-  visitor = _AssignedNames(include_field_updates=include_field_updates)
-  for n in nodes if isinstance(nodes, list) else [nodes]:
-    visitor.visit(n)
-  result = frozenset(visitor.names)
+  if not isinstance(nodes, list):
+    result = _assigned_one(nodes, include_field_updates=include_field_updates)
+  elif not nodes:
+    result = frozenset()
+  elif len(nodes) == 1:
+    result = _assigned_one(nodes[0], include_field_updates=include_field_updates)
+  else:
+    names: set[str] = set()
+    for n in nodes:
+      names.update(_assigned_one(n, include_field_updates=include_field_updates))
+    result = frozenset(names)
   if cache_key is not None:
     _assigned_cache[id(cache_key), include_field_updates] = (cache_key, result)
   return result
