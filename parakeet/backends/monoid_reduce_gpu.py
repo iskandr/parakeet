@@ -2708,10 +2708,23 @@ def generate_block_scatter_cuda_kernel(
     lines.append("  __shared__ int parakeet_blk_fail;")
     lines.append("  if (parakeet_tid == 0) parakeet_blk_fail = 0;")
 
+  # Deduplicate SMEM histograms when multiple updates accumulate into the same
+  # destination buffer (e.g. fused multi-target edge source/target scatters).
+  unique_slots: list[tuple[ir.ScatterUpdate, ir.Expr]] = []
+  slot_of_upd: list[int] = []
+  buf_to_slot: dict[int, int] = {}
+  for u, ident in zip(plan.updates, plan.identities, strict=True):
+    si = buf_to_slot.get(u.buf.uid)
+    if si is None:
+      si = len(unique_slots)
+      buf_to_slot[u.buf.uid] = si
+      unique_slots.append((u, ident))
+    slot_of_upd.append(si)
+
   sh_vars: list[ir.Var] = []
   id_vars: list[ir.Var] = []
   lines.append("  long long parakeet_sh_off = 0;")
-  for k, (u, ident) in enumerate(zip(plan.updates, plan.identities, strict=True)):
+  for k, (u, ident) in enumerate(unique_slots):
     elt = u.buf.type.elt
     ct = em.ctype(elt)
     sh_v = ir.Var(f"parakeet_bsh_{k}", BufType(elt))
@@ -2773,20 +2786,30 @@ def generate_block_scatter_cuda_kernel(
       pad = "      "
     else:
       pad = "    "
-    lines.append(f"{pad}const long long {pos_v.name} = (long long)({em.expr(plan.target)});")
+    need_shared_pos = any(u.target is None for u in plan.updates)
+    if need_shared_pos:
+      lines.append(f"{pad}const long long {pos_v.name} = (long long)({em.expr(plan.target)});")
+    upd_pos_vars: list[ir.Var] = []
+    for k, u in enumerate(plan.updates):
+      if u.target is None:
+        upd_pos_vars.append(pos_v)
+      else:
+        upv = ir.Var(f"parakeet_bs_pos_{k}", Int64)
+        lines.append(f"{pad}const long long {upv.name} = (long long)({em.expr(u.target)});")
+        upd_pos_vars.append(upv)
     for u, vv in zip(plan.updates, val_vars, strict=True):
       ct = em.ctype(u.buf.type.elt)
       lines.append(f"{pad}const {ct} {vv.name} = ({ct})({em.expr(u.value)});")
     lines.append(f"{pad}if (parakeet_use_smem) {{")
-    for u, sh_v, vv in zip(plan.updates, sh_vars, val_vars, strict=True):
+    for k, (u, upv, vv) in enumerate(zip(plan.updates, upd_pos_vars, val_vars, strict=True)):
       ct = em.ctype(u.buf.type.elt)
-      st_sh = ir.Store(sh_v, pos_v, vv, atomic=u.op, atomic_fold=u.fold)
+      st_sh = ir.Store(sh_vars[slot_of_upd[k]], upv, vv, atomic=u.op, atomic_fold=u.fold)
       if not emit_cuda_atomic_store(em, st_sh, ct, vv.name, lines, pad + "  "):
         return None
     lines.append(f"{pad}}} else {{")
-    for u, vv in zip(plan.updates, val_vars, strict=True):
+    for u, upv, vv in zip(plan.updates, upd_pos_vars, val_vars, strict=True):
       ct = em.ctype(u.buf.type.elt)
-      st_gl = ir.Store(u.buf, pos_v, vv, atomic=u.op, atomic_fold=u.fold)
+      st_gl = ir.Store(u.buf, upv, vv, atomic=u.op, atomic_fold=u.fold)
       if not emit_cuda_atomic_store(em, st_gl, ct, vv.name, lines, pad + "  "):
         return None
     lines.append(f"{pad}}}")
@@ -2813,7 +2836,7 @@ def generate_block_scatter_cuda_kernel(
   lines.append(
     f"{fpad}for (long long {bi_v.name} = parakeet_tid; {bi_v.name} < parakeet_dsize; {bi_v.name} += {threads}) {{"
   )
-  for k, (u, sh_v, id_v) in enumerate(zip(plan.updates, sh_vars, id_vars, strict=True)):
+  for k, ((u, _ident), sh_v, id_v) in enumerate(zip(unique_slots, sh_vars, id_vars, strict=True)):
     elt = u.buf.type.elt
     ct = em.ctype(elt)
     bv_v = ir.Var(f"parakeet_bv_{k}", elt)

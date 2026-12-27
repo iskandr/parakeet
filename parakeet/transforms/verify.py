@@ -554,6 +554,10 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
         check_expr(s.target, visible, "IndexScatter target")
         for u in s.updates:
           check_expr(u.value, visible, "IndexScatter value")
+          if u.target is not None:
+            if not _is_int(u.target.type):
+              _fail(fn, phase, f"IndexScatter update target has non-integer type {u.target.type}")
+            check_expr(u.target, visible, "IndexScatter update target")
           if u.fold is not None:
             mc = visible.mark()
             visible.add(u.fold.a.uid)
@@ -864,6 +868,8 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
     check_block(bsc.body)
     for u, ident in zip(bsc.updates, bsc.identities, strict=True):
       check_expr(u.value)
+      if u.target is not None:
+        check_expr(u.target)
       check_expr(ident)
       if u.fold is not None:
         check_block(u.fold.combine)

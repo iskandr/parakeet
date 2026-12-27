@@ -3700,7 +3700,7 @@ def _invert_injective_scatter(
     body_assigns.append(st)
 
   dest_uids = [u.buf.uid for u in s.updates]
-  if len(set(dest_uids)) != len(dest_uids):
+  if len(set(dest_uids)) != len(dest_uids) or any(u.target is not None for u in s.updates):
     return None
   dest_uid_set = set(dest_uids)
 

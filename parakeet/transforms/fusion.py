@@ -867,12 +867,32 @@ def fuse_vertical_pair(
       new_body = [rewriter.stmt(t) for t in consumer.body]
       new_target = rewriter.expr(consumer.target)
       new_updates = [
-        ir.ScatterUpdate(u.buf, rewriter.expr(u.value), u.op, u.fold, u.associative, u.commutative)
+        ir.ScatterUpdate(
+          u.buf,
+          rewriter.expr(u.value),
+          u.op,
+          u.fold,
+          u.associative,
+          u.commutative,
+          None if u.target is None else rewriter.expr(u.target),
+        )
         for u in consumer.updates
       ]
       new_where = None if consumer.where is None else rewriter.expr(consumer.where)
       if rewriter.ok and rewriter.replaced == consumer_reads:
-        consumer.body[:] = inlined_prefix + [Assign(elem, inlined_value)] + new_body
+        inlined_stmts = inlined_prefix + [Assign(elem, inlined_value)]
+        # When the inlined producer prefix has no checks, place it right before
+        # the first consumer statement that reads ``elem`` so leading consumer
+        # bounds checks stay at the top of the scatter body (and hoist cleanly in LICM).
+        if not any(isinstance(t, ir.Check) for t in ir.walk_stmts(inlined_prefix)):
+          insert_at = len(new_body)
+          for bi, bst in enumerate(new_body):
+            if uses([bst], {elem.uid}):
+              insert_at = bi
+              break
+          consumer.body[:] = new_body[:insert_at] + inlined_stmts + new_body[insert_at:]
+        else:
+          consumer.body[:] = inlined_stmts + new_body
         consumer.target = new_target
         consumer.updates = new_updates
         consumer.where = new_where
@@ -2837,6 +2857,7 @@ def fuse_write_through_map(
   a_acc: tuple[set[int], set[int]] | None = None,
   b_acc: tuple[set[int], set[int]] | None = None,
   shape_checked: bool = False,
+  allow_reduce_a: bool = False,
 ) -> bool:
   """Merge dependent same-shape ``IndexMap`` ``b`` into ``a`` when ``b`` reads
   local buffers written by ``a`` at the exact same index (e.g. Adam's
@@ -2845,7 +2866,7 @@ def fuse_write_through_map(
   if not shape_checked:
     if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
       return False
-    if contains_reduce(a) or contains_reduce(b):
+    if (not allow_reduce_a and contains_reduce(a)) or contains_reduce(b):
       return False
   a_reads, a_writes = buffer_accesses(a.body) if a_acc is None else a_acc
   b_reads, b_writes = buffer_accesses(b.body) if b_acc is None else b_acc
@@ -2916,8 +2937,38 @@ def fuse_write_through_map(
   return True
 
 
+def _same_scatter_combiner(u1: ir.ScatterUpdate, u2: ir.ScatterUpdate) -> bool:
+  """True when two associative, commutative updates use the exact same combiner."""
+  if u1.op != u2.op or u1.op in ("assign", "fold_carry"):
+    return False
+  if not (u1.associative and u1.commutative and u2.associative and u2.commutative):
+    return False
+  if u1.op != "fold":
+    return True
+  f1, f2 = u1.fold, u2.fold
+  if f1 is None or f2 is None or f1.carries or f2.carries:
+    return False
+  if (f1.init is None) != (f2.init is None):
+    return False
+  if f1.init is not None and not ir.same(f1.init, f2.init):
+    return False
+  # Alpha-equivalence check on scalar combiner body (a, b) -> combined
+  cl = Cloner({f2.a.uid: f1.a, f2.b.uid: f1.b})
+  if len(f1.combine) != len(f2.combine):
+    return False
+  for s1, s2 in zip(f1.combine, f2.combine, strict=True):
+    if isinstance(s1, Assign) and isinstance(s2, Assign) and ir.same(s1.value, cl.expr(s2.value)):
+      cl.m[s2.var.uid] = s1.var
+    else:
+      return False
+  return ir.same(f1.combined, cl.expr(f2.combined))
+
+
 def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, allocs) -> bool:
-  """Merge independent updates to the same key (and guard), sharing its computation and checks."""
+  """Merge compatible same-shape ``IndexScatter`` statements, sharing common
+  prefix computations/checks and (when destination buffers overlap) sharing a
+  single privatized/SMEM accumulation buffer for matching associative,
+  commutative combiners."""
   if a.scope.owned or b.scope.owned or a.parallel != b.parallel or (a.where is None) != (b.where is None):
     return False
   if not facts.same_shape(a.shape, b.shape) or not facts.same_expr(a.dest_size, b.dest_size):
@@ -2927,13 +2978,32 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
   local = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
   if not (wa | wb) <= local:
     return False
-  if buffers_may_alias(wa, rb | wb, allocs) or buffers_may_alias(wb, ra, allocs):
+  # Reads in a/b must not alias buffers written by the other (ignoring the
+  # implicit read-modify-write of a scatter's own destination buffers).
+  ra_pure = ra - wa
+  rb_pure = rb - wb
+  if buffers_may_alias(wa, rb_pure, allocs) or buffers_may_alias(wb, ra_pure, allocs):
+    return False
+  shared_dst = wa & wb
+  if shared_dst:
+    # Overlapping destination buffers require every update to each shared buffer
+    # to be associative, commutative, and use the exact same combiner.
+    for uid in shared_dst:
+      ua = [u for u in a.updates if u.buf.uid == uid]
+      ub = [u for u in b.updates if u.buf.uid == uid]
+      if not ua or not ub:
+        return False
+      ref = ua[0]
+      if not all(_same_scatter_combiner(ref, u) for u in (*ua, *ub)):
+        return False
+  # Distinct destination buffers written by a and b must not alias each other.
+  if buffers_may_alias(wa - shared_dst, wb - shared_dst, allocs):
     return False
   if any(
     not isinstance(t, (ir.Check, Assign)) or not all(pure(e) for e in ir.stmt_exprs(t)) for t in (*a.body, *b.body)
   ):
     return False
-  if not all(pure(u.value) for u in (*a.updates, *b.updates)):
+  if not all(pure(u.value) and (u.target is None or pure(u.target)) for u in (*a.updates, *b.updates)):
     return False
 
   def _same_expr(ex: Expr, ey: Expr) -> bool:
@@ -2956,24 +3026,37 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
     else:
       break
     common += 1
-  if (
-    not _same_expr(a.target, cl.expr(b.target))
-    or (a.where is not None and not _same_expr(a.where, cl.expr(b.where)))
-    or any(isinstance(t, ir.Check) for t in (*a.body[common:], *b.body[common:]))
+  if (a.where is not None and not _same_expr(a.where, cl.expr(b.where))) or any(
+    isinstance(t, ir.Check) for t in (*a.body[common:], *b.body[common:])
   ):
     return False
+  b_target_c = cl.expr(b.target)
+  same_target = _same_expr(a.target, b_target_c)
+  # Only merge scatters with different targets when they actually share a
+  # destination buffer (so they share one privatized/SMEM histogram); merging
+  # disjoint destination buffers with different targets (such as attention dQ
+  # and dK) gives no privatization savings and blocks contraction inversion.
+  if not same_target and not shared_dst:
+    return False
+  # If targets differ and there are coupled fold_carry updates in b, keep separate
+  # unless all updates in a and b are simple single-channel updates.
+  if not same_target and any(u.op == "fold_carry" or (u.fold is not None and u.fold.carries) for u in b.updates):
+    return False
   a.body.extend(cl.block(b.body[common:]))
-  a.updates.extend(
-    ir.ScatterUpdate(
-      u.buf,
-      cl.expr(u.value),
-      u.op,
-      None if u.fold is None else cl.fold(u.fold),
-      u.associative,
-      u.commutative,
+  for u in b.updates:
+    ut_c = b_target_c if u.target is None else cl.expr(u.target)
+    u_tgt = None if _same_expr(a.target, ut_c) else ut_c
+    a.updates.append(
+      ir.ScatterUpdate(
+        u.buf,
+        cl.expr(u.value),
+        u.op,
+        None if u.fold is None else cl.fold(u.fold),
+        u.associative,
+        u.commutative,
+        u_tgt,
+      )
     )
-    for u in b.updates
-  )
   return True
 
 
@@ -3046,6 +3129,7 @@ def fuse_block(
   *,
   allow_two_pass: bool = True,
   fast_math: bool = False,
+  allow_reduce_write_through: bool = False,
 ) -> list:
   """Walk ``block`` merging adjacent compatible reductions and maps."""
   facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
@@ -3057,10 +3141,19 @@ def fuse_block(
       if isinstance(s, (IndexMap, IndexReduce)):
         sub_facts.activate_nonempty(s.shape)
       for b in subs:
-        b[:] = fuse_block(b, sub_facts, allocs, max_bufs=max_bufs, allow_two_pass=allow_two_pass, fast_math=fast_math)
+        b[:] = fuse_block(
+          b,
+          sub_facts,
+          allocs,
+          max_bufs=max_bufs,
+          allow_two_pass=allow_two_pass,
+          fast_math=fast_math,
+          allow_reduce_write_through=allow_reduce_write_through,
+        )
   out: list = []
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
+  block_allocs = {st.var.uid for st in block if isinstance(st, ir.Alloc)}
   # Per-block immutable statement caches (invalidated for ``s`` whenever ``s`` mutates).
   uses_cache: dict[int, frozenset[int]] = {}
   defs_cache: dict[int, frozenset[int]] = {}
@@ -3315,6 +3408,40 @@ def fuse_block(
                 continue
               if fuse_write_through_map(
                 s, nxt, step_facts, allocs, a_acc=(a_reads, a_writes), b_acc=(nxt_r, nxt_w), shape_checked=True
+              ):
+                out.extend(hoist)
+                walk_facts = step_facts
+                if step_changed:
+                  walk_epoch += 1
+                sunk.extend(sink_more)
+                _invalidate_map(s)
+                k = j + 1
+                continue
+            if (
+              allow_reduce_write_through
+              and s_has_red
+              and not nxt_has_red
+              and nxt_w
+              and nxt_w <= block_allocs
+              and s.ordered == nxt.ordered
+              and s.parallel == nxt.parallel
+              and len(s.shape) == len(nxt.shape)
+              and step_facts.same_iteration_shape(s.shape, nxt.shape)
+            ):
+              sr = _split_single_reduce_map(s)
+              if (
+                sr is not None
+                and not _looks_like_contraction(s, sr[1])
+                and fuse_write_through_map(
+                  s,
+                  nxt,
+                  step_facts,
+                  allocs,
+                  a_acc=(a_reads, a_writes),
+                  b_acc=(nxt_r, nxt_w),
+                  shape_checked=True,
+                  allow_reduce_a=True,
+                )
               ):
                 out.extend(hoist)
                 walk_facts = step_facts
@@ -3758,6 +3885,7 @@ def fuse_siblings(fn: ir.Function, options, ctx=None) -> None:
     return
   target = getattr(options, "target", None)
   max_bufs = 96 if (target is not None and target.kind == "cuda") else 20
+  scatters_before = sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, IndexScatter))
   before = _fn_stmt_sig(fn) if ctx is not None else ()
   binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
@@ -3766,6 +3894,11 @@ def fuse_siblings(fn: ir.Function, options, ctx=None) -> None:
   )
   if ctx is not None and _fn_stmt_sig(fn) != before:
     ctx.notify_block_changed()
+  scatters_after = sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, IndexScatter))
+  if scatters_after < scatters_before:
+    # Merging adjacent scatters can reduce a producer buffer's reader count to 1
+    # (e.g. edge gradients read by both source and target scatters); fuse it now.
+    fuse_vertical(fn, options, ctx=ctx)
   if target is not None and target.kind == "cuda":
     before2 = _fn_stmt_sig(fn) if ctx is not None else ()
     binfo2 = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
@@ -5312,8 +5445,12 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     if not changed:
       break
     any_changed = True
-  if any_changed:
-    # One sibling cleanup pass merges adjacent reductions newly unblocked (e.g. LN1 d_b1 + d_g1).
+  has_reduce_wt_cand = not any_changed and any(
+    isinstance(st, IndexMap) and contains_reduce(st) for st in ir.walk_stmts(fn.body)
+  )
+  if any_changed or has_reduce_wt_cand:
+    # One sibling cleanup pass merges adjacent reductions newly unblocked (e.g. LN1 d_b1 + d_g1)
+    # and write-through fuses saved row-reduction outputs into trailing same-shape elementwise maps.
     # Keep CUDA warp-reduce row pipelines in multi-stage primitive form so WarpRowReducePlan matches.
     is_cuda = target is not None and target.kind == "cuda"
     max_bufs = 96 if is_cuda else 20
@@ -5327,6 +5464,7 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
       max_bufs=max_bufs,
       allow_two_pass=not is_cuda,
       fast_math=bool(getattr(options, "fast_math", False)),
+      allow_reduce_write_through=True,
     )
     if ctx is not None and _fn_stmt_sig(fn) != before:
       ctx.notify_block_changed()

@@ -204,6 +204,8 @@ def _subst_var_stmts(stmts: list, target_uid: int, replacement: ir.Expr) -> None
       s.target = _subst_var_expr(s.target, target_uid, replacement)
       for u in s.updates:
         u.value = _subst_var_expr(u.value, target_uid, replacement)
+        if u.target is not None:
+          u.target = _subst_var_expr(u.target, target_uid, replacement)
         if u.fold is not None:
           f = u.fold
           f.value = _subst_var_expr(f.value, target_uid, replacement)

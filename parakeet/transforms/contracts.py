@@ -1055,6 +1055,8 @@ class _IRAbstractInterpreter:
         self._scan_expr(s.dest_size, env, nz)
         self._scan_expr(s.target, b_env, b_nz)
         for u in s.updates:
+          if u.target is not None:
+            self._scan_expr(u.target, b_env, b_nz)
           self._scan_expr(u.value, b_env, b_nz)
           if u.op != "assign":
             self._mark_read(u.buf, f"scatter_{u.op}")
@@ -1751,6 +1753,7 @@ def audit_ir_visitor_completeness() -> list[str]:
   p_sc_ce, ld_sc_ce = _mk_probe("p_sc_combined")
   p_sc_cy, ld_sc_cy = _mk_probe("p_sc_carry_comb")
   p_sc_w, ld_sc_w = _mk_probe("p_sc_where")
+  p_sc_utgt, ld_sc_utgt = _mk_probe("p_sc_upd_target")
   t_sc = ir.Var("t_sc", _F32)
   cy_f = ir.Carry(
     ir.Var("cy_r", _F32),
@@ -1778,7 +1781,14 @@ def audit_ir_visitor_completeness() -> list[str]:
     ops.ZERO,
     [
       ir.ScatterUpdate(b0, ops.const(1.0, _F32), "fold", fold=f_sc, associative=False, commutative=False),
-      ir.ScatterUpdate(b1, ops.const(2.0, _F32), "fold_carry", associative=False, commutative=False),
+      ir.ScatterUpdate(
+        b1,
+        ops.const(2.0, _F32),
+        "fold_carry",
+        associative=False,
+        commutative=False,
+        target=ops.cast(ld_sc_utgt, _I64),
+      ),
     ],
     sc_s,
     where=ops.cmp("gt", ld_sc_w, ops.const(0.0, _F32)),
@@ -1787,6 +1797,7 @@ def audit_ir_visitor_completeness() -> list[str]:
   _check_probe("IndexScatter.fold.combined", sct, p_sc_ce)
   _check_probe("IndexScatter.fold.carries.combined", sct, p_sc_cy)
   _check_probe("IndexScatter.where", sct, p_sc_w)
+  _check_probe("IndexScatter.updates.target", sct, p_sc_utgt)
 
   # Coupled carry buffer b1 must NOT have its initializer dropped by dead_code when b0 is live!
   sc_fn.owned.extend([b0, b1])
