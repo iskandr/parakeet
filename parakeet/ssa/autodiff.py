@@ -137,11 +137,11 @@ def _const_int(e: ir.Expr) -> int | None:
 _DAG_TRAPPING_INT_OPS = frozenset({"div", "floordiv", "mod", "lshift", "rshift"})
 
 
-def _dag_node_is_speculative_safe(e: ir.Expr, memo: dict[int, bool], safe_tgets: set[int]) -> bool:
+def _dag_node_is_speculative_safe(e: ir.Expr, memo: dict[int, tuple[ir.Expr, bool]], safe_tgets: set[int]) -> bool:
   eid = id(e)
   hit = memo.get(eid)
-  if hit is not None:
-    return hit
+  if hit is not None and hit[0] is e:
+    return hit[1]
   if isinstance(e, (ir.Const, ir.Var, ir.Null, ssa.Val)):
     ok = True
   elif isinstance(e, TensorGet):
@@ -157,7 +157,7 @@ def _dag_node_is_speculative_safe(e: ir.Expr, memo: dict[int, bool], safe_tgets:
       ok = all(_dag_node_is_speculative_safe(a, memo, safe_tgets) for a in e.args)
   else:
     ok = False
-  memo[eid] = ok
+  memo[eid] = (e, ok)
   return ok
 
 
@@ -198,7 +198,7 @@ def _unshare_expr_dag(block: list[ssa.Stmt], expr: ir.Expr, *, safe_tgets: set[i
     return expr
 
   stgets = safe_tgets if safe_tgets is not None else set()
-  safe_memo: dict[int, bool] = {}
+  safe_memo: dict[int, tuple[ir.Expr, bool]] = {}
   bound_vals: dict[int, ssa.Val] = {}
   rebuilt_memo: dict[int, ir.Expr] = {}
 

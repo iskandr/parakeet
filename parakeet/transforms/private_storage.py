@@ -526,12 +526,21 @@ class _ScratchCloner(Cloner):
           elt = u.buf.type.elt
           dst = self.buffers[elt]
           addr_v = ir.Var("sc_addr", ops.I)
-          cur_v = ir.Var("sc_cur", elt)
           rhs_v = ir.Var("sc_rhs", elt)
           stores.append(ir.Assign(addr_v, self.address(u.buf, pos_u)))
-          stores.append(ir.Assign(cur_v, ir.Load(dst, addr_v)))
+          fold_used = {
+            x.uid
+            for ex in (f.combined, *(e for st_f in ir.walk_stmts(f.combine) for e in ir.stmt_exprs(st_f)))
+            for x in ir.walk_expr(ex)
+            if isinstance(x, ir.Var)
+          }
+          ccl_map: dict[int, ir.Expr] = {f.b.uid: rhs_v}
+          if f.a.uid in fold_used:
+            cur_v = ir.Var("sc_cur", elt)
+            stores.append(ir.Assign(cur_v, ir.Load(dst, addr_v)))
+            ccl_map[f.a.uid] = cur_v
           stores.append(ir.Assign(rhs_v, ops.cast(self.expr(u.value), elt)))
-          ccl = Cloner({f.a.uid: cur_v, f.b.uid: rhs_v}, home=inner_scope)
+          ccl = Cloner(ccl_map, home=inner_scope)
           stores.extend(ccl.block(f.combine))
           stores.append(ir.Store(dst, addr_v, ops.cast(ccl.expr(f.combined), elt)))
         else:

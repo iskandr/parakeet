@@ -721,6 +721,7 @@ def _sorted(el, x, *, key=None, reverse=False):
       ord_rev.elt,
       (n,),
       lambda idx: ops.isub(n_minus_1, el.elem(flipped_ord, idx)),
+      roots=el.get_roots(flipped_ord),
       cost=2,
     )
   else:

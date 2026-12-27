@@ -5954,11 +5954,24 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
           if atomic:
             stores.append(Store(dst, spos, val, atomic="fold", atomic_fold=cl.fold(u.fold)))
           else:
-            cur_v = Var("sc_cur", elt)
+            fold_used = {
+              x.uid
+              for ex in (
+                u.fold.combined,
+                *(e for st_f in ir.walk_stmts(u.fold.combine) for e in ir.stmt_exprs(st_f)),
+              )
+              for x in ir.walk_expr(ex)
+              if isinstance(x, Var)
+            }
+            ccl_map: dict[int, Expr] = {}
+            if u.fold.a.uid in fold_used:
+              cur_v = Var("sc_cur", elt)
+              stores.append(Assign(cur_v, Load(dst, spos)))
+              ccl_map[u.fold.a.uid] = cur_v
             rhs_v = Var("sc_rhs", elt)
-            stores.append(Assign(cur_v, Load(dst, spos)))
             stores.append(Assign(rhs_v, val))
-            ccl = Cloner({u.fold.a.uid: cur_v, u.fold.b.uid: rhs_v})
+            ccl_map[u.fold.b.uid] = rhs_v
+            ccl = Cloner(ccl_map)
             stores.extend(ccl.block(u.fold.combine))
             stores.append(Store(dst, spos, cast(ccl.expr(u.fold.combined), elt)))
         else:
