@@ -1185,6 +1185,8 @@ PARAKEET_SUPPORT_FN void parakeet_export(parakeet_call* rt, parakeet_buf* b, par
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
+typedef int (*parakeet_blas_get_nt_fn)(void);
+typedef void (*parakeet_blas_set_nt_fn)(int);
 
 #if defined(PARAKEET_WORKER_UNIT)
 PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device);
@@ -1244,9 +1246,6 @@ PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total
   return (total + size - 1) / size;
 }
 
-typedef int (*parakeet_blas_get_nt_fn)(void);
-typedef void (*parakeet_blas_set_nt_fn)(int);
-
 /* Refcounted process-wide single-thread BLAS scope (ctrl = {get_fn, set_fn, lock, depth, saved_nt}). */
 PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_enter(parakeet_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
@@ -1277,10 +1276,11 @@ PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_exit(parakeet_call* rt) {
 }
 #endif
 
-/* Only include dense/micro GEMM helpers when building standalone or a GEMM module;
-   non-GEMM modules and GPU host wrappers skip compiling 400 lines of AVX micro-kernels. */
-#if defined(PARAKEET_POOL_GEMM) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
-#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
+/* Always declare the hidden dense/micro GEMM ABI in worker/PCH headers so GEMM
+   and non-GEMM modules share a single PCH and canonical worker object cache.
+   Emit the definitions only in PARAKEET_GEMM_UNIT (incremental parakeet_gemm.o),
+   explicit PARAKEET_POOL_GEMM, or standalone non-split builds. */
+#if defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden"))) int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
                                            parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                            parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
@@ -1292,7 +1292,7 @@ __attribute__((visibility("hidden"))) int64_t parakeet_gemm_acc(parakeet_call* r
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k);
-#else
+#elif defined(PARAKEET_GEMM_UNIT) || defined(PARAKEET_POOL_GEMM) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
 /* C = op(A) op(B) through the BLAS found at run time: C is m x n and
    contiguous, A and B are row-major with leading dimensions lda and ldb,
    taken transposed when ta / tb are set. */
@@ -1345,7 +1345,7 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1462,7 +1462,7 @@ static void parakeet_gemv_dispatch(parakeet_call* rt, int64_t dbl, char* cp,
 }
 
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1700,7 +1700,7 @@ static void parakeet_micro_gemm_##SFX( \
 PARAKEET_DEF_MICRO_GEMM(float, f32)
 PARAKEET_DEF_MICRO_GEMM(double, f64)
 
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1743,7 +1743,7 @@ int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c,
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before parakeet_parallel_for. */
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1790,7 +1790,6 @@ int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64
   }
   return 1;
 }
-#endif
 #endif
 
 /* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
@@ -2350,6 +2349,8 @@ RUNTIME = r"""
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
+typedef int (*parakeet_blas_get_nt_fn)(void);
+typedef void (*parakeet_blas_set_nt_fn)(int);
 
 static void parakeet_serial(parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;

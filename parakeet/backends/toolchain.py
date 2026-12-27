@@ -269,31 +269,35 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
 
 
 def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> tuple[Path | None, tuple[str, ...]]:
-  """Compile allocator (and optional dense GEMM dispatcher) once, linking private
-  storage into each module alongside a matching precompiled header."""
+  """Compile base runtime support once (and incremental dense/micro GEMM support
+  only when needed), linking private storage into each module alongside a single
+  unified precompiled header shared across GEMM and non-GEMM modules."""
   if os.name == "nt" or tc.kind not in ("gcc", "clang") or prelude != runtime_c.PRELUDE:
     return _get_prelude_pch(tc, prelude), ()
 
-  # The split CPU build already defines a hidden ABI for the allocator, parallel
-  # radix argsort, finite-check, and (when PARAKEET_POOL_GEMM is set) dense/micro
-  # GEMM dispatchers. Always compile the support object at full host optimization
-  # (get_toolchain()) so hot runtime helpers run at -O3 -march=native even when
-  # entry orchestration or CUDA host wrappers compile at -O0/-O1.
+  # Always compile support objects at full host optimization (get_toolchain()) so
+  # hot runtime helpers (allocator, parallel argsort, dense/micro GEMM/GEMV) run at
+  # -O3 -march=native even when entry orchestration or loop-free wrappers use -O0.
   support_tc = get_toolchain() if config.opt_level > 0 else tc
-  prefix = "#define PARAKEET_POOL_GEMM\n" if uses_gemm else ""
-  definitions = prefix + "#define PARAKEET_ENTRY_UNIT\n" + prelude
-  declarations = prefix + "#define PARAKEET_WORKER_UNIT\n" + prelude
-  digest = hashlib.sha256(
-    "\0".join([definitions, support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]).encode()
-  ).hexdigest()[:24]
-  stem = "parakeet_gemm" if uses_gemm else "parakeet_pool"
-  obj = cache_dir() / f"{stem}_{digest}.o"
+  declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
+  pool_src = "#define PARAKEET_ENTRY_UNIT\n" + prelude
+  cdir = cache_dir()
+  tc_sig = [support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]
+  pool_digest = hashlib.sha256("\0".join([pool_src, *tc_sig]).encode()).hexdigest()[:24]
+  pool_obj = cdir / f"parakeet_pool_{pool_digest}.o"
 
-  def build_pool() -> bool:
+  gemm_obj: Path | None = None
+  gemm_src = ""
+  if uses_gemm:
+    gemm_src = "#define PARAKEET_WORKER_UNIT\n#define PARAKEET_GEMM_UNIT\n" + prelude
+    gemm_digest = hashlib.sha256("\0".join([gemm_src, *tc_sig]).encode()).hexdigest()[:24]
+    gemm_obj = cdir / f"parakeet_gemm_{gemm_digest}.o"
+
+  def build_obj(stem: str, obj: Path, text: str) -> bool:
     with tempfile.TemporaryDirectory(prefix=f"{stem}_", dir=obj.parent) as d:
       src = Path(d) / "pool.c"
       tmp = Path(d) / obj.name
-      src.write_text(definitions)
+      src.write_text(text)
       proc = _run([*support_tc.cc, *support_tc.flags, "-c", str(src), "-o", str(tmp)], 60)
       if proc.returncode != 0 or not tmp.is_file():
         return False
@@ -301,19 +305,27 @@ def _module_support(tc: Toolchain, prelude: str, *, uses_gemm: bool = False) -> 
       return True
 
   try:
-    if obj.is_file() and obj.stat().st_size:
+    tasks: list[tuple[str, Path, str]] = []
+    if not (pool_obj.is_file() and pool_obj.stat().st_size):
+      tasks.append(("parakeet_pool", pool_obj, pool_src))
+    if gemm_obj is not None and not (gemm_obj.is_file() and gemm_obj.stat().st_size):
+      tasks.append(("parakeet_gemm", gemm_obj, gemm_src))
+
+    if not tasks:
       pch = _get_prelude_pch(tc, declarations)
     else:
       from concurrent.futures import ThreadPoolExecutor
 
-      # Overlap the two one-time builds on the first cache miss. Only
-      # the calling thread takes the compiler lock.
-      with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(build_pool)
+      # Overlap cold support object builds with the one-time PCH build.
+      with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futs = [pool.submit(build_obj, stem, obj, text) for stem, obj, text in tasks]
         pch = _get_prelude_pch(tc, declarations)
-        if not pending.result():
+        if not all(f.result() for f in futs):
           return None, ()
-    return (pch, (str(obj),)) if pch is not None else (None, ())
+    if pch is None:
+      return None, ()
+    objs = (str(pool_obj), str(gemm_obj)) if gemm_obj is not None else (str(pool_obj),)
+    return pch, objs
   except (OSError, RuntimeError, subprocess.TimeoutExpired):
     return None, ()
 
@@ -369,8 +381,11 @@ def _compile_units(tc: Toolchain, units: tuple[str, str], out: Path, support: Pa
     return False
 
 
-def _worker_tc_key(tc: Toolchain, uses_gemm: bool) -> str:
-  return hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags, "1" if uses_gemm else "0"]).encode()).hexdigest()[:12]
+def _worker_tc_key(tc: Toolchain, uses_gemm: bool = False) -> str:
+  # All workers compile against the single unified PARAKEET_WORKER_UNIT PCH, so
+  # canonical worker .o artifacts are shared across GEMM and non-GEMM modules.
+  _ = uses_gemm
+  return hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags]).encode()).hexdigest()[:12]
 
 
 def has_cached_worker(syms: list[str], *, uses_gemm: bool = False) -> bool:
@@ -417,8 +432,7 @@ def _compile_split_workers(
   entry_tc = (
     tc if entry_opt_level is None else _toolchain(config.cc, entry_opt_level, config.fast_math, tuple(config.cflags))
   )
-  prefix = "#define PARAKEET_POOL_GEMM\n" if uses_gemm else ""
-  declarations = prefix + "#define PARAKEET_WORKER_UNIT\n" + prelude
+  declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
   entry_pch = worker_pch if entry_tc == tc else _get_prelude_pch(entry_tc, declarations)
   if entry_pch is None:
     return False

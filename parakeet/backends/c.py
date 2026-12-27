@@ -3484,11 +3484,16 @@ class CModule:
     self.source = emitter.module()
     if config.print_code:
       print(self.source)
-    if device is not None and config.opt_level > 0:
+    if (
+      config.opt_level > 0
+      and not emitter.has_host_loops
+      and (device is not None or emitter.uses_gemm or emitter.has_argsort)
+    ):
       # Preserve full host optimization when real CPU loops execute on the host (#601);
-      # loop-free GPU host wrappers only unpack ABI slots and launch device kernels,
-      # so compiling them at -O0 shares one single -O0 PCH across all GPU/CPU modules.
-      gpu_opt = None if emitter.has_host_loops else 0
+      # loop-free GPU host wrappers and pure BLAS/GEMV/argsort CPU wrappers only unpack
+      # ABI slots and invoke -O3 runtime/device kernels, so compiling them at -O0 shares
+      # one single -O0 PCH across all GPU/CPU dispatch wrappers.
+      gpu_opt = 0
     else:
       gpu_opt = None
     self.path = toolchain.compile_shared(
