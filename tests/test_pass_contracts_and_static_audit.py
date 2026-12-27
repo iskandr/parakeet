@@ -492,3 +492,29 @@ def test_dynamic_index_tile_ntiles_guarded_against_zero_tile_size():
   post = abstract_interpret_ir(fn)
   check_ir_contract(ALL_PASS_CONTRACTS["lowering"], pre, post, fn)
   assert post.unguarded_zero_divisors == frozenset()
+
+
+def test_abstract_interpret_ir_handles_cyclic_loop_bool_condition():
+  """Regression test: ``_narrow_cond`` must terminate when a loop-carried boolean variable
+  has a self-referential definition (e.g. ``cont = cont and (i < n)``)."""
+  sc = ir.Scope("fn")
+  w_sc = ir.Scope("w", sc)
+  n = ir.Var("n", Int64)
+  i = ir.Var("i", Int64)
+  cont = ir.Var("cont", Bool)
+  body = [
+    ir.Assign(cont, ir.Const(True, Bool)),
+    ir.Assign(i, ops.ZERO),
+    ir.While(
+      [
+        ir.Assign(cont, ir.Prim("and", (cont, ir.Prim("lt", (i, n), Bool)), Bool)),
+        ir.If(cont, [ir.Assign(i, ir.Prim("add", (i, ops.ONE), Int64))], [ir.Break()]),
+        ir.ReleaseScope(w_sc),
+      ],
+      w_sc,
+    ),
+    ir.ReleaseScope(sc),
+  ]
+  fn = ir.Function("cyclic_bool", [n], body, [i], sc)
+  summary = abstract_interpret_ir(fn)
+  assert summary.unguarded_zero_divs == 0

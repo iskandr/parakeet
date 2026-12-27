@@ -673,19 +673,36 @@ class _IRAbstractInterpreter:
               elif b_uid is not None and isinstance(x1, ir.Var) and x1.uid == b_uid:
                 self._narrow_positive_product(x0, env, nz, depth + 1)
 
-  def _narrow_cond(self, cond: ir.Expr, truth: bool, env: dict[int, SignedInterval], nz: set[int]) -> None:
+  def _narrow_cond(
+    self,
+    cond: ir.Expr,
+    truth: bool,
+    env: dict[int, SignedInterval],
+    nz: set[int],
+    _seen: frozenset[int] = frozenset(),
+    depth: int = 0,
+  ) -> None:
+    if depth > 8:
+      return
+    if isinstance(cond, ir.Var):
+      if cond.uid in _seen:
+        return
+      rhs = self.defs.get(cond.uid)
+      if rhs is not None and rhs is not cond:
+        self._narrow_cond(rhs, truth, env, nz, _seen | {cond.uid}, depth + 1)
+      return
     if isinstance(cond, ir.Prim):
       op = cond.op
       if op == "not" and len(cond.args) == 1:
-        self._narrow_cond(cond.args[0], not truth, env, nz)
+        self._narrow_cond(cond.args[0], not truth, env, nz, _seen, depth + 1)
         return
       if op == "and" and len(cond.args) == 2 and truth:
-        self._narrow_cond(cond.args[0], True, env, nz)
-        self._narrow_cond(cond.args[1], True, env, nz)
+        self._narrow_cond(cond.args[0], True, env, nz, _seen, depth + 1)
+        self._narrow_cond(cond.args[1], True, env, nz, _seen, depth + 1)
         return
       if op == "or" and len(cond.args) == 2 and not truth:
-        self._narrow_cond(cond.args[0], False, env, nz)
-        self._narrow_cond(cond.args[1], False, env, nz)
+        self._narrow_cond(cond.args[0], False, env, nz, _seen, depth + 1)
+        self._narrow_cond(cond.args[1], False, env, nz, _seen, depth + 1)
         return
       if op in ("eq", "ne", "lt", "le", "gt", "ge") and len(cond.args) == 2:
         flip = {"eq": "ne", "ne": "eq", "lt": "ge", "ge": "lt", "le": "gt", "gt": "le"}
@@ -730,7 +747,7 @@ class _IRAbstractInterpreter:
               nz.add(a.uid)
         elif isinstance(b, ir.Var):
           swap = {"eq": "eq", "ne": "ne", "lt": "gt", "gt": "lt", "le": "ge", "ge": "le"}
-          self._narrow_cond(ir.Prim(swap[eff], (b, a), cond.type), True, env, nz)
+          self._narrow_cond(ir.Prim(swap[eff], (b, a), cond.type), True, env, nz, _seen, depth + 1)
 
   def _scan_expr(
     self,
@@ -875,6 +892,10 @@ class _IRAbstractInterpreter:
         self._narrow_cond(s.cond, True, env, nz)
       elif isinstance(s, ir.If):
         self._scan_expr(s.cond, env, nz, loop_guarded_written=lgw)
+        if isinstance(s.cond, ir.Const) and isinstance(s.cond.value, bool):
+          live_blk = s.then if s.cond.value else s.orelse
+          self._walk_block(live_blk, env, nz, loop_written=loop_written, in_if=in_if)
+          continue
         pre_uninit = self.uninit_reads
         t_env, t_nz = dict(env), set(nz)
         self._narrow_cond(s.cond, True, t_env, t_nz)
@@ -900,8 +921,12 @@ class _IRAbstractInterpreter:
             tl = t_by_k.get(kind, [])
             el = e_by_k.get(kind, [])
             self.uninit_reads.extend(tl if len(tl) >= len(el) else el)
-        # If ``if (cond) break;`` terminates the then-branch, narrow ``not cond`` for following stmts!
-        if s.then and isinstance(s.then[-1], ir.Break) and not s.orelse:
+        # If the then-branch unconditionally breaks or raises (Check(False)), narrow ``not cond``!
+        then_terminates = bool(s.then) and (
+          isinstance(s.then[-1], ir.Break)
+          or any(isinstance(t, ir.Check) and isinstance(t.cond, ir.Const) and t.cond.value is False for t in s.then)
+        )
+        if then_terminates and not s.orelse:
           self._narrow_cond(s.cond, False, env, nz)
         else:
           for u in set(t_env) & set(e_env):
