@@ -17,7 +17,7 @@ register-blocked GPU kernel supporting:
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from ..ndtypes import BFloat16, BufType, Float16, Float32, ScalarType
 from ..syntax import ir
@@ -39,7 +39,7 @@ from ..transforms.contraction_layout import (
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars, expr_types, used_vars
 from .cuda_rt import MAX_TMA_OPS
 from .device import KernelPlan
-from .gpu_layout import StageLayout, SwizzleSpec, select_load_atom, select_mma_atom, select_store_atom
+from .gpu_layout import StageLayout, StoreAtom, SwizzleSpec, select_load_atom, select_mma_atom, select_store_atom
 from .gpu_pipeline import (
   RingBufferPlan,
   emit_ring_buffer_decls,
@@ -846,35 +846,129 @@ def _select_cuda_wmma_variants(
   return out
 
 
-def _expr_has_unit_stride_in(expr: ir.Expr, var: ir.Var) -> bool:
-  """Return True if ``expr`` has exact additive coefficient +1 in ``var`` (so
-  ``expr(var + 1) == expr(var) + 1``)."""
-  uid = var.uid
+def _is_lossless_int_cast(src: ScalarType, dst: ScalarType) -> bool:
+  if not (src.is_int and dst.is_int):
+    return False
+  if src.is_signed == dst.is_signed:
+    return dst.bits >= src.bits
+  return dst.is_signed and dst.bits > src.bits
 
-  def _coeff(e: ir.Expr, depth: int = 12) -> tuple[bool, int]:
+
+def _collect_safe_local_defs(
+  prefix: list[ir.Stmt],
+  reserved_uids: set[int] | frozenset[int],
+) -> tuple[dict[int, ir.Expr], set[int]]:
+  """Collect single-assignment local definitions from straight-line ``ir.Assign``
+  prefix statements and return ``(local_defs, reassigned_uids)``.
+
+  A variable is marked in ``reassigned_uids`` (and removed from ``local_defs``)
+  if it is assigned more than once, overwrites a reserved variable, or is
+  assigned after being read in an earlier statement.
+  """
+  local_defs: dict[int, ir.Expr] = {}
+  reassigned: set[int] = set()
+  seen_uids = set(reserved_uids)
+  for s in prefix:
+    if not isinstance(s, ir.Assign):
+      continue
+    seen_uids.update(x.uid for x in ir.walk_expr(s.value) if isinstance(x, ir.Var))
+    if s.var.uid in seen_uids:
+      reassigned.add(s.var.uid)
+      local_defs.pop(s.var.uid, None)
+    else:
+      seen_uids.add(s.var.uid)
+      local_defs[s.var.uid] = s.value
+  return local_defs, reassigned
+
+
+def _expr_has_unit_stride_in(
+  expr: ir.Expr,
+  var: ir.Var,
+  local_defs: dict[int, ir.Expr] | None = None,
+  *,
+  forbidden_uids: set[int] | frozenset[int] | None = None,
+  prefix_stmts: list[ir.Stmt] | None = None,
+) -> bool:
+  """Return True if ``expr`` is pure, safe to hoist/reuse across ``var`` and
+  ``var + 1``, and has exact additive coefficient +1 in ``var`` (so
+  ``expr(var + 1) == expr(var) + 1``).
+
+  Enforces the full safety invariants of ``_collect_idx``:
+  * Rejects any ``ir.Load`` or ``ir.RtCall`` reachable from ``expr``.
+  * Rejects any reference to ``forbidden_uids`` (e.g. ``fold.result``) or any
+    locally reassigned variable when ``prefix_stmts`` is supplied.
+  * Rejects cyclic local definitions and narrowing / non-lossless ``ir.Cast``.
+  """
+  uid = var.uid
+  forbidden = set(forbidden_uids) if forbidden_uids is not None else set()
+  if prefix_stmts is not None:
+    defs, reassigned = _collect_safe_local_defs(prefix_stmts, forbidden | {uid})
+    forbidden |= reassigned
+  else:
+    defs = local_defs or {}
+
+  if uid in forbidden:
+    return False
+
+  def _is_safe(e: ir.Expr, visiting: frozenset[int], depth: int = 12) -> bool:
+    if depth <= 0:
+      return False
+    for x in ir.walk_expr(e):
+      if isinstance(x, (ir.Load, ir.RtCall)):
+        return False
+      if isinstance(x, ir.Cast) and not _is_lossless_int_cast(x.arg.type, x.type):
+        return False
+      if isinstance(x, ir.Var):
+        if x.uid in forbidden or x.uid in visiting:
+          return False
+        if x.uid in defs and not _is_safe(defs[x.uid], visiting | {x.uid}, depth - 1):
+          return False
+    return True
+
+  if not _is_safe(expr, frozenset()):
+    return False
+
+  def _mentions(e: ir.Expr, visiting: frozenset[int], depth: int = 12) -> bool:
+    if depth <= 0:
+      return True
+    for x in ir.walk_expr(e):
+      if isinstance(x, ir.Var):
+        if x.uid == uid or x.uid in visiting:
+          return True
+        if x.uid in defs and _mentions(defs[x.uid], visiting | {x.uid}, depth - 1):
+          return True
+    return False
+
+  def _coeff(e: ir.Expr, visiting: frozenset[int], depth: int = 12) -> tuple[bool, int]:
     if depth <= 0:
       return False, 0
     if isinstance(e, ir.Const):
       return True, 0
     if isinstance(e, ir.Cast):
-      if e.type.kind in ("i", "u") and e.arg.type.kind in ("i", "u") and e.type.bits >= e.arg.type.bits:
-        return _coeff(e.arg, depth - 1)
+      if _is_lossless_int_cast(e.arg.type, e.type):
+        return _coeff(e.arg, visiting, depth - 1)
       return False, 0
     if isinstance(e, ir.Var):
-      return (True, 1) if e.uid == uid else (True, 0)
+      if e.uid in forbidden or e.uid in visiting:
+        return False, 0
+      if e.uid == uid:
+        return True, 1
+      if e.uid in defs:
+        return _coeff(defs[e.uid], visiting | {e.uid}, depth - 1)
+      return True, 0
     if isinstance(e, ir.Prim):
       if e.op == "add" and len(e.args) == 2:
-        ok0, c0 = _coeff(e.args[0], depth - 1)
-        ok1, c1 = _coeff(e.args[1], depth - 1)
+        ok0, c0 = _coeff(e.args[0], visiting, depth - 1)
+        ok1, c1 = _coeff(e.args[1], visiting, depth - 1)
         return ok0 and ok1, c0 + c1
       if e.op == "sub" and len(e.args) == 2:
-        ok0, c0 = _coeff(e.args[0], depth - 1)
-        ok1, c1 = _coeff(e.args[1], depth - 1)
+        ok0, c0 = _coeff(e.args[0], visiting, depth - 1)
+        ok1, c1 = _coeff(e.args[1], visiting, depth - 1)
         return ok0 and ok1, c0 - c1
       if e.op == "mul" and len(e.args) == 2:
         a, b = e.args
-        ok0, c0 = _coeff(a, depth - 1)
-        ok1, c1 = _coeff(b, depth - 1)
+        ok0, c0 = _coeff(a, visiting, depth - 1)
+        ok1, c1 = _coeff(b, visiting, depth - 1)
         if ok0 and ok1 and c0 == 0 and c1 == 0:
           return True, 0
         if ok0 and c0 == 0 and isinstance(a, ir.Const) and a.value == 1:
@@ -882,12 +976,249 @@ def _expr_has_unit_stride_in(expr: ir.Expr, var: ir.Var) -> bool:
         if ok1 and c1 == 0 and isinstance(b, ir.Const) and b.value == 1:
           return ok0, c0
         return False, 0
-    if any(isinstance(x, ir.Var) and x.uid == uid for x in ir.walk_expr(e)):
+    if _mentions(e, visiting, depth):
       return False, 0
     return True, 0
 
-  ok, c = _coeff(expr)
+  ok, c = _coeff(expr, frozenset())
   return ok and c == 1
+
+
+def _normalize_epilogue_dtype(dtype: str | ScalarType) -> str:
+  if isinstance(dtype, ScalarType):
+    return dtype.name
+  d = str(dtype).strip().lower()
+  return {
+    "f16": "float16",
+    "fp16": "float16",
+    "half": "float16",
+    "float16": "float16",
+    "bf16": "bfloat16",
+    "bfloat16": "bfloat16",
+    "f32": "float32",
+    "fp32": "float32",
+    "float": "float32",
+    "float32": "float32",
+  }.get(d, d)
+
+
+@dataclass(frozen=True)
+class EpilogueStrategy:
+  """Cost-gated CUDA matrix-unit epilogue writeout strategy."""
+
+  mode: str  # "smem_tma_pipelined" | "smem_vec128" | "paired_vec32" | "vec2_f32" | "scalar"
+  epi_n: int = 0
+  epi_stages: int = 1
+  use_stmatrix: bool = False
+  use_tma_store: bool = False
+  swizzle: SwizzleSpec | None = None
+  smem_stride: int = 0
+  smem_bytes: int = 0
+  store_atom: StoreAtom | None = None
+
+
+def choose_epilogue_strategy(
+  out_dtype: str | ScalarType,
+  bm: int,
+  bn: int,
+  dead_smem_bytes: int,
+  *,
+  profile: TargetProfile | None = None,
+  unit_stride_n: bool = True,
+  split_k_enabled: bool = False,
+  m_hint: int | None = None,
+  n_hint: int | None = None,
+  ep_full: bool = False,
+  vec2_contiguous: bool = True,
+  has_straight_line_store: bool = True,
+  pure_f32_store: bool = False,
+  warp_n: int | None = None,
+) -> EpilogueStrategy:
+  """Holistic cost-gated selector for CUDA matrix-unit epilogue writeout.
+
+  Selects between:
+  * ``"smem_tma_pipelined"`` — SM90/SM100 double-buffered (``EPI_STAGES=2``)
+    ``stmatrix.x4`` + ``fence.proxy.async.shared`` + named barrier + TMA bulk
+    store pipeline reusing dead A/B SMEM with zero extra SMEM footprint.
+  * ``"smem_vec128"`` — SM80+ swizzled SMEM staging in dead A/B SMEM followed
+    by cooperative 128-bit ``uint4`` (``st.global.v4``) coalesced stores (8
+    ``float16``/``bfloat16`` elements per instruction) with runtime alignment
+    and tail-bounds fallback.
+  * ``"paired_vec32"`` — direct register-to-global 32-bit paired ``unsigned int``
+    stores for tiny tiles, pre-SM80 targets, or SMEM-constrained tiles where
+    staging + barrier overhead does not pay off.
+  * ``"vec2_f32"`` — direct 64-bit ``float2`` register stores for full
+    ``float32`` tiles (already 100% cache-line coalesced without SMEM bounce).
+  * ``"scalar"`` — general scalar fallback (Split-K atomics, non-unit-stride
+    outputs, piecewise ``If`` trees, or unsupported output element types).
+  """
+  dt = _normalize_epilogue_dtype(out_dtype)
+  if not has_straight_line_store or not unit_stride_n or not vec2_contiguous:
+    return EpilogueStrategy(mode="scalar")
+
+  if dt == "float32":
+    if ep_full and (pure_f32_store or not split_k_enabled):
+      return EpilogueStrategy(
+        mode="vec2_f32",
+        store_atom=select_store_atom("st_global_v2", elem_bytes=4),
+      )
+    return EpilogueStrategy(mode="scalar")
+
+  if dt not in ("float16", "bfloat16"):
+    return EpilogueStrategy(mode="scalar")
+
+  if split_k_enabled:
+    return EpilogueStrategy(mode="scalar")
+
+  eff_cc = profile.compute_capability if (profile is not None and profile.compute_capability != (0, 0)) else (8, 0)
+  eff_warp_n = warp_n if warp_n is not None else (bn // 2 if bn >= 32 else bn)
+  paired_atom = select_store_atom("st_global_v2", elem_bytes=2)
+
+  # Pre-Ampere (< sm_80) or tiny tiles: barrier + SMEM staging does not pay off
+  is_tiny_tile = (
+    bm < 32
+    or bn < 32
+    or (m_hint is not None and m_hint < 32)
+    or (n_hint is not None and n_hint < 32)
+    or (m_hint is not None and n_hint is not None and m_hint * n_hint < 32 * 32)
+  )
+  if eff_cc < (8, 0) or is_tiny_tile or bm % 16 != 0 or bn % 16 != 0 or eff_warp_n % 16 != 0:
+    return EpilogueStrategy(mode="paired_vec32", store_atom=paired_atom)
+
+  stmatrix_atom = select_store_atom("stmatrix_x4", elem_bytes=2)
+  tma_atom = select_store_atom("tma_store", elem_bytes=2)
+  supports_sm90_tma = eff_cc >= stmatrix_atom.min_sm and eff_cc >= tma_atom.min_sm
+
+  # SM90/SM100 double-buffered EPI_STAGES=2 stmatrix.x4 + TMA bulk-store pipeline
+  if supports_sm90_tma:
+    for epi_n in (64, 32, 16):
+      if epi_n > bn // 2 or bn % epi_n != 0:
+        continue
+      ident_swiz = SwizzleSpec.identity(elem_bytes=2, fast_dim=epi_n)
+      epi_stride = ident_swiz.smem_stride(epi_n)
+      need_bytes = 2 * bm * epi_stride * 2
+      if need_bytes <= dead_smem_bytes:
+        return EpilogueStrategy(
+          mode="smem_tma_pipelined",
+          epi_n=epi_n,
+          epi_stages=2,
+          use_stmatrix=True,
+          use_tma_store=True,
+          swizzle=ident_swiz,
+          smem_stride=epi_stride,
+          smem_bytes=need_bytes,
+          store_atom=tma_atom,
+        )
+
+  # SM80+ swizzled SMEM staging + cooperative 128-bit uint4 (st.global.v4) stores
+  vec128_atom = select_store_atom("st_global_v4", elem_bytes=4)
+  for epi_n in (128, 64, 32, 16):
+    if epi_n > bn or bn % epi_n != 0:
+      continue
+    swiz = SwizzleSpec.for_tile(2, epi_n)
+    epi_stride = swiz.smem_stride(epi_n)
+    need_bytes = bm * epi_stride * 2
+    if need_bytes <= dead_smem_bytes:
+      return EpilogueStrategy(
+        mode="smem_vec128",
+        epi_n=epi_n,
+        epi_stages=1,
+        use_stmatrix=supports_sm90_tma,
+        use_tma_store=False,
+        swizzle=swiz,
+        smem_stride=epi_stride,
+        smem_bytes=need_bytes,
+        store_atom=vec128_atom,
+      )
+
+  return EpilogueStrategy(mode="paired_vec32", store_atom=paired_atom)
+
+
+def _match_lowp_unit_stride_epilogue(
+  epilogue_stmts: list[ir.Stmt],
+  fold: ir.Fold,
+  i_var: ir.Var,
+  j_var: ir.Var,
+) -> tuple[list[ir.Stmt], list[ir.Stmt], list[ir.Stmt], ir.Store] | None:
+  """Match any straight-line ``Assign`` prefix + final non-atomic ``Store``
+  into a ``float16``/``bfloat16`` buffer with unit stride along ``j_var`` and
+  no read alias of the destination buffer.
+
+  Returns ``(prefix_stmts, val_prep_stmts, idx_prep_stmts, store_stmt)``
+  supporting arbitrary user-defined fused epilogue payloads (``gelu``,
+  ``tanh``, bias/residual adds, casts, ``select``, etc.) without operator
+  allowlists.
+  """
+  non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
+  if not non_cmt or not isinstance(non_cmt[-1], ir.Store):
+    return None
+  st_last = non_cmt[-1]
+  if st_last.atomic is not None or st_last.atomic_fold is not None:
+    return None
+  if st_last.buf.type.elt not in (Float16, BFloat16):
+    return None
+  prefix = non_cmt[:-1]
+  if not all(isinstance(s, ir.Assign) for s in prefix):
+    return None
+  reads_dst = any(
+    isinstance(e, ir.Load) and e.buf.uid == st_last.buf.uid
+    for s in non_cmt
+    for ex in ir.stmt_exprs(s)
+    for e in ir.walk_expr(ex)
+  )
+  if reads_dst:
+    return None
+  local_defs: dict[int, ir.Expr] = {}
+  seen_uids = {fold.result.uid, i_var.uid, j_var.uid}
+  for s in prefix:
+    assert isinstance(s, ir.Assign)
+    seen_uids.update(x.uid for x in ir.walk_expr(s.value) if isinstance(x, ir.Var))
+    if s.var.uid in seen_uids:
+      return None
+    seen_uids.add(s.var.uid)
+    local_defs[s.var.uid] = s.value
+
+  idx_needed: set[int] = set()
+
+  def _collect_idx(e: ir.Expr) -> bool:
+    for x in ir.walk_expr(e):
+      if isinstance(x, (ir.Load, ir.RtCall)):
+        return False
+      if isinstance(x, ir.Var):
+        if x.uid == fold.result.uid:
+          return False
+        if x.uid in local_defs and x.uid not in idx_needed:
+          idx_needed.add(x.uid)
+          if not _collect_idx(local_defs[x.uid]):
+            return False
+    return True
+
+  if not _collect_idx(st_last.index):
+    return None
+  if not _expr_has_unit_stride_in(st_last.index, j_var, local_defs, forbidden_uids={fold.result.uid}):
+    return None
+
+  val_needed: set[int] = set()
+
+  def _collect_val(e: ir.Expr) -> None:
+    for x in ir.walk_expr(e):
+      if isinstance(x, ir.Var) and x.uid in local_defs and x.uid not in val_needed:
+        val_needed.add(x.uid)
+        _collect_val(local_defs[x.uid])
+
+  _collect_val(st_last.value)
+  val_prep = [s for s in prefix if isinstance(s, ir.Assign) and s.var.uid in val_needed]
+  idx_prep = [s for s in prefix if isinstance(s, ir.Assign) and s.var.uid in idx_needed]
+  return prefix, val_prep, idx_prep, st_last
+
+
+def _emit_store_value_expr(em: CFamilyEmitter, store_ep: ir.Store) -> str:
+  """Emit the exact stored element expression matching ``CFamilyEmitter.store``."""
+  value = em.expr(store_ep.value)
+  if store_ep.value.type is not store_ep.buf.type.elt and store_ep.value.type.name != store_ep.buf.type.elt.name:
+    value = em.pack(em.unpack(value, store_ep.value.type), store_ep.buf.type.elt, store_ep.value.type)
+    value = f"(({em.ctype(store_ep.buf.type.elt)})({value}))"
+  return value
 
 
 def _emit_cuda_ldmatrix_x4(
@@ -929,6 +1260,46 @@ def _emit_cuda_ldmatrix_x4(
       lo = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2]"
       hi = f"parakeet_ldm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2 + 1]"
     lines.append(f"{pad}  {r_dst} = (unsigned int)({lo}) | ((unsigned int)({hi}) << 16);")
+  lines.append(f"{pad}  __syncwarp();")
+  lines.append("#endif")
+  lines.append(f"{pad}}}")
+
+
+def _emit_cuda_stmatrix_x4(
+  lines: list[str],
+  ptr_expr: str,
+  r0: str,
+  r1: str,
+  r2: str,
+  r3: str,
+  *,
+  trans: bool,
+  pad: str,
+) -> None:
+  """Emit ``stmatrix.sync.aligned.m8n8.x4{.trans}.shared::cta.b16`` on ``sm_90+``
+  via :c:func:`parakeet_stmatrix_m8n8_x4` with an exact lane-for-lane
+  warp-exchange fallback on ``< sm_90`` and ``PARAKEET_CUDA_SIMULATE=1``
+  (exact inverse of :func:`_emit_cuda_ldmatrix_x4`)."""
+  helper = "parakeet_stmatrix_m8n8_x4_trans" if trans else "parakeet_stmatrix_m8n8_x4"
+  lines.append(f"{pad}{{")
+  lines.append(f"{pad}  unsigned short* parakeet_sptr = {ptr_expr};")
+  lines.append("#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900")
+  lines.append(f"{pad}  const unsigned int parakeet_ssa = parakeet_cvta_shared_u32(parakeet_sptr);")
+  lines.append(f"{pad}  {helper}(parakeet_ssa, {r0}, {r1}, {r2}, {r3});")
+  lines.append("#else")
+  lines.append(f"{pad}  const int parakeet_w = (int)(parakeet_sgid & 7);")
+  for m_i, r_src in enumerate((r0, r1, r2, r3)):
+    base = m_i * 8
+    lo_v = f"(unsigned short)(({r_src}) & 0xffffu)"
+    hi_v = f"(unsigned short)((unsigned int)({r_src}) >> 16)"
+    if trans:
+      lines.append(f"{pad}  parakeet_stm_sim[parakeet_w][{base} + parakeet_tid4 * 2][parakeet_grp] = {lo_v};")
+      lines.append(f"{pad}  parakeet_stm_sim[parakeet_w][{base} + parakeet_tid4 * 2 + 1][parakeet_grp] = {hi_v};")
+    else:
+      lines.append(f"{pad}  parakeet_stm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2] = {lo_v};")
+      lines.append(f"{pad}  parakeet_stm_sim[parakeet_w][{base} + parakeet_grp][parakeet_tid4 * 2 + 1] = {hi_v};")
+  lines.append(f"{pad}  __syncwarp();")
+  lines.append(f"{pad}  parakeet_copy_16b(parakeet_sptr, &parakeet_stm_sim[parakeet_w][parakeet_lane][0]);")
   lines.append(f"{pad}  __syncwarp();")
   lines.append("#endif")
   lines.append(f"{pad}}}")
@@ -1018,6 +1389,18 @@ def _emit_cuda_mma_m16n8k16(
   lines.append(f"{pad}  __syncwarp();")
   lines.append(f"{pad}}}")
   lines.append("#endif")
+
+
+def _extract_plan_mn_hints(plan: ir.SharedTilePlan) -> tuple[int | None, int | None]:
+  m_hi = int(plan.shape[-2].value) if isinstance(plan.shape[-2], ir.Const) else None
+  n_hi = int(plan.shape[-1].value) if isinstance(plan.shape[-1], ir.Const) else None
+  if plan.dim_hints is not None:
+    mh, nh, _kh = plan.dim_hints
+    if m_hi is None and mh.hi is not None:
+      m_hi = mh.hi
+    if n_hi is None and nh.hi is not None:
+      n_hi = nh.hi
+  return m_hi, n_hi
 
 
 def _pick_cuda_wmma_swiz(fast_dim: int, is_half_mma: bool) -> tuple[int, int]:
@@ -1215,6 +1598,473 @@ def _plan_tma_cluster_for_shared_tile(
   return cplan, wroles, True
 
 
+def _resolve_cuda_epilogue_plan(
+  plan: ir.SharedTilePlan,
+  fold: ir.Fold,
+  pure_ep: tuple[list[ir.Stmt], ir.Store] | None,
+  split_k_enabled: bool,
+  mma_atom,
+  bm: int,
+  bn: int,
+  warp_n: int,
+  dead_smem_bytes: int,
+  profile: TargetProfile | None,
+):
+  """Analyze ``plan``'s epilogue IR and invoke :func:`choose_epilogue_strategy`."""
+  epilogue_before = _collect_epilogue_before(plan.before, plan.after)
+  epilogue_stmts = epilogue_before + plan.after
+  i_var, j_var = plan.index[-2], plan.index[-1]
+
+  m_div_bm = isinstance(plan.shape[-2], ir.Const) and int(plan.shape[-2].value) % bm == 0
+  n_div_bn = isinstance(plan.shape[-1], ir.Const) and int(plan.shape[-1].value) % bn == 0
+  if plan.dim_hints is not None:
+    mh, nh, _kh = plan.dim_hints
+    m_div_bm = m_div_bm or mh.divisible_by(bm)
+    n_div_bn = n_div_bn or nh.divisible_by(bn)
+  ep_full = m_div_bm and n_div_bn
+  m_hi, n_hi = _extract_plan_mn_hints(plan)
+
+  lowp_ep = _match_lowp_unit_stride_epilogue(epilogue_stmts, fold, i_var, j_var)
+  can_vec2_f32 = (
+    ep_full
+    and mma_atom.vec2_epilogue_contiguous
+    and pure_ep is not None
+    and len(pure_ep[0]) == 0
+    and pure_ep[1].buf.type.elt == Float32
+    and isinstance(pure_ep[1].value, ir.Var)
+    and pure_ep[1].value.uid == fold.result.uid
+    and _expr_has_unit_stride_in(pure_ep[1].index, j_var, forbidden_uids={fold.result.uid})
+  )
+  fused_vec2_f32: tuple[list[ir.Stmt], ir.Store] | None = None
+  if ep_full and mma_atom.vec2_epilogue_contiguous and not can_vec2_f32 and not split_k_enabled:
+    non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
+    if (
+      non_cmt
+      and isinstance(non_cmt[-1], ir.Store)
+      and non_cmt[-1].atomic is None
+      and non_cmt[-1].atomic_fold is None
+      and non_cmt[-1].buf.type.elt == Float32
+      and all(isinstance(s, ir.Assign) for s in non_cmt[:-1])
+    ):
+      st_last = non_cmt[-1]
+      reserved = {fold.result.uid, i_var.uid, j_var.uid}
+      ldefs, reassigned = _collect_safe_local_defs(non_cmt[:-1], reserved)
+      reads_dst = any(
+        isinstance(e, ir.Load) and e.buf.uid == st_last.buf.uid
+        for s in non_cmt
+        for ex in ir.stmt_exprs(s)
+        for e in ir.walk_expr(ex)
+      )
+      if (
+        not reads_dst
+        and not (reserved & reassigned)
+        and _expr_has_unit_stride_in(st_last.index, j_var, ldefs, forbidden_uids={fold.result.uid} | reassigned)
+      ):
+        fused_vec2_f32 = (non_cmt[:-1], st_last)
+
+  if lowp_ep is not None:
+    out_dtype = lowp_ep[3].buf.type.elt.name
+    has_sl = True
+    unit_n = True
+    pure_f32 = False
+  elif can_vec2_f32:
+    out_dtype = "float32"
+    has_sl = True
+    unit_n = True
+    pure_f32 = True
+  elif fused_vec2_f32 is not None:
+    out_dtype = "float32"
+    has_sl = True
+    unit_n = True
+    pure_f32 = False
+  else:
+    non_cmt_all = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
+    last_st = non_cmt_all[-1] if (non_cmt_all and isinstance(non_cmt_all[-1], ir.Store)) else None
+    out_dtype = last_st.buf.type.elt.name if last_st is not None else "float32"
+    has_sl = False
+    unit_n = False
+    pure_f32 = False
+
+  epi_strat = choose_epilogue_strategy(
+    out_dtype,
+    bm,
+    bn,
+    dead_smem_bytes,
+    profile=profile,
+    unit_stride_n=unit_n,
+    split_k_enabled=split_k_enabled,
+    m_hint=m_hi,
+    n_hint=n_hi,
+    ep_full=ep_full,
+    vec2_contiguous=mma_atom.vec2_epilogue_contiguous,
+    has_straight_line_store=has_sl,
+    pure_f32_store=pure_f32,
+    warp_n=warp_n,
+  )
+  return epi_strat, epilogue_stmts, lowp_ep, can_vec2_f32, fused_vec2_f32, m_div_bm, n_div_bn
+
+
+def _emit_cuda_lowp_epilogue(
+  em: CFamilyEmitter,
+  lines: list[str],
+  epi_strat: EpilogueStrategy,
+  lowp_ep: tuple[list[ir.Stmt], list[ir.Stmt], list[ir.Stmt], ir.Store],
+  fold: ir.Fold,
+  i_var: ir.Var,
+  j_var: ir.Var,
+  skip_ep: set[int],
+  mma_atom,
+  *,
+  bm: int,
+  bn: int,
+  warp_m: int,
+  warp_n: int,
+  r_m: int,
+  r_n: int,
+  n_tiles_8: int,
+  threads: int,
+  m_div_bm: bool,
+  n_div_bn: bool,
+  use_dyn_smem: bool,
+  idx_t: str,
+) -> None:
+  """Emit coalesced ``float16``/``bfloat16`` epilogue writeout according to
+  ``epi_strat`` (``"smem_vec128"``, ``"smem_tma_pipelined"``, or ``"paired_vec32"``)."""
+  prefix_ep, val_prep, idx_prep, store_ep = lowp_ep
+  st_buf = em.data(store_ep.buf)
+  st_idx = em.expr(store_ep.index)
+  st_val = _emit_store_value_expr(em, store_ep)
+  ep_full = m_div_bm and n_div_bn
+  warp_m_base = f"parakeet_i0 + parakeet_sg_m * {warp_m}"
+  warp_n_base = f"parakeet_j0 + parakeet_sg_n * {warp_n}"
+
+  if epi_strat.mode == "paired_vec32":
+    align_mask = (epi_strat.store_atom.align_bytes - 1) if epi_strat.store_atom is not None else 3
+    ep_coords = mma_atom.c_coord_exprs(warp_m_base, warp_n_base, "parakeet_rm", "parakeet_rn", 0)
+    assert ep_coords is not None
+    ep_r0, ep_c0 = ep_coords
+    lines.append("  #pragma unroll")
+    lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
+    lines.append("    #pragma unroll")
+    lines.append(f"    for (int parakeet_rn = 0; parakeet_rn < {n_tiles_8}; ++parakeet_rn) {{")
+    lines.append(f"      const {idx_t} parakeet_jb = {ep_c0};")
+    lines.append("      #pragma unroll")
+    lines.append("      for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {")
+    lines.append(f"        const {idx_t} {i_var.name} = {ep_r0} + (parakeet_er << 3);")
+    if ep_full:
+      lines.append("        unsigned short parakeet_v0, parakeet_v1;")
+      lines.append(f"        {idx_t} parakeet_ep_off;")
+      lines.append("        {")
+      lines.append(f"          const {idx_t} {j_var.name} = parakeet_jb;")
+      lines.append(f"          const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2];")
+      _emit_decl_locals(em, prefix_ep, skip_ep, lines, "          ")
+      em.block(prefix_ep, lines, 5)
+      lines.append(f"          parakeet_ep_off = ({idx_t})({st_idx});")
+      lines.append(f"          parakeet_v0 = (unsigned short)({st_val});")
+      lines.append("        }")
+      lines.append("        {")
+      lines.append(f"          const {idx_t} {j_var.name} = parakeet_jb + 1;")
+      lines.append(
+        f"          const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2 + 1];"
+      )
+      _emit_decl_locals(em, val_prep, skip_ep, lines, "          ")
+      em.block(val_prep, lines, 5)
+      lines.append(f"          parakeet_v1 = (unsigned short)({st_val});")
+      lines.append("        }")
+      lines.append(f"        unsigned short* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+      lines.append(f"        if ((((unsigned long long)parakeet_dp) & {align_mask}ULL) == 0ULL) {{")
+      lines.append(
+        "          parakeet_store_u32_to_u16(parakeet_dp, (unsigned int)parakeet_v0 | ((unsigned int)parakeet_v1 << 16));"
+      )
+      lines.append("        } else {")
+      lines.append("          parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
+      lines.append("        }")
+    else:
+      lines.append(f"        if ({i_var.name} < parakeet_M && parakeet_jb < parakeet_N) {{")
+      lines.append("          unsigned short parakeet_v0;")
+      lines.append(f"          {idx_t} parakeet_ep_off;")
+      lines.append("          {")
+      lines.append(f"            const {idx_t} {j_var.name} = parakeet_jb;")
+      lines.append(
+        f"            const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2];"
+      )
+      _emit_decl_locals(em, prefix_ep, skip_ep, lines, "            ")
+      em.block(prefix_ep, lines, 6)
+      lines.append(f"            parakeet_ep_off = ({idx_t})({st_idx});")
+      lines.append(f"            parakeet_v0 = (unsigned short)({st_val});")
+      lines.append("          }")
+      lines.append(f"          unsigned short* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+      lines.append("          if (parakeet_jb + 1 < parakeet_N) {")
+      lines.append("            unsigned short parakeet_v1;")
+      lines.append("            {")
+      lines.append(f"              const {idx_t} {j_var.name} = parakeet_jb + 1;")
+      lines.append(
+        f"              const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rn][parakeet_er * 2 + 1];"
+      )
+      _emit_decl_locals(em, val_prep, skip_ep, lines, "              ")
+      em.block(val_prep, lines, 7)
+      lines.append(f"              parakeet_v1 = (unsigned short)({st_val});")
+      lines.append("            }")
+      lines.append(f"            if ((((unsigned long long)parakeet_dp) & {align_mask}ULL) == 0ULL) {{")
+      lines.append(
+        "              parakeet_store_u32_to_u16(parakeet_dp, (unsigned int)parakeet_v0 | ((unsigned int)parakeet_v1 << 16));"
+      )
+      lines.append("            } else {")
+      lines.append("              parakeet_dp[0] = parakeet_v0; parakeet_dp[1] = parakeet_v1;")
+      lines.append("            }")
+      lines.append("          } else {")
+      lines.append("            parakeet_dp[0] = parakeet_v0;")
+      lines.append("          }")
+      lines.append("        }")
+    lines.append("      }")
+    lines.append("    }")
+    lines.append("  }")
+    return
+
+  # SMEM-staged coalesced writeout ("smem_vec128" or "smem_tma_pipelined")
+  epi_n = epi_strat.epi_n
+  epi_stride = epi_strat.smem_stride
+  epi_swiz = epi_strat.swizzle if epi_strat.swizzle is not None else SwizzleSpec.identity(elem_bytes=2, fast_dim=epi_n)
+  n_subtiles = bn // epi_n
+  is_tma = epi_strat.mode == "smem_tma_pipelined"
+  sh_epi_src = "(unsigned short*)parakeet_dyn_smem" if use_dyn_smem else "(unsigned short*)parakeet_sh_pool"
+  ep_coords = mma_atom.c_coord_exprs(warp_m_base, warp_n_base, "parakeet_rm", "(parakeet_rp * 2)", 0)
+  assert ep_coords is not None
+  ep_r0, ep_c0 = ep_coords
+
+  def _emit_reg_eval_and_smem_store(sh_ptr_name: str, sub_n0_expr: str | None, pad_base: str) -> None:
+    ind_base = len(pad_base) // 2
+    lines.append(f"{pad_base}#pragma unroll")
+    lines.append(f"{pad_base}for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
+    lines.append(f"{pad_base}  #pragma unroll")
+    lines.append(f"{pad_base}  for (int parakeet_rp = 0; parakeet_rp < {r_n}; ++parakeet_rp) {{")
+    if sub_n0_expr is not None:
+      lines.append(f"{pad_base}    const {idx_t} parakeet_wn_off = parakeet_sg_n * {warp_n} + parakeet_rp * 16;")
+      lines.append(
+        f"{pad_base}    if (parakeet_wn_off >= {sub_n0_expr} && parakeet_wn_off < {sub_n0_expr} + {epi_n}) {{"
+      )
+      p_in = pad_base + "      "
+      i_in = ind_base + 3
+      lines.append(f"{p_in}const {idx_t} parakeet_smem_c_tile = parakeet_wn_off - {sub_n0_expr};")
+    else:
+      p_in = pad_base + "    "
+      i_in = ind_base + 2
+      lines.append(f"{p_in}const {idx_t} parakeet_smem_c_tile = parakeet_sg_n * {warp_n} + parakeet_rp * 16;")
+    lines.append(f"{p_in}const {idx_t} parakeet_ep_r0 = {ep_r0};")
+    lines.append(f"{p_in}const {idx_t} parakeet_ep_c0 = {ep_c0};")
+    lines.append(f"{p_in}unsigned short parakeet_ev[4][2];")
+    lines.append(f"{p_in}#pragma unroll")
+    lines.append(f"{p_in}for (int parakeet_hn = 0; parakeet_hn < 2; ++parakeet_hn) {{")
+    lines.append(f"{p_in}  #pragma unroll")
+    lines.append(f"{p_in}  for (int parakeet_er = 0; parakeet_er < 2; ++parakeet_er) {{")
+    lines.append(f"{p_in}    #pragma unroll")
+    lines.append(f"{p_in}    for (int parakeet_el = 0; parakeet_el < 2; ++parakeet_el) {{")
+    lines.append(f"{p_in}      const {idx_t} {i_var.name} = parakeet_ep_r0 + (parakeet_er << 3);")
+    lines.append(f"{p_in}      const {idx_t} {j_var.name} = parakeet_ep_c0 + (parakeet_hn << 3) + parakeet_el;")
+    lines.append(f"{p_in}      unsigned short parakeet_out_v = 0u;")
+    if not ep_full:
+      lines.append(f"{p_in}      if ({i_var.name} < parakeet_M && {j_var.name} < parakeet_N) {{")
+      p_ev = p_in + "        "
+      i_ev = i_in + 4
+    else:
+      p_ev = p_in + "      "
+      i_ev = i_in + 3
+    lines.append(
+      f"{p_ev}const float {fold.result.name} = parakeet_c[parakeet_rm][parakeet_rp * 2 + parakeet_hn][parakeet_er * 2 + parakeet_el];"
+    )
+    _emit_decl_locals(em, val_prep, skip_ep, lines, p_ev)
+    em.block(val_prep, lines, i_ev)
+    lines.append(f"{p_ev}parakeet_out_v = (unsigned short)({st_val});")
+    if not ep_full:
+      lines.append(f"{p_in}      }}")
+    lines.append(f"{p_in}      parakeet_ev[parakeet_hn * 2 + parakeet_er][parakeet_el] = parakeet_out_v;")
+    lines.append(f"{p_in}    }}")
+    lines.append(f"{p_in}  }}")
+    lines.append(f"{p_in}}}")
+    lines.append(
+      f"{p_in}const unsigned int parakeet_r0 = (unsigned int)parakeet_ev[0][0] | ((unsigned int)parakeet_ev[0][1] << 16);"
+    )
+    lines.append(
+      f"{p_in}const unsigned int parakeet_r1 = (unsigned int)parakeet_ev[1][0] | ((unsigned int)parakeet_ev[1][1] << 16);"
+    )
+    lines.append(
+      f"{p_in}const unsigned int parakeet_r2 = (unsigned int)parakeet_ev[2][0] | ((unsigned int)parakeet_ev[2][1] << 16);"
+    )
+    lines.append(
+      f"{p_in}const unsigned int parakeet_r3 = (unsigned int)parakeet_ev[3][0] | ((unsigned int)parakeet_ev[3][1] << 16);"
+    )
+    if epi_strat.use_stmatrix:
+      lines.append(
+        f"{p_in}const {idx_t} parakeet_sr = parakeet_sg_m * {warp_m} + parakeet_rm * 16 + (parakeet_lane & 15);"
+      )
+      lines.append(f"{p_in}const {idx_t} parakeet_sc = parakeet_smem_c_tile + ((parakeet_lane >> 4) << 3);")
+      col_e = epi_swiz.c_col_expr("parakeet_sr", "parakeet_sc")
+      ptr_e = f"&{sh_ptr_name}[parakeet_sr * {epi_stride} + {col_e}]"
+      _emit_cuda_stmatrix_x4(
+        lines, ptr_e, "parakeet_r0", "parakeet_r1", "parakeet_r2", "parakeet_r3", trans=False, pad=p_in
+      )
+    else:
+      lines.append(
+        f"{p_in}const {idx_t} parakeet_smem_r0 = parakeet_sg_m * {warp_m} + parakeet_rm * 16 + parakeet_grp;"
+      )
+      lines.append(f"{p_in}const {idx_t} parakeet_smem_r1 = parakeet_smem_r0 + 8;")
+      lines.append(f"{p_in}const {idx_t} parakeet_smem_c0 = parakeet_smem_c_tile + (parakeet_tid4 << 1);")
+      lines.append(f"{p_in}const {idx_t} parakeet_smem_c1 = parakeet_smem_c0 + 8;")
+      c00 = epi_swiz.c_col_expr("parakeet_smem_r0", "parakeet_smem_c0")
+      c10 = epi_swiz.c_col_expr("parakeet_smem_r1", "parakeet_smem_c0")
+      c01 = epi_swiz.c_col_expr("parakeet_smem_r0", "parakeet_smem_c1")
+      c11 = epi_swiz.c_col_expr("parakeet_smem_r1", "parakeet_smem_c1")
+      lines.append(
+        f"{p_in}parakeet_store_u32_to_u16(&{sh_ptr_name}[parakeet_smem_r0 * {epi_stride} + {c00}], parakeet_r0);"
+      )
+      lines.append(
+        f"{p_in}parakeet_store_u32_to_u16(&{sh_ptr_name}[parakeet_smem_r1 * {epi_stride} + {c10}], parakeet_r1);"
+      )
+      lines.append(
+        f"{p_in}parakeet_store_u32_to_u16(&{sh_ptr_name}[parakeet_smem_r0 * {epi_stride} + {c01}], parakeet_r2);"
+      )
+      lines.append(
+        f"{p_in}parakeet_store_u32_to_u16(&{sh_ptr_name}[parakeet_smem_r1 * {epi_stride} + {c11}], parakeet_r3);"
+      )
+    if sub_n0_expr is not None:
+      lines.append(f"{pad_base}    }}")
+    lines.append(f"{pad_base}  }}")
+    lines.append(f"{pad_base}}}")
+
+  lines.append("  parakeet_cp_async_wait();")
+  lines.append("  __syncthreads();")
+  lines.append("  {")
+  lines.append(f"    unsigned short* parakeet_sh_epi = {sh_epi_src};")
+
+  if is_tma:
+    epi_stage_elts = bm * epi_stride
+    lines.append(f"    constexpr int PARAKEET_EPI_STAGES = {epi_strat.epi_stages};")
+    lines.append("    #pragma unroll")
+    lines.append(f"    for (int parakeet_sub = 0; parakeet_sub < {n_subtiles}; ++parakeet_sub) {{")
+    lines.append("      const int parakeet_epi_stage = parakeet_sub & (PARAKEET_EPI_STAGES - 1);")
+    lines.append(f"      const {idx_t} parakeet_sub_n0 = ({idx_t})parakeet_sub * {epi_n}LL;")
+    lines.append(f"      unsigned short* parakeet_sh_stg = parakeet_sh_epi + parakeet_epi_stage * {epi_stage_elts};")
+    _emit_reg_eval_and_smem_store("parakeet_sh_stg", "parakeet_sub_n0", "      ")
+    lines.append("      parakeet_fence_proxy_async_shared();")
+    lines.append(f"      parakeet_bar_sync(1, {threads});")
+    lines.append(f"      for ({idx_t} parakeet_er = parakeet_tid; parakeet_er < {bm}; parakeet_er += {threads}) {{")
+    lines.append(f"        const {idx_t} {i_var.name} = parakeet_i0 + parakeet_er;")
+    lines.append(f"        const {idx_t} {j_var.name} = parakeet_j0 + parakeet_sub_n0;")
+    if ep_full:
+      p_fl = "        "
+      i_fl = 4
+    else:
+      conds = []
+      if not m_div_bm:
+        conds.append(f"{i_var.name} < parakeet_M")
+      if not n_div_bn:
+        conds.append(f"{j_var.name} < parakeet_N")
+      lines.append(f"        if ({' && '.join(conds)}) {{")
+      p_fl = "          "
+      i_fl = 5
+    _emit_decl_locals(em, idx_prep, {i_var.uid, j_var.uid}, lines, p_fl)
+    em.block(idx_prep, lines, i_fl)
+    lines.append(f"{p_fl}const {idx_t} parakeet_ep_off = ({idx_t})({st_idx});")
+    lines.append(f"{p_fl}unsigned short* parakeet_gptr = &{st_buf}[parakeet_ep_off];")
+    lines.append(f"{p_fl}const unsigned short* parakeet_sptr = &parakeet_sh_stg[parakeet_er * {epi_stride}];")
+    if n_div_bn:
+      lines.append(f"{p_fl}if ((((unsigned long long)parakeet_gptr) & 15ULL) == 0ULL) {{")
+      lines.append(f"{p_fl}  parakeet_cp_async_bulk_s2g(parakeet_gptr, parakeet_sptr, {epi_n * 2}u);")
+      lines.append(f"{p_fl}}} else {{")
+      lines.append(f"{p_fl}  parakeet_copy_u16(parakeet_gptr, parakeet_sptr, {epi_n}LL);")
+      lines.append(f"{p_fl}}}")
+    else:
+      lines.append(
+        f"{p_fl}if (({j_var.name} + {epi_n} <= parakeet_N) && ((((unsigned long long)parakeet_gptr) & 15ULL) == 0ULL)) {{"
+      )
+      lines.append(f"{p_fl}  parakeet_cp_async_bulk_s2g(parakeet_gptr, parakeet_sptr, {epi_n * 2}u);")
+      lines.append(f"{p_fl}}} else {{")
+      lines.append(
+        f"{p_fl}  const {idx_t} parakeet_rem = (parakeet_N - {j_var.name} < {epi_n}) ? (parakeet_N - {j_var.name}) : {epi_n};"
+      )
+      lines.append(f"{p_fl}  parakeet_copy_u16(parakeet_gptr, parakeet_sptr, (long long)parakeet_rem);")
+      lines.append(f"{p_fl}}}")
+    if not ep_full:
+      lines.append("        }")
+    lines.append("      }")
+    lines.append("      parakeet_cp_async_bulk_commit_group();")
+    lines.append("      parakeet_cp_async_bulk_wait_group_read<PARAKEET_EPI_STAGES - 1>();")
+    lines.append(f"      parakeet_bar_sync(2, {threads});")
+    lines.append("    }")
+    lines.append("    parakeet_cp_async_bulk_wait_group_read<0>();")
+    lines.append("    __syncthreads();")
+    lines.append("  }")
+    return
+
+  # SM80+ "smem_vec128": swizzled SMEM staging + cooperative 128-bit uint4 (st.global.v4) stores
+  chunks_per_row = epi_n // 8
+  chunks_shift = chunks_per_row.bit_length() - 1
+  total_chunks = bm * chunks_per_row
+  if n_subtiles > 1:
+    lines.append("    #pragma unroll")
+    lines.append(f"    for (int parakeet_sub = 0; parakeet_sub < {n_subtiles}; ++parakeet_sub) {{")
+    lines.append("      if (parakeet_sub > 0) __syncthreads();")
+    lines.append(f"      const {idx_t} parakeet_sub_n0 = ({idx_t})parakeet_sub * {epi_n}LL;")
+    pad_s = "      "
+    sub_e = "parakeet_sub_n0"
+    j_sub_prefix = "parakeet_sub_n0 + "
+  else:
+    pad_s = "    "
+    sub_e = None
+    j_sub_prefix = ""
+
+  _emit_reg_eval_and_smem_store("parakeet_sh_epi", sub_e, pad_s)
+  lines.append(f"{pad_s}__syncthreads();")
+  lines.append(
+    f"{pad_s}for ({idx_t} parakeet_ec = parakeet_tid; parakeet_ec < {total_chunks}; parakeet_ec += {threads}) {{"
+  )
+  lines.append(f"{pad_s}  const {idx_t} parakeet_er = parakeet_ec >> {chunks_shift};")
+  lines.append(f"{pad_s}  const {idx_t} parakeet_ec8 = (parakeet_ec & {chunks_per_row - 1}) << 3;")
+  lines.append(f"{pad_s}  const {idx_t} {i_var.name} = parakeet_i0 + parakeet_er;")
+  lines.append(f"{pad_s}  const {idx_t} {j_var.name} = parakeet_j0 + {j_sub_prefix}parakeet_ec8;")
+  if ep_full:
+    p_fl = pad_s + "  "
+    i_fl = len(p_fl) // 2
+  else:
+    conds = []
+    if not m_div_bm:
+      conds.append(f"{i_var.name} < parakeet_M")
+    if not n_div_bn:
+      conds.append(f"{j_var.name} < parakeet_N")
+    lines.append(f"{pad_s}  if ({' && '.join(conds)}) {{")
+    p_fl = pad_s + "    "
+    i_fl = len(p_fl) // 2
+  fl_col = epi_swiz.c_col_expr("parakeet_er", "parakeet_ec8")
+  lines.append(f"{p_fl}const unsigned short* parakeet_sp = &parakeet_sh_epi[parakeet_er * {epi_stride} + {fl_col}];")
+  _emit_decl_locals(em, idx_prep, {i_var.uid, j_var.uid}, lines, p_fl)
+  em.block(idx_prep, lines, i_fl)
+  lines.append(f"{p_fl}const {idx_t} parakeet_ep_off = ({idx_t})({st_idx});")
+  lines.append(f"{p_fl}unsigned short* parakeet_dp = &{st_buf}[parakeet_ep_off];")
+  if n_div_bn:
+    lines.append(f"{p_fl}if ((((unsigned long long)parakeet_dp) & 15ULL) == 0ULL) {{")
+    lines.append(f"{p_fl}  parakeet_copy_16b(parakeet_dp, parakeet_sp);")
+    lines.append(f"{p_fl}}} else {{")
+    lines.append(f"{p_fl}  parakeet_copy_u16(parakeet_dp, parakeet_sp, 8LL);")
+    lines.append(f"{p_fl}}}")
+  else:
+    lines.append(
+      f"{p_fl}if (({j_var.name} + 7 < parakeet_N) && ((((unsigned long long)parakeet_dp) & 15ULL) == 0ULL)) {{"
+    )
+    lines.append(f"{p_fl}  parakeet_copy_16b(parakeet_dp, parakeet_sp);")
+    lines.append(f"{p_fl}}} else {{")
+    lines.append(
+      f"{p_fl}  const {idx_t} parakeet_rem = (parakeet_N - {j_var.name} < 8) ? (parakeet_N - {j_var.name}) : 8;"
+    )
+    lines.append(f"{p_fl}  parakeet_copy_u16(parakeet_dp, parakeet_sp, (long long)parakeet_rem);")
+    lines.append(f"{p_fl}}}")
+  if not ep_full:
+    lines.append(f"{pad_s}  }}")
+  lines.append(f"{pad_s}}}")
+  if n_subtiles > 1:
+    lines.append("    }")
+  lines.append("  }")
+
+
 def _generate_matrix_unit_kernel(
   loop: ir.ParLoop,
   plan: ir.SharedTilePlan,
@@ -1262,6 +2112,7 @@ def _generate_matrix_unit_kernel(
   row_d0_fast = _stage_prefers_dim0_fast(st_row)
   col_d0_fast = _stage_prefers_dim0_fast(st_col)
   dynamic_smem_bytes = 0
+  dead_smem_bytes = 0
   n_stages = 1
   a_swiz_mode = 0
   b_swiz_mode = 0
@@ -1303,6 +2154,8 @@ def _generate_matrix_unit_kernel(
     n_stages = pipeline_budget.in_stages
     a_size = a_slow * a_stride
     b_size = b_slow * b_stride
+    elem_bytes = 2 if is_half_mma else 4
+    dead_smem_bytes = n_stages * (a_size + b_size) * elem_bytes
     warp_m = bm // wm
     warp_n = bn // wn
     expected_elt = Float16 if mma_dtype == "float16" else (BFloat16 if mma_dtype == "bfloat16" else Float32)
@@ -1606,8 +2459,36 @@ def _generate_matrix_unit_kernel(
     lines.append("    return;")
     lines.append("  }")
 
+  # Resolve epilogue strategy before SMEM declaration so dead A/B SMEM reuse
+  # and SM90+ stmatrix simulator buffers are allocated with zero extra GPU SMEM.
+  epi_strat: EpilogueStrategy | None = None
+  lowp_ep = None
+  can_vec2_ep = False
+  fused_vec2_ep: tuple[list[ir.Stmt], ir.Store] | None = None
+  if is_cuda:
+    (
+      epi_strat,
+      epilogue_stmts,
+      lowp_ep,
+      can_vec2_ep,
+      fused_vec2_ep,
+      m_div_bm,
+      n_div_bn,
+    ) = _resolve_cuda_epilogue_plan(
+      plan, fold, pure_ep, split_k_enabled, mma_atom, bm, bn, warp_n, dead_smem_bytes, profile
+    )
+  else:
+    epilogue_before = _collect_epilogue_before(plan.before, plan.after)
+    epilogue_stmts = epilogue_before + plan.after
+    m_div_bm = False
+    n_div_bn = False
+
   # Shared / threadgroup tiles (analytic circular-buffer SMEM budget)
   use_dyn_smem = is_cuda and dynamic_smem_bytes > 0
+  use_smem_epilogue = (
+    is_cuda and not use_ws_tma and epi_strat is not None and epi_strat.mode in ("smem_vec128", "smem_tma_pipelined")
+  )
+  use_flat_smem = use_dyn_smem or use_smem_epilogue
   rb_plan: RingBufferPlan | None = None
   if is_cuda:
     assert pipeline_budget is not None
@@ -1632,6 +2513,10 @@ def _generate_matrix_unit_kernel(
           lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
         lines.append("  unsigned short* parakeet_sh_a = (unsigned short*)parakeet_dyn_smem;")
         lines.append(f"  unsigned short* parakeet_sh_b = parakeet_sh_a + {n_stages * a_size};")
+      elif use_smem_epilogue:
+        lines.append(f"  __align__(16) __shared__ unsigned char parakeet_sh_pool[{n_stages * (a_size + b_size) * 2}];")
+        lines.append("  unsigned short* parakeet_sh_a = (unsigned short*)parakeet_sh_pool;")
+        lines.append(f"  unsigned short* parakeet_sh_b = parakeet_sh_a + {n_stages * a_size};")
       else:
         lines.append(f"  __align__({tma_smem_align}) __shared__ unsigned short parakeet_sh_a[{n_stages}][{a_size}];")
         lines.append(f"  __align__({tma_smem_align}) __shared__ unsigned short parakeet_sh_b[{n_stages}][{b_size}];")
@@ -1651,6 +2536,14 @@ def _generate_matrix_unit_kernel(
         lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
         lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
         lines.append("#endif")
+    elif use_smem_epilogue:
+      lines.append(f"  __align__(16) __shared__ unsigned char parakeet_sh_pool[{n_stages * (a_size + b_size) * 4}];")
+      lines.append("  float* parakeet_sh_a = (float*)parakeet_sh_pool;")
+      lines.append(f"  float* parakeet_sh_b = parakeet_sh_a + {n_stages * a_size};")
+      if (not a_col_major) or b_col_major:
+        lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800")
+        lines.append("  __shared__ unsigned short parakeet_ldm_sim[8][32][8];")
+        lines.append("#endif")
     else:
       lines.append(f"  __align__({tma_smem_align}) __shared__ float parakeet_sh_a[{n_stages}][{a_size}];")
       lines.append(f"  __align__({tma_smem_align}) __shared__ float parakeet_sh_b[{n_stages}][{b_size}];")
@@ -1660,6 +2553,10 @@ def _generate_matrix_unit_kernel(
         lines.append("#endif")
     if not use_ws_tma:
       emit_ring_buffer_decls(rb_plan, lines, "  ")
+      if epi_strat is not None and epi_strat.use_stmatrix:
+        lines.append("#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900")
+        lines.append("  __shared__ unsigned short parakeet_stm_sim[8][32][8];")
+        lines.append("#endif")
   else:
     lines.append(f"  {sh_qual} float parakeet_sh_a[{a_size}];")
     lines.append(f"  {sh_qual} float parakeet_sh_b[{b_size}];")
@@ -1722,8 +2619,8 @@ def _generate_matrix_unit_kernel(
     a_aligned_16 = plan.stage_align4[row_idx][0 if a_col_major else 1] if row_idx < len(plan.stage_align4) else False
     b_aligned_16 = plan.stage_align4[col_idx][1 if b_col_major else 0] if col_idx < len(plan.stage_align4) else False
 
-    a_flat_sz = a_size if use_dyn_smem else None
-    b_flat_sz = b_size if use_dyn_smem else None
+    a_flat_sz = a_size if use_flat_smem else None
+    b_flat_sz = b_size if use_flat_smem else None
 
     def _sh_rd(name: str, stg: str, row_e: str, col_e: str, stage_layout: StageLayout, flat_sz: int | None) -> str:
       return stage_layout.smem_offset_expr(name, stg, row_e, col_e, flat_tile_size=flat_sz)
@@ -2075,15 +2972,12 @@ def _generate_matrix_unit_kernel(
     lines.append(f"    {barrier}")
     lines.append("  }")
 
-  # Epilogue: stage tiles through dead parakeet_sh_a[0] and run plan.after
-  epilogue_before = _collect_epilogue_before(plan.before, plan.after)
-  epilogue_stmts = epilogue_before + plan.after
+  # Epilogue writeout
   i_var, j_var = plan.index[-2], plan.index[-1]
   skip_ep = {fold.result.uid, i_var.uid, j_var.uid}
 
   if is_cuda and not use_ws_tma:
-    # Register-direct epilogue driven by MmaAtom ownership: zero shared-memory
-    # bounce and zero __syncwarp()!
+    assert epi_strat is not None
     ep_full = m_div_bm and n_div_bn
     ep_pad = "        " if ep_full else "          "
     ep_ind = 4 if ep_full else 5
@@ -2094,37 +2988,31 @@ def _generate_matrix_unit_kernel(
     ep_coords = mma_atom.c_coord_exprs(warp_m_base, warp_n_base, "parakeet_rm", "parakeet_rn", 0)
     assert ep_coords is not None
     ep_r0, ep_c0 = ep_coords
-    can_vec2_ep = (
-      ep_full
-      and mma_atom.vec2_epilogue_contiguous
-      and pure_ep is not None
-      and len(pure_ep[0]) == 0
-      and pure_ep[1].buf.type.elt == Float32
-      and isinstance(pure_ep[1].value, ir.Var)
-      and pure_ep[1].value.uid == fold.result.uid
-      and _expr_has_unit_stride_in(pure_ep[1].index, j_var)
-    )
-    fused_vec2_ep: tuple[list[ir.Stmt], ir.Store] | None = None
-    if ep_full and mma_atom.vec2_epilogue_contiguous and not can_vec2_ep and not split_k_enabled:
-      non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
-      if (
-        non_cmt
-        and isinstance(non_cmt[-1], ir.Store)
-        and non_cmt[-1].atomic is None
-        and non_cmt[-1].buf.type.elt == Float32
-        and _expr_has_unit_stride_in(non_cmt[-1].index, j_var)
-        and all(isinstance(s, ir.Assign) for s in non_cmt[:-1])
-      ):
-        st_last = non_cmt[-1]
-        reads_dst = any(
-          isinstance(e, ir.Load) and e.buf.uid == st_last.buf.uid
-          for s in non_cmt
-          for ex in ir.stmt_exprs(s)
-          for e in ir.walk_expr(ex)
-        )
-        if not reads_dst:
-          fused_vec2_ep = (non_cmt[:-1], st_last)
-    if can_vec2_ep:
+    if epi_strat.mode in ("smem_vec128", "smem_tma_pipelined", "paired_vec32") and lowp_ep is not None:
+      _emit_cuda_lowp_epilogue(
+        em,
+        lines,
+        epi_strat,
+        lowp_ep,
+        fold,
+        i_var,
+        j_var,
+        skip_ep,
+        mma_atom,
+        bm=bm,
+        bn=bn,
+        warp_m=warp_m,
+        warp_n=warp_n,
+        r_m=r_m,
+        r_n=r_n,
+        n_tiles_8=n_tiles_8,
+        threads=threads,
+        m_div_bm=m_div_bm,
+        n_div_bn=n_div_bn,
+        use_dyn_smem=use_dyn_smem,
+        idx_t=idx_t,
+      )
+    elif can_vec2_ep:
       assert pure_ep is not None
       _, store_ep = pure_ep
       st_idx = em.expr(store_ep.index)
@@ -2173,7 +3061,7 @@ def _generate_matrix_unit_kernel(
       prefix_ep, store_ep = fused_vec2_ep
       st_buf = em.data(store_ep.buf)
       st_idx = em.expr(store_ep.index)
-      st_val = em.expr(store_ep.value)
+      st_val = _emit_store_value_expr(em, store_ep)
       lines.append("  #pragma unroll")
       lines.append(f"  for (int parakeet_rm = 0; parakeet_rm < {r_m}; ++parakeet_rm) {{")
       lines.append("    #pragma unroll")
@@ -2296,6 +3184,11 @@ def _generate_matrix_unit_kernel(
     "mma_dtype": mma_dtype if is_cuda else "float32",
     "shape": shape_meta,
   }
+  if is_cuda and epi_strat is not None and not use_ws_tma:
+    tiled_info["epilogue_mode"] = epi_strat.mode
+    if epi_strat.epi_n > 0:
+      tiled_info["epilogue_subtiles"] = bn // epi_strat.epi_n
+      tiled_info["epilogue_stages"] = epi_strat.epi_stages
   if is_cuda and n_stages >= 2:
     tiled_info["cp_async_stages"] = n_stages
   if tma_plan is not None:
@@ -4339,7 +5232,28 @@ def _build_lazy_cuda_wmma_plan(
   for v in free:
     em.ctype(v.type.elt if isinstance(v.type, BufType) else v.type)
 
-  bm, bn, bk, threads, dynamic_smem_bytes, pipeline_budget = _cuda_wmma_variant_meta(
+  (
+    bm,
+    bn,
+    bk,
+    _wm,
+    wn,
+    _rm,
+    _rn,
+    threads,
+    a_col_major,
+    b_col_major,
+    a_slow,
+    a_fast,
+    b_slow,
+    b_fast,
+    _a_swiz,
+    a_stride,
+    _b_swiz,
+    b_stride,
+    pipeline_budget,
+    dynamic_smem_bytes,
+  ) = _plan_cuda_wmma_pipeline(
     plan,
     row_idx,
     col_idx,
@@ -4348,10 +5262,12 @@ def _build_lazy_cuda_wmma_plan(
     max_shared_mem_bytes=max_shared_mem_bytes,
     profile=profile,
   )
+  elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
+  dead_smem_bytes = pipeline_budget.in_stages * (a_slow * a_stride + b_slow * b_stride) * elem_bytes
+  warp_n = bn // wn
+  mma_atom = select_mma_atom("wmma", mma_dtype)
   st_row = plan.stages[row_idx]
   st_col = plan.stages[col_idx]
-  a_col_major = _stage_prefers_dim0_fast(st_row)
-  b_col_major = not _stage_prefers_dim0_fast(st_col)
   expected_elt = Float16 if mma_dtype == "float16" else (BFloat16 if mma_dtype == "bfloat16" else Float32)
   a_unit = _extract_unit_stride_load(
     st_row, st_row.index[0] if a_col_major else st_row.index[1], expected_elt=expected_elt
@@ -4359,9 +5275,6 @@ def _build_lazy_cuda_wmma_plan(
   b_unit = _extract_unit_stride_load(
     st_col, st_col.index[1] if b_col_major else st_col.index[0], expected_elt=expected_elt
   )
-  elem_bytes = 2 if mma_dtype in ("float16", "bfloat16") else 4
-  a_slow, a_fast = (bk, bm) if a_col_major else (bm, bk)
-  b_slow, b_fast = (bn, bk) if b_col_major else (bk, bn)
   tma_plan = _plan_tma_cluster_for_shared_tile(
     plan,
     profile,
@@ -4389,6 +5302,9 @@ def _build_lazy_cuda_wmma_plan(
     if split_k_out_mask:
       split_k_out_buf = -2
   split_k_enabled = split_k_out_buf >= 0 or split_k_out_buf == -2
+  epi_strat = _resolve_cuda_epilogue_plan(
+    plan, fold, pure_ep, split_k_enabled, mma_atom, bm, bn, warp_n, dead_smem_bytes, profile
+  )[0]
 
   written = {s.buf.uid for s in ir.walk_stmts(plan.after) if isinstance(s, ir.Store)}
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in plan.shape]
@@ -4407,6 +5323,7 @@ def _build_lazy_cuda_wmma_plan(
     "ctas_per_sm": pipeline_budget.ctas_per_sm,
     "matrix_unit": "wmma",
     "mma_dtype": mma_dtype,
+    "epilogue_mode": epi_strat.mode,
     "shape": shape_meta,
   }
   if pipeline_budget.in_stages >= 2:
@@ -4779,7 +5696,9 @@ __all__ = [
   "BK",
   "BLOCK_THREADS",
   "DEFAULT_SHARED_BUDGET",
+  "EpilogueStrategy",
   "MATRIX_UNIT_THREADS",
+  "choose_epilogue_strategy",
   "choose_tile_config",
   "generate_tiled_gpu_kernel",
   "match_matrix_unit_plan",

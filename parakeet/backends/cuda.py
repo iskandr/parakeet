@@ -823,6 +823,83 @@ __device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
 __device__ __forceinline__ void parakeet_mma_16x16x8_row_row(float[8], const float*, int, const float*, int) {}
 __device__ __forceinline__ void parakeet_mma_16x16x8_store(float*, const float[8], int) {}
 #endif
+__device__ __forceinline__ void parakeet_store_u32_to_u16(unsigned short* dst, unsigned int packed) {
+  *(unsigned int*)dst = packed;
+}
+__device__ __forceinline__ void parakeet_copy_16b(void* dst, const void* src) {
+  *(uint4*)dst = *(const uint4*)src;
+}
+__device__ __forceinline__ void parakeet_copy_u16(unsigned short* dst, const unsigned short* src, long long count) {
+  for (long long i = 0; i < count; ++i) dst[i] = src[i];
+}
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+__device__ __forceinline__ unsigned int parakeet_cvta_shared_u32(const void* smem_ptr) {
+  unsigned int s;
+  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n" : "=r"(s) : "l"(smem_ptr));
+  return s;
+}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x4(
+    unsigned int smem_addr, unsigned int r0, unsigned int r1, unsigned int r2, unsigned int r3) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 [%0], {%1, %2, %3, %4};\n"
+               :: "r"(smem_addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x4_trans(
+    unsigned int smem_addr, unsigned int r0, unsigned int r1, unsigned int r2, unsigned int r3) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 [%0], {%1, %2, %3, %4};\n"
+               :: "r"(smem_addr), "r"(r0), "r"(r1), "r"(r2), "r"(r3) : "memory");
+}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x2(
+    unsigned int smem_addr, unsigned int r0, unsigned int r1) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x2.shared::cta.b16 [%0], {%1, %2};\n"
+               :: "r"(smem_addr), "r"(r0), "r"(r1) : "memory");
+}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x2_trans(
+    unsigned int smem_addr, unsigned int r0, unsigned int r1) {
+  asm volatile("stmatrix.sync.aligned.m8n8.x2.trans.shared::cta.b16 [%0], {%1, %2};\n"
+               :: "r"(smem_addr), "r"(r0), "r"(r1) : "memory");
+}
+__device__ __forceinline__ void parakeet_fence_proxy_async_shared() {
+  asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+}
+__device__ __forceinline__ void parakeet_cp_async_bulk_s2g(void* gmem_ptr, const void* smem_ptr, unsigned int nbytes) {
+  unsigned int s = parakeet_cvta_shared_u32(smem_ptr);
+  asm volatile("cp.async.bulk.global.shared::cta.bulk_group [%0], [%1], %2;\n" :: "l"(gmem_ptr), "r"(s), "r"(nbytes) : "memory");
+}
+__device__ __forceinline__ void parakeet_cp_async_bulk_commit_group() {
+  asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
+}
+template <int N>
+__device__ __forceinline__ void parakeet_cp_async_bulk_wait_group_read() {
+  asm volatile("cp.async.bulk.wait_group.read %0;\n" :: "n"(N) : "memory");
+}
+#else
+__device__ __forceinline__ unsigned int parakeet_cvta_shared_u32(const void*) { return 0u; }
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x4(
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) {}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x4_trans(
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) {}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x2(unsigned int, unsigned int, unsigned int) {}
+__device__ __forceinline__ void parakeet_stmatrix_m8n8_x2_trans(unsigned int, unsigned int, unsigned int) {}
+__device__ __forceinline__ void parakeet_fence_proxy_async_shared() {}
+__device__ __forceinline__ void parakeet_cp_async_bulk_s2g(void* gmem_ptr, const void* smem_ptr, unsigned int nbytes) {
+  const unsigned int nvec = nbytes >> 4;
+  uint4* dst = (uint4*)gmem_ptr;
+  const uint4* src = (const uint4*)smem_ptr;
+  for (unsigned int i = 0; i < nvec; ++i) dst[i] = src[i];
+}
+__device__ __forceinline__ void parakeet_cp_async_bulk_commit_group() {}
+template <int N>
+__device__ __forceinline__ void parakeet_cp_async_bulk_wait_group_read() {}
+#endif
+__device__ __forceinline__ void parakeet_bar_sync(int bar_id, int count) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+  asm volatile("bar.sync %0, %1;\n" :: "r"(bar_id), "r"(count) : "memory");
+#else
+  (void)bar_id;
+  (void)count;
+  __syncthreads();
+#endif
+}
 #endif
 """
 
@@ -952,15 +1029,6 @@ __device__ __forceinline__ void parakeet_setmaxnreg_inc() {}
 __device__ __forceinline__ unsigned int parakeet_cluster_rank() { return 0u; }
 __device__ __forceinline__ void parakeet_cluster_sync() { __syncthreads(); }
 #endif
-__device__ __forceinline__ void parakeet_bar_sync(int bar_id, int count) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-  asm volatile("bar.sync %0, %1;\n" :: "r"(bar_id), "r"(count) : "memory");
-#else
-  (void)bar_id;
-  (void)count;
-  __syncthreads();
-#endif
-}
 #endif
 """
 
@@ -1590,6 +1658,29 @@ static inline unsigned long long parakeet_make_smem_desc(
   d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
   return d;
 }
+static inline void parakeet_store_u32_to_u16(unsigned short* dst, unsigned int packed) {
+  std::memcpy(dst, &packed, sizeof(unsigned int));
+}
+static inline void parakeet_copy_16b(void* dst, const void* src) {
+  std::memcpy(dst, src, 16);
+}
+static inline void parakeet_copy_u16(unsigned short* dst, const unsigned short* src, long long count) {
+  if (count > 0) std::memcpy(dst, src, (size_t)count * sizeof(unsigned short));
+}
+static inline unsigned int parakeet_cvta_shared_u32(const void*) { return 0u; }
+static inline void parakeet_stmatrix_m8n8_x4(
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) {}
+static inline void parakeet_stmatrix_m8n8_x4_trans(
+    unsigned int, unsigned int, unsigned int, unsigned int, unsigned int) {}
+static inline void parakeet_stmatrix_m8n8_x2(unsigned int, unsigned int, unsigned int) {}
+static inline void parakeet_stmatrix_m8n8_x2_trans(unsigned int, unsigned int, unsigned int) {}
+static inline void parakeet_fence_proxy_async_shared() {}
+static inline void parakeet_cp_async_bulk_s2g(void* gmem_ptr, const void* smem_ptr, unsigned int nbytes) {
+  std::memcpy(gmem_ptr, smem_ptr, (size_t)nbytes);
+}
+static inline void parakeet_cp_async_bulk_commit_group() {}
+template <int N>
+static inline void parakeet_cp_async_bulk_wait_group_read() {}
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 static inline unsigned int parakeet_f32_to_tf32(float v) {
   unsigned int u;
