@@ -506,6 +506,7 @@ class DirectSSAEmitter:
     *,
     lift_control_flow: bool = True,
     verify: bool = False,
+    for_ad: bool = False,
   ) -> tuple[ssa.Function | None, str | None]:
     """Build a verified pure 5-op :class:`~parakeet.ssa.ir.Function` directly from ``fn``.
 
@@ -514,7 +515,7 @@ class DirectSSAEmitter:
     """
     if self.bailout_hint is not None:
       return None, self.bailout_hint
-    builder = _DirectFunctionBuilder(self, fn, lift_control_flow=lift_control_flow)
+    builder = _DirectFunctionBuilder(self, fn, lift_control_flow=lift_control_flow, for_ad=for_ad)
     try:
       ssa_fn = builder.run()
     except _DirectBailout as exc:
@@ -773,11 +774,106 @@ def _analyze_buf_mutation_and_obs(
   return frozenset(mutated), stmt_pos, last_obs
 
 
+def _find_cond_escaping_scalars(
+  fn: ir.Function,
+  param_scalars: set[int],
+  pure_int_aliases: set[int],
+) -> list[ir.Var]:
+  """Find non-parameter scalar variables defined only conditionally inside ``If``/``ForRange``/``While``
+  blocks and referenced outside their defining branch/loop (e.g. early-return result slots)."""
+  result_uids: set[int] = set()
+  for r in fn.results:
+    r_exprs = (r.offset, *r.shape, *(r.strides or ())) if isinstance(r, ir.ArrayResult) else (r,)
+    for re in r_exprs:
+      for x in ir.walk_expr(re):
+        if isinstance(x, ir.Var) and not isinstance(x.type, BufType):
+          result_uids.add(x.uid)
+
+  def _uses_in_stmts(stmts: list[ir.Stmt]) -> set[int]:
+    out_u: set[int] = set()
+    for st in ir.walk_stmts(stmts):
+      for e in ir.stmt_exprs(st):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.Var) and not isinstance(x.type, BufType):
+            out_u.add(x.uid)
+    return out_u
+
+  def _stmt_scalar_defs(st: ir.Stmt) -> set[int]:
+    return {v.uid for v in ir.stmt_defs(st) if not isinstance(v.type, BufType)}
+
+  def _cond_defs_in(stmts: list[ir.Stmt]) -> dict[int, ir.Var]:
+    defs: dict[int, ir.Var] = {}
+    for st in stmts:
+      if isinstance(st, ir.Assign) and not isinstance(st.var.type, BufType):
+        defs.setdefault(st.var.uid, st.var)
+      elif isinstance(st, ir.If):
+        defs.update(_cond_defs_in(st.then))
+        defs.update(_cond_defs_in(st.orelse))
+      elif isinstance(st, (ir.ForRange, ir.While)):
+        defs.update(_cond_defs_in(st.body))
+    return defs
+
+  seeds: dict[int, ir.Var] = {}
+
+  def _walk(
+    block: list[ir.Stmt],
+    must_def: set[int],
+    after_uses: set[int],
+    *,
+    in_loop: bool = False,
+  ) -> set[int]:
+    n = len(block)
+    stmt_uses = [_uses_in_stmts([st]) for st in block]
+    suffix_uses: list[set[int]] = [set() for _ in range(n + 1)]
+    suffix_uses[n] = set(after_uses)
+    for idx in range(n - 1, -1, -1):
+      suffix_uses[idx] = suffix_uses[idx + 1] | stmt_uses[idx]
+    prefix_uses: set[int] = set()
+
+    cur_md = set(must_def)
+    for idx, st in enumerate(block):
+      if isinstance(st, ir.If):
+        # Statements outside this If that may execute after it (never st itself).
+        ext_after = suffix_uses[idx + 1] | (prefix_uses if in_loop else set())
+        t_uses = _uses_in_stmts(st.then)
+        e_uses = _uses_in_stmts(st.orelse)
+        t_md = _walk(st.then, cur_md, ext_after | (e_uses if in_loop else set()), in_loop=in_loop)
+        e_md = _walk(st.orelse, cur_md, ext_after | (t_uses if in_loop else set()), in_loop=in_loop)
+        both_md = t_md & e_md
+        t_esc = ext_after | (e_uses if in_loop else set())
+        e_esc = ext_after | (t_uses if in_loop else set())
+        for uid, var in _cond_defs_in(st.then).items():
+          if uid not in cur_md and uid not in both_md and uid not in pure_int_aliases and uid in t_esc:
+            seeds.setdefault(uid, var)
+        for uid, var in _cond_defs_in(st.orelse).items():
+          if uid not in cur_md and uid not in both_md and uid not in pure_int_aliases and uid in e_esc:
+            seeds.setdefault(uid, var)
+        cur_md |= both_md
+      elif isinstance(st, (ir.ForRange, ir.While)):
+        ext_after = suffix_uses[idx + 1] | (prefix_uses if in_loop else set())
+        inner_md = cur_md | ({st.var.uid} if isinstance(st, ir.ForRange) else set())
+        _walk(st.body, inner_md, ext_after, in_loop=True)
+        for uid, var in _cond_defs_in(st.body).items():
+          if uid not in inner_md and uid not in pure_int_aliases and uid in ext_after:
+            seeds.setdefault(uid, var)
+      else:
+        cur_md |= _stmt_scalar_defs(st)
+      if in_loop:
+        prefix_uses |= stmt_uses[idx]
+    return cur_md
+
+  _walk(fn.body, set(param_scalars), result_uids, in_loop=False)
+  return list(seeds.values())
+
+
 class _DirectFunctionBuilder:
-  def __init__(self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True) -> None:
+  def __init__(
+    self, emitter: DirectSSAEmitter, fn: ir.Function, *, lift_control_flow: bool = True, for_ad: bool = False
+  ) -> None:
     self.emitter = emitter
     self.fn = fn
     self.lift_control_flow = lift_control_flow
+    self.for_ad = for_ad
     self.def_counts, self.var_by_uid = _count_var_defs(fn)
     self.gc_keep_bufs = _find_gc_keep_bufs(fn)
     self.pure_int_aliases = _find_pure_int_aliases(fn, self.var_by_uid)
@@ -951,6 +1047,8 @@ class _DirectFunctionBuilder:
     ):
       self._sync_buf(bst.alias_of.uid, out)
       out.append(ssa.LegacyStmt(ir.Assign(bst.buf_var, bst.alias_of)))
+      self.legacy_buf_aliases.setdefault(uid, set()).add(bst.alias_of.uid)
+      self.legacy_buf_aliases.setdefault(bst.alias_of.uid, set()).add(uid)
       self.legacy_stmt_counts["Assign"] = self.legacy_stmt_counts.get("Assign", 0) + 1
       self.defined_ir_bufs.add(uid)
       self.synced_buf_vals[uid] = bst.current_val
@@ -1697,6 +1795,15 @@ class _DirectFunctionBuilder:
           )
         )
         return
+      # For AD, lift outer IndexMaps whose body writes slices via nested loops/scans/maps
+      # (e.g. par.map(lambda row: par.scan(...), M)) into nested ssa.ForRange loops carrying
+      # the mutated outer buffers so write-only ForRange AD differentiates them in a single pass.
+      if self.for_ad and self.lift_control_flow and mp.shape:
+        nested_body: list[ir.Stmt] = list(eff_body)
+        for iv, dim in reversed(list(zip(mp.index, mp.shape))):
+          nested_body = [ir.ForRange(iv, ops.ZERO, dim, ops.ONE, nested_body, mp.scope)]
+        self._emit_for_range(nested_body[0], out, bound=bound)
+        return
       raise _DirectBailout("map_without_trailing_stores")
     head = eff_body[:-tail_count]
     stores = eff_body[-tail_count:]
@@ -1846,7 +1953,9 @@ class _DirectFunctionBuilder:
           self._sync_aliasing_params(cur_bst.buf_var.uid, out)
           return
 
-      # Case 3: Ordered fancy-index / non-monotonic overwrite -> ssa.Scatter(ordered=True, op="assign")
+      # Case 3: Fancy-index / indirect overwrite -> ssa.Scatter(op="assign").
+      # Preserve parallelism when the frontend proved destinations are disjoint/bijective
+      # (mp.ordered is False and mp.parallel is True, e.g. scatter_permutation).
       snap = self._snapshot()
       ssa_body = []
       try:
@@ -1858,6 +1967,7 @@ class _DirectFunctionBuilder:
       self._check_aliased_mutation(bstate.buf_var.uid)
       cur_bst = self.buf_states[bstate.buf_var.uid]
       new_val = self._fresh_ssa(cur_bst.buf_var.name, cur_bst.current_val.ty)
+      is_injective = not mp.ordered and mp.parallel
       out.append(
         ssa.Scatter(
           shape=lifted_shape,
@@ -1866,9 +1976,10 @@ class _DirectFunctionBuilder:
           dests=l_dests,
           init_tensor=cur_bst.current_val,
           result=new_val,
-          ordered=True,
+          ordered=not is_injective,
           body=ssa_body,
-          parallel=False,
+          parallel=is_injective,
+          injective=is_injective,
           loc=mp.loc,
         )
       )
@@ -2424,7 +2535,7 @@ class _DirectFunctionBuilder:
       has_float_carry = any(v.type.kind == "f" for v in mod_scalars_j) or any(
         self.buf_states[buid].buf_var.type.elt.kind == "f" for buid in mod_bufs_j
       )
-      if has_float_carry:
+      if has_float_carry and not self.for_ad:
         raise _DirectBailout("for_with_loop_jump")
       if self._has_aliasing_writable_params and any(uid in self._non_disjoint_params for uid in mod_bufs_j):
         raise _DirectBailout("aliasing_writable_params_for")
@@ -2660,7 +2771,7 @@ class _DirectFunctionBuilder:
       if _has_direct_loop_jump(cond_ir_stmts):
         raise _DirectBailout("while_inner_loop_jump")
       cand_cont = ir.Var("_wcont", Bool)
-      desugared_body = _desugar_while_breaks(eff, cand_cont)
+      desugared_body = _desugar_while_breaks(eff, cand_cont, allow_continue=self.for_ad)
       if desugared_body is None:
         raise _DirectBailout("while_inner_loop_jump")
       cont_var = cand_cont
@@ -4036,6 +4147,25 @@ class _DirectFunctionBuilder:
           self.defined_ir_bufs.add(p.uid)
         else:
           self.defined_ir_scalars.add(p.uid)
+
+    # In AD mode (where early-return / break / continue loops lift to pure SSA without
+    # LegacyStmt), pre-seed scalar variables defined only conditionally inside control flow
+    # (e.g. early-return slots assigned inside for/while/if) and read outside so loop carries
+    # and ssa.If Phis keep them strictly in SSA scope.
+    if self.for_ad:
+      for v_seed in _find_cond_escaping_scalars(self.fn, self.defined_ir_scalars, self.pure_int_aliases):
+        if isinstance(v_seed.type, ScalarType):
+          z_val = (
+            ir.Const(False, v_seed.type)
+            if v_seed.type.kind == "b"
+            else ir.Const(0.0, v_seed.type)
+            if v_seed.type.kind == "f"
+            else ir.Const(0, v_seed.type)
+          )
+          sv = self._fresh_ssa(f"{v_seed.name}_init", v_seed.type)
+          body.append(ssa.Const(sv, z_val))
+          self.var_to_ssa[v_seed.uid] = sv
+          self.var_by_uid[v_seed.uid] = v_seed
 
     self._emit_block(self.fn.body, body, bound=frozenset(), allow_legacy=True)
 

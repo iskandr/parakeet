@@ -429,11 +429,11 @@ def test_loops_that_cannot_be_unrolled():
       s = s * 1.5
     return s
 
-  # Runtime-bound for, while, and >MAX_UNROLL loops now differentiate via IR checkpointed reverse loops!
+  # Runtime-bound for, while, break/continue, and >MAX_UNROLL loops now differentiate via IR checkpointed reverse loops!
   check(runtime, W, X)
   check(forever, W, X)
   np.testing.assert_allclose(grad(long)(W), np.ones_like(W))
-  refused(with_break, W, match="break/continue")
+  check(with_break, W)
 
 
 def test_in_place_updates():
@@ -507,10 +507,9 @@ def test_values_overwritten_before_their_derivative_needed_them():
 
 
 def test_library_functions_without_a_derivative_are_named():
-  # 5-op SSA AD differentiates np.cumprod via 1D ssa.Recur VJP!
+  # 5-op SSA AD differentiates np.cumprod, np.convolve, and parakeet.scan natively!
   check(lambda w: np.sum(np.cumprod(w)), W)
-  refused(lambda w: np.sum(np.convolve(w.ravel(), w.ravel())), W, match=r"convolve\(\)")
-  # General 1-D parakeet.scan is now differentiable via reverse scan AD!
+  check(lambda w: np.sum(np.convolve(w.ravel(), w.ravel())), W)
   check(lambda w: np.sum(parakeet.scan(parakeet.multiply, w.ravel())), W)
 
 
@@ -598,7 +597,20 @@ def test_second_derivatives_that_are_refused():
 def test_unknown_derivative_of_a_primitive():
   import math
 
-  refused(lambda a: math.lgamma(a) * 1.0, 2.5, match="lgamma")
+  from parakeet.ndtypes import Float64
+  from parakeet.syntax.ir import Const, Prim
+  from parakeet.transforms import derivatives
+
+  # math.lgamma and math.gamma now differentiate analytically via digamma!
+  check(lambda a: math.lgamma(a) * 1.0, 2.5)
+  check(lambda a: math.gamma(a) * 1.0, 2.5)
+
+  class _DummyEl:
+    def error(self, cls, msg):
+      return cls(msg)
+
+  with pytest.raises(parakeet.UnsupportedError, match="unimplemented_op"):
+    derivatives.partials(_DummyEl(), Prim("unimplemented_op", (Const(1.0, Float64),), Float64))
 
 
 # ---- other backends ------------------------------------------------------------------------------------------
