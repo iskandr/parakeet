@@ -349,8 +349,14 @@ def _classify_function(value: pytypes.FunctionType, leaves: list, fixups: list |
         cell_keys.append((name, ("unbound",)))
         continue
       cell_keys.append((name, classify(contents, leaves, fixups)))
+    def_keys = tuple(classify(d, leaves, fixups) for d in value.__defaults__) if value.__defaults__ else ()
+    kwdef_keys = (
+      tuple((k, classify(v, leaves, fixups)) for k, v in value.__kwdefaults__.items()) if value.__kwdefaults__ else ()
+    )
   finally:
     active.discard(id(value))
+  if def_keys or kwdef_keys:
+    return ("fn", code, id(value.__globals__), tuple(cell_keys), def_keys, kwdef_keys)
   return ("fn", code, id(value.__globals__), tuple(cell_keys))
 
 
@@ -750,7 +756,11 @@ def count_leaves(key: Key) -> int:
   if tag == "sl":
     return sum(count_leaves(k) for k in key[1:])
   if tag == "fn" and isinstance(key[3], tuple):
-    return sum(count_leaves(k) for _, k in key[3])
+    n = sum(count_leaves(k) for _, k in key[3])
+    if len(key) > 4:
+      n += sum(count_leaves(k) for k in key[4])
+      n += sum(count_leaves(k) for _, k in key[5])
+    return n
   return 0
 
 
@@ -797,5 +807,9 @@ def with_static_leaves(key: Key, leaves: list, static: frozenset[int], _pos: lis
     )
   if tag == "fn" and isinstance(key[3], tuple):
     cells = tuple((n, with_static_leaves(k, leaves, static, pos)) for n, k in key[3])
+    if len(key) > 4:
+      defs = tuple(with_static_leaves(k, leaves, static, pos) for k in key[4])
+      kwdefs = tuple((n, with_static_leaves(k, leaves, static, pos)) for n, k in key[5])
+      return (tag, key[1], key[2], cells, defs, kwdefs)
     return (tag, key[1], key[2], cells)
   return key
