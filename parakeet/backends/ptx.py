@@ -1,4 +1,4 @@
-"""Direct PTX 7.8 emitter, dead-register tidy pass, and offline static verifier.
+"""Direct PTX emitter (PTX 7.8 / 8.4 / 8.7), dead-register tidy pass, and offline static verifier.
 
 Bypasses NVRTC for plain ``ir.ParLoop`` kernels (maps, broadcasts, transposes,
 gathers, Adam updates, atomic split-reductions, activations, softmax),
@@ -26,6 +26,7 @@ import numpy as np
 
 from ..ndtypes import CUDA_ATOMIC_ADD_TYPES, BufType, ScalarType
 from ..syntax import ir, ops
+from ..target import default_ptx_version_for_arch, min_ptx_version_for_arch
 from ..transforms.lowering import identity as fold_identity
 from ..transforms.tiling import FoldMonoidInfo, analyze_fold_monoid
 from .cfamily import defined_vars, used_vars
@@ -146,14 +147,19 @@ _TANH_SMALL_THRESH_F32 = 0.55
 _TANH_SAT_THRESH_F32 = 9.02
 
 
+def _parse_sm_number(arch: str) -> int | None:
+  m = re.match(r"^sm_(\d+)[af]?$", arch.strip().lower())
+  return int(m.group(1)) if m is not None else None
+
+
 def _arch_supports_bf16_cvt(arch: str) -> bool:
-  m = re.match(r"^sm_(\d+)", arch.strip().lower())
-  return m is not None and int(m.group(1)) >= 80
+  sm = _parse_sm_number(arch)
+  return sm is not None and sm >= 80
 
 
 def _arch_supports_tanh_approx(arch: str) -> bool:
-  m = re.match(r"^sm_(\d+)", arch.strip().lower())
-  return m is not None and int(m.group(1)) >= 75
+  sm = _parse_sm_number(arch)
+  return sm is not None and sm >= 75
 
 
 def _round_bf16_as_f32(val: float) -> float:
@@ -5388,9 +5394,10 @@ def format_ptx_entry(entry: PtxEntry) -> str:
   return "\n".join(lines)
 
 
-def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str = "7.8") -> str:
+def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str | None = None) -> str:
   """Wrap one or more serialized ``.visible .entry`` bodies into a PTX module."""
-  header = f".version {version}\n.target {arch}\n.address_size 64\n\n"
+  ver = version if version else default_ptx_version_for_arch(arch)
+  header = f".version {ver}\n.target {arch}\n.address_size 64\n\n"
   return header + "\n\n".join(entry_bodies) + "\n"
 
 
@@ -6344,12 +6351,17 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", a
   return format_ptx_entry(ptx_tidy(entry))
 
 
-def emit_ptx_kernel(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
-  """Emit a complete standalone PTX 7.8 module for ``plan``, or ``None`` if unsupported."""
+def emit_ptx_kernel(
+  plan: KernelPlan,
+  entry_name: str = "parakeet_kernel",
+  arch: str = "sm_80",
+  version: str | None = None,
+) -> str | None:
+  """Emit a complete standalone PTX module for ``plan``, or ``None`` if unsupported."""
   body = emit_ptx_entry_body(plan, entry_name=entry_name, arch=arch)
   if body is None:
     return None
-  return bundle_ptx_module([body], arch=arch)
+  return bundle_ptx_module([body], arch=arch, version=version)
 
 
 # ---------------------------------------------------------------------------
@@ -6384,6 +6396,8 @@ _LD_PARAM_RE = re.compile(r"ld\.param\.[a-z0-9]+\s+%[a-zA-Z0-9_]+,\s*\[([a-zA-Z_
 _BRA_RE = re.compile(r"\bbra\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*;")
 _LABEL_RE = re.compile(r"^([a-zA-Z_][a-zA-Z0-9_]*):$")
 _ENTRY_RE = re.compile(r"^\.visible\s+\.entry\s+([a-zA-Z_][a-zA-Z0-9_]*)\(")
+_PTX_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
+_PTX_TARGET_RE = re.compile(r"^sm_(\d+)([af]?)$")
 
 
 def ptx_check(ptx_source: str) -> list[str]:
@@ -6391,12 +6405,17 @@ def ptx_check(ptx_source: str) -> list[str]:
   errors: list[str] = []
   lines = [ln.strip() for ln in ptx_source.splitlines()]
 
-  has_ver = any(ln.startswith(".version ") for ln in lines)
+  version_str = ""
+  for ln in lines:
+    if ln.startswith(".version "):
+      version_str = ln.split(None, 1)[1].strip()
+      break
   target_arch = ""
   for ln in lines:
     if ln.startswith(".target "):
-      target_arch = ln.split(None, 1)[1].strip()
+      target_arch = ln.split(None, 1)[1].split(",", 1)[0].strip()
       break
+  has_ver = bool(version_str)
   has_tgt = bool(target_arch)
   has_addr = any(ln == ".address_size 64" for ln in lines)
   if not has_ver:
@@ -6405,6 +6424,23 @@ def ptx_check(ptx_source: str) -> list[str]:
     errors.append("missing .target directive")
   if not has_addr:
     errors.append("missing .address_size 64 directive")
+
+  ptx_ver: tuple[int, int] | None = None
+  if has_ver:
+    vm = _PTX_VERSION_RE.match(version_str)
+    if vm is None:
+      errors.append(f"invalid .version directive: {version_str!r}")
+    else:
+      ptx_ver = (int(vm.group(1)), int(vm.group(2)))
+  if has_tgt:
+    tm = _PTX_TARGET_RE.match(target_arch.lower())
+    if tm is None:
+      errors.append(f"invalid .target directive: {target_arch!r}")
+    elif ptx_ver is not None:
+      min_ver_str = min_ptx_version_for_arch(target_arch)
+      min_ver = tuple(int(x) for x in min_ver_str.split("."))
+      if ptx_ver < min_ver:
+        errors.append(f".target {target_arch} requires .version {min_ver_str} or higher (got {version_str})")
 
   i = 0
   n = len(lines)

@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Offline real-NVIDIA NVRTC + ptxas verification across sm_80, sm_90a, and sm_100a.
+
+Runs on CPU-only Linux CI runners (no GPU required) when NVIDIA's standalone
+``nvidia-cuda-nvrtc-cu12`` and ``nvidia-cuda-nvcc-cu12`` wheels are installed.
+Compiles:
+  1. Parakeet's full headerless CUDA ``PRELUDE`` + smoke kernel via real NVRTC -> ptxas
+     for ``sm_80`` (Ampere), ``sm_90a`` (Hopper), and ``sm_100a`` (Blackwell).
+  2. Real generated Parakeet CUDA C++ kernels (GEMM, fused elementwise, reduction, scan,
+     and online-LSE / FlashAttention-shaped workload) via NVRTC -> ptxas across all
+     supported targets.
+  3. Direct-PTX modules emitted by ``emit_ptx_kernel`` assembled directly via ``ptxas``
+     for ``sm_80``, ``sm_90a``, and ``sm_100a``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+  sys.path.insert(0, str(ROOT))
+
+
+def _find_ptxas() -> str | None:
+  found = shutil.which("ptxas")
+  if found:
+    return found
+  spec = importlib.util.find_spec("nvidia.cuda_nvcc")
+  if spec and spec.submodule_search_locations:
+    for loc in spec.submodule_search_locations:
+      cand = Path(loc) / "bin" / "ptxas"
+      if cand.is_file():
+        return str(cand)
+  return None
+
+
+def _load_nvrtc() -> ctypes.CDLL | None:
+  search_dirs: list[Path] = []
+  spec = importlib.util.find_spec("nvidia.cuda_nvrtc")
+  if spec and spec.submodule_search_locations:
+    for loc in spec.submodule_search_locations:
+      lib_dir = Path(loc) / "lib"
+      if lib_dir.is_dir():
+        search_dirs.append(lib_dir)
+
+  # Preload libnvrtc-builtins with RTLD_GLOBAL so libnvrtc can resolve it without LD_LIBRARY_PATH
+  for d in search_dirs:
+    for p in sorted(d.glob("libnvrtc-builtins.so*")):
+      try:
+        ctypes.CDLL(str(p), mode=ctypes.RTLD_GLOBAL)
+        break
+      except OSError:
+        continue
+
+  for d in search_dirs:
+    for name in ("libnvrtc.so.12", "libnvrtc.so"):
+      cand = d / name
+      if cand.is_file():
+        return ctypes.CDLL(str(cand))
+    for p in sorted(d.glob("libnvrtc.so.*")):
+      if "builtins" not in p.name:
+        return ctypes.CDLL(str(p))
+
+  for name in ("libnvrtc.so.12", "libnvrtc.so"):
+    try:
+      return ctypes.CDLL(name)
+    except OSError:
+      continue
+  return None
+
+
+def _nvrtc_version(lib: ctypes.CDLL) -> tuple[int, int]:
+  maj, minor = ctypes.c_int(0), ctypes.c_int(0)
+  rc = lib.nvrtcVersion(ctypes.byref(maj), ctypes.byref(minor))
+  if rc != 0:
+    return (0, 0)
+  return (maj.value, minor.value)
+
+
+def _nvrtc_compile_to_ptx(lib: ctypes.CDLL, src: str, compute_arch: str) -> tuple[bool, str]:
+  prog = ctypes.c_void_p()
+  src_b = src.encode("utf-8")
+  name_b = b"parakeet_kernel.cu"
+  rc = lib.nvrtcCreateProgram(ctypes.byref(prog), src_b, name_b, 0, None, None)
+  if rc != 0:
+    return False, f"nvrtcCreateProgram failed rc={rc}"
+  try:
+    opt = f"--gpu-architecture={compute_arch}".encode()
+    opts_arr = (ctypes.c_char_p * 1)(opt)
+    rc = lib.nvrtcCompileProgram(prog, 1, opts_arr)
+    log_sz = ctypes.c_size_t(0)
+    lib.nvrtcGetProgramLogSize(prog, ctypes.byref(log_sz))
+    log_txt = ""
+    if log_sz.value > 1:
+      buf = ctypes.create_string_buffer(log_sz.value)
+      lib.nvrtcGetProgramLog(prog, buf)
+      log_txt = buf.value.decode("utf-8", errors="replace")
+    if rc != 0:
+      return False, f"nvrtcCompileProgram({compute_arch}) failed rc={rc}:\n{log_txt[:1500]}"
+    ptx_sz = ctypes.c_size_t(0)
+    rc = lib.nvrtcGetPTXSize(prog, ctypes.byref(ptx_sz))
+    if rc != 0 or ptx_sz.value == 0:
+      return False, f"nvrtcGetPTXSize failed rc={rc}"
+    ptx_buf = ctypes.create_string_buffer(ptx_sz.value)
+    rc = lib.nvrtcGetPTX(prog, ptx_buf)
+    if rc != 0:
+      return False, f"nvrtcGetPTX failed rc={rc}"
+    return True, ptx_buf.value.decode("utf-8", errors="replace")
+  finally:
+    lib.nvrtcDestroyProgram(ctypes.byref(prog))
+
+
+def _ptxas_assemble(ptxas_path: str, ptx_src: str, sm_arch: str) -> tuple[bool, str]:
+  with tempfile.TemporaryDirectory(prefix="parakeet_ptxas_") as td:
+    ptx_file = Path(td) / "kernel.ptx"
+    cubin_file = Path(td) / "kernel.cubin"
+    ptx_file.write_text(ptx_src, encoding="utf-8")
+    proc = subprocess.run(
+      [ptxas_path, f"-arch={sm_arch}", "-O3", str(ptx_file), "-o", str(cubin_file)],
+      capture_output=True,
+      text=True,
+      timeout=120,
+      check=False,
+    )
+    if proc.returncode != 0:
+      msg = (proc.stderr or proc.stdout or f"ptxas exit {proc.returncode}")[:1500]
+      return False, f"ptxas -arch={sm_arch} failed:\n{msg}"
+    return True, ""
+
+
+def _collect_sample_kernels(
+  arches: list[str],
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[tuple[str, object]]]]:
+  """Specialize representative workloads per target arch under PARAKEET_CUDA_SIMULATE=1."""
+  import numpy as np
+
+  os.environ["PARAKEET_CUDA_SIMULATE"] = "1"
+  import parakeet as par
+  from parakeet.api import _backends
+  from parakeet.backends import cuda as cuda_mod
+  from parakeet.target import TargetProfile
+
+  def _cc_for_arch(arch: str) -> tuple[int, int]:
+    num = "".join(ch for ch in arch.removeprefix("sm_") if ch.isdigit())
+    if len(num) >= 2:
+      return (int(num[:-1]), int(num[-1]))
+    return (8, 0)
+
+  rng = np.random.default_rng(726)
+  a = rng.standard_normal((64, 64)).astype(np.float32)
+  b = rng.standard_normal((64, 64)).astype(np.float32)
+  x = rng.standard_normal((32, 64)).astype(np.float32)
+
+  cuda_by_arch: dict[str, list[tuple[str, str]]] = {}
+  ptx_by_arch: dict[str, list[tuple[str, object]]] = {}
+
+  for arch in arches:
+    cc = _cc_for_arch(arch)
+    cuda_mod.CudaDevice._instance = None
+    _backends.pop("cuda", None)
+    dev = cuda_mod.CudaDevice.get()
+    dev.profile = TargetProfile.for_cuda_arch(cc, tensor_cores=True)
+
+    @par.jit(backend="cuda")
+    def _gemm_relu(ma, mb):
+      return np.maximum(ma @ mb, np.float32(0.0))
+
+    @par.jit(backend="cuda")
+    def _reduce_scan(mx):
+      return np.sum(mx, axis=1), np.cumsum(mx, axis=1)
+
+    @par.jit(backend="cuda")
+    def _online_lse(q, k, v):
+      s = q @ k.T
+      m = np.max(s, axis=1, keepdims=True)
+      e = np.exp(s - m)
+      return (e / np.sum(e, axis=1, keepdims=True)) @ v
+
+    cuda_sources: list[tuple[str, str]] = [
+      (
+        "prelude_full_smoke",
+        cuda_mod.PRELUDE
+        + '\nextern "C" __global__ void parakeet_kernel(float* x) { x[0] = parakeet_shfl_down(x[0], 1); }\n',
+      ),
+    ]
+    ptx_plans: list[tuple[str, object]] = []
+    with par.options(device_threshold=1, device_fallback="error", tensor_cores=True):
+      for label, fn, args in (
+        ("gemm_relu", _gemm_relu, (a, b)),
+        ("reduce_scan", _reduce_scan, (x,)),
+        ("online_lse", _online_lse, (a, b, a)),
+      ):
+        spec = fn.specialize(*args)
+        for idx, k in enumerate(spec.module.kernels):
+          plan = k.device
+          if plan is None:
+            continue
+          cuda_sources.append((f"{label}_k{idx}", plan.source))
+          ptx_plans.append((f"{label}_k{idx}", plan))
+          tiled = plan.extra.get("tiled")
+          if isinstance(tiled, dict):
+            for vi, v in enumerate(tiled.get("variants") or ()):
+              vsrc = cuda_mod._materialize_variant_source(v)
+              if vsrc and vsrc != plan.source:
+                cuda_sources.append((f"{label}_k{idx}_v{vi}", vsrc))
+    cuda_by_arch[arch] = cuda_sources
+    ptx_by_arch[arch] = ptx_plans
+
+  cuda_mod.CudaDevice._instance = None
+  _backends.pop("cuda", None)
+  return cuda_by_arch, ptx_by_arch
+
+
+def main(argv: list[str] | None = None) -> int:
+  parser = argparse.ArgumentParser(description="Offline NVRTC + ptxas check for sm_80, sm_90a, sm_100a.")
+  parser.add_argument(
+    "--arches",
+    default="sm_80,sm_90a,sm_100a",
+    help="Comma-separated target SM arches to compile & assemble (default: sm_80,sm_90a,sm_100a).",
+  )
+  parser.add_argument(
+    "--require-tools",
+    action="store_true",
+    help="Fail (instead of skipping) if libnvrtc or ptxas is not installed.",
+  )
+  args = parser.parse_args(argv)
+
+  ptxas_path = _find_ptxas()
+  nvrtc_lib = _load_nvrtc()
+  if not ptxas_path or nvrtc_lib is None:
+    msg = f"offline CUDA toolchain unavailable (ptxas={ptxas_path}, libnvrtc={'found' if nvrtc_lib else None})"
+    if args.require_tools:
+      print(f"FAIL {msg}", file=sys.stderr)
+      return 1
+    print(f"SKIP {msg}")
+    return 0
+
+  nvrtc_ver = _nvrtc_version(nvrtc_lib)
+  arches = [a.strip() for a in args.arches.split(",") if a.strip()]
+  if nvrtc_ver < (12, 8):
+    arches = [a for a in arches if not a.startswith("sm_100") and not a.startswith("sm_120")]
+  print(f"INFO NVRTC {nvrtc_ver[0]}.{nvrtc_ver[1]}, ptxas={ptxas_path}, arches={arches}")
+
+  from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
+
+  cuda_by_arch, ptx_by_arch = _collect_sample_kernels(arches)
+  errors: list[str] = []
+  n_cuda_ok = 0
+  n_ptx_ok = 0
+
+  for arch in arches:
+    compute_arch = arch.replace("sm_", "compute_", 1)
+    for label, src in cuda_by_arch[arch]:
+      ok, ptx_or_err = _nvrtc_compile_to_ptx(nvrtc_lib, src, compute_arch)
+      if not ok:
+        errors.append(f"[nvrtc:{arch}:{label}] {ptx_or_err}")
+        continue
+      ok2, err2 = _ptxas_assemble(ptxas_path, ptx_or_err, arch)
+      if not ok2:
+        errors.append(f"[ptxas-from-nvrtc:{arch}:{label}] {err2}")
+        continue
+      n_cuda_ok += 1
+
+    for label, plan in ptx_by_arch[arch]:
+      ptx_txt = emit_ptx_kernel(plan, arch=arch)
+      if ptx_txt is None:
+        continue
+      try:
+        verify_ptx(ptx_txt)
+      except Exception as exc:  # noqa: BLE001
+        errors.append(f"[verify_ptx:{arch}:{label}] {exc}")
+        continue
+      ok, err = _ptxas_assemble(ptxas_path, ptx_txt, arch)
+      if not ok:
+        errors.append(f"[ptxas-direct:{arch}:{label}] {err}")
+        continue
+      n_ptx_ok += 1
+
+  if errors:
+    print(f"FAIL offline NVRTC/ptxas check ({len(errors)} failures):", file=sys.stderr)
+    for err in errors:
+      print(f"  - {err}", file=sys.stderr)
+    return 1
+
+  print(
+    f"PASS offline NVRTC+ptxas check: {n_cuda_ok} CUDA C++ builds + {n_ptx_ok} Direct-PTX assemblies across {arches}"
+  )
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())

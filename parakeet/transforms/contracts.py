@@ -3441,6 +3441,8 @@ def audit_bounds_and_algebra_soundness() -> list[str]:
 
 def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
   """Run all zero-runtime-cost static compiler invariant audits and return any violations."""
+  from ..backends.gpu_static_audit import audit_gpu_backends
+
   ast_cache: dict[Path, tuple[str, ast.AST | None]] = {}
   return [
     *audit_pass_contract_coverage(),
@@ -3456,6 +3458,7 @@ def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
     *audit_delayed_roots_and_cost(root_dir, _ast_cache=ast_cache),
     *audit_id_memo_pinning(root_dir, _ast_cache=ast_cache),
     *audit_bounds_and_algebra_soundness(),
+    *audit_gpu_backends(root_dir),
   ]
 
 

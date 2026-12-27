@@ -196,3 +196,22 @@ jobs:
           restore-keys: |
             parakeet-c-v1-${{ runner.os }}-${{ steps.hw.outputs.key }}-
       - run: python -m pytest -q tests/test_atomistic_inputs.py tests/test_ragged_ecosystem.py
+
+  cuda-static:
+    name: cuda-static (NVRTC + ptxas sm_80/sm_90a/sm_100a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install Parakeet and offline CUDA 12.8+ NVRTC/ptxas wheels
+        run: |
+          python -m pip install -e ".[dev]"
+          python -m pip install "nvidia-cuda-nvcc-cu12>=12.8" "nvidia-cuda-nvrtc-cu12>=12.8"
+      - name: Run static GPU/PTX/Blackwell audits and offline NVRTC + ptxas verification
+        run: |
+          python tools/self_check.py --static-only
+          python tools/check_cuda_ptxas.py --require-tools --arches sm_80,sm_90a,sm_100a
