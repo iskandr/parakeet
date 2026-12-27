@@ -2881,7 +2881,12 @@ def backprop_ssa(
         _accum(b, ops.select(first, z, adj_v))
         continue
       r = eval_once(e) if e.op in _USES_RESULT else e
-      parts = _ssa_partials(e, r)
+      p_args = tuple(
+        eval_once(a) if (isinstance(a, ir.Prim) and a.op in _USES_RESULT and id(a) not in in_cond) else a
+        for a in e.args
+      )
+      e_for_partials = e if all(x is y for x, y in zip(p_args, e.args)) else ir.Prim(e.op, p_args, e.type)
+      parts = _ssa_partials(e_for_partials, r)
       singular = e.op in _SINGULAR_PARTIAL_OPS
       safe_tgets = {id(a) for a in e.args if isinstance(a, TensorGet)} if id(e) not in in_cond else set()
       if sum(1 for p in parts if p is not None) > 1:
