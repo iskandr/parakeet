@@ -46,6 +46,7 @@ class ArrayVal:
         "elt", "shape", "buf", "offset", "strides", "fn", "roots", "cost", "contig",
         "depth", "epoch", "block", "origin", "uses", "reads", "inj", "base", "flat_fn",
         "ssa_val", "view_parent", "view_spec", "logical_strides", "delayed_view_parent", "readonly",
+        "absorbs_fresh",
     )  # fmt: skip
 
   def __init__(
@@ -88,6 +89,7 @@ class ArrayVal:
     self.logical_strides: tuple[Expr, ...] | None = None  # effective strides for delayed remap views
     self.delayed_view_parent: ArrayVal | None = None  # delayed parent ArrayVal for view aliasing
     self.readonly: bool = False  # True for read-only views such as np.broadcast_to()
+    self.absorbs_fresh: bool = False  # True if first consumption could absorb an unread local producer
 
   @property
   def rank(self) -> int:

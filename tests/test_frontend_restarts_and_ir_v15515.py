@@ -350,3 +350,164 @@ def test_stmt_defs_fast_dispatch_matches_all_ir_types():
   assert ir.stmt_defs(ir.Store(b, ops.ZERO, ir.Const(1.0, Float32))) == ()
   assert ir.stmt_defs(ir.Incref(b)) == ()
   assert ir.stmt_defs(ir.Check(ops.TRUE, "ValueError", "bad")) == ()
+
+
+def test_multiuse_fresh_producer_absorbs_residual_without_restarts(monkeypatch):
+  """Multi-use ``x = x + (x_norm @ wo)`` materializes so ``wo`` fuses ``+ x`` and downstream ``w2`` keeps a single residual."""
+  restarts = _count_restarts(monkeypatch)
+
+  def ln(x, g, b):
+    mu = np.mean(x, axis=-1, keepdims=True)
+    var = np.mean((x - mu) ** 2, axis=-1, keepdims=True)
+    return (x - mu) / np.sqrt(var + np.float32(1e-5)) * g + b
+
+  @par.jit
+  def block(x, g1, b1, wo, g2, b2, w1, b_w1, w2, b_w2):
+    x = x + (ln(x, g1, b1) @ wo)
+    h = np.tanh(ln(x, g2, b2) @ w1 + b_w1)
+    return x + (h @ w2 + b_w2)
+
+  rng = np.random.default_rng(42)
+  x = rng.normal(size=(4, 8, 32)).astype(np.float32)
+  g1 = np.ones(32, dtype=np.float32)
+  b1 = np.zeros(32, dtype=np.float32)
+  wo = rng.normal(scale=0.1, size=(32, 32)).astype(np.float32)
+  g2 = np.ones(32, dtype=np.float32)
+  b2 = np.zeros(32, dtype=np.float32)
+  w1 = rng.normal(scale=0.1, size=(32, 64)).astype(np.float32)
+  b_w1 = rng.normal(scale=0.05, size=(64,)).astype(np.float32)
+  w2 = rng.normal(scale=0.1, size=(64, 32)).astype(np.float32)
+  b_w2 = rng.normal(scale=0.05, size=(32,)).astype(np.float32)
+
+  got = np.asarray(block(x, g1, b1, wo, g2, b2, w1, b_w1, w2, b_w2))
+  assert restarts == []
+
+  def ref_ln(t, g, b):
+    mu = np.mean(t, axis=-1, keepdims=True)
+    var = np.mean((t - mu) ** 2, axis=-1, keepdims=True)
+    return (t - mu) / np.sqrt(var + np.float32(1e-5)) * g + b
+
+  x1 = x + (ref_ln(x, g1, b1) @ wo)
+  h1 = np.tanh(ref_ln(x1, g2, b2) @ w1 + b_w1)
+  ref = x1 + (h1 @ w2 + b_w2)
+  np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+  # Verify under simulated A100 CUDA that both ``wo`` (+ x) and ``w2`` (+ b_w2 + x_mid)
+  # match single-residual cuBLASLt dense GEMM (neither drops out due to a 2-residual epilogue).
+  import sys
+
+  if sys.platform != "win32":
+    from parakeet.backends import cuda as cuda_mod
+    from parakeet.backends.vendor_libs import VendorLibRegistry
+    from parakeet.target import MatrixUnit, TargetProfile
+
+    a100_tf32 = TargetProfile(
+      kind="cuda",
+      name="NVIDIA A100-SXM4-40GB",
+      num_compute_units=108,
+      vector_width=32,
+      simd_regs=16,
+      l1_bytes=166912,
+      l2_bytes=41943040,
+      tile_bytes=524288,
+      shared_mem_bytes=166912,
+      max_threads_per_block=1024,
+      unified_memory=False,
+      supports_float64=True,
+      compute_capability=(8, 0),
+      matrix_unit=MatrixUnit(kind="wmma", m=16, n=16, k=8, input_dtypes=("float32",), acc_dtypes=("float32",)),
+      prefer_interchange=False,
+      tensor_cores=True,
+    )
+    monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+    dev = cuda_mod.CudaDevice.get()
+    orig_prof, orig_dprof = dev.profile, dev.driver.profile
+    dev.profile = a100_tf32
+    dev.driver.profile = a100_tf32
+    matchers = list(VendorLibRegistry.default().registered("cuda"))
+    orig_avails = [m.is_available for m in matchers]
+    try:
+      for m in matchers:
+        m.is_available = lambda *a, **kw: True
+      with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=True):
+        spec = block.specialize(x, g1, b1, wo, g2, b2, w1, b_w1, w2, b_w2)
+      plans = [k.device for k in spec.module.kernels if k.device is not None]
+      cublas_plans = [p for p in plans if "gemm_storage" in p.extra.get("tiled", {})]
+      # Both residual GEMMs (wo + x and w2 + b_w2 + x_mid) must stay cuBLASLt-eligible
+      # with single-residual epilogues (neither drops out due to a 2-residual epilogue).
+      assert len(cublas_plans) >= 2
+      assert any(
+        "gemm_res" in p.extra.get("tiled", {}) and "gemm_bias" not in p.extra.get("tiled", {}) for p in cublas_plans
+      )
+      assert any(
+        "gemm_bias" in p.extra.get("tiled", {}) and "gemm_res" in p.extra.get("tiled", {}) for p in cublas_plans
+      )
+    finally:
+      dev.profile = orig_prof
+      dev.driver.profile = orig_dprof
+      for m, orig in zip(matchers, orig_avails, strict=True):
+        m.is_available = orig
+
+
+def test_multiuse_external_inputs_not_over_materialized():
+  """Adding two external input buffers (not fresh local producers) stays delayed on multi-use."""
+  mats = 0
+  orig_mat = elab_mod.Elaborator.materialize
+
+  def spy_mat(self, arr, label="arr"):
+    nonlocal mats
+    mats += 1
+    return orig_mat(self, arr, label)
+
+  @par.jit
+  def two_inputs_sum(a, b):
+    z = a + b
+    return np.sum(z * z) + np.sum(z)
+
+  a = np.arange(16, dtype=np.float32)
+  b = np.arange(16, dtype=np.float32) * np.float32(0.5)
+  elab_mod.Elaborator.materialize = spy_mat
+  try:
+    got = float(two_inputs_sum(a, b))
+  finally:
+    elab_mod.Elaborator.materialize = orig_mat
+  np.testing.assert_allclose(got, float(np.sum((a + b) ** 2) + np.sum(a + b)), rtol=1e-5)
+  assert mats == 0
+
+
+def test_multiuse_fresh_producer_dynamic_fallback_and_already_read_guard():
+  """Dynamic multi-use via tuple still absorbs a fresh producer; already-read buffers do not."""
+
+  @par.jit
+  def dynamic_residual(x, w1, w2):
+    # Hide multi-use from static eager_hints by routing through a tuple.
+    box = (x + (x @ w1),)
+    y = box[0]
+    return np.sum(y * y) + np.sum(y @ w2)
+
+  @par.jit
+  def centered_layernorm_style(x, w):
+    y = x @ w
+    mu = np.mean(y, axis=-1, keepdims=True)
+    # y was already read by mu, so centered = y - mu must NOT treat y as an unread producer.
+    centered = y - mu
+    return np.sum(centered * centered) + np.sum(centered)
+
+  rng = np.random.default_rng(11)
+  x = rng.normal(size=(8, 16)).astype(np.float32)
+  w1 = rng.normal(scale=0.1, size=(16, 16)).astype(np.float32)
+  w2 = rng.normal(scale=0.1, size=(16, 8)).astype(np.float32)
+
+  y_ref = x + (x @ w1)
+  np.testing.assert_allclose(
+    float(dynamic_residual(x, w1, w2)),
+    float(np.sum(y_ref * y_ref) + np.sum(y_ref @ w2)),
+    rtol=1e-4,
+  )
+  y2 = x @ w1
+  c2 = y2 - np.mean(y2, axis=-1, keepdims=True)
+  np.testing.assert_allclose(
+    float(centered_layernorm_style(x, w1)),
+    float(np.sum(c2 * c2) + np.sum(c2)),
+    rtol=1e-4,
+  )

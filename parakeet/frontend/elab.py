@@ -65,6 +65,7 @@ from ..syntax.ir import (
   Null,
   Release,
   ReleaseScope,
+  RtCall,
   Scope,
   Store,
   Var,
@@ -505,6 +506,7 @@ class Elaborator(ArrayMixin):
     self._loop_entry_stack: list = []
     self._nonzero_upper: dict[int, Expr] = {}
     self._perm_upper: dict[int, Expr] = {}
+    self._fresh_bufs: dict[int, tuple[int, Any, Any]] = {}
     self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
@@ -515,6 +517,16 @@ class Elaborator(ArrayMixin):
 
   def emit(self, stmt) -> None:
     self.block.append(stmt)
+    if self._fresh_bufs and self.journal is None:
+      rt = (
+        stmt
+        if isinstance(stmt, RtCall)
+        else (stmt.value if isinstance(stmt, Assign) and isinstance(stmt.value, RtCall) else None)
+      )
+      if rt is not None:
+        for arg in rt.args:
+          if isinstance(arg, Var):
+            self._fresh_bufs.pop(arg.uid, None)
     if (sctx := getattr(self, "_ssa_ad_ctx", None)) is not None:
       bname = sctx.blame_override or (self.blame() if self.lib_calls else None)
       if bname is not None:

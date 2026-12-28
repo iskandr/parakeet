@@ -146,6 +146,10 @@ class ArrayMixin:
       if tbl:
         for uid in [u for u, entry in tbl.items() if self.may_alias(entry[1], roots)]:
           tbl.pop(uid, None)
+    fresh = getattr(self, "_fresh_bufs", None)
+    if fresh and self.journal is None:
+      for uid in [u for u, entry in fresh.items() if self.may_alias(entry[2], roots)]:
+        fresh.pop(uid, None)
     if roots and self.frozen_posting_roots.intersection(roots):
       raise self.error(UnsupportedError, "mutating an aliased defaultdict bucket is unsupported")
     self.stores.append(roots)
@@ -234,6 +238,10 @@ class ArrayMixin:
   def elem(self, arr: ArrayVal, idx: Sequence[Expr]) -> Expr:
     """Element of ``arr`` at a full index (no bounds checks, no bookkeeping)."""
     if arr.buf is not None:
+      if self.journal is None:
+        fresh = getattr(self, "_fresh_bufs", None)
+        if fresh:
+          fresh.pop(arr.buf.uid, None)
       load = Load(arr.buf, self.index_expr(arr, idx))
       self.ssa_emitter.record_load(load, arr, tuple(idx), flat=False)
       return load
@@ -242,6 +250,10 @@ class ArrayMixin:
   def flat_elem(self, arr: ArrayVal, offset: Expr) -> Expr:
     """Read a C-order logical offset when the producer has a flat access path."""
     if arr.buf is not None and arr.contig:
+      if self.journal is None:
+        fresh = getattr(self, "_fresh_bufs", None)
+        if fresh:
+          fresh.pop(arr.buf.uid, None)
       load = Load(arr.buf, iadd(arr.offset, offset))
       self.ssa_emitter.record_load(load, arr, (offset,), flat=True)
       return load
@@ -322,12 +334,52 @@ class ArrayMixin:
         return
     self.conflict(arr, why, defer=False)
 
-  @staticmethod
-  def _is_expensive_delayed(arr: ArrayVal) -> bool:
+  def _can_absorb_fresh_producer(self, arr: ArrayVal) -> bool:
+    """True when ``arr`` combines >= 2 distinct arrays including an unread, same-shape
+    contiguous local producer from the current IR block.
+
+    Materializing such a multi-use expression lets middle-end vertical fusion fold it
+    directly into the producer (eliminating the intermediate buffer and reducing total
+    DRAM traffic from 5N to 4N, while preserving single-residual GEMM epilogue fusion
+    in downstream layers) instead of duplicating ``producer + other`` into every user.
+    """
+    if (
+      self.journal is not None
+      or arr.buf is not None
+      or arr.reads is None
+      or len(arr.reads) < 2
+      or not isinstance(arr.roots, frozenset)
+      or len(arr.roots) < 2
+    ):
+      return False
+    fresh = getattr(self, "_fresh_bufs", None)
+    if not fresh:
+      return False
+    cur_depth = self.loop_depth
+    cur_block = self.block
+    for r in arr.reads:
+      if r.buf is None:
+        continue
+      entry = fresh.get(r.buf.uid)
+      if (
+        entry is not None
+        and entry[0] == cur_depth
+        and entry[1] is cur_block
+        and r.contig
+        and same(r.offset, ZERO)
+        and r.rank == arr.rank
+        and all(self.dim_equal(a, b) for a, b in zip(r.shape, arr.shape))
+      ):
+        return True
+    return False
+
+  def _is_expensive_delayed(self, arr: ArrayVal) -> bool:
     return arr.buf is None and (
       arr.cost > CHEAP_COST
       or (arr.reads is not None and len(arr.reads) > 3)
       or (isinstance(arr.roots, frozenset) and len(arr.roots) > 3)
+      or arr.absorbs_fresh
+      or self._can_absorb_fresh_producer(arr)
     )
 
   def consume(self, arr: ArrayVal) -> None:
@@ -337,6 +389,8 @@ class ArrayMixin:
     self.check_fresh(arr)
     if self.loop_depth > arr.depth:
       self._defer_multiuse_conflict(arr, "evaluated inside a loop")
+    if arr.uses == 0 and self._can_absorb_fresh_producer(arr):
+      arr.absorbs_fresh = True
     if self.journal is not None:
       self.journal.append((arr, arr.uses))
     arr.uses += 1
@@ -353,6 +407,10 @@ class ArrayMixin:
     self.consume(arr)
     out = self.alloc_array(arr.elt, arr.shape, label=label)
     self.fill(out, arr)
+    if self.journal is None and self.block and isinstance(self.block[-1], IndexMap):
+      fresh = getattr(self, "_fresh_bufs", None)
+      if fresh is not None:
+        fresh[out.buf.uid] = (self.loop_depth, self.block, out.roots)
     return out
 
   def fill(self, dest: ArrayVal, src, parallel: bool = True) -> None:
@@ -772,6 +830,8 @@ class ArrayMixin:
         self._defer_multiuse_conflict(arr, "sliced inside a loop")
         if arr.buf is not None:
           return self.remap(arr, shape, mapping, consumed=True)
+      if arr.uses == 0 and self._can_absorb_fresh_producer(arr):
+        arr.absorbs_fresh = True
       if self.journal is not None:
         self.journal.append((arr, arr.uses))
       arr.uses += 1
