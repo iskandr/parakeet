@@ -2087,8 +2087,7 @@ decorate it with <a href="../api/#parakeet.torch_op"><code>@par.torch_op</code><
 </ul>
 <hr />
 <h2 id="4-direct-inference-parakeettorch-functional-ops">4. Direct inference &amp; <code>parakeet.torch</code> functional ops<a class="headerlink" href="#4-direct-inference-parakeettorch-functional-ops" title="Permanent link">&para;</a></h2>
-<p>For inference functions taking detached PyTorch tensors (or inside <code>with
-torch.no_grad():</code>), <code>@par.jit</code> can also compile functions that call <code>torch.*</code>
+<p>For inference functions taking detached PyTorch tensors (or inside <code>with torch.no_grad():</code>), <code>@par.jit</code> can also compile functions that call <code>torch.*</code>
 and <code>torch.nn.functional.*</code> directly and return PyTorch tensors:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="k">def</span><span class="w"> </span><span class="nf">score_fn</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">):</span>

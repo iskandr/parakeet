@@ -2529,8 +2529,7 @@ multi-channel <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</
 <p>Execute causal dynamic programming or stencil recurrences along parallel
 hyperplanes in rolling memory (never allocating the full grid):</p>
 <ul>
-<li><strong>2D / banded DP:</strong> <code>par.wavefront(step_fn, shape, init_top, init_left, *,
-  init_corner=None, band=None, track_max=False)</code> sweeps anti-diagonals
+<li><strong>2D / banded DP:</strong> <code>par.wavefront(step_fn, shape, init_top, init_left, *, init_corner=None, band=None, track_max=False)</code> sweeps anti-diagonals
   <code>i + j = d</code> in <code>O(M)</code> rolling storage (<code>step_fn(top, left, diag, i, j)</code>).</li>
 <li><strong>General N-D stencils (rank ≥ 2):</strong> pass explicit static <code>offsets=</code> (and
   optional hyperplane <code>normal=</code> for skewed dependence cones). Each hyperplane

@@ -2381,8 +2381,7 @@ linearization (<a href="../api/#parakeet.jvp"><code>par.jvp</code></a>) and <str
 <figcaption><strong>Figure 9.</strong> <code>IndexWavefront</code> / N-D <code>Recur</code>: parallel hyperplane sweep in bounded rolling storage.</figcaption>
 </figure>
 <h3 id="tile"><a href="../ir-reference/#parakeet.syntax.ir.IndexTile"><code>IndexTile</code></a> (blocking &amp; monoidal locality schedule)<a class="headerlink" href="#tile" title="Permanent link">&para;</a></h3>
-<p>Optimizer-emitted composable N-D blocking schedule (<code>level = "cache" | "shared"
-| "register"</code>) with explicit <code>TileStage</code> scratch buffers (and corresponding
+<p>Optimizer-emitted composable N-D blocking schedule (<code>level = "cache" | "shared" | "register"</code>) with explicit <code>TileStage</code> scratch buffers (and corresponding
 <a href="../ir-reference/#parakeet.ssa.ir.IndexTileHint"><code>IndexTileHint</code></a> metadata in
 SSA IR). Drives CPU L1/L2 blocking + <code>2×4</code> register jamming, Metal
 <code>threadgroup</code> + <code>simdgroup_matrix</code>, and CUDA <code>__shared__</code> + <code>mma.sync</code> Tensor

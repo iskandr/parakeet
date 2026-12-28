@@ -15793,11 +15793,11 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 
         <p>Fixed ASCII categorical mapping compiled as an L1-resident 256-byte LUT.</p>
 <p>Examples::</p>
-<div class="highlight"><pre><span></span><code>DNA = par.Alphabet("ACGT")
-codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
-codes = DNA[read_bytes]               # also works inside @par.jit!
-GC = par.Alphabet.mask("GC", ignore_case=True)
-gc_frac = np.mean(GC[read_bytes].astype(np.float32))
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>DNA = par.Alphabet("ACGT")
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>codes = DNA[read_bytes]               # also works inside @par.jit!
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>GC = par.Alphabet.mask("GC", ignore_case=True)
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 </code></pre></div>
 
 
@@ -15958,9 +15958,9 @@ gc_frac = np.mean(GC[read_bytes].astype(np.float32))
 
         <p>Character vocabulary for tokenizing text into compact integer arrays.</p>
 <p>Example::</p>
-<div class="highlight"><pre><span></span><code>vocab = par.Vocab.from_text(text)
-ids = vocab.encode(text)   # int64 token array
-vocab.decode(ids[:32])
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>vocab = par.Vocab.from_text(text)
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>ids = vocab.encode(text)   # int64 token array
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>vocab.decode(ids[:32])
 </code></pre></div>
 
 
@@ -20256,7 +20256,7 @@ same staged lowering inside <code>@par.jit</code>.</p>
 views.  Outside <code>@par.jit</code> it runs directly on NumPy arrays without
 requiring the third-party <code>einops</code> package.</p>
 <p>Example::</p>
-<div class="highlight"><pre><span></span><code>rearrange(x, "b t (h d) -&gt; b h t d", h=4)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>rearrange(x, "b t (h d) -&gt; b h t d", h=4)
 </code></pre></div>
 
 
@@ -20280,7 +20280,7 @@ requiring the third-party <code>einops</code> package.</p>
 views (materializing only when merged across a broadcast axis or returned as
 a contiguous buffer).  Outside <code>@par.jit</code> it runs directly on NumPy arrays.</p>
 <p>Example::</p>
-<div class="highlight"><pre><span></span><code>repeat(x, "h w -&gt; b (h 2) (w 2)", b=4)
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>repeat(x, "h w -&gt; b (h 2) (w 2)", b=4)
 </code></pre></div>
 
 
@@ -20304,7 +20304,7 @@ a contiguous buffer).  Outside <code>@par.jit</code> it runs directly on NumPy a
 <code>"any"</code>, <code>"all"</code>, an axis-reduction callable <code>f(arr, axis=...)</code>, or any
 user-defined binary scalar combiner <code>combine(acc, elem)</code>.</p>
 <p>Example::</p>
-<div class="highlight"><pre><span></span><code>reduce(x, "b c (h 2) (w 2) -&gt; b c h w", "max")
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>reduce(x, "b c (h 2) (w 2) -&gt; b c h w", "max")
 </code></pre></div>
 
 
