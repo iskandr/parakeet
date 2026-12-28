@@ -150,11 +150,15 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
   only the single winning tile variant in parallel for non-`cuBLASLt`
   multi-variant WMMA kernels (leaving other tile variants deferred to on-demand
   hook `-10` with retryable CUDA Graph capture).
-* **`"ptx"`:** emits PTX 7.8 directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
+* **`"ptx"`:** emits target-appropriate PTX (`7.8`–`9.0`, including arch-accelerated
+  `sm_90a` / `sm_100a` / `sm_103a` / `sm_110a` / `sm_120a` / `sm_121a` targets)
+  directly from lowered [`ParLoop`](ir-reference.md#parakeet.syntax.ir.ParLoop) IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
   inline `exp`/`log`/`tanh`, `float16`/`bfloat16`, and SIMT [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
-  GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
-  nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
+  GEMM/contraction kernels (with dynamic SMEM, multi-stage `cp.async`, XOR
+  swizzling, and static PTX ISA verification backed by a CI NVRTC + `ptxas`
+  `cuda-static` gate across `sm_80`, `sm_90a`, and `sm_100a`), falling back
+  cleanly to NVRTC for matrix-unit Tensor Core and
   [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan) kernels.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
@@ -175,6 +179,56 @@ The lanes share the row score before computing the gradient. The compiler
 checks that the combination is associative and commutative and that
 empty lanes contribute the identity. Other cases, including coupled
 accumulators, keep the general schedule.
+
+### Capability-parameterized GPU architecture & modern CUDA lowering
+
+Rather than hard-coding per-generation tile formulas, CUDA code generation is
+parameterized by [`TargetProfile`](api.md#parakeet.TargetProfile) capabilities
+(`SM 7.0` Volta through `SM 12.1` Blackwell, including `matrix_units`,
+`optin_shared_mem_bytes`, SMEM bank geometry, per-SM register file capacity,
+Blackwell TMEM columns, `async_copy_kind`, `barrier_kind`, `supports_tma_store`,
+`supports_stmatrix`, `max_cluster_size`, `has_dsmem`, `supports_setmaxnreg`,
+`scheduler_kind` / `scheduler_override`, `ptx_version`, and `ptx_target`):
+
+* **Unified SMEM layouts, XOR swizzle algebra & hardware atoms:**
+  `StageLayout`, `SwizzleSpec`, and declarative `LoadAtom` / `MmaAtom` /
+  `StoreAtom` contracts (`parakeet/backends/gpu_layout.py`) derive conflict-free
+  shared-memory layouts and register-fragment coordinates across SIMT,
+  `mma.sync`, `wgmma`, and `tcgen05` kernels.
+* **Analytic N-stage SMEM ring-buffer pipelining:**
+  [`choose_pipeline_budget`](api.md#parakeet.target.choose_pipeline_budget)
+  computes multi-stage (`1`–`4`) input, epilogue, and accumulator ring-buffer
+  depths directly from per-SM shared memory, alignment padding, and barrier
+  metadata (`bar_sync`, `cp_async_group`, or `mbarrier`), driving a unified
+  circular-buffer code generator (`parakeet/backends/gpu_pipeline.py`) across
+  both [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan) and
+  [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan) kernels.
+* **Coalesced SMEM-staged, `stmatrix` & TMA epilogue writeout:**
+  [`SharedTilePlan`](ir-reference.md#parakeet.syntax.ir.SharedTilePlan)
+  matrix-unit kernels reuse dead input SMEM for coalesced 128-bit vectorized
+  output stores (`smem_vec128`) and, on `sm_90+`, emit `stmatrix.sync.aligned`
+  with double-buffered TMA bulk shared-to-global epilogue stores
+  (`smem_tma_pipelined`).
+* **L2/Gilbert CTA swizzling & occupancy-aware persistent scheduling:**
+  2D CTA tile grids swizzle via L2-capacity-derived snake grouping or
+  generalized 2D Gilbert curves (`parakeet/backends/gpu_schedule.py`), paired
+  with occupancy- and L2-aware tile-variant selection, static persistent loops
+  for regular contractions, dynamic atomic persistent work queues (with 32-bit
+  counter wraparound guards) for mask-pruned irregular workloads, and SM100
+  Cluster Launch Control (CLC) helper scaffolding.
+* **Warp-specialized TMA & CTA clusters (`sm_90+`):**
+  Producer/consumer warp-specialized TMA kernels (`parakeet/backends/gpu_tma.py`)
+  wire `cuTensorMapEncodeTiled` descriptor caching (keyed by address, dimensions,
+  strides, element strides, dtype, box, and swizzle) and `cuLaunchKernelEx` CTA
+  cluster launches into the native C runtime (`parakeet/backends/cuda_rt.py`),
+  automatically selecting a dedicated non-cluster / non-TMA fallback kernel
+  whenever odd dynamic tile grids or driver support disallow clustered TMA.
+* **Hopper `wgmma` & Blackwell `tcgen05` + TMEM lowering (opt-in):**
+  Set `PARAKEET_CUDA_MODERN_MMA=1` to enable warpgroup-asynchronous `wgmma`
+  (`sm_90a`) and Blackwell `tcgen05.mma` + TMEM accumulator-ring lowering
+  (`sm_100a`, `parakeet/backends/gpu_modern_mma.py`) for dense/fused
+  contractions and FlashAttention, verified statically with NVRTC + `ptxas` and
+  numerically via lane-for-lane `PARAKEET_CUDA_SIMULATE=1` execution.
 
 ### Tensor Cores, `cp.async` SIMT tiling & `cublasLt` (`fp16` / `bf16` / TF32)
 

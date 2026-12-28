@@ -288,6 +288,10 @@ Lazy module-level boolean attribute (`bool`) that probes the local C toolchain o
 
 ::: parakeet.MatrixUnit
 
+::: parakeet.target.PipelineBudget
+
+::: parakeet.target.choose_pipeline_budget
+
 ::: parakeet.to_device
 
 ::: parakeet.to_host
