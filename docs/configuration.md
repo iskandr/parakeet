@@ -24,7 +24,7 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 | `device_reduce_chunks` | `8192` | – | Number of partial results for GPU reductions |
 | `device_fallback` | `"error"` | `PARAKEET_DEVICE_FALLBACK` | Action on GPU semantic-hull violation: `"error"` (fail fast at compile time), `"warn"` (CPU fallback + `FallbackWarning`), or `"silent"` |
 | `tensor_cores` | `False` | `PARAKEET_TENSOR_CORES` | Enable TF32 Tensor Cores (inline PTX `mma.sync`) on CUDA `sm_80+` (Metal FP32 `simdgroup_matrix` is IEEE FP32 and enabled automatically) |
-| `cuda_compiler` | `"nvrtc"` | `PARAKEET_CUDA_COMPILER` (or `PARAKEET_CUDA_PTX=1`) | CUDA kernel compiler: `"nvrtc"` (default, zero-header NVRTC + CUBIN cache), `"ptx"` (Direct PTX 7.8 + NVRTC fallback), or `"nvcc"` (`nvcc --cubin -O3`) |
+| `cuda_compiler` | `"nvrtc"` | `PARAKEET_CUDA_COMPILER` (or `PARAKEET_CUDA_PTX=1`) | CUDA kernel compiler: `"nvrtc"` (default, zero-header NVRTC + CUBIN cache), `"ptx"` (Direct PTX 7.8–9.0 + NVRTC fallback), or `"nvcc"` (`nvcc --cubin -O3`) |
 | `shape_specialization` | `True` | `PARAKEET_SHAPE_SPECIALIZATION` | Specialize tiled/GPU schedules on finite power-of-2 shape buckets and divisibility |
 | `cc` | auto | `PARAKEET_CC`, `CC` | C compiler executable |
 | `cflags` | `()` | – | Extra C compiler flags |
@@ -42,6 +42,7 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 |---|---|---|
 | `PARAKEET_CUDA_GRAPHS` | `"1"` | Enable CUDA Graph capture & replay on resident CUDA calls |
 | `PARAKEET_CUDA_GRAPH_DAG` | `"1"` | Schedule concurrent CUDA Graph DAGs via buffer-level RAW/WAR/WAW hazard analysis (`0` forces strictly linear edges) |
+| `PARAKEET_CUDA_MODERN_MMA` | `"0"` | Opt into Hopper `wgmma` (`sm_90a`) and Blackwell `tcgen05` + TMEM (`sm_100a`) matrix-unit lowering |
 | `PARAKEET_CUDA_SIMULATE` | `"0"` | Route `backend="cuda"` through the host C++ CPU simulator for CI without an NVIDIA GPU |
 | `PARAKEET_TEST_BACKENDS` | auto | Comma-separated backend filter used by `parakeet.testing` |
 
