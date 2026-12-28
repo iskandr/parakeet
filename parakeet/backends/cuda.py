@@ -800,7 +800,7 @@ def _extract_cuda_section_defs(sections: tuple[str, ...]) -> tuple[frozenset[str
     for m in re.finditer(r"\b(?:struct|typedef[^\n;]*)\s+(parakeet_[a-zA-Z0-9_]+)\b", text):
       out.add(m.group(1))
     for m in re.finditer(
-      r"(?:PARAKEET_INLINE|__device__|static)[^\n;]*\b(parakeet_[a-zA-Z0-9_]+)\s*\(",
+      r"(?:PARAKEET_INLINE|PARAKEET_LINALG_FN|__device__|static)[^\n;]*\b(parakeet_[a-zA-Z0-9_]+)\s*\(",
       text,
     ):
       out.add(m.group(1))
