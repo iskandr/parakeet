@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v1.55.15</title>
+        <title>Changelog - Parakeet v2.0.0</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.15" class="md-header__button md-logo" aria-label="Parakeet v1.55.15" data-md-component="logo">
+    <a href=".." title="Parakeet v2.0.0" class="md-header__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.15
+            Parakeet v2.0.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.15" class="md-nav__button md-logo" aria-label="Parakeet v1.55.15" data-md-component="logo">
+    <a href=".." title="Parakeet v2.0.0" class="md-nav__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.15
+    Parakeet v2.0.0
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#200" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.0.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15515" class="md-nav__link">
@@ -4019,6 +4030,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#200" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.0.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#15515" class="md-nav__link">
@@ -6408,6 +6430,18 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="200">2.0.0<a class="headerlink" href="#200" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Capability-parameterized GPU target profiles &amp; modern CUDA/PTX arch targeting (<code>parakeet/target.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/ptx.py</code>, <code>parakeet/backends/metal.py</code>, <code>parakeet/backends/gpu_static_audit.py</code>, <code>tools/check_cuda_ptxas.py</code>, <code>.github/workflows/ci.yml</code>):</strong> expanded <a href="https://rubinsteyn.com/parakeet/api/#parakeet.TargetProfile"><code>TargetProfile</code></a> across SM 7.0 (Volta) through SM 12.1 (Blackwell) with <code>matrix_units</code>, <code>optin_shared_mem_bytes</code>, shared-memory bank geometry, per-SM register file capacity, Blackwell TMEM columns, <code>async_copy_kind</code>, <code>barrier_kind</code>, <code>supports_tma_store</code>, <code>supports_stmatrix</code>, <code>max_cluster_size</code>, <code>has_dsmem</code>, <code>supports_setmaxnreg</code>, <code>scheduler_kind</code> / <code>scheduler_override</code>, <code>ptx_version</code>, and <code>ptx_target</code>, automatic arch-accelerated (<code>sm_90a</code>, <code>sm_100a</code>, <code>sm_103a</code>, <code>sm_110a</code>, <code>sm_120a</code>, <code>sm_121a</code>) NVRTC/PTX compilation with shared minimum PTX ISA enforcement (<code>7.0</code>–<code>9.0</code>), and a CI <code>cuda-static</code> job compiling and verifying generated CUDA/PTX kernels with NVIDIA NVRTC 12.9 and <code>ptxas</code> across <code>sm_80</code>, <code>sm_90a</code>, and <code>sm_100a</code> (<a href="https://github.com/iskandr/parakeet/issues/726">#726</a>, <a href="https://github.com/iskandr/parakeet/pull/736">#736</a>).</li>
+<li><strong>Unified GPU SMEM layouts, XOR swizzle algebra, hardware atoms &amp; analytic N-stage ring buffers (<code>parakeet/backends/gpu_layout.py</code>, <code>parakeet/backends/gpu_pipeline.py</code>, <code>parakeet/target.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/monoidal_gpu.py</code>):</strong> replaced per-kernel hand-coded padding and fixed 2/3-stage loops with declarative <code>StageLayout</code>, <code>SwizzleSpec</code>, and <code>LoadAtom</code>/<code>MmaAtom</code>/<code>StoreAtom</code> contracts plus analytic SMEM ring-buffer budgeting (<code>choose_pipeline_budget</code>) and unified <code>1</code>–<code>4</code>-stage circular-buffer pipelining (<code>bar_sync</code>, <code>cp_async_group</code>, <code>mbarrier</code>) with exact aligned SMEM footprint accounting across <code>SharedTilePlan</code> and <code>MonoidalTilePlan</code> kernels (<a href="https://github.com/iskandr/parakeet/issues/725">#725</a>, <a href="https://github.com/iskandr/parakeet/issues/728">#728</a>, <a href="https://github.com/iskandr/parakeet/pull/737">#737</a>, <a href="https://github.com/iskandr/parakeet/pull/739">#739</a>).</li>
+<li><strong>Coalesced SMEM-staged, <code>stmatrix</code> &amp; double-buffered TMA epilogue writeout (<code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/cuda.py</code>):</strong> reused dead input shared memory in matrix-unit <code>SharedTilePlan</code> kernels for coalesced 128-bit vectorized output stores (<code>smem_vec128</code>) and Hopper+ <code>stmatrix.sync.aligned</code> with double-buffered TMA bulk shared-to-global epilogue stores (<code>smem_tma_pipelined</code>) across full and edge tiles (<a href="https://github.com/iskandr/parakeet/issues/727">#727</a>, <a href="https://github.com/iskandr/parakeet/pull/740">#740</a>).</li>
+<li><strong>Parametric 2D CTA/L2 snake &amp; Gilbert swizzling, occupancy-aware tile selection &amp; persistent CTA scheduling (<code>parakeet/backends/gpu_schedule.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/monoidal_gpu.py</code>):</strong> added L2-capacity-derived snake grouping and generalized 2D Gilbert curve CTA swizzling (with deferred active-safe LUT eviction), occupancy- and L2-aware C/Python tile-variant selection, static persistent CTA loops for regular contractions, dynamic atomic persistent work queues (with 32-bit work-counter wraparound guards) for irregular mask-pruned FlashAttention workloads, and Blackwell SM100 Cluster Launch Control (CLC) helper scaffolding (<a href="https://github.com/iskandr/parakeet/issues/729">#729</a>, <a href="https://github.com/iskandr/parakeet/issues/730">#730</a>, <a href="https://github.com/iskandr/parakeet/pull/738">#738</a>, <a href="https://github.com/iskandr/parakeet/pull/741">#741</a>).</li>
+<li><strong>Direct PTX dynamic SMEM, multi-stage <code>cp.async</code>, XOR swizzling, warp-specialized TMA/clusters &amp; opt-in Hopper <code>wgmma</code> / Blackwell <code>tcgen05</code> + TMEM lowering (<code>parakeet/backends/ptx.py</code>, <code>parakeet/backends/gpu_tma.py</code>, <code>parakeet/backends/gpu_modern_mma.py</code>, <code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/monoidal_gpu.py</code>):</strong> upgraded Direct PTX with dynamic SMEM, multi-stage <code>cp.async</code>, XOR swizzling, arch-aware <code>mbarrier</code> wait/test helpers, and SM75–SM121 instruction verification; added warp-specialized TMA producer/consumer pipelines and CTA cluster multicast with native C <code>cuTensorMapEncodeTiled</code> descriptor caching (keyed including element strides), <code>cuLaunchKernelEx</code> cluster dispatch, and automatic non-cluster / non-TMA fallback kernels; and added opt-in (<code>PARAKEET_CUDA_MODERN_MMA=1</code>) Hopper <code>wgmma.mma_async</code> (<code>sm_90a</code>) and Blackwell <code>tcgen05.mma</code> + TMEM accumulator-ring (<code>sm_100a</code>) lowering with <code>tcgen05.fence::after_thread_sync</code> ordering and lane-for-lane <code>PARAKEET_CUDA_SIMULATE=1</code> parity (<a href="https://github.com/iskandr/parakeet/issues/731">#731</a>, <a href="https://github.com/iskandr/parakeet/issues/732">#732</a>, <a href="https://github.com/iskandr/parakeet/issues/733">#733</a>, <a href="https://github.com/iskandr/parakeet/pull/742">#742</a>, <a href="https://github.com/iskandr/parakeet/pull/743">#743</a>, <a href="https://github.com/iskandr/parakeet/pull/744">#744</a>).</li>
+<li>Matched release benchmarks (<code>v1.55.15 → v2.0.0</code>, commit <code>51b1b195</code>; strict 82-workload audit <code>0</code> failures, <code>0</code> parity gaps across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>NVIDIA A100 (<code>a2-highgpu-1g</code>, <code>us-central1-a</code>, Flex-start):</strong> across all 173 Parakeet arms, warm geomean was <code>1.0001×</code> (<code>+0.01%</code>, median <code>+0.17%</code>; External <code>1.0031×</code>, median <code>-0.07%</code>) with total first-call latency unchanged (<code>110.91 → 110.91 s</code>, <code>+0.00%</code>) and total suite compile <code>154.25 → 155.54 s</code> (<code>+0.83%</code>, <code>+1.29 s</code>); under <code>PARAKEET_BLAS=0</code>, warm geomean was <code>1.0094×</code> (<code>+0.94%</code>, median <code>+0.56%</code>), compile <code>124.59 → 128.29 s</code> (<code>+2.97%</code>), and first-call sum <code>81.72 → 83.93 s</code> (<code>+2.71%</code>). Headline pure-compiled &amp; persistent-scheduling A100 wins: <code>causal</code> FlashAttention (<code>par.* combinators</code>) <code>5.432 → 4.110 ms</code> default (<code>-24.3%</code>, <code>1.32×</code>, <code>80</code> payback calls) and <strong><code>5.416 → 3.737 ms</code> (<code>-31.0%</code>, <code>1.45×</code>, <code>0</code> payback) under <code>PARAKEET_BLAS=0</code></strong> (<code>par.nn helpers</code> <code>5.462 → 4.880 ms</code>, <code>-10.7%</code>, <code>0</code> payback), <code>nn</code> exact 1-NN (<code>PARAKEET_BLAS=0</code>, all 4 arms) <code>10.025 → 8.339 ms</code> (<code>-16.8%</code>), <code>9.998 → 8.329 ms</code> (<code>-16.7%</code>), <code>10.006 → 8.371 ms</code> (<code>-16.3%</code>, <code>0</code> payback, matching JAX blocked GEMM <code>8.320 ms</code>), <code>nanogpt.large</code> <code>NumPy functional TF32</code> <code>16.054 → 15.768 ms</code> default (<code>-1.8%</code>, beating <code>torch.compile TF32</code> <code>15.926 ms</code> and <code>JAX TF32</code> <code>19.744 ms</code>) and <strong><code>27.086 → 23.531 ms</code> (<code>-13.1%</code>, <code>0</code> payback) under <code>PARAKEET_BLAS=0</code></strong> (<code>par.nn.Module TF32</code> <code>19.893 → 19.599 ms</code> default, <code>27.726 → 27.168 ms</code> <code>BLAS=0</code>), <code>cce</code> (<code>par.nn helpers</code>, <code>BLAS=0</code>) <code>13.474 → 12.286 ms</code> (<code>-8.8%</code>, <code>0</code> payback), <code>lorenz_suite</code> <code>6.671 → 5.428 ms</code> (<code>-18.6%</code>, <code>0</code> payback), <code>logreg_suite</code> (<code>par.value_and_grad</code>) <code>31.785 → 27.809 ms</code> (<code>-12.5%</code>, <code>0</code> payback), <code>split</code> (all 4 arms) <code>-10.5%</code> to <code>-12.0%</code> (<code>0</code>–<code>12</code> payback), <code>wavefront_stencils</code> (<code>jvp_3d</code> <code>-10.2%</code>, <code>causal_3d</code> <code>-9.8%</code>), <code>pagerank_100k</code> (<code>-8.7%</code> to <code>-8.9%</code>), <code>pairwise.4096</code> tiled (<code>-6.5%</code> to <code>-7.9%</code>), and <code>rbf</code> (<code>-5.6%</code> to <code>-6.3%</code>). Note: isolated boost-clock variance appeared on <code>nanogpt.med</code> FP32 (<code>11.55 → 13.02 ms</code>, IQR <code>0.99 ms</code>, on the same run where <code>torch.compile FP32</code> shifted <code>+24.2%</code> <code>8.57 → 10.64 ms</code>, while <code>par.nn.Module FP32</code> stayed flat at <code>12.02 → 12.24 ms</code>) and on tiny <code>pairwise.1024</code> untiled (<code>7.50 → 9.44 ms</code>, while <code>4096</code>/<code>16384</code> untiled stayed within <code>0.6%</code> and tiled <code>1024</code>/<code>4096</code>/<code>16384</code> improved <code>-2.2%</code> to <code>-7.9%</code>).</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64 --threads-per-core=1</code>, <code>us-east1-b</code>, standard):</strong> no CPU backend code changed; across all 215 Parakeet arms, <code>PARAKEET_BLAS=0</code> warm geomean was <code>0.9977×</code> (<code>-0.23%</code>, median <code>+0.74%</code>, compile <code>80.20 → 81.81 s</code> <code>+2.01%</code>, first-call <code>79.35 → 80.62 s</code> <code>+1.60%</code>), and default warm median was <code>+2.61%</code> vs External <code>+2.07%</code> (non-contended shards flat within <code>1%</code>: <code>bio</code> <code>-0.9%</code>, <code>pandas</code> <code>+0.9%</code>; shard 0 saw transient multi-tenant host noise with External <code>+17.5%</code> on <code>nanogpt</code> and <code>+22.7%</code> on <code>torch_interop</code>), with default suite compile <code>82.82 → 83.61 s</code> (<code>+0.96%</code>) and first-call sum <code>77.88 → 78.88 s</code> (<code>+1.29%</code>).</li>
+<li><strong>Estimated GCP benchmark cost:</strong> <code>$3.90</code> combined (<code>$2.1886</code> for 3× <code>n2-standard-64</code> standard CPU shards in <code>us-east1-b</code> + <code>$1.7092</code> for 1× <code>a2-highgpu-1g</code> Flex-start A100 in <code>us-central1-a</code>, 0 retries). All temporary VMs and disks verified deleted.</li>
+</ul>
 <h2 id="15515">1.55.15<a class="headerlink" href="#15515" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Added zero-cost declarative pass contracts, lightweight abstract-interpretation verification, static IR/AST audits, symbolic bounds/algebra verification, and a randomized differential fuzzer (<code>parakeet/transforms/contracts.py</code>, <code>parakeet/transforms/pipeline.py</code>, <code>parakeet/config.py</code>, <code>tools/self_check.py</code>): every SSA, IR, schedule, and lowering pass now declares an explicit <code>PassContract</code> (enabled with <code>config.verify_contracts = True</code> / <code>PARAKEET_VERIFY_CONTRACTS=1</code>, zero cost when disabled, active across the CI suite), catching signed-vs-shape lattice leaks, unguarded div/mod by zero, uninitialized buffer reads, dropped output writes, and effect/ordering violations, and fixed 20+ latent compiler soundness bugs across multi-root aliasing, fixed-width divmod, signed-zero CSE, mutable extents, tile zero-elision, coupled <code>IndexScatter</code> dead-code elimination, <code>Loops.unravel(0)</code>, side-effecting <code>par.imap</code>, EWM NaN propagation, and AD DAG expression bloat (<a href="https://github.com/iskandr/parakeet/pull/710">#710</a>, <a href="https://github.com/iskandr/parakeet/pull/718">#718</a>, <a href="https://github.com/iskandr/parakeet/pull/721">#721</a>, <a href="https://github.com/iskandr/parakeet/pull/722">#722</a>).</li>

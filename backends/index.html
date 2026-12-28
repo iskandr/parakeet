@@ -27,7 +27,7 @@
     
     
       
-        <title>Backends & GPUs - Parakeet v1.55.15</title>
+        <title>Backends & GPUs - Parakeet v2.0.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v1.55.15" class="md-header__button md-logo" aria-label="Parakeet v1.55.15" data-md-component="logo">
+    <a href=".." title="Parakeet v2.0.0" class="md-header__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v1.55.15
+            Parakeet v2.0.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v1.55.15" class="md-nav__button md-logo" aria-label="Parakeet v1.55.15" data-md-component="logo">
+    <a href=".." title="Parakeet v2.0.0" class="md-nav__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v1.55.15
+    Parakeet v2.0.0
   </label>
   
     <div class="md-nav__source">
@@ -1111,6 +1111,17 @@
     <span class="md-ellipsis">
       
         Cooperative slice reductions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#capability-parameterized-gpu-architecture-modern-cuda-lowering" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Capability-parameterized GPU architecture &amp; modern CUDA lowering
       
     </span>
   </a>
@@ -1876,6 +1887,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#capability-parameterized-gpu-architecture-modern-cuda-lowering" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Capability-parameterized GPU architecture &amp; modern CUDA lowering
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2080,7 +2102,7 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   when loop length reaches <code>2 * config.parallel_grain</code> (default <code>8,192</code> per
   chunk). Inner loops emit vectorizable SIMD pragmas (<code>#pragma omp simd</code>).</li>
 <li>For nested loops over variable-length rows, the CPU scheduler can
-  <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/lowering.py#L252">estimate work from the mean row length</a>
+  <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/transforms/lowering.py#L252">estimate work from the mean row length</a>
   when adjacent offsets describe each row. This lets a small batch of long
   rows use multiple cores. Actual row lengths and bounds checks still use
   the offsets for each row, including empty rows.</li>
@@ -2100,10 +2122,10 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   thread count matches the requested worker count. For a different pool size,
   Parakeet can split the product into panels and run single-threaded BLAS
   calls on its own workers. This avoids nesting two sets of parallel workers.
-  See the <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/runtime_c.py#L1745">CPU scheduling code</a>.</li>
+  See the <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/runtime_c.py#L1745">CPU scheduling code</a>.</li>
 <li><strong>Restrict aliasing, NUMA-affine static dispatch &amp; row-outer SIMD interchange:</strong>
   An <code>O(N)</code> static buffer-distinctness analysis
-  (<a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/c.py#L128"><code>_compute_fresh_bufs</code></a>)
+  (<a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/c.py#L128"><code>_compute_fresh_bufs</code></a>)
   marks proven non-overlapping CPU <a href="../ir-reference/#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a>
   buffer pointers with <code>PARAKEET_RESTRICT</code> (<code>__restrict__</code> / <code>__restrict</code>) so the
   host C compiler auto-vectorizes and hoists loads across multi-buffer loops.
@@ -2115,13 +2137,13 @@ how parallel loops, matrix contractions, and device memory execute.</p>
   <a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> over arbitrary
   user-defined combiners (including exact 1-exp online log-sum-exp and 2-pass
   segmented normalization), CPU lowering can
-  <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/lowering.py#L621">interchange and L1-tile the inner reduction</a>
+  <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/transforms/lowering.py#L621">interchange and L1-tile the inner reduction</a>
   for unit-stride SIMD accumulation while preserving per-lane evaluation order.</li>
 <li>For a nearest-neighbor search with unmodified squared Euclidean distance,
   the CPU can compute differences directly for short vectors. For wide
   vectors it can switch to a tiled product when BLAS is available. A cached
   specialization that spans both regimes checks the feature width at runtime.
-  In the <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/monoid_tile.py#L8584">direct CPU path</a>,
+  In the <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/transforms/monoid_tile.py#L8584">direct CPU path</a>,
   each block of 128 references serves up to 16 float32 queries or 8 float64
   queries. Both layouts fit within 8 KiB for scores. Wider inputs can limit
   the number of queries even with narrow scores. For example, packed 64-bit
@@ -2169,24 +2191,28 @@ complex, and integers).</p>
 <code>PARAKEET_CUDA_COMPILER</code>:</p>
 <ul>
 <li><strong><code>"nvrtc"</code> (default):</strong> compiles zero-header CUDA C++ via NVRTC with
-  <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cuda.py#L839">transitive prelude trimming</a>
+  <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/cuda.py#L839">transitive prelude trimming</a>
   and caches compiled CUBIN binaries persistently under <code>config.cache_dir</code>.
-  The compiler <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cuda.py#L2170">groups compatible kernels</a>
+  The compiler <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/cuda.py#L2170">groups compatible kernels</a>
   (including <code>PARAKEET_LAUNCH_BOUNDS</code> entries) using largest-first (LPT)
   scheduling that isolates heavy (<code>&gt;= 10 KiB</code>) kernels into dedicated
   single-kernel chunks while batching light kernels, omits dead eager CPU
   fallback loops and unused device-only data pointers from compact GPU host C
   modules (lazily compiling a <code>-O3</code> host fallback only if invoked while keeping
   real host CPU loops at <code>-O3</code>), keeps <code>cuBLASLt</code>-eligible WMMA kernel sources
-  lazy without string emission unless a fallback executes, and <a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cuda.py#L2857">predicts and precompiles</a>
+  lazy without string emission unless a fallback executes, and <a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/cuda.py#L2857">predicts and precompiles</a>
   only the single winning tile variant in parallel for non-<code>cuBLASLt</code>
   multi-variant WMMA kernels (leaving other tile variants deferred to on-demand
   hook <code>-10</code> with retryable CUDA Graph capture).</li>
-<li><strong><code>"ptx"</code>:</strong> emits PTX 7.8 directly from lowered <a href="../ir-reference/#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> IR for
+<li><strong><code>"ptx"</code>:</strong> emits target-appropriate PTX (<code>7.8</code>–<code>9.0</code>, including arch-accelerated
+  <code>sm_90a</code> / <code>sm_100a</code> / <code>sm_103a</code> / <code>sm_110a</code> / <code>sm_120a</code> / <code>sm_121a</code> targets)
+  directly from lowered <a href="../ir-reference/#parakeet.syntax.ir.ParLoop"><code>ParLoop</code></a> IR for
   elementwise, loop, atomic, warp-reduce, column-tiled multi-axis reduction,
   inline <code>exp</code>/<code>log</code>/<code>tanh</code>, <code>float16</code>/<code>bfloat16</code>, and SIMT <a href="../ir-reference/#parakeet.syntax.ir.SharedTilePlan"><code>SharedTilePlan</code></a>
-  GEMM/contraction kernels (loaded through the CUDA driver JIT — 93.2% of FP32
-  nanoGPT kernels), falling back cleanly to NVRTC for WMMA Tensor Core and
+  GEMM/contraction kernels (with dynamic SMEM, multi-stage <code>cp.async</code>, XOR
+  swizzling, and static PTX ISA verification backed by a CI NVRTC + <code>ptxas</code>
+  <code>cuda-static</code> gate across <code>sm_80</code>, <code>sm_90a</code>, and <code>sm_100a</code>), falling back
+  cleanly to NVRTC for matrix-unit Tensor Core and
   <a href="../ir-reference/#parakeet.syntax.ir.MonoidalTilePlan"><code>MonoidalTilePlan</code></a> kernels.</li>
 <li><strong><code>"nvcc"</code>:</strong> compiles via standalone <code>nvcc --cubin -O3</code> when installed on
   <code>PATH</code>.</li>
@@ -2194,17 +2220,66 @@ complex, and integers).</p>
 <p><a href="../api/#parakeet.measure_compilation">Compilation timing</a> includes the time
 spent waiting for parallel compiler workers. Loading a cached CUDA binary
 still takes time. A kernel that is already loaded can skip that work.
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cuda.py#L2059">Cached functions</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/cuda.py#L2059">Cached functions</a>
 retain the launch settings of the compiler that produced them.</p>
 <h3 id="cooperative-slice-reductions">Cooperative slice reductions<a class="headerlink" href="#cooperative-slice-reductions" title="Permanent link">&para;</a></h3>
 <p>For a <a href="../ir-reference/#parakeet.syntax.ir.IndexMap">split slice</a>, a
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/slice_cuda.py#L49">CUDA warp</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/slice_cuda.py#L49">CUDA warp</a>
 can process 32 columns together. In fused logistic regression, each lane
 computes part of a row's dot product and updates its own gradient columns.
 The lanes share the row score before computing the gradient. The compiler
 checks that the combination is associative and commutative and that
 empty lanes contribute the identity. Other cases, including coupled
 accumulators, keep the general schedule.</p>
+<h3 id="capability-parameterized-gpu-architecture-modern-cuda-lowering">Capability-parameterized GPU architecture &amp; modern CUDA lowering<a class="headerlink" href="#capability-parameterized-gpu-architecture-modern-cuda-lowering" title="Permanent link">&para;</a></h3>
+<p>Rather than hard-coding per-generation tile formulas, CUDA code generation is
+parameterized by <a href="../api/#parakeet.TargetProfile"><code>TargetProfile</code></a> capabilities
+(<code>SM 7.0</code> Volta through <code>SM 12.1</code> Blackwell, including <code>matrix_units</code>,
+<code>optin_shared_mem_bytes</code>, SMEM bank geometry, per-SM register file capacity,
+Blackwell TMEM columns, <code>async_copy_kind</code>, <code>barrier_kind</code>, <code>supports_tma_store</code>,
+<code>supports_stmatrix</code>, <code>max_cluster_size</code>, <code>has_dsmem</code>, <code>supports_setmaxnreg</code>,
+<code>scheduler_kind</code> / <code>scheduler_override</code>, <code>ptx_version</code>, and <code>ptx_target</code>):</p>
+<ul>
+<li><strong>Unified SMEM layouts, XOR swizzle algebra &amp; hardware atoms:</strong>
+  <code>StageLayout</code>, <code>SwizzleSpec</code>, and declarative <code>LoadAtom</code> / <code>MmaAtom</code> /
+  <code>StoreAtom</code> contracts (<code>parakeet/backends/gpu_layout.py</code>) derive conflict-free
+  shared-memory layouts and register-fragment coordinates across SIMT,
+  <code>mma.sync</code>, <code>wgmma</code>, and <code>tcgen05</code> kernels.</li>
+<li><strong>Analytic N-stage SMEM ring-buffer pipelining:</strong>
+  <a href="../api/#parakeet.target.choose_pipeline_budget"><code>choose_pipeline_budget</code></a>
+  computes multi-stage (<code>1</code>–<code>4</code>) input, epilogue, and accumulator ring-buffer
+  depths directly from per-SM shared memory, alignment padding, and barrier
+  metadata (<code>bar_sync</code>, <code>cp_async_group</code>, or <code>mbarrier</code>), driving a unified
+  circular-buffer code generator (<code>parakeet/backends/gpu_pipeline.py</code>) across
+  both <a href="../ir-reference/#parakeet.syntax.ir.SharedTilePlan"><code>SharedTilePlan</code></a> and
+  <a href="../ir-reference/#parakeet.syntax.ir.MonoidalTilePlan"><code>MonoidalTilePlan</code></a> kernels.</li>
+<li><strong>Coalesced SMEM-staged, <code>stmatrix</code> &amp; TMA epilogue writeout:</strong>
+  <a href="../ir-reference/#parakeet.syntax.ir.SharedTilePlan"><code>SharedTilePlan</code></a>
+  matrix-unit kernels reuse dead input SMEM for coalesced 128-bit vectorized
+  output stores (<code>smem_vec128</code>) and, on <code>sm_90+</code>, emit <code>stmatrix.sync.aligned</code>
+  with double-buffered TMA bulk shared-to-global epilogue stores
+  (<code>smem_tma_pipelined</code>).</li>
+<li><strong>L2/Gilbert CTA swizzling &amp; occupancy-aware persistent scheduling:</strong>
+  2D CTA tile grids swizzle via L2-capacity-derived snake grouping or
+  generalized 2D Gilbert curves (<code>parakeet/backends/gpu_schedule.py</code>), paired
+  with occupancy- and L2-aware tile-variant selection, static persistent loops
+  for regular contractions, dynamic atomic persistent work queues (with 32-bit
+  counter wraparound guards) for mask-pruned irregular workloads, and SM100
+  Cluster Launch Control (CLC) helper scaffolding.</li>
+<li><strong>Warp-specialized TMA &amp; CTA clusters (<code>sm_90+</code>):</strong>
+  Producer/consumer warp-specialized TMA kernels (<code>parakeet/backends/gpu_tma.py</code>)
+  wire <code>cuTensorMapEncodeTiled</code> descriptor caching (keyed by address, dimensions,
+  strides, element strides, dtype, box, and swizzle) and <code>cuLaunchKernelEx</code> CTA
+  cluster launches into the native C runtime (<code>parakeet/backends/cuda_rt.py</code>),
+  automatically selecting a dedicated non-cluster / non-TMA fallback kernel
+  whenever odd dynamic tile grids or driver support disallow clustered TMA.</li>
+<li><strong>Hopper <code>wgmma</code> &amp; Blackwell <code>tcgen05</code> + TMEM lowering (opt-in):</strong>
+  Set <code>PARAKEET_CUDA_MODERN_MMA=1</code> to enable warpgroup-asynchronous <code>wgmma</code>
+  (<code>sm_90a</code>) and Blackwell <code>tcgen05.mma</code> + TMEM accumulator-ring lowering
+  (<code>sm_100a</code>, <code>parakeet/backends/gpu_modern_mma.py</code>) for dense/fused
+  contractions and FlashAttention, verified statically with NVRTC + <code>ptxas</code> and
+  numerically via lane-for-lane <code>PARAKEET_CUDA_SIMULATE=1</code> execution.</li>
+</ul>
 <h3 id="tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32">Tensor Cores, <code>cp.async</code> SIMT tiling &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong><code>cublasLt</code> dense, strided-batch &amp; fused-bias contractions:</strong> when
@@ -2240,7 +2315,7 @@ replay and direct launches on the same workload. It keeps direct launches
 when they are consistently faster and reuses the device scratch space in
 either case. Set <code>PARAKEET_CUDA_GRAPHS_AUTO=0</code> to disable this comparison
 while keeping graph capture enabled. See the
-<a href="https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cuda_rt.py#L2964">dispatch decision</a>.</p>
+<a href="https://github.com/iskandr/parakeet/blob/v2.0.0/parakeet/backends/cuda_rt.py#L2964">dispatch decision</a>.</p>
 <p>Within each captured graph segment, Parakeet performs <strong>buffer-level RAW / WAR /
 WAW hazard analysis with transitive reduction</strong> to construct a minimal
 <strong>concurrent CUDA Graph DAG</strong> rather than a serial launch chain: independent
