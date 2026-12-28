@@ -597,6 +597,32 @@ def test_gcp_release_bench_dry_run_and_stamp():
   assert set(merged["stages"]) == {"array", "diverse"}
   assert set(merged["runs"]) == {"array", "diverse"}
 
+  # Hardware-agnostic GPU slug & pricing resolution across A100 / H100 / B200
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA A100-SXM4-40GB", "a2-highgpu-1g") == "a100"
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA H100 80GB HBM3", "a3-highgpu-1g") == "h100"
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA B200", "a4-highgpu-8g") == "b200"
+  assert gcp_release_bench.gpu_bundle_slug(None, "a3-highgpu-1g") == "h100"
+  assert gcp_release_bench.resolve_vm_rate("gpu", "a3-highgpu-1g", "flex-start") == pytest.approx(5.73)
+  assert gcp_release_bench.resolve_vm_rate("gpu", "a2-highgpu-1g", "flex-start") == pytest.approx(2.40)
+
+  h100_script = gcp_release_bench.build_remote_script(
+    tier="gpu",
+    benchmarks="array",
+    scale="suite",
+    threads=8,
+    blas_mode="both",
+    release_extras=False,
+    min_window_s=0.05,
+    revision="b" * 40,
+    release="v2.0.1",
+    machine_type="a3-highgpu-1g",
+    zone="us-central1-a",
+    provisioning="flex-start",
+    verify_pytest=True,
+  )
+  assert "tests/test_cuda_hardware_agnostic.py" in h100_script
+  assert "gpu_bundle_slug" in h100_script
+
 
 def test_benchmark_fairness_and_jax_showcase_precision():
   pandas_src = Path("benchmarks/pandas_suite.py").read_text(encoding="utf-8")

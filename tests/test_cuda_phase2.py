@@ -188,7 +188,7 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
 print("OK")
 """)
   env = dict(os.environ)
-  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  env["PARAKEET_CUDA_SIMULATE"] = "1"
   proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
   assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
   assert "OK" in proc.stdout
@@ -325,7 +325,7 @@ with par.options(backend="cuda", tensor_cores=True, device_threshold=1, device_f
 print("OK_MONOIDAL")
 """)
   env = dict(os.environ)
-  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  env["PARAKEET_CUDA_SIMULATE"] = "1"
   proc = subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, check=False)
   assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
   assert "OK_MONOIDAL" in proc.stdout

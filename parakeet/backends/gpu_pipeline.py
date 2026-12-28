@@ -126,7 +126,12 @@ def emit_ring_buffer_prologue(
     lines.append(f"{pad}unsigned int parakeet_mbar_phase = 0u;")
     return
 
-  # cp.async.commit_group / cp.async.wait_group (S_in - 2)
+  # cp.async.commit_group / cp.async.wait_group (S_in - 2).
+  # Hardware PTX rule: an empty cp.async.commit_group has 0 pending copies, so
+  # committing empty groups and issuing wait_group (S_in - 2) when fewer than
+  # (S_in - 1) full K-tiles exist lets wait_group return immediately before
+  # Stage 0 completes. Only commit non-empty loads, and drain with wait_group 0
+  # whenever the prologue has fewer than (S_in - 1) full tiles.
   wait_call = emit_cp_async_wait_call(plan.cp_async_wait_group)
   lines.append(f"{pad}{{")
   emit_load("0", plan.k_start_expr, pad + "  ")
@@ -135,9 +140,16 @@ def emit_ring_buffer_prologue(
     lines.append(f"{pad}  const {idx_t} parakeet_k{s} = {plan.k_start_expr} + {s * bk};")
     lines.append(f"{pad}  if (parakeet_k{s} < {plan.k_end_expr}) {{")
     emit_load(str(s), f"parakeet_k{s}", pad + "    ")
+    lines.append(f"{pad}    parakeet_cp_async_commit();")
     lines.append(f"{pad}  }}")
-    lines.append(f"{pad}  parakeet_cp_async_commit();")
-  lines.append(f"{pad}  {wait_call}")
+  if s_in >= 3:
+    lines.append(f"{pad}  if ({plan.k_start_expr} + {(s_in - 1) * bk} <= {plan.k_end_expr}) {{")
+    lines.append(f"{pad}    {wait_call}")
+    lines.append(f"{pad}  }} else {{")
+    lines.append(f"{pad}    parakeet_cp_async_wait();")
+    lines.append(f"{pad}  }}")
+  else:
+    lines.append(f"{pad}  {wait_call}")
   lines.append(f"{pad}  {plan.barrier_stmt}")
   lines.append(f"{pad}}}")
   lines.append(f"{pad}int {plan.stage_var} = 0;")
@@ -164,16 +176,11 @@ def emit_ring_buffer_prefetch(
     emit_load("parakeet_pref_stage", "parakeet_k_pref", pad + "  ")
     lines.append(f"{pad}}}")
     lines.append(f"{pad}parakeet_mbarrier_arrive_cp_async(&parakeet_mbar[parakeet_pref_stage]);")
-  elif s_in == 2:
+  else:
     lines.append(f"{pad}if (parakeet_k_pref < {plan.k_end_expr}) {{")
     emit_load("parakeet_pref_stage", "parakeet_k_pref", pad + "  ")
     lines.append(f"{pad}  parakeet_cp_async_commit();")
     lines.append(f"{pad}}}")
-  else:
-    lines.append(f"{pad}if (parakeet_k_pref < {plan.k_end_expr}) {{")
-    emit_load("parakeet_pref_stage", "parakeet_k_pref", pad + "  ")
-    lines.append(f"{pad}}}")
-    lines.append(f"{pad}parakeet_cp_async_commit();")
 
 
 def emit_ring_buffer_wait_advance(
@@ -201,7 +208,14 @@ def emit_ring_buffer_wait_advance(
 
   wait_call = emit_cp_async_wait_call(plan.cp_async_wait_group)
   lines.append(f"{pad}if ({plan.k_var} + {bk} < {plan.k_end_expr}) {{")
-  lines.append(f"{pad}  {wait_call}")
+  if s_in >= 3:
+    lines.append(f"{pad}  if ({plan.k_var} + {s_in * bk} <= {plan.k_end_expr}) {{")
+    lines.append(f"{pad}    {wait_call}")
+    lines.append(f"{pad}  }} else {{")
+    lines.append(f"{pad}    parakeet_cp_async_wait();")
+    lines.append(f"{pad}  }}")
+  else:
+    lines.append(f"{pad}  {wait_call}")
   lines.append(f"{pad}  {plan.barrier_stmt}")
   lines.append(f"{pad}}}")
   if s_in == 2:

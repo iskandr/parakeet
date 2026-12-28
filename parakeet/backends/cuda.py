@@ -13,6 +13,7 @@ machines without NVIDIA hardware; it is not a way to run CUDA code fast.
 from __future__ import annotations
 
 import ctypes
+import itertools
 import math
 import os
 import re
@@ -4584,11 +4585,24 @@ class CudaDevice(DeviceBase):
       self._state.stack[-1].pending = exc
       return -1
 
-  @staticmethod
-  def _call_key(spec, arrays, pinned=None, ctrl_scalars=()) -> int:
+  _spec_uid_counter = itertools.count(1)
+
+  @classmethod
+  def _spec_uid(cls, spec) -> int:
+    uid = getattr(spec, "_cuda_call_uid", None)
+    if uid is None:
+      uid = next(cls._spec_uid_counter)
+      try:
+        spec._cuda_call_uid = uid
+      except Exception:  # noqa: BLE001
+        return id(spec)
+    return uid
+
+  @classmethod
+  def _call_key(cls, spec, arrays, pinned=None, ctrl_scalars=()) -> int:
     if isinstance(pinned, BoundPins):
       return pinned.key_for(ctrl_scalars)
-    key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+    key_sig = (cls._spec_uid(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
     if ctrl_scalars:
       key_sig = (key_sig, ctrl_scalars)
     return (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1

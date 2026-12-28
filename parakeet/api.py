@@ -953,11 +953,17 @@ class Backend:
     return self._device
 
   def cache_key(self) -> tuple:
+    cuda_mma_mode = None
+    if self.device_kind == "cuda":
+      from .backends.gpu_modern_mma import cuda_modern_mma_mode
+
+      cuda_mma_mode = cuda_modern_mma_mode()
     return (
       self.parallel,
       self.device_kind,
       config.cuda_compiler if self.device_kind == "cuda" else None,
       bool(config.blas and config.vendor_libs) if self.device_kind == "cuda" else None,
+      cuda_mma_mode,
     )
 
   def header(self) -> list[int]:

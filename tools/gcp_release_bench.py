@@ -33,7 +33,7 @@ from tools.gcp_benchmark_cost import estimate as estimate_gcp_cost
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Dated Compute Engine us-east1 list rates (2026-12) for cost estimates.
+# Dated Compute Engine list rates (2026-12) for cost estimates.
 # Override with --vm-usd-hour-* / --disk-usd-gib-hour when using another zone or pricing tier.
 DEFAULT_RATES: dict[str, dict[str, float]] = {
   "cpu": {
@@ -51,6 +51,54 @@ DEFAULT_RATES: dict[str, dict[str, float]] = {
     "disk_usd_gib_hour": 0.10 / 730.0,
   },
 }
+
+# Machine-specific GPU list rates (2026-12) so any GCP GPU SKU resolves automatically.
+GPU_MACHINE_RATES: dict[str, dict[str, float]] = {
+  "a2-highgpu-1g": {
+    "vm_usd_hour_standard": 3.67340,
+    "vm_usd_hour_spot": 1.10202,
+    "vm_usd_hour_flex-start": 2.40000,
+  },
+  "a3-highgpu-1g": {
+    "vm_usd_hour_standard": 11.06000,  # 1x H100 80GB HBM3, 26 vCPU, 234 GiB
+    "vm_usd_hour_spot": 3.31800,
+    "vm_usd_hour_flex-start": 5.73000,
+  },
+  "a4-highgpu-8g": {
+    "vm_usd_hour_standard": 122.00000,  # 8x B200 180GB
+    "vm_usd_hour_spot": 36.60000,
+    "vm_usd_hour_flex-start": 64.44000,
+  },
+}
+
+
+def resolve_vm_rate(tier: str, machine_type: str, provisioning: str) -> float:
+  """Resolve default USD/hr list rate for ``(tier, machine_type, provisioning)``."""
+  key = f"vm_usd_hour_{provisioning}"
+  if tier == "gpu" and machine_type in GPU_MACHINE_RATES and key in GPU_MACHINE_RATES[machine_type]:
+    return GPU_MACHINE_RATES[machine_type][key]
+  return DEFAULT_RATES[tier][key]
+
+
+def gpu_bundle_slug(gpu_name: str | None = None, machine_type: str | None = None) -> str:
+  """Derive a clean lowercase GPU bundle slug (e.g. ``a100``, ``h100``, ``b200``)
+  from detected hardware name or GCP machine type so release bundles never
+  hardcode one GPU family."""
+  text = (gpu_name or "").lower()
+  for token in ("b200", "b100", "h200", "h100", "a100", "l40s", "l4", "t4", "rtx5090", "rtx4090"):
+    if token in text:
+      return token
+  mt = (machine_type or "").lower()
+  if mt.startswith("a4-"):
+    return "b200"
+  if mt.startswith("a3-"):
+    return "h100"
+  if mt.startswith("a2-"):
+    return "a100"
+  if mt.startswith("g2-"):
+    return "l4"
+  return "gpu"
+
 
 # Approximate single-pass wall-clock weights (minutes) for balanced shard packing.
 SUITE_WEIGHTS: dict[str, dict[str, float]] = {
@@ -359,6 +407,7 @@ def build_remote_script(
   machine_type: str,
   zone: str,
   provisioning: str,
+  verify_pytest: bool = False,
 ) -> str:
   """Generate the remote worker setup + benchmark execution shell script."""
   device = "cuda" if tier == "gpu" else "cpu"
@@ -372,6 +421,17 @@ def build_remote_script(
     'uv pip install --python "$VENV/bin/python" --extra-index-url=https://pypi.nvidia.com cudf-cu13 || true'
     if tier == "gpu"
     else "true"
+  )
+  verify_block = (
+    """
+uv pip install --python "$PY" pytest ml_dtypes
+T0=$(date +%s.%N)
+"$PY" -m pytest tests/test_cuda_hardware_agnostic.py -q --tb=short
+T1=$(date +%s.%N)
+"$PY" -c "import json, pathlib; p = pathlib.Path('$WORK/timings.json'); d = json.loads(p.read_text()) if p.exists() else {}; d['verify_pytest'] = round(float('$T1') - float('$T0'), 3); p.write_text(json.dumps(d, indent=2))"
+"""
+    if (verify_pytest and tier == "gpu")
+    else ""
   )
   preflight = (
     '"$PY" -c "import torch, jax, cupy, cudf, faiss, pykeops; '
@@ -482,16 +542,16 @@ uv pip install --python "$PY" {pkgs}
 {preflight}
 
 export PYTHONPATH="$REPO"
-{"".join(run_blocks)}
+{verify_block}{"".join(run_blocks)}
 
 "$PY" -c '
 import json, pathlib, sys
-from tools.gcp_release_bench import stamp_release_bundle
+from tools.gcp_release_bench import gpu_bundle_slug, stamp_release_bundle
 work = pathlib.Path(sys.argv[1])
 gpu_name = None
 if "{tier}" == "gpu":
   hw = (work / "hardware.txt").read_text().strip().splitlines()
-  gpu_name = hw[0].split(",")[0].strip() if hw else "NVIDIA A100"
+  gpu_name = hw[0].split(",")[0].strip() if hw else None
 for mode_name in {json.dumps([m for m, _ in modes])}:
   mdir = work / f"out_{{mode_name}}"
   bpath = mdir / "suite_{device}.json"
@@ -522,7 +582,7 @@ for mode_name in {json.dumps([m for m, _ in modes])}:
     gpu_name=gpu_name,
     physical_cores={threads if tier == "cpu" else None!r},
   )
-  out_name = "suite-a100" if "{tier}" == "gpu" else "suite-cpu32"
+  out_name = f"suite-{{gpu_bundle_slug(gpu_name, {machine_type!r})}}" if "{tier}" == "gpu" else "suite-cpu32"
   suffix = "" if mode_name == "default" else f"-{{mode_name}}"
   (work / f"{{out_name}}{{suffix}}.json").write_text(json.dumps(stamped, indent=2) + "\\n")
 ' "$WORK"
@@ -570,6 +630,7 @@ def run_tier(
   min_cpu_platform: str | None = None,
   image_family_gpu: str = "common-cu129-ubuntu-2404-nvidia-580",
   image_project_gpu: str = "deeplearning-platform-release",
+  verify_pytest: bool = False,
 ) -> dict[str, Any]:
   """Create one GCP worker, run benchmarks, download bundles, delete VM, and return cost summary."""
   stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
@@ -577,27 +638,32 @@ def run_tier(
   revision = _git_head()
   release = f"v{_package_version()}"
   rates = DEFAULT_RATES[tier]
-  eff_vm_rate = vm_usd_hour if vm_usd_hour is not None else rates[f"vm_usd_hour_{provisioning}"]
+  eff_vm_rate = vm_usd_hour if vm_usd_hour is not None else resolve_vm_rate(tier, machine_type, provisioning)
   eff_disk_rate = disk_usd_gib_hour if disk_usd_gib_hour is not None else rates["disk_usd_gib_hour"]
   use_iap = tunnel_through_iap or no_address
-  eff_cpu_platform = resolve_min_cpu_platform(tier, machine_type, zone, min_cpu_platform)
+  candidate_zones = [z.strip() for z in zone.split(",") if z.strip()] or [zone]
+  active_zone = candidate_zones[0]
+  eff_cpu_platform = resolve_min_cpu_platform(tier, machine_type, active_zone, min_cpu_platform)
 
-  create_cmd = build_create_command(
-    gcloud=gcloud,
-    name=vm_name,
-    tier=tier,
-    zone=zone,
-    machine_type=machine_type,
-    provisioning=provisioning,
-    disk_gib=disk_gib,
-    max_run_duration=max_run_duration,
-    project=project,
-    subnet=subnet,
-    no_address=no_address,
-    min_cpu_platform=eff_cpu_platform,
-    image_family_gpu=image_family_gpu,
-    image_project_gpu=image_project_gpu,
-  )
+  def _make_create_cmd(z: str) -> list[str]:
+    return build_create_command(
+      gcloud=gcloud,
+      name=vm_name,
+      tier=tier,
+      zone=z,
+      machine_type=machine_type,
+      provisioning=provisioning,
+      disk_gib=disk_gib,
+      max_run_duration=max_run_duration,
+      project=project,
+      subnet=subnet,
+      no_address=no_address,
+      min_cpu_platform=resolve_min_cpu_platform(tier, machine_type, z, min_cpu_platform),
+      image_family_gpu=image_family_gpu,
+      image_project_gpu=image_project_gpu,
+    )
+
+  create_cmd = _make_create_cmd(active_zone)
   remote_script = build_remote_script(
     tier=tier,
     benchmarks=benchmarks,
@@ -609,8 +675,9 @@ def run_tier(
     revision=revision,
     release=release,
     machine_type=machine_type,
-    zone=zone,
+    zone=active_zone,
     provisioning=provisioning,
+    verify_pytest=verify_pytest,
   )
 
   if dry_run:
@@ -642,8 +709,44 @@ def run_tier(
   timings: dict[str, float] = {}
   created = False
   try:
-    subprocess.run(create_cmd, check=True)
-    created = True
+    last_create_err: subprocess.CalledProcessError | None = None
+    for z in candidate_zones:
+      active_zone = z
+      t_vm_start = time.perf_counter()
+      t_utc_start = datetime.now(UTC)
+      created_utc = t_utc_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+      try:
+        subprocess.run(_make_create_cmd(z), check=True)
+        created = True
+        break
+      except subprocess.CalledProcessError as exc:
+        last_create_err = exc
+        if len(candidate_zones) > 1:
+          print(f"[gcp_release_bench] Zone {z} unavailable for {machine_type}; trying next zone...", flush=True)
+    if not created:
+      assert last_create_err is not None
+      raise last_create_err
+    zone = active_zone
+    eff_cpu_platform = resolve_min_cpu_platform(tier, machine_type, zone, min_cpu_platform)
+    if active_zone != candidate_zones[0]:
+      script_path.write_text(
+        build_remote_script(
+          tier=tier,
+          benchmarks=benchmarks,
+          scale=scale,
+          threads=threads,
+          blas_mode=blas_mode,
+          release_extras=release_extras,
+          min_window_s=min_window_s,
+          revision=revision,
+          release=release,
+          machine_type=machine_type,
+          zone=zone,
+          provisioning=provisioning,
+          verify_pytest=verify_pytest,
+        ),
+        encoding="utf-8",
+      )
     # Wait for SSH readiness
     for _ in range(36):
       probe = subprocess.run(
@@ -773,7 +876,10 @@ def run_tier(
         ],
         check=False,
       )
-    base_name = "suite-a100" if tier == "gpu" else "suite-cpu32"
+    hw_path = out_dir / f"{tier}_hardware.txt"
+    hw_text = hw_path.read_text(encoding="utf-8").strip() if hw_path.is_file() else ""
+    detected_gpu = hw_text.splitlines()[0].split(",")[0].strip() if (tier == "gpu" and hw_text) else None
+    base_name = f"suite-{gpu_bundle_slug(detected_gpu, machine_type)}" if tier == "gpu" else "suite-cpu32"
     for suffix in ("", "-compiled"):
       remote_file = f"{base_name}{suffix}.json"
       subprocess.run(
@@ -868,7 +974,7 @@ def run_tier_sharded(*, shards: int, out_dir: Path, **kwargs: Any) -> dict[str, 
   if not kwargs.get("keep_vm"):
     _verify_cleanup(kwargs["gcloud"], prefix, kwargs.get("project"))
 
-  base_name = "suite-a100" if tier == "gpu" else "suite-cpu32"
+  base_name = f"suite-{gpu_bundle_slug(None, kwargs.get('machine_type'))}" if tier == "gpu" else "suite-cpu32"
   for suffix in ("", "-compiled"):
     fname = f"{base_name}{suffix}.json"
     shard_bundles = []
@@ -943,6 +1049,11 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--out-dir", type=Path, default=Path("/tmp/parakeet-gcp-release"))
   ap.add_argument("--dry-run", action="store_true")
   ap.add_argument("--keep-vm", action="store_true", help="Do not delete VM on exit (debugging only)")
+  ap.add_argument(
+    "--verify-pytest",
+    action="store_true",
+    help="Run tests/test_cuda_hardware_agnostic.py on the provisioned GPU before benchmarking",
+  )
   args = ap.parse_args(argv)
 
   gcloud = _find_gcloud()
@@ -983,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
         min_cpu_platform=args.min_cpu_platform if tier == "cpu" else None,
         image_family_gpu=args.image_family_gpu,
         image_project_gpu=args.image_project_gpu,
+        verify_pytest=args.verify_pytest,
       )
   finally:
     if caffeinate_proc is not None and caffeinate_proc.poll() is None:
