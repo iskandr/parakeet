@@ -3064,6 +3064,50 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.effective_shared_mem_bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        effective_shared_mem_bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.supports_arch_accelerated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        supports_arch_accelerated
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.nvrtc_arch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nvrtc_arch
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.for_cuda_arch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        for_cuda_arch
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#parakeet.TargetProfile.interchange_tile" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7578,6 +7622,50 @@
   
     <nav class="md-nav" aria-label="TargetProfile">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.effective_shared_mem_bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        effective_shared_mem_bytes
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.supports_arch_accelerated" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        supports_arch_accelerated
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.nvrtc_arch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        nvrtc_arch
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.TargetProfile.for_cuda_arch" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        for_cuda_arch
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#parakeet.TargetProfile.interchange_tile" class="md-nav__link">
@@ -13460,7 +13548,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L37" title="View source on GitHub: parakeet/target.py#L37" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L288" title="View source on GitHub: parakeet/target.py#L288" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13493,10 +13581,86 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 <div class="doc doc-object doc-function">
 
 
+<h4 id="parakeet.TargetProfile.effective_shared_mem_bytes" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">effective_shared_mem_bytes</span><span class="p">(</span><span class="n">optin</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L331" title="View source on GitHub: parakeet/target.py#L331" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.effective_shared_mem_bytes" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Return usable shared memory per block (including opt-in dynamic SMEM when <code>optin=True</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.TargetProfile.supports_arch_accelerated" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">supports_arch_accelerated</span><span class="p">()</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L340" title="View source on GitHub: parakeet/target.py#L340" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.supports_arch_accelerated" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>True when this target supports architecture-accelerated PTX/SASS (e.g. <code>sm_90a</code>, <code>sm_100a</code>).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.TargetProfile.nvrtc_arch" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">nvrtc_arch</span><span class="p">(</span><span class="n">accelerated</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L344" title="View source on GitHub: parakeet/target.py#L344" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.nvrtc_arch" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Return the NVRTC/NVCC architecture flag (<code>sm_90a</code>/<code>sm_100a</code> when accelerated on SM90+).</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.TargetProfile.for_cuda_arch" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">for_cuda_arch</span><span class="p">(</span><span class="n">cc</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">name</span><span class="o">=</span><span class="s1">''</span><span class="p">,</span> <span class="n">sm_count</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">shared_mem_bytes</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">l2_bytes</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">tile_bytes</span><span class="o">=</span><span class="mi">256</span> <span class="o">*</span> <span class="mi">1024</span><span class="p">,</span> <span class="n">tensor_cores</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
+
+  <span class="doc doc-labels">
+      <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
+  </span>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L354" title="View source on GitHub: parakeet/target.py#L354" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.for_cuda_arch" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Construct a capability-parameterized CUDA :class:<code>TargetProfile</code> for compute capability <code>cc</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
 <h4 id="parakeet.TargetProfile.interchange_tile" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">interchange_tile</span><span class="p">(</span><span class="n">elt_bytes</span><span class="o">=</span><span class="mi">8</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L62" title="View source on GitHub: parakeet/target.py#L62" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.interchange_tile" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L396" title="View source on GitHub: parakeet/target.py#L396" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.interchange_tile" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13514,7 +13678,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 <h4 id="parakeet.TargetProfile.shared_budget" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">shared_budget</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L68" title="View source on GitHub: parakeet/target.py#L68" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.shared_budget" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L402" title="View source on GitHub: parakeet/target.py#L402" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.shared_budget" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13532,7 +13696,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 <h4 id="parakeet.TargetProfile.reduce_chunks" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">reduce_chunks</span><span class="p">(</span><span class="n">configured</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L78" title="View source on GitHub: parakeet/target.py#L78" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.reduce_chunks" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L412" title="View source on GitHub: parakeet/target.py#L412" target="_blank" rel="noopener">source</a> <a href="#parakeet.TargetProfile.reduce_chunks" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13564,7 +13728,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L25" title="View source on GitHub: parakeet/target.py#L25" target="_blank" rel="noopener">source</a> <a href="#parakeet.MatrixUnit" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/target.py#L26" title="View source on GitHub: parakeet/target.py#L26" target="_blank" rel="noopener">source</a> <a href="#parakeet.MatrixUnit" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
