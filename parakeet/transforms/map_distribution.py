@@ -509,11 +509,28 @@ def _expand(fn, bounded=frozenset(), budget=0, binfo=None):
   return promoted
 
 
+_DISTRIBUTABLE_STMTS = (
+  ir.IndexMap,
+  ir.IndexReduce,
+  ir.Assign,
+  ir.Alloc,
+  ir.Store,
+  ir.Check,
+  ir.If,
+  ir.ReleaseScope,
+  ir.Comment,
+)
+
+
+def _may_distribute(m: ir.IndexMap) -> bool:
+  return bool(m.scope.owned) and not m.ordered and all(isinstance(t, _DISTRIBUTABLE_STMTS) for t in m.body)
+
+
 def distribute_maps(fn, options, fusion_passes, ctx=None):
   if not options.fusion:
     return
   is_gpu = bool(getattr(options.target, "is_gpu", False))
-  if not any(isinstance(s, ir.IndexMap) and s.scope.owned and not s.ordered for s in ir.walk_stmts(fn.body)):
+  if not any(isinstance(s, ir.IndexMap) and _may_distribute(s) for s in ir.walk_stmts(fn.body)):
     return
 
   # Trial fusion identifies private arrays that would grow with the full

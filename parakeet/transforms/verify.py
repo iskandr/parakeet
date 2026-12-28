@@ -722,12 +722,20 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
         "use float32 inputs and np.float32 scalars, or enable CPU fallback",
       )
 
+  device_linalg_rtcalls = (
+    frozenset({"svd_tall_f32", "eigh_jacobi_f32"})
+    if metal
+    else frozenset({"svd_tall_f32", "svd_tall_f64", "eigh_jacobi_f32", "eigh_jacobi_f64"})
+  )
+
   def check_expr(expr: Expr) -> None:
     for x in ir.walk_expr(expr):
       check_type(x.type)
       if isinstance(x, ir.Prim) and metal and x.op in _METAL_UNSUPPORTED_MATH:
         add(f"math:{x.op}", f"the math function '{x.op}' is not available in Metal")
-      elif isinstance(x, ir.RtCall) and (not x.pure or (metal and x.name == "rand_f64")):
+      elif isinstance(x, ir.RtCall) and (
+        (not x.pure and x.name not in device_linalg_rtcalls) or (metal and x.name == "rand_f64")
+      ):
         add(f"rtcall:{x.name}", f"the runtime function '{x.name}' is not available on the GPU")
 
   def check_block(stmts, *, allow_stack_alloc: bool = False) -> None:

@@ -56,6 +56,10 @@ using namespace metal;
 #define fmodf fmod
 #define floorf floor
 #define copysignf copysign
+#define sqrtf sqrt
+#define fabsf fabs
+#define PARAKEET_LINALG_FN static inline
+#define PARAKEET_LINALG_PTR device
 """
   + runtime_c.HELPERS_INT
   + runtime_c.HELPERS_BITOPS
@@ -150,7 +154,14 @@ class MetalEmitter(CFamilyEmitter):
     self.ctype(c.type)
     return super().const(c)
 
+  _METAL_LINALG_RTCALLS = frozenset({"svd_tall_f32", "eigh_jacobi_f32"})
+
   def rtcall(self, e: ir.RtCall) -> str:
+    if e.name in self._METAL_LINALG_RTCALLS:
+      largs = ", ".join(
+        self.data(a) if isinstance(a, ir.Var) and isinstance(a.type, BufType) else self.expr(a) for a in e.args
+      )
+      return f"parakeet_{e.name}({largs})"
     if not e.pure or e.name == "rand_f64":
       raise Unsupported(f"the runtime function '{e.name}' is not available on the GPU")
     return f"parakeet_{e.name}({', '.join(self.expr(a) for a in e.args)})"
@@ -237,10 +248,28 @@ class MetalPlanner(DevicePlanner):
     lines.append(f"  const long {loop.stop.name} = min({loop.start.name} + parakeet_a.csize, parakeet_a.total);")
     for v in scalars:
       lines.append(f"  const {em.ctype(v.type)} {v.name} = parakeet_a.{v.name};")
+    linalg_buf_uids: set[int] = set()
+    linalg_names: set[str] = set()
+    written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
+    for s in ir.walk_stmts(loop.body):
+      for e in ir.stmt_exprs(s):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.RtCall) and not x.pure:
+            if x.name in MetalEmitter._METAL_LINALG_RTCALLS:
+              linalg_names.add(x.name)
+            for a in x.args:
+              if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                written.add(a.uid)
+                if x.name in MetalEmitter._METAL_LINALG_RTCALLS:
+                  linalg_buf_uids.add(a.uid)
     stack_bufs = {
       s.var.uid: int(s.count.value)
       for s in ir.walk_stmts(loop.body)
-      if isinstance(s, ir.Alloc) and s.stack and isinstance(s.count, ir.Const) and 1 <= int(s.count.value) <= 4096
+      if isinstance(s, ir.Alloc)
+      and s.stack
+      and isinstance(s.count, ir.Const)
+      and 1 <= int(s.count.value) <= 4096
+      and s.var.uid not in linalg_buf_uids
     }
     for _uid, v in sorted(defined.items()):
       if v is loop.chunk or v is loop.start or v is loop.stop:
@@ -252,9 +281,15 @@ class MetalPlanner(DevicePlanner):
         raise Unsupported("it creates arrays inside the loop")
       init = "false" if v.type.kind == "b" else "0"
       lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
+    if linalg_names:
+      extra_helpers = []
+      if "svd_tall_f32" in linalg_names:
+        extra_helpers.append(runtime_c.HELPER_SVD_F32)
+      if "eigh_jacobi_f32" in linalg_names:
+        extra_helpers.append(runtime_c.HELPER_EIGH_F32)
+      lines[0] = lines[0] + "\n".join(extra_helpers)
     lines += body
     lines.append("}")
-    written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
     return KernelPlan(
             loop=loop, source="\n".join(lines), scalars=scalars, bufs=bufs, errors=em.errors,
             written={v.uid for v in bufs if v.uid in written},

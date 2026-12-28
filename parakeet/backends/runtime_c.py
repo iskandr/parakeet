@@ -633,19 +633,294 @@ PARAKEET_INLINE double parakeet_rand_f64(int64_t key, int64_t i) {
 """
 
 _RNG_KEY = r"""
-static int64_t parakeet_rng_key(parakeet_call* rt) {
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN int64_t parakeet_rng_key(parakeet_call* rt);
+#else
+PARAKEET_SUPPORT_FN int64_t parakeet_rng_key(parakeet_call* rt) {
   int64_t n = parakeet_atomic_add(&rt->rng_counter, 1);
   return (int64_t)parakeet_mix64(rt->rng_key + (uint64_t)n * UINT64_C(0xd1342543de82ef95));
 }
+#endif
 """
+
+
+def _make_svd_helper(suffix: str, real: str, sqrt_fn: str, fabs_fn: str, eps: str) -> str:
+  return f"""
+PARAKEET_LINALG_FN int64_t parakeet_svd_tall_{suffix}(
+    PARAKEET_LINALG_PTR {real}* B, int64_t b_off, int64_t b_st,
+    PARAKEET_LINALG_PTR {real}* V, int64_t v_off, int64_t v_st,
+    PARAKEET_LINALG_PTR {real}* S, int64_t s_off, int64_t s_st,
+    PARAKEET_LINALG_PTR {real}* U, int64_t u_off, int64_t u_st,
+    PARAKEET_LINALG_PTR {real}* cand, int64_t c_off, int64_t c_st,
+    int64_t m, int64_t n, int64_t u_cols, int64_t compute_uv) {{
+  const {real} eps = ({real}){eps};
+  const {real} zero = ({real})0.0;
+  const {real} one = ({real})1.0;
+  const {real} two = ({real})2.0;
+  if (compute_uv) {{
+    for (int64_t i = 0; i < n; i++) {{
+      for (int64_t j = 0; j < n; j++) {{
+        V[v_off + (i * n + j) * v_st] = (i == j) ? one : zero;
+      }}
+    }}
+  }}
+  for (int64_t sweep = 0; sweep < 60; sweep++) {{
+    int converged = 1;
+    for (int64_t p = 0; p < n; p++) {{
+      for (int64_t q = p + 1; q < n; q++) {{
+        {real} alpha = zero, beta = zero, gamma = zero;
+        for (int64_t i = 0; i < m; i++) {{
+          {real} bp = B[b_off + (i * n + p) * b_st];
+          {real} bq = B[b_off + (i * n + q) * b_st];
+          alpha += bp * bp;
+          beta += bq * bq;
+          gamma += bp * bq;
+        }}
+        {real} denom = {sqrt_fn}(alpha * beta);
+        if (denom == zero || {fabs_fn}(gamma) <= eps * denom) continue;
+        converged = 0;
+        {real} zeta = (beta - alpha) / (two * gamma);
+        {real} root = {sqrt_fn}(one + zeta * zeta);
+        {real} t = (zeta >= zero) ? (one / (zeta + root)) : ((-one) / (-zeta + root));
+        {real} c = one / {sqrt_fn}(one + t * t);
+        {real} s = c * t;
+        for (int64_t i = 0; i < m; i++) {{
+          int64_t ip = b_off + (i * n + p) * b_st;
+          int64_t iq = b_off + (i * n + q) * b_st;
+          {real} bp = B[ip], bq = B[iq];
+          B[ip] = c * bp - s * bq;
+          B[iq] = s * bp + c * bq;
+        }}
+        if (compute_uv) {{
+          for (int64_t i = 0; i < n; i++) {{
+            int64_t ip = v_off + (i * n + p) * v_st;
+            int64_t iq = v_off + (i * n + q) * v_st;
+            {real} vp = V[ip], vq = V[iq];
+            V[ip] = c * vp - s * vq;
+            V[iq] = s * vp + c * vq;
+          }}
+        }}
+      }}
+    }}
+    if (converged) break;
+  }}
+  for (int64_t j = 0; j < n; j++) {{
+    {real} nsq = zero;
+    for (int64_t i = 0; i < m; i++) {{
+      {real} v = B[b_off + (i * n + j) * b_st];
+      nsq += v * v;
+    }}
+    S[s_off + j * s_st] = {sqrt_fn}(nsq);
+  }}
+  for (int64_t i = 0; i < n; i++) {{
+    int64_t best = i;
+    for (int64_t j = i + 1; j < n; j++) {{
+      if (S[s_off + j * s_st] > S[s_off + best * s_st]) best = j;
+    }}
+    if (best != i) {{
+      {real} ts = S[s_off + i * s_st];
+      S[s_off + i * s_st] = S[s_off + best * s_st];
+      S[s_off + best * s_st] = ts;
+      if (compute_uv) {{
+        for (int64_t r = 0; r < m; r++) {{
+          int64_t ri = b_off + (r * n + i) * b_st;
+          int64_t rb = b_off + (r * n + best) * b_st;
+          {real} tb = B[ri]; B[ri] = B[rb]; B[rb] = tb;
+        }}
+        for (int64_t r = 0; r < n; r++) {{
+          int64_t ri = v_off + (r * n + i) * v_st;
+          int64_t rb = v_off + (r * n + best) * v_st;
+          {real} tv = V[ri]; V[ri] = V[rb]; V[rb] = tv;
+        }}
+      }}
+    }}
+  }}
+  if (!compute_uv) return 1;
+  for (int64_t i = 0; i < m * u_cols; i++) U[u_off + i * u_st] = zero;
+  {real} tol = eps * (n > 0 ? S[s_off] : one);
+  int64_t n_valid = 0;
+  for (int64_t j = 0; j < n; j++) {{
+    {real} sj = S[s_off + j * s_st];
+    if (sj > tol) {{
+      {real} inv_s = one / sj;
+      for (int64_t i = 0; i < m; i++) {{
+        U[u_off + (i * u_cols + j) * u_st] = B[b_off + (i * n + j) * b_st] * inv_s;
+      }}
+      n_valid = j + 1;
+    }}
+  }}
+  for (int64_t col = n_valid; col < u_cols; col++) {{
+    int64_t best_e = 0;
+    {real} best_norm = -one;
+    for (int64_t e = 0; e < m; e++) {{
+      for (int64_t i = 0; i < m; i++) cand[c_off + i * c_st] = (i == e) ? one : zero;
+      for (int64_t prev = 0; prev < col; prev++) {{
+        {real} dot = zero;
+        for (int64_t i = 0; i < m; i++) dot += U[u_off + (i * u_cols + prev) * u_st] * cand[c_off + i * c_st];
+        for (int64_t i = 0; i < m; i++) cand[c_off + i * c_st] -= dot * U[u_off + (i * u_cols + prev) * u_st];
+      }}
+      {real} nsq = zero;
+      for (int64_t i = 0; i < m; i++) {{ {real} cv = cand[c_off + i * c_st]; nsq += cv * cv; }}
+      if (nsq > best_norm) {{ best_norm = nsq; best_e = e; }}
+    }}
+    for (int64_t i = 0; i < m; i++) cand[c_off + i * c_st] = (i == best_e) ? one : zero;
+    for (int64_t pass = 0; pass < 2; pass++) {{
+      for (int64_t prev = 0; prev < col; prev++) {{
+        {real} dot = zero;
+        for (int64_t i = 0; i < m; i++) dot += U[u_off + (i * u_cols + prev) * u_st] * cand[c_off + i * c_st];
+        for (int64_t i = 0; i < m; i++) cand[c_off + i * c_st] -= dot * U[u_off + (i * u_cols + prev) * u_st];
+      }}
+    }}
+    {real} nsq = zero;
+    for (int64_t i = 0; i < m; i++) {{ {real} cv = cand[c_off + i * c_st]; nsq += cv * cv; }}
+    {real} inv_n = (nsq > zero) ? (one / {sqrt_fn}(nsq)) : zero;
+    for (int64_t i = 0; i < m; i++) U[u_off + (i * u_cols + col) * u_st] = cand[c_off + i * c_st] * inv_n;
+  }}
+  for (int64_t i = 0; i < n; i++) {{
+    for (int64_t j = i + 1; j < n; j++) {{
+      int64_t ij = v_off + (i * n + j) * v_st;
+      int64_t ji = v_off + (j * n + i) * v_st;
+      {real} tv = V[ij]; V[ij] = V[ji]; V[ji] = tv;
+    }}
+  }}
+  return 1;
+}}
+"""
+
+
+def _make_eigh_helper(suffix: str, real: str, sqrt_fn: str, fabs_fn: str, eps: str) -> str:
+  return f"""
+PARAKEET_LINALG_FN int64_t parakeet_eigh_jacobi_{suffix}(
+    PARAKEET_LINALG_PTR {real}* A, int64_t a_off, int64_t a_st,
+    PARAKEET_LINALG_PTR {real}* V, int64_t v_off, int64_t v_st,
+    PARAKEET_LINALG_PTR {real}* w, int64_t w_off, int64_t w_st,
+    int64_t n, int64_t use_upper) {{
+  const {real} eps = ({real}){eps};
+  const {real} zero = ({real})0.0;
+  const {real} one = ({real})1.0;
+  const {real} two = ({real})2.0;
+  for (int64_t i = 0; i < n; i++) {{
+    for (int64_t j = i + 1; j < n; j++) {{
+      {real} val = use_upper ? A[a_off + (i * n + j) * a_st] : A[a_off + (j * n + i) * a_st];
+      A[a_off + (i * n + j) * a_st] = val;
+      A[a_off + (j * n + i) * a_st] = val;
+    }}
+  }}
+  for (int64_t i = 0; i < n; i++) {{
+    for (int64_t j = 0; j < n; j++) {{
+      V[v_off + (i * n + j) * v_st] = (i == j) ? one : zero;
+    }}
+  }}
+  for (int64_t sweep = 0; sweep < 60; sweep++) {{
+    {real} max_off = zero;
+    for (int64_t p = 0; p < n; p++) {{
+      for (int64_t q = p + 1; q < n; q++) {{
+        {real} apq = {fabs_fn}(A[a_off + (p * n + q) * a_st]);
+        if (apq > max_off) max_off = apq;
+      }}
+    }}
+    if (max_off <= eps) break;
+    for (int64_t p = 0; p < n; p++) {{
+      for (int64_t q = p + 1; q < n; q++) {{
+        {real} apq = A[a_off + (p * n + q) * a_st];
+        if ({fabs_fn}(apq) <= eps * ({real})0.1) continue;
+        {real} app = A[a_off + (p * n + p) * a_st];
+        {real} aqq = A[a_off + (q * n + q) * a_st];
+        {real} tau = (aqq - app) / (two * apq);
+        {real} root = {sqrt_fn}(one + tau * tau);
+        {real} t = (tau >= zero) ? (one / (tau + root)) : ((-one) / (-tau + root));
+        {real} c = one / {sqrt_fn}(one + t * t);
+        {real} s = t * c;
+        A[a_off + (p * n + p) * a_st] = app - t * apq;
+        A[a_off + (q * n + q) * a_st] = aqq + t * apq;
+        A[a_off + (p * n + q) * a_st] = zero;
+        A[a_off + (q * n + p) * a_st] = zero;
+        for (int64_t r = 0; r < n; r++) {{
+          if (r != p && r != q) {{
+            {real} arp = A[a_off + (r * n + p) * a_st];
+            {real} arq = A[a_off + (r * n + q) * a_st];
+            {real} nrp = c * arp - s * arq;
+            {real} nrq = s * arp + c * arq;
+            A[a_off + (r * n + p) * a_st] = nrp;
+            A[a_off + (p * n + r) * a_st] = nrp;
+            A[a_off + (r * n + q) * a_st] = nrq;
+            A[a_off + (q * n + r) * a_st] = nrq;
+          }}
+        }}
+        for (int64_t r = 0; r < n; r++) {{
+          int64_t rp = v_off + (r * n + p) * v_st;
+          int64_t rq = v_off + (r * n + q) * v_st;
+          {real} vrp = V[rp], vrq = V[rq];
+          V[rp] = c * vrp - s * vrq;
+          V[rq] = s * vrp + c * vrq;
+        }}
+      }}
+    }}
+  }}
+  for (int64_t i = 0; i < n; i++) w[w_off + i * w_st] = A[a_off + (i * n + i) * a_st];
+  for (int64_t i = 0; i < n; i++) {{
+    int64_t best = i;
+    for (int64_t j = i + 1; j < n; j++) {{
+      if (w[w_off + j * w_st] < w[w_off + best * w_st]) best = j;
+    }}
+    if (best != i) {{
+      {real} tw = w[w_off + i * w_st];
+      w[w_off + i * w_st] = w[w_off + best * w_st];
+      w[w_off + best * w_st] = tw;
+      for (int64_t r = 0; r < n; r++) {{
+        int64_t ri = v_off + (r * n + i) * v_st;
+        int64_t rb = v_off + (r * n + best) * v_st;
+        {real} tv = V[ri]; V[ri] = V[rb]; V[rb] = tv;
+      }}
+    }}
+  }}
+  return 1;
+}}
+"""
+
+
+HELPER_SVD_F32 = _make_svd_helper("f32", "float", "sqrtf", "fabsf", "1e-6f")
+HELPER_SVD_F64 = _make_svd_helper("f64", "double", "sqrt", "fabs", "1e-14")
+HELPER_EIGH_F32 = _make_eigh_helper("f32", "float", "sqrtf", "fabsf", "1e-7f")
+HELPER_EIGH_F64 = _make_eigh_helper("f64", "double", "sqrt", "fabs", "1e-15")
 
 _PRELUDE_TEMPLATE = r"""
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
+#if defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT) && !defined(_MSC_VER)
+/* Trim <stdlib.h>, <string.h>, and <math.h> from PARAKEET_WORKER_UNIT PCHs on GCC/Clang:
+   workers and loop-free entries only use memcpy/memset and C99 float/double libm calls,
+   shrinking serialized PCH ASTs and cold-header parse times across every module. */
+extern void* memcpy(void*, const void*, size_t);
+extern void* memset(void*, int, size_t);
+#define INFINITY (__builtin_inff())
+#define NAN (__builtin_nanf(""))
+#define isnan(x) __builtin_isnan(x)
+#define isinf(x) __builtin_isinf(x)
+#define isfinite(x) __builtin_isfinite(x)
+#define signbit(x) __builtin_signbit(x)
+#define PARAKEET_DECL_MATH1(F) extern double F(double); extern float F##f(float);
+#define PARAKEET_DECL_MATH2(F) extern double F(double, double); extern float F##f(float, float);
+PARAKEET_DECL_MATH1(sqrt) PARAKEET_DECL_MATH1(fabs) PARAKEET_DECL_MATH1(exp) PARAKEET_DECL_MATH1(exp2)
+PARAKEET_DECL_MATH1(expm1) PARAKEET_DECL_MATH1(log) PARAKEET_DECL_MATH1(log10) PARAKEET_DECL_MATH1(log2)
+PARAKEET_DECL_MATH1(log1p) PARAKEET_DECL_MATH1(sin) PARAKEET_DECL_MATH1(cos) PARAKEET_DECL_MATH1(tan)
+PARAKEET_DECL_MATH1(asin) PARAKEET_DECL_MATH1(acos) PARAKEET_DECL_MATH1(atan) PARAKEET_DECL_MATH1(sinh)
+PARAKEET_DECL_MATH1(cosh) PARAKEET_DECL_MATH1(tanh) PARAKEET_DECL_MATH1(asinh) PARAKEET_DECL_MATH1(acosh)
+PARAKEET_DECL_MATH1(atanh) PARAKEET_DECL_MATH1(floor) PARAKEET_DECL_MATH1(ceil) PARAKEET_DECL_MATH1(trunc)
+PARAKEET_DECL_MATH1(rint) PARAKEET_DECL_MATH1(round) PARAKEET_DECL_MATH1(cbrt) PARAKEET_DECL_MATH1(erf)
+PARAKEET_DECL_MATH1(erfc) PARAKEET_DECL_MATH1(lgamma) PARAKEET_DECL_MATH1(tgamma)
+PARAKEET_DECL_MATH2(pow) PARAKEET_DECL_MATH2(fmod) PARAKEET_DECL_MATH2(atan2) PARAKEET_DECL_MATH2(hypot)
+PARAKEET_DECL_MATH2(copysign)
+extern double fma(double, double, double);
+extern float fmaf(float, float, float);
+#undef PARAKEET_DECL_MATH1
+#undef PARAKEET_DECL_MATH2
+#else
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
   #include <intrin.h>
@@ -1185,6 +1460,8 @@ PARAKEET_SUPPORT_FN void parakeet_export(parakeet_call* rt, parakeet_buf* b, par
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
+typedef int (*parakeet_blas_get_nt_fn)(void);
+typedef void (*parakeet_blas_set_nt_fn)(int);
 
 #if defined(PARAKEET_WORKER_UNIT)
 PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total, int reduce, int64_t cost, int on_device);
@@ -1244,9 +1521,6 @@ PARAKEET_SUPPORT_FN int64_t parakeet_num_chunks(parakeet_call* rt, int64_t total
   return (total + size - 1) / size;
 }
 
-typedef int (*parakeet_blas_get_nt_fn)(void);
-typedef void (*parakeet_blas_set_nt_fn)(int);
-
 /* Refcounted process-wide single-thread BLAS scope (ctrl = {get_fn, set_fn, lock, depth, saved_nt}). */
 PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_enter(parakeet_call* rt) {
   int64_t* ctrl = (int64_t*)rt->blas_ctrl;
@@ -1277,10 +1551,11 @@ PARAKEET_SUPPORT_FN void parakeet_blas_single_thread_exit(parakeet_call* rt) {
 }
 #endif
 
-/* Only include dense/micro GEMM helpers when building standalone or a GEMM module;
-   non-GEMM modules and GPU host wrappers skip compiling 400 lines of AVX micro-kernels. */
-#if defined(PARAKEET_POOL_GEMM) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
-#if defined(PARAKEET_POOL_GEMM) && defined(PARAKEET_WORKER_UNIT)
+/* Always declare the hidden dense/micro GEMM ABI in worker/PCH headers so GEMM
+   and non-GEMM modules share a single PCH and canonical worker object cache.
+   Emit the definitions only in PARAKEET_GEMM_UNIT (incremental parakeet_gemm.o),
+   explicit PARAKEET_POOL_GEMM, or standalone non-split builds. */
+#if defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden"))) int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64_t c_off, int64_t ldc, int64_t beta_one,
                                            parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                            parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
@@ -1292,7 +1567,7 @@ __attribute__((visibility("hidden"))) int64_t parakeet_gemm_acc(parakeet_call* r
                                      parakeet_buf* a, int64_t a_off, int64_t lda, int64_t ta,
                                      parakeet_buf* b, int64_t b_off, int64_t ldb, int64_t tb,
                                      int64_t m, int64_t n, int64_t k);
-#else
+#elif defined(PARAKEET_GEMM_UNIT) || defined(PARAKEET_POOL_GEMM) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
 /* C = op(A) op(B) through the BLAS found at run time: C is m x n and
    contiguous, A and B are row-major with leading dimensions lda and ldb,
    taken transposed when ta / tb are set. */
@@ -1345,7 +1620,7 @@ static void parakeet_gemm_tile_fn(void* ctx_, int64_t chunk) {
   parakeet_gemm_call(g->fn, g->blas_flags, g->dbl, cp, g->n, ap, g->lda, g->ta, bp, g->ldb, g->tb, mr, nc, g->k);
 }
 
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1462,7 +1737,7 @@ static void parakeet_gemv_dispatch(parakeet_call* rt, int64_t dbl, char* cp,
 }
 
 /* Share compiled GEMM dispatch with the caller via a hidden symbol. */
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1700,7 +1975,7 @@ static void parakeet_micro_gemm_##SFX( \
 PARAKEET_DEF_MICRO_GEMM(float, f32)
 PARAKEET_DEF_MICRO_GEMM(double, f64)
 
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1743,7 +2018,7 @@ int64_t parakeet_micro_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c,
 /* C = op(A) op(B) + (beta_one ? 1 : 0) * C, with explicit leading dimension ldc.
    Safe to call concurrently from worker threads once captured buffers are
    zero-materialized before parakeet_parallel_for. */
-#ifdef PARAKEET_POOL_GEMM
+#if defined(PARAKEET_POOL_GEMM) || defined(PARAKEET_GEMM_UNIT)
 __attribute__((visibility("hidden")))
 #else
 PARAKEET_OUTLINE
@@ -1790,7 +2065,6 @@ int64_t parakeet_gemm_acc(parakeet_call* rt, int64_t dbl, parakeet_buf* c, int64
   }
   return 1;
 }
-#endif
 #endif
 
 /* Return 1 iff every element of the (m x n) matrix slice in b is finite (no NaN or +/-inf). */
@@ -2308,6 +2582,30 @@ int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_b
 }
 #endif
 
+/* ---- outlined linear algebra Jacobi cores (SVD & symmetric eigh) --------- */
+#if defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_LINALG_UNIT)
+__attribute__((visibility("hidden"))) int64_t parakeet_svd_tall_f32(
+    float* B, int64_t b_off, int64_t b_st, float* V, int64_t v_off, int64_t v_st,
+    float* S, int64_t s_off, int64_t s_st, float* U, int64_t u_off, int64_t u_st,
+    float* cand, int64_t c_off, int64_t c_st, int64_t m, int64_t n, int64_t u_cols, int64_t compute_uv);
+__attribute__((visibility("hidden"))) int64_t parakeet_svd_tall_f64(
+    double* B, int64_t b_off, int64_t b_st, double* V, int64_t v_off, int64_t v_st,
+    double* S, int64_t s_off, int64_t s_st, double* U, int64_t u_off, int64_t u_st,
+    double* cand, int64_t c_off, int64_t c_st, int64_t m, int64_t n, int64_t u_cols, int64_t compute_uv);
+__attribute__((visibility("hidden"))) int64_t parakeet_eigh_jacobi_f32(
+    float* A, int64_t a_off, int64_t a_st, float* V, int64_t v_off, int64_t v_st,
+    float* w, int64_t w_off, int64_t w_st, int64_t n, int64_t use_upper);
+__attribute__((visibility("hidden"))) int64_t parakeet_eigh_jacobi_f64(
+    double* A, int64_t a_off, int64_t a_st, double* V, int64_t v_off, int64_t v_st,
+    double* w, int64_t w_off, int64_t w_st, int64_t n, int64_t use_upper);
+#elif defined(PARAKEET_LINALG_UNIT) || (!defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_ENTRY_UNIT))
+#define PARAKEET_LINALG_FN PARAKEET_SUPPORT_FN
+#define PARAKEET_LINALG_PTR
+@@LINALG_HELPERS@@
+#undef PARAKEET_LINALG_FN
+#undef PARAKEET_LINALG_PTR
+#endif
+
 #if defined(PARAKEET_WORKER_UNIT)
 PARAKEET_SUPPORT_FN void parakeet_parallel_for(parakeet_call* rt, parakeet_body_fn fn, void* ctx, int64_t nchunks);
 #else
@@ -2328,6 +2626,9 @@ PRELUDE = _PRELUDE_TEMPLATE.replace(
   "\n".join(
     [HELPERS_INT, HELPERS_BITOPS, HELPERS_FLOAT_DEF, HELPERS_F32, HELPERS_F64, HELPERS_RNG, HELPERS_RNG_F64, _RNG_KEY]
   ),
+).replace(
+  "@@LINALG_HELPERS@@",
+  "\n".join([HELPER_SVD_F32, HELPER_SVD_F64, HELPER_EIGH_F32, HELPER_EIGH_F64]),
 )
 
 
@@ -2350,6 +2651,8 @@ RUNTIME = r"""
 
 typedef void (*parakeet_body_fn)(void* ctx, int64_t chunk);
 typedef void (*parakeet_parfor_fn)(parakeet_body_fn fn, void* ctx, int64_t nchunks, int64_t nthreads);
+typedef int (*parakeet_blas_get_nt_fn)(void);
+typedef void (*parakeet_blas_set_nt_fn)(int);
 
 static void parakeet_serial(parakeet_body_fn fn, void* ctx, int64_t nchunks) {
   int64_t c;

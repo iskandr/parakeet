@@ -466,6 +466,12 @@ _CUDA_PRELUDE_HEAD = r"""
 #define INFINITY (1e300 * 1e300)
 #define NAN (INFINITY - INFINITY)
 #define PARAKEET_INLINE __device__ __forceinline__
+#ifdef PARAKEET_CUDA_SIMULATE
+#define PARAKEET_LINALG_FN static
+#else
+#define PARAKEET_LINALG_FN __device__ static
+#endif
+#define PARAKEET_LINALG_PTR
 """
 
 _CUDA_PRELUDE_FLOORDIV = r"""
@@ -721,6 +727,10 @@ _CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
   runtime_c.HELPERS_F64,
   runtime_c.HELPERS_RNG,
   runtime_c.HELPERS_RNG_F64,
+  runtime_c.HELPER_SVD_F32,
+  runtime_c.HELPER_SVD_F64,
+  runtime_c.HELPER_EIGH_F32,
+  runtime_c.HELPER_EIGH_F64,
   _CUDA_PRELUDE_FLOORDIV,
   _CUDA_PRELUDE_SHFL_ATOMIC,
   _CUDA_PRELUDE_MMA_CPASYNC,
@@ -735,6 +745,10 @@ PRELUDE = (
   + runtime_c.HELPERS_F64
   + runtime_c.HELPERS_RNG
   + runtime_c.HELPERS_RNG_F64
+  + runtime_c.HELPER_SVD_F32
+  + runtime_c.HELPER_SVD_F64
+  + runtime_c.HELPER_EIGH_F32
+  + runtime_c.HELPER_EIGH_F64
   + _CUDA_PRELUDE_FLOORDIV
   + _CUDA_PRELUDE_FAIL_AND_MACROS
   + _CUDA_PRELUDE_SHFL_ATOMIC
@@ -1272,7 +1286,14 @@ class CudaEmitter(CFamilyEmitter):
       return f"{v % 2**64}ULL"
     return f"(({self.ctype(t)}){v})"
 
+  _DEVICE_LINALG_RTCALLS = frozenset({"svd_tall_f32", "svd_tall_f64", "eigh_jacobi_f32", "eigh_jacobi_f64"})
+
   def rtcall(self, e: ir.RtCall) -> str:
+    if e.name in self._DEVICE_LINALG_RTCALLS:
+      largs = ", ".join(
+        self.data(a) if isinstance(a, ir.Var) and isinstance(a.type, BufType) else self.expr(a) for a in e.args
+      )
+      return f"parakeet_{e.name}({largs})"
     if not e.pure:
       raise Unsupported(f"the runtime function '{e.name}' is not available on the GPU")
     return f"parakeet_{e.name}({', '.join(self.expr(a) for a in e.args)})"
@@ -1548,6 +1569,13 @@ class CudaPlanner(DevicePlanner):
     scalars = [v for v in free if not isinstance(v.type, BufType)]
     bufs = [v for v in free if isinstance(v.type, BufType)]
     written = {s.buf.uid for s in ir.walk_stmts(loop.body) if isinstance(s, ir.Store)}
+    for s in ir.walk_stmts(loop.body):
+      for e in ir.stmt_exprs(s):
+        for x in ir.walk_expr(e):
+          if isinstance(x, ir.RtCall) and not x.pure:
+            for a in x.args:
+              if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+                written.add(a.uid)
     written_set = {v.uid for v in bufs if v.uid in written}
     disjoint_ro = _all_written_disjoint(bufs, written_set, self.fresh_bufs, distinct, tracked_aliased)
     from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
