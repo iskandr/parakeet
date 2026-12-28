@@ -162,8 +162,14 @@ def test_target_profile_and_cache_key_consistency(monkeypatch):
   elif cc == (9, 0):
     assert prof.ptx_target == "sm_90a"
 
-  # Auto mode never forces slower/RTZ modern MMA on TF32 or FlashAttention
-  assert select_cuda_matrix_unit_backend(prof, "float32", workload="gemm") is None
+  # Auto mode promotes verified Blackwell SM100a tcgen05 on GEMMs while keeping
+  # FlashAttention and tiny shapes on TargetProfile-adapted mma.sync.
+  want_auto_gemm = (
+    "tcgen05" if ((10, 0) <= cc < (12, 0) and prof.tmem_columns > 0 and prof.supports_arch_accelerated()) else None
+  )
+  assert select_cuda_matrix_unit_backend(prof, "float32", workload="gemm") == want_auto_gemm
+  assert select_cuda_matrix_unit_backend(prof, "float16", workload="gemm") == want_auto_gemm
+  assert select_cuda_matrix_unit_backend(prof, "float32", m_hi=32, n_hi=32, k_hi=32, workload="gemm") is None
   assert select_cuda_matrix_unit_backend(prof, "float32", workload="flash") is None
 
   # Backend cache_key differentiates PARAKEET_CUDA_MODERN_MMA policy

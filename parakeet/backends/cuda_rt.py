@@ -68,7 +68,7 @@ CUDA_RT_SOURCE = r"""
 #define PARAKEET_MAX_VARIANTS 6
 #define PARAKEET_MAX_MULTI_GEMM 4
 #define PARAKEET_MAX_TMA_OPS 4
-#define PARAKEET_TMA_CACHE_CAP 64
+#define PARAKEET_TMA_CACHE_CAP 1024
 #define PARAKEET_NUM_BUCKETS 64
 #define PARAKEET_BUCKET_CAP 256
 #define PARAKEET_TBL_CAP 4096
@@ -484,6 +484,8 @@ typedef struct {
   CUdeviceptr last_aux_rw_dptr;
   CUdeviceptr last_memset_dst;
   size_t last_memset_bytes;
+  int32_t n_tma;
+  CUdeviceptr last_tma_dptrs[PARAKEET_MAX_TMA_OPS];
   parakeet_lt_node_rec* lt_rec;
 } parakeet_gnode;
 
@@ -1061,7 +1063,17 @@ static int64_t parakeet_pool_drain_buckets(parakeet_pool* pool) {
     int64_t bcap = parakeet_bucket_cap(b);
     for (int i = 0; i < pool->buckets[b].count; ++i) {
       int idx = (pool->buckets[b].head + i) & (PARAKEET_BUCKET_CAP - 1);
-      g_drv.mem_free(pool->buckets[b].ptrs[idx]);
+      CUdeviceptr pfree = pool->buckets[b].ptrs[idx];
+      if (pool->tma_slab_dptr) {
+        uint64_t lo = (uint64_t)pfree;
+        uint64_t hi = lo + (uint64_t)(bcap > 0 ? bcap : 1);
+        for (int ti = 0; ti < PARAKEET_TMA_CACHE_CAP; ++ti) {
+          if (pool->tma_cache[ti].valid && pool->tma_cache[ti].dptr >= lo && pool->tma_cache[ti].dptr < hi) {
+            pool->tma_cache[ti].valid = 0;
+          }
+        }
+      }
+      g_drv.mem_free(pfree);
       freed += bcap;
     }
     pool->buckets[b].head = 0;
@@ -1342,8 +1354,8 @@ static void parakeet_pool_invalidate_tma_range(parakeet_pool* pool, CUdeviceptr 
 
 static void parakeet_pool_free(parakeet_pool* pool, CUdeviceptr dptr, int64_t cap) {
   if (!dptr) return;
-  if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, cap > 0 ? cap : 1);
   if (cap < 0) {
+    if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, 1);
     if (pool && g_drv.stream_sync) {
       CUstream s = (t_rt.active && t_rt.compute_stream) ? t_rt.compute_stream : pool->stream;
       g_drv.stream_sync(s);
@@ -1361,6 +1373,7 @@ static void parakeet_pool_free(parakeet_pool* pool, CUdeviceptr dptr, int64_t ca
     bk->count++;
     return;
   }
+  if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, cap > 0 ? cap : 1);
   g_drv.mem_free(dptr);
 }
 
@@ -1454,6 +1467,7 @@ static int parakeet_pool_ensure_arena(parakeet_pool* pool, int64_t need_bytes) {
     parakeet_pool_drain_buckets(pool);
     if (pool->arena_dptr) {
       parakeet_pool_sync_streams(pool);
+      parakeet_pool_invalidate_tma_range(pool, pool->arena_dptr, pool->arena_cap);
       g_drv.mem_free(pool->arena_dptr);
       pool->arena_dptr = 0;
       pool->arena_cap = 0;
@@ -1466,6 +1480,7 @@ static int parakeet_pool_ensure_arena(parakeet_pool* pool, int64_t need_bytes) {
   }
   if (pool->arena_dptr) {
     parakeet_pool_sync_streams(pool);
+    parakeet_pool_invalidate_tma_range(pool, pool->arena_dptr, pool->arena_cap);
     g_drv.mem_free(pool->arena_dptr);
     parakeet_pool_invalidate_graphs(pool);
   }
@@ -1500,11 +1515,33 @@ static int parakeet_pool_ensure_sk_ws(parakeet_pool* pool, int64_t need_bytes) {
   return 1;
 }
 
+static CUdeviceptr parakeet_pool_lookup_tma_dptr(
+    parakeet_pool* pool,
+    uint64_t dptr, uint64_t dim0, uint64_t dim1, uint64_t stride_bytes,
+    int32_t dtype_enum, int32_t swizzle_enum,
+    uint32_t box0, uint32_t box1, uint32_t elem_stride0, uint32_t elem_stride1) {
+  if (!pool || !pool->tma_slab_dptr) return 0;
+  for (int i = 0; i < PARAKEET_TMA_CACHE_CAP; ++i) {
+    parakeet_tma_cache_entry* e = &pool->tma_cache[i];
+    if (e->valid &&
+        e->dptr == dptr && e->dim0 == dim0 && e->dim1 == dim1 &&
+        e->stride_bytes == stride_bytes && e->dtype_enum == dtype_enum &&
+        e->swizzle_enum == swizzle_enum && e->box0 == box0 && e->box1 == box1 &&
+        e->elem_stride0 == elem_stride0 && e->elem_stride1 == elem_stride1) {
+      e->last_used = ++pool->tma_lru_clock;
+      return pool->tma_slab_aligned + (CUdeviceptr)((uint64_t)i * 128u);
+    }
+  }
+  return 0;
+}
+
 static CUdeviceptr parakeet_pool_get_tma_dptr(
     parakeet_pool* pool, CUstream stream,
     uint64_t dptr, uint64_t dim0, uint64_t dim1, uint64_t stride_bytes,
     int32_t dtype_enum, int32_t elem_bytes, int32_t swizzle_enum,
-    uint32_t box0, uint32_t box1, uint32_t elem_stride0, uint32_t elem_stride1) {
+    uint32_t box0, uint32_t box1, uint32_t elem_stride0, uint32_t elem_stride1,
+    int allow_evict, int* out_need_evict) {
+  if (out_need_evict) *out_need_evict = 0;
   if (!pool || !g_drv.tensor_map_encode_tiled || !g_drv.mem_alloc || !g_drv.htod_async) return 0;
   if (!dptr || (dptr & 15u) != 0u) return 0;
   if (dim0 < 1u || dim1 < 1u || dim0 > (UINT64_C(1) << 32) || dim1 > (UINT64_C(1) << 32)) return 0;
@@ -1515,7 +1552,7 @@ static CUdeviceptr parakeet_pool_get_tma_dptr(
   if (box_bytes < 16u || (box_bytes & 15u) != 0u) return 0;
   if (swizzle_enum == 1 && box_bytes > 32u) return 0;
   if (swizzle_enum == 2 && box_bytes > 64u) return 0;
-  if (swizzle_enum == 3 && box_bytes > 128u) return 0;
+  if ((swizzle_enum == 3 || swizzle_enum == 4) && box_bytes > 128u) return 0;
   if (elem_stride0 < 1u || elem_stride0 > 8u || elem_stride1 < 1u || elem_stride1 > 8u) return 0;
 
   if (!pool->tma_slab_dptr) {
@@ -1554,8 +1591,13 @@ static CUdeviceptr parakeet_pool_get_tma_dptr(
 
   int slot = fresh_slot;
   if (slot < 0) {
-    /* Sync all pool streams before overwriting any previously-written or evicted TMA slot on GPU. */
+    if (!allow_evict) {
+      if (out_need_evict) *out_need_evict = 1;
+      return 0;
+    }
+    /* Sync all pool streams and invalidate graphs before overwriting any previously-written or evicted TMA slot. */
     parakeet_pool_sync_streams(pool);
+    parakeet_pool_invalidate_graphs(pool);
     slot = (reused_slot >= 0) ? reused_slot : lru_slot;
   }
 
@@ -1941,13 +1983,14 @@ static void parakeet_cu_replay_nodes_eager(parakeet_cu_rt* rt, parakeet_gseg* se
     }
     if (!rt->descs || gn->kernel_idx >= rt->n_kernels) continue;
     const parakeet_cu_kdesc* kd = &rt->descs[gn->kernel_idx];
-    void* kargs[5 + PARAKEET_MAX_SCALARS + PARAKEET_MAX_BUFS];
+    void* kargs[5 + PARAKEET_MAX_SCALARS + PARAKEET_MAX_BUFS + PARAKEET_MAX_TMA_OPS];
     int64_t k_total = gn->last_total;
     int64_t k_csize = gn->last_csize;
     CUdeviceptr flag_ptr = gn->last_flag_ptr ? gn->last_flag_ptr : rt->flag_dptr;
     CUdeviceptr info_ptr = gn->last_info_ptr ? gn->last_info_ptr : rt->info_dptr;
     CUdeviceptr work_ctr_ptr = gn->last_aux_rw_dptr;
     CUdeviceptr dptrs[PARAKEET_MAX_BUFS];
+    CUdeviceptr tma_dptrs[PARAKEET_MAX_TMA_OPS];
     int pos = 0;
     kargs[pos++] = &k_total;
     kargs[pos++] = &k_csize;
@@ -1965,6 +2008,10 @@ static void parakeet_cu_replay_nodes_eager(parakeet_cu_rt* rt, parakeet_gseg* se
     }
     if (kd->has_work_counter || kd->persistent_mode == 2) {
       kargs[pos++] = &work_ctr_ptr;
+    }
+    for (int t = 0; t < gn->n_tma && t < PARAKEET_MAX_TMA_OPS; ++t) {
+      tma_dptrs[t] = gn->last_tma_dptrs[t];
+      kargs[pos++] = &tma_dptrs[t];
     }
     g_drv.launch(gn->cu_fn, gn->grid_x, 1u, 1u, gn->block_x, 1u, 1u, gn->shared_mem_bytes, s, kargs, NULL);
   }
@@ -2480,7 +2527,8 @@ static CUresult parakeet_cu_emit_kernel(
     CUdeviceptr flag_ptr, CUdeviceptr info_ptr, int has_errors,
     CUdeviceptr aux_rw_dptr,
     const uint8_t* scalar_buf, int32_t scalar_nbytes,
-    const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs) {
+    const CUdeviceptr* dptrs, const int64_t* sizes, const uint8_t* written, int32_t n_bufs,
+    const CUdeviceptr* tma_dptrs, int32_t n_tma) {
   parakeet_cu_resolve_gplan(rt);
   CUstream active_stream = parakeet_active_stream(rt);
   if ((cluster_x > 1 || cluster_y > 1 || cluster_z > 1) && g_drv.launch_ex) {
@@ -2572,6 +2620,10 @@ static CUresult parakeet_cu_emit_kernel(
     }
     gn->scalar_nbytes = scalar_nbytes;
     if (scalar_nbytes > 0) memcpy(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes);
+    gn->n_tma = n_tma;
+    if (n_tma > 0 && tma_dptrs) {
+      memcpy(gn->last_tma_dptrs, tma_dptrs, (size_t)n_tma * sizeof(CUdeviceptr));
+    }
     parakeet_cu_record_ancestors(seg, gn, cur_idx, dep_idx, (size_t)n_deps);
     if (deps != stack_deps) free(deps);
     if (dep_idx != stack_idx) free(dep_idx);
@@ -2604,8 +2656,13 @@ static CUresult parakeet_cu_emit_kernel(
                gn->shared_mem_bytes != smem_bytes ||
                gn->last_total != k_total || gn->last_csize != k_csize ||
                gn->last_info_ptr != info_ptr ||
-               gn->scalar_nbytes != scalar_nbytes);
+               gn->scalar_nbytes != scalar_nbytes ||
+               gn->n_tma != n_tma);
   if (!dirty && scalar_nbytes > 0 && memcmp(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes) != 0) {
+    dirty = 1;
+  }
+  if (!dirty && n_tma > 0 && tma_dptrs &&
+      memcmp(gn->last_tma_dptrs, tma_dptrs, (size_t)n_tma * sizeof(CUdeviceptr)) != 0) {
     dirty = 1;
   }
   if (dirty) {
@@ -2628,6 +2685,10 @@ static CUresult parakeet_cu_emit_kernel(
     }
     gn->scalar_nbytes = scalar_nbytes;
     if (scalar_nbytes > 0) memcpy(gn->last_scalars, scalar_buf, (size_t)scalar_nbytes);
+    gn->n_tma = n_tma;
+    if (n_tma > 0 && tma_dptrs) {
+      memcpy(gn->last_tma_dptrs, tma_dptrs, (size_t)n_tma * sizeof(CUdeviceptr));
+    }
     rt->graph_param_updates++;
   }
   rt->cur_node_idx++;
@@ -3794,8 +3855,8 @@ static void parakeet_select_tiled_variant(
 
     int64_t sk = 1;
     int lf = 0;
-    if (sk_buf_ok && sm_count > 0 && K >= 256 && base < (int64_t)sm_count * 2) {
-      int64_t target_blocks = (int64_t)sm_count * 2;
+    int64_t target_blocks = (int64_t)sm_count * (ctas_per_sm < 2 ? (int64_t)ctas_per_sm : 2);
+    if (sk_buf_ok && sm_count > 0 && K >= 256 && base < target_blocks) {
       int64_t want_sk = (target_blocks + base - 1) / base;
       int64_t min_k_per_split = (int64_t)bk * 4;
       if (min_k_per_split < 64) min_k_per_split = 64;
@@ -4944,7 +5005,9 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     if (sk > 1 && ob >= 0 && ob < n_bufs) {
       int64_t ws_need = sk * batch * M * N * 4;
       if (lf && rt->gmode != 0 && (!rt->pool->sk_ws_dptr || ws_need > rt->pool->sk_ws_cap)) {
+        parakeet_gplan* gp = rt->gplan;
         parakeet_cu_abort_graph(rt);
+        if (gp) gp->ready = 0; /* retry graph capture once sk_ws is grown */
       }
       if (lf && parakeet_pool_ensure_sk_ws(rt->pool, ws_need)) {
         use_lockfree_sk = 1;
@@ -5101,17 +5164,18 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
   int32_t n_tma = is_primary_variant ? kd->n_tma_ops : 0;
   if (n_tma < 0) n_tma = 0;
   if (n_tma > PARAKEET_MAX_TMA_OPS) n_tma = PARAKEET_MAX_TMA_OPS;
-  if ((need_cluster || n_tma > 0) && rt->gmode != 0) {
-    /* Abort CUDA graph capture/replay BEFORE any TMA HtoD upload or fallback switch. */
+  if (can_cluster && rt->gmode != 0) {
+    /* Cluster launches use cuLaunchKernelEx outside graph capture. */
     parakeet_cu_abort_graph(rt);
   }
   CUdeviceptr tma_dptrs[PARAKEET_MAX_TMA_OPS];
   int tma_ok = 1;
   if (n_tma > 0) {
-    if (tiled_sk != 1 || (need_cluster && !can_cluster) || !g_drv.tensor_map_encode_tiled || !rt->pool) {
+    int tma_sk_ok = (tiled_sk == 1) || (!need_cluster && kd->split_k_enabled);
+    if (!tma_sk_ok || (need_cluster && !can_cluster) || !g_drv.tensor_map_encode_tiled || !rt->pool) {
       tma_ok = 0;
     } else {
-      CUstream active_stream = parakeet_active_stream(rt);
+      /* Pre-check basic 16B alignment and bounds across all operands before encoding any descriptor. */
       for (int t = 0; t < n_tma; ++t) {
         const parakeet_tma_op_desc* op = &kd->tma_ops[t];
         if (op->buf_idx < 0 || op->buf_idx >= n_bufs || op->elem_bytes <= 0) {
@@ -5128,12 +5192,49 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         }
         uint64_t base_ptr = (uint64_t)dptrs[op->buf_idx] + (uint64_t)off_e * (uint64_t)op->elem_bytes;
         uint64_t stride_b = (uint64_t)stride_e * (uint64_t)op->elem_bytes;
+        if (!base_ptr || (base_ptr & 15u) != 0u || stride_b < 16u || (stride_b & 15u) != 0u) {
+          tma_ok = 0;
+          break;
+        }
+      }
+    }
+    if (tma_ok) {
+      for (int t = 0; t < n_tma; ++t) {
+        const parakeet_tma_op_desc* op = &kd->tma_ops[t];
+        int64_t dim0 = op->dim0_is_var ? *(const int64_t*)(raw + op->dim0_val) : op->dim0_val;
+        int64_t dim1 = op->dim1_is_var ? *(const int64_t*)(raw + op->dim1_val) : op->dim1_val;
+        int64_t stride_e = op->stride_is_var ? *(const int64_t*)(raw + op->stride_val) : op->stride_val;
+        int64_t off_e = op->offset_is_var ? *(const int64_t*)(raw + op->offset_val) : op->offset_val;
+        uint64_t base_ptr = (uint64_t)dptrs[op->buf_idx] + (uint64_t)off_e * (uint64_t)op->elem_bytes;
+        uint64_t stride_b = (uint64_t)stride_e * (uint64_t)op->elem_bytes;
         uint32_t es0 = op->elem_stride0 > 0 ? (uint32_t)op->elem_stride0 : 1u;
         uint32_t es1 = op->elem_stride1 > 0 ? (uint32_t)op->elem_stride1 : 1u;
-        CUdeviceptr td = parakeet_pool_get_tma_dptr(
-            rt->pool, active_stream, base_ptr, (uint64_t)dim0, (uint64_t)dim1, stride_b,
-            op->dtype_enum, op->elem_bytes, op->swizzle_enum,
+        /* Pure cache lookup first; on a miss, fresh-slot HtoD uploads into the unused slab slot
+           execute on active_stream BEFORE cuGraphLaunch (explicit graph API, not stream capture),
+           so 1-CTA TMA kernels capture and replay directly inside CUDA graphs! Only slot eviction
+           (evicted != 0) invalidates & retries graph capture. */
+        CUdeviceptr td = parakeet_pool_lookup_tma_dptr(
+            rt->pool, base_ptr, (uint64_t)dim0, (uint64_t)dim1, stride_b,
+            op->dtype_enum, op->swizzle_enum,
             (uint32_t)op->box0, (uint32_t)op->box1, es0, es1);
+        if (!td) {
+          int need_evict = 0;
+          td = parakeet_pool_get_tma_dptr(
+              rt->pool, parakeet_active_stream(rt), base_ptr, (uint64_t)dim0, (uint64_t)dim1, stride_b,
+              op->dtype_enum, op->elem_bytes, op->swizzle_enum,
+              (uint32_t)op->box0, (uint32_t)op->box1, es0, es1, rt->gmode == 0 ? 1 : 0, &need_evict);
+          if (!td && need_evict) {
+            if (rt->gmode != 0) {
+              parakeet_gplan* gp = rt->gplan;
+              parakeet_cu_abort_graph(rt);
+              if (gp) gp->ready = 0;
+            }
+            td = parakeet_pool_get_tma_dptr(
+                rt->pool, parakeet_active_stream(rt), base_ptr, (uint64_t)dim0, (uint64_t)dim1, stride_b,
+                op->dtype_enum, op->elem_bytes, op->swizzle_enum,
+                (uint32_t)op->box0, (uint32_t)op->box1, es0, es1, 1, NULL);
+          }
+        }
         if (!td) {
           tma_ok = 0;
           break;
@@ -5145,10 +5246,19 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
 
   if ((need_cluster && !can_cluster) || (n_tma > 0 && !tma_ok)) {
     /* Select the dedicated non-cluster / non-TMA fallback kernel; NEVER launch a
-       cluster-dependent or TMA kernel without its cluster or tensor map descriptors. */
+       cluster-dependent or TMA kernel without its cluster or tensor map descriptors.
+       Because the fallback kernel is a plain 1-CTA non-TMA kernel, it captures and
+       replays cleanly inside CUDA graphs once compiled (only abort+retry on lazy compile). */
     void* fb_fn = kd->non_cluster_fn;
-    if (!fb_fn && rt->py_fallback && rt->py_fallback(-10, (void*)(uintptr_t)kernel, -2, 0) == 0) {
-      fb_fn = rt->descs[kernel].non_cluster_fn;
+    if (!fb_fn) {
+      if (rt->gmode != 0) {
+        parakeet_gplan* gp = rt->gplan;
+        parakeet_cu_abort_graph(rt);
+        if (gp) gp->ready = 0;
+      }
+      if (rt->py_fallback && rt->py_fallback(-10, (void*)(uintptr_t)kernel, -2, 0) == 0) {
+        fb_fn = rt->descs[kernel].non_cluster_fn;
+      }
     }
     if (!fb_fn) {
       return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 10, 0);
@@ -5171,7 +5281,6 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       cl_x = cl_y = cl_z = 0;
     }
     if (n_tma > 0) {
-      if (rt->gmode != 0) parakeet_cu_abort_graph(rt);
       for (int t = 0; t < n_tma; ++t) {
         kargs[pos++] = &tma_dptrs[t];
       }
@@ -5183,7 +5292,8 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       (unsigned int)block, (unsigned int)(smem_bytes > 0 ? smem_bytes : 0),
       cl_x, cl_y, cl_z, kargs,
       k_total, k_csize, flag_ptr, info_ptr, kd->has_errors, work_ctr_dptr,
-      scalar_snap, scalar_nbytes, dptrs, sizes, buf_wr, n_bufs);
+      scalar_snap, scalar_nbytes, dptrs, sizes, buf_wr, n_bufs,
+      (n_tma > 0 && tma_ok) ? tma_dptrs : NULL, (n_tma > 0 && tma_ok) ? n_tma : 0);
   if (rc != 0) {
     return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 8, (int)rc);
   }
@@ -5198,7 +5308,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
     unsigned int rgrid = (unsigned int)((lf_numel + 255) / 256);
     CUresult rrc = parakeet_cu_emit_kernel(
         rt, -1, rt->splitk_reduce_fn, rgrid, 1u, 1u, 256u, 0u, 0, 0, 0, rargs, lf_numel, lf_sk, 0, 0, 0, 0, NULL, 0,
-        red_dptrs, red_sizes, red_wr, 2);
+        red_dptrs, red_sizes, red_wr, 2, NULL, 0);
     if (rrc != 0) {
       return parakeet_cu_fallback_with_flush(rt, kernel, ctx, total, nchunks, 9, (int)rrc);
     }

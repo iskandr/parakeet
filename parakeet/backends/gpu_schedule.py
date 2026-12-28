@@ -1263,8 +1263,8 @@ def select_tiled_variant_py(
 
     sk = 1
     lf = False
-    if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < sm_count * 2:
-      target_blocks = sm_count * 2
+    target_blocks = sm_count * (ctas_per_sm if ctas_per_sm < 2 else 2)
+    if sk_buf_ok and sm_count > 0 and k_dim >= 256 and base < target_blocks:
       want_sk = (target_blocks + base - 1) // base
       min_k_per_split = max(64, bk * 4)
       want_sk = min(64, want_sk, k_dim // min_k_per_split)

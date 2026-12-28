@@ -520,7 +520,9 @@ def test_fused_vec2_f32_rejects_unsafe_index_expressions():
 
   def _gen_mode(build_after) -> tuple[str, str]:
     loop, free, _ = _make_f32_epilogue_loop(build_after)
-    kp = generate_tiled_gpu_kernel(loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False)
+    kp = generate_tiled_gpu_kernel(
+      loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
+    )
     assert kp is not None
     return kp.extra["tiled"]["epilogue_mode"], kp.source
 
@@ -626,7 +628,9 @@ def test_fused_vec2_f32_rejects_unsafe_index_expressions():
 def test_codegen_sm80_smem_vec128_pure_and_fused(elt_type, epilogue_kind: str):
   prof = _cuda_profile((8, 0))
   loop, free, _ = _make_lowp_shared_tile_loop(elt_type, epilogue_kind=epilogue_kind)
-  kp = generate_tiled_gpu_kernel(loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False)
+  kp = generate_tiled_gpu_kernel(
+    loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
+  )
   assert kp is not None
   assert kp.extra["tiled"]["epilogue_mode"] == "smem_vec128"
   src = kp.source
@@ -647,7 +651,9 @@ def test_codegen_sm80_smem_vec128_pure_and_fused(elt_type, epilogue_kind: str):
 def test_codegen_tiny_tile_paired_vec32_fallback(elt_type):
   prof = _cuda_profile((8, 0))
   loop, free, _ = _make_lowp_shared_tile_loop(elt_type, epilogue_kind="tanh_bias", const_mn=(19, 23))
-  kp = generate_tiled_gpu_kernel(loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False)
+  kp = generate_tiled_gpu_kernel(
+    loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
+  )
   assert kp is not None
   assert kp.extra["tiled"]["epilogue_mode"] == "paired_vec32"
   src = kp.source
@@ -664,7 +670,9 @@ def test_codegen_tiny_tile_paired_vec32_fallback(elt_type):
 def test_codegen_non_unit_stride_col_major_falls_back_to_scalar():
   prof = _cuda_profile((8, 0))
   loop, free, _ = _make_lowp_shared_tile_loop(BFloat16, epilogue_kind="pure", col_major_out=True)
-  kp = generate_tiled_gpu_kernel(loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False)
+  kp = generate_tiled_gpu_kernel(
+    loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
+  )
   assert kp is not None
   assert kp.extra["tiled"]["epilogue_mode"] == "scalar"
   body = kp.source[len(PRELUDE) :]
@@ -684,7 +692,9 @@ def test_codegen_non_unit_stride_col_major_falls_back_to_scalar():
 def test_codegen_sm90_sm100_stmatrix_and_double_buffered_tma_barrier_order(cc: tuple[int, int], elt_type):
   prof = _cuda_profile(cc)
   loop, free, _ = _make_lowp_shared_tile_loop(elt_type, epilogue_kind="tanh_bias")
-  kp = generate_tiled_gpu_kernel(loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False)
+  kp = generate_tiled_gpu_kernel(
+    loop, free, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
+  )
   assert kp is not None
   assert kp.extra["tiled"]["epilogue_mode"] == "smem_tma_pipelined"
 
@@ -851,7 +861,14 @@ def test_cuda_sim_bf16_sm80_sm90_tma_subtiled_tiny_and_batched():
     loop_p, free_p, "cuda", CudaEmitter(), PRELUDE, profile=_cuda_profile((9, 0)), allow_blas=False
   )
   kp100 = generate_tiled_gpu_kernel(
-    loop_p, free_p, "cuda", CudaEmitter(), PRELUDE, profile=_cuda_profile((10, 0)), allow_blas=False
+    loop_p,
+    free_p,
+    "cuda",
+    CudaEmitter(),
+    PRELUDE,
+    profile=_cuda_profile((10, 0)),
+    allow_blas=False,
+    allow_modern_mma=False,
   )
   assert kp80 is not None and kp90 is not None and kp100 is not None
   assert kp80.extra["tiled"]["epilogue_mode"] == "smem_vec128"

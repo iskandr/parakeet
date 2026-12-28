@@ -64,6 +64,7 @@ CU_TENSOR_MAP_SWIZZLE_NONE = 0
 CU_TENSOR_MAP_SWIZZLE_32B = 1
 CU_TENSOR_MAP_SWIZZLE_64B = 2
 CU_TENSOR_MAP_SWIZZLE_128B = 3
+CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B = 4
 
 CU_TENSOR_MAP_L2_PROMOTION_NONE = 0
 CU_TENSOR_MAP_L2_PROMOTION_L2_64B = 1
@@ -113,10 +114,13 @@ TMA_SWIZZLE_MAP: dict[str | int, tuple[int, int]] = {
   "64B": (CU_TENSOR_MAP_SWIZZLE_64B, 64),
   "128b": (CU_TENSOR_MAP_SWIZZLE_128B, 128),
   "128B": (CU_TENSOR_MAP_SWIZZLE_128B, 128),
+  "128b_32b": (CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B, 128),
+  "128B_32B": (CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B, 128),
   CU_TENSOR_MAP_SWIZZLE_NONE: (CU_TENSOR_MAP_SWIZZLE_NONE, 0),
   CU_TENSOR_MAP_SWIZZLE_32B: (CU_TENSOR_MAP_SWIZZLE_32B, 32),
   CU_TENSOR_MAP_SWIZZLE_64B: (CU_TENSOR_MAP_SWIZZLE_64B, 64),
   CU_TENSOR_MAP_SWIZZLE_128B: (CU_TENSOR_MAP_SWIZZLE_128B, 128),
+  CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B: (CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B, 128),
 }
 
 TensorMapKey = tuple[int, tuple[int, ...], tuple[int, ...], int, tuple[int, ...], tuple[int, ...], int]
@@ -826,19 +830,30 @@ def stage_supports_tma(
     return False
   _swiz_enum, swiz_max_bytes = swiz_info
 
-  # Inspect stage body: only pure integer index preparation assigns (no loads/calls/float ops).
+  # Inspect stage body: allow pure integer index-preparation assigns plus at most
+  # one direct Load (or widening Cast(f16/bf16 -> f32) of Load) aliasing stage.value.
   local_defs: dict[int, ir.Expr] = {}
+  load_assign_uid: int | None = None
   for s in stage.body:
     if isinstance(s, ir.Comment):
       continue
     if not isinstance(s, ir.Assign):
       return False
-    if s.var.type.kind not in ("i", "u"):
-      return False
-    for x in ir.walk_expr(s.value):
-      if isinstance(x, (ir.Load, ir.RtCall)):
+    if s.var.type.kind in ("i", "u"):
+      for x in ir.walk_expr(s.value):
+        if isinstance(x, (ir.Load, ir.RtCall)):
+          return False
+      local_defs[s.var.uid] = s.value
+    else:
+      rhs = s.value
+      if isinstance(rhs, ir.Cast) and rhs.type == rhs.arg.type:
+        rhs = rhs.arg
+      elif isinstance(rhs, ir.Cast) and rhs.type.name == "float32" and rhs.arg.type.name in ("float16", "bfloat16"):
+        rhs = rhs.arg
+      if not isinstance(rhs, ir.Load) or load_assign_uid is not None:
         return False
-    local_defs[s.var.uid] = s.value
+      load_assign_uid = s.var.uid
+      local_defs[s.var.uid] = s.value
 
   # Stage value must resolve directly to a single raw Load.
   # Widening Cast(f16/bf16 -> f32) is only allowed when the SMEM tile stores the
@@ -1078,13 +1093,25 @@ def extract_tma_2d_operand_meta(
   if decomp is None:
     return None
   stride_spec, offset_spec = decomp
+  if stride_spec[0] == "c":
+    stride_b = int(stride_spec[1]) * elem_bytes
+    if stride_b < TMA_GLOBAL_ALIGN or (stride_b % TMA_GLOBAL_ALIGN) != 0:
+      return None
+  if offset_spec[0] == "c":
+    off_e = int(offset_spec[1])
+    if off_e < 0 or ((off_e * elem_bytes) % TMA_GLOBAL_ALIGN) != 0:
+      return None
   swiz_label = (
     "none"
     if swizzle_enum == CU_TENSOR_MAP_SWIZZLE_NONE
     else (
       "32B"
       if swizzle_enum == CU_TENSOR_MAP_SWIZZLE_32B
-      else ("64B" if swizzle_enum == CU_TENSOR_MAP_SWIZZLE_64B else "128B")
+      else (
+        "64B"
+        if swizzle_enum == CU_TENSOR_MAP_SWIZZLE_64B
+        else ("128B_32B" if swizzle_enum == CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B else "128B")
+      )
     )
   )
   return {
@@ -1153,6 +1180,7 @@ def emit_warp_specialized_tma_pipeline(
   *,
   emit_epilogue: Callable[[str], None] | None = None,
   emit_scheduler: Callable[[str], None] | None = None,
+  emit_before_compute: Callable[[str], None] | None = None,
   emit_after_compute: Callable[[str], None] | None = None,
   async_empty_commit: bool = False,
   async_acc_commit: bool = False,
@@ -1200,8 +1228,11 @@ def emit_warp_specialized_tma_pipeline(
 
   # Single-thread TMA tensor-map prefetch + mbarrier initialization
   lines.append(f"{pad}if (parakeet_tid == 0) {{")
+  seen_tmaps: set[str] = set()
   for op in operands:
-    lines.append(f"{pad}  parakeet_tma_prefetch_desc({op.tmap_param});")
+    if op.tmap_param not in seen_tmaps:
+      seen_tmaps.add(op.tmap_param)
+      lines.append(f"{pad}  parakeet_tma_prefetch_desc({op.tmap_param});")
   lines.append(f"{pad}  unsigned int parakeet_empty_cnt = {comp_warps}u;")
   if has_mcast_row:
     lines.append(f"{pad}  if (parakeet_cta_n == 0u) parakeet_empty_cnt += {(cluster.cluster_n - 1) * comp_warps}u;")
@@ -1332,6 +1363,8 @@ def emit_warp_specialized_tma_pipeline(
     lines.append(f"{pad}  if (parakeet_warp_id >= {prod_lo} && parakeet_warp_id < {prod_hi}) {{")
     _emit_producer_loop(pad + "    ")
     lines.append(f"{pad}  }} else if (parakeet_warp_id >= {comp_lo} && parakeet_warp_id < {comp_hi}) {{")
+    if emit_before_compute is not None:
+      emit_before_compute(pad + "    ")
     _emit_consumer_loop(pad + "    ")
     if emit_after_compute is not None:
       emit_after_compute(pad + "    ")
@@ -1355,7 +1388,11 @@ def emit_warp_specialized_tma_pipeline(
     lines.append(f"{pad}}} else if (parakeet_warp_id >= {comp_lo} && parakeet_warp_id < {comp_hi}) {{")
     if warp_roles.uses_setmaxnreg:
       lines.append(f"{pad}  parakeet_setmaxnreg_inc<{warp_roles.consumer_regs}>();")
+    if emit_before_compute is not None:
+      emit_before_compute(pad + "  ")
     _emit_consumer_loop(pad + "  ")
+    if emit_after_compute is not None:
+      emit_after_compute(pad + "  ")
     if emit_epilogue is not None:
       emit_epilogue(pad + "  ")
     lines.append(f"{pad}}}")
@@ -1391,6 +1428,7 @@ __all__ = [
   "CU_TENSOR_MAP_SWIZZLE_32B",
   "CU_TENSOR_MAP_SWIZZLE_64B",
   "CU_TENSOR_MAP_SWIZZLE_128B",
+  "CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B",
   "CU_TENSOR_MAP_SWIZZLE_NONE",
   "TMA_DATA_TYPE_MAP",
   "TMA_DESCRIPTOR_ALIGN",
