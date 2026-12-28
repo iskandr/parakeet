@@ -252,13 +252,23 @@ def test_cuda_simulate_outlined_svd_eigh_and_kabsch(monkeypatch):
   out_cpu = batched_kabsch_rmsd(P, Q, _backend="multicore")
   np.testing.assert_allclose(out_cu, out_cpu, rtol=1e-10, atol=1e-10)
 
-  # Trimmed CUDA kernel includes svd_tall_f64 only for the Kabsch kernel, not non-linalg kernels
+  # Trimmed CUDA kernel includes the svd_tall_f64 definition (not just its call site)
+  # only for the Kabsch kernel, not non-linalg kernels.
+  for sym in (
+    "parakeet_svd_tall_f32",
+    "parakeet_svd_tall_f64",
+    "parakeet_eigh_jacobi_f32",
+    "parakeet_eigh_jacobi_f64",
+  ):
+    assert sym in cuda_backend._DEF_TO_SECTIONS
   trimmed_k0 = cuda_backend._trim_cuda_prelude(spec.kernels[0])
   trimmed_k1 = cuda_backend._trim_cuda_prelude(spec.kernels[1])
   assert "parakeet_svd_tall_f64" not in trimmed_k0
-  assert "parakeet_svd_tall_f64" in trimmed_k1
+  assert "PARAKEET_LINALG_FN int64_t parakeet_svd_tall_f64(" in trimmed_k1
+  assert trimmed_k1.count("parakeet_svd_tall_f64") >= 2
   assert "parakeet_eigh_jacobi_f64" not in trimmed_k1
-  assert len(trimmed_k1.splitlines()) < 650
+  assert len(trimmed_k1.splitlines()) < len(spec.kernels[1].splitlines())
+  assert len(trimmed_k1.splitlines()) < 800
 
   # Batched 3-D SVD & eigh on simulated CUDA (both f32 and f64)
   for dt in (np.float32, np.float64):
