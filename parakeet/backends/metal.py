@@ -358,7 +358,15 @@ class MetalDevice(DeviceBase):
             break
         except Exception:  # noqa: BLE001
           pass
-    mat = MatrixUnit("simdgroup_matrix", 8, 8, 8, ("float32",), ("float32",)) if has_sg else None
+    mat = MatrixUnit("simdgroup_matrix", 8, 8, 8, ("float32",), ("float32",), scope="simdgroup") if has_sg else None
+    mat_units = (
+      (
+        mat,
+        MatrixUnit("simdgroup_matrix", 8, 8, 8, ("float16",), ("float32", "float16"), scope="simdgroup"),
+      )
+      if mat is not None
+      else ()
+    )
     return TargetProfile(
       kind="metal",
       name=self.device_name,
@@ -372,7 +380,25 @@ class MetalDevice(DeviceBase):
       unified_memory=unified,
       supports_float64=False,
       matrix_unit=mat,
+      matrix_units=mat_units,
       prefer_interchange=False,
+      optin_shared_mem_bytes=0,
+      smem_bank_count=32,
+      smem_bank_width_bytes=4,
+      register_file_bytes_per_sm=0,
+      tmem_bytes=0,
+      tmem_columns=0,
+      tmem_min_alloc_cols=0,
+      async_copy_kind="sync",
+      barrier_kind="bar_sync",
+      supports_tma_store=False,
+      supports_stmatrix=False,
+      max_cluster_size=1,
+      has_dsmem=False,
+      supports_setmaxnreg=False,
+      scheduler_kind="grid",
+      ptx_version="",
+      ptx_target="",
     )
 
   def planner(self, profile: TargetProfile | None = None) -> MetalPlanner:

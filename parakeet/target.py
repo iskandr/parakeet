@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import os
 import platform
+import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -26,12 +27,262 @@ if TYPE_CHECKING:
 class MatrixUnit:
   """Hardware matrix-multiply-accumulate unit on an accelerator."""
 
-  kind: str  # "simdgroup_matrix" | "wmma" | "mxu"
+  kind: str  # "simdgroup_matrix" | "wmma" | "wgmma" | "tcgen05" | "mxu"
   m: int  # M dimension of one hardware matrix tile (e.g. 8 on Metal, 16 on CUDA wmma)
   n: int  # N dimension of one hardware matrix tile
   k: int  # K dimension of one hardware matrix tile
   input_dtypes: tuple[str, ...] = ("float32",)
   acc_dtypes: tuple[str, ...] = ("float32",)
+  scope: str = "warp"  # "simdgroup" | "warp" | "warpgroup" | "cta" | "cta_group_2"
+  uses_tmem: bool = False
+
+
+_CUDA_OPTIN_SMEM_DEFAULTS: dict[tuple[int, int], int] = {
+  (7, 0): 96 * 1024,
+  (7, 2): 96 * 1024,
+  (7, 5): 64 * 1024,
+  (8, 0): 163 * 1024,
+  (8, 6): 99 * 1024,
+  (8, 7): 163 * 1024,
+  (8, 9): 99 * 1024,
+  (9, 0): 227 * 1024,
+  (10, 0): 227 * 1024,
+  (10, 3): 227 * 1024,
+  (12, 0): 99 * 1024,
+}
+
+_CUDA_ARCH_PRESETS: dict[tuple[int, int], tuple[str, int, int]] = {
+  # (compute_capability) -> (display_name, default_sm_count, default_l2_bytes)
+  (7, 0): ("NVIDIA Volta (sm_70)", 80, 6 * 1024 * 1024),
+  (7, 5): ("NVIDIA Turing (sm_75)", 40, 4 * 1024 * 1024),
+  (8, 0): ("NVIDIA Ampere (sm_80)", 108, 40 * 1024 * 1024),
+  (8, 6): ("NVIDIA Ampere (sm_86)", 84, 6 * 1024 * 1024),
+  (8, 9): ("NVIDIA Ada (sm_89)", 58, 48 * 1024 * 1024),
+  (9, 0): ("NVIDIA Hopper (sm_90)", 132, 50 * 1024 * 1024),
+  (10, 0): ("NVIDIA Blackwell (sm_100)", 148, 126 * 1024 * 1024),
+  (12, 0): ("NVIDIA Blackwell (sm_120)", 170, 96 * 1024 * 1024),
+}
+
+
+def min_ptx_version_for_arch(arch: str) -> str:
+  """Return the minimum PTX ISA version required to assemble ``.target <arch>``."""
+  m = re.match(r"^sm_(\d+)([af]?)$", arch.strip().lower())
+  if m is None:
+    return "7.0"
+  sm = int(m.group(1))
+  suffix = m.group(2)
+  if sm == 110 or sm >= 130:
+    return "9.0"
+  if sm >= 121:
+    return "8.8"
+  if sm == 120:
+    return "8.7"
+  if sm >= 103:
+    return "8.8"
+  if sm >= 100:
+    return "8.6"
+  if sm >= 90:
+    return "8.0" if suffix == "a" else "7.8"
+  if sm >= 89:
+    return "7.8"
+  if sm >= 86:
+    return "7.1"
+  if sm >= 80:
+    return "7.0"
+  return "6.0"
+
+
+def default_ptx_version_for_arch(arch: str) -> str:
+  """Return the default PTX ISA version emitted for ``.target <arch>``."""
+  m = re.match(r"^sm_(\d+)([af]?)$", arch.strip().lower())
+  if m is None:
+    return "7.8"
+  sm = int(m.group(1))
+  if sm == 100:
+    return "8.7"
+  if 90 <= sm < 100:
+    return "8.4"
+  if sm < 90:
+    return "7.8"
+  return min_ptx_version_for_arch(arch)
+
+
+def cuda_arch_capabilities(cc: tuple[int, int], *, optin_smem: int = 0) -> dict[str, object]:
+  """Return architectural capability fields for NVIDIA CUDA compute capability ``cc``.
+
+  The returned dictionary maps directly onto :class:`TargetProfile` keyword
+  arguments so both live CuPy device queries and offline profiles share one
+  single source of truth across SM70, SM75, SM80, SM86, SM89, SM90, and SM100.
+  """
+  maj, minor = int(cc[0]), int(cc[1])
+  cc_norm = (maj, minor)
+  if maj <= 0:
+    return {
+      "matrix_unit": None,
+      "matrix_units": (),
+      "optin_shared_mem_bytes": int(optin_smem) if optin_smem > 0 else 48 * 1024,
+      "smem_bank_count": 32,
+      "smem_bank_width_bytes": 4,
+      "register_file_bytes_per_sm": 0,
+      "tmem_bytes": 0,
+      "tmem_columns": 0,
+      "tmem_min_alloc_cols": 0,
+      "async_copy_kind": "sync",
+      "barrier_kind": "bar_sync",
+      "supports_tma_store": False,
+      "supports_stmatrix": False,
+      "max_cluster_size": 1,
+      "has_dsmem": False,
+      "supports_setmaxnreg": False,
+      "scheduler_kind": "grid",
+      "ptx_version": "",
+      "ptx_target": "",
+    }
+
+  if optin_smem > 0:
+    resolved_optin = int(optin_smem)
+  elif cc_norm in _CUDA_OPTIN_SMEM_DEFAULTS:
+    resolved_optin = _CUDA_OPTIN_SMEM_DEFAULTS[cc_norm]
+  elif cc_norm >= (9, 0):
+    resolved_optin = 227 * 1024
+  elif cc_norm >= (8, 0):
+    resolved_optin = 99 * 1024
+  elif cc_norm >= (7, 0):
+    resolved_optin = 64 * 1024
+  else:
+    resolved_optin = 48 * 1024
+
+  # Primary backward-compatible matrix_unit (SM80+ warp-level MMA/WMMA lowering)
+  primary_mu: MatrixUnit | None = (
+    MatrixUnit("wmma", 16, 16, 8, ("float32",), ("float32",), scope="warp") if cc_norm >= (8, 0) else None
+  )
+
+  # Full catalog of native hardware matrix-unit atoms per generation
+  wmma_tf32 = MatrixUnit("wmma", 16, 8, 8, ("float32",), ("float32",), scope="warp")
+  wmma_half = MatrixUnit("wmma", 16, 8, 16, ("float16", "bfloat16"), ("float32",), scope="warp")
+  wmma_fp64 = MatrixUnit("wmma", 8, 8, 4, ("float64",), ("float64",), scope="warp")
+
+  has_tmem = (10, 0) <= cc_norm < (12, 0)
+  is_consumer_blackwell = cc_norm >= (12, 0)
+  if has_tmem:
+    matrix_units: tuple[MatrixUnit, ...] = (
+      MatrixUnit("tcgen05", 128, 128, 16, ("float16", "bfloat16"), ("float32",), scope="cta", uses_tmem=True),
+      MatrixUnit("tcgen05", 256, 128, 16, ("float16", "bfloat16"), ("float32",), scope="cta_group_2", uses_tmem=True),
+      MatrixUnit("tcgen05", 128, 128, 8, ("float32",), ("float32",), scope="cta", uses_tmem=True),
+      wmma_tf32,
+      wmma_half,
+    )
+  elif is_consumer_blackwell:
+    # Consumer Blackwell (sm_120 / GeForce RTX 50-series) has warp-level WMMA/MMA,
+    # TMA, and stmatrix, but no Hopper wgmma, no TMEM/tcgen05, no FP64 WMMA, and no clusters.
+    matrix_units = (wmma_tf32, wmma_half)
+  elif cc_norm >= (9, 0):
+    matrix_units = (
+      MatrixUnit("wgmma", 64, 64, 16, ("float16", "bfloat16"), ("float32", "float16"), scope="warpgroup"),
+      MatrixUnit("wgmma", 64, 64, 8, ("float32",), ("float32",), scope="warpgroup"),
+      wmma_tf32,
+      wmma_half,
+      wmma_fp64,
+    )
+  elif cc_norm == (8, 0):
+    matrix_units = (wmma_tf32, wmma_half, wmma_fp64)
+  elif cc_norm >= (8, 0):
+    matrix_units = (wmma_tf32, wmma_half)
+  elif cc_norm >= (7, 5):
+    matrix_units = (MatrixUnit("wmma", 16, 8, 8, ("float16",), ("float32", "float16"), scope="warp"),)
+  elif cc_norm >= (7, 0):
+    matrix_units = (MatrixUnit("wmma", 16, 16, 16, ("float16",), ("float32", "float16"), scope="warp"),)
+  else:
+    matrix_units = ()
+
+  if is_consumer_blackwell:
+    async_copy_kind = "tma"
+    barrier_kind = "mbarrier"
+    supports_tma_store = True
+    supports_stmatrix = True
+    max_cluster_size = 1
+    has_dsmem = False
+    supports_setmaxnreg = False
+    scheduler_kind = "persistent_atomic"
+    ptx_target = f"sm_{maj}{minor}a"
+    ptx_version = default_ptx_version_for_arch(ptx_target)
+  elif cc_norm >= (10, 0):
+    async_copy_kind = "tma"
+    barrier_kind = "mbarrier"
+    supports_tma_store = True
+    supports_stmatrix = True
+    max_cluster_size = 16
+    has_dsmem = True
+    supports_setmaxnreg = True
+    scheduler_kind = "clc" if has_tmem else "persistent_atomic"
+    ptx_target = f"sm_{maj}{minor}a"
+    ptx_version = default_ptx_version_for_arch(ptx_target)
+  elif cc_norm >= (9, 0):
+    async_copy_kind = "tma"
+    barrier_kind = "mbarrier"
+    supports_tma_store = True
+    supports_stmatrix = True
+    max_cluster_size = 16
+    has_dsmem = True
+    supports_setmaxnreg = True
+    scheduler_kind = "persistent_atomic"
+    ptx_target = f"sm_{maj}{minor}a"
+    ptx_version = default_ptx_version_for_arch(ptx_target)
+  elif cc_norm >= (8, 0):
+    async_copy_kind = "cp_async"
+    barrier_kind = "cp_async_group"
+    supports_tma_store = False
+    supports_stmatrix = False
+    max_cluster_size = 1
+    has_dsmem = False
+    supports_setmaxnreg = False
+    scheduler_kind = "grid"
+    ptx_version = "7.8"
+    ptx_target = f"sm_{maj}{minor}"
+  elif cc_norm >= (7, 0):
+    async_copy_kind = "sync"
+    barrier_kind = "bar_sync"
+    supports_tma_store = False
+    supports_stmatrix = False
+    max_cluster_size = 1
+    has_dsmem = False
+    supports_setmaxnreg = False
+    scheduler_kind = "grid"
+    ptx_version = "7.8"
+    ptx_target = f"sm_{maj}{minor}"
+  else:
+    async_copy_kind = "sync"
+    barrier_kind = "bar_sync"
+    supports_tma_store = False
+    supports_stmatrix = False
+    max_cluster_size = 1
+    has_dsmem = False
+    supports_setmaxnreg = False
+    scheduler_kind = "grid"
+    ptx_version = "7.0"
+    ptx_target = f"sm_{maj}{minor}"
+
+  return {
+    "matrix_unit": primary_mu,
+    "matrix_units": matrix_units,
+    "optin_shared_mem_bytes": resolved_optin,
+    "smem_bank_count": 32,
+    "smem_bank_width_bytes": 4,
+    "register_file_bytes_per_sm": 256 * 1024,
+    "tmem_bytes": 256 * 1024 if has_tmem else 0,
+    "tmem_columns": 512 if has_tmem else 0,
+    "tmem_min_alloc_cols": 32 if has_tmem else 0,
+    "async_copy_kind": async_copy_kind,
+    "barrier_kind": barrier_kind,
+    "supports_tma_store": supports_tma_store,
+    "supports_stmatrix": supports_stmatrix,
+    "max_cluster_size": max_cluster_size,
+    "has_dsmem": has_dsmem,
+    "supports_setmaxnreg": supports_setmaxnreg,
+    "scheduler_kind": scheduler_kind,
+    "ptx_version": ptx_version,
+    "ptx_target": ptx_target,
+  }
 
 
 @dataclass(frozen=True)
@@ -54,10 +305,93 @@ class TargetProfile:
   matrix_unit: MatrixUnit | None = None
   prefer_interchange: bool = True  # CPU benefits from L1 column-strip interchange; GPUs coalesce across warps
   tensor_cores: bool = False  # enable TF32 WMMA on CUDA sm_80+ (Metal FP32 simdgroup_matrix is exact)
+  matrix_units: tuple[MatrixUnit, ...] = ()  # all native hardware matrix-unit atoms for this target
+  optin_shared_mem_bytes: int = 0  # CUDA opt-in dynamic shared memory per block (0 when not applicable)
+  smem_bank_count: int = 32  # shared-memory / threadgroup-memory bank count
+  smem_bank_width_bytes: int = 4  # bytes per shared-memory bank
+  register_file_bytes_per_sm: int = 0  # per-SM register file capacity in bytes (0 if unknown / CPU)
+  tmem_bytes: int = 0  # Blackwell SM100+ Tensor Memory (TMEM) bytes per SM
+  tmem_columns: int = 0  # TMEM 32-bit column count per SM
+  tmem_min_alloc_cols: int = 0  # minimum TMEM allocation granularity in columns
+  async_copy_kind: str = "sync"  # "sync" | "cp_async" | "tma"
+  barrier_kind: str = "bar_sync"  # "bar_sync" | "cp_async_group" | "mbarrier"
+  supports_tma_store: bool = False  # TMA bulk shared->global store (SM90+)
+  supports_stmatrix: bool = False  # stmatrix.sync.aligned shared-memory store (SM90+)
+  max_cluster_size: int = 1  # maximum CTA cluster size (16 on SM90+/SM100+)
+  has_dsmem: bool = False  # distributed shared memory across cluster CTAs (SM90+)
+  supports_setmaxnreg: bool = False  # dynamic warpgroup register reallocation (SM90+)
+  scheduler_kind: str = "grid"  # "grid" | "persistent_atomic" | "clc"
+  ptx_version: str = ""  # target PTX ISA version (e.g. "7.0", "7.8", "8.4", "8.7")
+  ptx_target: str = ""  # target PTX architecture (e.g. "sm_70", "sm_75", "sm_80", "sm_89", "sm_90a", "sm_100a")
 
   @property
   def is_gpu(self) -> bool:
     return self.kind in ("cuda", "metal")
+
+  def effective_shared_mem_bytes(self, optin: bool = True) -> int:
+    """Return usable shared memory per block (including opt-in dynamic SMEM when ``optin=True``)."""
+    if optin:
+      return max(self.shared_mem_bytes, self.optin_shared_mem_bytes)
+    if self.kind == "cuda":
+      base = self.shared_mem_bytes if self.shared_mem_bytes > 0 else self.optin_shared_mem_bytes
+      return min(base, 48 * 1024) if base > 0 else 0
+    return self.shared_mem_bytes
+
+  def supports_arch_accelerated(self) -> bool:
+    """True when this target supports architecture-accelerated PTX/SASS (e.g. ``sm_90a``, ``sm_100a``)."""
+    return self.kind == "cuda" and self.compute_capability >= (9, 0)
+
+  def nvrtc_arch(self, accelerated: bool = False) -> str | None:
+    """Return the NVRTC/NVCC architecture flag (``sm_90a``/``sm_100a`` when accelerated on SM90+)."""
+    if self.kind != "cuda":
+      return None
+    maj, minor = self.compute_capability
+    if maj <= 0:
+      return None
+    suffix = "a" if (accelerated and self.supports_arch_accelerated()) else ""
+    return f"sm_{maj}{minor}{suffix}"
+
+  @classmethod
+  def for_cuda_arch(
+    cls,
+    cc: tuple[int, int],
+    *,
+    name: str = "",
+    sm_count: int = 0,
+    shared_mem_bytes: int = 0,
+    l2_bytes: int = 0,
+    tile_bytes: int = 256 * 1024,
+    tensor_cores: bool = False,
+  ) -> TargetProfile:
+    """Construct a capability-parameterized CUDA :class:`TargetProfile` for compute capability ``cc``."""
+    maj, minor = int(cc[0]), int(cc[1])
+    cc_norm = (maj, minor)
+    preset_name, preset_sm, preset_l2 = _CUDA_ARCH_PRESETS.get(
+      cc_norm,
+      (f"NVIDIA CUDA (sm_{maj}{minor})" if maj > 0 else "cuda", 0, 0),
+    )
+    caps = cuda_arch_capabilities(cc_norm)
+    resolved_optin = int(caps["optin_shared_mem_bytes"])
+    resolved_smem = int(shared_mem_bytes) if shared_mem_bytes > 0 else resolved_optin
+    if resolved_smem > resolved_optin:
+      caps["optin_shared_mem_bytes"] = resolved_smem
+    return cls(
+      kind="cuda",
+      name=name or preset_name,
+      num_compute_units=int(sm_count) if sm_count > 0 else preset_sm,
+      vector_width=32,
+      l1_bytes=resolved_smem,
+      l2_bytes=int(l2_bytes) if l2_bytes > 0 else preset_l2,
+      tile_bytes=tile_bytes,
+      shared_mem_bytes=resolved_smem,
+      max_threads_per_block=1024,
+      unified_memory=False,
+      supports_float64=True,
+      compute_capability=cc_norm,
+      prefer_interchange=False,
+      tensor_cores=tensor_cores,
+      **caps,
+    )
 
   def interchange_tile(self, elt_bytes: int = 8) -> int:
     """L1-sized contiguous column strip width for CPU reduction interchange."""
@@ -260,4 +594,12 @@ def choose_tile_config(
   return None
 
 
-__all__ = ["BK", "DEFAULT_SHARED_BUDGET", "MatrixUnit", "TargetProfile", "choose_tile_config", "query_cpu_profile"]
+__all__ = [
+  "BK",
+  "DEFAULT_SHARED_BUDGET",
+  "MatrixUnit",
+  "TargetProfile",
+  "choose_tile_config",
+  "cuda_arch_capabilities",
+  "query_cpu_profile",
+]

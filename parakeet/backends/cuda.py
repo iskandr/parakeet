@@ -29,7 +29,7 @@ from ..config import config
 from ..errors import BackendUnavailable, InternalError
 from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
-from ..target import MatrixUnit, TargetProfile
+from ..target import TargetProfile, cuda_arch_capabilities
 from . import runtime_c, toolchain
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .cuda_rt import MAX_BUFS, MAX_SCALARS, MAX_TILED_DIMS, MAX_VARIANTS, ParakeetCuKDesc, try_load_native_cuda_rt
@@ -49,7 +49,7 @@ from .device import (
   untouched_regions,
 )
 from .monoidal_gpu import generate_monoidal_gpu_kernel
-from .ptx import bundle_ptx_module, emit_ptx_entry_body, verify_ptx
+from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
 from .tiled_gpu import (
   BLOCK_THREADS,
   generate_column_reduce_cuda_kernel,
@@ -517,7 +517,7 @@ __device__ void parakeet_fail(int* flag, long long* info, int id, long long a0, 
   }
 }
 #ifndef PARAKEET_CUDA_SIMULATE
-#define PARAKEET_EXTERN_SMEM(name) extern __shared__ float name[]
+#define PARAKEET_EXTERN_SMEM(name) extern __shared__ __align__(16) float name[]
 #define PARAKEET_LAUNCH_BOUNDS(t, b) __launch_bounds__(t, b)
 #endif
 """
@@ -800,7 +800,7 @@ def _extract_cuda_section_defs(sections: tuple[str, ...]) -> tuple[frozenset[str
     for m in re.finditer(r"\b(?:struct|typedef[^\n;]*)\s+(parakeet_[a-zA-Z0-9_]+)\b", text):
       out.add(m.group(1))
     for m in re.finditer(
-      r"(?:PARAKEET_INLINE|PARAKEET_LINALG_FN|__device__|static)[^\n;]*\b(parakeet_[a-zA-Z0-9_]+)\s*\(",
+      r"(?:PARAKEET_INLINE|PARAKEET_[A-Z0-9_]+_FN|__device__|static)[^\n;]*\b(parakeet_[a-zA-Z0-9_]+)\s*\(",
       text,
     ):
       out.add(m.group(1))
@@ -856,7 +856,7 @@ def _trim_cuda_prelude(code: str) -> str:
             queue.append(tok)
   parts = [_CUDA_PRELUDE_HEAD]
   for si, sec in enumerate(_CUDA_PRELUDE_SECTIONS):
-    if si == 8:
+    if sec is _CUDA_PRELUDE_SHFL_ATOMIC:
       parts.append(_CUDA_PRELUDE_FAIL_AND_MACROS)
     if si in needed:
       parts.append(sec)
@@ -1803,13 +1803,13 @@ class CuPyDriver:
     self._cache_lock = threading.Lock()
     self.profile = self._query_profile(cupy, count)
     self.device_name = self.profile.name
-    maj, minor = self.profile.compute_capability
-    arch_tag = f"sm_{maj}{minor}" if maj > 0 else "sm_70"
+    arch_tag = self.profile.nvrtc_arch(accelerated=False) or "sm_70"
     nvrtc_tag = self._nvrtc_version_tag(cupy)
     self._binary_cache = _CudaBinaryCache(arch_tag, nvrtc_tag)
     self._nvcc_path = shutil.which("nvcc")
     self._nvcc_cache = _CudaBinaryCache(arch_tag, self._nvcc_version_tag(self._nvcc_path))
-    self._ptx_arch = "sm_80" if (maj, minor) >= (8, 0) else ("sm_75" if (maj, minor) >= (7, 5) else "sm_70")
+    self._ptx_arch = self.profile.ptx_target or arch_tag
+    self._ptx_version = self.profile.ptx_version or default_ptx_version_for_arch(self._ptx_arch)
     self.ptx_compiled_count = 0
     self.nvrtc_compiled_count = 0
     self.nvcc_compiled_count = 0
@@ -1884,12 +1884,112 @@ class CuPyDriver:
     mode = str(config.cuda_compiler).strip().lower()
     return mode if mode in ("nvrtc", "ptx", "nvcc") else "nvrtc"
 
-  def _compile_nvcc_binary(self, code: str) -> bytes | None:
-    """Compile zero-header CUDA C++ with ``nvcc --cubin -O3`` and cache on disk."""
+  def _target_arch(self, *, accelerated: bool = False) -> str | None:
+    prof = getattr(self, "profile", None)
+    if prof is None:
+      return None
+    nvrtc_arch_fn = getattr(prof, "nvrtc_arch", None)
+    if callable(nvrtc_arch_fn):
+      return nvrtc_arch_fn(accelerated=accelerated)
+    cc = getattr(prof, "compute_capability", (0, 0))
+    maj, minor = cc
+    if maj <= 0:
+      return None
+    suffix = "a" if (accelerated and cc >= (9, 0)) else ""
+    return f"sm_{maj}{minor}{suffix}"
+
+  @staticmethod
+  def _ptx_fallback_targets(arch: str, version: str) -> list[tuple[str, str]]:
+    """Ordered ``(arch, version)`` candidates: native target first, then portable fallbacks."""
+    out: list[tuple[str, str]] = []
+
+    def _add(a: str, v: str) -> None:
+      pair = (a, v)
+      if pair not in out:
+        out.append(pair)
+
+    _add(arch, version)
+    m = re.match(r"^sm_(\d+)(a?)$", arch.strip().lower())
+    if m is not None:
+      sm = int(m.group(1))
+      if m.group(2):
+        # Try lower PTX ISA version on the same arch-accelerated target before stripping 'a'
+        if sm == 100:
+          _add("sm_100a", "8.6")
+        elif sm == 90:
+          _add("sm_90a", "8.0")
+        _add(f"sm_{sm}", version)
+      if sm >= 100:
+        # sm_120 requires PTX >= 8.7 and sm_103 requires PTX >= 8.8; only sm_100 supports PTX 8.6.
+        if sm == 100:
+          _add("sm_100", "8.6")
+        _add("sm_90", "8.4")
+        _add("sm_90", "8.0")
+        _add("sm_90", "7.8")
+        _add("sm_80", "7.8")
+        _add("sm_80", "7.5")
+        _add("sm_80", "7.0")
+      elif sm >= 90:
+        _add("sm_90", "8.0")
+        _add("sm_90", "7.8")
+        _add("sm_80", "7.8")
+        _add("sm_80", "7.5")
+        _add("sm_80", "7.0")
+      elif sm >= 80:
+        _add("sm_80", "7.8")
+        _add("sm_80", "7.5")
+        _add("sm_80", "7.0")
+      elif sm >= 70:
+        _add(f"sm_{sm}", "7.5")
+        _add(f"sm_{sm}", "7.0")
+    return out
+
+  @staticmethod
+  def _nvrtc_arch_candidates(arch_sm: str | None, *, use_cubin: bool) -> list[tuple[str | None, bool]]:
+    """Ordered ``(arch_flag, get_cubin)`` attempts for NVRTC with graceful older-NVRTC fallback.
+
+    Same-major targets (e.g. ``sm_100a`` and ``sm_100`` on SM100) may emit CUBIN directly;
+    cross-major fallbacks (e.g. ``compute_90``, ``compute_80`` on an SM100 GPU) MUST emit
+    PTX only because NVIDIA CUBINs are not binary-compatible across major SM generations.
+    """
+    if arch_sm is None:
+      return [(None, False)]
+    out: list[tuple[str | None, bool]] = []
+
+    def _add(flag: str, cubin: bool) -> None:
+      pair = (flag, cubin)
+      if pair not in out:
+        out.append(pair)
+
+    def _add_same_major(sm_name: str) -> None:
+      if use_cubin:
+        _add(sm_name, True)
+      _add(sm_name.replace("sm_", "compute_", 1), False)
+
+    def _add_ptx_fallback(sm_name: str) -> None:
+      _add(sm_name.replace("sm_", "compute_", 1), False)
+
+    _add_same_major(arch_sm)
+    m = re.match(r"^sm_(\d+)(a?)$", arch_sm.strip().lower())
+    if m is not None:
+      sm = int(m.group(1))
+      if m.group(2):
+        _add_same_major(f"sm_{sm}")
+      if sm >= 100:
+        _add_ptx_fallback("sm_90")
+        _add_ptx_fallback("sm_80")
+      elif sm >= 90:
+        _add_ptx_fallback("sm_80")
+    return out
+
+  def _compile_nvcc_binary(self, code: str, *, arch_accelerated: bool = False) -> bytes | None:
+    """Compile zero-header CUDA C++ with ``nvcc --cubin -O3`` (or ``--ptx`` on cross-major
+    fallbacks) and cache on disk."""
     if not self._nvcc_path:
       self.last_nvcc_error = "nvcc executable not found on PATH"
       return None
-    key = self._nvcc_cache.key_for(code)
+    arch = self._target_arch(accelerated=arch_accelerated) or "sm_70"
+    key = self._nvcc_cache.key_for(f"arch={arch}:{code}")
     cached = self._nvcc_cache.get(key)
     if cached is not None:
       return cached
@@ -1898,23 +1998,61 @@ class CuPyDriver:
       import tempfile
       from pathlib import Path
 
-      maj, minor = self.profile.compute_capability
-      arch = f"sm_{maj}{minor}" if maj > 0 else "sm_70"
+      # Each entry is (mode_flag, arch_flag, is_ptx): cross-major fallbacks must be PTX-only.
+      arch_attempts: list[tuple[str, str, bool]] = [("--cubin", arch, False)]
+      m = re.match(r"^sm_(\d+)(a?)$", arch)
+      if m is not None:
+        sm = int(m.group(1))
+        if m.group(2):
+          arch_attempts.append(("--cubin", f"sm_{sm}", False))
+        if sm >= 100:
+          arch_attempts.append(("--ptx", "compute_90", True))
+          arch_attempts.append(("--ptx", "compute_80", True))
+        elif sm >= 90:
+          arch_attempts.append(("--ptx", "compute_80", True))
+
+      trimmed = _trim_cuda_prelude(code)
+      src_candidates = (trimmed, code) if trimmed != code else (code,)
+
       with tempfile.TemporaryDirectory(prefix="parakeet_nvcc_") as td:
         src = Path(td) / "parakeet_kernel.cu"
-        out = Path(td) / "parakeet_kernel.cubin"
-        src.write_text(_trim_cuda_prelude(code), encoding="utf-8")
-        proc = subprocess.run(
-          [self._nvcc_path, "--cubin", "-O3", f"-arch={arch}", "-w", str(src), "-o", str(out)],
-          capture_output=True,
-          text=True,
-          timeout=180,
-          check=False,
-        )
-        if proc.returncode != 0 or not out.exists():
-          self.last_nvcc_error = (proc.stderr or proc.stdout or f"nvcc exit {proc.returncode}")[:800]
+        binary: bytes | None = None
+        for cand_src in src_candidates:
+          src.write_text(cand_src, encoding="utf-8")
+          for mode_flag, cand_arch, is_ptx in arch_attempts:
+            out = Path(td) / ("parakeet_kernel.ptx" if is_ptx else "parakeet_kernel.cubin")
+            proc = subprocess.run(
+              [self._nvcc_path, mode_flag, "-O3", f"-arch={cand_arch}", "-w", str(src), "-o", str(out)],
+              capture_output=True,
+              text=True,
+              timeout=180,
+              check=False,
+            )
+            if proc.returncode == 0 and out.exists():
+              raw = out.read_bytes()
+              binary = raw + b"\x00" if (is_ptx and not raw.endswith(b"\x00")) else raw
+              break
+            err_txt = (proc.stderr or proc.stdout or f"nvcc exit {proc.returncode}")[:800]
+            self.last_nvcc_error = err_txt
+            low = err_txt.lower()
+            is_arch_err = any(
+              tok in low
+              for tok in (
+                "gpu-architecture",
+                "gpu architecture",
+                "unsupported gpu",
+                "is not defined for option",
+                "unknown value",
+                "value 'sm_",
+                "value 'compute_",
+              )
+            )
+            if not is_arch_err:
+              break
+          if binary is not None:
+            break
+        if binary is None:
           return None
-        binary = out.read_bytes()
       self._nvcc_cache.put(key, binary)
       return binary
     except Exception as e:  # noqa: BLE001
@@ -1923,14 +2061,47 @@ class CuPyDriver:
 
   def _load_ptx_entries(self, entry_bodies: list[str], entry_names: list[str]):
     """Validate and load a batched PTX module directly via CUDA driver JIT."""
-    try:
-      ptx_text = bundle_ptx_module(entry_bodies, arch=self._ptx_arch)
-      verify_ptx(ptx_text)
-      mod = self._load_binary_module(ptx_text.encode("utf-8") + b"\x00")
-      return [mod.get_function(name) for name in entry_names]
-    except Exception as e:  # noqa: BLE001
-      self.last_ptx_error = f"{type(e).__name__}: {e}"
-      return None
+    lock = getattr(self, "_cache_lock", None)
+    if lock is not None:
+      with lock:
+        arch = getattr(self, "_ptx_arch", "sm_80")
+        version = getattr(self, "_ptx_version", None) or default_ptx_version_for_arch(arch)
+    else:
+      arch = getattr(self, "_ptx_arch", "sm_80")
+      version = getattr(self, "_ptx_version", None) or default_ptx_version_for_arch(arch)
+    last_err: Exception | None = None
+    saw_version_or_arch_err = False
+    for cand_arch, cand_ver in self._ptx_fallback_targets(arch, version):
+      ptx_text = bundle_ptx_module(entry_bodies, arch=cand_arch, version=cand_ver)
+      try:
+        verify_ptx(ptx_text)
+      except Exception as e:  # noqa: BLE001
+        last_err = e
+        continue
+      try:
+        mod = self._load_binary_module(ptx_text.encode("utf-8") + b"\x00")
+        fns = [mod.get_function(name) for name in entry_names]
+        if saw_version_or_arch_err and (cand_arch != arch or cand_ver != version):
+          if lock is not None:
+            with lock:
+              self._ptx_arch = cand_arch
+              self._ptx_version = cand_ver
+          else:
+            self._ptx_arch = cand_arch
+            self._ptx_version = cand_ver
+        return fns
+      except Exception as e:  # noqa: BLE001
+        last_err = e
+        msg = str(e).lower()
+        if any(
+          tok in msg for tok in ("unsupported_ptx", "unsupported ptx", "version", "target", "architecture", "ptx")
+        ):
+          saw_version_or_arch_err = True
+          continue
+        break
+    if last_err is not None:
+      self.last_ptx_error = f"{type(last_err).__name__}: {last_err}"
+    return None
 
   @staticmethod
   def _nvrtc_version_tag(cupy) -> str:
@@ -1940,51 +2111,68 @@ class CuPyDriver:
     except Exception:  # noqa: BLE001
       return f"cupy_{getattr(cupy, '__version__', 'unknown')}"
 
-  def _compile_nvrtc_binary(self, code: str, *, approx_math: bool = False) -> bytes | None:
+  def _compile_nvrtc_binary(
+    self,
+    code: str,
+    *,
+    approx_math: bool = False,
+    arch_accelerated: bool = False,
+  ) -> bytes | None:
     """Compile zero-header CUDA C++ directly through ``cupy.cuda.nvrtc`` to
     CUBIN (or PTX fallback), caching the compiled binary persistently on disk."""
-    key = self._binary_cache.key_for(f"am{int(approx_math)}:{code}")
+    arch_sm = self._target_arch(accelerated=arch_accelerated)
+    target_tag = arch_sm or "default"
+    key = self._binary_cache.key_for(f"arch={target_tag}:am{int(approx_math)}:{code}")
     cached = self._binary_cache.get(key)
     if cached is not None:
       return cached
     try:
       nvrtc = self.cp.cuda.nvrtc
-      maj, minor = self.profile.compute_capability
-      arch_sm = f"sm_{maj}{minor}" if maj > 0 else None
-      arch_compute = f"compute_{maj}{minor}" if maj > 0 else None
       trimmed = _trim_cuda_prelude(code)
       extra_math = ["-prec-div=false", "-prec-sqrt=false", "-ftz=true"] if approx_math else []
       candidates = (trimmed, code) if trimmed != code else (code,)
+      use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
+      arch_attempts = self._nvrtc_arch_candidates(arch_sm, use_cubin=use_cubin)
       binary = None
-      for cand_src in candidates:
-        prog = nvrtc.createProgram(cand_src, "parakeet_kernel.cu", [], [])
-        try:
-          use_cubin = arch_sm is not None and hasattr(nvrtc, "getCUBIN")
-          opts = (
-            [f"--gpu-architecture={arch_sm}", *extra_math]
-            if use_cubin
-            else ([f"--gpu-architecture={arch_compute}", *extra_math] if arch_compute else list(extra_math))
-          )
+      working_arch_idx = 0
+      for src_idx, cand_src in enumerate(candidates):
+        start_idx = working_arch_idx if src_idx > 0 else 0
+        for a_idx in range(start_idx, len(arch_attempts)):
+          cand_arch, want_cubin = arch_attempts[a_idx]
+          prog = nvrtc.createProgram(cand_src, "parakeet_kernel.cu", [], [])
           try:
+            opts = [f"--gpu-architecture={cand_arch}", *extra_math] if cand_arch is not None else list(extra_math)
             nvrtc.compileProgram(prog, opts)
-          except Exception:
-            if use_cubin and arch_compute is not None:
-              # Older NVRTC that only accepts compute_XX -> compile to PTX instead
-              nvrtc.destroyProgram(prog)
-              prog = nvrtc.createProgram(cand_src, "parakeet_kernel.cu", [], [])
-              use_cubin = False
-              nvrtc.compileProgram(prog, [f"--gpu-architecture={arch_compute}", *extra_math])
-            else:
-              raise
-          binary = nvrtc.getCUBIN(prog) if use_cubin else nvrtc.getPTX(prog)
-          if isinstance(binary, str):
-            binary = binary.encode("utf-8")
+            binary = nvrtc.getCUBIN(prog) if want_cubin else nvrtc.getPTX(prog)
+            if isinstance(binary, str):
+              binary = binary.encode("utf-8")
+            break
+          except Exception as exc:  # noqa: BLE001
+            err_msg = str(exc).lower()
+            is_arch_err = any(
+              tok in err_msg
+              for tok in (
+                "invalid_option",
+                "gpu-architecture",
+                "gpu architecture",
+                "unsupported gpu",
+                "is not defined for option",
+                "unknown value",
+                "value 'sm_",
+                "value 'compute_",
+              )
+            )
+            if is_arch_err:
+              working_arch_idx = a_idx + 1
+              continue
+            # Non-architecture compile error (e.g. missing prelude helper): stop retrying older arches
+            # on trimmed source and retry untrimmed source once at this same arch.
+            working_arch_idx = a_idx
+            break
+          finally:
+            nvrtc.destroyProgram(prog)
+        if binary is not None:
           break
-        except Exception:  # noqa: BLE001
-          if cand_src is candidates[-1]:
-            return None
-        finally:
-          nvrtc.destroyProgram(prog)
       if binary is None:
         return None
       self._binary_cache.put(key, binary)
@@ -2006,6 +2194,8 @@ class CuPyDriver:
     sm_count = 0
     warp = 32
     smem = 48 * 1024
+    smem_optin = 0
+    reg_file_bytes = 0
     l2 = 0
     max_threads = 1024
     integrated = False
@@ -2029,6 +2219,9 @@ class CuPyDriver:
       smem_optin = int(attrs.get("MaxSharedMemoryPerBlockOptin", 0))
       if smem_optin > smem:
         smem = smem_optin
+      max_regs = int(attrs.get("MaxRegistersPerMultiprocessor", 0))
+      if max_regs > 0:
+        reg_file_bytes = max_regs * 4
       l2 = int(attrs.get("L2CacheSize", 0))
       max_threads = int(attrs.get("MaxThreadsPerBlock", 1024)) or 1024
       integrated = bool(attrs.get("Integrated", 0))
@@ -2040,7 +2233,9 @@ class CuPyDriver:
           cc = (int(attrs.get("ComputeCapabilityMajor", 0)), int(attrs.get("ComputeCapabilityMinor", 0)))
     except Exception:  # noqa: BLE001
       pass
-    mat = MatrixUnit("wmma", 16, 16, 8, ("float32",), ("float32",)) if cc >= (8, 0) else None
+    caps = cuda_arch_capabilities(cc, optin_smem=smem_optin)
+    if reg_file_bytes > 0:
+      caps["register_file_bytes_per_sm"] = reg_file_bytes
     return TargetProfile(
       kind="cuda",
       name=name,
@@ -2054,8 +2249,8 @@ class CuPyDriver:
       unified_memory=integrated,
       supports_float64=True,
       compute_capability=cc,
-      matrix_unit=mat,
       prefer_interchange=False,
+      **caps,
     )
 
   def _cached_kernel(self, key: str, plan: KernelPlan | None = None):
@@ -2069,18 +2264,28 @@ class CuPyDriver:
       plan.extra["compiled_by_ptx"] = direct_ptx
     return kernel
 
-  def compile(self, plan: KernelPlan, *, allow_ptx: bool = True, source: str | None = None):
+  def compile(
+    self,
+    plan: KernelPlan,
+    *,
+    allow_ptx: bool = True,
+    source: str | None = None,
+    arch_accelerated: bool | None = None,
+  ):
     mode = self._effective_compiler()
     canon = _canonicalize_cuda_kernel(plan.source if source is None else source)
     am = 1 if plan.extra.get("approx_math") else 0
-    cache_key = f"{mode}:{am}:{canon}"
+    aa_flag = bool(plan.extra.get("arch_accelerated") if arch_accelerated is None else arch_accelerated)
+    cache_key = f"{mode}:{am}:{int(aa_flag)}:{canon}"
     with self._cache_lock:
       cached = self._cached_kernel(cache_key, plan if source is None else None)
     if cached is not None:
       record_cache_event("kernel_hit")
       return cached
     if mode == "ptx" and allow_ptx and source is None:
-      ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=self._ptx_arch)
+      with self._cache_lock:
+        ptx_arch = self._ptx_arch
+      ptx_body = emit_ptx_entry_body(plan, entry_name="parakeet_kernel", arch=ptx_arch)
       if ptx_body is not None:
         loaded = self._load_ptx_entries([ptx_body], ["parakeet_kernel"])
         if loaded is not None:
@@ -2091,7 +2296,7 @@ class CuPyDriver:
             self.ptx_compiled_count += 1
           return kernel
     if mode == "nvcc":
-      binary = self._compile_nvcc_binary(canon)
+      binary = self._compile_nvcc_binary(canon, arch_accelerated=True) if aa_flag else self._compile_nvcc_binary(canon)
       if binary is not None:
         mod = self._load_binary_module(binary)
         kernel = mod.get_function("parakeet_kernel")
@@ -2099,7 +2304,12 @@ class CuPyDriver:
           self._compiled_cache[cache_key] = (kernel, False)
           self.nvcc_compiled_count += 1
         return kernel
-    binary = self._compile_nvrtc_binary(canon, approx_math=bool(plan.extra.get("approx_math")))
+    am_bool = bool(plan.extra.get("approx_math"))
+    binary = (
+      self._compile_nvrtc_binary(canon, approx_math=am_bool, arch_accelerated=True)
+      if aa_flag
+      else self._compile_nvrtc_binary(canon, approx_math=am_bool)
+    )
     if binary is not None:
       mod = self._load_binary_module(binary)
       kernel = mod.get_function("parakeet_kernel")
@@ -2132,8 +2342,9 @@ class CuPyDriver:
       return v["compiled"]
     vsrc = _materialize_variant_source(v)
     am = bool(plan.extra.get("approx_math"))
+    aa_flag = bool(v.get("arch_accelerated") or plan.extra.get("arch_accelerated"))
     vcanon = _canonicalize_cuda_kernel(vsrc)
-    vkey = f"{mode}:{int(am)}:{vcanon}"
+    vkey = f"{mode}:{int(am)}:{int(aa_flag)}:{vcanon}"
     with self._cache_lock:
       cached = self._cached_kernel(vkey)
     if cached is not None:
@@ -2145,11 +2356,17 @@ class CuPyDriver:
     binary = None
     used_kind = "nvrtc"
     if mode == "nvcc":
-      binary = self._compile_nvcc_binary(vcanon)
+      binary = (
+        self._compile_nvcc_binary(vcanon, arch_accelerated=True) if aa_flag else self._compile_nvcc_binary(vcanon)
+      )
       if binary is not None:
         used_kind = "nvcc"
     if binary is None:
-      binary = self._compile_nvrtc_binary(vcanon, approx_math=am)
+      binary = (
+        self._compile_nvrtc_binary(vcanon, approx_math=am, arch_accelerated=True)
+        if aa_flag
+        else self._compile_nvrtc_binary(vcanon, approx_math=am)
+      )
     if binary is not None:
       mod = self._load_binary_module(binary)
       fn = mod.get_function("parakeet_kernel")
@@ -2195,8 +2412,8 @@ class CuPyDriver:
     import hashlib
 
     mode = self._effective_compiler()
-    # Each todo entry is (plan_or_none, canonical_src, cache_key, approx_math)
-    todo: list[tuple[KernelPlan | None, str, str, bool]] = []
+    # Each todo entry is (plan_or_none, canonical_src, cache_key, approx_math, arch_accelerated)
+    todo: list[tuple[KernelPlan | None, str, str, bool, bool]] = []
     seen_keys: set[str] = set()
     plan_keys: list[tuple[KernelPlan, str]] = []
     var_keys: list[tuple[dict, str]] = []
@@ -2206,12 +2423,13 @@ class CuPyDriver:
       is_cublas = bool(defer_cublas and isinstance(tiled_meta, dict) and "gemm_storage" in tiled_meta)
       has_multi_vars = bool(defer_variants and len(variants) >= 2)
       am_flag = bool(p.extra.get("approx_math"))
+      aa_flag = bool(p.extra.get("arch_accelerated"))
       am = 1 if am_flag else 0
 
       if is_cublas:
         if p.compiled is None and p.has_source:
           canon = _canonicalize_cuda_kernel(p.source)
-          ckey = f"{mode}:{am}:{canon}"
+          ckey = f"{mode}:{am}:{int(aa_flag)}:{canon}"
           cached = self._cached_kernel(ckey, p)
           if cached is not None:
             record_cache_event("kernel_hit")
@@ -2220,13 +2438,14 @@ class CuPyDriver:
 
       if has_multi_vars:
         # Predict and precompile ONLY the single winning variant in parallel;
-        # leave all other tile configs untouched/lazy (compiled via -10 if ever chosen).
+        # leave all other tile configs untouched/lazy (compiled on demand if ever chosen).
         best_idx = _predict_winning_variant(p, shape_hints, sm_count)
         v = variants[best_idx]
         if v.get("compiled") is None:
           vsrc = _materialize_variant_source(v)
           vcanon = _canonicalize_cuda_kernel(vsrc)
-          vkey = f"{mode}:{am}:{vcanon}"
+          v_aa = bool(v.get("arch_accelerated") or aa_flag)
+          vkey = f"{mode}:{am}:{int(v_aa)}:{vcanon}"
           var_keys.append((v, vkey))
           if best_idx == 0 and p.compiled is None:
             plan_keys.append((p, vkey))
@@ -2238,14 +2457,14 @@ class CuPyDriver:
               p.compiled = vcached
           elif vkey not in seen_keys:
             seen_keys.add(vkey)
-            todo.append((None, vcanon, vkey, am_flag))
+            todo.append((None, vcanon, vkey, am_flag, v_aa))
         elif best_idx == 0 and p.compiled is None:
           p.compiled = v["compiled"]
         continue
 
       if p.compiled is None:
         canon = _canonicalize_cuda_kernel(p.source)
-        ckey = f"{mode}:{am}:{canon}"
+        ckey = f"{mode}:{am}:{int(aa_flag)}:{canon}"
         cached = self._cached_kernel(ckey, p)
         if cached is not None:
           record_cache_event("kernel_hit")
@@ -2254,14 +2473,15 @@ class CuPyDriver:
           plan_keys.append((p, ckey))
           if ckey not in seen_keys:
             seen_keys.add(ckey)
-            todo.append((p, canon, ckey, am_flag))
+            todo.append((p, canon, ckey, am_flag, aa_flag))
       if tiled_meta is not None:
         for v in variants:
           if v.get("compiled") is not None:
             continue
           vsrc = _materialize_variant_source(v)
           vcanon = _canonicalize_cuda_kernel(vsrc)
-          vkey = f"{mode}:{am}:{vcanon}"
+          v_aa = bool(v.get("arch_accelerated") or aa_flag)
+          vkey = f"{mode}:{am}:{int(v_aa)}:{vcanon}"
           var_keys.append((v, vkey))
           vcached = self._cached_kernel(vkey)
           if vcached is not None:
@@ -2269,7 +2489,7 @@ class CuPyDriver:
             v["compiled"] = vcached
           elif vkey not in seen_keys:
             seen_keys.add(vkey)
-            todo.append((None, vcanon, vkey, am_flag))
+            todo.append((None, vcanon, vkey, am_flag, v_aa))
 
     def _assign_all() -> None:
       for p, ckey in plan_keys:
@@ -2284,30 +2504,32 @@ class CuPyDriver:
       return
 
     # 1. Direct PTX batch for all PTX-eligible kernels (single driver JIT load)
-    ptx_todo: list[tuple[KernelPlan, str, str, bool, str, str]] = []
-    c_todo: list[tuple[KernelPlan | None, str, str, bool]] = []
+    ptx_todo: list[tuple[KernelPlan, str, str, bool, bool, str, str]] = []
+    c_todo: list[tuple[KernelPlan | None, str, str, bool, bool]] = []
     if mode == "ptx":
-      for idx, (p, canon, ckey, am_flag) in enumerate(todo):
+      with self._cache_lock:
+        ptx_arch = self._ptx_arch
+      for idx, (p, canon, ckey, am_flag, aa_flag) in enumerate(todo):
         if p is not None:
           ename = f"parakeet_ptx_{idx}"
-          body = emit_ptx_entry_body(p, entry_name=ename, arch=self._ptx_arch)
+          body = emit_ptx_entry_body(p, entry_name=ename, arch=ptx_arch)
           if body is not None:
-            ptx_todo.append((p, canon, ckey, am_flag, ename, body))
+            ptx_todo.append((p, canon, ckey, am_flag, aa_flag, ename, body))
             continue
-        c_todo.append((p, canon, ckey, am_flag))
+        c_todo.append((p, canon, ckey, am_flag, aa_flag))
     else:
       c_todo = list(todo)
 
     if ptx_todo:
-      loaded = self._load_ptx_entries([b for _, _, _, _, _, b in ptx_todo], [n for _, _, _, _, n, _ in ptx_todo])
+      loaded = self._load_ptx_entries([b for _, _, _, _, _, _, b in ptx_todo], [n for _, _, _, _, _, n, _ in ptx_todo])
       if loaded is not None:
         with self._cache_lock:
-          for (p_ptx, _, ckey, _, _, _), fn in zip(ptx_todo, loaded):
+          for (p_ptx, _, ckey, _, _, _, _), fn in zip(ptx_todo, loaded):
             p_ptx.extra["compiled_by_ptx"] = True
             self._compiled_cache[ckey] = (fn, True)
           self.ptx_compiled_count += len(ptx_todo)
       else:
-        c_todo.extend((p, canon, ckey, am_flag) for p, canon, ckey, am_flag, _, _ in ptx_todo)
+        c_todo.extend((p, canon, ckey, am_flag, aa_flag) for p, canon, ckey, am_flag, aa_flag, _, _ in ptx_todo)
 
     if not c_todo:
       _assign_all()
@@ -2316,15 +2538,25 @@ class CuPyDriver:
     def _body_len(canon: str) -> int:
       return len(canon) - (len(PRELUDE) if canon.startswith(PRELUDE) else 0)
 
-    def _compile_single_pair(canon: str, ckey: str, *, approx_math: bool) -> tuple[str, list[tuple[str, object]]]:
+    def _compile_single_pair(
+      canon: str, ckey: str, *, approx_math: bool, arch_accelerated: bool
+    ) -> tuple[str, list[tuple[str, object]]]:
       binary = None
       used_kind = "nvrtc"
       if mode == "nvcc":
-        binary = self._compile_nvcc_binary(canon)
+        binary = (
+          self._compile_nvcc_binary(canon, arch_accelerated=True)
+          if arch_accelerated
+          else self._compile_nvcc_binary(canon)
+        )
         if binary is not None:
           used_kind = "nvcc"
       if binary is None:
-        binary = self._compile_nvrtc_binary(canon, approx_math=approx_math)
+        binary = (
+          self._compile_nvrtc_binary(canon, approx_math=approx_math, arch_accelerated=True)
+          if arch_accelerated
+          else self._compile_nvrtc_binary(canon, approx_math=approx_math)
+        )
       if binary is not None:
         mod = self._load_binary_module(binary)
         fn = mod.get_function("parakeet_kernel")
@@ -2334,13 +2566,13 @@ class CuPyDriver:
       return used_kind, [(ckey, fn)]
 
     def _build_chunk(
-      chunk: list[tuple[KernelPlan | None, str, str, bool]], approx_math: bool
+      chunk: list[tuple[KernelPlan | None, str, str, bool, bool]], approx_math: bool, arch_accelerated: bool
     ) -> tuple[str, list[tuple[str, object]]]:
       if len(chunk) == 1:
-        _, canon, ckey, _ = chunk[0]
-        return _compile_single_pair(canon, ckey, approx_math=approx_math)
+        _, canon, ckey, _, _ = chunk[0]
+        return _compile_single_pair(canon, ckey, approx_math=approx_math, arch_accelerated=arch_accelerated)
       parts: list[str] = [PRELUDE]
-      for idx, (_, canon, _, _) in enumerate(chunk):
+      for idx, (_, canon, _, _, _) in enumerate(chunk):
         start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
         m_ent = _KERNEL_ENTRY_RE.search(canon, start)
         assert m_ent is not None
@@ -2350,17 +2582,25 @@ class CuPyDriver:
       used_kind = "nvrtc"
       binary = None
       if mode == "nvcc":
-        binary = self._compile_nvcc_binary(code)
+        binary = (
+          self._compile_nvcc_binary(code, arch_accelerated=True)
+          if arch_accelerated
+          else self._compile_nvcc_binary(code)
+        )
         if binary is not None:
           used_kind = "nvcc"
       if binary is None:
-        binary = self._compile_nvrtc_binary(code, approx_math=approx_math)
+        binary = (
+          self._compile_nvrtc_binary(code, approx_math=approx_math, arch_accelerated=True)
+          if arch_accelerated
+          else self._compile_nvrtc_binary(code, approx_math=approx_math)
+        )
       if binary is not None:
         mod = self._load_binary_module(binary)
       else:
         mod = self.cp.RawModule(code=code)
         mod.compile()
-      return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey, _) in enumerate(chunk)]
+      return used_kind, [(ckey, mod.get_function(f"parakeet_k{idx}")) for idx, (_, _, ckey, _, _) in enumerate(chunk)]
 
     # Partition into single-kernel tasks (standalone sources with top-level helper
     # declarations or heavy >=10 KiB kernels like FlashAttention / WMMA / SVD) and
@@ -2368,21 +2608,25 @@ class CuPyDriver:
     # slow NVRTC compiles in one chunk and preserves per-kernel CUBIN cache keys.
     max_workers = min(os.cpu_count() or 1, 8)
     heavy_threshold = 10_000
-    chunk_specs: list[tuple[int, list[tuple[KernelPlan | None, str, str, bool]], bool]] = []
-    light_by_am: dict[bool, list[tuple[KernelPlan | None, str, str, bool]]] = {False: [], True: []}
+    chunk_specs: list[tuple[int, list[tuple[KernelPlan | None, str, str, bool, bool]], bool, bool]] = []
+    light_by_flags: dict[tuple[bool, bool], list[tuple[KernelPlan | None, str, str, bool, bool]]] = {
+      (False, False): [],
+      (True, False): [],
+      (False, True): [],
+      (True, True): [],
+    }
     for item in c_todo:
-      _, canon, _, am_flag = item
+      _, canon, _, am_flag, aa_flag = item
       start = len(PRELUDE) if canon.startswith(PRELUDE) else 0
       m_ent = _KERNEL_ENTRY_RE.search(canon, start)
       blen = len(canon) - start
       can_batch = len(c_todo) > 1 and m_ent is not None and not canon[start : m_ent.start()].strip()
       if not can_batch or blen >= heavy_threshold:
-        chunk_specs.append((blen, [item], am_flag))
+        chunk_specs.append((blen, [item], am_flag, aa_flag))
       else:
-        light_by_am[am_flag].append(item)
+        light_by_flags[(am_flag, aa_flag)].append(item)
 
-    for am_flag in (False, True):
-      group = light_by_am[am_flag]
+    for (am_flag, aa_flag), group in light_by_flags.items():
       if not group:
         continue
       sorted_grp = sorted(group, key=lambda item: hashlib.sha256(item[1].encode()).hexdigest())
@@ -2390,21 +2634,21 @@ class CuPyDriver:
       for i in range(n_w):
         c = sorted_grp[i::n_w]
         if c:
-          chunk_specs.append((sum(_body_len(it[1]) for it in c), c, am_flag))
+          chunk_specs.append((sum(_body_len(it[1]) for it in c), c, am_flag, aa_flag))
 
     # LPT order: start the heaviest NVRTC jobs first so light chunks complete in their shadow.
     chunk_specs.sort(key=lambda spec: -spec[0])
 
     if len(chunk_specs) <= 1:
-      chunk_outs = [_build_chunk(chunk_specs[0][1], chunk_specs[0][2])] if chunk_specs else []
+      chunk_outs = [_build_chunk(chunk_specs[0][1], chunk_specs[0][2], chunk_specs[0][3])] if chunk_specs else []
     else:
       from concurrent.futures import ThreadPoolExecutor
 
       dev_id = int(self.cp.cuda.runtime.getDevice())
 
-      def _worker(spec: tuple[int, list[tuple[KernelPlan | None, str, str, bool]], bool]):
+      def _worker(spec: tuple[int, list[tuple[KernelPlan | None, str, str, bool, bool]], bool, bool]):
         with self.cp.cuda.Device(dev_id):
-          return _build_chunk(spec[1], spec[2])
+          return _build_chunk(spec[1], spec[2], spec[3])
 
       with ThreadPoolExecutor(
         max_workers=min(len(chunk_specs), max_workers), initializer=cache_worker_initializer()
@@ -2539,8 +2783,8 @@ class SimulatorDriver:
       unified_memory=False,
       supports_float64=True,
       compute_capability=(8, 0),
-      matrix_unit=MatrixUnit("wmma", 16, 16, 8, ("float32",), ("float32",)),
       prefer_interchange=False,
+      **cuda_arch_capabilities((8, 0), optin_smem=163 * 1024),
     )
 
   @staticmethod
@@ -3903,7 +4147,12 @@ class CudaDevice(DeviceBase):
           best_v["compiled"] = plan.compiled
         else:
           with cuda_preparation(self._state.stack[-1].spec if self._state.stack else None):
-            best_v["compiled"] = drv.compile(plan, source=vsrc)
+            v_aa = bool(best_v.get("arch_accelerated") or plan.extra.get("arch_accelerated"))
+            best_v["compiled"] = (
+              drv.compile(plan, source=vsrc, arch_accelerated=True)
+              if (v_aa and isinstance(drv, CuPyDriver))
+              else drv.compile(plan, source=vsrc)
+            )
             if vsrc == plan.source and plan.compiled is None:
               plan.compiled = best_v["compiled"]
       launch_kernel = best_v["compiled"]
