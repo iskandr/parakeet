@@ -79,7 +79,7 @@ For conceptual walkthroughs of how these IRs fit together, see
 ::: parakeet.syntax.ir.IndexMap
 
 For independent slice accumulations, `split_slice_rows` records the
-number of original ranges. The [tiling pass](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/tiling.py#L3601)
+number of original ranges. The [tiling pass](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/tiling.py#L3562)
 can divide each range into smaller subranges. The field survives lowering
 to [`ParLoop`](#parakeet.syntax.ir.ParLoop) so CUDA can assign one warp per
 subrange. A zero leaves scheduling unchanged.
@@ -104,7 +104,7 @@ When the compiler proves the combiner associative, CUDA can use a
 [`ChainedScanPlan`](#parakeet.syntax.ir.ChainedScanPlan) to compute these
 prefixes in one kernel. A block reads earlier tiles’ partial results in
 order, so the combiner need not commute. See the
-[lowering conditions](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/lowering.py#L2053).
+[lowering conditions](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/lowering.py#L2758).
 
 ::: parakeet.syntax.ir.IndexWavefront
 
@@ -126,6 +126,11 @@ small histograms in shared memory and falls back to grid-stride global atomics
 within the same kernel when `dest_size` exceeds the shared-memory budget.
 
 ::: parakeet.syntax.ir.ScatterUpdate
+
+Sibling scatters over the same index domain can fuse into one multi-target
+[`IndexScatter`](#parakeet.syntax.ir.IndexScatter) where each
+[`ScatterUpdate`](#parakeet.syntax.ir.ScatterUpdate) carries its own optional
+destination `target` buffer.
 
 ::: parakeet.syntax.ir.IndexTile
 
@@ -155,7 +160,7 @@ within the same kernel when `dest_size` exceeds the shared-memory budget.
 
 When an [`Assign`](#parakeet.syntax.ir.Assign) moves a buffer into a loop
 variable, that variable owns the buffer even if later code never reads its
-elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/transforms/simplify.py#L140)
+elements. The [liveness analysis](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/transforms/simplify.py#L140)
 keeps the releases that free the previous buffer on the next iteration and
 the last buffer at scope exit.
 
@@ -194,7 +199,7 @@ the last buffer at scope exit.
 ::: parakeet.syntax.ir.Prim
 
 When integer minima and maxima are nested, each operand appears once in
-the [generated code](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/cfamily.py#L242).
+the [generated code](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/cfamily.py#L254).
 For example, the inner maximum in `min(max(i, 0), n)` is passed as one
 argument to the outer minimum. Source size grows linearly with the number
 of bounds in a chain.
@@ -214,12 +219,12 @@ slice contributes both dimensions to the cost of the enclosing
 many workers to use even when the output is small.
 
 A flat [`ParLoop`](#parakeet.syntax.ir.ParLoop) with expensive arithmetic
-can carry a constant work estimate. The [CPU scheduler](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/runtime_c.py#L1019)
+can carry a constant work estimate. The [CPU scheduler](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/runtime_c.py#L1471)
 uses it to reduce the number of elements required per worker without
 exceeding the thread limit. Independent flat loops can share a parallel
 region when their weights agree. When `nchunks <= nthreads`, CPU parallel
 regions use NUMA-affine static chunk-to-worker assignment, and buffer pointers
-proven non-overlapping by [`_compute_fresh_bufs`](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/c.py#L126)
+proven non-overlapping by [`_compute_fresh_bufs`](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/c.py#L128)
 carry `PARAKEET_RESTRICT` qualifiers.
 
 ::: parakeet.syntax.ir.ParLoop
@@ -231,7 +236,7 @@ different output arrays. For example, a training step can compute the
 query, key and value projection gradients together. CUDA can divide a
 long reduction among more blocks when all partial sums choose the same
 destination. On the standard float32 path, partial output tiles retain
-the original stores to limit compilation time. The [store analysis](https://github.com/iskandr/parakeet/blob/v1.55.14/parakeet/backends/tiled_gpu.py#L268)
+the original stores to limit compilation time. The [store analysis](https://github.com/iskandr/parakeet/blob/v1.55.15/parakeet/backends/tiled_gpu.py#L268)
 checks conditions and indices, including intermediate variables. If an
 index depends on a partial sum, the original schedule is preserved.
 
