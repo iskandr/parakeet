@@ -219,7 +219,7 @@ def test_multi_target_scatter_block_scatter_ptx_emission(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   from parakeet.backends.cuda import PRELUDE, CudaEmitter
   from parakeet.backends.device import DevicePlanner
-  from parakeet.backends.monoid_reduce_gpu import generate_block_scatter_cuda_kernel
+  from parakeet.backends.kernel_lower_collectives import generate_block_scatter_cuda_kernel
   from parakeet.backends.ptx import emit_ptx_entry_body
   from parakeet.syntax import ir
 

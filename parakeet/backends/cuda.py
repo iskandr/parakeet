@@ -1867,7 +1867,7 @@ class CudaEmitter(CFamilyEmitter):
     )
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
-    from .monoid_reduce_gpu import emit_cuda_atomic_store
+    from .kernel_lower_collectives import emit_cuda_atomic_store
 
     if emit_cuda_atomic_store(self, s, ct, value, out, pad):
       return
@@ -2083,21 +2083,21 @@ class CudaPlanner(DevicePlanner):
       if br_plan is not None:
         return _finish(br_plan)
     if loop.chained_scan is not None:
-      from .monoid_reduce_gpu import generate_chained_scan_cuda_kernel
+      from .kernel_lower_collectives import generate_chained_scan_cuda_kernel
 
-      cs_plan = generate_chained_scan_cuda_kernel(loop, free, em, PRELUDE)
+      cs_plan = generate_chained_scan_cuda_kernel(loop, free, em, PRELUDE, target=self.profile)
       if cs_plan is not None:
         return _finish(cs_plan)
     if loop.block_reduce is not None:
-      from .monoid_reduce_gpu import generate_block_reduce_cuda_kernel
+      from .kernel_lower_collectives import generate_block_reduce_cuda_kernel
 
-      bred_plan = generate_block_reduce_cuda_kernel(loop, free, em, PRELUDE)
+      bred_plan = generate_block_reduce_cuda_kernel(loop, free, em, PRELUDE, target=self.profile)
       if bred_plan is not None:
         return _finish(bred_plan)
     if loop.block_filter is not None:
-      from .monoid_reduce_gpu import generate_block_filter_cuda_kernel
+      from .kernel_lower_collectives import generate_block_filter_cuda_kernel
 
-      bflt_plan = generate_block_filter_cuda_kernel(loop, free, em, PRELUDE)
+      bflt_plan = generate_block_filter_cuda_kernel(loop, free, em, PRELUDE, target=self.profile)
       if bflt_plan is not None:
         return _finish(bflt_plan)
     if loop.warp_reduce is not None:
@@ -2140,7 +2140,7 @@ class CudaPlanner(DevicePlanner):
                 written.add(a.uid)
     written_set = {v.uid for v in bufs if v.uid in written}
     disjoint_ro = _all_written_disjoint(bufs, written_set, self.fresh_bufs, distinct, tracked_aliased)
-    from .monoid_reduce_gpu import generate_row_scatter_cuda_kernel
+    from .kernel_lower_collectives import generate_row_scatter_cuda_kernel
 
     rs_plan = generate_row_scatter_cuda_kernel(
       loop,
@@ -2150,13 +2150,14 @@ class CudaPlanner(DevicePlanner):
       disjoint_ro=disjoint_ro,
       written_set=written_set,
       sm_count=0 if self.profile is None else self.profile.num_compute_units,
+      target=self.profile,
     )
     if rs_plan is not None:
       return _finish(rs_plan)
     if loop.block_scatter is not None:
-      from .monoid_reduce_gpu import generate_block_scatter_cuda_kernel
+      from .kernel_lower_collectives import generate_block_scatter_cuda_kernel
 
-      bsc_plan = generate_block_scatter_cuda_kernel(loop, free, em, PRELUDE)
+      bsc_plan = generate_block_scatter_cuda_kernel(loop, free, em, PRELUDE, target=self.profile)
       if bsc_plan is not None:
         return _finish(bsc_plan)
     gs = match_grid_stride_map(loop)

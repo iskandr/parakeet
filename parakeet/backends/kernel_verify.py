@@ -34,7 +34,9 @@ from .kernel_ir import (
   PageCounterBarrier,
   ReturnGuard,
   RingPipeline,
+  ScalarArg,
   ScopeGuard,
+  SharedArrayDecl,
   TensorMapArg,
   TileContract,
   TmaLoad,
@@ -635,10 +637,19 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
       f"{lc.threads_per_block * lc.max_regs_per_thread} exceeds SM register file ({regs_per_sm})",
     )
 
-  # Sum declared SharedStages & ResidentScratch SMEM
+  # Sum declared SharedStages, SharedArrayDecls & MbarrierChannels SMEM
   stage_smem_bytes = sum(st.static_bytes for st in fn.shared_stages)
+  static_arr_smem_bytes = sum(st.byte_size for st in walk_kernel_stmts(fn.body) if isinstance(st, SharedArrayDecl))
   mbar_smem_bytes = ((sum(max(1, ch.stages) for ch in fn.mbarrier_channels) * 8) + 15) & ~15
-  declared_total_smem = max(lc.total_smem_bytes, stage_smem_bytes + mbar_smem_bytes)
+  declared_total_smem = max(lc.total_smem_bytes, stage_smem_bytes + static_arr_smem_bytes + mbar_smem_bytes)
+
+  # Float64 target capability check (e.g. Apple Metal lacks float64)
+  if target is not None and not target.supports_float64:
+    for p in fn.params:
+      if isinstance(p, ScalarArg) and p.scalar_type.name == "float64":
+        _err(errors, fn, "unsupported_float64_param", f"ScalarArg `{p.name}` uses float64 unsupported on {target.name}")
+      elif isinstance(p, BufferArg) and p.elt_type.name == "float64":
+        _err(errors, fn, "unsupported_float64_param", f"BufferArg `{p.name}` uses float64 unsupported on {target.name}")
 
   if target is not None and target.is_gpu:
     smem_limit = target.effective_shared_mem_bytes(optin=True)

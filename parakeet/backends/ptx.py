@@ -32,7 +32,7 @@ from ..transforms.tiling import FoldMonoidInfo, analyze_fold_monoid
 from .cfamily import defined_vars, used_vars
 from .device import KernelPlan
 from .gpu_schedule import choose_l2_swizzle_group, emit_ptx_snake_tile_coords
-from .monoid_reduce_gpu import (
+from .kernel_lower_collectives import (
   CUDA_ATOMIC_CAS_TYPES,
   CUDA_ATOMIC_INT_TYPES,
   canonical_atomic_op,

@@ -212,8 +212,17 @@ def _collect_sample_kernels(
       par.parfor(_pair, n_pairs)
       return out
 
+    @par.jit(backend="cuda")
+    def _collectives_filter_scatter(xv, idx):
+      s = par.reduce(lambda a, b: a + b, xv, init=np.float32(0.0))
+      kept = xv[xv > np.float32(0.0)]
+      bins = par.scatter_reduce(8, idx, xv, init=np.float32(0.0), op=lambda a, b: a + b)
+      return s, kept, bins
+
     sa_i = np.zeros((4, 8), dtype=np.int64)
     sb_i = np.zeros((4, 8), dtype=np.int64)
+    xv_1d = rng.standard_normal(512).astype(np.float32)
+    idx_1d = rng.integers(0, 8, size=512, dtype=np.int64)
 
     cuda_sources: list[tuple[str, str]] = [
       (
@@ -229,6 +238,7 @@ def _collect_sample_kernels(
         ("reduce_scan", _reduce_scan, (x,)),
         ("online_lse", _online_lse, (a, b, a)),
         ("kernel_ir_block_resident_wf", _block_resident_wavefront, (sa_i, sb_i)),
+        ("kernel_ir_collectives", _collectives_filter_scatter, (xv_1d, idx_1d)),
       ):
         spec = fn.specialize(*args)
         for idx, k in enumerate(spec.module.kernels):
