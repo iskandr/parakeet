@@ -432,10 +432,30 @@ def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
   return errors
 
 
+def audit_megakernel_barriers() -> list[str]:
+  """Statically verify persistent megakernel epoch barriers pair GPU-scope acquire/release
+  fences with monotonic generation counters and explicit persistent residency clamping."""
+  from . import gpu_megakernel as mk_mod
+
+  errors: list[str] = []
+  helper = mk_mod.emit_persistent_epoch_barrier_helpers()
+  if "fence.acq_rel.gpu;" not in helper:
+    errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing `fence.acq_rel.gpu;`")
+  if "ld.global.acquire.gpu.b32" not in helper:
+    errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing GPU-scope acquire load")
+  if "atomicAdd(arrive_ctr" not in helper or "atomicExch(epoch_gen, next_gen)" not in helper:
+    errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing atomic arrival/generation handoff")
+  sample = mk_mod.emit_persistent_iterative_megakernel("audit_mk", ["(void)parakeet_tid;"], max_resident_ctas=64)
+  if "gridDim.x <= 64u" not in sample or "if (parakeet_cta >= parakeet_n_ctas) return;" not in sample:
+    errors.append("gpu_megakernel.emit_persistent_iterative_megakernel missing persistent residency CTA clamp")
+  return errors
+
+
 def audit_gpu_backends(root_dir: Path | None = None) -> list[str]:
-  """Run all static GPU, inline-PTX, Blackwell, prelude-trim, and CUDA runtime ABI audits."""
+  """Run all static GPU, inline-PTX, Blackwell, prelude-trim, megakernel, and CUDA runtime ABI audits."""
   return [
     *audit_cuda_prelude_trim(),
     *audit_cuda_rt_abi(),
     *audit_inline_ptx_and_blackwell(root_dir),
+    *audit_megakernel_barriers(),
   ]
