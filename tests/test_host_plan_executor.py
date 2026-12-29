@@ -15,14 +15,17 @@ from parakeet.syntax.ops import I
 
 
 def test_host_plan_executor_builds_in_core_and_runs_zero_gcc(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
-  monkeypatch.setenv("PARAKEET_CACHE_DIR", str(tmp_path / "cache"))
+  import parakeet as par
+
+  isolated_cache = tmp_path / "cache"
+  monkeypatch.setenv("PARAKEET_CACHE_DIR", str(isolated_cache))
+  monkeypatch.setattr(par.config, "cache_dir", str(isolated_cache))
   hpe._reset_host_plan_executor_cache()
   try:
-    import parakeet as par
-
     lib, so_path = hpe.load_host_plan_executor(force_rebuild=True)
     assert so_path.exists()
     assert so_path.parent == toolchain.core_cache_dir()
+    assert so_path.parent == isolated_cache / "core"
     assert lib.parakeet_exec_abi_version() == 1
     assert lib.parakeet_exec_op_sizeof() == ctypes.sizeof(hpe.ParakeetExecOp)
 
