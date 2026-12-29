@@ -105,14 +105,18 @@ def test_modern_mma_multi_slab_128b_layout_math():
   )
   assert sk_dw == 17 and lf_dw is True and grid_dw == 9 * 17
 
-  # Auto policy promotes Blackwell SM100a tcgen05 for GEMM (m>=64, n>=64, k>=32) but keeps FlashAttention & SM90a on wmma
+  # Auto policy promotes verified Hopper SM90a wgmma & Blackwell SM100a tcgen05 for GEMM
+  # (m>=64, n>=64, k>=32; gated on uses_tma in tiled_gpu) while keeping FlashAttention & tiny shapes on wmma.
   sm100 = TargetProfile.for_cuda_arch((10, 0), sm_count=148, tensor_cores=True)
   sm90 = TargetProfile.for_cuda_arch((9, 0), sm_count=132, tensor_cores=True)
   assert select_cuda_matrix_unit_backend(sm100, "float16", workload="gemm") == "tcgen05"
   assert select_cuda_matrix_unit_backend(sm100, "float32", workload="gemm") == "tcgen05"
   assert select_cuda_matrix_unit_backend(sm100, "float32", m_hi=32, n_hi=128, k_hi=128, workload="gemm") is None
   assert select_cuda_matrix_unit_backend(sm100, "float32", workload="flash") is None
-  assert select_cuda_matrix_unit_backend(sm90, "float16", workload="gemm") is None
+  assert select_cuda_matrix_unit_backend(sm90, "float16", workload="gemm") == "wgmma"
+  assert select_cuda_matrix_unit_backend(sm90, "float32", workload="gemm") == "wgmma"
+  assert select_cuda_matrix_unit_backend(sm90, "float32", m_hi=32, n_hi=128, k_hi=128, workload="gemm") is None
+  assert select_cuda_matrix_unit_backend(sm90, "float32", workload="flash") is None
 
 
 def test_codegen_ws_tma_multi_slab_overlapped_wgmma_and_tcgen05_tfloat32():
@@ -315,3 +319,45 @@ def test_cuda_rt_eager_graph_replay_packs_tma_dptrs_and_large_tma_cache():
   sk_start = src.index("ws_need > rt->pool->sk_ws_cap")
   sk_snip = src[sk_start : sk_start + 300]
   assert "gp->ready = 0" in sk_snip
+
+
+def test_hopper_auto_promotes_ws_tma_wgmma_and_keeps_tf32_nn_on_wmma(monkeypatch):
+  """On Hopper SM90a in default auto mode: FP16 NN and TF32 NT (uses_tma=True) promote to
+  WS-TMA wgmma, while TF32 NN (no hardware MN-major SMEM in wgmma.tf32 -> uses_tma=False)
+  falls through cleanly to TargetProfile-adapted mma.sync (wmma)."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  monkeypatch.delenv("PARAKEET_CUDA_MODERN_MMA", raising=False)
+  _reset_cuda_backend()
+  dev = CudaDevice.get()
+  orig_profile = dev.profile
+  dev.profile = TargetProfile.for_cuda_arch((9, 0), sm_count=132, tensor_cores=True)
+  try:
+
+    @par.jit
+    def mm(a, b):
+      return a @ b
+
+    @par.jit
+    def mm_nt(a, b):
+      return a @ b.T
+
+    a16 = np.zeros((256, 256), dtype=np.float16)
+    b16 = np.zeros((256, 256), dtype=np.float16)
+    a32 = np.zeros((256, 256), dtype=np.float32)
+    b32 = np.zeros((256, 256), dtype=np.float32)
+
+    with par.options(backend="cuda", blas=False, tensor_cores=False, device_threshold=1, device_fallback="error"):
+      kp_f16 = mm.specialize(a16, b16).module.kernels[0].device
+      assert kp_f16.extra["tiled"]["matrix_unit"] == "wgmma"
+      assert kp_f16.extra["tiled"]["uses_tma"] is True
+
+    with par.options(backend="cuda", blas=False, tensor_cores=True, device_threshold=1, device_fallback="error"):
+      kp_f32_nn = mm.specialize(a32, b32).module.kernels[0].device
+      assert kp_f32_nn.extra["tiled"]["matrix_unit"] == "wmma"
+
+      kp_f32_nt = mm_nt.specialize(a32, b32).module.kernels[0].device
+      assert kp_f32_nt.extra["tiled"]["matrix_unit"] == "wgmma"
+      assert kp_f32_nt.extra["tiled"]["uses_tma"] is True
+  finally:
+    dev.profile = orig_profile
+    _reset_cuda_backend()

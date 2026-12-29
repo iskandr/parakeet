@@ -417,13 +417,18 @@ def test_codegen_sm90a_wgmma_sm100a_tcgen05_sm80_unchanged_and_semirings():
   assert "tcgen05." not in trimmed80
   assert "parakeet_make_smem_desc" not in trimmed80
 
-  # Default (allow_modern_mma=None, env unset): SM90a stays on WMMA until H100 verified;
-  # SM100a auto-promotes verified WS-TMA tcgen05 (warp_specialized=None/True) while keeping
-  # non-TMA (warp_specialized=False) on TargetProfile-adapted WMMA.
+  # Default (allow_modern_mma=None, env unset): both SM90a (wgmma) and SM100a (tcgen05)
+  # auto-promote verified WS-TMA paths (warp_specialized=None/True) while keeping non-TMA
+  # (warp_specialized=False) on TargetProfile-adapted WMMA.
+  kp90_nonws = generate_tiled_gpu_kernel(
+    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False, warp_specialized=False
+  )
+  assert kp90_nonws is not None and kp90_nonws.extra["tiled"]["matrix_unit"] == "wmma"
   kp90_def = generate_tiled_gpu_kernel(
     loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False, warp_specialized=None
   )
-  assert kp90_def is not None and kp90_def.extra["tiled"]["matrix_unit"] == "wmma"
+  assert kp90_def is not None and kp90_def.extra["tiled"]["matrix_unit"] == "wgmma"
+  assert kp90_def.extra["tiled"]["uses_tma"] is True
   kp100_nonws = generate_tiled_gpu_kernel(
     loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm100, allow_blas=False, warp_specialized=False
   )

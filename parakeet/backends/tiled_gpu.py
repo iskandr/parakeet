@@ -5711,7 +5711,7 @@ def generate_tiled_gpu_kernel(
               loop,
               plan,
               free,
-              em,
+              type(em)() if modern_mode == "auto" else em,
               prelude,
               row_idx,
               col_idx,
@@ -5748,7 +5748,7 @@ def generate_tiled_gpu_kernel(
               loop,
               plan,
               free,
-              em,
+              type(em)() if modern_mode == "auto" else em,
               prelude,
               row_idx,
               col_idx,
@@ -5760,22 +5760,27 @@ def generate_tiled_gpu_kernel(
               allow_blas=allow_blas,
               warp_specialized=modern_ws,
             )
-            kp.extra["tiled"]["variants"] = [
-              {
-                "bm": int(kp.extra["tiled"]["bm"]),
-                "bn": int(kp.extra["tiled"]["bn"]),
-                "bk": int(kp.extra["tiled"]["bk"]),
-                "threads": int(kp.extra["tiled"]["threads"]),
-                "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
-                "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
-                "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
-                "arch_accelerated": True,
-                "source": kp.source,
-                "compiled": None,
-              }
-            ]
-            return kp
+            # In "auto" mode, only promote Hopper wgmma when WS-TMA is active (verified
+            # 1.33x-2.47x faster on H100 across FP16/BF16 NN/NT/TN and TF32 NT/Split-K);
+            # TF32 NN/TN (no hardware MN-major SMEM in wgmma.tf32) and non-TMA prologues
+            # fall through cleanly to TargetProfile-adapted mma.sync + cp.async.
+            if modern_mode != "auto" or kp.extra["tiled"].get("uses_tma", False):
+              kp.extra["tiled"]["variants"] = [
+                {
+                  "bm": int(kp.extra["tiled"]["bm"]),
+                  "bn": int(kp.extra["tiled"]["bn"]),
+                  "bk": int(kp.extra["tiled"]["bk"]),
+                  "threads": int(kp.extra["tiled"]["threads"]),
+                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                  "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
+                  "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
+                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                  "arch_accelerated": True,
+                  "source": kp.source,
+                  "compiled": None,
+                }
+              ]
+              return kp
           if not has_wmma:
             return _generate_shared_tile_kernel(
               loop,

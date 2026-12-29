@@ -322,21 +322,21 @@ def select_cuda_matrix_unit_backend(
   pipeline with analytic ring buffers, Split-K, L2 swizzle, persistent CTA,
   and ``stmatrix``/TMA epilogues).
 
-  Real-silicon B200 (``sm_100a``) measurements established that our upgraded
-  warp-specialized TMA + multi-slab 128B (16B-atomic FP16/BF16 and 32B-atomic
-  TF32 ``SWIZZLE_128B_BASE32B``) + Lock-Free Split-K + hardware RTNE TF32
-  ``tcgen05`` GEMM pipeline matches cuBLASLt/``mma.sync`` TF32 rounding parity
-  to 3 significant digits (``6.61e-5`` vs ``6.62e-5`` at ``K=8192``) while
-  delivering 1.66x-4.52x speedups over ``mma.sync`` across FP16, TF32, fused
-  epilogues, and Split-K ``dW`` shapes.
+  Real-silicon B200 (``sm_100a``) and H100 (``sm_90a``) measurements established
+  that our warp-specialized TMA + multi-slab 128B (16B-atomic FP16/BF16 and
+  32B-atomic SM100a TF32 ``SWIZZLE_128B_BASE32B``) + Lock-Free Split-K + hardware
+  RTNE TF32 pipelines match cuBLASLt/``mma.sync`` TF32 rounding parity to 3
+  significant digits (``6.61e-5`` vs ``6.61e-5``/``6.62e-5`` at ``K=8192``) while
+  delivering 1.66x-4.52x speedups on B200 ``tcgen05`` and 1.33x-2.47x speedups on
+  H100 ``wgmma`` whenever WS-TMA is active (FP16/BF16 NN/NT/TN and TF32 NT/Split-K).
 
-  * In ``"auto"`` mode, Blackwell SM100a automatically dispatches GEMM
-    contractions (``workload == "gemm"``) with tile-friendly bounds
-    (``m >= 64, n >= 64, k >= 32`` or dynamic) to ``tcgen05``, while keeping
-    FlashAttention (``workload == "flash"``) and tiny shapes on ``mma.sync``.
-  * Hopper SM90a ``wgmma`` remains opt-in (``allow_modern_mma=True`` or
-    ``PARAKEET_CUDA_MODERN_MMA=1``) until real-silicon H100 verification
-    confirms matching speedups across the suite.
+  * In ``"auto"`` mode, both Blackwell SM100a (``tcgen05``) and Hopper SM90a
+    (``wgmma``) automatically dispatch GEMM contractions (``workload == "gemm"``)
+    with tile-friendly bounds (``m >= 64, n >= 64, k >= 32`` or dynamic);
+    ``tiled_gpu`` additionally requires ``uses_tma=True`` in ``"auto"`` mode so
+    Hopper TF32 NN/TN (which lack MN-major SMEM support in hardware) and non-TMA
+    prologues fall through cleanly to ``mma.sync``.
+  * FlashAttention (``workload == "flash"``) and tiny shapes stay on ``mma.sync``.
   """
   mode = cuda_modern_mma_mode(allow_modern_mma)
   if mode == "off":
@@ -346,12 +346,12 @@ def select_cuda_matrix_unit_backend(
     return None
   if mode == "on":
     return kind
-  # Auto policy: promote verified Blackwell tcgen05 on GEMMs; keep FlashAttention and
-  # tiny shapes on TargetProfile-adapted mma.sync.
+  # Auto policy: promote verified Hopper wgmma and Blackwell tcgen05 on GEMMs
+  # (gated on uses_tma=True in tiled_gpu); keep FlashAttention and tiny shapes on mma.sync.
   _ = batch_hi
-  if kind == "tcgen05" and workload == "gemm":
+  if kind in ("tcgen05", "wgmma") and workload == "gemm":
     if (m_hi is None or m_hi >= 64) and (n_hi is None or n_hi >= 64) and (k_hi is None or k_hi >= 32):
-      return "tcgen05"
+      return kind
   return None
 
 
