@@ -58,14 +58,16 @@ from .device import (
   untouched_regions,
 )
 from .gpu_schedule import GilbertLutCache, GilbertLutEntry, cuda_sm_occupancy_limits, select_tiled_variant_py
-from .monoidal_gpu import generate_monoidal_gpu_kernel
-from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
-from .tiled_gpu import (
-  BLOCK_THREADS,
+from .kernel_lower_collectives import (
   generate_column_reduce_cuda_kernel,
-  generate_tiled_gpu_kernel,
   generate_warp_reduce_cuda_kernel,
 )
+from .kernel_lower_tiled import (
+  BLOCK_THREADS,
+  generate_tiled_gpu_kernel,
+)
+from .monoidal_gpu import generate_monoidal_gpu_kernel
+from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
 
 BLOCK = 256
 

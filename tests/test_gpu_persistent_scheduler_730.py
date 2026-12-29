@@ -1727,7 +1727,7 @@ def test_pass2_kdesc_bk_abi_null_memset_sync_and_scheduler_metadata():
 
   # 4. scheduler metadata under scheduler_override='clc' reports actual emitted loop + clc_scaffold=True
   from parakeet.backends.cuda import PRELUDE, CudaEmitter
-  from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+  from parakeet.backends.kernel_lower_tiled import generate_tiled_gpu_kernel
   from parakeet.ndtypes import BufType, Float32
   from parakeet.syntax import ir
   from parakeet.syntax.ops import I

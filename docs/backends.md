@@ -224,18 +224,21 @@ Blackwell TMEM columns, `async_copy_kind`, `barrier_kind`, `supports_tma_store`,
   automatically selecting a dedicated non-cluster / non-TMA fallback kernel
   whenever odd dynamic tile grids or driver support disallow clustered TMA.
 * **Automatic Hopper `wgmma` & Blackwell `tcgen05` + TMEM pipelining (`PARAKEET_CUDA_MODERN_MMA=auto`):**
-  Default `"auto"` mode ([`select_cuda_matrix_unit_backend`](https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/gpu_modern_mma.py))
-  automatically promotes pipelined warp-specialized TMA with multi-slab 128B
-  swizzled staging (`CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B` on `sm_100a`),
-  hardware round-to-nearest-even TF32, overlapped `wgmma` / async `tcgen05`
-  mbarrier stages, Lock-Free Split-K, vectorized fused epilogues, and
-  monolithic CUDA Graph capture for 1-CTA WS-TMA and non-cluster fallback
-  kernels on eligible Blackwell (`sm_100a`) and Hopper (`sm_90a`) GEMMs,
-  falling back seamlessly to `TargetProfile`-adapted `mma.sync` / WMMA for
-  non-TMA prologues, FlashAttention, and small shapes. Override with
-  `PARAKEET_CUDA_MODERN_MMA=1` (force on) or `0` (force off); verified
-  statically with NVRTC + `ptxas` and numerically via lane-for-lane
-  `PARAKEET_CUDA_SIMULATE=1` execution.
+  Default `"auto"` mode ([`select_cuda_matrix_unit_backend`](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_tiled.py))
+  lowers through verified [`KernelIR`](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_ir.py)
+  (`kernel_verify.py`) and automatically promotes pipelined warp-specialized TMA
+  with multi-slab 128B swizzled staging (`CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B`
+  on `sm_100a`), hardware round-to-nearest-even TF32, overlapped `wgmma` / async
+  `tcgen05` mbarrier stages, persistent 2-stage TMEM accumulator ping-pong
+  (`acc_stages=2`) across multi-wave tiles, optional 2-SM `cta_group::2`
+  cluster execution with verified single-CTA fallback, Lock-Free Split-K,
+  vectorized fused epilogues, and monolithic CUDA Graph capture for 1-CTA
+  WS-TMA and non-cluster fallback kernels on eligible Blackwell (`sm_100a`) and
+  Hopper (`sm_90a`) GEMMs, falling back seamlessly to `TargetProfile`-adapted
+  `mma.sync` / WMMA for non-TMA prologues, FlashAttention, and small shapes.
+  Override with `PARAKEET_CUDA_MODERN_MMA=1` (force on) or `0` (force off);
+  verified statically with `verify_kernel_ir`, NVRTC + `ptxas`, and numerically
+  via lane-for-lane `PARAKEET_CUDA_SIMULATE=1` execution.
 * **TargetProfile persistent GPU megakernel fusion (`PARAKEET_CUDA_MEGAKERNEL=auto`):**
   [`parakeet/backends/gpu_megakernel.py`](https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/gpu_megakernel.py)
   plans persistent multi-stage GPU megakernels using per-architecture occupancy

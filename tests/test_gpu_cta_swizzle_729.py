@@ -868,7 +868,7 @@ def test_ptx_shared_tile_entry_snake_swizzle_verify_ptx(monkeypatch):
 def test_metal_tiled_kernel_emits_snake_swizzle(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   from parakeet.backends.metal import PRELUDE as METAL_PRELUDE, MetalEmitter
-  from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+  from parakeet.backends.kernel_lower_tiled import generate_tiled_gpu_kernel
 
   @par.jit
   def mm(a, b):

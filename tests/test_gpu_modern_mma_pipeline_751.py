@@ -13,7 +13,7 @@ import pytest
 import parakeet as par
 from parakeet.backends.cuda import PRELUDE, CudaDevice, CudaEmitter, SimulatorDriver, _SimTmaDesc
 from parakeet.backends.gpu_layout import SwizzleSpec
-from parakeet.backends.gpu_modern_mma import (
+from parakeet.backends.kernel_lower_tiled import (
   SMEM_DESC_SWIZZLE_128B,
   SMEM_DESC_SWIZZLE_128B_32B,
   WgmmaSmemDesc,
@@ -23,6 +23,7 @@ from parakeet.backends.gpu_modern_mma import (
   emit_tcgen05_cuda_kernel,
   emit_wgmma_cuda_kernel,
   encode_smem_matrix_desc,
+  generate_tiled_gpu_kernel,
   select_cuda_matrix_unit_backend,
 )
 from parakeet.backends.gpu_schedule import select_tiled_variant_py
@@ -31,7 +32,6 @@ from parakeet.backends.gpu_tma import (
   CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B,
   validate_tma_descriptor_args,
 )
-from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
 from parakeet.ndtypes import BFloat16, Float16, Float32
 from parakeet.target import TargetProfile
 from parakeet.transforms.contraction_layout import match_matrix_unit_plan
@@ -499,3 +499,183 @@ def test_native_cuda_rt_splitk_atomic_fallback_propagates_capped_grid():
   err_k = (ctypes.c_int32 * 4)()
   stats = (ctypes.c_int64 * 7)()
   rt.lib.parakeet_cu_end_call(None, None, 0, stats, ctypes.byref(n_err), err_k)
+
+
+def test_tcgen05_2stage_tmem_pingpong_codegen_and_kernel_ir_verify():
+  """#751 Phase 2 + #761 Step 1C: Blackwell persistent WS-TMA tcgen05 emits verified
+  2-stage TMEM accumulator ping-pong (acc_stages=2) with KernelIR TmemAlloc/Dealloc parity."""
+  from parakeet.backends.kernel_ir import (
+    KernelFn,
+    TileContract,
+    TmemAlloc,
+    TmemDealloc,
+    WarpSpecialize,
+    walk_kernel_stmts,
+  )
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+
+  sm100 = TargetProfile.for_cuda_arch((10, 0), sm_count=2, tensor_cores=True)
+  loop, free = _build_gemm_loop(Float16, m_const=512, n_const=256, k_const=128)
+  mm = match_matrix_unit_plan(loop.shared_tile)
+  assert mm is not None
+
+  kp = emit_tcgen05_cuda_kernel(
+    loop,
+    loop.shared_tile,
+    free,
+    CudaEmitter(),
+    PRELUDE,
+    *mm,
+    profile=sm100,
+    mma_dtype="float16",
+    allow_blas=False,
+    warp_specialized=True,
+    persistent_tiles=True,
+  )
+  tm = kp.extra["tiled"]
+  assert tm["matrix_unit"] == "tcgen05"
+  assert tm["uses_tma"] is True
+  assert tm["acc_stages"] == 2
+  assert tm["tmem_columns_used"] == 2 * tm["acc_stage_stride_cols"]
+  assert tm["persistent_mode"] == 1
+  assert tm["scheduler"] == "static_persistent"
+  assert tm["cluster_shape"] == (1, 1)
+  for tok in (
+    "PARAKEET_ACC_STAGES = 2",
+    "parakeet_tmem_sim[2]",
+    "parakeet_acc_full_mbar[2]",
+    "parakeet_acc_empty_mbar[2]",
+    "parakeet_acc_full_mbar[parakeet_acc_stage]",
+    "parakeet_acc_empty_mbar[parakeet_acc_stage]",
+    "parakeet_tmem_base + (unsigned int)parakeet_acc_stage * PARAKEET_ACC_STAGE_STRIDE_COLS",
+  ):
+    assert tok in kp.source, f"missing 2-stage TMEM ping-pong token: {tok}"
+
+  kfn = kp.extra.get("kernel_fn")
+  assert isinstance(kfn, KernelFn)
+  verify_kernel_ir(kfn)
+  stmts = list(walk_kernel_stmts(kfn.body))
+  tmem_allocs = [s for s in stmts if isinstance(s, TmemAlloc)]
+  tmem_deallocs = [s for s in stmts if isinstance(s, TmemDealloc)]
+  assert len(tmem_allocs) == 1 and tmem_allocs[0].acc_stages == 2
+  assert len(tmem_deallocs) == 1
+  assert any(isinstance(s, TileContract) and s.atom_kind == "tcgen05" for s in stmts)
+  assert any(isinstance(s, WarpSpecialize) for s in stmts)
+
+
+@_SKIP_NON_POSIX
+def test_cuda_sim_tcgen05_2stage_tmem_pingpong_parity(monkeypatch):
+  """End-to-end C++17 SimulatorDriver verification of 2-stage TMEM accumulator ping-pong
+  across multi-wave persistent grids (wrapping acc_stage 0 -> 1 -> 0 -> 1 with phase flips)
+  and fused GELU epilogues."""
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  monkeypatch.setenv("PARAKEET_CUDA_MODERN_MMA", "1")
+  monkeypatch.setenv("PARAKEET_CUDA_TCGEN05_PINGPONG", "1")
+  _reset_cuda_backend()
+  dev = CudaDevice.get()
+  orig_profile = dev.profile
+  # sm_count=2 with 512x256 (4x2 = 8 tiles) -> 4 tiles/CTA, wrapping acc_stages=2 twice!
+  dev.profile = TargetProfile.for_cuda_arch((10, 0), sm_count=2, tensor_cores=True)
+  try:
+    rng = np.random.default_rng(7512)
+    opts = dict(backend="cuda", device_threshold=1, device_fallback="error", blas=False, tensor_cores=True)
+
+    @par.jit
+    def gemm_f16_pp(a, b):
+      return a @ b
+
+    @par.jit
+    def gemm_f16_gelu_pp(a, b):
+      x = (a @ b).astype(np.float32)
+      g = 0.5 * x * (1.0 + np.tanh(0.79788456 * (x + 0.044715 * x * x * x)))
+      return g.astype(np.float16)
+
+    # 1. 384x256 (3x2 = 6 tiles, odd M-tile count -> non-clustered -> auto 2-stage TMEM ping-pong!)
+    a16 = (rng.standard_normal((384, 192)) * 0.1).astype(np.float16)
+    b16 = (rng.standard_normal((192, 256)) * 0.1).astype(np.float16)
+    with par.options(**opts):
+      spec = gemm_f16_pp.specialize(a16, b16)
+      kp = spec.module.kernels[0].device
+      assert kp.extra["tiled"]["matrix_unit"] == "tcgen05"
+      assert kp.extra["tiled"]["acc_stages"] == 2
+      assert kp.extra["tiled"]["persistent_mode"] == 1
+      got = np.asarray(gemm_f16_pp(a16, b16))
+    ref = (a16.astype(np.float32) @ b16.astype(np.float32)).astype(np.float16)
+    np.testing.assert_allclose(got.astype(np.float32), ref.astype(np.float32), rtol=2e-2, atol=2e-2)
+
+    # 2. Fused FP16 GEMM + GELU with 384x256 (3 tiles/CTA wrapping acc_stages=2)
+    a16g = (rng.standard_normal((384, 128)) * 0.1).astype(np.float16)
+    b16g = (rng.standard_normal((128, 256)) * 0.1).astype(np.float16)
+    with par.options(**opts):
+      specg = gemm_f16_gelu_pp.specialize(a16g, b16g)
+      kpg = specg.module.kernels[0].device
+      assert kpg.extra["tiled"]["matrix_unit"] == "tcgen05"
+      assert kpg.extra["tiled"]["acc_stages"] == 2
+      assert kpg.extra["tiled"]["persistent_mode"] == 1
+      gotg = np.asarray(gemm_f16_gelu_pp(a16g, b16g))
+    xg = a16g.astype(np.float32) @ b16g.astype(np.float32)
+    refg = (0.5 * xg * (1.0 + np.tanh(0.79788456 * (xg + 0.044715 * xg * xg * xg)))).astype(np.float16)
+    np.testing.assert_allclose(gotg.astype(np.float32), refg.astype(np.float32), rtol=2e-2, atol=2e-2)
+  finally:
+    dev.profile = orig_profile
+    _reset_cuda_backend()
+
+
+def test_tiled_kernel_ir_verification_attached_across_all_paths():
+  """Verify every tiled lowering path (SIMT, Metal, WMMA, WGMMA, tcgen05 1-CTA/2-CTA)
+  attaches a statically verified KernelFn (plus recursively verified fallback_variant)."""
+  from parakeet.backends.kernel_ir import KernelFn
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+  from parakeet.backends.metal import PRELUDE as METAL_PRELUDE
+  from parakeet.backends.metal import MetalEmitter
+
+  sm80 = TargetProfile.for_cuda_arch((8, 0), sm_count=80, tensor_cores=True)
+  sm90 = TargetProfile.for_cuda_arch((9, 0), sm_count=132, tensor_cores=True)
+  sm100 = TargetProfile.for_cuda_arch((10, 0), sm_count=148, tensor_cores=True)
+  metal = TargetProfile.for_device("metal", 256 * 1024)
+
+  loop_f16, free_f16 = _build_gemm_loop(Float16, m_const=256, n_const=128, k_const=128)
+  loop_f32, free_f32 = _build_gemm_loop(Float32, m_const=128, n_const=128, k_const=64)
+  loop_mp, free_mp = _build_gemm_loop(Float32, min_plus_semiring=True)
+
+  cases = [
+    generate_tiled_gpu_kernel(loop_mp, free_mp, "cuda", CudaEmitter(), PRELUDE, profile=sm80, allow_blas=False),
+    generate_tiled_gpu_kernel(
+      loop_f32, free_f32, "metal", MetalEmitter(), METAL_PRELUDE, profile=metal, allow_blas=False
+    ),
+    generate_tiled_gpu_kernel(loop_f16, free_f16, "cuda", CudaEmitter(), PRELUDE, profile=sm80, allow_blas=False),
+    generate_tiled_gpu_kernel(
+      loop_f16,
+      free_f16,
+      "cuda",
+      CudaEmitter(),
+      PRELUDE,
+      profile=sm90,
+      allow_blas=False,
+      warp_specialized=True,
+      allow_modern_mma=True,
+    ),
+    generate_tiled_gpu_kernel(
+      loop_f16,
+      free_f16,
+      "cuda",
+      CudaEmitter(),
+      PRELUDE,
+      profile=sm100,
+      allow_blas=False,
+      warp_specialized=True,
+      allow_modern_mma=True,
+      allow_2sm=True,
+    ),
+  ]
+  for kp in cases:
+    assert kp is not None
+    kfn = kp.extra.get("kernel_fn")
+    assert isinstance(kfn, KernelFn)
+    verify_kernel_ir(kfn)
+  # 2-SM Blackwell kernel must carry a recursively verified non-cluster cta_group=1 fallback_variant
+  kfn_2sm = cases[-1].extra["kernel_fn"]
+  assert kfn_2sm.launch_contract.cta_group == 2
+  assert kfn_2sm.fallback_variant is not None
+  assert kfn_2sm.fallback_variant.launch_contract.cta_group == 1
+  assert kfn_2sm.fallback_variant.launch_contract.cluster_shape == (1, 1, 1)

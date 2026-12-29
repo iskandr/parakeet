@@ -19,7 +19,7 @@ from parakeet.backends.cuda import CudaDevice, CudaEmitter, PRELUDE, SimulatorDr
 from parakeet.backends.dense_layout import attach_low_precision_gemm
 from parakeet.backends.device import KernelPlan
 from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
-from parakeet.backends.tiled_gpu import _swizzle_col_expr, generate_tiled_gpu_kernel
+from parakeet.backends.kernel_lower_tiled import _swizzle_col_expr, generate_tiled_gpu_kernel
 from parakeet.ndtypes import BFloat16, BufType, Float16, Float32
 from parakeet.syntax import ir
 from parakeet.syntax.ops import I

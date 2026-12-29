@@ -1182,9 +1182,12 @@ def emit_warp_specialized_tma_pipeline(
   emit_scheduler: Callable[[str], None] | None = None,
   emit_before_compute: Callable[[str], None] | None = None,
   emit_after_compute: Callable[[str], None] | None = None,
+  emit_tile_coords: Callable[[str, str], None] | None = None,
   async_empty_commit: bool = False,
   async_acc_commit: bool = False,
   acc_stages: int = 1,
+  persistent_tiles: bool = False,
+  total_tiles_expr: str = "1LL",
   k_start_expr: str = "0LL",
   k_end_expr: str = "parakeet_K",
   k_var: str = "parakeet_k0",
@@ -1194,7 +1197,8 @@ def emit_warp_specialized_tma_pipeline(
   pad: str = "  ",
 ) -> None:
   """Emit a complete SM90/SM100 warp-specialized TMA producer/consumer/epilogue
-  circular ``mbarrier`` pipeline.
+  circular ``mbarrier`` pipeline, with optional persistent multi-tile 2-stage
+  TMEM accumulator ping-pong (``persistent_tiles=True, acc_stages >= 2``).
 
   Works uniformly for arbitrary ``SharedTilePlan`` compute payloads (Tensor Core
   GEMM, custom semirings, fused epilogues) AND ``MonoidalTilePlan`` streaming
@@ -1204,6 +1208,9 @@ def emit_warp_specialized_tma_pipeline(
     raise ValueError("emit_warp_specialized_tma_pipeline requires a specialized WarpRolePlan")
   s_in = max(2, int(in_stages))
   sa = max(1, int(acc_stages))
+  use_persistent_tmem = bool(persistent_tiles and warp_roles.uses_tmem)
+  if use_persistent_tmem and emit_tile_coords is None:
+    raise ValueError("emit_warp_specialized_tma_pipeline with persistent_tiles=True requires emit_tile_coords")
   tx_bytes = cluster.tma_expected_tx_bytes(*(op.stage_bytes for op in operands))
 
   if emit_decls:
@@ -1262,6 +1269,46 @@ def emit_warp_specialized_tma_pipeline(
   else:
     lines.append(f"{pad}__syncthreads();")
 
+  full_mask_k = (1 << (cluster.cluster_m * cluster.cluster_n)) - 1
+
+  def _emit_producer_k_loop(p: str) -> None:
+    lines.append(f"{p}for ({idx_t} {k_var} = {k_start_expr}; {k_var} < {k_end_expr}; {k_var} += {step}) {{")
+    lines.append(f"{p}  if (parakeet_prod_iter >= {s_in}) {{")
+    lines.append(f"{p}    parakeet_mbarrier_wait(&{mbar_prefix}_empty_mbar[parakeet_prod_stage], parakeet_prod_phase);")
+    lines.append(f"{p}  }}")
+    lines.append(f"{p}  parakeet_mbarrier_expect_tx(&{mbar_prefix}_full_mbar[parakeet_prod_stage], {tx_bytes}u);")
+    for op in operands:
+      dst_smem = op.smem_stage_expr("parakeet_prod_stage")
+      c0 = op.coord0_expr(k_var)
+      c1 = op.coord1_expr(k_var)
+      mbar_ptr = f"&{mbar_prefix}_full_mbar[parakeet_prod_stage]"
+      if op.side == "row" and has_mcast_row:
+        lines.append(f"{p}  if (parakeet_cta_n == 0u) {{")
+        lines.append(
+          f"{p}    parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, parakeet_mcast_row);"
+        )
+        lines.append(f"{p}  }}")
+      elif op.side == "col" and has_mcast_col:
+        lines.append(f"{p}  if (parakeet_cta_m == 0u) {{")
+        lines.append(
+          f"{p}    parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, parakeet_mcast_col);"
+        )
+        lines.append(f"{p}  }}")
+      elif op.side == "k" and has_mcast_k:
+        lines.append(f"{p}  if (parakeet_cta_rank == 0u) {{")
+        lines.append(
+          f"{p}    parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, (unsigned short){full_mask_k}u);"
+        )
+        lines.append(f"{p}  }}")
+      else:
+        lines.append(f"{p}  parakeet_tma_load_2d({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr});")
+    lines.append(f"{p}  ++parakeet_prod_iter;")
+    lines.append(f"{p}  if (++parakeet_prod_stage == {s_in}) {{")
+    lines.append(f"{p}    parakeet_prod_stage = 0;")
+    lines.append(f"{p}    if (parakeet_prod_iter > {s_in}) parakeet_prod_phase ^= 1u;")
+    lines.append(f"{p}  }}")
+    lines.append(f"{p}}}")
+
   def _emit_producer_loop(p: str) -> None:
     lines.append(f"{p}if (parakeet_warp_id == {prod_lo} && parakeet_elect_one_sync()) {{")
     lines.append(f"{p}  int parakeet_prod_stage = 0;")
@@ -1269,7 +1316,6 @@ def emit_warp_specialized_tma_pipeline(
     lines.append(f"{p}  int parakeet_prod_iter = 0;")
     base_mask_a = sum(1 << (n * cluster.cluster_m) for n in range(cluster.cluster_n))
     base_mask_b = (1 << cluster.cluster_m) - 1
-    full_mask_k = (1 << (cluster.cluster_m * cluster.cluster_n)) - 1
     if has_mcast_row:
       lines.append(
         f"{p}  const unsigned short parakeet_mcast_row = (unsigned short)({base_mask_a}u << parakeet_cta_m);"
@@ -1278,49 +1324,20 @@ def emit_warp_specialized_tma_pipeline(
       lines.append(
         f"{p}  const unsigned short parakeet_mcast_col = (unsigned short)({base_mask_b}u << (parakeet_cta_n * {cluster.cluster_m}u));"
       )
-    lines.append(f"{p}  for ({idx_t} {k_var} = {k_start_expr}; {k_var} < {k_end_expr}; {k_var} += {step}) {{")
-    lines.append(f"{p}    if (parakeet_prod_iter >= {s_in}) {{")
-    lines.append(
-      f"{p}      parakeet_mbarrier_wait(&{mbar_prefix}_empty_mbar[parakeet_prod_stage], parakeet_prod_phase);"
-    )
-    lines.append(f"{p}    }}")
-    lines.append(f"{p}    parakeet_mbarrier_expect_tx(&{mbar_prefix}_full_mbar[parakeet_prod_stage], {tx_bytes}u);")
-    for op in operands:
-      dst_smem = op.smem_stage_expr("parakeet_prod_stage")
-      c0 = op.coord0_expr(k_var)
-      c1 = op.coord1_expr(k_var)
-      mbar_ptr = f"&{mbar_prefix}_full_mbar[parakeet_prod_stage]"
-      if op.side == "row" and has_mcast_row:
-        lines.append(f"{p}    if (parakeet_cta_n == 0u) {{")
-        lines.append(
-          f"{p}      parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, parakeet_mcast_row);"
-        )
-        lines.append(f"{p}    }}")
-      elif op.side == "col" and has_mcast_col:
-        lines.append(f"{p}    if (parakeet_cta_m == 0u) {{")
-        lines.append(
-          f"{p}      parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, parakeet_mcast_col);"
-        )
-        lines.append(f"{p}    }}")
-      elif op.side == "k" and has_mcast_k:
-        lines.append(f"{p}    if (parakeet_cta_rank == 0u) {{")
-        lines.append(
-          f"{p}      parakeet_tma_load_2d_mcast({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr}, (unsigned short){full_mask_k}u);"
-        )
-        lines.append(f"{p}    }}")
-      else:
-        lines.append(f"{p}    parakeet_tma_load_2d({dst_smem}, {op.tmap_param}, (int)({c0}), (int)({c1}), {mbar_ptr});")
-    lines.append(f"{p}    ++parakeet_prod_iter;")
-    lines.append(f"{p}    if (++parakeet_prod_stage == {s_in}) {{")
-    lines.append(f"{p}      parakeet_prod_stage = 0;")
-    lines.append(f"{p}      if (parakeet_prod_iter > {s_in}) parakeet_prod_phase ^= 1u;")
-    lines.append(f"{p}    }}")
-    lines.append(f"{p}  }}")
+    if use_persistent_tmem:
+      assert emit_tile_coords is not None
+      lines.append(
+        f"{p}  for ({idx_t} parakeet_tile_id = parakeet_blk; parakeet_tile_id < {total_tiles_expr}; "
+        f"parakeet_tile_id += ({idx_t})gridDim.x) {{"
+      )
+      emit_tile_coords("parakeet_tile_id", p + "    ")
+      _emit_producer_k_loop(p + "    ")
+      lines.append(f"{p}  }}")
+    else:
+      _emit_producer_k_loop(p + "  ")
     lines.append(f"{p}}}")
 
-  def _emit_consumer_loop(p: str) -> None:
-    lines.append(f"{p}int parakeet_cons_stage = 0;")
-    lines.append(f"{p}unsigned int parakeet_cons_phase = 0u;")
+  def _emit_consumer_k_loop(p: str) -> None:
     lines.append(f"{p}for ({idx_t} {k_var} = {k_start_expr}; {k_var} < {k_end_expr}; {k_var} += {step}) {{")
     lines.append(f"{p}  parakeet_mbarrier_wait(&{mbar_prefix}_full_mbar[parakeet_cons_stage], parakeet_cons_phase);")
     emit_compute("parakeet_cons_stage", k_var, p + "  ")
@@ -1347,30 +1364,97 @@ def emit_warp_specialized_tma_pipeline(
     lines.append(f"{p}  }}")
     lines.append(f"{p}}}")
 
+  def _emit_consumer_loop(p: str) -> None:
+    lines.append(f"{p}int parakeet_cons_stage = 0;")
+    lines.append(f"{p}unsigned int parakeet_cons_phase = 0u;")
+    _emit_consumer_k_loop(p)
+
   if warp_roles.uses_tmem:
     # SM100 Blackwell split: WG0 = high-reg epilogue, WG1 = low-reg (TMA producer + MMA + CLC scheduler)
     lines.append(f"{pad}if (parakeet_warp_id >= {epi_lo} && parakeet_warp_id < {epi_hi}) {{")
     if warp_roles.uses_setmaxnreg:
       lines.append(f"{pad}  parakeet_setmaxnreg_inc<{warp_roles.consumer_regs}>();")
-    lines.append(f"{pad}  parakeet_mbarrier_wait(&parakeet_acc_full_mbar[0], 0u);")
-    if emit_epilogue is not None:
-      emit_epilogue(pad + "  ")
-    lines.append(f"{pad}  __syncwarp();")
-    lines.append(f"{pad}  if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_empty_mbar[0]);")
+    if use_persistent_tmem:
+      assert emit_tile_coords is not None
+      lines.append(f"{pad}  int parakeet_acc_stage = 0;")
+      lines.append(f"{pad}  unsigned int parakeet_epi_phase = 0u;")
+      lines.append(
+        f"{pad}  for ({idx_t} parakeet_tile_id = parakeet_blk; parakeet_tile_id < {total_tiles_expr}; "
+        f"parakeet_tile_id += ({idx_t})gridDim.x) {{"
+      )
+      emit_tile_coords("parakeet_tile_id", pad + "    ")
+      lines.append(
+        f"{pad}    const unsigned int parakeet_tmem_stage_addr = parakeet_tmem_base "
+        "+ (unsigned int)parakeet_acc_stage * PARAKEET_ACC_STAGE_STRIDE_COLS;"
+      )
+      lines.append(f"{pad}    parakeet_mbarrier_wait(&parakeet_acc_full_mbar[parakeet_acc_stage], parakeet_epi_phase);")
+      if emit_epilogue is not None:
+        emit_epilogue(pad + "    ")
+      lines.append(f"{pad}    __syncwarp();")
+      lines.append(
+        f"{pad}    if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_empty_mbar[parakeet_acc_stage]);"
+      )
+      lines.append(f"{pad}    if (++parakeet_acc_stage == {sa}) {{")
+      lines.append(f"{pad}      parakeet_acc_stage = 0;")
+      lines.append(f"{pad}      parakeet_epi_phase ^= 1u;")
+      lines.append(f"{pad}    }}")
+      lines.append(f"{pad}  }}")
+    else:
+      lines.append(f"{pad}  parakeet_mbarrier_wait(&parakeet_acc_full_mbar[0], 0u);")
+      if emit_epilogue is not None:
+        emit_epilogue(pad + "  ")
+      lines.append(f"{pad}  __syncwarp();")
+      lines.append(f"{pad}  if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_empty_mbar[0]);")
     lines.append(f"{pad}}} else {{")
     if warp_roles.uses_setmaxnreg:
       lines.append(f"{pad}  parakeet_setmaxnreg_dec<{warp_roles.producer_regs}>();")
     lines.append(f"{pad}  if (parakeet_warp_id >= {prod_lo} && parakeet_warp_id < {prod_hi}) {{")
     _emit_producer_loop(pad + "    ")
     lines.append(f"{pad}  }} else if (parakeet_warp_id >= {comp_lo} && parakeet_warp_id < {comp_hi}) {{")
-    if emit_before_compute is not None:
-      emit_before_compute(pad + "    ")
-    _emit_consumer_loop(pad + "    ")
-    if emit_after_compute is not None:
-      emit_after_compute(pad + "    ")
-    if not async_acc_commit:
-      lines.append(f"{pad}    __syncwarp();")
-      lines.append(f"{pad}    if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_full_mbar[0]);")
+    if use_persistent_tmem:
+      lines.append(f"{pad}    int parakeet_cons_stage = 0;")
+      lines.append(f"{pad}    unsigned int parakeet_cons_phase = 0u;")
+      lines.append(f"{pad}    int parakeet_acc_stage = 0;")
+      lines.append(f"{pad}    unsigned int parakeet_acc_empty_phase = 0u;")
+      lines.append(f"{pad}    int parakeet_tile_iter = 0;")
+      lines.append(
+        f"{pad}    for ({idx_t} parakeet_tile_id = parakeet_blk; parakeet_tile_id < {total_tiles_expr}; "
+        f"parakeet_tile_id += ({idx_t})gridDim.x) {{"
+      )
+      lines.append(f"{pad}      if (parakeet_tile_iter >= {sa}) {{")
+      lines.append(
+        f"{pad}        parakeet_mbarrier_wait(&parakeet_acc_empty_mbar[parakeet_acc_stage], parakeet_acc_empty_phase);"
+      )
+      lines.append(f"{pad}      }}")
+      lines.append(
+        f"{pad}      const unsigned int parakeet_tmem_stage_addr = parakeet_tmem_base "
+        "+ (unsigned int)parakeet_acc_stage * PARAKEET_ACC_STAGE_STRIDE_COLS;"
+      )
+      if emit_before_compute is not None:
+        emit_before_compute(pad + "      ")
+      _emit_consumer_k_loop(pad + "      ")
+      if emit_after_compute is not None:
+        emit_after_compute(pad + "      ")
+      if not async_acc_commit:
+        lines.append(f"{pad}      __syncwarp();")
+        lines.append(
+          f"{pad}      if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_full_mbar[parakeet_acc_stage]);"
+        )
+      lines.append(f"{pad}      ++parakeet_tile_iter;")
+      lines.append(f"{pad}      if (++parakeet_acc_stage == {sa}) {{")
+      lines.append(f"{pad}        parakeet_acc_stage = 0;")
+      lines.append(f"{pad}        if (parakeet_tile_iter > {sa}) parakeet_acc_empty_phase ^= 1u;")
+      lines.append(f"{pad}      }}")
+      lines.append(f"{pad}    }}")
+    else:
+      if emit_before_compute is not None:
+        emit_before_compute(pad + "    ")
+      _emit_consumer_loop(pad + "    ")
+      if emit_after_compute is not None:
+        emit_after_compute(pad + "    ")
+      if not async_acc_commit:
+        lines.append(f"{pad}    __syncwarp();")
+        lines.append(f"{pad}    if (parakeet_elect_one_sync()) parakeet_mbarrier_arrive(&parakeet_acc_full_mbar[0]);")
     if warp_roles.scheduler_warps > 0:
       lines.append(f"{pad}  }} else if (parakeet_warp_id >= {sched_lo} && parakeet_warp_id < {sched_hi}) {{")
       if emit_scheduler is not None:

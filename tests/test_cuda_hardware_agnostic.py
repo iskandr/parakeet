@@ -25,8 +25,8 @@ import pytest
 
 import parakeet as par
 from parakeet.backends import cuda as cuda_mod
-from parakeet.backends import tiled_gpu
-from parakeet.backends.gpu_modern_mma import select_cuda_matrix_unit_backend
+from parakeet.backends import kernel_lower_tiled as tiled_gpu
+from parakeet.backends.kernel_lower_tiled import select_cuda_matrix_unit_backend
 
 
 def _cuda_usable() -> bool:

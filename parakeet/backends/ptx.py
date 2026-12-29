@@ -36,16 +36,16 @@ from .kernel_lower_collectives import (
   CUDA_ATOMIC_CAS_TYPES,
   CUDA_ATOMIC_INT_TYPES,
   canonical_atomic_op,
+  column_reduce_geometry,
+  hoist_warp_reduce_plan,
 )
-from .tiled_gpu import (
+from .kernel_lower_tiled import (
   BLOCK_THREADS,
   NTX,
   NTY,
   _collect_epilogue_before,
   _extract_unit_stride_load,
   _stage_prefers_dim0_fast,
-  column_reduce_geometry,
-  hoist_warp_reduce_plan,
 )
 
 _MAX_STATIC_SMEM_BYTES = 48 * 1024  # 48 KiB standard CUDA static shared-memory limit per CTA

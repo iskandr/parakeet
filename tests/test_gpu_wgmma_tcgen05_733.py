@@ -22,7 +22,7 @@ from parakeet.backends.cuda import (
   SimulatorDriver,
   _trim_cuda_prelude,
 )
-from parakeet.backends.gpu_modern_mma import (
+from parakeet.backends.kernel_lower_tiled import (
   SMEM_DESC_SWIZZLE_32B,
   SMEM_DESC_SWIZZLE_64B,
   SMEM_DESC_SWIZZLE_128B,
@@ -43,10 +43,10 @@ from parakeet.backends.gpu_modern_mma import (
   emit_wgmma_smem_desc_helper,
   encode_smem_matrix_desc,
   encode_tcgen05_inst_desc,
+  generate_tiled_gpu_kernel,
   select_modern_mma_kind,
 )
 from parakeet.backends.monoidal_gpu import generate_monoidal_gpu_kernel
-from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
 from parakeet.ndtypes import BFloat16, BufType, Float16, Float32
 from parakeet.syntax import ir
 from parakeet.syntax.ops import I
@@ -1189,7 +1189,7 @@ def test_tcgen05_fence_after_thread_sync_ordering_and_single_stage_tmem():
   """Verify PTX ISA §9.7.18.6.4.2 Example 2 ordering (mbarrier_wait -> tcgen05.fence::after_thread_sync
   -> tcgen05.ld -> tcgen05.wait::ld) in non-WS GEMM, warp-specialized GEMM, and both FlashAttention
   QK/PV helpers, and verify single-tile CTAs allocate exactly one TMEM accumulator stage."""
-  from parakeet.backends.gpu_modern_mma import emit_tcgen05_monoidal_qk_pv_helpers
+  from parakeet.backends.kernel_lower_tiled import emit_tcgen05_monoidal_qk_pv_helpers
 
   sm100 = TargetProfile.for_cuda_arch((10, 0), tensor_cores=True)
 

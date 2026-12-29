@@ -184,11 +184,15 @@ def _named_combine_stmts(
 # ---------------------------------------------------------------------------
 
 
+def column_reduce_geometry(plan: ir.ColumnReducePlan) -> tuple[int, int]:
+  return (32 if plan.partitions > 1 else 4), 256
+
+
 def build_column_reduce_kernel_fn(
   loop: ir.ParLoop,
   free: list[ir.Var],
   em: CFamilyEmitter,
-  column_reduce_geometry,
+  column_reduce_geometry_fn=None,
   *,
   target: TargetProfile | None = None,
 ) -> tuple[KernelFn, list[ir.Var], list[ir.Var], set[int]]:
@@ -200,7 +204,8 @@ def build_column_reduce_kernel_fn(
   infos = [analyze_fold_monoid(f, red_indices=red.index, red_shape=red.shape, red_body=red.body) for f in folds]
   has_unseeded = any(not info.has_safe_identity for info in infos)
 
-  cols, threads = column_reduce_geometry(plan)
+  geom_fn = column_reduce_geometry if column_reduce_geometry_fn is None else column_reduce_geometry_fn
+  cols, threads = geom_fn(plan)
   scalars = [v for v in free if not isinstance(v.type, BufType)]
   bufs = [v for v in free if isinstance(v.type, BufType)]
   for v in free:
@@ -300,19 +305,45 @@ def build_column_reduce_kernel_fn(
   if has_unseeded:
     inner_body.append(AssignStmt("parakeet_has", "1"))
 
-  loop_node: KernelStmt
+  loop_stmts: list[KernelStmt] = []
   if plan.partitions > 1:
+    # Contiguous row chunk per partition so each CTA sweeps contiguous rows in L2 for all combiners.
     dims = [em.expr(size) for size in red.shape]
-    count = " * ".join(f"({size})" for size in dims)
+    count = " * ".join(f"(long long)({size})" for size in dims)
     group = threads // cols
-    loop_node = ForLoop(
-      var="flat",
-      start=f"(blockIdx.x % {plan.partitions}) * {group} + tid / {cols}",
-      stop=count,
-      step=str(group * plan.partitions),
-      declare_var=True,
-      var_type=Int64,
-      body=(UnravelCoordsStmt("flat", tuple(red.index), tuple(red.shape)), *inner_body),
+    p_c = plan.partitions
+    loop_stmts.extend(
+      (
+        AssignStmt("parakeet_col_total", count, decl_type=Int64, const=True),
+        AssignStmt(
+          "parakeet_col_chunk",
+          f"(((parakeet_col_total + {p_c - 1}) / {p_c} + {group - 1}) / {group}) * {group}",
+          decl_type=Int64,
+          const=True,
+        ),
+        AssignStmt(
+          "parakeet_col_base",
+          f"(blockIdx.x % {p_c}) * parakeet_col_chunk",
+          decl_type=Int64,
+          const=True,
+        ),
+        AssignStmt(
+          "parakeet_col_end",
+          "(parakeet_col_base + parakeet_col_chunk < parakeet_col_total) "
+          "? (parakeet_col_base + parakeet_col_chunk) : parakeet_col_total",
+          decl_type=Int64,
+          const=True,
+        ),
+        ForLoop(
+          var="flat",
+          start=f"parakeet_col_base + tid / {cols}",
+          stop="parakeet_col_end",
+          step=str(group),
+          declare_var=True,
+          var_type=Int64,
+          body=(UnravelCoordsStmt("flat", tuple(red.index), tuple(red.shape)), *inner_body),
+        ),
+      )
     )
   else:
     cur_body: tuple[KernelStmt, ...] = tuple(inner_body)
@@ -332,9 +363,9 @@ def build_column_reduce_kernel_fn(
           body=cur_body,
         ),
       )
-    loop_node = cur_body[0]
+    loop_stmts.append(cur_body[0])
 
-  live_block = IfBranch("live", (IRStmtBlock(tuple(plan.before)), loop_node))
+  live_block = IfBranch("live", (IRStmtBlock(tuple(plan.before)), *loop_stmts))
   if has_checks:
     body.append(
       CheckGuardBlock(
@@ -462,19 +493,44 @@ def build_column_reduce_kernel_fn(
   return fn, scalars, bufs, written
 
 
+def generate_column_reduce_cuda_kernel(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  *,
+  target: TargetProfile | None = None,
+) -> KernelPlan:
+  """Generate a CUDA column-reduce kernel (all combiners) verified through ``KernelIR``."""
+  fn, scalars, bufs, written = build_column_reduce_kernel_fn(loop, free, em, column_reduce_geometry, target=target)
+  return emit_cuda_kernel_plan(
+    loop,
+    fn,
+    em,
+    prelude,
+    scalars=scalars,
+    bufs=bufs,
+    written=written,
+    extra={"tiled": dict(fn.launch_contract.extra_meta)},
+    verify=True,
+  )
+
+
 def generate_column_reduce_cuda_kernel_general(
   loop: ir.ParLoop,
   free: list[ir.Var],
   em: CFamilyEmitter,
   prelude: str,
-  column_reduce_geometry,
+  column_reduce_geometry_fn=None,
   emit_decl_locals=None,
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan:
   """Generalized CUDA column-reduce kernel lowered and verified through ``KernelIR``."""
   _ = emit_decl_locals
-  fn, scalars, bufs, written = build_column_reduce_kernel_fn(loop, free, em, column_reduce_geometry, target=target)
+  fn, scalars, bufs, written = build_column_reduce_kernel_fn(
+    loop, free, em, column_reduce_geometry_fn or column_reduce_geometry, target=target
+  )
   return emit_cuda_kernel_plan(
     loop,
     fn,
@@ -491,6 +547,235 @@ def generate_column_reduce_cuda_kernel_general(
 # ---------------------------------------------------------------------------
 # 2. Unified Warp / Metal Simdgroup Row-Pipeline Kernel (CUDA + Metal)
 # ---------------------------------------------------------------------------
+
+
+def hoist_warp_reduce_plan(
+  plan: ir.WarpRowReducePlan,
+  free_uids: set[int],
+  *,
+  use_recip_hoist: bool = False,
+) -> tuple[
+  set[int],
+  list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]],
+  tuple[list[ir.Assign], list[ir.Stmt]] | None,
+]:
+  """General warp-scope LICM + cross-stage CSE + alias/reciprocal hoisting for ``WarpRowReducePlan``.
+
+  Hoists row-constant read-only ``Load``s, pure float/index expressions, and float32 loop-invariant
+  reciprocals out of every ``k`` reduction/epilogue loop so they execute once per row instead of
+  ``K / 32`` times. Shared by both CUDA C and direct PTX warp-reduce emitters.
+  """
+  all_written_bufs: set[int] = {
+    s.buf.uid
+    for st in plan.stages
+    for s in ir.walk_stmts([*st.before, *st.reduce.body, *st.after])
+    if isinstance(s, ir.Store)
+  }
+  if plan.epilogue is not None:
+    all_written_bufs |= {s.buf.uid for s in ir.walk_stmts(plan.epilogue.body) if isinstance(s, ir.Store)}
+
+  declared_uids: set[int] = {v.uid for v in plan.index}
+  if plan.stages and plan.stages[0].before:
+    declared_uids |= set(defined_vars(plan.stages[0].before))
+
+  inv_cache: dict[tuple, ir.Var] = {}
+  inv_seq = [0]
+  _HOIST_PRIMS = frozenset(
+    (
+      "sqrt",
+      "rsqrt",
+      "div",
+      "exp",
+      "exp2",
+      "log",
+      "log2",
+      "tanh",
+      "pow",
+      "sin",
+      "cos",
+      "erf",
+      "mul",
+      "add",
+      "sub",
+      "neg",
+    )
+  )
+  _INT_DIV_PRIMS = frozenset(("div", "floordiv", "mod", "rem"))
+
+  def _expr_key(e: ir.Expr) -> tuple | None:
+    if isinstance(e, ir.Const):
+      return ("c", e.type.name, e.value)
+    if isinstance(e, ir.Var):
+      return ("v", e.uid)
+    if isinstance(e, ir.Cast):
+      ak = _expr_key(e.arg)
+      return ("cast", e.type.name, ak) if ak is not None else None
+    if isinstance(e, ir.Load):
+      ik = _expr_key(e.index)
+      return ("ld", e.buf.uid, e.type.name, ik) if ik is not None else None
+    if isinstance(e, ir.Prim):
+      aks = tuple(_expr_key(a) for a in e.args)
+      return ("p", e.op, e.type.name, aks) if all(a is not None for a in aks) else None
+    return None
+
+  def _is_float_zero_guard(cond: ir.Expr) -> bool:
+    if isinstance(cond, ir.Prim) and cond.op in ("eq", "ne") and len(cond.args) == 2:
+      a, b = cond.args
+      if isinstance(b, ir.Const) and b.value == 0 and isinstance(a.type, ScalarType) and a.type.kind == "f":
+        return True
+      if isinstance(a, ir.Const) and a.value == 0 and isinstance(b.type, ScalarType) and b.type.kind == "f":
+        return True
+    return False
+
+  def _expr_is_hoistable(e: ir.Expr, avail: set[int], *, guarded: bool) -> bool:
+    if not isinstance(e.type, ScalarType):
+      return False
+    for x in ir.walk_expr(e):
+      if isinstance(x, ir.Var):
+        if not isinstance(x.type, BufType) and x.uid not in avail:
+          return False
+      elif isinstance(x, ir.Load):
+        if x.buf.uid in all_written_bufs:
+          return False
+        if guarded:
+          lk = _expr_key(x)
+          if lk is None or lk not in inv_cache:
+            return False
+      elif isinstance(x, ir.RtCall):
+        return False
+      elif isinstance(x, ir.Prim) and x.op in _INT_DIV_PRIMS and isinstance(x.type, ScalarType) and x.type.kind != "f":
+        if guarded:
+          return False
+    return True
+
+  def _hoist_expr(
+    e: ir.Expr,
+    avail: set[int],
+    hoisted: list[ir.Assign],
+    subst: dict[int, ir.Expr],
+    *,
+    guarded: bool = False,
+  ) -> ir.Expr:
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Var):
+      return subst.get(e.uid, e)
+    if isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3:
+      c = _hoist_expr(e.args[0], avail, hoisted, subst, guarded=guarded)
+      branch_guarded = guarded if _is_float_zero_guard(c) else True
+      t = _hoist_expr(e.args[1], avail, hoisted, subst, guarded=branch_guarded)
+      f = _hoist_expr(e.args[2], avail, hoisted, subst, guarded=branch_guarded)
+      return (
+        ir.Prim("select", (c, t, f), e.type) if (c is not e.args[0] or t is not e.args[1] or f is not e.args[2]) else e
+      )
+    if isinstance(e, ir.Load):
+      idx_r = _hoist_expr(e.index, avail, hoisted, subst, guarded=guarded)
+      e_r = ir.Load(e.buf, idx_r) if idx_r is not e.index else e
+      if _expr_is_hoistable(e_r, avail, guarded=guarded):
+        k = _expr_key(e_r)
+        if k is not None:
+          if k in inv_cache:
+            return inv_cache[k]
+          hv = ir.Var(f"parakeet_licm_{inv_seq[0]}", e_r.type)
+          inv_seq[0] += 1
+          hoisted.append(ir.Assign(hv, e_r))
+          avail.add(hv.uid)
+          inv_cache[k] = hv
+          return hv
+      return e_r
+    if isinstance(e, ir.Cast):
+      v_r = _hoist_expr(e.arg, avail, hoisted, subst, guarded=guarded)
+      e_r = ir.Cast(v_r, e.type) if v_r is not e.arg else e
+      if _expr_is_hoistable(e_r, avail, guarded=guarded):
+        k = _expr_key(e_r)
+        if k is not None:
+          if k in inv_cache:
+            return inv_cache[k]
+          hv = ir.Var(f"parakeet_licm_{inv_seq[0]}", e_r.type)
+          inv_seq[0] += 1
+          hoisted.append(ir.Assign(hv, e_r))
+          avail.add(hv.uid)
+          inv_cache[k] = hv
+          return hv
+      return e_r
+    if isinstance(e, ir.Prim):
+      new_args = tuple(_hoist_expr(a, avail, hoisted, subst, guarded=guarded) for a in e.args)
+      e_r = ir.Prim(e.op, new_args, e.type) if any(na is not oa for na, oa in zip(new_args, e.args)) else e
+      if (
+        e.op == "div"
+        and e.type.name == "float32"
+        and use_recip_hoist
+        and not _expr_is_hoistable(new_args[0], avail, guarded=guarded)
+        and _expr_is_hoistable(new_args[1], avail, guarded=guarded)
+      ):
+        recip_e = ir.Prim("div", (ir.Const(1.0, e.type), new_args[1]), e.type)
+        rk = _expr_key(recip_e)
+        if rk is not None:
+          inv_v = inv_cache.get(rk)
+          if inv_v is None:
+            inv_v = ir.Var(f"parakeet_licm_{inv_seq[0]}", e.type)
+            inv_seq[0] += 1
+            hoisted.append(ir.Assign(inv_v, recip_e))
+            avail.add(inv_v.uid)
+            inv_cache[rk] = inv_v
+          return ir.Prim("mul", (new_args[0], inv_v), e.type)
+      if e.op in _HOIST_PRIMS and _expr_is_hoistable(e_r, avail, guarded=guarded):
+        k = _expr_key(e_r)
+        if k is not None:
+          if k in inv_cache:
+            return inv_cache[k]
+          hv = ir.Var(f"parakeet_licm_{inv_seq[0]}", e_r.type)
+          inv_seq[0] += 1
+          hoisted.append(ir.Assign(hv, e_r))
+          avail.add(hv.uid)
+          inv_cache[k] = hv
+          return hv
+      return e_r
+    return e
+
+  def _hoist_stmts(stmts: list[ir.Stmt], avail: set[int]) -> tuple[list[ir.Assign], list[ir.Stmt], dict[int, ir.Expr]]:
+    hoisted: list[ir.Assign] = []
+    out: list[ir.Stmt] = []
+    straight = all(isinstance(t, (ir.Assign, ir.Store, ir.Comment, ir.ReleaseScope)) for t in stmts)
+    subst: dict[int, ir.Expr] = {}
+    for st_i in stmts:
+      if isinstance(st_i, ir.Assign):
+        nv = _hoist_expr(st_i.value, avail, hoisted, subst, guarded=False)
+        if straight and ((isinstance(nv, ir.Var) and nv.uid in avail) or isinstance(nv, ir.Const)):
+          subst[st_i.var.uid] = nv
+        else:
+          out.append(ir.Assign(st_i.var, nv) if nv is not st_i.value else st_i)
+      elif isinstance(st_i, ir.Store):
+        ni = _hoist_expr(st_i.index, avail, hoisted, subst, guarded=False)
+        nv = _hoist_expr(st_i.value, avail, hoisted, subst, guarded=False)
+        out.append(replace(st_i, index=ni, value=nv) if (ni is not st_i.index or nv is not st_i.value) else st_i)
+      else:
+        out.append(st_i)
+    return hoisted, out, subst
+
+  stage_opt: list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]] = []
+  for si, stage in enumerate(plan.stages):
+    if si > 0 and stage.before:
+      declared_uids |= set(defined_vars(stage.before))
+    avail_uids = free_uids | declared_uids
+    stage_hoisted, red_body_opt, subst = _hoist_stmts(stage.reduce.body, avail_uids)
+    fold_vals_opt = [_hoist_expr(f.value, avail_uids, stage_hoisted, subst, guarded=False) for f in stage.reduce.folds]
+    carry_vals_opt = [
+      [_hoist_expr(cy.value, avail_uids, stage_hoisted, subst, guarded=False) for cy in f.carries]
+      for f in stage.reduce.folds
+    ]
+    declared_uids |= {h.var.uid for h in stage_hoisted}
+    declared_uids |= {bv.uid for bv in stage.broadcast_vars}
+    stage_opt.append((stage_hoisted, red_body_opt, fold_vals_opt, carry_vals_opt))
+
+  ep_opt: tuple[list[ir.Assign], list[ir.Stmt]] | None = None
+  if plan.epilogue is not None:
+    ep = plan.epilogue
+    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    ep_hoisted, ep_body_opt, _ = _hoist_stmts(ep_body, free_uids | declared_uids)
+    ep_opt = (ep_hoisted, ep_body_opt)
+
+  return all_written_bufs, stage_opt, ep_opt
 
 
 def build_warp_reduce_kernel_fn(
@@ -582,6 +867,21 @@ def build_warp_reduce_kernel_fn(
   declared_uids: set[int] = {v.uid for v in plan.index}
   written: set[int] = set()
 
+  can_hoist = (
+    (not is_metal)
+    and (plan.epilogue is None or len(plan.epilogue.index) == 1)
+    and all(
+      len(st.reduce.index) == 1 and not any(isinstance(b, ir.ForRange) for b in st.reduce.body) for st in plan.stages
+    )
+  )
+  stage_opt: list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]] | None = None
+  ep_opt: tuple[list[ir.Assign], list[ir.Stmt]] | None = None
+  if can_hoist:
+    from .. import config
+
+    use_recip_hoist = bool(config.tensor_cores or config.fast_math)
+    _all_w, stage_opt, ep_opt = hoist_warp_reduce_plan(plan, {v.uid for v in free}, use_recip_hoist=use_recip_hoist)
+
   # Emit stage-0 prelude BEFORE evaluating parakeet_K and empty-reduction check
   if plan.stages[0].before:
     body.append(LocalDeclsForIR(tuple(plan.stages[0].before), frozenset(declared_uids)))
@@ -610,6 +910,17 @@ def build_warp_reduce_kernel_fn(
       body.append(LocalDeclsForIR(tuple(stage.before), frozenset(declared_uids)))
       body.append(IRStmtBlock(tuple(stage.before)))
       declared_uids |= set(defined_vars(stage.before))
+
+    if stage_opt is not None:
+      stage_hoisted, red_body_opt, fold_vals_opt, carry_vals_opt = stage_opt[si]
+      if stage_hoisted:
+        body.append(LocalDeclsForIR(tuple(stage_hoisted), frozenset(declared_uids)))
+        body.append(IRStmtBlock(tuple(stage_hoisted)))
+        declared_uids |= {h.var.uid for h in stage_hoisted}
+    else:
+      red_body_opt = red.body
+      fold_vals_opt = [f.value for f in folds]
+      carry_vals_opt = [[cy.value for cy in f.carries] for f in folds]
 
     acc_vars: list[list[ir.Var]] = []
     for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
@@ -647,12 +958,12 @@ def build_warp_reduce_kernel_fn(
       skip_has_check: bool = False,
     ) -> list[KernelStmt]:
       stmts: list[KernelStmt] = [
-        LocalDeclsForIR(tuple(red.body), frozenset(declared_uids | {v.uid for v in red.index})),
-        IRStmtBlock(tuple(red.body)),
+        LocalDeclsForIR(tuple(red_body_opt), frozenset(declared_uids | {v.uid for v in red.index})),
+        IRStmtBlock(tuple(red_body_opt)),
       ]
       for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
         f_accs = acc_vars[fi]
-        st_exprs = [f.value, *(cy.value for cy in f.carries)]
+        st_exprs = [fold_vals_opt[fi], *carry_vals_opt[fi]]
         rhs_vars: list[ir.Var] = []
         for ci, (av, se) in enumerate(zip(f_accs, st_exprs, strict=True)):
           rv = ir.Var(f"{tag}_{si}_{fi}_{ci}", av.type)
@@ -677,6 +988,8 @@ def build_warp_reduce_kernel_fn(
       if first_peel or (has_unseeded and not skip_has_check):
         stmts.append(AssignStmt(has_name, "1"))
       return stmts
+
+    written |= {s.buf.uid for s in ir.walk_stmts(red_body_opt) if isinstance(s, ir.Store)}
 
     if peel_first:
       k_var = red.index[0]
@@ -836,7 +1149,14 @@ def build_warp_reduce_kernel_fn(
   # Optional trailing coalesced row epilogue
   if plan.epilogue is not None:
     ep = plan.epilogue
-    ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
+    if ep_opt is not None:
+      ep_hoisted, ep_body = ep_opt
+      if ep_hoisted:
+        body.append(LocalDeclsForIR(tuple(ep_hoisted), frozenset(declared_uids)))
+        body.append(IRStmtBlock(tuple(ep_hoisted)))
+        declared_uids |= {h.var.uid for h in ep_hoisted}
+    else:
+      ep_body = [t for t in ep.body if not (isinstance(t, ir.ReleaseScope) and t.scope is ep.scope)]
     ep_stmts: tuple[KernelStmt, ...] = (
       LocalDeclsForIR(tuple(ep_body), frozenset(declared_uids | {v.uid for v in ep.index})),
       IRStmtBlock(tuple(ep_body)),
@@ -917,17 +1237,15 @@ def build_warp_reduce_kernel_fn(
   return fn, scalars, bufs, {v.uid for v in bufs if v.uid in written}
 
 
-def generate_warp_reduce_cuda_kernel_general(
+def generate_warp_reduce_cuda_kernel(
   loop: ir.ParLoop,
   free: list[ir.Var],
   em: CFamilyEmitter,
   prelude: str,
-  emit_decl_locals=None,
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Generate a generalized CUDA 1-warp-per-row coalesced row-pipeline kernel via ``KernelIR``."""
-  _ = emit_decl_locals
+  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel (all combiners) via ``KernelIR``."""
   built = build_warp_reduce_kernel_fn(loop, free, em, is_metal=False, target=target)
   if built is None:
     return None
@@ -943,6 +1261,20 @@ def generate_warp_reduce_cuda_kernel_general(
     extra={"tiled": dict(fn.launch_contract.extra_meta)},
     verify=True,
   )
+
+
+def generate_warp_reduce_cuda_kernel_general(
+  loop: ir.ParLoop,
+  free: list[ir.Var],
+  em: CFamilyEmitter,
+  prelude: str,
+  emit_decl_locals=None,
+  *,
+  target: TargetProfile | None = None,
+) -> KernelPlan | None:
+  """Generate a generalized CUDA 1-warp-per-row coalesced row-pipeline kernel via ``KernelIR``."""
+  _ = emit_decl_locals
+  return generate_warp_reduce_cuda_kernel(loop, free, em, prelude, target=target)
 
 
 def generate_warp_reduce_metal_kernel(
@@ -2663,6 +2995,7 @@ __all__ = [
   "build_column_reduce_kernel_fn",
   "build_warp_reduce_kernel_fn",
   "canonical_atomic_op",
+  "column_reduce_geometry",
   "emit_cuda_atomic_cas_monoid",
   "emit_cuda_atomic_store",
   "emit_host_atomic_store",
@@ -2670,8 +3003,11 @@ __all__ = [
   "generate_block_reduce_cuda_kernel",
   "generate_block_scatter_cuda_kernel",
   "generate_chained_scan_cuda_kernel",
+  "generate_column_reduce_cuda_kernel",
   "generate_column_reduce_cuda_kernel_general",
   "generate_row_scatter_cuda_kernel",
+  "generate_warp_reduce_cuda_kernel",
   "generate_warp_reduce_cuda_kernel_general",
   "generate_warp_reduce_metal_kernel",
+  "hoist_warp_reduce_plan",
 ]
