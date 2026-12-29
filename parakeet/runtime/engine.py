@@ -954,6 +954,34 @@ class ExecutionEngine:
     )
     return self.record_plan(updated), PressureStep.SHRINK_CHUNK
 
+  def run_host_plan_chunked(
+    self,
+    host_plan: Any,
+    chunks: Sequence[tuple[Sequence[Any], int]],
+    *,
+    worker_cb: Callable[[int, list[int]], int] | None = None,
+    cuda_launch_cb: Callable[[int, int, int, int, list[int]], int] | None = None,
+    blas_cb: Callable[[int, list[int]], int] | None = None,
+  ) -> list[tuple[Any, ...]]:
+    """Invoke a precompiled loop-free :class:`HostPlan` per chunk with runtime symbolic ``n_c``.
+
+    Preserves the single runtime hierarchy (#291 / #763 / #765): :class:`ExecutionEngine`
+    owns inter-chunk / out-of-core / multi-device scheduling while ``libparakeet_exec``
+    performs zero-gcc native intra-chunk host dispatch.
+    """
+    results: list[tuple[Any, ...]] = []
+    for chunk_args, chunk_len in chunks:
+      results.append(
+        host_plan.run(
+          chunk_args,
+          worker_cb=worker_cb,
+          cuda_launch_cb=cuda_launch_cb,
+          blas_cb=blas_cb,
+          chunk_len=chunk_len,
+        )
+      )
+    return results
+
 
 _default_execution_engine: ExecutionEngine | None = None
 
