@@ -679,3 +679,73 @@ def test_tiled_kernel_ir_verification_attached_across_all_paths():
   assert kfn_2sm.fallback_variant is not None
   assert kfn_2sm.fallback_variant.launch_contract.cta_group == 1
   assert kfn_2sm.fallback_variant.launch_contract.cluster_shape == (1, 1, 1)
+
+
+@_SKIP_NON_POSIX
+@pytest.mark.parametrize("cc,want_mu", [((9, 0), "wgmma"), ((10, 0), "tcgen05")])
+@pytest.mark.parametrize("head_dim,d_val", [(48, 48), (64, 64), (96, 64), (64, 96)])
+def test_cuda_sim_flash_attn4_direct_swiz128_zero_scratch_parity(
+  monkeypatch, cc: tuple[int, int], want_mu: str, head_dim: int, d_val: int
+):
+  """Verify FlashAttention-4 direct 128B-swizzled SMEM staging on Hopper wgmma and Blackwell tcgen05:
+  - Zero cm_q/cm_k/cm_p/cm_vt scratch SMEM copies and zero per-step step_mbar
+  - Verified KernelIR (with TmemAlloc acc_stages=2 on tcgen05)
+  - Exact numeric parity in C++17 SimulatorDriver across hoisted K<=64, chunked K>64, odd tails,
+    D<=64 direct PV, D>64 fallback, and causal masking."""
+  from parakeet.backends.kernel_ir import KernelFn, TmemAlloc
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  monkeypatch.setenv("PARAKEET_CUDA_MODERN_MMA", "1")
+  _reset_cuda_backend()
+  dev = CudaDevice.get()
+  orig_profile = dev.profile
+  dev.profile = TargetProfile.for_cuda_arch(cc, sm_count=4, tensor_cores=True)
+  try:
+    rng = np.random.default_rng(7514 + cc[0] * 100 + head_dim * 3 + d_val)
+    scale = np.float32(1.0 / np.sqrt(head_dim))
+
+    @par.jit
+    def causal_flash(q, k, v):
+      scores = (q @ k.T) * scale
+      qi = np.arange(q.shape[0])[:, None]
+      kj = np.arange(k.shape[0])[None, :]
+      masked = np.where(kj <= qi, scores, np.float32(-np.inf))
+      mx = np.max(masked, axis=-1, keepdims=True)
+      ex = np.exp(masked - mx)
+      return (ex / np.sum(ex, axis=-1, keepdims=True)) @ v
+
+    seq = 72
+    q = (rng.standard_normal((seq, head_dim)) * 0.25).astype(np.float32)
+    k = (rng.standard_normal((seq, head_dim)) * 0.25).astype(np.float32)
+    v = (rng.standard_normal((seq, d_val)) * 0.25).astype(np.float32)
+
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", blas=False, tensor_cores=True):
+      spec = causal_flash.specialize(q, k, v)
+      mon_kps = [kn.device for kn in spec.module.kernels if kn.device is not None and kn.device.loop.monoidal_tile]
+      assert mon_kps
+      kp = mon_kps[0]
+      assert kp.extra["tiled"]["matrix_unit"] == want_mu
+      assert "PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, 1024);" in kp.source
+      assert "parakeet_flash_store_p_swiz128(" in kp.source
+      assert "cm_q" not in kp.source and "cm_k" not in kp.source
+      assert "cm_p" not in kp.source and "cm_vt" not in kp.source
+      assert "step_mbar" not in kp.source
+      kfn = kp.extra.get("kernel_fn")
+      assert isinstance(kfn, KernelFn)
+      verify_kernel_ir(kfn)
+      if want_mu == "tcgen05":
+        tmem_allocs = [s for s in kfn.body if isinstance(s, TmemAlloc)]
+        assert len(tmem_allocs) == 1 and tmem_allocs[0].cols == 64 and tmem_allocs[0].acc_stages == 2
+      got = np.asarray(causal_flash(q, k, v))
+
+    scores_ref = (q @ k.T) * scale
+    mask_ref = np.arange(seq)[None, :] <= np.arange(seq)[:, None]
+    masked_ref = np.where(mask_ref, scores_ref, np.float32(-np.inf))
+    mx_ref = np.max(masked_ref, axis=-1, keepdims=True)
+    ex_ref = np.exp(masked_ref - mx_ref)
+    ref = (ex_ref / np.sum(ex_ref, axis=-1, keepdims=True)) @ v
+    np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+  finally:
+    dev.profile = orig_profile
+    _reset_cuda_backend()

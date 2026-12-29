@@ -70,9 +70,9 @@ def test_flash_monoid_fwd_bwd_sh_lse2_tf32_parity(monkeypatch, d_head: int, fill
 
 def test_flash_monoid_emits_sh_lse2_and_tf32_preconvert():
   """Check that Flash-monoid codegen emits sh_lse2 in bwd and TF32 SMEM preconversion."""
-  from parakeet.backends import monoidal_gpu
+  from parakeet.backends import kernel_lower_monoidal
 
-  src_text = open(monoidal_gpu.__file__, encoding="utf-8").read()
+  src_text = open(kernel_lower_monoidal.__file__, encoding="utf-8").read()
   assert "parakeet_sh_lse2" in src_text
   assert "((unsigned int*){sh_name})" in src_text
   assert "to_tf32=True" in src_text

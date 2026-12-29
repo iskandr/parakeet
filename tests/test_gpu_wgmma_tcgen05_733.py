@@ -22,6 +22,11 @@ from parakeet.backends.cuda import (
   SimulatorDriver,
   _trim_cuda_prelude,
 )
+from parakeet.backends.kernel_lower_monoidal import (
+  emit_tcgen05_monoidal_qk_pv_helpers,
+  emit_wgmma_monoidal_qk_pv_helpers,
+  generate_monoidal_gpu_kernel,
+)
 from parakeet.backends.kernel_lower_tiled import (
   SMEM_DESC_SWIZZLE_32B,
   SMEM_DESC_SWIZZLE_64B,
@@ -37,16 +42,13 @@ from parakeet.backends.kernel_lower_tiled import (
   choose_tcgen05_config,
   choose_wgmma_config,
   emit_tcgen05_cuda_kernel,
-  emit_tcgen05_monoidal_qk_pv_helpers,
   emit_wgmma_cuda_kernel,
-  emit_wgmma_monoidal_qk_pv_helpers,
   emit_wgmma_smem_desc_helper,
   encode_smem_matrix_desc,
   encode_tcgen05_inst_desc,
   generate_tiled_gpu_kernel,
   select_modern_mma_kind,
 )
-from parakeet.backends.monoidal_gpu import generate_monoidal_gpu_kernel
 from parakeet.ndtypes import BFloat16, BufType, Float16, Float32
 from parakeet.syntax import ir
 from parakeet.syntax.ops import I
@@ -1042,13 +1044,15 @@ def test_direct_emit_wgmma_and_tcgen05_entry_points():
     "PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, 1024);" in kp_wg_ws.source or "__align__(1024)" in kp_wg_ws.source
   )
 
-  # FlashAttention monoidal QK/PV helpers enforce TF32 + 64x64 + 1024B alignment + 128B swizzle + k_len<=0 mbarrier sync.
+  # FlashAttention-4 direct-staged monoidal QK/PV helpers enforce TF32 + 64x64 + direct 128B-swizzled
+  # SMEM descriptors (zero cm_q/cm_k/cm_p/cm_vt scratch copies, zero per-step step_mbar) + k_len<=0 mbarrier sync.
   w_hlp = emit_wgmma_monoidal_qk_pv_helpers("float32")
   t_hlp = emit_tcgen05_monoidal_qk_pv_helpers("float32")
-  assert "__align__(1024) __shared__ float cm_q[64 * 32];" in w_hlp
-  assert "__align__(1024) __shared__ float cm_vt[64 * 32];" in w_hlp
-  assert "__align__(1024) __shared__ float cm_q[64 * 32];" in t_hlp
-  assert "__align__(1024) __shared__ float cm_vt[64 * 32];" in t_hlp
+  assert "parakeet_flash_store_p_swiz128" in w_hlp
+  assert "parakeet_flash_store_p_swiz128" in t_hlp
+  assert "cm_q" not in w_hlp and "cm_vt" not in w_hlp
+  assert "cm_q" not in t_hlp and "cm_vt" not in t_hlp
+  assert "step_mbar" not in t_hlp
   assert "parakeet_round_tf32_f32(" in w_hlp
   assert "parakeet_round_tf32_f32(" in t_hlp
   assert "parakeet_mbarrier_arrive(acc_mbar);" in t_hlp
@@ -1189,7 +1193,7 @@ def test_tcgen05_fence_after_thread_sync_ordering_and_single_stage_tmem():
   """Verify PTX ISA §9.7.18.6.4.2 Example 2 ordering (mbarrier_wait -> tcgen05.fence::after_thread_sync
   -> tcgen05.ld -> tcgen05.wait::ld) in non-WS GEMM, warp-specialized GEMM, and both FlashAttention
   QK/PV helpers, and verify single-tile CTAs allocate exactly one TMEM accumulator stage."""
-  from parakeet.backends.kernel_lower_tiled import emit_tcgen05_monoidal_qk_pv_helpers
+  from parakeet.backends.kernel_lower_monoidal import emit_tcgen05_monoidal_qk_pv_helpers
 
   sm100 = TargetProfile.for_cuda_arch((10, 0), tensor_cores=True)
 

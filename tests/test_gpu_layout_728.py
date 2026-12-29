@@ -24,7 +24,7 @@ from parakeet.backends.gpu_layout import (
   select_mma_atom,
   select_store_atom,
 )
-from parakeet.backends.monoidal_gpu import _FLASH_V_SWIZZLE
+from parakeet.backends.kernel_lower_monoidal import _FLASH_V_SWIZZLE
 from parakeet.backends.ptx import (
   PtxCheckError,
   PtxEmitter,

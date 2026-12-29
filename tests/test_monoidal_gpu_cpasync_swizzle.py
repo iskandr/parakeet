@@ -76,9 +76,9 @@ def test_flash_monoid_cpasync_swizzle_qrf_fwd_bwd_parity(monkeypatch, d_head: in
 
 def test_flash_monoid_emits_cpasync_and_swizzle_v_in_source():
   """Verify generated Flash-monoid codegen includes cp.async.cg, XOR-swizzled sh_v, and TF32 uint4 loads."""
-  from parakeet.backends import monoidal_gpu
+  from parakeet.backends import kernel_lower_monoidal
 
-  src_text = open(monoidal_gpu.__file__, encoding="utf-8").read()
+  src_text = open(kernel_lower_monoidal.__file__, encoding="utf-8").read()
   assert "parakeet_cp_async_16" in src_text
   assert "parakeet_cp_async_wait_1" in src_text
   assert "swizzle_v" in src_text
