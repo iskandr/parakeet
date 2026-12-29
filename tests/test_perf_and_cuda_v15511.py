@@ -446,7 +446,7 @@ def test_periodic_neighbors_2d_chunked_bit_exact():
 def test_gpu_row_scatter_and_column_reduce_sm_scaling():
   """#646: large-SM GPUs scale row-scatter stripes and dynamic column-reduce partitions to 64."""
   from parakeet.backends.cuda import CudaDevice
-  from parakeet.backends.monoid_reduce_gpu import generate_row_scatter_cuda_kernel
+  from parakeet.backends.kernel_lower_collectives import generate_row_scatter_cuda_kernel
 
   def gate_loss(x, ids, w, dy):
     return np.sum(np.tanh(x[ids] * w) * dy)

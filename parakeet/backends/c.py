@@ -1329,7 +1329,7 @@ class HostEmitter(CFamilyEmitter):
     super().store(s, out, pad)
 
   def atomic_store(self, s: ir.Store, ct: str, value: str, out: list[str], pad: str) -> None:
-    from .monoid_reduce_gpu import emit_host_atomic_store
+    from .kernel_lower_collectives import emit_host_atomic_store
 
     if emit_host_atomic_store(self, s, ct, value, out, pad):
       return

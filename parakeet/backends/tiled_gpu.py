@@ -3421,7 +3421,7 @@ def generate_column_reduce_cuda_kernel(loop, free, em, prelude):
     or f.a.type.name not in ("float32", "float64", "int32", "int64")
     for f in red.folds
   ):
-    from .monoid_reduce_gpu import generate_column_reduce_cuda_kernel_general
+    from .kernel_lower_collectives import generate_column_reduce_cuda_kernel_general
 
     return generate_column_reduce_cuda_kernel_general(
       loop, free, em, prelude, column_reduce_geometry, _emit_decl_locals
@@ -3815,7 +3815,7 @@ def generate_warp_reduce_cuda_kernel(
     )
     for st in plan.stages
   ):
-    from .monoid_reduce_gpu import generate_warp_reduce_cuda_kernel_general
+    from .kernel_lower_collectives import generate_warp_reduce_cuda_kernel_general
 
     return generate_warp_reduce_cuda_kernel_general(loop, free, em, prelude, _emit_decl_locals)
 

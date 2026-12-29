@@ -787,6 +787,213 @@ class PrivatizedScatter(CollectiveOp):
   smem_name: str = ""
 
 
+@dataclass(frozen=True)
+class SharedArrayDecl(KernelStmt):
+  """Static CTA ``__shared__`` array or scalar declaration."""
+
+  name: str
+  elt_type: ScalarType
+  count: int | None = None
+  align_bytes: int = 0
+
+  @property
+  def byte_size(self) -> int:
+    elt_b = max(1, self.elt_type.bits // 8)
+    return elt_b * (self.count if self.count is not None else 1)
+
+
+@dataclass(frozen=True)
+class LocalArrayDecl(KernelStmt):
+  """Per-thread register-resident small fixed-size local array."""
+
+  name: str
+  elt_type: ScalarType
+  count: int
+
+
+@dataclass(frozen=True)
+class AssignStmt(KernelStmt):
+  """Typed scalar/expression declaration or assignment."""
+
+  lhs: str
+  rhs: str | ir.Expr
+  decl_type: ScalarType | str | None = None
+  const: bool = False
+
+
+@dataclass(frozen=True)
+class BuiltinThreadIds(KernelStmt):
+  """Portable CTA/block, thread, subgroup/warp, and lane index bindings."""
+
+  need_blk: bool = False
+  need_tid: bool = False
+  need_wid: bool = False
+  need_lane: bool = False
+  lane_unsigned: bool = False
+  tid_name: str = "parakeet_tid"
+  wid_name: str = "parakeet_warp"
+  lane_name: str = "parakeet_lane"
+  blk_name: str = "parakeet_blk"
+
+
+@dataclass(frozen=True)
+class LocalDeclsForIR(KernelStmt):
+  """Declare local scalar variables defined by ``stmts`` not in ``declared_uids``."""
+
+  stmts: tuple[ir.Stmt, ...]
+  declared_uids: frozenset[int] = frozenset()
+
+
+@dataclass(frozen=True)
+class UnravelCoordsStmt(KernelStmt):
+  """Unravel a linear flat index variable into N-D row-major coordinate variables."""
+
+  flat_var: str
+  index_vars: tuple[ir.Var, ...]
+  shape: tuple[ir.Expr, ...]
+  use_floordiv: bool = False
+
+
+@dataclass(frozen=True)
+class AtomicStoreStmt(KernelStmt):
+  """Typed atomic store (native hardware atomic or lock-free CAS for arbitrary ``ir.Fold``)."""
+
+  store: ir.Store
+  value_expr: str | ir.Expr | None = None
+
+
+@dataclass(frozen=True)
+class FoldCombineStmt(KernelStmt):
+  """Combine ``rhs_vars`` into ``acc_vars`` via arbitrary ``ir.Fold``+``Carry`` monoid IR."""
+
+  fold: ir.Fold
+  info: object
+  acc_vars: tuple[ir.Var, ...]
+  rhs_vars: tuple[ir.Var, ...]
+  index_tiebreak: bool = False
+  unit_rhs: bool = False
+
+
+@dataclass(frozen=True)
+class CheckGuardBlock(KernelStmt):
+  """Deadlock-free ``ir.Check`` redirect block guaranteeing uniform CTA synchronization."""
+
+  fail_label: str
+  fail_flag_var: str
+  blk_fail_smem: str
+  body: tuple[KernelStmt, ...]
+  atomic_blk_fail: bool = True
+  break_on_fail: bool = False
+  wrap_block: bool = False
+  post_stmts: tuple[KernelStmt, ...] = ()
+
+
+@dataclass(frozen=True)
+class FailCheckStmt(KernelStmt):
+  """Emit a guarded runtime error failure (e.g. empty reduction or check-with-break)."""
+
+  err: ir.ErrorInfo
+  args: tuple[ir.Expr, ...] = ()
+  cond_expr: ir.Expr | str | None = None
+  guard_expr: str | None = None
+  extra_on_fail: str = ""
+  do_return: bool = True
+
+
+@dataclass(frozen=True)
+class WarpShuffleReduce(CollectiveOp):
+  """Portable subgroup shuffle-down tree reduction for multi-fold ``Fold``+``Carry`` state."""
+
+  folds: tuple[ir.Fold, ...]
+  infos: tuple[object, ...]
+  acc_vars: tuple[tuple[ir.Var, ...], ...]
+  has_var: str | None = None
+  ordered: bool = False
+  subgroup_size: int = 32
+  offsets: tuple[int, ...] = ()
+  limit: int = 32
+  index_tiebreak: bool = False
+  pair_masked: bool = False
+  tag: str = "w"
+  stage_idx: int = 0
+
+
+@dataclass(frozen=True)
+class WarpShuffleBroadcast(CollectiveOp):
+  """Broadcast scalar variables from ``src_lane`` across the subgroup."""
+
+  vars: tuple[ir.Var, ...]
+  src_lane: int = 0
+
+
+@dataclass(frozen=True)
+class WarpInclusiveScan(CollectiveOp):
+  """Order-preserving intra-subgroup inclusive scan via ``shfl_up`` with optional exclusive output."""
+
+  acc_names: tuple[str, ...]
+  valid_var: str
+  field_types: tuple[ScalarType, ...]
+  fold: ir.Fold
+  info: object
+  width: int = 32
+  out_excl_prefix: str = "parakeet_tw_excl"
+  out_has_excl: str = "parakeet_tw_has_excl"
+  scratch_acc: tuple[ir.Var, ...] = ()
+  scratch_rhs: tuple[ir.Var, ...] = ()
+  tag: str = "w"
+
+
+@dataclass(frozen=True)
+class DecoupledLookbackStep(CollectiveOp):
+  """Single-pass CTA decoupled look-back prefix synchronization step for :class:`ChainedScan`."""
+
+  fold: ir.Fold
+  info: object
+  field_types: tuple[ScalarType, ...]
+  status_buf: str
+  agg_bufs: tuple[str, ...]
+  pfx_bufs: tuple[str, ...]
+  blk_agg_names: tuple[str, ...]
+  sh_excl_names: tuple[str, ...]
+  sh_has_excl_name: str
+  seeded: bool = False
+  init_exprs: tuple[ir.Expr, ...] = ()
+  scratch_acc: tuple[ir.Var, ...] = ()
+  scratch_rhs: tuple[ir.Var, ...] = ()
+
+
+@dataclass(frozen=True)
+class WarpBallotStep(CollectiveOp):
+  """Warp-ballot + popcount + warp-0 prefix compaction step for ``BlockFilter``."""
+
+  keep_var: str
+  out_loff_var: str
+  sh_wcnt_name: str
+  step_tot_name: str
+  num_warps: int
+
+
+@dataclass(frozen=True)
+class SmemPtrCast(KernelStmt):
+  """Carve an aligned typed pointer from a static ``unsigned long long`` SMEM backing array."""
+
+  buf: ir.Var
+  raw_buf_name: str
+  offset_var: str
+  count_var: str
+  align_bytes: int = 8
+
+
+@dataclass(frozen=True)
+class FloatBitNeIf(KernelStmt):
+  """Bit-exact float inequality guard (safe for NaNs/-0.0) around ``body``."""
+
+  val_var: ir.Var
+  id_var: ir.Var
+  tag: str
+  body: tuple[KernelStmt, ...]
+
+
 # ---- Persistent Megakernel Nodes (#752 Phase 2-3) --------------------------
 
 
@@ -872,8 +1079,13 @@ class KernelFn:
 
 def child_stmt_blocks(stmt: KernelStmt) -> tuple[tuple[KernelStmt, ...], ...]:
   """Return all nested child statement sequences owned by ``stmt``."""
-  if isinstance(stmt, (ScopeGuard, BlockScope, WhileLoop, ForLoop, GridStrideLoop, MegakernelStage)):
+  if isinstance(
+    stmt,
+    (ScopeGuard, BlockScope, WhileLoop, ForLoop, GridStrideLoop, MegakernelStage, FloatBitNeIf),
+  ):
     return (stmt.body,)
+  if isinstance(stmt, CheckGuardBlock):
+    return (stmt.body, stmt.post_stmts) if stmt.post_stmts else (stmt.body,)
   if isinstance(stmt, IfBranch):
     return (stmt.then_body, stmt.else_body) if stmt.else_body else (stmt.then_body,)
   if isinstance(stmt, RingPipeline):
@@ -907,11 +1119,15 @@ def walk_kernel_stmts(stmts: Sequence[KernelStmt]) -> Iterator[KernelStmt]:
 
 __all__ = [
   "AntiDiagonalWavefront",
+  "AssignStmt",
+  "AtomicStoreStmt",
   "BlockReduce",
   "BlockScope",
   "BufferArg",
+  "BuiltinThreadIds",
   "CacheEviction",
   "ChainedScan",
+  "CheckGuardBlock",
   "ClcQueryCancel",
   "ClcTryCancel",
   "ClusterPeerOp",
@@ -921,10 +1137,14 @@ __all__ = [
   "CpAsyncCopy",
   "CpAsyncWait",
   "CtaGroup",
+  "DecoupledLookbackStep",
   "DsmemRef",
   "EpochBarrier",
   "EpochBarrierArg",
   "ErrorFlagArg",
+  "FailCheckStmt",
+  "FloatBitNeIf",
+  "FoldCombineStmt",
   "ForLoop",
   "GridStrideLoop",
   "IRStmtBlock",
@@ -936,6 +1156,8 @@ __all__ = [
   "L2PinHint",
   "L2Promote",
   "LaunchContract",
+  "LocalArrayDecl",
+  "LocalDeclsForIR",
   "MbarrierArrive",
   "MbarrierChannel",
   "MbarrierWait",
@@ -955,7 +1177,9 @@ __all__ = [
   "ScalarArg",
   "ScalarDecl",
   "ScopeGuard",
+  "SharedArrayDecl",
   "SharedStage",
+  "SmemPtrCast",
   "SmemSliceDecl",
   "SplitKMode",
   "SwizzleAtom",
@@ -973,9 +1197,14 @@ __all__ = [
   "TmemLoad",
   "TmemSlice",
   "TmemStore",
+  "UnravelCoordsStmt",
   "WarpBallotCompact",
+  "WarpBallotStep",
+  "WarpInclusiveScan",
   "WarpReduce",
   "WarpRole",
+  "WarpShuffleBroadcast",
+  "WarpShuffleReduce",
   "WarpSpecialize",
   "WhileLoop",
   "WorkQueueArg",
