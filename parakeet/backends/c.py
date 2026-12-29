@@ -1259,6 +1259,11 @@ class HostEmitter(CFamilyEmitter):
     need_d = self._needs_d(s.var.uid)
     if isinstance(s.value, ir.Null):
       out.append(f"{pad}{name} = NULL; {name}_d = NULL;" if need_d else f"{pad}{name} = NULL;")
+    elif isinstance(s.value, ir.RtCall):
+      ct = self.buf_ctype(s.var.type.elt)
+      out.append(f"{pad}{name} = {self.expr(s.value)};")
+      if need_d:
+        out.append(f"{pad}{name}_d = ({ct}*)({name} ? {name}->data : NULL);")
     else:
       src = s.value.name  # type: ignore[attr-defined]
       out.append(f"{pad}{name} = {src}; {name}_d = {src}_d;" if need_d else f"{pad}{name} = {src};")
@@ -1379,6 +1384,13 @@ class HostEmitter(CFamilyEmitter):
           elif isinstance(x, ir.RtCall) and not x.pure:
             if x.name == "argsort":
               self.has_argsort = True
+              continue
+            if x.name == "core_op_pack_buf" and len(x.args) >= 3:
+              ia_arg, src_arg = x.args[0], x.args[2]
+              if isinstance(ia_arg, ir.Var) and isinstance(ia_arg.type, BufType) and ia_arg.uid not in local_defs:
+                writes[ia_arg.uid] = ia_arg
+              if isinstance(src_arg, ir.Var) and isinstance(src_arg.type, BufType) and src_arg.uid not in local_defs:
+                reads[src_arg.uid] = src_arg
               continue
             # An opaque host operation can read or modify its buffer arguments.
             # A full flush can discard unrelated device-only temporaries.
@@ -3500,7 +3512,7 @@ def _compile_lazy_cpu_fallback_worker(
 class CModule:
   """A compiled specialization: native entry point plus calling metadata."""
 
-  def __init__(self, fn: ir.Function, device=None):
+  def __init__(self, fn: ir.Function, device=None, *, namespace: str = "user", output_path=None):
     emitter = HostEmitter(fn, device)
     self.source = emitter.module()
     if config.print_code:
@@ -3533,6 +3545,8 @@ class CModule:
       entry_unit=emitter.entry_unit,
       worker_specs=emitter.worker_specs,
       entry_opt_level=emitter.entry_opt_level,
+      namespace=namespace,
+      output_path=output_path,
     )
     self.lib = toolchain.load(self.path)
     self.entry = self.lib.parakeet_entry

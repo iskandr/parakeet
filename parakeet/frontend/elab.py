@@ -1715,6 +1715,8 @@ class Elaborator(ArrayMixin):
   def call(self, fn, args: list, kwargs: dict | None = None, node: ast.AST | None = None):
     """Call any callable value."""
     kwargs = kwargs or {}
+    if getattr(fn, "__parakeet_core_op__", False):
+      return fn._elaborate_call(self, args, kwargs, node)
     if isinstance(fn, (PyFunc, Closure)):
       return self.call_user(fn, args, kwargs, node)
     from .. import lib

@@ -2279,7 +2279,11 @@ class CudaPlanner(DevicePlanner):
 
 
 class _CudaBinaryCache:
-  """Persistent on-disk CUBIN/PTX cache stored inside ``toolchain.cache_dir()``.
+  """Persistent on-disk CUBIN/PTX cache stored inside a ``toolchain`` cache namespace.
+
+  Defaults to ``toolchain.user_cache_dir() / "cuda_cubin"`` for user modules; pass
+  ``cache_root=toolchain.core_cache_dir`` (or a :class:`~pathlib.Path`) for core
+  GPU binaries stored under ``PARAKEET_CACHE_DIR/core/cuda_cubin/``.
 
   Keyed by ``(arch_tag, compiler_tag, sha256(source))`` with atomic
   ``tmp -> os.replace`` writes so repeated runs across processes skip NVRTC.
@@ -2294,7 +2298,10 @@ class _CudaBinaryCache:
     self.last_error: str | None = None
 
   def _dir(self):
-    root = self._cache_root if self._cache_root is not None else toolchain.cache_dir()
+    if self._cache_root is not None:
+      root = self._cache_root() if callable(self._cache_root) else self._cache_root
+    else:
+      root = toolchain.user_cache_dir()
     d = root / "cuda_cubin"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -2368,6 +2375,7 @@ class CuPyDriver:
     arch_tag = self.profile.nvrtc_arch(accelerated=False) or "sm_70"
     nvrtc_tag = self._nvrtc_version_tag(cupy)
     self._binary_cache = _CudaBinaryCache(arch_tag, nvrtc_tag)
+    self._core_binary_cache = _CudaBinaryCache(arch_tag, nvrtc_tag, cache_root=toolchain.core_cache_dir)
     self._nvcc_path = shutil.which("nvcc")
     self._nvcc_cache = _CudaBinaryCache(arch_tag, self._nvcc_version_tag(self._nvcc_path))
     self._ptx_arch = self.profile.ptx_target or arch_tag
@@ -2386,7 +2394,7 @@ class CuPyDriver:
     if cached is not None:
       return cached
     with cuda_preparation(spec):
-      binary = self._compile_nvrtc_binary(_RADIX_ARGSORT_CUDA)
+      binary = self._compile_nvrtc_binary(_RADIX_ARGSORT_CUDA, cache=self._core_binary_cache)
       if binary is not None:
         mod = self._load_binary_module(binary)
       else:
@@ -2411,7 +2419,7 @@ class CuPyDriver:
       return self._compile_splitk_reduce_fn()
 
   def _compile_splitk_reduce_fn(self):
-    binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA)
+    binary = self._compile_nvrtc_binary(_SPLITK_REDUCE_CUDA, cache=self._core_binary_cache)
     if binary is not None:
       mod = self._load_binary_module(binary)
       fn = mod.get_function("parakeet_splitk_reduce_f32")
@@ -2679,13 +2687,15 @@ class CuPyDriver:
     *,
     approx_math: bool = False,
     arch_accelerated: bool = False,
+    cache: _CudaBinaryCache | None = None,
   ) -> bytes | None:
     """Compile zero-header CUDA C++ directly through ``cupy.cuda.nvrtc`` to
     CUBIN (or PTX fallback), caching the compiled binary persistently on disk."""
+    bcache = cache if cache is not None else self._binary_cache
     arch_sm = self._target_arch(accelerated=arch_accelerated)
     target_tag = arch_sm or "default"
-    key = self._binary_cache.key_for(f"arch={target_tag}:am{int(approx_math)}:{code}")
-    cached = self._binary_cache.get(key)
+    key = bcache.key_for(f"arch={target_tag}:am{int(approx_math)}:{code}")
+    cached = bcache.get(key)
     if cached is not None:
       return cached
     try:
@@ -2737,10 +2747,10 @@ class CuPyDriver:
           break
       if binary is None:
         return None
-      self._binary_cache.put(key, binary)
+      bcache.put(key, binary)
       return binary
     except Exception as e:  # noqa: BLE001
-      self._binary_cache.last_error = f"{type(e).__name__}: {e}"
+      bcache.last_error = f"{type(e).__name__}: {e}"
       return None
 
   def _load_binary_module(self, binary: bytes):
@@ -3579,7 +3589,7 @@ class SimulatorDriver:
 
     tc = toolchain.get_toolchain()
     digest = hashlib.sha256((source + self.cxx).encode()).hexdigest()[:24]
-    cdir = toolchain.cache_dir()
+    cdir = toolchain.user_cache_dir()
     out = cdir / f"parakeet_cudasim_{digest}{tc.ext}"
     if out.exists():
       return out

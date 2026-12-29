@@ -70,7 +70,7 @@ def _is_immutable_implicit(obj, depth: int = 0) -> bool:
     return obj.__closure__ is None
   if isinstance(obj, np.generic):
     return True
-  if getattr(t, "__parakeet_lib_fn__", False):
+  if getattr(t, "__parakeet_lib_fn__", False) or getattr(t, "__parakeet_core_op__", False):
     return True
   if isinstance(obj, jit):
     return obj.__parakeet_fn__.__closure__ is None

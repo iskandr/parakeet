@@ -1361,20 +1361,36 @@ def test_public_cuda_jit_warm_direct_refreshes_last_plan_after_chunked_call(monk
 
 
 def test_clear_cache_removes_both_parakeet_and_legacy_pk_files(tmp_path, monkeypatch):
-  """Regression test: ``parakeet.clear_cache()`` must remove both current
-  ``parakeet_*`` modules and pre-upgrade legacy ``pk_*`` cached libraries."""
+  """Regression test: ``parakeet.clear_cache()`` removes user-namespace artifacts
+  and legacy flat ``parakeet_*``/``pk_*`` files while preserving ``core/`` unless
+  ``include_core=True``."""
   from parakeet.backends import toolchain
 
   monkeypatch.setattr(toolchain, "cache_dir", lambda: tmp_path)
   f_new = tmp_path / "parakeet_mod_abc123.so"
   f_old = tmp_path / "pk_mod_def456.so"
   f_keep = tmp_path / "unrelated_user_file.txt"
+  user_dir = tmp_path / "user"
+  user_dir.mkdir()
+  f_user = user_dir / "parakeet_mod_user1.so"
+  core_dir = tmp_path / "core"
+  core_dir.mkdir()
+  f_core = core_dir / "parakeet_pool_core1.o"
   f_new.write_bytes(b"new")
   f_old.write_bytes(b"old")
   f_keep.write_bytes(b"keep")
+  f_user.write_bytes(b"user")
+  f_core.write_bytes(b"core")
 
   removed = par.clear_cache()
-  assert removed == 2
+  assert removed == 3
   assert not f_new.exists()
   assert not f_old.exists()
+  assert not f_user.exists()
+  assert f_keep.exists()
+  assert f_core.exists()
+
+  removed_core = par.clear_cache(include_core=True)
+  assert removed_core == 1
+  assert not f_core.exists()
   assert f_keep.exists()

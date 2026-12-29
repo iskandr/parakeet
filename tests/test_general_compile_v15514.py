@@ -87,7 +87,7 @@ def test_batched_small_cpu_workers_reduce_cc_spawns_and_run_correctly(tmp_path, 
     assert mod.path.exists()
     # Batched small misses should use far fewer than 16 + 2 = 18 cc invocations
     assert cc_calls <= 6, f"expected batched cc spawns <= 6, got {cc_calls}"
-    batch_objs = list(tmp_path.glob("parakeet_wb_*.o"))
+    batch_objs = list((tmp_path / "user").glob("parakeet_wb_*.o"))
     assert len(batch_objs) >= 1
 
 
@@ -154,7 +154,7 @@ def test_cost_and_cache_aware_cpu_split_rule(tmp_path, monkeypatch):
     tc = toolchain.get_toolchain()
     w_tc_key = toolchain._worker_tc_key(tc, uses_gemm=False)
     sym, _ = c_backend._canonicalize_cpu_worker(*em_cold.worker_parts[0])
-    (tmp_path / f"{sym}_{w_tc_key}.o").write_bytes(b"cached-obj")
+    (toolchain.user_cache_dir() / f"{sym}_{w_tc_key}.o").write_bytes(b"cached-obj")
 
     em_warm = c_backend.HostEmitter(fn_tiny)
     em_warm.module()

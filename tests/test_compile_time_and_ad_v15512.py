@@ -307,12 +307,13 @@ def test_cpu_canonical_worker_obj_cache_reused_across_modules(tmp_path, monkeypa
     return u, v, w
 
   x = np.linspace(0.0, 1.0, 4096, dtype=np.float64)
+  user_dir = tmp_path / "user"
   with par.options(backend="multicore", num_threads=2, opt_level=3):
     ra = pipe_a(x)
-    w_objs_after_a = sorted(p.name for p in tmp_path.glob("parakeet_w_*.o"))
+    w_objs_after_a = sorted(p.name for p in user_dir.glob("parakeet_w_*.o"))
     assert len(w_objs_after_a) >= 3
     rb = pipe_b(x)
-    w_objs_after_b = sorted(p.name for p in tmp_path.glob("parakeet_w_*.o"))
+    w_objs_after_b = sorted(p.name for p in user_dir.glob("parakeet_w_*.o"))
   for a_arr, b_arr in zip(ra, rb, strict=True):
     np.testing.assert_allclose(np.asarray(a_arr), np.asarray(b_arr), rtol=1e-12)
   # pipe_b has different Python variable names and IR UIDs, yet reuses the exact same canonical worker .o files!

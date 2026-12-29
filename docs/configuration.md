@@ -49,4 +49,11 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 
 Default cache locations: `~/Library/Caches/parakeet` (macOS),
 `$XDG_CACHE_HOME/parakeet` or `~/.cache/parakeet` (Linux),
-`%LOCALAPPDATA%\parakeet\Cache` (Windows). Clear anytime with `par.clear_cache()`.
+`%LOCALAPPDATA%\parakeet\Cache` (Windows). The cache is organized into two
+namespaces: `core/` (runtime libraries, precompiled headers, `-O3` support
+objects, core GPU binaries, and Tier-1 `@core_op` binaries under
+`core/core_ops/`) and `user/` (compiled user `@par.jit` modules, canonical CPU
+worker objects, simulator libraries, and user CUDA CUBINs). Clear user
+artifacts anytime with `par.clear_cache()` (which preserves `core/`), clear
+everything with `par.clear_cache(include_core=True)`, or pre-populate `core/`
+during CI/container builds with `par.prewarm_core(targets=("cpu",))`.
