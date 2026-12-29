@@ -185,6 +185,17 @@ class SwizzleSpec:
         row_stride_elts=16,
         mode_tag="K_SW32_F16",
       )
+    if swiz_mode == 12832:
+      return cls(
+        bits=2,
+        base=3,
+        shift=2,
+        bank_count=32,
+        bank_width_bytes=4,
+        elem_bytes=4,
+        row_stride_elts=32,
+        mode_tag="K_SW128_32B",
+      )
     if swiz_mode == 324:
       return cls(
         bits=1,

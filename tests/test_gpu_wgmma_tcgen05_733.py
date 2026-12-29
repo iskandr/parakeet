@@ -417,13 +417,27 @@ def test_codegen_sm90a_wgmma_sm100a_tcgen05_sm80_unchanged_and_semirings():
   assert "tcgen05." not in trimmed80
   assert "parakeet_make_smem_desc" not in trimmed80
 
-  # Default (allow_modern_mma=None, env unset) safely stays on verified WMMA on SM90/SM100
-  kp90_def = generate_tiled_gpu_kernel(loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False)
-  assert kp90_def is not None and kp90_def.extra["tiled"]["matrix_unit"] == "wmma"
-  kp100_def = generate_tiled_gpu_kernel(
-    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm100, allow_blas=False
+  # Default (allow_modern_mma=None, env unset): both SM90a (wgmma) and SM100a (tcgen05)
+  # auto-promote verified WS-TMA paths (warp_specialized=None/True) while keeping non-TMA
+  # (warp_specialized=False) on TargetProfile-adapted WMMA.
+  kp90_nonws = generate_tiled_gpu_kernel(
+    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False, warp_specialized=False
   )
-  assert kp100_def is not None and kp100_def.extra["tiled"]["matrix_unit"] == "wmma"
+  assert kp90_nonws is not None and kp90_nonws.extra["tiled"]["matrix_unit"] == "wmma"
+  kp90_def = generate_tiled_gpu_kernel(
+    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False, warp_specialized=None
+  )
+  assert kp90_def is not None and kp90_def.extra["tiled"]["matrix_unit"] == "wgmma"
+  assert kp90_def.extra["tiled"]["uses_tma"] is True
+  kp100_nonws = generate_tiled_gpu_kernel(
+    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm100, allow_blas=False, warp_specialized=False
+  )
+  assert kp100_nonws is not None and kp100_nonws.extra["tiled"]["matrix_unit"] == "wmma"
+  kp100_def = generate_tiled_gpu_kernel(
+    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm100, allow_blas=False, warp_specialized=None
+  )
+  assert kp100_def is not None and kp100_def.extra["tiled"]["matrix_unit"] == "tcgen05"
+  assert kp100_def.extra["tiled"]["uses_tma"] is True
 
   # SM90a: Hopper wgmma (opt-in allow_modern_mma=True)
   kp90 = generate_tiled_gpu_kernel(
@@ -1004,9 +1018,10 @@ def test_direct_emit_wgmma_and_tcgen05_entry_points():
   assert fb_2sm["arch_accelerated"] is True
   assert "tcgen05.mma.cta_group::1" in fb_2sm["source"]
   assert "tcgen05.mma.cta_group::2" not in fb_2sm["source"]
-  # Fallback cta_group::1 must encode M=128 (NOT 256!) in its tcgen05 instruction descriptor.
+  # Fallback cta_group::1 must encode M=128 (NOT 256!) in its tcgen05 instruction descriptor
+  # (and uses multi-slab MN-major b_major=1 for row-major B[K, N] on 1-SM cta_group::1).
   idesc_256 = encode_tcgen05_inst_desc(256, cfg_2sm.bn, "float16", a_major=0, b_major=0)
-  idesc_128 = encode_tcgen05_inst_desc(128, cfg_2sm.bn, "float16", a_major=0, b_major=0)
+  idesc_128 = encode_tcgen05_inst_desc(128, cfg_2sm.bn, "float16", a_major=0, b_major=1)
   assert f"{idesc_256}u" in kp_2sm.source
   assert f"{idesc_128}u" in fb_2sm["source"]
   assert f"{idesc_256}u" not in fb_2sm["source"]
@@ -1027,13 +1042,15 @@ def test_direct_emit_wgmma_and_tcgen05_entry_points():
     "PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, 1024);" in kp_wg_ws.source or "__align__(1024)" in kp_wg_ws.source
   )
 
-  # FlashAttention monoidal QK/PV helpers enforce TF32 + 64x64 + 256B alignment + k_len<=0 mbarrier sync.
+  # FlashAttention monoidal QK/PV helpers enforce TF32 + 64x64 + 1024B alignment + 128B swizzle + k_len<=0 mbarrier sync.
   w_hlp = emit_wgmma_monoidal_qk_pv_helpers("float32")
   t_hlp = emit_tcgen05_monoidal_qk_pv_helpers("float32")
-  assert "__align__(256) __shared__ float cm_q[64 * 8];" in w_hlp
-  assert "__align__(256) __shared__ float cm_vt[64 * 8];" in w_hlp
-  assert "__align__(256) __shared__ float cm_q[64 * 8];" in t_hlp
-  assert "__align__(256) __shared__ float cm_vt[64 * 8];" in t_hlp
+  assert "__align__(1024) __shared__ float cm_q[64 * 32];" in w_hlp
+  assert "__align__(1024) __shared__ float cm_vt[64 * 32];" in w_hlp
+  assert "__align__(1024) __shared__ float cm_q[64 * 32];" in t_hlp
+  assert "__align__(1024) __shared__ float cm_vt[64 * 32];" in t_hlp
+  assert "parakeet_round_tf32_f32(" in w_hlp
+  assert "parakeet_round_tf32_f32(" in t_hlp
   assert "parakeet_mbarrier_arrive(acc_mbar);" in t_hlp
   with pytest.raises(ValueError, match="float32"):
     emit_wgmma_monoidal_qk_pv_helpers("float16")

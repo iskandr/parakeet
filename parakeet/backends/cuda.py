@@ -743,6 +743,9 @@ __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) {
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(v));
   return r;
 }
+__device__ __forceinline__ float parakeet_round_tf32_f32(float v) {
+  return __uint_as_float(parakeet_f32_to_tf32(v));
+}
 __device__ __forceinline__ unsigned int parakeet_u32_to_tf32(unsigned int u) {
   unsigned int r;
   asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "r"(u));
@@ -814,6 +817,7 @@ __device__ __forceinline__ void parakeet_mbarrier_wait(unsigned long long* mbar,
   (void)phase;
 }
 __device__ __forceinline__ unsigned int parakeet_f32_to_tf32(float v) { return __float_as_uint(v); }
+__device__ __forceinline__ float parakeet_round_tf32_f32(float v) { return v; }
 __device__ __forceinline__ unsigned int parakeet_u32_to_tf32(unsigned int u) { return u; }
 __device__ __forceinline__ void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
@@ -1059,7 +1063,11 @@ __device__ __forceinline__ unsigned long long parakeet_make_smem_desc(
   d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
   d |= (unsigned long long)(version & 0x7u) << 46;
   d |= (unsigned long long)(base_offset & 0x7u) << 49;
-  d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  if (swizzle_mode == 4u) {
+    d |= (1ULL << 61);
+  } else {
+    d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  }
   return d;
 }
 #endif
@@ -1313,6 +1321,7 @@ struct float2 { float x, y; };
 struct float4 { float x, y, z, w; };
 struct uint4 { unsigned int x, y, z, w; };
 static inline float2 make_float2(float x, float y) { return {x, y}; }
+static inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 static inline float parakeet_exp2_approx_f32(float x) { return std::exp2(x); }
 struct parakeet_dim3 { unsigned int x, y, z; };
 static parakeet_dim3 gridDim, blockIdx, blockDim;
@@ -1612,6 +1621,7 @@ static inline void parakeet_tma_load_2d(
         if (d->swizzle_enum == 1) bc ^= (((r >> 2) & 1) << 4);
         else if (d->swizzle_enum == 2) bc ^= (((r >> 1) & 3) << 4);
         else if (d->swizzle_enum == 3) bc ^= ((r & 7) << 4);
+        else if (d->swizzle_enum == 4) bc ^= ((r & 3) << 5);
         uint8_t* out_p = dst + (size_t)r * (size_t)row_bytes + (size_t)bc;
         if (d->base && gr >= 0 && gr < d->dim1 && gc >= 0 && gc < d->dim0) {
           std::memcpy(out_p, d->base + gr * d->stride1_bytes + gc * eb, (size_t)eb);
@@ -1657,7 +1667,11 @@ static inline unsigned long long parakeet_make_smem_desc(
   d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
   d |= (unsigned long long)(version & 0x7u) << 46;
   d |= (unsigned long long)(base_offset & 0x7u) << 49;
-  d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  if (swizzle_mode == 4u) {
+    d |= (1ULL << 61);
+  } else {
+    d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
+  }
   return d;
 }
 static inline void parakeet_store_u32_to_u16(unsigned short* dst, unsigned int packed) {
@@ -1689,6 +1703,7 @@ static inline unsigned int parakeet_f32_to_tf32(float v) {
   std::memcpy(&u, &v, 4);
   return u;
 }
+static inline float parakeet_round_tf32_f32(float v) { return v; }
 static inline unsigned int parakeet_u32_to_tf32(unsigned int u) { return u; }
 static inline void parakeet_mma_m16n8k8_tf32(
     float& d0, float& d1, float& d2, float& d3,
@@ -2092,7 +2107,14 @@ class CudaPlanner(DevicePlanner):
     if loop.shared_tile is not None:
       allow_blas = bool(config.blas and config.vendor_libs)
       tiled_plan = generate_tiled_gpu_kernel(
-        loop, free, "cuda", em, PRELUDE, profile=self.profile, allow_blas=allow_blas
+        loop,
+        free,
+        "cuda",
+        em,
+        PRELUDE,
+        profile=self.profile,
+        allow_blas=allow_blas,
+        warp_specialized=None,
       )
       if tiled_plan is not None:
         if allow_blas:
@@ -3635,6 +3657,9 @@ class SimulatorDriver:
         box = np.array([a])
         keep.append(box)
         ptrs[i] = box.ctypes.data
+    n_expected = 2 + len(plan.scalars) + 2 + len(plan.bufs)
+    if len(args) < n_expected:
+      raise ValueError(f"SimulatorDriver.launch received {len(args)} args, expected at least {n_expected}")
     with _SIM_LOCK:
       kernel.parakeet_sim_launch(grid, block, ptrs)
 
@@ -5242,7 +5267,8 @@ class CudaDevice(DeviceBase):
         tma_args: list = []
         tma_ok = True
         if need_tma:
-          if split_k_val != 1 or (need_cluster and not can_cluster):
+          tma_sk_ok = (split_k_val == 1) or ((not need_cluster) and (tiled_meta.get("split_k") is not None))
+          if (not tma_sk_ok) or (need_cluster and not can_cluster):
             tma_ok = False
           else:
             scalar_idx = {v.name: 2 + si for si, v in enumerate(plan.scalars)}

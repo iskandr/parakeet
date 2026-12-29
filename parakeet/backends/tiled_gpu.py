@@ -632,8 +632,10 @@ def _emit_cuda_wmma_stage_load(
   swizzle: bool = False,
   swiz_mode: int | SwizzleSpec | None = None,
   flat_tile_size: int | None = None,
+  sh_offset: int = 0,
   mma_dtype: str = "float32",
   low_inner: tuple[ScalarType, ir.Expr, set[int]] | None = None,
+  round_tf32: bool = False,
 ) -> None:
   """Emit cooperative loading of one A or B tile into ``sh_name`` stage ``buf_expr``,
   using 128-bit ``cp.async.cg`` DMA when ``unit_load`` is contiguous.
@@ -661,11 +663,42 @@ def _emit_cuda_wmma_stage_load(
   # the cheap runtime 16-byte pointer check unless explicitly proven 16-byte aligned.
   eff_aligned_16 = aligned_16 and not is_half
 
+  off_s = f" + {sh_offset}" if sh_offset else ""
+
   def _sh_elem(ts_expr: str, tf_expr: str) -> str:
     col = eff_swiz.c_col_expr(ts_expr, tf_expr)
     if flat_tile_size is not None:
-      return f"{sh_name}[({buf_expr}) * {flat_tile_size} + ({ts_expr}) * {sh_stride} + {col}]"
-    return f"{sh_name}[{buf_expr}][({ts_expr}) * {sh_stride} + {col}]"
+      return f"{sh_name}[({buf_expr}) * {flat_tile_size}{off_s} + ({ts_expr}) * {sh_stride} + {col}]"
+    return f"{sh_name}[{buf_expr}][({ts_expr}) * {sh_stride}{off_s} + {col}]"
+
+  def _emit_unit_vec_copy(dst_p: str, src_p: str, p: str) -> None:
+    if round_tf32 and not is_half:
+      lines.append(f"{p}if ((((unsigned long long){src_p}) & {align_mask}ULL) == 0ULL) {{")
+      lines.append(f"{p}  const float4 parakeet_gv = *(const float4*){src_p};")
+      lines.append(
+        f"{p}  *(float4*){dst_p} = make_float4("
+        "parakeet_round_tf32_f32(parakeet_gv.x), parakeet_round_tf32_f32(parakeet_gv.y), "
+        "parakeet_round_tf32_f32(parakeet_gv.z), parakeet_round_tf32_f32(parakeet_gv.w));"
+      )
+      lines.append(f"{p}}} else {{")
+      lines.append(f"{p}  #pragma unroll")
+      lines.append(
+        f"{p}  for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) "
+        f"{dst_p}[parakeet_v] = parakeet_round_tf32_f32({src_p}[parakeet_v]);"
+      )
+      lines.append(f"{p}}}")
+      return
+    if eff_aligned_16:
+      lines.append(f"{p}parakeet_cp_async_16({dst_p}, {src_p});")
+    else:
+      lines.append(f"{p}if ((((unsigned long long){src_p}) & {align_mask}ULL) == 0ULL) {{")
+      lines.append(f"{p}  parakeet_cp_async_16({dst_p}, {src_p});")
+      lines.append(f"{p}}} else {{")
+      lines.append(f"{p}  #pragma unroll")
+      lines.append(
+        f"{p}  for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) {dst_p}[parakeet_v] = {src_p}[parakeet_v];"
+      )
+      lines.append(f"{p}}}")
 
   chunks_per_row = fast_dim // vec_elts
   if (
@@ -691,17 +724,7 @@ def _emit_cuda_wmma_stage_load(
       em.block(u_prep, lines, len(pad) // 2 + 1)
       lines.append(f"{pad}  const long long parakeet_goff = (long long)({em.expr(u_idx)});")
       lines.append(f"{pad}  const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
-      if eff_aligned_16:
-        lines.append(f"{pad}  parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-      else:
-        lines.append(f"{pad}  if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
-        lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-        lines.append(f"{pad}  }} else {{")
-        lines.append(f"{pad}    #pragma unroll")
-        lines.append(
-          f"{pad}    for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
-        )
-        lines.append(f"{pad}  }}")
+      _emit_unit_vec_copy("parakeet_sp", "parakeet_gp", pad + "  ")
       lines.append(f"{pad}}}")
       return
     lines.append(f"{pad}  if ({slow_var.name} < {slow_lim}) {{")
@@ -710,37 +733,22 @@ def _emit_cuda_wmma_stage_load(
     lines.append(f"{pad}    const long long parakeet_goff = (long long)({em.expr(u_idx)});")
     if fast_full:
       lines.append(f"{pad}    const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
-      if eff_aligned_16:
-        lines.append(f"{pad}    parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-      else:
-        lines.append(f"{pad}    if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
-        lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-        lines.append(f"{pad}    }} else {{")
-        lines.append(f"{pad}      #pragma unroll")
-        lines.append(
-          f"{pad}      for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
-        )
-        lines.append(f"{pad}    }}")
+      _emit_unit_vec_copy("parakeet_sp", "parakeet_gp", pad + "    ")
     else:
       lines.append(f"{pad}    if (({fast_var.name} + {vec_elts - 1}) < {fast_lim}) {{")
       lines.append(f"{pad}      const {elem_ct}* parakeet_gp = &{b_ptr}[parakeet_goff];")
-      if eff_aligned_16:
-        lines.append(f"{pad}      parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-      else:
-        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & {align_mask}ULL) == 0ULL) {{")
-        lines.append(f"{pad}        parakeet_cp_async_16(parakeet_sp, parakeet_gp);")
-        lines.append(f"{pad}      }} else {{")
-        lines.append(f"{pad}        #pragma unroll")
-        lines.append(
-          f"{pad}        for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v) parakeet_sp[parakeet_v] = parakeet_gp[parakeet_v];"
-        )
-        lines.append(f"{pad}      }}")
+      _emit_unit_vec_copy("parakeet_sp", "parakeet_gp", pad + "      ")
       lines.append(f"{pad}    }} else {{")
       lines.append(f"{pad}      #pragma unroll")
       lines.append(f"{pad}      for (int parakeet_v = 0; parakeet_v < {vec_elts}; ++parakeet_v)")
-      lines.append(
-        f"{pad}        parakeet_sp[parakeet_v] = (({fast_var.name} + parakeet_v) < {fast_lim}) ? {b_ptr}[parakeet_goff + parakeet_v] : {zero_lit};"
-      )
+      if round_tf32 and not is_half:
+        lines.append(
+          f"{pad}        parakeet_sp[parakeet_v] = (({fast_var.name} + parakeet_v) < {fast_lim}) ? parakeet_round_tf32_f32({b_ptr}[parakeet_goff + parakeet_v]) : {zero_lit};"
+        )
+      else:
+        lines.append(
+          f"{pad}        parakeet_sp[parakeet_v] = (({fast_var.name} + parakeet_v) < {fast_lim}) ? {b_ptr}[parakeet_goff + parakeet_v] : {zero_lit};"
+        )
       lines.append(f"{pad}    }}")
     lines.append(f"{pad}  }} else {{")
     lines.append(f"{pad}    #pragma unroll")
@@ -754,7 +762,7 @@ def _emit_cuda_wmma_stage_load(
   # A contiguous vector can span two logical operands when widths are not
   # multiples of four. Only that vector (and unaligned or outer tails) needs
   # scalar loads. Selecting addresses permits the async path on every other tile.
-  partition = None if is_half else _partitioned_load(em, st, fast_var)
+  partition = None if (is_half or round_tf32) else _partitioned_load(em, st, fast_var)
   if partition is not None and fast_dim % 4 == 0:
     addr, edges = partition
     chunks = fast_dim // 4
@@ -790,7 +798,8 @@ def _emit_cuda_wmma_stage_load(
     val_expr_s = f"(unsigned short)({em.expr(inner_expr)})"
   else:
     elem_body = st.body
-    val_expr_s = f"(float)({em.expr(st.value)})"
+    raw_val_s = f"(float)({em.expr(st.value)})"
+    val_expr_s = f"parakeet_round_tf32_f32({raw_val_s})" if (round_tf32 and not is_half) else raw_val_s
 
   fast_shift = fast_dim.bit_length() - 1
   lines.append(
@@ -5615,7 +5624,7 @@ def generate_tiled_gpu_kernel(
   max_buffers: int | None = None,
   profile: TargetProfile | None = None,
   allow_blas: bool = True,
-  warp_specialized: bool = False,
+  warp_specialized: bool | None = False,
   allow_modern_mma: bool | None = None,
 ) -> KernelPlan | None:
   """Generate a cooperative ``__shared__`` (``target="cuda"``) or ``threadgroup``
@@ -5673,6 +5682,7 @@ def generate_tiled_gpu_kernel(
         if use_cuda_mu:
           from .gpu_modern_mma import (
             _plan_dim_bounds,
+            cuda_modern_mma_mode,
             emit_tcgen05_cuda_kernel,
             emit_wgmma_cuda_kernel,
             select_cuda_matrix_unit_backend,
@@ -5683,6 +5693,7 @@ def generate_tiled_gpu_kernel(
           for bd in plan.shape[:-2]:
             if isinstance(bd, ir.Const):
               batch_hi *= max(1, int(bd.value))
+          modern_mode = cuda_modern_mma_mode(allow_modern_mma)
           modern_kind = select_cuda_matrix_unit_backend(
             profile,
             mma_dtype,
@@ -5693,12 +5704,14 @@ def generate_tiled_gpu_kernel(
             allow_modern_mma=allow_modern_mma,
             workload="gemm",
           )
+          modern_ws = True if warp_specialized is None else bool(warp_specialized)
+          wmma_ws = bool(warp_specialized) if warp_specialized is not None else False
           if modern_kind == "tcgen05":
             kp = emit_tcgen05_cuda_kernel(
               loop,
               plan,
               free,
-              em,
+              type(em)() if modern_mode == "auto" else em,
               prelude,
               row_idx,
               col_idx,
@@ -5708,28 +5721,34 @@ def generate_tiled_gpu_kernel(
               mma_dtype=mma_dtype,
               max_buffers=max_buffers,
               allow_blas=allow_blas,
-              warp_specialized=warp_specialized,
+              warp_specialized=modern_ws,
             )
-            kp.extra["tiled"]["variants"] = [
-              {
-                "bm": int(kp.extra["tiled"]["bm"]),
-                "bn": int(kp.extra["tiled"]["bn"]),
-                "bk": int(kp.extra["tiled"]["bk"]),
-                "threads": int(kp.extra["tiled"]["threads"]),
-                "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
-                "arch_accelerated": True,
-                "source": kp.source,
-                "compiled": None,
-              }
-            ]
-            return kp
+            # In "auto" mode, only promote tcgen05 when the warp-specialized TMA pipeline
+            # is active (verified 1.66x-4.52x faster on B200); non-TMA prologues / batched
+            # contractions stay on TargetProfile-adapted mma.sync + cp.async + multi-tile.
+            if modern_mode != "auto" or kp.extra["tiled"].get("uses_tma", False):
+              kp.extra["tiled"]["variants"] = [
+                {
+                  "bm": int(kp.extra["tiled"]["bm"]),
+                  "bn": int(kp.extra["tiled"]["bn"]),
+                  "bk": int(kp.extra["tiled"]["bk"]),
+                  "threads": int(kp.extra["tiled"]["threads"]),
+                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                  "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
+                  "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
+                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                  "arch_accelerated": True,
+                  "source": kp.source,
+                  "compiled": None,
+                }
+              ]
+              return kp
           if modern_kind == "wgmma":
             kp = emit_wgmma_cuda_kernel(
               loop,
               plan,
               free,
-              em,
+              type(em)() if modern_mode == "auto" else em,
               prelude,
               row_idx,
               col_idx,
@@ -5739,22 +5758,29 @@ def generate_tiled_gpu_kernel(
               mma_dtype=mma_dtype,
               max_buffers=max_buffers,
               allow_blas=allow_blas,
-              warp_specialized=warp_specialized,
+              warp_specialized=modern_ws,
             )
-            kp.extra["tiled"]["variants"] = [
-              {
-                "bm": int(kp.extra["tiled"]["bm"]),
-                "bn": int(kp.extra["tiled"]["bn"]),
-                "bk": int(kp.extra["tiled"]["bk"]),
-                "threads": int(kp.extra["tiled"]["threads"]),
-                "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
-                "arch_accelerated": True,
-                "source": kp.source,
-                "compiled": None,
-              }
-            ]
-            return kp
+            # In "auto" mode, only promote Hopper wgmma when WS-TMA is active (verified
+            # 1.33x-2.47x faster on H100 across FP16/BF16 NN/NT/TN and TF32 NT/Split-K);
+            # TF32 NN/TN (no hardware MN-major SMEM in wgmma.tf32) and non-TMA prologues
+            # fall through cleanly to TargetProfile-adapted mma.sync + cp.async.
+            if modern_mode != "auto" or kp.extra["tiled"].get("uses_tma", False):
+              kp.extra["tiled"]["variants"] = [
+                {
+                  "bm": int(kp.extra["tiled"]["bm"]),
+                  "bn": int(kp.extra["tiled"]["bn"]),
+                  "bk": int(kp.extra["tiled"]["bk"]),
+                  "threads": int(kp.extra["tiled"]["threads"]),
+                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                  "static_smem_bytes": int(kp.extra["tiled"].get("static_smem_bytes", 0)),
+                  "regs_per_thread": int(kp.extra["tiled"].get("regs_per_thread", 0)),
+                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                  "arch_accelerated": True,
+                  "source": kp.source,
+                  "compiled": None,
+                }
+              ]
+              return kp
           if not has_wmma:
             return _generate_shared_tile_kernel(
               loop,
@@ -5765,12 +5791,12 @@ def generate_tiled_gpu_kernel(
               prelude,
               max_buffers=max_buffers,
               profile=profile,
-              warp_specialized=warp_specialized,
+              warp_specialized=wmma_ws,
             )
           eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
           max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
           primary_cfg = _choose_cuda_wmma_config(plan, mma_dtype=mma_dtype)
-          if not warp_specialized and _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
+          if not wmma_ws and _can_defer_cuda_wmma_source(plan, row_idx, col_idx):
             kp = _build_lazy_cuda_wmma_plan(
               loop,
               plan,
@@ -5819,7 +5845,7 @@ def generate_tiled_gpu_kernel(
               mma_dtype=mma_dtype,
               allow_blas=allow_blas,
               profile=profile,
-              warp_specialized=warp_specialized,
+              warp_specialized=wmma_ws,
             )
             primary_var = {
               "bm": int(kp.extra["tiled"]["bm"]),
@@ -5892,7 +5918,7 @@ def generate_tiled_gpu_kernel(
     prelude,
     max_buffers=max_buffers,
     profile=profile,
-    warp_specialized=warp_specialized,
+    warp_specialized=bool(warp_specialized) if warp_specialized is not None else False,
   )
 
 

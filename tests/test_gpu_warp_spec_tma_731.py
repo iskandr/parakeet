@@ -979,9 +979,17 @@ def test_codegen_sm90a_and_sm100a_warp_spec_tma_semiring_flash_and_prologue_fall
   assert "cluster_shape" not in kp80.extra["tiled"]
   assert "arch_accelerated" not in kp80.extra
 
-  # SM90a warp-specialized TMA + (2, 2) cluster multicast + fused tanh epilogue
+  # SM90a register-resident WMMA warp-specialized TMA + (2, 2) cluster multicast + fused tanh epilogue
   kp90 = generate_tiled_gpu_kernel(
-    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm90, allow_blas=False, warp_specialized=True
+    loop_bf,
+    free_bf,
+    "cuda",
+    CudaEmitter(),
+    PRELUDE,
+    profile=sm90,
+    allow_blas=False,
+    allow_modern_mma=False,
+    warp_specialized=True,
   )
   assert kp90 is not None
   tm90 = kp90.extra["tiled"]
@@ -1023,7 +1031,15 @@ def test_codegen_sm90a_and_sm100a_warp_spec_tma_semiring_flash_and_prologue_fall
   # SM100a Blackwell register-resident WMMA uses warp-specialized TMA + (2, 2) cluster
   # with register-resident compute+epilogue WGs (uses_tmem=False; TMEM split is reserved for tcgen05)
   kp100 = generate_tiled_gpu_kernel(
-    loop_bf, free_bf, "cuda", CudaEmitter(), PRELUDE, profile=sm100, allow_blas=False, warp_specialized=True
+    loop_bf,
+    free_bf,
+    "cuda",
+    CudaEmitter(),
+    PRELUDE,
+    profile=sm100,
+    allow_blas=False,
+    allow_modern_mma=False,
+    warp_specialized=True,
   )
   assert kp100 is not None
   tm100 = kp100.extra["tiled"]

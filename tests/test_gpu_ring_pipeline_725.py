@@ -488,7 +488,7 @@ def test_mma_codegen_4stage_mbarrier_and_48kib_fallback():
   # SM90 & SM100 synthetic profiles: emit mbarrier circular-buffer scaffolding with 7 stages (224 KiB)!
   for prof, exp_acc in ((sm90, 1), (sm100, 4)):
     kp_hi = generate_tiled_gpu_kernel(
-      loop_dyn, free_dyn, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False
+      loop_dyn, free_dyn, "cuda", CudaEmitter(), PRELUDE, profile=prof, allow_blas=False, allow_modern_mma=False
     )
     assert kp_hi is not None
     tm_hi = kp_hi.extra["tiled"]
