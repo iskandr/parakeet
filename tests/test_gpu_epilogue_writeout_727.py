@@ -14,7 +14,7 @@ import parakeet as par
 from parakeet.backends.cuda import PRELUDE, CudaEmitter, SimulatorDriver, _trim_cuda_prelude
 from parakeet.backends.device import KernelPlan
 from parakeet.backends.gpu_layout import SwizzleSpec
-from parakeet.backends.tiled_gpu import (
+from parakeet.backends.kernel_lower_tiled import (
   EpilogueStrategy,
   _emit_cuda_ldmatrix_x4,
   _emit_cuda_stmatrix_x4,

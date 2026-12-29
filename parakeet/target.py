@@ -2,7 +2,7 @@
 
 A :class:`TargetProfile` is frozen and hashable so it participates directly in
 specialization keys.  Middle-end passes (e.g. :mod:`parakeet.transforms.tiling`)
-and GPU kernel emitters (:mod:`parakeet.backends.tiled_gpu`) query it to choose
+and GPU kernel emitters (:mod:`parakeet.backends.kernel_lower_tiled`) query it to choose
 cache/SRAM tile sizes, reduction interchange, reduction chunk counts, and
 hardware matrix-unit lowering (Apple Metal ``simdgroup_matrix`` and NVIDIA CUDA
 ``nvcuda::wmma`` Tensor Cores).

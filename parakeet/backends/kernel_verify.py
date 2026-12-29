@@ -595,7 +595,7 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
       errors.extend(check_kernel_ir(fn.fallback_variant))
 
   # --- 3. Occupancy, threadblock limits & SMEM budget / >48 KiB opt-in ---
-  max_tpb = target.max_threads_per_block if (target is not None and target.max_threads_per_block > 0) else 1024
+  max_tpb = target.max_threads_per_block if (target is not None and target.max_threads_per_block > 1) else 1024
   regs_per_sm, max_threads_per_sm = cuda_sm_occupancy_limits(target)
   if target is not None and target.register_file_bytes_per_sm > 0:
     regs_per_sm = target.register_file_bytes_per_sm // 4

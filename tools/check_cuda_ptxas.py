@@ -295,8 +295,11 @@ def _collect_sample_kernels(
 
           # Exercise warp-specialized TMA + clustered modern MMA paths (wgmma on sm_90a, tcgen05 on sm_100a)
           # and Blackwell 2-SM cta_group::2 (uniform + WS TMA + fallback) under real NVRTC + ptxas.
-          from parakeet.backends.gpu_modern_mma import choose_tcgen05_config, emit_tcgen05_cuda_kernel
-          from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+          from parakeet.backends.kernel_lower_tiled import (
+            choose_tcgen05_config,
+            emit_tcgen05_cuda_kernel,
+            generate_tiled_gpu_kernel,
+          )
           from parakeet.transforms.contraction_layout import match_matrix_unit_plan
 
           spec_ws = _gemm_modern_nt_f16.specialize(
@@ -349,6 +352,20 @@ def _collect_sample_kernels(
                 fb_2sm = (kp_2sm.extra.get("tiled") or {}).get("non_cluster_fallback")
                 if isinstance(fb_2sm, dict) and fb_2sm.get("source"):
                   cuda_sources.append((f"modern_tcgen05_2sm_{tag}_k{idx}_fallback", fb_2sm["source"]))
+              kp_pp = emit_tcgen05_cuda_kernel(
+                plan.loop,
+                plan.loop.shared_tile,
+                free_vars,
+                cuda_mod.CudaEmitter(),
+                cuda_mod.PRELUDE,
+                *mm_2sm,
+                profile=dev.profile,
+                mma_dtype="float16",
+                allow_blas=False,
+                warp_specialized=True,
+                persistent_tiles=True,
+              )
+              cuda_sources.append((f"modern_tcgen05_tmem_pingpong_k{idx}", kp_pp.source))
         finally:
           if prev_mm is None:
             os.environ.pop("PARAKEET_CUDA_MODERN_MMA", None)

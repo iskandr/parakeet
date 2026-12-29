@@ -58,7 +58,7 @@ from parakeet.backends.gpu_tma import (
   validate_tma_descriptor_args,
 )
 from parakeet.backends.monoidal_gpu import generate_monoidal_gpu_kernel
-from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+from parakeet.backends.kernel_lower_tiled import generate_tiled_gpu_kernel
 from parakeet.ndtypes import BFloat16, BufType, Float16, Float32
 from parakeet.syntax import ir
 from parakeet.syntax.ops import I

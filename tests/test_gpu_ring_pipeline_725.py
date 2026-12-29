@@ -31,7 +31,7 @@ from parakeet.backends.gpu_pipeline import (
   emit_ring_buffer_wait_advance,
 )
 from parakeet.backends.monoidal_gpu import generate_monoidal_gpu_kernel
-from parakeet.backends.tiled_gpu import generate_tiled_gpu_kernel
+from parakeet.backends.kernel_lower_tiled import generate_tiled_gpu_kernel
 from parakeet.ndtypes import BFloat16, BufType, Float16, Float32
 from parakeet.syntax import ir
 from parakeet.syntax.ops import I
@@ -826,7 +826,7 @@ def test_mbarrier_noinc_and_drain_inval_and_infeasible_budget():
   assert tight.ctas_per_sm >= 1
 
   # profile=None fallback must respect max_shared_mem_bytes (not leak 163 KiB optin)
-  from parakeet.backends.tiled_gpu import _effective_cuda_pipeline_profile
+  from parakeet.backends.kernel_lower_tiled import _effective_cuda_pipeline_profile
 
   p48 = _effective_cuda_pipeline_profile(None, 48 * 1024)
   assert p48.effective_shared_mem_bytes(optin=True) == 48 * 1024

@@ -236,7 +236,7 @@ different output arrays. For example, a training step can compute the
 query, key and value projection gradients together. CUDA can divide a
 long reduction among more blocks when all partial sums choose the same
 destination. On the standard float32 path, partial output tiles retain
-the original stores to limit compilation time. The [store analysis](https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/tiled_gpu.py#L268)
+the original stores to limit compilation time. The [store analysis](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_tiled.py)
 checks conditions and indices, including intermediate variables. If an
 index depends on a partial sum, the original schedule is preserved.
 

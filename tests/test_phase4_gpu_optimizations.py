@@ -249,7 +249,7 @@ def test_coalesced_flash_mask_arbitrary_user_masks_parity():
 def test_split_stores_require_stable_destinations_and_plain_writes():
   from types import SimpleNamespace
 
-  from parakeet.backends.tiled_gpu import _match_piecewise_pure_store_epilogue, _split_k_output_mask
+  from parakeet.backends.kernel_lower_tiled import _match_piecewise_pure_store_epilogue, _split_k_output_mask
   from parakeet.ndtypes import Bool, BufType, Float32, Int64
   from parakeet.syntax import ir
 

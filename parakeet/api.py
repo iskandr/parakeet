@@ -957,7 +957,7 @@ class Backend:
     cuda_mk_mode = None
     if self.device_kind == "cuda":
       from .backends.gpu_megakernel import cuda_megakernel_mode
-      from .backends.gpu_modern_mma import cuda_modern_mma_mode
+      from .backends.kernel_lower_tiled import cuda_modern_mma_mode
 
       cuda_mma_mode = cuda_modern_mma_mode()
       cuda_mk_mode = cuda_megakernel_mode()

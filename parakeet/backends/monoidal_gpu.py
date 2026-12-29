@@ -31,11 +31,6 @@ from ..transforms.analysis import IndexFacts, TileInterval, tile_predicate_guard
 from .cfamily import CFamilyEmitter, Unsupported, defined_vars
 from .device import KernelPlan
 from .gpu_layout import StageLayout, SwizzleSpec, select_mma_atom
-from .gpu_modern_mma import (
-  emit_tcgen05_monoidal_qk_pv_helpers,
-  emit_wgmma_monoidal_qk_pv_helpers,
-  select_cuda_matrix_unit_backend,
-)
 from .gpu_pipeline import RingBufferPlan, emit_ring_buffer_decls, emit_ring_buffer_loop
 from .gpu_schedule import (
   choose_l2_swizzle_group,
@@ -57,7 +52,13 @@ from .gpu_tma import (
   stage_supports_tma,
   tma_swizzle_for_bytes,
 )
-from .tiled_gpu import _emit_cuda_wmma_stage_load, _extract_unit_stride_load
+from .kernel_lower_tiled import (
+  _emit_cuda_wmma_stage_load,
+  _extract_unit_stride_load,
+  emit_tcgen05_monoidal_qk_pv_helpers,
+  emit_wgmma_monoidal_qk_pv_helpers,
+  select_cuda_matrix_unit_backend,
+)
 
 _FLASH_V_SWIZZLE = SwizzleSpec(
   bits=2,

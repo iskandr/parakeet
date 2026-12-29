@@ -34,7 +34,7 @@ from parakeet.backends.ptx import (
   ptx_tidy,
   verify_ptx,
 )
-from parakeet.backends.tiled_gpu import _swizzle_col_expr
+from parakeet.backends.kernel_lower_tiled import _swizzle_col_expr
 
 # ---------------------------------------------------------------------------
 # Module-scoped @par.jit kernels (reused across shapes/tests to avoid recompiles)
