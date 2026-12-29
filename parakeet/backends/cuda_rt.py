@@ -1355,7 +1355,7 @@ static void parakeet_pool_invalidate_tma_range(parakeet_pool* pool, CUdeviceptr 
 static void parakeet_pool_free(parakeet_pool* pool, CUdeviceptr dptr, int64_t cap) {
   if (!dptr) return;
   if (cap < 0) {
-    if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, 1);
+    if (pool) parakeet_pool_invalidate_tma_range(pool, dptr, -cap);
     if (pool && g_drv.stream_sync) {
       CUstream s = (t_rt.active && t_rt.compute_stream) ? t_rt.compute_stream : pool->stream;
       g_drv.stream_sync(s);
@@ -5021,6 +5021,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
         int64_t atom_sk = sk > 16 ? 16 : sk;
         int64_t base_blocks = grid / sk;
         grid = base_blocks * atom_sk;
+        tiled_sk = atom_sk;
         if (!(orig_flags[ob] & 4)) {
           parakeet_cu_emit_memset(rt, dptrs[ob], (size_t)sizes[ob]);
         }
@@ -5030,6 +5031,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t 
       int64_t atom_sk = sk > 16 ? 16 : sk;
       int64_t base_blocks = grid / sk;
       grid = base_blocks * atom_sk;
+      tiled_sk = atom_sk;
       for (int b = 0; b < n_bufs && b < 64; ++b) {
         if ((kd->split_k_out_mask & (1ULL << b)) && !(orig_flags[b] & 4)) {
           parakeet_cu_emit_memset(rt, dptrs[b], (size_t)sizes[b]);

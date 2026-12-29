@@ -362,3 +362,140 @@ def test_hopper_auto_promotes_ws_tma_wgmma_and_keeps_tf32_nn_on_wmma(monkeypatch
   finally:
     dev.profile = orig_profile
     _reset_cuda_backend()
+
+
+_KEEP_MOCK_CBS: list = []
+
+
+def test_native_cuda_rt_splitk_atomic_fallback_propagates_capped_grid():
+  """Regression test: when Lock-Free Split-K workspace allocation fails (falling back
+  to atomic Split-K capped at 16 splits) AND TMA falls back to non_cluster_fn,
+  the fallback launch grid must use the capped split count (16), never stale 64."""
+  import ctypes
+
+  from parakeet.backends import cuda_rt
+
+  try:
+    rt = cuda_rt.NativeCudaRuntime(init_driver=False)
+  except Exception as exc:  # noqa: BLE001
+    pytest.skip(f"native cuda_rt unavailable: {exc}")
+
+  recorded: list[tuple[int, int, int]] = []
+
+  LAUNCH_CB = ctypes.CFUNCTYPE(
+    ctypes.c_int32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+  )
+  ALLOC_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t)
+  FREE_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64)
+  MEMSET_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_ubyte, ctypes.c_size_t, ctypes.c_void_p)
+  HTOD_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
+  DTOH_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t)
+  SYNC_CB = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)
+
+  next_ptr = [0x3000_0000]
+  ws_fails = [0]
+
+  def _launch(fn, gx, gy, gz, bx, by, bz, smem, stream, params, extra):
+    arr_p = ctypes.cast(params, ctypes.POINTER(ctypes.c_void_p))
+    csize_val = ctypes.cast(arr_p[1], ctypes.POINTER(ctypes.c_int64))[0]
+    recorded.append((int(fn or 0), int(gx), int(csize_val)))
+    return 0
+
+  def _alloc(out_p, nb):
+    # Fail 4 MiB Lock-Free Split-K workspace allocations (64 * 128 * 128 * 4 == 4 MiB)
+    if int(nb) >= 4 * 1024 * 1024:
+      ws_fails[0] += 1
+      return 2  # CUDA_ERROR_OUT_OF_MEMORY
+    out_p[0] = next_ptr[0]
+    next_ptr[0] += ((int(nb) + 255) & ~255) or 256
+    return 0
+
+  cbs = (
+    LAUNCH_CB(_launch),
+    ALLOC_CB(_alloc),
+    FREE_CB(lambda p: 0),
+    MEMSET_CB(lambda p, v, n, s: 0),
+    HTOD_CB(lambda d, h, n, s: 0),
+    DTOH_CB(lambda h, d, n: 0),
+    SYNC_CB(lambda s: 0),
+  )
+  _KEEP_MOCK_CBS.append(cbs)
+  assert rt.lib.parakeet_cu_init_custom(*[ctypes.cast(cb, ctypes.c_void_p).value for cb in cbs]) == 0
+
+  class ParakeetBuf(ctypes.Structure):
+    _fields_ = [
+      ("data", ctypes.c_void_p),
+      ("nbytes", ctypes.c_int64),
+      ("refcount", ctypes.c_int64),
+      ("flags", ctypes.c_int64),
+    ]
+
+  class Ctx(ctypes.Structure):
+    _fields_ = [
+      ("m", ctypes.c_int64),
+      ("n", ctypes.c_int64),
+      ("k", ctypes.c_int64),
+      ("out", ctypes.POINTER(ParakeetBuf)),
+    ]
+
+  out_mem = (ctypes.c_float * (128 * 128))()
+  parakeet_out = ParakeetBuf(ctypes.addressof(out_mem), ctypes.sizeof(out_mem), 1, 2)
+  ctx = Ctx(128, 128, 8192, ctypes.pointer(parakeet_out))
+
+  descs = (cuda_rt.ParakeetCuKDesc * 1)()
+  d = descs[0]
+  d.cu_fn = 0x2001
+  d.is_tiled = 1
+  d.block_threads = 256
+  d.bm = 128
+  d.bn = 128
+  d.n_dims = 2
+  d.dim_is_var[0] = 1
+  d.dim_val[0] = Ctx.m.offset
+  d.dim_is_var[1] = 1
+  d.dim_val[1] = Ctx.n.offset
+  d.n_bufs = 1
+  d.buf_offsets[0] = Ctx.out.offset
+  d.buf_written[0] = 1
+  d.split_k_enabled = 1
+  d.split_k_dim_is_var = 1
+  d.split_k_dim_val = Ctx.k.offset
+  d.split_k_out_buf = 0
+  d.n_variants = 1
+  d.var_fn[0] = 0x2001
+  d.var_bm[0] = 128
+  d.var_bn[0] = 128
+  d.var_bk[0] = 32
+  d.var_threads[0] = 256
+  d.var_smem[0] = 65536
+  d.var_regs_per_thread[0] = 64
+  d.n_tma_ops = 2
+  d.non_cluster_fn = 0x2002
+  d.non_cluster_threads = 128
+  d.non_cluster_smem = 32768
+  d.non_cluster_bm = 128
+  d.non_cluster_bn = 128
+
+  rt.lib.parakeet_cu_begin_call(1, 148, 0, ctypes.addressof(descs), 1, 0x9000, 0x9100, 0x9200, 0x9300, 16)
+  # Pass non-null splitk_reduce_fn so lock-free Split-K is selected (want_sk=64), while
+  # leaving tensor_map_encode_tiled unavailable (NULL) so TMA falls back to non_cluster_fn.
+  rt.lib.parakeet_cu_begin_call_ex(0xCAFE, 0, 0x9999)
+  assert rt.lib.parakeet_cu_dispatch(0, ctypes.byref(ctx), 1, 1) == 0
+  assert ws_fails[0] >= 1, "expected lock-free Split-K workspace allocation to fail"
+  assert recorded == [(0x2002, 16, 16)], f"expected non_cluster_fn with grid.x=16 & k_csize=16, got {recorded}"
+
+  n_err = ctypes.c_int32(0)
+  err_k = (ctypes.c_int32 * 4)()
+  stats = (ctypes.c_int64 * 7)()
+  rt.lib.parakeet_cu_end_call(None, None, 0, stats, ctypes.byref(n_err), err_k)
