@@ -64,6 +64,16 @@ GPU_MACHINE_RATES: dict[str, dict[str, float]] = {
     "vm_usd_hour_spot": 3.31800,
     "vm_usd_hour_flex-start": 5.73000,
   },
+  "a3-megagpu-8g": {
+    "vm_usd_hour_standard": 98.32000,  # 8x H100 Mega 80GB
+    "vm_usd_hour_spot": 29.49600,
+    "vm_usd_hour_flex-start": 51.00000,
+  },
+  "a3-ultragpu-8g": {
+    "vm_usd_hour_standard": 110.00000,  # 8x H200 141GB HBM3e
+    "vm_usd_hour_spot": 33.00000,
+    "vm_usd_hour_flex-start": 57.20000,
+  },
   "a4-highgpu-8g": {
     "vm_usd_hour_standard": 122.00000,  # 8x B200 180GB
     "vm_usd_hour_spot": 36.60000,
@@ -91,6 +101,8 @@ def gpu_bundle_slug(gpu_name: str | None = None, machine_type: str | None = None
   mt = (machine_type or "").lower()
   if mt.startswith("a4-"):
     return "b200"
+  if mt.startswith("a3-ultra"):
+    return "h200"
   if mt.startswith("a3-"):
     return "h100"
   if mt.startswith("a2-"):
@@ -150,6 +162,8 @@ CPU_PACKAGES: tuple[str, ...] = (
   "biopython",
   "biotite",
   "rdkit",
+  "isovar",
+  "orjson",
   "threadpoolctl",
 )
 
@@ -178,6 +192,7 @@ GPU_PACKAGES: tuple[str, ...] = (
   "biopython",
   "biotite",
   "rdkit",
+  "orjson",
   "threadpoolctl",
 )
 
@@ -439,9 +454,9 @@ T1=$(date +%s.%N)
     "'jax', jax.__version__, [d.platform for d in jax.devices()], "
     "'cupy', cupy.__version__, 'cudf', cudf.__version__)\""
     if tier == "gpu"
-    else '"$PY" -c "import torch, jax, numba, polars, duckdb, pyarrow, pykeops, faiss; '
+    else '"$PY" -c "import torch, jax, numba, polars, duckdb, pyarrow, pykeops, faiss, isovar, orjson; '
     "print('PREFLIGHT:', 'torch', torch.__version__, 'jax', jax.__version__, "
-    "'numba', numba.__version__, 'polars', polars.__version__)\""
+    "'numba', numba.__version__, 'polars', polars.__version__, 'isovar', isovar.__version__)\""
   )
   verify_hw = (
     'nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader | tee "$WORK/hardware.txt"\n'
@@ -544,13 +559,15 @@ uv pip install --python "$PY" {pkgs}
 export PYTHONPATH="$REPO"
 {verify_block}{"".join(run_blocks)}
 
-"$PY" -c '
+"$PY" - "$WORK" "{machine_type}" <<'PARAKEET_STAMP_PY'
 import json, pathlib, sys
 from tools.gcp_release_bench import gpu_bundle_slug, stamp_release_bundle
 work = pathlib.Path(sys.argv[1])
+machine_type = sys.argv[2]
 gpu_name = None
 if "{tier}" == "gpu":
-  hw = (work / "hardware.txt").read_text().strip().splitlines()
+  hw_path = work / "hardware.txt"
+  hw = hw_path.read_text().strip().splitlines() if hw_path.exists() else []
   gpu_name = hw[0].split(",")[0].strip() if hw else None
 for mode_name in {json.dumps([m for m, _ in modes])}:
   mdir = work / f"out_{{mode_name}}"
@@ -576,16 +593,16 @@ for mode_name in {json.dumps([m for m, _ in modes])}:
     bundle,
     release="{release}",
     revision="{revision}",
-    machine_type="{machine_type}",
+    machine_type=machine_type,
     zone="{zone}",
     provisioning="{provisioning}",
     gpu_name=gpu_name,
     physical_cores={threads if tier == "cpu" else None!r},
   )
-  out_name = f"suite-{{gpu_bundle_slug(gpu_name, {machine_type!r})}}" if "{tier}" == "gpu" else "suite-cpu32"
+  out_name = f"suite-{{gpu_bundle_slug(gpu_name, machine_type)}}" if "{tier}" == "gpu" else "suite-cpu32"
   suffix = "" if mode_name == "default" else f"-{{mode_name}}"
   (work / f"{{out_name}}{{suffix}}.json").write_text(json.dumps(stamped, indent=2) + "\\n")
-' "$WORK"
+PARAKEET_STAMP_PY
 """
 
 
@@ -974,7 +991,14 @@ def run_tier_sharded(*, shards: int, out_dir: Path, **kwargs: Any) -> dict[str, 
   if not kwargs.get("keep_vm"):
     _verify_cleanup(kwargs["gcloud"], prefix, kwargs.get("project"))
 
-  base_name = f"suite-{gpu_bundle_slug(None, kwargs.get('machine_type'))}" if tier == "gpu" else "suite-cpu32"
+  detected_gpu = None
+  if tier == "gpu":
+    hw0 = out_dir / f"{tier}_shard_0" / "gpu_hardware.txt"
+    if hw0.is_file():
+      hw_lines = hw0.read_text(encoding="utf-8").strip().splitlines()
+      if hw_lines:
+        detected_gpu = hw_lines[0].split(",")[0].strip()
+  base_name = f"suite-{gpu_bundle_slug(detected_gpu, kwargs.get('machine_type'))}" if tier == "gpu" else "suite-cpu32"
   for suffix in ("", "-compiled"):
     fname = f"{base_name}{suffix}.json"
     shard_bundles = []

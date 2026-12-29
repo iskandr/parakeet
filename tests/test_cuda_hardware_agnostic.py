@@ -33,7 +33,77 @@ def _cuda_usable() -> bool:
   return os.environ.get("PARAKEET_CUDA_SIMULATE") == "1" or par.available_backends().get("cuda") == "ok"
 
 
-pytestmark = pytest.mark.skipif(not _cuda_usable(), reason="CUDA backend/simulator unavailable")
+_REQUIRE_CUDA = pytest.mark.skipif(not _cuda_usable(), reason="CUDA backend/simulator unavailable")
+
+
+def test_call_key_and_bound_pins_resist_spec_address_reuse():
+  """Both unbound _call_key and BoundPins must use one stable per-specialization UID."""
+  from parakeet.backends.device import BoundPins, spec_uid
+
+  class _DummySpec:
+    pass
+
+  class _DummyPin:
+    def __init__(self, arr):
+      self._host = arr
+      self._dev_buf = None
+      self._addr = arr.ctypes.data
+      self._nbytes = arr.nbytes
+
+  arr = np.zeros((16, 16), dtype=np.float32)
+  pin_obj = _DummyPin(arr)
+
+  seen_uids: set[int] = set()
+  seen_unbound: set[int] = set()
+  seen_bound_empty: set[int] = set()
+  seen_bound_empty_ctrl: set[int] = set()
+  seen_bound_pinned: set[int] = set()
+  seen_bound_pinned_ctrl: set[int] = set()
+  seen_ids: set[int] = set()
+  reused_addr = False
+
+  for _ in range(64):
+    sp = _DummySpec()
+    if id(sp) in seen_ids:
+      reused_addr = True
+    seen_ids.add(id(sp))
+
+    uid = spec_uid(sp)
+    assert uid == cuda_mod.CudaDevice._spec_uid(sp)
+    assert uid not in seen_uids
+    seen_uids.add(uid)
+
+    # Unbound key matches BoundPins(empty) key for the same specialization & layout
+    bp_empty = BoundPins([], sp, [arr])
+    bp_pinned = BoundPins([(pin_obj, False)], sp, [arr])
+    k_unbound = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=[])
+    k_bound_empty = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=bp_empty)
+    assert k_unbound == k_bound_empty
+
+    k_unbound_ctrl = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=[], ctrl_scalars=(1, 7))
+    k_bound_empty_ctrl = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=bp_empty, ctrl_scalars=(1, 7))
+    assert k_unbound_ctrl == k_bound_empty_ctrl
+    assert k_bound_empty_ctrl != k_bound_empty
+
+    k_bound_pin = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=bp_pinned)
+    k_bound_pin_ctrl = cuda_mod.CudaDevice._call_key(sp, [arr], pinned=bp_pinned, ctrl_scalars=(1, 7))
+    assert k_bound_pin != k_bound_empty
+    assert k_bound_pin_ctrl != k_bound_pin
+
+    assert k_unbound not in seen_unbound
+    assert k_bound_empty not in seen_bound_empty
+    assert k_bound_empty_ctrl not in seen_bound_empty_ctrl
+    assert k_bound_pin not in seen_bound_pinned
+    assert k_bound_pin_ctrl not in seen_bound_pinned_ctrl
+
+    seen_unbound.add(k_unbound)
+    seen_bound_empty.add(k_bound_empty)
+    seen_bound_empty_ctrl.add(k_bound_empty_ctrl)
+    seen_bound_pinned.add(k_bound_pin)
+    seen_bound_pinned_ctrl.add(k_bound_pin_ctrl)
+    del sp, bp_empty, bp_pinned
+
+  assert reused_addr, "expected CPython allocator to reuse a short-lived spec address"
 
 
 @par.jit
@@ -74,6 +144,7 @@ def _causal_attn(q, k, v):
   return np.matmul(w, v)
 
 
+@_REQUIRE_CUDA
 def test_target_profile_and_cache_key_consistency(monkeypatch):
   prof = par.target_profile("cuda")
   assert prof.kind == "cuda"
@@ -114,6 +185,7 @@ def test_target_profile_and_cache_key_consistency(monkeypatch):
   assert "t_rt.py_fallback = (parakeet_py_fallback_fn)py_fallback;" in cuda_rt_mod.CUDA_RT_SOURCE
 
 
+@_REQUIRE_CUDA
 @pytest.mark.parametrize(
   ("dt_name", "np_dt", "tc", "rtol", "atol"),
   [
@@ -159,6 +231,7 @@ def test_hardware_agnostic_compiled_gemm_and_epilogues(dt_name, np_dt, tc, rtol,
     )
 
 
+@_REQUIRE_CUDA
 def test_hardware_agnostic_causal_flash_and_direct_ptx():
   rng = np.random.default_rng(77)
   for b, h, t, d in ((2, 2, 128, 64), (1, 2, 71, 64)):
@@ -188,6 +261,7 @@ def test_hardware_agnostic_causal_flash_and_direct_ptx():
     np.testing.assert_allclose(got, ref, rtol=tol, atol=tol)
 
 
+@_REQUIRE_CUDA
 def test_hardware_agnostic_tma_cluster_and_modern_mma_when_supported(monkeypatch):
   prof = par.target_profile("cuda")
   if prof.async_copy_kind != "tma":
