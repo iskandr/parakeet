@@ -9694,6 +9694,8 @@ def _format_ir_param_type(p: ir.Var | ir.ArrayParam) -> str:
     elt_name = p.buf.type.elt.strong.name if isinstance(p.buf.type, ir.BufType) else p.buf.type.strong.name
     dims = ", ".join("N" for _ in p.shape)
     return f"{elt_name}[{dims}]"
+  if isinstance(p.type, ir.BufType):
+    return f"buf[{p.type.elt.strong.name}]"
   return p.type.strong.name
 
 
@@ -9701,6 +9703,8 @@ def _format_ir_result_type(r: ir.Expr | ir.ArrayResult) -> str:
   if isinstance(r, ir.ArrayResult):
     dims = ", ".join("N" for _ in r.shape)
     return f"{r.elt.strong.name}[{dims}]"
+  if isinstance(r.type, ir.BufType):
+    return f"buf[{r.type.elt.strong.name}]"
   return r.type.strong.name
 
 
@@ -9991,7 +9995,11 @@ def analyze_function_algebraic_signature(
     ret_t = tuple(_format_ir_result_type(r) for r in fn.results)
 
   # Purity, input mutation, and exception checks across fn + subfunctions
-  in_buf_uids = {p.buf.uid for p in fn.params if isinstance(p, ir.ArrayParam)}
+  in_buf_uids = {
+    (p.buf.uid if isinstance(p, ir.ArrayParam) else p.uid)
+    for p in fn.params
+    if isinstance(p, ir.ArrayParam) or (isinstance(p, ir.Var) and isinstance(p.type, ir.BufType))
+  }
   mutates_inputs = any(isinstance(p, ir.ArrayParam) and p.writes for p in fn.params)
   may_raise = False
   pre_lower_impure = getattr(fn, "_pre_lower_impure_rtcall", None)
@@ -10050,8 +10058,10 @@ def analyze_function_algebraic_signature(
     raw_folds = collect_operator_folds(fn)
   op_profiles = tuple(_profile_operator_record(k, it, b, fast_math=fast_math) for k, it, b in raw_folds)
 
-  has_arrays = any(isinstance(p, ir.ArrayParam) for p in fn.params) or any(
-    isinstance(r, ir.ArrayResult) for r in fn.results
+  has_arrays = any(
+    isinstance(p, ir.ArrayParam) or (isinstance(p, ir.Var) and isinstance(p.type, ir.BufType)) for p in fn.params
+  ) or any(
+    isinstance(r, ir.ArrayResult) or (isinstance(r, ir.Expr) and isinstance(r.type, ir.BufType)) for r in fn.results
   )
   if has_arrays or op_profiles:
     cavs = _merge_caveats(*(p.caveats for p in op_profiles), effect_caveats)

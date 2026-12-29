@@ -18,7 +18,7 @@ from ..ndtypes import Int64
 from ..syntax import ops
 from ..syntax.ir import Const, Expr, Var
 from ..syntax.ops import ZERO, I, cast, cmp
-from ..syntax.records import ComplexArray, StructuredView
+from ..syntax.records import ComplexArray, Record, RecordArrayRecord, RecordArrayView, StructuredView
 from ..syntax.records import record_type as _record_type
 from ..syntax.values import CHEAP_COST, ArrayVal, RangeVal, describe
 from ..tree import tree_map as _py_tree_map
@@ -136,7 +136,12 @@ def map(el, f, *args, axis=0):  # noqa: A001
   if not args:
     raise el.error(TypeInferenceError, "map() needs at least one array argument")
   vals = [_arrayish(el, a) for a in args]
-  arrays = [a for a in vals if (isinstance(a, ArrayVal) and a.rank > 0) or isinstance(a, RaggedArray)]
+  has_record_array = any(isinstance(a, RecordArrayView) for a in vals)
+  arrays = [
+    a
+    for a in vals
+    if (isinstance(a, ArrayVal) and a.rank > 0) or isinstance(a, (RaggedArray, RecordArrayView, StructuredView))
+  ]
   if not arrays:
     return el.call(f, [el.as_scalar(v) if isinstance(v, ArrayVal) else v for v in vals])
   ax = _axis_arg(el, axis)
@@ -146,19 +151,37 @@ def map(el, f, *args, axis=0):  # noqa: A001
     shape = el.broadcast_shapes([a.shape for a in arrays], "arguments of map")
     adapted = []
     for v in vals:
-      if isinstance(v, ArrayVal):
+      if isinstance(v, (RecordArrayView, StructuredView)):
         if v.rank == 0:
-          adapted.append(el.as_scalar(v))
+          adapted.append(("scalar_rec", v))
+        else:
+          adapted.append(("rec_arr", v))
+      elif isinstance(v, ArrayVal):
+        if v.rank == 0:
+          adapted.append(("val", el.as_scalar(v)))
         else:
           v = _prepare(el, v)
-          adapted.append(el.broadcast_to(v, shape, consumed=True))
+          adapted.append(("arr", el.broadcast_to(v, shape, consumed=True)))
       else:
-        adapted.append(v)
+        adapted.append(("val", v))
 
     def at(idx):
-      return el.call(f, [el.tmp(el.elem(a, idx), "x") if isinstance(a, ArrayVal) else a for a in adapted])
+      call_args = []
+      for kind, a in adapted:
+        if kind == "arr":
+          call_args.append(el.tmp(el.elem(a, idx), "x"))
+        elif kind == "rec_arr":
+          if isinstance(a, RecordArrayView):
+            call_args.append(el._record_array_index(a, idx))
+          else:
+            call_args.append(el._struct_index(a, idx))
+        elif kind == "scalar_rec":
+          call_args.append(a)
+        else:
+          call_args.append(a)
+      return el.call(f, call_args)
 
-    return build_map(el, shape, at, "map")
+    return build_map(el, shape, at, "map", wrap_record_array=has_record_array)
   if isinstance(ax, tuple):
     raise el.error(StaticValueError, "map() takes a single axis (or None)")
   n = None
@@ -173,6 +196,22 @@ def map(el, f, *args, axis=0):  # noqa: A001
       elif not el.dim_equal(n, dim):
         el.check(cmp("eq", n, dim), "ValueError", "arguments of map have different lengths ({0} and {1})", n, dim)
       prepared.append((v, "ragged"))
+    elif isinstance(v, RecordArrayView) and v.rank > 0:
+      k = norm_axis(el, ax, v.rank)
+      dim = v.shape[k]
+      if n is None:
+        n = dim
+      elif not el.dim_equal(n, dim):
+        el.check(cmp("eq", n, dim), "ValueError", "arguments of map have different lengths ({0} and {1})", n, dim)
+      prepared.append((v, ("record_array", k)))
+    elif isinstance(v, StructuredView) and v.rank > 0:
+      k = norm_axis(el, ax, v.rank)
+      dim = v.shape[k]
+      if n is None:
+        n = dim
+      elif not el.dim_equal(n, dim):
+        el.check(cmp("eq", n, dim), "ValueError", "arguments of map have different lengths ({0} and {1})", n, dim)
+      prepared.append((v, ("structured", k)))
     elif isinstance(v, ArrayVal) and v.rank > 0:
       k = norm_axis(el, ax, v.rank)
       v = _prepare(el, v)
@@ -188,17 +227,24 @@ def map(el, f, *args, axis=0):  # noqa: A001
       prepared.append((v, None))
 
   def at(idx):
-    return el.call(
-      f,
-      [
-        v
-        if k is None
-        else (el._ragged_getitem(v, idx[0]) if k == "ragged" else el.axis_view(v, k, idx[0], consumed=True))
-        for v, k in prepared
-      ],
-    )
+    call_args = []
+    for v, k in prepared:
+      if k is None:
+        call_args.append(v)
+      elif k == "ragged":
+        call_args.append(el._ragged_getitem(v, idx[0]))
+      elif isinstance(k, tuple) and k[0] == "record_array":
+        call_args.append(el._record_array_axis_view(v, k[1], idx[0]))
+      elif isinstance(k, tuple) and k[0] == "structured":
+        s_idx = (
+          idx[0] if (v.rank == 1 and k[1] == 0) else tuple(idx[0] if d == k[1] else slice(None) for d in range(v.rank))
+        )
+        call_args.append(el._struct_index(v, s_idx))
+      else:
+        call_args.append(el.axis_view(v, k, idx[0], consumed=True))
+    return el.call(f, call_args)
 
-  return build_map(el, (n,), at, "map")
+  return build_map(el, (n,), at, "map", wrap_record_array=has_record_array)
 
 
 each = map
@@ -1556,7 +1602,7 @@ def _reduce_structured(el, f, x, init, axis, what: str):
       el.emit(ir.If(cmp("gt", total_red, ZERO), nonempty, empty_blk))
     for arr in out_arrays:
       el.record_store(arr)
-    return _rebuild_structured_scan_tree(in_tree, out_arrays)
+    return _rebuild_structured_scan_tree(in_tree, out_arrays, array_rank=len(lead_shape))
 
   # Heterogeneous init: accumulator structure differs from element tuple/record (sequential left-fold).
   assert init_tree is not None and init_flat is not None
@@ -1681,12 +1727,18 @@ def _flatten_structured_scan_input(el, x):
   return tree, arrays, n
 
 
-def _rebuild_structured_scan_tree(tree, items: list):
+def _rebuild_structured_scan_tree(tree, items: list, *, array_rank: int = 0):
   if tree[0] == "leaf":
     return items[tree[1]]
   _, rec, _cls, children = tree
-  built = [_rebuild_structured_scan_tree(ch, items) for ch in children]
-  return rec.build(built) if rec else tuple(built)
+  built = [_rebuild_structured_scan_tree(ch, items, array_rank=array_rank) for ch in children]
+  if rec is None:
+    return tuple(built)
+  if isinstance(rec, RecordArrayRecord):
+    if array_rank > 0:
+      return RecordArrayRecord(rec.cls, rec.names, array_rank, rec.dtype).build(built)
+    return Record(rec.cls, rec.names).build(built)
+  return rec.build(built)
 
 
 def _same_structured_scan_tree(state_tree, in_tree) -> bool:
@@ -1701,8 +1753,12 @@ def _same_structured_scan_tree(state_tree, in_tree) -> bool:
       return False
   elif s_rec is not None and s_rec.cls is dict:
     return False
-  elif s_rec is not None and i_rec is not None and s_rec != i_rec:
-    return False
+  elif s_rec is not None and i_rec is not None:
+    if isinstance(i_rec, RecordArrayRecord):
+      if (s_rec.cls, s_rec.names) != (i_rec.cls, i_rec.names):
+        return False
+    elif s_rec != i_rec:
+      return False
   return all(_same_structured_scan_tree(sc, ic) for sc, ic in zip(state_tree[3], in_tree[3], strict=True))
 
 
@@ -1792,7 +1848,7 @@ def _scan_structured(el, f, x, init, emit=None):
   el.emit(ir.IndexScan(n, index, body, fold, emit_block, scope, threads, el.loc()))
   for arr in out_arrays:
     el.record_store(arr)
-  result = _rebuild_structured_scan_tree(in_tree, out_arrays)
+  result = _rebuild_structured_scan_tree(in_tree, out_arrays, array_rank=1)
   if emit is not None:
     return el.call(emit, [result])
   return result
@@ -2101,16 +2157,24 @@ def filter(el, pred, *xs, map=None):  # noqa: A001, A002
     raise el.error(
       TypeInferenceError, f"filter() over {len(xs)} arrays needs map=: what to keep of each selected element"
     )
-  xs = [el.as_array(_arrayish(el, x)) for x in xs]
-  xs = [el.as_concrete(x) if x.buf is None and x.cost > CHEAP_COST else x for x in xs]
-  mask = _MAP.impl(el, pred, *xs, axis=0)
+  xs_prep = []
+  for x in xs:
+    if isinstance(x, RecordArrayView):
+      xs_prep.append(x)
+    else:
+      ax = el.as_array(_arrayish(el, x))
+      xs_prep.append(el.as_concrete(ax) if ax.buf is None and ax.cost > CHEAP_COST else ax)
+  mask = _MAP.impl(el, pred, *xs_prep, axis=0)
   if not isinstance(mask, ArrayVal) or mask.rank != 1:
     raise el.error(TypeInferenceError, "the predicate passed to filter must return a scalar")
   mask = el.cast_array(mask, _bool())
   idx = el.nonzero1d(mask)
   if map is None:
-    return el.getitem(xs[0], idx)
-  return _MAP.impl(el, map, *[el.getitem(x, idx) for x in xs], axis=0)
+    if isinstance(xs_prep[0], RecordArrayView):
+      return el._record_array_index(xs_prep[0], idx)
+    return el.getitem(xs_prep[0], idx)
+  gathered = [el._record_array_index(x, idx) if isinstance(x, RecordArrayView) else el.getitem(x, idx) for x in xs_prep]
+  return _MAP.impl(el, map, *gathered, axis=0)
 
 
 @libfunction("filter_reduce")
@@ -2352,9 +2416,14 @@ def _align_scatter_scalars(el, template_tree, v, what: str) -> tuple[tuple, list
           f"{what} dict keys {got_desc!r} do not match structured values keys {tuple(rec.names)!r}",
         )
       return ("tuple", rec, tuple(walk(ch, node[name]) for ch, name in zip(children, rec.names, strict=True)))
-    # Non-dict record (NamedTuple, dataclass, @par.record, etc.): accept same record or plain positional tuple
+    # Non-dict record (NamedTuple, dataclass, @par.record, RecordArray, etc.): accept same record or plain positional tuple
     if node_rec is not None:
-      if node_rec != rec:
+      mismatch = (
+        (node_rec.cls, node_rec.names) != (rec.cls, rec.names)
+        if isinstance(rec, RecordArrayRecord)
+        else (node_rec != rec)
+      )
+      if mismatch:
         raise el.error(
           TypeInferenceError,
           f"{what} record structure ({node_rec.cls.__name__}) must match structured values ({rec.cls.__name__})",

@@ -27,10 +27,12 @@ from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalE
 from .frontend import signature as sig
 from .frontend.arrays import Restart
 from .frontend.elab import Elaborated, Elaborator, ElabState, Options
+from .frontend.signature import _DeferredCopy
 from .ndtypes import ScalarType, StaticInt
 from .syntax.ir import ArrayParam, fmt_function
-from .syntax.records import invalidate_record_cache, record_type
+from .syntax.records import RecordArrayRecord, invalidate_record_cache, record_type
 from .target import TargetProfile
+from .transforms.live_fields import LiveFieldsInfo, analyze_live_fields
 
 MAX_RESTARTS = 500
 _U64 = 2**64
@@ -153,12 +155,57 @@ _PY_EXC = {
 }
 
 
+def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
+  """True iff ``a`` and ``b`` are overlapping 1-D strided views of the same AoS field."""
+  oa, ob = a.original, b.original
+  if oa.ndim != 1 or ob.ndim != 1 or oa.size == 0 or ob.size == 0:
+    return False
+  if a.dtype != b.dtype:
+    return False
+  sa, sb = oa.strides[0], ob.strides[0]
+  if sa <= 0 or sa != sb:
+    return False
+  pa, pb = oa.ctypes.data, ob.ctypes.data
+  if abs(pb - pa) % sa != 0:
+    return False
+  ea = pa + oa.shape[0] * sa
+  eb = pb + ob.shape[0] * sb
+  return pa < eb and pb < ea
+
+
+def _materialize_shared_1d_span(dcs: list[_DeferredCopy]) -> None:
+  """Materialize overlapping 1-D AoS field views into one shared contiguous buffer so
+  in-kernel mutations through one view are immediately visible through every aliasing view."""
+  stride = dcs[0].original.strides[0]
+  dt = dcs[0].dtype
+  anchor = min(dcs, key=lambda d: d.original.ctypes.data).original
+  min_ptr = anchor.ctypes.data
+  max_end = max(d.original.ctypes.data + d.original.shape[0] * stride for d in dcs)
+  span_len = (max_end - min_ptr) // stride
+  span_view = np.lib.stride_tricks.as_strided(anchor, shape=(span_len,), strides=(stride,))
+  if span_view.dtype == dt and span_view.flags.aligned:
+    span_buf = np.ascontiguousarray(span_view)
+  else:
+    span_buf = np.require(span_view, dtype=dt, requirements=["A", "C"])
+  for dc in dcs:
+    off = (dc.original.ctypes.data - min_ptr) // stride
+    dc._materialized = span_buf[off : off + dc.original.shape[0]]
+
+
 def _disjoint_arrays(values):
   """Prove pairwise disjoint byte extents in both host and native device memory."""
   host_ranges = []
   device_ranges = []
+  deferred: list[_DeferredCopy] = []
   for value in values:
-    if isinstance(value, DeviceArray):
+    if isinstance(value, _DeferredCopy):
+      if not value.size:
+        continue
+      for prev in deferred:
+        if prev is value or _deferred_copies_alias_1d_span(prev, value):
+          return False
+      deferred.append(value)
+    elif isinstance(value, DeviceArray):
       if not value.nbytes:
         continue
       host_ranges.append((value._addr, value._addr + value.nbytes))
@@ -205,6 +252,7 @@ class Specialization:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
+    self.live_fields: LiveFieldsInfo = analyze_live_fields(self.function)
     self._has_writes = any(entry[-1].writes for entry in self.plan if entry[0] != "s")
     self._io_type = ctypes.c_int64 * module.n_io
     self._fo_type = ctypes.c_double * module.n_fo
@@ -705,6 +753,32 @@ class Specialization:
         return v, uses_sc
       if tag == "rec":
         rec = spec[1]
+        if type(rec) is RecordArrayRecord:
+          sub = spec[2]
+          if sub[0] != "t" or len(sub) - 1 != len(rec.names):
+            return None
+          vals = []
+          uses_sc = False
+          for s in sub[1:]:
+            res = emit(s)
+            if res is None:
+              return None
+            val, sc = res
+            vals.append(val)
+            uses_sc = uses_sc or sc
+          from .record_array import RecordArray
+
+          ns["_RecordArray"] = RecordArray
+          cn = fresh("_c")
+          ns[cn] = rec.cls
+          dn = fresh("_rdt")
+          ns[dn] = rec.dtype
+          v = fresh("ra")
+          tgt = post_lines if uses_sc else pre_lines
+          pairs = ", ".join(f"{name!r}: {val}" for name, val in zip(rec.names, vals, strict=True))
+          sh_expr = f"tuple(int(_d) for _d in {vals[0]}.shape[:{rec.rank}])" if vals else "()"
+          tgt.append(f"  {v} = _RecordArray({cn}, {{{pairs}}}, shape={sh_expr}, dtype={dn}, _validate=False)")
+          return v, uses_sc
         if type(rec) is not Record:
           return None
         sub = spec[2]
@@ -1700,6 +1774,28 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         return True
 
       rec = record_type(val)
+      if rec is not None and type(rec) is RecordArrayRecord:
+        from .record_array import RecordArray
+
+        ns["_RecordArray"] = RecordArray
+        cn = fresh("_cls")
+        ns[cn] = rec.cls
+        nn = fresh("_rn")
+        ns[nn] = rec.names
+        dn = fresh("_rdt")
+        ns[dn] = rec.dtype
+        body.append(
+          f"  if _type({expr}) is not _RecordArray or {expr}._cls is not {cn} "
+          f"or {expr}._names != {nn} or _len({expr}._shape) != {rec.rank} or {expr}._dtype != {dn}: return None"
+        )
+        fv = fresh("_rf")
+        body.append(f"  {fv} = {expr}._fields")
+        for name in rec.names:
+          sv = fresh("v")
+          body.append(f"  {sv} = {fv}[{name!r}]")
+          if not emit_node(sv, val._fields[name], _leaves):
+            return False
+        return True
       if rec is not None and type(rec) is Record:
         cls = rec.cls
         names = rec.names
@@ -1985,7 +2081,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaves: list = []
     fixups: list = []
     try:
-      with sig.adapt_scope():
+      with sig.adapt_scope(), sig.defer_copy_scope():
         arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
@@ -2084,9 +2180,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       for spec in candidates:
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
-          if not kwargs and bound_varying is None and not fixups:
+          had_fixups = bool(fixups)
+          passed, writeback = self._finalize_fixups(spec, passed, fixups)
+          if not kwargs and bound_varying is None and not had_fixups:
             self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
-          return spec, passed, fixups
+          return spec, passed, writeback
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
       static = table.static.get(type_key, initial_static)
@@ -2094,9 +2192,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       for spec in table.specs.get(full_key, ()):
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
-          if not kwargs and bound_varying is None and not fixups:
+          had_fixups = bool(fixups)
+          passed, writeback = self._finalize_fixups(spec, passed, fixups)
+          if not kwargs and bound_varying is None and not had_fixups:
             self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
-          return spec, passed, fixups
+          return spec, passed, writeback
       if options is None:
         options = self._build_options(backend)
       spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
@@ -2104,9 +2204,75 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     passed = self._match(spec, leaves, fixups)
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
-    if not kwargs and bound_varying is None and not fixups:
+    had_fixups = bool(fixups)
+    passed, writeback = self._finalize_fixups(spec, passed, fixups)
+    if not kwargs and bound_varying is None and not had_fixups:
       self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
-    return spec, passed, fixups
+    return spec, passed, writeback
+
+  @staticmethod
+  def _finalize_fixups(spec: Specialization, passed: list, fixups: list) -> tuple[list, list]:
+    """Selectively materialize only live ``_DeferredCopy`` AoS fields and emit post-call
+    writeback ``fixups`` strictly for mutated fields (with overlapping-view alias safety)."""
+    if not fixups:
+      return passed, []
+    live = spec.live_fields
+    live_dcs: list[tuple[int, _DeferredCopy]] = [
+      (k, lv) for k, lv in enumerate(passed) if isinstance(lv, _DeferredCopy) and k in live.live_buf_params
+    ]
+    # Alias-safe shared span materialization for overlapping 1-D views of the same AoS field
+    # whenever at least one of the overlapping views is written by `spec`.
+    if len(live_dcs) >= 2 and live.written_buf_params:
+      n_ld = len(live_dcs)
+      parent = list(range(n_ld))
+
+      def _find(i: int) -> int:
+        while parent[i] != i:
+          parent[i] = parent[parent[i]]
+          i = parent[i]
+        return i
+
+      for i in range(n_ld):
+        for j in range(i + 1, n_ld):
+          dci, dcj = live_dcs[i][1], live_dcs[j][1]
+          if dci is not dcj and _deferred_copies_alias_1d_span(dci, dcj):
+            parent[_find(i)] = _find(j)
+
+      groups: dict[int, list[tuple[int, _DeferredCopy]]] = {}
+      for i in range(n_ld):
+        groups.setdefault(_find(i), []).append(live_dcs[i])
+      for grp in groups.values():
+        distinct_dcs = list({id(dc): dc for _, dc in grp}.values())
+        if len(distinct_dcs) >= 2 and any(k in live.written_buf_params for k, _ in grp):
+          _materialize_shared_1d_span(distinct_dcs)
+
+    writeback: list[tuple[np.ndarray, np.ndarray]] = []
+    seen_wb: set[int] = set()
+    converted_to_idx: dict[int, list[int]] = {}
+    for k, lv in enumerate(passed):
+      if isinstance(lv, _DeferredCopy):
+        if k in live.dead_buf_params:
+          # Skip copying/deinterleaving dead AoS fields completely!
+          passed[k] = lv.original
+        else:
+          arr = lv.materialize()
+          passed[k] = arr
+          if k in live.written_buf_params and id(lv) not in seen_wb:
+            seen_wb.add(id(lv))
+            writeback.append((lv.original, arr))
+      else:
+        converted_to_idx.setdefault(id(lv), []).append(k)
+
+    for orig, conv in fixups:
+      if isinstance(conv, _DeferredCopy):
+        continue
+      idxs = converted_to_idx.get(id(conv))
+      if idxs is None:
+        if spec._has_writes:
+          writeback.append((orig, conv))
+      elif any(k in live.written_buf_params for k in idxs):
+        writeback.append((orig, conv))
+    return passed, writeback
 
   @staticmethod
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
@@ -2158,14 +2324,14 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaf_shapes = {
       i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
       for i, lv in enumerate(leaves)
-      if isinstance(lv, (np.ndarray, DeviceArray))
+      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
     }
     while True:
       static = frozenset(state.static_leaves)
       keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
       try:
         elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray)) for v in leaves) > 1 and (
+        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray, _DeferredCopy)) for v in leaves) > 1 and (
           elaborated.writes_unknown or any(isinstance(p, ArrayParam) and p.writes for p in elaborated.function.params)
         )
         if alias_sensitive and not options.disjoint_inputs and _disjoint_arrays(leaves):
@@ -2214,7 +2380,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     leaf_shapes = {
       i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
       for i, lv in enumerate(leaves)
-      if isinstance(lv, (np.ndarray, DeviceArray))
+      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
     }
     from .transforms import pipeline
 

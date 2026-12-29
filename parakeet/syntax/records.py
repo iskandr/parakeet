@@ -138,6 +138,65 @@ class Record:
     return obj
 
 
+class RecordArrayView:
+  """Compile-time SoA view of ``Array[Record, D]`` over shared domain rank ``rank``."""
+
+  __slots__ = ("cls", "names", "_fields", "rank", "dtype")
+
+  def __init__(
+    self,
+    cls: type,
+    names: tuple[str, ...],
+    field_vals: tuple,
+    rank: int,
+    dtype: np.dtype | None = None,
+  ):
+    self.cls = cls
+    self.names = names
+    self._fields = tuple(field_vals)
+    self.rank = rank
+    self.dtype = dtype
+
+  def field(self, name: str):
+    return self._fields[self.names.index(name)]
+
+  @property
+  def shape(self) -> tuple:
+    return self._fields[0].shape[: self.rank] if self._fields else ()
+
+
+def _is_runtime_soa_leaf(v) -> bool:
+  return (
+    isinstance(v, np.ndarray)
+    or bool(getattr(type(v), "__parakeet_device_array__", False))
+    or bool(getattr(type(v), "__parakeet_record_array__", False))
+  )
+
+
+@dataclass(frozen=True)
+class RecordArrayRecord:
+  cls: type
+  names: tuple[str, ...]
+  rank: int
+  dtype: np.dtype | None = None
+
+  def values(self, obj):
+    if isinstance(obj, RecordArrayView):
+      return obj._fields
+    return tuple(obj._fields[name] for name in self.names)
+
+  def build(self, values):
+    vals = tuple(values)
+    if vals and all(_is_runtime_soa_leaf(v) for v in vals):
+      from ..record_array import RecordArray
+
+      shape = tuple(int(d) for d in vals[0].shape[: self.rank])
+      return RecordArray(
+        self.cls, dict(zip(self.names, vals, strict=True)), shape=shape, dtype=self.dtype, _validate=False
+      )
+    return RecordArrayView(self.cls, self.names, vals, self.rank, dtype=self.dtype)
+
+
 class StructuredView:
   """Compile-time view of a structured NumPy array as named field arrays."""
 
@@ -370,6 +429,10 @@ def _class_slot_names(cls: type) -> tuple[str, ...]:
 
 
 def _compute_record_info(cls: type) -> tuple:
+  if issubclass(cls, RecordArrayView):
+    return ("record_array_view", None)
+  if getattr(cls, "__parakeet_record_array__", False):
+    return ("record_array", None)
   if issubclass(cls, ComplexArray):
     return ("complex_array", None)
   if issubclass(cls, ComplexScalar):
@@ -427,6 +490,10 @@ def record_type(obj):
         continue
       names.append(attr_name)
     return Record(cls, tuple(sorted(names)))
+  if kind == "record_array_view":
+    return RecordArrayRecord(obj.cls, obj.names, obj.rank, obj.dtype)
+  if kind == "record_array":
+    return RecordArrayRecord(obj._cls, obj._names, len(obj._shape), obj._dtype)
   if kind == "complex_array":
     return ComplexArrayRecord(obj.dtype, obj.rank)
   if kind == "complex_scalar":

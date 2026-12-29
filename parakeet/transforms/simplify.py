@@ -287,6 +287,7 @@ def sweep(
   gone: set[int],
   *,
   removed: list[ir.Stmt] | None = None,
+  added: list[ir.Stmt] | None = None,
   modified: list[ir.Stmt] | None = None,
 ) -> tuple[list, bool]:
   """Remove dead operators and unused allocations from ``block`` in one pass."""
@@ -294,7 +295,7 @@ def sweep(
   changed = False
   for s in block:
     for b in ir.sub_blocks(s):
-      b[:], inner = sweep(b, live, dead_bufs, stored_bufs, gone, removed=removed, modified=modified)
+      b[:], inner = sweep(b, live, dead_bufs, stored_bufs, gone, removed=removed, added=added, modified=modified)
       changed |= inner
     if isinstance(s, IndexReduce):
       keep = [
@@ -364,7 +365,9 @@ def sweep(
         )
         if removed is not None:
           removed.append(s)
-        if modified is not None:
+        if added is not None:
+          added.append(red)
+        elif modified is not None:
           modified.append(red)
         out.append(red)
         changed = True
@@ -838,6 +841,7 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
     allocs, read_bufs, stored_bufs = buffer_liveness(fn)
     dead_bufs = allocs - read_bufs
     removed_stmts: list[ir.Stmt] = []
+    added_stmts: list[ir.Stmt] = []
     modified_stmts: list[ir.Stmt] = []
     fn.body[:], changed = sweep(
       fn.body,
@@ -846,6 +850,7 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
       stored_bufs,
       gone,
       removed=removed_stmts if ctx is not None else None,
+      added=added_stmts if ctx is not None else None,
       modified=modified_stmts if ctx is not None else None,
     )
     had_gone = bool(gone)
@@ -853,8 +858,8 @@ def dead_code(fn: ir.Function, options, ctx=None) -> None:
       drop_buffers(fn, gone, removed=removed_stmts if ctx is not None else None)
       gone.clear()
     if (changed or had_gone) and ctx is not None:
-      if (removed_stmts or modified_stmts) and not any(isinstance(st, IndexReduce) for st in modified_stmts):
-        ctx.notify_block_changed(removed=removed_stmts, modified=modified_stmts)
+      if removed_stmts or added_stmts or modified_stmts:
+        ctx.notify_block_changed(removed=removed_stmts, added=added_stmts, modified=modified_stmts)
       else:
         ctx.notify_block_changed()
     if not changed:
