@@ -276,27 +276,65 @@ entire Python and `@par.jit` call graph without AoS↔SoA repacking at every cal
 
 ---
 
-## 6. Lowering Boundary: Typed `KernelIR` & `TargetProfile` Portability
+## 6. Lowering Boundary: Typed `KernelIR`, Next-Gen GPUs & Persistent Megakernels
 
 At the bottom of the data-parallel graph, lowered GPU plans (`SharedTilePlan`,
 `MonoidalTilePlan`, `BlockReducePlan`, `BlockFilterPlan`, `ChainedScanPlan`,
 `MegakernelPlan`) lower into one typed, structured **`KernelIR`** parameterized
 exclusively by [`TargetProfile`](api.md#parakeet.TargetProfile), `StageLayout`,
-`SwizzleSpec`, and hardware `Atom` contracts:
+`SwizzleSpec`, and hardware `Atom` contracts — targeting NVIDIA SM 7.0 Volta
+through SM 10.0a/12.1a Blackwell and future generations, Apple Metal, and
+future 64-lane wavefront GPUs without raw-string escape hatches:
 
-* **Architecture-portable constructs:** `Subgroup(target.warp_size)`,
-  `SharedStage`, `AccStorage` (registers vs. Blackwell `TmemRing`),
-  `RingPipeline` (`mbarrier_tma` → `cp_async` → `bar_sync`), `TileContract`
-  (unifying `SharedTilePlan`, `MonoidalTilePlan`, `mma.sync`, `wgmma`,
-  `tcgen05`, and Apple Metal `simdgroup_matrix` with arbitrary user payloads),
-  `WarpSpecializedRegion`, `CollectiveOp`, `TileSchedule`, and `MegakernelStage`.
+* **Execution scopes & Blackwell/next-gen hardware constructs:**
+  - **`IssueScope`:** explicitly distinguishes `lane`, `elected_leader`
+    (`elect.sync` single-thread asynchronous `tcgen05`/TMA issue on SM100a+),
+    `subgroup(target.warp_size)` (warp-collective `mma.sync` / Metal SIMD-group
+    / 64-lane CDNA wavefront), `warpgroup` (Hopper `wgmma`), `cta`, and
+    `cta_pair_2sm` (Blackwell 2-CTA cooperative execution).
+  - **Explicit TMEM lifecycle & ping-pong rings:** `TmemAlloc` → `TmemSlice` →
+    `TmemLoad` / `TmemStore` / `TmemCopy` (S2T) → mandatory `TmemDealloc` on
+    all exit paths, supporting `acc_stages >= 2` ping-pong overlap (concurrent
+    MMA accumulation and epilogue/FlashAttention-4 `exp2` rescaling) and
+    block-scaled microscaling (`MXFP8` / `NVFP4`) scale-factor slots.
+  - **2-CTA cooperative MMA & DSMEM (`ClusterPeerOp`):** models
+    `tcgen05.mma.cta_group::2`, `TmaMulticast(cta_mask)`, cluster peer mbarrier
+    arrivals, and `DsmemRef(peer_rank, stage)` with mandatory `cta_group == 1`
+    non-cluster fallback.
+  - **Multi-role warp specialization (`WarpRole` graph):** generalizes
+    producer/consumer split to `N` specialized warp roles (e.g., TMA/CLC
+    scheduler, 1-thread MMA issuer, epilogue/TMA store, softmax/correction
+    warps) with independent `setmaxnreg` budgets connected by typed
+    `MbarrierChannel`s; degrades cleanly to uniform CTA execution on GPUs
+    without `setmaxnreg`/TMA.
+  - **Pipelined SM100 Cluster Launch Control (CLC) & TMA hardware features:**
+    asynchronous `ClcTryCancel` → `MbarrierWait` → `ClcQueryCancel`
+    (`clc_stages >= 2`), explicit `SwizzleAtom` (`128B_ATOM_32B`, etc.),
+    cache-eviction hints, `TmaPrefetch`, and `TmaReduce`.
+* **Unified tile pipelines & persistent megakernels:**
+  - `RingPipeline` (`mbarrier_tma` → `cp_async` → `bar_sync`), `TileContract`
+    (unifying `SharedTilePlan`, `MonoidalTilePlan`, `mma.sync`, `wgmma`,
+    `tcgen05`, and Apple Metal `simdgroup_matrix` with arbitrary user payloads),
+    and `CollectiveOp` (`WarpReduce`, `BlockReduce`, `WarpBallotCompact`,
+    `ChainedScan`, `PrivatizedScatter`).
+  - **Bulk-synchronous and fine-grained task-DAG megakernels:** supports both
+    `MegakernelStage` + monotonically epoch-tagged `EpochBarrier` AND
+    persistent 1-CTA-per-SM **`MegakernelTaskTape`** execution synchronized via
+    fine-grained **`PageCounterBarrier`** (`Signal` / `Wait` with explicit
+    `cta`/`cluster`/`gpu`/`sys` memory scopes and `acquire`/`release`
+    ordering), `ResidentScratch` SMEM/register inter-stage handoff, `L2PinHint`,
+    and on-device iterative loops.
 * **Verified before emission (`kernel_verify.py`):** Every `KernelFn` derives
   its `LaunchContract` directly from typed `params` (`BufferArg`, `ScalarArg`,
-  `TensorMapArg`, `WorkQueueArg`, `EpochBarrierArg`, `ErrorFlagArg`), enforcing
-  SMEM/TMEM/occupancy bounds, cluster-fallback completeness, async ring-pipeline
-  drain parity, Split-K stride propagation, odd-tail vectorization guards, and
-  megakernel deadlock freedom *before* printing CUDA C++, Direct PTX, or Metal.
+  `TensorMapArg`, `WorkQueueArg`, `EpochBarrierArg`, `PageCounterArg`,
+  `ErrorFlagArg`), enforcing SMEM/TMEM/multi-role register/occupancy bounds,
+  mandatory `TmemDealloc`, cluster-fallback completeness (`cluster_size % cta_group == 0`),
+  async ring-pipeline drain parity, Split-K stride propagation, odd-tail
+  vectorization & zero-trip guards, acyclic `Signal`→`Wait` task graphs,
+  **simultaneous-residency bounds** (`grid_ctas <= sm_count * min_active_ctas_per_sm`)
+  with automatic runtime fallback to separate launches, and deadlock freedom
+  *before* printing CUDA C++, Direct PTX, or Metal.
 * **Fast compilation:** Direct PTX lowers straight from verified `KernelIR`
-  (bypassing `NVRTC`), while loop-free host orchestration executes in a
-  precompiled C plan executor (bypassing `gcc`/`ld` on host wrappers) and heavy
-  cross-backend `@core_op`s compile once into a shape-polymorphic Tier-1 cache.
+  (bypassing `NVRTC`), loop-free host orchestration runs in a precompiled C
+  plan executor (bypassing `gcc`/`ld` on host wrappers), and heavy cross-backend
+  `@core_op`s compile once into a shape-polymorphic Tier-1 cache.
