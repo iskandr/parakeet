@@ -30,6 +30,7 @@ from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
   edit_distance_dp,
+  gotoh_global_align,
   gotoh_score_naive,
   myers_edit_distance,
 )
@@ -103,6 +104,7 @@ def _batched_gotoh_scores(seqs_a, seqs_b, match_s=2, mismatch_s=-1, gap_open=-4,
   Iy_row = np.full((b, 2, m + 1), neg_inf, dtype=np.int32)
   cigar_ops = np.zeros((b, n + m), dtype=np.uint8)
   cigar_lens = np.zeros((b, n + m), dtype=np.int32)
+  cigar_counts = np.zeros(b, dtype=np.int32)
 
   def _one(k):
     M_row[k, 0, 0] = np.int32(0)
@@ -194,10 +196,47 @@ def _batched_gotoh_scores(seqs_a, seqs_b, match_s=2, mismatch_s=-1, gap_open=-4,
     if cur_len > 0:
       cigar_ops[k, r_cnt] = cur_op
       cigar_lens[k, r_cnt] = cur_len
+      r_cnt += np.int32(1)
+    # Reverse CIGAR runs in-place into forward (origin -> end) order.
+    lo = np.int32(0)
+    hi = r_cnt - np.int32(1)
+    while lo < hi:
+      tmp_op = cigar_ops[k, lo]
+      cigar_ops[k, lo] = cigar_ops[k, hi]
+      cigar_ops[k, hi] = tmp_op
+      tmp_len = cigar_lens[k, lo]
+      cigar_lens[k, lo] = cigar_lens[k, hi]
+      cigar_lens[k, hi] = tmp_len
+      lo += np.int32(1)
+      hi -= np.int32(1)
+    cigar_counts[k] = r_cnt
     scores[k] = best_sc
 
   par.parfor(_one, b)
-  return scores
+  return scores, cigar_ops, cigar_lens, cigar_counts
+
+
+def _check_gotoh_traceback(out, seqs_a, seqs_b, ref_scores, *, n_cigar_check: int = 8) -> None:
+  """Validate batched Gotoh scores and forward-order RLE CIGAR runs against ``gotoh_global_align``."""
+  scores, ops, lens, counts = (np.asarray(x) for x in out)
+  np.testing.assert_array_equal(scores, ref_scores)
+  n_a, n_b = seqs_a.shape[1], seqs_b.shape[1]
+  for i in range(len(seqs_a)):
+    cnt = int(counts[i])
+    assert cnt > 0
+    row_ops = ops[i, :cnt]
+    row_lens = lens[i, :cnt]
+    consumed_a = int(np.sum(row_lens[(row_ops == 0) | (row_ops == 1)]))
+    consumed_b = int(np.sum(row_lens[(row_ops == 0) | (row_ops == 2)]))
+    assert consumed_a == n_a and consumed_b == n_b, (
+      f"CIGAR {i} length mismatch: ({consumed_a},{consumed_b}) != ({n_a},{n_b})"
+    )
+  for i in range(min(n_cigar_check, len(seqs_a))):
+    ref_sc, ref_ops, ref_lens = gotoh_global_align(seqs_a[i], seqs_b[i])
+    cnt = int(counts[i])
+    assert int(scores[i]) == int(ref_sc)
+    np.testing.assert_array_equal(ops[i, :cnt], np.asarray(ref_ops))
+    np.testing.assert_array_equal(lens[i, :cnt], np.asarray(ref_lens))
 
 
 @par.jit
@@ -488,7 +527,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   gotoh_arms["Parakeet (full traceback)"] = _bench(
     lambda: _batched_gotoh_scores(sa, sb, _backend="multicore"),
     repeats,
-    check=lambda out: np.testing.assert_array_equal(ref_gotoh, out),
+    check=lambda out: _check_gotoh_traceback(out, sa, sb, ref_gotoh),
   )
   try:
     from Bio.Align import PairwiseAligner
@@ -1904,7 +1943,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   scores = _batched_gotoh_naive(sa, sb, _backend="multicore")
   gotoh = {}
   native_arm(gotoh, "score-only", lambda: _batched_gotoh_naive(da, db, _backend="cuda"), scores)
-  native_arm(gotoh, "full traceback", lambda: _batched_gotoh_scores(da, db, _backend="cuda"), scores)
+  _try_arm(
+    gotoh,
+    "Parakeet (full traceback)",
+    lambda: _batched_gotoh_scores(da, db, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: _check_gotoh_traceback(out, sa, sb, scores),
+  )
   native_arm(
     gotoh, "Biotite sequences to score", lambda: inputs.gotoh_symbols(native_a, native_b, _backend="cuda"), scores
   )
@@ -2246,27 +2291,40 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   tx, sr, truth = make_rnaseq_dataset(n_genes=40, isoforms_per_gene=3, n_reads=100_000, read_len=100, seed=7)
   kidx = build_kmer_tx_index(tx, k=21)
   quant_args = tuple(kidx[key] for key in ("ht", "post_offs", "post_tx", "eff_lens", "n_tx"))
-  abundances = rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="multicore")
-  assert np.corrcoef(truth, abundances)[0, 1] >= 0.985
+  abundances_rolling = rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="multicore")
+  abundances_kmer = rnaseq_quant_kmer_em(sr, *quant_args, _backend="multicore")
+  assert np.corrcoef(truth, abundances_rolling)[0, 1] >= 0.985
+  assert np.corrcoef(truth, abundances_kmer)[0, 1] >= 0.985
   seq_text = texts(sr)
   quant = {}
-  native_arm(
+
+  def _check_quant(expected):
+    def _chk(out):
+      arr = np.asarray(out)
+      np.testing.assert_allclose(arr, expected, rtol=1e-7, atol=1e-8)
+      assert np.corrcoef(truth, arr)[0, 1] >= 0.985
+
+    return _chk
+
+  _try_arm(
     quant,
-    "rolling EC + EM",
+    "Parakeet (rolling EC + EM)",
     lambda: rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="cuda"),
-    abundances,
+    sync=cp_sync,
+    check=_check_quant(abundances_rolling),
   )
-  native_arm(
+  _try_arm(
     quant,
-    "k-mer + EM",
+    "Parakeet (k-mer + EM)",
     lambda: rnaseq_quant_kmer_em(sr, *quant_args, _backend="cuda"),
-    abundances,
+    sync=cp_sync,
+    check=_check_quant(abundances_kmer),
   )
   native_arm(
     quant,
     "list[str] to abundance",
     lambda: inputs.quant_rows(seq_text, sr.shape[1], *quant_args, _backend="cuda"),
-    abundances,
+    abundances_rolling,
   )
   _cp_quant = bio_gpu_kernels.build_rnaseq_em_cuda(kidx)
   _try_arm(
@@ -2274,7 +2332,7 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     "CuPy RawKernel (rolling EC + EM)",
     lambda: _cp_quant(sr),
     sync=cp_sync,
-    check=lambda out: np.testing.assert_allclose(np.asarray(out), abundances, rtol=1e-7, atol=1e-8),
+    check=_check_quant(abundances_rolling),
   )
   results["rnaseq_quant_100k"] = {
     "label": "RNA-seq transcript quantification (100k reads × 120 isoforms)",
