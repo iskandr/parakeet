@@ -1,0 +1,2663 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+        <meta name="description" content="Runtime data-parallel compiler for numerical Python, NumPy, PyTorch, and pandas — algebraic analysis and fused native code for CPUs, Apple Metal, and NVIDIA CUDA.">
+      
+      
+      
+        <link rel="canonical" href="https://rubinsteyn.com/parakeet/data-parallel-formalism/">
+      
+      
+        <link rel="prev" href="../algebra/">
+      
+      
+        <link rel="next" href="../rewrites/">
+      
+      
+        
+      
+      
+      <link rel="icon" href="../assets/favicon.svg">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.3">
+    
+    
+      
+        <title>Formal graph & boundaries - Parakeet v2.1.0</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.57a0d79d.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.fb2fffe2.min.css">
+      
+      
+
+
+    
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Source+Sans+3:300,300i,400,400i,700,700i%7CIBM+Plex+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Source Sans 3";--md-code-font:"IBM Plex Mono"}</style>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/_mkdocstrings.css">
+    
+      <link rel="stylesheet" href="../stylesheets/extra.css">
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce((e,_)=>(e<<5)-e+_.charCodeAt(0),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="indigo">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#formal-data-parallel-graph-boundary-peeling" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="Parakeet v2.1.0" class="md-header__button md-logo" aria-label="Parakeet v2.1.0" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            Parakeet v2.1.0
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Formal graph & boundaries
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="custom" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="m17.75 4.09-2.53 1.94.91 3.06-2.63-1.81-2.63 1.81.91-3.06-2.53-1.94L12.44 4l1.06-3 1.06 3zm3.5 6.91-1.64 1.25.59 1.98-1.7-1.17-1.7 1.17.59-1.98L15.75 11l2.06-.05L18.5 9l.69 1.95zm-2.28 4.95c.83-.08 1.72 1.1 1.19 1.85-.32.45-.66.87-1.08 1.27C15.17 23 8.84 23 4.94 19.07c-3.91-3.9-3.91-10.24 0-14.14.4-.4.82-.76 1.27-1.08.75-.53 1.93.36 1.85 1.19-.27 2.86.69 5.83 2.89 8.02a9.96 9.96 0 0 0 8.02 2.89m-1.64 2.02a12.08 12.08 0 0 1-7.8-3.47c-2.17-2.19-3.33-5-3.49-7.82-2.81 3.14-2.7 7.96.31 10.98 3.02 3.01 7.84 3.12 10.98.31"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="custom" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3m0-7 2.39 3.42C13.65 5.15 12.84 5 12 5s-1.65.15-2.39.42zM3.34 7l4.16-.35A7.2 7.2 0 0 0 5.94 8.5c-.44.74-.69 1.5-.83 2.29zm.02 10 1.76-3.77a7.131 7.131 0 0 0 2.38 4.14zM20.65 7l-1.77 3.79a7.02 7.02 0 0 0-2.38-4.15zm-.01 10-4.14.36c.59-.51 1.12-1.14 1.54-1.86.42-.73.69-1.5.83-2.29zM12 22l-2.41-3.44c.74.27 1.55.44 2.41.44.82 0 1.63-.17 2.37-.44z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 3A6.5 6.5 0 0 1 16 9.5c0 1.61-.59 3.09-1.56 4.23l.27.27h.79l5 5-1.5 1.5-5-5v-.79l-.27-.27A6.52 6.52 0 0 1 9.5 16 6.5 6.5 0 0 1 3 9.5 6.5 6.5 0 0 1 9.5 3m0 2C7 5 5 7 5 9.5S7 14 9.5 14 14 12 14 9.5 12 5 9.5 5"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0" data-md-scrollfix>
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/iskandr/parakeet" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    iskandr/parakeet
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+    
+      
+<nav class="md-tabs" aria-label="Tabs" data-md-component="tabs">
+  <div class="md-grid">
+    <ul class="md-tabs__list">
+      
+        
+  
+  
+  
+  
+    <li class="md-tabs__item">
+      <a href=".." class="md-tabs__link">
+        
+  
+  
+    
+  
+  Home
+
+      </a>
+    </li>
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../quickstart/" class="md-tabs__link">
+          
+  
+  
+  Guide
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+    
+  
+  
+    
+    
+      <li class="md-tabs__item md-tabs__item--active">
+        <a href="../internals/" class="md-tabs__link">
+          
+  
+  
+  Compiler
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../execution-engine/" class="md-tabs__link">
+          
+  
+  
+  Execution Engine
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../wrappers/" class="md-tabs__link">
+          
+  
+  
+  Library Adapters
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../gallery/" class="md-tabs__link">
+          
+  
+  
+  Examples
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../release-benchmarks/" class="md-tabs__link">
+          
+  
+  
+  Benchmarks
+
+        </a>
+      </li>
+    
+  
+
+      
+        
+  
+  
+  
+  
+    
+    
+      <li class="md-tabs__item">
+        <a href="../api/" class="md-tabs__link">
+          
+  
+  
+  Reference
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ul>
+  </div>
+</nav>
+    
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+  
+
+
+<nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="Parakeet v2.1.0" class="md-nav__button md-logo" aria-label="Parakeet v2.1.0" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    Parakeet v2.1.0
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/iskandr/parakeet" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    iskandr/parakeet
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list" data-md-scrollfix>
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Home
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_2" >
+        
+          
+          <label class="md-nav__link" for="__nav_2" id="__nav_2_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Guide
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_2_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_2">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Guide
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../quickstart/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Quickstart
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../language/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Language & types
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../operators/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Operators
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../autodiff/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Autodiff
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../performance/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Performance
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../debugging/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Debugging
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../porting/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Porting
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    
+    
+    
+    
+      
+        
+        
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--active md-nav__item--section md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3" checked>
+        
+          
+          <label class="md-nav__link" for="__nav_3" id="__nav_3_label" tabindex="">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compiler
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_3_label" aria-expanded="true">
+          <label class="md-nav__title" for="__nav_3">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Compiler
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../internals/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Pipeline
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../primitives/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Core IR & tiling
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../algebra/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data-parallel optimization
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Formal graph & boundaries
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Formal graph & boundaries
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-design-principle-stay-coarse-and-data-parallel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Design Principle: Stay Coarse and Data-Parallel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-the-hierarchical-data-parallel-calculus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. The Hierarchical Data-Parallel Calculus
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. The Hierarchical Data-Parallel Calculus">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-index-domains-d" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Index Domains (D)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-types-recursive-product-type-isomorphism-arrayrecord-recordarray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Types &amp; Recursive Product-Type Isomorphism (Array[Record] ≅ Record[Array])
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-universal-data-parallel-combinators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 Universal Data-Parallel Combinators
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-inferred-combiner-witness-lattice" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Inferred Combiner Witness Lattice
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-core-rewrite-axioms-cost-guided-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Core Rewrite Axioms &amp; Cost-Guided Selection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. Core Rewrite Axioms &amp; Cost-Guided Selection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#persistent-incremental-data-parallel-graph-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Persistent Incremental Data-Parallel Graph State
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-modular-subfunctions-boundaryprofile-sound-boundary-peeling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Modular SubFunctions, BoundaryProfile &amp; Sound Boundary Peeling
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Modular SubFunctions, BoundaryProfile &amp; Sound Boundary Peeling">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-formal-definition-of-boundaryprofileg_s" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Formal Definition of BoundaryProfile(G_S)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-boundary-peeling-soundness-theorem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Boundary Peeling &amp; Soundness Theorem
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#43-outlining-vs-persistent-gpu-megakernels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.3 Outlining vs. Persistent GPU Megakernels
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-transparent-parrecordarray-runtime-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Transparent par.RecordArray Runtime Boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-lowering-boundary-typed-kernelir-next-gen-gpus-persistent-megakernels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Lowering Boundary: Typed KernelIR, Next-Gen GPUs &amp; Persistent Megakernels
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-data-parallel-out-of-core-streaming-streamedaxis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Data-Parallel Out-of-Core Streaming (StreamedAxis)
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../rewrites/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rewrite rules
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../philosophy/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Design & history
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_4" >
+        
+          
+          <label class="md-nav__link" for="__nav_4" id="__nav_4_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Execution Engine
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_4_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_4">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Execution Engine
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../execution-engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../backends/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Backends & GPUs
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_5" >
+        
+          
+          <label class="md-nav__link" for="__nav_5" id="__nav_5_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Library Adapters
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_5_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_5">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Library Adapters
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../wrappers/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Data & operation adapters
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../pytorch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    PyTorch
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../supported/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Supported functions
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6" >
+        
+          
+          <label class="md-nav__link" for="__nav_6" id="__nav_6_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Examples
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_6_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_6">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Examples
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gallery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Gallery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../gallery/nanogpt/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    nanoGPT
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../bioinformatics/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bioinformatics
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_7" >
+        
+          
+          <label class="md-nav__link" for="__nav_7" id="__nav_7_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Benchmarks
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_7_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_7">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Benchmarks
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../release-benchmarks/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Current
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmarks-archive/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Archive
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    
+    
+    
+    
+      
+      
+        
+      
+    
+    
+    <li class="md-nav__item md-nav__item--nested">
+      
+        
+        
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_8" >
+        
+          
+          <label class="md-nav__link" for="__nav_8" id="__nav_8_label" tabindex="0">
+            
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Reference
+  
+
+    
+  </span>
+  
+  
+
+            <span class="md-nav__icon md-icon"></span>
+          </label>
+        
+        <nav class="md-nav" data-md-level="1" aria-labelledby="__nav_8_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_8">
+            <span class="md-nav__icon md-icon"></span>
+            
+  
+    Reference
+  
+
+          </label>
+          <ul class="md-nav__list" data-md-scrollfix>
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../api/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    API
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ir-reference/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    IR reference
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../migrating/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Migrating from 0.x
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../changelog/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Changelog
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+          </ul>
+        </nav>
+      
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#1-design-principle-stay-coarse-and-data-parallel" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        1. Design Principle: Stay Coarse and Data-Parallel
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#2-the-hierarchical-data-parallel-calculus" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2. The Hierarchical Data-Parallel Calculus
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="2. The Hierarchical Data-Parallel Calculus">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#21-index-domains-d" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1 Index Domains (D)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#22-types-recursive-product-type-isomorphism-arrayrecord-recordarray" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.2 Types &amp; Recursive Product-Type Isomorphism (Array[Record] ≅ Record[Array])
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#23-universal-data-parallel-combinators" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.3 Universal Data-Parallel Combinators
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#24-inferred-combiner-witness-lattice" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4 Inferred Combiner Witness Lattice
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#3-core-rewrite-axioms-cost-guided-selection" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        3. Core Rewrite Axioms &amp; Cost-Guided Selection
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="3. Core Rewrite Axioms &amp; Cost-Guided Selection">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#persistent-incremental-data-parallel-graph-state" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Persistent Incremental Data-Parallel Graph State
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#4-modular-subfunctions-boundaryprofile-sound-boundary-peeling" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4. Modular SubFunctions, BoundaryProfile &amp; Sound Boundary Peeling
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="4. Modular SubFunctions, BoundaryProfile &amp; Sound Boundary Peeling">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#41-formal-definition-of-boundaryprofileg_s" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.1 Formal Definition of BoundaryProfile(G_S)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#42-boundary-peeling-soundness-theorem" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.2 Boundary Peeling &amp; Soundness Theorem
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#43-outlining-vs-persistent-gpu-megakernels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        4.3 Outlining vs. Persistent GPU Megakernels
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#5-transparent-parrecordarray-runtime-boundary" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        5. Transparent par.RecordArray Runtime Boundary
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#6-lowering-boundary-typed-kernelir-next-gen-gpus-persistent-megakernels" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        6. Lowering Boundary: Typed KernelIR, Next-Gen GPUs &amp; Persistent Megakernels
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#7-data-parallel-out-of-core-streaming-streamedaxis" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        7. Data-Parallel Out-of-Core Streaming (StreamedAxis)
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+                
+
+
+
+  
+
+
+  <nav class="md-path" aria-label="Navigation" >
+    <ol class="md-path__list">
+      
+        
+  
+  
+    <li class="md-path__item">
+      <a href=".." class="md-path__link">
+        
+  <span class="md-ellipsis">
+    Home
+  </span>
+
+      </a>
+    </li>
+  
+
+      
+      
+        
+  
+  
+    
+    
+      <li class="md-path__item">
+        <a href="../internals/" class="md-path__link">
+          
+  <span class="md-ellipsis">
+    Compiler
+  </span>
+
+        </a>
+      </li>
+    
+  
+
+      
+    </ol>
+  </nav>
+
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+
+  
+  
+
+
+<h1 id="formal-data-parallel-graph-boundary-peeling">Formal Data-Parallel Graph &amp; Boundary Peeling<a class="headerlink" href="#formal-data-parallel-graph-boundary-peeling" title="Permanent link">&para;</a></h1>
+<p>This architecture note formalizes Parakeet's high-level data-parallel
+intermediate representation, inter-procedural boundary peeling across modular
+subfunctions, transparent <code>Array[Record]</code> structure-of-arrays (SoA)
+distribution, algebraic out-of-core streaming (<code>StreamedAxis</code>), and the lowering
+boundary into typed GPU <code>KernelIR</code>. It serves as the formal design basis for
+<a href="https://github.com/iskandr/parakeet/issues/759">roadmap issue #759</a>
+(<a href="https://github.com/iskandr/parakeet/issues/761">#761</a>–<a href="https://github.com/iskandr/parakeet/issues/765">#765</a>).</p>
+<p>For the existing implemented passes and rewrite catalog, see
+<a href="../algebra/">Data-parallel optimization</a>, <a href="../rewrites/">Rewrite rules</a>, and the
+<a href="../ir-reference/">IR &amp; data-parallel graph reference</a>.</p>
+<hr />
+<h2 id="1-design-principle-stay-coarse-and-data-parallel">1. Design Principle: Stay Coarse and Data-Parallel<a class="headerlink" href="#1-design-principle-stay-coarse-and-data-parallel" title="Permanent link">&para;</a></h2>
+<p>Parakeet's central invariant is that array computations stay at the <strong>highest
+possible data-parallel abstraction level</strong> until hardware code generation.
+Rather than decomposing programs early into scalar element instructions
+(<code>ALLOC</code>, <code>LOAD</code>, <code>ADD</code>, <code>STORE</code>), every optimization operates on a <strong>compact
+hierarchical graph of coarse data-parallel combinators</strong> parameterized by:</p>
+<ol>
+<li><strong>Structured index domains</strong> (rectangular extents and dependent ragged axes),</li>
+<li><strong>Product and record value types</strong> (automatically distributed into SoA), and</li>
+<li><strong>Inferred algebraic witnesses</strong> (never hardcoded allowlists of scalar ops).</li>
+</ol>
+<p>When Python code contains sequential repetition — repeated neural-network
+layers (<code>for block in model.blocks:</code>), <code>par.tree_map</code> leaf updates, or
+imperative loops — the compiler hoists that repetition upward into modular
+subfunctions or data-parallel combinators <em>before</em> running the middle-end,
+keeping IR size <code>O(1)</code> in model depth.</p>
+<hr />
+<h2 id="2-the-hierarchical-data-parallel-calculus">2. The Hierarchical Data-Parallel Calculus<a class="headerlink" href="#2-the-hierarchical-data-parallel-calculus" title="Permanent link">&para;</a></h2>
+<p>Parakeet's persistent coarse graph (extending
+<a href="../ir-reference/#parakeet.transforms.algebraic_graph.AlgebraicGraph"><code>AlgebraicGraph</code></a>)
+is a <strong>scale-invariant, hierarchical term-DAG</strong>. The exact same formalism
+describes an inner loop body, a basic block of statements, a reusable
+<a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a> subfunction, and an
+entire top-level function.</p>
+<h3 id="21-index-domains-d">2.1 Index Domains (<code>D</code>)<a class="headerlink" href="#21-index-domains-d" title="Permanent link">&para;</a></h3>
+<p>Every data-parallel operator executes over a finite structured index domain:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>Domain D  ::=  E₁ × E₂ × ... × Eₖ               (rectangular Extent product)
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>            |  Σ (i ∈ D₁) D₂(i)                 (dependent SegmentedAxis / ragged CSR)
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>            |  StreamedAxis(n_c)                (unbounded chunk-delimited stream axis)
+</code></pre></div>
+<p>Rectangular domains lower to affine N-D loop nests and hardware tile grids;
+dependent domains lower to segmented CSR offsets and ragged compaction/dispatch;
+<code>StreamedAxis</code> lowers to bounded-memory chunked <code>(init, update_chunk, merge_states, finalize)</code>
+streaming without introducing separate IR frameworks.</p>
+<h3 id="22-types-recursive-product-type-isomorphism-arrayrecord-recordarray">2.2 Types &amp; Recursive Product-Type Isomorphism (<code>Array[Record] ≅ Record[Array]</code>)<a class="headerlink" href="#22-types-recursive-product-type-isomorphism-arrayrecord-recordarray" title="Permanent link">&para;</a></h3>
+<p>Value types are closed under scalars, arrays over domains, and named products
+(tuples, Python classes, <code>@par.record</code>, <code>MaskedArray</code>, <code>RaggedArray</code>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>Type T  ::=  Scalar                              (bool, i8..i64, u8..u64, f16, bf16, f32, f64)
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>          |  Record(f₁: T₁, ..., fₖ: Tₖ)        (product type)
+<a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>          |  Array[T, D]                         (data-parallel collection over domain D)
+</code></pre></div>
+<p>Parakeet enforces the <strong>distributive product-type isomorphism</strong> recursively as a
+canonicalization law of the type system:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>Array[ Record(f₁: T₁, ..., fₖ: Tₖ), D ]   ≅   Record( f₁: Array[T₁, D], ..., fₖ: Array[Tₖ, D] )
+</code></pre></div>
+<p>Consequences:</p>
+<ul>
+<li><strong>Zero-copy field projection &amp; indexing:</strong> Indexing <code>xs[i]</code> on an
+  <code>Array[Record, D]</code> yields a compile-time <code>Record(f₁: xs.f₁[i], ...)</code> without
+  emitting any memory load until a field is actually used.</li>
+<li><strong>Nested &amp; ragged records distribute uniformly:</strong> <code>Array[Edge(src: Point(x, y), dst: Point(x, y), w: f32), N]</code>
+  canonicalizes to five contiguous arrays <code>(src.x, src.y, dst.x, dst.y, w)</code>.
+  Optional/nullable records <code>Record(val: T, valid: bool)</code> distribute directly to
+  <code>(val: Array[T, D], valid: Array[bool, D])</code>.</li>
+<li><strong>Inter-procedural dead-field elimination:</strong> For any graph node or
+  subfunction <code>G</code>, define its live field mask <code>LiveFields(G, p)</code> recursively
+  from field projections reached by <code>G</code>'s outputs. Unused fields are never
+  loaded from DRAM, never passed across <a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a>
+  boundaries, and never deinterleaved at external AoS input boundaries.</li>
+</ul>
+<h3 id="23-universal-data-parallel-combinators">2.3 Universal Data-Parallel Combinators<a class="headerlink" href="#23-universal-data-parallel-combinators" title="Permanent link">&para;</a></h3>
+<p>Every pure data-parallel computation lowers to a finite DAG over five core
+combinators plus three hierarchical closure nodes — accepting <strong>arbitrary
+user-defined expression subgraphs and multi-field product states</strong>:</p>
+<table>
+<thead>
+<tr>
+<th>Combinator</th>
+<th>Formal Signature</th>
+<th>Bufferized / SSA IR Anchors</th>
+<th>Attached Witness / Metadata</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Map</strong></td>
+<td><code>Map[D](f, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexMap"><code>IndexMap</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> / <a href="../operators/#map"><code>par.map</code></a></td>
+<td><code>Extent</code> / <code>SegmentedAxis</code>, <code>linear_in</code>, <code>separable_op</code></td>
+</tr>
+<tr>
+<td><strong>Reduce</strong></td>
+<td><code>Reduce[D → D'](⊕, e, f, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexReduce"><code>IndexReduce</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> / <a href="../operators/#reduce"><code>par.reduce</code></a> / <a href="../operators/#fold"><code>par.fold</code></a></td>
+<td>Witness <code>W(⊕)</code> via <code>analyze_combiner_ir</code> (<code>CoupledGroupLaw</code>, <code>SemiringLaw</code>, <code>Exactness</code>)</td>
+</tr>
+<tr>
+<td><strong>Recur</strong></td>
+<td><code>Recur[D, C](g, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScan"><code>IndexScan</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexWavefront"><code>IndexWavefront</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> / <a href="../operators/#scan"><code>par.scan</code></a> / <a href="../operators/#wavefront"><code>par.wavefront</code></a></td>
+<td>Acyclic causal offset cone <code>C</code>, associative carry witness</td>
+</tr>
+<tr>
+<td><strong>Expand</strong></td>
+<td><code>Expand[D → D'](h, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexExpand"><code>IndexExpand</code></a> / <a href="../ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a> / <a href="../operators/#filter"><code>par.filter</code></a></td>
+<td>Output cardinality law (<code>is_filter</code> when <code>K ∈ {0, 1}</code>)</td>
+</tr>
+<tr>
+<td><strong>Scatter</strong></td>
+<td><code>Scatter[D → B](⊕, idx, f, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.IndexScatter"><code>IndexScatter</code></a> / <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> / <a href="../operators/#scatter_reduce"><code>par.scatter_reduce</code></a></td>
+<td>Bucket domain <code>B</code>, witness <code>W(⊕)</code> (privatized merge, CAS, or ordered fallback)</td>
+</tr>
+<tr>
+<td><strong>Call</strong></td>
+<td><code>Call(G_S, X̄)</code></td>
+<td><a href="../ir-reference/#parakeet.syntax.ir.CallSub"><code>CallSub</code></a></td>
+<td>Named subgraph <code>G_S</code>, <code>BoundaryProfile(G_S)</code>, <code>AlgebraicSignature(G_S)</code></td>
+</tr>
+<tr>
+<td><strong>Cond / Fix</strong></td>
+<td><code>Cond(p, G_T, G_F)</code> / <code>Fix(G_body)</code></td>
+<td><code>If</code> / <a href="../ir-reference/#parakeet.syntax.ir.ForRange"><code>ForRange</code></a> / <code>While</code></td>
+<td>Explicit control-flow boundary when loop lifting cannot hoist to <code>Map</code>/<code>Reduce</code>/<code>Recur</code></td>
+</tr>
+</tbody>
+</table>
+<h3 id="24-inferred-combiner-witness-lattice">2.4 Inferred Combiner Witness Lattice<a class="headerlink" href="#24-inferred-combiner-witness-lattice" title="Permanent link">&para;</a></h3>
+<p>Every reduction, scan, and scatter combiner <code>⊕</code> carries an inferred witness
+lattice element from <code>parakeet/transforms/algebraic_properties.py</code> (never
+checked against a hardcoded operator name list):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>Seq  &lt;  Assoc  &lt;  CommAssoc  &lt;  CommAssocIdemp
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>                      |
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>               RescaledMonoid      (coupled (m, l, o) streaming state)
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>               Semiring(⊕, ⊗)      (distributive over arbitrary pure ⊗)
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>               Homomorphism(h, ⊕₁ → ⊕₂)
+</code></pre></div>
+<p>Every witness records its exactness level (<code>EXACT</code>, <code>FP_REASSOC</code>,
+<code>FP_RESCALED</code>, <code>APPROX</code>) and, when an expected property fails, a concrete
+counterexample witness.</p>
+<hr />
+<h2 id="3-core-rewrite-axioms-cost-guided-selection">3. Core Rewrite Axioms &amp; Cost-Guided Selection<a class="headerlink" href="#3-core-rewrite-axioms-cost-guided-selection" title="Permanent link">&para;</a></h2>
+<p>All middle-end optimizations are local identities over the coarse graph,
+preserving semantics under the attached witness exactness:</p>
+<ol>
+<li><strong>Functor fusion (<code>Map ∘ Map</code>):</strong>
+   <code>Map[D](g, Map[D](f, X))  ≡  Map[D](g ∘ f, X)</code></li>
+<li><strong>Map-Reduce fusion (<code>Reduce ∘ Map</code>):</strong>
+   <code>Reduce[D → D'](⊕, e, g, Map[D](f, X))  ≡  Reduce[D → D'](⊕, e, g ∘ f, X)</code></li>
+<li><strong>Sibling / horizontal fusion (<code>SharedInputs</code>):</strong>
+   <code>(Map[D](f, X), Map[D](g, X))  ≡  Map[D](x ↦ (f(x), g(x)), X)</code></li>
+<li><strong>Filter-Reduce fusion (<code>Expand{0,1} → Reduce</code>):</strong>
+   <code>Reduce(⊕, e, g, Expand[is_filter](p, X))  ≡  Reduce(⊕, e, x ↦ select(p(x), g(x), e), X)</code></li>
+<li><strong>Distributive factoring (<code>SemiringLaw</code> / GVE):</strong>
+   <code>Reduce[j](⊕, f(i) ⊗ g(i, j))  ≡  f(i) ⊗ Reduce[j](⊕, g(i, j))</code>
+   for any symbolically certified semiring <code>(⊕, ⊗)</code> (arithmetic, tropical,
+   bottleneck, Boolean, log-space <code>(logaddexp, +)</code>, or user-defined).</li>
+<li><strong>Homomorphism pushdown (<code>HomomorphismLaw</code>):</strong>
+   <code>Map(h, Reduce(⊕₁, X))  ≡  Reduce(⊕₂, Map(h, X))</code></li>
+<li><strong>Rescaled-monoid streaming (<code>Normalized</code> + <code>RescaledMonoid</code> + <code>Separable</code>):</strong>
+   Eliminates <code>O(N²)</code> score matrices by streaming tile summaries <code>(m, l, o)</code>
+   on-chip (covering FlashAttention, Cut Cross-Entropy, Sinkhorn, RBF, and
+   custom normalized reductions).</li>
+</ol>
+<p>Where multiple valid rewrites exist (materialize vs. stream, elimination tree
+ordering, Split-K vs. persistent CTA, fuse vs. launch boundary), selection is
+delegated to a <strong><code>TargetProfile</code> cost model</strong> scoring DRAM bytes, shared-memory
+footprint, occupancy, FLOPs, and launch overhead rather than brittle pass-order
+heuristics.</p>
+<h3 id="persistent-incremental-data-parallel-graph-state">Persistent Incremental Data-Parallel Graph State<a class="headerlink" href="#persistent-incremental-data-parallel-graph-state" title="Permanent link">&para;</a></h3>
+<p>To avoid re-walking thousands of scalar AST expressions across passes:</p>
+<ul>
+<li>Each function or subfunction maintains <strong>one persistent coarse
+  <code>AlgebraicGraphState</code></strong> (~30–80 coarse nodes per Transformer block).</li>
+<li>Each rewrite updates only the rewritten 2–3 coarse nodes and their incident
+  producer-consumer edges in <code>O(deg)</code>, invalidating cached relations
+  (<code>SharedInputs</code>, <code>EqualReduction</code>, <code>Normalized</code>, <code>Separable</code>) locally.</li>
+<li>Under <code>PARAKEET_VERIFY_ANALYSIS=1</code>, CI asserts that the incrementally updated
+  graph equals a fresh <code>lift_algebraic_graph()</code> rebuild after every pass.</li>
+</ul>
+<hr />
+<h2 id="4-modular-subfunctions-boundaryprofile-sound-boundary-peeling">4. Modular <code>SubFunction</code>s, <code>BoundaryProfile</code> &amp; Sound Boundary Peeling<a class="headerlink" href="#4-modular-subfunctions-boundaryprofile-sound-boundary-peeling" title="Permanent link">&para;</a></h2>
+<p>Unrolling repeated model structure (such as 6–96 Transformer layers or 76
+<code>par.tree_map</code> AdamW leaf updates) into a single flat graph causes <code>O(L)</code>
+compilation overhead across elaboration, AD, and all middle-end passes.
+Conversely, outlining a subfunction as an opaque box <em>before</em> optimization risks
+hiding cross-boundary fusion or algebraic cancellation.</p>
+<p>Parakeet resolves this phase-ordering tension by making <code>Call(G_S, X̄)</code> a
+<strong>transparent node</strong> in the hierarchical graph.</p>
+<pre class="mermaid"><code>flowchart LR
+    P["Caller Producer"] --&gt;|"check laws against EntryFrontier"| E["G_S Entry Frontier"]
+    E --&gt;|"peel thin Map skin if law fires"| C["Outlined Heavy Core (O(1) compile)"]
+    C --&gt; X["G_S Exit Frontier"]
+    X --&gt;|"check laws against Caller Consumer"| Q["Caller Consumer"]</code></pre>
+<h3 id="41-formal-definition-of-boundaryprofileg_s">4.1 Formal Definition of <code>BoundaryProfile(G_S)</code><a class="headerlink" href="#41-formal-definition-of-boundaryprofileg_s" title="Permanent link">&para;</a></h3>
+<p>For any named subgraph <code>G_S(p₁, ..., pₘ) → (r₁, ..., rₙ)</code>, its boundary profile
+is the triple:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a>BoundaryProfile(G_S)  =  ( EntryFrontier(G_S),  ExitFrontier(G_S),  AlgebraicSignature(G_S) )
+</code></pre></div>
+<ul>
+<li><strong><code>EntryFrontier(G_S)[j]</code>:</strong> the coarse operator(s) in <code>G_S</code> directly
+  consuming formal parameter <code>pⱼ</code>, tagged with whether <code>pⱼ</code> enters a pure
+  fusible <code>Map</code>, a <code>Reduce</code>/<code>Contraction</code> input, a <code>Scatter</code> index/value, or a
+  mutated buffer, plus <code>LiveFields(G_S, pⱼ)</code> for product/record inputs.</li>
+<li><strong><code>ExitFrontier(G_S)[k]</code>:</strong> the coarse operator in <code>G_S</code> directly producing
+  return value <code>rₖ</code> (e.g., <code>Map(exp(...))</code>, <code>Normalized</code>, <code>Reduce(⊕)</code>), plus
+  whether <code>rₖ</code> is single-use inside <code>G_S</code> (peelable without recomputation).</li>
+<li><strong><code>AlgebraicSignature(G_S)</code>:</strong> whole-subgraph purity, linearity, separability,
+  homomorphism, and reduction laws inferred once when <code>G_S</code> is optimized.</li>
+</ul>
+<h3 id="42-boundary-peeling-soundness-theorem">4.2 Boundary Peeling &amp; Soundness Theorem<a class="headerlink" href="#42-boundary-peeling-soundness-theorem" title="Permanent link">&para;</a></h3>
+<p>At every <code>Call(G_S, X̄)</code> edge in a caller graph <code>G_caller</code>, evaluate the finite
+set of rewrite rules <code>R</code> (Section 3) over the pairs
+<code>(producer(Xⱼ), EntryFrontier(G_S)[j])</code> and
+<code>(ExitFrontier(G_S)[k], consumers(rₖ))</code>:</p>
+<ol>
+<li><strong>Inert boundary (common case):</strong> No rule in <code>R</code> matches any entry or exit
+   pair. Then <strong>no local fusion or cross-boundary algebraic rewrite could fire
+   even if <code>G_S</code> were fully inlined</strong> — keeping <code>G_S</code> outlined is provably
+   lossless for optimization while preserving <code>O(1)</code> compile scaling.</li>
+<li><strong>Peelable boundary skin:</strong> A fusion rule (<code>Map ∘ Map</code>, <code>Reduce ∘ Map</code>, or
+   trailing epilogue fusion such as <code>+ residual</code> feeding the next layer's
+   <code>LayerNorm</code>) matches a lightweight frontier <code>Map</code> node <code>m</code> in <code>G_S</code>. Instead
+   of inlining all of <code>G_S</code>, <strong>peel <code>m</code> across the boundary</strong> into <code>G_caller</code>
+   (replacing <code>G_S</code> with <code>G_S' = G_S \ {m}</code>), allowing adjacent layers'
+   epilogues and prologues to fuse while the heavy interior stays outlined and
+   shared across all <code>L</code> layers.</li>
+<li><strong>Deep algebraic cancellation (rare case):</strong> A non-local law fires across
+   <code>ExitFrontier(G_S)</code> (e.g., caller applies <code>log(...)</code> to a subgraph whose
+   exit is <code>Map(exp)</code> or <code>Normalized</code> softmax). Only that specific call site
+   selectively specializes or inlines the cancelling chain.</li>
+</ol>
+<h3 id="43-outlining-vs-persistent-gpu-megakernels">4.3 Outlining vs. Persistent GPU Megakernels<a class="headerlink" href="#43-outlining-vs-persistent-gpu-megakernels" title="Permanent link">&para;</a></h3>
+<p>Outlining (<code>CallSub</code>) and persistent GPU megakernels (<code>parakeet/backends/gpu_megakernel.py</code>)
+solve orthogonal problems and compose cleanly:</p>
+<ul>
+<li><strong>Outlining</strong> shares compiled code across heavy repeated subgraphs (e.g.,
+  Transformer layers containing GEMMs + FlashAttention), minimizing compile
+  time and instruction-cache footprint.</li>
+<li><strong>Megakernels</strong> fuse chains of <strong>small, launch-bound kernels</strong> <em>inside</em> an
+  outlined subfunction (or across batched homogeneous <code>par.tree_map</code> leaf
+  updates) into one persistent grid-synchronized launch using <code>EpochBarrier</code>,
+  when <code>TargetProfile</code> occupancy and register/SMEM budgets certify simultaneous
+  residence.</li>
+</ul>
+<hr />
+<h2 id="5-transparent-parrecordarray-runtime-boundary">5. Transparent <code>par.RecordArray</code> Runtime Boundary<a class="headerlink" href="#5-transparent-parrecordarray-runtime-boundary" title="Permanent link">&para;</a></h2>
+<p>To let the <code>Array[Record] ≅ Record[Array]</code> isomorphism percolate across the
+entire Python and <code>@par.jit</code> call graph without AoS↔SoA repacking at every call:</p>
+<ol>
+<li><strong>Compiled return container (<code>par.RecordArray</code>):</strong></li>
+<li>Stores contiguous, device-resident (CPU, CUDA, or Metal) SoA field buffers
+     <code>(f₁_buf, ..., fₖ_buf)</code> alongside the user's record class <code>cls</code> and shared
+     <code>shape</code>.</li>
+<li>Exposes standard Python array-of-records semantics: <code>arr[i]</code> lazily
+     constructs <code>cls(...)</code>, <code>arr.x</code> / <code>arr["x"]</code> returns a zero-copy field array
+     view, <code>arr[a:b]</code> slices every field zero-copy, and <code>np.asarray(arr)</code>
+     materializes a NumPy structured AoS array only when external non-Parakeet
+     code requests one.</li>
+<li><strong>Zero-copy call-graph percolation (<code>g(f(xs))</code>):</strong></li>
+<li>When <code>RecordArray</code> is passed to the next <code>@par.jit</code> call <code>g</code>, input
+     classification unwraps its already-contiguous, device-resident SoA field
+     pointers directly — <strong>zero copies, zero AoS↔SoA transposes, zero host
+     synchronizations</strong>, and inter-procedural dead-field pruning drops fields
+     that <code>g</code> never reads.</li>
+<li><strong>External AoS ingestion (<code>np.ndarray</code> structured dtype or <code>list[Record]</code>):</strong></li>
+<li>Runs a single vectorized deinterleave kernel over <strong>only the live fields</strong>
+     referenced by that specialization (caching a version-checked shadow SoA
+     copy when an immutable AoS array is reused, or choosing a single-pass
+     strided load when the cost model favors it on 1-pass bandwidth-bound
+     kernels).</li>
+<li>Preserves exact observable Python semantics on in-place mutation (<code>xs[i].x += ...</code>)
+     via buffer-base alias tracking and selective field writeback (<code>fixups</code>) for
+     mutated fields only.</li>
+</ol>
+<hr />
+<h2 id="6-lowering-boundary-typed-kernelir-next-gen-gpus-persistent-megakernels">6. Lowering Boundary: Typed <code>KernelIR</code>, Next-Gen GPUs &amp; Persistent Megakernels<a class="headerlink" href="#6-lowering-boundary-typed-kernelir-next-gen-gpus-persistent-megakernels" title="Permanent link">&para;</a></h2>
+<p>At the bottom of the data-parallel graph, lowered GPU plans (<code>SharedTilePlan</code>,
+<code>MonoidalTilePlan</code>, <code>BlockReducePlan</code>, <code>BlockFilterPlan</code>, <code>ChainedScanPlan</code>,
+<code>MegakernelPlan</code>) lower into one typed, structured <strong><code>KernelIR</code></strong> parameterized
+exclusively by <a href="../api/#parakeet.TargetProfile"><code>TargetProfile</code></a>, <code>StageLayout</code>,
+<code>SwizzleSpec</code>, and hardware <code>Atom</code> contracts — targeting NVIDIA SM 7.0 Volta
+through SM 10.0a/12.1a Blackwell and future generations, Apple Metal, and
+future 64-lane wavefront GPUs without raw-string escape hatches:</p>
+<ul>
+<li><strong>Execution scopes &amp; Blackwell/next-gen hardware constructs:</strong></li>
+<li><strong><code>IssueScope</code>:</strong> explicitly distinguishes <code>lane</code>, <code>elected_leader</code>
+    (<code>elect.sync</code> single-thread asynchronous <code>tcgen05</code>/TMA issue on SM100a+),
+    <code>subgroup(target.warp_size)</code> (warp-collective <code>mma.sync</code> / Metal SIMD-group
+    / 64-lane CDNA wavefront), <code>warpgroup</code> (Hopper <code>wgmma</code>), <code>cta</code>, and
+    <code>cta_pair_2sm</code> (Blackwell 2-CTA cooperative execution).</li>
+<li><strong>Explicit TMEM lifecycle &amp; ping-pong rings:</strong> <code>TmemAlloc</code> → <code>TmemSlice</code> →
+    <code>TmemLoad</code> / <code>TmemStore</code> / <code>TmemCopy</code> (S2T) → mandatory <code>TmemDealloc</code> on
+    all exit paths, supporting <code>acc_stages &gt;= 2</code> ping-pong overlap (concurrent
+    MMA accumulation and epilogue/FlashAttention-4 <code>exp2</code> rescaling) and
+    block-scaled microscaling (<code>MXFP8</code> / <code>NVFP4</code>) scale-factor slots.</li>
+<li><strong>2-CTA cooperative MMA &amp; DSMEM (<code>ClusterPeerOp</code>):</strong> models
+    <code>tcgen05.mma.cta_group::2</code>, <code>TmaMulticast(cta_mask)</code>, cluster peer mbarrier
+    arrivals, and <code>DsmemRef(peer_rank, stage)</code> with mandatory <code>cta_group == 1</code>
+    non-cluster fallback.</li>
+<li><strong>Multi-role warp specialization (<code>WarpRole</code> graph):</strong> generalizes
+    producer/consumer split to <code>N</code> specialized warp roles (e.g., TMA/CLC
+    scheduler, 1-thread MMA issuer, epilogue/TMA store, softmax/correction
+    warps) with independent <code>setmaxnreg</code> budgets connected by typed
+    <code>MbarrierChannel</code>s; degrades cleanly to uniform CTA execution on GPUs
+    without <code>setmaxnreg</code>/TMA.</li>
+<li><strong>Pipelined SM100 Cluster Launch Control (CLC) &amp; TMA hardware features:</strong>
+    asynchronous <code>ClcTryCancel</code> → <code>MbarrierWait</code> → <code>ClcQueryCancel</code>
+    (<code>clc_stages &gt;= 2</code>), explicit <code>SwizzleAtom</code> (<code>128B_ATOM_32B</code>, etc.),
+    cache-eviction hints, <code>TmaPrefetch</code>, and <code>TmaReduce</code>.</li>
+<li><strong>Unified tile pipelines &amp; persistent megakernels:</strong></li>
+<li><code>RingPipeline</code> (<code>mbarrier_tma</code> → <code>cp_async</code> → <code>bar_sync</code>), <code>TileContract</code>
+    (unifying <code>SharedTilePlan</code>, <code>MonoidalTilePlan</code>, <code>mma.sync</code>, <code>wgmma</code>,
+    <code>tcgen05</code>, and Apple Metal <code>simdgroup_matrix</code> with arbitrary user payloads),
+    and <code>CollectiveOp</code> (<code>WarpReduce</code>, <code>BlockReduce</code>, <code>WarpBallotCompact</code>,
+    <code>ChainedScan</code>, <code>PrivatizedScatter</code>).</li>
+<li><strong>Bulk-synchronous and fine-grained task-DAG megakernels:</strong> supports both
+    <code>MegakernelStage</code> + monotonically epoch-tagged <code>EpochBarrier</code> AND
+    persistent 1-CTA-per-SM <strong><code>MegakernelTaskTape</code></strong> execution synchronized via
+    fine-grained <strong><code>PageCounterBarrier</code></strong> (<code>Signal</code> / <code>Wait</code> with explicit
+    <code>cta</code>/<code>cluster</code>/<code>gpu</code>/<code>sys</code> memory scopes and <code>acquire</code>/<code>release</code>
+    ordering), <code>ResidentScratch</code> SMEM/register inter-stage handoff, <code>L2PinHint</code>,
+    and on-device iterative loops.</li>
+<li><strong>Verified before emission (<code>kernel_verify.py</code>):</strong> Every <code>KernelFn</code> derives
+  its <code>LaunchContract</code> directly from typed <code>params</code> (<code>BufferArg</code>, <code>ScalarArg</code>,
+  <code>TensorMapArg</code>, <code>WorkQueueArg</code>, <code>EpochBarrierArg</code>, <code>PageCounterArg</code>,
+  <code>ErrorFlagArg</code>), enforcing SMEM/TMEM/multi-role register/occupancy bounds,
+  mandatory <code>TmemDealloc</code>, cluster-fallback completeness (<code>cluster_size % cta_group == 0</code>),
+  async ring-pipeline drain parity, Split-K stride propagation, odd-tail
+  vectorization &amp; zero-trip guards, acyclic <code>Signal</code>→<code>Wait</code> task graphs,
+  <strong>simultaneous-residency bounds</strong> (<code>grid_ctas &lt;= sm_count * min_active_ctas_per_sm</code>)
+  with automatic runtime fallback to separate launches, and deadlock freedom
+  <em>before</em> printing CUDA C++, Direct PTX, or Metal.</li>
+<li><strong>Fast compilation &amp; unified 2-namespace cache:</strong> Direct PTX lowers straight
+  from verified <code>KernelIR</code> (<a href="https://github.com/iskandr/parakeet/issues/763">#763</a>,
+  bypassing <code>NVRTC</code>), loop-free host orchestration runs in a precompiled C plan
+  executor (<code>libparakeet_exec.so</code>, bypassing <code>gcc</code>/<code>ld</code> on host wrappers), and
+  heavy cross-backend <code>@core_op</code>s compile once into a shape-polymorphic cache
+  (<a href="https://github.com/iskandr/parakeet/issues/764">#764</a>). Both <code>libparakeet_exec.so</code>
+  and Tier-1 <code>@core_op</code>s live in <code>PARAKEET_CACHE_DIR/core/</code> (surviving
+  <code>par.clear_cache()</code>), cleanly separated from <code>PARAKEET_CACHE_DIR/user/</code>.</li>
+</ul>
+<hr />
+<h2 id="7-data-parallel-out-of-core-streaming-streamedaxis">7. Data-Parallel Out-of-Core Streaming (<code>StreamedAxis</code>)<a class="headerlink" href="#7-data-parallel-out-of-core-streaming-streamedaxis" title="Permanent link">&para;</a></h2>
+<p>A lazy disk/Arrow/Parquet stream (<code>par.ArrowStreamSource</code> / <code>par.scan_parquet</code>)
+is formally the exact same product type as <code>par.RecordArray</code> over a
+<code>StreamedAxis</code> (<a href="https://github.com/iskandr/parakeet/issues/765">#765</a>, Phase B
+of <a href="https://github.com/iskandr/parakeet/issues/291">#291</a>):</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a>TableStream  ≡  Array[ Record(c₁: T₁, ..., cₖ: Tₖ), StreamedAxis ]
+<a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>             ≅  Record( c₁: Array[T₁, StreamedAxis], ..., cₖ: Array[Tₖ, StreamedAxis] )
+</code></pre></div>
+<p>This single unification yields four capabilities with zero duplicate analyses:</p>
+<ol>
+<li><strong>Automatic monoid/homomorphism decomposition (<code>StreamPlan</code>):</strong>
+   Using the exact same witness lattice (Section 2.4), any program over
+   <code>StreamedAxis</code> automatically decomposes into
+   <code>(init, update_chunk, merge_states, finalize)</code>:</li>
+<li>Chunk-local <a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a> /
+     <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a> streams directly to a
+     sink in <code>O(chunk)</code> memory.</li>
+<li>Associative <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> /
+     <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> /
+     <a href="../operators/#fold"><code>par.fold</code></a> (scalar reductions, Welford variance,
+     rescaled <code>logsumexp</code>, global <code>argmax</code>, <code>Top-K</code>, <code>groupby().agg(...)</code>,
+     <code>X.T @ X</code>) keeps only the compact state <code>S</code> GPU-resident across chunks.</li>
+<li>Associative <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> propagates a
+     device-resident running carry across chunks.</li>
+<li>Two-pass global-stat queries (<code>(x - x.mean()) / x.std()</code>) emit an explicit
+     2-pass <code>StreamPlan</code> via <code>rewind()</code> (or report a clear compile-time error
+     on non-rewindable streams), and globally blocking ops (full global sort or
+     arbitrary random gather) report statically which op prevented streaming.</li>
+<li><strong>Unified <code>LiveFields</code> column projection, predicate pushdown &amp; packed nulls:</strong>
+   <code>LiveFields</code> from Section 2.2 pushes <code>spec.live_columns</code> straight into
+   Parquet/Arrow scanners (skipping unread columns on disk), entry filter
+   predicates prune Parquet row groups via min/max statistics, and 1-bit Arrow
+   validity bitmaps + dictionary codes cross PCIe packed and unpack in GPU
+   registers inside <code>KernelIR</code>.</li>
+<li><strong>3-stage async pipeline with zero per-chunk recompilation:</strong>
+   <code>ExecutionOrchestrator</code> (<code>parakeet/runtime/engine.py</code>) overlaps
+   <code>[CPU Disk I/O + Decompress C+2] ‖ [PCIe H2D DMA C+1] ‖ [GPU Update(S, C)]</code>,
+   dispatching variable-length row groups (<code>n_c</code>) through one compiled binary
+   and <code>libparakeet_exec.so</code> host plan into fixed-capacity <code>StagingDeviceBuffer</code>
+   slots.</li>
+<li><strong>Dynamic accumulator spill:</strong> When a dynamic-key <code>GroupMap</code> state reaches
+   the VRAM watermark, <code>ExecutionOrchestrator</code> spills the pre-aggregated GPU
+   hash table to host/disk, resets <code>S = identity</code>, and merges spilled partials
+   at the end using the exact same associative <code>merge_states</code> kernel.</li>
+</ol>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+  <script>var tabs=__md_get("__tabs");if(Array.isArray(tabs))e:for(var set of document.querySelectorAll(".tabbed-set")){var labels=set.querySelector(".tabbed-labels");for(var tab of tabs)for(var label of labels.getElementsByTagName("label"))if(label.innerText.trim()===tab){var input=document.getElementById(label.htmlFor);input.checked=!0;continue e}}</script>
+
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+        
+          <button type="button" class="md-top md-icon" data-md-component="top" hidden>
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+  Back to top
+</button>
+        
+      </main>
+      
+        <footer class="md-footer">
+  
+    
+      
+      <nav class="md-footer__inner md-grid" aria-label="Footer" >
+        
+          
+          <a href="../algebra/" class="md-footer__link md-footer__link--prev" aria-label="Previous: Data-parallel optimization">
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+            </div>
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Previous
+              </span>
+              <div class="md-ellipsis">
+                Data-parallel optimization
+              </div>
+            </div>
+          </a>
+        
+        
+          
+          <a href="../rewrites/" class="md-footer__link md-footer__link--next" aria-label="Next: Rewrite rules">
+            <div class="md-footer__title">
+              <span class="md-footer__direction">
+                Next
+              </span>
+              <div class="md-ellipsis">
+                Rewrite rules
+              </div>
+            </div>
+            <div class="md-footer__button md-icon">
+              
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11v2h12l-5.5 5.5 1.42 1.42L19.84 12l-7.92-7.92L10.5 5.5 16 11z"/></svg>
+            </div>
+          </a>
+        
+      </nav>
+    
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://squidfunk.github.io/mkdocs-material/" target="_blank" rel="noopener">
+      Material for MkDocs
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "features": ["navigation.tabs", "navigation.tabs.sticky", "navigation.sections", "navigation.path", "navigation.footer", "navigation.top", "content.code.copy", "content.tabs.link", "toc.follow"], "search": "../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.a5f9d56c.min.js"></script>
+      
+    
+  </body>
+</html>
