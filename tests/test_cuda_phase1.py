@@ -629,7 +629,7 @@ print("OK")
   script = tmp_path / "sim_phase1.py"
   script.write_text(code)
   env = os.environ.copy()
-  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  env["PARAKEET_CUDA_SIMULATE"] = "1"
   proc = subprocess.run(
     [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=300, check=False
   )
@@ -1752,7 +1752,7 @@ print("BRANCH_OK")
   script = tmp_path / "sim_branch.py"
   script.write_text(code)
   env = os.environ.copy()
-  env.setdefault("PARAKEET_CUDA_SIMULATE", "1")
+  env["PARAKEET_CUDA_SIMULATE"] = "1"
   proc = subprocess.run(
     [sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=180, check=False
   )

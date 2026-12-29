@@ -389,6 +389,7 @@ def test_ring_buffer_codegen_helpers_and_prelude_trimming():
   assert emit_cp_async_wait_call(5) == "parakeet_cp_async_wait_n<5>();"
 
   # 4-stage cp_async_group emits wait_group 2 via parakeet_cp_async_wait_n<2>()
+  # and guards short-K / tail iterations with wait_group 0 (no empty commits).
   rb4 = RingBufferPlan(in_stages=4, bk=32, barrier_kind="cp_async_group", threads=128)
   lines4: list[str] = []
   emit_ring_buffer_decls(rb4, lines4)
@@ -400,6 +401,12 @@ def test_ring_buffer_codegen_helpers_and_prelude_trimming():
   )
   code4 = "\n".join(lines4)
   assert "parakeet_cp_async_wait_n<2>();" in code4
+  assert "parakeet_cp_async_wait();" in code4
+  assert "if (0LL + 96 <= parakeet_K)" in code4
+  assert "if (parakeet_k0 + 128 <= parakeet_K)" in code4
+  # Every optional cp.async commit must stay inside its bounds guard (never empty-commit)
+  assert "}\n      parakeet_cp_async_commit();" not in code4
+  assert "}\n        parakeet_cp_async_commit();" not in code4
   assert "LOAD(0, 0LL);" in code4
   assert "LOAD(1, parakeet_k1);" in code4
   assert "LOAD(2, parakeet_k2);" in code4

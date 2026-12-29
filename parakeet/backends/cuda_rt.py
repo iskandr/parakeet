@@ -3131,6 +3131,7 @@ PARAKEET_EXPORT int32_t parakeet_cu_init_child_graph_custom(
 PARAKEET_EXPORT void parakeet_cu_set_fallback(void* py_fallback) {
   pthread_mutex_lock(&g_init_mu);
   g_drv.default_fallback = (parakeet_py_fallback_fn)py_fallback;
+  t_rt.py_fallback = (parakeet_py_fallback_fn)py_fallback;
   pthread_mutex_unlock(&g_init_mu);
 }
 
@@ -3650,6 +3651,7 @@ PARAKEET_EXPORT void parakeet_cu_end_call(
   rt->active = 0;
   rt->gmode = 0;
   rt->probe_active = 0;
+  rt->py_fallback = NULL;
   out_stats[0] = rt->launches;
   out_stats[1] = rt->uploads;
   out_stats[2] = rt->downloads;
@@ -4453,7 +4455,7 @@ PARAKEET_EXPORT void parakeet_cu_set_argsort_fns(
 PARAKEET_EXPORT int32_t parakeet_cu_dispatch(int32_t kernel, void* ctx, int64_t total, int64_t nchunks) {
   parakeet_cu_rt* rt = &t_rt;
   if (!rt->active || !g_drv.ready) {
-    parakeet_py_fallback_fn fb = rt->py_fallback ? rt->py_fallback : g_drv.default_fallback;
+    parakeet_py_fallback_fn fb = g_drv.default_fallback ? g_drv.default_fallback : rt->py_fallback;
     return fb ? fb(kernel, ctx, total, nchunks) : 1;
   }
 

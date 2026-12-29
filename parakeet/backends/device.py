@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import ctypes
+import itertools
 import math
 import struct
 import sys
@@ -756,13 +757,28 @@ class _Resident:
     self.dirty = False  # the device copy is newer than the host's
 
 
+_SPEC_UID_COUNTER = itertools.count(1)
+
+
+def spec_uid(spec) -> int:
+  """Return a process-unique monotonic ID for ``spec`` that never collides after GC address reuse."""
+  uid = getattr(spec, "_call_uid", None)
+  if uid is None:
+    uid = next(_SPEC_UID_COUNTER)
+    try:
+      spec._call_uid = uid
+    except Exception:  # noqa: BLE001
+      return id(spec)
+  return uid
+
+
 class BoundPins(list):
   """Persistent device-array bindings shared by repeated calls to one specialization."""
 
   def __init__(self, pinned, spec, arrays):
     super().__init__(pinned)
     self.arrays = tuple(da for da, _ in pinned)
-    self.base_key = (id(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))
+    self.base_key = (spec_uid(spec), len(pinned), tuple((a.shape, a.strides) for a in arrays))
     self.graph_key = (hash(self.base_key) & 0xFFFFFFFFFFFFFFFF) or 1
     self.descriptor = None
 

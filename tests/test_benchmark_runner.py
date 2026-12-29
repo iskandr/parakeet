@@ -597,6 +597,109 @@ def test_gcp_release_bench_dry_run_and_stamp():
   assert set(merged["stages"]) == {"array", "diverse"}
   assert set(merged["runs"]) == {"array", "diverse"}
 
+  # Hardware-agnostic GPU slug & pricing resolution across A100 / H100 / B200
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA A100-SXM4-40GB", "a2-highgpu-1g") == "a100"
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA H100 80GB HBM3", "a3-highgpu-1g") == "h100"
+  assert gcp_release_bench.gpu_bundle_slug("NVIDIA B200", "a4-highgpu-8g") == "b200"
+  assert gcp_release_bench.gpu_bundle_slug(None, "a3-highgpu-1g") == "h100"
+  assert gcp_release_bench.resolve_vm_rate("gpu", "a3-highgpu-1g", "flex-start") == pytest.approx(5.73)
+  assert gcp_release_bench.resolve_vm_rate("gpu", "a2-highgpu-1g", "flex-start") == pytest.approx(2.40)
+
+  h100_script = gcp_release_bench.build_remote_script(
+    tier="gpu",
+    benchmarks="array",
+    scale="suite",
+    threads=8,
+    blas_mode="both",
+    release_extras=False,
+    min_window_s=0.05,
+    revision="b" * 40,
+    release="v2.0.1",
+    machine_type="a3-highgpu-1g",
+    zone="us-central1-a",
+    provisioning="flex-start",
+    verify_pytest=True,
+  )
+  assert "tests/test_cuda_hardware_agnostic.py" in h100_script
+  assert "gpu_bundle_slug" in h100_script
+  assert "isovar" in gcp_release_bench.CPU_PACKAGES
+  assert "orjson" in gcp_release_bench.CPU_PACKAGES
+  assert gcp_release_bench.gpu_bundle_slug(None, "a3-ultragpu-8g") == "h200"
+
+
+@pytest.mark.parametrize(
+  ("tier", "machine_type", "hw_line", "expected_slug"),
+  [
+    ("gpu", "a2-highgpu-1g", "NVIDIA A100-SXM4-40GB, 580.0, 40960 MiB", "a100"),
+    ("gpu", "a3-highgpu-1g", "NVIDIA H100 80GB HBM3, 580.0, 81559 MiB", "h100"),
+    ("gpu", "a4-highgpu-8g", "NVIDIA B200, 580.0, 183359 MiB", "b200"),
+    ("gpu", "a3-highgpu-1g", "", "h100"),
+    ("cpu", "n2-standard-64", "Model name: Intel Xeon", "cpu32"),
+  ],
+)
+def test_gcp_release_bench_stamping_command_executes_under_bash(tmp_path, tier, machine_type, hw_line, expected_slug):
+  import os
+  import shutil
+  import sys
+
+  bash = shutil.which("bash")
+  if bash is None or sys.platform == "win32":
+    pytest.skip("bash unavailable on Windows")
+
+  from tools import gcp_release_bench
+
+  rev = "c" * 40
+  script = gcp_release_bench.build_remote_script(
+    tier=tier,
+    benchmarks="array",
+    scale="suite",
+    threads=32 if tier == "cpu" else 8,
+    blas_mode="both",
+    release_extras=False,
+    min_window_s=0.05,
+    revision=rev,
+    release="v2.1.0",
+    machine_type=machine_type,
+    zone="us-central1-a",
+    provisioning="flex-start" if tier == "gpu" else "standard",
+  )
+  marker = '"$PY" - "$WORK"'
+  assert marker in script
+  stamp_cmd = script[script.index(marker) :]
+
+  work = tmp_path / "work"
+  work.mkdir()
+  if hw_line:
+    (work / "hardware.txt").write_text(hw_line + "\n", encoding="utf-8")
+  dev = "cuda" if tier == "gpu" else "cpu"
+  for mode in ("default", "compiled"):
+    mdir = work / f"out_{mode}"
+    mdir.mkdir()
+    fixture = {
+      "mode": tier,
+      "scale": "suite",
+      "provenance": {"device": dev},
+      "stages": {"array": {"rows": []}},
+      "failures": {},
+    }
+    (mdir / f"suite_{dev}.json").write_text(json.dumps(fixture), encoding="utf-8")
+
+  env = dict(os.environ, PY=sys.executable, WORK=str(work), PYTHONPATH=str(gcp_release_bench.REPO_ROOT))
+  proc = subprocess.run([bash, "-euo", "pipefail", "-c", stamp_cmd], env=env, capture_output=True, text=True)
+  assert proc.returncode == 0, f"bash stamping failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+  for suffix in ("", "-compiled"):
+    out_file = work / f"suite-{expected_slug}{suffix}.json"
+    assert out_file.is_file(), f"missing {out_file.name}; dir={[p.name for p in work.iterdir()]}"
+    stamped = json.loads(out_file.read_text(encoding="utf-8"))
+    assert stamped["release"] == "v2.1.0"
+    assert stamped["revision"] == rev
+    assert stamped["provenance"]["gcp"]["machine_type"] == machine_type
+    if tier == "cpu":
+      assert stamped["provenance"]["physical_cores"] == 32
+    elif hw_line:
+      assert stamped["runs"]["array"]["gpu"] == hw_line.split(",")[0].strip()
+
 
 def test_benchmark_fairness_and_jax_showcase_precision():
   pandas_src = Path("benchmarks/pandas_suite.py").read_text(encoding="utf-8")

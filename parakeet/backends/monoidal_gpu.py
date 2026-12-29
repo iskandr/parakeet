@@ -34,8 +34,7 @@ from .gpu_layout import StageLayout, SwizzleSpec, select_mma_atom
 from .gpu_modern_mma import (
   emit_tcgen05_monoidal_qk_pv_helpers,
   emit_wgmma_monoidal_qk_pv_helpers,
-  modern_mma_enabled,
-  select_modern_mma_kind,
+  select_cuda_matrix_unit_backend,
 )
 from .gpu_pipeline import RingBufferPlan, emit_ring_buffer_decls, emit_ring_buffer_loop
 from .gpu_schedule import (
@@ -3399,8 +3398,13 @@ def _generate_flash_monoid_matrix_unit(
   is_cuda = target == "cuda"
   use_bn64 = is_cuda and max_shared_mem_bytes >= 76 * 1024
   modern_kind = (
-    select_modern_mma_kind(profile, "float32")
-    if (is_cuda and use_bn64 and modern_mma_enabled(allow_modern_mma))
+    select_cuda_matrix_unit_backend(
+      profile,
+      "float32",
+      allow_modern_mma=allow_modern_mma,
+      workload="flash",
+    )
+    if (is_cuda and use_bn64)
     else None
   )
   bm = MM_BM if is_cuda else MM_METAL_BM

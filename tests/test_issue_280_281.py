@@ -1048,34 +1048,55 @@ def test_issue_357_einsum_casting_policy():
 
 @par.jit
 def _einsum_unary_diagonal(a):
+  return np.einsum("ii->i", a)
+
+
+@par.jit
+def _einsum_unary_diagonal_disallowed_dtype(a):
   return np.einsum("ii->i", a, dtype=np.int8)
 
 
 @par.jit
 def _einsum_unary_transpose(a):
+  return np.einsum("ji->ij", a)
+
+
+@par.jit
+def _einsum_unary_transpose_upcast(a):
   return np.einsum("ji->ij", a, dtype=np.float64)
+
+
+@par.jit
+def _einsum_unary_transpose_unsafe_cast(a):
+  return np.einsum("ji->ij", a, dtype=np.int8, casting="unsafe")
 
 
 @pytest.mark.parametrize(
   ("compiled_fn", "ref_fn"),
   [
-    (_einsum_unary_diagonal, lambda a: np.einsum("ii->i", a, dtype=np.int8)),
-    (_einsum_unary_transpose, lambda a: np.einsum("ji->ij", a, dtype=np.float64)),
+    (_einsum_unary_diagonal, lambda a: np.einsum("ii->i", a)),
+    (_einsum_unary_diagonal_disallowed_dtype, lambda a: np.einsum("ii->i", a, dtype=np.int8)),
+    (_einsum_unary_transpose, lambda a: np.einsum("ji->ij", a)),
+    (_einsum_unary_transpose_upcast, lambda a: np.einsum("ji->ij", a, dtype=np.float64)),
+    (_einsum_unary_transpose_unsafe_cast, lambda a: np.einsum("ji->ij", a, dtype=np.int8, casting="unsafe")),
   ],
 )
 def test_issue_369_unary_einsum_diagonal_and_transpose_views(compiled_fn, ref_fn):
-  """Regression test for #369: unary non-contracting einsum diagonal and transpose return
-  writable views preserving input dtype and storage sharing, matching NumPy."""
+  """Regression test for #369: unary non-contracting einsum diagonal and transpose match
+  the installed NumPy's dtype, writability, and view-vs-copy semantics (NumPy < 2.6 always
+  returns a view in the operand dtype; NumPy >= 2.6 honors castable ``dtype`` as a copy)."""
   a = np.arange(9, dtype=np.float32).reshape(3, 3)
-  ref = ref_fn(a.copy())
+  a_ref = a.copy()
+  ref = ref_fn(a_ref)
   with par.options(backend="c", verify=True):
     got = compiled_fn(a)
   np.testing.assert_array_equal(got, ref)
-  assert got.dtype == ref.dtype == np.float32
+  assert got.dtype == ref.dtype
   assert got.flags.writeable == ref.flags.writeable is True
-  assert np.shares_memory(got, a)
-  got.flat[0] = 123.0
-  assert a[0, 0] == 123.0
+  ref_shares = np.shares_memory(ref, a_ref)
+  assert np.shares_memory(got, a) == ref_shares
+  got.flat[0] = 123
+  assert a[0, 0] == (123.0 if ref_shares else 0.0)
 
 
 def test_issue_374_unary_einsum_view_of_computed_array():

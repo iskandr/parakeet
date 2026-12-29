@@ -2563,6 +2563,7 @@ def _generate_matrix_unit_kernel(
       k_end_expr="parakeet_k_end",
       idx_t=idx_t,
       barrier_stmt=barrier,
+      drain_after_loop=bool(use_static_persistent and pipeline_budget.barrier_kind == "mbarrier"),
     )
     tma_smem_align = (
       1024 if (use_ws_tma and (a_swiz_mode in (32, 64) or b_swiz_mode in (32, 64))) else (128 if use_ws_tma else 16)
@@ -4909,6 +4910,7 @@ def _generate_shared_tile_kernel(
       k_end_expr="parakeet_k_end" if simt_split_k else "parakeet_K",
       idx_t=idx_t,
       barrier_stmt=barrier,
+      drain_after_loop=bool(use_static_persistent and barrier_kind == "mbarrier"),
       warp_specialized=use_simt_ws_tma,
     )
     if not use_simt_ws_tma:
@@ -5670,76 +5672,89 @@ def generate_tiled_gpu_kernel(
         use_cuda_mu = (mma_dtype in ("float16", "bfloat16")) or bool(profile.tensor_cores)
         if use_cuda_mu:
           from .gpu_modern_mma import (
+            _plan_dim_bounds,
             emit_tcgen05_cuda_kernel,
             emit_wgmma_cuda_kernel,
-            modern_mma_enabled,
-            select_modern_mma_kind,
+            select_cuda_matrix_unit_backend,
           )
 
-          if modern_mma_enabled(allow_modern_mma):
-            modern_kind = select_modern_mma_kind(profile, mma_dtype)
-            if modern_kind == "tcgen05":
-              kp = emit_tcgen05_cuda_kernel(
-                loop,
-                plan,
-                free,
-                em,
-                prelude,
-                row_idx,
-                col_idx,
-                fold,
-                init_val,
-                profile=profile,
-                mma_dtype=mma_dtype,
-                max_buffers=max_buffers,
-                allow_blas=allow_blas,
-                warp_specialized=warp_specialized,
-              )
-              kp.extra["tiled"]["variants"] = [
-                {
-                  "bm": int(kp.extra["tiled"]["bm"]),
-                  "bn": int(kp.extra["tiled"]["bn"]),
-                  "bk": int(kp.extra["tiled"]["bk"]),
-                  "threads": int(kp.extra["tiled"]["threads"]),
-                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
-                  "arch_accelerated": True,
-                  "source": kp.source,
-                  "compiled": None,
-                }
-              ]
-              return kp
-            if modern_kind == "wgmma":
-              kp = emit_wgmma_cuda_kernel(
-                loop,
-                plan,
-                free,
-                em,
-                prelude,
-                row_idx,
-                col_idx,
-                fold,
-                init_val,
-                profile=profile,
-                mma_dtype=mma_dtype,
-                max_buffers=max_buffers,
-                allow_blas=allow_blas,
-                warp_specialized=warp_specialized,
-              )
-              kp.extra["tiled"]["variants"] = [
-                {
-                  "bm": int(kp.extra["tiled"]["bm"]),
-                  "bn": int(kp.extra["tiled"]["bn"]),
-                  "bk": int(kp.extra["tiled"]["bk"]),
-                  "threads": int(kp.extra["tiled"]["threads"]),
-                  "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
-                  "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
-                  "arch_accelerated": True,
-                  "source": kp.source,
-                  "compiled": None,
-                }
-              ]
-              return kp
+          m_hi, n_hi, k_hi = _plan_dim_bounds(plan)
+          batch_hi = 1
+          for bd in plan.shape[:-2]:
+            if isinstance(bd, ir.Const):
+              batch_hi *= max(1, int(bd.value))
+          modern_kind = select_cuda_matrix_unit_backend(
+            profile,
+            mma_dtype,
+            m_hi=m_hi,
+            n_hi=n_hi,
+            k_hi=k_hi,
+            batch_hi=batch_hi,
+            allow_modern_mma=allow_modern_mma,
+            workload="gemm",
+          )
+          if modern_kind == "tcgen05":
+            kp = emit_tcgen05_cuda_kernel(
+              loop,
+              plan,
+              free,
+              em,
+              prelude,
+              row_idx,
+              col_idx,
+              fold,
+              init_val,
+              profile=profile,
+              mma_dtype=mma_dtype,
+              max_buffers=max_buffers,
+              allow_blas=allow_blas,
+              warp_specialized=warp_specialized,
+            )
+            kp.extra["tiled"]["variants"] = [
+              {
+                "bm": int(kp.extra["tiled"]["bm"]),
+                "bn": int(kp.extra["tiled"]["bn"]),
+                "bk": int(kp.extra["tiled"]["bk"]),
+                "threads": int(kp.extra["tiled"]["threads"]),
+                "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                "arch_accelerated": True,
+                "source": kp.source,
+                "compiled": None,
+              }
+            ]
+            return kp
+          if modern_kind == "wgmma":
+            kp = emit_wgmma_cuda_kernel(
+              loop,
+              plan,
+              free,
+              em,
+              prelude,
+              row_idx,
+              col_idx,
+              fold,
+              init_val,
+              profile=profile,
+              mma_dtype=mma_dtype,
+              max_buffers=max_buffers,
+              allow_blas=allow_blas,
+              warp_specialized=warp_specialized,
+            )
+            kp.extra["tiled"]["variants"] = [
+              {
+                "bm": int(kp.extra["tiled"]["bm"]),
+                "bn": int(kp.extra["tiled"]["bn"]),
+                "bk": int(kp.extra["tiled"]["bk"]),
+                "threads": int(kp.extra["tiled"]["threads"]),
+                "dynamic_smem_bytes": int(kp.extra["tiled"].get("dynamic_smem_bytes", 0)),
+                "in_stages": int(kp.extra["tiled"].get("in_stages", 1)),
+                "arch_accelerated": True,
+                "source": kp.source,
+                "compiled": None,
+              }
+            ]
+            return kp
           if not has_wmma:
             return _generate_shared_tile_kernel(
               loop,

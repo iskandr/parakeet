@@ -54,6 +54,7 @@ from .device import (
   ctype_of,
   make_runtime_error,
   merge_regions,
+  spec_uid,
   untouched_regions,
 )
 from .gpu_schedule import GilbertLutCache, GilbertLutEntry, cuda_sm_occupancy_limits, select_tiled_variant_py
@@ -4585,10 +4586,14 @@ class CudaDevice(DeviceBase):
       return -1
 
   @staticmethod
-  def _call_key(spec, arrays, pinned=None, ctrl_scalars=()) -> int:
+  def _spec_uid(spec) -> int:
+    return spec_uid(spec)
+
+  @classmethod
+  def _call_key(cls, spec, arrays, pinned=None, ctrl_scalars=()) -> int:
     if isinstance(pinned, BoundPins):
       return pinned.key_for(ctrl_scalars)
-    key_sig = (id(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
+    key_sig = (spec_uid(spec), len(pinned) if pinned else 0, tuple((a.shape, a.strides) for a in arrays))
     if ctrl_scalars:
       key_sig = (key_sig, ctrl_scalars)
     return (hash(key_sig) & 0xFFFFFFFFFFFFFFFF) or 1

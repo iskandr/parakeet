@@ -2491,6 +2491,11 @@ def _parse_einsum_sublist(el, sublist) -> tuple[list[int], list[int] | None]:
 _EINSUM_CASTING_MODES = ("no", "equiv", "safe", "same_kind", "unsafe")
 
 
+_NUMPY_EINSUM_UNARY_CASTS = (
+  np.einsum("ji->ij", np.zeros((1, 1), dtype=np.float32), dtype=np.float64).dtype == np.float64
+)
+
+
 @register(
   np.einsum,
   compat_defaults={
@@ -2602,13 +2607,24 @@ def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"
       out_labels = r_pre + ell_labels + r_suf
 
   # NumPy returns an independent scalar for rank-zero unary einsum ("->") and a direct
-  # writable view (ignoring dtype/casting) for positive-rank unary non-contracting subscripts
-  # such as diagonal ("ii->i") or transpose ("ji->ij").
+  # writable view for positive-rank unary non-contracting subscripts (e.g. "ii->i", "ji->ij").
+  # Starting in NumPy 2.6, passing a different `dtype` that satisfies `casting` casts the
+  # unary result (returning a new array rather than a view), whereas disallowed casts still
+  # fall back to the operand's dtype (with a DeprecationWarning in NumPy 2.6).
   if len(arrs) == 1 and set(labels[0]) == set(out_labels):
     a0 = arrs[0]
+    unary_cast_elt = None
+    if _NUMPY_EINSUM_UNARY_CASTS and dtype is not None:
+      cand_elt = el.as_dtype(dtype)
+      if cand_elt.dtype != a0.elt.dtype and np.can_cast(a0.elt.dtype, cand_elt.dtype, casting=casting_mode):
+        unary_cast_elt = cand_elt
     if not out_labels:
-      return el.tmp(el.elem(a0, ()), "x")
-    el.force_inplace(a0)
+      val = el.elem(a0, ())
+      if unary_cast_elt is not None:
+        val = cast(val, unary_cast_elt)
+      return el.tmp(val, "x")
+    if unary_cast_elt is None:
+      el.force_inplace(a0)
     in_lbls = labels[0]
     out_pos = {lbl: j for j, lbl in enumerate(out_labels)}
     out_shape: list[Expr] = [ZERO] * len(out_labels)
@@ -2625,7 +2641,8 @@ def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"
         seen_axis[lbl] = k
         out_shape[out_pos[lbl]] = a0.shape[k]
     mapping = [(out_pos[lbl], ZERO, ONE) for lbl in in_lbls]
-    return el.remap(a0, tuple(out_shape), mapping)
+    view = el.remap(a0, tuple(out_shape), mapping)
+    return el.cast_array(view, unary_cast_elt) if unary_cast_elt is not None else view
 
   if dtype is not None:
     target_elt = el.as_dtype(dtype)
