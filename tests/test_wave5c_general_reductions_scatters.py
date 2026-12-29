@@ -15,7 +15,7 @@ from parakeet.backends.cuda import PRELUDE as CUDA_PRELUDE
 from parakeet.backends.cuda import CudaEmitter, CudaPlanner, _canonicalize_cuda_kernel
 from parakeet.backends.metal import PRELUDE as METAL_PRELUDE
 from parakeet.backends.metal import MetalEmitter
-from parakeet.backends.monoid_reduce_gpu import (
+from parakeet.backends.kernel_lower_collectives import (
   emit_cuda_atomic_cas_monoid,
   emit_cuda_atomic_store,
   generate_warp_reduce_metal_kernel,
