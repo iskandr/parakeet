@@ -2252,7 +2252,7 @@ still takes time. A kernel that is already loaded can skip that work.
 retain the launch settings of the compiler that produced them.</p>
 <h3 id="cooperative-slice-reductions">Cooperative slice reductions<a class="headerlink" href="#cooperative-slice-reductions" title="Permanent link">&para;</a></h3>
 <p>For a <a href="../ir-reference/#parakeet.syntax.ir.IndexMap">split slice</a>, a
-<a href="https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/slice_cuda.py#L49">CUDA warp</a>
+<a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_coop.py">CUDA warp</a>
 can process 32 columns together. In fused logistic regression, each lane
 computes part of a row's dot product and updates its own gradient columns.
 The lanes share the row score before computing the gradient. The compiler
