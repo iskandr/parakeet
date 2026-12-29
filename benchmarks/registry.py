@@ -161,10 +161,41 @@ SUITES: tuple[str, ...] = (
   "local_containers",
   "atomistic_inputs",
   "ragged_inputs",
+  "json_parsing",
 )
 
 
 BENCHMARKS: tuple[BenchmarkSpec, ...] = (
+  BenchmarkSpec(
+    id="json_parsing",
+    suite="json_parsing",
+    section=28,
+    title="Data-parallel JSON and NDJSON parsing",
+    supports_gpu=True,
+    supports_cpu=True,
+    category="tabular",
+    required_gpu_comparators=("cupy", "triton_raw_gpu"),
+    required_cpu_comparators=("numpy_scipy", "numba"),
+    workload_rules=(
+      WorkloadComparatorRule(
+        workload_prefixes=("structural_index",),
+        required_gpu=("cupy", "pytorch", "jax"),
+        required_cpu=("numpy_scipy", "numba", "pytorch", "jax"),
+      ),
+      WorkloadComparatorRule(
+        workload_prefixes=("ndjson_columns",),
+        required_gpu=("triton_raw_gpu", "cudf"),
+        required_cpu=("pandas", "polars", "pyarrow", "numba"),
+      ),
+    ),
+    parakeet_sources=(
+      SourceRef("Structural token index", "benchmarks/json_parsing.py", "json_structural_index"),
+      SourceRef("NDJSON columnar parser", "benchmarks/json_parsing.py", "parse_ndjson_columns"),
+      SourceRef("Nested JSON extractor", "benchmarks/json_parsing.py", "parse_nested_json_array"),
+    ),
+    comparator_sources=(SourceRef("Vectorized NumPy & columnar baselines", "benchmarks/json_parsing.py", "run"),),
+    default_in_all=False,
+  ),
   BenchmarkSpec(
     id="irregular_events_tokens",
     suite="ragged_inputs",

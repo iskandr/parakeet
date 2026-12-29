@@ -822,6 +822,7 @@ def _run_suites(
     "local_containers",
     "atomistic_inputs",
     "ragged_inputs",
+    "json_parsing",
   ):
     if suite not in selected:
       continue
