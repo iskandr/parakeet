@@ -2061,7 +2061,14 @@ Misspelled attribute names raise <code>AttributeError</code> listing every valid
 </table>
 <p>Default cache locations: <code>~/Library/Caches/parakeet</code> (macOS),
 <code>$XDG_CACHE_HOME/parakeet</code> or <code>~/.cache/parakeet</code> (Linux),
-<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows). Clear anytime with <code>par.clear_cache()</code>.</p>
+<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows). The cache is organized into two
+namespaces: <code>core/</code> (runtime libraries, precompiled headers, <code>-O3</code> support
+objects, core GPU binaries, and Tier-1 <code>@core_op</code> binaries under
+<code>core/core_ops/</code>) and <code>user/</code> (compiled user <code>@par.jit</code> modules, canonical CPU
+worker objects, simulator libraries, and user CUDA CUBINs). Clear user
+artifacts anytime with <code>par.clear_cache()</code> (which preserves <code>core/</code>), clear
+everything with <code>par.clear_cache(include_core=True)</code>, or pre-populate <code>core/</code>
+during CI/container builds with <code>par.prewarm_core(targets=("cpu",))</code>.</p>
 
 
 

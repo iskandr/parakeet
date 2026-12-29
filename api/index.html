@@ -3372,6 +3372,34 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#parakeet.prewarm_core" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prewarm_core
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="prewarm_core">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.prewarm_core--parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -7954,6 +7982,34 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#parakeet.prewarm_core" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        prewarm_core
+      
+    </span>
+  </a>
+  
+    <nav class="md-nav" aria-label="prewarm_core">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.prewarm_core--parameters" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Parameters
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -10964,7 +11020,7 @@ built-in adverbs, directly from Python.</p>
 <h3 id="parakeet.measure_compilation" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">measure_compilation</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/compilation.py#L52" title="View source on GitHub: parakeet/compilation.py#L52" target="_blank" rel="noopener">source</a> <a href="#parakeet.measure_compilation" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/compilation.py#L106" title="View source on GitHub: parakeet/compilation.py#L106" target="_blank" rel="noopener">source</a> <a href="#parakeet.measure_compilation" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13585,7 +13641,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     </div>
 
-</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L298" title="View source on GitHub: parakeet/__init__.py#L298" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
+</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L300" title="View source on GitHub: parakeet/__init__.py#L300" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
 <p>Lazy module-level boolean attribute (<code>bool</code>) that probes the local C toolchain on first access and returns <code>True</code> when the <code>"openmp"</code> backend is available (<code>parakeet.available_backends().get("openmp") == "ok"</code>), or <code>False</code> otherwise.</p>
 
 
@@ -14237,14 +14293,43 @@ reproducible for a given seed and sequence of calls.</p>
 
 
 <h3 id="parakeet.clear_cache" class="doc doc-heading">
-            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">clear_cache</span><span class="p">()</span></code>
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">clear_cache</span><span class="p">(</span><span class="n">include_core</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L312" title="View source on GitHub: parakeet/__init__.py#L312" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L314" title="View source on GitHub: parakeet/__init__.py#L314" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
-        <p>Remove all compiled modules from the on-disk cache.</p>
+        <p>Remove compiled user modules from <code>PARAKEET_CACHE_DIR/user/</code> (and legacy flat files).</p>
+<p>Preserves <code>PARAKEET_CACHE_DIR/core/</code> (runtime libraries, precompiled
+headers, support objects, core GPU binaries, and Tier-1 <code>@core_op</code>
+binaries) unless <code>include_core=True</code>.</p>
+
+
+    </div>
+
+</div>
+
+<div class="doc doc-object doc-function">
+
+
+<h3 id="parakeet.prewarm_core" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">prewarm_core</span><span class="p">(</span><span class="n">targets</span><span class="o">=</span><span class="p">(</span><span class="s1">'cpu'</span><span class="p">,),</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtypes</span><span class="o">=</span><span class="n">_DEFAULT_PREWARM_DTYPES</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/core_ops/__init__.py#L40" title="View source on GitHub: parakeet/core_ops/__init__.py#L40" target="_blank" rel="noopener">source</a> <a href="#parakeet.prewarm_core" class="headerlink" title="Permanent link">&para;</a></h3>
+
+
+    <div class="doc doc-contents first">
+
+        <p>Pre-populate <code>PARAKEET_CACHE_DIR/core/</code> with runtime support, PCH, and Tier-1 <code>@core_op</code> binaries.</p>
+<p>Useful during container or CI image builds so cold user processes hit cached
+core runtimes, precompiled headers, support objects, and outlined <code>@core_op</code>
+binaries immediately.</p>
+<h5 id="parakeet.prewarm_core--parameters">Parameters<a class="headerlink" href="#parakeet.prewarm_core--parameters" title="Permanent link">&para;</a></h5>
+<p>targets : sequence of str, default <code>("cpu",)</code>
+    Target families to prewarm (<code>"cpu"</code>, <code>"cuda"</code>, <code>"metal"</code>).
+dtypes : sequence of dtype, default <code>(np.float32, np.float64, np.int64)</code>
+    Element dtypes to prewarm for the built-in Tier-1 outlined <code>@core_op</code>s.</p>
 
 
     </div>
