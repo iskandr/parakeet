@@ -75,9 +75,27 @@ def json_structural_index(buf):
   return struct_pos, depth
 
 
+FNV1A_64_OFFSET_BASIS = 14695981039346656037  # 0xcbf29ce484222325 (RFC 9923 §5)
+FNV1A_64_PRIME = 1099511628211  # 0x100000001b3
+
+
+def fnv1a64_bytes(data: bytes) -> int:
+  """Independent reference 64-bit FNV-1a hash (RFC 9923 §5) over decoded UTF-8 bytes."""
+  h = FNV1A_64_OFFSET_BASIS
+  for b in data:
+    h = ((h ^ b) * FNV1A_64_PRIME) & 0xFFFFFFFFFFFFFFFF
+  return h
+
+
 @par.jit
 def parse_ndjson_columns(buf):
-  """Stage 2 (NDJSON): newline compaction + parallel per-record typed column extraction."""
+  """Stage 2 (NDJSON, 4 columns): newline compaction + parallel per-record typed extraction.
+
+  Returns ``(ids, latencies, oks, event_hashes)`` where ``event_hashes`` is the
+  RFC 9923 64-bit FNV-1a hash (offset basis ``0xcbf29ce484222325``) computed over
+  the **decoded** UTF-8 bytes of the JSON ``"event"`` string (unescaping
+  ``\\"``, ``\\\\``, ``\\/``, ``\\b``, ``\\f``, ``\\n``, ``\\r``, ``\\t``).
+  """
   nl_pos = np.flatnonzero(buf == 10)
   n_lines = nl_pos.shape[0]
 
@@ -95,7 +113,7 @@ def parse_ndjson_columns(buf):
     val_id = np.int64(0)
     val_lat = np.float64(0.0)
     val_ok = np.bool_(False)
-    val_hash = np.uint64(0)
+    val_hash = np.uint64(14695981039346656037)
 
     p = start
     while p < end:
@@ -127,21 +145,31 @@ def parse_ndjson_columns(buf):
               p += 1
             val_id = sign * acc
           elif field_idx == 1:
-            h = np.uint64(1469598103934665603)
+            h = np.uint64(14695981039346656037)
             if p < end and buf[p] == 34:
               p += 1
-              str_bs = np.int32(0)
               while p < end:
                 ch = buf[p]
-                if ch == 92:
-                  str_bs = 1 - str_bs
-                  h = (h ^ np.uint64(ch)) * np.uint64(1099511628211)
-                  p += 1
-                elif ch == 34 and str_bs == 0:
+                if ch == 34:
                   p += 1
                   break
+                if ch == 92 and (p + 1) < end:
+                  p += 1
+                  esc = buf[p]
+                  dec = esc
+                  if esc == 98:  # \b
+                    dec = np.uint8(8)
+                  elif esc == 102:  # \f
+                    dec = np.uint8(12)
+                  elif esc == 110:  # \n
+                    dec = np.uint8(10)
+                  elif esc == 114:  # \r
+                    dec = np.uint8(13)
+                  elif esc == 116:  # \t
+                    dec = np.uint8(9)
+                  h = (h ^ np.uint64(dec)) * np.uint64(1099511628211)
+                  p += 1
                 else:
-                  str_bs = 0
                   h = (h ^ np.uint64(ch)) * np.uint64(1099511628211)
                   p += 1
             val_hash = h
@@ -178,6 +206,106 @@ def parse_ndjson_columns(buf):
 
   par.parfor(_parse_line, n_lines)
   return ids, latencies, oks, event_hashes
+
+
+@par.jit
+def parse_ndjson_numeric_columns(buf):
+  """Stage 2 (NDJSON, 3 typed columns): newline compaction + parallel extraction of ``(id, latency, ok)``.
+
+  Shares the exact 3-column output contract ``(int64, float64, bool)`` with DataFrame/JSON
+  comparators (Polars, PyArrow, pandas, cuDF, orjson, json.loads) while still lexing escaped
+  JSON strings in ``"event"``.
+  """
+  nl_pos = np.flatnonzero(buf == 10)
+  n_lines = nl_pos.shape[0]
+
+  ids = np.empty(n_lines, dtype=np.int64)
+  latencies = np.empty(n_lines, dtype=np.float64)
+  oks = np.empty(n_lines, dtype=np.bool_)
+
+  def _parse_line(line_i):
+    start = np.int64(0) if line_i == 0 else nl_pos[line_i - 1] + 1
+    end = nl_pos[line_i]
+    in_str = np.int32(0)
+    bs_odd = np.int32(0)
+    field_idx = np.int32(0)
+    val_id = np.int64(0)
+    val_lat = np.float64(0.0)
+    val_ok = np.bool_(False)
+
+    p = start
+    while p < end:
+      c = buf[p]
+      if in_str == 1:
+        if c == 92:
+          bs_odd = 1 - bs_odd
+        elif c == 34 and bs_odd == 0:
+          in_str = 0
+          bs_odd = 0
+        else:
+          bs_odd = 0
+      else:
+        if c == 34:
+          in_str = 1
+          bs_odd = 0
+        elif c == 58:  # ':' -> value follows
+          p += 1
+          while p < end and (buf[p] == 32 or buf[p] == 9):
+            p += 1
+          if field_idx == 0:
+            sign = np.int64(1)
+            if p < end and buf[p] == 45:
+              sign = np.int64(-1)
+              p += 1
+            acc = np.int64(0)
+            while p < end and buf[p] >= 48 and buf[p] <= 57:
+              acc = acc * 10 + np.int64(buf[p] - 48)
+              p += 1
+            val_id = sign * acc
+          elif field_idx == 1:
+            if p < end and buf[p] == 34:
+              p += 1
+              while p < end:
+                ch = buf[p]
+                if ch == 34:
+                  p += 1
+                  break
+                if ch == 92 and (p + 1) < end:
+                  p += 2
+                else:
+                  p += 1
+          elif field_idx == 2:
+            sign_f = np.float64(1.0)
+            if p < end and buf[p] == 45:
+              sign_f = np.float64(-1.0)
+              p += 1
+            whole = np.float64(0.0)
+            while p < end and buf[p] >= 48 and buf[p] <= 57:
+              whole = whole * 10.0 + np.float64(buf[p] - 48)
+              p += 1
+            frac = np.float64(0.0)
+            scale = np.float64(0.1)
+            if p < end and buf[p] == 46:
+              p += 1
+              while p < end and buf[p] >= 48 and buf[p] <= 57:
+                frac = frac + np.float64(buf[p] - 48) * scale
+                scale = scale * 0.1
+                p += 1
+            val_lat = sign_f * (whole + frac)
+          elif field_idx == 3:
+            val_ok = p < end and buf[p] == 116
+            while p < end and buf[p] != 44 and buf[p] != 125:
+              p += 1
+          field_idx += 1
+          continue
+      p += 1
+
+    ids[line_i] = val_id
+    latencies[line_i] = val_lat
+    oks[line_i] = val_ok
+
+  par.parfor(_parse_line, n_lines)
+  return ids, latencies, oks
 
 
 @par.jit
@@ -293,7 +421,7 @@ def parse_nested_json_array(buf):
 
 
 def make_ndjson_bytes(n_records: int) -> bytes:
-  """Generate deterministic NDJSON event logs with escaped quotes, backslashes, and negatives."""
+  """Generate deterministic NDJSON event logs with empty strings, escaped quotes, backslashes, and negatives."""
   lines = []
   for i in range(n_records):
     mod = i % 13
@@ -303,6 +431,8 @@ def make_ndjson_bytes(n_records: int) -> bytes:
       ev = "view\\\\"
     elif mod == 2:
       ev = "buy:1,2}"
+    elif mod == 3:
+      ev = ""
     else:
       ev = "search"
     val_id = -i if (i % 19 == 0) else i
@@ -376,8 +506,7 @@ extern "C" __global__ void parse_ndjson_raw(
     long long n_lines,
     long long* __restrict__ ids,
     double* __restrict__ latencies,
-    unsigned char* __restrict__ oks,
-    unsigned long long* __restrict__ event_hashes) {
+    unsigned char* __restrict__ oks) {
   long long line_i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
   if (line_i >= n_lines) return;
   long long start = (line_i == 0) ? 0LL : (nl_pos[line_i - 1] + 1LL);
@@ -386,7 +515,6 @@ extern "C" __global__ void parse_ndjson_raw(
   long long val_id = 0;
   double val_lat = 0.0;
   unsigned char val_ok = 0;
-  unsigned long long val_hash = 0ULL;
   long long p = start;
   while (p < end) {
     unsigned char c = buf[p];
@@ -406,18 +534,15 @@ extern "C" __global__ void parse_ndjson_raw(
           while (p < end && buf[p] >= 48 && buf[p] <= 57) { acc = acc * 10 + (long long)(buf[p] - 48); p++; }
           val_id = sign * acc;
         } else if (field_idx == 1) {
-          unsigned long long h = 1469598103934665603ULL;
           if (p < end && buf[p] == 34) {
             p++;
-            int sbs = 0;
             while (p < end) {
               unsigned char ch = buf[p];
-              if (ch == 92) { sbs = 1 - sbs; h = (h ^ (unsigned long long)ch) * 1099511628211ULL; p++; }
-              else if (ch == 34 && sbs == 0) { p++; break; }
-              else { sbs = 0; h = (h ^ (unsigned long long)ch) * 1099511628211ULL; p++; }
+              if (ch == 34) { p++; break; }
+              if (ch == 92 && (p + 1) < end) { p += 2; }
+              else { p++; }
             }
           }
-          val_hash = h;
         } else if (field_idx == 2) {
           double sf = 1.0;
           if (p < end && buf[p] == 45) { sf = -1.0; p++; }
@@ -442,7 +567,6 @@ extern "C" __global__ void parse_ndjson_raw(
   ids[line_i] = val_id;
   latencies[line_i] = val_lat;
   oks[line_i] = val_ok;
-  event_hashes[line_i] = val_hash;
 }
 """
 
@@ -470,6 +594,8 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
   def _to_np(x):
     if hasattr(x, "detach"):
       return x.detach().cpu().numpy()
+    if hasattr(x, "to_numpy"):
+      return x.to_numpy()
     if cuda:
       import cupy as cp
 
@@ -483,7 +609,8 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
     np.testing.assert_array_equal(_to_np(dp), ref_depth)
 
   def _check_ndjson(res):
-    ids, lats, oks = res[0], res[1], res[2]
+    assert len(res) == 3, f"expected 3-column NDJSON output (id, latency, ok), got {len(res)}"
+    ids, lats, oks = res
     np.testing.assert_array_equal(_to_np(ids), ref_nd_ids)
     np.testing.assert_allclose(_to_np(lats), ref_nd_lats, rtol=1e-12, atol=1e-12)
     np.testing.assert_array_equal(_to_np(oks), ref_nd_oks)
@@ -619,6 +746,8 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
       jdev = jax.devices("gpu" if cuda else "cpu")[0]
       j_buf = jax.device_put(nest_buf, jdev)
 
+      n_struct_ref = int(ref_spos.shape[0])
+
       @jax.jit
       def _jx_struct(b):
         n = b.shape[0]
@@ -633,11 +762,11 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
         delta = ((b == 123) | (b == 91)).astype(jnp.int32) - ((b == 125) | (b == 93)).astype(jnp.int32)
         depth = jnp.cumsum(jnp.where(outside, delta, jnp.int32(0)), dtype=jnp.int32)
         is_struct = outside & ((b == 123) | (b == 125) | (b == 91) | (b == 93) | (b == 58) | (b == 44))
-        return is_struct, depth
+        spos = jnp.flatnonzero(is_struct, size=n_struct_ref)
+        return spos, depth
 
       def _run_jx_struct():
-        mask, depth = jax.block_until_ready(_jx_struct(j_buf))
-        return np.flatnonzero(np.asarray(mask)), np.asarray(depth)
+        return jax.block_until_ready(_jx_struct(j_buf))
 
       _record(
         struct_arms,
@@ -718,9 +847,9 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
 
     def _pk_ndjson():
       before = CudaDevice.get().launches if cuda else 0
-      out = parse_ndjson_columns(nd_in)
+      out = parse_ndjson_numeric_columns(nd_in)
       if cuda and CudaDevice.get().launches <= before:
-        raise AssertionError("parse_ndjson_columns did not launch a CUDA kernel")
+        raise AssertionError("parse_ndjson_numeric_columns did not launch a CUDA kernel")
       return out
 
     _record(
@@ -746,11 +875,10 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
         ids = cp.empty(n_lines, dtype=cp.int64)
         lats = cp.empty(n_lines, dtype=cp.float64)
         oks = cp.empty(n_lines, dtype=cp.bool_)
-        hashes = cp.empty(n_lines, dtype=cp.uint64)
         blk = 256
         grd = (n_lines + blk - 1) // blk
-        raw_fn((grd,), (blk,), (cp_nd, nl, np.int64(n_lines), ids, lats, oks, hashes))
-        return ids, lats, oks, hashes
+        raw_fn((grd,), (blk,), (cp_nd, nl, np.int64(n_lines), ids, lats, oks))
+        return ids, lats, oks
 
       _record(
         nd_arms,
@@ -766,7 +894,7 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
 
         def _cudf_ndjson():
           df = cudf.read_json(io.BytesIO(nd_raw), lines=True)
-          return df["id"].to_numpy(), df["latency"].to_numpy(), df["ok"].to_numpy()
+          return df["id"].to_cupy(), df["latency"].to_cupy(), df["ok"].to_cupy()
 
         _record(
           nd_arms,
@@ -872,7 +1000,6 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
           ids = np.empty(n_lines, dtype=np.int64)
           lats = np.empty(n_lines, dtype=np.float64)
           oks = np.empty(n_lines, dtype=np.bool_)
-          hashes = np.empty(n_lines, dtype=np.uint64)
           for line_i in numba.prange(n_lines):
             start = np.int64(0) if line_i == 0 else nl[line_i - 1] + 1
             end = nl[line_i]
@@ -882,7 +1009,6 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
             val_id = np.int64(0)
             val_lat = np.float64(0.0)
             val_ok = False
-            val_hash = np.uint64(0)
             p = start
             while p < end:
               c = b[p]
@@ -913,24 +1039,17 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
                       p += 1
                     val_id = sign * acc
                   elif field_idx == 1:
-                    h = np.uint64(1469598103934665603)
                     if p < end and b[p] == 34:
                       p += 1
-                      sbs = 0
                       while p < end:
                         ch = b[p]
-                        if ch == 92:
-                          sbs = 1 - sbs
-                          h = (h ^ np.uint64(ch)) * np.uint64(1099511628211)
-                          p += 1
-                        elif ch == 34 and sbs == 0:
+                        if ch == 34:
                           p += 1
                           break
+                        if ch == 92 and (p + 1) < end:
+                          p += 2
                         else:
-                          sbs = 0
-                          h = (h ^ np.uint64(ch)) * np.uint64(1099511628211)
                           p += 1
-                    val_hash = h
                   elif field_idx == 2:
                     sf = 1.0
                     if p < end and b[p] == 45:
@@ -959,8 +1078,7 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
             ids[line_i] = val_id
             lats[line_i] = val_lat
             oks[line_i] = val_ok
-            hashes[line_i] = val_hash
-          return ids, lats, oks, hashes
+          return ids, lats, oks
 
         _record(
           nd_arms,
