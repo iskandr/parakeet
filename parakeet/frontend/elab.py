@@ -508,6 +508,12 @@ class Elaborator(ArrayMixin):
     self._nonzero_upper: dict[int, Expr] = {}
     self._perm_upper: dict[int, Expr] = {}
     self._fresh_bufs: dict[int, tuple[int, Any, Any]] = {}
+    self.subfunctions: list[Function] = []
+    self._modular_subs: dict = {}
+    self._in_modular_sub: bool = False
+    self._modular_call_hint: int = 0
+    self._modular_tree_map_group: int = 0
+    self._modular_capture_hook: Any = None
     self.ssa_emitter = DirectSSAEmitter()
 
   # ================================================================ plumbing
@@ -1156,6 +1162,8 @@ class Elaborator(ArrayMixin):
     re-read on every call; everything else is guarded by identity."""
     hit = self.implicit_cache.get(key, _MISSING)
     if hit is not _MISSING:
+      if self._modular_capture_hook is not None:
+        return self._modular_capture_hook(key, hit)
       return hit
     leaves: list = []
     try:
@@ -1172,6 +1180,8 @@ class Elaborator(ArrayMixin):
     self.implicits.append(Implicit(key, getter, k2, static))
     value = self.value_from_key(k2, ("imp", key), [0], key[-1] if isinstance(key[-1], str) else "g")
     self.implicit_cache[key] = value
+    if self._modular_capture_hook is not None:
+      return self._modular_capture_hook(key, value)
     return value
 
   def lift(self, obj):
@@ -1347,6 +1357,7 @@ class Elaborator(ArrayMixin):
             _sanitize(fn.__name__), self.params, self.entry_block + self.body_block,
             self.results, self.fn_scope, src.location(),
             dim_facts=self.dim_facts, dim_samples=self.dim_samples,
+            subfunctions=self.subfunctions,
         )  # fmt: skip
     ssa_fn, ssa_bailout = self.ssa_emitter.emit_function(function, lift_control_flow=True, verify=True)
     function._ssa_function = ssa_fn
@@ -1547,8 +1558,29 @@ class Elaborator(ArrayMixin):
             env[pname] = self.as_concrete(val)
     sig = tuple(self.vtype(v) for v in env.values())
     parent_path = self.frame.path if self.frames else ()
-    path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
     local_names = _local_names(fnode)
+    if not return_self_param and self.frames:
+      from .modular import try_call_modular
+
+      mod_ok, mod_res = try_call_modular(
+        self,
+        fnval,
+        fnode,
+        name,
+        env,
+        sub_src,
+        lexical,
+        cells,
+        gl,
+        node,
+        call_loc,
+        local_names,
+        parent_path,
+        sig,
+      )
+      if mod_ok:
+        return mod_res
+    path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
     return_self_name: str | None = None
     if return_self_param:
       all_pos = [*fnode.args.posonlyargs, *fnode.args.args]
@@ -3788,10 +3820,16 @@ class Elaborator(ArrayMixin):
   def _unrolled_for(self, node: ast.For, items: tuple) -> bool:
     if items and _loop_transfers(node.body):
       raise self.error(UnsupportedError, "break/continue in an unrolled differentiated loop is unsupported", node)
-    for item in items:
-      self.assign(node.target, item)
-      if self.exec_block(node.body):
-        return True
+    prev_hint = self._modular_call_hint
+    if len(items) >= 2:
+      self._modular_call_hint = max(prev_hint, len(items))
+    try:
+      for item in items:
+        self.assign(node.target, item)
+        if self.exec_block(node.body):
+          return True
+    finally:
+      self._modular_call_hint = prev_hint
     return self.exec_block(node.orelse)
 
   def iter_source(self, v, node=None, end_checks=None):

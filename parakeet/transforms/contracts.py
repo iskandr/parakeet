@@ -151,6 +151,13 @@ IR_PASS_CONTRACTS: dict[str, PassContract] = {
     may_mutate_dim_guards=True,
     description="Simplify index arithmetic, Euclidean divmod, size-1 dims, and hoist/elide redundant checks.",
   ),
+  "boundary peeling": PassContract(
+    name="boundary peeling",
+    stage="ir",
+    preserves_check_exc_types=False,
+    may_mutate_dim_guards=True,
+    description="Peel lightweight frontier Map skins or inline cancelling CallSub boundaries via BoundaryProfile.",
+  ),
   "pointwise recurrence interchange": PassContract(
     name="pointwise recurrence interchange",
     stage="ir",

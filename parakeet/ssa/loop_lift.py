@@ -1992,6 +1992,10 @@ def lift_ssa_loops(fn: ssa.Function, *, for_ad: bool = False) -> bool:
         out.append(st)
     return out
 
+  for sub in fn.subfunctions:
+    if isinstance(sub, ssa.Function):
+      if lift_ssa_loops(sub, for_ad=for_ad):
+        changed = True
   fn.body = _rewrite_block(fn.body)
   fn._ssa_loop_lift_changed = changed
   return changed

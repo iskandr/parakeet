@@ -654,9 +654,12 @@ def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[
 
 
 class _Bufferizer:
-  def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False) -> None:
+  def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False, is_subfunction: bool = False) -> None:
     self.ssa_fn = ssa_fn
     self.preserve_stop_grad = preserve_stop_grad
+    self._is_subfunction = is_subfunction
+    self._sub_buf_params_abi: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...], tuple[ir.Expr, ...], bool]] = {}
+    self._bufferized_subs: list[ir.Function] = []
     has_top_liveness_need = any(
       type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If)
       or (
@@ -695,12 +698,54 @@ class _Bufferizer:
     # Prepare ir.Function parameters
     self.ir_params: list[ir.Var | ir.ArrayParam] = []
     self._init_params()
-    self._param_buf_uids: set[int] = {p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam)}
-    self._non_disjoint_param_uids: set[int] = {
-      p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam) and not p.disjoint
-    }
+    if self._is_subfunction:
+      self._param_buf_uids: set[int] = {
+        p.uid for p in self.ir_params if isinstance(p, ir.Var) and isinstance(p.type, BufType)
+      }
+      self._non_disjoint_param_uids: set[int] = set(self._param_buf_uids)
+    else:
+      self._param_buf_uids = {p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam)}
+      self._non_disjoint_param_uids = {
+        p.buf.uid for p in self.ir_params if isinstance(p, ir.ArrayParam) and not p.disjoint
+      }
 
   def _init_params(self) -> None:
+    if self._is_subfunction:
+      # Flat-Var ABI for CallSub subfunctions: every param is a scalar or BufType ir.Var.
+      # Pass 1: create scalar ir.Var params first so tensor shapes/layouts can lower against them.
+      ir_params_flat: list[ir.Var | None] = [None] * len(self.ssa_fn.params)
+      for pi, p in enumerate(self.ssa_fn.params):
+        if isinstance(p, ssa.Val) and p.is_scalar:
+          sv = ir.Var(p.name, p.dtype)
+          self.scalar_vars[p.uid] = sv
+          ir_params_flat[pi] = sv
+        elif isinstance(p, ir.Var) and not isinstance(p.type, BufType):
+          ir_params_flat[pi] = p
+      # Pass 2: create BufType ir.Var params and register their TensorType _BufferBindings.
+      for pi, p in enumerate(self.ssa_fn.params):
+        if isinstance(p, ssa.Val) and isinstance(p.ty, TensorType):
+          bv = ir.Var(p.name, BufType(p.ty.dtype))
+          self.allocated_buf_uids.add(bv.uid)
+          ir_params_flat[pi] = bv
+          bshape = tuple(self._lower_expr(d) for d in p.ty.shape)
+          layout = self.ssa_fn.param_layouts.get(p.uid)
+          if layout is not None:
+            l_off, l_strides = layout
+            off_ir = self._lower_expr(l_off)
+            str_ir = tuple(self._lower_expr(se) for se in l_strides)
+            is_contig = False
+          else:
+            off_ir = ops.ZERO
+            str_ir = _row_major_strides(bshape)
+            is_contig = True
+          self.tensor_bindings[p.uid] = _BufferBinding(bv, off_ir, bshape, str_ir, writable=False)
+          self._sub_buf_params_abi[pi] = (off_ir, bshape, str_ir, is_contig)
+        elif isinstance(p, ir.Var) and isinstance(p.type, BufType):
+          self.allocated_buf_uids.add(p.uid)
+          ir_params_flat[pi] = p
+      self.ir_params = [p for p in ir_params_flat if p is not None]
+      return
+
     if self.ssa_fn.ir_params:
       self.ir_params = list(self.ssa_fn.ir_params)
       for p in self.ir_params:
@@ -2347,19 +2392,53 @@ class _Bufferizer:
             )
 
       elif isinstance(s, ssa.CallSub):
-        args = tuple(self._lower_expr(a) for a in s.args)
-        outs_vars: list[ir.Var] = []
-        for idx_o, sv in enumerate(s.outs):
-          pref = s.ir_outs[idx_o] if idx_o < len(s.ir_outs) else None
-          if isinstance(sv.ty, BufType):
-            ov = pref if pref is not None else ir.Var(sv.name, sv.ty)
-            self.allocated_buf_uids.add(ov.uid)
-            if ov.uid in self.ssa_fn.orig_owned_bufs:
+        orig_sub = self.ssa_fn.subfunctions[s.sub_idx] if 0 <= s.sub_idx < len(self.ssa_fn.subfunctions) else None
+        if isinstance(orig_sub, ssa.Function):
+          ir_args: list[ir.Expr] = []
+          for pi, a in enumerate(s.args):
+            if isinstance(a, ssa.Val) and a.is_tensor:
+              bb = self.tensor_bindings[a.uid]
+              sub_p = orig_sub.params[pi] if pi < len(orig_sub.params) else None
+              expects_contig = isinstance(sub_p, ssa.Val) and (sub_p.uid not in orig_sub.param_layouts)
+              if expects_contig and not self._is_contiguous_zero_offset(bb):
+                cbuf = self._emit_contig_copy(bb, scope, out, own_in_scope=True)
+                ir_args.append(cbuf)
+              else:
+                ir_args.append(bb.buf_var)
+            else:
+              ir_args.append(self._lower_expr(a))
+          outs_vars_opt: list[ir.Var | None] = [None] * len(s.outs)
+          # Define scalar outs first so tensor out shapes referencing them resolve cleanly
+          for idx_o, sv in enumerate(s.outs):
+            if sv.is_scalar:
+              pref = s.ir_outs[idx_o] if idx_o < len(s.ir_outs) else None
+              outs_vars_opt[idx_o] = self._scalar_var(sv, preferred=pref)
+          for idx_o, sv in enumerate(s.outs):
+            if sv.is_tensor:
+              assert isinstance(sv.ty, TensorType)
+              ov = ir.Var(sv.name, BufType(sv.ty.dtype))
+              self.allocated_buf_uids.add(ov.uid)
               self._own_buf(scope, ov)
-          else:
-            ov = self._scalar_var(sv, preferred=pref)
-          outs_vars.append(ov)
-        out.append(ir.CallSub(s.sub_idx, args, tuple(outs_vars), s.slot_base))
+              o_shp = tuple(self._lower_expr(d) for d in sv.ty.shape)
+              self.tensor_bindings[sv.uid] = _BufferBinding(
+                ov, ops.ZERO, o_shp, _row_major_strides(o_shp), writable=True
+              )
+              outs_vars_opt[idx_o] = ov
+          out.append(ir.CallSub(s.sub_idx, tuple(ir_args), tuple(outs_vars_opt), s.slot_base))  # type: ignore[arg-type]
+        else:
+          args = tuple(self._lower_expr(a) for a in s.args)
+          outs_vars: list[ir.Var] = []
+          for idx_o, sv in enumerate(s.outs):
+            pref = s.ir_outs[idx_o] if idx_o < len(s.ir_outs) else None
+            if isinstance(sv.ty, BufType):
+              ov = pref if pref is not None else ir.Var(sv.name, sv.ty)
+              self.allocated_buf_uids.add(ov.uid)
+              if ov.uid in self.ssa_fn.orig_owned_bufs:
+                self._own_buf(scope, ov)
+            else:
+              ov = self._scalar_var(sv, preferred=pref)
+            outs_vars.append(ov)
+          out.append(ir.CallSub(s.sub_idx, args, tuple(outs_vars), s.slot_base))
 
       elif isinstance(s, ssa.LegacyStmt):
         ls = self._lower_legacy_stmt(s.stmt)
@@ -3166,7 +3245,50 @@ class _Bufferizer:
       )
     )
 
+  def _is_contiguous_zero_offset(self, bb: _BufferBinding) -> bool:
+    if not _is_const(bb.offset, 0):
+      return False
+    rm = _row_major_strides(bb.shape)
+    return len(bb.strides) == len(rm) and all(ir.same(a, b) for a, b in zip(bb.strides, rm))
+
+  def _emit_contig_copy(self, bb: _BufferBinding, scope: ir.Scope, out: list[ir.Stmt], *, own_in_scope: bool) -> ir.Var:
+    elt = bb.buf_var.type.elt
+    cbuf = ir.Var(f"{bb.buf_var.name}_c", BufType(elt))
+    self.allocated_buf_uids.add(cbuf.uid)
+    if not bb.shape:
+      out.append(ir.Alloc(cbuf, ops.ONE))
+      out.append(ir.Store(cbuf, ops.ZERO, ir.Load(bb.buf_var, bb.offset)))
+    else:
+      rm = _row_major_strides(bb.shape)
+      out.append(ir.Alloc(cbuf, _flat_size(bb.shape)))
+      idxs = tuple(ir.Var(f"cp{k}", Int64) for k in range(len(bb.shape)))
+      src_i = _flat_index(bb.offset, idxs, bb.strides, shape=bb.shape, defs=self.const_defs)
+      dst_i = _flat_index(ops.ZERO, idxs, rm, shape=bb.shape, defs=self.const_defs)
+      m_scope = ir.Scope("map", parent=scope)
+      out.append(
+        ir.IndexMap(
+          bb.shape,
+          idxs,
+          [ir.Store(cbuf, dst_i, ir.Load(bb.buf_var, src_i))],
+          m_scope,
+          ordered=False,
+          parallel=True,
+        )
+      )
+    if own_in_scope:
+      self._own_buf(scope, cbuf)
+    return cbuf
+
   def run(self) -> ir.Function:
+    # Bufferize any value-level SSA subfunctions ONCE into flat-Var ir.Functions!
+    self._bufferized_subs = []
+    for sub in self.ssa_fn.subfunctions:
+      if isinstance(sub, ssa.Function):
+        buf_sub = _Bufferizer(sub, preserve_stop_grad=self.preserve_stop_grad, is_subfunction=True).run()
+        self._bufferized_subs.append(buf_sub)
+      else:
+        self._bufferized_subs.append(sub)
+
     split_at = (getattr(self.ssa_fn, "_ssa_ad_meta", None) or {}).get("n_fwd_stmts")
     if isinstance(split_at, int) and 0 <= split_at <= len(self.ssa_fn.body):
       fwd_body = self._lower_block(self.ssa_fn.body[:split_at], self.fn_scope, top_level=True, idx_offset=0)
@@ -3177,39 +3299,75 @@ class _Bufferizer:
       vjp_split_idx = None
       body = self._lower_block(self.ssa_fn.body, self.fn_scope, top_level=True)
 
-    # Lower results & emit return-time Increfs for ArrayResults
+    # Lower results: flat-Var ownership-transfer ABI for subfunctions, ArrayResult+Incref for top-level
     results: list[ir.Expr | ir.ArrayResult] = []
-    for r in self.ssa_fn.results:
-      if isinstance(r, ir.ArrayResult):
-        if isinstance(r.buf, ssa.Val) and r.buf.uid in self.tensor_bindings:
-          b = self.tensor_bindings[r.buf.uid]
-          buf_expr: ir.Expr = b.buf_var
-          off_expr = (
-            self._lower_expr(r.offset)
-            if not isinstance(r.buf, ssa.Val)
-            else (b.offset if _is_const(self._lower_expr(r.offset), 0) else self._lower_expr(r.offset))
-          )
-          shp_exprs = tuple(self._lower_expr(d) for d in r.shape)
-          str_exprs = tuple(self._lower_expr(st) for st in r.strides)
+    buf_results_abi: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...], tuple[ir.Expr, ...], ScalarType, bool]] = {}
+    if self._is_subfunction:
+      returned_buf_uids: set[int] = set()
+      for k, r in enumerate(self.ssa_fn.results):
+        if isinstance(r, ssa.Val) and r.is_tensor:
+          b = self.tensor_bindings[r.uid]
+          if (
+            b.buf_var.uid in self._param_buf_uids
+            or b.buf_var.uid in returned_buf_uids
+            or not self._is_contiguous_zero_offset(b)
+          ):
+            res_buf = self._emit_contig_copy(b, self.fn_scope, body, own_in_scope=False)
+          else:
+            res_buf = b.buf_var
+          returned_buf_uids.add(res_buf.uid)
+          results.append(res_buf)
+          buf_results_abi[k] = (ops.ZERO, b.shape, _row_major_strides(b.shape), res_buf.type.elt, True)
         else:
-          buf_expr = self._lower_expr(r.buf)
-          off_expr = self._lower_expr(r.offset)
-          shp_exprs = tuple(self._lower_expr(d) for d in r.shape)
-          str_exprs = tuple(self._lower_expr(st) for st in r.strides)
-        body.append(ir.Incref(buf_expr))
-        results.append(ir.ArrayResult(buf_expr, off_expr, shp_exprs, str_exprs, r.elt))
-      elif isinstance(r, ssa.Val) and r.is_tensor:
-        b = self.tensor_bindings[r.uid]
-        body.append(ir.Incref(b.buf_var))
-        results.append(ir.ArrayResult(b.buf_var, b.offset, b.shape, b.strides, b.buf_var.type.elt))
-      else:
-        results.append(self._lower_expr(r))
+          re = self._lower_expr(r)
+          if not isinstance(re, ir.Var):
+            rv = ir.Var(f"sr{k}", re.type.strong)
+            body.append(ir.Assign(rv, re))
+            re = rv
+          results.append(re)
+    else:
+      for r in self.ssa_fn.results:
+        if isinstance(r, ir.ArrayResult):
+          if isinstance(r.buf, ssa.Val) and r.buf.uid in self.tensor_bindings:
+            b = self.tensor_bindings[r.buf.uid]
+            buf_expr: ir.Expr = b.buf_var
+            off_expr = (
+              self._lower_expr(r.offset)
+              if not isinstance(r.buf, ssa.Val)
+              else (b.offset if _is_const(self._lower_expr(r.offset), 0) else self._lower_expr(r.offset))
+            )
+            shp_exprs = tuple(self._lower_expr(d) for d in r.shape)
+            str_exprs = tuple(self._lower_expr(st) for st in r.strides)
+          else:
+            buf_expr = self._lower_expr(r.buf)
+            off_expr = self._lower_expr(r.offset)
+            shp_exprs = tuple(self._lower_expr(d) for d in r.shape)
+            str_exprs = tuple(self._lower_expr(st) for st in r.strides)
+          body.append(ir.Incref(buf_expr))
+          results.append(ir.ArrayResult(buf_expr, off_expr, shp_exprs, str_exprs, r.elt))
+        elif isinstance(r, ssa.Val) and r.is_tensor:
+          b = self.tensor_bindings[r.uid]
+          body.append(ir.Incref(b.buf_var))
+          results.append(ir.ArrayResult(b.buf_var, b.offset, b.shape, b.strides, b.buf_var.type.elt))
+        else:
+          results.append(self._lower_expr(r))
 
-    # Outlined subfunctions transfer ownership of returned raw BufType ir.Vars to
+    # Outlined/modular subfunctions transfer ownership of returned raw BufType ir.Vars to
     # their CallSub caller without Incref; never release them on subfunction exit.
     returned_raw_buf_uids = {r.uid for r in results if isinstance(r, ir.Var) and isinstance(r.type, BufType)}
     if returned_raw_buf_uids:
       self.fn_scope.owned = [v for v in self.fn_scope.owned if v.uid not in returned_raw_buf_uids]
+
+    # Map dim_samples and dim_facts from ssa.Val param uids to lowered ir.Var param uids
+    dim_samples_out = dict(self.ssa_fn.dim_samples)
+    dim_facts_out = dict(self.ssa_fn.dim_facts)
+    if self._is_subfunction:
+      for sp, ip in zip(self.ssa_fn.params, self.ir_params):
+        if isinstance(sp, ssa.Val) and isinstance(ip, ir.Var):
+          if sp.uid in self.ssa_fn.dim_samples:
+            dim_samples_out[ip.uid] = self.ssa_fn.dim_samples[sp.uid]
+          if sp.uid in self.ssa_fn.dim_facts:
+            dim_facts_out[ip.uid] = self.ssa_fn.dim_facts[sp.uid]
 
     fn = ir.Function(
       name=self.ssa_fn.name,
@@ -3218,12 +3376,19 @@ class _Bufferizer:
       results=results,
       scope=self.fn_scope,
       loc=self.ssa_fn.loc,
-      dim_facts=dict(self.ssa_fn.dim_facts),
-      dim_samples=dict(self.ssa_fn.dim_samples),
+      dim_facts=dim_facts_out,
+      dim_samples=dim_samples_out,
       order_guards=list(self.ssa_fn.order_guards),
       dim_guards=set(self.ssa_fn.dim_guards),
-      subfunctions=list(self.ssa_fn.subfunctions),
+      subfunctions=list(self._bufferized_subs),
     )
+    if self._is_subfunction:
+      from ..frontend.modular import SubABI
+      from ..transforms.outline import _build_outline_summary
+
+      fn._is_subfunction = True  # type: ignore[attr-defined]
+      fn._sub_abi = SubABI(buf_params=self._sub_buf_params_abi, buf_results=buf_results_abi)  # type: ignore[attr-defined]
+      fn._outline_summary = _build_outline_summary(fn)  # type: ignore[attr-defined]
     fn._ssa_bufferize_stats = {
       "cow_allocs": self.cow_alloc_count,
       "inplace_reuses": self.inplace_reuse_count,

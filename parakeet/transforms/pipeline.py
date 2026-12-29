@@ -20,6 +20,7 @@ from ..config import config
 from ..syntax import ir
 from . import (
   algebraic_rewrites,
+  boundary_peel,
   fusion,
   index_network,
   loop_lift,
@@ -61,6 +62,7 @@ class IRFeatures:
   has_nested_owned_map: bool = False
   has_ordered_carry: bool = False
   has_gemm: bool = False
+  has_callsubs: bool = False
 
   @classmethod
   def scan(cls, fn: ir.Function) -> IRFeatures:
@@ -82,6 +84,8 @@ class IRFeatures:
         f.has_scans = True
       elif isinstance(s, ir.IndexScatter):
         f.has_scatters = True
+      elif isinstance(s, ir.CallSub):
+        f.has_callsubs = True
       elif isinstance(s, ir.Assign) and isinstance(s.value, ir.RtCall) and s.value.name == "gemm":
         f.has_gemm = True
     return f
@@ -91,6 +95,8 @@ def _pass_needed(name: str, feats: IRFeatures, options) -> bool:
   is_gpu = bool(getattr(options.target, "is_gpu", False))
   if name == "loop lift":
     return feats.has_loops
+  if name == "boundary peeling":
+    return bool(options.fusion) and feats.has_callsubs
   if name == "pointwise recurrence interchange":
     return feats.has_loops and feats.has_maps
   if name == "algebraic graph rewrites":
@@ -129,6 +135,7 @@ _REFRESH_AFTER = frozenset(
   {
     "loop lift",
     "dead code",
+    "boundary peeling",
     "algebraic graph rewrites",
     "map distribution",
     "private workspace tiling",
@@ -160,6 +167,7 @@ PASSES: list[tuple[str, object]] = [
   ("loop lift", loop_lift.lift_loops),
   ("dead code", simplify.dead_code),
   ("normalize", normalize.normalize),
+  ("boundary peeling", boundary_peel.peel_call_boundaries),
   ("pointwise recurrence interchange", recurrence.interchange_recurrences),
   ("algebraic graph rewrites", algebraic_rewrites.rewrite_algebraic_graph),
   ("index network planning", index_network.plan_index_networks),
@@ -242,14 +250,6 @@ def run(fn: ir.Function, options, trace=None) -> None:
   parent_ctx = current_analysis_context()
   ctx = AnalysisContext(fn, algebraic_laws=parent_ctx.algebraic_laws if parent_ctx is not None else None)
   with ctx.activate():
-    if outlined:
-      for sub in fn.subfunctions:
-        run(sub, options)
-        sub_stats = getattr(sub, "_analysis_stats", None)
-        if sub_stats:
-          ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
-          ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
-          ctx.stats["verifications"] += sub_stats.get("verifications", 0)
 
     def _run_pass(name: str, apply: object) -> None:
       nonlocal feats
@@ -381,6 +381,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       fn.body = buf_fn.body
       fn.results = buf_fn.results
       fn.scope = buf_fn.scope
+      fn.subfunctions = buf_fn.subfunctions
       fn._ssa_lift_stats = getattr(ssa_fn, "_ssa_lift_stats", None)
       fn._ssa_bufferize_stats = getattr(buf_fn, "_ssa_bufferize_stats", None)
       ctx.invalidate_all()
@@ -404,6 +405,18 @@ def run(fn: ir.Function, options, trace=None) -> None:
           _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
+    # Drop any unreferenced subfunctions before lowering surviving subfunctions once.
+    boundary_peel._compact_unused_subfunctions(fn)
+    # Optimize and lower all surviving subfunctions (from modular elaboration, modular AD,
+    # post-hoc outlining, or boundary peeling) once after caller high-level passes finish.
+    for sub in fn.subfunctions:
+      if not getattr(sub, "_lowered", False):
+        run(sub, options)
+        sub_stats = getattr(sub, "_analysis_stats", None)
+        if sub_stats:
+          ctx.stats["law_cache_hits"] += sub_stats.get("law_cache_hits", 0)
+          ctx.stats["law_cache_misses"] += sub_stats.get("law_cache_misses", 0)
+          ctx.stats["verifications"] += sub_stats.get("verifications", 0)
     pre_sched = abstract_interpret_ir(fn) if verify_contracts else None
     schedule.schedule_ops(fn, options)
     if check:
@@ -429,6 +442,7 @@ def run(fn: ir.Function, options, trace=None) -> None:
       coalesce_parloops=bool(getattr(options, "fusion", True)) and "sibling fusion" not in off,
       fast_math=bool(getattr(options, "fast_math", False)),
     )
+    fn._lowered = True  # type: ignore[attr-defined]
     if verify_contracts and pre_low is not None:
       check_ir_contract(ALL_PASS_CONTRACTS["lowering"], pre_low, abstract_interpret_ir(fn), fn)
   if check:

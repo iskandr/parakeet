@@ -9428,7 +9428,16 @@ def _elaborate_no_jit(fn: pytypes.FunctionType, args: tuple, kwargs: dict):
     for i, lv in enumerate(leaves)
     if isinstance(lv, (np.ndarray, DeviceArray))
   }
-  options = Options(bounds_check=False, parallel=True, fusion=True, tiling=False, blas=False)
+  from ..config import config
+
+  options = Options(
+    bounds_check=False,
+    parallel=True,
+    fusion=True,
+    tiling=False,
+    blas=False,
+    skip=tuple(sorted(config.skip_transforms)),
+  )
   state = ElabState()
 
   def _rewrite_keys(ak, ck, static):

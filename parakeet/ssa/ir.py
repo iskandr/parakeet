@@ -794,7 +794,7 @@ class Function:
   dim_samples: dict[int, int] = field(default_factory=dict)
   order_guards: list = field(default_factory=list)
   dim_guards: set[tuple] = field(default_factory=set)
-  subfunctions: list[ir.Function] = field(default_factory=list)
+  subfunctions: list[ir.Function | Function] = field(default_factory=list)
   # Mapping of Val.uid -> concrete ir.Var when lifted from an existing ir.Function
   val_to_ir_var: dict[int, ir.Var] = field(default_factory=dict)
   # Set of ir.Var.uid for buffers that were mutated or allocated in legacy statements
@@ -1398,6 +1398,12 @@ def fmt_ssa_function(fn: Function) -> str:
     else:
       params.append(f"{p.name}: {p.type}")
   lines = [f"ssa def {fn.name}({', '.join(params)}):"]
+  for sub_idx, sub in enumerate(fn.subfunctions):
+    if isinstance(sub, Function):
+      sub_txt = fmt_ssa_function(sub)
+      lines.append(f"    # subfunction[{sub_idx}]:")
+      for ln in sub_txt.splitlines():
+        lines.append(f"    {ln}")
   lines.extend(fmt_ssa_block(fn.body))
   res = []
   for r in fn.results:

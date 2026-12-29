@@ -38,28 +38,86 @@ def _is_ir_floating_array(val) -> bool:
   return isinstance(val, ArrayVal) and val.elt.kind == "f"
 
 
+def _tree_map_leaf_group_key(nodes: tuple) -> tuple | None:
+  parts = []
+  has_arr = False
+  for n in nodes:
+    if isinstance(n, ArrayVal):
+      has_arr = True
+      is_contig = True if n.buf is None else (n.contig and isinstance(n.offset, Const) and n.offset.value == 0)
+      parts.append(("arr", n.elt, n.rank, is_contig))
+    elif isinstance(n, Expr):
+      parts.append(("sc", n.type.strong))
+    elif n is None or isinstance(n, (bool, int, float, str)):
+      parts.append(("st", type(n), n))
+    else:
+      return None
+  return tuple(parts) if has_arr else None
+
+
 def _elab_tree_map(el, fn, *trees, arrays_only: bool = False, floating_only: bool = False):
   if not trees:
     raise el.error(TypeInferenceError, "tree_map() expects at least one tree argument")
+
+  # Pass 1: validate structure and count homogeneous (rank, dtype, layout) leaf groups so
+  # repeated leaf updates (e.g. AdamW over parameter trees) reuse one SubFunction per group.
+  group_counts: dict[tuple, int] = {}
+
+  def _count(nodes):
+    first = nodes[0]
+    if _is_ir_array(first):
+      if floating_only and not _is_ir_floating_array(first):
+        return
+      gk = _tree_map_leaf_group_key(nodes)
+      if gk is not None:
+        group_counts[gk] = group_counts.get(gk, 0) + 1
+      return
+    if isinstance(first, tuple) and not hasattr(first, "_fields"):
+      if any(not isinstance(n, tuple) or len(n) != len(first) for n in nodes):
+        raise el.error(TypeInferenceError, "tree_map() arguments must have matching tuple structure")
+      for parts in zip(*nodes, strict=True):
+        _count(parts)
+      return
+    if (rec := _record_type(first)) is not None:
+      if any(_record_type(n) != rec for n in nodes):
+        raise el.error(TypeInferenceError, f"tree_map() arguments must have matching {rec.cls.__name__} structure")
+      cols = [rec.values(n) for n in nodes]
+      for parts in zip(*cols, strict=True):
+        _count(parts)
+      return
+    if arrays_only or floating_only:
+      return
+    gk = _tree_map_leaf_group_key(nodes)
+    if gk is not None:
+      group_counts[gk] = group_counts.get(gk, 0) + 1
+
+  _count(trees)
+
+  def _call_leaf(nodes):
+    gk = _tree_map_leaf_group_key(nodes)
+    gcount = group_counts.get(gk, 0) if gk is not None else 0
+    prev_tm = getattr(el, "_modular_tree_map_group", 0)
+    if gcount >= 2:
+      el._modular_tree_map_group = max(prev_tm, gcount)
+    try:
+      return el.call(fn, list(nodes), {})
+    finally:
+      el._modular_tree_map_group = prev_tm
 
   def _walk(nodes):
     first = nodes[0]
     if _is_ir_array(first):
       if floating_only and not _is_ir_floating_array(first):
         return first
-      return el.call(fn, list(nodes), {})
+      return _call_leaf(nodes)
     if isinstance(first, tuple) and not hasattr(first, "_fields"):
-      if any(not isinstance(n, tuple) or len(n) != len(first) for n in nodes):
-        raise el.error(TypeInferenceError, "tree_map() arguments must have matching tuple structure")
       return tuple(_walk(parts) for parts in zip(*nodes, strict=True))
     if (rec := _record_type(first)) is not None:
-      if any(_record_type(n) != rec for n in nodes):
-        raise el.error(TypeInferenceError, f"tree_map() arguments must have matching {rec.cls.__name__} structure")
       cols = [rec.values(n) for n in nodes]
       return rec.build(tuple(_walk(parts) for parts in zip(*cols, strict=True)))
     if arrays_only or floating_only:
       return first
-    return el.call(fn, list(nodes), {})
+    return _call_leaf(nodes)
 
   return _walk(trees)
 

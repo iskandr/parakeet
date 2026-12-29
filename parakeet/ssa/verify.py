@@ -125,10 +125,19 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
     if v.uid not in view_ancestors:
       view_ancestors[v.uid] = {v.uid}
 
-  # Register parameters
+  # Recursively verify any value-level SSA subfunctions attached to fn.
+  for sub_idx, sub in enumerate(fn.subfunctions):
+    if isinstance(sub, ssa.Function):
+      verify_ssa(sub, f"{phase} [sub {sub_idx}:{sub.name}]", allow_legacy=allow_legacy)
+
+  # Register parameters (scalar Val params first so tensor Val params whose shapes reference them are valid)
+  for p in fn.params:
+    if isinstance(p, val_t) and p.is_scalar:
+      define_ssa(p, visible_ssa, "function parameter")
   for p in fn.params:
     if isinstance(p, val_t):
-      define_ssa(p, visible_ssa, "function parameter")
+      if not p.is_scalar:
+        define_ssa(p, visible_ssa, "function parameter")
       if isinstance(p.ty, TensorType):
         for d in p.ty.shape:
           for node in walk_ssa_expr(d):
@@ -1181,10 +1190,31 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
       elif isinstance(s, ssa.CallSub):
         if not (0 <= s.sub_idx < len(fn.subfunctions)):
           _fail(fn, phase, f"ssa.CallSub references invalid subfunction index {s.sub_idx}")
+        sub_target = fn.subfunctions[s.sub_idx]
+        if isinstance(sub_target, ssa.Function):
+          if len(s.args) != len(sub_target.params):
+            _fail(
+              fn,
+              phase,
+              f"ssa.CallSub[{s.sub_idx}] expects {len(sub_target.params)} args, got {len(s.args)}",
+            )
+          if len(s.outs) != len(sub_target.results):
+            _fail(
+              fn,
+              phase,
+              f"ssa.CallSub[{s.sub_idx}] expects {len(sub_target.results)} outs, got {len(s.outs)}",
+            )
         for a in s.args:
           check_expr(a, vis_ssa, vis_vars, f"ssa.CallSub[{s.sub_idx}] arg")
         for o in s.outs:
-          define_ssa(o, vis_ssa, f"ssa.CallSub[{s.sub_idx}] out")
+          if o.is_scalar:
+            define_ssa(o, vis_ssa, f"ssa.CallSub[{s.sub_idx}] out")
+        for o in s.outs:
+          if not o.is_scalar:
+            if isinstance(o.ty, TensorType):
+              for d in o.ty.shape:
+                check_expr(d, vis_ssa, vis_vars, f"ssa.CallSub[{s.sub_idx}] out shape")
+            define_ssa(o, vis_ssa, f"ssa.CallSub[{s.sub_idx}] out")
         for v in s.ir_outs:
           vis_vars.add(v.uid)
 
