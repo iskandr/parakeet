@@ -480,7 +480,7 @@ full adapter tables and version compatibility details.
 
 ::: parakeet.arrow
     options:
-      members: [MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream]
+      members: [MaskedArray, Table, ArrowStreamSource, PackedValidityColumn, DictionaryRemapper, from_arrow, from_arrow_stream, scan_parquet, to_arrow, to_arrow_stream]
 
 ::: parakeet.pandas
     options:

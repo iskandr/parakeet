@@ -25,9 +25,12 @@ Replaces scattered heuristic decisions with one explicit, inspectable
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+import pickle
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..backends.vendor_libs import (
@@ -95,6 +98,106 @@ class VendorWorkspaceEstimate:
   workspace_bytes: int
   matched_ops: int
   decisions: tuple[VendorDecision, ...]
+
+
+@dataclass
+class ThreeStageOverlapStats:
+  """Execution statistics for 3-stage ``[I/O ‖ H2D ‖ GPU Update]`` streaming execution (#765)."""
+
+  chunks_processed: int = 0
+  rows_processed: int = 0
+  h2d_transfers: int = 0
+  gpu_updates: int = 0
+  spill_count: int = 0
+  peak_state_bytes: int = 0
+  peak_chunk_bytes: int = 0
+
+
+class SpillableGroupMap:
+  """VRAM-watermarked external hash aggregation state for dynamic-key ``GroupMap`` streaming (#765).
+
+  Accumulates arbitrary user-defined associative per-key states in active memory.
+  Whenever ``active_bytes`` crosses ``watermark_bytes`` (e.g. 50% of free VRAM),
+  spills the pre-aggregated partial table to disk (or host memory), resets active
+  state to identity, and merges all spilled partials at finalization using the
+  exact same associative ``merge_value`` combiner (zero hardcoded SQL allowlists).
+  """
+
+  def __init__(
+    self,
+    *,
+    watermark_bytes: int,
+    merge_value: Callable[[Any, Any], Any],
+    entry_bytes: int = 64,
+    spill_to_disk: bool = True,
+  ) -> None:
+    self.watermark_bytes = max(64, int(watermark_bytes))
+    self._merge_value = merge_value
+    self._entry_bytes = max(8, int(entry_bytes))
+    self._spill_to_disk = bool(spill_to_disk)
+    self._active: dict[Any, Any] = {}
+    self._spilled_paths: list[Path] = []
+    self._spilled_mem: list[dict[Any, Any]] = []
+    self._tmpdir: tempfile.TemporaryDirectory[str] | None = None
+    self.spill_count = 0
+    self.peak_active_bytes = 0
+
+  @property
+  def active_bytes(self) -> int:
+    return len(self._active) * self._entry_bytes
+
+  def update_entries(self, pairs: Iterable[tuple[Any, Any]]) -> None:
+    """Fold ``(key, partial_val)`` pairs into active state, spilling if watermark is reached."""
+    merge_fn = self._merge_value
+    active = self._active
+    for k, v in pairs:
+      if k in active:
+        active[k] = merge_fn(active[k], v)
+      else:
+        active[k] = v
+      cur_b = len(active) * self._entry_bytes
+      if cur_b > self.peak_active_bytes:
+        self.peak_active_bytes = cur_b
+      if cur_b >= self.watermark_bytes:
+        self._spill_active()
+
+  def _spill_active(self) -> None:
+    if not self._active:
+      return
+    if self._spill_to_disk:
+      if self._tmpdir is None:
+        self._tmpdir = tempfile.TemporaryDirectory(prefix="parakeet_groupmap_spill_")
+      p = Path(self._tmpdir.name) / f"spill_{self.spill_count}.pkl"
+      p.write_bytes(pickle.dumps(self._active, protocol=pickle.HIGHEST_PROTOCOL))
+      self._spilled_paths.append(p)
+    else:
+      self._spilled_mem.append(dict(self._active))
+    self._active.clear()
+    self.spill_count += 1
+
+  def finalize_merged(self) -> dict[Any, Any]:
+    """Associatively merge active entries with every spilled partial table and clean up spills."""
+    merged: dict[Any, Any] = dict(self._active)
+    merge_fn = self._merge_value
+    try:
+      for p in self._spilled_paths:
+        partial: dict[Any, Any] = pickle.loads(p.read_bytes())
+        for k, v in partial.items():
+          merged[k] = merge_fn(merged[k], v) if k in merged else v
+      for partial in self._spilled_mem:
+        for k, v in partial.items():
+          merged[k] = merge_fn(merged[k], v) if k in merged else v
+    finally:
+      self.close()
+    return merged
+
+  def close(self) -> None:
+    self._active.clear()
+    self._spilled_paths.clear()
+    self._spilled_mem.clear()
+    if self._tmpdir is not None:
+      self._tmpdir.cleanup()
+      self._tmpdir = None
 
 
 @dataclass(frozen=True)
@@ -982,6 +1085,72 @@ class ExecutionEngine:
       )
     return results
 
+  def run_streaming_3stage(
+    self,
+    source: Iterable[Any],
+    *,
+    init_state: Callable[[], Any],
+    update_chunk: Callable[[Any, Any, int], Any],
+    merge_states: Callable[[Any, Any], Any] | None = None,
+    stage_h2d: Callable[[Any], Any] | None = None,
+    state_bytes_fn: Callable[[Any], int] | None = None,
+    spill_watermark_bytes: int | None = None,
+  ) -> tuple[Any, ThreeStageOverlapStats]:
+    """Execute 3-stage ``[CPU I/O C+2 ‖ H2D C+1 ‖ GPU Update(S, C)]`` streaming loop (#765).
+
+    Stage 1 is driven lazily by ``ArrowStreamSource``'s background prefetch thread,
+    Stage 2 stages each chunk via ``stage_h2d`` (or reusable fixed-capacity staging
+    buffers), and Stage 3 runs ``update_chunk(S, chunk, global_row_offset)`` with
+    optional VRAM-watermarked spill and associative ``merge_states`` reduction.
+    """
+    stats = ThreeStageOverlapStats()
+    state = init_state()
+    spilled_states: list[Any] = []
+
+    def _chunk_nbytes(ch: Any) -> int:
+      cols = getattr(ch, "columns", None)
+      if isinstance(cols, dict):
+        tot = 0
+        for v in cols.values():
+          if hasattr(v, "nbytes"):
+            tot += int(v.nbytes)
+          elif hasattr(v, "data") and hasattr(v.data, "nbytes"):
+            tot += int(v.data.nbytes) + int(getattr(v, "validity_nbytes", 0))
+        return tot
+      return int(getattr(ch, "nbytes", 0))
+
+    for item in source:
+      if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], int):
+        chunk, global_off = item
+      else:
+        chunk, global_off = item, stats.rows_processed
+      cbytes = _chunk_nbytes(chunk)
+      if cbytes > stats.peak_chunk_bytes:
+        stats.peak_chunk_bytes = cbytes
+      staged = stage_h2d(chunk) if stage_h2d is not None else chunk
+      if stage_h2d is not None:
+        stats.h2d_transfers += 1
+      state = update_chunk(state, staged, global_off)
+      stats.chunks_processed += 1
+      stats.gpu_updates += 1
+      try:
+        stats.rows_processed += len(chunk)
+      except TypeError:
+        pass
+      if state_bytes_fn is not None:
+        sb = int(state_bytes_fn(state))
+        if sb > stats.peak_state_bytes:
+          stats.peak_state_bytes = sb
+        if spill_watermark_bytes is not None and merge_states is not None and sb >= int(spill_watermark_bytes):
+          spilled_states.append(state)
+          state = init_state()
+          stats.spill_count += 1
+
+    if spilled_states and merge_states is not None:
+      for sp in spilled_states:
+        state = merge_states(sp, state)
+    return state, stats
+
 
 _default_execution_engine: ExecutionEngine | None = None
 
@@ -1006,6 +1175,8 @@ __all__ = [
   "ExecutionMode",
   "ExecutionPlan",
   "PressureStep",
+  "SpillableGroupMap",
+  "ThreeStageOverlapStats",
   "VendorWorkspaceEstimate",
   "build_shape_env",
   "get_execution_engine",

@@ -23,8 +23,11 @@ structures with zero copy whenever layouts match:
 from __future__ import annotations
 
 import ctypes
+import queue
 import threading
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -1491,6 +1494,601 @@ def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
   return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
 
 
+# ---------------------------------------------------------------------------
+# Lazy Streaming Arrow / Parquet Source, Packed Bitmaps & Dict Remapping (#765)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PackedValidityColumn:
+  """Zero-unpack 1-bit-per-row Arrow validity column (8x smaller than ``bool[N]`` over PCIe).
+
+  Compatible with :class:`~parakeet.backends.kernel_ir.PackedNullUnpack` for
+  on-the-fly register unpacking inside CUDA/PTX/Metal kernels.
+  """
+
+  data: np.ndarray
+  bitmap: np.ndarray  # uint8 LSB-packed Arrow validity bitmap (1 = valid, 0 = null)
+  bit_offset: int
+  length: int
+
+  def __len__(self) -> int:
+    return self.length
+
+  @property
+  def validity_nbytes(self) -> int:
+    return int(self.bitmap.nbytes)
+
+  def unpack_valid(self) -> np.ndarray:
+    """Unpack the 1-bit LSB validity bitmap into a ``bool[length]`` mask."""
+    return unpack_validity_bitmap(self.bitmap, self.length, offset=self.bit_offset)
+
+  def to_masked_array(self) -> MaskedArray:
+    """Materialize as a standard :class:`MaskedArray`."""
+    return MaskedArray(self.data, self.unpack_valid())
+
+
+class DictionaryRemapper:
+  """Incrementally reconciles Arrow dictionary codes across variable-length chunks."""
+
+  def __init__(self) -> None:
+    self._key_to_id: dict[bytes, int] = {}
+    self._values: list[Any] = []
+    self._value_format: str = ""
+    self._is_ragged: bool = False
+    self._domain_dtype: np.dtype | None = None
+
+  @property
+  def num_entries(self) -> int:
+    return len(self._values)
+
+  @property
+  def domain(self) -> np.ndarray | RaggedArray:
+    if self._is_ragged:
+      return RaggedArray.from_sequences(self._values, dtype=np.uint8)
+    dt = self._domain_dtype if self._domain_dtype is not None else np.dtype(np.int64)
+    return np.asarray(self._values, dtype=dt)
+
+  def remap_chunk(self, col: EncodedArray) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    """Remap ``col.codes`` into unified global dictionary IDs; returns ``(global_codes, valid, remap_table)``."""
+    if col.ordered and self._values:
+      raise ValueError("cannot incrementally remap ordered dictionary chunks with differing dictionaries")
+    if isinstance(col.domain, RaggedArray):
+      self._is_ragged = True
+      keys = [bytes(col.domain[i]) for i in range(len(col.domain))]
+    else:
+      self._domain_dtype = col.domain.dtype
+      keys = [v.tobytes() for v in col.domain]
+    self._value_format = col.value_format
+    remap = np.empty(len(keys), dtype=np.int64)
+    for i, key in enumerate(keys):
+      gid = self._key_to_id.get(key)
+      if gid is None:
+        gid = len(self._values)
+        self._key_to_id[key] = gid
+        self._values.append(col.domain[i])
+      remap[i] = gid
+    valid = _materialize_encoded_valid(col)
+    out = np.zeros(len(col), dtype=np.int64)
+    if valid is None:
+      out[:] = remap[col.codes]
+    else:
+      out[valid] = remap[col.codes[valid]]
+    return out, valid, remap
+
+
+@dataclass(frozen=True)
+class RowGroupStats:
+  """Per-column min/max statistics for one Parquet/Arrow row group."""
+
+  column_minmax: dict[str, tuple[int | float | None, int | float | None]]
+
+
+def _table_to_packed_nulls(tbl: Table) -> Table:
+  """Convert any :class:`MaskedArray` columns in ``tbl`` to :class:`PackedValidityColumn`."""
+  cols: dict[str, Any] = {}
+  for name, col in tbl.columns.items():
+    if isinstance(col, MaskedArray) and isinstance(col.data, np.ndarray):
+      bmp = pack_validity_bitmap(col.valid)
+      cols[name] = PackedValidityColumn(col.data, bmp, 0, len(col.data))
+    else:
+      cols[name] = col
+  return Table(cols, tbl.nullable_columns, len(tbl))
+
+
+def to_arrow_stream_batches(tables: Sequence[Table]) -> Any:
+  """Export a sequence of :class:`Table` batches as a multi-batch ``arrow_array_stream`` PyCapsule."""
+  if not tables:
+    raise ValueError("to_arrow_stream_batches() requires at least one Table")
+  for t in tables:
+    if not isinstance(t, Table):
+      raise TypeError(f"expected Table batch, got {type(t).__name__}")
+  state: dict[str, Any] = {"tables": list(tables), "idx": 0, "last_error": b""}
+
+  @_STREAM_GET_SCHEMA
+  def _get_schema(stream_ptr, out_ptr) -> int:
+    try:
+      sch = _build_export_schema(state["tables"][0])
+      ctypes.memmove(out_ptr, ctypes.byref(sch), ctypes.sizeof(ArrowSchema))
+      return 0
+    except Exception as e:  # noqa: BLE001
+      state["last_error"] = str(e).encode("utf-8")
+      return 22
+
+  @_STREAM_GET_NEXT
+  def _get_next(stream_ptr, out_ptr) -> int:
+    i = state["idx"]
+    if i >= len(state["tables"]):
+      out_ptr.contents.release = ctypes.cast(0, _ARRAY_RELEASE)
+      return 0
+    try:
+      state["idx"] = i + 1
+      sch, arr = _build_export_pair(state["tables"][i])
+      if sch.release:
+        sch.release(ctypes.byref(sch))
+      ctypes.memmove(out_ptr, ctypes.byref(arr), ctypes.sizeof(ArrowArray))
+      return 0
+    except Exception as e:  # noqa: BLE001
+      state["last_error"] = str(e).encode("utf-8")
+      return 22
+
+  @_STREAM_GET_LAST_ERROR
+  def _get_last_error(stream_ptr):
+    if not state["last_error"]:
+      return 0
+    buf = ctypes.create_string_buffer(state["last_error"])
+    state["last_error_buf"] = buf
+    return ctypes.addressof(buf)
+
+  stream = ArrowArrayStream()
+  stream.get_schema = _get_schema
+  stream.get_next = _get_next
+  stream.get_last_error = _get_last_error
+  stream.release = _release_exported_stream
+  stream.private_data = _alloc_export_token({"keep": [state, _get_schema, _get_next, _get_last_error]})
+  stream_addr = ctypes.addressof(stream)
+  with _EXPORT_LOCK:
+    _CAPSULE_STRUCTS[stream_addr] = stream
+  return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
+
+
+class ArrowStreamSource:
+  """Schema-first, lazy, pull-based Arrow / Parquet streaming source (#765).
+
+  Reads ``ArrowSchema`` once up front so Parakeet specializes streaming kernels
+  before pulling any batch, prefetches chunks on a background CPU I/O thread
+  (``prefetch=2..4``), tracks ``global_row_offset``, supports ``LiveFields``
+  column pushdown, conservative row-group min/max pruning, packed 1-bit Arrow
+  validity bitmaps, cross-chunk dictionary remapping, and optional ``rewind()``.
+  """
+
+  def __init__(
+    self,
+    *,
+    column_names: Sequence[str],
+    dtypes: dict[str, np.dtype | None],
+    nullable_columns: Sequence[str] = (),
+    batch_iter_factory: Callable[[tuple[str, ...] | None, Sequence[Any]], Iterator[Table]],
+    rewindable: bool = True,
+    prefetch: int = 2,
+    packed_nulls: bool = False,
+    columns: Sequence[str] | None = None,
+    predicates: Sequence[Any] = (),
+  ) -> None:
+    self._all_columns = tuple(column_names)
+    self._dtypes = dict(dtypes)
+    self._nullable_columns = tuple(nullable_columns)
+    self._batch_iter_factory = batch_iter_factory
+    self.rewindable = bool(rewindable)
+    self.prefetch = max(0, int(prefetch))
+    self.packed_nulls = bool(packed_nulls)
+    self._selected_columns: tuple[str, ...] | None = tuple(columns) if columns is not None else None
+    self._predicates: tuple[Any, ...] = tuple(predicates)
+    self._started = False
+    self._consumed = False
+    self.batches_read = 0
+    self.rows_read = 0
+    self.global_row_offset = 0
+    self.row_groups_skipped = 0
+    self.columns_read: tuple[str, ...] = ()
+    self.dict_remappers: dict[str, DictionaryRemapper] = {}
+
+  @property
+  def column_names(self) -> tuple[str, ...]:
+    return self._selected_columns if self._selected_columns is not None else self._all_columns
+
+  @property
+  def all_column_names(self) -> tuple[str, ...]:
+    return self._all_columns
+
+  @property
+  def dtypes(self) -> dict[str, np.dtype | None]:
+    return {c: self._dtypes.get(c) for c in self.column_names}
+
+  @property
+  def nullable_columns(self) -> tuple[str, ...]:
+    active = set(self.column_names)
+    return tuple(c for c in self._nullable_columns if c in active)
+
+  @property
+  def schema(self) -> dict[str, np.dtype | None]:
+    return self.dtypes
+
+  def select_columns(self, columns: Sequence[str]) -> ArrowStreamSource:
+    """Push ``LiveFields`` column projection down so dead columns are never read."""
+    known = set(self._all_columns)
+    filtered = tuple(c for c in columns if c in known)
+    self._selected_columns = filtered if filtered else self._all_columns
+    return self
+
+  def set_row_group_predicates(self, predicates: Sequence[Any]) -> ArrowStreamSource:
+    """Attach conservative min/max :class:`PredicateClause` filters for row-group skipping."""
+    self._predicates = tuple(predicates)
+    return self
+
+  def rewind(self) -> None:
+    """Reset the stream to batch 0 for explicit 2-pass streaming queries."""
+    if not self.rewindable:
+      from .transforms.streaming_plan import NonRewindableStreamError
+
+      raise NonRewindableStreamError("ArrowStreamSource is non-rewindable (one-shot pipe cannot rewind)")
+    self._started = False
+    self._consumed = False
+    self.global_row_offset = 0
+    self.dict_remappers.clear()
+
+  def _transform_chunk(self, chunk: Table) -> Table:
+    cols = dict(chunk.columns)
+    if self._selected_columns is not None:
+      cols = {k: cols[k] for k in self._selected_columns if k in cols}
+    # Reconcile cross-chunk Arrow dictionary codes incrementally
+    for name, val in list(cols.items()):
+      if isinstance(val, EncodedArray):
+        rm = self.dict_remappers.setdefault(name, DictionaryRemapper())
+        codes, valid, _ = rm.remap_chunk(val)
+        cols[name] = MaskedArray(codes, valid) if valid is not None else codes
+    tbl = Table(cols, tuple(c for c in chunk.nullable_columns if c in cols), len(chunk))
+    if self.packed_nulls:
+      tbl = _table_to_packed_nulls(tbl)
+    return tbl
+
+  def __iter__(self) -> Iterator[tuple[Table, int]]:
+    if self._consumed and not self.rewindable:
+      from .transforms.streaming_plan import NonRewindableStreamError
+
+      raise NonRewindableStreamError("non-rewindable ArrowStreamSource has already been consumed")
+    self._started = True
+    self.global_row_offset = 0
+    raw_iter = self._batch_iter_factory(self._selected_columns, self._predicates)
+
+    if self.prefetch <= 0:
+      for chunk in raw_iter:
+        tbl = self._transform_chunk(chunk)
+        goff = self.global_row_offset
+        self.global_row_offset += len(tbl)
+        self.batches_read += 1
+        self.rows_read += len(tbl)
+        self.columns_read = tuple(tbl.columns.keys())
+        yield tbl, goff
+      self._consumed = True
+      return
+
+    # Background CPU I/O + decompression prefetch thread feeding a bounded queue
+    q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=self.prefetch)
+    stop_ev = threading.Event()
+
+    def _producer() -> None:
+      try:
+        for chunk in raw_iter:
+          if stop_ev.is_set():
+            break
+          tbl = self._transform_chunk(chunk)
+          q.put(("batch", tbl))
+        q.put(("eof", None))
+      except BaseException as exc:  # noqa: BLE001
+        q.put(("err", exc))
+
+    t = threading.Thread(target=_producer, daemon=True)
+    t.start()
+    try:
+      while True:
+        kind, payload = q.get()
+        if kind == "eof":
+          break
+        if kind == "err":
+          raise payload
+        goff = self.global_row_offset
+        self.global_row_offset += len(payload)
+        self.batches_read += 1
+        self.rows_read += len(payload)
+        self.columns_read = tuple(payload.columns.keys())
+        yield payload, goff
+      self._consumed = True
+    finally:
+      stop_ev.set()
+      # Drain one item if producer is blocked on put()
+      with _suppress_empty():
+        q.get_nowait()
+      t.join(timeout=2.0)
+
+  def materialize(self) -> Table:
+    """Explicitly materialize all remaining batches into one contiguous :class:`Table`."""
+    batches: list[Table] = []
+    for tbl, _goff in self:
+      # Unpack PackedValidityColumn back to MaskedArray if needed for eager Table parity
+      cols = {k: (v.to_masked_array() if isinstance(v, PackedValidityColumn) else v) for k, v in tbl.columns.items()}
+      batches.append(Table(cols, tbl.nullable_columns, len(tbl)))
+    if not batches:
+      empty_cols = {c: np.empty(0, dtype=self._dtypes.get(c) or np.float32) for c in self.column_names}
+      return Table(empty_cols, self.nullable_columns, 0)
+    return _concat_columns(batches)
+
+  @classmethod
+  def from_tables(
+    cls,
+    tables: Sequence[Table],
+    *,
+    rewindable: bool = True,
+    prefetch: int = 2,
+    packed_nulls: bool = False,
+    row_group_stats: Sequence[RowGroupStats] | None = None,
+    read_log: list[tuple[int, tuple[str, ...]]] | None = None,
+  ) -> ArrowStreamSource:
+    """Build a lazy :class:`ArrowStreamSource` over variable-size :class:`Table` row groups."""
+    if not tables:
+      raise ValueError("from_tables() requires at least one Table")
+    first = tables[0]
+    col_names = tuple(first.columns.keys())
+    dtypes: dict[str, np.dtype | None] = {}
+    for k, v in first.columns.items():
+      if isinstance(v, MaskedArray) and isinstance(v.data, np.ndarray):
+        dtypes[k] = v.data.dtype
+      elif isinstance(v, np.ndarray):
+        dtypes[k] = v.dtype
+      elif isinstance(v, EncodedArray):
+        dtypes[k] = np.dtype(np.int64)
+      else:
+        dtypes[k] = None
+
+    # Compute exact row-group min/max stats if not provided
+    stats_list: list[RowGroupStats] = []
+    if row_group_stats is not None:
+      stats_list = list(row_group_stats)
+    else:
+      for t in tables:
+        mm: dict[str, tuple[int | float | None, int | float | None]] = {}
+        for cname, cval in t.columns.items():
+          arr = cval.data if isinstance(cval, MaskedArray) else cval
+          if isinstance(arr, np.ndarray) and arr.size > 0 and arr.dtype.kind in "iuf":
+            if isinstance(cval, MaskedArray):
+              valid_vals = arr[cval.valid]
+              mm[cname] = (
+                (float(np.min(valid_vals)), float(np.max(valid_vals))) if valid_vals.size > 0 else (None, None)
+              )
+            else:
+              mm[cname] = (float(np.min(arr)), float(np.max(arr)))
+          else:
+            mm[cname] = (None, None)
+        stats_list.append(RowGroupStats(mm))
+
+    holder: dict[str, Any] = {"src": None}
+
+    def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[Table]:
+      src_obj = holder["src"]
+      for rg_idx, tbl in enumerate(tables):
+        st = stats_list[rg_idx]
+        skip = False
+        for pred in preds:
+          c_mm = st.column_minmax.get(pred.column)
+          if c_mm is not None and not pred.may_match_stats(c_mm[0], c_mm[1]):
+            skip = True
+            break
+        if skip:
+          if src_obj is not None:
+            src_obj.row_groups_skipped += 1
+          continue
+        cols_to_read = selected if selected is not None else col_names
+        if read_log is not None:
+          read_log.append((rg_idx, tuple(cols_to_read)))
+        sub_cols = {k: tbl.columns[k] for k in cols_to_read if k in tbl.columns}
+        yield Table(sub_cols, tuple(c for c in tbl.nullable_columns if c in sub_cols), len(tbl))
+
+    src = cls(
+      column_names=col_names,
+      dtypes=dtypes,
+      nullable_columns=first.nullable_columns,
+      batch_iter_factory=_factory,
+      rewindable=rewindable,
+      prefetch=prefetch,
+      packed_nulls=packed_nulls,
+    )
+    holder["src"] = src
+    return src
+
+
+class _suppress_empty:
+  def __enter__(self) -> None:
+    return None
+
+  def __exit__(self, exc_type, _exc, _tb) -> bool:
+    return exc_type is queue.Empty
+
+
+def _schema_info_from_c_schema(sch: ArrowSchema) -> tuple[tuple[str, ...], dict[str, np.dtype | None], tuple[str, ...]]:
+  col_names: list[str] = []
+  dtypes: dict[str, np.dtype | None] = {}
+  nullable: list[str] = []
+  for idx in range(int(sch.n_children)):
+    csch = sch.children[idx].contents
+    cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
+    col_names.append(cname)
+    fmt = bytes(csch.format) if csch.format else b""
+    dtypes[cname] = ARROW_TO_DTYPE.get(fmt)
+    if bool(csch.flags & 2):
+      nullable.append(cname)
+  return tuple(col_names), dtypes, tuple(nullable)
+
+
+def from_arrow_stream(
+  obj: Any,
+  *,
+  lazy: bool = True,
+  prefetch: int = 2,
+  packed_nulls: bool = False,
+  rewind_factory: Callable[[], Any] | None = None,
+) -> ArrowStreamSource | np.ndarray | RaggedArray | MaskedArray | Table:
+  """Import an ``arrow_array_stream`` PyCapsule or stream-capable object lazily or eagerly (#765).
+
+  When ``lazy=True`` (default), inspects ``ArrowSchema`` up front and returns a
+  pull-based :class:`ArrowStreamSource` without calling ``_concat_columns``.
+  """
+  if not lazy:
+    return from_arrow(obj)
+  if isinstance(obj, ArrowStreamSource):
+    return obj
+
+  def _open_capsule(target: Any) -> tuple[ArrowArrayStream, ArrowSchema]:
+    cap = target.__arrow_c_stream__() if hasattr(target, "__arrow_c_stream__") else target
+    if not _PyCapsule_IsValid(cap, _STREAM_NAME):
+      raise TypeError("expected a valid 'arrow_array_stream' PyCapsule or __arrow_c_stream__ producer")
+    raw = _PyCapsule_GetPointer(cap, _STREAM_NAME)
+    src = ctypes.cast(raw, ctypes.POINTER(ArrowArrayStream)).contents
+    if not src.release:
+      raise ValueError("cannot import already-consumed 'arrow_array_stream' PyCapsule")
+    stream = ArrowArrayStream()
+    ctypes.memmove(ctypes.byref(stream), ctypes.byref(src), ctypes.sizeof(ArrowArrayStream))
+    src.release = ctypes.cast(0, _STREAM_RELEASE)
+    sch = ArrowSchema()
+    rc = stream.get_schema(ctypes.byref(stream), ctypes.byref(sch))
+    if rc != 0:
+      if stream.release:
+        stream.release(ctypes.byref(stream))
+      raise RuntimeError(f"ArrowArrayStream.get_schema failed (code {rc})")
+    return stream, sch
+
+  first_stream, first_sch = _open_capsule(obj)
+  col_names, dtypes, nullable = _schema_info_from_c_schema(first_sch)
+  holder: dict[str, Any] = {"stream": first_stream, "schema": first_sch, "used_initial": False}
+
+  def _factory(selected: tuple[str, ...] | None, _preds: Sequence[Any]) -> Iterator[Table]:
+    if not holder["used_initial"]:
+      holder["used_initial"] = True
+      stream, sch = holder["stream"], holder["schema"]
+    elif rewind_factory is not None:
+      stream, sch = _open_capsule(rewind_factory())
+    else:
+      from .transforms.streaming_plan import NonRewindableStreamError
+
+      raise NonRewindableStreamError("one-shot arrow_array_stream capsule cannot be rewound")
+    try:
+      while True:
+        batch = ArrowArray()
+        rc = stream.get_next(ctypes.byref(stream), ctypes.byref(batch))
+        if rc != 0:
+          raise RuntimeError(f"ArrowArrayStream.get_next failed (code {rc})")
+        if not batch.release:
+          break
+        owner = _ArrowOwner(batch, None)
+        tbl = _import_array_node(sch, batch, owner)
+        if isinstance(tbl, Table):
+          yield tbl
+    finally:
+      if sch.release:
+        sch.release(ctypes.byref(sch))
+      if stream.release:
+        stream.release(ctypes.byref(stream))
+
+  return ArrowStreamSource(
+    column_names=col_names,
+    dtypes=dtypes,
+    nullable_columns=nullable,
+    batch_iter_factory=_factory,
+    rewindable=rewind_factory is not None,
+    prefetch=prefetch,
+    packed_nulls=packed_nulls,
+  )
+
+
+def scan_parquet(
+  path: str | Path,
+  *,
+  columns: Sequence[str] | None = None,
+  batch_size: int | None = None,
+  prefetch: int = 2,
+  packed_nulls: bool = False,
+  predicates: Sequence[Any] = (),
+) -> ArrowStreamSource:
+  """Open a Parquet file lazily with schema-first specialization, column pushdown, and row-group pruning (#765)."""
+  try:
+    import pyarrow.parquet as pq  # type: ignore[import-not-found]
+  except ImportError as exc:
+    raise ImportError("par.scan_parquet() requires optional dependency `pyarrow`") from exc
+
+  p_str = str(path)
+  pf = pq.ParquetFile(p_str)
+  pa_schema = pf.schema_arrow
+  all_cols = tuple(pa_schema.names)
+  dtypes: dict[str, np.dtype | None] = {}
+  nullable: list[str] = []
+  for field in pa_schema:
+    try:
+      dtypes[field.name] = np.dtype(field.type.to_pandas_dtype())
+    except Exception:
+      dtypes[field.name] = None
+    if field.nullable:
+      nullable.append(field.name)
+
+  holder: dict[str, Any] = {"src": None}
+
+  def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[Table]:
+    src_obj = holder["src"]
+    pf_local = pq.ParquetFile(p_str)
+    cols_list = list(selected) if selected is not None else list(all_cols)
+    meta = pf_local.metadata
+    kept_rgs: list[int] = []
+    for rg_i in range(meta.num_row_groups):
+      rg = meta.row_group(rg_i)
+      skip = False
+      if preds:
+        col_stats: dict[str, tuple[Any, Any]] = {}
+        for ci in range(rg.num_columns):
+          cm = rg.column(ci)
+          cname = cm.path_in_schema.split(".")[0]
+          if cm.is_stats_set and cm.statistics is not None and cm.statistics.has_min_max:
+            col_stats[cname] = (cm.statistics.min, cm.statistics.max)
+        for pred in preds:
+          mm = col_stats.get(pred.column)
+          if mm is not None and not pred.may_match_stats(mm[0], mm[1]):
+            skip = True
+            break
+      if skip:
+        if src_obj is not None:
+          src_obj.row_groups_skipped += 1
+      else:
+        kept_rgs.append(rg_i)
+    if not kept_rgs:
+      return
+    bs = int(batch_size) if batch_size is not None else 65536
+    for rb in pf_local.iter_batches(batch_size=bs, row_groups=kept_rgs, columns=cols_list):
+      tbl = from_arrow(rb)
+      if isinstance(tbl, Table):
+        yield tbl
+
+  src = ArrowStreamSource(
+    column_names=all_cols,
+    dtypes=dtypes,
+    nullable_columns=nullable,
+    batch_iter_factory=_factory,
+    rewindable=True,
+    prefetch=prefetch,
+    packed_nulls=packed_nulls,
+    columns=columns,
+    predicates=predicates,
+  )
+  holder["src"] = src
+  return src
+
+
 API_BASELINE: dict[str, str] = {
   "library": "apache-arrow",
   "target_api": "Arrow C Data Interface 1.0 & Arrow PyCapsule Interface (__arrow_c_array__ / __arrow_c_stream__)",
@@ -1528,16 +2126,23 @@ __all__ = [
   "ArrowArray",
   "ArrowArrayStream",
   "ArrowSchema",
+  "ArrowStreamSource",
+  "DictionaryRemapper",
   "MaskedArray",
+  "PackedValidityColumn",
+  "RowGroupStats",
   "Table",
   "api_info",
   "from_arrow",
+  "from_arrow_stream",
   "is_arrow_c_array",
   "is_arrow_c_stream",
   "pack_validity_bitmap",
+  "scan_parquet",
   "supported",
   "to_arrow",
   "to_arrow_stream",
+  "to_arrow_stream_batches",
   "unpack_validity_bitmap",
   "unsupported",
 ]

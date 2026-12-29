@@ -65,7 +65,16 @@ class SegmentedAxis:
   offsets: str
 
 
-Axis = Extent | SegmentedAxis
+@dataclass(frozen=True)
+class StreamedAxis:
+  """Unbounded outer axis delivered in variable-length chunks ``n_c`` until EOF (#765)."""
+
+  chunk_extent: str = "n_c"
+  rewindable: bool = True
+  name: str = "stream"
+
+
+Axis = Extent | SegmentedAxis | StreamedAxis
 
 
 # ---------------------------------------------------------------------------
