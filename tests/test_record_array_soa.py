@@ -4,6 +4,7 @@ percolation (CPU & CUDA simulator), and selective alias-safe AoS writeback (#762
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -237,6 +238,7 @@ def test_zero_copy_call_graph_percolation_cpu():
   assert weighted_dx_sum._mru is not None
 
 
+@pytest.mark.skipif(os.name != "posix", reason="CUDA simulator requires POSIX")
 def test_zero_copy_device_resident_percolation_cuda_simulator(monkeypatch):
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
   n = 32
