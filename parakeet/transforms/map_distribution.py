@@ -325,7 +325,7 @@ def _try_block_resident(m: ir.IndexMap, owner: ir.Scope, info: BufferInfo) -> tu
   lane-private ``Alloc``s are uniform and safe to promote into CTA ``__shared__``
   memory, else ``None``.
   """
-  from ..backends.coop_block_gpu import find_wavefront_extra_bufs
+  from ..backends.kernel_lower_coop import find_wavefront_extra_bufs
 
   layout = _workspace_layout(m)
   if layout is None:

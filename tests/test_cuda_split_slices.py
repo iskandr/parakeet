@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 import parakeet as par
-from parakeet.backends.slice_cuda import _shuffle_combiner
+from parakeet.backends.kernel_lower_coop import _shuffle_combiner
 from parakeet.ndtypes import Float64, Int64
 from parakeet.syntax import ir
 

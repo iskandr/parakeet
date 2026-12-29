@@ -451,11 +451,62 @@ def audit_megakernel_barriers() -> list[str]:
   return errors
 
 
+def audit_kernel_ir_verifier() -> list[str]:
+  """Sanity-check that ``kernel_verify.check_kernel_ir`` rejects core defect classes statically."""
+  from ..ndtypes import Float16, Int64
+  from ..target import TargetProfile
+  from .kernel_ir import (
+    BufferArg,
+    CpAsyncCommit,
+    KernelFn,
+    LaunchContract,
+    ScalarArg,
+    TmaLoad,
+    TmemAlloc,
+  )
+  from .kernel_verify import check_kernel_ir
+
+  errors: list[str] = []
+  p100 = TargetProfile.for_cuda_arch((10, 0))
+  p120 = TargetProfile.for_cuda_arch((12, 0))
+  params = (ScalarArg("n", Int64), BufferArg("out", Float16, written=True))
+  lc = LaunchContract.from_params(params, threads_per_block=128)
+
+  # 1. TMEM leak at exit must be rejected on SM100
+  bad_leak = KernelFn("audit_tmem_leak", params, (TmemAlloc("acc", cols=128),), lc, target=p100)
+  if not any(e.code == "tmem_leak_at_exit" for e in check_kernel_ir(bad_leak)):
+    errors.append("kernel_verify failed to reject un-deallocated TmemAlloc at kernel exit")
+
+  # 2. TMEM on consumer Blackwell sm_120 must be rejected
+  bad_120 = KernelFn("audit_tmem_120", params, (TmemAlloc("acc", cols=128),), lc, target=p120)
+  if not any(e.code == "tmem_unsupported_target" for e in check_kernel_ir(bad_120)):
+    errors.append("kernel_verify failed to reject TmemAlloc on consumer Blackwell sm_120")
+
+  # 3. Missing TMA TensorMapArg must be rejected
+  bad_tma = KernelFn(
+    "audit_tma",
+    params,
+    (TmaLoad("tmap_a", "smem_a", "0", ("0", "0"), "mbar", tx_bytes=4096),),
+    lc,
+    target=p100,
+  )
+  if not any(e.code == "missing_tma_param" for e in check_kernel_ir(bad_tma)):
+    errors.append("kernel_verify failed to reject TmaLoad referencing undeclared TensorMapArg")
+
+  # 4. Empty CpAsyncCommit must be rejected
+  bad_cp = KernelFn("audit_cp_commit", params, (CpAsyncCommit(),), lc, target=p100)
+  if not any(e.code == "empty_cp_async_commit" for e in check_kernel_ir(bad_cp)):
+    errors.append("kernel_verify failed to reject empty CpAsyncCommit")
+
+  return errors
+
+
 def audit_gpu_backends(root_dir: Path | None = None) -> list[str]:
-  """Run all static GPU, inline-PTX, Blackwell, prelude-trim, megakernel, and CUDA runtime ABI audits."""
+  """Run all static GPU, inline-PTX, Blackwell, prelude-trim, megakernel, KernelIR, and CUDA runtime ABI audits."""
   return [
     *audit_cuda_prelude_trim(),
     *audit_cuda_rt_abi(),
     *audit_inline_ptx_and_blackwell(root_dir),
     *audit_megakernel_barriers(),
+    *audit_kernel_ir_verifier(),
   ]

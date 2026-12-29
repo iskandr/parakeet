@@ -2077,9 +2077,9 @@ class CudaPlanner(DevicePlanner):
     if loop.column_reduce is not None:
       return _finish(generate_column_reduce_cuda_kernel(loop, free, em, PRELUDE))
     if loop.block_resident is not None:
-      from .coop_block_gpu import generate_block_resident_cuda_kernel
+      from .kernel_lower_coop import generate_block_resident_cuda_kernel
 
-      br_plan = generate_block_resident_cuda_kernel(loop, free, em, PRELUDE)
+      br_plan = generate_block_resident_cuda_kernel(loop, free, em, PRELUDE, target=self.profile)
       if br_plan is not None:
         return _finish(br_plan)
     if loop.chained_scan is not None:
@@ -2160,16 +2160,36 @@ class CudaPlanner(DevicePlanner):
       if bsc_plan is not None:
         return _finish(bsc_plan)
     gs = match_grid_stride_map(loop)
+    stack_bufs = {
+      s.var.uid: int(s.count.value)
+      for s in ir.walk_stmts(loop.body)
+      if isinstance(s, ir.Alloc) and s.stack and isinstance(s.count, ir.Const) and 1 <= int(s.count.value) <= 4096
+    }
     body: list[str] = []
-    warp_slices = False
     if gs is not None:
       gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
       if loop.split_slice_rows and gs_kind == "chunk" and isinstance(gs_w, ir.Var) and gs_w in scalars:
-        from .slice_cuda import emit_warp_slices
+        from .kernel_lower_coop import generate_warp_slices_cuda_kernel
 
-        warp_slices = emit_warp_slices(em, gs_inner, body)
-      if not warp_slices:
-        em.block(gs_inner, body, 2)
+        ws_plan = generate_warp_slices_cuda_kernel(
+          loop,
+          gs_iv=gs_iv,
+          gs_row=gs_row,
+          gs_w=gs_w,
+          gs_inner=gs_inner,
+          scalars=scalars,
+          bufs=bufs,
+          written_set=written_set,
+          disjoint_ro=disjoint_ro,
+          stack_bufs=stack_bufs,
+          em=em,
+          prelude=PRELUDE,
+          approx_math=approx_math,
+          target=self.profile,
+        )
+        if ws_plan is not None:
+          return ws_plan
+      em.block(gs_inner, body, 2)
     else:
       em.block(loop.body, body, 1)
     params = ["long long parakeet_total", "long long parakeet_csize"]
@@ -2185,11 +2205,6 @@ class CudaPlanner(DevicePlanner):
     else:
       params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
     lines = [PRELUDE, 'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {"]
-    stack_bufs = {
-      s.var.uid: int(s.count.value)
-      for s in ir.walk_stmts(loop.body)
-      if isinstance(s, ir.Alloc) and s.stack and isinstance(s.count, ir.Const) and 1 <= int(s.count.value) <= 4096
-    }
     if gs is not None:
       gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
       gs_defined = defined_vars(gs_inner, into_parloops=True)
@@ -2206,12 +2221,8 @@ class CudaPlanner(DevicePlanner):
           raise Unsupported("it creates arrays inside the loop")
         init = "false" if v.type.kind == "b" else "0"
         lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
-      if warp_slices:
-        lines.append("  const long long parakeet_tid0 = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;")
-        lines.append("  const long long parakeet_gstride = ((long long)gridDim.x * blockDim.x) >> 5;")
-      else:
-        lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-        lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
+      lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
+      lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
       if gs_kind == "flat":
         lines.append(
           f"  for (long long {gs_iv.name} = parakeet_tid0; {gs_iv.name} < parakeet_total; {gs_iv.name} += parakeet_gstride) {{"
@@ -2249,18 +2260,7 @@ class CudaPlanner(DevicePlanner):
       extra["approx_math"] = True
     if disjoint_ro:
       extra["disjoint_ro"] = True
-    if warp_slices:
-      extra["tiled"] = {
-        "bm": 1,
-        "bn": 8,
-        "bk": 32,
-        "tm": 1,
-        "tn": 1,
-        "threads": 256,
-        "warp_slices": True,
-        "shape": [("c", loop.split_slice_rows), ("v", gs_w.name)],
-      }
-    elif gs is not None:
+    if gs is not None:
       extra["grid_stride"] = True
     return KernelPlan(
       loop=loop,

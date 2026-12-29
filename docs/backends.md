@@ -172,7 +172,7 @@ retain the launch settings of the compiler that produced them.
 ### Cooperative slice reductions
 
 For a [split slice](ir-reference.md#parakeet.syntax.ir.IndexMap), a
-[CUDA warp](https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/slice_cuda.py#L49)
+[CUDA warp](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_coop.py)
 can process 32 columns together. In fused logistic regression, each lane
 computes part of a row's dot product and updates its own gradient columns.
 The lanes share the row score before computing the gradient. The compiler

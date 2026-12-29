@@ -185,6 +185,36 @@ def _collect_sample_kernels(
       e = np.exp(s - m)
       return (e / np.sum(e, axis=1, keepdims=True)) @ v
 
+    @par.jit(backend="cuda")
+    def _block_resident_wavefront(sa, sb):
+      n_pairs, m_len = sa.shape
+      n_len = sb.shape[1]
+      out = np.empty(n_pairs, dtype=np.int64)
+
+      def _pair(p):
+        prev = np.empty(n_len + 1, dtype=np.int64)
+        curr = np.empty(n_len + 1, dtype=np.int64)
+        for j in range(n_len + 1):
+          prev[j] = j
+        for i in range(1, m_len + 1):
+          curr[0] = i
+          for j in range(1, n_len + 1):
+            cost = 0 if sa[p, i - 1] == sb[p, j - 1] else 1
+            d1 = prev[j] + 1
+            d2 = curr[j - 1] + 1
+            d3 = prev[j - 1] + cost
+            best = d1 if d1 < d2 else d2
+            curr[j] = d3 if d3 < best else best
+          for j in range(n_len + 1):
+            prev[j] = curr[j]
+        out[p] = prev[n_len]
+
+      par.parfor(_pair, n_pairs)
+      return out
+
+    sa_i = np.zeros((4, 8), dtype=np.int64)
+    sb_i = np.zeros((4, 8), dtype=np.int64)
+
     cuda_sources: list[tuple[str, str]] = [
       (
         "prelude_full_smoke",
@@ -198,6 +228,7 @@ def _collect_sample_kernels(
         ("gemm_relu", _gemm_relu, (a, b)),
         ("reduce_scan", _reduce_scan, (x,)),
         ("online_lse", _online_lse, (a, b, a)),
+        ("kernel_ir_block_resident_wf", _block_resident_wavefront, (sa_i, sb_i)),
       ):
         spec = fn.specialize(*args)
         for idx, k in enumerate(spec.module.kernels):
