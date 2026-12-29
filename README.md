@@ -208,9 +208,10 @@ where Parakeet leads and where other tools are faster.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v2.0.0 release report includes warmed timings, first-call costs, and individual
-measurements across all 82 workloads on matched NVIDIA A100 and 32-core CPU
-tiers, with symmetric device-agnostic PyTorch and JAX comparators alongside
+The v2.1.0 release report includes warmed timings, first-call costs, and individual
+measurements across all 85 workloads on matched NVIDIA A100 and 32-core CPU
+tiers (plus multi-GPU scaling across Hopper H100/H200 and Blackwell B200),
+with symmetric device-agnostic PyTorch and JAX comparators alongside
 Numba, CuPy, cuDF, Polars, DuckDB, and domain-specific libraries.
 
 Use [`par.measure_compilation()`](https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation)
@@ -275,7 +276,8 @@ multi-state folds, ragged compaction, wavefront DP, chunkwise scans,
 rescaled-monoid GPU tiling, capability-parameterized SM70–SM121 CUDA/PTX
 lowering (analytic ring buffers, XOR-swizzled layouts, coalesced/`stmatrix`/TMA
 epilogues, L2/Gilbert CTA swizzling, persistent schedulers, warp-specialized TMA
-clusters, and opt-in Hopper `wgmma` / Blackwell `tcgen05` + TMEM), and
+clusters, automatic pipelined WS-TMA + Split-K Blackwell `tcgen05` + TMEM and
+Hopper `wgmma` lowering, and persistent GPU megakernel fusion), and
 composable AD, and targets multi-core CPUs, Apple Metal, and NVIDIA CUDA. The
 older Python 2 codebase remains in Git history.
 

@@ -20,6 +20,7 @@ from benchmarks.json_parsing import (
   parse_nested_json_array,
   run,
   structural_index_numpy,
+  structural_index_xp,
 )
 
 _SKIP_NON_POSIX = pytest.mark.skipif(os.name != "posix", reason="POSIX C++ toolchain required for CUDA simulator")
@@ -38,6 +39,24 @@ def test_json_structural_index_edge_cases_and_numpy_parity():
   np.testing.assert_array_equal(got_depth, ref_depth)
   # Closing ']' must bring nesting depth back to 0.
   assert int(got_depth[-1]) == 0
+
+
+def test_structural_index_xp_matches_numpy_edge_cases():
+  """Verify the CuPy-compatible flatnonzero+cumsum structural indexer matches NumPy on edge cases."""
+  cases = [
+    b"",
+    b"\\\\\\",
+    b'\\\\"a":1',
+    b'{"a":"x"}\\\\',
+    b'[{"a":"x\\\\\\"y{z}","b":"end\\\\","c":[1,2,{"d":"q:r,s"}]},{"a":"\\\\\\\\\\"ok","b":"\\\\","c":[]}]',
+    make_nested_json_bytes(64),
+  ]
+  for raw in cases:
+    buf = np.frombuffer(raw, dtype=np.uint8).copy()
+    ref_spos, ref_depth = structural_index_numpy(buf)
+    got_spos, got_depth = structural_index_xp(buf, np)
+    np.testing.assert_array_equal(got_spos, ref_spos)
+    np.testing.assert_array_equal(got_depth, ref_depth)
 
 
 def test_ndjson_and_nested_json_exact_parity_with_stdlib_json():

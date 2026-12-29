@@ -123,6 +123,7 @@ SUITE_WEIGHTS: dict[str, dict[str, float]] = {
     "pandas": 1.5,
     "trees": 1.0,
     "isovar": 0.5,
+    "json_parsing": 1.0,
     "_extras": 3.0,
   },
   "gpu": {
@@ -134,6 +135,7 @@ SUITE_WEIGHTS: dict[str, dict[str, float]] = {
     "pandas": 1.5,
     "trees": 1.0,
     "isovar": 0.5,
+    "json_parsing": 1.0,
     "_extras": 1.5,
   },
 }

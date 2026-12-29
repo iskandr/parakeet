@@ -56,6 +56,7 @@ _DOMAIN_TOKENS: tuple[str, ...] = (
   "edlib",
   "rapidfuzz",
   "isovar",
+  "orjson",
   "xarray",
   "salmon",
 )
@@ -187,6 +188,16 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
         required_gpu=("triton_raw_gpu", "cudf"),
         required_cpu=("pandas", "polars", "pyarrow", "numba"),
       ),
+      WorkloadComparatorRule(
+        workload_prefixes=("nested_json",),
+        required_gpu=("domain",),
+        required_cpu=("pandas", "domain"),
+        not_applicable_reasons=(
+          ("both", "pytorch", "Arbitrary-key nested JSON decoding has no native PyTorch op"),
+          ("both", "jax", "Arbitrary-key nested JSON decoding has no native JAX op"),
+          ("gpu", "cudf", "cuDF lacks nested arbitrary-key-order JSON normalization"),
+        ),
+      ),
     ),
     parakeet_sources=(
       SourceRef("Structural token index", "benchmarks/json_parsing.py", "json_structural_index"),
@@ -194,7 +205,7 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
       SourceRef("Nested JSON extractor", "benchmarks/json_parsing.py", "parse_nested_json_array"),
     ),
     comparator_sources=(SourceRef("Vectorized NumPy & columnar baselines", "benchmarks/json_parsing.py", "run"),),
-    default_in_all=False,
+    default_in_all=True,
   ),
   BenchmarkSpec(
     id="irregular_events_tokens",

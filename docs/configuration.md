@@ -42,7 +42,8 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 |---|---|---|
 | `PARAKEET_CUDA_GRAPHS` | `"1"` | Enable CUDA Graph capture & replay on resident CUDA calls |
 | `PARAKEET_CUDA_GRAPH_DAG` | `"1"` | Schedule concurrent CUDA Graph DAGs via buffer-level RAW/WAR/WAW hazard analysis (`0` forces strictly linear edges) |
-| `PARAKEET_CUDA_MODERN_MMA` | `"0"` | Opt into Hopper `wgmma` (`sm_90a`) and Blackwell `tcgen05` + TMEM (`sm_100a`) matrix-unit lowering |
+| `PARAKEET_CUDA_MODERN_MMA` | `"auto"` | Matrix-unit lowering policy (`"auto"` promotes pipelined WS-TMA + Split-K Blackwell `tcgen05` + TMEM on `sm_100a` and Hopper `wgmma` on `sm_90a` for eligible dense GEMMs, falling back to `mma.sync` / WMMA elsewhere; `"1"` forces on; `"0"` forces off) |
+| `PARAKEET_CUDA_MEGAKERNEL` | `"auto"` | Persistent GPU megakernel fusion policy (`"auto"` folds eligible small kernel chains via `TargetProfile` occupancy and epoch barriers; `"1"` forces on; `"0"` disables) |
 | `PARAKEET_CUDA_SIMULATE` | `"0"` | Route `backend="cuda"` through the host C++ CPU simulator for CI without an NVIDIA GPU |
 | `PARAKEET_TEST_BACKENDS` | auto | Comma-separated backend filter used by `parakeet.testing` |
 
