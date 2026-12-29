@@ -474,6 +474,31 @@ def structural_index_numpy(buf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
   return np.flatnonzero(is_struct), depth
 
 
+def structural_index_xp(buf, xp):
+  """Array-API Stage 1 structural indexer using cumsum + flatnonzero (compatible with CuPy)."""
+  n = buf.shape[0]
+  if n == 0:
+    return xp.empty(0, dtype=xp.int64), xp.empty(0, dtype=xp.int32)
+  idx = xp.arange(n, dtype=xp.int64)
+  is_non_bs = buf != 92
+  non_bs_pos = xp.flatnonzero(is_non_bs)
+  if non_bs_pos.shape[0] == 0:
+    last_non_bs = xp.full(n, -1, dtype=xp.int64)
+  else:
+    seg = xp.cumsum(is_non_bs.astype(xp.int64), dtype=xp.int64) - 1
+    last_non_bs = xp.where(seg >= 0, non_bs_pos[xp.maximum(seg, xp.int64(0))], xp.int64(-1))
+  bs_run = idx - last_non_bs
+  escaped = xp.zeros(n, dtype=xp.bool_)
+  escaped[1:] = (bs_run[:-1] & 1) == 1
+  is_quote = (buf == 34) & (~escaped)
+  quote_parity = (xp.cumsum(is_quote.astype(xp.int32), dtype=xp.int32) & 1) != 0
+  outside = (~quote_parity) & (~is_quote)
+  delta = ((buf == 123) | (buf == 91)).astype(xp.int32) - ((buf == 125) | (buf == 93)).astype(xp.int32)
+  depth = xp.cumsum(xp.where(outside, delta, xp.int32(0)), dtype=xp.int32)
+  is_struct = outside & ((buf == 123) | (buf == 125) | (buf == 91) | (buf == 93) | (buf == 58) | (buf == 44))
+  return xp.flatnonzero(is_struct), depth
+
+
 def _python_ndjson_columns(raw: bytes):
   recs = [json.loads(line) for line in raw.splitlines()]
   ids = np.array([r["id"] for r in recs], dtype=np.int64)
@@ -662,24 +687,7 @@ def run(device: str, threads: int, repeats: int, *, scale: str = "default") -> d
       cp_buf = cp.asarray(nest_buf)
 
       def _cp_struct():
-        n = cp_buf.shape[0]
-        idx = cp.arange(n, dtype=cp.int64)
-        non_bs = cp.where(cp_buf != 92, idx, cp.int64(-1))
-        last_non_bs = cp.maximum.accumulate(non_bs)
-        bs_run = idx - last_non_bs
-        escaped = cp.zeros(n, dtype=cp.bool_)
-        escaped[1:] = (bs_run[:-1] & 1) == 1
-        is_quote = (cp_buf == 34) & (~escaped)
-        quote_parity = (cp.cumsum(is_quote.astype(cp.int32)) & 1) != 0
-        outside = (~quote_parity) & (~is_quote)
-        delta = ((cp_buf == 123) | (cp_buf == 91)).astype(cp.int32) - ((cp_buf == 125) | (cp_buf == 93)).astype(
-          cp.int32
-        )
-        depth = cp.cumsum(cp.where(outside, delta, 0), dtype=cp.int32)
-        is_struct = outside & (
-          (cp_buf == 123) | (cp_buf == 125) | (cp_buf == 91) | (cp_buf == 93) | (cp_buf == 58) | (cp_buf == 44)
-        )
-        return cp.flatnonzero(is_struct), depth
+        return structural_index_xp(cp_buf, cp)
 
       _record(
         struct_arms,
