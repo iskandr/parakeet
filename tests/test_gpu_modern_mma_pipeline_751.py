@@ -321,6 +321,7 @@ def test_cuda_rt_eager_graph_replay_packs_tma_dptrs_and_large_tma_cache():
   assert "gp->ready = 0" in sk_snip
 
 
+@_SKIP_NON_POSIX
 def test_hopper_auto_promotes_ws_tma_wgmma_and_keeps_tf32_nn_on_wmma(monkeypatch):
   """On Hopper SM90a in default auto mode: FP16 NN and TF32 NT (uses_tma=True) promote to
   WS-TMA wgmma, while TF32 NN (no hardware MN-major SMEM in wgmma.tf32 -> uses_tma=False)
