@@ -2598,7 +2598,9 @@ PARAKEET_SUPPORT_FN parakeet_buf* parakeet_core_op_take_buf(
 PARAKEET_SUPPORT_FN int64_t parakeet_core_op_pack_buf(
     parakeet_call* rt, parakeet_buf* ia_buf, int64_t slot, parakeet_buf* src) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return 1;
-  PARAKEET_DEV_SYNC_READ(rt, src);
+  if (PARAKEET_UNLIKELY(src && (src->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, src);
+  if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_sync_buf(rt, src, 0);
+  if (PARAKEET_UNLIKELY(src && (src->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(src);
   int64_t* ia = (int64_t*)ia_buf->data;
   ia[slot] = (int64_t)(intptr_t)(src ? src->data : NULL);
   ia[slot + 1] = src ? src->nbytes : 0;
