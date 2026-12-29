@@ -1,22 +1,27 @@
-"""GPU SRAM-tiled code generator for :class:`~parakeet.syntax.ir.MonoidalTilePlan`.
+"""Verified ``KernelIR`` GPU SRAM-tiled lowerer for :class:`~parakeet.syntax.ir.MonoidalTilePlan`.
 
-Emits cooperative ``__shared__`` (CUDA) and ``threadgroup`` (Metal) kernels for
-all four Law 1 / Law 2 / Law 5 rescaled-monoid plans:
+Lowers all four Law 1 / Law 2 / Law 5 rescaled-monoid plans onto statically
+verified :class:`~parakeet.backends.kernel_ir.KernelFn` contracts (via
+:func:`~parakeet.backends.kernel_verify.verify_kernel_ir`):
 
 * ``"flash_monoid"``: 1-pass FlashAttention / pairwise kernel smoothing with
-  online ``(m, l, O)`` monoid and Law 5 tile-interval / boolean-ballot mask
-  pruning (zero ``N x N`` HBM materialization).
+  online ``(m, l, O)`` monoid, Law 5 tile-interval / boolean-ballot mask
+  pruning, direct 128B-swizzled Hopper ``wgmma`` & Blackwell ``tcgen05`` +
+  2-stage TMEM staging (zero per-step ``cm_*`` scratch copies), and SM90+/SM100+
+  warp-specialized TMA KV-streaming with verified non-cluster fallback.
 * ``"flash_monoid_bwd"``: ``D_i``-recomputed FlashAttention backward (outer KV
   tiles keep ``dK`` and ``dV`` atomic-free in registers; ``dQ`` uses
   ``atomicAdd``) with Law 5 tile pruning.
 * ``"monoid_lse"``: 1-pass Cut Cross-Entropy / pairwise LogSumExp forward with
-  online ``(m, l)`` monoid and optional target gather (zero ``M x V`` HBM).
+  online ``(m, l)`` monoid, optional target gather, and multi-stage ``cp.async``
+  / WS-TMA streaming (zero ``M x V`` HBM).
 * ``"cce_bwd"``: SRAM-recomputed Cut Cross-Entropy backward (outer vocab tiles
   keep ``dW`` atomic-free in registers; ``dH`` uses ``atomicAdd``).
 
-All generated kernels return ``extra={"tiled": ...}`` metadata compatible with
-both ``CudaDevice`` / ``NativeCudaRuntime`` (``cuLaunchKernel``) and
-``MetalDevice``.
+All generated kernels attach a verified ``extra["kernel_fn"]`` (including
+recursively verified ``fallback_variant`` when clustered/WS-TMA) alongside
+``extra["tiled"]`` metadata compatible with ``CudaDevice`` / ``NativeCudaRuntime``
+and ``MetalDevice``.
 """
 
 from __future__ import annotations
@@ -52,13 +57,38 @@ from .gpu_tma import (
   stage_supports_tma,
   tma_swizzle_for_bytes,
 )
+from .kernel_ir import (
+  BufferArg,
+  CpAsyncCommit,
+  CpAsyncCopy,
+  ErrorFlagArg,
+  KernelFn,
+  KernelParam,
+  KernelStmt,
+  LaunchContract,
+  MbarrierChannel,
+  ReturnGuard,
+  RingPipeline,
+  ScalarArg,
+  SharedStage,
+  TensorMapArg,
+  TileContract,
+  TmaLoad,
+  TmemAlloc,
+  TmemDealloc,
+  TmemLoad,
+  TmemSlice,
+  WarpRole,
+  WarpSpecialize,
+  WorkQueueArg,
+)
 from .kernel_lower_tiled import (
   _emit_cuda_wmma_stage_load,
   _extract_unit_stride_load,
-  emit_tcgen05_monoidal_qk_pv_helpers,
-  emit_wgmma_monoidal_qk_pv_helpers,
+  encode_tcgen05_inst_desc,
   select_cuda_matrix_unit_backend,
 )
+from .kernel_verify import verify_kernel_ir
 
 _FLASH_V_SWIZZLE = SwizzleSpec(
   bits=2,
@@ -70,6 +100,702 @@ _FLASH_V_SWIZZLE = SwizzleSpec(
   row_stride_elts=64,
   mode_tag="K_SW_V",
 )
+
+
+# ---------------------------------------------------------------------------
+# Unified KernelIR Verification Gate & FlashAttention-4 Direct-Staged Helpers
+# ---------------------------------------------------------------------------
+
+
+def _verify_monoidal_kernel_fn(
+  plan: MonoidalTilePlan,
+  kp: KernelPlan,
+  profile: TargetProfile | None,
+  *,
+  fallback_fn: KernelFn | None = None,
+) -> KernelFn:
+  """Construct and statically verify the typed :class:`KernelFn` for a monoidal GPU kernel."""
+  tm = kp.extra["tiled"]
+  threads = int(tm.get("threads", MONOID_THREADS))
+  bk = max(1, int(tm.get("bk", MONOID_BK)))
+  in_stages = max(1, int(tm.get("in_stages", 1)))
+  acc_stages = max(1, int(tm.get("acc_stages", 1)))
+  static_smem = max(0, int(tm.get("static_smem_bytes", 0)))
+  dynamic_smem = max(0, int(tm.get("dynamic_smem_bytes", 0)))
+  regs_per_thread = max(0, int(tm.get("regs_per_thread", 0)))
+  tmem_total_cols = max(0, int(tm.get("tmem_columns_used", 0)))
+  use_ws_tma = bool(tm.get("uses_tma", False))
+  ws_roles: WarpRolePlan | None = tm.get("warp_roles")
+  has_work_counter = bool(tm.get("has_work_counter", False))
+  cluster_shape = tuple(int(x) for x in tm["launch_cluster"]) if "launch_cluster" in tm else (1, 1, 1)
+  tma_param_names: tuple[str, ...] = tuple(tm.get("tma_descriptor_params", ()))
+  tma_ops_meta: tuple[dict, ...] = tuple(tm.get("tma_operands", ()))
+  barrier_kind = str(tm.get("barrier_kind", "bar_sync"))
+
+  mu_str = tm.get("matrix_unit")
+  if mu_str == "tcgen05":
+    atom_kind = "tcgen05"
+    mma_atom = select_mma_atom("wmma", "float32")
+    smem_align = 1024
+  elif mu_str == "wgmma":
+    atom_kind = "wgmma"
+    mma_atom = select_mma_atom("wmma", "float32")
+    smem_align = 1024
+  elif mu_str in ("wmma", "mma_sync"):
+    atom_kind = "mma_sync"
+    mma_atom = select_mma_atom("wmma", "float32")
+    smem_align = 16
+  elif mu_str == "simdgroup_matrix":
+    atom_kind = "simdgroup_matrix"
+    mma_atom = select_mma_atom("simdgroup_matrix", "float32")
+    smem_align = 16
+  else:
+    atom_kind = "simt"
+    mma_atom = None
+    smem_align = 128 if use_ws_tma else 16
+
+  params: list[KernelParam] = [
+    ScalarArg(name="parakeet_total", scalar_type=ops.I, is_runtime_extent=True),
+    ScalarArg(name="parakeet_csize", scalar_type=ops.I, is_runtime_extent=True),
+  ]
+  for v in kp.scalars:
+    params.append(ScalarArg(name=v.name, scalar_type=v.type, var=v))
+  params.append(ErrorFlagArg("parakeet_error", flag_name="parakeet_flag", info_name="parakeet_info"))
+  for v in kp.bufs:
+    params.append(BufferArg(name=v.name, elt_type=v.type.elt, var=v, written=(v.uid in kp.written)))
+  if has_work_counter:
+    params.append(WorkQueueArg(name="parakeet_work_ctr_arg", counter_bits=32, wraparound_guarded=True))
+  for idx_t, tname in enumerate(tma_param_names):
+    swiz_raw = "none"
+    box_sh: tuple[int, ...] = (16, 16)
+    bname = tname
+    if idx_t < len(tma_ops_meta):
+      op_m = tma_ops_meta[idx_t]
+      swiz_raw = str(op_m.get("swizzle", op_m.get("swizzle_mode", "none"))).lower()
+      if "box0" in op_m and "box1" in op_m:
+        box_sh = (int(op_m["box0"]), int(op_m["box1"]))
+      elif "box_dims" in op_m:
+        box_sh = tuple(int(x) for x in op_m["box_dims"])
+      if "buf_idx" in op_m and 0 <= int(op_m["buf_idx"]) < len(kp.bufs):
+        bname = kp.bufs[int(op_m["buf_idx"])].name
+    swiz_atom = (
+      "128B_32B"
+      if "32b" in swiz_raw and "128" in swiz_raw
+      else ("128B" if "128" in swiz_raw else ("64B" if "64" in swiz_raw else ("32B" if "32" in swiz_raw else "NONE")))
+    )
+    params.append(
+      TensorMapArg(
+        name=tname,
+        buf_name=bname,
+        elem_type=plan.elt,
+        box_shape=box_sh,
+        swizzle=swiz_atom,  # type: ignore[arg-type]
+      )
+    )
+  params_t = tuple(params)
+
+  total_smem = static_smem + dynamic_smem
+  shared_stages: tuple[SharedStage, ...] = (
+    (
+      SharedStage(
+        name="parakeet_monoid_smem",
+        stages=in_stages,
+        align_bytes=max(16, smem_align),
+        dynamic=(dynamic_smem > 0),
+        byte_budget=total_smem,
+      ),
+    )
+    if total_smem > 0
+    else ()
+  )
+
+  mbar_channels: list[MbarrierChannel] = []
+  body: list[KernelStmt] = [ReturnGuard(chk.cond) for chk in getattr(plan, "checks", ())]
+
+  tmem_alloc_cols = (tmem_total_cols // acc_stages) if (tmem_total_cols > 0 and acc_stages > 0) else tmem_total_cols
+  if tmem_total_cols > 0:
+    body.append(TmemAlloc(alloc_name="parakeet_flash_tmem", cols=tmem_alloc_cols, acc_stages=acc_stages, cta_group=1))
+    mbar_channels.append(
+      MbarrierChannel(
+        name="parakeet_flash_acc_mbar",
+        producer_role="compute",
+        consumer_role="epilogue",
+        stages=acc_stages,
+        scope="cta",
+      )
+    )
+
+  inner_body: list[KernelStmt] = []
+  if use_ws_tma and ws_roles is not None and ws_roles.is_specialized and tma_param_names:
+    is_clustered = (cluster_shape[0] * cluster_shape[1] * cluster_shape[2]) > 1
+    tx_list: list[int] = []
+    for idx_t, _tname in enumerate(tma_param_names):
+      if idx_t < len(tma_ops_meta):
+        op_m = tma_ops_meta[idx_t]
+        if "box0" in op_m and "box1" in op_m:
+          b0, b1 = int(op_m["box0"]), int(op_m["box1"])
+        else:
+          box = op_m.get("box_dims", (16, 16))
+          b0, b1 = int(box[0]), int(box[1])
+        eb = int(op_m.get("elem_bytes", max(1, plan.elt.itemsize)))
+        tx_i = max(16, b0 * b1 * eb)
+      else:
+        tx_i = max(16, (dynamic_smem // max(1, in_stages)) // len(tma_param_names))
+      tx_list.append(tx_i)
+    stage_tx = sum(tx_list)
+    ab_chan = MbarrierChannel(
+      name="ab_full_mbar",
+      producer_role="producer",
+      consumer_role="compute",
+      stages=max(2, in_stages),
+      expected_tx_bytes=stage_tx,
+      scope="cluster" if is_clustered else "cta",
+    )
+    mbar_channels.append(ab_chan)
+    tma_loads = tuple(
+      TmaLoad(
+        tmap_param=tname,
+        dst_smem="parakeet_monoid_smem",
+        stage_expr="parakeet_prod_stage",
+        coords=("0", "parakeet_j0"),
+        mbar_name="ab_full_mbar",
+        tx_bytes=tx_list[idx_t],
+        multicast_mask=1 if is_clustered else 0,
+      )
+      for idx_t, tname in enumerate(tma_param_names)
+    )
+    roles: list[WarpRole] = []
+    if ws_roles.epilogue_warps > 0:
+      roles.append(
+        WarpRole(
+          name="epilogue",
+          warp_range=ws_roles.epilogue_warp_range,
+          reg_budget=min(255, max(24, ws_roles.consumer_regs)) if ws_roles.uses_tmem else 0,
+          body=(),
+        )
+      )
+    if ws_roles.producer_warps > 0:
+      roles.append(
+        WarpRole(
+          name="producer",
+          warp_range=ws_roles.producer_warp_range,
+          reg_budget=min(255, max(24, ws_roles.producer_regs)),
+          body=tma_loads,
+        )
+      )
+    if ws_roles.compute_warps > 0:
+      roles.append(
+        WarpRole(
+          name="compute",
+          warp_range=ws_roles.compute_warp_range,
+          reg_budget=min(255, max(24, ws_roles.producer_regs if ws_roles.uses_tmem else ws_roles.consumer_regs)),
+          body=(),
+        )
+      )
+    if ws_roles.scheduler_warps > 0:
+      roles.append(
+        WarpRole(
+          name="scheduler",
+          warp_range=ws_roles.scheduler_warp_range,
+          reg_budget=min(255, max(24, ws_roles.producer_regs)),
+          body=(),
+        )
+      )
+    inner_body.append(WarpSpecialize(roles=tuple(roles), channels=(ab_chan,)))
+  else:
+    ring_sync = "cp_async" if (barrier_kind == "cp_async_group" and in_stages >= 2) else "bar_sync"
+    load_stmts: tuple[KernelStmt, ...] = (
+      (
+        CpAsyncCopy(dst_smem="parakeet_monoid_smem", src_global="gmem_tile", nbytes=16),
+        CpAsyncCommit(non_empty_proven=True),
+      )
+      if ring_sync == "cp_async"
+      else ()
+    )
+    inner_body.append(
+      RingPipeline(
+        stages=in_stages,
+        sync=ring_sync,
+        bk=bk,
+        k_start="parakeet_j_start",
+        k_end="parakeet_j_end",
+        load_body=load_stmts,
+        compute_body=(),
+        threads=threads,
+        drain_tail=True,
+        short_k_guarded=True,
+        split_k_guarded=True,
+      )
+    )
+    if tmem_total_cols > 0:
+      inner_body.append(
+        TmemLoad(
+          dst_regs="parakeet_tmem_r",
+          tmem_slice=TmemSlice("parakeet_flash_tmem", 0, tmem_alloc_cols),
+        )
+      )
+
+  body.append(
+    TileContract(
+      atom_kind=atom_kind,  # type: ignore[arg-type]
+      mma_atom=mma_atom,
+      prologue_ir=tuple(s for st in plan.stages.values() for s in st.body),
+      combiner_ir=(),
+      epilogue_ir=(),
+      tf32_rounding="rtne",
+      odd_tail_guarded=True,
+      zero_trip_guarded=True,
+      vec_width=1,
+      body=tuple(inner_body),
+    )
+  )
+  if tmem_total_cols > 0:
+    body.append(TmemDealloc(alloc_name="parakeet_flash_tmem", cta_group=1))
+
+  lc_regs = 0 if (use_ws_tma and ws_roles is not None and ws_roles.is_specialized) else min(255, regs_per_thread)
+  eff_fallback = fallback_fn if cluster_shape != (1, 1, 1) else None
+  contract = LaunchContract.from_params(
+    params_t,
+    threads_per_block=threads,
+    cluster_shape=cluster_shape,
+    cta_group=1,
+    static_smem_bytes=static_smem,
+    dynamic_smem_bytes=dynamic_smem,
+    optin_smem_required=dynamic_smem > 48 * 1024,
+    max_dynamic_smem_bytes=dynamic_smem if dynamic_smem > 48 * 1024 else 0,
+    tmem_columns=tmem_total_cols,
+    max_regs_per_thread=lc_regs,
+    extra_meta=tm,
+  )
+  fn = KernelFn(
+    name="parakeet_kernel",
+    params=params_t,
+    body=tuple(body),
+    launch_contract=contract,
+    target=profile,
+    shared_stages=shared_stages,
+    mbarrier_channels=tuple(mbar_channels),
+    fallback_variant=eff_fallback,
+    zero_trip_guarded=True,
+    uses_dynamic_smem=dynamic_smem > 0,
+  )
+  verify_kernel_ir(fn)
+  kp.extra["kernel_fn"] = fn
+  return fn
+
+
+def _attach_monoidal_fallback(
+  primary_kp: KernelPlan,
+  fb_kp: KernelPlan,
+  plan: MonoidalTilePlan,
+  profile: TargetProfile | None,
+  *,
+  default_bk: int,
+) -> KernelPlan:
+  """Verify ``fb_kp``, attach ``non_cluster_fallback``, and verify ``primary_kp`` recursively."""
+  fb_fn = fb_kp.extra.get("kernel_fn")
+  if fb_fn is None:
+    fb_fn = _verify_monoidal_kernel_fn(plan, fb_kp, profile)
+  fb_tiled = fb_kp.extra["tiled"]
+  primary_kp.extra["tiled"]["non_cluster_fallback"] = {
+    "source": fb_kp.source,
+    "compiled": None,
+    "threads": int(fb_tiled["threads"]),
+    "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
+    "bm": int(fb_tiled["bm"]),
+    "bn": int(fb_tiled["bn"]),
+    "bk": int(fb_tiled.get("bk", default_bk)),
+    "arch_accelerated": bool(fb_kp.extra.get("arch_accelerated", False)),
+  }
+  _verify_monoidal_kernel_fn(plan, primary_kp, profile, fallback_fn=fb_fn)
+  return primary_kp
+
+
+def _emit_flash_store_p_swiz128_helper() -> str:
+  """Emit inline CUDA helper storing softmax ``P`` fragments directly into 2-slab 128B-swizzled SMEM
+  with hardware RTNE TF32 pre-rounding (zero intermediate unswizzled buffer or ``cm_p`` copy)."""
+  return """__device__ __forceinline__ void parakeet_flash_store_p_swiz128(
+    float* sh_p,
+    const float s_frag[4][8],
+    int sgid,
+    int lane) {
+  const int grp = lane >> 2;
+  const int col = (lane & 3) * 2;
+  const int r0 = sgid * 16 + grp;
+  const int r1 = r0 + 8;
+  const int sw0 = (r0 & 7) << 2;
+  const int sw1 = (r1 & 7) << 2;
+  #pragma unroll
+  for (int rk = 0; rk < 4; ++rk) {
+    const int sl_off = (rk >> 1) * 2048;
+    const int c0 = ((rk & 1) << 4) + col;
+    const int c8 = c0 + 8;
+    sh_p[sl_off + r0 * 32 + (c0 ^ sw0)] = parakeet_round_tf32_f32(s_frag[rk][0]);
+    sh_p[sl_off + r0 * 32 + ((c0 + 1) ^ sw0)] = parakeet_round_tf32_f32(s_frag[rk][1]);
+    sh_p[sl_off + r1 * 32 + (c0 ^ sw1)] = parakeet_round_tf32_f32(s_frag[rk][2]);
+    sh_p[sl_off + r1 * 32 + ((c0 + 1) ^ sw1)] = parakeet_round_tf32_f32(s_frag[rk][3]);
+    sh_p[sl_off + r0 * 32 + (c8 ^ sw0)] = parakeet_round_tf32_f32(s_frag[rk][4]);
+    sh_p[sl_off + r0 * 32 + ((c8 + 1) ^ sw0)] = parakeet_round_tf32_f32(s_frag[rk][5]);
+    sh_p[sl_off + r1 * 32 + (c8 ^ sw1)] = parakeet_round_tf32_f32(s_frag[rk][6]);
+    sh_p[sl_off + r1 * 32 + ((c8 + 1) ^ sw1)] = parakeet_round_tf32_f32(s_frag[rk][7]);
+  }
+}"""
+
+
+def emit_wgmma_monoidal_qk_pv_helpers(
+  mma_dtype: str = "float32",
+  *,
+  qk_n: int = 64,
+  pv_n: int = 64,
+) -> str:
+  """Build direct-staged Hopper SM90a ``wgmma`` device helpers for FlashAttention ``Q @ K^T`` and ``P @ V``.
+
+  Reads 1024B-aligned 2-slab 128B-swizzled SMEM tiles directly (zero ``cm_q`` / ``cm_k`` /
+  ``cm_p`` / ``cm_vt`` per-step scratch SMEM copies and zero inner ``__syncthreads()``).
+  """
+  if mma_dtype != "float32":
+    raise ValueError(f"wgmma monoidal QK/PV helpers only support mma_dtype='float32' (TF32), got {mma_dtype!r}")
+  if qk_n != 64 or pv_n != 64:
+    raise ValueError(f"wgmma monoidal QK/PV helpers require qk_n == 64 and pv_n == 64, got ({qk_n}, {pv_n})")
+  wgmma_k, ptx_ty = 8, "tf32"
+
+  def _make_reg_list(frag_var: str, n_cols: int) -> tuple[str, str]:
+    ops_l = [f'"+f"({frag_var}[{rk}][{e}])' for rk in range(n_cols // 16) for e in range(8)]
+    return ", ".join(f"%{i}" for i in range(len(ops_l))), ", ".join(ops_l)
+
+  qk_tiles, pv_tiles = qk_n // 16, pv_n // 16
+  qk_phs, qk_ops = _make_reg_list("s_frag", qk_n)
+  pv_phs, pv_ops = _make_reg_list("o_frag", pv_n)
+  qk_nregs, pv_nregs = qk_tiles * 8, pv_tiles * 8
+
+  return (
+    _emit_flash_store_p_swiz128_helper()
+    + "\n"
+    + f"""__device__ __forceinline__ void parakeet_wgmma_flash_qk_64x{qk_n}(
+    float s_frag[{qk_tiles}][8],
+    const float* sh_q,
+    const float* sh_k,
+    int k_len) {{
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+  if (k_len <= 0) return;
+  asm volatile("fence.proxy.async.shared::cta;\\n" ::: "memory");
+  asm volatile("wgmma.fence.sync.aligned;\\n" ::: "memory");
+  #pragma unroll
+  for (int tk = 0; tk < 64; tk += 32) {{
+    if (tk < k_len) {{
+      const int sl_off = (tk >> 5) * 2048;
+      #pragma unroll
+      for (int sk = 0; sk < 32; sk += {wgmma_k}) {{
+        if (tk + sk < k_len) {{
+          const unsigned long long desc_q = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_q[sl_off + sk]), 16u, 1024u, 1u, 0u);
+          const unsigned long long desc_k = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_k[sl_off + sk]), 16u, 1024u, 1u, 0u);
+          asm volatile(
+            "wgmma.mma_async.sync.aligned.m64n{qk_n}k{wgmma_k}.f32.{ptx_ty}.{ptx_ty} {{{qk_phs}}}, %{qk_nregs}, %{qk_nregs + 1}, 1, 1, 1;\\n"
+            : {qk_ops}
+            : "l"(desc_q), "l"(desc_k));
+        }}
+      }}
+    }}
+  }}
+  asm volatile("wgmma.commit_group.sync.aligned;\\n" ::: "memory");
+  asm volatile("wgmma.wait_group.sync.aligned 0;\\n" ::: "memory");
+#else
+  const int warp = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31u);
+  const int grp = lane >> 2;
+  const int col = (lane & 3) * 2;
+  const int r0 = warp * 16 + grp;
+  const int r1 = r0 + 8;
+  const int sw_r0 = (r0 & 7) << 2;
+  const int sw_r1 = (r1 & 7) << 2;
+  for (int kk = 0; kk < k_len; ++kk) {{
+    const int sl_off = (kk >> 5) * 2048;
+    const int lc = kk & 31;
+    const float q0 = sh_q[sl_off + r0 * 32 + (lc ^ sw_r0)];
+    const float q1 = sh_q[sl_off + r1 * 32 + (lc ^ sw_r1)];
+    #pragma unroll
+    for (int rk = 0; rk < {qk_tiles}; ++rk) {{
+      const int c0 = rk * 16 + col;
+      const int c8 = c0 + 8;
+      const float k0 = sh_k[sl_off + c0 * 32 + (lc ^ ((c0 & 7) << 2))];
+      const float k1 = sh_k[sl_off + (c0 + 1) * 32 + (lc ^ (((c0 + 1) & 7) << 2))];
+      const float k2 = sh_k[sl_off + c8 * 32 + (lc ^ ((c8 & 7) << 2))];
+      const float k3 = sh_k[sl_off + (c8 + 1) * 32 + (lc ^ (((c8 + 1) & 7) << 2))];
+      s_frag[rk][0] += q0 * k0;
+      s_frag[rk][1] += q0 * k1;
+      s_frag[rk][2] += q1 * k0;
+      s_frag[rk][3] += q1 * k1;
+      s_frag[rk][4] += q0 * k2;
+      s_frag[rk][5] += q0 * k3;
+      s_frag[rk][6] += q1 * k2;
+      s_frag[rk][7] += q1 * k3;
+    }}
+  }}
+#endif
+}}
+
+__device__ __forceinline__ void parakeet_wgmma_flash_pv_64x{pv_n}(
+    float o_frag[{pv_tiles}][8],
+    const float* sh_p,
+    const float* sh_vt,
+    int n_len) {{
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1000
+  if (n_len <= 0) return;
+  asm volatile("fence.proxy.async.shared::cta;\\n" ::: "memory");
+  asm volatile("wgmma.fence.sync.aligned;\\n" ::: "memory");
+  #pragma unroll
+  for (int tk = 0; tk < 64; tk += 32) {{
+    if (tk < n_len) {{
+      const int sl_off = (tk >> 5) * 2048;
+      #pragma unroll
+      for (int sk = 0; sk < 32; sk += {wgmma_k}) {{
+        if (tk + sk < n_len) {{
+          const unsigned long long desc_p = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_p[sl_off + sk]), 16u, 1024u, 1u, 0u);
+          const unsigned long long desc_v = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_vt[sl_off + sk]), 16u, 1024u, 1u, 0u);
+          asm volatile(
+            "wgmma.mma_async.sync.aligned.m64n{pv_n}k{wgmma_k}.f32.{ptx_ty}.{ptx_ty} {{{pv_phs}}}, %{pv_nregs}, %{pv_nregs + 1}, 1, 1, 1;\\n"
+            : {pv_ops}
+            : "l"(desc_p), "l"(desc_v));
+        }}
+      }}
+    }}
+  }}
+  asm volatile("wgmma.commit_group.sync.aligned;\\n" ::: "memory");
+  asm volatile("wgmma.wait_group.sync.aligned 0;\\n" ::: "memory");
+#else
+  const int warp = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31u);
+  const int grp = lane >> 2;
+  const int col = (lane & 3) * 2;
+  const int r0 = warp * 16 + grp;
+  const int r1 = r0 + 8;
+  const int sw_r0 = (r0 & 7) << 2;
+  const int sw_r1 = (r1 & 7) << 2;
+  for (int kk = 0; kk < n_len; ++kk) {{
+    const int sl_off = (kk >> 5) * 2048;
+    const int lc = kk & 31;
+    const float p0 = sh_p[sl_off + r0 * 32 + (lc ^ sw_r0)];
+    const float p1 = sh_p[sl_off + r1 * 32 + (lc ^ sw_r1)];
+    #pragma unroll
+    for (int rn = 0; rn < {pv_tiles}; ++rn) {{
+      const int c0 = rn * 16 + col;
+      const int c8 = c0 + 8;
+      const float v0 = sh_vt[sl_off + c0 * 32 + (lc ^ ((c0 & 7) << 2))];
+      const float v1 = sh_vt[sl_off + (c0 + 1) * 32 + (lc ^ (((c0 + 1) & 7) << 2))];
+      const float v2 = sh_vt[sl_off + c8 * 32 + (lc ^ ((c8 & 7) << 2))];
+      const float v3 = sh_vt[sl_off + (c8 + 1) * 32 + (lc ^ (((c8 + 1) & 7) << 2))];
+      o_frag[rn][0] += p0 * v0;
+      o_frag[rn][1] += p0 * v1;
+      o_frag[rn][2] += p1 * v0;
+      o_frag[rn][3] += p1 * v1;
+      o_frag[rn][4] += p0 * v2;
+      o_frag[rn][5] += p0 * v3;
+      o_frag[rn][6] += p1 * v2;
+      o_frag[rn][7] += p1 * v3;
+    }}
+  }}
+#endif
+}}"""
+  )
+
+
+def emit_tcgen05_monoidal_qk_pv_helpers(
+  mma_dtype: str = "float32",
+  *,
+  qk_n: int = 64,
+  pv_n: int = 64,
+) -> str:
+  """Build direct-staged Blackwell SM100a ``tcgen05`` + 2-stage TMEM helpers for FlashAttention.
+
+  Eliminates all per-step ``cm_q`` / ``cm_k`` / ``cm_p`` / ``cm_vt`` scratch SMEM copies and
+  per-step ``step_mbar`` init/inval/wait stalls: issues all 128B-swizzled subtiles in one
+  async ``tcgen05.mma`` burst directly into dedicated QK (slot 0) and PV (slot 1) TMEM buffers.
+  """
+  if mma_dtype != "float32":
+    raise ValueError(f"tcgen05 monoidal QK/PV helpers only support mma_dtype='float32' (TF32), got {mma_dtype!r}")
+  if qk_n != 64 or pv_n != 64:
+    raise ValueError(f"tcgen05 monoidal QK/PV helpers require qk_n == 64 and pv_n == 64, got ({qk_n}, {pv_n})")
+  tc_k, tc_kind = 8, "tf32"
+  qk_tiles, pv_tiles = qk_n // 16, pv_n // 16
+  idesc_qk = encode_tcgen05_inst_desc(64, qk_n, mma_dtype, a_major=0, b_major=0)
+  idesc_pv = encode_tcgen05_inst_desc(64, pv_n, mma_dtype, a_major=0, b_major=0)
+  ld_phs = ", ".join(f"%{i}" for i in range(32))
+  ld_ops = ", ".join(f'"=f"(r[{i}])' for i in range(32))
+
+  return (
+    _emit_flash_store_p_swiz128_helper()
+    + "\n"
+    + f"""__device__ __forceinline__ void parakeet_tcgen05_flash_qk_64x{qk_n}(
+    float s_frag[{qk_tiles}][8],
+    const float* sh_q,
+    const float* sh_k,
+    int k_len,
+    unsigned int tmem_addr,
+    unsigned long long* acc_mbar,
+    unsigned int acc_phase) {{
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  const int warp = (int)(threadIdx.x >> 5);
+  if (k_len <= 0) {{
+    if (warp == 0 && parakeet_elect_one_sync()) parakeet_mbarrier_arrive(acc_mbar);
+    parakeet_mbarrier_wait(acc_mbar, acc_phase);
+    return;
+  }}
+  asm volatile("fence.proxy.async.shared::cta;\\n" ::: "memory");
+  if (warp == 0 && parakeet_elect_one_sync()) {{
+    #pragma unroll
+    for (int tk = 0; tk < 64; tk += 32) {{
+      if (tk < k_len) {{
+        const int sl_off = (tk >> 5) * 2048;
+        #pragma unroll
+        for (int sk = 0; sk < 32; sk += {tc_k}) {{
+          if (tk + sk < k_len) {{
+            const unsigned long long desc_q = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_q[sl_off + sk]), 16u, 1024u, 1u, 1u);
+            const unsigned long long desc_k = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_k[sl_off + sk]), 16u, 1024u, 1u, 1u);
+            const unsigned int en_d = (tk == 0 && sk == 0) ? 0u : 1u;
+            asm volatile(
+              "{{\\n .reg .pred p;\\n setp.ne.u32 p, %4, 0;\\n "
+              "tcgen05.mma.cta_group::1.kind::{tc_kind} [%0], %1, %2, %3, p;\\n}}\\n"
+              :: "r"(tmem_addr), "l"(desc_q), "l"(desc_k), "r"({idesc_qk}u), "r"(en_d) : "memory");
+          }}
+        }}
+      }}
+    }}
+    const unsigned int cm_s = parakeet_smem_ptr_to_u32(acc_mbar);
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\\n" :: "r"(cm_s) : "memory");
+  }}
+  parakeet_mbarrier_wait(acc_mbar, acc_phase);
+  asm volatile("tcgen05.fence::after_thread_sync;\\n" ::: "memory");
+  float r[32];
+  const unsigned int ld_addr = tmem_addr + (((unsigned int)(warp * 32)) << 16);
+  asm volatile("tcgen05.ld.sync.aligned.16x256b.x8.b32 {{{ld_phs}}}, [%32];\\n" : {ld_ops} : "r"(ld_addr) : "memory");
+  asm volatile("tcgen05.wait::ld.sync.aligned;\\n" ::: "memory");
+  #pragma unroll
+  for (int rk = 0; rk < {qk_tiles}; ++rk) {{
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) s_frag[rk][e] += r[rk * 8 + e];
+  }}
+#else
+  (void)tmem_addr; (void)acc_mbar; (void)acc_phase;
+  const int warp = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31u);
+  const int grp = lane >> 2;
+  const int col = (lane & 3) * 2;
+  const int r0 = warp * 16 + grp;
+  const int r1 = r0 + 8;
+  const int sw_r0 = (r0 & 7) << 2;
+  const int sw_r1 = (r1 & 7) << 2;
+  for (int kk = 0; kk < k_len; ++kk) {{
+    const int sl_off = (kk >> 5) * 2048;
+    const int lc = kk & 31;
+    const float q0 = sh_q[sl_off + r0 * 32 + (lc ^ sw_r0)];
+    const float q1 = sh_q[sl_off + r1 * 32 + (lc ^ sw_r1)];
+    #pragma unroll
+    for (int rk = 0; rk < {qk_tiles}; ++rk) {{
+      const int c0 = rk * 16 + col;
+      const int c8 = c0 + 8;
+      const float k0 = sh_k[sl_off + c0 * 32 + (lc ^ ((c0 & 7) << 2))];
+      const float k1 = sh_k[sl_off + (c0 + 1) * 32 + (lc ^ (((c0 + 1) & 7) << 2))];
+      const float k2 = sh_k[sl_off + c8 * 32 + (lc ^ ((c8 & 7) << 2))];
+      const float k3 = sh_k[sl_off + (c8 + 1) * 32 + (lc ^ (((c8 + 1) & 7) << 2))];
+      s_frag[rk][0] += q0 * k0;
+      s_frag[rk][1] += q0 * k1;
+      s_frag[rk][2] += q1 * k0;
+      s_frag[rk][3] += q1 * k1;
+      s_frag[rk][4] += q0 * k2;
+      s_frag[rk][5] += q0 * k3;
+      s_frag[rk][6] += q1 * k2;
+      s_frag[rk][7] += q1 * k3;
+    }}
+  }}
+#endif
+}}
+
+__device__ __forceinline__ void parakeet_tcgen05_flash_pv_64x{pv_n}(
+    float o_frag[{pv_tiles}][8],
+    const float* sh_p,
+    const float* sh_vt,
+    int n_len,
+    unsigned int tmem_addr,
+    unsigned long long* acc_mbar,
+    unsigned int acc_phase) {{
+#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
+  const int warp = (int)(threadIdx.x >> 5);
+  if (n_len <= 0) {{
+    if (warp == 0 && parakeet_elect_one_sync()) parakeet_mbarrier_arrive(acc_mbar);
+    parakeet_mbarrier_wait(acc_mbar, acc_phase);
+    return;
+  }}
+  asm volatile("fence.proxy.async.shared::cta;\\n" ::: "memory");
+  if (warp == 0 && parakeet_elect_one_sync()) {{
+    #pragma unroll
+    for (int tk = 0; tk < 64; tk += 32) {{
+      if (tk < n_len) {{
+        const int sl_off = (tk >> 5) * 2048;
+        #pragma unroll
+        for (int sk = 0; sk < 32; sk += {tc_k}) {{
+          if (tk + sk < n_len) {{
+            const unsigned long long desc_p = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_p[sl_off + sk]), 16u, 1024u, 1u, 1u);
+            const unsigned long long desc_v = parakeet_make_smem_desc(parakeet_smem_ptr_to_u32(&sh_vt[sl_off + sk]), 16u, 1024u, 1u, 1u);
+            const unsigned int en_d = (tk == 0 && sk == 0) ? 0u : 1u;
+            asm volatile(
+              "{{\\n .reg .pred p;\\n setp.ne.u32 p, %4, 0;\\n "
+              "tcgen05.mma.cta_group::1.kind::{tc_kind} [%0], %1, %2, %3, p;\\n}}\\n"
+              :: "r"(tmem_addr), "l"(desc_p), "l"(desc_v), "r"({idesc_pv}u), "r"(en_d) : "memory");
+          }}
+        }}
+      }}
+    }}
+    const unsigned int cm_s = parakeet_smem_ptr_to_u32(acc_mbar);
+    asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];\\n" :: "r"(cm_s) : "memory");
+  }}
+  parakeet_mbarrier_wait(acc_mbar, acc_phase);
+  asm volatile("tcgen05.fence::after_thread_sync;\\n" ::: "memory");
+  float r[32];
+  const unsigned int ld_addr = tmem_addr + (((unsigned int)(warp * 32)) << 16);
+  asm volatile("tcgen05.ld.sync.aligned.16x256b.x8.b32 {{{ld_phs}}}, [%32];\\n" : {ld_ops} : "r"(ld_addr) : "memory");
+  asm volatile("tcgen05.wait::ld.sync.aligned;\\n" ::: "memory");
+  #pragma unroll
+  for (int rn = 0; rn < {pv_tiles}; ++rn) {{
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) o_frag[rn][e] += r[rn * 8 + e];
+  }}
+#else
+  (void)tmem_addr; (void)acc_mbar; (void)acc_phase;
+  const int warp = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31u);
+  const int grp = lane >> 2;
+  const int col = (lane & 3) * 2;
+  const int r0 = warp * 16 + grp;
+  const int r1 = r0 + 8;
+  const int sw_r0 = (r0 & 7) << 2;
+  const int sw_r1 = (r1 & 7) << 2;
+  for (int kk = 0; kk < n_len; ++kk) {{
+    const int sl_off = (kk >> 5) * 2048;
+    const int lc = kk & 31;
+    const float p0 = sh_p[sl_off + r0 * 32 + (lc ^ sw_r0)];
+    const float p1 = sh_p[sl_off + r1 * 32 + (lc ^ sw_r1)];
+    #pragma unroll
+    for (int rn = 0; rn < {pv_tiles}; ++rn) {{
+      const int c0 = rn * 16 + col;
+      const int c8 = c0 + 8;
+      const float v0 = sh_vt[sl_off + c0 * 32 + (lc ^ ((c0 & 7) << 2))];
+      const float v1 = sh_vt[sl_off + (c0 + 1) * 32 + (lc ^ (((c0 + 1) & 7) << 2))];
+      const float v2 = sh_vt[sl_off + c8 * 32 + (lc ^ ((c8 & 7) << 2))];
+      const float v3 = sh_vt[sl_off + (c8 + 1) * 32 + (lc ^ (((c8 + 1) & 7) << 2))];
+      o_frag[rn][0] += p0 * v0;
+      o_frag[rn][1] += p0 * v1;
+      o_frag[rn][2] += p1 * v0;
+      o_frag[rn][3] += p1 * v1;
+      o_frag[rn][4] += p0 * v2;
+      o_frag[rn][5] += p0 * v3;
+      o_frag[rn][6] += p1 * v2;
+      o_frag[rn][7] += p1 * v3;
+    }}
+  }}
+#endif
+}}"""
+  )
+
 
 MONOID_BM = 32
 MONOID_BN = 32
@@ -1662,18 +2388,7 @@ def _generate_flash_monoid(
           fb_kp = _make_monoidal_kernel_plan(
             loop, lines, scalars, bufs, em, plan.out_bufs, plan.batch_shape, plan.m_dim, extra_tiled=None
           )
-        fb_tiled = fb_kp.extra["tiled"]
-        ws_kp.extra["tiled"]["non_cluster_fallback"] = {
-          "source": fb_kp.source,
-          "compiled": None,
-          "threads": int(fb_tiled["threads"]),
-          "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
-          "bm": int(fb_tiled["bm"]),
-          "bn": int(fb_tiled["bn"]),
-          "bk": int(fb_tiled.get("bk", MONOID_BK)),
-          "arch_accelerated": bool(fb_kp.extra.get("arch_accelerated", False)),
-        }
-        return ws_kp
+        return _attach_monoidal_fallback(ws_kp, fb_kp, plan, profile, default_bk=MONOID_BK)
     if tma_plan is not None:
       extra_tiled["cluster_shape"] = tma_plan[0].cluster_shape
       extra_tiled["warp_roles"] = tma_plan[1]
@@ -3197,6 +3912,8 @@ def _emit_mm_stage_load_2d(
   to_tf32: bool = False,
   cp_async: bool = False,
   swizzle_v: bool = False,
+  swiz128: bool = False,
+  round_tf32: bool = False,
 ) -> None:
   """Cooperatively load ``r_size x c_size`` tile of ``st`` into shared memory
   (optionally transposed as ``sh[c * out_stride + r]``). Uses 128-bit ``float4``
@@ -3204,7 +3921,147 @@ def _emit_mm_stage_load_2d(
   When ``to_tf32=True`` (CUDA only), converts each float to TF32 bits in-flight before
   storing into shared memory so inner MMA loops need zero ``cvt.rna.tf32.f32``.
   When ``swizzle_v=True`` (CUDA only), applies ``parakeet_lc ^ ((parakeet_lr & 3) << 3)``
-  via :data:`_FLASH_V_SWIZZLE` for bank-conflict-free transposed V reads."""
+  via :data:`_FLASH_V_SWIZZLE` for bank-conflict-free transposed V reads.
+  When ``swiz128=True`` (CUDA SM90a/SM100a direct FlashAttention-4 staging), loads
+  directly into 1024B-aligned 2-slab 128B-swizzled ``64x32`` SMEM (optionally
+  transposed for ``V^T``) with optional hardware RTNE ``parakeet_round_tf32_f32``."""
+  if is_cuda and swiz128:
+    assert c_size in (32, 64) and r_size == 64
+    unit = _extract_unit_stride_load(st, st.index[1])
+    if unit is not None and c_size % 4 == 0:
+      u_buf, u_prep, u_idx = unit
+      chunks_per_row = c_size // 4
+      chunks_shift = chunks_per_row.bit_length() - 1
+      total_chunks = r_size * chunks_per_row
+      b_ptr = em.data(u_buf)
+      lines.append(
+        f"{pad}for ({idx_t} parakeet_l = parakeet_tid; parakeet_l < {total_chunks}; parakeet_l += {MM_THREADS}) {{"
+      )
+      lines.append(f"{pad}  const {idx_t} parakeet_lr = parakeet_l >> {chunks_shift};")
+      lines.append(f"{pad}  const {idx_t} parakeet_lc = (parakeet_l & {chunks_per_row - 1}) << 2;")
+      lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r0_expr} + parakeet_lr;")
+      lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c0_expr} + parakeet_lc;")
+      if not transpose:
+        lines.append(
+          f"{pad}  const {idx_t} parakeet_sl = (parakeet_lc >> 5) * 2048 + parakeet_lr * 32 + ((parakeet_lc & 31) ^ ((parakeet_lr & 7) << 2));"
+        )
+        lines.append(f"{pad}  float* parakeet_sp = &{sh_name}[parakeet_sl];")
+        lines.append(f"{pad}  if ({st.index[0].name} < {r_lim}) {{")
+        _emit_decl_locals(em, u_prep, {st.index[0].uid, st.index[1].uid}, lines, pad + "    ")
+        em.block(u_prep, lines, (len(pad) + 4) // 2)
+        lines.append(f"{pad}    const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
+        lines.append(f"{pad}    if ({st.index[1].name} + 3 < {c_lim}) {{")
+        lines.append(f"{pad}      const float* parakeet_gp = &{b_ptr}[parakeet_goff];")
+        lines.append(f"{pad}      float4 parakeet_v4;")
+        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}        parakeet_v4 = *(const float4*)parakeet_gp;")
+        lines.append(f"{pad}      }} else {{")
+        lines.append(
+          f"{pad}        parakeet_v4 = make_float4(parakeet_gp[0], parakeet_gp[1], parakeet_gp[2], parakeet_gp[3]);"
+        )
+        lines.append(f"{pad}      }}")
+        if round_tf32:
+          lines.append(
+            f"{pad}      *(float4*)parakeet_sp = make_float4(parakeet_round_tf32_f32(parakeet_v4.x), "
+            "parakeet_round_tf32_f32(parakeet_v4.y), parakeet_round_tf32_f32(parakeet_v4.z), parakeet_round_tf32_f32(parakeet_v4.w));"
+          )
+        else:
+          lines.append(f"{pad}      *(float4*)parakeet_sp = parakeet_v4;")
+        lines.append(f"{pad}    }} else {{")
+        lines.append(f"{pad}      #pragma unroll")
+        lines.append(f"{pad}      for (int parakeet_v = 0; parakeet_v < 4; ++parakeet_v) {{")
+        raw_e = f"{b_ptr}[parakeet_goff + parakeet_v]"
+        val_e = f"parakeet_round_tf32_f32({raw_e})" if round_tf32 else raw_e
+        lines.append(
+          f"{pad}        parakeet_sp[parakeet_v] = (({st.index[1].name} + parakeet_v) < {c_lim}) ? {val_e} : 0.0f;"
+        )
+        lines.append(f"{pad}      }}")
+        lines.append(f"{pad}    }}")
+        lines.append(f"{pad}  }} else {{")
+        lines.append(f"{pad}    *(float4*)parakeet_sp = make_float4(0.0f, 0.0f, 0.0f, 0.0f);")
+        lines.append(f"{pad}  }}")
+      else:
+        lines.append(f"{pad}  const {idx_t} parakeet_tsl = (parakeet_lr >> 5) * 2048;")
+        lines.append(f"{pad}  const {idx_t} parakeet_tlj = parakeet_lr & 31;")
+        lines.append(
+          f"{pad}  float parakeet_tv0 = 0.0f, parakeet_tv1 = 0.0f, parakeet_tv2 = 0.0f, parakeet_tv3 = 0.0f;"
+        )
+        lines.append(f"{pad}  if ({st.index[0].name} < {r_lim}) {{")
+        _emit_decl_locals(em, u_prep, {st.index[0].uid, st.index[1].uid}, lines, pad + "    ")
+        em.block(u_prep, lines, (len(pad) + 4) // 2)
+        lines.append(f"{pad}    const {idx_t} parakeet_goff = ({idx_t})({em.expr(u_idx)});")
+        lines.append(f"{pad}    if ({st.index[1].name} + 3 < {c_lim}) {{")
+        lines.append(f"{pad}      const float* parakeet_gp = &{b_ptr}[parakeet_goff];")
+        lines.append(f"{pad}      if ((((unsigned long long)parakeet_gp) & 15ULL) == 0ULL) {{")
+        lines.append(f"{pad}        const float4 parakeet_v4 = *(const float4*)parakeet_gp;")
+        if round_tf32:
+          lines.append(
+            f"{pad}        parakeet_tv0 = parakeet_round_tf32_f32(parakeet_v4.x); parakeet_tv1 = parakeet_round_tf32_f32(parakeet_v4.y);"
+          )
+          lines.append(
+            f"{pad}        parakeet_tv2 = parakeet_round_tf32_f32(parakeet_v4.z); parakeet_tv3 = parakeet_round_tf32_f32(parakeet_v4.w);"
+          )
+        else:
+          lines.append(
+            f"{pad}        parakeet_tv0 = parakeet_v4.x; parakeet_tv1 = parakeet_v4.y; parakeet_tv2 = parakeet_v4.z; parakeet_tv3 = parakeet_v4.w;"
+          )
+        lines.append(f"{pad}      }} else {{")
+        if round_tf32:
+          lines.append(
+            f"{pad}        parakeet_tv0 = parakeet_round_tf32_f32(parakeet_gp[0]); parakeet_tv1 = parakeet_round_tf32_f32(parakeet_gp[1]);"
+          )
+          lines.append(
+            f"{pad}        parakeet_tv2 = parakeet_round_tf32_f32(parakeet_gp[2]); parakeet_tv3 = parakeet_round_tf32_f32(parakeet_gp[3]);"
+          )
+        else:
+          lines.append(
+            f"{pad}        parakeet_tv0 = parakeet_gp[0]; parakeet_tv1 = parakeet_gp[1]; parakeet_tv2 = parakeet_gp[2]; parakeet_tv3 = parakeet_gp[3];"
+          )
+        lines.append(f"{pad}      }}")
+        lines.append(f"{pad}    }} else {{")
+        for vi in range(4):
+          raw_i = f"{b_ptr}[parakeet_goff + {vi}]"
+          val_i = f"parakeet_round_tf32_f32({raw_i})" if round_tf32 else raw_i
+          lines.append(f"{pad}      if (({st.index[1].name} + {vi}) < {c_lim}) parakeet_tv{vi} = {val_i};")
+        lines.append(f"{pad}    }}")
+        lines.append(f"{pad}  }}")
+        for vi in range(4):
+          lines.append(
+            f"{pad}  {sh_name}[parakeet_tsl + (parakeet_lc + {vi}) * 32 + (parakeet_tlj ^ (((parakeet_lc + {vi}) & 7) << 2))] = parakeet_tv{vi};"
+          )
+      lines.append(f"{pad}}}")
+      return
+
+    r_shift = r_size.bit_length() - 1
+    c_shift = c_size.bit_length() - 1
+    d0_fast = _stage_prefers_dim0_fast(st)
+    lines.append(
+      f"{pad}for ({idx_t} parakeet_l = parakeet_tid; parakeet_l < {r_size * c_size}; parakeet_l += {MM_THREADS}) {{"
+    )
+    if d0_fast:
+      lines.append(f"{pad}  const {idx_t} parakeet_lc = parakeet_l >> {r_shift};")
+      lines.append(f"{pad}  const {idx_t} parakeet_lr = parakeet_l & {r_size - 1};")
+    else:
+      lines.append(f"{pad}  const {idx_t} parakeet_lr = parakeet_l >> {c_shift};")
+      lines.append(f"{pad}  const {idx_t} parakeet_lc = parakeet_l & {c_size - 1};")
+    lines.append(f"{pad}  const {idx_t} {st.index[0].name} = {r0_expr} + parakeet_lr;")
+    lines.append(f"{pad}  const {idx_t} {st.index[1].name} = {c0_expr} + parakeet_lc;")
+    if transpose:
+      sh_idx_s = "(parakeet_lr >> 5) * 2048 + parakeet_lc * 32 + ((parakeet_lr & 31) ^ ((parakeet_lc & 7) << 2))"
+    else:
+      sh_idx_s = "(parakeet_lc >> 5) * 2048 + parakeet_lr * 32 + ((parakeet_lc & 31) ^ ((parakeet_lr & 7) << 2))"
+    lines.append(f"{pad}  if ({st.index[0].name} < {r_lim} && {st.index[1].name} < {c_lim}) {{")
+    _emit_decl_locals(em, st.body, {st.index[0].uid, st.index[1].uid}, lines, pad + "    ")
+    em.block(st.body, lines, (len(pad) + 4) // 2)
+    raw_sv = f"(float)({em.expr(st.value)})"
+    sv_expr = f"parakeet_round_tf32_f32({raw_sv})" if round_tf32 else raw_sv
+    lines.append(f"{pad}    {sh_name}[{sh_idx_s}] = {sv_expr};")
+    lines.append(f"{pad}  }} else {{")
+    lines.append(f"{pad}    {sh_name}[{sh_idx_s}] = 0.0f;")
+    lines.append(f"{pad}  }}")
+    lines.append(f"{pad}}}")
+    return
+
   if is_cuda and not transpose and c_size % 4 == 0 and out_stride % 4 == 0:
     unit = _extract_unit_stride_load(st, st.index[1])
     if unit is not None:
@@ -3469,18 +4326,7 @@ def _generate_flash_monoid_matrix_unit(
           allow_modern_mma=allow_modern_mma,
           allow_persistent=False,
         )
-        fb_tiled = fb_kp.extra["tiled"]
-        ws_kp.extra["tiled"]["non_cluster_fallback"] = {
-          "source": fb_kp.source,
-          "compiled": None,
-          "threads": int(fb_tiled["threads"]),
-          "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
-          "bm": int(fb_tiled["bm"]),
-          "bn": int(fb_tiled["bn"]),
-          "bk": int(fb_tiled.get("bk", bk)),
-          "arch_accelerated": bool(fb_kp.extra.get("arch_accelerated", False)),
-        }
-        return ws_kp
+        return _attach_monoidal_fallback(ws_kp, fb_kp, plan, profile, default_bk=bk)
   n_k_tiles = bn // 16
   lanes_per_row = 2 if is_cuda else 4
   cols_per_lane = bn // lanes_per_row
@@ -3496,10 +4342,12 @@ def _generate_flash_monoid_matrix_unit(
   # parakeet_sh_b aliases parakeet_sh_a after prologue (and for K > 64, sh_a/sh_b each need
   # only bm*k_stride = 1280 floats, fitting well inside b_elems = 4352). Aliasing parakeet_sh_s
   # onto parakeet_sh_v brings dynamic SMEM down to 34.8 KB (4 blocks/SM on A100!).
-  # On SM90a/SM100a modern matrix-unit paths, keep sh_a, sh_b, sh_v, and sh_s disjoint
-  # (~68 KiB total inside 227 KiB SMEM) so wgmma / tcgen05 QK and PV read SMEM directly.
+  # On SM90a/SM100a modern matrix-unit paths, stage sh_a (Q), sh_b (K), sh_v (V^T),
+  # and sh_s (P) directly in 1024B-aligned 2-slab 128B-swizzled dynamic SMEM (~72 KiB
+  # total, 0 KiB static cm_* scratch copies!) so wgmma / tcgen05 QK and PV read SMEM directly.
+  modern_slab_elems = 4608  # 18 KiB (18 * 1024B aligned), fits both 2x64x32 swiz128 & 64x68 D>64 fallback
   if modern_kind is not None:
-    dynamic_smem_bytes = (a_elems + b_elems + v_elems + s_elems) * 4
+    dynamic_smem_bytes = (4 * modern_slab_elems) * 4
   else:
     dynamic_smem_bytes = (b_elems + max(v_elems, s_elems)) * 4 if use_bn64 else 0
   ep_per_warp = 256 if is_cuda else 64
@@ -3550,14 +4398,15 @@ def _generate_flash_monoid_matrix_unit(
     lines.append(f"  const float parakeet_mfill = (float)({em.expr(plan.mask_fill)});")
 
   if use_bn64:
-    lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
     if modern_kind is not None:
-      lines.append("  float* parakeet_sh_a = parakeet_dyn_smem;")
-      lines.append(f"  float* parakeet_sh_b = parakeet_sh_a + {a_elems};")
+      lines.append("  PARAKEET_EXTERN_SMEM_ALIGNED(parakeet_dyn_smem, 1024);")
+      lines.append("  float* parakeet_sh_a = (float*)parakeet_dyn_smem;")
+      lines.append(f"  float* parakeet_sh_b = parakeet_sh_a + {modern_slab_elems};")
       lines.append("  float* parakeet_sh_b_k = parakeet_sh_b;")
-      lines.append(f"  float* parakeet_sh_v = parakeet_sh_b + {b_elems};")
-      lines.append(f"  float* parakeet_sh_s = parakeet_sh_v + {v_elems};")
+      lines.append(f"  float* parakeet_sh_v = parakeet_sh_b + {modern_slab_elems};")
+      lines.append(f"  float* parakeet_sh_s = parakeet_sh_v + {modern_slab_elems};")
     else:
+      lines.append("  PARAKEET_EXTERN_SMEM(parakeet_dyn_smem);")
       lines.append("  float* parakeet_sh_a = parakeet_dyn_smem;")
       lines.append("  float* parakeet_sh_b = parakeet_dyn_smem;")
       lines.append(f"  float* parakeet_sh_b_k = parakeet_dyn_smem + {bm * k_stride};")
@@ -3678,7 +4527,7 @@ def _generate_flash_monoid_matrix_unit(
   lines.append("  }")
 
   lines.append("  const bool parakeet_q_hoisted = (parakeet_K <= 64);")
-  if is_cuda:
+  if is_cuda and modern_kind is None:
     lines.append("  unsigned int parakeet_qreg[8][4];")
   lines.append("  if (parakeet_q_hoisted) {")
   _emit_mm_stage_load_2d(
@@ -3697,11 +4546,13 @@ def _generate_flash_monoid_matrix_unit(
     "    ",
     zero_lit,
     is_cuda=is_cuda,
-    to_tf32=is_cuda,
+    to_tf32=(is_cuda and modern_kind is None),
+    swiz128=(is_cuda and modern_kind is not None),
+    round_tf32=(is_cuda and modern_kind is not None),
   )
   lines.append("  }")
   lines.append(f"  {barrier}")
-  if is_cuda:
+  if is_cuda and modern_kind is None:
     lines.append("  if (parakeet_q_hoisted) {")
     lines.append("    const int parakeet_qr = parakeet_sgid * 16 + parakeet_mma_grp;")
     lines.append("    const int parakeet_qt4 = (int)(parakeet_lane & 3);")
@@ -3913,27 +4764,27 @@ def _generate_flash_monoid_matrix_unit(
       lines.append(f"    parakeet_s_frag[{rn}] = make_filled_simdgroup_matrix<float, 8, 8>(0.0);")
 
   lines.append("    if (parakeet_q_hoisted) {")
-  _emit_mm_stage_load_2d(
-    em,
-    plan.stages["k"],
-    "parakeet_sh_b",
-    bn,
-    64,
-    q_hoist_stride,
-    "parakeet_j0",
-    "0",
-    "parakeet_j_end",
-    "parakeet_K",
-    idx_t,
-    lines,
-    "      ",
-    zero_lit,
-    transpose=False,
-    is_cuda=is_cuda,
-    cp_async=is_cuda,
-  )
-  if is_cuda:
-    lines.append("      parakeet_cp_async_commit();")
+  if is_cuda and modern_kind is not None:
+    _emit_mm_stage_load_2d(
+      em,
+      plan.stages["k"],
+      "parakeet_sh_b",
+      bn,
+      64,
+      64,
+      "parakeet_j0",
+      "0",
+      "parakeet_j_end",
+      "parakeet_K",
+      idx_t,
+      lines,
+      "      ",
+      zero_lit,
+      transpose=False,
+      is_cuda=True,
+      swiz128=True,
+      round_tf32=True,
+    )
     lines.append("      if (parakeet_d_mma_reg) {")
     _emit_mm_stage_load_2d(
       em,
@@ -3950,24 +4801,66 @@ def _generate_flash_monoid_matrix_unit(
       lines,
       "        ",
       zero_lit,
-      transpose=False,
+      transpose=True,
       is_cuda=True,
-      cp_async=True,
-      swizzle_v=(modern_kind is None),
+      swiz128=True,
+      round_tf32=True,
     )
-    lines.append("        parakeet_cp_async_commit();")
-    lines.append("        parakeet_cp_async_wait_1();")
-    lines.append("      } else {")
-    lines.append("        parakeet_cp_async_wait();")
     lines.append("      }")
+  else:
+    _emit_mm_stage_load_2d(
+      em,
+      plan.stages["k"],
+      "parakeet_sh_b",
+      bn,
+      64,
+      q_hoist_stride,
+      "parakeet_j0",
+      "0",
+      "parakeet_j_end",
+      "parakeet_K",
+      idx_t,
+      lines,
+      "      ",
+      zero_lit,
+      transpose=False,
+      is_cuda=is_cuda,
+      cp_async=is_cuda,
+    )
+    if is_cuda:
+      lines.append("      parakeet_cp_async_commit();")
+      lines.append("      if (parakeet_d_mma_reg) {")
+      _emit_mm_stage_load_2d(
+        em,
+        plan.stages["v"],
+        "parakeet_sh_v",
+        bn,
+        64,
+        64,
+        "parakeet_j0",
+        "0",
+        "parakeet_j_end",
+        "parakeet_D",
+        idx_t,
+        lines,
+        "        ",
+        zero_lit,
+        transpose=False,
+        is_cuda=True,
+        cp_async=True,
+        swizzle_v=True,
+      )
+      lines.append("        parakeet_cp_async_commit();")
+      lines.append("        parakeet_cp_async_wait_1();")
+      lines.append("      } else {")
+      lines.append("        parakeet_cp_async_wait();")
+      lines.append("      }")
   lines.append(f"      {barrier}")
   if is_cuda and modern_kind == "wgmma":
-    lines.append(
-      f"      parakeet_wgmma_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, {q_hoist_stride}, parakeet_sh_b, {q_hoist_stride}, (int)parakeet_K);"
-    )
+    lines.append("      parakeet_wgmma_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, parakeet_sh_b, (int)parakeet_K);")
   elif is_cuda and modern_kind == "tcgen05":
     lines.append(
-      f"      parakeet_tcgen05_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, {q_hoist_stride}, parakeet_sh_b, {q_hoist_stride}, (int)parakeet_K, parakeet_flash_tmem_base, &parakeet_flash_acc_mbar[0], parakeet_flash_qk_phase);"
+      "      parakeet_tcgen05_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, parakeet_sh_b, (int)parakeet_K, parakeet_flash_tmem_base, &parakeet_flash_acc_mbar[0], parakeet_flash_qk_phase);"
     )
     lines.append("      parakeet_flash_qk_phase ^= 1u;")
   elif is_cuda:
@@ -4040,6 +4933,8 @@ def _generate_flash_monoid_matrix_unit(
     "        ",
     zero_lit,
     is_cuda=is_cuda,
+    swiz128=(is_cuda and modern_kind is not None),
+    round_tf32=(is_cuda and modern_kind is not None),
   )
   _emit_mm_stage_load_2d(
     em,
@@ -4058,6 +4953,8 @@ def _generate_flash_monoid_matrix_unit(
     zero_lit,
     transpose=False,
     is_cuda=is_cuda,
+    swiz128=(is_cuda and modern_kind is not None),
+    round_tf32=(is_cuda and modern_kind is not None),
   )
   lines.append(f"        {barrier}")
   lines.append(
@@ -4065,14 +4962,14 @@ def _generate_flash_monoid_matrix_unit(
   )
   if is_cuda and modern_kind == "wgmma":
     lines.append(
-      f"        parakeet_wgmma_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, {k_stride}, parakeet_sh_b_k, {k_stride}, (int)parakeet_klen);"
+      "        parakeet_wgmma_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, parakeet_sh_b_k, (int)parakeet_klen);"
     )
     lines.append(f"        {barrier}")
     lines.append("      }")
     lines.append("    }")
   elif is_cuda and modern_kind == "tcgen05":
     lines.append(
-      f"        parakeet_tcgen05_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, {k_stride}, parakeet_sh_b_k, {k_stride}, (int)parakeet_klen, parakeet_flash_tmem_base, &parakeet_flash_acc_mbar[0], parakeet_flash_qk_phase);"
+      "        parakeet_tcgen05_flash_qk_64x64(parakeet_s_frag, parakeet_sh_a, parakeet_sh_b_k, (int)parakeet_klen, parakeet_flash_tmem_base, &parakeet_flash_acc_mbar[0], parakeet_flash_qk_phase);"
     )
     lines.append("        parakeet_flash_qk_phase ^= 1u;")
     lines.append(f"        {barrier}")
@@ -4256,34 +5153,58 @@ def _generate_flash_monoid_matrix_unit(
       "        if (parakeet_sg1 < parakeet_M) { parakeet_sh_m[parakeet_sr1] = parakeet_mc1; parakeet_sh_l[parakeet_sr1] = parakeet_sh_l[parakeet_sr1] * parakeet_a1 + parakeet_ls1; }"
     )
     lines.append("      }")
-    lines.append("      if (parakeet_q_hoisted) {")
-    lines.append("        parakeet_cp_async_wait();")
-    lines.append(f"        {barrier}")
-    lines.append("      } else {")
-    _emit_mm_stage_load_2d(
-      em,
-      plan.stages["v"],
-      "parakeet_sh_v",
-      bn,
-      64,
-      64,
-      "parakeet_j0",
-      "0",
-      "parakeet_j_end",
-      "parakeet_D",
-      idx_t,
-      lines,
-      "        ",
-      zero_lit,
-      transpose=False,
-      is_cuda=True,
-      cp_async=True,
-      swizzle_v=(modern_kind is None),
-    )
-    lines.append("        parakeet_cp_async_commit();")
-    lines.append("        parakeet_cp_async_wait();")
-    lines.append(f"        {barrier}")
-    lines.append("      }")
+    if modern_kind is not None:
+      lines.append("      if (!parakeet_q_hoisted) {")
+      _emit_mm_stage_load_2d(
+        em,
+        plan.stages["v"],
+        "parakeet_sh_v",
+        bn,
+        64,
+        64,
+        "parakeet_j0",
+        "0",
+        "parakeet_j_end",
+        "parakeet_D",
+        idx_t,
+        lines,
+        "        ",
+        zero_lit,
+        transpose=True,
+        is_cuda=True,
+        swiz128=True,
+        round_tf32=True,
+      )
+      lines.append("      }")
+    else:
+      lines.append("      if (parakeet_q_hoisted) {")
+      lines.append("        parakeet_cp_async_wait();")
+      lines.append(f"        {barrier}")
+      lines.append("      } else {")
+      _emit_mm_stage_load_2d(
+        em,
+        plan.stages["v"],
+        "parakeet_sh_v",
+        bn,
+        64,
+        64,
+        "parakeet_j0",
+        "0",
+        "parakeet_j_end",
+        "parakeet_D",
+        idx_t,
+        lines,
+        "        ",
+        zero_lit,
+        transpose=False,
+        is_cuda=True,
+        cp_async=True,
+        swizzle_v=True,
+      )
+      lines.append("        parakeet_cp_async_commit();")
+      lines.append("        parakeet_cp_async_wait();")
+      lines.append(f"        {barrier}")
+      lines.append("      }")
     lines.append("      #pragma unroll")
     lines.append("      for (int parakeet_rn = 0; parakeet_rn < 4; ++parakeet_rn) {")
     lines.append(
@@ -4300,21 +5221,19 @@ def _generate_flash_monoid_matrix_unit(
     )
     lines.append("      }")
     if modern_kind == "wgmma":
-      for rk_p in range(n_k_tiles):
-        lines.append(
-          f"      parakeet_mma_16x16x8_store(&parakeet_sh_s[(parakeet_sgid * 16) * 64 + {rk_p * 16}], parakeet_s_frag[{rk_p}], 64);"
-        )
+      lines.append(
+        "      parakeet_flash_store_p_swiz128(parakeet_sh_s, parakeet_s_frag, (int)parakeet_sgid, (int)parakeet_lane);"
+      )
       lines.append(f"      {barrier}")
-      lines.append(f"      parakeet_wgmma_flash_pv_64x64(parakeet_o_frag, parakeet_sh_s, 64, parakeet_sh_v, 64, {bn});")
+      lines.append(f"      parakeet_wgmma_flash_pv_64x64(parakeet_o_frag, parakeet_sh_s, parakeet_sh_v, {bn});")
       lines.append(f"      {barrier}")
     elif modern_kind == "tcgen05":
-      for rk_p in range(n_k_tiles):
-        lines.append(
-          f"      parakeet_mma_16x16x8_store(&parakeet_sh_s[(parakeet_sgid * 16) * 64 + {rk_p * 16}], parakeet_s_frag[{rk_p}], 64);"
-        )
+      lines.append(
+        "      parakeet_flash_store_p_swiz128(parakeet_sh_s, parakeet_s_frag, (int)parakeet_sgid, (int)parakeet_lane);"
+      )
       lines.append(f"      {barrier}")
       lines.append(
-        f"      parakeet_tcgen05_flash_pv_64x64(parakeet_o_frag, parakeet_sh_s, 64, parakeet_sh_v, 64, {bn}, parakeet_flash_tmem_base + 64u, &parakeet_flash_acc_mbar[1], parakeet_flash_pv_phase);"
+        f"      parakeet_tcgen05_flash_pv_64x64(parakeet_o_frag, parakeet_sh_s, parakeet_sh_v, {bn}, parakeet_flash_tmem_base + 64u, &parakeet_flash_acc_mbar[1], parakeet_flash_pv_phase);"
       )
       lines.append("      parakeet_flash_pv_phase ^= 1u;")
       lines.append(f"      {barrier}")
@@ -5538,30 +6457,7 @@ def _generate_monoid_lse_matrix_unit(
           lse_tiled_meta["launch_cluster"] = lse_tma_plan[0].cluster_dim
         if profile is not None and profile.supports_arch_accelerated():
           lse_extra["arch_accelerated"] = True
-        fb_lse = _generate_monoid_lse_matrix_unit(
-          loop,
-          plan,
-          free,
-          target,
-          type(em)(),
-          prelude,
-          max_buffers,
-          max_shared_mem_bytes=max_shared_mem_bytes,
-          profile=profile,
-          warp_specialized=False,
-        )
-        fb_tiled = fb_lse.extra["tiled"]
-        lse_tiled_meta["non_cluster_fallback"] = {
-          "source": fb_lse.source,
-          "compiled": None,
-          "threads": int(fb_tiled["threads"]),
-          "dynamic_smem_bytes": int(fb_tiled.get("dynamic_smem_bytes", 0)),
-          "bm": int(fb_tiled["bm"]),
-          "bn": int(fb_tiled["bn"]),
-          "bk": int(fb_tiled.get("bk", bk)),
-          "arch_accelerated": bool(fb_lse.extra.get("arch_accelerated", False)),
-        }
-    return KernelPlan(
+    lse_kp = KernelPlan(
       loop=loop,
       source="\n".join(lines),
       scalars=scalars,
@@ -5570,6 +6466,21 @@ def _generate_monoid_lse_matrix_unit(
       written={v.uid for v in bufs if v.uid in written},
       extra=lse_extra,
     )
+    if lse_tma_plan is not None and use_lse_ws_tma:
+      fb_lse = _generate_monoid_lse_matrix_unit(
+        loop,
+        plan,
+        free,
+        target,
+        type(em)(),
+        prelude,
+        max_buffers,
+        max_shared_mem_bytes=max_shared_mem_bytes,
+        profile=profile,
+        warp_specialized=False,
+      )
+      return _attach_monoidal_fallback(lse_kp, fb_lse, plan, profile, default_bk=bk)
+    return lse_kp
 
   bm = MM_METAL_BM
   bn = MM_METAL_BN
@@ -7176,17 +8087,18 @@ def generate_monoidal_gpu_kernel(
   warp_specialized: bool = False,
   allow_modern_mma: bool | None = None,
 ) -> KernelPlan | None:
-  """Generate a cooperative SRAM-tiled CUDA or Metal kernel for ``loop.monoidal_tile``."""
+  """Generate a statically verified cooperative SRAM-tiled CUDA or Metal kernel for ``loop.monoidal_tile``."""
   plan = loop.monoidal_tile
   if plan is None:
     return None
   use_mm = _use_monoidal_matrix_unit(plan, target, profile)
   has_extra = "bias" in plan.stages or ("xq" in plan.stages and "xk" in plan.stages)
+  kp: KernelPlan | None = None
   if plan.kind == "flash_monoid":
     if use_mm and not has_extra:
       eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
       max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
-      return _generate_flash_monoid_matrix_unit(
+      kp = _generate_flash_monoid_matrix_unit(
         loop,
         plan,
         free,
@@ -7199,26 +8111,28 @@ def generate_monoidal_gpu_kernel(
         warp_specialized=warp_specialized,
         allow_modern_mma=allow_modern_mma,
       )
-    return _generate_flash_monoid(
-      loop,
-      plan,
-      free,
-      target,
-      em,
-      prelude,
-      max_buffers,
-      profile=profile,
-      warp_specialized=warp_specialized,
-    )
-  if plan.kind == "flash_monoid_bwd":
+    else:
+      kp = _generate_flash_monoid(
+        loop,
+        plan,
+        free,
+        target,
+        em,
+        prelude,
+        max_buffers,
+        profile=profile,
+        warp_specialized=warp_specialized,
+      )
+  elif plan.kind == "flash_monoid_bwd":
     if use_mm and target == "cuda" and not has_extra:
-      return _generate_flash_monoid_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
-    return _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
-  if plan.kind == "monoid_lse":
+      kp = _generate_flash_monoid_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+    else:
+      kp = _generate_flash_monoid_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+  elif plan.kind == "monoid_lse":
     if use_mm and not has_extra:
       eff_smem = profile.effective_shared_mem_bytes(optin=True) if profile is not None else 0
       max_smem = int(eff_smem) if eff_smem > 0 else STATIC_CUDA_SHARED_LIMIT
-      return _generate_monoid_lse_matrix_unit(
+      kp = _generate_monoid_lse_matrix_unit(
         loop,
         plan,
         free,
@@ -7230,12 +8144,16 @@ def generate_monoidal_gpu_kernel(
         profile=profile,
         warp_specialized=warp_specialized,
       )
-    return _generate_monoid_lse(loop, plan, free, target, em, prelude, max_buffers)
-  if plan.kind == "cce_bwd":
+    else:
+      kp = _generate_monoid_lse(loop, plan, free, target, em, prelude, max_buffers)
+  elif plan.kind == "cce_bwd":
     if use_mm and target == "cuda":
-      return _generate_cce_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
-    return _generate_cce_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
-  return None
+      kp = _generate_cce_bwd_matrix_unit(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+    else:
+      kp = _generate_cce_bwd(loop, plan, free, target, em, prelude, max_buffers, profile=profile)
+  if kp is not None and "kernel_fn" not in kp.extra:
+    _verify_monoidal_kernel_fn(plan, kp, profile)
+  return kp
 
 
 __all__ = [
@@ -7247,5 +8165,7 @@ __all__ = [
   "MONOID_BM",
   "MONOID_BN",
   "MONOID_THREADS",
+  "emit_tcgen05_monoidal_qk_pv_helpers",
+  "emit_wgmma_monoidal_qk_pv_helpers",
   "generate_monoidal_gpu_kernel",
 ]

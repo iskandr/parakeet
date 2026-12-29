@@ -29,8 +29,8 @@ from .device import (
   merge_regions,
   untouched_regions,
 )
+from .kernel_lower_monoidal import generate_monoidal_gpu_kernel
 from .kernel_lower_tiled import BLOCK_THREADS, generate_tiled_gpu_kernel, tiled_num_blocks
-from .monoidal_gpu import generate_monoidal_gpu_kernel
 
 _MATH = {
     "sqrt": "sqrt", "exp": "exp", "exp2": "exp2", "log": "log", "log10": "log10", "log2": "log2",

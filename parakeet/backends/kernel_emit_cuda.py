@@ -1413,10 +1413,8 @@ def emit_cfamily_stmt(
 
   if isinstance(st, EpochBarrier):
     ep = epoch_params[st.barrier_param]
-    lines.append(
-      f"{pad}parakeet_grid_epoch_barrier({ep.arrive_ctr_name}, {ep.epoch_gen_name}, "
-      f"{st.n_ctas_expr}, &{st.local_epoch_var});"
-    )
+    bar_fn = "parakeet_grid_epoch_barrier_dual" if ep.dual_bank else "parakeet_grid_epoch_barrier"
+    lines.append(f"{pad}{bar_fn}({ep.arrive_ctr_name}, {ep.epoch_gen_name}, {st.n_ctas_expr}, &{st.local_epoch_var});")
     return
 
   if isinstance(st, MegakernelStage):
@@ -1445,6 +1443,14 @@ def emit_cfamily_stmt(
     return
 
   if isinstance(st, MegakernelTaskTape):
+    for hint in st.l2_pins:
+      lines.append(
+        f"{pad}parakeet_l2_prefetch_hint((const void*){hint.buf_name}_d, (long long)({int(hint.bytes_hint)}LL));"
+      )
+    for sc in st.scratch:
+      if sc.space == "smem" and sc.byte_size > 0:
+        lines.append(f"{pad}__align__(16) __shared__ unsigned char parakeet_scratch_{sc.name}[{int(sc.byte_size)}];")
+        lines.append(f"{pad}(void)parakeet_scratch_{sc.name};")
     for task in st.tasks:
       lines.append(f"{pad}/* Task {task.task_id} */")
       for wt in task.wait_deps:
@@ -1511,8 +1517,15 @@ def emit_cuda_kernel(
   else:
     lb = ""
 
+  needs_mk_helpers = any(isinstance(p, (EpochBarrierArg, PageCounterArg)) for p in fn.params)
+  eff_prelude = prelude
+  if needs_mk_helpers and "parakeet_grid_epoch_barrier_dual" not in prelude:
+    from .gpu_megakernel import emit_megakernel_sync_helpers
+
+    eff_prelude = prelude + "\n" + emit_megakernel_sync_helpers()
+
   lines: list[str] = [
-    prelude,
+    eff_prelude,
     f'extern "C" __global__ {lb}void {fn.name}({", ".join(param_decls)}) {{',
   ]
 
@@ -1558,6 +1571,7 @@ def emit_cuda_kernel_plan(
   """Verify and emit ``fn`` (plus any ``fallback_variant``) into a :class:`KernelPlan`."""
   source = emit_cuda_kernel(fn, em, prelude, verify=verify)
   plan_extra = dict(extra) if extra else {}
+  plan_extra["kernel_fn"] = fn
   if fn.fallback_variant is not None:
     fb_src = emit_cuda_kernel(fn.fallback_variant, em, prelude, verify=verify)
     tiled = plan_extra.setdefault("tiled", {})

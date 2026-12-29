@@ -62,11 +62,11 @@ from .kernel_lower_collectives import (
   generate_column_reduce_cuda_kernel,
   generate_warp_reduce_cuda_kernel,
 )
+from .kernel_lower_monoidal import generate_monoidal_gpu_kernel
 from .kernel_lower_tiled import (
   BLOCK_THREADS,
   generate_tiled_gpu_kernel,
 )
-from .monoidal_gpu import generate_monoidal_gpu_kernel
 from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
 
 BLOCK = 256
@@ -1237,6 +1237,7 @@ SIM_SHIM = r"""
 using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __device__ static
 #define __global__
+#define __launch_bounds__(...)
 #define __forceinline__ inline
 struct parakeet_dim3 { unsigned int x, y, z; };
 /* not thread_local: a process may load thousands of kernels, and there are only a few
@@ -1313,6 +1314,7 @@ SIM_SHIM_TILED = r"""
 using std::isnan; using std::isinf; using std::isfinite; using std::signbit;
 #define __device__ static
 #define __global__
+#define __launch_bounds__(...)
 #define __forceinline__ inline
 #define __shared__ static
 #define __align__(n) alignas(n)
@@ -2168,7 +2170,6 @@ class CudaPlanner(DevicePlanner):
       for s in ir.walk_stmts(loop.body)
       if isinstance(s, ir.Alloc) and s.stack and isinstance(s.count, ir.Const) and 1 <= int(s.count.value) <= 4096
     }
-    body: list[str] = []
     if gs is not None:
       gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
       if loop.split_slice_rows and gs_kind == "chunk" and isinstance(gs_w, ir.Var) and gs_w in scalars:
@@ -2192,22 +2193,45 @@ class CudaPlanner(DevicePlanner):
         )
         if ws_plan is not None:
           return ws_plan
-      em.block(gs_inner, body, 2)
-    else:
-      em.block(loop.body, body, 1)
-    params = ["long long parakeet_total", "long long parakeet_csize"]
-    params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
-    params += ["int* parakeet_flag", "long long* parakeet_info"]
-    if disjoint_ro:
-      params += [
-        f"{em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
-        if v.uid in written_set
-        else f"const {em.ctype(v.type.elt)}* __restrict__ {v.name}_d"
+
+    from ..ndtypes import Int64
+    from .kernel_emit_cuda import emit_cuda_kernel_plan
+    from .kernel_ir import (
+      AssignStmt,
+      BufferArg,
+      ErrorFlagArg,
+      GridStrideLoop,
+      IRStmtBlock,
+      KernelFn,
+      KernelParam,
+      KernelStmt,
+      LaunchContract,
+      ReturnGuard,
+      ScalarArg,
+      ScalarDecl,
+    )
+
+    kparams: list[KernelParam] = [
+      ScalarArg("parakeet_total", Int64, is_runtime_extent=True),
+      ScalarArg("parakeet_csize", Int64, is_runtime_extent=True),
+      *(ScalarArg(v.name, v.type, var=v) for v in scalars),
+      ErrorFlagArg("parakeet_error", flag_name="parakeet_flag", info_name="parakeet_info"),
+      *(
+        BufferArg(
+          v.name,
+          v.type.elt,
+          var=v,
+          written=(v.uid in written_set),
+          restrict=disjoint_ro,
+          const=(disjoint_ro and v.uid not in written_set),
+        )
         for v in bufs
-      ]
-    else:
-      params += [f"{em.ctype(v.type.elt)}* {v.name}_d" for v in bufs]
-    lines = [PRELUDE, 'extern "C" __global__ void parakeet_kernel(' + ",\n    ".join(params) + ") {"]
+      ),
+    ]
+    kparams_t = tuple(kparams)
+    local_decls: list[KernelStmt] = []
+    stack_buf_decls: list[tuple[ir.Var, int]] = []
+    kbody: list[KernelStmt] = []
     if gs is not None:
       gs_kind, gs_iv, gs_row, gs_w, gs_inner = gs
       gs_defined = defined_vars(gs_inner, into_parloops=True)
@@ -2219,45 +2243,58 @@ class CudaPlanner(DevicePlanner):
           continue
         if isinstance(v.type, BufType):
           if v.uid in stack_bufs:
-            lines.append(f"  {em.ctype(v.type.elt)} {v.name}_d[{stack_bufs[v.uid]}];")
+            stack_buf_decls.append((v, stack_bufs[v.uid]))
             continue
           raise Unsupported("it creates arrays inside the loop")
-        init = "false" if v.type.kind == "b" else "0"
-        lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
-      lines.append("  const long long parakeet_tid0 = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-      lines.append("  const long long parakeet_gstride = (long long)gridDim.x * blockDim.x;")
-      if gs_kind == "flat":
-        lines.append(
-          f"  for (long long {gs_iv.name} = parakeet_tid0; {gs_iv.name} < parakeet_total; {gs_iv.name} += parakeet_gstride) {{"
+        local_decls.append(ScalarDecl(v))
+      kbody.append(
+        GridStrideLoop(
+          kind=gs_kind,  # type: ignore[arg-type]
+          iv=gs_iv,
+          total_expr="parakeet_total",
+          row_var=gs_row,
+          width_expr=gs_w,
+          body=(IRStmtBlock(tuple(gs_inner)),),
         )
-      else:
-        assert gs_row is not None and gs_w is not None
-        w_c = em.expr(gs_w)
-        lines.append(
-          "  for (long long parakeet_flat = parakeet_tid0; parakeet_flat < parakeet_total; parakeet_flat += parakeet_gstride) {"
-        )
-        lines.append(f"    const long long {gs_row.name} = parakeet_cuda_floordiv(parakeet_flat, {w_c});")
-        lines.append(f"    const long long {gs_iv.name} = parakeet_flat - {gs_row.name} * ({w_c});")
-      lines += body
-      lines.append("  }")
-      lines.append("}")
+      )
     else:
-      lines.append(f"  const long long {loop.chunk.name} = (long long)blockIdx.x * blockDim.x + threadIdx.x;")
-      lines.append(f"  const long long {loop.start.name} = {loop.chunk.name} * parakeet_csize;")
-      lines.append(f"  if ({loop.start.name} >= parakeet_total) return;")
-      lines.append(f"  const long long {loop.stop.name} = min({loop.start.name} + parakeet_csize, parakeet_total);")
+      kbody.extend(
+        (
+          AssignStmt(
+            loop.chunk.name, "(long long)blockIdx.x * blockDim.x + threadIdx.x", decl_type="long long", const=True
+          ),
+          AssignStmt(loop.start.name, f"{loop.chunk.name} * parakeet_csize", decl_type="long long", const=True),
+          ReturnGuard(f"{loop.start.name} >= parakeet_total"),
+          AssignStmt(
+            loop.stop.name,
+            f"min({loop.start.name} + parakeet_csize, parakeet_total)",
+            decl_type="long long",
+            const=True,
+          ),
+        )
+      )
       for _uid, v in sorted(defined.items()):
         if v is loop.chunk or v is loop.start or v is loop.stop:
           continue
         if isinstance(v.type, BufType):
           if v.uid in stack_bufs:
-            lines.append(f"  {em.ctype(v.type.elt)} {v.name}_d[{stack_bufs[v.uid]}];")
+            stack_buf_decls.append((v, stack_bufs[v.uid]))
             continue
           raise Unsupported("it creates arrays inside the loop")
-        init = "false" if v.type.kind == "b" else "0"
-        lines.append(f"  {em.ctype(v.type)} {v.name} = {init};")
-      lines += body
-      lines.append("}")
+        kbody.append(ScalarDecl(v))
+      kbody.append(IRStmtBlock(tuple(loop.body)))
+
+    kfn = KernelFn(
+      name="parakeet_kernel",
+      params=kparams_t,
+      body=tuple(kbody),
+      launch_contract=LaunchContract.from_params(kparams_t, threads_per_block=256),
+      target=self.profile,
+      local_decls=tuple(local_decls),
+      stack_bufs=tuple(stack_buf_decls),
+      zero_trip_guarded=True,
+      use_launch_bounds=False,
+    )
     extra: dict = {}
     if approx_math:
       extra["approx_math"] = True
@@ -2265,14 +2302,54 @@ class CudaPlanner(DevicePlanner):
       extra["disjoint_ro"] = True
     if gs is not None:
       extra["grid_stride"] = True
-    return KernelPlan(
-      loop=loop,
-      source="\n".join(lines),
+    return emit_cuda_kernel_plan(
+      loop,
+      kfn,
+      em,
+      PRELUDE,
       scalars=scalars,
       bufs=bufs,
-      errors=em.errors,
       written=written_set,
       extra=extra,
+      verify=True,
+    )
+
+  def plan_iterative_megakernel(
+    self, for_loop: ir.ForRange, free: list[ir.Var], *, allow_megakernel: bool | None = None
+  ):
+    """Attempt Phase 2 persistent iterative megakernel lowering on verified KernelIR."""
+    from .kernel_lower_megakernel import lower_iterative_megakernel_ir
+
+    approx_math = bool(self.profile and self.profile.tensor_cores)
+    return lower_iterative_megakernel_ir(
+      for_loop,
+      free,
+      CudaEmitter(approx_math=approx_math),
+      PRELUDE,
+      profile=self.profile,
+      allow_megakernel=allow_megakernel,
+    )
+
+  def plan_task_tape_megakernel(
+    self,
+    stages: list[ir.ParLoop],
+    free: list[ir.Var],
+    *,
+    allow_megakernel: bool | None = None,
+    resident_scratch_bytes: int = 0,
+  ):
+    """Attempt Phase 3 fine-grained task-tape megakernel lowering on verified KernelIR."""
+    from .kernel_lower_megakernel import lower_task_tape_megakernel_ir
+
+    approx_math = bool(self.profile and self.profile.tensor_cores)
+    return lower_task_tape_megakernel_ir(
+      stages,
+      free,
+      CudaEmitter(approx_math=approx_math),
+      PRELUDE,
+      profile=self.profile,
+      allow_megakernel=allow_megakernel,
+      resident_scratch_bytes=resident_scratch_bytes,
     )
 
 

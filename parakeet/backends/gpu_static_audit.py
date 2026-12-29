@@ -433,8 +433,8 @@ def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
 
 
 def audit_megakernel_barriers() -> list[str]:
-  """Statically verify persistent megakernel epoch barriers pair GPU-scope acquire/release
-  fences with monotonic generation counters and explicit persistent residency clamping."""
+  """Statically verify persistent megakernel dual-bank epoch barriers and page-counter
+  barriers pair GPU-scope acquire/release fences with monotonic counters and residency clamps."""
   from . import gpu_megakernel as mk_mod
 
   errors: list[str] = []
@@ -445,6 +445,10 @@ def audit_megakernel_barriers() -> list[str]:
     errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing GPU-scope acquire load")
   if "atomicAdd(arrive_ctr" not in helper or "atomicExch(epoch_gen, next_gen)" not in helper:
     errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing atomic arrival/generation handoff")
+  if "parakeet_grid_epoch_barrier_dual" not in helper or "arrive_ctr[bank]" not in helper:
+    errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing dual-bank epoch barrier")
+  if "parakeet_page_signal" not in helper or "parakeet_page_wait" not in helper:
+    errors.append("gpu_megakernel.emit_persistent_epoch_barrier_helpers missing page-counter barrier helpers")
   sample = mk_mod.emit_persistent_iterative_megakernel("audit_mk", ["(void)parakeet_tid;"], max_resident_ctas=64)
   if "gridDim.x <= 64u" not in sample or "if (parakeet_cta >= parakeet_n_ctas) return;" not in sample:
     errors.append("gpu_megakernel.emit_persistent_iterative_megakernel missing persistent residency CTA clamp")
