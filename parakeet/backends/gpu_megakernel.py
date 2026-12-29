@@ -668,6 +668,65 @@ static __device__ __forceinline__ void parakeet_grid_epoch_barrier(
   }
   __syncthreads();
 }
+
+static __device__ __forceinline__ void parakeet_grid_epoch_barrier_dual(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+  __syncthreads();
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    unsigned int cur_ep = *local_epoch;
+    unsigned int bank = cur_ep & 1u;
+    unsigned int next_gen = cur_ep + 1u;
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+    unsigned int arrived = atomicAdd(&arrive_ctr[bank], 1u) + 1u;
+    if (arrived == n_ctas) {
+      atomicExch(&arrive_ctr[bank], 0u);
+      asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+      atomicExch(&epoch_gen[bank], next_gen);
+    } else {
+      unsigned int cur = 0u;
+      do {
+        asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n" : "=r"(cur) : "l"(&epoch_gen[bank]) : "memory");
+      } while (cur < next_gen);
+    }
+    *local_epoch = next_gen;
+  }
+  __syncthreads();
+}
+
+static __device__ __forceinline__ void parakeet_page_signal(
+    unsigned int* page_ctr,
+    unsigned int delta) {
+  asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+  atomicAdd(page_ctr, delta);
+}
+
+static __device__ __forceinline__ void parakeet_page_wait(
+    unsigned int* page_ctr,
+    unsigned int target) {
+  unsigned int cur = 0u;
+  do {
+    asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n" : "=r"(cur) : "l"(page_ctr) : "memory");
+  } while (cur < target);
+}
+
+static __device__ __forceinline__ void parakeet_l2_prefetch_hint(
+    const void* ptr,
+    long long nbytes) {
+#if __CUDA_ARCH__ >= 800
+  const unsigned char* p = (const unsigned char*)ptr;
+  const long long limit = nbytes < 4096LL ? nbytes : 4096LL;
+  for (long long off = (long long)threadIdx.x * 128LL; off < limit; off += (long long)blockDim.x * 128LL) {
+    const void* line = (const void*)(p + off);
+    asm volatile("prefetch.global.L2 [%0];\n" :: "l"(line));
+  }
+#else
+  (void)ptr;
+  (void)nbytes;
+#endif
+}
 #else
 #include <atomic>
 #if defined(_MSC_VER)
@@ -678,6 +737,10 @@ static inline void parakeet_grid_epoch_barrier(
     unsigned int* epoch_gen,
     unsigned int n_ctas,
     unsigned int* local_epoch) {
+#if defined(PARAKEET_SIM_CTA_SYNC)
+  PARAKEET_SIM_CTA_SYNC();
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+#endif
   unsigned int next_gen = (*local_epoch) + 1u;
   std::atomic_thread_fence(std::memory_order_acq_rel);
 #if defined(_MSC_VER)
@@ -702,6 +765,79 @@ static inline void parakeet_grid_epoch_barrier(
   }
 #endif
   *local_epoch = next_gen;
+#if defined(PARAKEET_SIM_CTA_SYNC)
+  }
+  PARAKEET_SIM_CTA_SYNC();
+#endif
+}
+
+static inline void parakeet_grid_epoch_barrier_dual(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+#if defined(PARAKEET_SIM_CTA_SYNC)
+  PARAKEET_SIM_CTA_SYNC();
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+#endif
+  unsigned int cur_ep = *local_epoch;
+  unsigned int bank = cur_ep & 1u;
+  unsigned int next_gen = cur_ep + 1u;
+  std::atomic_thread_fence(std::memory_order_acq_rel);
+#if defined(_MSC_VER)
+  unsigned int arrived = (unsigned int)_InterlockedIncrement((volatile long*)&arrive_ctr[bank]);
+  if (arrived == n_ctas) {
+    _InterlockedExchange((volatile long*)&arrive_ctr[bank], 0L);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    _InterlockedExchange((volatile long*)&epoch_gen[bank], (long)next_gen);
+  } else {
+    while ((unsigned int)_InterlockedOr((volatile long*)&epoch_gen[bank], 0L) < next_gen) {
+    }
+  }
+#else
+  unsigned int arrived = __atomic_fetch_add(&arrive_ctr[bank], 1u, __ATOMIC_ACQ_REL) + 1u;
+  if (arrived == n_ctas) {
+    __atomic_store_n(&arrive_ctr[bank], 0u, __ATOMIC_RELEASE);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    __atomic_store_n(&epoch_gen[bank], next_gen, __ATOMIC_RELEASE);
+  } else {
+    while (__atomic_load_n(&epoch_gen[bank], __ATOMIC_ACQUIRE) < next_gen) {
+    }
+  }
+#endif
+  *local_epoch = next_gen;
+#if defined(PARAKEET_SIM_CTA_SYNC)
+  }
+  PARAKEET_SIM_CTA_SYNC();
+#endif
+}
+
+static inline void parakeet_page_signal(
+    unsigned int* page_ctr,
+    unsigned int delta) {
+  std::atomic_thread_fence(std::memory_order_acq_rel);
+#if defined(_MSC_VER)
+  _InterlockedExchangeAdd((volatile long*)page_ctr, (long)delta);
+#else
+  __atomic_fetch_add(page_ctr, delta, __ATOMIC_ACQ_REL);
+#endif
+}
+
+static inline void parakeet_page_wait(
+    unsigned int* page_ctr,
+    unsigned int target) {
+#if defined(_MSC_VER)
+  while ((unsigned int)_InterlockedOr((volatile long*)page_ctr, 0L) < target) {
+  }
+#else
+  while (__atomic_load_n(page_ctr, __ATOMIC_ACQUIRE) < target) {
+  }
+#endif
+}
+
+static inline void parakeet_l2_prefetch_hint(const void* ptr, long long nbytes) {
+  (void)ptr;
+  (void)nbytes;
 }
 #endif
 """.lstrip()
@@ -760,6 +896,9 @@ def emit_persistent_iterative_megakernel(
   return "\n".join(lines) + "\n"
 
 
+emit_megakernel_sync_helpers = emit_persistent_epoch_barrier_helpers
+
+
 __all__ = [
   "MAX_MEGAKERNEL_NODES",
   "MAX_MEGAKERNEL_OPS",
@@ -769,6 +908,7 @@ __all__ = [
   "MegakernelPartitionPlan",
   "MegakernelRegion",
   "cuda_megakernel_mode",
+  "emit_megakernel_sync_helpers",
   "emit_persistent_epoch_barrier_helpers",
   "emit_persistent_iterative_megakernel",
   "evaluate_megakernel_fold",

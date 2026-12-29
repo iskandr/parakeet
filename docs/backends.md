@@ -240,12 +240,17 @@ Blackwell TMEM columns, `async_copy_kind`, `barrier_kind`, `supports_tma_store`,
   verified statically with `verify_kernel_ir`, NVRTC + `ptxas`, and numerically
   via lane-for-lane `PARAKEET_CUDA_SIMULATE=1` execution.
 * **TargetProfile persistent GPU megakernel fusion (`PARAKEET_CUDA_MEGAKERNEL=auto`):**
-  [`parakeet/backends/gpu_megakernel.py`](https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/gpu_megakernel.py)
-  plans persistent multi-stage GPU megakernels using per-architecture occupancy
-  limits (`cuda_sm_occupancy_limits`), global-memory epoch barriers
-  (`parakeet_epoch_barrier`), and static deadlock verification
-  (`audit_megakernel_barriers`) when folding chains of small GPU kernels beats
-  separate launch boundaries.
+  [`parakeet/backends/gpu_megakernel.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/gpu_megakernel.py)
+  and [`parakeet/backends/kernel_lower_megakernel.py`](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_megakernel.py)
+  plan and lower persistent multi-stage GPU megakernels directly onto verified
+  [`KernelIR`](https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_ir.py)
+  using per-architecture occupancy limits (`cuda_sm_occupancy_limits`),
+  dual-bank sense-reversing global epoch barriers
+  (`parakeet_grid_epoch_barrier_dual` for iterative loops), fine-grained
+  producer-consumer task-DAG page counters (`MegakernelTaskTape`,
+  `parakeet_page_signal`/`parakeet_page_wait`, `ResidentScratch`, `L2PinHint`),
+  mandatory runtime separate-launch fallback, and static deadlock/acyclicity
+  verification (`verify_kernel_ir` + `audit_megakernel_barriers`).
 
 ### Tensor Cores, `cp.async` SIMT tiling & `cublasLt` (`fp16` / `bf16` / TF32)
 

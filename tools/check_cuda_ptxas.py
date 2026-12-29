@@ -371,6 +371,62 @@ def _collect_sample_kernels(
             os.environ.pop("PARAKEET_CUDA_MODERN_MMA", None)
           else:
             os.environ["PARAKEET_CUDA_MODERN_MMA"] = prev_mm
+
+      # Exercise Phase 2 (dual-bank EpochBarrier iterative megakernel) & Phase 3 (PageCounterBarrier
+      # MegakernelTaskTape + ResidentScratch + L2PinHint) verified KernelIR emitters under real NVRTC + ptxas.
+      from parakeet.backends.kernel_lower_megakernel import (
+        lower_iterative_megakernel_ir,
+        lower_task_tape_megakernel_ir,
+      )
+      from parakeet.ndtypes import BufType, Float32
+      from parakeet.syntax import ir as _ir
+      from parakeet.syntax.ops import I as _I
+
+      _n = _ir.Var("n", _I)
+      _it = _ir.Var("it", _I)
+      _b0 = _ir.Var("buf0", BufType(Float32))
+      _b1 = _ir.Var("buf1", BufType(Float32))
+      _b2 = _ir.Var("buf2", BufType(Float32))
+
+      def _mk_copy_parloop(src_b: _ir.Var, dst_b: _ir.Var, tag: str) -> _ir.ParLoop:
+        c_v = _ir.Var(f"c_{tag}", _I)
+        s_v = _ir.Var(f"s_{tag}", _I)
+        e_v = _ir.Var(f"e_{tag}", _I)
+        i_v = _ir.Var(f"i_{tag}", _I)
+        body = [
+          _ir.ForRange(
+            i_v,
+            s_v,
+            e_v,
+            _ir.Const(1, _I),
+            [_ir.Store(dst_b, i_v, _ir.Prim("add", (_ir.Load(src_b, i_v), _ir.Const(1.0, Float32)), Float32))],
+            _ir.Scope(f"fl_{tag}"),
+          )
+        ]
+        return _ir.ParLoop(_n, _ir.Const(1, _I), c_v, s_v, e_v, body, _ir.Scope(f"pl_{tag}"))
+
+      _st0 = _mk_copy_parloop(_b0, _b1, "s0")
+      _st1 = _mk_copy_parloop(_b1, _b0, "s1")
+      _for_mk = _ir.ForRange(
+        _it, _ir.Const(0, _I), _ir.Const(8, _I), _ir.Const(1, _I), [_st0, _st1], _ir.Scope("mk_for")
+      )
+      _mk_iter = lower_iterative_megakernel_ir(
+        _for_mk, [_n, _b0, _b1], cuda_mod.CudaEmitter(), cuda_mod.PRELUDE, profile=dev.profile, allow_megakernel=True
+      )
+      if _mk_iter is not None:
+        cuda_sources.append(("megakernel_iterative_epoch", _mk_iter.source))
+      _st2 = _mk_copy_parloop(_b1, _b2, "s2")
+      _mk_tape = lower_task_tape_megakernel_ir(
+        [_st0, _st2],
+        [_n, _b0, _b1, _b2],
+        cuda_mod.CudaEmitter(),
+        cuda_mod.PRELUDE,
+        profile=dev.profile,
+        allow_megakernel=True,
+        resident_scratch_bytes=1024,
+      )
+      if _mk_tape is not None:
+        cuda_sources.append(("megakernel_task_tape", _mk_tape.source))
     cuda_by_arch[arch] = cuda_sources
     ptx_by_arch[arch] = ptx_plans
 

@@ -303,3 +303,232 @@ def test_mismatched_loop_trip_count_rejected_even_when_forced():
     assert len(plan.regions) == 2
     assert plan.total_launches_before == 11
     assert plan.total_launches_after == 2  # n0 folds its own 10 iters -> 1, n1 stays 1 (never drops 9 iters!)
+
+
+@_SKIP_NON_POSIX
+def test_kernel_ir_phase2_iterative_dual_bank_megakernel_sim_parity(tmp_path):
+  """Phase 2 (#752 / #761 Step 1E): lower a 2-stage 1D Jacobi iterative ForRange loop directly
+  through verified KernelIR (EpochBarrierArg(dual_bank=True) + MegakernelStage + EpochBarrier +
+  has_runtime_separate_fallback=True) and execute concurrently across 4 CTAs x 16 threads = 64 threads."""
+  from parakeet.backends.cuda import PRELUDE, CudaEmitter
+  from parakeet.backends.kernel_ir import EpochBarrier, EpochBarrierArg, MegakernelStage
+  from parakeet.backends.kernel_lower_megakernel import execute_megakernel_ir_sim, lower_iterative_megakernel_ir
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+  from parakeet.ndtypes import BufType, Float64
+  from parakeet.syntax import ir
+  from parakeet.syntax.ops import I
+
+  n_v = ir.Var("n", I)
+  it_v = ir.Var("it", I)
+  iters_v = ir.Var("iters", I)
+  src_b = ir.Var("src", BufType(Float64))
+  dst_b = ir.Var("dst", BufType(Float64))
+
+  def _jacobi_stage(in_b: ir.Var, out_b: ir.Var, tag: str) -> ir.ParLoop:
+    c_v, s_v, e_v, i_v = ir.Var(f"c_{tag}", I), ir.Var(f"s_{tag}", I), ir.Var(f"e_{tag}", I), ir.Var(f"i_{tag}", I)
+    interior = ir.Prim(
+      "and",
+      (
+        ir.Prim("gt", (i_v, ir.Const(0, I)), ir.Bool),
+        ir.Prim("lt", (i_v, ir.Prim("sub", (n_v, ir.Const(1, I)), I)), ir.Bool),
+      ),
+      ir.Bool,
+    )
+    im1 = ir.Prim("sub", (i_v, ir.Const(1, I)), I)
+    ip1 = ir.Prim("add", (i_v, ir.Const(1, I)), I)
+    val = ir.Prim(
+      "add",
+      (
+        ir.Prim("mul", (ir.Const(0.25, Float64), ir.Load(in_b, im1)), Float64),
+        ir.Prim(
+          "add",
+          (
+            ir.Prim("mul", (ir.Const(0.5, Float64), ir.Load(in_b, i_v)), Float64),
+            ir.Prim("mul", (ir.Const(0.25, Float64), ir.Load(in_b, ip1)), Float64),
+          ),
+          Float64,
+        ),
+      ),
+      Float64,
+    )
+    body = [
+      ir.ForRange(
+        i_v,
+        s_v,
+        e_v,
+        ir.Const(1, I),
+        [ir.If(interior, [ir.Store(out_b, i_v, val)], [])],
+        ir.Scope(f"fl_{tag}"),
+      )
+    ]
+    return ir.ParLoop(n_v, ir.Const(1, I), c_v, s_v, e_v, body, ir.Scope(f"pl_{tag}"))
+
+  for_loop = ir.ForRange(
+    it_v,
+    ir.Const(0, I),
+    iters_v,
+    ir.Const(1, I),
+    [_jacobi_stage(src_b, dst_b, "a"), _jacobi_stage(dst_b, src_b, "b")],
+    ir.Scope("jacobi_for"),
+  )
+  prof = TargetProfile.for_cuda_arch((9, 0), sm_count=8, tensor_cores=True)
+  mk_plan = lower_iterative_megakernel_ir(
+    for_loop, [n_v, iters_v, src_b, dst_b], CudaEmitter(), PRELUDE, profile=prof, allow_megakernel=True
+  )
+  assert mk_plan is not None
+  assert mk_plan.kind == "iterative_epoch"
+  assert mk_plan.has_runtime_separate_fallback is True
+  assert mk_plan.kernel_fn.launch_contract.has_runtime_separate_fallback is True
+  assert mk_plan.kernel_fn.launch_contract.persistent_grid_ctas == mk_plan.resident_ctas
+  assert any(isinstance(p, EpochBarrierArg) and p.dual_bank for p in mk_plan.kernel_fn.params)
+  assert "parakeet_grid_epoch_barrier_dual(" in mk_plan.source
+  assert "fence.acq_rel.gpu;" in mk_plan.source
+  verify_kernel_ir(mk_plan.kernel_fn)
+  stages = [s for s in mk_plan.kernel_fn.body[-1].body if isinstance(s, MegakernelStage)]
+  assert len(stages) == 2 and all(isinstance(s.barrier_after, EpochBarrier) for s in stages)
+
+  rng = np.random.default_rng(7522)
+  n = 257
+  iters = 20
+  src = rng.standard_normal(n).astype(np.float64)
+  dst = src.copy()
+  ref_s, ref_d = src.copy(), dst.copy()
+  for _ in range(iters):
+    ref_d[1:-1] = 0.25 * ref_s[:-2] + 0.5 * ref_s[1:-1] + 0.25 * ref_s[2:]
+    ref_s[1:-1] = 0.25 * ref_d[:-2] + 0.5 * ref_d[1:-1] + 0.25 * ref_d[2:]
+
+  bufs = {"src": src, "dst": dst}
+  flag = execute_megakernel_ir_sim(
+    mk_plan, {"n": n, "iters": iters}, bufs, n_ctas=4, threads_per_cta=16, tmp_dir=tmp_path
+  )
+  assert flag == 0
+  np.testing.assert_allclose(bufs["src"], ref_s, rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(bufs["dst"], ref_d, rtol=1e-12, atol=1e-12)
+
+
+@_SKIP_NON_POSIX
+def test_kernel_ir_phase3_task_tape_page_counter_megakernel_sim_parity(tmp_path):
+  """Phase 3 (#752 / #761 Step 1E): lower a 3-stage producer-consumer DAG directly through
+  verified KernelIR (PageCounterArg + MegakernelTaskTape + PageCounterBarrier + ResidentScratch +
+  L2PinHint + has_runtime_separate_fallback=True) and run across 4 concurrent CTAs x 16 threads."""
+  from parakeet.backends.cuda import PRELUDE, CudaEmitter
+  from parakeet.backends.kernel_ir import MegakernelTaskTape, PageCounterArg
+  from parakeet.backends.kernel_lower_megakernel import execute_megakernel_ir_sim, lower_task_tape_megakernel_ir
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+  from parakeet.ndtypes import BufType, Float32
+  from parakeet.syntax import ir
+  from parakeet.syntax.ops import I
+
+  n_v = ir.Var("n", I)
+  x_b = ir.Var("x", BufType(Float32))
+  t0_b = ir.Var("t0", BufType(Float32))
+  t1_b = ir.Var("t1", BufType(Float32))
+  out_b = ir.Var("out", BufType(Float32))
+
+  def _mk_stage(tag: str, store_fn) -> ir.ParLoop:
+    c_v, s_v, e_v, i_v = ir.Var(f"c_{tag}", I), ir.Var(f"s_{tag}", I), ir.Var(f"e_{tag}", I), ir.Var(f"i_{tag}", I)
+    body = [ir.ForRange(i_v, s_v, e_v, ir.Const(1, I), [store_fn(i_v)], ir.Scope(f"fl_{tag}"))]
+    return ir.ParLoop(n_v, ir.Const(1, I), c_v, s_v, e_v, body, ir.Scope(f"pl_{tag}"))
+
+  # Stage 0: t0[i] = x[i] * 2.0 + 1.0
+  st0 = _mk_stage(
+    "s0",
+    lambda i: ir.Store(
+      t0_b,
+      i,
+      ir.Prim(
+        "add", (ir.Prim("mul", (ir.Load(x_b, i), ir.Const(2.0, Float32)), Float32), ir.Const(1.0, Float32)), Float32
+      ),
+    ),
+  )
+  # Stage 1: t1[i] = t0[(i + 7) % n] + 0.5  (cross-CTA neighbor read requiring PageCounterBarrier!)
+  st1 = _mk_stage(
+    "s1",
+    lambda i: ir.Store(
+      t1_b,
+      i,
+      ir.Prim(
+        "add",
+        (ir.Load(t0_b, ir.Prim("mod", (ir.Prim("add", (i, ir.Const(7, I)), I), n_v), I)), ir.Const(0.5, Float32)),
+        Float32,
+      ),
+    ),
+  )
+  # Stage 2: out[i] = t0[i] + t1[(i + 13) % n] (depends on BOTH stage 0 and stage 1!)
+  st2 = _mk_stage(
+    "s2",
+    lambda i: ir.Store(
+      out_b,
+      i,
+      ir.Prim(
+        "add",
+        (ir.Load(t0_b, i), ir.Load(t1_b, ir.Prim("mod", (ir.Prim("add", (i, ir.Const(13, I)), I), n_v), I))),
+        Float32,
+      ),
+    ),
+  )
+
+  prof = TargetProfile.for_cuda_arch((10, 0), sm_count=8, tensor_cores=True)
+  mk_tape = lower_task_tape_megakernel_ir(
+    [st0, st1, st2],
+    [n_v, x_b, t0_b, t1_b, out_b],
+    CudaEmitter(),
+    PRELUDE,
+    profile=prof,
+    allow_megakernel=True,
+    resident_scratch_bytes=1024,
+  )
+  assert mk_tape is not None
+  assert mk_tape.kind == "task_tape"
+  assert mk_tape.has_runtime_separate_fallback is True
+  assert any(isinstance(p, PageCounterArg) for p in mk_tape.kernel_fn.params)
+  assert "parakeet_page_signal(" in mk_tape.source
+  assert "parakeet_page_wait(" in mk_tape.source
+  assert "parakeet_l2_prefetch_hint(" in mk_tape.source
+  assert "parakeet_scratch_stage_tmp" in mk_tape.source
+  verify_kernel_ir(mk_tape.kernel_fn)
+  tapes = [s for s in mk_tape.kernel_fn.body if isinstance(s, MegakernelTaskTape)]
+  assert len(tapes) == 1 and len(tapes[0].tasks) == 3
+
+  rng = np.random.default_rng(7523)
+  n = 311
+  x = rng.standard_normal(n).astype(np.float32)
+  t0 = np.zeros(n, dtype=np.float32)
+  t1 = np.zeros(n, dtype=np.float32)
+  out = np.zeros(n, dtype=np.float32)
+  bufs = {"x": x, "t0": t0, "t1": t1, "out": out}
+  flag = execute_megakernel_ir_sim(mk_tape, {"n": n}, bufs, n_ctas=4, threads_per_cta=16, tmp_dir=tmp_path)
+  assert flag == 0
+
+  ref_t0 = x * np.float32(2.0) + np.float32(1.0)
+  ref_t1 = np.roll(ref_t0, -7) + np.float32(0.5)
+  ref_out = ref_t0 + np.roll(ref_t1, -13)
+  np.testing.assert_allclose(bufs["out"], ref_out, rtol=1e-5, atol=1e-5)
+
+
+@_SKIP_NON_POSIX
+def test_generic_cuda_parloop_and_grid_stride_verify_via_kernel_ir(monkeypatch):
+  """Step 1E: verify even generic CUDA ParLoop / GridStrideLoop kernels pass through verified
+  KernelIR and attach extra['kernel_fn']."""
+  import parakeet as par
+  from parakeet.backends.kernel_ir import KernelFn
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+
+  @par.jit
+  def vec_axpy(a, x, y):
+    return a * x + y
+
+  x = np.arange(128, dtype=np.float32)
+  y = np.ones(128, dtype=np.float32)
+  with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
+    spec = vec_axpy.specialize(np.float32(2.5), x, y)
+    dev_plans = [kn.device for kn in spec.module.kernels if kn.device is not None]
+    assert dev_plans
+    for kp in dev_plans:
+      kfn = kp.extra.get("kernel_fn")
+      assert isinstance(kfn, KernelFn)
+      verify_kernel_ir(kfn)
+    got = np.asarray(vec_axpy(np.float32(2.5), x, y))
+  np.testing.assert_allclose(got, np.float32(2.5) * x + y, rtol=1e-6)
