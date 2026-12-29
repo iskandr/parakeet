@@ -54,10 +54,12 @@ def test_pch_built_reused_and_cleared(tmp_path, monkeypatch):
   np.testing.assert_allclose(ya, np.tanh(x * np.float32(1.5) + np.float32(0.25)), rtol=1e-5, atol=1e-6)
 
   tc = toolchain.get_toolchain()
+  core_dir = tmp_path / "core"
+  user_dir = tmp_path / "user"
   if tc.kind in ("clang", "gcc"):
     pch_ext = ".h.pch" if tc.kind == "clang" else ".h.gch"
-    pch_files = list(tmp_path.glob(f"parakeet_prelude_*{pch_ext}"))
-    hdr_files = list(tmp_path.glob("parakeet_prelude_*.h"))
+    pch_files = list(core_dir.glob(f"parakeet_prelude_*{pch_ext}"))
+    hdr_files = list(core_dir.glob("parakeet_prelude_*.h"))
     assert len(pch_files) == 1
     assert len(hdr_files) == 1
     mtime_before = pch_files[0].stat().st_mtime_ns
@@ -72,13 +74,19 @@ def test_pch_built_reused_and_cleared(tmp_path, monkeypatch):
     assert "parakeet_buf" in ja.specializations[0].source
     assert "parakeet_buf" in jb.specializations[0].source
 
-    # clear_cache() must delete parakeet_prelude_* files as well as unloaded modules
-    # (Windows holds a file lock on currently-loaded .dll modules in-process).
-    removed = par.clear_cache()
-    assert removed >= 2
-    assert list(tmp_path.glob("parakeet_prelude_*")) == []
+    # Default clear_cache() clears user/ while preserving core/ PCH & support artifacts
+    removed_user = par.clear_cache()
     if sys.platform != "win32":
-      assert list(tmp_path.glob("parakeet_*")) == []
+      assert removed_user >= 2
+      assert list(user_dir.glob("parakeet_*")) == []
+    assert list(core_dir.glob(f"parakeet_prelude_*{pch_ext}")) == pch_files
+
+    # clear_cache(include_core=True) must also delete core/parakeet_prelude_* files
+    removed_all = par.clear_cache(include_core=True)
+    assert removed_all >= 2
+    assert list(core_dir.glob("parakeet_prelude_*")) == []
+    if sys.platform != "win32":
+      assert list(core_dir.glob("parakeet_*")) == []
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires hidden ELF or Mach-O symbols")
@@ -110,11 +118,13 @@ PARAKEET_EXPORT int32_t NAME(void) {
     lib = ctypes.CDLL(str(path))
     assert getattr(lib, name)() == 1
     assert not hasattr(lib, "parakeet_gemm")
-    [obj] = tmp_path.glob("parakeet_gemm_*.o")
+    [obj] = (tmp_path / "core").glob("parakeet_gemm_*.o")
     if mtime is None:
       mtime = obj.stat().st_mtime_ns
     assert obj.stat().st_mtime_ns == mtime
   par.clear_cache()
+  assert obj.exists()
+  par.clear_cache(include_core=True)
   assert not obj.exists()
 
 
@@ -136,7 +146,7 @@ def test_failed_dense_support_build_uses_standalone_fallback(tmp_path, monkeypat
   source = runtime_c.PRELUDE + "\nPARAKEET_EXPORT int answer(void) { return 42; }"
   path = toolchain.compile_shared(source, prelude=runtime_c.PRELUDE, uses_gemm=True)
   assert attempted and toolchain.load(path).answer() == 42
-  assert not list(tmp_path.glob("parakeet_gemm_*.o"))
+  assert not list((tmp_path / "core").glob("parakeet_gemm_*.o"))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="hidden pool symbols require ELF or Mach-O")
@@ -166,7 +176,7 @@ PARAKEET_EXPORT void {name}(void) {{
     return stats[0]
 
   a = build("allocate_a")
-  (obj,) = tmp_path.glob("parakeet_pool_*.o")
+  (obj,) = (tmp_path / "core").glob("parakeet_pool_*.o")
   original = obj.stat().st_mtime_ns
   b = build("allocate_b")
   assert obj.stat().st_mtime_ns == original
@@ -176,6 +186,8 @@ PARAKEET_EXPORT void {name}(void) {{
   a.parakeet_cpu_pool_clear()
   assert (count(a), count(b)) == (0, 1)
   par.clear_cache()
+  assert obj.exists()
+  par.clear_cache(include_core=True)
   assert not obj.exists()
 
 
@@ -194,7 +206,7 @@ def test_pool_object_failure_retries_standalone_source(tmp_path, monkeypatch):
   mod = toolchain.load(toolchain.compile_shared(src, prelude=runtime_c.PRELUDE))
   assert mod.answer() == 42
   assert mod.parakeet_cpu_pool_clear
-  assert not list(tmp_path.glob("parakeet_pool_*.o"))
+  assert not list((tmp_path / "core").glob("parakeet_pool_*.o"))
 
 
 def test_pch_returns_none_on_msvc():
@@ -216,7 +228,7 @@ def test_pch_fallback_on_pch_build_failure(tmp_path, monkeypatch):
   j = par.jit(_pw_kernel_a)
   y = j(x)
   np.testing.assert_allclose(y, np.tanh(x * np.float32(1.5) + np.float32(0.25)), rtol=1e-5, atol=1e-6)
-  assert list(tmp_path.glob("parakeet_prelude_*.pch")) == []
+  assert list((tmp_path / "core").glob("parakeet_prelude_*.pch")) == []
 
 
 def test_pch_fallback_on_compile_failure_keeps_standalone_failed_source(tmp_path, monkeypatch):
@@ -224,7 +236,7 @@ def test_pch_fallback_on_compile_failure_keeps_standalone_failed_source(tmp_path
   bad_src = f"/* bad module */\n{runtime_c.PRELUDE}\nint broken(void) {{ this_is_not_valid_c; }}\n"
   with pytest.raises(CCompilerError) as excinfo:
     toolchain.compile_shared(bad_src, prelude=runtime_c.PRELUDE)
-  failed_files = list(tmp_path.glob("failed_*.c"))
+  failed_files = list((tmp_path / "user").glob("failed_*.c"))
   assert len(failed_files) == 1
   kept_text = failed_files[0].read_text()
   # failed_<digest>.c must remain 100% standalone (with PRELUDE intact)
@@ -517,7 +529,7 @@ def test_parallel_cpu_build_falls_back_to_standalone_source(tmp_path, monkeypatc
   source = "int answer(void) { return 42; }"
   path = toolchain.compile_shared(source, units=(source, "#error split compilation unavailable"))
   assert toolchain.load(path).answer() == 42
-  assert not list(tmp_path.glob("parakeet_build_*"))
+  assert not list((tmp_path / "user").glob("parakeet_build_*"))
 
 
 @pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64])

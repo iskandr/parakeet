@@ -5867,7 +5867,7 @@ def _load_cublas_lt():
     raise FileNotFoundError(f"cuBLASLt headers or shared library missing from {toolkit}")
   flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
   source = Path(__file__).with_name("cublas_lt.c").read_text()
-  return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt"))
+  return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt", namespace="core"))
 
 
 class NativeCudaRuntime:
@@ -5875,7 +5875,7 @@ class NativeCudaRuntime:
 
   def __init__(self, *, init_driver: bool = True) -> None:
     extra_flags = ("-ldl", "-lpthread") if sys.platform.startswith("linux") else ("-lpthread",)
-    path = toolchain.compile_shared(CUDA_RT_SOURCE, extra_flags=extra_flags, tag="cuda_rt")
+    path = toolchain.compile_shared(CUDA_RT_SOURCE, extra_flags=extra_flags, tag="cuda_rt", namespace="core")
     lib = toolchain.load(path)
     lib.parakeet_cu_init.restype = ctypes.c_int32
     lib.parakeet_cu_init.argtypes = []

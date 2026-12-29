@@ -22,6 +22,7 @@ import numpy as _np
 
 from . import (
   arrow,
+  core_ops,
   dsl,
   einops,
   errors,
@@ -60,6 +61,7 @@ from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
 from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerprint, from_graph, from_molecules
 from .compilation import measure_compilation
 from .config import config, options
+from .core_ops import prewarm_core
 from .dlpack import from_dlpack
 from .dsl import RewriteReport, show_rewrite
 from .encoded import EncodedArray, SymbolArray, TokenBatch, from_biotite_sequence, rolling_symbol_ids
@@ -309,11 +311,16 @@ def __getattr__(name: str):
   raise AttributeError(f"module 'parakeet' has no attribute {name!r}")
 
 
-def clear_cache() -> int:
-  """Remove all compiled modules from the on-disk cache."""
+def clear_cache(include_core: bool = False) -> int:
+  """Remove compiled user modules from ``PARAKEET_CACHE_DIR/user/`` (and legacy flat files).
+
+  Preserves ``PARAKEET_CACHE_DIR/core/`` (runtime libraries, precompiled
+  headers, support objects, core GPU binaries, and Tier-1 ``@core_op``
+  binaries) unless ``include_core=True``.
+  """
   from .backends import toolchain
 
-  return toolchain.clear_cache()
+  return toolchain.clear_cache(include_core=include_core)
 
 
 __all__ = [
@@ -335,12 +342,12 @@ __all__ = [
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
     "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
-    "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
+    "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "core_ops", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
     "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "hessian", "hvp", "ifilter_reduce",
     "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
     "linear_transpose", "linearize", "map", "measure_compilation", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
-    "pmap2_trim", "popcount", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
+    "pmap2_trim", "popcount", "prewarm_core", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
     "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
     "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",

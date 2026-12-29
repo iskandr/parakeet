@@ -2582,6 +2582,101 @@ int64_t parakeet_argsort(parakeet_call* rt, int64_t dtype, int64_t n, parakeet_b
 }
 #endif
 
+/* ---- Tier-1 @core_op out-of-line invocation ABI ------------------------- */
+typedef int32_t (*parakeet_core_op_entry_fn)(
+    const int64_t* ia, const double* fa, int64_t* io, double* fo, int64_t* eo);
+
+#if defined(PARAKEET_WORKER_UNIT)
+PARAKEET_SUPPORT_FN int64_t parakeet_core_op_pack_buf(
+    parakeet_call* rt, parakeet_buf* ia_buf, int64_t slot, parakeet_buf* src);
+PARAKEET_SUPPORT_FN int64_t parakeet_core_op_invoke(
+    parakeet_call* rt, int64_t fn_addr, parakeet_buf* ia_buf, parakeet_buf* fa_buf,
+    parakeet_buf* io_buf, parakeet_buf* fo_buf);
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_core_op_take_buf(
+    parakeet_call* rt, parakeet_buf* io_buf, int64_t o_pos, int64_t rank, int64_t itemsize);
+#else
+PARAKEET_SUPPORT_FN int64_t parakeet_core_op_pack_buf(
+    parakeet_call* rt, parakeet_buf* ia_buf, int64_t slot, parakeet_buf* src) {
+  if (PARAKEET_UNLIKELY(rt->err_code)) return 1;
+  if (PARAKEET_UNLIKELY(src && (src->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, src);
+  if (PARAKEET_UNLIKELY(rt->dev_live)) parakeet_dev_sync_buf(rt, src, 0);
+  if (PARAKEET_UNLIKELY(src && (src->flags & PARAKEET_LAZY_ZERO))) parakeet_ensure_zero(src);
+  int64_t* ia = (int64_t*)ia_buf->data;
+  ia[slot] = (int64_t)(intptr_t)(src ? src->data : NULL);
+  ia[slot + 1] = src ? src->nbytes : 0;
+  return 0;
+}
+
+PARAKEET_SUPPORT_FN int64_t parakeet_core_op_invoke(
+    parakeet_call* rt, int64_t fn_addr, parakeet_buf* ia_buf, parakeet_buf* fa_buf,
+    parakeet_buf* io_buf, parakeet_buf* fo_buf) {
+  if (PARAKEET_UNLIKELY(rt->err_code)) return 1;
+  if (PARAKEET_UNLIKELY(!fn_addr)) {
+    parakeet_fail(rt, PARAKEET_ERR_MEMORY, 0, 0, 0, 0);
+    return 1;
+  }
+  int64_t* ia = (int64_t*)ia_buf->data;
+  const double* fa = fa_buf ? (const double*)fa_buf->data : NULL;
+  int64_t* io = io_buf ? (int64_t*)io_buf->data : NULL;
+  double* fo = fo_buf ? (double*)fo_buf->data : NULL;
+  ia[0] = rt->nthreads;
+  ia[1] = rt->grain;
+  ia[2] = (int64_t)(intptr_t)rt->parfor;
+  ia[3] = (int64_t)(intptr_t)rt->device;
+  ia[4] = rt->gpu_min;
+  ia[5] = (int64_t)rt->rng_key;
+  ia[6] = rt->device_chunks;
+  ia[7] = rt->blas;
+  ia[8] = (int64_t)(intptr_t)rt->gemm[0];
+  ia[9] = (int64_t)(intptr_t)rt->gemm[1];
+  ia[10] = 0;
+  ia[11] = (int64_t)(intptr_t)rt->blas_ctrl;
+  int64_t eo[5] = { 0, 0, 0, 0, 0 };
+  parakeet_core_op_entry_fn fn = (parakeet_core_op_entry_fn)(intptr_t)fn_addr;
+  int32_t rc = fn(ia, fa, io, fo, eo);
+  if (PARAKEET_UNLIKELY(rc != 0)) {
+    if (eo[0] == PARAKEET_ERR_MEMORY) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, eo[1], eo[2], 0, 0);
+    }
+    return (int64_t)rc;
+  }
+  return 0;
+}
+
+PARAKEET_SUPPORT_FN parakeet_buf* parakeet_core_op_take_buf(
+    parakeet_call* rt, parakeet_buf* io_buf, int64_t o_pos, int64_t rank, int64_t itemsize) {
+  if (PARAKEET_UNLIKELY(rt->err_code)) return NULL;
+  const int64_t* io = (const int64_t*)io_buf->data;
+  int64_t kind = io[o_pos + 0];
+  if (kind == 0) {
+    parakeet_buf* b = (parakeet_buf*)(intptr_t)io[o_pos + 1];
+    if (b) {
+      if (PARAKEET_UNLIKELY(b->flags & PARAKEET_LAZY_ZERO)) parakeet_ensure_zero(b);
+      return b;
+    }
+  }
+  const void* data_ptr = (const void*)(intptr_t)io[o_pos + 2];
+  int64_t off = io[o_pos + 3];
+  int64_t lo = off, hi = off;
+  int64_t empty = 0;
+  for (int64_t d = 0; d < rank; ++d) {
+    int64_t dim = io[o_pos + 4 + d];
+    int64_t st = io[o_pos + 4 + rank + d];
+    if (dim <= 0) { empty = 1; break; }
+    int64_t span = (dim - 1) * st;
+    if (span < 0) lo += span;
+    else hi += span;
+  }
+  int64_t count = empty ? 0 : (hi + 1);
+  if (count < 0) count = 0;
+  parakeet_buf* copy = parakeet_alloc(rt, count, itemsize > 0 ? itemsize : 1, 0);
+  if (copy && data_ptr && count > 0 && itemsize > 0) {
+    memcpy(copy->data, data_ptr, (size_t)(count * itemsize));
+  }
+  return copy;
+}
+#endif
+
 /* ---- outlined linear algebra Jacobi cores (SVD & symmetric eigh) --------- */
 #if defined(PARAKEET_WORKER_UNIT) && !defined(PARAKEET_LINALG_UNIT)
 __attribute__((visibility("hidden"))) int64_t parakeet_svd_tall_f32(

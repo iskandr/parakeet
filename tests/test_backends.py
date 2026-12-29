@@ -512,7 +512,8 @@ t = time.perf_counter(); r = f(np.arange(10.0)); print(r, time.perf_counter() - 
   v1, t1 = runs[0].stdout.split()
   v2, t2 = runs[1].stdout.split()
   assert v1 == v2 == str(float(np.sum(np.arange(10.0) * 2.5 - 1.25)))
-  assert len(list(cache.glob("parakeet_mod_*"))) == 1  # second process reused the compiled module
+  assert len(list((cache / "user").glob("parakeet_mod_*"))) == 1  # second process reused the compiled module
+  assert (cache / "core").is_dir()
 
 
 def test_missing_compiler_is_explained(tmp_path):

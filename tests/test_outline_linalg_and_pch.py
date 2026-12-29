@@ -223,10 +223,11 @@ def test_kabsch_compact_ir_and_incremental_linalg_object(tmp_path):
   x = rng.standard_normal(64)
   y = rng.standard_normal(64)
 
+  core_dir = tmp_path / "core"
   with par.options(cache_dir=str(tmp_path), backend="multicore", num_threads=2):
     # Non-linalg function must NOT build parakeet_linalg_*.o
     np.testing.assert_allclose(_simple_add(x, y), x + y)
-    assert list(tmp_path.glob("parakeet_linalg_*.o")) == []
+    assert list(core_dir.glob("parakeet_linalg_*.o")) == []
 
     # Kabsch uses outlined svd_tall_f64: compact IR + single cached parakeet_linalg_*.o
     sp = batched_kabsch_rmsd.specialize(P, Q)
@@ -238,7 +239,7 @@ def test_kabsch_compact_ir_and_incremental_linalg_object(tmp_path):
     np.testing.assert_allclose(out_par, out_loop, rtol=1e-10, atol=1e-10)
 
     if sys.platform != "win32" and toolchain.get_toolchain().kind in ("gcc", "clang"):
-      assert len(list(tmp_path.glob("parakeet_linalg_*.o"))) == 1
+      assert len(list(core_dir.glob("parakeet_linalg_*.o"))) == 1
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulate C compilation uses POSIX headers")

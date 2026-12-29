@@ -29,42 +29,66 @@ def test_compute_cache_key_deterministic_and_nonempty():
 
 def test_prune_cache_dir_keeps_binaries_and_drops_pch_and_temp(tmp_path):
   ci_cache = _load_ci_cache()
+  core_dir = tmp_path / "core"
+  core_ops_dir = core_dir / "core_ops"
+  core_cubin_dir = core_dir / "cuda_cubin"
+  user_dir = tmp_path / "user"
+  user_cubin_dir = user_dir / "cuda_cubin"
+  for d in (core_dir, core_ops_dir, core_cubin_dir, user_dir, user_cubin_dir):
+    d.mkdir(parents=True, exist_ok=True)
+
   keep_files = [
-    tmp_path / "parakeet_mod_abc123.so",
-    tmp_path / "parakeet_pool_def456.o",
-    tmp_path / "parakeet_w_001122_tc.o",
-    tmp_path / "parakeet_cudasim_998877.dylib",
-    tmp_path / "parakeet_mod_win.dll",
+    user_dir / "parakeet_mod_abc123.so",
+    user_dir / "parakeet_w_001122_tc.o",
+    user_dir / "parakeet_cudasim_998877.dylib",
+    user_dir / "parakeet_mod_win.dll",
+    user_cubin_dir / "sm_80_user123.cubin",
+    core_dir / "parakeet_pool_def456.o",
+    core_dir / "parakeet_rt_threads_777.so",
+    core_cubin_dir / "sm_80_radix.cubin",
+    core_ops_dir / "core_op_radix_argsort_f32_1d_cpu_1234.so",
+    core_ops_dir / "core_op_radix_argsort_f32_1d_cpu_1234.meta.json",
   ]
   drop_files = [
-    tmp_path / "parakeet_prelude_1234.h",
-    tmp_path / "parakeet_prelude_1234.h.pch",
-    tmp_path / "parakeet_prelude_1234.h.gch",
-    tmp_path / "parakeet_mod_win.exp",
-    tmp_path / "parakeet_mod_win.lib",
-    tmp_path / "parakeet_mod_win.pdb",
-    tmp_path / "failed_deadbeef.c",
-    tmp_path / "failed_deadbeef.cpp",
+    core_dir / "parakeet_prelude_1234.h",
+    core_dir / "parakeet_prelude_1234.h.pch",
+    core_dir / "parakeet_prelude_1234.h.gch",
+    user_dir / "parakeet_mod_win.exp",
+    user_dir / "parakeet_mod_win.lib",
+    user_dir / "parakeet_mod_win.pdb",
+    user_dir / "failed_deadbeef.c",
+    user_dir / "failed_deadbeef.cpp",
     tmp_path / ".write-test-1234",
-    tmp_path / "empty_artifact.so",
+    user_dir / "empty_artifact.so",
+    core_ops_dir / ".partial.tmp",
   ]
   for p in keep_files:
     p.write_bytes(b"binary-content")
   for p in drop_files:
     p.write_bytes(b"" if p.name == "empty_artifact.so" else b"temp-content")
-  scratch = tmp_path / "parakeet_build_leftover"
-  scratch.mkdir()
-  (scratch / "entry.c").write_text("int x;")
+  scratch_root = tmp_path / "parakeet_build_leftover"
+  scratch_root.mkdir()
+  (scratch_root / "entry.c").write_text("int x;")
+  scratch_core = core_dir / "parakeet_pch_leftover"
+  scratch_core.mkdir()
+  (scratch_core / "hdr.h").write_text("//")
+  scratch_user = user_dir / "parakeet_build_temp"
+  scratch_user.mkdir()
+  (scratch_user / "entry.c").write_text("int y;")
 
   pruned, kept, kept_bytes = ci_cache.prune_cache_dir(tmp_path)
   assert kept == len(keep_files)
   assert kept_bytes == sum(len(b"binary-content") for _ in keep_files)
-  assert pruned == len(drop_files) + 1
+  assert pruned == len(drop_files) + 3
   for p in keep_files:
     assert p.is_file()
   for p in drop_files:
     assert not p.exists()
-  assert not scratch.exists()
+  assert not scratch_root.exists()
+  assert not scratch_core.exists()
+  assert not scratch_user.exists()
+  assert core_dir.is_dir() and core_ops_dir.is_dir() and core_cubin_dir.is_dir()
+  assert user_dir.is_dir() and user_cubin_dir.is_dir()
 
 
 def test_cli_key_github_output_and_prune(tmp_path, monkeypatch):

@@ -19,8 +19,13 @@ from pathlib import Path
 
 from parakeet.backends import toolchain
 
-_PRUNE_SUFFIXES = (".pch", ".gch", ".exp", ".lib", ".pdb", ".c", ".cpp", ".h")
+_PRUNE_SUFFIXES = (".pch", ".gch", ".exp", ".lib", ".pdb", ".c", ".cpp", ".h", ".tmp")
 _PRUNE_PREFIXES = ("failed_",)
+_PRESERVED_ROOT_SUBDIRS = frozenset({"core", "user"})
+_PRESERVED_NESTED_SUBDIRS: dict[str, frozenset[str]] = {
+  "core": frozenset({"cuda_cubin", "core_ops"}),
+  "user": frozenset({"cuda_cubin"}),
+}
 
 
 def _run_text(cmd: list[str], timeout: float = 15.0) -> str:
@@ -106,10 +111,12 @@ def compute_cache_key() -> tuple[str, dict[str, str]]:
 def prune_cache_dir(cache_dir: Path) -> tuple[int, int, int]:
   """Remove non-portable or temporary files before uploading a golden CI cache.
 
-  Precomputed headers (``.pch``/``.gch`` + ``parakeet_prelude_*.h``) embed host
-  file mtimes and SDK paths and rebuild locally in ~0.2s, while compiled
-  ``.so``/``.dylib``/``.dll``/``.o`` binaries are pure content-addressed machine
-  code. Returns ``(pruned_files, kept_files, kept_bytes)``.
+  Preserves the unified 2-namespace directory layout (``core/``, ``user/``,
+  ``core/cuda_cubin/``, ``core/core_ops/``, ``user/cuda_cubin/``) while
+  recursively pruning non-portable precompiled headers (``.pch``/``.gch`` +
+  ``parakeet_prelude_*.h``), debug/link side files, failed dumps, and temporary
+  build directories (``parakeet_build_*``, ``parakeet_pch_*``, etc.).
+  Returns ``(pruned_entries, kept_files, kept_bytes)``.
   """
   if not cache_dir.is_dir():
     return 0, 0, 0
@@ -118,29 +125,39 @@ def prune_cache_dir(cache_dir: Path) -> tuple[int, int, int]:
   kept = 0
   kept_bytes = 0
 
-  for entry in list(cache_dir.iterdir()):
-    if entry.is_dir():
-      shutil.rmtree(entry, ignore_errors=True)
-      pruned += 1
-      continue
-    try:
-      size = entry.stat().st_size
-    except OSError:
-      continue
-    name = entry.name
-    should_prune = (
-      size == 0 or name.startswith(_PRUNE_PREFIXES) or name.endswith(_PRUNE_SUFFIXES) or name.startswith(".write-test-")
-    )
-    if should_prune:
+  def _prune_dir(target: Path, allowed_subdirs: frozenset[str]) -> None:
+    nonlocal pruned, kept, kept_bytes
+    for entry in list(target.iterdir()):
+      if entry.is_dir():
+        if entry.name in allowed_subdirs:
+          nested = _PRESERVED_NESTED_SUBDIRS.get(entry.name, frozenset()) if target == cache_dir else frozenset()
+          _prune_dir(entry, nested)
+        else:
+          shutil.rmtree(entry, ignore_errors=True)
+          pruned += 1
+        continue
       try:
-        entry.unlink()
-        pruned += 1
+        size = entry.stat().st_size
       except OSError:
-        pass
-    else:
-      kept += 1
-      kept_bytes += size
+        continue
+      name = entry.name
+      should_prune = (
+        size == 0
+        or name.startswith(_PRUNE_PREFIXES)
+        or name.endswith(_PRUNE_SUFFIXES)
+        or name.startswith(".write-test-")
+      )
+      if should_prune:
+        try:
+          entry.unlink()
+          pruned += 1
+        except OSError:
+          pass
+      else:
+        kept += 1
+        kept_bytes += size
 
+  _prune_dir(cache_dir, _PRESERVED_ROOT_SUBDIRS)
   return pruned, kept, kept_bytes
 
 

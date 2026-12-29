@@ -42,17 +42,138 @@ def cache_dir() -> Path:
   return base
 
 
-def clear_cache() -> int:
-  """Delete every cached compiled module and precompiled header; returns the number of files removed."""
-  n = 0
-  cdir = cache_dir()
-  for pattern in ("parakeet_*", "pk_*"):
-    for f in cdir.glob(pattern):
+def core_cache_dir() -> Path:
+  """Persistent core/runtime cache namespace (``PARAKEET_CACHE_DIR/core/``).
+
+  Stores compiler-owned support artifacts that survive :func:`clear_cache` by
+  default: unified precompiled headers, ``-O3`` runtime support objects
+  (``pool.o``, ``gemm.o``, ``linalg.o``), threading/CUDA runtime libraries,
+  core GPU binaries, and Tier-1 outlined ``@core_op`` binaries.
+  """
+  d = cache_dir() / "core"
+  d.mkdir(parents=True, exist_ok=True)
+  return d
+
+
+def user_cache_dir() -> Path:
+  """User specialization cache namespace (``PARAKEET_CACHE_DIR/user/``).
+
+  Stores compiled user ``@par.jit`` modules, alpha-canonical CPU worker ``.o``
+  objects, user CUDA CUBINs, CUDA simulator binaries, and failed-compile dumps.
+  """
+  d = cache_dir() / "user"
+  d.mkdir(parents=True, exist_ok=True)
+  return d
+
+
+def _unlink_tree_files(directory: Path) -> int:
+  """Delete every regular file inside ``directory``, returning the count removed."""
+  removed = 0
+  if not directory.is_dir():
+    return 0
+  for entry in list(directory.iterdir()):
+    try:
+      if entry.is_file() or entry.is_symlink():
+        entry.unlink()
+        removed += 1
+      elif entry.is_dir():
+        shutil.rmtree(entry, ignore_errors=True)
+    except OSError:
+      pass
+  return removed
+
+
+def _clear_namespace_dir(
+  ns_dir: Path,
+  *,
+  file_patterns: tuple[str, ...],
+  subdirs: tuple[str, ...],
+  temp_dir_prefixes: tuple[str, ...] = (
+    "parakeet_build_",
+    "parakeet_pch_",
+    "parakeet_pool_",
+    "parakeet_gemm_",
+    "parakeet_linalg_",
+    "parakeet_nvcc_",
+  ),
+) -> int:
+  if not ns_dir.is_dir():
+    return 0
+  removed = 0
+  seen: set[Path] = set()
+  for pattern in file_patterns:
+    for f in ns_dir.glob(pattern):
+      if f in seen:
+        continue
+      seen.add(f)
       try:
-        f.unlink()
-        n += 1
+        if f.is_file() or f.is_symlink():
+          f.unlink()
+          removed += 1
       except OSError:
         pass
+  for sub in subdirs:
+    removed += _unlink_tree_files(ns_dir / sub)
+  for entry in list(ns_dir.iterdir()):
+    if entry.is_dir() and any(entry.name.startswith(pref) for pref in temp_dir_prefixes):
+      shutil.rmtree(entry, ignore_errors=True)
+  return removed
+
+
+def clear_cache(*, include_core: bool = False) -> int:
+  """Delete cached user compiled modules and binaries; returns the number of files removed.
+
+  By default (``include_core=False``) this clears ``PARAKEET_CACHE_DIR/user/``
+  (and any legacy flat ``parakeet_*`` / ``pk_*`` / ``failed_*`` files directly
+  under ``PARAKEET_CACHE_DIR``) while preserving ``PARAKEET_CACHE_DIR/core/``.
+  Pass ``include_core=True`` to also clear ``PARAKEET_CACHE_DIR/core/``
+  (precompiled headers, runtime libraries, core GPU binaries, and Tier-1
+  ``@core_op`` binaries) and reset in-memory core cache handles.
+  """
+  n = 0
+  cdir = cache_dir()
+  # 1. Clear user/ namespace (modules, workers, simulator libs, user CUBINs, failure dumps).
+  n += _clear_namespace_dir(
+    cdir / "user",
+    file_patterns=("parakeet_*", "pk_*", "failed_*"),
+    subdirs=("cuda_cubin",),
+  )
+  # 2. Clean any legacy flat files directly in root cache_dir() while preserving subdirs (core/, user/).
+  seen_root: set[Path] = set()
+  for pattern in ("parakeet_*", "pk_*", "failed_*"):
+    for f in cdir.glob(pattern):
+      if f in seen_root:
+        continue
+      seen_root.add(f)
+      try:
+        if f.is_file() or f.is_symlink():
+          f.unlink()
+          n += 1
+      except OSError:
+        pass
+  # 3. Optionally clear core/ namespace and reset in-memory core caches so rebuilds work cleanly.
+  if include_core:
+    n += _clear_namespace_dir(
+      cdir / "core",
+      file_patterns=("parakeet_*", "pk_*", "failed_*", "core_op_*"),
+      subdirs=("cuda_cubin", "core_ops"),
+    )
+    with _lock:
+      _runtimes.clear()
+    api_mod = sys.modules.get("parakeet.api")
+    if api_mod is not None:
+      for b in list(getattr(api_mod, "_backends", {}).values()):
+        b._runtime = None
+    cuda_rt_mod = sys.modules.get("parakeet.backends.cuda_rt")
+    if cuda_rt_mod is not None:
+      loader = getattr(cuda_rt_mod, "_load_cublas_lt", None)
+      if loader is not None and hasattr(loader, "cache_clear"):
+        loader.cache_clear()
+    core_reg = sys.modules.get("parakeet.core_ops.registry")
+    if core_reg is not None:
+      clear_fn = getattr(core_reg, "clear_core_op_memory_cache", None)
+      if callable(clear_fn):
+        clear_fn()
   return n
 
 
@@ -200,6 +321,12 @@ def get_toolchain() -> Toolchain:
   return _toolchain(config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
 
 
+def toolchain_fingerprint(tc: Toolchain | None = None) -> str:
+  """Return a stable hex fingerprint of the active host C compiler and flags."""
+  t = get_toolchain() if tc is None else tc
+  return hashlib.sha256("\0".join([t.kind, t.version, *t.cc, *t.flags]).encode("utf-8")).hexdigest()[:16]
+
+
 def supports_simd_pragmas() -> bool:
   return "-fopenmp-simd" in get_toolchain().flags
 
@@ -233,7 +360,7 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
   digest = hashlib.sha256(
     "\0".join([prelude_text, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
   ).hexdigest()[:24]
-  cdir = cache_dir()
+  cdir = core_cache_dir()
   hdr = cdir / f"parakeet_prelude_{digest}.h"
   pch = cdir / (f"parakeet_prelude_{digest}.h.pch" if tc.kind == "clang" else f"parakeet_prelude_{digest}.h.gch")
   try:
@@ -283,7 +410,7 @@ def _module_support(
   support_tc = get_toolchain() if config.opt_level > 0 else tc
   declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
   pool_src = "#define PARAKEET_ENTRY_UNIT\n" + prelude
-  cdir = cache_dir()
+  cdir = core_cache_dir()
   tc_sig = [support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]
   pool_digest = hashlib.sha256("\0".join([pool_src, *tc_sig]).encode()).hexdigest()[:24]
   pool_obj = cdir / f"parakeet_pool_{pool_digest}.o"
@@ -413,7 +540,7 @@ def has_cached_worker(syms: list[str], *, uses_gemm: bool = False) -> bool:
     return False
   if tc.kind not in ("gcc", "clang"):
     return False
-  cdir = cache_dir()
+  cdir = user_cache_dir()
   w_tc_key = _worker_tc_key(tc, uses_gemm)
   for sym in syms:
     p = cdir / f"{sym}_{w_tc_key}.o"
@@ -453,7 +580,7 @@ def _compile_split_workers(
   if entry_pch is None:
     return False
 
-  cdir = cache_dir()
+  cdir = user_cache_dir()
   w_tc_key = _worker_tc_key(tc, uses_gemm)
   worker_pre = _pch_flags(tc, worker_pch)
   entry_pre = _pch_flags(entry_tc, entry_pch)
@@ -589,13 +716,25 @@ def compile_shared(
   entry_unit: str | None = None,
   worker_specs: list[tuple[str, str]] | None = None,
   entry_opt_level: int | None = None,
+  namespace: str = "user",
+  output_path: Path | None = None,
 ) -> Path:
-  """Compile ``source`` into a shared library; returns the (cached) path."""
+  """Compile ``source`` into a shared library; returns the (cached) path.
+
+  ``namespace`` selects ``"user"`` (``PARAKEET_CACHE_DIR/user/``) or ``"core"``
+  (``PARAKEET_CACHE_DIR/core/``). When ``output_path`` is supplied, the
+  compiled shared library is published directly to that path (e.g. inside
+  ``core/core_ops/``).
+  """
+  if namespace not in ("user", "core"):
+    raise ValueError(f"invalid cache namespace {namespace!r}; expected 'user' or 'core'")
   tc = (
     get_toolchain() if opt_level is None else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags))
   )
   support_obj = None
-  if tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags:
+  if (
+    tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags or output_path is not None or namespace == "core"
+  ):
     units = None
     entry_unit = None
     worker_specs = None
@@ -613,8 +752,13 @@ def compile_shared(
       ]
     ).encode()
   ).hexdigest()[:24]
-  cdir = cache_dir()
-  out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"
+  if output_path is not None:
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cdir = out.parent
+  else:
+    cdir = core_cache_dir() if namespace == "core" else user_cache_dir()
+    out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"
   if out.exists() and out.stat().st_size > 0:
     return out
   with _lock:
@@ -672,7 +816,7 @@ def compile_shared(
         except OSError as e:
           raise CCompilerError(f"could not run the C compiler ({e}): {' '.join(cmd)}") from None
       if proc.returncode != 0 or not tmp_out.exists():
-        kept = cdir / f"failed_{digest}.c"
+        kept = user_cache_dir() / f"failed_{digest}.c"
         try:
           kept.write_text(source)
         except OSError:
@@ -752,7 +896,7 @@ def _build_runtime(mode: str) -> ThreadRuntime:
   last: Exception | None = None
   for extra in variants:
     try:
-      path = compile_shared(runtime_c.RUNTIME, (define, *extra), tag=f"rt_{mode}")
+      path = compile_shared(runtime_c.RUNTIME, (define, *extra), tag=f"rt_{mode}", namespace="core")
       lib = load(path)
       lib.parakeet_rt_probe.restype = ctypes.c_int32
       if lib.parakeet_rt_probe() != 0:

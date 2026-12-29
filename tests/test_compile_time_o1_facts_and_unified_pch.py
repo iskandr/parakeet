@@ -115,17 +115,18 @@ def test_unified_pch_incremental_gemm_obj_and_shared_worker_key(tmp_path, monkey
   if tc.kind not in ("gcc", "clang"):
     pytest.skip("requires gcc or clang")
 
+  core_dir = tmp_path / "core"
   pch_base, objs_base = toolchain._module_support(tc, runtime_c.PRELUDE, uses_gemm=False)
   assert pch_base is not None and len(objs_base) == 1
-  (pool_obj,) = tmp_path.glob("parakeet_pool_*.o")
+  (pool_obj,) = core_dir.glob("parakeet_pool_*.o")
   pool_mtime = pool_obj.stat().st_mtime_ns
-  assert not list(tmp_path.glob("parakeet_gemm_*.o"))
+  assert not list(core_dir.glob("parakeet_gemm_*.o"))
 
   pch_gemm, objs_gemm = toolchain._module_support(tc, runtime_c.PRELUDE, uses_gemm=True)
   assert pch_gemm == pch_base, "GEMM and non-GEMM must share one single unified PCH"
   assert len(objs_gemm) == 2 and objs_gemm[0] == objs_base[0]
   assert pool_obj.stat().st_mtime_ns == pool_mtime, "parakeet_pool.o must not be rebuilt for uses_gemm=True"
-  (gemm_obj,) = tmp_path.glob("parakeet_gemm_*.o")
+  (gemm_obj,) = core_dir.glob("parakeet_gemm_*.o")
   assert gemm_obj.stat().st_size > 0
   assert toolchain._worker_tc_key(tc, uses_gemm=False) == toolchain._worker_tc_key(tc, uses_gemm=True)
 

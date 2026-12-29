@@ -16,6 +16,57 @@ _observers: ContextVar[tuple[_Timings, ...]] = ContextVar("compilation_observers
 _cache_events: ContextVar[list[str] | None] = ContextVar("cuda_cache_events", default=None)
 _lock = threading.Lock()
 
+# Global Tier-1 @core_op compilation & cache counters (protected by _lock).
+core_op_compile_count: int = 0
+core_op_cache_hits: int = 0
+core_op_cache_misses: int = 0
+core_op_inline_count: int = 0
+core_op_outline_count: int = 0
+
+
+def reset_core_op_stats() -> None:
+  """Reset global Tier-1 ``@core_op`` compile and cache hit/miss counters."""
+  global core_op_compile_count, core_op_cache_hits, core_op_cache_misses
+  global core_op_inline_count, core_op_outline_count
+  with _lock:
+    core_op_compile_count = 0
+    core_op_cache_hits = 0
+    core_op_cache_misses = 0
+    core_op_inline_count = 0
+    core_op_outline_count = 0
+
+
+def get_core_op_stats() -> dict[str, int]:
+  """Return a snapshot of global Tier-1 ``@core_op`` compile and cache counters."""
+  with _lock:
+    return {
+      "core_op_compile_count": core_op_compile_count,
+      "core_op_cache_hits": core_op_cache_hits,
+      "core_op_cache_misses": core_op_cache_misses,
+      "core_op_inline_count": core_op_inline_count,
+      "core_op_outline_count": core_op_outline_count,
+    }
+
+
+def record_core_op_event(event: str) -> None:
+  """Record a Tier-1 ``@core_op`` event (``'compile'``, ``'hit'``, ``'miss'``, ``'inline'``, ``'outline'``)."""
+  global core_op_compile_count, core_op_cache_hits, core_op_cache_misses
+  global core_op_inline_count, core_op_outline_count
+  with _lock:
+    if event == "compile":
+      core_op_compile_count += 1
+    elif event == "hit":
+      core_op_cache_hits += 1
+    elif event == "miss":
+      core_op_cache_misses += 1
+    elif event == "inline":
+      core_op_inline_count += 1
+    elif event == "outline":
+      core_op_outline_count += 1
+    for observer in _observers.get():
+      if observer.active:
+        observer.cache[f"core_op_{event}"] += 1
+
 
 def _elapsed(spans: list[tuple[float, float]]) -> float:
   """Length of the union, even when concurrent calls finish out of order."""
@@ -46,6 +97,9 @@ class _Timings:
       "cuda_kernel_cache_hits": self.cache["kernel_hit"],
       "cuda_binary_cache_hits": self.cache["binary_hit"],
       "cuda_binary_cache_misses": self.cache["binary_miss"],
+      "core_op_compile_count": self.cache["core_op_compile"],
+      "core_op_cache_hits": self.cache["core_op_hit"],
+      "core_op_cache_misses": self.cache["core_op_miss"],
     }
 
 
