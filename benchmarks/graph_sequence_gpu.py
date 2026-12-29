@@ -6,6 +6,7 @@ import numpy as np
 
 import parakeet as par
 from benchmarks.diverse_suite import (
+  PARAKEET_VARIANTS,
   dtw_inputs,
   jax_dtw_diagonals,
   jax_pagerank_fn,
@@ -19,13 +20,7 @@ from benchmarks.diverse_suite import (
   viterbi_inputs,
 )
 from benchmarks.harness import parakeet_only_mode, time_callable
-from examples.diverse_algorithms import (
-  dtw_batch_par,
-  make_pagerank_graph,
-  pagerank_csr_comp,
-  pagerank_csr_par,
-  viterbi_batch_par,
-)
+from examples.diverse_algorithms import make_pagerank_graph
 
 
 def _numpy_dtw(xs, ys):
@@ -133,7 +128,7 @@ def run_graph_sequence(repeats):
   measure(
     "pagerank_100k_gpu",
     "Sparse graph PageRank (100,000 nodes, 2,000,000 edges)",
-    (("Parakeet (par.parfor)", pagerank_csr_par), ("Parakeet (comprehension)", pagerank_csr_comp)),
+    PARAKEET_VARIANTS["pagerank"],
     (offsets, src, weights, dangling),
     scatter_rank,
     (dst, src, weights, dangling),
@@ -153,7 +148,7 @@ def run_graph_sequence(repeats):
   measure(
     "dtw_1000x128_gpu",
     "Batched Dynamic Time Warping (1,000 × 128)",
-    (("Parakeet (par.parfor)", dtw_batch_par),),
+    PARAKEET_VARIANTS["dtw"],
     dtw_args,
     jax_dtw_diagonals,
     dtw_args,
@@ -173,7 +168,7 @@ def run_graph_sequence(repeats):
   measure(
     "viterbi_2000x128_gpu",
     "Batched HMM Viterbi (2,000 × 128 × 16)",
-    (("Parakeet (par.parfor)", viterbi_batch_par),),
+    PARAKEET_VARIANTS["viterbi"],
     vit_args,
     jax_viterbi,
     vit_args,

@@ -428,7 +428,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       np.testing.assert_array_equal(df["count"].values, ref_gb_box[0][3])
 
     gb_arms = {
-      "Parakeet (NumPy + scatter)": _pk_bench(
+      "Parakeet (array scatter)": _pk_bench(
         lambda: groupby_agg_numpy(dept_d, salary_d, active_d),
         repeats,
         check=lambda out: ref_gb_box.append(out),

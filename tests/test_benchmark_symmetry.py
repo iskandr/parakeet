@@ -74,7 +74,9 @@ def test_array_diverse_graph_baseline_coverage():
 
   gs_src = inspect.getsource(graph_sequence_gpu.run_graph_sequence)
   for token in (
-    "Parakeet (comprehension)",
+    'PARAKEET_VARIANTS["pagerank"]',
+    'PARAKEET_VARIANTS["dtw"]',
+    'PARAKEET_VARIANTS["viterbi"]',
     "CuPy (CSR SpMV)",
     "PyTorch (CUDA sparse CSR mm)",
     "PyTorch (CUDA anti-diagonals)",
@@ -219,27 +221,102 @@ def test_pandas_suite_modern_tabular_baselines():
 
 
 def test_diverse_suite_shared_parakeet_variants():
-  """CPU and GPU runners in diverse_suite share one PARAKEET_VARIANTS registry."""
-  expected_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}
+  """CPU and GPU runners in diverse_suite and graph_sequence_gpu share one PARAKEET_VARIANTS registry."""
+  from benchmarks import graph_sequence_gpu
+
+  gpu_div_workloads = {"bilateral", "sinkhorn", "lorenz", "logreg"}
+  graph_seq_workloads = {"pagerank", "dtw", "viterbi"}
+  expected_workloads = gpu_div_workloads | graph_seq_workloads
   assert set(diverse_suite.PARAKEET_VARIANTS) == expected_workloads
   for wl, variants in diverse_suite.PARAKEET_VARIANTS.items():
-    assert len(variants) >= 2, f"{wl} should register at least 2 Parakeet styles"
+    assert len(variants) >= (2 if wl in (gpu_div_workloads | {"pagerank"}) else 1)
     labels = [lbl for lbl, _ in variants]
     assert len(labels) == len(set(labels)), f"Duplicate variant labels in {wl}"
     assert all(lbl.startswith("Parakeet (") for lbl in labels)
 
-  # Both CPU functions and run_gpu_suite iterate over PARAKEET_VARIANTS.
+  # Both CPU functions and GPU runners iterate over PARAKEET_VARIANTS.
   gpu_src = inspect.getsource(diverse_suite.run_gpu_suite)
-  for wl in expected_workloads:
+  for wl in gpu_div_workloads:
     assert f'PARAKEET_VARIANTS["{wl}"]' in gpu_src
+  gs_src = inspect.getsource(graph_sequence_gpu.run_graph_sequence)
+  for wl in graph_seq_workloads:
+    assert f'PARAKEET_VARIANTS["{wl}"]' in gs_src
 
   for fn, wl in [
     (diverse_suite.bench_bilateral, "bilateral"),
     (diverse_suite.bench_sinkhorn, "sinkhorn"),
     (diverse_suite.bench_lorenz, "lorenz"),
     (diverse_suite.bench_logreg, "logreg"),
+    (diverse_suite.bench_pagerank, "pagerank"),
+    (diverse_suite.bench_dtw, "dtw"),
+    (diverse_suite.bench_viterbi, "viterbi"),
   ]:
     assert f'PARAKEET_VARIANTS["{wl}"]' in inspect.getsource(fn)
+
+
+def test_cross_device_parakeet_variants_intuitive_and_symmetric():
+  """CPU and GPU benchmarks run identical Parakeet variants with intuitive (non-jargon) labels."""
+  from benchmarks import bio_head_to_head, isovar_bench, scientific_suite, tree_models
+
+  forbidden_labels = (
+    "Parakeet (NumPy precomputed C)",
+    "Parakeet (par.parfor)",
+    "Parakeet (online parfor",
+    "Parakeet (fused 1-pass parfor)",
+    "Parakeet (rolling parfor)",
+    "Parakeet (par.map)",
+    "Parakeet (par.scan)",
+    "Parakeet (par.allpairs)",
+    "Parakeet (par.value_and_grad)",
+    "Parakeet (scatter_add)",
+    "Parakeet (filter_pairs)",
+    "Parakeet (loop, 1T)",
+  )
+  checked_modules = (
+    ROOT / "benchmarks" / "diverse_suite.py",
+    ROOT / "benchmarks" / "graph_sequence_gpu.py",
+    ROOT / "benchmarks" / "scientific_suite.py",
+    ROOT / "benchmarks" / "bio_head_to_head.py",
+    ROOT / "benchmarks" / "isovar_bench.py",
+    ROOT / "benchmarks" / "tree_models.py",
+    ROOT / "benchmarks" / "pandas_suite.py",
+  )
+  for path in checked_modules:
+    text = path.read_text(encoding="utf-8")
+    for bad in forbidden_labels:
+      assert bad not in text, f"Found unintuitive/legacy arm label {bad!r} in {path.name}"
+
+  # Bio CPU and GPU run identical algorithmic variants (including naive DP, full traceback, cell list, etc.)
+  cpu_bio = inspect.getsource(bio_head_to_head.run_all)
+  gpu_bio = inspect.getsource(bio_head_to_head.run_gpu)
+  for shared_label in (
+    "Parakeet (Myers 64-bit)",
+    "Parakeet (naive DP)",
+    "score-only",
+    "full traceback",
+    "Parakeet (tiled)",
+    "Parakeet (per-structure map)",
+    "Parakeet (parallel pileup)",
+    "Parakeet (per-chain loop)",
+    "Parakeet (array expressions)",
+    "Parakeet (cell list)",
+    "Parakeet (pair filter)",
+    "rolling hash",
+    "read comprehension",
+    "rolling EC + EM",
+    "k-mer + EM",
+  ):
+    assert shared_label in cpu_bio, f"bio run_all missing {shared_label!r}"
+    assert shared_label in gpu_bio, f"bio run_gpu missing {shared_label!r}"
+
+  # Isovar runs both staged and joint pipelines on CPU and GPU.
+  iso_src = inspect.getsource(isovar_bench)
+  assert iso_src.count('"Parakeet (staged pipeline)"') >= 2
+  assert iso_src.count('"Parakeet (joint pipeline)"') >= 2
+
+  # Tree models and scientific suite omit CPU-only 1T Parakeet rows.
+  assert ", 1T)" not in inspect.getsource(tree_models.run_benchmark)
+  assert "Parakeet (1T)" not in inspect.getsource(scientific_suite._run_suite)
 
 
 def test_nanogpt_bench_runs_symmetric_tiers():

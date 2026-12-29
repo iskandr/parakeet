@@ -29,9 +29,7 @@ from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
-  batched_kabsch_rmsd_loop,
   edit_distance_dp,
-  gotoh_global_align,
   gotoh_score_naive,
   myers_edit_distance,
 )
@@ -40,23 +38,18 @@ from examples.bio_extended import (
   contact_map_cell_list,
   contact_map_comp,
   contact_map_filter_pairs,
-  contact_map_loop,
   dihedral_backbone_comp,
-  dihedral_backbone_loop,
   dihedral_backbone_numpy,
   dihedral_backbone_par,
   fastq_kmers_comp,
-  fastq_kmers_loop,
   fastq_kmers_rolling,
   make_rnaseq_dataset,
   rnaseq_quant_kmer_em,
   rnaseq_quant_kmer_em_rolling,
 )
 from examples.bio_gallery import (
-  pileup_loop,
   single_pass_pileup,
   tanimoto_nearest_hit,
-  tanimoto_nearest_hit_loop,
 )
 from examples.patro_longread_rna import (
   build_unitig_sshash_index,
@@ -93,15 +86,118 @@ def _batched_edit_dp(pats, txts):
 
 @par.jit
 def _batched_gotoh_scores(seqs_a, seqs_b, match_s=2, mismatch_s=-1, gap_open=-4, gap_ext=-1):
-  n = seqs_a.shape[0]
-  out = np.empty(n, dtype=np.int32)
+  """3-state affine-gap Gotoh global alignment with full traceback (CPU & CUDA).
 
-  def _one(i):
-    sc, _, _ = gotoh_global_align(seqs_a[i], seqs_b[i], match_s, mismatch_s, gap_open, gap_ext)
-    out[i] = sc
+  Uses pre-allocated batched rolling DP rows and a compact 1-byte-per-cell packed
+  traceback table (2 bits each for M, Ix, Iy predecessor states) so the exact same
+  code compiles and runs in parallel on both multicore CPU and CUDA GPU.
+  """
+  b = seqs_a.shape[0]
+  n = seqs_a.shape[1]
+  m = seqs_b.shape[1]
+  neg_inf = np.int32(-1_000_000_000)
+  scores = np.empty(b, dtype=np.int32)
+  tb = np.zeros((b, n + 1, m + 1), dtype=np.uint8)
+  M_row = np.full((b, 2, m + 1), neg_inf, dtype=np.int32)
+  Ix_row = np.full((b, 2, m + 1), neg_inf, dtype=np.int32)
+  Iy_row = np.full((b, 2, m + 1), neg_inf, dtype=np.int32)
+  cigar_ops = np.zeros((b, n + m), dtype=np.uint8)
+  cigar_lens = np.zeros((b, n + m), dtype=np.int32)
 
-  par.parfor(_one, n)
-  return out
+  def _one(k):
+    M_row[k, 0, 0] = np.int32(0)
+    for j in range(1, m + 1):
+      Iy_row[k, 0, j] = np.int32(gap_open + j * gap_ext)
+      tb[k, 0, j] = np.uint8(0 if j == 1 else (2 << 4))
+    for i in range(1, n + 1):
+      cur = i & 1
+      prv = 1 - cur
+      ai = seqs_a[k, i - 1]
+      M_row[k, cur, 0] = neg_inf
+      Ix_row[k, cur, 0] = np.int32(gap_open + i * gap_ext)
+      Iy_row[k, cur, 0] = neg_inf
+      tb[k, i, 0] = np.uint8(0 if i == 1 else (1 << 2))
+      for j in range(1, m + 1):
+        # Ix (gap in seq_b, advance i)
+        from_m = M_row[k, prv, j] + np.int32(gap_open + gap_ext)
+        from_ix = Ix_row[k, prv, j] + np.int32(gap_ext)
+        if from_m >= from_ix:
+          ix_v = from_m
+          t_ix = np.uint8(0)
+        else:
+          ix_v = from_ix
+          t_ix = np.uint8(1)
+        Ix_row[k, cur, j] = ix_v
+
+        # Iy (gap in seq_a, advance j)
+        from_my = M_row[k, cur, j - 1] + np.int32(gap_open + gap_ext)
+        from_iy = Iy_row[k, cur, j - 1] + np.int32(gap_ext)
+        if from_my >= from_iy:
+          iy_v = from_my
+          t_iy = np.uint8(0)
+        else:
+          iy_v = from_iy
+          t_iy = np.uint8(2)
+        Iy_row[k, cur, j] = iy_v
+
+        # M (align ai with seq_b[j - 1])
+        sub = np.int32(match_s) if ai == seqs_b[k, j - 1] else np.int32(mismatch_s)
+        best_p = M_row[k, prv, j - 1]
+        t_m = np.uint8(0)
+        if Ix_row[k, prv, j - 1] > best_p:
+          best_p = Ix_row[k, prv, j - 1]
+          t_m = np.uint8(1)
+        if Iy_row[k, prv, j - 1] > best_p:
+          best_p = Iy_row[k, prv, j - 1]
+          t_m = np.uint8(2)
+        M_row[k, cur, j] = best_p + sub
+        tb[k, i, j] = t_m | (t_ix << np.uint8(2)) | (t_iy << np.uint8(4))
+
+    last = n & 1
+    best_sc = M_row[k, last, m]
+    st = np.int32(0)
+    if Ix_row[k, last, m] > best_sc:
+      best_sc = Ix_row[k, last, m]
+      st = np.int32(1)
+    if Iy_row[k, last, m] > best_sc:
+      best_sc = Iy_row[k, last, m]
+      st = np.int32(2)
+
+    # Full traceback & run-length encoded CIGAR
+    ii = n
+    jj = m
+    r_cnt = np.int32(0)
+    cur_op = np.uint8(255)
+    cur_len = np.int32(0)
+    while ii > 0 or jj > 0:
+      packed = tb[k, ii, jj]
+      op = np.uint8(st)
+      if st == 0:
+        st = np.int32(packed & np.uint8(3))
+        ii -= 1
+        jj -= 1
+      elif st == 1:
+        st = np.int32((packed >> np.uint8(2)) & np.uint8(3))
+        ii -= 1
+      else:
+        st = np.int32((packed >> np.uint8(4)) & np.uint8(3))
+        jj -= 1
+      if op == cur_op:
+        cur_len += np.int32(1)
+      else:
+        if cur_len > 0:
+          cigar_ops[k, r_cnt] = cur_op
+          cigar_lens[k, r_cnt] = cur_len
+          r_cnt += np.int32(1)
+        cur_op = op
+        cur_len = np.int32(1)
+    if cur_len > 0:
+      cigar_ops[k, r_cnt] = cur_op
+      cigar_lens[k, r_cnt] = cur_len
+    scores[k] = best_sc
+
+  par.parfor(_one, b)
+  return scores
 
 
 @par.jit
@@ -277,12 +373,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     lambda: _batched_myers(pats, txts, _backend="multicore"), repeats, check=lambda out: ref_ed_box.append(out)
   )
   ref_ed = ref_ed_box[0]
-  ed_arms["Parakeet (Myers, 1T)"] = _bench(
-    lambda: _batched_myers(pats, txts, _backend="c"),
-    repeats,
-    check=lambda out: np.testing.assert_array_equal(ref_ed, out),
-  )
-  ed_arms["Parakeet (naive DP, multicore)"] = _bench(
+  ed_arms["Parakeet (naive DP)"] = _bench(
     lambda: _batched_edit_dp(pats, txts, _backend="multicore"),
     repeats,
     check=lambda out: np.testing.assert_array_equal(ref_ed, out),
@@ -394,13 +485,8 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     lambda: _batched_gotoh_naive(sa, sb, _backend="multicore"), repeats, check=lambda out: ref_gotoh_box.append(out)
   )
   ref_gotoh = ref_gotoh_box[0]
-  gotoh_arms["Parakeet (traceback, multicore)"] = _bench(
+  gotoh_arms["Parakeet (full traceback)"] = _bench(
     lambda: _batched_gotoh_scores(sa, sb, _backend="multicore"),
-    repeats,
-    check=lambda out: np.testing.assert_array_equal(ref_gotoh, out),
-  )
-  gotoh_arms["Parakeet (traceback, 1T)"] = _bench(
-    lambda: _batched_gotoh_scores(sa, sb, _backend="c"),
     repeats,
     check=lambda out: np.testing.assert_array_equal(ref_gotoh, out),
   )
@@ -527,17 +613,6 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore"), repeats, check=lambda out: ref_tan_box.append(out)
   )
   ref_tan = ref_tan_box[0]
-  tan_arms["Parakeet (tiled, 1T)"] = _bench(
-    lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="c"),
-    repeats,
-    check=lambda out: np.testing.assert_array_equal(ref_tan, out),
-  )
-  tan_arms["Parakeet (naive loop, 1T)"] = _bench(
-    lambda: tanimoto_nearest_hit_loop(q_fp, l_fp, _backend="c"),
-    max(5, repeats // 2),
-    warmup=1,
-    check=lambda out: np.testing.assert_array_equal(ref_tan, out),
-  )
   try:
     from rdkit import DataStructs
     from rdkit.DataStructs import ExplicitBitVect
@@ -671,14 +746,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   ref_rmsd = _np_kabsch_batch()
   _chk_rmsd = lambda out: np.testing.assert_allclose(ref_rmsd, out, rtol=1e-10, atol=1e-10)  # noqa: E731
   kabsch_arms: dict[str, dict] = {
-    "Parakeet (par.map)": _bench(
+    "Parakeet (per-structure map)": _bench(
       lambda: batched_kabsch_rmsd(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
     ),
     "Parakeet (comprehension)": _bench(
       lambda: batched_kabsch_rmsd_comp(P_batch, Q_ref, _backend="multicore"), repeats, check=_chk_rmsd
-    ),
-    "Parakeet (naive loop, 1T)": _bench(
-      lambda: batched_kabsch_rmsd_loop(P_batch, Q_ref, _backend="c"), repeats, check=_chk_rmsd
     ),
     "NumPy (batched SVD)": _bench(_np_kabsch_batch, repeats),
   }
@@ -818,16 +890,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   _chk_pile_tup = lambda out: np.testing.assert_array_equal(ref_pile_check, np.stack(out, axis=0))  # noqa: E731
   _chk_pile_arr = lambda out: np.testing.assert_array_equal(ref_pile_check, out)  # noqa: E731
   pile_arms = {
-    "Parakeet (scatter_add)": _bench(
+    "Parakeet (parallel pileup)": _bench(
       lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"),
       repeats,
       check=_chk_pile_tup,
-    ),
-    "Parakeet (scatter, 1T)": _bench(
-      lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats, check=_chk_pile_tup
-    ),
-    "Parakeet (naive loop, 1T)": _bench(
-      lambda: pileup_loop(pos, bases, phred, is_rev, contig_len, _backend="c"), repeats, check=_chk_pile_tup
     ),
     "NumPy (6× bincount)": _bench(_np_pileup, repeats),
   }
@@ -931,7 +997,6 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   text_reads = [bytes(symbols[row]).decode("ascii") for row in reads_rag]
   patro_arms = {
     "Parakeet (packed input to result)": _bench(lambda: run_patro(reads_rag, "multicore"), repeats, check=check_map),
-    "Parakeet (packed, 1T)": _bench(lambda: run_patro(reads_rag, "c"), repeats, check=check_map),
     "Parakeet (list[str] to result)": _bench(
       lambda: run_patro(ascii_to_two_bit(text_reads), "multicore"), repeats, check=check_map
     ),
@@ -971,17 +1036,14 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     np.testing.assert_allclose(out[1], ref_psi, rtol=rtol, atol=atol)
 
   dih_arms: dict[str, dict] = {
-    "Parakeet (par.parfor)": _bench(
+    "Parakeet (per-chain loop)": _bench(
       lambda: dihedral_backbone_par(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
     ),
     "Parakeet (comprehension)": _bench(
       lambda: dihedral_backbone_comp(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
     ),
-    "Parakeet (NumPy)": _bench(
+    "Parakeet (array expressions)": _bench(
       lambda: dihedral_backbone_numpy(bb_N, bb_CA, bb_C, _backend="multicore"), repeats, check=_chk_dih
-    ),
-    "Parakeet (loop, 1T)": _bench(
-      lambda: dihedral_backbone_loop(bb_N, bb_CA, bb_C, _backend="c"), repeats, check=_chk_dih
     ),
     "NumPy (broadcast)": _bench(_np_ramachandran, repeats),
   }
@@ -1103,7 +1165,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     np.testing.assert_array_equal(got_enc, ref_enc)
 
   cm_arms: dict[str, dict] = {
-    "Parakeet (cell list, multicore)": _bench(
+    "Parakeet (cell list)": _bench(
       lambda: contact_map_cell_list(ca_coords, 8.0, _backend="multicore"),
       repeats,
       check=lambda out: ref_src_box.append(out),
@@ -1113,16 +1175,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
       repeats,
       check=_chk_contacts,
     ),
-    "Parakeet (filter_pairs)": _bench(
+    "Parakeet (pair filter)": _bench(
       lambda: contact_map_filter_pairs(ca_coords, 8.0, _backend="multicore"),
       repeats,
       check=lambda out: _assert_eq(len(out.values), 2 * len(ref_src_box[0][0])),
-    ),
-    "Parakeet (loop, 1T)": _bench(
-      lambda: contact_map_loop(ca_coords, 8.0, _backend="c"),
-      max(5, repeats // 2),
-      warmup=1,
-      check=_chk_contacts,
     ),
   }
   try:
@@ -1246,20 +1302,14 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
 
   ref_fq_box: list[tuple[int, int]] = []
   fq_arms: dict[str, dict] = {
-    "Parakeet (rolling parfor)": _bench(
+    "Parakeet (rolling hash)": _bench(
       lambda: fastq_kmers_rolling(reads_fq, quals_fq, 25.0, 21, _backend="multicore"),
       repeats,
       check=lambda out: ref_fq_box.append(out),
     ),
-    "Parakeet (read comprehension, multicore)": _bench(
+    "Parakeet (read comprehension)": _bench(
       lambda: fastq_kmers_comp(reads_fq, quals_fq, 25.0, 21, _backend="multicore"),
       repeats,
-      check=lambda out: _assert_eq(out, ref_fq_box[0]),
-    ),
-    "Parakeet (rolling loop, 1T)": _bench(
-      lambda: fastq_kmers_loop(reads_fq, quals_fq, 25.0, 21, _backend="c"),
-      max(5, repeats // 2),
-      warmup=1,
       check=lambda out: _assert_eq(out, ref_fq_box[0]),
     ),
   }
@@ -1380,19 +1430,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
       repeats,
       check=_chk_em,
     ),
-    "Parakeet (k-mer + EM, multicore)": _bench(
+    "Parakeet (k-mer + EM)": _bench(
       lambda: rnaseq_quant_kmer_em(
         sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="multicore"
       ),
       repeats,
-      check=_chk_em,
-    ),
-    "Parakeet (rolling EC + EM, 1T)": _bench(
-      lambda: rnaseq_quant_kmer_em_rolling(
-        sr_reads, kidx["ht"], kidx["post_offs"], kidx["post_tx"], kidx["eff_lens"], kidx["n_tx"], _backend="c"
-      ),
-      max(5, repeats // 2),
-      warmup=1,
       check=_chk_em,
     ),
   }
@@ -1812,6 +1854,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_ed),
   )
+  _try_arm(
+    ed_arms,
+    "Parakeet (naive DP)",
+    lambda: _batched_edit_dp(d_pats, d_txts, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_ed),
+  )
   import pandas as pd
   from biotite.sequence import NucleotideSequence
 
@@ -1855,6 +1904,7 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   scores = _batched_gotoh_naive(sa, sb, _backend="multicore")
   gotoh = {}
   native_arm(gotoh, "score-only", lambda: _batched_gotoh_naive(da, db, _backend="cuda"), scores)
+  native_arm(gotoh, "full traceback", lambda: _batched_gotoh_scores(da, db, _backend="cuda"), scores)
   native_arm(
     gotoh, "Biotite sequences to score", lambda: inputs.gotoh_symbols(native_a, native_b, _backend="cuda"), scores
   )
@@ -1925,7 +1975,7 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   d_pb, d_qr = par.to_device(p_batch, backend="cuda"), par.to_device(q_ref, backend="cuda")
   kabsch_arms: dict[str, dict] = {}
   for label, fn in (
-    ("Parakeet (par.map)", batched_kabsch_rmsd),
+    ("Parakeet (per-structure map)", batched_kabsch_rmsd),
     ("Parakeet (comprehension)", batched_kabsch_rmsd_comp),
   ):
     _try_arm(
@@ -1971,7 +2021,7 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   pile_arms: dict[str, dict] = {}
   _try_arm(
     pile_arms,
-    "Parakeet (scatter_add)",
+    "Parakeet (parallel pileup)",
     lambda: single_pass_pileup(*d_pile, contig_len, _backend="cuda"),
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_pile),
@@ -2007,9 +2057,9 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   d_bb = tuple(par.to_device(x, backend="cuda") for x in (bb_N, bb_CA, bb_C))
   dih_arms: dict[str, dict] = {}
   for label, fn in (
+    ("Parakeet (per-chain loop)", dihedral_backbone_par),
     ("Parakeet (comprehension)", dihedral_backbone_comp),
-    ("Parakeet (par.parfor)", dihedral_backbone_par),
-    ("Parakeet (NumPy)", dihedral_backbone_numpy),
+    ("Parakeet (array expressions)", dihedral_backbone_numpy),
   ):
     _try_arm(
       dih_arms,
@@ -2078,8 +2128,9 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   d_coords = par.to_device(coords, backend="cuda")
   cm_arms: dict[str, dict] = {}
   for label, fn in (
+    ("Parakeet (cell list)", contact_map_cell_list),
     ("Parakeet (comprehension)", contact_map_comp),
-    ("Parakeet (filter_pairs)", contact_map_filter_pairs),
+    ("Parakeet (pair filter)", contact_map_filter_pairs),
   ):
     _try_arm(
       cm_arms,
@@ -2128,8 +2179,14 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   fastq = {}
   native_arm(
     fastq,
-    "rolling parfor",
+    "rolling hash",
     lambda: fastq_kmers_rolling(device_reads, device_quals, 25.0, 21, _backend="cuda"),
+    expected,
+  )
+  native_arm(
+    fastq,
+    "read comprehension",
+    lambda: fastq_kmers_comp(device_reads, device_quals, 25.0, 21, _backend="cuda"),
     expected,
   )
   native_arm(fastq, "FASTQ text pairs to result", lambda: inputs.fastq_pairs(pairs, "cuda"), expected)
@@ -2197,6 +2254,12 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     quant,
     "rolling EC + EM",
     lambda: rnaseq_quant_kmer_em_rolling(sr, *quant_args, _backend="cuda"),
+    abundances,
+  )
+  native_arm(
+    quant,
+    "k-mer + EM",
+    lambda: rnaseq_quant_kmer_em(sr, *quant_args, _backend="cuda"),
     abundances,
   )
   native_arm(

@@ -583,9 +583,9 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   bs_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
     for label, fn in (
-      ("Parakeet (NumPy)", black_scholes_numpy),
+      ("Parakeet (array expressions)", black_scholes_numpy),
       ("Parakeet (comprehension)", black_scholes_comp),
-      ("Parakeet (par.map)", black_scholes_par),
+      ("Parakeet (elementwise map)", black_scholes_par),
     ):
       _try_arm(
         bs_arms,
@@ -595,14 +595,6 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
         check=_chk_bs_exact,
       )
     if not cuda:
-      _try_arm(
-        bs_arms,
-        "Parakeet (loop, 1T)",
-        lambda: black_scholes_loop(price, strike, t_exp, rate, vol),
-        arm_repeats=max(3, repeats // 2),
-        warmup=1,
-        check=_chk_bs_exact,
-      )
       _try_arm(bs_arms, "NumPy (broadcast)", _np_bs)
   if numba is not None:
 
@@ -727,19 +719,11 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   mb_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
     for label, fn in (
-      ("Parakeet (par.allpairs)", mandelbrot_par),
+      ("Parakeet (2D grid map)", mandelbrot_par),
       ("Parakeet (comprehension)", mandelbrot_comp),
     ):
       _try_arm(mb_arms, label, lambda f=fn: f(d_xs, d_ys, max_iter), sync=pk_sync, check=_chk_mb)
     if not cuda:
-      _try_arm(
-        mb_arms,
-        "Parakeet (loop, 1T)",
-        lambda: mandelbrot_loop(xs, ys, max_iter),
-        arm_repeats=max(3, repeats // 2),
-        warmup=1,
-        check=_chk_mb,
-      )
       if mb_size <= 2048:
         _try_arm(mb_arms, "NumPy (vectorized)", _np_mandel, arm_repeats=max(3, repeats // 3), warmup=1, check=_chk_mb)
       else:
@@ -893,20 +877,12 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   nb_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
     for label, fn in (
-      ("Parakeet (par.parfor)", nbody_par),
-      ("Parakeet (NumPy)", nbody_numpy),
+      ("Parakeet (per-body loop)", nbody_par),
+      ("Parakeet (array expressions)", nbody_numpy),
       ("Parakeet (comprehension)", nbody_comp),
     ):
       _try_arm(nb_arms, label, lambda f=fn: f(d_pos, d_mass, eps2), sync=pk_sync, check=_chk_nb)
     if not cuda:
-      _try_arm(
-        nb_arms,
-        "Parakeet (loop, 1T)",
-        lambda: nbody_loop(pos, mass, eps2),
-        arm_repeats=max(3, repeats // 2),
-        warmup=1,
-        check=_chk_nb,
-      )
       _try_arm(nb_arms, "NumPy (broadcast)", _np_nbody, arm_repeats=max(3, repeats // 3), warmup=1, check=_chk_nb)
   if numba is not None:
 
@@ -1030,20 +1006,12 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   jac_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
     for label, fn in (
-      ("Parakeet (NumPy)", jacobi_numpy),
-      ("Parakeet (par.parfor)", jacobi_par),
+      ("Parakeet (array slicing)", jacobi_numpy),
+      ("Parakeet (per-cell loop)", jacobi_par),
       ("Parakeet (comprehension)", jacobi_comp),
     ):
       _try_arm(jac_arms, label, lambda f=fn: f(d_grid, j_steps), sync=pk_sync, check=_chk_jac)
     if not cuda:
-      _try_arm(
-        jac_arms,
-        "Parakeet (loop, 1T)",
-        lambda: jacobi_loop(grid, j_steps),
-        arm_repeats=max(3, repeats // 2),
-        warmup=1,
-        check=_chk_jac,
-      )
       _try_arm(jac_arms, "NumPy (slicing)", _np_jacobi, check=_chk_jac)
   if numba is not None:
 
@@ -1122,11 +1090,9 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   d_ema = _stage_pk(x_ema)
   ema_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
-    _try_arm(ema_arms, "Parakeet (par.scan)", lambda: ema_scan(d_ema, alpha), sync=pk_sync, check=_chk_ema)
+    _try_arm(ema_arms, "Parakeet (prefix scan)", lambda: ema_scan(d_ema, alpha), sync=pk_sync, check=_chk_ema)
     _try_arm(ema_arms, "Parakeet (SciPy lfilter)", lambda: ema_scipy(d_ema, alpha), sync=pk_sync, check=_chk_ema)
   if not cuda:
-    with par.options(backend="c"):
-      _try_arm(ema_arms, "Parakeet (1T)", lambda: ema_scan(x_ema, alpha), check=_chk_ema)
     try:
       from scipy.signal import lfilter
 
@@ -1244,19 +1210,11 @@ def _run_suite(*, device: str = "cpu", threads: int = 24, repeats: int = 5, scal
   km_arms: dict[str, dict] = {}
   with par.options(backend=parakeet_backend, num_threads=threads):
     for label, fn in (
-      ("Parakeet (NumPy)", kmeans_step_numpy),
+      ("Parakeet (array expressions)", kmeans_step_numpy),
       ("Parakeet (comprehension)", kmeans_step_comp),
     ):
       _try_arm(km_arms, label, lambda f=fn: f(d_pts, d_cents), sync=pk_sync, check=_chk_km)
     if not cuda:
-      _try_arm(
-        km_arms,
-        "Parakeet (loop, 1T)",
-        lambda: kmeans_step_loop(pts, cents),
-        arm_repeats=max(3, repeats // 2),
-        warmup=1,
-        check=_chk_km,
-      )
       _try_arm(km_arms, "NumPy (matmul + add.at)", _np_kmeans, arm_repeats=max(3, repeats // 2), warmup=1)
   if numba is not None:
 
