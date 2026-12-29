@@ -1821,40 +1821,41 @@ def _fuse_dual_marginals(fn: ir.Function) -> bool:
 
 def rewrite_algebraic_graph(fn: ir.Function, options, ctx=None) -> None:
   """Run cross-statement algebraic rewrites to a fixed point."""
+  from .algebraic_graph import RecurrenceExpr, ReduceExpr
+  from .analysis_context import snapshot_block
+
   if not getattr(options, "fusion", True):
     return
   is_gpu = bool(getattr(getattr(options, "target", None), "is_gpu", False))
+
+  def _run_step(step_fn) -> bool:
+    snap = snapshot_block(fn.body) if ctx is not None else None
+    did_change = step_fn()
+    if did_change and ctx is not None and snap is not None:
+      ctx.notify_block_diff(snap)
+    return did_change
+
   for _ in range(8):
     changed = False
-    if _push_homomorphisms(fn, options):
+    g = ctx.algebraic_graph if ctx is not None else None
+    has_recur = True if g is None else any(isinstance(n, RecurrenceExpr) for n in g.nodes.values())
+    n_reduces = 2 if g is None else sum(1 for n in g.nodes.values() if isinstance(n, ReduceExpr))
+
+    if _run_step(lambda: _push_homomorphisms(fn, options)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
-    if _flatten_nested_reduces(fn):
+    if _run_step(lambda: _flatten_nested_reduces(fn)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
-    if _push_general_contractions(fn, options, ctx=ctx):
+    if _run_step(lambda: _push_general_contractions(fn, options, ctx=ctx)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
-    if _push_contraction_scans(fn):
+    if has_recur and _run_step(lambda: _push_contraction_scans(fn)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
-    if _eliminate_terminal_scan(fn):
+    if has_recur and _run_step(lambda: _eliminate_terminal_scan(fn)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
-    if _deduplicate_equal_total_reductions(fn):
+    if n_reduces >= 2 and _run_step(lambda: _deduplicate_equal_total_reductions(fn)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
     # Strip-based 2D dual-marginal fusion improves CPU L2 reuse, whereas GPU
     # native reductions already saturate all SMs at full 2D parallelism.
-    if not is_gpu and _fuse_dual_marginals(fn):
+    if not is_gpu and n_reduces >= 2 and _run_step(lambda: _fuse_dual_marginals(fn)):
       changed = True
-      if ctx is not None:
-        ctx.notify_block_changed()
     if not changed:
       break

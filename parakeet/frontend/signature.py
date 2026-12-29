@@ -40,7 +40,14 @@ from ..ndtypes import (
   from_dtype,
   is_supported_dtype,
 )
-from ..syntax.records import ComplexArrayRecord, ComplexScalarRecord, ComplexTypeVal, StructuredRecord, record_type
+from ..syntax.records import (
+  ComplexArrayRecord,
+  ComplexScalarRecord,
+  ComplexTypeVal,
+  RecordArrayRecord,
+  StructuredRecord,
+  record_type,
+)
 
 Key = tuple
 
@@ -360,6 +367,75 @@ def _classify_function(value: pytypes.FunctionType, leaves: list, fixups: list |
   return ("fn", code, id(value.__globals__), tuple(cell_keys))
 
 
+class _DeferredCopy:
+  """Deferred contiguous/aligned copy of an interleaved or unaligned NumPy array leaf.
+
+  Avoids eagerly deinterleaving/copying dead fields of external NumPy structured
+  AoS arrays before ``Specialization.live_fields`` confirms the leaf is live.
+  """
+
+  __slots__ = ("original", "dtype", "shape", "ndim", "size", "itemsize", "nbytes", "strides", "_materialized")
+
+  def __init__(self, original: np.ndarray, dtype: np.dtype) -> None:
+    self.original = original
+    self.dtype = np.dtype(dtype)
+    self.shape = original.shape
+    self.ndim = original.ndim
+    self.size = original.size
+    self.itemsize = self.dtype.itemsize
+    self.nbytes = self.size * self.itemsize
+    # Exact C-contiguous byte strides this leaf will have if materialized.
+    st: list[int] = [0] * self.ndim
+    acc = self.itemsize
+    for k in range(self.ndim - 1, -1, -1):
+      st[k] = acc
+      acc *= self.shape[k]
+    self.strides = tuple(st)
+    self._materialized: np.ndarray | None = None
+
+  @property
+  def materialized(self) -> bool:
+    return self._materialized is not None
+
+  def materialize(self) -> np.ndarray:
+    arr = self._materialized
+    if arr is None:
+      if self.original.dtype == self.dtype and self.original.flags.aligned:
+        arr = np.ascontiguousarray(self.original)
+      else:
+        arr = np.require(self.original, dtype=self.dtype, requirements=["A", "C"])
+      self._materialized = arr
+    return arr
+
+
+@contextmanager
+def defer_copy_scope():
+  """Defer contiguous/aligned copies of interleaved AoS fields until ``LiveFields`` pruning."""
+  prev = getattr(_active, "defer_copies", None)
+  if prev is not None:
+    yield prev
+    return
+  dedup: dict[tuple, _DeferredCopy] = {}
+  _active.defer_copies = dedup
+  try:
+    yield dedup
+  finally:
+    _active.defer_copies = None
+
+
+def _make_deferred_copy(original: np.ndarray, target_dt: np.dtype) -> _DeferredCopy | None:
+  dedup = getattr(_active, "defer_copies", None)
+  if dedup is None:
+    return None
+  dt = np.dtype(target_dt)
+  key = (original.ctypes.data, original.shape, original.strides, dt)
+  dc = dedup.get(key)
+  if dc is None:
+    dc = _DeferredCopy(original, dt)
+    dedup[key] = dc
+  return dc
+
+
 @contextmanager
 def adapt_scope():
   """Scope per-call boundary adaptation so aliased one-shot streams are materialized once."""
@@ -403,7 +479,20 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
           )
         for s in value.strides:
           if s % itemsize:
-            # e.g. a field of a structured array: copy into a regular layout
+            # e.g. a field of a structured array: defer copy until LiveFields confirms liveness
+            dc = _make_deferred_copy(value, dt) if fixups is not None else None
+            if dc is not None:
+              fixups.append((value, dc))
+              leaves.append(dc)
+              shape = value.shape
+              ndim = len(shape)
+              return (
+                "a",
+                elt,
+                ndim,
+                _C_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim))),
+                _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+              )
             converted = np.ascontiguousarray(value)
             if fixups is not None:
               fixups.append((value, converted))
@@ -434,6 +523,22 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       return ("rec", rec, classify(rec.values(value), leaves, fixups))
     elt = _lookup_dtype_elt(dt)
     if elt is None or not value.flags.aligned or not dt.isnative:
+      native_dt = dt.newbyteorder("=")
+      if fixups is not None and is_supported_dtype(native_dt):
+        dc = _make_deferred_copy(value, native_dt)
+        if dc is not None:
+          fixups.append((value, dc))
+          leaves.append(dc)
+          n_elt = _lookup_dtype_elt(native_dt)
+          shape = value.shape
+          ndim = len(shape)
+          return (
+            "a",
+            n_elt,
+            ndim,
+            _C_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim))),
+            _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+          )
       converted = _convert_array(value)
       if fixups is not None:
         fixups.append((value, converted))
@@ -443,7 +548,20 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       itemsize = value.itemsize
       for s in value.strides:
         if s % itemsize:
-          # e.g. a field of a structured array: copy into a regular layout
+          # e.g. a field of a structured array: defer copy until LiveFields confirms liveness
+          dc = _make_deferred_copy(value, value.dtype) if fixups is not None else None
+          if dc is not None:
+            fixups.append((value, dc))
+            leaves.append(dc)
+            shape = value.shape
+            ndim = len(shape)
+            return (
+              "a",
+              elt,
+              ndim,
+              _C_LAYOUTS[ndim] if ndim < 16 else ("P", tuple(range(ndim))),
+              _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
+            )
           converted = np.ascontiguousarray(value)
           if fixups is not None:
             fixups.append((value, converted))
@@ -459,6 +577,9 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
       classify_layout(value),
       _ALL_FALSE[ndim] if (ndim < 16 and 1 not in shape) else tuple(d == 1 for d in shape),
     )
+  if getattr(t, "__parakeet_record_array__", False):
+    rec = RecordArrayRecord(value._cls, value._names, len(value._shape), value._dtype)
+    return ("rec", rec, classify(tuple(value._fields[n] for n in value._names), leaves, fixups))
   if getattr(t, "__parakeet_device_array__", False):
     dt = value.dtype
     info = _DTYPE_TO_ELT.get(dt)

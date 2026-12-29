@@ -1,6 +1,6 @@
-"""Core algebraic operator graph (``AlgebraicGraph``) lifted from Parakeet's ``Index*`` IR.
+"""Core data-parallel operator graph (``AlgebraicGraph``) lifted from Parakeet's ``Index*`` IR.
 
-Provides a unified, finite, non-recursive representation of numerical programs
+Provides a unified, finite, hierarchical representation of numerical programs
 aligned 1-to-1 with Parakeet's core index operators:
 
 * :class:`InputNode` — external scalar or tensor parameter leaf
@@ -11,31 +11,39 @@ aligned 1-to-1 with Parakeet's core index operators:
 * :class:`ExpandExpr` — 1-to-K ragged domain expansion (``IndexFilter`` is the 0/1 case)
 * :class:`RecurrenceExpr` — causal dependence over any acyclic offset cone
   (unifying 1D ``IndexScan``, order-k IIR, and multi-D ``IndexWavefront``)
+* :class:`CallNode` — hierarchical subfunction call (``CallSub``) with
+  :class:`BoundaryProfile` and sound boundary-peeling classification
 * :class:`CondExpr` / :class:`LoopExpr` / :class:`OpaqueOp` — structured control
   flow, iterative loops, and explicit semantic boundaries
 
-Cross-statement and cross-output algebraic relations (:class:`SharedInputs`,
-:class:`EqualReduction`, :class:`Normalized`, :class:`Separable`) are derived
-forward across the DAG so optimization passes and
-:func:`parakeet.inspect_algebraic_properties` share a single source of truth.
+Cross-statement and cross-output relations (:class:`SharedInputs`,
+:class:`EqualReduction`, :class:`Normalized`, :class:`Separable`) are
+maintained incrementally in ``O(deg)`` on :class:`AlgebraicGraphState` so
+optimization passes and :func:`parakeet.inspect_algebraic_properties` share a
+single source of truth.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any
 
 from ..syntax import ir
 from .algebraic_properties import (
+  AlgebraicSignature,
   CoupledGroupLaw,
   SemiringLaw,
+  _probe_unary_homomorphisms,
   analyze_combiner_ir,
+  analyze_function_algebraic_signature,
   fold_canonical_key,
   folds_equivalent_ir,
   infer_fold_sign_fields,
   infer_reduction_semiring_ir,
 )
+from .live_fields import analyze_live_fields
 
 # ---------------------------------------------------------------------------
 # Axes
@@ -58,6 +66,60 @@ class SegmentedAxis:
 
 
 Axis = Extent | SegmentedAxis
+
+
+# ---------------------------------------------------------------------------
+# Hierarchical boundary profile & action classification
+# ---------------------------------------------------------------------------
+
+
+class BoundaryAction(StrEnum):
+  """Sound optimization action classified at a :class:`CallNode` boundary."""
+
+  INERT = "inert"
+  PEEL_ENTRY = "peel_entry"
+  PEEL_EXIT = "peel_exit"
+  INLINE_CANCEL = "inline_cancel"
+
+
+@dataclass(frozen=True)
+class FrontierPort:
+  """Boundary descriptor for one formal parameter (entry) or return value (exit) of a subfunction."""
+
+  index: int
+  name: str
+  direction: str  # "entry" | "exit"
+  role: str  # "map" | "reduce" | "contraction" | "normalized" | "separable" | "scatter" | "recurrence" | "expand" | "mutated" | "call" | "passthrough" | "unused" | "opaque"
+  node_ids: tuple[str, ...] = ()
+  node_kinds: tuple[str, ...] = ()
+  pure: bool = True
+  fusible: bool = False
+  single_use: bool = False
+  peelable: bool = False
+  mutated: bool = False
+  is_normalized: bool = False
+  is_separable: bool = False
+  has_semiring: bool = False
+  combiner_laws: tuple[CoupledGroupLaw, ...] = ()
+  semiring_laws: tuple[SemiringLaw, ...] = ()
+  homomorphisms: tuple[tuple[str, str], ...] = ()
+  live: bool = True
+  live_fields: frozenset[int | str] = frozenset()
+
+
+@dataclass(frozen=True)
+class BoundaryProfile:
+  """Inter-procedural boundary summary for a reusable subfunction subgraph ``G_S``."""
+
+  entry_frontier: tuple[FrontierPort, ...]
+  exit_frontier: tuple[FrontierPort, ...]
+  algebraic_signature: AlgebraicSignature
+  live_fields: dict[int, frozenset[int | str]]
+  name: str = ""
+
+  @property
+  def live_param_indices(self) -> frozenset[int]:
+    return frozenset(idx for idx, fields in self.live_fields.items() if fields)
 
 
 # ---------------------------------------------------------------------------
@@ -95,6 +157,8 @@ class MapExpr:
   dtype: str
   linear_in: tuple[str, ...] = ()
   separable_op: str | None = None
+  direct_sources: tuple[str, ...] = ()
+  homomorphisms: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +191,7 @@ class ScatterExpr:
   value_sources: tuple[str, ...]
   ops: tuple[str, ...]
   has_where: bool
+  direct_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,6 +203,7 @@ class ExpandExpr:
   count_sources: tuple[str, ...]
   emit_sources: tuple[str, ...]
   is_filter: bool
+  direct_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,6 +219,23 @@ class RecurrenceExpr:
   op: str | None
   has_track_max: bool
   dtype: str
+  direct_sources: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CallNode:
+  """Hierarchical subfunction call (``CallSub``) exposing its :class:`BoundaryProfile`."""
+
+  node_id: str
+  sub_idx: int
+  name: str
+  sources: tuple[str, ...]
+  direct_sources: tuple[str, ...] = ()
+  arg_sources: tuple[tuple[str, ...], ...] = ()
+  direct_arg_nodes: tuple[str | None, ...] = ()
+  out_count: int = 0
+  pure: bool = True
+  profile: BoundaryProfile | None = None
 
 
 @dataclass(frozen=True)
@@ -193,6 +276,7 @@ AlgExpr = (
   | ScatterExpr
   | ExpandExpr
   | RecurrenceExpr
+  | CallNode
   | CondExpr
   | LoopExpr
   | OpaqueOp
@@ -249,7 +333,7 @@ AlgebraicRelation = SharedInputs | EqualReduction | Normalized | Separable
 
 @dataclass(frozen=True)
 class AlgebraicGraph:
-  """Core algebraic DAG lifted from an IR function."""
+  """Core data-parallel DAG lifted from an IR function."""
 
   nodes: dict[str, AlgExpr]
   outputs: tuple[str, ...]
@@ -296,6 +380,8 @@ def _fmt_node(node: AlgExpr) -> str:
   if isinstance(node, ExpandExpr):
     kind = "filter" if node.is_filter else "expand"
     return f"ExpandExpr({kind}, count_sources={node.count_sources}, emit_sources={node.emit_sources})"
+  if isinstance(node, CallNode):
+    return f"CallNode({node.name}, sub_idx={node.sub_idx}, pure={node.pure}, sources={node.sources})"
   if isinstance(node, CondExpr):
     return f"CondExpr(cond={node.cond_sources})"
   if isinstance(node, LoopExpr):
@@ -318,7 +404,109 @@ def _fmt_relation(rel: AlgebraicRelation) -> str:
 
 
 # ---------------------------------------------------------------------------
-# IR -> AlgebraicGraph lifter
+# Unary map homomorphism probing (cached by alpha-canonical expression shape)
+# ---------------------------------------------------------------------------
+
+_UNARY_HOM_CACHE: dict[object, tuple[tuple[str, str], ...]] = {}
+
+
+def _canonical_unary_expr_key(expr: ir.Expr, x_uid: int) -> object | None:
+  if isinstance(expr, ir.Var):
+    return ("x", expr.type.strong.name) if expr.uid == x_uid else None
+  if isinstance(expr, ir.Const):
+    v = expr.value
+    if isinstance(v, float) and v == 0.0:
+      import math
+
+      v = "neg0" if math.copysign(1.0, v) < 0 else "pos0"
+    return ("c", expr.type.strong.name, type(v).__name__, v)
+  if isinstance(expr, ir.Cast):
+    inner = _canonical_unary_expr_key(expr.arg, x_uid)
+    return None if inner is None else ("cast", expr.type.strong.name, inner)
+  if isinstance(expr, ir.Prim):
+    args = tuple(_canonical_unary_expr_key(a, x_uid) for a in expr.args)
+    if any(a is None for a in args):
+      return None
+    return ("p", expr.op, expr.type.strong.name, args)
+  return None
+
+
+def _inline_unary_load_expr(
+  val: ir.Expr,
+  local_defs: dict[int, ir.Expr],
+) -> tuple[ir.Expr, ir.Var] | None:
+  """If ``val`` is a pure unary scalar expression over a single ``Load`` (with optional scalar constants),
+  return ``(expr_in_x, x_var)``; otherwise ``None``."""
+  loads: list[ir.Load] = []
+  x_var_holder: list[ir.Var] = []
+  seen_uids: set[int] = set()
+
+  def _walk(e: ir.Expr) -> ir.Expr | None:
+    if isinstance(e, ir.Var):
+      if e.uid in local_defs and e.uid not in seen_uids:
+        seen_uids.add(e.uid)
+        res = _walk(local_defs[e.uid])
+        seen_uids.discard(e.uid)
+        return res
+      return None
+    if isinstance(e, ir.Const):
+      return e
+    if isinstance(e, ir.Load):
+      if not loads:
+        loads.append(e)
+        xv = ir.Var("hx", e.type.strong)
+        x_var_holder.append(xv)
+        return xv
+      # Allow repeated loads of the exact same buffer and index (e.g. x * x)
+      first = loads[0]
+      if (
+        isinstance(e.buf, ir.Var)
+        and isinstance(first.buf, ir.Var)
+        and e.buf.uid == first.buf.uid
+        and ir.same(e.index, first.index)
+      ):
+        return x_var_holder[0]
+      return None
+    if isinstance(e, ir.Cast):
+      inner = _walk(e.arg)
+      return None if inner is None else ir.Cast(inner, e.type)
+    if isinstance(e, ir.Prim):
+      args = []
+      for a in e.args:
+        na = _walk(a)
+        if na is None:
+          return None
+        args.append(na)
+      return ir.Prim(e.op, tuple(args), e.type)
+    return None
+
+  out_expr = _walk(val)
+  if out_expr is None or not x_var_holder:
+    return None
+  return out_expr, x_var_holder[0]
+
+
+def _infer_map_homomorphisms(val: ir.Expr, local_defs: dict[int, ir.Expr]) -> tuple[tuple[str, str], ...]:
+  """Infer monoid homomorphism pairs ``(in_op, out_op)`` for a unary map expression via general IR analysis."""
+  extracted = _inline_unary_load_expr(val, local_defs)
+  if extracted is None:
+    return ()
+  expr_in_x, x_var = extracted
+  # Identity map `x` has no non-trivial cross-monoid cancellation.
+  if isinstance(expr_in_x, ir.Var) and expr_in_x.uid == x_var.uid:
+    return ()
+  key = _canonical_unary_expr_key(expr_in_x, x_var.uid)
+  if key is not None and key in _UNARY_HOM_CACHE:
+    return _UNARY_HOM_CACHE[key]
+  laws = _probe_unary_homomorphisms(expr_in_x, x_var, [], fast_math=False)
+  pairs = tuple(sorted({(h.in_op, h.out_op) for h in laws}))
+  if key is not None:
+    _UNARY_HOM_CACHE[key] = pairs
+  return pairs
+
+
+# ---------------------------------------------------------------------------
+# IR -> AlgebraicGraph lifter helpers
 # ---------------------------------------------------------------------------
 
 
@@ -371,8 +559,7 @@ def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> d
     uids = {v.uid for v in ir.walk_expr(expr) if isinstance(v, ir.Var) and v.uid in coord_uids}
     return {0: uids} if uids else {}
 
-  # Collect ordered coordinate groups left-to-right across add/mul nesting
-  ordered: list[tuple[set[int], bool]] = []  # (coord_uids_in_term, is_strided)
+  ordered: list[tuple[set[int], bool]] = []
 
   def _walk(e: ir.Expr, strided: bool) -> None:
     if isinstance(e, ir.Var):
@@ -385,7 +572,6 @@ def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> d
           _walk(a, strided)
         return
       if e.op == "mul":
-        # Check for nested Horner form `(inner_sum) * stride`
         lhs, rhs = e.args[0], e.args[1]
         if isinstance(lhs, ir.Prim) and lhs.op == "add":
           _walk(lhs, True)
@@ -409,11 +595,9 @@ def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> d
     for ax, (uids, _) in enumerate(ordered):
       axis_map[ax].update(uids)
   elif rank == 2:
-    # Partial rank-2 access (e.g. one axis fixed to a constant): strided -> axis 0, unstrided -> axis 1
     for uids, is_strided in ordered:
       axis_map[0 if is_strided else 1].update(uids)
   else:
-    # Partial higher-rank access: assign trailing unstrided term to axis rank-1, strided terms left-to-right
     strided_terms = [u for u, s in ordered if s]
     unit_terms = [u for u, s in ordered if not s]
     for ax, uids in enumerate(strided_terms):
@@ -429,8 +613,8 @@ def _detect_eliminated_source_axes(
   map_indices: tuple[ir.Var, ...],
   body_stmts: list[ir.Stmt],
   fold_exprs: list[ir.Expr],
-  uid_to_direct: dict[int, str],
-  param_rank: dict[str, int],
+  uid_to_direct: Any,
+  param_rank: Any,
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
   """Determine which source-array axes are contracted by ``red_indices`` for arbitrary rank."""
   red_uids = {v.uid for v in red_indices}
@@ -442,8 +626,10 @@ def _detect_eliminated_source_axes(
   by_source: dict[str, set[int]] = defaultdict(set)
   for expr in all_exprs:
     for sub in ir.walk_expr(expr):
-      if isinstance(sub, ir.Load) and isinstance(sub.buf, ir.Var) and sub.buf.uid in uid_to_direct:
-        src_name = uid_to_direct[sub.buf.uid]
+      if isinstance(sub, ir.Load) and isinstance(sub.buf, ir.Var):
+        src_name = uid_to_direct.get(sub.buf.uid)
+        if src_name is None:
+          continue
         rank = param_rank.get(src_name, 0)
         if rank <= 0:
           continue
@@ -460,22 +646,20 @@ class _StmtLiftRecord:
 
   stmt_id: int
   stmt: ir.Stmt
-  counter_start: int
-  counter_end: int
   emitted_nodes: dict[str, AlgExpr]
   uid_to_node: dict[int, str]
-  uid_to_inputs: dict[int, set[str]]
+  uid_to_inputs: dict[int, frozenset[str]]
   node_rank: dict[str, int]
   marginal_of: dict[str, _MarginalSig]
-  local_relations: list[AlgebraicRelation]
-  buf_div_norm: list[tuple[str, str, str]]
-  buf_exp_sub_lse: list[tuple[str, str, str]]
-  sub_stmt_ids: set[int]
-  read_uids: set[int]
-  def_uids: set[int]
+  local_relations: tuple[AlgebraicRelation, ...]
+  buf_div_norm: tuple[tuple[str, str, str], ...]
+  buf_exp_sub_lse: tuple[tuple[str, str, str], ...]
+  sub_stmt_ids: frozenset[int]
+  read_uids: frozenset[int]
+  def_uids: frozenset[int]
 
 
-def _stmt_rw_uids(stmt: ir.Stmt) -> tuple[set[int], set[int], set[int]]:
+def _stmt_rw_uids(stmt: ir.Stmt) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
   """Return ``(sub_stmt_ids, read_uids, def_uids)`` across ``stmt``'s subtree."""
   sub_ids: set[int] = set()
   reads: set[int] = set()
@@ -490,34 +674,100 @@ def _stmt_rw_uids(stmt: ir.Stmt) -> tuple[set[int], set[int], set[int]]:
       for u in sub.updates:
         if isinstance(u.buf, ir.Var):
           defs.add(u.buf.uid)
+    elif isinstance(sub, ir.CallSub):
+      for v in sub.outs:
+        defs.add(v.uid)
     for e in ir.stmt_exprs(sub):
       for x in ir.walk_expr(e):
         if isinstance(x, ir.Var):
           reads.add(x.uid)
-  return sub_ids, reads, defs
+  return frozenset(sub_ids), frozenset(reads), frozenset(defs)
+
+
+def _deterministic_node_id(
+  prefix: str,
+  uid: int | None,
+  stmt_obj: ir.Stmt,
+  output_paths_by_uid: dict[int, str],
+  used_in_stmt: set[str],
+) -> str:
+  """Generate a deterministic node ID independent of surrounding statement order.
+
+  Output buffers/vars keep their canonical output path (e.g. ``"out_0"``).
+  Internal nodes anchor to ``(prefix, uid, id(stmt_obj))`` so inserting,
+  deleting, or fusing unrelated statements never shifts node IDs of clean
+  statements and always matches a fresh ``lift_algebraic_graph()`` rebuild.
+  """
+  if uid is not None and uid in output_paths_by_uid:
+    return output_paths_by_uid[uid]
+  stag = f"{id(stmt_obj):x}"
+  base = f"{prefix}_u{uid}_{stag}" if uid is not None else f"{prefix}_s{stag}"
+  if base not in used_in_stmt:
+    used_in_stmt.add(base)
+    return base
+  k = 1
+  while f"{base}_{k}" in used_in_stmt:
+    k += 1
+  nid = f"{base}_{k}"
+  used_in_stmt.add(nid)
+  return nid
+
+
+class _LayeredLookup:
+  """Lightweight two-layer mapping over a read-only base lookup + local statement writes."""
+
+  __slots__ = ("_base", "_local")
+
+  def __init__(self, base: Any) -> None:
+    self._base = base
+    self._local: dict[Any, Any] = {}
+
+  def get(self, key: Any, default: Any = None) -> Any:
+    if key in self._local:
+      return self._local[key]
+    return self._base.get(key, default)
+
+  def __contains__(self, key: Any) -> bool:
+    return key in self._local or key in self._base
+
+  def __getitem__(self, key: Any) -> Any:
+    if key in self._local:
+      return self._local[key]
+    return self._base[key]
+
+  def __setitem__(self, key: Any, val: Any) -> None:
+    self._local[key] = val
 
 
 def _lift_top_stmt(
   top_stmt: ir.Stmt,
   *,
-  nodes: dict[str, AlgExpr],
-  uid_to_node: dict[int, str],
-  uid_to_inputs: dict[int, set[str]],
-  node_rank: dict[str, int],
-  marginal_of: dict[str, _MarginalSig],
+  fn: ir.Function,
+  nodes_view: Any,
+  uid_to_node_view: Any,
+  uid_to_inputs_view: Any,
+  node_rank_view: Any,
+  marginal_of_view: Any,
   output_paths_by_uid: dict[int, str],
-  counter: list[int],
+  sub_profiles: dict[int, BoundaryProfile],
+  active_sub_ids: set[int] | None = None,
 ) -> _StmtLiftRecord:
-  """Lift a single top-level statement, mutating the running maps and returning its delta record."""
-  c_start = counter[0]
+  """Lift a single top-level statement against the pre-statement environment view."""
+  nodes = _LayeredLookup(nodes_view)
+  uid_to_node = _LayeredLookup(uid_to_node_view)
+  uid_to_inputs = _LayeredLookup(uid_to_inputs_view)
+  node_rank = _LayeredLookup(node_rank_view)
+  marginal_of = _LayeredLookup(marginal_of_view)
+
   rec_nodes: dict[str, AlgExpr] = {}
   rec_uid_to_node: dict[int, str] = {}
-  rec_uid_to_inputs: dict[int, set[str]] = {}
+  rec_uid_to_inputs: dict[int, frozenset[str]] = {}
   rec_node_rank: dict[str, int] = {}
   rec_marginal_of: dict[str, _MarginalSig] = {}
   rec_relations: list[AlgebraicRelation] = []
   rec_div_norm: list[tuple[str, str, str]] = []
   rec_exp_sub_lse: list[tuple[str, str, str]] = []
+  used_in_stmt: set[str] = set()
 
   def set_node(nid: str, expr: AlgExpr) -> None:
     nodes[nid] = expr
@@ -527,9 +777,10 @@ def _lift_top_stmt(
     uid_to_node[uid] = nid
     rec_uid_to_node[uid] = nid
 
-  def set_uid_inputs(uid: int, ins: set[str]) -> None:
-    uid_to_inputs[uid] = ins
-    rec_uid_to_inputs[uid] = ins
+  def set_uid_inputs(uid: int, ins: set[str] | frozenset[str]) -> None:
+    fs = frozenset(ins)
+    uid_to_inputs[uid] = fs
+    rec_uid_to_inputs[uid] = fs
 
   def set_rank(nid: str, r: int) -> None:
     node_rank[nid] = r
@@ -551,8 +802,9 @@ def _lift_top_stmt(
     assert law is not None
     op_label = law.canonical_op or f.op or "custom"
     src_id, src_axes = elim_src[0]
-    if src_id in marginal_of:
-      root_id, root_op, root_elim, root_fold = marginal_of[src_id]
+    src_marg = marginal_of.get(src_id)
+    if src_marg is not None:
+      root_id, root_op, root_elim, root_fold = src_marg
       if _folds_match_for_marginal(root_fold, f):
         root_r = node_rank.get(root_id, 0)
         kept_orig = [ax for ax in range(root_r) if ax not in root_elim]
@@ -561,22 +813,20 @@ def _lift_top_stmt(
         return
     set_marginal(nid, (src_id, op_label, src_axes, f))
 
-  def fresh_id(prefix: str, uid: int | None = None) -> str:
-    if uid is not None and uid in output_paths_by_uid:
-      return output_paths_by_uid[uid]
-    counter[0] += 1
-    return f"{prefix}_{counter[0]}"
+  def fresh_id(prefix: str, uid: int | None, stmt_obj: ir.Stmt) -> str:
+    return _deterministic_node_id(prefix, uid, stmt_obj, output_paths_by_uid, used_in_stmt)
 
   def _expr_sources(e: ir.Expr) -> tuple[set[str], set[str]]:
-    """Return ``(transitive_inputs, direct_node_ids)`` referenced by ``e``."""
     trans: set[str] = set()
     direct: set[str] = set()
     for v in ir.walk_expr(e):
       if isinstance(v, ir.Var):
-        if v.uid in uid_to_inputs:
-          trans.update(uid_to_inputs[v.uid])
-        if v.uid in uid_to_node:
-          direct.add(uid_to_node[v.uid])
+        ins = uid_to_inputs.get(v.uid)
+        if ins is not None:
+          trans.update(ins)
+        dn = uid_to_node.get(v.uid)
+        if dn is not None:
+          direct.add(dn)
     return trans, direct
 
   def _block_sources(stmts: list[ir.Stmt]) -> tuple[set[str], set[str]]:
@@ -590,7 +840,6 @@ def _lift_top_stmt(
     return trans, direct
 
   def _uses_coord_arith(exprs: list[ir.Expr], coord_uids: set[int]) -> bool:
-    """True when coordinate vars appear outside ``Load.index`` (e.g. ``i ** 2``, ``j <= i``)."""
     for e in exprs:
       if _expr_uses_coord_value(e, coord_uids):
         return True
@@ -600,7 +849,6 @@ def _lift_top_stmt(
     if isinstance(e, ir.Var):
       return e.uid in coord_uids
     if isinstance(e, ir.Load):
-      # Using coords solely to index a buffer is standard array access, not index-only arithmetic
       return False
     if isinstance(e, ir.Cast):
       return _expr_uses_coord_value(e.arg, coord_uids)
@@ -613,19 +861,20 @@ def _lift_top_stmt(
     for s in stmts:
       if isinstance(s, ir.Assign):
         if isinstance(s.value, ir.RtCall):
-          trans, direct = _expr_sources(s.value)
-          nid = fresh_id(f"rt_{s.value.name}", s.var.uid)
+          trans, _direct = _expr_sources(s.value)
+          nid = fresh_id(f"rt_{s.value.name}", s.var.uid, s)
           set_node(nid, OpaqueOp(nid, s.value.name, tuple(sorted(trans)), pure=s.value.pure))
           set_uid_node(s.var.uid, nid)
           set_uid_inputs(s.var.uid, trans)
           emitted_ids.append(nid)
         else:
-          trans, direct = _expr_sources(s.value)
+          trans, _direct = _expr_sources(s.value)
           set_uid_inputs(s.var.uid, trans)
-          if isinstance(s.value, ir.Var) and s.value.uid in uid_to_node:
-            set_uid_node(s.var.uid, uid_to_node[s.value.uid])
+          if isinstance(s.value, ir.Var):
+            src_nid = uid_to_node.get(s.value.uid)
+            if src_nid is not None:
+              set_uid_node(s.var.uid, src_nid)
       elif isinstance(s, ir.IndexReduce):
-        # Top-level scalar reduction
         f = s.folds[0]
         trans, direct = _block_sources(s.body)
         for ex in (f.value, *(cy.value for cy in f.carries)):
@@ -636,11 +885,10 @@ def _lift_top_stmt(
         body_assigns = [st.value for st in ir.walk_stmts(s.body) if isinstance(st, ir.Assign)]
         uses_coords = _uses_coord_arith([*body_assigns, f.value], coord_uids)
         law = _analyze_fold_law(f, s.body)
-        # Check semiring inside reduction using complete pairwise expression
         local_defs = {st.var.uid: st.value for st in s.body if isinstance(st, ir.Assign)}
         sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=s.index)
         elim_src = _detect_eliminated_source_axes(s.index, (), s.body, [f.value], uid_to_node, node_rank)
-        nid = fresh_id("reduce", f.result.uid)
+        nid = fresh_id("reduce", f.result.uid, s)
         set_node(
           nid,
           ReduceExpr(
@@ -665,7 +913,6 @@ def _lift_top_stmt(
         for cy in f.carries:
           set_uid_node(cy.result.uid, nid)
           set_uid_inputs(cy.result.uid, trans)
-        # Track chained marginal provenance: e.g. a.sum() where a = X.sum(axis=0) -> X.sum(axis=(0, 1))!
         record_marginal(nid, f, law, elim_src, s.where is not None)
         emitted_ids.append(nid)
 
@@ -674,9 +921,9 @@ def _lift_top_stmt(
         reds = [sub for sub in s.body if isinstance(sub, ir.IndexReduce)]
         scans = [sub for sub in s.body if isinstance(sub, ir.IndexScan)]
         trans, direct = _block_sources(s.body)
-        # Drop output buffers themselves from sources
         out_uids = {st.buf.uid for st in stores}
-        direct = {d for d in direct if d not in {uid_to_node.get(u) for u in out_uids}}
+        out_nids = {uid_to_node.get(u) for u in out_uids}
+        direct = {d for d in direct if d not in out_nids}
         coord_uids = {v.uid for v in s.index}
 
         if len(reds) == 1 and len(stores) == 1:
@@ -687,7 +934,6 @@ def _lift_top_stmt(
           st_val = st.value
           while isinstance(st_val, ir.Var) and st_val.uid in local_defs:
             st_val = local_defs[st_val.uid]
-          # Detect fused epilogue over an inner IndexReduce (e.g. `(Q @ K.T) + bias` or `M / M.sum(axis=1)[:, None]`)
           if not (isinstance(st_val, ir.Var) and st_val.uid == f.result.uid):
             law = _analyze_fold_law(f, red.body)
             r_coord_uids = coord_uids | {v.uid for v in red.index}
@@ -695,9 +941,9 @@ def _lift_top_stmt(
             red_uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
             sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=(*s.index, *red.index))
             r_trans, r_direct = _block_sources([*red.body, ir.Assign(f.result, f.value)])
-            r_direct = {d for d in r_direct if d not in {uid_to_node.get(u) for u in out_uids}}
+            r_direct = {d for d in r_direct if d not in out_nids}
             elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
-            red_nid = fresh_id("reduce", f.result.uid)
+            red_nid = fresh_id("reduce", f.result.uid, red)
             set_node(
               red_nid,
               ReduceExpr(
@@ -722,8 +968,10 @@ def _lift_top_stmt(
             record_marginal(red_nid, f, law, elim_src, red.where is not None)
             emitted_ids.append(red_nid)
 
-            nid = fresh_id("map", st.buf.uid)
+            nid = fresh_id("map", st.buf.uid, s)
             uses_coords = _uses_coord_arith([st_val], coord_uids)
+            map_direct = set(direct)
+            map_direct.add(red_nid)
             set_node(
               nid,
               MapExpr(
@@ -733,6 +981,7 @@ def _lift_top_stmt(
                 uses_coords=uses_coords,
                 ordered=s.ordered,
                 dtype=str(st.buf.type.elt),
+                direct_sources=tuple(sorted(map_direct)),
               ),
             )
             set_uid_node(st.buf.uid, nid)
@@ -767,7 +1016,7 @@ def _lift_top_stmt(
           uses_coords = _uses_coord_arith([*body_assigns, f.value], r_coord_uids)
           sr = infer_reduction_semiring_ir(f, f.value, local_defs, f.result.type, coord_vars=(*s.index, *red.index))
           elim_src = _detect_eliminated_source_axes(red.index, s.index, red.body, [f.value], uid_to_node, node_rank)
-          nid = fresh_id("reduce", st.buf.uid)
+          nid = fresh_id("reduce", st.buf.uid, s)
           set_node(
             nid,
             ReduceExpr(
@@ -793,12 +1042,13 @@ def _lift_top_stmt(
           emitted_ids.append(nid)
 
         elif len(scans) == 1 and len(stores) == 0:
-          # IndexMap wrapping an IndexScan (e.g. axis-scan like cumsum(X, axis=0))
           sc = scans[0]
           sc_stores = [t for t in sc.emit if isinstance(t, ir.Store) and isinstance(t.buf, ir.Var)]
           law = _analyze_fold_law(sc.fold, sc.body)
           out_uid = sc_stores[0].buf.uid if sc_stores else sc.fold.result.uid
-          nid = fresh_id("recurrence", out_uid)
+          sc_out_nids = {uid_to_node.get(st.buf.uid) for st in sc_stores}
+          sc_direct = {d for d in direct if d not in sc_out_nids}
+          nid = fresh_id("recurrence", out_uid, s)
           set_node(
             nid,
             RecurrenceExpr(
@@ -811,6 +1061,7 @@ def _lift_top_stmt(
               op=sc.fold.op,
               has_track_max=False,
               dtype=str(sc.fold.result.type),
+              direct_sources=tuple(sorted(sc_direct)),
             ),
           )
           for st in sc_stores:
@@ -820,15 +1071,16 @@ def _lift_top_stmt(
           emitted_ids.append(nid)
 
         else:
-          # General MapExpr (possibly multi-output, possibly separable or normalizing)
           local_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
+          consumes_call = any(isinstance(nodes.get(d), CallNode) for d in direct)
           for st in stores:
-            nid = fresh_id("map", st.buf.uid)
+            nid = fresh_id("map", st.buf.uid, s)
             val = st.value
             while isinstance(val, ir.Var) and val.uid in local_defs:
               val = local_defs[val.uid]
             uses_coords = _uses_coord_arith([val, *(local_defs.values())], coord_uids)
             sep_op, sep_factors = _detect_separable_2d(val, local_defs, s.index, uid_to_node)
+            homs = _infer_map_homomorphisms(val, local_defs) if consumes_call else ()
             set_node(
               nid,
               MapExpr(
@@ -839,6 +1091,8 @@ def _lift_top_stmt(
                 ordered=s.ordered,
                 dtype=str(st.buf.type.elt),
                 separable_op=sep_op,
+                direct_sources=tuple(sorted(direct)),
+                homomorphisms=homs,
               ),
             )
             set_uid_node(st.buf.uid, nid)
@@ -846,16 +1100,17 @@ def _lift_top_stmt(
             set_rank(nid, len(s.shape))
             if sep_op is not None and len(sep_factors) == 2:
               rec_relations.append(Separable(nid, sep_op, sep_factors))
-            # Check normalization pattern: X / b[:, None] or exp(S - lse[:, None])
             _record_normalization_candidate(val, local_defs, uid_to_node, nid, rec_div_norm, rec_exp_sub_lse)
             emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexScan):
-        trans, _ = _block_sources([*s.body, *s.emit])
+        trans, direct = _block_sources([*s.body, *s.emit])
         sc_stores = [t for t in s.emit if isinstance(t, ir.Store) and isinstance(t.buf, ir.Var)]
+        out_nids = {uid_to_node.get(st.buf.uid) for st in sc_stores}
+        direct = {d for d in direct if d not in out_nids}
         law = _analyze_fold_law(s.fold, s.body)
         out_uid = sc_stores[0].buf.uid if sc_stores else s.fold.result.uid
-        nid = fresh_id("recurrence", out_uid)
+        nid = fresh_id("recurrence", out_uid, s)
         set_node(
           nid,
           RecurrenceExpr(
@@ -868,6 +1123,7 @@ def _lift_top_stmt(
             op=s.fold.op,
             has_track_max=False,
             dtype=str(s.fold.result.type),
+            direct_sources=tuple(sorted(direct)),
           ),
         )
         for st in sc_stores:
@@ -877,9 +1133,9 @@ def _lift_top_stmt(
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexWavefront):
-        trans, _ = _block_sources(s.body)
+        trans, direct = _block_sources(s.body)
         out_uid = s.results[0].uid if s.results else None
-        nid = fresh_id("recurrence", out_uid)
+        nid = fresh_id("recurrence", out_uid, s)
         set_node(
           nid,
           RecurrenceExpr(
@@ -892,6 +1148,7 @@ def _lift_top_stmt(
             op="wavefront",
             has_track_max=bool(s.track_max),
             dtype=str(s.results[0].type) if s.results else "unknown",
+            direct_sources=tuple(sorted(direct)),
           ),
         )
         for r in s.results:
@@ -900,18 +1157,23 @@ def _lift_top_stmt(
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexScatter):
-        trans, _ = _block_sources(s.body)
-        t_src, _ = _expr_sources(s.target)
+        trans, direct = _block_sources(s.body)
+        t_src, t_dir = _expr_sources(s.target)
         t_src = set(t_src)
         v_src = set(trans)
+        all_dir = set(direct) | set(t_dir)
         for u in s.updates:
-          ut, _ = _expr_sources(u.value)
+          ut, ud = _expr_sources(u.value)
           v_src.update(ut)
+          all_dir.update(ud)
           if u.target is not None:
-            utt, _ = _expr_sources(u.target)
+            utt, utd = _expr_sources(u.target)
             t_src.update(utt)
+            all_dir.update(utd)
+        out_nids = {uid_to_node.get(u.buf.uid) for u in s.updates if isinstance(u.buf, ir.Var)}
+        all_dir = {d for d in all_dir if d not in out_nids}
         out_uid = s.updates[0].buf.uid if s.updates and isinstance(s.updates[0].buf, ir.Var) else None
-        nid = fresh_id("scatter", out_uid)
+        nid = fresh_id("scatter", out_uid, s)
         set_node(
           nid,
           ScatterExpr(
@@ -922,6 +1184,7 @@ def _lift_top_stmt(
             value_sources=tuple(sorted(v_src)),
             ops=tuple(u.op for u in s.updates),
             has_where=s.where is not None,
+            direct_sources=tuple(sorted(all_dir)),
           ),
         )
         for u in s.updates:
@@ -931,10 +1194,11 @@ def _lift_top_stmt(
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexFilter):
-        trans, _ = _block_sources(s.body)
-        kt, _ = _expr_sources(s.keep)
+        trans, direct = _block_sources(s.body)
+        kt, kd = _expr_sources(s.keep)
         trans.update(kt)
-        nid = fresh_id("expand", s.out.uid)
+        direct.update(kd)
+        nid = fresh_id("expand", s.out.uid, s)
         set_node(
           nid,
           ExpandExpr(
@@ -943,6 +1207,7 @@ def _lift_top_stmt(
             count_sources=tuple(sorted(kt)),
             emit_sources=tuple(sorted(trans)),
             is_filter=True,
+            direct_sources=tuple(sorted(direct)),
           ),
         )
         set_uid_node(s.out.uid, nid)
@@ -951,10 +1216,10 @@ def _lift_top_stmt(
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.IndexExpand):
-        ct, _ = _block_sources(s.count_body)
-        et, _ = _block_sources(s.emit_body)
+        ct, cd = _block_sources(s.count_body)
+        et, ed = _block_sources(s.emit_body)
         out_uid = s.values[0][0].uid if s.values else s.offsets.uid
-        nid = fresh_id("expand", out_uid)
+        nid = fresh_id("expand", out_uid, s)
         set_node(
           nid,
           ExpandExpr(
@@ -963,6 +1228,7 @@ def _lift_top_stmt(
             count_sources=tuple(sorted(ct)),
             emit_sources=tuple(sorted(et)),
             is_filter=False,
+            direct_sources=tuple(sorted(cd | ed)),
           ),
         )
         for buf, _ in s.values:
@@ -973,19 +1239,52 @@ def _lift_top_stmt(
         emitted_ids.append(nid)
 
       elif isinstance(s, ir.CallSub):
-        trans = set()
+        trans: set[str] = set()
+        direct: set[str] = set()
+        arg_srcs: list[tuple[str, ...]] = []
+        direct_args: list[str | None] = []
         for a in s.args:
-          at, _ = _expr_sources(a)
+          at, ad = _expr_sources(a)
           trans.update(at)
+          direct.update(ad)
+          arg_srcs.append(tuple(sorted(at)))
+          if isinstance(a, ir.Var):
+            direct_args.append(uid_to_node.get(a.uid))
+          elif len(ad) == 1:
+            direct_args.append(next(iter(ad)))
+          else:
+            direct_args.append(None)
+
+        sub_profile: BoundaryProfile | None = None
+        sub_name = f"sub_{s.sub_idx}"
+        pure = True
+        if 0 <= s.sub_idx < len(fn.subfunctions):
+          sub_fn = fn.subfunctions[s.sub_idx]
+          if sub_fn.name:
+            sub_name = sub_fn.name
+          guard = active_sub_ids if active_sub_ids is not None else set()
+          if id(sub_fn) not in guard:
+            sub_profile = sub_profiles.get(s.sub_idx)
+            if sub_profile is None:
+              sub_profile = compute_boundary_profile(sub_fn, _active_sub_ids=guard | {id(sub_fn)})
+              sub_profiles[s.sub_idx] = sub_profile
+            pure = sub_profile.algebraic_signature.pure
+
         out_uid = s.outs[0].uid if s.outs else None
-        nid = fresh_id(f"sub_{s.sub_idx}", out_uid)
+        nid = fresh_id(f"sub_{s.sub_idx}", out_uid, s)
         set_node(
           nid,
-          OpaqueOp(
+          CallNode(
             node_id=nid,
-            name=f"sub_{s.sub_idx}",
+            sub_idx=s.sub_idx,
+            name=sub_name,
             sources=tuple(sorted(trans)),
-            pure=True,
+            direct_sources=tuple(sorted(direct)),
+            arg_sources=tuple(arg_srcs),
+            direct_arg_nodes=tuple(direct_args),
+            out_count=len(s.outs),
+            pure=pure,
+            profile=sub_profile,
           ),
         )
         for v in s.outs:
@@ -998,14 +1297,15 @@ def _lift_top_stmt(
         t_ids = _walk_top(s.then)
         e_ids = _walk_top(s.orelse)
         if t_ids or e_ids:
-          nid = fresh_id("cond")
+          nid = fresh_id("cond", None, s)
           set_node(nid, CondExpr(nid, tuple(sorted(ct)), tuple(t_ids), tuple(e_ids)))
           emitted_ids.append(nid)
 
       elif isinstance(s, (ir.ForRange, ir.While)):
         trans, _ = _block_sources(s.body)
         b_ids = _walk_top(s.body)
-        nid = fresh_id("loop")
+        loop_uid = s.var.uid if isinstance(s, ir.ForRange) else None
+        nid = fresh_id("loop", loop_uid, s)
         set_node(
           nid, LoopExpr(nid, "for" if isinstance(s, ir.ForRange) else "while", tuple(sorted(trans)), tuple(b_ids))
         )
@@ -1018,28 +1318,101 @@ def _lift_top_stmt(
   return _StmtLiftRecord(
     stmt_id=id(top_stmt),
     stmt=top_stmt,
-    counter_start=c_start,
-    counter_end=counter[0],
     emitted_nodes=rec_nodes,
     uid_to_node=rec_uid_to_node,
     uid_to_inputs=rec_uid_to_inputs,
     node_rank=rec_node_rank,
     marginal_of=rec_marginal_of,
-    local_relations=rec_relations,
-    buf_div_norm=rec_div_norm,
-    buf_exp_sub_lse=rec_exp_sub_lse,
+    local_relations=tuple(rec_relations),
+    buf_div_norm=tuple(rec_div_norm),
+    buf_exp_sub_lse=tuple(rec_exp_sub_lse),
     sub_stmt_ids=sub_ids,
     read_uids=reads,
     def_uids=defs,
   )
 
 
-class AlgebraicGraphState:
-  """Incrementally patchable lifting state backing :class:`AlgebraicGraph`.
+def _result_uids(fn: ir.Function) -> tuple[int, ...]:
+  out: list[int] = []
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      out.append(r.buf.uid)
+    elif isinstance(r, ir.Var):
+      out.append(r.uid)
+    else:
+      out.append(-1)
+  return tuple(out)
 
-  Maintains per-statement lifting records so expression/bounds edits in one
-  connected component only re-lift that component's statements while preserving
-  clean components' :class:`AlgExpr` nodes untouched.
+
+class _ScopedOwnerView:
+  """Read-only view resolving a map at statement position ``pos_limit`` in ``O(1)`` common case."""
+
+  __slots__ = ("_active", "_owners", "_pos_map", "_records_by_id", "_input_map", "_attr", "_pos_limit")
+
+  def __init__(
+    self,
+    active: dict[Any, Any],
+    owners: dict[Any, list[int]],
+    pos_map: dict[int, int],
+    records_by_id: dict[int, _StmtLiftRecord],
+    input_map: dict[Any, Any],
+    attr: str,
+    pos_limit: int,
+  ) -> None:
+    self._active = active
+    self._owners = owners
+    self._pos_map = pos_map
+    self._records_by_id = records_by_id
+    self._input_map = input_map
+    self._attr = attr
+    self._pos_limit = pos_limit
+
+  def get(self, key: Any, default: Any = None) -> Any:
+    own = self._owners.get(key)
+    if own is None:
+      return self._input_map.get(key, default)
+    if len(own) == 1:
+      sid = own[0]
+      if sid == -1:
+        return self._input_map.get(key, default)
+      if self._pos_map.get(sid, -1) < self._pos_limit:
+        return self._active.get(key, default)
+      return self._input_map.get(key, default)
+    best_sid: int | None = None
+    best_pos = -2
+    for sid in own:
+      p = -1 if sid == -1 else self._pos_map.get(sid, -2)
+      if p < self._pos_limit and p > best_pos:
+        best_pos = p
+        best_sid = sid
+    if best_sid is None:
+      return default
+    if best_sid == -1:
+      return self._input_map.get(key, default)
+    rec = self._records_by_id.get(best_sid)
+    if rec is None:
+      return default
+    return getattr(rec, self._attr).get(key, default)
+
+  def __contains__(self, key: Any) -> bool:
+    return self.get(key, _SENTINEL) is not _SENTINEL
+
+  def __getitem__(self, key: Any) -> Any:
+    val = self.get(key, _SENTINEL)
+    if val is _SENTINEL:
+      raise KeyError(key)
+    return val
+
+
+_SENTINEL = object()
+
+
+class AlgebraicGraphState:
+  """True ``O(deg)`` incrementally patchable lifting state backing :class:`AlgebraicGraph`.
+
+  Supports in-place statement insertions, deletions, replacements, and fusions
+  without shifting node IDs of untouched statements or recomputing global
+  ``O(N^2)`` cross-node relations from scratch.
   """
 
   def __init__(
@@ -1047,34 +1420,75 @@ class AlgebraicGraphState:
     fn: ir.Function,
     input_leaves: list[tuple[str, Any, int]],
     output_paths_by_uid: dict[int, str],
+    *,
+    _active_sub_ids: set[int] | None = None,
   ) -> None:
     self.fn = fn
     self.input_leaves = input_leaves
-    self.output_paths_by_uid = output_paths_by_uid
+    self.output_paths_by_uid = dict(output_paths_by_uid)
+    self._out_uids: tuple[int, ...] = _result_uids(fn)
+    self._active_sub_ids: set[int] = set(_active_sub_ids) if _active_sub_ids else set()
+    self._sub_profiles: dict[int, BoundaryProfile] = {}
+
     self.input_nodes: dict[str, AlgExpr] = {}
     self.input_uid_to_node: dict[int, str] = {}
-    self.input_uid_to_inputs: dict[int, set[str]] = {}
+    self.input_uid_to_inputs: dict[int, frozenset[str]] = {}
     self.input_node_rank: dict[str, int] = {}
     for path, p, _ in input_leaves:
       if isinstance(p, ir.ArrayParam):
         axes = tuple(Extent(_extent_str(d)) for d in p.shape)
         self.input_nodes[path] = InputNode(path, path, axes, str(p.buf.type.elt))
         self.input_uid_to_node[p.buf.uid] = path
-        self.input_uid_to_inputs[p.buf.uid] = {path}
+        self.input_uid_to_inputs[p.buf.uid] = frozenset({path})
         self.input_node_rank[path] = len(p.shape)
         for d in p.shape:
-          self.input_uid_to_inputs[d.uid] = {path}
+          self.input_uid_to_inputs[d.uid] = frozenset({path})
       elif isinstance(p, ir.Var):
         self.input_nodes[path] = InputNode(path, path, (), str(p.type))
         self.input_uid_to_node[p.uid] = path
-        self.input_uid_to_inputs[p.uid] = {path}
+        self.input_uid_to_inputs[p.uid] = frozenset({path})
         self.input_node_rank[path] = 0
+
     self.records: list[_StmtLiftRecord] = []
+    self._records_by_id: dict[int, _StmtLiftRecord] = {}
     self.sub_stmt_to_top: dict[int, int] = {}
     self.node_to_top_stmt: dict[str, int] = {}
-    self._uid_to_node: dict[int, str] = {}
-    self._nodes: dict[str, AlgExpr] = {}
+
+    # Live value maps + per-key owner stacks (-1 denotes input leaf).
+    self._nodes: dict[str, AlgExpr] = dict(self.input_nodes)
+    self._uid_to_node: dict[int, str] = dict(self.input_uid_to_node)
+    self._uid_to_inputs: dict[int, frozenset[str]] = dict(self.input_uid_to_inputs)
+    self._node_rank: dict[str, int] = dict(self.input_node_rank)
     self._marginal_of: dict[str, _MarginalSig] = {}
+
+    self._node_owners: dict[str, list[int]] = {k: [-1] for k in self.input_nodes}
+    self._uid_node_owners: dict[int, list[int]] = {k: [-1] for k in self.input_uid_to_node}
+    self._uid_inputs_owners: dict[int, list[int]] = {k: [-1] for k in self.input_uid_to_inputs}
+    self._rank_owners: dict[str, list[int]] = {k: [-1] for k in self.input_node_rank}
+    self._marginal_owners: dict[str, list[int]] = {}
+
+    # Def-use statement dependency maps for O(deg) dirty propagation.
+    self._uid_readers: dict[int, set[int]] = defaultdict(set)
+    self._uid_definers: dict[int, set[int]] = defaultdict(set)
+
+    # Incremental cross-node relation indices.
+    # 1. SharedInputs: source -> {compute_nid}, canonical (a, b) -> shared_sources
+    self._source_to_compute: dict[str, set[str]] = defaultdict(set)
+    self._shared_pairs: dict[tuple[str, str], tuple[str, ...]] = {}
+    # 2. EqualReduction: (root_id, elim_axes) -> {nid}, bucket -> cached tuple[EqualReduction, ...]
+    self._marginal_buckets: dict[tuple[str, tuple[int, ...]], set[str]] = defaultdict(set)
+    self._equal_reduction_rels: dict[tuple[str, tuple[int, ...]], tuple[EqualReduction, ...]] = {}
+    # 3. Normalized: per-stmt div/exp candidates + reverse denom/lse indices
+    self._div_norm_by_stmt: dict[int, tuple[tuple[str, str, str], ...]] = {}
+    self._div_norm_by_denom: dict[str, set[int]] = defaultdict(set)
+    self._exp_lse_by_stmt: dict[int, tuple[tuple[str, str, str], ...]] = {}
+    self._exp_lse_by_lse: dict[str, set[int]] = defaultdict(set)
+    self._cross_norm_by_stmt: dict[int, tuple[Normalized, ...]] = {}
+    self._local_norm_by_stmt: dict[int, tuple[Normalized, ...]] = {}
+    # 4. Separable: per-stmt local Separable relations
+    self._separable_by_stmt: dict[int, tuple[Separable, ...]] = {}
+
+    self._cached_graph: AlgebraicGraph | None = None
 
   @classmethod
   def build(
@@ -1082,127 +1496,538 @@ class AlgebraicGraphState:
     fn: ir.Function,
     input_leaves: list[tuple[str, Any, int]],
     output_paths_by_uid: dict[int, str],
+    *,
+    _active_sub_ids: set[int] | None = None,
   ) -> AlgebraicGraphState:
-    state = cls(fn, input_leaves, output_paths_by_uid)
-    nodes = dict(state.input_nodes)
-    uid_to_node = dict(state.input_uid_to_node)
-    uid_to_inputs = {k: set(v) for k, v in state.input_uid_to_inputs.items()}
-    node_rank = dict(state.input_node_rank)
-    marginal_of: dict[str, _MarginalSig] = {}
-    counter = [0]
+    state = cls(fn, input_leaves, output_paths_by_uid, _active_sub_ids=_active_sub_ids)
+    pos_map = {id(s): i for i, s in enumerate(fn.body)}
     for s in fn.body:
       rec = _lift_top_stmt(
         s,
-        nodes=nodes,
-        uid_to_node=uid_to_node,
-        uid_to_inputs=uid_to_inputs,
-        node_rank=node_rank,
-        marginal_of=marginal_of,
-        output_paths_by_uid=output_paths_by_uid,
-        counter=counter,
+        fn=fn,
+        nodes_view=state._nodes,
+        uid_to_node_view=state._uid_to_node,
+        uid_to_inputs_view=state._uid_to_inputs,
+        node_rank_view=state._node_rank,
+        marginal_of_view=state._marginal_of,
+        output_paths_by_uid=state.output_paths_by_uid,
+        sub_profiles=state._sub_profiles,
+        active_sub_ids=state._active_sub_ids,
       )
       state.records.append(rec)
-    state._nodes = nodes
-    state._uid_to_node = uid_to_node
-    state._marginal_of = marginal_of
-    state._rebuild_stmt_indexes()
+      state._register_record(rec, pos_map)
     return state
 
-  def _rebuild_stmt_indexes(self) -> None:
-    sub_map: dict[int, int] = {}
-    node_map: dict[str, int] = {}
-    for rec in self.records:
-      for sid in rec.sub_stmt_ids:
-        sub_map[sid] = rec.stmt_id
-      for nid in rec.emitted_nodes:
-        node_map[nid] = rec.stmt_id
-    self.sub_stmt_to_top = sub_map
-    self.node_to_top_stmt = node_map
+  # ------------------------------------------------------------------
+  # Incremental relation index maintenance (O(deg) per node/stmt)
+  # ------------------------------------------------------------------
+
+  @staticmethod
+  def _is_shared_compute_node(node: AlgExpr | None) -> bool:
+    return isinstance(node, (ReduceExpr, RecurrenceExpr, ScatterExpr)) and bool(getattr(node, "sources", ()))
+
+  def _unindex_compute_node(self, nid: str, old_node: AlgExpr | None) -> None:
+    if not self._is_shared_compute_node(old_node):
+      return
+    old_sources = getattr(old_node, "sources", ())
+    peers: set[str] = set()
+    for src in old_sources:
+      bucket = self._source_to_compute.get(src)
+      if bucket is not None:
+        bucket.discard(nid)
+        peers.update(bucket)
+        if not bucket:
+          del self._source_to_compute[src]
+    for other in peers:
+      pair = (nid, other) if nid < other else (other, nid)
+      self._shared_pairs.pop(pair, None)
+
+  def _index_compute_node(self, nid: str, new_node: AlgExpr | None) -> None:
+    if not self._is_shared_compute_node(new_node):
+      return
+    new_sources = getattr(new_node, "sources", ())
+    new_set = set(new_sources)
+    peers: set[str] = set()
+    for src in new_sources:
+      bucket = self._source_to_compute.get(src)
+      if bucket:
+        peers.update(bucket)
+    peers.discard(nid)
+    for other in peers:
+      other_node = self._nodes.get(other)
+      if other_node is None:
+        continue
+      shared = tuple(sorted(new_set & set(getattr(other_node, "sources", ()))))
+      if shared:
+        pair = (nid, other) if nid < other else (other, nid)
+        self._shared_pairs[pair] = shared
+    for src in new_sources:
+      self._source_to_compute[src].add(nid)
+
+  def _recompute_equal_bucket(self, bucket_key: tuple[str, tuple[int, ...]]) -> None:
+    nids = self._marginal_buckets.get(bucket_key)
+    if not nids or len(nids) < 2:
+      self._equal_reduction_rels.pop(bucket_key, None)
+      if nids is not None and not nids:
+        del self._marginal_buckets[bucket_key]
+      return
+    root_id, elim = bucket_key
+    classes: list[tuple[str, ir.Fold, list[str]]] = []
+    for nid in sorted(nids):
+      sig = self._marginal_of.get(nid)
+      if sig is None:
+        continue
+      _r, op, _e, fold = sig
+      matched = False
+      for _rep_op, rep_fold, group in classes:
+        if _folds_match_for_marginal(rep_fold, fold):
+          group.append(nid)
+          matched = True
+          break
+      if not matched:
+        classes.append((op, fold, [nid]))
+    rels = tuple(EqualReduction(tuple(group), root_id, rep_op, elim) for rep_op, _, group in classes if len(group) >= 2)
+    if rels:
+      self._equal_reduction_rels[bucket_key] = rels
+    else:
+      self._equal_reduction_rels.pop(bucket_key, None)
+
+  def _unindex_marginal(self, nid: str, old_sig: _MarginalSig | None) -> None:
+    if old_sig is None:
+      return
+    bkey = (old_sig[0], old_sig[2])
+    bucket = self._marginal_buckets.get(bkey)
+    if bucket is not None:
+      bucket.discard(nid)
+      self._recompute_equal_bucket(bkey)
+
+  def _index_marginal(self, nid: str, new_sig: _MarginalSig | None) -> None:
+    if new_sig is None:
+      return
+    bkey = (new_sig[0], new_sig[2])
+    self._marginal_buckets[bkey].add(nid)
+    self._recompute_equal_bucket(bkey)
+
+  def _recompute_stmt_cross_norm(self, sid: int) -> None:
+    rels: list[Normalized] = []
+    for out_n, numer_n, denom_n in self._div_norm_by_stmt.get(sid, ()):
+      sig = self._marginal_of.get(denom_n)
+      if sig is not None:
+        root_id, op, elim, _fold = sig
+        if root_id == numer_n and op == "add" and len(elim) == 1:
+          rels.append(Normalized(out_n, numer_n, "add", elim[0], 1.0))
+    for out_n, scores_n, lse_n in self._exp_lse_by_stmt.get(sid, ()):
+      sig = self._marginal_of.get(lse_n)
+      if sig is not None:
+        root_id, _op, elim, _fold = sig
+        lse_node = self._nodes.get(lse_n)
+        is_lse = (
+          isinstance(lse_node, ReduceExpr) and lse_node.law is not None and lse_node.law.canonical_op == "logaddexp"
+        )
+        if root_id == scores_n and is_lse and len(elim) == 1:
+          rels.append(Normalized(out_n, scores_n, "add", elim[0], 1.0))
+    if rels:
+      self._cross_norm_by_stmt[sid] = tuple(rels)
+    else:
+      self._cross_norm_by_stmt.pop(sid, None)
+
+  def _refresh_norm_dependents(self, nid: str) -> None:
+    dep_sids = set(self._div_norm_by_denom.get(nid, ())) | set(self._exp_lse_by_lse.get(nid, ()))
+    for dsid in dep_sids:
+      self._recompute_stmt_cross_norm(dsid)
+
+  # ------------------------------------------------------------------
+  # Owner-stack helpers for register / unregister
+  # ------------------------------------------------------------------
+
+  def _add_owner(
+    self,
+    owners: dict[Any, list[int]],
+    active: dict[Any, Any],
+    key: Any,
+    sid: int,
+    pos_map: dict[int, int],
+    rec_attr: str,
+    input_map: dict[Any, Any],
+  ) -> tuple[Any, Any]:
+    """Add ``sid`` as an owner of ``key``; return ``(old_active, new_active)``."""
+    old_val = active.get(key)
+    olist = owners.get(key)
+    if olist is None:
+      owners[key] = [sid]
+    else:
+      if sid not in olist:
+        olist.append(sid)
+      if len(olist) > 1:
+        olist.sort(key=lambda x: -1 if x == -1 else pos_map.get(x, -2))
+    top_sid = owners[key][-1]
+    new_val = input_map.get(key) if top_sid == -1 else getattr(self._records_by_id[top_sid], rec_attr)[key]
+    active[key] = new_val
+    return old_val, new_val
+
+  def _remove_owner(
+    self,
+    owners: dict[Any, list[int]],
+    active: dict[Any, Any],
+    key: Any,
+    sid: int,
+    rec_attr: str,
+    input_map: dict[Any, Any],
+  ) -> tuple[Any, Any]:
+    """Remove ``sid`` from ``owners[key]``; return ``(old_active, new_active_or_None)``."""
+    old_val = active.get(key)
+    olist = owners.get(key)
+    if olist is None:
+      return old_val, old_val
+    try:
+      olist.remove(sid)
+    except ValueError:
+      return old_val, old_val
+    if not olist:
+      del owners[key]
+      active.pop(key, None)
+      return old_val, None
+    top_sid = olist[-1]
+    new_val = input_map.get(key) if top_sid == -1 else getattr(self._records_by_id[top_sid], rec_attr)[key]
+    active[key] = new_val
+    return old_val, new_val
+
+  def _register_record(self, rec: _StmtLiftRecord, pos_map: dict[int, int]) -> None:
+    sid = rec.stmt_id
+    self._records_by_id[sid] = rec
+    for sub_sid in rec.sub_stmt_ids:
+      self.sub_stmt_to_top[sub_sid] = sid
+    for u in rec.read_uids:
+      self._uid_readers[u].add(sid)
+    all_defs = rec.def_uids | set(rec.uid_to_node) | set(rec.uid_to_inputs)
+    for u in all_defs:
+      self._uid_definers[u].add(sid)
+
+    changed_nids_for_norm: set[str] = set()
+    for nid in rec.emitted_nodes:
+      old_n, new_n = self._add_owner(
+        self._node_owners, self._nodes, nid, sid, pos_map, "emitted_nodes", self.input_nodes
+      )
+      top_sid = self._node_owners[nid][-1]
+      if top_sid != -1:
+        self.node_to_top_stmt[nid] = top_sid
+      if old_n != new_n:
+        self._unindex_compute_node(nid, old_n)
+        self._index_compute_node(nid, new_n)
+        changed_nids_for_norm.add(nid)
+
+    for u in rec.uid_to_node:
+      self._add_owner(self._uid_node_owners, self._uid_to_node, u, sid, pos_map, "uid_to_node", self.input_uid_to_node)
+    for u in rec.uid_to_inputs:
+      self._add_owner(
+        self._uid_inputs_owners, self._uid_to_inputs, u, sid, pos_map, "uid_to_inputs", self.input_uid_to_inputs
+      )
+    for nid in rec.node_rank:
+      self._add_owner(self._rank_owners, self._node_rank, nid, sid, pos_map, "node_rank", self.input_node_rank)
+    for nid in rec.marginal_of:
+      old_m, new_m = self._add_owner(self._marginal_owners, self._marginal_of, nid, sid, pos_map, "marginal_of", {})
+      if old_m != new_m:
+        self._unindex_marginal(nid, old_m)
+        self._index_marginal(nid, new_m)
+        changed_nids_for_norm.add(nid)
+
+    # Local Separable & Normalized relations
+    seps = tuple(r for r in rec.local_relations if isinstance(r, Separable))
+    lnorms = tuple(r for r in rec.local_relations if isinstance(r, Normalized))
+    if seps:
+      self._separable_by_stmt[sid] = seps
+    if lnorms:
+      self._local_norm_by_stmt[sid] = lnorms
+
+    if rec.buf_div_norm:
+      self._div_norm_by_stmt[sid] = rec.buf_div_norm
+      for _out_n, _num_n, denom_n in rec.buf_div_norm:
+        self._div_norm_by_denom[denom_n].add(sid)
+    if rec.buf_exp_sub_lse:
+      self._exp_lse_by_stmt[sid] = rec.buf_exp_sub_lse
+      for _out_n, _sc_n, lse_n in rec.buf_exp_sub_lse:
+        self._exp_lse_by_lse[lse_n].add(sid)
+    if rec.buf_div_norm or rec.buf_exp_sub_lse:
+      self._recompute_stmt_cross_norm(sid)
+
+    for nid in changed_nids_for_norm:
+      self._refresh_norm_dependents(nid)
+
+    self._cached_graph = None
+
+  def _unregister_record(self, rec: _StmtLiftRecord) -> None:
+    sid = rec.stmt_id
+    for sub_sid in rec.sub_stmt_ids:
+      if self.sub_stmt_to_top.get(sub_sid) == sid:
+        del self.sub_stmt_to_top[sub_sid]
+    for u in rec.read_uids:
+      rset = self._uid_readers.get(u)
+      if rset is not None:
+        rset.discard(sid)
+        if not rset:
+          del self._uid_readers[u]
+    all_defs = rec.def_uids | set(rec.uid_to_node) | set(rec.uid_to_inputs)
+    for u in all_defs:
+      dset = self._uid_definers.get(u)
+      if dset is not None:
+        dset.discard(sid)
+        if not dset:
+          del self._uid_definers[u]
+
+    self._separable_by_stmt.pop(sid, None)
+    self._local_norm_by_stmt.pop(sid, None)
+    self._cross_norm_by_stmt.pop(sid, None)
+    old_div = self._div_norm_by_stmt.pop(sid, ())
+    for _out_n, _num_n, denom_n in old_div:
+      ds = self._div_norm_by_denom.get(denom_n)
+      if ds is not None:
+        ds.discard(sid)
+        if not ds:
+          del self._div_norm_by_denom[denom_n]
+    old_exp = self._exp_lse_by_stmt.pop(sid, ())
+    for _out_n, _sc_n, lse_n in old_exp:
+      ls = self._exp_lse_by_lse.get(lse_n)
+      if ls is not None:
+        ls.discard(sid)
+        if not ls:
+          del self._exp_lse_by_lse[lse_n]
+
+    changed_nids_for_norm: set[str] = set()
+    for nid in rec.marginal_of:
+      old_m, new_m = self._remove_owner(self._marginal_owners, self._marginal_of, nid, sid, "marginal_of", {})
+      if old_m != new_m:
+        self._unindex_marginal(nid, old_m)
+        self._index_marginal(nid, new_m)
+        changed_nids_for_norm.add(nid)
+    for nid in rec.node_rank:
+      self._remove_owner(self._rank_owners, self._node_rank, nid, sid, "node_rank", self.input_node_rank)
+    for u in rec.uid_to_inputs:
+      self._remove_owner(
+        self._uid_inputs_owners, self._uid_to_inputs, u, sid, "uid_to_inputs", self.input_uid_to_inputs
+      )
+    for u in rec.uid_to_node:
+      self._remove_owner(self._uid_node_owners, self._uid_to_node, u, sid, "uid_to_node", self.input_uid_to_node)
+    for nid in rec.emitted_nodes:
+      old_n, new_n = self._remove_owner(self._node_owners, self._nodes, nid, sid, "emitted_nodes", self.input_nodes)
+      olist = self._node_owners.get(nid)
+      if not olist or olist[-1] == -1:
+        self.node_to_top_stmt.pop(nid, None)
+      else:
+        self.node_to_top_stmt[nid] = olist[-1]
+      if old_n != new_n:
+        self._unindex_compute_node(nid, old_n)
+        self._index_compute_node(nid, new_n)
+        changed_nids_for_norm.add(nid)
+
+    self._records_by_id.pop(sid, None)
+    for nid in changed_nids_for_norm:
+      self._refresh_norm_dependents(nid)
+
+    self._cached_graph = None
+
+  # ------------------------------------------------------------------
+  # True O(deg) incremental patching for insert/delete/replace/fusion
+  # ------------------------------------------------------------------
+
+  def patch_stmts(
+    self,
+    *,
+    removed: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+    added: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+    modified: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+    dirty_top_stmt_ids: set[int] | None = None,
+  ) -> tuple[bool, int]:
+    """Incrementally patch the graph state for statement insertions, deletions,
+    replacements, fusions, and in-place expression edits in ``O(deg)``.
+
+    Returns ``(ok, num_relifted)``. Untouched statements keep their exact
+    cached :class:`AlgExpr` objects without being re-lifted.
+    """
+    if _result_uids(self.fn) != self._out_uids:
+      return False, 0
+
+    body = self.fn.body
+    pos_map = {id(s): i for i, s in enumerate(body)}
+    body_id_set = set(pos_map)
+    stmt_by_id = {id(s): s for s in body}
+
+    removed_top: set[int] = set()
+    added_top: set[int] = set()
+    modified_top: set[int] = set(dirty_top_stmt_ids or ())
+
+    removed_ids = {id(s) for s in removed}
+    added_ids = {id(s) for s in added}
+
+    for s in removed:
+      sid = id(s)
+      if sid in self._records_by_id:
+        if sid not in body_id_set:
+          removed_top.add(sid)
+        else:
+          modified_top.add(sid)
+      else:
+        top_sid = self.sub_stmt_to_top.get(sid)
+        if top_sid is not None:
+          if top_sid in body_id_set:
+            modified_top.add(top_sid)
+          else:
+            removed_top.add(top_sid)
+        elif sid in added_ids and sid not in body_id_set:
+          # Transient add-then-remove before graph refresh.
+          continue
+
+    for s in added:
+      sid = id(s)
+      if sid in body_id_set:
+        if sid not in self._records_by_id:
+          added_top.add(sid)
+        else:
+          modified_top.add(sid)
+      elif sid in removed_ids:
+        continue
+      else:
+        # Nested statement added inside a top-level statement; verify owner was marked modified.
+        owner_found = False
+        for m in modified:
+          msid = id(m)
+          if msid in body_id_set:
+            owner_found = True
+            modified_top.add(msid)
+        if not owner_found:
+          return False, 0
+
+    for s in modified:
+      sid = id(s)
+      if sid in body_id_set:
+        if sid in self._records_by_id:
+          modified_top.add(sid)
+        else:
+          added_top.add(sid)
+      else:
+        top_sid = self.sub_stmt_to_top.get(sid)
+        if top_sid is not None:
+          if top_sid in body_id_set:
+            modified_top.add(top_sid)
+          elif top_sid in self._records_by_id:
+            removed_top.add(top_sid)
+        elif sid in removed_ids:
+          continue
+        else:
+          return False, 0
+
+    # Reconcile any top-level body splices not explicitly listed (e.g. removed Alloc/Release).
+    existing_top = set(self._records_by_id)
+    removed_top |= existing_top - body_id_set
+    added_top |= body_id_set - existing_top
+    modified_top &= existing_top & body_id_set
+    modified_top -= removed_top
+    added_top -= existing_top
+
+    if not (removed_top or added_top or modified_top):
+      # Check if statement order changed without adds/removes/mods
+      if len(self.records) == len(body) and all(rec.stmt_id == id(s) for rec, s in zip(self.records, body)):
+        return True, 0
+      # Reordering existing statements: re-sync records order cleanly via full rebuild if needed.
+      return False, 0
+
+    # Collect seed UIDs whose definitions/values may have changed.
+    changed_uids: set[int] = set()
+    for sid in removed_top:
+      rec = self._records_by_id.get(sid)
+      if rec is not None:
+        changed_uids.update(rec.def_uids)
+        changed_uids.update(rec.uid_to_node)
+        changed_uids.update(rec.uid_to_inputs)
+    for sid in modified_top:
+      rec = self._records_by_id.get(sid)
+      if rec is not None:
+        changed_uids.update(rec.def_uids)
+        changed_uids.update(rec.uid_to_node)
+        changed_uids.update(rec.uid_to_inputs)
+      _, _, cur_defs = _stmt_rw_uids(stmt_by_id[sid])
+      changed_uids.update(cur_defs)
+    for sid in added_top:
+      _, _, cur_defs = _stmt_rw_uids(stmt_by_id[sid])
+      changed_uids.update(cur_defs)
+
+    # Propagate forward in O(deg) along def-use edges (_uid_readers / _uid_definers).
+    worklist = list(changed_uids)
+    visited_uids = set(changed_uids)
+    affected_existing: set[int] = set(modified_top)
+    while worklist:
+      u = worklist.pop()
+      for consumer_sid in self._uid_readers.get(u, ()):
+        if consumer_sid in removed_top or consumer_sid in affected_existing or consumer_sid not in body_id_set:
+          continue
+        affected_existing.add(consumer_sid)
+        crec = self._records_by_id.get(consumer_sid)
+        if crec is not None:
+          for du in crec.def_uids | set(crec.uid_to_node) | set(crec.uid_to_inputs):
+            if du not in visited_uids:
+              visited_uids.add(du)
+              worklist.append(du)
+
+    # Unregister removed and affected existing records first (in O(deg)).
+    for sid in removed_top | affected_existing:
+      rec = self._records_by_id.get(sid)
+      if rec is not None:
+        self._unregister_record(rec)
+
+    # Re-lift ONLY added + affected existing statements in exact fn.body order!
+    to_lift = sorted(added_top | affected_existing, key=lambda sid: pos_map[sid])
+    for sid in to_lift:
+      stmt = stmt_by_id[sid]
+      pos = pos_map[sid]
+      rec = _lift_top_stmt(
+        stmt,
+        fn=self.fn,
+        nodes_view=_ScopedOwnerView(
+          self._nodes, self._node_owners, pos_map, self._records_by_id, self.input_nodes, "emitted_nodes", pos
+        ),
+        uid_to_node_view=_ScopedOwnerView(
+          self._uid_to_node,
+          self._uid_node_owners,
+          pos_map,
+          self._records_by_id,
+          self.input_uid_to_node,
+          "uid_to_node",
+          pos,
+        ),
+        uid_to_inputs_view=_ScopedOwnerView(
+          self._uid_to_inputs,
+          self._uid_inputs_owners,
+          pos_map,
+          self._records_by_id,
+          self.input_uid_to_inputs,
+          "uid_to_inputs",
+          pos,
+        ),
+        node_rank_view=_ScopedOwnerView(
+          self._node_rank, self._rank_owners, pos_map, self._records_by_id, self.input_node_rank, "node_rank", pos
+        ),
+        marginal_of_view=_ScopedOwnerView(
+          self._marginal_of, self._marginal_owners, pos_map, self._records_by_id, {}, "marginal_of", pos
+        ),
+        output_paths_by_uid=self.output_paths_by_uid,
+        sub_profiles=self._sub_profiles,
+        active_sub_ids=self._active_sub_ids,
+      )
+      self._register_record(rec, pos_map)
+
+    self.records = [self._records_by_id[id(s)] for s in body]
+    self._cached_graph = None
+    return True, len(to_lift)
 
   def relift_stmts(self, dirty_top_stmt_ids: set[int]) -> tuple[bool, int]:
     """Incrementally re-lift only the statements in ``dirty_top_stmt_ids`` (plus
-    any downstream top-level statements reading values they define).
-
-    Returns ``(ok, num_relifted)``. Returns ``(False, 0)`` if the top-level
-    statement sequence changed or a statement's fresh-ID counter span shifted
-    (signaling the caller to perform a full rebuild).
-    """
-    body = self.fn.body
-    if len(self.records) != len(body) or any(rec.stmt_id != id(s) for rec, s in zip(self.records, body)):
-      return False, 0
-
-    # Expand dirty set forward along top-level dataflow edges only (never across disconnected components)
-    expanded_dirty = set(dirty_top_stmt_ids)
-    dirty_def_uids: set[int] = set()
-    for rec in self.records:
-      if rec.stmt_id in expanded_dirty:
-        dirty_def_uids.update(rec.def_uids)
-        # Also include any newly-defined uids if the statement was mutated
-        _, _, cur_defs = _stmt_rw_uids(rec.stmt)
-        dirty_def_uids.update(cur_defs)
-      elif rec.read_uids & dirty_def_uids:
-        expanded_dirty.add(rec.stmt_id)
-        dirty_def_uids.update(rec.def_uids)
-
-    nodes = dict(self.input_nodes)
-    uid_to_node = dict(self.input_uid_to_node)
-    uid_to_inputs = {k: set(v) for k, v in self.input_uid_to_inputs.items()}
-    node_rank = dict(self.input_node_rank)
-    marginal_of: dict[str, _MarginalSig] = {}
-    new_records: list[_StmtLiftRecord] = []
-    relifted = 0
-
-    for rec in self.records:
-      if rec.stmt_id not in expanded_dirty:
-        # Clean statement: reuse cached AlgExpr nodes and metadata untouched!
-        nodes.update(rec.emitted_nodes)
-        uid_to_node.update(rec.uid_to_node)
-        for u, ins in rec.uid_to_inputs.items():
-          uid_to_inputs[u] = set(ins)
-        node_rank.update(rec.node_rank)
-        marginal_of.update(rec.marginal_of)
-        new_records.append(rec)
-      else:
-        c = [rec.counter_start]
-        updated = _lift_top_stmt(
-          rec.stmt,
-          nodes=nodes,
-          uid_to_node=uid_to_node,
-          uid_to_inputs=uid_to_inputs,
-          node_rank=node_rank,
-          marginal_of=marginal_of,
-          output_paths_by_uid=self.output_paths_by_uid,
-          counter=c,
-        )
-        if updated.counter_end != rec.counter_end:
-          return False, 0
-        new_records.append(updated)
-        relifted += 1
-
-    self.records = new_records
-    self._nodes = nodes
-    self._uid_to_node = uid_to_node
-    self._marginal_of = marginal_of
-    self._rebuild_stmt_indexes()
-    return True, relifted
+    any downstream top-level statements reading values they define)."""
+    return self.patch_stmts(dirty_top_stmt_ids=dirty_top_stmt_ids)
 
   def to_graph(self) -> AlgebraicGraph:
-    """Assemble the canonical :class:`AlgebraicGraph` from current lifting records."""
-    nodes = self._nodes
-    uid_to_node = self._uid_to_node
-    marginal_of = self._marginal_of
-    relations: list[AlgebraicRelation] = []
-    buf_div_norm: list[tuple[str, str, str]] = []
-    buf_exp_sub_lse: list[tuple[str, str, str]] = []
-    for rec in self.records:
-      if rec.local_relations:
-        relations.extend(rec.local_relations)
-      if rec.buf_div_norm:
-        buf_div_norm.extend(rec.buf_div_norm)
-      if rec.buf_exp_sub_lse:
-        buf_exp_sub_lse.extend(rec.buf_exp_sub_lse)
+    """Assemble the canonical :class:`AlgebraicGraph` from incrementally maintained indices."""
+    if self._cached_graph is not None:
+      return self._cached_graph
 
-    # Resolve output node IDs
     out_ids: list[str] = []
     for r in self.fn.results:
       uid = (
@@ -1210,65 +2035,43 @@ class AlgebraicGraphState:
         if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
         else (r.uid if isinstance(r, ir.Var) else -1)
       )
-      if uid in uid_to_node:
-        out_ids.append(uid_to_node[uid])
+      nid = self._uid_to_node.get(uid)
+      if nid is not None:
+        out_ids.append(nid)
 
-    # Derive cross-node AlgebraicRelations
-    # 1. SharedInputs among ReduceExpr / RecurrenceExpr / ScatterExpr compute nodes
-    compute_nodes = [
-      (nid, n)
-      for nid, n in nodes.items()
-      if isinstance(n, (ReduceExpr, RecurrenceExpr, ScatterExpr)) and getattr(n, "sources", ())
-    ]
-    if len(compute_nodes) >= 2:
-      for i in range(len(compute_nodes)):
-        ni, node_i = compute_nodes[i]
-        si = set(node_i.sources)
-        for j in range(i + 1, len(compute_nodes)):
-          nj, node_j = compute_nodes[j]
-          shared = sorted(si & set(node_j.sources))
-          if shared:
-            relations.append(SharedInputs((ni, nj), tuple(shared)))
+    # Assemble canonical, deterministically ordered relations directly from incremental indices.
+    separables = sorted(
+      (r for rels in self._separable_by_stmt.values() for r in rels),
+      key=lambda r: (r.target, r.combine_op, r.factor_sources),
+    )
+    shared_rels = [SharedInputs(pair, srcs) for pair, srcs in sorted(self._shared_pairs.items())]
+    equal_rels = sorted(
+      (r for rels in self._equal_reduction_rels.values() for r in rels),
+      key=lambda r: (r.root_source, r.elim_axes, r.nodes),
+    )
+    norm_set: dict[tuple[str, str, str, int, float], Normalized] = {}
+    for rels in self._local_norm_by_stmt.values():
+      for r in rels:
+        norm_set[(r.target, r.source, r.op, r.axis, r.constant)] = r
+    for rels in self._cross_norm_by_stmt.values():
+      for r in rels:
+        norm_set[(r.target, r.source, r.op, r.axis, r.constant)] = r
+    norm_rels = [norm_set[k] for k in sorted(norm_set)]
 
-    # 2. EqualReduction (e.g. a = X.sum(0), b = X.sum(1), a.sum() == b.sum() == X.sum((0, 1)))
-    # Partition by (root_id, elim_axes) and equate only proven-equivalent commutative monoids.
-    by_root_elim: dict[tuple[str, tuple[int, ...]], list[tuple[str, str, ir.Fold]]] = defaultdict(list)
-    for nid, (root_id, op, elim, fold) in marginal_of.items():
-      by_root_elim[(root_id, elim)].append((nid, op, fold))
-    for (root_id, elim), entries in by_root_elim.items():
-      if len(entries) < 2:
-        continue
-      classes: list[tuple[str, ir.Fold, list[str]]] = []
-      for nid, op, fold in entries:
-        matched = False
-        for _rep_op, rep_fold, group in classes:
-          if _folds_match_for_marginal(rep_fold, fold):
-            group.append(nid)
-            matched = True
-            break
-        if not matched:
-          classes.append((op, fold, [nid]))
-      for rep_op, _, nids in classes:
-        if len(nids) >= 2:
-          relations.append(EqualReduction(tuple(nids), root_id, rep_op, elim))
+    relations: tuple[AlgebraicRelation, ...] = tuple([*separables, *shared_rels, *equal_rels, *norm_rels])
+    # Deterministic node ordering: inputs first, then active statement nodes in fn.body order.
+    ordered_nodes: dict[str, AlgExpr] = {}
+    for k in self.input_nodes:
+      if k in self._nodes:
+        ordered_nodes[k] = self._nodes[k]
+    for rec in self.records:
+      for k in rec.emitted_nodes:
+        if k in self._nodes:
+          ordered_nodes[k] = self._nodes[k]
 
-    # 3. Normalized invariants: P = X / b[:, None] (where b = X.sum(axis)) or exp(S - lse[:, None])
-    for out_n, numer_n, denom_n in buf_div_norm:
-      if denom_n in marginal_of:
-        root_id, op, elim, _fold = marginal_of[denom_n]
-        if root_id == numer_n and op == "add" and len(elim) == 1:
-          relations.append(Normalized(out_n, numer_n, "add", elim[0], 1.0))
-    for out_n, scores_n, lse_n in buf_exp_sub_lse:
-      if lse_n in marginal_of:
-        root_id, op, elim, _fold = marginal_of[lse_n]
-        lse_node = nodes.get(lse_n)
-        is_lse = (
-          isinstance(lse_node, ReduceExpr) and lse_node.law is not None and lse_node.law.canonical_op == "logaddexp"
-        )
-        if root_id == scores_n and is_lse and len(elim) == 1:
-          relations.append(Normalized(out_n, scores_n, "add", elim[0], 1.0))
-
-    return AlgebraicGraph(nodes=dict(nodes), outputs=tuple(out_ids), relations=tuple(relations))
+    graph = AlgebraicGraph(nodes=ordered_nodes, outputs=tuple(out_ids), relations=relations)
+    self._cached_graph = graph
+    return graph
 
 
 def lift_algebraic_graph(
@@ -1280,11 +2083,480 @@ def lift_algebraic_graph(
   return AlgebraicGraphState.build(fn, input_leaves, output_paths_by_uid).to_graph()
 
 
+# ---------------------------------------------------------------------------
+# Hierarchical BoundaryProfile & BoundaryAction classification
+# ---------------------------------------------------------------------------
+
+
+def _default_sub_graph_io(fn: ir.Function) -> tuple[list[tuple[str, Any, int]], dict[int, str]]:
+  input_leaves: list[tuple[str, Any, int]] = []
+  for idx, p in enumerate(fn.params):
+    if isinstance(p, ir.ArrayParam):
+      name = p.buf.name or f"arg_{idx}"
+      input_leaves.append((f"{name}#{p.buf.uid}", p, idx))
+    elif isinstance(p, ir.Var):
+      name = p.name or f"arg_{idx}"
+      input_leaves.append((f"{name}#{p.uid}", p, idx))
+  output_paths_by_uid: dict[int, str] = {}
+  for idx, r in enumerate(fn.results):
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
+      output_paths_by_uid.setdefault(r.buf.uid, f"out_{idx}")
+    elif isinstance(r, ir.Var):
+      output_paths_by_uid.setdefault(r.uid, f"out_{idx}")
+  return input_leaves, output_paths_by_uid
+
+
+def _direct_inputs_of(node: AlgExpr) -> tuple[str, ...]:
+  if isinstance(node, ReduceExpr):
+    return node.direct_sources or node.sources
+  if isinstance(node, MapExpr):
+    return node.direct_sources or node.sources
+  if isinstance(node, RecurrenceExpr):
+    return node.direct_sources or node.sources
+  if isinstance(node, ScatterExpr):
+    return node.direct_sources or tuple(sorted(set(node.target_sources) | set(node.value_sources)))
+  if isinstance(node, ExpandExpr):
+    return node.direct_sources or tuple(sorted(set(node.count_sources) | set(node.emit_sources)))
+  if isinstance(node, CallNode):
+    return node.direct_sources or node.sources
+  if isinstance(node, CondExpr):
+    return node.cond_sources
+  if isinstance(node, LoopExpr):
+    return node.state_sources
+  if isinstance(node, OpaqueOp):
+    return node.sources
+  return ()
+
+
+def _find_exit_map_homomorphisms(sub_fn: ir.Function, out_uid: int) -> tuple[tuple[str, str], ...]:
+  """Find the producing ``IndexMap`` for ``out_uid`` and probe its unary monoid homomorphisms."""
+  for s in reversed(sub_fn.body):
+    if isinstance(s, ir.IndexMap) and not s.ordered:
+      reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
+      if reds:
+        continue
+      local_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
+      for st in s.body:
+        if isinstance(st, ir.Store) and isinstance(st.buf, ir.Var) and st.buf.uid == out_uid:
+          val = st.value
+          while isinstance(val, ir.Var) and val.uid in local_defs:
+            val = local_defs[val.uid]
+          return _infer_map_homomorphisms(val, local_defs)
+  return ()
+
+
+def compute_boundary_profile(
+  sub_fn: ir.Function,
+  graph: AlgebraicGraph | None = None,
+  *,
+  _active_sub_ids: set[int] | None = None,
+) -> BoundaryProfile:
+  """Compute the hierarchical :class:`BoundaryProfile` for ``sub_fn``.
+
+  Computes:
+  * ``entry_frontier``: per-parameter entry consumer classification, mutability,
+    fusibility, inferred combiner/semiring witnesses, and live fields.
+  * ``exit_frontier``: per-return-value producer node kind, normalization /
+    separability / homomorphism / combiner witnesses, and single-use peelability.
+  * ``algebraic_signature``: post-specialization purity, mutation, and operator laws.
+  * ``live_fields``: inter-procedural live field set per parameter.
+  """
+  active = set(_active_sub_ids) if _active_sub_ids else {id(sub_fn)}
+  if graph is None:
+    leaves, out_paths = _default_sub_graph_io(sub_fn)
+    graph = AlgebraicGraphState.build(sub_fn, leaves, out_paths, _active_sub_ids=active).to_graph()
+  else:
+    leaves, _ = _default_sub_graph_io(sub_fn)
+
+  sig = analyze_function_algebraic_signature(sub_fn)
+  live_info = analyze_live_fields(sub_fn)
+  live_map: dict[int, frozenset[int | str]] = {
+    idx: (frozenset({0}) if idx in live_info.live_params else frozenset()) for idx in range(len(sub_fn.params))
+  }
+
+  # Build direct consumer map over graph nodes.
+  consumers_of: dict[str, list[AlgExpr]] = defaultdict(list)
+  for node in graph.nodes.values():
+    if isinstance(node, (InputNode, CoordNode)):
+      continue
+    for src in _direct_inputs_of(node):
+      consumers_of[src].append(node)
+
+  normalized_targets = {r.target for r in graph.relations if isinstance(r, Normalized)}
+  separable_targets = {r.target for r in graph.relations if isinstance(r, Separable)}
+
+  # Count buffer reads in sub_fn.body to determine single-use peelability of exit outputs.
+  buf_read_counts: dict[int, int] = defaultdict(int)
+  for st in ir.walk_stmts(sub_fn.body):
+    if isinstance(st, (ir.Alloc, ir.Release, ir.ReleaseScope, ir.Incref, ir.Comment)):
+      continue
+    if isinstance(st, ir.Store):
+      for ex in (st.index, st.value):
+        for v in ir.walk_expr(ex):
+          if isinstance(v, ir.Var):
+            buf_read_counts[v.uid] += 1
+    else:
+      for ex in ir.stmt_exprs(st):
+        for v in ir.walk_expr(ex):
+          if isinstance(v, ir.Var):
+            buf_read_counts[v.uid] += 1
+
+  # Match each formal parameter to its input node ID in `graph`.
+  input_nodes_by_idx: dict[int, str] = {}
+  if len(leaves) == len(sub_fn.params):
+    for path, _p, idx in leaves:
+      if path in graph.nodes:
+        input_nodes_by_idx[idx] = path
+  if len(input_nodes_by_idx) < len(sub_fn.params):
+    # Caller supplied a custom `graph` whose InputNode paths may use friendly names.
+    in_nids = [nid for nid, n in graph.nodes.items() if isinstance(n, InputNode)]
+    for idx, p in enumerate(sub_fn.params):
+      if idx in input_nodes_by_idx:
+        continue
+      pname = p.buf.name if isinstance(p, ir.ArrayParam) else p.name
+      if pname in graph.nodes:
+        input_nodes_by_idx[idx] = pname
+      elif idx < len(in_nids):
+        input_nodes_by_idx[idx] = in_nids[idx]
+
+  # 1. Build EntryFrontier
+  entry_ports: list[FrontierPort] = []
+  res_uids = set(_result_uids(sub_fn))
+  for idx, p in enumerate(sub_fn.params):
+    pname = p.buf.name if isinstance(p, ir.ArrayParam) else p.name
+    p_uid = p.buf.uid if isinstance(p, ir.ArrayParam) else p.uid
+    in_nid = input_nodes_by_idx.get(idx)
+    mutated = idx in live_info.written_buf_params or (isinstance(p, ir.ArrayParam) and bool(p.writes))
+    is_live = idx in live_info.live_params
+    lfields = live_map[idx]
+    cons = consumers_of.get(in_nid, []) if in_nid is not None else []
+    c_ids = tuple(c.node_id for c in cons)
+    c_kinds = tuple(type(c).__name__ for c in cons)
+    comb_laws = tuple(c.law for c in cons if isinstance(c, (ReduceExpr, RecurrenceExpr)) and c.law is not None)
+    sr_laws = tuple(c.semiring for c in cons if isinstance(c, ReduceExpr) and c.semiring is not None)
+
+    if mutated:
+      role = "mutated"
+      fusible = False
+      peelable = False
+      pure = False
+    elif not is_live and not cons:
+      role = "unused"
+      fusible = False
+      peelable = False
+      pure = True
+    elif not cons and p_uid in res_uids:
+      role = "passthrough"
+      fusible = True
+      peelable = False
+      pure = sig.pure
+    elif cons and all(isinstance(c, MapExpr) and not c.ordered for c in cons):
+      role = "map"
+      fusible = sig.pure
+      peelable = sig.pure and len(cons) == 1
+      pure = sig.pure
+    elif any(isinstance(c, ReduceExpr) for c in cons):
+      role = "contraction" if sr_laws else "reduce"
+      fusible = sig.pure
+      peelable = False
+      pure = sig.pure
+    elif any(isinstance(c, ScatterExpr) for c in cons):
+      role = "scatter"
+      fusible = sig.pure
+      peelable = False
+      pure = sig.pure
+    elif any(isinstance(c, RecurrenceExpr) for c in cons):
+      role = "recurrence"
+      fusible = sig.pure
+      peelable = False
+      pure = sig.pure
+    elif any(isinstance(c, ExpandExpr) for c in cons):
+      role = "expand"
+      fusible = sig.pure
+      peelable = False
+      pure = sig.pure
+    elif any(isinstance(c, CallNode) for c in cons):
+      role = "call"
+      nested_fusible = any(
+        c.profile is not None and any(ep.fusible for ep in c.profile.entry_frontier)
+        for c in cons
+        if isinstance(c, CallNode)
+      )
+      fusible = sig.pure and nested_fusible
+      peelable = False
+      pure = sig.pure
+    else:
+      role = "opaque"
+      fusible = False
+      peelable = False
+      pure = sig.pure
+
+    entry_ports.append(
+      FrontierPort(
+        index=idx,
+        name=pname,
+        direction="entry",
+        role=role,
+        node_ids=c_ids,
+        node_kinds=c_kinds,
+        pure=pure,
+        fusible=fusible,
+        single_use=(len(cons) == 1),
+        peelable=peelable,
+        mutated=mutated,
+        has_semiring=bool(sr_laws),
+        combiner_laws=comb_laws,
+        semiring_laws=sr_laws,
+        live=is_live,
+        live_fields=lfields,
+      )
+    )
+
+  # 2. Build ExitFrontier
+  exit_ports: list[FrontierPort] = []
+  for k, r in enumerate(sub_fn.results):
+    r_uid = (
+      r.buf.uid
+      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
+      else (r.uid if isinstance(r, ir.Var) else -1)
+    )
+    r_name = (
+      r.buf.name
+      if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
+      else (r.name if isinstance(r, ir.Var) else f"out_{k}")
+    )
+    out_nid = graph.outputs[k] if k < len(graph.outputs) else None
+    prod = graph.nodes.get(out_nid) if out_nid is not None else None
+
+    is_norm = out_nid in normalized_targets if out_nid is not None else False
+    is_sep = (out_nid in separable_targets if out_nid is not None else False) or (
+      isinstance(prod, MapExpr) and prod.separable_op is not None
+    )
+    # Single-use inside sub_fn: no internal statements read r_uid (and no other graph node consumes out_nid).
+    internal_reads = buf_read_counts.get(r_uid, 0) if r_uid >= 0 else 0
+    graph_consumers = consumers_of.get(out_nid, []) if out_nid is not None else []
+    single_use = (internal_reads == 0) and (len(graph_consumers) == 0)
+
+    comb_laws: tuple[CoupledGroupLaw, ...] = ()
+    sr_laws: tuple[SemiringLaw, ...] = ()
+    homs: tuple[tuple[str, str], ...] = ()
+    peelable = False
+    fusible = False
+
+    if isinstance(prod, InputNode):
+      role = "passthrough"
+      fusible = sig.pure
+    elif isinstance(prod, MapExpr):
+      role = "normalized" if is_norm else ("separable" if is_sep else "map")
+      fusible = sig.pure and not prod.ordered
+      peelable = sig.pure and not prod.ordered and single_use and not is_norm
+      if r_uid >= 0:
+        homs = prod.homomorphisms or _find_exit_map_homomorphisms(sub_fn, r_uid)
+    elif isinstance(prod, ReduceExpr):
+      role = "normalized" if is_norm else ("contraction" if prod.semiring is not None else "reduce")
+      fusible = sig.pure
+      if prod.law is not None:
+        comb_laws = (prod.law,)
+      if prod.semiring is not None:
+        sr_laws = (prod.semiring,)
+    elif isinstance(prod, RecurrenceExpr):
+      role = "recurrence"
+      fusible = sig.pure
+      if prod.law is not None:
+        comb_laws = (prod.law,)
+    elif isinstance(prod, ScatterExpr):
+      role = "scatter"
+      fusible = False
+    elif isinstance(prod, ExpandExpr):
+      role = "expand"
+      fusible = sig.pure
+    elif isinstance(prod, CallNode):
+      role = "call"
+      fusible = sig.pure and prod.pure
+    else:
+      role = "opaque"
+      fusible = False
+
+    exit_ports.append(
+      FrontierPort(
+        index=k,
+        name=r_name,
+        direction="exit",
+        role=role,
+        node_ids=(out_nid,) if out_nid is not None else (),
+        node_kinds=(type(prod).__name__,) if prod is not None else (),
+        pure=sig.pure,
+        fusible=fusible,
+        single_use=single_use,
+        peelable=peelable,
+        is_normalized=is_norm,
+        is_separable=is_sep,
+        has_semiring=bool(sr_laws),
+        combiner_laws=comb_laws,
+        semiring_laws=sr_laws,
+        homomorphisms=homs,
+        live=True,
+      )
+    )
+
+  return BoundaryProfile(
+    entry_frontier=tuple(entry_ports),
+    exit_frontier=tuple(exit_ports),
+    algebraic_signature=sig,
+    live_fields=live_map,
+    name=sub_fn.name,
+  )
+
+
+def _has_cross_monoid_hom(homs: tuple[tuple[str, str], ...]) -> list[tuple[str, str]]:
+  return [(a, b) for a, b in homs if a != b]
+
+
+def _laws_compatible_monoid(law_a: CoupledGroupLaw | None, law_b: CoupledGroupLaw | None) -> bool:
+  if law_a is None or law_b is None:
+    return False
+  if not (law_a.associative and law_a.commutative and law_b.associative and law_b.commutative):
+    return False
+  if law_a.canonical_op is not None and law_b.canonical_op is not None:
+    return law_a.canonical_op == law_b.canonical_op
+  return law_a.kind == law_b.kind
+
+
+def classify_call_boundary(
+  caller_graph: AlgebraicGraph,
+  call_node: CallNode,
+  sub_profile: BoundaryProfile,
+) -> BoundaryAction:
+  """Classify a :class:`CallNode` boundary against the finite rewrite axiom set.
+
+  Evaluates ``(caller_producer, EntryFrontier)`` and ``(ExitFrontier, caller_consumer)``
+  against:
+  * Functor & map-reduce fusion (``Map ∘ Map``, ``Reduce ∘ Map``, ``Expand{0,1} → Reduce``)
+  * ``Normalized``, ``EqualReduction``, ``SharedInputs``, ``Separable``
+  * Inferred ``SemiringLaw`` and ``HomomorphismLaw`` witnesses
+
+  Returns one of :class:`BoundaryAction`: ``"inline_cancel"``, ``"peel_exit"``,
+  ``"peel_entry"``, or ``"inert"``.
+  """
+  if not sub_profile.algebraic_signature.pure or not call_node.pure:
+    return BoundaryAction.INERT
+
+  # Collect direct caller consumers of call_node.
+  caller_consumers: list[AlgExpr] = []
+  for node in caller_graph.nodes.values():
+    if isinstance(node, (InputNode, CoordNode)) or node.node_id == call_node.node_id:
+      continue
+    if call_node.node_id in _direct_inputs_of(node):
+      caller_consumers.append(node)
+
+  # Map caller argument positions to their direct producer nodes (excluding raw InputNodes).
+  entry_pairs: list[tuple[AlgExpr, FrontierPort]] = []
+  for ep in sub_profile.entry_frontier:
+    if ep.index < len(call_node.direct_arg_nodes):
+      prod_nid = call_node.direct_arg_nodes[ep.index]
+      if prod_nid is not None:
+        prod = caller_graph.nodes.get(prod_nid)
+        if prod is not None and not isinstance(prod, InputNode):
+          entry_pairs.append((prod, ep))
+
+  caller_separable = {r.target for r in caller_graph.relations if isinstance(r, Separable)}
+  caller_normalized = {r.target for r in caller_graph.relations if isinstance(r, Normalized)}
+
+  # 1. Check INLINE_CANCEL (deep cross-boundary algebraic cancellation, homomorphism pushdown,
+  #    Normalized/Separable/Semiring/EqualReduction cross-boundary laws).
+  for xp in sub_profile.exit_frontier:
+    xp_cross_homs = _has_cross_monoid_hom(xp.homomorphisms)
+    for cons in caller_consumers:
+      # 1a. Normalized exit (e.g. softmax / row-normalized) into Map/Reduce (log(softmax), sum==1, FlashAttention P@V)
+      if xp.is_normalized:
+        if isinstance(cons, ReduceExpr):
+          return BoundaryAction.INLINE_CANCEL
+        if isinstance(cons, MapExpr) and _has_cross_monoid_hom(cons.homomorphisms):
+          return BoundaryAction.INLINE_CANCEL
+      # 1b. Separable exit into Reduce (rank-1 contraction factoring)
+      if xp.is_separable and isinstance(cons, ReduceExpr):
+        return BoundaryAction.INLINE_CANCEL
+      # 1c. Dual homomorphism cancellation across Map -> Map (e.g. exp: add->mul into log: mul->add, neg/not involutions)
+      if xp_cross_homs and isinstance(cons, MapExpr) and cons.homomorphisms:
+        cons_hom_set = set(cons.homomorphisms)
+        if any((out_op, in_op) in cons_hom_set for in_op, out_op in xp_cross_homs):
+          return BoundaryAction.INLINE_CANCEL
+      # 1d. Homomorphism pushdown across Map -> Reduce (e.g. prod(exp(x)) -> exp(sum(x)))
+      if xp_cross_homs and isinstance(cons, ReduceExpr) and cons.law is not None and cons.law.canonical_op is not None:
+        if any(out_op == cons.law.canonical_op for _in_op, out_op in xp_cross_homs):
+          return BoundaryAction.INLINE_CANCEL
+      # 1e. SemiringLaw contraction pushdown / reassociation across Reduce -> Reduce (e.g. (A@B).sum(), (A@B)@C)
+      if xp.has_semiring and isinstance(cons, ReduceExpr):
+        if cons.semiring is not None or (cons.law is not None and cons.law.associative and cons.law.commutative):
+          return BoundaryAction.INLINE_CANCEL
+      # 1f. EqualReduction / associative monoid flattening across Reduce -> Reduce
+      if xp.combiner_laws and isinstance(cons, ReduceExpr) and cons.law is not None:
+        if any(_laws_compatible_monoid(xlaw, cons.law) for xlaw in xp.combiner_laws):
+          return BoundaryAction.INLINE_CANCEL
+      # 1g. Reduce exit feeding homomorphic Map consumer (homomorphism pushdown out of reduce)
+      if xp.combiner_laws and isinstance(cons, MapExpr) and cons.homomorphisms:
+        for xlaw in xp.combiner_laws:
+          if xlaw.canonical_op is not None and any(
+            in_op == xlaw.canonical_op and in_op != out_op for in_op, out_op in cons.homomorphisms
+          ):
+            return BoundaryAction.INLINE_CANCEL
+
+  for prod, ep in entry_pairs:
+    if ep.mutated:
+      continue
+    # Caller Normalized / Separable / Semiring Reduce feeding entry Reduce/Contraction
+    if ep.role in ("reduce", "contraction"):
+      if prod.node_id in caller_normalized or prod.node_id in caller_separable:
+        return BoundaryAction.INLINE_CANCEL
+      if isinstance(prod, ReduceExpr):
+        if prod.semiring is not None and (
+          ep.has_semiring or any(lw.associative and lw.commutative for lw in ep.combiner_laws)
+        ):
+          return BoundaryAction.INLINE_CANCEL
+        if prod.law is not None and any(_laws_compatible_monoid(prod.law, elaw) for elaw in ep.combiner_laws):
+          return BoundaryAction.INLINE_CANCEL
+
+  # 2. Check PEEL_EXIT (lightweight single-use exit Map skin feeding fusible caller consumer or next CallNode).
+  for xp in sub_profile.exit_frontier:
+    if not xp.peelable:
+      continue
+    for cons in caller_consumers:
+      if isinstance(cons, MapExpr) and not cons.ordered:
+        return BoundaryAction.PEEL_EXIT
+      if isinstance(cons, (ReduceExpr, ScatterExpr, ExpandExpr, RecurrenceExpr)):
+        return BoundaryAction.PEEL_EXIT
+      if isinstance(cons, CallNode) and cons.profile is not None:
+        if any(ep.fusible for ep in cons.profile.entry_frontier):
+          return BoundaryAction.PEEL_EXIT
+
+  # 3. Check PEEL_ENTRY (caller Map / Filter producer feeding fusible entry Map / Reduce / Contraction / Scatter).
+  for prod, ep in entry_pairs:
+    if not ep.fusible or ep.mutated:
+      continue
+    if isinstance(prod, MapExpr) and not prod.ordered:
+      if ep.role in ("map", "reduce", "contraction", "scatter", "expand", "recurrence"):
+        return BoundaryAction.PEEL_ENTRY
+    if isinstance(prod, ExpandExpr) and prod.is_filter and ep.role in ("reduce", "contraction"):
+      return BoundaryAction.PEEL_ENTRY
+
+  # Also check SharedInputs: caller has a sibling Map/Reduce sharing sources with a peelable exit/entry skin.
+  call_src_set = set(call_node.sources)
+  if call_src_set:
+    has_peelable_exit = any(xp.peelable for xp in sub_profile.exit_frontier)
+    has_peelable_entry = any(ep.peelable for ep in sub_profile.entry_frontier)
+    if has_peelable_exit or has_peelable_entry:
+      for rel in caller_graph.relations:
+        if isinstance(rel, SharedInputs) and call_node.node_id in rel.nodes:
+          return BoundaryAction.PEEL_EXIT if has_peelable_exit else BoundaryAction.PEEL_ENTRY
+
+  return BoundaryAction.INERT
+
+
 def _detect_separable_2d(
   val: ir.Expr,
   defs: dict[int, ir.Expr],
   map_indices: tuple[ir.Var, ...],
-  uid_to_node: dict[int, str],
+  uid_to_node: Any,
 ) -> tuple[str | None, tuple[str, ...]]:
   """Detect 2D separable outer product/sum ``u[i] * v[j]`` or ``u[i] + v[j]``."""
   if len(map_indices) != 2 or not isinstance(val, ir.Prim) or val.op not in ("mul", "add") or len(val.args) != 2:
@@ -1302,20 +2574,22 @@ def _detect_separable_2d(
     return None, ()
   if not (isinstance(a.buf, ir.Var) and isinstance(b.buf, ir.Var)):
     return None, ()
-  if a.buf.uid not in uid_to_node or b.buf.uid not in uid_to_node:
+  na = uid_to_node.get(a.buf.uid)
+  nb = uid_to_node.get(b.buf.uid)
+  if na is None or nb is None:
     return None, ()
   i0, i1 = map_indices[0].uid, map_indices[1].uid
   a_coords = {v.uid for v in ir.walk_expr(a.index) if isinstance(v, ir.Var) and v.uid in (i0, i1)}
   b_coords = {v.uid for v in ir.walk_expr(b.index) if isinstance(v, ir.Var) and v.uid in (i0, i1)}
   if len(a_coords) == 1 and len(b_coords) == 1 and a_coords != b_coords:
-    return val.op, (uid_to_node[a.buf.uid], uid_to_node[b.buf.uid])
+    return val.op, (na, nb)
   return None, ()
 
 
 def _record_normalization_candidate(
   val: ir.Expr,
   defs: dict[int, ir.Expr],
-  uid_to_node: dict[int, str],
+  uid_to_node: Any,
   out_nid: str,
   div_out: list[tuple[str, str, str]],
   exp_out: list[tuple[str, str, str]],
@@ -1335,10 +2609,11 @@ def _record_normalization_candidate(
       and isinstance(den, ir.Load)
       and isinstance(num.buf, ir.Var)
       and isinstance(den.buf, ir.Var)
-      and num.buf.uid in uid_to_node
-      and den.buf.uid in uid_to_node
     ):
-      div_out.append((out_nid, uid_to_node[num.buf.uid], uid_to_node[den.buf.uid]))
+      nn = uid_to_node.get(num.buf.uid)
+      dn = uid_to_node.get(den.buf.uid)
+      if nn is not None and dn is not None:
+        div_out.append((out_nid, nn, dn))
   elif isinstance(v, ir.Prim) and v.op == "exp" and len(v.args) == 1:
     inner = resolve(v.args[0])
     if isinstance(inner, ir.Prim) and inner.op == "sub" and len(inner.args) == 2:
@@ -1348,7 +2623,8 @@ def _record_normalization_candidate(
         and isinstance(rhs, ir.Load)
         and isinstance(lhs.buf, ir.Var)
         and isinstance(rhs.buf, ir.Var)
-        and lhs.buf.uid in uid_to_node
-        and rhs.buf.uid in uid_to_node
       ):
-        exp_out.append((out_nid, uid_to_node[lhs.buf.uid], uid_to_node[rhs.buf.uid]))
+        ln = uid_to_node.get(lhs.buf.uid)
+        rn = uid_to_node.get(rhs.buf.uid)
+        if ln is not None and rn is not None:
+          exp_out.append((out_nid, ln, rn))

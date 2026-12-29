@@ -335,6 +335,22 @@ node class.
 
 ::: parakeet.AlgebraicGraph
 
+::: parakeet.CallNode
+
+::: parakeet.FrontierPort
+
+::: parakeet.BoundaryProfile
+
+::: parakeet.BoundaryAction
+
+::: parakeet.compute_boundary_profile
+
+::: parakeet.classify_call_boundary
+
+::: parakeet.LiveFieldsInfo
+
+::: parakeet.analyze_live_fields
+
 ::: parakeet.FunctionAlgebraicSummary
 
 ::: parakeet.show_rewrite
@@ -406,6 +422,8 @@ node class.
 ::: parakeet.Vocab
 
 ::: parakeet.RaggedArray
+
+::: parakeet.RecordArray
 
 A nonempty list of ASCII strings is packed into writable bytes and row
 offsets. For example, `["AC", "", "T"]` yields the bytes `b"ACT"` and

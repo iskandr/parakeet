@@ -36,6 +36,7 @@ from ..syntax import ir
 from .algebraic_graph import (
   AlgebraicGraph,
   AlgebraicGraphState,
+  CallNode,
   CondExpr,
   ExpandExpr,
   LoopExpr,
@@ -173,6 +174,50 @@ def _stmt_affects_index_facts(s: ir.Stmt) -> bool:
   ):
     return True
   return False
+
+
+def _stmt_deep_sig(subs: list[ir.Stmt]) -> tuple:
+  """Compact structural fingerprint of a top-level statement's subtree for exact delta detection."""
+  sig: list[object] = []
+  for sub in subs:
+    ex_ids = tuple(id(e) for e in ir.stmt_exprs(sub))
+    if isinstance(sub, ir.IndexReduce):
+      extra: object = tuple(
+        (id(f.value), id(f.combined), id(f.init), f.op, len(f.carries), *(id(c.value) for c in f.carries))
+        for f in sub.folds
+      )
+    elif isinstance(sub, ir.IndexScatter):
+      extra = tuple((u.buf.uid, id(u.value), u.op, id(u.target), id(u.fold)) for u in sub.updates)
+    elif isinstance(sub, ir.IndexScan):
+      extra = (id(sub.fold.value), id(sub.fold.combined), id(sub.fold.init), sub.fold.op, len(sub.fold.carries))
+    elif isinstance(sub, ir.IndexMap):
+      extra = (sub.ordered, sub.parallel, len(sub.shape))
+    elif isinstance(sub, ir.Store):
+      extra = (sub.buf.uid, sub.atomic, id(sub.atomic_fold))
+    elif isinstance(sub, ir.Alloc):
+      extra = (sub.var.uid, sub.zero, sub.stack)
+    elif isinstance(sub, ir.CallSub):
+      extra = (sub.sub_idx, tuple(v.uid for v in sub.outs))
+    elif isinstance(sub, ir.IndexExpand):
+      extra = tuple((b.uid, id(v)) for b, v in sub.values)
+    else:
+      extra = None
+    sig.append((id(sub), ex_ids, extra))
+  return tuple(sig)
+
+
+def snapshot_block(body: list[ir.Stmt]) -> tuple[list[ir.Stmt], dict[int, list[ir.Stmt]], dict[int, tuple]]:
+  """Snapshot ``body`` before an in-place pass so :meth:`AnalysisContext.notify_block_diff`
+  can emit an exact ``(removed, added, modified)`` incremental delta."""
+  top = list(body)
+  sub_by_top: dict[int, list[ir.Stmt]] = {}
+  sigs: dict[int, tuple] = {}
+  for s in top:
+    subs = list(ir.walk_stmts([s]))
+    sid = id(s)
+    sub_by_top[sid] = subs
+    sigs[sid] = _stmt_deep_sig(subs)
+  return top, sub_by_top, sigs
 
 
 def _subtree_affects_index_facts(stmt: ir.Stmt) -> bool:
@@ -357,17 +402,24 @@ def _graph_adjacency(graph: AlgebraicGraph) -> dict[str, set[str]]:
   for nid, node in graph.nodes.items():
     if isinstance(node, MapExpr):
       _link(nid, node.sources)
+      _link(nid, node.direct_sources)
     elif isinstance(node, ReduceExpr):
       _link(nid, node.sources)
       _link(nid, node.direct_sources)
     elif isinstance(node, RecurrenceExpr):
       _link(nid, node.sources)
+      _link(nid, node.direct_sources)
     elif isinstance(node, ScatterExpr):
       _link(nid, node.target_sources)
       _link(nid, node.value_sources)
+      _link(nid, node.direct_sources)
     elif isinstance(node, ExpandExpr):
       _link(nid, node.count_sources)
       _link(nid, node.emit_sources)
+      _link(nid, node.direct_sources)
+    elif isinstance(node, CallNode):
+      _link(nid, node.sources)
+      _link(nid, node.direct_sources)
     elif isinstance(node, CondExpr):
       _link(nid, node.cond_sources)
       _link(nid, node.then_nodes)
@@ -565,6 +617,9 @@ class AnalysisContext:
     self._graph_full_dirty: bool = False
     self._dirty_graph_nodes: set[str] = set()
     self._dirty_top_stmt_ids: set[int] = set()
+    self._pending_removed_stmts: list[ir.Stmt] = []
+    self._pending_added_stmts: list[ir.Stmt] = []
+    self._pending_modified_stmts: list[ir.Stmt] = []
     self._graph_adj: dict[str, set[str]] = {}
     self.mutation_epoch: int = 0
     self.algebraic_laws: dict[object, tuple[CoupledGroupLaw, ...]] = {} if algebraic_laws is None else algebraic_laws
@@ -582,6 +637,8 @@ class AnalysisContext:
       "graph_full_rebuilds": 0,
       "graph_incremental_updates": 0,
       "graph_stmts_relifted": 0,
+      "incremental_patches": 0,
+      "full_rebuilds": 0,
       "law_cache_hits": 0,
       "law_cache_misses": 0,
       "verifications": 0,
@@ -667,23 +724,38 @@ class AnalysisContext:
       self.stats["algebraic_graph_hits"] += 1
       return self._algebraic_graph
 
+    has_pending_patch = bool(
+      self._dirty_top_stmt_ids
+      or self._pending_removed_stmts
+      or self._pending_added_stmts
+      or self._pending_modified_stmts
+    )
     if (
       self._algebraic_graph is not None
       and self._graph_dirty
       and not self._graph_full_dirty
       and self._graph_state is not None
-      and self._dirty_top_stmt_ids
+      and has_pending_patch
     ):
       with self.activate():
-        ok, num_relifted = self._graph_state.relift_stmts(self._dirty_top_stmt_ids)
+        ok, num_relifted = self._graph_state.patch_stmts(
+          removed=self._pending_removed_stmts,
+          added=self._pending_added_stmts,
+          modified=self._pending_modified_stmts,
+          dirty_top_stmt_ids=self._dirty_top_stmt_ids,
+        )
       if ok:
         graph = self._graph_state.to_graph()
         self._algebraic_graph = graph
         self._graph_dirty = False
         self._dirty_graph_nodes.clear()
         self._dirty_top_stmt_ids.clear()
+        self._pending_removed_stmts.clear()
+        self._pending_added_stmts.clear()
+        self._pending_modified_stmts.clear()
         self._graph_adj = _graph_adjacency(graph)
         self.stats["graph_incremental_updates"] += 1
+        self.stats["incremental_patches"] += 1
         self.stats["graph_stmts_relifted"] += num_relifted
         return graph
 
@@ -697,9 +769,13 @@ class AnalysisContext:
     self._graph_full_dirty = False
     self._dirty_graph_nodes.clear()
     self._dirty_top_stmt_ids.clear()
+    self._pending_removed_stmts.clear()
+    self._pending_added_stmts.clear()
+    self._pending_modified_stmts.clear()
     self._graph_adj = _graph_adjacency(graph)
     self.stats["algebraic_graph_builds"] += 1
     self.stats["graph_full_rebuilds"] += 1
+    self.stats["full_rebuilds"] += 1
     return graph
 
   @property
@@ -727,7 +803,39 @@ class AnalysisContext:
     self._graph_dirty = True
     self._graph_full_dirty = True
     self._dirty_top_stmt_ids.clear()
+    self._pending_removed_stmts.clear()
+    self._pending_added_stmts.clear()
+    self._pending_modified_stmts.clear()
     self._dirty_graph_nodes.update(self._algebraic_graph.nodes.keys())
+
+  def _mark_graph_dirty_delta(
+    self,
+    removed: list[ir.Stmt],
+    added: list[ir.Stmt],
+    modified: list[ir.Stmt],
+  ) -> None:
+    if self._algebraic_graph is None:
+      return
+    if self._graph_state is None or self._graph_full_dirty:
+      self._mark_graph_dirty_full()
+      return
+    self._graph_dirty = True
+    if removed:
+      self._pending_removed_stmts.extend(removed)
+    if added:
+      self._pending_added_stmts.extend(added)
+    if modified:
+      self._pending_modified_stmts.extend(modified)
+    # Flag connected-component graph nodes for any touched statements already in the state.
+    seed_nodes: set[str] = set()
+    for st in (*removed, *modified):
+      top_sid = self._graph_state.sub_stmt_to_top.get(id(st))
+      if top_sid is not None:
+        rec = self._graph_state._records_by_id.get(top_sid)
+        if rec is not None:
+          seed_nodes.update(rec.emitted_nodes.keys())
+    if seed_nodes:
+      self._dirty_graph_nodes.update(_connected_component(self._graph_adj, seed_nodes))
 
   def _mark_graph_dirty_for_stmts(self, stmts: Iterable[ir.Stmt] | None) -> None:
     if self._algebraic_graph is None:
@@ -936,7 +1044,7 @@ class AnalysisContext:
       self._buffer_stmt_readers = None
       self._buffer_stmt_store_buf = None
       if removed_list or added_list:
-        self._mark_graph_dirty_full()
+        self._mark_graph_dirty_delta(removed_list, added_list, modified_list)
       else:
         self._mark_graph_dirty_for_stmts(modified_list)
       return
@@ -947,6 +1055,81 @@ class AnalysisContext:
     self._buffer_stmt_readers = None
     self._buffer_stmt_store_buf = None
     self._mark_graph_dirty_full()
+
+  def notify_block_diff(
+    self,
+    snapshot: tuple[list[ir.Stmt], dict[int, list[ir.Stmt]], dict[int, tuple]],
+  ) -> bool:
+    """Compare ``self.fn.body`` against ``snapshot`` from :func:`snapshot_block` and
+    apply an exact incremental ``(removed, added, modified)`` update to ``def_use``,
+    ``index_facts``, and ``algebraic_graph``. Returns ``True`` if any change occurred."""
+    before_top, before_sub_by_top, before_sigs = snapshot
+    after_body = self.fn.body
+    after_top_ids = {id(s) for s in after_body}
+    before_top_ids = {id(s) for s in before_top}
+
+    removed_top = [s for s in before_top if id(s) not in after_top_ids]
+    added_top = [s for s in after_body if id(s) not in before_top_ids]
+    modified_top: list[ir.Stmt] = []
+    after_sub_ids: set[int] = set()
+    for s in after_body:
+      subs = list(ir.walk_stmts([s]))
+      for sub in subs:
+        after_sub_ids.add(id(sub))
+      sid = id(s)
+      if sid in before_top_ids and _stmt_deep_sig(subs) != before_sigs[sid]:
+        modified_top.append(s)
+
+    order_changed = (
+      not removed_top
+      and not added_top
+      and not modified_top
+      and [id(s) for s in before_top] != [id(s) for s in after_body]
+    )
+    if not (removed_top or added_top or modified_top or order_changed):
+      return False
+
+    if order_changed:
+      self.notify_block_changed()
+      return True
+
+    # Collect every sub-statement that disappeared from removed/modified top-level statements
+    # so DefUseInfo removes stale nested statements cleanly even if a pass mutated .body in place.
+    removed_subs: list[ir.Stmt] = []
+    seen_rem: set[int] = set()
+    for s in (*removed_top, *modified_top):
+      for old_sub in before_sub_by_top.get(id(s), ()):
+        osid = id(old_sub)
+        if osid not in after_sub_ids and osid not in seen_rem:
+          seen_rem.add(osid)
+          removed_subs.append(old_sub)
+
+    self.mutation_epoch += 1
+    if self._def_use is not None:
+      for old_sub in removed_subs:
+        self._def_use.remove_stmt(old_sub)
+      for s in added_top:
+        self._def_use.add_subtree(s)
+      for s in modified_top:
+        self._def_use.reindex_subtree(s)
+      self._def_use.refresh_results(self.fn)
+      self.stats["def_use_incremental_updates"] += 1
+
+    if self._index_facts is not None and (
+      any(_stmt_affects_index_facts(st) for st in removed_subs)
+      or any(_subtree_affects_index_facts(s) for s in (*added_top, *modified_top))
+    ):
+      self._index_facts = None
+
+    self._buffer_info = None
+    self._buffer_stmt_readers = None
+    self._buffer_stmt_store_buf = None
+
+    if removed_top or added_top:
+      self._mark_graph_dirty_delta(removed_top, added_top, modified_top)
+    else:
+      self._mark_graph_dirty_for_stmts(modified_top)
+    return True
 
   def notify_bounds_changed(self, stmt: ir.Stmt | None = None) -> None:
     """Notify that loop bounds, shapes, or hoisted ``Check``s changed.
@@ -1002,6 +1185,9 @@ class AnalysisContext:
     self._graph_full_dirty = False
     self._dirty_graph_nodes.clear()
     self._dirty_top_stmt_ids.clear()
+    self._pending_removed_stmts.clear()
+    self._pending_added_stmts.clear()
+    self._pending_modified_stmts.clear()
     self._graph_adj.clear()
 
   def clear_all(self) -> None:
@@ -1079,4 +1265,5 @@ __all__ = [
   "combiner_canonical_key",
   "current_analysis_context",
   "fold_canonical_key",
+  "snapshot_block",
 ]

@@ -80,6 +80,7 @@ from ..syntax.records import (
   ComplexScalar,
   ComplexTypeVal,
   Record,
+  RecordArrayView,
   StructuredRow,
   StructuredView,
   is_plain_record_class,
@@ -2192,6 +2193,8 @@ class Elaborator(ArrayMixin):
         if isinstance(v, tuple):
           v = self.as_array(v)
         self.setitem(obj, index, v)
+      elif isinstance(obj, RecordArrayView):
+        self._record_array_setitem(obj, index, v, target)
       elif isinstance(obj, ComplexArray):
         from ..lib import complex_lib
 
@@ -3886,6 +3889,10 @@ class Elaborator(ArrayMixin):
       length, getter = self.iter_source(v.item, node, end_checks)
       start = self.tmp(v.start)
       return length, lambda i: (iadd(start, i), getter(i))
+    if isinstance(v, RecordArrayView):
+      if v.rank == 0:
+        raise self.error(TypeInferenceError, "iteration over a 0-d RecordArray", node)
+      return v.shape[0], lambda i: self._record_array_index(v, i, node)
     if isinstance(v, StructuredView):
       if v.rank == 0:
         raise self.error(TypeInferenceError, "iteration over a 0-d structured array", node)
@@ -4767,6 +4774,12 @@ class Elaborator(ArrayMixin):
       if isinstance(re_i, Expr) and isinstance(im_i, Expr):
         return ComplexScalar(re_i, im_i)
       return ComplexArray(re_i, im_i)
+    if isinstance(obj, RecordArrayView):
+      if isinstance(index, str):
+        if index not in obj.names:
+          raise self.error(StaticValueError, f"RecordArray({obj.cls.__name__}) has no field {index!r}", node)
+        return obj.field(index)
+      return self._record_array_index(obj, index, node)
     if isinstance(obj, StructuredView):
       if isinstance(index, str):
         if index not in obj.names:
@@ -4824,6 +4837,60 @@ class Elaborator(ArrayMixin):
         return obj
       raise self.error(TypeInferenceError, f"a scalar ({describe(obj)}) cannot be indexed", node)
     raise self.error(TypeInferenceError, f"{describe(obj)} is not subscriptable", node)
+
+  def _record_array_index(self, rv: RecordArrayView, index, node=None):
+    if not rv._fields:
+      raise self.error(UnsupportedError, "indexing a zero-field RecordArray is not supported", node)
+    if isinstance(index, tuple):
+      items = tuple(self._index_item(x) for x in index)
+    else:
+      items = (self._index_item(index),)
+    n_ell = sum(1 for x in items if x is Ellipsis)
+    if n_ell > 1:
+      raise self.error(TypeInferenceError, "an index can only have a single ellipsis ('...')", node)
+    if n_ell == 1:
+      explicit = sum(1 for x in items if x is not Ellipsis and x is not None)
+      fill = max(0, rv.rank - explicit)
+      expanded = []
+      for x in items:
+        if x is Ellipsis:
+          expanded.extend([slice(None)] * fill)
+        else:
+          expanded.append(x)
+      items = tuple(expanded)
+    idx_arg = items[0] if len(items) == 1 else items
+    sliced = tuple(
+      self._record_array_index(f, idx_arg, node) if isinstance(f, RecordArrayView) else self.getitem(f, idx_arg)
+      for f in rv._fields
+    )
+    f0 = rv._fields[0]
+    sub_rank = f0.rank - rv.rank
+    first_rank = sliced[0].rank if isinstance(sliced[0], (ArrayVal, RecordArrayView)) else 0
+    new_rank = first_rank - sub_rank
+    if new_rank <= 0:
+      return Record(rv.cls, rv.names).build(sliced)
+    return RecordArrayView(rv.cls, rv.names, sliced, new_rank, dtype=rv.dtype)
+
+  def _record_array_axis_view(self, rv: RecordArrayView, axis: int, idx, node=None):
+    if rv.rank == 1 and axis == 0:
+      return self._record_array_index(rv, idx, node)
+    items = tuple(idx if k == axis else slice(None) for k in range(rv.rank))
+    return self._record_array_index(rv, items, node)
+
+  def _record_array_setitem(self, rv: RecordArrayView, index, value, node=None) -> None:
+    rec = record_type(value)
+    if rec is None or rec.cls is not rv.cls or rec.names != rv.names:
+      raise self.error(
+        TypeInferenceError,
+        f"cannot assign {describe(value)} to element of RecordArray({rv.cls.__name__})",
+        node,
+      )
+    vals = rec.values(value)
+    for f, v in zip(rv._fields, vals, strict=True):
+      if isinstance(f, RecordArrayView):
+        self._record_array_setitem(f, index, v, node)
+      else:
+        self.setitem(f, index, v)
 
   def _struct_index(self, sv: StructuredView, index, node=None):
     if not sv._fields:
@@ -5037,6 +5104,28 @@ class Elaborator(ArrayMixin):
       if name in ("conj", "conjugate", "astype"):
         return BoundMethod(obj, name)
       raise self.error(TypeInferenceError, f"complex scalar has no attribute {name!r}", node)
+    if isinstance(obj, RecordArrayView):
+      if name == "shape":
+        return obj.shape
+      if name == "ndim":
+        return Const(obj.rank, I)
+      if name == "size":
+        return ops.iprod(obj.shape)
+      if name == "dtype":
+        if obj.dtype is not None:
+          return obj.dtype
+        raise self.error(
+          UnsupportedError,
+          "RecordArray.dtype is only statically available when constructed with a NumPy structured dtype",
+          node,
+        )
+      if name == "cls":
+        return self.lift(obj.cls)
+      if name == "names":
+        return obj.names
+      if name in obj.names:
+        return obj.field(name)
+      raise self.error(TypeInferenceError, f"RecordArray({obj.cls.__name__}) has no attribute or field {name!r}", node)
     if isinstance(obj, StructuredView):
       if name == "shape":
         return obj.shape

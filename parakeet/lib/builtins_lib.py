@@ -19,10 +19,11 @@ from ..frontend import byte_keys, local_dicts, local_groups, local_sets
 from ..index import FrozenHashTable, SortedIndex
 from ..ndtypes import Bool, WeakBool, WeakFloat, WeakInt
 from ..ragged import RaggedArray
+from ..record_array import RecordArray, _record_cls_field_names
 from ..syntax import ops
 from ..syntax.ir import Const, Expr
 from ..syntax.ops import I, cast, cmp
-from ..syntax.records import ComplexArray, ComplexScalar, ComplexTypeVal, StructuredView, record_type
+from ..syntax.records import ComplexArray, ComplexScalar, ComplexTypeVal, RecordArrayView, StructuredView, record_type
 from ..syntax.values import (
   ArrayVal,
   BatchedVal,
@@ -62,6 +63,10 @@ def _len(el, x):
   if isinstance(x, ComplexArray):
     if x.rank == 0:
       raise el.error(TypeInferenceError, "len() of a 0-d complex array")
+    return x.shape[0]
+  if isinstance(x, RecordArrayView):
+    if x.rank == 0:
+      raise el.error(TypeInferenceError, "len() of a 0-d RecordArray")
     return x.shape[0]
   if isinstance(x, StructuredView):
     if x.rank == 0:
@@ -134,6 +139,66 @@ def _namedtuple_replace(el, obj, **changes):
     raise el.error(TypeInferenceError, f"got unexpected field name(s): {', '.join(sorted(unknown))}")
   vals = [changes[name] if name in changes else getattr(obj, name) for name in rec.names]
   return rec.build(vals)
+
+
+@register(RecordArray, name="RecordArray")
+@register(RecordArray.from_soa, name="RecordArray.from_soa")
+def _record_array_ctor(el, cls, fields=None, *, shape=None, dtype=None, **kw_fields):
+  from ..syntax.records import RecordArrayView
+  from ..syntax.values import PyFunc
+
+  if isinstance(cls, PyFunc):
+    rec_cls = cls.fn
+  elif isinstance(cls, type):
+    rec_cls = cls
+  else:
+    raise el.error(TypeInferenceError, f"RecordArray() expects a record class, got {describe(cls)}")
+
+  merged: dict[str, object] = {}
+  if fields is not None:
+    if not isinstance(fields, dict) or not all(isinstance(k, str) for k in fields):
+      raise el.error(TypeInferenceError, "RecordArray() fields argument must be a dict with string keys")
+    merged.update(fields)
+  if kw_fields:
+    merged.update(kw_fields)
+  if not merged:
+    raise el.error(TypeInferenceError, "RecordArray() requires at least one field")
+
+  decl_names = _record_cls_field_names(rec_cls)
+  if decl_names is not None and set(decl_names) == set(merged):
+    names = decl_names
+  else:
+    names = tuple(merged.keys())
+
+  vals = []
+  for name in names:
+    v = merged[name]
+    if isinstance(v, (ArrayVal, RecordArrayView)):
+      vals.append(v)
+    else:
+      vals.append(el.as_array(v, f"RecordArray field {name!r}"))
+
+  if shape is not None:
+    dims = el.check_dims(el.shape_tuple(shape, "RecordArray shape"))
+    rank = len(dims)
+  else:
+    rank = min(v.rank for v in vals)
+    dims = vals[0].shape[:rank]
+
+  for name, v in zip(names, vals, strict=True):
+    if v.rank < rank:
+      raise el.error(TypeInferenceError, f"RecordArray field {name!r} has rank {v.rank} < {rank}")
+    for d0, d1 in zip(dims, v.shape[:rank], strict=True):
+      if not el.dim_equal(d0, d1):
+        el.check(
+          cmp("eq", d0, d1),
+          "ValueError",
+          f"RecordArray field {name!r} shape mismatch ({{0}} vs {{1}})",
+          d0,
+          d1,
+        )
+
+  return RecordArrayView(rec_cls, names, tuple(vals), rank, dtype=dtype)
 
 
 @register(RaggedArray.from_sequences, name="RaggedArray.from_sequences")
@@ -301,7 +366,7 @@ def _iter_builtin(el, x):
   if isinstance(x, dict):
     return tuple(x.keys())
   if (
-    not isinstance(x, RaggedArray)
+    not isinstance(x, (RaggedArray, RecordArrayView))
     and (ifn := el._record_dunder(x, "__iter__")) is not None
     and not inspect.isgeneratorfunction(ifn)
   ):
@@ -800,6 +865,8 @@ def _has_attr_static(el, obj, name: str) -> bool:
     return name == "at" or builtins.hasattr(obj, name)
   if isinstance(obj, (ArrayVal, Expr)):
     return lib.lookup_property(name) is not None or lib.lookup_method(obj, name) is not None
+  if isinstance(obj, RecordArrayView):
+    return name in ("shape", "ndim", "size", "dtype", "cls", "names") or name in obj.names
   if isinstance(obj, StructuredView):
     return name in ("shape", "ndim", "size", "dtype") or name in obj.names
   if isinstance(obj, StructuredRow):

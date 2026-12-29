@@ -1285,21 +1285,25 @@ def fuse_vertical(fn: ir.Function, options, ctx=None) -> None:
   """Vertical fusion across operator statements: CombineNestedMaps, affine
   Map->Map (including epilogues, transposes, stencils, and cheap multi-consumer
   fusion), Map->Filter, Scan->Map, and Map->Reduce."""
+  from .analysis_context import snapshot_block
+
   if not options.fusion:
     return
+  snap0 = snapshot_block(fn.body) if ctx is not None else None
   if _unroll_small_const_reduces(fn.body):
-    if ctx is not None:
-      ctx.notify_block_changed()
+    if ctx is not None and snap0 is not None:
+      ctx.notify_block_diff(snap0)
   for _ in range(4):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    snap = snapshot_block(fn.body) if ctx is not None else None
     fn.body[:], changed = vertical_block(fn.body, binfo, facts, gone, options)
     had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
-    if (changed or had_gone) and ctx is not None:
-      ctx.notify_block_changed()
+    if (changed or had_gone) and ctx is not None and snap is not None:
+      ctx.notify_block_diff(snap)
     if not changed:
       break
 
@@ -1868,18 +1872,21 @@ def filter_block(
 
 def fuse_filters(fn: ir.Function, options, ctx=None) -> None:
   """Filter deduplication, Filter-Filter, and FilterReduce fusion."""
+  from .analysis_context import snapshot_block
+
   if not options.fusion:
     return
   for _ in range(4):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    snap = snapshot_block(fn.body) if ctx is not None else None
     fn.body[:], changed = filter_block(fn.body, binfo.readers, facts.defs, binfo.local_allocs, gone)
     had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
-    if (changed or had_gone) and ctx is not None:
-      ctx.notify_block_changed()
+    if (changed or had_gone) and ctx is not None and snap is not None:
+      ctx.notify_block_diff(snap)
     if not changed:
       break
 
@@ -3881,31 +3888,33 @@ def _fn_stmt_sig(fn: ir.Function) -> tuple[tuple[int, int], ...]:
 
 def fuse_siblings(fn: ir.Function, options, ctx=None) -> None:
   """Sibling fusion of adjacent reductions and independent maps."""
+  from .analysis_context import snapshot_block
+
   if not options.fusion:
     return
   target = getattr(options, "target", None)
   max_bufs = 96 if (target is not None and target.kind == "cuda") else 20
   scatters_before = sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, IndexScatter))
-  before = _fn_stmt_sig(fn) if ctx is not None else ()
+  snap = snapshot_block(fn.body) if ctx is not None else None
   binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
   fn.body[:] = fuse_block(
     fn.body, facts, binfo, max_bufs=max_bufs, fast_math=bool(getattr(options, "fast_math", False))
   )
-  if ctx is not None and _fn_stmt_sig(fn) != before:
-    ctx.notify_block_changed()
+  if ctx is not None and snap is not None:
+    ctx.notify_block_diff(snap)
   scatters_after = sum(1 for s in ir.walk_stmts(fn.body) if isinstance(s, IndexScatter))
   if scatters_after < scatters_before:
     # Merging adjacent scatters can reduce a producer buffer's reader count to 1
     # (e.g. edge gradients read by both source and target scatters); fuse it now.
     fuse_vertical(fn, options, ctx=ctx)
   if target is not None and target.kind == "cuda":
-    before2 = _fn_stmt_sig(fn) if ctx is not None else ()
+    snap2 = snapshot_block(fn.body) if ctx is not None else None
     binfo2 = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts2 = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:] = _batch_maps_block(fn.body, facts2, binfo2, max_maps=12, max_bufs=96)
-    if ctx is not None and _fn_stmt_sig(fn) != before2:
-      ctx.notify_block_changed()
+    if ctx is not None and snap2 is not None:
+      ctx.notify_block_diff(snap2)
 
 
 # ---------------------------------------------------------------------------
@@ -5407,6 +5416,8 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
   leading row prologues (LayerNorm fwd/bwd, RMSNorm, Softmax) into single
   multi-stage row-pipeline ``IndexMap``s.  Runs after ``monoidal tiling`` so
   FlashAttention and fused Cross-Entropy are matched first."""
+  from .analysis_context import snapshot_block
+
   if not options.fusion:
     return
   # First, fuse producer IndexMaps into small-constant-axis consumer reductions
@@ -5415,12 +5426,13 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     gone_sa: set[int] = set()
     binfo_sa = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts_sa = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    snap_sa = snapshot_block(fn.body) if ctx is not None else None
     fn.body[:], c_sa = _small_axis_reduce_block(fn.body, binfo_sa, facts_sa, gone_sa, fn.scope)
     had_gone_sa = bool(gone_sa)
     if gone_sa:
       drop_buffers(fn, gone_sa, drop_allocs=True)
-    if (c_sa or had_gone_sa) and ctx is not None:
-      ctx.notify_block_changed()
+    if (c_sa or had_gone_sa) and ctx is not None and snap_sa is not None:
+      ctx.notify_block_diff(snap_sa)
     if not c_sa:
       break
   target = getattr(options, "target", None)
@@ -5428,20 +5440,22 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     return
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   any_changed = False
+  snap_u = snapshot_block(fn.body) if ctx is not None else None
   if _unroll_unit_reduces(fn.body):
     any_changed = True
-    if ctx is not None:
-      ctx.notify_block_changed()
+    if ctx is not None and snap_u is not None:
+      ctx.notify_block_diff(snap_u)
   for _ in range(6):
     gone: set[int] = set()
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
+    snap_rp = snapshot_block(fn.body) if ctx is not None else None
     fn.body[:], changed = _row_pipeline_block(fn.body, binfo, facts, gone, is_gpu=is_gpu)
     had_gone = bool(gone)
     if gone:
       drop_buffers(fn, gone, drop_allocs=True)
-    if (changed or had_gone) and ctx is not None:
-      ctx.notify_block_changed()
+    if (changed or had_gone) and ctx is not None and snap_rp is not None:
+      ctx.notify_block_diff(snap_rp)
     if not changed:
       break
     any_changed = True
@@ -5454,7 +5468,7 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
     # Keep CUDA warp-reduce row pipelines in multi-stage primitive form so WarpRowReducePlan matches.
     is_cuda = target is not None and target.kind == "cuda"
     max_bufs = 96 if is_cuda else 20
-    before = _fn_stmt_sig(fn) if ctx is not None else ()
+    snap_wt = snapshot_block(fn.body) if ctx is not None else None
     binfo = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
     fn.body[:] = fuse_block(
@@ -5466,8 +5480,8 @@ def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
       fast_math=bool(getattr(options, "fast_math", False)),
       allow_reduce_write_through=True,
     )
-    if ctx is not None and _fn_stmt_sig(fn) != before:
-      ctx.notify_block_changed()
+    if ctx is not None and snap_wt is not None:
+      ctx.notify_block_diff(snap_wt)
 
 
 __all__ = [

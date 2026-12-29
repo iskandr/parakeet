@@ -496,13 +496,20 @@ def outer_expr(el, e: Expr, inner: set[int]) -> Expr | None:
   return _outer_expr(el.pure_defs, e, inner)
 
 
-def build_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> ArrayVal:
+def build_map(
+  el,
+  shape,
+  fn: Callable[[tuple], Any],
+  what: str = "map",
+  *,
+  wrap_record_array: bool = False,
+) -> ArrayVal:
   """Array whose element (or sub-array) at ``idx`` is ``fn(idx)``.
 
   ``fn`` is elaborated once in a scratch block to learn the result type; if
   it yields scalars the result stays delayed so it fuses with its consumer.
   """
-  return plain_map(el, shape, fn, what)
+  return plain_map(el, shape, fn, what, wrap_record_array=wrap_record_array)
 
 
 def _flatten_map_tree(el, node, inner_vars: set[int], what: str) -> tuple[tuple, list[tuple]]:
@@ -563,8 +570,10 @@ def _extract_map_leaves(el, node, tree: tuple) -> tuple:
   return tuple(out)
 
 
-def _rebuild_map_tree(tree: tuple, flat_outs: tuple):
+def _rebuild_map_tree(tree: tuple, flat_outs: tuple, *, wrap_record_array_rank: int = 0):
   """Rebuild a nested tuple/record structure around flat output arrays."""
+  from ..syntax.records import Record, RecordArrayRecord, RecordArrayView
+
   cursor = 0
 
   def build(spec: tuple):
@@ -576,7 +585,16 @@ def _rebuild_map_tree(tree: tuple, flat_outs: tuple):
       return val
     if kind == "rec":
       _, rec, children = spec
-      return rec.build([build(ch) for ch in children])
+      built = [build(ch) for ch in children]
+      if wrap_record_array_rank > 0 and type(rec) is Record and rec.cls is not dict:
+        return RecordArrayView(rec.cls, rec.names, tuple(built), wrap_record_array_rank)
+      if isinstance(rec, RecordArrayRecord):
+        if wrap_record_array_rank > 0:
+          return RecordArrayView(rec.cls, rec.names, tuple(built), wrap_record_array_rank, dtype=rec.dtype)
+        # Rebuilding scalar elements (e.g. inside scan emit projection) uses Record, not RecordArrayView
+        if built and all(not isinstance(b, (ArrayVal, RecordArrayView)) for b in built):
+          return Record(rec.cls, rec.names).build(built)
+      return rec.build(built)
     _, children = spec
     return tuple(build(ch) for ch in children)
 
@@ -605,7 +623,14 @@ def _block_has_external_side_effects(blk: list) -> bool:
   return False
 
 
-def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> ArrayVal:
+def plain_map(
+  el,
+  shape,
+  fn: Callable[[tuple], Any],
+  what: str = "map",
+  *,
+  wrap_record_array: bool = False,
+) -> ArrayVal:
   shape = tuple(el.tmp(d, "n") for d in shape)
   probe = tuple(Var("i", I) for _ in shape)
   for v, d in zip(probe, shape):
@@ -664,7 +689,7 @@ def plain_map(el, shape, fn: Callable[[tuple], Any], what: str = "map") -> Array
       what,
       use_for_nest=blk_has_callsub,
     )
-    return _rebuild_map_tree(out_tree, mapped_vals)
+    return _rebuild_map_tree(out_tree, mapped_vals, wrap_record_array_rank=len(shape) if wrap_record_array else 0)
 
   if isinstance(r, Expr):
     ssa_ad_on = getattr(el, "_ssa_ad_ctx", None) is not None

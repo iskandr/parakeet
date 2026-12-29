@@ -153,6 +153,7 @@ from .ndtypes import (
 )
 from .packed import BitPackedArray, PackedRows, packed_hamming, packed_tanimoto, reverse_complement_words, rolling_codes
 from .ragged import RaggedArray
+from .record_array import RecordArray
 from .sequence_inputs import (
   EventStream,
   Intervals,
@@ -169,11 +170,15 @@ from .target import MatrixUnit
 from .torch import torch_op
 from .transforms.algebraic_graph import (
   AlgebraicGraph,
+  BoundaryAction,
+  BoundaryProfile,
+  CallNode,
   CondExpr,
   CoordNode,
   EqualReduction,
   ExpandExpr,
   Extent,
+  FrontierPort,
   InputNode,
   LoopExpr,
   MapExpr,
@@ -185,6 +190,8 @@ from .transforms.algebraic_graph import (
   SegmentedAxis,
   Separable,
   SharedInputs,
+  classify_call_boundary,
+  compute_boundary_profile,
 )
 from .transforms.algebraic_properties import (
   PRIMITIVE_AXIOMS,
@@ -208,6 +215,7 @@ from .transforms.algebraic_properties import (
   TupleSummary,
   inspect_algebraic_properties,
 )
+from .transforms.live_fields import LiveFieldsInfo, analyze_live_fields
 from .transforms.memory_budget import FootprintReport, estimate_memory_footprint
 from .transforms.verify import (
   LoweringLevel,
@@ -322,16 +330,17 @@ __all__ = [
   "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
   "from_dlpack",
   "torch_op",
-  "AlgebraicGraph", "CondExpr", "CoordNode", "EqualReduction", "ExpandExpr", "Extent", "InputNode", "LoopExpr",
+  "AlgebraicGraph", "BoundaryAction", "BoundaryProfile", "CallNode", "CondExpr", "CoordNode", "EqualReduction",
+  "ExpandExpr", "Extent", "FrontierPort", "InputNode", "LiveFieldsInfo", "LoopExpr",
   "MapExpr", "Normalized", "OpaqueOp", "RecurrenceExpr", "ReduceExpr", "ScatterExpr", "SegmentedAxis", "Separable",
-  "SharedInputs",
+  "SharedInputs", "analyze_live_fields", "classify_call_boundary", "compute_boundary_profile",
   "PRIMITIVE_AXIOMS", "AlgebraicSignature", "AxisRole", "CoupledGroupLaw", "ElementProof", "Exactness",
   "FoldAlgebraicSummary", "FunctionAlgebraicSummary", "OperatorAlgebraicProfile", "PrimarySummary",
   "PrimitiveAxiom", "PropertyProof", "RecordSummary",
   "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
   "algebraic_signature", "inspect_algebraic_properties", "FootprintReport", "estimate_memory_footprint",
     "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
-    "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RewriteReport", "SortedIndex",
+    "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RecordArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
     "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
