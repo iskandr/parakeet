@@ -581,23 +581,51 @@ def _joint_arm(data, cli, reference):
   return stats
 
 
+def _staged_arm(data, cli, reference):
+  from benchmarks.harness import time_callable
+
+  cuda = cli.device == "cuda"
+  sync = None
+  gpu = None
+  if cuda:
+    import cupy as cp
+
+    from parakeet.backends.cuda import CudaDevice
+
+    gpu = CudaDevice.get()
+    sync = cp.cuda.Stream.null.synchronize
+  launches: list[int] = []
+
+  def run():
+    before = gpu.launches if cuda else 0
+    out = run_isovar_parakeet(data)
+    if cuda:
+      launches.append(gpu.launches - before)
+      if launches[-1] <= 0:
+        raise AssertionError("CUDA staged isovar pipeline issued no kernel")
+    return out
+
+  with par.options(
+    backend="cuda" if cuda else "multicore", num_threads=cli.threads, device_fallback="error", device_threshold=1
+  ):
+    stats = time_callable(
+      run,
+      repeats=cli.repeats,
+      sync=sync,
+      check=lambda out: _check_python_result(out, reference),
+    )
+  if launches:
+    stats["launches_per_sample"] = launches[-cli.repeats :]
+  return stats
+
+
 def _cpu_arms(data, cli):
   arms: dict[str, dict] = {}
-  with par.options(backend="threads", num_threads=cli.threads):
+  with par.options(backend="multicore", num_threads=cli.threads):
     res_par = _time_fn(lambda: run_isovar_parakeet(data), cli.repeats)
   parakeet_ref = res_par.pop("_out")
-  arms[f"Parakeet (par.parfor, {cli.threads}T)"] = res_par
-  print(
-    f"  Parakeet (par.parfor, {cli.threads}T):  {res_par['median_ms']:9.3f} ms  (cold {res_par['first_call_s']:.2f}s)"
-  )
-
-  with par.options(backend="threads", num_threads=1):
-    res_1t = _time_fn(lambda: run_isovar_parakeet(data), min(cli.repeats, 5))
-  out_1t = res_1t.pop("_out")
-  np.testing.assert_array_equal(out_1t["n_contigs"], parakeet_ref["n_contigs"])
-  np.testing.assert_array_equal(out_1t["contig_support"], parakeet_ref["contig_support"])
-  arms["Parakeet (1T)"] = res_1t
-  print(f"  Parakeet (1T):                 {res_1t['median_ms']:9.3f} ms  (cold {res_1t['first_call_s']:.2f}s)")
+  arms["Parakeet (staged pipeline)"] = res_par
+  print(f"  Parakeet (staged pipeline):    {res_par['median_ms']:9.3f} ms  (cold {res_par['first_call_s']:.2f}s)")
 
   parakeet_only = parakeet_only_mode()
   if not parakeet_only:
@@ -689,7 +717,10 @@ def main(argv=None):
     from examples.isovar_assembly import run_isovar_python
 
     reference = run_isovar_python(data)
-    arms = {"Parakeet (joint pipeline)": _joint_arm(data, cli, reference)}
+    arms = {
+      "Parakeet (staged pipeline)": _staged_arm(data, cli, reference),
+      "Parakeet (joint pipeline)": _joint_arm(data, cli, reference),
+    }
     if not parakeet_only_mode():
       try:
         cp_isovar = build_isovar_cuda(CODON_LUT)

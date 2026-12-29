@@ -86,34 +86,34 @@ def _parakeet_arms(X, y, grads, hess, n_bins, depth, reps, device):
     sync = cp.cuda.Stream.null.synchronize
   arms = {}
   for name, fit in (("pure BFS", fit_gbdt_bfs), ("BFS->DFS", fit_cudatree_gbdt)):
-    for backend in ("cuda",) if device == "cuda" else ("c", "multicore"):
-      launches = []
-      quality = []
+    backend = "cuda" if device == "cuda" else "multicore"
+    launches = []
+    quality = []
 
-      def run():
-        before = gpu.launches if device == "cuda" else 0
-        tree = fit(X, grads, hess, n_bins, depth, _backend=backend)
-        if device == "cuda":
-          launches.append(gpu.launches - before)
-          if launches[-1] <= 0:
-            raise AssertionError("CUDA tree training issued no kernel")
-        return tree
+    def run():
+      before = gpu.launches if device == "cuda" else 0
+      tree = fit(X, grads, hess, n_bins, depth, _backend=backend)
+      if device == "cuda":
+        launches.append(gpu.launches - before)
+        if launches[-1] <= 0:
+          raise AssertionError("CUDA tree training issued no kernel")
+      return tree
 
-      def check(tree):
-        quality.append(_check_tree(X, y, tree, depth))
+    def check(tree):
+      quality.append(_check_tree(X, y, tree, depth))
 
-      label = {"c": f"Parakeet ({name}, 1T)", "multicore": f"Parakeet ({name})", "cuda": f"Parakeet ({name})"}[backend]
-      try:
-        with par.options(device_fallback="error", device_threshold=1):
-          stats = time_callable(run, repeats=reps, sync=sync, check=check)
-        stats["mse"] = quality[0]
-        if launches:
-          stats["launches_per_sample"] = launches[-reps:]
-      except Exception as exc:
-        import traceback
+    label = f"Parakeet ({name})"
+    try:
+      with par.options(device_fallback="error", device_threshold=1):
+        stats = time_callable(run, repeats=reps, sync=sync, check=check)
+      stats["mse"] = quality[0]
+      if launches:
+        stats["launches_per_sample"] = launches[-reps:]
+    except Exception as exc:
+      import traceback
 
-        stats = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
-      arms[label] = stats
+      stats = {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}
+    arms[label] = stats
   return arms
 
 

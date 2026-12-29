@@ -34,7 +34,6 @@ from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.diverse_algorithms import (
   bilateral_filter_comp,
   bilateral_filter_par,
-  dtw_batch_loop,
   dtw_batch_par,
   logreg_train_fused_par,
   logreg_train_grad,
@@ -43,7 +42,6 @@ from examples.diverse_algorithms import (
   lorenz_rk4_par,
   make_pagerank_graph,
   pagerank_csr_comp,
-  pagerank_csr_loop,
   pagerank_csr_par,
   sinkhorn_online_par,
   sinkhorn_precomp_numpy,
@@ -54,22 +52,28 @@ from examples.diverse_algorithms import (
 # workload so CPU and GPU always benchmark the exact same variant set and names.
 PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
   "bilateral": (
-    ("Parakeet (par.parfor)", bilateral_filter_par),
+    ("Parakeet (per-pixel loop)", bilateral_filter_par),
     ("Parakeet (2D comprehension)", bilateral_filter_comp),
   ),
   "sinkhorn": (
-    ("Parakeet (NumPy precomputed C)", sinkhorn_precomp_numpy),
-    ("Parakeet (online parfor, O(N) mem)", sinkhorn_online_par),
+    ("Parakeet (materialized cost matrix)", sinkhorn_precomp_numpy),
+    ("Parakeet (streaming O(N) memory)", sinkhorn_online_par),
   ),
   "lorenz": (
-    ("Parakeet (par.parfor)", lorenz_rk4_par),
-    ("Parakeet (NumPy vectorized)", lorenz_rk4_numpy),
+    ("Parakeet (per-trajectory loop)", lorenz_rk4_par),
+    ("Parakeet (array expressions)", lorenz_rk4_numpy),
   ),
   "logreg": (
-    ("Parakeet (fused 1-pass parfor)", logreg_train_fused_par),
-    ("Parakeet (par.value_and_grad)", logreg_train_grad),
+    ("Parakeet (fused single-pass)", logreg_train_fused_par),
+    ("Parakeet (autodiff)", logreg_train_grad),
     ("Parakeet (closed-form grad)", logreg_train_manual),
   ),
+  "pagerank": (
+    ("Parakeet (per-node loop)", pagerank_csr_par),
+    ("Parakeet (comprehension)", pagerank_csr_comp),
+  ),
+  "dtw": (("Parakeet (per-pair DP)", dtw_batch_par),),
+  "viterbi": (("Parakeet (per-sequence DP)", viterbi_batch_par),),
 }
 
 
@@ -526,32 +530,23 @@ def bench_pagerank(repeats: int) -> dict:
   in_offs, in_src, in_w, dang = make_pagerank_graph(n_nodes=n_nodes, avg_deg=avg_deg, seed=0)
 
   arms: dict = {}
-  ref = _record(
-    arms,
-    "Parakeet (par.parfor)",
-    lambda: pagerank_csr_par(in_offs, in_src, in_w, dang, n_iters=n_iters, damping=damping),
-    repeats,
-  )
+  ref = None
 
   def _verify(out):
     arr = np.asarray(out, dtype=np.float64)
     err = float(np.max(np.abs(arr - ref)))
     assert err < 1e-6, f"PageRank max_abs err={err:.3e}"
 
-  _record(
-    arms,
-    "Parakeet (comprehension)",
-    lambda: pagerank_csr_comp(in_offs, in_src, in_w, dang, n_iters=n_iters, damping=damping),
-    repeats,
-    _verify,
-  )
-  _record(
-    arms,
-    "Parakeet (loop, 1T)",
-    lambda: pagerank_csr_loop(in_offs, in_src, in_w, dang, n_iters=n_iters, damping=damping),
-    repeats,
-    _verify,
-  )
+  for label, fn in PARAKEET_VARIANTS["pagerank"]:
+    out = _record(
+      arms,
+      label,
+      lambda f=fn: f(in_offs, in_src, in_w, dang, n_iters=n_iters, damping=damping),
+      repeats,
+      _verify if ref is not None else None,
+    )
+    if ref is None:
+      ref = out
 
   scipy_sparse = _try_import("scipy.sparse")
   if scipy_sparse is not None:
@@ -1061,14 +1056,17 @@ def bench_dtw(repeats: int) -> dict:
   b_size, t_len = xs.shape
 
   arms: dict = {}
-  ref = _record(arms, "Parakeet (par.parfor)", lambda: dtw_batch_par(xs, ys), repeats)
+  ref = None
 
   def _verify(out):
     arr = np.asarray(out, dtype=np.float64)
     err = float(np.max(np.abs(arr - ref)))
     assert err < 1e-6, f"DTW max_abs err={err:.3e}"
 
-  _record(arms, "Parakeet (loop, 1T)", lambda: dtw_batch_loop(xs, ys), repeats, _verify)
+  for label, fn in PARAKEET_VARIANTS["dtw"]:
+    out = _record(arms, label, lambda f=fn: f(xs, ys), repeats, _verify if ref is not None else None)
+    if ref is None:
+      ref = out
 
   numba = _try_import("numba")
   if numba is not None:
@@ -1169,13 +1167,14 @@ def bench_viterbi(repeats: int) -> dict:
     assert err < 1e-6, f"Viterbi scores max_abs err={err:.3e}"
 
   arms: dict = {}
-  _record(
-    arms,
-    "Parakeet (par.parfor)",
-    lambda: viterbi_batch_par(log_init, log_trans, log_emit),
-    repeats,
-    _verify,
-  )
+  for label, fn in PARAKEET_VARIANTS["viterbi"]:
+    _record(
+      arms,
+      label,
+      lambda f=fn: f(log_init, log_trans, log_emit),
+      repeats,
+      _verify,
+    )
   _record(arms, "NumPy (batched vectorized)", _np_viterbi, repeats, _verify)
 
   numba = _try_import("numba")

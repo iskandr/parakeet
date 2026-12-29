@@ -169,7 +169,8 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
         stats["nvrtc_kernels"] = native
       if cuda:
         stats["launches_per_sample"] = launches[-repeats:]
-      arms["Parakeet (" + mode.upper() + ")"] = stats
+      label = "Parakeet" if mode in ("ptx", "cpu") else "Parakeet (" + mode.upper() + ")"
+      arms[label] = stats
   target = jax.devices("gpu" if cuda else "cpu")[0]
   args = jax.device_put(host, target)
   alternative = jax.jit(projected_moments.fn)
