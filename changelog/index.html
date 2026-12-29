@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v2.0.0</title>
+        <title>Changelog - Parakeet v2.1.0</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.0.0" class="md-header__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.1.0" class="md-header__button md-logo" aria-label="Parakeet v2.1.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.0.0
+            Parakeet v2.1.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.0.0" class="md-nav__button md-logo" aria-label="Parakeet v2.0.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.1.0" class="md-nav__button md-logo" aria-label="Parakeet v2.1.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.0.0
+    Parakeet v2.1.0
   </label>
   
     <div class="md-nav__source">
@@ -1658,6 +1658,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#210" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#200" class="md-nav__link">
@@ -4030,6 +4041,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#210" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.1.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#200" class="md-nav__link">
@@ -6430,6 +6452,19 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="210">2.1.0<a class="headerlink" href="#210" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Real-silicon SM90a/SM100a fixes &amp; unified hardware-agnostic CUDA pipeline (<code>parakeet/backends/cuda_rt.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/device.py</code>, <code>parakeet/backends/gpu_pipeline.py</code>, <code>parakeet/backends/gpu_modern_mma.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/monoidal_gpu.py</code>, <code>parakeet/api.py</code>, <code>parakeet/lib/numpy_lib.py</code>, <code>tools/gcp_release_bench.py</code>):</strong> fixed stale <code>rt-&gt;py_fallback</code> callbacks across <code>CudaDevice</code> resets, replaced reusable <code>id(spec)</code> keys in <code>BoundPins</code> and <code>CudaDevice._call_key</code> with monotonic <code>spec_uid()</code>, fixed empty <code>cp.async.commit_group</code> ring-buffer races on short-K and Split-K tail slices, added hardware-agnostic <code>select_cuda_matrix_unit_backend</code> + L2 snake tile swizzling (<code>PARAKEET_CUDA_MODERN_MMA=auto</code>), matched NumPy 2.6 unary <code>einsum</code> dtype casting semantics (<a href="https://github.com/iskandr/parakeet/issues/369">#369</a>), added <code>tests/test_cuda_hardware_agnostic.py</code> (verified green on A100, H100, H200, B200, and CUDA simulator), and generalized <code>tools/gcp_release_bench.py</code> with <code>gpu_bundle_slug</code>, multi-zone fallback, <code>isovar</code>/<code>orjson</code> package installation, and quoted heredoc release stamping (<a href="https://github.com/iskandr/parakeet/pull/753">#753</a>).</li>
+<li><strong>Pipelined WS-TMA, Lock-Free Split-K, hardware RTNE TF32 &amp; automatic Blackwell <code>tcgen05</code> GEMMs (<code>parakeet/backends/gpu_modern_mma.py</code>, <code>parakeet/backends/gpu_tma.py</code>, <code>parakeet/backends/gpu_layout.py</code>, <code>parakeet/backends/gpu_schedule.py</code>, <code>parakeet/backends/tiled_gpu.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/cuda_rt.py</code>):</strong> implemented multi-slab 128B swizzled staging and Blackwell <code>sm_100a</code> MN-major TF32 (<code>CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B</code>, <code>Swizzle&lt;2, 5, 2&gt;</code>), hardware round-to-nearest-even TF32 (<code>tfloat32</code> TMA + <code>cvt.rna.tf32.f32</code> fallback matching <code>cuBLASLt</code> RMS), overlapped <code>wgmma.wait_group 1</code> / async <code>tcgen05</code> mbarrier stages, Lock-Free Split-K with safe atomic fallback propagation (<code>tiled_sk = atom_sk</code>) and exact-size TMA range invalidation, <code>float2</code>/<code>half2</code> vectorized fused epilogues, monolithic CUDA Graph capture/replay for 1-CTA WS-TMA and compiled non-cluster fallback kernels (raising <code>PARAKEET_TMA_CACHE_CAP</code> to <code>1024</code>), and automatic <code>"auto"</code> promotion of <code>tcgen05</code> on eligible Blackwell GEMMs (<a href="https://github.com/iskandr/parakeet/issues/751">#751</a>, <a href="https://github.com/iskandr/parakeet/pull/754">#754</a>).</li>
+<li><strong>TargetProfile persistent GPU megakernel planner, epoch barrier emitter &amp; static audit (<code>parakeet/backends/gpu_megakernel.py</code>, <code>parakeet/backends/gpu_static_audit.py</code>, <code>parakeet/api.py</code>):</strong> added an operator-agnostic GPU megakernel planner parameterized by <code>TargetProfile</code> capabilities and exact per-CC SM occupancy limits (<code>cuda_sm_occupancy_limits</code>), global-memory epoch barriers (<code>parakeet_epoch_barrier</code>) with C++17 CUDA-simulator support, hard trip-count guards across fused loops, static deadlock auditing (<code>audit_megakernel_barriers</code>), and <code>PARAKEET_CUDA_MEGAKERNEL</code> cache-key integration (<a href="https://github.com/iskandr/parakeet/issues/752">#752</a>, <a href="https://github.com/iskandr/parakeet/pull/756">#756</a>).</li>
+<li><strong>Data-parallel JSON &amp; NDJSON parsing benchmark (<code>benchmarks/json_parsing.py</code>, <code>benchmarks/registry.py</code>, <code>tests/test_json_parsing_benchmark.py</code>):</strong> added three new registered CPU &amp; CUDA workloads (<code>structural_index</code>, <code>ndjson_columns</code>, <code>nested_json</code>) built purely from general data-parallel operators (<a href="https://rubinsteyn.com/parakeet/operators/#scan"><code>par.scan</code></a>, <a href="https://rubinsteyn.com/parakeet/ir-reference/#parakeet.syntax.ir.IndexFilter"><code>IndexFilter</code></a>, <a href="https://rubinsteyn.com/parakeet/operators/#parfor"><code>par.parfor</code></a>) with zero parser intrinsics, RFC 9923 64-bit FNV-1a + escape decoding, vectorized CuPy <code>flatnonzero</code>+<code>cumsum</code> parity, and head-to-head comparators against <code>json.loads</code>, <code>orjson</code>, <code>pandas</code>, <code>PyArrow</code>, <code>Polars</code>, <code>Numba</code>, <code>CuPy</code>, <code>cuDF</code>, <code>PyTorch</code>, and <code>JAX</code> (<a href="https://github.com/iskandr/parakeet/issues/750">#750</a>, <a href="https://github.com/iskandr/parakeet/pull/755">#755</a>).</li>
+<li><strong>Unified CPU/GPU Parakeet benchmark parity &amp; intuitive arm naming (<code>benchmarks/bio_head_to_head.py</code>, <code>benchmarks/diverse_suite.py</code>, <code>benchmarks/graph_sequence_gpu.py</code>, <code>benchmarks/index_networks.py</code>, <code>benchmarks/isovar_bench.py</code>, <code>benchmarks/pandas_suite.py</code>, <code>benchmarks/scientific_suite.py</code>, <code>benchmarks/tree_models.py</code>, <code>tools/gen_benchmark_figures.py</code>):</strong> unified every cross-device benchmark so CPU and GPU run the exact same Parakeet Python functions under descriptive labels (removing legacy <code>NumPy C</code> / <code>parfor</code> / <code>fused C</code> names), fixed forward-order RLE CIGAR traceback and separate rolling vs. k-mer RNA-seq references in <code>bio_head_to_head.py</code>, and restored the <code>isovar</code> (openvax Python) baseline in GCP CPU runs (<a href="https://github.com/iskandr/parakeet/pull/757">#757</a>).</li>
+<li>Matched release benchmarks (<code>v2.0.0 → v2.1.0</code>, measured commit <code>857e64ca7b14</code>; strict 85-workload audit <strong><code>0</code> failures, <code>0</code> row failures, <code>0</code> cross-backend parity gaps</strong> across default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>NVIDIA A100 (<code>a2-highgpu-1g</code>, <code>us-central1-a</code>, Flex-start):</strong> across 146 matched Parakeet arms, matched suite compile time dropped <strong><code>-2.11%</code> (<code>137.37 → 134.48 s</code>, <code>-2.90 s</code>)</strong> and matched first-call sum dropped <strong><code>-1.85%</code> (<code>157.53 → 154.62 s</code>, <code>-2.91 s</code>)</strong>; total 85-workload suite (including new <code>json_parsing</code> and unified arms) compiled in <code>160.58 s</code> (<code>181.86 s</code> first call) default and <code>131.16 s</code> (<code>149.30 s</code> first call) under <code>PARAKEET_BLAS=0</code>. Matched warm geomean was <code>1.0115×</code> (median <code>+0.80%</code> vs External <code>+0.35%</code>), with speedups on <code>pairwise.1024</code> untiled (<code>9.435 → 7.527 ms</code>, <code>-20.2%</code>, <code>0</code> payback), <code>bio.gotoh_align</code> (<code>14.088 → 12.101 ms</code>, <code>-14.1%</code>, <code>0</code> payback), <code>bilateral</code> comprehension (<code>5.297 → 4.608 ms</code>, <code>-13.0%</code>, <code>0</code> payback), <code>isovar</code> joint (<code>25.847 → 23.044 ms</code>, <code>-10.8%</code>, <code>0</code> payback), <code>causal</code> (<code>-7.3%</code> to <code>-7.6%</code>, <code>0</code> payback), and <code>nanogpt.med</code> TF32 (<code>5.47 ms</code> beating <code>torch.compile</code> <code>7.08 ms</code> and JAX <code>5.74 ms</code>). Repeated matched runs (<code>512e644f</code> Attempt 1 + <code>857e64ca</code> Final + same-VM <code>PARAKEET_BLAS=0</code>) confirmed isolated default-pass slowdowns were A100 Flex-start clock jitter (<code>split</code> <code>0.692–0.733 ms</code>, <code>ramachandran</code> <code>0.1475 ms</code>, <code>angular</code> <code>0.4092 ms</code> on same-VM <code>BLAS=0</code>; <code>nanogpt.large</code> TF32 <code>15.97 ms</code> in Attempt 1 vs <code>17.47 ms</code> in Final where <code>torch.compile</code> SDPA simultaneously rose <code>+16.2%</code> <code>14.92 → 17.36 ms</code>). New A100 <code>json_parsing</code>: <code>ndjson_columns</code> <strong><code>0.690 ms</code> (<code>40.2 GB/s</code>, <code>1.18×</code> vs CuPy RawKernel <code>0.814 ms</code>, <code>46.5×</code> vs cuDF <code>32.10 ms</code>)</strong>, <code>structural_index</code> <strong><code>5.562 ms</code> (<code>4.07 GB/s</code>, <code>1.44×</code> vs JAX <code>8.030 ms</code>, <code>1.94×</code> vs CuPy <code>10.79 ms</code>, <code>20.5×</code> vs PyTorch <code>114.1 ms</code>)</strong>, <code>nested_json</code> <strong><code>7.291 ms</code> (<code>3.10 GB/s</code>, <code>86.9×</code> vs orjson <code>633.5 ms</code>)</strong>.</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64 --threads-per-core=1</code>, <code>us-east1-b</code>, standard):</strong> no CPU backend code changed; across 157 matched Parakeet arms, warm median was <code>+0.01%</code> (External <code>+0.00%</code>, geomean <code>1.0106×</code>), matched compile was <code>61.29 → 62.40 s</code> (<code>+1.80%</code>), and total 85-workload suite compile was <code>78.73 s</code> (<code>88.47 s</code> first call) default and <code>77.94 s</code> (<code>97.37 s</code> first call) under <code>PARAKEET_BLAS=0</code>. Same-VM <code>PARAKEET_BLAS=0</code> and Attempt 1 matched runs confirmed transient shard-1 host contention caused the isolated default-pass spikes (<code>bio.tanimoto_256x8192</code>: <code>0.484 ms</code> Attempt 1 and <code>0.487 ms</code> same-VM <code>BLAS=0</code> vs <code>1.619 ms</code> default when <code>torch.compile</code> spiked <code>7.7×</code> to <code>24.98 ms</code>; <code>split</code> array expressions: <code>2.206 ms</code> Attempt 1 and <code>2.243 ms</code> same-VM <code>BLAS=0</code>). New CPU32 <code>json_parsing</code>: <code>ndjson_columns</code> <strong><code>2.929 ms</code> (<code>9.46 GB/s</code>, <code>6.52×</code> vs Numba <code>19.11 ms</code>, <code>6.76×</code> vs Polars <code>19.80 ms</code>, <code>9.52×</code> vs PyArrow <code>27.90 ms</code>, <code>149×</code> vs orjson, <code>519×</code> vs <code>json.loads</code>)</strong>, <code>structural_index</code> <strong><code>62.08 ms</code> (<code>1.48×</code> vs Numba, <code>3.77×</code> vs JAX, <code>10.1×</code> vs NumPy)</strong>, <code>nested_json</code> <strong><code>64.85 ms</code> (<code>7.24×</code> vs orjson, <code>37.7×</code> vs <code>pandas.json_normalize</code>)</strong>. Fixed <code>isovar</code> baseline: Parakeet joint <strong><code>1.257 ms</code></strong> / staged <strong><code>1.337 ms</code></strong> vs <code>isovar</code> (openvax Python) <strong><code>8,332.5 ms</code> (<code>6,627×</code> faster)</strong> and Numba 32T <code>41.99 ms</code> (<code>33.4×</code>).</li>
+<li><strong>Multi-GPU scaling (Modal <code>H100</code>, <code>H200</code>, <code>B200</code>, CUDA 12.9, identical unmodified Parakeet code, <code>0</code> Parakeet failures):</strong> on Blackwell <strong>B200 (<code>sm_100a</code>)</strong>, automatic pipelined WS-TMA + Split-K <code>tcgen05</code> accelerates pure-compiled <code>nanogpt.large</code> TF32 (<code>PARAKEET_BLAS=0</code>) <strong><code>2.72×</code> vs A100 (<code>25.69 → 9.45 ms</code>, first call <code>2.65 s</code>)</strong>, <code>nanogpt.small</code> TF32 hits <strong><code>0.88 ms</code></strong> (<code>BLAS=0</code>: <code>0.93 ms</code>, <code>1.64×</code> vs <code>torch.compile</code> <code>1.44 ms</code>, <code>1.66×</code> vs JAX <code>1.46 ms</code>), <code>nanogpt.med</code> TF32 hits <strong><code>2.13 ms</code></strong> (<code>BLAS=0</code>: <code>2.71 ms</code>, beating <code>torch.compile</code> <code>2.38 ms</code>, SDPA <code>3.11 ms</code>, and JAX <code>4.18 ms</code>), <code>ndjson_columns</code> hits <strong><code>0.255 ms</code> (<code>108.9 GB/s</code>, <code>1.44×</code> vs CuPy RawKernel <code>0.366 ms</code>, <code>65.9×</code> vs cuDF <code>16.80 ms</code>)</strong>, <code>1-NN</code> scales <strong><code>2.87×</code> (<code>9.59 → 3.35 ms</code>)</strong>, and <code>Lorenz-63 RK4</code> scales <strong><code>4.84×</code> (<code>6.66 → 1.38 ms</code>)</strong>. On Hopper <strong>H100 (<code>sm_90a</code>)</strong>, <code>nanogpt.med</code> TF32 hits <strong><code>2.77 ms</code></strong> (<code>1.38×</code> vs <code>torch.compile</code> <code>3.81 ms</code>, <code>1.26×</code> vs JAX <code>3.48 ms</code>).</li>
+<li><strong>Estimated cloud benchmark cost (not measured billing export):</strong> final GCP run at <code>857e64ca</code> <code>$7.91</code> (<code>$2.20</code> 3× <code>n2-standard-64</code> standard CPU32 + <code>$5.71</code> <code>a2-highgpu-1g</code> Flex-start A100 including idle wait); <code>$11.97</code> combined GCP including Attempt 1 (<code>$4.06</code> on <code>512e644f</code> that caught the CuPy <code>maximum.accumulate</code> fix); plus <code>$15.14</code> Modal multi-GPU (<code>H100</code>/<code>H200</code>/<code>B200</code> full suite + <code>json_parsing</code> verification) and <code>~$2.01</code> PR #754 Modal verification (<code>~$29.12</code> total across all runs). All temporary GCP VMs and disks verified deleted.</li>
+</ul>
 <h2 id="200">2.0.0<a class="headerlink" href="#200" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Capability-parameterized GPU target profiles &amp; modern CUDA/PTX arch targeting (<code>parakeet/target.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/ptx.py</code>, <code>parakeet/backends/metal.py</code>, <code>parakeet/backends/gpu_static_audit.py</code>, <code>tools/check_cuda_ptxas.py</code>, <code>.github/workflows/ci.yml</code>):</strong> expanded <a href="https://rubinsteyn.com/parakeet/api/#parakeet.TargetProfile"><code>TargetProfile</code></a> across SM 7.0 (Volta) through SM 12.1 (Blackwell) with <code>matrix_units</code>, <code>optin_shared_mem_bytes</code>, shared-memory bank geometry, per-SM register file capacity, Blackwell TMEM columns, <code>async_copy_kind</code>, <code>barrier_kind</code>, <code>supports_tma_store</code>, <code>supports_stmatrix</code>, <code>max_cluster_size</code>, <code>has_dsmem</code>, <code>supports_setmaxnreg</code>, <code>scheduler_kind</code> / <code>scheduler_override</code>, <code>ptx_version</code>, and <code>ptx_target</code>, automatic arch-accelerated (<code>sm_90a</code>, <code>sm_100a</code>, <code>sm_103a</code>, <code>sm_110a</code>, <code>sm_120a</code>, <code>sm_121a</code>) NVRTC/PTX compilation with shared minimum PTX ISA enforcement (<code>7.0</code>–<code>9.0</code>), and a CI <code>cuda-static</code> job compiling and verifying generated CUDA/PTX kernels with NVIDIA NVRTC 12.9 and <code>ptxas</code> across <code>sm_80</code>, <code>sm_90a</code>, and <code>sm_100a</code> (<a href="https://github.com/iskandr/parakeet/issues/726">#726</a>, <a href="https://github.com/iskandr/parakeet/pull/736">#736</a>).</li>
