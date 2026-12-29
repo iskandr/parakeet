@@ -49,6 +49,7 @@ nav:
       - Pipeline: internals.md
       - Core IR & tiling: primitives.md
       - Data-parallel optimization: algebra.md
+      - Formal graph & boundaries: data-parallel-formalism.md
       - Rewrite rules: rewrites.md
       - Design & history: philosophy.md
   - Execution Engine:
