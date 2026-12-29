@@ -2318,12 +2318,17 @@ Blackwell TMEM columns, <code>async_copy_kind</code>, <code>barrier_kind</code>,
   verified statically with <code>verify_kernel_ir</code>, NVRTC + <code>ptxas</code>, and numerically
   via lane-for-lane <code>PARAKEET_CUDA_SIMULATE=1</code> execution.</li>
 <li><strong>TargetProfile persistent GPU megakernel fusion (<code>PARAKEET_CUDA_MEGAKERNEL=auto</code>):</strong>
-  <a href="https://github.com/iskandr/parakeet/blob/v2.1.0/parakeet/backends/gpu_megakernel.py"><code>parakeet/backends/gpu_megakernel.py</code></a>
-  plans persistent multi-stage GPU megakernels using per-architecture occupancy
-  limits (<code>cuda_sm_occupancy_limits</code>), global-memory epoch barriers
-  (<code>parakeet_epoch_barrier</code>), and static deadlock verification
-  (<code>audit_megakernel_barriers</code>) when folding chains of small GPU kernels beats
-  separate launch boundaries.</li>
+  <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/gpu_megakernel.py"><code>parakeet/backends/gpu_megakernel.py</code></a>
+  and <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_lower_megakernel.py"><code>parakeet/backends/kernel_lower_megakernel.py</code></a>
+  plan and lower persistent multi-stage GPU megakernels directly onto verified
+  <a href="https://github.com/iskandr/parakeet/blob/master/parakeet/backends/kernel_ir.py"><code>KernelIR</code></a>
+  using per-architecture occupancy limits (<code>cuda_sm_occupancy_limits</code>),
+  dual-bank sense-reversing global epoch barriers
+  (<code>parakeet_grid_epoch_barrier_dual</code> for iterative loops), fine-grained
+  producer-consumer task-DAG page counters (<code>MegakernelTaskTape</code>,
+  <code>parakeet_page_signal</code>/<code>parakeet_page_wait</code>, <code>ResidentScratch</code>, <code>L2PinHint</code>),
+  mandatory runtime separate-launch fallback, and static deadlock/acyclicity
+  verification (<code>verify_kernel_ir</code> + <code>audit_megakernel_barriers</code>).</li>
 </ul>
 <h3 id="tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32">Tensor Cores, <code>cp.async</code> SIMT tiling &amp; <code>cublasLt</code> (<code>fp16</code> / <code>bf16</code> / TF32)<a class="headerlink" href="#tensor-cores-cpasync-simt-tiling-cublaslt-fp16-bf16-tf32" title="Permanent link">&para;</a></h3>
 <ul>
