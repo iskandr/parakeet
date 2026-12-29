@@ -3,8 +3,10 @@
 This architecture note formalizes Parakeet's high-level data-parallel
 intermediate representation, inter-procedural boundary peeling across modular
 subfunctions, transparent `Array[Record]` structure-of-arrays (SoA)
-distribution, and the lowering boundary into typed GPU `KernelIR`. It serves as
-the formal design basis for [roadmap issue #759](https://github.com/iskandr/parakeet/issues/759).
+distribution, algebraic out-of-core streaming (`StreamedAxis`), and the lowering
+boundary into typed GPU `KernelIR`. It serves as the formal design basis for
+[roadmap issue #759](https://github.com/iskandr/parakeet/issues/759)
+([#761](https://github.com/iskandr/parakeet/issues/761)–[#765](https://github.com/iskandr/parakeet/issues/765)).
 
 For the existing implemented passes and rewrite catalog, see
 [Data-parallel optimization](algebra.md), [Rewrite rules](rewrites.md), and the
@@ -48,11 +50,13 @@ Every data-parallel operator executes over a finite structured index domain:
 ```text
 Domain D  ::=  E₁ × E₂ × ... × Eₖ               (rectangular Extent product)
             |  Σ (i ∈ D₁) D₂(i)                 (dependent SegmentedAxis / ragged CSR)
+            |  StreamedAxis(n_c)                (unbounded chunk-delimited stream axis)
 ```
 
 Rectangular domains lower to affine N-D loop nests and hardware tile grids;
-dependent domains lower to segmented CSR offsets and ragged compaction/dispatch
-without introducing separate IR frameworks.
+dependent domains lower to segmented CSR offsets and ragged compaction/dispatch;
+`StreamedAxis` lowers to bounded-memory chunked `(init, update_chunk, merge_states, finalize)`
+streaming without introducing separate IR frameworks.
 
 ### 2.2 Types & Recursive Product-Type Isomorphism (`Array[Record] ≅ Record[Array]`)
 
@@ -334,7 +338,62 @@ future 64-lane wavefront GPUs without raw-string escape hatches:
   **simultaneous-residency bounds** (`grid_ctas <= sm_count * min_active_ctas_per_sm`)
   with automatic runtime fallback to separate launches, and deadlock freedom
   *before* printing CUDA C++, Direct PTX, or Metal.
-* **Fast compilation:** Direct PTX lowers straight from verified `KernelIR`
-  (bypassing `NVRTC`), loop-free host orchestration runs in a precompiled C
-  plan executor (bypassing `gcc`/`ld` on host wrappers), and heavy cross-backend
-  `@core_op`s compile once into a shape-polymorphic Tier-1 cache.
+* **Fast compilation & unified 2-namespace cache:** Direct PTX lowers straight
+  from verified `KernelIR` ([#763](https://github.com/iskandr/parakeet/issues/763),
+  bypassing `NVRTC`), loop-free host orchestration runs in a precompiled C plan
+  executor (`libparakeet_exec.so`, bypassing `gcc`/`ld` on host wrappers), and
+  heavy cross-backend `@core_op`s compile once into a shape-polymorphic cache
+  ([#764](https://github.com/iskandr/parakeet/issues/764)). Both `libparakeet_exec.so`
+  and Tier-1 `@core_op`s live in `PARAKEET_CACHE_DIR/core/` (surviving
+  `par.clear_cache()`), cleanly separated from `PARAKEET_CACHE_DIR/user/`.
+
+---
+
+## 7. Data-Parallel Out-of-Core Streaming (`StreamedAxis`)
+
+A lazy disk/Arrow/Parquet stream (`par.ArrowStreamSource` / `par.scan_parquet`)
+is formally the exact same product type as `par.RecordArray` over a
+`StreamedAxis` ([#765](https://github.com/iskandr/parakeet/issues/765), Phase B
+of [#291](https://github.com/iskandr/parakeet/issues/291)):
+
+```text
+TableStream  ≡  Array[ Record(c₁: T₁, ..., cₖ: Tₖ), StreamedAxis ]
+             ≅  Record( c₁: Array[T₁, StreamedAxis], ..., cₖ: Array[Tₖ, StreamedAxis] )
+```
+
+This single unification yields four capabilities with zero duplicate analyses:
+
+1. **Automatic monoid/homomorphism decomposition (`StreamPlan`):**
+   Using the exact same witness lattice (Section 2.4), any program over
+   `StreamedAxis` automatically decomposes into
+   `(init, update_chunk, merge_states, finalize)`:
+   - Chunk-local [`Map`](ir-reference.md#parakeet.ssa.ir.Map) /
+     [`Expand`](ir-reference.md#parakeet.ssa.ir.Expand) streams directly to a
+     sink in `O(chunk)` memory.
+   - Associative [`Reduce`](ir-reference.md#parakeet.ssa.ir.Reduce) /
+     [`Scatter`](ir-reference.md#parakeet.ssa.ir.Scatter) /
+     [`par.fold`](operators.md#fold) (scalar reductions, Welford variance,
+     rescaled `logsumexp`, global `argmax`, `Top-K`, `groupby().agg(...)`,
+     `X.T @ X`) keeps only the compact state `S` GPU-resident across chunks.
+   - Associative [`Recur`](ir-reference.md#parakeet.ssa.ir.Recur) propagates a
+     device-resident running carry across chunks.
+   - Two-pass global-stat queries (`(x - x.mean()) / x.std()`) emit an explicit
+     2-pass `StreamPlan` via `rewind()` (or report a clear compile-time error
+     on non-rewindable streams), and globally blocking ops (full global sort or
+     arbitrary random gather) report statically which op prevented streaming.
+2. **Unified `LiveFields` column projection, predicate pushdown & packed nulls:**
+   `LiveFields` from Section 2.2 pushes `spec.live_columns` straight into
+   Parquet/Arrow scanners (skipping unread columns on disk), entry filter
+   predicates prune Parquet row groups via min/max statistics, and 1-bit Arrow
+   validity bitmaps + dictionary codes cross PCIe packed and unpack in GPU
+   registers inside `KernelIR`.
+3. **3-stage async pipeline with zero per-chunk recompilation:**
+   `ExecutionOrchestrator` (`parakeet/runtime/engine.py`) overlaps
+   `[CPU Disk I/O + Decompress C+2] ‖ [PCIe H2D DMA C+1] ‖ [GPU Update(S, C)]`,
+   dispatching variable-length row groups (`n_c`) through one compiled binary
+   and `libparakeet_exec.so` host plan into fixed-capacity `StagingDeviceBuffer`
+   slots.
+4. **Dynamic accumulator spill:** When a dynamic-key `GroupMap` state reaches
+   the VRAM watermark, `ExecutionOrchestrator` spills the pre-aggregated GPU
+   hash table to host/disk, resets `S = identity`, and merges spilled partials
+   at the end using the exact same associative `merge_states` kernel.
