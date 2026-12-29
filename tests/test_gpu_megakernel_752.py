@@ -177,13 +177,13 @@ def test_megakernel_cache_key_and_static_audit(monkeypatch):
 
 @_SKIP_NON_POSIX
 def test_persistent_epoch_barrier_host_multithread_stencil_execution(tmp_path):
-  """Compile and run the sense-reversing epoch barrier across concurrent persistent CTA threads
-  for 20 iterations of a 2-stage 1D Jacobi stencil (1 launch, 40 barrier epochs) and verify bit-exact parity."""
+  """Compile and run the ACTUAL emitted persistent megakernel directly under c++ -std=c++17
+  (PARAKEET_CUDA_SIMULATE=1) across concurrent persistent CTA threads for 20 iterations of a
+  2-stage 1D Jacobi stencil (1 launch, 40 barrier epochs) and verify bit-exact parity."""
   cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
   if cxx is None:
     pytest.skip("No C++ compiler available")
 
-  helper = emit_persistent_epoch_barrier_helpers()
   mk_src = emit_persistent_iterative_megakernel(
     "jacobi_1d_mk",
     [
@@ -203,27 +203,25 @@ def test_persistent_epoch_barrier_host_multithread_stencil_execution(tmp_path):
 
   harness = (
     "#define PARAKEET_CUDA_SIMULATE 1\n"
+    "#define __global__\n"
+    "#define __launch_bounds__(x)\n"
+    "struct _Dim3 { unsigned int x, y, z; };\n"
+    "static thread_local _Dim3 gridDim{1u, 1u, 1u}, blockIdx{0u, 0u, 0u}, blockDim{1u, 1u, 1u}, threadIdx{0u, 0u, 0u};\n"
     "#include <thread>\n"
     "#include <vector>\n"
-    + helper
+    + mk_src
     + r"""
 extern "C" void run_jacobi_mk(long long iters, long long n, double* src, double* dst, unsigned int n_ctas) {
-  std::atomic<unsigned int> arrive{0u};
-  std::atomic<unsigned int> gen{0u};
+  unsigned int arrive = 0u;
+  unsigned int gen = 0u;
   std::vector<std::thread> threads;
   for (unsigned int cta = 0; cta < n_ctas; ++cta) {
     threads.emplace_back([&, cta]() {
-      unsigned int local_epoch = 0u;
-      for (long long it = 0; it < iters; ++it) {
-        for (long long i = (long long)cta + 1; i < n - 1; i += (long long)n_ctas) {
-          dst[i] = 0.25 * src[i - 1] + 0.5 * src[i] + 0.25 * src[i + 1];
-        }
-        parakeet_grid_epoch_barrier(&arrive, &gen, n_ctas, &local_epoch);
-        for (long long i = (long long)cta + 1; i < n - 1; i += (long long)n_ctas) {
-          src[i] = 0.25 * dst[i - 1] + 0.5 * dst[i] + 0.25 * dst[i + 1];
-        }
-        parakeet_grid_epoch_barrier(&arrive, &gen, n_ctas, &local_epoch);
-      }
+      gridDim = {n_ctas, 1u, 1u};
+      blockIdx = {cta, 0u, 0u};
+      blockDim = {1u, 1u, 1u};
+      threadIdx = {0u, 0u, 0u};
+      jacobi_1d_mk(iters, &arrive, &gen, n, src, dst);
     });
   }
   for (auto& t : threads) t.join();
@@ -266,3 +264,42 @@ extern "C" void run_jacobi_mk(long long iters, long long n, double* src, double*
   )
   np.testing.assert_array_equal(src, ref_s)
   np.testing.assert_array_equal(dst, ref_d)
+
+
+@pytest.mark.parametrize("cc", [(8, 9), (12, 0)])
+def test_residency_guard_respects_1536_threads_per_sm_and_rejects_impossible_singleton(cc):
+  """SM 8.9 / 12.0 cap occupancy at 1,536 threads/SM (6 CTAs/SM for 256 threads),
+  and singleton iterative loops with impossible SMEM must never clamp occupancy to 1."""
+  prof = TargetProfile.for_cuda_arch(cc, sm_count=16, tensor_cores=True)
+  n0 = MegakernelNode(0, "a", est_ctas=300, threads_per_block=256, regs_per_thread=32, est_duration_us=10.0)
+  n1 = MegakernelNode(1, "b", est_ctas=300, threads_per_block=256, regs_per_thread=32, est_duration_us=10.0)
+  dec = evaluate_megakernel_fold([n0], n1, [MegakernelEdge(0, 1, 65536, "epoch")], prof)
+  assert dec.combined_ctas_per_sm == 6
+  assert dec.resident_ctas == 96  # 16 SMs * 6 CTAs/SM, NEVER 128
+
+  # Singleton iterative loop requesting 1 MiB SMEM must be rejected in both auto and forced on modes.
+  huge = MegakernelNode(
+    0, "huge_smem", est_ctas=16, threads_per_block=256, smem_bytes=1024 * 1024, est_duration_us=10.0, loop_trip_count=20
+  )
+  for allow in (None, True):
+    plan = partition_megakernel_dag([huge], [], prof, allow_megakernel=allow)
+    assert len(plan.regions) == 1
+    assert plan.regions[0].is_megakernel is False
+    assert plan.regions[0].resident_ctas == 0
+    assert plan.total_launches_after == 20
+
+
+def test_mismatched_loop_trip_count_rejected_even_when_forced():
+  """Stages with unequal loop_trip_count (e.g. 10 vs 1) must never fold into a single loop."""
+  h100 = TargetProfile.for_cuda_arch((9, 0), sm_count=132, tensor_cores=True)
+  n0 = MegakernelNode(0, "loop_stage", est_ctas=100, est_duration_us=12.0, loop_trip_count=10)
+  n1 = MegakernelNode(1, "post_stage", est_ctas=100, est_duration_us=12.0, loop_trip_count=1)
+  edges = [MegakernelEdge(0, 1, 65536, "epoch")]
+  for allow in (None, True):
+    dec = evaluate_megakernel_fold([n0], n1, edges, h100, allow_megakernel=allow)
+    assert dec.should_fold is False
+    assert dec.hard_guard_triggered == "mismatched_loop_trip_count"
+    plan = partition_megakernel_dag([n0, n1], edges, h100, allow_megakernel=allow)
+    assert len(plan.regions) == 2
+    assert plan.total_launches_before == 11
+    assert plan.total_launches_after == 2  # n0 folds its own 10 iters -> 1, n1 stays 1 (never drops 9 iters!)

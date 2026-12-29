@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from .gpu_schedule import compute_ctas_per_sm_py
+from .gpu_schedule import compute_ctas_per_sm_py, cuda_sm_occupancy_limits
 
 if TYPE_CHECKING:
   from ..target import TargetProfile
@@ -144,10 +144,10 @@ def _profile_gpu_params(profile: TargetProfile | None) -> tuple[int, int, int, i
   sm = max(1, int(profile.num_compute_units))
   l2 = max(1, int(profile.l2_bytes))
   smem = max(48 * 1024, int(profile.optin_shared_mem_bytes or profile.shared_mem_bytes or 99 * 1024))
-  regs_per_sm = max(
-    32768, int(profile.register_file_bytes_per_sm // 4) if profile.register_file_bytes_per_sm else 65536
+  lim_regs, max_threads_per_sm = cuda_sm_occupancy_limits(profile)
+  regs_per_sm = (
+    max(32768, int(profile.register_file_bytes_per_sm // 4)) if profile.register_file_bytes_per_sm else lim_regs
   )
-  max_threads_per_sm = 2048 if profile.compute_capability >= (8, 0) else 1024
   cc = profile.compute_capability
   # Hardware-parameterized nominal HBM bandwidth (GB/s) and CUDA-Graph/launch floor (us).
   if cc >= (10, 0) and profile.tmem_columns > 0:
@@ -262,6 +262,22 @@ def evaluate_megakernel_fold(
       False,
       "keep launch boundary: unproven cross-CTA memory ordering or aliasing mutation",
       "unproven_memory_ordering",
+      0,
+      0,
+      0.0,
+      0.0,
+      0.0,
+      {},
+    )
+
+  # --- Hard Guard 6: Mismatched iteration domains ---
+  if len({max(1, n.loop_trip_count) for n in all_nodes}) > 1:
+    return MegakernelDecision(
+      src_ids,
+      candidate.node_id,
+      False,
+      "keep launch boundary: mismatched loop_trip_count across stages cannot share one flat epoch loop",
+      "mismatched_loop_trip_count",
       0,
       0,
       0.0,
@@ -548,13 +564,15 @@ def partition_megakernel_dag(
     threads = max(n.threads_per_block for n in r_nodes)
     smem = max(n.smem_bytes for n in r_nodes)
     regs = max(n.regs_per_thread for n in r_nodes)
-    occ = max(1, _ctas_per_sm_for(threads, smem, regs, smem_per_sm, regs_per_sm, max_t_sm))
-    resident = min(sm * occ, max(max(1, n.est_ctas) for n in r_nodes))
-    trip = min(n.loop_trip_count for n in r_nodes)
-    # Single-node iterative loop (loop_trip_count > 1, eligible) can also fold K launches -> 1 persistent launch!
+    raw_occ = _ctas_per_sm_for(threads, smem, regs, smem_per_sm, regs_per_sm, max_t_sm)
+    resident = min(sm * raw_occ, max(max(1, n.est_ctas) for n in r_nodes)) if raw_occ > 0 else 0
+    trip = max(1, min(n.loop_trip_count for n in r_nodes))
+    # Single-node iterative loop (loop_trip_count > 1, eligible) can also fold K launches -> 1 persistent launch,
+    # strictly gated on raw_occ > 0 so impossible resource combinations never bypass the residency guard.
     single_loop_ok = (
       len(r_nodes) == 1
       and trip > 1
+      and raw_occ > 0
       and mode != "off"
       and not r_nodes[0].is_external_library
       and not r_nodes[0].requires_host_sync
@@ -652,22 +670,37 @@ static __device__ __forceinline__ void parakeet_grid_epoch_barrier(
 }
 #else
 #include <atomic>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 static inline void parakeet_grid_epoch_barrier(
-    std::atomic<unsigned int>* arrive_ctr,
-    std::atomic<unsigned int>* epoch_gen,
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
     unsigned int n_ctas,
     unsigned int* local_epoch) {
   unsigned int next_gen = (*local_epoch) + 1u;
   std::atomic_thread_fence(std::memory_order_acq_rel);
-  unsigned int arrived = arrive_ctr->fetch_add(1u, std::memory_order_acq_rel) + 1u;
+#if defined(_MSC_VER)
+  unsigned int arrived = (unsigned int)_InterlockedIncrement((volatile long*)arrive_ctr);
   if (arrived == n_ctas) {
-    arrive_ctr->store(0u, std::memory_order_release);
+    _InterlockedExchange((volatile long*)arrive_ctr, 0L);
     std::atomic_thread_fence(std::memory_order_acq_rel);
-    epoch_gen->store(next_gen, std::memory_order_release);
+    _InterlockedExchange((volatile long*)epoch_gen, (long)next_gen);
   } else {
-    while (epoch_gen->load(std::memory_order_acquire) < next_gen) {
+    while ((unsigned int)_InterlockedOr((volatile long*)epoch_gen, 0L) < next_gen) {
     }
   }
+#else
+  unsigned int arrived = __atomic_fetch_add(arrive_ctr, 1u, __ATOMIC_ACQ_REL) + 1u;
+  if (arrived == n_ctas) {
+    __atomic_store_n(arrive_ctr, 0u, __ATOMIC_RELEASE);
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+    __atomic_store_n(epoch_gen, next_gen, __ATOMIC_RELEASE);
+  } else {
+    while (__atomic_load_n(epoch_gen, __ATOMIC_ACQUIRE) < next_gen) {
+    }
+  }
+#endif
   *local_epoch = next_gen;
 }
 #endif
