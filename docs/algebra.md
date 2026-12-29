@@ -319,5 +319,7 @@ sliding-window attention drops automatically from $O(N^2)$ to $O(N \cdot W)$.
 
 ---
 
-**Next:** [Rewrite rules catalog](rewrites.md) lists every rewrite rule,
-triggering condition, and soundness guard.
+**Next:** [Formal graph & boundaries](data-parallel-formalism.md) formalizes the
+hierarchical data-parallel calculus, `BoundaryProfile` peeling, and transparent
+`Array[Record]` SoA architecture; [Rewrite rules catalog](rewrites.md) lists
+every implemented rewrite rule, triggering condition, and soundness guard.
