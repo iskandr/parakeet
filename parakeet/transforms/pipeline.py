@@ -405,8 +405,12 @@ def run(fn: ir.Function, options, trace=None) -> None:
           _run_pass(name, apply)
         if trace is not None:
           trace(name, fn)
-    # Drop any unreferenced subfunctions before lowering surviving subfunctions once.
+    # Drop any unreferenced subfunctions, prune universally dead CallSub result slots,
+    # and propagate cross-site parameter equalities/constants before lowering subfunctions.
     boundary_peel._compact_unused_subfunctions(fn)
+    if fn.subfunctions and any(not getattr(s, "_lowered", False) for s in fn.subfunctions):
+      outline.prune_dead_subfunction_results(fn)
+      outline._optimize_subfunction_params(fn)
     # Optimize and lower all surviving subfunctions (from modular elaboration, modular AD,
     # post-hoc outlining, or boundary peeling) once after caller high-level passes finish.
     for sub in fn.subfunctions:
