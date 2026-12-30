@@ -3,7 +3,11 @@ O(1) caller IR, fuse-vs-outline policy gating, `clear_cache(include_core=...)`, 
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -12,6 +16,7 @@ import parakeet as par
 from parakeet.backends import cuda as cuda_backend
 from parakeet.backends import toolchain
 from parakeet.core_ops import (
+  PrewarmSpec,
   clear_core_op_memory_cache,
   core_group_index,
   core_mat_all_finite,
@@ -427,4 +432,501 @@ def test_core_op_registry_and_validation():
 
     @core_op(policy="invalid_policy")
     def _bad_policy(x):
+      return x
+
+
+_GLOBAL_SCALE = 2.0
+_GLOBAL_ARRAY = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+_GLOBAL_AXIS = 0
+
+
+@core_op(op_id="test_scale_with_global")
+def _scale_with_global(x):
+  return x * _GLOBAL_SCALE
+
+
+@par.jit(backend="c")
+def _wrapped_scale_with_global(x):
+  return _scale_with_global(x)
+
+
+@core_op(op_id="test_add_with_global_array")
+def _add_with_global_array(x):
+  return x + _GLOBAL_ARRAY
+
+
+@par.jit(backend="c")
+def _wrapped_add_with_global_array(x):
+  return _add_with_global_array(x)
+
+
+@core_op(op_id="test_static_axis_global")
+def _static_axis_global(x):
+  return np.sum(x, axis=_GLOBAL_AXIS)
+
+
+@par.jit(backend="c")
+def _wrapped_static_axis_global(x):
+  return _static_axis_global(x)
+
+
+def _subprocess_env(cache_dir: Path, extra_pythonpath: Path | None = None) -> dict[str, str]:
+  repo_root = str(Path(par.__file__).resolve().parents[1])
+  pp_parts = [repo_root]
+  if extra_pythonpath is not None:
+    pp_parts.append(str(extra_pythonpath))
+  existing_pp = os.environ.get("PYTHONPATH")
+  if existing_pp:
+    pp_parts.append(existing_pp)
+  env = dict(os.environ)
+  env["PARAKEET_CACHE_DIR"] = str(cache_dir)
+  env["PYTHONPATH"] = os.pathsep.join(pp_parts)
+  return env
+
+
+def test_outlined_core_op_with_module_global_scalar_and_changed_binding(tmp_path, monkeypatch):
+  """Regression for #788: outlined @core_op with module globals works cold, disk-loaded, and after rebinding."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_SCALE", 2.0)
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_ARRAY", np.array([1.0, 2.0, 3.0], dtype=np.float64))
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_AXIS", 0)
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+
+  x = np.ones(3, dtype=np.float64)
+
+  # Cold direct call + JIT call share one outlined binary.
+  np.testing.assert_allclose(_scale_with_global(x), np.array([2.0, 2.0, 2.0]))
+  np.testing.assert_allclose(_wrapped_scale_with_global(x), np.array([2.0, 2.0, 2.0]))
+  stats_cold = get_core_op_stats()
+  assert stats_cold["core_op_compile_count"] == 1
+  assert stats_cold["core_op_cache_hits"] == 1
+  assert stats_cold["core_op_outline_count"] == 1
+
+  # Disk-loaded direct and new JIT caller after memory eviction hit the cached binary.
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+  np.testing.assert_allclose(_scale_with_global(x), np.array([2.0, 2.0, 2.0]))
+
+  @par.jit(backend="c")
+  def _fresh_wrapped(a):
+    return _scale_with_global(a)
+
+  np.testing.assert_allclose(_fresh_wrapped(x), np.array([2.0, 2.0, 2.0]))
+  stats_disk = get_core_op_stats()
+  assert stats_disk["core_op_compile_count"] == 0
+  assert stats_disk["core_op_cache_hits"] >= 2
+
+  # Changed binding of same type re-reads live global on both direct and JIT paths (0 recompiles).
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_SCALE", 5.0)
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+  np.testing.assert_allclose(_scale_with_global(x), np.array([5.0, 5.0, 5.0]))
+  np.testing.assert_allclose(_wrapped_scale_with_global(x), np.array([5.0, 5.0, 5.0]))
+  assert get_core_op_stats()["core_op_compile_count"] == 0
+
+  # Changed binding with a different scalar type (float -> int) cleanly specializes.
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_SCALE", 7)
+  np.testing.assert_allclose(_scale_with_global(x), np.array([7.0, 7.0, 7.0]))
+  np.testing.assert_allclose(_wrapped_scale_with_global(x), np.array([7.0, 7.0, 7.0]))
+
+  # Module global array works cold, disk-loaded, and after rebinding.
+  clear_core_op_memory_cache()
+  np.testing.assert_allclose(_add_with_global_array(x), np.array([2.0, 3.0, 4.0]))
+  np.testing.assert_allclose(_wrapped_add_with_global_array(x), np.array([2.0, 3.0, 4.0]))
+  clear_core_op_memory_cache()
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_ARRAY", np.array([10.0, 20.0, 30.0], dtype=np.float64))
+  np.testing.assert_allclose(_add_with_global_array(x), np.array([11.0, 21.0, 31.0]))
+  np.testing.assert_allclose(_wrapped_add_with_global_array(x), np.array([11.0, 21.0, 31.0]))
+
+  # Static global controlling reduction axis falls back cleanly and tracks rebinding.
+  mat = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+  np.testing.assert_allclose(_static_axis_global(mat), np.array([4.0, 6.0]))
+  np.testing.assert_allclose(_wrapped_static_axis_global(mat), np.array([4.0, 6.0]))
+  monkeypatch.setattr(sys.modules[__name__], "_GLOBAL_AXIS", 1)
+  np.testing.assert_allclose(_static_axis_global(mat), np.array([3.0, 7.0]))
+  np.testing.assert_allclose(_wrapped_static_axis_global(mat), np.array([3.0, 7.0]))
+
+  # Closure-capturing @core_op routes cleanly through direct JIT / elaborator without crashing.
+  factor = 3.5
+
+  @core_op(op_id="test_closure_scale")
+  def _closure_scale(a):
+    return a * factor
+
+  @par.jit(backend="c")
+  def _wrapped_closure(a):
+    return _closure_scale(a)
+
+  try:
+    np.testing.assert_allclose(_closure_scale(x), np.array([3.5, 3.5, 3.5]))
+    np.testing.assert_allclose(_wrapped_closure(x), np.array([3.5, 3.5, 3.5]))
+  finally:
+    get_core_op_registry().unregister("test_closure_scale")
+
+  # Cross-process disk reload with changed global binding.
+  cache_sub = tmp_path / "sub_cache_788"
+  script = tmp_path / "sub_788.py"
+  script.write_text(
+    "import json, os, numpy as np, parakeet as par\n"
+    "from parakeet.core_ops import core_op, get_core_op_stats\n"
+    "SCALE = float(os.environ['TEST_SCALE'])\n"
+    "@core_op\n"
+    "def scale(x):\n"
+    "  return x * SCALE\n"
+    "@par.jit(backend='c')\n"
+    "def wrapped(x):\n"
+    "  return scale(x)\n"
+    "a = np.ones(3)\n"
+    "print(json.dumps({'direct': scale(a).tolist(), 'jit': wrapped(a).tolist(), 'stats': get_core_op_stats()}))\n",
+    encoding="utf-8",
+  )
+  env1 = _subprocess_env(cache_sub)
+  env1["TEST_SCALE"] = "2.0"
+  r1 = subprocess.run([sys.executable, str(script)], env=env1, check=True, capture_output=True, text=True)
+  d1 = json.loads(r1.stdout.strip().splitlines()[-1])
+  assert d1["direct"] == [2.0, 2.0, 2.0]
+  assert d1["jit"] == [2.0, 2.0, 2.0]
+  assert d1["stats"]["core_op_compile_count"] == 1
+
+  env2 = _subprocess_env(cache_sub)
+  env2["TEST_SCALE"] = "6.5"
+  r2 = subprocess.run([sys.executable, str(script)], env=env2, check=True, capture_output=True, text=True)
+  d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+  assert d2["direct"] == [6.5, 6.5, 6.5]
+  assert d2["jit"] == [6.5, 6.5, 6.5]
+  assert d2["stats"]["core_op_compile_count"] == 0
+  assert d2["stats"]["core_op_cache_hits"] >= 2
+
+
+def test_core_op_error_metadata_persists_across_eviction_and_subprocess(tmp_path, monkeypatch):
+  """Regression for #789: disk-loaded @core_op preserves exception class, formatted message, and notes."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+
+  @core_op(op_id="test_head_bounds_789")
+  def _head(x):
+    return x[3]
+
+  @core_op(op_id="test_multi_err_789")
+  def _checked(x, idx):
+    if x.shape[0] == 0:
+      raise ValueError("empty input")
+    return x[idx]
+
+  try:
+    with pytest.raises(IndexError) as cold_exc:
+      _head(np.ones(3))
+    assert get_core_op_stats()["core_op_compile_count"] == 1
+
+    clear_core_op_memory_cache()
+    reset_core_op_stats()
+    with pytest.raises(IndexError) as warm_exc:
+      _head(np.ones(3))
+    warm_stats = get_core_op_stats()
+    assert warm_stats["core_op_compile_count"] == 0
+    assert warm_stats["core_op_cache_hits"] == 1
+    assert type(warm_exc.value) is type(cold_exc.value)
+    assert str(warm_exc.value) == str(cold_exc.value)
+    assert "index 3 is out of bounds for axis 0 with size 3" in str(warm_exc.value)
+    assert getattr(warm_exc.value, "__notes__", []) == getattr(cold_exc.value, "__notes__", [])
+
+    # Multi-error table parity across memory eviction.
+    with pytest.raises(ValueError, match="empty input"):
+      _checked(np.empty(0, dtype=np.float64), 0)
+    clear_core_op_memory_cache()
+    with pytest.raises(ValueError, match="empty input"):
+      _checked(np.empty(0, dtype=np.float64), 0)
+    with pytest.raises(IndexError, match="out of bounds"):
+      _checked(np.ones(2, dtype=np.float64), 5)
+  finally:
+    get_core_op_registry().unregister("test_head_bounds_789")
+    get_core_op_registry().unregister("test_multi_err_789")
+
+  # Fresh subprocess parity check (cold process + second fresh process hitting disk cache).
+  cache_sub = tmp_path / "sub_cache_789"
+  script = tmp_path / "sub_789.py"
+  script.write_text(
+    "import json, numpy as np\n"
+    "from parakeet.core_ops import core_op, clear_core_op_memory_cache, get_core_op_stats\n"
+    "@core_op\n"
+    "def head(x):\n"
+    "  return x[3]\n"
+    "out = []\n"
+    "for _ in range(2):\n"
+    "  try:\n"
+    "    head(np.ones(3))\n"
+    "  except Exception as e:\n"
+    "    out.append({'type': type(e).__name__, 'msg': str(e), 'notes': getattr(e, '__notes__', [])})\n"
+    "  clear_core_op_memory_cache()\n"
+    "print(json.dumps({'errors': out, 'stats': get_core_op_stats()}))\n",
+    encoding="utf-8",
+  )
+  env = _subprocess_env(cache_sub)
+  p1 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+  assert d1["errors"][0] == d1["errors"][1]
+  assert d1["errors"][0]["type"] == "IndexError"
+  assert "index 3 is out of bounds for axis 0 with size 3" in d1["errors"][0]["msg"]
+  assert d1["stats"]["core_op_compile_count"] == 1
+  assert d1["stats"]["core_op_cache_hits"] == 1
+
+  p2 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+  assert d2["errors"][0] == d1["errors"][0]
+  assert d2["errors"][1] == d1["errors"][0]
+  assert d2["stats"]["core_op_compile_count"] == 0
+  assert d2["stats"]["core_op_cache_hits"] == 2
+
+
+def test_core_op_disk_cache_tracks_transitive_helpers_across_processes(tmp_path):
+  """Regression for #806: disk cache fingerprints transitive helpers and declines untrackable deps."""
+  cache_dir = tmp_path / "cache_806"
+  script = tmp_path / "example_806.py"
+  src_v1 = (
+    "import json, numpy as np\n"
+    "from parakeet.core_ops import core_op, get_core_op_stats\n"
+    "def helper(x):\n"
+    "  return x + 1\n"
+    "@core_op\n"
+    "def foo(x):\n"
+    "  return helper(x)\n"
+    "x = np.array([2.])\n"
+    "print(json.dumps({'py': foo.fn(x).tolist(), 'jit': foo(x).tolist(), 'stats': get_core_op_stats()}))\n"
+  )
+  script.write_text(src_v1, encoding="utf-8")
+  env = _subprocess_env(cache_dir)
+
+  # 1. Cold compile with helper returning x + 1.
+  r1 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d1 = json.loads(r1.stdout.strip().splitlines()[-1])
+  assert d1["py"] == [3.0] and d1["jit"] == [3.0]
+  assert d1["stats"]["core_op_compile_count"] == 1
+  assert d1["stats"]["core_op_cache_misses"] == 1
+
+  # 2. Fresh process, unchanged helper -> disk cache hit.
+  r2 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d2 = json.loads(r2.stdout.strip().splitlines()[-1])
+  assert d2["py"] == [3.0] and d2["jit"] == [3.0]
+  assert d2["stats"]["core_op_compile_count"] == 0
+  assert d2["stats"]["core_op_cache_hits"] == 1
+
+  # 3. Edit ONLY helper to return x + 5 -> fresh process must recompile and match Python.
+  script.write_text(src_v1.replace("return x + 1", "return x + 5"), encoding="utf-8")
+  r3 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d3 = json.loads(r3.stdout.strip().splitlines()[-1])
+  assert d3["py"] == [7.0] and d3["jit"] == [7.0]
+  assert d3["stats"]["core_op_compile_count"] == 1
+  assert d3["stats"]["core_op_cache_hits"] == 0
+
+  # 4. Multi-hop transitive helper in an imported module.
+  mod_dir = tmp_path / "mods_806"
+  mod_dir.mkdir()
+  helper_mod = mod_dir / "helper_mod_806.py"
+  helper_mod.write_text(
+    "def leaf(x):\n  return x + 10\ndef mid(x):\n  return leaf(x)\n",
+    encoding="utf-8",
+  )
+  mod_script = tmp_path / "caller_mod_806.py"
+  mod_script.write_text(
+    "import json, numpy as np\n"
+    "import helper_mod_806\n"
+    "from parakeet.core_ops import core_op, get_core_op_stats\n"
+    "@core_op\n"
+    "def foo_mod(x):\n"
+    "  return helper_mod_806.mid(x)\n"
+    "x = np.array([2.])\n"
+    "print(json.dumps({'py': foo_mod.fn(x).tolist(), 'jit': foo_mod(x).tolist(), 'stats': get_core_op_stats()}))\n",
+    encoding="utf-8",
+  )
+  mod_env = _subprocess_env(cache_dir, extra_pythonpath=mod_dir)
+  m1 = json.loads(
+    subprocess.run([sys.executable, str(mod_script)], env=mod_env, check=True, capture_output=True, text=True)
+    .stdout.strip()
+    .splitlines()[-1]
+  )
+  assert m1["py"] == [12.0] and m1["jit"] == [12.0]
+  assert m1["stats"]["core_op_compile_count"] == 1
+
+  m2 = json.loads(
+    subprocess.run([sys.executable, str(mod_script)], env=mod_env, check=True, capture_output=True, text=True)
+    .stdout.strip()
+    .splitlines()[-1]
+  )
+  assert m2["py"] == [12.0] and m2["jit"] == [12.0]
+  assert m2["stats"]["core_op_compile_count"] == 0
+  assert m2["stats"]["core_op_cache_hits"] == 1
+
+  helper_mod.write_text(
+    "def leaf(x):\n  return x + 100\ndef mid(x):\n  return leaf(x)\n",
+    encoding="utf-8",
+  )
+  m3 = json.loads(
+    subprocess.run([sys.executable, str(mod_script)], env=mod_env, check=True, capture_output=True, text=True)
+    .stdout.strip()
+    .splitlines()[-1]
+  )
+  assert m3["py"] == [102.0] and m3["jit"] == [102.0]
+  assert m3["stats"]["core_op_compile_count"] == 1
+  assert m3["stats"]["core_op_cache_hits"] == 0
+
+  # 5. Untrackable dependency (mutable dict / opaque object) cleanly declines persistent disk reuse.
+  untrack_cache = tmp_path / "cache_806_untrack"
+  untrack_script = tmp_path / "untrack_806.py"
+  untrack_script.write_text(
+    "import json, os, numpy as np\n"
+    "from parakeet.core_ops import core_op, get_core_op_stats\n"
+    "class _Opaque:\n"
+    "  def __init__(self, k):\n"
+    "    self.k = k\n"
+    "CFG = _Opaque(int(os.environ['TEST_K']))\n"
+    "def _pick(x):\n"
+    "  return x + CFG.k\n"
+    "@core_op\n"
+    "def foo_opaque(x):\n"
+    "  return _pick(x)\n"
+    "x = np.array([2.])\n"
+    "print(json.dumps({'py': foo_opaque.fn(x).tolist(), 'jit': foo_opaque(x).tolist(), 'stats': get_core_op_stats()}))\n",
+    encoding="utf-8",
+  )
+  u_env1 = _subprocess_env(untrack_cache)
+  u_env1["TEST_K"] = "1"
+  u1 = json.loads(
+    subprocess.run([sys.executable, str(untrack_script)], env=u_env1, check=True, capture_output=True, text=True)
+    .stdout.strip()
+    .splitlines()[-1]
+  )
+  assert u1["py"] == [3.0] and u1["jit"] == [3.0]
+  core_ops_dir = untrack_cache / "core" / "core_ops"
+  assert not list(core_ops_dir.glob("core_op_foo_opaque_*.meta.json"))
+
+  u_env2 = _subprocess_env(untrack_cache)
+  u_env2["TEST_K"] = "5"
+  u2 = json.loads(
+    subprocess.run([sys.executable, str(untrack_script)], env=u_env2, check=True, capture_output=True, text=True)
+    .stdout.strip()
+    .splitlines()[-1]
+  )
+  assert u2["py"] == [7.0] and u2["jit"] == [7.0]
+  assert u2["stats"]["core_op_cache_hits"] == 0
+
+
+def test_prewarm_core_honors_user_prewarm_specs_and_shared_recipes(tmp_path, monkeypatch):
+  """Regression for #807: prewarm_core honors @core_op(prewarm_specs=...) via one shared recipe path."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+
+  @core_op(op_id="test_custom_prewarm_807", prewarm_specs=(("float32", 1),))
+  def _custom_unary(x):
+    return x * x + x
+
+  @core_op(
+    op_id="test_custom_multi_807",
+    prewarm_specs=(PrewarmSpec((("float32", 1), ("scalar", "float32")), targets=("cpu",)),),
+  )
+  def _custom_scale_add(x, alpha):
+    return x * alpha + alpha
+
+  @core_op(
+    op_id="test_custom_callable_807",
+    prewarm_specs=lambda dtypes, target: ((np.empty(0, dtype=np.float32),),) if target == "cpu" else (),
+  )
+  def _custom_sample(x):
+    return x + np.float32(1.0)
+
+  reg = get_core_op_registry()
+  try:
+    summary = par.prewarm_core(targets=("cpu",), dtypes=(np.float32,))
+    warmed = summary["core_ops"]
+    assert "test_custom_prewarm_807:float32:cpu" in warmed
+    assert "test_custom_multi_807:float32:cpu" in warmed
+    assert "test_custom_callable_807:float32:cpu" in warmed
+    for builtin_name in ("radix_argsort", "mat_all_finite", "group_index", "segmented_sum"):
+      assert f"{builtin_name}:float32:cpu" in warmed
+
+    # Declared signatures hit immediately on first call (0 compiles, 0 misses).
+    reset_core_op_stats()
+    np.testing.assert_allclose(_custom_unary(np.ones(5, dtype=np.float32)), np.full(5, 2.0, dtype=np.float32))
+    np.testing.assert_allclose(
+      _custom_scale_add(np.ones(4, dtype=np.float32), np.float32(3.0)), np.full(4, 6.0, dtype=np.float32)
+    )
+    np.testing.assert_allclose(_custom_sample(np.ones(3, dtype=np.float32)), np.full(3, 2.0, dtype=np.float32))
+    hit_stats = get_core_op_stats()
+    assert hit_stats["core_op_compile_count"] == 0
+    assert hit_stats["core_op_cache_misses"] == 0
+    assert hit_stats["core_op_cache_hits"] == 3
+
+    # Declared signature also hits from disk after memory eviction.
+    clear_core_op_memory_cache()
+    reset_core_op_stats()
+    np.testing.assert_allclose(_custom_unary(np.ones(5, dtype=np.float32)), np.full(5, 2.0, dtype=np.float32))
+    assert get_core_op_stats()["core_op_compile_count"] == 0
+    assert get_core_op_stats()["core_op_cache_hits"] == 1
+
+    # Undeclared dtype and undeclared rank remain lazy (compiled on demand).
+    reset_core_op_stats()
+    np.testing.assert_allclose(_custom_unary(np.ones(5, dtype=np.float64)), np.full(5, 2.0, dtype=np.float64))
+    assert get_core_op_stats()["core_op_compile_count"] == 1
+    assert get_core_op_stats()["core_op_cache_misses"] == 1
+
+    reset_core_op_stats()
+    np.testing.assert_allclose(_custom_unary(np.ones((2, 3), dtype=np.float32)), np.full((2, 3), 2.0, dtype=np.float32))
+    assert get_core_op_stats()["core_op_compile_count"] == 1
+    assert get_core_op_stats()["core_op_cache_misses"] == 1
+
+    # Shared recipe path across non-CPU target (CUDA simulator) respects PrewarmSpec.targets filtering.
+    if sys.platform != "win32":
+      monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+      cuda_summary = par.prewarm_core(targets=("cuda",), dtypes=(np.float32,))
+      cuda_warmed = cuda_summary["core_ops"]
+      assert "test_custom_prewarm_807:float32:cuda" in cuda_warmed
+      assert "radix_argsort:float32:cuda" in cuda_warmed
+      assert "mat_all_finite:float32:cuda" in cuda_warmed
+      # Restricted to cpu only -> not warmed on cuda.
+      assert "test_custom_multi_807:float32:cuda" not in cuda_warmed
+      assert "test_custom_callable_807:float32:cuda" not in cuda_warmed
+      assert "group_index:float32:cuda" not in cuda_warmed
+      assert "segmented_sum:float32:cuda" not in cuda_warmed
+  finally:
+    reg.unregister("test_custom_prewarm_807")
+    reg.unregister("test_custom_multi_807")
+    reg.unregister("test_custom_callable_807")
+
+  # Eager validation rejects invalid prewarm_specs rather than silently ignoring them.
+  with pytest.raises(ValueError, match="inline"):
+
+    @core_op(policy="inline", prewarm_specs=(("float32", 1),))
+    def _bad_inline_prewarm(x):
+      return x
+
+  with pytest.raises(ValueError, match="dtype"):
+
+    @core_op(prewarm_specs=(("not_a_dtype", 1),))
+    def _bad_dtype_prewarm(x):
+      return x
+
+  with pytest.raises(ValueError, match="rank"):
+
+    @core_op(prewarm_specs=(("float32", -1),))
+    def _bad_rank_prewarm(x):
+      return x
+
+  with pytest.raises(ValueError, match="target"):
+
+    @core_op(prewarm_specs=(PrewarmSpec((("float32", 1),), targets=("bogus",)),))
+    def _bad_target_prewarm(x):
+      return x
+
+  with pytest.raises(TypeError):
+
+    @core_op(prewarm_specs="float32")
+    def _bad_type_prewarm(x):
+      return x
+
+  with pytest.raises(TypeError):
+
+    @core_op(prewarm_specs=((("float32", 1), ("float32", 1)),))
+    def _bad_arity_prewarm(x):
       return x

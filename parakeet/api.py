@@ -656,13 +656,9 @@ class Specialization:
     return self._decode(self.result_spec, results, io, fo, arrays)
 
   def _error(self, eo) -> BaseException:
-    eid = eo[0]
-    if eid < 0:
-      count, itemsize = eo[1], eo[2]
-      return MemoryError(f"{self.name}: could not allocate an array of {count} elements of {itemsize} bytes")
-    from .backends.device import make_runtime_error
+    from .backends.device import decode_runtime_error
 
-    return make_runtime_error(self.module.errors[eid], [eo[i] for i in range(1, 5)])
+    return decode_runtime_error(self.name, self.module.errors, eo)
 
   def _compile_fast_decode(self):
     """Compile a flat straight-line output decoder for ``self.result_spec``."""

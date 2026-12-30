@@ -27,10 +27,14 @@ import numpy as np
 from .. import prims
 from ..lib.ragged_lib import segmented_reduce
 from ..ragged import RaggedArray
-from .registry import core_op
+from .registry import PrewarmSpec, core_op
 
 
-@core_op(policy="outlined", op_id="radix_argsort")
+@core_op(
+  policy="outlined",
+  op_id="radix_argsort",
+  prewarm_specs=(PrewarmSpec((("*", 1),), targets=("cpu", "cuda")),),
+)
 def core_radix_argsort(x):
   """Shape-polymorphic stable 1-D radix argsort over arbitrary strided numeric arrays."""
   if x.shape[0] == 0:
@@ -38,7 +42,11 @@ def core_radix_argsort(x):
   return np.argsort(x, kind="stable")
 
 
-@core_op(policy="outlined", op_id="mat_all_finite")
+@core_op(
+  policy="outlined",
+  op_id="mat_all_finite",
+  prewarm_specs=(PrewarmSpec((("*", 2),), targets=("cpu", "cuda", "metal")),),
+)
 def core_mat_all_finite(a):
   """Shape-polymorphic 2-D strided finiteness check returning ``True`` iff every element is finite."""
   if a.shape[0] == 0 or a.shape[1] == 0:
@@ -46,7 +54,11 @@ def core_mat_all_finite(a):
   return bool(np.all(np.isfinite(a)))
 
 
-@core_op(policy="outlined", op_id="group_index")
+@core_op(
+  policy="outlined",
+  op_id="group_index",
+  prewarm_specs=(PrewarmSpec((("*", 1),), targets=("cpu",)),),
+)
 def core_group_index(keys):
   """Shape-polymorphic key indexing returning ``(unique_keys, group_ids, counts)``.
 
@@ -75,7 +87,12 @@ def core_online_lse(x):
   return np.squeeze(m_safe, axis=-1) + np.log(s)
 
 
-@core_op(policy="adaptive", op_id="segmented_sum", max_inline_ops=4)
+@core_op(
+  policy="adaptive",
+  op_id="segmented_sum",
+  max_inline_ops=4,
+  prewarm_specs=(PrewarmSpec((("*", 1), ("int64", 1)), targets=("cpu",)),),
+)
 def core_segmented_sum(values, offsets, op=prims.add, init=None):
   """Adaptive CSR segmented reduction (defaults to additive sum, accepts any user combiner ``op``).
 

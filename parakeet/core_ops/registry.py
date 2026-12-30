@@ -18,15 +18,21 @@ and declares an explicit lowering policy:
 from __future__ import annotations
 
 import ast
+import builtins
 import ctypes
+import dis
+import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
+import struct
+import sys
 import threading
 import types as pytypes
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,22 +40,36 @@ from typing import Any
 import numpy as np
 
 from ..backends import blas, runtime_c, toolchain
-from ..backends.device import DeviceArray
+from ..backends.device import DeviceArray, decode_runtime_error
 from ..compilation import (
   get_core_op_stats,
   record_core_op_event,
   reset_core_op_stats,
 )
 from ..config import config, normalize_backend
-from ..ndtypes import Bool, BufType, Float64, Int64, ScalarType, from_dtype
+from ..errors import SourceLocation, UnsupportedError
+from ..ndtypes import Bool, BufType, Float64, Int64, ScalarType, StaticInt, from_dtype
 from ..syntax import ir, ops
 from ..syntax.ir import Alloc, Assign, Const, Expr, Load, Null, RtCall, Store, Var
 from ..syntax.ops import ONE, ZERO, I, cast, cmp
 from ..syntax.values import ArrayVal, PyFunc, Root
 from ..target import TargetProfile
 
-CORE_OP_ABI_VER = "core_op_abi_v1"
+CORE_OP_ABI_VER = "core_op_abi_v2"
 _VALID_POLICIES = frozenset({"outlined", "inline", "adaptive"})
+_PREWARM_TARGET_ALIASES = {
+  "cpu": "cpu",
+  "c": "cpu",
+  "multicore": "cpu",
+  "threads": "cpu",
+  "openmp": "cpu",
+  "gcd": "cpu",
+  "cuda": "cuda",
+  "metal": "metal",
+}
+_VALID_PREWARM_TARGETS = frozenset({"cpu", "cuda", "metal"})
+_UNTRACKABLE_BUILTINS = frozenset({"eval", "exec", "globals", "locals", "vars", "__import__"})
+_KNOWN_STDLIB_MODULES = frozenset({"builtins", "functools", "itertools", "math", "numpy", "operator", "typing"})
 _COARSE_OP_TYPES = (
   ir.IndexMap,
   ir.IndexTile,
@@ -83,28 +103,584 @@ def _sanitize_token(text: str) -> str:
   return cleaned or "op"
 
 
-def _callable_source_sha(fn: Callable) -> str:
-  """Compute a deterministic content SHA for a Python callable or Parakeet primitive."""
-  h = hashlib.sha256()
-  h.update(type(fn).__qualname__.encode("utf-8"))
-  h.update(b"\0")
-  name = getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None) or repr(fn)
-  h.update(str(name).encode("utf-8"))
-  h.update(b"\0")
-  raw = getattr(fn, "__parakeet_fn__", fn)
-  if isinstance(raw, pytypes.FunctionType):
-    try:
-      src = inspect.getsource(raw)
-      h.update(src.encode("utf-8"))
-    except (OSError, TypeError):
-      code = raw.__code__
-      h.update(code.co_code)
-      h.update(repr(code.co_consts).encode("utf-8"))
-      h.update(repr(code.co_names).encode("utf-8"))
-      h.update(repr(code.co_varnames).encode("utf-8"))
+def _normalize_prewarm_target(raw_target: Any) -> str:
+  if not isinstance(raw_target, str):
+    raise ValueError(f"unsupported prewarm_core target {raw_target!r}; expected 'cpu', 'cuda', or 'metal'")
+  tgt = _PREWARM_TARGET_ALIASES.get(raw_target.strip().lower())
+  if tgt is None:
+    raise ValueError(f"unsupported prewarm_core target {raw_target!r}; expected 'cpu', 'cuda', or 'metal'")
+  return tgt
+
+
+@dataclass(frozen=True)
+class _DepFingerprint:
+  """Transitive dependency digest and cacheability assessment for a callable."""
+
+  sha: str
+  trackable: bool
+  globals_map: dict[int, tuple[str, str | None]]
+  visited_fn_ids: frozenset[int]
+
+
+def _is_known_module_name(mod_name: str | None) -> bool:
+  if not mod_name:
+    return False
+  return mod_name in _KNOWN_STDLIB_MODULES or mod_name.startswith(("numpy.", "parakeet."))
+
+
+def _hash_scalar_value(h: hashlib._Hash, val: Any) -> None:
+  if val is None:
+    h.update(b"N\0")
+  elif val is Ellipsis:
+    h.update(b"E\0")
+  elif isinstance(val, (bool, np.bool_)):
+    h.update(b"B1\0" if bool(val) else b"B0\0")
+  elif isinstance(val, (int, np.integer)):
+    h.update(f"I{type(val).__qualname__}:{int(val)}\0".encode())
+  elif isinstance(val, (float, np.floating)):
+    fv = float(val)
+    h.update(f"F{type(val).__qualname__}:".encode())
+    if math.isnan(fv):
+      h.update(b"nan\0")
+    else:
+      h.update(struct.pack("!d", fv))
+      h.update(b"\0")
+  elif isinstance(val, (complex, np.complexfloating)):
+    h.update(f"C{type(val).__qualname__}:".encode())
+    _hash_scalar_value(h, float(val.real))
+    _hash_scalar_value(h, float(val.imag))
+  elif isinstance(val, str):
+    h.update(b"S")
+    h.update(val.encode("utf-8"))
+    h.update(b"\0")
+  elif isinstance(val, bytes):
+    h.update(b"Y")
+    h.update(val)
+    h.update(b"\0")
   else:
-    h.update(repr(raw).encode("utf-8"))
-  return h.hexdigest()[:20]
+    h.update(f"U{type(val).__qualname__}\0".encode())
+
+
+def _hash_code_const(h: hashlib._Hash, const: Any) -> bool:
+  """Hash a single entry from ``code.co_consts`` without memory addresses."""
+  if const is None or const is Ellipsis or isinstance(const, (bool, int, float, complex, str, bytes)):
+    _hash_scalar_value(h, const)
+    return True
+  if isinstance(const, tuple):
+    h.update(b"T(")
+    ok = True
+    for item in const:
+      ok = _hash_code_const(h, item) and ok
+    h.update(b")")
+    return ok
+  if isinstance(const, frozenset):
+    h.update(b"Z(")
+    ok = True
+    parts: list[bytes] = []
+    for item in const:
+      sub = hashlib.sha256()
+      ok = _hash_code_const(sub, item) and ok
+      parts.append(sub.digest())
+    for digest in sorted(parts):
+      h.update(digest)
+    h.update(b")")
+    return ok
+  if isinstance(const, pytypes.CodeType):
+    return _hash_code_object(h, const)
+  h.update(f"const_other:{type(const).__qualname__}\0".encode())
+  return False
+
+
+def _hash_code_object(h: hashlib._Hash, code: pytypes.CodeType) -> bool:
+  """Deterministically hash a code object (ignoring filenames, line numbers, and addresses)."""
+  h.update(b"code\0")
+  h.update(code.co_code)
+  h.update(b"\0")
+  meta = (
+    code.co_argcount,
+    code.co_posonlyargcount,
+    code.co_kwonlyargcount,
+    code.co_flags,
+    code.co_varnames,
+    code.co_names,
+    code.co_freevars,
+    code.co_cellvars,
+  )
+  h.update(repr(meta).encode("utf-8"))
+  h.update(b"\0")
+  ok = True
+  for const in code.co_consts:
+    ok = _hash_code_const(h, const) and ok
+  return ok
+
+
+def _collect_code_globals(code: pytypes.CodeType) -> set[str]:
+  """Collect all global names loaded by ``code`` and any nested code objects."""
+  names: set[str] = set()
+  stack: list[pytypes.CodeType] = [code]
+  while stack:
+    cur = stack.pop()
+    for instr in dis.get_instructions(cur):
+      if instr.opname in ("LOAD_GLOBAL", "LOAD_NAME") and isinstance(instr.argval, str):
+        names.add(instr.argval)
+    for const in cur.co_consts:
+      if isinstance(const, pytypes.CodeType):
+        stack.append(const)
+  return names
+
+
+def _extract_ast_global_refs(
+  fn_node: ast.AST, global_names: set[str]
+) -> tuple[set[str], dict[str, set[tuple[str, ...]]], bool]:
+  """Extract bare global uses and attribute chains rooted at globals from ``fn_node``."""
+  bare_uses: set[str] = set()
+  attr_chains: dict[str, set[tuple[str, ...]]] = {}
+  ast_trackable = True
+
+  def _visit(node: ast.AST) -> None:
+    nonlocal ast_trackable
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+      ast_trackable = False
+      return
+    if isinstance(node, ast.Call):
+      if isinstance(node.func, ast.Name) and node.func.id == "getattr" and "getattr" in global_names:
+        if len(node.args) < 2 or not (isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
+          ast_trackable = False
+    if isinstance(node, ast.Attribute):
+      chain: list[str] = []
+      cur: ast.AST = node
+      while isinstance(cur, ast.Attribute):
+        chain.append(cur.attr)
+        cur = cur.value
+      if isinstance(cur, ast.Name) and cur.id in global_names:
+        chain.reverse()
+        attr_chains.setdefault(cur.id, set()).add(tuple(chain))
+        return
+      _visit(cur)
+      return
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+      if node.id in global_names:
+        bare_uses.add(node.id)
+      return
+    for child in ast.iter_child_nodes(node):
+      _visit(child)
+
+  _visit(fn_node)
+  return bare_uses, attr_chains, ast_trackable
+
+
+def _hash_sig_key(h: hashlib._Hash, key: tuple) -> bool:
+  """Deterministically hash a ``signature.classify`` key for global scalar/array types."""
+  tag = key[0]
+  if tag == "s":
+    t: ScalarType = key[1]
+    h.update(f"ks:{t.name}:{int(t.weak)}\0".encode())
+    return True
+  if tag == "a":
+    t = key[1]
+    rank = int(key[2])
+    layout = key[3]
+    ones = key[4]
+    h.update(f"ka:{t.name}:{rank}:{layout!r}:{ones!r}".encode())
+    if len(key) > 5:
+      h.update(f":{key[5]!r}".encode())
+    h.update(b"\0")
+    return True
+  if tag == "c":
+    t = key[1]
+    h.update(f"kc:{t.name}:{int(t.weak)}:".encode())
+    _hash_scalar_value(h, key[2])
+    return True
+  if tag == "n":
+    h.update(b"kn\0")
+    return True
+  if tag == "e":
+    h.update(b"ke\0")
+    return True
+  if tag == "str":
+    h.update(b"kstr:")
+    h.update(str(key[1]).encode("utf-8"))
+    h.update(b"\0")
+    return True
+  if tag == "t":
+    h.update(b"kt(")
+    ok = True
+    for item in key[1:]:
+      ok = _hash_sig_key(h, item) and ok
+    h.update(b")")
+    return ok
+  return False
+
+
+def _fingerprint_callable_deps(root: Any) -> _DepFingerprint:
+  """Recursively fingerprint a callable and its transitive global/closure dependencies.
+
+  Returns ``_DepFingerprint(sha, trackable, globals_map)``. When ``trackable`` is
+  ``False``, callers must decline persistent disk caching so stale code cannot be
+  reused across processes.
+  """
+  from .. import lib, prims
+  from ..frontend import signature as sig
+  from ..frontend.source import get_source
+
+  active: set[int] = set()
+  memo: dict[tuple[int, bool], tuple[str, bool]] = {}
+  globals_map: dict[int, tuple[str, str | None]] = {}
+  visited_fn_ids: set[int] = set()
+
+  raw_root = root.fn if getattr(root, "__parakeet_core_op__", False) else getattr(root, "__parakeet_fn__", root)
+  if isinstance(raw_root, pytypes.FunctionType):
+    globals_map[id(raw_root.__globals__)] = ("self", None)
+
+  def _register_fn_globals(fn: pytypes.FunctionType) -> None:
+    gid = id(fn.__globals__)
+    if gid in globals_map:
+      return
+    mod_name = fn.__module__
+    mod = sys.modules.get(mod_name) if isinstance(mod_name, str) else None
+    if mod is not None and getattr(mod, "__dict__", None) is fn.__globals__:
+      globals_map[gid] = ("module", mod_name)
+
+  def _fp_function(fn: pytypes.FunctionType) -> tuple[str, bool]:
+    visited_fn_ids.add(id(fn))
+    if fn in sig.STAGED or lib.lookup(fn) is not None or getattr(fn, "__parakeet_lib_fn__", False):
+      h = hashlib.sha256()
+      h.update(f"staged_fn:{fn.__module__}:{fn.__qualname__}\0".encode())
+      return h.hexdigest(), True
+
+    oid = id(fn)
+    if oid in active:
+      h = hashlib.sha256()
+      h.update(f"cycle_fn:{fn.__module__}:{fn.__qualname__}\0".encode())
+      return h.hexdigest(), True
+    cached = memo.get((oid, False))
+    if cached is not None:
+      return cached
+
+    active.add(oid)
+    try:
+      _register_fn_globals(fn)
+      h = hashlib.sha256()
+      trackable = True
+      h.update(b"pyfn\0")
+      h.update(str(fn.__qualname__).encode("utf-8"))
+      h.update(b"\0")
+
+      trackable = _hash_code_object(h, fn.__code__) and trackable
+
+      fn_node: ast.AST | None = None
+      try:
+        fn_src = get_source(fn)
+        fn_node = fn_src.node
+        h.update(b"ast\0")
+        h.update(ast.dump(fn_node, include_attributes=False).encode("utf-8"))
+        h.update(b"\0")
+      except (UnsupportedError, OSError, TypeError, SyntaxError):
+        # Cannot reliably inspect source/AST -> decline persistent disk reuse.
+        h.update(b"no_source\0")
+        trackable = False
+
+      if fn.__defaults__:
+        h.update(b"defs\0")
+        for default_val in fn.__defaults__:
+          sub_sha, sub_ok = _fp_value(default_val, as_global=False)
+          h.update(sub_sha.encode("ascii"))
+          trackable = trackable and sub_ok
+      if fn.__kwdefaults__:
+        h.update(b"kwdefs\0")
+        for k in sorted(fn.__kwdefaults__.keys()):
+          h.update(k.encode("utf-8"))
+          h.update(b"=")
+          sub_sha, sub_ok = _fp_value(fn.__kwdefaults__[k], as_global=False)
+          h.update(sub_sha.encode("ascii"))
+          trackable = trackable and sub_ok
+
+      if fn.__code__.co_freevars:
+        h.update(b"closure\0")
+        cells = fn.__closure__ or ()
+        for cname, cell in zip(fn.__code__.co_freevars, cells):
+          h.update(cname.encode("utf-8"))
+          h.update(b":")
+          try:
+            cval = cell.cell_contents
+          except ValueError:
+            h.update(b"unbound\0")
+            continue
+          sub_sha, sub_ok = _fp_value(cval, as_global=False)
+          h.update(sub_sha.encode("ascii"))
+          trackable = trackable and sub_ok
+
+      global_names = _collect_code_globals(fn.__code__)
+      if fn_node is not None:
+        bare_uses, attr_chains, ast_ok = _extract_ast_global_refs(fn_node, global_names)
+        trackable = trackable and ast_ok
+      else:
+        bare_uses = set(global_names)
+        attr_chains = {}
+
+      g = fn.__globals__
+      is_parakeet_lib = bool(g.get("__parakeet_lib__"))
+      bdict = builtins.__dict__
+      h.update(b"globals\0")
+      for gname in sorted(global_names):
+        h.update(gname.encode("utf-8"))
+        h.update(b":")
+        if gname in g:
+          obj = g[gname]
+          if gname in _UNTRACKABLE_BUILTINS and obj is bdict.get(gname):
+            h.update(b"dynamic_builtin\0")
+            trackable = False
+            continue
+          if isinstance(obj, pytypes.ModuleType):
+            if gname in bare_uses:
+              sub_sha, sub_ok = _fp_value(obj, as_global=True)
+              h.update(sub_sha.encode("ascii"))
+              trackable = trackable and sub_ok
+            chains = sorted(attr_chains.get(gname, ()))
+            if not chains and gname not in bare_uses and not _is_known_module_name(obj.__name__):
+              h.update(b"untracked_mod\0")
+              trackable = False
+            for chain in chains:
+              h.update(b"attr:")
+              h.update(".".join(chain).encode("utf-8"))
+              h.update(b"=")
+              cur: Any = obj
+              missing = False
+              for attr in chain:
+                try:
+                  cur = getattr(cur, attr)
+                except AttributeError:
+                  missing = True
+                  break
+                if not isinstance(cur, (pytypes.ModuleType, type)):
+                  break
+              if missing:
+                h.update(b"missing\0")
+              else:
+                sub_sha, sub_ok = _fp_value(cur, as_global=False)
+                h.update(sub_sha.encode("ascii"))
+                trackable = trackable and sub_ok
+          else:
+            sub_sha, sub_ok = _fp_value(obj, as_global=not is_parakeet_lib)
+            h.update(sub_sha.encode("ascii"))
+            trackable = trackable and sub_ok
+            if isinstance(obj, type) and gname in attr_chains:
+              for chain in sorted(attr_chains[gname]):
+                h.update(b"clsattr:")
+                h.update(".".join(chain).encode("utf-8"))
+                h.update(b"=")
+                cur = obj
+                missing = False
+                for attr in chain:
+                  try:
+                    cur = inspect.getattr_static(cur, attr) if isinstance(cur, type) else getattr(cur, attr)
+                  except AttributeError:
+                    missing = True
+                    break
+                  if isinstance(cur, (staticmethod, classmethod)):
+                    cur = cur.__func__
+                  if not isinstance(cur, (pytypes.ModuleType, type)):
+                    break
+                if missing:
+                  h.update(b"missing\0")
+                else:
+                  sub_sha, sub_ok = _fp_value(cur, as_global=False)
+                  h.update(sub_sha.encode("ascii"))
+                  trackable = trackable and sub_ok
+        elif gname in bdict:
+          if gname in _UNTRACKABLE_BUILTINS:
+            h.update(b"dynamic_builtin\0")
+            trackable = False
+          else:
+            h.update(b"builtin\0")
+        else:
+          h.update(b"unbound_global\0")
+
+      res = (h.hexdigest(), trackable)
+      memo[(oid, False)] = res
+      return res
+    finally:
+      active.discard(oid)
+
+  def _fp_value(obj: Any, *, as_global: bool) -> tuple[str, bool]:
+    h = hashlib.sha256()
+    if obj is None or obj is Ellipsis or isinstance(obj, (str, bytes)):
+      _hash_scalar_value(h, obj)
+      return h.hexdigest(), True
+    if isinstance(obj, (bool, int, float, np.generic)):
+      if as_global:
+        leaves: list = []
+        try:
+          k = sig.classify(obj, leaves)
+        except Exception:  # noqa: BLE001
+          return h.hexdigest(), False
+        ok = _hash_sig_key(h, k)
+        return h.hexdigest(), ok
+      _hash_scalar_value(h, obj)
+      return h.hexdigest(), True
+    if isinstance(obj, complex):
+      _hash_scalar_value(h, obj)
+      return h.hexdigest(), True
+    if isinstance(obj, np.ndarray):
+      if as_global:
+        leaves = []
+        try:
+          k = sig.classify(obj, leaves)
+        except Exception:  # noqa: BLE001
+          return h.hexdigest(), False
+        ok = _hash_sig_key(h, k)
+        if not obj.flags.writeable and obj.ndim == 1 and 1 <= obj.shape[0] <= 65536:
+          h.update(f"ro_len:{obj.shape[0]}\0".encode())
+        return h.hexdigest(), ok
+      # Constant / default ndarray: cannot guarantee immutability if writeable.
+      if not obj.flags.writeable:
+        h.update(f"ro_arr:{obj.dtype.str}:{obj.shape!r}:".encode())
+        h.update(np.ascontiguousarray(obj).tobytes())
+        return h.hexdigest(), True
+      return h.hexdigest(), False
+    if getattr(obj, "__parakeet_core_op__", False):
+      h.update(f"core_op:{obj.op_id}:{obj.policy}:{obj.max_inline_ops}\0".encode())
+      sub_sha, sub_ok = _fp_function(obj.fn)
+      h.update(sub_sha.encode("ascii"))
+      return h.hexdigest(), sub_ok
+    if hasattr(obj, "__parakeet_fn__") and isinstance(obj.__parakeet_fn__, pytypes.FunctionType):
+      h.update(b"parakeet_fn\0")
+      sub_sha, sub_ok = _fp_function(obj.__parakeet_fn__)
+      h.update(sub_sha.encode("ascii"))
+      return h.hexdigest(), sub_ok
+    if isinstance(obj, pytypes.FunctionType):
+      return _fp_function(obj)
+    if isinstance(obj, functools.partial):
+      h.update(b"partial\0")
+      sub_sha, ok = _fp_value(obj.func, as_global=False)
+      h.update(sub_sha.encode("ascii"))
+      for a in obj.args:
+        a_sha, a_ok = _fp_value(a, as_global=False)
+        h.update(a_sha.encode("ascii"))
+        ok = ok and a_ok
+      for k in sorted((obj.keywords or {}).keys()):
+        h.update(k.encode("utf-8"))
+        h.update(b"=")
+        v_sha, v_ok = _fp_value(obj.keywords[k], as_global=False)
+        h.update(v_sha.encode("ascii"))
+        ok = ok and v_ok
+      return h.hexdigest(), ok
+    if isinstance(obj, pytypes.MethodType):
+      h.update(b"method\0")
+      f_sha, f_ok = _fp_value(obj.__func__, as_global=False)
+      s_sha, s_ok = _fp_value(obj.__self__, as_global=False)
+      h.update(f_sha.encode("ascii"))
+      h.update(s_sha.encode("ascii"))
+      return h.hexdigest(), f_ok and s_ok
+    if (
+      isinstance(obj, (prims.UFunc, np.ufunc, pytypes.BuiltinFunctionType, pytypes.BuiltinMethodType))
+      or getattr(obj, "__parakeet_lib_fn__", False)
+      or lib.lookup(obj) is not None
+    ):
+      ident = (
+        type(obj).__module__,
+        type(obj).__qualname__,
+        getattr(obj, "name", None) or getattr(obj, "__name__", None) or repr(obj),
+      )
+      h.update(f"builtin_op:{ident!r}\0".encode())
+      return h.hexdigest(), True
+    if isinstance(obj, ScalarType):
+      h.update(f"scalar_type:{obj.name}:{int(obj.weak)}\0".encode())
+      return h.hexdigest(), True
+    if isinstance(obj, np.dtype):
+      h.update(f"np_dtype:{obj.str}\0".encode())
+      return h.hexdigest(), True
+    if isinstance(obj, type):
+      if _is_known_module_name(obj.__module__):
+        h.update(f"known_type:{obj.__module__}:{obj.__qualname__}\0".encode())
+        fields = getattr(obj, "__dataclass_fields__", None)
+        if isinstance(fields, dict):
+          h.update(repr(tuple(fields.keys())).encode("utf-8"))
+        return h.hexdigest(), True
+      oid = id(obj)
+      if oid in active:
+        h.update(f"cycle_cls:{obj.__module__}:{obj.__qualname__}\0".encode())
+        return h.hexdigest(), True
+      cached = memo.get((oid, False))
+      if cached is not None:
+        return cached
+      active.add(oid)
+      try:
+        h.update(f"user_cls:{obj.__qualname__}\0".encode())
+        ok = True
+        try:
+          src = inspect.getsource(obj)
+          h.update(src.encode("utf-8"))
+        except (OSError, TypeError):
+          ok = False
+        for attr_name in sorted(obj.__dict__.keys()):
+          if attr_name in (
+            "__dict__",
+            "__weakref__",
+            "__doc__",
+            "__module__",
+            "__firstlineno__",
+            "__static_attributes__",
+          ):
+            continue
+          raw_attr = obj.__dict__[attr_name]
+          if isinstance(raw_attr, (staticmethod, classmethod)):
+            raw_attr = raw_attr.__func__
+          elif isinstance(raw_attr, property):
+            raw_attr = raw_attr.fget
+          if isinstance(raw_attr, pytypes.FunctionType):
+            m_sha, m_ok = _fp_function(raw_attr)
+            h.update(attr_name.encode("utf-8"))
+            h.update(m_sha.encode("ascii"))
+            ok = ok and m_ok
+        res = (h.hexdigest(), ok)
+        memo[(oid, False)] = res
+        return res
+      finally:
+        active.discard(oid)
+    if isinstance(obj, tuple):
+      h.update(b"tuple(")
+      ok = True
+      for item in obj:
+        i_sha, i_ok = _fp_value(item, as_global=False)
+        h.update(i_sha.encode("ascii"))
+        ok = ok and i_ok
+      h.update(b")")
+      return h.hexdigest(), ok
+    if isinstance(obj, frozenset):
+      h.update(b"frozenset(")
+      ok = True
+      parts: list[str] = []
+      for item in obj:
+        i_sha, i_ok = _fp_value(item, as_global=False)
+        parts.append(i_sha)
+        ok = ok and i_ok
+      for p in sorted(parts):
+        h.update(p.encode("ascii"))
+      h.update(b")")
+      return h.hexdigest(), ok
+    if isinstance(obj, pytypes.ModuleType):
+      if _is_known_module_name(obj.__name__):
+        h.update(f"known_mod:{obj.__name__}\0".encode())
+        return h.hexdigest(), True
+      h.update(f"user_mod:{obj.__name__}\0".encode())
+      return h.hexdigest(), False
+    # Mutable containers, custom object instances, or opaque callables cannot be reliably fingerprinted.
+    h.update(f"opaque:{type(obj).__module__}:{type(obj).__qualname__}\0".encode())
+    return h.hexdigest(), False
+
+  root_sha, root_ok = _fp_value(root, as_global=False)
+  return _DepFingerprint(
+    sha=root_sha[:24],
+    trackable=root_ok,
+    globals_map=globals_map,
+    visited_fn_ids=frozenset(visited_fn_ids),
+  )
+
+
+def _callable_source_sha(fn: Callable) -> str:
+  """Compute a deterministic transitive content SHA for a Python callable or Parakeet primitive."""
+  return _fingerprint_callable_deps(fn).sha[:20]
 
 
 def _short_dtype_tag(dtypes: tuple[tuple, ...]) -> str:
@@ -282,6 +858,442 @@ def _deserialize_results_plan(data: list[list]) -> list[tuple]:
   return out
 
 
+def _serialize_errors(errors: Sequence[ir.ErrorInfo]) -> list[dict[str, Any]]:
+  out: list[dict[str, Any]] = []
+  for err in errors:
+    loc = err.loc
+    out.append(
+      {
+        "exc": str(err.exc),
+        "fmt": str(err.fmt),
+        "loc": None
+        if loc is None
+        else {
+          "filename": str(loc.filename),
+          "lineno": int(loc.lineno),
+          "col": int(loc.col),
+          "end_col": None if loc.end_col is None else int(loc.end_col),
+          "function": str(loc.function),
+        },
+      }
+    )
+  return out
+
+
+def _deserialize_errors(data: list[dict[str, Any]]) -> tuple[ir.ErrorInfo, ...]:
+  out: list[ir.ErrorInfo] = []
+  for item in data:
+    raw_loc = item.get("loc")
+    loc = (
+      None
+      if raw_loc is None
+      else SourceLocation(
+        filename=str(raw_loc["filename"]),
+        lineno=int(raw_loc["lineno"]),
+        col=int(raw_loc.get("col", 0)),
+        end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
+        function=str(raw_loc.get("function", "?")),
+      )
+    )
+    out.append(ir.ErrorInfo(exc=str(item["exc"]), fmt=str(item["fmt"]), loc=loc))
+  return tuple(out)
+
+
+@dataclass(frozen=True)
+class CoreOpImplicitSpec:
+  """Persisted descriptor for a global implicit referenced by an outlined ``@core_op``."""
+
+  owner_kind: str  # "self" | "module"
+  owner_module: str | None
+  name: str
+  type_key: tuple
+  has_runtime_leaf: bool
+
+
+def _count_runtime_leaves(key: tuple) -> int:
+  tag = key[0]
+  if tag in ("s", "a"):
+    return 1
+  if tag == "r":
+    return 3
+  if tag == "rec":
+    return _count_runtime_leaves(key[2])
+  if tag in ("t", "sl", "bm", "partial"):
+    return sum(_count_runtime_leaves(k) for k in key[1:])
+  if tag == "fn" and isinstance(key[3], tuple):
+    total = sum(_count_runtime_leaves(k) for _, k in key[3])
+    if len(key) > 4:
+      total += sum(_count_runtime_leaves(k) for k in key[4])
+      total += sum(_count_runtime_leaves(k) for _, k in key[5])
+    return total
+  return 0
+
+
+def _has_static_key(key: tuple) -> bool:
+  tag = key[0]
+  if tag == "c":
+    return True
+  if tag == "s":
+    return isinstance(key[1], StaticInt)
+  if tag == "a":
+    return len(key) > 5
+  if tag == "rec":
+    return _has_static_key(key[2])
+  if tag in ("t", "sl", "bm", "partial"):
+    return any(_has_static_key(k) for k in key[1:])
+  if tag == "fn" and isinstance(key[3], tuple):
+    if any(_has_static_key(k) for _, k in key[3]):
+      return True
+    if len(key) > 4:
+      if any(_has_static_key(k) for k in key[4]):
+        return True
+      if any(_has_static_key(k) for _, k in key[5]):
+        return True
+  return False
+
+
+def _serialize_implicit_type_key(key: tuple) -> list:
+  tag = key[0]
+  if tag == "identity":
+    return ["identity"]
+  if tag == "s":
+    t: ScalarType = key[1]
+    return ["s", t.name, bool(t.weak)]
+  if tag == "a":
+    t = key[1]
+    rank = int(key[2])
+    layout = key[3]
+    if isinstance(layout, str):
+      ser_layout: Any = layout
+    else:
+      lkind, larg = layout
+      ser_layout = [lkind, list(larg) if isinstance(larg, tuple) else int(larg)]
+    ones = [bool(b) for b in key[4]]
+    return ["a", t.name, rank, ser_layout, ones]
+  raise TypeError(f"unsupported core_op implicit type_key {key!r}")
+
+
+def _deserialize_implicit_type_key(data: list) -> tuple:
+  tag = data[0]
+  if tag == "identity":
+    return ("identity",)
+  if tag == "s":
+    return ("s", ScalarType(data[1], bool(data[2])))
+  if tag == "a":
+    elt = ScalarType(data[1], False)
+    rank = int(data[2])
+    raw_layout = data[3]
+    if isinstance(raw_layout, str):
+      layout: Any = raw_layout
+    else:
+      lkind, larg = raw_layout
+      layout = (lkind, tuple(int(x) for x in larg) if isinstance(larg, list) else int(larg))
+    ones = tuple(bool(b) for b in data[4])
+    return ("a", elt, rank, layout, ones)
+  raise ValueError(f"unknown serialized implicit type_key tag {tag!r}")
+
+
+def _serialize_implicit_specs(specs: Sequence[CoreOpImplicitSpec]) -> list[dict[str, Any]]:
+  return [
+    {
+      "owner_kind": s.owner_kind,
+      "owner_module": s.owner_module,
+      "name": s.name,
+      "type_key": _serialize_implicit_type_key(s.type_key),
+      "has_runtime_leaf": bool(s.has_runtime_leaf),
+    }
+    for s in specs
+  ]
+
+
+def _deserialize_implicit_specs(data: list[dict[str, Any]]) -> tuple[CoreOpImplicitSpec, ...]:
+  out: list[CoreOpImplicitSpec] = []
+  for item in data:
+    owner_kind = str(item["owner_kind"])
+    if owner_kind not in ("self", "module"):
+      raise ValueError(f"unknown implicit owner_kind {owner_kind!r}")
+    out.append(
+      CoreOpImplicitSpec(
+        owner_kind=owner_kind,
+        owner_module=None if item.get("owner_module") is None else str(item["owner_module"]),
+        name=str(item["name"]),
+        type_key=_deserialize_implicit_type_key(item["type_key"]),
+        has_runtime_leaf=bool(item["has_runtime_leaf"]),
+      )
+    )
+  return tuple(out)
+
+
+def _resolve_implicit_globals(op: CoreOp, imp_spec: CoreOpImplicitSpec) -> dict[str, Any] | None:
+  if imp_spec.owner_kind == "self":
+    return op.fn.__globals__
+  if imp_spec.owner_kind == "module" and imp_spec.owner_module:
+    mod = sys.modules.get(imp_spec.owner_module)
+    if mod is not None:
+      return getattr(mod, "__dict__", None)
+  return None
+
+
+def _extract_implicit_specs(
+  op: CoreOp,
+  implicits: Sequence[Any],
+  globals_map: dict[int, tuple[str, str | None]],
+  visited_fn_ids: frozenset[int],
+) -> tuple[tuple[CoreOpImplicitSpec, ...], bool, bool]:
+  """Inspect ``elaborated.implicits`` and return ``(specs, can_outline, can_persist)``."""
+  specs: list[CoreOpImplicitSpec] = []
+  can_persist = True
+  self_gid = id(op.fn.__globals__)
+
+  for imp in implicits:
+    if imp.static or _has_static_key(imp.type_key):
+      return (), False, False
+    n_leaves = _count_runtime_leaves(imp.type_key)
+    key = imp.key
+    if isinstance(key, tuple) and len(key) == 3 and key[0] == "global":
+      _, g_id, name = key
+      owner = globals_map.get(g_id)
+      if owner is None:
+        if g_id == self_gid:
+          owner = ("self", None)
+        else:
+          can_persist = False
+          getter = imp.getter
+          if (
+            isinstance(getter, pytypes.FunctionType)
+            and getter.__defaults__
+            and isinstance(getter.__defaults__[0], dict)
+          ):
+            g = getter.__defaults__[0]
+            mod_name = g.get("__name__")
+            if isinstance(mod_name, str) and getattr(sys.modules.get(mod_name), "__dict__", None) is g:
+              owner = ("module", mod_name)
+      if n_leaves == 0:
+        if owner is not None:
+          specs.append(CoreOpImplicitSpec(owner[0], owner[1], str(name), ("identity",), has_runtime_leaf=False))
+        else:
+          can_persist = False
+      elif n_leaves == 1 and owner is not None and imp.type_key[0] in ("s", "a"):
+        try:
+          _serialize_implicit_type_key(imp.type_key)
+        except TypeError:
+          return (), False, False
+        specs.append(CoreOpImplicitSpec(owner[0], owner[1], str(name), imp.type_key, has_runtime_leaf=True))
+      else:
+        return (), False, False
+    else:
+      if n_leaves > 0:
+        return (), False, False
+      if isinstance(key, tuple) and len(key) >= 2 and key[0] in ("default", "kwdefault"):
+        if key[1] not in visited_fn_ids:
+          can_persist = False
+      elif isinstance(key, tuple) and len(key) == 2 and key[0] == "const":
+        if not (imp.type_key and imp.type_key[0] == "fn" and key[1] in visited_fn_ids):
+          can_persist = False
+      else:
+        can_persist = False
+
+  return tuple(specs), True, can_persist
+
+
+@dataclass(frozen=True)
+class _ArrayArgSpec:
+  dtype: ScalarType | None  # None means wildcard ("*") expanded over prewarm_core dtypes
+  rank: int
+
+
+@dataclass(frozen=True)
+class _ScalarArgSpec:
+  dtype: ScalarType | None  # None means wildcard ("*") expanded over prewarm_core dtypes
+
+
+@dataclass(frozen=True)
+class PrewarmSpec:
+  """Declarative prewarm signature for a ``@core_op``.
+
+  Parameters
+  ----------
+  args : tuple
+      Positional argument descriptors. Each entry may be:
+
+      - ``(dtype, rank)`` for a strided array argument, where ``dtype`` is a
+        dtype name / NumPy dtype / :class:`~parakeet.ndtypes.ScalarType` or
+        ``"*"`` / ``None`` to expand across the ``dtypes`` passed to
+        :func:`~parakeet.prewarm_core`.
+      - ``("scalar", dtype)``, a ``ScalarType`` / NumPy dtype / Python scalar
+        type or sample scalar for a scalar argument.
+      - An ``np.ndarray`` sample (using its dtype and rank).
+      - A static value (``None``, ``str``, or non-closure callable).
+  kwargs : tuple of (str, Any), optional
+      Keyword argument descriptors in ``((name, spec), ...)`` form.
+  targets : tuple of str, optional
+      Subset of target families (``"cpu"``, ``"cuda"``, ``"metal"``) eligible
+      for this prewarm spec. ``None`` prewarms on all requested targets.
+  """
+
+  args: tuple[Any, ...]
+  kwargs: tuple[tuple[str, Any], ...] = ()
+  targets: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class _PrewarmRecipe:
+  param_names: tuple[str, ...]
+  dtypes_key: tuple[tuple, ...]
+  compile_arg_keys: tuple[tuple, ...]
+  static_content_extra: str
+  label: str
+  persist_disk: bool = True
+
+
+def _parse_dtype_or_wildcard(raw: Any) -> tuple[bool, ScalarType | None]:
+  if raw is None or raw == "*":
+    return True, None
+  if isinstance(raw, ScalarType):
+    return True, raw.strong
+  if raw is bool:
+    return True, Bool
+  if raw is int:
+    return True, Int64
+  if raw is float:
+    return True, Float64
+  if isinstance(raw, np.dtype) or (isinstance(raw, type) and issubclass(raw, np.generic)):
+    try:
+      return True, from_dtype(np.dtype(raw)).strong
+    except TypeError:
+      return False, None
+  if isinstance(raw, str):
+    try:
+      return True, from_dtype(np.dtype(raw)).strong
+    except TypeError:
+      return False, None
+  return False, None
+
+
+def _parse_prewarm_arg(raw: Any) -> Any:
+  if isinstance(raw, (_ArrayArgSpec, _ScalarArgSpec)):
+    return raw
+  if isinstance(raw, (np.ndarray, DeviceArray)):
+    return _ArrayArgSpec(from_dtype(raw.dtype).strong, int(raw.ndim))
+  if isinstance(raw, (tuple, list)) and len(raw) == 2:
+    first, second = raw
+    if first == "scalar":
+      ok, dt = _parse_dtype_or_wildcard(second)
+      if not ok:
+        raise ValueError(f"unsupported scalar dtype {second!r} in prewarm_specs")
+      return _ScalarArgSpec(dt)
+    if isinstance(second, int) and not isinstance(second, bool):
+      if second < 0:
+        raise ValueError(f"array rank in prewarm_specs must be non-negative, got {second}")
+      ok, dt = _parse_dtype_or_wildcard(first)
+      if not ok:
+        raise ValueError(f"unsupported dtype {first!r} in prewarm_specs")
+      return _ArrayArgSpec(dt, int(second))
+  if isinstance(raw, ScalarType):
+    return _ScalarArgSpec(raw.strong)
+  if raw is bool:
+    return _ScalarArgSpec(Bool)
+  if raw is int:
+    return _ScalarArgSpec(Int64)
+  if raw is float:
+    return _ScalarArgSpec(Float64)
+  if isinstance(raw, np.dtype) or (isinstance(raw, type) and issubclass(raw, np.generic)):
+    return _ScalarArgSpec(from_dtype(np.dtype(raw)).strong)
+  if isinstance(raw, (bool, np.bool_)):
+    return _ScalarArgSpec(Bool)
+  if isinstance(raw, (int, np.integer)):
+    elt = from_dtype(raw.dtype).strong if isinstance(raw, np.integer) else Int64
+    return _ScalarArgSpec(elt)
+  if isinstance(raw, (float, np.floating)):
+    elt = from_dtype(raw.dtype).strong if isinstance(raw, np.floating) else Float64
+    return _ScalarArgSpec(elt)
+  if raw is None or isinstance(raw, str):
+    return raw
+  if callable(raw) and not (isinstance(raw, pytypes.FunctionType) and raw.__closure__):
+    return raw
+  raise TypeError(f"unsupported prewarm_specs argument descriptor: {raw!r}")
+
+
+def _normalize_prewarm_spec_entry(sig_obj: inspect.Signature, entry: Any) -> PrewarmSpec:
+  raw_targets: Sequence[str] | None = None
+  raw_kwargs: dict[str, Any] = {}
+
+  if isinstance(entry, PrewarmSpec):
+    raw_args: Sequence[Any] = entry.args
+    raw_kwargs = dict(entry.kwargs)
+    raw_targets = entry.targets
+  elif isinstance(entry, dict):
+    bad_keys = set(entry.keys()) - {"args", "kwargs", "targets"}
+    if bad_keys:
+      raise ValueError(f"unsupported keys in prewarm_specs dict: {sorted(bad_keys)}")
+    args_val = entry.get("args", ())
+    if not isinstance(args_val, (tuple, list)):
+      raise TypeError("prewarm_specs dict 'args' must be a tuple or list")
+    raw_args = args_val
+    kw_val = entry.get("kwargs", {})
+    if not isinstance(kw_val, dict):
+      raise TypeError("prewarm_specs dict 'kwargs' must be a dict")
+    raw_kwargs = kw_val
+    raw_targets = entry.get("targets")
+  elif isinstance(entry, (tuple, list)):
+    # Single-array shorthand: ("float32", 1), (np.float32, 2), ("*", 1), etc.
+    if len(entry) == 2 and isinstance(entry[1], int) and not isinstance(entry[1], bool):
+      first, second = entry
+      if second < 0:
+        raise ValueError(f"array rank in prewarm_specs must be non-negative, got {second}")
+      ok, dt = _parse_dtype_or_wildcard(first)
+      if ok:
+        raw_args = (_ArrayArgSpec(dt, int(second)),)
+      elif isinstance(first, str):
+        raise ValueError(f"unsupported dtype {first!r} in prewarm_specs")
+      else:
+        raw_args = entry
+    elif len(entry) == 2 and entry[0] == "scalar":
+      raw_args = (_parse_prewarm_arg(entry),)
+    else:
+      raw_args = entry
+  elif isinstance(entry, (np.ndarray, DeviceArray)):
+    raw_args = (entry,)
+  else:
+    raise TypeError(f"unsupported prewarm_specs entry: {entry!r}")
+
+  norm_targets: tuple[str, ...] | None = None
+  if raw_targets is not None:
+    if isinstance(raw_targets, str) or not isinstance(raw_targets, Sequence):
+      raise TypeError("prewarm_specs targets must be a sequence of target names")
+    seen_t: list[str] = []
+    for t in raw_targets:
+      nt = _normalize_prewarm_target(t)
+      if nt not in seen_t:
+        seen_t.append(nt)
+    norm_targets = tuple(seen_t)
+
+  parsed_args = tuple(_parse_prewarm_arg(a) for a in raw_args)
+  parsed_kwargs = tuple((str(k), _parse_prewarm_arg(v)) for k, v in raw_kwargs.items())
+  # Validate eagerly that the spec binds cleanly to the decorated function's signature.
+  sig_obj.bind(*parsed_args, **dict(parsed_kwargs))
+  return PrewarmSpec(args=parsed_args, kwargs=parsed_kwargs, targets=norm_targets)
+
+
+def _normalize_prewarm_specs(
+  sig_obj: inspect.Signature,
+  policy: str,
+  prewarm_specs: Any,
+) -> tuple[tuple[PrewarmSpec, ...], Callable | None]:
+  if prewarm_specs is None:
+    return (), None
+  if callable(prewarm_specs):
+    if policy == "inline":
+      raise ValueError("@core_op with policy='inline' cannot declare prewarm_specs")
+    return (), prewarm_specs
+  if isinstance(prewarm_specs, (str, bytes)) or not isinstance(prewarm_specs, Sequence):
+    raise TypeError(f"prewarm_specs must be a sequence of specs or a callable, got {type(prewarm_specs).__name__}")
+  if policy == "inline" and len(prewarm_specs) > 0:
+    raise ValueError("@core_op with policy='inline' cannot declare prewarm_specs")
+  specs = tuple(_normalize_prewarm_spec_entry(sig_obj, item) for item in prewarm_specs)
+  return specs, None
+
+
 def _signed_i64_addr(addr: int) -> np.int64:
   return np.int64(ctypes.c_int64(addr).value)
 
@@ -303,6 +1315,8 @@ class CompiledCoreOp:
     results_plan: list[tuple],
     result_spec: tuple,
     backend_kind: str,
+    errors: Sequence[ir.ErrorInfo] = (),
+    implicit_specs: Sequence[CoreOpImplicitSpec] = (),
     spec=None,
     backend=None,
   ) -> None:
@@ -323,6 +1337,8 @@ class CompiledCoreOp:
     self.results_plan = results_plan
     self.result_spec = result_spec
     self.backend_kind = backend_kind
+    self.errors: tuple[ir.ErrorInfo, ...] = tuple(errors)
+    self.implicit_specs: tuple[CoreOpImplicitSpec, ...] = tuple(implicit_specs)
     self.spec = spec
     self.backend = backend
     self._trampoline = None
@@ -363,6 +1379,37 @@ class CompiledCoreOp:
   def get_dispatch_addr_i64(self) -> np.int64:
     """Stable getter used by ``Elaborator.implicit_value`` to supply the live function pointer."""
     return self._dispatch_addr_i64
+
+  def resolve_runtime_implicits(self, op: CoreOp) -> list[Any] | None:
+    """Validate and resolve live runtime values for persisted global implicits.
+
+    Returns ``None`` if any required global is missing or its current type key
+    no longer matches this compiled binary.
+    """
+    if not self.implicit_specs:
+      return []
+    from ..frontend import signature as sig
+
+    out: list[Any] = []
+    for imp_spec in self.implicit_specs:
+      g = _resolve_implicit_globals(op, imp_spec)
+      if g is None or imp_spec.name not in g:
+        return None
+      if not imp_spec.has_runtime_leaf:
+        continue
+      obj = g[imp_spec.name]
+      leaves: list[Any] = []
+      try:
+        live_key = sig.classify(obj, leaves)
+      except Exception:  # noqa: BLE001
+        return None
+      if live_key != imp_spec.type_key or len(leaves) != 1:
+        return None
+      out.append(leaves[0])
+    return out
+
+  def validate_implicits(self, op: CoreOp) -> bool:
+    return self.resolve_runtime_implicits(op) is not None
 
   def run_direct(self, runtime_leaves: list[Any], backend) -> Any:
     """Execute this compiled core op directly from Python against ``runtime_leaves``."""
@@ -427,9 +1474,7 @@ class CompiledCoreOp:
     else:
       rc = int(self.entry(ia, fa, io, fo, eo))
     if rc != 0:
-      if self.spec is not None:
-        raise self.spec._error(eo)
-      raise RuntimeError(f"core_op '{self.cache_key.op_id}' execution failed (code={eo[0]})")
+      raise decode_runtime_error(f"core_op_{self.cache_key.op_id}", self.errors, eo)
 
     res_iter = iter(self.results_plan)
 
@@ -494,7 +1539,9 @@ class CoreOpCache:
     with self._lock:
       self._mem.clear()
 
-  def _try_load_disk(self, core_dir: Path, key: CoreOpKey, tc: toolchain.Toolchain) -> CompiledCoreOp | None:
+  def _try_load_disk(
+    self, core_dir: Path, key: CoreOpKey, tc: toolchain.Toolchain, op: CoreOp
+  ) -> CompiledCoreOp | None:
     meta_path = core_dir / f"{key.filename_stem}.meta.json"
     lib_path = core_dir / f"{key.filename_stem}{tc.ext}"
     if not (meta_path.is_file() and lib_path.is_file() and lib_path.stat().st_size > 0):
@@ -506,13 +1553,17 @@ class CoreOpCache:
         or meta.get("digest") != key.digest
         or meta.get("toolchain_fingerprint") != key.toolchain_fingerprint
         or meta.get("content_sha") != key.content_sha
+        or "errors" not in meta
+        or "implicit_specs" not in meta
       ):
         return None
       # GPU core ops with device kernels require live KernelPlan objects from CModule.
       if meta.get("has_gpu_kernels", False):
         return None
+      errors = _deserialize_errors(meta["errors"])
+      implicit_specs = _deserialize_implicit_specs(meta["implicit_specs"])
       lib = toolchain.load(lib_path)
-      return CompiledCoreOp(
+      compiled = CompiledCoreOp(
         cache_key=key,
         lib_path=lib_path,
         lib=lib,
@@ -524,7 +1575,12 @@ class CoreOpCache:
         results_plan=_deserialize_results_plan(meta["results_plan"]),
         result_spec=_deserialize_result_spec(meta["result_spec"]),
         backend_kind=str(meta["backend_kind"]),
+        errors=errors,
+        implicit_specs=implicit_specs,
       )
+      if not compiled.validate_implicits(op):
+        return None
+      return compiled
     except Exception:  # noqa: BLE001 - corrupt or incompatible cache entry triggers clean rebuild
       return None
 
@@ -545,6 +1601,8 @@ class CoreOpCache:
       "params_plan": _serialize_params_plan(compiled.params_plan),
       "results_plan": _serialize_results_plan(compiled.results_plan),
       "result_spec": _serialize_result_spec(compiled.result_spec),
+      "errors": _serialize_errors(compiled.errors),
+      "implicit_specs": _serialize_implicit_specs(compiled.implicit_specs),
       "has_gpu_kernels": bool(has_gpu_kernels),
     }
     tmp = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -569,13 +1627,21 @@ class CoreOpCache:
     target_profile: TargetProfile,
     backend=None,
     count_event: bool = True,
-  ) -> CompiledCoreOp:
-    """Resolve ``op`` from memory or ``core/core_ops/`` disk cache, compiling once on miss."""
+    persist_disk: bool = True,
+  ) -> CompiledCoreOp | None:
+    """Resolve ``op`` from memory or ``core/core_ops/`` disk cache, compiling once on miss.
+
+    Returns ``None`` when ``op`` closes over non-global / static / compound
+    implicits that should instead be handled by the ordinary elaborator or JIT path.
+    """
     from ..api import MAX_RESTARTS, Specialization, get_backend
     from ..backends.c import CModule
     from ..frontend.arrays import Restart
     from ..frontend.elab import Elaborator, ElabState, Options
     from ..transforms import pipeline
+
+    if op.fn.__closure__:
+      return None
 
     if backend is None:
       backend_name = "multicore" if backend_kind == "cpu" else backend_kind
@@ -584,8 +1650,11 @@ class CoreOpCache:
     target_key, target_tag = _target_profile_key(target_profile, dev)
     tc = toolchain.get_toolchain()
     tc_fp = toolchain.toolchain_fingerprint(tc)
+
+    dep = _fingerprint_callable_deps(op.fn)
+    allow_disk = bool(persist_disk and dep.trackable)
     content_sha = hashlib.sha256(
-      "\0".join([CORE_OP_ABI_VER, op.op_id, op.source_sha, static_content_extra, _PRELUDE_SHA]).encode("utf-8")
+      "\0".join([CORE_OP_ABI_VER, op.op_id, dep.sha, static_content_extra, _PRELUDE_SHA]).encode("utf-8")
     ).hexdigest()[:24]
 
     key = CoreOpKey(
@@ -601,22 +1670,19 @@ class CoreOpCache:
     mem_key = (str(core_dir), key)
 
     with self._lock:
-      hit = self._mem.get(mem_key)
-      if hit is not None and hit.lib_path.is_file():
-        if count_event:
-          record_core_op_event("hit")
-        return hit
+      if allow_disk:
+        hit = self._mem.get(mem_key)
+        if hit is not None and hit.lib_path.is_file() and hit.validate_implicits(op):
+          if count_event:
+            record_core_op_event("hit")
+          return hit
 
-      disk_hit = self._try_load_disk(core_dir, key, tc)
-      if disk_hit is not None:
-        self._mem[mem_key] = disk_hit
-        if count_event:
-          record_core_op_event("hit")
-        return disk_hit
-
-      if count_event:
-        record_core_op_event("miss")
-        record_core_op_event("compile")
+        disk_hit = self._try_load_disk(core_dir, key, tc, op)
+        if disk_hit is not None:
+          self._mem[mem_key] = disk_hit
+          if count_event:
+            record_core_op_event("hit")
+          return disk_hit
 
       # Standalone, shape-polymorphic, strided-descriptor compilation (zero caller/shape leakage).
       use_parallel = True if backend_kind == "cpu" else backend.parallel
@@ -643,11 +1709,27 @@ class CoreOpCache:
           if state.restarts > MAX_RESTARTS:
             raise RuntimeError(f"@core_op '{op.op_id}' elaboration did not converge") from None
 
+      explicit_leaf_count = sum(_count_runtime_leaves(k) for k in compile_arg_keys)
+      implicit_specs, can_outline, can_persist_implicits = _extract_implicit_specs(
+        op, elaborated.implicits, dep.globals_map, dep.visited_fn_ids
+      )
+      runtime_implicit_count = sum(1 for s in implicit_specs if s.has_runtime_leaf)
+      if not can_outline or (explicit_leaf_count + runtime_implicit_count != len(elaborated.function.params)):
+        return None
+
+      if count_event:
+        record_core_op_event("miss")
+        record_core_op_event("compile")
+
       pipeline.run(elaborated.function, options)
 
-      lib_path = core_dir / f"{key.filename_stem}{tc.ext}"
+      should_persist = bool(allow_disk and can_persist_implicits)
       planner = None if dev is None else dev.planner(target_profile)
-      module = CModule(elaborated.function, planner, namespace="core", output_path=lib_path)
+      if should_persist:
+        lib_path: Path | None = core_dir / f"{key.filename_stem}{tc.ext}"
+        module = CModule(elaborated.function, planner, namespace="core", output_path=lib_path)
+      else:
+        module = CModule(elaborated.function, planner, namespace="user", output_path=None)
       if planner is not None:
         planner.report_fallbacks(elaborated.function.name)
 
@@ -664,15 +1746,18 @@ class CoreOpCache:
         results_plan=list(module.results_plan),
         result_spec=elaborated.result_spec,
         backend_kind=backend_kind,
+        errors=tuple(module.errors),
+        implicit_specs=implicit_specs,
         spec=spec,
         backend=backend,
       )
-      has_gpu_kernels = bool(dev is not None and any(k.device is not None for k in module.kernels))
-      try:
-        self._write_meta(core_dir / f"{key.filename_stem}.meta.json", compiled, has_gpu_kernels=has_gpu_kernels)
-      except TypeError:
-        pass
-      self._mem[mem_key] = compiled
+      if should_persist:
+        has_gpu_kernels = bool(dev is not None and any(k.device is not None for k in module.kernels))
+        try:
+          self._write_meta(core_dir / f"{key.filename_stem}.meta.json", compiled, has_gpu_kernels=has_gpu_kernels)
+        except TypeError:
+          pass
+        self._mem[mem_key] = compiled
       return compiled
 
 
@@ -687,6 +1772,10 @@ class CoreOpRegistry:
     with self._lock:
       self._ops[op.op_id] = op
     return op
+
+  def unregister(self, op_id: str) -> CoreOp | None:
+    with self._lock:
+      return self._ops.pop(op_id, None)
 
   def get(self, op_id: str) -> CoreOp | None:
     with self._lock:
@@ -834,7 +1923,7 @@ class CoreOp:
     policy: str = "outlined",
     op_id: str | None = None,
     max_inline_ops: int = 4,
-    prewarm_specs: tuple[tuple[str, int], ...] | None = None,
+    prewarm_specs: Sequence[Any] | Callable | None = None,
   ) -> None:
     if policy not in _VALID_POLICIES:
       raise ValueError(f"@core_op policy must be one of {sorted(_VALID_POLICIES)}, got {policy!r}")
@@ -844,15 +1933,20 @@ class CoreOp:
     self.policy = policy
     self.op_id = op_id or fn.__name__
     self.max_inline_ops = int(max_inline_ops)
-    self.prewarm_specs = prewarm_specs
     self.__name__ = fn.__name__
     self.__qualname__ = fn.__qualname__
     self.__doc__ = fn.__doc__
     self.__module__ = fn.__module__
     self._sig = inspect.signature(fn)
-    self.source_sha = _callable_source_sha(fn)
+    self._prewarm_specs, self._prewarm_specs_fn = _normalize_prewarm_specs(self._sig, policy, prewarm_specs)
+    self.prewarm_specs = prewarm_specs
     self._coarse_op_cache: dict[tuple, int] = {}
     self._last_policy_decision: str | None = None
+
+  @property
+  def source_sha(self) -> str:
+    """Live transitive dependency content SHA for ``self.fn``."""
+    return _callable_source_sha(self.fn)
 
   def _bind_arguments(self, args: list | tuple, kwargs: dict) -> tuple[tuple[str, ...], list[Any]]:
     bound = self._sig.bind(*args, **kwargs)
@@ -861,13 +1955,133 @@ class CoreOp:
     values = [bound.arguments[n] for n in names]
     return names, values
 
+  def _call_via_jit(self, *args, _backend: str | None = None, **kwargs):
+    from ..api import jit
+
+    wrapper = getattr(self, "_py_jit_wrapper", None)
+    if wrapper is None:
+      wrapper = self._py_jit_wrapper = jit(self.fn)
+    return wrapper(*args, _backend=_backend, **kwargs)
+
+  def iter_prewarm_recipes(self, *, target: str, dtypes: Sequence[ScalarType]) -> list[_PrewarmRecipe]:
+    """Expand declared ``prewarm_specs`` into concrete compile recipes for ``target``."""
+    from ..frontend import signature as sig
+
+    canon_tgt = _normalize_prewarm_target(target)
+    if self.policy == "inline":
+      return []
+
+    if self._prewarm_specs_fn is not None:
+      raw_entries = self._prewarm_specs_fn(tuple(dtypes), canon_tgt)
+      if raw_entries is None:
+        return []
+      if isinstance(raw_entries, (str, bytes)) or not isinstance(raw_entries, Sequence):
+        raise TypeError("callable prewarm_specs must return a sequence of spec entries")
+      specs = tuple(_normalize_prewarm_spec_entry(self._sig, item) for item in raw_entries)
+    else:
+      specs = self._prewarm_specs
+
+    if not specs:
+      return []
+
+    raw_recipes: list[tuple[tuple[str, ...], tuple[tuple, ...], tuple[tuple, ...], str, str, bool]] = []
+    seen_keys: set[tuple[tuple[str, ...], tuple[tuple, ...], str]] = set()
+
+    for spec in specs:
+      if spec.targets is not None and canon_tgt not in spec.targets:
+        continue
+      has_wildcard = any(
+        isinstance(v, (_ArrayArgSpec, _ScalarArgSpec)) and v.dtype is None
+        for v in (*spec.args, *(kv[1] for kv in spec.kwargs))
+      )
+      expand_dtypes: list[ScalarType | None] = list(dtypes) if has_wildcard else [None]
+      for sub_dt in expand_dtypes:
+
+        def _subst(val: Any, _dt: ScalarType | None = sub_dt) -> Any:
+          if isinstance(val, _ArrayArgSpec):
+            return _ArrayArgSpec(_dt if val.dtype is None else val.dtype, val.rank)
+          if isinstance(val, _ScalarArgSpec):
+            return _ScalarArgSpec(_dt if val.dtype is None else val.dtype)
+          return val
+
+        args_inst = tuple(_subst(a) for a in spec.args)
+        kwargs_inst = {k: _subst(v) for k, v in spec.kwargs}
+        param_names, bound_values = self._bind_arguments(args_inst, kwargs_inst)
+
+        dtypes_list: list[tuple] = []
+        compile_keys: list[tuple] = []
+        static_parts: list[str] = []
+        args_trackable = True
+        first_dt_name: str | None = sub_dt.name if sub_dt is not None else None
+
+        for v in bound_values:
+          if isinstance(v, _ArrayArgSpec):
+            assert v.dtype is not None
+            elt = v.dtype.strong
+            if first_dt_name is None:
+              first_dt_name = elt.name
+            dtypes_list.append(("a", elt.name, v.rank))
+            compile_keys.append(("a", elt, v.rank, ("S",), (False,) * v.rank))
+          elif isinstance(v, _ScalarArgSpec):
+            assert v.dtype is not None
+            elt = v.dtype.strong
+            if first_dt_name is None:
+              first_dt_name = elt.name
+            dtypes_list.append(("s", elt.name))
+            compile_keys.append(("s", elt))
+          elif v is None:
+            dtypes_list.append(("none",))
+            compile_keys.append(("n",))
+            static_parts.append("none")
+          elif isinstance(v, str):
+            dtypes_list.append(("str", v))
+            compile_keys.append(("str", v))
+            static_parts.append(f"str:{v}")
+          elif callable(v) and not (isinstance(v, pytypes.FunctionType) and v.__closure__):
+            dep = _fingerprint_callable_deps(v)
+            sha = dep.sha[:20]
+            args_trackable = args_trackable and dep.trackable
+            dtypes_list.append(("fn", sha))
+            compile_keys.append(sig.classify(v, []))
+            static_parts.append(f"fn:{sha}")
+          else:
+            raise TypeError(f"unsupported bound argument {v!r} in prewarm_specs for @core_op '{self.op_id}'")
+
+        dtypes_key = tuple(dtypes_list)
+        static_extra = "|".join(static_parts)
+        dedup_key = (param_names, dtypes_key, static_extra)
+        if dedup_key in seen_keys:
+          continue
+        seen_keys.add(dedup_key)
+        primary_label = first_dt_name or _short_dtype_tag(dtypes_key)
+        raw_recipes.append((param_names, dtypes_key, tuple(compile_keys), static_extra, primary_label, args_trackable))
+
+    label_counts: dict[str, int] = {}
+    for _, _, _, _, primary_label, _ in raw_recipes:
+      label_counts[primary_label] = label_counts.get(primary_label, 0) + 1
+
+    out: list[_PrewarmRecipe] = []
+    for param_names, dtypes_key, compile_keys_t, static_extra, primary_label, args_trackable in raw_recipes:
+      label = primary_label if label_counts[primary_label] == 1 else _short_dtype_tag(dtypes_key)
+      out.append(
+        _PrewarmRecipe(
+          param_names=param_names,
+          dtypes_key=dtypes_key,
+          compile_arg_keys=compile_keys_t,
+          static_content_extra=static_extra,
+          label=label,
+          persist_disk=args_trackable,
+        )
+      )
+    return out
+
   def _classify_staged_args(
     self, el, values: list[Any]
-  ) -> tuple[tuple[tuple, ...], tuple[tuple, ...], list[Any], str] | None:
+  ) -> tuple[tuple[tuple, ...], tuple[tuple, ...], list[Any], str, bool] | None:
     """Normalize staged caller args into standalone strided compile keys.
 
-    Returns ``(dtypes_key, compile_arg_keys, runtime_args, static_extra)`` or
-    ``None`` when arguments contain caller-coupled closures/containers that must
+    Returns ``(dtypes_key, compile_arg_keys, runtime_args, static_extra, args_trackable)``
+    or ``None`` when arguments contain caller-coupled closures/containers that must
     be elaborated inline.
     """
     from ..frontend import signature as sig
@@ -876,6 +2090,7 @@ class CoreOp:
     compile_keys: list[tuple] = []
     runtime_args: list[Any] = []
     static_parts: list[str] = []
+    args_trackable = True
 
     for v in values:
       if isinstance(v, ArrayVal):
@@ -901,20 +2116,24 @@ class CoreOp:
         if v.cells:
           # Captures runtime closure variables from caller -> must inline.
           return None
-        sha = _callable_source_sha(v.fn)
+        dep = _fingerprint_callable_deps(v.fn)
+        sha = dep.sha[:20]
+        args_trackable = args_trackable and dep.trackable
         dtypes_list.append(("fn", sha))
         compile_keys.append(sig.classify(v.fn, []))
         static_parts.append(f"fn:{sha}")
       elif callable(v):
         if isinstance(v, pytypes.FunctionType) and v.__closure__:
           return None
-        sha = _callable_source_sha(v)
+        dep = _fingerprint_callable_deps(v)
+        sha = dep.sha[:20]
+        args_trackable = args_trackable and dep.trackable
         dtypes_list.append(("fn", sha))
         compile_keys.append(sig.classify(v, []))
         static_parts.append(f"fn:{sha}")
       else:
         return None
-    return tuple(dtypes_list), tuple(compile_keys), runtime_args, "|".join(static_parts)
+    return tuple(dtypes_list), tuple(compile_keys), runtime_args, "|".join(static_parts), args_trackable
 
   def _estimate_coarse_ops(
     self,
@@ -980,7 +2199,8 @@ class CoreOp:
   def _inline_in_elaborator(self, el, args: list, kwargs: dict, node: ast.AST | None):
     self._last_policy_decision = "inline"
     record_core_op_event("inline")
-    return el.call_user(PyFunc(self.fn, {}), list(args), dict(kwargs), node)
+    cells = el._lift_cells(self.fn) if self.fn.__closure__ else {}
+    return el.call_user(PyFunc(self.fn, cells), list(args), dict(kwargs), node)
 
   def _emit_outlined_call(
     self,
@@ -988,12 +2208,37 @@ class CoreOp:
     compiled: CompiledCoreOp,
     runtime_args: list[tuple[str, Any]],
     call_site_tag: int,
+    orig_args: list,
+    orig_kwargs: dict,
+    node: ast.AST | None,
   ):
     """Emit O(1) descriptor-packing + ``parakeet_core_op_invoke`` + output-unpacking IR."""
+    from ..frontend import signature as sig
+
+    # Pre-validate all persisted global implicits before mutating caller IR.
+    resolved_implicits: list[tuple[CoreOpImplicitSpec, dict[str, Any], Any]] = []
+    for imp_spec in compiled.implicit_specs:
+      g = _resolve_implicit_globals(self, imp_spec)
+      if g is None or imp_spec.name not in g:
+        return self._inline_in_elaborator(el, orig_args, orig_kwargs, node)
+      obj = g[imp_spec.name]
+      if imp_spec.has_runtime_leaf:
+        try:
+          live_key = sig.classify(obj, [])
+        except Exception:  # noqa: BLE001
+          return self._inline_in_elaborator(el, orig_args, orig_kwargs, node)
+        if live_key != imp_spec.type_key:
+          return self._inline_in_elaborator(el, orig_args, orig_kwargs, node)
+      resolved_implicits.append((imp_spec, g, obj))
+
+    runtime_implicit_total = sum(1 for imp_spec, _, _ in resolved_implicits if imp_spec.has_runtime_leaf)
+    if len(runtime_args) + runtime_implicit_total != len(compiled.params_plan):
+      return self._inline_in_elaborator(el, orig_args, orig_kwargs, node)
+
     self._last_policy_decision = "outlined"
     record_core_op_event("outline")
 
-    # 1. Materialize any delayed input arrays and resolve runtime dispatch pointer via implicit_value.
+    # 1. Materialize any delayed input arrays and resolve runtime implicit globals & dispatch pointer.
     concrete_args: list[tuple[str, Any]] = []
     for kind, val in runtime_args:
       if kind == "a":
@@ -1002,6 +2247,16 @@ class CoreOp:
         concrete_args.append(("a", arr))
       else:
         concrete_args.append(("s", val))
+
+    for imp_spec, g, obj in resolved_implicits:
+      imp_val = el.implicit_value(("global", id(g), imp_spec.name), lambda g=g, name=imp_spec.name: g[name], obj)
+      if imp_spec.has_runtime_leaf:
+        if isinstance(imp_val, ArrayVal):
+          arr = el.as_concrete(imp_val)
+          el.consume(arr)
+          concrete_args.append(("a", arr))
+        else:
+          concrete_args.append(("s", imp_val))
 
     fn_addr_var = el.implicit_value(
       ("core_op_fn", compiled.cache_key.digest),
@@ -1146,7 +2401,7 @@ class CoreOp:
 
   def _elaborate_call(self, el, args: list, kwargs: dict, node: ast.AST | None):
     """Hook invoked by ``Elaborator.call`` when a ``@par.jit`` caller calls this ``@core_op``."""
-    if self.policy == "inline":
+    if self.policy == "inline" or self.fn.__closure__:
       return self._inline_in_elaborator(el, args, kwargs, node)
 
     # Inside active AD tracing, inline so autodiff sees the exact primal graph.
@@ -1157,7 +2412,7 @@ class CoreOp:
     classified = self._classify_staged_args(el, values)
     if classified is None:
       return self._inline_in_elaborator(el, args, kwargs, node)
-    dtypes_key, compile_arg_keys, runtime_args, static_extra = classified
+    dtypes_key, compile_arg_keys, runtime_args, static_extra, args_trackable = classified
 
     if self.policy == "adaptive" and self._should_inline_adaptive(
       el, param_names, values, dtypes_key, compile_arg_keys, node
@@ -1183,22 +2438,22 @@ class CoreOp:
       backend_kind=backend_kind,
       target_profile=target_profile,
       count_event=count_event,
+      persist_disk=args_trackable,
     )
-    return self._emit_outlined_call(el, compiled, runtime_args, len(seen_sites))
+    if compiled is None:
+      return self._inline_in_elaborator(el, args, kwargs, node)
+    return self._emit_outlined_call(el, compiled, runtime_args, len(seen_sites), args, kwargs, node)
 
   def __call__(self, *args, _backend: str | None = None, **kwargs):
     """Invoke this ``@core_op`` directly from Python."""
-    from ..api import get_backend, jit
+    from ..api import get_backend
     from ..frontend import signature as sig
 
     bname = normalize_backend(_backend or config.backend)
     if bname == "python":
       return self.fn(*args, **kwargs)
-    if self.policy == "inline":
-      wrapper = getattr(self, "_py_jit_wrapper", None)
-      if wrapper is None:
-        wrapper = self._py_jit_wrapper = jit(self.fn)
-      return wrapper(*args, _backend=_backend, **kwargs)
+    if self.policy == "inline" or self.fn.__closure__:
+      return self._call_via_jit(*args, _backend=_backend, **kwargs)
 
     param_names, values = self._bind_arguments(args, kwargs)
     dtypes_list: list[tuple] = []
@@ -1206,6 +2461,7 @@ class CoreOp:
     runtime_leaves: list[Any] = []
     static_parts: list[str] = []
     can_outline = True
+    args_trackable = True
 
     for v in values:
       if isinstance(v, (np.ndarray, DeviceArray)):
@@ -1237,7 +2493,9 @@ class CoreOp:
         compile_keys.append(("str", v))
         static_parts.append(f"str:{v}")
       elif callable(v) and not (isinstance(v, pytypes.FunctionType) and v.__closure__):
-        sha = _callable_source_sha(v)
+        dep = _fingerprint_callable_deps(v)
+        sha = dep.sha[:20]
+        args_trackable = args_trackable and dep.trackable
         dtypes_list.append(("fn", sha))
         compile_keys.append(sig.classify(v, []))
         static_parts.append(f"fn:{sha}")
@@ -1246,10 +2504,7 @@ class CoreOp:
         break
 
     if not can_outline:
-      wrapper = getattr(self, "_py_jit_wrapper", None)
-      if wrapper is None:
-        wrapper = self._py_jit_wrapper = jit(self.fn)
-      return wrapper(*args, _backend=_backend, **kwargs)
+      return self._call_via_jit(*args, _backend=_backend, **kwargs)
 
     backend = get_backend(bname)
     dev = backend.device()
@@ -1270,8 +2525,14 @@ class CoreOp:
       target_profile=prof,
       backend=backend,
       count_event=True,
+      persist_disk=args_trackable,
     )
-    return compiled.run_direct(runtime_leaves, backend)
+    if compiled is None:
+      return self._call_via_jit(*args, _backend=_backend, **kwargs)
+    implicit_leaves = compiled.resolve_runtime_implicits(self)
+    if implicit_leaves is None or (len(runtime_leaves) + len(implicit_leaves) != len(compiled.params_plan)):
+      return self._call_via_jit(*args, _backend=_backend, **kwargs)
+    return compiled.run_direct(runtime_leaves + implicit_leaves, backend)
 
 
 def core_op(
@@ -1280,7 +2541,7 @@ def core_op(
   policy: str = "outlined",
   op_id: str | None = None,
   max_inline_ops: int = 4,
-  prewarm_specs: tuple[tuple[str, int], ...] | None = None,
+  prewarm_specs: Sequence[Any] | Callable | None = None,
 ) -> CoreOp | Callable[[Callable], CoreOp]:
   """Decorate a high-level Parakeet core operator with an explicit lowering policy.
 
@@ -1298,6 +2559,12 @@ def core_op(
   max_inline_ops : int, default 4
       Maximum number of coarse operators permitted when inlining under
       ``policy="adaptive"``.
+  prewarm_specs : sequence or callable, optional
+      Declarative signatures to compile during :func:`~parakeet.prewarm_core`.
+      Entries may be ``(dtype, rank)`` single-array shorthands (such as
+      ``(("float32", 1),)``), multi-argument tuples, sample arrays/scalars,
+      :class:`PrewarmSpec` instances (with optional ``targets`` filtering and
+      ``"*"`` wildcard dtypes), or a callable ``(dtypes, target) -> specs``.
   """
 
   def _wrap(target: Callable) -> CoreOp:
@@ -1320,8 +2587,10 @@ __all__ = [
   "CompiledCoreOp",
   "CoreOp",
   "CoreOpCache",
+  "CoreOpImplicitSpec",
   "CoreOpKey",
   "CoreOpRegistry",
+  "PrewarmSpec",
   "clear_core_op_memory_cache",
   "core_op",
   "get_core_op_cache",
