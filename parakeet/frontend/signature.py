@@ -404,6 +404,8 @@ class _DeferredCopy:
         arr = np.ascontiguousarray(self.original)
       else:
         arr = np.require(self.original, dtype=self.dtype, requirements=["A", "C"])
+      if not self.original.flags.writeable:
+        arr.setflags(write=False)
       self._materialized = arr
     return arr
 
@@ -428,7 +430,7 @@ def _make_deferred_copy(original: np.ndarray, target_dt: np.dtype) -> _DeferredC
   if dedup is None:
     return None
   dt = np.dtype(target_dt)
-  key = (original.ctypes.data, original.shape, original.strides, dt)
+  key = (original.ctypes.data, original.shape, original.strides, dt, bool(original.flags.writeable))
   dc = dedup.get(key)
   if dc is None:
     dc = _DeferredCopy(original, dt)

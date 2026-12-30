@@ -5423,10 +5423,14 @@ def _unflatten_runtime_result(template: Any, leaves: list[Any]) -> Any:
 
 
 def _run_chunk_direct(jfn, chunk_args: tuple, backend_name: str):
+  from ..api import _PYTHON_FALLBACK
+
   prev = getattr(_stream_state, "active", False)
   _stream_state.active = True
   try:
-    spec, leaves, fixups = jfn._prepare(chunk_args, {}, backend_name)
+    spec, leaves, fixups = jfn._prepare(chunk_args, {}, backend_name, allow_fallback=True)
+    if fixups is _PYTHON_FALLBACK:
+      return jfn.fn(*chunk_args)
     res = spec._run(leaves)
     for original, converted in fixups:
       if original.flags.writeable:
@@ -6312,11 +6316,15 @@ def run_with_vram_budget(
     ``cuMemGetInfo`` between chunks in ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
+  from ..api import _PYTHON_FALLBACK
+
   call_kwargs = dict(kwargs) if kwargs else {}
   if getattr(_stream_state, "active", False):
     if not call_kwargs:
       return _run_chunk_direct(jfn, args, backend_name)
-    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
+    if fixups is _PYTHON_FALLBACK:
+      return jfn.fn(*args, **call_kwargs)
     res = spec._run(leaves)
     for original, converted in fixups:
       if original.flags.writeable:
@@ -6326,7 +6334,9 @@ def run_with_vram_budget(
   free_vram = 0
   total_vram = 0
   if auto_mode:
-    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
+    if fixups is _PYTHON_FALLBACK:
+      return jfn.fn(*args, **call_kwargs)
     leaf_key = auto_footprint_cache_key(tuple(leaves), spec=spec)
     peak_cache = getattr(spec, "_auto_peak_cache", None)
     cached_peak = None if (peak_cache is None or leaf_key is None) else peak_cache.get(leaf_key)
@@ -6380,13 +6390,17 @@ def run_with_vram_budget(
     elif isinstance(config.memory_budget, int) and config.memory_budget > 0:
       budget = int(config.memory_budget)
     else:
-      spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+      spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
+      if fixups is _PYTHON_FALLBACK:
+        return jfn.fn(*args, **call_kwargs)
       res = spec._run(leaves)
       for original, converted in fixups:
         if original.flags.writeable:
           np.copyto(original, converted, casting="unsafe")
       return res
-    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name)
+    spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
+    if fixups is _PYTHON_FALLBACK:
+      return jfn.fn(*args, **call_kwargs)
   max_dev_chunks = _spec_max_device_chunks(spec)
   report = estimate_peak_footprint(
     spec.function, leaves, max_device_chunks=max_dev_chunks, _specialization=spec if auto_mode else None

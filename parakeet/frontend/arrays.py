@@ -1461,9 +1461,11 @@ class ArrayMixin:
     ell_pos = next((i for i, it in enumerate(raw) if it is Ellipsis), None)
     if ell_pos is None:
       return False
-    has_left = any(isinstance(it, ArrayVal) for it in raw[:ell_pos])
-    has_right = any(isinstance(it, ArrayVal) for it in raw[ell_pos + 1 :])
-    return has_left and has_right
+
+    def _is_adv(it) -> bool:
+      return not isinstance(it, slice) and it is not None and it is not Ellipsis
+
+    return any(_is_adv(it) for it in raw[:ell_pos]) and any(_is_adv(it) for it in raw[ell_pos + 1 :])
 
   def getitem(self, arr: ArrayVal, index):
     had_ellipsis = index is Ellipsis or (isinstance(index, tuple) and any(it is Ellipsis for it in index))

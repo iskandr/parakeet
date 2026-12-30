@@ -4902,28 +4902,33 @@ class Elaborator(ArrayMixin):
     n_ell = sum(1 for x in items if x is Ellipsis)
     if n_ell > 1:
       raise self.error(TypeInferenceError, "an index can only have a single ellipsis ('...')", node)
-    if n_ell == 1:
-      explicit = sum(1 for x in items if x is not Ellipsis and x is not None)
-      fill = max(0, rv.rank - explicit)
-      expanded = []
-      for x in items:
-        if x is Ellipsis:
-          expanded.extend([slice(None)] * fill)
-        else:
-          expanded.append(x)
-      items = tuple(expanded)
-    idx_arg = items[0] if len(items) == 1 else items
-    sliced = tuple(
-      self._record_array_index(f, idx_arg, node) if isinstance(f, RecordArrayView) else self.getitem(f, idx_arg)
-      for f in rv._fields
+    explicit = sum(
+      x.rank if (isinstance(x, ArrayVal) and x.elt.kind == "b") else 1
+      for x in items
+      if x is not Ellipsis and x is not None and not (isinstance(x, Expr) and x.type.kind == "b")
     )
+    if explicit > rv.rank:
+      raise self.error(
+        StaticValueError,
+        f"too many indices for RecordArray: domain is {rv.rank}-dimensional, but {explicit} were indexed",
+        node,
+      )
+    sliced_list = []
+    for f in rv._fields:
+      sub_rank = max(0, f.rank - rv.rank)
+      full_items = (*items, *(slice(None) for _ in range(sub_rank))) if sub_rank > 0 else items
+      idx_arg = full_items[0] if (len(full_items) == 1 and not isinstance(full_items[0], tuple)) else full_items
+      sliced_list.append(
+        self._record_array_index(f, idx_arg, node) if isinstance(f, RecordArrayView) else self.getitem(f, idx_arg)
+      )
+    sliced = tuple(sliced_list)
     f0 = rv._fields[0]
     sub_rank = f0.rank - rv.rank
     first_rank = sliced[0].rank if isinstance(sliced[0], (ArrayVal, RecordArrayView)) else 0
     new_rank = first_rank - sub_rank
-    if new_rank <= 0:
+    if new_rank <= 0 and n_ell == 0:
       return Record(rv.cls, rv.names).build(sliced)
-    return RecordArrayView(rv.cls, rv.names, sliced, new_rank, dtype=rv.dtype)
+    return RecordArrayView(rv.cls, rv.names, sliced, max(0, new_rank), dtype=rv.dtype)
 
   def _record_array_axis_view(self, rv: RecordArrayView, axis: int, idx, node=None):
     if rv.rank == 1 and axis == 0:
@@ -4953,29 +4958,33 @@ class Elaborator(ArrayMixin):
       items = tuple(self._index_item(x) for x in index)
     else:
       items = (self._index_item(index),)
-    # Expand Ellipsis against sv.rank (not each field's subarray rank!) so subarray
-    # trailing axes are preserved untouched.
     n_ell = sum(1 for x in items if x is Ellipsis)
     if n_ell > 1:
       raise self.error(TypeInferenceError, "an index can only have a single ellipsis ('...')", node)
-    if n_ell == 1:
-      explicit = sum(1 for x in items if x is not Ellipsis and x is not None)
-      fill = max(0, sv.rank - explicit)
-      expanded = []
-      for x in items:
-        if x is Ellipsis:
-          expanded.extend([slice(None)] * fill)
-        else:
-          expanded.append(x)
-      items = tuple(expanded)
-    idx_arg = items[0] if len(items) == 1 else items
-    sliced = tuple(self.getitem(f, idx_arg) for f in sv._fields)
+    explicit = sum(
+      x.rank if (isinstance(x, ArrayVal) and x.elt.kind == "b") else 1
+      for x in items
+      if x is not Ellipsis and x is not None and not (isinstance(x, Expr) and x.type.kind == "b")
+    )
+    if explicit > sv.rank:
+      raise self.error(
+        StaticValueError,
+        f"too many indices for structured array: domain is {sv.rank}-dimensional, but {explicit} were indexed",
+        node,
+      )
+    sliced_list = []
+    for f in sv._fields:
+      sub_rank = max(0, f.rank - sv.rank)
+      full_items = (*items, *(slice(None) for _ in range(sub_rank))) if sub_rank > 0 else items
+      idx_arg = full_items[0] if (len(full_items) == 1 and not isinstance(full_items[0], tuple)) else full_items
+      sliced_list.append(self.getitem(f, idx_arg))
+    sliced = tuple(sliced_list)
     sub_rank = sv._fields[0].rank - sv.rank
     first_rank = sliced[0].rank if isinstance(sliced[0], ArrayVal) else 0
     new_rank = first_rank - sub_rank
-    if new_rank <= 0:
+    if new_rank <= 0 and n_ell == 0:
       return StructuredRow(sv.dtype, sv.names, sliced)
-    return StructuredView(sv.dtype, sv.names, sliced, new_rank)
+    return StructuredView(sv.dtype, sv.names, sliced, max(0, new_rank))
 
   def _slice_leading(self, v, start: Expr, stop: Expr):
     if isinstance(v, RaggedArray):

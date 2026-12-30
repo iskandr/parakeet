@@ -40,6 +40,7 @@ _U64 = 2**64
 _I63 = 2**63
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 _UNBOUND = object()
+_PYTHON_FALLBACK = object()
 _TORCH_STREAM_FNS: tuple | None = None
 _CUDA_AUTO_FNS: tuple | None = None
 
@@ -156,6 +157,22 @@ _PY_EXC = {
 }
 
 
+def _raw_bytes_view(arr: np.ndarray) -> np.ndarray:
+  """Return a ``uint8`` view of shape ``(*arr.shape, arr.itemsize)`` covering ``arr``'s exact bytes."""
+  iface = {
+    "data": (arr.ctypes.data, not arr.flags.writeable),
+    "shape": (*arr.shape, arr.itemsize),
+    "strides": (*arr.strides, 1),
+    "typestr": "|u1",
+    "version": 3,
+  }
+  return np.asarray(_Memory(iface, arr))
+
+
+def _view_identity_key(arr: np.ndarray) -> tuple:
+  return (arr.ctypes.data, arr.shape, arr.strides, arr.dtype, bool(arr.flags.writeable))
+
+
 def _arrays_may_overlap(a: np.ndarray, b: np.ndarray) -> bool:
   """Exact (with conservative fallback) overlap test for arbitrary strided/negative/N-D NumPy views."""
   if a.size == 0 or b.size == 0:
@@ -178,10 +195,10 @@ def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
   oa, ob = a.original, b.original
   if oa.ndim != 1 or ob.ndim != 1 or oa.size == 0 or ob.size == 0:
     return False
-  if a.dtype != b.dtype:
+  if a.dtype != b.dtype or oa.dtype != ob.dtype:
     return False
   sa, sb = oa.strides[0], ob.strides[0]
-  if sa <= 0 or sa != sb:
+  if sa < a.dtype.itemsize or sa != sb:
     return False
   pa, pb = oa.ctypes.data, ob.ctypes.data
   if abs(pb - pa) % sa != 0:
@@ -191,77 +208,206 @@ def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
   return pa < eb and pb < ea
 
 
-def _materialize_shared_strided_span(dcs: list[_DeferredCopy]) -> dict[int, np.ndarray] | None:
-  """Materialize overlapping same-dtype AoS views (mixed, negative, or N-D strides) into
-  aligned strided views backed by ONE shared contiguous buffer so in-kernel writes through
-  one view are immediately visible through every aliasing view."""
-  dt = dcs[0].dtype
-  if any(d.dtype != dt for d in dcs):
+def _materialize_shared_byte_span(origs: list[np.ndarray]) -> tuple[dict[tuple, np.ndarray], int] | None:
+  """Materialize a connected component of overlapping views (possibly differing in dtype,
+  offset, alignment, rank, or signed strides) into ONE aligned backing byte span so
+  every byte-level overlap is preserved identically across all typed views.
+
+  Returns ``(view_key_to_array, span_id)`` when representable in the compiled ABI,
+  or ``None`` when no aligned typed-pointer layout can preserve exact byte aliasing.
+  """
+  distinct_map: dict[tuple, np.ndarray] = {}
+  for o in origs:
+    if o.size == 0:
+      continue
+    vk = _view_identity_key(o)
+    if vk not in distinct_map:
+      distinct_map[vk] = o
+  if not distinct_map:
     return None
-  # Compute element-address min/max bounds and common byte-stride GCD across all views in group.
-  lows: list[int] = []
-  highs: list[int] = []
-  gcd_terms: list[int] = []
-  p0 = dcs[0].original.ctypes.data
-  for d in dcs:
-    orig = d.original
-    lo = orig.ctypes.data
-    hi = orig.ctypes.data
-    for n, s in zip(orig.shape, orig.strides):
-      if n > 1:
-        delta = (n - 1) * s
-        if delta < 0:
-          lo += delta
+  distinct = list(distinct_map.items())
+  all_native = all(o.dtype.isnative for _, o in distinct)
+  widths = [o.dtype.itemsize for _, o in distinct]
+  target_dts = [o.dtype.newbyteorder("=") for _, o in distinct]
+  align_lcm = math.lcm(*widths)
+  max_w = max(widths)
+  total_nbytes = sum(o.nbytes for _, o in distinct)
+
+  # Path 1: Identity byte mapping (handles 0-D, 0-stride, single-element, and already
+  # element-divisible strided views with unaligned base pointers).
+  if all_native and all(s % w == 0 for (_, o), w in zip(distinct, widths) for n, s in zip(o.shape, o.strides) if n > 1):
+    bounds = [_byte_bounds(o) for _, o in distinct]
+    min_byte = min(lo for lo, _ in bounds)
+    max_byte = max(hi for _, hi in bounds)
+    span = max_byte - min_byte
+    if span <= max(4096, 8 * total_nbytes):
+      for pad in range(align_lcm):
+        if all((o.ctypes.data - min_byte + pad) % w == 0 for (_, o), w in zip(distinct, widths)):
+          total_bytes = pad + span
+          raw_u64 = np.zeros((total_bytes + 7) // 8, dtype=np.uint64)
+          buf_u8 = raw_u64.view(np.uint8)[:total_bytes]
+          vkey_to_view: dict[tuple, np.ndarray] = {}
+          created: list[tuple[np.ndarray, np.ndarray]] = []
+          for (vk, o), w, dt in zip(distinct, widths, target_dts):
+            new_strides = tuple(w if n == 1 else s for n, s in zip(o.shape, o.strides))
+            u_k = np.ndarray(
+              shape=o.shape,
+              dtype=dt,
+              buffer=buf_u8,
+              offset=o.ctypes.data - min_byte + pad,
+              strides=new_strides,
+            )
+            _raw_bytes_view(u_k)[...] = _raw_bytes_view(o)
+            vkey_to_view[vk] = u_k
+            created.append((o, u_k))
+          for o, u_k in created:
+            if not o.flags.writeable:
+              u_k.setflags(write=False)
+          return vkey_to_view, id(raw_u64)
+
+  # Path 2: Periodic record-slot repacking (handles non-aligned record itemsizes like
+  # itemsize=9/11/17, mixed dtypes, partial intra-record overlaps, subarray fields,
+  # negative/N-D/mixed strides, and same-dtype non-native spans).
+  active_strides = sorted({abs(s) for _, o in distinct for n, s in zip(o.shape, o.strides) if n > 1 and s != 0})
+  if not active_strides:
+    # Single-element / 0-stride non-native same-dtype fallback.
+    if not all_native and all(
+      o.dtype == distinct[0][1].dtype and o.ctypes.data == distinct[0][1].ctypes.data for _, o in distinct
+    ):
+      w = widths[0]
+      dt = target_dts[0]
+      raw_u64 = np.zeros((w + 7) // 8, dtype=np.uint64)
+      buf_u8 = raw_u64.view(np.uint8)[:w]
+      vkey_to_view = {}
+      created = []
+      for vk, o in distinct:
+        new_strides = tuple(w if n == 1 else 0 for n in o.shape)
+        u_k = np.ndarray(shape=o.shape, dtype=dt, buffer=buf_u8, offset=0, strides=new_strides)
+        u_k[...] = o
+        vkey_to_view[vk] = u_k
+        created.append((o, u_k))
+      for o, u_k in created:
+        if not o.flags.writeable:
+          u_k.setflags(write=False)
+      return vkey_to_view, id(raw_u64)
+    return None
+
+  cand_set: set[int] = set()
+  g_all = math.gcd(*active_strides)
+  if g_all >= max_w:
+    cand_set.add(g_all)
+  for thresh in active_strides:
+    g_t = math.gcd(*(s for s in active_strides if s >= thresh))
+    if g_t >= max_w:
+      cand_set.add(g_t)
+  p0 = distinct[0][1].ctypes.data
+  diffs = [abs(o.ctypes.data - p0) for _, o in distinct[1:] if o.ctypes.data != p0]
+  if diffs:
+    g_d = math.gcd(*active_strides, *diffs)
+    if g_d >= max_w:
+      cand_set.add(g_d)
+
+  for period in sorted(cand_set):
+    view_meta: list[tuple[int, int, int, int, int]] = []
+    ok_p = True
+    for (_, o), w in zip(distinct, widths):
+      intra_lo = 0
+      intra_hi = 0
+      rec_lo_rel = 0
+      rec_hi_rel = 0
+      for n, s in zip(o.shape, o.strides):
+        if n <= 1 or s == 0:
+          continue
+        if s % period == 0:
+          delta = (n - 1) * (s // period)
+          if delta < 0:
+            rec_lo_rel += delta
+          else:
+            rec_hi_rel += delta
         else:
-          hi += delta
-      if s != 0:
-        gcd_terms.append(abs(s))
-    lows.append(lo)
-    highs.append(hi)
-    diff = abs(orig.ctypes.data - p0)
-    if diff != 0:
-      gcd_terms.append(diff)
-  min_lo = min(lows)
-  max_hi = max(highs)
-  if not gcd_terms:
-    # All views address the single element at min_lo (0-stride broadcast views).
-    anchor_orig = dcs[0].original
-    scalar_view = np.lib.stride_tricks.as_strided(anchor_orig, shape=(1,), strides=(dt.itemsize,))
-    span_buf = np.require(scalar_view, dtype=dt, requirements=["A", "C"])
-    out: dict[int, np.ndarray] = {}
-    for d in dcs:
-      out[id(d)] = np.lib.stride_tricks.as_strided(
-        span_buf, shape=d.original.shape, strides=(0,) * d.original.ndim, writeable=True
-      )
-    return out
-  g = math.gcd(*gcd_terms)
-  if g <= 0 or (max_hi - min_lo) % g != 0:
-    return None
-  span_len = (max_hi - min_lo) // g + 1
-  # Anchor at an array element located at exact byte address `min_lo` by flipping negative-stride axes.
-  min_idx = lows.index(min_lo)
-  anchor_raw = dcs[min_idx].original
-  flip = tuple(slice(None, None, -1) if s < 0 else slice(None) for s in anchor_raw.strides)
-  anchor = anchor_raw[flip] if anchor_raw.ndim > 0 else anchor_raw
-  if anchor.ctypes.data != min_lo:
-    return None
-  span_view = np.lib.stride_tricks.as_strided(anchor, shape=(span_len,), strides=(g,))
-  if span_view.dtype == dt and span_view.flags.aligned:
-    span_buf = np.ascontiguousarray(span_view)
-  else:
-    span_buf = np.require(span_view, dtype=dt, requirements=["A", "C"])
-  out = {}
-  itemsize = dt.itemsize
-  for d in dcs:
-    orig = d.original
-    start_idx = (orig.ctypes.data - min_lo) // g
-    elem_strides = tuple((s // g) * itemsize for s in orig.strides)
-    view = np.lib.stride_tricks.as_strided(
-      span_buf[start_idx : start_idx + 1], shape=orig.shape, strides=elem_strides, writeable=True
-    )
-    d._materialized = view
-    out[id(d)] = view
-  return out
+          if s % w != 0:
+            ok_p = False
+            break
+          delta = (n - 1) * s
+          if delta < 0:
+            intra_lo += delta
+          else:
+            intra_hi += delta
+      if not ok_p:
+        break
+      span_len = (intra_hi + w) - intra_lo
+      if span_len > period:
+        ok_p = False
+        break
+      view_meta.append((intra_lo, intra_hi, span_len, rec_lo_rel, rec_hi_rel))
+    if not ok_p:
+      continue
+    if not all_native:
+      if any(o.dtype != distinct[0][1].dtype for _, o in distinct):
+        continue
+      if any(m[0] != 0 or m[1] != 0 for m in view_meta):
+        continue
+
+    ref = distinct[0][1].ctypes.data
+    shifts = list(dict.fromkeys((o.ctypes.data + m[0] - ref) % period for (_, o), m in zip(distinct, view_meta)))
+    for shift in shifts:
+      origin = ref + shift
+      placed: list[tuple[int, int, int, int, int, int]] = []
+      fits = True
+      for (_, o), m in zip(distinct, view_meta):
+        intra_lo, _intra_hi, span_len, rec_lo_rel, rec_hi_rel = m
+        base_rec, r_lo = divmod(o.ctypes.data + intra_lo - origin, period)
+        if r_lo + span_len > period:
+          fits = False
+          break
+        r_k = r_lo - intra_lo
+        placed.append((base_rec, r_lo, r_k, span_len, rec_lo_rel, rec_hi_rel))
+      if not fits:
+        continue
+      if not all_native and any(pl[2] != placed[0][2] for pl in placed):
+        continue
+
+      pad_found: int | None = None
+      for pad in range(align_lcm):
+        if all((pad + pl[2]) % w == 0 for pl, w in zip(placed, widths)):
+          pad_found = pad
+          break
+      if pad_found is None:
+        continue
+
+      min_rec = min(pl[0] + pl[4] for pl in placed)
+      max_rec = max(pl[0] + pl[5] for pl in placed)
+      n_records = max_rec - min_rec + 1
+      used_p = max(pl[1] + pl[3] for pl in placed)
+      p_prime = ((pad_found + used_p + align_lcm - 1) // align_lcm) * align_lcm
+      total_bytes = n_records * p_prime
+      if total_bytes > max(1 << 20, 16 * total_nbytes):
+        continue
+
+      raw_u64 = np.zeros((total_bytes + 7) // 8, dtype=np.uint64)
+      buf_u8 = raw_u64.view(np.uint8)[:total_bytes]
+      vkey_to_view = {}
+      created = []
+      for (vk, o), w, dt, pl in zip(distinct, widths, target_dts, placed):
+        base_rec, _r_lo, r_k, _span_len, _rlo, _rhi = pl
+        byte_off = (base_rec - min_rec) * p_prime + pad_found + r_k
+        new_strides = tuple(
+          w if n == 1 else (0 if s == 0 else ((s // period) * p_prime if s % period == 0 else s))
+          for n, s in zip(o.shape, o.strides)
+        )
+        u_k = np.ndarray(shape=o.shape, dtype=dt, buffer=buf_u8, offset=byte_off, strides=new_strides)
+        if all_native:
+          _raw_bytes_view(u_k)[...] = _raw_bytes_view(o)
+        else:
+          u_k[...] = o
+        vkey_to_view[vk] = u_k
+        created.append((o, u_k))
+      for o, u_k in created:
+        if not o.flags.writeable:
+          u_k.setflags(write=False)
+      return vkey_to_view, id(raw_u64)
+
+  return None
 
 
 def _rewrite_leaf_layouts(key, leaves: list, replaced: set[int], pos: list[int]):
@@ -294,14 +440,45 @@ def _rewrite_leaf_layouts(key, leaves: list, replaced: set[int], pos: list[int])
   return key
 
 
-def _resolve_overlapping_deferred_copies(arg_keys: tuple, cell_keys: tuple, leaves: list, fixups: list):
-  """Materialize overlapping AoS ``_DeferredCopy`` views with mixed/negative/N-D strides into
-  shared aligned strided views BEFORE specialization lookup so aliasing & strides stay exact."""
-  dc_entries = [(i, lv) for i, lv in enumerate(leaves) if isinstance(lv, _DeferredCopy) and lv.size > 0]
-  if len(dc_entries) < 2:
-    return arg_keys, cell_keys
-  n_dc = len(dc_entries)
-  parent = list(range(n_dc))
+def _resolve_overlapping_leaves(
+  arg_keys: tuple, cell_keys: tuple, leaves: list, fixups: list
+) -> tuple[tuple, tuple, dict[int, tuple[np.ndarray, int]]]:
+  """Build connected components of overlapping byte ranges across ALL array leaves before
+  choosing copy strategies. Materialize representable overlapping components into a single
+  aligned shared backing span BEFORE specialization lookup so layouts, strides, and live
+  byte-level aliasing stay exact.
+
+  Returns ``(arg_keys2, cell_keys2, leaf_backing)`` where ``leaf_backing[id(view)]`` maps
+  each materialized shared view to ``(original_array, span_id)``.
+  """
+  leaf_backing: dict[int, tuple[np.ndarray, int]] = {}
+  eager_fixups = [(orig, conv) for orig, conv in fixups if not isinstance(conv, _DeferredCopy)]
+
+  # Each entry: (leaf_idx, orig_ndarray, kind) where kind in ("dc", "live", "eager", "device").
+  entries: list[tuple[int, np.ndarray, str]] = []
+  for idx, lv in enumerate(leaves):
+    if isinstance(lv, _DeferredCopy):
+      if lv.size > 0:
+        entries.append((idx, lv.original, "dc"))
+    elif isinstance(lv, DeviceArray):
+      if lv._host is not None and lv._host.size > 0:
+        entries.append((idx, lv._host, "device"))
+    elif isinstance(lv, np.ndarray) and lv.size > 0:
+      matched_orig = None
+      for orig, conv in eager_fixups:
+        if lv is conv or _arrays_may_overlap(lv, conv):
+          matched_orig = orig
+          break
+      if matched_orig is not None:
+        entries.append((idx, matched_orig, "eager"))
+      else:
+        entries.append((idx, lv, "live"))
+
+  if len(entries) < 2:
+    return arg_keys, cell_keys, leaf_backing
+
+  n_e = len(entries)
+  parent = list(range(n_e))
 
   def _find(i: int) -> int:
     while parent[i] != i:
@@ -309,44 +486,75 @@ def _resolve_overlapping_deferred_copies(arg_keys: tuple, cell_keys: tuple, leav
       i = parent[i]
     return i
 
-  for i in range(n_dc):
-    for j in range(i + 1, n_dc):
-      if _deferred_copies_may_overlap(dc_entries[i][1], dc_entries[j][1]):
+  for i in range(n_e):
+    for j in range(i + 1, n_e):
+      if _arrays_may_overlap(entries[i][1], entries[j][1]):
         parent[_find(i)] = _find(j)
 
-  groups: dict[int, list[tuple[int, _DeferredCopy]]] = {}
-  for i in range(n_dc):
-    groups.setdefault(_find(i), []).append(dc_entries[i])
-
-  dc_to_view: dict[int, np.ndarray] = {}
-  for grp in groups.values():
-    distinct = list({id(dc): dc for _, dc in grp}.values())
-    if len(distinct) < 2:
-      continue
-    # Equal-positive-stride 1-D views stay lazy until _finalize_fixups (preserving LiveFields dead-field elision).
-    if all(_deferred_copies_alias_1d_span(distinct[0], d) for d in distinct[1:]):
-      continue
-    shared = _materialize_shared_strided_span(distinct)
-    if shared is not None:
-      dc_to_view.update(shared)
-  if not dc_to_view:
-    return arg_keys, cell_keys
+  groups: dict[int, list[tuple[int, np.ndarray, str]]] = {}
+  for i in range(n_e):
+    groups.setdefault(_find(i), []).append(entries[i])
 
   replaced_indices: set[int] = set()
-  for idx, lv in enumerate(leaves):
-    if isinstance(lv, _DeferredCopy) and id(lv) in dc_to_view:
-      leaves[idx] = dc_to_view[id(lv)]
+  dc_to_view: dict[int, np.ndarray] = {}
+  extra_fixups: list[tuple[np.ndarray, np.ndarray]] = []
+
+  for grp in groups.values():
+    if not any(kind in ("dc", "eager") for _, _, kind in grp):
+      continue
+    if any(kind in ("device", "eager") for _, _, kind in grp):
+      # Cannot pack a GPU DeviceArray or split eager copy into a host shared byte span;
+      # _finalize_fixups will select a safe fallback if any overlapping pair has a writer.
+      continue
+
+    distinct_vkeys = list(dict.fromkeys(_view_identity_key(orig) for _, orig, _ in grp))
+    if len(distinct_vkeys) < 2:
+      # All leaves in this component are identical views sharing one deduplicated _DeferredCopy.
+      continue
+
+    # Equal-positive-stride 1-D same-dtype _DeferredCopy components stay lazy until
+    # _finalize_fixups so LiveFields dead-field elision still skips unused fields.
+    if all(kind == "dc" for _, _, kind in grp):
+      distinct_dcs = list({id(leaves[idx]): leaves[idx] for idx, _, _ in grp}.values())
+      if len(distinct_dcs) >= 2 and all(_deferred_copies_alias_1d_span(distinct_dcs[0], d) for d in distinct_dcs[1:]):
+        continue
+
+    shared = _materialize_shared_byte_span([orig for _, orig, _ in grp])
+    if shared is None:
+      # Unrepresentable in the compiled ABI; leave untouched so _finalize_fixups
+      # checks LiveFields and selects a semantics-preserving fallback if written.
+      continue
+
+    vkey_to_view, span_id = shared
+    for idx, orig, kind in grp:
+      u_k = vkey_to_view[_view_identity_key(orig)]
+      prev = leaves[idx]
+      leaves[idx] = u_k
       replaced_indices.add(idx)
+      leaf_backing[id(u_k)] = (orig, span_id)
+      if kind == "dc" and isinstance(prev, _DeferredCopy):
+        prev._materialized = u_k
+        dc_to_view[id(prev)] = u_k
+      elif kind == "live":
+        # A plain live ndarray moved into the shared span must also write back if mutated.
+        extra_fixups.append((orig, u_k))
+
+  if not replaced_indices:
+    return arg_keys, cell_keys, leaf_backing
+
   for fi, (orig, conv) in enumerate(fixups):
     if isinstance(conv, _DeferredCopy) and id(conv) in dc_to_view:
       fixups[fi] = (orig, dc_to_view[id(conv)])
+  if extra_fixups:
+    fixups.extend(extra_fixups)
+
   pos = [0]
   arg_keys2 = tuple(_rewrite_leaf_layouts(k, leaves, replaced_indices, pos) for k in arg_keys)
   cell_keys2 = tuple((n, _rewrite_leaf_layouts(k, leaves, replaced_indices, pos)) for n, k in cell_keys)
-  return arg_keys2, cell_keys2
+  return arg_keys2, cell_keys2, leaf_backing
 
 
-def _materialize_shared_1d_span(dcs: list[_DeferredCopy]) -> None:
+def _materialize_shared_1d_span(dcs: list[_DeferredCopy]) -> int:
   """Materialize overlapping 1-D AoS field views into one shared contiguous buffer so
   in-kernel mutations through one view are immediately visible through every aliasing view."""
   stride = dcs[0].original.strides[0]
@@ -362,7 +570,12 @@ def _materialize_shared_1d_span(dcs: list[_DeferredCopy]) -> None:
     span_buf = np.require(span_view, dtype=dt, requirements=["A", "C"])
   for dc in dcs:
     off = (dc.original.ctypes.data - min_ptr) // stride
-    dc._materialized = span_buf[off : off + dc.original.shape[0]]
+    view = span_buf[off : off + dc.original.shape[0]]
+    if not dc.original.flags.writeable:
+      view = view.view()
+      view.setflags(write=False)
+    dc._materialized = view
+  return id(span_buf)
 
 
 def _disjoint_arrays(values):
@@ -385,6 +598,11 @@ def _disjoint_arrays(values):
     elif isinstance(value, DeviceArray):
       if not value.nbytes:
         continue
+      if value._host is not None and value._host.size:
+        for prev_dc in deferred:
+          if _arrays_may_overlap(prev_dc.original, value._host):
+            return False
+        host_ndarrays.append(value._host)
       host_ranges.append((value._addr, value._addr + value.nbytes))
       buf = value._dev_buf
       if buf is not None:
@@ -2216,7 +2434,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
         if not is_streaming_active():
           return run_with_vram_budget(self, args, backend_name, auto_mode=True, mem_info=mem_info)
-      spec, leaves, fixups = self._prepare(args, {}, backend_name)
+      spec, leaves, fixups = self._prepare(args, {}, backend_name, allow_fallback=True)
+      if fixups is _PYTHON_FALLBACK:
+        return self.fn(*args)
       result = spec._run(leaves)
       if fixups:
         for original, converted in fixups:
@@ -2249,7 +2469,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
       if not is_streaming_active():
         return run_with_vram_budget(self, args, backend_name, kwargs=kwargs, auto_mode=True)
-    spec, leaves, fixups = self._prepare(args, kwargs, backend_name)
+    spec, leaves, fixups = self._prepare(args, kwargs, backend_name, allow_fallback=True)
+    if fixups is _PYTHON_FALLBACK:
+      return self.fn(*args, **kwargs)
     result = spec._run(leaves)
     if fixups:
       for original, converted in fixups:
@@ -2257,7 +2479,15 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           np.copyto(original, converted, casting="unsafe")
     return result
 
-  def _prepare(self, args: tuple, kwargs: dict, backend_name: str | None = None, *, bound_varying=None):
+  def _prepare(
+    self,
+    args: tuple,
+    kwargs: dict,
+    backend_name: str | None = None,
+    *,
+    bound_varying=None,
+    allow_fallback: bool = False,
+  ):
     if not kwargs and bound_varying is None:
       mru = self._mru
       if mru is not None:
@@ -2279,55 +2509,53 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     try:
       with sig.adapt_scope(), sig.defer_copy_scope():
         arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
+        cells = self._closure_cells
+        if cells is None:
+          cell_keys = ()
+        else:
+          cc = self._closure_cache
+          if cc is not None:
+            c_objs, c_keys, c_leaves = cc
+            ok = True
+            for cell, expected in zip(cells, c_objs):
+              try:
+                val = cell.cell_contents
+              except ValueError:
+                val = _UNBOUND
+              if val is not expected:
+                ok = False
+                break
+            if ok:
+              cell_keys = c_keys
+              if c_leaves:
+                leaves.extend(c_leaves)
+            else:
+              cc = None
+          if cc is None:
+            fn_leaf_start = len(leaves)
+            fn_fixup_start = len(fixups)
+            fn_key = sig.classify(self.fn, leaves, fixups)
+            cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+            if len(fixups) == fn_fixup_start and isinstance(fn_key[3], tuple):
+              cur_objs = []
+              all_imm = True
+              for cell in cells:
+                try:
+                  val = cell.cell_contents
+                except ValueError:
+                  val = _UNBOUND
+                else:
+                  if not _is_immutable_implicit(val):
+                    all_imm = False
+                    break
+                cur_objs.append(val)
+              if all_imm:
+                self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
-    cells = self._closure_cells
-    if cells is None:
-      cell_keys = ()
-    else:
-      cc = self._closure_cache
-      if cc is not None:
-        c_objs, c_keys, c_leaves = cc
-        ok = True
-        for cell, expected in zip(cells, c_objs):
-          try:
-            val = cell.cell_contents
-          except ValueError:
-            val = _UNBOUND
-          if val is not expected:
-            ok = False
-            break
-        if ok:
-          cell_keys = c_keys
-          if c_leaves:
-            leaves.extend(c_leaves)
-        else:
-          cc = None
-      if cc is None:
-        fn_leaf_start = len(leaves)
-        fn_fixup_start = len(fixups)
-        try:
-          fn_key = sig.classify(self.fn, leaves, fixups)
-        except sig.Unsupported as e:
-          raise TypeError(f"{self.fn.__name__}(): {e}") from None
-        cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
-        if len(fixups) == fn_fixup_start and isinstance(fn_key[3], tuple):
-          cur_objs = []
-          all_imm = True
-          for cell in cells:
-            try:
-              val = cell.cell_contents
-            except ValueError:
-              val = _UNBOUND
-            else:
-              if not _is_immutable_implicit(val):
-                all_imm = False
-                break
-            cur_objs.append(val)
-          if all_imm:
-            self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
+    leaf_backing: dict[int, tuple[np.ndarray, int]] = {}
     if fixups:
-      arg_keys, cell_keys = _resolve_overlapping_deferred_copies(arg_keys, cell_keys, leaves, fixups)
+      arg_keys, cell_keys, leaf_backing = _resolve_overlapping_leaves(arg_keys, cell_keys, leaves, fixups)
     code = self._code
     table = _tables.get(code)
     if table is None:
@@ -2379,8 +2607,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
           had_fixups = bool(fixups)
-          passed, writeback = self._finalize_fixups(spec, passed, fixups)
-          if not kwargs and bound_varying is None and not had_fixups:
+          passed, writeback = self._finalize_fixups(
+            spec, passed, fixups, leaf_backing, allow_fallback=allow_fallback or (bound_varying is not None)
+          )
+          if not kwargs and bound_varying is None and not had_fixups and writeback is not _PYTHON_FALLBACK:
             self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
           return spec, passed, writeback
     with _compile_lock:
@@ -2391,8 +2621,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         passed = self._match(spec, leaves, fixups)
         if passed is not None:
           had_fixups = bool(fixups)
-          passed, writeback = self._finalize_fixups(spec, passed, fixups)
-          if not kwargs and bound_varying is None and not had_fixups:
+          passed, writeback = self._finalize_fixups(
+            spec, passed, fixups, leaf_backing, allow_fallback=allow_fallback or (bound_varying is not None)
+          )
+          if not kwargs and bound_varying is None and not had_fixups and writeback is not _PYTHON_FALLBACK:
             self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
           return spec, passed, writeback
       if options is None:
@@ -2403,24 +2635,40 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
     had_fixups = bool(fixups)
-    passed, writeback = self._finalize_fixups(spec, passed, fixups)
-    if not kwargs and bound_varying is None and not had_fixups:
+    passed, writeback = self._finalize_fixups(
+      spec, passed, fixups, leaf_backing, allow_fallback=allow_fallback or (bound_varying is not None)
+    )
+    if not kwargs and bound_varying is None and not had_fixups and writeback is not _PYTHON_FALLBACK:
       self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
     return spec, passed, writeback
 
   @staticmethod
-  def _finalize_fixups(spec: Specialization, passed: list, fixups: list) -> tuple[list, list]:
-    """Selectively materialize only live ``_DeferredCopy`` AoS fields and emit post-call
-    writeback ``fixups`` strictly for mutated fields (with overlapping-view alias safety)."""
+  def _finalize_fixups(
+    spec: Specialization,
+    passed: list,
+    fixups: list,
+    leaf_backing: dict[int, tuple[np.ndarray, int]] | None = None,
+    *,
+    allow_fallback: bool = False,
+  ) -> tuple[list, Any]:
+    """Selectively materialize only live ``_DeferredCopy`` AoS fields, verify byte-level
+    aliasing across every live written component (selecting ``_PYTHON_FALLBACK`` if an
+    unrepresentable overlapping component has a writer), and emit deduplicated post-call
+    writeback ``fixups`` strictly for mutated fields."""
     if not fixups:
       return passed, []
+    backing_map: dict[int, tuple[np.ndarray, int]] = dict(leaf_backing) if leaf_backing else {}
     live = spec.live_fields
+    live_bufs = live.all_buf_params if spec.elaborated.writes_unknown else live.live_buf_params
+    written_bufs = live.all_buf_params if spec.elaborated.writes_unknown else live.written_buf_params
+
     live_dcs: list[tuple[int, _DeferredCopy]] = [
-      (k, lv) for k, lv in enumerate(passed) if isinstance(lv, _DeferredCopy) and k in live.live_buf_params
+      (k, lv) for k, lv in enumerate(passed) if isinstance(lv, _DeferredCopy) and k in live_bufs
     ]
+    dc_span_id: dict[int, int] = {}
     # Alias-safe shared span materialization for overlapping 1-D views of the same AoS field
     # whenever at least one of the overlapping views is written by `spec`.
-    if len(live_dcs) >= 2 and live.written_buf_params:
+    if len(live_dcs) >= 2 and written_bufs:
       n_ld = len(live_dcs)
       parent = list(range(n_ld))
 
@@ -2441,23 +2689,74 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         groups.setdefault(_find(i), []).append(live_dcs[i])
       for grp in groups.values():
         distinct_dcs = list({id(dc): dc for _, dc in grp}.values())
-        if len(distinct_dcs) >= 2 and any(k in live.written_buf_params for k, _ in grp):
-          _materialize_shared_1d_span(distinct_dcs)
+        if len(distinct_dcs) >= 2 and any(k in written_bufs for k, _ in grp):
+          span_id = _materialize_shared_1d_span(distinct_dcs)
+          for dc in distinct_dcs:
+            dc_span_id[id(dc)] = span_id
+
+    # Verify byte-level aliasing soundness across ALL live array parameters involving a writer
+    # BEFORE materializing independent copies or invoking the compiled kernel.
+    if allow_fallback and written_bufs:
+      eager_fixups = [
+        (orig, conv) for orig, conv in fixups if not isinstance(conv, _DeferredCopy) and id(conv) not in backing_map
+      ]
+      param_origin: dict[int, tuple[np.ndarray, tuple]] = {}
+      for k in live_bufs:
+        if k >= len(passed):
+          continue
+        lv = passed[k]
+        if isinstance(lv, _DeferredCopy):
+          if lv.size > 0:
+            sid = dc_span_id.get(id(lv))
+            btag = ("SPAN", sid) if sid is not None else ("DC", id(lv))
+            param_origin[k] = (lv.original, btag)
+        elif id(lv) in backing_map:
+          orig_arr, sid = backing_map[id(lv)]
+          if orig_arr.size > 0:
+            param_origin[k] = (orig_arr, ("SPAN", sid))
+        elif isinstance(lv, np.ndarray) and lv.size > 0:
+          matched = None
+          for orig_arr, conv in eager_fixups:
+            if lv is conv or _arrays_may_overlap(lv, conv):
+              matched = (orig_arr, ("EAGER", id(conv)))
+              break
+          param_origin[k] = matched if matched is not None else (lv, ("LIVE",))
+        elif isinstance(lv, DeviceArray) and lv._host is not None and lv._host.size > 0:
+          param_origin[k] = (lv._host, ("LIVE",))
+
+      for k1 in written_bufs:
+        info1 = param_origin.get(k1)
+        if info1 is None:
+          continue
+        orig1, tag1 = info1
+        for k2, (orig2, tag2) in param_origin.items():
+          if k1 == k2 or tag1 == tag2:
+            continue
+          if _arrays_may_overlap(orig1, orig2):
+            return passed, _PYTHON_FALLBACK
 
     writeback: list[tuple[np.ndarray, np.ndarray]] = []
-    seen_wb: set[int] = set()
+    seen_wb: set[tuple] = set()
     converted_to_idx: dict[int, list[int]] = {}
+
+    def _wb_key(orig: np.ndarray, conv: np.ndarray, span_id: int | None) -> tuple:
+      dt_key = orig.dtype.itemsize if orig.dtype.isnative else orig.dtype
+      return (span_id, orig.ctypes.data, orig.shape, orig.strides, dt_key)
+
     for k, lv in enumerate(passed):
       if isinstance(lv, _DeferredCopy):
-        if k in live.dead_buf_params:
+        if k not in live_bufs:
           # Skip copying/deinterleaving dead AoS fields completely!
           passed[k] = lv.original
         else:
           arr = lv.materialize()
           passed[k] = arr
-          if k in live.written_buf_params and id(lv) not in seen_wb:
-            seen_wb.add(id(lv))
-            writeback.append((lv.original, arr))
+          sid = dc_span_id.get(id(lv))
+          if k in written_bufs and lv.original.flags.writeable:
+            wkey = _wb_key(lv.original, arr, sid if sid is not None else id(lv))
+            if wkey not in seen_wb:
+              seen_wb.add(wkey)
+              writeback.append((lv.original, arr))
       else:
         converted_to_idx.setdefault(id(lv), []).append(k)
 
@@ -2466,10 +2765,18 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         continue
       idxs = converted_to_idx.get(id(conv))
       if idxs is None:
-        if spec._has_writes:
+        if spec._has_writes and orig.flags.writeable:
+          wkey = _wb_key(orig, conv, id(conv))
+          if wkey not in seen_wb:
+            seen_wb.add(wkey)
+            writeback.append((orig, conv))
+      elif any(k in written_bufs for k in idxs) and orig.flags.writeable:
+        binfo = backing_map.get(id(conv))
+        sid = binfo[1] if binfo is not None else id(conv)
+        wkey = _wb_key(orig, conv, sid)
+        if wkey not in seen_wb:
+          seen_wb.add(wkey)
           writeback.append((orig, conv))
-      elif any(k in live.written_buf_params for k in idxs):
-        writeback.append((orig, conv))
     return passed, writeback
 
   @staticmethod
@@ -2665,7 +2972,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     if len(set(varying)) != len(varying) or any(name not in names for name in varying):
       raise ValueError("varying must name distinct parameters")
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name, bound_varying=varying)
-    if fixups:
+    if fixups is _PYTHON_FALLBACK or fixups:
       raise ValueError("binding requires directly representable input buffers")
     slots = {}
     keys = {}
