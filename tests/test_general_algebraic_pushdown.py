@@ -26,6 +26,103 @@ def _prim_fold(op: str, tp) -> ir.Fold:
   return ir.Fold(r, a, a, b, [], ops.prim(op, (a, b), tp), None, op, None)
 
 
+@pytest.mark.parametrize("seed", [True, False])
+def test_homomorphism_reuses_fold_laws(seed):
+  from parakeet.transforms.algebraic_rewrites import _rewrite_reduce_homomorphism
+  from parakeet.transforms.analysis_context import AnalysisContext
+
+  x = ir.Var("x", Bool)
+  fold = _prim_fold("and", Bool)
+  value = fold.value = ops.prim("not", (x,), Bool)
+  init = fold.init = ir.Const(seed, Bool)
+  red = ir.IndexReduce((ir.Const(3, ops.I),), (ir.Var("i", ops.I),), [], [fold], ir.Scope("r"), ir.Scope("f"))
+  ctx = AnalysisContext(ir.Function("probe", [x], [red], [fold.result], red.home))
+
+  with ctx.activate():
+    for attempt in range(2):
+      result = _rewrite_reduce_homomorphism(red, {}, {}, False)
+      assert red.folds[0] is fold and fold.value is value and fold.init is init
+      if seed:
+        assert result is not None
+        inner, post = result
+        source = inner.folds[0]
+        assert inner.body[-1].value is x and source.value is inner.body[-1].var
+        assert source.op == "or" and source.init.value is False
+        assert post.var is fold.result and post.value.op == "not"
+        assert post.value.args[0] is source.result
+      else:
+        assert result is None
+      # One lookup per fold, including key construction on a cache hit.
+      assert ctx.stats["law_cache_misses"] == 2
+      assert ctx.stats["law_cache_hits"] == 2 * attempt
+
+
+def test_homomorphism_no_candidate_skips_law_lookup():
+  from parakeet.transforms.algebraic_rewrites import _rewrite_reduce_homomorphism
+  from parakeet.transforms.analysis_context import AnalysisContext
+
+  x = ir.Var("x", Float64)
+  fold = _prim_fold("mul", Float64)
+  fold.value = ops.prim("exp", (x,), Float64)
+  fold.init = ir.Const(1.0, Float64)
+  red = ir.IndexReduce((ir.Const(3, ops.I),), (ir.Var("i", ops.I),), [], [fold], ir.Scope("r"), ir.Scope("f"))
+  ctx = AnalysisContext(ir.Function("probe", [x], [red], [fold.result], red.home))
+  with ctx.activate():
+    assert _rewrite_reduce_homomorphism(red, {}, {}, fast_math=False) is None
+  assert ctx.stats["law_cache_misses"] == ctx.stats["law_cache_hits"] == 0
+
+
+def test_homomorphism_reuses_fold_laws_for_custom_combiner():
+  """Arbitrary user-defined producer-guided combiners reuse both fold laws without extra lookups."""
+  from parakeet.ndtypes import BufType
+  from parakeet.transforms.algebraic_rewrites import _rewrite_reduce_homomorphism
+  from parakeet.transforms.analysis_context import AnalysisContext
+
+  buf = ir.Var("buf", BufType(Int64))
+  idx = ir.Var("i", ops.I)
+  ai, bi, ri = ir.Var("ai", Int64), ir.Var("bi", Int64), ir.Var("ri", Int64)
+  # Custom associative source combiner: a + b + 1 (identity = -1)
+  fold_in = ir.Fold(
+    ri,
+    ai,
+    ai,
+    bi,
+    [],
+    ops.prim("add", (ops.prim("add", (ai, bi), Int64), ir.Const(1, Int64)), Int64),
+    None,
+    "custom_in",
+    None,
+  )
+  ao, bo, ro = ir.Var("ao", Int64), ir.Var("bo", Int64), ir.Var("ro", Int64)
+  # Custom associative destination combiner: a + b - 1 (identity = +1); neg(a+b+1) == (-a)+(-b)-1
+  fold_out = ir.Fold(
+    ro,
+    ao,
+    ao,
+    bo,
+    [],
+    ops.prim("sub", (ops.prim("add", (ao, bo), Int64), ir.Const(1, Int64)), Int64),
+    ir.Const(1, Int64),
+    "custom_out",
+    None,
+  )
+  val = fold_out.value = ops.prim("neg", (ir.Load(buf, idx),), Int64)
+  red = ir.IndexReduce((ir.Const(4, ops.I),), (idx,), [], [fold_out], ir.Scope("r"), ir.Scope("f"))
+  ctx = AnalysisContext(ir.Function("probe_custom", [buf], [red], [fold_out.result], red.home))
+
+  with ctx.activate():
+    for attempt in range(2):
+      result = _rewrite_reduce_homomorphism(red, {}, {buf.uid: fold_in}, fast_math=False)
+      assert red.folds[0] is fold_out and fold_out.value is val
+      assert result is not None
+      inner, post = result
+      source = inner.folds[0]
+      assert source.op == "custom_in" and source.init is not None and source.init.value == -1
+      assert post.var is fold_out.result and post.value.op == "neg" and post.value.args[0] is source.result
+      assert ctx.stats["law_cache_misses"] == 2
+      assert ctx.stats["law_cache_hits"] == 2 * attempt
+
+
 def _lse_fold(tp) -> ir.Fold:
   a, b, m, r = ir.Var("a", tp), ir.Var("b", tp), ir.Var("m", tp), ir.Var("r", tp)
   comb = [ir.Assign(m, ops.prim("max", (a, b), tp))]
