@@ -700,7 +700,12 @@ static __device__ __forceinline__ void parakeet_page_signal(
     unsigned int* page_ctr,
     unsigned int delta) {
   asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+#if __CUDA_ARCH__ >= 700
+  unsigned int old_v;
+  asm volatile("atom.release.gpu.global.add.u32 %0, [%1], %2;\n" : "=r"(old_v) : "l"(page_ctr), "r"(delta) : "memory");
+#else
   atomicAdd(page_ctr, delta);
+#endif
 }
 
 static __device__ __forceinline__ void parakeet_page_wait(
@@ -710,6 +715,110 @@ static __device__ __forceinline__ void parakeet_page_wait(
   do {
     asm volatile("ld.global.acquire.gpu.b32 %0, [%1];\n" : "=r"(cur) : "l"(page_ctr) : "memory");
   } while (cur < target);
+}
+
+static __device__ __forceinline__ void parakeet_page_signal_sys(
+    unsigned int* page_ctr,
+    unsigned int delta) {
+  asm volatile("fence.acq_rel.sys;\n" ::: "memory");
+  unsigned int old_v;
+  asm volatile("atom.release.sys.global.add.u32 %0, [%1], %2;\n" : "=r"(old_v) : "l"(page_ctr), "r"(delta) : "memory");
+}
+
+static __device__ __forceinline__ void parakeet_page_wait_sys(
+    unsigned int* page_ctr,
+    unsigned int target) {
+  unsigned int cur = 0u;
+  do {
+    asm volatile("ld.global.acquire.sys.b32 %0, [%1];\n" : "=r"(cur) : "l"(page_ctr) : "memory");
+  } while (cur < target);
+}
+
+static __device__ __forceinline__ void parakeet_page_signal_cluster(
+    unsigned int* page_ctr,
+    unsigned int delta) {
+#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1200
+  asm volatile("fence.acq_rel.cluster;\n" ::: "memory");
+  unsigned int old_v;
+  asm volatile(
+      "atom.release.cluster.global.add.u32 %0, [%1], %2;\n"
+      : "=r"(old_v)
+      : "l"(page_ctr), "r"(delta)
+      : "memory");
+#else
+  parakeet_page_signal(page_ctr, delta);
+#endif
+}
+
+static __device__ __forceinline__ void parakeet_page_wait_cluster(
+    unsigned int* page_ctr,
+    unsigned int target) {
+#if __CUDA_ARCH__ >= 900 && __CUDA_ARCH__ < 1200
+  unsigned int cur = 0u;
+  do {
+    asm volatile("ld.global.acquire.cluster.b32 %0, [%1];\n" : "=r"(cur) : "l"(page_ctr) : "memory");
+  } while (cur < target);
+#else
+  parakeet_page_wait(page_ctr, target);
+#endif
+}
+
+static __device__ __forceinline__ void parakeet_grid_epoch_barrier_sys(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+  __syncthreads();
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    unsigned int next_gen = (*local_epoch) + 1u;
+    asm volatile("fence.acq_rel.sys;\n" ::: "memory");
+    unsigned int old_v = 0u;
+    asm volatile("atom.acq_rel.sys.global.add.u32 %0, [%1], 1;\n" : "=r"(old_v) : "l"(arrive_ctr) : "memory");
+    unsigned int arrived = old_v + 1u;
+    if (arrived == n_ctas) {
+      unsigned int sink_v = 0u;
+      asm volatile("atom.release.sys.global.exch.b32 %0, [%1], %2;\n" : "=r"(sink_v) : "l"(arrive_ctr), "r"(0u) : "memory");
+      asm volatile("fence.acq_rel.sys;\n" ::: "memory");
+      asm volatile("atom.release.sys.global.exch.b32 %0, [%1], %2;\n" : "=r"(sink_v) : "l"(epoch_gen), "r"(next_gen) : "memory");
+    } else {
+      unsigned int cur = 0u;
+      do {
+        asm volatile("ld.global.acquire.sys.b32 %0, [%1];\n" : "=r"(cur) : "l"(epoch_gen) : "memory");
+      } while (cur < next_gen);
+    }
+    *local_epoch = next_gen;
+  }
+  __syncthreads();
+}
+
+static __device__ __forceinline__ void parakeet_grid_epoch_barrier_dual_sys(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+  __syncthreads();
+  if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {
+    unsigned int cur_ep = *local_epoch;
+    unsigned int bank = cur_ep & 1u;
+    unsigned int next_gen = cur_ep + 1u;
+    asm volatile("fence.acq_rel.sys;\n" ::: "memory");
+    unsigned int old_v = 0u;
+    asm volatile("atom.acq_rel.sys.global.add.u32 %0, [%1], 1;\n" : "=r"(old_v) : "l"(&arrive_ctr[bank]) : "memory");
+    unsigned int arrived = old_v + 1u;
+    if (arrived == n_ctas) {
+      unsigned int sink_v = 0u;
+      asm volatile("atom.release.sys.global.exch.b32 %0, [%1], %2;\n" : "=r"(sink_v) : "l"(&arrive_ctr[bank]), "r"(0u) : "memory");
+      asm volatile("fence.acq_rel.sys;\n" ::: "memory");
+      asm volatile("atom.release.sys.global.exch.b32 %0, [%1], %2;\n" : "=r"(sink_v) : "l"(&epoch_gen[bank]), "r"(next_gen) : "memory");
+    } else {
+      unsigned int cur = 0u;
+      do {
+        asm volatile("ld.global.acquire.sys.b32 %0, [%1];\n" : "=r"(cur) : "l"(&epoch_gen[bank]) : "memory");
+      } while (cur < next_gen);
+    }
+    *local_epoch = next_gen;
+  }
+  __syncthreads();
 }
 
 static __device__ __forceinline__ void parakeet_l2_prefetch_hint(
@@ -833,6 +942,38 @@ static inline void parakeet_page_wait(
   while (__atomic_load_n(page_ctr, __ATOMIC_ACQUIRE) < target) {
   }
 #endif
+}
+
+static inline void parakeet_page_signal_sys(unsigned int* page_ctr, unsigned int delta) {
+  parakeet_page_signal(page_ctr, delta);
+}
+
+static inline void parakeet_page_wait_sys(unsigned int* page_ctr, unsigned int target) {
+  parakeet_page_wait(page_ctr, target);
+}
+
+static inline void parakeet_page_signal_cluster(unsigned int* page_ctr, unsigned int delta) {
+  parakeet_page_signal(page_ctr, delta);
+}
+
+static inline void parakeet_page_wait_cluster(unsigned int* page_ctr, unsigned int target) {
+  parakeet_page_wait(page_ctr, target);
+}
+
+static inline void parakeet_grid_epoch_barrier_sys(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+  parakeet_grid_epoch_barrier(arrive_ctr, epoch_gen, n_ctas, local_epoch);
+}
+
+static inline void parakeet_grid_epoch_barrier_dual_sys(
+    unsigned int* arrive_ctr,
+    unsigned int* epoch_gen,
+    unsigned int n_ctas,
+    unsigned int* local_epoch) {
+  parakeet_grid_epoch_barrier_dual(arrive_ctr, epoch_gen, n_ctas, local_epoch);
 }
 
 static inline void parakeet_l2_prefetch_hint(const void* ptr, long long nbytes) {

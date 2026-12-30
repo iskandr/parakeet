@@ -7712,6 +7712,28 @@ def ptx_check(ptx_source: str) -> list[str]:
             if not arg_tok.strip().startswith("%"):
               errors.append(f"{entry_name}: {op_tok} requires register operands, got {arg_tok.strip()!r}: {inst}")
 
+      # Memory ordering and scope validation on fence/atom/ld
+      if op_tok.startswith(("fence.", "atom.", "ld.")) and not op_tok.startswith("fence.proxy."):
+        toks = set(op_tok.split("."))
+        mem_sems = toks & {"relaxed", "acquire", "release", "acq_rel"}
+        mem_scopes = toks & {"cta", "cluster", "gpu", "sys"}
+        if mem_sems:
+          if not mem_scopes:
+            errors.append(f"{entry_name}: scoped memory op {op_tok} requires .cta/.cluster/.gpu/.sys scope: {inst}")
+          if target_sm is not None and target_sm < 70:
+            errors.append(f"{entry_name}: {op_tok} requires .target sm_70 or higher (got {target_arch}): {inst}")
+          if ptx_ver is not None and ptx_ver < (6, 0):
+            errors.append(f"{entry_name}: {op_tok} requires .version 6.0 or higher (got {version_str}): {inst}")
+        if "cluster" in mem_scopes:
+          if target_sm is not None and (target_sm < 90 or target_sm >= 120):
+            errors.append(
+              f"{entry_name}: cluster-scope {op_tok} requires .target sm_90/sm_100 (got {target_arch}): {inst}"
+            )
+          if ptx_ver is not None and ptx_ver < (7, 8):
+            errors.append(
+              f"{entry_name}: cluster-scope {op_tok} requires .version 7.8 or higher (got {version_str}): {inst}"
+            )
+
       # Modern SM80 / SM90 / SM90a / SM100a instruction validation
       if op_tok.startswith("cp.async.bulk.tensor."):
         if target_sm is not None and target_sm < 90:
