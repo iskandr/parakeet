@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -1282,9 +1283,23 @@ def load_host_plan_executor(*, force_rebuild: bool = False) -> tuple[ctypes.CDLL
     return lib, so_path
 
 
-def _reset_host_plan_executor_cache() -> None:
+def _reset_host_plan_executor_cache(*, unload: bool = False) -> None:
   with _EXEC_LIB_LOCK:
+    items = list(_EXEC_LIBS.values())
     _EXEC_LIBS.clear()
+  if unload and sys.platform == "win32":
+    kernel32 = getattr(getattr(ctypes, "windll", None), "kernel32", None)
+    if kernel32 is not None:
+      free_lib = kernel32.FreeLibrary
+      free_lib.argtypes = [ctypes.c_void_p]
+      free_lib.restype = ctypes.c_int
+      for lib, _ in items:
+        handle = getattr(lib, "_handle", None)
+        if handle:
+          try:
+            free_lib(ctypes.c_void_p(handle))
+          except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

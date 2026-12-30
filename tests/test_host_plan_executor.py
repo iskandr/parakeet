@@ -767,8 +767,8 @@ def test_host_plan_jit_automatic_cpu_dispatch_and_fallback(tmp_path, monkeypatch
     def checked_idiv(a, b):
       return a // b
 
-    @par.jit(backend="threads")
-    def threads_plus_two(n):
+    @par.jit(backend="auto")
+    def auto_plus_two(n):
       return n + 2
 
     with monkeypatch.context() as mp:
@@ -782,8 +782,8 @@ def test_host_plan_jit_automatic_cpu_dispatch_and_fallback(tmp_path, monkeypatch
         assert "HostPlan" in spec.source
         assert hpe.compile_host_plan(spec.function).run((3,)) == (4,)
 
-      assert threads_plus_two(5) == 7
-      assert type(threads_plus_two.specializations[0].module) is hpe.HostPlanModule
+      assert auto_plus_two(5) == 7
+      assert type(auto_plus_two.specializations[0].module) is hpe.HostPlanModule
 
       i8v, f32v, fd_v, md_v, b_v = scalar_casts_and_divmod(16777217, -5.0)
       assert type(scalar_casts_and_divmod.specializations[0].module) is hpe.HostPlanModule

@@ -153,6 +153,11 @@ def clear_cache(*, include_core: bool = False) -> int:
         pass
   # 3. Optionally clear core/ namespace and reset in-memory core caches so rebuilds work cleanly.
   if include_core:
+    hpe_mod = sys.modules.get("parakeet.backends.host_plan_exec")
+    if hpe_mod is not None:
+      reset_fn = getattr(hpe_mod, "_reset_host_plan_executor_cache", None)
+      if callable(reset_fn):
+        reset_fn(unload=True)
     n += _clear_namespace_dir(
       cdir / "core",
       file_patterns=("parakeet_*", "pk_*", "failed_*", "core_op_*", "libparakeet_exec_*"),
@@ -174,11 +179,6 @@ def clear_cache(*, include_core: bool = False) -> int:
       clear_fn = getattr(core_reg, "clear_core_op_memory_cache", None)
       if callable(clear_fn):
         clear_fn()
-    hpe_mod = sys.modules.get("parakeet.backends.host_plan_exec")
-    if hpe_mod is not None:
-      reset_fn = getattr(hpe_mod, "_reset_host_plan_executor_cache", None)
-      if callable(reset_fn):
-        reset_fn()
   return n
 
 
