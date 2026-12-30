@@ -70,6 +70,12 @@ from .kernel_ir import (
   WhileLoop,
   WorkQueueArg,
 )
+from .kernel_semantics import (
+  analyze_for_loop,
+  analyze_scope_guard,
+  resolve_epoch_barrier_sync,
+  resolve_page_counter_sync,
+)
 from .kernel_verify import verify_kernel_ir
 
 CUDA_ATOMIC_INT_TYPES = frozenset(("int32", "uint32", "int64", "uint64"))
@@ -598,8 +604,12 @@ class _WavefrontExprPrinter:
 # ---------------------------------------------------------------------------
 
 
-def _format_expr(em: CFamilyEmitter, e: str | ir.Expr) -> str:
-  return e if isinstance(e, str) else em.expr(e)
+def _format_expr(em: CFamilyEmitter, e: int | str | ir.Expr) -> str:
+  if isinstance(e, str):
+    return e
+  if isinstance(e, int):
+    return str(e)
+  return em.expr(e)
 
 
 def _emit_named_combine(
@@ -630,6 +640,7 @@ def emit_cfamily_stmt(
   indent: int,
   epoch_params: dict[str, EpochBarrierArg],
   *,
+  page_params: dict[str, PageCounterArg] | None = None,
   dialect: str = "cuda",
 ) -> None:
   """Print one :class:`KernelStmt` in ``"cuda"`` or ``"metal"`` C-family syntax."""
@@ -851,75 +862,80 @@ def emit_cfamily_stmt(
     return
 
   if isinstance(st, ScopeGuard):
-    if st.pred_expr is not None:
-      cond = _format_expr(em, st.pred_expr)
-    elif st.scope == IssueScope.LANE:
-      cond = f"parakeet_lane == {st.lane_id}{'u' if is_metal else ''}"
-    elif st.scope == IssueScope.ELECTED_LEADER:
+    sg_plan = analyze_scope_guard(st)
+    if sg_plan.mode == "explicit_pred":
+      assert sg_plan.pred_expr is not None
+      cond = _format_expr(em, sg_plan.pred_expr)
+    elif sg_plan.mode == "lane_id":
+      cond = f"parakeet_lane == {sg_plan.lane_id}{'u' if is_metal else ''}"
+    elif sg_plan.mode == "elected_leader":
       cond = "parakeet_elect_one_sync()"
     else:
-      cond = f"parakeet_tid == {st.lane_id}"
+      cond = f"parakeet_tid == {sg_plan.lane_id}"
     lines.append(f"{pad}if ({cond}) {{")
     for sub in st.body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     return
 
   if isinstance(st, BlockScope):
     lines.append(f"{pad}{{")
     for sub in st.body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     return
 
   if isinstance(st, IfBranch):
     lines.append(f"{pad}if ({_format_expr(em, st.cond)}) {{")
     for sub in st.then_body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     if st.else_body:
       lines.append(f"{pad}}} else {{")
       for sub in st.else_body:
-        emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+        emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     return
 
   if isinstance(st, WhileLoop):
     lines.append(f"{pad}for (;;) {{")
     for sub in st.body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     return
 
   if isinstance(st, ForLoop):
-    vname = st.var.name if isinstance(st.var, ir.Var) else st.var
+    loop_plan = analyze_for_loop(st)
+    vname = loop_plan.var_name
     start_s = _format_expr(em, st.start)
     stop_s = _format_expr(em, st.stop)
     step_s = _format_expr(em, st.step)
-    cmp_op = "<=" if st.inclusive else "<"
-    if isinstance(st.step, ir.Const):
-      if st.step.value > 0:
-        cond = f"{vname} {cmp_op} {stop_s}"
-        inc = f"++{vname}" if st.step.value == 1 else f"{vname} += {step_s}"
-      else:
-        cmp_rev = ">=" if st.inclusive else ">"
-        cond = f"{vname} {cmp_rev} {stop_s}"
-        inc = f"--{vname}" if st.step.value == -1 else f"{vname} += {step_s}"
-    elif isinstance(st.step, str) and st.step.startswith("/="):
-      cond = f"{vname} >= {stop_s}" if st.inclusive else f"{vname} > {stop_s}"
-      inc = f"{vname} {st.step}"
-    elif isinstance(st.step, str) and (st.step.startswith(">>=") or st.step.startswith("<<=")):
-      cond = f"{vname} > {stop_s}" if st.step.startswith(">>=") else f"{vname} < {stop_s}"
-      inc = f"{vname} {st.step}"
-    elif isinstance(st.step, str) and st.step == "1":
-      cond = f"{vname} {cmp_op} {stop_s}"
-      inc = f"++{vname}"
-    elif isinstance(st.step, str) and (
-      st.step.isdigit() or st.step.endswith(("LL", "L", "u")) or st.step.startswith("parakeet_")
-    ):
-      cond = f"{vname} {cmp_op} {stop_s}"
+    cmp_asc = "<=" if loop_plan.inclusive else "<"
+    cmp_desc = ">=" if loop_plan.inclusive else ">"
+    if loop_plan.step_kind == "const_pos":
+      cond = f"{vname} {cmp_asc} {stop_s}"
+      inc = f"++{vname}" if loop_plan.step_const == 1 else f"{vname} += {step_s}"
+    elif loop_plan.step_kind == "const_neg":
+      cond = f"{vname} {cmp_desc} {stop_s}"
+      inc = f"--{vname}" if loop_plan.step_const == -1 else f"{vname} += {step_s}"
+    elif loop_plan.step_kind == "const_zero":
+      cond = "false"
       inc = f"{vname} += {step_s}"
+    elif loop_plan.step_kind == "known_pos_dynamic":
+      cond = f"{vname} {cmp_asc} {stop_s}"
+      inc = f"{vname} += {step_s}"
+    elif loop_plan.step_kind in ("compound_div", "compound_shr"):
+      cond = f"{vname} {cmp_desc} {stop_s}"
+      inc = f"{vname} {st.step}"
+    elif loop_plan.step_kind == "compound_shl":
+      cond = f"{vname} {cmp_asc} {stop_s}"
+      inc = f"{vname} {st.step}"
+    elif loop_plan.step_kind == "invalid_compound":
+      cond = "false"
+      inc = f"{vname} {st.step}"
     else:
-      cond = f"({step_s} > 0) ? ({vname} {cmp_op} {stop_s}) : ({vname} > {stop_s})"
+      cond = (
+        f"(({step_s}) > 0 ? ({vname} {cmp_asc} ({stop_s})) : ((({step_s}) < 0) && ({vname} {cmp_desc} ({stop_s}))))"
+      )
       inc = f"{vname} += {step_s}"
     if not is_metal:
       if st.unroll is True:
@@ -934,7 +950,7 @@ def emit_cfamily_stmt(
     for lv in st.local_decls:
       lines.append(f"{pad}  {em.ctype(lv.type)} {lv.name} = {c_zero_literal(em, lv.type)};")
     for sub in st.body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     return
 
@@ -1413,31 +1429,37 @@ def emit_cfamily_stmt(
 
   if isinstance(st, EpochBarrier):
     ep = epoch_params[st.barrier_param]
-    bar_fn = "parakeet_grid_epoch_barrier_dual" if ep.dual_bank else "parakeet_grid_epoch_barrier"
-    lines.append(f"{pad}{bar_fn}({ep.arrive_ctr_name}, {ep.epoch_gen_name}, {st.n_ctas_expr}, &{st.local_epoch_var});")
+    sync_plan = resolve_epoch_barrier_sync(st, ep)
+    lines.append(
+      f"{pad}{sync_plan.cuda_helper}({ep.arrive_ctr_name}, {ep.epoch_gen_name}, {st.n_ctas_expr}, &{st.local_epoch_var});"
+    )
     return
 
   if isinstance(st, MegakernelStage):
     lines.append(f"{pad}/* MegakernelStage {st.stage_id}: {st.name} */")
     lines.append(f"{pad}{{")
     for sub in st.body:
-      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
     lines.append(f"{pad}}}")
     if st.barrier_after is not None:
-      emit_cfamily_stmt(st.barrier_after, em, lines, indent, epoch_params, dialect=dialect)
+      emit_cfamily_stmt(st.barrier_after, em, lines, indent, epoch_params, page_params=page_params, dialect=dialect)
     return
 
   if isinstance(st, PageCounterBarrier):
+    page_arg = page_params.get(st.counter_param) if page_params is not None else None
+    sync_plan = resolve_page_counter_sync(st, page_arg)
     if st.op == "signal":
       lines.append(f"{pad}__syncthreads();")
       lines.append(f"{pad}if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {{")
       lines.append(
-        f"{pad}  parakeet_page_signal(&{st.counter_param}[{st.page_id}], (unsigned int)({st.expected_val}));"
+        f"{pad}  {sync_plan.cuda_helper}(&{st.counter_param}[{st.page_id}], (unsigned int)({st.expected_val}));"
       )
       lines.append(f"{pad}}}")
     else:
       lines.append(f"{pad}if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {{")
-      lines.append(f"{pad}  parakeet_page_wait(&{st.counter_param}[{st.page_id}], (unsigned int)({st.expected_val}));")
+      lines.append(
+        f"{pad}  {sync_plan.cuda_helper}(&{st.counter_param}[{st.page_id}], (unsigned int)({st.expected_val}));"
+      )
       lines.append(f"{pad}}}")
       lines.append(f"{pad}__syncthreads();")
     return
@@ -1454,13 +1476,13 @@ def emit_cfamily_stmt(
     for task in st.tasks:
       lines.append(f"{pad}/* Task {task.task_id} */")
       for wt in task.wait_deps:
-        emit_cfamily_stmt(wt, em, lines, indent, epoch_params, dialect=dialect)
+        emit_cfamily_stmt(wt, em, lines, indent, epoch_params, page_params=page_params, dialect=dialect)
       lines.append(f"{pad}{{")
       for sub in task.body:
-        emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, dialect=dialect)
+        emit_cfamily_stmt(sub, em, lines, indent + 1, epoch_params, page_params=page_params, dialect=dialect)
       lines.append(f"{pad}}}")
       for sig in task.signal_deps:
-        emit_cfamily_stmt(sig, em, lines, indent, epoch_params, dialect=dialect)
+        emit_cfamily_stmt(sig, em, lines, indent, epoch_params, page_params=page_params, dialect=dialect)
     return
 
   raise Unsupported(f"KernelStmt `{type(st).__name__}` not yet supported in {dialect} emitter")
@@ -1508,6 +1530,7 @@ def emit_cuda_kernel(
   lc = fn.launch_contract
   param_decls = _emit_param_decls(em, fn.params)
   epoch_params = {p.name: p for p in fn.params if isinstance(p, EpochBarrierArg)}
+  page_params = {p.name: p for p in fn.params if isinstance(p, PageCounterArg)}
 
   if fn.use_launch_bounds:
     if lc.min_blocks_per_sm > 0:
@@ -1547,10 +1570,10 @@ def emit_cuda_kernel(
     lines.append(f"  {em.ctype(buf_var.type.elt)} {buf_var.name}_d[{count}];")
 
   for decl in fn.local_decls:
-    emit_cfamily_stmt(decl, em, lines, 1, epoch_params, dialect="cuda")
+    emit_cfamily_stmt(decl, em, lines, 1, epoch_params, page_params=page_params, dialect="cuda")
 
   for st in fn.body:
-    emit_cfamily_stmt(st, em, lines, 1, epoch_params, dialect="cuda")
+    emit_cfamily_stmt(st, em, lines, 1, epoch_params, page_params=page_params, dialect="cuda")
 
   lines.append("}")
   return "\n".join(lines)

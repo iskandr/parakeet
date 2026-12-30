@@ -22,9 +22,6 @@ C++ parsing overhead across all three roadmap stages:
 
 from __future__ import annotations
 
-import ast
-import re
-
 from ..ndtypes import BufType, Int64
 from ..syntax import ir
 from ..target import default_ptx_version_for_arch
@@ -80,6 +77,29 @@ from .kernel_ir import (
   WarpSpecialize,
   WorkQueueArg,
 )
+from .kernel_semantics import (
+  CAttr,
+  CBinary,
+  CBoolLit,
+  CCast,
+  CExpr,
+  CExprError,
+  CIdent,
+  CIntLit,
+  CTernary,
+  CType,
+  CUnary,
+  analyze_counter_expr,
+  analyze_for_loop,
+  analyze_scope_guard,
+  common_c_type,
+  eval_const_cexpr,
+  eval_const_int,
+  extract_cta_clamp_bound,
+  parse_c_expr,
+  resolve_epoch_barrier_sync,
+  resolve_page_counter_sync,
+)
 from .kernel_verify import verify_kernel_ir
 from .ptx import (
   PtxEmitter,
@@ -108,10 +128,6 @@ _SCALAR_PTX_PARAM_TYPE = {
   "float64": ".f64",
 }
 
-_C_INT_SUFFIX_RE = re.compile(r"\b(0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]{0,2}|[lL]{1,2}[uU]?)\b")
-_C_LOGICAL_NOT_RE = re.compile(r"!(?!=)")
-_C_CAST_PREFIX_RE = re.compile(r"^\(\s*(?:unsigned\s+int|unsigned\s+long\s+long|long\s+long|int|unsigned)\s*\)")
-
 _CUDA_SPECIAL_U32_REGS: dict[tuple[str, str], str] = {
   ("threadIdx", "x"): "%tid.x",
   ("threadIdx", "y"): "%tid.y",
@@ -127,128 +143,41 @@ _CUDA_SPECIAL_U32_REGS: dict[tuple[str, str], str] = {
   ("gridDim", "z"): "%nctaid.z",
 }
 
+_SCALAR_TO_C_TYPE: dict[str, CType | str] = {
+  "bool": "bool",
+  "int8": "int32",
+  "uint8": "int32",
+  "int16": "int32",
+  "uint16": "int32",
+  "int32": "int32",
+  "uint32": "uint32",
+  "int64": "int64",
+  "uint64": "uint64",
+}
 
-def _normalize_c_expr(s: str) -> str:
-  text = s.strip()
-  while True:
-    m = _C_CAST_PREFIX_RE.match(text)
-    if not m:
-      break
-    text = text[m.end() :].strip()
-  text = _C_INT_SUFFIX_RE.sub(r"\1", text)
-  text = text.replace("&&", " and ").replace("||", " or ")
-  text = _C_LOGICAL_NOT_RE.sub(" not ", text)
-  return text
+_DECL_STR_TO_C_TYPE: dict[str, CType | str] = {
+  "bool": "bool",
+  "int": "int32",
+  "int32_t": "int32",
+  "unsigned": "uint32",
+  "unsigned int": "uint32",
+  "uint32_t": "uint32",
+  "long": "int64",
+  "long long": "int64",
+  "idx_t": "int64",
+  "int64_t": "int64",
+  "unsigned long": "uint64",
+  "unsigned long long": "uint64",
+  "uint64_t": "uint64",
+  "size_t": "uint64",
+}
 
 
-def _parse_c_expr_ast(s: str) -> ast.Expression:
-  norm = _normalize_c_expr(s)
-  if not norm:
-    raise PtxUnsupported("empty expression in direct PTX")
+def _parse_c_expr_ptx(s: str) -> CExpr:
   try:
-    return ast.parse(norm, mode="eval")
-  except SyntaxError as exc:
-    raise PtxUnsupported(f"unsupported expression `{s}` in direct PTX") from exc
-
-
-def _try_const_int_ast(node: ast.AST) -> int | None:
-  if isinstance(node, ast.Constant):
-    if isinstance(node.value, bool):
-      return int(node.value)
-    if isinstance(node.value, int):
-      return node.value
-    return None
-  if isinstance(node, ast.Name):
-    if node.id in ("true", "True"):
-      return 1
-    if node.id in ("false", "False"):
-      return 0
-    return None
-  if isinstance(node, ast.UnaryOp):
-    val = _try_const_int_ast(node.operand)
-    if val is None:
-      return None
-    if isinstance(node.op, ast.UAdd):
-      return +val
-    if isinstance(node.op, ast.USub):
-      return -val
-    if isinstance(node.op, ast.Invert):
-      return ~val
-    if isinstance(node.op, ast.Not):
-      return 1 if val == 0 else 0
-    return None
-  if isinstance(node, ast.BinOp):
-    lv = _try_const_int_ast(node.left)
-    rv = _try_const_int_ast(node.right)
-    if lv is None or rv is None:
-      return None
-    if isinstance(node.op, ast.Add):
-      return lv + rv
-    if isinstance(node.op, ast.Sub):
-      return lv - rv
-    if isinstance(node.op, ast.Mult):
-      return lv * rv
-    if isinstance(node.op, (ast.Div, ast.FloorDiv)):
-      if rv == 0:
-        raise PtxUnsupported("division by zero in direct PTX constant expression")
-      q = abs(lv) // abs(rv)
-      return -q if (lv < 0) ^ (rv < 0) else q
-    if isinstance(node.op, ast.Mod):
-      if rv == 0:
-        raise PtxUnsupported("modulo by zero in direct PTX constant expression")
-      q = abs(lv) // abs(rv)
-      q = -q if (lv < 0) ^ (rv < 0) else q
-      return lv - q * rv
-    if isinstance(node.op, ast.LShift):
-      if rv < 0:
-        raise PtxUnsupported("negative shift in direct PTX constant expression")
-      return lv << rv
-    if isinstance(node.op, ast.RShift):
-      if rv < 0:
-        raise PtxUnsupported("negative shift in direct PTX constant expression")
-      return lv >> rv
-    if isinstance(node.op, ast.BitAnd):
-      return lv & rv
-    if isinstance(node.op, ast.BitOr):
-      return lv | rv
-    if isinstance(node.op, ast.BitXor):
-      return lv ^ rv
-    return None
-  if isinstance(node, ast.Compare):
-    cur = _try_const_int_ast(node.left)
-    if cur is None:
-      return None
-    for op, comp in zip(node.ops, node.comparators, strict=True):
-      nxt = _try_const_int_ast(comp)
-      if nxt is None:
-        return None
-      if isinstance(op, ast.Eq):
-        ok = cur == nxt
-      elif isinstance(op, ast.NotEq):
-        ok = cur != nxt
-      elif isinstance(op, ast.Lt):
-        ok = cur < nxt
-      elif isinstance(op, ast.LtE):
-        ok = cur <= nxt
-      elif isinstance(op, ast.Gt):
-        ok = cur > nxt
-      elif isinstance(op, ast.GtE):
-        ok = cur >= nxt
-      else:
-        return None
-      if not ok:
-        return 0
-      cur = nxt
-    return 1
-  if isinstance(node, ast.BoolOp):
-    vals = [_try_const_int_ast(v) for v in node.values]
-    if any(v is None for v in vals):
-      return None
-    if isinstance(node.op, ast.And):
-      return 1 if all(v != 0 for v in vals) else 0
-    if isinstance(node.op, ast.Or):
-      return 1 if any(v != 0 for v in vals) else 0
-  return None
+    return parse_c_expr(s)
+  except CExprError as exc:
+    raise PtxUnsupported(f"unsupported expression `{s}` in direct PTX: {exc}") from exc
 
 
 class _KernelPtxLowering:
@@ -266,15 +195,30 @@ class _KernelPtxLowering:
     self.params: list[tuple[str, str]] = []
     self.decls: list[str] = []
     self.named_regs: dict[str, tuple[str, str]] = {}  # symbolic name -> (reg, ptx_type)
+    self.named_c_types: dict[str, str] = {}  # symbolic name -> "bool"|"int32"|"uint32"|"int64"|"uint64"
     self.smem_syms: dict[str, str] = {}  # logical shared buffer/mbar name -> PTX .shared symbol
     self.tmap_params: dict[str, str] = {}  # tmap param name -> .param symbol
     self.epoch_params: dict[str, tuple[str, str, bool]] = {}  # name -> (arrive_reg, gen_reg, dual_bank)
+    self.epoch_args: dict[str, EpochBarrierArg] = {}
     self.page_params: dict[str, str] = {}  # name -> page_ctr_ptr_reg
+    self.page_args: dict[str, PageCounterArg] = {}
     self.tmem_addr_regs: dict[str, str] = {}  # alloc_name -> u32 TMEM base address reg
     self.tmem_addr_smem: dict[str, str] = {}  # alloc_name -> .shared .u32 symbol
 
-  def _bind_named(self, name: str, reg: str, ptx_ty: str) -> str:
+  def _bind_named(self, name: str, reg: str, ptx_ty: str, c_ty: str | None = None) -> str:
     self.named_regs[name] = (reg, ptx_ty)
+    if c_ty is not None:
+      self.named_c_types[name] = c_ty
+    elif ptx_ty == ".pred":
+      self.named_c_types[name] = "bool"
+    elif ptx_ty in (".u32",):
+      self.named_c_types[name] = "uint32"
+    elif ptx_ty in (".s32", ".b32"):
+      self.named_c_types[name] = "int32"
+    elif ptx_ty in (".u64",):
+      self.named_c_types[name] = "uint64"
+    elif ptx_ty in (".s64", ".b64"):
+      self.named_c_types[name] = "int64"
     return reg
 
   def _ensure_smem_symbol(self, name: str, byte_size: int = 4096, align: int = 16) -> str:
@@ -305,120 +249,299 @@ class _KernelPtxLowering:
     return r32
 
   def _try_const_int(self, expr: int | str | ir.Expr) -> int | None:
-    if isinstance(expr, bool):
-      return int(expr)
-    if isinstance(expr, int):
-      return expr
-    if isinstance(expr, ir.Const):
-      if isinstance(expr.value, bool):
-        return int(expr.value)
-      if isinstance(expr.value, int):
-        return expr.value
-      return None
-    if isinstance(expr, str):
-      try:
-        tree = _parse_c_expr_ast(expr)
-      except PtxUnsupported:
-        return None
-      return _try_const_int_ast(tree.body)
-    return None
+    return eval_const_int(expr)
 
-  def _ast_uses_i64(self, node: ast.AST) -> bool:
-    for sub in ast.walk(node):
-      if isinstance(sub, ast.Name):
-        if sub.id in ("parakeet_tid0", "parakeet_gstride"):
-          return True
-        entry = self.named_regs.get(sub.id)
-        if entry is not None and entry[1] in (".b64", ".s64", ".u64"):
-          return True
-      elif isinstance(sub, ast.UnaryOp) and isinstance(sub.op, ast.USub):
-        return True
-    return False
-
-  def _eval_u32_ast(self, node: ast.AST, raw_expr: object) -> str:
-    cval = _try_const_int_ast(node)
-    if cval is not None:
-      r = self.em.new_b32()
-      self.em.emit(f"mov.u32 {r}, {cval & 0xFFFFFFFF};", defs=(r,))
+  def _coerce_cexpr_reg(self, r: str, src: CType, dst: CType) -> str:
+    if src == dst:
       return r
-    if isinstance(node, ast.Name):
-      entry = self.named_regs.get(node.id)
+    src_64 = src in ("int64", "uint64")
+    dst_64 = dst in ("int64", "uint64")
+    if src_64 == dst_64:
+      return r
+    if not src_64 and dst_64:
+      r64 = self.em.new_b64()
+      cvt = "cvt.s64.s32" if src == "int32" else "cvt.u64.u32"
+      self.em.emit(f"{cvt} {r64}, {r};", defs=(r64,), uses=(r,))
+      return r64
+    r32 = self.em.new_b32()
+    self.em.emit(f"cvt.u32.u64 {r32}, {r};", defs=(r32,), uses=(r,))
+    return r32
+
+  def _infer_cexpr_type(self, node: CExpr, raw_expr: object) -> CType:
+    if isinstance(node, CBoolLit):
+      return "int32"
+    if isinstance(node, CIntLit):
+      try:
+        tc = eval_const_cexpr(node)
+      except CExprError as exc:
+        raise PtxUnsupported(f"invalid literal in `{raw_expr}`: {exc}") from exc
+      assert tc is not None
+      return tc.ctype
+    if isinstance(node, CIdent):
+      if node.name in ("parakeet_tid0", "parakeet_gstride"):
+        return "int64"
+      if node.name not in self.named_regs:
+        raise PtxUnsupported(f"unresolved identifier `{node.name}` in direct PTX expression `{raw_expr}`")
+      ct = self.named_c_types.get(node.name)
+      if ct == "bool":
+        return "int32"
+      if ct in ("int32", "uint32", "int64", "uint64"):
+        return ct  # type: ignore[return-value]
+      _, ptx_ty = self.named_regs[node.name]
+      return "int64" if ptx_ty in (".b64", ".s64", ".u64") else "int32"
+    if isinstance(node, CAttr):
+      if (node.obj, node.attr) not in _CUDA_SPECIAL_U32_REGS:
+        raise PtxUnsupported(f"unsupported attribute `{node.obj}.{node.attr}` in direct PTX expression `{raw_expr}`")
+      return "uint32"
+    if isinstance(node, CCast):
+      return "int32" if node.target_type == "bool" else node.target_type
+    if isinstance(node, CUnary):
+      if node.op == "!":
+        return "int32"
+      return self._infer_cexpr_type(node.operand, raw_expr)
+    if isinstance(node, CTernary):
+      return common_c_type(
+        self._infer_cexpr_type(node.then_expr, raw_expr),
+        self._infer_cexpr_type(node.else_expr, raw_expr),
+      )
+    if isinstance(node, CBinary):
+      if node.op in ("&&", "||", "==", "!=", "<", "<=", ">", ">="):
+        return "int32"
+      if node.op in ("<<", ">>"):
+        return self._infer_cexpr_type(node.left, raw_expr)
+      return common_c_type(
+        self._infer_cexpr_type(node.left, raw_expr),
+        self._infer_cexpr_type(node.right, raw_expr),
+      )
+    raise PtxUnsupported(f"unsupported C expression node `{type(node).__name__}` in `{raw_expr}`")
+
+  def _eval_cexpr(self, node: CExpr, raw_expr: object) -> tuple[str, CType]:
+    try:
+      tc = eval_const_cexpr(node)
+    except CExprError as exc:
+      raise PtxUnsupported(f"invalid constant expression `{raw_expr}` in direct PTX: {exc}") from exc
+    if tc is not None:
+      if tc.ctype in ("int32", "uint32"):
+        r = self.em.new_b32()
+        self.em.emit(f"mov.u32 {r}, {tc.value & 0xFFFFFFFF};", defs=(r,))
+        return r, tc.ctype
+      r64 = self.em.new_b64()
+      if tc.ctype == "int64":
+        self.em.emit(f"mov.s64 {r64}, {tc.value};", defs=(r64,))
+      else:
+        self.em.emit(f"mov.u64 {r64}, {tc.value & 0xFFFFFFFFFFFFFFFF};", defs=(r64,))
+      return r64, tc.ctype
+
+    if isinstance(node, CIdent):
+      if node.name == "parakeet_tid0":
+        return self._emit_tid0_i64(), "int64"
+      if node.name == "parakeet_gstride":
+        return self._emit_gstride_i64(), "int64"
+      entry = self.named_regs.get(node.name)
       if entry is None:
-        raise PtxUnsupported(f"unresolved identifier `{node.id}` in direct PTX u32 expression `{raw_expr}`")
-      r, ty = entry
-      if ty in (".b32", ".u32", ".s32"):
-        return r
-      if ty in (".b64", ".u64", ".s64"):
-        r32 = self.em.new_b32()
-        self.em.emit(f"cvt.u32.u64 {r32}, {r};", defs=(r32,), uses=(r,))
-        return r32
-      if ty == ".pred":
+        raise PtxUnsupported(f"unresolved identifier `{node.name}` in direct PTX expression `{raw_expr}`")
+      r, ptx_ty = entry
+      c_ty = self.named_c_types.get(node.name)
+      if ptx_ty == ".pred":
         r32 = self.em.new_b32()
         self.em.emit(f"selp.u32 {r32}, 1, 0, {r};", defs=(r32,), uses=(r,))
-        return r32
-      raise PtxUnsupported(f"unsupported register type `{ty}` for `{node.id}` in direct PTX u32 expression")
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-      sreg = _CUDA_SPECIAL_U32_REGS.get((node.value.id, node.attr))
-      if sreg is not None:
-        r = self.em.new_b32()
-        self.em.emit(f"mov.u32 {r}, {sreg};", defs=(r,))
-        return r
-      raise PtxUnsupported(f"unsupported attribute `{node.value.id}.{node.attr}` in direct PTX u32 expression")
-    if isinstance(node, ast.UnaryOp):
-      if isinstance(node.op, ast.UAdd):
-        return self._eval_u32_ast(node.operand, raw_expr)
-      if isinstance(node.op, ast.USub):
-        ra = self._eval_u32_ast(node.operand, raw_expr)
-        rz = self.em.new_b32()
-        ro = self.em.new_b32()
-        self.em.emit(f"mov.u32 {rz}, 0;", defs=(rz,))
-        self.em.emit(f"sub.u32 {ro}, {rz}, {ra};", defs=(ro,), uses=(rz, ra))
-        return ro
-      if isinstance(node.op, ast.Invert):
-        ra = self._eval_u32_ast(node.operand, raw_expr)
-        ro = self.em.new_b32()
-        self.em.emit(f"xor.b32 {ro}, {ra}, 0xffffffff;", defs=(ro,), uses=(ra,))
-        return ro
-      if isinstance(node.op, ast.Not):
-        p = self._eval_pred_ast(node.operand, raw_expr)
+        return r32, "int32"
+      if ptx_ty in (".b32", ".u32", ".s32"):
+        return r, ("uint32" if c_ty == "uint32" else "int32")
+      if ptx_ty in (".b64", ".u64", ".s64"):
+        return r, ("uint64" if c_ty == "uint64" else "int64")
+      raise PtxUnsupported(f"unsupported register type `{ptx_ty}` for `{node.name}` in direct PTX expression")
+
+    if isinstance(node, CAttr):
+      sreg = _CUDA_SPECIAL_U32_REGS.get((node.obj, node.attr))
+      if sreg is None:
+        raise PtxUnsupported(f"unsupported attribute `{node.obj}.{node.attr}` in direct PTX expression `{raw_expr}`")
+      r = self.em.new_b32()
+      self.em.emit(f"mov.u32 {r}, {sreg};", defs=(r,))
+      return r, "uint32"
+
+    if isinstance(node, CCast):
+      if node.target_type == "bool":
+        p = self._eval_pred_cexpr(node.operand, raw_expr)
+        r32 = self.em.new_b32()
+        self.em.emit(f"selp.u32 {r32}, 1, 0, {p};", defs=(r32,), uses=(p,))
+        return r32, "int32"
+      r_in, src_ty = self._eval_cexpr(node.operand, raw_expr)
+      return self._coerce_cexpr_reg(r_in, src_ty, node.target_type), node.target_type
+
+    if isinstance(node, CUnary):
+      if node.op == "+":
+        return self._eval_cexpr(node.operand, raw_expr)
+      if node.op == "!":
+        p = self._eval_pred_cexpr(node.operand, raw_expr)
         ro = self.em.new_b32()
         self.em.emit(f"selp.u32 {ro}, 0, 1, {p};", defs=(ro,), uses=(p,))
-        return ro
-      raise PtxUnsupported(f"unsupported unary op in direct PTX u32 expression `{raw_expr}`")
-    if isinstance(node, ast.BinOp):
-      ra = self._eval_u32_ast(node.left, raw_expr)
-      rb = self._eval_u32_ast(node.right, raw_expr)
-      ro = self.em.new_b32()
-      if isinstance(node.op, ast.Add):
-        op_s = "add.u32"
-      elif isinstance(node.op, ast.Sub):
-        op_s = "sub.u32"
-      elif isinstance(node.op, ast.Mult):
-        op_s = "mul.lo.u32"
-      elif isinstance(node.op, (ast.Div, ast.FloorDiv)):
-        op_s = "div.u32"
-      elif isinstance(node.op, ast.Mod):
-        op_s = "rem.u32"
-      elif isinstance(node.op, ast.LShift):
-        op_s = "shl.b32"
-      elif isinstance(node.op, ast.RShift):
-        op_s = "shr.u32"
-      elif isinstance(node.op, ast.BitAnd):
-        op_s = "and.b32"
-      elif isinstance(node.op, ast.BitOr):
-        op_s = "or.b32"
-      elif isinstance(node.op, ast.BitXor):
-        op_s = "xor.b32"
+        return ro, "int32"
+      ra, ty = self._eval_cexpr(node.operand, raw_expr)
+      is_64 = ty in ("int64", "uint64")
+      if node.op == "-":
+        if is_64:
+          rz = self.em.new_b64()
+          ro = self.em.new_b64()
+          self.em.emit(f"mov.s64 {rz}, 0;", defs=(rz,))
+          self.em.emit(f"sub.s64 {ro}, {rz}, {ra};", defs=(ro,), uses=(rz, ra))
+        else:
+          rz = self.em.new_b32()
+          ro = self.em.new_b32()
+          self.em.emit(f"mov.u32 {rz}, 0;", defs=(rz,))
+          self.em.emit(f"sub.u32 {ro}, {rz}, {ra};", defs=(ro,), uses=(rz, ra))
+        return ro, ty
+      if node.op == "~":
+        if is_64:
+          ro = self.em.new_b64()
+          self.em.emit(f"xor.b64 {ro}, {ra}, -1;", defs=(ro,), uses=(ra,))
+        else:
+          ro = self.em.new_b32()
+          self.em.emit(f"xor.b32 {ro}, {ra}, 0xffffffff;", defs=(ro,), uses=(ra,))
+        return ro, ty
+      raise PtxUnsupported(f"unsupported unary op `{node.op}` in direct PTX expression `{raw_expr}`")
+
+    if isinstance(node, CTernary):
+      res_ty = self._infer_cexpr_type(node, raw_expr)
+      is_64 = res_ty in ("int64", "uint64")
+      r_out = self.em.new_b64() if is_64 else self.em.new_b32()
+      p_cond = self._eval_pred_cexpr(node.cond, raw_expr)
+      lbl_else = self.em.new_label("L_tern_else")
+      lbl_end = self.em.new_label("L_tern_end")
+      self.em.emit(f"@!{p_cond} bra {lbl_else};", uses=(p_cond,), side_effect=True)
+      rt_raw, lt = self._eval_cexpr(node.then_expr, raw_expr)
+      rt = self._coerce_cexpr_reg(rt_raw, lt, res_ty)
+      self.em.emit(f"mov.{('b64' if is_64 else 'b32')} {r_out}, {rt};", defs=(r_out,), uses=(rt,))
+      self.em.emit(f"bra {lbl_end};", side_effect=True)
+      self.em.emit_label(lbl_else)
+      re_raw, et = self._eval_cexpr(node.else_expr, raw_expr)
+      re_v = self._coerce_cexpr_reg(re_raw, et, res_ty)
+      self.em.emit(f"mov.{('b64' if is_64 else 'b32')} {r_out}, {re_v};", defs=(r_out,), uses=(re_v,))
+      self.em.emit_label(lbl_end)
+      return r_out, res_ty
+
+    if isinstance(node, CBinary):
+      if node.op in ("&&", "||", "==", "!=", "<", "<=", ">", ">="):
+        p = self._eval_pred_cexpr(node, raw_expr)
+        ro = self.em.new_b32()
+        self.em.emit(f"selp.u32 {ro}, 1, 0, {p};", defs=(ro,), uses=(p,))
+        return ro, "int32"
+
+      if node.op in ("<<", ">>"):
+        ra, lt = self._eval_cexpr(node.left, raw_expr)
+        rb_raw, rt = self._eval_cexpr(node.right, raw_expr)
+        rb32 = self._coerce_cexpr_reg(rb_raw, rt, "uint32")
+        if lt in ("int64", "uint64"):
+          ro = self.em.new_b64()
+          op_s = "shl.b64" if node.op == "<<" else ("shr.u64" if lt == "uint64" else "shr.s64")
+        else:
+          ro = self.em.new_b32()
+          op_s = "shl.b32" if node.op == "<<" else ("shr.u32" if lt == "uint32" else "shr.s32")
+        self.em.emit(f"{op_s} {ro}, {ra}, {rb32};", defs=(ro,), uses=(ra, rb32))
+        return ro, lt
+
+      ra_raw, lt = self._eval_cexpr(node.left, raw_expr)
+      rb_raw, rt = self._eval_cexpr(node.right, raw_expr)
+      ct = common_c_type(lt, rt)
+      ra = self._coerce_cexpr_reg(ra_raw, lt, ct)
+      rb = self._coerce_cexpr_reg(rb_raw, rt, ct)
+      is_64 = ct in ("int64", "uint64")
+      ro = self.em.new_b64() if is_64 else self.em.new_b32()
+      if is_64:
+        op_map = {
+          "+": "add.s64",
+          "-": "sub.s64",
+          "*": "mul.lo.s64",
+          "/": "div.u64" if ct == "uint64" else "div.s64",
+          "%": "rem.u64" if ct == "uint64" else "rem.s64",
+          "&": "and.b64",
+          "|": "or.b64",
+          "^": "xor.b64",
+        }
       else:
-        raise PtxUnsupported(f"unsupported binary op in direct PTX u32 expression `{raw_expr}`")
+        op_map = {
+          "+": "add.u32",
+          "-": "sub.u32",
+          "*": "mul.lo.u32",
+          "/": "div.u32" if ct == "uint32" else "div.s32",
+          "%": "rem.u32" if ct == "uint32" else "rem.s32",
+          "&": "and.b32",
+          "|": "or.b32",
+          "^": "xor.b32",
+        }
+      op_s = op_map.get(node.op)
+      if op_s is None:
+        raise PtxUnsupported(f"unsupported binary op `{node.op}` in direct PTX expression `{raw_expr}`")
       self.em.emit(f"{op_s} {ro}, {ra}, {rb};", defs=(ro,), uses=(ra, rb))
-      return ro
-    if isinstance(node, (ast.Compare, ast.BoolOp)):
-      p = self._eval_pred_ast(node, raw_expr)
-      ro = self.em.new_b32()
-      self.em.emit(f"selp.u32 {ro}, 1, 0, {p};", defs=(ro,), uses=(p,))
-      return ro
-    raise PtxUnsupported(f"unsupported u32 expression `{raw_expr}` in direct PTX")
+      return ro, ct
+
+    raise PtxUnsupported(f"unsupported expression `{raw_expr}` in direct PTX")
+
+  def _eval_pred_cexpr(self, node: CExpr, raw_expr: object) -> str:
+    try:
+      tc = eval_const_cexpr(node)
+    except CExprError as exc:
+      raise PtxUnsupported(f"invalid constant predicate `{raw_expr}` in direct PTX: {exc}") from exc
+    if tc is not None:
+      r = self.em.new_b32()
+      p = self.em.new_pred()
+      self.em.emit(f"mov.u32 {r}, {1 if tc.value != 0 else 0};", defs=(r,))
+      self.em.emit(f"setp.ne.u32 {p}, {r}, 0;", defs=(p,), uses=(r,))
+      return p
+
+    if isinstance(node, CIdent):
+      entry = self.named_regs.get(node.name)
+      if entry is None:
+        raise PtxUnsupported(f"unresolved identifier `{node.name}` in direct PTX predicate `{raw_expr}`")
+      r, ptx_ty = entry
+      if ptx_ty == ".pred":
+        return r
+      p = self.em.new_pred()
+      if ptx_ty in (".b64", ".s64", ".u64"):
+        self.em.emit(f"setp.ne.s64 {p}, {r}, 0;", defs=(p,), uses=(r,))
+      elif ptx_ty in (".b32", ".u32", ".s32"):
+        self.em.emit(f"setp.ne.u32 {p}, {r}, 0;", defs=(p,), uses=(r,))
+      else:
+        raise PtxUnsupported(f"unsupported predicate register type `{ptx_ty}` for `{node.name}` in direct PTX")
+      return p
+
+    if isinstance(node, CUnary) and node.op == "!":
+      inner = self._eval_pred_cexpr(node.operand, raw_expr)
+      p = self.em.new_pred()
+      self.em.emit(f"not.pred {p}, {inner};", defs=(p,), uses=(inner,))
+      return p
+
+    if isinstance(node, CBinary) and node.op in ("&&", "||"):
+      p_res = self.em.new_pred()
+      p_lhs = self._eval_pred_cexpr(node.left, raw_expr)
+      lbl_done = self.em.new_label("L_sc_done")
+      self.em.emit(f"mov.pred {p_res}, {p_lhs};", defs=(p_res,), uses=(p_lhs,))
+      if node.op == "&&":
+        self.em.emit(f"@!{p_lhs} bra {lbl_done};", uses=(p_lhs,), side_effect=True)
+      else:
+        self.em.emit(f"@{p_lhs} bra {lbl_done};", uses=(p_lhs,), side_effect=True)
+      p_rhs = self._eval_pred_cexpr(node.right, raw_expr)
+      self.em.emit(f"mov.pred {p_res}, {p_rhs};", defs=(p_res,), uses=(p_rhs,))
+      self.em.emit_label(lbl_done)
+      return p_res
+
+    if isinstance(node, CBinary) and node.op in ("==", "!=", "<", "<=", ">", ">="):
+      cmp_tok = {"==": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge"}[node.op]
+      ra_raw, lt = self._eval_cexpr(node.left, raw_expr)
+      rb_raw, rt = self._eval_cexpr(node.right, raw_expr)
+      ct = common_c_type(lt, rt)
+      ra = self._coerce_cexpr_reg(ra_raw, lt, ct)
+      rb = self._coerce_cexpr_reg(rb_raw, rt, ct)
+      ptx_cmp_ty = {"int32": "s32", "uint32": "u32", "int64": "s64", "uint64": "u64"}[ct]
+      p = self.em.new_pred()
+      self.em.emit(f"setp.{cmp_tok}.{ptx_cmp_ty} {p}, {ra}, {rb};", defs=(p,), uses=(ra, rb))
+      return p
+
+    r_val, ty = self._eval_cexpr(node, raw_expr)
+    p = self.em.new_pred()
+    ptx_ty = {"int32": "s32", "uint32": "u32", "int64": "s64", "uint64": "u64"}[ty]
+    self.em.emit(f"setp.ne.{ptx_ty} {p}, {r_val}, 0;", defs=(p,), uses=(r_val,))
+    return p
 
   def _eval_u32_expr(self, expr: int | str | ir.Expr) -> str:
     if isinstance(expr, bool):
@@ -455,95 +578,9 @@ class _KernelPtxLowering:
         self.em.emit(f"selp.u32 {r32}, 1, 0, {r};", defs=(r32,), uses=(r,))
         return r32
       raise PtxUnsupported(f"unsupported register type `{ty}` for `{s}` in direct PTX u32 expression")
-    tree = _parse_c_expr_ast(s)
-    return self._eval_u32_ast(tree.body, expr)
-
-  def _eval_i64_ast(self, node: ast.AST, raw_expr: object) -> str:
-    cval = _try_const_int_ast(node)
-    if cval is not None:
-      r = self.em.new_b64()
-      self.em.emit(f"mov.s64 {r}, {cval};", defs=(r,))
-      return r
-    if isinstance(node, ast.Name):
-      if node.id == "parakeet_tid0":
-        return self._emit_tid0_i64()
-      if node.id == "parakeet_gstride":
-        return self._emit_gstride_i64()
-      entry = self.named_regs.get(node.id)
-      if entry is None:
-        raise PtxUnsupported(f"unresolved identifier `{node.id}` in direct PTX i64 expression `{raw_expr}`")
-      r, ty = entry
-      if ty in (".b64", ".s64", ".u64"):
-        return r
-      if ty in (".b32", ".u32", ".s32"):
-        r64 = self.em.new_b64()
-        self.em.emit(f"cvt.s64.u32 {r64}, {r};", defs=(r64,), uses=(r,))
-        return r64
-      if ty == ".pred":
-        r32 = self.em.new_b32()
-        r64 = self.em.new_b64()
-        self.em.emit(f"selp.u32 {r32}, 1, 0, {r};", defs=(r32,), uses=(r,))
-        self.em.emit(f"cvt.s64.u32 {r64}, {r32};", defs=(r64,), uses=(r32,))
-        return r64
-      raise PtxUnsupported(f"unsupported register type `{ty}` for `{node.id}` in direct PTX i64 expression")
-    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-      sreg = _CUDA_SPECIAL_U32_REGS.get((node.value.id, node.attr))
-      if sreg is not None:
-        r32 = self.em.new_b32()
-        r64 = self.em.new_b64()
-        self.em.emit(f"mov.u32 {r32}, {sreg};", defs=(r32,))
-        self.em.emit(f"cvt.s64.u32 {r64}, {r32};", defs=(r64,), uses=(r32,))
-        return r64
-      raise PtxUnsupported(f"unsupported attribute `{node.value.id}.{node.attr}` in direct PTX i64 expression")
-    if isinstance(node, ast.UnaryOp):
-      if isinstance(node.op, ast.UAdd):
-        return self._eval_i64_ast(node.operand, raw_expr)
-      if isinstance(node.op, ast.USub):
-        ra = self._eval_i64_ast(node.operand, raw_expr)
-        rz = self.em.new_b64()
-        ro = self.em.new_b64()
-        self.em.emit(f"mov.s64 {rz}, 0;", defs=(rz,))
-        self.em.emit(f"sub.s64 {ro}, {rz}, {ra};", defs=(ro,), uses=(rz, ra))
-        return ro
-      if isinstance(node.op, ast.Invert):
-        ra = self._eval_i64_ast(node.operand, raw_expr)
-        ro = self.em.new_b64()
-        self.em.emit(f"xor.b64 {ro}, {ra}, -1;", defs=(ro,), uses=(ra,))
-        return ro
-      raise PtxUnsupported(f"unsupported unary op in direct PTX i64 expression `{raw_expr}`")
-    if isinstance(node, ast.BinOp):
-      ra = self._eval_i64_ast(node.left, raw_expr)
-      rb = self._eval_i64_ast(node.right, raw_expr)
-      ro = self.em.new_b64()
-      if isinstance(node.op, ast.Add):
-        op_s = "add.s64"
-      elif isinstance(node.op, ast.Sub):
-        op_s = "sub.s64"
-      elif isinstance(node.op, ast.Mult):
-        op_s = "mul.lo.s64"
-      elif isinstance(node.op, (ast.Div, ast.FloorDiv)):
-        op_s = "div.s64"
-      elif isinstance(node.op, ast.Mod):
-        op_s = "rem.s64"
-      elif isinstance(node.op, ast.LShift):
-        rb32 = self._eval_u32_ast(node.right, raw_expr)
-        self.em.emit(f"shl.b64 {ro}, {ra}, {rb32};", defs=(ro,), uses=(ra, rb32))
-        return ro
-      elif isinstance(node.op, ast.RShift):
-        rb32 = self._eval_u32_ast(node.right, raw_expr)
-        self.em.emit(f"shr.s64 {ro}, {ra}, {rb32};", defs=(ro,), uses=(ra, rb32))
-        return ro
-      elif isinstance(node.op, ast.BitAnd):
-        op_s = "and.b64"
-      elif isinstance(node.op, ast.BitOr):
-        op_s = "or.b64"
-      elif isinstance(node.op, ast.BitXor):
-        op_s = "xor.b64"
-      else:
-        raise PtxUnsupported(f"unsupported binary op in direct PTX i64 expression `{raw_expr}`")
-      self.em.emit(f"{op_s} {ro}, {ra}, {rb};", defs=(ro,), uses=(ra, rb))
-      return ro
-    raise PtxUnsupported(f"unsupported symbolic i64 expression `{raw_expr}` in direct PTX")
+    node = _parse_c_expr_ptx(s)
+    r_val, ty = self._eval_cexpr(node, expr)
+    return self._coerce_cexpr_reg(r_val, ty, "uint32")
 
   def _eval_i64_expr(self, expr: int | str | ir.Expr) -> str:
     if isinstance(expr, bool):
@@ -558,110 +595,24 @@ class _KernelPtxLowering:
       r = self.em.expr(expr)
       if self.em.reg_types.get(r) == ".b32":
         r64 = self.em.new_b64()
-        self.em.emit(f"cvt.s64.s32 {r64}, {r};", defs=(r64,), uses=(r,))
+        is_u = expr.type.kind == "u"
+        self.em.emit(f"cvt.{'u64.u32' if is_u else 's64.s32'} {r64}, {r};", defs=(r64,), uses=(r,))
         return r64
       return r
     s = str(expr).strip()
     if s in self.named_regs:
       r, ty = self.named_regs[s]
       if ty in (".b32", ".u32", ".s32"):
-        r64 = self.em.new_b64()
-        self.em.emit(f"cvt.s64.u32 {r64}, {r};", defs=(r64,), uses=(r,))
-        return r64
+        c_ty = self.named_c_types.get(s, "int32")
+        return self._coerce_cexpr_reg(r, "uint32" if c_ty == "uint32" else "int32", "int64")
       return r
     if s == "parakeet_tid0":
       return self._emit_tid0_i64()
     if s == "parakeet_gstride":
       return self._emit_gstride_i64()
-    tree = _parse_c_expr_ast(s)
-    return self._eval_i64_ast(tree.body, expr)
-
-  def _eval_pred_ast(self, node: ast.AST, raw_expr: object) -> str:
-    if isinstance(node, ast.Name):
-      if node.id in ("true", "True"):
-        r = self.em.new_b32()
-        p = self.em.new_pred()
-        self.em.emit(f"mov.u32 {r}, 1;", defs=(r,))
-        self.em.emit(f"setp.ne.u32 {p}, {r}, 0;", defs=(p,), uses=(r,))
-        return p
-      if node.id in ("false", "False"):
-        r = self.em.new_b32()
-        p = self.em.new_pred()
-        self.em.emit(f"mov.u32 {r}, 0;", defs=(r,))
-        self.em.emit(f"setp.ne.u32 {p}, {r}, 0;", defs=(p,), uses=(r,))
-        return p
-      entry = self.named_regs.get(node.id)
-      if entry is None:
-        raise PtxUnsupported(f"unresolved identifier `{node.id}` in direct PTX predicate `{raw_expr}`")
-      r, ty = entry
-      if ty == ".pred":
-        return r
-      p = self.em.new_pred()
-      if ty in (".b64", ".s64", ".u64"):
-        self.em.emit(f"setp.ne.s64 {p}, {r}, 0;", defs=(p,), uses=(r,))
-      elif ty in (".b32", ".u32", ".s32"):
-        self.em.emit(f"setp.ne.u32 {p}, {r}, 0;", defs=(p,), uses=(r,))
-      else:
-        raise PtxUnsupported(f"unsupported predicate register type `{ty}` for `{node.id}` in direct PTX")
-      return p
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-      inner = self._eval_pred_ast(node.operand, raw_expr)
-      p = self.em.new_pred()
-      self.em.emit(f"not.pred {p}, {inner};", defs=(p,), uses=(inner,))
-      return p
-    if isinstance(node, ast.BoolOp):
-      preds = [self._eval_pred_ast(v, raw_expr) for v in node.values]
-      op_s = "and.pred" if isinstance(node.op, ast.And) else "or.pred"
-      cur = preds[0]
-      for nxt in preds[1:]:
-        out = self.em.new_pred()
-        self.em.emit(f"{op_s} {out}, {cur}, {nxt};", defs=(out,), uses=(cur, nxt))
-        cur = out
-      return cur
-    if isinstance(node, ast.Compare):
-      use_i64 = self._ast_uses_i64(node)
-      cmp_map = {
-        ast.Eq: "eq",
-        ast.NotEq: "ne",
-        ast.Lt: "lt",
-        ast.LtE: "le",
-        ast.Gt: "gt",
-        ast.GtE: "ge",
-      }
-      lhs_node = node.left
-      acc_p: str | None = None
-      for op, rhs_node in zip(node.ops, node.comparators, strict=True):
-        cmp_tok = cmp_map.get(type(op))
-        if cmp_tok is None:
-          raise PtxUnsupported(f"unsupported comparison op in direct PTX predicate `{raw_expr}`")
-        if use_i64:
-          ra = self._eval_i64_ast(lhs_node, raw_expr)
-          rb = self._eval_i64_ast(rhs_node, raw_expr)
-          ty_s = "s64"
-        else:
-          ra = self._eval_u32_ast(lhs_node, raw_expr)
-          rb = self._eval_u32_ast(rhs_node, raw_expr)
-          ty_s = "u32"
-        p = self.em.new_pred()
-        self.em.emit(f"setp.{cmp_tok}.{ty_s} {p}, {ra}, {rb};", defs=(p,), uses=(ra, rb))
-        if acc_p is None:
-          acc_p = p
-        else:
-          comb = self.em.new_pred()
-          self.em.emit(f"and.pred {comb}, {acc_p}, {p};", defs=(comb,), uses=(acc_p, p))
-          acc_p = comb
-        lhs_node = rhs_node
-      assert acc_p is not None
-      return acc_p
-    if self._ast_uses_i64(node):
-      r64 = self._eval_i64_ast(node, raw_expr)
-      p = self.em.new_pred()
-      self.em.emit(f"setp.ne.s64 {p}, {r64}, 0;", defs=(p,), uses=(r64,))
-      return p
-    r32 = self._eval_u32_ast(node, raw_expr)
-    p = self.em.new_pred()
-    self.em.emit(f"setp.ne.u32 {p}, {r32}, 0;", defs=(p,), uses=(r32,))
-    return p
+    node = _parse_c_expr_ptx(s)
+    r_val, ty = self._eval_cexpr(node, expr)
+    return self._coerce_cexpr_reg(r_val, ty, "int64")
 
   def _eval_pred_expr(self, expr: int | str | ir.Expr) -> str:
     if isinstance(expr, ir.Expr):
@@ -696,8 +647,8 @@ class _KernelPtxLowering:
       else:
         raise PtxUnsupported(f"unsupported predicate type `{ty}` for `{s}` in direct PTX")
       return p
-    tree = _parse_c_expr_ast(s)
-    return self._eval_pred_ast(tree.body, expr)
+    node = _parse_c_expr_ptx(s)
+    return self._eval_pred_cexpr(node, expr)
 
   def _emit_inc_mod_u32(self, r_stage: str, stages: int) -> None:
     if stages <= 1:
@@ -773,7 +724,8 @@ class _KernelPtxLowering:
           self.em.emit(f"ld.param{pty} {reg}, [{pname}];", defs=(reg,))
         if p.var is not None:
           self.em.var_regs[p.var.uid] = reg
-        self._bind_named(p.name, reg, self.em.reg_types.get(reg, ".b64"))
+        c_ty = "int64" if p.is_runtime_extent else _SCALAR_TO_C_TYPE.get(p.scalar_type.name)
+        self._bind_named(p.name, reg, self.em.reg_types.get(reg, ".b64"), c_ty=c_ty)
       elif isinstance(p, BufferArg):
         pname = f"p_{p.emitted_name}"
         self.params.append((".u64", pname))
@@ -816,12 +768,14 @@ class _KernelPtxLowering:
         self.em.emit(f"ld.param.u64 {ra}, [{pa}];", defs=(ra,))
         self.em.emit(f"ld.param.u64 {rg}, [{pg}];", defs=(rg,))
         self.epoch_params[p.name] = (ra, rg, p.dual_bank)
+        self.epoch_args[p.name] = p
       elif isinstance(p, PageCounterArg):
         pname = f"p_{p.name}"
         self.params.append((".u64", pname))
         reg = self.em.new_b64()
         self.em.emit(f"ld.param.u64 {reg}, [{pname}];", defs=(reg,))
         self.page_params[p.name] = reg
+        self.page_args[p.name] = p
       else:
         raise PtxUnsupported(f"unsupported KernelParam in direct PTX: {type(p).__name__}")
 
@@ -877,20 +831,20 @@ class _KernelPtxLowering:
         r64 = self.em.new_b64()
         self.em.emit(f"mov.u32 {r32}, %ctaid.x;", defs=(r32,))
         self.em.emit(f"cvt.s64.u32 {r64}, {r32};", defs=(r64,), uses=(r32,))
-        self._bind_named(st.blk_name, r64, ".b64")
+        self._bind_named(st.blk_name, r64, ".b64", c_ty="int64")
       if st.need_tid:
         r32 = self.em.new_b32()
         self.em.emit(f"mov.u32 {r32}, %tid.x;", defs=(r32,))
-        self._bind_named(st.tid_name, r32, ".b32")
+        self._bind_named(st.tid_name, r32, ".b32", c_ty="int32")
       if st.need_wid:
         r32 = self.em.new_b32()
         self.em.emit(f"mov.u32 {r32}, %tid.x;", defs=(r32,))
         self.em.emit(f"shr.u32 {r32}, {r32}, 5;", defs=(r32,), uses=(r32,))
-        self._bind_named(st.wid_name, r32, ".b32")
+        self._bind_named(st.wid_name, r32, ".b32", c_ty="int32")
       if st.need_lane:
         r32 = self.em.new_b32()
         self.em.emit(f"mov.u32 {r32}, %laneid;", defs=(r32,))
-        self._bind_named(st.lane_name, r32, ".b32")
+        self._bind_named(st.lane_name, r32, ".b32", c_ty="uint32" if st.lane_unsigned else "int32")
       return
 
     if isinstance(st, ScalarDecl):
@@ -921,7 +875,7 @@ class _KernelPtxLowering:
         self.em.emit_zero_reg(reg, vt)
       if isinstance(st.var, ir.Var):
         self.em.var_regs[st.var.uid] = reg
-      self._bind_named(vname, reg, self.em.reg_types[reg])
+      self._bind_named(vname, reg, self.em.reg_types[reg], c_ty=_SCALAR_TO_C_TYPE.get(vt.name))
       return
 
     if isinstance(st, SharedArrayDecl):
@@ -932,46 +886,33 @@ class _KernelPtxLowering:
 
     if isinstance(st, AssignStmt):
       rhs = st.rhs
+      decl_c_ty: str | None = None
+      if st.decl_type is not None:
+        if isinstance(st.decl_type, str):
+          decl_c_ty = _DECL_STR_TO_C_TYPE.get(st.decl_type.strip())
+        else:
+          decl_c_ty = _SCALAR_TO_C_TYPE.get(st.decl_type.name)
       if isinstance(rhs, str):
         rs = rhs.strip()
         if rs == "(long long)blockIdx.x * blockDim.x + threadIdx.x" or rs == (
           "(long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x"
         ):
           reg = self._emit_tid0_i64()
-          self._bind_named(st.lhs, reg, ".b64")
+          self._bind_named(st.lhs, reg, ".b64", c_ty="int64")
           return
         if rs == "(long long)parakeet_n_ctas * (long long)blockDim.x":
           reg = self._emit_gstride_i64()
-          self._bind_named(st.lhs, reg, ".b64")
+          self._bind_named(st.lhs, reg, ".b64", c_ty="int64")
           return
-        if rs.startswith("(gridDim.x <=") and "u ? gridDim.x :" in rs:
-          cap_str = rs.split("<=")[1].split("u")[0].strip()
-          cap = int(cap_str)
+        clamp_k = extract_cta_clamp_bound(rs)
+        if clamp_k is not None:
           r_gd = self.em.new_b32()
           r_cap = self.em.new_b32()
           r_out = self.em.new_b32()
           self.em.emit(f"mov.u32 {r_gd}, %nctaid.x;", defs=(r_gd,))
-          self.em.emit(f"mov.u32 {r_cap}, {cap};", defs=(r_cap,))
+          self.em.emit(f"mov.u32 {r_cap}, {clamp_k & 0xFFFFFFFF};", defs=(r_cap,))
           self.em.emit(f"min.u32 {r_out}, {r_gd}, {r_cap};", defs=(r_out,), uses=(r_gd, r_cap))
-          self._bind_named(st.lhs, r_out, ".b32")
-          return
-        if rs.startswith("(long long)(") and rs.endswith(")"):
-          # Handle simple `AssignStmt(tot_var, f"(long long)({em.expr(loop.total)})")`
-          inner = rs[len("(long long)(") : -1].strip()
-          if inner in self.named_regs:
-            self._bind_named(st.lhs, self._eval_i64_expr(inner), ".b64")
-            return
-          inner_num = inner.removesuffix("LL")
-          if inner_num.lstrip("-").isdigit():
-            self._bind_named(st.lhs, self._eval_i64_expr(int(inner_num)), ".b64")
-            return
-        if rs.endswith(" * parakeet_csize"):
-          lhs_n = rs[: -len(" * parakeet_csize")].strip()
-          ra = self._eval_i64_expr(lhs_n)
-          rb = self._eval_i64_expr("parakeet_csize")
-          ro = self.em.new_b64()
-          self.em.emit(f"mul.lo.s64 {ro}, {ra}, {rb};", defs=(ro,), uses=(ra, rb))
-          self._bind_named(st.lhs, ro, ".b64")
+          self._bind_named(st.lhs, r_out, ".b32", c_ty="uint32")
           return
         if rs.startswith("min(") and rs.endswith(", parakeet_total)"):
           inner = rs[4 : -len(", parakeet_total)")].strip()
@@ -984,41 +925,29 @@ class _KernelPtxLowering:
             ro = self.em.new_b64()
             self.em.emit(f"add.s64 {rs_add}, {ra}, {rb};", defs=(rs_add,), uses=(ra, rb))
             self.em.emit(f"min.s64 {ro}, {rs_add}, {rt};", defs=(ro,), uses=(rs_add, rt))
-            self._bind_named(st.lhs, ro, ".b64")
+            self._bind_named(st.lhs, ro, ".b64", c_ty="int64")
             return
-        if rs.endswith(" + 1LL"):
-          base_n = rs[: -len(" + 1LL")].strip()
-          ra = self._eval_i64_expr(base_n)
-          ro = self.em.new_b64()
-          self.em.emit(f"add.s64 {ro}, {ra}, 1;", defs=(ro,), uses=(ra,))
-          self._bind_named(st.lhs, ro, ".b64")
-          return
         if rs in self.named_regs:
-          self._bind_named(st.lhs, self.named_regs[rs][0], self.named_regs[rs][1])
+          reg, ptx_ty = self.named_regs[rs]
+          self._bind_named(st.lhs, reg, ptx_ty, c_ty=decl_c_ty or self.named_c_types.get(rs))
           return
-        raise PtxUnsupported(f"unsupported AssignStmt RHS `{rs}` in direct PTX")
+        node = _parse_c_expr_ptx(rs)
+        if decl_c_ty == "bool":
+          p = self._eval_pred_cexpr(node, rs)
+          self._bind_named(st.lhs, p, ".pred", c_ty="bool")
+          return
+        r_val, val_ty = self._eval_cexpr(node, rs)
+        out_ty: CType = decl_c_ty if decl_c_ty in ("int32", "uint32", "int64", "uint64") else val_ty  # type: ignore[assignment]
+        r_out = self._coerce_cexpr_reg(r_val, val_ty, out_ty)
+        ptx_ty = ".b64" if out_ty in ("int64", "uint64") else ".b32"
+        self._bind_named(st.lhs, r_out, ptx_ty, c_ty=out_ty)
+        return
       val_r = self.em.expr(rhs)
-      self._bind_named(st.lhs, val_r, self.em.reg_types.get(val_r, ".b64"))
+      self._bind_named(st.lhs, val_r, self.em.reg_types.get(val_r, ".b64"), c_ty=decl_c_ty)
       return
 
     if isinstance(st, ReturnGuard):
-      ce = st.cond_expr
-      p_ret = self.em.new_pred()
-      if isinstance(ce, str):
-        cs = ce.strip()
-        if cs == "blockIdx.x >= parakeet_n_ctas":
-          r_cta = self.em.new_b32()
-          r_n = self._eval_u32_expr("parakeet_n_ctas")
-          self.em.emit(f"mov.u32 {r_cta}, %ctaid.x;", defs=(r_cta,))
-          self.em.emit(f"setp.ge.u32 {p_ret}, {r_cta}, {r_n};", defs=(p_ret,), uses=(r_cta, r_n))
-        elif " >= " in cs:
-          a_s, b_s = cs.split(" >= ", 1)
-          ra, rb = self._eval_i64_expr(a_s), self._eval_i64_expr(b_s)
-          self.em.emit(f"setp.ge.s64 {p_ret}, {ra}, {rb};", defs=(p_ret,), uses=(ra, rb))
-        else:
-          raise PtxUnsupported(f"unsupported ReturnGuard cond `{cs}`")
-      else:
-        p_ret = self.em.expr(ce)
+      p_ret = self._eval_pred_expr(st.cond_expr)
       lbl_cont = self.em.new_label("L_guard_ok")
       self.em.emit(f"@!{p_ret} bra {lbl_cont};", uses=(p_ret,), side_effect=True)
       self.em.emit("ret;", side_effect=True)
@@ -1034,9 +963,11 @@ class _KernelPtxLowering:
       return
 
     if isinstance(st, ScopeGuard):
-      if st.pred_expr is not None:
-        p_run = self._eval_pred_expr(st.pred_expr)
-      elif st.scope == IssueScope.ELECTED_LEADER:
+      sg_plan = analyze_scope_guard(st)
+      if sg_plan.mode == "explicit_pred":
+        assert sg_plan.pred_expr is not None
+        p_run = self._eval_pred_expr(sg_plan.pred_expr)
+      elif sg_plan.mode == "elected_leader":
         p_run = self.em.new_pred()
         if self.sm >= 90:
           r_dummy = self.em.new_b32()
@@ -1045,16 +976,16 @@ class _KernelPtxLowering:
           r_lane = self.em.new_b32()
           self.em.emit(f"mov.u32 {r_lane}, %laneid;", defs=(r_lane,))
           self.em.emit(f"setp.eq.u32 {p_run}, {r_lane}, 0;", defs=(p_run,), uses=(r_lane,))
-      elif st.scope == IssueScope.LANE:
+      elif sg_plan.mode == "lane_id":
         p_run = self.em.new_pred()
         r_lane = self.em.new_b32()
         self.em.emit(f"mov.u32 {r_lane}, %laneid;", defs=(r_lane,))
-        self.em.emit(f"setp.eq.u32 {p_run}, {r_lane}, {st.lane_id};", defs=(p_run,), uses=(r_lane,))
+        self.em.emit(f"setp.eq.u32 {p_run}, {r_lane}, {sg_plan.lane_id};", defs=(p_run,), uses=(r_lane,))
       else:
         p_run = self.em.new_pred()
         r_tid = self.em.new_b32()
         self.em.emit(f"mov.u32 {r_tid}, %tid.x;", defs=(r_tid,))
-        self.em.emit(f"setp.eq.u32 {p_run}, {r_tid}, {st.lane_id};", defs=(p_run,), uses=(r_tid,))
+        self.em.emit(f"setp.eq.u32 {p_run}, {r_tid}, {sg_plan.lane_id};", defs=(p_run,), uses=(r_tid,))
       lbl_skip = self.em.new_label("L_scope_skip")
       self.em.emit(f"@!{p_run} bra {lbl_skip};", uses=(p_run,), side_effect=True)
       for sub in st.body:
@@ -1083,29 +1014,135 @@ class _KernelPtxLowering:
       return
 
     if isinstance(st, ForLoop):
+      loop_plan = analyze_for_loop(st)
+      if loop_plan.step_kind in ("compound_div", "compound_shr", "compound_shl", "invalid_compound"):
+        raise PtxUnsupported(f"compound ForLoop step `{st.step}` unsupported in direct PTX")
+      if loop_plan.step_kind == "const_zero":
+        raise PtxUnsupported(f"zero-step ForLoop `{st.var}` is illegal in direct PTX")
+
       r_start = self._eval_i64_expr(st.start)
       r_stop = self._eval_i64_expr(st.stop)
       r_step = self._eval_i64_expr(st.step)
       r_iv = self.em.new_b64()
       self.em.emit(f"mov.s64 {r_iv}, {r_start};", defs=(r_iv,), uses=(r_start,))
+      iv_is_32 = isinstance(st.var, ir.Var) and st.var.type.bits == 32
+      r_iv32: str | None = None
       if isinstance(st.var, ir.Var):
-        self.em.var_regs[st.var.uid] = r_iv
-        self._bind_named(st.var.name, r_iv, ".b64")
+        if iv_is_32:
+          r_iv32 = self.em.new_b32()
+          self.em.var_regs[st.var.uid] = r_iv32
+          self._bind_named(st.var.name, r_iv32, ".b32", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int32"))
+        else:
+          self.em.var_regs[st.var.uid] = r_iv
+          self._bind_named(st.var.name, r_iv, ".b64", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int64"))
       else:
-        self._bind_named(st.var, r_iv, ".b64")
+        self._bind_named(st.var, r_iv, ".b64", c_ty="int64")
       for lv in st.local_decls:
         lreg = self.em.new_reg(lv.type)
         self.em.var_regs[lv.uid] = lreg
         self.em.emit_zero_reg(lreg, lv.type)
+
       lbl_hdr = self.em.new_label("L_for_hdr")
       lbl_end = self.em.new_label("L_for_end")
+      latch_cmp = "lt" if loop_plan.inclusive else "le"
+
+      if loop_plan.step_kind in ("const_pos", "known_pos_dynamic"):
+        self.em.emit_label(lbl_hdr)
+        p_done = self.em.new_pred()
+        hdr_cmp = "gt" if loop_plan.inclusive else "ge"
+        self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
+        self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
+        if r_iv32 is not None:
+          self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
+        for sub in st.body:
+          self._emit_stmt(sub)
+        r_rem = self.em.new_b64()
+        p_last = self.em.new_pred()
+        self.em.emit(f"sub.s64 {r_rem}, {r_stop}, {r_iv};", defs=(r_rem,), uses=(r_stop, r_iv))
+        self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_step};", defs=(p_last,), uses=(r_rem, r_step))
+        self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
+        self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
+        self.em.emit(f"bra {lbl_hdr};", side_effect=True)
+        self.em.emit_label(lbl_end)
+        return
+
+      if loop_plan.step_kind == "const_neg":
+        r_zero = self.em.new_b64()
+        r_neg_step = self.em.new_b64()
+        self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
+        self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
+        self.em.emit_label(lbl_hdr)
+        p_done = self.em.new_pred()
+        hdr_cmp = "lt" if loop_plan.inclusive else "le"
+        self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
+        self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
+        if r_iv32 is not None:
+          self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
+        for sub in st.body:
+          self._emit_stmt(sub)
+        r_rem = self.em.new_b64()
+        p_last = self.em.new_pred()
+        self.em.emit(f"sub.s64 {r_rem}, {r_iv}, {r_stop};", defs=(r_rem,), uses=(r_iv, r_stop))
+        self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_neg_step};", defs=(p_last,), uses=(r_rem, r_neg_step))
+        self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
+        self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
+        self.em.emit(f"bra {lbl_hdr};", side_effect=True)
+        self.em.emit_label(lbl_end)
+        return
+
+      # Dynamic runtime step: guard step == 0 before entry and dispatch direction by sign.
+      r_zero = self.em.new_b64()
+      r_neg_step = self.em.new_b64()
+      p_pos = self.em.new_pred()
+      p_neg = self.em.new_pred()
+      p_nz = self.em.new_pred()
+      self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
+      self.em.emit(f"setp.gt.s64 {p_pos}, {r_step}, {r_zero};", defs=(p_pos,), uses=(r_step, r_zero))
+      self.em.emit(f"setp.lt.s64 {p_neg}, {r_step}, {r_zero};", defs=(p_neg,), uses=(r_step, r_zero))
+      self.em.emit(f"or.pred {p_nz}, {p_pos}, {p_neg};", defs=(p_nz,), uses=(p_pos, p_neg))
+      self.em.emit(f"@!{p_nz} bra {lbl_end};", uses=(p_nz,), side_effect=True)
+      self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
+
       self.em.emit_label(lbl_hdr)
-      p_done = self.em.new_pred()
-      cmp_op = "gt" if st.inclusive else "ge"
-      self.em.emit(f"setp.{cmp_op}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
-      self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
+      p_asc_ok = self.em.new_pred()
+      p_desc_ok = self.em.new_pred()
+      p_run_asc = self.em.new_pred()
+      p_run_desc = self.em.new_pred()
+      p_run = self.em.new_pred()
+      asc_cmp = "le" if loop_plan.inclusive else "lt"
+      desc_cmp = "ge" if loop_plan.inclusive else "gt"
+      self.em.emit(f"setp.{asc_cmp}.s64 {p_asc_ok}, {r_iv}, {r_stop};", defs=(p_asc_ok,), uses=(r_iv, r_stop))
+      self.em.emit(f"setp.{desc_cmp}.s64 {p_desc_ok}, {r_iv}, {r_stop};", defs=(p_desc_ok,), uses=(r_iv, r_stop))
+      self.em.emit(f"and.pred {p_run_asc}, {p_pos}, {p_asc_ok};", defs=(p_run_asc,), uses=(p_pos, p_asc_ok))
+      self.em.emit(f"and.pred {p_run_desc}, {p_neg}, {p_desc_ok};", defs=(p_run_desc,), uses=(p_neg, p_desc_ok))
+      self.em.emit(f"or.pred {p_run}, {p_run_asc}, {p_run_desc};", defs=(p_run,), uses=(p_run_asc, p_run_desc))
+      self.em.emit(f"@!{p_run} bra {lbl_end};", uses=(p_run,), side_effect=True)
+      if r_iv32 is not None:
+        self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
       for sub in st.body:
         self._emit_stmt(sub)
+      lbl_latch_desc = self.em.new_label("L_for_latch_desc")
+      lbl_inc = self.em.new_label("L_for_inc")
+      self.em.emit(f"@!{p_pos} bra {lbl_latch_desc};", uses=(p_pos,), side_effect=True)
+      r_rem_pos = self.em.new_b64()
+      p_last_pos = self.em.new_pred()
+      self.em.emit(f"sub.s64 {r_rem_pos}, {r_stop}, {r_iv};", defs=(r_rem_pos,), uses=(r_stop, r_iv))
+      self.em.emit(
+        f"setp.{latch_cmp}.u64 {p_last_pos}, {r_rem_pos}, {r_step};", defs=(p_last_pos,), uses=(r_rem_pos, r_step)
+      )
+      self.em.emit(f"@{p_last_pos} bra {lbl_end};", uses=(p_last_pos,), side_effect=True)
+      self.em.emit(f"bra {lbl_inc};", side_effect=True)
+      self.em.emit_label(lbl_latch_desc)
+      r_rem_neg = self.em.new_b64()
+      p_last_neg = self.em.new_pred()
+      self.em.emit(f"sub.s64 {r_rem_neg}, {r_iv}, {r_stop};", defs=(r_rem_neg,), uses=(r_iv, r_stop))
+      self.em.emit(
+        f"setp.{latch_cmp}.u64 {p_last_neg}, {r_rem_neg}, {r_neg_step};",
+        defs=(p_last_neg,),
+        uses=(r_rem_neg, r_neg_step),
+      )
+      self.em.emit(f"@{p_last_neg} bra {lbl_end};", uses=(p_last_neg,), side_effect=True)
+      self.em.emit_label(lbl_inc)
       self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
       self.em.emit(f"bra {lbl_hdr};", side_effect=True)
       self.em.emit_label(lbl_end)
@@ -1835,6 +1872,11 @@ class _KernelPtxLowering:
 
     # ---- Stage 3C: Persistent Megakernel Barriers & Task Tapes ----
     if isinstance(st, EpochBarrier):
+      sync_plan = resolve_epoch_barrier_sync(st, self.epoch_args.get(st.barrier_param))
+      if sync_plan.scope not in ("gpu", "sys"):
+        raise PtxUnsupported(f"unsupported EpochBarrier scope `{st.scope}` in direct PTX")
+      if self.sm < sync_plan.min_ptx_sm:
+        raise PtxUnsupported(f"EpochBarrier({sync_plan.scope}) requires sm_{sync_plan.min_ptx_sm}+ (got {self.arch})")
       r_arr_base, r_gen_base, dual_bank = self.epoch_params[st.barrier_param]
       r_nctas = self._eval_u32_expr(st.n_ctas_expr)
       r_ep = self.named_regs[st.local_epoch_var][0]
@@ -1858,10 +1900,12 @@ class _KernelPtxLowering:
         self.em.emit(f"add.u64 {r_gen_p}, {r_gen_base}, {r_boff};", defs=(r_gen_p,), uses=(r_gen_base, r_boff))
       else:
         r_arr_p, r_gen_p = r_arr_base, r_gen_base
-      self.em.emit("fence.acq_rel.gpu;", side_effect=True)
+      self.em.emit(sync_plan.ptx_fence, side_effect=True)
       r_old = self.em.new_b32()
       r_arr = self.em.new_b32()
-      self.em.emit(f"atom.global.add.u32 {r_old}, [{r_arr_p}], 1;", defs=(r_old,), uses=(r_arr_p,), side_effect=True)
+      self.em.emit(
+        f"{sync_plan.ptx_atom_op} {r_old}, [{r_arr_p}], 1;", defs=(r_old,), uses=(r_arr_p,), side_effect=True
+      )
       self.em.emit(f"add.u32 {r_arr}, {r_old}, 1;", defs=(r_arr,), uses=(r_old,))
       p_last = self.em.new_pred()
       lbl_spin = self.em.new_label("L_ep_spin")
@@ -1872,11 +1916,14 @@ class _KernelPtxLowering:
       r_sink = self.em.new_b32()
       self.em.emit(f"mov.u32 {r_z}, 0;", defs=(r_z,))
       self.em.emit(
-        f"atom.global.exch.b32 {r_sink}, [{r_arr_p}], {r_z};", defs=(r_sink,), uses=(r_arr_p, r_z), side_effect=True
+        f"{sync_plan.ptx_atom_exch_op} {r_sink}, [{r_arr_p}], {r_z};",
+        defs=(r_sink,),
+        uses=(r_arr_p, r_z),
+        side_effect=True,
       )
-      self.em.emit("fence.acq_rel.gpu;", side_effect=True)
+      self.em.emit(sync_plan.ptx_fence, side_effect=True)
       self.em.emit(
-        f"atom.global.exch.b32 {r_sink}, [{r_gen_p}], {r_next};",
+        f"{sync_plan.ptx_atom_exch_op} {r_sink}, [{r_gen_p}], {r_next};",
         defs=(r_sink,),
         uses=(r_gen_p, r_next),
         side_effect=True,
@@ -1885,7 +1932,7 @@ class _KernelPtxLowering:
       self.em.emit_label(lbl_spin)
       r_cur = self.em.new_b32()
       p_wait = self.em.new_pred()
-      self.em.emit(f"ld.global.acquire.gpu.b32 {r_cur}, [{r_gen_p}];", defs=(r_cur,), uses=(r_gen_p,), side_effect=True)
+      self.em.emit(f"{sync_plan.ptx_load_op} {r_cur}, [{r_gen_p}];", defs=(r_cur,), uses=(r_gen_p,), side_effect=True)
       self.em.emit(f"setp.lt.u32 {p_wait}, {r_cur}, {r_next};", defs=(p_wait,), uses=(r_cur, r_next))
       self.em.emit(f"@{p_wait} bra {lbl_spin};", uses=(p_wait,), side_effect=True)
       self.em.emit_label(lbl_done)
@@ -1902,6 +1949,31 @@ class _KernelPtxLowering:
       return
 
     if isinstance(st, PageCounterBarrier):
+      page_arg = self.page_args.get(st.counter_param)
+      sync_plan = resolve_page_counter_sync(
+        st,
+        page_arg,
+        target=self.fn.target,
+        cluster_size=self.fn.launch_contract.cluster_size,
+        resident_ctas=max(1, self.fn.launch_contract.persistent_grid_ctas),
+      )
+      if sync_plan.scope not in ("cluster", "gpu", "sys"):
+        raise PtxUnsupported(f"unsupported PageCounterBarrier scope `{st.scope}` in direct PTX")
+      if page_arg is not None and page_arg.scope != st.scope:
+        raise PtxUnsupported(
+          f"PageCounterBarrier scope `{st.scope}` does not match PageCounterArg `{page_arg.name}` scope `{page_arg.scope}`"
+        )
+      if sync_plan.requires_cluster_hw and (self.sm < 90 or self.sm >= 120):
+        raise PtxUnsupported(f"cluster-scope PageCounterBarrier requires sm_90/sm_100 (got {self.arch})")
+      if self.sm < sync_plan.min_ptx_sm:
+        raise PtxUnsupported(
+          f"PageCounterBarrier({sync_plan.scope}) requires sm_{sync_plan.min_ptx_sm}+ (got {self.arch})"
+        )
+      c_info = analyze_counter_expr(st.expected_val)
+      if c_info.kind == "const" and (c_info.negative or c_info.overflows_u32):
+        raise PtxUnsupported(
+          f"PageCounterBarrier value `{st.expected_val}` ({c_info.exact_val}) out of uint32 range in direct PTX"
+        )
       r_base = self.page_params[st.counter_param]
       r_ptr = self.em.new_b64()
       self.em.emit(f"add.u64 {r_ptr}, {r_base}, {int(st.page_id) * 4};", defs=(r_ptr,), uses=(r_base,))
@@ -1915,9 +1987,12 @@ class _KernelPtxLowering:
         self.em.emit(f"@!{p_t0} bra {lbl_skip};", uses=(p_t0,), side_effect=True)
         r_val = self._eval_u32_expr(st.expected_val)
         r_old = self.em.new_b32()
-        self.em.emit("fence.acq_rel.gpu;", side_effect=True)
+        self.em.emit(sync_plan.ptx_fence, side_effect=True)
         self.em.emit(
-          f"atom.global.add.u32 {r_old}, [{r_ptr}], {r_val};", defs=(r_old,), uses=(r_ptr, r_val), side_effect=True
+          f"{sync_plan.ptx_atom_op} {r_old}, [{r_ptr}], {r_val};",
+          defs=(r_old,),
+          uses=(r_ptr, r_val),
+          side_effect=True,
         )
         self.em.emit_label(lbl_skip)
       else:
@@ -1929,7 +2004,7 @@ class _KernelPtxLowering:
         self.em.emit_label(lbl_spin)
         r_cur = self.em.new_b32()
         p_lt = self.em.new_pred()
-        self.em.emit(f"ld.global.acquire.gpu.b32 {r_cur}, [{r_ptr}];", defs=(r_cur,), uses=(r_ptr,), side_effect=True)
+        self.em.emit(f"{sync_plan.ptx_load_op} {r_cur}, [{r_ptr}];", defs=(r_cur,), uses=(r_ptr,), side_effect=True)
         self.em.emit(f"setp.lt.u32 {p_lt}, {r_cur}, {r_tgt};", defs=(p_lt,), uses=(r_cur, r_tgt))
         self.em.emit(f"@{p_lt} bra {lbl_spin};", uses=(p_lt,), side_effect=True)
         self.em.emit_label(lbl_skip)

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from ..syntax import ir
 from .gpu_schedule import compute_ctas_per_sm_py, cuda_sm_occupancy_limits
 from .kernel_ir import (
+  AssignStmt,
   BlockScope,
   BufferArg,
   CheckGuardBlock,
@@ -28,6 +29,7 @@ from .kernel_ir import (
   ForLoop,
   GridStrideLoop,
   IfBranch,
+  IRStmtBlock,
   IssueScope,
   KernelFn,
   KernelStmt,
@@ -41,8 +43,10 @@ from .kernel_ir import (
   ReturnGuard,
   RingPipeline,
   ScalarArg,
+  ScalarDecl,
   ScopeGuard,
   SharedArrayDecl,
+  SyncThreads,
   TensorMapArg,
   TileContract,
   TmaLoad,
@@ -58,6 +62,23 @@ from .kernel_ir import (
   WhileLoop,
   WorkQueueArg,
   walk_kernel_stmts,
+)
+from .kernel_semantics import (
+  UINT32_MAX,
+  CExprError,
+  TypedConst,
+  analyze_counter_expr,
+  analyze_for_loop,
+  analyze_scope_guard,
+  classify_expr_uniformity,
+  eval_const_cexpr,
+  eval_const_int,
+  eval_const_truthiness,
+  expr_explicitly_mentions_thread_id,
+  extract_cta_clamp_bound,
+  parse_c_expr,
+  resolve_epoch_barrier_sync,
+  resolve_page_counter_sync,
 )
 
 OPTIN_SMEM_THRESHOLD_BYTES = 48 * 1024
@@ -291,85 +312,93 @@ def _check_tmem_paths(
 
 
 def _parse_const_int_expr(expr: int | str | ir.Expr | None) -> int | None:
-  """Return exact integer value when ``expr`` is a simple integer/bool constant, else ``None``."""
-  if expr is None:
-    return None
-  if isinstance(expr, bool):
-    return int(expr)
-  if isinstance(expr, int):
-    return expr
-  if isinstance(expr, ir.Const):
-    if isinstance(expr.value, bool):
-      return int(expr.value)
-    if isinstance(expr.value, int):
-      return expr.value
-    return None
-  if not isinstance(expr, str):
-    return None
-  s = expr.strip()
-  while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
-    depth = 0
-    balanced = True
-    for i, ch in enumerate(s):
-      if ch == "(":
-        depth += 1
-      elif ch == ")":
-        depth -= 1
-        if depth == 0 and i != len(s) - 1:
-          balanced = False
-          break
-    if balanced and depth == 0:
-      s = s[1:-1].strip()
-    else:
-      break
-  if not s:
-    return None
-  low = s.lower()
-  if low == "true":
-    return 1
-  if low == "false":
-    return 0
-  # Strip standard C integer suffixes (u/U/l/L/ll/LL/ull/ULL)
-  core = s
-  while core and core[-1] in "uUlL":
-    core = core[:-1]
-  if not core:
-    return None
-  sign = 1
-  if core[0] in "+-":
-    sign = -1 if core[0] == "-" else 1
-    core = core[1:].strip()
-  if core.isdigit():
-    return sign * int(core)
-  if core.lower().startswith("0x") and len(core) > 2:
-    try:
-      return sign * int(core, 16)
-    except ValueError:
-      return None
-  return None
+  """Return exact integer value when ``expr`` is a constant C/IR expression, else ``None``."""
+  return eval_const_int(expr)
 
 
 def _const_truthiness(expr: int | str | ir.Expr | None) -> bool | None:
-  """Return ``True``/``False`` when ``expr`` is statically constant boolean, else ``None``."""
-  val = _parse_const_int_expr(expr)
-  return None if val is None else (val != 0)
+  """Return ``True``/``False`` when ``expr`` is statically constant boolean under C precedence, else ``None``."""
+  return eval_const_truthiness(expr)
 
 
 def _for_loop_trip_bounds(st: ForLoop) -> tuple[int, int | None]:
-  """Return ``(min_trips, max_trips)`` for a :class:`ForLoop` (``None`` means unbounded/dynamic)."""
-  start_v = _parse_const_int_expr(st.start)
-  stop_v = _parse_const_int_expr(st.stop)
-  step_v = _parse_const_int_expr(st.step)
-  if start_v is None or stop_v is None or step_v is None or step_v == 0:
-    return (0, None)
-  if step_v > 0:
-    span = (stop_v - start_v + 1) if st.inclusive else (stop_v - start_v)
-    trips = (span + step_v - 1) // step_v if span > 0 else 0
-    return (trips, trips)
-  neg_step = -step_v
-  span = (start_v - stop_v + 1) if st.inclusive else (start_v - stop_v)
-  trips = (span + neg_step - 1) // neg_step if span > 0 else 0
-  return (trips, trips)
+  """Return ``(min_trips, max_trips)`` for a :class:`ForLoop` using shared counted-loop semantics."""
+  plan = analyze_for_loop(st)
+  return (plan.min_trips, plan.max_trips)
+
+
+def _collect_kernel_env(
+  fn: KernelFn,
+) -> tuple[dict[str, TypedConst], frozenset[str], frozenset[str], frozenset[str], int | None]:
+  """Collect immutable top-level constants, grid/CTA uniform variable names, and CTA clamp bounds."""
+  # Identify any name reassigned in the kernel body so we only treat immutable bindings as constants.
+  assign_counts: dict[str, int] = {}
+  for st in walk_kernel_stmts(fn.body):
+    if isinstance(st, AssignStmt):
+      assign_counts[st.lhs] = assign_counts.get(st.lhs, 0) + 1
+    elif isinstance(st, ScalarDecl):
+      vname = st.var.name if isinstance(st.var, ir.Var) else str(st.var)
+      assign_counts[vname] = assign_counts.get(vname, 0) + 1
+    elif isinstance(st, IRStmtBlock):
+      for ist in ir.walk_stmts(st.stmts):
+        if isinstance(ist, ir.Assign):
+          assign_counts[ist.var.name] = assign_counts.get(ist.var.name, 0) + 1
+
+  const_env: dict[str, TypedConst] = {}
+  grid_uniform: set[str] = {p.name for p in fn.params if isinstance(p, ScalarArg)}
+  cta_uniform: set[str] = set()
+  cta_vars: set[str] = {"parakeet_n_ctas"}
+  cta_clamp_bound: int | None = None
+
+  def _ingest_binding(name: str, init_expr: int | str | ir.Expr | None, *, is_const: bool) -> None:
+    nonlocal cta_clamp_bound
+    if init_expr is None:
+      return
+    if isinstance(init_expr, str):
+      clamp_k = extract_cta_clamp_bound(init_expr)
+      if clamp_k is not None:
+        cta_vars.add(name)
+        grid_uniform.add(name)
+        if name == "parakeet_n_ctas" or cta_clamp_bound is None:
+          cta_clamp_bound = clamp_k
+        return
+    u = classify_expr_uniformity(
+      init_expr,
+      grid_uniform_names=frozenset(grid_uniform),
+      cta_uniform_names=frozenset(cta_uniform),
+      const_env=const_env,
+    )
+    if u == "all_grid":
+      grid_uniform.add(name)
+    elif u == "subset_grid":
+      cta_uniform.add(name)
+    if is_const or assign_counts.get(name, 0) <= 1:
+      if isinstance(init_expr, str):
+        try:
+          tc = eval_const_cexpr(parse_c_expr(init_expr), const_env)
+        except CExprError:
+          tc = None
+        if tc is not None:
+          const_env[name] = tc
+      else:
+        iv = eval_const_int(init_expr, env=const_env)
+        if iv is not None:
+          const_env[name] = TypedConst(iv, "int64", iv, False)
+
+  for decl in fn.local_decls:
+    vname = decl.var.name if isinstance(decl.var, ir.Var) else str(decl.var)
+    init = decl.raw_c_init if decl.raw_c_init is not None else decl.init_expr
+    _ingest_binding(vname, init, is_const=decl.const)
+
+  for st in fn.body:
+    if isinstance(st, ScalarDecl):
+      vname = st.var.name if isinstance(st.var, ir.Var) else str(st.var)
+      init = st.raw_c_init if st.raw_c_init is not None else st.init_expr
+      _ingest_binding(vname, init, is_const=st.const)
+    elif isinstance(st, AssignStmt):
+      _ingest_binding(st.lhs, st.rhs, is_const=st.const)
+
+  return const_env, frozenset(grid_uniform), frozenset(cta_uniform), frozenset(cta_vars), cta_clamp_bound
 
 
 def _check_cp_async_loop(
@@ -445,11 +474,11 @@ def _check_cp_async_dominance(
     elif isinstance(st, (WhileLoop, GridStrideLoop)):
       pending = _check_cp_async_loop(st.body, pending, 0, None, fn, errors)
     elif isinstance(st, ScopeGuard):
-      if st.pred_expr is not None:
-        truth = _const_truthiness(st.pred_expr)
-        if truth is True:
+      sg_plan = analyze_scope_guard(st)
+      if sg_plan.mode == "explicit_pred":
+        if sg_plan.const_truth is True:
           pending = _check_cp_async_dominance(st.body, pending, fn, errors)
-        elif truth is False:
+        elif sg_plan.const_truth is False:
           _check_cp_async_dominance(st.body, pending, fn, errors)
         else:
           p_body = _check_cp_async_dominance(st.body, pending, fn, errors)
@@ -498,64 +527,305 @@ def _check_cp_async_dominance(
 
 def _check_barrier_uniformity(
   stmts: Sequence[KernelStmt],
-  divergent_ctx: str | None,
+  grid_div: str | None,
+  cta_div: str | None,
   fn: KernelFn,
   errors: list[KernelVerifyError],
+  *,
+  epoch_params: dict[str, EpochBarrierArg],
+  grid_uniform_names: frozenset[str],
+  cta_uniform_names: frozenset[str],
+  const_env: dict[str, TypedConst],
+  cta_warps: int,
 ) -> None:
-  """Verify :class:`EpochBarrier` never executes under a non-uniform thread/lane condition."""
+  """Verify full-block and grid collectives never execute under a partial-participation guard."""
+  cur_grid_div = grid_div
+  cur_cta_div = cta_div
+
   for st in stmts:
     if isinstance(st, EpochBarrier):
-      if divergent_ctx is not None:
+      if cur_grid_div is not None:
         _err(
           errors,
           fn,
           "non_uniform_epoch_barrier",
-          f"EpochBarrier executes inside non-uniform context ({divergent_ctx}), risking persistent CTA deadlock",
+          f"EpochBarrier executes inside non-uniform context ({cur_grid_div}), risking persistent CTA deadlock",
         )
-      if st.scope not in ("gpu", "sys"):
+      sync_plan = resolve_epoch_barrier_sync(st, epoch_params.get(st.barrier_param))
+      for code, msg in sync_plan.errors:
+        _err(errors, fn, code, msg)
+    elif isinstance(st, SyncThreads):
+      if cur_cta_div is not None:
         _err(
           errors,
           fn,
-          "epoch_barrier_invalid_scope",
-          f"EpochBarrier requires `gpu` or `sys` memory scope across CTAs, got `{st.scope}`",
+          "non_uniform_sync_threads",
+          f"SyncThreads({st.scope.value}) executes inside non-uniform CTA context ({cur_cta_div}), risking deadlock",
         )
-      if not st.dual_bank:
+      elif st.scope == IssueScope.CTA_PAIR_2SM and cur_grid_div is not None:
         _err(
           errors,
           fn,
-          "epoch_barrier_not_dual_bank",
-          "EpochBarrier must use dual-bank / monotonic generation counters for CUDA Graph replay safety",
+          "non_uniform_sync_threads",
+          f"SyncThreads({st.scope.value}) executes inside cluster-divergent context ({cur_grid_div}), risking deadlock",
+        )
+    elif isinstance(st, PageCounterBarrier):
+      if cur_cta_div is not None:
+        _err(
+          errors,
+          fn,
+          "non_uniform_page_counter_barrier",
+          f"PageCounterBarrier(page={st.page_id}) emits full-CTA barrier inside non-uniform context ({cur_cta_div})",
         )
     elif isinstance(st, ScopeGuard):
-      sub_div = divergent_ctx
-      if st.scope in (IssueScope.LANE, IssueScope.ELECTED_LEADER, IssueScope.SUBGROUP) or st.pred_expr is not None:
-        sub_div = f"ScopeGuard({st.scope.value})"
-      _check_barrier_uniformity(st.body, sub_div, fn, errors)
+      sg_plan = analyze_scope_guard(
+        st,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+      )
+      if sg_plan.participation == "subset_cta":
+        sub_grid = cur_grid_div or sg_plan.reason
+        sub_cta = cur_cta_div or sg_plan.reason
+      elif sg_plan.participation == "subset_grid":
+        sub_grid = cur_grid_div or sg_plan.reason
+        sub_cta = cur_cta_div
+      else:
+        sub_grid = cur_grid_div
+        sub_cta = cur_cta_div
+      _check_barrier_uniformity(
+        st.body,
+        sub_grid,
+        sub_cta,
+        fn,
+        errors,
+        epoch_params=epoch_params,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+        cta_warps=cta_warps,
+      )
+    elif isinstance(st, ReturnGuard):
+      if expr_explicitly_mentions_thread_id(st.cond_expr):
+        reason = f"thread-divergent ReturnGuard({st.cond_expr})"
+        cur_cta_div = cur_cta_div or reason
+        cur_grid_div = cur_grid_div or reason
+      else:
+        cond_u = classify_expr_uniformity(
+          st.cond_expr,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+        )
+        # Clamping excess CTAs to parakeet_n_ctas defines the active persistent grid, so allow it.
+        is_nctas_clamp = isinstance(st.cond_expr, str) and "parakeet_n_ctas" in st.cond_expr
+        if cond_u == "subset_grid" and not is_nctas_clamp:
+          cur_grid_div = cur_grid_div or f"cta-divergent ReturnGuard({st.cond_expr})"
     elif isinstance(st, IfBranch):
-      sub_div = divergent_ctx if st.uniform else "non-uniform IfBranch"
-      _check_barrier_uniformity(st.then_body, sub_div, fn, errors)
+      if st.uniform:
+        sub_grid = cur_grid_div
+        sub_cta = cur_cta_div
+      else:
+        cond_u = classify_expr_uniformity(
+          st.cond,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+        )
+        sub_grid = cur_grid_div if cond_u == "all_grid" else (cur_grid_div or f"non-uniform IfBranch({st.cond})")
+        sub_cta = (
+          cur_cta_div or f"thread-divergent IfBranch({st.cond})"
+          if expr_explicitly_mentions_thread_id(st.cond)
+          else cur_cta_div
+        )
+      _check_barrier_uniformity(
+        st.then_body,
+        sub_grid,
+        sub_cta,
+        fn,
+        errors,
+        epoch_params=epoch_params,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+        cta_warps=cta_warps,
+      )
       if st.else_body:
-        _check_barrier_uniformity(st.else_body, sub_div, fn, errors)
+        _check_barrier_uniformity(
+          st.else_body,
+          sub_grid,
+          sub_cta,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
+    elif isinstance(st, ForLoop):
+      sub_grid = cur_grid_div
+      sub_cta = cur_cta_div
+      for bound in (st.start, st.stop, st.step):
+        if expr_explicitly_mentions_thread_id(bound):
+          reason = f"thread-divergent ForLoop({st.var})"
+          sub_cta = sub_cta or reason
+          sub_grid = sub_grid or reason
+          break
+        bu = classify_expr_uniformity(
+          bound,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+        )
+        if bu == "subset_grid":
+          sub_grid = sub_grid or f"cta-divergent ForLoop({st.var})"
+      _check_barrier_uniformity(
+        st.body,
+        sub_grid,
+        sub_cta,
+        fn,
+        errors,
+        epoch_params=epoch_params,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+        cta_warps=cta_warps,
+      )
     elif isinstance(st, WarpSpecialize):
       for role in st.roles:
-        _check_barrier_uniformity(role.body, f"WarpRole({role.name})", fn, errors)
+        partial_cta = role.num_warps < cta_warps or len(st.roles) > 1
+        role_reason = f"WarpRole({role.name})"
+        _check_barrier_uniformity(
+          role.body,
+          cur_grid_div or role_reason,
+          (cur_cta_div or role_reason) if partial_cta else cur_cta_div,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
       if st.uniform_fallback:
-        _check_barrier_uniformity(st.uniform_fallback, divergent_ctx, fn, errors)
+        _check_barrier_uniformity(
+          st.uniform_fallback,
+          cur_grid_div,
+          cur_cta_div,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
     elif isinstance(st, RingPipeline):
-      _check_barrier_uniformity(st.load_body, divergent_ctx, fn, errors)
-      _check_barrier_uniformity(st.compute_body, divergent_ctx, fn, errors)
+      _check_barrier_uniformity(
+        st.load_body,
+        cur_grid_div,
+        cur_cta_div,
+        fn,
+        errors,
+        epoch_params=epoch_params,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+        cta_warps=cta_warps,
+      )
+      _check_barrier_uniformity(
+        st.compute_body,
+        cur_grid_div,
+        cur_cta_div,
+        fn,
+        errors,
+        epoch_params=epoch_params,
+        grid_uniform_names=grid_uniform_names,
+        cta_uniform_names=cta_uniform_names,
+        const_env=const_env,
+        cta_warps=cta_warps,
+      )
     elif isinstance(st, MegakernelStage):
       if st.body:
-        _check_barrier_uniformity(st.body, divergent_ctx, fn, errors)
+        _check_barrier_uniformity(
+          st.body,
+          cur_grid_div,
+          cur_cta_div,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
       if st.barrier_after is not None:
-        _check_barrier_uniformity((st.barrier_after,), divergent_ctx, fn, errors)
+        _check_barrier_uniformity(
+          (st.barrier_after,),
+          cur_grid_div,
+          cur_cta_div,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
     elif isinstance(st, MegakernelTaskTape):
       for task in st.tasks:
-        _check_barrier_uniformity(task.body, divergent_ctx, fn, errors)
+        for blk in (task.wait_deps, task.body, task.signal_deps):
+          if blk:
+            _check_barrier_uniformity(
+              blk,
+              cur_grid_div,
+              cur_cta_div,
+              fn,
+              errors,
+              epoch_params=epoch_params,
+              grid_uniform_names=grid_uniform_names,
+              cta_uniform_names=cta_uniform_names,
+              const_env=const_env,
+              cta_warps=cta_warps,
+            )
     else:
       sub = getattr(st, "body", None)
       if isinstance(sub, tuple) and sub and isinstance(sub[0], KernelStmt):
-        _check_barrier_uniformity(sub, divergent_ctx, fn, errors)
+        _check_barrier_uniformity(
+          sub,
+          cur_grid_div,
+          cur_cta_div,
+          fn,
+          errors,
+          epoch_params=epoch_params,
+          grid_uniform_names=grid_uniform_names,
+          cta_uniform_names=cta_uniform_names,
+          const_env=const_env,
+          cta_warps=cta_warps,
+        )
+
+
+def _min_progress_margin(
+  s_n: int,
+  s_c: int,
+  w_coeff: int,
+  w_offset: int,
+  max_ctas: int,
+) -> int:
+  """Return ``min_{1 <= N <= max_ctas} (N * (s_n * N + s_c) - (w_coeff * N + w_offset))``."""
+
+  def _margin(n: int) -> int:
+    return n * (s_n * n + s_c) - (w_coeff * n + w_offset)
+
+  candidates = [1, max(1, max_ctas)]
+  if s_n > 0:
+    # Vertex of convex quadratic s_n * N^2 + (s_c - w_coeff) * N - w_offset
+    v = (w_coeff - s_c) // (2 * s_n)
+    for k in (v - 1, v, v + 1):
+      if 1 <= k <= max_ctas:
+        candidates.append(k)
+  return min(_margin(n) for n in candidates)
 
 
 def _check_task_tape(
@@ -563,8 +833,12 @@ def _check_task_tape(
   page_params: dict[str, PageCounterArg],
   fn: KernelFn,
   errors: list[KernelVerifyError],
+  *,
+  const_env: dict[str, TypedConst],
+  cta_vars: frozenset[str],
+  cta_clamp_bound: int | None,
 ) -> None:
-  """Verify acyclic ``Signal -> Wait`` dependencies, feasible sequential execution order, and legal scopes/orders."""
+  """Verify acyclic ``Signal -> Wait`` dependencies, typed uint32 progress, and scope/order compatibility."""
   if not tape.tasks:
     _err(errors, fn, "empty_task_tape", "MegakernelTaskTape has no tasks")
     return
@@ -572,6 +846,13 @@ def _check_task_tape(
   task_ids = [t.task_id for t in tape.tasks]
   if len(set(task_ids)) != len(task_ids):
     _err(errors, fn, "duplicate_task_id", "MegakernelTaskTape contains duplicate task_id values")
+
+  lc = fn.launch_contract
+  max_ctas = max(1, int(tape.resident_ctas))
+  if lc.persistent_grid_ctas > 0:
+    max_ctas = min(max_ctas, int(lc.persistent_grid_ctas))
+  if cta_clamp_bound is not None and cta_clamp_bound > 0:
+    max_ctas = min(max_ctas, cta_clamp_bound)
 
   # Map (counter_param, page_id) -> set of signaling task_ids
   signal_producers: dict[tuple[str, int], set[str]] = {}
@@ -600,27 +881,15 @@ def _check_task_tape(
         "page_counter_oob",
         f"PageCounterBarrier page_id={pb.page_id} out of range [0, {arg.num_pages}) for `{pb.counter_param}`",
       )
-    if pb.scope not in ("gpu", "sys", "cluster"):
-      _err(
-        errors,
-        fn,
-        "page_counter_invalid_scope",
-        f"PageCounterBarrier(page={pb.page_id}) uses illegal inter-CTA scope `{pb.scope}` (need cluster/gpu/sys)",
-      )
-    if pb.op == "wait" and pb.order not in ("acquire", "acq_rel"):
-      _err(
-        errors,
-        fn,
-        "page_counter_wait_order",
-        f"PageCounterBarrier wait on page {pb.page_id} requires `acquire` or `acq_rel`, got `{pb.order}`",
-      )
-    if pb.op == "signal" and pb.order not in ("release", "acq_rel"):
-      _err(
-        errors,
-        fn,
-        "page_counter_signal_order",
-        f"PageCounterBarrier signal on page {pb.page_id} requires `release` or `acq_rel`, got `{pb.order}`",
-      )
+    sync_plan = resolve_page_counter_sync(
+      pb,
+      arg,
+      target=fn.target,
+      cluster_size=lc.cluster_size,
+      resident_ctas=max_ctas,
+    )
+    for code, msg in sync_plan.errors:
+      _err(errors, fn, code, msg)
 
   for task in tape.tasks:
     for sig in task.signal_deps:
@@ -673,65 +942,202 @@ def _check_task_tape(
       )
       break
 
-  # Sequential execution-order feasibility: CUDA and PTX execute tape.tasks in tuple order on every CTA,
-  # with page counters initialized to 0. Each wait_dep must be satisfied by prior tasks' signal_deps.
-  prior_const_sum: dict[tuple[str, int], int] = {}
+  # Sequential execution-order forward-progress proof using exact uint32 counter semantics.
+  # Across N in [1, max_ctas] active persistent CTAs, per-CTA signals (s_n * N + s_c) contribute
+  # N * (s_n * N + s_c) to the 0-initialized 32-bit unsigned counter, without overflowing UINT32_MAX.
+  prior_per_cta_const: dict[tuple[str, int], int] = {}
+  prior_per_cta_n_coeff: dict[tuple[str, int], int] = {}
   prior_pos_signals: dict[tuple[str, int], int] = {}
-  prior_has_symbolic: dict[tuple[str, int], bool] = {}
 
   for task in tape.tasks:
     for wt in task.wait_deps:
       if wt.op != "wait":
         continue
       key = (wt.counter_param, wt.page_id)
-      wt_val = _parse_const_int_expr(wt.expected_val)
-      if wt_val is not None and wt_val < 0:
+      w_info = analyze_counter_expr(wt.expected_val, const_env=const_env, cta_vars=cta_vars)
+      if w_info.kind == "invalid_syntax":
         _err(
           errors,
           fn,
-          "page_counter_negative_threshold",
-          f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) has negative threshold {wt_val}",
+          "page_counter_invalid_expr",
+          f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) has invalid threshold "
+          f"`{wt.expected_val}`: {w_info.reason}",
         )
         continue
-      if key not in signal_producers:
-        continue
-      if wt_val is None or wt_val > 0:
+      if w_info.kind == "const":
+        if w_info.negative:
+          _err(
+            errors,
+            fn,
+            "page_counter_negative_threshold",
+            f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) has negative threshold "
+            f"{w_info.exact_val}",
+          )
+          continue
+        if w_info.overflows_u32 or w_info.u32_val is None:
+          _err(
+            errors,
+            fn,
+            "page_counter_uint32_overflow",
+            f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) threshold "
+            f"`{wt.expected_val}` ({w_info.exact_val}) does not fit in uint32 [0, {UINT32_MAX}]",
+          )
+          continue
+        w_coeff, w_offset = 0, w_info.u32_val
+        w_max = w_info.u32_val
+      elif w_info.kind == "cta_linear":
+        w_lo = w_info.cta_coeff * 1 + w_info.cta_offset
+        w_hi = w_info.cta_coeff * max_ctas + w_info.cta_offset
+        if min(w_lo, w_hi) < 0:
+          _err(
+            errors,
+            fn,
+            "page_counter_negative_threshold",
+            f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) symbolic threshold "
+            f"`{wt.expected_val}` can be negative ({min(w_lo, w_hi)})",
+          )
+          continue
+        if max(w_lo, w_hi) > UINT32_MAX:
+          _err(
+            errors,
+            fn,
+            "page_counter_uint32_overflow",
+            f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) symbolic threshold "
+            f"`{wt.expected_val}` can exceed uint32 ({max(w_lo, w_hi)})",
+          )
+          continue
+        w_coeff, w_offset = w_info.cta_coeff, w_info.cta_offset
+        w_max = max(w_lo, w_hi)
+      else:
+        if key not in signal_producers:
+          continue
         if prior_pos_signals.get(key, 0) <= 0:
           _err(
             errors,
             fn,
             "task_tape_wait_before_signal",
             f"Task `{task.task_id}` waits on ({wt.counter_param}, page={wt.page_id}, threshold={wt.expected_val}) "
-            "before any prior task signals it in sequential execution order",
+            "before any prior task proves a positive signal",
           )
-        elif wt_val is not None and not prior_has_symbolic.get(key, False):
-          avail = prior_const_sum.get(key, 0)
-          if avail < wt_val:
-            _err(
-              errors,
-              fn,
-              "task_tape_insufficient_prior_signals",
-              f"Task `{task.task_id}` waits for threshold {wt_val} on ({wt.counter_param}, page={wt.page_id}), "
-              f"but prior tasks only signal {avail}",
-            )
+        else:
+          _err(
+            errors,
+            fn,
+            "task_tape_unproven_wait_threshold",
+            f"Task `{task.task_id}` waits on ({wt.counter_param}, page={wt.page_id}) with unproven symbolic "
+            f"threshold `{wt.expected_val}` (no static upper bound under launch contract)",
+          )
+        continue
+
+      if key not in signal_producers:
+        continue
+      if w_max == 0:
+        continue
+      if prior_pos_signals.get(key, 0) <= 0:
+        _err(
+          errors,
+          fn,
+          "task_tape_wait_before_signal",
+          f"Task `{task.task_id}` waits on ({wt.counter_param}, page={wt.page_id}, threshold={wt.expected_val}) "
+          "before any prior task proves a positive signal in sequential execution order",
+        )
+        continue
+
+      s_c = prior_per_cta_const.get(key, 0)
+      s_n = prior_per_cta_n_coeff.get(key, 0)
+      margin = _min_progress_margin(s_n, s_c, w_coeff, w_offset, max_ctas)
+      if margin < 0:
+        _err(
+          errors,
+          fn,
+          "task_tape_insufficient_prior_signals",
+          f"Task `{task.task_id}` waits for threshold `{wt.expected_val}` on ({wt.counter_param}, page={wt.page_id}), "
+          f"but prior tasks only guarantee {s_c} (+ {s_n}*N) per CTA across N in [1, {max_ctas}]",
+        )
+
     for sig in task.signal_deps:
       if sig.op != "signal":
         continue
       key = (sig.counter_param, sig.page_id)
-      sig_val = _parse_const_int_expr(sig.expected_val)
-      if sig_val is None:
-        prior_has_symbolic[key] = True
-        prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
-      elif sig_val < 0:
+      s_info = analyze_counter_expr(sig.expected_val, const_env=const_env, cta_vars=cta_vars)
+      if s_info.kind == "invalid_syntax":
         _err(
           errors,
           fn,
-          "page_counter_negative_signal",
-          f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) has negative increment {sig_val}",
+          "page_counter_invalid_expr",
+          f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) has invalid increment "
+          f"`{sig.expected_val}`: {s_info.reason}",
         )
-      elif sig_val > 0:
-        prior_const_sum[key] = prior_const_sum.get(key, 0) + sig_val
-        prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
+        continue
+      if s_info.kind == "const":
+        if s_info.negative:
+          _err(
+            errors,
+            fn,
+            "page_counter_negative_signal",
+            f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) has negative increment "
+            f"{s_info.exact_val}",
+          )
+          continue
+        if s_info.overflows_u32 or s_info.u32_val is None:
+          _err(
+            errors,
+            fn,
+            "page_counter_uint32_overflow",
+            f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) increment "
+            f"`{sig.expected_val}` ({s_info.exact_val}) does not fit in uint32 [0, {UINT32_MAX}]",
+          )
+          continue
+        if s_info.u32_val > 0:
+          prior_per_cta_const[key] = prior_per_cta_const.get(key, 0) + s_info.u32_val
+          prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
+      elif s_info.kind == "cta_linear":
+        s_lo = s_info.cta_coeff * 1 + s_info.cta_offset
+        s_hi = s_info.cta_coeff * max_ctas + s_info.cta_offset
+        if min(s_lo, s_hi) < 0:
+          _err(
+            errors,
+            fn,
+            "page_counter_negative_signal",
+            f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) symbolic increment "
+            f"`{sig.expected_val}` can be negative ({min(s_lo, s_hi)})",
+          )
+          continue
+        if max(s_lo, s_hi) > UINT32_MAX:
+          _err(
+            errors,
+            fn,
+            "page_counter_uint32_overflow",
+            f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) symbolic increment "
+            f"`{sig.expected_val}` can exceed uint32 ({max(s_lo, s_hi)})",
+          )
+          continue
+        prior_per_cta_n_coeff[key] = prior_per_cta_n_coeff.get(key, 0) + s_info.cta_coeff
+        prior_per_cta_const[key] = prior_per_cta_const.get(key, 0) + s_info.cta_offset
+        if min(s_lo, s_hi) > 0:
+          prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
+      else:
+        _err(
+          errors,
+          fn,
+          "task_tape_unproven_signal",
+          f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) has unproven symbolic "
+          f"increment `{sig.expected_val}` (cannot prove positive contribution or absence of uint32 wraparound)",
+        )
+        continue
+
+      # Verify accumulated signals across up to max_ctas CTAs never wrap uint32.
+      s_c = prior_per_cta_const.get(key, 0)
+      s_n = prior_per_cta_n_coeff.get(key, 0)
+      max_accum = max_ctas * (s_n * max_ctas + s_c)
+      if max_accum > UINT32_MAX:
+        _err(
+          errors,
+          fn,
+          "task_tape_signal_overflow",
+          f"Accumulated signals on ({sig.counter_param}, page={sig.page_id}) can reach {max_accum} "
+          f"across up to {max_ctas} CTAs, wrapping 32-bit unsigned counter (> {UINT32_MAX})",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -771,6 +1177,7 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
   epoch_params = {p.name: p for p in fn.params if isinstance(p, EpochBarrierArg)}
   page_params = {p.name: p for p in fn.params if isinstance(p, PageCounterArg)}
   buf_params = {p.name: p for p in fn.params if isinstance(p, BufferArg)}
+  const_env, grid_uniform_names, cta_uniform_names, cta_vars, cta_clamp_bound = _collect_kernel_env(fn)
 
   # 32-bit work queue wraparound guard
   for wq in work_queue_params.values():
@@ -780,6 +1187,24 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
         fn,
         "work_queue_wraparound_unguarded",
         f"WorkQueueArg `{wq.name}` ({wq.counter_bits}-bit) missing wraparound guard",
+      )
+
+  # Declared page counter scope & target capability validation
+  for pa in page_params.values():
+    if pa.scope not in ("cluster", "gpu", "sys"):
+      _err(
+        errors,
+        fn,
+        "page_counter_invalid_scope",
+        f"PageCounterArg `{pa.name}` uses illegal inter-CTA scope `{pa.scope}` (need cluster/gpu/sys)",
+      )
+    elif pa.scope == "cluster" and target is not None and target.kind == "cuda" and target.max_cluster_size <= 1:
+      _err(
+        errors,
+        fn,
+        "page_counter_cluster_unsupported_target",
+        f"PageCounterArg `{pa.name}` cluster scope is unsupported on {target.name} "
+        f"(max_cluster_size={target.max_cluster_size})",
       )
 
   # --- 2. Cluster geometry, cta_group & mandatory non-cluster fallback ---
@@ -954,6 +1379,7 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
   has_tmem_ops = False
   has_mbar_arrive = False
   extra_scratch_smem = 0
+  tape_barrier_ids: set[int] = set()
 
   for st in walk_kernel_stmts(fn.body):
     if isinstance(st, (TmemAlloc, TmemLoad, TmemStore, TmemCopy, TmemDealloc)):
@@ -1317,6 +1743,11 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
           f"TileContract references undeclared packed_null_buf `{st.packed_null_buf}`",
         )
 
+    elif isinstance(st, ForLoop):
+      loop_plan = analyze_for_loop(st, const_env=const_env)
+      if loop_plan.error_code is not None:
+        _err(errors, fn, loop_plan.error_code, loop_plan.error_message)
+
     elif isinstance(st, EpochBarrier):
       has_persistent_sync = True
       if st.barrier_param not in epoch_params:
@@ -1334,7 +1765,58 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
     elif isinstance(st, MegakernelTaskTape):
       has_persistent_sync = True
       extra_scratch_smem += sum(sc.byte_size for sc in st.scratch if sc.space == "smem")
-      _check_task_tape(st, page_params, fn, errors)
+      for task in st.tasks:
+        for pb in (*task.wait_deps, *task.signal_deps):
+          tape_barrier_ids.add(id(pb))
+      _check_task_tape(
+        st,
+        page_params,
+        fn,
+        errors,
+        const_env=const_env,
+        cta_vars=cta_vars,
+        cta_clamp_bound=cta_clamp_bound,
+      )
+
+    elif isinstance(st, PageCounterBarrier) and id(st) not in tape_barrier_ids:
+      has_persistent_sync = True
+      arg = page_params.get(st.counter_param)
+      if arg is None:
+        _err(
+          errors,
+          fn,
+          "undeclared_page_counter",
+          f"PageCounterBarrier references undeclared PageCounterArg `{st.counter_param}`",
+        )
+      elif st.page_id < 0 or st.page_id >= arg.num_pages:
+        _err(
+          errors,
+          fn,
+          "page_counter_oob",
+          f"PageCounterBarrier page_id={st.page_id} out of range [0, {arg.num_pages}) for `{st.counter_param}`",
+        )
+      sync_plan = resolve_page_counter_sync(
+        st,
+        arg,
+        target=target,
+        cluster_size=lc.cluster_size,
+        resident_ctas=max(1, lc.persistent_grid_ctas),
+      )
+      for code, msg in sync_plan.errors:
+        _err(errors, fn, code, msg)
+      c_info = analyze_counter_expr(st.expected_val, const_env=const_env, cta_vars=cta_vars)
+      if c_info.kind == "invalid_syntax":
+        _err(
+          errors,
+          fn,
+          "page_counter_invalid_expr",
+          f"PageCounterBarrier invalid expr `{st.expected_val}`: {c_info.reason}",
+        )
+      elif c_info.kind == "const" and c_info.negative:
+        code = "page_counter_negative_signal" if st.op == "signal" else "page_counter_negative_threshold"
+        _err(errors, fn, code, f"PageCounterBarrier negative value {c_info.exact_val}")
+      elif c_info.kind == "const" and c_info.overflows_u32:
+        _err(errors, fn, "page_counter_uint32_overflow", f"PageCounterBarrier value {c_info.exact_val} exceeds uint32")
 
   # --- 7. MbarrierExpectTx byte equality ---
   for mbar_name, tx_sum in tma_tx_by_mbar.items():
@@ -1394,7 +1876,19 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
   _check_cp_async_dominance(fn.body, 0, fn, errors)
 
   # --- 10. Barrier uniformity & Megakernel simultaneous-residency bound ---
-  _check_barrier_uniformity(fn.body, None, fn, errors)
+  cta_warps = max(1, lc.threads_per_block // max(1, warp_size))
+  _check_barrier_uniformity(
+    fn.body,
+    None,
+    None,
+    fn,
+    errors,
+    epoch_params=epoch_params,
+    grid_uniform_names=grid_uniform_names,
+    cta_uniform_names=cta_uniform_names,
+    const_env=const_env,
+    cta_warps=cta_warps,
+  )
 
   if has_persistent_sync or lc.persistent_grid_ctas > 0:
     total_mk_smem = declared_total_smem + extra_scratch_smem

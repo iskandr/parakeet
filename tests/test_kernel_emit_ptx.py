@@ -328,7 +328,7 @@ def test_stage3c_megakernel_epoch_and_task_tape_ptx(arch: str) -> None:
   ptx_iter = emit_ptx_from_kernel_fn(mk_iter.kernel_fn, arch=arch)
   verify_ptx(ptx_iter)
   assert "fence.acq_rel.gpu;" in ptx_iter
-  assert "atom.global.add.u32" in ptx_iter
+  assert "atom.acq_rel.gpu.global.add.u32" in ptx_iter
   assert "ld.global.acquire.gpu.b32" in ptx_iter
 
   st2 = _mk_copy_parloop(n, b1, b2, "s2")
@@ -346,7 +346,7 @@ def test_stage3c_megakernel_epoch_and_task_tape_ptx(arch: str) -> None:
   verify_ptx(ptx_tape)
   assert "prefetch.global.L2" in ptx_tape
   assert "parakeet_sh_scratch_" in ptx_tape
-  assert "atom.global.add.u32" in ptx_tape
+  assert "atom.acq_rel.gpu.global.add.u32" in ptx_tape
   assert "ld.global.acquire.gpu.b32" in ptx_tape
 
 
@@ -389,6 +389,7 @@ def _run_ptx_cta_collectives(
   *,
   block: int = 32,
   grid: int = 1,
+  max_steps: int = 200_000,
 ) -> tuple[bytearray, dict[str, int]]:
   """Execute a single-CTA (or multi-CTA) PTX kernel with full warp-collective semantics:
   ``shfl.sync.{down,idx,up}.b32``, ``vote.sync.ballot.b32``, ``popc.b32``, ``bar.sync``,
@@ -486,7 +487,10 @@ def _run_ptx_cta_collectives(
           continue
         regs = states[tid]
         pc = pcs[tid]
+        steps = 0
         while True:
+          steps += 1
+          assert steps <= max_steps, f"PTX interpreter exceeded instruction budget ({max_steps}) at pc={pc}"
           pred, op, args = insts[pc]
           if op == "bar.sync":
             pcs[tid] = pc
@@ -631,6 +635,36 @@ def _run_ptx_cta_collectives(
             a, b = _s64(int(_val(regs, args[1]))), _s64(int(_val(regs, args[2])))
             q = abs(a) // abs(b)
             regs[args[0]] = _s64(-q if (a < 0) ^ (b < 0) else q)
+          elif op == "div.u64":
+            a = int(_val(regs, args[1])) & 0xFFFFFFFFFFFFFFFF
+            b = int(_val(regs, args[2])) & 0xFFFFFFFFFFFFFFFF
+            regs[args[0]] = (a // b) & 0xFFFFFFFFFFFFFFFF
+          elif op == "div.s32":
+            a, b = _s32(int(_val(regs, args[1]))), _s32(int(_val(regs, args[2])))
+            q = abs(a) // abs(b)
+            regs[args[0]] = _s32(-q if (a < 0) ^ (b < 0) else q) & 0xFFFFFFFF
+          elif op == "div.u32":
+            a = int(_val(regs, args[1])) & 0xFFFFFFFF
+            b = int(_val(regs, args[2])) & 0xFFFFFFFF
+            regs[args[0]] = (a // b) & 0xFFFFFFFF
+          elif op == "rem.s64":
+            a, b = _s64(int(_val(regs, args[1]))), _s64(int(_val(regs, args[2])))
+            q = abs(a) // abs(b)
+            q = -q if (a < 0) ^ (b < 0) else q
+            regs[args[0]] = _s64(a - q * b)
+          elif op == "rem.u64":
+            a = int(_val(regs, args[1])) & 0xFFFFFFFFFFFFFFFF
+            b = int(_val(regs, args[2])) & 0xFFFFFFFFFFFFFFFF
+            regs[args[0]] = (a % b) & 0xFFFFFFFFFFFFFFFF
+          elif op == "rem.s32":
+            a, b = _s32(int(_val(regs, args[1]))), _s32(int(_val(regs, args[2])))
+            q = abs(a) // abs(b)
+            q = -q if (a < 0) ^ (b < 0) else q
+            regs[args[0]] = _s32(a - q * b) & 0xFFFFFFFF
+          elif op == "rem.u32":
+            a = int(_val(regs, args[1])) & 0xFFFFFFFF
+            b = int(_val(regs, args[2])) & 0xFFFFFFFF
+            regs[args[0]] = (a % b) & 0xFFFFFFFF
           elif op == "min.s64":
             regs[args[0]] = min(_s64(int(_val(regs, args[1]))), _s64(int(_val(regs, args[2]))))
           elif op == "shl.b32":
@@ -639,12 +673,24 @@ def _run_ptx_cta_collectives(
             regs[args[0]] = (int(_val(regs, args[1])) << (int(_val(regs, args[2])) & 63)) & 0xFFFFFFFFFFFFFFFF
           elif op == "shr.u32":
             regs[args[0]] = (int(_val(regs, args[1])) & 0xFFFFFFFF) >> (int(_val(regs, args[2])) & 31)
+          elif op == "shr.s32":
+            regs[args[0]] = (_s32(int(_val(regs, args[1]))) >> (int(_val(regs, args[2])) & 31)) & 0xFFFFFFFF
           elif op == "shr.u64":
             regs[args[0]] = (int(_val(regs, args[1])) & 0xFFFFFFFFFFFFFFFF) >> (int(_val(regs, args[2])) & 63)
+          elif op == "shr.s64":
+            regs[args[0]] = _s64(_s64(int(_val(regs, args[1]))) >> (int(_val(regs, args[2])) & 63))
           elif op == "and.b32":
             regs[args[0]] = (int(_val(regs, args[1])) & int(_val(regs, args[2]))) & 0xFFFFFFFF
+          elif op == "or.b32":
+            regs[args[0]] = (int(_val(regs, args[1])) | int(_val(regs, args[2]))) & 0xFFFFFFFF
           elif op == "xor.b32":
             regs[args[0]] = (int(_val(regs, args[1])) ^ int(_val(regs, args[2]))) & 0xFFFFFFFF
+          elif op == "and.b64":
+            regs[args[0]] = (int(_val(regs, args[1])) & int(_val(regs, args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "or.b64":
+            regs[args[0]] = (int(_val(regs, args[1])) | int(_val(regs, args[2]))) & 0xFFFFFFFFFFFFFFFF
+          elif op == "xor.b64":
+            regs[args[0]] = (int(_val(regs, args[1])) ^ int(_val(regs, args[2]))) & 0xFFFFFFFFFFFFFFFF
           elif op == "popc.b32":
             regs[args[0]] = (int(_val(regs, args[1])) & 0xFFFFFFFF).bit_count()
           elif op == "selp.u32":
@@ -660,8 +706,20 @@ def _run_ptx_cta_collectives(
           elif op.startswith("setp."):
             _, cmp_op, ty = op.split(".")
             a, b = _val(regs, args[1]), _val(regs, args[2])
-            ia = _s64(int(a)) if ty == "s64" else (_s32(int(a)) if ty == "s32" else int(a) & 0xFFFFFFFFFFFFFFFF)
-            ib = _s64(int(b)) if ty == "s64" else (_s32(int(b)) if ty == "s32" else int(b) & 0xFFFFFFFFFFFFFFFF)
+            ia = (
+              _s64(int(a))
+              if ty == "s64"
+              else (
+                _s32(int(a)) if ty == "s32" else (int(a) & 0xFFFFFFFF if ty == "u32" else int(a) & 0xFFFFFFFFFFFFFFFF)
+              )
+            )
+            ib = (
+              _s64(int(b))
+              if ty == "s64"
+              else (
+                _s32(int(b)) if ty == "s32" else (int(b) & 0xFFFFFFFF if ty == "u32" else int(b) & 0xFFFFFFFFFFFFFFFF)
+              )
+            )
             regs[args[0]] = {
               "eq": ia == ib,
               "ne": ia != ib,
