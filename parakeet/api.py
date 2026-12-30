@@ -2011,6 +2011,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
               hit[0], cache_key, backend_name, cached_peak, budget, int(mem_info[0]), int(mem_info[1])
             )
             return hit[0]._run(hit[1])
+      if any(type(a).__name__ == "ArrowStreamSource" and type(a).__module__ == "parakeet.arrow" for a in args):
+        from .runtime.engine import get_execution_engine
+
+        return get_execution_engine().run_stream_query(self, *args, backend=backend_name)
       if backend_name == "python" or normalize_backend(backend_name) == "python":
         return self.fn(*args)
       if explicit_budget > 0:
@@ -2030,6 +2034,12 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             np.copyto(original, converted, casting="unsafe")
       return result
     backend_name = backend_kw or self.backend or config.backend
+    if any(type(a).__name__ == "ArrowStreamSource" and type(a).__module__ == "parakeet.arrow" for a in args) or any(
+      type(v).__name__ == "ArrowStreamSource" and type(v).__module__ == "parakeet.arrow" for v in kwargs.values()
+    ):
+      from .runtime.engine import get_execution_engine
+
+      return get_execution_engine().run_stream_query(self, *args, backend=backend_name, **kwargs)
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
     mb = config.memory_budget

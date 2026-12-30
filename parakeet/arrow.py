@@ -25,8 +25,9 @@ from __future__ import annotations
 import ctypes
 import queue
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1193,7 +1194,7 @@ def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False)
 
   if isinstance(obj, EncodedArray):
     _validate_dictionary(obj, check_bounds=False)
-    sch = _build_export_schema(obj.codes, name=name, nullable=nullable or obj.valid is not None)
+    sch = _build_export_schema(obj.codes, name=name, nullable=nullable or _materialize_encoded_valid(obj) is not None)
     domain = _build_export_schema(_dictionary_values(obj))
     _dictionary_format(domain, obj)
     _attach_dictionary(sch, domain)
@@ -1439,19 +1440,98 @@ def to_arrow(obj: Any, *, requested_schema=None) -> tuple[Any, Any]:
   return sch_cap, arr_cap
 
 
-def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
-  """Export a :class:`Table` as a single-batch ``arrow_array_stream`` PyCapsule."""
-  if requested_schema is not None:
-    raise NotImplementedError("requested_schema conversion is not yet supported")
-  if not isinstance(table, Table):
-    raise TypeError(f"to_arrow_stream() expects a Table, got {type(table).__name__}")
+def _assert_schema_matches(
+  expected: ArrowSchema,
+  actual: ArrowSchema,
+  *,
+  batch_idx: int,
+  path: str = "",
+) -> None:
+  """Recursively verify that ``actual`` matches ``expected`` in names, order, formats, flags, children, and dicts."""
+  exp_fmt = bytes(expected.format) if expected.format else b""
+  act_fmt = bytes(actual.format) if actual.format else b""
+  field_desc = path or "<root>"
+  if exp_fmt != act_fmt:
+    raise ValueError(
+      f"Arrow stream schema mismatch at batch {batch_idx}, field {field_desc!r}: "
+      f"expected format {exp_fmt!r}, got {act_fmt!r}"
+    )
 
-  state: dict[str, Any] = {"table": table, "emitted": False, "last_error": b""}
+  exp_name = expected.name.decode("utf-8") if expected.name is not None else ""
+  act_name = actual.name.decode("utf-8") if actual.name is not None else ""
+  if exp_name != act_name:
+    raise ValueError(
+      f"Arrow stream schema mismatch at batch {batch_idx}, field {field_desc!r}: "
+      f"expected name {exp_name!r}, got {act_name!r}"
+    )
+
+  if int(expected.flags) != int(actual.flags):
+    raise ValueError(
+      f"Arrow stream schema mismatch at batch {batch_idx}, field {field_desc!r}: "
+      f"expected flags {int(expected.flags)} (nullable={bool(expected.flags & 2)}), "
+      f"got {int(actual.flags)} (nullable={bool(actual.flags & 2)})"
+    )
+
+  exp_nc = int(expected.n_children)
+  act_nc = int(actual.n_children)
+  if exp_nc != act_nc:
+    raise ValueError(
+      f"Arrow stream schema mismatch at batch {batch_idx}, field {field_desc!r}: "
+      f"expected {exp_nc} children, got {act_nc}"
+    )
+
+  for ci in range(exp_nc):
+    ec = expected.children[ci].contents
+    ac = actual.children[ci].contents
+    cname = ec.name.decode("utf-8") if ec.name is not None else f"[{ci}]"
+    cpath = f"{path}.{cname}" if path else cname
+    _assert_schema_matches(ec, ac, batch_idx=batch_idx, path=cpath)
+
+  exp_has_dict = bool(expected.dictionary)
+  act_has_dict = bool(actual.dictionary)
+  if exp_has_dict != act_has_dict:
+    raise ValueError(
+      f"Arrow stream schema mismatch at batch {batch_idx}, field {field_desc!r}: "
+      f"dictionary presence mismatch (expected {exp_has_dict}, got {act_has_dict})"
+    )
+  if exp_has_dict:
+    _assert_schema_matches(
+      expected.dictionary.contents,
+      actual.dictionary.contents,
+      batch_idx=batch_idx,
+      path=f"{field_desc}.<dictionary>",
+    )
+
+
+def _export_table_stream(tables: Sequence[Table]) -> Any:
+  """Consolidated Arrow C stream exporter shared by :func:`to_arrow_stream` and :func:`to_arrow_stream_batches`."""
+  if not tables:
+    raise ValueError("Arrow table stream export requires at least one Table")
+  table_list = list(tables)
+  for idx, t in enumerate(table_list):
+    if not isinstance(t, Table):
+      raise TypeError(f"expected Table at batch {idx}, got {type(t).__name__}")
+
+  # Validate every batch's full ArrowSchema against batch 0 before creating the stream capsule.
+  base_sch = _build_export_schema(table_list[0])
+  try:
+    for batch_idx in range(1, len(table_list)):
+      cur_sch = _build_export_schema(table_list[batch_idx])
+      try:
+        _assert_schema_matches(base_sch, cur_sch, batch_idx=batch_idx)
+      finally:
+        if cur_sch.release:
+          cur_sch.release(ctypes.byref(cur_sch))
+  finally:
+    if base_sch.release:
+      base_sch.release(ctypes.byref(base_sch))
+
+  state: dict[str, Any] = {"tables": table_list, "idx": 0, "last_error": b""}
 
   @_STREAM_GET_SCHEMA
   def _get_schema(stream_ptr, out_ptr) -> int:
     try:
-      sch = _build_export_schema(state["table"])
+      sch = _build_export_schema(state["tables"][0])
       ctypes.memmove(out_ptr, ctypes.byref(sch), ctypes.sizeof(ArrowSchema))
       return 0
     except Exception as e:  # noqa: BLE001
@@ -1460,12 +1540,13 @@ def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
 
   @_STREAM_GET_NEXT
   def _get_next(stream_ptr, out_ptr) -> int:
-    if state["emitted"]:
+    i = state["idx"]
+    if i >= len(state["tables"]):
       out_ptr.contents.release = ctypes.cast(0, _ARRAY_RELEASE)
       return 0
     try:
-      state["emitted"] = True
-      sch, arr = _build_export_pair(state["table"])
+      state["idx"] = i + 1
+      sch, arr = _build_export_pair(state["tables"][i])
       if sch.release:
         sch.release(ctypes.byref(sch))
       ctypes.memmove(out_ptr, ctypes.byref(arr), ctypes.sizeof(ArrowArray))
@@ -1492,6 +1573,15 @@ def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
   with _EXPORT_LOCK:
     _CAPSULE_STRUCTS[stream_addr] = stream
   return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
+
+
+def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
+  """Export a :class:`Table` as a single-batch ``arrow_array_stream`` PyCapsule."""
+  if requested_schema is not None:
+    raise NotImplementedError("requested_schema conversion is not yet supported")
+  if not isinstance(table, Table):
+    raise TypeError(f"to_arrow_stream() expects a Table, got {type(table).__name__}")
+  return _export_table_stream([table])
 
 
 # ---------------------------------------------------------------------------
@@ -1533,10 +1623,13 @@ class DictionaryRemapper:
 
   def __init__(self) -> None:
     self._key_to_id: dict[bytes, int] = {}
+    self._keys: list[bytes] = []
     self._values: list[Any] = []
     self._value_format: str = ""
     self._is_ragged: bool = False
     self._domain_dtype: np.dtype | None = None
+    self._ordered: bool | None = None
+    self._initialized: bool = False
 
   @property
   def num_entries(self) -> int:
@@ -1551,37 +1644,81 @@ class DictionaryRemapper:
 
   def remap_chunk(self, col: EncodedArray) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
     """Remap ``col.codes`` into unified global dictionary IDs; returns ``(global_codes, valid, remap_table)``."""
-    if col.ordered and self._values:
-      raise ValueError("cannot incrementally remap ordered dictionary chunks with differing dictionaries")
     if isinstance(col.domain, RaggedArray):
-      self._is_ragged = True
+      is_ragged = True
+      dom_dtype = None
       keys = [bytes(col.domain[i]) for i in range(len(col.domain))]
+      dom_vals = [col.domain[i] for i in range(len(col.domain))]
+    elif isinstance(col.domain, tuple):
+      is_ragged = True
+      dom_dtype = None
+      keys = [s.encode("utf-8") for s in col.domain]
+      dom_vals = [np.frombuffer(k, dtype=np.uint8) for k in keys]
     else:
-      self._domain_dtype = col.domain.dtype
+      is_ragged = False
+      dom_dtype = col.domain.dtype
       keys = [v.tobytes() for v in col.domain]
-    self._value_format = col.value_format
+      dom_vals = [col.domain[i] for i in range(len(col.domain))]
+
+    valid = _materialize_encoded_valid(col)
+    n_rows = len(col)
+
+    # Empty batch with empty dictionary carries no codes; do not fail or lock in an empty domain.
+    if n_rows == 0 and len(keys) == 0:
+      return np.empty(0, dtype=np.int64), valid, np.empty(0, dtype=np.int64)
+
+    if self._initialized:
+      if bool(col.ordered) != bool(self._ordered):
+        raise ValueError("cannot incrementally remap chunks with mixed ordered and unordered dictionaries")
+      if col.value_format != self._value_format:
+        raise ValueError("cannot incrementally remap dictionary chunks with differing value formats")
+      if is_ragged != self._is_ragged or (
+        not is_ragged and self._domain_dtype is not None and dom_dtype != self._domain_dtype
+      ):
+        raise ValueError("cannot incrementally remap dictionary chunks with differing domain types")
+      if col.ordered:
+        if keys != self._keys:
+          raise ValueError("cannot incrementally remap ordered dictionary chunks with differing dictionaries")
+        remap = np.arange(len(keys), dtype=np.int64)
+        out = np.zeros(n_rows, dtype=np.int64)
+        if n_rows > 0:
+          if valid is None:
+            out[:] = col.codes
+          else:
+            out[valid] = col.codes[valid]
+        return out, valid, remap
+    else:
+      self._initialized = True
+      self._ordered = bool(col.ordered)
+      self._is_ragged = is_ragged
+      self._domain_dtype = dom_dtype
+      self._value_format = col.value_format
+
     remap = np.empty(len(keys), dtype=np.int64)
     for i, key in enumerate(keys):
       gid = self._key_to_id.get(key)
       if gid is None:
         gid = len(self._values)
         self._key_to_id[key] = gid
-        self._values.append(col.domain[i])
+        self._keys.append(key)
+        self._values.append(dom_vals[i])
       remap[i] = gid
-    valid = _materialize_encoded_valid(col)
-    out = np.zeros(len(col), dtype=np.int64)
-    if valid is None:
-      out[:] = remap[col.codes]
-    else:
-      out[valid] = remap[col.codes[valid]]
+
+    out = np.zeros(n_rows, dtype=np.int64)
+    if n_rows > 0:
+      if valid is None:
+        out[:] = remap[col.codes]
+      else:
+        out[valid] = remap[col.codes[valid]]
     return out, valid, remap
 
 
 @dataclass(frozen=True)
 class RowGroupStats:
-  """Per-column min/max statistics for one Parquet/Arrow row group."""
+  """Per-column min/max statistics and NaN presence flags for one Parquet/Arrow row group."""
 
   column_minmax: dict[str, tuple[int | float | None, int | float | None]]
+  column_has_nan: dict[str, bool] = field(default_factory=dict)
 
 
 def _table_to_packed_nulls(tbl: Table) -> Table:
@@ -1600,56 +1737,7 @@ def to_arrow_stream_batches(tables: Sequence[Table]) -> Any:
   """Export a sequence of :class:`Table` batches as a multi-batch ``arrow_array_stream`` PyCapsule."""
   if not tables:
     raise ValueError("to_arrow_stream_batches() requires at least one Table")
-  for t in tables:
-    if not isinstance(t, Table):
-      raise TypeError(f"expected Table batch, got {type(t).__name__}")
-  state: dict[str, Any] = {"tables": list(tables), "idx": 0, "last_error": b""}
-
-  @_STREAM_GET_SCHEMA
-  def _get_schema(stream_ptr, out_ptr) -> int:
-    try:
-      sch = _build_export_schema(state["tables"][0])
-      ctypes.memmove(out_ptr, ctypes.byref(sch), ctypes.sizeof(ArrowSchema))
-      return 0
-    except Exception as e:  # noqa: BLE001
-      state["last_error"] = str(e).encode("utf-8")
-      return 22
-
-  @_STREAM_GET_NEXT
-  def _get_next(stream_ptr, out_ptr) -> int:
-    i = state["idx"]
-    if i >= len(state["tables"]):
-      out_ptr.contents.release = ctypes.cast(0, _ARRAY_RELEASE)
-      return 0
-    try:
-      state["idx"] = i + 1
-      sch, arr = _build_export_pair(state["tables"][i])
-      if sch.release:
-        sch.release(ctypes.byref(sch))
-      ctypes.memmove(out_ptr, ctypes.byref(arr), ctypes.sizeof(ArrowArray))
-      return 0
-    except Exception as e:  # noqa: BLE001
-      state["last_error"] = str(e).encode("utf-8")
-      return 22
-
-  @_STREAM_GET_LAST_ERROR
-  def _get_last_error(stream_ptr):
-    if not state["last_error"]:
-      return 0
-    buf = ctypes.create_string_buffer(state["last_error"])
-    state["last_error_buf"] = buf
-    return ctypes.addressof(buf)
-
-  stream = ArrowArrayStream()
-  stream.get_schema = _get_schema
-  stream.get_next = _get_next
-  stream.get_last_error = _get_last_error
-  stream.release = _release_exported_stream
-  stream.private_data = _alloc_export_token({"keep": [state, _get_schema, _get_next, _get_last_error]})
-  stream_addr = ctypes.addressof(stream)
-  with _EXPORT_LOCK:
-    _CAPSULE_STRUCTS[stream_addr] = stream
-  return _PyCapsule_New(stream_addr, _STREAM_NAME, ctypes.cast(_destroy_stream_capsule, ctypes.c_void_p))
+  return _export_table_stream(tables)
 
 
 class ArrowStreamSource:
@@ -1674,6 +1762,7 @@ class ArrowStreamSource:
     packed_nulls: bool = False,
     columns: Sequence[str] | None = None,
     predicates: Sequence[Any] = (),
+    close_cb: Callable[[], None] | None = None,
   ) -> None:
     self._all_columns = tuple(column_names)
     self._dtypes = dict(dtypes)
@@ -1684,6 +1773,8 @@ class ArrowStreamSource:
     self.packed_nulls = bool(packed_nulls)
     self._selected_columns: tuple[str, ...] | None = tuple(columns) if columns is not None else None
     self._predicates: tuple[Any, ...] = tuple(predicates)
+    self._close_cb = close_cb
+    self._closed = False
     self._started = False
     self._consumed = False
     self.batches_read = 0
@@ -1692,6 +1783,20 @@ class ArrowStreamSource:
     self.row_groups_skipped = 0
     self.columns_read: tuple[str, ...] = ()
     self.dict_remappers: dict[str, DictionaryRemapper] = {}
+
+  def close(self) -> None:
+    """Deterministically release any unconsumed native stream/schema handles owned by this source."""
+    self._closed = True
+    cb = self._close_cb
+    self._close_cb = None
+    if cb is not None:
+      cb()
+
+  def __enter__(self) -> ArrowStreamSource:
+    return self
+
+  def __exit__(self, _exc_type, _exc, _tb) -> None:
+    self.close()
 
   @property
   def column_names(self) -> tuple[str, ...]:
@@ -1753,63 +1858,105 @@ class ArrowStreamSource:
     return tbl
 
   def __iter__(self) -> Iterator[tuple[Table, int]]:
-    if self._consumed and not self.rewindable:
+    if self._closed:
+      raise ValueError("ArrowStreamSource has been closed")
+    if (self._started or self._consumed) and not self.rewindable:
       from .transforms.streaming_plan import NonRewindableStreamError
 
-      raise NonRewindableStreamError("non-rewindable ArrowStreamSource has already been consumed")
-    self._started = True
-    self.global_row_offset = 0
-    raw_iter = self._batch_iter_factory(self._selected_columns, self._predicates)
+      raise NonRewindableStreamError("non-rewindable ArrowStreamSource has already been started or consumed")
 
-    if self.prefetch <= 0:
-      for chunk in raw_iter:
-        tbl = self._transform_chunk(chunk)
-        goff = self.global_row_offset
-        self.global_row_offset += len(tbl)
-        self.batches_read += 1
-        self.rows_read += len(tbl)
-        self.columns_read = tuple(tbl.columns.keys())
-        yield tbl, goff
-      self._consumed = True
-      return
+    def _iter_chunks() -> Iterator[tuple[Table, int]]:
+      if self._closed:
+        raise ValueError("ArrowStreamSource has been closed")
+      if (self._started or self._consumed) and not self.rewindable:
+        from .transforms.streaming_plan import NonRewindableStreamError
 
-    # Background CPU I/O + decompression prefetch thread feeding a bounded queue
-    q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=self.prefetch)
-    stop_ev = threading.Event()
+        raise NonRewindableStreamError("non-rewindable ArrowStreamSource has already been started or consumed")
+      self._started = True
+      self.global_row_offset = 0
+      raw_iter = self._batch_iter_factory(self._selected_columns, self._predicates)
 
-    def _producer() -> None:
+      if self.prefetch <= 0:
+        try:
+          for chunk in raw_iter:
+            tbl = self._transform_chunk(chunk)
+            goff = self.global_row_offset
+            self.global_row_offset += len(tbl)
+            self.batches_read += 1
+            self.rows_read += len(tbl)
+            self.columns_read = tuple(tbl.columns.keys())
+            yield tbl, goff
+          self._consumed = True
+        finally:
+          close_fn = getattr(raw_iter, "close", None)
+          if callable(close_fn):
+            close_fn()
+        return
+
+      # Background CPU I/O + decompression prefetch thread feeding a bounded queue
+      q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=self.prefetch)
+      stop_ev = threading.Event()
+
+      def _put_cancellable(item: tuple[str, Any]) -> bool:
+        while not stop_ev.is_set():
+          try:
+            q.put(item, timeout=0.02)
+            return True
+          except queue.Full:
+            continue
+        return False
+
+      def _producer() -> None:
+        try:
+          for chunk in raw_iter:
+            if stop_ev.is_set():
+              break
+            tbl = self._transform_chunk(chunk)
+            if not _put_cancellable(("batch", tbl)):
+              break
+          else:
+            _put_cancellable(("eof", None))
+        except BaseException as exc:  # noqa: BLE001
+          _put_cancellable(("err", exc))
+        finally:
+          close_fn = getattr(raw_iter, "close", None)
+          if callable(close_fn):
+            try:
+              close_fn()
+            except Exception:  # noqa: BLE001
+              pass
+
+      t = threading.Thread(target=_producer, daemon=True)
+      t.start()
       try:
-        for chunk in raw_iter:
-          if stop_ev.is_set():
+        while True:
+          kind, payload = q.get()
+          if kind == "eof":
             break
-          tbl = self._transform_chunk(chunk)
-          q.put(("batch", tbl))
-        q.put(("eof", None))
-      except BaseException as exc:  # noqa: BLE001
-        q.put(("err", exc))
+          if kind == "err":
+            raise payload
+          goff = self.global_row_offset
+          self.global_row_offset += len(payload)
+          self.batches_read += 1
+          self.rows_read += len(payload)
+          self.columns_read = tuple(payload.columns.keys())
+          yield payload, goff
+        self._consumed = True
+      finally:
+        stop_ev.set()
+        while True:
+          try:
+            q.get_nowait()
+          except queue.Empty:
+            break
+        t.join(timeout=2.0)
+        while True:
+          try:
+            q.get_nowait()
+          except queue.Empty:
+            break
 
-    t = threading.Thread(target=_producer, daemon=True)
-    t.start()
-    try:
-      while True:
-        kind, payload = q.get()
-        if kind == "eof":
-          break
-        if kind == "err":
-          raise payload
-        goff = self.global_row_offset
-        self.global_row_offset += len(payload)
-        self.batches_read += 1
-        self.rows_read += len(payload)
-        self.columns_read = tuple(payload.columns.keys())
-        yield payload, goff
-      self._consumed = True
-    finally:
-      stop_ev.set()
-      # Drain one item if producer is blocked on put()
-      with _suppress_empty():
-        q.get_nowait()
-      t.join(timeout=2.0)
+    return _iter_chunks()
 
   def materialize(self) -> Table:
     """Explicitly materialize all remaining batches into one contiguous :class:`Table`."""
@@ -1850,26 +1997,37 @@ class ArrowStreamSource:
       else:
         dtypes[k] = None
 
-    # Compute exact row-group min/max stats if not provided
+    # Compute exact row-group min/max stats (preserving exact Python int for integral dtypes and tracking NaNs)
     stats_list: list[RowGroupStats] = []
     if row_group_stats is not None:
       stats_list = list(row_group_stats)
     else:
       for t in tables:
         mm: dict[str, tuple[int | float | None, int | float | None]] = {}
+        nan_flags: dict[str, bool] = {}
         for cname, cval in t.columns.items():
           arr = cval.data if isinstance(cval, MaskedArray) else cval
           if isinstance(arr, np.ndarray) and arr.size > 0 and arr.dtype.kind in "iuf":
-            if isinstance(cval, MaskedArray):
-              valid_vals = arr[cval.valid]
-              mm[cname] = (
-                (float(np.min(valid_vals)), float(np.max(valid_vals))) if valid_vals.size > 0 else (None, None)
-              )
+            vals = arr[cval.valid] if isinstance(cval, MaskedArray) else arr
+            if vals.size == 0:
+              mm[cname] = (None, None)
+              nan_flags[cname] = False
+            elif arr.dtype.kind in "iu":
+              mm[cname] = (int(np.min(vals)), int(np.max(vals)))
+              nan_flags[cname] = False
             else:
-              mm[cname] = (float(np.min(arr)), float(np.max(arr)))
+              nan_mask = np.isnan(vals)
+              has_nan = bool(np.any(nan_mask))
+              nan_flags[cname] = has_nan
+              non_nan = vals[~nan_mask] if has_nan else vals
+              if non_nan.size == 0:
+                mm[cname] = (None, None)
+              else:
+                mm[cname] = (float(np.min(non_nan)), float(np.max(non_nan)))
           else:
             mm[cname] = (None, None)
-        stats_list.append(RowGroupStats(mm))
+            nan_flags[cname] = False
+        stats_list.append(RowGroupStats(mm, nan_flags))
 
     holder: dict[str, Any] = {"src": None}
 
@@ -1880,7 +2038,8 @@ class ArrowStreamSource:
         skip = False
         for pred in preds:
           c_mm = st.column_minmax.get(pred.column)
-          if c_mm is not None and not pred.may_match_stats(c_mm[0], c_mm[1]):
+          c_nan = st.column_has_nan.get(pred.column)
+          if c_mm is not None and not pred.may_match_stats(c_mm[0], c_mm[1], has_nan=c_nan):
             skip = True
             break
         if skip:
@@ -1906,27 +2065,86 @@ class ArrowStreamSource:
     return src
 
 
-class _suppress_empty:
-  def __enter__(self) -> None:
-    return None
+def _release_stream_and_schema(stream: ArrowArrayStream | None, sch: ArrowSchema | None) -> None:
+  """Release an imported ``(ArrowArrayStream, ArrowSchema)`` pair idempotently."""
+  if sch is not None and sch.release:
+    sch.release(ctypes.byref(sch))
+  if stream is not None and stream.release:
+    stream.release(ctypes.byref(stream))
 
-  def __exit__(self, exc_type, _exc, _tb) -> bool:
-    return exc_type is queue.Empty
+
+class _ArrowStreamOwner:
+  """Owns an opened ``(ArrowArrayStream, ArrowSchema)`` pair with deterministic close and GC finalizer."""
+
+  __slots__ = ("_lock", "_stream", "_schema", "_finalizer", "__weakref__")
+
+  def __init__(self, stream: ArrowArrayStream, schema: ArrowSchema) -> None:
+    self._lock = threading.Lock()
+    self._stream: ArrowArrayStream | None = stream
+    self._schema: ArrowSchema | None = schema
+    self._finalizer = weakref.finalize(self, _release_stream_and_schema, stream, schema)
+
+  def take(self) -> tuple[ArrowArrayStream, ArrowSchema] | None:
+    """Transfer ownership of ``(stream, schema)`` exactly once; returns ``None`` if already taken/closed."""
+    with self._lock:
+      if self._stream is None and self._schema is None:
+        return None
+      stream, schema = self._stream, self._schema
+      self._stream = None
+      self._schema = None
+      self._finalizer.detach()
+      assert stream is not None and schema is not None
+      return stream, schema
+
+  def close(self) -> None:
+    """Deterministically release the owned ``(stream, schema)`` if not yet taken or closed."""
+    pair = self.take()
+    if pair is not None:
+      _release_stream_and_schema(pair[0], pair[1])
 
 
-def _schema_info_from_c_schema(sch: ArrowSchema) -> tuple[tuple[str, ...], dict[str, np.dtype | None], tuple[str, ...]]:
-  col_names: list[str] = []
-  dtypes: dict[str, np.dtype | None] = {}
-  nullable: list[str] = []
-  for idx in range(int(sch.n_children)):
-    csch = sch.children[idx].contents
-    cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
-    col_names.append(cname)
-    fmt = bytes(csch.format) if csch.format else b""
-    dtypes[cname] = ARROW_TO_DTYPE.get(fmt)
-    if bool(csch.flags & 2):
-      nullable.append(cname)
-  return tuple(col_names), dtypes, tuple(nullable)
+def _dtype_from_c_schema_node(sch: ArrowSchema) -> np.dtype | None:
+  fmt = bytes(sch.format) if sch.format else b""
+  if sch.dictionary:
+    _dictionary_schema(sch)
+    return np.dtype(np.int64)
+  if fmt in ARROW_TO_DTYPE:
+    return ARROW_TO_DTYPE[fmt]
+  if fmt in ARROW_TEMPORAL_NS:
+    return np.dtype(np.int64)
+  return None
+
+
+def _schema_info_from_c_schema(
+  sch: ArrowSchema,
+) -> tuple[tuple[str, ...], dict[str, np.dtype | None], tuple[str, ...], bool]:
+  fmt = bytes(sch.format) if sch.format else b""
+  if fmt == b"+s":
+    col_names: list[str] = []
+    dtypes: dict[str, np.dtype | None] = {}
+    nullable: list[str] = []
+    for idx in range(int(sch.n_children)):
+      csch = sch.children[idx].contents
+      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
+      col_names.append(cname)
+      dtypes[cname] = _dtype_from_c_schema_node(csch)
+      if bool(csch.flags & 2):
+        nullable.append(cname)
+    return tuple(col_names), dtypes, tuple(nullable), True
+
+  # Non-struct stream (e.g. PyArrow ChunkedArray of primitives, strings, lists, or dicts)
+  if not (
+    sch.dictionary or fmt in ARROW_TO_DTYPE or fmt in ARROW_TEMPORAL_NS or fmt in (b"z", b"Z", b"u", b"U", b"+l", b"+L")
+  ):
+    raise NotImplementedError(
+      f"Arrow stream format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
+      f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
+    )
+  raw_name = sch.name.decode("utf-8") if sch.name is not None else ""
+  col_name = raw_name if raw_name else "value"
+  dt = _dtype_from_c_schema_node(sch)
+  nullable_t = (col_name,) if bool(sch.flags & 2) else ()
+  return (col_name,), {col_name: dt}, nullable_t, False
 
 
 def from_arrow_stream(
@@ -1941,6 +2159,8 @@ def from_arrow_stream(
 
   When ``lazy=True`` (default), inspects ``ArrowSchema`` up front and returns a
   pull-based :class:`ArrowStreamSource` without calling ``_concat_columns``.
+  Non-struct streams (e.g. ``pyarrow.ChunkedArray``) are exposed as explicit
+  single-column :class:`Table` batches using the schema's name or ``"value"``.
   """
   if not lazy:
     return from_arrow(obj)
@@ -1961,19 +2181,23 @@ def from_arrow_stream(
     sch = ArrowSchema()
     rc = stream.get_schema(ctypes.byref(stream), ctypes.byref(sch))
     if rc != 0:
-      if stream.release:
-        stream.release(ctypes.byref(stream))
+      _release_stream_and_schema(stream, sch)
       raise RuntimeError(f"ArrowArrayStream.get_schema failed (code {rc})")
     return stream, sch
 
   first_stream, first_sch = _open_capsule(obj)
-  col_names, dtypes, nullable = _schema_info_from_c_schema(first_sch)
-  holder: dict[str, Any] = {"stream": first_stream, "schema": first_sch, "used_initial": False}
+  initial_owner = _ArrowStreamOwner(first_stream, first_sch)
+  try:
+    col_names, dtypes, nullable, is_struct = _schema_info_from_c_schema(first_sch)
+  except BaseException:
+    initial_owner.close()
+    raise
+  single_col_name = col_names[0] if col_names else "value"
 
   def _factory(selected: tuple[str, ...] | None, _preds: Sequence[Any]) -> Iterator[Table]:
-    if not holder["used_initial"]:
-      holder["used_initial"] = True
-      stream, sch = holder["stream"], holder["schema"]
+    pair = initial_owner.take()
+    if pair is not None:
+      stream, sch = pair
     elif rewind_factory is not None:
       stream, sch = _open_capsule(rewind_factory())
     else:
@@ -1985,18 +2209,27 @@ def from_arrow_stream(
         batch = ArrowArray()
         rc = stream.get_next(ctypes.byref(stream), ctypes.byref(batch))
         if rc != 0:
-          raise RuntimeError(f"ArrowArrayStream.get_next failed (code {rc})")
+          err_ptr = stream.get_last_error(ctypes.byref(stream)) if stream.get_last_error else 0
+          err = ctypes.c_char_p(err_ptr).value if err_ptr else None
+          raise RuntimeError(
+            f"ArrowArrayStream.get_next failed (code {rc}): {err}"
+            if err
+            else f"ArrowArrayStream.get_next failed (code {rc})"
+          )
         if not batch.release:
           break
         owner = _ArrowOwner(batch, None)
-        tbl = _import_array_node(sch, batch, owner)
-        if isinstance(tbl, Table):
-          yield tbl
+        imported = _import_array_node(sch, batch, owner)
+        if is_struct:
+          if isinstance(imported, Table):
+            yield imported
+          else:
+            raise TypeError(f"expected Table batch from struct Arrow stream, got {type(imported).__name__}")
+        else:
+          nc = (single_col_name,) if (single_col_name in nullable or isinstance(imported, MaskedArray)) else ()
+          yield Table({single_col_name: imported}, nc, len(imported))
     finally:
-      if sch.release:
-        sch.release(ctypes.byref(sch))
-      if stream.release:
-        stream.release(ctypes.byref(stream))
+      _release_stream_and_schema(stream, sch)
 
   return ArrowStreamSource(
     column_names=col_names,
@@ -2006,6 +2239,7 @@ def from_arrow_stream(
     rewindable=rewind_factory is not None,
     prefetch=prefetch,
     packed_nulls=packed_nulls,
+    close_cb=initial_owner.close,
   )
 
 
@@ -2020,6 +2254,7 @@ def scan_parquet(
 ) -> ArrowStreamSource:
   """Open a Parquet file lazily with schema-first specialization, column pushdown, and row-group pruning (#765)."""
   try:
+    import pyarrow as pa  # type: ignore[import-not-found]
     import pyarrow.parquet as pq  # type: ignore[import-not-found]
   except ImportError as exc:
     raise ImportError("par.scan_parquet() requires optional dependency `pyarrow`") from exc
@@ -2029,14 +2264,20 @@ def scan_parquet(
   pa_schema = pf.schema_arrow
   all_cols = tuple(pa_schema.names)
   dtypes: dict[str, np.dtype | None] = {}
+  float_cols: set[str] = set()
   nullable: list[str] = []
-  for field in pa_schema:
+  for pa_field in pa_schema:
+    if pa.types.is_floating(pa_field.type):
+      float_cols.add(pa_field.name)
     try:
-      dtypes[field.name] = np.dtype(field.type.to_pandas_dtype())
+      dt = np.dtype(pa_field.type.to_pandas_dtype())
+      dtypes[pa_field.name] = dt
+      if dt.kind == "f":
+        float_cols.add(pa_field.name)
     except Exception:
-      dtypes[field.name] = None
-    if field.nullable:
-      nullable.append(field.name)
+      dtypes[pa_field.name] = None
+    if pa_field.nullable:
+      nullable.append(pa_field.name)
 
   holder: dict[str, Any] = {"src": None}
 
@@ -2050,15 +2291,19 @@ def scan_parquet(
       rg = meta.row_group(rg_i)
       skip = False
       if preds:
-        col_stats: dict[str, tuple[Any, Any]] = {}
+        col_stats: dict[str, tuple[Any, Any, bool]] = {}
         for ci in range(rg.num_columns):
           cm = rg.column(ci)
           cname = cm.path_in_schema.split(".")[0]
           if cm.is_stats_set and cm.statistics is not None and cm.statistics.has_min_max:
-            col_stats[cname] = (cm.statistics.min, cm.statistics.max)
+            cmin = cm.statistics.min
+            cmax = cm.statistics.max
+            # Parquet min/max statistics exclude NaNs and do not prove zero NaNs for float columns.
+            is_float = cname in float_cols or isinstance(cmin, float) or isinstance(cmax, float)
+            col_stats[cname] = (cmin, cmax, True if is_float else False)
         for pred in preds:
-          mm = col_stats.get(pred.column)
-          if mm is not None and not pred.may_match_stats(mm[0], mm[1]):
+          st_t = col_stats.get(pred.column)
+          if st_t is not None and not pred.may_match_stats(st_t[0], st_t[1], has_nan=st_t[2]):
             skip = True
             break
       if skip:
