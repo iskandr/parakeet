@@ -1465,6 +1465,9 @@ class AlgebraicGraphState:
     self._out_uids: tuple[int, ...] = _result_uids(fn)
     self._active_sub_ids: set[int] = set(_active_sub_ids) if _active_sub_ids else set()
     self._sub_profiles: dict[int, BoundaryProfile] = {}
+    self._sub_fingerprints: dict[int, tuple] = {
+      si: _subfunction_fingerprint(sf) for si, sf in enumerate(fn.subfunctions)
+    }
 
     self.input_nodes: dict[str, AlgExpr] = {}
     self.input_uid_to_node: dict[int, str] = {}
@@ -1951,8 +1954,33 @@ class AlgebraicGraphState:
         else:
           return False, 0
 
-    # Reconcile any top-level body splices not explicitly listed (e.g. removed Alloc/Release).
     existing_top = set(self._records_by_id)
+    # Detect edited/replaced subfunctions and invalidate stale cached BoundaryProfiles (#795).
+    # Also mark every caller CallSub invoking a modified subfunction dirty so multiple callers
+    # refresh consistently even when only one (or none) was explicitly listed in `modified`.
+    stale_sub_indices: set[int] = set()
+    cur_subs = self.fn.subfunctions
+    cur_sub_fps: dict[int, tuple] = {}
+    for si, sf in enumerate(cur_subs):
+      fp = _subfunction_fingerprint(sf)
+      cur_sub_fps[si] = fp
+      if self._sub_fingerprints.get(si) != fp:
+        stale_sub_indices.add(si)
+    for si in set(self._sub_fingerprints) - set(cur_sub_fps):
+      stale_sub_indices.add(si)
+    for sid in modified_top | added_top:
+      st_m = stmt_by_id.get(sid)
+      if isinstance(st_m, ir.CallSub):
+        stale_sub_indices.add(st_m.sub_idx)
+    if stale_sub_indices:
+      for si in stale_sub_indices:
+        self._sub_profiles.pop(si, None)
+      for s in body:
+        if isinstance(s, ir.CallSub) and s.sub_idx in stale_sub_indices and id(s) in existing_top:
+          modified_top.add(id(s))
+    self._sub_fingerprints = cur_sub_fps
+
+    # Reconcile any top-level body splices not explicitly listed (e.g. removed Alloc/Release).
     removed_top |= existing_top - body_id_set
     added_top |= body_id_set - existing_top
     modified_top &= existing_top & body_id_set
@@ -2124,7 +2152,58 @@ def lift_algebraic_graph(
 # ---------------------------------------------------------------------------
 
 
-def _default_sub_graph_io(fn: ir.Function) -> tuple[list[tuple[str, Any, int]], dict[int, str]]:
+def _expr_fingerprint(e: ir.Expr) -> tuple:
+  if isinstance(e, ir.Var):
+    return ("V", e.uid, str(e.type))
+  if isinstance(e, ir.Const):
+    return ("C", e.value, str(e.type))
+  if isinstance(e, ir.Prim):
+    return ("P", e.op, str(e.type), tuple(_expr_fingerprint(a) for a in e.args))
+  if isinstance(e, ir.Cast):
+    return ("K", str(e.type), _expr_fingerprint(e.arg))
+  if isinstance(e, ir.Load):
+    return ("L", e.buf.uid if isinstance(e.buf, ir.Var) else None, _expr_fingerprint(e.index))
+  if isinstance(e, ir.RtCall):
+    return ("R", e.name, e.pure, tuple(_expr_fingerprint(a) for a in e.args))
+  return (type(e).__name__, id(e))
+
+
+def _subfunction_fingerprint(sub_fn: ir.Function, _seen: frozenset[int] = frozenset()) -> tuple:
+  """Compact structural fingerprint of ``sub_fn`` to detect callee mutations across incremental patches."""
+  if id(sub_fn) in _seen:
+    return ("cycle", id(sub_fn))
+  seen2 = _seen | {id(sub_fn)}
+  stmt_sigs: list[tuple] = []
+  for st in ir.walk_stmts(sub_fn.body):
+    if isinstance(st, ir.CallSub):
+      stmt_sigs.append(("CallSub", id(st), st.sub_idx, len(st.args), len(st.outs)))
+    elif isinstance(st, ir.Store):
+      stmt_sigs.append(
+        ("Store", id(st), st.buf.uid if isinstance(st.buf, ir.Var) else None, _expr_fingerprint(st.value))
+      )
+    elif isinstance(st, ir.Assign):
+      stmt_sigs.append(("Assign", id(st), st.var.uid, _expr_fingerprint(st.value)))
+    elif isinstance(st, ir.IndexReduce):
+      stmt_sigs.append(
+        (
+          "IndexReduce",
+          id(st),
+          tuple((f.op, _expr_fingerprint(f.value), _expr_fingerprint(f.combined)) for f in st.folds),
+        )
+      )
+    elif isinstance(st, ir.IndexScatter):
+      stmt_sigs.append(("IndexScatter", id(st), tuple(u.op for u in st.updates)))
+    else:
+      stmt_sigs.append((type(st).__name__, id(st)))
+  res_sigs = tuple(
+    ("A", r.buf.uid if isinstance(r.buf, ir.Var) else None) if isinstance(r, ir.ArrayResult) else _expr_fingerprint(r)
+    for r in sub_fn.results
+  )
+  nested_sigs = tuple(_subfunction_fingerprint(ns, seen2) for ns in sub_fn.subfunctions)
+  return (id(sub_fn), sub_fn.name, len(sub_fn.params), tuple(stmt_sigs), res_sigs, nested_sigs)
+
+
+def _default_graph_io(fn: ir.Function) -> tuple[list[tuple[str, Any, int]], dict[int, str]]:
   input_leaves: list[tuple[str, Any, int]] = []
   for idx, p in enumerate(fn.params):
     if isinstance(p, ir.ArrayParam):
@@ -2208,10 +2287,10 @@ def compute_boundary_profile(
   """
   active = set(_active_sub_ids) if _active_sub_ids else {id(sub_fn)}
   if graph is None:
-    leaves, out_paths = _default_sub_graph_io(sub_fn)
+    leaves, out_paths = _default_graph_io(sub_fn)
     graph = AlgebraicGraphState.build(sub_fn, leaves, out_paths, _active_sub_ids=active).to_graph()
   else:
-    leaves, _ = _default_sub_graph_io(sub_fn)
+    leaves, _ = _default_graph_io(sub_fn)
 
   sig = analyze_function_algebraic_signature(sub_fn)
   live_info = analyze_live_fields(sub_fn)

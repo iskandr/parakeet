@@ -8,6 +8,7 @@ import functools
 import inspect
 import keyword
 import linecache
+import math
 import os
 import struct
 import sys
@@ -155,8 +156,25 @@ _PY_EXC = {
 }
 
 
+def _arrays_may_overlap(a: np.ndarray, b: np.ndarray) -> bool:
+  """Exact (with conservative fallback) overlap test for arbitrary strided/negative/N-D NumPy views."""
+  if a.size == 0 or b.size == 0:
+    return False
+  try:
+    return bool(np.shares_memory(a, b))
+  except np.exceptions.TooHardError:
+    return bool(np.may_share_memory(a, b))
+
+
+def _deferred_copies_may_overlap(a: _DeferredCopy, b: _DeferredCopy) -> bool:
+  """True iff two deferred AoS field copies refer to overlapping memory bytes."""
+  if a is b:
+    return True
+  return _arrays_may_overlap(a.original, b.original)
+
+
 def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
-  """True iff ``a`` and ``b`` are overlapping 1-D strided views of the same AoS field."""
+  """True iff ``a`` and ``b`` are overlapping 1-D equal-positive-stride views of the same AoS field."""
   oa, ob = a.original, b.original
   if oa.ndim != 1 or ob.ndim != 1 or oa.size == 0 or ob.size == 0:
     return False
@@ -171,6 +189,161 @@ def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
   ea = pa + oa.shape[0] * sa
   eb = pb + ob.shape[0] * sb
   return pa < eb and pb < ea
+
+
+def _materialize_shared_strided_span(dcs: list[_DeferredCopy]) -> dict[int, np.ndarray] | None:
+  """Materialize overlapping same-dtype AoS views (mixed, negative, or N-D strides) into
+  aligned strided views backed by ONE shared contiguous buffer so in-kernel writes through
+  one view are immediately visible through every aliasing view."""
+  dt = dcs[0].dtype
+  if any(d.dtype != dt for d in dcs):
+    return None
+  # Compute element-address min/max bounds and common byte-stride GCD across all views in group.
+  lows: list[int] = []
+  highs: list[int] = []
+  gcd_terms: list[int] = []
+  p0 = dcs[0].original.ctypes.data
+  for d in dcs:
+    orig = d.original
+    lo = orig.ctypes.data
+    hi = orig.ctypes.data
+    for n, s in zip(orig.shape, orig.strides):
+      if n > 1:
+        delta = (n - 1) * s
+        if delta < 0:
+          lo += delta
+        else:
+          hi += delta
+      if s != 0:
+        gcd_terms.append(abs(s))
+    lows.append(lo)
+    highs.append(hi)
+    diff = abs(orig.ctypes.data - p0)
+    if diff != 0:
+      gcd_terms.append(diff)
+  min_lo = min(lows)
+  max_hi = max(highs)
+  if not gcd_terms:
+    # All views address the single element at min_lo (0-stride broadcast views).
+    anchor_orig = dcs[0].original
+    scalar_view = np.lib.stride_tricks.as_strided(anchor_orig, shape=(1,), strides=(dt.itemsize,))
+    span_buf = np.require(scalar_view, dtype=dt, requirements=["A", "C"])
+    out: dict[int, np.ndarray] = {}
+    for d in dcs:
+      out[id(d)] = np.lib.stride_tricks.as_strided(
+        span_buf, shape=d.original.shape, strides=(0,) * d.original.ndim, writeable=True
+      )
+    return out
+  g = math.gcd(*gcd_terms)
+  if g <= 0 or (max_hi - min_lo) % g != 0:
+    return None
+  span_len = (max_hi - min_lo) // g + 1
+  # Anchor at an array element located at exact byte address `min_lo` by flipping negative-stride axes.
+  min_idx = lows.index(min_lo)
+  anchor_raw = dcs[min_idx].original
+  flip = tuple(slice(None, None, -1) if s < 0 else slice(None) for s in anchor_raw.strides)
+  anchor = anchor_raw[flip] if anchor_raw.ndim > 0 else anchor_raw
+  if anchor.ctypes.data != min_lo:
+    return None
+  span_view = np.lib.stride_tricks.as_strided(anchor, shape=(span_len,), strides=(g,))
+  if span_view.dtype == dt and span_view.flags.aligned:
+    span_buf = np.ascontiguousarray(span_view)
+  else:
+    span_buf = np.require(span_view, dtype=dt, requirements=["A", "C"])
+  out = {}
+  itemsize = dt.itemsize
+  for d in dcs:
+    orig = d.original
+    start_idx = (orig.ctypes.data - min_lo) // g
+    elem_strides = tuple((s // g) * itemsize for s in orig.strides)
+    view = np.lib.stride_tricks.as_strided(
+      span_buf[start_idx : start_idx + 1], shape=orig.shape, strides=elem_strides, writeable=True
+    )
+    d._materialized = view
+    out[id(d)] = view
+  return out
+
+
+def _rewrite_leaf_layouts(key, leaves: list, replaced: set[int], pos: list[int]):
+  """Update ``("a", elt, ndim, layout, ...)`` keys for leaves replaced by strided shared views."""
+  tag = key[0]
+  if tag == "s" or tag == "c":
+    pos[0] += 1
+    return key
+  if tag == "a":
+    i = pos[0]
+    pos[0] += 1
+    if i in replaced:
+      v = leaves[i]
+      return (key[0], key[1], key[2], sig.classify_layout(v), *key[4:])
+    return key
+  if tag == "r":
+    pos[0] += 3
+    return key
+  if tag == "rec":
+    return (tag, key[1], _rewrite_leaf_layouts(key[2], leaves, replaced, pos))
+  if tag in ("t", "sl", "bm", "partial"):
+    return (tag, *[_rewrite_leaf_layouts(k, leaves, replaced, pos) for k in key[1:]])
+  if tag == "fn" and isinstance(key[3], tuple):
+    c2 = tuple((n, _rewrite_leaf_layouts(k, leaves, replaced, pos)) for n, k in key[3])
+    if len(key) > 4:
+      d2 = tuple(_rewrite_leaf_layouts(k, leaves, replaced, pos) for k in key[4])
+      kw2 = tuple((n, _rewrite_leaf_layouts(k, leaves, replaced, pos)) for n, k in key[5])
+      return (tag, key[1], key[2], c2, d2, kw2)
+    return (tag, key[1], key[2], c2)
+  return key
+
+
+def _resolve_overlapping_deferred_copies(arg_keys: tuple, cell_keys: tuple, leaves: list, fixups: list):
+  """Materialize overlapping AoS ``_DeferredCopy`` views with mixed/negative/N-D strides into
+  shared aligned strided views BEFORE specialization lookup so aliasing & strides stay exact."""
+  dc_entries = [(i, lv) for i, lv in enumerate(leaves) if isinstance(lv, _DeferredCopy) and lv.size > 0]
+  if len(dc_entries) < 2:
+    return arg_keys, cell_keys
+  n_dc = len(dc_entries)
+  parent = list(range(n_dc))
+
+  def _find(i: int) -> int:
+    while parent[i] != i:
+      parent[i] = parent[parent[i]]
+      i = parent[i]
+    return i
+
+  for i in range(n_dc):
+    for j in range(i + 1, n_dc):
+      if _deferred_copies_may_overlap(dc_entries[i][1], dc_entries[j][1]):
+        parent[_find(i)] = _find(j)
+
+  groups: dict[int, list[tuple[int, _DeferredCopy]]] = {}
+  for i in range(n_dc):
+    groups.setdefault(_find(i), []).append(dc_entries[i])
+
+  dc_to_view: dict[int, np.ndarray] = {}
+  for grp in groups.values():
+    distinct = list({id(dc): dc for _, dc in grp}.values())
+    if len(distinct) < 2:
+      continue
+    # Equal-positive-stride 1-D views stay lazy until _finalize_fixups (preserving LiveFields dead-field elision).
+    if all(_deferred_copies_alias_1d_span(distinct[0], d) for d in distinct[1:]):
+      continue
+    shared = _materialize_shared_strided_span(distinct)
+    if shared is not None:
+      dc_to_view.update(shared)
+  if not dc_to_view:
+    return arg_keys, cell_keys
+
+  replaced_indices: set[int] = set()
+  for idx, lv in enumerate(leaves):
+    if isinstance(lv, _DeferredCopy) and id(lv) in dc_to_view:
+      leaves[idx] = dc_to_view[id(lv)]
+      replaced_indices.add(idx)
+  for fi, (orig, conv) in enumerate(fixups):
+    if isinstance(conv, _DeferredCopy) and id(conv) in dc_to_view:
+      fixups[fi] = (orig, dc_to_view[id(conv)])
+  pos = [0]
+  arg_keys2 = tuple(_rewrite_leaf_layouts(k, leaves, replaced_indices, pos) for k in arg_keys)
+  cell_keys2 = tuple((n, _rewrite_leaf_layouts(k, leaves, replaced_indices, pos)) for n, k in cell_keys)
+  return arg_keys2, cell_keys2
 
 
 def _materialize_shared_1d_span(dcs: list[_DeferredCopy]) -> None:
@@ -197,12 +370,16 @@ def _disjoint_arrays(values):
   host_ranges = []
   device_ranges = []
   deferred: list[_DeferredCopy] = []
+  host_ndarrays: list[np.ndarray] = []
   for value in values:
     if isinstance(value, _DeferredCopy):
       if not value.size:
         continue
       for prev in deferred:
-        if prev is value or _deferred_copies_alias_1d_span(prev, value):
+        if _deferred_copies_may_overlap(prev, value):
+          return False
+      for arr in host_ndarrays:
+        if _arrays_may_overlap(value.original, arr):
           return False
       deferred.append(value)
     elif isinstance(value, DeviceArray):
@@ -221,6 +398,10 @@ def _disjoint_arrays(values):
           return False
         device_ranges.append((ptr, ptr + value.nbytes))
     elif isinstance(value, np.ndarray) and value.size:
+      for prev_dc in deferred:
+        if _arrays_may_overlap(prev_dc.original, value):
+          return False
+      host_ndarrays.append(value)
       if value.flags.c_contiguous:
         start = value.ctypes.data
         host_ranges.append((start, start + value.nbytes))
@@ -2136,6 +2317,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             cur_objs.append(val)
           if all_imm:
             self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
+    if fixups:
+      arg_keys, cell_keys = _resolve_overlapping_deferred_copies(arg_keys, cell_keys, leaves, fixups)
     code = self._code
     table = _tables.get(code)
     if table is None:

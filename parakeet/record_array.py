@@ -79,22 +79,44 @@ def _normalize_field_buffer(v: Any) -> Any:
   return np.asarray(v)
 
 
+def _consumed_domain_axes(item: Any) -> int:
+  """Number of leading RecordArray domain axes consumed by a single index item."""
+  if item is None or item is Ellipsis or isinstance(item, (bool, np.bool_)):
+    return 0
+  if isinstance(item, np.ndarray):
+    return item.ndim if item.dtype == np.bool_ else 1
+  if isinstance(item, list):
+    arr = np.asarray(item)
+    return arr.ndim if arr.dtype == np.bool_ else 1
+  return 1
+
+
 def _expand_domain_index(index: Any, ndim: int) -> tuple[Any, ...]:
-  """Expand ``index`` (including ``Ellipsis``) strictly against domain rank ``ndim``."""
+  """Normalize ``index`` strictly against domain rank ``ndim``.
+
+  Accounts for multidimensional boolean masks, ``Ellipsis``, and ``None``
+  (``np.newaxis``), rejects surplus domain indices, and pads trailing omitted
+  domain axes with ``slice(None)`` so extra indices never spill into subarray
+  field dimensions.
+  """
   items = index if isinstance(index, tuple) else (index,)
   n_ell = sum(1 for x in items if x is Ellipsis)
   if n_ell > 1:
     raise IndexError("an index can only have a single ellipsis ('...')")
+  explicit = sum(_consumed_domain_axes(x) for x in items if x is not Ellipsis)
+  if explicit > ndim:
+    raise IndexError(f"too many indices for RecordArray: domain is {ndim}-dimensional, but {explicit} were indexed")
   if n_ell == 1:
-    explicit = sum(1 for x in items if x is not Ellipsis and x is not None)
-    fill = max(0, ndim - explicit)
+    fill = ndim - explicit
     expanded: list[Any] = []
     for x in items:
       if x is Ellipsis:
         expanded.extend([slice(None)] * fill)
       else:
         expanded.append(x)
-    items = tuple(expanded)
+    return tuple(expanded)
+  if explicit < ndim:
+    return (*items, *(slice(None) for _ in range(ndim - explicit)))
   return items
 
 
@@ -115,14 +137,14 @@ def _index_field(v: Any, items: tuple[Any, ...], domain_ndim: int, *, scalar: bo
     arr = v.sync_host()
   else:
     arr = v
-  # Preserve trailing subarray axes when domain_ndim < arr.ndim.
-  if len(items) < arr.ndim:
-    full_items = items + (slice(None),) * (arr.ndim - len(items))
-  else:
-    full_items = items
+  # Preserve trailing subarray axes strictly from (arr.ndim - domain_ndim),
+  # never from (arr.ndim - len(items)), since boolean masks consume multiple axes
+  # and None/newaxis consumes zero axes.
+  sub_rank = max(0, arr.ndim - domain_ndim)
+  full_items = (*items, *(slice(None) for _ in range(sub_rank))) if sub_rank > 0 else items
   idx_arg = full_items[0] if len(full_items) == 1 else full_items
   res = arr[idx_arg]
-  if scalar and arr.ndim == domain_ndim and isinstance(res, np.ndarray) and res.ndim == 0:
+  if scalar and sub_rank == 0 and isinstance(res, np.ndarray) and res.ndim == 0:
     return res[()]
   return res
 

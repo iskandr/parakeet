@@ -45,6 +45,7 @@ from .algebraic_graph import (
   RecurrenceExpr,
   ReduceExpr,
   ScatterExpr,
+  _default_graph_io,
 )
 from .algebraic_properties import (
   _ACTIVE_LAW_CACHE,
@@ -367,26 +368,8 @@ class DefUseInfo:
 
 
 # ---------------------------------------------------------------------------
-# Default AlgebraicGraph IO extraction & connected-component indexing
+# Connected-component indexing (shares _default_graph_io from algebraic_graph)
 # ---------------------------------------------------------------------------
-
-
-def _default_graph_io(fn: ir.Function) -> tuple[list[tuple[str, Any, int]], dict[int, str]]:
-  input_leaves: list[tuple[str, Any, int]] = []
-  for idx, p in enumerate(fn.params):
-    if isinstance(p, ir.ArrayParam):
-      name = p.buf.name or f"arg_{idx}"
-      input_leaves.append((f"{name}#{p.buf.uid}", p, idx))
-    elif isinstance(p, ir.Var):
-      name = p.name or f"arg_{idx}"
-      input_leaves.append((f"{name}#{p.uid}", p, idx))
-  output_paths_by_uid: dict[int, str] = {}
-  for idx, r in enumerate(fn.results):
-    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
-      output_paths_by_uid.setdefault(r.buf.uid, f"out_{idx}")
-    elif isinstance(r, ir.Var):
-      output_paths_by_uid.setdefault(r.uid, f"out_{idx}")
-  return input_leaves, output_paths_by_uid
 
 
 def _graph_adjacency(graph: AlgebraicGraph) -> dict[str, set[str]]:

@@ -694,3 +694,63 @@ def test_single_call_compact_modular_subfn_inlined_for_groupby_fusion():
     out_ref = gb_agg(df)
   for col in ("total", "avg", "sd", "n"):
     np.testing.assert_allclose(out_opt[col].values, out_ref[col].values, equal_nan=True, rtol=1e-11, atol=1e-11)
+
+
+def test_ssa_ad_preserves_nested_subfunctions_without_mutating_input():
+  """#801: ssa_jvp and ssa_vjp must not mutate nested SSA callees and must pass verify_ssa on repeated calls."""
+  from parakeet.ndtypes import Float32
+  from parakeet.ssa import ir as s
+  from parakeet.ssa.autodiff import ssa_jvp, ssa_vjp
+  from parakeet.ssa.bufferize import bufferize_ssa_to_ir
+  from parakeet.ssa.verify import verify_ssa
+
+  for ad in (ssa_jvp, ssa_vjp):
+    x, y, u, w, v, o = [s.Val(n, Float32) for n in "xyuwvo"]
+    leaf = s.Function("leaf", [v], [], [v])
+    mid = s.Function("mid", [u], [s.CallSub(0, (u,), (w,))], [w], subfunctions=[leaf])
+    top = s.Function("top", [x, y], [s.CallSub(0, (y,), (o,))], [x, o], subfunctions=[mid])
+    verify_ssa(top)
+
+    out1 = ad(top, wrt=(0,))
+    verify_ssa(top)
+    verify_ssa(out1)
+    assert len(top.subfunctions) == 1 and len(mid.subfunctions) == 1
+
+    out2 = ad(top, wrt=(0,))
+    verify_ssa(top)
+    verify_ssa(out2)
+    assert [sf.name for sf in out1.subfunctions] == [sf.name for sf in out2.subfunctions]
+    assert len(out1.subfunctions[0].subfunctions) == 1
+
+    # Bufferizing nested SSA subfunctions produces a flat ir.Function subfunction table with valid indices.
+    ir_fn = bufferize_ssa_to_ir(out1)
+    for st in ir.walk_stmts(ir_fn.body):
+      if isinstance(st, ir.CallSub):
+        assert 0 <= st.sub_idx < len(ir_fn.subfunctions)
+    for sf in ir_fn.subfunctions:
+      assert not sf.subfunctions
+      for st in ir.walk_stmts(sf.body):
+        if isinstance(st, ir.CallSub):
+          assert 0 <= st.sub_idx < len(ir_fn.subfunctions)
+
+  # Mixed active + inert nested CallSubs
+  for ad in (ssa_jvp, ssa_vjp):
+    x, y, u1, w1, v1, r1, u2, w2, v2, o1, o2 = [
+      s.Val(n, Float32) for n in ("x", "y", "u1", "w1", "v1", "r1", "u2", "w2", "v2", "o1", "o2")
+    ]
+    leaf_act = s.Function("leaf_act", [v1], [s.Const(r1, ir.Prim("mul", (v1, v1), Float32))], [r1])
+    mid_act = s.Function("mid_act", [u1], [s.CallSub(0, (u1,), (w1,))], [w1], subfunctions=[leaf_act])
+    leaf_in = s.Function("leaf_in", [v2], [], [v2])
+    mid_in = s.Function("mid_in", [u2], [s.CallSub(0, (u2,), (w2,))], [w2], subfunctions=[leaf_in])
+    top_mix = s.Function(
+      "top_mix",
+      [x, y],
+      [s.CallSub(0, (x,), (o1,)), s.CallSub(1, (y,), (o2,))],
+      [o1, o2],
+      subfunctions=[mid_act, mid_in],
+    )
+    verify_ssa(top_mix)
+    out_mix = ad(top_mix, wrt=(0,))
+    verify_ssa(top_mix)
+    verify_ssa(out_mix)
+    assert len(mid_act.subfunctions) == 1 and len(mid_in.subfunctions) == 1

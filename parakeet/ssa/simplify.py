@@ -38,7 +38,7 @@ from .ir import (
   walk_ssa_expr,
   walk_ssa_stmts,
 )
-from .passes import ssa_algebraic_reassociate, ssa_fuse_siblings, ssa_fuse_vertical
+from .passes import _collect_fn_result_uids, ssa_algebraic_reassociate, ssa_fuse_siblings, ssa_fuse_vertical
 
 MAX_EXPANDING_REMAT_USES = 8
 MAX_CHEAP_REMAT_USES = 8
@@ -483,27 +483,6 @@ def _const_int(e: ir.Expr) -> int | None:
   if isinstance(e, ir.Const) and isinstance(e.value, int) and not isinstance(e.value, bool):
     return int(e.value)
   return None
-
-
-def _collect_fn_result_uids(fn: ssa.Function) -> set[int]:
-  uids: set[int] = set()
-
-  def _scan(e: ir.Expr) -> None:
-    for node in walk_ssa_expr(e):
-      if isinstance(node, ssa.Val):
-        uids.add(node.uid)
-
-  for r in fn.results:
-    if isinstance(r, ir.ArrayResult):
-      _scan(r.buf)
-      _scan(r.offset)
-      for d in r.shape:
-        _scan(d)
-      for st in r.strides:
-        _scan(st)
-    elif isinstance(r, ir.Expr):
-      _scan(r)
-  return uids
 
 
 @dataclass(slots=True)
