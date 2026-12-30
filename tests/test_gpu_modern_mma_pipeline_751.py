@@ -813,6 +813,7 @@ def test_cuda_sim_flash_attn4_direct_swiz128_zero_scratch_parity(
     _reset_cuda_backend()
 
 
+@_SKIP_NON_POSIX
 @pytest.mark.parametrize(
   "cc,modern_env,want_atom_kind,want_mma_kind,want_threads,want_tmem",
   [
