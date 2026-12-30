@@ -2089,6 +2089,8 @@ def encode_c_module_payload(
   emitter_or_mod: Any,
   device_kind: str | None,
   store: DeviceBinaryStore | None,
+  *,
+  ptx_arch: str | None = None,
 ) -> tuple | None:
   """Encode a ``CModule`` (or pre-link ``HostEmitter``) ABI + GPU kernel descriptors."""
   kernels_ser: list[tuple] = []
@@ -2117,7 +2119,28 @@ def encode_c_module_payload(
       scalars_ser = tuple((str(v.name), v.type.name, bool(v.type.weak)) for v in p.scalars)
       bufs_ser = tuple((str(v.name), v.type.elt.name, bool(v.uid in p.written)) for v in p.bufs)
       errors_ser = serialize_errors(p.errors)
-      ok_ex, extra_ser = _serialize_extra_value(p.extra, store)
+      extra_to_ser = p.extra
+      if device_kind == "cuda" and ptx_arch and not p.extra.get("defer_cublas"):
+        from ..syntax import ir as _ir
+
+        if isinstance(p.loop, _ir.ParLoop):
+          from .ptx import emit_ptx_entry_body
+
+          ex_copy = dict(p.extra)
+          if isinstance(ex_copy.get("tiled"), dict):
+            ex_copy["tiled"] = dict(ex_copy["tiled"])
+          ptx_body = emit_ptx_entry_body(
+            dataclasses.replace(p, extra=ex_copy), entry_name="parakeet_kernel", arch=str(ptx_arch)
+          )
+          if isinstance(ptx_body, str):
+            ptx_sha = store.put_text(ptx_body, ext=".ptx")
+            extra_to_ser = dict(p.extra)
+            extra_to_ser["_cached_ptx_sha"] = ptx_sha
+            extra_to_ser["_cached_ptx_arch"] = str(ptx_arch)
+            tm_copy = ex_copy.get("tiled")
+            if isinstance(tm_copy, dict) and "ptx_dynamic_smem_bytes" in tm_copy:
+              extra_to_ser["_cached_ptx_dyn_smem"] = int(tm_copy["ptx_dynamic_smem_bytes"])
+      ok_ex, extra_ser = _serialize_extra_value(extra_to_ser, store)
       if not ok_ex:
         return None
       loop_kind = str(getattr(p.loop, "kind", "map"))
@@ -2353,6 +2376,15 @@ def decode_c_module_payload(
       ]
       written = {v.uid for v, (_, _, is_w) in zip(bufs, bufs_raw, strict=True) if is_w}
       extra = _deserialize_extra_value(extra_raw, store)
+      if isinstance(extra, dict) and "_cached_ptx_sha" in extra:
+        ptx_sha = str(extra["_cached_ptx_sha"])
+        ptx_path = store.path_for(ptx_sha, ext=".ptx")
+        if not ptx_path.is_file():
+          raise CorruptCacheEntryError(f"evicted cached PTX {ptx_sha!r}")
+        ptx_txt = store.get_text(ptx_sha, ext=".ptx")
+        if ptx_txt is None:
+          raise CorruptCacheEntryError(f"missing cached PTX {ptx_sha!r}")
+        extra["_cached_ptx_body"] = ptx_txt
 
       # Verify the kernel source exists in DeviceBinaryStore right now so corrupt/evicted
       # device_bins fail cleanly to cache miss instead of failing mid-execution.

@@ -676,3 +676,52 @@ def test_multiprocess_concurrent_compile_and_eviction_stress(tmp_path):
   for r in results:
     assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"
     assert "OK" in r.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="CUDA simulator is POSIX-only")
+def test_cuda_direct_ptx_preserved_across_disk_cache_roundtrip(tmp_path, monkeypatch):
+  """Encoding a CUDA CModule with ptx_arch persists direct-PTX entry bodies in DeviceBinaryStore
+  so disk-cached CUDA plans emit direct PTX without falling back to NVRTC."""
+  from parakeet.backends.cuda import CudaDevice
+  from parakeet.backends.ptx import emit_ptx_entry_body
+
+  monkeypatch.setenv("PARAKEET_CACHE_DIR", str(tmp_path / "cache"))
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  CudaDevice._instance = None
+  par.api._backends.pop("cuda", None)
+
+  @par.jit
+  def matmul_f32(a, b):
+    return a @ b
+
+  a = np.ones((64, 64), dtype=np.float32)
+  b = np.ones((64, 64), dtype=np.float32)
+  try:
+    with par.options(
+      backend="cuda",
+      device_threshold=1,
+      device_fallback="error",
+      verify=False,
+      tensor_cores=False,
+      blas=False,
+      disk_cache=False,
+    ):
+      out = matmul_f32(a, b)
+      np.testing.assert_allclose(out, a @ b, rtol=1e-4, atol=1e-4)
+      spec = matmul_f32.specialize(a, b)
+
+    store = spec_cache.DeviceBinaryStore("cuda", root_fn=lambda: tmp_path / "cache" / "user")
+    payload = spec_cache.encode_c_module_payload(spec.module, "cuda", store, ptx_arch="sm_80")
+    assert payload is not None
+    assert list((tmp_path / "cache" / "user" / "device_bins" / "cuda").rglob("*.ptx"))
+
+    decoded = spec_cache.decode_c_module_payload(payload, spec.module.path, spec.module.lib, store)
+    dev_plans = [k.device for k in decoded.kernels if k.device is not None]
+    assert dev_plans
+    ptx_bodies = [emit_ptx_entry_body(p, entry_name="parakeet_ptx_0", arch="sm_80") for p in dev_plans]
+    assert any(isinstance(body, str) and ".visible .entry parakeet_ptx_0(" in body for body in ptx_bodies)
+    # Arch mismatch safely falls back to None rather than serving wrong-SM PTX
+    assert all(emit_ptx_entry_body(p, entry_name="parakeet_ptx_0", arch="sm_70") is None for p in dev_plans)
+  finally:
+    CudaDevice._instance = None
+    par.api._backends.pop("cuda", None)

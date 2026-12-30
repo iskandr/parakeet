@@ -1644,7 +1644,12 @@ class Backend:
 
     if isinstance(module_or_emitter, HostPlanModule):
       return encode_host_plan_module_payload(module_or_emitter)
-    return encode_c_module_payload(module_or_emitter, self.device_kind, store)
+    ptx_arch = None
+    if self.device_kind == "cuda":
+      dev = self.device()
+      if not getattr(dev, "simulated", False):
+        ptx_arch = getattr(getattr(dev, "driver", None), "_ptx_arch", None)
+    return encode_c_module_payload(module_or_emitter, self.device_kind, store, ptx_arch=ptx_arch)
 
   def decode_module(self, payload: tuple, store, fn_meta: dict[str, Any]):
     """BackendArtifactCodec decoder reconstructing a ready-to-run module from disk."""

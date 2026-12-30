@@ -38,7 +38,9 @@ _SKIP_WIN32_SIM = pytest.mark.skipif(sys.platform == "win32", reason="CUDA simul
 
 
 def _cuda_plans(fn, *args, **opts):
-  base = dict(backend="cuda", device_threshold=1, device_fallback="silent", verify=False, tensor_cores=False)
+  base = dict(
+    backend="cuda", device_threshold=1, device_fallback="silent", verify=False, tensor_cores=False, disk_cache=False
+  )
   base.update(opts)
   with par.options(**base):
     spec = fn.specialize(*args)
@@ -103,7 +105,13 @@ def _run_ptx_shared_tile(fn, args, *, monkeypatch, arch: str = "sm_80", tiled_ov
   par.api._tables.pop(fn.fn.__code__, None)
   try:
     with par.options(
-      backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=False, blas=False
+      backend="cuda",
+      device_threshold=1,
+      device_fallback="error",
+      verify=False,
+      tensor_cores=False,
+      blas=False,
+      disk_cache=False,
     ):
       out = fn(*args)
     return np.asarray(out), captured

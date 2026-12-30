@@ -1702,7 +1702,9 @@ def test_ptx_shared_tile_gemm_variants_and_execution(monkeypatch):
       ),
     ]
 
-    with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=False):
+    with par.options(
+      backend="cuda", device_threshold=1, device_fallback="error", verify=False, tensor_cores=False, disk_cache=False
+    ):
       from dataclasses import replace
 
       dev = CudaDevice.get()

@@ -7387,6 +7387,14 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
   if not isinstance(plan.loop, ir.ParLoop):
+    cached_ptx = plan.extra.get("_cached_ptx_body")
+    cached_arch = plan.extra.get("_cached_ptx_arch")
+    if isinstance(cached_ptx, str) and cached_arch == arch:
+      if "_cached_ptx_dyn_smem" in plan.extra and isinstance(plan.extra.get("tiled"), dict):
+        plan.extra["tiled"]["ptx_dynamic_smem_bytes"] = int(plan.extra["_cached_ptx_dyn_smem"])
+      if entry_name == "parakeet_kernel":
+        return cached_ptx
+      return cached_ptx.replace(".visible .entry parakeet_kernel(", f".visible .entry {entry_name}(", 1)
     return None
   try:
     if plan.loop.column_reduce is not None:
