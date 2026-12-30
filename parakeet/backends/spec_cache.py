@@ -1909,9 +1909,36 @@ _CACHED_LOOP_PLAN_ATTRS: tuple[str, ...] = (
 
 @dataclass(frozen=True, slots=True)
 class _CachedPlanMarker:
-  """Non-None placeholder indicating a GPU ParLoop plan attribute was present when cached."""
+  """Non-None placeholder preserving scalar metadata of a GPU ParLoop plan attribute."""
 
   name: str
+  attrs: tuple[tuple[str, Any], ...] = ()
+
+  def __getattr__(self, key: str) -> Any:
+    for k, v in self.attrs:
+      if k == key:
+        return v
+    raise AttributeError(f"{type(self).__name__!r} object has no attribute {key!r}")
+
+
+def _extract_plan_scalar_attrs(plan_obj: Any) -> tuple[tuple[str, Any], ...]:
+  out: list[tuple[str, Any]] = []
+  if dataclasses.is_dataclass(plan_obj):
+    names = [f.name for f in dataclasses.fields(plan_obj)]
+  elif hasattr(plan_obj, "__dict__"):
+    names = [k for k in plan_obj.__dict__ if not k.startswith("_")]
+  else:
+    names = []
+  for k in names:
+    try:
+      v = getattr(plan_obj, k)
+    except AttributeError:
+      continue
+    if v is None or isinstance(v, (bool, int, str)):
+      out.append((str(k), v))
+    elif isinstance(v, float) and not math.isnan(v):
+      out.append((str(k), v))
+  return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2144,7 +2171,12 @@ def encode_c_module_payload(
       if not ok_ex:
         return None
       loop_kind = str(getattr(p.loop, "kind", "map"))
-      loop_plans = tuple(attr for attr in _CACHED_LOOP_PLAN_ATTRS if getattr(p.loop, attr, None) is not None)
+      loop_plans_list: list[tuple[str, tuple[tuple[str, Any], ...]]] = []
+      for attr in _CACHED_LOOP_PLAN_ATTRS:
+        plan_obj = getattr(p.loop, attr, None)
+        if plan_obj is not None:
+          loop_plans_list.append((attr, _extract_plan_scalar_attrs(plan_obj)))
+      loop_plans = tuple(loop_plans_list)
       kernels_ser.append(
         (
           int(k.index),
@@ -2412,9 +2444,14 @@ def decode_c_module_payload(
       arg_fields = [("total", ctypes.c_int64), ("csize", ctypes.c_int64)]
       arg_fields += [(v.name, ctype_of(v.type)) for v in scalars]
 
-      loop_kw = {
-        str(attr): _CachedPlanMarker(str(attr)) for attr in loop_plans_raw if str(attr) in _CACHED_LOOP_PLAN_ATTRS
-      }
+      loop_kw: dict[str, Any] = {}
+      for entry in loop_plans_raw:
+        if isinstance(entry, tuple) and len(entry) == 2:
+          aname, aattrs = str(entry[0]), tuple((str(k), v) for k, v in entry[1])
+        else:
+          aname, aattrs = str(entry), ()
+        if aname in _CACHED_LOOP_PLAN_ATTRS:
+          loop_kw[aname] = _CachedPlanMarker(aname, aattrs)
       loop_stub = CachedLoop(str(loop_kind), **loop_kw)
       plan = KernelPlan(
         loop=loop_stub,  # type: ignore[arg-type]
