@@ -1592,6 +1592,12 @@ class Elaborator(ArrayMixin):
             len(self.block), call_loc, local_names, return_self=return_self_name,
         )  # fmt: skip
     fact_mark = self._push_fact_scope()
+    # Do not leak an enclosing unrolled-loop / tree_map modularization hint into inner helper
+    # calls inside an inlined callee (e.g. Tensor.__matmul__ / Tensor.mean inside a block).
+    saved_mod_hint = self._modular_call_hint
+    saved_tm_group = self._modular_tree_map_group
+    self._modular_call_hint = 0
+    self._modular_tree_map_group = 0
     self.frames.append(frame)
     depth = len(self.node_stack)
     try:
@@ -1613,6 +1619,8 @@ class Elaborator(ArrayMixin):
         else:
           result = None
     finally:
+      self._modular_call_hint = saved_mod_hint
+      self._modular_tree_map_group = saved_tm_group
       del self.node_stack[depth:]
       self.frames.pop()
       if self.block is not frame.entry_block:

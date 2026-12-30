@@ -11,6 +11,7 @@ signature ONCE into a reusable :class:`~parakeet.syntax.ir.Function` stored in
 from __future__ import annotations
 
 import ast
+import types
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
@@ -239,7 +240,7 @@ def _row_major_strides(shape: tuple[ir.Expr, ...]) -> tuple[ir.Expr, ...]:
 
 
 def _is_hashable_static(v: Any) -> bool:
-  if v is None or isinstance(v, (bool, int, float, str, bytes, type, TypeVal, ScalarType)):
+  if v is None or isinstance(v, (bool, int, float, str, bytes, type, types.ModuleType, TypeVal, ScalarType)):
     return True
   if isinstance(v, PyFunc):
     return True
@@ -251,6 +252,8 @@ def _static_key(v: Any) -> tuple:
     return ("bool", v)
   if isinstance(v, PyFunc):
     return ("pyfunc_val", id(v.fn))
+  if isinstance(v, types.ModuleType):
+    return ("module", id(v))
   return (type(v), v)
 
 

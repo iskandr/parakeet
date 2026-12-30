@@ -483,6 +483,44 @@ def _compact_unused_subfunctions(fn: ir.Function) -> None:
   fn.subfunctions = new_subs
 
 
+def _inline_single_call_compact_modular_subs(fn: ir.Function) -> bool:
+  """Inline compact single-call modular subfunctions (e.g. distinct static ops in GroupBy.agg).
+
+  When a loop/frame calls a helper with distinct static specializations so a modular subfunction
+  is only ever invoked ONCE, keeping a small (<= 45-stmt) subfunction outlined provides zero
+  code-sharing benefit while severing sibling/vertical fusion (e.g. multi-target scatter fusion).
+  """
+  if not fn.subfunctions:
+    return False
+  call_counts: dict[int, int] = {}
+  for blk in (fn.body, *(sf.body for sf in fn.subfunctions)):
+    for st in ir.walk_stmts(blk):
+      if isinstance(st, ir.CallSub):
+        call_counts[st.sub_idx] = call_counts.get(st.sub_idx, 0) + 1
+
+  changed = False
+  new_body: list[ir.Stmt] = []
+  for st in fn.body:
+    if isinstance(st, ir.CallSub) and 0 <= st.sub_idx < len(fn.subfunctions):
+      sub_fn = fn.subfunctions[st.sub_idx]
+      if (
+        call_counts.get(st.sub_idx, 0) == 1
+        and sub_fn.name.startswith("mod_")
+        and _sub_is_unlowered(sub_fn)
+        and sum(1 for _ in ir.walk_stmts(sub_fn.body)) <= 45
+      ):
+        inlined = _inline_callsub(fn, st, sub_fn)
+        if inlined is not None:
+          new_body.extend(inlined)
+          changed = True
+          continue
+    new_body.append(st)
+  if changed:
+    fn.body = new_body
+    _compact_unused_subfunctions(fn)
+  return changed
+
+
 def peel_call_boundaries(fn: ir.Function, options, ctx=None) -> bool:
   """Inspect every ``CallSub`` via :func:`classify_call_boundary` and peel/inline non-inert edges."""
   if not fn.subfunctions or not getattr(options, "fusion", True):
@@ -491,6 +529,13 @@ def peel_call_boundaries(fn: ir.Function, options, ctx=None) -> bool:
     return False
 
   any_changed = False
+  if _inline_single_call_compact_modular_subs(fn):
+    if ctx is not None:
+      ctx.notify_block_changed()
+    any_changed = True
+    if not fn.subfunctions:
+      return True
+
   for _round in range(2):
     top_calls = [(i, s) for i, s in enumerate(fn.body) if isinstance(s, ir.CallSub)]
     if not top_calls:
@@ -591,59 +636,66 @@ def peel_call_boundaries(fn: ir.Function, options, ctx=None) -> bool:
         continue
 
       if action is BoundaryAction.PEEL_EXIT:
-        # Gate exit peeling on a genuine fusion partner (caller op, peelable next-CallNode entry, or non-call SharedInputs)
-        cons_list = consumers_of.get(cnode.node_id, [])
-        has_partner = cnode.node_id in shared_with_non_call or any(
-          (
-            isinstance(c, (MapExpr, ReduceExpr, ScatterExpr, ExpandExpr, RecurrenceExpr))
-            and not (isinstance(c, MapExpr) and c.ordered)
-          )
-          or (
-            isinstance(c, CallNode)
-            and c.profile is not None
-            and any(
-              ep.peelable and ep.index < len(c.direct_arg_nodes) and c.direct_arg_nodes[ep.index] == cnode.node_id
-              for ep in c.profile.entry_frontier
-            )
-          )
-          for c in cons_list
-        )
-        if not has_partner:
-          # Fall through to check peelable entry if exit has no direct fusion partner
+        # Never un-outline post-hoc outlined blocks, large multi-output backward subfunctions
+        # (e.g. modular AD bwd with 10+ gradient outputs), or subfunctions already exit-peeled.
+        if not sub_fn.name.startswith("mod_") or "_peelx_" in sub_fn.name or len(sub_fn.results) > 3:
           action = BoundaryAction.PEEL_ENTRY
         else:
-          picked_exit = False
-          for xp in profile.exit_frontier:  # type: ignore[union-attr]
-            if not xp.peelable:
-              continue
-            # When multi-output, only peel an exit port actually consumed by a caller op or peelable CallNode
-            if len(s.outs) > 1 and xp.index < len(s.outs):
-              out_uid = s.outs[xp.index].uid
-              if not buf_non_call_readers.get(out_uid) and not any(
-                isinstance(c, CallNode)
-                and c.profile is not None
-                and any(
-                  ep.peelable and ep.index < len(c.direct_arg_nodes) and c.direct_arg_nodes[ep.index] == cnode.node_id
-                  for ep in c.profile.entry_frontier
-                )
-                for c in cons_list
-              ):
+          # Gate exit peeling on a genuine fusion partner (caller op, peelable next-CallNode entry, or non-call SharedInputs)
+          cons_list = consumers_of.get(cnode.node_id, [])
+          has_partner = cnode.node_id in shared_with_non_call or any(
+            (
+              isinstance(c, (MapExpr, ReduceExpr, ScatterExpr, ExpandExpr, RecurrenceExpr))
+              and not (isinstance(c, MapExpr) and c.ordered)
+            )
+            or (
+              isinstance(c, CallNode)
+              and c.profile is not None
+              and any(
+                ep.peelable and ep.index < len(c.direct_arg_nodes) and c.direct_arg_nodes[ep.index] == cnode.node_id
+                for ep in c.profile.entry_frontier
+              )
+            )
+            for c in cons_list
+          )
+          if not has_partner:
+            # Fall through to check peelable entry if exit has no direct fusion partner
+            action = BoundaryAction.PEEL_ENTRY
+          else:
+            picked_exit = False
+            for xp in profile.exit_frontier:  # type: ignore[union-attr]
+              if not xp.peelable:
                 continue
-            if _find_peelable_exit_map(sub_fn, xp.index) is None:
+              # When multi-output, only peel an exit port actually consumed by a caller op or peelable CallNode
+              if len(s.outs) > 1 and xp.index < len(s.outs):
+                out_uid = s.outs[xp.index].uid
+                if not buf_non_call_readers.get(out_uid) and not any(
+                  isinstance(c, CallNode)
+                  and c.profile is not None
+                  and any(
+                    ep.peelable and ep.index < len(c.direct_arg_nodes) and c.direct_arg_nodes[ep.index] == cnode.node_id
+                    for ep in c.profile.entry_frontier
+                  )
+                  for c in cons_list
+                ):
+                  continue
+              if _find_peelable_exit_map(sub_fn, xp.index) is None:
+                continue
+              prev = exit_candidates.get(s.sub_idx)
+              if prev is None:
+                exit_candidates[s.sub_idx] = (xp.index, [stmt_idx])
+              elif prev[0] == xp.index:
+                prev[1].append(stmt_idx)
+              picked_exit = True
+              break
+            if picked_exit:
               continue
-            prev = exit_candidates.get(s.sub_idx)
-            if prev is None:
-              exit_candidates[s.sub_idx] = (xp.index, [stmt_idx])
-            elif prev[0] == xp.index:
-              prev[1].append(stmt_idx)
-            picked_exit = True
-            break
-          if picked_exit:
-            continue
-          # Exit Map was fused into a reduction/matmul (not separately peelable): try entry skin!
-          action = BoundaryAction.PEEL_ENTRY
+            # Exit Map was fused into a reduction/matmul (not separately peelable): try entry skin!
+            action = BoundaryAction.PEEL_ENTRY
 
       if action is BoundaryAction.PEEL_ENTRY:
+        if not sub_fn.name.startswith("mod_") or "_peele_" in sub_fn.name:
+          continue
         for ep in profile.entry_frontier:  # type: ignore[union-attr]
           if not ep.peelable or ep.mutated or ep.index >= len(cnode.direct_arg_nodes):
             continue

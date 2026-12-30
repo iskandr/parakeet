@@ -35,11 +35,13 @@ def allocations(fn, arrays):
   for param, array in zip(lowered.params, arrays, strict=True):
     facts.defs.update({dim.uid: ir.Const(n, dim.type) for dim, n in zip(param.shape, array.shape, strict=True)})
 
-  def constant(e):
+  def constant(e, seen=frozenset()):
+    if isinstance(e, ir.Var) and e.uid in facts.defs and e.uid not in seen:
+      return constant(facts.defs[e.uid], seen | {e.uid})
     if isinstance(e, ir.Prim):
-      return ops.prim(e.op, tuple(map(constant, e.args)), e.type)
+      return ops.prim(e.op, tuple(constant(a, seen) for a in e.args), e.type)
     if isinstance(e, ir.Cast):
-      return ops.cast(constant(e.arg), e.type)
+      return ops.cast(constant(e.arg, seen), e.type)
     return e
 
   sizes = []
