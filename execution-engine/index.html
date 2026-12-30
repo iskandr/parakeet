@@ -1146,16 +1146,49 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#data-parallel-streaming-io-boundary-291-765" class="md-nav__link">
+  <a href="#data-parallel-streaming-io-boundary-291-765-812" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Data-Parallel Streaming I/O Boundary (#291, #765)
+        Data-Parallel Streaming I/O Boundary (#291, #765, #812)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Data-Parallel Streaming I/O Boundary (#291, #765)">
+    <nav class="md-nav" aria-label="Data-Parallel Streaming I/O Boundary (#291, #765, #812)">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#automatic-streaming-via-parjitsource-and-executionenginerun_stream_query" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Automatic streaming via @par.jit(source) and ExecutionEngine.run_stream_query
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#manual-streaming-combiners-and-3-stage-overlap-run_streaming_3stage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manual streaming combiners and 3-stage overlap (run_streaming_3stage)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#current-streaming-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current streaming limits
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#where-lazy-and-disk-resident-objects-live" class="md-nav__link">
@@ -1933,16 +1966,49 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#data-parallel-streaming-io-boundary-291-765" class="md-nav__link">
+  <a href="#data-parallel-streaming-io-boundary-291-765-812" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Data-Parallel Streaming I/O Boundary (#291, #765)
+        Data-Parallel Streaming I/O Boundary (#291, #765, #812)
       
     </span>
   </a>
   
-    <nav class="md-nav" aria-label="Data-Parallel Streaming I/O Boundary (#291, #765)">
+    <nav class="md-nav" aria-label="Data-Parallel Streaming I/O Boundary (#291, #765, #812)">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#automatic-streaming-via-parjitsource-and-executionenginerun_stream_query" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Automatic streaming via @par.jit(source) and ExecutionEngine.run_stream_query
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#manual-streaming-combiners-and-3-stage-overlap-run_streaming_3stage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Manual streaming combiners and 3-stage overlap (run_streaming_3stage)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#current-streaming-limits" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Current streaming limits
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#where-lazy-and-disk-resident-objects-live" class="md-nav__link">
@@ -2171,21 +2237,21 @@ and specialization boundary; they do <strong>not</strong> enter the 5-op kernel 
   handles, Parquet/Arrow record-batch readers, BAM/BGZF decompressors, and
   multi-GPU work-stealing queues outside the IR keeps all 5 core operators pure,
   differentiable, and portable across CPU, Metal, and CUDA.</li>
-<li><strong>Today (explicit host projection &amp; <code>Table</code> dissolution):</strong> when a caller
-  passes a <code>pandas.DataFrame</code>, Arrow <code>RecordBatch</code>, or <code>par.Table</code> to
-  <code>@par.jit</code>, compile-time <code>Table</code> dissolution eliminates the container wrapper
-  during elaboration so generated loops never load unread columns. However,
-  <code>spec.function.params</code> still retains unused table leaf parameters until
-  dead-parameter elimination lands (<code>#284</code>), so callers currently apply Parquet
-  column projection (<code>columns=[...]</code>) and row-group filtering on the host before
-  passing concrete batches into <code>@par.jit</code>.</li>
-<li><strong>Planned (<code>#283</code>, <code>#284</code>):</strong> dead-parameter elimination on <code>Function.params</code>
-  (<code>#284</code>) combined with schema-only <code>StreamTable</code> boundary descriptors (<code>#283</code>)
-  will let <code>ExecutionEngine</code> derive <code>required_columns</code> automatically from
-  <code>spec.function.params</code> and push conservative predicates (such as <code>mw &lt;= 500.0</code>
-  and <code>logp &lt;= 5.0</code>) down to Parquet/Arrow/BAM readers to skip unread columns
-  and non-matching row groups before decompression, while the compiled kernel
-  retains the exact row-level predicate.</li>
+<li><strong>Automatic schema-first projection &amp; predicate pushdown for <a href="../api/#parakeet.arrow.ArrowStreamSource"><code>ArrowStreamSource</code></a>:</strong>
+  when a caller passes an <a href="../api/#parakeet.arrow.ArrowStreamSource"><code>ArrowStreamSource</code></a> (from
+  <a href="../api/#parakeet.arrow.scan_parquet"><code>par.scan_parquet</code></a>,
+  <a href="../api/#parakeet.arrow.from_arrow_stream"><code>par.from_arrow_stream(..., lazy=True)</code></a>, or
+  <code>ArrowStreamSource.from_tables</code>) directly to <code>@par.jit</code> — or calls
+  <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine.run_stream_query</code></a> — the engine
+  specializes the function schema-first (without pulling any batches), analyzes the
+  stream plan via <code>analyze_stream_plan</code>, pushes <code>plan.live_columns</code> (from inter-procedural
+  <code>LiveFields</code> analysis) and conservative <code>plan.predicate_clauses</code> down to the source,
+  and executes the stream according to <code>plan.mode</code>.</li>
+<li><strong>In-memory <code>Table</code> / <code>RecordBatch</code> inputs:</strong> passing a <code>pandas.DataFrame</code>, Arrow
+  <code>RecordBatch</code>, or <a href="../api/#parakeet.arrow.Table"><code>Table</code></a> dissolves the container into
+  flat array leaves during elaboration so generated loops never load unread columns.
+  Backed <code>.h5ad</code> / Zarr sparse stream adapters remain future work (<code>from_anndata</code>
+  currently loads in memory).</li>
 </ul>
 <hr />
 <h2 id="end-to-end-walkthrough-virtual-compound-screening">End-to-end walkthrough: Virtual Compound Screening<a class="headerlink" href="#end-to-end-walkthrough-virtual-compound-screening" title="Permanent link">&para;</a></h2>
@@ -2244,71 +2310,133 @@ NumPy:</p>
    chunks oversized arrays automatically across <code>chunked_1stream</code> and
    <code>chunked_2stream</code> under <code>memory_budget</code>.</li>
 </ol>
-<h3 id="data-parallel-streaming-io-boundary-291-765">Data-Parallel Streaming I/O Boundary (<code>#291</code>, <code>#765</code>)<a class="headerlink" href="#data-parallel-streaming-io-boundary-291-765" title="Permanent link">&para;</a></h3>
+<h3 id="data-parallel-streaming-io-boundary-291-765-812">Data-Parallel Streaming I/O Boundary (<code>#291</code>, <code>#765</code>, <code>#812</code>)<a class="headerlink" href="#data-parallel-streaming-io-boundary-291-765-812" title="Permanent link">&para;</a></h3>
 <p>Parakeet provides lazy, schema-first disk-to-GPU streaming via
 <a href="../api/#parakeet.arrow.ArrowStreamSource"><code>ArrowStreamSource</code></a>
 (<a href="../api/#parakeet.arrow.scan_parquet"><code>par.scan_parquet</code></a> and
 <a href="../api/#parakeet.arrow.from_arrow_stream"><code>par.from_arrow_stream(..., lazy=True)</code></a>),
-while keeping <code>from_arrow</code> eager for backward compatibility and
+while keeping <a href="../api/#parakeet.arrow.from_arrow"><code>from_arrow</code></a> eager for backward compatibility and
 <code>from_anndata</code> in-memory until backed <code>.h5ad</code> / Zarr adapters land.
 <a href="../api/#parakeet.StreamedAxis"><code>StreamedAxis</code></a> decomposes data-parallel queries
-over unbounded chunk streams into <code>(init, update_chunk, merge_states, finalize)</code>
-plans via Parakeet's inferred combiner witnesses (<code>analyze_combiner_ir</code> /
+over unbounded chunk streams via Parakeet's inferred combiner witnesses (<code>analyze_combiner_ir</code> /
 <code>AlgebraicGraph</code>), pushes live columns and conservative row-group min/max
 predicates down to the reader, transfers packed 1-bit Arrow validity bitmaps
 (<a href="../api/#parakeet.arrow.PackedValidityColumn"><code>PackedValidityColumn</code></a>), and
-overlaps <code>[CPU I/O C+2 ‖ H2D C+1 ‖ GPU Update(S, C)]</code> with VRAM-watermarked
-<code>SpillableGroupMap</code> spill/merge inside
-<a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a>.</p>
+supports both an <strong>automatic <code>@par.jit(source)</code> / <code>run_stream_query</code> path</strong> and
+a <strong>manual low-level combiner / 3-stage overlap API</strong>.</p>
+<h4 id="automatic-streaming-via-parjitsource-and-executionenginerun_stream_query">Automatic streaming via <code>@par.jit(source)</code> and <code>ExecutionEngine.run_stream_query</code><a class="headerlink" href="#automatic-streaming-via-parjitsource-and-executionenginerun_stream_query" title="Permanent link">&para;</a></h4>
+<p>Passing an <a href="../api/#parakeet.arrow.ArrowStreamSource"><code>ArrowStreamSource</code></a> directly to any
+<a href="../api/#parakeet.jit"><code>@par.jit</code></a> function (or invoking
+<code>get_execution_engine().run_stream_query(jit_fn, source, ...)</code>) consumes <code>StreamPlan</code>
+automatically without manually attaching column projections, row-group predicates, or
+reimplementing the reduction:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">parakeet.arrow</span><span class="w"> </span><span class="kn">import</span> <span class="n">scan_parquet</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="nd">@par</span><span class="o">.</span><span class="n">jit</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="s2">"c"</span><span class="p">)</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="k">def</span><span class="w"> </span><span class="nf">positive_total</span><span class="p">(</span><span class="n">t</span><span class="p">):</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>  <span class="n">x</span> <span class="o">=</span> <span class="n">t</span><span class="p">[</span><span class="s2">"x"</span><span class="p">]</span>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>  <span class="k">return</span> <span class="n">np</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">x</span><span class="p">[</span><span class="n">x</span> <span class="o">&gt;</span> <span class="mf">0.0</span><span class="p">])</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">src</span> <span class="o">=</span> <span class="n">scan_parquet</span><span class="p">(</span><span class="s2">"measurements.parquet"</span><span class="p">)</span>
+<a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="n">total</span> <span class="o">=</span> <span class="n">positive_total</span><span class="p">(</span><span class="n">src</span><span class="p">)</span>
+</code></pre></div>
+<p>Before pulling a single batch from <code>src</code>, <code>ExecutionEngine.run_stream_query</code>:</p>
+<ol>
+<li>Specializes <code>positive_total</code> on a synthetic schema-derived <a href="../api/#parakeet.arrow.Table"><code>Table</code></a>
+   (0 batches read).</li>
+<li>Classifies the pre-lowering IR with <code>analyze_stream_plan</code>, failing fast with
+   <code>NonStreamableError</code> (e.g. global <code>np.sort</code>, reversed/strided/shifted views <code>x[::-1]</code>,
+   <code>x[::2]</code>, <code>x[1:] - x[:-1]</code>, fixed-row loads <code>x[0]</code>, or cross-chunk gathers) or
+   <code>NonRewindableStreamError</code> (2-pass queries on one-shot streams) before reading data.</li>
+<li>Automatically calls <code>source.select_columns(plan.live_columns)</code> and
+   <code>source.set_row_group_predicates(plan.predicate_clauses)</code> so unread columns and
+   non-matching row groups are skipped at the reader.</li>
+<li>Executes according to <code>plan.mode</code>:</li>
+<li><code>chunk_local</code> (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a> / filter,
+     inner-axis <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> and <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>):
+     runs each chunk and concatenates along axis 0.</li>
+<li><code>monoid_reduce</code> / <code>external_spill</code> (<a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> and
+     <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a> eliminating the streamed axis):
+     synthesizes exact chunk mergers from inferred IR combiners via <code>analyze_combiner_ir</code>
+     (handling both standard aggregations and arbitrary user-defined associative
+     <a href="../api/#parakeet.reduce"><code>par.reduce</code></a> / <a href="../api/#parakeet.scatter_reduce"><code>par.scatter_reduce</code></a> payloads)
+     and runs them through <code>ExecutionEngine.run_streaming_3stage</code>.</li>
+<li><code>prefix_scan</code> (<a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a> with causal streamed axis):
+     carries the terminal chunk state across chunks using the inferred associative combiner.</li>
+<li><code>two_pass</code> (e.g. centering or z-score on a rewindable source): streams top-level
+     scalar reduction passes using <code>source.rewind()</code> before the final map pass.</li>
+</ol>
+<h4 id="manual-streaming-combiners-and-3-stage-overlap-run_streaming_3stage">Manual streaming combiners and 3-stage overlap (<code>run_streaming_3stage</code>)<a class="headerlink" href="#manual-streaming-combiners-and-3-stage-overlap-run_streaming_3stage" title="Permanent link">&para;</a></h4>
+<p>For custom multi-field streaming algorithms, global-offset statistics, or explicit
+staging/spill control, use <code>StreamingCombiner</code>, <code>stream_reduce</code>, <code>stream_prefix_scan</code>,
+<code>stream_two_pass</code>, <code>SpillableGroupMap</code>, and <code>ExecutionEngine.run_streaming_3stage</code> directly
+(built-in combiners include <code>welford_combiner</code>, <code>logsumexp_combiner</code>,
+<code>global_argmax_combiner</code>, <code>topk_combiner</code>, and <code>gram_matrix_combiner</code>):</p>
+<ul>
+<li><strong>1-chunk H2D lookahead:</strong> when <code>stage_h2d</code> is supplied to <code>run_streaming_3stage</code>,
+  the loop issues <code>stage_h2d(chunk_{c+1})</code> before executing <code>update_chunk(state, staged_c, offset_c)</code>
+  (<code>stage 0 -&gt; stage 1 -&gt; update 0 -&gt; stage 2 -&gt; update 1 -&gt; ...</code>), overlapping I/O prefetch,
+  staging, and updates while incrementing <code>stats.h2d_transfers</code> and <code>stats.gpu_updates</code>
+  accurately (host-only runs without <code>stage_h2d</code> or <code>is_gpu=True</code> increment
+  <code>stats.chunks_processed</code> and leave <code>stats.gpu_updates == 0</code>).</li>
+<li><strong>Ordered disk spilling:</strong> when <code>state_bytes_fn</code> and <code>spill_watermark_bytes</code> are set,
+  spilled partial states are serialized off active memory to a temporary directory and
+  merged strictly left-to-right in input order (followed by any unspilled tail), preserving
+  exact semantics for non-commutative associative combiners.</li>
+</ul>
+<h4 id="current-streaming-limits">Current streaming limits<a class="headerlink" href="#current-streaming-limits" title="Permanent link">&para;</a></h4>
+<ul>
+<li><strong>Global-offset reductions (<code>argmax</code> / <code>argmin</code> / Top-K):</strong> bare <code>np.argmax(t["x"])</code>
+  returns only an index without the winning value needed to merge across chunks; use
+  <code>stream_reduce(src, global_argmax_combiner("x"))</code> or <code>topk_combiner(k, "x")</code> explicitly.</li>
+<li><strong>Explicit asynchronous GPU overlap:</strong> <code>run_streaming_3stage</code> drives 1-chunk lookahead
+  through the caller's <code>stage_h2d</code> callback; native two-stream CUDA double buffering via
+  <a href="../api/#parakeet.backends.cuda_overlap.TwoStreamChunkPipeline"><code>TwoStreamChunkPipeline</code></a>
+  currently operates on oversized in-memory arrays under <code>memory_budget</code> rather than
+  directly inside <code>run_stream_query</code>.</li>
+<li><strong>Complex multi-pass queries:</strong> on rewindable sources, <code>two_pass</code> queries that do not
+  decompose into top-level scalar reduction passes plus chunk-local maps fall back to
+  materializing the column- and predicate-pruned stream; non-rewindable sources always
+  raise <code>NonRewindableStreamError</code> up front.</li>
+</ul>
 <h4 id="where-lazy-and-disk-resident-objects-live">Where lazy and disk-resident objects live<a class="headerlink" href="#where-lazy-and-disk-resident-objects-live" title="Permanent link">&para;</a></h4>
 <p>Lazy / disk-resident containers live strictly at the <strong>Library Adapter ↔
 Execution Engine boundary</strong>, never inside the 5-op compiler IR:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>  Parquet / ArrowArrayStream / backed .h5ad / Zarr
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>           │  (metadata + pull handle only — 0 bytes read)
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>           ▼
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>  Library Adapter: LazyTable / BackedAnnData           [runtime descriptor]
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>           │
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>           ├──► Compiler (schema only) ──► compiled 5-op kernel + live_columns + streamability proof
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>           │
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>           └──► ExecutionEngine (RAM / VRAM budget)
-<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>                  ├─ streamable   ──► read_chunk(live_cols, s, e) ──► kernel ──► merge/write ──► drop chunk
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>                  └─ unstreamable ──► fail loudly (require explicit .materialize())
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>  Parquet / ArrowArrayStream
+<a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a>           │  (metadata + pull handle only — 0 bytes read)
+<a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a>           ▼
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a>  Library Adapter: ArrowStreamSource                   [runtime descriptor]
+<a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>           │
+<a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>           ├──► Compiler (schema only) ──► compiled 5-op kernel + live_columns + StreamPlan
+<a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a>           │
+<a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a>           └──► ExecutionEngine (run_stream_query / run_streaming_3stage)
+<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a>                  ├─ streamable   ──► pull chunk(live_cols, preds) ──► kernel ──► merge/concat ──► drop chunk
+<a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>                  └─ unstreamable ──► fail loudly before I/O (NonStreamableError / NonRewindableStreamError)
 </code></pre></div>
 <ol>
-<li><strong>Library Adapter layer (<code>parakeet/arrow.py</code>, <code>parakeet/sparse.py</code>) —
-   Runtime source descriptors:</strong></li>
-<li><code>LazyTable</code> (Parquet / <code>ArrowArrayStream</code>) and <code>BackedMatrix</code> /
-     <code>BackedAnnData</code> (backed <code>.h5ad</code> / Zarr CSR) hold only schema metadata
-     (column names and Arrow types, row-group statistics, sparse
-     <code>(shape, dtype, format, chunk_axis)</code>, <code>.obs</code>/<code>.var</code> schemas) and a pull
-     handle — <strong>zero bytes read</strong> on construction or at <code>@par.jit</code> entry.</li>
-<li>They implement a small chunk-pull protocol
-     <code>read_chunk(live_columns, start, stop)</code> returning an ordinary in-memory
-     chunk (<code>Table</code>, <a href="../api/#parakeet.CompressedMatrix"><code>CompressedMatrix</code></a>, or <code>np.ndarray</code>).</li>
+<li><strong>Library Adapter layer (<code>parakeet/arrow.py</code>) — Runtime source descriptors:</strong></li>
+<li><a href="../api/#parakeet.arrow.ArrowStreamSource"><code>ArrowStreamSource</code></a> holds only schema metadata
+     (column names, dtypes, nullability, row-group statistics) and a pull handle — <strong>zero
+     bytes read</strong> on construction or during schema-first specialization.</li>
 <li><strong>Compiler (<code>frontend/elab.py</code> + 5-op IR) — Unchanged, compiles one chunk:</strong></li>
 <li>The compiler never introduces Parquet, HDF5, or file-I/O IR nodes.</li>
-<li>During specialization, <code>LazyTable</code> / <code>BackedAnnData</code> exposes only its
-     schema and dtypes (dissolving into the same compile-time <code>Table</code> /
-     <code>CompressedMatrix</code> records used for in-memory inputs), compiling one
-     in-memory chunk across the 5 core operators (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
+<li>During specialization, a schema-derived <a href="../api/#parakeet.arrow.Table"><code>Table</code></a> dissolves
+     into flat leaf buffers across the 5 core operators (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>,
+     <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
      <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>).</li>
-<li>Dead-parameter analysis (<code>#284</code>) on <code>spec.function.params</code> identifies the
-     exact subset of columns or <code>AnnData</code> fields actually touched by the kernel
-     before any disk I/O starts, enabling automatic column pruning and
-     conservative row-group predicate pushdown (<code>#283</code>).</li>
-<li><strong>Execution Engine (<code>parakeet/runtime/engine.py</code> +
-   <code>parakeet/transforms/memory_budget.py</code>) — Lazy pull loop &amp; safety rail:</strong></li>
-<li>For algebraically streamable workloads (<a href="../ir-reference/#parakeet.ssa.ir.Map"><code>Map</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Recur"><code>Recur</code></a>,
-     <a href="../ir-reference/#parakeet.ssa.ir.Expand"><code>Expand</code></a>, <a href="../ir-reference/#parakeet.ssa.ir.Scatter"><code>Scatter</code></a>, plus planned GPU Top-K <a href="../ir-reference/#parakeet.ssa.ir.Reduce"><code>Reduce</code></a> merges in <code>#291</code>),
-     <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a> sizes chunks against both host RAM and GPU VRAM budgets
-     and replaces in-memory array slicing with
-     <code>source.read_chunk(live_columns, start, stop)</code>, dropping each input chunk
-     before reading the next (and overlapping disk read + H2D + compute + D2H
-     where beneficial).</li>
-<li>For un-streamable operations (e.g. arbitrary global random gather or
-     un-chunkable full sort), <code>ExecutionEngine</code> <strong>fails loudly before reading
-     the file</strong> and directs the caller to either rewrite in streamable form or
-     call <code>.materialize()</code> explicitly, preventing silent host-RAM OOMs.</li>
+<li>Inter-procedural <code>LiveFields</code> analysis identifies the exact live columns touched by
+     the kernel before I/O starts, and <code>analyze_stream_plan</code> extracts conservative row-group
+     predicates proven necessary for every observable output and effect.</li>
+<li><strong>Execution Engine (<code>parakeet/runtime/engine.py</code>) — Lazy pull loop &amp; safety rail:</strong></li>
+<li>For data-parallel streamable workloads, <a href="../api/#parakeet.runtime.ExecutionEngine"><code>ExecutionEngine</code></a>
+     drives chunk pulling, H2D lookahead, associative merging, and ordered disk spilling.</li>
+<li>For non-streamable operations (global sort, cross-chunk gather, reversed/strided/shifted
+     views, or fixed-row scalar loads), <code>ExecutionEngine</code> <strong>fails loudly before reading
+     the stream</strong>, preventing silent host-RAM OOMs.</li>
 </ol>
 <p>See <a href="https://github.com/iskandr/parakeet/blob/master/examples/bio_gallery.py"><code>examples/bio_gallery.py</code></a>
 and <a href="../bioinformatics/#3-2048-bit-morgan-fingerprint-tanimoto-screening">Bioinformatics &amp; structural biology</a>
