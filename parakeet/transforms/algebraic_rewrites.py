@@ -30,7 +30,9 @@ from ..syntax import ir, ops
 from ..syntax.clone import Cloner, subst_expr
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imin, imul, isub
 from .algebraic_properties import (
+  CoupledGroupLaw,
   Exactness,
+  HomomorphismLaw,
   _analyze_associative_fold,
   _infer_homomorphism_from_folds,
   analyze_combiner_ir,
@@ -38,6 +40,7 @@ from .algebraic_properties import (
   infer_homomorphism_ir,
 )
 from .analysis import IndexFacts, is_lossless_int_cast, is_pure_expr
+from .analysis_context import current_analysis_context
 from .index_network import (
   _apply_combine,
   _collapse_invariant_factors,
@@ -297,6 +300,255 @@ def _ir_hom_needs_nonempty_guard(f_expr: ir.Expr, y_var: ir.Var, elt: ScalarType
   return False
 
 
+@dataclass(frozen=True)
+class HomomorphismRewriteCheck:
+  """Outcome of checking a proposed reduction homomorphism rewrite (#849 / #862 PR 2)."""
+
+  status: str  # "proven" | "refuted" | "unknown"
+  reason: str = ""
+
+  @property
+  def ok(self) -> bool:
+    return self.status == "proven"
+
+
+@dataclass(frozen=True)
+class HomomorphismRewriteCandidate:
+  """Structured candidate pairing original IR, reused laws, and proposed replacement."""
+
+  original: ir.IndexReduce
+  fold_out: ir.Fold
+  fold_in: ir.Fold
+  f_expr: ir.Expr
+  y_var: ir.Var
+  inner_expr: ir.Expr
+  is_producer_guided: bool
+  src_law: CoupledGroupLaw
+  dst_law: CoupledGroupLaw
+  hom: HomomorphismLaw
+  proposed_reduce: ir.IndexReduce
+  proposed_post: ir.Assign
+  needs_nonempty_guard: bool
+  analysis_epoch: int | None = None
+
+
+def _expr_alpha_equal(a: ir.Expr, b: ir.Expr, var_map: dict[int, int]) -> bool:
+  """Exact ordered structural IR expression equality under explicit variable renaming."""
+  if type(a) is not type(b) or a.type is not b.type:
+    return False
+  if isinstance(a, ir.Const):
+    if type(a.value) is not type(b.value):
+      return False
+    if isinstance(a.value, float) and math.isnan(a.value):
+      return isinstance(b.value, float) and math.isnan(b.value)
+    return a.value == b.value
+  if isinstance(a, ir.Var):
+    mapped = var_map.get(a.uid, a.uid)
+    return mapped == b.uid
+  if isinstance(a, ir.Prim):
+    return (
+      a.op == b.op
+      and len(a.args) == len(b.args)
+      and all(_expr_alpha_equal(x, y, var_map) for x, y in zip(a.args, b.args))
+    )
+  if isinstance(a, ir.Cast):
+    return _expr_alpha_equal(a.arg, b.arg, var_map)
+  if isinstance(a, ir.Load):
+    return _expr_alpha_equal(a.buf, b.buf, var_map) and _expr_alpha_equal(a.index, b.index, var_map)
+  return False
+
+
+def _fold_combiner_alpha_equal(expected: ir.Fold, actual: ir.Fold) -> bool:
+  """Verify ``actual`` has the exact same combiner body and operand order as ``expected``."""
+  if expected.a.type is not actual.a.type or expected.b.type is not actual.b.type:
+    return False
+  if expected.combined.type is not actual.combined.type:
+    return False
+  if len(expected.combine) != len(actual.combine):
+    return False
+  var_map = {expected.a.uid: actual.a.uid, expected.b.uid: actual.b.uid}
+  for es, ac in zip(expected.combine, actual.combine):
+    if isinstance(es, ir.Assign) and isinstance(ac, ir.Assign):
+      if es.var.type is not ac.var.type or not _expr_alpha_equal(es.value, ac.value, var_map):
+        return False
+      var_map[es.var.uid] = ac.var.uid
+    elif isinstance(es, ir.Comment) and isinstance(ac, ir.Comment):
+      continue
+    else:
+      return False
+  return _expr_alpha_equal(expected.combined, actual.combined, var_map)
+
+
+def check_homomorphism_rewrite(
+  cand: HomomorphismRewriteCandidate,
+  *,
+  fast_math: bool,
+) -> HomomorphismRewriteCheck:
+  """Check rewrite legality against the original region, reused laws, and proposed IR.
+
+  Consumes already-inferred ``src_law``, ``dst_law``, and ``hom`` with zero
+  additional law-cache lookups. Catches stale epochs, disallowed exactness modes,
+  swapped combiner operands, mutated initializers, mismatched result/input
+  bindings, or dropped empty-reduction guards before any IR mutation occurs.
+  """
+  ctx = current_analysis_context()
+  if cand.analysis_epoch is not None and ctx is not None and ctx.mutation_epoch != cand.analysis_epoch:
+    return HomomorphismRewriteCheck("unknown", "analysis context mutation epoch changed")
+
+  red = cand.original
+  fold_out = cand.fold_out
+  fold_in = cand.fold_in
+  prop_red = cand.proposed_reduce
+  prop_post = cand.proposed_post
+
+  if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1 or red.folds[0] is not fold_out:
+    return HomomorphismRewriteCheck("refuted", "original reduction is not eligible")
+  if fold_out.carries or fold_in.carries:
+    return HomomorphismRewriteCheck("refuted", "coupled carries are not eligible for scalar homomorphism rewrite")
+  if not cand.src_law.associative or not cand.dst_law.associative:
+    return HomomorphismRewriteCheck("refuted", "source and destination combiners must be associative")
+  if not is_pure_expr(cand.f_expr) or not is_pure_expr(cand.inner_expr):
+    return HomomorphismRewriteCheck("refuted", "homomorphism expression and input must be pure")
+
+  # Exactness soundness gating
+  exactness = cand.hom.exactness
+  if exactness == Exactness.APPROX:
+    return HomomorphismRewriteCheck("refuted", "approximate homomorphism law is not permitted")
+  if exactness == Exactness.FP_RESCALED and not fast_math:
+    return HomomorphismRewriteCheck("refuted", "FP_RESCALED homomorphism requires fast_math=True")
+  if exactness == Exactness.FP_REASSOC and not cand.is_producer_guided:
+    return HomomorphismRewriteCheck("refuted", "FP_REASSOC homomorphism requires producer-guided match")
+
+  # Proposed reduction shape, index, guard, and fold structural bindings
+  if len(prop_red.shape) != len(red.shape) or any(
+    not _expr_alpha_equal(a, b, {}) for a, b in zip(red.shape, prop_red.shape)
+  ):
+    return HomomorphismRewriteCheck("refuted", "proposed reduction shape differs from original")
+  if len(prop_red.index) != len(red.index) or any(a.uid != b.uid for a, b in zip(red.index, prop_red.index)):
+    return HomomorphismRewriteCheck("refuted", "proposed reduction index differs from original")
+  if prop_red.where is not red.where or len(prop_red.folds) != 1:
+    return HomomorphismRewriteCheck("refuted", "proposed reduction fold/guard mismatch")
+
+  prop_fold = prop_red.folds[0]
+  if prop_fold.carries:
+    return HomomorphismRewriteCheck("refuted", "proposed fold unexpectedly introduces carries")
+  elt_in = cand.inner_expr.type
+  elt_out = fold_out.result.type
+  if prop_fold.result.type is not elt_in or prop_fold.value.type is not elt_in:
+    return HomomorphismRewriteCheck("refuted", "proposed fold type disagrees with inner expression type")
+  if prop_post.var is not fold_out.result or prop_post.var.type is not elt_out:
+    return HomomorphismRewriteCheck("refuted", "post-assignment does not bind original reduction result")
+
+  # Verify proposed fold input resolves to the exact inner_expr
+  prop_defs = {st.var.uid: st.value for st in prop_red.body if isinstance(st, ir.Assign)}
+  resolved_in = _resolve(prop_fold.value, prop_defs)
+  if not _expr_alpha_equal(cand.inner_expr, resolved_in, {}):
+    return HomomorphismRewriteCheck("refuted", "proposed reduction input does not match inner expression")
+
+  # Verify proposed fold combiner and operand order match fold_in exactly
+  if not _fold_combiner_alpha_equal(fold_in, prop_fold):
+    return HomomorphismRewriteCheck("refuted", "proposed combiner body or operand order does not match source fold")
+
+  # Empty-axis and initializer soundness
+  if fold_out.init is None:
+    if prop_fold.init is not None or prop_fold.empty != fold_out.empty:
+      return HomomorphismRewriteCheck("refuted", "non-initialized reduction changed empty behavior")
+  else:
+    out_id = cand.dst_law.identity[0] if cand.dst_law.identity else None
+    if not _init_matches_neutral(fold_out.init, out_id):
+      return HomomorphismRewriteCheck("refuted", "destination initializer does not match destination identity")
+    if not cand.hom.preserves_identity or cand.src_law.identity is None:
+      return HomomorphismRewriteCheck("refuted", "homomorphism does not preserve monoid identity")
+    if prop_fold.init is None or not _init_matches_neutral(prop_fold.init, cand.src_law.identity[0]):
+      return HomomorphismRewriteCheck("refuted", "proposed initializer does not match source monoid identity")
+    if prop_fold.empty is not None:
+      return HomomorphismRewriteCheck("refuted", "initialized proposed fold must not carry empty handler")
+
+  # Post-assignment expression and nonempty-guard check
+  expected_post_val = subst_expr(cand.f_expr, {cand.y_var.uid: prop_fold.result})
+  statically_nonempty = all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape)
+  requires_guard = cand.needs_nonempty_guard and fold_out.init is not None and not statically_nonempty
+  if requires_guard:
+    if (
+      not isinstance(prop_post.value, ir.Prim)
+      or prop_post.value.op != "select"
+      or len(prop_post.value.args) != 3
+      or not _expr_alpha_equal(expected_post_val, prop_post.value.args[1], {})
+      or not _expr_alpha_equal(fold_out.init, prop_post.value.args[2], {})
+    ):
+      return HomomorphismRewriteCheck("refuted", "missing or invalid empty-reduction guard on post-assignment")
+  else:
+    if not _expr_alpha_equal(expected_post_val, prop_post.value, {}):
+      return HomomorphismRewriteCheck("refuted", "post-assignment expression does not match f(proposed_result)")
+
+  return HomomorphismRewriteCheck("proven")
+
+
+def _build_homomorphism_candidate(
+  red: ir.IndexReduce,
+  fold_out: ir.Fold,
+  fold_in: ir.Fold,
+  f_expr: ir.Expr,
+  y_var: ir.Var,
+  inner_expr: ir.Expr,
+  is_prod_guided: bool,
+  in_law: CoupledGroupLaw,
+  out_law: CoupledGroupLaw,
+  hom: HomomorphismLaw,
+  new_init: ir.Expr | None,
+  new_empty: str | None,
+  needs_nonempty_guard: bool,
+) -> HomomorphismRewriteCandidate:
+  elt_in = inner_expr.type
+  res_in = ir.Var("hom_red", elt_in)
+  inner_var = ir.Var("hom_x", elt_in)
+  new_body: list[ir.Stmt] = []
+  needed_uids = {v.uid for v in ir.walk_expr(inner_expr) if isinstance(v, ir.Var)}
+  for st in red.body:
+    if isinstance(st, ir.IndexReduce) and st.folds[0].result.uid in needed_uids:
+      new_body.append(st)
+    elif isinstance(st, ir.Comment):
+      new_body.append(st)
+  new_body.append(ir.Assign(inner_var, inner_expr))
+  new_fold = _clone_fold_with_value(fold_in, res_in, inner_var, new_init, new_empty)
+  new_red = ir.IndexReduce(
+    red.shape,
+    red.index,
+    new_body,
+    [new_fold],
+    red.scope,
+    red.home,
+    red.parallel,
+    red.loc,
+    red.pre,
+    red.where,
+    red.schedule,
+  )
+  post_val = subst_expr(f_expr, {y_var.uid: res_in})
+  if needs_nonempty_guard and fold_out.init is not None:
+    if not all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape):
+      non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
+      post_val = ops.select(non_empty, post_val, fold_out.init)
+  post_assign = ir.Assign(fold_out.result, post_val)
+  ctx = current_analysis_context()
+  return HomomorphismRewriteCandidate(
+    original=red,
+    fold_out=fold_out,
+    fold_in=fold_in,
+    f_expr=f_expr,
+    y_var=y_var,
+    inner_expr=inner_expr,
+    is_producer_guided=is_prod_guided,
+    src_law=in_law,
+    dst_law=out_law,
+    hom=hom,
+    proposed_reduce=new_red,
+    proposed_post=post_assign,
+    needs_nonempty_guard=needs_nonempty_guard,
+    analysis_epoch=ctx.mutation_epoch if ctx is not None else None,
+  )
+
+
 def _rewrite_reduce_homomorphism(
   red: ir.IndexReduce,
   enclosing_defs: dict[int, ir.Expr],
@@ -370,10 +622,6 @@ def _rewrite_reduce_homomorphism(
     hom = _infer_homomorphism_from_folds(f_expr, y_var, src, dst, elt_in, elt_out)
     if hom is None:
       continue
-    # Exactness soundness gating:
-    # - Exactness.EXACT (e.g. -min(x) == max(-x), ~any(x) == all(~x)): always sound (IEEE-754 / bool bit-exact)
-    # - Exactness.FP_REASSOC (e.g. -sum(x) == sum(-x)): sound when producer-guided
-    # - Exactness.FP_RESCALED (e.g. prod(exp(x)) == exp(sum(x))): requires fast_math (overflow/underflow differences)
     if hom.exactness == Exactness.APPROX:
       continue
     if hom.exactness == Exactness.FP_RESCALED and not fast_math:
@@ -381,7 +629,6 @@ def _rewrite_reduce_homomorphism(
     if hom.exactness == Exactness.FP_REASSOC and not is_prod_guided:
       continue
 
-    # Empty-axis / identity soundness
     needs_nonempty_guard = False
     if fold_out.init is None:
       new_init: ir.Expr | None = None
@@ -398,39 +645,23 @@ def _rewrite_reduce_homomorphism(
       new_init = ir.Const(in_law.identity[0], elt_in)
       new_empty = None
 
-    # Rewrite: reduce inner_expr under fold_in, then apply f_expr once outside the reduction!
-    res_in = ir.Var("hom_red", elt_in)
-    inner_var = ir.Var("hom_x", elt_in)
-    new_body: list[ir.Stmt] = []
-    # Keep nested IndexReduces (if any) and pure assignments needed by inner_expr
-    needed_uids = {v.uid for v in ir.walk_expr(inner_expr) if isinstance(v, ir.Var)}
-    for st in red.body:
-      if isinstance(st, ir.IndexReduce) and st.folds[0].result.uid in needed_uids:
-        new_body.append(st)
-      elif isinstance(st, ir.Comment):
-        new_body.append(st)
-    new_body.append(ir.Assign(inner_var, inner_expr))
-    new_fold = _clone_fold_with_value(fold_in, res_in, inner_var, new_init, new_empty)
-    new_red = ir.IndexReduce(
-      red.shape,
-      red.index,
-      new_body,
-      [new_fold],
-      red.scope,
-      red.home,
-      red.parallel,
-      red.loc,
-      red.pre,
-      red.where,
-      red.schedule,
+    cand = _build_homomorphism_candidate(
+      red,
+      fold_out,
+      fold_in,
+      f_expr,
+      y_var,
+      inner_expr,
+      is_prod_guided,
+      in_law,
+      out_law,
+      hom,
+      new_init,
+      new_empty,
+      needs_nonempty_guard,
     )
-    post_val = subst_expr(f_expr, {y_var.uid: res_in})
-    if needs_nonempty_guard and fold_out.init is not None:
-      if not all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape):
-        non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
-        post_val = ops.select(non_empty, post_val, fold_out.init)
-    post_assign = ir.Assign(fold_out.result, post_val)
-    return new_red, post_assign
+    if check_homomorphism_rewrite(cand, fast_math=fast_math).ok:
+      return cand.proposed_reduce, cand.proposed_post
   return None
 
 

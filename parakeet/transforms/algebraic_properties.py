@@ -7707,6 +7707,228 @@ def _analyze_associative_fold(fold: ir.Fold) -> tuple[ir.Fold, CoupledGroupLaw] 
   return fold, laws[0]
 
 
+def _ext_from_const(val: Any) -> tuple[str, Any]:
+  if isinstance(val, bool):
+    return ("const", bool(val))
+  if isinstance(val, (int, np.integer)):
+    return ("const", int(val))
+  if isinstance(val, (float, np.floating)):
+    fv = float(val)
+    if math.isnan(fv):
+      return ("top", None)
+    if math.isinf(fv):
+      return ("pos_inf", None) if fv > 0 else ("neg_inf", None)
+    return ("const", fv)
+  return ("top", None)
+
+
+def _ext_neg(v: tuple[str, Any]) -> tuple[str, Any]:
+  tag, val = v
+  if tag == "pos_inf":
+    return ("neg_inf", None)
+  if tag == "neg_inf":
+    return ("pos_inf", None)
+  if tag == "const":
+    return _ext_from_const(-val)
+  if tag == "finite":
+    return ("finite", None)
+  return ("top", None)
+
+
+def _ext_add(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
+  ta, va = a
+  tb, vb = b
+  if ta == "top" or tb == "top":
+    return ("top", None)
+  if ta == "pos_inf":
+    return ("top", None) if tb == "neg_inf" else ("pos_inf", None)
+  if ta == "neg_inf":
+    return ("top", None) if tb == "pos_inf" else ("neg_inf", None)
+  if tb in ("pos_inf", "neg_inf"):
+    return (tb, None)
+  if ta == "const" and tb == "const":
+    return _ext_from_const(va + vb)
+  return ("finite", None)
+
+
+def _ext_mul(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
+  ta, va = a
+  tb, vb = b
+  if ta == "top" or tb == "top":
+    return ("top", None)
+  if ta == "const" and tb == "const":
+    return _ext_from_const(va * vb)
+  if ta in ("pos_inf", "neg_inf") and tb in ("pos_inf", "neg_inf"):
+    return ("pos_inf", None) if ta == tb else ("neg_inf", None)
+  # Finite runtime parameter times ±inf has unknown sign or zero (0 * inf = NaN) -> top.
+  if ta in ("pos_inf", "neg_inf") and tb == "const":
+    if vb == 0:
+      return ("top", None)
+    pos = (ta == "pos_inf") == (vb > 0)
+    return ("pos_inf", None) if pos else ("neg_inf", None)
+  if tb in ("pos_inf", "neg_inf") and ta == "const":
+    if va == 0:
+      return ("top", None)
+    pos = (tb == "pos_inf") == (va > 0)
+    return ("pos_inf", None) if pos else ("neg_inf", None)
+  if ta in ("finite", "const") and tb in ("finite", "const"):
+    return ("finite", None)
+  return ("top", None)
+
+
+def _ext_minmax(a: tuple[str, Any], b: tuple[str, Any], *, is_max: bool) -> tuple[str, Any]:
+  ta, va = a
+  tb, vb = b
+  if ta == "top" or tb == "top":
+    return ("top", None)
+  dom = "pos_inf" if is_max else "neg_inf"
+  sub = "neg_inf" if is_max else "pos_inf"
+  if ta == dom or tb == dom:
+    return (dom, None)
+  if ta == sub:
+    return b
+  if tb == sub:
+    return a
+  if ta == "const" and tb == "const":
+    return _ext_from_const(max(va, vb) if is_max else min(va, vb))
+  return ("finite", None)
+
+
+def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple[str, Any]:
+  """Sound symbolic extended-real abstract interpreter (zero sampling).
+
+  Free runtime parameters are modeled as arbitrary finite reals (``("finite", None)``);
+  unknown operations or non-provable branches yield ``("top", None)`` so sampling can
+  never falsely prove ``preserves_identity = True``.
+  """
+  if isinstance(expr, ir.Const):
+    return _ext_from_const(expr.value)
+  if isinstance(expr, ir.Var):
+    return env.get(expr.uid, ("top", None))
+  if isinstance(expr, ir.Cast):
+    v = _eval_expr_ext_real(expr.arg, env)
+    if v[0] == "const" and expr.type.kind == "f":
+      return _ext_from_const(float(v[1]))
+    if v[0] in ("pos_inf", "neg_inf", "finite") and expr.type.kind == "f":
+      return v
+    return ("top", None)
+  if isinstance(expr, ir.Prim):
+    op = expr.op
+    if op == "select" and len(expr.args) == 3:
+      tv = _eval_expr_ext_real(expr.args[1], env)
+      fv = _eval_expr_ext_real(expr.args[2], env)
+      return tv if tv == fv and tv[0] != "top" else ("top", None)
+    args = [_eval_expr_ext_real(a, env) for a in expr.args]
+    if any(a[0] == "top" for a in args):
+      return ("top", None)
+    if op == "neg" and len(args) == 1:
+      return _ext_neg(args[0])
+    if op == "abs" and len(args) == 1:
+      t, v = args[0]
+      if t in ("pos_inf", "neg_inf"):
+        return ("pos_inf", None)
+      if t == "const":
+        return _ext_from_const(abs(v))
+      return ("finite", None)
+    if op == "add" and len(args) == 2:
+      return _ext_add(args[0], args[1])
+    if op == "sub" and len(args) == 2:
+      return _ext_add(args[0], _ext_neg(args[1]))
+    if op == "mul" and len(args) == 2:
+      return _ext_mul(args[0], args[1])
+    if op == "max" and len(args) == 2:
+      return _ext_minmax(args[0], args[1], is_max=True)
+    if op == "min" and len(args) == 2:
+      return _ext_minmax(args[0], args[1], is_max=False)
+    if op in ("exp", "exp2") and len(args) == 1:
+      t, v = args[0]
+      if t == "neg_inf":
+        return ("const", 0.0)
+      if t == "pos_inf":
+        return ("pos_inf", None)
+      if t == "const":
+        try:
+          return _ext_from_const(math.exp(v) if op == "exp" else math.pow(2.0, v))
+        except OverflowError:
+          return ("pos_inf", None)
+      return ("top", None)
+    if op in ("log", "log2") and len(args) == 1:
+      t, v = args[0]
+      if t == "pos_inf":
+        return ("pos_inf", None)
+      if t == "const":
+        if v == 0.0:
+          return ("neg_inf", None)
+        if v > 0.0:
+          return _ext_from_const(math.log(v) if op == "log" else math.log2(v))
+      return ("top", None)
+    if op == "log1p" and len(args) == 1:
+      t, v = args[0]
+      if t == "pos_inf":
+        return ("pos_inf", None)
+      if t == "const":
+        if v == -1.0:
+          return ("neg_inf", None)
+        if v > -1.0:
+          return _ext_from_const(math.log1p(v))
+      return ("top", None)
+    if op == "div" and len(args) == 2:
+      ta, va = args[0]
+      tb, vb = args[1]
+      if ta == "const" and tb == "const" and vb != 0:
+        return _ext_from_const(va / vb)
+      if ta in ("pos_inf", "neg_inf") and tb == "const" and vb != 0:
+        pos = (ta == "pos_inf") == (vb > 0)
+        return ("pos_inf", None) if pos else ("neg_inf", None)
+      if ta in ("const", "finite") and tb in ("pos_inf", "neg_inf"):
+        return ("const", 0.0)
+      return ("top", None)
+    return ("top", None)
+  return ("top", None)
+
+
+def _prove_nonfinite_identity_preservation(
+  abs_stmts: Sequence[ir.Stmt],
+  abs_f: ir.Expr,
+  x_var: ir.Var,
+  params: Sequence[ir.Var],
+  e_in: Any,
+  e_out: Any,
+) -> bool:
+  """Symbolically verify ``f(e_in) == e_out`` when either identity is non-finite.
+
+  Never uses finite sampling to prove identity preservation: free parameters are
+  modeled abstractly as arbitrary finite values, and closed expressions (no free
+  parameters) fall back to single-point exact evaluation only when unambiguous.
+  """
+  target = _ext_from_const(e_out)
+  if target[0] == "top":
+    return False
+  env: dict[int, tuple[str, Any]] = {x_var.uid: _ext_from_const(e_in)}
+  for pv in params:
+    env[pv.uid] = ("finite", None)
+  for st in abs_stmts:
+    if isinstance(st, ir.Assign):
+      env[st.var.uid] = _eval_expr_ext_real(st.value, env)
+    elif not isinstance(st, ir.Comment):
+      return False
+  got = _eval_expr_ext_real(abs_f, env)
+  if got[0] != "top":
+    if target[0] in ("pos_inf", "neg_inf"):
+      return got[0] == target[0]
+    if got[0] == "const" and target[0] == "const":
+      return _concrete_close(got[1], target[1])
+    return False
+  # Closed unary expression (zero free parameters): single exact constant evaluation has no sampling risk.
+  if not params:
+    try:
+      res = _eval_ir_block_concrete(list(abs_stmts), {x_var.uid: e_in}, [abs_f])[0]
+      return bool(_concrete_close(res, e_out))
+    except Exception:  # noqa: BLE001
+      return False
+  return False
+
+
 def _infer_homomorphism_from_folds(
   f_expr: ir.Expr,
   x_var: ir.Var,
@@ -7827,30 +8049,7 @@ def _infer_homomorphism_from_folds(
       except _SymOverflow:
         preserves_identity = False
     else:
-      # Non-finite identity (±inf for min/max/logaddexp): probe across positive, negative, and zero finite params
-      sample_sets = (
-        (1.5, 1, True),
-        (-2.5, -2, False),
-        (0.0, 0, True),
-      )
-      ok_all = True
-      try:
-        for fval, ival, bval in sample_sets:
-          c_env: dict[int, Any] = {x_var.uid: e_in}
-          for pv in params:
-            if pv.type is Bool:
-              c_env[pv.uid] = bval
-            elif pv.type.kind == "f":
-              c_env[pv.uid] = fval
-            else:
-              c_env[pv.uid] = ival
-          res = _eval_ir_block_concrete(abs_stmts, c_env, [abs_f])[0]
-          if not _concrete_close(res, e_out):
-            ok_all = False
-            break
-      except Exception:  # noqa: BLE001
-        ok_all = False
-      preserves_identity = ok_all
+      preserves_identity = _prove_nonfinite_identity_preservation(abs_stmts, abs_f, x_var, params, e_in, e_out)
 
   # Determine exactness of the homomorphism law
   exactness = Exactness.join(in_law.exactness, out_law.exactness)
