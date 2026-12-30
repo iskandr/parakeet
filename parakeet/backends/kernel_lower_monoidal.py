@@ -4428,7 +4428,7 @@ def _generate_flash_monoid_matrix_unit(
     align_q = "alignas(16) " if is_cuda else ""
     lines.append(f"  {align_q}{sh_qual} float parakeet_sh_a[{a_elems}];")
     lines.append(f"  {align_q}{sh_qual} float parakeet_sh_b[{b_elems}];")
-    lines.append("  float* parakeet_sh_b_k = parakeet_sh_b;")
+    lines.append(f"  {'' if is_cuda else 'threadgroup '}float* parakeet_sh_b_k = parakeet_sh_b;")
     if is_cuda:
       lines.append(f"  {align_q}{sh_qual} float parakeet_sh_v[{max(v_elems, s_elems)}];")
       lines.append("  float* parakeet_sh_s = parakeet_sh_v;")
