@@ -1920,6 +1920,7 @@ class _ScheduledPassPlan:
   cse_aliases: list[tuple[int, int]] = field(default_factory=list)  # (dst_uid, src_uid)
   filter_counts: list[ir.IndexFilter] = field(default_factory=list)
   emit_stmts: list[ir.IndexFilter | ir.IndexMap] = field(default_factory=list)
+  emit_result_slots: list[int] = field(default_factory=list)
   post_stmts: list[ir.Assign | ir.Check] = field(default_factory=list)
 
 
@@ -2041,12 +2042,14 @@ def _plan_scheduled_stream_exec(
   filter_defs: dict[int, ir.IndexFilter] = {}
   filter_out_uids: set[int] = set()
   filter_count_to_out: dict[int, int] = {}
+  filter_out_to_count: dict[int, int] = {}
   for st in ir_fn.body:
     if isinstance(st, ir.IndexFilter):
       filter_defs[st.count.uid] = st
       if isinstance(st.out, ir.Var):
         filter_out_uids.add(st.out.uid)
         filter_count_to_out[st.count.uid] = st.out.uid
+        filter_out_to_count[st.out.uid] = st.count.uid
 
   filter_count_tainted: dict[int, set[int]] = {cid: {cid} for cid in filter_defs}
   filter_count_used_as_data: set[int] = set()
@@ -2195,6 +2198,21 @@ def _plan_scheduled_stream_exec(
 
   emit_out_bufs: set[int] = set(param_cols.keys())
   deferred_filter_emits: dict[int, ir.IndexFilter] = {}
+  buf_emit_pass: dict[int, int] = {}
+  pass_emitted_filters: dict[int, set[int]] = {}
+  pass_produced_bufs: dict[int, set[int]] = {}
+
+  def _ensure_filter_in_emit_pass(e_idx: int, cid: int) -> None:
+    emitted = pass_emitted_filters.setdefault(e_idx, set())
+    if cid in emitted:
+      return
+    f_st = filter_defs[cid]
+    passes[e_idx].emit_stmts.append(f_st)
+    emitted.add(cid)
+    deferred_filter_emits.pop(cid, None)
+    if isinstance(f_st.out, ir.Var):
+      pass_produced_bufs.setdefault(e_idx, set()).add(f_st.out.uid)
+      buf_emit_pass.setdefault(f_st.out.uid, e_idx)
 
   for st in ir_fn.body:
     if isinstance(st, (ir.Comment, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
@@ -2223,7 +2241,8 @@ def _plan_scheduled_stream_exec(
         continue
       if not _expr_supported(st.cond) or any(not _expr_supported(a) for a in st.args):
         return None
-      dep = _expr_dep([st.cond, *st.args], materialize_extent=True)
+      # Constrain subsequent scalar checks by last_check_pass so source check order is never reversed (#884).
+      dep = max(_expr_dep([st.cond, *st.args], materialize_extent=True), last_check_pass)
       if dep < 0:
         pre_stmts.append(st)
       else:
@@ -2271,12 +2290,17 @@ def _plan_scheduled_stream_exec(
       # Reject filtered reductions over IndexFilter inside scheduled multi-pass if filter isn't re-evaluated in same pass
       if st.shape[0].uid in filter_defs:
         return None
+      can_fail = has_inner_chk or any(f.init is None and f.empty is not None for _, f in compiled_folds)
       dep = _expr_dep(body_exprs, ignore_uids={st.index[0].uid})
-      if has_inner_chk:
+      if can_fail:
         dep = max(dep, last_check_pass)
       p_idx = _find_or_add_reduce_pass(dep + 1, "reduce")
+      if can_fail:
+        last_check_pass = max(last_check_pass, p_idx)
       # Reuse identical pure single-fold reduction within the same pass if present (#845)
-      if len(compiled_folds) == 1:
+      if len(compiled_folds) == 1 and not (
+        compiled_folds[0][1].init is None and compiled_folds[0][1].empty is not None
+      ):
         ckey = _pure_fold_cse_key(st, compiled_folds[0][1])
         cse_tbl = pass_fold_cse.setdefault(p_idx, {})
         if ckey is not None and ckey in cse_tbl:
@@ -2293,6 +2317,7 @@ def _plan_scheduled_stream_exec(
     if isinstance(st, ir.IndexFilter):
       if not (isinstance(st.n, ir.Var) and st.n.uid in len_uids):
         return None
+      has_inner_chk = False
       f_exprs: list[ir.Expr] = [st.keep]
       for b in st.body:
         if isinstance(b, ir.Assign):
@@ -2300,6 +2325,7 @@ def _plan_scheduled_stream_exec(
             return None
           f_exprs.append(b.value)
         elif isinstance(b, ir.Check):
+          has_inner_chk = True
           if not _expr_supported(b.cond) or any(not _expr_supported(a) for a in b.args):
             return None
           f_exprs.extend([b.cond, *b.args])
@@ -2310,16 +2336,22 @@ def _plan_scheduled_stream_exec(
       if not _expr_supported(st.keep):
         return None
       dep = _expr_dep(f_exprs, ignore_uids={st.index.uid})
+      if has_inner_chk:
+        dep = max(dep, last_check_pass)
       if st.count.uid in filter_count_used_as_data:
         p_idx = _find_or_add_reduce_pass(dep + 1, "count")
         passes[p_idx].filter_counts.append(st)
         var_ready_pass[st.count.uid] = p_idx
+        if has_inner_chk:
+          last_check_pass = max(last_check_pass, p_idx)
         deferred_filter_emits[st.count.uid] = st
         if isinstance(st.out, ir.Var):
           emit_out_bufs.add(st.out.uid)
       else:
         e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
-        passes[e_idx].emit_stmts.append(st)
+        _ensure_filter_in_emit_pass(e_idx, st.count.uid)
+        if has_inner_chk:
+          last_check_pass = max(last_check_pass, e_idx)
         if isinstance(st.out, ir.Var):
           emit_out_bufs.add(st.out.uid)
       continue
@@ -2330,7 +2362,9 @@ def _plan_scheduled_stream_exec(
       sh0 = st.shape[0]
       if not (isinstance(sh0, ir.Var) and (sh0.uid in len_uids or sh0.uid in filter_defs)):
         return None
+      has_inner_chk = False
       m_exprs: list[ir.Expr] = []
+      written_bufs: list[int] = []
       for b in st.body:
         if isinstance(b, ir.Assign):
           if not _expr_supported(b.value):
@@ -2341,7 +2375,9 @@ def _plan_scheduled_stream_exec(
             return None
           m_exprs.append(b.value)
           emit_out_bufs.add(b.buf.uid)
+          written_bufs.append(b.buf.uid)
         elif isinstance(b, ir.Check):
+          has_inner_chk = True
           if not _expr_supported(b.cond) or any(not _expr_supported(a) for a in b.args):
             return None
           m_exprs.extend([b.cond, *b.args])
@@ -2350,35 +2386,75 @@ def _plan_scheduled_stream_exec(
         else:
           return None
       dep = _expr_dep(m_exprs, ignore_uids={st.index[0].uid})
-      if sh0.uid in deferred_filter_emits:
-        # Filter was counted in an earlier pass; re-run it inside the emit pass before this IndexMap
-        f_st = deferred_filter_emits.pop(sh0.uid)
-        e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
-        passes[e_idx].emit_stmts.append(f_st)
-        passes[e_idx].emit_stmts.append(st)
-      else:
-        e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
-        passes[e_idx].emit_stmts.append(st)
+      if has_inner_chk:
+        dep = max(dep, last_check_pass)
+      e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
+      # Ensure any required filter (from loop shape or loaded filter.out) runs in this emit pass (#883)
+      if sh0.uid in filter_defs:
+        _ensure_filter_in_emit_pass(e_idx, sh0.uid)
+      for ex in m_exprs:
+        for n in ir.walk_expr(ex):
+          if isinstance(n, ir.Load) and isinstance(n.buf, ir.Var):
+            lb = n.buf.uid
+            if lb in filter_out_to_count:
+              _ensure_filter_in_emit_pass(e_idx, filter_out_to_count[lb])
+            elif lb not in param_cols and lb not in non_streamed_bufs and lb not in pass_produced_bufs.get(e_idx, ()):
+              # Intermediate buffer produced in a different pass is not available in this chunk-local pass
+              return None
+      passes[e_idx].emit_stmts.append(st)
+      if has_inner_chk:
+        last_check_pass = max(last_check_pass, e_idx)
+      for buid in written_bufs:
+        buf_emit_pass[buid] = e_idx
+        pass_produced_bufs.setdefault(e_idx, set()).add(buid)
       continue
 
     return None
 
-  # Check scalar results for global extent dependency (e.g. `return t["x"].shape[0]`)
+  # Check scalar results for global extent dependency first (e.g. `return x, len(x)`)
   for r in ir_fn.results:
     if isinstance(r, ir.Var):
       _expr_dep([r])
-    elif isinstance(r, ir.ArrayResult):
-      if not (isinstance(r.buf, ir.Var) and r.buf.uid in emit_out_bufs):
-        return None
-      # If an ArrayResult returns a deferred filter's `out` buffer directly, ensure filter runs in emit pass
-      for cid, f_st in list(deferred_filter_emits.items()):
-        if isinstance(f_st.out, ir.Var) and f_st.out.uid == r.buf.uid:
-          e_idx = _ensure_emit_pass(max(var_ready_pass.get(cid, -1) + 1, last_check_pass + 1))
-          passes[e_idx].emit_stmts.append(deferred_filter_emits.pop(cid))
-    elif isinstance(r, ir.Const):
+    elif isinstance(r, (ir.ArrayResult, ir.Const)):
       continue
     else:
       return None
+
+  # Associate every returned ArrayResult slot with the exact emit pass that collects it (#881, #883).
+  arr_slot_i = 0
+  for r in ir_fn.results:
+    if not isinstance(r, ir.ArrayResult):
+      continue
+    if not (isinstance(r.buf, ir.Var) and r.buf.uid in emit_out_bufs):
+      return None
+    buid = r.buf.uid
+    # Deferred filter `out` buffer returned directly (e.g. np.nonzero)
+    if buid not in buf_emit_pass and buid in filter_out_to_count:
+      cid = filter_out_to_count[buid]
+      if cid in deferred_filter_emits:
+        e_idx = _ensure_emit_pass(max(var_ready_pass.get(cid, -1) + 1, last_check_pass + 1))
+        _ensure_filter_in_emit_pass(e_idx, cid)
+    if buid in buf_emit_pass:
+      e_idx = buf_emit_pass[buid]
+    elif buid in param_cols:
+      # Direct returned input column with no map (#881): ensure an emit pass collects it.
+      min_emit = max(0, last_check_pass + 1)
+      if emit_pass_idx is not None and emit_pass_idx >= min_emit:
+        e_idx = emit_pass_idx
+      elif (
+        min_emit == 0 and passes and passes[0].kind == "count" and not passes[0].reduces and not passes[0].filter_counts
+      ):
+        # Upgrade pure count pass 0 into an emit+count pass so `return x, len(x)` stays single-pass!
+        passes[0].kind = "emit"
+        emit_pass_idx = 0
+        e_idx = 0
+      else:
+        e_idx = _ensure_emit_pass(min_emit)
+      buf_emit_pass[buid] = e_idx
+    else:
+      return None
+    passes[e_idx].emit_result_slots.append(arr_slot_i)
+    arr_slot_i += 1
 
   if not passes:
     passes.append(_ScheduledPassPlan(pass_index=0, kind="count", counts_rows=True))
@@ -2726,6 +2802,9 @@ def _execute_scheduled_stream_plan(
           scalar_env[fold.result.uid] = val
         elif fold.init is not None:
           scalar_env[fold.result.uid] = _eval_vec_expr(fold.init, scalar_env, {})
+        elif fold.empty is not None:
+          # Empty reduction with no identity must raise its declared error & source location (#882).
+          raise make_runtime_error(fold.empty, ())
         else:
           dt_f = _np_dtype_for(fold.result.type)
           scalar_env[fold.result.uid] = dt_f.type(0)
@@ -2743,6 +2822,7 @@ def _execute_scheduled_stream_plan(
       tbl: Any,
       goff: int,
       _p_spec: _ScheduledPassPlan = p_spec,
+      _compacted_offsets: dict[int, int] = compacted_offsets,
     ) -> None:
       nonlocal total_rows_seen
       n_c = len(tbl)
@@ -2755,6 +2835,7 @@ def _execute_scheduled_stream_plan(
       filter_local_idx: dict[int, np.ndarray] = {}
       filter_global_idx: dict[int, np.ndarray] = {}
       filter_chunk_nnz: dict[int, int] = {}
+      filter_chunk_base: dict[int, int] = {}
       chunk_gcoords = np.arange(goff, goff + n_c, dtype=np.int64)
 
       for est in _p_spec.emit_stmts:
@@ -2795,7 +2876,12 @@ def _execute_scheduled_stream_plan(
             filter_local_idx[est.out.uid] = local_idx
             filter_global_idx[est.out.uid] = global_idx
             buf_vals[est.out.uid] = global_idx
-          filter_chunk_nnz[est.count.uid] = int(local_idx.size)
+          nnz = int(local_idx.size)
+          filter_chunk_nnz[est.count.uid] = nnz
+          # Snapshot & advance compacted base ONCE per filter per chunk so all consumers see identical positions (#880).
+          c_base = _compacted_offsets.get(est.count.uid, 0)
+          filter_chunk_base[est.count.uid] = c_base
+          _compacted_offsets[est.count.uid] = c_base + nnz
           continue
 
         # ir.IndexMap
@@ -2805,9 +2891,8 @@ def _execute_scheduled_stream_plan(
           loop_n = filter_chunk_nnz[sh0.uid]
           fout_uid = exec_plan.filter_count_to_out.get(sh0.uid, -1)
           act_filt_local = filter_local_idx.get(fout_uid)
-          c_base = compacted_offsets.get(sh0.uid, 0)
+          c_base = filter_chunk_base[sh0.uid]
           loop_gcoords = np.arange(c_base, c_base + loop_n, dtype=np.int64)
-          compacted_offsets[sh0.uid] = c_base + loop_n
         else:
           loop_n = n_c
           act_filt_local = None
@@ -2856,7 +2941,9 @@ def _execute_scheduled_stream_plan(
             dt = _np_dtype_for(b.buf.type.elt)
             buf_vals[b.buf.uid] = np.broadcast_to(np.asarray(val_v, dtype=dt), (loop_n,)).copy()
 
-      for slot_i, (_ri, r) in enumerate(array_result_slots):
+      # Collect ONLY the result slots produced by this pass (#881, #883).
+      for slot_i in _p_spec.emit_result_slots:
+        _ri, r = array_result_slots[slot_i]
         assert isinstance(r.buf, ir.Var)
         arr_out = buf_vals[r.buf.uid]
         if arr_out.size > 0:
@@ -2887,7 +2974,8 @@ def _execute_scheduled_stream_plan(
       chs = emitted_chunks[slot_i]
       if not chs:
         dt = _np_dtype_for(r.elt)
-        final_leaves.append(np.empty(0, dtype=dt))
+        tail = tuple(int(eval_ir_expr_numpy(d, scalar_env)) for d in r.shape[1:])
+        final_leaves.append(np.empty((0, *tail), dtype=dt))
       elif len(chs) == 1:
         final_leaves.append(chs[0])
       else:

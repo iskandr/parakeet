@@ -943,3 +943,211 @@ def test_descending_order_key_monotonicity_across_byte_orders_843() -> None:
       asc = np.array([info.min, info.min + 1, -256, -1, 0, 1, 256, info.max - 1, info.max], dtype=dt)
       keys = _descending_order_key(asc)
       assert bool(np.all(keys[:-1] > keys[1:])), (dt, keys)
+
+
+# ---------------------------------------------------------------------------
+# Regression invariants for #880-#884 (scheduled stream execution correctness)
+# ---------------------------------------------------------------------------
+
+
+@par.jit(backend="c")
+def _filtered_multi_consumer_positions(t):
+  x = t["x"]
+  y = x[x > 0.0]
+  return np.arange(len(y)), y + np.arange(len(y)), y * 2.0 + np.arange(len(y))
+
+
+@par.jit(backend="c")
+def _direct_col_and_len(t):
+  x = t["x"]
+  return x, len(x)
+
+
+@par.jit(backend="c")
+def _direct_col_and_mean(t):
+  x = t["x"]
+  return x, np.mean(x)
+
+
+@par.jit(backend="c")
+def _checked_len_then_direct_col(t):
+  x = t["x"]
+  assert len(x) > 1, "too few rows"
+  return x
+
+
+@par.jit(backend="c")
+def _max_and_len(t):
+  x = t["x"]
+  return np.max(x), len(x)
+
+
+@par.jit(backend="c")
+def _sum_and_len(t):
+  x = t["x"]
+  return np.sum(x), len(x)
+
+
+@par.jit(backend="c")
+def _sum_max_and_len(t):
+  x = t["x"]
+  return np.sum(x), np.max(x), len(x)
+
+
+@par.jit(backend="c")
+def _local_then_len_map(t):
+  x = t["x"]
+  return x + 1.0, x + len(x)
+
+
+@par.jit(backend="c")
+def _len_then_local_map(t):
+  x = t["x"]
+  return x + len(x), x + 1.0
+
+
+@par.jit(backend="c")
+def _direct_and_len_map(t):
+  x = t["x"]
+  return x, x + len(x)
+
+
+@par.jit(backend="c")
+def _reduce_check_then_scalar_check(t, ok=False):
+  x = t["x"]
+  assert np.sum(x) < 0.0, "first"
+  assert ok, "second"
+  return x * 2.0
+
+
+@par.jit(backend="c")
+def _len_check_then_max(t):
+  x = t["x"]
+  assert len(x) > 0, "empty len"
+  return np.max(x)
+
+
+@pytest.mark.parametrize(
+  "cuts",
+  [
+    [],
+    [2],
+    [1, 1, 3],
+    [0, 2, 2, 4, 4],
+  ],
+)
+def test_filtered_multi_consumer_positions_880(cuts: list[int]) -> None:
+  x = np.array([1.0, -1.0, 2.0, 3.0], dtype=np.float64)
+  ref = _filtered_multi_consumer_positions(Table({"x": x}))
+  got = _filtered_multi_consumer_positions(_source(x, cuts, rewindable=False))
+  _assert_same_tree(got, ref)
+  # Also verify all-filtered-out input
+  x_neg = np.array([-1.0, -2.0, -3.0], dtype=np.float64)
+  _assert_same_tree(
+    _filtered_multi_consumer_positions(_source(x_neg, [1, 1], rewindable=False)),
+    _filtered_multi_consumer_positions(Table({"x": x_neg})),
+  )
+
+
+@pytest.mark.parametrize("cuts", [[], [2], [0, 2, 2, 4]])
+def test_direct_returned_input_column_with_scalars_881(cuts: list[int]) -> None:
+  x = np.array([1.0, -1.0, 2.0, 3.0], dtype=np.float64)
+  tbl = Table({"x": x})
+
+  # Single-use AND rewindable sources work for `return x, len(x)` (single emit+count pass)
+  ref_len = _direct_col_and_len(tbl)
+  for rewindable in (False, True):
+    _assert_same_tree(_direct_col_and_len(_source(x, cuts, rewindable=rewindable)), ref_len)
+
+  # Empty batches with zero total rows also match materialized output
+  x0 = np.empty(0, dtype=np.float64)
+  _assert_same_tree(_direct_col_and_len(_source(x0, [0, 0], rewindable=False)), _direct_col_and_len(Table({"x": x0})))
+
+  # Mixed reduction + direct input column (`return x, np.mean(x)`)
+  ref_mean = _direct_col_and_mean(tbl)
+  _assert_same_tree(_direct_col_and_mean(_source(x, cuts, rewindable=True)), ref_mean, rtol=1e-12)
+  with pytest.raises(NonRewindableStreamError):
+    _direct_col_and_mean(_source(x, cuts, rewindable=False))
+
+  # Global check followed by direct returned column (`assert len(x) > 1; return x`)
+  ref_chk = _checked_len_then_direct_col(tbl)
+  _assert_same_tree(_checked_len_then_direct_col(_source(x, cuts, rewindable=True)), ref_chk)
+  with pytest.raises(AssertionError, match="too few rows"):
+    _checked_len_then_direct_col(_source(np.array([5.0]), [], rewindable=True))
+
+
+def test_empty_non_identity_reduction_raises_declared_error_882() -> None:
+  x0 = np.empty(0, dtype=np.float64)
+  with pytest.raises(ValueError, match="zero-size array to maximum") as mat_exc:
+    _max_and_len(Table({"x": x0}))
+
+  for cuts in ([], [0], [0, 0]):
+    with pytest.raises(ValueError, match="zero-size array to maximum") as stream_exc:
+      _max_and_len(_source(x0, cuts, rewindable=True))
+    assert str(stream_exc.value) == str(mat_exc.value)
+    assert getattr(stream_exc.value, "__notes__", ()) == getattr(mat_exc.value, "__notes__", ())
+
+    with pytest.raises(ValueError, match="zero-size array to maximum") as mix_exc:
+      _sum_max_and_len(_source(x0, cuts, rewindable=True))
+    assert str(mix_exc.value) == str(mat_exc.value)
+
+    # Neutral initialized reduction (sum) still returns its identity (0.0) on empty input
+    _assert_same_tree(_sum_and_len(_source(x0, cuts, rewindable=True)), _sum_and_len(Table({"x": x0})))
+
+  # Empty batches around real rows succeed and match materialized output
+  x = np.array([-3.0, 7.5, 2.0], dtype=np.float64)
+  for cuts in ([0, 0, 1, 1, 3, 3], [0, 2, 3]):
+    _assert_same_tree(_max_and_len(_source(x, cuts, rewindable=True)), _max_and_len(Table({"x": x})))
+
+  # Earlier failing check before empty reduction preserves check order
+  with pytest.raises(AssertionError, match="empty len"):
+    _len_check_then_max(_source(x0, [0], rewindable=True))
+
+
+@pytest.mark.parametrize("cuts", [[], [2], [0, 1, 1, 3, 4]])
+def test_multi_emit_pass_output_collection_883(cuts: list[int]) -> None:
+  x = np.array([1.0, -1.0, 2.0, 3.0], dtype=np.float64)
+  tbl = Table({"x": x})
+  for fn in (_local_then_len_map, _len_then_local_map, _direct_and_len_map):
+    ref = fn(tbl)
+    got = fn(_source(x, cuts, rewindable=True))
+    _assert_same_tree(got, ref)
+
+  # Empty stream matches materialized empty output for both tuple orders
+  x0 = np.empty(0, dtype=np.float64)
+  tbl0 = Table({"x": x0})
+  for fn in (_local_then_len_map, _len_then_local_map, _direct_and_len_map):
+    _assert_same_tree(fn(_source(x0, [0, 0], rewindable=True)), fn(tbl0))
+
+
+@pytest.mark.parametrize("cuts", [[], [2]])
+def test_check_source_order_preserved_across_dependencies_884(cuts: list[int]) -> None:
+  x_pos = np.array([1.0, -1.0, 2.0, 3.0], dtype=np.float64)  # sum = 5.0 (fails "first")
+  x_neg = np.array([-5.0, 1.0, -2.0, 1.0], dtype=np.float64)  # sum = -5.0 (passes "first")
+
+  # 1. Both fail -> must raise "first" (matching materialized call & source notes), NOT "second"
+  with pytest.raises(AssertionError, match="first") as mat_both:
+    _reduce_check_then_scalar_check(Table({"x": x_pos}), ok=False)
+  with pytest.raises(AssertionError, match="first") as stream_both:
+    _reduce_check_then_scalar_check(_source(x_pos, cuts, rewindable=True), ok=False)
+  assert stream_both.value.args == mat_both.value.args
+  assert getattr(stream_both.value, "__notes__", ()) == getattr(mat_both.value, "__notes__", ())
+
+  # 2. First fails, second passes -> raises "first"
+  with pytest.raises(AssertionError, match="first") as stream_first:
+    _reduce_check_then_scalar_check(_source(x_pos, cuts, rewindable=True), ok=True)
+  assert stream_first.value.args == mat_both.value.args
+
+  # 3. First passes, second fails -> raises "second"
+  with pytest.raises(AssertionError, match="second") as mat_second:
+    _reduce_check_then_scalar_check(Table({"x": x_neg}), ok=False)
+  with pytest.raises(AssertionError, match="second") as stream_second:
+    _reduce_check_then_scalar_check(_source(x_neg, cuts, rewindable=True), ok=False)
+  assert stream_second.value.args == mat_second.value.args
+  assert getattr(stream_second.value, "__notes__", ()) == getattr(mat_second.value, "__notes__", ())
+
+  # 4. Both pass after earlier failures -> exact match with materialized output
+  _assert_same_tree(
+    _reduce_check_then_scalar_check(_source(x_neg, cuts, rewindable=True), ok=True),
+    _reduce_check_then_scalar_check(Table({"x": x_neg}), ok=True),
+  )
