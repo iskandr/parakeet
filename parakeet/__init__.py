@@ -39,7 +39,14 @@ from . import (
   transforms,
 )
 from ._version import __version__
-from .alignment import AlignmentBatch, from_alignment_arrow, from_packed_columns, from_pysam
+from .alignment import (
+  AlignmentBatch,
+  AlignmentGeometry,
+  from_alignment_arrow,
+  from_packed_columns,
+  from_pysam,
+  iter_pysam,
+)
 from .api import (
   DeviceArray,
   Specialization,
@@ -346,7 +353,7 @@ def clear_cache(include_core: bool = False) -> int:
 __all__ = [
   "EventStream", "Intervals", "SequenceAlignment", "SequenceReads", "from_awkward", "from_sequence_alignment", "from_sequence_rows", "read_sequences",
   "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
-  "AlignmentBatch", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "normalize_rows",
+  "AlignmentBatch", "AlignmentGeometry", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "iter_pysam", "normalize_rows",
   "from_dlpack",
   "torch_op",
   "AlgebraicGraph", "BoundaryAction", "BoundaryProfile", "CallNode", "CondExpr", "CoordNode", "EqualReduction",

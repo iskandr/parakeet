@@ -449,6 +449,8 @@ the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v
 
 ::: parakeet.AlignmentBatch
 
+::: parakeet.AlignmentGeometry
+
 ::: parakeet.AtomTable
 
 ::: parakeet.MolGraph
@@ -505,6 +507,8 @@ full adapter tables and version compatibility details.
 ::: parakeet.normalize_rows
 
 ::: parakeet.from_pysam
+
+::: parakeet.iter_pysam
 
 ::: parakeet.from_alignment_arrow
 
