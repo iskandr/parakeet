@@ -632,3 +632,314 @@ def test_empty_axis_mutation_multiuse_and_fallback_safety():
     for r in rows[1:]:
       ref_rev = ref_rev + r[::-1]
     np.testing.assert_allclose(non_elementwise_reverse_reduce(rows), ref_rev, rtol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# #862 PR 2 / #849: preserves_identity soundness & checked homomorphism rewrite
+# ---------------------------------------------------------------------------
+
+
+def test_preserves_identity_nonfinite_symbolic_soundness():
+  """Non-finite identity preservation (±inf) is proven symbolically, never by sampling (#862 PR 2)."""
+  from parakeet.transforms.algebraic_properties import _prove_nonfinite_identity_preservation
+
+  y = ir.Var("y", Float64)
+  a = ir.Var("a", Float64)
+  f_min = _prim_fold("min", Float64)
+  f_max = _prim_fold("max", Float64)
+
+  # Adversarial branch that previously slipped past 3-point finite sampling (1.5, -2.5, 0.0):
+  # select(a == 42.0, 0.0, -y) evaluates to -inf at a in {1.5, -2.5, 0.0} when y=+inf,
+  # but returns 0.0 != -inf when a == 42.0!
+  sneaky_select = ops.select(
+    ops.cmp("eq", a, ir.Const(42.0, Float64)), ir.Const(0.0, Float64), ops.prim("neg", (y,), Float64)
+  )
+  assert not _prove_nonfinite_identity_preservation([], sneaky_select, y, [a], float("inf"), float("-inf"))
+
+  # Unknown-sign parameter scaling a * y on min (+inf -> +inf) must NOT claim preserves_identity:
+  # a <= 0 yields -inf or NaN!
+  assert not _prove_nonfinite_identity_preservation(
+    [], ops.prim("mul", (a, y), Float64), y, [a], float("inf"), float("inf")
+  )
+  # Zero constant scaling 0.0 * (+inf) == NaN must NOT claim preserves_identity.
+  assert not _prove_nonfinite_identity_preservation(
+    [], ops.prim("mul", (ir.Const(0.0, Float64), y), Float64), y, [], float("inf"), float("inf")
+  )
+  # Positive constant scaling 2.0 * (+inf) == +inf IS symbolically proven, as is (-2.0) * (+inf) == -inf.
+  assert _prove_nonfinite_identity_preservation(
+    [], ops.prim("mul", (ir.Const(2.0, Float64), y), Float64), y, [], float("inf"), float("inf")
+  )
+  assert _prove_nonfinite_identity_preservation(
+    [], ops.prim("mul", (ir.Const(-2.0, Float64), y), Float64), y, [], float("inf"), float("-inf")
+  )
+  # Closed unary exp(-inf) == 0.0 and neg(+inf) == -inf remain proven.
+  h_neg = infer_homomorphism_ir(ops.prim("neg", (y,), Float64), y, f_min, f_max, Float64, Float64)
+  assert h_neg is not None and h_neg.preserves_identity is True
+  assert _prove_nonfinite_identity_preservation([], ops.prim("exp", (y,), Float64), y, [], float("-inf"), 0.0)
+  # Finite shift x + y preserves +inf / -inf symbolically for finite parameter a.
+  assert _prove_nonfinite_identity_preservation(
+    [], ops.prim("add", (a, y), Float64), y, [a], float("inf"), float("inf")
+  )
+  assert _prove_nonfinite_identity_preservation(
+    [], ops.prim("add", (a, y), Float64), y, [a], float("-inf"), float("-inf")
+  )
+
+
+def test_preserves_identity_rejects_overflowing_finite_intermediates():
+  """Finite-parameter intermediates that can overflow in Float32/Float64 (e.g. a*a, a+a,
+  2*a, narrowing cast) must NOT prove preserves_identity on ±inf identities (#888)."""
+  from parakeet.ndtypes import Float32
+
+  for fty in (Float32, Float64):
+    x = ir.Var("x", fty)
+    a = ir.Var("a", fty)
+    f_min = _prim_fold("min", fty)
+    f_max = _prim_fold("max", fty)
+
+    # Simple finite shift x - a and x + a remain sound in IEEE 754: (+inf) - finite == +inf.
+    for op in ("add", "sub"):
+      for fld in (f_min, f_max):
+        law_simple = infer_homomorphism_ir(ops.prim(op, (x, a), fty), x, fld, fld, fty, fty)
+        assert law_simple is not None and law_simple.preserves_identity is True
+
+    # Overflowing finite intermediates: a*a, a+a, 2.0*a can reach +inf for finite a near finfo.max,
+    # making (+inf) - (+inf) = NaN!
+    for bad_shift in (
+      ops.prim("mul", (a, a), fty),
+      ops.prim("add", (a, a), fty),
+      ops.prim("mul", (ir.Const(2.0, fty), a), fty),
+    ):
+      expr = ops.prim("sub", (x, bad_shift), fty)
+      law_min = infer_homomorphism_ir(expr, x, f_min, f_min, fty, fty)
+      assert law_min is not None and law_min.preserves_identity is False
+      law_max = infer_homomorphism_ir(expr, x, f_max, f_max, fty, fty)
+      assert law_max is not None and law_max.preserves_identity is False
+
+  # Narrowing cast Float64 -> Float32 can overflow finite Float64 to ±inf; widening Float32 -> Float64 cannot.
+  from parakeet.transforms.algebraic_properties import _prove_nonfinite_identity_preservation
+
+  x32 = ir.Var("x32", Float32)
+  a64 = ir.Var("a64", Float64)
+  f_min32 = _prim_fold("min", Float32)
+  narrow_expr = ops.prim("sub", (x32, ir.Cast(a64, Float32)), Float32)
+  law_narrow = infer_homomorphism_ir(narrow_expr, x32, f_min32, f_min32, Float32, Float32)
+  assert law_narrow is None or law_narrow.preserves_identity is False
+  assert not _prove_nonfinite_identity_preservation([], narrow_expr, x32, [a64], float("inf"), float("inf"))
+
+  x64 = ir.Var("x64", Float64)
+  a32 = ir.Var("a32", Float32)
+  widen_expr = ops.prim("sub", (x64, ir.Cast(a32, Float64)), Float64)
+  assert _prove_nonfinite_identity_preservation([], widen_expr, x64, [a32], float("inf"), float("inf"))
+
+  # Local Assign intermediate in body_stmts that overflows (shift = a * a; x - shift) is also rejected.
+  shift_v = ir.Var("shift", Float64)
+  f_min64 = _prim_fold("min", Float64)
+  law_body = infer_homomorphism_ir(
+    ops.prim("sub", (x64, shift_v), Float64),
+    x64,
+    f_min64,
+    f_min64,
+    Float64,
+    Float64,
+    body_stmts=[ir.Assign(shift_v, ops.prim("mul", (a64, a64), Float64))],
+  )
+  assert law_body is not None and law_body.preserves_identity is False
+
+  # Constant overflow in Float32: 1e20 * 1e20 overflows Float32 to +inf (even though finite in Float64).
+  c32 = ir.Const(1e20, Float32)
+  const_over = ops.prim("sub", (x32, ops.prim("mul", (c32, c32), Float32)), Float32)
+  law_c32 = infer_homomorphism_ir(const_over, x32, f_min32, f_min32, Float32, Float32)
+  assert law_c32 is not None and law_c32.preserves_identity is False
+
+
+def test_homomorphism_rewrite_preserves_nested_dependencies_and_errors():
+  """Reduction homomorphism rewrite must retain transitive defs for kept nested reductions
+  and refuse to discard nested reductions with observable errors (#887)."""
+  from parakeet.transforms.algebraic_rewrites import _make_prim_fold, _push_homomorphisms
+  from parakeet.transforms.lowering import lower
+  from parakeet.transforms.verify import verify
+
+  # 1. Retained nested reduction depends on local Assign(tmp, not(x)): must keep tmp in order and verify.
+  x, tmp = ir.Var("x", Bool), ir.Var("tmp", Bool)
+  scope = ir.Scope("outer")
+  inner = _make_prim_fold("or", Bool)
+  inner.value = tmp
+  inner.init = ir.Const(False, Bool)
+  nested = ir.IndexReduce((ops.ONE,), (ir.Var("j", ops.I),), [], [inner], ir.Scope("inner"), scope)
+  outer = _make_prim_fold("and", Bool)
+  outer.value = ops.prim("not", (inner.result,), Bool)
+  outer.init = ir.Const(True, Bool)
+  body = [ir.Assign(tmp, ops.prim("not", (x,), Bool)), nested]
+  red = ir.IndexReduce((ops.ONE,), (ir.Var("i", ops.I),), body, [outer], scope, ir.Scope("fn"))
+  fn_dep = ir.Function("probe_dep", [x], [red], [outer.result], red.home)
+  verify(fn_dep)
+  assert _push_homomorphisms(fn_dep, None)
+  verify(fn_dep)
+  # Ensure tmp assignment still precedes nested inside the rewritten outer reduction.
+  rewritten_red = fn_dep.body[0]
+  assert isinstance(rewritten_red, ir.IndexReduce)
+  tmp_pos = next(i for i, st in enumerate(rewritten_red.body) if isinstance(st, ir.Assign) and st.var is tmp)
+  nested_pos = next(i for i, st in enumerate(rewritten_red.body) if st is nested)
+  assert tmp_pos < nested_pos
+
+  # 2. Unused nested reduction has empty error (ValueError): must NOT discard its observable check.
+  def _make_err_fn():
+    xv = ir.Var("x", Bool)
+    sc = ir.Scope("outer")
+    inn = _make_prim_fold("max", Float64)
+    inn.value = ir.Const(1.0, Float64)
+    inn.empty = ir.ErrorInfo("ValueError", "empty")
+    nst = ir.IndexReduce((ops.ZERO,), (ir.Var("j", ops.I),), [], [inn], ir.Scope("inner"), sc)
+    out = _make_prim_fold("and", Bool)
+    out.value = ops.prim("not", (xv,), Bool)
+    out.init = ir.Const(True, Bool)
+    rd = ir.IndexReduce((ops.ONE,), (ir.Var("i", ops.I),), [nst], [out], sc, ir.Scope("fn"))
+    return ir.Function("probe_err", [xv], [rd], [out.result], rd.home)
+
+  fn_ref = _make_err_fn()
+  verify(fn_ref)
+  lower(fn_ref)
+  ref_checks = [s.err.fmt for s in ir.walk_stmts(fn_ref.body) if isinstance(s, ir.Check)]
+  assert ref_checks == ["empty"]
+
+  fn_opt = _make_err_fn()
+  verify(fn_opt)
+  assert not _push_homomorphisms(fn_opt, None)
+  verify(fn_opt)
+  lower(fn_opt)
+  verify(fn_opt)
+  opt_checks = [s.err.fmt for s in ir.walk_stmts(fn_opt.body) if isinstance(s, ir.Check)]
+  assert opt_checks == ref_checks
+
+
+def test_checked_homomorphism_rewrite_rejects_mutated_candidates_and_stale_epoch():
+  """Mutating just the candidate initializer, result binding, operand order, nonempty guard,
+  exactness mode, or AnalysisContext epoch must be rejected even with a genuine source law (#849)."""
+  from dataclasses import replace
+
+  from parakeet.transforms.algebraic_properties import _analyze_associative_fold, _infer_homomorphism_from_folds
+  from parakeet.transforms.algebraic_rewrites import (
+    _build_homomorphism_candidate,
+    check_homomorphism_rewrite,
+  )
+  from parakeet.transforms.analysis_context import AnalysisContext
+
+  x = ir.Var("x", Bool)
+  n_var = ir.Var("n", ops.I)
+  fold_out = _prim_fold("and", Bool)
+  fold_out.value = ops.prim("not", (x,), Bool)
+  fold_out.init = ir.Const(True, Bool)
+  fold_in = _prim_fold("or", Bool)
+  red = ir.IndexReduce((n_var,), (ir.Var("i", ops.I),), [], [fold_out], ir.Scope("r"), ir.Scope("f"))
+  fn = ir.Function("checked_hom", [x, n_var], [red], [fold_out.result], red.home)
+  ctx = AnalysisContext(fn)
+
+  with ctx.activate():
+    src = _analyze_associative_fold(fold_in)
+    dst = _analyze_associative_fold(fold_out)
+    assert src is not None and dst is not None
+    y = ir.Var("y", Bool)
+    f_expr = ops.prim("not", (y,), Bool)
+    hom = _infer_homomorphism_from_folds(f_expr, y, src, dst, Bool, Bool)
+    assert hom is not None
+    cand = _build_homomorphism_candidate(
+      red,
+      fold_out,
+      fold_in,
+      f_expr,
+      y,
+      x,
+      False,
+      src[1],
+      dst[1],
+      hom,
+      ir.Const(False, Bool),
+      None,
+      False,
+    )
+    misses_before = ctx.stats["law_cache_misses"]
+    hits_before = ctx.stats["law_cache_hits"]
+
+    # 1. Valid candidate passes with zero additional law-cache lookups.
+    ok_res = check_homomorphism_rewrite(cand, fast_math=False)
+    assert ok_res.ok and ok_res.status == "proven"
+    assert ctx.stats["law_cache_misses"] == misses_before
+    assert ctx.stats["law_cache_hits"] == hits_before
+
+    # 2. Mutated initializer (True instead of False for 'or') -> refuted.
+    bad_init_fold = replace(cand.proposed_reduce.folds[0], init=ir.Const(True, Bool))
+    bad_init_red = replace(cand.proposed_reduce, folds=[bad_init_fold])
+    r_init = check_homomorphism_rewrite(replace(cand, proposed_reduce=bad_init_red), fast_math=False)
+    assert r_init.status == "refuted" and "initializer" in r_init.reason
+
+    # 3. Mutated result binding (wrong target var in post-assignment) -> refuted.
+    wrong_res = ir.Var("wrong_out", Bool)
+    bad_post = ir.Assign(wrong_res, cand.proposed_post.value)
+    r_bind = check_homomorphism_rewrite(replace(cand, proposed_post=bad_post), fast_math=False)
+    assert r_bind.status == "refuted" and "result" in r_bind.reason
+
+    # 4. Mutated combiner operand order on non-commutative associative combiner (select-second vs select-first) -> refuted.
+    a1, b1, r1 = ir.Var("a1", Int64), ir.Var("b1", Int64), ir.Var("r1", Int64)
+    # Non-commutative associative combiner: f(a, b) = b (right projection)
+    nc_in = ir.Fold(r1, a1, a1, b1, [], b1, None, "last", None)
+    a2, b2, r2 = ir.Var("a2", Int64), ir.Var("b2", Int64), ir.Var("r2", Int64)
+    nc_out = ir.Fold(r2, a2, a2, b2, [], b2, None, "last", None)
+    xi = ir.Var("xi", Int64)
+    yi = ir.Var("yi", Int64)
+    fi = ops.prim("neg", (yi,), Int64)
+    nc_out.value = ops.prim("neg", (xi,), Int64)
+    nc_red = ir.IndexReduce((n_var,), (ir.Var("j", ops.I),), [], [nc_out], ir.Scope("r2"), ir.Scope("f2"))
+    nc_src = _analyze_associative_fold(nc_in)
+    nc_dst = _analyze_associative_fold(nc_out)
+    assert nc_src is not None and nc_dst is not None
+    nc_hom = _infer_homomorphism_from_folds(fi, yi, nc_src, nc_dst, Int64, Int64)
+    assert nc_hom is not None
+    nc_cand = _build_homomorphism_candidate(
+      nc_red, nc_out, nc_in, fi, yi, xi, True, nc_src[1], nc_dst[1], nc_hom, None, None, False
+    )
+    assert check_homomorphism_rewrite(nc_cand, fast_math=False).ok
+    # Swap combiner result from b -> a (left projection instead of right projection!)
+    pf = nc_cand.proposed_reduce.folds[0]
+    swapped_fold = replace(pf, combined=pf.a)
+    swapped_red = replace(nc_cand.proposed_reduce, folds=[swapped_fold])
+    r_swap = check_homomorphism_rewrite(replace(nc_cand, proposed_reduce=swapped_red), fast_math=False)
+    assert r_swap.status == "refuted" and "combiner" in r_swap.reason
+
+    # 5. Dropped or constant-false empty-reduction guard on dynamic-shape guarded rewrite -> refuted (#889).
+    cand_guarded = replace(cand, needs_nonempty_guard=True)
+    r_guard = check_homomorphism_rewrite(cand_guarded, fast_math=False)
+    assert r_guard.status == "refuted" and "guard" in r_guard.reason
+
+    guarded = _build_homomorphism_candidate(
+      red, fold_out, fold_in, f_expr, y, x, False, src[1], dst[1], hom, ir.Const(False, Bool), None, True
+    )
+    assert check_homomorphism_rewrite(guarded, fast_math=False).ok
+    g_post = guarded.proposed_post
+    bad_guard_val = ir.Prim("select", (ir.Const(False, Bool), *g_post.value.args[1:]), Bool)
+    r_false_guard = check_homomorphism_rewrite(
+      replace(guarded, proposed_post=replace(g_post, value=bad_guard_val)), fast_math=False
+    )
+    assert r_false_guard.status == "refuted" and "guard" in r_false_guard.reason
+
+    # 6. Newly introduced failing Check in proposed pre or body -> refuted (#889).
+    boom = ir.Check(ir.Const(False, Bool), ir.ErrorInfo("ValueError", "extra"))
+    r_pre_check = check_homomorphism_rewrite(
+      replace(cand, proposed_reduce=replace(cand.proposed_reduce, pre=[boom])), fast_math=False
+    )
+    assert r_pre_check.status == "refuted" and "pre" in r_pre_check.reason
+
+    r_body_check = check_homomorphism_rewrite(
+      replace(cand, proposed_reduce=replace(cand.proposed_reduce, body=[boom, *cand.proposed_reduce.body])),
+      fast_math=False,
+    )
+    assert r_body_check.status == "refuted" and "body" in r_body_check.reason
+
+    # 7. Relaxed exactness (FP_RESCALED) rejected under fast_math=False -> refuted.
+    rescaled_hom = replace(hom, exactness=Exactness.FP_RESCALED)
+    r_fm = check_homomorphism_rewrite(replace(cand, hom=rescaled_hom), fast_math=False)
+    assert r_fm.status == "refuted" and "fast_math" in r_fm.reason
+
+    # 8. Stale AnalysisContext mutation epoch -> unknown (never commits stale proof).
+    ctx.notify_expr_changed(red)
+    r_stale = check_homomorphism_rewrite(cand, fast_math=False)
+    assert r_stale.status == "unknown" and "epoch" in r_stale.reason
