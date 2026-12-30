@@ -1974,6 +1974,12 @@ Misspelled attribute names raise <code>AttributeError</code> listing every valid
 <td>Extra C compiler flags</td>
 </tr>
 <tr>
+<td><code>portable</code></td>
+<td><code>False</code></td>
+<td><code>PARAKEET_PORTABLE</code></td>
+<td>Omit <code>-march=native</code> / <code>-mcpu=native</code> so compiled binaries stay portable across heterogeneous CPUs sharing a cache</td>
+</tr>
+<tr>
 <td><code>opt_level</code></td>
 <td><code>3</code></td>
 <td>–</td>
@@ -2061,7 +2067,13 @@ Misspelled attribute names raise <code>AttributeError</code> listing every valid
 </table>
 <p>Default cache locations: <code>~/Library/Caches/parakeet</code> (macOS),
 <code>$XDG_CACHE_HOME/parakeet</code> or <code>~/.cache/parakeet</code> (Linux),
-<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows). The cache is organized into two
+<code>%LOCALAPPDATA%\parakeet\Cache</code> (Windows). If the default cache mount is
+read-only or mounted <code>noexec</code>, Parakeet automatically tries alternate writable
+executable directories (<code>$XDG_RUNTIME_DIR/parakeet</code>, <code>$TMPDIR</code>, and <code>/dev/shm</code>
+on Linux) before raising <code>BackendUnavailable</code>. Cache digests include the
+compiler, flags, host platform, architecture, <code>libc</code>, and resolved native CPU
+ISA so heterogeneous nodes sharing an NFS cache do not collide. The cache is
+organized into two
 namespaces: <code>core/</code> (runtime libraries, precompiled headers, <code>-O3</code> support
 objects, core GPU binaries, and Tier-1 <code>@core_op</code> binaries under
 <code>core/core_ops/</code>) and <code>user/</code> (compiled user <code>@par.jit</code> modules, canonical CPU
