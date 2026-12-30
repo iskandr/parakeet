@@ -21070,7 +21070,7 @@ distance matrix.</p>
         <p>1D digital IIR/FIR linear filter <code>a[0]*y[n] = sum(b[k]*x[n-k]) - sum(a[k]*y[n-k])</code>.</p>
 <p>For 1st-order IIR filters (<code>len(a) == 2, len(b) == 1</code>), emits a canonical
 affine recurrence <code>s = decay * s + gain * x[t]</code> that automatically triggers
-Parakeet's chunkwise parallel affine prefix scan across all CPU cores.</p>
+Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.</p>
 
 
     </div>
