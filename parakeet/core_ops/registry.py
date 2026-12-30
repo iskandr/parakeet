@@ -112,6 +112,20 @@ def _normalize_prewarm_target(raw_target: Any) -> str:
   return tgt
 
 
+_PARAKEET_PKG_ROOT = Path(__file__).resolve().parent.parent
+
+
+@dataclass(frozen=True)
+class _SourceAnchor:
+  """Source location span of one fingerprinted Python function in deterministic traversal order (#890)."""
+
+  qualname: str
+  name: str
+  filename: str
+  firstlineno: int
+  endlineno: int
+
+
 @dataclass(frozen=True)
 class _DepFingerprint:
   """Transitive dependency digest and cacheability assessment for a callable."""
@@ -120,6 +134,7 @@ class _DepFingerprint:
   trackable: bool
   globals_map: dict[int, tuple[str, str | None]]
   visited_fn_ids: frozenset[int]
+  source_anchors: tuple[_SourceAnchor, ...] = ()
 
 
 def _is_known_module_name(mod_name: str | None) -> bool:
@@ -327,6 +342,7 @@ def _fingerprint_callable_deps(root: Any) -> _DepFingerprint:
   memo: dict[tuple[int, bool], tuple[str, bool]] = {}
   globals_map: dict[int, tuple[str, str | None]] = {}
   visited_fn_ids: set[int] = set()
+  source_anchors: list[_SourceAnchor] = []
 
   raw_root = root.fn if getattr(root, "__parakeet_core_op__", False) else getattr(root, "__parakeet_fn__", root)
   if isinstance(raw_root, pytypes.FunctionType):
@@ -372,8 +388,33 @@ def _fingerprint_callable_deps(root: Any) -> _DepFingerprint:
       try:
         fn_src = get_source(fn)
         fn_node = fn_src.node
+        base_ln = int(getattr(fn_node, "lineno", fn.__code__.co_firstlineno))
+        end_ln = int(getattr(fn_node, "end_lineno", base_ln) or base_ln)
+        source_anchors.append(
+          _SourceAnchor(
+            qualname=str(fn.__qualname__),
+            name=str(fn_src.name),
+            filename=str(fn_src.filename),
+            firstlineno=base_ln,
+            endlineno=end_ln,
+          )
+        )
         h.update(b"ast\0")
         h.update(ast.dump(fn_node, include_attributes=False).encode("utf-8"))
+        # Hash relative intra-function line/column spans so moving a function across files/lines
+        # still hits disk cache (and rebinds accurately via _SourceAnchor), while intra-function
+        # formatting/line-offset edits invalidate stale line numbers (#890).
+        rel_spans = [
+          (
+            (n.lineno - base_ln) if hasattr(n, "lineno") else None,
+            getattr(n, "col_offset", None),
+            (n.end_lineno - base_ln) if hasattr(n, "end_lineno") and n.end_lineno is not None else None,
+            getattr(n, "end_col_offset", None),
+          )
+          for n in ast.walk(fn_node)
+        ]
+        h.update(b"\0rel_spans\0")
+        h.update(repr(rel_spans).encode("utf-8"))
         h.update(b"\0")
       except (UnsupportedError, OSError, TypeError, SyntaxError):
         # Cannot reliably inspect source/AST -> decline persistent disk reuse.
@@ -675,6 +716,7 @@ def _fingerprint_callable_deps(root: Any) -> _DepFingerprint:
     trackable=root_ok,
     globals_map=globals_map,
     visited_fn_ids=frozenset(visited_fn_ids),
+    source_anchors=tuple(source_anchors),
   )
 
 
@@ -858,10 +900,50 @@ def _deserialize_results_plan(data: list[list]) -> list[tuple]:
   return out
 
 
-def _serialize_loc(loc: SourceLocation | None) -> dict[str, Any] | None:
+def _match_source_anchor(loc: SourceLocation, anchors: Sequence[_SourceAnchor]) -> int | None:
+  """Return the narrowest matching anchor index for ``loc``, or ``None``."""
+  best_idx: int | None = None
+  best_rank: tuple[int, int] | None = None
+  for idx, a in enumerate(anchors):
+    if a.filename == loc.filename and a.firstlineno <= loc.lineno <= a.endlineno:
+      # Prefer exact function name match, then tightest span (handles nested functions cleanly).
+      rank = (0 if a.name == loc.function else 1, a.endlineno - a.firstlineno)
+      if best_rank is None or rank < best_rank:
+        best_rank = rank
+        best_idx = idx
+  return best_idx
+
+
+def _serialize_loc(loc: SourceLocation | None, source_anchors: Sequence[_SourceAnchor] = ()) -> dict[str, Any] | None:
   if loc is None:
     return None
+  anchor_idx = _match_source_anchor(loc, source_anchors)
+  if anchor_idx is not None:
+    a = source_anchors[anchor_idx]
+    return {
+      "kind": "anchor",
+      "anchor": anchor_idx,
+      "anchor_qualname": a.qualname,
+      "rel_lineno": int(loc.lineno) - a.firstlineno,
+      "col": int(loc.col),
+      "end_col": None if loc.end_col is None else int(loc.end_col),
+      "function": str(loc.function),
+    }
+  try:
+    resolved = Path(loc.filename).resolve()
+    if resolved.is_relative_to(_PARAKEET_PKG_ROOT):
+      return {
+        "kind": "pkg",
+        "pkg_rel": str(resolved.relative_to(_PARAKEET_PKG_ROOT)),
+        "lineno": int(loc.lineno),
+        "col": int(loc.col),
+        "end_col": None if loc.end_col is None else int(loc.end_col),
+        "function": str(loc.function),
+      }
+  except (OSError, ValueError):
+    pass
   return {
+    "kind": "unmapped",
     "filename": str(loc.filename),
     "lineno": int(loc.lineno),
     "col": int(loc.col),
@@ -870,39 +952,85 @@ def _serialize_loc(loc: SourceLocation | None) -> dict[str, Any] | None:
   }
 
 
-def _deserialize_loc(raw_loc: dict[str, Any] | None) -> SourceLocation | None:
+def _deserialize_loc(
+  raw_loc: dict[str, Any] | None, active_anchors: Sequence[_SourceAnchor] = ()
+) -> tuple[SourceLocation | None, bool]:
   if raw_loc is None:
-    return None
-  return SourceLocation(
-    filename=str(raw_loc["filename"]),
-    lineno=int(raw_loc["lineno"]),
-    col=int(raw_loc.get("col", 0)),
-    end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
-    function=str(raw_loc.get("function", "?")),
-  )
+    return None, True
+  kind = raw_loc.get("kind")
+  if kind == "anchor":
+    idx = int(raw_loc["anchor"])
+    if idx < 0 or idx >= len(active_anchors):
+      return None, False
+    a = active_anchors[idx]
+    if a.qualname != raw_loc.get("anchor_qualname"):
+      return None, False
+    new_lineno = a.firstlineno + int(raw_loc["rel_lineno"])
+    if new_lineno < a.firstlineno or new_lineno > a.endlineno:
+      return None, False
+    return (
+      SourceLocation(
+        filename=a.filename,
+        lineno=new_lineno,
+        col=int(raw_loc.get("col", 0)),
+        end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
+        function=str(raw_loc.get("function", a.name)),
+      ),
+      True,
+    )
+  if kind == "pkg":
+    pkg_rel = raw_loc.get("pkg_rel")
+    if not isinstance(pkg_rel, str):
+      return None, False
+    return (
+      SourceLocation(
+        filename=str(_PARAKEET_PKG_ROOT / pkg_rel),
+        lineno=int(raw_loc["lineno"]),
+        col=int(raw_loc.get("col", 0)),
+        end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
+        function=str(raw_loc.get("function", "?")),
+      ),
+      True,
+    )
+  # Unmapped or legacy absolute locations cannot be safely remapped across relocated sources (#890).
+  return None, False
 
 
-def _serialize_errors(errors: Sequence[ir.ErrorInfo]) -> list[dict[str, Any]]:
+def _serialize_errors(
+  errors: Sequence[ir.ErrorInfo], source_anchors: Sequence[_SourceAnchor] = ()
+) -> list[dict[str, Any]]:
   out: list[dict[str, Any]] = []
   for err in errors:
     entry: dict[str, Any] = {
       "exc": str(err.exc),
       "fmt": str(err.fmt),
-      "loc": _serialize_loc(err.loc),
+      "loc": _serialize_loc(err.loc, source_anchors),
     }
     if err.context_locs:
-      entry["context_locs"] = [loc_d for loc in err.context_locs if (loc_d := _serialize_loc(loc)) is not None]
+      entry["context_locs"] = [
+        loc_d for loc in err.context_locs if (loc_d := _serialize_loc(loc, source_anchors)) is not None
+      ]
     out.append(entry)
   return out
 
 
-def _deserialize_errors(data: list[dict[str, Any]]) -> tuple[ir.ErrorInfo, ...]:
+def _deserialize_errors(
+  data: list[dict[str, Any]], active_anchors: Sequence[_SourceAnchor] = ()
+) -> tuple[ir.ErrorInfo, ...] | None:
   out: list[ir.ErrorInfo] = []
   for item in data:
-    loc = _deserialize_loc(item.get("loc"))
+    loc, ok = _deserialize_loc(item.get("loc"), active_anchors)
+    if not ok:
+      return None
     raw_ctx = item.get("context_locs") or ()
-    ctx_locs = tuple(cl for raw_cl in raw_ctx if (cl := _deserialize_loc(raw_cl)) is not None)
-    out.append(ir.ErrorInfo(exc=str(item["exc"]), fmt=str(item["fmt"]), loc=loc, context_locs=ctx_locs))
+    ctx_list: list[SourceLocation] = []
+    for raw_cl in raw_ctx:
+      cl, cl_ok = _deserialize_loc(raw_cl, active_anchors)
+      if not cl_ok:
+        return None
+      if cl is not None:
+        ctx_list.append(cl)
+    out.append(ir.ErrorInfo(exc=str(item["exc"]), fmt=str(item["fmt"]), loc=loc, context_locs=tuple(ctx_list)))
   return tuple(out)
 
 
@@ -1335,6 +1463,8 @@ class CompiledCoreOp:
     implicit_specs: Sequence[CoreOpImplicitSpec] = (),
     spec=None,
     backend=None,
+    source_anchors: Sequence[_SourceAnchor] = (),
+    serialized_errors: list[dict[str, Any]] | None = None,
   ) -> None:
     self.cache_key = cache_key
     self.lib_path = lib_path
@@ -1357,6 +1487,10 @@ class CompiledCoreOp:
     self.implicit_specs: tuple[CoreOpImplicitSpec, ...] = tuple(implicit_specs)
     self.spec = spec
     self.backend = backend
+    self.source_anchors: tuple[_SourceAnchor, ...] = tuple(source_anchors)
+    self._serialized_errors: list[dict[str, Any]] = (
+      list(serialized_errors) if serialized_errors is not None else _serialize_errors(self.errors, self.source_anchors)
+    )
     self._gpu_invoke_py = None
     self._trampoline = None
 
@@ -1513,7 +1647,9 @@ class CompiledCoreOp:
     else:
       rc = int(self.entry(ia, fa, io, fo, eo))
     if rc != 0:
-      live_errors = getattr(self.spec.module, "errors", self.errors) if self.spec is not None else self.errors
+      live_errors = (
+        self.errors if self.errors else (getattr(self.spec.module, "errors", ()) if self.spec is not None else ())
+      )
       raise decode_runtime_error(f"core_op_{self.cache_key.op_id}", live_errors, eo)
 
     res_iter = iter(self.results_plan)
@@ -1579,8 +1715,42 @@ class CoreOpCache:
     with self._lock:
       self._mem.clear()
 
+  def _rebind_compiled_errors(
+    self, compiled: CompiledCoreOp, active_anchors: Sequence[_SourceAnchor]
+  ) -> CompiledCoreOp | None:
+    active_t = tuple(active_anchors)
+    if compiled.source_anchors == active_t:
+      return compiled
+    rebound = _deserialize_errors(compiled._serialized_errors, active_t)
+    if rebound is None:
+      return None
+    return CompiledCoreOp(
+      cache_key=compiled.cache_key,
+      lib_path=compiled.lib_path,
+      lib=compiled.lib,
+      n_ia=compiled.n_ia,
+      n_fa=compiled.n_fa,
+      n_io=compiled.n_io,
+      n_fo=compiled.n_fo,
+      params_plan=compiled.params_plan,
+      results_plan=compiled.results_plan,
+      result_spec=compiled.result_spec,
+      backend_kind=compiled.backend_kind,
+      errors=rebound,
+      implicit_specs=compiled.implicit_specs,
+      spec=compiled.spec,
+      backend=compiled.backend,
+      source_anchors=active_t,
+      serialized_errors=compiled._serialized_errors,
+    )
+
   def _try_load_disk(
-    self, core_dir: Path, key: CoreOpKey, tc: toolchain.Toolchain, op: CoreOp
+    self,
+    core_dir: Path,
+    key: CoreOpKey,
+    tc: toolchain.Toolchain,
+    op: CoreOp,
+    active_anchors: Sequence[_SourceAnchor] = (),
   ) -> CompiledCoreOp | None:
     meta_path = core_dir / f"{key.filename_stem}.meta.json"
     lib_path = core_dir / f"{key.filename_stem}{tc.ext}"
@@ -1600,7 +1770,9 @@ class CoreOpCache:
       # GPU core ops with device kernels require live KernelPlan objects from CModule.
       if meta.get("has_gpu_kernels", False):
         return None
-      errors = _deserialize_errors(meta["errors"])
+      errors = _deserialize_errors(meta["errors"], active_anchors)
+      if errors is None:
+        return None
       implicit_specs = _deserialize_implicit_specs(meta["implicit_specs"])
       lib = toolchain.load(lib_path)
       compiled = CompiledCoreOp(
@@ -1617,6 +1789,8 @@ class CoreOpCache:
         backend_kind=str(meta["backend_kind"]),
         errors=errors,
         implicit_specs=implicit_specs,
+        source_anchors=active_anchors,
+        serialized_errors=meta["errors"],
       )
       if not compiled.validate_implicits(op):
         return None
@@ -1641,7 +1815,7 @@ class CoreOpCache:
       "params_plan": _serialize_params_plan(compiled.params_plan),
       "results_plan": _serialize_results_plan(compiled.results_plan),
       "result_spec": _serialize_result_spec(compiled.result_spec),
-      "errors": _serialize_errors(compiled.errors),
+      "errors": compiled._serialized_errors,
       "implicit_specs": _serialize_implicit_specs(compiled.implicit_specs),
       "has_gpu_kernels": bool(has_gpu_kernels),
     }
@@ -1713,11 +1887,13 @@ class CoreOpCache:
       if allow_disk:
         hit = self._mem.get(mem_key)
         if hit is not None and hit.lib_path.is_file() and hit.validate_implicits(op):
-          if count_event:
-            record_core_op_event("hit")
-          return hit
+          rebound_hit = self._rebind_compiled_errors(hit, dep.source_anchors)
+          if rebound_hit is not None:
+            if count_event:
+              record_core_op_event("hit")
+            return rebound_hit
 
-        disk_hit = self._try_load_disk(core_dir, key, tc, op)
+        disk_hit = self._try_load_disk(core_dir, key, tc, op, dep.source_anchors)
         if disk_hit is not None:
           self._mem[mem_key] = disk_hit
           if count_event:
@@ -1796,6 +1972,7 @@ class CoreOpCache:
         implicit_specs=implicit_specs,
         spec=spec,
         backend=backend,
+        source_anchors=dep.source_anchors,
       )
       if should_persist:
         has_gpu_kernels = bool(dev is not None and any(k.device is not None for k in module.kernels))

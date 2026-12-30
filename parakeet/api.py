@@ -40,6 +40,19 @@ _U64 = 2**64
 _I63 = 2**63
 _INT64_MIN, _INT64_MAX = -(2**63), 2**63 - 1
 _UNBOUND = object()
+
+
+def _run_with_fixups(spec, leaves, fixups):
+  """Run ``spec._run(leaves)`` and always flush writeback ``fixups`` even on exception (#886)."""
+  try:
+    return spec._run(leaves)
+  finally:
+    if fixups:
+      for original, converted in fixups:
+        if original.flags.writeable:
+          np.copyto(original, converted, casting="unsafe")
+
+
 _PYTHON_FALLBACK = object()
 _TORCH_STREAM_FNS: tuple | None = None
 _CUDA_AUTO_FNS: tuple | None = None
@@ -2437,12 +2450,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       spec, leaves, fixups = self._prepare(args, {}, backend_name, allow_fallback=True)
       if fixups is _PYTHON_FALLBACK:
         return self.fn(*args)
-      result = spec._run(leaves)
-      if fixups:
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-      return result
+      return _run_with_fixups(spec, leaves, fixups)
     backend_name = backend_kw or self.backend or config.backend
     if any(type(a).__name__ == "ArrowStreamSource" and type(a).__module__ == "parakeet.arrow" for a in args) or any(
       type(v).__name__ == "ArrowStreamSource" and type(v).__module__ == "parakeet.arrow" for v in kwargs.values()
@@ -2474,12 +2482,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     spec, leaves, fixups = self._prepare(args, kwargs, backend_name, allow_fallback=True)
     if fixups is _PYTHON_FALLBACK:
       return self.fn(*args, **kwargs)
-    result = spec._run(leaves)
-    if fixups:
-      for original, converted in fixups:
-        if original.flags.writeable:
-          np.copyto(original, converted, casting="unsafe")
-    return result
+    return _run_with_fixups(spec, leaves, fixups)
 
   def _prepare(
     self,

@@ -5423,7 +5423,7 @@ def _unflatten_runtime_result(template: Any, leaves: list[Any]) -> Any:
 
 
 def _run_chunk_direct(jfn, chunk_args: tuple, backend_name: str):
-  from ..api import _PYTHON_FALLBACK
+  from ..api import _PYTHON_FALLBACK, _run_with_fixups
 
   prev = getattr(_stream_state, "active", False)
   _stream_state.active = True
@@ -5431,11 +5431,7 @@ def _run_chunk_direct(jfn, chunk_args: tuple, backend_name: str):
     spec, leaves, fixups = jfn._prepare(chunk_args, {}, backend_name, allow_fallback=True)
     if fixups is _PYTHON_FALLBACK:
       return jfn.fn(*chunk_args)
-    res = spec._run(leaves)
-    for original, converted in fixups:
-      if original.flags.writeable:
-        np.copyto(original, converted, casting="unsafe")
-    return res
+    return _run_with_fixups(spec, leaves, fixups)
   finally:
     _stream_state.active = prev
 
@@ -6316,7 +6312,7 @@ def run_with_vram_budget(
     ``cuMemGetInfo`` between chunks in ``auto_mode`` to adapt to external VRAM pressure.
   - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
   """
-  from ..api import _PYTHON_FALLBACK
+  from ..api import _PYTHON_FALLBACK, _run_with_fixups
 
   call_kwargs = dict(kwargs) if kwargs else {}
   if getattr(_stream_state, "active", False):
@@ -6325,11 +6321,7 @@ def run_with_vram_budget(
     spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
     if fixups is _PYTHON_FALLBACK:
       return jfn.fn(*args, **call_kwargs)
-    res = spec._run(leaves)
-    for original, converted in fixups:
-      if original.flags.writeable:
-        np.copyto(original, converted, casting="unsafe")
-    return res
+    return _run_with_fixups(spec, leaves, fixups)
 
   free_vram = 0
   total_vram = 0
@@ -6351,35 +6343,19 @@ def run_with_vram_budget(
           budget = max(1, int(free_vram * 0.80))
           if cached_peak <= budget:
             _record_cached_direct_plan(spec, leaf_key, backend_name, cached_peak, budget, free_vram, total_vram)
-            res = spec._run(leaves)
-            for original, converted in fixups:
-              if original.flags.writeable:
-                np.copyto(original, converted, casting="unsafe")
-            return res
+            return _run_with_fixups(spec, leaves, fixups)
       live = _live_cuda_budget()
       if live is None:
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+        return _run_with_fixups(spec, leaves, fixups)
       budget, free_vram, total_vram = live
     else:
       free_vram, total_vram = int(info[0]), int(info[1])
       if total_vram <= 0:
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+        return _run_with_fixups(spec, leaves, fixups)
       budget = max(1, int(free_vram * 0.80))
     if cached_peak is not None and cached_peak <= budget:
       _record_cached_direct_plan(spec, leaf_key, backend_name, cached_peak, budget, free_vram, total_vram)
-      res = spec._run(leaves)
-      for original, converted in fixups:
-        if original.flags.writeable:
-          np.copyto(original, converted, casting="unsafe")
-      return res
+      return _run_with_fixups(spec, leaves, fixups)
   else:
     # Explicit strict budget: evict any idle CUDA arenas/freelist blocks before budgeting.
     _maybe_release_cuda_arenas(backend_name)
@@ -6393,11 +6369,7 @@ def run_with_vram_budget(
       spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
       if fixups is _PYTHON_FALLBACK:
         return jfn.fn(*args, **call_kwargs)
-      res = spec._run(leaves)
-      for original, converted in fixups:
-        if original.flags.writeable:
-          np.copyto(original, converted, casting="unsafe")
-      return res
+      return _run_with_fixups(spec, leaves, fixups)
     spec, leaves, fixups = jfn._prepare(args, call_kwargs, backend_name, allow_fallback=True)
     if fixups is _PYTHON_FALLBACK:
       return jfn.fn(*args, **call_kwargs)
@@ -6465,11 +6437,7 @@ def run_with_vram_budget(
         use_additional_peak=auto_mode,
       )
       try:
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+        return _run_with_fixups(spec, leaves, fixups)
       finally:
         if not auto_mode:
           _maybe_release_cuda_arenas(backend_name)
@@ -6490,11 +6458,7 @@ def run_with_vram_budget(
             use_additional_peak=True,
             pressure_history=(PressureStep.EVICT_IDLE_ARENAS,),
           )
-          res = spec._run(leaves)
-          for original, converted in fixups:
-            if original.flags.writeable:
-              np.copyto(original, converted, casting="unsafe")
-          return res
+          return _run_with_fixups(spec, leaves, fixups)
   elif auto_mode:
     needed_bytes = report.additional_peak_bytes
     if needed_bytes + full_vendor_ws <= budget:
@@ -6510,11 +6474,7 @@ def run_with_vram_budget(
       )
       if not report.unknown_allocs:
         _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws, direct_plan)
-      res = spec._run(leaves)
-      for original, converted in fixups:
-        if original.flags.writeable:
-          np.copyto(original, converted, casting="unsafe")
-      return res
+      return _run_with_fixups(spec, leaves, fixups)
     # Exceeds current free VRAM: first evict idle arenas & re-query cuMemGetInfo!
     _maybe_release_cuda_arenas(backend_name)
     live2 = _live_cuda_budget()
@@ -6534,11 +6494,7 @@ def run_with_vram_budget(
         )
         if not report.unknown_allocs:
           _record_auto_peak(spec, tuple(leaves), needed_bytes + full_vendor_ws, direct_plan)
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+        return _run_with_fixups(spec, leaves, fixups)
     if report.unknown_allocs:
       raise _budget_error(
         jfn.fn.__name__,
@@ -6565,11 +6521,7 @@ def run_with_vram_budget(
         shape_env=shape_env,
       )
       try:
-        res = spec._run(leaves)
-        for original, converted in fixups:
-          if original.flags.writeable:
-            np.copyto(original, converted, casting="unsafe")
-        return res
+        return _run_with_fixups(spec, leaves, fixups)
       finally:
         _maybe_release_cuda_arenas(backend_name)
 

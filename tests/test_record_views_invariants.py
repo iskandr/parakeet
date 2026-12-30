@@ -412,6 +412,66 @@ def test_mixed_live_ndarray_and_deferred_copy_overlap_831():
     assert act_t.tobytes() == exp_t.tobytes()
 
 
+@pytest.mark.parametrize("size", [9, 12, 16])
+@pytest.mark.parametrize("use_kwargs", [False, True])
+def test_packed_overlapping_writeback_preserved_on_exception_886(size, use_kwargs):
+  """Regression for #886: runtime exceptions flush earlier writes to packed structured spans
+  and preserve padding bytes and original exception notes across cold/warm/recovery calls."""
+
+  @par.jit(backend="c")
+  def write_then_check(a, ok):
+    a["val"][1] = 42.0
+    a["tag"][1] = 17
+    assert ok, "stop_after"
+    return a["b7"][1]
+
+  @par.jit(backend="c")
+  def check_then_write(a, ok):
+    assert ok, "stop_before"
+    a["val"][1] = 42.0
+    a["tag"][1] = 17
+    return a["b7"][1]
+
+  dt = np.dtype({"names": ["val", "b7", "tag"], "formats": ["f8", "u1", "u1"], "offsets": [0, 7, 8], "itemsize": size})
+
+  # 1. Check AFTER stores: cold and warm failures preserve exact backing bytes (including padding) and notes.
+  for _call in ("cold", "warm"):
+    act = _seeded_structured(3, dt)
+    exp = act.copy()
+    with pytest.raises(AssertionError, match="stop_after"):
+      write_then_check.fn(exp, False)
+    with pytest.raises(AssertionError, match="stop_after") as jit_exc:
+      if use_kwargs:
+        write_then_check(act, ok=False)
+      else:
+        write_then_check(act, False)
+    assert jit_exc.value.args == ("stop_after",)
+    assert getattr(jit_exc.value, "__notes__", ())
+    assert act.tobytes() == exp.tobytes()
+
+  # 2. Check BEFORE stores: cold and warm failures leave all backing bytes untouched.
+  for _call in ("cold", "warm"):
+    act = _seeded_structured(3, dt)
+    exp = act.copy()
+    with pytest.raises(AssertionError, match="stop_before"):
+      check_then_write.fn(exp, False)
+    with pytest.raises(AssertionError, match="stop_before") as jit_exc:
+      if use_kwargs:
+        check_then_write(act, ok=False)
+      else:
+        check_then_write(act, False)
+    assert getattr(jit_exc.value, "__notes__", ())
+    assert act.tobytes() == exp.tobytes()
+
+  # 3. Successful call after earlier failures commits cleanly and matches Python byte-for-byte.
+  act_ok = _seeded_structured(3, dt)
+  exp_ok = act_ok.copy()
+  got_b7 = write_then_check(act_ok, ok=True) if use_kwargs else write_then_check(act_ok, True)
+  want_b7 = write_then_check.fn(exp_ok, True)
+  assert int(got_b7) == int(want_b7)
+  assert act_ok.tobytes() == exp_ok.tobytes()
+
+
 def test_2d_subarray_single_element_and_partial_overlap_cases_831():
   """Cover 2-D transposed views, overlapping subarray fields, shape=(1,), same-dtype partial
   overlap, non-native endianness, read-only overlapping controls, and multicore backend."""
