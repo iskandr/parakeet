@@ -5858,16 +5858,30 @@ class _CBlockOwner(NativeDeviceBuffer):
 
 @lru_cache(maxsize=1)
 def _load_cublas_lt():
+  from ..errors import BackendUnavailable
+
   if not sys.platform.startswith("linux"):
-    raise OSError("cuBLASLt native dispatch requires Linux")
+    raise BackendUnavailable("cuBLASLt native dispatch requires Linux")
 
   toolkit = Path(os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or "/usr/local/cuda")
   include, library = toolkit / "include", toolkit / "lib64"
-  if not (include / "cublasLt.h").is_file() or not (library / "libcublasLt.so").is_file():
-    raise FileNotFoundError(f"cuBLASLt headers or shared library missing from {toolkit}")
-  flags = (f"-I{include}", f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
-  source = Path(__file__).with_name("cublas_lt.c").read_text()
-  return toolchain.load(toolchain.compile_shared(source, extra_flags=flags, tag="cublas_lt", namespace="core"))
+  header, lib_so = include / "cublasLt.h", library / "libcublasLt.so"
+  if not header.is_file() or not lib_so.is_file():
+    raise BackendUnavailable(f"cuBLASLt headers or shared library missing from {toolkit}")
+  try:
+    h_st, l_st = header.stat(), lib_so.stat()
+    cache_key = f"cublasLt={h_st.st_mtime_ns}:{h_st.st_size}:{l_st.st_mtime_ns}:{l_st.st_size}:{lib_so.resolve().name}"
+  except OSError:
+    cache_key = ""
+  flags = (f"-L{library}", f"-Wl,-rpath,{library}", "-lcublasLt", "-lcudart")
+  return toolchain.load_c_bridge(
+    Path(__file__).with_name("cublas_lt.c"),
+    tag="cublas_lt",
+    include_dirs=(include,),
+    required_headers=("cublasLt.h",),
+    extra_flags=flags,
+    cache_key=cache_key,
+  )
 
 
 class NativeCudaRuntime:
@@ -5889,12 +5903,12 @@ class NativeCudaRuntime:
     lib.parakeet_cu_set_lt_custom.argtypes = [ctypes.c_void_p] * 3
     if init_driver and lib.parakeet_cu_init() != 0:
       raise RuntimeError("libcuda.so.1 driver symbols unavailable")
-    from ..errors import CCompilerError
+    from ..errors import BackendUnavailable, CCompilerError
 
     self.lt_error = None
     try:
       self.lt = _load_cublas_lt()
-    except (OSError, CCompilerError) as exc:
+    except (OSError, CCompilerError, BackendUnavailable) as exc:
       self.lt, self.lt_error = None, str(exc)
     if self.lt is not None:
       lib.parakeet_cu_set_lt.argtypes = [ctypes.c_void_p] * 3

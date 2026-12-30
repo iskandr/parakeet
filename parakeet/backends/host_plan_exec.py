@@ -1199,9 +1199,9 @@ def _core_exec_dir() -> Path:
 
 
 def _executor_cache_key(tc: toolchain.Toolchain) -> str:
-  return hashlib.sha256(
-    "\0".join([HOST_PLAN_EXEC_C_SOURCE, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
-  ).hexdigest()[:24]
+  return hashlib.sha256("\0".join([HOST_PLAN_EXEC_C_SOURCE, toolchain.toolchain_fingerprint(tc)]).encode()).hexdigest()[
+    :24
+  ]
 
 
 def load_host_plan_executor(*, force_rebuild: bool = False) -> tuple[ctypes.CDLL, Path]:

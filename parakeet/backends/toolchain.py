@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import functools
 import hashlib
 import os
 import platform
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,26 +23,97 @@ from ..errors import BackendUnavailable, CCompilerError
 from . import runtime_c
 
 _lock = threading.RLock()
+_noexec_dirs: set[Path] = set()
+_c_bridges: dict[Path, ctypes.CDLL] = {}
+
+
+def _path_key(path: Path) -> Path:
+  try:
+    return path.resolve()
+  except OSError:
+    return path
+
+
+def _is_mount_noexec(path: Path) -> bool:
+  """Return True if ``path`` sits on a POSIX mount with ``ST_NOEXEC`` set."""
+  st_noexec = getattr(os, "ST_NOEXEC", 0)
+  if not st_noexec or not hasattr(os, "statvfs"):
+    return False
+  try:
+    return bool(os.statvfs(path).f_flag & st_noexec)
+  except OSError:
+    return False
+
+
+def _is_dir_marked_noexec(path: Path) -> bool:
+  key = _path_key(path)
+  with _lock:
+    if not _noexec_dirs:
+      return False
+    return key in _noexec_dirs or any(parent in _noexec_dirs for parent in key.parents)
+
+
+def _try_writable_dir(base: Path) -> bool:
+  try:
+    base.mkdir(parents=True, exist_ok=True)
+    probe = base / f".write-test-{os.getpid()}-{threading.get_ident()}"
+    probe.write_bytes(b"")
+    probe.unlink()
+    return True
+  except OSError:
+    return False
+
+
+def _candidate_cache_dirs() -> list[Path]:
+  """Ordered, deduplicated candidate cache root directories."""
+  uid = os.getuid() if hasattr(os, "getuid") else "user"
+  raw: list[Path] = []
+  if config.cache_dir:
+    raw.append(Path(config.cache_dir).expanduser())
+  if sys.platform == "darwin":
+    raw.append(Path.home() / "Library" / "Caches" / "parakeet")
+  elif os.name == "nt":
+    raw.append(Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "parakeet" / "Cache")
+  else:
+    raw.append(Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "parakeet")
+  xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+  if xdg_runtime:
+    raw.append(Path(xdg_runtime).expanduser() / "parakeet")
+  raw.append(Path(tempfile.gettempdir()) / f"parakeet-cache-{uid}")
+  if sys.platform.startswith("linux") and Path("/dev/shm").is_dir():
+    raw.append(Path("/dev/shm") / f"parakeet-cache-{uid}")
+  deduped: list[Path] = []
+  seen: set[Path] = set()
+  for p in raw:
+    key = _path_key(p)
+    if key not in seen:
+      seen.add(key)
+      deduped.append(p)
+  return deduped
 
 
 def cache_dir() -> Path:
-  if config.cache_dir:
-    base = Path(config.cache_dir).expanduser()
-  elif sys.platform == "darwin":
-    base = Path.home() / "Library" / "Caches" / "parakeet"
-  elif os.name == "nt":
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "parakeet" / "Cache"
-  else:
-    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "parakeet"
-  try:
-    base.mkdir(parents=True, exist_ok=True)
-    probe = base / f".write-test-{os.getpid()}"
-    probe.write_bytes(b"")
-    probe.unlink()
-  except OSError:
-    base = Path(tempfile.gettempdir()) / f"parakeet-cache-{os.getuid() if hasattr(os, 'getuid') else 'user'}"
-    base.mkdir(parents=True, exist_ok=True)
-  return base
+  first_writable: Path | None = None
+  marked_noexec: list[Path] = []
+  for base in _candidate_cache_dirs():
+    if _is_dir_marked_noexec(base):
+      marked_noexec.append(base)
+      continue
+    if not _try_writable_dir(base):
+      continue
+    if first_writable is None:
+      first_writable = base
+    if _is_mount_noexec(base):
+      continue
+    return base
+  if first_writable is not None:
+    return first_writable
+  for base in marked_noexec:
+    if _try_writable_dir(base):
+      return base
+  fallback = Path(tempfile.gettempdir()) / f"parakeet-cache-{os.getuid() if hasattr(os, 'getuid') else 'user'}"
+  fallback.mkdir(parents=True, exist_ok=True)
+  return fallback
 
 
 def core_cache_dir() -> Path:
@@ -136,7 +210,7 @@ def clear_cache(*, include_core: bool = False) -> int:
   n += _clear_namespace_dir(
     cdir / "user",
     file_patterns=("parakeet_*", "pk_*", "failed_*"),
-    subdirs=("cuda_cubin",),
+    subdirs=("cuda_cubin", "exec_fallback"),
   )
   # 2. Clean any legacy flat files directly in root cache_dir() while preserving subdirs (core/, user/).
   seen_root: set[Path] = set()
@@ -161,10 +235,12 @@ def clear_cache(*, include_core: bool = False) -> int:
     n += _clear_namespace_dir(
       cdir / "core",
       file_patterns=("parakeet_*", "pk_*", "failed_*", "core_op_*", "libparakeet_exec_*"),
-      subdirs=("cuda_cubin", "core_ops"),
+      subdirs=("cuda_cubin", "core_ops", "exec_fallback"),
     )
     with _lock:
       _runtimes.clear()
+      _c_bridges.clear()
+      _noexec_dirs.clear()
     api_mod = sys.modules.get("parakeet.api")
     if api_mod is not None:
       for b in list(getattr(api_mod, "_backends", {}).values()):
@@ -246,14 +322,30 @@ def _accepts(cc: tuple[str, ...], kind: str, flags: list[str]) -> bool:
       return False
 
 
+def _darwin_arch_flags(kind: str, machine: str | None = None) -> tuple[str, ...]:
+  """Return explicit ``("-arch", <machine>)`` for macOS Clang builds.
+
+  Prevents Rosetta 2 / universal2 ``dlopen`` architecture mismatches when
+  ``/usr/bin/clang`` defaults to a different slice than the running Python.
+  """
+  if sys.platform != "darwin" or kind != "clang":
+    return ()
+  arch = (platform.machine() if machine is None else machine).lower()
+  if arch in ("arm64", "x86_64"):
+    return ("-arch", arch)
+  return ()
+
+
 @functools.lru_cache(maxsize=8)
-def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, str | None, bool]:
+def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, str | None, bool, tuple[str, ...]]:
   """Discover and probe compiler binary capabilities once per compiler setting.
 
   Avoids re-spawning ``--version`` and flag-probe subprocesses whenever
-  ``opt_level``, ``fast_math``, or ``cflags`` vary within the same process.
+  ``opt_level``, ``fast_math``, ``portable``, or ``cflags`` vary within the
+  same process.
   """
   tried = []
+  machine = platform.machine().lower()
   for name in _candidates(cc_setting):
     path = shutil.which(name) or (name if os.path.exists(name) else None)
     if path is None:
@@ -266,20 +358,25 @@ def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, 
     kind, version = ident
     cc = (path,)
     if kind == "msvc":
-      return cc, kind, version, None, False
+      return cc, kind, version, None, False, ()
     base_flags = ["-O0", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fno-trapping-math", "-w"]
     if os.name != "nt":
       base_flags.append("-fPIC")
     else:
       base_flags += ["-static-libgcc", "-static"]
     base_flags.append("-ffp-contract=off")
-    if not _accepts(cc, kind, base_flags):
+    arch_flags = _darwin_arch_flags(kind, machine)
+    if arch_flags and _accepts(cc, kind, [*base_flags, *arch_flags]):
+      pass
+    elif _accepts(cc, kind, base_flags):
+      arch_flags = ()
+    else:
       tried.append(f"{name}: failed to compile a trivial program")
       continue
-    native = "-mcpu=native" if platform.machine().lower() in ("arm64", "aarch64") else "-march=native"
-    native_flag = native if _accepts(cc, kind, [native]) else None
-    has_simd = _accepts(cc, kind, ["-fopenmp-simd"])
-    return cc, kind, version, native_flag, has_simd
+    native = "-mcpu=native" if machine in ("arm64", "aarch64") else "-march=native"
+    native_flag = native if _accepts(cc, kind, [*arch_flags, native]) else None
+    has_simd = _accepts(cc, kind, [*arch_flags, "-fopenmp-simd"])
+    return cc, kind, version, native_flag, has_simd, arch_flags
   hint = {
     "darwin": "install the Xcode command line tools with `xcode-select --install`",
     "win32": "install MinGW-w64 gcc or LLVM clang and make sure it is on PATH "
@@ -295,8 +392,14 @@ def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, 
 
 
 @functools.lru_cache(maxsize=16)
-def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: tuple[str, ...]) -> Toolchain:
-  cc, kind, version, native_flag, has_simd = _probe_compiler(cc_setting)
+def _toolchain(
+  cc_setting: str | None,
+  opt_level: int,
+  fast_math: bool,
+  cflags: tuple[str, ...],
+  portable: bool = False,
+) -> Toolchain:
+  cc, kind, version, native_flag, has_simd, arch_flags = _probe_compiler(cc_setting)
   if kind == "msvc":
     flags = [f"/O{min(max(opt_level, 0), 2)}", "/LD", "/nologo", "/fp:precise" if not fast_math else "/fp:fast"]
   else:
@@ -315,7 +418,9 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
       # MinGW: do not depend on compiler runtime DLLs that Python cannot find
       flags += ["-static-libgcc", "-static"]
     flags.append("-ffast-math" if fast_math else "-ffp-contract=off")
-    if native_flag is not None:
+    if arch_flags and "-arch" not in cflags:
+      flags.extend(arch_flags)
+    if native_flag is not None and not portable:
       flags.append(native_flag)
     if has_simd:
       flags.append("-fopenmp-simd")  # honour "#pragma omp simd" (needs no OpenMP runtime)
@@ -323,13 +428,127 @@ def _toolchain(cc_setting: str | None, opt_level: int, fast_math: bool, cflags: 
 
 
 def get_toolchain() -> Toolchain:
-  return _toolchain(config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
+  return _toolchain(config.cc, config.opt_level, config.fast_math, tuple(config.cflags), config.portable)
+
+
+def _host_libc_ver() -> tuple[str, str]:
+  if not sys.platform.startswith("linux"):
+    return ("", "")
+  lib, ver = platform.libc_ver()
+  if lib:
+    return (lib, ver)
+  # Alpine / musl systems may report ("", "") from platform.libc_ver().
+  try:
+    for root in (Path("/lib"), Path("/usr/lib")):
+      if root.is_dir() and any(root.glob("ld-musl-*.so*")):
+        return ("musl", "")
+  except OSError:
+    pass
+  return ("", "")
+
+
+def _has_native_arch_flag(flags: tuple[str, ...]) -> bool:
+  return any(f in ("-march=native", "-mcpu=native", "-mtune=native") for f in flags)
+
+
+def _extract_native_probe_flags(flags: tuple[str, ...]) -> tuple[str, ...]:
+  out: list[str] = []
+  i = 0
+  while i < len(flags):
+    f = flags[i]
+    if f == "-arch" and i + 1 < len(flags):
+      out.extend((f, flags[i + 1]))
+      i += 2
+      continue
+    if f.startswith(("-march=", "-mcpu=", "-mtune=")):
+      out.append(f)
+    i += 1
+  return tuple(out)
+
+
+@functools.lru_cache(maxsize=4)
+def _os_cpu_isa_fingerprint() -> str:
+  """Fallback CPU ISA summary when compiler ``-dM -E`` probing is unavailable."""
+  try:
+    if sys.platform.startswith("linux") and Path("/proc/cpuinfo").is_file():
+      tokens: set[str] = set()
+      ident: list[str] = []
+      for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore").splitlines():
+        if ":" not in line:
+          continue
+        key, val = (p.strip() for p in line.split(":", 1))
+        low = key.lower()
+        if low in ("flags", "features"):
+          tokens.update(val.split())
+        elif low in ("cpu family", "model", "cpu implementer", "cpu architecture", "cpu variant", "cpu part"):
+          ident.append(f"{low}={val}")
+      summary = "\n".join([*sorted(set(ident)), " ".join(sorted(tokens))])
+      if summary.strip():
+        return hashlib.sha256(summary.encode("utf-8")).hexdigest()[:16]
+    elif sys.platform == "darwin":
+      proc = subprocess.run(
+        ["sysctl", "-n", "machdep.cpu.brand_string", "hw.cpufamily", "hw.cpusubfamily"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+      )
+      if proc.returncode == 0 and proc.stdout.strip():
+        return hashlib.sha256(proc.stdout.strip().encode("utf-8")).hexdigest()[:16]
+  except (OSError, subprocess.TimeoutExpired):
+    pass
+  return hashlib.sha256((platform.processor() or platform.machine()).encode("utf-8")).hexdigest()[:16]
+
+
+@functools.lru_cache(maxsize=16)
+def _resolve_native_cpu_isa(cc: tuple[str, ...], kind: str, target_flags: tuple[str, ...]) -> str:
+  """Resolve ``-march=native`` / ``-mcpu=native`` into a deterministic ISA hash.
+
+  Uses the compiler's own predefined target/ISA macros (``-dM -E -x c -``),
+  which captures exact enabled vector/architecture extensions (AVX2 vs AVX-512,
+  ARMv8.x/SVE/dotprod, etc.) identically across homogeneous cluster nodes while
+  isolating heterogeneous nodes sharing an NFS cache from ``SIGILL``.
+  """
+  if kind in ("gcc", "clang"):
+    try:
+      proc = subprocess.run(
+        [*cc, *target_flags, "-dM", "-E", "-x", "c", "-"],
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+      )
+      if proc.returncode == 0 and proc.stdout:
+        macros = sorted(
+          line
+          for line in proc.stdout.splitlines()
+          if line.startswith("#define ")
+          and not line.startswith(("#define __DATE__", "#define __TIME__", "#define __TIMESTAMP__", "#define __FILE__"))
+        )
+        if macros:
+          digest = hashlib.sha256("\n".join(macros).encode("utf-8")).hexdigest()[:16]
+          return f"isa:{digest}"
+    except (OSError, subprocess.TimeoutExpired):
+      pass
+  return f"os:{_os_cpu_isa_fingerprint()}"
+
+
+def _host_target_identity(tc: Toolchain) -> tuple[str, ...]:
+  """Return host OS, machine arch, ABI width, libc, and (if native) resolved CPU ISA."""
+  libc = ":".join(_host_libc_ver())
+  base = (sys.platform, platform.machine().lower(), f"{struct.calcsize('P') * 8}bit", libc)
+  if _has_native_arch_flag(tc.flags):
+    isa = _resolve_native_cpu_isa(tc.cc, tc.kind, _extract_native_probe_flags(tc.flags))
+    return (*base, isa)
+  return base
 
 
 def toolchain_fingerprint(tc: Toolchain | None = None) -> str:
-  """Return a stable hex fingerprint of the active host C compiler and flags."""
+  """Return a stable hex fingerprint of the active host compiler, flags, ABI, and CPU ISA."""
   t = get_toolchain() if tc is None else tc
-  return hashlib.sha256("\0".join([t.kind, t.version, *t.cc, *t.flags]).encode("utf-8")).hexdigest()[:16]
+  parts = [t.kind, t.version, *t.cc, *t.flags, *_host_target_identity(t)]
+  return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
 def supports_simd_pragmas() -> bool:
@@ -362,9 +581,7 @@ def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
   """
   if tc.kind not in ("clang", "gcc"):
     return None
-  digest = hashlib.sha256(
-    "\0".join([prelude_text, tc.version, " ".join(tc.cc), " ".join(tc.flags)]).encode()
-  ).hexdigest()[:24]
+  digest = hashlib.sha256("\0".join([prelude_text, toolchain_fingerprint(tc)]).encode()).hexdigest()[:24]
   cdir = core_cache_dir()
   hdr = cdir / f"parakeet_prelude_{digest}.h"
   pch = cdir / (f"parakeet_prelude_{digest}.h.pch" if tc.kind == "clang" else f"parakeet_prelude_{digest}.h.gch")
@@ -416,7 +633,7 @@ def _module_support(
   declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
   pool_src = "#define PARAKEET_ENTRY_UNIT\n" + prelude
   cdir = core_cache_dir()
-  tc_sig = [support_tc.version, " ".join(support_tc.cc), " ".join(support_tc.flags)]
+  tc_sig = [toolchain_fingerprint(support_tc)]
   pool_digest = hashlib.sha256("\0".join([pool_src, *tc_sig]).encode()).hexdigest()[:24]
   pool_obj = cdir / f"parakeet_pool_{pool_digest}.o"
 
@@ -532,7 +749,7 @@ def _worker_tc_key(tc: Toolchain, uses_gemm: bool = False) -> str:
   # All workers compile against the single unified PARAKEET_WORKER_UNIT PCH, so
   # canonical worker .o artifacts are shared across GEMM and non-GEMM modules.
   _ = uses_gemm
-  return hashlib.sha256("\0".join([tc.version, *tc.cc, *tc.flags]).encode()).hexdigest()[:12]
+  return toolchain_fingerprint(tc)[:12]
 
 
 def has_cached_worker(syms: list[str], *, uses_gemm: bool = False) -> bool:
@@ -578,7 +795,9 @@ def _compile_split_workers(
   if worker_pch is None or not support:
     return False
   entry_tc = (
-    tc if entry_opt_level is None else _toolchain(config.cc, entry_opt_level, config.fast_math, tuple(config.cflags))
+    tc
+    if entry_opt_level is None
+    else _toolchain(config.cc, entry_opt_level, config.fast_math, tuple(config.cflags), config.portable)
   )
   declarations = "#define PARAKEET_WORKER_UNIT\n" + prelude
   entry_pch = worker_pch if entry_tc == tc else _get_prelude_pch(entry_tc, declarations)
@@ -723,18 +942,22 @@ def compile_shared(
   entry_opt_level: int | None = None,
   namespace: str = "user",
   output_path: Path | None = None,
+  cache_key: str = "",
 ) -> Path:
   """Compile ``source`` into a shared library; returns the (cached) path.
 
   ``namespace`` selects ``"user"`` (``PARAKEET_CACHE_DIR/user/``) or ``"core"``
   (``PARAKEET_CACHE_DIR/core/``). When ``output_path`` is supplied, the
   compiled shared library is published directly to that path (e.g. inside
-  ``core/core_ops/``).
+  ``core/core_ops/``). Pass ``cache_key`` to fold external-header or library
+  versions into the cache digest.
   """
   if namespace not in ("user", "core"):
     raise ValueError(f"invalid cache namespace {namespace!r}; expected 'user' or 'core'")
   tc = (
-    get_toolchain() if opt_level is None else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags))
+    get_toolchain()
+    if opt_level is None
+    else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags), config.portable)
   )
   support_obj = None
   if (
@@ -750,10 +973,9 @@ def compile_shared(
         *(units or ()),
         str(entry_opt_level),
         "1" if (entry_unit is not None and worker_specs) else "0",
-        tc.version,
-        " ".join(tc.cc),
-        " ".join(tc.flags),
+        toolchain_fingerprint(tc),
         " ".join(extra_flags),
+        cache_key,
       ]
     ).encode()
   ).hexdigest()[:24]
@@ -839,11 +1061,146 @@ def compile_shared(
   return out
 
 
+def _is_noexec_error(exc: OSError) -> bool:
+  """Return True if a ``ctypes.CDLL`` failure indicates a ``noexec`` / permission-blocked mount."""
+  if isinstance(exc, PermissionError):
+    return True
+  if getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES):
+    return True
+  msg = str(exc).lower()
+  return any(
+    needle in msg
+    for needle in (
+      "failed to map segment",
+      "operation not permitted",
+      "permission denied",
+      "not allowed to map",
+      "noexec",
+    )
+  )
+
+
+def _copy_for_exec(src: Path, target_root: Path) -> Path:
+  """Copy ``src`` into an executable fallback cache directory with an immutable content-addressed path."""
+  ns = "core" if src.parent.name in ("core", "core_ops") else "user"
+  exec_dir = target_root / ns / "exec_fallback"
+  exec_dir.mkdir(parents=True, exist_ok=True)
+  data = src.read_bytes()
+  file_hash = hashlib.sha256(data).hexdigest()[:12]
+  dst = exec_dir / f"{src.stem}_{file_hash}{src.suffix}"
+  if dst.is_file() and dst.stat().st_size == len(data):
+    return dst
+  with tempfile.TemporaryDirectory(prefix="parakeet_exec_", dir=exec_dir) as d:
+    tmp = Path(d) / dst.name
+    tmp.write_bytes(data)
+    try:
+      os.chmod(tmp, 0o755)
+    except OSError:
+      pass
+    _publish_file(tmp, dst)
+  return dst
+
+
 def load(path: Path) -> ctypes.CDLL:
   try:
     return ctypes.CDLL(str(path))
   except OSError as e:
-    raise CCompilerError(f"could not load compiled module {path}: {e}") from None
+    if not _is_noexec_error(e):
+      raise CCompilerError(f"could not load compiled module {path}: {e}") from None
+    with _lock:
+      _noexec_dirs.add(_path_key(path.parent))
+      if path.parent.name in ("user", "core", "core_ops", "exec_fallback"):
+        _noexec_dirs.add(_path_key(path.parent.parent))
+    last_err: OSError = e
+    for cand in _candidate_cache_dirs():
+      if _is_dir_marked_noexec(cand):
+        continue
+      if not _try_writable_dir(cand) or _is_mount_noexec(cand):
+        continue
+      try:
+        alt_path = _copy_for_exec(path, cand)
+      except OSError:
+        continue
+      try:
+        return ctypes.CDLL(str(alt_path))
+      except OSError as alt_e:
+        if _is_noexec_error(alt_e):
+          last_err = alt_e
+          with _lock:
+            _noexec_dirs.add(_path_key(cand))
+          try:
+            alt_path.unlink(missing_ok=True)
+          except OSError:
+            pass
+          continue
+        raise CCompilerError(f"could not load compiled module {alt_path}: {alt_e}") from None
+    raise BackendUnavailable(
+      f"could not load compiled module {path} because the cache mount appears to be noexec ({last_err}). "
+      "Set PARAKEET_CACHE_DIR to an exec-mounted directory or use backend='python'."
+    ) from None
+
+
+def load_c_bridge(
+  c_path: Path | str,
+  *,
+  tag: str,
+  include_dirs: Sequence[Path | str] = (),
+  required_headers: Sequence[str] = (),
+  extra_flags: tuple[str, ...] = (),
+  cache_key: str = "",
+  use_dlopen: bool = False,
+  namespace: str = "core",
+) -> ctypes.CDLL:
+  """Compile (cached) and load an optional packaged C bridge shared library.
+
+  Compiles ``c_path`` into ``PARAKEET_CACHE_DIR/<namespace>/`` (default
+  ``"core"``), appends ``-I`` (or ``/I`` on MSVC) for ``include_dirs`` and
+  ``-ldl`` on Linux when ``use_dlopen=True``, caches loaded ``CDLL`` handles
+  by resolved artifact path, and translates missing source/headers, missing
+  compiler, compile failures, and ``noexec`` / load errors into
+  :class:`BackendUnavailable`.
+  """
+  src_path = Path(c_path)
+  if not src_path.is_file():
+    raise BackendUnavailable(f"C bridge source not found for {tag!r}: {src_path}")
+  inc_paths = tuple(Path(d) for d in include_dirs)
+  for header in required_headers:
+    if not any((d / header).is_file() for d in inc_paths):
+      searched = ", ".join(str(d) for d in inc_paths) or "<none>"
+      raise BackendUnavailable(f"required C header {header!r} for {tag!r} not found in include dirs ({searched})")
+  tc = get_toolchain()
+  inc_prefix = "/I" if tc.kind == "msvc" else "-I"
+  flags_list = [f"{inc_prefix}{d}" for d in inc_paths]
+  flags_list.extend(extra_flags)
+  if use_dlopen and sys.platform.startswith("linux") and "-ldl" not in flags_list:
+    flags_list.append("-ldl")
+  flags = tuple(flags_list)
+  try:
+    source = src_path.read_text(encoding="utf-8")
+    artifact = compile_shared(
+      source,
+      extra_flags=flags,
+      tag=tag,
+      namespace=namespace,
+      cache_key=cache_key,
+    )
+  except BackendUnavailable:
+    raise
+  except (CCompilerError, OSError) as e:
+    raise BackendUnavailable(f"could not compile C bridge {tag!r}: {e}") from e
+  key = _path_key(artifact)
+  with _lock:
+    cached = _c_bridges.get(key)
+    if cached is not None and artifact.exists():
+      return cached
+    try:
+      lib = load(artifact)
+    except BackendUnavailable:
+      raise
+    except (CCompilerError, OSError) as e:
+      raise BackendUnavailable(f"could not load C bridge {tag!r}: {e}") from e
+    _c_bridges[key] = lib
+    return lib
 
 
 # ---------------------------------------------------------------------------
