@@ -340,12 +340,15 @@ future 64-lane wavefront GPUs without raw-string escape hatches:
   *before* printing CUDA C++, Direct PTX, or Metal.
 * **Fast compilation & unified 2-namespace cache:** Direct PTX lowers straight
   from verified `KernelIR` ([#763](https://github.com/iskandr/parakeet/issues/763),
-  bypassing `NVRTC`), loop-free host orchestration runs in a precompiled C plan
-  executor (`libparakeet_exec.so`, bypassing `gcc`/`ld` on host wrappers), and
-  heavy cross-backend `@core_op`s compile once into a shape-polymorphic cache
-  ([#764](https://github.com/iskandr/parakeet/issues/764)). Both `libparakeet_exec.so`
-  and Tier-1 `@core_op`s live in `PARAKEET_CACHE_DIR/core/` (surviving
-  `par.clear_cache()`), cleanly separated from `PARAKEET_CACHE_DIR/user/`.
+  bypassing `NVRTC`), eligible loop-free zero-`ParLoop` CPU specializations run
+  automatically in the precompiled C host plan executor (`parakeet_host_plan_exec`,
+  bypassing `gcc`/`ld`), standalone `HostPlan` command buffers support custom
+  worker/CUDA/BLAS callback dispatch, and heavy cross-backend `@core_op`s
+  compile once into a shape-polymorphic cache
+  ([#764](https://github.com/iskandr/parakeet/issues/764)). Both the host plan
+  executor binary and Tier-1 `@core_op`s live in `PARAKEET_CACHE_DIR/core/`
+  (surviving `par.clear_cache()`), cleanly separated from
+  `PARAKEET_CACHE_DIR/user/`.
 
 ---
 

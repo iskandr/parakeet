@@ -1057,9 +1057,18 @@ class Backend:
         ]  # fmt: skip
 
   def build(self, function, profile: TargetProfile | None = None):
+    dev = self.device()
+    if dev is None:
+      from .backends import host_plan_exec
+
+      plan = host_plan_exec.compile_host_plan(function)
+      if plan is not None and not plan.has_kernels:
+        mod = host_plan_exec.build_host_plan_module(function, plan)
+        if mod is not None:
+          return mod
+
     from .backends.c import CModule
 
-    dev = self.device()
     planner = None if dev is None else dev.planner(profile)
     module = CModule(function, planner)
     if planner is not None:
