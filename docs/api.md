@@ -337,6 +337,8 @@ node class.
 
 ::: parakeet.AlgebraicGraph
 
+::: parakeet.StreamedAxis
+
 ::: parakeet.CallNode
 
 ::: parakeet.FrontierPort
