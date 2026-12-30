@@ -14,7 +14,7 @@ import math
 import struct
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any
@@ -148,6 +148,17 @@ def make_runtime_error(info: ir.ErrorInfo, args: list[int]) -> BaseException:
     if line:
       exc.add_note("    " + line.strip())
   return exc
+
+
+def decode_runtime_error(name: str, errors: Sequence[ir.ErrorInfo], eo) -> BaseException:
+  """Decode an ``eo[5]`` runtime failure payload into a Python exception."""
+  eid = int(eo[0])
+  if eid < 0:
+    count, itemsize = int(eo[1]), int(eo[2])
+    return MemoryError(f"{name}: could not allocate an array of {count} elements of {itemsize} bytes")
+  if 0 <= eid < len(errors):
+    return make_runtime_error(errors[eid], [int(eo[i]) for i in range(1, 5)])
+  return RuntimeError(f"{name} execution failed (code={eid})")
 
 
 class _LazySource:
