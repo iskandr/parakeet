@@ -165,21 +165,30 @@ def test_stream_plan_prefix_scan_and_groupby_scatter() -> None:
 
 def test_stream_plan_two_pass_zscore_and_non_rewindable_error() -> None:
   @par.jit
+  def center(x):
+    return x - np.mean(x)
+
+  @par.jit
   def zscore(x):
     mu = np.mean(x)
     sd = np.sqrt(np.mean((x - mu) ** np.float64(2.0)))
     return (x - mu) / sd
 
   x = np.linspace(-10.0, 25.0, 200, dtype=np.float64)
+  c_plan = analyze_stream_plan(_lower_ir(center, x), rewindable=True)
+  assert c_plan.mode == "two_pass"
+  assert c_plan.num_passes == 2
+
   ir_fn = _lower_ir(zscore, x)
 
   plan = analyze_stream_plan(ir_fn, rewindable=True)
   assert plan.mode == "two_pass"
-  assert plan.num_passes == 2
+  assert plan.num_passes == 3
   assert len(plan.pass1_nodes) >= 1
 
-  with pytest.raises(NonRewindableStreamError):
+  with pytest.raises(NonRewindableStreamError) as exc_nr:
     analyze_stream_plan(ir_fn, rewindable=False)
+  assert exc_nr.value.required_passes == 3
 
   # End-to-end 2-pass streaming z-score via rewind()
   splits = [0, 23, 91, 160, 200]

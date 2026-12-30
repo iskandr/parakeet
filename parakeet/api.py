@@ -2420,9 +2420,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             )
             return hit[0]._run(hit[1])
       if any(type(a).__name__ == "ArrowStreamSource" and type(a).__module__ == "parakeet.arrow" for a in args):
-        from .runtime.engine import get_execution_engine
+        from .runtime.engine import StreamQueryOptions, get_execution_engine
 
-        return get_execution_engine().run_stream_query(self, *args, backend=backend_name)
+        return get_execution_engine()._run_stream_query_bound(self, args, {}, StreamQueryOptions(backend=backend_name))
       if backend_name == "python" or normalize_backend(backend_name) == "python":
         return self.fn(*args)
       if explicit_budget > 0:
@@ -2447,9 +2447,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     if any(type(a).__name__ == "ArrowStreamSource" and type(a).__module__ == "parakeet.arrow" for a in args) or any(
       type(v).__name__ == "ArrowStreamSource" and type(v).__module__ == "parakeet.arrow" for v in kwargs.values()
     ):
-      from .runtime.engine import get_execution_engine
+      from .runtime.engine import StreamQueryOptions, get_execution_engine
 
-      return get_execution_engine().run_stream_query(self, *args, backend=backend_name, **kwargs)
+      return get_execution_engine()._run_stream_query_bound(
+        self, args, kwargs, StreamQueryOptions(backend=backend_name)
+      )
     if backend_name == "python" or normalize_backend(backend_name) == "python":
       return self.fn(*args, **kwargs)
     mb = config.memory_budget

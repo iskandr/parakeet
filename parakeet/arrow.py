@@ -1693,6 +1693,18 @@ class DictionaryRemapper:
       self._is_ragged = is_ragged
       self._domain_dtype = dom_dtype
       self._value_format = col.value_format
+      if self._ordered:
+        # Preserve the full ordered key sequence including multiplicity and positional identity (#839).
+        self._keys = list(keys)
+        self._values = list(dom_vals)
+        remap = np.arange(len(keys), dtype=np.int64)
+        out = np.zeros(n_rows, dtype=np.int64)
+        if n_rows > 0:
+          if valid is None:
+            out[:] = col.codes
+          else:
+            out[valid] = col.codes[valid]
+        return out, valid, remap
 
     remap = np.empty(len(keys), dtype=np.int64)
     for i, key in enumerate(keys):
@@ -1719,6 +1731,507 @@ class RowGroupStats:
 
   column_minmax: dict[str, tuple[int | float | None, int | float | None]]
   column_has_nan: dict[str, bool] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class StreamFieldSchema:
+  """Immutable logical column description shared by validation, planning, execution, and empty results.
+
+  Axis 0 is the sole variable row dimension for dense columns; trailing dimensions,
+  nullability (``MaskedArray`` data + validity leaves), ragged element/offset types,
+  and dictionary metadata are preserved uniformly across all batches (#833, #838, #840, #847).
+  """
+
+  name: str
+  kind: str  # "dense" | "ragged" | "encoded" | "table" | "unknown"
+  dtype: np.dtype | None = None
+  trailing_shape: tuple[int, ...] = ()
+  nullable: bool = False
+  offset_dtype: np.dtype | None = None
+  arrow_format: str = ""
+  child: StreamFieldSchema | None = None
+  index_dtype: np.dtype | None = None
+  value_format: str = ""
+  ordered: bool = False
+  domain_field: StreamFieldSchema | None = None
+  fields: tuple[StreamFieldSchema, ...] = ()
+  materialize_masked_empty: bool = False
+
+  @property
+  def public_dtype(self) -> np.dtype | None:
+    if self.kind == "dense":
+      return self.dtype
+    if self.kind == "encoded":
+      return np.dtype(np.int64)
+    return None
+
+  def leaf_specs(self, *, column_name: str | None = None) -> list[tuple[str, str]]:
+    """Return ordered ``(logical_column_name, leaf_role)`` descriptors matching compiler ArrayParam leaves."""
+    cname = column_name if column_name is not None else self.name
+    if self.kind == "dense":
+      if self.nullable:
+        return [(cname, "masked_data"), (cname, "masked_valid")]
+      return [(cname, "dense")]
+    if self.kind == "ragged":
+      if self.child is not None:
+        inner = self.child.leaf_specs(column_name=cname)
+      else:
+        inner = [(cname, "ragged_values")]
+      leaves = [*inner, (cname, "ragged_offsets")]
+      if self.nullable:
+        leaves.append((cname, "masked_valid"))
+      return leaves
+    if self.kind == "encoded":
+      if self.nullable:
+        return [(cname, "masked_data"), (cname, "masked_valid")]
+      return [(cname, "dense")]
+    if self.kind == "table":
+      out: list[tuple[str, str]] = []
+      for sub in self.fields:
+        out.extend(sub.leaf_specs(column_name=cname))
+      return out
+    raise TypeError(f"Column {cname!r} has unsupported or unknown streaming schema")
+
+  def make_array(self, n_rows: int, *, for_empty_materialize: bool = False) -> Any:
+    """Construct a representative (``n_rows > 0``) or empty (``n_rows == 0``) Parakeet column."""
+    if self.kind == "dense":
+      if self.dtype is None:
+        raise TypeError(f"Dense column {self.name!r} has no NumPy dtype")
+      shape = (n_rows, *self.trailing_shape)
+      data = np.zeros(shape, dtype=self.dtype) if n_rows > 0 else np.empty(shape, dtype=self.dtype)
+      if self.nullable and (not for_empty_materialize or self.materialize_masked_empty):
+        valid = np.ones(n_rows, dtype=np.bool_) if n_rows > 0 else np.empty(0, dtype=np.bool_)
+        return MaskedArray(data, valid)
+      return data
+    if self.kind == "ragged":
+      off_dt = self.offset_dtype if self.offset_dtype is not None else np.dtype(np.int32)
+      if self.child is None:
+        if n_rows == 0:
+          vals = np.empty(0, dtype=np.uint8)
+          offs = np.zeros(1, dtype=off_dt)
+        else:
+          vals = np.full(n_rows, ord("a"), dtype=np.uint8)
+          offs = np.arange(n_rows + 1, dtype=off_dt)
+        rag = RaggedArray(vals, offs, self.arrow_format)
+      else:
+        child_val = self.child.make_array(n_rows, for_empty_materialize=for_empty_materialize)
+        offs = np.zeros(1, dtype=off_dt) if n_rows == 0 else np.arange(n_rows + 1, dtype=off_dt)
+        rag = RaggedArray(child_val, offs, self.arrow_format)
+      if self.nullable and (not for_empty_materialize or self.materialize_masked_empty):
+        valid = np.ones(n_rows, dtype=np.bool_) if n_rows > 0 else np.empty(0, dtype=np.bool_)
+        return MaskedArray(rag, valid)
+      return rag
+    if self.kind == "encoded":
+      if for_empty_materialize and n_rows == 0 and self.domain_field is not None:
+        idx_dt = self.index_dtype if self.index_dtype is not None else np.dtype(np.int64)
+        return EncodedArray(
+          np.empty(0, dtype=idx_dt),
+          self.domain_field.make_array(0, for_empty_materialize=True),
+          None,
+          self.value_format,
+          self.ordered,
+        )
+      codes = np.zeros(n_rows, dtype=np.int64) if n_rows > 0 else np.empty(0, dtype=np.int64)
+      if self.nullable and (not for_empty_materialize or self.materialize_masked_empty):
+        valid = np.ones(n_rows, dtype=np.bool_) if n_rows > 0 else np.empty(0, dtype=np.bool_)
+        return MaskedArray(codes, valid)
+      return codes
+    if self.kind == "table":
+      cols = {f.name: f.make_array(n_rows, for_empty_materialize=for_empty_materialize) for f in self.fields}
+      nc = tuple(f.name for f in self.fields if f.nullable)
+      return Table(cols, nc, n_rows)
+    raise TypeError(f"Column {self.name!r} has unsupported or unknown streaming schema")
+
+  def with_nullable(self, nullable: bool, *, materialize_masked_empty: bool | None = None) -> StreamFieldSchema:
+    mme = self.materialize_masked_empty if materialize_masked_empty is None else materialize_masked_empty
+    return StreamFieldSchema(
+      name=self.name,
+      kind=self.kind,
+      dtype=self.dtype,
+      trailing_shape=self.trailing_shape,
+      nullable=nullable,
+      offset_dtype=self.offset_dtype,
+      arrow_format=self.arrow_format,
+      child=self.child,
+      index_dtype=self.index_dtype,
+      value_format=self.value_format,
+      ordered=self.ordered,
+      domain_field=self.domain_field,
+      fields=self.fields,
+      materialize_masked_empty=mme,
+    )
+
+  def normalize_for_execution(self, val: Any, *, batch_idx: int | None = None) -> Any:
+    """Validate and normalize a batch column value so planning and execution share one representation."""
+    if isinstance(val, PackedValidityColumn):
+      val = val.to_masked_array()
+    if self.kind == "dense":
+      inner = val.data if isinstance(val, MaskedArray) else val
+      if not isinstance(inner, np.ndarray):
+        raise ValueError(
+          f"Streaming column {self.name!r}"
+          + (f" at batch {batch_idx}" if batch_idx is not None else "")
+          + f": expected dense ndarray, got {type(inner).__name__}"
+        )
+      if inner.ndim < 1 or inner.dtype != self.dtype or inner.shape[1:] != self.trailing_shape:
+        raise ValueError(
+          f"Streaming column {self.name!r}"
+          + (f" at batch {batch_idx}" if batch_idx is not None else "")
+          + f": expected dtype={self.dtype}, trailing_shape={self.trailing_shape}, "
+          + f"got dtype={inner.dtype}, shape={inner.shape}"
+        )
+      if self.nullable and not isinstance(val, MaskedArray):
+        return MaskedArray(inner, np.ones(inner.shape[0], dtype=np.bool_))
+      return val
+    if self.kind == "encoded":
+      inner = val.data if isinstance(val, MaskedArray) else val
+      if isinstance(inner, np.ndarray):
+        if inner.dtype != np.dtype(np.int64):
+          raise ValueError(f"Streaming dictionary column {self.name!r}: expected int64 codes, got {inner.dtype}")
+        if self.nullable and not isinstance(val, MaskedArray):
+          return MaskedArray(inner, np.ones(inner.shape[0], dtype=np.bool_))
+      return val
+    if self.kind == "ragged":
+      inner = val.data if isinstance(val, MaskedArray) else val
+      if not isinstance(inner, RaggedArray):
+        raise ValueError(f"Streaming column {self.name!r}: expected RaggedArray, got {type(inner).__name__}")
+      if self.nullable and not isinstance(val, MaskedArray):
+        return MaskedArray(inner, np.ones(len(inner), dtype=np.bool_))
+      return val
+    return val
+
+  @classmethod
+  def from_value(cls, name: str, val: Any, *, nullable_hint: bool = False) -> StreamFieldSchema:
+    """Infer an immutable :class:`StreamFieldSchema` from an in-memory Parakeet column value."""
+    is_masked = isinstance(val, (MaskedArray, PackedValidityColumn))
+    nullable = bool(nullable_hint or is_masked)
+    inner = val.data if is_masked else val
+
+    if isinstance(inner, np.ndarray):
+      if inner.ndim < 1:
+        raise ValueError(f"Streaming column {name!r} must have rank >= 1, got shape {inner.shape}")
+      return cls(
+        name=name,
+        kind="dense",
+        dtype=inner.dtype,
+        trailing_shape=tuple(int(d) for d in inner.shape[1:]),
+        nullable=nullable,
+        materialize_masked_empty=is_masked or nullable,
+      )
+    if isinstance(inner, RaggedArray):
+      off_dt = np.asarray(inner.offsets).dtype
+      afmt = inner.arrow_format
+      vals = inner.values
+      is_bytes = (
+        not afmt.startswith(("+l", "+L"))
+        and isinstance(vals, np.ndarray)
+        and vals.ndim == 1
+        and vals.dtype == np.dtype(np.uint8)
+      )
+      child = None if is_bytes else cls.from_value("item", vals, nullable_hint=afmt.endswith("?"))
+      return cls(
+        name=name,
+        kind="ragged",
+        offset_dtype=off_dt,
+        arrow_format=afmt,
+        child=child,
+        nullable=nullable,
+        materialize_masked_empty=is_masked or nullable,
+      )
+    if isinstance(inner, EncodedArray):
+      has_valid = nullable or (_materialize_encoded_valid(inner) is not None)
+      if isinstance(inner.domain, tuple):
+        dom_field = cls(name="<dictionary>", kind="ragged", offset_dtype=np.dtype(np.int32), arrow_format="u")
+      else:
+        dom_field = cls.from_value("<dictionary>", inner.domain)
+      return cls(
+        name=name,
+        kind="encoded",
+        dtype=np.dtype(np.int64),
+        index_dtype=inner.codes.dtype,
+        value_format=inner.value_format,
+        ordered=bool(inner.ordered),
+        domain_field=dom_field,
+        nullable=has_valid,
+        materialize_masked_empty=has_valid,
+      )
+    if isinstance(inner, Table):
+      sub_fields = tuple(
+        cls.from_value(cn, cv, nullable_hint=(cn in inner.nullable_columns)) for cn, cv in inner.columns.items()
+      )
+      return cls(
+        name=name,
+        kind="table",
+        nullable=nullable,
+        fields=sub_fields,
+        materialize_masked_empty=is_masked,
+      )
+    return cls(name=name, kind="unknown", nullable=nullable)
+
+  @classmethod
+  def from_c_schema(cls, sch: ArrowSchema, *, name_override: str | None = None) -> StreamFieldSchema:
+    """Build an owned :class:`StreamFieldSchema` from a live C ``ArrowSchema`` descriptor (#840)."""
+    fmt = bytes(sch.format) if sch.format else b""
+    raw_name = sch.name.decode("utf-8") if sch.name is not None else ""
+    cname = name_override if name_override is not None else (raw_name if raw_name else "value")
+    is_null = bool(sch.flags & 2)
+
+    if sch.dictionary:
+      index_schema, value_format = _dictionary_schema(sch)
+      idx_field = cls.from_c_schema(index_schema, name_override=cname)
+      dom_field = cls.from_c_schema(sch.dictionary.contents, name_override="<dictionary>")
+      return cls(
+        name=cname,
+        kind="encoded",
+        dtype=np.dtype(np.int64),
+        index_dtype=idx_field.dtype,
+        value_format=value_format,
+        ordered=bool(sch.flags & 1),
+        domain_field=dom_field,
+        nullable=is_null,
+        materialize_masked_empty=False,
+      )
+    if fmt in ARROW_TO_DTYPE:
+      return cls(
+        name=cname,
+        kind="dense",
+        dtype=ARROW_TO_DTYPE[fmt],
+        trailing_shape=(),
+        nullable=is_null,
+        materialize_masked_empty=False,
+      )
+    if fmt in ARROW_TEMPORAL_NS:
+      return cls(
+        name=cname,
+        kind="dense",
+        dtype=np.dtype(np.int64),
+        trailing_shape=(),
+        nullable=is_null,
+        materialize_masked_empty=False,
+      )
+    if fmt in (b"z", b"Z", b"u", b"U"):
+      off_dt = np.dtype(np.int64) if fmt in (b"Z", b"U") else np.dtype(np.int32)
+      return cls(
+        name=cname,
+        kind="ragged",
+        offset_dtype=off_dt,
+        arrow_format=fmt.decode("ascii"),
+        child=None,
+        nullable=is_null,
+        materialize_masked_empty=False,
+      )
+    if fmt in (b"+l", b"+L"):
+      if sch.n_children != 1:
+        raise ValueError(f"Arrow list schema ({fmt.decode()}) requires 1 child")
+      off_dt = np.dtype(np.int64) if fmt == b"+L" else np.dtype(np.int32)
+      csch0 = sch.children[0].contents
+      c_null = bool(csch0.flags & 2)
+      afmt = fmt.decode("ascii") + ("?" if c_null else "")
+      child = cls.from_c_schema(csch0, name_override="item")
+      return cls(
+        name=cname,
+        kind="ragged",
+        offset_dtype=off_dt,
+        arrow_format=afmt,
+        child=child,
+        nullable=is_null,
+        materialize_masked_empty=False,
+      )
+    if fmt == b"+s":
+      sub_fields: list[StreamFieldSchema] = []
+      seen: set[str] = set()
+      for idx in range(int(sch.n_children)):
+        csch = sch.children[idx].contents
+        sub_name = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
+        if sub_name in seen:
+          raise ValueError(f"Arrow struct/table contains duplicate column name {sub_name!r}")
+        seen.add(sub_name)
+        sub_fields.append(cls.from_c_schema(csch, name_override=sub_name))
+      return cls(
+        name=cname,
+        kind="table",
+        nullable=is_null,
+        fields=tuple(sub_fields),
+        materialize_masked_empty=False,
+      )
+    raise NotImplementedError(
+      f"Arrow stream format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
+      f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
+    )
+
+  def check_compatible(self, other: StreamFieldSchema, *, batch_idx: int, path: str = "") -> StreamFieldSchema:
+    """Validate that ``other`` matches ``self`` (varying only axis 0) and return merged logical field."""
+    fdesc = path or self.name
+    if self.kind != other.kind:
+      raise ValueError(
+        f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+        f"expected kind {self.kind!r} (dtype={self.dtype}), got {other.kind!r} (dtype={other.dtype})"
+      )
+    if self.kind == "dense":
+      if self.dtype != other.dtype:
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+          f"expected dtype {self.dtype}, got {other.dtype}"
+        )
+      if self.trailing_shape != other.trailing_shape:
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+          f"expected trailing shape {self.trailing_shape}, got {other.trailing_shape}"
+        )
+      merged_null = self.nullable or other.nullable
+      return self.with_nullable(
+        merged_null, materialize_masked_empty=(self.materialize_masked_empty or other.materialize_masked_empty)
+      )
+    if self.kind == "ragged":
+      if (self.child is None) != (other.child is None):
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+          f"incompatible ragged representations ({self.arrow_format!r} vs {other.arrow_format!r})"
+        )
+      merged_child = (
+        self.child.check_compatible(other.child, batch_idx=batch_idx, path=f"{fdesc}.item")
+        if (self.child is not None and other.child is not None)
+        else None
+      )
+      merged_null = self.nullable or other.nullable
+      return StreamFieldSchema(
+        name=self.name,
+        kind="ragged",
+        offset_dtype=np.dtype(np.int64)
+        if (self.offset_dtype == np.dtype(np.int64) or other.offset_dtype == np.dtype(np.int64))
+        else self.offset_dtype,
+        arrow_format=self.arrow_format,
+        child=merged_child,
+        nullable=merged_null,
+        materialize_masked_empty=(self.materialize_masked_empty or other.materialize_masked_empty),
+      )
+    if self.kind == "encoded":
+      if self.ordered != other.ordered or self.value_format != other.value_format:
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+          f"incompatible dictionary schema (ordered={self.ordered}, format={self.value_format!r} "
+          f"vs ordered={other.ordered}, format={other.value_format!r})"
+        )
+      if self.domain_field is not None and other.domain_field is not None:
+        self.domain_field.check_compatible(other.domain_field, batch_idx=batch_idx, path=f"{fdesc}.<dictionary>")
+      merged_null = self.nullable or other.nullable
+      return self.with_nullable(
+        merged_null, materialize_masked_empty=(self.materialize_masked_empty or other.materialize_masked_empty)
+      )
+    if self.kind == "table":
+      if tuple(f.name for f in self.fields) != tuple(f.name for f in other.fields):
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}, column {fdesc!r}: "
+          f"expected fields {tuple(f.name for f in self.fields)}, got {tuple(f.name for f in other.fields)}"
+        )
+      merged_subs = tuple(
+        a.check_compatible(b, batch_idx=batch_idx, path=f"{fdesc}.{a.name}")
+        for a, b in zip(self.fields, other.fields, strict=True)
+      )
+      return StreamFieldSchema(
+        name=self.name,
+        kind="table",
+        nullable=self.nullable or other.nullable,
+        fields=merged_subs,
+        materialize_masked_empty=(self.materialize_masked_empty or other.materialize_masked_empty),
+      )
+    return self
+
+
+def _compute_live_column_stats(cval: Any) -> tuple[int | float | None, int | float | None, bool]:
+  """Compute exact live ``(min_val, max_val, has_nan)`` from a caller-owned in-memory column (#832)."""
+  if isinstance(cval, PackedValidityColumn):
+    arr = cval.data
+    valid: np.ndarray | None = cval.unpack_valid()
+  elif isinstance(cval, MaskedArray):
+    arr = cval.data
+    valid = cval.valid
+  else:
+    arr = cval
+    valid = None
+  if isinstance(arr, np.ndarray) and arr.size > 0 and arr.dtype.kind in "iuf":
+    vals = arr[valid] if valid is not None else arr
+    if vals.size == 0:
+      return (None, None, False)
+    if arr.dtype.kind in "iu":
+      return (int(np.min(vals)), int(np.max(vals)), False)
+    nan_mask = np.isnan(vals)
+    has_nan = bool(np.any(nan_mask))
+    non_nan = vals[~nan_mask] if has_nan else vals
+    if non_nan.size == 0:
+      return (None, None, has_nan)
+    return (float(np.min(non_nan)), float(np.max(non_nan)), has_nan)
+  return (None, None, False)
+
+
+@dataclass(frozen=True)
+class _StreamBatchWithOffset:
+  """Internal wrapper pairing a yielded ``Table`` with its exact original global row offset."""
+
+  table: Table
+  global_row_offset: int
+
+
+class _ArrowStreamScanView:
+  """Query-owned immutable scan view over an :class:`ArrowStreamSource` (#821).
+
+  Holds the frozen column projection, conservative row-group predicates, and
+  dictionary remappers for one query invocation without mutating the underlying
+  reusable source.
+  """
+
+  def __init__(
+    self,
+    source: ArrowStreamSource,
+    *,
+    columns: Sequence[str] | None = None,
+    predicates: Sequence[Any] = (),
+  ) -> None:
+    self._source = source
+    base_cols = source.column_names
+    if columns is not None:
+      wanted = set(columns)
+      projected = tuple(c for c in base_cols if c in wanted)
+      self._selected_columns: tuple[str, ...] = projected if projected else base_cols
+    else:
+      self._selected_columns = base_cols
+    self._predicates: tuple[Any, ...] = tuple(dict.fromkeys((*source._predicates, *predicates)))
+    self._dict_remappers: dict[str, DictionaryRemapper] = {}
+
+  @property
+  def column_names(self) -> tuple[str, ...]:
+    return self._selected_columns
+
+  @property
+  def fields(self) -> dict[str, StreamFieldSchema]:
+    return {c: self._source._fields[c] for c in self._selected_columns if c in self._source._fields}
+
+  @property
+  def dtypes(self) -> dict[str, np.dtype | None]:
+    return {c: self._source._dtypes.get(c) for c in self._selected_columns}
+
+  @property
+  def nullable_columns(self) -> tuple[str, ...]:
+    active = set(self._selected_columns)
+    return tuple(c for c in self._source._nullable_columns if c in active)
+
+  @property
+  def rewindable(self) -> bool:
+    return self._source.rewindable
+
+  @property
+  def tracks_skipped_row_offsets(self) -> bool:
+    return self._source.tracks_skipped_row_offsets
+
+  def rewind(self) -> None:
+    self._source.rewind()
+    self._dict_remappers.clear()
+
+  def __iter__(self) -> Iterator[tuple[Table, int]]:
+    return self._source._iter_with_scan(self._selected_columns, self._predicates, self._dict_remappers)
+
+  def materialize(self) -> Table:
+    return self._source._materialize_with_scan(self._selected_columns, self._predicates, self._dict_remappers)
 
 
 def _table_to_packed_nulls(tbl: Table) -> Table:
@@ -1756,21 +2269,46 @@ class ArrowStreamSource:
     column_names: Sequence[str],
     dtypes: dict[str, np.dtype | None],
     nullable_columns: Sequence[str] = (),
-    batch_iter_factory: Callable[[tuple[str, ...] | None, Sequence[Any]], Iterator[Table]],
+    batch_iter_factory: Callable[[tuple[str, ...] | None, Sequence[Any]], Iterator[Any]],
     rewindable: bool = True,
     prefetch: int = 2,
     packed_nulls: bool = False,
     columns: Sequence[str] | None = None,
     predicates: Sequence[Any] = (),
     close_cb: Callable[[], None] | None = None,
+    fields: dict[str, StreamFieldSchema] | None = None,
+    tracks_skipped_row_offsets: bool = False,
   ) -> None:
     self._all_columns = tuple(column_names)
     self._dtypes = dict(dtypes)
     self._nullable_columns = tuple(nullable_columns)
+    nullable_set = set(self._nullable_columns)
+    if fields is not None:
+      self._fields: dict[str, StreamFieldSchema] = dict(fields)
+    else:
+      self._fields = {}
+      for cname in self._all_columns:
+        dt = self._dtypes.get(cname)
+        if dt is not None:
+          self._fields[cname] = StreamFieldSchema(
+            name=cname,
+            kind="dense",
+            dtype=np.dtype(dt),
+            trailing_shape=(),
+            nullable=(cname in nullable_set),
+            materialize_masked_empty=False,
+          )
+        else:
+          self._fields[cname] = StreamFieldSchema(
+            name=cname,
+            kind="unknown",
+            nullable=(cname in nullable_set),
+          )
     self._batch_iter_factory = batch_iter_factory
     self.rewindable = bool(rewindable)
     self.prefetch = max(0, int(prefetch))
     self.packed_nulls = bool(packed_nulls)
+    self.tracks_skipped_row_offsets = bool(tracks_skipped_row_offsets)
     self._selected_columns: tuple[str, ...] | None = tuple(columns) if columns is not None else None
     self._predicates: tuple[Any, ...] = tuple(predicates)
     self._close_cb = close_cb
@@ -1807,6 +2345,10 @@ class ArrowStreamSource:
     return self._all_columns
 
   @property
+  def fields(self) -> dict[str, StreamFieldSchema]:
+    return {c: self._fields[c] for c in self.column_names if c in self._fields}
+
+  @property
   def dtypes(self) -> dict[str, np.dtype | None]:
     return {c: self._dtypes.get(c) for c in self.column_names}
 
@@ -1831,8 +2373,17 @@ class ArrowStreamSource:
     self._predicates = tuple(predicates)
     return self
 
+  def open_scan(
+    self,
+    *,
+    columns: Sequence[str] | None = None,
+    predicates: Sequence[Any] = (),
+  ) -> _ArrowStreamScanView:
+    """Create an isolated per-query scan view without mutating this source's projection or predicates (#821)."""
+    return _ArrowStreamScanView(self, columns=columns, predicates=predicates)
+
   def rewind(self) -> None:
-    """Reset the stream to batch 0 for explicit 2-pass streaming queries."""
+    """Reset the stream to batch 0 for explicit multi-pass streaming queries."""
     if not self.rewindable:
       from .transforms.streaming_plan import NonRewindableStreamError
 
@@ -1842,22 +2393,43 @@ class ArrowStreamSource:
     self.global_row_offset = 0
     self.dict_remappers.clear()
 
-  def _transform_chunk(self, chunk: Table) -> Table:
+  def _transform_chunk(
+    self,
+    chunk: Table,
+    selected_columns: tuple[str, ...] | None,
+    dict_remappers: dict[str, DictionaryRemapper],
+  ) -> Table:
     cols = dict(chunk.columns)
-    if self._selected_columns is not None:
-      cols = {k: cols[k] for k in self._selected_columns if k in cols}
-    # Reconcile cross-chunk Arrow dictionary codes incrementally
+    if selected_columns is not None:
+      cols = {k: cols[k] for k in selected_columns if k in cols}
+    # Reconcile cross-chunk Arrow dictionary codes incrementally and validate against declared schema
     for name, val in list(cols.items()):
       if isinstance(val, EncodedArray):
-        rm = self.dict_remappers.setdefault(name, DictionaryRemapper())
+        rm = dict_remappers.setdefault(name, DictionaryRemapper())
         codes, valid, _ = rm.remap_chunk(val)
-        cols[name] = MaskedArray(codes, valid) if valid is not None else codes
+        val = MaskedArray(codes, valid) if valid is not None else codes
+        cols[name] = val
+      fschema = self._fields.get(name)
+      if fschema is not None and fschema.kind == "dense":
+        inner = val.data if isinstance(val, (MaskedArray, PackedValidityColumn)) else val
+        if not isinstance(inner, np.ndarray) or inner.ndim < 1:
+          raise ValueError(f"Streaming column {name!r}: expected dense ndarray, got {type(inner).__name__}")
+        if inner.dtype != fschema.dtype or inner.shape[1:] != fschema.trailing_shape:
+          raise ValueError(
+            f"Streaming column {name!r}: schema mismatch; expected dtype={fschema.dtype}, "
+            f"trailing_shape={fschema.trailing_shape}, got dtype={inner.dtype}, shape={inner.shape}"
+          )
     tbl = Table(cols, tuple(c for c in chunk.nullable_columns if c in cols), len(chunk))
     if self.packed_nulls:
       tbl = _table_to_packed_nulls(tbl)
     return tbl
 
-  def __iter__(self) -> Iterator[tuple[Table, int]]:
+  def _iter_with_scan(
+    self,
+    selected_columns: tuple[str, ...] | None,
+    predicates: tuple[Any, ...],
+    dict_remappers: dict[str, DictionaryRemapper],
+  ) -> Iterator[tuple[Table, int]]:
     if self._closed:
       raise ValueError("ArrowStreamSource has been closed")
     if (self._started or self._consumed) and not self.rewindable:
@@ -1874,14 +2446,20 @@ class ArrowStreamSource:
         raise NonRewindableStreamError("non-rewindable ArrowStreamSource has already been started or consumed")
       self._started = True
       self.global_row_offset = 0
-      raw_iter = self._batch_iter_factory(self._selected_columns, self._predicates)
+      raw_iter = self._batch_iter_factory(selected_columns, predicates)
+
+      def _unpack_raw(item: Any) -> tuple[Table, int | None]:
+        if isinstance(item, _StreamBatchWithOffset):
+          return item.table, item.global_row_offset
+        return item, None
 
       if self.prefetch <= 0:
         try:
-          for chunk in raw_iter:
-            tbl = self._transform_chunk(chunk)
-            goff = self.global_row_offset
-            self.global_row_offset += len(tbl)
+          for raw_item in raw_iter:
+            chunk, explicit_off = _unpack_raw(raw_item)
+            tbl = self._transform_chunk(chunk, selected_columns, dict_remappers)
+            goff = explicit_off if explicit_off is not None else self.global_row_offset
+            self.global_row_offset = goff + len(tbl)
             self.batches_read += 1
             self.rows_read += len(tbl)
             self.columns_read = tuple(tbl.columns.keys())
@@ -1908,11 +2486,12 @@ class ArrowStreamSource:
 
       def _producer() -> None:
         try:
-          for chunk in raw_iter:
+          for raw_item in raw_iter:
             if stop_ev.is_set():
               break
-            tbl = self._transform_chunk(chunk)
-            if not _put_cancellable(("batch", tbl)):
+            chunk, explicit_off = _unpack_raw(raw_item)
+            tbl = self._transform_chunk(chunk, selected_columns, dict_remappers)
+            if not _put_cancellable(("batch", (tbl, explicit_off))):
               break
           else:
             _put_cancellable(("eof", None))
@@ -1935,12 +2514,13 @@ class ArrowStreamSource:
             break
           if kind == "err":
             raise payload
-          goff = self.global_row_offset
-          self.global_row_offset += len(payload)
+          tbl, explicit_off = payload
+          goff = explicit_off if explicit_off is not None else self.global_row_offset
+          self.global_row_offset = goff + len(tbl)
           self.batches_read += 1
-          self.rows_read += len(payload)
-          self.columns_read = tuple(payload.columns.keys())
-          yield payload, goff
+          self.rows_read += len(tbl)
+          self.columns_read = tuple(tbl.columns.keys())
+          yield tbl, goff
         self._consumed = True
       finally:
         stop_ev.set()
@@ -1958,17 +2538,29 @@ class ArrowStreamSource:
 
     return _iter_chunks()
 
-  def materialize(self) -> Table:
-    """Explicitly materialize all remaining batches into one contiguous :class:`Table`."""
+  def __iter__(self) -> Iterator[tuple[Table, int]]:
+    return self._iter_with_scan(self._selected_columns, self._predicates, self.dict_remappers)
+
+  def _materialize_with_scan(
+    self,
+    selected_columns: tuple[str, ...] | None,
+    predicates: tuple[Any, ...],
+    dict_remappers: dict[str, DictionaryRemapper],
+  ) -> Table:
     batches: list[Table] = []
-    for tbl, _goff in self:
-      # Unpack PackedValidityColumn back to MaskedArray if needed for eager Table parity
+    for tbl, _goff in self._iter_with_scan(selected_columns, predicates, dict_remappers):
       cols = {k: (v.to_masked_array() if isinstance(v, PackedValidityColumn) else v) for k, v in tbl.columns.items()}
       batches.append(Table(cols, tbl.nullable_columns, len(tbl)))
+    active_cols = selected_columns if selected_columns is not None else self._all_columns
+    active_nulls = tuple(c for c in self._nullable_columns if c in set(active_cols))
     if not batches:
-      empty_cols = {c: np.empty(0, dtype=self._dtypes.get(c) or np.float32) for c in self.column_names}
-      return Table(empty_cols, self.nullable_columns, 0)
+      empty_cols = {c: self._fields[c].make_array(0, for_empty_materialize=True) for c in active_cols}
+      return Table(empty_cols, active_nulls, 0)
     return _concat_columns(batches)
+
+  def materialize(self) -> Table:
+    """Explicitly materialize all remaining batches into one contiguous :class:`Table`."""
+    return self._materialize_with_scan(self._selected_columns, self._predicates, self.dict_remappers)
 
   @classmethod
   def from_tables(
@@ -1984,82 +2576,86 @@ class ArrowStreamSource:
     """Build a lazy :class:`ArrowStreamSource` over variable-size :class:`Table` row groups."""
     if not tables:
       raise ValueError("from_tables() requires at least one Table")
-    first = tables[0]
+    table_list = list(tables)
+    for idx, t in enumerate(table_list):
+      if not isinstance(t, Table):
+        raise TypeError(f"from_tables() expected Table at batch {idx}, got {type(t).__name__}")
+
+    # Validate one consistent logical schema across ALL tables upfront before any read (#833, #838, #847).
+    first = table_list[0]
     col_names = tuple(first.columns.keys())
-    dtypes: dict[str, np.dtype | None] = {}
-    for k, v in first.columns.items():
-      if isinstance(v, MaskedArray) and isinstance(v.data, np.ndarray):
-        dtypes[k] = v.data.dtype
-      elif isinstance(v, np.ndarray):
-        dtypes[k] = v.dtype
-      elif isinstance(v, EncodedArray):
-        dtypes[k] = np.dtype(np.int64)
-      else:
-        dtypes[k] = None
+    fields: dict[str, StreamFieldSchema] = {
+      cname: StreamFieldSchema.from_value(cname, first.columns[cname], nullable_hint=(cname in first.nullable_columns))
+      for cname in col_names
+    }
+    for batch_idx in range(1, len(table_list)):
+      tbl = table_list[batch_idx]
+      b_names = tuple(tbl.columns.keys())
+      if b_names != col_names:
+        missing = [c for c in col_names if c not in tbl.columns]
+        extra = [c for c in b_names if c not in first.columns]
+        raise ValueError(
+          f"Stream schema mismatch at batch {batch_idx}: expected columns {col_names}, "
+          f"got {b_names}" + (f" (missing={missing}, extra={extra})" if (missing or extra) else "")
+        )
+      for cname in col_names:
+        cur_f = StreamFieldSchema.from_value(cname, tbl.columns[cname], nullable_hint=(cname in tbl.nullable_columns))
+        fields[cname] = fields[cname].check_compatible(cur_f, batch_idx=batch_idx, path=cname)
 
-    # Compute exact row-group min/max stats (preserving exact Python int for integral dtypes and tracking NaNs)
-    stats_list: list[RowGroupStats] = []
-    if row_group_stats is not None:
-      stats_list = list(row_group_stats)
-    else:
-      for t in tables:
-        mm: dict[str, tuple[int | float | None, int | float | None]] = {}
-        nan_flags: dict[str, bool] = {}
-        for cname, cval in t.columns.items():
-          arr = cval.data if isinstance(cval, MaskedArray) else cval
-          if isinstance(arr, np.ndarray) and arr.size > 0 and arr.dtype.kind in "iuf":
-            vals = arr[cval.valid] if isinstance(cval, MaskedArray) else arr
-            if vals.size == 0:
-              mm[cname] = (None, None)
-              nan_flags[cname] = False
-            elif arr.dtype.kind in "iu":
-              mm[cname] = (int(np.min(vals)), int(np.max(vals)))
-              nan_flags[cname] = False
-            else:
-              nan_mask = np.isnan(vals)
-              has_nan = bool(np.any(nan_mask))
-              nan_flags[cname] = has_nan
-              non_nan = vals[~nan_mask] if has_nan else vals
-              if non_nan.size == 0:
-                mm[cname] = (None, None)
-              else:
-                mm[cname] = (float(np.min(non_nan)), float(np.max(non_nan)))
-          else:
-            mm[cname] = (None, None)
-            nan_flags[cname] = False
-        stats_list.append(RowGroupStats(mm, nan_flags))
+    dtypes: dict[str, np.dtype | None] = {c: fields[c].public_dtype for c in col_names}
+    nullable_cols = tuple(c for c in col_names if fields[c].nullable)
 
+    supplied_stats: list[RowGroupStats] | None = list(row_group_stats) if row_group_stats is not None else None
     holder: dict[str, Any] = {"src": None}
 
-    def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[Table]:
+    def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[_StreamBatchWithOffset]:
       src_obj = holder["src"]
-      for rg_idx, tbl in enumerate(tables):
-        st = stats_list[rg_idx]
+      pred_cols = tuple(dict.fromkeys(p.column for p in preds)) if preds else ()
+      orig_row_offset = 0
+      for rg_idx, tbl in enumerate(table_list):
+        rg_len = len(tbl)
         skip = False
-        for pred in preds:
-          c_mm = st.column_minmax.get(pred.column)
-          c_nan = st.column_has_nan.get(pred.column)
-          if c_mm is not None and not pred.may_match_stats(c_mm[0], c_mm[1], has_nan=c_nan):
-            skip = True
-            break
+        if preds:
+          # Recompute bounds and NaN facts from live array contents at scan time so mutations
+          # before first pull or between rewinds never prune matching rows (#832).
+          live_stats = {
+            cname: _compute_live_column_stats(tbl.columns[cname]) for cname in pred_cols if cname in tbl.columns
+          }
+          sup_st = supplied_stats[rg_idx] if (supplied_stats is not None and rg_idx < len(supplied_stats)) else None
+          for pred in preds:
+            l_st = live_stats.get(pred.column)
+            live_may = True if l_st is None else pred.may_match_stats(l_st[0], l_st[1], has_nan=l_st[2])
+            if not live_may:
+              if sup_st is not None:
+                c_mm = sup_st.column_minmax.get(pred.column)
+                c_nan = sup_st.column_has_nan.get(pred.column)
+                if c_mm is not None and pred.may_match_stats(c_mm[0], c_mm[1], has_nan=c_nan):
+                  continue
+              skip = True
+              break
         if skip:
           if src_obj is not None:
             src_obj.row_groups_skipped += 1
+          orig_row_offset += rg_len
           continue
         cols_to_read = selected if selected is not None else col_names
         if read_log is not None:
           read_log.append((rg_idx, tuple(cols_to_read)))
         sub_cols = {k: tbl.columns[k] for k in cols_to_read if k in tbl.columns}
-        yield Table(sub_cols, tuple(c for c in tbl.nullable_columns if c in sub_cols), len(tbl))
+        sub_nulls = tuple(c for c in nullable_cols if c in sub_cols)
+        yield _StreamBatchWithOffset(Table(sub_cols, sub_nulls, rg_len), orig_row_offset)
+        orig_row_offset += rg_len
 
     src = cls(
       column_names=col_names,
       dtypes=dtypes,
-      nullable_columns=first.nullable_columns,
+      nullable_columns=nullable_cols,
       batch_iter_factory=_factory,
       rewindable=rewindable,
       prefetch=prefetch,
       packed_nulls=packed_nulls,
+      fields=fields,
+      tracks_skipped_row_offsets=True,
     )
     holder["src"] = src
     return src
@@ -2103,48 +2699,23 @@ class _ArrowStreamOwner:
       _release_stream_and_schema(pair[0], pair[1])
 
 
-def _dtype_from_c_schema_node(sch: ArrowSchema) -> np.dtype | None:
-  fmt = bytes(sch.format) if sch.format else b""
-  if sch.dictionary:
-    _dictionary_schema(sch)
-    return np.dtype(np.int64)
-  if fmt in ARROW_TO_DTYPE:
-    return ARROW_TO_DTYPE[fmt]
-  if fmt in ARROW_TEMPORAL_NS:
-    return np.dtype(np.int64)
-  return None
-
-
 def _schema_info_from_c_schema(
   sch: ArrowSchema,
-) -> tuple[tuple[str, ...], dict[str, np.dtype | None], tuple[str, ...], bool]:
+) -> tuple[tuple[str, ...], dict[str, np.dtype | None], tuple[str, ...], dict[str, StreamFieldSchema], bool]:
   fmt = bytes(sch.format) if sch.format else b""
   if fmt == b"+s":
-    col_names: list[str] = []
-    dtypes: dict[str, np.dtype | None] = {}
-    nullable: list[str] = []
-    for idx in range(int(sch.n_children)):
-      csch = sch.children[idx].contents
-      cname = csch.name.decode("utf-8") if csch.name is not None else f"col_{idx}"
-      col_names.append(cname)
-      dtypes[cname] = _dtype_from_c_schema_node(csch)
-      if bool(csch.flags & 2):
-        nullable.append(cname)
-    return tuple(col_names), dtypes, tuple(nullable), True
+    root_field = StreamFieldSchema.from_c_schema(sch, name_override="<root>")
+    col_names = tuple(f.name for f in root_field.fields)
+    fields = {f.name: f for f in root_field.fields}
+    dtypes = {f.name: f.public_dtype for f in root_field.fields}
+    nullable = tuple(f.name for f in root_field.fields if f.nullable)
+    return col_names, dtypes, nullable, fields, True
 
   # Non-struct stream (e.g. PyArrow ChunkedArray of primitives, strings, lists, or dicts)
-  if not (
-    sch.dictionary or fmt in ARROW_TO_DTYPE or fmt in ARROW_TEMPORAL_NS or fmt in (b"z", b"Z", b"u", b"U", b"+l", b"+L")
-  ):
-    raise NotImplementedError(
-      f"Arrow stream format {fmt.decode(errors='replace')!r} is not supported in Parakeet; "
-      f"supported formats: {', '.join(SUPPORTED_ARROW_FORMATS)}"
-    )
-  raw_name = sch.name.decode("utf-8") if sch.name is not None else ""
-  col_name = raw_name if raw_name else "value"
-  dt = _dtype_from_c_schema_node(sch)
-  nullable_t = (col_name,) if bool(sch.flags & 2) else ()
-  return (col_name,), {col_name: dt}, nullable_t, False
+  single_field = StreamFieldSchema.from_c_schema(sch)
+  cname = single_field.name
+  nullable_t = (cname,) if single_field.nullable else ()
+  return (cname,), {cname: single_field.public_dtype}, nullable_t, {cname: single_field}, False
 
 
 def from_arrow_stream(
@@ -2188,7 +2759,7 @@ def from_arrow_stream(
   first_stream, first_sch = _open_capsule(obj)
   initial_owner = _ArrowStreamOwner(first_stream, first_sch)
   try:
-    col_names, dtypes, nullable, is_struct = _schema_info_from_c_schema(first_sch)
+    col_names, dtypes, nullable, fields, is_struct = _schema_info_from_c_schema(first_sch)
   except BaseException:
     initial_owner.close()
     raise
@@ -2240,6 +2811,7 @@ def from_arrow_stream(
     prefetch=prefetch,
     packed_nulls=packed_nulls,
     close_cb=initial_owner.close,
+    fields=fields,
   )
 
 
@@ -2266,6 +2838,17 @@ def scan_parquet(
   dtypes: dict[str, np.dtype | None] = {}
   float_cols: set[str] = set()
   nullable: list[str] = []
+  fields: dict[str, StreamFieldSchema] = {}
+  if hasattr(pa_schema, "__arrow_c_schema__"):
+    try:
+      c_sch = _move_capsule_schema(pa_schema.__arrow_c_schema__())
+      try:
+        _, _, _, fields, _ = _schema_info_from_c_schema(c_sch)
+      finally:
+        if c_sch.release:
+          c_sch.release(ctypes.byref(c_sch))
+    except Exception:  # noqa: BLE001
+      fields = {}
   for pa_field in pa_schema:
     if pa.types.is_floating(pa_field.type):
       float_cols.add(pa_field.name)
@@ -2278,17 +2861,36 @@ def scan_parquet(
       dtypes[pa_field.name] = None
     if pa_field.nullable:
       nullable.append(pa_field.name)
+    if pa_field.name not in fields:
+      dt_f = dtypes[pa_field.name]
+      fields[pa_field.name] = (
+        StreamFieldSchema(
+          name=pa_field.name,
+          kind="dense",
+          dtype=dt_f,
+          trailing_shape=(),
+          nullable=bool(pa_field.nullable),
+          materialize_masked_empty=False,
+        )
+        if dt_f is not None
+        else StreamFieldSchema(name=pa_field.name, kind="unknown", nullable=bool(pa_field.nullable))
+      )
 
+  has_rg_counts = all(
+    isinstance(getattr(pf.metadata.row_group(i), "num_rows", None), int) for i in range(pf.metadata.num_row_groups)
+  )
   holder: dict[str, Any] = {"src": None}
 
-  def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[Table]:
+  def _factory(selected: tuple[str, ...] | None, preds: Sequence[Any]) -> Iterator[Any]:
     src_obj = holder["src"]
     pf_local = pq.ParquetFile(p_str)
     cols_list = list(selected) if selected is not None else list(all_cols)
     meta = pf_local.metadata
-    kept_rgs: list[int] = []
+    kept_rgs: list[tuple[int, int]] = []
+    orig_off = 0
     for rg_i in range(meta.num_row_groups):
       rg = meta.row_group(rg_i)
+      rg_rows = getattr(rg, "num_rows", None)
       skip = False
       if preds:
         col_stats: dict[str, tuple[Any, Any, bool]] = {}
@@ -2310,14 +2912,25 @@ def scan_parquet(
         if src_obj is not None:
           src_obj.row_groups_skipped += 1
       else:
-        kept_rgs.append(rg_i)
+        kept_rgs.append((rg_i, orig_off))
+      if isinstance(rg_rows, int):
+        orig_off += rg_rows
     if not kept_rgs:
       return
     bs = int(batch_size) if batch_size is not None else 65536
-    for rb in pf_local.iter_batches(batch_size=bs, row_groups=kept_rgs, columns=cols_list):
-      tbl = from_arrow(rb)
-      if isinstance(tbl, Table):
-        yield tbl
+    if has_rg_counts:
+      for rg_i, rg_base in kept_rgs:
+        cur_off = rg_base
+        for rb in pf_local.iter_batches(batch_size=bs, row_groups=[rg_i], columns=cols_list):
+          tbl = from_arrow(rb)
+          if isinstance(tbl, Table):
+            yield _StreamBatchWithOffset(tbl, cur_off)
+            cur_off += len(tbl)
+    else:
+      for rb in pf_local.iter_batches(batch_size=bs, row_groups=[rg_i for rg_i, _ in kept_rgs], columns=cols_list):
+        tbl = from_arrow(rb)
+        if isinstance(tbl, Table):
+          yield tbl
 
   src = ArrowStreamSource(
     column_names=all_cols,
@@ -2329,6 +2942,8 @@ def scan_parquet(
     packed_nulls=packed_nulls,
     columns=columns,
     predicates=predicates,
+    fields=fields,
+    tracks_skipped_row_offsets=has_rg_counts,
   )
   holder["src"] = src
   return src
@@ -2376,6 +2991,7 @@ __all__ = [
   "MaskedArray",
   "PackedValidityColumn",
   "RowGroupStats",
+  "StreamFieldSchema",
   "Table",
   "api_info",
   "from_arrow",
