@@ -7688,14 +7688,36 @@ def infer_homomorphism_ir(
   if fold_in.carries or fold_out.carries:
     return None
 
-  in_laws = analyze_combiner_ir(fold_in.combine, [fold_in.a], [fold_in.b], [fold_in.combined])
-  out_laws = analyze_combiner_ir(fold_out.combine, [fold_out.a], [fold_out.b], [fold_out.combined])
-  if len(in_laws) != 1 or not in_laws[0].associative:
+  src = _analyze_associative_fold(fold_in)
+  if src is None:
     return None
-  if len(out_laws) != 1 or not out_laws[0].associative:
+  dst = _analyze_associative_fold(fold_out)
+  if dst is None:
     return None
-  in_law, out_law = in_laws[0], out_laws[0]
+  return _infer_homomorphism_from_folds(f_expr, x_var, src, dst, elt_in, elt_out, body_stmts)
 
+
+def _analyze_associative_fold(fold: ir.Fold) -> tuple[ir.Fold, CoupledGroupLaw] | None:
+  """Pair a fold with its law for immediate use while the IR is unchanged."""
+  if fold.carries:
+    return None
+  laws = analyze_combiner_ir(fold.combine, [fold.a], [fold.b], [fold.combined])
+  if len(laws) != 1 or not laws[0].associative:
+    return None
+  return fold, laws[0]
+
+
+def _infer_homomorphism_from_folds(
+  f_expr: ir.Expr,
+  x_var: ir.Var,
+  src: tuple[ir.Fold, CoupledGroupLaw],
+  dst: tuple[ir.Fold, CoupledGroupLaw],
+  elt_in: ScalarType,
+  elt_out: ScalarType,
+  body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
+) -> HomomorphismLaw | None:
+  fold_in, in_law = src
+  fold_out, out_law = dst
   prepared = _abstract_invariant_exprs(f_expr, x_var, list(body_stmts))
   if prepared is None:
     return None

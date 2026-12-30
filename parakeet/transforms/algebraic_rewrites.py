@@ -31,6 +31,8 @@ from ..syntax.clone import Cloner, subst_expr
 from ..syntax.ops import ONE, ZERO, I, cmp, iadd, idiv, imin, imul, isub
 from .algebraic_properties import (
   Exactness,
+  _analyze_associative_fold,
+  _infer_homomorphism_from_folds,
   analyze_combiner_ir,
   folds_equivalent_ir,
   infer_homomorphism_ir,
@@ -351,15 +353,21 @@ def _rewrite_reduce_homomorphism(
         if fold_out.op != cand_op:
           candidates.append((_make_prim_fold(cand_op, elt_in), False))
 
-  out_laws = analyze_combiner_ir(fold_out.combine, [fold_out.a], [fold_out.b], [fold_out.combined])
-  if len(out_laws) != 1 or not out_laws[0].associative:
+  if not candidates:
     return None
-  out_law = out_laws[0]
+  dst = _analyze_associative_fold(fold_out)
+  if dst is None:
+    return None
+  _, out_law = dst
 
   for fold_in, is_prod_guided in candidates:
     if fold_in.result.type is not elt_in:
       continue
-    hom = infer_homomorphism_ir(f_expr, y_var, fold_in, fold_out, elt_in, elt_out)
+    src = _analyze_associative_fold(fold_in)
+    if src is None:
+      continue
+    _, in_law = src
+    hom = _infer_homomorphism_from_folds(f_expr, y_var, src, dst, elt_in, elt_out)
     if hom is None:
       continue
     # Exactness soundness gating:
@@ -372,11 +380,6 @@ def _rewrite_reduce_homomorphism(
       continue
     if hom.exactness == Exactness.FP_REASSOC and not is_prod_guided:
       continue
-
-    in_laws = analyze_combiner_ir(fold_in.combine, [fold_in.a], [fold_in.b], [fold_in.combined])
-    if len(in_laws) != 1 or not in_laws[0].associative:
-      continue
-    in_law = in_laws[0]
 
     # Empty-axis / identity soundness
     needs_nonempty_guard = False
