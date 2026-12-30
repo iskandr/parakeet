@@ -2033,6 +2033,7 @@ def _build_pass_schedule(
 
   filter_dep_pass: dict[int, int] = {}
   buf_dep_pass: dict[int, int] = {}
+  emitted_buf_uids: set[int] = set()
 
   def _expr_buf_dep(exprs: Sequence[ir.Expr]) -> int:
     dep = -1
@@ -2060,7 +2061,7 @@ def _build_pass_schedule(
     if isinstance(st, ir.Check):
       if _is_stream_shape_tautology(st.cond, streamed_len_uids, scalar_defs):
         continue
-      dep = _expr_dep_pass([st.cond, *st.args], materialize_extent=True)
+      dep = max(_expr_dep_pass([st.cond, *st.args], materialize_extent=True), last_check_pass)
       if dep >= 0:
         passes[dep][2] = True
         last_check_pass = max(last_check_pass, dep)
@@ -2076,9 +2077,15 @@ def _build_pass_schedule(
       for d in st.shape:
         if isinstance(d, ir.Var) and d.uid in filter_dep_pass:
           dep = max(dep, filter_dep_pass[d.uid])
-      if any(isinstance(sub, ir.Check) for sub in ir.walk_stmts(st.body)):
+      can_fail = any(isinstance(sub, ir.Check) for sub in ir.walk_stmts(st.body)) or any(
+        f.init is None and f.empty is not None for f in st.folds
+      )
+      if can_fail:
         dep = max(dep, last_check_pass)
       p_idx = _find_or_add_reduce_pass(dep + 1, "reduce", st.folds[0].result.name if st.folds else "reduce")
+      if can_fail:
+        passes[p_idx][2] = True
+        last_check_pass = max(last_check_pass, p_idx)
       for f in st.folds:
         var_ready_pass[f.result.uid] = p_idx
         for cy in f.carries:
@@ -2087,26 +2094,38 @@ def _build_pass_schedule(
 
     if isinstance(st, ir.IndexFilter):
       d_exprs = _stmt_data_exprs(st)
+      has_inner_chk = any(isinstance(sub, ir.Check) for sub in ir.walk_stmts(st.body))
       dep = max(
         _expr_dep_pass(d_exprs, ignore_uids={st.index.uid}, materialize_extent=True),
         _expr_buf_dep(d_exprs),
       )
+      if has_inner_chk:
+        dep = max(dep, last_check_pass)
       filter_dep_pass[st.count.uid] = dep
       if isinstance(st.out, ir.Var):
         buf_dep_pass[st.out.uid] = dep
       if st.count.uid in filter_count_data_uids:
         p_idx = _find_or_add_reduce_pass(dep + 1, "count", st.count.name)
         var_ready_pass[st.count.uid] = p_idx
+        if has_inner_chk:
+          passes[p_idx][2] = True
+          last_check_pass = max(last_check_pass, p_idx)
       elif isinstance(st.out, ir.Var) and st.out.uid in result_buf_uids:
         # Filter output buffer itself escapes directly as a query result (e.g. np.nonzero)
         min_emit = max(dep + 1, last_check_pass + 1)
         if emit_pass_idx is not None and emit_pass_idx >= min_emit:
           passes[emit_pass_idx][1].append(st.out.name)
+          e_idx = emit_pass_idx
         else:
           while len(passes) < min_emit:
             passes.append(["count", ["count_rows"], False, len(passes) == 0])
           emit_pass_idx = len(passes)
           passes.append(["emit", [st.out.name], False, emit_pass_idx == 0])
+          e_idx = emit_pass_idx
+        emitted_buf_uids.add(st.out.uid)
+        if has_inner_chk:
+          passes[e_idx][2] = True
+          last_check_pass = max(last_check_pass, e_idx)
       continue
 
     if isinstance(st, (ir.IndexMap, ir.IndexScan, ir.IndexExpand)):
@@ -2116,10 +2135,13 @@ def _build_pass_schedule(
         else ({st.index.uid} if isinstance(st, (ir.IndexScan, ir.IndexExpand)) else set())
       )
       d_exprs = _stmt_data_exprs(st)
+      has_inner_chk = any(isinstance(sub, ir.Check) for sub in ir.walk_stmts([st]))
       dep = max(
         _expr_dep_pass(d_exprs, ignore_uids=loop_uids, materialize_extent=True),
         _expr_buf_dep(d_exprs),
       )
+      if has_inner_chk:
+        dep = max(dep, last_check_pass)
       if isinstance(st, ir.IndexMap):
         for d in st.shape:
           if isinstance(d, ir.Var) and d.uid in filter_dep_pass:
@@ -2145,11 +2167,17 @@ def _build_pass_schedule(
       min_emit = max(dep + 1, last_check_pass + 1)
       if emit_pass_idx is not None and emit_pass_idx >= min_emit:
         passes[emit_pass_idx][1].append(type(st).__name__)
+        e_idx = emit_pass_idx
       else:
         while len(passes) < min_emit:
           passes.append(["count", ["count_rows"], False, len(passes) == 0])
         emit_pass_idx = len(passes)
         passes.append(["emit", [type(st).__name__], False, emit_pass_idx == 0])
+        e_idx = emit_pass_idx
+      emitted_buf_uids.update(written_bufs)
+      if has_inner_chk:
+        passes[e_idx][2] = True
+        last_check_pass = max(last_check_pass, e_idx)
       continue
 
     if isinstance(st, ir.IndexScatter):
@@ -2169,6 +2197,28 @@ def _build_pass_schedule(
   for r in fn.results:
     if isinstance(r, ir.Var):
       _expr_dep_pass([r], materialize_extent=True)
+
+  # Ensure direct returned streamed input columns (with no map) also have an emit pass (#881)
+  for r in fn.results:
+    if (
+      isinstance(r, ir.ArrayResult)
+      and isinstance(r.buf, ir.Var)
+      and r.buf.uid in streamed_buf_uids
+      and r.buf.uid not in emitted_buf_uids
+    ):
+      min_emit = max(0, last_check_pass + 1)
+      if emit_pass_idx is not None and emit_pass_idx >= min_emit:
+        passes[emit_pass_idx][1].append(r.buf.name)
+      elif min_emit == 0 and passes and passes[0][0] == "count" and passes[0][1] == ["count_rows"]:
+        passes[0][0] = "emit"
+        passes[0][1].append(r.buf.name)
+        emit_pass_idx = 0
+      else:
+        while len(passes) < min_emit:
+          passes.append(["count", ["count_rows"], False, len(passes) == 0])
+        emit_pass_idx = len(passes)
+        passes.append(["emit", [r.buf.name], False, emit_pass_idx == 0])
+      emitted_buf_uids.add(r.buf.uid)
 
   if not passes:
     kind: Literal["count", "reduce", "emit"] = "reduce" if has_reduce else "emit"
