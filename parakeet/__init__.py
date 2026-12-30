@@ -57,7 +57,18 @@ from .api import (
   to_host,
   typed_repr,
 )
-from .arrow import MaskedArray, Table, from_arrow, to_arrow, to_arrow_stream
+from .arrow import (
+  ArrowStreamSource,
+  DictionaryRemapper,
+  MaskedArray,
+  PackedValidityColumn,
+  Table,
+  from_arrow,
+  from_arrow_stream,
+  scan_parquet,
+  to_arrow,
+  to_arrow_stream,
+)
 from .atomistic import AtomTable, MolGraph, Neighbors, from_atoms, from_fingerprint, from_graph, from_molecules
 from .compilation import measure_compilation
 from .config import config, options
@@ -192,6 +203,7 @@ from .transforms.algebraic_graph import (
   SegmentedAxis,
   Separable,
   SharedInputs,
+  StreamedAxis,
   classify_call_boundary,
   compute_boundary_profile,
 )
@@ -340,23 +352,23 @@ __all__ = [
   "AlgebraicGraph", "BoundaryAction", "BoundaryProfile", "CallNode", "CondExpr", "CoordNode", "EqualReduction",
   "ExpandExpr", "Extent", "FrontierPort", "InputNode", "LiveFieldsInfo", "LoopExpr",
   "MapExpr", "Normalized", "OpaqueOp", "RecurrenceExpr", "ReduceExpr", "ScatterExpr", "SegmentedAxis", "Separable",
-  "SharedInputs", "analyze_live_fields", "classify_call_boundary", "compute_boundary_profile",
+  "SharedInputs", "StreamedAxis", "analyze_live_fields", "classify_call_boundary", "compute_boundary_profile",
   "PRIMITIVE_AXIOMS", "AlgebraicSignature", "AxisRole", "CoupledGroupLaw", "ElementProof", "Exactness",
   "FoldAlgebraicSummary", "FunctionAlgebraicSummary", "OperatorAlgebraicProfile", "PrimarySummary",
   "PrimitiveAxiom", "PropertyProof", "RecordSummary",
   "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
   "algebraic_signature", "inspect_algebraic_properties", "FootprintReport", "estimate_memory_footprint",
-    "Alphabet", "BackendError", "BackendUnavailable", "BitPackedArray", "PackedRows", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
+    "Alphabet", "ArrowStreamSource", "BackendError", "BackendUnavailable", "BitPackedArray", "DictionaryRemapper", "PackedRows", "PackedValidityColumn", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
     "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RecordArray", "RewriteReport", "SortedIndex",
     "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
     "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
     "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
     "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "core_ops", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
-    "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "hessian", "hvp", "ifilter_reduce",
+    "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "from_arrow_stream", "hessian", "hvp", "ifilter_reduce",
     "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
     "linear_transpose", "linearize", "map", "measure_compilation", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
-    "pmap2_trim", "popcount", "prewarm_core", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
+    "pmap2_trim", "popcount", "prewarm_core", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scan_parquet", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
     "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
     "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
     "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",

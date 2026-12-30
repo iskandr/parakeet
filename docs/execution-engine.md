@@ -212,14 +212,23 @@ def screen_compounds(mw, logp, mol_id, fps, queries, max_mw=500.0, max_logp=5.0,
    chunks oversized arrays automatically across `chunked_1stream` and
    `chunked_2stream` under `memory_budget`.
 
-### Planned streaming I/O boundary (`#283`, `#284`, `#286`, `#291`, `#294`)
+### Data-Parallel Streaming I/O Boundary (`#291`, `#765`)
 
-Today, `from_arrow` drains an `ArrowArrayStream` into an in-memory `Table`
-before execution, and `from_anndata` requires an in-memory expression matrix
-(`isbacked=False`). Scaling to datasets larger than host RAM (Parquet datasets,
-Arrow `RecordBatchReader` streams, backed `.h5ad` / Zarr sparse matrices)
-requires explicit lazy runtime container types so on-disk data is never
-accidentally materialized at the `@par.jit` boundary.
+Parakeet provides lazy, schema-first disk-to-GPU streaming via
+[`ArrowStreamSource`](api.md#parakeet.arrow.ArrowStreamSource)
+([`par.scan_parquet`](api.md#parakeet.arrow.scan_parquet) and
+[`par.from_arrow_stream(..., lazy=True)`](api.md#parakeet.arrow.from_arrow_stream)),
+while keeping `from_arrow` eager for backward compatibility and
+`from_anndata` in-memory until backed `.h5ad` / Zarr adapters land.
+[`StreamedAxis`](api.md#parakeet.StreamedAxis) decomposes data-parallel queries
+over unbounded chunk streams into `(init, update_chunk, merge_states, finalize)`
+plans via Parakeet's inferred combiner witnesses (`analyze_combiner_ir` /
+`AlgebraicGraph`), pushes live columns and conservative row-group min/max
+predicates down to the reader, transfers packed 1-bit Arrow validity bitmaps
+([`PackedValidityColumn`](api.md#parakeet.arrow.PackedValidityColumn)), and
+overlaps `[CPU I/O C+2 ‖ H2D C+1 ‖ GPU Update(S, C)]` with VRAM-watermarked
+`SpillableGroupMap` spill/merge inside
+[`ExecutionEngine`](api.md#parakeet.runtime.ExecutionEngine).
 
 #### Where lazy and disk-resident objects live
 
