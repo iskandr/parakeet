@@ -28,7 +28,7 @@ import math
 import pickle
 import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1218,8 +1218,10 @@ class ExecutionEngine:
 
       if spilled_entries and merge_states is not None:
         # Merge spilled partitions strictly left-to-right in input order, then fold unspilled tail last.
-        tail_state = state if has_active_tail else None
-        tail_bytes = int(state_bytes_fn(tail_state)) if (tail_state is not None and state_bytes_fn is not None) else 0
+        # Keep tail presence strictly independent of the user's state payload so `None` is valid (#841).
+        tail_present = has_active_tail
+        tail_state = state
+        tail_bytes = int(state_bytes_fn(tail_state)) if (tail_present and state_bytes_fn is not None) else 0
         state = None
 
         def _load_spilled(idx: int) -> tuple[Any, int]:
@@ -1250,7 +1252,7 @@ class ExecutionEngine:
             live_b = acc_b + tail_bytes + in_mem_spill_bytes
             if live_b > stats.peak_state_bytes:
               stats.peak_state_bytes = live_b
-        if tail_state is not None:
+        if tail_present:
           acc = merge_states(acc, tail_state)
           if state_bytes_fn is not None:
             acc_b = int(state_bytes_fn(acc))
@@ -1281,25 +1283,27 @@ class ExecutionEngine:
     is_gpu: bool = False,
     **kwargs: Any,
   ) -> Any:
-    """Plan and execute a ``@par.jit`` query over an :class:`~parakeet.arrow.ArrowStreamSource` (#812).
+    """Plan and execute a ``@par.jit`` query over an :class:`~parakeet.arrow.ArrowStreamSource` (#812)."""
+    opts = StreamQueryOptions(
+      backend=backend,
+      stage_h2d=stage_h2d,
+      spill_watermark_bytes=spill_watermark_bytes,
+      is_gpu=is_gpu,
+    )
+    return self._run_stream_query_bound(jit_fn, args, kwargs, opts)
 
-    Consumes :func:`~parakeet.transforms.streaming_plan.analyze_stream_plan` end-to-end:
-
-    1. Specializes ``jit_fn`` schema-first on a synthetic 2-row schema-derived :class:`Table`
-       without pulling any batches from ``source``.
-    2. Classifies the query with ``analyze_stream_plan`` (failing fast with
-       :class:`NonStreamableError` or :class:`NonRewindableStreamError` before reading
-       a single byte when unsupported).
-    3. Automatically pushes ``plan.live_columns`` and ``plan.predicate_clauses`` down
-       onto ``source``.
-    4. Executes ``chunk_local``, associative ``monoid_reduce`` / ``external_spill``
-       (compiling chunk mergers directly from inferred IR combiners via
-       :func:`analyze_combiner_ir`, never a hardcoded allowlist), ``prefix_scan``, or
-       ``two_pass`` queries through :meth:`run_streaming_3stage`.
-    """
+  def _run_stream_query_bound(
+    self,
+    jit_fn: Any,
+    user_args: tuple[Any, ...],
+    user_kwargs: dict[str, Any],
+    options: StreamQueryOptions | None = None,
+  ) -> Any:
+    """Bind ``user_args`` / ``user_kwargs`` independently of engine ``options`` (#826),
+    plan over an isolated per-query scan view (#821), and execute the exact dependency schedule (#845)."""
     import numpy as np
 
-    from ..arrow import ArrowStreamSource, MaskedArray, PackedValidityColumn, Table, _concat_columns
+    from ..arrow import ArrowStreamSource, MaskedArray, Table, _concat_columns
     from ..ragged import RaggedArray
     from ..transforms.memory_budget import (
       _analyze_streamable_reduce,
@@ -1309,22 +1313,30 @@ class ExecutionEngine:
       _eval_ir_expr_numpy,
     )
     from ..transforms.streaming_plan import (
+      NonRewindableStreamError,
       NonStreamableError,
+      _analyze_fn_stream_plan,
+      _extract_array_unit_flags_from_keys,
       _resolve_operator_ir,
-      analyze_stream_plan,
     )
+
+    opts = options if options is not None else StreamQueryOptions()
+    backend = opts.backend
+    stage_h2d = opts.stage_h2d
+    spill_watermark_bytes = opts.spill_watermark_bytes
+    is_gpu = opts.is_gpu
 
     # 1. Identify the ArrowStreamSource argument slot(s)
     source: ArrowStreamSource | None = None
     src_pos_slots: list[int] = []
     src_kw_slots: list[str] = []
-    for i, a in enumerate(args):
+    for i, a in enumerate(user_args):
       if isinstance(a, ArrowStreamSource):
         if source is not None and a is not source:
           raise ValueError("run_stream_query supports a single ArrowStreamSource per call")
         source = a
         src_pos_slots.append(i)
-    for k, v in kwargs.items():
+    for k, v in user_kwargs.items():
       if isinstance(v, ArrowStreamSource):
         if source is not None and v is not source:
           raise ValueError("run_stream_query supports a single ArrowStreamSource per call")
@@ -1333,25 +1345,21 @@ class ExecutionEngine:
     if source is None:
       raise TypeError("run_stream_query expects at least one ArrowStreamSource argument")
 
-    def _build_schema_table(src: ArrowStreamSource, n_rows: int) -> tuple[Table, list[str]]:
+    def _build_schema_table(src_or_view: Any, n_rows: int) -> tuple[Table, list[tuple[str, str]]]:
       cols: dict[str, Any] = {}
-      leaf_names: list[str] = []
-      for cname in src.column_names:
-        dt = src.dtypes.get(cname)
-        if dt is not None:
-          cols[cname] = np.zeros(n_rows, dtype=dt)
-          leaf_names.append(cname)
-        else:
-          seqs = [b"a"] * n_rows
-          cols[cname] = RaggedArray.from_sequences(seqs, dtype=np.uint8)
-          leaf_names.extend([cname, cname])
-      return Table(cols, src.nullable_columns, n_rows), leaf_names
+      leaf_specs: list[tuple[str, str]] = []
+      fields_map = src_or_view.fields
+      for cname in src_or_view.column_names:
+        fschema = fields_map[cname]
+        cols[cname] = fschema.make_array(n_rows, for_empty_materialize=False)
+        leaf_specs.extend(fschema.leaf_specs(column_name=cname))
+      return Table(cols, src_or_view.nullable_columns, n_rows), leaf_specs
 
     def _sub_args(tbl: Table) -> tuple[tuple[Any, ...], dict[str, Any]]:
-      a_list = list(args)
+      a_list = list(user_args)
       for idx in src_pos_slots:
         a_list[idx] = tbl
-      kw_dict = dict(kwargs)
+      kw_dict = dict(user_kwargs)
       for k in src_kw_slots:
         kw_dict[k] = tbl
       return tuple(a_list), kw_dict
@@ -1371,31 +1379,30 @@ class ExecutionEngine:
         return sum(_count_array_leaves(x) for x in val.values())
       return 0
 
-    def _specialize_with_table(tbl: Table, tbl_leaf_names: list[str]) -> tuple[Any, ir.Function, list[str], set[int]]:
+    def _specialize_with_table(
+      tbl: Table, tbl_leaf_specs: list[tuple[str, str]]
+    ) -> tuple[Any, list[Any], ir.Function, list[str], list[tuple[str, str]], set[int]]:
       s_args, s_kwargs = _sub_args(tbl)
-      if backend is not None:
-        from ..config import options as cfg_options
-
-        with cfg_options(backend=backend):
-          spec = jit_fn.specialize(*s_args, **s_kwargs)
-      else:
-        spec = jit_fn.specialize(*s_args, **s_kwargs)
+      spec, passed_leaves, _ = jit_fn._prepare(s_args, s_kwargs, backend)
       ir_fn = _resolve_operator_ir(spec)
-      # Map every ArrayParam leaf position in bound parameter order to logical column/arg names
       bound_names, bound_vals = jit_fn._bind(s_args, s_kwargs)
       all_arr_names: list[str] = []
+      all_arr_specs: list[tuple[str, str]] = []
       streamed_arr_indices: set[int] = set()
       arr_cursor = 0
       for bname, bval in zip(bound_names, bound_vals, strict=True):
         if bval is tbl:
-          for cn in tbl_leaf_names:
+          for cn, role in tbl_leaf_specs:
             all_arr_names.append(cn)
+            all_arr_specs.append((cn, role))
             streamed_arr_indices.add(arr_cursor)
             arr_cursor += 1
         else:
           cnt = _count_array_leaves(bval)
           for j in range(cnt):
-            all_arr_names.append(f"__arg_{bname}_{j}")
+            nm = f"__arg_{bname}_{j}"
+            all_arr_names.append(nm)
+            all_arr_specs.append((nm, "non_streamed"))
             arr_cursor += 1
       streamed_buf_uids: set[int] = set()
       arr_i = 0
@@ -1404,75 +1411,101 @@ class ExecutionEngine:
           if arr_i in streamed_arr_indices:
             streamed_buf_uids.add(p.buf.uid)
           arr_i += 1
-      return spec, ir_fn, all_arr_names, streamed_buf_uids
+      return spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids
+
+    def _analyze_spec(
+      spec_obj: Any,
+      ir_fn_obj: ir.Function,
+      tbl_leaf_specs: list[tuple[str, str]],
+      arr_names: list[str],
+    ) -> Any:
+      uflags = _extract_array_unit_flags_from_keys(spec_obj.keys)
+      p_obj, _ = _analyze_fn_stream_plan(
+        ir_fn_obj,
+        streamed_param_names=list(dict.fromkeys(cn for cn, _ in tbl_leaf_specs)),
+        column_names=arr_names,
+        rewindable=source.rewindable,
+        raise_on_error=True,
+        _array_unit_flags=uflags,
+      )
+      return p_obj
 
     # 2. Schema-first specialization & static StreamPlan analysis (0 batches read!)
-    sample_tbl, leaf_names = _build_schema_table(source, n_rows=2)
-    spec, ir_fn, all_arr_names, streamed_buf_uids = _specialize_with_table(sample_tbl, leaf_names)
-    plan = analyze_stream_plan(
-      ir_fn,
-      streamed_param_names=list(dict.fromkeys(leaf_names)),
-      column_names=all_arr_names,
-      rewindable=source.rewindable,
-      raise_on_error=True,
+    sample_tbl, leaf_specs = _build_schema_table(source, n_rows=2)
+    spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids = _specialize_with_table(
+      sample_tbl, leaf_specs
     )
+    plan = _analyze_spec(spec, ir_fn, leaf_specs, all_arr_names)
     self._last_stream_plan = plan
 
-    # 3. Automatically push down column projection & conservative row-group predicates
-    prev_cols = source.column_names
-    if plan.live_columns:
-      source.select_columns(plan.live_columns)
-    if plan.predicate_clauses:
-      existing_preds = getattr(source, "_predicates", ())
-      merged_preds = tuple(dict.fromkeys((*existing_preds, *plan.predicate_clauses)))
-      source.set_row_group_predicates(merged_preds)
+    # 3. Create an isolated per-query scan view (NEVER mutating `source`) (#821)
+    query_cols = plan.live_columns if plan.live_columns else None
+    if plan.uses_global_positions and not source.tracks_skipped_row_offsets:
+      query_preds: tuple[Any, ...] = ()
+    else:
+      query_preds = plan.predicate_clauses
+    scan_view = source.open_scan(columns=query_cols, predicates=query_preds)
 
-    # Re-specialize on the pruned live-column schema (still 0 batches read!)
-    if source.column_names != prev_cols:
-      sample_tbl, leaf_names = _build_schema_table(source, n_rows=2)
-      spec, ir_fn, all_arr_names, streamed_buf_uids = _specialize_with_table(sample_tbl, leaf_names)
+    # Re-specialize on the projected live-column schema (still 0 batches read!)
+    if scan_view.column_names != source.column_names:
+      sample_tbl, leaf_specs = _build_schema_table(scan_view, n_rows=2)
+      spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids = _specialize_with_table(
+        sample_tbl, leaf_specs
+      )
+      plan = _analyze_spec(spec, ir_fn, leaf_specs, all_arr_names)
+      self._last_stream_plan = plan
+
+    view_fields = scan_view.fields
 
     def _normalize_chunk_table(tbl: Table) -> Table:
-      cols = {k: (v.to_masked_array() if isinstance(v, PackedValidityColumn) else v) for k, v in tbl.columns.items()}
-      return Table(cols, tbl.nullable_columns, len(tbl))
+      cols = {k: (view_fields[k].normalize_for_execution(v) if k in view_fields else v) for k, v in tbl.columns.items()}
+      return Table(cols, scan_view.nullable_columns, len(tbl))
 
     def _call_chunk(tbl: Table) -> Any:
       c_args, c_kwargs = _sub_args(_normalize_chunk_table(tbl))
-      if backend is not None:
-        return jit_fn(*c_args, _backend=backend, **c_kwargs)
-      return jit_fn(*c_args, **c_kwargs)
+      c_spec, c_leaves, c_fixups = jit_fn._prepare(c_args, c_kwargs, backend)
+      res = c_spec._run(c_leaves)
+      if c_fixups:
+        for original, converted in c_fixups:
+          if original.flags.writeable:
+            np.copyto(original, converted, casting="unsafe")
+      return res
 
     def _empty_result() -> Any:
-      empty_tbl, _ = _build_schema_table(source, n_rows=0)
+      empty_tbl, _ = _build_schema_table(scan_view, n_rows=0)
       return _call_chunk(empty_tbl)
 
-    def _as_tuple(res: Any, n_res: int) -> tuple[Any, ...]:
-      if n_res == 1:
-        return (res,)
-      if isinstance(res, tuple) and len(res) == n_res:
-        return res
-      return (res,)
+    result_spec = spec.result_spec
+    n_res = len(ir_fn.results)
 
-    def _from_tuple(vals: tuple[Any, ...], n_res: int) -> Any:
-      return vals[0] if n_res == 1 else vals
+    def _flatten_res(res: Any) -> tuple[Any, ...]:
+      flat = _flatten_result_tree(result_spec, res)
+      if len(flat) != n_res:
+        raise ValueError(f"streaming result arity mismatch: expected {n_res} IR leaves, got {len(flat)}")
+      return tuple(flat)
+
+    def _rebuild_res(vals: Sequence[Any]) -> Any:
+      if len(vals) != n_res:
+        raise ValueError(f"streaming result arity mismatch: expected {n_res} IR leaves, got {len(vals)}")
+      return _rebuild_result_tree(result_spec, vals)
 
     def _concat_chunk_outputs(chunks_out: list[Any]) -> Any:
       if not chunks_out:
         return _empty_result()
-      first = chunks_out[0]
-      if isinstance(first, tuple):
-        return tuple(_concat_chunk_outputs([c[i] for c in chunks_out]) for i in range(len(first)))
-      if isinstance(first, (Table, MaskedArray, RaggedArray)):
-        return _concat_columns(chunks_out)
-      return np.concatenate([np.asarray(c) for c in chunks_out], axis=0)
+      return _concat_result_trees(result_spec, chunks_out, _concat_columns)
 
     slice_spec = [isinstance(p, ir.ArrayParam) and p.buf.uid in streamed_buf_uids for p in ir_fn.params]
     eff_gpu = bool(
       is_gpu or stage_h2d is not None or (backend or getattr(jit_fn, "backend", None)) in ("cuda", "gpu", "metal")
     )
 
-    # 4a. Chunk-local execution (Map / Filter / Expand / row-wise Reduce & Scan)
-    if plan.mode == "chunk_local":
+    # 4a. Fast compiled chunk-local execution (when no global extent/positions/checks require scheduled pass threading)
+    if (
+      plan.mode == "chunk_local"
+      and not plan.uses_global_positions
+      and not plan.uses_global_extent
+      and not plan.has_global_checks
+    ):
       out_chunks: list[Any] = []
 
       def _upd_local(_st: None, tbl: Table, _goff: int) -> None:
@@ -1481,7 +1514,7 @@ class ExecutionEngine:
         return None
 
       self.run_streaming_3stage(
-        source,
+        scan_view,
         init_state=lambda: None,
         update_chunk=_upd_local,
         stage_h2d=stage_h2d,
@@ -1490,7 +1523,9 @@ class ExecutionEngine:
       return _concat_chunk_outputs(out_chunks)
 
     # 4b. Associative monoid_reduce / external_spill execution using general IR combiner proofs
-    if plan.mode in ("monoid_reduce", "external_spill"):
+    if (
+      plan.mode in ("monoid_reduce", "external_spill") and not plan.has_global_checks and not plan.uses_global_positions
+    ):
       if any(s.uses_global_offset for s in plan.stages):
         raise NonStreamableError(
           f"Query `{ir_fn.name}` requires global row offsets across chunks (e.g. argmax/argmin); "
@@ -1498,128 +1533,133 @@ class ExecutionEngine:
           blocking_ops=tuple(s.node_id for s in plan.stages if s.uses_global_offset),
         )
 
-      n_res = len(ir_fn.results)
       red_plan = _analyze_streamable_reduce(ir_fn, slice_spec, axis=0)
       scat_plan = None if red_plan is not None else _analyze_streamable_scatter(ir_fn, slice_spec, axis=0)
-
-      # General IR Fold fallback for IndexFilter -> IndexReduce and modular CallSub -> IndexReduce
       fallback_mergers: list[Callable[[Any, Any], Any]] | None = None
       if red_plan is None and scat_plan is None:
         fallback_mergers = _compile_ir_result_fold_mergers(ir_fn, _compile_fold_combiner)
 
-      if red_plan is None and scat_plan is None and fallback_mergers is None:
+      if red_plan is not None or scat_plan is not None or fallback_mergers is not None:
+
+        def _merge_reduce_pair(
+          left: tuple[tuple[Any, ...], int], right: tuple[tuple[Any, ...], int]
+        ) -> tuple[tuple[Any, ...], int]:
+          l_vals, l_n = left
+          r_vals, r_n = right
+          if l_n == 0:
+            return right
+          if r_n == 0:
+            return left
+          out_list: list[Any] = list(l_vals)
+          if red_plan is not None:
+            tot_n = l_n + r_n
+            for grp in red_plan.groups:
+              idxs = grp.result_indices
+              if grp.weighted_mean and len(idxs) == 1:
+                ri = idxs[0]
+                lv, rv = l_vals[ri], r_vals[ri]
+                merged = (lv * l_n + rv * r_n) / tot_n
+                out_list[ri] = (
+                  np.asarray(lv).dtype.type(merged)
+                  if np.isscalar(lv)
+                  else np.asarray(merged, dtype=np.asarray(lv).dtype)
+                )
+              elif len(idxs) == 1:
+                ri = idxs[0]
+                out_list[ri] = grp.merge_fn(l_vals[ri], r_vals[ri])
+              else:
+                m_tup = grp.merge_fn(tuple(l_vals[ri] for ri in idxs), tuple(r_vals[ri] for ri in idxs))
+                for ri, mv in zip(idxs, m_tup, strict=True):
+                  out_list[ri] = mv
+            return tuple(out_list), tot_n
+          if scat_plan is not None:
+            for tgt in scat_plan.targets:
+              if tgt.merge_fn is None:
+                raise NonStreamableError(
+                  f"Scatter query `{ir_fn.name}` has non-associative scatter mode `{tgt.mode}`",
+                  blocking_ops=(f"scatter_{tgt.mode}",),
+                )
+              if len(tgt.result_indices) > 1:
+                m_tup = tgt.merge_fn(
+                  tuple(l_vals[ri] for ri in tgt.result_indices),
+                  tuple(r_vals[ri] for ri in tgt.result_indices),
+                )
+                for ri, mv in zip(tgt.result_indices, m_tup, strict=True):
+                  out_list[ri] = mv
+              else:
+                ri = tgt.result_idx
+                out_list[ri] = tgt.merge_fn(l_vals[ri], r_vals[ri])
+            return tuple(out_list), l_n + r_n
+          assert fallback_mergers is not None
+          for ri, mfn in enumerate(fallback_mergers):
+            out_list[ri] = mfn(l_vals[ri], r_vals[ri])
+          return tuple(out_list), l_n + r_n
+
+        def _upd_red(st: Any, tbl: Table, _goff: int) -> Any:
+          n_c = len(tbl)
+          if n_c == 0:
+            return st
+          cur_t = (_flatten_res(_call_chunk(tbl)), n_c)
+          if st is None:
+            return cur_t
+          return _merge_reduce_pair(st, cur_t)
+
+        def _mrg_red(a: Any, b: Any) -> Any:
+          if a is None:
+            return b
+          if b is None:
+            return a
+          return _merge_reduce_pair(a, b)
+
+        def _st_bytes(st: Any) -> int:
+          if st is None:
+            return 0
+          tot = 0
+          for v in st[0]:
+            tot += int(getattr(v, "nbytes", 8))
+          return max(8, tot)
+
+        final_st, _stats = self.run_streaming_3stage(
+          scan_view,
+          init_state=lambda: None,
+          update_chunk=_upd_red,
+          merge_states=_mrg_red,
+          stage_h2d=stage_h2d,
+          state_bytes_fn=_st_bytes if spill_watermark_bytes is not None else None,
+          spill_watermark_bytes=spill_watermark_bytes,
+          is_gpu=eff_gpu,
+        )
+        if final_st is None:
+          return _empty_result()
+        return _rebuild_res(final_st[0])
+
+      if not plan.uses_global_extent:
         raise NonStreamableError(
           f"Query `{ir_fn.name}` could not synthesize an exact chunk-state merger from its IR combiners; "
           "use `stream_reduce` with an explicit `StreamingCombiner`.",
           blocking_ops=(f"unmergeable_reduce({ir_fn.name})",),
         )
 
-      def _merge_reduce_pair(
-        left: tuple[tuple[Any, ...], int], right: tuple[tuple[Any, ...], int]
-      ) -> tuple[tuple[Any, ...], int]:
-        l_vals, l_n = left
-        r_vals, r_n = right
-        if l_n == 0:
-          return right
-        if r_n == 0:
-          return left
-        out_list: list[Any] = [None] * n_res
-        if red_plan is not None:
-          tot_n = l_n + r_n
-          for grp in red_plan.groups:
-            idxs = grp.result_indices
-            if grp.weighted_mean and len(idxs) == 1:
-              ri = idxs[0]
-              lv, rv = l_vals[ri], r_vals[ri]
-              merged = (lv * l_n + rv * r_n) / tot_n
-              out_list[ri] = (
-                np.asarray(lv).dtype.type(merged) if np.isscalar(lv) else np.asarray(merged, dtype=np.asarray(lv).dtype)
-              )
-            elif len(idxs) == 1:
-              ri = idxs[0]
-              out_list[ri] = grp.merge_fn(l_vals[ri], r_vals[ri])
-            else:
-              m_tup = grp.merge_fn(tuple(l_vals[ri] for ri in idxs), tuple(r_vals[ri] for ri in idxs))
-              for ri, mv in zip(idxs, m_tup, strict=True):
-                out_list[ri] = mv
-          return tuple(out_list), tot_n
-        if scat_plan is not None:
-          for tgt in scat_plan.targets:
-            if tgt.merge_fn is None:
-              raise NonStreamableError(
-                f"Scatter query `{ir_fn.name}` has non-associative scatter mode `{tgt.mode}`",
-                blocking_ops=(f"scatter_{tgt.mode}",),
-              )
-            if len(tgt.result_indices) > 1:
-              m_tup = tgt.merge_fn(
-                tuple(l_vals[ri] for ri in tgt.result_indices),
-                tuple(r_vals[ri] for ri in tgt.result_indices),
-              )
-              for ri, mv in zip(tgt.result_indices, m_tup, strict=True):
-                out_list[ri] = mv
-            else:
-              ri = tgt.result_idx
-              out_list[ri] = tgt.merge_fn(l_vals[ri], r_vals[ri])
-          return tuple(out_list), l_n + r_n
-        assert fallback_mergers is not None
-        for ri, mfn in enumerate(fallback_mergers):
-          out_list[ri] = mfn(l_vals[ri], r_vals[ri])
-        return tuple(out_list), l_n + r_n
-
-      def _upd_red(st: Any, tbl: Table, _goff: int) -> Any:
-        n_c = len(tbl)
-        if n_c == 0:
-          return st
-        cur_t = (_as_tuple(_call_chunk(tbl), n_res), n_c)
-        if st is None:
-          return cur_t
-        return _merge_reduce_pair(st, cur_t)
-
-      def _mrg_red(a: Any, b: Any) -> Any:
-        if a is None:
-          return b
-        if b is None:
-          return a
-        return _merge_reduce_pair(a, b)
-
-      def _st_bytes(st: Any) -> int:
-        if st is None:
-          return 0
-        tot = 0
-        for v in st[0]:
-          tot += int(getattr(v, "nbytes", 8))
-        return max(8, tot)
-
-      final_st, _stats = self.run_streaming_3stage(
-        source,
-        init_state=lambda: None,
-        update_chunk=_upd_red,
-        merge_states=_mrg_red,
-        stage_h2d=stage_h2d,
-        state_bytes_fn=_st_bytes if spill_watermark_bytes is not None else None,
-        spill_watermark_bytes=spill_watermark_bytes,
-        is_gpu=eff_gpu,
-      )
-      if final_st is None:
-        return _empty_result()
-      return _from_tuple(final_st[0], n_res)
-
     # 4c. Associative prefix_scan execution using general IR combiner proof
-    if plan.mode == "prefix_scan":
+    if (
+      plan.mode == "prefix_scan"
+      and not plan.has_global_checks
+      and not plan.uses_global_positions
+      and not plan.uses_global_extent
+    ):
       scan_plan = _analyze_streamable_scan(ir_fn, slice_spec, axis=0)
       if scan_plan is None:
         raise NonStreamableError(
           f"Prefix-scan query `{ir_fn.name}` could not synthesize a cross-chunk carry combiner from its IR.",
           blocking_ops=(f"unmergeable_scan({ir_fn.name})",),
         )
-      n_res = len(ir_fn.results)
       out_chunks_scan: list[Any] = []
       carry_holder: list[Any] = [None]
 
       def _upd_scan(_st: None, tbl: Table, _goff: int) -> None:
         if len(tbl) == 0:
           return None
-        res_t = list(_as_tuple(_call_chunk(tbl), n_res))
+        res_t = list(_flatten_res(_call_chunk(tbl)))
         idxs = scan_plan.result_indices
         if carry_holder[0] is not None:
           if scan_plan.arity == 1:
@@ -1636,11 +1676,11 @@ class ExecutionEngine:
           carry_holder[0] = tuple(
             (np.asarray(res_t[ri])[-1:] if np.asarray(res_t[ri]).ndim > 1 else np.asarray(res_t[ri])[-1]) for ri in idxs
           )
-        out_chunks_scan.append(_from_tuple(tuple(res_t), n_res))
+        out_chunks_scan.append(_rebuild_res(res_t))
         return None
 
       self.run_streaming_3stage(
-        source,
+        scan_view,
         init_state=lambda: None,
         update_chunk=_upd_scan,
         stage_h2d=stage_h2d,
@@ -1648,26 +1688,163 @@ class ExecutionEngine:
       )
       return _concat_chunk_outputs(out_chunks_scan)
 
-    # 4d. Multi-pass streaming execution (e.g. centering / z-score) requiring source.rewind()
-    if plan.mode == "two_pass":
-      multi_res = _try_run_multipass_ir_stream(
+    # 4d. Scheduled streaming execution (multi-pass #845, global extents #822, global positions #823, global checks #824)
+    # Phase 1: PREFLIGHT capability check & schedule construction (0 batches read, 0 transfers issued!) (#825)
+    exec_plan = _plan_scheduled_stream_exec(
+      ir_fn=ir_fn,
+      passed_leaves=passed_leaves,
+      streamed_buf_uids=streamed_buf_uids,
+      all_arr_specs=all_arr_specs,
+      view_fields=view_fields,
+      compile_fold_combiner=_compile_fold_combiner,
+    )
+    if exec_plan is not None:
+      if len(exec_plan.passes) >= 2 and not scan_view.rewindable:
+        raise NonRewindableStreamError(
+          f"Query `{ir_fn.name}` requires {len(exec_plan.passes)} passes over the StreamedAxis, "
+          "but the stream source is non-rewindable.",
+          required_passes=len(exec_plan.passes),
+          pass1_nodes=plan.pass1_nodes,
+        )
+      # Phase 2: TERMINAL execution — once started, any exception propagates immediately (#825)!
+      return _execute_scheduled_stream_plan(
         engine=self,
-        ir_fn=ir_fn,
-        source=source,
-        streamed_buf_uids=streamed_buf_uids,
-        all_arr_names=all_arr_names,
-        compile_fold_combiner=_compile_fold_combiner,
+        exec_plan=exec_plan,
+        scan_view=scan_view,
+        result_spec=result_spec,
         eval_ir_expr_numpy=_eval_ir_expr_numpy,
+        empty_result_fn=_empty_result,
         stage_h2d=stage_h2d,
         is_gpu=eff_gpu,
       )
-      if multi_res is not None:
-        return multi_res
-      # Rewindable fallback after column projection and predicate pushdown
-      full_tbl = source.materialize()
+
+    # Preflight-decided rewindable fallback (0 batches have been pulled yet!)
+    if plan.mode == "two_pass" or scan_view.rewindable:
+      if not scan_view.rewindable:
+        raise NonRewindableStreamError(
+          f"Query `{ir_fn.name}` requires materialization or multiple passes on a non-rewindable stream.",
+          required_passes=max(2, plan.num_passes),
+          pass1_nodes=plan.pass1_nodes,
+        )
+      full_tbl = scan_view.materialize()
       return _call_chunk(full_tbl)
 
     raise NonStreamableError(f"Unsupported StreamPlan mode `{plan.mode}`", blocking_ops=plan.blocking_ops)
+
+
+@dataclass(frozen=True)
+class StreamQueryOptions:
+  """Execution-engine controls kept strictly separate from user function kwargs (#826)."""
+
+  backend: str | None = None
+  stage_h2d: Callable[[Any], Any] | None = None
+  spill_watermark_bytes: int | None = None
+  is_gpu: bool = False
+
+
+def _flatten_result_tree(result_spec: Any, py_val: Any) -> list[Any]:
+  """Flatten a decoded Python return value into dynamic IR result leaves using ``spec.result_spec`` (#827)."""
+  tag = result_spec[0]
+  if tag in ("s", "a"):
+    return [py_val]
+  if tag in ("n", "static"):
+    return []
+  if tag == "r":
+    if not isinstance(py_val, range):
+      raise TypeError(f"expected range result, got {type(py_val).__name__}")
+    return [py_val.start, py_val.stop, py_val.step]
+  if tag == "t":
+    subs = result_spec[1:]
+    if not isinstance(py_val, tuple) or len(py_val) != len(subs):
+      raise TypeError(f"expected tuple of length {len(subs)}, got {type(py_val).__name__}")
+    out: list[Any] = []
+    for sub, item in zip(subs, py_val, strict=True):
+      out.extend(_flatten_result_tree(sub, item))
+    return out
+  if tag == "rec":
+    rec = result_spec[1]
+    sub = result_spec[2]
+    if isinstance(py_val, dict) and rec.cls is dict:
+      vals = tuple(py_val[name] for name in rec.names)
+    elif isinstance(py_val, tuple) and issubclass(rec.cls, tuple):
+      vals = tuple(py_val)
+    else:
+      vals = tuple(getattr(py_val, name) for name in rec.names)
+    return _flatten_result_tree(sub, vals)
+  return [py_val]
+
+
+def _rebuild_result_tree(result_spec: Any, leaves: Sequence[Any]) -> Any:
+  """Reconstruct the exact Python result tree from flat dynamic IR leaves using ``spec.result_spec`` (#827)."""
+  from ..api import _scalar
+
+  it = iter(leaves)
+
+  def _build(spec: Any) -> Any:
+    tag = spec[0]
+    if tag == "s":
+      return _scalar(spec[1], next(it))
+    if tag == "a":
+      return next(it)
+    if tag == "n":
+      return None
+    if tag == "static":
+      return spec[1]
+    if tag == "r":
+      return range(int(next(it)), int(next(it)), int(next(it)))
+    if tag == "t":
+      return tuple(_build(sub) for sub in spec[1:])
+    if tag == "rec":
+      rec = spec[1]
+      built = rec.build(_build(spec[2]))
+      unwrap = getattr(type(built), "__parakeet_result__", None)
+      return built if unwrap is None else unwrap(built)
+    return next(it)
+
+  result = _build(result_spec)
+  sentinel = object()
+  if next(it, sentinel) is not sentinel:
+    raise ValueError("extra dynamic leaves remaining after rebuilding result tree")
+  return result
+
+
+def _concat_result_trees(result_spec: Any, chunks_out: list[Any], concat_columns_fn: Callable[[list[Any]], Any]) -> Any:
+  """Concatenate chunk-local Python outputs along axis 0 while preserving exact ``result_spec`` structure (#827)."""
+  import numpy as np
+
+  from ..arrow import MaskedArray, Table
+  from ..ragged import RaggedArray
+
+  first = chunks_out[0]
+  if isinstance(first, (Table, MaskedArray, RaggedArray)):
+    return concat_columns_fn(chunks_out)
+  tag = result_spec[0]
+  if tag == "t":
+    subs = result_spec[1:]
+    return tuple(_concat_result_trees(sub, [c[i] for c in chunks_out], concat_columns_fn) for i, sub in enumerate(subs))
+  if tag in ("n", "static", "s"):
+    return first
+  if tag == "a":
+    if len(chunks_out) == 1:
+      return first
+    return np.concatenate([np.asarray(c) for c in chunks_out], axis=0)
+  if tag == "rec":
+    rec = result_spec[1]
+    sub = result_spec[2]
+    sub_items = []
+    for ch in chunks_out:
+      if isinstance(ch, dict) and rec.cls is dict:
+        sub_items.append(tuple(ch[n] for n in rec.names))
+      elif isinstance(ch, tuple) and issubclass(rec.cls, tuple):
+        sub_items.append(tuple(ch))
+      else:
+        sub_items.append(tuple(getattr(ch, n) for n in rec.names))
+    built = rec.build(_concat_result_trees(sub, sub_items, concat_columns_fn))
+    unwrap = getattr(type(built), "__parakeet_result__", None)
+    return built if unwrap is None else unwrap(built)
+  if len(chunks_out) == 1:
+    return first
+  return np.concatenate([np.asarray(c) for c in chunks_out], axis=0)
 
 
 def _compile_ir_result_fold_mergers(
@@ -1675,7 +1852,7 @@ def _compile_ir_result_fold_mergers(
   compile_fold_combiner: Callable[[ir.Fold], tuple[Callable[..., Any], bool, int] | None],
 ) -> list[Callable[[Any, Any], Any]] | None:
   """Compile per-result associative merge callables directly from ``ir.Fold`` nodes
-  (including ``IndexFilter -> IndexReduce`` and modular ``CallSub -> IndexReduce``)."""
+  (including ``IndexFilter -> IndexReduce``, modular ``CallSub -> IndexReduce``, and invariant leaves)."""
   uid_to_fold: dict[int, ir.Fold] = {}
 
   def _collect_fn_folds(f: ir.Function) -> dict[int, ir.Fold]:
@@ -1708,7 +1885,11 @@ def _compile_ir_result_fold_mergers(
 
   uid_to_fold = _collect_fn_folds(ir_fn)
   mergers: list[Callable[[Any, Any], Any]] = []
+  has_any_fold = False
   for r in ir_fn.results:
+    if isinstance(r, ir.Const):
+      mergers.append(lambda a, _b: a)
+      continue
     ruid = (
       r.buf.uid
       if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)
@@ -1723,271 +1904,1001 @@ def _compile_ir_result_fold_mergers(
     mfn, exact_id, arity = compiled
     if not exact_id or arity != 1:
       return None
+    has_any_fold = True
     mergers.append(mfn)
-  return mergers
+  return mergers if has_any_fold else None
 
 
-def _try_run_multipass_ir_stream(
+@dataclass
+class _ScheduledPassPlan:
+  """Executable description of one pass in a validated scheduled streaming plan (#845)."""
+
+  pass_index: int
+  kind: str  # "count" | "reduce" | "emit"
+  counts_rows: bool = False
+  reduces: list[tuple[ir.IndexReduce, list[tuple[Callable[..., Any], ir.Fold]]]] = field(default_factory=list)
+  cse_aliases: list[tuple[int, int]] = field(default_factory=list)  # (dst_uid, src_uid)
+  filter_counts: list[ir.IndexFilter] = field(default_factory=list)
+  emit_stmts: list[ir.IndexFilter | ir.IndexMap] = field(default_factory=list)
+  post_stmts: list[ir.Assign | ir.Check] = field(default_factory=list)
+
+
+@dataclass
+class _ScheduledExecPlan:
+  """Preflight-validated execution schedule matching ``StreamPlan.passes`` (#822, #823, #824, #825, #845)."""
+
+  ir_fn: ir.Function
+  param_cols: dict[int, tuple[str, str, int, int]]  # buf_uid -> (col_name, leaf_role, off_uid, len_uid)
+  len_uids: set[int]
+  init_scalar_env: dict[int, Any]
+  non_streamed_bufs: dict[int, Any]
+  pre_stmts: list[ir.Assign | ir.Check]
+  passes: list[_ScheduledPassPlan]
+  filter_out_uids: set[int]
+  filter_count_to_out: dict[int, int]
+  view_fields: dict[str, Any]
+
+
+def _plan_scheduled_stream_exec(
   *,
-  engine: ExecutionEngine,
   ir_fn: ir.Function,
-  source: Any,
+  passed_leaves: list[Any],
   streamed_buf_uids: set[int],
-  all_arr_names: list[str],
+  all_arr_specs: list[tuple[str, str]],
+  view_fields: dict[str, Any],
   compile_fold_combiner: Callable[[ir.Fold], tuple[Callable[..., Any], bool, int] | None],
-  eval_ir_expr_numpy: Callable[[ir.Expr, dict[int, Any]], Any],
-  stage_h2d: Callable[[Any], Any] | None,
-  is_gpu: bool,
-) -> Any | None:
-  """Execute multi-pass streaming queries (top-level 1D scalar reductions + scalar assigns + chunk-local maps)
-  using true ``O(chunk)`` streaming passes and ``source.rewind()``."""
+) -> _ScheduledExecPlan | None:
+  """Preflight-validate and schedule a streaming ``ir.Function`` BEFORE pulling any batch (#825, #845).
+
+  Returns a concrete :class:`_ScheduledExecPlan` or ``None`` if statically unsupported.
+  Never touches the stream source or runs any user callback.
+  """
   import numpy as np
 
-  from ..arrow import PackedValidityColumn
+  from ..transforms.memory_budget import _NP_BINARY_OPS, _NP_UNARY_OPS
+  from ..transforms.streaming_plan import _is_stream_shape_tautology
 
-  # Map streamed ArrayParam buf_uid -> (col_name, offset_uid, len_uid)
-  param_cols: dict[int, tuple[str, int, int]] = {}
+  def _expr_supported(expr: ir.Expr) -> bool:
+    for node in ir.walk_expr(expr):
+      if isinstance(node, (ir.Var, ir.Const, ir.Cast, ir.Load)):
+        continue
+      if isinstance(node, ir.Prim):
+        if node.op == "select" and len(node.args) == 3:
+          continue
+        if len(node.args) == 1 and node.op in _NP_UNARY_OPS:
+          continue
+        if len(node.args) == 2 and node.op in _NP_BINARY_OPS:
+          continue
+        return False
+      return False
+    return True
+
+  # 1. Bind all parameters (streamed arrays, non-streamed arrays, trailing dims, scalar args)
+  param_cols: dict[int, tuple[str, str, int, int]] = {}
   len_uids: set[int] = set()
+  init_scalar_env: dict[int, Any] = {}
+  non_streamed_bufs: dict[int, Any] = {}
+
+  if len(passed_leaves) != len(ir_fn.params):
+    return None
+
   arr_idx = 0
-  for p in ir_fn.params:
+  for p, leaf_val in zip(ir_fn.params, passed_leaves, strict=True):
     if isinstance(p, ir.ArrayParam):
-      cname = all_arr_names[arr_idx] if arr_idx < len(all_arr_names) else p.buf.name
+      cname, role = all_arr_specs[arr_idx] if arr_idx < len(all_arr_specs) else (p.buf.name, "dense")
       arr_idx += 1
       if p.buf.uid in streamed_buf_uids:
-        if len(p.shape) != 1 or p.strides is not None:
+        if p.strides is not None:
           return None
         off_u = p.offset.uid if isinstance(p.offset, ir.Var) else -1
-        len_u = p.shape[0].uid if isinstance(p.shape[0], ir.Var) else -1
-        param_cols[p.buf.uid] = (cname, off_u, len_u)
+        len_u = p.shape[0].uid if (len(p.shape) >= 1 and isinstance(p.shape[0], ir.Var)) else -1
+        if off_u >= 0:
+          init_scalar_env[off_u] = np.int64(0)
+        # Bind fixed trailing dimensions from the logical schema (axis >= 1)
+        fschema = view_fields.get(cname)
+        if len(p.shape) > 1:
+          if fschema is None or fschema.kind != "dense":
+            return None
+          if len(fschema.trailing_shape) != len(p.shape) - 1:
+            return None
+          for d_expr, d_val in zip(p.shape[1:], fschema.trailing_shape, strict=True):
+            if isinstance(d_expr, ir.Var):
+              init_scalar_env[d_expr.uid] = np.int64(d_val)
+        param_cols[p.buf.uid] = (cname, role, off_u, len_u)
         if len_u >= 0:
           len_uids.add(len_u)
+      else:
+        arr = np.asarray(leaf_val)
+        non_streamed_bufs[p.buf.uid] = arr
+        if isinstance(p.offset, ir.Var):
+          init_scalar_env[p.offset.uid] = np.int64(0)
+        for d_expr, d_val in zip(p.shape, arr.shape, strict=True):
+          if isinstance(d_expr, ir.Var):
+            init_scalar_env[d_expr.uid] = np.int64(d_val)
     elif isinstance(p, ir.Var):
-      # Allow scalar metadata params like Table._num_rows if unused
-      pass
+      init_scalar_env[p.uid] = leaf_val
 
   if not param_cols:
     return None
 
-  # Partition top-level statements into (reduction passes, final chunk-local map pass)
-  # Only accept simple straight-line IndexReduce / Assign / Alloc / IndexMap / Incref / Comment / Check
-  red_stmts: list[tuple[ir.IndexReduce, list[tuple[Callable[..., Any], ir.Fold]]]] = []
-  scalar_assigns_after: dict[int, list[ir.Assign]] = {}
-  final_maps: list[ir.IndexMap] = []
-  seen_final_map = False
-  cur_phase = -1
+  # Check if any streamed column in an IndexMap/IndexReduce/IndexFilter load has rank > 1 (keep 1D dense/masked for now)
+  loaded_buf_uids: set[int] = set()
+  for st in ir.walk_stmts(ir_fn.body):
+    for ex in ir.stmt_exprs(st):
+      for n in ir.walk_expr(ex):
+        if isinstance(n, ir.Load) and isinstance(n.buf, ir.Var):
+          loaded_buf_uids.add(n.buf.uid)
+  for buid in loaded_buf_uids:
+    if buid in param_cols:
+      cname, role, _, _ = param_cols[buid]
+      fschema = view_fields.get(cname)
+      if fschema is not None and fschema.kind == "dense" and len(fschema.trailing_shape) > 0:
+        return None
+      if role not in ("dense", "masked_data", "masked_valid"):
+        return None
+
+  # 2. Identify filter counts used as global data (vs purely chunk-local loop/result bounds)
+  filter_defs: dict[int, ir.IndexFilter] = {}
+  filter_out_uids: set[int] = set()
+  filter_count_to_out: dict[int, int] = {}
+  for st in ir_fn.body:
+    if isinstance(st, ir.IndexFilter):
+      filter_defs[st.count.uid] = st
+      if isinstance(st.out, ir.Var):
+        filter_out_uids.add(st.out.uid)
+        filter_count_to_out[st.count.uid] = st.out.uid
+
+  filter_count_tainted: dict[int, set[int]] = {cid: {cid} for cid in filter_defs}
+  filter_count_used_as_data: set[int] = set()
+
+  def _scan_filter_count_data(stmts: Sequence[ir.Stmt]) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        deps: set[int] = set()
+        for n in ir.walk_expr(st.value):
+          if isinstance(n, ir.Var) and n.uid in filter_count_tainted:
+            deps.update(filter_count_tainted[n.uid])
+        if deps:
+          filter_count_tainted[st.var.uid] = deps
+      elif isinstance(st, ir.Store):
+        for n in ir.walk_expr(st.value):
+          if isinstance(n, ir.Var) and n.uid in filter_count_tainted:
+            filter_count_used_as_data.update(filter_count_tainted[n.uid])
+      elif isinstance(st, ir.Check):
+        for ex in (st.cond, *st.args):
+          for n in ir.walk_expr(ex):
+            if isinstance(n, ir.Var) and n.uid in filter_count_tainted:
+              filter_count_used_as_data.update(filter_count_tainted[n.uid])
+      elif isinstance(st, ir.IndexFilter):
+        _scan_filter_count_data(st.body)
+        for n in ir.walk_expr(st.keep):
+          if isinstance(n, ir.Var) and n.uid in filter_count_tainted:
+            filter_count_used_as_data.update(filter_count_tainted[n.uid])
+      elif isinstance(st, ir.IndexMap):
+        _scan_filter_count_data(st.body)
+      elif isinstance(st, ir.IndexReduce):
+        _scan_filter_count_data(st.body)
+        for f in st.folds:
+          for n in ir.walk_expr(f.value):
+            if isinstance(n, ir.Var) and n.uid in filter_count_tainted:
+              filter_count_used_as_data.update(filter_count_tainted[n.uid])
+
+  _scan_filter_count_data(ir_fn.body)
+  for r in ir_fn.results:
+    if isinstance(r, ir.Var) and r.uid in filter_count_tainted:
+      filter_count_used_as_data.update(filter_count_tainted[r.uid])
+
+  # 3. Dependency-order top-level statements into minimal passes (identical logic to `_build_pass_schedule`)
+  passes: list[_ScheduledPassPlan] = []
+  pre_stmts: list[ir.Assign | ir.Check] = []
+  var_ready_pass: dict[int, int] = {}
+  extent_dep_uids: set[int] = set(len_uids)
+  scalar_defs: dict[int, ir.Expr] = {}
+  deferred_extent_assigns: dict[int, ir.Assign] = {}
+  last_check_pass = -1
+  emit_pass_idx: int | None = None
+  # Track structural keys of pure IndexReduce folds per pass for exact CSE reuse (#845)
+  pass_fold_cse: dict[int, dict[tuple[Any, ...], int]] = {}
+
+  def _ensure_count_pass() -> int:
+    if not passes:
+      passes.append(_ScheduledPassPlan(pass_index=0, kind="count", counts_rows=True))
+      return 0
+    passes[0].counts_rows = True
+    return 0
+
+  def _materialize_deferred_assign(uid: int) -> int:
+    if uid in var_ready_pass:
+      return var_ready_pass[uid]
+    if uid in deferred_extent_assigns:
+      ast = deferred_extent_assigns.pop(uid)
+      dep = _expr_dep([ast.value], materialize_extent=True)
+      if dep < 0:
+        dep = _ensure_count_pass()
+      passes[dep].post_stmts.append(ast)
+      var_ready_pass[uid] = dep
+      return dep
+    return _ensure_count_pass()
+
+  def _expr_dep(
+    exprs: Sequence[ir.Expr],
+    *,
+    ignore_uids: set[int] = frozenset(),
+    materialize_extent: bool = True,
+  ) -> int:
+    dep = -1
+    for ex in exprs:
+      for n in ir.walk_expr(ex):
+        if isinstance(n, ir.Var):
+          if n.uid in ignore_uids:
+            continue
+          if n.uid in var_ready_pass:
+            dep = max(dep, var_ready_pass[n.uid])
+          elif materialize_extent and n.uid in extent_dep_uids:
+            dep = max(dep, _materialize_deferred_assign(n.uid))
+    return dep
+
+  def _find_or_add_reduce_pass(min_pass: int, kind: str) -> int:
+    for idx in range(min_pass, len(passes)):
+      if passes[idx].kind in ("count", "reduce"):
+        if kind == "reduce":
+          passes[idx].kind = "reduce"
+        if idx == 0:
+          passes[idx].counts_rows = True
+        return idx
+    while len(passes) < min_pass:
+      passes.append(_ScheduledPassPlan(pass_index=len(passes), kind="count", counts_rows=(len(passes) == 0)))
+    p_idx = len(passes)
+    passes.append(_ScheduledPassPlan(pass_index=p_idx, kind=kind, counts_rows=(p_idx == 0)))
+    return p_idx
+
+  def _ensure_emit_pass(min_pass: int) -> int:
+    nonlocal emit_pass_idx
+    if emit_pass_idx is not None and emit_pass_idx >= min_pass:
+      return emit_pass_idx
+    while len(passes) < min_pass:
+      passes.append(_ScheduledPassPlan(pass_index=len(passes), kind="count", counts_rows=(len(passes) == 0)))
+    emit_pass_idx = len(passes)
+    passes.append(_ScheduledPassPlan(pass_index=emit_pass_idx, kind="emit", counts_rows=(emit_pass_idx == 0)))
+    return emit_pass_idx
+
+  def _pure_fold_cse_key(st: ir.IndexReduce, fold: ir.Fold) -> tuple[Any, ...] | None:
+    """Canonical alpha-equivalent key for a pure 1D reduction fold (for same-pass CSE reuse)."""
+    if st.where is not None or any(isinstance(b, ir.Check) for b in st.body):
+      return None
+    if fold.combine or fold.carries:
+      return None
+    local_defs = {b.var.uid: b.value for b in st.body if isinstance(b, ir.Assign)}
+    idx_uid = st.index[0].uid
+
+    def _canon(e: ir.Expr) -> Any:
+      if isinstance(e, ir.Var):
+        if e.uid == idx_uid:
+          return ("idx",)
+        if e.uid in local_defs:
+          return _canon(local_defs[e.uid])
+        return ("var", e.uid)
+      if isinstance(e, ir.Const):
+        return ("const", e.value, str(e.type))
+      if isinstance(e, ir.Cast):
+        return ("cast", str(e.type), _canon(e.arg))
+      if isinstance(e, ir.Load):
+        buid = e.buf.uid if isinstance(e.buf, ir.Var) else id(e.buf)
+        return ("load", buid, _canon(e.index))
+      if isinstance(e, ir.Prim):
+        return ("prim", e.op, tuple(_canon(a) for a in e.args))
+      return ("other", id(e))
+
+    init_k = _canon(fold.init) if fold.init is not None else None
+    sh_k = tuple(_canon(d) for d in st.shape)
+    return (sh_k, fold.op, init_k, _canon(fold.value))
+
+  emit_out_bufs: set[int] = set(param_cols.keys())
+  deferred_filter_emits: dict[int, ir.IndexFilter] = {}
 
   for st in ir_fn.body:
-    if isinstance(st, (ir.Comment, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope, ir.Check)):
+    if isinstance(st, (ir.Comment, ir.Alloc, ir.Incref, ir.Release, ir.ReleaseScope)):
       continue
-    if isinstance(st, ir.IndexReduce):
-      if seen_final_map or st.where is not None or len(st.index) != 1:
+
+    if isinstance(st, ir.Assign):
+      if not _expr_supported(st.value):
         return None
+      scalar_defs[st.var.uid] = st.value
+      dep = _expr_dep([st.value], materialize_extent=False)
+      uses_ext = any(isinstance(n, ir.Var) and n.uid in extent_dep_uids for n in ir.walk_expr(st.value))
+      if dep >= 0:
+        if uses_ext:
+          dep = max(dep, _expr_dep([st.value], materialize_extent=True))
+        passes[dep].post_stmts.append(st)
+        var_ready_pass[st.var.uid] = dep
+      elif uses_ext:
+        extent_dep_uids.add(st.var.uid)
+        deferred_extent_assigns[st.var.uid] = st
+      else:
+        pre_stmts.append(st)
+      continue
+
+    if isinstance(st, ir.Check):
+      if _is_stream_shape_tautology(st.cond, len_uids, scalar_defs):
+        continue
+      if not _expr_supported(st.cond) or any(not _expr_supported(a) for a in st.args):
+        return None
+      dep = _expr_dep([st.cond, *st.args], materialize_extent=True)
+      if dep < 0:
+        pre_stmts.append(st)
+      else:
+        passes[dep].post_stmts.append(st)
+        last_check_pass = max(last_check_pass, dep)
+      continue
+
+    if isinstance(st, ir.IndexReduce):
+      if len(st.index) != 1:
+        return None
+      # Validate shape is streamed extent or filter count
+      if not (isinstance(st.shape[0], ir.Var) and (st.shape[0].uid in len_uids or st.shape[0].uid in filter_defs)):
+        return None
+      has_inner_chk = False
+      body_exprs: list[ir.Expr] = []
+      for b in st.body:
+        if isinstance(b, ir.Assign):
+          if not _expr_supported(b.value):
+            return None
+          body_exprs.append(b.value)
+        elif isinstance(b, ir.Check):
+          has_inner_chk = True
+          if not _expr_supported(b.cond) or any(not _expr_supported(a) for a in b.args):
+            return None
+          body_exprs.extend([b.cond, *b.args])
+        elif isinstance(b, (ir.Comment, ir.ReleaseScope)):
+          continue
+        else:
+          return None
+      if st.where is not None:
+        if not _expr_supported(st.where):
+          return None
+        body_exprs.append(st.where)
       compiled_folds: list[tuple[Callable[..., Any], ir.Fold]] = []
       for f in st.folds:
-        if f.carries:
+        if f.carries or not _expr_supported(f.value):
+          return None
+        if f.init is not None and not _expr_supported(f.init):
           return None
         c = compile_fold_combiner(f)
         if c is None or not c[1] or c[2] != 1:
           return None
         compiled_folds.append((c[0], f))
-      cur_phase = len(red_stmts)
-      red_stmts.append((st, compiled_folds))
-      scalar_assigns_after[cur_phase] = []
-      continue
-    if isinstance(st, ir.Assign):
-      if seen_final_map or cur_phase < 0:
+        body_exprs.append(f.value)
+      # Reject filtered reductions over IndexFilter inside scheduled multi-pass if filter isn't re-evaluated in same pass
+      if st.shape[0].uid in filter_defs:
         return None
-      scalar_assigns_after[cur_phase].append(st)
+      dep = _expr_dep(body_exprs, ignore_uids={st.index[0].uid})
+      if has_inner_chk:
+        dep = max(dep, last_check_pass)
+      p_idx = _find_or_add_reduce_pass(dep + 1, "reduce")
+      # Reuse identical pure single-fold reduction within the same pass if present (#845)
+      if len(compiled_folds) == 1:
+        ckey = _pure_fold_cse_key(st, compiled_folds[0][1])
+        cse_tbl = pass_fold_cse.setdefault(p_idx, {})
+        if ckey is not None and ckey in cse_tbl:
+          passes[p_idx].cse_aliases.append((compiled_folds[0][1].result.uid, cse_tbl[ckey]))
+          var_ready_pass[compiled_folds[0][1].result.uid] = p_idx
+          continue
+        if ckey is not None:
+          cse_tbl[ckey] = compiled_folds[0][1].result.uid
+      passes[p_idx].reduces.append((st, compiled_folds))
+      for _, f in compiled_folds:
+        var_ready_pass[f.result.uid] = p_idx
       continue
+
+    if isinstance(st, ir.IndexFilter):
+      if not (isinstance(st.n, ir.Var) and st.n.uid in len_uids):
+        return None
+      f_exprs: list[ir.Expr] = [st.keep]
+      for b in st.body:
+        if isinstance(b, ir.Assign):
+          if not _expr_supported(b.value):
+            return None
+          f_exprs.append(b.value)
+        elif isinstance(b, ir.Check):
+          if not _expr_supported(b.cond) or any(not _expr_supported(a) for a in b.args):
+            return None
+          f_exprs.extend([b.cond, *b.args])
+        elif isinstance(b, (ir.Comment, ir.ReleaseScope)):
+          continue
+        else:
+          return None
+      if not _expr_supported(st.keep):
+        return None
+      dep = _expr_dep(f_exprs, ignore_uids={st.index.uid})
+      if st.count.uid in filter_count_used_as_data:
+        p_idx = _find_or_add_reduce_pass(dep + 1, "count")
+        passes[p_idx].filter_counts.append(st)
+        var_ready_pass[st.count.uid] = p_idx
+        deferred_filter_emits[st.count.uid] = st
+        if isinstance(st.out, ir.Var):
+          emit_out_bufs.add(st.out.uid)
+      else:
+        e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
+        passes[e_idx].emit_stmts.append(st)
+        if isinstance(st.out, ir.Var):
+          emit_out_bufs.add(st.out.uid)
+      continue
+
     if isinstance(st, ir.IndexMap):
       if len(st.index) != 1:
         return None
-      seen_final_map = True
-      final_maps.append(st)
+      sh0 = st.shape[0]
+      if not (isinstance(sh0, ir.Var) and (sh0.uid in len_uids or sh0.uid in filter_defs)):
+        return None
+      m_exprs: list[ir.Expr] = []
+      for b in st.body:
+        if isinstance(b, ir.Assign):
+          if not _expr_supported(b.value):
+            return None
+          m_exprs.append(b.value)
+        elif isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
+          if not _expr_supported(b.value) or not _expr_supported(b.index):
+            return None
+          m_exprs.append(b.value)
+          emit_out_bufs.add(b.buf.uid)
+        elif isinstance(b, ir.Check):
+          if not _expr_supported(b.cond) or any(not _expr_supported(a) for a in b.args):
+            return None
+          m_exprs.extend([b.cond, *b.args])
+        elif isinstance(b, (ir.Comment, ir.ReleaseScope)):
+          continue
+        else:
+          return None
+      dep = _expr_dep(m_exprs, ignore_uids={st.index[0].uid})
+      if sh0.uid in deferred_filter_emits:
+        # Filter was counted in an earlier pass; re-run it inside the emit pass before this IndexMap
+        f_st = deferred_filter_emits.pop(sh0.uid)
+        e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
+        passes[e_idx].emit_stmts.append(f_st)
+        passes[e_idx].emit_stmts.append(st)
+      else:
+        e_idx = _ensure_emit_pass(max(dep + 1, last_check_pass + 1))
+        passes[e_idx].emit_stmts.append(st)
       continue
+
     return None
 
-  if not red_stmts or not final_maps:
-    return None
-
-  # Verify every fn.result comes from a final_map Store buffer
-  map_out_bufs: set[int] = set()
-  for m in final_maps:
-    for b in m.body:
-      if isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
-        map_out_bufs.add(b.buf.uid)
+  # Check scalar results for global extent dependency (e.g. `return t["x"].shape[0]`)
   for r in ir_fn.results:
-    if not (isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in map_out_bufs):
+    if isinstance(r, ir.Var):
+      _expr_dep([r])
+    elif isinstance(r, ir.ArrayResult):
+      if not (isinstance(r.buf, ir.Var) and r.buf.uid in emit_out_bufs):
+        return None
+      # If an ArrayResult returns a deferred filter's `out` buffer directly, ensure filter runs in emit pass
+      for cid, f_st in list(deferred_filter_emits.items()):
+        if isinstance(f_st.out, ir.Var) and f_st.out.uid == r.buf.uid:
+          e_idx = _ensure_emit_pass(max(var_ready_pass.get(cid, -1) + 1, last_check_pass + 1))
+          passes[e_idx].emit_stmts.append(deferred_filter_emits.pop(cid))
+    elif isinstance(r, ir.Const):
+      continue
+    else:
       return None
 
-  def _eval_vec_expr(expr: ir.Expr, env: dict[int, Any], chunk_cols: dict[int, np.ndarray], idx_uid: int) -> Any:
-    if isinstance(expr, ir.Load) and isinstance(expr.buf, ir.Var) and expr.buf.uid in chunk_cols:
-      return chunk_cols[expr.buf.uid]
+  if not passes:
+    passes.append(_ScheduledPassPlan(pass_index=0, kind="count", counts_rows=True))
+
+  return _ScheduledExecPlan(
+    ir_fn=ir_fn,
+    param_cols=param_cols,
+    len_uids=len_uids,
+    init_scalar_env=init_scalar_env,
+    non_streamed_bufs=non_streamed_bufs,
+    pre_stmts=pre_stmts,
+    passes=passes,
+    filter_out_uids=filter_out_uids,
+    filter_count_to_out=filter_count_to_out,
+    view_fields=view_fields,
+  )
+
+
+def _execute_scheduled_stream_plan(
+  *,
+  engine: ExecutionEngine,
+  exec_plan: _ScheduledExecPlan,
+  scan_view: Any,
+  result_spec: Any,
+  eval_ir_expr_numpy: Callable[[ir.Expr, dict[int, Any]], Any],
+  empty_result_fn: Callable[[], Any],
+  stage_h2d: Callable[[Any], Any] | None,
+  is_gpu: bool,
+) -> Any:
+  """Execute a preflight-validated :class:`_ScheduledExecPlan` without swallowing errors (#824, #825, #845)."""
+  import numpy as np
+
+  from ..arrow import MaskedArray, PackedValidityColumn
+  from ..backends.device import make_runtime_error
+  from ..transforms.memory_budget import _NP_BINARY_OPS, _NP_UNARY_OPS, _np_dtype_for
+
+  ir_fn = exec_plan.ir_fn
+  scalar_env: dict[int, Any] = dict(exec_plan.init_scalar_env)
+
+  def _extract_chunk_arrays(tbl: Any) -> dict[int, np.ndarray]:
+    out: dict[int, np.ndarray] = dict(exec_plan.non_streamed_bufs)
+    for buid, (cname, role, _off_u, _len_u) in exec_plan.param_cols.items():
+      col = tbl.columns[cname]
+      if isinstance(col, PackedValidityColumn):
+        col = col.to_masked_array()
+      if role == "masked_data":
+        arr = col.data if isinstance(col, MaskedArray) else col
+      elif role == "masked_valid":
+        arr = col.valid if isinstance(col, MaskedArray) else np.ones(len(col), dtype=np.bool_)
+      else:
+        arr = col.data if isinstance(col, MaskedArray) else col
+      if not isinstance(arr, np.ndarray):
+        raise TypeError(f"Expected dense ndarray for column {cname!r} ({role}), got {type(arr).__name__}")
+      out[buid] = arr
+    return out
+
+  def _eval_vec_expr(
+    expr: ir.Expr,
+    env: dict[int, Any],
+    buf_vals: dict[int, np.ndarray],
+    *,
+    idx_uid: int = -1,
+    global_coords: np.ndarray | None = None,
+    active_filter_local_idx: np.ndarray | None = None,
+    filter_global_idx: dict[int, np.ndarray] | None = None,
+  ) -> Any:
+    if isinstance(expr, ir.Load) and isinstance(expr.buf, ir.Var):
+      buid = expr.buf.uid
+      if filter_global_idx is not None and buid in filter_global_idx:
+        # Loading an IndexFilter.out buffer as observable DATA yields global row positions (#823)
+        return filter_global_idx[buid]
+      if buid in buf_vals:
+        arr = buf_vals[buid]
+        if active_filter_local_idx is not None and buid in exec_plan.param_cols:
+          return arr[active_filter_local_idx]
+        return arr
+      raise KeyError(buid)
     if isinstance(expr, ir.Var):
+      if expr.uid == idx_uid and global_coords is not None:
+        return global_coords
       if expr.uid in env:
         return env[expr.uid]
       raise KeyError(expr.uid)
     if isinstance(expr, ir.Const):
       return eval_ir_expr_numpy(expr, env)
     if isinstance(expr, ir.Cast):
-      inner = _eval_vec_expr(expr.arg, env, chunk_cols, idx_uid)
-      from ..transforms.memory_budget import _np_dtype_for
-
+      inner = _eval_vec_expr(
+        expr.arg,
+        env,
+        buf_vals,
+        idx_uid=idx_uid,
+        global_coords=global_coords,
+        active_filter_local_idx=active_filter_local_idx,
+        filter_global_idx=filter_global_idx,
+      )
       dt = _np_dtype_for(expr.type)
       return inner.astype(dt) if isinstance(inner, np.ndarray) else dt.type(inner)
     if isinstance(expr, ir.Prim):
-      from ..transforms.memory_budget import _NP_BINARY_OPS
-
-      args_v = [_eval_vec_expr(a, env, chunk_cols, idx_uid) for a in expr.args]
-      if expr.op in _NP_BINARY_OPS and len(args_v) == 2:
-        return _NP_BINARY_OPS[expr.op](args_v[0], args_v[1])
-      if expr.op == "sub" and len(args_v) == 2:
-        return args_v[0] - args_v[1]
-      if expr.op == "div" and len(args_v) == 2:
-        return args_v[0] / args_v[1]
-      if expr.op == "neg" and len(args_v) == 1:
-        return -args_v[0]
-      if expr.op == "sqrt" and len(args_v) == 1:
-        return np.sqrt(args_v[0])
-      if expr.op == "exp" and len(args_v) == 1:
-        return np.exp(args_v[0])
-      if expr.op == "log" and len(args_v) == 1:
-        return np.log(args_v[0])
-      if expr.op == "abs" and len(args_v) == 1:
-        return np.abs(args_v[0])
+      args_v = [
+        _eval_vec_expr(
+          a,
+          env,
+          buf_vals,
+          idx_uid=idx_uid,
+          global_coords=global_coords,
+          active_filter_local_idx=active_filter_local_idx,
+          filter_global_idx=filter_global_idx,
+        )
+        for a in expr.args
+      ]
       if expr.op == "select" and len(args_v) == 3:
         return np.where(args_v[0], args_v[1], args_v[2])
-      # Fall back to standard IR expression evaluator when operands are scalars/arrays
-      sub_env = dict(env)
-      tmp_vars = [ir.Var(f"_t{k}", a.type) for k, a in enumerate(expr.args)]
-      for tv, av in zip(tmp_vars, args_v, strict=True):
-        sub_env[tv.uid] = av
-      return eval_ir_expr_numpy(ir.Prim(expr.op, tuple(tmp_vars), expr.type), sub_env)
+      if len(args_v) == 1 and expr.op in _NP_UNARY_OPS:
+        return _NP_UNARY_OPS[expr.op](args_v[0])
+      if len(args_v) == 2 and expr.op in _NP_BINARY_OPS:
+        return _NP_BINARY_OPS[expr.op](args_v[0], args_v[1])
+      raise ValueError(f"unsupported IR prim in scheduled stream executor: {expr.op!r}")
     return eval_ir_expr_numpy(expr, env)
 
-  def _extract_chunk_arrays(tbl: Any) -> dict[int, np.ndarray]:
-    out: dict[int, np.ndarray] = {}
-    for buid, (cname, _off_u, _len_u) in param_cols.items():
-      col = tbl.columns[cname]
-      if isinstance(col, PackedValidityColumn):
-        col = col.to_masked_array()
-      if not isinstance(col, np.ndarray):
-        raise TypeError("non-dense column")
-      out[buid] = col
-    return out
+  def _eval_row_check(
+    chk: ir.Check,
+    env: dict[int, Any],
+    buf_vals: dict[int, np.ndarray],
+    loop_n: int,
+    *,
+    idx_uid: int,
+    global_coords: np.ndarray,
+    active_filter_local_idx: np.ndarray | None,
+    filter_global_idx: dict[int, np.ndarray] | None,
+  ) -> None:
+    cond_v = _eval_vec_expr(
+      chk.cond,
+      env,
+      buf_vals,
+      idx_uid=idx_uid,
+      global_coords=global_coords,
+      active_filter_local_idx=active_filter_local_idx,
+      filter_global_idx=filter_global_idx,
+    )
+    cond_arr = np.broadcast_to(np.asarray(cond_v, dtype=np.bool_), (loop_n,))
+    if not bool(np.all(cond_arr)):
+      fail_i = int(np.nonzero(~cond_arr)[0][0])
+      eval_args: list[int] = []
+      for a in chk.args:
+        av = _eval_vec_expr(
+          a,
+          env,
+          buf_vals,
+          idx_uid=idx_uid,
+          global_coords=global_coords,
+          active_filter_local_idx=active_filter_local_idx,
+          filter_global_idx=filter_global_idx,
+        )
+        eval_args.append(int(av[fail_i]) if isinstance(av, np.ndarray) else int(av))
+      raise make_runtime_error(chk.err, eval_args)
 
-  scalar_env: dict[int, Any] = {}
-  total_rows = 0
+  def _run_scalar_stmts(stmts: Sequence[ir.Assign | ir.Check]) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        scalar_env[st.var.uid] = _eval_vec_expr(st.value, scalar_env, {})
+      elif isinstance(st, ir.Check):
+        cond = _eval_vec_expr(st.cond, scalar_env, {})
+        if not bool(cond):
+          eval_args = [int(_eval_vec_expr(a, scalar_env, {})) for a in st.args]
+          raise make_runtime_error(st.err, eval_args)
 
-  try:
-    for phase_idx, (red_st, compiled_folds) in enumerate(red_stmts):
-      idx_uid = red_st.index[0].uid
+  _run_scalar_stmts(exec_plan.pre_stmts)
+
+  array_result_slots: list[tuple[int, ir.ArrayResult]] = [
+    (ri, r) for ri, r in enumerate(ir_fn.results) if isinstance(r, ir.ArrayResult)
+  ]
+  emitted_chunks: list[list[np.ndarray]] = [[] for _ in array_result_slots]
+  total_rows_seen = 0
+
+  for p_idx, p_spec in enumerate(exec_plan.passes):
+    if p_idx > 0:
+      scan_view.rewind()
+
+    if p_spec.kind in ("count", "reduce"):
       phase_rows = [0]
+      n_fcounts = len(p_spec.filter_counts)
+      flat_folds: list[tuple[ir.IndexReduce, Callable[..., Any], ir.Fold]] = [
+        (red_st, mfn, fold) for red_st, cfolds in p_spec.reduces for (mfn, fold) in cfolds
+      ]
 
       def _upd_pass(
-        st: Any, tbl: Any, _goff: int, _red_st=red_st, _cfolds=compiled_folds, _idx_u=idx_uid, _pr=phase_rows
+        st: Any,
+        tbl: Any,
+        goff: int,
+        _p_spec: _ScheduledPassPlan = p_spec,
+        _flat_folds: list[tuple[ir.IndexReduce, Callable[..., Any], ir.Fold]] = flat_folds,
+        _n_fc: int = n_fcounts,
+        _pr: list[int] = phase_rows,
       ) -> Any:
         n_c = len(tbl)
         if n_c == 0:
           return st
         _pr[0] += n_c
-        c_arrs = _extract_chunk_arrays(tbl)
-        local_env = dict(scalar_env)
-        for b in _red_st.body:
-          if isinstance(b, ir.Assign):
-            local_env[b.var.uid] = _eval_vec_expr(b.value, local_env, c_arrs, _idx_u)
-        cur_vals: list[Any] = []
-        for mfn, fold in _cfolds:
-          vec = np.asarray(_eval_vec_expr(fold.value, local_env, c_arrs, _idx_u))
-          # Reduce chunk vector using fold's proven associative combiner (fast path only for plain primitive folds)
-          if not fold.combine and fold.op == "add":
-            c_red = vec.dtype.type(np.sum(vec))
-          elif not fold.combine and fold.op == "mul":
-            c_red = vec.dtype.type(np.prod(vec))
-          elif not fold.combine and fold.op == "max":
-            c_red = vec.dtype.type(np.max(vec))
-          elif not fold.combine and fold.op == "min":
-            c_red = vec.dtype.type(np.min(vec))
-          else:
-            acc = vec[0]
-            for elem in vec[1:]:
-              acc = mfn(acc, elem)
-            c_red = acc
-          cur_vals.append(c_red)
-        if st is None:
-          return tuple(cur_vals)
-        return tuple(mfn(a, b) for (mfn, _f), a, b in zip(_cfolds, st, cur_vals, strict=True))
+        c_arrs = _extract_chunk_arrays(tbl) if (_p_spec.reduces or _p_spec.filter_counts) else {}
+        gcoords = np.arange(goff, goff + n_c, dtype=np.int64)
 
-      def _mrg_pass(a: Any, b: Any, _cfolds=compiled_folds) -> Any:
+        cur_fc: list[int] = []
+        for fst in _p_spec.filter_counts:
+          f_env = dict(scalar_env)
+          for b in fst.body:
+            if isinstance(b, ir.Assign):
+              f_env[b.var.uid] = _eval_vec_expr(b.value, f_env, c_arrs, idx_uid=fst.index.uid, global_coords=gcoords)
+            elif isinstance(b, ir.Check):
+              _eval_row_check(
+                b,
+                f_env,
+                c_arrs,
+                n_c,
+                idx_uid=fst.index.uid,
+                global_coords=gcoords,
+                active_filter_local_idx=None,
+                filter_global_idx=None,
+              )
+          keep_v = _eval_vec_expr(fst.keep, f_env, c_arrs, idx_uid=fst.index.uid, global_coords=gcoords)
+          cur_fc.append(int(np.sum(np.broadcast_to(np.asarray(keep_v, dtype=np.bool_), (n_c,)))))
+
+        cur_vals: list[Any] = []
+        has_vals: list[bool] = []
+        for red_st, cfolds in _p_spec.reduces:
+          idx_u = red_st.index[0].uid
+          local_env = dict(scalar_env)
+          for b in red_st.body:
+            if isinstance(b, ir.Assign):
+              local_env[b.var.uid] = _eval_vec_expr(b.value, local_env, c_arrs, idx_uid=idx_u, global_coords=gcoords)
+            elif isinstance(b, ir.Check):
+              _eval_row_check(
+                b,
+                local_env,
+                c_arrs,
+                n_c,
+                idx_uid=idx_u,
+                global_coords=gcoords,
+                active_filter_local_idx=None,
+                filter_global_idx=None,
+              )
+          w_mask: np.ndarray | None = None
+          if red_st.where is not None:
+            wv = _eval_vec_expr(red_st.where, local_env, c_arrs, idx_uid=idx_u, global_coords=gcoords)
+            w_mask = np.broadcast_to(np.asarray(wv, dtype=np.bool_), (n_c,))
+          for mfn, fold in cfolds:
+            raw_v = _eval_vec_expr(fold.value, local_env, c_arrs, idx_uid=idx_u, global_coords=gcoords)
+            dt_f = _np_dtype_for(fold.result.type)
+            vec = np.broadcast_to(np.asarray(raw_v, dtype=dt_f), (n_c,))
+            if w_mask is not None:
+              vec = vec[w_mask]
+            if vec.size == 0:
+              cur_vals.append(None)
+              has_vals.append(False)
+              continue
+            if not fold.combine and fold.op == "add":
+              c_red = vec.dtype.type(np.sum(vec))
+            elif not fold.combine and fold.op == "mul":
+              c_red = vec.dtype.type(np.prod(vec))
+            elif not fold.combine and fold.op == "max":
+              c_red = vec.dtype.type(np.max(vec))
+            elif not fold.combine and fold.op == "min":
+              c_red = vec.dtype.type(np.min(vec))
+            else:
+              acc = vec[0]
+              for elem in vec[1:]:
+                acc = mfn(acc, elem)
+              c_red = acc
+            cur_vals.append(c_red)
+            has_vals.append(True)
+
+        if st is None:
+          return (tuple(cur_fc), tuple(cur_vals), tuple(has_vals))
+        prev_fc, prev_vals, prev_has = st
+        merged_fc = tuple(a + b for a, b in zip(prev_fc, cur_fc, strict=True))
+        merged_vals: list[Any] = []
+        merged_has: list[bool] = []
+        for (_rst, mfn, _f), pa, ph, ca, ch in zip(_flat_folds, prev_vals, prev_has, cur_vals, has_vals, strict=True):
+          if ph and ch:
+            merged_vals.append(mfn(pa, ca))
+            merged_has.append(True)
+          elif ph:
+            merged_vals.append(pa)
+            merged_has.append(True)
+          elif ch:
+            merged_vals.append(ca)
+            merged_has.append(True)
+          else:
+            merged_vals.append(None)
+            merged_has.append(False)
+        return (merged_fc, tuple(merged_vals), tuple(merged_has))
+
+      def _mrg_pass(
+        a: Any,
+        b: Any,
+        _flat_folds: list[tuple[ir.IndexReduce, Callable[..., Any], ir.Fold]] = flat_folds,
+      ) -> Any:
         if a is None:
           return b
         if b is None:
           return a
-        return tuple(mfn(x, y) for (mfn, _f), x, y in zip(_cfolds, a, b, strict=True))
+        afc, av, ah = a
+        bfc, bv, bh = b
+        mfc = tuple(x + y for x, y in zip(afc, bfc, strict=True))
+        mv: list[Any] = []
+        mh: list[bool] = []
+        for (_rst, mfn, _f), xa, xh, ya, yh in zip(_flat_folds, av, ah, bv, bh, strict=True):
+          if xh and yh:
+            mv.append(mfn(xa, ya))
+            mh.append(True)
+          elif xh:
+            mv.append(xa)
+            mh.append(True)
+          elif yh:
+            mv.append(ya)
+            mh.append(True)
+          else:
+            mv.append(None)
+            mh.append(False)
+        return (mfc, tuple(mv), tuple(mh))
 
       res_st, _ = engine.run_streaming_3stage(
-        source,
+        scan_view,
         init_state=lambda: None,
         update_chunk=_upd_pass,
         merge_states=_mrg_pass,
         stage_h2d=stage_h2d,
         is_gpu=is_gpu,
       )
+      if p_spec.counts_rows:
+        total_rows_seen = phase_rows[0]
+        for lu in exec_plan.len_uids:
+          scalar_env[lu] = np.int64(total_rows_seen)
+
       if res_st is None:
-        return None
-      total_rows = phase_rows[0]
-      for lu in len_uids:
-        scalar_env[lu] = np.int64(total_rows)
-      for (_mfn, fold), val in zip(compiled_folds, res_st, strict=True):
-        scalar_env[fold.result.uid] = val
-      for assign_st in scalar_assigns_after[phase_idx]:
-        scalar_env[assign_st.var.uid] = _eval_vec_expr(assign_st.value, scalar_env, {}, -1)
-      source.rewind()
+        fc_vals = tuple(0 for _ in p_spec.filter_counts)
+        red_vals = tuple(None for _ in flat_folds)
+        red_has = tuple(False for _ in flat_folds)
+      else:
+        fc_vals, red_vals, red_has = res_st
 
-    # Final pass: stream chunk-local IndexMap(s) with global pass-1 scalars bound
-    chunk_results: list[Any] = []
+      for fst, cnt_v in zip(p_spec.filter_counts, fc_vals, strict=True):
+        scalar_env[fst.count.uid] = np.int64(cnt_v)
+      for (_rst, _mfn, fold), val, present in zip(flat_folds, red_vals, red_has, strict=True):
+        if present:
+          scalar_env[fold.result.uid] = val
+        elif fold.init is not None:
+          scalar_env[fold.result.uid] = _eval_vec_expr(fold.init, scalar_env, {})
+        else:
+          dt_f = _np_dtype_for(fold.result.type)
+          scalar_env[fold.result.uid] = dt_f.type(0)
+      for dst_uid, src_uid in p_spec.cse_aliases:
+        scalar_env[dst_uid] = scalar_env[src_uid]
 
-    def _upd_final(_st: None, tbl: Any, _goff: int) -> None:
+      _run_scalar_stmts(p_spec.post_stmts)
+      continue
+
+    # Emit pass (chunk-local map/filter with global scalars + global row offsets bound)
+    compacted_offsets: dict[int, int] = {}
+
+    def _upd_final(
+      _st: None,
+      tbl: Any,
+      goff: int,
+      _p_spec: _ScheduledPassPlan = p_spec,
+    ) -> None:
+      nonlocal total_rows_seen
       n_c = len(tbl)
       if n_c == 0:
         return None
+      if _p_spec.counts_rows:
+        total_rows_seen += n_c
       c_arrs = _extract_chunk_arrays(tbl)
       buf_vals: dict[int, np.ndarray] = dict(c_arrs)
-      for m in final_maps:
-        local_env = dict(scalar_env)
-        idx_u = m.index[0].uid
-        for b in m.body:
-          if isinstance(b, ir.Assign):
-            local_env[b.var.uid] = _eval_vec_expr(b.value, local_env, buf_vals, idx_u)
-          elif isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
-            from ..transforms.memory_budget import _np_dtype_for
+      filter_local_idx: dict[int, np.ndarray] = {}
+      filter_global_idx: dict[int, np.ndarray] = {}
+      filter_chunk_nnz: dict[int, int] = {}
+      chunk_gcoords = np.arange(goff, goff + n_c, dtype=np.int64)
 
-            val_v = _eval_vec_expr(b.value, local_env, buf_vals, idx_u)
+      for est in _p_spec.emit_stmts:
+        if isinstance(est, ir.IndexFilter):
+          f_env = dict(scalar_env)
+          for b in est.body:
+            if isinstance(b, ir.Assign):
+              f_env[b.var.uid] = _eval_vec_expr(
+                b.value,
+                f_env,
+                buf_vals,
+                idx_uid=est.index.uid,
+                global_coords=chunk_gcoords,
+                filter_global_idx=filter_global_idx,
+              )
+            elif isinstance(b, ir.Check):
+              _eval_row_check(
+                b,
+                f_env,
+                buf_vals,
+                n_c,
+                idx_uid=est.index.uid,
+                global_coords=chunk_gcoords,
+                active_filter_local_idx=None,
+                filter_global_idx=filter_global_idx,
+              )
+          keep_v = _eval_vec_expr(
+            est.keep,
+            f_env,
+            buf_vals,
+            idx_uid=est.index.uid,
+            global_coords=chunk_gcoords,
+            filter_global_idx=filter_global_idx,
+          )
+          local_idx = np.nonzero(np.broadcast_to(np.asarray(keep_v, dtype=np.bool_), (n_c,)))[0].astype(np.int64)
+          global_idx = local_idx + np.int64(goff)
+          if isinstance(est.out, ir.Var):
+            filter_local_idx[est.out.uid] = local_idx
+            filter_global_idx[est.out.uid] = global_idx
+            buf_vals[est.out.uid] = global_idx
+          filter_chunk_nnz[est.count.uid] = int(local_idx.size)
+          continue
+
+        # ir.IndexMap
+        sh0 = est.shape[0]
+        idx_u = est.index[0].uid
+        if isinstance(sh0, ir.Var) and sh0.uid in filter_chunk_nnz:
+          loop_n = filter_chunk_nnz[sh0.uid]
+          fout_uid = exec_plan.filter_count_to_out.get(sh0.uid, -1)
+          act_filt_local = filter_local_idx.get(fout_uid)
+          c_base = compacted_offsets.get(sh0.uid, 0)
+          loop_gcoords = np.arange(c_base, c_base + loop_n, dtype=np.int64)
+          compacted_offsets[sh0.uid] = c_base + loop_n
+        else:
+          loop_n = n_c
+          act_filt_local = None
+          loop_gcoords = chunk_gcoords
+
+        if loop_n == 0:
+          for b in est.body:
+            if isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
+              dt = _np_dtype_for(b.buf.type.elt)
+              buf_vals[b.buf.uid] = np.empty(0, dtype=dt)
+          continue
+
+        local_env = dict(scalar_env)
+        for b in est.body:
+          if isinstance(b, ir.Assign):
+            local_env[b.var.uid] = _eval_vec_expr(
+              b.value,
+              local_env,
+              buf_vals,
+              idx_uid=idx_u,
+              global_coords=loop_gcoords,
+              active_filter_local_idx=act_filt_local,
+              filter_global_idx=filter_global_idx,
+            )
+          elif isinstance(b, ir.Check):
+            _eval_row_check(
+              b,
+              local_env,
+              buf_vals,
+              loop_n,
+              idx_uid=idx_u,
+              global_coords=loop_gcoords,
+              active_filter_local_idx=act_filt_local,
+              filter_global_idx=filter_global_idx,
+            )
+          elif isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
+            val_v = _eval_vec_expr(
+              b.value,
+              local_env,
+              buf_vals,
+              idx_uid=idx_u,
+              global_coords=loop_gcoords,
+              active_filter_local_idx=act_filt_local,
+              filter_global_idx=filter_global_idx,
+            )
             dt = _np_dtype_for(b.buf.type.elt)
-            arr_out = np.broadcast_to(np.asarray(val_v, dtype=dt), (n_c,)).copy()
-            buf_vals[b.buf.uid] = arr_out
-      outs = [buf_vals[r.buf.uid] for r in ir_fn.results if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var)]
-      chunk_results.append(outs[0] if len(outs) == 1 else tuple(outs))
+            buf_vals[b.buf.uid] = np.broadcast_to(np.asarray(val_v, dtype=dt), (loop_n,)).copy()
+
+      for slot_i, (_ri, r) in enumerate(array_result_slots):
+        assert isinstance(r.buf, ir.Var)
+        arr_out = buf_vals[r.buf.uid]
+        if arr_out.size > 0:
+          emitted_chunks[slot_i].append(arr_out)
       return None
 
     engine.run_streaming_3stage(
-      source,
+      scan_view,
       init_state=lambda: None,
       update_chunk=_upd_final,
       stage_h2d=stage_h2d,
       is_gpu=is_gpu,
     )
-    if not chunk_results:
-      return None
-    if isinstance(chunk_results[0], tuple):
-      return tuple(np.concatenate([c[i] for c in chunk_results], axis=0) for i in range(len(chunk_results[0])))
-    return np.concatenate(chunk_results, axis=0)
-  except Exception:  # noqa: BLE001
-    try:
-      source.rewind()
-    except Exception:  # noqa: BLE001
-      pass
-    return None
+    if p_spec.counts_rows:
+      for lu in exec_plan.len_uids:
+        scalar_env[lu] = np.int64(total_rows_seen)
+    _run_scalar_stmts(p_spec.post_stmts)
+
+  # Assemble final leaves matching `ir_fn.results` and rebuild exact `spec.result_spec` tree (#827)
+  if array_result_slots and all(not chs for chs in emitted_chunks) and total_rows_seen == 0:
+    return empty_result_fn()
+
+  slot_by_ri = {ri: slot_i for slot_i, (ri, _r) in enumerate(array_result_slots)}
+  final_leaves: list[Any] = []
+  for ri, r in enumerate(ir_fn.results):
+    if isinstance(r, ir.ArrayResult):
+      slot_i = slot_by_ri[ri]
+      chs = emitted_chunks[slot_i]
+      if not chs:
+        dt = _np_dtype_for(r.elt)
+        final_leaves.append(np.empty(0, dtype=dt))
+      elif len(chs) == 1:
+        final_leaves.append(chs[0])
+      else:
+        final_leaves.append(np.concatenate(chs, axis=0))
+    elif isinstance(r, ir.Var):
+      final_leaves.append(scalar_env[r.uid])
+    elif isinstance(r, ir.Const):
+      final_leaves.append(eval_ir_expr_numpy(r, scalar_env))
+    else:
+      raise TypeError(f"Unsupported IR result in scheduled stream executor: {r!r}")
+  return _rebuild_result_tree(result_spec, final_leaves)
 
 
 _default_execution_engine: ExecutionEngine | None = None
@@ -2014,6 +2925,7 @@ __all__ = [
   "ExecutionPlan",
   "PressureStep",
   "SpillableGroupMap",
+  "StreamQueryOptions",
   "ThreeStageOverlapStats",
   "VendorWorkspaceEstimate",
   "build_shape_env",
