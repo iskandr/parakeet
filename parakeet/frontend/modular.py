@@ -20,7 +20,7 @@ from ..ndtypes import BufType, ScalarType
 from ..syntax import clone, ir, ops
 from ..syntax.ops import ZERO, I
 from ..syntax.records import ComplexArray, StructuredView, record_type
-from ..syntax.values import ArrayVal, Closure, PyFunc, TypeVal
+from ..syntax.values import ArrayVal, Closure, ListVal, PyFunc, TypeVal
 from ..transforms.algebraic_properties import has_impure_rtcall
 from ..transforms.outline import _build_outline_summary
 
@@ -113,22 +113,34 @@ def _frame_call_key(call_node: ast.AST | None) -> tuple | None:
     cname = f".{func.attr}"
   else:
     return None
+  pos_static: list[tuple[int, Any]] = []
+  for idx, arg in enumerate(call_node.args):
+    if isinstance(arg, ast.Constant) and not isinstance(arg.value, float):
+      pos_static.append((idx, (type(arg.value), arg.value)))
+    elif (
+      isinstance(arg, ast.UnaryOp)
+      and isinstance(arg.op, ast.USub)
+      and isinstance(arg.operand, ast.Constant)
+      and isinstance(arg.operand.value, int)
+      and not isinstance(arg.operand.value, bool)
+    ):
+      pos_static.append((idx, (int, -arg.operand.value)))
   kw_static: list[tuple[str, Any]] = []
   for kw in call_node.keywords:
     if kw.arg is None:
       continue
-    if isinstance(kw.value, ast.Constant):
+    if isinstance(kw.value, ast.Constant) and not isinstance(kw.value.value, float):
       kw_static.append((kw.arg, (type(kw.value.value), kw.value.value)))
     elif (
       isinstance(kw.value, ast.UnaryOp)
       and isinstance(kw.value.op, ast.USub)
       and isinstance(kw.value.operand, ast.Constant)
+      and isinstance(kw.value.operand.value, int)
+      and not isinstance(kw.value.operand.value, bool)
     ):
-      v = kw.value.operand.value
-      if isinstance(v, (int, float)):
-        kw_static.append((kw.arg, (type(v), -v)))
+      kw_static.append((kw.arg, (int, -kw.value.operand.value)))
   kw_static.sort()
-  return (cname, len(call_node.args), tuple(kw_static))
+  return (cname, len(call_node.args), tuple(pos_static), tuple(kw_static))
 
 
 def _block_always_terminates(stmts: list[ast.stmt]) -> bool:
@@ -296,6 +308,39 @@ def _value_sig(v: Any, not_one_uids: set[int] | frozenset[int] = frozenset()) ->
   if _is_hashable_static(v):
     return ("static", _static_key(v))
   return None
+
+
+def _unrolled_item_sig(v: Any, not_one_uids: set[int] | frozenset[int]) -> tuple:
+  """Coarse structural signature for an unrolled-loop item to detect homogeneous layer loops.
+
+  Distinct compile-time dispatch keys (strings, callables, types, booleans, distinct
+  array shapes/dtypes) stay distinct so heterogeneous dispatch loops such as
+  ``for col, op in aggs.items():`` do not trigger modular outlining on single-use
+  specializations (which would eagerly materialize delayed column views and sever fusion).
+  Scalar integer loop indices (``range(L)``, ``enumerate(blocks)``) are wildcarded because
+  they commonly index into homogeneous layer tuples.
+  """
+  if isinstance(v, int) and not isinstance(v, bool):
+    return ("int_idx",)
+  if isinstance(v, ir.Const) and v.type.kind in ("i", "u"):
+    return ("int_idx",)
+  if isinstance(v, tuple) and not hasattr(v, "_fields"):
+    return ("tuple", tuple(_unrolled_item_sig(x, not_one_uids) for x in v))
+  if isinstance(v, list):
+    return ("list", tuple(_unrolled_item_sig(x, not_one_uids) for x in v))
+  if isinstance(v, ListVal):
+    return ("listval", tuple(_unrolled_item_sig(x, not_one_uids) for x in v.items))
+  if (rec := record_type(v)) is not None and not isinstance(v, (StructuredView, ComplexArray)):
+    return ("rec", rec, tuple(_unrolled_item_sig(x, not_one_uids) for x in rec.values(v)))
+  vs = _value_sig(v, not_one_uids)
+  return vs if vs is not None else ("other", id(v))
+
+
+def unrolled_item_repeat_counts(items: tuple, not_one_uids: set[int] | frozenset[int] = frozenset()) -> list[int]:
+  """Return per-item homogeneity counts across an unrolled ``for`` loop's static ``items``."""
+  sigs = [_unrolled_item_sig(item, not_one_uids) for item in items]
+  counts = Counter(sigs)
+  return [counts[s] for s in sigs]
 
 
 def _has_any_array(v: Any) -> bool:
@@ -1218,4 +1263,4 @@ def try_call_modular(
     el._modular_capture_hook = saved_cap_hook
 
 
-__all__ = ["SubABI", "try_call_modular"]
+__all__ = ["SubABI", "try_call_modular", "unrolled_item_repeat_counts"]

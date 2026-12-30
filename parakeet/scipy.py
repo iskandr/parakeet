@@ -301,26 +301,28 @@ def lfilter(b, a, x):
 
   For 1st-order IIR filters (``len(a) == 2, len(b) == 1``), emits a canonical
   affine recurrence ``s = decay * s + gain * x[t]`` that automatically triggers
-  Parakeet's chunkwise parallel affine prefix scan across all CPU cores.
+  Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.
   """
   n = x.shape[0]
   out_dt = _np.result_type(b, a, x, _np.float32)
+  nb = len(b)
+  na = len(a)
+  zero_f = out_dt.type(0)
+  if na == 2 and nb == 1:
+    out = _np.empty(n, dtype=out_dt)
+    if n > 0:
+      a0 = a[0]
+      decay = -a[1] / a0
+      gain = b[0] / a0
+      s = zero_f
+      for t in range(n):
+        s = decay * s + gain * x[t]
+        out[t] = s
+    return out
   out = _np.empty(n, dtype=out_dt)
   if n == 0:
     return out
   a0 = a[0]
-  nb = len(b)
-  na = len(a)
-  out[0] = 0
-  zero_f = out[0]
-  if na == 2 and nb == 1:
-    decay = -a[1] / a0
-    gain = b[0] / a0
-    s = zero_f
-    for t in range(n):
-      s = decay * s + gain * x[t]
-      out[t] = s
-    return out
   for t in range(n):
     acc = zero_f
     for k in range(nb):

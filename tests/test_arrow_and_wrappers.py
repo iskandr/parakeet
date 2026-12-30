@@ -1883,3 +1883,41 @@ def test_pandas_bugfixes_135_to_140():
   np.testing.assert_array_equal(cut_4_l.data, [2, 2])
   np.testing.assert_array_equal(cut_z.data, [1, 1])
   assert bool(cut_3_r.valid.all() and cut_3_l.valid.all() and cut_z.valid.all())
+
+
+def test_scipy_lfilter_parity_and_cuda_dev_out():
+  """lfilter avoids host-touching output[0] so 1st-order IIR allocates device-resident output on CUDA."""
+  import os
+  import parakeet.scipy as psp
+
+  @par.jit
+  def ema_scipy_fn(x, alpha):
+    b = np.array([alpha], dtype=x.dtype)
+    a = np.array([x.dtype.type(1.0), -(x.dtype.type(1.0) - alpha)], dtype=x.dtype)
+    return psp.signal.lfilter(b, a, x)
+
+  jit_lfilter = par.jit(psp.signal.lfilter)
+  for dt in (np.float32, np.float64):
+    xx = np.linspace(0.0, 1.0, 256, dtype=dt)
+    for b_arr, a_arr in [
+      (np.array([0.05], dtype=dt), np.array([1.0, -0.95], dtype=dt)),
+      (np.array([0.2, 0.3], dtype=dt), np.array([1.0, -0.5, 0.1], dtype=dt)),
+    ]:
+      py_res = psp.signal.lfilter(b_arr, a_arr, xx)
+      jit_res = jit_lfilter(b_arr, a_arr, xx)
+      assert py_res.dtype == jit_res.dtype == dt
+      np.testing.assert_allclose(jit_res, py_res, rtol=1e-5, atol=1e-5)
+    e_py = psp.signal.lfilter(np.array([0.05], dtype=dt), np.array([1.0, -0.95], dtype=dt), np.empty(0, dtype=dt))
+    e_jit = jit_lfilter(np.array([0.05], dtype=dt), np.array([1.0, -0.95], dtype=dt), np.empty(0, dtype=dt))
+    assert e_py.shape == e_jit.shape == (0,) and e_py.dtype == e_jit.dtype == dt
+
+  # Verify CUDA codegen emits parakeet_alloc_dev_out without host-side DEV_SYNC_WRITE
+  if os.name == "posix" and par.available_backends().get("cuda") == "ok":
+    x_cu = np.ones(1024, dtype=np.float32)
+    with par.options(backend="cuda"):
+      spec_cu = ema_scipy_fn.specialize(x_cu, np.float32(0.05))
+    body_start = spec_cu.source.rfind("parakeet_export(")
+    assert body_start > 0
+    fn_tail = spec_cu.source[max(0, body_start - 4000) : body_start + 200]
+    assert "parakeet_alloc_dev_out(" in fn_tail
+    assert "PARAKEET_DEV_SYNC_WRITE" not in fn_tail
