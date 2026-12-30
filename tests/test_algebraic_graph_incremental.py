@@ -686,3 +686,65 @@ def test_state_patch_matches_fresh_on_call_node_edit():
   g_inc = state.to_graph()
   g_fresh = lift_algebraic_graph(caller_fn, leaves, outs)
   assert _diff_algebraic_graph(g_inc, g_fresh) is None
+
+
+def test_relift_changed_callee_refreshes_boundary_profile_and_multiple_callers():
+  """#795: Callee edits invalidate cached BoundaryProfiles in both directions and across multiple callers."""
+  fn, sub, _, _ = _build_sub_and_caller(sub_kind="map_exp")
+  leaves, outs = _default_graph_io(fn)
+  state = AlgebraicGraphState.build(fn, leaves, outs)
+  call = next(s for s in fn.body if isinstance(s, ir.CallSub))
+  p = sub.params[0]
+  assert isinstance(p, ir.ArrayParam)
+
+  # Forward edit: map_exp -> map_add (drops exp's ("add", "mul") homomorphism)
+  sub.body[1] = _make_map_stmt(sub.results[0].buf, p.shape[0], p.buf, sub.scope, op="add", const_val=1.0)
+  ok, n_relifted = state.patch_stmts(modified=[call])
+  assert ok and n_relifted >= 1
+  assert state.to_graph() == lift_algebraic_graph(fn, leaves, outs)
+
+  # Reverse edit: map_add -> map_exp (restores ("add", "mul") homomorphism even without explicit `modified`)
+  sub.body[1] = _make_map_stmt(sub.results[0].buf, p.shape[0], p.buf, sub.scope, op="exp")
+  ok2, n_relifted2 = state.patch_stmts()
+  assert ok2 and n_relifted2 >= 1
+  assert state.to_graph() == lift_algebraic_graph(fn, leaves, outs)
+
+  # Multiple callers of the same edited callee must both update even if only one caller is marked modified.
+  n_var = fn.params[0].shape[0]  # type: ignore[union-attr]
+  x_buf = fn.params[0].buf  # type: ignore[union-attr]
+  y2 = ir.Var("y2", BufType(Float32))
+  call2 = ir.CallSub(0, (x_buf, n_var), (y2,))
+  fn.body.append(call2)
+  assert state.patch_stmts(added=[call2])[0]
+  assert state.to_graph() == lift_algebraic_graph(fn, leaves, outs)
+
+  sub.body[1] = _make_map_stmt(sub.results[0].buf, p.shape[0], p.buf, sub.scope, op="add", const_val=2.0)
+  ok3, n_relifted3 = state.patch_stmts(modified=[call])
+  assert ok3 and n_relifted3 >= 2
+  assert state.to_graph() == lift_algebraic_graph(fn, leaves, outs)
+
+
+def test_shared_default_graph_io_and_result_uids_consolidation():
+  """#805: Consolidated _default_graph_io and _collect_fn_result_uids share single definitions."""
+  from parakeet.ssa import ir as ssa
+  from parakeet.ssa import passes as ssa_passes
+  from parakeet.ssa import simplify as ssa_simplify
+  from parakeet.transforms import algebraic_graph as ag
+  from parakeet.transforms import analysis_context as ac
+
+  assert ac._default_graph_io is ag._default_graph_io
+  assert ssa_simplify._collect_fn_result_uids is ssa_passes._collect_fn_result_uids
+
+  # Exercise aliased ArrayResult, scalar result, and descriptor-only (offset/shape/stride) Val uses.
+  buf = ssa.Val("b", ssa.TensorType(Float32, ()))
+  off = ssa.Val("off", Int64)
+  dim = ssa.Val("dim", Int64)
+  st = ssa.Val("st", Int64)
+  sc = ssa.Val("sc", Float32)
+  fn = ssa.Function(
+    "res_uids_check",
+    [buf, off, dim, st, sc],
+    [],
+    [ir.ArrayResult(buf, off, (dim,), (st,), Float32), sc],
+  )
+  assert ssa_passes._collect_fn_result_uids(fn) == {buf.uid, off.uid, dim.uid, st.uid, sc.uid}

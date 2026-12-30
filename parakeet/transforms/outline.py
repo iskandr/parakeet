@@ -1024,17 +1024,6 @@ def _find_candidate_span_groups(
   return [spans for _, spans in scored]
 
 
-def _find_best_candidate_spans(
-  stmts: list[ir.Stmt],
-  min_len: int = 24,
-  anchor: int = 16,
-  last_use: dict[int, int] | None = None,
-) -> list[tuple[int, int]]:
-  """Find the highest-savings non-overlapping repeated coarse-tag spans in ``stmts``."""
-  groups = _find_candidate_span_groups(stmts, min_len=min_len, anchor=anchor, last_use=last_use)
-  return groups[0] if groups else []
-
-
 def _build_outline_summary(sub_fn: ir.Function) -> OutlineSummary:
   """Compute the immutable pre-lowering summary for ``sub_fn``."""
   param_idx_by_uid = {p.uid: i for i, p in enumerate(sub_fn.params) if isinstance(p, ir.Var)}
@@ -1598,21 +1587,6 @@ def _sink_exported_increfs(fn: ir.Function) -> bool:
     return False
   fn.body = new_body
   return True
-
-
-def _buf_has_non_incref_downstream_use(fn: ir.Function, uid: int, end: int) -> bool:
-  """True if buffer ``uid`` is read by any non-``Incref`` statement at index ``>= end``."""
-  for st in fn.body[end:]:
-    if isinstance(st, ir.Incref):
-      continue
-    for sub in ir.walk_stmts([st]):
-      if isinstance(sub, ir.Release) and sub.var.uid == uid:
-        return True
-      for e in ir.stmt_exprs(sub):
-        for x in ir.walk_expr(e):
-          if isinstance(x, ir.Var) and x.uid == uid:
-            return True
-  return False
 
 
 def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:

@@ -531,3 +531,89 @@ def test_adverbs_map_filter_scan_reduce_treemap_and_grad_over_record_array():
   np.testing.assert_allclose(g_edges.dst.x, 2.0 * edges.w * dx_ref)
   np.testing.assert_allclose(g_edges.dst.y, 2.0 * edges.w * dy_ref)
   np.testing.assert_allclose(g_edges.w, dx_ref**2 + dy_ref**2)
+
+
+def test_overlapping_structured_views_mixed_and_negative_strides():
+  """#786: Overlapping AoS views with different, negative, or 2-D strides stay alias-safe on cold and cached calls."""
+  dt = np.dtype([("pad", "u1"), ("val", "f8")])
+
+  @par.jit(backend="c")
+  def change(a, b):
+    a["val"][2] = 99.0
+    return b["val"][0]
+
+  for _call in range(2):
+    for step in (2, -1, 1):
+      r = np.zeros(8, dtype=dt)
+      got = change(r, r[2::step])
+      assert got == 99.0, f"step={step}: expected 99.0, got {got}"
+      assert r["val"][2] == 99.0
+
+  # Write through the strided/reversed view and read through the full view.
+  @par.jit(backend="c")
+  def change_rev(a, b):
+    b["val"][0] = 77.0
+    return a["val"][2]
+
+  for _call in range(2):
+    for step in (2, -1, 1):
+      r = np.zeros(8, dtype=dt)
+      got = change_rev(r, r[2::step])
+      assert got == 77.0
+      assert r["val"][2] == 77.0
+
+  # 2-D overlapping structured views (normal vs transposed)
+  @par.jit(backend="c")
+  def change_2d(a, b):
+    a["val"][1, 2] = 42.0
+    return b["val"][2, 1]
+
+  for _call in range(2):
+    r2 = np.zeros((3, 4), dtype=dt)
+    got2 = change_2d(r2, r2.T)
+    assert got2 == 42.0
+    assert r2["val"][1, 2] == 42.0
+
+
+def test_record_array_multidim_boolean_mask_and_surplus_domain_indices():
+  """#787: RecordArray matches NumPy structured-array indexing for N-D bool masks, ellipsis, newaxis, and surplus indices."""
+  a = np.zeros((2, 3), dtype=[("v", "f8", (3,)), ("s", "i8")])
+  a["v"] = np.arange(18, dtype=np.float64).reshape(2, 3, 3)
+  a["s"] = np.arange(6, dtype=np.int64).reshape(2, 3)
+  r = par.RecordArray.from_structured(a)
+
+  mask = np.array([[True, False, True], [False, True, True]], dtype=bool)
+  for idx in (
+    mask,
+    np.ones(a.shape, dtype=bool),
+    (None, mask),
+    (mask, None),
+    (Ellipsis, 1),
+    (0, Ellipsis),
+    (None, Ellipsis, 2),
+    True,
+    ([[True, False, True], [False, True, False]],),
+  ):
+    idx_arg = idx[0] if isinstance(idx, tuple) and len(idx) == 1 and isinstance(idx[0], list) else idx
+    expected = a[idx_arg]
+    got = r[idx_arg]
+    assert isinstance(got, par.RecordArray)
+    assert got.shape == expected.shape
+    np.testing.assert_array_equal(got["v"], expected["v"])
+    np.testing.assert_array_equal(got["s"], expected["s"])
+
+  # Scalar-field-only RecordArray with 2-D boolean mask
+  a_scalar = np.zeros((2, 3), dtype=[("x", "f8"), ("y", "i8")])
+  a_scalar["x"] = np.arange(6, dtype=np.float64).reshape(2, 3)
+  a_scalar["y"] = np.arange(10, 16, dtype=np.int64).reshape(2, 3)
+  r_scalar = par.RecordArray.from_structured(a_scalar)
+  assert r_scalar[mask].shape == a_scalar[mask].shape
+  np.testing.assert_array_equal(r_scalar[mask]["x"], a_scalar[mask]["x"])
+
+  # Surplus domain index must NOT spill into trailing subarray field axes
+  with pytest.raises(IndexError):
+    _ = r[0, 1, 2]
+  with pytest.raises(IndexError):
+    _ = r[mask, 0]
+  with pytest.raises(IndexError):
+    _ = r[0, 1, :]

@@ -2963,17 +2963,6 @@ def _shape_numel_const(shape: tuple[ir.Expr, ...]) -> int | None:
   return prod
 
 
-def _axis_multiset(shape: tuple[ir.Expr, ...]) -> Counter[tuple]:
-  """Multiset of non-unit dimension keys of ``shape``."""
-  c: Counter[tuple] = Counter()
-  for d in shape:
-    ci = _const_int(d)
-    if ci == 1:
-      continue
-    c[_dim_key(d)] += 1
-  return c
-
-
 def _multiset_covers(big: Counter[tuple], small: Counter[tuple]) -> bool:
   """Return True iff every key in ``small`` appears at least as many times in ``big``."""
   return all(big.get(k, 0) >= cnt for k, cnt in small.items())
@@ -3311,6 +3300,31 @@ def select_rematerializable_maps(
 # ---------------------------------------------------------------------------
 
 
+def _clone_ssa_sub_shallow(sub: ssa.Function) -> ssa.Function:
+  """Return a non-mutating copy of ``sub`` preserving nested ``subfunctions`` intact."""
+  return ssa.Function(
+    name=sub.name,
+    params=list(sub.params),
+    body=list(sub.body),
+    results=list(sub.results),
+    loc=sub.loc,
+    dim_facts=dict(sub.dim_facts),
+    dim_samples=dict(sub.dim_samples),
+    order_guards=list(sub.order_guards),
+    dim_guards=set(sub.dim_guards),
+    orig_owned_bufs=set(sub.orig_owned_bufs),
+    subfunctions=[_clone_ssa_sub_shallow(ns) if isinstance(ns, ssa.Function) else ns for ns in sub.subfunctions],
+    param_layouts=dict(sub.param_layouts),
+  )
+
+
+def _append_ssa_subfunction(out_subfunctions: list[ir.Function | ssa.Function], sub: ssa.Function) -> int:
+  """Append a non-mutated copy of ``sub`` into ``out_subfunctions`` keeping nested subtables valid."""
+  idx = len(out_subfunctions)
+  out_subfunctions.append(_clone_ssa_sub_shallow(sub))
+  return idx
+
+
 class _JVPBuilder:
   """Structural forward-mode AD transformer over 5-op SSA IR."""
 
@@ -3494,27 +3508,6 @@ class _JVPBuilder:
 
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
 
-  def _append_sub_with_nested(self, sub: ssa.Function) -> int:
-    """Append ``sub`` (and any nested modular subfunctions it calls) into ``self.out_subfunctions``."""
-    if not sub.subfunctions:
-      idx = len(self.out_subfunctions)
-      self.out_subfunctions.append(sub)
-      return idx
-    nested_map: dict[int, int] = {}
-    for ni, nsub in enumerate(sub.subfunctions):
-      if isinstance(nsub, ssa.Function):
-        nested_map[ni] = self._append_sub_with_nested(nsub)
-      else:
-        nested_map[ni] = len(self.out_subfunctions)
-        self.out_subfunctions.append(nsub)
-    for st in walk_ssa_stmts(sub.body):
-      if isinstance(st, ssa.CallSub):
-        st.sub_idx = nested_map[st.sub_idx]
-    sub.subfunctions = []
-    idx = len(self.out_subfunctions)
-    self.out_subfunctions.append(sub)
-    return idx
-
   def _jvp_callsub(self, s: ssa.CallSub, out: list[ssa.Stmt]) -> None:
     """Differentiate a modular ``ssa.CallSub`` ONCE per ``(sub_idx, active_wrt_mask)``."""
     if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
@@ -3551,9 +3544,9 @@ class _JVPBuilder:
 
     wrt_key = tuple(wrt_sub)
     if not wrt_key:
-      # No active tangent inputs: keep primal CallSub targeting a cloned/registered copy of sub_fn.
+      # No active tangent inputs: keep primal CallSub targeting a non-mutated copy of sub_fn.
       if s.sub_idx not in self._inert_sub_cache:
-        self._inert_sub_cache[s.sub_idx] = self._append_sub_with_nested(sub_fn)
+        self._inert_sub_cache[s.sub_idx] = _append_ssa_subfunction(self.out_subfunctions, sub_fn)
       out.append(ssa.CallSub(self._inert_sub_cache[s.sub_idx], s.args, s.outs, s.slot_base))
       return
 
@@ -3573,7 +3566,7 @@ class _JVPBuilder:
         else:
           raise UnsupportedError(f"ssa_jvp CallSub result type {type(r).__name__}")
       sub_jvp.results = fixed_results  # type: ignore[assignment]
-      jvp_sub_idx = self._append_sub_with_nested(sub_jvp)
+      jvp_sub_idx = _append_ssa_subfunction(self.out_subfunctions, sub_jvp)
       self._jvp_sub_cache[cache_key] = jvp_sub_idx
 
     jvp_call_args = (*s.args, *(tang_args[i] for i in wrt_key))
@@ -6217,7 +6210,7 @@ class _VJPBuilder:
         if orig_idx not in self._inert_sub_cache:
           orig_sub = self.fn.subfunctions[orig_idx]
           if isinstance(orig_sub, ssa.Function):
-            self._inert_sub_cache[orig_idx] = self._append_sub_with_nested(orig_sub)
+            self._inert_sub_cache[orig_idx] = _append_ssa_subfunction(self.out_subfunctions, orig_sub)
           else:
             self._inert_sub_cache[orig_idx] = len(self.out_subfunctions)
             self.out_subfunctions.append(orig_sub)
@@ -6233,27 +6226,6 @@ class _VJPBuilder:
           self._remap_inert_callsubs(st.cond_body)
       elif isinstance(st, ssa.CustomAD):
         self._remap_inert_callsubs(st.primal_body)
-
-  def _append_sub_with_nested(self, sub: ssa.Function) -> int:
-    """Append ``sub`` (and any nested modular subfunctions it calls) into ``self.out_subfunctions``."""
-    if not sub.subfunctions:
-      idx = len(self.out_subfunctions)
-      self.out_subfunctions.append(sub)
-      return idx
-    nested_map: dict[int, int] = {}
-    for ni, nsub in enumerate(sub.subfunctions):
-      if isinstance(nsub, ssa.Function):
-        nested_map[ni] = self._append_sub_with_nested(nsub)
-      else:
-        nested_map[ni] = len(self.out_subfunctions)
-        self.out_subfunctions.append(nsub)
-    for st in walk_ssa_stmts(sub.body):
-      if isinstance(st, ssa.CallSub):
-        st.sub_idx = nested_map[st.sub_idx]
-    sub.subfunctions = []
-    idx = len(self.out_subfunctions)
-    self.out_subfunctions.append(sub)
-    return idx
 
   def _build_modular_vjp_pair(self, sub_idx: int, wrt_sub: tuple[int, ...]) -> tuple:
     """Differentiate ``self.fn.subfunctions[sub_idx]`` ONCE into ``(sub_fwd, sub_vjp)``.
@@ -6579,8 +6551,8 @@ class _VJPBuilder:
       param_layouts=vjp_layouts,
     )
 
-    fwd_idx = self._append_sub_with_nested(sub_fwd)
-    vjp_idx = self._append_sub_with_nested(sub_vjp)
+    fwd_idx = _append_ssa_subfunction(self.out_subfunctions, sub_fwd)
+    vjp_idx = _append_ssa_subfunction(self.out_subfunctions, sub_vjp)
     remat_fwd_exprs = tuple(
       (st.result.uid, remat_probe_env[st.result.uid]) for st in pure_scalar_order if st.result.uid in kept_remat_uids
     )

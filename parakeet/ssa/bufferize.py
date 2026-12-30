@@ -111,15 +111,6 @@ def _expr_eq_comm(a: ir.Expr, b: ir.Expr) -> bool:
   return False
 
 
-def _dim_canon(e: ir.Expr, eq_map: dict[int, int] | None) -> ir.Expr:
-  if eq_map and isinstance(e, ir.Var) and e.uid in eq_map:
-    uid = e.uid
-    while eq_map.get(uid, uid) != uid:
-      uid = eq_map[uid]
-    return ir.Var(e.name, e.type, uid=uid) if uid != e.uid else e
-  return e
-
-
 def _expr_eq_comm_eq(a: ir.Expr, b: ir.Expr, eq_map: dict[int, int] | None = None) -> bool:
   if eq_map:
     if isinstance(a, ir.Var) and isinstance(b, ir.Var):
@@ -660,6 +651,7 @@ class _Bufferizer:
     self._is_subfunction = is_subfunction
     self._sub_buf_params_abi: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...], tuple[ir.Expr, ...], bool]] = {}
     self._bufferized_subs: list[ir.Function] = []
+    self._top_sub_remap: dict[int, int] = {}
     has_top_liveness_need = any(
       type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If)
       or (
@@ -2424,7 +2416,8 @@ class _Bufferizer:
                 ov, ops.ZERO, o_shp, _row_major_strides(o_shp), writable=True
               )
               outs_vars_opt[idx_o] = ov
-          out.append(ir.CallSub(s.sub_idx, tuple(ir_args), tuple(outs_vars_opt), s.slot_base))  # type: ignore[arg-type]
+          target_sub_idx = self._top_sub_remap.get(s.sub_idx, s.sub_idx)
+          out.append(ir.CallSub(target_sub_idx, tuple(ir_args), tuple(outs_vars_opt), s.slot_base))  # type: ignore[arg-type]
         else:
           args = tuple(self._lower_expr(a) for a in s.args)
           outs_vars: list[ir.Var] = []
@@ -2438,7 +2431,8 @@ class _Bufferizer:
             else:
               ov = self._scalar_var(sv, preferred=pref)
             outs_vars.append(ov)
-          out.append(ir.CallSub(s.sub_idx, args, tuple(outs_vars), s.slot_base))
+          target_sub_idx = self._top_sub_remap.get(s.sub_idx, s.sub_idx)
+          out.append(ir.CallSub(target_sub_idx, args, tuple(outs_vars), s.slot_base))
 
       elif isinstance(s, ssa.LegacyStmt):
         ls = self._lower_legacy_stmt(s.stmt)
@@ -3280,14 +3274,41 @@ class _Bufferizer:
     return cbuf
 
   def run(self) -> ir.Function:
-    # Bufferize any value-level SSA subfunctions ONCE into flat-Var ir.Functions!
+    # Bufferize any value-level SSA subfunctions ONCE into flat-Var ir.Functions.
+    # Top-level ir.Functions maintain a flat subfunctions table for downstream C/CUDA codegen,
+    # while nested ssa.Functions preserve per-function subfunctions tables for verify_ssa().
     self._bufferized_subs = []
-    for sub in self.ssa_fn.subfunctions:
-      if isinstance(sub, ssa.Function):
-        buf_sub = _Bufferizer(sub, preserve_stop_grad=self.preserve_stop_grad, is_subfunction=True).run()
-        self._bufferized_subs.append(buf_sub)
-      else:
-        self._bufferized_subs.append(sub)
+    if self._is_subfunction:
+      for sub in self.ssa_fn.subfunctions:
+        if isinstance(sub, ssa.Function):
+          buf_sub = _Bufferizer(sub, preserve_stop_grad=self.preserve_stop_grad, is_subfunction=True).run()
+          self._bufferized_subs.append(buf_sub)
+        else:
+          self._bufferized_subs.append(sub)
+    else:
+      top_remap: dict[int, int] = {}
+
+      def _flatten_ir_sub(sub_ir: ir.Function) -> int:
+        if sub_ir.subfunctions:
+          nested_map: dict[int, int] = {}
+          for ni, nsub in enumerate(sub_ir.subfunctions):
+            nested_map[ni] = _flatten_ir_sub(nsub)
+          for st in ir.walk_stmts(sub_ir.body):
+            if isinstance(st, ir.CallSub):
+              st.sub_idx = nested_map[st.sub_idx]
+          sub_ir.subfunctions = []
+        idx = len(self._bufferized_subs)
+        self._bufferized_subs.append(sub_ir)
+        return idx
+
+      for si, sub in enumerate(self.ssa_fn.subfunctions):
+        if isinstance(sub, ssa.Function):
+          buf_sub = _Bufferizer(sub, preserve_stop_grad=self.preserve_stop_grad, is_subfunction=True).run()
+          top_remap[si] = _flatten_ir_sub(buf_sub)
+        else:
+          top_remap[si] = len(self._bufferized_subs)
+          self._bufferized_subs.append(sub)
+      self._top_sub_remap = top_remap
 
     split_at = (getattr(self.ssa_fn, "_ssa_ad_meta", None) or {}).get("n_fwd_stmts")
     if isinstance(split_at, int) and 0 <= split_at <= len(self.ssa_fn.body):

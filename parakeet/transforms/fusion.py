@@ -3876,16 +3876,6 @@ def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_map
   return out
 
 
-def _fn_stmt_sig(fn: ir.Function) -> tuple[tuple[int, int], ...]:
-  return tuple(
-    (
-      id(s),
-      len(s.folds) if isinstance(s, IndexReduce) else (len(s.updates) if isinstance(s, IndexScatter) else 0),
-    )
-    for s in ir.walk_stmts(fn.body)
-  )
-
-
 def fuse_siblings(fn: ir.Function, options, ctx=None) -> None:
   """Sibling fusion of adjacent reductions and independent maps."""
   from .analysis_context import snapshot_block
